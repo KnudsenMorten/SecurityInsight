@@ -17,13 +17,13 @@
         <div>
             <label for="pick-a">From (the earlier collection)</label>
             <select id="pick-a" name="a">
-                @foreach (var c in Model.Collections) { <option data-utc value="@c.CollectionId" selected="@(c.CollectionId == baseId)">@Fmt.When(c.CollectionTime)</option> }
+                @foreach (var c in Model.Collections) { <option data-utc value="@c.CollectionId" selected="@(c.CollectionId == baseId)">@Fmt.When(c.CollectionTime)@c.HistoryOnlyNote</option> }
             </select>
         </div>
         <div>
             <label for="pick-c">To (the later collection)</label>
             <select id="pick-c" name="c">
-                @foreach (var c in Model.Collections) { <option data-utc value="@c.CollectionId" selected="@(c.CollectionId == Model.Current?.CollectionId)">@Fmt.When(c.CollectionTime)@(c == Model.Collections[0] ? " · newest" : "")</option> }
+                @foreach (var c in Model.Collections) { <option data-utc value="@c.CollectionId" selected="@(c.CollectionId == Model.Current?.CollectionId)">@Fmt.When(c.CollectionTime)@(c == Model.Collections[0] ? " · newest" : "")@c.HistoryOnlyNote</option> }
             </select>
         </div>
         <noscript><button type="submit">Compare</button></noscript>

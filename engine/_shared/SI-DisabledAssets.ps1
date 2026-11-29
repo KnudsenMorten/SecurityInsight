@@ -14,7 +14,8 @@
     Each covers disabled USERS, SERVICE PRINCIPALS / MANAGED IDENTITIES and COMPUTERS.
 
     🔒 THE RULES
-      1. DISABLED = the account is disabled in its OWN directory: Entra accountEnabled = false (user, SP / MI, device),
+      1. DISABLED = the account is disabled in its OWN directory: Entra accountEnabled = false (user, SP / MI, device), a
+         service principal whose application is deactivated (#1515, Test-SIServicePrincipalDeactivated),
          AD userAccountControl ACCOUNTDISABLE (0x2). NEVER inferred from inactivity: IsEnabledActive, sign-in age and
          last-seen are not read here. No value = unknown = treated as enabled (nothing is left out on a guess).
       2. The state is read on EVERY run and nothing sticks: an account enabled again is included again everywhere.
@@ -109,6 +110,30 @@ function Get-SIAssetEnabledState {
     }
     if ($sawEnabled) { return $true }
     return $null
+}
+
+# #1515 (owner 2026-11-29): Entra's "Activation status = Deactivated" on an enterprise application is THREE flags, and
+# servicePrincipal.accountEnabled is only one of them (learn.microsoft.com/entra/identity/enterprise-apps/application-properties
+# #activation-status): accountEnabled = false (sign-in off in this tenant), isDisabled = true (the app registration is
+# deactivated by its publisher -- for a multi-tenant app in ITS home tenant -- reflected on every tenant's service principal;
+# Graph BETA servicePrincipal.isDisabled) and disabledByMicrosoftStatus = DisabledDueTo... (v1.0). A deactivated service
+# principal cannot get a token, so it is DISABLED exactly like accountEnabled = false (#1353: handled like a disabled user).
+# ONE rule, used by the collection (ENTRA_Enabled) and mirrored by the data model's one si_account_enabled mapping item.
+function Test-SIServicePrincipalDeactivated {
+    <# PURE. $true when Graph said the app is deactivated (isDisabled true) or disabled by Microsoft (DisabledDue...).
+       No value / NotDisabled / false = not deactivated (nothing is left out on a guess). #>
+    param([AllowNull()]$IsDisabled, [AllowNull()]$DisabledByMicrosoftStatus)
+    if ((ConvertTo-SIEnabledFlag $IsDisabled) -eq $true) { return $true }
+    $s = [string]$DisabledByMicrosoftStatus
+    return ($s -match '^\s*DisabledDue')
+}
+
+function Get-SIServicePrincipalEnabled {
+    <# PURE. The enabled state of a service principal: $false when accountEnabled is false OR the app is deactivated;
+       otherwise accountEnabled as Graph gave it ($true, or $null when it said nothing -- never defaulted to $true). #>
+    param([AllowNull()]$AccountEnabled, [AllowNull()]$IsDisabled, [AllowNull()]$DisabledByMicrosoftStatus)
+    if (Test-SIServicePrincipalDeactivated -IsDisabled $IsDisabled -DisabledByMicrosoftStatus $DisabledByMicrosoftStatus) { return $false }
+    return (ConvertTo-SIEnabledFlag $AccountEnabled)
 }
 
 function Test-SIAssetDisabled {

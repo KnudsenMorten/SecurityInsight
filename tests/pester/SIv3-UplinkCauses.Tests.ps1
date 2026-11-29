@@ -88,10 +88,10 @@ Describe 'the cause and the code of one report' {
         @{ State = 'Failed'; Why = 'it failed: Response status code does not indicate success: 403 (Forbidden). graph.microsoft.com Authorization_RequestDenied'; Code = 'si-ra-0909'; Cls = 'permission'; Name = '' }
         @{ State = 'Failed'; Why = 'it failed: The request was canceled due to the configured HttpClient.Timeout of 900 seconds elapsing. TaskCanceledException'; Code = 'si-ra-0904'; Cls = 'platform-timeout'; Name = '' }
         @{ State = 'NotApplicable'; Why = 'SI-RA: advanced hunting is not provisioned in this tenant'; Code = 'si-ra-0901'; Cls = 'no-data-source'; Name = 'defender-xdr' }
-        @{ State = 'Failed'; Why = 'it is not in this run'; Code = 'si-ra-0900'; Cls = 'query-defect'; Name = '' }
+        @{ State = 'Failed'; Why = 'it is not in this run'; Code = 'si-ra-0900'; Cls = 'unclassified'; Name = '' }
         # a SQL statement's temporary answer that arrived without its tag is the platform's; a text the test does not know stays unknown
         @{ State = 'Failed'; Why = 'it failed: Exception calling "ExecuteScalar" with "3" argument(s): "The log for database ''x'' is not available."'; Code = 'si-ra-0904'; Cls = 'platform-timeout'; Name = '' }
-        @{ State = 'Failed'; Why = 'it failed: Exception calling "ExecuteScalar" with "3" argument(s): "The database did something this test has never seen."'; Code = 'si-ra-0900'; Cls = 'query-defect'; Name = '' }
+        @{ State = 'Failed'; Why = 'it failed: Exception calling "ExecuteScalar" with "3" argument(s): "The database did something this test has never seen."'; Code = 'si-ra-0900'; Cls = 'unclassified'; Name = '' }
         # a read no number of parts makes fit has its own code; the service's words it quotes do not decide
         @{ State = 'Failed'; Why = "its query could not be sent: the lookup '_ciPeer' is more than Log Analytics can answer: read in 8 part(s), a part still stopped at the service's limit before it returned a row, so reading it in more parts cannot make it fit -- Log Analytics returned a PARTIAL answer (x: out of memory) -- Query execution has exceeded the allowed limits"; Code = 'si-ra-0302'; Cls = 'too-large'; Name = 'log-analytics-answer' }
         # a read that ended while the service was short of memory is the platform's, never too large
@@ -115,6 +115,58 @@ Describe 'the cause and the code of one report' {
         @($e.steps | Where-Object who -eq 'customer').Count | Should -Be 1
         @($e.steps | Where-Object who -eq 'customer')[0].text | Should -Match 'maximum size'
         (Get-SIUplinkCausesState).CauseClasses | Should -Not -Contain 'database-full' -Because 'the cause class list is Invardia''s closed list; a full database uses too-large + its own code'
+    }
+    It '#1462: a lookup the report needs that could not be read has its own code si-ra-0918, never the unknown si-ra-0900' {
+        # the exact text every install sent on 3.1.54 (the Defender recommendation snapshot check)
+        $why = "it was not run: a lookup this report needs could not be read -- whether the Defender for Cloud recommendation snapshot is complete could not be read: The term 'Invoke-LogAnalyticsKqlQuery' is not recognized as a name of a cmdlet, function, script file, or executable program."
+        $cause = Get-SIReportCause -State 'NotComplete' -Text $why
+        $cause.CauseClass | Should -Be 'query-defect'
+        $cause.MissingName | Should -Be 'lookup'
+        $cause.Known | Should -BeTrue
+        Resolve-SIReportCauseCode -Cause $cause | Should -Be 'si-ra-0918'
+        # the run record's item for that report
+        $fact = [pscustomobject]@{ Report = 'Azure_Recommendations_Detailed'; State = 'NotComplete'; Why = $why }
+        $items = @(ConvertTo-SIUplinkReports -Facts @($fact) -Version '3.1.57')
+        $items.Count | Should -Be 1
+        $items[0].Code | Should -Be 'si-ra-0918'
+        $items[0].CauseClass | Should -Be 'query-defect'
+        # a reason inside it that a rule already knows keeps its own cause (the rule is the last one)
+        $t = Get-SIReportCause -State 'Failed' -Text 'it was not run: a lookup this report needs could not be read -- The request was canceled due to the configured HttpClient.Timeout of 900 seconds elapsing. TaskCanceledException'
+        Resolve-SIReportCauseCode -Cause $t | Should -Be 'si-ra-0904'
+        # a text without a lookup stays the unknown catch-all
+        Resolve-SIReportCauseCode -Cause (Get-SIReportCause -State 'Failed' -Text 'it is not in this run') | Should -Be 'si-ra-0900'
+    }
+    It '#1462: si-ra-0918 is in the catalogue (support, opens a ticket) and both catalogue copies are the same' {
+        $e = @($script:Catalogue | Where-Object code -eq 'si-ra-0918')[0]
+        $e | Should -Not -BeNullOrEmpty
+        $e.causeClass | Should -Be 'query-defect'
+        $e.action | Should -Be 'support'
+        $e.opensTicket | Should -BeTrue
+        $sol = $script:SIRoot
+        $a = [IO.File]::ReadAllText((Join-Path $sol 'data-model/errors.locked.json'))
+        $b = [IO.File]::ReadAllText((Join-Path $sol 'pro-management/src/SI.Management.Core/ProData/DataModel/errors.locked.json'))
+        $b | Should -BeExactly $a
+    }
+    It '#1462 (b2): the catch-all si-ra-0900 goes as class unclassified (Invardia splits it by report + text); a recognised cause keeps its class' {
+        $c = Get-SIUplinkCausesContract
+        $c.CauseClasses | Should -Contain 'unclassified'
+        $c.GenericCodes['unclassified'] | Should -Be 'si-ra-0900'
+        @($script:Catalogue | Where-Object code -eq 'si-ra-0900')[0].causeClass | Should -Be 'unclassified'
+        $facts = @(
+            [pscustomobject]@{ Report = 'R_Unknown'; State = 'Failed'; Why = 'it failed: something this test has never seen' }
+            [pscustomobject]@{ Report = 'R_Syntax'; State = 'Failed'; Why = 'its query failed: BadRequest SYN0002 Query could not be parsed at ''of''' }
+            [pscustomobject]@{ Report = 'R_Timeout'; State = 'Failed'; Why = 'it failed: The request was canceled due to the configured HttpClient.Timeout of 900 seconds elapsing. TaskCanceledException' }
+        )
+        $items = @(ConvertTo-SIUplinkReports -Facts $facts -Version '3.1.57')
+        $by = @{}; foreach ($i in $items) { $by[$i.Report] = $i }
+        $by['r-unknown'].Code | Should -Be 'si-ra-0900'
+        $by['r-unknown'].CauseClass | Should -Be 'unclassified'
+        $by['r-syntax'].Code | Should -Be 'si-ra-0103'
+        $by['r-syntax'].CauseClass | Should -Be 'query-defect'
+        $by['r-timeout'].Code | Should -Be 'si-ra-0904'
+        $by['r-timeout'].CauseClass | Should -Be 'platform-timeout'
+        # the wire shape Invardia takes for a class (reportcauses.ts CAUSE_CLASS_PATTERN)
+        'unclassified' | Should -MatchExactly '^[a-z0-9-]{1,40}$'
     }
     It 'Action / FixedIn: a fix this version already has is support, never a broken promise' {
         $e = $script:Catalogue | Where-Object code -eq 'si-ra-0102'
@@ -203,7 +255,7 @@ Describe 'Reports[] -- the shape and the rules' {
         Mock -CommandName Get-SIReportCause -MockWith { throw 'mapping broke' }
         $i = @(ConvertTo-SIUplinkReports -Facts @(New-Fact 'R1' 'Failed' 'x') -Version '3.0.0')[0]
         $i.Code | Should -Be 'si-ra-0900'
-        $i.CauseClass | Should -Be 'query-defect'
+        $i.CauseClass | Should -Be 'unclassified'
     }
     It 'facts that cannot be read give no Reports -- never a throw' {
         { ConvertTo-SIUplinkReports -Facts @($null, 42, 'text', @{ }) } | Should -Not -Throw

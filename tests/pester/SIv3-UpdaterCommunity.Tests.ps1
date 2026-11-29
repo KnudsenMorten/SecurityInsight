@@ -204,6 +204,27 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
         $r2 = Invoke-Run $w2
         $r2.Code | Should -Be 0; $r2.State.code.lastAction | Should -Be 'network'
     }
+    It '#1493 (Invardia''s rule): only a passing fault is a retry -- <Status> gives <Want> in the heartbeat' -ForEach @(
+        @{ Status = 403; Action = 'error';   Want = 'failed' }
+        @{ Status = 410; Action = 'error';   Want = 'failed' }
+        @{ Status = 503; Action = 'network'; Want = 'nothing-to-do' }
+        @{ Status = 500; Action = 'network'; Want = 'nothing-to-do' }
+        @{ Status = 429; Action = 'network'; Want = 'nothing-to-do' }
+    ) {
+        # the heartbeat's own reading of the state row (its row helpers live in SI-HeartbeatJob.ps1)
+        if (-not (Get-Command -Name Get-SIHeartbeatRowValue -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatJob.ps1') }
+        if (-not (Get-Command -Name Get-SIHeartbeatUpdate -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatFields.ps1') }
+        $w = New-World (New-Channel @{}) @{}; $w.Status = $Status
+        $w.Seams.Revisions = { [pscustomobject]@{ Ok = $true; Text = 'only the newest revision answers' } }   # (the one other step that may set an error)
+        $r = Invoke-Run $w
+        $r.Code | Should -Be 0 -Because 'nothing was changed'
+        $script:Rolls.Count | Should -Be 0
+        $r.State.code.lastAction | Should -Be $Action
+        if ($Action -eq 'error') { "$($r.State.lastError)" | Should -Match ('answered {0}' -f $Status) } else { "$($r.State.lastError)" | Should -Be '' }
+        $now = [datetime]::UtcNow
+        $row = @([pscustomobject]@{ K = 'state'; Name = 'UpdateState'; S = $null; T1 = $now; T2 = $null; T3 = $null; T4 = $null; N1 = $null; Txt = (ConvertTo-SIInvardiaUpdateStateJson -State $r.State -Compact); Txt2 = $null })
+        (Get-SIHeartbeatUpdate -Rows $row -Installed '3.0.0' -UpdaterCron '' -NowUtc $now).lastUpdaterResult | Should -Be $Want
+    }
     It 'the jobs run the version the ring names: current -- nothing downloaded or rolled, the sequence counts as applied, the sizes are checked' {
         $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 }
         $r = Invoke-Run $w -Deployed '3.0.1'

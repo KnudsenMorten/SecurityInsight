@@ -288,10 +288,27 @@ Describe 'SampleQuality' {
 Describe 'WorkflowSyntax' -Tag 'PrivateRepo' {
 # ============================================================================
 
-    It '.github/workflows/publish.yml exists + parses' {
-        $p = Join-Path $script:RepoRoot '.github\workflows\publish.yml'
-        Test-Path $p | Should -BeTrue
-        { ConvertFrom-SIYaml (Get-Content -Raw -LiteralPath $p) } | Should -Not -Throw
+    # INVARDIA-PUBLISH / ONE-PUBLISH-1 (owner 2026-11-28, #1461 (a)): the publish workflow moved to KnudsenMorten/invardia-publish;
+    # a tag push runs the workflow file AT the tagged commit, so it must not come back on the SI v3 line either
+    It '.github/workflows/publish.yml is gone (the publish lives in invardia-publish)' {
+        Test-Path (Join-Path $script:RepoRoot '.github\workflows\publish.yml') | Should -BeFalse
+        Test-Path (Join-Path $script:V22Root 'tools\Validate-PublishYml.ps1') | Should -BeFalse -Because 'it only read the removed workflow'
+    }
+
+    # #1465: the shared publish health check reads invardia-publish's publish runs (and the monorepo's pr-validate), and
+    # names only the development machine's new token -- never the retired dev vault's PAT. This file SHIPS in the Community edition: it names no vault
+    It 'TOOLS/Check-PublishHealth.ps1 parses and points at KnudsenMorten/invardia-publish' {
+        $p = Join-Path $script:RepoRoot 'TOOLS\Check-PublishHealth.ps1'
+        $err = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$null, [ref]$err)
+        @($err).Count | Should -Be 0
+        $def = @{}; foreach ($pa in $ast.ParamBlock.Parameters) { $def[$pa.Name.VariablePath.UserPath] = "$($pa.DefaultValue.Extent.Text)" }
+        $def.UpstreamRepo | Should -Be "'KnudsenMorten/invardia-publish'"
+        $def.Workflows | Should -Be "@('publish.yml')"
+        $def.SourceRepo | Should -Be "'KnudsenMorten/AutomateIT'"
+        $def.SourceWorkflows | Should -Be "@('pr-validate.yml')"
+        $t = [IO.File]::ReadAllText($p)
+        $t | Should -Not -Match (('github-pat-code-' + 'HighPriv-' + 'MGM' + 'T1') + '|' + ('kv-' + 'automatit-dev'))   # names split: this file carries no vault or secret name
+        $t | Should -Match 'Key Vault kv-[a-z0-9-]+ \(secret[\s#]+[a-z0-9-]+' -Because 'the health check names the machine''s Key Vault token (its names live in the tool, not here)'
     }
 
     It '.github/workflows/si-preview-prepublish.yml exists + parses' {

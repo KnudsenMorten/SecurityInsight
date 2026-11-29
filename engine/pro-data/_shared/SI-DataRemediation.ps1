@@ -213,6 +213,8 @@ function Get-SIDataRemediationSql {
         FindingId ranges, each its own statement): sidata.Remediation and sidata.RemediationAsset replaced and
         Collection.RemediationAt stamped -- one transaction for the two tables, so a page reads the old set or the new one.
         Answers the number of remediations. -NoType: the kind is not read from the finding's JSON (tests).
+        #1480 the risk sums (RiskRemoved, the asset's risk) are EXACT: decimal(38,10), then float -- the same bits in whatever
+        order SQL adds (as the summary groups and What changed, #1334), so the scoped rebuild of a few fixes equals this one.
     #>
     param([switch]$NoType, [int]$TopAssets = $script:SIRemediationTopAssets)
     $parts = Get-SIRemediationPartsSql -NoType:$NoType
@@ -251,14 +253,14 @@ SELECT k.RKey, MAX(k.Kind), MAX(k.Fix), MAX(k.Effort), COUNT(DISTINCT k.FixOwner
        COUNT(DISTINCT CASE WHEN k.Ex = 0 THEN k.AssetKey END), COUNT(DISTINCT CASE WHEN k.Ex = 0 AND k.Tier = 0 THEN k.AssetKey END),
        MIN(CASE WHEN k.Ex = 0 THEN k.Tier END), COUNT(DISTINCT k.Rec), SUM(CASE WHEN k.Ex = 0 THEN 1 ELSE 0 END), SUM(CASE WHEN k.Ex = 1 THEN 1 ELSE 0 END),
        SUM(CASE WHEN k.Ex = 0 AND k.Rating = N'Critical' THEN 1 ELSE 0 END), SUM(CASE WHEN k.Ex = 0 AND k.Rating = N'High' THEN 1 ELSE 0 END),
-       SUM(CASE WHEN k.Ex = 0 THEN k.W ELSE 0 END), MAX(k.S), CONVERT(bit, MAX(CONVERT(int, k.Exploit)))
+       CONVERT(float, SUM(CONVERT(decimal(38, 10), CASE WHEN k.Ex = 0 THEN k.W ELSE 0 END))), MAX(k.S), CONVERT(bit, MAX(CONVERT(int, k.Exploit)))
 FROM #k AS k GROUP BY k.RKey;
 -- the most important assets of the collection: tier first (unclassified last), then the most open weighted risk
 CREATE TABLE #a (AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, AssetName NVARCHAR(400) NULL, Tier TINYINT NULL, Risk FLOAT NOT NULL, AssetRank INT NOT NULL);
 INSERT #a (AssetKey, AssetName, Tier, Risk, AssetRank)
 SELECT t.AssetKey, t.AssetName, t.Tier, t.Risk, t.Rn FROM (
     SELECT a.AssetKey, a.AssetName, a.Tier, a.Risk, ROW_NUMBER() OVER (ORDER BY CASE WHEN a.Tier IS NULL THEN 9 ELSE a.Tier END, a.Risk DESC, a.AssetKey) AS Rn
-    FROM (SELECT k.AssetKey, MAX(k.AssetName) AS AssetName, MIN(k.Tier) AS Tier, SUM(k.W) AS Risk FROM #k AS k WHERE k.Ex = 0 AND k.AssetKey IS NOT NULL GROUP BY k.AssetKey) AS a
+    FROM (SELECT k.AssetKey, MAX(k.AssetName) AS AssetName, MIN(k.Tier) AS Tier, CONVERT(float, SUM(CONVERT(decimal(38, 10), k.W))) AS Risk FROM #k AS k WHERE k.Ex = 0 AND k.AssetKey IS NOT NULL GROUP BY k.AssetKey) AS a
 ) AS t WHERE t.Rn <= $TopAssets;
 BEGIN TRAN;
 DELETE FROM sidata.RemediationAsset WHERE CollectionId = @c;
@@ -273,7 +275,7 @@ FROM #r AS r LEFT JOIN #w AS w ON w.RKey = r.RKey;
 DECLARE @n INT = @@ROWCOUNT;
 INSERT sidata.RemediationAsset (CollectionId, AssetRank, FixRank, AssetKey, AssetName, Tier, AssetRisk, RemediationKey, Kind, Fix, Findings, RiskRemoved)
 SELECT @c, s.AssetRank, ROW_NUMBER() OVER (PARTITION BY s.AssetRank ORDER BY s.RiskRemoved DESC, s.RKey), s.AssetKey, s.AssetName, s.Tier, s.Risk, s.RKey, s.Kind, s.Fix, s.Findings, s.RiskRemoved
-FROM (SELECT a.AssetRank, a.AssetKey, a.AssetName, a.Tier, a.Risk, k.RKey, MAX(k.Kind) AS Kind, MAX(k.Fix) AS Fix, COUNT(*) AS Findings, SUM(k.W) AS RiskRemoved
+FROM (SELECT a.AssetRank, a.AssetKey, a.AssetName, a.Tier, a.Risk, k.RKey, MAX(k.Kind) AS Kind, MAX(k.Fix) AS Fix, COUNT(*) AS Findings, CONVERT(float, SUM(CONVERT(decimal(38, 10), k.W))) AS RiskRemoved
       FROM #k AS k JOIN #a AS a ON a.AssetKey = k.AssetKey WHERE k.Ex = 0
       GROUP BY a.AssetRank, a.AssetKey, a.AssetName, a.Tier, a.Risk, k.RKey) AS s;
 UPDATE sidata.Collection SET RemediationAt = SYSUTCDATETIME() WHERE CollectionId = @c;
@@ -281,6 +283,140 @@ COMMIT;
 SELECT @n;
 "@
 }
+
+function Get-SIDataRemediationScopedSql {
+    <#
+        #1480 ONE collection (@CollectionId) whose findings a new merge moved (sidata.MergeScope): only what the merged assets
+        (#sa: every FromKey / ToKey) touch, rebuilt exactly as Get-SIDataRemediationSql builds it.
+          * the merged assets' findings' keys written (the rule of Get-SIDataRemediationKeyRangeSql);
+          * THE TOUCHED FIXES = the keys of every finding on a merged asset (a key is the finding's own, never its asset's):
+            their findings read again (the active ones, by the stored key and the key worked out), each fix's row replaced
+            -- a fix with no active finding left loses its row;
+          * THE TOP ASSETS re-ranked from the table's own rows: the stored assets that are not merged keep their rows, the
+            merged ones are worked out again, ranked in today's order. That is the same as today's ranking when the stored
+            table held every asset (fewer than the top count), or when at least the top count of them rank at or above the
+            lowest stored asset that is not merged (an asset never stored ranked below that one). Otherwise the ranking needs
+            assets never stored: TODAY'S FULL STEP for the collection (RemediationAt cleared, nothing else written; answers -2).
+        The fixes and the top assets in ONE transaction; RemediationAt kept. -1: the collection's remediations are not built
+        (or are older than its context) -- the run's step builds them, as today. Relies on what the scoped path guarantees: a
+        finding not on a merged asset is as the full step last saw it (the build inputs are unchanged).
+    #>
+    param([switch]$NoType, [int]$TopAssets = $script:SIRemediationTopAssets)
+    $parts = Get-SIRemediationPartsSql -NoType:$NoType
+    $partsKey = Get-SIRemediationPartsSql -NoType
+    $key = Get-SIRemediationKeySql
+    @"
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+DECLARE @c int = CONVERT(int, @CollectionId);
+IF NOT EXISTS (SELECT 1 FROM sidata.Collection WHERE CollectionId = @c AND RemediationAt IS NOT NULL AND ContextAt IS NOT NULL AND RemediationAt >= ContextAt) BEGIN SELECT -1; RETURN; END;
+CREATE TABLE #sa (K NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #sa (K) SELECT ms.FromKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @c UNION SELECT ms.ToKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @c;
+-- the merged assets' findings' keys (the key-range rule: active CIs only, only a key that differs)
+UPDATE f SET RemediationKey = x.RKey
+FROM sidata.Finding AS f
+$partsKey
+CROSS APPLY (SELECT $key) AS x
+WHERE f.CollectionId = @c AND f.AssetKey IN (SELECT sa.K FROM #sa AS sa) AND (f.CiLifecycle IS NULL OR f.CiLifecycle = N'active')
+  AND (f.RemediationKey IS NULL OR CONVERT(varbinary(800), f.RemediationKey) <> CONVERT(varbinary(800), x.RKey)) /* one-statement-ok: only the merged assets' findings of one collection (#sa), sought by (CollectionId, AssetKey) */;
+-- the touched fixes: the key of every finding on a merged asset, whatever its CI's lifecycle
+CREATE TABLE #tk (RKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #tk (RKey)
+SELECT DISTINCT x.RKey FROM sidata.Finding AS f
+$partsKey
+CROSS APPLY (SELECT $key) AS x
+WHERE f.CollectionId = @c AND f.AssetKey IN (SELECT sa.K FROM #sa AS sa);
+CREATE TABLE #k (FindingId BIGINT NOT NULL PRIMARY KEY, RKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL, Kind NVARCHAR(32) COLLATE DATABASE_DEFAULT NOT NULL,
+                 Fix NVARCHAR(1000) NULL, AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NULL, AssetName NVARCHAR(400) NULL, Tier TINYINT NULL,
+                 W FLOAT NOT NULL, S FLOAT NULL, Rating NVARCHAR(16) NULL, Ex BIT NOT NULL, Effort TINYINT NULL, FixOwner NVARCHAR(400) COLLATE DATABASE_DEFAULT NULL,
+                 DepartmentId INT NULL, Rec NVARCHAR(256) COLLATE DATABASE_DEFAULT NULL, Exploit BIT NOT NULL, Remedy NVARCHAR(4000) NULL);
+INSERT #k (FindingId, RKey, Kind, Fix, AssetKey, AssetName, Tier, W, S, Rating, Ex, Effort, FixOwner, DepartmentId, Rec, Exploit, Remedy)
+SELECT f.FindingId, x.RKey, x.Kind, NULLIF(x.Fix, N''), f.AssetKey, f.AssetName, f.Tier,
+       ISNULL(f.RiskScoreWeighted, ISNULL(f.RiskScore, 0)), f.RiskScore, f.RiskRating,
+       CASE WHEN f.ExemptionId IS NULL THEN 0 ELSE 1 END,
+       CASE LOWER(LTRIM(RTRIM(f.RemediationEffort))) WHEN N'low' THEN 1 WHEN N'moderate' THEN 2 WHEN N'medium' THEN 2 WHEN N'high' THEN 3 END,
+       LEFT(NULLIF(LTRIM(RTRIM(f.FixOwner)), N''), 400), f.DepartmentId, LEFT(COALESCE(f.Cve, f.ConfigurationId), 256), ISNULL(f.HasExploit, 0),
+       LEFT(NULLIF(LTRIM(RTRIM(f.FixRemediation)), N''), 4000)
+FROM sidata.Finding AS f
+$parts
+CROSS APPLY (SELECT $key) AS x
+WHERE f.CollectionId = @c AND (f.CiLifecycle IS NULL OR f.CiLifecycle = N'active')
+  AND f.RemediationKey IN (SELECT tk.RKey FROM #tk AS tk) AND x.RKey IN (SELECT tk.RKey FROM #tk AS tk);
+-- THE TOP ASSETS from the table's own rows: the stored assets not merged, and the merged ones worked out again
+SELECT DISTINCT r.AssetRank, r.AssetKey, r.AssetName, r.Tier, r.AssetRisk INTO #oa FROM sidata.RemediationAsset AS r WHERE r.CollectionId = @c;
+DECLARE @nOld INT = (SELECT COUNT(*) FROM #oa);
+CREATE TABLE #ca (AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL, AssetName NVARCHAR(400) NULL, Tier TINYINT NULL, Risk FLOAT NOT NULL, Src TINYINT NOT NULL, OldRank INT NULL);
+INSERT #ca SELECT o.AssetKey, o.AssetName, o.Tier, o.AssetRisk, 0, o.AssetRank FROM #oa AS o WHERE o.AssetKey NOT IN (SELECT sa.K FROM #sa AS sa);
+INSERT #ca SELECT k.AssetKey, MAX(k.AssetName), MIN(k.Tier), CONVERT(float, SUM(CONVERT(decimal(38, 10), k.W))), 1, NULL FROM #k AS k WHERE k.Ex = 0 AND k.AssetKey IS NOT NULL AND k.AssetKey IN (SELECT sa.K FROM #sa AS sa) GROUP BY k.AssetKey;
+SELECT ca.*, ROW_NUMBER() OVER (ORDER BY CASE WHEN ca.Tier IS NULL THEN 9 ELSE ca.Tier END, ca.Risk DESC, ca.AssetKey) AS Rn INTO #cr FROM #ca AS ca;
+IF @nOld >= $TopAssets AND ISNULL((SELECT MAX(cr.Rn) FROM #cr AS cr WHERE cr.Src = 0), 0) < $TopAssets
+BEGIN
+    -- the ranking needs assets the table never held: today's full step for the collection
+    UPDATE sidata.Collection SET RemediationAt = NULL WHERE CollectionId = @c;
+    SELECT -2; RETURN;
+END;
+-- the fix text of each remediation: the most risky finding's own words
+CREATE TABLE #w (RKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, Remedy NVARCHAR(4000) NULL);
+INSERT #w (RKey, Remedy)
+SELECT r.RKey, r.Remedy FROM (SELECT k.RKey, k.Remedy, ROW_NUMBER() OVER (PARTITION BY k.RKey ORDER BY CASE WHEN k.Remedy IS NULL THEN 1 ELSE 0 END, k.W DESC, k.FindingId) AS Rn FROM #k AS k) AS r WHERE r.Rn = 1;
+CREATE TABLE #r (RKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, Kind NVARCHAR(32) NOT NULL, Fix NVARCHAR(1000) NULL, Effort TINYINT NULL,
+                 Owners INT NOT NULL, FixOwner NVARCHAR(400) NULL, Depts INT NOT NULL, DepartmentId INT NULL, Assets INT NOT NULL, Tier0Assets INT NOT NULL,
+                 BestTier TINYINT NULL, Recs INT NOT NULL, Findings INT NOT NULL, Exempted INT NOT NULL, Crit INT NOT NULL, High INT NOT NULL,
+                 RiskRemoved FLOAT NOT NULL, MaxRisk FLOAT NULL, Exploit BIT NOT NULL);
+INSERT #r
+SELECT k.RKey, MAX(k.Kind), MAX(k.Fix), MAX(k.Effort), COUNT(DISTINCT k.FixOwner), MAX(k.FixOwner), COUNT(DISTINCT k.DepartmentId), MAX(k.DepartmentId),
+       COUNT(DISTINCT CASE WHEN k.Ex = 0 THEN k.AssetKey END), COUNT(DISTINCT CASE WHEN k.Ex = 0 AND k.Tier = 0 THEN k.AssetKey END),
+       MIN(CASE WHEN k.Ex = 0 THEN k.Tier END), COUNT(DISTINCT k.Rec), SUM(CASE WHEN k.Ex = 0 THEN 1 ELSE 0 END), SUM(CASE WHEN k.Ex = 1 THEN 1 ELSE 0 END),
+       SUM(CASE WHEN k.Ex = 0 AND k.Rating = N'Critical' THEN 1 ELSE 0 END), SUM(CASE WHEN k.Ex = 0 AND k.Rating = N'High' THEN 1 ELSE 0 END),
+       CONVERT(float, SUM(CONVERT(decimal(38, 10), CASE WHEN k.Ex = 0 THEN k.W ELSE 0 END))), MAX(k.S), CONVERT(bit, MAX(CONVERT(int, k.Exploit)))
+FROM #k AS k GROUP BY k.RKey;
+-- the new top assets' rows: a stored asset keeps its fix rows under its new rank, a merged one's are worked out again
+CREATE TABLE #nr (AssetRank INT NOT NULL, FixRank BIGINT NOT NULL, AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL, AssetName NVARCHAR(400) NULL, Tier TINYINT NULL, AssetRisk FLOAT NULL,
+                  RemediationKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL, Kind NVARCHAR(32) NULL, Fix NVARCHAR(1000) NULL, Findings INT NULL, RiskRemoved FLOAT NULL);
+INSERT #nr
+SELECT cr.Rn, r.FixRank, r.AssetKey, r.AssetName, r.Tier, r.AssetRisk, r.RemediationKey, r.Kind, r.Fix, r.Findings, r.RiskRemoved
+FROM #cr AS cr JOIN sidata.RemediationAsset AS r ON r.CollectionId = @c AND r.AssetRank = cr.OldRank
+WHERE cr.Src = 0 AND cr.Rn <= $TopAssets;
+INSERT #nr
+SELECT s.Rn, ROW_NUMBER() OVER (PARTITION BY s.Rn ORDER BY s.RiskRemoved DESC, s.RKey), s.AssetKey, s.AssetName, s.Tier, s.Risk, s.RKey, s.Kind, s.Fix, s.Findings, s.RiskRemoved
+FROM (SELECT cr.Rn, cr.AssetKey, cr.AssetName, cr.Tier, cr.Risk, k.RKey, MAX(k.Kind) AS Kind, MAX(k.Fix) AS Fix, COUNT(*) AS Findings, CONVERT(float, SUM(CONVERT(decimal(38, 10), k.W))) AS RiskRemoved
+      FROM #k AS k JOIN #cr AS cr ON cr.AssetKey = k.AssetKey AND cr.Src = 1 AND cr.Rn <= $TopAssets WHERE k.Ex = 0
+      GROUP BY cr.Rn, cr.AssetKey, cr.AssetName, cr.Tier, cr.Risk, k.RKey) AS s;
+BEGIN TRAN;
+DELETE FROM sidata.Remediation WHERE CollectionId = @c AND RemediationKey IN (SELECT tk.RKey FROM #tk AS tk);
+INSERT sidata.Remediation (CollectionId, RemediationKey, Kind, Fix, WhatToDo, Effort, FixOwner, DepartmentId, Departments, Assets, Tier0Assets, BestTier,
+                           Recommendations, Findings, ExemptedFindings, CriticalFindings, HighFindings, RiskRemoved, MaxRiskScore, HasExploit, Status)
+SELECT @c, r.RKey, r.Kind, r.Fix, w.Remedy, CASE r.Effort WHEN 1 THEN N'Low' WHEN 2 THEN N'Moderate' WHEN 3 THEN N'High' END,
+       CASE WHEN r.Owners = 1 THEN r.FixOwner WHEN r.Owners > 1 THEN CONCAT(N'several (', r.Owners, N')') END,
+       CASE WHEN r.Depts = 1 THEN r.DepartmentId END, r.Depts, r.Assets, r.Tier0Assets, r.BestTier, r.Recs, r.Findings, r.Exempted, r.Crit, r.High,
+       r.RiskRemoved, r.MaxRisk, r.Exploit, CASE WHEN r.Findings = 0 THEN N'exempted' ELSE N'open' END
+FROM #r AS r LEFT JOIN #w AS w ON w.RKey = r.RKey;
+DECLARE @n INT = @@ROWCOUNT;
+DELETE FROM sidata.RemediationAsset WHERE CollectionId = @c;
+INSERT sidata.RemediationAsset (CollectionId, AssetRank, FixRank, AssetKey, AssetName, Tier, AssetRisk, RemediationKey, Kind, Fix, Findings, RiskRemoved)
+SELECT @c, AssetRank, FixRank, AssetKey, AssetName, Tier, AssetRisk, RemediationKey, Kind, Fix, Findings, RiskRemoved FROM #nr;
+COMMIT;
+SELECT @n;
+"@
+}
+
+function Invoke-SIDataRemediationsScoped {
+    <# #1480 The scoped remediations step for ONE collection whose findings a new merge moved (Get-SIDataRemediationScopedSql).
+       Throws on a failure (the collection then takes today's full path). Answers the statement's answer (-2: the top assets
+       needed today's full step, which the run's step then does). #>
+    param([Parameter(Mandatory)]$Scope, [switch]$NoType, [int]$TopAssets = $script:SIRemediationTopAssets)
+    $i = $Scope.Invoke
+    if ([int](& $i (Get-SIDataRemediationSchemaCheckSql) @{} 'scalar') -ne 1) { return }
+    & $i (Get-SIDataRemediationScopedSql -NoType:$NoType -TopAssets $TopAssets) @{ CollectionId = [string][int]$Scope.CollectionId } 'scalar'
+}
+
+function Register-SIDataScopedStepsRemediation {
+    <# #1480 This file's scoped step, registered with the scoped re-derive (SI-DataScopedRederive.ps1 calls every
+       Register-SIDataScopedSteps* function once it is loaded). #>
+    if (-not (Get-Command -Name Register-SIDataScopedStep -ErrorAction SilentlyContinue)) { return }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataRemediations' -Block { param($Scope) $null = Invoke-SIDataRemediationsScoped -Scope $Scope }
+}
+Register-SIDataScopedStepsRemediation
 
 function Invoke-SIDataRemediations {
     <#

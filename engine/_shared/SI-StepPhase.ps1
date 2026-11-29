@@ -54,6 +54,205 @@ function Write-SIStepPhase {
 }
 
 # =====================================================================================================================
+#  #1489 THE DATABASE'S PEAK PER PHASE: the highest data-read and log-write percent of its tier the database reached while a
+#  phase ran, as two more rows of the phase ('<phase>: peak data read %' / '<phase>: peak log write %'; [Rows] = the percent
+#  rounded up, Seconds = the window the peak covers). Measurement only: it never changes a row of product data and never
+#  fails a step. Where it comes from (cheapest first):
+#    1. sys.dm_db_resource_stats through the step's data seam (Azure SQL only -- engine edition 5; one row per 15 s, kept
+#       about an hour): the phase's window plus one row;
+#    2. a phase longer than the view keeps, or a view that is refused: the database's Azure Monitor metrics through ARM
+#       (physical_data_read_percent, log_write_percent; Maximum per minute over the phase's own window -- the read the SQL
+#       pacing makes, SI-SqlPacing.ps1), when the seam names its database (SISqlTarget) and the install's subscription and
+#       resource group are known;
+#    3. neither (a local SQL Server, no right, no ARM): no peak rows.
+#  A seam that answered "not Azure SQL" / "refused" is not asked again in this process (one statement per seam at most).
+#  Review 2026-11-28 (stability first): a refused view ANSWERS a row (Refused = 1: the right is probed and the read is in a
+#  TRY/CATCH) -- the statement never raises, so the run's data seam never clears its connection pool for a measurement; the
+#  ARM read is ONE attempt with a short timeout, and the first one that fails turns it off for the rest of the run (the
+#  process): that phase writes no peak rows and the run says it once (INFO).
+# =====================================================================================================================
+$script:SIStepPhasePeakSeams = New-Object 'System.Runtime.CompilerServices.ConditionalWeakTable[object,object]'
+
+function Get-SIStepPhasePeakDmvSql {
+    <# PURE. The peak of the newest @Seconds (+15) of sys.dm_db_resource_stats, one row: EngineEdition, DataRead, LogWrite,
+       Samples, KeptSeconds (how far back the view reaches), Refused (1 = the identity may not read the view, or the read
+       failed -- answered as a row, never raised). Any engine but Azure SQL Database answers its edition only.
+       -AnyEngine (tests only): the edition check left out, so a SQL Server runs the refusal path. #>
+    param([switch]$AnyEngine)
+    $edition = if ($AnyEngine) { 'DECLARE @e int = 5;' } else { "DECLARE @e int = CONVERT(int, SERVERPROPERTY('EngineEdition'));" }
+    $edition + "`n" + @'
+SET NOCOUNT ON;
+IF @e <> 5
+BEGIN
+    SELECT @e AS EngineEdition, CAST(NULL AS float) AS DataRead, CAST(NULL AS float) AS LogWrite, 0 AS Samples, 0 AS KeptSeconds, 0 AS Refused;
+    RETURN;
+END
+IF ISNULL(HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'VIEW DATABASE STATE'), 0) = 0 AND ISNULL(HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'), 0) = 0
+BEGIN
+    SELECT 5 AS EngineEdition, CAST(NULL AS float) AS DataRead, CAST(NULL AS float) AS LogWrite, 0 AS Samples, 0 AS KeptSeconds, 1 AS Refused;
+    RETURN;
+END
+BEGIN TRY
+EXEC sp_executesql N'SELECT 5 AS EngineEdition, MAX(CASE WHEN r.end_time > DATEADD(second, -(@s + 15), SYSUTCDATETIME()) THEN r.avg_data_io_percent END) AS DataRead,
+       MAX(CASE WHEN r.end_time > DATEADD(second, -(@s + 15), SYSUTCDATETIME()) THEN r.avg_log_write_percent END) AS LogWrite,
+       SUM(CASE WHEN r.end_time > DATEADD(second, -(@s + 15), SYSUTCDATETIME()) THEN 1 ELSE 0 END) AS Samples,
+       ISNULL(DATEDIFF(second, MIN(r.end_time), SYSUTCDATETIME()), 0) AS KeptSeconds, 0 AS Refused
+FROM sys.dm_db_resource_stats AS r;', N'@s int', @s = @Seconds;
+END TRY
+BEGIN CATCH
+    SELECT 5 AS EngineEdition, CAST(NULL AS float) AS DataRead, CAST(NULL AS float) AS LogWrite, 0 AS Samples, 0 AS KeptSeconds, 1 AS Refused;
+END CATCH
+'@
+}
+
+function New-SIStepPhasePeakArm {
+    <# The default ARM read of the metrics: ONE attempt, -TimeoutSec (default 15) -- never the platform retries of a long
+       read (a 429 there waits and retries); $null when there is no ARM client in this process. #>
+    param([int]$TimeoutSec = 15)
+    if (-not (Get-Command -Name Invoke-SIAzRestRequest -ErrorAction SilentlyContinue)) { return $null }
+    $script:SIStepPhasePeakArmTimeout = $TimeoutSec
+    { param($Path)
+        $r = Invoke-SIAzRestRequest -Method GET -Uri ('https://management.azure.com' + $Path) -MaxAttempts 1 -TimeoutSec $script:SIStepPhasePeakArmTimeout -What 'the database''s load metrics'
+        if (-not $r -or [string]::IsNullOrWhiteSpace([string]$r.Content)) { return $null }
+        $r.Content | ConvertFrom-Json }
+}
+
+function Get-SIStepPhasePeakArmPath {
+    <# PURE. The ARM metrics path of one database over [-FromUtc, -ToUtc]: Maximum per minute of the data read and the log write. #>
+    param([Parameter(Mandatory)][string]$Subscription, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Server,
+          [Parameter(Mandatory)][string]$Database, [Parameter(Mandatory)][datetime]$FromUtc, [Parameter(Mandatory)][datetime]$ToUtc)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $short = ($Server.Trim() -split '\.')[0]
+    $span = '{0}/{1}' -f $FromUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', $inv), $ToUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', $inv)
+    '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.Sql/servers/{2}/databases/{3}/providers/Microsoft.Insights/metrics?api-version=2023-10-01&metricnames=physical_data_read_percent,log_write_percent&timespan={4}&interval=PT1M&aggregation=Maximum' -f $Subscription.Trim(), $ResourceGroup.Trim(), $short, $Database.Trim(), $span
+}
+
+function ConvertFrom-SIStepPhasePeakMetrics {
+    <# PURE. An ARM metrics answer -> @{ DataRead; LogWrite } (the highest 'maximum' -- else 'average' -- of each over the
+       whole window; $null for a metric with no value), or $null when neither carries one. #>
+    param($Metrics)
+    if ($null -eq $Metrics -or -not $Metrics.PSObject.Properties['value']) { return $null }
+    $hi = @{}
+    foreach ($m in @($Metrics.value)) {
+        if ($null -eq $m) { continue }
+        $name = ''; try { $name = [string]$m.name.value } catch { $name = '' }
+        foreach ($ts in @($m.timeseries)) {
+            foreach ($d in @($ts.data)) {
+                if ($null -eq $d) { continue }
+                $x = $null
+                foreach ($k in 'maximum', 'average') { if ($d.PSObject.Properties[$k] -and $null -ne $d.$k) { $x = [double]$d.$k; break } }
+                if ($null -ne $x -and (-not $hi.ContainsKey($name) -or $x -gt [double]$hi[$name])) { $hi[$name] = $x }
+            }
+        }
+    }
+    if (-not $hi.ContainsKey('physical_data_read_percent') -and -not $hi.ContainsKey('log_write_percent')) { return $null }
+    [pscustomobject]@{ DataRead = $(if ($hi.ContainsKey('physical_data_read_percent')) { [double]$hi['physical_data_read_percent'] } else { $null })
+                       LogWrite = $(if ($hi.ContainsKey('log_write_percent')) { [double]$hi['log_write_percent'] } else { $null }) }
+}
+
+function Read-SIStepPhaseDbPeak {
+    <#
+        The database's peak data read and log write over the newest -Seconds (the phase that just ended). -Invoke: the step's
+        DATA seam (sql, params, mode 'rows'); -Arm { param($Path) } -> the ARM answer (default: never under
+        Pester -- New-SIStepPhasePeakArm: one attempt, a short timeout); -Log { param($Level, $Text) } (the one line when the
+        ARM read fails); -NowUtc (tests). NEVER throws. Returns @{ DataRead; LogWrite; WindowSeconds; Source ('database' |
+        'metrics') } or $null when nothing could be read (or the ARM read of this phase failed).
+    #>
+    param([scriptblock]$Invoke, [double]$Seconds = 0, [scriptblock]$Arm, [scriptblock]$Log, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        if (-not $Invoke) { return $null }
+        # made on first use in whichever scope calls (this file is also dot-sourced inside a function)
+        if ($null -eq $script:SIStepPhasePeakSeams) { $script:SIStepPhasePeakSeams = New-Object 'System.Runtime.CompilerServices.ConditionalWeakTable[object,object]' }
+        $st = $null
+        if (-not $script:SIStepPhasePeakSeams.TryGetValue($Invoke, [ref]$st)) { $st = @{ NotAzure = $false; DmvOff = $false; ArmOff = $false }; $script:SIStepPhasePeakSeams.Add($Invoke, $st) }
+        $sec = [Math]::Max(0.0, $Seconds)
+        $get = { param($r, $k) $v = $null; if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($k)) { $v = $r[$k] } } elseif ($null -ne $r -and $r.PSObject.Properties[$k]) { $v = $r.$k }; if ($v -is [System.DBNull]) { $null } else { $v } }
+        $dmv = $null
+        if (-not $st.NotAzure -and -not $st.DmvOff) {
+            try {
+                $r = @(& $Invoke (Get-SIStepPhasePeakDmvSql) @{ Seconds = [int][Math]::Min([double][int]::MaxValue - 16, [Math]::Ceiling($sec)) } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                $ed = & $get $r 'EngineEdition'
+                if ($null -ne $ed -and [int]$ed -ne 5) { $st.NotAzure = $true; return $null }
+                # refused (no right, or the read failed inside the statement): answered as a row -- the view is not asked again
+                $rf = & $get $r 'Refused'
+                if ($null -ne $rf -and [int]$rf -eq 1) { $st.DmvOff = $true; $r = $null }
+                if ($null -ne $r -and [long](& $get $r 'Samples') -gt 0) {
+                    $dmv = [pscustomobject]@{ DataRead = (& $get $r 'DataRead'); LogWrite = (& $get $r 'LogWrite'); WindowSeconds = [Math]::Round([Math]::Min($sec + 15, [double](& $get $r 'KeptSeconds')), 1); Source = 'database' }
+                }
+            } catch { $st.DmvOff = $true }
+        }
+        if ($st.NotAzure) { return $null }
+        # the view covers the whole phase: its peak is the answer (no ARM call)
+        if ($dmv -and [double]$dmv.WindowSeconds -ge $sec) { return $dmv }
+        # the ARM read failed once in this run (the process): not tried again -- the view's newest hour, as when ARM is off
+        if (-not $st.ArmOff -and -not $script:SIStepPhasePeakArmOff) {
+            if (-not $Arm -and -not (Get-Module -Name Pester)) { $Arm = New-SIStepPhasePeakArm }
+            $tgt = if ($Invoke.PSObject.Properties['SISqlTarget']) { $Invoke.SISqlTarget } else { $null }
+            $sub = @([string]$env:SI_FLOW_SUBSCRIPTIONID, [string]$global:SI_AzSubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
+            $rg = @([string]$env:SI_FLOW_RESOURCEGROUP, [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
+            if (-not $Arm -or -not $tgt -or -not "$($tgt.Server)".Trim() -or -not "$($tgt.Database)".Trim() -or -not "$sub".Trim() -or -not "$rg".Trim()) { $st.ArmOff = $true }
+            else {
+                try {
+                    $to = $NowUtc.ToUniversalTime(); $from = $to.AddSeconds(-[Math]::Max(60.0, $sec + 60))
+                    $m = ConvertFrom-SIStepPhasePeakMetrics -Metrics (& $Arm (Get-SIStepPhasePeakArmPath -Subscription $sub -ResourceGroup $rg -Server ([string]$tgt.Server) -Database ([string]$tgt.Database) -FromUtc $from -ToUtc $to))
+                    if ($m) { return [pscustomobject]@{ DataRead = $m.DataRead; LogWrite = $m.LogWrite; WindowSeconds = [Math]::Round(($to - $from).TotalSeconds, 1); Source = 'metrics' } }
+                } catch {
+                    # ONE attempt per phase: a failure turns ARM off for the rest of the run, this phase writes no peak rows,
+                    # and the run says it once
+                    $script:SIStepPhasePeakArmOff = $true
+                    if ($Log) { try { & $Log 'INFO' ('database load: the Azure metrics of the database could not be read ({0}) -- the peak data read and log write of the longer phases are not recorded for the rest of this run; the run goes on' -f $_.Exception.Message) } catch { } }
+                    return $null
+                }
+            }
+        }
+        # the view's newest hour is still better than nothing: its window says how much of the phase it covers
+        $dmv
+    } catch { $null }
+}
+
+function Get-SIStepPhasePeakName {
+    <# PURE. The phase name of a peak row: '<phase>: peak data read %' / '<phase>: peak log write %' -- the phase cut so the
+       suffix always fits cfg.StepPhaseTime.Phase (128 characters). -What: DataRead | LogWrite. #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Phase, [Parameter(Mandatory)][ValidateSet('DataRead', 'LogWrite')][string]$What)
+    $sfx = if ($What -eq 'DataRead') { ': peak data read %' } else { ': peak log write %' }
+    $p = [string]$Phase; if ($p.Length -gt (128 - $sfx.Length)) { $p = $p.Substring(0, 128 - $sfx.Length) }
+    $p + $sfx
+}
+
+function Write-SIStepPhaseDbPeak {
+    <#
+        #1489 The phase's database peak as its two rows (Write-SIStepPhase through -Invoke, the step's phase seam), read
+        through -Read (the step's DATA seam; Read-SIStepPhaseDbPeak). NEVER throws. Returns the peak ($null = nothing read,
+        nothing written) so the caller may say it in its timing line.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Read, [Parameter(Mandatory)][string]$Job, [Parameter(Mandatory)][string]$Phase,
+          [double]$Seconds = 0, [scriptblock]$Arm, [scriptblock]$Log, [string]$Execution = [string]$env:CONTAINER_APP_JOB_EXECUTION_NAME)
+    try {
+        if (-not $Read) { $Read = $Invoke }
+        $pk = Read-SIStepPhaseDbPeak -Invoke $Read -Seconds $Seconds -Arm $Arm -Log $Log
+        if (-not $pk) { return $null }
+        foreach ($w in 'DataRead', 'LogWrite') {
+            $v = $pk.$w
+            if ($null -eq $v) { continue }
+            $null = Write-SIStepPhase -Invoke $Invoke -Job $Job -Phase (Get-SIStepPhasePeakName -Phase $Phase -What $w) -Seconds ([double]$pk.WindowSeconds) -Rows ([long][Math]::Ceiling([double]$v)) -Execution $Execution
+        }
+        $pk
+    } catch { $null }
+}
+
+function Format-SIStepPhasePeakText {
+    <# PURE. ', database peak data read 97 %, log write 99 %' (the parts known), or '' for no peak. #>
+    param($Peak)
+    if (-not $Peak) { return '' }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $p = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $Peak.DataRead) { $p.Add([string]::Format($inv, 'data read {0:0} %', [Math]::Ceiling([double]$Peak.DataRead))) }
+    if ($null -ne $Peak.LogWrite) { $p.Add([string]::Format($inv, 'log write {0:0} %', [Math]::Ceiling([double]$Peak.LogWrite))) }
+    if ($p.Count -eq 0) { return '' }
+    'database peak ' + ($p -join ', ')
+}
+
+# =====================================================================================================================
 #  A STEP'S PROGRESS (cfg.StepProgress, one row per job execution). Two writers, one row:
 #   * its newest SIGN OF PROGRESS (owner 2026-10-29: "a stuck step is seen after days, not hours") -- every batch a long
 #     step writes moves it (Invoke-SISqlPacing), at most every few minutes; the heartbeat and the pipeline runner read it

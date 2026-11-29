@@ -347,7 +347,8 @@ function Invoke-SISummaryGrouping {
                     $a = @{ G = $g.Id; C = $counted; K = $k; Label = $null; M = @{}; A = @{} }
                     foreach ($at in @($g.Attributes)) {
                         $a.A[$at.Id] = switch ($at.Op) {
-                            'list' { , [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
+                            # #1473 one value per spelling class (ignoring case), its ordinal-first spelling
+                            'list' { , [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase) }
                             'first' { @{ Rank = [int]::MaxValue; V = $null } }
                             default { $null }
                         }
@@ -363,9 +364,11 @@ function Invoke-SISummaryGrouping {
                     # #1358 the key's one spelling: the ordinal-first of the group's spellings (the SQL's MIN under a binary collation)
                     for ($ki = 0; $ki -lt 3; $ki++) { if ([string]::CompareOrdinal([string]$k[$ki], [string]$a.K[$ki]) -lt 0) { $a.K[$ki] = [string]$k[$ki] } }
                 }
+                # #1473 THE ONE SPELLING of a label / max / min / first / list value: the largest (smallest) ignoring case, as
+                # before, and among the spellings that are equal ignoring case the ordinal-first -- never the first one met
                 if ($g.LabelField) {
                     $lv = [string]$vals[$g.LabelField]
-                    if ($null -eq $a.Label -or [string]::Compare($lv, $a.Label, [StringComparison]::OrdinalIgnoreCase) -gt 0) { $a.Label = $lv }
+                    if (Test-SISummaryGroupingBetter -New $lv -Old $a.Label -Larger) { $a.Label = $lv }
                 }
                 # the attributes: the empty text / no date never counts (the SQL's NULLIF)
                 foreach ($at in @($g.Attributes)) {
@@ -373,13 +376,15 @@ function Invoke-SISummaryGrouping {
                     if ($null -eq $v -or ([string]$v) -eq '') { continue }
                     $v = [string]$v
                     switch ($at.Op) {
-                        'max' { if ($null -eq $a.A[$at.Id] -or [string]::Compare($v, $a.A[$at.Id], [StringComparison]::OrdinalIgnoreCase) -gt 0) { $a.A[$at.Id] = $v } }
-                        'min' { if ($null -eq $a.A[$at.Id] -or [string]::Compare($v, $a.A[$at.Id], [StringComparison]::OrdinalIgnoreCase) -lt 0) { $a.A[$at.Id] = $v } }
-                        'list' { [void]$a.A[$at.Id].Add($v) }
+                        'max' { if (Test-SISummaryGroupingBetter -New $v -Old $a.A[$at.Id] -Larger) { $a.A[$at.Id] = $v } }
+                        'min' { if (Test-SISummaryGroupingBetter -New $v -Old $a.A[$at.Id]) { $a.A[$at.Id] = $v } }
+                        'list' { $d = $a.A[$at.Id]; $was = $null; if (-not $d.TryGetValue($v, [ref]$was) -or [string]::CompareOrdinal($v, $was) -lt 0) { $d[$v] = $v } }
                         'first' {
                             $rank = 1000; for ($i = 0; $i -lt $at.Order.Count; $i++) { if ([string]::Equals($at.Order[$i], $v, [StringComparison]::OrdinalIgnoreCase)) { $rank = $i + 1; break } }
                             $cur = $a.A[$at.Id]
-                            if ($rank -lt $cur.Rank -or ($rank -eq 1000 -and $cur.Rank -eq 1000 -and [string]::Compare($v, $cur.V, [StringComparison]::OrdinalIgnoreCase) -gt 0)) { $cur.Rank = $rank; $cur.V = $v }
+                            # a ranked value is the definition's own word (the SQL answers the order's literal)
+                            if ($rank -lt $cur.Rank) { $cur.Rank = $rank; $cur.V = $(if ($rank -lt 1000) { [string]$at.Order[$rank - 1] } else { $v }) }
+                            elseif ($rank -eq 1000 -and $cur.Rank -eq 1000 -and (Test-SISummaryGroupingBetter -New $v -Old $cur.V -Larger)) { $cur.V = $v }
                         }
                     }
                 }
@@ -414,6 +419,17 @@ function Invoke-SISummaryGrouping {
     }
 }
 
+function Test-SISummaryGroupingBetter {
+    <# PURE. #1473 Whether -New replaces -Old as a group's value: larger (-Larger) / smaller ignoring case, or equal ignoring
+       case and ordinal-first (the SQL's TOP (1) ... ORDER BY the value, then its Latin1_General_100_BIN2 spelling). #>
+    param([string]$New, $Old, [switch]$Larger)
+    if ($null -eq $Old) { return $true }
+    $c = [string]::Compare($New, [string]$Old, [StringComparison]::OrdinalIgnoreCase)
+    if ($c -eq 0) { return ([string]::CompareOrdinal($New, [string]$Old) -lt 0) }
+    if ($Larger) { return ($c -gt 0) }
+    $c -lt 0
+}
+
 function Get-SISummaryGroupingAttributesJson {
     <# PURE. One group's attributes as the compact JSON the SQL path stores (FOR JSON PATH, WITHOUT_ARRAY_WRAPPER): a property
        per attribute in the definition's order, an attribute without a value left out, a list = its first 'max' distinct values
@@ -424,7 +440,7 @@ function Get-SISummaryGroupingAttributesJson {
     foreach ($at in $Grouping.Attributes) {
         $v = $Values[$at.Id]
         switch ($at.Op) {
-            'list' { $items = @($v | Sort-Object { $_ } -Culture ([Globalization.CultureInfo]::InvariantCulture) | Select-Object -First $at.Max); if ($items.Count) { $o[$at.Id] = $items -join '; ' } }
+            'list' { $items = @(@($v.Values) | Sort-Object { $_ } -Culture ([Globalization.CultureInfo]::InvariantCulture) | Select-Object -First $at.Max); if ($items.Count) { $o[$at.Id] = $items -join '; ' } }
             'first' { if ($null -ne $v.V) { $o[$at.Id] = [string]$v.V } }
             default { if ($null -ne $v) { $o[$at.Id] = [string]$v } }
         }
@@ -484,6 +500,39 @@ function Get-SISummaryGroupingSqlText {
             'sum' { if ($cond) { "CONVERT(float, SUM(CONVERT(decimal(38, 10), CASE WHEN $cond THEN $val END)))" } else { "CONVERT(float, SUM(CONVERT(decimal(38, 10), $val)))" } }
         }
     }
+    # #1468 the two levels (see below) -- #1474 with the two variants folded into level 1: per measure its level-1 columns
+    # over the findings -- a<n> over every finding, c<n> over the counted ones (the findings without an exemption mark,
+    # $ex: exactly the rows the counted variant always kept) -- and its level-2 expression over the level-1 rows r, where
+    # v.Counted picks the variant's column ($pick) and r.d = the level's distinct field
+    $ex = "f.x_$($Plan.Exempted) = N'0'"
+    $pick = { param($n) "CASE WHEN v.Counted = 0 THEN r.a$n ELSE r.c$n END" }
+    # -Lifecycle has one variant (every finding the lifecycle view counts): its level 1 carries the every-finding columns only
+    $singleVariant = [bool]$Lifecycle
+    if ($singleVariant) { $pick = { param($n) "r.a$n" } }
+    $dFields = @($Plan.Measures | Where-Object { $_.Op -eq 'countDistinct' } | ForEach-Object { $_.Field } | Select-Object -Unique)
+    $mL1 = @{}; $mL2 = @{}; $mi = 0; $ctr = 0
+    foreach ($m in $Plan.Measures) {
+        $mi++
+        $cond = if ($m.WhereField) { "f.x_{0} = N'{1}'" -f $m.WhereField, $m.WhereEquals.Replace("'", "''") } else { '' }
+        $cc = if ($cond) { "$ex AND $cond" } else { $ex }
+        $val = if ($m.Field) { 'f.x_' + $m.Field } else { '' }
+        $aE = ''; $cE = ''
+        switch ($m.Op) {
+            'count' { $aE = $(if ($cond) { "SUM(CASE WHEN $cond THEN 1 ELSE 0 END)" } else { 'COUNT(*)' }); $cE = "SUM(CASE WHEN $cc THEN 1 ELSE 0 END)"; $mL2[$m.Id] = 'SUM({0})' -f (& $pick $mi) }
+            'max' { $aE = $(if ($cond) { "MAX(CASE WHEN $cond THEN $val END)" } else { "MAX($val)" }); $cE = "MAX(CASE WHEN $cc THEN $val END)"; $mL2[$m.Id] = 'MAX({0})' -f (& $pick $mi) }
+            'min' { $aE = $(if ($cond) { "MIN(CASE WHEN $cond THEN $val END)" } else { "MIN($val)" }); $cE = "MIN(CASE WHEN $cc THEN $val END)"; $mL2[$m.Id] = 'MIN({0})' -f (& $pick $mi) }
+            # the exact sum of the exact partial sums: the same decimal(38,10) value, the same float
+            'sum' { $aE = $(if ($cond) { "SUM(CONVERT(decimal(38, 10), CASE WHEN $cond THEN $val END))" } else { "SUM(CONVERT(decimal(38, 10), $val))" }); $cE = "SUM(CONVERT(decimal(38, 10), CASE WHEN $cc THEN $val END))"; $mL2[$m.Id] = 'CONVERT(float, SUM({0}))' -f (& $pick $mi) }
+            # COUNT(DISTINCT [CASE WHEN cond THEN] NULLIF(x, N'') [END]) = the level-1 rows (one per class of x) of the variant
+            # (level 2 keeps for the counted one only the rows with a counted finding: r.nc > 0) whose x is not empty [and at
+            # least one of whose findings of the variant meets cond]
+            'countDistinct' {
+                if ($cond) { $aE = "MAX(CASE WHEN $cond THEN 1 ELSE 0 END)"; $cE = "MAX(CASE WHEN $cc THEN 1 ELSE 0 END)" }
+                $mL2[$m.Id] = $(if ($cond) { "SUM(CASE WHEN NULLIF(r.d, N'') IS NOT NULL AND $(& $pick $mi) = 1 THEN 1 ELSE 0 END)" } else { "SUM(CASE WHEN NULLIF(r.d, N'') IS NOT NULL THEN 1 ELSE 0 END)" })
+            }
+        }
+        $mL1[$m.Id] = $(if (-not $aE) { '' } elseif ($singleVariant) { "$aE AS a$mi" } else { "$aE AS a$mi, $cE AS c$mi" })
+    }
     $akIns = New-Object System.Collections.Generic.List[string]
     $ins = foreach ($g in $Groupings) {
         # a tokens key (#812): each distinct trimmed token of the finding's list, cut to the field's 'max' -- the finding stands
@@ -520,6 +569,7 @@ FROM #fx AS f$apply;
 "@)
             $wc = "($wc) AND EXISTS (SELECT 1 FROM #ak AS ak WHERE ak.GroupingId = N'$($g.Id)' AND ak.Key1 = $($k[0]) AND ak.Key2 = $($k[1]) AND ak.Key3 = $($k[2]))"
         }
+        if ($dFields.Count -eq 0) {
 @"
 INSERT #s (GroupingId, Counted, Key1, Key2, Key3, Label, $($mCols -join ', '))
 SELECT N'$($g.Id)', v.Counted, $($kSel -join ', '), $lab,
@@ -528,46 +578,150 @@ FROM #f AS f CROSS APPLY (VALUES (CONVERT(bit, 0)), (CONVERT(bit, 1))) AS v(Coun
 WHERE $wc
 GROUP BY $grp;
 "@
+            continue
+        }
+        # #1468 THE DISTINCT COUNTS IN TWO LEVELS. Five COUNT(DISTINCT) in one GROUP BY made the server spool the rows and
+        # aggregate them once per distinct expression (~6 passes over both variants, per grouping: the time of the step at
+        # the largest installs). Now level 1 groups by the keys AND one distinct field (the same expressions, the same
+        # collation -- so the same classes COUNT(DISTINCT) used), carrying partial measures and one 0/1 flag per conditional
+        # distinct; level 2 groups those rows by the keys: a count = the sum of the partial counts, max / min of the partial
+        # ones, the exact decimal sum of the partial exact sums, the key = the binary-first of the binary-first spellings, a
+        # distinct count = the level-1 rows whose value is not empty (and whose flag is set). The first distinct field
+        # carries every other measure; each further distinct field is one more pass whose counts update the rows it made --
+        # every group must be met, or the statement stops before anything is written.
+        # #1474 THE TWO VARIANTS FOLDED INTO LEVEL 1: level 1 reads every finding ONCE (no longer once per variant) and
+        # carries each partial twice -- over every finding (a<n>) and over the counted ones (c<n>: the same expression under
+        # $ex, the rows the counted variant always kept), plus nc = how many counted findings the level-1 row holds. Level 2
+        # makes the two variants from the level-1 rows (CROSS APPLY (VALUES (0), (1)) -- the lifecycle statement keeps only
+        # the first, as before); the counted variant keeps only the level-1 rows with a counted finding (nc > 0), so a
+        # counted group exists exactly when it has one, and each column takes its variant's partial.
+        $usedIx = @(for ($i = 0; $i -lt 3; $i++) { if ($g.Keys[$i]) { $i } })
+        $gSel = @($usedIx | ForEach-Object { '{0} AS g{1}' -f $k[$_], ($_ + 1) })
+        $gGrp = @($usedIx | ForEach-Object { 'r.g{0}' -f ($_ + 1) })
+        $sSel = @(foreach ($i in $usedIx) {
+            $fk = $Plan.Fields[$g.Keys[$i]]
+            if ($fk.Kind -notin 'tierNumber', 'number') {
+                if ($singleVariant) { '{0} AS sa{1}' -f $kSel[$i], ($i + 1) }
+                else { '{0} AS sa{2}, {1} AS sc{2}' -f $kSel[$i], (Get-SISummaryGroupingKeySql -Expr ("CASE WHEN $ex THEN {0} END" -f $k[$i]) -Field $fk), ($i + 1) }
+            }
+        })
+        $k2 = @(for ($i = 0; $i -lt 3; $i++) {
+            if (-not $g.Keys[$i]) { "N''" }
+            elseif ($Plan.Fields[$g.Keys[$i]].Kind -in 'tierNumber', 'number') { 'r.g{0}' -f ($i + 1) }
+            elseif ($singleVariant) { 'MIN(r.sa{0} COLLATE Latin1_General_100_BIN2)' -f ($i + 1) }
+            else { 'MIN(CASE WHEN v.Counted = 0 THEN r.sa{0} ELSE r.sc{0} END COLLATE Latin1_General_100_BIN2)' -f ($i + 1) }
+        })
+        $grp1 = @(@($g.Keys | Where-Object { $_ } | ForEach-Object { & $keyOf $_ })) -join ', '
+        $wc1 = if ($Changes) { "`r`n      WHERE EXISTS (SELECT 1 FROM #ak AS ak WHERE ak.GroupingId = N'$($g.Id)' AND ak.Key1 = $($k[0]) AND ak.Key2 = $($k[1]) AND ak.Key3 = $($k[2]))" } else { '' }
+        $level1 = {
+            param([string]$dField, [string[]]$extra)
+            $cols = $gSel + @("f.x_$dField AS d") + @($(if (-not $singleVariant) { "SUM(CASE WHEN $ex THEN 1 ELSE 0 END) AS nc" })) + @($extra | Where-Object { $_ })
+            "(SELECT $($cols -join ', ')`r`n      FROM #f AS f$apply$wc1`r`n      GROUP BY $(if ($grp1) { $grp1 + ', ' })f.x_$dField) AS r`r`nCROSS APPLY (VALUES (CONVERT(bit, 0)), (CONVERT(bit, 1))) AS v(Counted)$(if (-not $singleVariant) { "`r`nWHERE v.Counted = 0 OR r.nc > 0" })"
+        }
+        $d0 = $dFields[0]
+        $x1 = @($sSel) + @($(if ($g.LabelField) { if ($singleVariant) { 'MAX(f.x_{0}) AS La' -f $g.LabelField } else { 'MAX(f.x_{0}) AS La, MAX(CASE WHEN {1} THEN f.x_{0} END) AS Lc' -f $g.LabelField, $ex } }))
+        $x2 = foreach ($m in $Plan.Measures) {
+            if ($m.Op -eq 'countDistinct' -and $m.Field -ne $d0) { '0'; continue }   # the further pass's UPDATE sets it
+            if ($mL1[$m.Id]) { $x1 += $mL1[$m.Id] }
+            $mL2[$m.Id]
+        }
+        $lab2 = if (-not $g.LabelField) { 'NULL' } elseif ($singleVariant) { 'MAX(r.La)' } else { 'MAX(CASE WHEN v.Counted = 0 THEN r.La ELSE r.Lc END)' }
+        # #1474 a number key (number / tierNumber): its raw value is kept in N<n> (#s only, never stored) and the further pass
+        # joins on it -- the stored key is the value as text, which compared back to the number need not be equal
+        $nIx = @($usedIx | Where-Object { $Plan.Fields[$g.Keys[$_]].Kind -in 'tierNumber', 'number' })
+        $nCol = ''; $nSel = ''
+        if ($nIx.Count) { $nCol = ', ' + (@($nIx | ForEach-Object { 'N{0}' -f ($_ + 1) }) -join ', '); $nSel = ', ' + (@($nIx | ForEach-Object { 'r.g{0}' -f ($_ + 1) }) -join ', ') }
+        $text = @"
+INSERT #s (GroupingId, Counted, Key1, Key2, Key3, Label, $($mCols -join ', ')$nCol)
+SELECT N'$($g.Id)', v.Counted, $($k2 -join ', '), $lab2,
+       $($x2 -join ', ')$nSel
+FROM $(& $level1 $d0 $x1)
+GROUP BY v.Counted$(if ($gGrp.Count) { ', ' + ($gGrp -join ', ') });
+"@
+        foreach ($df in @($dFields | Select-Object -Skip 1)) {
+            $ms = @($Plan.Measures | Where-Object { $_.Op -eq 'countDistinct' -and $_.Field -eq $df })
+            $x1 = @($ms | ForEach-Object { $mL1[$_.Id] } | Where-Object { $_ })
+            $set = @($ms | ForEach-Object { 's.{0} = a.{0}' -f $_.Id }) -join ', '
+            $on = @(@('a.Counted = s.Counted') + @($usedIx | ForEach-Object { if ($nIx -contains $_) { 's.N{0} = a.g{0}' -f ($_ + 1) } else { 's.Key{0} = a.g{0}' -f ($_ + 1) } })) -join ' AND '
+            $ctr++
+            $text += @"
+
+DECLARE @sgMet$ctr INT;
+UPDATE s SET $set
+FROM #s AS s JOIN (SELECT v.Counted$(if ($gGrp.Count) { ', ' + ($gGrp -join ', ') }), $(@($ms | ForEach-Object { '{0} AS {1}' -f $mL2[$_.Id], $_.Id }) -join ', ')
+    FROM $(& $level1 $df $x1)
+    GROUP BY v.Counted$(if ($gGrp.Count) { ', ' + ($gGrp -join ', ') })) AS a ON $on
+WHERE s.GroupingId = N'$($g.Id)';
+SET @sgMet$ctr = @@ROWCOUNT;
+IF @sgMet$ctr <> (SELECT COUNT(*) FROM #s WHERE GroupingId = N'$($g.Id)') THROW 50001, N'the distinct counts of one grouping did not meet every group -- nothing was written', 1;
+"@
+        }
+        $text
     }
     # the attributes (owner 2026-10-20): per grouping that has them, an index on its keys and ONE update of its rows -- each
     # row's attributes read from the findings of its keys (the counted variant without the exempted), as one JSON object
-    $attr = foreach ($g in @($Groupings | Where-Object { @($_.Attributes).Count })) {
+    # #1473 THE ONE SPELLING (owner-approved 2026-11-28 with #1478): MAX / MIN / DISTINCT under the case-insensitive collation
+    # answer whichever of a value's case-variant spellings the plan meets first, so the same findings gave a group's label, a
+    # max / min / first attribute or a list item another spelling from run to run (and a carried group of the build from the
+    # changes another than the full build). Each is now the value the collation picks as before (the largest / smallest / the
+    # same class), spelled by its binary-first spelling among the group's findings: TOP (1) ... ORDER BY the value, then its
+    # Latin1_General_100_BIN2 spelling -- and a list item the binary-first spelling of its class (GROUP BY the value).
+    $one = {
+        param([string]$Col, [string]$Alias, [string]$Where, [switch]$Desc)
+        "(SELECT TOP (1) {1}.{0} FROM #f AS {1} WHERE {2} ORDER BY {1}.{0}{3}, {1}.{0} COLLATE Latin1_General_100_BIN2)" -f $Col, $Alias, $Where, $(if ($Desc) { ' DESC' } else { '' })
+    }
+    $attr = foreach ($g in @($Groupings | Where-Object { @($_.Attributes).Count -or $_.LabelField })) {
         $kf = @($g.Keys | Where-Object { $_ })
+        # a tokens key is matched through its list, never by the column (no grouping with a label or attributes has one)
+        if (@($kf | Where-Object { $Plan.Fields[$_].Kind -eq 'tokens' }).Count) { throw ("summary groupings: the grouping '{0}' has a label or attributes and a tokens key -- not supported" -f $g.Id) }
         $match = { param($alias) @(for ($i = 0; $i -lt $kf.Count; $i++) { '{0}.x_{1} = s.Key{2}' -f $alias, $kf[$i], ($i + 1) }) -join ' AND ' }
         $cnt = { param($alias) "(s.Counted = 0 OR {0}.x_{1} = N'0')" -f $alias, $Plan.Exempted }
-        $items = foreach ($at in $g.Attributes) {
+        $items = foreach ($at in @($g.Attributes)) {
             $x = 'f.x_' + $at.Field
             $nz = "NULLIF({0}, N'')" -f $x
+            $w3 = '{0} AND {1} AND f3.x_{2} <> N''''' -f (& $match 'f3'), (& $cnt 'f3'), $at.Field
             switch ($at.Op) {
-                'max' { 'MAX({0}) AS [{1}]' -f $nz, $at.Id }
-                'min' { 'MIN({0}) AS [{1}]' -f $nz, $at.Id }
+                'max' { '{0} AS [{1}]' -f (& $one ('x_' + $at.Field) 'f3' $w3 -Desc), $at.Id }
+                'min' { '{0} AS [{1}]' -f (& $one ('x_' + $at.Field) 'f3' $w3), $at.Id }
                 'first' {
                     $rank = "CASE WHEN {0} IS NULL THEN NULL {1} ELSE 1000 END" -f $nz, ((@(for ($i = 0; $i -lt $at.Order.Count; $i++) { "WHEN {0} = N'{1}' THEN {2}" -f $x, $at.Order[$i].Replace("'", "''"), ($i + 1) })) -join ' ')
                     $back = @(for ($i = 0; $i -lt $at.Order.Count; $i++) { "WHEN {0} THEN N'{1}'" -f ($i + 1), $at.Order[$i].Replace("'", "''") }) -join ' '
-                    'CASE MIN({0}) {1} WHEN 1000 THEN MAX({2}) END AS [{3}]' -f $rank, $back, $nz, $at.Id
+                    'CASE MIN({0}) {1} WHEN 1000 THEN {2} END AS [{3}]' -f $rank, $back, (& $one ('x_' + $at.Field) 'f3' $w3 -Desc), $at.Id
                 }
                 'list' {
                     $f2 = 'f2.x_' + $at.Field
-                    "(SELECT STRING_AGG(n.V, N'; ') WITHIN GROUP (ORDER BY n.V) FROM (SELECT DISTINCT TOP ({0}) {1} AS V FROM #f AS f2 WHERE {2} AND {3} AND {1} <> N'' ORDER BY V) AS n) AS [{4}]" -f $at.Max, $f2, (& $match 'f2'), (& $cnt 'f2'), $at.Id
+                    "(SELECT STRING_AGG(n.V, N'; ') WITHIN GROUP (ORDER BY n.V) FROM (SELECT TOP ({0}) MIN({1} COLLATE Latin1_General_100_BIN2) COLLATE DATABASE_DEFAULT AS V FROM #f AS f2 WHERE {2} AND {3} AND {1} <> N'' GROUP BY {1} ORDER BY {1}) AS n) AS [{4}]" -f $at.Max, $f2, (& $match 'f2'), (& $cnt 'f2'), $at.Id
                 }
             }
         }
         $ix = 'IX_f_' + ($g.Id -replace '[^A-Za-z0-9]', '_')
-        $inc = @(@($g.Attributes | ForEach-Object { 'x_' + $_.Field }) + @('x_' + $Plan.Exempted) | Select-Object -Unique | Where-Object { $kf -notcontains $_.Substring(2) })
-@"
-CREATE INDEX $ix ON #f ($((@($kf | ForEach-Object { 'x_' + $_ })) -join ', ')) INCLUDE ($($inc -join ', '));
+        $inc = @(@($g.Attributes | ForEach-Object { 'x_' + $_.Field }) + @($(if ($g.LabelField) { 'x_' + $g.LabelField })) + @('x_' + $Plan.Exempted) | Where-Object { $_ } | Select-Object -Unique | Where-Object { $kf -notcontains $_.Substring(2) })
+        $text = "CREATE INDEX $ix ON #f ($((@($kf | ForEach-Object { 'x_' + $_ })) -join ', ')) INCLUDE ($($inc -join ', '));"
+        if (@($g.Attributes).Count) {
+            $text += @"
+
 UPDATE s SET AttributesJson = (SELECT $($items -join ",`r`n       ")
     FROM #f AS f WHERE $(& $match 'f') AND $(& $cnt 'f')
     FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
 FROM #s AS s WHERE s.GroupingId = N'$($g.Id)';
 "@
+        }
+        if ($g.LabelField) {
+            # the label: MAX's value (the largest under the collation, as the aggregate made it), its binary-first spelling
+            $text += @"
+
+UPDATE s SET Label = $(& $one ('x_' + $g.LabelField) 'f3' ('{0} AND {1} AND f3.x_{2} IS NOT NULL' -f (& $match 'f3'), (& $cnt 'f3'), $g.LabelField) -Desc)
+FROM #s AS s WHERE s.GroupingId = N'$($g.Id)' AND s.Label IS NOT NULL;
+"@
+        }
+        $text
     }
     $list = "GroupingId, Key1, Key2, Key3, Label, $($mCols -join ', '), AttributesJson"
     # #812: the groupings these rows hold -- a page whose grouping is not among them says the collection is being prepared
     $gids = ';' + ((@($Groupings | ForEach-Object { $_.Id })) -join ';') + ';'
     if ($Changes) { return (Get-SISummaryGroupingChangesTail -Plan $Plan -Def $def -Cols $cols -Sel $sel -MDef $mDef -List $list -Ins $ins -Attr $attr -AkIns $akIns.ToArray() -Gids $gids) }
     if ($Lifecycle) {
-        $one = @($ins | ForEach-Object { $_.Replace('CROSS APPLY (VALUES (CONVERT(bit, 0)), (CONVERT(bit, 1))) AS v(Counted)', 'CROSS APPLY (VALUES (CONVERT(bit, 0))) AS v(Counted)') })
+        $insSingleVariant = @($ins | ForEach-Object { $_.Replace('CROSS APPLY (VALUES (CONVERT(bit, 0)), (CONVERT(bit, 1))) AS v(Counted)', 'CROSS APPLY (VALUES (CONVERT(bit, 0))) AS v(Counted)') })
         $text = @"
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
@@ -578,8 +732,8 @@ FROM sidata.Finding AS f
 JOIN sidata.FindingLifecycleRisk AS lr ON lr.CollectionId = f.CollectionId AND lr.FindingId = f.FindingId
 WHERE f.CollectionId = @CollectionId;
 CREATE TABLE #s (GroupingId VARCHAR(40) COLLATE DATABASE_DEFAULT NOT NULL, Counted BIT NOT NULL, Key1 NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL,
-                 Key2 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Key3 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Label NVARCHAR(1000) NULL, $mDef, AttributesJson NVARCHAR(MAX) NULL);
-$($one -join "`r`n")
+                 Key2 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Key3 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Label NVARCHAR(1000) NULL, $mDef, N1 FLOAT NULL, N2 FLOAT NULL, N3 FLOAT NULL, AttributesJson NVARCHAR(MAX) NULL);
+$($insSingleVariant -join "`r`n")
 $($attr -join "`r`n")
 DECLARE @groups INT = (SELECT COUNT(*) FROM #s WHERE Counted = 0);
 DECLARE @findings BIGINT = (SELECT COUNT_BIG(*) FROM #f);
@@ -605,7 +759,7 @@ SELECT $sel
 FROM sidata.Finding AS f
 WHERE f.CollectionId = @CollectionId$(Get-SISummaryGroupingLifecycleSql);
 CREATE TABLE #s (GroupingId VARCHAR(40) COLLATE DATABASE_DEFAULT NOT NULL, Counted BIT NOT NULL, Key1 NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL,
-                 Key2 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Key3 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Label NVARCHAR(1000) NULL, $mDef, AttributesJson NVARCHAR(MAX) NULL);
+                 Key2 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Key3 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Label NVARCHAR(1000) NULL, $mDef, N1 FLOAT NULL, N2 FLOAT NULL, N3 FLOAT NULL, AttributesJson NVARCHAR(MAX) NULL);
 $($ins -join "`r`n")
 $($attr -join "`r`n")
 DECLARE @groups INT = (SELECT COUNT(*) FROM #s WHERE Counted = 0);
@@ -647,9 +801,9 @@ SET NOCOUNT ON;
 SET XACT_ABORT ON;
 DECLARE @P INT = CONVERT(int, @Prev);
 IF NOT EXISTS (SELECT 1 FROM sidata.SummaryGroupState AS ps JOIN sidata.Collection AS pc ON pc.CollectionId = ps.CollectionId
-               WHERE ps.CollectionId = @P AND ps.DefinitionHash = @Hash AND ps.Groupings = N'$gid' AND ps.BuiltAt >= ISNULL(pc.DerivedAt, ps.BuiltAt) AND ps.BuiltAt >= ISNULL(pc.ContextAt, ps.BuiltAt))
+               WHERE ps.CollectionId = @P AND ps.DefinitionHash = @Hash AND ps.Groupings = N'$gid' AND ps.BuiltAt >= ISNULL(pc.DerivedAt, ps.BuiltAt) AND ps.BuiltAt >= ISNULL(pc.ContextAt, ps.BuiltAt) AND ps.BuiltAt >= ISNULL(pc.ResolvedAt, ps.BuiltAt) AND ps.BuiltAt >= ISNULL(pc.CiLifecycleAt, ps.BuiltAt))
    OR NOT EXISTS (SELECT 1 FROM sidata.SummaryGroupState AS cs JOIN sidata.Collection AS cc ON cc.CollectionId = cs.CollectionId
-               WHERE cs.CollectionId = @CollectionId AND cs.DefinitionHash = @Hash AND cs.Groupings = N'$gid' AND cs.BuiltAt >= ISNULL(cc.DerivedAt, cs.BuiltAt) AND cs.BuiltAt >= ISNULL(cc.ContextAt, cs.BuiltAt))
+               WHERE cs.CollectionId = @CollectionId AND cs.DefinitionHash = @Hash AND cs.Groupings = N'$gid' AND cs.BuiltAt >= ISNULL(cc.DerivedAt, cs.BuiltAt) AND cs.BuiltAt >= ISNULL(cc.ContextAt, cs.BuiltAt) AND cs.BuiltAt >= ISNULL(cc.ResolvedAt, cs.BuiltAt) AND cs.BuiltAt >= ISNULL(cc.CiLifecycleAt, cs.BuiltAt))
    OR NOT EXISTS (SELECT 1 FROM sidata.HistoryRun AS hr WHERE hr.CollectionId = @CollectionId AND hr.PrevCollectionId = @P AND hr.State IN (N'written', N'verified'))
 BEGIN SELECT CONVERT(bigint, -1) AS [Rows], CONVERT(bigint, -1) AS Differences, CAST(NULL AS nvarchar(1000)) AS Detail; RETURN; END;
 CREATE TABLE #f ($Def);
@@ -671,7 +825,7 @@ CREATE TABLE #ak (GroupingId VARCHAR(40) COLLATE DATABASE_DEFAULT NOT NULL, Key1
 $($AkIns -join "`r`n")
 CREATE INDEX ix ON #ak (GroupingId, Key1, Key2, Key3);
 CREATE TABLE #s (GroupingId VARCHAR(40) COLLATE DATABASE_DEFAULT NOT NULL, Counted BIT NOT NULL, Key1 NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL,
-                 Key2 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Key3 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Label NVARCHAR(1000) NULL, $MDef, AttributesJson NVARCHAR(MAX) NULL);
+                 Key2 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Key3 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Label NVARCHAR(1000) NULL, $MDef, N1 FLOAT NULL, N2 FLOAT NULL, N3 FLOAT NULL, AttributesJson NVARCHAR(MAX) NULL);
 $($Ins -join "`r`n")
 $($Attr -join "`r`n")
 DECLARE @recomputed BIGINT = (SELECT COUNT_BIG(*) FROM #s);

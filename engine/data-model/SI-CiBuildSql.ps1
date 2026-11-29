@@ -186,7 +186,10 @@ $script:SICiBuildVersion = 15
 # after every good read) and the build goes on -- every CI comes out as with a good read: re-baselined, version 15.
 # 2026-11-25 (#1389): per-CI `Get-Command` guards became `Test-Path function:` (the same answer for a function, 0.08 ms
 # instead of 8 ms) -- nothing the build decides changed; every CI is the same: re-baselined, version unchanged.
-$script:SICiBuildLogicHash = '6409b0679122544210e59f668b6858a24cbfeeafb0860db85bf4718f5b7e767a'
+# 2026-11-28 (#1489): the build's phases are also written as rows of cfg.StepPhaseTime ('finish' split, the mark pass on its
+# own) -- measurement only, the same statements and CIs (SIv3-PhaseTimers): re-baselined, version unchanged. The review
+# follow-up hands the build's log to the peak writer (its one line when the Azure metrics cannot be read): re-baselined again.
+$script:SICiBuildLogicHash = '5b724b6bcc64b9d4e98f9eaec61aec241efdc2196ef4a5285a01cdff5751ccf4'
 # a CI's fields that change without the CI changing (left out of its content hash)
 # (#406 si_not_seen_days: the days since a not seen / retired CI was last seen -- it grows every day by itself)
 $script:SICiVolatileFields = @('si_collection_time', 'si_run_id', 'si_days_inactive', 'si_ci_action', 'si_last_seen', 'si_field_sources', 'si_not_seen_days')

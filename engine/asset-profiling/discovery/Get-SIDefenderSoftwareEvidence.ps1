@@ -71,7 +71,9 @@ function Read-SIDefenderSoftwareEvidence {
     .PARAMETER NoStore  read and derive only (nothing is written).
     #>
     param([Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$DeviceIds, [datetime]$CollectionTime = [datetime]::UtcNow,
-          [scriptblock]$Query, [scriptblock]$Invoke, [switch]$NoStore, [int]$PageDevices = $script:SI_MdeEvidencePageDevices)
+          [scriptblock]$Query, [scriptblock]$Invoke, [switch]$NoStore, [int]$PageDevices = $script:SI_MdeEvidencePageDevices,
+          # #1484 the run's SI_Data_OneModel (on | off); '' = read once here
+          [AllowEmptyString()][string]$OneModel = '')
     $res = @{ State = 'unknown'; Reason = ''; ByDevice = @{}; Devices = 0; Rows = 0L; Pages = 0; Failed = 0; Stored = 0L; StoreNote = '' }
     $ids = @($DeviceIds | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique)
     if ($ids.Count -eq 0) { $res.Reason = 'no devices'; return $res }
@@ -86,6 +88,10 @@ function Read-SIDefenderSoftwareEvidence {
         } catch { $Invoke = $null }
         if (-not $Invoke) { $res.StoreNote = 'no database is configured -- the evidence is used by this run only' }
     }
+    # #1484 SI_Data_OneModel, read ONCE for the whole read (the shared reader -- the job's value, else the solution setting, else
+    # on): on = the evidence is written from changes, off = in full as before. Every write of this run takes the same mode.
+    if ($Invoke -and -not $OneModel) { $OneModel = Resolve-SISoftwareEvidenceOneModel -Invoke $Invoke }
+    $res['OneModel'] = $OneModel
     $ask = {
         param([string]$q)
         if ($Query) {
@@ -104,7 +110,7 @@ function Read-SIDefenderSoftwareEvidence {
         $res.Reason = $none
         # ONLY THE NEWEST RUN IS KEPT: every device of this run is UNKNOWN now -- its earlier paths go, never shown as current
         if ($Invoke) {
-            $u = Write-SISoftwareEvidenceUnknown -Invoke $Invoke -CollectionTime $CollectionTime -DeviceIds $ids
+            $u = Write-SISoftwareEvidenceUnknown -Invoke $Invoke -CollectionTime $CollectionTime -DeviceIds $ids -OneModel $OneModel
             if ($u.Missing) { $res.StoreNote = 'the database is not updated yet (sidata.SoftwareEvidence is missing) -- run the updater' }
             elseif ($u.Errors -gt 0) { $res.StoreNote = ('{0} write(s) to the database failed ({1}) -- those devices may still show their earlier evidence' -f $u.Errors, $u.First) }
         }
@@ -145,7 +151,7 @@ function Read-SIDefenderSoftwareEvidence {
         }
         $res.Rows += $pageRows.Count
         if ($Invoke -and -not $st.Missing -and $pageDevs.Count -gt 0) {
-            $w = Write-SISoftwareEvidence -Invoke $Invoke -CollectionTime $CollectionTime -Devices $pageDevs.ToArray() -Rows $pageRows.ToArray()
+            $w = Write-SISoftwareEvidence -Invoke $Invoke -CollectionTime $CollectionTime -Devices $pageDevs.ToArray() -Rows $pageRows.ToArray() -OneModel $OneModel
             if ($w.Missing) { $st.Missing = $true }
             elseif ($w.Error) { $st.Errors++; if (-not $st.First) { $st.First = [string]$w.Error } }
             else { $res.Stored += [long]$w.Written }
@@ -165,7 +171,7 @@ function Read-SIDefenderSoftwareEvidence {
     foreach ($fl in $read.Failed) { $res.Failed += [int]$fl.Count }
     if ($Invoke -and -not $st.Missing -and $rest.Count -gt 0) {
         for ($i = 0; $i -lt $rest.Count; $i += 2000) {
-            $w = Write-SISoftwareEvidence -Invoke $Invoke -CollectionTime $CollectionTime -Devices @($rest.ToArray()[$i..([Math]::Min($i + 2000, $rest.Count) - 1)]) -Rows @()
+            $w = Write-SISoftwareEvidence -Invoke $Invoke -CollectionTime $CollectionTime -Devices @($rest.ToArray()[$i..([Math]::Min($i + 2000, $rest.Count) - 1)]) -Rows @() -OneModel $OneModel
             if ($w.Missing) { $st.Missing = $true; break }
             if ($w.Error) { $st.Errors++; if (-not $st.First) { $st.First = [string]$w.Error } }
         }
@@ -191,6 +197,8 @@ function Format-SIDefenderSoftwareEvidenceLine {
     if ([string]$Result.State -ne 'read') { return ('Defender software evidence: UNKNOWN this run (not "no evidence") -- {0}. Software rules with path or install-kind conditions match by name as before.' -f [string]$Result.Reason) }
     $t = ('Defender software evidence: {0} of {1} device(s) read, {2:N0} path(s), {3} page(s)' -f [int]$Result.Devices, $Asked, [long]$Result.Rows, [int]$Result.Pages)
     if ([long]$Result.Stored -gt 0) { $t += (', {0:N0} row(s) stored' -f [long]$Result.Stored) }
+    # #1484 which write the run took (SI_Data_OneModel)
+    if ($Result -is [System.Collections.IDictionary] -and $Result.Contains('OneModel') -and $Result['OneModel']) { $t += $(if ([string]$Result['OneModel'] -eq 'off') { ' (written in full: one model off)' } else { ' (written from changes)' }) }
     if ($Result.Reason) { $t += (' -- ' + [string]$Result.Reason) }
     if ($Result.StoreNote) { $t += (' -- ' + [string]$Result.StoreNote) }
     $t

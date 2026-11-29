@@ -1,9 +1,9 @@
 #Requires -Version 7.0
 <#
     THE ATTACK-PATH GRAPH AT SCALE (REQUIREMENTS #1275 stage 2; Tag 'Scale': on demand only, never in a gate). A synthetic
-    Exposure Graph of about SI_RAGS_EDGES edges (default 5,000,000) and 690,000 nodes -- 200,000 devices (60,000 vulnerable),
-    200,000 users in 10,000 groups, service principals, secrets, 40 subscriptions, 2,000 resource groups, 400,000 resources,
-    edges to 200,000 nodes outside the node table -- generated part by part (never held whole), read through the port's
+    Exposure Graph of about SI_RAGS_EDGES edges (default and at most 500,000 -- owner 2026-11-28: "500000 is way sufficient";
+    measured at 5,000,000 on 2026-11-18) -- at 500,000: ~20,000 devices (6,000 vulnerable), 20,000 users in 1,000 groups, service
+    principals, secrets, 40 subscriptions, 2,000 resource groups, 40,000 resources, edges to 20,000 nodes outside the node table -- generated part by part (never held whole), read through the port's
     loader in the parts it asks for, written to the runner's SQL Server, walked, and sliced 128 ways. Measured and printed
     (RAGS-SCALE lines): the time of each phase, the requests, the rows of each scratch table and their size, tempdb used by
     the walk and by one slice, the process's memory (the working set at its highest, the managed heap after the load).
@@ -20,10 +20,12 @@ BeforeDiscovery {
     try { $script:HasSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:HasSql = $false }
 }
 
-Describe 'the attack-path graph at five million edges' -Tag 'Scale' -Skip:(-not $script:HasSql) {
+Describe 'the attack-path graph at scale (500,000 edges)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
     BeforeAll {
         . (Join-Path $PSScriptRoot '_RaGraphStageTest.ps1')
-        $f = 1.0; if ($env:SI_RAGS_EDGES -match '^\d+$') { $f = [double]$env:SI_RAGS_EDGES / 5000000.0 }
+        # owner 2026-11-28: "we will not spend time on larger tests" / "500000 is way sufficient": 500,000 edges by default, never larger
+        $f = 0.1; if ($env:SI_RAGS_EDGES -match '^\d+$') { $f = [Math]::Min(0.1, [double]$env:SI_RAGS_EDGES / 5000000.0) }
+        $script:F = $f
         # the node ordinals: [vulnerable devices][other devices][users][groups][service principals][secrets][subscriptions][resource groups][resources][outside the node table]
         $C = [ordered]@{ VD = [int](60000 * $f); PD = [int](140000 * $f); U = [int](200000 * $f); G = [int](10000 * $f); SP = [int](20000 * $f); SEC = [int](30000 * $f); SUB = 40; RG = 2000; RES = [int](400000 * $f); GH = [int](200000 * $f) }
         $script:Base = @{}; $o = 0; foreach ($k in $C.Keys) { $script:Base[$k] = $o; $o += $C[$k] }
@@ -138,16 +140,52 @@ Describe 'the attack-path graph at five million edges' -Tag 'Scale' -Skip:(-not 
         }
         Write-Host ("RAGS-SCALE slices: {0:N0} paths unsliced, {1:N0} in 128 slices together ({2:N1}s for the 128 slice joins in SQL)" -f $whole, $sum, $sw.Elapsed.TotalSeconds)
         $sum | Should -Be $whole
-        $whole | Should -BeGreaterThan 100000
-        # two whole slices against the independent reading of the generator
+        $whole | Should -BeGreaterThan ([long](100000 * $script:F))
+        # #1275 (rest): the CI lookups of the estate (one CI per vulnerable device, one target CI per resource), indexed once
+        $sw.Restart()
+        $linkRows = New-Object System.Collections.Generic.List[object]
+        for ($v = 0; $v -lt $script:C.VD; $v++) { $o = Ord 'VD' $v; $linkRows.Add([pscustomobject]@{ _ciKey = "mde-n$o"; si_ci_id = "CI-$o"; si_class = 'device'; si_asset_name = "asset$o"; si_tier = [string]($o % 4); si_rf_p = '["internet_exposed"]'; si_rf_names_ = '["InternetExposed"]'; si_in_scope_ = 'true' }) }
+        $peerRows = New-Object System.Collections.Generic.List[object]
+        for ($v = 0; $v -lt $script:C.RES; $v++) { $o = Ord 'RES' $v; $peerRows.Add([pscustomobject]@{ _peerKey = "n$o"; peer_tier = [string]($o % 4); peer_cmdb_id = "T$o"; peer_cmdb_name = "target$o"; peer_cmdb_criticality = @('High', 'Low')[$o % 2]; peer_cmdb_data_sensitivity = '' }) }
+        $linkCols = @('_ciKey', 'si_ci_id', 'si_class', 'si_asset_name', 'si_tier', 'si_rf_p', 'si_rf_names_', 'si_in_scope_')
+        $peerCols = @('_peerKey', 'peer_tier', 'peer_cmdb_id', 'peer_cmdb_name', 'peer_cmdb_criticality', 'peer_cmdb_data_sensitivity')
+        $link = New-RAGpsCiIndex -Key '_ciKey' -Rows $linkRows.ToArray() -Columns $linkCols; $peer = New-RAGpsCiIndex -Key '_peerKey' -Rows $peerRows.ToArray() -Columns $peerCols
+        $weights = [pscustomobject]@{ Combine = 'product'; MaxMultiplier = 0.0; Fields = @([pscustomobject]@{ field = 'cmdbCriticality'; valueMap = [pscustomobject]@{ high = 150 }; default = 100 }) }
+        Write-Host ("RAGS-SCALE CI lookups: {0:N0} device CIs, {1:N0} target CIs, indexed in {2:N1}s" -f $linkRows.Count, $peerRows.Count, $sw.Elapsed.TotalSeconds)
+        $base = Import-RAGsBase
+        $tot = @{ BaseSql = 0.0; BaseTail = 0.0; NewSql = 0.0; NewTail = 0.0; Rows = 0L }
+        # two whole slices against the independent reading of the generator -- and the base on the same slices, row for row
         $script:CurNodes = @()
         foreach ($i in 0, 64) {
+            # the base (3.1.56): its slice reads and path rows, then its rest of the query
+            $sw.Restart()
+            $bo = & $base {
+                param($s, $r, $i, $l, $p, $w)
+                $sw2 = [Diagnostics.Stopwatch]::StartNew()
+                $d = Get-RAGpsSliceData -Stream $s -RunNo $r -Count 128 -Index $i
+                $rd = $sw2.Elapsed.TotalSeconds
+                $q = ConvertTo-RAGpsPathRows -Data $d -Grain Detailed -Count 128 -Index $i
+                $a = $sw2.Elapsed.TotalSeconds
+                $x = ConvertTo-RAGpsDetailedRows -Paths $q.Rows -Enrich $d.Enrich -Link $l -Peer $p -Weights $w
+                @{ Rows = $x; Sql = $a; Read = $rd; Tail = $sw2.Elapsed.TotalSeconds - $a }
+            } $script:Stream $set.RunNo $i $link $peer $weights
             $sw.Restart(); $t0 = Tempdb
             $data = Get-RAGpsSliceData -Stream $script:Stream -RunNo $set.RunNo -Count 128 -Index $i
+            $readNew = $sw.Elapsed.TotalSeconds
             $pr = ConvertTo-RAGpsPathRows -Data $data -Grain Detailed -Count 128 -Index $i
             $sliceSql = $sw.Elapsed.TotalSeconds
-            $rows = ConvertTo-RAGpsDetailedRows -Paths $pr.Rows -Enrich $data.Enrich -Link (New-RAGpsCiIndex -Key '_ciKey' -Rows @()) -Peer (New-RAGpsCiIndex -Key '_peerKey' -Rows @()) -Weights $null
+            $rows = ConvertTo-RAGpsDetailedRows -Paths $pr.Rows -Enrich $data.Enrich -Link $link -Peer $peer -Weights $weights
             $tail = $sw.Elapsed.TotalSeconds - $sliceSql
+            $hb = Get-RAGsRowsHash -Rows @($bo.Rows); $hn = Get-RAGsRowsHash -Rows @($rows)
+            Write-Host ([string]::Format([Globalization.CultureInfo]::InvariantCulture, "RAGS-SCALE slice {0}/128 base vs this code: {1:N0} / {2:N0} rows, ordered as the base {3}, multiset {4}; base SQL + paths {5:N1}s + rest {6:N1}s ({7:N0} rows/s), this code SQL + paths {8:N1}s + rest {9:N1}s ({10:N0} rows/s)",
+                $i, $hb.Count, $hn.Count, $(if ($hb.Ordered -eq $hn.Ordered) { 'same' } else { 'DIFFERENT' }), $(if ($hb.Multiset -eq $hn.Multiset) { 'same' } else { 'DIFFERENT' }),
+                $bo.Sql, $bo.Tail, ($hb.Count / [Math]::Max(0.001, $bo.Sql + $bo.Tail)), $sliceSql, $tail, ($hn.Count / [Math]::Max(0.001, $sliceSql + $tail))))
+            Write-Host ([string]::Format([Globalization.CultureInfo]::InvariantCulture, "RAGS-SCALE slice {0}/128 split: the SQL reads base {1:N1}s / this code {2:N1}s; the path rows base {3:N1}s / this code {4:N1}s; the rest base {5:N1}s / this code {6:N1}s", $i, $bo.Read, $readNew, ($bo.Sql - $bo.Read), ($sliceSql - $readNew), $bo.Tail, $tail))
+            $hn.Multiset | Should -Be $hb.Multiset
+            # the order: the defined one (coordinator 2026-11-28, option a) -- the base's own rest of the query over this code's path rows
+            $exp = & $base { param($q, $d, $l, $p, $w) ConvertTo-RAGpsDetailedRows -Paths $q -Enrich $d -Link $l -Peer $p -Weights $w } ([object[]]$pr.Rows) $data.Enrich $link $peer $weights
+            (Get-RAGsRowsHash -Rows @($exp)).Ordered | Should -Be $hn.Ordered
+            $tot.BaseSql += $bo.Sql; $tot.BaseTail += $bo.Tail; $tot.NewSql += $sliceSql; $tot.NewTail += $tail; $tot.Rows += $hn.Count
             # the reference: every vulnerable device of this slice, walked over the generator itself
             $devs = @(0..($script:C.VD - 1) | ForEach-Object { Ord 'VD' $_ } | Where-Object { ((Get-RAGsHash8 "mde-n$_") % 128) -eq $i })
             $ref = @{}
@@ -188,6 +226,10 @@ Describe 'the attack-path graph at five million edges' -Tag 'Scale' -Skip:(-not 
             $pr.Rows.Count | Should -Be $ref.Count
             $rows.Count | Should -Be $pr.Rows.Count
         }
+        Write-Host ("RAGS-SCALE compiled helper: path rows {0} (PowerShell {1}), report rows {2} (PowerShell {3}); {4}" -f $script:RAGpsFastUsed['PathRows'], $script:RAGpsFastUsed['PathRowsPs'], $script:RAGpsFastUsed['Detailed'], $script:RAGpsFastUsed['DetailedPs'], $script:RAGpsFastWhy)
+        $bs = $tot.BaseSql + $tot.BaseTail; $ns = $tot.NewSql + $tot.NewTail
+        Write-Host ([string]::Format([Globalization.CultureInfo]::InvariantCulture, "RAGS-SCALE two whole slices, {0:N0} rows: base {1:N1}s ({2:N0} rows/s), this code {3:N1}s ({4:N0} rows/s) -- {5:N1}x; at that rate the {6:N0} paths of the whole graph take base {7:N0} min, this code {8:N0} min (one pass; the whole count is one more)",
+            $tot.Rows, $bs, ($tot.Rows / [Math]::Max(0.001, $bs)), $ns, ($tot.Rows / [Math]::Max(0.001, $ns)), ($bs / [Math]::Max(0.001, $ns)), $whole, ($whole / [Math]::Max(1.0, $tot.Rows / [Math]::Max(0.001, $bs)) / 60.0), ($whole / [Math]::Max(1.0, $tot.Rows / [Math]::Max(0.001, $ns)) / 60.0)))
         $peak = [Diagnostics.Process]::GetCurrentProcess().PeakWorkingSet64
         Write-Host ("RAGS-SCALE memory: working set at its highest {0:N0} MB (the whole test process, the generator's key table of {1:N0} keys included)" -f ($peak / 1MB), $script:N)
         $script:RAStreamOn = $true; $script:RAStream = $script:Stream

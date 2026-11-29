@@ -237,6 +237,19 @@ $script:SIEngineNotEngine = @(
     @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIColumnstoreRemoveRowSql'; Why = 'the updater''s columnstore step (Invoke-SIColumnstoreIndexStep) and caj-si-index-build, both the updater''s identity: a columnstore index''s waiting row removed' }
     @{ File = 'engine/index-build/SI-IndexBuildJob.ps1';        Function = '*';  Why = 'caj-si-index-build: runs as the updater''s identity (the install''s lock, cfg.IndexBuild, the index DDL)' }
     @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIHistoryIndexDefinitions'; Why = 'the finding history''s page indexes (#1332): their statements, run only by caj-si-index-build, the updater''s identity' }
+    # #1321 (S2) the findings' order index with the finding's key: recorded by the updater's step, built by caj-si-index-build;
+    # the old order index is dropped by the updater's step once the new one is there (the updater's identity; no new grant)
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIRaOrderIndexDefinition';  Why = 'the findings'' order index with the finding''s key (#1321): its statement, run only by caj-si-index-build (the updater''s identity)' }
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIRaOrderIndexDropSql';     Why = 'the updater''s order-index step (caj-si-updater, Invoke-SIRaOrderIndexStep): drops the old order index once the new one is there' }
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Invoke-SIRaOrderIndexStep';     Why = 'the updater''s order-index step (caj-si-updater): records the index for caj-si-index-build, drops the old one' }
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIIndexStallSql';           Why = 'caj-si-index-build (the updater''s identity): a stalled build on sidata.Finding counted and aborted in the job''s own resume path' }
+    # #1485 the finding history's member index builds: their mark (cfg.InstallState 'SI_IndexBuild.Member') is written and
+    # cleared only by caj-si-index-build and the updater's step, and the retired / orphaned builds are cleared only by the
+    # updater's step (Invoke-SIHistoryIndexStep) -- all the updater's identity; the engine only READS the mark
+    # (Get-SIIndexMemberMarkReadSql, the data sync's serve step: SELECT, granted)
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIIndexMemberMarkSql';      Why = 'caj-si-index-build and the updater''s step (the updater''s identity): the member build''s mark written, asked to pause and cleared' }
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIHistoryIndexRetireSql';   Why = 'the updater''s step (caj-si-updater, Invoke-SIHistoryIndexStep): a retired member index''s row, index, paused build and mark removed' }
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIIndexMemberOrphanSql';    Why = 'the updater''s step (caj-si-updater, Invoke-SIHistoryIndexStep): an orphaned member build aborted and its mark cleared' }
     @{ File = 'engine/index-build/Invoke-SIIndexBuildJob.ps1';  Function = '*';  Why = 'caj-si-index-build: runs as the updater''s identity' }
     @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIColumnstoreRemoveRowSql'; Why = 'the updater''s columnstore step (caj-si-updater, Invoke-SIColumnstoreIndexStep): a recorded columnstore index row taken off when the setting is off' }
     @{ File = 'engine/pro-settings/SI-ProPartitionMove.ps1';    Function = '*';  Why = 'the collection partitions (the move of an existing install''s large tables, the boundaries ahead, a retired collection''s partition emptied): caj-si-index-build, the updater''s identity, in an idle window' }

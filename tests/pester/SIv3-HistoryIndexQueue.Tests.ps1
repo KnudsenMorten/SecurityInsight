@@ -91,34 +91,34 @@ Describe '#1385 the updater records the 10 waiting page indexes (also from an im
         $r.Action | Should -Be 'skipped'
         $all = ($script:UpdLines -join "`n")
         $all | Should -Match 'WARNING: the index build job caj-si-index-build could not be checked -- this updater image carries no (setup/_shared/SI-DbInitJob\.ps1, )?engine/index-build/SI-IndexBuildJob\.ps1; the waiting indexes are still recorded'
-        @($db.Rows.Values | Where-Object { $_.T -eq 'sidata.FindingStateMember' }).Count | Should -Be 10
-        @($db.Rows.Values | Where-Object { $_.State -eq 'waiting' -and $_.T -eq 'sidata.FindingStateMember' }).Count | Should -Be 10
-        $all | Should -Match 'finding history indexes: 0 of 10 there, 10 waiting for the index build job \(read back\)'
+        @($db.Rows.Values | Where-Object { $_.T -eq 'sidata.FindingStateMember' }).Count | Should -Be @(Get-SIHistoryIndexContract).Count
+        @($db.Rows.Values | Where-Object { $_.State -eq 'waiting' -and $_.T -eq 'sidata.FindingStateMember' }).Count | Should -Be @(Get-SIHistoryIndexContract).Count
+        $all | Should -Match ('finding history indexes: 0 of {0} there, {0} waiting for the index build job \(read back\)' -f @(Get-SIHistoryIndexContract).Count)
         $db.Creates.Count | Should -Be 0 -Because 'the updater never builds one'
     }
     It 'a run with the 10 indexes missing queues 10 rows; the next run queues none and says 10 waiting' {
         $db = New-Db
         $r = Invoke-SIHistoryIndexStep -Invoke $db.Invoke -Log { param($m) }
-        @($r.Queued).Count | Should -Be 10
+        @($r.Queued).Count | Should -Be @(Get-SIHistoryIndexContract).Count
         @($r.Queued) | Should -Be @(Get-SIHistoryIndexContract | ForEach-Object { $_.Name })
         foreach ($ix in Get-SIHistoryIndexContract) { $db.Rows['sidata.FindingStateMember|' + $ix.Name].Stmt | Should -Be $ix.Statement }
-        ($r.Lines -join "`n") | Should -Match '0 of 10 there, 10 waiting for the index build job \(read back\)'
+        ($r.Lines -join "`n") | Should -Match ('0 of {0} there, {0} waiting for the index build job \(read back\)' -f @(Get-SIHistoryIndexContract).Count)
         $again = Invoke-SIHistoryIndexStep -Invoke $db.Invoke -Log { param($m) }
         @($again.Queued).Count | Should -Be 0
-        $db.Rows.Count | Should -Be 10
-        ($again.Lines -join "`n") | Should -Match '0 of 10 there, 10 waiting'
+        $db.Rows.Count | Should -Be @(Get-SIHistoryIndexContract).Count
+        ($again.Lines -join "`n") | Should -Match ('0 of {0} there, {0} waiting' -f @(Get-SIHistoryIndexContract).Count)
     }
     It 'a row that was not read back is a WARNING, never a silent success' {
         $db = New-Db
         $lossy = { param($s, $p, $m) if ($s -match 'INSERT cfg\.IndexBuild') { return $null }; & $db.Invoke $s $p $m }.GetNewClosure()
         $r = Invoke-SIHistoryIndexStep -Invoke $lossy -Log { param($m) }
-        @($r.Queued).Count | Should -Be 10
-        ($r.Lines -join "`n") | Should -Match 'WARNING: 10 recorded but not read back'
+        @($r.Queued).Count | Should -Be @(Get-SIHistoryIndexContract).Count
+        ($r.Lines -join "`n") | Should -Match ('WARNING: {0} recorded but not read back' -f @(Get-SIHistoryIndexContract).Count)
     }
 }
 
 Describe '#1385 the index build job builds them; the history then reports 0 missing' {
-    It 'ten starts build the ten (online + resumable, read back, row built); the serve step and the updater''s step say all there' {
+    It 'ten starts build the ten (online in one go -- never resumable, under the mover lease -- read back, row built); the serve step and the updater''s step say all there' {
         $db = New-Db
         $null = Invoke-SIHistoryIndexStep -Invoke $db.Invoke -Log { param($m) }
         $sqls = New-Object System.Collections.Generic.List[string]
@@ -129,15 +129,17 @@ Describe '#1385 the index build job builds them; the history then reports 0 miss
             ResumableOp = { param($t, $i) $null }
             Build       = { param($sql, $interrupt, $onInterrupt) $sqls.Add($sql); $n = [regex]::Match($sql, '^CREATE INDEX (\w+) ON').Groups[1].Value; $null = $db.Built.Add($n); 3.0 }.GetNewClosure()
             Rate        = { param($t, $s) }
+            Estimate    = { param($r) 5 }; Lease = { param($m, $h) $true }
         }
-        $outcomes = for ($i = 0; $i -lt 10; $i++) {
+        $outcomes = for ($i = 0; $i -lt @(Get-SIHistoryIndexContract).Count; $i++) {
             (Invoke-SIIndexBuildJob -Store ([pscustomobject]@{ Invoke = $db.Invoke }) -Holder 'caj-si-index-build:e1' -Request ([pscustomobject]@{ Table = ''; Index = ''; Minutes = 60; Force = $false }) -Seams $seams -Log { param($m) }).Outcome
         }
-        @($outcomes) | Should -Be @(1..10 | ForEach-Object { 'built' })
-        $sqls.Count | Should -Be 10
+        @($outcomes) | Should -Be @(1..@(Get-SIHistoryIndexContract).Count | ForEach-Object { 'built' })
+        $sqls.Count | Should -Be @(Get-SIHistoryIndexContract).Count
+        # #1485 review round 3: an index of the history's members is built RESUMABLE (a slice a window, an update pauses it)
         foreach ($s in $sqls) { $s | Should -Match 'WITH \(ONLINE = ON, RESUMABLE = ON, MAX_DURATION = 60 MINUTES\)$' }
-        $db.Built.Count | Should -Be 10
-        @($db.Rows.Values | Where-Object { $_.State -eq 'built' }).Count | Should -Be 10
+        $db.Built.Count | Should -Be @(Get-SIHistoryIndexContract).Count
+        @($db.Rows.Values | Where-Object { $_.State -eq 'built' }).Count | Should -Be @(Get-SIHistoryIndexContract).Count
         # an eleventh start: nothing waits
         (Invoke-SIIndexBuildJob -Store ([pscustomobject]@{ Invoke = $db.Invoke }) -Holder 'caj-si-index-build:e2' -Request ([pscustomobject]@{ Table = ''; Index = ''; Minutes = 60; Force = $false }) -Seams $seams -Log { param($m) }).Outcome | Should -Be 'nothing'
         # the history phase: 0 missing, no "not there yet" line
@@ -149,14 +151,14 @@ Describe '#1385 the index build job builds them; the history then reports 0 miss
         # the updater's next step queues nothing and says so
         $u = Invoke-SIHistoryIndexStep -Invoke $db.Invoke -Log { param($m) }
         @($u.Queued).Count | Should -Be 0
-        ($u.Lines -join "`n") | Should -Match '10 of 10 there, 0 waiting for the index build job'
+        ($u.Lines -join "`n") | Should -Match ('{0} of {0} there, 0 waiting for the index build job' -f @(Get-SIHistoryIndexContract).Count)
         $db.Creates.Count | Should -Be 0
     }
     It 'with the 10 missing the serve step still says why (the line the owner saw), and counts 10' {
         $db = New-Db
         $lines = New-Object System.Collections.Generic.List[string]
         $sv = Invoke-SIDataHistoryServe -Invoke $db.Invoke -Mode 'on' -Log ({ param($l, $m) $lines.Add($m) }.GetNewClosure()) -Readers @()
-        @($sv.IndexesMissing).Count | Should -Be 10
-        ($lines -join "`n") | Should -Match '\(10 of 10 not there yet\)'
+        @($sv.IndexesMissing).Count | Should -Be @(Get-SIHistoryIndexContract).Count
+        ($lines -join "`n") | Should -Match ('\({0} of {0} not there yet\)' -f @(Get-SIHistoryIndexContract).Count)
     }
 }

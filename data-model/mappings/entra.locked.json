@@ -572,6 +572,22 @@
         "service_principal"
       ],
       "sources": [
+        "sp.isDisabled",
+        "sp.disabledByMicrosoftStatus"
+      ],
+      "normalize": [
+        "regex_extract:^\\s*(true|DisabledDue)",
+        "present",
+        "if_true:false"
+      ],
+      "note": "#1515 a DEACTIVATED application (Entra 'Activation status = Deactivated': beta isDisabled true, or disabledByMicrosoftStatus DisabledDue...) is not enabled, whatever accountEnabled says -- the collection's Test-SIServicePrincipalDeactivated rule. Not deactivated = no value here, and the next item (accountEnabled) decides."
+    },
+    {
+      "field": "si_account_enabled",
+      "recordTypes": [
+        "service_principal"
+      ],
+      "sources": [
         "sp.accountEnabled"
       ],
       "normalize": [

@@ -3,6 +3,7 @@
     Discovery source: Entra ID service principals (for the identity engine).
 
     Endpoint: GET https://graph.microsoft.com/v1.0/servicePrincipals
+              + GET beta/servicePrincipals?$select=id,isDisabled,disabledByMicrosoftStatus (#1515, the deactivated apps)
     Auth:     Microsoft Graph with Application.Read.All
 
     Returns Entra service principal objects -- app registrations, managed
@@ -30,6 +31,61 @@ if (-not (Get-Command -Name Add-SIFullSourceObject -ErrorAction SilentlyContinue
 if (-not (Get-Command -Name Get-SISpOwnerCount -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Get-SIDerivedSources.ps1') }
 # the application registrations (their owners count with the principal's own) and the rest of the Entra context
 if (-not (Get-Command -Name Get-SIEntraApplications -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Get-SIEntraContext.ps1') }
+# #1515 the one rule for a deactivated service principal (Get-SIServicePrincipalEnabled)
+if (-not (Get-Command -Name Get-SIServicePrincipalEnabled -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared/SI-DisabledAssets.ps1') }
+
+function Get-SISpDeactivationMap {
+    <#
+        #1515 The service principals whose application is DEACTIVATED (Entra "Activation status = Deactivated" while
+        accountEnabled is still true): Graph BETA servicePrincipal.isDisabled (the publisher deactivated the app
+        registration -- for a multi-tenant app in its own home tenant, reflected on this tenant's principal) and
+        disabledByMicrosoftStatus. isDisabled exists on beta only, so this is ONE thin paged read (id + the two flags, the
+        same Application.Read.All); the main read stays on v1.0. Returns @{ Known; Map (id -> @{ isDisabled; status });
+        Count; Note }. Never throws: a failed or partial read keeps what it read and says so ONCE -- a principal it did not
+        read is NOT deactivated (missing = not deactivated; accountEnabled still decides). -Fetch is the test seam.
+    #>
+    [CmdletBinding()]
+    param([string]$Token, [scriptblock]$Fetch)
+    $map = @{}
+    $url = 'https://graph.microsoft.com/beta/servicePrincipals?$select=id,isDisabled,disabledByMicrosoftStatus&$top=999'
+    $onPage = {
+        param($PageRows)
+        foreach ($r in @($PageRows)) {
+            if ($null -eq $r -or -not [string]$r.id) { continue }
+            if (Test-SIServicePrincipalDeactivated -IsDisabled $r.isDisabled -DisabledByMicrosoftStatus $r.disabledByMicrosoftStatus) {
+                $map[([string]$r.id).ToLowerInvariant()] = @{ isDisabled = $r.isDisabled; status = $r.disabledByMicrosoftStatus }
+            }
+        }
+    }
+    $page = $null
+    try {
+        if ($Fetch) { $page = & $Fetch $url $onPage }
+        else { $page = Invoke-SIPagedRest -Url $url -Token $Token -SourceLabel 'EntraServicePrincipals beta /servicePrincipals (deactivated)' -OnPage $onPage }
+    } catch { $page = [pscustomobject]@{ Complete = $false; Error = $_.Exception.Message; Count = 0 } }
+    $known = ($null -ne $page -and [bool]$page.Complete)
+    $note = ''
+    if (-not $known) {
+        $err = if ($page) { [string]$page.Error } else { 'no answer' }
+        $note = ('Service principals: the deactivated-application state could not be read completely ({0}); {1} deactivated principal(s) found in what was read. A principal not read counts as active; its sign-in setting (accountEnabled) still decides.' -f $err, $map.Count)
+        Write-Warning $note
+    }
+    @{ Known = $known; Map = $map; Count = $map.Count; Note = $note }
+}
+
+function Set-SISpDeactivation {
+    <# #1515 PURE. Puts Graph's own deactivation values on a service principal object BEFORE it is recorded -- only for a
+       principal that IS deactivated, so every other principal's record stays byte for byte as before. #>
+    param($Sp, $Deactivation)
+    if ($null -eq $Sp -or $null -eq $Deactivation -or $null -eq $Deactivation.Map) { return }
+    $d = $Deactivation.Map[([string]$Sp.id).ToLowerInvariant()]
+    if ($null -eq $d) { return }
+    $put = {
+        param($n, $v)
+        if ($Sp -is [System.Collections.IDictionary]) { $Sp[$n] = $v } else { $Sp | Add-Member -NotePropertyName $n -NotePropertyValue $v -Force }
+    }
+    if ((ConvertTo-SIEnabledFlag $d.isDisabled) -eq $true) { & $put 'isDisabled' $true }
+    if ([string]$d.status -match '^\s*DisabledDue') { & $put 'disabledByMicrosoftStatus' ([string]$d.status) }
+}
 
 function Get-DiscoveryFromEntraServicePrincipals {
     [CmdletBinding()]
@@ -228,7 +284,9 @@ function Get-DiscoveryFromEntraServicePrincipals {
             # resolves for SPNs the same way it does for users. Without these,
             # SPN rows landed with empty DisplayName / AccountEnabled in LA.
             ENTRA_DisplayName             = $sp.displayName
-            ENTRA_Enabled                 = $sp.accountEnabled
+            # #1515: a service principal whose application is DEACTIVATED (beta isDisabled, or disabled by Microsoft) is
+            # disabled like accountEnabled = false; ENTRA_SPEnabled keeps Graph's accountEnabled as it was read
+            ENTRA_Enabled                 = (Get-SIServicePrincipalEnabled -AccountEnabled $sp.accountEnabled -IsDisabled $sp.isDisabled -DisabledByMicrosoftStatus $sp.disabledByMicrosoftStatus)
             ENTRA_Created                 = $sp.createdDateTime
             # SPNs almost never sync from on-prem (only synced gMSA / hybrid scenarios).
             # Coerce null to false so the bool column is populated rather than empty.
@@ -283,6 +341,13 @@ function Get-DiscoveryFromEntraServicePrincipals {
     try { $oauthGrants = Get-SIOauth2GrantsByClient -Token $token } catch { $oauthGrants = $null }
     $null = Stop-SIIdentityPhase $ph
 
+    # #1515 the deactivated applications (beta isDisabled / disabledByMicrosoftStatus) in ONE thin read before the principals;
+    # Set-SISpDeactivation puts them on the deactivated principals only. Never fails the run.
+    $ph = Start-SIIdentityPhase -Phase 'service principals: deactivated applications (beta)'
+    $spDeactivation = Get-SISpDeactivationMap -Token $token
+    $null = Stop-SIIdentityPhase $ph -Rows ([long]$spDeactivation.Count) -Detail 'deactivated service principals'
+    if ($spDeactivation.Count -gt 0) { Write-SIInfo ('[perms] {0} service principal(s) have a deactivated application: counted as disabled, like sign-in turned off' -f $spDeactivation.Count) }
+
     # #1383 (owner 2026-11-25 "Batch the Graph calls"): the application permissions of the service principals about to be
     # built, in ONE batched read (20 per $batch request, several at once) instead of one call per principal; $buildSp takes
     # them from $spAppPerms. A principal whose read failed is counted exactly as the single read counted it.
@@ -313,6 +378,7 @@ function Get-DiscoveryFromEntraServicePrincipals {
             $spAppPerms = & $readAppPerms @($PageRows)
             $batch = New-Object System.Collections.Generic.List[object]
             foreach ($ssp in $PageRows) {
+                Set-SISpDeactivation -Sp $ssp -Deactivation $spDeactivation
                 Add-SIFullSourceObject -SourceSystem 'entra-serviceprincipal' -Object $ssp -AnchorColumn 'EntraAccountObjectId' -AnchorValue ([string]$ssp.id)
                 $rec = & $buildSp $ssp
                 if ($rec) { $batch.Add($rec) }
@@ -345,6 +411,7 @@ function Get-DiscoveryFromEntraServicePrincipals {
     }
     Add-SIIdDuplicateWatch -Watch $spDupWatch -Rows @($page.Rows); $null = Write-SIIdDuplicateWarning $spDupWatch
     foreach ($sp in $page.Rows) {
+        Set-SISpDeactivation -Sp $sp -Deactivation $spDeactivation
         Add-SIFullSourceObject -SourceSystem 'entra-serviceprincipal' -Object $sp -AnchorColumn 'EntraAccountObjectId' -AnchorValue ([string]$sp.id)
         [void]$rows.Add($sp)
     }

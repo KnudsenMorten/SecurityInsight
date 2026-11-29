@@ -414,10 +414,14 @@ Describe 'SELECT ONCE (owner 2026-11-03: "cut the overhead too, keep to only the
         $exe = (Get-Process -Id $PID).Path; $gate = Join-Path $script:SIRoot 'tests\Invoke-FastGate.ps1'
         $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
         $s1 = Join-Path ([IO.Path]::GetTempPath()) "si-sel1-$id.json"; $s2 = Join-Path ([IO.Path]::GetTempPath()) "si-sel2-$id.json"; $s3 = Join-Path ([IO.Path]::GetTempPath()) "si-sel3-$id.json"
+        # The base is the parent of the newest commit that changed a test file, so the selection is never empty --
+        # HEAD~1 alone is an empty diff on a release commit that changes no file, and then nothing is selected.
+        $repo = (Resolve-Path (Join-Path $script:SIRoot '..\..')).Path
+        $selBase = ((& git -C $repo log -1 --format=%H -- 'SOLUTIONS/SecurityInsight/tests/pester') | Select-Object -First 1) + '~1'
         try {
-            $null = & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $gate -Base 'HEAD~1' -ListOnly -SelectionFile $s1 2>&1
+            $null = & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $gate -Base $selBase -ListOnly -SelectionFile $s1 2>&1
             $LASTEXITCODE | Should -Be 0
-            $o2 = @(& $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $gate -Base 'HEAD~1' -ListOnly -SelectionIn $s1 -SelectionFile $s2 2>&1 | ForEach-Object { "$_" })
+            $o2 = @(& $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $gate -Base $selBase -ListOnly -SelectionIn $s1 -SelectionFile $s2 2>&1 | ForEach-Object { "$_" })
             $LASTEXITCODE | Should -Be 0
             ($o2 -join "`n") | Should -Match 'the selection handed in is used'
             $a = [IO.File]::ReadAllText($s1) | ConvertFrom-Json; $c = [IO.File]::ReadAllText($s2) | ConvertFrom-Json

@@ -364,7 +364,7 @@
   {
     "code": "si-ra-0900",
     "title": "A report failed for a cause SecurityInsight does not recognise yet",
-    "causeClass": "query-defect",
+    "causeClass": "unclassified",
     "appliesTo": {
       "capabilities": [],
       "licences": []
@@ -814,6 +814,31 @@
       {
         "who": "support",
         "text": "Read the Risk Analysis log of the report for the slices that could not be read (their size, time and depth) and the answers the source gave."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-ra-0918",
+    "title": "A lookup a report needs could not be read",
+    "causeClass": "query-defect",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One report was not run this time because a list it needs could not be read. The report still shows its last complete result and nothing in it was closed. SecurityInsight support has been told and is looking into it; nothing has to be done in your environment.",
+    "internalNote": "#1462: the report was not run -- a lookup it needs could not be read (New-RALookupUnavailableError, RA-ProfileAugment.ps1: the Defender for Cloud recommendation snapshot check, the Defender recommendation list, the attack-path graph stage, a let-binding lookup). The reason after 'could not be read --' is in the item's Detail. A reason that is itself recognised (a timeout, a refusal, out of memory, a full database) keeps its own code; this code is for the rest. Seen on 3.1.54 at every install (2026-11-27): the snapshot check read \"The term 'Invoke-LogAnalyticsKqlQuery' is not recognized\" (fixed in 3.1.55, d0dab4da8) and was sent as the unknown si-ra-0900.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the Detail on the environment's page and the Risk Analysis log of the report: the line 'a lookup this report needs could not be read -- <reason>' names the lookup and why it could not be read."
       }
     ],
     "lesson": null,
@@ -1581,6 +1606,31 @@
       }
     ],
     "lesson": "A token read at the start of a long call must be asked for again for every connection opened later.",
+    "since": null
+  },
+  {
+    "code": "si-data-1407",
+    "title": "Linked findings not applied, or carried linked findings missing",
+    "causeClass": "count-more",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Some findings may show as separate findings although they are the same finding, for example the same recommendation from two Microsoft sources on one asset. Nothing is lost: every finding is still there. Support has been told and SecurityInsight links them again.",
+    "internalNote": "The data sync's linked-findings check (Invoke-SIDataFindingFoldCheck, SI-DataFindingFold.ps1) found a complete collection not put through the linking (fold) rules under the current rules (no current mark sidata.ViewState 'fold:<id>'), or evidence rows of a report the collection carried from an earlier one that it holds under no key of its own. The counts are cfg.InstallState 'LinkedFindings' (unfolded, carryLost) and the run's key numbers dup.fold-unfolded / dup.fold-carry-lost. The next data sync folds a due collection by itself (Invoke-SIDataFindingFoldPending); a warning that stays means the fold fails there -- read the data sync log's 'linked findings:' lines.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the data sync's log lines that start with 'linked findings:' for the collections named there; if the next data sync does not clear the warning, the linking step fails at this installation and needs a fix."
+      }
+    ],
+    "lesson": "A step that copies stored rows must copy every table the rows were split into, and every collection gets each build step exactly once.",
     "since": null
   },
   {

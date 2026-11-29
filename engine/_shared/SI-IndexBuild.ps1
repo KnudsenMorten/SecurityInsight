@@ -44,6 +44,17 @@ $script:SIIndexBuild = @{
     LeadMinutes     = 15         # a window build must end this long before the next run starts
     ResumeMinutes   = 10         # a resumable build (new or paused) starts when the window has at least this many minutes
     CheckSeconds    = 15         # while it builds, the job looks this often for an update (and beats the install's lock)
+    # #1485 review (coordinator 2026-11-29): an index of the finding history's members starts only with a KNOWN estimate (with
+    # no rate measured on this database yet: the table's pages at MemberDefaultPps, a conservative build rate in pages a second,
+    # with the few-builds margin). Every one is built RESUMABLE: a slice of the WHOLE window each time (round 4: the time before
+    # the next run, or MemberIdleSliceMinutes when no run is due -- so a long build finishes in as few windows as possible),
+    # paused at its end and resumed in the next until done; an update pauses it. A build whose percent has not moved across
+    # MemberStallWindows windows is aborted and started again (one WARNING). While one is paused the partition step skips
+    # what SQL refuses beside it; after MemberSkipWarnRuns such steps in a row it says so with a WARNING every run.
+    MemberIdleSliceMinutes = 1440
+    MemberDefaultPps       = 500
+    MemberSkipWarnRuns     = 7
+    MemberStallWindows     = 3
     # #1316 follow-up (coordinator 2026-11-23): an install whose runs go back to back has no idle window. An index that has
     # waited GapAfterHours is built in the GAP before a scheduled run starts (also the gap after an update): the run starts
     # late, at most GapLateMinutes (a resumable build pauses there; a non-resumable one starts only when its estimate fits --
@@ -165,6 +176,105 @@ END
         $true
     } catch { $false }
 }
+
+# =====================================================================================================================
+#  #1485 review (coordinator 2026-11-29): an index of the finding history's members -- a known, capped estimate, and the
+#  mark the update reads (when the build should end) and writes (cancel it)
+# =====================================================================================================================
+function Get-SIIndexMemberRate {
+    <# PURE. The rate a member index's estimate uses: this database's measured builds, else a conservative default (never
+       unknown). #>
+    param([object[]]$Samples = @())
+    $r = Get-SIIndexBuildRate -Samples $Samples
+    if ($r.Known) { return $r }
+    [pscustomobject]@{ Known = $true; PagesPerSecond = [double]$script:SIIndexBuild.MemberDefaultPps; Margin = [double]$script:SIIndexBuild.MarginFew
+                       Source = 'a conservative default rate (no build measured on this database yet)' }
+}
+
+function Get-SIIndexMemberBuildPlan {
+    <# PURE. Whether and how a member index build starts: a KNOWN estimate (> 0 minutes) is required. Every one is built
+       RESUMABLE (review rounds 3 and 4, coordinator 2026-11-29): a slice of the WHOLE window each time -- the run's
+       -RequestMinutes, or MemberIdleSliceMinutes when no run is due (0) -- paused at its end and resumed in the next until done.
+       @{ Go; Cap (the slice); Resumable (more than one window is likely); Why }. #>
+    param([int]$EstMinutes, [int]$RequestMinutes = 0)
+    # (round 4: the whole window -- the time before the next run, or the idle slice when no run is due)
+    $cap = if ($RequestMinutes -gt 0) { $RequestMinutes } else { [int]$script:SIIndexBuild.MemberIdleSliceMinutes }
+    $why = if ($EstMinutes -le 0) { 'its time is not known' } else { '' }
+    [pscustomobject]@{ Go = (-not $why); Cap = $cap; Resumable = ($EstMinutes -gt $cap); Why = $why }
+}
+
+# ---- the member build's MARK: cfg.InstallState 'SI_IndexBuild.Member' = {"i": index, "s": the run's start (UTC), "e": the
+# estimate (minutes), "r": 1 = resumable, "p": percent done, "c": 1 = the update asks it to stop}. Written by the job while a
+# member index builds; a resumable one keeps it between its windows until it is built. The update reads it (when the build
+# should end, whether to pause it) and writes "c". #1497's aborts and the schema's guard leave exactly the marked resumable
+# build alone. The update's copy: SI-UpdaterDatabase.ps1 Get-SIUpdaterMemberMarkSql (the same SQL; a test holds them together).
+$script:SIIndexMemberMarkRow = 'SI_IndexBuild.Member'
+function Get-SIIndexMemberMarkSql {
+    <# PURE. -Mode Start (@I, @E minutes, @R 0/1; a resumable index's percent kept), Progress (@I, @P), Clear (@I: only its own),
+       Cancel (@I), Read (I, StartUtc, EstMinutes, Resumable, Percent, Cancel; no row = none). #>
+    param([Parameter(Mandatory)][ValidateSet('Start', 'Progress', 'Window', 'Clear', 'Read', 'Cancel')][string]$Mode)
+    $head = "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.InstallState') IS NULL RETURN; "
+    $mine = "Name = N'SI_IndexBuild.Member' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '$.i') = @I"
+    switch ($Mode) {
+        'Start' {
+            $head + @"
+DECLARE @old nvarchar(400) = (SELECT Value FROM cfg.InstallState WHERE Name = N'SI_IndexBuild.Member');
+-- (a NEW build -- @N = 1 -- starts every count from nought; a resumed one keeps its percent, its skips and its stall count)
+DECLARE @same bit = CASE WHEN ISJSON(@old) = 1 AND JSON_VALUE(@old, '$.i') = @I AND ISNULL(TRY_CONVERT(int, @N), 1) = 0 THEN 1 ELSE 0 END;
+DECLARE @p decimal(5, 1) = CASE WHEN @same = 1 THEN ISNULL(TRY_CONVERT(decimal(5, 1), JSON_VALUE(@old, '$.p')), 0) ELSE 0 END;
+DECLARE @k int = CASE WHEN @same = 1 THEN ISNULL(TRY_CONVERT(int, JSON_VALUE(@old, '$.k')), 0) ELSE 0 END;
+DECLARE @st int = CASE WHEN @same = 1 THEN ISNULL(TRY_CONVERT(int, JSON_VALUE(@old, '$.st')), 0) ELSE 0 END;
+DECLARE @wp decimal(5, 1) = CASE WHEN @same = 1 THEN TRY_CONVERT(decimal(5, 1), JSON_VALUE(@old, '$.wp')) ELSE NULL END;
+DECLARE @v nvarchar(400) = (SELECT CONVERT(nvarchar(128), @I) AS i, CONVERT(nvarchar(33), SYSUTCDATETIME(), 126) AS s, TRY_CONVERT(int, @E) AS e,
+                                   CASE WHEN TRY_CONVERT(int, @R) = 1 THEN 1 ELSE 0 END AS r, @p AS p, 0 AS c, @k AS k, @st AS st, @wp AS wp FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+IF @old IS NOT NULL UPDATE cfg.InstallState SET Value = @v, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-index-build' WHERE Name = N'SI_IndexBuild.Member';
+ELSE INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'SI_IndexBuild.Member', @v, NULL, N'caj-si-index-build');
+"@
+        }
+        'Progress' { $head + "UPDATE cfg.InstallState SET Value = JSON_MODIFY(Value, '$.p', TRY_CONVERT(decimal(5, 1), @P)), UpdatedAt = SYSUTCDATETIME() WHERE $mine;" }
+        # (at the END of a window: its percent, and how many windows in a row it has not moved -- the stall rule)
+        'Window'   { $head + "UPDATE cfg.InstallState SET Value = JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(Value, '$.st', CASE WHEN TRY_CONVERT(decimal(5, 1), @P) <= ISNULL(TRY_CONVERT(decimal(5, 1), JSON_VALUE(Value, '$.wp')), -1) + 0.05 THEN ISNULL(TRY_CONVERT(int, JSON_VALUE(Value, '$.st')), 0) + 1 ELSE 0 END), '$.wp', TRY_CONVERT(decimal(5, 1), @P)), '$.p', TRY_CONVERT(decimal(5, 1), @P)), UpdatedAt = SYSUTCDATETIME() WHERE $mine;" }
+        'Clear'    { $head + "DELETE FROM cfg.InstallState WHERE $mine;" }
+        'Cancel'   { $head + "UPDATE cfg.InstallState SET Value = JSON_MODIFY(Value, '$.c', 1), UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE $mine;" }
+        'Read'     { Get-SIIndexMemberMarkReadSql }
+    }
+}
+
+function Get-SIIndexMemberMarkedSkipSql {
+    <# PURE. The statement that takes the MARKED resumable member build (its mark's index, resumable) out of a table variable of
+       resumable operations about to be aborted -- the one #1497's aborts (SI-ProPartitionMove.ps1 Get-SIHistoryMemberAbortSql,
+       SI-UpdaterDatabase.ps1 Invoke-SIUpdaterMemberRebuildAbort) and the schema's guard (sql\si-data-schema.sql) leave alone.
+       Each carries this text for its own table variable and column (a test holds them together). #>
+    param([string]$Table = '@a', [string]$Column = 'N')
+    "IF OBJECT_ID(N'cfg.InstallState', N'U') IS NOT NULL DELETE siA FROM $Table AS siA WHERE EXISTS (SELECT 1 FROM cfg.InstallState AS siMk WHERE siMk.Name = N'SI_IndexBuild.Member' AND ISJSON(siMk.Value) = 1 AND JSON_VALUE(siMk.Value, '$.i') = siA.$Column AND JSON_VALUE(siMk.Value, '$.r') = '1');"
+}
+
+function Get-SIIndexMemberMarkReadSql {
+    <# PURE. The member build's mark, READ only (I, StartUtc, EstMinutes, Resumable, Percent, Cancel, Stalled, Skips; no row = none)
+       -- the one statement of the mark the ENGINE runs (the data sync's serve step: the WARNING with the percent; SELECT, granted).
+       Its writes (Get-SIIndexMemberMarkSql) run only as the updater's identity. #>
+    "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.InstallState') IS NULL RETURN; SELECT JSON_VALUE(Value, '$.i') AS I, TRY_CONVERT(datetime2(3), JSON_VALUE(Value, '$.s')) AS StartUtc, TRY_CONVERT(int, JSON_VALUE(Value, '$.e')) AS EstMinutes, TRY_CONVERT(int, JSON_VALUE(Value, '$.r')) AS Resumable, TRY_CONVERT(decimal(5, 1), JSON_VALUE(Value, '$.p')) AS [Percent], TRY_CONVERT(int, JSON_VALUE(Value, '$.c')) AS Cancel, TRY_CONVERT(int, JSON_VALUE(Value, '$.st')) AS Stalled, TRY_CONVERT(int, JSON_VALUE(Value, '$.k')) AS Skips FROM cfg.InstallState WHERE Name = N'SI_IndexBuild.Member' AND ISJSON(Value) = 1;"
+}
+
+function Read-SIIndexMemberMark {
+    <# The mark (Get-SIIndexMemberMarkReadSql) as an object, or $null. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try {
+        $r = @(Get-SIIndexReaderRows (& $Invoke (Get-SIIndexMemberMarkReadSql) @{} 'reader'))
+        if (-not $r.Count) { return $null }
+        $v = { param($n) $x = Get-SIIndexRowValue $r[0] $n; if ($x -is [DBNull]) { $null } else { $x } }
+        [pscustomobject]@{ Index = [string](& $v 'I'); StartUtc = (& $v 'StartUtc'); EstMinutes = [int](& $v 'EstMinutes'); Resumable = ([int](& $v 'Resumable') -eq 1)
+                           Percent = [double](& $v 'Percent'); Cancel = ([int](& $v 'Cancel') -eq 1); Stalled = [int](& $v 'Stalled'); Skips = [int](& $v 'Skips') }
+    } catch { $null }
+}
+
+function Test-SIIndexMemberCancel {
+    <# Whether the update asked the member build of -Index to stop (its mark's "c"). Never throws ($false). #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Index)
+    $m = Read-SIIndexMemberMark -Invoke $Invoke
+    [bool]($m -and $m.Index -eq $Index -and $m.Cancel)
+}
+
 
 function Get-SIIndexResumableRateSql {
     @'
@@ -640,6 +750,10 @@ function Get-SIIndexBuildRunSql {
     $base = ($base -replace '(?is)\s+WITH\s*\([^()]*\)\s*$', '').TrimEnd()
     $head = '(?is)^CREATE\s+(?:UNIQUE\s+)?(?:NONCLUSTERED\s+)?(?:COLUMNSTORE\s+)?INDEX\s+\[?' + [regex]::Escape([string]$Row.Name) + '\]?\s+ON\s+'
     if ($base -notmatch $head -or $base -match ';') { return $none }
+    # #1485 x #1497 (coordinator 2026-11-28): an index of the finding history's members is built ONLINE in one go -- never
+    # resumable, so never left paused across windows (a paused operation blocks the members' partition DDL and the schema
+    # apply, error 10637, and #1497 aborts every resumable one it finds); the job holds the mover lease while it builds
+    # (#1485 review round 3: an index of sidata.FindingStateMember takes the resumable form below like any other)
     if (Test-SIIndexBuildFiltered -Statement $base) { return [pscustomobject]@{ Sql = ('{0} WITH (ONLINE = ON)' -f $base); Resumable = $false; How = 'built online (a filtered index cannot pause)' } }
     # #1316: a nonclustered COLUMNSTORE index (only SI's own, SI_Data_ColumnstoreIndexes) -- online, never resumable
     if (Test-SIIndexBuildColumnstore -Statement $base) {
@@ -705,13 +819,13 @@ function Invoke-SIIndexBuildCommand {
         ALTER INDEX ... PAUSE on a second connection; a filtered one: the command cancelled), then the statement is waited for
         (up to -DrainSeconds) and an OperationCanceledException is thrown whose Data['SIInterrupted'] is the reason.
     #>
-    param([Parameter(Mandatory)]$Connection, [Parameter(Mandatory)][string]$Sql, [scriptblock]$Beat, [int]$BeatSeconds = $script:SIIndexBuild.BeatSeconds,
+    param([Parameter(Mandatory)]$Connection, [Parameter(Mandatory)][string]$Sql, [scriptblock]$Beat, [double]$BeatSeconds = $script:SIIndexBuild.BeatSeconds,
           [scriptblock]$Interrupt, [scriptblock]$OnInterrupt, [int]$DrainSeconds = 300)
     $cmd = $Connection.CreateCommand(); $cmd.CommandText = $Sql; $cmd.CommandTimeout = 0
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $task = $cmd.ExecuteNonQueryAsync()
     try {
-        while (-not $task.Wait([Math]::Max(1, $BeatSeconds) * 1000)) {
+        while (-not $task.Wait([int]([Math]::Max(0.1, $BeatSeconds) * 1000))) {   # (seconds; a test may look more often than once a second)
             if ($Beat) { try { $null = & $Beat ([int][Math]::Floor($sw.Elapsed.TotalMinutes)) } catch { } }
             $why = ''
             if ($Interrupt) { try { $why = [string](& $Interrupt ([int][Math]::Floor($sw.Elapsed.TotalMinutes))) } catch { $why = '' } }
@@ -1037,9 +1151,73 @@ function Get-SIHistoryIndexDefinitions {
     [pscustomobject]@{ Table = 'sidata.FindingStateMember'; Name = 'IX_FindingStateMember_Config';        Statement = 'CREATE INDEX IX_FindingStateMember_Config ON sidata.FindingStateMember (CollectionId, ConfigurationId) INCLUDE (StateId, AssetKey, Severity, Tier, RiskScore)' }
     [pscustomobject]@{ Table = 'sidata.FindingStateMember'; Name = 'IX_FindingStateMember_Counts';        Statement = 'CREATE INDEX IX_FindingStateMember_Counts ON sidata.FindingStateMember (CollectionId, Severity, Tier) INCLUDE (ExemptionId, RiskScore, AssetKey)' }
     [pscustomobject]@{ Table = 'sidata.FindingStateMember'; Name = 'IX_FindingStateMember_Importance';    Statement = 'CREATE INDEX IX_FindingStateMember_Importance ON sidata.FindingStateMember (CollectionId, ImportanceRank) INCLUDE (StateId, Tier, Severity, ExemptionId)' }
+    # #1485 (coordinator 2026-11-28, decision (b): the history step runs every run, a full-list read of an OLDER collection is
+    # rare): only the four small member twins of sidata.Finding's indexes that a findings-list statement needs to read at most
+    # what the stored rows read (+ the served check's 4 pages) -- measured at 3 x 100,000, the history step about +9 %. The six
+    # measured and retired are in $script:SIHistoryIndexRetired (dropped where an earlier build made them).
+    [pscustomobject]@{ Table = 'sidata.FindingStateMember'; Name = 'IX_FindingStateMember_CiLifecycle';   Statement = 'CREATE INDEX IX_FindingStateMember_CiLifecycle ON sidata.FindingStateMember (CollectionId, CiLifecycle) INCLUDE (AssetKey, Severity, Tier)' }
+    [pscustomobject]@{ Table = 'sidata.FindingStateMember'; Name = 'IX_FindingStateMember_RiskKeys';      Statement = 'CREATE INDEX IX_FindingStateMember_RiskKeys ON sidata.FindingStateMember (CollectionId, RiskScore DESC) INCLUDE (ExemptionId)' }
+    [pscustomobject]@{ Table = 'sidata.FindingStateMember'; Name = 'IX_FindingStateMember_DepartmentName'; Statement = 'CREATE INDEX IX_FindingStateMember_DepartmentName ON sidata.FindingStateMember (CollectionId, DepartmentName)' }
+    [pscustomobject]@{ Table = 'sidata.FindingStateMember'; Name = 'IX_FindingStateMember_AssetKeys';     Statement = 'CREATE INDEX IX_FindingStateMember_AssetKeys ON sidata.FindingStateMember (CollectionId, AssetKey)' }
 )
 }
 $script:SIHistoryIndexes = Get-SIHistoryIndexDefinitions
+# #1485 (coordinator 2026-11-28, decision (b)) member indexes an earlier build of this row defined and measured as not worth their
+# write cost: never built again; the updater's step removes their waiting rows and drops them where they were made
+$script:SIHistoryIndexRetired = @('IX_FindingStateMember_Rows', 'IX_FindingStateMember_Category', 'IX_FindingStateMember_ImportanceRows',
+                                  'IX_FindingStateMember_AssetCounts', 'IX_FindingStateMember_TierCounts', 'IX_FindingStateMember_Drilldown')
+
+function Get-SIHistoryIndexRetireSql {
+    <# PURE. One retired member index (-Index, of $script:SIHistoryIndexRetired; '' for any other): its waiting cfg.IndexBuild row
+       removed, and the index dropped when it is there -- never while an index build holds the mover lease (an online build in
+       one go is never disturbed; the next update drops it). Review A S1 (2026-11-29): a resumable build of that name (paused
+       between windows -- it has no index row yet) is aborted too, under the same guard, and its mark cleared. Answers Dropped,
+       Aborted (1 / 0). #>
+    param([Parameter(Mandatory)][string]$Index)
+    if ($script:SIHistoryIndexRetired -notcontains $Index -or $Index -notmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}$') { return '' }
+    @"
+SET NOCOUNT ON;
+DECLARE @d int = 0;
+IF OBJECT_ID(N'cfg.IndexBuild') IS NOT NULL DELETE FROM cfg.IndexBuild WHERE TableName = N'sidata.FindingStateMember' AND IndexName = N'$Index' AND State NOT IN (N'building');
+IF EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'sidata.FindingStateMember') AND name = N'$Index')
+   AND NOT (OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName = N'(mover)' AND State = N'held' AND Note LIKE N'index-build:%' AND UpdatedAt >= DATEADD(second, -180, SYSUTCDATETIME())))
+BEGIN
+    SET LOCK_TIMEOUT 30000;
+    DROP INDEX [$Index] ON [sidata].[FindingStateMember];
+    SET @d = 1;
+END
+DECLARE @a int = 0;
+IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N'sidata.FindingStateMember') AND name = N'$Index')
+   AND NOT (OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName = N'(mover)' AND State = N'held' AND Note LIKE N'index-build:%' AND UpdatedAt >= DATEADD(second, -180, SYSUTCDATETIME())))
+BEGIN
+    BEGIN TRY ALTER INDEX [$Index] ON [sidata].[FindingStateMember] ABORT; SET @a = 1; END TRY BEGIN CATCH END CATCH;
+END
+IF OBJECT_ID(N'cfg.InstallState', N'U') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'sidata.FindingStateMember') AND name = N'$Index')
+    DELETE FROM cfg.InstallState WHERE Name = N'SI_IndexBuild.Member' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '`$.i') = N'$Index';
+SELECT @d AS Dropped, @a AS Aborted;
+"@
+}
+
+function Get-SIIndexMemberOrphanSql {
+    <# PURE. Review A S1 (2026-11-29): the member build's MARK whose index has no waiting / paused / building row any more (the
+       list changed, a row was removed): its resumable build aborted (every row as it was) and the mark cleared -- never while
+       an index build holds the mover lease (then the next update looks again). @I the mark's index. Answers Aborted, Cleared. #>
+    @'
+SET NOCOUNT ON;
+DECLARE @a int = 0, @c int = 0;
+IF NOT (OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName = N'(mover)' AND State = N'held' AND Note LIKE N'index-build:%' AND UpdatedAt >= DATEADD(second, -180, SYSUTCDATETIME())))
+BEGIN
+    IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N'sidata.FindingStateMember') AND name = @I)
+    BEGIN
+        DECLARE @s nvarchar(400) = N'ALTER INDEX ' + QUOTENAME(@I) + N' ON [sidata].[FindingStateMember] ABORT;';
+        BEGIN TRY EXEC (@s); SET @a = 1; END TRY BEGIN CATCH END CATCH;
+    END
+    IF OBJECT_ID(N'cfg.InstallState', N'U') IS NOT NULL DELETE FROM cfg.InstallState WHERE Name = N'SI_IndexBuild.Member' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '$.i') = @I;
+    SET @c = @@ROWCOUNT;
+END
+SELECT @a AS Aborted, @c AS Cleared;
+'@
+}
 
 function Get-SIHistoryIndexContract { $script:SIHistoryIndexes }
 
@@ -1081,6 +1259,27 @@ function Invoke-SIHistoryIndexStep {
         if (-not $State.Known) { return [pscustomobject]@{ Queued = @(); Lines = $lines.ToArray() } }
         if ($null -eq $Rows) { try { $Rows = @(Read-SIIndexBuildRows -Invoke $Invoke) } catch { $Rows = $null } }
         if ($null -eq $Rows) { & $say 'finding history indexes: the waiting indexes could not be read -- nothing changed; the next update looks again'; return [pscustomobject]@{ Queued = @(); Lines = $lines.ToArray() } }
+        # #1485 the retired member indexes: their rows removed, and dropped where an earlier build made them (one line each)
+        foreach ($rn in @($script:SIHistoryIndexRetired)) {
+            $hasRow = @($Rows | Where-Object { $_ -and [string]$_.Table -ieq 'sidata.FindingStateMember' -and [string]$_.Name -ieq $rn }).Count -gt 0
+            $isThere = $false; try { $isThere = (Test-SIIndexExists -Invoke $Invoke -Table 'sidata.FindingStateMember' -Index $rn) -eq $true } catch { $isThere = $false }
+            $hasMark = $false; try { $mk0 = Read-SIIndexMemberMark -Invoke $Invoke; $hasMark = [bool]($mk0 -and $mk0.Index -ieq $rn) } catch { }
+            if (-not $hasRow -and -not $isThere -and -not $hasMark) { continue }
+            try {
+                $d = @(Get-SIIndexReaderRows (& $Invoke (Get-SIHistoryIndexRetireSql -Index $rn) @{} 'reader'))
+                $dropped = $d.Count -and [int](Get-SIIndexRowValue $d[0] 'Dropped') -eq 1
+                & $say ('finding history indexes: {0} is no longer one of them (its write cost was not worth it){1}' -f $rn, $(if ($dropped) { ' -- dropped' } elseif ($isThere) { ' -- an index build runs now; it is dropped by the next update' } else { ' -- its waiting row removed' }))
+            } catch { & $say ('WARNING: finding history indexes: {0} could not be retired ({1}) -- the next update tries again' -f $rn, $_.Exception.Message) }
+        }
+        $Rows = @($Rows | Where-Object { -not ($_ -and [string]$_.Table -ieq 'sidata.FindingStateMember' -and @($script:SIHistoryIndexRetired) -contains [string]$_.Name) })
+        # review A S1: a member build's MARK whose index has no waiting / paused / building row: its build aborted, the mark cleared
+        try {
+            $om = Read-SIIndexMemberMark -Invoke $Invoke
+            if ($om -and $om.Index -and -not @($Rows | Where-Object { $_ -and [string]$_.Table -ieq 'sidata.FindingStateMember' -and [string]$_.Name -ieq $om.Index -and [string]$_.State -in @('waiting', 'paused', 'building') }).Count) {
+                $o = @(Get-SIIndexReaderRows (& $Invoke (Get-SIIndexMemberOrphanSql) ([ordered]@{ I = [string]$om.Index }) 'reader'))
+                if ($o.Count -and [int](Get-SIIndexRowValue $o[0] 'Cleared') -gt 0) { & $say ('finding history indexes: the index build of {0} has no row for the index build job any more -- its build {1}, its mark cleared' -f $om.Index, $(if ([int](Get-SIIndexRowValue $o[0] 'Aborted') -eq 1) { 'aborted (every row as it was)' } else { 'was not there' })) }
+            }
+        } catch { & $say ('WARNING: finding history indexes: a mark left by an index build could not be checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
         foreach ($ix in $script:SIHistoryIndexes) {
             if (@($State.There) -contains $ix.Name -or @($State.ColumnsMissing) -contains $ix.Name) { continue }
             $row = @($Rows | Where-Object { $_ -and [string]$_.Table -ieq $ix.Table -and [string]$_.Name -ieq $ix.Name })[0]
@@ -1177,4 +1376,124 @@ function Invoke-SIColumnstoreIndexStep {
         }
     } catch { & $say ('WARNING: columnstore indexes: not checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
     [pscustomobject]@{ Plan = @($plan); Lines = $lines.ToArray() }
+}
+
+# =====================================================================================================================
+#  #1321 (S2) THE FINDINGS' ORDER INDEX WITH THE FINDING'S KEY
+# =====================================================================================================================
+#  The run's rows are read in their final order (the pager, RA-SqlStream.ps1 Get-RAStreamPageSql; the Top lists,
+#  RA-TopListsSql.ps1): the score, then -- once THIS index is there -- the finding's own key (RaDedup), then the write order,
+#  so rows of equal score come in the same order whichever slice or worker wrote them, and a cut at a count (the Top 50, a
+#  workbook extract) is the same run after run. It is built ONLY by the index build job in an idle window (the updater
+#  records it 'waiting'; it never builds one); until it is there every reader keeps the order before it (no slow sort). The
+#  index it replaces (IX_Finding_RaOrder: the score, then the write order) is dropped only once this one is there.
+#  NOT FILTERED (review S1): a filtered index cannot pause, so on the largest sidata.Finding it might never fit one window;
+#  unfiltered it is built like the table's other indexes -- ONLINE, RESUMABLE, MAX_DURATION = the window, paused at the
+#  window's end and resumed in the next (Get-SIIndexBuildRunSql), paused by an update. Its readers ask RaSeq IS NOT NULL
+#  themselves; the filter only left out the rows no report wrote.
+function Get-SIRaOrderIndexDefinition {
+    <# PURE. The findings' order index with the finding's key -- built ONLY by the index build job (the updater's identity). #>
+    [pscustomobject]@{
+        Table     = 'sidata.Finding'
+        Name      = 'IX_Finding_RaOrderKey'
+        Old       = 'IX_Finding_RaOrder'
+        Statement = 'CREATE INDEX IX_Finding_RaOrderKey ON sidata.Finding (CollectionId, RaSort DESC, RaDedup, RaSeq) INCLUDE (RaReport, RaInView)'
+    }
+}
+$script:SIRaOrderIndex = Get-SIRaOrderIndexDefinition
+
+
+# #1321 review (reviewers A + B, 2026-11-29): A STALLED BUILD ON sidata.Finding. Only the index build job judges it, in its own
+# resume path: a window in which it RESUMED a paused build of the table and ran it to its window's end (not stopped for an
+# update) counts when its percent did not move, and resets the count when it did; a window spent on another index, or with
+# no time, never counts. After Windows such windows the build is aborted (every row as it was) and built again from the
+# start. The count is the "w" of the build's sidata.PartitionMove row '(paused-build):<index>', beside the partition step's
+# skips ("k", SI-ProPartitionMove.ps1 Invoke-SIPartitionPausedBuildCheck).
+$script:SIIndexStall = @{ Table = 'sidata.Finding'; Windows = 3 }
+function Get-SIIndexStallSql {
+    <# PURE. -Mode Count (@I, @Moved '1' / '0'): the build's windows without progress, after this one -- answers W.
+       -Mode Abort -Table -Index: that build's paused resumable operation aborted, its row removed ('' for a bad name). #>
+    param([Parameter(Mandatory)][ValidateSet('Count', 'Abort')][string]$Mode, [string]$Table = '', [string]$Index = '')
+    if ($Mode -eq 'Abort') {
+        if (-not (Test-SIIndexBuildName -Table $Table -Index $Index)) { return '' }
+        return ("SET NOCOUNT ON; IF EXISTS (SELECT 1 FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N'{0}') AND name = N'{1}' AND state_desc = N'PAUSED') ALTER INDEX {2} ON {3} ABORT; IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL DELETE FROM sidata.PartitionMove WHERE TableName = LEFT(N'(paused-build):{1}', 128);" -f (Get-SIIndexSqlText $Table), (Get-SIIndexSqlText $Index), (Get-SIIndexQuotedName $Index), (Get-SIIndexBuildQuotedTable $Table))
+    }
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NULL BEGIN SELECT 0 AS W; RETURN; END
+DECLARE @tn nvarchar(128) = LEFT(N'(paused-build):' + @I, 128);
+IF NOT EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName = @tn) INSERT sidata.PartitionMove (TableName, State, Note) VALUES (@tn, N'waiting', N'{"k":0,"w":0}');
+UPDATE sidata.PartitionMove
+   SET Note = JSON_MODIFY(CASE WHEN ISJSON(Note) = 1 THEN Note ELSE N'{"k":0,"w":0}' END, '$.w',
+                          CASE WHEN @Moved = N'1' THEN 0 ELSE ISNULL(TRY_CONVERT(int, JSON_VALUE(Note, '$.w')), 0) + 1 END),
+       UpdatedAt = SYSUTCDATETIME()
+ WHERE TableName = @tn;
+SELECT ISNULL(TRY_CONVERT(int, JSON_VALUE(Note, '$.w')), 0) AS W FROM sidata.PartitionMove WHERE TableName = @tn;
+'@
+}
+
+function Get-SIRaOrderIndexStateSql {
+    <# N = the new index is there, O = the old one is there, C = the columns it needs are there. #>
+    $ix = $script:SIRaOrderIndex
+    "SET NOCOUNT ON; SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'$($ix.Name)' AND object_id = OBJECT_ID(N'$($ix.Table)')) THEN 1 ELSE 0 END AS N, " +
+    "CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'$($ix.Old)' AND object_id = OBJECT_ID(N'$($ix.Table)')) THEN 1 ELSE 0 END AS O, " +
+    "CASE WHEN COL_LENGTH(N'$($ix.Table)', N'RaDedup') IS NOT NULL AND COL_LENGTH(N'$($ix.Table)', N'RaSort') IS NOT NULL AND COL_LENGTH(N'$($ix.Table)', N'RaSeq') IS NOT NULL THEN 1 ELSE 0 END AS C;"
+}
+
+function Read-SIRaOrderIndexState {
+    <# @{ Known; New; Old; Columns }. Known $false = not readable. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try {
+        $r = @(Get-SIIndexReaderRows (& $Invoke (Get-SIRaOrderIndexStateSql) @{} 'reader'))[0]
+        if ($null -eq $r) { return [pscustomobject]@{ Known = $false; New = $false; Old = $false; Columns = $false } }
+        [pscustomobject]@{ Known = $true; New = ([int](Get-SIIndexRowValue $r 'N') -eq 1); Old = ([int](Get-SIIndexRowValue $r 'O') -eq 1); Columns = ([int](Get-SIIndexRowValue $r 'C') -eq 1) }
+    } catch { [pscustomobject]@{ Known = $false; New = $false; Old = $false; Columns = $false } }
+}
+
+function Get-SIRaOrderIndexDropSql {
+    <# The old order index dropped -- run only when the new one is there (Invoke-SIRaOrderIndexStep checks it in the same statement). #>
+    $ix = $script:SIRaOrderIndex
+    "IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'$($ix.Name)' AND object_id = OBJECT_ID(N'$($ix.Table)')) AND EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'$($ix.Old)' AND object_id = OBJECT_ID(N'$($ix.Table)')) DROP INDEX $($ix.Old) ON $($ix.Table);"
+}
+
+function Invoke-SIRaOrderIndexStep {
+    <#
+        #1321 (S2) THE UPDATER'S STEP (every run, beside the history and columnstore steps): the findings' order index with the
+        finding's key, when it is not there, its columns are there and no row waits / pauses / builds for it, is recorded
+        'waiting' in cfg.IndexBuild with its statement and estimate -- the index build job builds it in an idle window. Once
+        it is there, the index it replaces is dropped (a metadata step; the readers already read through the new one). NEVER
+        builds an index itself, never throws, never holds the update. Seams: -State, -Rows, -Estimate. Returns @{ Queued; Dropped; Lines }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log = { param($m) }, $State, [object[]]$Rows, [scriptblock]$Estimate, [string]$By = 'caj-si-updater')
+    $lines = New-Object System.Collections.Generic.List[string]
+    $say = { param($m) $lines.Add($m); try { $null = & $Log $m } catch { } }
+    $queued = $false; $dropped = $false
+    $ix = $script:SIRaOrderIndex
+    try {
+        if ($null -eq $State) { $State = Read-SIRaOrderIndexState -Invoke $Invoke }
+        if (-not $State.Known) { & $say 'findings order index: not readable -- nothing changed; the next update looks again'; return [pscustomobject]@{ Queued = $false; Dropped = $false; Lines = $lines.ToArray() } }
+        if ($State.New) {
+            if ($State.Old) {
+                try { $null = & $Invoke (Get-SIRaOrderIndexDropSql) @{} 'nonquery'; $dropped = $true; & $say ('findings order index: {0} is there -- {1}, the index it replaces, removed' -f $ix.Name, $ix.Old) }
+                catch { & $say ('WARNING: findings order index: {0} could not be removed now ({1}) -- the next update tries again; the readers use {2}' -f $ix.Old, $_.Exception.Message, $ix.Name) }
+            } else { & $say ('findings order index: {0} is there' -f $ix.Name) }
+            return [pscustomobject]@{ Queued = $false; Dropped = $dropped; Lines = $lines.ToArray() }
+        }
+        if (-not $State.Columns) { & $say ('findings order index: {0} waits for its columns' -f $ix.Name); return [pscustomobject]@{ Queued = $false; Dropped = $false; Lines = $lines.ToArray() } }
+        if ($null -eq $Rows) { try { $Rows = @(Read-SIIndexBuildRows -Invoke $Invoke) } catch { $Rows = $null } }
+        if ($null -eq $Rows) { & $say 'findings order index: the waiting indexes could not be read -- nothing changed; the next update looks again'; return [pscustomobject]@{ Queued = $false; Dropped = $false; Lines = $lines.ToArray() } }
+        $row = @($Rows | Where-Object { $_ -and [string]$_.Table -ieq $ix.Table -and [string]$_.Name -ieq $ix.Name })[0]
+        if ($row -and [string]$row.State -in @('waiting', 'paused', 'building')) {
+            & $say ('findings order index: {0} {1} for the index build job -- until it is there rows of equal score are read in the order they were written' -f $ix.Name, [string]$row.State)
+            return [pscustomobject]@{ Queued = $false; Dropped = $false; Lines = $lines.ToArray() }
+        }
+        if (-not $Estimate) { $Estimate = New-SIIndexBuildEstimator -Invoke $Invoke }
+        $est = $null; try { $est = & $Estimate ([pscustomobject]@{ Table = $ix.Table; Name = $ix.Name }) } catch { $est = $null }
+        $ok = Save-SIIndexBuildRow -Invoke $Invoke -Table $ix.Table -Index $ix.Name -State 'waiting' -Statement $ix.Statement `
+                -Pages $(if ($est -and $est.Pages) { [long]$est.Pages } else { $null }) -EstMinutes $(if ($est -and $est.Known) { [int]$est.Minutes } else { $null }) `
+                -Source $(if ($est) { [string]$est.Source } else { '' }) -Why 'the findings'' order with the finding''s key: built by the index build job in an idle window; until it is there rows of equal score are read in the order they were written' -By $By
+        if ($ok) { $queued = $true; & $say ('findings order index: {0} recorded for the index build job' -f $ix.Name) }
+        else { & $say ('WARNING: findings order index: {0} could not be recorded -- the next update tries again' -f $ix.Name) }
+    } catch { & $say ('WARNING: findings order index: not checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
+    [pscustomobject]@{ Queued = $queued; Dropped = $dropped; Lines = $lines.ToArray() }
 }

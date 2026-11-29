@@ -1,0 +1,29 @@
+{
+  "version": "3.1.57",
+  "date": "2026-11-28",
+  "type": "fix-only",
+  "summary": "Updates are checked twice a day, and the data sync of large installations is faster.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Update check twice a day",
+      "text": "SecurityInsight checks for its update at 18:30 and at 08:30 local time, so an evening release is installed the next morning. A running pipeline run is never stopped; at 08:30 the web app may restart briefly."
+    },
+    {
+      "title": "Updates and runs",
+      "text": "An update that waits for a running pipeline run, or for a short outage at Invardia, is shown as waiting, never as failed; no run starts while an update installs; a stopped database setup step gets time to finish."
+    },
+    {
+      "title": "Faster data sync",
+      "text": "At the largest installations key figures, summary groups, the finding history, the findings per CI, remediation tasks, the views' vulnerability list and the attack-path report are built faster. Pages and data stay the same."
+    },
+    {
+      "title": "Runs, reports and the workbook",
+      "text": "A stopped run's collection is never shown or sent. Large risk-analysis results no longer run the worker out of memory, and the workbook's Details sheet carries every report column again."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "A deactivated enterprise application is handled like a disabled account. A duplicate asset is resolved while loading, and department choices show the findings' departments."
+    }
+  ]
+}

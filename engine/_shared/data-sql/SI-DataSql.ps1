@@ -109,6 +109,12 @@ function New-SIDataSqlInvoke {
         # mode 'stream' (#639): each row is handed to -OnRow ({ param($Row) }, a hashtable) as it is read, never collected;
         # the answer is the number of rows. 'reader' / 'rows' collect every row -- for a read that is bounded by its query.
         param([string]$sql, $p, [string]$mode, [scriptblock]$OnRow)
+        # #1518 a caller with a TIME BUDGET (the duplicate check) names this call's command time limit in -p SICommandTimeoutSec
+        # (never sent as a parameter); a call that runs past it is not run again -- the caller's budget is spent
+        $callTimeout = $timeout
+        if ($p -is [System.Collections.IDictionary] -and $p.Contains('SICommandTimeoutSec')) {
+            $callTimeout = [int]$p['SICommandTimeoutSec']; $q = @{}; foreach ($k in @($p.Keys)) { if ($k -ne 'SICommandTimeoutSec') { $q[$k] = $p[$k] } }; $p = $q
+        }
         # THE OPEN is retried (the shared Open-SISqlConnectionRetry, SI-SqlRetry.ps1): a failover, a serverless resume, a busy
         # database or a client timeout -- with a fresh token each time (the sweep of 2026-10-22: one 40613 here failed the
         # whole step). The STATEMENT has its own retry, below.
@@ -157,7 +163,7 @@ function New-SIDataSqlInvoke {
                     }.GetNewClosure()
                     return (& $OnRow $run)
                 }
-                $cmd = $cn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = $timeout
+                $cmd = $cn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = $callTimeout
                 if ($p) { foreach ($k in $p.Keys) { [void]$cmd.Parameters.AddWithValue('@' + $k, $(if ($null -eq $p[$k]) { [System.DBNull]::Value } else { $p[$k] })) } }
                 switch ($mode) {
                     # 'rows' is the same read as 'reader': the callers of the v3 model (which CIs the collection scope leaves out, the
@@ -209,6 +215,7 @@ function New-SIDataSqlInvoke {
                 $err = $_
                 $transient = [bool](& $isTransient $err)
                 if (-not $transient -or $state.OpenFailed) { throw }
+                if ($callTimeout -ne $timeout -and ([string]$err.Exception.Message -match '(?i)timeout expired|timeout period elapsed')) { throw }
                 $first = (([string]$err.Exception.Message) -split "`n")[0].Trim()
                 if ($state.Delivered -gt 0 -or $try -ge @($waits).Count) {
                     $why = if ($state.Delivered -gt 0) { '{0:N0} row(s) were already read, so the read is not repeated' -f $state.Delivered } else { 'it was tried {0} time(s)' -f ($try + 1) }
@@ -962,7 +969,11 @@ function Get-SIDataDeriveFindingSql {
     # FindingId). Reached by a scan of the collection instead (the plan the optimizer chose for a small id table), the
     # update asked for every row of the collection, so it waited on the rows another worker had just inserted and not yet
     # committed, while that worker waited on this one's: a deadlock. By the key only, each transaction reads only its own rows.
-    $from = if ($IdTable) { "FROM $IdTable AS fid INNER LOOP JOIN sidata.Finding AS f ON f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId = fid.id" } else { 'FROM sidata.Finding AS f' }
+    # #1498 (four queue workers deadlocked again at 100,000 rows, 2026-11-28 -- the graphs: each batch held X on its own new keys
+    # and waited U on the OTHER worker's keys and on shared PAGES, the two writers' new rows being interleaved on the same pages):
+    # ROWLOCK = the update locks rows, never a page another writer's rows share; FORCESEEK on BOTH key columns = by the full clustered key (a plain FORCESEEK was met by a seek on CollectionId alone -- the whole collection' range, the graphs at the first fix), never a
+    # range. Each transaction then locks only its own rows.
+    $from = if ($IdTable) { "FROM $IdTable AS fid INNER LOOP JOIN sidata.Finding AS f WITH (ROWLOCK, FORCESEEK (PK_Finding (CollectionId, FindingId))) ON f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId = fid.id" } else { 'FROM sidata.Finding AS f' }
     $tail = if ($CarriedRowColumns -and -not $RowColumns) { "DECLARE @n int = @@ROWCOUNT;`r`n" + (Get-SIDataRowColumnsSql -Carried -NoCount) + "`r`nSELECT @n;" } else { 'SELECT @@ROWCOUNT;' }
     (@'
 UPDATE f SET
@@ -1129,7 +1140,11 @@ function Get-SIDataDeriveTypedSql {
     # FindingId). Reached by a scan of the collection instead (the plan the optimizer chose for a small id table), the
     # update asked for every row of the collection, so it waited on the rows another worker had just inserted and not yet
     # committed, while that worker waited on this one's: a deadlock. By the key only, each transaction reads only its own rows.
-    $from = if ($IdTable) { "FROM $IdTable AS fid INNER LOOP JOIN sidata.Finding AS f ON f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId = fid.id" } else { 'FROM sidata.Finding AS f' }
+    # #1498 (four queue workers deadlocked again at 100,000 rows, 2026-11-28 -- the graphs: each batch held X on its own new keys
+    # and waited U on the OTHER worker's keys and on shared PAGES, the two writers' new rows being interleaved on the same pages):
+    # ROWLOCK = the update locks rows, never a page another writer's rows share; FORCESEEK on BOTH key columns = by the full clustered key (a plain FORCESEEK was met by a seek on CollectionId alone -- the whole collection' range, the graphs at the first fix), never a
+    # range. Each transaction then locks only its own rows.
+    $from = if ($IdTable) { "FROM $IdTable AS fid INNER LOOP JOIN sidata.Finding AS f WITH (ROWLOCK, FORCESEEK (PK_Finding (CollectionId, FindingId))) ON f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId = fid.id" } else { 'FROM sidata.Finding AS f' }
     $tail = if ($CarriedRowColumns -and -not $RowColumns) { (Get-SIDataRowColumnsSql -Carried -NoCount) + "`r`n" } else { '' }
     # (1) the rows whose DetailJson is JSON (the old derive's rows): every column; (2) the others in the range: only what the
     # old statements wrote on them (the parts) and the two new columns -- found by what (1) wrote, never by reading DetailJson
@@ -1274,8 +1289,29 @@ function Get-SIDataTypedInsertSql {
         no answer of its own (the batch answers its own count). The caller declares -IdTable and @CollectionId.
     #>
     param([Parameter(Mandatory)]$Plan, [string]$IdTable = '@ins')
-    Get-SIDataDeriveTypedSql -Services:([bool]$Plan.Services) -Fix:([bool]$Plan.Fix) -Category:([bool]$Plan.Category) -RowColumns:([bool]$Plan.RowColumns) -RiskParts:([bool]$Plan.RiskParts) `
-        -RowFilter ("f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId IN (SELECT id FROM {0})" -f $IdTable) -Mark ([int]$Plan.Mask) -MarkPrint ([string]$Plan.Print) -NoAnswer -IdTable $IdTable
+    # #1498 IN SLICES OF THE IDS, each its own statement: with ROWLOCK (Get-SIDataDeriveTypedSql -IdTable) a statement over more
+    # than ~5,000 rows would have its row locks ESCALATED to the whole table (sidata.Finding keeps the default escalation) --
+    # every other worker's insert would then wait. 3,000 rows a statement stays below the threshold with its page intent locks.
+    # THE INSERT BEFORE IT is not sliced: its batches are sized by their text (Write-SIDataLoadRows), not by rows, and can hold
+    # more than 5,000 rows -- its own row locks may then be escalated to the table while it writes. That is waiting (another
+    # worker's insert waits until this batch commits), never a deadlock: this update no longer reads another writer's rows.
+    # Measured at 100,000 rows and 4 workers: 4.4 s of lock waits in all.
+    # The rows are reached only through the slice's ids (the join): the filter names the collection, never a range. The same
+    # rows, the same values, in one transaction as before.
+    $body = Get-SIDataDeriveTypedSql -Services:([bool]$Plan.Services) -Fix:([bool]$Plan.Fix) -Category:([bool]$Plan.Category) -RowColumns:([bool]$Plan.RowColumns) -RiskParts:([bool]$Plan.RiskParts) `
+        -RowFilter 'f.CollectionId = CONVERT(int, @CollectionId)' -Mark ([int]$Plan.Mask) -MarkPrint ([string]$Plan.Print) -NoAnswer -IdTable '@tslice'
+    @"
+DECLARE @tslice TABLE (id bigint NOT NULL PRIMARY KEY);
+DECLARE @tafter bigint = -9223372036854775808;
+WHILE 1 = 1
+BEGIN
+DELETE FROM @tslice;
+INSERT @tslice (id) SELECT TOP (3000) id FROM $IdTable WHERE id > @tafter ORDER BY id;
+IF @@ROWCOUNT = 0 BREAK;
+SELECT @tafter = MAX(id) FROM @tslice;
+$body
+END
+"@
 }
 
 function Get-SIDataParseAtInsertShadowSql {
@@ -1929,9 +1965,12 @@ function Get-SIDataRiskPartsSql {
         -Progress: also records the range's end on the collection (sidata.Collection.RiskPartsUpto) in the same batch, so a
         fill stopped by its time budget goes on from there.
     #>
-    param([switch]$Progress)
+    param([switch]$Progress,
+          # #1480 the rows it works on instead of the FindingId range (the scoped re-derive: the moved findings); '' = the range
+          [string]$RowFilter = '')
     $n = { param($t) Get-SIDataRiskPartsNumberExpr -Text $t }
     $prog = if ($Progress) { "`r`nUPDATE sidata.Collection SET RiskPartsUpto = @Upto WHERE CollectionId = @CollectionId;" } else { '' }
+    $where = if ($RowFilter) { $RowFilter } else { 'f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId > CONVERT(bigint, @After) AND f.FindingId <= CONVERT(bigint, @Upto)' }
     @"
 SET NOCOUNT ON;
 UPDATE f SET
@@ -1957,7 +1996,7 @@ OUTER APPLY OPENJSON(CASE WHEN ISJSON(f.DetailJson) = 1 THEN f.DetailJson END) W
 CROSS APPLY (SELECT $(& $n 'j.cb') AS ABase, $(& $n 'j.cs') AS ASide, $(& $n 'j.cp') AS APoints,
                     $(& $n 'j.pb') AS VBase, $(& $n 'j.ps') AS VSide, $(& $n 'j.pp') AS VPoints,
                     $(& $n 'j.w') AS Weight) AS p
-WHERE f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId > CONVERT(bigint, @After) AND f.FindingId <= CONVERT(bigint, @Upto);
+WHERE $where;
 DECLARE @n bigint = @@ROWCOUNT;$prog
 SELECT @n;
 "@
@@ -2461,6 +2500,459 @@ function Invoke-SIDataExemptedVariants {
     $out.Stamped = ([int](& $Invoke (Get-SIDataExemptedStampSql) @{ CollectionId = $cid } 'scalar')) -eq 1
     [pscustomobject]$out
 }
+
+# ------------------------------------------------------------------------------------------------------------------
+#  #1480 GROUP A -- A NEW MERGE INTO AN OLDER BUILT COLLECTION REBUILDS ONLY WHAT MOVED (owner 2026-11-28 "Rebuild only
+#  what moved"; the seam: engine\pro-data\_shared\SI-DataScopedRederive.ps1, docs\SCOPED-REDERIVE-SEAM.md). The steps of
+#  this file -- the derive (typed columns, facets, services), the risk score's parts, the Summary rows' parts, the counted
+#  twins (with the counted day totals) -- and the day totals of a merge day, for ONE collection @CollectionId whose moved
+#  findings are in sidata.MergeScope (FromKey = the key the finding had when the collection was built; ToKey = its key now).
+#  WHAT A MERGE CHANGES: only sidata.Finding.AssetKey (SI-DataAssetMerge.ps1). Every typed column and every risk part
+#  depends on DetailJson and Cve only, so a group's findings, sums and highest values are the same before and after; what
+#  changes is a DISTINCT ASSET count and whatever is keyed by the asset (the services). THE AFFECTED SET: the findings of the
+#  collection whose key is one of the affected assets (every FromKey and ToKey) -- it holds every moved finding (on its
+#  ToKey) and every finding an affected asset had when the collection was built (its key then = COALESCE(FromKey, AssetKey)).
+#  A group's asset count changes by (distinct keys now - distinct keys then) over that set: whole numbers, exact.
+#  The float sums are kept as built: equal to today's full step up to the order of the additions, which today's own ranged
+#  steps do not fix either (their ranges are sized from measured time). Every step does nothing when the collection's own
+#  mark is not set (the run's full step then builds it, as today), never moves a mark, and writes only rows that change.
+#  The department facet is built in full for the collection (FindingFacet, FindingFacetCounted: it follows the departments,
+#  which the department step may change for any finding -- SI-DataResponsibility.ps1).
+# ------------------------------------------------------------------------------------------------------------------
+
+function Get-SIDataScopedAffectedSql {
+    <# PURE. #aff = the affected assets of collection @CollectionId: every FromKey and ToKey of its scope rows. #>
+    @'
+CREATE TABLE #aff (AssetKey nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #aff (AssetKey) SELECT FromKey FROM sidata.MergeScope WHERE CollectionId = @CollectionId UNION SELECT ToKey FROM sidata.MergeScope WHERE CollectionId = @CollectionId;
+'@
+}
+
+function Get-SIDataScopedMovedFilter {
+    <# PURE. The typed / parts statements' row filter: the moved findings of @CollectionId. #>
+    'f.CollectionId = @CollectionId AND f.FindingId IN (SELECT ms.FindingId FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId)'
+}
+
+function Read-SIDataScopedMarks {
+    <# The collection's marks (each $true when set; a column the database does not have = $false), its CollectionTime and
+       its ResolvedVersion's text. Throws when the collection is not there. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$CollectionId)
+    $names = @('DerivedAt', 'ServicesDerivedAt', 'ResolvedVersion', 'ResolvedAt', 'ExemptedDerivedAt', 'RiskPartsAt', 'TypedAt')
+    $have = @(@(& $Invoke "SELECT name AS N FROM sys.columns WHERE object_id = OBJECT_ID(N'sidata.Collection')" @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { [string]$_['N'] })
+    $sel = @(foreach ($n in $names) { if ($have -contains $n) { "CASE WHEN [$n] IS NULL THEN 0 ELSE 1 END AS [$n]" } else { "0 AS [$n]" } })
+    $rv = if ($have -contains 'ResolvedVersion') { 'CONVERT(nvarchar(128), ResolvedVersion) AS RV' } else { 'CAST(NULL AS nvarchar(128)) AS RV' }
+    $row = @(@(& $Invoke ("SELECT CollectionTime, " + ($sel -join ', ') + ", $rv FROM sidata.Collection WHERE CollectionId = @CollectionId") @{ CollectionId = $CollectionId } 'reader') | ForEach-Object { $_ } | Where-Object { $_ })[0]
+    if (-not $row) { throw ('collection {0} is not in the database' -f $CollectionId) }
+    $h = [ordered]@{ CollectionTime = $row['CollectionTime']; ResolvedVersionText = ([string]$row['RV']).Trim() }
+    foreach ($n in $names) { $h[$n] = ([int]$row[$n] -eq 1) }
+    [pscustomobject]$h
+}
+
+function Get-SIDataFacetScopedDeltaSql {
+    <#
+        PURE. The facet aggregate (-Counted: its counted twin) of @CollectionId after a merge: every (facet, value) whose
+        distinct asset count changed gets Assets + (keys now - keys then) over the affected set; findings, sums and highest
+        values stay (the same findings carry each value). The department facet is not touched here (built in full,
+        Get-SIDataFacetDepartmentSql). The facts are the full step's own text (Get-SIDataFacetFactsSql) with the same
+        switches. Answers the rows written.
+    #>
+    param([switch]$Counted, [switch]$FixColumn, [switch]$Typed)
+    $table = 'FindingFacet'; $where = 'CollectionId = @CollectionId AND AssetKey IN (SELECT a.AssetKey FROM #aff AS a)'
+    if ($Counted) { $table = 'FindingFacetCounted'; $where += ' AND ExemptionId IS NULL' }
+    $facts = Get-SIDataFacetFactsSql -Where $where -FixColumn:$FixColumn -Typed:$Typed
+    @"
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+$(Get-SIDataScopedAffectedSql)
+CREATE TABLE #fd (Facet nvarchar(16) COLLATE DATABASE_DEFAULT NOT NULL, Value nvarchar(256) COLLATE DATABASE_DEFAULT NOT NULL, Delta int NOT NULL);
+$facts, dd AS (
+    SELECT d.Facet, d.Value, d.AssetKey AS Ak, COALESCE(ms.FromKey, d.AssetKey) AS Bk
+    FROM d LEFT JOIN sidata.MergeScope AS ms ON ms.CollectionId = @CollectionId AND ms.FindingId = d.FindingId
+)
+INSERT #fd (Facet, Value, Delta)
+SELECT Facet, Value, COUNT(DISTINCT Ak) - COUNT(DISTINCT Bk) FROM dd WHERE Facet <> N'department'
+GROUP BY Facet, Value HAVING COUNT(DISTINCT Ak) <> COUNT(DISTINCT Bk);
+UPDATE t SET Assets = t.Assets + x.Delta
+FROM sidata.$table AS t JOIN #fd AS x ON x.Facet = t.Facet AND x.Value = t.Value
+WHERE t.CollectionId = @CollectionId;
+SELECT @@ROWCOUNT;
+"@
+}
+
+function Get-SIDataFacetDepartmentSql {
+    <#
+        PURE. The department facet of @CollectionId (-Counted: of its counted twin) built in full from the findings' department
+        names now -- the full step's own expressions and its staging (per value and CI, then per value); only the rows that
+        differ are written. Answers 1; 0 (nothing written) for a collection whose stored rows are gone (history only: #1477's
+        frozen collections, a trimmed copy) -- its department rows are never rebuilt from no rows.
+    #>
+    param([switch]$Counted)
+    $table = 'FindingFacet'; $mark = ''
+    if ($Counted) { $table = 'FindingFacetCounted'; $mark = ' AND ExemptionId IS NULL' }
+    @"
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+IF NOT EXISTS (SELECT 1 FROM sidata.Finding WHERE CollectionId = @CollectionId) BEGIN SELECT 0; RETURN; END;
+CREATE TABLE #dep (Value nvarchar(256) COLLATE DATABASE_DEFAULT NOT NULL, Findings int NOT NULL, Assets int NOT NULL, ScoreTotal float NOT NULL, WeightedTotal float NULL, MaxScore float NULL);
+WITH f AS (
+    SELECT AssetKey, RiskScore, RiskScoreWeighted, COALESCE(DepartmentName, N'(none)') AS V
+    FROM sidata.Finding WHERE CollectionId = @CollectionId$mark AND (CiLifecycle IS NULL OR CiLifecycle = N'active')
+), p AS (
+    SELECT LEFT(V, 256) AS Value, AssetKey, COUNT(*) AS N, SUM(RiskScore) AS S, SUM(RiskScoreWeighted) AS W, MAX(RiskScore) AS M
+    FROM f WHERE V <> N'' GROUP BY LEFT(V, 256), AssetKey
+)
+INSERT #dep (Value, Findings, Assets, ScoreTotal, WeightedTotal, MaxScore)
+SELECT Value, SUM(N), COUNT(DISTINCT AssetKey), ISNULL(SUM(S), 0), SUM(W), MAX(M) FROM p GROUP BY Value;
+BEGIN TRAN;
+DELETE t FROM sidata.$table AS t
+WHERE t.CollectionId = @CollectionId AND t.Facet = N'department'
+  AND NOT EXISTS (SELECT 1 FROM #dep AS d WHERE CONVERT(varbinary(512), d.Value) = CONVERT(varbinary(512), t.Value)
+                  AND EXISTS (SELECT d.Findings, d.Assets, d.ScoreTotal, d.WeightedTotal, d.MaxScore INTERSECT SELECT t.Findings, t.Assets, t.ScoreTotal, t.WeightedTotal, t.MaxScore));
+INSERT sidata.$table (CollectionId, Facet, Value, Findings, Assets, ScoreTotal, WeightedTotal, MaxScore)
+SELECT @CollectionId, N'department', d.Value, d.Findings, d.Assets, d.ScoreTotal, d.WeightedTotal, d.MaxScore FROM #dep AS d
+WHERE NOT EXISTS (SELECT 1 FROM sidata.$table AS t WHERE t.CollectionId = @CollectionId AND t.Facet = N'department' AND t.Value = d.Value);
+COMMIT;
+SELECT 1;
+"@
+}
+
+function Get-SIDataServicesScopedSql {
+    <#
+        PURE. The services of @CollectionId after a merge (-Counted: the counted twins, membership from sidata.ServiceMember):
+        the affected CIs' membership (every source, in order, only their rows), their per-CI rows (ServiceMember,
+        ServiceAsset) made again exactly as the full statement makes them (Get-SIDataServicesSql), and every service one of
+        them was in or is in now made again from its CI rows -- its tier counts (not on the CI rows) changed by the affected
+        CIs' counts now minus then. Answers 1.
+    #>
+    param([object[]]$Sources = (Get-SIDataServiceSources), [switch]$Counted)
+    $risk = 'ServiceRisk'; $asset = 'ServiceAsset'; $mark = ''
+    if ($Counted) { $risk = 'ServiceRiskCounted'; $asset = 'ServiceAssetCounted'; $mark = ' AND f.ExemptionId IS NULL' }
+    $ins = New-Object System.Collections.Generic.List[string]
+    if ($Counted) {
+        $ins.Add("INSERT #m (AssetKey, ServiceKey, ServiceName, Source, Prio)`r`nSELECT sm.AssetKey, sm.ServiceKey, sm.ServiceName, sm.Source, 1 FROM sidata.ServiceMember AS sm WHERE sm.CollectionId = @CollectionId AND sm.AssetKey IN (SELECT a.AssetKey FROM #aff AS a);")
+    } else {
+        $i = 0
+        foreach ($s in @($Sources)) {
+            Test-SIDataServiceSource -Source $s
+            $i++
+            $ins.Add(("INSERT #m (AssetKey, ServiceKey, ServiceName, Source, Prio)`r`nSELECT LEFT(src.AssetKey, 400), LEFT(LTRIM(RTRIM(src.ServiceKey)), 256), LEFT(src.ServiceName, 400), N'{0}', {1}`r`nFROM (`r`n{2}`r`n) AS src`r`nWHERE src.AssetKey IS NOT NULL AND NULLIF(LTRIM(RTRIM(src.ServiceKey)), N'') IS NOT NULL AND src.AssetKey IN (SELECT a.AssetKey FROM #aff AS a);" -f $s.Name, $i, ([string]$s.Sql).Trim()))
+        }
+    }
+    $member = ''
+    if (-not $Counted) {
+        $member = "DELETE FROM sidata.ServiceMember WHERE CollectionId = @CollectionId AND AssetKey IN (SELECT a.AssetKey FROM #aff AS a);`r`nINSERT sidata.ServiceMember (CollectionId, ServiceKey, AssetKey, ServiceName, Source)`r`nSELECT @CollectionId, ServiceKey, AssetKey, ServiceName, Source FROM #mem;"
+    }
+    $k = "LOWER(REPLACE(REPLACE(REPLACE(f.Severity, N' ', N''), N'-', N''), N'_', N''))"
+    $sev = @{
+        C = "CASE WHEN $k IN (N'critical', N'veryhigh') THEN 1 ELSE 0 END"
+        H = "CASE WHEN $k = N'high' THEN 1 ELSE 0 END"
+        M = "CASE WHEN $k IN (N'mediumhigh', N'medium', N'moderate') THEN 1 ELSE 0 END"
+        L = "CASE WHEN $k = N'low' THEN 1 ELSE 0 END"
+    }
+    $tiers = "SUM(CASE WHEN f.Tier = 0 THEN 1 ELSE 0 END), SUM(CASE WHEN f.Tier = 1 THEN 1 ELSE 0 END), SUM(CASE WHEN f.Tier = 2 THEN 1 ELSE 0 END),`r`n       SUM(CASE WHEN f.Tier = 3 THEN 1 ELSE 0 END), SUM(CASE WHEN f.Tier IS NULL OR f.Tier > 3 THEN 1 ELSE 0 END)"
+    (@'
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+{AFF}
+CREATE TABLE #m (AssetKey nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL, ServiceKey nvarchar(256) COLLATE DATABASE_DEFAULT NOT NULL, ServiceName nvarchar(400) COLLATE DATABASE_DEFAULT NULL, Source nvarchar(32) COLLATE DATABASE_DEFAULT NOT NULL, Prio int NOT NULL);
+{SOURCES}
+CREATE TABLE #a (AssetKey nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, AssetName nvarchar(400) COLLATE DATABASE_DEFAULT NULL, Tier tinyint NULL, Findings int NOT NULL,
+                 Critical int NOT NULL, High int NOT NULL, Medium int NOT NULL, Low int NOT NULL,
+                 T0 int NOT NULL, T1 int NOT NULL, T2 int NOT NULL, T3 int NOT NULL, TU int NOT NULL,
+                 WeightedTotal float NULL, RiskTotal float NULL, MaxWeighted float NULL);
+INSERT #a
+SELECT f.AssetKey, MAX(f.AssetName), MIN(f.Tier), COUNT(*),
+       SUM({C}), SUM({H}), SUM({M}), SUM({L}),
+       {TIERS},
+       SUM(f.RiskScoreWeighted), SUM(f.RiskScore), MAX(f.RiskScoreWeighted)
+FROM sidata.Finding AS f
+WHERE f.CollectionId = @CollectionId AND f.AssetKey IS NOT NULL AND f.AssetKey IN (SELECT a.AssetKey FROM #aff AS a){MARK}
+GROUP BY f.AssetKey /* one-statement-ok: only the merged From / To assets' findings (#aff) */;
+-- the affected CIs' tier counts when the collection was built (their findings then: the moved ones on their FromKey)
+CREATE TABLE #tb (AssetKey nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, T0 int NOT NULL, T1 int NOT NULL, T2 int NOT NULL, T3 int NOT NULL, TU int NOT NULL);
+INSERT #tb
+SELECT COALESCE(ms.FromKey, f.AssetKey),
+       {TIERS}
+FROM sidata.Finding AS f LEFT JOIN sidata.MergeScope AS ms ON ms.CollectionId = f.CollectionId AND ms.FindingId = f.FindingId
+WHERE f.CollectionId = @CollectionId AND f.AssetKey IN (SELECT a.AssetKey FROM #aff AS a){MARK}
+GROUP BY COALESCE(ms.FromKey, f.AssetKey) /* one-statement-ok: only the merged From / To assets' findings (#aff) */;
+CREATE TABLE #mem (ServiceKey nvarchar(256) COLLATE DATABASE_DEFAULT NOT NULL, AssetKey nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL, ServiceName nvarchar(400) COLLATE DATABASE_DEFAULT NULL, Source nvarchar(32) COLLATE DATABASE_DEFAULT NOT NULL);
+INSERT #mem (ServiceKey, AssetKey, ServiceName, Source)
+SELECT x.ServiceKey, x.AssetKey, x.ServiceName, x.Source
+FROM (SELECT m.ServiceKey, m.AssetKey, m.ServiceName, m.Source,
+             ROW_NUMBER() OVER (PARTITION BY m.ServiceKey, m.AssetKey ORDER BY m.Prio, m.ServiceName) AS Rn
+      FROM #m AS m) AS x
+JOIN #a AS a ON a.AssetKey = x.AssetKey
+WHERE x.Rn = 1;
+CREATE TABLE #sa (ServiceKey nvarchar(256) COLLATE DATABASE_DEFAULT NOT NULL, AssetKey nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL, ServiceName nvarchar(400) COLLATE DATABASE_DEFAULT NULL, Source nvarchar(32) COLLATE DATABASE_DEFAULT NULL,
+                  ServiceCount int NOT NULL);
+WITH cnt AS (SELECT AssetKey, COUNT(*) AS N FROM #mem GROUP BY AssetKey)
+INSERT #sa (ServiceKey, AssetKey, ServiceName, Source, ServiceCount)
+SELECT m.ServiceKey, m.AssetKey, m.ServiceName, m.Source, cnt.N
+FROM #mem AS m JOIN cnt ON cnt.AssetKey = m.AssetKey;
+INSERT #sa (ServiceKey, AssetKey, ServiceName, Source, ServiceCount)
+SELECT N'', a.AssetKey, NULL, NULL, 0
+FROM #a AS a LEFT JOIN #mem AS m ON m.AssetKey = a.AssetKey
+WHERE m.AssetKey IS NULL;
+-- every service an affected CI was in (its rows as built) or is in now
+CREATE TABLE #ts (ServiceKey nvarchar(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #ts (ServiceKey)
+SELECT x.ServiceKey FROM sidata.{ASSET} AS x WHERE x.CollectionId = @CollectionId AND x.AssetKey IN (SELECT a.AssetKey FROM #aff AS a)
+UNION SELECT s.ServiceKey FROM #sa AS s;
+-- their tier counts: changed by the affected CIs' counts now minus then
+CREATE TABLE #tt (ServiceKey nvarchar(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, D0 int NOT NULL, D1 int NOT NULL, D2 int NOT NULL, D3 int NOT NULL, DU int NOT NULL);
+INSERT #tt (ServiceKey, D0, D1, D2, D3, DU)
+SELECT ts.ServiceKey, ISNULL(n.T0, 0) - ISNULL(o.T0, 0), ISNULL(n.T1, 0) - ISNULL(o.T1, 0), ISNULL(n.T2, 0) - ISNULL(o.T2, 0), ISNULL(n.T3, 0) - ISNULL(o.T3, 0), ISNULL(n.TU, 0) - ISNULL(o.TU, 0)
+FROM #ts AS ts
+LEFT JOIN (SELECT s.ServiceKey, SUM(a.T0) AS T0, SUM(a.T1) AS T1, SUM(a.T2) AS T2, SUM(a.T3) AS T3, SUM(a.TU) AS TU
+           FROM #sa AS s JOIN #a AS a ON a.AssetKey = s.AssetKey GROUP BY s.ServiceKey) AS n ON n.ServiceKey = ts.ServiceKey
+LEFT JOIN (SELECT x.ServiceKey, SUM(b.T0) AS T0, SUM(b.T1) AS T1, SUM(b.T2) AS T2, SUM(b.T3) AS T3, SUM(b.TU) AS TU
+           FROM sidata.{ASSET} AS x JOIN #tb AS b ON b.AssetKey = x.AssetKey WHERE x.CollectionId = @CollectionId GROUP BY x.ServiceKey) AS o ON o.ServiceKey = ts.ServiceKey;
+-- the CI rows of those services after the change: the others as stored, the affected ones made again
+CREATE TABLE #nsa (ServiceKey nvarchar(256) COLLATE DATABASE_DEFAULT NOT NULL, AssetKey nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL, ServiceName nvarchar(400) COLLATE DATABASE_DEFAULT NULL,
+                   Source nvarchar(32) COLLATE DATABASE_DEFAULT NULL, AssetName nvarchar(400) COLLATE DATABASE_DEFAULT NULL, ServiceCount int NOT NULL, Findings int NOT NULL,
+                   Critical int NOT NULL, High int NOT NULL, Medium int NOT NULL, Low int NOT NULL, WeightedTotal float NULL, RiskTotal float NULL, MaxWeighted float NULL);
+INSERT #nsa
+SELECT x.ServiceKey, x.AssetKey, x.ServiceName, x.Source, x.AssetName, x.ServiceCount, x.Findings, x.Critical, x.High, x.Medium, x.Low, x.WeightedTotal, x.RiskTotal, x.MaxWeighted
+FROM sidata.{ASSET} AS x JOIN #ts AS ts ON ts.ServiceKey = x.ServiceKey
+WHERE x.CollectionId = @CollectionId AND NOT EXISTS (SELECT 1 FROM #aff AS a WHERE a.AssetKey = x.AssetKey);
+INSERT #nsa
+SELECT s.ServiceKey, s.AssetKey, s.ServiceName, s.Source, a.AssetName, s.ServiceCount, a.Findings, a.Critical, a.High, a.Medium, a.Low, a.WeightedTotal, a.RiskTotal, a.MaxWeighted
+FROM #sa AS s JOIN #a AS a ON a.AssetKey = s.AssetKey;
+-- the full statement's per-service rows, over those CI rows
+WITH nm AS (
+    SELECT ServiceKey, ServiceName, ROW_NUMBER() OVER (PARTITION BY ServiceKey ORDER BY COUNT(*) DESC, ServiceName) AS Rn
+    FROM #nsa WHERE ServiceName IS NOT NULL GROUP BY ServiceKey, ServiceName
+), top1 AS (
+    SELECT s.ServiceKey, s.AssetKey, s.AssetName, s.WeightedTotal,
+           ROW_NUMBER() OVER (PARTITION BY s.ServiceKey ORDER BY CASE WHEN s.WeightedTotal IS NULL THEN 1 ELSE 0 END, s.WeightedTotal DESC, s.AssetKey) AS Rn
+    FROM #nsa AS s
+), src AS (
+    SELECT d.ServiceKey, STRING_AGG(CONVERT(nvarchar(200), d.Source), N', ') WITHIN GROUP (ORDER BY d.Source) AS Sources
+    FROM (SELECT DISTINCT ServiceKey, Source FROM #nsa WHERE Source IS NOT NULL) AS d
+    GROUP BY d.ServiceKey
+), agg AS (
+    SELECT s.ServiceKey, COUNT(*) AS Assets, SUM(CASE WHEN s.ServiceCount > 1 THEN 1 ELSE 0 END) AS SharedAssets, SUM(s.Findings) AS Findings,
+           SUM(s.WeightedTotal) AS WeightedTotal, SUM(s.WeightedTotal) / COUNT(*) AS WeightedPerAsset, SUM(s.RiskTotal) AS RiskTotal, MAX(s.MaxWeighted) AS MaxWeighted,
+           SUM(s.Critical) AS Critical, SUM(s.High) AS High, SUM(s.Medium) AS Medium, SUM(s.Low) AS Low
+    FROM #nsa AS s
+    GROUP BY s.ServiceKey
+)
+SELECT agg.ServiceKey, nm.ServiceName, agg.Assets, agg.SharedAssets, agg.Findings, agg.WeightedTotal, agg.WeightedPerAsset, agg.RiskTotal, agg.MaxWeighted,
+       agg.Critical, agg.High, agg.Medium, agg.Low,
+       ISNULL(r.Tier0, 0) + tt.D0 AS Tier0, ISNULL(r.Tier1, 0) + tt.D1 AS Tier1, ISNULL(r.Tier2, 0) + tt.D2 AS Tier2, ISNULL(r.Tier3, 0) + tt.D3 AS Tier3,
+       ISNULL(r.TierUnclassified, 0) + tt.DU AS TierUnclassified,
+       top1.AssetKey AS TopAssetKey, top1.AssetName AS TopAssetName, top1.WeightedTotal AS TopAssetWeighted, src.Sources
+INTO #sr
+FROM agg
+JOIN #tt AS tt ON tt.ServiceKey = agg.ServiceKey
+LEFT JOIN sidata.{RISK} AS r ON r.CollectionId = @CollectionId AND r.ServiceKey = agg.ServiceKey
+LEFT JOIN nm ON nm.ServiceKey = agg.ServiceKey AND nm.Rn = 1
+LEFT JOIN top1 ON top1.ServiceKey = agg.ServiceKey AND top1.Rn = 1
+LEFT JOIN src ON src.ServiceKey = agg.ServiceKey;
+BEGIN TRAN;
+DELETE FROM sidata.{ASSET} WHERE CollectionId = @CollectionId AND AssetKey IN (SELECT a.AssetKey FROM #aff AS a);
+{MEMBER}
+INSERT sidata.{ASSET} (CollectionId, ServiceKey, AssetKey, ServiceName, Source, AssetName, Tier, ServiceCount, Findings, Critical, High, Medium, Low, WeightedTotal, RiskTotal, MaxWeighted)
+SELECT @CollectionId, s.ServiceKey, s.AssetKey, s.ServiceName, s.Source, a.AssetName, a.Tier, s.ServiceCount, a.Findings, a.Critical, a.High, a.Medium, a.Low, a.WeightedTotal, a.RiskTotal, a.MaxWeighted
+FROM #sa AS s JOIN #a AS a ON a.AssetKey = s.AssetKey;
+DELETE FROM sidata.{RISK} WHERE CollectionId = @CollectionId AND ServiceKey IN (SELECT ts.ServiceKey FROM #ts AS ts);
+INSERT sidata.{RISK} (CollectionId, ServiceKey, ServiceName, Assets, SharedAssets, Findings, WeightedTotal, WeightedPerAsset, RiskTotal, MaxWeighted,
+                           Critical, High, Medium, Low, Tier0, Tier1, Tier2, Tier3, TierUnclassified, TopAssetKey, TopAssetName, TopAssetWeighted, Sources)
+SELECT @CollectionId, ServiceKey, ServiceName, Assets, SharedAssets, Findings, WeightedTotal, WeightedPerAsset, RiskTotal, MaxWeighted,
+       Critical, High, Medium, Low, Tier0, Tier1, Tier2, Tier3, TierUnclassified, TopAssetKey, TopAssetName, TopAssetWeighted, Sources
+FROM #sr;
+COMMIT;
+SELECT 1;
+'@).Replace('{AFF}', (Get-SIDataScopedAffectedSql).TrimEnd()).Replace('{RISK}', $risk).Replace('{ASSET}', $asset).Replace('{MEMBER}', $member).Replace('{MARK}', $mark).Replace('{SOURCES}', ($ins -join "`r`n")).Replace('{TIERS}', $tiers).Replace('{C}', $sev.C).Replace('{H}', $sev.H).Replace('{M}', $sev.M).Replace('{L}', $sev.L)
+}
+
+function Get-SIDataFindingDailyScopedSql {
+    <#
+        PURE. The day's totals (-Counted: the counted twins) of @Day ('yyyy-MM-dd') whose collection is @CollectionId, after a
+        merge in it: every group (FindingDaily) and every cell of the CUBE (AssetDaily) whose distinct asset count changed gets
+        Assets + (keys now - keys then) over the affected set; findings, sums and highest scores stay. Answers the FindingDaily
+        rows written.
+    #>
+    param([switch]$Counted)
+    $table = 'FindingDaily'; $assets = 'AssetDaily'; $mark = ''
+    if ($Counted) { $table = 'FindingDailyCounted'; $assets = 'AssetDailyCounted'; $mark = ' AND f.ExemptionId IS NULL' }
+    @"
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+DECLARE @d date = CONVERT(date, @Day, 23);
+$(Get-SIDataScopedAffectedSql)
+SELECT f.CiLifecycle AS Lc, f.Tier, ISNULL(f.Severity, '') AS Sev, ISNULL(f.SecurityDomain, '') AS Dom, ISNULL(f.ReportName, '') AS Rep,
+       f.AssetKey AS Ak, COALESCE(ms.FromKey, f.AssetKey) AS Bk
+INTO #x
+FROM sidata.Finding AS f LEFT JOIN sidata.MergeScope AS ms ON ms.CollectionId = f.CollectionId AND ms.FindingId = f.FindingId
+WHERE f.CollectionId = @CollectionId AND f.AssetKey IN (SELECT a.AssetKey FROM #aff AS a)$mark;
+SELECT Lc, Tier, Sev, Dom, Rep, COUNT(DISTINCT Ak) - COUNT(DISTINCT Bk) AS Delta INTO #gd
+FROM #x GROUP BY Lc, Tier, Sev, Dom, Rep HAVING COUNT(DISTINCT Ak) <> COUNT(DISTINCT Bk);
+SELECT GROUPING_ID(Tier, Sev, Dom, Rep) AS G, Tier, Sev, Dom, Rep, Lc, COUNT(DISTINCT Ak) - COUNT(DISTINCT Bk) AS Delta INTO #cd
+FROM #x GROUP BY Lc, CUBE (Tier, Sev, Dom, Rep) HAVING COUNT(DISTINCT Ak) <> COUNT(DISTINCT Bk);
+BEGIN TRAN;
+UPDATE t SET Assets = t.Assets + g.Delta
+FROM sidata.$table AS t JOIN #gd AS g ON EXISTS (SELECT t.Tier, t.Severity, t.SecurityDomain, t.ReportName, t.CiLifecycle INTERSECT SELECT g.Tier, g.Sev, g.Dom, g.Rep, g.Lc)
+WHERE t.[Day] = @d AND t.CollectionId = @CollectionId;
+DECLARE @n int = @@ROWCOUNT;
+IF OBJECT_ID('sidata.$assets') IS NOT NULL
+    UPDATE t SET Assets = t.Assets + g.Delta
+    FROM sidata.$assets AS t JOIN #cd AS g ON t.GroupingId = g.G AND EXISTS (SELECT t.Tier, t.Severity, t.SecurityDomain, t.ReportName, t.CiLifecycle INTERSECT SELECT g.Tier, g.Sev, g.Dom, g.Rep, g.Lc)
+    WHERE t.[Day] = @d AND t.CollectionId = @CollectionId;
+COMMIT;
+SELECT @n;
+"@
+}
+
+function Get-SIDataFindingDailyScopedStateSql {
+    <# PURE. For @Day: the day's collection as the full day total picks it (the latest complete Detailed one), whether the
+       retention removed its rows, its scope rows, whether every one of them was marked at or after @Since ('' = no
+       condition), whether it is built, and its stored day rows. #>
+    param([switch]$Counted)
+    $table = if ($Counted) { 'FindingDailyCounted' } else { 'FindingDaily' }
+    @"
+SET NOCOUNT ON;
+DECLARE @d date = CONVERT(date, @Day, 23);
+DECLARE @c int = (SELECT TOP (1) CollectionId FROM sidata.Collection
+                  WHERE Kind = 'Detailed' AND Status = 'Complete' AND CollectionTime >= @d AND CollectionTime < DATEADD(day, 1, @d)
+                  ORDER BY CollectionTime DESC);
+DECLARE @gone int = 0;
+IF @c IS NOT NULL AND COL_LENGTH('sidata.Collection', 'RetiredAt') IS NOT NULL
+    EXEC sp_executesql N'SELECT @g = COUNT(*) FROM sidata.Collection WHERE CollectionId = @c AND RetiredAt IS NOT NULL', N'@c int, @g int OUTPUT', @c = @c, @g = @gone OUTPUT;
+DECLARE @scope bigint = 0, @fresh int = 0;
+IF OBJECT_ID('sidata.MergeScope') IS NOT NULL AND @c IS NOT NULL
+    EXEC sp_executesql N'SELECT @n = COUNT_BIG(*), @f = CASE WHEN NULLIF(@s, N'''') IS NULL OR MIN(MarkedAt) >= DATEADD(millisecond, -2, CONVERT(datetime2(7), @s, 126)) THEN 1 ELSE 0 END FROM sidata.MergeScope WHERE CollectionId = @c',
+        N'@c int, @s nvarchar(40), @n bigint OUTPUT, @f int OUTPUT', @c = @c, @s = @Since, @n = @scope OUTPUT, @f = @fresh OUTPUT;
+SELECT @c AS C, @gone AS Gone, @scope AS Scope, @fresh AS Fresh,
+       (SELECT CASE WHEN DerivedAt IS NULL THEN 0 ELSE 1 END FROM sidata.Collection WHERE CollectionId = @c) AS Built,
+       (SELECT COUNT_BIG(*) FROM sidata.$table WHERE [Day] = @d AND CollectionId = @c) AS DayRows;
+"@
+}
+
+function Invoke-SIDataFindingDailyScoped {
+    <#
+        #1480 step 6: the day's totals of -Day (-Counted: the counted twins) after a merge, only what moved
+        (Get-SIDataFindingDailyScopedSql) -- when the day's collection is built, has scope rows, every one of them marked at or
+        after -Since (the database's clock before this run's merges; '' = no condition), and has stored day rows. Answers
+        $true when done so; $false = the caller makes the day's totals in full, as today. Never throws ($false).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Day, [switch]$Counted, [string]$Since = '', [int]$CollectionId = 0, [scriptblock]$Log)
+    try {
+        if ($Day -notmatch '^\d{4}-\d{2}-\d{2}$') { return $false }
+        $st = @(@(& $Invoke (Get-SIDataFindingDailyScopedStateSql -Counted:$Counted) @{ Day = $Day; Since = $Since } 'reader') | ForEach-Object { $_ } | Where-Object { $_ })[0]
+        if (-not $st -or $null -eq $st['C'] -or $st['C'] -is [System.DBNull]) { return $false }
+        $c = [int]$st['C']
+        if ($CollectionId -gt 0 -and $c -ne $CollectionId) { return $false }
+        if ([int]$st['Gone'] -gt 0 -or [long]$st['Scope'] -le 0 -or [int]$st['Fresh'] -ne 1 -or [int]$st['Built'] -ne 1 -or [long]$st['DayRows'] -le 0) { return $false }
+        $null = & $Invoke (Get-SIDataFindingDailyScopedSql -Counted:$Counted) @{ CollectionId = $c; Day = $Day } 'scalar'
+        if ($Log) { & $Log 'INFO' ("v3 model    : the day's totals{0} ({1}): only the merged findings' assets counted again" -f $(if ($Counted) { ' without exempted findings' } else { '' }), $Day) }
+        $true
+    } catch {
+        if ($Log) { & $Log 'INFO' ("v3 model    : the day's totals ({0}) are made in full ({1})" -f $Day, $_.Exception.Message) }
+        $false
+    }
+}
+
+function Invoke-SIDataDeriveCollectionScoped {
+    <#
+        #1480 step 1 (Invoke-SIDataDeriveCollection) for the scope -Scope (Get-SIDataScopedScope): the moved findings' typed
+        columns written again with the derive's own statement and switches; the facets' asset counts changed by what moved and
+        the department facet built in full; the affected CIs' services (Get-SIDataServicesScopedSql). Nothing when the
+        collection is not derived (DerivedAt): the run's derive builds it. Throws when the database lacks the one-parse derive's
+        columns (the collection then takes today's full path).
+    #>
+    param([Parameter(Mandatory)]$Scope)
+    $i = $Scope.Invoke; $c = [int]$Scope.CollectionId; $p = @{ CollectionId = $c }
+    $one = { param([string]$s) ([string](& $i $s @{} 'scalar')) -eq '1' }
+    if (-not (& $one (Get-SIDataViewsSchemaCheckSql))) { return }
+    $mk = Read-SIDataScopedMarks -Invoke $i -CollectionId $c
+    if (-not $mk.DerivedAt) { return }
+    if (-not (& $one (Get-SIDataTypedReadySql))) { throw 'the database does not carry the one-parse derive''s columns' }
+    $svc = & $one (Get-SIDataServicesSchemaCheckSql)
+    $fix = & $one (Get-SIDataFixSchemaCheckSql)
+    $cat = & $one "SELECT CASE WHEN COL_LENGTH('sidata.Finding', 'RaCategory') IS NOT NULL THEN 1 ELSE 0 END"
+    $rowCols = & $one "SELECT CASE WHEN COL_LENGTH('sidata.Finding', 'RaFillRiskFactorConsequence') IS NOT NULL AND COL_LENGTH('sidata.Collection', 'RaRowsAt') IS NOT NULL THEN 1 ELSE 0 END"
+    $rowsDone = $false
+    if ($rowCols) { $rowsDone = ([string](& $i "SELECT CASE WHEN EXISTS (SELECT 1 FROM sidata.Collection WHERE CollectionId = @CollectionId AND RaRowsAt IS NOT NULL) THEN 1 ELSE 0 END" $p 'scalar') -eq '1') }
+    $parts = Test-SIDataRiskPartsReady -Invoke $i
+    $skip = ''
+    if ((Get-SIDataParseAtInsertMode) -eq 'on' -and (& $one (Get-SIDataParseAtInsertReadySql))) {
+        $skip = Get-SIDataTypedFingerprint -Services:$svc -Fix:$fix -Category:$cat -RowColumns:$rowCols -RiskParts:$parts
+    }
+    # (1) the moved findings' typed columns: their values follow their row only, so the same as the collection holds
+    [void](& $i (Get-SIDataDeriveTypedSql -Services:$svc -Fix:$fix -Category:$cat -RiskParts:$parts -RowColumns:($rowCols -and -not $rowsDone) -SkipPrint $skip -RowFilter (Get-SIDataScopedMovedFilter)) $p 'scalar')
+    # (2) the facets: the asset counts of what moved; the department facet in full -- by the department step (#1495: it builds
+    # that facet from the departments it resolves), here only when the database has no department step
+    $typedFacets = $fix -and $mk.TypedAt
+    [void](& $i (Get-SIDataFacetScopedDeltaSql -FixColumn:$fix -Typed:$typedFacets) $p 'scalar')
+    $deptStep = $false; if (Get-Command -Name Get-SIDataResponsibilitySchemaCheckSql -ErrorAction SilentlyContinue) { $deptStep = & $one (Get-SIDataResponsibilitySchemaCheckSql) }
+    if (-not $deptStep) { [void](& $i (Get-SIDataFacetDepartmentSql) $p 'scalar') }
+    # (3) the services of the affected CIs (only when the collection's services were derived; else the run's derive does them)
+    if ($svc -and $mk.ServicesDerivedAt) {
+        if (Get-Command -Name Use-SIDataCmdbServiceSource -ErrorAction SilentlyContinue) { $null = Use-SIDataCmdbServiceSource -Invoke $i }
+        [void](& $i (Get-SIDataServicesScopedSql -Sources (Get-SIDataServiceSources)) $p 'scalar')
+    }
+}
+
+function Invoke-SIDataRiskPartsScoped {
+    <# #1480 step 2 (Invoke-SIDataRiskPartsBackfill): the moved findings' risk score parts written again (they follow the row
+       only). Nothing when the database has no parts or the collection is not stamped (RiskPartsAt). #>
+    param([Parameter(Mandatory)]$Scope)
+    $i = $Scope.Invoke; $c = [int]$Scope.CollectionId
+    if (-not (Test-SIDataRiskPartsReady -Invoke $i)) { return }
+    if (-not (Read-SIDataScopedMarks -Invoke $i -CollectionId $c).RiskPartsAt) { return }
+    [void](& $i (Get-SIDataRiskPartsSql -RowFilter (Get-SIDataScopedMovedFilter)) @{ CollectionId = $c } 'scalar')
+}
+
+function Invoke-SIDataExemptedVariantsScoped {
+    <#
+        #1480 step 5 (Invoke-SIDataExemptedVariants) for -Scope: the counted twins changed by what moved, the same way as their
+        base tables -- the counted day totals (the day's collection is this one; else the day made in full, as today), the
+        counted facets (asset counts; the department facet in full), the counted departments (the departments the department
+        step touched, SI-DataResponsibility.ps1 Get-SIDataScopedTouchedDepartments) and the counted services. Nothing when the
+        twins are pending for the collection (the run's step builds them). An exemption mark is never changed (today's
+        re-derive copies it from Risk Analysis' rows and checks nothing again). ExemptedDerivedAt is not moved.
+    #>
+    param([Parameter(Mandatory)]$Scope)
+    $i = $Scope.Invoke; $c = [int]$Scope.CollectionId; $p = @{ CollectionId = $c }
+    $one = { param([string]$s) ([string](& $i $s @{} 'scalar')) -eq '1' }
+    if (-not (& $one (Get-SIDataViewsSchemaCheckSql)) -or -not (& $one (Get-SIDataExemptedSchemaCheckSql))) { return }
+    $pend = @(@(& $i (Get-SIDataUnexemptedSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { [int]$_['CollectionId'] })
+    if ($pend -contains $c) { return }
+    $mk = Read-SIDataScopedMarks -Invoke $i -CollectionId $c
+    if (-not $mk.ExemptedDerivedAt) { return }
+    $svc = & $one (Get-SIDataServicesSchemaCheckSql)
+    $dept = $false; if (Get-Command -Name Get-SIDataResponsibilitySchemaCheckSql -ErrorAction SilentlyContinue) { $dept = & $one (Get-SIDataResponsibilitySchemaCheckSql) }
+    $day = (ConvertTo-SIDataUtc $mk.CollectionTime).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    if (-not (Invoke-SIDataFindingDailyScoped -Invoke $i -Day $day -Counted -CollectionId $c)) { $null = Invoke-SIDataFindingDaily -Invoke $i -Counted -Day $day }
+    if (-not $mk.DerivedAt) { return }
+    $typedFacets = Test-SIDataCollectionTyped -Invoke $i -CollectionId $c
+    [void](& $i (Get-SIDataFacetScopedDeltaSql -Counted -Typed:$typedFacets) $p 'scalar')
+    [void](& $i (Get-SIDataFacetDepartmentSql -Counted) $p 'scalar')
+    if ($dept -and $mk.ResolvedVersion) {
+        if (-not (Get-Command -Name Get-SIDataScopedTouchedDepartments -ErrorAction SilentlyContinue)) { throw 'the departments the department step touched are not known' }
+        $t = Get-SIDataScopedTouchedDepartments -CollectionId $c
+        if ($null -eq $t) { throw 'the departments the department step touched are not known' }
+        if (-not (Get-Command -Name Get-SIDataDepartmentFacetScopedSql -ErrorAction SilentlyContinue)) { throw 'the department step''s file is not loaded' }
+        [void](& $i (Get-SIDataDepartmentFacetScopedSql -Counted) @{ CollectionId = $c; Depts = $t } 'scalar')
+    }
+    if ($svc -and $mk.ServicesDerivedAt) { [void](& $i (Get-SIDataServicesScopedSql -Counted) $p 'scalar') }
+}
+
+function Register-SIDataScopedStepsDataSql {
+    <# #1480 group A: this file's scoped steps (the seam: SI-DataScopedRederive.ps1 Invoke-SIDataScopedStepRegistrations). #>
+    if (-not (Get-Command -Name Register-SIDataScopedStep -ErrorAction SilentlyContinue)) { return }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataDeriveCollection' -Block { param($Scope) Invoke-SIDataDeriveCollectionScoped -Scope $Scope }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataRiskPartsBackfill' -Block { param($Scope) Invoke-SIDataRiskPartsScoped -Scope $Scope }
+    # the Summary rows' parts follow the Summary row only (RowJson, its own columns), never a CI: nothing of them moves
+    Register-SIDataScopedStep -Name 'Invoke-SIDataSummaryRiskParts' -Block { param($Scope) }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataExemptedVariants' -Block { param($Scope) Invoke-SIDataExemptedVariantsScoped -Scope $Scope }
+    # step 6 marks the run's views ready (sidata.ViewState): nothing of one collection a merge changes -- today's full step for
+    # a collection is empty (Get-SIDataScopedFullStepSql), and the run's own step runs after the pass as today
+    Register-SIDataScopedStep -Name 'Set-SIDataViewsReady' -Block { param($Scope) }
+}
+Register-SIDataScopedStepsDataSql
 
 function Get-SIDataPurgeTargetsSql {
     <# Collections past retention, and loads that died outside the look-back window (they would never be retried). #>

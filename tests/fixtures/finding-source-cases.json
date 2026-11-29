@@ -23,6 +23,14 @@
     { "why": "TRUNCATE the findings", "sql": "TRUNCATE TABLE sidata.Finding WITH (PARTITIONS (3))", "want": null },
     { "why": "a read that fills a work table is a read", "sql": "INSERT #w (FindingId) SELECT f.FindingId FROM sidata.Finding AS f WHERE f.CollectionId = @C", "want": "INSERT #w (FindingId) SELECT f.FindingId FROM sidata.vFinding AS f WHERE f.CollectionId = @C" },
     { "why": "a reader that keeps the stored rows (the findings list) is never routed", "sql": "SELECT TOP (50) f.FindingId FROM sidata.Finding AS f WHERE f.CollectionId = @c ORDER BY f.RiskScore DESC /* si.finding.source: stored */", "want": null },
-    { "why": "case does not matter", "sql": "select f.Title from SIDATA.FINDING as f", "want": "select f.Title from sidata.vFinding as f" }
+    { "why": "case does not matter", "sql": "select f.Title from SIDATA.FINDING as f", "want": "select f.Title from sidata.vFinding as f" },
+    { "why": "#1485 maintenance: a statistics update of the table is never routed", "sql": "UPDATE STATISTICS sidata.Finding; UPDATE STATISTICS sidata.FindingStateMember;", "want": null },
+    { "why": "#1485 maintenance: a statistics update of one index, with options", "sql": "UPDATE STATISTICS [sidata].[Finding] IX_Finding_Views WITH FULLSCAN", "want": null },
+    { "why": "#1485 maintenance: statistics made on the table", "sql": "CREATE STATISTICS st_title ON sidata.Finding (Title)", "want": null },
+    { "why": "#1485 maintenance: statistics dropped", "sql": "DROP STATISTICS sidata.Finding.st_title", "want": null },
+    { "why": "#1485 maintenance: an index rebuilt", "sql": "ALTER INDEX ALL ON sidata.Finding REBUILD WITH (ONLINE = ON)", "want": null },
+    { "why": "#1485 maintenance: a DBCC check of the table", "sql": "DBCC CHECKTABLE (sidata.Finding) WITH NO_INFOMSGS", "want": null },
+    { "why": "#1485 DDL: the table dropped", "sql": "DROP TABLE IF EXISTS sidata.Finding", "want": null },
+    { "why": "#1485 DDL: a right granted on the table", "sql": "GRANT SELECT ON sidata.Finding TO si_reader", "want": null }
   ]
 }

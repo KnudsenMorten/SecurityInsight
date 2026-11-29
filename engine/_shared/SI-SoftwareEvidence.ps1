@@ -939,18 +939,184 @@ function Get-SISoftwareEvidenceStaleDays {
     return 30
 }
 
+function Get-SISoftwareEvidenceRowHashSql {
+    <# PURE. #1484 the SHA-256 of one evidence row's content (alias -A): every column but EvidenceId, CollectionTime and LastSeen
+       (Defender's last-seen time moves without the copy changing; it is kept up to date in place), NULL kept apart from ''. #>
+    param([Parameter(Mandatory)][string]$A)
+    $n = { param($c) "ISNULL(N'+' + CONVERT(nvarchar(max), $A.$c), N'-')" }
+    "HASHBYTES('SHA2_256', CONCAT($A.DeviceId, NCHAR(31), $A.Vendor, NCHAR(31), $A.Product, NCHAR(31), $A.Version, NCHAR(31), " +
+    ((@('PathType', 'FullPath', 'Drive', 'InstallKind', 'Application', 'ApplicationVendor', 'ApplicationVersion', 'ApplicationSource') | ForEach-Object { & $n $_ }) -join ', NCHAR(31), ') + '))'
+}
+
+function Get-SISoftwareEvidenceChangeWriteSql {
+    <#
+        #1484 (SI_Data_OneModel on) ONE CHUNK OF WHOLE DEVICES, ONE TRANSACTION, WRITTEN FROM CHANGES: the same rows as the full
+        write (Get-SISoftwareEvidenceWriteSql) end up stored, but only where a row differs -- a row gone is deleted, a new row
+        inserted, a row whose only change is Defender's LastSeen updated in place; an unchanged row is not touched. Rows are
+        matched by their content hash and their place among equal rows (a multiset: duplicates kept as they come). A device whose
+        evidence could not be read keeps no rows (as before). Each device's state row gets this run (CollectionTime, State, Rows
+        as before) plus ContentHash (its rows' content, order-free; NULL = not read), HashAt (the run the hash is of: a hash is
+        trusted only while HashAt = CollectionTime -- the full write never sets it), ChangedAt (the run its content or state last
+        changed) and HasBundled. A device is shown whole or not at all: all its rows are in this one transaction. @ct, @devices,
+        @rows as the full write. Answers Written (rows of read devices now stored) and Changed (devices whose content changed);
+        -1 = the tables are not there, -2 = the state columns are not there yet (the caller writes in full).
+    #>
+    $h = Get-SISoftwareEvidenceRowHashSql -A 'x'
+    @"
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+IF OBJECT_ID(N'sidata.SoftwareEvidence') IS NULL OR OBJECT_ID(N'sidata.SoftwareEvidenceDevice') IS NULL BEGIN SELECT -1 AS Written, 0 AS Changed; RETURN; END
+IF COL_LENGTH(N'sidata.SoftwareEvidenceDevice', N'ContentHash') IS NULL OR COL_LENGTH(N'sidata.SoftwareEvidenceDevice', N'HashAt') IS NULL
+   OR COL_LENGTH(N'sidata.SoftwareEvidenceDevice', N'ChangedAt') IS NULL OR COL_LENGTH(N'sidata.SoftwareEvidenceDevice', N'HasBundled') IS NULL
+BEGIN SELECT -2 AS Written, 0 AS Changed; RETURN; END
+DECLARE @t DATETIME2(3) = CONVERT(DATETIME2(3), @ct, 126);
+CREATE TABLE #d (DeviceId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, State NVARCHAR(16) NOT NULL, [Rows] INT NULL);
+INSERT #d (DeviceId, State, [Rows])
+SELECT x.DeviceId, MIN(x.State), MAX(x.[Rows]) FROM (
+    SELECT LEFT(LOWER(j.DeviceId), 64) AS DeviceId, CASE WHEN ISNULL(j.State, N'read') = N'read' THEN N'read' ELSE N'unknown' END AS State, j.[Rows]
+    FROM OPENJSON(@devices) WITH (DeviceId NVARCHAR(64), State NVARCHAR(16), [Rows] INT) j WHERE j.DeviceId IS NOT NULL) x
+GROUP BY x.DeviceId;
+-- the rows as the full write would insert them (the same expressions), numbered among equal rows
+SELECT q.*, ROW_NUMBER() OVER (PARTITION BY q.DeviceId, q.H ORDER BY q.LastSeen, q.Seq) AS Rk
+INTO #n
+FROM (SELECT x.*, $h AS H
+      FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS Seq, LEFT(LOWER(r.DeviceId), 64) AS DeviceId, LEFT(ISNULL(r.Vendor, N''), 256) AS Vendor,
+                   LEFT(ISNULL(r.Product, N''), 256) AS Product, LEFT(ISNULL(r.Version, N''), 128) AS Version, LEFT(r.PathType, 16) AS PathType, r.FullPath,
+                   LEFT(r.Drive, 260) AS Drive, LEFT(r.InstallKind, 16) AS InstallKind, LEFT(r.Application, 400) AS Application, LEFT(r.ApplicationVendor, 256) AS ApplicationVendor,
+                   LEFT(r.ApplicationVersion, 128) AS ApplicationVersion, LEFT(r.ApplicationSource, 16) AS ApplicationSource, TRY_CONVERT(DATETIME2(3), r.LastSeen, 127) AS LastSeen
+            FROM OPENJSON(@rows) WITH (DeviceId NVARCHAR(64), Vendor NVARCHAR(256), Product NVARCHAR(256), Version NVARCHAR(128), PathType NVARCHAR(16),
+                FullPath NVARCHAR(MAX), Drive NVARCHAR(260), InstallKind NVARCHAR(16), Application NVARCHAR(400), ApplicationVendor NVARCHAR(256),
+                ApplicationVersion NVARCHAR(128), ApplicationSource NVARCHAR(16), LastSeen NVARCHAR(40)) r
+            WHERE r.DeviceId IS NOT NULL AND r.FullPath IS NOT NULL
+              AND EXISTS (SELECT 1 FROM #d d WHERE d.DeviceId = LEFT(LOWER(r.DeviceId), 64) AND d.State = N'read')) AS x) AS q;
+-- the stored rows of the chunk's devices, numbered the same way
+SELECT q.EvidenceId, q.DeviceId, q.H, ROW_NUMBER() OVER (PARTITION BY q.DeviceId, q.H ORDER BY q.LastSeen, q.EvidenceId) AS Rk
+INTO #s
+FROM (SELECT x.EvidenceId, x.DeviceId, x.LastSeen, $h AS H FROM sidata.SoftwareEvidence AS x JOIN #d AS d ON d.DeviceId = x.DeviceId) AS q;
+-- each device's content (order-free) and whether it holds a bundled copy
+SELECT d.DeviceId, d.State, d.[Rows],
+       CASE WHEN d.State = N'read' THEN HASHBYTES('SHA2_256', ISNULL((SELECT STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), n.H, 2)), '') WITHIN GROUP (ORDER BY n.H)
+                                                                     FROM #n AS n WHERE n.DeviceId = d.DeviceId), '')) END AS H,
+       CASE WHEN EXISTS (SELECT 1 FROM #n AS n WHERE n.DeviceId = d.DeviceId AND n.InstallKind = N'bundled') THEN CONVERT(bit, 1) ELSE CONVERT(bit, 0) END AS B
+INTO #dh FROM #d AS d;
+DECLARE @changed INT = (SELECT COUNT(*) FROM #dh AS d LEFT JOIN sidata.SoftwareEvidenceDevice AS s ON s.DeviceId = d.DeviceId
+                        WHERE NOT (s.DeviceId IS NOT NULL AND s.State = d.State AND s.HashAt = s.CollectionTime AND (s.ContentHash = d.H OR (s.ContentHash IS NULL AND d.H IS NULL))));
+BEGIN TRAN;
+DELETE e FROM sidata.SoftwareEvidence AS e JOIN #s AS s ON s.EvidenceId = e.EvidenceId
+WHERE NOT EXISTS (SELECT 1 FROM #n AS n WHERE n.DeviceId = s.DeviceId AND n.H = s.H AND n.Rk = s.Rk);
+UPDATE e SET LastSeen = n.LastSeen
+FROM sidata.SoftwareEvidence AS e JOIN #s AS s ON s.EvidenceId = e.EvidenceId JOIN #n AS n ON n.DeviceId = s.DeviceId AND n.H = s.H AND n.Rk = s.Rk
+WHERE NOT (e.LastSeen = n.LastSeen OR (e.LastSeen IS NULL AND n.LastSeen IS NULL));
+INSERT sidata.SoftwareEvidence (CollectionTime, DeviceId, Vendor, Product, Version, PathType, FullPath, Drive, InstallKind,
+    Application, ApplicationVendor, ApplicationVersion, ApplicationSource, LastSeen)
+SELECT @t, n.DeviceId, n.Vendor, n.Product, n.Version, n.PathType, n.FullPath, n.Drive, n.InstallKind, n.Application, n.ApplicationVendor,
+       n.ApplicationVersion, n.ApplicationSource, n.LastSeen
+FROM #n AS n WHERE NOT EXISTS (SELECT 1 FROM #s AS s WHERE s.DeviceId = n.DeviceId AND s.H = n.H AND s.Rk = n.Rk);
+MERGE sidata.SoftwareEvidenceDevice AS s
+USING #dh AS d ON s.DeviceId = d.DeviceId
+WHEN MATCHED THEN UPDATE SET CollectionTime = @t, State = d.State, [Rows] = d.[Rows], WrittenAt = SYSUTCDATETIME(),
+    ChangedAt = CASE WHEN s.State = d.State AND s.HashAt = s.CollectionTime AND (s.ContentHash = d.H OR (s.ContentHash IS NULL AND d.H IS NULL)) THEN s.ChangedAt ELSE @t END,
+    ContentHash = d.H, HashAt = @t, HasBundled = d.B
+WHEN NOT MATCHED THEN INSERT (DeviceId, CollectionTime, State, [Rows], ContentHash, HashAt, ChangedAt, HasBundled) VALUES (d.DeviceId, @t, d.State, d.[Rows], d.H, @t, @t, d.B);
+COMMIT;
+SELECT (SELECT COUNT(*) FROM #n) AS Written, @changed AS Changed;
+"@
+}
+
+function Resolve-SISoftwareEvidenceOneModel {
+    <# #1484 the run's SI_Data_OneModel ('on' | 'off'): the ONE shared reader (engine/pro-data/_shared/SI-DataOneModel.ps1,
+       Read-SIDataOneModelMode -- the job's value, else the solution setting, else on). Never throws. #>
+    param([scriptblock]$Invoke)
+    try {
+        if (-not (Get-Command -Name Read-SIDataOneModelMode -ErrorAction SilentlyContinue)) {
+            $p = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'pro-data', '_shared', 'SI-DataOneModel.ps1')
+            if ([IO.File]::Exists($p)) { . $p }
+        }
+        if (Get-Command -Name Read-SIDataOneModelMode -ErrorAction SilentlyContinue) { return [string](Read-SIDataOneModelMode -Invoke $Invoke).Mode }
+    } catch { }
+    'on'
+}
+
+function ConvertTo-SISoftwareEvidenceRowJson {
+    <# PURE. Evidence rows -> the @rows JSON of the write statements (one shape for both writes). #>
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    if (@($Rows).Count -eq 0) { return '[]' }
+    $rj = ConvertTo-Json -InputObject @(@($Rows) | ForEach-Object {
+        $ls = Get-SIEvValue $_ 'LastSeen'; $lst = $null
+        if ($ls -is [datetime]) { $lst = $ls.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) } elseif ($ls) { $lst = [string]$ls }
+        [ordered]@{ DeviceId = [string](Get-SIEvValue $_ 'DeviceId'); Vendor = [string](Get-SIEvValue $_ 'Vendor'); Product = [string](Get-SIEvValue $_ 'Product'); Version = [string](Get-SIEvValue $_ 'Version')
+            PathType = [string](Get-SIEvValue $_ 'PathType'); FullPath = [string](Get-SIEvValue $_ 'FullPath'); Drive = Get-SIEvValue $_ 'Drive'; InstallKind = [string](Get-SIEvValue $_ 'InstallKind')
+            Application = Get-SIEvValue $_ 'Application'; ApplicationVendor = Get-SIEvValue $_ 'ApplicationVendor'; ApplicationVersion = Get-SIEvValue $_ 'ApplicationVersion'
+            ApplicationSource = Get-SIEvValue $_ 'ApplicationSource'; LastSeen = $lst }
+    }) -Compress -Depth 3
+    if (-not $rj.TrimStart().StartsWith('[')) { $rj = '[' + $rj + ']' }
+    $rj
+}
+
+function Write-SISoftwareEvidenceChanges {
+    <# #1484 the write from changes (Get-SISoftwareEvidenceChangeWriteSql): the page's devices in chunks of WHOLE devices (about
+       -ChunkRows rows; a device with more rows is a chunk of its own), each one transaction. @{ Written; Changed; Missing;
+       OldSchema (the state columns are not there yet -- nothing written, the caller writes in full); Error }. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Ct, [AllowEmptyCollection()][object[]]$Devices = @(),
+          [AllowEmptyCollection()][object[]]$Rows = @(), [int]$ChunkRows = 2000)
+    $res = @{ Written = 0; Changed = 0; Missing = $false; OldSchema = $false; Error = $null }
+    $byDev = @{}
+    foreach ($r in @($Rows)) {
+        if ($null -eq $r) { continue }
+        $k = ([string](Get-SIEvValue $r 'DeviceId')).ToLowerInvariant(); if ($k.Length -gt 64) { $k = $k.Substring(0, 64) }
+        if (-not $byDev.ContainsKey($k)) { $byDev[$k] = New-Object System.Collections.Generic.List[object] }
+        $byDev[$k].Add($r)
+    }
+    $chunks = New-Object System.Collections.Generic.List[object]
+    $cd = New-Object System.Collections.Generic.List[object]; $cr = New-Object System.Collections.Generic.List[object]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($d in @($Devices)) {
+        $k = ([string](Get-SIEvValue $d 'DeviceId')).ToLowerInvariant(); if ($k.Length -gt 64) { $k = $k.Substring(0, 64) }
+        $n = 0; if ($seen.Add($k) -and $byDev.ContainsKey($k)) { $n = $byDev[$k].Count }
+        if ($cd.Count -gt 0 -and ($cr.Count + $n) -gt $ChunkRows) { $chunks.Add(@($cd.ToArray(), $cr.ToArray())); $cd = New-Object System.Collections.Generic.List[object]; $cr = New-Object System.Collections.Generic.List[object] }
+        $cd.Add($d)
+        if ($n -gt 0) { foreach ($x in $byDev[$k]) { $cr.Add($x) } }
+    }
+    if ($cd.Count -gt 0) { $chunks.Add(@($cd.ToArray(), $cr.ToArray())) }
+    $sql = Get-SISoftwareEvidenceChangeWriteSql
+    foreach ($c in $chunks) {
+        $dj = ConvertTo-Json -InputObject @(@($c[0]) | ForEach-Object { [ordered]@{ DeviceId = [string](Get-SIEvValue $_ 'DeviceId'); State = [string](Get-SIEvValue $_ 'State'); Rows = [int](Get-SIEvValue $_ 'Rows') } }) -Compress -Depth 3
+        if (-not $dj.TrimStart().StartsWith('[')) { $dj = '[' + $dj + ']' }
+        $r = @(Get-SIEvRows (& $Invoke $sql @{ ct = $Ct; devices = $dj; rows = (ConvertTo-SISoftwareEvidenceRowJson -Rows @($c[1])) } 'rows'))[0]
+        $w = [int](Get-SIEvValue $r 'Written')
+        if ($w -eq -1) { $res.Missing = $true; return $res }
+        if ($w -eq -2) { $res.OldSchema = $true; return $res }
+        $res.Written += $w; $res.Changed += [int](Get-SIEvValue $r 'Changed')
+    }
+    $res
+}
+
 function Write-SISoftwareEvidence {
     <#
     .SYNOPSIS  Writes one page of devices to sidata.SoftwareEvidence / SoftwareEvidenceDevice, REPLACING each device's earlier
                rows (only the newest run is kept), in chunks of rows -- each chunk one transaction; a device's rows are shown
                only once its last chunk is written (Get-SISoftwareEvidenceWriteSql). Never throws: returns @{ Written; Missing
                (the tables are not there yet); Error }. -Invoke: the SQL seam { param($Sql, $Params, $Mode) }.
+               #1484 -OneModel 'on' (SI_Data_OneModel; '' = read it, Resolve-SISoftwareEvidenceOneModel): the SAME rows are
+               written FROM CHANGES (Write-SISoftwareEvidenceChanges -- only what differs; Changed in the answer); 'off' = the
+               full write above, exactly as before (the backup). A database without the state columns yet is written in full.
     .PARAMETER Devices  @{ DeviceId; State ('read' | 'unknown'); Rows } -- every device of the page, read or not
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$CollectionTime,
-          [AllowEmptyCollection()][object[]]$Devices = @(), [AllowEmptyCollection()][object[]]$Rows = @(), [int]$ChunkRows = 2000)
+          [AllowEmptyCollection()][object[]]$Devices = @(), [AllowEmptyCollection()][object[]]$Rows = @(), [int]$ChunkRows = 2000,
+          [AllowEmptyString()][string]$OneModel = '')
     $res = @{ Written = 0; Missing = $false; Error = $null }
     if (@($Devices).Count -eq 0) { return $res }
+    if (-not $OneModel) { $OneModel = Resolve-SISoftwareEvidenceOneModel -Invoke $Invoke }
+    if ($ChunkRows -lt 1) { $ChunkRows = 2000 }
+    if ($OneModel -ne 'off') {
+        try {
+            $ct0 = $CollectionTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture)
+            $c = Write-SISoftwareEvidenceChanges -Invoke $Invoke -Ct $ct0 -Devices $Devices -Rows $Rows -ChunkRows $ChunkRows
+            if ($c.Missing) { $res.Missing = $true; return $res }
+            if (-not $c.OldSchema) { $res.Written = $c.Written; $res['Changed'] = $c.Changed; return $res }
+        } catch { $res.Error = $_.Exception.Message; return $res }
+    }
     try {
         $ct = $CollectionTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture)
         $dj = ConvertTo-Json -InputObject @(@($Devices) | ForEach-Object { [ordered]@{ DeviceId = [string](Get-SIEvValue $_ 'DeviceId'); State = [string](Get-SIEvValue $_ 'State'); Rows = [int](Get-SIEvValue $_ 'Rows') } }) -Compress -Depth 3
@@ -988,12 +1154,13 @@ function Write-SISoftwareEvidence {
 function Write-SISoftwareEvidenceUnknown {
     <# Marks devices UNKNOWN for this run (their evidence could not be read): their earlier rows go -- never shown as current --
        in pages of 2,000 devices. Never throws: @{ Missing; Errors; First }. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$CollectionTime, [AllowEmptyCollection()][string[]]$DeviceIds = @())
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$CollectionTime, [AllowEmptyCollection()][string[]]$DeviceIds = @(),
+          [AllowEmptyString()][string]$OneModel = '')
     $res = @{ Missing = $false; Errors = 0; First = '' }
     $ids = @($DeviceIds | Where-Object { $_ })
     for ($i = 0; $i -lt $ids.Count; $i += 2000) {
         $page = @($ids[$i..([Math]::Min($i + 2000, $ids.Count) - 1)] | ForEach-Object { @{ DeviceId = $_; State = 'unknown'; Rows = 0 } })
-        $w = Write-SISoftwareEvidence -Invoke $Invoke -CollectionTime $CollectionTime -Devices $page -Rows @()
+        $w = Write-SISoftwareEvidence -Invoke $Invoke -CollectionTime $CollectionTime -Devices $page -Rows @() -OneModel $OneModel
         if ($w.Missing) { $res.Missing = $true; break }
         if ($w.Error) { $res.Errors++; if (-not $res.First) { $res.First = [string]$w.Error } }
     }
@@ -1020,7 +1187,9 @@ function Invoke-SISoftwareEvidenceRetention {
 function Get-SISoftwareEvidenceReadSql {
     <# The evidence (each device's newest run -- the only one kept) of a device list (@devices JSON of Defender device ids)
        and / or a CI (@ciId, through sidata.CiLink), of devices whose state is 'read' only (unknown / a write in progress = no
-       rows); @ct given = only when the device's evidence is of that run. Rows ordered by device, product, path. #>
+       rows); @ct given = only when the device's evidence is of that run. Rows ordered by device, product, path.
+       #1484 CollectionTime is the DEVICE's (the run that last read it): the write from changes keeps an unchanged row as it is,
+       so the row's own CollectionTime is the run that last changed it -- the device's time is what every reader showed before. #>
     @'
 SET NOCOUNT ON;
 IF OBJECT_ID(N'sidata.SoftwareEvidence') IS NULL OR OBJECT_ID(N'sidata.SoftwareEvidenceDevice') IS NULL
@@ -1033,7 +1202,7 @@ INSERT @dev (DeviceId) SELECT DISTINCT LEFT(LOWER(j.[value]), 64) FROM OPENJSON(
 IF NULLIF(@ciId, N'') IS NOT NULL AND OBJECT_ID(N'sidata.CiLink') IS NOT NULL
     INSERT @dev (DeviceId) SELECT DISTINCT LEFT(LOWER(l.NativeId), 64) FROM sidata.CiLink l
     WHERE l.CiId = @ciId AND l.Provider = N'mde' AND NOT EXISTS (SELECT 1 FROM @dev d WHERE d.DeviceId = LEFT(LOWER(l.NativeId), 64));
-SELECT e.CollectionTime, e.DeviceId, e.Vendor, e.Product, e.Version, e.PathType, e.FullPath, e.Drive, e.InstallKind, e.Application,
+SELECT s.CollectionTime, e.DeviceId, e.Vendor, e.Product, e.Version, e.PathType, e.FullPath, e.Drive, e.InstallKind, e.Application,
        e.ApplicationVendor, e.ApplicationVersion, e.ApplicationSource, e.LastSeen
 FROM @dev p
 JOIN sidata.SoftwareEvidenceDevice s ON s.DeviceId = p.DeviceId AND s.State = N'read' AND (@t IS NULL OR s.CollectionTime = @t)

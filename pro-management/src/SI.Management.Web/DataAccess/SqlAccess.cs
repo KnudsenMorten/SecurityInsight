@@ -125,7 +125,7 @@ public sealed class AzureSqlExecutor : ISqlExecutor
             var row = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
             for (var i = 0; i < r.FieldCount; i++) row[r.GetName(i)] = r.IsDBNull(i) ? null : r.GetValue(i);
             return SI.Management.Core.ProData.FindingSource.Lists.From(row);
-        }, ct);
+        }, parameters, ct);
         await using var cmd = cn.CreateCommand();
         cmd.CommandText = sql;
         // #881 no ceiling of our own: the caller's time (Estate:QueryTimeoutSeconds for the pages; 0 = none, for work that is

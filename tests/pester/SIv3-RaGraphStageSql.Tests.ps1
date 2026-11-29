@@ -226,7 +226,7 @@ Describe 'the recorded input: the new path against today''s query, row for row' 
         $script:Peer = New-Ci $script:Fx.CiPeer '_peerKey'
         $script:LinkS = New-Ci $script:Fx.CiLinkSummary '_ciKey'
         function script:Get-New([string]$Grain, [long]$Count, [long]$Index, $Weights) {
-            $data = Get-RAGpsSliceData -Stream $script:Stream -RunNo $script:Set.RunNo -Count $Count -Index $Index
+            $data = Get-RAGpsSliceData -Stream $script:Stream -RunNo $script:Set.RunNo -Count $Count -Index $Index -Grain $Grain
             $pr = ConvertTo-RAGpsPathRows -Data $data -Grain $Grain -Count $Count -Index $Index
             if ($Grain -eq 'Detailed') { $rows = ConvertTo-RAGpsDetailedRows -Paths $pr.Rows -Enrich $data.Enrich -Link $script:LinkD -Peer $script:Peer -Weights $Weights; $paths = $pr.Rows }
             else { $rows = ConvertTo-RAGpsSummaryRows -Paths $pr.Rows -Enrich $data.Enrich -Link $script:LinkS -Weights $Weights; $paths = $pr.Rows }

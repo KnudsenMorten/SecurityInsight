@@ -16,7 +16,8 @@
     values were worked out with. When the data sync prepares the collection it takes a report as filled ONLY when, now:
       * the report holds exactly those rows (same range, count and id checksum -- a report that ran again, was held back or
         lost rows does not match),
-      * nothing else lies in its range (the range is the report's alone),
+      * (#1488) the report is taken by its OWN rows (CollectionId + RaReport), wherever they lie -- rows of other reports
+        inside its FindingId range are filled by the data sync as before (until 3.1.56 such a report was not taken at all),
       * every one of its rows carries the view values of the CURRENT statement (#1318) -- a row the data sync worked out
         again (another statement, the setting off) does not match,
       * the list of prepared columns is the same (the mark names it).
@@ -33,6 +34,31 @@
 if (-not (Get-Command -Name Get-SIDataFindingContextSql -ErrorAction SilentlyContinue)) {
     $__vc = Join-Path $PSScriptRoot 'SI-DataViewContext.ps1'
     if (Test-Path -LiteralPath $__vc) { . $__vc }
+}
+
+function Get-SIDataContextReportFill {
+    <#
+        PURE. #1488 THE FIELD FILL BY REPORT, not by FindingId range: a report's rows are (CollectionId, RaReport, RaSeq set),
+        wherever they lie -- at a large install ten of 35 reports had other reports' rows inside their FindingId range (queue
+        workers and late buckets write side by side), and a range-based fill or skip could not take them. -Fill: the field fill
+        (Get-SIDataFindingContextSql, unchanged). -Report n: only report n's own rows (the early fill). -SkipReports: every row
+        BUT those reports' own (the data sync, leaving out the reports filled early that still match) -- a row of another report,
+        a carried row and a row of no report inside their range are filled as before. The statement is otherwise the same: the
+        same values, the row count of the rows it covers.
+    #>
+    param([Parameter(Mandatory)][string]$Fill, [int]$Report = 0, [int[]]$SkipReports = @())
+    $f = ''; $c = ''
+    if ($Report -gt 0) {
+        $f = (' AND f.RaReport = {0} AND f.RaSeq IS NOT NULL' -f $Report); $c = (' AND RaReport = {0} AND RaSeq IS NOT NULL' -f $Report)
+    } elseif (@($SkipReports).Count -gt 0) {
+        $l = (@($SkipReports | ForEach-Object { [int]$_ } | Sort-Object -Unique) -join ', ')
+        $f = (' AND (f.RaSeq IS NULL OR f.RaReport IS NULL OR f.RaReport NOT IN ({0}))' -f $l); $c = (' AND (RaSeq IS NULL OR RaReport IS NULL OR RaReport NOT IN ({0}))' -f $l)
+    } else { return $Fill }
+    $w = 'f.FindingId <= @Upto'; $k = 'AND FindingId <= @Upto;'
+    $iw = $Fill.IndexOf($w); $ik = $Fill.LastIndexOf($k)
+    if ($iw -lt 0 -or $ik -lt 0) { throw 'the field fill is not in the shape a report is cut from' }
+    $out = $Fill.Substring(0, $ik) + 'AND FindingId <= @Upto' + $c + ';' + $Fill.Substring($ik + $k.Length)
+    $out.Substring(0, $iw + $w.Length) + $f + $out.Substring($iw + $w.Length)
 }
 
 function Get-SIDataLoadPerReportMode {
@@ -69,15 +95,15 @@ function ConvertFrom-SIDataEarlyMark {
 
 function Get-SIDataEarlyReportSql {
     <# READS ONLY. One report's rows of a collection (Risk Analysis' own: RaSeq set): its FindingId range, count, id checksum
-       and how many carry the view values of the statement @Print (hex, 32), plus how many rows of the collection lie in its range. #>
+       and how many carry the view values of the statement @Print (hex, 32). (#1488: no count of the rows in its range any more --
+       the report is taken by its own rows.) #>
     @'
 SET NOCOUNT ON;
 DECLARE @lo bigint, @hi bigint, @n bigint, @chk int, @typed bigint;
 SELECT @lo = MIN(FindingId), @hi = MAX(FindingId), @n = COUNT_BIG(*), @chk = CHECKSUM_AGG(CHECKSUM(FindingId)),
        @typed = SUM(CASE WHEN TypedStatement = CONVERT(binary(16), NULLIF(@Print, N''), 2) THEN 1 ELSE 0 END)
 FROM sidata.Finding WHERE CollectionId = CONVERT(int, @CollectionId) AND RaReport = CONVERT(int, @Report) AND RaSeq IS NOT NULL;
-SELECT @lo AS Lo, @hi AS Hi, ISNULL(@n, 0) AS N, ISNULL(@chk, 0) AS IdCheck, ISNULL(@typed, 0) AS Typed,
-       (SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = CONVERT(int, @CollectionId) AND FindingId >= @lo AND FindingId <= @hi) AS InRange;
+SELECT @lo AS Lo, @hi AS Hi, ISNULL(@n, 0) AS N, ISNULL(@chk, 0) AS IdCheck, ISNULL(@typed, 0) AS Typed;
 '@
 }
 
@@ -88,7 +114,7 @@ function Read-SIDataEarlyReport {
     $h = @(@($raw) | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] }) | Select-Object -First 1
     if (-not $h) { return $null }
     $v = { param($k) $x = $h[$k]; if ($null -eq $x -or $x -is [System.DBNull]) { $null } else { [long]$x } }
-    [pscustomobject]@{ Lo = (& $v 'Lo'); Hi = (& $v 'Hi'); Rows = [long](& $v 'N'); IdCheck = [long](& $v 'IdCheck'); Typed = [long](& $v 'Typed'); InRange = $(if ($null -eq (& $v 'InRange')) { 0L } else { [long](& $v 'InRange') }) }
+    [pscustomobject]@{ Lo = (& $v 'Lo'); Hi = (& $v 'Hi'); Rows = [long](& $v 'N'); IdCheck = [long](& $v 'IdCheck'); Typed = [long](& $v 'Typed') }
 }
 
 function Get-SIDataEarlyMarkWriteSql {
@@ -109,8 +135,9 @@ function Invoke-SIDataReportEarlyLoad {
     <#
         Risk Analysis, a Detailed report just Complete: the data sync's field fill (Get-SIDataFindingContextSql, unchanged)
         over that report's rows, in measured FindingId ranges, then its mark. Only when SI_Data_LoadPerReport is not off, the
-        database has the prepared columns, the report's rows carry the view values of -Print (the run's #1318 statement) and
-        its range is its own (rows of another report in between: not filled early -- the data sync fills it as before). NEVER
+        database has the prepared columns and the report's rows carry the view values of -Print (the run's #1318 statement).
+        #1488 the report's OWN rows (CollectionId + RaReport), wherever they lie: rows of other reports in between are left
+        as they are (Get-SIDataContextReportFill). NEVER
         THROWS and never changes what a step decides: a failure is one INFO line and the report is filled by the data sync.
         Returns @{ Filled; Rows; Why }.
     #>
@@ -119,25 +146,34 @@ function Invoke-SIDataReportEarlyLoad {
           # asked before every range: $true = stop now (the run ends) -- the report is then left to the data sync, no mark
           [scriptblock]$ShouldStop)
     $out = [pscustomobject]@{ Filled = $false; Rows = 0L; Why = '' }
+    # #1488 a declined early fill is never silent: ONE line naming why (the data sync then fills that report as before)
+    $name = $(if ($ReportName) { $ReportName } else { [string]$Report })
+    $no = {
+        param([string]$why)
+        $out.Why = $why
+        if ($Log) { & $Log 'INFO' ("the views' prepared context of report '{0}' is not filled as the report is complete -- {1}; the data sync fills it" -f $name, $why) }
+        $out
+    }
     try {
         if (-not $Mode) { $Mode = Get-SIDataLoadPerReportMode }
-        if ($Mode -eq 'off') { $out.Why = 'off'; return $out }
-        if (-not $Print) { $out.Why = 'the view values are not worked out as the findings are stored'; return $out }
-        if (-not (Get-Command -Name Get-SIDataFindingContextSql -ErrorAction SilentlyContinue)) { $out.Why = 'the field fill is not installed'; return $out }
+        if ($Mode -eq 'off') { $out.Why = 'off'; return $out }   # the setting: said once per run by the caller, never per report
+        if (-not $Print) { return (& $no 'the view values are not worked out as the findings are stored') }
+        if (-not (Get-Command -Name Get-SIDataFindingContextSql -ErrorAction SilentlyContinue)) { return (& $no 'the field fill is not installed') }
         if (-not $List) { $List = Get-SIViewStoredColumns }
-        if (-not $List) { $out.Why = 'no list of prepared columns'; return $out }
-        if (([int](& $Invoke (Get-SIDataFindingContextSchemaCheckSql -List $List) @{} 'scalar')) -ne 1) { $out.Why = 'the database does not have the prepared columns yet'; return $out }
+        if (-not $List) { return (& $no 'no list of prepared columns') }
+        if (([int](& $Invoke (Get-SIDataFindingContextSchemaCheckSql -List $List) @{} 'scalar')) -ne 1) { return (& $no 'the database does not have the prepared columns yet') }
         $setId = Get-SIViewFindingSetId -List $List
         Remove-SIDataReportEarlyLoad -Invoke $Invoke -CollectionId $CollectionId -Report $Report
         $r = Read-SIDataEarlyReport -Invoke $Invoke -CollectionId $CollectionId -Report $Report -Print $Print
-        if ($null -eq $r -or $r.Rows -le 0 -or $null -eq $r.Lo) { $out.Why = 'no row'; return $out }
-        if ($r.Typed -ne $r.Rows) { $out.Why = 'not every row carries the view values of this run''s statement'; return $out }
-        if ($r.InRange -ne $r.Rows) { $out.Why = 'its rows share their range with another report'; return $out }
-        $fill = Get-SIDataFindingContextSql -List $List
+        if ($null -eq $r -or $r.Rows -le 0 -or $null -eq $r.Lo) { return (& $no 'the report holds no row') }
+        if ($r.Typed -ne $r.Rows) { return (& $no ('{0:N0} of its {1:N0} row(s) do not carry the view values of this run''s statement' -f ($r.Rows - $r.Typed), $r.Rows)) }
+        # #1488 by REPORT: its own rows only, wherever they lie -- rows of other reports inside its range are left as they are
+        # (before, such a report was not filled early at all: ten of 35 reports at a large install)
+        $fill = Get-SIDataContextReportFill -Fill (Get-SIDataFindingContextSql -List $List) -Report $Report
         $after = [long]$r.Lo - 1; $hi = [long]$r.Hi; $size = [long]5000
         $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue); $lastMs = 0L
         while ($after -lt $hi) {
-            if ($ShouldStop -and (& $ShouldStop)) { $out.Why = 'the run ended first'; return $out }
+            if ($ShouldStop -and (& $ShouldStop)) { return (& $no 'the run ended first') }
             if ($paced) { $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs; if ($pace.Shrink) { $size = [Math]::Max(500L, [long][Math]::Floor($size / 2)) } }
             $upto = [Math]::Min($hi, $after + $size)
             $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -147,9 +183,9 @@ function Invoke-SIDataReportEarlyLoad {
         }
         # the mark only after the last range, and only when the report is still exactly what was filled
         $r2 = Read-SIDataEarlyReport -Invoke $Invoke -CollectionId $CollectionId -Report $Report -Print $Print
-        if ($null -eq $r2 -or $r2.Rows -ne $r.Rows -or $r2.Lo -ne $r.Lo -or $r2.Hi -ne $r.Hi -or $r2.IdCheck -ne $r.IdCheck) { $out.Why = 'its rows changed while they were filled'; return $out }
+        if ($null -eq $r2 -or $r2.Rows -ne $r.Rows -or $r2.Lo -ne $r.Lo -or $r2.Hi -ne $r.Hi -or $r2.IdCheck -ne $r.IdCheck) { return (& $no 'its rows changed while they were filled') }
         $ok = [string](& $Invoke (Get-SIDataEarlyMarkWriteSql) @{ Name = (Get-SIDataEarlyMarkName -CollectionId $CollectionId -Report $Report -SetId $setId); Value = (Format-SIDataEarlyMark -Lo $r.Lo -Hi $r.Hi -Rows $r.Rows -IdCheck $r.IdCheck -Print $Print) } 'scalar')
-        if ($ok -ne '1') { $out.Why = 'the database has no mark table'; return $out }
+        if ($ok -ne '1') { return (& $no 'the database has no mark table') }
         $out.Filled = $true; $out.Rows = $r.Rows
         if ($Log) { & $Log 'INFO' ("the views' prepared context of report '{0}' ({1:N0} finding(s)) is filled as the report is complete -- the data sync takes it from here" -f $(if ($ReportName) { $ReportName } else { $Report }), $r.Rows) }
         $out
@@ -183,7 +219,7 @@ function Get-SIDataReportEarlyIntervals {
             $now = Read-SIDataEarlyReport -Invoke $Invoke -CollectionId $CollectionId -Report $rep -Print $Print
             if ($null -eq $now -or $now.Rows -ne $mk.Rows -or $now.Lo -ne $mk.Lo -or $now.Hi -ne $mk.Hi -or $now.IdCheck -ne $mk.IdCheck) { $rej.Add(('report {0}: its rows changed after it was filled' -f $rep)); continue }
             if ($now.Typed -ne $now.Rows) { $rej.Add(('report {0}: rows were worked out again after it was filled' -f $rep)); continue }
-            if ($now.InRange -ne $now.Rows) { $rej.Add(('report {0}: its range holds other rows' -f $rep)); continue }
+            # #1488 rows of other reports inside its range no longer matter: the data sync leaves out this report's OWN rows
             $iv.Add([pscustomobject]@{ Report = $rep; Lo = $mk.Lo; Hi = $mk.Hi; Rows = $mk.Rows })
         }
     } catch { $rej.Add(('the marks could not be read: {0}' -f $_.Exception.Message)); $iv.Clear() }

@@ -80,6 +80,12 @@ $script:SINightly = @{
     Marker1900       = 'NightlySchedule1900'
     Tag1900          = 'si-nightly-1900'
     MarkerFile1900   = 'nightly-schedule-1900.json'
+    # #1457 (2026-11-28): a SECOND daily update check, after the nightly pipeline normally ends (the owner's "complete by 8am
+    # next day") -- an approval made after the 18:30 check no longer waits ~23 h. Same minute as 18:30 in every zone, so
+    # both are ONE cron; a running pipeline run defers it (the run gate), it never stops a run.
+    LateAt           = '08:30'                 # the second check, local time of the region
+    TagLate          = 'si-nightly-late'       # the job's tag: the second check was given (new install or step 9t)
+    DailyCron        = '30 6,7,16,17 * * *'    # 08:30 + 18:30 Danish time in UTC -- the fallback when a zone's ticks cannot be computed
 }
 
 # Azure public regions -> the IANA time zone of the region's location.
@@ -184,6 +190,19 @@ function Get-SINightlyUpdaterCron {
     '{0} {1} * * *' -f $t[0].Minute, ((@($t | ForEach-Object { $_.Hour } | Sort-Object -Unique)) -join ',')
 }
 
+function Get-SINightlyUpdaterDailyCron {
+    <#
+        PURE. #1457: the updater's cron for -Zone with BOTH daily checks -- the 18:30 ticks and the 08:30 (LateAt) ticks in UTC
+        (Europe/Amsterdam '30 6,7,16,17 * * *', Asia/Tokyo '30 9,23 * * *', Asia/Kolkata '0 3,13 * * *'). '' = zone not known,
+        or ticks whose minutes differ (not one cron -- the caller keeps the 18:30-only cron).
+    #>
+    param($Zone, [int]$Year = [datetime]::UtcNow.Year)
+    $t = @(@(Get-SINightlyUpdaterTicks -Zone $Zone -Year $Year -At $script:SINightly.At) + @(Get-SINightlyUpdaterTicks -Zone $Zone -Year $Year -At $script:SINightly.LateAt) | Where-Object { $_ })
+    if (-not $t.Count) { return '' }
+    if (@($t | ForEach-Object { $_.Minute } | Sort-Object -Unique).Count -gt 1) { return '' }
+    '{0} {1} * * *' -f $t[0].Minute, ((@($t | ForEach-Object { [int]$_.Hour } | Sort-Object -Unique)) -join ',')
+}
+
 function Test-SIUpdaterNightlyTick {
     <#
         PURE. Does THIS start of the updater go on? -Cron: the updater job's own cron ('' = not known). -Zone: the zone the
@@ -194,7 +213,9 @@ function Test-SIUpdaterNightlyTick {
         startTime -- for a timer's execution it is exactly the tick, measured at internal 2026-11-26: 22 of 22 at 0 s), only a
         start from ScheduledStartToleranceSec (30 s) before to ScheduledStartGraceSec (120 s) after a tick is the timer's; any
         other is a start by hand and goes on; the hour is then judged on that tick. Unknown: the clock (-NowUtc,
-        TickWindowMin) decides, as before. Returns @{ Go; Why; LocalTime; OnTick (this start is taken as the timer's); Tick
+        TickWindowMin) decides, as before. #1457: on the job's daily cron (Get-SINightlyUpdaterDailyCron: the 18:30 AND the
+        08:30 ticks) a start goes on when it is 18:30 or 08:30 in the zone; the other daylight-saving tick of each ends.
+        Returns @{ Go; Why; LocalTime; OnTick (this start is taken as the timer's); Tick
         ('HH:mm' UTC, or ''); OffsetSec (start minus tick in seconds, with -StartedUtc; else $null); ByStart }.
     #>
     param([Parameter(Mandatory)][datetime]$NowUtc, [AllowEmptyString()][string]$Cron = '', [AllowEmptyString()][string]$Mode = '', $Zone = $script:SINightly.Zone,
@@ -213,13 +234,18 @@ function Test-SIUpdaterNightlyTick {
     if (-not $tz) { return (& $go 'the time zone is not known on this machine -- the update runs' $null) }
     $zid = Get-SINightlyZoneId $(if ($Zone -is [TimeZoneInfo]) { $Zone } else { "$Zone" })
     $have = ("$Cron".Trim()) -replace '\s+', ' '
-    $at = $null
-    foreach ($a in @($script:SINightly.At, $script:SINightly.RegionAt)) {
-        $want = Get-SINightlyUpdaterCron -Zone $tz -Year $u.Year -At $a
-        if ($want -and $have -eq $want) { $at = $a; break }
+    $ats = @()
+    $daily = Get-SINightlyUpdaterDailyCron -Zone $tz -Year $u.Year
+    if ($daily -and $have -eq $daily) { $ats = @($script:SINightly.At, $script:SINightly.LateAt) }
+    else {
+        foreach ($a in @($script:SINightly.At, $script:SINightly.RegionAt)) {
+            $want = Get-SINightlyUpdaterCron -Zone $tz -Year $u.Year -At $a
+            if ($want -and $have -eq $want) { $ats = @($a); break }
+        }
     }
-    if (-not $at) { return (& $go 'the updater runs on its own timer' $null) }
-    $ticks = @(Get-SINightlyUpdaterTicks -Zone $tz -Year $u.Year -At $at)
+    if (-not $ats.Count) { return (& $go 'the updater runs on its own timer' $null) }
+    $ticks = @(foreach ($a in $ats) { Get-SINightlyUpdaterTicks -Zone $tz -Year $u.Year -At $a })
+    $hours = @($ats | ForEach-Object { [int]($_.Split(':')[0]) })
     $tick = $null; $off = $null
     if ($byStart) {
         $nowSec = $u.Hour * 3600 + $u.Minute * 60 + $u.Second
@@ -240,9 +266,18 @@ function Test-SIUpdaterNightlyTick {
     # the hour: by the start time itself (the clock), or by the tick the start belongs to (a start just before its tick)
     $judge = if ($byStart) { [datetime]::SpecifyKind($u.Date.AddHours($tick.Hour).AddMinutes($tick.Minute), 'Utc') } else { $u }
     $local = [TimeZoneInfo]::ConvertTimeFromUtc($judge, $tz)
-    if ($local.Hour -eq [int]($at.Split(':')[0])) { return (& $go ('{0:HH:mm} in {1}' -f $local, $zid) $local $tick $off $true) }
+    if ($hours -contains $local.Hour) { return (& $go ('{0:HH:mm} in {1}' -f $local, $zid) $local $tick $off $true) }
     [pscustomobject]@{ Go = $false; LocalTime = $local; OnTick = $true; Tick = ('{0:00}:{1:00}' -f $tick.Hour, $tick.Minute); OffsetSec = $off; ByStart = $byStart
-        Why = ('It is {0:HH:mm} in {1}: SecurityInsight updates at {2} in the time zone of its Azure region, so this start ends here (not a failure; the update runs at the other start time tonight).' -f $local, $zid, $at) }
+        Why = $(if ($ats.Count -gt 1) {
+                    # the check this tick belongs to (the nearest of the times) and whether its own start was an hour before (summer
+                    # time: the earlier UTC tick) or comes an hour later (winter time)
+                    $lm = $local.Hour * 60 + $local.Minute
+                    $near = @($ats | Sort-Object { $d = [math]::Abs($lm - ([int]$_.Split(':')[0] * 60 + [int]$_.Split(':')[1])); [math]::Min($d, 1440 - $d) })[0]
+                    $nm = [int]$near.Split(':')[0] * 60 + [int]$near.Split(':')[1]
+                    $d = $lm - $nm; if ($d -gt 720) { $d -= 1440 } elseif ($d -lt -720) { $d += 1440 }
+                    $other = if ($d -gt 0) { 'this check ran at {0}, at the earlier start time' -f $near } else { 'this check runs at {0}, at the later start time' -f $near }
+                    'It is {0:HH:mm} in {1}: SecurityInsight updates at {2} in the time zone of its Azure region, so this start ends here (not a failure; {3}).' -f $local, $zid, ($ats -join ' and '), $other }
+                else { 'It is {0:HH:mm} in {1}: SecurityInsight updates at {2} in the time zone of its Azure region, so this start ends here (not a failure; the update runs at the other start time tonight).' -f $local, $zid, $ats[0] }) }
 }
 
 function Test-SINightlyOldPipelineStart {
@@ -395,10 +430,75 @@ function Get-SINightly1900UpdaterPlan {
     & $res 'keep' $cron ([ordered]@{ tags = $tags }) ('{0} runs on a timer of your own ({1}) -- kept' -f $name, $(if ($cron) { "'$cron' UTC" } else { 'none' }))
 }
 
+function Get-SINightlyLateUpdaterPlan {
+    <#
+        PURE. #1457 (step 9t of the update, after the 19:00 move 9l), once: the SECOND daily check (08:30 local) on the
+        updater job's timer. -Job: ARM GET shape; -Region: the install's Azure region (else the job's own location). Same
+        shape as Get-SINightly1900UpdaterPlan: @{ Action = done | change | keep; Cron; Zone; Region; Body (tags + the trigger
+        only); Why; RegionLine }.
+          done   -- the job carries the tag si-nightly-late
+          change -- the 19:00 move's value: the zone's 18:30 ticks with the tag '18:30 <zone>' (or, where the 19:00 move has
+                    not run yet, a value IT would move) -> the zone's 18:30 + 08:30 ticks (Get-SINightlyUpdaterDailyCron) + the
+                    tag si-nightly-late; a job with no timer now: its remembered shipped timer (si-disabled-cron) the same
+          keep   -- a timer the customer chose (or a zone whose ticks are not one cron): kept, and NOTHING is written (Body
+                    $null) -- the tag never goes on without the timer
+    #>
+    param([Parameter(Mandatory)]$Job, [AllowEmptyString()][AllowNull()][string]$Region = '', [int]$Year = [datetime]::UtcNow.Year)
+    $tags = ConvertTo-SINightlyTagMap $Job
+    $name = [string]$Job.name
+    $S = $script:SINightly
+    if ($tags.Contains($S.TagLate)) { return [pscustomobject]@{ Action = 'done'; Cron = (Get-SINightlyJobCron $Job); Zone = (Get-SINightlyJobZone $Job); Region = [string]$tags[$S.RegionTag]; Body = $null; Why = ('{0}: the second daily update check was set before -- nothing to change' -f $name); RegionLine = '' } }
+    $cfg = $null; try { $cfg = $Job.properties.configuration } catch { }
+    $cron = Get-SINightlyJobCron $Job
+    $line = ''
+    if ($tags.Contains($S.Tag1900)) {
+        # the 19:00 move ran: its value is the zone's 18:30 ticks with the tag '18:30 <zone>'
+        $zone = Get-SINightlyJobZone $Job
+        $reg = if ($tags.Contains($S.RegionTag)) { [string]$tags[$S.RegionTag] } else { 'unknown' }
+        $tag = if ($tags.Contains($S.JobTag)) { ([string]$tags[$S.JobTag]).Trim() } else { '' }
+        $from = Get-SINightlyUpdaterCron -Zone $zone -Year $Year
+        if (-not $from -and $zone -eq $S.Zone) { $from = $S.AtCron }
+        $isShipped = { param([string]$c) $from -and $tag -eq ($S.At + ' ' + $zone) -and ((("$c".Trim()) -replace '\s+', ' ') -eq $from) }
+        $shippedNow = $cfg -and [string]$cfg.triggerType -eq 'Schedule' -and (& $isShipped $cron)
+        $shippedOff = $cfg -and [string]$cfg.triggerType -ne 'Schedule' -and $tags.Contains('si-disabled-cron') -and (& $isShipped ([string]$tags['si-disabled-cron']))
+    } else {
+        # the 19:00 move has not run (a plan, or it failed this time): what IT would move is shipped here too
+        $p9 = Get-SINightly1900UpdaterPlan -Job $Job -Region $Region
+        $zone = $p9.Zone; $reg = $(if ($p9.Region) { $p9.Region } else { 'unknown' }); $line = $p9.RegionLine
+        $shippedNow = $p9.Action -eq 'change' -and [bool]$p9.Cron
+        $shippedOff = $p9.Action -eq 'change' -and -not $p9.Cron
+        if ($p9.Body -and $p9.Body.tags) { foreach ($k in @($p9.Body.tags.Keys)) { if ([string]$k -ne 'si-disabled-cron') { $tags[[string]$k] = [string]$p9.Body.tags[$k] } } }
+    }
+    $toCron = Get-SINightlyUpdaterDailyCron -Zone $zone -Year $Year
+    if (-not $toCron) { if ($zone -eq $S.Zone) { $toCron = $S.DailyCron } else { $shippedNow = $false; $shippedOff = $false } }
+    $tags[$S.TagLate] = $zone
+    $where = if ($reg -and $reg -ne 'unknown') { '{0}, the time zone of its Azure region ({1})' -f $zone, $reg } else { $zone }
+    $res = { param($a, $c, $b, $w) [pscustomobject]@{ Action = $a; Cron = $c; Zone = $zone; Region = $reg; Body = $b; Why = $w; RegionLine = $line } }
+    if ($shippedNow) {
+        $src = $cfg.scheduleTriggerConfig
+        $par = 1; $rcc = 1
+        if ($src.PSObject.Properties['parallelism'] -and $src.parallelism) { $par = $src.parallelism }
+        if ($src.PSObject.Properties['replicaCompletionCount'] -and $src.replicaCompletionCount) { $rcc = $src.replicaCompletionCount }
+        $c = [ordered]@{ triggerType = 'Schedule' }
+        if ($cfg.PSObject.Properties['replicaTimeout'] -and $cfg.replicaTimeout) { $c.replicaTimeout = $cfg.replicaTimeout }
+        $c.scheduleTriggerConfig = [ordered]@{ cronExpression = $toCron; parallelism = $par; replicaCompletionCount = $rcc }
+        return (& $res 'change' $toCron ([ordered]@{ tags = $tags; properties = [ordered]@{ configuration = $c } }) ('{0}: the update is checked twice a day, at {1} and {2} in {3} (timer ''{4}'' UTC) -- an approval no longer waits for the next evening' -f $name, $S.At, $S.LateAt, $where, $toCron))
+    }
+    if ($shippedOff) {
+        $tags['si-disabled-cron'] = $toCron
+        return (& $res 'change' '' ([ordered]@{ tags = $tags }) ('{0} has no timer now; when it gets it back, the update is checked at {1} and {2} in {3}' -f $name, $S.At, $S.LateAt, $where))
+    }
+    # keep (pair1-B 1): the tag is NEVER written without the timer -- nothing is written at all (no PATCH: not this step's
+    # tag, not the 19:00 move's tags merged above), so a step that has not moved the timer yet is never marked done; the
+    # step looks again at the next update (one GET, no line)
+    & $res 'keep' $cron $null ('{0} runs on a timer of your own ({1}) -- kept' -f $name, $(if ($cron) { "'$cron' UTC" } else { 'none' }))
+}
+
 function Get-SINightlyNewInstallSchedule {
     <#
         PURE. What a NEW install writes for -Region (the Azure region it goes into; '' = not known): @{ Region; Zone; Known;
-        Line (one plain line when the region is not known, else ''); UpdaterCron (the zone's 18:30 ticks in UTC); UpdaterTags
+        Line (one plain line when the region is not known, else ''); UpdaterCron (the zone's 18:30 AND 08:30 ticks in UTC,
+        #1457 -- the tag si-nightly-late '<zone>' records it, so step 9t sees nothing to move); UpdaterTags
         (the job's tags si-nightly-schedule '18:30 <zone>' + si-nightly-region '<region>' | 'unknown' + si-nightly-1900
         '<zone>' -- the update's one-time steps then see nothing to move); UpdaterTagArgs (the same as k=v); PipelineStart
         '19:00'; PipelineZone; Marker (the JSON the Pro markers / the folder markers record) }.
@@ -407,12 +507,17 @@ function Get-SINightlyNewInstallSchedule {
     $S = $script:SINightly
     $rz = Get-SINightlyRegionZone $Region
     $zone = $rz.Zone
-    $cron = Get-SINightlyUpdaterCron -Zone $zone -Year $Year
-    if (-not $cron) { $zone = $S.Zone; $cron = $S.AtCron }
+    # #1457: both daily checks (18:30 + 08:30) from the start; a zone whose ticks are not one cron keeps 18:30 only
+    $cron = Get-SINightlyUpdaterDailyCron -Zone $zone -Year $Year
+    $late = [bool]$cron
+    if (-not $cron) { $cron = Get-SINightlyUpdaterCron -Zone $zone -Year $Year }
+    if (-not $cron) { $zone = $S.Zone; $cron = $S.DailyCron; $late = $true }
     $reg = if ($rz.Region) { $rz.Region } else { 'unknown' }
     $tags = [ordered]@{}; $tags[$S.JobTag] = $S.At + ' ' + $zone; $tags[$S.RegionTag] = $reg; $tags[$S.Tag1900] = $zone
+    if ($late) { $tags[$S.TagLate] = $zone }   # the tag only with the timer that carries both checks
     $marker = [ordered]@{ region = $reg; zone = $zone; updater = ($S.At + ' ' + $zone); pipeline = ($S.Start + ' ' + $zone); by = 'install' } | ConvertTo-Json -Compress
     [pscustomobject]@{ Region = $rz.Region; Zone = $zone; Known = [bool]$rz.Known; Line = $rz.Line; UpdaterCron = $cron; UpdaterTags = $tags
+                       UpdaterAt = $(if ($late) { '{0} and {1}' -f $S.At, $S.LateAt } else { $S.At })
                        UpdaterTagArgs = @($tags.Keys | ForEach-Object { '{0}={1}' -f $_, $tags[$_] }); PipelineStart = $S.Start; PipelineZone = $zone; Marker = $marker }
 }
 
@@ -476,13 +581,14 @@ function Invoke-SINightlyUpdaterSchedule {
     <#
         The updater job's timer, once (Get-SINightlyUpdaterCronPlan): GET, PATCH (read-modify-write), GET again and check.
         -Rest: the update's REST seam. -Region: the install's Azure region ('' = the job's own location). -Step: 'region' (the
-        region step 9c, Get-SINightlyUpdaterCronPlan) or '1900' (the 19:00 move 9l, Get-SINightly1900UpdaterPlan). Never throws.
+        region step 9c, Get-SINightlyUpdaterCronPlan), '1900' (the 19:00 move 9l, Get-SINightly1900UpdaterPlan) or 'late'
+        (#1457, the second daily check 9t, Get-SINightlyLateUpdaterPlan). Never throws.
         Returns @{ Action; Zone; Region; Lines }.
     #>
     param([Parameter(Mandatory)]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
           [Parameter(Mandatory)][string]$JobName, [AllowEmptyString()][string]$Region = '', [switch]$WhatIf, [string]$ApiVersion = '2025-07-01',
-          [ValidateSet('region', '1900')][string]$Step = 'region')
-    $doneTag = if ($Step -eq '1900') { $script:SINightly.Tag1900 } else { $script:SINightly.RegionTag }
+          [ValidateSet('region', '1900', 'late')][string]$Step = 'region')
+    $doneTag = switch ($Step) { '1900' { $script:SINightly.Tag1900 } 'late' { $script:SINightly.TagLate } default { $script:SINightly.RegionTag } }
     $lines = New-Object System.Collections.Generic.List[string]
     $uri = 'https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}?api-version={3}' -f $SubscriptionId, $ResourceGroup, $JobName, $ApiVersion
     $arm = 'https://management.azure.com'
@@ -491,8 +597,10 @@ function Invoke-SINightlyUpdaterSchedule {
         $g = & $Rest 'GET' $uri $null $arm @{}
         if (-not $g -or [int]$g.Status -ne 200) { $lines.Add(('nightly update time: {0} could not be read (HTTP {1}) -- the next update tries again' -f $JobName, $(if ($g) { $g.Status } else { 0 }))); return (& $out 'failed' $null) }
         $job = [string]$g.Body | ConvertFrom-Json
-        $p = if ($Step -eq '1900') { Get-SINightly1900UpdaterPlan -Job $job -Region $Region } else { Get-SINightlyUpdaterCronPlan -Job $job -Region $Region }
+        $p = switch ($Step) { '1900' { Get-SINightly1900UpdaterPlan -Job $job -Region $Region } 'late' { Get-SINightlyLateUpdaterPlan -Job $job -Region $Region } default { Get-SINightlyUpdaterCronPlan -Job $job -Region $Region } }
         if ($p.Action -eq 'done') { return (& $out 'done' $p) }
+        # #1457 step 9t: a kept timer writes nothing (no tag without the timer) -- no PATCH, no line; looked at again next update
+        if ($p.Action -eq 'keep' -and $null -eq $p.Body) { return (& $out 'keep' $p) }
         if ($p.RegionLine) { $lines.Add($p.RegionLine) }
         if ($WhatIf) { $lines.Add(('nightly update time: {0} (re-run with -Apply)' -f $p.Why)); return (& $out ('plan-' + $p.Action) $p) }
         $r = & $Rest 'PATCH' $uri ($p.Body | ConvertTo-Json -Depth 10 -Compress) $arm @{ 'Content-Type' = 'application/json' }

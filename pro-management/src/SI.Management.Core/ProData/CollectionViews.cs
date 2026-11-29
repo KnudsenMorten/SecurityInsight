@@ -9,9 +9,41 @@ public sealed record ViewCollection(string CollectionId, DateTime CollectionTime
     /// not yet: the parts' columns are empty and the explained score reads them from each finding's row).
     public DateTime? RiskPartsAt { get; init; }
 
+    /// #1486 kept ONLY in its history (its stored findings are gone) and not readable from it now -- the one data model is
+    /// off, or the collection is not served (<see cref="FindingSource.HistoryOnlyUnreadableSql"/>). A picker marks it; a read
+    /// of it stops with si-set-0401 rather than show 0 findings.
+    public bool KeptInHistoryOnly { get; init; }
+
+    /// Why it cannot be read from its history now: "off" (the one data model is switched off) or "not-served" (on, but its
+    /// history is not ready yet -- its page columns are being filled, the history's indexes built, or a difference unserved it).
+    public string? HistoryOnlyWhy { get; init; }
+
+    /// The picker's words for <see cref="KeptInHistoryOnly"/> ("" when it is readable), with the reason (reviews A S1 / B nit).
+    public string HistoryOnlyNote => !KeptInHistoryOnly ? ""
+        : HistoryOnlyWhy == "off" ? " · kept in history, switch it on to read"
+        : " · kept in history, readable once its history is ready";
+
     /// Part of every cache key: a collection whose aggregates are recomputed -- or whose risk score's parts arrive -- gets new keys.
     public string Version => CollectionId + "@" + (DerivedAt?.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "0")
         + (RiskPartsAt is { } rp ? "+" + rp.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) : "");
+}
+
+/// #1486 (review B on 70e0dd10f, M-1486-3) what a list over the collections does NOT show: the collections in its range kept ONLY
+/// in their history that cannot be read from it now (<see cref="ViewCollection.KeptInHistoryOnly"/>) -- never silently fewer.
+public static class HistoryOnlyNotes
+{
+    /// The CI page's "findings per collection" (newest <paramref name="top"/>): the history-only collections at or after the oldest
+    /// one it shows (all of them when it shows fewer than <paramref name="top"/>). "" when there is none.
+    public static string AssetHistory(IReadOnlyList<ViewCollection> collections, IReadOnlyList<AssetHistoryRow> shown, int top = 30)
+    {
+        var from = shown.Count >= top && shown.Count > 0 ? shown.Min(h => h.CollectionTime) : DateTime.MinValue;
+        var hidden = collections.Where(c => c.KeptInHistoryOnly && c.CollectionTime >= from).ToList();
+        if (hidden.Count == 0) return "";
+        var why = hidden.Any(c => c.HistoryOnlyWhy == "off") ? "switch the One data model on to read them" : "they are readable once their history is ready";
+        return hidden.Count == 1
+            ? $"1 older collection is kept in history and not shown here -- {why}."
+            : $"{hidden.Count} older collections are kept in history and not shown here -- {why}.";
+    }
 }
 
 /// One pre-computed aggregate row (sidata.FindingFacet).
@@ -288,8 +320,16 @@ public sealed class CollectionViews : ICollectionViews
     public async Task<QueryResult<IReadOnlyList<ViewCollection>>> CollectionsAsync(CancellationToken ct)
     {
         var (rows, text) = await Run(CollectionViewSql.CollectionsTop(120, await HasReadyMarkAsync(ct).ConfigureAwait(false)), ct).ConfigureAwait(false);
+        // #1486 the collections kept only in their history that cannot be read from it now: marked, never offered as if readable
+        var hist = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            using var keep = FindingSource.KeepStored();
+            foreach (var h in (await Run(new SqlQuery(FindingSource.HistoryOnlyUnreadableSql, new Dictionary<string, object?>()), ct).ConfigureAwait(false)).Rows) hist[S(h, "CollectionId")] = S(h, "Why");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { }
         return R<IReadOnlyList<ViewCollection>>(rows.Select(r => new ViewCollection(S(r, "CollectionId"), T(r, "CollectionTime") ?? default, S(r, "Kind"),
-            ProDataQueries.LN(r, "RowTotal"), T(r, "DerivedAt"), T(r, "NextTime")) { RiskPartsAt = T(r, "RiskPartsAt") }).ToList(), text);
+            ProDataQueries.LN(r, "RowTotal"), T(r, "DerivedAt"), T(r, "NextTime")) { RiskPartsAt = T(r, "RiskPartsAt"), KeptInHistoryOnly = hist.ContainsKey(S(r, "CollectionId")), HistoryOnlyWhy = hist.TryGetValue(S(r, "CollectionId"), out var why) ? why : null }).ToList(), text);
     }
 
     public Task<QueryResult<GridPage>> GridAsync(GridQuery query, CancellationToken ct) => Grid(query, export: false, ct);

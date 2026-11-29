@@ -141,26 +141,77 @@ FROM y
 CROSS JOIN (VALUES ('cve'), ('all')) AS m (Mode)
 CROSS APPLY (VALUES ('all'), (y.Own)) AS c (Cyc)
 WHERE m.Mode = 'all' OR y.Cve IS NOT NULL;
+-- SI:TIME patches: rows
+-- #1500 / #1473 THE ONE SPELLING of the names the patch figures group by (component, software, update id, update name): the
+-- case-insensitive collation makes 'OS' and 'os' (and 'x' and 'x ') one group, and the group's name was whichever spelling
+-- the plan met first. Each name is now the binary-first spelling of its class among the rows (Latin1_General_100_BIN2, then
+-- the shorter), set once on #pm -- the classes, the counts and every order between classes are unchanged.
+CREATE TABLE #pmSp (Col TINYINT NOT NULL, K NVARCHAR(200) COLLATE DATABASE_DEFAULT NOT NULL, PRIMARY KEY (Col, K));
+INSERT #pmSp (Col, K)
+SELECT r.Col, r.V FROM (
+    SELECT v.Col, v.V, ROW_NUMBER() OVER (PARTITION BY v.Col, v.V ORDER BY v.V COLLATE Latin1_General_100_BIN2, DATALENGTH(v.V)) AS Rn
+    FROM (SELECT b.Col, CONVERT(nvarchar(200), b.B) COLLATE DATABASE_DEFAULT AS V
+          FROM (SELECT DISTINCT 1 AS Col, CONVERT(varbinary(400), p.Comp) AS B FROM #pm AS p
+                UNION SELECT DISTINCT 2, CONVERT(varbinary(400), p.Soft) FROM #pm AS p WHERE p.Soft IS NOT NULL
+                UNION SELECT DISTINCT 3, CONVERT(varbinary(400), p.FixKey) FROM #pm AS p
+                UNION SELECT DISTINCT 4, CONVERT(varbinary(400), p.FixName) FROM #pm AS p) AS b) AS v) AS r
+WHERE r.Rn = 1;
+UPDATE p SET Comp = s1.K, Soft = ISNULL(s2.K, p.Soft), FixKey = s3.K, FixName = s4.K
+FROM #pm AS p
+JOIN #pmSp AS s1 ON s1.Col = 1 AND s1.K = p.Comp
+LEFT JOIN #pmSp AS s2 ON s2.Col = 2 AND s2.K = p.Soft
+JOIN #pmSp AS s3 ON s3.Col = 3 AND s3.K = p.FixKey
+JOIN #pmSp AS s4 ON s4.Col = 4 AND s4.K = p.FixName
+WHERE CONVERT(varbinary(400), p.Comp) <> CONVERT(varbinary(400), s1.K) OR CONVERT(varbinary(400), p.FixKey) <> CONVERT(varbinary(400), s3.K)
+   OR CONVERT(varbinary(400), p.FixName) <> CONVERT(varbinary(400), s4.K) OR (s2.K IS NOT NULL AND CONVERT(varbinary(400), p.Soft) <> CONVERT(varbinary(400), s2.K));
+-- SI:TIME patches: one spelling
 CREATE TABLE #pt (Mode VARCHAR(3) NOT NULL, Cyc VARCHAR(8) NOT NULL, N INT NOT NULL, PRIMARY KEY (Mode, Cyc));
 INSERT #pt SELECT v.Mode, w.Cyc, ISNULL((SELECT COUNT(*) FROM #pm AS p WHERE p.Mode = v.Mode AND p.Cyc = w.Cyc), 0)
 FROM (VALUES ('cve'), ('all')) AS v (Mode) CROSS JOIN (VALUES ('all'), ('cycle'), ('catchup'), ('nofix'), ('unknown')) AS w (Cyc);
+-- SI:TIME patches: totals
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note, Items, VeryHigh, Servers, Clients)
 SELECT N'patches', N'cycle_' + p.Mode, p.Cyc, N'', COUNT(*), COUNT(DISTINCT p.CiId), t.N, 1, NULL, COUNT(DISTINCT p.Rec), SUM(CASE WHEN p.Cls = 'vh' THEN 1 ELSE 0 END),
        COUNT(DISTINCT CASE WHEN p.Dc = N'Server' THEN p.CiId END), COUNT(DISTINCT CASE WHEN p.Dc = N'Client' THEN p.CiId END)
 FROM #pm AS p JOIN #pt AS t ON t.Mode = p.Mode AND t.Cyc = 'all' WHERE p.Cyc <> 'all' GROUP BY p.Mode, p.Cyc, t.N;
+-- SI:TIME patches: cycle
+-- #1500 THE DISTINCT COUNTS FROM ONE ROW A DEVICE. ASSUMED HERE (and in #pcd / #pfd below): each #pm row's Fam and Dc are its
+-- CI's -- taken from the CI's ONE #d row (#d's PRIMARY KEY is CiId), never from the finding -- so within a mode and cycle a CI
+-- is in exactly one (Fam, Dc) cell. A change that takes Fam or Dc from anything else must count the devices with
+-- COUNT(DISTINCT) again. Given that: a device's OS family and type come from its one #d row, so the devices of any
+-- union of cells are the sum of the cells' devices -- the per-device rows (#pmd: its findings and Very High findings per mode,
+-- cycle, family, type) give the findings, devices, servers, clients and Very High of every grouping set; the distinct
+-- recommendations come from the distinct (mode, cycle, family, type, recommendation) rows (#pmr). The same numbers as one
+-- COUNT(DISTINCT) per column over every row, without a pass over #pm per distinct column.
+CREATE TABLE #pmd (Mode VARCHAR(3) NOT NULL, Cyc VARCHAR(8) NOT NULL, Fam NVARCHAR(16) NOT NULL, Dc NVARCHAR(8) NOT NULL, CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, N INT NOT NULL, Vh INT NOT NULL);
+INSERT #pmd SELECT p.Mode, p.Cyc, p.Fam, p.Dc, p.CiId, COUNT(*), SUM(CASE WHEN p.Cls = 'vh' THEN 1 ELSE 0 END) FROM #pm AS p GROUP BY p.Mode, p.Cyc, p.Fam, p.Dc, p.CiId;
+CREATE TABLE #pmr (Mode VARCHAR(3) NOT NULL, Cyc VARCHAR(8) NOT NULL, Fam NVARCHAR(16) NOT NULL, Dc NVARCHAR(8) NOT NULL, Rec NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL);
+INSERT #pmr SELECT DISTINCT p.Mode, p.Cyc, p.Fam, p.Dc, p.Rec FROM #pm AS p WHERE p.Rec IS NOT NULL;
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note, Items, VeryHigh, Servers, Clients)
-SELECT N'patches', N'matrix_' + g.Mode + N'_' + g.Cyc, g.Fam, g.Dc, g.N, g.Devices, t.N, 1, NULL, g.Items, g.Vh, g.Servers, g.Clients
-FROM (SELECT p.Mode, p.Cyc, CASE WHEN GROUPING(p.Fam) = 1 THEN N'(all)' ELSE p.Fam END AS Fam, CASE WHEN GROUPING(p.Dc) = 1 THEN N'(all)' ELSE p.Dc END AS Dc,
-             COUNT(*) AS N, COUNT(DISTINCT p.CiId) AS Devices, COUNT(DISTINCT p.Rec) AS Items, SUM(CASE WHEN p.Cls = 'vh' THEN 1 ELSE 0 END) AS Vh,
-             COUNT(DISTINCT CASE WHEN p.Dc = N'Server' THEN p.CiId END) AS Servers, COUNT(DISTINCT CASE WHEN p.Dc = N'Client' THEN p.CiId END) AS Clients
-      FROM #pm AS p GROUP BY GROUPING SETS ((p.Mode, p.Cyc, p.Fam, p.Dc), (p.Mode, p.Cyc, p.Fam), (p.Mode, p.Cyc, p.Dc), (p.Mode, p.Cyc))) AS g
-JOIN #pt AS t ON t.Mode = g.Mode AND t.Cyc = g.Cyc;
+SELECT N'patches', N'matrix_' + g.Mode + N'_' + g.Cyc, g.Fam, g.Dc, g.N, g.Devices, t.N, 1, NULL, ISNULL(i.Items, 0), g.Vh, g.Servers, g.Clients
+FROM (SELECT d.Mode, d.Cyc, GROUPING(d.Fam) AS GF, GROUPING(d.Dc) AS GD, CASE WHEN GROUPING(d.Fam) = 1 THEN N'(all)' ELSE d.Fam END AS Fam, CASE WHEN GROUPING(d.Dc) = 1 THEN N'(all)' ELSE d.Dc END AS Dc,
+             SUM(d.N) AS N, COUNT(*) AS Devices, SUM(d.Vh) AS Vh,
+             SUM(CASE WHEN d.Dc = N'Server' THEN 1 ELSE 0 END) AS Servers, SUM(CASE WHEN d.Dc = N'Client' THEN 1 ELSE 0 END) AS Clients
+      FROM #pmd AS d GROUP BY GROUPING SETS ((d.Mode, d.Cyc, d.Fam, d.Dc), (d.Mode, d.Cyc, d.Fam), (d.Mode, d.Cyc, d.Dc), (d.Mode, d.Cyc))) AS g
+JOIN #pt AS t ON t.Mode = g.Mode AND t.Cyc = g.Cyc
+LEFT JOIN (SELECT r.Mode, r.Cyc, GROUPING(r.Fam) AS GF, GROUPING(r.Dc) AS GD, CASE WHEN GROUPING(r.Fam) = 1 THEN N'(all)' ELSE r.Fam END AS Fam, CASE WHEN GROUPING(r.Dc) = 1 THEN N'(all)' ELSE r.Dc END AS Dc,
+                  COUNT(DISTINCT r.Rec) AS Items
+           FROM #pmr AS r GROUP BY GROUPING SETS ((r.Mode, r.Cyc, r.Fam, r.Dc), (r.Mode, r.Cyc, r.Fam), (r.Mode, r.Cyc, r.Dc), (r.Mode, r.Cyc))) AS i
+       ON i.Mode = g.Mode AND i.Cyc = g.Cyc AND i.GF = g.GF AND i.GD = g.GD AND i.Fam = g.Fam AND i.Dc = g.Dc;
+-- SI:TIME patches: matrix
+-- #1500 the same shape per component: one row a device per (mode, cycle, component, type), the distinct recommendations apart
+CREATE TABLE #pcd (Mode VARCHAR(3) NOT NULL, Cyc VARCHAR(8) NOT NULL, Comp NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, Dc NVARCHAR(8) NOT NULL, CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, N INT NOT NULL, Vh INT NOT NULL);
+INSERT #pcd SELECT p.Mode, p.Cyc, p.Comp, p.Dc, p.CiId, COUNT(*), SUM(CASE WHEN p.Cls = 'vh' THEN 1 ELSE 0 END) FROM #pm AS p GROUP BY p.Mode, p.Cyc, p.Comp, p.Dc, p.CiId;
+CREATE TABLE #pcr (Mode VARCHAR(3) NOT NULL, Cyc VARCHAR(8) NOT NULL, Comp NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, Dc NVARCHAR(8) NOT NULL, Rec NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL);
+INSERT #pcr SELECT DISTINCT p.Mode, p.Cyc, p.Comp, p.Dc, p.Rec FROM #pm AS p WHERE p.Rec IS NOT NULL;
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note, Items, VeryHigh, Servers, Clients)
-SELECT N'patches', N'component_' + g.Mode + N'_' + g.Cyc, g.Comp, g.Dc, g.N, g.Devices, t.N, 1, NULL, g.Items, g.Vh, NULL, NULL
-FROM (SELECT p.Mode, p.Cyc, p.Comp, CASE WHEN GROUPING(p.Dc) = 1 THEN N'(all)' ELSE p.Dc END AS Dc, COUNT(*) AS N, COUNT(DISTINCT p.CiId) AS Devices,
-             COUNT(DISTINCT p.Rec) AS Items, SUM(CASE WHEN p.Cls = 'vh' THEN 1 ELSE 0 END) AS Vh
-      FROM #pm AS p GROUP BY GROUPING SETS ((p.Mode, p.Cyc, p.Comp, p.Dc), (p.Mode, p.Cyc, p.Comp))) AS g
-JOIN #pt AS t ON t.Mode = g.Mode AND t.Cyc = g.Cyc;
+SELECT N'patches', N'component_' + g.Mode + N'_' + g.Cyc, g.Comp, g.Dc, g.N, g.Devices, t.N, 1, NULL, ISNULL(i.Items, 0), g.Vh, NULL, NULL
+FROM (SELECT d.Mode, d.Cyc, d.Comp, GROUPING(d.Dc) AS GD, CASE WHEN GROUPING(d.Dc) = 1 THEN N'(all)' ELSE d.Dc END AS Dc, SUM(d.N) AS N, COUNT(*) AS Devices, SUM(d.Vh) AS Vh
+      FROM #pcd AS d GROUP BY GROUPING SETS ((d.Mode, d.Cyc, d.Comp, d.Dc), (d.Mode, d.Cyc, d.Comp))) AS g
+JOIN #pt AS t ON t.Mode = g.Mode AND t.Cyc = g.Cyc
+LEFT JOIN (SELECT r.Mode, r.Cyc, r.Comp, GROUPING(r.Dc) AS GD, CASE WHEN GROUPING(r.Dc) = 1 THEN N'(all)' ELSE r.Dc END AS Dc, COUNT(DISTINCT r.Rec) AS Items
+           FROM #pcr AS r GROUP BY GROUPING SETS ((r.Mode, r.Cyc, r.Comp, r.Dc), (r.Mode, r.Cyc, r.Comp))) AS i
+       ON i.Mode = g.Mode AND i.Cyc = g.Cyc AND i.Comp = g.Comp AND i.GD = g.GD AND i.Dc = g.Dc;
+-- SI:TIME patches: component
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note, Items, VeryHigh, Servers, Clients)
 SELECT N'patches', N'software_' + s.Mode + N'_' + s.Cyc, s.Soft, N'', s.N, s.Devices, t.N, 1, NULL, s.Items, s.Vh, s.Servers, s.Clients
 FROM (SELECT p.Mode, p.Cyc, p.Soft, COUNT(*) AS N, COUNT(DISTINCT p.CiId) AS Devices, COUNT(DISTINCT p.Rec) AS Items, SUM(CASE WHEN p.Cls = 'vh' THEN 1 ELSE 0 END) AS Vh,
@@ -168,18 +219,36 @@ FROM (SELECT p.Mode, p.Cyc, p.Soft, COUNT(*) AS N, COUNT(DISTINCT p.CiId) AS Dev
              ROW_NUMBER() OVER (PARTITION BY p.Mode, p.Cyc ORDER BY COUNT(*) DESC, p.Soft) AS Rn
       FROM #pm AS p WHERE p.Soft IS NOT NULL GROUP BY p.Mode, p.Cyc, p.Soft) AS s
 JOIN #pt AS t ON t.Mode = s.Mode AND t.Cyc = s.Cyc WHERE s.Rn <= 50;
+-- SI:TIME patches: software
+-- #1500 the same shape per update: one row a device per (mode, cycle, update, its name) -- its findings, Very High and the
+-- furthest behind -- the distinct recommendations apart; the 50 that close the most, ranked as before (findings, update, name).
+-- Grouped by the update's and its name's one spelling (#pmSp above) under a binary collation: after #pmSp every name of a class
+-- carries the same spelling, so the groups are the classes of the database's collation -- compared byte for byte, faster
+CREATE TABLE #pfd (Mode VARCHAR(3) NOT NULL, Cyc VARCHAR(8) NOT NULL, FixKey NVARCHAR(200) COLLATE DATABASE_DEFAULT NOT NULL, FixName NVARCHAR(120) COLLATE DATABASE_DEFAULT NOT NULL,
+                   CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, Dc NVARCHAR(8) NOT NULL, N INT NOT NULL, Vh INT NOT NULL, Lag NVARCHAR(24) NOT NULL);
+INSERT #pfd WITH (TABLOCK) SELECT p.Mode, p.Cyc, p.FixKey COLLATE Latin1_General_100_BIN2, p.FixName COLLATE Latin1_General_100_BIN2, p.CiId, p.Dc, COUNT(*), SUM(CASE WHEN p.Cls = 'vh' THEN 1 ELSE 0 END), MAX(p.Lag)
+FROM #pm AS p GROUP BY p.Mode, p.Cyc, p.FixKey COLLATE Latin1_General_100_BIN2, p.FixName COLLATE Latin1_General_100_BIN2, p.CiId, p.Dc;
+CREATE TABLE #pfr (Mode VARCHAR(3) NOT NULL, Cyc VARCHAR(8) NOT NULL, FixKey NVARCHAR(200) COLLATE DATABASE_DEFAULT NOT NULL, FixName NVARCHAR(120) COLLATE DATABASE_DEFAULT NOT NULL, Rec NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL);
+INSERT #pfr WITH (TABLOCK) SELECT DISTINCT p.Mode, p.Cyc, p.FixKey COLLATE Latin1_General_100_BIN2, p.FixName COLLATE Latin1_General_100_BIN2, p.Rec FROM #pm AS p WHERE p.Rec IS NOT NULL;
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note, Items, VeryHigh, Servers, Clients)
-SELECT N'patches', N'fix_' + s.Mode + N'_' + s.Cyc, s.FixKey, s.FixName, s.N, s.Devices, t.N, 1, s.Lag, s.Items, s.Vh, s.Servers, s.Clients
-FROM (SELECT p.Mode, p.Cyc, p.FixKey, p.FixName, MAX(p.Lag) AS Lag, COUNT(*) AS N, COUNT(DISTINCT p.CiId) AS Devices, COUNT(DISTINCT p.Rec) AS Items,
-             SUM(CASE WHEN p.Cls = 'vh' THEN 1 ELSE 0 END) AS Vh,
-             COUNT(DISTINCT CASE WHEN p.Dc = N'Server' THEN p.CiId END) AS Servers, COUNT(DISTINCT CASE WHEN p.Dc = N'Client' THEN p.CiId END) AS Clients,
-             ROW_NUMBER() OVER (PARTITION BY p.Mode, p.Cyc ORDER BY COUNT(*) DESC, p.FixKey, p.FixName) AS Rn
-      FROM #pm AS p GROUP BY p.Mode, p.Cyc, p.FixKey, p.FixName) AS s
-JOIN #pt AS t ON t.Mode = s.Mode AND t.Cyc = s.Cyc WHERE s.Rn <= 50;
+SELECT N'patches', N'fix_' + s.Mode + N'_' + s.Cyc, s.FixKey, s.FixName, s.N, s.Devices, t.N, 1, s.Lag, ISNULL(i.Items, 0), s.Vh, s.Servers, s.Clients
+FROM (SELECT g.Mode, g.Cyc, g.FixKey, g.FixName, g.Lag, g.N, g.Devices, g.Vh, g.Servers, g.Clients,
+             -- ranked as before: by findings, then the update and its name under the database's own collation
+             ROW_NUMBER() OVER (PARTITION BY g.Mode, g.Cyc ORDER BY g.N DESC, g.FixKey COLLATE DATABASE_DEFAULT, g.FixName COLLATE DATABASE_DEFAULT) AS Rn
+      FROM (SELECT d.Mode, d.Cyc, d.FixKey COLLATE Latin1_General_100_BIN2 AS FixKey, d.FixName COLLATE Latin1_General_100_BIN2 AS FixName, MAX(d.Lag) AS Lag, SUM(d.N) AS N, COUNT(*) AS Devices, SUM(d.Vh) AS Vh,
+                   SUM(CASE WHEN d.Dc = N'Server' THEN 1 ELSE 0 END) AS Servers, SUM(CASE WHEN d.Dc = N'Client' THEN 1 ELSE 0 END) AS Clients
+            FROM #pfd AS d GROUP BY d.Mode, d.Cyc, d.FixKey COLLATE Latin1_General_100_BIN2, d.FixName COLLATE Latin1_General_100_BIN2) AS g) AS s
+JOIN #pt AS t ON t.Mode = s.Mode AND t.Cyc = s.Cyc
+LEFT JOIN (SELECT r.Mode, r.Cyc, r.FixKey COLLATE Latin1_General_100_BIN2 AS FixKey, r.FixName COLLATE Latin1_General_100_BIN2 AS FixName, COUNT(DISTINCT r.Rec) AS Items
+           FROM #pfr AS r GROUP BY r.Mode, r.Cyc, r.FixKey COLLATE Latin1_General_100_BIN2, r.FixName COLLATE Latin1_General_100_BIN2) AS i
+       ON i.Mode = s.Mode AND i.Cyc = s.Cyc AND i.FixKey = s.FixKey AND i.FixName = s.FixName
+WHERE s.Rn <= 50;
+-- SI:TIME patches: fix
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note, Items, VeryHigh, Servers, Clients)
 SELECT N'patches', N'fixlag_' + p.Mode + N'_' + p.Cyc, p.Lag, N'', COUNT(*), COUNT(DISTINCT p.CiId), t.N, 1, NULL, COUNT(DISTINCT CASE WHEN p.FixKey <> N'(no single update)' THEN p.FixKey END),
        SUM(CASE WHEN p.Cls = 'vh' THEN 1 ELSE 0 END), COUNT(DISTINCT CASE WHEN p.Dc = N'Server' THEN p.CiId END), COUNT(DISTINCT CASE WHEN p.Dc = N'Client' THEN p.CiId END)
 FROM #pm AS p JOIN #pt AS t ON t.Mode = p.Mode AND t.Cyc = p.Cyc WHERE p.FixKey <> N'(no single update)' GROUP BY p.Mode, p.Cyc, p.Lag, t.N;
+-- SI:TIME patches: fix lag
 -- the devices that carry the most of each cycle (the devices behind, the single machines far behind): Dim1 the CI id, Dim2
 -- its name, Items = the distinct updates / software, Servers = 1 when it is a server; the 50 with the most findings
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note, Items, VeryHigh, Servers, Clients)
@@ -191,6 +260,7 @@ FROM (SELECT p.Mode, p.Cyc, p.CiId, MAX(p.Dc) AS Dc, COUNT(*) AS N, COUNT(DISTIN
 JOIN #pt AS t ON t.Mode = s.Mode AND t.Cyc = s.Cyc
 LEFT JOIN #d AS d ON d.CiId = s.CiId
 WHERE s.Rn <= 50;
+-- SI:TIME patches: devices
 "@
 }
 function Get-SIProtectionPointsSql {
@@ -253,10 +323,12 @@ DECLARE @ps0 float = TRY_CONVERT(float, @S0), @ps1 float = TRY_CONVERT(float, @S
         @ogDev int = TRY_CONVERT(int, @OtherGraceDevice), @ogId int = TRY_CONVERT(int, @OtherGraceIdentity), @ogCloud int = TRY_CONVERT(int, @OtherGraceCloud), @ogIp int = TRY_CONVERT(int, @OtherGracePublicIp);
 -- #1361: every counted finding (points > 0) on a CI: its age, whether it counts in the lifecycle view, its severity rank
 -- (Very High 4 .. Low 1) and its ITEM -- a fix (its recommended update: the id, else the name) or the finding itself (Rid)
-CREATE TABLE #pf (Rid INT IDENTITY(1, 1) NOT NULL, CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, AgeDate DATETIME2(3) NULL, Basis TINYINT NOT NULL, Patch BIT NOT NULL,
+-- #1500 a finding without a fix is an item of its own by ITS OWN id (the collection's FindingId: one #pf row a finding, never
+-- NULL) -- was a running number, which made the insert run on one thread; the items are the same
+CREATE TABLE #pf (Rid BIGINT NOT NULL, CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, AgeDate DATETIME2(3) NULL, Basis TINYINT NOT NULL, Patch BIT NOT NULL,
                   R TINYINT NOT NULL, Life BIT NOT NULL, Fix NVARCHAR(400) COLLATE DATABASE_DEFAULT NULL);
-INSERT #pf (CiId, AgeDate, Basis, Patch, R, Life, Fix)
-SELECT m.CiId, a.AgeDate,
+INSERT #pf WITH (TABLOCK) (Rid, CiId, AgeDate, Basis, Patch, R, Life, Fix)
+SELECT f.FindingId, m.CiId, a.AgeDate,
        CASE WHEN f.FixRelease IS NOT NULL OR r.Released IS NOT NULL THEN 1 WHEN f.First IS NOT NULL THEN 2 WHEN s.FirstDetected IS NOT NULL THEN 3 ELSE 0 END,
        pt.Patch, sv.R,
        CASE WHEN a.AgeDate IS NULL OR DATEDIFF(day, a.AgeDate, @t) >= CASE WHEN pt.Patch = 1 THEN $graceOf ELSE $otherOf END THEN 1 ELSE 0 END,
@@ -267,18 +339,23 @@ LEFT JOIN #d AS d ON d.CiId = m.CiId
 CROSS APPLY (SELECT $rank AS R) AS sv
 CROSS APPLY (SELECT $patch AS Patch) AS pt
 CROSS APPLY (SELECT CASE WHEN f.FixMonth IS NULL THEN NULL ELSE DATEADD(day, 7 + ((1 - (DATEDIFF(day, '19000101', f.FixMonth) % 7) + 7) % 7), CONVERT(datetime2(3), f.FixMonth)) END AS Released) AS r
-OUTER APPLY (SELECT MIN(st.FirstDetected) AS FirstDetected FROM sidata.CiFindingState AS st WHERE st.OwnerKey = m.CiId AND st.FindingKey IN (f.Rec, f.Cve) AND st.State <> N'closed') AS s
+-- #1500 SI's first detection only when the finding carries no other date (the Basis and the age take the earlier dates first)
+OUTER APPLY (SELECT MIN(st.FirstDetected) AS FirstDetected FROM sidata.CiFindingState AS st
+             WHERE f.FixRelease IS NULL AND r.Released IS NULL AND f.First IS NULL
+               AND st.OwnerKey = m.CiId AND st.FindingKey IN (f.Rec, f.Cve) AND st.State <> N'closed') AS s
 CROSS APPLY (SELECT COALESCE(f.FixRelease, r.Released, f.First, s.FirstDetected) AS AgeDate) AS a
 WHERE sv.R > 0 AND $pointsOfSv > 0;
 CREATE INDEX IX_pf ON #pf (CiId);
+-- SI:TIME protection: counted findings and their age
 -- the ITEMS: a fix once per CI (its highest severity; it counts in the lifecycle view when one of its findings does), every
 -- other finding once -- GROUP BY, never a list per finding (the twin: Add-SIProtectionFinding / Complete-SIProtectionTally)
 CREATE TABLE #pi (CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, R TINYINT NOT NULL, Life BIT NOT NULL);
 INSERT #pi (CiId, R, Life)
 SELECT p.CiId, MAX(p.R), MAX(CONVERT(tinyint, p.Life))
 FROM #pf AS p
-GROUP BY p.CiId, CASE WHEN p.Fix IS NULL THEN N'#' + CONVERT(nvarchar(12), p.Rid) ELSE N'u:' + p.Fix END;
+GROUP BY p.CiId, CASE WHEN p.Fix IS NULL THEN N'#' + CONVERT(nvarchar(20), p.Rid) ELSE N'u:' + p.Fix END;
 CREATE INDEX IX_pi ON #pi (CiId);
+-- SI:TIME protection: items
 -- each in-scope CI's health per view: max(0, 100 - its Very High / High points - min(the minor cap, its Medium / Low points));
 -- good standing = no Very High / High item; B = the tier whose share it counts in (unclassified = Tier 3)
 CREATE TABLE #pc (CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, TypeName NVARCHAR(24) NOT NULL, TierName NVARCHAR(16) NOT NULL, B TINYINT NOT NULL,
@@ -300,6 +377,7 @@ CROSS APPLY (SELECT ISNULL(SUM(CASE WHEN i.R >= 3 THEN $pointsOfI ELSE 0 END), 0
                     ISNULL(MAX(CASE WHEN i.Life = 1 AND i.R >= 3 THEN 1 ELSE 0 END), 0) AS LHi
              FROM #pi AS i WHERE i.CiId = d.CiId) AS x
 WHERE d.Active = 1 AND d.Class IN (N'device', N'identity', N'cloud_resource', N'public_ip') AND ISNULL(d.AssetType, N'') NOT IN (N'Group', N'Security group', N'Microsoft 365 group');
+-- SI:TIME protection: health per CI
 -- the rows: a tier's cell (and type x tier) = the average health; the cells over every tier ((all), each type) are then set to
 -- the tier-share score below. Assets = in good standing, Total = in scope.
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note)
@@ -308,6 +386,7 @@ SELECT N'protection', v.Fig, CASE WHEN GROUPING(c.TypeName) = 1 THEN N'(all)' EL
        SUM(CASE WHEN (v.Fig = N'technical' AND c.GoodTech = 1) OR (v.Fig = N'lifecycle' AND c.GoodLife = 1) THEN 1 ELSE 0 END), COUNT(*), 1, NULL
 FROM #pc AS c CROSS JOIN (VALUES (N'technical'), (N'lifecycle')) AS v (Fig)
 GROUP BY GROUPING SETS ((v.Fig, c.TypeName, c.TierName), (v.Fig, c.TypeName), (v.Fig, c.TierName), (v.Fig));
+-- SI:TIME protection: score rows
 -- #1361 THE SCORE: sum over the tiers with assets of share x the tier's average health, the shares scaled to 100 (a tier with no
 -- asset hands its share to the others); every share 0 = the plain average (kept above). The twin: Get-SIProtectionShareScore.
 ;WITH tb AS (
@@ -322,6 +401,7 @@ GROUP BY GROUPING SETS ((v.Fig, c.TypeName, c.TierName), (v.Fig, c.TypeName), (v
 UPDATE k SET Value = ROUND(sc.Num / sc.Den, 1)
 FROM #kf AS k JOIN sc ON k.Block = N'protection' AND k.Figure = sc.Fig COLLATE DATABASE_DEFAULT AND k.Dim1 = sc.D1 COLLATE DATABASE_DEFAULT AND k.Dim2 = N'(all)'
 WHERE sc.Den > 0;
+-- SI:TIME protection: tier-share score
 -- the figure's name from the view list, never from the joined row: a collection with NO active asset in scope has no
 -- protection row to join, and its two headline rows still say so (Available = 0, the reason) -- the mail prints that line
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note)
@@ -329,6 +409,7 @@ SELECT N'headline', N'protection_' + f.Fig, N'', N'', k.Value, k.Assets, ISNULL(
        CASE WHEN k.Total IS NULL OR k.Total = 0 THEN N'no active asset is in scope yet' END
 FROM (VALUES (N'technical'), (N'lifecycle')) AS f (Fig)
 LEFT JOIN #kf AS k ON k.Block = N'protection' AND k.Figure = f.Fig AND k.Dim1 = N'(all)' AND k.Dim2 = N'(all)';
+-- SI:TIME protection: headline
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note)
 SELECT N'protection', N'agebasis', b.Name, N'', COUNT(p.CiId), COUNT(DISTINCT p.CiId), (SELECT COUNT(*) FROM #pf AS q WHERE q.CiId IN (SELECT CiId FROM #pc)), 1,
        -- #860 (b): "first seen by SecurityInsight on <date>" -- the first and the last such date, for the page to say
@@ -336,6 +417,7 @@ SELECT N'protection', N'agebasis', b.Name, N'', COUNT(p.CiId), COUNT(DISTINCT p.
 FROM (VALUES (1, N'fix release'), (2, N'source first seen'), (3, N'SI first detected'), (0, N'no date (counted)')) AS b (Basis, Name)
 LEFT JOIN #pf AS p ON p.Basis = b.Basis AND p.CiId IN (SELECT c.CiId FROM #pc AS c)
 GROUP BY b.Basis, b.Name;
+-- SI:TIME protection: age basis
 -- the FINDINGS of each view by domain x severity (owner 2026-10-20: "the toggle is also confusing as it just flips the 2
 -- numbers around, but the numbers below doesnt chg"): findings_technical = every open finding of the run; findings_lifecycle =
 -- the ones the lifecycle view counts -- on an active in-scope CI and past its asset type's grace (no date = it counts)
@@ -360,11 +442,13 @@ OUTER APPLY (SELECT MIN(st.FirstDetected) AS FirstDetected FROM sidata.CiFinding
              WHERE d.CiId IS NOT NULL AND f.FixRelease IS NULL AND r.Released IS NULL AND f.First IS NULL
                AND st.OwnerKey = d.CiId AND st.FindingKey IN (f.Rec, f.Cve) AND st.State <> N'closed') AS s
 CROSS APPLY (SELECT COALESCE(f.FixRelease, r.Released, f.First, s.FirstDetected) AS AgeDate) AS a;
+-- SI:TIME protection: findings per view and their age
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note)
 SELECT N'protection', v.Fig, CASE WHEN GROUPING(g.Dom) = 1 THEN N'(all)' ELSE g.Dom END, CASE WHEN GROUPING(g.SevB) = 1 THEN N'(all)' ELSE g.SevB END,
        SUM(CASE WHEN v.Fig = N'findings_technical' OR g.Life = 1 THEN 1 ELSE 0 END), NULL, COUNT(*), 1, NULL
 FROM #pg AS g CROSS JOIN (VALUES (N'findings_technical'), (N'findings_lifecycle')) AS v (Fig)
 GROUP BY GROUPING SETS ((v.Fig, g.Dom, g.SevB), (v.Fig, g.Dom), (v.Fig, g.SevB), (v.Fig));
+-- SI:TIME protection: findings rows
 -- a run with no open finding still has its two (all) rows (0), so the page shows 0s, never "not computed"
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note)
 SELECT N'protection', v.Fig, N'(all)', N'(all)', 0, NULL, 0, 1, NULL
@@ -388,6 +472,7 @@ BEGIN
         INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note)
         VALUES (N'patching', N'sla_breaches', N'(all)', N'', 0, 0, 0, 1, N'due = first seen + the accepted time to fix of its asset type');
 END
+-- SI:TIME protection: past due
 "@
 }
 function Get-SIDataKeyFiguresSql {
@@ -432,21 +517,27 @@ SELECT f.AssetKey, NULLIF(f.Cve, N''), f.Severity,
        f.Tier, ISNULL(f.HasExploit, 0), CASE WHEN f.EosStatus LIKE N'EOS%' THEN 1 ELSE 0 END, f.FixDueDate, f.SourceFirstDetected,
        LEFT(COALESCE(NULLIF(f.Cve, N''), NULLIF(f.ConfigurationId, N''), f.Title), 256),
        -- the component (si_component: OS, Browser, Application, Office, SQL, Network, Hardware, Other), read once per finding
-       COALESCE(CASE WHEN f.DetailJson IS NOT NULL AND ISJSON(f.DetailJson) = 1 THEN NULLIF(LEFT(LTRIM(RTRIM(JSON_VALUE(f.DetailJson, '$.si_component'))), 64), N'') END, N'Other'),
+       COALESCE(CASE WHEN jj.J = 1 THEN NULLIF(LEFT(LTRIM(RTRIM(JSON_VALUE(f.DetailJson, '$.si_component'))), 64), N'') END, N'Other'),
        LEFT(NULLIF(LTRIM(RTRIM(COALESCE(NULLIF(LTRIM(RTRIM(f.AffectedProduct)), N'') + COALESCE(N' ' + NULLIF(LTRIM(RTRIM(f.AffectedVersion)), N''), N''), f.AffectedSoftware))), N''), 200),
        LEFT(NULLIF(LTRIM(RTRIM(f.FixRecommendedUpdateId)), N''), 200), LEFT(NULLIF(LTRIM(RTRIM(f.FixRecommendedUpdate)), N''), 120),
        LEFT(NULLIF(LTRIM(RTRIM(f.FixRemediation)), N''), 120),
-       -- the month of the recommended update, from its name ("October 2026 Security Updates"); none = not known
-       (SELECT TOP (1) DATEFROMPARTS(TRY_CONVERT(int, SUBSTRING(f.FixRecommendedUpdate, PATINDEX(N'%20[0-9][0-9]%', f.FixRecommendedUpdate), 4)), mo.N, 1)
-        FROM (VALUES (N'January', 1), (N'February', 2), (N'March', 3), (N'April', 4), (N'May', 5), (N'June', 6), (N'July', 7), (N'August', 8), (N'September', 9),
-                     (N'October', 10), (N'November', 11), (N'December', 12)) AS mo (Name, N)
-        WHERE f.FixRecommendedUpdate LIKE N'%' + mo.Name + N'%' AND PATINDEX(N'%20[0-9][0-9]%', f.FixRecommendedUpdate) > 0 ORDER BY mo.N),
+       -- the month of the recommended update, from its name ("October 2026 Security Updates"); none = not known. #1500: the
+       -- first month (January .. December) its name holds, in one expression per finding (was a sorted lookup per finding)
+       CASE WHEN PATINDEX(N'%20[0-9][0-9]%', f.FixRecommendedUpdate) > 0
+            THEN DATEFROMPARTS(TRY_CONVERT(int, SUBSTRING(f.FixRecommendedUpdate, PATINDEX(N'%20[0-9][0-9]%', f.FixRecommendedUpdate), 4)),
+                               CASE WHEN f.FixRecommendedUpdate LIKE N'%January%' THEN 1 WHEN f.FixRecommendedUpdate LIKE N'%February%' THEN 2 WHEN f.FixRecommendedUpdate LIKE N'%March%' THEN 3
+                                    WHEN f.FixRecommendedUpdate LIKE N'%April%' THEN 4 WHEN f.FixRecommendedUpdate LIKE N'%May%' THEN 5 WHEN f.FixRecommendedUpdate LIKE N'%June%' THEN 6
+                                    WHEN f.FixRecommendedUpdate LIKE N'%July%' THEN 7 WHEN f.FixRecommendedUpdate LIKE N'%August%' THEN 8 WHEN f.FixRecommendedUpdate LIKE N'%September%' THEN 9
+                                    WHEN f.FixRecommendedUpdate LIKE N'%October%' THEN 10 WHEN f.FixRecommendedUpdate LIKE N'%November%' THEN 11 WHEN f.FixRecommendedUpdate LIKE N'%December%' THEN 12 END, 1) END,
        -- the patch cycle a source gave the finding (si_patch_cycle), else worked out below from the update's month
-       CASE WHEN f.DetailJson IS NOT NULL AND ISJSON(f.DetailJson) = 1 THEN NULLIF(LEFT(LTRIM(RTRIM(JSON_VALUE(f.DetailJson, '$.si_patch_cycle'))), 40), N'') END,
+       CASE WHEN jj.J = 1 THEN NULLIF(LEFT(LTRIM(RTRIM(JSON_VALUE(f.DetailJson, '$.si_patch_cycle'))), 40), N'') END,
        -- the fix's release date a source gives (si_fix_release_date), the protection score's first age basis
-       CASE WHEN f.DetailJson IS NOT NULL AND ISJSON(f.DetailJson) = 1 THEN TRY_CONVERT(datetime2(3), LEFT(JSON_VALUE(f.DetailJson, '$.si_fix_release_date'), 23), 126) END,
+       CASE WHEN jj.J = 1 THEN TRY_CONVERT(datetime2(3), LEFT(JSON_VALUE(f.DetailJson, '$.si_fix_release_date'), 23), 126) END,
        $dom, f.FindingId
-FROM sidata.Finding AS f WHERE f.CollectionId = @c AND f.FindingId > @kfLo AND f.FindingId <= @kfHi AND f.ExemptionId IS NULL;
+FROM sidata.Finding AS f
+-- #1500 whether the document is JSON, once per finding (was asked three times)
+CROSS APPLY (SELECT CASE WHEN f.DetailJson IS NOT NULL AND ISJSON(f.DetailJson) = 1 THEN 1 ELSE 0 END AS J) AS jj
+WHERE f.CollectionId = @c AND f.FindingId > @kfLo AND f.FindingId <= @kfHi AND f.ExemptionId IS NULL;
 -- SI:STEP assets
 -- each finding's CI: the CI id itself, else the CI that carries the id as a linked object (built ONCE per distinct asset)
 -- #860 (d) THE COMPOSITE KEY FORMS, resolved the way the CI list resolves an asset key (CiViews.CiOfAsset: the CI id, else the
@@ -467,16 +558,19 @@ CROSS APPLY (SELECT CASE WHEN k.O > 0 AND TRY_CONVERT(uniqueidentifier, SUBSTRIN
 CROSS APPLY (SELECT y.Oid, COALESCE(y.Oid, y.Arm) AS Alt) AS x
 LEFT JOIN sidata.Ci AS ci ON LEN(a.AssetKey) <= 64 AND ci.CiId = a.AssetKey
 OUTER APPLY (SELECT TOP (1) l.CiId FROM sidata.CiLink AS l WHERE ci.CiId IS NULL AND LEN(a.AssetKey) <= 450 AND l.NativeId = LOWER(a.AssetKey) ORDER BY l.IsPrimary DESC, l.LastSeen DESC) AS lk;
+-- SI:TIME assets: keys by CI id and link
 UPDATE m SET CiId = lk.CiId
 FROM #m AS m
 CROSS APPLY (SELECT TOP (1) l.CiId FROM sidata.CiLink AS l WHERE l.NativeId = m.Alt ORDER BY l.IsPrimary DESC, l.LastSeen DESC) AS lk
 WHERE m.CiId IS NULL AND m.Alt IS NOT NULL;
+-- SI:TIME assets: keys by ARM or object id link
 IF OBJECT_ID('sidata.RecordIdentifier') IS NOT NULL AND OBJECT_ID('sidata.CiRecord') IS NOT NULL
     UPDATE m SET CiId = r.CiId
     FROM #m AS m
     CROSS APPLY (SELECT TOP (1) cr.CiId FROM sidata.RecordIdentifier AS ri JOIN sidata.CiRecord AS cr ON cr.RecordKey = ri.RecordKey
                  WHERE ri.IdType = N'AadObjectId' AND ri.IdValue = m.Oid AND cr.CiId IS NOT NULL ORDER BY cr.CollectionTime DESC) AS r
     WHERE m.CiId IS NULL AND m.Oid IS NOT NULL;
+-- SI:TIME assets: keys by Entra object id record
 -- the CIs with their dimensions
 CREATE TABLE #d (CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, Class NVARCHAR(16) NULL, Fam NVARCHAR(16) NOT NULL, Typ NVARCHAR(32) NOT NULL,
                  Active BIT NOT NULL, Tier TINYINT NULL, Internet BIT NOT NULL, Onboarded NVARCHAR(32) NULL, NotSeen BIT NOT NULL, AzureVm BIT NOT NULL, HasMde BIT NOT NULL,
@@ -489,6 +583,7 @@ SELECT c.CiId, c.Class, $fam, $typ,
        c.AssetType, c.AccountEnabled, c.MfaRegistered, c.LastSignIn, CASE WHEN c.Tier = 0 OR ISNULL(c.PrivilegedAccessCount, 0) > 0 THEN 1 ELSE 0 END,
        COALESCE(NULLIF(c.AzureSubscriptionName, N''), NULLIF(c.AzureSubscriptionId, N'')), c.Name
 FROM sidata.Ci AS c WHERE ISNULL(c.Lifecycle, N'active') <> N'retired';
+-- SI:TIME assets: CIs
 -- #855 (owner 2026-10-21: "we need to be able to trust all data" / "default filter is active, so it should be active only"):
 -- every figure counts the findings of ACTIVE assets only -- a finding on a CI that is not seen or retired is left out here,
 -- once, before any figure reads #f. A finding no CI carries stays (its asset is not known to be gone).
@@ -499,6 +594,7 @@ CREATE TABLE #fd (CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, Cve NVARC
                   FixId NVARCHAR(200) COLLATE DATABASE_DEFAULT NULL, FixName NVARCHAR(120) COLLATE DATABASE_DEFAULT NULL, Remedy NVARCHAR(120) COLLATE DATABASE_DEFAULT NULL, FixMonth DATE NULL, Cycle NVARCHAR(40) COLLATE DATABASE_DEFAULT NULL);
 INSERT #fd SELECT m.CiId, f.Cve, f.Cls, f.Tier, f.Exploit, f.Eos, f.Rec, f.Comp, f.Soft, f.FixId, f.FixName, f.Remedy, f.FixMonth, f.Cycle FROM #f AS f JOIN #m AS m ON m.AssetKey = f.AssetKey WHERE m.CiId IS NOT NULL;
 CREATE INDEX IX_fd ON #fd (CiId);
+-- SI:TIME assets: inactive CIs' findings left out, findings per CI
 
 -- SI:STEP figures
 -- ==== (0) HEADLINE ================================================================================================
@@ -512,6 +608,7 @@ INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) VA
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'headline', N'open_findings', N'', N'', COUNT_BIG(*), COUNT(DISTINCT AssetKey), NULL, 1, NULL FROM #f;
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'headline', N'very_high_high', N'', N'', SUM(CASE WHEN Cls IN ('vh', 'h') THEN 1 ELSE 0 END), COUNT(DISTINCT CASE WHEN Cls IN ('vh', 'h') THEN AssetKey END), COUNT(DISTINCT AssetKey), 1, NULL FROM #f;
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'headline', N'known_exploited', N'', N'', COUNT(DISTINCT CASE WHEN Exploit = 1 THEN Cve END), COUNT(DISTINCT CASE WHEN Exploit = 1 AND Cve IS NOT NULL THEN AssetKey END), NULL, 1, NULL FROM #f;
+-- SI:TIME figures: headline
 
 -- ==== (1) PATCHING ================================================================================================
 -- missing patches (open CVE findings) and the devices they are on, per OS family x device type, with every total
@@ -527,11 +624,13 @@ SELECT N'patching', N'very_high_cve_devices', CASE WHEN GROUPING(d.Fam) = 1 THEN
 FROM #d AS d LEFT JOIN #fd AS x ON x.CiId = d.CiId AND x.Cve IS NOT NULL AND x.Cls = 'vh'
 WHERE d.Class = N'device' AND d.Active = 1
 GROUP BY GROUPING SETS ((d.Fam, d.Typ), (d.Fam), (d.Typ), ());
+-- SI:TIME figures: missing patches
 -- known-exploited CVEs open: how many CVEs, on how many devices, and on how many servers
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'patching', N'known_exploited', N'', N'', COUNT(DISTINCT x.Cve), COUNT(DISTINCT x.CiId), (SELECT COUNT(*) FROM #d WHERE Class = N'device' AND Active = 1), 1, NULL
 FROM #fd AS x WHERE x.Exploit = 1 AND x.Cve IS NOT NULL;
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'patching', N'known_exploited_servers', N'', N'', COUNT(DISTINCT x.Cve), COUNT(DISTINCT x.CiId), (SELECT COUNT(*) FROM #d WHERE Class = N'device' AND Active = 1 AND Typ = N'Server'), 1, NULL
 FROM #fd AS x JOIN #d AS d ON d.CiId = x.CiId WHERE x.Exploit = 1 AND x.Cve IS NOT NULL AND d.Typ = N'Server';
+-- SI:TIME figures: known exploited
 -- age of open CVE findings (the source's first-detected date)
 IF EXISTS (SELECT 1 FROM #f WHERE Cve IS NOT NULL AND First IS NOT NULL)
     INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'patching', N'cve_age', a.Dim, N'', SUM(CASE WHEN f.First < DATEADD(day, -a.Days, @t) THEN 1 ELSE 0 END),
@@ -539,24 +638,29 @@ IF EXISTS (SELECT 1 FROM #f WHERE Cve IS NOT NULL AND First IS NOT NULL)
     FROM #f AS f CROSS JOIN #ageBand AS a
     WHERE f.Cve IS NOT NULL GROUP BY a.Dim;
 ELSE INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) VALUES (N'patching', N'cve_age', N'', N'', NULL, NULL, NULL, 0, N'the sources give no first-detected date for these vulnerabilities');
+-- SI:TIME figures: CVE age
 -- SLA breaches: open findings past their fix due date, per severity
 IF EXISTS (SELECT 1 FROM #f WHERE Due IS NOT NULL)
     INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'patching', N'sla_breaches', CASE WHEN GROUPING(ISNULL(Sev, N'(none)')) = 1 THEN N'(all)' ELSE ISNULL(Sev, N'(none)') END, N'',
                       SUM(CASE WHEN Due < @t THEN 1 ELSE 0 END), COUNT(DISTINCT CASE WHEN Due < @t THEN AssetKey END), SUM(CASE WHEN Due IS NOT NULL THEN 1 ELSE 0 END), 1, NULL
     FROM #f GROUP BY GROUPING SETS ((ISNULL(Sev, N'(none)')), ());
 ELSE INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) VALUES (N'patching', N'sla_breaches', N'(all)', N'', NULL, NULL, NULL, 0, N'no finding has a fix due date yet');
+-- SI:TIME figures: due dates
 -- opened vs fixed in the last @kfRecent days (SI_KeyFigures_RecentDays) and the mean time to fix over the last @kfMttr days
 -- (SI_KeyFigures_MeanTimeToFixDays) -- the finding lifecycle, CVE findings. The figures' keys keep their old names
 -- (opened_30d / fixed_30d); the window in force is the meta 'window' row below
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'patching', N'opened_30d', N'', N'', COUNT_BIG(*), COUNT(DISTINCT s.CiId), NULL, 1, NULL FROM sidata.CiFindingState AS s
 WHERE s.FindingKey LIKE N'CVE-%' AND s.FirstDetected > DATEADD(day, -@kfRecent, @t) AND s.FirstDetected <= @t;
+-- SI:TIME figures: lifecycle opened
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'patching', N'fixed_30d', N'', N'', COUNT_BIG(*), COUNT(DISTINCT s.CiId), NULL, 1, NULL FROM sidata.CiFindingState AS s
 WHERE s.FindingKey LIKE N'CVE-%' AND s.ClosedAt > DATEADD(day, -@kfRecent, @t) AND s.ClosedAt <= @t AND s.CloseReason = N'remediated';
+-- SI:TIME figures: lifecycle fixed
 -- #855: FIXED means remediated -- a finding closed because its asset was retired, is no longer monitored or its report changed
 -- was not fixed, and never counts here (nor in the mean time to fix)
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'patching', N'mean_days_to_fix', N'', N'', AVG(CONVERT(float, DATEDIFF(hour, s.FirstDetected, s.ClosedAt)) / 24.0), COUNT(DISTINCT s.CiId), COUNT_BIG(*),
                   CASE WHEN COUNT_BIG(*) > 0 THEN 1 ELSE 0 END, CASE WHEN COUNT_BIG(*) = 0 THEN N'no vulnerability was fixed in the last ' + CONVERT(nvarchar(10), @kfMttr) + N' days' END
 FROM sidata.CiFindingState AS s WHERE s.FindingKey LIKE N'CVE-%' AND s.ClosedAt > DATEADD(day, -@kfMttr, @t) AND s.ClosedAt <= @t AND s.CloseReason = N'remediated';
+-- SI:TIME figures: lifecycle mean time to fix
 
 -- ==== (2) EXPOSURE ================================================================================================
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'exposure', N'tier0_very_high_high', N'', N'', COUNT(DISTINCT CASE WHEN x.Cls IN ('vh', 'h') THEN d.CiId END), COUNT(DISTINCT CASE WHEN x.Cls IN ('vh', 'h') THEN d.CiId END), COUNT(DISTINCT d.CiId), 1, NULL
@@ -567,6 +671,7 @@ INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SE
                   COUNT(DISTINCT CASE WHEN x.Eos = 1 THEN d.CiId END), COUNT(DISTINCT CASE WHEN x.Eos = 1 THEN d.CiId END), COUNT(DISTINCT d.CiId), 1, NULL
 FROM #d AS d LEFT JOIN #fd AS x ON x.CiId = d.CiId WHERE d.Class = N'device' AND d.Active = 1
 GROUP BY GROUPING SETS ((CASE WHEN d.Typ = N'Server' THEN N'Servers' ELSE N'Other devices' END), ());
+-- SI:TIME figures: exposure
 
 -- ==== (3) COVERAGE ================================================================================================
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'coverage', N'not_onboarded', N'', N'', SUM(CASE WHEN ISNULL(Onboarded, N'') <> N'onboarded' THEN 1 ELSE 0 END), SUM(CASE WHEN ISNULL(Onboarded, N'') <> N'onboarded' THEN 1 ELSE 0 END), COUNT(*), 1, NULL
@@ -581,6 +686,7 @@ FROM (SELECT CASE WHEN ISNULL(Onboarded, N'') IN (N'can_be_onboarded', N'unsuppo
 GROUP BY s.Dim1;
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'coverage', N'not_seen_30d', N'', N'', SUM(CONVERT(int, NotSeen)), SUM(CONVERT(int, NotSeen)), COUNT(*), 1, NULL FROM #d WHERE Class = N'device';
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'coverage', N'azure_vm_no_agent', N'', N'', SUM(CASE WHEN HasMde = 0 THEN 1 ELSE 0 END), SUM(CASE WHEN HasMde = 0 THEN 1 ELSE 0 END), COUNT(*), 1, NULL FROM #d WHERE AzureVm = 1 AND Active = 1;
+-- SI:TIME figures: coverage
 
 -- ==== (4) IDENTITY ================================================================================================
 IF EXISTS (SELECT 1 FROM #d WHERE Class = N'identity' AND AssetType = N'User' AND Mfa IS NOT NULL)
@@ -593,11 +699,13 @@ IF EXISTS (SELECT 1 FROM #d WHERE Class = N'identity' AND Privileged = 1 AND Las
     INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'identity', N'stale_admins', N'', N'', SUM(CASE WHEN LastSignIn < DATEADD(day, -@kfStale, @t) THEN 1 ELSE 0 END), SUM(CASE WHEN LastSignIn < DATEADD(day, -@kfStale, @t) THEN 1 ELSE 0 END), COUNT(*), 1, NULL
     FROM #d WHERE Class = N'identity' AND Privileged = 1 AND ISNULL(Enabled, 1) = 1 AND Active = 1 AND LastSignIn IS NOT NULL;
 ELSE INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) VALUES (N'identity', N'stale_admins', N'', N'', NULL, NULL, NULL, 0, N'no privileged account carries a last sign-in time (the identity profile reads it from Entra ID sign-in activity)');
+-- SI:TIME figures: identity
 
 -- ==== (5) CLOUD ===================================================================================================
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'cloud', N'high_recommendations', LEFT(ISNULL(d.Sub, N'(no subscription)'), 128), N'', COUNT_BIG(*), COUNT(DISTINCT d.CiId), NULL, 1, NULL
 FROM #fd AS x JOIN #d AS d ON d.CiId = x.CiId WHERE d.Class = N'cloud_resource' AND x.Cls IN ('vh', 'h')
 GROUP BY LEFT(ISNULL(d.Sub, N'(no subscription)'), 128);
+-- SI:TIME figures: cloud
 
 -- SI:STEP patches
 $patches
@@ -630,6 +738,7 @@ DELETE FROM sidata.KeyFigure WHERE CollectionId = @c;
 INSERT sidata.KeyFigure (CollectionId, Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note, Items, VeryHigh, Servers, Clients)
 SELECT @c, Block, Figure, LEFT(Dim1, 200), LEFT(Dim2, 120), Value, Assets, Total, Available, Note, Items, VeryHigh, Servers, Clients FROM #kf;
 DECLARE @n INT = @@ROWCOUNT;
+-- SI:TIME write: key figures
 -- #1355 THE FINDINGS THE LIFECYCLE VIEW COUNTS -- the same verdict findings_lifecycle above counts (#pg.Life = 1: an open finding
 -- on an active in-scope CI past its asset type's accepted time to fix; no date = it counts), for the security recommendations
 -- views (Detailed filters on it, the lifecycle Summary groupings are built from it) -- one calculation, never two
@@ -638,6 +747,7 @@ BEGIN
     DELETE FROM sidata.FindingLifecycleRisk WHERE CollectionId = @c;
     INSERT sidata.FindingLifecycleRisk (CollectionId, FindingId) SELECT @c, g.FindingId FROM #pg AS g WHERE g.Life = 1 AND g.FindingId IS NOT NULL;
 END
+-- SI:TIME write: lifecycle rows
 -- #1334 the CI rows this build read (#d), as one order-free fingerprint: the build from the changes carries the CI figures only
 -- when the collection before it read the same (SI-DataHistory.ps1 Get-SIDataHistoryKeyFiguresCheckSql)
 IF OBJECT_ID('sidata.KeyFigureInput') IS NOT NULL
@@ -652,6 +762,7 @@ COMMIT;
 SELECT @n;
 "@
 }
+
 
 function Get-SIProtectionScoreParams {
     <#
@@ -756,6 +867,22 @@ function ConvertTo-SIKeyFigureParamDeclare {
     ($lines -join "`n")
 }
 
+function Get-SIKeyFigureTimeTableSql {
+    <# PURE. #1500 MEASUREMENT ONLY: the session's time marks (ConvertTo-SIKeyFigureTimedSql writes them; nothing else reads them). #>
+    "IF OBJECT_ID('tempdb..#kfTime') IS NULL CREATE TABLE #kfTime (Seq INT IDENTITY(1, 1) NOT NULL PRIMARY KEY, L NVARCHAR(128) NOT NULL, N BIGINT NULL, At DATETIME2(7) NOT NULL DEFAULT SYSUTCDATETIME());"
+}
+
+function ConvertTo-SIKeyFigureTimedSql {
+    <#
+        PURE. #1500 MEASUREMENT ONLY: one step of the key-figure script with a time mark at its start, at every
+        '-- SI:TIME <name>' line (the statement group that ends there: its name and the rows of its last statement) and at its
+        end ('(rest)'). A mark is an INSERT into the session's #kfTime -- the figures' own statements are unchanged.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Sql)
+    $body = [regex]::Replace($Sql, '(?m)^-- SI:TIME (.+?)\s*$', { param($m) "INSERT #kfTime (L, N) VALUES (N'" + $m.Groups[1].Value.Replace("'", "''") + "', @@ROWCOUNT);" })
+    "INSERT #kfTime (L, N) VALUES (N'', NULL);`n" + $body + "`nINSERT #kfTime (L, N) VALUES (N'(rest)', @@ROWCOUNT);"
+}
+
 function Invoke-SIDataKeyFiguresStepped {
     <#
         THE KEY FIGURES OF ONE COLLECTION AT ANY SIZE (owner 2026-10-22: "i accept no limits ... this must work for customers
@@ -766,8 +893,14 @@ function Invoke-SIDataKeyFiguresStepped {
         is identical to the one-statement run (the same text, the same order). Answers the number of figure rows.
     #>
     # -Narrow (#1213 B4): the step 'findings' reads this run's narrow findings of the collection (Get-SIDataKeyFiguresFindingsSource)
+    # -PhaseTime (#1500, MEASUREMENT ONLY): { param($Name, $Seconds, $Rows) } -- each step's seconds ('step <name>', always) and,
+    # with -StatementTiming only (a parameter for measuring -- the scale tests; never read from a setting), each statement
+    # group's inside a step (the '-- SI:TIME <name>' lines of the script: a time mark in the session's #kfTime, read after the
+    # step). The marks are put in only AFTER #kfTime exists on THIS session, into this attempt's own copy of the steps (never
+    # the shared plan: a retry on a new connection whose #kfTime cannot be made runs the steps unmarked). It never changes a
+    # figure, and a failed read or callback is left out -- the timing never fails the figures.
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][System.Collections.IDictionary]$Params, [int]$CatchUpDays = 30,
-          [scriptblock]$Log, [double]$TargetSeconds = 20, [long]$FirstSpan = 200000, [switch]$Narrow)
+          [scriptblock]$Log, [double]$TargetSeconds = 20, [long]$FirstSpan = 200000, [switch]$Narrow, [scriptblock]$PhaseTime, [switch]$StatementTiming)
     if (-not $Log) { $Log = { param($l, $m) } }
     $plan = Get-SIDataKeyFiguresSteps -CatchUpDays $CatchUpDays
     if ($Narrow) { $plan.Steps['findings'] = ConvertTo-SIDataNarrowSql -Sql $plan.Steps['findings'] }
@@ -781,7 +914,42 @@ function Invoke-SIDataKeyFiguresStepped {
     $onSession = {
         param($Run)
         $clock = [Diagnostics.Stopwatch]::StartNew(); $sw = [Diagnostics.Stopwatch]::new()
-        $null = & $Run (& $batchOf $plan.Steps['setup'] 0 ([long]::MaxValue)) 'nonquery'
+        # THIS attempt's steps (a seam may run this block again on a new connection): the plan's, unmarked -- and with the
+        # statement marks only once the table exists on this session. The shared plan is never changed.
+        $steps = [ordered]@{}
+        foreach ($k in @($plan.Steps.Keys)) { $steps[$k] = $plan.Steps[$k] }
+        $timed = $false
+        if ($PhaseTime -and $StatementTiming) {
+            try { $null = & $Run (Get-SIKeyFigureTimeTableSql) 'nonquery'; $timed = $true } catch { $timed = $false }
+            if ($timed) {
+                try {
+                    $marked = [ordered]@{}
+                    foreach ($k in @($plan.Steps.Keys)) { $marked[$k] = $(if ($k -eq 'findings') { $plan.Steps[$k] } else { ConvertTo-SIKeyFigureTimedSql -Sql $plan.Steps[$k] }) }
+                    $steps = $marked
+                } catch { $timed = $false }
+            }
+        }
+        $tell = {
+            param([string]$Name, [double]$Seconds, [long]$Rows = -1)
+            if ($PhaseTime) { try { & $PhaseTime $Name $Seconds $Rows } catch { } }
+        }
+        $marks = {
+            param([string]$Step)
+            if (-not $timed) { return }
+            try {
+                $rows = @(@(& $Run 'SELECT Seq, L, N, At FROM #kfTime ORDER BY Seq; TRUNCATE TABLE #kfTime;' 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+                for ($i = 1; $i -lt $rows.Count; $i++) {
+                    $l = [string]$rows[$i]['L']; $sec = ([datetime]$rows[$i]['At'] - [datetime]$rows[$i - 1]['At']).TotalSeconds
+                    if ($l -eq '(rest)') { if ($sec -lt 0.05) { continue }; $l = "$Step`: rest" }
+                    $nr = -1L; if ($null -ne $rows[$i]['N'] -and $rows[$i]['N'] -isnot [System.DBNull]) { $nr = [long]$rows[$i]['N'] }
+                    & $tell $l $sec $nr
+                }
+            } catch { }
+        }
+        $sw.Restart()
+        $null = & $Run (& $batchOf $steps['setup'] 0 ([long]::MaxValue)) 'nonquery'
+        & $marks 'setup'; & $tell 'step setup' $sw.Elapsed.TotalSeconds
+        $readSw = [Diagnostics.Stopwatch]::StartNew()
         # the collection's finding ids: two seeks on the clustered key, never a count of the rows
         $rg = @(& $Run ("SELECT MIN(FindingId) AS Lo, MAX(FindingId) AS Hi FROM sidata.Finding WHERE CollectionId = CONVERT(int, N'{0}');" -f ([int]$cid)) 'reader') | Select-Object -First 1
         $lo = $null; $hi = $null
@@ -795,7 +963,7 @@ function Invoke-SIDataKeyFiguresStepped {
             while ($from -lt $top) {
                 $to = [long][Math]::Min([double]$top, [double]$from + $span)
                 $sw.Restart()
-                $null = & $Run (& $batchOf $plan.Steps['findings'] $from $to) 'nonquery'
+                $null = & $Run (& $batchOf $steps['findings'] $from $to) 'nonquery'
                 $sec = [Math]::Max(0.05, $sw.Elapsed.TotalSeconds)
                 $from = $to
                 if ($kfTick) { $null = Step-SIStepProgressTicker -Ticker $kfTick -Done ($from - [long]$lo + 1) }
@@ -807,13 +975,16 @@ function Invoke-SIDataKeyFiguresStepped {
                 }
             }
         }
+        & $tell 'step findings (read in key ranges)' $readSw.Elapsed.TotalSeconds
         $n = 0L
-        foreach ($name in @($plan.Steps.Keys)) {
+        foreach ($name in @($steps.Keys)) {
             if ($name -in 'setup', 'findings') { continue }
             $sw.Restart()
-            if ($name -eq 'write') { $n = [long](& $Run (& $batchOf $plan.Steps[$name] 0 ([long]::MaxValue)) 'scalar') }
-            else { $null = & $Run (& $batchOf $plan.Steps[$name] 0 ([long]::MaxValue)) 'nonquery' }
-            & $Log 'INFO' ("key figures : collection {0} -- {1} done in {2:N1} s ({3:N0} s so far)" -f $cid, $name, $sw.Elapsed.TotalSeconds, $clock.Elapsed.TotalSeconds)
+            if ($name -eq 'write') { $n = [long](& $Run (& $batchOf $steps[$name] 0 ([long]::MaxValue)) 'scalar') }
+            else { $null = & $Run (& $batchOf $steps[$name] 0 ([long]::MaxValue)) 'nonquery' }
+            $stepSec = $sw.Elapsed.TotalSeconds
+            & $Log 'INFO' ("key figures : collection {0} -- {1} done in {2:N1} s ({3:N0} s so far)" -f $cid, $name, $stepSec, $clock.Elapsed.TotalSeconds)
+            & $marks $name; & $tell ('step ' + $name) $stepSec
         }
         $n
     }
@@ -847,7 +1018,11 @@ function Invoke-SIDataKeyFigures {
     # #1218 -Keep: the data sync's keep count (the collections the retention keeps, SI_Data_KeepCollections): the newest -Keep
     # kept collections without figures get them in THIS run, each once -- the budget never leaves one of them to a later run
     # (paced by the database's load between collections). 0 = as before (the newest 4, the budget paces the older ones).
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [switch]$DryRun, [scriptblock]$Log, [int]$BudgetSeconds = 600, $Settings = $null, [int]$Keep = 0)
+    # -PhaseTime (#1500, measurement only): handed to the stepped run (Invoke-SIDataKeyFiguresStepped) -- each step's seconds; the
+    # data sync writes them to cfg.StepPhaseTime as 'key figures: <name>'. -StatementTiming: also each statement group's -- a
+    # parameter for measuring only (the scale tests), off unless passed, never read from a setting
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [switch]$DryRun, [scriptblock]$Log, [int]$BudgetSeconds = 600, $Settings = $null, [int]$Keep = 0, [scriptblock]$PhaseTime,
+          [switch]$StatementTiming)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     try {
         if (([int](& $Invoke (Get-SIDataKeyFiguresSchemaCheckSql) @{} 'scalar')) -ne 1) {
@@ -875,8 +1050,10 @@ function Invoke-SIDataKeyFigures {
             # #1213 B4: the findings from this run's narrow findings of the collection when the run has them (never a fill of
             # its own -- the figures read the collection once either way), else from sidata.Finding as before
             $narrow = Get-SIDataKeyFiguresFindingsSource -CollectionId ([long]$cid) -Sql $sql
+            $pt = $null
+            if ($PhaseTime) { $ptOuter = $PhaseTime; $ptCid = [int]$cid; $pt = { param($n, $s, $r) & $ptOuter ('{0} (collection {1})' -f $n, $ptCid) $s $r }.GetNewClosure() }
             if ($Invoke.PSObject.Properties['SISqlSession'] -and $Invoke.SISqlSession) {
-                $rows += Invoke-SIDataKeyFiguresStepped -Invoke $Invoke -Params $ps -CatchUpDays $days -Log $Log -Narrow:([bool]$narrow)
+                $rows += Invoke-SIDataKeyFiguresStepped -Invoke $Invoke -Params $ps -CatchUpDays $days -Log $Log -Narrow:([bool]$narrow) -PhaseTime $pt -StatementTiming:$StatementTiming
             } else {
                 $rows += [long](& $Invoke $(if ($narrow) { $narrow } else { $sql }) $ps 'scalar')
             }

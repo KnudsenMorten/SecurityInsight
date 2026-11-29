@@ -29,6 +29,8 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    # #1481 the cases of this suite prove the OLD full path (SI_Data_OneModel off = the base, exactly); the one-model cases say on themselves
+    $script:OneModelBefore = $global:SI_Data_OneModel; $global:SI_Data_OneModel = 'off'
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     . (Join-Path $script:Root 'engine\_shared\SI-KqlError.ps1')
     . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataKql.ps1')
@@ -379,3 +381,5 @@ Describe 'REAL SQL: the history on the collection partitions' -Skip:(-not $scrip
         } finally { $contract.StopEverySeconds = $every; Remove-TestDb $d.Name }
     }
 }
+
+AfterAll { $global:SI_Data_OneModel = $script:OneModelBefore }

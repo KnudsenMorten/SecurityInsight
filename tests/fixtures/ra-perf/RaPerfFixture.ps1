@@ -208,6 +208,8 @@ function Get-RaPerfBeforeScripts {
         }
         # #910 the explained score (four added columns): the same pairs as the engine edit (tests\fixtures\risk-explain)
         if ($k -in 'RA-FactorKeys.ps1', 'RA-RiskScore.ps1') { $t = Invoke-RiskExplainEdit -Text $t -File $k }
+        # #1321 the defined order of a slice's rows (the sort columns, the finding's key, the position): the old copy takes it too
+        if ($k -eq 'RA-RiskScore.ps1') { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'ra-chunked', 'TieOrderEdit.ps1')); $t = Invoke-RATieOrderEdit -Text $t }
         $root = (Join-Path $SIRoot $map[$k]).Replace("'", "''")
         [scriptblock]::Create($t.Replace('$PSScriptRoot', "'$root'"))
     }

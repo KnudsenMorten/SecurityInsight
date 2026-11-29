@@ -317,7 +317,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.56'
+$__siLauncherVersion = '3.1.57'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -9298,7 +9298,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |    $st['Exchange'] = $null
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'b17b367fb6072bf40d18031a5b7633a72ea3695e19aa8eadf62b2fa8ad2bd641'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b6d63f55a48ad4d959c5bf033994c3218500240aeec91aef5bd00679d0c'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- UPDATES FROM INVARDIA (#240). The client side of Invardia's frozen update contract v1 (owner
@@ -10107,7 +10107,10 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'b17b36
 |    if ($Result.Manifest) { $k.lastVersion = [string]$Result.Version; $k.lastSequence = [long]$Result.Sequence; $k.lastRing = $(if ($null -ne $Result.Ring) { [int]$Result.Ring } else { $null }); $k.lastWave = $(if ($Result.PSObject.Properties['Wave']) { [string]$Result.Wave } else { '' }) }
 |    $k.hold = $(if ($Hold) { $Hold } elseif ($Result.Action -eq 'hold') { [string]$Result.Reason } else { '' })
 |    $k.nextTryUtc = $(if ($Result.Action -eq 'waiting' -and $Result.RetryAfter -gt 0) { $NowUtc.AddSeconds([int]$Result.RetryAfter) } else { $null })
-|    if ($Result.Action -in @('refused', 'unauthorized', 'forbidden', 'notfound', 'invalid', 'network', 'error', 'off')) { $State.lastError = ('{0}: {1}' -f $Result.Kind, $Result.Reason) }
+|    # #1493 (Invardia's closed contract, 2026-11-28): an Invardia 5xx or a network error ('network') changed nothing at the
+|    # install and is asked again on the next run -- a RETRY, never the update's error (the heartbeat would read it as
+|    # "failed"). Its reason stays in this kind's lastAction / lastReason and in the log; only a real failure is the error.
+|    if ($Result.Action -in @('refused', 'unauthorized', 'forbidden', 'notfound', 'invalid', 'error', 'off')) { $State.lastError = ('{0}: {1}' -f $Result.Kind, $Result.Reason) }
 |}
 |
 |function Set-SIInvardiaUpdateInProgress {

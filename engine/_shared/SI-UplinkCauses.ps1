@@ -35,13 +35,16 @@ function Get-SIUplinkCausesState {
     <# The value of $script:SIUplinkCauses, made on first use in the scope that reads it: a function loaded by an outer script and called from an engine's script finds it set (the lists never depend on the caller's scope). #>
     if ($null -eq $script:SIUplinkCauses) { $script:SIUplinkCauses = @{
     CauseClasses   = @('no-data-source', 'missing-column', 'query-defect', 'platform-timeout', 'too-large', 'count-more', 'count-less',
-                       'settings-unreachable', 'permission', 'missing-licence', 'out-of-memory', 'held-last-good', 'held-too-long')
+                       'settings-unreachable', 'permission', 'missing-licence', 'out-of-memory', 'held-last-good', 'held-too-long',
+                       # #1462 (Invardia 2026-11-28): the catch-all si-ra-0900 -- Invardia splits a cause of this class by report
+                       # and text (reportCauseSignature, as PIM's pim-gen-0001), so one unknown failure never reopens another's
+                       'unclassified')
     Actions        = @('none', 'fixed-in', 'support', 'customer')
     # most severe first: a run that could not read its settings, rows that are missing, SecurityInsight's own defects, a
     # permission, the platform; then what does not apply (licence, data source) and last a count that was only higher
     # #711: out of memory is SecurityInsight's own defect (the run held more than it needed) -- ranked with the query defects
     # #902: a hold held too long ranks with the missing rows (count-less), a hold that is information only comes last
-    Severity       = @{ 'settings-unreachable' = 1; 'count-less' = 2; 'held-too-long' = 2; 'out-of-memory' = 3; 'query-defect' = 4; 'permission' = 5; 'platform-timeout' = 6
+    Severity       = @{ 'settings-unreachable' = 1; 'count-less' = 2; 'held-too-long' = 2; 'out-of-memory' = 3; 'query-defect' = 4; 'unclassified' = 4; 'permission' = 5; 'platform-timeout' = 6
                         'too-large' = 7; 'missing-column' = 8; 'missing-licence' = 9; 'no-data-source' = 10; 'count-more' = 11; 'held-last-good' = 12 }
     MaxReports     = 20
     DetailMax      = 500
@@ -63,7 +66,9 @@ function Get-SIUplinkCausesState {
                         'out-of-memory' = 'si-ra-0303'
                         # #902: a hold's code always comes from the hold list (data-model/hold-kinds.locked.json); these are only
                         # the classes' generic codes for the catalogue's rule "every class has one"
-                        'held-last-good' = 'si-ra-0911'; 'held-too-long' = 'si-ra-0913' }
+                        'held-last-good' = 'si-ra-0911'; 'held-too-long' = 'si-ra-0913'
+                        # #1462: a failure nothing recognises -- its only code is the catch-all
+                        'unclassified' = 'si-ra-0900' }
     # a failure whose cause is not recognised at all (the support worker escalates these for a human)
     UnknownCode    = 'si-ra-0900'
     # =================================================================================================================
@@ -269,8 +274,14 @@ function Get-SIReportCause {
         '^database-full$' { return (& $r 'too-large' 'database') }
         '^ingest-' { return (& $r 'count-less' '') }
     }
-    # not recognised: a product defect until it is given its own code (framework 8.16: a failure without a cause is a defect)
-    & $r 'query-defect' '' $false
+    # #1462: a report not run because a lookup it needs could not be read (New-RALookupUnavailableError) -- its own code
+    # (si-ra-0918). LAST on purpose: a reason inside it that a rule above knows (a timeout, a refusal, out of memory, a full
+    # database) keeps its own cause; only the rest lands here. On 3.1.54 every install sent the Defender recommendation
+    # snapshot check's "is not recognized" as the unknown si-ra-0900, which reopened another report's cause at Invardia.
+    if ($t -match '(?i)a lookup (this report|it) needs could not be read') { return (& $r 'query-defect' 'lookup') }
+    # not recognised: a product defect until it is given its own code (framework 8.16: a failure without a cause is a defect).
+    # #1462: class unclassified, so Invardia keeps each report's unknown failure apart instead of one cause for every report
+    & $r 'unclassified' '' $false
 }
 
 function Resolve-SIReportCauseCode {
@@ -278,7 +289,8 @@ function Resolve-SIReportCauseCode {
         PURE. The stable code of a cause: the catalogue's own code when one fits (si-ra-0101 DeviceTvm* absent, si-ra-0102 a
         missing optional CI column, si-ra-0103 a KQL reserved word, si-ra-0201 more rows than the count, si-ra-0302 the report
         query too large, si-ra-0303 Risk Analysis out of memory (its generic code), si-set-0401 the settings database, si-data-1404 the
-        database is full -- too-large with MissingName 'database'), else the GENERIC code of its class, else -- a cause nothing
+        database is full -- too-large with MissingName 'database', si-ra-0918 a lookup the report needs could not be read --
+        query-defect with MissingName 'lookup'), else the GENERIC code of its class, else -- a cause nothing
         recognised -- si-ra-0900. NEVER throws, never returns ''.
     #>
     param([Parameter(Mandatory)]$Cause)
@@ -289,7 +301,7 @@ function Resolve-SIReportCauseCode {
             'missing-licence'      { if ($mn -like 'devicetvm*') { return 'si-ra-0101' } }
             'no-data-source'       { if ($mn -like 'devicetvm*') { return 'si-ra-0101' } }
             'missing-column'       { if ($mn -match ('^' + ((Get-SIUplinkCausesState).OptionalCiColumnPattern.Trim('^', '$') -replace '_', '-') + '$')) { return 'si-ra-0102' } }
-            'query-defect'         { if ($mn -eq 'syn0002') { return 'si-ra-0103' } }
+            'query-defect'         { if ($mn -eq 'syn0002') { return 'si-ra-0103' }; if ($mn -eq 'lookup') { return 'si-ra-0918' } }
             'count-more'           { return 'si-ra-0201' }
             'too-large'            { if ($mn -eq 'query-body' -or $mn -eq 'log-analytics-answer') { return 'si-ra-0302' }; if ($mn -eq 'database') { return 'si-data-1404' } }
             'settings-unreachable' { return 'si-set-0401' }
@@ -458,7 +470,7 @@ function ConvertTo-SIUplinkReports {
                     $code = Get-SIHoldKindCode -Kind ([string](& $get 'HoldKind')) -Escalated:($hold -eq 'escalated')
                 } else {
                 try { $cause = Get-SIReportCause -State $state -Text $why } catch { $cause = $null }
-                if ($null -eq $cause -or (Get-SIUplinkCausesState).CauseClasses -notcontains [string]$cause.CauseClass) { $cause = [pscustomobject]@{ CauseClass = 'query-defect'; MissingName = ''; Known = $false } }
+                if ($null -eq $cause -or (Get-SIUplinkCausesState).CauseClasses -notcontains [string]$cause.CauseClass) { $cause = [pscustomobject]@{ CauseClass = 'unclassified'; MissingName = ''; Known = $false } }
                 # a COMPLETE report with more rows than the source counted (nothing is missing) is not a report problem at
                 # all: it is never put in Reports -- Invardia made even an Action = none item a fix request (telemetry
                 # si-ra-0201). It stays visible as a note (Get-SIUplinkReportNotes: the run's own log and run record).
@@ -636,7 +648,8 @@ function Get-SIReportCauseStep {
     if ($CauseClass -in @('count-less', 'count-more')) { return 'checking its rows against the source' }
     if ($t -match '(?i)^\s*its query failed') { return 'running its query' }
     if ("$State" -eq 'NotApplicable' -or $CauseClass -in @('no-data-source', 'missing-licence')) { return 'checking its data source' }
-    if ($CauseClass -in @('platform-timeout', 'too-large', 'query-defect', 'missing-column', 'permission')) { return 'running its query' }
+    # #1462: the catch-all (unclassified, was query-defect) keeps the step it always had
+    if ($CauseClass -in @('platform-timeout', 'too-large', 'query-defect', 'unclassified', 'missing-column', 'permission')) { return 'running its query' }
     'running the report'
 }
 

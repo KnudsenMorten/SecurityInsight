@@ -1844,6 +1844,343 @@ function Invoke-SIHistoryPartitionRetention {
     $out
 }
 
+# =====================================================================================================================
+#  #1497 THE HISTORY'S MEMBERS ON COMPRESSED PAGES (SCALE-3; measured 2026-11-28: sidata.FindingStateMember 16,294 -> 4,099
+#  pages with page compression, -75 %; the history write +5.2 %). The members are the narrow table every history read starts
+#  from (the pages, the counts, the change set); compressed, the same rows sit on about a quarter of the pages.
+#  WHERE: ONLY the index build job's idle window (Invoke-SIPartitionHousekeeping -Compress $true from SI-IndexBuildJob.ps1);
+#  the default is off and the UPDATER passes -Compress $false -- never in an update, never while a run holds the lock.
+#  HOW: index partition by index partition, smallest first, as a RESUMABLE ONLINE rebuild (DATA_COMPRESSION = PAGE) in slices
+#  of one minute (MAX_DURATION), each waiting at low priority at most a minute for its lock and then giving way (never blocks a
+#  reader); the partition step's mover lease is renewed between slices (a slice ends well inside the lease).
+#  NEVER PAUSED ACROSS WINDOWS (review 2026-11-28, reviewers A + B: a paused resumable rebuild makes SQL refuse DDL on the
+#  table -- ALTER TABLE ... ADD in an update's schema apply (error 10637), a partition's truncate, a split): a partition's
+#  rebuild is STARTED only when its estimated time (its pages / the measured rate) fits what is left of the window; one that
+#  has not ended at the window's deadline is ABORTED (every row as it was, one attempt counted). Belt and braces: the schema
+#  apply (sql\si-data-schema.sql, before its first change of the members) and every partition step (the update's and the
+#  window's, before any partition DDL) first abort any resumable rebuild left on sidata.FindingStateMember.
+#  DATA: a rebuild changes no row. Its rows are COUNTED (COUNT_BIG through that index, that partition) before and after: a
+#  difference = WARNING + fix request.
+#  GIVING UP: a window in which an index partition's rebuild or count fails, or is aborted at the deadline, counts one attempt
+#  in sidata.PartitionMove ('(compress) <index>#<partition>'; a long index name ends in a hash so the name fits 128); after three
+#  it is LEFT (one WARNING line, the record kept) and never tried again. A finished one's record is removed.
+#  ENGINES: Azure SQL Database / Managed Instance and SQL Server 2017+ Enterprise or Developer rebuild online and resumably;
+#  any other engine is left as it is (one INFO line: an offline rebuild would make the web app's readers wait).
+# =====================================================================================================================
+$script:SIHistoryCompress = @{ SliceMinutes = 1; LowPriorityMinutes = 1; StatementSeconds = 150; GiveUpWindows = 3; Prefix = '(compress) '
+                               RateTag = '(compress) (rate)'; DefaultPagesPerSecond = 300; MarginSeconds = 60 }
+
+function Get-SIHistoryMemberCompressTag {
+    <# PURE. The record's name for one index partition, at most 128 characters: '(compress) <index>#<partition>'; a longer one
+       keeps the first characters of the index name and ends in 16 hex characters of its SHA-256. #>
+    param([Parameter(Mandatory)][string]$Index, [int]$Partition = 1)
+    $C = $script:SIHistoryCompress
+    $full = $C.Prefix + $Index + '#' + $Partition
+    if ($full.Length -le 128) { return $full }
+    $h = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Index))).Substring(0, 16).ToLowerInvariant()
+    $tail = '~' + $h + '#' + $Partition
+    $C.Prefix + $Index.Substring(0, 128 - $C.Prefix.Length - $tail.Length) + $tail
+}
+
+function Get-SIHistoryMemberCleanupWaitSql {
+    <# PURE. #1497 (rel57 follow-up): after a resumable rebuild of sidata.FindingStateMember is ABORTED, SQL Server cleans the
+       online build up in the background, and DDL on the table until then fails with "Operation not allowed because of pending
+       cleanup of online index build". This waits for that: a harmless DDL (the table's own LOCK_ESCALATION set to what it is)
+       retried on exactly that error with backoff (1, 2, 4, 8, 15 s ...), at most -MaxSeconds. Sets @SICwOk = 1 when DDL runs
+       again, @SICwMsg = the last error otherwise. Statements to put after the abort, in the same batch. #>
+    # -SkipWhen: a condition of the batch under which there is nothing to wait for (e.g. no rebuild was aborted)
+    param([int]$MaxSeconds = 100, [string]$SkipWhen = '1 = 0')
+    $max = [string][Math]::Max(1, $MaxSeconds)
+    @'
+DECLARE @SICwOk bit = 0, @SICwStop bit = 0, @SICwWaited int = 0, @SICwStep int = 1, @SICwLe nvarchar(60), @SICwSql nvarchar(300), @SICwMsg nvarchar(2048) = N'', @SICwDelay char(8);
+SELECT @SICwLe = lock_escalation_desc FROM sys.tables WHERE object_id = OBJECT_ID(N'sidata.FindingStateMember');
+IF @SICwLe IS NULL OR @SICwLe NOT IN (N'TABLE', N'AUTO', N'DISABLE') OR ((({SKIP})) AND COL_LENGTH(N'sidata.FindingStateMember', N'SiCleanupProbe') IS NULL) SET @SICwOk = 1;
+WHILE @SICwOk = 0 AND @SICwStop = 0
+BEGIN
+    BEGIN TRY
+        -- the probe is the very DDL the cleanup blocks (a column of the table added and dropped again; the table's own
+        -- LOCK_ESCALATION was found not to wait for it): a probe column left by an earlier bound is dropped first
+        IF COL_LENGTH(N'sidata.FindingStateMember', N'SiCleanupProbe') IS NULL EXEC sp_executesql N'ALTER TABLE [sidata].[FindingStateMember] ADD [SiCleanupProbe] bit NULL;';
+        EXEC sp_executesql N'ALTER TABLE [sidata].[FindingStateMember] DROP COLUMN [SiCleanupProbe];';
+        SET @SICwOk = 1;
+    END TRY
+    BEGIN CATCH
+        SET @SICwMsg = ERROR_MESSAGE();
+        IF @SICwMsg NOT LIKE N'%pending cleanup%' OR @SICwWaited >= {MAX} SET @SICwStop = 1;
+        ELSE
+        BEGIN
+            SET @SICwDelay = CONVERT(char(8), DATEADD(second, @SICwStep, 0), 108);
+            WAITFOR DELAY @SICwDelay;
+            SET @SICwWaited = @SICwWaited + @SICwStep;
+            SET @SICwStep = CASE WHEN @SICwStep * 2 > 15 THEN 15 ELSE @SICwStep * 2 END;
+        END
+    END CATCH
+END
+'@.Replace('{MAX}', $max).Replace('{SKIP}', $SkipWhen)
+}
+
+function Get-SIHistoryMemberAbortSql {
+    <# PURE. Aborts EVERY resumable index operation (paused or running) on sidata.FindingStateMember, then (when one was there)
+       waits for the online build's cleanup (Get-SIHistoryMemberCleanupWaitSql, -WaitSeconds); answers one row per one aborted:
+       N (index), Pct, CleanupOk (1 = DDL on the table runs again), CleanupMsg. Nothing there / no view = no row. #>
+    param([int]$WaitSeconds = 100)
+    $cleanup = Get-SIHistoryMemberCleanupWaitSql -MaxSeconds $WaitSeconds -SkipWhen 'NOT EXISTS (SELECT 1 FROM @a)'
+    $head = @'
+SET NOCOUNT ON;
+DECLARE @a TABLE (N sysname NOT NULL, Pct float NULL);
+IF OBJECT_ID(N'sidata.FindingStateMember', N'U') IS NOT NULL AND OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
+    INSERT @a (N, Pct) EXEC sp_executesql N'SELECT r.name, CONVERT(float, r.percent_complete) FROM sys.index_resumable_operations AS r WHERE r.object_id = OBJECT_ID(N''sidata.FindingStateMember'')';
+-- #1485 review S1: the index build job's MARKED resumable member build (one over the cap, built a slice per window) is left alone
+IF OBJECT_ID(N'cfg.InstallState', N'U') IS NOT NULL DELETE siA FROM @a AS siA WHERE EXISTS (SELECT 1 FROM cfg.InstallState AS siMk WHERE siMk.Name = N'SI_IndexBuild.Member' AND ISJSON(siMk.Value) = 1 AND JSON_VALUE(siMk.Value, '$.i') = siA.N AND JSON_VALUE(siMk.Value, '$.r') = '1');
+DECLARE @n sysname, @s nvarchar(400);
+DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT N FROM @a;
+OPEN c; FETCH NEXT FROM c INTO @n;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @s = N'ALTER INDEX ' + QUOTENAME(@n) + N' ON [sidata].[FindingStateMember] ABORT;';
+    BEGIN TRY EXEC (@s); END TRY BEGIN CATCH END CATCH;
+    FETCH NEXT FROM c INTO @n;
+END
+CLOSE c; DEALLOCATE c;
+'@
+    $tail = @'
+SELECT a.N, a.Pct, @SICwOk AS CleanupOk, @SICwMsg AS CleanupMsg FROM @a AS a
+WHERE NOT (OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
+           AND EXISTS (SELECT 1 FROM sys.index_resumable_operations AS r WHERE r.object_id = OBJECT_ID(N'sidata.FindingStateMember') AND r.name = a.N));
+'@
+    # the cleanup wait only when a rebuild was there to abort (nothing there = no wait, no DDL)
+    $head + "`n" + $cleanup + "`n" + $tail
+}
+
+function Stop-SIHistoryMemberPausedRebuild {
+    <# Belt and braces before any partition DDL (every partition step, the update's and the window's): every resumable rebuild
+       left on sidata.FindingStateMember is ABORTED (every row as it was). NEVER throws. Returns the lines (none = none was there). #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    $out = New-Object System.Collections.Generic.List[string]
+    try {
+        $rows = @(ConvertTo-SIPartitionMoveRows (& $Invoke (Get-SIHistoryMemberAbortSql) @{} 'reader') | Where-Object { $null -ne (Get-SIPartitionMoveValue $_ 'N') })
+        foreach ($o in $rows) {
+            $out.Add([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'history: the members'' index {0} had a rebuild left ({1:0.#} % done) -- aborted before this step changes any partition; every row is as it was', (Get-SIPartitionMoveValue $o 'N'), [double](Get-SIPartitionMoveValue $o 'Pct')))
+        }
+        # the online build's cleanup after the abort is waited for (bounded); not over in time = one WARNING
+        $notClean = @($rows | Where-Object { [int](Get-SIPartitionMoveValue $_ 'CleanupOk') -ne 1 })
+        if ($notClean.Count) { $out.Add(('history: WARNING the members'' table is still cleaning up an aborted rebuild ({0}) -- a partition change below may fail now; the next step tries again' -f [string](Get-SIPartitionMoveValue $notClean[0] 'CleanupMsg'))) }
+    } catch { $out.Add(('history: WARNING the members'' rebuilds left could not be aborted ({0}) -- a partition change below may wait' -f $_.Exception.Message)) }
+    # the lines one by one (a caller collects them with @(...): none aborted = no line, one line per abort)
+    $out.ToArray()
+}
+
+function Get-SIHistoryMemberCompressEngineSql {
+    <# PURE. 1 = this engine rebuilds online and resumably (Azure SQL Database 5 / Managed Instance 8; Enterprise / Developer 3 from 2017). #>
+    "SET NOCOUNT ON; SELECT CASE WHEN CONVERT(int, SERVERPROPERTY('EngineEdition')) IN (5, 8) OR (CONVERT(int, SERVERPROPERTY('EngineEdition')) = 3 AND CONVERT(int, SERVERPROPERTY('ProductMajorVersion')) >= 14) THEN 1 ELSE 0 END AS Supported;"
+}
+
+function Get-SIHistoryMemberCompressListSql {
+    <# PURE. The member table's index partitions not on PAGE compression: P (partition), I (index id), N (index name), R (rows,
+       the catalog's figure -- the order only), Pages (its used pages from the catalog's allocation units -- the time estimate; the updater's identity cannot read the partition stats), Part (1 = on PS_SICollection).
+       Smallest first. And, second result set, the records: T, S, A (Attempts). #>
+    @'
+SET NOCOUNT ON;
+DECLARE @o int = OBJECT_ID(N'sidata.FindingStateMember', N'U');
+IF @o IS NULL BEGIN SELECT CAST(NULL AS int) AS P, CAST(NULL AS int) AS I, CAST(NULL AS sysname) AS N, CAST(NULL AS bigint) AS R, CAST(NULL AS bigint) AS Pages, CAST(NULL AS int) AS Part WHERE 1 = 0; RETURN; END
+DECLARE @part int = CASE WHEN EXISTS (SELECT 1 FROM sys.indexes AS x JOIN sys.partition_schemes AS ps ON ps.data_space_id = x.data_space_id WHERE x.object_id = @o AND x.index_id = 1 AND ps.name = N'PS_SICollection') THEN 1 ELSE 0 END;
+SELECT p.partition_number AS P, p.index_id AS I, x.name AS N, p.rows AS R,
+       (SELECT ISNULL(SUM(au.used_pages), 0) FROM sys.allocation_units AS au WHERE au.container_id IN (p.hobt_id, p.partition_id)) AS Pages, @part AS Part
+FROM sys.partitions AS p JOIN sys.indexes AS x ON x.object_id = p.object_id AND x.index_id = p.index_id
+WHERE p.object_id = @o AND x.type IN (1, 2) AND x.is_hypothetical = 0 AND x.is_disabled = 0 AND p.data_compression_desc <> N'PAGE'
+ORDER BY p.rows, p.partition_number, p.index_id;
+'@
+}
+
+function Get-SIHistoryMemberCompressRecordsSql {
+    <# PURE. The compression's records (T name, S state, A attempts, R the rows / the rate) -- none when the table is not there. #>
+    "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NULL OR COL_LENGTH('sidata.PartitionMove', 'Attempts') IS NULL SELECT CAST(NULL AS nvarchar(128)) AS T, CAST(NULL AS nvarchar(32)) AS S, CAST(NULL AS int) AS A, CAST(NULL AS bigint) AS R WHERE 1 = 0; ELSE EXEC (N'SELECT TableName AS T, State AS S, ISNULL(Attempts, 0) AS A, CopiedRows AS R FROM sidata.PartitionMove WHERE TableName LIKE N''(compress) %''');"
+}
+
+function Get-SIHistoryMemberCompressSql {
+    <# PURE. The statements for ONE index partition (-Index a plain identifier; '' otherwise):
+         -What Start   the resumable online rebuild with PAGE compression, one slice (MAX_DURATION), waiting at low priority
+         -What Resume  the next slice of it (within the same window only)
+         -What Abort   it given up (every row as it was)
+         -What Count   its rows, exact (COUNT_BIG through that index, that partition)
+         -What State   its resumable operation now (S state, Pct, OpPart) and whether the partition is on PAGE (Page) #>
+    param([Parameter(Mandatory)][string]$Index, [Parameter(Mandatory)][int]$IndexId, [int]$Partition = 1, [bool]$Partitioned = $true,
+          [Parameter(Mandatory)][ValidateSet('Start', 'Resume', 'Abort', 'Count', 'State')][string]$What, [bool]$LowPriority = $true)
+    if ($Index -notmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}$' -or $IndexId -lt 1 -or $Partition -lt 1) { return '' }
+    $C = $script:SIHistoryCompress
+    $low = 'WAIT_AT_LOW_PRIORITY (MAX_DURATION = {0} MINUTES, ABORT_AFTER_WAIT = SELF)' -f $C.LowPriorityMinutes
+    $on = '[{0}] ON [sidata].[FindingStateMember]' -f $Index
+    $pn = if ($Partitioned) { $Partition } else { 1 }
+    switch ($What) {
+        'Start'  { 'ALTER INDEX {0} REBUILD{1} WITH (DATA_COMPRESSION = PAGE, ONLINE = ON{2}, RESUMABLE = ON, MAX_DURATION = {3} MINUTES);' -f $on, $(if ($Partitioned) { " PARTITION = $Partition" } else { '' }), $(if ($LowPriority) { ' (' + $low + ')' } else { '' }), $C.SliceMinutes }
+        'Resume' { 'ALTER INDEX {0} RESUME WITH (MAX_DURATION = {1} MINUTES{2});' -f $on, $C.SliceMinutes, $(if ($LowPriority) { ', ' + $low } else { '' }) }
+        # (#1497 rel57 follow-up: the abort, then the wait for its cleanup -- a statement after it may be DDL on the table)
+        'Abort'  { ('ALTER INDEX {0} ABORT;' -f $on) + "`n" + (Get-SIHistoryMemberCleanupWaitSql -MaxSeconds 120) + "`nIF @SICwOk = 0 RAISERROR(N'the members table is still cleaning up an aborted rebuild: %s', 10, 1, @SICwMsg) WITH NOWAIT;" }
+        'Count'  { 'SET NOCOUNT ON; SELECT COUNT_BIG(*) AS N FROM [sidata].[FindingStateMember] WITH (INDEX([{0}])){1};' -f $Index, $(if ($Partitioned) { " WHERE `$PARTITION.PF_SICollection(CollectionId) = $Partition" } else { '' }) }
+        'State'  {
+@"
+SET NOCOUNT ON;
+DECLARE @o int = OBJECT_ID(N'sidata.FindingStateMember', N'U');
+DECLARE @s nvarchar(60) = NULL, @pct float = NULL, @op int = NULL;
+IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
+BEGIN
+    DECLARE @r TABLE (S nvarchar(60) NULL, Pct float NULL, OpPart int NULL);
+    INSERT @r EXEC sp_executesql N'SELECT TOP (1) CONVERT(nvarchar(60), state_desc), CONVERT(float, percent_complete), partition_number FROM sys.index_resumable_operations WHERE object_id = @o AND index_id = $IndexId', N'@o int', @o = @o;
+    SELECT TOP (1) @s = S, @pct = Pct, @op = OpPart FROM @r;
+END
+SELECT @s AS S, @pct AS Pct, @op AS OpPart,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.partitions WHERE object_id = @o AND index_id = $IndexId AND partition_number = $pn AND data_compression_desc = N'PAGE') THEN 1 ELSE 0 END AS Page;
+"@
+        }
+    }
+}
+
+function Get-SIHistoryMemberCompressRecordSql {
+    <# PURE. One record in sidata.PartitionMove (@T name, @S state, @N note, @R a number -- the rows, or the rate; @A '1' = one
+       more failed window, '0' = clear, '' = keep; @D '1' = remove the record). Answers Attempts. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NULL OR COL_LENGTH('sidata.PartitionMove', 'Attempts') IS NULL BEGIN SELECT CAST(0 AS int) AS Attempts; RETURN; END
+IF @D = N'1' BEGIN DELETE FROM sidata.PartitionMove WHERE TableName = @T; SELECT CAST(0 AS int) AS Attempts; RETURN; END
+IF EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName = @T)
+    UPDATE sidata.PartitionMove SET State = @S, Note = NULLIF(LEFT(@N, 1000), N''), CopiedRows = COALESCE(TRY_CONVERT(bigint, NULLIF(@R, N'')), CopiedRows),
+           Attempts = CASE WHEN @A = N'1' THEN ISNULL(Attempts, 0) + 1 WHEN @A = N'0' THEN 0 ELSE Attempts END, UpdatedAt = SYSUTCDATETIME()
+    WHERE TableName = @T;
+ELSE
+    INSERT sidata.PartitionMove (TableName, State, Note, CopiedRows, Attempts)
+    VALUES (@T, @S, NULLIF(LEFT(@N, 1000), N''), TRY_CONVERT(bigint, NULLIF(@R, N'')), CASE WHEN @A = N'1' THEN 1 ELSE 0 END);
+SELECT ISNULL(Attempts, 0) AS Attempts FROM sidata.PartitionMove WHERE TableName = @T;
+'@
+}
+
+function Invoke-SIHistoryMemberCompression {
+    <#
+        #1497 the members' index partitions onto PAGE compression (see the block above), inside -DeadlineUtc and stopped by
+        -ShouldStop ('' = go on; the partition step's own renews its mover lease). -Invoke: the store's seam WITHOUT the
+        partition step's 120-second bound (each statement here carries its own). -Supported: the engine's answer (tests;
+        $null = asked). -PagesPerSecond: the rate (tests; 0 = the measured one, else the default). NEVER throws. NEVER leaves a
+        rebuild behind. Returns @{ Status (done | progress | nothing | failed | unsupported); Lines; Done; Aborted; Left (given
+        up now); Waiting (do not fit this window); Remaining; Rows }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [datetime]$DeadlineUtc = ([datetime]::UtcNow.AddMinutes(10)), [scriptblock]$ShouldStop,
+          [scriptblock]$Log = { param($m) }, $Supported = $null, [double]$PagesPerSecond = 0)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $C = $script:SIHistoryCompress
+    $out = [pscustomobject]@{ Status = 'nothing'; Lines = @(); Done = 0; Aborted = 0; Left = 0; Waiting = 0; Remaining = 0; Rows = 0L }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $say = { param([string]$m) $lines.Add($m); try { $null = & $Log $m } catch { } }
+    $stop = { if ([datetime]::UtcNow -ge $DeadlineUtc) { return 'the window''s time is used' }; if (-not $ShouldStop) { return '' }; $w = ''; try { $w = [string](& $ShouldStop) } catch { $w = 'whether to stop could not be read' }; $w }
+    $q = New-SIPartitionBoundedInvoke -Invoke $Invoke -Seconds $C.StatementSeconds
+    $val = { param($row, $k) Get-SIPartitionMoveValue $row $k }
+    $lowOk = $true
+    $failed = $false; $more = $false; $done = 0; $aborted = 0; $leftNow = 0; $waiting = 0; $rows = 0L
+    try {
+        $todo = @(ConvertTo-SIPartitionMoveRows (& $q (Get-SIHistoryMemberCompressListSql) @{} 'reader') | Where-Object { $null -ne (& $val $_ 'I') })
+        $recs = @{}; foreach ($x in @(ConvertTo-SIPartitionMoveRows (& $q (Get-SIHistoryMemberCompressRecordsSql) @{} 'reader') | Where-Object { $null -ne (& $val $_ 'T') })) { $recs[[string](& $val $x 'T')] = $x }
+        $todo = @($todo | Where-Object { $tg = Get-SIHistoryMemberCompressTag -Index ([string](& $val $_ 'N')) -Partition ([int](& $val $_ 'P')); -not ($recs.ContainsKey($tg) -and [string](& $val $recs[$tg] 'S') -eq 'left') })
+        if (-not $todo.Count) { $out.Lines = $lines.ToArray(); return $out }
+        if ($null -eq $Supported) { $Supported = ([int](@(ConvertTo-SIPartitionMoveRows (& $q (Get-SIHistoryMemberCompressEngineSql) @{} 'reader'))[0] | ForEach-Object { & $val $_ 'Supported' }) -eq 1) }
+        if (-not [bool]$Supported) {
+            & $say 'history: INFO the members'' pages are left as they are -- this database engine cannot rebuild them online and resumably, and an offline rebuild would make the web app''s readers wait'
+            $out.Status = 'unsupported'; $out.Lines = $lines.ToArray(); return $out
+        }
+        # the rate: as measured by earlier windows (the record), else a careful default
+        $rate = $PagesPerSecond
+        if ($rate -le 0 -and $recs.ContainsKey($C.RateTag) -and $null -ne (& $val $recs[$C.RateTag] 'R')) { $rate = [double](& $val $recs[$C.RateTag] 'R') }
+        if ($rate -le 0) { $rate = $C.DefaultPagesPerSecond }
+        $measuredPages = 0L; $measuredSeconds = 0.0
+        foreach ($r in $todo) {
+            $w = & $stop; if ($w) { $more = $true; & $say ('history: the members'' page compression stopped -- {0}; the next idle window goes on' -f $w); break }
+            $n = [string](& $val $r 'N'); $i = [int](& $val $r 'I'); $p = [int](& $val $r 'P'); $pt = ([int](& $val $r 'Part') -eq 1); $pages = [long](& $val $r 'Pages')
+            $tag = Get-SIHistoryMemberCompressTag -Index $n -Partition $p
+            $sql = { param($what) Get-SIHistoryMemberCompressSql -Index $n -IndexId $i -Partition $p -Partitioned $pt -What $what -LowPriority $lowOk }
+            if (-not (& $sql 'State')) { & $say ('history: WARNING the members'' index {0} has a name this step does not put into a statement -- left as it is' -f $n); continue }
+            # START only when it fits what is left of the window (its pages at the rate, with a margin)
+            $est = [Math]::Ceiling($pages / [Math]::Max(1.0, $rate))
+            $leftSec = ($DeadlineUtc - [datetime]::UtcNow).TotalSeconds - $C.MarginSeconds
+            if ($est -gt $leftSec) { $waiting++; $more = $true; continue }
+            $stateOf = { $s = @(ConvertTo-SIPartitionMoveRows (& $q (& $sql 'State') @{} 'reader'))[0]; [pscustomobject]@{ S = [string](& $val $s 'S'); OpPart = $(if ($null -ne (& $val $s 'OpPart')) { [int](& $val $s 'OpPart') } else { 0 }); Pct = $(if ($null -ne (& $val $s 'Pct')) { [double](& $val $s 'Pct') } else { 0.0 }); Page = ([int](& $val $s 'Page') -eq 1) } }
+            $record = { param($state, $note, $num, $attempt, $delete) @(ConvertTo-SIPartitionMoveRows (& $q (Get-SIHistoryMemberCompressRecordSql) ([ordered]@{ T = $tag; S = $state; N = [string]$note; R = [string]$num; A = [string]$attempt; D = $(if ($delete) { '1' } else { '0' }) }) 'reader'))[0] }
+            $countNow = { [long](@(ConvertTo-SIPartitionMoveRows (& $q (& $sql 'Count') @{} 'reader'))[0] | ForEach-Object { & $val $_ 'N' }) }
+            $outcome = ''; $err = ''; $before = $null; $sw = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $st0 = & $stateOf
+                if ($st0.S) { $null = & $q (& $sql 'Abort') @{} 'nonquery' }   # one left by a stopped call: never resumed across windows
+                $before = & $countNow
+                $null = & $record 'compressing' '' ([string]$before) '' $false
+                while ($true) {
+                    # the window's time used = this window could not finish it (counted); stopped for another reason -- an update wants to
+                    # go, the lease was taken -- is not this rebuild's failure (aborted, NOT counted)
+                    $w = & $stop; if ($w) { $outcome = $(if ([datetime]::UtcNow -ge $DeadlineUtc) { 'deadline' } else { 'stopped' }); $err = $w; break }
+                    $st = & $stateOf
+                    if ($st.Page -and -not $st.S) { $outcome = 'compressed'; break }
+                    $stmt = if ($st.S -eq 'PAUSED') { & $sql 'Resume' } else { & $sql 'Start' }
+                    $e1 = ''
+                    try { $null = & $q $stmt @{} 'nonquery' } catch { $e1 = [string]$_.Exception.Message }
+                    # an engine that takes no low-priority wait together with a resumable rebuild: once more without it
+                    if ($e1 -match '(?i)WAIT_AT_LOW_PRIORITY|low.priority' -and $lowOk) { $lowOk = $false; $e1 = ''; try { $null = & $q (& $sql $(if ($st.S -eq 'PAUSED') { 'Resume' } else { 'Start' })) @{} 'nonquery' } catch { $e1 = [string]$_.Exception.Message } }
+                    $st2 = & $stateOf
+                    if (-not $st2.S -and $st2.Page) { $outcome = 'compressed'; break }
+                    if ($st2.S -eq 'PAUSED' -and $st2.Pct -gt $st.Pct) { continue }   # one slice done: the next one (the lease renewed by the stop question)
+                    $outcome = 'failed'; $err = $(if ($e1) { $e1 } else { 'no progress in its slice' }); break
+                }
+            } catch { $outcome = 'failed'; $err = [string]$_.Exception.Message }
+            $sw.Stop()
+            if ($outcome -eq 'compressed') {
+                $after = $null
+                try { $after = & $countNow } catch { $outcome = 'failed'; $err = 'its rows could not be counted after the rebuild: ' + [string]$_.Exception.Message }
+                if ($outcome -eq 'compressed') {
+                    if ($before -ne $after) {
+                        $failed = $true
+                        $null = & $record 'mismatch' ([string]::Format($inv, 'counted {0} rows before its rebuild and {1} after', $before, $after)) '' '' $false
+                        & $say ([string]::Format($inv, 'history: WARNING the members'' index {0} (partition {1}) counted {2} rows before its rebuild and {3} after -- said for a fix request', $n, $p, $before, $after))
+                    } else {
+                        $done++; $rows += $after; $null = & $record 'done' '' '' '' $true
+                        $measuredPages += $pages; $measuredSeconds += $sw.Elapsed.TotalSeconds
+                    }
+                    continue
+                }
+            }
+            # not finished: never left paused -- aborted, every row as it was; one attempt unless the window was stopped from outside
+            $more = $true
+            try { if ((& $stateOf).S) { $null = & $q (& $sql 'Abort') @{} 'nonquery'; $aborted++ } } catch { }
+            if ($outcome -eq 'stopped') {
+                try { $null = & $record 'stopped' $err '' '' $false } catch { }
+                & $say ([string]::Format($inv, 'history: the members'' index {0} (partition {1}) was not finished -- the window was stopped ({2}); its rebuild was aborted, every row is as it was, and this is not counted as a failed try', $n, $p, $err))
+                break
+            }
+            $att = 0; try { $att = [int](& $val (& $record 'failed' $err '' '1' $false) 'Attempts') } catch { }
+            if ($att -ge $C.GiveUpWindows) {
+                $leftNow++
+                try { $null = & $record 'left' ([string]::Format($inv, 'given up after {0} windows: {1}', $att, $err)) '' '' $false } catch { }
+                & $say ([string]::Format($inv, 'history: WARNING the members'' index {0} (partition {1}) is left uncompressed -- its rebuild did not finish in {2} idle windows ({3}); every row is as it was, it is not tried again (sidata.PartitionMove ''{4}'')', $n, $p, $att, $err, $tag))
+            } else {
+                & $say ([string]::Format($inv, 'history: the members'' index {0} (partition {1}) is not compressed this window ({2}) -- its rebuild was not left behind, every row is as it was; try {3} of {4}, the next idle window tries again', $n, $p, $err, $att, $C.GiveUpWindows))
+            }
+            if ($outcome -in 'deadline', 'stopped') { break }
+        }
+        # the rate this window measured (pages per second of the rebuilds that finished), for the next window's estimates
+        if ($measuredPages -gt 0 -and $measuredSeconds -gt 1) {
+            $tag = $C.RateTag
+            try { $null = @(ConvertTo-SIPartitionMoveRows (& $q (Get-SIHistoryMemberCompressRecordSql) ([ordered]@{ T = $C.RateTag; S = 'rate'; N = 'pages per second of the members'' rebuilds, as measured'; R = [string][long][Math]::Max(1, [Math]::Round($measuredPages / $measuredSeconds)); A = ''; D = '0' }) 'reader')) } catch { }
+        }
+        $remaining = @(ConvertTo-SIPartitionMoveRows (& $q (Get-SIHistoryMemberCompressListSql) @{} 'reader') | Where-Object { $null -ne (& $val $_ 'I') }).Count
+        if ($remaining -gt 0) { $more = $true }
+        & $say ([string]::Format($inv, 'history: the members'' pages: {0} index partition(s) compressed this window ({1:N0} rows, each counted exactly the same before and after){2}{3}', $done, $rows,
+            $(if ($waiting) { [string]::Format($inv, '; {0} wait for a window long enough for them', $waiting) } else { '' }),
+            $(if ($remaining -gt 0) { [string]::Format($inv, '; {0} left for the next idle window', $remaining) } else { '; every index partition of the members is compressed' })))
+        $out.Done = $done; $out.Aborted = $aborted; $out.Left = $leftNow; $out.Waiting = $waiting; $out.Remaining = $remaining; $out.Rows = $rows
+    } catch {
+        $failed = $true
+        & $say ('history: WARNING the members'' page compression stopped ({0}) -- every row is as it was; the next window tries again' -f $_.Exception.Message)
+    }
+    # belt and braces: nothing left behind, whatever happened above
+    foreach ($l in @(Stop-SIHistoryMemberPausedRebuild -Invoke $q)) { & $say $l }
+    $out.Lines = $lines.ToArray()
+    $out.Status = if ($failed) { 'failed' } elseif ($more) { 'progress' } elseif ($done -gt 0) { 'done' } else { 'nothing' }
+    $out
+}
+
 function Invoke-SIHistoryMigrationStep {
     <#
         THE MIGRATION OUTSIDE A RUN (the index build job's idle window, the update's bounded step): the finding history's
@@ -1873,12 +2210,92 @@ function Invoke-SIHistoryMigrationStep {
     }
 }
 
+# =====================================================================================================================
+#  #1321 review (reviewers A + B, 2026-11-29): A RESUMABLE INDEX BUILD PAUSED ON sidata.Finding between the index build job's
+#  windows (IX_Finding_RaOrderKey -- built a window at a time -- or any other of the table's) makes SQL refuse the partition
+#  changes this step makes (10637: the boundaries are one partition function for every table on it). The same rule as the
+#  finding history's members (#1485): the step is SKIPPED while one is there (one INFO line each, the lease given up, never a
+#  failure); the skips in a row are counted PER BUILD, and from the SkipWarnRuns-th one WARNING a run naming the table.
+#  EVERY build on the table is tracked: one sidata.PartitionMove row each (TableName '(paused-build):<index>', its Note
+#  {"k": skips in a row, "w": windows the job resumed it without progress}); a row whose build is gone is removed. A STALLED
+#  build is never judged here: only the index build job, in its own resume path, counts a window it RESUMED the build in
+#  without progress, and aborts it after StallWindows (SI-IndexBuildJob.ps1, Get-SIIndexStallSql) -- a window spent on
+#  another index, or with no time, never counts. (Merging with #1485: its members check returns the same @{ Skip; Lines }
+#  and joins the list the step reads; any check that skips skips the step.)
+# =====================================================================================================================
+$script:SIPartitionPausedBuild = @{ Table = 'sidata.Finding'; SkipWarnRuns = 7 }
+
+function Get-SIPartitionPausedBuildSql {
+    <# PURE. Every resumable index build on sidata.Finding, its skip count + 1 -- one row each: I, S (PAUSED | RUNNING),
+       P (percent), K (skips in a row); the rows of builds that are gone are removed. #>
+    $tb = $script:SIPartitionPausedBuild.Table
+    @"
+SET NOCOUNT ON;
+DECLARE @ops TABLE (I sysname NOT NULL, S nvarchar(60) NOT NULL, P float NOT NULL);
+IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
+    INSERT @ops (I, S, P) EXEC sp_executesql N'SELECT name, CONVERT(nvarchar(60), state_desc), CONVERT(float, ISNULL(percent_complete, 0)) FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N''$tb'');';
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL
+BEGIN
+    DELETE m FROM sidata.PartitionMove AS m WHERE m.TableName LIKE N'(paused-build)%' AND NOT EXISTS (SELECT 1 FROM @ops AS o WHERE LEFT(N'(paused-build):' + o.I, 128) = m.TableName);
+    INSERT sidata.PartitionMove (TableName, State, Note)
+    SELECT LEFT(N'(paused-build):' + o.I, 128), N'waiting', N'{"k":0,"w":0}' FROM @ops AS o
+    WHERE NOT EXISTS (SELECT 1 FROM sidata.PartitionMove AS m WHERE m.TableName = LEFT(N'(paused-build):' + o.I, 128));
+    UPDATE m SET Note = JSON_MODIFY(CASE WHEN ISJSON(m.Note) = 1 THEN m.Note ELSE N'{"k":0,"w":0}' END, '`$.k', ISNULL(TRY_CONVERT(int, JSON_VALUE(m.Note, '`$.k')), 0) + 1), UpdatedAt = SYSUTCDATETIME()
+    FROM sidata.PartitionMove AS m JOIN @ops AS o ON m.TableName = LEFT(N'(paused-build):' + o.I, 128);
+END
+SELECT o.I, o.S, o.P, ISNULL(TRY_CONVERT(int, JSON_VALUE(m.Note, '`$.k')), 1) AS K
+FROM @ops AS o LEFT JOIN sidata.PartitionMove AS m ON m.TableName = LEFT(N'(paused-build):' + o.I, 128) ORDER BY o.I;
+"@
+}
+
+function Invoke-SIPartitionPausedBuildCheck {
+    <# The step's check for sidata.Finding (see above). Returns @{ Skip ($true = this window does nothing); Lines }. Never
+       throws: a check that cannot be read goes on as before (SQL itself still refuses a change it cannot make, and says so). #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    $C = $script:SIPartitionPausedBuild
+    $lines = New-Object System.Collections.Generic.List[string]
+    $rows = @()
+    try { $rows = @(ConvertTo-SIPartitionMoveRows (& $Invoke (Get-SIPartitionPausedBuildSql) @{} 'reader') | Where-Object { $_ }) } catch { $rows = @() }
+    $skip = $false
+    foreach ($r in $rows) {
+        $ix = [string](Get-SIPartitionMoveValue $r 'I'); if (-not $ix) { continue }
+        $skip = $true
+        $st = [string](Get-SIPartitionMoveValue $r 'S'); $k = [int](Get-SIPartitionMoveValue $r 'K')
+        $pct = ([double](Get-SIPartitionMoveValue $r 'P')).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+        $how = if ($st -eq 'PAUSED') { 'a window at a time, paused between its windows' } else { 'now' }
+        $lines.Add(('partitions: INFO the index build job builds {0} on {1} {2} ({3} % done, resumable) -- this partition step is skipped until it is built; the next window goes on' -f $ix, $C.Table, $how, $pct))
+        if ($k -ge $C.SkipWarnRuns) { $lines.Add(('partitions: WARNING the collection partitions have waited {0} runs in a row for the index build of {1} on {2} ({3} % done) -- retired collections leave by partition again once it is built; it resumes in every idle window and nothing is removed meanwhile' -f $k, $ix, $C.Table, $pct)) }
+    }
+    [pscustomobject]@{ Skip = $skip; Lines = $lines.ToArray() }
+}
+function Invoke-SIPartitionMemberBuildCheck {
+    <# #1485 the step's check for the finding history's MEMBERS: the index build job's MARKED resumable member build (paused
+       between its windows, or running) -- #1497's abort (Stop-SIHistoryMemberPausedRebuild, run first) leaves exactly it
+       alone, and SQL refuses partition changes beside it (10637). Its skips are counted in its own mark ("k"); from
+       MemberSkipWarnRuns in a row one WARNING every run (the build resumes in every idle window). The same shape as
+       Invoke-SIPartitionPausedBuildCheck: @{ Skip; Lines }; never exits the lease or returns for the step. Never throws.
+       (No stall rule here: the members' build has its own, in the index build job -- SI-IndexBuildJob.ps1, MemberStallWindows;
+       sidata.Finding's is #1321's, also in the job. The partition step only skips and counts.) #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $mkd = ''
+    try { $mkd = [string](& $Invoke "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.InstallState', N'U') IS NOT NULL AND OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL SELECT TOP (1) CONCAT(JSON_VALUE(m.Value, '`$.i'), N'|', ISNULL(JSON_VALUE(m.Value, '`$.p'), N'0')) FROM cfg.InstallState AS m WHERE m.Name = N'SI_IndexBuild.Member' AND ISJSON(m.Value) = 1 AND JSON_VALUE(m.Value, '`$.r') = '1' AND EXISTS (SELECT 1 FROM sys.index_resumable_operations AS r WHERE r.object_id = OBJECT_ID(N'sidata.FindingStateMember') AND r.name = JSON_VALUE(m.Value, '`$.i'));" @{} 'scalar') } catch { $mkd = '' }
+    if (-not ($mkd -and $mkd.Contains('|'))) { return [pscustomobject]@{ Skip = $false; Lines = @() } }
+    $mkp = $mkd.Split('|')
+    $lines.Add(('partitions: INFO the index build job builds {0} on the finding history''s members a window at a time ({1} % done, resumable) -- this partition step is skipped until it is built; the next window goes on' -f $mkp[0], $mkp[1]))
+    $skips = 0
+    try { $skips = [int](& $Invoke "SET NOCOUNT ON; DECLARE @k TABLE (K int); UPDATE cfg.InstallState SET Value = JSON_MODIFY(Value, '`$.k', ISNULL(TRY_CONVERT(int, JSON_VALUE(Value, '`$.k')), 0) + 1) OUTPUT TRY_CONVERT(int, JSON_VALUE(inserted.Value, '`$.k')) INTO @k WHERE Name = N'SI_IndexBuild.Member' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '`$.i') = @I; SELECT TOP (1) K FROM @k;" @{ I = $mkp[0] } 'scalar') } catch { $skips = 0 }
+    $warnAt = 7; if (Get-Command -Name Get-SIIndexBuildContract -ErrorAction SilentlyContinue) { $cw = (Get-SIIndexBuildContract).MemberSkipWarnRuns; if ($cw) { $warnAt = [int]$cw } }
+    if ($skips -ge $warnAt) { $lines.Add(('partitions: WARNING the collection partitions have waited {0} runs in a row for the index build of {1} ({2} % done) -- the finding history leaves by partition again once it is built; it resumes in every idle window and nothing is removed meanwhile' -f $skips, $mkp[0], $mkp[1])) }
+    [pscustomobject]@{ Skip = $true; Lines = $lines.ToArray() }
+}
 function Invoke-SIPartitionHousekeeping {
     <#
         THE INDEX BUILD JOB'S PARTITION STEP (an idle window, SI_Data_RetireByPartition on): (a) the boundaries ahead, (c) the
         move while a table is not on the partitions, (b) every retired collection a partition can take, (d) the finding
         history's partitions (Invoke-SIHistoryPartitionRetention), (e) the history's migration (Invoke-SIHistoryMigrationStep;
-        -Migrate $false = not) -- each inside -DeadlineUtc and stopped by -ShouldStop ('' = go on). -Keep: the kept complete collections (SI_Data_KeepCollections;
+        -Migrate $false = not), (f) #1497 the history's members onto compressed pages (Invoke-SIHistoryMemberCompression;
+        OFF by default: only the index build job's idle window passes -Compress $true; the updater passes $false) -- each inside -DeadlineUtc and stopped by -ShouldStop ('' = go on). -Keep: the kept complete collections (SI_Data_KeepCollections;
         the data sync's stored decision wins inside the statement). NEVER throws. Returns @{ Status (done | progress | nothing
         | failed); Lines (plain, one per part / collection); Removed (Invoke-SIPartitionRemove results that emptied a
         partition); Left (the ones left to the paced removal, with why); Move (Invoke-SIProPartitionMove's result or $null) }.
@@ -1886,18 +2303,25 @@ function Invoke-SIPartitionHousekeeping {
     param([Parameter(Mandatory)][scriptblock]$Invoke, [datetime]$DeadlineUtc = ([datetime]::UtcNow.AddMinutes(30)), [scriptblock]$ShouldStop,
           [scriptblock]$Log = { param($m) }, [int]$Keep = 2, [int]$Ahead = $script:SIPartitionAhead,
           [scriptblock]$Sleep = { param($ms) Start-Sleep -Milliseconds ([int]$ms) }, [long]$BatchSize = 5000,
-          [string]$Holder = '', [int]$StatementSeconds = $script:SIPartitionStatementSeconds, [bool]$Migrate = $true)
+          [string]$Holder = '', [int]$StatementSeconds = $script:SIPartitionStatementSeconds, [bool]$Migrate = $true, [bool]$Compress = $false)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $out = [pscustomobject]@{ Status = 'nothing'; Lines = @(); Removed = @(); Left = @(); Move = $null; History = $null; Migration = $null }
     $lines = New-Object System.Collections.Generic.List[string]
     $say = { param([string]$m) $lines.Add($m); try { $null = & $Log $m } catch { } }
     # BOUNDED (review item 3): every statement of this step carries a time limit
+    # #1497 the members' compression takes the seam unbounded (each of its statements carries its own limit: a slice)
+    $siRawInvoke = $Invoke
     $Invoke = New-SIPartitionBoundedInvoke -Invoke $Invoke -Seconds $StatementSeconds
     # ONE MOVER AT A TIME (review item 2): the lease is taken first and beaten with every stop question (at most every
     # 20 s); lost = stop at once. A second mover (the update's step while the job works, or the other way round) waits.
     if (-not "$Holder".Trim()) { $Holder = 'mover:' + [guid]::NewGuid().ToString('n').Substring(0, 12) }
     if (-not (Enter-SIPartitionLease -Invoke $Invoke -Holder $Holder)) {
-        & $say 'partitions: another mover works on the collection partitions now (the update''s step or the index build job) -- this one does nothing and the next window goes on'
+        # #1485 x #1497: an index of the finding history's members being built (online, in one go) holds the lease -- this step
+        # is skipped this run, never the build aborted
+        $ixb = ''
+        try { $ixb = [string](& $Invoke "SET NOCOUNT ON; SELECT TOP (1) Note FROM sidata.PartitionMove WHERE TableName = N'(mover)' AND State = N'held' AND Note LIKE N'index-build:%';" @{} 'scalar') } catch { $ixb = '' }
+        if ($ixb -and $ixb -like 'index-build:*') { & $say ('partitions: INFO the index build job builds {0} on the finding history''s members now -- this partition step is skipped this run (a running build is never stopped); the next window goes on' -f $ixb.Substring(12)) }
+        else { & $say 'partitions: another mover works on the collection partitions now (the update''s step or the index build job) -- this one does nothing and the next window goes on' }
         $out.Status = 'progress'; $out.Lines = $lines.ToArray(); return $out
     }
     $siPtLease = [pscustomobject]@{ Last = [datetime]::UtcNow; Lost = $false }
@@ -1914,11 +2338,26 @@ function Invoke-SIPartitionHousekeeping {
     $stop = { if (-not $ShouldStop) { return '' }; $w = ''; try { $w = [string](& $ShouldStop) } catch { $w = ('whether the job must stop could not be read ({0})' -f $_.Exception.Message) }; $w }
     $did = $false; $failed = $false; $more = $false
     try {
+        # (0) #1497 review: NO MEMBERS' REBUILD LEFT ON THE TABLE before this step changes any partition (a split, the move, a
+        # removal): a resumable rebuild paused or left running there is aborted -- every row as it was (the update's call and the
+        # window's alike; the compression itself never leaves one behind)
+        foreach ($l in @(Stop-SIHistoryMemberPausedRebuild -Invoke $Invoke)) { & $say $l }
+        # #1321 review: a resumable index build paused on sidata.Finding -- SQL would refuse the partition changes: skipped (said,
+        # counted per build, WARNING from the 7th; Invoke-SIPartitionPausedBuildCheck)
+        # every check of a build that SQL would refuse a partition change beside, run before the one decision (#1485: the members'
+        # check, Invoke-SIPartitionMemberBuildCheck); any that skips skips the step -- ONE lease release, ONE return
+        $pauseChecks = @((Invoke-SIPartitionPausedBuildCheck -Invoke $Invoke), (Invoke-SIPartitionMemberBuildCheck -Invoke $Invoke))   # (both run, every time: each counts its own build)
+        foreach ($pc in $pauseChecks) { foreach ($l in @($pc.Lines)) { & $say $l } }
+        if (@($pauseChecks | Where-Object { $_.Skip }).Count -gt 0) {
+            Exit-SIPartitionLease -Invoke $leaseInvoke -Holder $leaseHolder   # (an early return: the lease is given up here)
+            $out.Status = 'progress'; $out.Lines = $lines.ToArray(); return $out
+        }
         # (a) the boundaries ahead (cheap; first, so a collection made after this window lands alone)
         $a = ConvertTo-SIPartitionMoveRows (& $Invoke (Get-SIPartitionAheadSql) @{ Ahead = [string]$Ahead } 'reader') | Select-Object -First 1
         $ao = [string](Get-SIPartitionMoveValue $a 'Outcome'); $ac = [int](Get-SIPartitionMoveValue $a 'Cut')
         if ($ao -eq 'none' -or -not $ao) {
             & $say 'partitions: the database does not carry the collection partitions yet (the schema step of the next update adds them) -- nothing done'
+            Exit-SIPartitionLease -Invoke $leaseInvoke -Holder $leaseHolder   # (an early return: the lease is given up here)
             $out.Lines = $lines.ToArray(); return $out
         }
         if ($ac -gt 0) { $did = $true }
@@ -1967,6 +2406,8 @@ function Invoke-SIPartitionHousekeeping {
             $null = & $Invoke (Get-SIPartitionLeftSaveSql) @{ S = $(if ($skip) { ',' + $skip + ',' } else { '' }); N = [string]$removed.Count } 'nonquery'
         } catch { }
 
+        # #1497 belt and braces before the history's partitions change: no members' rebuild left on the table
+        foreach ($l in @(Stop-SIHistoryMemberPausedRebuild -Invoke $Invoke)) { & $say $l }
         # (d) #1332 the finding history leaves by partition (30 days by default; frozen collections kept; never row deletes)
         $wd = & $stop
         if ($wd) { $more = $true; & $say ('history: the partition step waits -- {0}' -f $wd) }
@@ -1984,6 +2425,15 @@ function Invoke-SIPartitionHousekeeping {
             $out.Migration = $hm
             foreach ($l in @($hm.Lines)) { & $say $l }
             if ([string]$hm.Status -in 'progress', 'waiting') { $more = $true } elseif ([string]$hm.Status -eq 'failed') { $failed = $true } elseif ([long]$hm.Written -gt 0) { $did = $true }
+        }
+        # (f) #1497 the history's members onto compressed pages (index partition by index partition; nothing to do = no line)
+        $wf = & $stop
+        if ($wf) { $more = $true }
+        elseif ($Compress) {
+            $hc = Invoke-SIHistoryMemberCompression -Invoke $siRawInvoke -DeadlineUtc $DeadlineUtc -ShouldStop $ShouldStop -Log { param($m) }
+            $out | Add-Member -NotePropertyName Compression -NotePropertyValue $hc -Force
+            foreach ($l in @($hc.Lines)) { & $say $l }
+            if ($hc.Status -eq 'failed') { $failed = $true } elseif ($hc.Status -eq 'progress') { $more = $true } elseif ($hc.Status -eq 'done') { $did = $true }
         }
     } catch {
         $failed = $true

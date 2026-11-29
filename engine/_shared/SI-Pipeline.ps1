@@ -1741,15 +1741,24 @@ function Invoke-SIPipelineUpkeep {
         pages show; an install with nothing published yet gets its first publish), -Statistics { param($Beat) } (only with
         -Stats: after a run), -Cleanup { param($Beat) } (old data). A part that fails is one WARNING and the next part runs;
         never throws. Returns the parts that ran, in order.
+        -Phase { param($Name, $Seconds, $Rows) } (#1489): each part that ran is timed -- 'close-out: copies' / 'close-out:
+        statistics' / 'close-out: clean-up', its seconds and, when the part answers a result with Refreshed (the statistics
+        refresh), that count (else -1); a part that failed is timed too. Measurement only: a -Phase that fails is ignored.
     #>
-    param([scriptblock]$Beat, [scriptblock]$CatchUp, [scriptblock]$Statistics, [scriptblock]$Cleanup, [bool]$Stats, [scriptblock]$Log = { param($l, $m) })
+    param([scriptblock]$Beat, [scriptblock]$CatchUp, [scriptblock]$Statistics, [scriptblock]$Cleanup, [bool]$Stats, [scriptblock]$Log = { param($l, $m) },
+          [scriptblock]$Phase)
     $done = New-Object System.Collections.Generic.List[string]
     $parts = @(@('copies', $CatchUp, $true), @('statistics', $Statistics, $Stats), @('clean-up', $Cleanup, $true))
     foreach ($p in $parts) {
         if (-not $p[1] -or -not $p[2]) { continue }
         if ($Beat) { try { $null = & $Beat } catch { } }
-        try { $null = & $p[1] $Beat; $done.Add([string]$p[0]) }
+        $pw = [Diagnostics.Stopwatch]::StartNew(); $pRows = -1L
+        try {
+            $out = @(& $p[1] $Beat); $done.Add([string]$p[0])
+            foreach ($o in $out) { if ($null -ne $o -and $o.PSObject.Properties['Refreshed']) { try { $pRows = [long]$o.Refreshed } catch { } } }
+        }
         catch { try { & $Log 'WARN' ('the wake-up''s upkeep ({0}) did not finish ({1}) -- the next wake-up does it again' -f $p[0], $_.Exception.Message) } catch { } }
+        if ($Phase) { try { $null = & $Phase ('close-out: ' + [string]$p[0]) $pw.Elapsed.TotalSeconds $pRows } catch { } }
     }
     , $done.ToArray()
 }

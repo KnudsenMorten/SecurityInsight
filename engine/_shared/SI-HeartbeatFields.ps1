@@ -247,6 +247,14 @@ $script:SIHeartbeatFields = @{
     # the rows of retired collections still waiting to be removed (agreed with Invardia 2026-10-24: no database-load ticket
     # while it is > 0) -- the LAST key of Pipeline when known (Get-SIHeartbeatHousekeepingRowsLeft); absent = not known
     PipelineHousekeepingField = 'housekeepingRowsLeft'
+    # #1491 (Invardia 2026-11-28): normalRunMinutes -- the longest recent successful FULL run in whole minutes
+    # (Get-SIPipelineNormalRunMinutes), so a source is judged "behind" against the install's own schedule + run length, never
+    # a flat number of hours. A framework key, optional, after the progress keys and before stalledSteps / housekeepingRowsLeft.
+    # REMOVE-ME (#1491): Invardia's wire contract is CLOSED and does not name the key yet -- the value is built and tested but
+    # NOT SENT while PipelineSendNormalRun is $false. Set it $true (the ONLY place) once Invardia says the key is live; then
+    # drop this switch.
+    PipelineNormalRunField = 'normalRunMinutes'
+    PipelineSendNormalRun  = $false
     # 2026-10-29 (owner): the running steps far past their last run's time with no progress -- an optional key of Pipeline after
     # the progress keys and before housekeepingRowsLeft, present only when there is one; a refusal resends Pipeline without it
     PipelineStalledField = 'stalledSteps'
@@ -322,7 +330,10 @@ $script:SIHeartbeatFields = @{
                           DatabaseNearFull = 'si-data-1403'
                           # 2026-11-10: the clean-up of old data cannot finish before the next run at the pace the database's load
                           # allows (cfg.InstallState 'Housekeeping' behind) -- support is told (the ticket)
-                          HousekeepingBehind = 'si-data-1405' }
+                          HousekeepingBehind = 'si-data-1405'
+                          # #1492: the data sync's linked-findings check found a collection not put through the linking rules, or a
+                          # carried report's linked findings missing (cfg.InstallState 'LinkedFindings') -- support is told (the ticket)
+                          LinkedFindings = 'si-data-1407' }
     # #904: a database at or above this share of its maximum size is said (Warnings si-data-1403) before a write fails
     DatabaseNearFullPct = 85
     # #1210 (Invardia contract SQL-STATS-PROOF, framework §12.27 point 5; its check PERF-01): Database carries EXACTLY these
@@ -419,6 +430,9 @@ $script:SIHeartbeatFields = @{
     # 2026-11-10: the clean-up's progress (cfg.InstallState 'Housekeeping', written by every wake-up of the runner) is read while
     # it is at most this old -- a runner that no longer wakes has its own warning (si-flow-1201)
     HousekeepingRecordHours = 24
+    # #1492: the linked-findings check's record (cfg.InstallState 'LinkedFindings', written by every data sync) is read while it is
+    # at most max(this, 2 x the newest ended run's length + the time between runs) old (Get-SIHeartbeatLinkedFindingsHours)
+    LinkedFindingsRecordHours = 30
 }
 
 function Get-SIHeartbeatFieldsContract { $script:SIHeartbeatFields }
@@ -621,8 +635,15 @@ function Test-SIHeartbeatField {
             $withHk = [bool]($Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$hkName])
             $snName = [string]$c.PipelineStalledField
             $withSt = [bool]($Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$snName])
-            $names = @($c.Fields.Pipeline); if ($withEta) { $names += @($c.PipelineEtaFields) }; if ($withSt) { $names += $snName }; if ($withHk) { $names += $hkName }
+            # #1491: normalRunMinutes only while its switch is on (Invardia's contract does not name it yet)
+            $nrName = [string]$c.PipelineNormalRunField
+            $withNr = [bool]($c.PipelineSendNormalRun -and $Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$nrName])
+            $names = @($c.Fields.Pipeline); if ($withEta) { $names += @($c.PipelineEtaFields) }; if ($withNr) { $names += $nrName }; if ($withSt) { $names += $snName }; if ($withHk) { $names += $hkName }
             $w = & $exact $Value $names 'Pipeline'; if ($w) { return $w }
+            if ($withNr) {
+                $nr = $Value.$nrName
+                if (-not (($nr -is [int] -or $nr -is [long]) -and $nr -ge 0)) { return "Pipeline.$nrName is not a whole number >= 0" }
+            }
             if ($withHk) {
                 $hk = $Value.$hkName
                 if (-not (($hk -is [int] -or $hk -is [long]) -and $hk -ge 0)) { return "Pipeline.$hkName is not a whole number >= 0" }
@@ -973,7 +994,7 @@ IF OBJECT_ID(N'cfg.JobFlow') IS NOT NULL
     INSERT @r (K, Name, Txt) SELECT TOP (1) N'def', Mode, DefinitionJson FROM cfg.JobFlow WHERE FlowId = N'daily';
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState
-    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead');
+    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead');
 IF OBJECT_ID(N'cfg.ServiceNowCheck') IS NOT NULL
     INSERT @r (K, Name, T1, Txt, T2)
     SELECT N'snow', c.[Output], c.CheckedAt, c.Outcome,
@@ -1606,10 +1627,30 @@ function Get-SIHeartbeatPipeline {
             }
             $due = Get-SIJobFlowDue -Definition $d -Previous $prev -NowUtc $NowUtc
             if ($due.Action -eq 'Wait' -and $due.NextUtc) { $v.nextStartUtc = ConvertTo-SIHeartbeatUtc $due.NextUtc }
-            elseif ($due.Action -eq 'Start') { $v.nextStartUtc = ConvertTo-SIHeartbeatUtc $NowUtc }
+            # #1491 (SUP-2026-00776/777/778): a start that is OWED and has not begun is said as the time it was owed -- the slot
+            # (a scheduled / catch-up start), or for an interval the previous run's end + the interval -- a FIXED time, so a
+            # missed run stays visible as a start in the past. Never "now": a value that moves with every heartbeat hid how
+            # long a start had been owed and never counted as a start still to come.
+            elseif ($due.Action -eq 'Start') {
+                $owed = $null
+                if ($due.SlotUtc) { $owed = $due.SlotUtc }
+                elseif ([string]$d.Cadence -eq 'interval' -and $prev -and $prev.EndedUtc) {
+                    $iv = [int]$d.IntervalMinutes; if ($iv -lt 1) { $iv = 1440 }
+                    $owed = ([datetime]$prev.EndedUtc).ToUniversalTime().AddMinutes($iv)
+                }
+                if ($null -eq $owed) { $owed = $NowUtc }
+                $v.nextStartUtc = ConvertTo-SIHeartbeatUtc $owed
+            }
         } catch { }
     }
-    if (-not $Eta) { return (New-SIHeartbeatOrdered -Names $script:SIHeartbeatFields.Fields.Pipeline -Values $v) }
+    # #1491: normalRunMinutes -- built always, SENT only while PipelineSendNormalRun is on (REMOVE-ME there)
+    $nrOn = [bool]$script:SIHeartbeatFields.PipelineSendNormalRun
+    $nrMin = if ($nrOn) { Get-SIPipelineNormalRunMinutes -Rows $Rows } else { $null }
+    if (-not $Eta) {
+        $o = New-SIHeartbeatOrdered -Names $script:SIHeartbeatFields.Fields.Pipeline -Values $v
+        if ($nrOn -and $null -ne $nrMin) { $o = Add-SIPipelineNormalRun -Pipeline $o -Minutes $nrMin }
+        return $o
+    }
     # the progress and estimated end -- over the same rows (the runs read, their steps, the queue count)
     $asStep = { param($r) [pscustomobject]@{ FlowRunId = [string](Get-SIHeartbeatRowValue $r 'Txt'); Order = (Get-SIHeartbeatRowValue $r 'N1'); Group = (Get-SIHeartbeatRowValue $r 'N2')
                                              Job = [string](Get-SIHeartbeatRowValue $r 'Name'); State = [string](Get-SIHeartbeatRowValue $r 'S')
@@ -1628,7 +1669,43 @@ function Get-SIHeartbeatPipeline {
     # the two arrays are set again as arrays
     $o.runningSteps = [object[]]@($e.runningSteps | Where-Object { $null -ne $_ })
     $o.remainingSteps = [object[]]@($e.remainingSteps | Where-Object { $null -ne $_ })
+    if ($nrOn -and $null -ne $nrMin) { $o = Add-SIPipelineNormalRun -Pipeline $o -Minutes $nrMin }
     $o
+}
+
+function Get-SIPipelineNormalRunMinutes {
+    <#
+        PURE. #1491 (Invardia 2026-11-28, framework key Pipeline.normalRunMinutes): how long a normal run of this install takes
+        -- the LONGEST successful FULL run among the runs the heartbeat reads (cfg.FlowRun, the newest RunsRead), in whole
+        minutes rounded up. A full run: State Succeeded, the whole pipeline (Scope pipeline -- the 'runscope' row; none
+        recorded = pipeline), not from a step (FromStep empty), with a start and an end. Measured, never a fixed number: a
+        failed, stopped, cancelled, running, one-step or from-step run does not count. $null when no such run was read.
+    #>
+    param([object[]]$Rows)
+    $scope = @{}
+    foreach ($s in @(Get-SIHeartbeatRowsOf $Rows 'runscope')) { $scope[[string](Get-SIHeartbeatRowValue $s 'Name')] = [string](Get-SIHeartbeatRowValue $s 'S') }
+    $best = $null
+    foreach ($r in @(Get-SIHeartbeatRowsOf $Rows 'run')) {
+        if ([string](Get-SIHeartbeatRowValue $r 'S') -ne 'Succeeded') { continue }
+        if ([string](Get-SIHeartbeatRowValue $r 'Txt')) { continue }
+        $rid = [string](Get-SIHeartbeatRowValue $r 'Name')
+        if ($scope.ContainsKey($rid) -and $scope[$rid] -and $scope[$rid] -ne 'pipeline') { continue }
+        $a = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $r 'T1'); $b = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $r 'T2')
+        if ($null -eq $a -or $null -eq $b -or $b -lt $a) { continue }
+        $m = [long][Math]::Ceiling(($b - $a).TotalMinutes)
+        if ($null -eq $best -or $m -gt $best) { $best = $m }
+    }
+    $best
+}
+
+function Add-SIPipelineNormalRun {
+    <# PURE. #1491: -Pipeline with normalRunMinutes = -Minutes after the agreed / progress keys (every other key as it was). #>
+    param([Parameter(Mandatory)]$Pipeline, [Parameter(Mandatory)][long]$Minutes)
+    $nrName = [string]$script:SIHeartbeatFields.PipelineNormalRunField
+    $o = [ordered]@{}
+    foreach ($pr in $Pipeline.PSObject.Properties) { if ($pr.Name -ne $nrName) { $o[$pr.Name] = $pr.Value } }
+    $o[$nrName] = $Minutes
+    [pscustomobject]$o
 }
 
 # =====================================================================================================================
@@ -2292,9 +2369,10 @@ function Get-SIHeartbeatUpdate {
     <#
         PURE. Update from the cfg rows (cfg.InstallState 'UpdateState', the compact state the updater writes) and what this
         job knows: installed = the release this job runs (-Installed); available = the version of the updater's last code
-        manifest; lastUpdaterRunUtc = its last check; lastUpdaterResult: failed (an error, or the manifest was refused /
-        not answered / the roll did not reach it), succeeded (the manifest's update is applied), nothing-to-do (current,
-        held, deferred, off); nextUpdateUtc = the next tick of the updater's timer (-UpdaterCron).
+        manifest; lastUpdaterRunUtc = its last check; lastUpdaterResult: failed (an error at the install, or the manifest
+        was refused / the roll did not reach it), succeeded (the manifest's update is applied), nothing-to-do (current,
+        held, deferred, off, and #1493: Invardia answered 5xx / could not be reached -- the next run asks again);
+        nextUpdateUtc = the next tick of the updater's timer (-UpdaterCron).
     #>
     param([object[]]$Rows, [AllowEmptyString()][string]$Installed, [AllowEmptyString()][string]$UpdaterCron, [Parameter(Mandatory)][datetime]$NowUtc)
     $v = @{}
@@ -2313,8 +2391,10 @@ function Get-SIHeartbeatUpdate {
                 $seq = ConvertTo-SIHeartbeatCount $code.sequence; $app = $code.applied
                 $v.lastUpdaterResult = switch ($act) {
                     'update' { if ($null -ne $seq -and $null -ne $app -and [long]$app -ge [long]$seq) { 'succeeded' } else { 'failed' } }
-                    { $_ -in @('current', 'none', 'off', 'hold', 'held', 'deferred', 'waiting') } { 'nothing-to-do' }
-                    { $_ -in @('refused', 'error', 'unauthorized', 'forbidden', 'notfound', 'invalid', 'network') } { 'failed' }
+                    # #1493 (Invardia 2026-11-28, closed contract): 'network' = an Invardia 5xx / network error on the manifest --
+                    # nothing changed at the install, the next run asks again: nothing-to-do (the reason stays in SI's state)
+                    { $_ -in @('current', 'none', 'off', 'hold', 'held', 'deferred', 'waiting', 'network') } { 'nothing-to-do' }
+                    { $_ -in @('refused', 'error', 'unauthorized', 'forbidden', 'notfound', 'invalid') } { 'failed' }
                     default { $null }
                 }
                 if ($err -and $v.lastUpdaterResult -ne 'failed') { $v.lastUpdaterResult = 'failed' }
@@ -2619,6 +2699,27 @@ function Get-SIHeartbeatMail {
     New-SIHeartbeatOrdered -Names $c.Fields.Mail -Values $v
 }
 
+function Get-SIHeartbeatLinkedFindingsHours {
+    <#
+        PURE. #1492 (review B) how old the linked-findings record (cfg.InstallState 'LinkedFindings', written once per data sync)
+        may be and still be read -- relative to THIS install's own cadence, so a defect that stays is never let go between two
+        records at an install whose runs take a day or more: max(LinkedFindingsRecordHours, 2 x the newest ENDED pipeline run's
+        length + the time between the two newest runs' starts), over the cfg rows the heartbeat already read (K 'run': T1 start,
+        T2 end). Fewer than one ended run: the floor; one run only: 2 x its length.
+    #>
+    param([object[]]$Rows)
+    $floor = [double]$script:SIHeartbeatFields.LinkedFindingsRecordHours
+    $runs = @(Get-SIHeartbeatRowsOf $Rows 'run' | ForEach-Object {
+            [pscustomobject]@{ S = (ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $_ 'T1')); E = (ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $_ 'T2')) } } |
+              Where-Object { $null -ne $_.S } | Sort-Object S -Descending)
+    $ended = @($runs | Where-Object { $null -ne $_.E -and $_.E -ge $_.S })
+    if (-not $ended.Count) { return $floor }
+    $len = ($ended[0].E - $ended[0].S).TotalHours
+    $gap = 0.0
+    if ($runs.Count -ge 2) { $gap = [math]::Max(0.0, ($runs[0].S - $runs[1].S).TotalHours) }
+    [math]::Max($floor, (2 * $len) + $gap)
+}
+
 function Get-SIHeartbeatLongRun {
     <#
         PURE. si-flow-1203 over the cfg rows the heartbeat already read (Get-SIHeartbeatFieldsCfgSql: K 'run' -- Txt = its
@@ -2748,6 +2849,10 @@ function Get-SIHeartbeatWarnings {
           si-data-1405  2026-11-10: the clean-up of old data cannot finish before the next scheduled run at the pace the
                         database's load allows (cfg.InstallState 'Housekeeping' behind, its record at most 24 h old --
                         Get-SIDataHousekeepingVerdict, SI-DataSql.ps1); since = when it fell behind. Support (the ticket)
+          si-data-1407  #1492: the data sync's linked-findings check found a complete collection not put through the linking
+                        rules, or a carried report's linked findings missing (cfg.InstallState 'LinkedFindings' unfolded /
+                        carryLost above 0, its record at most max(30 h, 2 x the last run + the run interval) old). The counts stay in that record and in the run's key
+                        numbers (Warnings carry the code and since only). Support (the ticket); since = when it was first found
         Only codes that are in the catalogue are returned (-Catalogue: the codes). At most 20.
     #>
     param([object[]]$Rows, [AllowNull()][object[]]$Sources, [Parameter(Mandatory)][datetime]$NowUtc, [string[]]$Catalogue, [AllowNull()][object[]]$ArmJobs,
@@ -2810,6 +2915,20 @@ function Get-SIHeartbeatWarnings {
         if ($null -eq $hka -and $hko.PSObject.Properties['at']) { $hka = ConvertTo-SIHeartbeatTime $hko.at }
         $hkb = ConvertTo-SIHeartbeatTime $hko.behind
         if ($null -ne $hka -and $null -ne $hkb -and ($NowUtc - $hka).TotalHours -le [double]$c.HousekeepingRecordHours -and ($NowUtc - $hka).TotalHours -ge -1) { & $add $c.WarningCodes.HousekeepingBehind $hkb }
+    }
+    # #1492: the data sync's linked-findings check (cfg.InstallState 'LinkedFindings': unfolded collections, missing carried
+    # evidence rows) -- either above 0 in a record at most LinkedFindingsRecordHours old; since = when the check first found it
+    $lf = & $stateRow 'LinkedFindings'; $lfo = & $json $lf
+    if ($lfo) {
+        $lfu = 0L; $lfl = 0L
+        try { if ($lfo.PSObject.Properties['unfolded']) { $lfu = [long]$lfo.unfolded }; if ($lfo.PSObject.Properties['carryLost']) { $lfl = [long]$lfo.carryLost } } catch { $lfu = 0L; $lfl = 0L }
+        if ($lfu -gt 0 -or $lfl -gt 0) {
+            $lfa = ConvertTo-SIHeartbeatTime $(if ($lfo.PSObject.Properties['checkedUtc']) { $lfo.checkedUtc } else { Get-SIHeartbeatRowValue $lf 'T1' })
+            $lfh = Get-SIHeartbeatLinkedFindingsHours -Rows $Rows
+            if ($null -ne $lfa -and ($NowUtc - $lfa).TotalHours -le $lfh -and ($NowUtc - $lfa).TotalHours -ge -1) {
+                & $add $c.WarningCodes.LinkedFindings $(if ($lfo.PSObject.Properties['sinceUtc'] -and $lfo.sinceUtc) { $lfo.sinceUtc } else { $lfa })
+            }
+        }
     }
     # a source that refuses SecurityInsight's identity
     foreach ($s in @($Sources)) {

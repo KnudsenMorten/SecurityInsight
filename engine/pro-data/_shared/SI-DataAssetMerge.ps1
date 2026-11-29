@@ -83,7 +83,45 @@ function Get-SIDataMergeAssetSql {
         (they are stored again for To on the next load), the asset row goes, and every collection that held its findings is
         derived again. Re-checked INSIDE the transaction: To exists, From exists and is not a ledger asset -- else nothing
         is changed. Returns one row per day touched (Day, Findings) -- none when nothing moved.
+        #1480 -KeyMap (SI_Data_OneModel on; the caller checked the database carries the map): the SAME statement, and before
+        its COMMIT the merge is recorded in sidata.AssetKeyMap (@Via) and the final mapping rebuilt with the cycle check
+        (SI-DataAssetKeyMap.ps1 Get-SIDataAssetKeyMapWriteSql); each row then also answers KeyMapCycle (1 = the map write was
+        rolled back to its save point, the merge stands). Without -KeyMap: the statement of before, word for word.
     #>
+    param([switch]$KeyMap, [switch]$Scoped)
+    if ($Scoped) {
+        # #1480 (owner 2026-11-28 "Rebuild only what moved"; SI_Data_OneModel on, sidata.MergeScope there): the -KeyMap
+        # statement, but a collection that was ALREADY BUILT keeps its three marks -- its moved findings are recorded in
+        # sidata.MergeScope instead (a finding moved again in this run keeps its first From), and the data sync rebuilds what
+        # moved (SI-DataScopedRederive.ps1). A collection not built yet has its marks cleared as before. The rows move the same.
+        $s = Get-SIDataMergeAssetSql -KeyMap
+        $anchor = 'INSERT #t (CollectionId) SELECT DISTINCT CollectionId FROM sidata.Finding WHERE AssetKey = @From;'
+        if ($s.IndexOf($anchor) -lt 0) { throw 'the merge statement could not be built with its scope' }
+        $scopeSql = @'
+
+CREATE TABLE #u (CollectionId int PRIMARY KEY);
+INSERT #u (CollectionId) SELECT t.CollectionId FROM #t AS t JOIN sidata.Collection AS c ON c.CollectionId = t.CollectionId WHERE c.DerivedAt IS NULL;
+UPDATE s SET ToKey = @To FROM sidata.MergeScope AS s WHERE s.ToKey = @From;
+INSERT sidata.MergeScope (CollectionId, FindingId, FromKey, ToKey, RowHash, OldTier, OldSeverity, OldDomain, OldReport, OldLc, OldExempt, OldAssetName, OldCategory)
+SELECT f.CollectionId, f.FindingId, @From, @To, {ROWHASH}, f.Tier, f.Severity, f.SecurityDomain, f.ReportName, f.CiLifecycle, f.ExemptionId, f.AssetName, f.RaCategory FROM sidata.Finding AS f
+WHERE f.AssetKey = @From AND NOT EXISTS (SELECT 1 FROM #u AS u WHERE u.CollectionId = f.CollectionId)
+  AND NOT EXISTS (SELECT 1 FROM sidata.MergeScope AS x WHERE x.CollectionId = f.CollectionId AND x.FindingId = f.FindingId);
+'@
+        $s = $s.Replace($anchor, $anchor + $scopeSql.TrimEnd().Replace('{ROWHASH}', (Get-SIDataMergeScopeRowHashExpr -Alias 'f')))
+        $clear = 'JOIN #t AS t ON t.CollectionId = c.CollectionId'
+        if (([regex]::Matches($s, [regex]::Escape($clear))).Count -ne 3) { throw 'the merge statement could not be built with its scope' }
+        $s = $s.Replace($clear, 'JOIN #u AS t ON t.CollectionId = c.CollectionId')
+        if ($s.IndexOf('INSERT sidata.MergeScope') -gt $s.IndexOf('UPDATE sidata.Finding SET AssetKey = @To')) { throw 'the merge statement could not be built with its scope' }
+        return $s
+    }
+    if ($KeyMap) {
+        $base = Get-SIDataMergeAssetSql
+        $m = [regex]::Match($base, '(?s)^(.*?\r?\n)(COMMIT;\r?\nSELECT DISTINCT CONVERT\(nvarchar\(10\), CAST\(c\.CollectionTime AS date\), 23\) AS \[Day\], @n AS Findings)(.*)$')
+        if (-not $m.Success) { throw 'the merge statement could not be built with its key map' }
+        $s = $m.Groups[1].Value + (Get-SIDataAssetKeyMapWriteSql) + "`r`n" + $m.Groups[2].Value + ', @kmCycle AS KeyMapCycle' + $m.Groups[3].Value
+        if ($s -notmatch 'INSERT sidata\.AssetKeyMap' -or $s -notmatch 'AS KeyMapCycle' -or $s.IndexOf('SAVE TRANSACTION kmap;') -gt $s.IndexOf('COMMIT;')) { throw 'the merge statement could not be built with its key map' }
+        return $s
+    }
     @'
 SET XACT_ABORT ON;
 BEGIN TRAN;
@@ -118,16 +156,38 @@ function Invoke-SIDataDuplicateAssetMerge {
         #297/#298: merges every unambiguous duplicate / phantom asset into the asset that carries its id (see
         Get-SIDataDuplicateAssetsSql and Select-SIDataAssetMerges for the guards). -DryRun reports only. Idempotent: a
         merged asset is gone, so a second run finds nothing. Returns @{ Merged; Skipped; Findings; Days }.
+        #1480 -KeyMap (SI_Data_OneModel on): every merge is also recorded in the key map, in its own transaction
+        (Get-SIDataMergeAssetSql -KeyMap); a database without the map merges as before. Without it: as before, word for word.
+        #1472 -OnlyMapped (with -KeyMap; Invoke-SIDataAssetKeyMapAtLoad): the same candidates and the same guards over ALL of
+        them (so "its match is itself a duplicate" is decided exactly as by the repair), then only the keys the map already
+        knows are merged; the others are left for the repair, which says them.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [switch]$DryRun, [scriptblock]$Log)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [switch]$DryRun, [scriptblock]$Log, [switch]$KeyMap, [switch]$OnlyMapped, [switch]$Scoped)
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Host ('[{0}] {1}' -f $level, $msg) } }
+    $mapped = $null
+    if ($KeyMap) {
+        $KeyMap = [bool]([int](& $Invoke (Get-SIDataAssetKeyMapReadySql) @{} 'scalar') -eq 1)
+        # #1480 -Scoped (switch on): an already built collection keeps its marks, its moved findings are recorded in
+        # sidata.MergeScope (Get-SIDataMergeAssetSql -Scoped); a database without the table merges with the key map as before
+        if ($Scoped) { $Scoped = $KeyMap -and [bool]([int](& $Invoke (Get-SIDataMergeScopeReadySql) @{} 'scalar') -eq 1) }
+        if ($OnlyMapped -and -not $KeyMap) { return [pscustomobject]@{ Merged = @(); Skipped = @(); Findings = 0L; Days = @() } }
+        if ($OnlyMapped) {
+            $mapped = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            $mk = & $Invoke (Get-SIDataAssetKeyMapKeysSql) @{} 'reader'
+            foreach ($r in @(@($mk) | Where-Object { $_ })) { [void]$mapped.Add([string]$r['FromKey']) }
+        }
+    } else { $Scoped = $false }
     $raw = & $Invoke (Get-SIDataDuplicateAssetsSql) @{} 'reader'
     $cands = @(@($raw) | Where-Object { $_ } | ForEach-Object {
         [pscustomobject]@{ FromKey = [string]$_['FromKey']; FromName = [string]$_['FromName']; ToKey = [string]$_['ToKey']; ToName = [string]$_['ToName']; Via = [string]$_['Via']
                            Owners = [long]$_['Owners']; Findings = [long]$_['Findings']; Refs = [long]$_['Refs'] } })
     # the settings references, counted per candidate (the candidate list says only whether the tables exist)
-    foreach ($c in $cands) { if ($c.Refs -eq 0) { $c.Refs = [long](& $Invoke (Get-SIDataDuplicateRefsSql) @{ AssetKey = $c.FromKey } 'scalar') } }
+    foreach ($c in $cands) { if ($c.Refs -eq 0 -and ($null -eq $mapped -or $mapped.Contains($c.FromKey))) { $c.Refs = [long](& $Invoke (Get-SIDataDuplicateRefsSql) @{ AssetKey = $c.FromKey } 'scalar') } }
     $sel = Select-SIDataAssetMerges -Candidates $cands
+    if ($null -ne $mapped) {
+        # #1472 only the mapped keys; a skipped one is said by the repair after the load (never twice)
+        $sel = [pscustomobject]@{ Merge = @($sel.Merge | Where-Object { $mapped.Contains([string]$_.From) }); Skip = @() }
+    }
     foreach ($s in $sel.Skip) { & $Log 'WARN' ("assets      : '{0}' ({1}) looks like a duplicate but is NOT merged: {2}." -f $s.FromName, $s.From, $s.Reason) }
     $res = [pscustomobject]@{ Merged = @(); Skipped = @($sel.Skip); Findings = 0L; Days = @() }
     if (-not @($sel.Merge).Count) { return $res }
@@ -138,10 +198,15 @@ function Invoke-SIDataDuplicateAssetMerge {
     }
     $days = New-Object System.Collections.Generic.List[string]
     $done = New-Object System.Collections.Generic.List[object]
+    $mergeSql = if ($Scoped) { Get-SIDataMergeAssetSql -Scoped } elseif ($KeyMap) { Get-SIDataMergeAssetSql -KeyMap } else { Get-SIDataMergeAssetSql }
     foreach ($m in $sel.Merge) {
         # a reader answer is ONE array object: assigned first, then enumerated (as everywhere in the data sync)
-        $mergeRaw = & $Invoke (Get-SIDataMergeAssetSql) @{ From = $m.From; To = $m.To } 'reader'
+        $mp = @{ From = $m.From; To = $m.To }; if ($KeyMap) { $mp.Via = [string]$m.Via }
+        $mergeRaw = & $Invoke $mergeSql $mp 'reader'
         $rows = @(@($mergeRaw) | Where-Object { $_ })
+        if ($KeyMap -and @($rows | Where-Object { [string]$_['KeyMapCycle'] -eq '1' }).Count) {
+            & $Log 'WARN' ("assets      : '{0}' ({1}) is merged into '{2}' ({3}), but recording it in the key map would have made a loop -- the key map is left as it was for this merge." -f $m.FromName, $m.From, $m.ToName, $m.To)
+        }
         $moved = if ($rows.Count) { [long]$rows[0]['Findings'] } else { 0L }
         foreach ($r in $rows) { $d = [string]$r['Day']; if ($d -and -not $days.Contains($d)) { $days.Add($d) } }
         $done.Add([pscustomobject]@{ From = $m.From; FromName = $m.FromName; To = $m.To; ToName = $m.ToName; Via = $m.Via; Findings = $moved })
@@ -150,4 +215,35 @@ function Invoke-SIDataDuplicateAssetMerge {
     }
     $res.Merged = $done.ToArray(); $res.Days = $days.ToArray()
     $res
+}
+
+function Invoke-SIDataAssetKeyMapAtLoad {
+    <#
+        #1472 (SI_Data_OneModel on) THE LOAD RESOLVES WHAT THE MAP KNOWS: at the end of the data sync's load step (after the
+        collections and the CIs' tags are written, before the repairs), a key the map already knows that the load wrote again
+        as an asset is merged into its asset there -- the merge's own candidates, guards and statement (Invoke-SIDataDuplicateAssetMerge
+        -KeyMap -OnlyMapped), so the rows end exactly as the repair would leave them; the repair after it then finds nothing
+        for that key. First, a mapped key that is a LEDGER asset again loses its row (its findings are its own).
+        Why not before the rows are written: the load fills a finding's missing tier from its asset and stamps its CI's
+        lifecycle -- both read the asset the row names, so resolving the key earlier would store different values than load +
+        repair. Returns @{ Merged; Skipped; Findings; Days; Pruned }. Never fails the run: a failure is said and the repair after
+        the load merges as before.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log)
+    if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Host ('[{0}] {1}' -f $level, $msg) } }
+    $none = [pscustomobject]@{ Merged = @(); Skipped = @(); Findings = 0L; Days = @(); Pruned = @() }
+    try {
+        if ([int](& $Invoke (Get-SIDataAssetKeyMapReadySql) @{} 'scalar') -ne 1) { return $none }
+        $prunedRaw = & $Invoke (Get-SIDataAssetKeyMapPruneSql) @{} 'reader'
+        $pruned = @(@($prunedRaw) | Where-Object { $_ } | ForEach-Object { [string]$_['FromKey'] })
+        foreach ($p in $pruned) { & $Log 'INFO' ("assets      : '{0}' is a ledger asset again -- the key map no longer moves its findings." -f $p) }
+        if ([long](& $Invoke (Get-SIDataAssetKeyMapPendingSql) @{} 'scalar') -le 0) { $none.Pruned = $pruned; return $none }
+        $r = Invoke-SIDataDuplicateAssetMerge -Invoke $Invoke -Log $Log -KeyMap -OnlyMapped
+        $r | Add-Member -NotePropertyName Pruned -NotePropertyValue $pruned -Force
+        if (@($r.Merged).Count) { & $Log 'OK' ("assets      : {0} asset id(s) the key map knows were resolved at load ({1} finding(s) on their asset)" -f @($r.Merged).Count, $r.Findings) }
+        $r
+    } catch {
+        & $Log 'WARN' ("assets      : the key map could not be applied at load ({0}) -- the repair after the load merges as before." -f $_.Exception.Message)
+        $none
+    }
 }

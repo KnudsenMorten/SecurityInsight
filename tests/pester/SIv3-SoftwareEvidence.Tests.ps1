@@ -508,7 +508,7 @@ Describe 'the schema: additive, and on a real SQL Server' {
                        'IX_SoftwareEvidence_Software ON sidata.SoftwareEvidence (Vendor, Product, Version)', 'CONSTRAINT PK_SoftwareEvidenceDevice PRIMARY KEY CLUSTERED (DeviceId)',
                        "CHECK (State IN ('read', 'unknown', 'writing'))", 'CREATE VIEW sidata.vSoftwareEvidence', "JOIN sidata.SoftwareEvidenceDevice s ON s.DeviceId = e.DeviceId AND s.State = N''read''") { $s | Should -Match ([regex]::Escape($x)) }
     }
-    It 'the write is one transaction per chunk: the old rows go and the state turns writing in the first, read in the last; an unknown device keeps no row' {
+    It 'the FULL write (one model off, the backup) is one transaction per chunk: the old rows go and the state turns writing in the first, read in the last; an unknown device keeps no row' {
         $w = Get-SISoftwareEvidenceWriteSql
         $w | Should -Match 'SET XACT_ABORT ON;'
         $w | Should -Match 'BEGIN TRAN;'
@@ -521,10 +521,10 @@ Describe 'the schema: additive, and on a real SQL Server' {
         Get-SISoftwareEvidenceReadSql | Should -Match "s\.State = N'read'"
         # the chunks: first / last flags as the rows go
         $calls = New-Object System.Collections.Generic.List[object]
-        $null = Write-SISoftwareEvidence -Invoke { param($s, $p, $m) $calls.Add($p); @([pscustomobject]@{ Written = 1 }) } -CollectionTime ([datetime]'2026-11-16T03:00:00Z') -Devices @(@{ DeviceId = $script:D1; State = 'read'; Rows = 5 }) -Rows @(1..5 | ForEach-Object { [pscustomobject]@{ DeviceId = $script:D1; FullPath = "C:\p$_"; Vendor = 'v'; Product = 'p'; Version = '1'; PathType = 'disk'; InstallKind = 'installed' } }) -ChunkRows 2
+        $null = Write-SISoftwareEvidence -Invoke { param($s, $p, $m) $calls.Add($p); @([pscustomobject]@{ Written = 1 }) } -CollectionTime ([datetime]'2026-11-16T03:00:00Z') -Devices @(@{ DeviceId = $script:D1; State = 'read'; Rows = 5 }) -Rows @(1..5 | ForEach-Object { [pscustomobject]@{ DeviceId = $script:D1; FullPath = "C:\p$_"; Vendor = 'v'; Product = 'p'; Version = '1'; PathType = 'disk'; InstallKind = 'installed' } }) -ChunkRows 2 -OneModel off
         @($calls | ForEach-Object { '{0}{1}' -f $_.first, $_.last }) | Should -Be @('10', '00', '01')
         $calls.Clear()
-        $null = Write-SISoftwareEvidence -Invoke { param($s, $p, $m) $calls.Add($p); @([pscustomobject]@{ Written = 0 }) } -CollectionTime ([datetime]'2026-11-16T03:00:00Z') -Devices @(@{ DeviceId = $script:D1; State = 'unknown'; Rows = 0 }) -Rows @()
+        $null = Write-SISoftwareEvidence -Invoke { param($s, $p, $m) $calls.Add($p); @([pscustomobject]@{ Written = 0 }) } -CollectionTime ([datetime]'2026-11-16T03:00:00Z') -Devices @(@{ DeviceId = $script:D1; State = 'unknown'; Rows = 0 }) -Rows @() -OneModel off
         @($calls | ForEach-Object { '{0}{1}' -f $_.first, $_.last }) | Should -Be @('11')
     }
     It 'a missing / empty evidence table marks every device of the run UNKNOWN in the database (its earlier paths go)' {

@@ -119,3 +119,113 @@ function Invoke-SIDataFindingPivots {
         -SchemaSql (Get-SIDataFindingPivotsSchemaCheckSql) -PendingSql (Get-SIDataFindingPivotsPendingSql) -BuildSql (Get-SIDataFindingPivotsSql) `
         -DryRun:$DryRun -Log $Log -BudgetSeconds $BudgetSeconds
 }
+
+# ---------------------------------------------------------------------------------------------------------------------
+#  #1480 (owner 2026-11-28 "Rebuild only what moved") THE PIVOTS' SCOPED VERSION -- a NEW asset merge into an older, already
+#  built collection (SI-DataScopedRederive.ps1; the moved findings in sidata.MergeScope, with their values when they moved).
+#  * the importance rank: the SAME order as Get-SIDataFindingPivotsSql worked out again for the collection, and only a finding
+#    whose rank is not the one it holds is written (a moved finding whose tier or name changed moves the ranks after it);
+#  * the pivot cells (both pivots, both variants): the From and To assets' part of every cell they touch, as built (their cube
+#    rows before the pass) taken away and as now added -- findings and distinct assets both add up over assets, so no finding
+#    of another asset is read (the old AND the new values of a moved finding are covered); a cell no finding is left in goes, a new one comes (its CellId is the table's own
+#    identity, as in a full build);
+#  * the Weighted pivot's cube: the rows of every From and To asset from the SAME expressions, restricted to those assets;
+#  * the state: its counts from the rows. Never a mark, never BuiltAt.
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Get-SIDataScopedFindingPivotsSql {
+    <# ONE collection's scope (@CollectionId): see above. Answers the rows written. #>
+    $base = (Get-SIDataFindingPivotsSql).Replace("`r`n", "`n")
+    $mStart = $base.IndexOf('CREATE TABLE #m ')
+    $mEnd = $base.IndexOf('DECLARE @cells INT')
+    $rStart = $base.IndexOf('CREATE TABLE #r ')
+    $rEnd = $base.IndexOf('DECLARE @lo BIGINT')
+    if ($mStart -lt 0 -or $mEnd -lt $mStart -or $rStart -lt 0 -or $rEnd -lt $rStart) { throw 'the pivot statement could not be scoped' }
+    $rank = $base.Substring($rStart, $rEnd - $rStart)
+    $cube = $base.Substring($mStart, $mEnd - $mStart)
+    $w = 'WHERE f.CollectionId = @CollectionId' + "`n" + 'GROUP BY CASE WHEN f.ExemptionId IS NULL'
+    if ($cube.IndexOf($w) -lt 0 -or $cube.IndexOf('WHERE sm.CollectionId = @CollectionId GROUP BY sm.AssetKey') -lt 0) { throw 'the pivot statement could not be scoped' }
+    $cube = $cube.Replace($w, 'WHERE f.CollectionId = @CollectionId AND f.AssetKey IN (SELECT x.K FROM #aff AS x)' + "`n" + 'GROUP BY CASE WHEN f.ExemptionId IS NULL')
+    $cube = $cube.Replace('WHERE sm.CollectionId = @CollectionId GROUP BY sm.AssetKey', 'WHERE sm.CollectionId = @CollectionId AND sm.AssetKey IN (SELECT x.K FROM #aff AS x) GROUP BY sm.AssetKey')
+    # the cells are keyed on the browser's tier words; the cube holds the finding's tier as it is
+    $tier = $script:SIDataPivotTierWords.Replace('f.Tier', 'r.Tier')
+    $cellKey = "c.Tier = p.Tier AND c.Severity = p.Severity AND c.SecurityDomain = p.SecurityDomain AND c.ByReport = p.ByReport AND (c.ReportName = p.ReportName OR (c.ReportName IS NULL AND p.ReportName IS NULL)) AND (c.Lc = p.CiLifecycle OR (c.Lc IS NULL AND p.CiLifecycle IS NULL))"
+    $rowKey = 'r.Sgn, v.Counted, b.ByReport, CASE WHEN b.ByReport = 1 THEN r.ReportName END, ' + $tier + ", COALESCE(r.Severity, N''), COALESCE(r.SecurityDomain, N''), r.Lc"
+    @"
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+CREATE TABLE #aff (K NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #aff (K) SELECT ms.FromKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId UNION SELECT ms.ToKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId;
+-- the importance rank: the same order, written only where it differs
+$rank
+$cube
+-- the browser's cells of the From and To assets only: what they held as built (their cube rows before this pass) taken away,
+-- what they hold now (#m) added. A cell's findings and its distinct assets both add up over assets (an asset is in a cell
+-- or not), so every other asset's part of a cell is kept as built -- no finding outside the From and To assets is read.
+-- One row per finding group: the cube's primary service row (a finding of an asset in several services is in one).
+CREATE TABLE #d (Counted BIT NOT NULL, ByReport BIT NOT NULL, ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NULL, Tier NVARCHAR(12) COLLATE DATABASE_DEFAULT NOT NULL,
+                 Severity NVARCHAR(30) COLLATE DATABASE_DEFAULT NOT NULL, SecurityDomain NVARCHAR(128) COLLATE DATABASE_DEFAULT NOT NULL, Lc NVARCHAR(16) COLLATE DATABASE_DEFAULT NULL,
+                 Findings BIGINT NOT NULL, Assets BIGINT NOT NULL);
+WITH r AS (
+    SELECT CONVERT(int, -1) AS Sgn, p.Exempted, p.AssetKey, p.Tier, p.SecurityDomain, p.ReportName, p.Severity, p.CiLifecycle AS Lc, p.Findings
+    FROM sidata.PivotCell AS p WHERE p.CollectionId = @CollectionId AND p.ServicePrimary = 1 AND p.AssetKey IN (SELECT x.K FROM #aff AS x)
+    UNION ALL
+    SELECT CONVERT(int, 1), m.Exempted, m.AssetKey, m.Tier, m.SecurityDomain, m.ReportName, m.Severity, m.Lc, m.Findings FROM #m AS m WHERE m.ServicePrimary = 1
+), k AS (
+    SELECT r.Sgn, v.Counted, b.ByReport, CASE WHEN b.ByReport = 1 THEN r.ReportName END AS ReportName, $tier AS Tier,
+           COALESCE(r.Severity, N'') AS Severity, COALESCE(r.SecurityDomain, N'') AS SecurityDomain, r.Lc, r.AssetKey, SUM(r.Findings) AS Findings
+    FROM r CROSS APPLY (VALUES (CONVERT(bit, 0)), (CONVERT(bit, 1))) AS v (Counted) CROSS APPLY (VALUES (CONVERT(bit, 0)), (CONVERT(bit, 1))) AS b (ByReport)
+    WHERE (v.Counted = 0 OR r.Exempted = 0) AND (b.ByReport = 0 OR r.ReportName IS NOT NULL)
+    GROUP BY $rowKey, r.AssetKey
+)
+INSERT #d (Counted, ByReport, ReportName, Tier, Severity, SecurityDomain, Lc, Findings, Assets)
+SELECT k.Counted, k.ByReport, k.ReportName, k.Tier, k.Severity, k.SecurityDomain, k.Lc, SUM(k.Sgn * k.Findings), SUM(k.Sgn)
+FROM k GROUP BY k.Counted, k.ByReport, k.ReportName, k.Tier, k.Severity, k.SecurityDomain, k.Lc;
+CREATE TABLE #c (Counted BIT NOT NULL, ByReport BIT NOT NULL, ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NULL, Tier NVARCHAR(12) COLLATE DATABASE_DEFAULT NOT NULL,
+                 Severity NVARCHAR(30) COLLATE DATABASE_DEFAULT NOT NULL, SecurityDomain NVARCHAR(128) COLLATE DATABASE_DEFAULT NOT NULL, Findings BIGINT NOT NULL, Assets BIGINT NOT NULL, Lc NVARCHAR(16) COLLATE DATABASE_DEFAULT NULL);
+INSERT #c (Counted, ByReport, ReportName, Tier, Severity, SecurityDomain, Findings, Assets, Lc)
+SELECT c.Counted, c.ByReport, c.ReportName, c.Tier, c.Severity, c.SecurityDomain, ISNULL(p.Findings, 0) + c.Findings, ISNULL(p.Assets, 0) + c.Assets, c.Lc
+FROM #d AS c LEFT JOIN sidata.FindingPivotCell AS p ON p.CollectionId = @CollectionId AND $cellKey
+WHERE c.Counted = 0 AND (c.Findings <> 0 OR c.Assets <> 0);
+INSERT #c (Counted, ByReport, ReportName, Tier, Severity, SecurityDomain, Findings, Assets, Lc)
+SELECT c.Counted, c.ByReport, c.ReportName, c.Tier, c.Severity, c.SecurityDomain, ISNULL(p.Findings, 0) + c.Findings, ISNULL(p.Assets, 0) + c.Assets, c.Lc
+FROM #d AS c LEFT JOIN sidata.FindingPivotCellCounted AS p ON p.CollectionId = @CollectionId AND $cellKey
+WHERE c.Counted = 1 AND (c.Findings <> 0 OR c.Assets <> 0);
+BEGIN TRAN;
+DECLARE @a INT = 0;
+UPDATE f SET ImportanceRank = r.Rn
+FROM sidata.Finding AS f JOIN #r AS r ON r.FindingId = f.FindingId
+WHERE f.CollectionId = @CollectionId AND (f.ImportanceRank IS NULL OR f.ImportanceRank <> r.Rn) /* one-statement-ok: only the findings whose place in the order moved (a full build writes every rank) */;
+SET @a += @@ROWCOUNT;
+-- the touched cells, both variants: a cell left empty goes, a new cell comes (its CellId is the table's own identity, as in a full build)
+DELETE p FROM sidata.FindingPivotCell AS p JOIN #c AS c ON c.Counted = 0 AND $cellKey WHERE p.CollectionId = @CollectionId AND c.Findings = 0;
+UPDATE p SET Findings = c.Findings, Assets = c.Assets FROM sidata.FindingPivotCell AS p JOIN #c AS c ON c.Counted = 0 AND $cellKey WHERE p.CollectionId = @CollectionId AND c.Findings > 0 AND (p.Findings <> c.Findings OR p.Assets <> c.Assets);
+INSERT sidata.FindingPivotCell (CollectionId, ByReport, ReportName, Tier, Severity, SecurityDomain, Findings, Assets, CiLifecycle)
+SELECT @CollectionId, c.ByReport, c.ReportName, c.Tier, c.Severity, c.SecurityDomain, c.Findings, c.Assets, c.Lc FROM #c AS c
+WHERE c.Counted = 0 AND c.Findings > 0 AND NOT EXISTS (SELECT 1 FROM sidata.FindingPivotCell AS p WHERE p.CollectionId = @CollectionId AND $cellKey);
+DELETE p FROM sidata.FindingPivotCellCounted AS p JOIN #c AS c ON c.Counted = 1 AND $cellKey WHERE p.CollectionId = @CollectionId AND c.Findings = 0;
+UPDATE p SET Findings = c.Findings, Assets = c.Assets FROM sidata.FindingPivotCellCounted AS p JOIN #c AS c ON c.Counted = 1 AND $cellKey WHERE p.CollectionId = @CollectionId AND c.Findings > 0 AND (p.Findings <> c.Findings OR p.Assets <> c.Assets);
+INSERT sidata.FindingPivotCellCounted (CollectionId, ByReport, ReportName, Tier, Severity, SecurityDomain, Findings, Assets, CiLifecycle)
+SELECT @CollectionId, c.ByReport, c.ReportName, c.Tier, c.Severity, c.SecurityDomain, c.Findings, c.Assets, c.Lc FROM #c AS c
+WHERE c.Counted = 1 AND c.Findings > 0 AND NOT EXISTS (SELECT 1 FROM sidata.FindingPivotCellCounted AS p WHERE p.CollectionId = @CollectionId AND $cellKey);
+DELETE FROM sidata.PivotCell WHERE CollectionId = @CollectionId AND AssetKey IN (SELECT x.K FROM #aff AS x);
+INSERT sidata.PivotCell (CollectionId, Exempted, ServicePrimary, ServiceKey, ServiceName, AssetKey, AssetName, AssetKind, Tier, SecurityDomain, ReportName, Severity, DepartmentId, Findings, RiskSum, WeightedSum, WeightedMax, WeightedN, CiLifecycle)
+SELECT @CollectionId, m.Exempted, m.ServicePrimary, m.ServiceKey, m.ServiceName, m.AssetKey, m.AssetName, m.AssetKind, m.Tier, m.SecurityDomain, m.ReportName, m.Severity, m.DepartmentId, m.Findings, m.RiskSum, m.WeightedSum, m.WeightedMax, m.WeightedN, m.Lc FROM #m AS m;
+SET @a += @@ROWCOUNT;
+UPDATE sidata.FindingPivotState SET
+    Cells = (SELECT COUNT(*) FROM sidata.FindingPivotCell WHERE CollectionId = @CollectionId),
+    CubeRows = (SELECT COUNT(*) FROM sidata.PivotCell WHERE CollectionId = @CollectionId),
+    Findings = (SELECT ISNULL(SUM(Findings), 0) FROM sidata.FindingPivotCell WHERE CollectionId = @CollectionId AND ByReport = 0),
+    CountedFindings = (SELECT ISNULL(SUM(Findings), 0) FROM sidata.FindingPivotCellCounted WHERE CollectionId = @CollectionId AND ByReport = 0)
+WHERE CollectionId = @CollectionId;
+COMMIT;
+SELECT @a;
+"@
+}
+
+function Register-SIDataScopedStepsPivots {
+    <# #1480 the pivots' scoped version (see above), in the scoped re-derive's step table: the From and To assets' part of each cell, as built and as now. #>
+    if (-not (Get-Command -Name Register-SIDataScopedStep -ErrorAction SilentlyContinue)) { return }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataFindingPivots' -Block { param($Scope) [void](& $Scope.Invoke (Get-SIDataScopedFindingPivotsSql) @{ CollectionId = $Scope.CollectionId } 'scalar') }
+}
+Register-SIDataScopedStepsPivots

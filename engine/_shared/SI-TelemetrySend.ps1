@@ -896,10 +896,29 @@ function Get-SITelemetryReleaseVersion {
         $bj = [System.IO.Path]::Combine((Get-SITelemetrySendState).SIRoot, 'BUILD.json')
         if ([System.IO.File]::Exists($bj)) {
             $j = [System.IO.File]::ReadAllText($bj) | ConvertFrom-Json
-            if ($j.PSObject.Properties['release'] -and "$($j.release)".Trim()) { return ([string]$j.release).Trim() }
+            if ($j.PSObject.Properties['release'] -and "$($j.release)".Trim()) {
+                # #1476: the heartbeat, the run reports and Update.installed all take this -- an image-only patch reports its
+                # own number (the VERSION its image runs), never the base its stamp may still name
+                $rv = ''
+                try { $vf = [System.IO.Path]::Combine((Get-SITelemetrySendState).SIRoot, 'VERSION'); if ([System.IO.File]::Exists($vf)) { $rv = ([System.IO.File]::ReadAllText($vf)).Trim() } } catch { $rv = '' }
+                return (Resolve-SITelemetryRunningRelease -Release ([string]$j.release) -Running $rv)
+            }
         }
     } catch { }
     Get-SITelemetryVersion
+}
+
+function Resolve-SITelemetryRunningRelease {
+    <# PURE. #1476: the same rule as Resolve-SIRunningRelease (SI-BuildInfo.ps1, not loaded by every caller of this file):
+       -Running (the package's VERSION) wins over -Release (BUILD.json 'release') ONLY when it is an image-only patch of it --
+       four parts, the same first three, higher. Anything else = -Release unchanged (never higher than what runs). #>
+    param([AllowNull()][AllowEmptyString()][string]$Release, [AllowNull()][AllowEmptyString()][string]$Running)
+    $r = "$Release".Trim(); $n = "$Running".Trim()
+    if ($r -notmatch '^\d{1,6}(\.\d{1,12}){2,3}$' -or $n -notmatch '^\d{1,6}(\.\d{1,12}){3}$') { return $r }
+    $p3 = { param($x) (@("$x".Split('.')) | Select-Object -First 3) -join '.' }
+    if ((& $p3 $n) -ne (& $p3 $r)) { return $r }
+    try { if ([version]$n -gt [version]$r) { return $n } } catch { }
+    $r
 }
 
 function Get-SITelemetryDocsVersion {

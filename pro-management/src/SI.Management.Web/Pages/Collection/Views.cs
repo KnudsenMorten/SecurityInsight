@@ -296,6 +296,8 @@ public sealed class AssetModel(ICollectionViews views, ILogger<AssetModel> log) 
     public IReadOnlyList<IdentifierRow> Identifiers { get; private set; } = Array.Empty<IdentifierRow>();
     public IReadOnlyList<RecommendationRow> Recommendations { get; private set; } = Array.Empty<RecommendationRow>();
     public IReadOnlyList<AssetHistoryRow> History { get; private set; } = Array.Empty<AssetHistoryRow>();
+    /// #1486 the collections the history list cannot show (kept only in their history, not readable now) -- "" when none.
+    public string HistoryOnlyNote { get; private set; } = "";
     public IReadOnlyList<AssetVulnRow> VulnItems { get; private set; } = Array.Empty<AssetVulnRow>();
     public string? VulnNote { get; private set; }
     /// The asset's remediation tasks (one page, open first; null = not read: no CI picked, or an export).
@@ -334,6 +336,7 @@ public sealed class AssetModel(ICollectionViews views, ILogger<AssetModel> log) 
             var ids = await Views.IdentifiersAsync(key, ct); Identifiers = ids.Data; Queries.Add(QueryInfo.From(ids, "Linked objects and identifiers"));
             var rec = await Views.RecommendationsAsync(Current!, key, ct); Recommendations = rec.Data; Queries.Add(QueryInfo.From(rec, "Defender for Cloud recommendations"));
             var h = await Views.AssetHistoryAsync(key, ct); History = h.Data; Queries.Add(QueryInfo.From(h, "History"));
+            HistoryOnlyNote = HistoryOnlyNotes.AssetHistory(Collections, History);
             try { var v = await Views.AssetVulnItemsAsync(key, ct); VulnItems = v.Data; Queries.Add(QueryInfo.From(v, "In the vulnerability close-loop")); }
             catch (Exception ex) when (ex is not OperationCanceledException and not ArgumentException)
             {

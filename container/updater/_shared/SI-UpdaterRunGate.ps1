@@ -97,6 +97,87 @@ SELECT @verdict AS Verdict, @runId AS RunId, @runState AS RunState, @runStarted 
 '@
 }
 
+function Get-SIUpdaterRunGatePeekSql {
+    <#
+        PURE. #1493 THE PEEK: the gate's question WITHOUT its claim -- the newest pipeline run and its open steps, read only (no
+        lock row made or taken, no transaction, no lock hint). Asked BEFORE the update downloads its release: a run that is
+        going defers the update at once, so nothing that could fail (the download, the check of the package) runs while it
+        waits. Returns one row: Verdict (Fresh | Wait | Go), RunId, RunState, RunStartedUtc, StepJob, StepState. Go here only
+        means "ask the real gate" (Get-SIUpdaterRunGateSql decides, and takes the install's lock).
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.FlowRun') IS NULL
+BEGIN
+    SELECT N'Fresh' AS Verdict, CAST(NULL AS nvarchar(64)) AS RunId, CAST(NULL AS nvarchar(16)) AS RunState, CAST(NULL AS datetime2) AS RunStartedUtc,
+           CAST(NULL AS nvarchar(64)) AS StepJob, CAST(NULL AS nvarchar(16)) AS StepState;
+    RETURN;
+END
+DECLARE @runId nvarchar(64), @runState nvarchar(16), @runStarted datetime2(0), @stepJob nvarchar(64), @stepState nvarchar(16);
+SELECT TOP (1) @runId = FlowRunId, @runState = State, @runStarted = StartedUtc FROM cfg.FlowRun WHERE FlowId = N'daily' ORDER BY StartedUtc DESC;
+SELECT TOP (1) @stepJob = s.Job, @stepState = s.State
+  FROM cfg.FlowStepRun s JOIN cfg.FlowRun r ON r.FlowRunId = s.FlowRunId
+ WHERE s.State IN (N'Starting', N'Running')
+   AND (s.FlowRunId = @runId OR r.State IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled'))
+ ORDER BY CASE WHEN s.FlowRunId = @runId THEN 0 ELSE 1 END, s.StepOrder;
+SELECT CASE WHEN @runId IS NOT NULL AND ISNULL(@runState, N'') NOT IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled') THEN N'Wait'
+            WHEN @stepJob IS NOT NULL THEN N'Wait' ELSE N'Go' END AS Verdict,
+       @runId AS RunId, @runState AS RunState, @runStarted AS RunStartedUtc, @stepJob AS StepJob, @stepState AS StepState;
+'@
+}
+
+function Invoke-SIUpdaterRunGatePeek {
+    <#
+        #1493: THE PEEK (Get-SIUpdaterRunGatePeekSql) -- is a pipeline run going? Read only: it never takes or touches the
+        install's lock (the real gate, Invoke-SIUpdaterRunGate, still decides before the database step and the roll).
+        Returns the gate's shape @{ Go; Verdict = Go | Fresh | Wait | Unreadable; Kind; Reason; RunId; LockTaken ($false);
+        Holder }. No store = Go (the real gate decides). The store cannot be read = Unreadable (the update waits, as the
+        real gate would), unless -DatabaseMissing says the database is not made yet (Fresh). Never throws.
+    #>
+    param($Store, [string]$Holder = '', [scriptblock]$DatabaseMissing)
+    $res = { param($v, $kind, $why, $row) [pscustomobject]@{ Go = ($v -in @('Go', 'Fresh')); Verdict = $v; Kind = $kind; Reason = $why
+                                                            RunId = $(if ($row -and $row.ContainsKey('RunId') -and -not ($row['RunId'] -is [DBNull]) -and $null -ne $row['RunId']) { [string]$row['RunId'] } else { '' })
+                                                            LockTaken = $false; Holder = $Holder } }
+    if (-not $Store -or -not $Store.Invoke) { return (& $res 'Go' '' 'no state store to look at -- the run gate decides' $null) }
+    $row = $null
+    try {
+        $rows = @(& $Store.Invoke (Get-SIUpdaterRunGatePeekSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
+        $row = $rows[0]
+        if (-not $row) { throw 'the state store answered no row' }
+    } catch {
+        $msg = $_.Exception.Message
+        if ($DatabaseMissing) {
+            $missing = $false; try { $missing = [bool](& $DatabaseMissing) } catch { $missing = $false }
+            if ($missing) { return (& $res 'Fresh' '' 'a new install: its database is not made yet, so no pipeline run can be going' $null) }
+        }
+        return (& $res 'Unreadable' 'store' ("update waits: the state store could not be read ({0}) -- nothing is downloaded or installed now; it is tried again at the pipeline runner's next wake-up" -f $msg) $null)
+    }
+    switch ([string]$row['Verdict']) {
+        'Fresh' { return (& $res 'Fresh' '' 'a new install: no pipeline run has been recorded yet' $row) }
+        'Wait'  { return (& $res 'Wait' 'run' (ConvertTo-SIUpdaterRunGateText -Row $row) $row) }
+        default { return (& $res 'Go' '' 'no pipeline run is going -- the run gate decides before anything is changed' $row) }
+    }
+}
+
+function Invoke-SIUpdaterBeatingSleep {
+    <#
+        #1493 (c): a wait INSIDE an update that holds the install's lock -- slept in parts of at most -ChunkSeconds (60), the
+        lock beaten (-Force) before each part and at the end. A silent wait longer than the lock's 15 minutes (the database
+        setup job: up to 25 minutes per run, plus its waits) let the pipeline runner take the lock as stale and start a run
+        UNDER the update. A lock this update does not hold is never touched (Invoke-SIUpdaterLockBeat). Never throws.
+    #>
+    param([int]$Seconds = 0, [string]$What = 'an update step', [int]$ChunkSeconds = 60)
+    $chunk = [Math]::Max(1, $ChunkSeconds)
+    $left = [Math]::Max(0, $Seconds)
+    do {
+        try { $null = Invoke-SIUpdaterLockBeat -What $What -Force } catch { }
+        $n = [Math]::Min($chunk, $left)
+        if ($n -gt 0) { Start-Sleep -Seconds $n }
+        $left -= $n
+    } while ($left -gt 0)
+    try { $null = Invoke-SIUpdaterLockBeat -What $What -Force } catch { }
+}
+
 function Get-SIUpdaterRunGateHolder {
     <# The name this update run holds the install's lock under: caj-si-updater:<its execution> (unique per run). #>
     param([hashtable]$Env = @{})

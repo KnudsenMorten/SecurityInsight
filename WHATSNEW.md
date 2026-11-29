@@ -1,5 +1,45 @@
 # What's new in SecurityInsight
 
+## 3.1.57 · 2026-11-28 · Fix-only
+
+Updates are checked twice a day, and the data sync of large installations is faster.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Update check twice a day** - SecurityInsight checks for its update at 18:30 and at 08:30 local time, so an evening release is installed the next morning. A running pipeline run is never stopped; at 08:30 the web app may restart briefly.
+- **Updates and runs** - An update that waits for a running pipeline run, or for a short outage at Invardia, is shown as waiting, never as failed; no run starts while an update installs; a stopped database setup step gets time to finish.
+- **Faster data sync** - At the largest installations key figures, summary groups, the finding history, the findings per CI, remediation tasks, the views' vulnerability list and the attack-path report are built faster. Pages and data stay the same.
+- **Runs, reports and the workbook** - A stopped run's collection is never shown or sent. Large risk-analysis results no longer run the worker out of memory, and the workbook's Details sheet carries every report column again.
+- **Smaller fixes** - A deactivated enterprise application is handled like a disabled account. A duplicate asset is resolved while loading, and department choices show the findings' departments.
+
+## 3.1.56.2 · 2026-11-28 · Security
+
+Security update of the base images.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security: the base image is updated** - Security: the base image is updated. Image only, no product change.
+
+## 3.1.56.1 · 2026-11-28 · Security
+
+Security update of the base images.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security: the base image is updated** - Security: the base image is updated. Image only, no product change.
+
 ## 3.1.56 · 2026-11-28 · Fix-only
 
 The Community installer ships with every release, and the status at Invardia says more.
@@ -238,6 +278,30 @@ None in this version.
 - **Security updates for the base images** - SecurityInsight's containers are rebuilt on Microsoft's newest base images. Microsoft published security fixes for the .NET and Ubuntu base images SecurityInsight builds on; this release moves to them.
 
 ## 3.1.43.3 · 2026-11-23 · Security
+
+Security update of the base images.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security updates for the base images** - SecurityInsight's containers are rebuilt on Microsoft's newest base images. Microsoft published security fixes for the .NET and Ubuntu base images SecurityInsight builds on; this release moves to them.
+
+## 3.1.43.2 · 2026-11-23 · Security
+
+Security update of the base images.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security updates for the base images** - SecurityInsight's containers are rebuilt on Microsoft's newest base images. Microsoft published security fixes for the .NET and Ubuntu base images SecurityInsight builds on; this release moves to them.
+
+## 3.1.43.1 · 2026-11-23 · Security
 
 Security update of the base images.
 

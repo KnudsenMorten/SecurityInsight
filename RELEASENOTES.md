@@ -13,6 +13,179 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.57 — updates are checked twice a day, and the data sync of large installations is faster
+
+### Fixes
+- **A check that counts duplicate remediation tasks could run for more than a day at very large installations and hold up
+  the data refresh; it now finishes in minutes and can never hold up the refresh.** The check gives the same counts and
+  examples as before. It also has a time limit of 15 minutes: if it ever needs longer, it stops, the run says so in one
+  warning, no duplicate counts are recorded for that run, and the data refresh carries on.
+- **An enterprise application that Entra shows as Deactivated is now handled like a disabled account.** An application
+  can be deactivated by its publisher, or disabled by Microsoft, while its "Enabled for users to sign-in?" setting is
+  still Yes. SecurityInsight read only that setting, so such an application still counted as an active, vulnerable asset
+  and could top the Risk Analysis. Now it is left out of Risk Analysis, finding actions and connectors exactly like a
+  disabled user, by the same disabled-accounts settings; its open findings are kept as they are, not closed, and if the
+  application is activated again it is included again and the same findings carry on. Nothing changes for applications
+  that are active. Deactivated service principals now show AccountEnabled / IsEnabledActive = false in the identity
+  profile, Log Analytics and the workbook, and leave the risk reports like a disabled user.
+- **A duplicate asset merged into an older collection no longer rebuilds that collection's change lists, top tier-0
+  assets, grouped summaries and remediations in full.** Only the rows the two assets touch are rebuilt; the rest stays as
+  the collection was prepared, with the merge applied. When that can't be shown, the collection is rebuilt in full as
+  before.
+- **A duplicate asset that keeps coming back is resolved while the data is loaded.** Once SecurityInsight has merged a
+  duplicate asset into the asset it belongs to, it remembers that and puts the duplicate's findings on the right asset
+  in every later load, instead of merging it again after each load. The stored findings are the same as before.
+- **SecurityInsight checks for its update twice a day**, at 18:30 and at 08:30 local time of the installation's Azure
+  region, so an update released in the evening is installed the next morning instead of the next evening. A running
+  pipeline run is never stopped: the update then waits until the run has ended. A timer you set yourself is kept. The
+  08:30 check can install a release during working hours; the web app then restarts and is briefly unavailable while it
+  does.
+- **An update no longer stops at once when Azure reports the database setup step as stopped while the step is still
+  finishing**: it waits a few minutes for the step's own result, as it already did for a step reported as failed. When
+  the update is held, its message says whether the last result it found is from an earlier run or from a run started
+  beside the update.
+- **The Summary groupings of the largest installations are worked out in about half the time** -- each finding is read
+  once for both the full and the counted figures. The groups and every count are the same as before.
+- **A report that could not run because a list it needs could not be read now says so with its own error code.** Before,
+  it was reported to support as a failure of unknown cause.
+- **SecurityInsight Community is published from one place**: the release tools no longer create release tags themselves.
+- **The finding history's row-for-row check takes time in step with the number of findings**, and the job page shows how
+  far the finding history is: which collection, writing or comparing, and how many findings are done.
+- **The finding history no longer stalls on very large collections:** a slow part is split and tried again, and a step
+  that hangs is closed and reported.
+- **An update that waits for a running pipeline run is shown as waiting, never as failed.** While a run is going, the
+  update now decides first that it waits, before it downloads anything, and it installs between that run and the next.
+- **A short outage at Invardia no longer shows the update as failed.** When Invardia's update service does not answer for a
+  moment, nothing is changed at the installation and the next update asks again; the update's result says so only when
+  something at the installation itself failed.
+- **No pipeline run can start while an update is being installed.** During the database setup step of an update, the
+  update now keeps its hold on the installation, also when that step takes longer than 15 minutes.
+- **An install reports a scheduled start that has not begun as the time it was due**, so a missed start stays visible.
+- **A collection whose run was cancelled, stopped or failed before it finished is never built, shown or sent**, also when
+  the run was stopped after Risk Analysis had ended; it is removed by the retention, and the data sync names it in one
+  line. A run that a re-run continues is not affected, and the collection views never show a collection the data sync does
+  not build.
+- **The views' prepared context is filled report by report also where reports' rows lie side by side**, and when a report
+  is not filled that way, the log says why in one line.
+- **A report carried over from an earlier collection keeps its linked findings.** When a run does not complete a report and
+  the report's last complete result is carried into the new collection, the findings that were linked into another finding
+  of the same asset come with it. Before, they were left out of that collection. Every collection is now checked against the
+  linking rules once, also one that an earlier data sync passed over. When a collection was not, the run log says so and
+  the installation's status at Invardia shows it, so support is told.
+- **The mapping page's preview works on large installations.** It could run the database out of memory when it read
+  findings kept in the finding history; it now reads each finding's source record once and shows the same counts.
+- **The Department choices and counts of a collection's views show the findings' departments.** A newly prepared
+  collection listed every finding under "(none)" there, so the Department dropdown and its counts offered no department
+  until the collection happened to be prepared again. They now follow the departments the findings are assigned to, and
+  collections prepared earlier are brought up to date once: on a large installation over a few data syncs, each going on
+  where the last one stopped. A collection whose findings are no longer stored keeps its counts as they are.
+
+- **Large risk-analysis results no longer run the worker out of memory.** The rows of a large query part are processed
+  a part at a time and written once, in the same order and with the same values as before; a part too large for the
+  worker's memory is staged in the installation's storage and removed as soon as it is written.
+- **Risk Analysis workers running in parallel no longer deadlock on the same collection.**
+- **Rows with equal scores are now always listed in the same order.**
+- **The rows of a report written to the JSON file and to Log Analytics list their columns in the report's own order.**
+- **The Risk Analysis workbook's Details sheet carries every report column again.** Since 3.1.30 it could hold only the
+  four trace columns (collection time, solution version, trace name and trace id), and a run whose result came in one
+  part wrote no workbook.
+- **The patch cycle and the Top 50 findings count the findings of a report that spells a column in other letter case.** A
+  report naming its CVE column "CVE" instead of "Cve" could have its findings left out of the patch cycle's catch-up
+  fixes and the Top 50 findings.
+
+### Faster
+- **The key figures of the largest installations are worked out about one and a half times as fast**, and a patch or
+  component name with mixed spellings (upper and lower case) now always shows one spelling. Every other figure is the
+  same as before.
+- **An update no longer makes the next nightly data sync rebuild everything.** The data sync now rebuilds in full only the
+  parts and the reports an update really changes: a release that changes one report's definition rebuilds that report's
+  findings, and one that changes nothing they use rebuilds nothing beyond the usual checks. Every run still checks a
+  rotating seventh of all CIs and a sample in full, so every CI is checked within 7 runs, and the pages and everything sent
+  stay exactly the same. A new setting, **One data model** (on by default), keeps the previous way of choosing what is rebuilt as a backup for support; switching it off never forces a full rebuild.
+- **The data sync replaces the findings per CI faster at the largest installations:** a finding that is seen again has
+  its record compared once instead of twice. The three longest steps of a run -- this replace, the Top 50 lists and key
+  figures of a detailed run, and both passes of the vulnerability close-loop -- now record where their time goes, part
+  by part, in the run's step timings.
+- **Preparing the views' list of vulnerabilities and recommendations no longer takes minutes when the database picks a
+  slow plan.** The same rows are stored as before, byte for byte.
+- **The attack-path report from vulnerable devices to Azure is built much faster at large installations.** The lists of
+  each path (how the device is entered, the credentials found, the identities reached) are now built in the database, and
+  the rest of each row by a compiled helper -- many times faster at large installations. The report holds exactly the same rows as before, now always in the same order (by device, then by target).
+- **The finding history reads far fewer database pages.** Each stored finding version now keeps its full source record
+  on its own pages, the way the findings and the CIs already do. Pages and the history steps that do not show the record
+  no longer read it. Every value shown or sent stays the same, and nothing is rewritten during the update.
+- **The finding history's list of findings per run takes about a quarter of the space.** It is rebuilt onto compressed
+  pages while nothing else runs, a little at a time; no row changes, and later runs are stored compressed from the start.
+- **The remediation tasks are built from what changed.** Only the software evidence that changed is written again. Each
+  run carries the tasks of every asset whose findings, lifecycle, asset values and software evidence did not change, and
+  builds the rest in full. The tasks are the same as a full build: a share of the assets is built in full every run and
+  compared, and any difference means the whole run is built in full before it is shown or sent. One build after an update
+  records what the next can carry; steady runs build remediation tasks about a quarter faster. Switching the **One data model**
+  setting off goes back to the full build.
+- **The One data model setting is on by default, and switching it off needs no rebuild.** This release keeps the stored
+  findings of the kept collections exactly as before, whichever way the setting is set, so switching back to the previous
+  way works at the next run. The storage savings of the one data model come in a later release. If the pages, exports or
+  mails cannot read which way the setting is set, they read the stored findings (the same data, only slower) and say so once
+  (si-set-0401); they never show fewer findings.
+- **An older collection kept only in its finding history is read from that history, never shown empty.** While its history is
+  not ready to be read -- right after this update its new page columns are filled and the history's indexes built, which can
+  take days at the largest installs -- or while the One data model setting is off, opening such a collection stops with a
+  clear message (si-set-0401) instead of showing no findings, and the collection lists mark it "kept in history". A CI's
+  history list says how many such collections it does not show, and why.
+- **Checking the finding history now takes a fraction of the time:** each run checks a rotating part plus a random
+  sample, and any difference is put right at once with a warning.
+- **When a newly found duplicate asset is merged, the older collections that were already prepared only have the moved
+  findings worked out again.** The findings' values, the facet and day counts, the departments, the services and the
+  counts without exempted findings are brought up to date for what moved, instead of preparing those whole collections
+  again. After a merge, an older collection's key figures and lifecycle groups show today's CI values, as a full
+  preparation does, while every other page stays as the collection was prepared, with the merge applied.
+
+### Diagnostics
+- **Every long part of a run now records its time and the database's peak load.** The CI build records each of its
+  phases, including the end-of-build marking, and the clean-up after a run records the refresh of each copy the pages show
+  and the statistics refresh. For every phase of the CI build, the data sync and the close-out, the highest data read and
+  log write of the database while that phase ran are recorded too, so support can tell a database tier that is too small
+  from a slow step. Measurement only: no data changes.
+- **The data sync records how long each part of preparing the views takes, per collection.** This is measurement only:
+  the stored data stays exactly as before. It shows where the time goes at large installations, so that part can be made
+  faster next.
+### Operations
+- **One-time work in the first data sync after this update:** it checks every kept collection against the linking rules
+  once. A collection that was linked before is not changed and nothing in it is built again; measured at about 12 seconds
+  for a collection of 150,000 findings, and about 1 to 2 minutes for a collection of about 1 million findings, so the sync
+  takes that much longer per kept collection, once. A collection that carried a report over from an earlier one gets that
+  report's linked findings back; when one of them becomes a finding of its own again, that collection is built again once
+  in that same run.
+- **After this update, the finding history's new page columns are filled in place** (about 16 seconds per 300,000
+  findings) instead of every kept collection being written again; the collections are read from the history again after
+  the next check of what their pages return on a rotating seventh of the assets and a 10 % sample, in the same data sync;
+  on a very large installation the filling is spread over a few runs, and a collection waiting for it is read from its stored
+  rows until then.
+
+### The finding history (one data model)
+- **Every page, export, output and mail reads the findings from the finding history**, the findings list included: the
+  rows shown and sent are the same as before, and a collection whose history is not ready yet is read from its own rows.
+  The **One data model** setting (on by default) turns this off again; off reads the findings exactly as before.
+- **The newest and the published collection are read from their own rows**, so their pages are exactly as fast as before.
+  **Older collections' findings lists read from the finding history**, up to about a third more database pages for the
+  full list and up to about a sixth more for one CI's list; every other page of an older collection reads about the same
+  as before.
+- **The finding history gets four more small indexes**, built by the index-build job one at a time, in one go and only
+  when it fits the window; **the history step writes about a fifth longer**. Until they are built, the pages read the
+  findings as before.
+- **A one-time rewrite of the finding history**: the history's member rows carry more of the findings page's columns, so
+  each kept collection's history is written again once after the update.
+
+## v3.1.56.2 — security update of the base images
+
+### Fixes
+- **Security: base image updated.** Image only, no product change.
+
+## v3.1.56.1 — security update of the base images
+
+### Fixes
+- **Security: base image updated.** Image only, no product change.
+
 ## v3.1.56 — the Community installer ships with every release, and the status at Invardia says more
 
 ### Fixes
@@ -323,6 +496,18 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
   fixes for the .NET and Ubuntu base images SecurityInsight builds on; this release moves to them.
 
 ## v3.1.43.3 — security update of the base images
+
+### Fixes
+- **SecurityInsight's containers are rebuilt on Microsoft's newest base images.** Microsoft published security
+  fixes for the .NET and Ubuntu base images SecurityInsight builds on; this release moves to them.
+
+## v3.1.43.2 — security update of the base images
+
+### Fixes
+- **SecurityInsight's containers are rebuilt on Microsoft's newest base images.** Microsoft published security
+  fixes for the .NET and Ubuntu base images SecurityInsight builds on; this release moves to them.
+
+## v3.1.43.1 — security update of the base images
 
 ### Fixes
 - **SecurityInsight's containers are rebuilt on Microsoft's newest base images.** Microsoft published security

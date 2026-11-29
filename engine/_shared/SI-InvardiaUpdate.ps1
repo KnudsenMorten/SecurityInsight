@@ -806,7 +806,10 @@ function Set-SIInvardiaUpdateCheck {
     if ($Result.Manifest) { $k.lastVersion = [string]$Result.Version; $k.lastSequence = [long]$Result.Sequence; $k.lastRing = $(if ($null -ne $Result.Ring) { [int]$Result.Ring } else { $null }); $k.lastWave = $(if ($Result.PSObject.Properties['Wave']) { [string]$Result.Wave } else { '' }) }
     $k.hold = $(if ($Hold) { $Hold } elseif ($Result.Action -eq 'hold') { [string]$Result.Reason } else { '' })
     $k.nextTryUtc = $(if ($Result.Action -eq 'waiting' -and $Result.RetryAfter -gt 0) { $NowUtc.AddSeconds([int]$Result.RetryAfter) } else { $null })
-    if ($Result.Action -in @('refused', 'unauthorized', 'forbidden', 'notfound', 'invalid', 'network', 'error', 'off')) { $State.lastError = ('{0}: {1}' -f $Result.Kind, $Result.Reason) }
+    # #1493 (Invardia's closed contract, 2026-11-28): an Invardia 5xx or a network error ('network') changed nothing at the
+    # install and is asked again on the next run -- a RETRY, never the update's error (the heartbeat would read it as
+    # "failed"). Its reason stays in this kind's lastAction / lastReason and in the log; only a real failure is the error.
+    if ($Result.Action -in @('refused', 'unauthorized', 'forbidden', 'notfound', 'invalid', 'error', 'off')) { $State.lastError = ('{0}: {1}' -f $Result.Kind, $Result.Reason) }
 }
 
 function Set-SIInvardiaUpdateInProgress {

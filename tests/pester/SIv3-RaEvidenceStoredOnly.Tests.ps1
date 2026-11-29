@@ -1,17 +1,19 @@
 #Requires -Version 5.1
 <#
-    WHERE THE AFFECTED SOFTWARE IS, ON THE STORED FINDING ONLY -- Risk Analysis' own outputs stay byte for byte as they were.
+    WHERE THE AFFECTED SOFTWARE IS: ON THE STORED FINDING, AND KEPT ON THE OUTPUTS (#1501, owner 2026-11-29 "Fix order, keep the 6 fields").
 
     Risk Analysis puts si_evidence_paths / si_install_kind / si_bundled_by on the rows of a software whose evidence is stored
     (RA-SoftwareEvidence.ps1). Risk Analysis' outputs take their columns from the rows, so without a rule every install with
     stored evidence would have had three new columns in the workbook, the JSON file and Log Analytics -- with nothing
     switched on. What is pinned here:
       * the stored finding (sidata.Finding DetailJson: the web pages, an output column an admin switched on) CARRIES them;
-      * a report's columns never name them (Get-RAOutputColumns), and a stored row read back as the report's row (the
-        workbook, the JSON file, Log Analytics, the AI summary, the KPIs, SI_Finding_CL all read through it) does not carry
-        them -- one core and several;
-      * BYTE-IDENTICAL: the JSON file and the Log Analytics rows made from rows WITH the evidence are the bytes made from the
-        same rows WITHOUT it (the result before the evidence existed);
+      * a report's columns never name them (Get-RAOutputColumns: not a workbook column of their own);
+      * #1501 owner 2026-11-29 ("Fix order, keep the 6 fields"): a stored row read back as the report's row (the JSON file,
+        Log Analytics, the AI summary, the KPIs, SI_Finding_CL read through it; RA-SqlStream.ps1 ConvertFrom-RAStreamJson
+        -OrderOnly, as the pager and the parallel decode read) KEEPS them -- nothing a customer gets today disappears -- after
+        the report's own columns, one core and several;
+      * BYTE-IDENTICAL apart from them: the JSON file and the Log Analytics rows made from rows WITH the evidence, the six
+        fields left out, are the bytes made from the same rows WITHOUT it;
       * every path in full, no cap (owner 2026-11-17);
       * WIRING: Risk Analysis registers the output columns and the workbook column list through Get-RAOutputColumns.
     Offline, pwsh 7 (the decode workers are RA-ParallelScore.ps1's). NO EMOJI IN THIS FILE (no BOM).
@@ -63,7 +65,19 @@ BeforeAll {
         $stored = @(foreach ($r in $Rows) { @{ Json = (ConvertTo-RAStreamJson -Row $r).Json; RaReport = 1 } })
         $byOrd = @{ 1 = @{ Columns = [System.Collections.Generic.List[string]]::new([string[]]$Columns); DateCols = $null } }
         if ($Cores) { $p = Invoke-RAParallelDecode -Stored $stored -ByOrd $byOrd; if ($null -eq $p) { throw 'the decode did not run on the cores' }; return @{ Stored = $stored; Rows = $p } }
-        @{ Stored = $stored; Rows = @(foreach ($h in $stored) { ConvertFrom-RAStreamJson -Json $h['Json'] -Columns $Columns }) }
+        @{ Stored = $stored; Rows = @(foreach ($h in $stored) { ConvertFrom-RAStreamJson -Json $h['Json'] -Columns $Columns -OrderOnly }) }
+    }
+    # a row without the six stored-only fields ($script:RAStreamStoredOnlyCols), every other field in its place
+    function script:Remove-StoredOnly {
+        param([object[]]$Rows)
+        , @(foreach ($r in $Rows) { $o = [ordered]@{}; foreach ($q in $r.PSObject.Properties) { if (-not $script:RAStreamStoredOnlyCols.Contains([string]$q.Name)) { $o[$q.Name] = $q.Value } }; [pscustomobject]$o })
+    }
+    function script:Get-PlainJson {
+        param([object[]]$Rows)
+        $o = @(foreach ($r in $Rows) { $d = [ordered]@{}
+            $pairs = if ($r -is [System.Collections.IDictionary]) { @(foreach ($k in $r.Keys) { ,@($k, $r[$k]) }) } else { @(foreach ($q in $r.PSObject.Properties) { ,@($q.Name, $q.Value) }) }
+            foreach ($pr in $pairs) { if (-not $script:RAStreamStoredOnlyCols.Contains([string]$pr[0])) { $d[[string]$pr[0]] = $pr[1] } }; $d })
+        ConvertTo-Json -InputObject $o -Depth 20 -Compress
     }
     function script:Get-Sha { param([string]$Path) $s = [IO.File]::OpenRead($Path); try { [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($s)) } finally { $s.Dispose() } }
 }
@@ -72,7 +86,7 @@ AfterAll {
     $global:SI_RA_ScoringThreads = $script:SavedThreads; $global:SI_RA_ParallelMinRows = $script:SavedMin
 }
 
-Describe 'the evidence fields are on the stored finding, never on the report''s outputs' {
+Describe 'the evidence fields are on the stored finding, and kept on the outputs (owner 2026-11-29)' {
     BeforeAll {
         $script:Before = New-RaRows -Count 240
         $script:After = New-RaRows -Count 240
@@ -97,33 +111,47 @@ Describe 'the evidence fields are on the stored finding, never on the report''s 
         $withEv | Should -BeGreaterThan 100
         ($s.Stored[0]['Json'] | ConvertFrom-Json).si_install_kind | Should -Not -BeNullOrEmpty
     }
-    It 'read back as the report''s rows (one core and several): every row is the row before, value for value' {
+    It 'read back as the report''s rows (one core and several): every row is the row before value for value, PLUS the evidence fields as stored (paths in full)' {
         $b = Invoke-StoreAndRead -Rows $script:Before -Columns $script:ColsBefore
         foreach ($cores in $false, $true) {
             $a = Invoke-StoreAndRead -Rows $script:After -Columns (Get-RAOutputColumns -Columns $script:ColsAfter) -Cores:$cores
             $a.Rows.Count | Should -Be $b.Rows.Count
+            $plain = Remove-StoredOnly @($a.Rows)
+            $kept = 0
             for ($i = 0; $i -lt $b.Rows.Count; $i++) {
-                (ConvertTo-Json -InputObject $a.Rows[$i] -Depth 10 -Compress) | Should -BeExactly (ConvertTo-Json -InputObject $b.Rows[$i] -Depth 10 -Compress) -Because "row $i, cores=$cores"
+                (ConvertTo-Json -InputObject $plain[$i] -Depth 10 -Compress) | Should -BeExactly (ConvertTo-Json -InputObject $b.Rows[$i] -Depth 10 -Compress) -Because "row $i, cores=$cores"
+                $src = $script:After[$i].PSObject.Properties['si_evidence_paths']
+                if ($src) { $a.Rows[$i].si_evidence_paths | Should -Be $src.Value -Because "row $i keeps its evidence paths in full"; $kept++ }
+                else { $a.Rows[$i].PSObject.Properties['si_evidence_paths'] | Should -BeNullOrEmpty -Because 'a field the row lacks is not added' }
             }
+            $kept | Should -BeGreaterThan 100
         }
     }
-    It 'BYTE-IDENTICAL: the JSON file from rows with the evidence = the file before (SHA-256)' {
+    It 'apart from the six: the JSON file from rows with the evidence carries them (paths in full); every row without them is the row before, value for value' {
         $b = Invoke-StoreAndRead -Rows $script:Before -Columns $script:ColsBefore
         $a = Invoke-StoreAndRead -Rows $script:After -Columns (Get-RAOutputColumns -Columns $script:ColsAfter) -Cores
         $pb = Join-Path $TestDrive 'before.json'; $pa = Join-Path $TestDrive 'after.json'
         Write-RAJsonArrayFile -Rows @($b.Rows) -Path $pb -Depth 20 -OneCore
         Write-RAJsonArrayFile -Rows @($a.Rows) -Path $pa -Depth 20
-        Get-Sha $pa | Should -BeExactly (Get-Sha $pb)
-        [IO.File]::ReadAllText($pa) | Should -Not -Match 'si_evidence_paths|si_install_kind|si_bundled_by'
+        $fa = @(Get-Content -Raw -LiteralPath $pa | ConvertFrom-Json); $fb = @(Get-Content -Raw -LiteralPath $pb | ConvertFrom-Json)
+        $fa.Count | Should -Be $fb.Count
+        $withEv = @($fa | Where-Object { $_.PSObject.Properties['si_evidence_paths'] })
+        $withEv.Count | Should -BeGreaterThan 100 -Because 'the JSON file keeps the evidence fields (owner 2026-11-29)'
+        $src = @($script:After | Where-Object { $_.PSObject.Properties['si_evidence_paths'] } | ForEach-Object { [string]$_.si_evidence_paths })
+        (@($withEv | ForEach-Object { [string]$_.si_evidence_paths }) -join '|') | Should -BeExactly ($src -join '|') -Because 'every path in full'
+        (Get-PlainJson $fa) | Should -BeExactly (Get-PlainJson $fb)
     }
-    It 'BYTE-IDENTICAL: the Log Analytics rows from rows with the evidence = the rows before' {
+    It 'apart from the six: the Log Analytics rows from rows with the evidence carry them; without them they are the rows before, value for value' {
         $b = Invoke-StoreAndRead -Rows $script:Before -Columns $script:ColsBefore
         $a = Invoke-StoreAndRead -Rows $script:After -Columns (Get-RAOutputColumns -Columns $script:ColsAfter)
         $global:SI_LogIngestRunCollectionTime = '2026-11-17T00:00:00Z'
         $lb = ConvertTo-RALaPostRows -Rows @($b.Rows) -HostName 'h' -Fqdn 'h.f' -User 'u' -OneCore
         $global:SI_LogIngestRunCollectionTime = '2026-11-17T00:00:00Z'
-        $la = ConvertTo-RALaPostRows -Rows @($a.Rows) -HostName 'h' -Fqdn 'h.f' -User 'u' -OneCore
-        (ConvertTo-Json -InputObject @($la.Rows) -Depth 20 -Compress) | Should -BeExactly (ConvertTo-Json -InputObject @($lb.Rows) -Depth 20 -Compress)
+        $global:SI_LogIngestRunCollectionTime = '2026-11-17T00:00:00Z'
+        $le = ConvertTo-RALaPostRows -Rows @($a.Rows) -HostName 'h' -Fqdn 'h.f' -User 'u' -OneCore
+        (ConvertTo-Json -InputObject @($le.Rows) -Depth 20 -Compress) | Should -Match 'si_evidence_paths' -Because 'Log Analytics keeps the evidence fields (owner 2026-11-29)'
+        $la = $le
+        (Get-PlainJson @($la.Rows)) | Should -BeExactly (Get-PlainJson @($lb.Rows))
     }
     It 'a read without the report''s columns (the trace / CI reads) is unchanged: it keeps every stored field' {
         $j = (ConvertTo-RAStreamJson -Row $script:After[0]).Json
@@ -144,8 +172,8 @@ Describe 'every path, in full (owner 2026-11-17): no cap, no "+N more"' {
 Describe 'WIRING' {
     BeforeAll { $script:Ra = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\risk-analysis\Invoke-RiskAnalysis.ps1')) }
     It 'the stream registers only the output columns; the workbook column union takes only the output columns' {
-        $script:Ra | Should -Match ([regex]::Escape('Add-RAStreamColumns -Stream $script:RAStream -Columns @(Get-RAOutputColumns -Columns @($DesiredColumns))'))
-        $script:Ra | Should -Match ([regex]::Escape('$__outCols = @(Get-RAOutputColumns -Columns @($DesiredColumns))'))
+        $script:Ra | Should -Match ([regex]::Escape('Add-RAStreamColumns -Stream $script:RAStream -Columns (Get-RAOutputColumns -Columns @($DesiredColumns))'))
+        $script:Ra | Should -Match ([regex]::Escape('$__outCols = [string[]](Get-RAOutputColumns -Columns @($DesiredColumns))'))
         $script:Ra | Should -Match ([regex]::Escape('$global:FinalDesiredColumns = @($__outCols)'))
         $script:Ra | Should -Match ([regex]::Escape('foreach ($c in $__outCols)'))
     }

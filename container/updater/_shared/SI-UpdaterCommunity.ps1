@@ -143,7 +143,8 @@ function Request-SIUpdaterCommunityCode {
     <#
         THE COMMUNITY MANIFEST of kind code for -Ring, read and checked BEFORE anything is downloaded, answered in the SAME shape
         as the install route's (New-SIInvardiaManifestResult, Kind 'code'), so the one flow decides, records and rolls it the
-        same way. NEVER throws. Action: update | current | hold | none (204) | notfound (404) | refused | network.
+        same way. NEVER throws. Action: update | current | hold | none (204) | notfound (404) | refused | network (no answer,
+        429, 5xx) | error (any other answer).
         -Seams: GetManifest { param($Url) } -> @{ Status; Body } (default the anonymous GET); CommunityTrustedKeys { } -> the
         trust list (default: the keys embedded in engine/_shared/InvardiaUpdate.verify.ps1 -- the same keys the install route
         trusts); DownloadPrefix (default https://).
@@ -166,7 +167,11 @@ function Request-SIUpdaterCommunityCode {
         $st = [int]$ans.Status
         if ($st -eq 204) { return (& $res 'none' ("nothing is released for ring {0} (code)" -f $Ring) $null -1 '' '' 204) }
         if ($st -eq 404) { return (& $res 'notfound' ("Invardia knows no Community ring {0} (404)" -f $Ring) $null -1 '' '' 404) }
-        if ($st -ne 200) { return (& $res 'network' ("the Community manifest answered {0} -- asked again on a later run" -f $st) $null -1 '' '' $st) }
+        # #1493 (Invardia's rule): only a PASSING fault is 'network' -- no answer, 429 (slow down) or 5xx; nothing changed and
+        # the next run asks again (the heartbeat reads nothing-to-do). Any other answer (403, 410, ...) lasts until someone
+        # fixes it: 'error', the update's error (the heartbeat reads failed)
+        if ($st -eq 0 -or $st -eq 429 -or $st -ge 500) { return (& $res 'network' ("the Community manifest answered {0} -- asked again on a later run" -f $st) $null -1 '' '' $st) }
+        if ($st -ne 200) { return (& $res 'error' ("the Community manifest answered {0} -- this answer does not pass by itself; nothing was changed, and it is asked again on a later run" -f $st) $null -1 '' '' $st) }
         $entry = $null; try { $entry = "$($ans.Body)".TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop } catch { $entry = $null }
         if (-not $entry) { return (& $res 'refused' 'the Community manifest answer is not JSON' $null -1 '' '' 200) }
         $keys = if ($Seams -and $Seams['CommunityTrustedKeys']) { @(& $Seams.CommunityTrustedKeys) } else { @($script:SICommunityTrustedKeys) }

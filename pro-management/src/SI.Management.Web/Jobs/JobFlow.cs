@@ -198,6 +198,10 @@ public static class JobFlow
     /// fallback (a region that is not known).
     public const string UpdaterCron = "30 16,17 * * *";
     public const string UpdaterAt = "18:30";
+    /// #1457: the second daily update check (local time of the region), after the nightly pipeline normally ends; with it the
+    /// Danish-time fallback is DailyUpdaterCron.
+    public const string UpdaterLateAt = "08:30";
+    public const string DailyUpdaterCron = "30 6,7,16,17 * * *";
     /// The earlier Danish-time ticks (23:00) -- what a job without the zone tag was set to before the region step.
     public const string RegionUpdaterCron = "0 21,22 * * *";
     public const string FallbackZone = "Europe/Copenhagen";
@@ -241,6 +245,20 @@ public static class JobFlow
         return $"{first.M} {string.Join(",", seen.Values.Select(v => v.H).Distinct().OrderBy(h => h))} * * *";
     }
 
+    /// #1457: the cron with BOTH daily checks -- the 18:30 and the 08:30 ticks of zone in UTC (the same as
+    /// Get-SINightlyUpdaterDailyCron): Europe/Amsterdam "30 6,7,16,17 * * *", Asia/Tokyo "30 9,23 * * *"; "" = zone not known
+    /// or ticks whose minutes differ.
+    public static string DailyUpdaterCronFor(string? zone, int year)
+    {
+        var a = UpdaterCronFor(zone, year, UpdaterAt);
+        var b = UpdaterCronFor(zone, year, UpdaterLateAt);
+        if (a.Length == 0 || b.Length == 0) return "";
+        var pa = a.Split(' '); var pb = b.Split(' ');
+        if (pa[0] != pb[0]) return "";
+        var hours = pa[1].Split(',').Concat(pb[1].Split(',')).Select(h => int.Parse(h, CultureInfo.InvariantCulture)).Distinct().OrderBy(h => h);
+        return $"{pa[0]} {string.Join(",", hours)} * * *";
+    }
+
     /// The updater's timer in plain words (the Jobs page), from what the job records: on its zone's ticks with the zone tag
     /// "Daily at 18:30 local time (Europe/Amsterdam, the install's Azure region)" -- the time the tag records (18:30, or
     /// 23:00 on a job the 19:00 move has not reached); with a region that is not known (tag si-nightly-region "unknown") or no
@@ -250,10 +268,12 @@ public static class JobFlow
         var c = System.Text.RegularExpressions.Regex.Replace((cron ?? "").Trim(), @"\s+", " ");
         if (c.Length == 0) return null;
         var zone = NightlyZone(scheduleTag);
-        if (zone is null) return c == UpdaterCron ? $"Daily at {UpdaterAt} Danish time ({FallbackZone})" : c == RegionUpdaterCron ? $"Daily at 23:00 Danish time ({FallbackZone})" : null;
+        if (zone is null) return c == UpdaterCron ? $"Daily at {UpdaterAt} Danish time ({FallbackZone})" : c == DailyUpdaterCron ? $"Daily at {UpdaterAt} and {UpdaterLateAt} Danish time ({FallbackZone})" : c == RegionUpdaterCron ? $"Daily at 23:00 Danish time ({FallbackZone})" : null;
         var at = NightlyAt(scheduleTag) ?? UpdaterAt;
         var y = year ?? DateTime.UtcNow.Year;
-        if (c != UpdaterCronFor(zone, y, at)) return null;
+        // #1457: the job's 18:30 AND 08:30 ticks (the second daily check) -- one cron
+        if (at == UpdaterAt && c == DailyUpdaterCronFor(zone, y)) at = $"{UpdaterAt} and {UpdaterLateAt}";
+        else if (c != UpdaterCronFor(zone, y, at)) return null;
         var unknown = string.IsNullOrWhiteSpace(regionTag) || regionTag.Trim().Equals("unknown", StringComparison.OrdinalIgnoreCase);
         if (unknown && zone == FallbackZone) return $"Daily at {at} Danish time ({FallbackZone}; the install's Azure region is not known)";
         return $"Daily at {at} local time ({zone}, the install's Azure region)";

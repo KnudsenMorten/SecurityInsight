@@ -53,6 +53,8 @@ $script:RAParallelFiles = @(
     'risk-analysis/_shared/RA-CiContext.ps1', 'risk-analysis/_shared/RA-AssetIdentityMap.ps1', 'risk-analysis/_shared/RA-RiskScore.ps1',
     'risk-analysis/_shared/RA-RowShaping.ps1', '_shared/data-sql/SI-DataModel.ps1', 'risk-analysis/_shared/RA-Findings.ps1',
     'risk-analysis/_shared/RA-SqlStream.ps1',
+    # #1321 a slice's rows prepared a part at a time (ConvertTo-RAChunkRecords)
+    'risk-analysis/_shared/RA-ChunkedSlice.ps1',
     # #744: the Log Analytics preparation (ConvertTo-RALaPostRows' steps) on the cores -- the ingest client's row shaping and
     # the type alignment
     '_shared/SI-LogIngest.ps1', 'risk-analysis/_shared/RA-ColumnTypeAlign.ps1')
@@ -282,6 +284,51 @@ $b = ConvertTo-RAStreamRowItems -Rows $Rows -FirstSeq $FirstSeq -InView $InView 
 [pscustomobject]@{ Items = $b.Items; AssetItems = $b.AssetItems; Illegal = $b.Illegal; DateCols = [string[]]@($dc) }
 '@
 
+# #1321 what a worker runs for one part of a slice's records: ConvertTo-RAChunkRecords over its rows (RA-ChunkedSlice.ps1)
+$script:RAParallelChunkRecordsScript = @'
+param($Rows, $InView, $Context)
+$ProgressPreference = 'SilentlyContinue'
+if ($global:RA_ParallelCulture) {
+    [System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo([string]$global:RA_ParallelCulture[0])
+    [System.Globalization.CultureInfo]::CurrentUICulture = [System.Globalization.CultureInfo]::GetCultureInfo([string]$global:RA_ParallelCulture[1])
+}
+$dc = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+$b = ConvertTo-RAChunkRecords -Rows $Rows -InView $InView -Context $Context -DateCols $dc
+[pscustomobject]@{ Recs = $b; DateCols = [string[]]@($dc) }
+'@
+
+function Invoke-RAParallelChunkRecords {
+    <#
+        #1321 The records of one part of a Detailed slice (ConvertTo-RAChunkRecords, RA-ChunkedSlice.ps1) made on several
+        cores: contiguous parts put back in order; the date columns the parts found are added to -DateCols. Returns the
+        records -- or $null to make them in one pass (one core set, a part under the minimum, or the workers failed: said).
+    #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [bool[]]$InView, [Parameter(Mandatory)][hashtable]$Context,
+          [System.Collections.Generic.HashSet[string]]$DateCols)
+    if ($global:RA_ParallelWorker) { return $null }
+    $parts = Get-RAParallelSplit -Count $Rows.Count
+    if ($null -eq $parts) { return $null }
+    try {
+        $partArgs = [System.Collections.Generic.List[object]]::new()
+        foreach ($range in $parts) {
+            $iv = New-Object 'bool[]' ([int]$range[1])
+            if ($null -ne $InView) { [System.Array]::Copy($InView, [int]$range[0], $iv, 0, [int]$range[1]) }
+            $partArgs.Add(@((Get-RAParallelPart -Rows $Rows -Range $range), $iv, $Context))
+        }
+        $results = Invoke-RAParallelParts -Script $script:RAParallelChunkRecordsScript -PartArgs $partArgs.ToArray()
+        $out = New-Object 'object[]' ($Rows.Count); $at = 0
+        foreach ($res in $results) {
+            foreach ($x in $res.Recs) { if ($at -lt $out.Length) { $out[$at] = $x }; $at++ }
+            if ($null -ne $DateCols) { foreach ($c in $res.DateCols) { if ($c) { [void]$DateCols.Add([string]$c) } } }
+        }
+        if ($at -ne $Rows.Count) { throw ('the parts returned {0} record(s) for {1} row(s)' -f $at, $Rows.Count) }
+        , $out
+    } catch {
+        Write-RAParallelFallback -Step 'The rows of a query slice are prepared for the database' -Why $_.Exception.Message
+        return $null
+    }
+}
+
 function Invoke-RAParallelScoring {
     <#
         Scores the (already de-duplicated) rows of one non-Summary slice on several cores. -Bound: Calculate-RiskScore's
@@ -302,7 +349,8 @@ function Invoke-RAParallelScoring {
         $partArgs = [System.Collections.Generic.List[object]]::new()
         foreach ($range in $parts) {
             $p = @{}
-            foreach ($k in $Bound.Keys) { if ($k -notin 'Rows', 'SortBy', 'Descending', 'Trace', 'RiskIndex') { $p[$k] = $Bound[$k] } }
+            # (#1321: never the slice's shared de-duplication keys -- the rows handed over are already de-duplicated -- nor -NoSort)
+            foreach ($k in $Bound.Keys) { if ($k -notin 'Rows', 'SortBy', 'Descending', 'Trace', 'RiskIndex', 'SharedSeenKeys', 'NoSort') { $p[$k] = $Bound[$k] } }
             # the risk index with a memo of its own (the memo is written while scoring)
             $ix = $RiskIndex
             if ($null -ne $RiskIndex.PSObject.Properties['Memo']) {
@@ -390,7 +438,7 @@ if ($global:RA_ParallelCulture) {
 $out = New-Object 'object[]' ($Texts.Count)
 for ($i = 0; $i -lt $Texts.Count; $i++) {
     $o = [int]$Ords[$i]
-    $out[$i] = ConvertFrom-RAStreamJson -Json ([string]$Texts[$i]) -Columns $Cols[$o] -DateCols $Dates[$o]
+    $out[$i] = ConvertFrom-RAStreamJson -Json ([string]$Texts[$i]) -Columns $Cols[$o] -DateCols $Dates[$o] -OrderOnly   # (#1501 as the one-core pager)
 }
 [pscustomobject]@{ Rows = $out }
 '@

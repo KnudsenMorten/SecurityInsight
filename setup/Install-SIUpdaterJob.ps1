@@ -240,7 +240,7 @@ $nightly = $null; $nightlyTags = @()
 if (-not $ownSchedule -and "$Region".Trim()) { $nightly = Get-SINightlyNewInstallSchedule -Region $Region; $Schedule = $nightly.UpdaterCron; $nightlyTags = @($nightly.UpdaterTagArgs) }
 Step 'Plan'
 if ($ownSchedule) { Info ("job {0} in {1} (environment {2}), schedule '{3}' UTC (-Schedule: a timer of your own)" -f $JobName, $ResourceGroupName, $EnvName, $Schedule) }
-elseif ($nightly) { Info ("job {0} in {1} (environment {2}), daily at {3} -- '{4}' UTC" -f $JobName, $ResourceGroupName, $EnvName, (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known), $Schedule) }
+elseif ($nightly) { Info ("job {0} in {1} (environment {2}), daily at {3} -- '{4}' UTC" -f $JobName, $ResourceGroupName, $EnvName, (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known -At $nightly.UpdaterAt), $Schedule) }
 else { Info ("job {0} in {1} (environment {2}), daily at 23:00 in the local time of the install's Azure region (read from the environment when applied)" -f $JobName, $ResourceGroupName, $EnvName) }
 Info ("image: {0} -- pulled with identity {1}" -f $(if ("$Image".Trim()) { "$Image (-Image)" } else { ('a NEW job gets {0}.azurecr.io/si-updater:v{1}; an EXISTING job keeps the image it runs (never moved back to this version)' -f $AcrName, $version) }), $IdentityName)
 if ($UseManagedIdentity) { Info ("sign-in: the job's managed identity {0} -- no certificate" -f $IdentityName) }
@@ -267,7 +267,7 @@ if (-not $ownSchedule -and -not $nightly) {
 }
 if ($nightly) {
     if ($nightly.Line) { Info $nightly.Line }
-    Info ("nightly update: daily at {0} -- '{1}' UTC" -f (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known), $Schedule)
+    Info ("nightly update: daily at {0} -- '{1}' UTC" -f (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known -At $nightly.UpdaterAt), $Schedule)
 }
 Step '1. Build the updater image'
 $acr = Get-SIContainerRegistry -ResourceGroupName $ResourceGroupName -Name $AcrName -SubscriptionId $sub
@@ -419,7 +419,7 @@ if ($ProSqlServer -and $ProSqlDatabase) {
         Info ("  .\setup\Grant-SIUpdaterDatabase.ps1 {0} -Apply" -f (($gArgs.GetEnumerator() | Sort-Object Name | ForEach-Object { '-{0} {1}' -f $_.Name, $_.Value }) -join ' '))
     }
 }
-Info ("{0} runs '{1}' UTC{3}; start it now from the Azure portal (Container Apps job {0} in resource group {2} -> Run now)" -f $JobName, $Schedule, $ResourceGroupName, $(if ($nightly) { ' = daily at ' + (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known) } else { '' }))
+Info ("{0} runs '{1}' UTC{3}; start it now from the Azure portal (Container Apps job {0} in resource group {2} -> Run now)" -f $JobName, $Schedule, $ResourceGroupName, $(if ($nightly) { ' = daily at ' + (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known -At $nightly.UpdaterAt) } else { '' }))
 # The job is there, but an updater whose identity lacks a right fails at night: said, with what is missing, and the run
 # ends in an error (safe to run again once someone who may assign roles there has made the grants).
 if ($script:SIUpdaterGrantsFailed.Count) {

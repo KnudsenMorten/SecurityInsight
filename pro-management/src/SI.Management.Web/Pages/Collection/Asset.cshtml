@@ -261,6 +261,7 @@ else
     <div class="grid-2">
         <section class="card" aria-labelledby="h-hist">
             <h2 id="h-hist">History</h2>
+            @if (Model.HistoryOnlyNote.Length > 0) { <p class="hint" data-history-only>@Model.HistoryOnlyNote</p> }
             @if (Model.History.Count == 0) { <p class="hint">No finding of this CI in any loaded collection.</p> }
             else
             {

@@ -202,7 +202,7 @@ from the job's settings, `container\Start-RiskAnalysisInContainer.ps1` runs a Ri
 | `engine\asset-tagging\Invoke-SIAssetTaggingJob.ps1` | Asset tagging as a container job (caj-si-asset-tagging), in the Community edition and Pro alike; it only reports until its writes are granted and switched on. |
 | `setup\Set-SISqlAdminGroup.ps1`, `setup\Grant-SISupportAccess.ps1` | The Pro database's admin group, and access for the Invardia Support app, which is part of a Pro agreement. |
 | `launcher\<engine>\launcher.internal-vm.ps1` | Launchers for an internal automation framework; Community uses `launcher.community-vm.ps1`. |
-| `tools\Push-PreviewBundle.ps1`, `tools\Validate-PublishYml.ps1`, `demo\Install-DemoConfig.ps1`, the schema and query documentation tools and the measuring scripts in `diagnostics\` | Tools the SecurityInsight team uses to publish releases, build documentation and measure engine changes. |
+| `tools\Push-PreviewBundle.ps1`, `demo\Install-DemoConfig.ps1`, the schema and query documentation tools and the measuring scripts in `diagnostics\` | Tools the SecurityInsight team uses to publish releases, build documentation and measure engine changes. |
 
 ## What Community does not include
 

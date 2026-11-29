@@ -200,13 +200,20 @@ Describe 'Graph sources: the security level asks exactly what it always asked; f
         script:AtLevel security identity
         $sec = @(Get-DiscoveryFromEntraServicePrincipals)
         # the owners read (derived.ownerCount) is its own request, not the source pull: the same call at both levels
-        @($script:Calls | Where-Object { $_ -notmatch '\$expand=owners' }) | Should -Be @('https://graph.microsoft.com/v1.0/servicePrincipals?$select=id,displayName,appId,servicePrincipalType,signInAudience,accountEnabled,publisherName,verifiedPublisher,appOwnerOrganizationId,passwordCredentials,keyCredentials,tags,homepage,customSecurityAttributes,createdDateTime&$top=999')
+        # #1515 the deactivated-applications read (beta isDisabled / disabledByMicrosoftStatus, three fields) is its own
+        # request too, not the source pull: exactly this ONE beta call at both levels; the v1.0 source pull stays one request
+        $deact = 'https://graph.microsoft.com/beta/servicePrincipals?$select=id,isDisabled,disabledByMicrosoftStatus&$top=999'
+        $notPull = { param($u) $u -match '\$expand=owners' -or $u -eq $deact }
+        @($script:Calls | Where-Object { -not (& $notPull $_) }) | Should -Be @('https://graph.microsoft.com/v1.0/servicePrincipals?$select=id,displayName,appId,servicePrincipalType,signInAudience,accountEnabled,publisherName,verifiedPublisher,appOwnerOrganizationId,passwordCredentials,keyCredentials,tags,homepage,customSecurityAttributes,createdDateTime&$top=999')
         $secOwners = @($script:Calls | Where-Object { $_ -match '\$expand=owners' })
         $secOwners | Should -Be @('https://graph.microsoft.com/v1.0/servicePrincipals?$select=id&$expand=owners($select=id,displayName,userPrincipalName)&$top=100')
+        @($script:Calls | Where-Object { $_ -match '/beta/servicePrincipals' }) | Should -Be @($deact) -Because 'one thin beta read, nothing else on beta'
         $script:Calls.Clear()
         script:AtLevel full identity
         $full = @(Get-DiscoveryFromEntraServicePrincipals)
-        @($script:Calls | Where-Object { $_ -notmatch '\$expand=owners' }).Count | Should -Be 1 -Because 'one pull per source -- never a second pass'
+        @($script:Calls | Where-Object { -not (& $notPull $_) }).Count | Should -Be 1 -Because 'one pull per source -- never a second pass'
+        @($script:Calls | Where-Object { $_ -match '/v1.0/servicePrincipals\?' -and $_ -notmatch '\$expand=owners' }).Count | Should -Be 1 -Because 'the v1.0 source pull is ONE wide request'
+        @($script:Calls | Where-Object { $_ -match '/beta/servicePrincipals' }) | Should -Be @($deact) -Because 'the deactivated-applications read is the same call at both levels'
         @($script:Calls | Where-Object { $_ -match '\$expand=owners' }) | Should -Be $secOwners -Because 'the owners read is the same call at both levels'
         (script:Canon $full[0]) | Should -Be (script:Canon $sec[0])
         @(Get-SIFullSourceObjects)[0].Object.replyUrls | Should -Be @('https://payroll.contoso.test/signin')

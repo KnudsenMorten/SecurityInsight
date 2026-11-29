@@ -82,6 +82,106 @@ function Get-SIRiskRating {
     return $r
 }
 
+# ---------------------------------------------------------------------------------------------------------------------
+# #1321 THE ORDER OF A SLICE'S ROWS IS DEFINED, ties included (owner decision via the coordinator, 2026-11-29: a later step
+# that cuts at a count -- a top N, a limit -- would otherwise show different rows run to run). The rows are ordered by the
+# report's sort columns, then by the finding's own key (the dimension key the scoring keeps a finding once by: unique
+# after that, so the order no longer depends on how the rows arrived), then by their position (a stable sort). ONE
+# function decides it for the whole slice (Calculate-RiskScore) and for a slice taken a part at a time (RA-ChunkedSlice.ps1),
+# from the same small object per row -- so the two give the same order.
+# ---------------------------------------------------------------------------------------------------------------------
+function Get-RAScoreTieKey {
+    <# PURE. The tie key of one scored row: a Summary row's every column as text; any other row's dimension key (the
+       scoring's own key: every dimension column, then the finding's target when it has one), lower-cased; '' when the row
+       has neither a configuration name nor id (such rows keep their position). #>
+    param([Parameter(Mandatory)]$Row, [string]$ConfigurationIdInputName = 'ConfigurationId', [bool]$IsSummary)
+    $rp = $Row.PSObject.Properties
+    if ($IsSummary) {
+        $fullParts = [System.Collections.Generic.List[string]]::new()
+        foreach ($fp in $rp) {
+            $v = $fp.Value
+            $s = if ($v -is [System.Collections.IEnumerable] -and $v -isnot [string]) { (@(foreach ($e in @($v)) { [string]$e })) -join [char]30 } else { [string]$v }
+            $fullParts.Add(('{0}={1}' -f $fp.Name, $s))
+        }
+        return ($fullParts -join [char]31)
+    }
+    $cfg = if ($ConfigurationIdInputName) { $ConfigurationIdInputName } else { 'ConfigurationId' }
+    $cnp = $rp['ConfigurationName']; $cn = if ($cnp) { [string]$cnp.Value } else { '' }
+    $cip = $rp[$cfg]; $ci = if ($cip) { [string]$cip.Value } else { '' }
+    if ([string]::IsNullOrWhiteSpace($cn) -and [string]::IsNullOrWhiteSpace($ci)) { return '' }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($col in @('SecurityDomain','Category','Subcategory','ConfigurationName',$cfg,'CriticalityTier','SecuritySeverity','cmdbCriticality','cmdbDataSensitivity','AssetName','SI_AssetId','AssetId','AadDeviceId')) {
+        $kp = $rp[$col]; [void]$parts.Add($(if ($kp) { [string]$kp.Value } else { '' }))
+    }
+    $t1 = $rp['TargetAssetId']; $t3 = $rp['LinkedAzureResourceId']
+    if (($t1 -and [string]$t1.Value) -or ($t3 -and [string]$t3.Value)) {
+        $tparts = [System.Collections.Generic.List[string]]::new()
+        foreach ($col in 'TargetAssetId', 'LinkedAzureResourceId') { $kp = $rp[$col]; if ($kp -and $null -ne $kp.Value -and ([string]$kp.Value) -ne '') { [void]$tparts.Add(('{0}={1}' -f $col, [string]$kp.Value)) } }
+        [void]$parts.Add(('target:' + ($tparts -join ';')))
+    }
+    ($parts -join '|').ToLowerInvariant()
+}
+
+function Get-RAScoreSortProxy {
+    <# PURE. The small object a row is ordered by: its sort columns' own values (a pattern matches as Sort-Object matches
+       it) and its tie key (__RATie). #>
+    param([Parameter(Mandatory)]$Row, [object[]]$SortBy, [string]$ConfigurationIdInputName = 'ConfigurationId', [bool]$IsSummary)
+    $px = [pscustomobject]@{}
+    $props = $Row.PSObject.Properties
+    foreach ($s in @($SortBy)) {
+        if ($null -eq $s) { continue }
+        foreach ($m in @($props.Match([string]$s))) { if ($null -eq $px.PSObject.Properties[$m.Name]) { $px.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new($m.Name, $m.Value)) } }
+    }
+    $px.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('__RATie', (Get-RAScoreTieKey -Row $Row -ConfigurationIdInputName $ConfigurationIdInputName -IsSummary $IsSummary)))
+    $px
+}
+
+function Get-RAScoreOrder {
+    <# The order of rows given their proxies (Get-RAScoreSortProxy), as input positions: the sort columns (each -Descending
+       or not, as the report says), then the tie key (ascending), then the position (stable). #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Proxies, [object[]]$SortBy, [switch]$Descending)
+    $n = $Proxies.Count
+    $order = New-Object 'int[]' $n
+    $ix = [System.Collections.Generic.Dictionary[object, int]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+    for ($i = 0; $i -lt $n; $i++) { $ix[$Proxies[$i]] = $i }
+    $spec = [System.Collections.Generic.List[object]]::new()
+    foreach ($s in @($SortBy)) { if ($null -ne $s) { $spec.Add(@{ Expression = [string]$s; Descending = [bool]$Descending }) } }
+    $spec.Add(@{ Expression = '__RATie'; Descending = $false })
+    $sorted = @($Proxies | Sort-Object -Property $spec.ToArray() -Stable)
+    if ($sorted.Count -ne $n) { throw ('the order holds {0} row(s) for {1}' -f $sorted.Count, $n) }
+    for ($k = 0; $k -lt $n; $k++) { $order[$k] = $ix[$sorted[$k]] }
+    , $order
+}
+
+function Get-RAScoreSortProxies {
+    <# PURE. Get-RAScoreSortProxy for many rows at once -- the same objects, made in one loop (PERFORMANCE: no function call
+       or pattern match per row when the sort columns are plain names, as every catalog report's are). #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [object[]]$SortBy, [string]$ConfigurationIdInputName = 'ConfigurationId', [bool]$IsSummary)
+    $names = @(foreach ($s in @($SortBy)) { if ($null -ne $s) { [string]$s } })
+    $plain = $true
+    foreach ($nm in $names) { if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($nm)) { $plain = $false } }
+    $out = New-Object 'object[]' ($Rows.Count)
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        if (-not $plain) { $out[$i] = Get-RAScoreSortProxy -Row $Rows[$i] -SortBy $SortBy -ConfigurationIdInputName $ConfigurationIdInputName -IsSummary $IsSummary; continue }
+        $rp = $Rows[$i].PSObject.Properties
+        $h = [ordered]@{}
+        foreach ($nm in $names) { $p = $rp[$nm]; if ($null -ne $p -and -not $h.Contains($p.Name)) { $h[$p.Name] = $p.Value } }
+        $h['__RATie'] = Get-RAScoreTieKey -Row $Rows[$i] -ConfigurationIdInputName $ConfigurationIdInputName -IsSummary $IsSummary
+        $out[$i] = [pscustomobject]$h
+    }
+    , $out
+}
+
+function Sort-RAScoredRows {
+    <# The scored rows of a slice in their defined order (Get-RAScoreOrder). #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [object[]]$SortBy, [switch]$Descending, [string]$ConfigurationIdInputName = 'ConfigurationId', [bool]$IsSummary)
+    $px = Get-RAScoreSortProxies -Rows $Rows -SortBy $SortBy -ConfigurationIdInputName $ConfigurationIdInputName -IsSummary $IsSummary
+    $order = Get-RAScoreOrder -Proxies $px -SortBy $SortBy -Descending:$Descending
+    $out = New-Object 'object[]' ($Rows.Count)
+    for ($k = 0; $k -lt $order.Length; $k++) { $out[$k] = $Rows[$order[$k]] }
+    , $out
+}
+
 function Calculate-RiskScore {
     [CmdletBinding()]
     param(
@@ -111,7 +211,14 @@ function Calculate-RiskScore {
         [string] $RiskFactorConsequenceInputName  = 'riskfactor_consequence',
         [string] $RiskFactorProbabilityInputName  = 'riskfactor_probability',
 
-        [switch] $Trace
+        [switch] $Trace,
+
+        # #1321 one query slice scored a part at a time (RA-ChunkedSlice.ps1): -SharedSeenKeys = the slice's de-duplication
+        # keys so far (the parts in the slice's own order give exactly the one-pass result: the first row with a key is
+        # kept); -NoSort = the rows come back in their order, the slice is sorted once over all its parts. Neither given =
+        # exactly as before.
+        [System.Collections.Generic.HashSet[string]] $SharedSeenKeys,
+        [switch] $NoSort
     )
 
     function _get([object]$o,[string]$n) {
@@ -261,7 +368,9 @@ function Calculate-RiskScore {
     # ConfigurationId, CriticalityTier, SecuritySeverity. mv-expand/join inflation
     # still collapses correctly because duplicated rows match on ALL these columns.
     $deduped = [System.Collections.Generic.List[object]]::new()
-    $seenKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+    # (plain statements: an `if` used as a value would unroll the set -- an empty one would come back as nothing)
+    $seenKeys = $SharedSeenKeys
+    if ($null -eq $seenKeys) { $seenKeys = New-Object 'System.Collections.Generic.HashSet[string]' }
     # Per-report counter for the 4096-char URL-harvest skip; reported after the row loop.
     $script:_mdOversizeSkipped = 0
     $cnInName = if ($PSBoundParameters.ContainsKey('ConfigurationIdInputName') -and $ConfigurationIdInputName) { $ConfigurationIdInputName } else { 'ConfigurationId' }
@@ -359,9 +468,9 @@ function Calculate-RiskScore {
                 Write-Info ("MoreDetails: skipped URL harvesting on {0} oversized field value(s) (>4096 chars); links in those fields are NOT in the MoreDetails cell" -f $__par.Oversize)
             }
             $finalOut = [object[]]$__par.Rows
-            if ($SortBy -and $SortBy.Count -gt 0) {
-                if ($Descending) { $finalOut = @($finalOut | Sort-Object -Property $SortBy -Descending) }
-                else             { $finalOut = @($finalOut | Sort-Object -Property $SortBy) }
+            if (-not $NoSort -and $SortBy -and $SortBy.Count -gt 0) {
+                # #1321 the defined order (Get-RAScoreOrder): the sort columns, then the finding's key, then the position
+                $finalOut = [object[]](Sort-RAScoredRows -Rows $finalOut -SortBy @($SortBy) -Descending:$Descending -ConfigurationIdInputName $cnInName -IsSummary ([string]$ReportName -like '*_Summary*'))   # (the list itself, never @() around it: it would be ONE element)
             }
             if (Get-Command -Name Format-RAScoringLine -ErrorAction SilentlyContinue) { Write-Info (Format-RAScoringLine -Rows $finalOut.Count -Cores ([int]$__par.Cores) -Seconds $__scoreSw.Elapsed.TotalSeconds) }
             return @($finalOut)
@@ -1859,9 +1968,9 @@ function Calculate-RiskScore {
         $finalOut = [object[]]$tmpList.ToArray()
     }
 
-    if ($SortBy -and $SortBy.Count -gt 0) {
-        if ($Descending) { $finalOut = @($finalOut | Sort-Object -Property $SortBy -Descending) }
-        else             { $finalOut = @($finalOut | Sort-Object -Property $SortBy) }
+    if (-not $NoSort -and $SortBy -and $SortBy.Count -gt 0) {
+        # #1321 the defined order (Get-RAScoreOrder): the sort columns, then the finding's key, then the position
+        $finalOut = [object[]](Sort-RAScoredRows -Rows $finalOut -SortBy @($SortBy) -Descending:$Descending -ConfigurationIdInputName $cnInName -IsSummary ([string]$ReportName -like '*_Summary*'))   # (the list itself, never @() around it: it would be ONE element)
     }
 
     # the slice's line (one core here): a worker's part says nothing (the main run says the slice's line)

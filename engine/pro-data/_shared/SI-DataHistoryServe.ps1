@@ -136,7 +136,10 @@ function ConvertTo-SIDataHistoryRowText {
 function Invoke-SIDataHistoryReaderCompare {
     <# Every reader of Get-SIDataHistoryReaders for one collection: stored vs history. Records sidata.HistoryCompare
        'reader: <name>' per reader. Returns @{ Readers = [@{ Name; Rows; Differences; Outcome; Detail }]; Differences }. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [object[]]$Readers)
+    # -Sample (review B2, SI_Data_OneModel on): @{ Seed; Pct; Slot } -- every reader that reads its collection by "<alias>.CollectionId =
+    # @CollectionId" reads only the sampled CIs (the rolling part + the 10 %: the same choice as the history's compare), so the
+    # compare is linear in the sample; a reader without that filter (a bounded batch) is compared whole
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [object[]]$Readers, [hashtable]$Sample)
     if ($null -eq $Readers) { $Readers = @(Get-SIDataHistoryReaders) }
     $c = [string]$CollectionId; $res = New-Object System.Collections.Generic.List[object]; $total = 0L
     foreach ($rd in $Readers) {
@@ -149,7 +152,16 @@ function Invoke-SIDataHistoryReaderCompare {
                 if (-not $p['src']) { $p['src'] = '[]' }
             }
             if ($rd.PSObject.Properties['Sql'] -and $rd.Sql) {
-                $r = @(@(& $Invoke (Get-SIDataHistoryReaderCompareSql -ReaderSql $rd.Sql -CollectionId $CollectionId) $p 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                $rsql = [string]$rd.Sql
+                if ($Sample -and (Get-Command -Name Get-SIDataChangedSetSampleSql -ErrorAction SilentlyContinue)) {
+                    $m = [regex]::Match($rsql, '(?i)\bWHERE\s+([A-Za-z_]\w*)\.CollectionId\s*=\s*@CollectionId\b')
+                    if ($m.Success) {
+                        $pred = ' AND (' + (Get-SIDataChangedSetSampleSql -Asset ('{0}.AssetKey' -f $m.Groups[1].Value)) + ') = 1'
+                        $rsql = $rsql.Substring(0, $m.Index + $m.Length) + $pred + $rsql.Substring($m.Index + $m.Length)
+                        $p['Seed'] = [string][int]$Sample.Seed; $p['SamplePct'] = [string][int]$Sample.Pct; $p['RollSlot'] = [string][int]$Sample.Slot
+                    }
+                }
+                $r = @(@(& $Invoke (Get-SIDataHistoryReaderCompareSql -ReaderSql $rsql -CollectionId $CollectionId) $p 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
                 $rows = [long](Get-SIDataHistoryRowValue $r 'Rows'); $rh = [long](Get-SIDataHistoryRowValue $r 'RowsHistory'); $d = [long](Get-SIDataHistoryRowValue $r 'Differences')
                 if ($d -gt 0) { $detail = ('{0:N0} row(s) stored, {1:N0} from the history, {2:N0} differing' -f $rows, $rh, $d) }
             } else {
@@ -188,7 +200,7 @@ function Get-SIDataHistoryServeCandidatesSql {
        served now and whether they were compared since (VerifiedAt after ServedAt = compare its readers again). #>
     @'
 SET NOCOUNT ON;
-SELECT h.CollectionId, c.CollectionTime, ISNULL(h.Serves, 0) AS Serves,
+SELECT h.CollectionId, c.CollectionTime, ISNULL(h.Serves, 0) AS Serves, h.ColumnSet,
        CASE WHEN h.ServedAt IS NULL OR h.VerifiedAt > h.ServedAt THEN 1 ELSE 0 END AS Fresh
 FROM sidata.HistoryRun AS h
 JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId
@@ -203,6 +215,19 @@ function Get-SIDataHistoryServeSchemaSql {
     "SELECT CASE WHEN OBJECT_ID(N'sidata.vFinding') IS NOT NULL AND OBJECT_ID(N'sidata.FindingSourceOf') IS NOT NULL AND OBJECT_ID(N'sidata.HistoryStampOf') IS NOT NULL AND COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL AND OBJECT_ID(N'sidata.FindingAt') IS NOT NULL THEN 1 ELSE 0 END"
 }
 
+function Get-SIDataHistoryUnserveStoredSql {
+    <# PURE. #1485 review B S1 (never fewer rows): every collection that still has its STORED rows stops being served from the
+       history (its stored rows serve, as before); a collection kept ONLY in its history (no row in sidata.Finding) stays served
+       from it -- correct, only slower as long as an index is missing. Answers how many stay served. No column = nothing. #>
+    @'
+SET NOCOUNT ON;
+DECLARE @n int = 0;
+IF COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL
+    EXEC sp_executesql N'UPDATE h SET Serves = 0 FROM sidata.HistoryRun AS h WHERE h.Serves = 1 AND EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = h.CollectionId) /* one-statement-ok: one row per collection (sidata.HistoryRun); the stored rows are only probed, one seek per collection */; SELECT @n = COUNT(*) FROM sidata.HistoryRun WHERE Serves = 1;', N'@n int OUTPUT', @n = @n OUTPUT;
+SELECT @n;
+'@
+}
+
 function Invoke-SIDataHistoryServe {
     <#
     .SYNOPSIS  After the data sync's history step: which kept collection the readers read from its history (see the file's
@@ -210,7 +235,10 @@ function Invoke-SIDataHistoryServe {
                Detail }]; IndexesMissing; Lines }.
     .NOTES     -Readers: the compare's readers (a test passes its own); -Indexes: the page-index state (a test's seam).
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$Mode = 'on', [scriptblock]$Log, [object[]]$Readers, $Indexes)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$Mode = 'on', [scriptblock]$Log, [object[]]$Readers, $Indexes,
+          # #1481 the ONE switch (SI_Data_OneModel): on = a verified collection is served without its readers compared every run
+          # (what the readers return from the history is proven by the release's own tests, #1485); off / not given = as before
+          $OneModel = $null)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     $res = [ordered]@{ Status = 'ok'; Mode = $Mode; Served = @(); Fallback = @(); IndexesMissing = @(); Error = $null }
     if ($Mode -eq 'off') { $res.Status = 'off'; return [pscustomobject]$res }
@@ -231,20 +259,49 @@ EXEC (N'UPDATE h SET Serves = 0 FROM sidata.HistoryRun AS h WHERE h.Serves = 1 A
         $cands = @(@(& $Invoke (Get-SIDataHistoryServeCandidatesSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
         if (-not $Indexes.Known -or @($Indexes.Missing).Count) {
             $res.IndexesMissing = @($Indexes.Missing)
-            $null = & $Invoke "SET NOCOUNT ON; EXEC (N'UPDATE sidata.HistoryRun SET Serves = 0 WHERE Serves = 1');" @{} 'nonquery'
+            # #1485 review B S1 (never fewer rows): a collection kept ONLY in its history (no stored row left) stays served from it --
+            # correct, only slower until the indexes are there; every collection that still has its stored rows reads them, as now
+            $keptOnly = 0; try { $keptOnly = [int](& $Invoke (Get-SIDataHistoryUnserveStoredSql) @{} 'scalar') } catch { $keptOnly = 0 }
+            if ($keptOnly -gt 0) { & $Log 'INFO' ("history     : {0} collection(s) kept only in the finding history stay served from it (correct; slower until the indexes are built)" -f $keptOnly) }
             & $Log 'INFO' ("history     : the readers read the stored rows until the history's page indexes are built in the index-build window ({0} of {1} not there yet) -- a page never reads slower than today" -f @($Indexes.Missing).Count, @(Get-SIHistoryIndexContract).Count)
+            # #1485 review S1: ONE WARNING a run as long as an index of the finding history's members is not built, with its
+            # percent done (the index build job's mark; a large install builds it a window at a time)
+            $memMiss = @(@($Indexes.Missing) | ForEach-Object { [string]$(if ($_ -is [string]) { $_ } elseif ($_.PSObject.Properties['Name']) { $_.Name } else { $_ }) } | Where-Object { $_ -like 'IX_FindingStateMember_*' })
+            if ($memMiss.Count) {
+                $mk = $null; if (Get-Command -Name Read-SIIndexMemberMark -ErrorAction SilentlyContinue) { $mk = Read-SIIndexMemberMark -Invoke $Invoke }
+                $parts = @($memMiss | ForEach-Object { if ($mk -and $mk.Index -eq $_) { '{0} ({1:0.#} % done{2})' -f $_, $mk.Percent, $(if ($mk.Resumable) { ', built a window at a time' } else { '' }) } else { '{0} (waiting for its window)' -f $_ } })
+                & $Log 'WARN' ('history     : WARNING the finding history''s index(es) {0} not built yet -- older collections'' findings lists read the stored rows until every one is; the index build job builds them in its idle windows' -f ($parts -join ', '))
+            }
             return [pscustomobject]$res
         }
         $served = New-Object System.Collections.Generic.List[long]; $fall = New-Object System.Collections.Generic.List[object]
+        # review A (5f27fe6f8): a collection whose members do not carry this release's columns yet (its page columns wait to be filled, or
+        # their fill failed and it is written again) is never compared or served: its stored rows serve until it is current
+        # review A / B (b6736c997) S2: FAIL CLOSED -- when the column set cannot be read, nothing NEW is served this run (a collection
+        # already served and not compared again stays as it is), and one warning says so
+        $setNow = $null; $setUnknown = $false
+        if (Get-Command -Name Read-SIDataHistoryColumns -ErrorAction SilentlyContinue) { try { $setNow = [string](Read-SIDataHistoryColumns -Invoke $Invoke).Set } catch { $setNow = $null } ; if (-not $setNow) { $setUnknown = $true; & $Log 'WARN' 'history     : the columns of the history could not be read this run -- no collection is newly read from its history now (those already read from it stay so); the next run compares them' } }
         foreach ($cd in $cands) {
             $cid = [long](Get-SIDataHistoryRowValue $cd 'CollectionId'); $when = Get-SIDataHistoryRowValue $cd 'CollectionTime'
+            if ($setNow -and [string](Get-SIDataHistoryRowValue $cd 'ColumnSet') -ne $setNow) { $null = & $Invoke "SET NOCOUNT ON; EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 0 WHERE CollectionId = CONVERT(int, @C) AND Serves = 1', N'@C nvarchar(20)', @C = @C;" @{ C = [string]$cid } 'nonquery'; continue }
             $whenText = if ($when -is [datetime]) { $when.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { [string]$when }
             if ([int](Get-SIDataHistoryRowValue $cd 'Serves') -eq 1 -and [int](Get-SIDataHistoryRowValue $cd 'Fresh') -eq 0) { $served.Add($cid); continue }
-            $cmp = Invoke-SIDataHistoryReaderCompare -Invoke $Invoke -CollectionId $cid -Readers $Readers
+            if ($setUnknown) { continue }
+            $oneModelOn = ($null -ne $OneModel -and [bool]$OneModel.On)
+            # review B2: with the switch on the readers ARE compared every run -- on the same sampled CIs as the history's compare
+            # (the collection's rolling part, kept in HistoryRun.RollSlot, + the 10 %); a collection compared before its part was
+            # recorded is compared whole once. A difference = not served (the stored rows serve) and the warning, until it compares clean
+            $smp = $null
+            if ($oneModelOn -and (Get-Command -Name Get-SIDataChangedSetContract -ErrorAction SilentlyContinue)) {
+                $slot = & $Invoke "SET NOCOUNT ON; IF COL_LENGTH(N'sidata.HistoryRun', N'RollSlot') IS NOT NULL EXEC sys.sp_executesql N'SELECT RollSlot FROM sidata.HistoryRun WHERE CollectionId = CONVERT(int, @C)', N'@C nvarchar(20)', @C = @C;" @{ C = [string]$cid } 'scalar'
+                if ($null -ne $slot -and -not ($slot -is [System.DBNull])) { $smp = @{ Seed = [int]($cid % 2147483647); Pct = [int](Get-SIDataChangedSetContract).SamplePercent; Slot = [int]$slot } }
+            }
+            $cmp = Invoke-SIDataHistoryReaderCompare -Invoke $Invoke -CollectionId $cid -Readers $Readers -Sample $smp
             if ($cmp.Differences -eq 0) {
                 $null = & $Invoke "SET NOCOUNT ON; EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 1, ServedAt = SYSUTCDATETIME() WHERE CollectionId = CONVERT(int, @C) AND State = N''verified''', N'@C nvarchar(20)', @C = @C;" @{ C = [string]$cid } 'nonquery'
                 $served.Add($cid)
-                & $Log 'OK' ("history     : the collection of {0} is read from its history -- what {1} reader(s) return compared with the stored rows: the same ({2})" -f $whenText, @($cmp.Readers).Count, ((@($cmp.Readers) | ForEach-Object { '{0} {1:N0}' -f $_.Name, $_.Rows }) -join ', '))
+                if ($smp) { & $Log 'OK' ("history     : the collection of {0} is read from its history -- what {1} reader(s) return for its sampled CIs (part {2} of 7 and {3} %) compared with the stored rows: the same" -f $whenText, @($cmp.Readers).Count, $smp.Slot, $smp.Pct) }
+                else { & $Log 'OK' ("history     : the collection of {0} is read from its history -- what {1} reader(s) return compared with the stored rows: the same ({2})" -f $whenText, @($cmp.Readers).Count, ((@($cmp.Readers) | ForEach-Object { '{0} {1:N0}' -f $_.Name, $_.Rows }) -join ', ')) }
             } else {
                 $bad = @($cmp.Readers | Where-Object { $_.Differences -gt 0 })
                 $text = ((@($bad) | ForEach-Object { '{0}: {1}' -f $_.Name, $_.Detail }) -join '; '); if ($text.Length -gt 900) { $text = $text.Substring(0, 897) + '...' }
@@ -257,7 +314,7 @@ EXEC (N'UPDATE h SET Serves = 0 FROM sidata.HistoryRun AS h WHERE h.Serves = 1 A
     } catch {
         $res.Status = 'failed'
         $res.Error = if (Get-Command -Name Get-SIDataChangedSetSafeError -ErrorAction SilentlyContinue) { Get-SIDataChangedSetSafeError $_ } else { 'the step could not run' }
-        try { $null = & $Invoke "SET NOCOUNT ON; IF COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL EXEC (N'UPDATE sidata.HistoryRun SET Serves = 0 WHERE Serves = 1');" @{} 'nonquery' } catch { }
+        try { $null = & $Invoke (Get-SIDataHistoryUnserveStoredSql) @{} 'scalar' } catch { }
         & $Log 'WARN' ("history     : which collection the readers read from the history was not decided this run ({0}) -- they read the stored rows" -f $res.Error)
     }
     [pscustomobject]$res

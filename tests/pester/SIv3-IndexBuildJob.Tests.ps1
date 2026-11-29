@@ -487,3 +487,58 @@ Describe '#1111 REAL SQL: the updater takes the index build job''s lock at once;
         (& $script:Holder) | Should -Be 'caj-si-index-build:e3'
     }
 }
+
+Describe '#1321 review (reviewers A + B): a STALLED build on sidata.Finding is judged only in the job''s own resume path' {
+    BeforeAll {
+        # a paused build the job resumes for one window, which ends paused again at -After percent; the stall count kept by the
+        # seam as the database would (moved = 0, not moved = + 1)
+        function script:New-StallW([double]$Before = 40, [double]$After = 40, [int]$Count = 0, [string]$Table = 'sidata.Finding', [string[]]$Update = @(), [int]$Checks = 0) {
+            $w = New-W -State paused -Plain -Update $Update -Checks $Checks
+            $w.Row.Table = $Table
+            $w.Op = [pscustomobject]@{ State = 'PAUSED'; Percent = $Before }
+            $w.ExistsAfter = $false; $w.OpAfter = [pscustomobject]@{ State = 'PAUSED'; Percent = $After }
+            $w | Add-Member -NotePropertyName StallCount -NotePropertyValue $Count
+            $w | Add-Member -NotePropertyName StallCalls -NotePropertyValue 0
+            $w | Add-Member -NotePropertyName Aborted -NotePropertyValue ''
+            $w.Seams['Stall'] = { param($i, $moved) $w.StallCalls++; if ($moved) { $w.StallCount = 0 } else { $w.StallCount++ }; $w.StallCount }.GetNewClosure()
+            $w.Seams['Abort'] = { param($t, $i) $w.Aborted = "$t/$i" }.GetNewClosure()
+            $w
+        }
+    }
+    It 'resumed for a whole window and it did not move: counted; the 3rd such window aborts it -- WARNING, its row back to waiting (built again from the start)' {
+        $w = New-StallW -Count 0
+        (Invoke-Job $w).Outcome | Should -Be 'paused'; $w.StallCount | Should -Be 1
+        (Invoke-Job $w).Outcome | Should -Be 'paused'; $w.StallCount | Should -Be 2
+        $w.Aborted | Should -Be ''
+        $r = Invoke-Job $w
+        $r.Outcome | Should -Be 'restarted'; $r.ExitCode | Should -Be 0
+        $w.Aborted | Should -Be 'sidata.Finding/IX_Finding_Category'
+        @($w.Saves)[-1] | Should -Be 'waiting'
+        ($w.Log -join "`n") | Should -Match 'WARNING: IX_Finding_Category on sidata\.Finding: it did not move in the last 3 windows it was resumed in \(40%\) -- stopped and built again from the start'
+    }
+    It 'it MOVED: the count starts again -- never aborted' {
+        $w = New-StallW -Before 40 -After 41 -Count 2
+        (Invoke-Job $w).Outcome | Should -Be 'paused'
+        $w.StallCount | Should -Be 0; $w.Aborted | Should -Be ''
+    }
+    It 'a window an update stopped, a build the job STARTED (not resumed), another table: never counted' {
+        $w = New-StallW -Count 2 -Update @('', 'the updater waits') -Checks 3
+        $null = Invoke-Job $w
+        $w.StallCalls | Should -Be 0 -Because 'stopped for an update: the window was not its own to the end'
+        $w2 = New-StallW -Count 2; $w2.Op = $null; $w2.Row.State = 'waiting'
+        $null = Invoke-Job $w2
+        $w2.StallCalls | Should -Be 0 -Because 'a build started this window was not resumed'
+        $w3 = New-StallW -Count 2 -Table 'sidata.CiFinding'
+        $null = Invoke-Job $w3
+        $w3.StallCalls | Should -Be 0 -Because 'only sidata.Finding''s builds block the collection partitions'
+    }
+    It 'the statements: the count by the build''s own row; the abort only a PAUSED build of that index, its row removed; a bad name = none' {
+        $c = Get-SIIndexStallSql -Mode Count
+        $c | Should -Match "LEFT\(N'\(paused-build\):' \+ @I, 128\)"
+        $c | Should -Match "CASE WHEN @Moved = N'1' THEN 0 ELSE"
+        $a = Get-SIIndexStallSql -Mode Abort -Table 'sidata.Finding' -Index 'IX_Finding_RaOrderKey'
+        $a | Should -Match "state_desc = N'PAUSED'\) ALTER INDEX \[IX_Finding_RaOrderKey\] ON \[sidata\]\.\[Finding\] ABORT"
+        $a | Should -Match "DELETE FROM sidata\.PartitionMove WHERE TableName = LEFT\(N'\(paused-build\):IX_Finding_RaOrderKey', 128\)"
+        Get-SIIndexStallSql -Mode Abort -Table 'sidata.Finding' -Index "x'; DROP TABLE y; --" | Should -Be ''
+    }
+}

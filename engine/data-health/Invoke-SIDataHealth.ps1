@@ -69,6 +69,9 @@ foreach ($pair in @(@('SI_ProSqlServer', 'SI_ProSqlDatabase'), @('SI_Pro_DataSql
 $invoke = $null
 if ($server -and $database) { $invoke = New-SIDataSqlInvoke -Server $server -Database $database -AppId $global:SI_SPN_AppId -TenantId $global:SI_SPN_TenantId -CertThumbprint $global:SI_SPN_CertThumbprint }
 else { & $log 'WARN' 'No Pro database (SI_ProSqlServer / SI_ProSqlDatabase) -- the newest collection cannot be read; nothing is checked.' }
+# #1485 the one model ON (SI_Data_OneModel): the findings are read through the readers' seam (each collection from its history
+# once it serves, else its rows); OFF: the tables directly, as before
+if ($invoke -and (Get-Command -Name New-SIFindingSourceInvoke -ErrorAction SilentlyContinue)) { $invoke = New-SIFindingSourceInvoke -Invoke $invoke -OnlyOneModel }
 
 # ---- #1201: WHICH COLLECTION IT JUDGES, and why it runs now (after the run's verification, or on its own because the last
 #      report is older than 24 h -- SI-DataHealthOnOwn.ps1). Said in one line and kept with the cycle (its summary). ----

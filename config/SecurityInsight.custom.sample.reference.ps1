@@ -1347,6 +1347,23 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # 'off' = every collection is built in full. 'shadow' = troubleshooting only: built both ways and compared, the full
 # build kept (twice the work).
 # $global:SI_Data_ChangedSet = 'on'
+# The one data model. 'on' (the default) = the parts of the data sync that have moved to the one data model use it,
+# checked every run (a rotating seventh of the CIs and a sample built in full and compared; any difference and that run
+# is built in full before anything is published). 'off' = those parts work as in the release before they moved (a
+# backup for support). Today six parts read it: which parts of a collection are worked out again in full after an
+# update (on: only what the update changes; off: as in 3.1.56); the remediation tasks (on: a CI whose inputs did not
+# change keeps its tasks and only the changed CIs are built; off: every CI built in full); the endpoints' software
+# evidence (on: only the rows that changed are written; off: every row written again); the finding history's check
+# (on: each collection's history is compared on a rotating seventh of the CIs and a 10 % sample, every CI in full
+# within 7 collections, and what its pages read is compared on the same sample; off: as in 3.1.56, every finding and
+# every page compared in full); the asset merges (on: a merge is a key mapping, and an older collection it moves
+# findings into rebuilds only what moved, as built with the merge applied; off: as in 3.1.56, every collection a merge
+# touched derived again in full); the readers -- every page, export, output and mail (on: an older collection is read
+# from its finding history once the history serves it, the newest and the published one from their own rows; off: as
+# in 3.1.56; they follow the value the data sync ran with, this file's included). More parts read it as they move;
+# each is added here.
+# Off is NOT a full build of every collection. The first run after a change works the listed parts out in full once.
+# $global:SI_Data_OneModel = 'on'
 # Keep the finding history: every kept collection is also recorded as the states of its findings, checked row for row
 # against the stored findings every run (any difference and the stored findings are what is shown and sent). 'on' (the
 # default) | 'shadow' (troubleshooting) | 'off' (no history).
@@ -7555,6 +7572,54 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     next write.
 #   Recommended:      Keep on (the default); shadow or off only when support asks.
 #   More info:        https://invardia.com/docs/si/settings/SI_Data_BulkLoad/
+#
+# One data model  [SI_Data_OneModel]  (advanced)
+#   What it is for:   Whether the parts of the nightly data sync that have moved to the one data model use it (the
+#                     default), or work as in the release before they moved -- a backup for support.
+#   Choices:          'on' (On: the one data model); 'off' (Off: the listed parts as in the release before (backup))
+#   Default:          On -- the one data model
+#   If you change it: On: every part listed here uses the one data model, checked every run (a rotating seventh of the
+#                     CIs and a sample built in full and compared; any difference and that run is built in full before
+#                     anything is published). Off: the listed parts work as in the release before they moved. Today
+#                     SIX parts read this setting: (1) which parts of a collection are worked out again in full after
+#                     an update: on = only the parts and the reports the update changes; off = as in 3.1.56, every
+#                     part after an update that changes the data model, the typing, the templates or the output
+#                     settings; (2) the remediation tasks: on = the tasks of a CI whose findings, lifecycle, CI values
+#                     and software evidence did not change are carried from the previous build and only the changed
+#                     CIs are built; off = as in 3.1.56, every CI's tasks built in full; (3) the endpoints' software
+#                     evidence: on = only the rows that changed are written; off = as in 3.1.56, every device's rows
+#                     written again; (4) the finding history's check: on = each collection's history is compared on a
+#                     rotating seventh of the CIs and a 10 % sample (every CI in full within 7 collections, a
+#                     difference = that collection written again and compared in full), and what its pages read is
+#                     compared on the same sample; off = as in 3.1.56, every finding and every page compared in full;
+#                     (5) the asset merges: on = a merge is recorded as a key mapping (the load resolves the keys it
+#                     knows), and an older, already built collection that a merge moves findings into rebuilds only
+#                     what moved, as built with the merge applied (an input changed since its build, or a step that
+#                     cannot, = that collection derived again in full, said in the log); off = as in 3.1.56, every
+#                     collection a merge touched derived again in full (a merge left half-rebuilt by an earlier run is
+#                     derived in full); (6) the readers -- every page, export, output and mail: on = an older
+#                     collection is read from its finding history once the history serves it, the newest and the
+#                     published one from their own rows; off = as in 3.1.56. The readers follow the value the data
+#                     sync ran with, a custom-file value included. More parts read it as they move to the one data
+#                     model; each is added to this list. Off is NOT a full build of every collection, and not the way
+#                     to ask for one. What the pages show and what is sent to ServiceNow, the CMDB and data out is the
+#                     same either way. The first run after a change of this setting works the listed parts out in full
+#                     once. Either way SecurityInsight keeps the findings of the kept collections stored as today, so
+#                     switching it off needs no rebuild and works at the next run; the storage savings of the one data
+#                     model come in a later release. Switched off, the pages, exports and mails follow within 15
+#                     seconds, the data sync's parts at its next run. If the pages, exports or mails cannot read this
+#                     setting, they read the stored findings (the same data, only slower) and warn once (si-set-0401);
+#                     a read that needs a collection kept only in its history then stops with that code instead of
+#                     showing fewer findings.
+#   When to change:   Keep on. Off only when support asks for it, as the backup of a listed part -- never to get a
+#                     full build.
+#   Risk:             What is shown and sent is the same either way. Off works the listed parts out as in the release
+#                     before: after an update more is worked out again in full and a large install's nightly run is
+#                     longer; it does not force a full build. Reversible at the next run, which works the listed parts
+#                     out in full once; nothing has to be rebuilt first, because the stored findings are kept either
+#                     way.
+#   Recommended:      On.
+#   More info:        https://invardia.com/docs/si/settings/SI_Data_OneModel/
 #
 # Prepare the views per report as Risk Analysis finishes them  [SI_Data_LoadPerReport]  (advanced)
 #   What it is for:   When the views' prepared context of each finding (product, vendor, description, fix, remediation

@@ -1658,9 +1658,9 @@ function Get-SIInstallDataStepTable {
                else { 'an install key it claims on its first run' }
         $nz = Get-SINightlyNewInstallSchedule -Region ([string]$v['location'])
         $done = if ($src -eq 'community') {
-            ('{0} keeps SecurityInsight up to date from Invardia''s signed release of update ring {1} (the same updater as every install), daily at {2}, as its own managed identity (no licence).' -f $job, $ring, (Get-SINightlyScheduleText -Zone $nz.Zone -Known $nz.Known)) + $ringNote + (Get-SIInstallUpdateRingNote -Ctx $ctx)
+            ('{0} keeps SecurityInsight up to date from Invardia''s signed release of update ring {1} (the same updater as every install), daily at {2}, as its own managed identity (no licence).' -f $job, $ring, (Get-SINightlyScheduleText -Zone $nz.Zone -Known $nz.Known -At $nz.UpdaterAt)) + $ringNote + (Get-SIInstallUpdateRingNote -Ctx $ctx)
         } else {
-            ('{0} keeps SecurityInsight up to date from Invardia on update ring {1}, daily at {3}, as its own managed identity, with {2}.' -f $job, $ring, $key, (Get-SINightlyScheduleText -Zone $nz.Zone -Known $nz.Known)) + (Get-SIInstallUpdateRingNote -Ctx $ctx)
+            ('{0} keeps SecurityInsight up to date from Invardia on update ring {1}, daily at {3}, as its own managed identity, with {2}.' -f $job, $ring, $key, (Get-SINightlyScheduleText -Zone $nz.Zone -Known $nz.Known -At $nz.UpdaterAt)) + (Get-SIInstallUpdateRingNote -Ctx $ctx)
         }        $done += $connectText
 
         # The database server's administration goes back to the admin group at the END OF THE RUN (Complete-SIInstallSqlAdmin,

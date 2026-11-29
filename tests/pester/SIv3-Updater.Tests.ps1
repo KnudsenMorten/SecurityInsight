@@ -202,7 +202,7 @@ Describe 'Install-SIUpdaterJob (setup), against a recording fake Azure over REST
         $patch[0].Args.Path | Should -Match '^/subscriptions/sub-1/'
         $patch[0].Text | Should -Not -Match 'secrets' -Because 'only the trigger and the tags are patched'
         $upd = @(Calls 'Update-SIContainerAppJob')[0]
-        $upd.Args.Cron | Should -Be '30 16,17 * * *'
+        $upd.Args.Cron | Should -Be '30 6,7,16,17 * * *' -Because '#1457: 18:30 + 08:30'
         (At $patch[0]) | Should -BeLessThan (At $upd) -Because 'the update sets a cron only on a Schedule job'
     }
     It 'an updater on its timer gets no PATCH' {
@@ -253,7 +253,7 @@ Describe 'Install-SIUpdaterJob (setup), against a recording fake Azure over REST
         $create = @(Calls 'New-SIContainerAppJobFromArgs')
         $create.Count | Should -Be 1
         $t = $create[0].Text
-        $t | Should -Match '--trigger-type Schedule --cron-expression 30 16,17 \* \* \*'   # 18:30 local time: the two UTC ticks (owner 2026-10-21)
+        $t | Should -Match '--trigger-type Schedule --cron-expression 30 6,7,16,17 \* \* \*'   # 18:30 + 08:30 local time (#1457): the UTC ticks (owner 2026-10-21)
         $t | Should -Not -Match 'SI_UPDATER_RING|SI_UPDATER_PRO_SQL'   # not asked for = not set
         $t | Should -Match 'cert-pfx=keyvaultref:https://kv\.vault\.azure\.net/secrets/spn-pfx,identityref:/sub/uami'
         $t | Should -Not -Match 'src-url|SI_UPDATER_SOURCE_URL'

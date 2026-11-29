@@ -907,7 +907,9 @@ function Invoke-SICiBuild {
         [datetime]$BuildTime,
         # #406 test seam (offline): CI id -> what the CI was after an earlier build (@{ Lifecycle; Since; Reason }); the SQL
         # build reads it from sidata.Ci with the batch
-        [hashtable]$PreviousLifecycle
+        [hashtable]$PreviousLifecycle,
+        # #1489 the job the build's phase rows carry in cfg.StepPhaseTime (the correlation step builds the CIs)
+        [string]$PhaseJob = 'asset-correlation'
     )
     if (-not $Log) { $Log = { param($l, $m) if ($l -eq 'WARN') { Write-Warning $m } else { Write-Host ('[' + $l + '] ' + $m) } } }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -915,7 +917,19 @@ function Invoke-SICiBuild {
     # Issues: the correlation job fails on a FAILED one (rows short in SI_CI_CL) and says every WARNING
     $buildIssues = New-Object System.Collections.Generic.List[object]
     $phase = [ordered]@{}
-    $mark = { param($name) $phase[$name] = [Math]::Round($sw.Elapsed.TotalSeconds, 1); $sw.Restart() }
+    # #1489 every phase is also a row of cfg.StepPhaseTime ('CI build: <phase>', Job -PhaseJob), with the database's peak data
+    # read and log write while it ran (SI-StepPhase.ps1) -- through the build's own SQL seam (the settings database when that
+    # is its own: Get-SIStepProgressTarget). Measurement only: silent, never fails the build; none on a dry run or offline.
+    $phaseWrite = {
+        param([string]$name, [double]$sec, [long]$rows = -1, [bool]$peak = $true)
+        if ($DryRun -or $null -eq $sql -or -not (Get-Command -Name Write-SIStepPhase -ErrorAction SilentlyContinue)) { return }
+        try {
+            $pi = $sql; if (Get-Command -Name Get-SIStepProgressTarget -ErrorAction SilentlyContinue) { $pi = Get-SIStepProgressTarget -Invoke $sql }
+            $null = Write-SIStepPhase -Invoke $pi -Job $PhaseJob -Phase ('CI build: ' + $name) -Seconds $sec -Rows $rows
+            if ($peak -and (Get-Command -Name Write-SIStepPhaseDbPeak -ErrorAction SilentlyContinue)) { $null = Write-SIStepPhaseDbPeak -Invoke $pi -Read $sql -Job $PhaseJob -Phase ('CI build: ' + $name) -Seconds $sec -Log $Log }
+        } catch { }
+    }
+    $mark = { param($name, [long]$rows = -1) $phase[$name] = [Math]::Round($sw.Elapsed.TotalSeconds, 1); $sec = $sw.Elapsed.TotalSeconds; $sw.Restart(); & $phaseWrite $name $sec $rows }
     $stateRunning = $false; $sql = $null
     # the build's lock: taken by this build ($lockOwned: released at its end), or already held by this process (the
     # correlation job takes it before it writes the identity ledger); $lockLost: the build stops and writes no state
@@ -1022,7 +1036,7 @@ function Invoke-SICiBuild {
             if (-not $lk.Held) { $lockLost = $true; throw [string]$lk.Why }
             $locked = $true; $lockOwned = [bool]$lk.Owned
             # it waited: the build starts now, not when it was asked for
-            if ($lk.Waited) { $now = [datetime]::UtcNow; if ($PSBoundParameters.ContainsKey('BuildTime')) { $now = $BuildTime.ToUniversalTime() }; $phase['wait'] = [Math]::Round($sw.Elapsed.TotalSeconds, 1); $sw.Restart() }
+            if ($lk.Waited) { $now = [datetime]::UtcNow; if ($PSBoundParameters.ContainsKey('BuildTime')) { $now = $BuildTime.ToUniversalTime() }; & $mark 'wait' }
         }
 
         # 0c. #1100 THE ONE-TIME CI CUT-OFF (hidden: cfg.InstallState 'CiCutoff', set by setup\Set-SICiCutoff.ps1 --
@@ -1745,6 +1759,10 @@ function Invoke-SICiBuild {
             $times.read += $bw.Elapsed.TotalSeconds
         }
         foreach ($k in $times.Keys) { $phase[$k] = [Math]::Round($times[$k], 1) }
+        # #1489 the batches' parts summed over every batch, a row each; the batches as a whole (from the dirty groups to here)
+        # one row with the database's peak while they ran
+        foreach ($k in $times.Keys) { & $phaseWrite ('batches: ' + $k) ([double]$times[$k]) -1 $false }
+        & $phaseWrite 'batches' $sw.Elapsed.TotalSeconds ([long]$t.Cis)
         $sw.Restart()
         if (-not $DryRun -and [string]$prov.Kind -ne 'sql' -and $blobDecisions.Count -gt 0) {
             $lw = Write-SIObjectLedger -Provider $prov -Decisions $blobDecisions.ToArray() -Superseded $blobSuperseded.ToArray() -Now $now -IfMatchETag $whole.ETag -CurrentLedger $whole.Ledger
@@ -1766,6 +1784,7 @@ function Invoke-SICiBuild {
             }
             if ($gt.Cis -gt 0) { & $Log 'INFO' ("CIs: services and relation claims written for {0} CI(s) -- {1} service membership(s), {2} claim(s), {3} membership change(s) recorded" -f $gt.Cis, $gt.Services, $gt.Claims, $gt.ServiceChanges) }
         }
+        & $mark 'relations'
 
         # #1052 ONE HARD ID, ONE ACTIVE CI: a CI whose records now build ANOTHER CI (a merge left its old row behind) is
         # retired at once, naming the CI it was merged into (Get-SICiMergedRetireSql) -- before the retire brake below, which
@@ -1785,6 +1804,7 @@ function Invoke-SICiBuild {
                 $buildIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('the CIs merged into another CI were not retired this build ({0}) -- every CI is stored; they are retired by the next build' -f $_.Exception.Message) })
             }
         }
+        & $mark 'retire (merged)'
 
         # #1100 THE ONE-TIME CI CUT-OFF in force: a CI built ONLY from records collected before it (none at or after it) is
         # retired AT ONCE with the cut-off's reason -- never deleted (Get-SICiCutoffRetireSql); before the retire brake
@@ -1802,6 +1822,7 @@ function Invoke-SICiBuild {
             }
             & $Log 'INFO' (Format-SICiCutoffBuildLine -CutoffUtc $ciCut.CutoffUtc -Reason $ciCut.Reason -Ignored ([int](Get-SIItemValue $gr 'CutIgnored')) -Retired $cutRetired -DryRun:$DryRun)
         }
+        & $mark 'retire (cut-off)' ([long]$cutRetired)
 
         # the CIs no current record builds any more (records aged out of the lookback, or none at all) are RETIRED once unseen
         # longer than the retire brake -- never deleted; recorded again, they are rebuilt active (Get-SICiRetireSql)
@@ -1817,6 +1838,7 @@ function Invoke-SICiBuild {
                 $buildIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('the CIs no source records any more were not retired this build ({0}) -- every CI is stored; they are retired by the next build' -f $_.Exception.Message) })
             }
         }
+        & $mark 'retire' ([long]$(if ($retired) { [int](Get-SIItemValue $retired 'Retired') } else { -1 }))
 
         # THE CI VIEWS' STORED COLUMNS ARE CURRENT WHEN THE BUILD ENDS (Pro): the columns the web app's CI views filter and
         # sort on are filled from the documents of the CIs this build changed -- set-based, in batches, still inside the
@@ -1832,6 +1854,7 @@ function Invoke-SICiBuild {
             # INFO, never WARN: a warning of the build is an alert, and the build and its CIs are fine -- the data sync fills them
             } catch { & $Log 'INFO' ("CIs: the columns the CI views read were not filled at the end of this build ({0}) -- the data sync fills them." -f $_.Exception.Message) }
         }
+        & $mark 'view columns'
 
         # #534 the records of the built groups remember what they were built from; the build's state. A build whose rows did
         # not all reach SI_CI_CL is 'partial' -- the next build is full.
@@ -1844,6 +1867,8 @@ function Invoke-SICiBuild {
             if (Get-Command -Name New-SIStepProgressTicker -ErrorAction SilentlyContinue) { $markTick = New-SIStepProgressTicker -What 'CIs: the CI build' -Unit 'mark built' -Invoke $sql -Log $Log }
             $mk = @(Invoke-SICiMarkBuilt -Sql $sql -Thresholds $thresholds -Progress $markTick -Params @{ nowText = $now.ToString('o'); all = $(if ($buildAll) { '1' } else { '0' }); h = (ConvertTo-SIJsonArray $heldRecords.ToArray()) })
             if ($mk.Count -gt 0) { $t.Marked = [int](Get-SIItemValue $mk[0] 'Marked') }
+            # #1489 the mark pass on its own (#1198: hours at a large install, hidden inside 'finish' until now)
+            & $mark 'mark built' ([long]$t.Marked)
             $sv = New-Object System.Collections.Generic.List[object]
             $sv.Add([ordered]@{ n = 'LastBuildStatus'; v = $(if ($t.PostFailed -eq 0) { 'ok' } else { 'partial' }) })
             if ($fingerprint) { $sv.Add([ordered]@{ n = 'BuildFingerprint'; v = $fingerprint }) }

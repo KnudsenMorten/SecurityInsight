@@ -237,6 +237,115 @@ Describe '#1331 the build fingerprint: a full build after an update ONLY when th
     }
 }
 
+Describe '#1479 the fingerprint per phase and per report (one model on); the old path byte for byte (one model off)' {
+    BeforeAll {
+        function script:Get-PhaseFp([string]$Phase, [bool]$OneModel, $BuildPrint, $List = $script:List, [string]$FillText = (Get-SIDataCiDbWorkFillSql)) {
+            Reset-SIDataChangedSetRunState
+            $fps = New-Object System.Collections.Generic.List[string]
+            $inv = {
+                param($sql, $p, $mode)
+                $s = [string]$sql
+                if ($s -match 'INSERT sidata\.ChangedSetRun') { $fps.Add([string]$p['Fp']); return '42' }
+                if ($s -match 'INSERT sidata\.ChangedSetReportPrint') { return '3' }
+                if ($s -match "OBJECT_ID\('sidata\.ChangedSetReportPrint'\)") { return '1' }
+                if ($s -match "OBJECT_ID\(N'sidata\.Finding'\)") { return , @(@{ N = 'AssetKey' }, @{ N = 'Title' }) }
+                if ($mode -eq 'reader') { return @() }
+                return 0
+            }.GetNewClosure()
+            if ($Phase -eq 'view-context') {
+                $null = Start-SIDataViewContextChangedSet -Invoke $inv -CollectionId 2 -List $List -SetId (Get-SIViewFindingSetId -List $List) -Fill (Get-SIDataFindingContextSql -List $List) -Mode 'on' -Lo 1 -Hi 10 -Seed 7 -BuildPrint $BuildPrint -OneModel $OneModel
+            } else {
+                $null = Start-SIDataCiWorkChangedSet -Invoke $inv -CollectionId 2 -Lo 1 -Hi 10 -Mode 'on' -FillText $FillText -Seed 7 -BuildPrint $BuildPrint -OneModel $OneModel
+            }
+            Reset-SIDataChangedSetRunState
+            $fps.Count | Should -Be 1
+            $fps[0]
+        }
+        $script:BpA = [pscustomobject]@{ Print = ('A' * 64); Parts = 'm=1;y=1;t=1;s=1' }
+        # another release: the data-model files, the typing statement, the template set and the settings all moved
+        $script:BpB = [pscustomobject]@{ Print = ('B' * 64); Parts = 'm=2;y=2;t=2;s=2' }
+        $script:CallLog = Join-Path $PSScriptRoot '_SIChangedSetCallLog.ps1'
+        $script:BaseFile = Join-Path $script:Root 'tests\fixtures\changed-set\before\SI-DataChangedSet.ps1'
+        $script:NewFile = Join-Path $script:Root 'engine\pro-data\_shared\SI-DataChangedSet.ps1'
+        function script:Get-CallLog([string]$File, [string]$OneModel) {
+            $raw = @(& pwsh -NoProfile -File $script:CallLog -Root $script:Root -ChangedSetFile $File -OneModel $OneModel 2>&1)
+            $line = [string]($raw | Where-Object { "$_".StartsWith('{') } | Select-Object -Last 1)
+            if (-not $line) { throw ('the call log did not answer: ' + (($raw | Select-Object -Last 8 | ForEach-Object { "$_" }) -join ' | ')) }
+            $line
+        }
+    }
+    It 'OFF = the base, byte for byte: both phases send exactly the statements and parameters of the base (read from the base''s copy, in its own process)' {
+        $base = Get-CallLog $script:BaseFile 'none'
+        $off = Get-CallLog $script:NewFile 'off'
+        $b = $base | ConvertFrom-Json; $o = $off | ConvertFrom-Json
+        @($b.Calls).Count | Should -BeGreaterThan 10
+        $b.ViewContext.Build | Should -Be 'changed-set' -Because 'the fixed answers take the quick build: every statement of the phase is sent'
+        for ($i = 0; $i -lt [Math]::Max(@($b.Calls).Count, @($o.Calls).Count); $i++) {
+            ($o.Calls[$i] | ConvertTo-Json -Depth 5 -Compress) | Should -BeExactly ($b.Calls[$i] | ConvertTo-Json -Depth 5 -Compress) -Because "call $i"
+        }
+        $off | Should -BeExactly $base
+    }
+    It 'ON reads the report prints and never the old path beside it: the fingerprint, the pairs and the record are the new ones only' {
+        $base = Get-CallLog $script:BaseFile 'none' | ConvertFrom-Json
+        $on = Get-CallLog $script:NewFile 'on' | ConvertFrom-Json
+        $sqlOn = @($on.Calls | ForEach-Object { [string]$_.Sql })
+        @($sqlOn | Where-Object { $_ -match 'INSERT sidata\.ChangedSetReportPrint' }).Count | Should -Be 2 -Because 'each phase makes sure the collection has its prints (written once)'
+        @($sqlOn | Where-Object { $_ -match 'INSERT sidata\.ChangedSetCarry' -and $_ -notmatch 'ChangedSetReportPrint' }).Count | Should -Be 0 -Because 'no pairs statement of the old path is sent beside the new one'
+        $fpOn = @($on.Calls | Where-Object { [string]$_.Sql -match 'INSERT sidata\.ChangedSetRun' } | ForEach-Object { [string]$_.P.Fp })
+        $fpBase = @($base.Calls | Where-Object { [string]$_.Sql -match 'INSERT sidata\.ChangedSetRun' } | ForEach-Object { [string]$_.P.Fp })
+        $fpOn.Count | Should -Be 2; $fpBase.Count | Should -Be 2
+        foreach ($f in $fpOn) { $fpBase | Should -Not -Contain $f -Because 'the switch is part of the fingerprint: a flip builds in full once' }
+        $on.ViewContext.Build | Should -Be 'changed-set' -Because $on.ViewContext.Why
+    }
+    It 'ON: <Phase>''s fingerprint is its own inputs -- another release''s data model, typing, templates and settings give the SAME fingerprint (red on the base); OFF: another one, as before' -ForEach @(@{ Phase = 'view-context' }, @{ Phase = 'swap' }) {
+        (Get-PhaseFp -Phase $Phase -OneModel $true -BuildPrint $script:BpA) | Should -Be (Get-PhaseFp -Phase $Phase -OneModel $true -BuildPrint $script:BpB)
+        (Get-PhaseFp -Phase $Phase -OneModel $false -BuildPrint $script:BpA) | Should -Not -Be (Get-PhaseFp -Phase $Phase -OneModel $false -BuildPrint $script:BpB)
+        (Get-PhaseFp -Phase $Phase -OneModel $true -BuildPrint $script:BpA) | Should -Not -Be (Get-PhaseFp -Phase $Phase -OneModel $false -BuildPrint $script:BpA) -Because 'the switch is part of it'
+    }
+    It 'ON: a data-model change that changes a GENERATED fill statement moves that phase''s fingerprint -- a field''s JSON path in the list (view context), the work fill (findings per CI)' {
+        $l = $script:List | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        $e = @($l.finding | Where-Object { @($_.fields).Count -gt 0 })[0]
+        $e.fields = @('si_moved_path') + @($e.fields)
+        (Get-SIDataFindingContextSql -List $l) | Should -Not -Be (Get-SIDataFindingContextSql -List $script:List) -Because 'the generated statement moved'
+        (Get-PhaseFp -Phase 'view-context' -OneModel $true -BuildPrint $script:BpA -List $l) | Should -Not -Be (Get-PhaseFp -Phase 'view-context' -OneModel $true -BuildPrint $script:BpA)
+        $fill2 = (Get-SIDataCiDbWorkFillSql).Replace('$.si_patch_cycle', '$.si_patch_cycle_moved')
+        (Get-PhaseFp -Phase 'swap' -OneModel $true -BuildPrint $script:BpA -FillText $fill2) | Should -Not -Be (Get-PhaseFp -Phase 'swap' -OneModel $true -BuildPrint $script:BpA)
+        # and a change of the phase's own carry statement moves it too (it is part of the phase's text now)
+        (Get-SIDataContextPhaseText -SetId 'x' -Fill 'f' -List $script:List) | Should -Match ([regex]::Escape((Get-SIDataContextCarrySql -List $script:List -Part copy)))
+        (Get-SIDataCiWorkPhaseText -FillText 'f') | Should -Match ([regex]::Escape((Get-SIDataCiWorkCarrySql -Part carry)))
+    }
+    It 'the findings per CI take the view columns'' pairs ONLY for the same collection, range, base and field list, and only when they made no hashes of their own' {
+        $m = [pscustomobject]@{ CollectionId = 2L; BaseId = '1'; HashSet = 'h'; Lo = 1L; Hi = 10L }
+        Test-SIDataChangedSetPairsReuse -Memo $m -CollectionId 2 -BaseId 1 -HashSet 'h' -Lo 1 -Hi 10 | Should -BeTrue
+        Test-SIDataChangedSetPairsReuse -Memo $null -CollectionId 2 -BaseId 1 -HashSet 'h' -Lo 1 -Hi 10 | Should -BeFalse
+        Test-SIDataChangedSetPairsReuse -Memo $m -CollectionId 3 -BaseId 1 -HashSet 'h' -Lo 1 -Hi 10 | Should -BeFalse
+        Test-SIDataChangedSetPairsReuse -Memo $m -CollectionId 2 -BaseId 9 -HashSet 'h' -Lo 1 -Hi 10 | Should -BeFalse
+        Test-SIDataChangedSetPairsReuse -Memo $m -CollectionId 2 -BaseId 1 -HashSet 'x' -Lo 1 -Hi 10 | Should -BeFalse
+        Test-SIDataChangedSetPairsReuse -Memo $m -CollectionId 2 -BaseId 1 -HashSet 'h' -Lo 1 -Hi 11 | Should -BeFalse
+        Test-SIDataChangedSetPairsReuse -Memo $m -CollectionId 2 -BaseId 1 -HashSet 'h' -Lo 1 -Hi 10 -HashBuilt | Should -BeFalse -Because 'hashes made again = the rows moved between the phases'
+        (Get-SIDataCiWorkChangedSetFill -Fill (Get-SIDataCiDbWorkFillSql)) | Should -Be (Get-SIDataCiWorkChangedSetFill -Fill (Get-SIDataCiDbWorkFillSql) -FromCarry:$false) -Because 'off: the fill of before'
+        (Get-SIDataCiWorkChangedSetFill -Fill (Get-SIDataCiDbWorkFillSql) -FromCarry) | Should -Match 'FROM sidata\.ChangedSetCarry AS csk WHERE csk\.Phase = 2'
+        Reset-SIDataChangedSetRunState
+    }
+    It 'GUARD: the statements of both phases read only the finding''s own rows and this build''s working tables -- never a template, a setting or another table (a phase that starts reading one must name it in its fingerprint first)' {
+        $L = $script:List
+        $fill = Get-SIDataFindingContextSql -List $L
+        $wf = Get-SIDataCiDbWorkFillSql
+        $texts = @($fill, (Get-SIDataContextChangedSetFill -Fill $fill), $wf, (Get-SIDataCiWorkChangedSetFill -Fill $wf),
+                   (Get-SIDataChangedSetPairsSql), (Get-SIDataChangedSetPairsSql -Work), (Get-SIDataChangedSetPairsSql -ReportPrints), (Get-SIDataChangedSetPairsSql -Work -ReportPrints), (Get-SIDataChangedSetPairsFromViewSql), (Get-SIDataChangedSetPairsMapSql), (Get-SIDataCiWorkChangedSetFill -Fill $wf -FromCarry)) +
+                 @('copy', 'verify', 'base', 'compare', 'detail' | ForEach-Object { Get-SIDataContextCarrySql -List $L -Part $_ }) +
+                 @('carry', 'compare', 'detail' | ForEach-Object { Get-SIDataCiWorkCarrySql -Part $_ })
+        $allowed = @('sidata.Finding', 'sidata.FindingHash', 'sidata.ChangedSetCarry', 'sidata.CiFindingDbWork', 'sidata.ChangedSetReportPrint')
+        $seen = New-Object System.Collections.Generic.HashSet[string]
+        foreach ($t in $texts) {
+            $t | Should -Not -Match '(?i)\bcfg\.'
+            foreach ($m in [regex]::Matches($t, '(?i)\b(?:FROM|JOIN|INTO|UPDATE|INSERT|APPLY)\s+(\[?[A-Za-z_][A-Za-z0-9_]*\]?\.\[?[A-Za-z_][A-Za-z0-9_]*\]?)')) { [void]$seen.Add($m.Groups[1].Value.Replace('[', '').Replace(']', '')) }
+        }
+        @($seen | Where-Object { $allowed -notcontains $_ }) | Should -BeNullOrEmpty
+        $seen.Contains('sidata.Finding') | Should -BeTrue
+    }
+}
+
 Describe 'review: a malformed list fails closed, no quoted value is recorded, a moved mark makes the hashes stale' {
     It 'a prepared column that is not a plain identifier never reaches a statement: <Name>' -ForEach @(
         @{ Name = 'a bracket'; Col = 'AffectedVendor] = 1; --' }, @{ Name = 'a space'; Col = 'Affected Vendor' }, @{ Name = 'empty'; Col = '' }, @{ Name = 'a quote'; Col = "x'y" }
@@ -420,18 +529,20 @@ FROM n;
         function script:Invoke-Steps($Db, [string]$Mode, [long]$Cid, [int]$Pct, [int]$Seed = 7) {
             $lines = New-Object System.Collections.Generic.List[string]
             $log = { param($l, $m) $lines.Add("$l $m") }.GetNewClosure()
-            $vc = Invoke-SIDataViewContext -Invoke $Db.Seam -List $script:List -Workers 1 -BudgetSeconds 100000 -ChangedSet $Mode -ChangedSetSeed $Seed -ChangedSetSamplePercent $Pct -Log $log
+            $paths = New-Object System.Collections.Generic.List[string]
+            $vc = Invoke-SIDataViewContext -Invoke $Db.Seam -List $script:List -Workers 1 -BudgetSeconds 100000 -ChangedSet $Mode -ChangedSetSeed $Seed -ChangedSetSamplePercent $Pct -Log $log -PhaseTime { param($nm, $s, $rw) if ($nm -like 'path: *') { $paths.Add(('{0}|{1}' -f $nm, $rw)) } }.GetNewClosure()
             $p = Get-SIDataCiRatingBandParams; $p['CollectionId'] = [string]$Cid
             $o = @{}
             $n = Invoke-SIDataCiFindingFromDbRanged -Invoke $Db.Seam -Params $p -SubCi -Category -FillTake 37 -RangeTake 29 -Workers 1 -ChangedSet $Mode -ChangedSetOut $o -ChangedSetSeed $Seed -ChangedSetSamplePercent $Pct -Log $log
             $null = Invoke-SIDataCiFindingSwap -Invoke $Db.Seam -Expected ([long]$n) -SubCi -Category -ContentHash -Log $log
             $null = & $Db.Seam (Get-SIDataCiLifecycleFromStageSql) @{} 'scalar'
-            [pscustomobject]@{ ViewContext = $vc; Work = $o['Result']; Staged = [long]$n; Log = ($lines -join "`n") }
+            [pscustomobject]@{ ViewContext = $vc; Work = $o['Result']; Staged = [long]$n; Log = ($lines -join "`n"); Paths = $paths.ToArray() }
         }
-        function script:New-Scenario([string]$Mode, [switch]$CorruptBase, [int]$Pct = -1, [scriptblock]$BeforeStep2, [scriptblock]$Wrap) {
+        function script:New-Scenario([string]$Mode, [switch]$CorruptBase, [int]$Pct = -1, [scriptblock]$BeforeStep2, [scriptblock]$Wrap, [scriptblock]$BeforeStep1, [string]$SeedC1 = $script:SeedC1, [string]$SeedC2 = $script:SeedC2) {
             $db = New-TestDb
             & $db.Seam $script:Schema @{} 'nonquery'
-            & $db.Seam $script:SeedC1 @{} 'nonquery'
+            if ($BeforeStep1) { & $BeforeStep1 $db }
+            & $db.Seam $SeedC1 @{} 'nonquery'
             $c1 = [long](& $db.Seam "SELECT CollectionId FROM sidata.Collection WHERE CollectionTime = '2026-10-19T03:00:00'" @{} 'scalar')
             Reset-SIDataChangedSetRunState
             $sw1 = [Diagnostics.Stopwatch]::StartNew()
@@ -443,7 +554,7 @@ FROM n;
                 $null = & $db.Seam "UPDATE sidata.Finding SET AffectedVendor = N'not what the document says' WHERE CollectionId = CONVERT(int, @c) AND RaSeq % 10 <> 0 AND RaSeq % 13 <> 0 AND RaSeq % 4 = 1" @{ c = [string]$c1 } 'nonquery'
                 $null = & $db.Seam "UPDATE w SET Component = N'Wrong' FROM sidata.CiFindingDbWork AS w WHERE w.RaSeq % 4 = 1" @{} 'nonquery'
             }
-            & $db.Seam $script:SeedC2 @{} 'nonquery'
+            & $db.Seam $SeedC2 @{} 'nonquery'
             $c2 = [long](& $db.Seam "SELECT CollectionId FROM sidata.Collection WHERE CollectionTime = '2026-10-20T03:00:00'" @{} 'scalar')
             if ($BeforeStep2) { & $BeforeStep2 $db $c1 $c2 }
             $db2 = $db
@@ -484,7 +595,8 @@ FROM n;
         $script:FullSnap = Get-Snap $script:Full.Db $script:Full.C2
     }
     AfterAll {
-        foreach ($s in @($script:Full, $script:On, $script:ShadowClean, $script:ShadowBad, $script:OnBad, $script:DelFail, $script:CountBad, $script:Resume, $script:BaseGone, $script:RollBad, $script:TplMoved)) { if ($s) { try { $s.Db.Cn.Dispose() } catch { } } }
+        foreach ($s in @($script:Full, $script:On, $script:ShadowClean, $script:ShadowBad, $script:OnBad, $script:DelFail, $script:CountBad, $script:Resume, $script:BaseGone, $script:RollBad, $script:TplMoved,
+                         $script:Om1, $script:Om2, $script:Om3, $script:OmDup, $script:OmGen, $script:OmScaleFull, $script:OmScale)) { if ($s) { try { $s.Db.Cn.Dispose() } catch { } } }
         [System.Data.SqlClient.SqlConnection]::ClearAllPools()
         foreach ($name in $script:Dbs) {
             try {
@@ -494,7 +606,7 @@ FROM n;
         }
     }
     It 'off (the full build) writes no row of this build' {
-        foreach ($t in 'FindingHash', 'FindingHashState', 'ChangedSetRun', 'ChangedSetCarry') { [long](& $script:Full.Db.Seam "SELECT COUNT_BIG(*) FROM sidata.$t" @{} 'scalar') | Should -Be 0 -Because $t }
+        foreach ($t in 'FindingHash', 'FindingHashState', 'ChangedSetRun', 'ChangedSetCarry', 'ChangedSetReportPrint') { [long](& $script:Full.Db.Seam "SELECT COUNT_BIG(*) FROM sidata.$t" @{} 'scalar') | Should -Be 0 -Because $t }
         $script:FullSnap.Context.Count | Should -BeGreaterThan 250
         $script:FullSnap.CiFinding.Count | Should -BeGreaterThan 200
     }
@@ -506,6 +618,11 @@ FROM n;
         $vc2.Build | Should -Be 'changed-set' -Because $vc2.Why
         $vc2.Carried | Should -BeGreaterThan 100
         $vc2.Differences | Should -Be 0
+        # #1487 the sub-phases name the path each collection took (Rows = the findings carried)
+        @($script:On.R1.Paths) | Should -Be @(('path: full (collection {0})|-1' -f $script:On.C1))
+        @($script:On.R2.Paths).Count | Should -Be 1
+        $script:On.R2.Paths[0] | Should -Match ('^path: changed-set \(collection {0}\)\|\d+$' -f $script:On.C2)
+        [long]$script:On.R2.Paths[0].Split('|')[1] | Should -BeGreaterThan 100
         $vc2.Compared | Should -BeGreaterThan 0 -Because 'the sample check builds about one CI in ten in full every run'
         $script:On.R2.Work.Build | Should -Be 'changed-set' -Because $script:On.R2.Work.Why
         $script:On.R2.Work.Carried | Should -BeGreaterThan 100
@@ -697,17 +814,291 @@ FROM n;
         (Get-SIDataChangedSetWarningText -Result $vc2) | Should -Match 'built in full before anything was published'
         @(Get-SIDataSyncIssues -Result @{ ChangedSet = @($vc2, $script:RollBad.R2.Work) } | Where-Object { $_.Level -eq 'WARNING' }).Count | Should -Be 2 -Because 'the fix-request path: the run carries the warning'
     }
-    It '#1331 a changed template set between two runs = a full build, and the run says the template set moved' {
-        $script:TplMoved = New-Scenario -Mode 'on' -BeforeStep2 {
-            param($db, $c1, $c2)
-            $null = & $db.Seam "IF SCHEMA_ID(N'cfg') IS NULL EXEC (N'CREATE SCHEMA cfg'); IF OBJECT_ID(N'cfg.Template') IS NULL CREATE TABLE cfg.Template (Kind NVARCHAR(32) NOT NULL, ItemKey NVARCHAR(128) NOT NULL, BodyJson NVARCHAR(MAX) NOT NULL, RetiredAt DATETIME2(0) NULL); INSERT cfg.Template (Kind, ItemKey, BodyJson) VALUES (N'report', N'r1', N'{""q"":1}');" @{} 'nonquery'
-        }
+    It '#1331 (one model OFF, the backup path) a changed template set between two runs = a full build, and the run says the template set moved' {
+        $global:SI_Data_OneModel = 'off'
+        try {
+            $script:TplMoved = New-Scenario -Mode 'on' -BeforeStep2 {
+                param($db, $c1, $c2)
+                $null = & $db.Seam "IF SCHEMA_ID(N'cfg') IS NULL EXEC (N'CREATE SCHEMA cfg'); IF OBJECT_ID(N'cfg.Template') IS NULL CREATE TABLE cfg.Template (Kind NVARCHAR(32) NOT NULL, ItemKey NVARCHAR(128) NOT NULL, BodyJson NVARCHAR(MAX) NOT NULL, RetiredAt DATETIME2(0) NULL); INSERT cfg.Template (Kind, ItemKey, BodyJson) VALUES (N'report', N'r1', N'{""q"":1}');" @{} 'nonquery'
+            }
+        } finally { $global:SI_Data_OneModel = $null; Reset-SIDataChangedSetRunState }
+        [long](& $script:TplMoved.Db.Seam 'SELECT COUNT_BIG(*) FROM sidata.ChangedSetReportPrint' @{} 'scalar') | Should -Be 0 -Because 'off writes no report print'
         $vc2 = @($script:TplMoved.R2.ViewContext.ChangedSet)[0]
         $vc2.Build | Should -Be 'full'
         $vc2.Why | Should -Match 'the update changes what the build produces \(the template set\)'
         $script:TplMoved.R2.Work.Build | Should -Be 'full'
         $script:TplMoved.R2.Work.Why | Should -Match 'the template set'
         Compare-Snap $script:FullSnap (Get-Snap $script:TplMoved.Db $script:TplMoved.C2) 'the full build'
+    }
+
+    # ---- #1479 (SCALE-3) THE FINGERPRINT PER PHASE AND PER REPORT (one model on, the default) ----
+    Context '#1479 a release rebuilds in full only what its change reads' {
+        BeforeAll {
+            # the settings database's template set: the three reports of the fixture (their queries, one report's weights), a
+            # report template and a data-model item; overrides; the solution settings
+            $script:CfgSql = @'
+IF SCHEMA_ID(N'cfg') IS NULL EXEC (N'CREATE SCHEMA cfg');
+CREATE TABLE cfg.Template (Kind NVARCHAR(32) NOT NULL, ItemKey NVARCHAR(128) NOT NULL, BodyJson NVARCHAR(MAX) NOT NULL, RetiredAt DATETIME2(0) NULL);
+CREATE TABLE cfg.ItemOverride (Kind NVARCHAR(32) NOT NULL, ItemKey NVARCHAR(128) NOT NULL, State NVARCHAR(16) NOT NULL, BodyJson NVARCHAR(MAX) NULL);
+CREATE TABLE cfg.Setting (Name NVARCHAR(128) NOT NULL, Scope NVARCHAR(32) NOT NULL, ValueJson NVARCHAR(MAX) NULL);
+INSERT cfg.Template (Kind, ItemKey, BodyJson) VALUES (N'rareport', N'report/Report_0', N'{"q":"r0"}'), (N'rareport', N'report/Report_1', N'{"q":"r1"}'), (N'rareport', N'report/Report_2', N'{"q":"r2"}'),
+    (N'weights', N'report/Report_1', N'{"w":1}'), (N'rareport', N'template/Detailed', N'{"r":["Report_0","Report_1","Report_2"]}'), (N'datamodel', N'output/excel-findings', N'{"c":1}');
+'@
+            $script:CfgStep1 = { param($db) $null = & $db.Seam $script:CfgSql @{} 'nonquery' }
+            # every finding of -Cid whose hash has a twin in -Base and that the phase -P did NOT carry (the sampled ones are carried
+            # too: a pair, built in full and compared), by report
+            function script:Get-NotCarried($Db, [long]$Cid, [long]$Base, [int]$P) {
+                @(& $Db.Seam @"
+SELECT f.ReportName AS R, COUNT_BIG(*) AS N FROM sidata.FindingHash AS h JOIN sidata.Finding AS f ON f.CollectionId = h.CollectionId AND f.FindingId = h.FindingId
+WHERE h.CollectionId = $Cid AND EXISTS (SELECT 1 FROM sidata.FindingHash AS b JOIN sidata.Finding AS bf ON bf.CollectionId = b.CollectionId AND bf.FindingId = b.FindingId WHERE b.CollectionId = $Base AND b.FindingHash = h.FindingHash)
+  AND ($P = 1 OR (f.RaFindingKey IS NOT NULL AND CHARINDEX(N'|', f.RaFindingKey) > 1))
+  AND NOT EXISTS (SELECT 1 FROM sidata.ChangedSetCarry AS k WHERE k.Phase = $P AND k.CollectionId = h.CollectionId AND k.FindingId = h.FindingId)
+GROUP BY f.ReportName
+"@ @{} 'reader' | ForEach-Object { $_ })
+            }
+            function script:Get-Carried($Db, [long]$Cid, [int]$P, [string]$Report) {
+                [long](& $Db.Seam "SELECT COUNT_BIG(*) FROM sidata.ChangedSetCarry AS k JOIN sidata.Finding AS f ON f.CollectionId = k.CollectionId AND f.FindingId = k.FindingId WHERE k.Phase = $P AND k.CollectionId = $Cid AND f.ReportName = N'$Report'" @{} 'scalar')
+            }
+            function script:Get-RunParts($Db, [long]$Cid) {
+                ([string](& $Db.Seam "SELECT TOP (1) BuildParts FROM sidata.ChangedSetRun WHERE Phase = N'view-context' AND CollectionId = $Cid ORDER BY ChangedSetRunId DESC" @{} 'scalar')).Trim()
+            }
+        }
+        It 'TEST 1 -- a release that changes only the data-model files and a setting that changes the output: both phases build from what changed (red on the base: full), every row the full build''s' {
+            $script:Om1 = New-Scenario -Mode 'on' -BeforeStep1 $script:CfgStep1 -BeforeStep2 {
+                param($db, $c1, $c2)
+                Mock Get-SIDataChangedSetFilesPrint { 'a data-model file changed in this release' }
+                $null = & $db.Seam "INSERT cfg.Setting (Name, Scope, ValueJson) VALUES (N'SI_Data_ParseAtInsert', N'solution', N'""off""');" @{} 'nonquery'
+            }
+            $vc2 = @($script:Om1.R2.ViewContext.ChangedSet)[0]
+            $moved = Compare-SIDataChangedSetBuildParts -Base (Get-RunParts $script:Om1.Db $script:Om1.C1) -Now (Get-RunParts $script:Om1.Db $script:Om1.C2)
+            ($moved -join '; ') | Should -Match 'the data-model files' -Because 'the release did move the data-model files'
+            ($moved -join '; ') | Should -Match 'the settings that change what the build writes'
+            $vc2.Build | Should -Be 'changed-set' -Because $vc2.Why
+            $script:Om1.R2.Work.Build | Should -Be 'changed-set' -Because $script:Om1.R2.Work.Why
+            $vc2.Differences | Should -Be 0; $script:Om1.R2.Work.Differences | Should -Be 0
+            $vc2.Carried | Should -BeGreaterThan 100
+            @(Get-NotCarried $script:Om1.Db $script:Om1.C2 $script:Om1.C1 1).Count | Should -Be 0 -Because 'every unchanged finding is carried (the sampled ones built in full and compared)'
+            @(Get-NotCarried $script:Om1.Db $script:Om1.C2 $script:Om1.C1 2).Count | Should -Be 0
+            $script:Om1.R2.Staged | Should -Be $script:Full.R2.Staged
+            Compare-Snap $script:FullSnap (Get-Snap $script:Om1.Db $script:Om1.C2) 'byte-identical to the full build'
+        }
+        It 'TEST 1 (b) -- a data-model change that changes a GENERATED fill statement (a field''s JSON path in the list) moves that phase''s fingerprint: built in full; the other phase does not read it and builds from what changed' {
+            $keepList = $script:List
+            try {
+                $script:OmGen = New-Scenario -Mode 'on' -BeforeStep1 $script:CfgStep1 -BeforeStep2 {
+                    param($db, $c1, $c2)
+                    # the list as the next release ships it: the first field's JSON path names another property first (one the documents do
+                    # not carry, so every value stays the same -- only the statement moved)
+                    $l = $keepList | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+                    $e = @($l.finding | Where-Object { @($_.fields).Count -gt 0 })[0]
+                    $e.fields = @('si_moved_path') + @($e.fields)
+                    $script:List = $l
+                }
+            } finally { $script:List = $keepList }
+            $vc2 = @($script:OmGen.R2.ViewContext.ChangedSet)[0]
+            $vc2.Build | Should -Be 'full'
+            $vc2.Why | Should -Match 'own statements or its field list changed'
+            $script:OmGen.R2.Work.Build | Should -Be 'changed-set' -Because 'the findings per CI do not read the list''s field paths'
+            $script:OmGen.R2.Work.Differences | Should -Be 0
+            Compare-Snap $script:FullSnap (Get-Snap $script:OmGen.Db $script:OmGen.C2) 'byte-identical to the full build'
+        }
+        It 'TEST 2 -- only report Report_1''s template changes (and Report_2 gets a customer override): those reports'' findings are built in full, Report_0 carries (red on the base: full) -- every row the full build''s' {
+            $script:Om2 = New-Scenario -Mode 'on' -BeforeStep1 $script:CfgStep1 -BeforeStep2 {
+                param($db, $c1, $c2)
+                $null = & $db.Seam "UPDATE cfg.Template SET BodyJson = N'{""q"":""r1 changed""}' WHERE Kind = N'rareport' AND ItemKey = N'report/Report_1'; INSERT cfg.ItemOverride (Kind, ItemKey, State, BodyJson) VALUES (N'rareport', N'report/Report_2', N'override', N'{""q"":""mine""}');" @{} 'nonquery'
+            }
+            $db = $script:Om2.Db; $c1 = $script:Om2.C1; $c2 = $script:Om2.C2
+            $vc2 = @($script:Om2.R2.ViewContext.ChangedSet)[0]
+            $vc2.Build | Should -Be 'changed-set' -Because $vc2.Why
+            $script:Om2.R2.Work.Build | Should -Be 'changed-set' -Because $script:Om2.R2.Work.Why
+            foreach ($p in 1, 2) {
+                Get-Carried $db $c2 $p 'Report_1' | Should -Be 0 -Because "phase $p never carries a report whose template moved"
+                Get-Carried $db $c2 $p 'Report_2' | Should -Be 0 -Because "phase $p never carries a report whose override moved"
+                Get-Carried $db $c2 $p 'Report_0' | Should -BeGreaterThan 30 -Because "phase $p carries the report that did not move"
+                $nc = @(Get-NotCarried $db $c2 $c1 $p)
+                @($nc | ForEach-Object { [string]$_['R'] } | Sort-Object) | Should -Be @('Report_1', 'Report_2') -Because "phase $p rebuilds ONLY the moved reports' unchanged findings"
+            }
+            $script:Om2.R2.Log | Should -Match 'the template of 2 report\(s\) changed since the published collection \(Report_1, Report_2\)'
+            $vc2.Differences | Should -Be 0; $script:Om2.R2.Work.Differences | Should -Be 0
+            Compare-Snap $script:FullSnap (Get-Snap $db $c2) 'byte-identical to the full build'
+            # #1479 the findings per CI took the prepared view columns' pairs -- exactly the pairs matching again gives: the same
+            # scenario once more with the matching statement in place of the reuse (through the seam), the pairs compared row for row
+            $script:Om2.R2.Work.PairsReused | Should -BeTrue
+            $reuse = Get-SIDataChangedSetPairsFromViewSql; $match = Get-SIDataChangedSetPairsSql -Work -ReportPrints
+            $alt = New-Scenario -Mode 'on' -BeforeStep1 $script:CfgStep1 -BeforeStep2 {
+                param($db2, $a1, $a2)
+                $null = & $db2.Seam "UPDATE cfg.Template SET BodyJson = N'{""q"":""r1 changed""}' WHERE Kind = N'rareport' AND ItemKey = N'report/Report_1'; INSERT cfg.ItemOverride (Kind, ItemKey, State, BodyJson) VALUES (N'rareport', N'report/Report_2', N'override', N'{""q"":""mine""}');" @{} 'nonquery'
+            } -Wrap ({ param($inner, $Sql, $Params, $Mode) if ([string]$Sql -ceq $reuse) { $Sql = $match }; & $inner $Sql $Params $Mode }.GetNewClosure())
+            try {
+                $rows = { param($d, [long]$c) $r = @(& $d.Seam "SELECT CONCAT(FindingId, N'|', BaseFindingId, N'|', CONVERT(int, Sample)) AS K FROM sidata.ChangedSetCarry WHERE Phase = 2 AND CollectionId = $c" @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_['K'] }); [Array]::Sort($r, [StringComparer]::Ordinal); , $r }
+                $mine = & $rows $db $c2; $theirs = & $rows $alt.Db $alt.C2
+                $mine.Count | Should -BeGreaterThan 30
+                ($mine -join ';') | Should -BeExactly ($theirs -join ';') -Because 'the pairs taken over are the pairs matching again finds'
+            } finally { try { $alt.Db.Cn.Dispose() } catch { } }
+            # the prints: one per report and one for everything else, per collection
+            [long](& $db.Seam "SELECT COUNT_BIG(*) FROM sidata.ChangedSetReportPrint WHERE CollectionId = $c2" @{} 'scalar') | Should -Be 4
+        }
+        It 'the pairs taken over do NOT map one to one (a published work row moved onto another carried finding''s: a duplicate AND a missing one, both among the pairs taken over): the findings per CI are read in full, with one warning, every row the full build''s' {
+            $script:OmDup = New-Scenario -Mode 'on' -BeforeStep2 {
+                param($db, $c1, $c2)
+                # the work row of one unchanged (carried) finding now carries the id of ANOTHER unchanged one: that id twice, the first
+                # none -- both among the pairs taken over; the published work rows still count whole and lie in the published range,
+                # and a count alone would see one pair for two: only the one-to-one statement (rows, DISTINCT findings, missing) sees it
+                $null = & $db.Seam @"
+DECLARE @x bigint = (SELECT MIN(FindingId) FROM sidata.Finding WHERE CollectionId = $c1 AND RaSeq % 10 <> 0 AND RaSeq % 13 <> 0 AND RaSeq % 17 <> 0);
+DECLARE @y bigint = (SELECT MIN(FindingId) FROM sidata.Finding WHERE CollectionId = $c1 AND RaSeq % 10 <> 0 AND RaSeq % 13 <> 0 AND RaSeq % 17 <> 0 AND FindingId > @x);
+UPDATE sidata.CiFindingDbWork SET FindingId = @y WHERE FindingId = @x;
+"@ @{} 'nonquery'
+                [long](& $db.Seam "SELECT COUNT_BIG(*) - COUNT(DISTINCT FindingId) FROM sidata.CiFindingDbWork" @{} 'scalar') | Should -Be 1 -Because 'the duplicate is there'
+            }
+            @($script:OmDup.R2.ViewContext.ChangedSet)[0].Build | Should -Be 'changed-set'
+            $w = $script:OmDup.R2.Work
+            $w.PairsReused | Should -BeTrue
+            $w.Build | Should -Be 'failed' -Because 'the findings per CI are read in full'
+            $w.Problem | Should -Match 'did not map one to one'
+            # both were pairs of the view columns (unchanged, keyed): the duplicate and the missing one are among the pairs taken over
+            [long](& $script:OmDup.Db.Seam "SELECT COUNT_BIG(*) FROM sidata.ChangedSetCarry AS k JOIN sidata.Finding AS b ON b.FindingId = k.BaseFindingId WHERE k.Phase = 1 AND k.CollectionId = $($script:OmDup.C2) AND b.FindingId IN (SELECT TOP (2) FindingId FROM sidata.Finding WHERE CollectionId = $($script:OmDup.C1) AND RaSeq % 10 <> 0 AND RaSeq % 13 <> 0 AND RaSeq % 17 <> 0 ORDER BY FindingId)" @{} 'scalar') | Should -Be 2
+            @(($script:OmDup.R2.Log -split "`n") | Where-Object { $_ -match '^WARN ' -and $_ -match 'did not map one to one' }).Count | Should -Be 1 -Because 'one warning line'
+            Compare-Snap $script:FullSnap (Get-Snap $script:OmDup.Db $script:OmDup.C2) 'read in full: byte-identical to the full build'
+        }
+        It 'TEST 3 -- a release that changes nothing the phases read (another template kind, the typing statement): nothing built in full beyond the checks (red on the base: full), every row the full build''s' {
+            $script:Om3 = New-Scenario -Mode 'on' -BeforeStep1 $script:CfgStep1 -BeforeStep2 {
+                param($db, $c1, $c2)
+                Mock Get-SIDataChangedSetTypingPrint { 'the typing statement of the next release' }
+                $null = & $db.Seam "UPDATE cfg.Template SET BodyJson = N'{""c"":2}' WHERE Kind = N'datamodel'; UPDATE cfg.Template SET BodyJson = N'{""r"":[""Report_0"",""Report_1"",""Report_2""],""x"":1}' WHERE ItemKey = N'template/Detailed';" @{} 'nonquery'
+            }
+            $db = $script:Om3.Db; $c1 = $script:Om3.C1; $c2 = $script:Om3.C2
+            $moved = Compare-SIDataChangedSetBuildParts -Base (Get-RunParts $db $c1) -Now (Get-RunParts $db $c2)
+            ($moved -join '; ') | Should -Match 'the typing statement'
+            ($moved -join '; ') | Should -Match 'the template set'
+            $vc2 = @($script:Om3.R2.ViewContext.ChangedSet)[0]
+            $vc2.Build | Should -Be 'changed-set' -Because $vc2.Why
+            $script:Om3.R2.Work.Build | Should -Be 'changed-set' -Because $script:Om3.R2.Work.Why
+            @(Get-NotCarried $db $c2 $c1 1).Count | Should -Be 0
+            @(Get-NotCarried $db $c2 $c1 2).Count | Should -Be 0
+            $script:Om3.R2.Log | Should -Match 'no report''s template changed since the published collection; the other templates changed too'
+            Compare-Snap $script:FullSnap (Get-Snap $db $c2) 'byte-identical to the full build'
+        }
+        It 'Scale: the one-report change at 100,000 findings -- the same rows as the full build, only the moved report rebuilt' -Tag 'Scale' {
+            $big1 = $script:SeedC1.Replace('TOP (300)', 'TOP (100000)')
+            $script:OmScaleFull = New-Scenario -Mode 'off' -SeedC1 $big1
+            $script:OmScale = New-Scenario -Mode 'on' -SeedC1 $big1 -BeforeStep1 $script:CfgStep1 -BeforeStep2 {
+                param($db, $c1, $c2)
+                $null = & $db.Seam "UPDATE cfg.Template SET BodyJson = N'{""q"":""r1 changed""}' WHERE Kind = N'rareport' AND ItemKey = N'report/Report_1';" @{} 'nonquery'
+            }
+            $vc2 = @($script:OmScale.R2.ViewContext.ChangedSet)[0]
+            $vc2.Build | Should -Be 'changed-set' -Because $vc2.Why
+            Get-Carried $script:OmScale.Db $script:OmScale.C2 1 'Report_1' | Should -Be 0
+            @(Get-NotCarried $script:OmScale.Db $script:OmScale.C2 $script:OmScale.C1 1 | ForEach-Object { [string]$_['R'] }) | Should -Be @('Report_1')
+            Write-Host ("scale: full {0} ms, one model on (one report moved) {1} ms" -f $script:OmScaleFull.R2.Ms, $script:OmScale.R2.Ms)
+            Compare-Snap (Get-Snap $script:OmScaleFull.Db $script:OmScaleFull.C2) (Get-Snap $script:OmScale.Db $script:OmScale.C2) 'byte-identical to the full build at scale'
+        }
+        It 'Scale1479: apples to apples at <N> findings (<Pad> pad keys) -- the BASE path after a release (one fingerprint moved: a full build + the hashes) against the NEW path (one report rebuilt), per part' -Tag 'Scale', 'Scale1479' -ForEach @(@{ N = 100000; Pad = 0 }, @{ N = 100000; Pad = 90 }) {
+            # one case per run when the runner runs them side by side: SI_SCALE1479_PAD names the case (not set = both)
+            if ($env:SI_SCALE1479_PAD -and $env:SI_SCALE1479_PAD -ne [string]$Pad) { Set-ItResult -Skipped -Because 'another case of this run'; return }
+            # every statement of the second run timed by the part it belongs to (the seam's wrap; ranges run one after another)
+            $classify = {
+                param([string]$s)
+                if ($s -match 'AS BaseId') { return 'decision' }
+                if ($s -match 'ChangedSetReportPrint' -and $s -notmatch 'INSERT sidata\.ChangedSetCarry') { return 'report prints' }
+                if ($s -match 'INSERT sidata\.ChangedSetCarry') { return 'pairs' }
+                if ($s -match 'sidata\.FindingHash') { return 'hashes' }
+                # the fills first: on the new path they leave out the carried findings by their pairs (they name ChangedSetCarry)
+                if ($s -match 'OPENJSON\(CASE WHEN ISJSON') { return 'fill (view context)' }
+                if ($s -match 'INTO #w\b') { return 'fill (work rows)' }
+                if ($s -match 'OutHash|LEFT JOIN sidata\.CiFindingDbWork AS wc|b\.FindingId IS NULL OR EXISTS|Sample = 1 AND OutHash IS NULL') { return 'sample / rolling check' }
+                if ($s -match 'JOIN sidata\.ChangedSetCarry AS k ON k\.Phase = 1 AND k\.CollectionId = f\.CollectionId' -or ($s -match 'INSERT sidata\.CiFindingDbWork' -and $s -match 'FROM sidata\.ChangedSetCarry')) { return 'carry' }
+                if ($s -match 'ChangedSetCarry') { return 'pairs' }
+                if ($s -match 'IssueContext') { return 'issue context' }
+                if ($s -match 'CiFindingStage|CiFindingLifecycleStage|sidata\.CiFinding\b|CiFindingDbWork') { return 'swap' }
+                'other'
+            }
+            $mkWrap = {
+                param([hashtable]$Acc)
+                $c = $classify
+                { param($inner, $Sql, $Params, $Mode)
+                  $k = & $c ([string]$Sql); $sw = [Diagnostics.Stopwatch]::StartNew()
+                  try { & $inner $Sql $Params $Mode } finally { $Acc[$k] = [long]$Acc[$k] + $sw.ElapsedMilliseconds } }.GetNewClosure()
+            }
+            # byte for byte, as a multiset: the SHA-256 of every row (its JSON with every column) per table, sorted, hashed once more
+            $snapHash = {
+                param($Db, [long]$Cid)
+                $cols = (@($script:List.finding) | ForEach-Object { '[{0}]' -f [string]$_.column }) -join ', '
+                $q = [ordered]@{
+                    Context   = "SELECT FindingId, $cols FROM sidata.Finding WHERE CollectionId = $Cid"
+                    Issue     = "SELECT * FROM sidata.IssueContext WHERE CollectionId = $Cid"
+                    Work      = 'SELECT KeyHash, FindingId, RaSeq, RaFindingKey, AssetKey, RaAssetId, ConfigurationId, Title, AssetName, SecurityDomain, ReportName, Tier, RiskScore, ExemptionId, Weighted, Component, Factors, SevRank, SubCi, PatchCycle, CvePublished, Cat, SubCat FROM sidata.CiFindingDbWork'
+                    CiFinding = 'SELECT CiId, AssetId, FindingKey, FindingType, Title, Severity, Tier, RiskScore, WeightedRiskScore, RiskRating, SecurityDomain, DetectedBy, RiskFactors, ExemptionId, CollectionTime, DocJson, Component, SubCi, PatchCycle, CvePublished, Category, Subcategory, ContentHash FROM sidata.CiFinding'
+                    Lifecycle = 'SELECT Kind, OwnerKey, FindingKey, CiId, Severity, DetectedBy, ExemptionId FROM sidata.CiFindingLifecycleStage'
+                }
+                $out = [ordered]@{}
+                foreach ($k in $q.Keys) {
+                    $h = @(& $Db.Seam ("SELECT CONVERT(varchar(64), HASHBYTES('SHA2_256', (SELECT x.* FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES)), 2) AS H FROM ({0}) AS x" -f $q[$k]) @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_['H'] })
+                    [Array]::Sort($h, [StringComparer]::Ordinal)
+                    $out[$k] = '{0}:{1}' -f $h.Count, (Get-SIDataChangedSetSha -Text ($h -join "`n"))
+                }
+                $out
+            }
+            # a test database dropped as soon as its rows are hashed (the runner's database space is limited)
+            $drop = {
+                param($s)
+                if (-not $s) { return }
+                try { $s.Db.Cn.Dispose() } catch { }
+                [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+                try {
+                    $m = New-Object System.Data.SqlClient.SqlConnection "Server=$($env:SI_TEST_LOCALSQL);Database=master;$($env:SI_TEST_SQL_AUTH);Connection Timeout=30"
+                    $m.Open(); try { $c = $m.CreateCommand(); $c.CommandTimeout = 300; $c.CommandText = "ALTER DATABASE [$($s.Db.Name)] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$($s.Db.Name)]"; [void]$c.ExecuteNonQuery() } finally { $m.Dispose() }
+                } catch { }
+            }
+            $big = $script:SeedC1.Replace('TOP (300)', ('TOP ({0})' -f $N))
+            # REALISTIC DOCUMENTS (-Pad): every document of the first collection (the second is made from it) gets Pad more keys of 40
+            # characters the lists never read, put first -- a live document carries every column of its report (~4-6 KB, 100+
+            # keys), the fixture's ~15; the same generator as the Top 50 bench (#1470, SI_SCALE_RA_PAD_KEYS)
+            if ($Pad -gt 0) {
+                $padText = (@(for ($pk = 1; $pk -le $Pad; $pk++) { '"ReportColumn{0:d3}":"{1}"' -f $pk, ('v' * 40) }) -join ',') + ','
+                $big += "`nDECLARE @plo bigint = (SELECT MIN(FindingId) - 1 FROM sidata.Finding WHERE CollectionId = @cid), @phi bigint = (SELECT MAX(FindingId) FROM sidata.Finding WHERE CollectionId = @cid);" +
+                        "`nWHILE @plo < @phi BEGIN UPDATE sidata.Finding SET DetailJson = STUFF(DetailJson, 2, 0, N'$padText') WHERE CollectionId = @cid AND FindingId > @plo AND FindingId <= @plo + 20000 AND LEFT(DetailJson, 1) = N'{'; SET @plo = @plo + 20000; CHECKPOINT; END;"
+            }
+            # the release: a data-model file and one report's template moved
+            $release = { param($db, $c1, $c2)
+                Mock Get-SIDataChangedSetFilesPrint { 'a data-model file changed in this release' }
+                $null = & $db.Seam "UPDATE cfg.Template SET BodyJson = N'{""q"":""r1 changed""}' WHERE Kind = N'rareport' AND ItemKey = N'report/Report_1';" @{} 'nonquery' }
+            # SI_SCALE1479_SIDE = base | new: only that side in this run (the two sides of a large case in two runs, side by side; the
+            # rows' hashes are printed by each and compared from the two logs) -- not set = both, compared here
+            $side = [string]$env:SI_SCALE1479_SIDE
+            $accBase = @{}; $accNew = @{}; $base = $null; $new = $null; $hb = $null; $hn = $null; $baseMs = $null; $bytes = $null
+            $parts = @('decision', 'report prints', 'hashes', 'pairs', 'carry', 'sample / rolling check', 'fill (view context)', 'fill (work rows)', 'issue context', 'swap', 'other')
+            try {
+                if ($side -ne 'new') {
+                    $global:SI_Data_OneModel = 'off'
+                    try { $base = New-Scenario -Mode 'on' -SeedC1 $big -BeforeStep1 $script:CfgStep1 -BeforeStep2 $release -Wrap (& $mkWrap $accBase) }
+                    finally { $global:SI_Data_OneModel = $null; Reset-SIDataChangedSetRunState }
+                    @($base.R2.ViewContext.ChangedSet)[0].Build | Should -Be 'full' -Because 'the base after a release builds in full'
+                    $base.R2.Work.Build | Should -Be 'full'
+                    $bytes = [long](& $base.Db.Seam "SELECT AVG(CONVERT(bigint, DATALENGTH(DetailJson))) FROM sidata.Finding WHERE CollectionId = $($base.C2)" @{} 'scalar')
+                    $baseMs = $base.R2.Ms
+                    $hb = & $snapHash $base.Db $base.C2
+                    & $drop $base; $base = $null
+                    Write-Host ("SCALE1479 N={0} pad={1} ({2:N0} bytes a document): BASE second run {3:N1} s" -f $N, $Pad, $bytes, ($baseMs / 1000))
+                    foreach ($p in $parts) { Write-Host ("SCALE1479 N={0} pad={1}: BASE {2,-24} {3,8:N1} s" -f $N, $Pad, $p, ([long]$accBase[$p] / 1000)) }
+                    foreach ($k in $hb.Keys) { Write-Host ("SCALE1479 N={0} pad={1}: BASE rows {2,-10} {3}" -f $N, $Pad, $k, $hb[$k]) }
+                }
+                if ($side -ne 'base') {
+                    $new = New-Scenario -Mode 'on' -SeedC1 $big -BeforeStep1 $script:CfgStep1 -BeforeStep2 $release -Wrap (& $mkWrap $accNew)
+                    $vc = @($new.R2.ViewContext.ChangedSet)[0]
+                    $vc.Build | Should -Be 'changed-set'
+                    $new.R2.Work.Build | Should -Be 'changed-set'
+                    $new.R2.Work.PairsReused | Should -BeTrue -Because 'the findings per CI take the pairs the prepared view columns found'
+                    $nb = [long](& $new.Db.Seam "SELECT AVG(CONVERT(bigint, DATALENGTH(DetailJson))) FROM sidata.Finding WHERE CollectionId = $($new.C2)" @{} 'scalar')
+                    Write-Host ("SCALE1479 N={0} pad={1} ({2:N0} bytes a document): NEW second run {3:N1} s" -f $N, $Pad, $nb, ($new.R2.Ms / 1000))
+                    foreach ($p in $parts) { Write-Host ("SCALE1479 N={0} pad={1}: NEW  {2,-24} {3,8:N1} s" -f $N, $Pad, $p, ([long]$accNew[$p] / 1000)) }
+                    Write-Host ("SCALE1479 N={0} pad={1}: NEW carried {2:N0} (view) / {3:N0} (work); sampled {4:N0} / {5:N0}" -f $N, $Pad, $vc.Carried, $new.R2.Work.Carried, $vc.Sampled, $new.R2.Work.Sampled)
+                    $hn = & $snapHash $new.Db $new.C2
+                    foreach ($k in $hn.Keys) { Write-Host ("SCALE1479 N={0} pad={1}: NEW  rows {2,-10} {3}" -f $N, $Pad, $k, $hn[$k]) }
+                }
+                if ($hb -and $hn) { foreach ($k in $hb.Keys) { $hn[$k] | Should -BeExactly $hb[$k] -Because "$k byte for byte" } }
+            } finally { & $drop $base; & $drop $new }
+        }
     }
 
     # #1354 (owner 2026-11-24, "Fix + history ON"): THE ROW'S WRITER is never in the finding hash -- the release that wrote a row
@@ -817,6 +1208,58 @@ SELECT @dst;
             $vc4.Differences | Should -Be 0; $r4.Work.Differences | Should -Be 0
             Get-Changed $db $c4 $c3 | Should -Be 0
         }
-        AfterAll { foreach ($s in @($script:RelFull, $script:RelOn, $script:RelOne, $script:RelExisting)) { if ($s) { try { $s.Db.Cn.Dispose() } catch { } } } }
+        It '#1479 the one-model switch is part of the fingerprint: on -> off -> on builds each phase in full ONCE per flip (said), then from what changed' {
+            $db = New-TestDb; $script:Flip = [pscustomobject]@{ Db = $db }
+            & $db.Seam $script:Schema @{} 'nonquery'
+            & $db.Seam $script:SeedC1 @{} 'nonquery'
+            $c1 = [long](& $db.Seam "SELECT CollectionId FROM sidata.Collection WHERE CollectionTime = '2026-10-19T03:00:00'" @{} 'scalar')
+            Reset-SIDataChangedSetRunState; $null = Invoke-Steps $db 'on' $c1 -1
+            $null = & $db.Seam $script:Publish @{ c = [string]$c1 } 'nonquery'
+            $c2 = Add-Release $db $c1 '3.1.60+v3'
+            try {
+                $global:SI_Data_OneModel = 'off'
+                Reset-SIDataChangedSetRunState; $r2 = Invoke-Steps $db 'on' $c2 -1
+            } finally { $global:SI_Data_OneModel = $null; Reset-SIDataChangedSetRunState }
+            @($r2.ViewContext.ChangedSet)[0].Build | Should -Be 'full'; $r2.Work.Build | Should -Be 'full'
+            [long](& $db.Seam "SELECT COUNT_BIG(*) FROM sidata.ChangedSetReportPrint WHERE CollectionId = $c2" @{} 'scalar') | Should -Be 0 -Because 'off writes no report print'
+            $null = & $db.Seam $script:Publish @{ c = [string]$c2 } 'nonquery'
+            $c3 = Add-Release $db $c2 '3.1.61+v3'
+            Reset-SIDataChangedSetRunState; $r3 = Invoke-Steps $db 'on' $c3 -1
+            $vc3 = @($r3.ViewContext.ChangedSet)[0]
+            $vc3.Build | Should -Be 'full'; $vc3.Why | Should -Match 'one-model switch moved'
+            $r3.Work.Build | Should -Be 'full'; $r3.Work.Why | Should -Match 'one-model switch moved'
+            $null = & $db.Seam $script:Publish @{ c = [string]$c3 } 'nonquery'
+            $c4 = Add-Release $db $c3 '3.1.62+v3'
+            Reset-SIDataChangedSetRunState; $r4 = Invoke-Steps $db 'on' $c4 -1
+            @($r4.ViewContext.ChangedSet)[0].Build | Should -Be 'changed-set' -Because @($r4.ViewContext.ChangedSet)[0].Why
+            $r4.Work.Build | Should -Be 'changed-set' -Because $r4.Work.Why
+            @($r4.ViewContext.ChangedSet)[0].Differences | Should -Be 0; $r4.Work.Differences | Should -Be 0
+        }
+        It '#1479 every CI is still verified in full within 7 runs: seven quick builds in a row, with a report''s template changed in the middle, take the parts 0..6' {
+            $db = New-TestDb; $script:Roll7 = [pscustomobject]@{ Db = $db }
+            & $db.Seam $script:Schema @{} 'nonquery'
+            $null = & $db.Seam "IF SCHEMA_ID(N'cfg') IS NULL EXEC (N'CREATE SCHEMA cfg'); CREATE TABLE cfg.Template (Kind NVARCHAR(32) NOT NULL, ItemKey NVARCHAR(128) NOT NULL, BodyJson NVARCHAR(MAX) NOT NULL, RetiredAt DATETIME2(0) NULL); INSERT cfg.Template (Kind, ItemKey, BodyJson) VALUES (N'rareport', N'report/Report_0', N'{}'), (N'rareport', N'report/Report_1', N'{}');" @{} 'nonquery'
+            & $db.Seam $script:SeedC1 @{} 'nonquery'
+            $prev = [long](& $db.Seam "SELECT CollectionId FROM sidata.Collection WHERE CollectionTime = '2026-10-19T03:00:00'" @{} 'scalar')
+            Reset-SIDataChangedSetRunState; $null = Invoke-Steps $db 'on' $prev -1
+            $null = & $db.Seam $script:Publish @{ c = [string]$prev } 'nonquery'
+            $slots = New-Object System.Collections.Generic.List[string]
+            foreach ($i in 1..7) {
+                if ($i -eq 4) { $null = & $db.Seam "UPDATE cfg.Template SET BodyJson = N'{""q"":2}' WHERE ItemKey = N'report/Report_1'" @{} 'nonquery' }
+                $c = Add-Release $db $prev ('3.1.7{0}+v3' -f $i)
+                Reset-SIDataChangedSetRunState; $r = Invoke-Steps $db 'on' $c -1
+                $vc = @($r.ViewContext.ChangedSet)[0]
+                $vc.Build | Should -Be 'changed-set' -Because ("run {0}: {1}" -f $i, $vc.Why)
+                $r.Work.Build | Should -Be 'changed-set' -Because ("run {0}: {1}" -f $i, $r.Work.Why)
+                $vc.Differences | Should -Be 0; $r.Work.Differences | Should -Be 0
+                $slots.Add(('{0}/{1}' -f $vc.RollSlot, $r.Work.RollSlot))
+                $r1c = [long](& $db.Seam "SELECT COUNT_BIG(*) FROM sidata.ChangedSetCarry AS k JOIN sidata.Finding AS f ON f.CollectionId = k.CollectionId AND f.FindingId = k.FindingId WHERE k.Phase = 1 AND k.CollectionId = $c AND f.ReportName = N'Report_1'" @{} 'scalar')
+                if ($i -eq 4) { $r1c | Should -Be 0 -Because 'the run after the change rebuilds Report_1 in full' } else { $r1c | Should -BeGreaterThan 0 -Because ("run {0} carries Report_1" -f $i) }
+                $null = & $db.Seam $script:Publish @{ c = [string]$c } 'nonquery'
+                $prev = $c
+            }
+            @($slots) | Should -Be @('0/0', '1/1', '2/2', '3/3', '4/4', '5/5', '6/6') -Because 'every CI is in one of the 7 parts: all of them built in full and compared within 7 runs'
+        }
+        AfterAll { foreach ($s in @($script:RelFull, $script:RelOn, $script:RelOne, $script:RelExisting, $script:Flip, $script:Roll7)) { if ($s) { try { $s.Db.Cn.Dispose() } catch { } } } }
     }
 }

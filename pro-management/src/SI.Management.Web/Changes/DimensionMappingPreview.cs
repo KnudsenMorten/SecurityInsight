@@ -13,18 +13,30 @@ namespace SI.Management.Web.Changes;
 /// </summary>
 public sealed class DimensionMappingPreview(ISqlExecutor sql)
 {
+    /// <summary>
+    /// #1496 (stability): the finding's document is NAMED ONCE in the values (one OPENJSON with the very paths the preview
+    /// read, in the same lax mode). Read through sidata.vFinding's history branch the document is rebuilt by an expression
+    /// (the run's own fields put back, sql/si-data-schema.sql), and every mention of the column is that whole expression:
+    /// nine JSON_VALUE mentions ran the database out of memory compiling the statement. The values are the same:
+    /// the document wrapped in a one-element array (so an array document gives one row with no values, as the paths did);
+    /// a value longer than 4,000 characters is no value (as JSON_VALUE's lax mode); then the same conversions.
+    /// </summary>
     public const string FindingsSql = """
 SET NOCOUNT ON;
 IF OBJECT_ID(N'sidata.Finding') IS NULL RETURN;
 SELECT TOP (@Top) j.Component, j.Vendor, j.Product, j.Category, f.ConfigurationId, f.ReportName, j.Stored, COUNT_BIG(*) AS N,
        COUNT_BIG(*) OVER () AS AllGroups, SUM(COUNT_BIG(*)) OVER () AS AllN
 FROM sidata.Finding AS f
+CROSS APPLY OPENJSON(CASE WHEN ISJSON(f.DetailJson) = 1 THEN N'[' + f.DetailJson + N']' END) WITH (
+    Component nvarchar(max) '$.si_component', VendorA nvarchar(max) '$.si_affected_vendor', VendorB nvarchar(max) '$.SI_AffectedVendor',
+    ProductA nvarchar(max) '$.si_affected_product', ProductB nvarchar(max) '$.SI_AffectedProduct',
+    CategoryA nvarchar(max) '$.si_category', CategoryB nvarchar(max) '$.Category', Stored nvarchar(max) '$.si_servicenow_subci') AS o
 CROSS APPLY (SELECT
-    CONVERT(nvarchar(64), JSON_VALUE(f.DetailJson, N'$.si_component')) AS Component,
-    CONVERT(nvarchar(400), COALESCE(JSON_VALUE(f.DetailJson, N'$.si_affected_vendor'), JSON_VALUE(f.DetailJson, N'$.SI_AffectedVendor'))) AS Vendor,
-    CONVERT(nvarchar(1000), COALESCE(JSON_VALUE(f.DetailJson, N'$.si_affected_product'), JSON_VALUE(f.DetailJson, N'$.SI_AffectedProduct'))) AS Product,
-    CONVERT(nvarchar(256), COALESCE(JSON_VALUE(f.DetailJson, N'$.si_category'), JSON_VALUE(f.DetailJson, N'$.Category'))) AS Category,
-    CONVERT(nvarchar(64), JSON_VALUE(f.DetailJson, N'$.si_servicenow_subci')) AS Stored) AS j
+    CONVERT(nvarchar(64), CASE WHEN DATALENGTH(o.Component) > 8000 THEN NULL ELSE o.Component END) AS Component,
+    CONVERT(nvarchar(400), COALESCE(CASE WHEN DATALENGTH(o.VendorA) > 8000 THEN NULL ELSE o.VendorA END, CASE WHEN DATALENGTH(o.VendorB) > 8000 THEN NULL ELSE o.VendorB END)) AS Vendor,
+    CONVERT(nvarchar(1000), COALESCE(CASE WHEN DATALENGTH(o.ProductA) > 8000 THEN NULL ELSE o.ProductA END, CASE WHEN DATALENGTH(o.ProductB) > 8000 THEN NULL ELSE o.ProductB END)) AS Product,
+    CONVERT(nvarchar(256), COALESCE(CASE WHEN DATALENGTH(o.CategoryA) > 8000 THEN NULL ELSE o.CategoryA END, CASE WHEN DATALENGTH(o.CategoryB) > 8000 THEN NULL ELSE o.CategoryB END)) AS Category,
+    CONVERT(nvarchar(64), CASE WHEN DATALENGTH(o.Stored) > 8000 THEN NULL ELSE o.Stored END) AS Stored) AS j
 WHERE f.CollectionId = @CollectionId AND ISJSON(f.DetailJson) = 1
 GROUP BY j.Component, j.Vendor, j.Product, j.Category, f.ConfigurationId, f.ReportName, j.Stored
 ORDER BY N DESC;

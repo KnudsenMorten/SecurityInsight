@@ -47,10 +47,10 @@ $script:RAStreamNarrowCols = @('SI_AssetId', 'AssetId', 'ConfigurationId', 'Asse
 $script:RAStreamDedupCols = @('SecurityDomain','Category','Subcategory','ConfigurationName','<cfg>','CriticalityTier','SecuritySeverity','cmdbCriticality','cmdbDataSensitivity','AssetName','SI_AssetId','AssetId','AadDeviceId')
 # the finding's TARGET (#690 (3)): appended to the key only when the row carries one (RA-RiskScore.ps1 $targetKeyCols)
 $script:RAStreamDedupTargetCols = @('TargetAssetId','LinkedAzureResourceId')
-# STORED-ONLY columns: on the stored finding (sidata.Finding DetailJson -- where the web pages and a switched-on output column
-# read them), NEVER in Risk Analysis' own outputs (the workbook, the JSON file, Log Analytics, the AI summary, the KPIs,
-# SI_Finding_CL): those stay exactly as they were. Kept out of a report's columns (Get-RAOutputColumns) and dropped when a
-# stored row is read back as the report's row (ConvertFrom-RAStreamJson -Columns). Where the affected software is
+# STORED-ONLY columns: on the stored finding (sidata.Finding DetailJson -- the web pages and a switched-on output column
+# read them) and NOT report columns: kept out of a report's column list and the run's (Get-RAOutputColumns). The rows read
+# back for the outputs keep them (#1501, owner 2026-11-29 "Fix order, keep the 6 fields": ConvertFrom-RAStreamJson -OrderOnly --
+# the row's own fields in the report's order, as they reached the outputs since 3.1.30). Where the affected software is
 # (RA-SoftwareEvidence.ps1): si_evidence_paths / si_install_kind / si_bundled_by.
 $script:RAStreamStoredOnlyCols = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 # #1373 Defender's remediation type of a recommendation and its software (RA-DefenderRecommendationContext.ps1): the task's kind
@@ -183,7 +183,10 @@ function ConvertFrom-RAStreamJson {
         is not one of them is left off: it is on the stored finding for the web pages and the outputs that switch it on, never
         on the report's row (the workbook, the JSON file, Log Analytics ... stay as they were).
     #>
-    param([Parameter(Mandatory)][string]$Json, [string[]]$Columns, [System.Collections.Generic.HashSet[string]]$DateCols)
+    # -OrderOnly (#1501, owner 2026-11-29 "Fix order, keep the 6 fields"): the row's OWN fields -- every stored field, the
+    # stored-only ones included (evidence paths in full) -- in the report's column order (-Columns), the others after them as
+    # stored; a report column the row lacks is NOT added (as the rows were read back before: nothing added, nothing removed)
+    param([Parameter(Mandatory)][string]$Json, [string[]]$Columns, [System.Collections.Generic.HashSet[string]]$DateCols, [switch]$OrderOnly)
     $sr = New-Object System.IO.StringReader($Json)
     $jr = New-Object Newtonsoft.Json.JsonTextReader($sr)
     $jr.DateParseHandling = [Newtonsoft.Json.DateParseHandling]::None
@@ -201,7 +204,11 @@ function ConvertFrom-RAStreamJson {
         $vals[$p.Name] = $v
     }
     $o = [ordered]@{}
-    if ($Columns -and @($Columns).Count -gt 0) {
+    if ($OrderOnly -and $Columns -and @($Columns).Count -gt 0) {
+        # (each field under its STORED name, as it was read back before)
+        $nameOf = @{}; foreach ($p in $tok.Properties()) { if (-not $nameOf.ContainsKey($p.Name)) { $nameOf[$p.Name] = $p.Name } }
+        foreach ($c in $Columns) { if ($vals.ContainsKey($c)) { $o[[string]$nameOf[$c]] = $vals[$c]; $vals.Remove($c) } }
+    } elseif ($Columns -and @($Columns).Count -gt 0) {
         foreach ($c in $Columns) { if ($vals.ContainsKey($c)) { $o[$c] = $vals[$c]; $vals.Remove($c) } else { $o[$c] = $null } }
         if ($null -ne $script:RAStreamStoredOnlyCols) { foreach ($c in $script:RAStreamStoredOnlyCols) { if ($vals.ContainsKey($c)) { $vals.Remove($c) } } }
     }
@@ -674,7 +681,9 @@ function Get-RAStreamPageSql {
     # the exact tie rule), instead of "@First = '1' OR ..." which no index can seek and is read from the start of the
     # collection for every page. The same rows in the same order: the range only states what the tie rule implies.
     # -Held (#877): the ordinals of the reports held back this run -- their rows are never read as the run's result
-    param([ValidateSet('Detailed', 'Summary')][string]$Grain, [ValidateSet('All', 'View', 'FindingKey')][string]$Source = 'All', [switch]$After, [int[]]$Held = @())
+    # -OrderKey (#1321 S2): the findings' order index with the finding's key is there (IX_Finding_RaOrderKey; $Stream.OrderKey) --
+    # rows of equal score in the order of their key (RaDedup), then the write order; without it the order as before
+    param([ValidateSet('Detailed', 'Summary')][string]$Grain, [ValidateSet('All', 'View', 'FindingKey')][string]$Source = 'All', [switch]$After, [int[]]$Held = @(), [switch]$OrderKey)
     $hf = Get-RAStreamHeldFilter -Held $Held
     if ($Grain -eq 'Summary') {
         $view = if ($Source -eq 'View') { ' AND RaInView = 1' } else { '' }
@@ -696,6 +705,17 @@ ORDER BY RaFindingKey, RaSeq;
     }
     $view = if ($Source -eq 'View') { ' AND RaInView = 1' } else { '' }
     $view += $hf
+    if ($OrderKey) {
+        # the keyset after (@Sort, @Ded, @Seq) in the index's order: RaSort desc, RaDedup asc (a missing key first, as the
+        # index holds it), RaSeq asc -- the range the index seeks to (RaSort <= @Sort), then the exact tie rule
+        $tie = "(@DedNull = '1' AND (RaDedup IS NOT NULL OR RaSeq > CONVERT(bigint, @Seq))) OR (@DedNull <> '1' AND (RaDedup > CONVERT(binary(16), @Ded, 2) OR (RaDedup = CONVERT(binary(16), @Ded, 2) AND RaSeq > CONVERT(bigint, @Seq))))"
+        $key = if ($After) { "`n  AND RaSort <= CONVERT(float, @Sort) AND (RaSort < CONVERT(float, @Sort) OR (RaSort = CONVERT(float, @Sort) AND ($tie)))" } else { "`n  AND (@First = '1' OR RaSort < CONVERT(float, @Sort) OR (RaSort = CONVERT(float, @Sort) AND ($tie)))" }
+        return @"
+SELECT TOP (CONVERT(int, @Take)) RaSeq AS Seq, RaSort, CONVERT(varchar(32), RaDedup, 2) AS Ded, RaReport, DetailJson AS Json FROM sidata.Finding
+WHERE CollectionId = CONVERT(int, @CollectionId) AND RaSeq IS NOT NULL$view$key
+ORDER BY RaSort DESC, RaDedup, RaSeq;
+"@
+    }
     $key = if ($After) { "`n  AND RaSort <= CONVERT(float, @Sort) AND (RaSort < CONVERT(float, @Sort) OR RaSeq > CONVERT(bigint, @Seq))" } else { "`n  AND (@First = '1' OR RaSort < CONVERT(float, @Sort) OR (RaSort = CONVERT(float, @Sort) AND RaSeq > CONVERT(bigint, @Seq)))" }
     @"
 SELECT TOP (CONVERT(int, @Take)) RaSeq AS Seq, RaSort, RaReport, DetailJson AS Json FROM sidata.Finding
@@ -1160,6 +1180,24 @@ function Remove-RAStreamRowsBatched {
     $total
 }
 
+function Get-RAStreamOrderKeySql {
+    <# #1321 S2: 1 when the findings' order index with the finding's key (IX_Finding_RaOrderKey) is there, else 0. #>
+    "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Finding_RaOrderKey' AND object_id = OBJECT_ID(N'sidata.Finding')) THEN 1 ELSE 0 END"
+}
+
+function Get-RAStreamOrderKeyProgressSql {
+    <# review S1: how far the build of IX_Finding_RaOrderKey has come (sys.index_resumable_operations: percent_complete of its
+       paused / running build), NULL when no build of it is there. Read only. #>
+    "SET NOCOUNT ON; DECLARE @p float = NULL; IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL BEGIN TRY EXEC sp_executesql N'SELECT TOP (1) @p = CONVERT(float, ISNULL(percent_complete, 0)) FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N''sidata.Finding'') AND name = N''IX_Finding_RaOrderKey'';', N'@p float OUTPUT', @p = @p OUTPUT; END TRY BEGIN CATCH SET @p = NULL; END CATCH; SELECT @p;"
+}
+
+function Get-RAStreamOrderKeyWaitText {
+    <# PURE. review S1: the run's one WARNING while the findings' order index with the finding's key is not built. #>
+    param([AllowNull()][object]$Percent)
+    $how = if ($null -eq $Percent) { 'its build has not started yet' } else { ('its build is {0}% done' -f ([double]$Percent).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) }
+    ('rows of equal score are read in the order they were written, not yet in one fixed order: the order index with the finding''s key is not built yet ({0}; the index build job builds it a window at a time)' -f $how)
+}
+
 function New-RAStream {
     <#
         Begins the run's collection in SQL ('Loading'). Returns the stream: the seam, the grain, the collection, the write
@@ -1193,6 +1231,22 @@ function New-RAStream {
     $id = Invoke-RAStreamSql -Stream $s -Sql (Get-RAStreamBeginSql -Grain $Grain) -Params $p -Mode 'scalar'
     $s.CollectionId = if ($Grain -eq 'Detailed') { [int]$id } else { 0 }
     if ($Grain -eq 'Detailed' -and $s.CollectionId -le 0) { throw 'the run''s collection could not be registered in the database' }
+    # #1321 what a stopped worker of an EARLIER run left in the slice stage is removed now (those runs are over; never throws)
+    if ($Grain -eq 'Detailed' -and (Get-Command -Name Clear-RAChunkStageLeftovers -ErrorAction SilentlyContinue)) { $null = Clear-RAChunkStageLeftovers -CollectionId $s.CollectionId -Log $Log }
+    }
+    # #1321 S2: whether the findings' order index with the finding's key is there (built by the index build job, never here):
+    # with it the run's rows of equal score are read -- the pager, the Top lists -- in the order of their key; without it the
+    # order as before. Read once per run; a read that fails = as before.
+    $s.OrderKey = $false
+    if ($Grain -eq 'Detailed') {
+        try { $s.OrderKey = ([int](Invoke-RAStreamSql -Stream $s -Sql (Get-RAStreamOrderKeySql) -Params @{} -Mode 'scalar') -eq 1) } catch { $s.OrderKey = $false }
+        if ($s.OrderKey) { & $Log 'INFO' 'rows of equal score are read in the order of their finding''s key (the order index with that key is there)' }
+        elseif ($AttachCollectionId -le 0) {
+            # review S1: said ONCE per run (by the run's begin, never by a worker joining it) as a WARNING, with how far the index
+            # build job has come (its paused / running build's percent; a read that fails = not said)
+            $pct = $null; try { $v = Invoke-RAStreamSql -Stream $s -Sql (Get-RAStreamOrderKeyProgressSql) -Params @{} -Mode 'scalar'; if ($null -ne $v -and $v -isnot [DBNull]) { $pct = [double]$v } } catch { $pct = $null }
+            & $Log 'WARN' (Get-RAStreamOrderKeyWaitText -Percent $pct)
+        }
     }
     $s.Seq = 0L
     $s.Chunk = [long]0
@@ -1896,11 +1950,21 @@ function Update-RAStreamEarlyLoad {
     try {
         if ($null -eq $Stream -or $Stream.Grain -ne 'Detailed' -or [int]$Stream.CollectionId -le 0) { return }
         if (-not (Import-RAStreamEarlyLoad)) { return }
+        # #1488 a declined early fill is never silent: a reason that holds for the whole run is said ONCE, one for a report per report
+        $once = {
+            param([string]$why)
+            if ($Stream.ContainsKey('EarlySaid') -and $Stream.EarlySaid) { return }
+            $Stream.EarlySaid = $true
+            if ($Stream.Log) { & $Stream.Log 'INFO' ("the views' prepared context is not filled report by report this run -- {0}; the data sync fills it" -f $why) }
+        }
         $mode = Get-SIDataLoadPerReportMode
-        if ($mode -eq 'off') { return }
+        if ($mode -eq 'off') { if ($State -eq 'Complete') { & $once 'the setting is off' }; return }
         $ord = $Ordinal
         if ($ord -le 0 -and $ReportName -and $Stream.Reports -and $Stream.Reports.Contains($ReportName)) { $ord = [int]$Stream.Reports[$ReportName].Ordinal }
-        if ($ord -le 0) { return }
+        if ($ord -le 0) {
+            if ($State -eq 'Complete' -and $Stream.Log) { & $Stream.Log 'INFO' ("the views' prepared context of report '{0}' is not filled as the report is complete -- the report has no number in this run; the data sync fills it" -f $ReportName) }
+            return
+        }
         if (-not $Stream.ContainsKey('EarlyRevoked')) { $Stream.EarlyRevoked = New-Object 'System.Collections.Generic.HashSet[int]' }
         if ($State -ne 'Complete') {
             [void]$Stream.EarlyRevoked.Add($ord)
@@ -1909,7 +1973,13 @@ function Update-RAStreamEarlyLoad {
         }
         [void]$Stream.EarlyRevoked.Remove($ord)
         $print = ''; if ($null -ne $Stream.Typed -and $Stream.Typed.Ready -and [string]$Stream.Typed.Mode -eq 'on') { $print = [string]$Stream.Typed.Print }
-        if (-not $print) { return }
+        if (-not $print) {
+            $why = if ($null -eq $Stream.Typed) { 'the view values are not worked out as the findings are stored' }
+                   elseif (-not $Stream.Typed.Ready) { 'the view values are not worked out as the findings are stored ({0})' -f [string]$Stream.Typed.Why }
+                   else { 'the view values are worked out as the findings are stored in check mode only' }
+            & $once $why
+            return
+        }
         $ciP = $Stream.Invoke.PSObject.Properties['SIConnectionInfo']
         if ($ciP -and $ciP.Value -is [scriptblock]) {
             if (-not $Stream.ContainsKey('EarlyWorker') -or $null -eq $Stream.EarlyWorker) { $Stream.EarlyWorker = Start-SIDataEarlyLoadWorker -Files (Get-RAStreamEarlyFiles) }
@@ -2430,6 +2500,8 @@ function Complete-RAStream {
     if ($Scope -and $Stream.Grain -eq 'Detailed') {
         $null = Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamScopeSql) -Params @{ CollectionId = [string]$Stream.CollectionId; Scope = $Scope }
     }
+    # #1321 the run is in: anything a stopped worker of THIS run left in the slice stage is removed (never throws)
+    if ($Stream.Grain -eq 'Detailed' -and (Get-Command -Name Clear-RAChunkStageLeftovers -ErrorAction SilentlyContinue)) { $null = Clear-RAChunkStageLeftovers -CollectionId ([int]$Stream.CollectionId) -Own -Log $Stream.Log }
     $rows
 }
 
@@ -2619,7 +2691,10 @@ function New-RARowPager {
     # -Held (#1275 (5)): the held-back reports as they were at a fixed point of the run (the JSON file: where it was written
     # before it moved below the completion) -- $null = the stream's held set when each page is read, as before
     $st = @{ Stream = $Stream; Rows = $Rows; Source = $Source; Done = $false; First = $true; Sort = 0.0; Seq = 0L; FKey = ''; Take = 2000; Target = $TargetChars; Read = 0L; ByOrd = $null; OneCore = [bool]$OneCore
-             ReadAhead = $null; Ahead = $null; AheadPages = 0; AheadFallbacks = 0; FetchSec = 0.0; DecodeSec = 0.0; Held = $null }
+             ReadAhead = $null; Ahead = $null; AheadPages = 0; AheadFallbacks = 0; FetchSec = 0.0; DecodeSec = 0.0; Held = $null
+             # #1321 S2: the order with the finding's key once its index is there (the keyset then carries the last row's key)
+             OrderKey = $false; Ded = ''; DedNull = '1' }
+    if ($Stream -and $Stream.Grain -eq 'Detailed' -and $Stream.ContainsKey('OrderKey') -and [bool]$Stream.OrderKey) { $st.OrderKey = $true }
     # (assigned in a plain statement: an EMPTY held list inside $( ) would enumerate to $null and mean "the current set")
     if ($PSBoundParameters.ContainsKey('Held') -and $null -ne $Held) { $st.Held = [int[]]@($Held) }
     if ($Stream) { $st.ByOrd = Get-RAStreamColumnsByOrdinal -Stream $Stream }
@@ -2651,6 +2726,7 @@ function New-RARowPager {
         $s.First = $false
         $s.Seq = [long]$last['Seq']
         if ($s.Source -eq 'FindingKey') { $s.FKey = [string]$last['FKey'] } else { $s.Sort = [double]$last['RaSort'] }
+        if ($s.OrderKey -and $s.Source -ne 'FindingKey') { $d = $last['Ded']; if ($null -eq $d -or $d -is [System.DBNull] -or [string]$d -eq '') { $s.DedNull = '1'; $s.Ded = '' } else { $s.DedNull = '0'; $s.Ded = [string]$d } }
         if ($hs.Count -lt $s.Take) { $s.Done = $true }
         # measured, not fixed: the next page is sized from this one's stored size (working rule 5)
         if ($chars -gt 0) { $s.Take = [int][Math]::Max(1, [Math]::Min(1000000, [Math]::Floor($s.Take * ([double]$s.Target / [double]$chars)))) }
@@ -2665,7 +2741,8 @@ function New-RARowPager {
             foreach ($h in $hs) {
                 $rep = $s.ByOrd[[int]$h['RaReport']]
                 $cols = $null; $dc = $null; if ($rep) { $cols = $rep.Columns.ToArray(); $dc = $rep.DateCols }
-                $out.Add((ConvertFrom-RAStreamJson -Json ([string]$h['Json']) -Columns $cols -DateCols $dc))
+                # (#1501 the row's own fields in the report's order -- nothing added, nothing removed: owner 2026-11-29)
+                $out.Add((ConvertFrom-RAStreamJson -Json ([string]$h['Json']) -Columns $cols -DateCols $dc -OrderOnly))
             }
             $dec = $out.ToArray(); $out = $null
         }
@@ -2683,12 +2760,12 @@ function Get-RARowPagerQuery {
     param([Parameter(Mandatory)][hashtable]$State)
     $s = $State
     $p = @{ CollectionTime = $s.Stream.TimeText; CollectionId = [string]$s.Stream.CollectionId; Take = [string]$s.Take; First = $(if ($s.First) { '1' } else { '0' })
-            Sort = $s.Sort.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture); Seq = [string]$s.Seq; FKey = [string]$s.FKey }
+            Sort = $s.Sort.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture); Seq = [string]$s.Seq; FKey = [string]$s.FKey; Ded = [string]$s.Ded; DedNull = [string]$s.DedNull }
     # #877: a report held back this run is never read as the result (the workbook, the JSON file, Log Analytics, the AI
     # summary, the KPIs, the findings)
     [int[]]$__held = @()
     if ($s.ContainsKey('Held') -and $null -ne $s.Held) { $__held = [int[]]@($s.Held) } else { $__held = [int[]]@(Get-RAStreamHeldOrdinals -Stream $s.Stream) }
-    @{ Sql = (Get-RAStreamPageSql -Grain $s.Stream.Grain -Source $s.Source -After:(-not $s.First) -Held $__held); Params = $p }
+    @{ Sql = (Get-RAStreamPageSql -Grain $s.Stream.Grain -Source $s.Source -After:(-not $s.First) -Held $__held -OrderKey:([bool]$s.OrderKey)); Params = $p }
 }
 
 function Get-RARowPagerReadAheadScript {

@@ -159,6 +159,8 @@ INSERT @res EXEC sidata.PublishedRunSet @Source = @Source, @FlowRunId = @fr, @Ru
 -- was the same (sidata.FindingHistoryServes), else its STORED rows -- a difference never publishes unverified rows
 IF EXISTS (SELECT 1 FROM @res WHERE Published = 1) AND COL_LENGTH(N'sidata.PublishedRun', N'FindingSource') IS NOT NULL AND OBJECT_ID(N'sidata.FindingHistoryServes') IS NOT NULL
     EXEC (N'UPDATE p SET FindingSource = CASE WHEN EXISTS (SELECT 1 FROM sidata.FindingHistoryServes(p.DetailedCollectionId) AS s) THEN N''history'' ELSE N''stored'' END FROM sidata.PublishedRun AS p WHERE p.Name = N''current'' AND p.DetailedCollectionId IS NOT NULL;');
+-- (#1485, review 2026-11-28) with the one model ON the pointer is not asked by any reader (the published collection is of the
+-- working set: its own rows) -- it is written as above for the backup (OFF), never overwritten
 SELECT Published, Reason, CollectionId, CollectionTime, [Partial], CONVERT(bit, 0) AS CopiesCaughtUp, CAST(NULL AS nvarchar(400)) AS CopiesNote FROM @res;
 '@
 }
@@ -340,7 +342,9 @@ function Invoke-SIPublishedCopyRefresh {
         -RangeWave: how one wave runs (Invoke-SIPublishedCopyRangesParallel's seam; default its own) -- the update's runs under its beat.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log = { param($l, $m) }, [int]$Workers = 0, [long]$FirstSize = 10000,
-          [long]$TargetMs = 2000, [double]$ProgressSeconds = 60, [scriptblock]$Beat, [double]$BeatSeconds = 60, [scriptblock]$RangeWave)
+          [long]$TargetMs = 2000, [double]$ProgressSeconds = 60, [scriptblock]$Beat, [double]$BeatSeconds = 60, [scriptblock]$RangeWave,
+          # #1489 each copy's time and rows: { param($Name, $Seconds, $Rows) } ('close-out: copy <table>Pub'); none = not timed
+          [scriptblock]$Phase)
     $res = [pscustomobject]@{ Ok = $false; Held = $false; Tables = 0; Rows = 0L; Ranges = 0L; Seconds = 0.0; Missing = @() }
     $ci = $null; if ($Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo) { $ci = $Invoke.SIConnectionInfo }
     $maxWorkers = 1
@@ -427,6 +431,7 @@ function Invoke-SIPublishedCopyRefresh {
             if ($rows -gt 0 -or $tw.Elapsed.TotalSeconds -ge $ProgressSeconds) {
                 & $Log 'INFO' ("published copies: {0}Pub -- {1:N0} row(s) written in {2:N0} range(s), {3:N0} s" -f $t, $rows, $ranges, $tw.Elapsed.TotalSeconds)
             }
+            if ($Phase) { try { $null = & $Phase ('close-out: copy {0}Pub' -f $t) $tw.Elapsed.TotalSeconds $rows } catch { } }
         }
         $res.Missing = $missing.ToArray()
         $res.Ok = ($res.Tables -eq $script:SIPublishedCopyTables.Count)
@@ -547,7 +552,9 @@ function Invoke-SIPublishedCopyCatchUp {
         -Wave (2026-11-12): how one wave of ranges runs (handed to the range driver; default Invoke-SIPublishedCopyRangeWave) --
         the update runs it under its background beat, so one long wave never looks like a dead update.
     #>
-    param([scriptblock]$Invoke, [switch]$WhatIf, [switch]$AfterPublish, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Beat, [scriptblock]$Wave)
+    param([scriptblock]$Invoke, [switch]$WhatIf, [switch]$AfterPublish, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Beat, [scriptblock]$Wave,
+          # #1489 handed to the range driver: each copy's time and rows (Invoke-SIPublishedCopyRefresh -Phase)
+          [scriptblock]$Phase)
     $res = [pscustomobject]@{ Action = 'not-yet'; Stale = $false; PublishedAt = $null; CopiedAt = $null; Reason = ''; Lines = @(); Refresh = $null }
     $bit = { param($x) ($x -eq $true) -or ([string]$x -in @('1', 'True', 'true')) }
     $ask = {
@@ -573,7 +580,7 @@ function Invoke-SIPublishedCopyCatchUp {
             # review S3: the engine's range driver ONLY on a seam that can hand out connections -- it then takes the refresher
             # lock si-published-copy-refresh for the whole refresh. A seam without one (the update's) never refreshes unlocked:
             # it goes to the database's procedure below, which takes the same lock itself (another refresher = nothing done).
-            $rfWave = @{}; if ($Wave) { $rfWave['RangeWave'] = $Wave }
+            $rfWave = @{}; if ($Wave) { $rfWave['RangeWave'] = $Wave }; if ($Phase) { $rfWave['Phase'] = $Phase }
             $res.Refresh = Invoke-SIPublishedCopyRefresh -Invoke $Invoke -Log $Log -Beat $Beat @rfWave
             if ($res.Refresh.Held) { $res.Stale = $true; $res.Action = 'held'; $res.Reason = 'another refresh of the copies was running' }
             elseif (-not $res.Refresh.Ok) { $res.Stale = $true; $res.Action = 'held'; $res.Reason = ('a copy is not there: {0}' -f (@($res.Refresh.Missing) -join ', ')) }
@@ -659,8 +666,11 @@ function Invoke-SIDataPublishRun {    <#
     #>
     param([scriptblock]$Invoke, $State, $Map, $Previous, [ValidateSet('run', 'schedules', 'update')][string]$Source = 'run', [string]$SolutionVersion = '',
           [bool]$AllowPartial = (Test-SIPublishPartialRun), [int]$RetentionDays = 0, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Beat,
-          [switch]$SkipCopyCatchUp)
+          [switch]$SkipCopyCatchUp,
+          # #1489 each copy's time and rows when the copies are caught up here (Invoke-SIPublishedCopyCatchUp -Phase)
+          [scriptblock]$Phase)
     $res = [pscustomobject]@{ Published = $false; Skipped = $false; Reason = ''; CollectionId = $null; CollectionTime = $null; Partial = $false; Text = '' }
+    $cuPh = @{}; if ($Phase) { $cuPh['Phase'] = $Phase }   # #1489 (only when given: a stand-in catch-up of a test has no -Phase)
     try {
         if (-not $Invoke) { $res.Skipped = $true; $res.Reason = 'this install has no database'; $res.Text = Get-SIDataPublishText -Result $res; return $res }
         if ($Source -eq 'update') {
@@ -668,7 +678,7 @@ function Invoke-SIDataPublishRun {    <#
             $n = @(& $Invoke "SELECT CASE WHEN OBJECT_ID(N'sidata.PublishedRun') IS NULL OR OBJECT_ID(N'sidata.PublishedRunSet') IS NULL THEN 1 ELSE (SELECT COUNT(*) FROM sidata.PublishedRun WHERE Name = N'current') END AS N" @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
             $has = if ($n.Count) { $v = if ($n[0] -is [System.Collections.IDictionary]) { $n[0]['N'] } else { $n[0].N }; [int]$v -gt 0 } else { $true }
             # a run is published: its copies of the merged assets caught up when they are older than it (one cheap read when not)
-            if ($has) { $null = Invoke-SIPublishedCopyCatchUp -Invoke $Invoke -Log $Log -Beat $Beat; $res.Skipped = $true; $res.Reason = 'a run is published'; return $res }
+            if ($has) { $null = Invoke-SIPublishedCopyCatchUp -Invoke $Invoke -Log $Log -Beat $Beat @cuPh; $res.Skipped = $true; $res.Reason = 'a run is published'; return $res }
         }
         $prm = @{ Source = $Source; FlowRunId = ''; RunStartedUtc = ''; RunEndedUtc = ''; SolutionVersion = $SolutionVersion
                   Grains = 'Detailed,Summary'; NeedCiBuild = '0'; AllowPartial = $(if ($AllowPartial) { '1' } else { '0' }); RefuseWhy = ''
@@ -690,7 +700,7 @@ function Invoke-SIDataPublishRun {    <#
                     $prm.RefuseWhy = $el.Why
                     try { Write-SIDataPublishCopiesLine -Rows @(& $Invoke (Get-SIDataPublishSql) $prm 'rows') -Log $Log } catch { & $Log 'WARN' ('why this run is not shown could not be kept ({0})' -f $_.Exception.Message) }
                     # #881 the shown run's copies caught up when they are older than it (range by range)
-                    if (-not $SkipCopyCatchUp) { $null = Invoke-SIPublishedCopyCatchUp -Invoke $Invoke -Log $Log -Beat $Beat }
+                    if (-not $SkipCopyCatchUp) { $null = Invoke-SIPublishedCopyCatchUp -Invoke $Invoke -Log $Log -Beat $Beat @cuPh }
                 }
                 return $res
             }
@@ -711,7 +721,7 @@ function Invoke-SIDataPublishRun {    <#
         Write-SIDataPublishCopiesLine -Rows $rows -Log $Log
         # #881 the copies follow the pointer range by range, right after it moved (CopiedAt only when every range is done); an
         # attempt that did not publish catches up copies older than the shown run the same way
-        if (-not $SkipCopyCatchUp) { $null = Invoke-SIPublishedCopyCatchUp -Invoke $Invoke -Log $Log -AfterPublish:$res.Published -Beat $Beat }
+        if (-not $SkipCopyCatchUp) { $null = Invoke-SIPublishedCopyCatchUp -Invoke $Invoke -Log $Log -AfterPublish:$res.Published -Beat $Beat @cuPh }
         # 'schedules': nothing newer is the normal answer of most wake-ups -- not said ('update': nothing complete yet, the same)
         if (($Source -in @('schedules', 'update')) -and -not $res.Published) { $res.Skipped = $true; $res.Text = ''; return $res }
         $res.Text = Get-SIDataPublishText -Result $res

@@ -178,9 +178,9 @@ fixed findings per week with the median time to fix. Each asset is counted once.
 *Community and Pro*
 
 A ranked Excel workbook, built without Office, and a summary mail that reads well on a phone, with an optional
-AI-written executive summary from your own Azure OpenAI. Mail goes from a shared mailbox that SecurityInsight may send
-from and nowhere else. Results also land in Log Analytics tables (query them from Sentinel or Defender XDR), as JSON
-files, and in Azure blob storage or a file share.
+AI-written executive summary from your own Azure OpenAI (off by default; you switch it on in Settings). Mail goes
+from a shared mailbox that SecurityInsight may send from and nowhere else. Results also land in Log Analytics tables
+(query them from Sentinel or Defender XDR), as JSON files, and in Azure blob storage or a file share.
 
 ### Asset tagging, with a dry run first
 

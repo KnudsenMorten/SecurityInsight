@@ -373,7 +373,7 @@ function Invoke-SIUpdaterFromInvardia {
     # and before it starts the next one. Seams (tests): RunGate { param($Holder) }, Beat, ExitGate, ReadWaits, WriteWaits,
     # SecondPass. A test that brings no seam never reaches Azure or a database (Go, nothing read or written).
     $real = -not (Get-Module -Name Pester)
-    $gate = @{ Result = $null; Deferred = $false; TagRead = $false; Tag = $null; JobId = ''; Cleared = $false; SecondPass = $false }
+    $gate = @{ Result = $null; Deferred = $false; CodeDeferred = $false; TagRead = $false; Tag = $null; JobId = ''; Cleared = $false; SecondPass = $false }
     $updaterJob = & $nameOf 'updater'
     $holder = if (Get-Command -Name Get-SIUpdaterRunGateHolder -ErrorAction SilentlyContinue) { Get-SIUpdaterRunGateHolder -Env $Env } else { 'caj-si-updater' }
     $readTag = {
@@ -411,13 +411,16 @@ function Invoke-SIUpdaterFromInvardia {
         # log line since its start) stops that one execution, reports the pipeline as stuck and asks the gate again. A run
         # that writes log lines is never stopped. Seam (tests): HungCheck { param($RunId) } -> @{ Stopped = @() }.
         if (-not $r.Go -and [string]$r.Verdict -eq 'Wait' -and "$($r.RunId)".Trim()) {
-            $hung = $null
-            if ($s['HungCheck']) { $hung = & $s.HungCheck ([string]$r.RunId) }
-            elseif ($real -and (Get-Command -Name Invoke-SIUpdaterHungStepGate -ErrorAction SilentlyContinue)) { $hung = Invoke-SIUpdaterHungStepGate -Store $Store -RunId ([string]$r.RunId) -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId }
-            if ($hung -and @($hung.Stopped).Count) {
-                $r = & $askGate
-                Write-UpdLog ("run gate (after the hung step was stopped): {0}" -f $r.Reason)
-            }
+            # #1493: a hung check that cannot be done leaves the WAIT as it is -- never a failed update
+            try {
+                $hung = $null
+                if ($s['HungCheck']) { $hung = & $s.HungCheck ([string]$r.RunId) }
+                elseif ($real -and (Get-Command -Name Invoke-SIUpdaterHungStepGate -ErrorAction SilentlyContinue)) { $hung = Invoke-SIUpdaterHungStepGate -Store $Store -RunId ([string]$r.RunId) -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId }
+                if ($hung -and @($hung.Stopped).Count) {
+                    $r = & $askGate
+                    Write-UpdLog ("run gate (after the hung step was stopped): {0}" -f $r.Reason)
+                }
+            } catch { Write-UpdLog ("whether a step of the run is hung could not be read ({0}) -- the update waits, as before" -f (Hide-SIInvardiaSecret $_.Exception.Message)) }
         }
         # AN UPDATE NEVER CANCELS A RUNNING PIPELINE (owner 2026-11-05: "it must not auto cancel a running job due to missing
         # upd"; it replaces the 6-hour bound of 2026-10-29, which cut a run after its Risk Analysis had finished). The update
@@ -439,12 +442,43 @@ function Invoke-SIUpdaterFromInvardia {
     $markWaits = {
         param($r)
         if ($gate.Deferred) { return }
-        & $readTag
-        $since = if ($gate.Tag) { $gate.Tag.SinceUtc } elseif ($state.waitsSinceUtc) { [datetime]$state.waitsSinceUtc } else { $now }
-        $state.waitsSinceUtc = $since; $state.waitsReason = [string]$r.Reason; $state.waitsKind = [string]$r.Kind
-        & $writeTag (ConvertTo-SIUpdateWaitsTag -SinceUtc $since -SetUtc $now -Kind $(if ($r.Kind) { [string]$r.Kind } else { 'run' }) -Reason ([string]$r.Reason))
+        # #1493: DEFERRING NEVER FAILS -- the update waits for the run whatever happens while its wait is recorded; a mark or
+        # a stage that cannot be written is one warning line (the next update writes it again), never a failed update
         $gate.Deferred = $true
-        & $track 'waiting' ([string]$r.Reason)
+        try {
+            & $readTag
+            $since = $now
+            if ($gate.Tag -and $gate.Tag.SinceUtc) { $since = [datetime]$gate.Tag.SinceUtc }
+            elseif ($state.waitsSinceUtc) { try { $since = [datetime]$state.waitsSinceUtc } catch { $since = $now } }
+            $state.waitsSinceUtc = $since; $state.waitsReason = [string]$r.Reason; $state.waitsKind = [string]$r.Kind
+            & $writeTag (ConvertTo-SIUpdateWaitsTag -SinceUtc $since -SetUtc $now -Kind $(if ($r.Kind -in @('run', 'store')) { [string]$r.Kind } else { 'run' }) -Reason ([string]$r.Reason))
+        } catch { Write-UpdLog ("WARNING: the update's wait could not be recorded in full ({0}) -- the update still waits for the run; the next update records it again" -f (Hide-SIInvardiaSecret $_.Exception.Message)) }
+        try { & $track 'waiting' ([string]$r.Reason) } catch { Write-UpdLog ("WARNING: the update's waiting stage could not be reported ({0}) -- the update still waits for the run" -f (Hide-SIInvardiaSecret $_.Exception.Message)) }
+    }
+    # #1493 THE PEEK: before the release is downloaded -- a pipeline run that is going defers the update at once (read only;
+    # the install's lock is taken later, by the run gate, before the database step). Seam (tests): RunGatePeek { param($Holder) }.
+    # A test that brings no seam never reaches a database (Go: the run gate decides).
+    $peekGate = {
+        $p = if ($s['RunGatePeek']) { & $s.RunGatePeek $holder }
+             elseif ($real -and (Get-Command -Name Invoke-SIUpdaterRunGatePeek -ErrorAction SilentlyContinue)) {
+                 Invoke-SIUpdaterRunGatePeek -Store $Store -Holder $holder `
+                     -DatabaseMissing { if ($Store -and "$($Store.Server)" -and "$($Store.Database)") { Test-SIUpdaterDatabaseMissing -Server ([string]$Store.Server) -Database ([string]$Store.Database) -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } else { $false } }
+             } else { $null }
+        if (-not $p) { return [pscustomobject]@{ Go = $true; Verdict = 'Go'; Kind = ''; Reason = ''; RunId = ''; LockTaken = $false; Holder = $holder } }
+        Write-UpdLog ("run gate (before the download): {0}" -f $p.Reason)
+        # ROLL-HUNG-1, as at the run gate: a WAIT for a run whose step is HUNG stops that one execution and looks again
+        if (-not $p.Go -and [string]$p.Verdict -eq 'Wait' -and "$($p.RunId)".Trim()) {
+            try {
+                $hung = $null
+                if ($s['HungCheck']) { $hung = & $s.HungCheck ([string]$p.RunId) }
+                elseif ($real -and (Get-Command -Name Invoke-SIUpdaterHungStepGate -ErrorAction SilentlyContinue)) { $hung = Invoke-SIUpdaterHungStepGate -Store $Store -RunId ([string]$p.RunId) -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId }
+                if ($hung -and @($hung.Stopped).Count) {
+                    $p2 = if ($s['RunGatePeek']) { & $s.RunGatePeek $holder } else { Invoke-SIUpdaterRunGatePeek -Store $Store -Holder $holder }
+                    if ($p2) { $p = $p2; Write-UpdLog ("run gate (before the download, after the hung step was stopped): {0}" -f $p.Reason) }
+                }
+            } catch { Write-UpdLog ("whether a step of the run is hung could not be read ({0}) -- the update waits, as before" -f (Hide-SIInvardiaSecret $_.Exception.Message)) }
+        }
+        $p
     }
     $beat = { param($what) if ($gate.Result -and $gate.Result.LockTaken) { if ($s['Beat']) { $null = & $s.Beat $holder $what } elseif ($real) { $null = Update-SIUpdaterRunGateBeat -Store $Store -Holder $holder -What ('an update of SecurityInsight: ' + $what) } } }
     # the template publish waits too (a gate already passed this run is not asked again)
@@ -578,6 +612,18 @@ function Invoke-SIUpdaterFromInvardia {
             if ($dec.Applied) { Set-SIInvardiaUpdateApplied -State $state -Result $code -NowUtc $now }
             Write-UpdLog ("code: {0}" -f $dec.Reason)
             & $track 'open' $code $dec
+            # #1493 (live 2026-11-28: an update reported "failed" while the install's run was going): a pipeline run that is
+            # going decides FIRST -- before the download and the check of the package, so nothing that can fail runs while the
+            # update only waits. Not for an image check (it never touches the wait mark) and not for a version that CAN be an
+            # image-only patch of what runs (SEC-LANE-1: that path never waits for a run; its package decides).
+            if ($dec.Act -and -not $imgCheck -and (Get-Command -Name Test-SIImageOnlyVersion -ErrorAction SilentlyContinue) -and -not (Test-SIImageOnlyVersion -Version "$($code.Version)" -Running "$Deployed").Ok) {
+                $pk = & $peekGate
+                if (-not $pk.Go) {
+                    $gate.CodeDeferred = $true; $state.code.lastAction = 'deferred'; $state.code.lastReason = [string]$pk.Reason
+                    # (review: the wait mark first -- a log line that fails can never lose it)
+                    & $markWaits $pk; Write-UpdLog ("code: deferred -- {0} (nothing was downloaded)" -f $pk.Reason); & $save; return 0
+                }
+            }
             if ($dec.Act) {
                 $global:SI_UpdaterStep = 'download'
                 $pkg = & $fetchCode $code $Work
@@ -607,8 +653,9 @@ function Invoke-SIUpdaterFromInvardia {
                 $waitMin = 60; [void][int]::TryParse((& $get 'SI_UPDATER_WAIT_MINUTES'), [ref]$waitMin); if ($waitMin -le 0) { $waitMin = 60 }
                 $pre = if ($s['PreRoll']) { & $s.PreRoll } else { Invoke-SIUpdaterInvardiaPreRoll -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -WaitMinutes $waitMin -SIRoot $si -NoQuietWait:$imageOnly }
                 if (-not $pre.Go) {
-                    $state.code.lastAction = 'deferred'; $state.code.lastReason = $pre.Reason
-                    Write-UpdLog ("code: deferred -- {0}" -f $pre.Reason); & $track 'waiting' $pre.Reason; & $save; return 0
+                    $gate.CodeDeferred = $true; $state.code.lastAction = 'deferred'; $state.code.lastReason = $pre.Reason
+                    # (a manual deploy / a release that needs quiet: no wait mark by design -- the stage is reported first)
+                    & $track 'waiting' $pre.Reason; Write-UpdLog ("code: deferred -- {0}" -f $pre.Reason); & $save; return 0
                 }
                 # #1344: an image check never waits in the run: a release that must be installed while nothing runs
                 # (UPDATE-NEEDS-QUIET.txt) waits for the next check while a job runs -- nothing is stopped
@@ -691,8 +738,9 @@ function Invoke-SIUpdaterFromInvardia {
                 # 2026-10-23: never under a running pipeline run -- the run gate, before the database step and the roll
                 $gr = & $passGate
                 if (-not $gr.Go) {
-                    $state.code.lastAction = 'deferred'; $state.code.lastReason = [string]$gr.Reason
-                    Write-UpdLog ("code: deferred -- {0}" -f $gr.Reason); & $markWaits $gr; & $save; return 0
+                    $gate.CodeDeferred = $true; $state.code.lastAction = 'deferred'; $state.code.lastReason = [string]$gr.Reason
+                    # (review: the wait mark first -- a log line that fails can never lose it)
+                    & $markWaits $gr; Write-UpdLog ("code: deferred -- {0}" -f $gr.Reason); & $save; return 0
                 }
                 & $beat ('installing {0}' -f $code.Version)
                 # IMAGE-PRUNE: what ran until now, as the install records it on its jobs and apps -- read BEFORE anything is rolled
@@ -916,6 +964,15 @@ function Invoke-SIUpdaterFromInvardia {
         }
     } catch {
         if ($imgCheck -and (Get-Command -Name Stop-SIUpdaterQuiet -ErrorAction SilentlyContinue)) { Stop-SIUpdaterQuiet -Flush }
+        # #1493: an error WHILE the code update defers for a running run (its wait was decided) is said, never a failed update --
+        # nothing was changed, and the pipeline runner starts the update again once the run has ended. (review: only a deferral
+        # made by THIS run counts -- $gate.CodeDeferred, set at the three points where this run defers the code; a 'deferred'
+        # kept in the saved state from an earlier run never hides this run's failure)
+        if ($gate.CodeDeferred) {
+            try { Write-UpdLog ("WARNING: the update waits for the run; recording its wait met an error ({0}) -- nothing was changed" -f (Hide-SIInvardiaSecret $_.Exception.Message)) } catch { }
+            try { & $save } catch { }
+            return 0
+        }
         $state.lastError = (Hide-SIInvardiaSecret $_.Exception.Message)
         Write-UpdLog ("updates from Invardia FAILED: {0}" -f $state.lastError)
         & $fail $(if ("$global:SI_UpdaterStep".Trim()) { "$global:SI_UpdaterStep" } else { 'updater' }) $state.lastError

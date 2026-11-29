@@ -66,6 +66,10 @@ $siRoot = Split-Path -Parent (Split-Path -Parent $here)
 . (Join-Path $here '_shared\SI-DataResponsibility.ps1')
 . (Join-Path $here '_shared\SI-DataRepair.ps1')
 . (Join-Path $here '_shared\SI-DataAssetMerge.ps1')
+# #1480 / #1472 an asset merge is a key mapping (switch on only); the table inventory of what a merge touches
+. (Join-Path $here '_shared\SI-DataAssetKeyMap.ps1')
+# #1480 a new merge into older built collections rebuilds only what moved (every step today's full step until its scoped version exists)
+. (Join-Path $here '_shared\SI-DataScopedRederive.ps1')
 # #299: the correlation evidence per CI and the per-collection correlation rows
 . (Join-Path $here '_shared\SI-DataEvidence.ps1')
 # #408: the full asset metadata, stored generically -- only when SI_AssetProperties = full
@@ -74,7 +78,11 @@ $siRoot = Split-Path -Parent (Split-Path -Parent $here)
 . (Join-Path $here '_shared\SI-DataCi.ps1')
 # what the data views show by default, prepared as columns (the finding / issue context per collection, the CI context)
 . (Join-Path $here '_shared\SI-DataViewContext.ps1')
+# SCALE-3: the ONE switch between the one model (on, the default) and the old full path kept as the backup (SI_Data_OneModel)
+. (Join-Path $here '_shared\SI-DataOneModel.ps1')
 . (Join-Path $here '_shared\SI-DataChangedSet.ps1')
+# #1480 / #1483 the ONE build inputs print (whether a collection's rows were made with today's inputs)
+. (Join-Path $here '_shared\SI-DataBuildInputs.ps1')
 # #1332 / #1334 the finding history model (states + membership beside the rows, checked row for row every run)
 . (Join-Path $here '_shared\SI-DataHistory.ps1')
 # #812: What changed per collection pair and the wall board's top tier-0 assets, stored per collection
@@ -144,6 +152,11 @@ $invoke = New-SIDataSqlInvoke -Server $settings.Server -Database $settings.Datab
 $log = {
     param([string]$level, [string]$msg)
     switch ($level) { 'OK' { Write-DataOk $msg } 'WARN' { Write-DataWarn $msg } default { Write-DataInfo $msg } }
+}
+# #1485 the one switch the readers follow: the value THIS data sync runs with (the job's custom-file value, else the solution
+# setting, else on) recorded for them (cfg.InstallState; sidata.OneModelOn reads it) -- one rule for every part
+if (Get-Command -Name Save-SIDataOneModelEffective -ErrorAction SilentlyContinue) {
+    try { $null = Save-SIDataOneModelEffective -Invoke $invoke -Mode (Read-SIDataOneModelMode -Invoke $invoke) } catch { }
 }
 
 $rg = @{}
@@ -466,7 +479,11 @@ if (-not $dataOutHanded) {
             . (Join-Path $siRoot 'engine\_shared\SI-DataHealthHold.ps1')
             $doHold = { param([string]$Connector) Resolve-SIDataHealthHold -Channel $Connector }
         } catch { Write-DataWarn ("data out  : the data health hold could not be checked ({0}) -- the outputs run as configured" -f $_.Exception.Message) }
-        $global:SI_DataOutResult = Invoke-SIDataOut -Invoke $invoke -Store $doStore -Edition 'pro' -Log $log -FrozenReports $doFrozen -HoldCheck $doHold
+        # #1485 the one model ON (SI_Data_OneModel): data out sent from here reads the findings as the data-out job does -- each
+        # collection from its history once it serves, else its rows (the working set); OFF: the tables directly, as before
+        $doInvoke = $invoke
+        if (Get-Command -Name New-SIFindingSourceInvoke -ErrorAction SilentlyContinue) { $doInvoke = New-SIFindingSourceInvoke -Invoke $invoke -OnlyOneModel }
+        $global:SI_DataOutResult = Invoke-SIDataOut -Invoke $doInvoke -Store $doStore -Edition 'pro' -Log $log -FrozenReports $doFrozen -HoldCheck $doHold
         # #881 an output that was not written whole is a WARNING of this run (it opens a fix request): the outputs send only what
         # changed, so the next run sends it -- the data sync itself completes
         foreach ($dr in @(Get-SIDataOutIssues -Results @($global:SI_DataOutResult))) { if ($dr) { $runIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = ([string]$dr.Text + $(if ([string]$dr.Level -eq 'FAILED') { ' -- this output failed; the next run sends what changed' } else { '' })) }) } }
@@ -627,11 +644,27 @@ if (-not $DryRun) {
 $global:SI_DuplicateCheckResult = $null
 try {
     if (Get-Command -Name Invoke-SIDataDuplicateCheck -ErrorAction SilentlyContinue) {
-        $global:SI_DuplicateCheckResult = Invoke-SIDataDuplicateCheck -Invoke $invoke -DryRun:$DryRun -Log $log
+        # #1518 the phase mark (telemetry shows the duplicate check, not the last phase of the core) and the check's time budget:
+        # 15 minutes for the whole check (owner 2026-11-29 "We need quickfix for this"; limit-ok: a data-quality count never holds up the data sync)
+        if (-not $DryRun -and (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue)) { $null = Write-SIStepProgress -Invoke $(if ($guardCommon.Invoke) { $guardCommon.Invoke } else { $invoke }) -Job 'asset-datasync' -Phase 'duplicate check' -Force }
+        $global:SI_DuplicateCheckResult = Invoke-SIDataDuplicateCheck -Invoke $invoke -DryRun:$DryRun -Log $log -BudgetSeconds (15 * 60)
         $dupIssue = [string]$global:SI_DuplicateCheckResult.Issue
         if ($dupIssue) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text $dupIssue }
     }
 } catch { Write-DataWarn ("duplicates  : not checked this run -- {0}. Nothing was blocked." -f $_.Exception.Message) }
+# #1492 the linked-findings check's two counts recorded for Invardia's status (cfg.InstallState 'LinkedFindings' -> Warnings
+# si-data-1407 while either is above 0). The source is the fold's OWN check of this sync (it always replaces the record: 0 / 0
+# clears it), else the duplicate check's key numbers; only when neither measured anything are the last counts KEPT on the status
+# -- stamped again, marked checkFailed, one WARN line -- so a defect that was seen is never let go unmeasured, and never sticks.
+try {
+    if (-not $DryRun -and (Get-Command -Name Save-SIDataFoldStateRecord -ErrorAction SilentlyContinue)) {
+        $siFoldSet = $(if ($guardCommon.Invoke) { $guardCommon.Invoke } else { $invoke })
+        $siFoldRes = $null; if ($null -ne $res -and $res.PSObject.Properties['FindingFold']) { $siFoldRes = $res.FindingFold }
+        $siFoldSrc = Select-SIDataFoldStateSource -FoldResult $siFoldRes -DuplicateCheck $global:SI_DuplicateCheckResult
+        if (-not $siFoldSrc.Failed) { $null = Save-SIDataFoldStateRecord -SettingsInvoke $siFoldSet -Metrics @($siFoldSrc.Metrics) -Log $log }
+        else { $null = Save-SIDataFoldStateRecord -SettingsInvoke $siFoldSet -Failed -Log $log }
+    }
+} catch { Write-DataWarn ("linked findings: the check's state was not recorded this run -- {0}" -f $_.Exception.Message) }
 
 # ---- #577 step 2: DATA-QUALITY WARNINGS from a three-run fingerprint -------------------------------------------------
 # The ONE point that measures the run's key numbers (assets per source, rows per Risk Analysis report, fill of the key

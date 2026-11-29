@@ -156,6 +156,120 @@ function ConvertTo-SIDataFoldMatches {
     , $out.ToArray()
 }
 
+function Get-SIDataFoldCarrySql {
+    <#
+        PURE. #1492 A REPORT CARRIED FROM AN EARLIER COLLECTION CARRIES ITS EVIDENCE TOO. The carry (SI-DataSync.ps1, a report this
+        run did not complete) copies the source collection's sidata.Finding rows only; a row the source's fold had moved into
+        sidata.FindingEvidence was not carried -- the carried report held fewer of the source's rows (internal 2026-11-27: 96).
+        Here, as the fold's FIRST step for collection @CollectionId -- one statement, before the rule values are read, so the
+        decision sees these rows like any other evidence row of @c --, every evidence row of the source of each report @c carried
+        (sidata.CollectionReportCarry) that @c holds under no key of its own (a finding or an evidence row) is copied as @c's
+        evidence row (its kept row with @c's CollectionId and the source's time as CarriedFrom). The fold's decision that follows
+        judges it against @c's OWN findings: still evidence (its canonical named again), or back as its own finding when its
+        canonical is not in @c. Copies nothing a second time (a fold that failed after it copies nothing again and judges the
+        rows on its next run). A database without the carry record: nothing. Answers the rows copied.
+    #>
+    $sqlText = @'
+SET NOCOUNT ON;
+DECLARE @c INT = CONVERT(int, @CollectionId);
+DECLARE @n INT = 0;
+IF OBJECT_ID(N'sidata.CollectionReportCarry') IS NOT NULL
+BEGIN
+    INSERT sidata.FindingEvidence (CollectionId, FindingId, OwnKey, CanonicalKey, RuleId, ReportName, ConfigurationId, Title, Severity, CarriedFrom, MovedAt, RowJson)
+    SELECT @c, e.FindingId, e.OwnKey, e.CanonicalKey, e.RuleId, e.ReportName, e.ConfigurationId, e.Title, e.Severity, ISNULL(e.CarriedFrom, src.CollectionTime), SYSUTCDATETIME(),
+           JSON_MODIFY(JSON_MODIFY(e.RowJson, '$.CollectionId', @c), '$.CarriedFrom', CONVERT(nvarchar(30), ISNULL(e.CarriedFrom, src.CollectionTime), 126))
+    FROM sidata.CollectionReportCarry AS k
+    JOIN sidata.Collection AS src ON src.CollectionId = k.FromCollectionId
+    JOIN sidata.FindingEvidence AS e ON e.CollectionId = k.FromCollectionId AND e.ReportName = k.ReportName
+    WHERE k.CollectionId = @c AND k.FromCollectionId IS NOT NULL AND k.FromCollectionId <> @c AND ISJSON(e.RowJson) = 1
+      {HELD};
+    SET @n = @@ROWCOUNT;
+END
+SELECT @n;
+'@
+    $sqlText.Replace('{HELD}', (Get-SIDataFoldCarryNotHeldSql -Target '@c'))
+}
+
+function Get-SIDataFoldCarryNotHeldSql {
+    <#
+        PURE. #1492 (review A) a source evidence row e of a carried report the collection -Target does NOT already hold -- the ONE
+        rule of the evidence copy and of the check, so the check counts exactly what the copy would bring:
+          * not under its key: no evidence row and no finding of the collection with that key (a copy made before, or a row the
+            fold moved back as a carried finding);
+          * not as THE SAME FINDING the way the carry decides it (SI-DataSync.ps1 Get-SIDataCarryRangeSql): no row of this run's own
+            (CarriedFrom NULL) of the same report with the same asset and configuration -- or the same title when the row has no
+            configuration. A row this run returned under another key is that finding: its evidence row is not copied (it would
+            come back as a second finding of the same asset and configuration).
+        An exact carry has no row of this run's own (the carry's read-back refuses one), so the rule is the same for both.
+        Evidence rows of a NULL report are never carried: the carry record is per report (none exists today).
+    #>
+    param([Parameter(Mandatory)][string]$Target)
+    @"
+AND NOT EXISTS (SELECT 1 FROM sidata.FindingEvidence AS x WHERE x.CollectionId = $Target AND x.OwnKey = e.OwnKey)
+      AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = $Target AND f.RaFindingKey = e.OwnKey)
+      AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS s WHERE s.CollectionId = $Target AND s.ReportName = e.ReportName AND s.CarriedFrom IS NULL
+                  AND ISNULL(s.AssetKey, N'') = ISNULL(JSON_VALUE(e.RowJson, '$.AssetKey'), N'') AND ISNULL(s.ConfigurationId, N'') = ISNULL(e.ConfigurationId, N'')
+                  AND (e.ConfigurationId IS NOT NULL OR ISNULL(s.Title, N'') = ISNULL(e.Title, N'')))
+"@
+}
+
+function Get-SIDataFoldRulesHash {
+    <# PURE. #1492 the fold rules as one value (SHA-256 hex, 64): a collection folded under other rules is folded once more. #>
+    param($Equivalence)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($r in @(if ($null -ne $Equivalence) { $Equivalence.Folds })) {
+        if ($null -eq $r) { continue }
+        [void]$sb.Append('g=').Append([string]$r.Group)
+        foreach ($side in 'Evidence', 'Canonical') {
+            [void]$sb.Append(';').Append($side)
+            foreach ($c in @($r.$side)) { if ($null -eq $c) { continue }; [void]$sb.Append('|').Append([string]$c.Field).Append('=').Append($(if ($null -ne $c.Regex) { '~' + $c.Regex.ToString() } else { [string]$c.EqualsValue })) }
+        }
+        foreach ($p in @($r.On)) { if ($null -ne $p) { [void]$sb.Append(';on=').Append([string]$p.Evidence).Append('>').Append([string]$p.Canonical) } }
+        [void]$sb.Append("`n")
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+}
+
+function Get-SIDataFoldPendingWhere {
+    <# PURE. #1492 a collection that is due its fold (alias c): complete, its context stored, not folded under the rules @Hash. #>
+    param([string]$Filter = '')
+    "c.Kind = N'Detailed' AND c.Status = N'Complete' AND c.ContextAt IS NOT NULL$Filter AND NOT EXISTS (SELECT 1 FROM sidata.ViewState AS v WHERE v.Name = N'fold:' + CONVERT(nvarchar(20), c.CollectionId) AND v.Value = @Hash)"
+}
+
+function Get-SIDataFoldPendingSql {
+    <# PURE. #1492 every collection due its fold, newest first. -Filter: the build's own filters (alias c). #>
+    param([string]$Filter = '')
+    "SET NOCOUNT ON; SELECT c.CollectionId FROM sidata.Collection AS c WHERE $(Get-SIDataFoldPendingWhere -Filter $Filter) ORDER BY c.CollectionTime DESC, c.CollectionId DESC;"
+}
+
+function Get-SIDataFoldCheckSql {
+    <#
+        PURE. #1492 THE CHECK (warn only): Unfolded = the collections still due their fold after the step; CarryLost = the evidence
+        rows of a carried report's source that the collection holds under no key of its own (the carry lost them); Examples = a
+        few collection ids of each.
+    #>
+    param([string]$Filter = '')
+    $w = Get-SIDataFoldPendingWhere -Filter $Filter
+    @"
+SET NOCOUNT ON;
+CREATE TABLE #lost (CollectionId INT NOT NULL);
+IF OBJECT_ID(N'sidata.CollectionReportCarry') IS NOT NULL
+    INSERT #lost (CollectionId)
+    SELECT k.CollectionId
+    FROM sidata.CollectionReportCarry AS k
+    JOIN sidata.Collection AS c ON c.CollectionId = k.CollectionId
+    JOIN sidata.FindingEvidence AS e ON e.CollectionId = k.FromCollectionId AND e.ReportName = k.ReportName
+    WHERE k.FromCollectionId IS NOT NULL AND k.FromCollectionId <> k.CollectionId AND c.Status = N'Complete'$Filter AND ISJSON(e.RowJson) = 1
+      $(Get-SIDataFoldCarryNotHeldSql -Target 'k.CollectionId');
+SELECT (SELECT COUNT(*) FROM sidata.Collection AS c WHERE $w) AS Unfolded,
+       (SELECT STRING_AGG(CONVERT(nvarchar(20), z.CollectionId), N', ') FROM (SELECT TOP (5) c.CollectionId FROM sidata.Collection AS c WHERE $w ORDER BY c.CollectionTime DESC) AS z) AS UnfoldedIds,
+       (SELECT COUNT_BIG(*) FROM #lost) AS CarryLost,
+       (SELECT STRING_AGG(CONVERT(nvarchar(20), z.CollectionId) + N' (' + CONVERT(nvarchar(20), z.N) + N')', N', ') FROM (SELECT TOP (5) l.CollectionId, COUNT(*) AS N FROM #lost AS l GROUP BY l.CollectionId ORDER BY l.CollectionId DESC) AS z) AS CarryLostIds;
+DROP TABLE #lost;
+"@
+}
+
 function Get-SIDataFoldApplySqlText {
     <#
         THE FOLD of collection @CollectionId, ONE transaction: @ev / @cv (JSON) = the evidence / canonical values of every rule
@@ -196,6 +310,8 @@ WHERE sp.P > 1$only;
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 DECLARE @c INT = CONVERT(int, @CollectionId);
+-- ONE transaction for the whole fold: the moves and the collection's fold mark land together or not at all
+BEGIN TRAN;
 CREATE TABLE #e (R INT NOT NULL, Own NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, BaseKey NVARCHAR(900) COLLATE DATABASE_DEFAULT NOT NULL, M NVARCHAR(4000) COLLATE DATABASE_DEFAULT NOT NULL);
 CREATE TABLE #c (R INT NOT NULL, Own NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, BaseKey NVARCHAR(900) COLLATE DATABASE_DEFAULT NOT NULL, M NVARCHAR(4000) COLLATE DATABASE_DEFAULT NOT NULL);
 $($parts -join "`n")
@@ -237,7 +353,6 @@ WHERE e.CollectionId = @c AND NOT EXISTS (SELECT 1 FROM #t AS t WHERE t.BaseKey 
 DELETE e FROM sidata.FindingEvidence AS e WHERE NOT EXISTS (SELECT 1 FROM sidata.Collection AS x WHERE x.CollectionId = e.CollectionId);
 DECLARE @restored INT = 0, @moved INT = 0;
 DECLARE @ins NVARCHAR(MAX) = N'INSERT sidata.Finding (' + @cols + N') SELECT j.* FROM #back AS b CROSS APPLY OPENJSON(b.RowJson) WITH (' + @with + N') AS j;';
-BEGIN TRAN;
 -- (1) a fold that no longer holds: the row back as its own finding (the same row, the same key)
 IF EXISTS (SELECT 1 FROM #back)
 BEGIN
@@ -261,6 +376,17 @@ WHERE f.CollectionId = @c;
 SET @moved = @@ROWCOUNT;
 DELETE f FROM sidata.Finding AS f JOIN #t AS t ON t.BaseKey = f.RaFindingKey COLLATE DATABASE_DEFAULT WHERE f.CollectionId = @c /* one-statement-ok: only the folded rows (#t), in the same transaction as their evidence rows and checked against that count */;
 IF @@ROWCOUNT <> @moved THROW 51364, N'the evidence rows moved and the finding rows removed differ -- nothing is changed', 1;
+-- (4) #1492 the collection is folded under these rules: its mark (sidata.ViewState 'fold:<id>' = the rules' hash); the marks of
+-- the collections the retention removed go
+-- #1492 (review B) ONLY once the collection's prepared context is stored: the rules read the columns the context fills, so a
+-- fold made before it (the findings per CI, the tasks) decides on what is there and is done again once the context is in
+IF ISNULL(@Mark, N'') <> N'' AND OBJECT_ID(N'sidata.ViewState') IS NOT NULL
+   AND EXISTS (SELECT 1 FROM sidata.Collection AS mc WHERE mc.CollectionId = @c AND mc.ContextAt IS NOT NULL)
+BEGIN
+    UPDATE sidata.ViewState SET Value = LEFT(@Hash, 64), UpdatedAt = SYSUTCDATETIME() WHERE Name = @Mark;
+    IF @@ROWCOUNT = 0 INSERT sidata.ViewState (Name, Value) VALUES (LEFT(@Mark, 64), LEFT(@Hash, 64));
+    DELETE v FROM sidata.ViewState AS v WHERE v.Name LIKE N'fold:%' AND NOT EXISTS (SELECT 1 FROM sidata.Collection AS x WHERE x.CollectionId = TRY_CONVERT(int, SUBSTRING(v.Name, 6, 20)));
+END
 COMMIT;
 SELECT (SELECT COUNT(*) FROM sidata.FindingEvidence WHERE CollectionId = @c) AS Evidence, (SELECT COUNT(*) FROM #t) AS Findings,
        @restored AS Restored, @moved AS Moved;
@@ -300,11 +426,14 @@ function Invoke-SIDataFindingFold {
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, $Equivalence, [scriptblock]$Log)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
-    $res = [pscustomobject]@{ Status = 'ok'; Rules = 0; Folded = 0L; Findings = 0L; Restored = 0L; Moved = 0L; Error = '' }
+    $res = [pscustomobject]@{ Status = 'ok'; Rules = 0; Folded = 0L; Findings = 0L; Restored = 0L; Moved = 0L; Carried = 0L; Error = '' }
     try {
         if (([string](& $Invoke (Get-SIDataFoldSchemaCheckSql) @{} 'scalar')) -ne '1') { $res.Status = 'no-schema'; return $res }
         $idx = $Equivalence
         if ($null -eq $idx) { $idx = Get-SIRecommendationEquivalence }
+        # #1492 a report carried from an earlier collection brings its evidence rows first, so the rules below see them
+        $cc = & $Invoke (Get-SIDataFoldCarrySql) @{ CollectionId = [string]$CollectionId } 'scalar'
+        if ($null -ne $cc -and -not ($cc -is [System.DBNull])) { $res.Carried = [long]$cc }
         $cols = Get-SIDataFoldColumns
         $rules = New-Object System.Collections.Generic.List[object]
         $ev = New-Object System.Collections.Generic.List[object]; $cv = New-Object System.Collections.Generic.List[object]
@@ -332,11 +461,14 @@ function Invoke-SIDataFindingFold {
         # no rule with anything to fold: the statement only gives an earlier fold of this collection its own key back
         $sql = Get-SIDataFoldApplySqlText -Rules $rules.ToArray()
         $j = { param($l) $t = ConvertTo-Json -InputObject @($l.ToArray()) -Compress -Depth 4; if (-not $t -or $t -eq 'null') { '[]' } else { $t } }
-        $r = @(@(& $Invoke $sql @{ CollectionId = [string]$CollectionId; ev = (& $j $ev); cv = (& $j $cv) } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        # #1492 the collection's fold mark (the rules' hash), written in the fold's own transaction
+        $fp = @{ CollectionId = [string]$CollectionId; ev = (& $j $ev); cv = (& $j $cv); Mark = ('fold:{0}' -f $CollectionId); Hash = (Get-SIDataFoldRulesHash -Equivalence $idx) }
+        $r = @(@(& $Invoke $sql $fp 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
         if ($null -ne $r) {
-            $g = { param($n) $x = $r[$n]; if ($null -eq $x -or $x -is [System.DBNull]) { 0L } else { [long]$x } }
+            $g = { param($n) $x = $null; try { $x = $r[$n] } catch { $x = $null }; if ($null -eq $x -or $x -is [System.DBNull]) { 0L } else { [long]$x } }
             $res.Folded = & $g 'Evidence'; $res.Findings = & $g 'Findings'; $res.Restored = & $g 'Restored'; $res.Moved = & $g 'Moved'
         }
+        if ($res.Carried -gt 0) { & $Log 'INFO' ('linked findings: {0:N0} evidence row(s) of a report carried from an earlier collection were carried with it' -f $res.Carried) }
         if ($res.Moved -gt 0 -or $res.Restored -gt 0) {
             & $Log 'OK' ('linked findings: {0:N0} finding(s) that restate another finding of the same CI are evidence on it ({1:N0} row(s) moved out of the findings this run; rules: {2}){3}' -f $res.Findings, $res.Moved, (@($rules | Where-Object { $_.Group } | ForEach-Object { $_.Group }) -join ', '), $(if ($res.Restored -gt 0) { (' -- {0:N0} row(s) are their own finding again' -f $res.Restored) } else { '' }))
         }
@@ -346,4 +478,198 @@ function Invoke-SIDataFindingFold {
         & $Log 'WARN' ('linked findings: the meaning rules were not applied in the database this run -- {0}. The findings are kept as each report gives them.' -f $_.Exception.Message)
         return $res
     }
+}
+
+function Get-SIDataFoldFilter {
+    <# The build's own filters for alias c (the retention's mark, #1226's build rule) where the data sync has loaded them; else ''. #>
+    $f = ''
+    if (Get-Command -Name Get-SIDataLiveFilter -ErrorAction SilentlyContinue) { $f += Get-SIDataLiveFilter -Alias 'c' }
+    if (Get-Command -Name Get-SIDataBuildFilter -ErrorAction SilentlyContinue) { $f += Get-SIDataBuildFilter -Alias 'c' }
+    $f
+}
+
+function Invoke-SIDataFindingFoldCheck {
+    <#
+    .SYNOPSIS  #1492 THE CHECK, warn only: the collections still due their fold, and the evidence rows a carried report's source
+               holds that the collection holds under no key of its own. Returns @{ Status; Unfolded; CarryLost; Line }. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, $Equivalence, [string]$Filter, [scriptblock]$Log)
+    if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
+    $res = [pscustomobject]@{ Status = 'ok'; Unfolded = 0L; CarryLost = 0L; Line = '' }
+    try {
+        if (-not $PSBoundParameters.ContainsKey('Filter')) { $Filter = Get-SIDataFoldFilter }
+        $idx = $Equivalence; if ($null -eq $idx) { $idx = Get-SIRecommendationEquivalence }
+        $r = @(@(& $Invoke (Get-SIDataFoldCheckSql -Filter $Filter) @{ Hash = (Get-SIDataFoldRulesHash -Equivalence $idx) } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        $g = { param($n) $x = $null; try { $x = $r[$n] } catch { $x = $null }; if ($null -eq $x -or $x -is [System.DBNull]) { $null } else { $x } }
+        $res.Unfolded = [long](& $g 'Unfolded'); $res.CarryLost = [long](& $g 'CarryLost')
+        $parts = New-Object System.Collections.Generic.List[string]
+        if ($res.Unfolded -gt 0) { $parts.Add(('{0:N0} complete collection(s) were not put through the linked-findings rules (e.g. {1})' -f $res.Unfolded, [string](& $g 'UnfoldedIds'))) }
+        if ($res.CarryLost -gt 0) { $parts.Add(('{0:N0} evidence row(s) of a report carried from an earlier collection are missing from the collection that carried it (e.g. {1})' -f $res.CarryLost, [string](& $g 'CarryLostIds'))) }
+        if ($parts.Count) {
+            $res.Line = 'linked findings: ' + ($parts -join '; ') + ' -- a data-quality defect; nothing was blocked, the next data sync folds them'
+            & $Log 'WARN' $res.Line
+        }
+    } catch {
+        $res.Status = 'failed'
+        & $Log 'WARN' ('linked findings: whether every collection was folded could not be checked this run -- {0}. Nothing was blocked.' -f $_.Exception.Message)
+    }
+    $res
+}
+
+function Invoke-SIDataFindingFoldPending {
+    <#
+    .SYNOPSIS  #1492 EVERY COLLECTION IS FOLDED, EXACTLY ONCE: the meaning rules applied to each complete collection whose context
+               is stored and that is not folded under the current rules (its mark sidata.ViewState 'fold:<id>' missing or naming
+               other rules), newest first -- not only the newest one (a collection a sync passed over stayed unfolded for good).
+               A rule change folds every kept collection once more. Then the check (Invoke-SIDataFindingFoldCheck).
+               Returns @{ Status; Collections (the ids folded); Results; Newest (the newest collection's fold result); Check }.
+               Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, $Equivalence, [scriptblock]$Log)
+    if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
+    $res = [pscustomobject]@{ Status = 'ok'; Collections = @(); Results = @(); Newest = $null; Check = $null; Error = '' }
+    try {
+        if (([string](& $Invoke (Get-SIDataFoldSchemaCheckSql) @{} 'scalar')) -ne '1' -or ([string](& $Invoke "SELECT CASE WHEN OBJECT_ID(N'sidata.ViewState') IS NOT NULL THEN 1 ELSE 0 END" @{} 'scalar')) -ne '1') { $res.Status = 'no-schema'; return $res }
+        $idx = $Equivalence; if ($null -eq $idx) { $idx = Get-SIRecommendationEquivalence }
+        $filter = Get-SIDataFoldFilter
+        $hash = Get-SIDataFoldRulesHash -Equivalence $idx
+        $ids = @(@(& $Invoke (Get-SIDataFoldPendingSql -Filter $filter) @{ Hash = $hash } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { [long]$_['CollectionId'] })
+        $out = New-Object System.Collections.Generic.List[object]
+        foreach ($id in $ids) {
+            $f = Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId $id -Equivalence $idx -Log $Log
+            $f | Add-Member -NotePropertyName CollectionId -NotePropertyValue $id -Force
+            $out.Add($f)
+        }
+        $res.Collections = [long[]]$ids; $res.Results = $out.ToArray()
+        if ($out.Count) { $res.Newest = $out[0] }
+        if (@($out | Where-Object { $_.Status -eq 'failed' }).Count) { $res.Status = 'failed' }
+        if ($ids.Count -gt 1) { & $Log 'INFO' ('linked findings: {0} collections were put through the rules this run ({1})' -f $ids.Count, ($ids -join ', ')) }
+        $res.Check = Invoke-SIDataFindingFoldCheck -Invoke $Invoke -Equivalence $idx -Filter $filter -Log $Log
+    } catch {
+        $res.Status = 'failed'; $res.Error = $_.Exception.Message
+        & $Log 'WARN' ('linked findings: the meaning rules were not applied in the database this run -- {0}. The findings are kept as each report gives them.' -f $_.Exception.Message)
+    }
+    $res
+}
+
+function Get-SIDataFoldStateRecordSql {
+    <#
+        PURE. #1492 THE CHECK'S RECORD for Invardia's status (cfg.InstallState 'LinkedFindings', the settings database -- read by the
+        heartbeat's one cfg read, Warnings si-data-1407 while either count is above 0): {unfolded, carryLost, checkedUtc, sinceUtc,
+        checkFailed}. sinceUtc = when the check first found either above 0 (kept while it stays above 0); null when both are 0.
+        @Failed = 1 (the check could not be read this run): the LAST counts and sinceUtc are kept, checkedUtc is stamped again and
+        checkFailed is true -- a defect that was seen stays on the status until a check that is read says otherwise (never let
+        go because nothing was measured); no record yet: nothing. Answers the record as it is now (U, L, F, S).
+    #>
+    @'
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    BEGIN TRAN;
+    DECLARE @old NVARCHAR(MAX) = (SELECT Value FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'LinkedFindings');
+    IF CONVERT(int, @Failed) = 1
+    BEGIN
+        IF ISJSON(@old) = 1
+            UPDATE cfg.InstallState SET Value = JSON_MODIFY(JSON_MODIFY(@old, '$.checkedUtc', @Now), '$.checkFailed', CAST(1 AS bit)), UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256)
+            WHERE Name = N'LinkedFindings';
+    END
+    ELSE
+    BEGIN
+        DECLARE @u BIGINT = CONVERT(bigint, @Unfolded), @l BIGINT = CONVERT(bigint, @CarryLost);
+        DECLARE @since NVARCHAR(40) = NULL;
+        IF @u > 0 OR @l > 0
+            SET @since = CASE WHEN ISJSON(@old) = 1 AND JSON_VALUE(@old, '$.sinceUtc') IS NOT NULL
+                                   AND (ISNULL(TRY_CONVERT(bigint, JSON_VALUE(@old, '$.unfolded')), 0) > 0 OR ISNULL(TRY_CONVERT(bigint, JSON_VALUE(@old, '$.carryLost')), 0) > 0)
+                              THEN JSON_VALUE(@old, '$.sinceUtc') ELSE @Now END;
+        DECLARE @v NVARCHAR(MAX) = (SELECT @u AS unfolded, @l AS carryLost, @Now AS checkedUtc, @since AS sinceUtc, CAST(0 AS bit) AS checkFailed FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES);
+        IF @old IS NOT NULL
+            UPDATE cfg.InstallState SET Value = @v, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'LinkedFindings';
+        ELSE
+            INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'LinkedFindings', @v, NULL, LEFT(@By, 256));
+    END
+    COMMIT;
+    SELECT JSON_VALUE(Value, '$.unfolded') AS U, JSON_VALUE(Value, '$.carryLost') AS L, JSON_VALUE(Value, '$.checkFailed') AS F, JSON_VALUE(Value, '$.sinceUtc') AS S
+    FROM cfg.InstallState WHERE Name = N'LinkedFindings' AND ISJSON(Value) = 1;
+END
+'@
+}
+
+function Save-SIDataFoldStateRecord {
+    <#
+    .SYNOPSIS  #1492 the linked-findings check's counts recorded for Invardia's status (Get-SIDataFoldStateRecordSql), from the run's
+               key numbers (-Metrics: the duplicate check's, dup.fold-unfolded / dup.fold-carry-lost). -Failed (the check could not
+               be read this run): the last counts are KEPT on the status, stamped again and marked checkFailed, with ONE WARN line
+               naming them. Without both numbers and without -Failed nothing is written. Never throws; answers $true when written.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$SettingsInvoke, [AllowNull()][object[]]$Metrics, [switch]$Failed, [datetime]$NowUtc = [datetime]::UtcNow, [string]$By = 'datasync', [scriptblock]$Log)
+    $uv = '0'; $lv = '0'
+    if (-not $Failed) {
+        $u = @(@($Metrics) | Where-Object { $_ -and [string]$_.Key -eq 'dup.fold-unfolded' })
+        $l = @(@($Metrics) | Where-Object { $_ -and [string]$_.Key -eq 'dup.fold-carry-lost' })
+        if (-not $u.Count -or -not $l.Count) { return $false }
+        $uv = [string][long]$u[0].Value; $lv = [string][long]$l[0].Value
+    }
+    try {
+        $p = @{ Unfolded = $uv; CarryLost = $lv; Failed = $(if ($Failed) { '1' } else { '0' }); By = $By
+                Now = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+        $r = @(@(& $SettingsInvoke (Get-SIDataFoldStateRecordSql) $p 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        if ($Failed) {
+            $g = { param($n) $x = $null; try { $x = $r[$n] } catch { $x = $null }; if ($null -eq $x -or $x -is [System.DBNull]) { '' } else { [string]$x } }
+            $had = ($null -ne $r)
+            if ($Log) {
+                & $Log 'WARN' $(if ($had) { ('linked findings: whether every collection was put through the linking rules could not be checked this run -- the last counts ({0} collection(s) not linked, {1} carried linked finding(s) missing) stay on the status until a check is read' -f (& $g 'U'), (& $g 'L')) }
+                                else { 'linked findings: whether every collection was put through the linking rules could not be checked this run -- nothing was measured before, so the status has nothing to keep' })
+            }
+            return $had
+        }
+        return $true
+    } catch {
+        if ($Log) { & $Log 'INFO' ('linked findings: the check''s counts could not be recorded for the status ({0})' -f $_.Exception.Message) }
+        return $false
+    }
+}
+
+function Get-SIDataFoldRebuildIds {
+    <#
+        PURE. #1492 + #1478 the collections whose rows the fold moved out or back this run -- the ones the data sync derives again
+        (their views, summaries and What changed on the rows that are published). -FoldResult: the data sync's FindingFold result --
+        Invoke-SIDataFindingFoldPending's (one result per collection in .Results, each with its CollectionId), or a single fold
+        result with its CollectionId. Each id once, in the fold's order (newest first).
+    #>
+    param([AllowNull()]$FoldResult)
+    $out = New-Object System.Collections.Generic.List[long]
+    $items = @(foreach ($x in @($FoldResult | Where-Object { $_ })) { if ($x.PSObject.Properties['Results']) { @($x.Results) } else { $x } })
+    foreach ($f in @($items | Where-Object { $_ })) {
+        $mv = 0L; $rs = 0L
+        try { if ($f.PSObject.Properties['Moved']) { $mv = [long]$f.Moved }; if ($f.PSObject.Properties['Restored']) { $rs = [long]$f.Restored } } catch { }
+        if ($mv -le 0 -and $rs -le 0) { continue }
+        if (-not $f.PSObject.Properties['CollectionId'] -or $null -eq $f.CollectionId -or $f.CollectionId -is [System.DBNull]) { continue }
+        $id = [long]$f.CollectionId
+        if (-not $out.Contains($id)) { $out.Add($id) }
+    }
+    $out.ToArray()   # unrolled: callers take @(...) -- an empty list gives nothing, never one empty item
+}
+
+function Select-SIDataFoldStateSource {
+    <#
+        PURE. #1492 (review A) WHERE THE STATUS RECORD'S COUNTS COME FROM this sync, so a warning never sticks for good:
+          1. the fold's OWN check (Invoke-SIDataFindingFoldPending .Check, run by every data sync right after the fold): its
+             result always replaces the record -- 0 / 0 clears it, whatever the duplicate check did;
+          2. else the duplicate check's key numbers dup.fold-unfolded / dup.fold-carry-lost (the same check, read again later);
+          3. else nothing was measured this sync: Failed -- the last counts are kept and stamped again (checkFailed).
+        Answers @{ Source ('fold' | 'duplicate-check' | 'none'); Failed; Metrics (the two key numbers, or none) }.
+    #>
+    param([AllowNull()]$FoldResult, [AllowNull()]$DuplicateCheck)
+    $ck = $null
+    if ($null -ne $FoldResult -and $FoldResult.PSObject.Properties['Check']) { $ck = $FoldResult.Check }
+    if ($null -ne $ck -and $ck.PSObject.Properties['Status'] -and [string]$ck.Status -eq 'ok') {
+        return [pscustomobject]@{ Source = 'fold'; Failed = $false
+            Metrics = @([pscustomobject]@{ Key = 'dup.fold-unfolded'; Value = [double]$ck.Unfolded }, [pscustomobject]@{ Key = 'dup.fold-carry-lost'; Value = [double]$ck.CarryLost }) }
+    }
+    if ($null -ne $DuplicateCheck -and $DuplicateCheck.PSObject.Properties['Status'] -and [string]$DuplicateCheck.Status -eq 'ok') {
+        $m = @(@($DuplicateCheck.Metrics) | Where-Object { $_ -and [string]$_.Key -in 'dup.fold-unfolded', 'dup.fold-carry-lost' })
+        if (@($m | ForEach-Object { [string]$_.Key } | Select-Object -Unique).Count -eq 2) { return [pscustomobject]@{ Source = 'duplicate-check'; Failed = $false; Metrics = $m } }
+    }
+    [pscustomobject]@{ Source = 'none'; Failed = $true; Metrics = @() }
 }

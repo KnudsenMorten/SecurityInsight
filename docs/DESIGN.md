@@ -1596,6 +1596,30 @@ bags let go as it goes, so the answer is held about once instead of twice. The s
 checks need its whole count). The worker keeps its producer's size: 4 CPU / 8 GiB is the largest size Container Apps
 consumption offers, so a larger answer is met by these reads and by splitting the slice, not by a larger worker.
 
+**A Detailed slice a part at a time, written once in its final order (#1321).** A slice's rows go through the filters, the
+context, the scoring and the shaping a part at a time (`SI_RA_ChunkRows`, default 10,000 -- it paces what is held; every
+row is kept), in the slice's own order; one key set over the whole slice keeps a finding once, as one pass does. Each part
+is turned into text (its stored values and its JSON fields) and its objects are let go. Once per slice, what needs the
+whole slice is worked out over all of it -- the order, the report's columns (the union in that order), the trace names,
+whether the report is a Detailed shape -- and the rows are written in that order, so the stored rows, their write order
+and their row ids are those of one pass. **The order is defined:** the report's sort columns, then the finding's own key
+(the key it is kept once by), then its position -- the same function for a whole slice and for a slice in parts, so rows of
+equal score are listed the same way run after run -- within a slice always, and across a report's slices and workers (the pages of the result, the Top lists, a workbook extract) once the findings' order index with the finding's key is there: `IX_Finding_RaOrderKey`, built only by the index build job (online and resumable: a part in each idle window, paused at the window's end and resumed in the next, so it fits the largest tables too), never in an update; until then rows of equal score are read in the order they were written, as before, each run says so once as a warning with how far the build has come, and the index it replaces is removed only once it is there. While a build on the findings table is paused between its windows, the collection partitions wait (SQL refuses a partition change then): the partition step is skipped with a note for each paused build, and a warning naming the table comes from the seventh skip in a row. Only the index build job judges a stalled build: a build it resumed for three whole windows without any progress is stopped and built again from the start, and a window spent on another index never counts. **The stage.** The slice's text stays in memory up to a quarter of
+the memory the worker may use (`SI_RA_ChunkMemoryBudgetMB` changes it); beyond that it is staged in the install's own
+storage account, container `sistaging`, under `ra-slice-stage/c<collection>/...`, in parts of at most 16 M characters,
+each with its row count and SHA-256 checked when it is read back (an install without a storage account stages in the
+worker's temporary folder; a storage account that refuses the first part does too, and says so). The staged parts hold
+whole finding rows -- the full evidence paths with user names included -- so the container is read only by what reads
+`sistaging` (below: the run's managed identity with Storage Blob Data Contributor on the account, over OAuth -- no key,
+no public access) and by whoever holds a data role on the account in Azure; the parts are removed when the slice is in,
+when it is asked again and when it fails, what a stopped worker left at the run's end, and an earlier run's at the next
+run's begin. A part that cannot be staged or read back as written is treated as too large for the worker: what the slice
+stored is removed and the same rows are asked again in smaller slices -- never fewer rows. **The insert's batches**
+(#1498) are sized by their text, not by a row count, and can hold more than 5,000 rows, so the insert's own row locks
+may be escalated to the table while it writes; the typed update after it locks only its own rows by their full key, in
+statements of 3,000 rows (below the escalation point). The worst case between two workers is therefore one waiting until
+the other's batch commits -- never a deadlock (measured at 100,000 rows and 4 workers: 4.4 s of lock waits in all).
+
 **After the reports** (every step reads pages, `New-RARowPager`, in the final order: `RaSort` desc, then `RaSeq`):
 the workbook (up to its 1,000,000-row ceiling, the highest-risk rows; above it an **'Extract' sheet says so** -- the large-size
 form is the owner's open question), the JSON file, Log Analytics (one pass for the schema sample, the companions and the key
@@ -2615,11 +2639,14 @@ table; the paths IN FULL, a user name included -- owner 2026-11-17: the path is 
 is unchanged, and a copy without stored evidence leaves the three empty (unknown). The evidence is read ONE GROUP OF
 100 DEVICES AT A TIME (read, put on that group's findings, let go; each copy's paths joined once and reused by every
 finding of that copy), so the memory it takes does not grow with the number of
-findings; a failed read leaves the findings not yet read empty (unknown), says so once, and drops no row. The three are STORED ONLY: they are on
-the stored finding (`sidata.Finding` DetailJson -- the web pages and an output column an admin switched on read them) and
-never in Risk Analysis' own outputs -- the workbook, the JSON file, Log Analytics, the AI summary, the KPIs and
-`SI_Finding_CL` keep exactly their columns and bytes (`RA-SqlStream.ps1` `$script:RAStreamStoredOnlyCols`: kept out of a
-report's columns, left off when a stored row is read back as the report's row). One field holds at most 50 paths and
+findings; a failed read leaves the findings not yet read empty (unknown), says so once, and drops no row. They are on the stored finding
+(`sidata.Finding` DetailJson -- the web pages and an output column an admin switches on read them) AND, by the owner's
+decision of 2026-11-29 ("Fix order, keep the 6 fields"), on the rows Risk Analysis reads back for its outputs (the
+JSON file, Log Analytics, the AI summary, the KPIs, `SI_Finding_CL`): each output takes from those rows what it took
+before, the evidence path in full, as since 3.1.30; the same holds for the three fields of a recommendation's remediation (si_recommendation_
+remediation_type / _product / _vendor). They are not report COLUMNS (`RA-SqlStream.ps1` `$script:RAStreamStoredOnlyCols`:
+kept out of a report's column list and the run's column list); a row read back keeps its own fields in the report's
+column order, the others after them, and a column it lacks is not added (`ConvertFrom-RAStreamJson -OrderOnly`). One field holds at most 50 paths and
 32,000 characters (an Excel cell holds 32,767), then `+N more`; every path stays in `sidata.SoftwareEvidence`.
 
 **A software detection excepted on one server** (Pro; `engine/_shared/SI-SoftwareException.ps1`, the web app's CI page and
@@ -5960,6 +5987,20 @@ is still in use, and the second chance is never lost (3.0.54). The map's fallbac
 (`JobFlow.UpdaterCadenceText`) shows the time the job's tag records. The text below describes the region step (23:00 / 23:30),
 which stays the first of the two moves.
 
+**The second daily update check (#1457, 3.1.57).** The update is checked twice a day: at **18:30** (before the pipeline) and
+at **08:30** local time, after the nightly pipeline normally ends ("complete by 8am next day"), so an approval made in the
+evening no longer waits until the next evening. Both are ONE cron of the zone's ticks
+(`Get-SINightlyUpdaterDailyCron`: Europe/Amsterdam `30 6,7,16,17 * * *`, Asia/Tokyo `30 9,23 * * *`, Asia/Kolkata
+`0 3,13 * * *`; a zone whose ticks are not one cron keeps 18:30 only; the Danish fallback `30 6,7,16,17 * * *`). New installs
+get it from the start (tag `si-nightly-late = <zone>`). Existing installs get it ONCE in update step **9t**, right after 9l: a
+job on exactly its zone's 18:30 ticks with the tag `18:30 <zone>` gets both checks (one PATCH of trigger + tags, read back);
+a remembered shipped timer the same; a timer the customer chose is kept and nothing is written (the tag never goes on without the timer); where 9l has not run yet the value it
+would move counts as shipped, so the end state is the same. The start check knows the daily cron: the start that is 18:30 or
+08:30 local goes on, the other daylight-saving tick of each ends (two updates a day, all year); a start by hand is told from
+the timer's start by the execution's own start time as at 18:30. The 08:30 check never stops a run: the run gate makes it
+wait while a pipeline run is open and the pipeline runner starts the updater when that run ends. The image check steps aside
+at the 08:30 ticks as at 18:30; the web app shows "Daily at 18:30 and 08:30 local time (...)".
+
 **The nightly schedule (#708, owner 2026-10-15: "complete by 8am" / "11pm local time for region").** On EVERY install the
 updater runs at **23:00** and the pipeline starts after it, at **23:30**, in the time zone of **the Azure region the install
 runs in** -- the location of its Container Apps environment, else of its resource group -- not the install's own configured
@@ -8659,6 +8700,54 @@ collection built before it (the base); the task rows of older collections are re
   - Not the same, on purpose: the link view keeps `u_changed_at` before `u_source_run` (append only); the push's map has them the
     other way round. Import sets map by name.
 
+**Remediation tasks from changes (#1484, SCALE-3; the one switch `SI_Data_OneModel`, on by default).** The build produces the
+same rows, the same counts, the same task reports and the same hand-off as the full build of every CI. It does less work for
+the CIs that did not change. Switched off, every statement is the full build's, exactly as before. A run never does both.
+- *The software evidence, written from changes* (`engine/_shared/SI-SoftwareEvidence.ps1`, `Write-SISoftwareEvidenceChanges`):
+  - **The write.** A page of devices is written in chunks of whole devices, one transaction per chunk. A row that did not
+    change is not written again; a row gone is deleted; a new row is inserted; a row whose only change is Defender's last-seen
+    time is updated in place. Rows are matched by their content hash and their place among equal rows.
+  - **The device row.** Each device's row (`SoftwareEvidenceDevice`) records:
+    - `ContentHash` -- its rows' content, order-free;
+    - `HashAt` -- the run the hash is of. A hash is trusted only while `HashAt = CollectionTime`, and the full write never sets
+      it, so a device written in full is never taken as unchanged;
+    - `ChangedAt` and `HasBundled`.
+  - **The readers.** Every reader (`Get-SISoftwareEvidence`, `vSoftwareEvidence`, the CI page) shows the device's run time, as
+    before. A row's own `CollectionTime` is now the run that last changed it.
+  - **The collector.** The endpoint collection reads the switch once per read, through the one shared reader.
+- *A first build* (no previous build) is the full build, with no bookkeeping.
+- *Every later build records its inputs* (`Get-SIRemediationTaskInputSql`, `sidata.RemediationTaskRowStage` / `RemediationTaskCiInput`):
+  - **Each finding row's content.** Its signature (the grouping rule's fields, worked out ONCE -- the signatures, the software
+    units and the bundled split read it from there instead of working it out again), every column of the task's findings and
+    context, whether its report is complete this run, its lifecycle-risk mark and the evidence folded onto it. Text is hashed
+    in a few groups that can never be cut.
+  - **Each CI's input hash.** Its rows; its lifecycle rows, only those the build reads (this collection's keys and the
+    previous build's link keys); its CI row; its assets' departments; its devices' evidence state and content (and run time
+    when a copy is bundled); the findings folded onto it.
+  - **One build fingerprint.** The statements, the code files, the field map, the value maps, the fold rules and the settings.
+    Any difference means every CI is built.
+- *A CI is carried* when all three hold:
+  - its input hash equals the previous build's;
+  - the previous build of it changed nothing -- decided lazily by this build, only for such CIs, by an exact row-by-row compare
+    by key with the build before it (no hash of the previous rows);
+  - every link of it finds its finding row again. The rows behind each link (`RemediationTaskLinkInput`: task, key, finding
+    id) are recorded from the build's own link rows, and the previous build's working rows are kept to read their content.
+- *Carried CIs are copied once* for the whole collection, one statement per table, after the ranges of the CIs built this run.
+  The per-run fields are set as the full build sets them:
+  - the collection;
+  - a task worked out from it seen now;
+  - each link pointing at this collection's row of the same content, the lowest id as the full build picks it;
+  - the closed tasks within the retention.
+  The collection is marked built only afterwards, so nothing reads it half-copied.
+- *The check, every run.* A rotating seventh of the carriable CIs plus a random tenth are built in full and compared, every
+  column, with what their carry would have written. A difference means:
+  - the collection is not marked and is built again with every CI in full;
+  - a WARNING opens a fix request (`Get-SIRemediationTaskWarningText`);
+  - the next run builds in full too (`RemediationTaskBuildInput.Differences`).
+- *Cost (Scale, 160k findings).* The first build that records runs once after each full build, at +4 to +20 % over the full
+  build. Every steady run after it is 13-31 % faster (3,040 of 4,002 CIs carried). The evidence write is about a quarter
+  faster on every run.
+
 **The key figures' windows are settings (#859, owner 2026-10-21: "do we have static values in the code ?").** Every window a
 figure counts over is a setting of the install with today's value as its default -- `SI_KeyFigures_RecentDays` (30: opened /
 fixed in the last N days), `SI_KeyFigures_MeanTimeToFixDays` (90), `SI_KeyFigures_StaleAdminDays` (90), `SI_KeyFigures_CveAgeBands`
@@ -10996,7 +11085,12 @@ The database work that needs the SQL server's admin group is done by the install
   proof) AND to the row of its caller -- `DbJobUpdater`, `DbJobSupport`, `DbJobInstaller` (`Get-SIDbInitCallerRecordName`).
   The updater counts a run only with ITS run id, read from `DbJobUpdater` first, then `DbJob`; another run's row is never
   taken -- the hold then names that run. The job runs the INSTALLED engine image, so the caller rows appear from the run after
-  the release that carries them; until then the refusal above keeps support runs away from an update.
+  the release that carries them; until then the refusal above keeps support runs away from an update. The hold says which
+  run that is by its time (#1463): a row written after this run started is "another run of the job, started beside this
+  update"; one written before it is "an earlier run of the job" (the installer's, or the last update's).
+- **Azure's verdict is not the run's (#1146, #1463).** When Azure reports the execution `Failed` or `Stopped` before the run
+  wrote its result (its pod can still be starting and then run to its end), the updater waits a bounded time (300 s) for THIS
+  run's own row; only that row with state ok lets the update go on, nothing in time = held as before.
 - **A deadlock victim is sent again.** A statement SQL chose as a deadlock victim (1205: rolled back, nothing of it
   stayed) is sent again after 2, 5 and 10 s, each said in the job's lines; any other error, or the fourth deadlock, fails the
   run as before. The grants are idempotent, so a second send converges.
@@ -13146,7 +13240,9 @@ built, no file is written and nothing is sent. `SI_Telemetry_Endpoint` changes t
   engine's first error line with secrets removed, at most 500 characters; an anonymous report never carries text.
 - **The error catalogue** is `data-model/errors.locked.json`: per code a title, the customer's sentence, who acts, the action,
   the version that fixes it and the steps. A cause that has no code of its own gets the generic code of its class
-  (`si-ra-0901`..`si-ra-0910`); a failure nothing recognises is `si-ra-0900`. Each code has a page:
+  (`si-ra-0901`..`si-ra-0910`); a report not run because a lookup it needs could not be read is `si-ra-0918` (unless the
+  reason inside it has a code of its own); a failure nothing recognises is `si-ra-0900`, sent with the class `unclassified`
+  so that Invardia keeps the unknown failures of different reports and texts apart. Each code has a page:
   `https://invardia.com/docs/si/errors/<code>/`. The Risk Analysis mail of a run that is not complete names the codes of
   its failures, each linked to its page.
 - **The daily status report** carries `Capabilities` (Defender XDR, Defender Vulnerability Management, Defender for Identity,
@@ -14165,6 +14261,53 @@ table with the same values.
   this phase's own statement" when the four parts are the same). A part that cannot be read = the phase built in full. An
   untrusted base stays a full build. The first run on this build is a full build once (older records carry no build
   fingerprint: said as "built by an older build").
+* **The fingerprint per phase and per report (#1479, SCALE-3; the one model on -- `SI_Data_OneModel`, the default).** Every
+  release used to move the one build fingerprint (a data-model file or a template changes in almost every release), so both
+  phases were built in full after almost every update (internal: 20 full builds against 2 from what changed in 10 days). Both
+  phases read ONLY the finding's own row -- its columns and its document: the prepared view columns are worked out from the
+  document by the list's fill, the work rows from the row's columns and its document -- and everything the build fingerprint
+  names (the data-model files, the typing statement, the templates, the settings) reaches a phase ONLY through that row, which
+  the finding hash holds. So with the one model on, a phase's fingerprint is made of what THE PHASE reads: its statements (the
+  fill, the pairs, the copy / carry, the check and the compare; `Get-SIDataContextPhaseText`, `Get-SIDataCiWorkPhaseText`),
+  the hashed field list and the list it fills; the build fingerprint's parts are still recorded per run (`BuildParts`) and
+  said, but they no longer force a full build. A test reads the generated statements of both phases and fails on any table
+  but the finding's rows and this build's working tables (never a template or a setting): a phase that starts reading one
+  must name it in its fingerprint first. A change that changes a GENERATED statement (a field's JSON path in the list, the
+  work fill) moves that phase's fingerprint: that phase is built in full, the other is not.
+  **Per report:** every collection records the print of each report's template (`sidata.ChangedSetReportPrint`: every live
+  `cfg.Template` item keyed `report/<ReportName>` -- the report's query, its weights -- with the customer's overrides of them;
+  and one row for every other template, read only for a finding whose report has no template of its own), written once when
+  the collection is built. The prints are taken at the first data-sync phase over the collection (the templates in force
+  then), not when Risk Analysis wrote the rows: a template that changes in between only makes the build more careful, as what
+  a finding holds is still decided by its hash. A database without the template set (no `cfg.Template`) records one print
+  'none' for every finding: no report is rebuilt for its template there (safe: the findings
+  are still carried by their hash alone, as in the release before). A finding is carried from the published collection only when its report's print is the same in
+  both, so a release that changes one report's template builds THAT report's findings in full and carries every other one,
+  and one that changes nothing a phase reads builds nothing in full beyond the checks; the run says which reports moved
+  ("the template of N report(s) changed since the published collection (...) -- their findings are built in full"). The
+  sample and the rolling seventh (below) are unchanged: every CI is still built in full and compared within 7 runs.
+  **Off** (`SI_Data_OneModel` = off, the backup): exactly the path before (the one build fingerprint in every phase's
+  fingerprint, no report prints). The switch is part of the fingerprint: the first run after it moved, either way, builds
+  each phase in full once ("this phase's own statements or its field list changed ... (or the one-model switch moved)"), and
+  a published collection without report prints (built before this update) is built in full once.
+* **One model by default; the stored findings stay (#1486, SCALE-3; `SI_Data_OneModel`).** The one switch is on by default
+  and off is the backup: every part that reads it works as in the release before it moved. What the switch never changes is
+  the stored copy: the finding rows of every kept collection stay in `sidata.Finding` and leave only by the retention
+  (`SI_Data_KeepCollections`), exactly as before, whichever way the switch is set. So switching it off needs no rebuild --
+  the off path finds every row it reads, the readers of a collection whose history does not serve it still have its rows,
+  and a held report's carry, a resend of an earlier collection and an asset merge keep their sources. The storage saving of
+  the one model (trimming `sidata.Finding` to the newest collection and the published one) is a later, separate step that
+  waits for a clean internal run, a history step with no failed or stuck run, and a tested restore of older collections from
+  the history. **The guard** (`tests\pester\SIv3-OneModelGuard.Tests.ps1`, manifest `tests\fixtures\one-model\parts.json`):
+  every part the switch's list names has the base copy of its file (3.1.56) as a fixture, pinned by its git blob id; in
+  processes of their own the base copy and this tree's file give their statements -- every generator of the file, the
+  software-evidence write's calls with their parameters, the changed-set phases' calls -- and off must equal the base byte
+  for byte, while on adds only the part's own new statements (never the base's full write or build beside them, one recorded
+  build per phase). Two exceptions are named in the manifest with their reason: the remediation tasks' full build differs
+  from the base only in white space (blank lines where the on-only parts are empty), so it is compared byte for byte
+  once empty lines and trailing spaces are dropped; and the software-evidence reader, which both ways share, now gives each row its device's time -- the same
+  rows with the switch off, as every row is written again each run -- and is held to the SHA-256 of its text. Nothing else in
+  the engine reads the switch, and the retention never does.
 * **The rolling full check (#1331): every CI is built in full and compared at least once in any 7 consecutive runs.** On top of
   the random sample, every quick build (on) also builds IN FULL and compares one seventh of ALL CIs: a CI's part is fixed
   (`Get-SIDataChangedSetRollExpr`: the first 3 bytes of the SHA-256 of its AssetKey as nvarchar, mod 7 -- unseeded, the same

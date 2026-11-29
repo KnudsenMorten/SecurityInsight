@@ -112,7 +112,7 @@ public sealed class SqlReader : ISqlReader
             var row = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
             for (var i = 0; i < r.FieldCount; i++) row[r.GetName(i)] = r.IsDBNull(i) ? null : r.GetValue(i);
             return ProData.FindingSource.Lists.From(row);
-        }, ct).ConfigureAwait(false);
+        }, parameters, ct).ConfigureAwait(false);
         await using var cmd = cn.CreateCommand();
         cmd.CommandText = sql;
         foreach (var (k, v) in parameters) cmd.Parameters.AddWithValue("@" + k, v ?? DBNull.Value);

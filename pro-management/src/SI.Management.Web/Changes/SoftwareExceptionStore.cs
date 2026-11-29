@@ -209,7 +209,7 @@ WHERE l.CiId = @CiId AND l.Provider = N''mde''', N'@CiId nvarchar(64)', @CiId = 
     public const string EvidenceRowsSql = """
 IF OBJECT_ID(N'sidata.CiLink') IS NOT NULL AND OBJECT_ID(N'sidata.SoftwareEvidenceDevice') IS NOT NULL AND OBJECT_ID(N'sidata.SoftwareEvidence') IS NOT NULL
     EXEC sp_executesql N'SELECT e.DeviceId, e.Vendor, e.Product, e.Version, e.PathType, e.FullPath, e.InstallKind, e.Application, e.ApplicationVendor, e.ApplicationVersion,
-       e.ApplicationSource, e.CollectionTime
+       e.ApplicationSource, s.CollectionTime
 FROM (SELECT DISTINCT LOWER(NativeId) AS DeviceId FROM sidata.CiLink WHERE CiId = @CiId AND Provider = N''mde'') d
 JOIN sidata.SoftwareEvidenceDevice s ON s.DeviceId = d.DeviceId AND s.State = N''read''
 JOIN sidata.SoftwareEvidence e ON e.DeviceId = s.DeviceId

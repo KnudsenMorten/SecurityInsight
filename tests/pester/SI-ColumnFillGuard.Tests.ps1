@@ -233,7 +233,7 @@ Describe 'column-fill guard -- audit #57.1(d)' {
             $before   = $src.Substring(0, $mSnap.Index)
             $lastTry  = $before.LastIndexOf('try {')
             $idxAfter = $mSnap.Index
-            $after    = $src.Substring($idxAfter, [Math]::Min(400, $src.Length - $idxAfter))
+            $after    = $src.Substring($idxAfter, [Math]::Min(900, $src.Length - $idxAfter))   # 900: #1321 adds the slice's merge between the call and its catch (590 chars to the catch at 3.1.57)
 
             $lastTry | Should -BeGreaterThan 0 -Because 'the snapshot must sit inside a try'
             ($idxAfter - $lastTry) | Should -BeLessThan 700 -Because 'the enclosing try must be the guards own, not the distant per-report one'

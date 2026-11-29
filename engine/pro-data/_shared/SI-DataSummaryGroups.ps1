@@ -29,14 +29,15 @@ if (-not (Get-Command -Name Invoke-SISummaryGrouping -ErrorAction SilentlyContin
 
 function Get-SIDataSummaryGroupsSchemaCheckSql {
     <# 1 when the database carries the three tables, every finding column the definition reads and the published collection's view (#1217); else 0. #>
-    "SELECT CASE WHEN OBJECT_ID('sidata.SummaryGroup') IS NOT NULL AND OBJECT_ID('sidata.vPublishedCollection') IS NOT NULL AND OBJECT_ID('sidata.SummaryGroupCounted') IS NOT NULL AND OBJECT_ID('sidata.SummaryGroupState') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'ExemptionId') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'HasExploit') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'RiskRating') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'DepartmentId') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'Category') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'Subcategory') IS NOT NULL AND COL_LENGTH('sidata.Collection', 'ContextAt') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'MitreTactics') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'MitreTechniques') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'ComplianceTags') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'Cvss') IS NOT NULL AND COL_LENGTH('sidata.SummaryGroupState', 'Groupings') IS NOT NULL AND COL_LENGTH('sidata.SummaryGroup', 'AttributesJson') IS NOT NULL AND COL_LENGTH('sidata.SummaryGroupCounted', 'AttributesJson') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'FixRemediation') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'SourceFirstDetected') IS NOT NULL THEN 1 ELSE 0 END"
+    "SELECT CASE WHEN OBJECT_ID('sidata.SummaryGroup') IS NOT NULL AND OBJECT_ID('sidata.vPublishedCollection') IS NOT NULL AND OBJECT_ID('sidata.SummaryGroupCounted') IS NOT NULL AND OBJECT_ID('sidata.SummaryGroupState') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'ExemptionId') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'HasExploit') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'RiskRating') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'DepartmentId') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'Category') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'Subcategory') IS NOT NULL AND COL_LENGTH('sidata.Collection', 'ContextAt') IS NOT NULL AND COL_LENGTH('sidata.Collection', 'ResolvedAt') IS NOT NULL AND COL_LENGTH('sidata.Collection', 'CiLifecycleAt') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'MitreTactics') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'MitreTechniques') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'ComplianceTags') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'Cvss') IS NOT NULL AND COL_LENGTH('sidata.SummaryGroupState', 'Groupings') IS NOT NULL AND COL_LENGTH('sidata.SummaryGroup', 'AttributesJson') IS NOT NULL AND COL_LENGTH('sidata.SummaryGroupCounted', 'AttributesJson') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'FixRemediation') IS NOT NULL AND COL_LENGTH('sidata.Finding', 'SourceFirstDetected') IS NOT NULL THEN 1 ELSE 0 END"
 }
 
 function Get-SIDataSummaryGroupsPendingSql {
     <#
         Complete Detailed collections whose views' columns are derived (risk rating, exploit flag) and whose context is prepared
         (category, subcategory), and whose grouped rows are missing -- new loads and, once, every collection stored before the
-        tables existed -- older than the derive or the prepared context, or built from another definition (@Hash). Never a
+        tables existed -- older than the derive, the prepared context, the departments' resolution (ResolvedAt: the department
+        grouping) or the CI lifecycle's stamp (CiLifecycleAt: the active-CI filter) (#1478), or built from another definition (@Hash). Never a
         retired collection.
         #1217 Shown = 1: a collection the web app can show -- the published one (sidata.vPublishedCollection) and the complete
         one before it, or one newer than the published one (the run's own, published at the end of the run). Those come first
@@ -51,7 +52,7 @@ function Get-SIDataSummaryGroupsPendingSql {
     if (Get-Command -Name Get-SIDataBuildFilter -ErrorAction SilentlyContinue) { $live += Get-SIDataBuildFilter -Alias 'c' }   # #1226
     $pub = "(SELECT TOP (1) pc.CollectionTime FROM sidata.vPublishedCollection AS pc WHERE pc.Kind = N'Detailed')"
     $shown = "CASE WHEN c.CollectionTime >= $pub OR c.CollectionId IN (SELECT TOP ($k) k.CollectionId FROM sidata.Collection AS k WHERE k.Status = 'Complete' AND k.Kind = 'Detailed'$liveK AND k.CollectionTime <= $pub ORDER BY k.CollectionTime DESC) THEN 1 ELSE 0 END"
-    "SELECT c.CollectionId, c.CollectionTime, $shown AS Shown FROM sidata.Collection AS c LEFT JOIN sidata.SummaryGroupState AS s ON s.CollectionId = c.CollectionId WHERE c.Status = 'Complete' AND c.Kind = 'Detailed' AND c.DerivedAt IS NOT NULL AND c.ContextAt IS NOT NULL AND (s.CollectionId IS NULL OR s.BuiltAt < c.DerivedAt OR s.BuiltAt < c.ContextAt OR s.DefinitionHash <> @Hash)$live ORDER BY Shown DESC, c.CollectionTime DESC"
+    "SELECT c.CollectionId, c.CollectionTime, $shown AS Shown FROM sidata.Collection AS c LEFT JOIN sidata.SummaryGroupState AS s ON s.CollectionId = c.CollectionId WHERE c.Status = 'Complete' AND c.Kind = 'Detailed' AND c.DerivedAt IS NOT NULL AND c.ContextAt IS NOT NULL AND (s.CollectionId IS NULL OR s.BuiltAt < c.DerivedAt OR s.BuiltAt < c.ContextAt OR s.BuiltAt < c.ResolvedAt OR s.BuiltAt < c.CiLifecycleAt OR s.DefinitionHash <> @Hash)$live ORDER BY Shown DESC, c.CollectionTime DESC"
 }
 
 function Get-SIDataSummaryGroupsLifecycleSchemaCheckSql {
@@ -125,6 +126,130 @@ function Get-SIDataSummaryGroupsSql {
     param($Plan)
     Invoke-SISummaryGrouping -AsSql -Plan $Plan
 }
+
+# #1480 the finding columns a merge can change for a finding (its asset, and what a later step works out from the asset): a
+# grouping key on one of them matches ANY value (its old value is no longer stored); the asset key itself matches the merged
+# assets; every other key is the finding's own (its load, its own JSON) and matches its value
+$script:SIDataScopedAssetColumn = 'f.AssetKey'
+$script:SIDataScopedAssetBound = @('f.Tier', 'f.DepartmentId', 'f.AssetName', 'f.ExemptionId', 'f.CiLifecycle')
+
+function Get-SIDataSummaryGroupsScopedSql {
+    <#
+        #1480 ONE collection (@CollectionId, @Hash) whose findings a new merge moved (sidata.MergeScope): only the groups the
+        merged assets touch, computed by THE engine statement (Get-SISummaryGroupingSqlText -Changes: its one read of the
+        collection's findings into #f, its per-grouping aggregates over the groups in #ak and its attributes -- word for word)
+        and written in place of those groups' stored rows, in ONE transaction; the state's counts moved by the rows taken out
+        and put in, its time / hash kept. THE TOUCHED GROUPS (#ak), per grouping: the groups of the collection's findings and
+        its stored rows whose keys match a finding on a merged asset (#fx, whatever its CI's lifecycle) -- an asset key when it
+        is a merged asset, a key the asset decides ($script:SIDataScopedAssetBound) any value, every other key its value. So
+        the asset grouping rebuilds the merged assets' groups, a recommendation grouping their recommendations, the tier and
+        department groupings in whole. -1 when the collection's rows are not built of this definition (the run's step builds
+        them). Throws when the engine statement no longer has the parts this one is made of (the collection then takes
+        today's full path; a test holds the parts).
+    #>
+    param($Plan)
+    if (-not $Plan) { $Plan = Get-SISummaryGroupingPlan }
+    $groupings = @($Plan.Groupings)
+    $text = Get-SISummaryGroupingSqlText -Plan $Plan -Groupings $groupings -Changes
+    $life = Get-SISummaryGroupingLifecycleSql
+    $fm = [regex]::Match($text, '(?s)CREATE TABLE #f \(.*?(?=CREATE TABLE #fx \()')
+    $where = 'WHERE f.CollectionId = @CollectionId' + $life + ';'
+    if (-not $fm.Success -or -not $fm.Value.Contains($where) -or -not $fm.Value.Contains('INSERT #f (')) { throw 'the summary groupings statement no longer reads the findings the way the scoped rebuild takes it' }
+    $fBlock = $fm.Value
+    $fxBlock = $fBlock.Replace('CREATE TABLE #f (', 'CREATE TABLE #fx (').Replace('INSERT #f (', 'INSERT #fx (').Replace($where, 'WHERE f.CollectionId = @CollectionId AND f.AssetKey IN (SELECT sa.K FROM #sa AS sa);')
+    $mm = [regex]::Match($text, '(?s)CREATE TABLE #s \(.*?(?=DECLARE @recomputed)')
+    if (-not $mm.Success -or -not $mm.Value.Contains('EXISTS (SELECT 1 FROM #ak AS ak WHERE ak.GroupingId = ')) { throw 'the summary groupings statement no longer computes the groups the way the scoped rebuild takes it' }
+    $middle = $mm.Value
+    $apply = {
+        param($a, $tk, $f)
+        "`r`nCROSS APPLY (SELECT MIN(t.V COLLATE Latin1_General_100_BIN2) COLLATE DATABASE_DEFAULT AS V FROM (SELECT LEFT(LTRIM(RTRIM(ts.[value])), $($f.Max)) AS V FROM STRING_SPLIT($a.x_$($f.Name), N';') AS ts WHERE LTRIM(RTRIM(ts.[value])) <> N'') AS t GROUP BY t.V) AS $tk"
+    }
+    $ak = foreach ($g in $groupings) {
+        $gid = $g.Id.Replace("'", "''")
+        $fExpr = @(); $xExpr = @(); $fApply = ''; $xApply = ''
+        for ($i = 0; $i -lt 3; $i++) {
+            $kf = $g.Keys[$i]
+            if (-not $kf) { $fExpr += "N''"; $xExpr += $null; continue }
+            $fd = $Plan.Fields[$kf]
+            if ($fd.Kind -eq 'tokens') { $fApply = & $apply 'f' 'tk' $fd; $xApply = & $apply 'x' 'xk' $fd; $fExpr += 'tk.V'; $xExpr += 'xk.V' }
+            else { $fExpr += ('f.x_' + $kf); $xExpr += ('x.x_' + $kf) }
+        }
+        $pred = {
+            param([string[]]$c)
+            $assetP = @(); $eq = @()
+            for ($i = 0; $i -lt 3; $i++) {
+                $kf = $g.Keys[$i]; if (-not $kf) { continue }
+                $fd = $Plan.Fields[$kf]
+                if ($fd.Sql -eq $script:SIDataScopedAssetColumn) { $assetP += ("EXISTS (SELECT 1 FROM #sa AS sa WHERE LEFT(LTRIM(RTRIM(sa.K)), {0}) = {1})" -f $fd.Max, $c[$i]) }
+                elseif ($script:SIDataScopedAssetBound -contains $fd.Sql) { }
+                else { $eq += ('{0} = {1}' -f $xExpr[$i], $c[$i]) }
+            }
+            $ex = "EXISTS (SELECT 1 FROM #fx AS x$xApply$(if ($eq.Count) { ' WHERE ' + ($eq -join ' AND ') }))"
+            (@($assetP) + @($ex)) -join ' AND '
+        }
+        $st = @('g.Key1', 'g.Key2', 'g.Key3')
+@"
+INSERT #ak (GroupingId, Key1, Key2, Key3)
+SELECT N'$gid', c.K1, c.K2, c.K3 FROM (
+    SELECT $($fExpr[0]) AS K1, $($fExpr[1]) AS K2, $($fExpr[2]) AS K3 FROM #f AS f$fApply WHERE $(& $pred $fExpr)
+    UNION SELECT g.Key1, g.Key2, g.Key3 FROM sidata.SummaryGroup AS g WHERE g.CollectionId = @CollectionId AND g.GroupingId = N'$gid' AND $(& $pred $st)
+    UNION SELECT g.Key1, g.Key2, g.Key3 FROM sidata.SummaryGroupCounted AS g WHERE g.CollectionId = @CollectionId AND g.GroupingId = N'$gid' AND $(& $pred $st)
+) AS c;
+"@
+    }
+    $mCols = @($Plan.Measures | ForEach-Object { $_.Id })
+    $list = "GroupingId, Key1, Key2, Key3, Label, $($mCols -join ', '), AttributesJson"
+    $gids = (';' + ((@($groupings | ForEach-Object { $_.Id })) -join ';') + ';').Replace("'", "''")
+    $match = 'EXISTS (SELECT 1 FROM #ak AS ak WHERE ak.GroupingId = g.GroupingId AND ak.Key1 = g.Key1 AND ak.Key2 = g.Key2 AND ak.Key3 = g.Key3)'
+@"
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+IF NOT EXISTS (SELECT 1 FROM sidata.SummaryGroupState AS st WHERE st.CollectionId = @CollectionId AND st.DefinitionHash = @Hash AND st.Groupings = N'$gids') BEGIN SELECT CONVERT(int, -1); RETURN; END;
+CREATE TABLE #sa (K NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #sa (K) SELECT ms.FromKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId UNION SELECT ms.ToKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId;
+$fBlock
+$fxBlock
+CREATE TABLE #ak (GroupingId VARCHAR(40) COLLATE DATABASE_DEFAULT NOT NULL, Key1 NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL,
+                  Key2 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, Key3 NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL);
+$($ak -join "`r`n")
+CREATE INDEX ix ON #ak (GroupingId, Key1, Key2, Key3);
+$middle
+DECLARE @findings BIGINT = (SELECT COUNT_BIG(*) FROM #f);
+DECLARE @dg INT, @dc INT, @ig INT, @ic INT;
+BEGIN TRAN;
+DELETE g FROM sidata.SummaryGroup AS g WHERE g.CollectionId = @CollectionId AND $match;
+SET @dg = @@ROWCOUNT;
+INSERT sidata.SummaryGroup (CollectionId, $list)
+SELECT @CollectionId, $list FROM #s WHERE Counted = 0;
+SET @ig = @@ROWCOUNT;
+DELETE g FROM sidata.SummaryGroupCounted AS g WHERE g.CollectionId = @CollectionId AND $match;
+SET @dc = @@ROWCOUNT;
+INSERT sidata.SummaryGroupCounted (CollectionId, $list)
+SELECT @CollectionId, $list FROM #s WHERE Counted = 1;
+SET @ic = @@ROWCOUNT;
+UPDATE sidata.SummaryGroupState SET Groups = Groups - @dg + @ig, CountedGroups = CountedGroups - @dc + @ic, Findings = @findings WHERE CollectionId = @CollectionId;
+COMMIT;
+SELECT @ig;
+"@
+}
+
+function Invoke-SIDataSummaryGroupsScoped {
+    <# #1480 The scoped grouped Summary rows of ONE collection whose findings a new merge moved (Get-SIDataSummaryGroupsScopedSql).
+       Throws on a failure (the collection then takes today's full path). #>
+    param([Parameter(Mandatory)]$Scope, $Plan)
+    $i = $Scope.Invoke
+    if (-not $Plan) { $Plan = Get-SISummaryGroupingPlan }
+    if (([int](& $i (Get-SIDataSummaryGroupsSchemaCheckSql) @{} 'scalar')) -ne 1) { return }
+    & $i (Get-SIDataSummaryGroupsScopedSql -Plan $Plan) @{ CollectionId = [int]$Scope.CollectionId; Hash = $Plan.Hash } 'scalar'
+}
+
+function Register-SIDataScopedStepsSummaryGroups {
+    <# #1480 This file's scoped step (the grouped Summary rows; the lifecycle rows stay today's full step), registered with the
+       scoped re-derive (SI-DataScopedRederive.ps1 calls every Register-SIDataScopedSteps* function once it is loaded). #>
+    if (-not (Get-Command -Name Register-SIDataScopedStep -ErrorAction SilentlyContinue)) { return }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataSummaryGroups' -Block { param($Scope) $null = Invoke-SIDataSummaryGroupsScoped -Scope $Scope }
+}
+Register-SIDataScopedStepsSummaryGroups
 
 function Invoke-SIDataSummaryGroups {
     <#

@@ -149,12 +149,28 @@ function Get-SIRemediationTaskSigExpr {
 }
 
 function Get-SIRemediationTaskSigSql {
-    <# One row per distinct signature of the collection's findings (@CollectionId): SigHash, the fields (c0..cn), N. #>
-    param([Parameter(Mandatory)][string[]]$Fields)
+    <# One row per distinct signature of the collection's findings (@CollectionId): SigHash, the fields (c0..cn), N.
+       #1484 -Changes: only the findings of the CIs this build works out (the carried ones need none). #>
+    param([Parameter(Mandatory)][string[]]$Fields, [switch]$Changes)
     $cols = Get-SIRemediationTaskColumns
     $sel = New-Object 'System.Collections.Generic.List[string]'
     $agg = New-Object 'System.Collections.Generic.List[string]'
     for ($i = 0; $i -lt $Fields.Count; $i++) { $sel.Add(("CONVERT(nvarchar({2}), {0}) AS c{1}" -f $cols[$Fields[$i]], $i, $(if ($Fields[$i] -like 'si_affected_*') { 'max' } else { '4000' }))); $agg.Add(("MAX(x.c{0}) AS c{0}" -f $i)) }
+    if ($Changes) {
+        # #1484 the signature of every finding was worked out ONCE by the change inputs (sidata.RemediationTaskRowStage.SigHash, the
+        # same expression): the same rows grouped by it -- the same MAX of each field over the same findings -- never worked out again
+        return @"
+SET NOCOUNT ON;
+SELECT CONVERT(varchar(64), x.SigHash, 2) AS SigHex, $($agg -join ', '), COUNT_BIG(*) AS N
+FROM (SELECT rs.SigHash, $($sel -join ', ')
+      FROM sidata.RemediationTaskRowStage AS rs
+      JOIN sidata.Finding AS f ON f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId = rs.FindingId
+$(Get-SIRemediationTaskKeyApplySql)
+      WHERE rs.BuildId = CONVERT(uniqueidentifier, @BuildId)$(Get-SIRemediationTaskDirtySql -Collection 'CONVERT(int, @CollectionId)' -Owner 'rs.OwnerKey')) AS x
+GROUP BY x.SigHash
+ORDER BY x.SigHash;
+"@
+    }
     @"
 SET NOCOUNT ON;
 SELECT CONVERT(varchar(64), x.SigHash, 2) AS SigHex, $($agg -join ', '), COUNT_BIG(*) AS N
@@ -412,15 +428,20 @@ function Get-SIRemediationTaskSoftwareSql {
          3. the CIs' Defender device ids aggregated once (one set over CiLink), joined once -- never a list read per row
        The working tables take the collation of the columns they come from (SELECT ... INTO), so DISTINCT and every join compare
        exactly as before. One code path at every size; no cap. #>
+    # #1484 -Changes: only the CIs this build works out (the carried ones keep their tasks; their evidence is not read)
+    param([switch]$Changes)
+    $first = "SELECT DISTINCT LEFT(o.OwnerKey, 450) AS OwnerKey, CONVERT(binary(32), {SIG}) AS SigHash`nINTO #rtsf`nFROM sidata.Finding AS f`n" +
+             (Get-SIRemediationTaskKeyApplySql) + "`nWHERE f.CollectionId = CONVERT(int, @CollectionId) AND f.RaFindingKey IS NOT NULL AND sp.P > 1;"
+    if ($Changes) {
+        # #1484 each finding's signature as the change inputs worked it out once (the same expression), of the CIs built this run
+        $first = "SELECT DISTINCT rs.OwnerKey, rs.SigHash`nINTO #rtsf`nFROM sidata.RemediationTaskRowStage AS rs`nWHERE rs.BuildId = CONVERT(uniqueidentifier, @BuildId)" +
+                 (Get-SIRemediationTaskDirtySql -Collection 'CONVERT(int, @CollectionId)' -Owner 'rs.OwnerKey') + ';'
+    }
     @"
 SET NOCOUNT ON;
 IF OBJECT_ID('tempdb..#rtsf') IS NOT NULL DROP TABLE #rtsf;
 IF OBJECT_ID('tempdb..#rtsu') IS NOT NULL DROP TABLE #rtsu;
-SELECT DISTINCT LEFT(o.OwnerKey, 450) AS OwnerKey, CONVERT(binary(32), {SIG}) AS SigHash
-INTO #rtsf
-FROM sidata.Finding AS f
-$(Get-SIRemediationTaskKeyApplySql)
-WHERE f.CollectionId = CONVERT(int, @CollectionId) AND f.RaFindingKey IS NOT NULL AND sp.P > 1;
+$first
 CREATE CLUSTERED INDEX CX_rtsf ON #rtsf (SigHash);
 SELECT DISTINCT x.OwnerKey, s.Product, s.Vendor, s.Version
 INTO #rtsu
@@ -582,7 +603,9 @@ function Get-SIRemediationTaskBuildSql {
         evidence could not be read -- held as they are. Answers one row: Tasks, Open, Closed, NewlyClosed, Kept, Reopened,
         Links, Findings, NoTask, WriteRanges, Held. -Fields: the signature's fields (Get-SIRemediationTaskSigExpr).
     #>
-    param([Parameter(Mandatory)][string[]]$Fields)
+    param([Parameter(Mandatory)][string[]]$Fields,
+          # #1484 the build from changes (SI_Data_OneModel on): CIs whose inputs did not change are carried (Get-SIRemediationTaskChangeParts)
+          [switch]$Changes)
     $sig = Get-SIRemediationTaskSigExpr -Fields $Fields
     $combo = { param($o, $v, $p, $r) "HASHBYTES('SHA2_256', CONCAT($o, NCHAR(31), ISNULL($v, N''), NCHAR(31), $p, NCHAR(31), $r))" }
     $hashCols = "CONCAT(o.TaskName, NCHAR(31), o.Kind, NCHAR(31), ISNULL(o.Product, N''), NCHAR(31), ISNULL(o.Vendor, N''), NCHAR(31), ISNULL(o.Version, N''), NCHAR(31), ISNULL(o.Application, N''), NCHAR(31), ISNULL(o.ApplicationPaths, N''), NCHAR(31), o.Findings, NCHAR(31), o.Cves, NCHAR(31), ISNULL(o.HighestSeverity, N''), NCHAR(31), ISNULL(CONVERT(nvarchar(40), o.MaxRiskScore, 2), N''), NCHAR(31), ISNULL(CONVERT(nvarchar(4), o.Tier), N''), NCHAR(31), ISNULL(o.CiOwner, N''), NCHAR(31), ISNULL(o.CiDepartment, N''), NCHAR(31), ISNULL(o.CmdbId, N''), NCHAR(31), o.State, NCHAR(31), ISNULL(o.ClosedWhy, N''), NCHAR(31), ISNULL(CONVERT(nvarchar(30), o.ClosedAt, 126), N''), NCHAR(31), CONVERT(nvarchar(30), o.FirstSeen, 126), NCHAR(31), o.ReopenCount, CASE WHEN o.ApplicationVersion IS NULL THEN N'' ELSE CONCAT(NCHAR(31), o.ApplicationVersion) END)"
@@ -613,7 +636,7 @@ INSERT #fo (OwnerKey, FindingId)
 SELECT LEFT(o.OwnerKey, 450), f.FindingId
 FROM sidata.Finding AS f
 {APPLY}
-WHERE f.CollectionId = @c AND f.RaFindingKey IS NOT NULL AND sp.P > 1;
+WHERE f.CollectionId = @c AND f.RaFindingKey IS NOT NULL AND sp.P > 1{CH_FO};
 CREATE CLUSTERED INDEX CX_fo ON #fo (OwnerKey);
 -- the owners whose software evidence could not be read this run (a page of the evidence read failed): UNKNOWN -- held
 CREATE TABLE #hold (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
@@ -622,7 +645,7 @@ INSERT #hold (OwnerKey) SELECT DISTINCT LEFT(j.[value], 450) FROM OPENJSON(ISNUL
 CREATE TABLE #w (Rn INT IDENTITY(1, 1) NOT NULL PRIMARY KEY, OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL UNIQUE);
 INSERT #w (OwnerKey) SELECT x.OwnerKey FROM (SELECT OwnerKey FROM #fo UNION SELECT OwnerKey FROM sidata.RemediationTask WHERE CollectionId = @b
                                              UNION SELECT OwnerKey FROM sidata.RemediationTask WHERE CollectionId = @c
-                                             UNION SELECT OwnerKey FROM sidata.RemediationTaskFinding WHERE CollectionId = @c) AS x ORDER BY x.OwnerKey;
+                                             UNION SELECT OwnerKey FROM sidata.RemediationTaskFinding WHERE CollectionId = @c{CH_W}) AS x ORDER BY x.OwnerKey;
 CREATE TABLE #wk (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
 -- the working tables of ONE range (emptied for each)
 -- the findings of the range: owner, key, signature; Own = this run's own row in a complete report
@@ -695,6 +718,7 @@ CREATE TABLE #cx (TaskId BINARY(32) NOT NULL, Cid INT NOT NULL, FindingId BIGINT
 -- "Within Accepted Lifecycle" only for a collection whose lifecycle rows are written (the key figures' marker, as the pages read it)
 DECLARE @life BIT = 0;
 IF EXISTS (SELECT 1 FROM sidata.KeyFigure AS kf WHERE kf.CollectionId = @c AND kf.Block = N'meta' AND kf.Figure = N'lifecycle_rows') SET @life = 1;
+{CH_DECL}
 -- the run's totals, added up range by range (the CIs of two ranges never overlap)
 DECLARE @nHeldLists INT = 0;
 DECLARE @nTasks INT = 0, @nOpen INT = 0, @nClosed INT = 0, @nNewlyClosed INT = 0, @nKept INT = 0, @nReopened INT = 0, @nFindings INT = 0, @noTask INT = 0,
@@ -714,9 +738,9 @@ BEGIN
     SET @t0 = SYSUTCDATETIME(); SET @tp = @t0;
     TRUNCATE TABLE #wk; TRUNCATE TABLE #f; TRUNCATE TABLE #o; TRUNCATE TABLE #p; TRUNCATE TABLE #l; TRUNCATE TABLE #t; TRUNCATE TABLE #k;
     TRUNCATE TABLE #ls; TRUNCATE TABLE #d; TRUNCATE TABLE #out; TRUNCATE TABLE #cs; TRUNCATE TABLE #cx;
-    INSERT #wk (OwnerKey) SELECT OwnerKey FROM #w WHERE Rn >= @lo AND Rn < @lo + @take;
+{CH_WK}
     INSERT #f
-SELECT f.FindingId, LEFT(o.OwnerKey, 450), k.FKey, {SIG}, f.AssetKey, f.AssetName, COALESCE(NULLIF(f.ContextCmdbName, N''), f.CmdbName),
+SELECT f.FindingId, LEFT(o.OwnerKey, 450), k.FKey, {CH_FSIG}, f.AssetKey, f.AssetName, COALESCE(NULLIF(f.ContextCmdbName, N''), f.CmdbName),
        CASE WHEN k.Typ = N'cve' THEN UPPER(k.FKey) END, f.Title,
        CASE LOWER(LTRIM(RTRIM(f.Severity))) WHEN N'very high' THEN 4 WHEN N'critical' THEN 4 WHEN N'high' THEN 3 WHEN N'medium-high' THEN 2
             WHEN N'medium' THEN 2 WHEN N'moderate' THEN 2 WHEN N'low' THEN 1 ELSE 0 END,
@@ -897,9 +921,11 @@ FROM #out AS o LEFT JOIN #p AS p ON p.TaskId = o.TaskId;
            SUM(CASE WHEN o.Src = N'closed' AND ISNULL(o.ClosedWhy, N'') <> N'fixed' THEN 1 ELSE 0 END)
     FROM #out AS o GROUP BY {CHANNEL_O};
     SET @msO = @msO + DATEDIFF(millisecond, @tp, SYSUTCDATETIME()); SET @tp = SYSUTCDATETIME();
+{CH_PRE}
     BEGIN TRAN;
     DELETE l FROM sidata.RemediationTaskFinding AS l JOIN #wk AS w ON w.OwnerKey = l.OwnerKey WHERE l.CollectionId = @c;
     DELETE t FROM sidata.RemediationTask AS t JOIN #wk AS w ON w.OwnerKey = t.OwnerKey WHERE t.CollectionId = @c;
+{CH_DEL}
     INSERT sidata.RemediationTask (CollectionId, TaskId, OwnerKey, CiId, AssetKey, AssetName, TaskKey, TaskName, Kind, Product, Vendor, Version, Application, ApplicationPaths,
                                    EvidenceAt, Findings, Cves, HighestSeverity, MaxRiskScore, MaxWeightedRisk, Tier, SecurityDomain, DepartmentId, Departments, CiOwner,
                                    CiDepartment, CmdbId, FirstSeen, LastSeen, State, ClosedAt, ClosedWhy, ReopenCount, InThisCollection, RowHash, ChangedAt, SentInScope,
@@ -933,14 +959,16 @@ FROM #out AS o LEFT JOIN #p AS p ON p.TaskId = o.TaskId;
     JOIN #wk AS w ON w.OwnerKey = o.OwnerKey
     LEFT JOIN sidata.Finding AS bf ON bf.CollectionId = @b AND bf.FindingId = pl.FindingId
     WHERE pl.CollectionId = @b;
+{CH_INS}
     -- a carried task written before the risk rating was kept: its highest one from its links (as a built task's)
     UPDATE t SET HighestRiskRating = x.Rating
     FROM sidata.RemediationTask AS t
-    JOIN #wk AS w ON w.OwnerKey = t.OwnerKey
+    JOIN {CH_WKWC} AS w ON w.OwnerKey = t.OwnerKey
     CROSS APPLY (SELECT {RATINGTEXT_X} AS Rating
                  FROM (SELECT MAX({RATINGRANK_L}) AS Rk FROM sidata.RemediationTaskFinding AS l WHERE l.CollectionId = t.CollectionId AND l.TaskId = t.TaskId) AS q) AS x
     WHERE t.CollectionId = @c AND t.HighestRiskRating IS NULL AND t.InThisCollection = 0 AND x.Rating IS NOT NULL;
     COMMIT;
+{CH_POST}
     SET @msW = @msW + DATEDIFF(millisecond, @tp, SYSUTCDATETIME());
     SET @ranges = @ranges + 1;
     IF @take > @maxTake SET @maxTake = @take;
@@ -950,6 +978,7 @@ FROM #out AS o LEFT JOIN #p AS p ON p.TaskId = o.TaskId;
     SET @ms = DATEDIFF(millisecond, @tp, SYSUTCDATETIME());
     SET @take = CASE WHEN @ms < 1000 AND @take < @wn THEN @take * 2 WHEN @ms > 4000 AND @take > 1 THEN @take / 2 ELSE @take END;
 END
+{CH_END}
 IF APPLOCK_TEST(N'public', N'si-remediation-task-build', N'Exclusive', N'Session') = 1 THROW 51277, N'the build lock was lost before the collection was marked -- the next run writes it again', 1;
 -- #1283 the task reports' stored rows, from the collection's final task rows -- written BEFORE the mark, so a collection the
 -- task grids show always has them
@@ -960,8 +989,12 @@ UPDATE sidata.Collection SET RemediationTasksAt = SYSUTCDATETIME(), RemediationT
 SET @ph = @ph + CONCAT(N'findings=', @msF, N';owners+units=', @msU, N';tasks+links=', @msT, N';base-states=', @msB, N';out+hash=', @msO, N';write=', @msW, N';ranges=', @ranges, N';largest-range=', @maxTake, N';');
 SELECT @nTasks AS Tasks, @nOpen AS [Open], @nClosed AS Closed, @nNewlyClosed AS NewlyClosed, @nKept AS Kept, @nReopened AS Reopened,
        (SELECT COUNT(*) FROM sidata.RemediationTaskFinding WHERE CollectionId = @c) AS Links, @nFindings AS Findings, @noTask AS NoTask,
-       @nOwn AS OwnRows, (SELECT COUNT(*) FROM #rep) AS CompleteReports, @states AS LinkStates, @ranges AS WriteRanges, (SELECT COUNT(*) FROM #hold) AS Held, @ph AS BuildPhases, @nHeldLists AS HeldLists;
+       @nOwn AS OwnRows, (SELECT COUNT(*) FROM #rep) AS CompleteReports, @states AS LinkStates, @ranges AS WriteRanges, (SELECT COUNT(*) FROM #hold) AS Held, @ph AS BuildPhases, @nHeldLists AS HeldLists{CH_SEL};
 '@
+    # #1484 the build from changes (SI_Data_OneModel on): carried CIs copied, the rest built as before; off = none of it (every
+    # part below is empty and the statement is the full build, as before)
+    $chp = Get-SIRemediationTaskChangeParts -On:$Changes
+    foreach ($ck in @($chp.Keys)) { $text = $text.Replace('{' + $ck + '}', [string]$chp[$ck]) }
     $rkF = Get-SIRemediationTaskRatingRankSql -Column 'f.RiskRating'
     $text = $text.Replace('{ROLLUP}', (Get-SIRemediationTaskReportsSql)).Replace('{CONTEXT}', (Get-SIRemediationTaskContextSql))
     $text = $text.Replace('{RATINGRANK_F}', $rkF).Replace('{RATINGTEXT_F}', (Get-SIRemediationTaskRatingTextSql -Rank $rkF))
@@ -970,8 +1003,7 @@ SELECT @nTasks AS Tasks, @nOpen AS [Open], @nClosed AS Closed, @nNewlyClosed AS 
     $text = $text.Replace('{SIG}', $sig).Replace('{APPLY}', (Get-SIRemediationTaskKeyApplySql)).Replace('{HASHCOLS}', $hashCols)
     # #1403 a finding's lists are NOT complete: the report says so (si_affected_software_complete false), or its product list fills its
     # column and NO document could be read to read it in full -- never merely because the list is long
-    $cutF = "CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(f.AffectedSoftwareComplete, N'')))) = N'false' THEN 1 WHEN DATALENGTH(f.AffectedProduct) >= 800 AND (SELECT TOP (1) COALESCE(NULLIF(jx.[a], N''), NULLIF(jx.[b], N'')) FROM OPENJSON(CASE WHEN $(Get-SIDataJsonObjectTestSql 'f.DetailJson') THEN f.DetailJson END) WITH ([a] nvarchar(max) N'$.si_affected_product', [b] nvarchar(max) N'$.SI_AffectedProduct') AS jx) IS NULL THEN 1 ELSE 0 END"
-    $text = $text.Replace('{LISTSCUT_F}', $cutF)
+    $text = $text.Replace('{LISTSCUT_F}', (Get-SIRemediationTaskListsCutSql))
     $text = $text.Replace('{COMBO_F}', (& $combo 'f.OwnerKey' 's.Vendor' 's.Product' 's.Version'))
     $text.Replace('{COMBO_P}', (& $combo 'p.OwnerKey' 'p.Vendor' "ISNULL(p.Product, N'')" 'p.Version'))
 }
@@ -1090,7 +1122,9 @@ function Invoke-SIRemediationTaskSignatures {
         (ConvertTo-SIRemediationTaskUnits), written to the build's working rows. Returns @{ Signatures; Units; NoUnit }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [Parameter(Mandatory)][string]$BuildId,
-          [Parameter(Mandatory)][string[]]$Fields, [Parameter(Mandatory)]$Map, $Plan, $ValueMaps, [int]$FlushUnits = 5000)
+          [Parameter(Mandatory)][string[]]$Fields, [Parameter(Mandatory)]$Map, $Plan, $ValueMaps, [int]$FlushUnits = 5000,
+          # #1484 only the signatures of the CIs this build works out
+          [switch]$Changes)
     if ($null -eq $Plan) { $Plan = Get-SIFindingFieldPlan -Map $Map }
     # #1399 (owner 2026-11-26: "memory issues must not be a problem in any step"): the signatures are READ ROW BY ROW and their
     # units written every -FlushUnits -- never every signature of the collection held at once
@@ -1121,7 +1155,7 @@ function Invoke-SIRemediationTaskSignatures {
         }
         if ($st.Out.Count -ge $FlushUnits) { & $flushSig }
     }
-    $null = Invoke-SIRemediationTaskRows -Invoke $Invoke -Sql (Get-SIRemediationTaskSigSql -Fields $Fields) -Params @{ CollectionId = [string]$CollectionId } -OnRow $onRow `
+    $null = Invoke-SIRemediationTaskRows -Invoke $Invoke -Sql (Get-SIRemediationTaskSigSql -Fields $Fields -Changes:$Changes) -Params @{ CollectionId = [string]$CollectionId; BuildId = $BuildId } -OnRow $onRow `
         -OnRetry { $st.Out.Clear(); $st.P = @{ Sig = 0; NoUnit = 0; Last = $null } }
     & $flushSig
     $st.Res
@@ -1184,9 +1218,11 @@ function Invoke-SIRemediationTaskEvidence {
         other pages build as usual. Returns @{ Units; Read; Bundled; Held (the owner keys held); Failed (pages); Error }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [Parameter(Mandatory)][string]$BuildId,
-          [Parameter(Mandatory)][string[]]$Fields, [int]$DevicesPerPage = 500, [scriptblock]$ReadEvidence)
+          [Parameter(Mandatory)][string[]]$Fields, [int]$DevicesPerPage = 500, [scriptblock]$ReadEvidence,
+          # #1484 only the CIs this build works out (the carried ones keep their tasks; their evidence is not read)
+          [switch]$Changes)
     if (-not $ReadEvidence) { $ReadEvidence = { param($Inv, $Ids) Get-SISoftwareEvidence -Invoke $Inv -DeviceIds $Ids } }
-    $sql = (Get-SIRemediationTaskSoftwareSql).Replace('{SIG}', (Get-SIRemediationTaskSigExpr -Fields $Fields))
+    $sql = (Get-SIRemediationTaskSoftwareSql -Changes:$Changes).Replace('{SIG}', (Get-SIRemediationTaskSigExpr -Fields $Fields))
     $res = [pscustomobject]@{ Units = 0; Read = 0; Bundled = 0; Held = (New-Object System.Collections.Generic.List[string]); Failed = 0; Error = '' }
     $cur = @{ Key = $null; Done = $null; Seen = $false }
     $g = { param($r, $n) $x = $r[$n]; if ($x -is [System.DBNull]) { $null } else { $x } }
@@ -1285,6 +1321,565 @@ function Invoke-SIRemediationTaskEvidence {
     $res
 }
 
+#region #1484 THE REMEDIATION TASKS FROM CHANGES (SCALE-3, owner 2026-11-28: "Finish SCALE-3" / "we have only one model now"; the
+# ONE switch SI_Data_OneModel -- on = this, off = the full build exactly as before, kept as the backup; never both in one run).
+# A CI whose inputs did not change since the previous build, and whose previous build changed nothing (Stable), is CARRIED: its
+# rows are copied from the previous build with the per-run fields set exactly as the full build sets them (CollectionId; LastSeen
+# of a task worked out from the collection = the collection's time; a link's FindingId = the newest collection's row of the same
+# content -- the lowest id, as the full build picks it; the closed-task retention applied). Every other CI is built by the
+# statements of the full build, unchanged. THE INPUTS of a CI (Get-SIRemediationTaskInputSql): every value the build reads for it --
+# each finding row (Get-SIRemediationTaskRowHashSql), its lifecycle rows (CiFindingState), its CI row and its assets' departments,
+# its devices' software evidence (trusted only where the evidence write recorded the device's content in that same run), its
+# folded findings -- plus ONE fingerprint of the whole build (statements, code files, field map, value maps, settings): any change
+# = every CI built. THE CHECK, every run: a rotating seventh of the carriable CIs + a random 10 % are built in full instead and
+# compared, every column, with their carry; a difference = the collection is NOT marked, it is built again with every CI in full
+# before it is published, a WARNING (the fix request), and the next run builds in full again.
+
+function Resolve-SIRemediationTaskOneModel {
+    <# The run's SI_Data_OneModel ('on' | 'off') through the ONE shared reader (SI-DataOneModel.ps1). Never throws; on by default. #>
+    param([scriptblock]$Invoke)
+    try {
+        if (-not (Get-Command -Name Read-SIDataOneModelMode -ErrorAction SilentlyContinue)) {
+            $p = Join-Path $PSScriptRoot 'SI-DataOneModel.ps1'
+            if ([IO.File]::Exists($p)) { . $p }
+        }
+        if (Get-Command -Name Read-SIDataOneModelMode -ErrorAction SilentlyContinue) { return [string](Read-SIDataOneModelMode -Invoke $Invoke).Mode }
+    } catch { }
+    'on'
+}
+
+function Get-SIRemediationTaskChangeSchemaSql {
+    <# 1 when the database has what the build from changes needs (the updater adds it); 0 = the full build this run. #>
+    "SELECT CASE WHEN OBJECT_ID('sidata.RemediationTaskBuildInput') IS NOT NULL AND OBJECT_ID('sidata.RemediationTaskCiInput') IS NOT NULL AND OBJECT_ID('sidata.RemediationTaskLinkInput') IS NOT NULL" +
+    " AND OBJECT_ID('sidata.RemediationTaskRowStage') IS NOT NULL AND COL_LENGTH('sidata.RemediationTaskRowStage', 'AssetKey') IS NOT NULL AND COL_LENGTH('sidata.RemediationTaskRowStage', 'SigHash') IS NOT NULL AND COL_LENGTH('sidata.RemediationTaskBuildInput', 'BaseId') IS NOT NULL AND COL_LENGTH('sidata.RemediationTaskBuildInput', 'BuildId') IS NOT NULL AND COL_LENGTH('sidata.RemediationTaskLinkInput', 'FindingId') IS NOT NULL AND COL_LENGTH('sidata.RemediationTaskLinkInput', 'OwnerKey') IS NOT NULL" +
+    " AND COL_LENGTH('sidata.SoftwareEvidenceDevice', 'HashAt') IS NOT NULL AND COL_LENGTH('sidata.SoftwareEvidenceDevice', 'HasBundled') IS NOT NULL AND OBJECT_ID('sidata.FindingEvidence') IS NOT NULL" +
+    " AND OBJECT_ID('sidata.CiFindingState') IS NOT NULL THEN 1 ELSE 0 END;"
+}
+
+function Get-SIRemediationTaskDirtySql {
+    <# PURE. ' AND <the owner is one this build works out>' (RemediationTaskCiInput.Dirty of collection -Collection). #>
+    param([Parameter(Mandatory)][string]$Collection, [string]$Owner = 'LEFT(o.OwnerKey, 450)')
+    " AND EXISTS (SELECT 1 FROM sidata.RemediationTaskCiInput AS dci WHERE dci.CollectionId = $Collection AND dci.OwnerKey = $Owner AND dci.Dirty = 1)"
+}
+
+function Get-SIRemediationTaskListsCutSql {
+    <# PURE. #1403 a finding's lists are NOT complete: the report says so (si_affected_software_complete false), or its product
+       list fills its column and NO document could be read to read it in full -- never merely because the list is long. #>
+    "CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(f.AffectedSoftwareComplete, N'')))) = N'false' THEN 1 WHEN DATALENGTH(f.AffectedProduct) >= 800 AND (SELECT TOP (1) COALESCE(NULLIF(jx.[a], N''), NULLIF(jx.[b], N'')) FROM OPENJSON(CASE WHEN $(Get-SIDataJsonObjectTestSql 'f.DetailJson') THEN f.DetailJson END) WITH ([a] nvarchar(max) N'$.si_affected_product', [b] nvarchar(max) N'$.SI_AffectedProduct') AS jx) IS NULL THEN 1 ELSE 0 END"
+}
+
+function Get-SIRemediationTaskValueSql {
+    <# PURE. One value as exact text for a hash: s text, i whole number / bit, f float (its 8 bytes), d date-time (ISO), b binary
+       (hex); NULL kept apart from every value. #>
+    param([Parameter(Mandatory)][string]$Expr, [Parameter(Mandatory)][ValidateSet('s', 'i', 'f', 'd', 'b')][string]$Type)
+    switch ($Type) {
+        's' { "ISNULL(N'+' + CONVERT(nvarchar(max), $Expr), N'-')" }
+        'i' { "ISNULL(N'+' + CONVERT(nvarchar(40), $Expr), N'-')" }
+        'f' { "ISNULL(N'+' + CONVERT(varchar(20), CONVERT(varbinary(8), $Expr), 2), N'-')" }
+        'd' { "ISNULL(N'+' + CONVERT(varchar(40), $Expr, 126), N'-')" }
+        'b' { "ISNULL(N'+' + CONVERT(varchar(max), $Expr, 2), N'-')" }
+    }
+}
+
+function Get-SIRemediationTaskOutColumns {
+    <# PURE. The columns of the task table (-Table Task) or the link table (-Table Link), in the table's order, with their
+       hash type -- EVERY column (a guard test compares this list with the database catalog). #>
+    param([Parameter(Mandatory)][ValidateSet('Task', 'Link')][string]$Table)
+    $t = 'CollectionId:i TaskId:b OwnerKey:s CiId:s AssetKey:s AssetName:s TaskKey:s TaskName:s Kind:s Product:s Vendor:s Version:s Application:s ApplicationPaths:s EvidenceAt:d Findings:i Cves:i HighestSeverity:s MaxRiskScore:f MaxWeightedRisk:f Tier:i SecurityDomain:s DepartmentId:i Departments:i CiOwner:s CiDepartment:s CmdbId:s FirstSeen:d LastSeen:d State:s ClosedAt:d ClosedWhy:s ReopenCount:i InThisCollection:i RowHash:b ChangedAt:d SentInScope:i TaskKeyHash:b Channel:s HighestRiskRating:s ApplicationVersion:s WhatToDo:s RecommendedUpdate:s RemediationSteps:s CveList:s ExploitAvailable:i EndOfSupport:s EndOfSupportDate:d DueDate:d FirstDetected:d WithinAcceptedLifecycle:s DetectedPaths:s AssetType:s AssetOs:s AssetIp:s AssetEnvironment:s InternetExposed:i AlsoReportedBy:s ContextHash:b SoftwareListsComplete:s'
+    $l = 'CollectionId:i TaskId:b FindingKey:s OwnerKey:s FindingId:i Cve:s Title:s Severity:s RiskScore:f Version:s InThisCollection:i SentInScope:i Category:s Subcategory:s RiskRating:s SecurityDomain:s WeightedRisk:f Tier:i'
+    $src = $(if ($Table -eq 'Task') { $t } else { $l })
+    foreach ($x in $src.Split(' ')) { $p = $x.Split(':'); [pscustomobject]@{ Name = $p[0]; Type = $p[1] } }
+}
+
+function Get-SIRemediationTaskDiffSql {
+    <# PURE. INSERT #dd (OwnerKey): the owners of -Owners (a table or query with OwnerKey) whose task or link rows differ between
+       side A and side B (-TaskA / -TaskB / -LinkA / -LinkB: 'table|condition', the condition with {0} for the alias) -- EXACT
+       (binary collation; NULL equal to NULL only; every column but CollectionId), row by row on the rows' own keys (TaskId; TaskId
+       + FindingKey): a row on one side only, or a row whose columns differ. -Loose (the "changed nothing" test of a CI's build
+       against its base): also without the per-run fields -- the LastSeen of a task worked out from the collection and a link's
+       FindingId. No hashing and no sort of whole sets: each row is compared with its counterpart found by key. #>
+    param([Parameter(Mandatory)][string]$Owners, [Parameter(Mandatory)][string]$TaskA, [Parameter(Mandatory)][string]$TaskB,
+          [Parameter(Mandatory)][string]$LinkA, [Parameter(Mandatory)][string]$LinkB, [switch]$Loose)
+    $cols = {
+        param([string]$Table, [string]$A)
+        $out = New-Object System.Collections.Generic.List[string]
+        foreach ($c in @(Get-SIRemediationTaskOutColumns -Table $Table)) {
+            if ($c.Name -eq 'CollectionId') { continue }
+            if ($Loose -and $Table -eq 'Link' -and $c.Name -eq 'FindingId') { continue }
+            $e = $A + '.' + $c.Name
+            if ($Loose -and $Table -eq 'Task' -and $c.Name -eq 'LastSeen') { $e = "CASE WHEN $A.InThisCollection = 1 THEN NULL ELSE $A.LastSeen END" }
+            if ($c.Type -eq 's') { $e = $e + ' COLLATE Latin1_General_BIN2' }
+            $out.Add($e)
+        }
+        $out -join ', '
+    }
+    $one = {
+        param([string]$Table, [string]$SideA, [string]$SideB, [string]$Key)
+        $a = $SideA.Split('|'); $b = $SideB.Split('|')
+        $wa = $a[1] -f 'a'; $wb = $b[1] -f 'b'; $wb2 = $b[1] -f 'z'; $wa2 = $a[1] -f 'z'
+        $on = $(if ($Key -eq 'Task') { 'b.TaskId = a.TaskId' } else { 'b.TaskId = a.TaskId AND b.FindingKey = a.FindingKey' })
+        $onz = $(if ($Key -eq 'Task') { 'z.TaskId = b.TaskId' } else { 'z.TaskId = b.TaskId AND z.FindingKey = b.FindingKey' })
+        $ca = & $cols $Table 'a'; $cb = & $cols $Table 'b'
+        "    INSERT #dd (OwnerKey) SELECT a.OwnerKey FROM $($a[0]) AS a LEFT JOIN $($b[0]) AS b ON $on AND $wb`n" +
+        "    WHERE $wa AND EXISTS (SELECT 1 FROM $Owners AS ow WHERE ow.OwnerKey = a.OwnerKey) AND (b.TaskId IS NULL OR EXISTS (SELECT $ca EXCEPT SELECT $cb));`n" +
+        "    INSERT #dd (OwnerKey) SELECT b.OwnerKey FROM $($b[0]) AS b`n" +
+        "    WHERE $wb AND EXISTS (SELECT 1 FROM $Owners AS ow WHERE ow.OwnerKey = b.OwnerKey) AND NOT EXISTS (SELECT 1 FROM $($a[0]) AS z WHERE $onz AND $wa2);"
+    }
+    (& $one 'Task' $TaskA $TaskB 'Task') + "`n" + (& $one 'Link' $LinkA $LinkB 'Link')
+}
+
+function Get-SIRemediationTaskRowHashSql {
+    <# PURE. The SHA-256 of ONE finding row f as the build reads it (the key parts sp / o / k of Get-SIRemediationTaskKeyApplySql,
+       sg.SigHash -- its signature, worked out once -- #rep, @c and @life in scope): every column of #f and of the task's context,
+       whether its report is complete this run (Own), its lifecycle-risk mark and the evidence folded onto it. Each text value is
+       hashed on its own (never one long text that could be cut), NULL kept apart from ''. A guard test requires every finding
+       column the build and its context read to be here. #>
+    param([Parameter(Mandatory)][string[]]$Fields)
+    $h = { param($e) "ISNULL(CONVERT(varchar(64), HASHBYTES('SHA2_256', $e), 2), '-')" }
+    # the text columns in GROUPS whose longest possible text stays under 4,000 characters (a CONCAT without a MAX value is cut
+    # there -- never reached), each group hashed once; the long ones (FixRemediation 4,000, FixRemediationFull MAX) on their own
+    $v = { param($e) "ISNULL(N'+' + $e, N'-')" }
+    $grp = { param([string[]]$c) & $h ("CONCAT(N'', " + (($c | ForEach-Object { & $v $_ }) -join ', NCHAR(31), ') + ')') }
+    $parts = New-Object System.Collections.Generic.List[string]
+    # (900 + 256 + 256 + 14 + 400 x 4 + 100 + 30 + 128 + 256 = 3,540, plus the separators)
+    $parts.Add((& $grp @('f.RaFindingKey', 'f.ConfigurationId', 'k.FKey', 'k.Typ', 'f.AssetKey', 'f.AssetName', 'f.ContextCmdbName', 'f.CmdbName', 'f.Cve', 'f.Severity', 'f.SecurityDomain', 'f.ReportName')))
+    # (1,000 + 16 + 256 + 256 + 2,000 + 8 = 3,536)
+    $parts.Add((& $grp @('f.Title', 'f.RiskRating', 'f.Category', 'f.Subcategory', 'f.FixRecommendedUpdate', 'f.AffectedSoftwareComplete')))
+    # (400 + 400 = 800)
+    $parts.Add((& $grp @('f.EosStatus', 'f.AffectedProduct')))
+    foreach ($c in 'f.FixRemediation', 'f.FixRemediationFull') { $parts.Add((& $h $c)) }
+    # the signature: the grouping rule's fields (Get-SIRemediationTaskSigExpr, worked out once into sg.SigHash)
+    $parts.Add("CONVERT(varchar(64), sg.SigHash, 2)")
+    foreach ($c in 'f.RiskScore', 'f.RiskScoreWeighted') { $parts.Add(("ISNULL(CONVERT(varchar(20), CONVERT(varbinary(8), {0}), 2), '-')" -f $c)) }
+    foreach ($c in 'f.Tier', 'f.DepartmentId', 'f.HasExploit', 'f.ExemptionId') { $parts.Add(("ISNULL(CONVERT(varchar(30), {0}), '-')" -f $c)) }
+    foreach ($c in 'f.CarriedFrom', 'f.EosDate', 'f.FixDueDate', 'f.SourceFirstDetected') { $parts.Add(("ISNULL(CONVERT(varchar(40), {0}, 126), '-')" -f $c)) }
+    $parts.Add("CASE WHEN f.CarriedFrom IS NULL AND EXISTS (SELECT 1 FROM #rep AS r WHERE r.ReportName = f.ReportName) THEN 'own' ELSE '-' END")
+    $parts.Add(("CONVERT(varchar(1), {0})" -f (Get-SIRemediationTaskListsCutSql)))
+    $parts.Add("CASE WHEN @life = 1 AND EXISTS (SELECT 1 FROM sidata.FindingLifecycleRisk AS lr WHERE lr.CollectionId = @c AND lr.FindingId = f.FindingId) THEN 'life' ELSE '-' END")
+    $s = { param($e) Get-SIRemediationTaskValueSql -Expr $e -Type 's' }
+    $parts.Add("ISNULL(CONVERT(varchar(64), (SELECT HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), z.H, 2)), '') WITHIN GROUP (ORDER BY z.H)) FROM (SELECT HASHBYTES('SHA2_256', CONCAT($(& $s 'e.OwnKey'), NCHAR(31), $(& $s 'e.ReportName'), NCHAR(31), $(& $s 'e.Title'), NCHAR(31), $(& $s 'e.ConfigurationId'))) AS H FROM sidata.FindingEvidence AS e WHERE e.CollectionId = @c AND e.CanonicalKey = f.RaFindingKey) AS z), 2), '-')")
+    "HASHBYTES('SHA2_256', CONCAT('', " + ($parts -join ", '|', ") + '))'
+}
+
+function Get-SIRemediationTaskInputSql {
+    <#
+        #1484 THE INPUTS of collection @CollectionId's CIs over its base @BaseId, for build @BuildId: every finding row's content
+        (sidata.RemediationTaskRowStage), each CI's InputHash, and which CIs are carried (Dirty = 0), built (Dirty = 1) or built
+        as the check (Sample = 1) -- written to sidata.RemediationTaskCiInput. A CI is carried only when the base was built from
+        changes with the same @Fingerprint and lifecycle marker and no difference in its check, the CI's InputHash equals the
+        base's, the base's build of it changed nothing (Stable) and every link of the base finds its finding row again.
+        @Force = 1: every CI built. Answers Owners, Carry, Sampled, Why (why every CI is built; NULL = from changes), Life.
+    #>
+    param([Parameter(Mandatory)][string[]]$Fields)
+    $s = { param($e) Get-SIRemediationTaskValueSql -Expr $e -Type 's' }
+    $text = @'
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+DECLARE @c INT = CONVERT(int, @CollectionId), @b INT = TRY_CONVERT(int, NULLIF(@BaseId, N'')), @bid UNIQUEIDENTIFIER = CONVERT(uniqueidentifier, @BuildId),
+        @fp BINARY(32) = CONVERT(binary(32), @Fingerprint, 2), @forceAll BIT = CONVERT(bit, @Force), @sampleAll BIT = CONVERT(bit, ISNULL(NULLIF(@CheckAll, N''), N'0'));
+DECLARE @ct DATETIME2(3) = (SELECT CollectionTime FROM sidata.Collection WHERE CollectionId = @c);
+-- the reports of this collection that are COMPLETE (exactly as the build lists them)
+DECLARE @runOk BIT = ISNULL((SELECT CASE WHEN NULLIF(x.RaPartialReason, N'') IS NULL OR x.RaPartialScope = N'reports' THEN 1 ELSE 0 END FROM sidata.Collection AS x WHERE x.CollectionId = @c), 0);
+CREATE TABLE #rep (ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+IF @runOk = 1 AND OBJECT_ID('sidata.RaReportStatus') IS NOT NULL
+    INSERT #rep (ReportName) SELECT DISTINCT s.ReportName FROM sidata.RaReportStatus AS s WHERE s.CollectionTime = @ct AND s.Grain = N'Detailed' AND s.State = N'Complete';
+DECLARE @life BIT = 0;
+IF EXISTS (SELECT 1 FROM sidata.KeyFigure AS kf WHERE kf.CollectionId = @c AND kf.Block = N'meta' AND kf.Figure = N'lifecycle_rows') SET @life = 1;
+-- every finding row's content, once
+DECLARE @ph NVARCHAR(400) = N'', @pt DATETIME2(3) = SYSUTCDATETIME();
+DELETE FROM sidata.RemediationTaskRowStage WHERE BuildId = @bid;
+-- (and its signature, worked out ONCE here -- the build, the signatures and the software units read it from here)
+INSERT sidata.RemediationTaskRowStage (BuildId, FindingId, OwnerKey, FindingKey, AssetKey, SigHash, RowHash)
+SELECT @bid, f.FindingId, LEFT(o.OwnerKey, 450), k.FKey, f.AssetKey, sg.SigHash, {ROWHASH}
+FROM sidata.Finding AS f
+{APPLY}
+CROSS APPLY (SELECT CONVERT(binary(32), {SIG}) AS SigHash) AS sg
+WHERE f.CollectionId = @c AND f.RaFindingKey IS NOT NULL AND sp.P > 1;
+SET @ph = @ph + CONCAT(N'rows=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+-- the CIs: the build's own list (this collection's findings, the base's tasks, what this collection already has)
+CREATE TABLE #ow (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, H BINARY(32) NULL, Ok BIT NOT NULL DEFAULT 0, Smp BIT NOT NULL DEFAULT 0);
+INSERT #ow (OwnerKey) SELECT x.OwnerKey FROM (SELECT OwnerKey FROM sidata.RemediationTaskRowStage WHERE BuildId = @bid UNION SELECT OwnerKey FROM sidata.RemediationTask WHERE CollectionId = @b
+                                              UNION SELECT OwnerKey FROM sidata.RemediationTask WHERE CollectionId = @c
+                                              UNION SELECT OwnerKey FROM sidata.RemediationTaskFinding WHERE CollectionId = @c) AS x;
+SET @ph = @ph + CONCAT(N'owners=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+-- each CI's parts, each an order-free SHA-256: R its rows, S its lifecycle rows, C its CI row, A its assets' departments,
+-- D its devices' evidence, F the findings folded on it
+CREATE TABLE #pc (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, Part CHAR(1) NOT NULL, H BINARY(32) NULL);
+INSERT #pc (OwnerKey, Part, H)
+SELECT MAX(rs.OwnerKey), 'R', HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), rs.RowHash, 2)), '') WITHIN GROUP (ORDER BY rs.RowHash))
+FROM sidata.RemediationTaskRowStage AS rs WHERE rs.BuildId = @bid GROUP BY rs.OwnerKey;
+SET @ph = @ph + CONCAT(N'rowparts=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+INSERT #pc (OwnerKey, Part, H)
+SELECT MAX(q.OwnerKey), 'S', HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), q.P, 2)), '') WITHIN GROUP (ORDER BY q.P))
+FROM (SELECT st.OwnerKey, HASHBYTES('SHA2_256', CONCAT({ST_FK}, NCHAR(31), {ST_STATE}, NCHAR(31), {ST_REASON}, NCHAR(31), {ST_DUE})) AS P
+      -- only the lifecycle rows the build reads: the keys of this collection's findings (their due date, the closes) and the
+      -- keys of the base's links (whether they closed; the context of a carried task) -- never every closed key kept for the retention
+      FROM (SELECT rs.OwnerKey, rs.FindingKey FROM sidata.RemediationTaskRowStage AS rs WHERE rs.BuildId = @bid
+            UNION SELECT bl.OwnerKey, bl.FindingKey FROM sidata.RemediationTaskFinding AS bl WHERE bl.CollectionId = @b) AS kk
+      JOIN sidata.CiFindingState AS st ON st.OwnerKey = kk.OwnerKey AND st.FindingKey = kk.FindingKey) AS q
+GROUP BY q.OwnerKey;
+SET @ph = @ph + CONCAT(N'lifecycle=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+INSERT #pc (OwnerKey, Part, H)
+SELECT ow.OwnerKey, 'C', HASHBYTES('SHA2_256', CONCAT(N'', {CI_COLS}))
+FROM #ow AS ow LEFT JOIN sidata.Ci AS c ON ow.OwnerKey NOT LIKE N'asset:%' AND c.CiId = LEFT(ow.OwnerKey, 64);
+SET @ph = @ph + CONCAT(N'ci=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+INSERT #pc (OwnerKey, Part, H)
+SELECT MAX(q.OwnerKey), 'A', HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), q.P, 2)), '') WITHIN GROUP (ORDER BY q.P))
+FROM (SELECT DISTINCT d0.OwnerKey, HASHBYTES('SHA2_256', CONCAT({RS_ASSET}, NCHAR(31), {AD_DEPT})) AS P
+      FROM (SELECT DISTINCT rs.OwnerKey, rs.AssetKey FROM sidata.RemediationTaskRowStage AS rs WHERE rs.BuildId = @bid) AS d0 LEFT JOIN sidata.Asset AS ad ON ad.AssetKey = d0.AssetKey) AS q
+
+GROUP BY q.OwnerKey;
+SET @ph = @ph + CONCAT(N'assets=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+-- the devices: the CI's Defender devices (CiLink), or the device of an 'asset:' owner; each one's evidence state, its content
+-- (only when the evidence write recorded it in that same run -- else never equal), and its run when it holds a bundled copy
+INSERT #pc (OwnerKey, Part, H)
+SELECT MAX(q.OwnerKey), 'D', HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), q.P, 2)), '') WITHIN GROUP (ORDER BY q.P))
+FROM (SELECT d.OwnerKey, HASHBYTES('SHA2_256', CONCAT(d.Dev, NCHAR(31), ISNULL(s.State, N'none'), NCHAR(31),
+             CASE WHEN s.DeviceId IS NULL THEN N'' WHEN s.HashAt = s.CollectionTime THEN ISNULL(CONVERT(varchar(64), s.ContentHash, 2), N'-') ELSE CONVERT(nvarchar(36), NEWID()) END, NCHAR(31),
+             CASE WHEN s.DeviceId IS NOT NULL AND ISNULL(s.HasBundled, 1) = 1 THEN CONVERT(varchar(40), s.CollectionTime, 126) ELSE N'' END)) AS P
+      FROM (SELECT DISTINCT ow.OwnerKey, LEFT(LOWER(LTRIM(RTRIM(l.NativeId))), 64) AS Dev FROM #ow AS ow JOIN sidata.CiLink AS l ON l.CiId = ow.OwnerKey AND l.Provider = N'mde'
+            UNION SELECT ow.OwnerKey, LEFT(LOWER(SUBSTRING(ow.OwnerKey, 7, 450)), 64) FROM #ow AS ow WHERE ow.OwnerKey LIKE N'asset:%') AS d
+      LEFT JOIN sidata.SoftwareEvidenceDevice AS s ON s.DeviceId = d.Dev) AS q
+GROUP BY q.OwnerKey;
+SET @ph = @ph + CONCAT(N'devices=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+INSERT #pc (OwnerKey, Part, H)
+SELECT MAX(q.OwnerKey), 'F', HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), q.P, 2)), '') WITHIN GROUP (ORDER BY q.P))
+FROM (SELECT LEFT(e.OwnKey, CASE WHEN CHARINDEX(N'|', e.OwnKey) > 1 THEN CHARINDEX(N'|', e.OwnKey) - 1 ELSE 0 END) AS OwnerKey,
+             HASHBYTES('SHA2_256', CONCAT({FE_OWN}, NCHAR(31), {FE_CAN}, NCHAR(31), {FE_REP}, NCHAR(31), {FE_TITLE}, NCHAR(31), {FE_CONF})) AS P
+      FROM sidata.FindingEvidence AS e WHERE e.CollectionId = @c AND CHARINDEX(N'|', e.OwnKey) > 1) AS q
+GROUP BY q.OwnerKey;
+SET @ph = @ph + CONCAT(N'folded=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+CREATE CLUSTERED INDEX CX_pc ON #pc (OwnerKey);
+UPDATE ow SET H = HASHBYTES('SHA2_256', ISNULL((SELECT STRING_AGG(CONVERT(varchar(max), CONCAT(pc.Part, ISNULL(CONVERT(varchar(64), pc.H, 2), N'-'))), '|') WITHIN GROUP (ORDER BY pc.Part, pc.H)
+                                               FROM #pc AS pc WHERE pc.OwnerKey = ow.OwnerKey), ''))
+FROM #ow AS ow;
+SET @ph = @ph + CONCAT(N'combine=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+-- the whole build from changes, or why not
+DECLARE @why NVARCHAR(200) = NULL;
+IF @forceAll = 1 SET @why = N'every CI is built this run (asked for)';
+ELSE IF @b IS NULL SET @why = N'there is no previous build';
+ELSE IF NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskBuildInput WHERE CollectionId = @b) SET @why = N'the previous build was a full build';
+ELSE IF EXISTS (SELECT 1 FROM sidata.RemediationTaskBuildInput WHERE CollectionId = @b AND Fingerprint <> @fp) SET @why = N'what the build produces changed (an update, the field map, the value maps or a setting)';
+ELSE IF EXISTS (SELECT 1 FROM sidata.RemediationTaskBuildInput WHERE CollectionId = @b AND Life <> @life) SET @why = N'the lifecycle marker of the collection changed';
+ELSE IF EXISTS (SELECT 1 FROM sidata.RemediationTaskBuildInput WHERE CollectionId = @b AND Differences > 0) SET @why = N'the previous build found a difference in its check';
+-- the build that wrote the base: its working rows (each finding's content) are kept until the next build has read them
+DECLARE @bbid UNIQUEIDENTIFIER = (SELECT BuildId FROM sidata.RemediationTaskBuildInput WHERE CollectionId = @b);
+IF @why IS NULL AND @bbid IS NULL SET @why = N'the previous build kept no working rows';
+IF @why IS NULL
+    UPDATE ow SET Ok = 1
+    FROM #ow AS ow JOIN sidata.RemediationTaskCiInput AS bi ON bi.CollectionId = @b AND bi.OwnerKey = ow.OwnerKey
+    WHERE bi.InputHash = ow.H AND (bi.Stable = 1 OR bi.Stable IS NULL)
+      -- every link of the base worked out from its collection finds its finding row again (it always does when the rows are equal)
+      AND NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskFinding AS bl
+                      WHERE bl.CollectionId = @b AND bl.OwnerKey = ow.OwnerKey AND bl.InThisCollection = 1
+                        AND NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskLinkInput AS li
+                                        JOIN sidata.RemediationTaskRowStage AS brs ON brs.BuildId = @bbid AND brs.FindingId = li.FindingId
+                                        JOIN sidata.RemediationTaskRowStage AS rs ON rs.BuildId = @bid AND rs.OwnerKey = bl.OwnerKey AND rs.FindingKey = li.FindingKey AND rs.RowHash = brs.RowHash
+                                        WHERE li.CollectionId = @b AND li.TaskId = bl.TaskId AND li.FindingKey = bl.FindingKey));
+-- #1484 WHETHER THE BASE'S BUILD OF A CI CHANGED NOTHING (Stable), decided here -- lazily, and only for a CI whose inputs did not
+-- change: the base's rows against the rows of the build before it (BuildInput.BaseId), exactly, without the per-run fields. A
+-- CI that differs (or whose earlier build is not there to compare with) is built, and the answer is kept on the base's inputs.
+IF @why IS NULL
+BEGIN
+    DECLARE @bb INT = (SELECT BaseId FROM sidata.RemediationTaskBuildInput WHERE CollectionId = @b);
+    IF OBJECT_ID('tempdb..#lz') IS NOT NULL DROP TABLE #lz;
+    IF OBJECT_ID('tempdb..#dd') IS NOT NULL DROP TABLE #dd;
+    CREATE TABLE #lz (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+    CREATE TABLE #dd (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL);
+    INSERT #lz (OwnerKey) SELECT ow.OwnerKey FROM #ow AS ow JOIN sidata.RemediationTaskCiInput AS bi ON bi.CollectionId = @b AND bi.OwnerKey = ow.OwnerKey
+    WHERE ow.Ok = 1 AND bi.Stable IS NULL;
+    IF @bb IS NULL INSERT #dd (OwnerKey) SELECT OwnerKey FROM #lz;
+    ELSE
+    BEGIN
+{LAZY}
+    END
+    UPDATE bi SET Stable = CASE WHEN EXISTS (SELECT 1 FROM #dd AS d WHERE d.OwnerKey = bi.OwnerKey) THEN 0 ELSE 1 END
+    FROM sidata.RemediationTaskCiInput AS bi JOIN #lz AS z ON z.OwnerKey = bi.OwnerKey WHERE bi.CollectionId = @b;
+    UPDATE ow SET Ok = 0 FROM #ow AS ow WHERE EXISTS (SELECT 1 FROM #dd AS d WHERE d.OwnerKey = ow.OwnerKey);
+END
+SET @ph = @ph + CONCAT(N'stable=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+-- THE CHECK: a rotating seventh of the carriable CIs and a random 10 % are built in full and compared with their carry
+UPDATE #ow SET Smp = 1 WHERE Ok = 1 AND (@sampleAll = 1 OR ABS(CHECKSUM(HASHBYTES('SHA2_256', OwnerKey))) % 7 = @c % 7 OR ABS(CHECKSUM(NEWID())) % 10 = 0);
+DELETE FROM sidata.RemediationTaskCiInput WHERE CollectionId = @c;
+INSERT sidata.RemediationTaskCiInput (CollectionId, OwnerKey, InputHash, Dirty, Sample)
+SELECT @c, OwnerKey, H, CASE WHEN Ok = 1 AND Smp = 0 THEN 0 ELSE 1 END, Smp FROM #ow;
+SET @ph = @ph + CONCAT(N'decide=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
+SELECT COUNT(*) AS Owners, ISNULL(SUM(CASE WHEN Ok = 1 AND Smp = 0 THEN 1 ELSE 0 END), 0) AS Carry, ISNULL(SUM(CONVERT(int, Smp)), 0) AS Sampled, @why AS Why, @life AS Life, @ph AS Phases FROM #ow;
+DROP TABLE #pc; DROP TABLE #ow; DROP TABLE #rep;
+IF OBJECT_ID('tempdb..#lz') IS NOT NULL DROP TABLE #lz;
+IF OBJECT_ID('tempdb..#dd') IS NOT NULL DROP TABLE #dd;
+'@
+    $ciCols = New-Object System.Collections.Generic.List[string]
+    foreach ($c in 'CiId', 'Lifecycle', 'Owner', 'Department', 'CmdbId', 'AssetType', 'OsName', 'OsVersion', 'IpAddress', 'Environment', 'CmdbEnvironment', 'ServiceEnvironment') { $ciCols.Add((& $s ('c.' + $c))) }
+    $ciCols.Add((Get-SIRemediationTaskValueSql -Expr 'c.InternetExposed' -Type 'i'))
+    $text = $text.Replace('{CI_COLS}', ($ciCols -join ', NCHAR(31), '))
+    $text = $text.Replace('{ST_FK}', (& $s 'st.FindingKey')).Replace('{ST_STATE}', (& $s 'st.State')).Replace('{ST_REASON}', (& $s 'st.CloseReason')).Replace('{ST_DUE}', (Get-SIRemediationTaskValueSql -Expr 'st.DueAt' -Type 'd'))
+    $text = $text.Replace('{RS_ASSET}', (& $s 'd0.AssetKey')).Replace('{AD_DEPT}', (Get-SIRemediationTaskValueSql -Expr 'ad.DepartmentId' -Type 'i'))
+    $text = $text.Replace('{FE_OWN}', (& $s 'e.OwnKey')).Replace('{FE_CAN}', (& $s 'e.CanonicalKey')).Replace('{FE_REP}', (& $s 'e.ReportName')).Replace('{FE_TITLE}', (& $s 'e.Title')).Replace('{FE_CONF}', (& $s 'e.ConfigurationId'))
+    $lazy = Get-SIRemediationTaskDiffSql -Owners '#lz' -TaskA 'sidata.RemediationTask|{0}.CollectionId = @b' -TaskB 'sidata.RemediationTask|{0}.CollectionId = @bb' `
+        -LinkA 'sidata.RemediationTaskFinding|{0}.CollectionId = @b' -LinkB 'sidata.RemediationTaskFinding|{0}.CollectionId = @bb' -Loose
+    $text = $text.Replace('{LAZY}', $lazy)
+    $text.Replace('{ROWHASH}', (Get-SIRemediationTaskRowHashSql -Fields $Fields)).Replace('{APPLY}', (Get-SIRemediationTaskKeyApplySql)).Replace('{SIG}', (Get-SIRemediationTaskSigExpr -Fields $Fields))
+}
+
+function Get-SIRemediationTaskChangeParts {
+    <#
+        PURE. The parts of the build (Get-SIRemediationTaskBuildSql) that make it a build from changes (-On); without -On every
+        part is the full build's own text (CH_WK its range line, CH_WKWC #wk, CH_FSIG the signature expression) and the statement
+        is the full build, as before. With -On: the ranges hold only the CIs built this run (the carried ones are taken out of the
+        list); the CIs of the check are built AND projected from the base, and compared exactly after their write; the carried CIs
+        are copied from the base ONCE for the whole collection, one statement per table, after the last range (the collection is
+        not marked yet, so nothing reads it half-copied); whether a built CI changed nothing is decided by the next build.
+    #>
+    param([switch]$On)
+    $wkFull = '    INSERT #wk (OwnerKey) SELECT OwnerKey FROM #w WHERE Rn >= @lo AND Rn < @lo + @take;'
+    if (-not $On) {
+        return [ordered]@{ CH_FO = ''; CH_W = ''; CH_DECL = ''; CH_WK = $wkFull; CH_PRE = ''; CH_DEL = ''; CH_INS = ''; CH_WKWC = '#wk'; CH_POST = ''; CH_END = ''; CH_SEL = ''; CH_FSIG = '{SIG}' }
+    }
+    $tc = @(Get-SIRemediationTaskOutColumns -Table Task); $lc = @(Get-SIRemediationTaskOutColumns -Table Link)
+    $tNames = ($tc | ForEach-Object { $_.Name }) -join ', '; $lNames = ($lc | ForEach-Object { $_.Name }) -join ', '
+    $tExpr = ($tc | ForEach-Object { switch ($_.Name) { 'CollectionId' { '@c' } 'LastSeen' { 'CASE WHEN t.InThisCollection = 1 THEN @ct ELSE t.LastSeen END' } default { 't.' + $_ } } }) -join ', '
+    $lExpr = ($lc | ForEach-Object { switch ($_.Name) { 'CollectionId' { '@c' } 'FindingId' { 'CASE WHEN l.InThisCollection = 1 THEN rm.FindingId END' } default { 'l.' + $_ } } }) -join ', '
+    $keepT = "(t.State = N'open' OR t.ClosedAt >= DATEADD(day, -@keep, @ct))"
+    $chT = Get-SIRemediationTaskChannelSql -Kind 't.Kind'
+    $sel = ', @nCarried AS Carried, @nBuilt AS Built, @nSampled AS Sampled, @nDiff AS SampleDiff'
+    $check = Get-SIRemediationTaskDiffSql -Owners '(SELECT OwnerKey FROM #cp WHERE Carry = 0)' -TaskA 'sidata.RemediationTask|{0}.CollectionId = @c' -TaskB '#pj|1 = 1' `
+        -LinkA 'sidata.RemediationTaskFinding|{0}.CollectionId = @c' -LinkB '#pjl|1 = 1'
+    $final = 'SELECT @nTasks AS Tasks, @nOpen AS [Open], @nClosed AS Closed, @nNewlyClosed AS NewlyClosed, @nKept AS Kept, @nReopened AS Reopened,' +
+             ' (SELECT COUNT(*) FROM sidata.RemediationTaskFinding WHERE CollectionId = @c) AS Links, @nFindings AS Findings, @noTask AS NoTask,' +
+             ' @nOwn AS OwnRows, (SELECT COUNT(*) FROM #rep) AS CompleteReports, @states AS LinkStates, @ranges AS WriteRanges, (SELECT COUNT(*) FROM #hold) AS Held, @ph AS BuildPhases, @nHeldLists AS HeldLists' + $sel + ';'
+    # the remap of a set of owners' base links: each base link worked out from its collection points at the row of the same
+    # content in this collection (the lowest id, as the build picks it)
+    $remap = { param([string]$Owners, [string]$Into) @"
+    INSERT $Into (TaskId, FindingKey, FindingId)
+    SELECT li.TaskId, li.FindingKey, MIN(rs.FindingId)
+    FROM $Owners AS ow
+    JOIN sidata.RemediationTaskLinkInput AS li ON li.CollectionId = @b AND li.OwnerKey = ow.OwnerKey
+    JOIN sidata.RemediationTaskRowStage AS brs ON brs.BuildId = @bbid AND brs.FindingId = li.FindingId
+    JOIN sidata.RemediationTaskRowStage AS rs ON rs.BuildId = @bid AND rs.OwnerKey = li.OwnerKey AND rs.FindingKey = li.FindingKey AND rs.RowHash = brs.RowHash
+    GROUP BY li.TaskId, li.FindingKey;
+"@ }
+    $decl = @"
+-- #1484 THE BUILD FROM CHANGES: the carried CIs (#wc) are taken out of the range list -- the ranges hold only the CIs built this
+-- run; per range the CIs of the check (#cp Carry = 0) with their projection from the base (#pj / #pjl, #rm), the counts of each
+-- CI built (#oc) and the CIs whose rows differ (#dd)
+CREATE TABLE #wc (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+CREATE TABLE #cp (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, Carry BIT NOT NULL);
+SELECT TOP (0) t.* INTO #pj FROM sidata.RemediationTask AS t;
+SELECT TOP (0) l.* INTO #pjl FROM sidata.RemediationTaskFinding AS l;
+CREATE TABLE #rm (TaskId BINARY(32) NOT NULL, FindingKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, FindingId BIGINT NULL, PRIMARY KEY (TaskId, FindingKey));
+CREATE TABLE #oc (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, Findings INT NOT NULL, OwnRows INT NOT NULL, NoTask INT NOT NULL, HeldLists INT NOT NULL);
+CREATE TABLE #dd (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL);
+DECLARE @nCarried INT = 0, @nBuilt INT = 0, @nSampled INT = 0, @nDiff INT = 0, @fpx BINARY(32) = CONVERT(binary(32), @Fingerprint, 2),
+        @diffBefore INT = ISNULL(TRY_CONVERT(int, NULLIF(@PrevDiff, N'')), 0), @tk DATETIME2(3), @msK BIGINT = 0, @msC BIGINT = 0,
+        @bbid UNIQUEIDENTIFIER = (SELECT BuildId FROM sidata.RemediationTaskBuildInput WHERE CollectionId = TRY_CONVERT(int, NULLIF(@BaseId, N'')));
+-- the finding rows behind this collection's links are written again below (built CIs per range, carried ones with the carry)
+DELETE FROM sidata.RemediationTaskLinkInput WHERE CollectionId = @c;
+INSERT #wc (OwnerKey) SELECT w.OwnerKey FROM #w AS w
+WHERE EXISTS (SELECT 1 FROM sidata.RemediationTaskCiInput AS ci WHERE ci.CollectionId = @c AND ci.OwnerKey = w.OwnerKey AND ci.Dirty = 0);
+IF EXISTS (SELECT 1 FROM #wc)
+BEGIN
+    SELECT w.OwnerKey INTO #wkeep FROM #w AS w WHERE NOT EXISTS (SELECT 1 FROM #wc AS c WHERE c.OwnerKey = w.OwnerKey);
+    TRUNCATE TABLE #w;
+    INSERT #w (OwnerKey) SELECT k.OwnerKey FROM #wkeep AS k ORDER BY k.OwnerKey;
+    DROP TABLE #wkeep;
+END
+"@
+    $wk = @'
+    TRUNCATE TABLE #cp; TRUNCATE TABLE #pj; TRUNCATE TABLE #pjl; TRUNCATE TABLE #rm; TRUNCATE TABLE #oc; TRUNCATE TABLE #dd;
+    INSERT #wk (OwnerKey) SELECT OwnerKey FROM #w WHERE Rn >= @lo AND Rn < @lo + @take;
+    INSERT #cp (OwnerKey, Carry) SELECT wk.OwnerKey, 0 FROM #wk AS wk
+    WHERE EXISTS (SELECT 1 FROM sidata.RemediationTaskCiInput AS ci WHERE ci.CollectionId = @c AND ci.OwnerKey = wk.OwnerKey AND ci.Sample = 1);
+'@
+    $pre = @"
+    SET @tk = SYSUTCDATETIME();
+    -- #1484 THE CHECK's projection: what a carry would write for each CI of the check of this range (compared after the write)
+    IF EXISTS (SELECT 1 FROM #cp)
+    BEGIN
+$(& $remap '#cp' '#rm')
+        INSERT #pj ($tNames)
+        SELECT $tExpr
+        FROM #cp AS cp JOIN sidata.RemediationTask AS t ON t.CollectionId = @b AND t.OwnerKey = cp.OwnerKey
+        WHERE $keepT;
+        INSERT #pjl ($lNames)
+        SELECT $lExpr
+        FROM #pj AS pt JOIN sidata.RemediationTaskFinding AS l ON l.CollectionId = @b AND l.TaskId = pt.TaskId
+        LEFT JOIN #rm AS rm ON rm.TaskId = l.TaskId AND rm.FindingKey = l.FindingKey;
+    END
+    SET @nBuilt = @nBuilt + (SELECT COUNT(*) FROM #wk);
+    SET @msK = @msK + DATEDIFF(millisecond, @tk, SYSUTCDATETIME()); SET @tp = DATEADD(millisecond, DATEDIFF(millisecond, @tk, SYSUTCDATETIME()), @tp);
+"@
+    $del = @'
+
+'@
+    $post = @"
+    -- (the bookkeeping of the build from changes is timed on its own: never part of the write the range is sized by)
+    SET @tk = SYSUTCDATETIME();
+    -- #1484 the finding rows behind every link worked out from this collection (what a carry next run points its links at; a CI
+    -- whose rows are not here is never carried -- every link must find its row)
+    INSERT sidata.RemediationTaskLinkInput (CollectionId, TaskId, FindingKey, FindingId, OwnerKey)
+    SELECT @c, x.TaskId, MAX(x.FindingKey), x.FindingId, MAX(x.OwnerKey)
+    FROM (SELECT HASHBYTES('SHA2_256', CONCAT(l.OwnerKey, N'|', l.TaskKey)) AS TaskId, l.FindingKey, l.FindingId, l.OwnerKey FROM #l AS l) AS x
+    GROUP BY x.TaskId, x.FindingKey, x.FindingId;
+    -- the range's CIs recorded: their counts (whether a CI's build changed nothing is decided by the next build, and only for a CI
+    -- whose inputs did not change -- Stable stays unknown here; a CI held this run is never Stable)
+    INSERT #oc (OwnerKey, Findings, OwnRows, NoTask, HeldLists)
+    SELECT w.OwnerKey, ISNULL(a.Fk, 0), ISNULL(a.OwnN, 0), ISNULL(nt.N, 0), ISNULL(hl.N, 0)
+    FROM #wk AS w
+    LEFT JOIN (SELECT f.OwnerKey, COUNT(DISTINCT f.FindingKey) AS Fk, SUM(CONVERT(int, f.Own)) AS OwnN FROM #f AS f GROUP BY f.OwnerKey) AS a ON a.OwnerKey = w.OwnerKey
+    LEFT JOIN (SELECT f.OwnerKey, COUNT(DISTINCT f.FindingKey) AS N FROM #f AS f JOIN #o AS o ON o.OwnerKey = f.OwnerKey AND o.Lc = N'active'
+               WHERE f.Exempt = 0 AND NOT EXISTS (SELECT 1 FROM #l AS l WHERE l.OwnerKey = f.OwnerKey AND l.FindingKey = f.FindingKey) GROUP BY f.OwnerKey) AS nt ON nt.OwnerKey = w.OwnerKey
+    LEFT JOIN (SELECT ph.OwnerKey, COUNT(*) AS N FROM #d AS dh JOIN #p AS ph ON ph.TaskId = dh.TaskId WHERE dh.HeldLists > 0 AND ph.State = N'open' GROUP BY ph.OwnerKey) AS hl ON hl.OwnerKey = w.OwnerKey;
+    UPDATE ci SET Stable = CASE WHEN EXISTS (SELECT 1 FROM #hold AS h WHERE h.OwnerKey = ci.OwnerKey) THEN 0 END,
+                  Findings = oc.Findings, OwnRows = oc.OwnRows, NoTask = oc.NoTask, HeldLists = oc.HeldLists
+    FROM sidata.RemediationTaskCiInput AS ci JOIN #oc AS oc ON oc.OwnerKey = ci.OwnerKey
+    WHERE ci.CollectionId = @c;
+    -- THE CHECK: each CI of the check as built, against its carry -- every column, exactly
+    IF EXISTS (SELECT 1 FROM #cp)
+    BEGIN
+$check
+        SET @nSampled = @nSampled + (SELECT COUNT(*) FROM #cp WHERE Carry = 0);
+        SET @nDiff = @nDiff + (SELECT COUNT(DISTINCT OwnerKey) FROM #dd);
+    END
+    SET @msK = @msK + DATEDIFF(millisecond, @tk, SYSUTCDATETIME()); SET @tp = DATEADD(millisecond, DATEDIFF(millisecond, @tk, SYSUTCDATETIME()), @tp);
+"@
+    $end = @"
+SET @ph = @ph + CONCAT(N'carry-bookkeeping=', @msK, N';');
+-- #1484 the check found a difference: the collection is NOT marked -- the caller builds it again with every CI in full now
+IF @nDiff > 0
+BEGIN
+    SET @ph = @ph + CONCAT(N'check-differences=', @nDiff, N';');
+    $final
+    RETURN;
+END
+-- #1484 THE CARRY, once for the whole collection: every carried CI's rows of the base, one statement per table, the per-run fields
+-- set exactly as the build sets them (this collection; a task worked out from it seen now; a link worked out from it pointing at
+-- the row of the same content in this collection; the closed tasks within the retention); before the mark -- nothing reads the
+-- collection before it (a run broken here writes it again, the carried rows of before removed first)
+SET @tk = SYSUTCDATETIME();
+IF EXISTS (SELECT 1 FROM #wc)
+BEGIN
+    TRUNCATE TABLE #rm;
+$(& $remap '#wc' '#rm')
+    DELETE l FROM sidata.RemediationTaskFinding AS l JOIN #wc AS w ON w.OwnerKey = l.OwnerKey WHERE l.CollectionId = @c;
+    DELETE t FROM sidata.RemediationTask AS t JOIN #wc AS w ON w.OwnerKey = t.OwnerKey WHERE t.CollectionId = @c;
+    DELETE li FROM sidata.RemediationTaskLinkInput AS li JOIN #wc AS w ON w.OwnerKey = li.OwnerKey WHERE li.CollectionId = @c;
+    INSERT sidata.RemediationTask ($tNames)
+    SELECT $tExpr
+    FROM #wc AS w JOIN sidata.RemediationTask AS t ON t.CollectionId = @b AND t.OwnerKey = w.OwnerKey
+    WHERE $keepT;
+    INSERT sidata.RemediationTaskFinding ($lNames)
+    SELECT $lExpr
+    FROM sidata.RemediationTask AS t
+    JOIN sidata.RemediationTaskFinding AS l ON l.CollectionId = @b AND l.TaskId = t.TaskId
+    LEFT JOIN #rm AS rm ON rm.TaskId = l.TaskId AND rm.FindingKey = l.FindingKey
+    WHERE t.CollectionId = @c AND EXISTS (SELECT 1 FROM #wc AS w WHERE w.OwnerKey = t.OwnerKey);
+    INSERT sidata.RemediationTaskLinkInput (CollectionId, TaskId, FindingKey, FindingId, OwnerKey)
+    SELECT DISTINCT @c, li.TaskId, li.FindingKey, rs.FindingId, li.OwnerKey
+    FROM #wc AS w JOIN sidata.RemediationTaskLinkInput AS li ON li.CollectionId = @b AND li.OwnerKey = w.OwnerKey
+    JOIN sidata.RemediationTaskRowStage AS brs ON brs.BuildId = @bbid AND brs.FindingId = li.FindingId
+    JOIN sidata.RemediationTaskRowStage AS rs ON rs.BuildId = @bid AND rs.OwnerKey = li.OwnerKey AND rs.FindingKey = li.FindingKey AND rs.RowHash = brs.RowHash
+    WHERE EXISTS (SELECT 1 FROM sidata.RemediationTask AS t WHERE t.CollectionId = @c AND t.TaskId = li.TaskId AND t.InThisCollection = 1);
+    -- what the build adds up for a carried CI: its tasks, and its base build's counts (the same: nothing of it changed)
+    SELECT @nTasks = @nTasks + COUNT(*), @nOpen = @nOpen + SUM(CASE WHEN t.State = N'open' THEN 1 ELSE 0 END), @nClosed = @nClosed + SUM(CASE WHEN t.State = N'closed' THEN 1 ELSE 0 END),
+           @nKept = @nKept + SUM(CASE WHEN t.State = N'open' AND t.InThisCollection = 0 THEN 1 ELSE 0 END)
+    FROM sidata.RemediationTask AS t WHERE t.CollectionId = @c AND EXISTS (SELECT 1 FROM #wc AS w WHERE w.OwnerKey = t.OwnerKey) HAVING COUNT(*) > 0;
+    SELECT @nFindings = @nFindings + ISNULL(SUM(bi.Findings), 0), @nOwn = @nOwn + ISNULL(SUM(bi.OwnRows), 0), @noTask = @noTask + ISNULL(SUM(bi.NoTask), 0),
+           @nHeldLists = @nHeldLists + ISNULL(SUM(bi.HeldLists), 0), @nCarried = @nCarried + COUNT(*)
+    FROM #wc AS w JOIN sidata.RemediationTaskCiInput AS bi ON bi.CollectionId = @b AND bi.OwnerKey = w.OwnerKey;
+    INSERT #tr (Channel, Opened, ClosedFixed, ClosedOther)
+    SELECT $chT, 0, 0, 0 FROM sidata.RemediationTask AS t WHERE t.CollectionId = @c AND EXISTS (SELECT 1 FROM #wc AS w WHERE w.OwnerKey = t.OwnerKey) GROUP BY $chT;
+    -- a carried CI: its base's counts; Stable unless the retention took a closed task of it
+    UPDATE ci SET Stable = CASE WHEN EXISTS (SELECT 1 FROM sidata.RemediationTask AS bt WHERE bt.CollectionId = @b AND bt.OwnerKey = ci.OwnerKey
+                                                                                       AND NOT (bt.State = N'open' OR bt.ClosedAt >= DATEADD(day, -@keep, @ct))) THEN 0 ELSE 1 END,
+                  Findings = bi.Findings, OwnRows = bi.OwnRows, NoTask = bi.NoTask, HeldLists = bi.HeldLists
+    FROM sidata.RemediationTaskCiInput AS ci JOIN #wc AS w ON w.OwnerKey = ci.OwnerKey
+    JOIN sidata.RemediationTaskCiInput AS bi ON bi.CollectionId = @b AND bi.OwnerKey = ci.OwnerKey
+    WHERE ci.CollectionId = @c;
+END
+SET @msC = DATEDIFF(millisecond, @tk, SYSUTCDATETIME());
+SET @ph = @ph + CONCAT(N'carry=', CASE WHEN @msC < 0 THEN 0 ELSE @msC END, N';');
+DELETE FROM sidata.RemediationTaskBuildInput WHERE CollectionId = @c;
+INSERT sidata.RemediationTaskBuildInput (CollectionId, Fingerprint, BaseId, BuildId, Life, Carried, Built, Sampled, Differences, Why)
+VALUES (@c, @fpx, @b, @bid, @life, @nCarried, @nBuilt, @nSampled, @diffBefore, NULLIF(@Why, N''));
+"@
+    [ordered]@{
+        CH_FO   = (Get-SIRemediationTaskDirtySql -Collection '@c')
+        CH_W    = "`n                                             UNION SELECT OwnerKey FROM sidata.RemediationTaskCiInput WHERE CollectionId = @c"
+        CH_DECL = $decl; CH_WK = $wk; CH_PRE = $pre; CH_DEL = $del; CH_INS = ''
+        CH_WKWC = '#wk'
+        CH_POST = $post; CH_END = $end; CH_SEL = $sel
+        CH_FSIG = '{SIG}'
+    }
+}
+
+function Get-SIRemediationTaskChangeRetentionSql {
+    <# One batch (@Take rows) of the change inputs of collections OLDER than the base (@KeepFrom) or no longer stored, and the
+       working rows a build left behind (a day old, never this build's @BuildId). Answers the rows removed. #>
+    @'
+SET NOCOUNT ON;
+DECLARE @t DATETIME2(3) = (SELECT CollectionTime FROM sidata.Collection WHERE CollectionId = CONVERT(int, @KeepFrom));
+DECLARE @n INT = 0;
+-- (the working rows of a build no kept collection names -- a build that ended without its mark, or one whose collection left; the
+-- build lock is held: no other build runs)
+DELETE TOP (CONVERT(int, @Take)) rs FROM sidata.RemediationTaskRowStage AS rs WHERE rs.BuildId <> CONVERT(uniqueidentifier, @BuildId)
+    AND NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskBuildInput AS bi WHERE bi.BuildId = rs.BuildId);
+SET @n = @@ROWCOUNT;
+IF @n = 0 AND @t IS NOT NULL
+BEGIN
+    DELETE TOP (CONVERT(int, @Take)) li FROM sidata.RemediationTaskLinkInput AS li
+    WHERE NOT EXISTS (SELECT 1 FROM sidata.Collection AS c WHERE c.CollectionId = li.CollectionId AND c.CollectionTime >= @t);
+    SET @n = @@ROWCOUNT;
+    IF @n = 0
+    BEGIN
+        DELETE TOP (CONVERT(int, @Take)) ci FROM sidata.RemediationTaskCiInput AS ci
+        WHERE NOT EXISTS (SELECT 1 FROM sidata.Collection AS c WHERE c.CollectionId = ci.CollectionId AND c.CollectionTime >= @t);
+        SET @n = @@ROWCOUNT;
+    END
+    IF @n = 0
+    BEGIN
+        DELETE bi FROM sidata.RemediationTaskBuildInput AS bi
+        WHERE NOT EXISTS (SELECT 1 FROM sidata.Collection AS c WHERE c.CollectionId = bi.CollectionId AND c.CollectionTime >= @t);
+        SET @n = @@ROWCOUNT;
+    END
+END
+SELECT @n;
+'@
+}
+
+function Get-SIRemediationTaskFingerprint {
+    <# The build's fingerprint (hex SHA-256): its statements, the code files that decide what it produces, the field map, the
+       value maps, the fold rules and the settings. Equal = the build produces the same from the same inputs; anything that
+       cannot be read in full gives a fingerprint that never matches (every CI built). #>
+    param([Parameter(Mandatory)][string[]]$Fields, $Map, $ValueMaps, $Equivalence, [int]$KeepDays, [int]$MinAssets)
+    $sb = New-Object System.Text.StringBuilder
+    try {
+        foreach ($t in @((Get-SIRemediationTaskBuildSql -Fields $Fields -Changes), (Get-SIRemediationTaskSigSql -Fields $Fields -Changes), (Get-SIRemediationTaskSoftwareSql -Changes),
+                         (Get-SIRemediationTaskInputSql -Fields $Fields))) { [void]$sb.Append($t).Append([char]30) }
+        $root = $script:SIRemTaskRoot
+        foreach ($f in @((Join-Path $PSScriptRoot 'SI-DataRemediationTask.ps1'), (Join-Path $PSScriptRoot 'SI-DataRemediationTaskReports.sql'), (Join-Path $PSScriptRoot 'SI-DataFindingFold.ps1'),
+                         ([IO.Path]::Combine($root, '_shared', 'SI-SoftwareEvidence.ps1')), ([IO.Path]::Combine($root, 'data-model', 'SI-FindingFieldMapper.ps1')))) {
+            if ([IO.File]::Exists($f)) { [void]$sb.Append(([IO.File]::ReadAllText($f)).Replace("`r`n", "`n")) } else { [void]$sb.Append('missing:' + [IO.Path]::GetFileName($f)) }
+            [void]$sb.Append([char]30)
+        }
+        foreach ($o in @($Map, $ValueMaps, $Equivalence)) { if ($null -eq $o) { [void]$sb.Append('-') } else { [void]$sb.Append((ConvertTo-Json -InputObject $o -Depth 40 -Compress)) }; [void]$sb.Append([char]30) }
+        [void]$sb.Append(($Fields -join ',')).Append([char]30).Append([string]$KeepDays).Append([char]30).Append([string]$MinAssets)
+    } catch { [void]$sb.Append([guid]::NewGuid().ToString()) }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())) } finally { $sha.Dispose() }
+    -join @($h | ForEach-Object { $_.ToString('x2') })
+}
+
+function Get-SIRemediationTaskWarningText {
+    <# PURE. The run's WARNING (the fix request) when the check of the build from changes found a difference: counts only. #>
+    param($Result)
+    if ($null -eq $Result) { return $null }
+    $p = $Result.PSObject.Properties['CheckDifferences']
+    if ($null -eq $p -or [int]$p.Value -le 0) { return $null }
+    ('remediation tasks: the check of the build from changes found {0} CI(s) whose carried tasks differ from a full build -- the collection was built again with every CI in full before it was marked (what is shown and sent is the full build), and the next run builds in full again' -f [int]$p.Value)
+}
+#endregion
+
 function Get-SIRemediationTaskLockSql {
     <# The build lock: one build of the tasks at a time across every data sync (sp_getapplock, exclusive, owned by the session of
        a connection held open for the whole build). -Part take (answers sp_getapplock's result; < 0 = held by another build) |
@@ -1313,10 +1908,14 @@ function Invoke-SIDataRemediationTasks {
           # tests: { param([string[]]$Fields) } -> the build's SQL (the scale bench's reference build); default Get-SIRemediationTaskBuildSql
           [scriptblock]$BuildSql,
           # tests: the recommendation equivalence (its fold rules) instead of the run's data model
-          $Equivalence)
+          $Equivalence,
+          # #1484 the run's SI_Data_OneModel (on | off); '' = read here through the shared reader (Read-SIDataOneModelMode)
+          [AllowEmptyString()][string]$OneModel = '',
+          # tests: every carriable CI is checked in full against its carry (the check of every run takes a seventh + 10 %)
+          [switch]$CheckAll)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     $buildId = [guid]::NewGuid().ToString()
-    $st = @{ Staged = $false; Locked = $false }
+    $st = @{ Staged = $false; Locked = $false; Changes = $false }
     # THE BUILD (under the lock when the seam can hold one)
     $work = {
         $p = @(@(& $Invoke (Get-SIRemediationTaskPendingSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
@@ -1361,20 +1960,54 @@ function Invoke-SIDataRemediationTasks {
         # #1364 the meaning rules (fold) applied to the collection first (idempotent; the findings per CI did the same): a finding that
         # is evidence on another of its CI gives no task of its own -- ONE task, the canonical finding's
         $null = Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId $cid -Log $Log -Equivalence $Equivalence
-        $lap = [Diagnostics.Stopwatch]::StartNew(); $laps = New-Object System.Collections.Generic.List[string]
-        $sig = Invoke-SIRemediationTaskSignatures -Invoke $Invoke -CollectionId $cid -BuildId $buildId -Fields $fields -Map $map -Plan $plan -ValueMaps $vmaps
-        $laps.Add(('signatures={0:N0}' -f $lap.Elapsed.TotalSeconds)); $lap.Restart()
-        $ev = Invoke-SIRemediationTaskEvidence -Invoke $Invoke -CollectionId $cid -BuildId $buildId -Fields $fields -ReadEvidence $ReadEvidence -DevicesPerPage $DevicesPerPage
-        if ($ev.Failed -gt 0) {
-            & $Log 'WARN' ('remediation tasks: the software evidence of {0} CI(s) could not be read ({1} page(s): {2}) -- their tasks are kept exactly as they were this run; every other CI is built.' -f $ev.Held.Count, $ev.Failed, $ev.Error)
+        # #1484 SI_Data_OneModel (the ONE switch, read once for this build): on = the build from changes (a CI whose inputs did not
+        # change is carried; checked every run); off = the full build below, exactly as before (the backup). The test seam -BuildSql
+        # (a reference build) is always the full build. A database without the change tables yet builds in full (said).
+        $om = $OneModel
+        if (-not $om) { $om = Resolve-SIRemediationTaskOneModel -Invoke $Invoke }
+        $chg = $false; $firstBuild = $false
+        # a FIRST build (no base) has nothing to carry from and nothing to compare with: the full build, with no bookkeeping --
+        # the next build records the inputs and shows which CIs are Stable, the one after it carries
+        if ($om -ne 'off' -and -not $BuildSql -and $null -eq $base) { $firstBuild = $true }
+        if ($om -ne 'off' -and -not $BuildSql -and -not $firstBuild) {
+            $chg = ([int](& $Invoke (Get-SIRemediationTaskChangeSchemaSql) @{} 'scalar')) -eq 1
+            if (-not $chg) { & $Log 'INFO' 'remediation tasks: the database does not have the tables of the build from changes yet (the updater adds them) -- every CI is built this run.' }
         }
-        $laps.Add(('evidence={0:N0}' -f $lap.Elapsed.TotalSeconds)); $lap.Restart()
-        $sql = $(if ($BuildSql) { [string](& $BuildSql $fields) } else { Get-SIRemediationTaskBuildSql -Fields $fields })
-        $r = @(@(& $Invoke $sql @{ CollectionId = [string]$cid; BaseId = $(if ($null -ne $base) { [string]$base } else { '' }); BuildId = $buildId; KeepClosedDays = [string]$keepDays
-                                    HoldOwners = (ConvertTo-Json -InputObject @($ev.Held.ToArray()) -Compress); FirstTake = [string]$FirstTake
-                                    MinAssets = [string](Get-SIRemediationTaskMinAssets) } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
-        $v = { param($n) if ($null -eq $r) { 0 } else { $x = $r[$n]; if ($x -is [System.DBNull]) { 0 } else { [long]$x } } }
-        $laps.Add(('build={0:N0}' -f $lap.Elapsed.TotalSeconds)); $lap.Restart()
+        $st.Changes = $chg
+        $fp = $null; $inp = $null; $prevDiff = 0; $full = $false; $again = $false
+        $lap = [Diagnostics.Stopwatch]::StartNew(); $laps = New-Object System.Collections.Generic.List[string]
+        while ($true) {
+            if ($chg) {
+                if ($null -eq $fp) { $fp = Get-SIRemediationTaskFingerprint -Fields $fields -Map $map -ValueMaps $vmaps -Equivalence $Equivalence -KeepDays $keepDays -MinAssets (Get-SIRemediationTaskMinAssets) }
+                $inp = @(@(& $Invoke (Get-SIRemediationTaskInputSql -Fields $fields) @{ CollectionId = [string]$cid; BaseId = $(if ($null -ne $base) { [string]$base } else { '' }); BuildId = $buildId
+                                                                                         Fingerprint = $fp; Force = $(if ($full) { '1' } else { '0' }); CheckAll = $(if ($CheckAll) { '1' } else { '0' }) } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                $laps.Add(('inputs={0:N0} [ms: {1}]' -f $lap.Elapsed.TotalSeconds, $(if ($inp -and -not ($inp['Phases'] -is [System.DBNull])) { [string]$inp['Phases'] } else { '' }))); $lap.Restart()
+            }
+            $sig = Invoke-SIRemediationTaskSignatures -Invoke $Invoke -CollectionId $cid -BuildId $buildId -Fields $fields -Map $map -Plan $plan -ValueMaps $vmaps -Changes:$chg
+            $laps.Add(('signatures={0:N0}' -f $lap.Elapsed.TotalSeconds)); $lap.Restart()
+            $ev = Invoke-SIRemediationTaskEvidence -Invoke $Invoke -CollectionId $cid -BuildId $buildId -Fields $fields -ReadEvidence $ReadEvidence -DevicesPerPage $DevicesPerPage -Changes:$chg
+            if ($ev.Failed -gt 0) {
+                & $Log 'WARN' ('remediation tasks: the software evidence of {0} CI(s) could not be read ({1} page(s): {2}) -- their tasks are kept exactly as they were this run; every other CI is built.' -f $ev.Held.Count, $ev.Failed, $ev.Error)
+            }
+            $laps.Add(('evidence={0:N0}' -f $lap.Elapsed.TotalSeconds)); $lap.Restart()
+            $sql = $(if ($BuildSql) { [string](& $BuildSql $fields) } else { Get-SIRemediationTaskBuildSql -Fields $fields -Changes:$chg })
+            $bp = @{ CollectionId = [string]$cid; BaseId = $(if ($null -ne $base) { [string]$base } else { '' }); BuildId = $buildId; KeepClosedDays = [string]$keepDays
+                     HoldOwners = (ConvertTo-Json -InputObject @($ev.Held.ToArray()) -Compress); FirstTake = [string]$FirstTake
+                     MinAssets = [string](Get-SIRemediationTaskMinAssets) }
+            if ($chg) { $bp['Fingerprint'] = $fp; $bp['PrevDiff'] = [string]$prevDiff; $bp['Why'] = $(if ($inp -and -not ($inp['Why'] -is [System.DBNull])) { [string]$inp['Why'] } else { '' }) }
+            $r = @(@(& $Invoke $sql $bp 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+            $v = { param($n) if ($null -eq $r) { 0 } else { $x = $r[$n]; if ($x -is [System.DBNull]) { 0 } else { [long]$x } } }
+            $laps.Add(('build={0:N0}' -f $lap.Elapsed.TotalSeconds)); $lap.Restart()
+            # THE CHECK found a difference: nothing was marked -- the collection is built again now with every CI in full (and the
+            # next run builds in full too), the working rows of this pass dropped first
+            if ($chg -and -not $full -and (& $v 'SampleDiff') -gt 0) {
+                $prevDiff = [int](& $v 'SampleDiff'); $full = $true; $again = $true
+                & $Log 'WARN' ('remediation tasks: the check of the build from changes found {0} CI(s) whose carried tasks differ from a full build -- the collection is built again now with every CI in full before it is marked.' -f $prevDiff)
+                $null = & $Invoke (Get-SIRemediationTaskStageSql -Part 'clear') @{ BuildId = $buildId } 'nonquery'
+                continue
+            }
+            break
+        }
         # the task rows of collections older than the base are removed (the base and this one stay)
         $removed = 0L
         $keepFrom = $(if ($null -ne $base) { [long]$base } else { $cid })
@@ -1383,6 +2016,13 @@ function Invoke-SIDataRemediationTasks {
             $removed += $n
             if ($n -le 0) { break }
         }
+        if ($chg) {
+            # #1484 the change inputs go with the task rows (the same retention), and working rows a build left behind
+            while ($true) {
+                $n = [long](& $Invoke (Get-SIRemediationTaskChangeRetentionSql) @{ KeepFrom = [string]$keepFrom; Take = '20000'; BuildId = $buildId } 'scalar')
+                if ($n -le 0) { break }
+            }
+        }
         $res = [pscustomobject]@{ Status = 'ok'; Built = $true; CollectionId = $cid; BaseId = $base; Tasks = (& $v 'Tasks'); Open = (& $v 'Open'); Closed = (& $v 'Closed')
                                   NewlyClosed = (& $v 'NewlyClosed'); Kept = (& $v 'Kept'); Reopened = (& $v 'Reopened'); Links = (& $v 'Links'); Findings = (& $v 'Findings')
                                   NoTask = (& $v 'NoTask'); OwnRows = (& $v 'OwnRows'); CompleteReports = (& $v 'CompleteReports'); LinkStates = $(if ($r -and -not ($r['LinkStates'] -is [System.DBNull])) { [string]$r['LinkStates'] } else { '' }); Signatures = $sig.Signatures; Bundled = $ev.Bundled; EvidenceRead = $ev.Read; Removed = $removed
@@ -1390,8 +2030,26 @@ function Invoke-SIDataRemediationTasks {
                                   HeldLists = $(if ($r -is [System.Collections.IDictionary] -and $r.Contains('HeldLists') -and -not ($r['HeldLists'] -is [System.DBNull])) { [int]$r['HeldLists'] } else { 0 })
                                   Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 1)
                                   Phases = ('{0}; retention={1:N0} s; in the build (ms): {2}' -f ($laps -join ' s; '), $lap.Elapsed.TotalSeconds, $(if ($r -and -not ($r['BuildPhases'] -is [System.DBNull])) { [string]$r['BuildPhases'] } else { '' })) }
-        & $Log 'OK' ('remediation tasks: the collection of {0:yyyy-MM-dd HH:mm} UTC -- {1} task(s) ({2} open, {3} closed, {4} closed this run, {5} kept as they were while their findings are not known), {6} finding(s) without a known fix get no task ({7} s: {8})' -f `
-            $ct, $res.Tasks, $res.Open, $res.Closed, $res.NewlyClosed, $res.Kept, $res.NoTask, $res.Seconds, $res.Phases)
+        # #1484 how the build was made (SI_Data_OneModel): from changes -- carried / built / checked, and why every CI was built when
+        # it was -- or in full (one model off)
+        $res | Add-Member -NotePropertyName OneModel -NotePropertyValue $(if ($om -eq 'off') { 'off' } else { 'on' })
+        $res | Add-Member -NotePropertyName FromChanges -NotePropertyValue $chg
+        $res | Add-Member -NotePropertyName FirstBuild -NotePropertyValue $firstBuild
+        $res | Add-Member -NotePropertyName Carried -NotePropertyValue $(if ($chg) { (& $v 'Carried') } else { 0 })
+        $res | Add-Member -NotePropertyName BuiltCis -NotePropertyValue $(if ($chg) { (& $v 'Built') } else { 0 })
+        $res | Add-Member -NotePropertyName Checked -NotePropertyValue $(if ($chg) { (& $v 'Sampled') } else { 0 })
+        $res | Add-Member -NotePropertyName CheckDifferences -NotePropertyValue $prevDiff
+        $res | Add-Member -NotePropertyName FullWhy -NotePropertyValue $(if ($chg -and $inp -and -not ($inp['Why'] -is [System.DBNull])) { [string]$inp['Why'] } else { '' })
+        $how = ''
+        if ($om -eq 'off') { $how = ' -- built in full (one model off: the full build, as before)' }
+        elseif ($firstBuild) { $how = ' -- built in full (a first build: there is no previous build to carry from)' }
+        elseif ($chg) {
+            $how = (' -- from changes: carried {0} CI(s) (states not listed), built {1}, of which {2} checked in full against their carry' -f $res.Carried, $res.BuiltCis, $res.Checked)
+            if ($again) { $how += (' -- the check differed on {0} CI(s): the collection was built again with every CI in full' -f $prevDiff) }
+            elseif ($res.FullWhy) { $how += (' -- every CI built: ' + $res.FullWhy) }
+        }
+        & $Log 'OK' ('remediation tasks: the collection of {0:yyyy-MM-dd HH:mm} UTC -- {1} task(s) ({2} open, {3} closed, {4} closed this run, {5} kept as they were while their findings are not known), {6} finding(s) without a known fix get no task ({7} s: {8}){9}' -f `
+            $ct, $res.Tasks, $res.Open, $res.Closed, $res.NewlyClosed, $res.Kept, $res.NoTask, $res.Seconds, $res.Phases, $how)
         # #1403 one line per run: the software tasks held because their findings' affected software lists are not complete
         if ($res.HeldLists -gt 0) { & $Log 'INFO' ('remediation tasks: {0} software task(s) kept open as they were -- their findings name more affected software than SecurityInsight keeps (or a list could not be read in full): never closed on a product the list may only have left out' -f $res.HeldLists) }
         return $res
@@ -1430,5 +2088,7 @@ function Invoke-SIDataRemediationTasks {
         return [pscustomobject]@{ Status = 'failed'; Error = $_.Exception.Message }
     } finally {
         if ($st.Staged) { try { $null = & $Invoke (Get-SIRemediationTaskStageSql -Part 'clear') @{ BuildId = $buildId } 'nonquery' } catch { } }
+        # #1484 this build's finding-row working rows (the build from changes)
+        if ($st.Changes) { try { $null = & $Invoke 'DELETE FROM sidata.RemediationTaskRowStage WHERE BuildId = CONVERT(uniqueidentifier, @BuildId) AND NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskBuildInput WHERE BuildId = CONVERT(uniqueidentifier, @BuildId));' @{ BuildId = $buildId } 'nonquery' } catch { } }
     }
 }

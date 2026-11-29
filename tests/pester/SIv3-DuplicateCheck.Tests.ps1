@@ -326,6 +326,74 @@ VALUES (@c, HASHBYTES('SHA2_256', @o + N'|' + @n), @o, @o, @o, @an, LOWER(@k + N
         @($script:Writes).Count | Should -Be 0
         [int](Sql 'SELECT COUNT(*) FROM sidata.DuplicateCheck' @{} 'scalar') | Should -Be $before
     }
+    It '#1518 the set-based task statement answers byte for byte what the correlated one (3.1.57 base) answered' {
+        if (-not $script:LocalSql) { Set-ItResult -Skipped -Because 'needs SI_TEST_LOCALSQL'; return }
+        # the base statement, as it shipped in 3.1.57 (pinned here; the product carries only the set-based one)
+        $norm = { param($e) Get-SIDupNormSql $e }
+        $old = (@'
+SET NOCOUNT ON;
+DECLARE @c INT = (SELECT TOP (1) CollectionId FROM sidata.Collection WHERE Kind = N'Detailed' AND RemediationTasksAt IS NOT NULL ORDER BY CollectionTime DESC);
+IF OBJECT_ID('tempdb..#d') IS NOT NULL DROP TABLE #d;
+CREATE TABLE #d (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, AssetName NVARCHAR(400) NULL, TaskName NVARCHAR(MAX) NULL, Software NVARCHAR(4000) NULL, OntoName NVARCHAR(MAX) NULL, N INT NOT NULL);
+IF @c IS NOT NULL
+INSERT #d
+SELECT t.OwnerKey, t.AssetName, t.TaskName, sw.Software, d.OntoName, d.N
+FROM sidata.RemediationTask AS t
+CROSS APPLY (SELECT {NORM_SW} AS Software) AS sw
+CROSS APPLY (SELECT COUNT(*) AS N, MIN(t2.TaskName) AS OntoName
+             FROM sidata.RemediationTask AS t2
+             WHERE t2.CollectionId = @c AND t2.OwnerKey = t.OwnerKey AND t2.State = N'open' AND t2.TaskId <> t.TaskId AND t2.Kind IN ({SW})
+               AND ({NORM_P} = sw.Software
+                    OR EXISTS (SELECT 1 FROM sidata.RemediationTaskFinding AS l
+                               JOIN sidata.Finding AS f ON f.CollectionId = l.CollectionId AND f.FindingId = l.FindingId
+                               CROSS APPLY (SELECT {FULL_PRODUCT} AS P) AS fp
+                               CROSS APPLY STRING_SPLIT(ISNULL(fp.P, N''), N';') AS s
+                               WHERE l.CollectionId = @c AND l.TaskId = t2.TaskId AND {NORM_S} = sw.Software))) AS d
+WHERE t.CollectionId = @c AND t.State = N'open' AND t.Kind NOT IN ({SW}) AND LOWER(LTRIM(t.TaskName)) LIKE N'update %'
+  AND LEN(LTRIM(t.TaskName)) > 7 AND d.N > 0;
+SELECT @c AS CollectionId, (SELECT COUNT(*) FROM #d) AS Duplicates, (SELECT COUNT(DISTINCT OwnerKey) FROM #d) AS Owners,
+       (SELECT TOP (CONVERT(int, @Take)) d.OwnerKey AS o, d.AssetName AS n, d.TaskName AS t, d.OntoName AS x, d.N AS c, d.Software AS v FROM #d AS d ORDER BY d.AssetName, d.TaskName FOR JSON PATH) AS Examples;
+DROP TABLE #d;
+'@).Replace('{SW}', "N'security-update', N'software-upgrade', N'bundled-upgrade'").Replace('{NORM_SW}', (& $norm 'SUBSTRING(LTRIM(t.TaskName), 8, 4000)')).Replace('{NORM_P}', (& $norm 't2.Product')).Replace('{NORM_S}', (& $norm 's.[value]')).Replace('{FULL_PRODUCT}', (Get-SIDataFullListSql -Column 'f.AffectedProduct' -Bytes 800 -Keys 'si_affected_product', 'SI_AffectedProduct'))
+        $new = Get-SIDuplicateCheckSql -Part 'tasks'
+        $old | Should -Not -Be $new
+        $same = {
+            $a = @(Sql $old @{ Take = '1000' } 'reader' | ForEach-Object { $_ })[0]; $b = @(Sql $new @{ Take = '1000' } 'reader' | ForEach-Object { $_ })[0]
+            foreach ($k in 'CollectionId', 'Duplicates', 'Owners', 'Examples') { [string]$b[$k] | Should -Be ([string]$a[$k]) -Because $k }
+            [int]$a['Duplicates']
+        }
+        (& $same) | Should -Be 3
+        # the variants, in a transaction rolled back after: case / spaces / tabs / underscores, linked findings with
+        # multi-product lists (a value twice, spaces around it), two software tasks for one name, an empty software name, a
+        # closed or a non-software task that must not count, a product only in a finding's document (a list that fills its column)
+        Sql 'BEGIN TRANSACTION'
+        try {
+            foreach ($ci in 'ci-e', 'ci-f') { Sql "INSERT sidata.Ci (CiId, Class, Name, Tier, Lifecycle, CollectionTime) VALUES (@i, 'device', @n, 1, 'active', '2026-11-24')" @{ i = $ci; n = ($ci + '.contoso.test') } }
+            T 'ci-e' ('  UPDATE  OpenSSL_Lib' + [char]9) 'configuration' ''
+            T 'ci-e' 'Update openssl lib 3.0 (openssl)' 'software-upgrade' 'OpenSSL   Lib'
+            T 'ci-e' 'Update openssl lib 3.1 (openssl)' 'software-upgrade' 'openssl_lib'
+            T 'ci-e' 'Update Zlib' 'configuration' ''
+            T 'ci-e' 'Security update KB2' 'security-update' ''
+            T 'ci-e' 'Security update KB3' 'security-update' ''
+            T 'ci-e' ('Update ' + [char]9) 'configuration' ''
+            T 'ci-e' 'Update nothing (closed)' 'software-upgrade' '' 'closed'
+            T 'ci-e' 'Update notepad' 'configuration' ''
+            T 'ci-e' 'Update notepad tool' 'configuration' 'notepad'
+            T 'ci-f' 'update  CURL' 'cloud-recommendation' ''
+            T 'ci-f' 'Security update KB4' 'security-update' ''
+            $long = (@(1..60 | ForEach-Object { 'product-{0:D3}' -f $_ }) -join ';') + ';curl'
+            F 'ci-e' 'CVE-2025-8001' 'foo; ZLIB ;bar'
+            F 'ci-e' 'CVE-2025-8002' 'zlib;zlib'
+            F 'ci-f' 'CVE-2025-8003' $long.Substring(0, 400)
+            Sql "UPDATE sidata.Finding SET DetailJson = @d WHERE CollectionId = @c AND RaFindingKey = N'ci-f|cve-2025-8003'" @{ d = ('{"si_affected_product":"' + $long + '"}'); c = $script:Cid }
+            foreach ($lk in @(@('ci-e', 'Security update KB2', 'cve-2025-8001'), @('ci-e', 'Security update KB3', 'cve-2025-8002'), @('ci-e', 'Security update KB3', 'cve-2025-8001'), @('ci-f', 'Security update KB4', 'cve-2025-8003'))) {
+                $fid = [long](Sql "SELECT FindingId FROM sidata.Finding WHERE CollectionId = @c AND RaFindingKey = @k" @{ c = $script:Cid; k = ($lk[0] + '|' + $lk[2]) } 'scalar')
+                Sql "INSERT sidata.RemediationTaskFinding (CollectionId, TaskId, FindingKey, OwnerKey, FindingId, Cve, InThisCollection) VALUES (@c, HASHBYTES('SHA2_256', @o + N'|' + @n), @k, @o, @f, @k, 1)" @{ c = $script:Cid; o = $lk[0]; n = $lk[1]; k = $lk[2].ToUpperInvariant(); f = $fid }
+            }
+            (& $same) | Should -BeGreaterThan 5
+        } finally { Sql 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION' }
+        (& $same) | Should -Be 3
+    }
     It 'once the duplicates are merged it finds 0 (and says so as OK)' {
         if (-not $script:LocalSql) { Set-ItResult -Skipped -Because 'needs SI_TEST_LOCALSQL'; return }
         # as the merge leaves them: the folded / linked findings and the restating tasks are gone; the canonical keeps evidence

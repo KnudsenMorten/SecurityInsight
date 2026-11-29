@@ -293,14 +293,33 @@ $wkRelease = { if ($wkState.Store -and $wkState.Held) { Exit-SIExecutionLock -St
 #     range beating the wake-up's row; an install with complete data and NOTHING published yet is published once, here
 #     (SUP-2026-00204; the schema apply cannot: it runs as the updater, without EXECUTE). A run's end moves only the pointer --
 #     its copies follow here, after the lock was released and a waiting update was started.
-$upkeepCatchUp = { param($Beat) if ($publishSql) { $null = Invoke-SIDataPublishRun -Invoke $publishSql -Source update -SolutionVersion $siVersion -Log $say -Beat $Beat } }
+# #1489 THE CLOSE-OUT IS TIMED: each part of the upkeep (the copies, the statistics, the clean-up) and each copy the pages show
+# is a row of cfg.StepPhaseTime (Job 'flow', this execution), with the database's peak data read and log write while it ran
+# (engine\_shared\SI-StepPhase.ps1). Written to the settings database, the peak read from the data database. Measurement
+# only: silent, never fails the wake-up. A plain block (called inside the upkeep and the copy refresh: it finds these here).
+$siUpPhaseWrite = $null; $siUpPhaseRead = $publishSql
+if ($proStore) {
+    if (-not (Get-Command -Name Write-SIStepPhaseDbPeak -ErrorAction SilentlyContinue)) { $spf = Join-Path $siRoot 'engine/_shared/SI-StepPhase.ps1'; if (Test-Path -LiteralPath $spf) { try { . $spf } catch { } } }
+    $siUpPhaseWrite = $proStore.Invoke
+}
+$upkeepPhase = {
+    param([string]$Name, [double]$Seconds, [long]$Rows = -1)
+    if (-not $siUpPhaseWrite -or -not (Get-Command -Name Write-SIStepPhase -ErrorAction SilentlyContinue)) { return }
+    try {
+        $null = Write-SIStepPhase -Invoke $siUpPhaseWrite -Job 'flow' -Phase $Name -Seconds $Seconds -Rows $Rows
+        if ($siUpPhaseRead -and (Get-Command -Name Write-SIStepPhaseDbPeak -ErrorAction SilentlyContinue)) { $null = Write-SIStepPhaseDbPeak -Invoke $siUpPhaseWrite -Read $siUpPhaseRead -Job 'flow' -Phase $Name -Seconds $Seconds -Log $say }
+    } catch { }
+}
+$upkeepPhaseArgs = @{ Phase = $upkeepPhase }
+$upkeepCatchUp = { param($Beat) if ($publishSql) { $null = Invoke-SIDataPublishRun -Invoke $publishSql -Source update -SolutionVersion $siVersion -Log $say -Beat $Beat @upkeepPhaseArgs } }
 # (b) 2026-11-05 STATISTICS KEPT FRESH (engine/_shared/data-sql/SI-DataStatistics.ps1): ONE refresh after a run, ONLY AFTER its
 #     publish and the copies (Invardia, framework owner: the pages move to a run only at the publish), table by table, beaten
 #     between tables. An update that waits goes first: the updater was started, and the upkeep is left to the next wake-up.
 #     #1210: a pass through every table is recorded in the settings database (cfg.InstallState 'StatisticsRefresh') -- the
 #     heartbeat sends its time as Database.statsRefreshedUtc (Invardia's check PERF-01).
 $statsRecord = if ($proStore) { $proStore.Invoke } else { $null }
-$upkeepStats = { param($Beat) if ($publishSql -and $statsOn) { $null = Invoke-SIDataStatisticsRefresh -Invoke $publishSql -When 'after the run, once the pages moved to it' -Log $say -Beat $Beat -RecordInvoke $statsRecord } }
+# (its result is the part's answer: the upkeep's phase row counts the statistics it refreshed -- #1489)
+$upkeepStats = { param($Beat) if ($publishSql -and $statsOn) { Invoke-SIDataStatisticsRefresh -Invoke $publishSql -When 'after the run, once the pages moved to it' -Log $say -Beat $Beat -RecordInvoke $statsRecord } }
 # (c) #816 (owner 2026-10-20): a run that failed or was cancelled leaves its Detailed collection 'Loading' with all its rows, and
 #     the collections' retention runs only at the end of a SUCCESSFUL data sync. So every wake-up removes stopped runs'
 #     collections (and the older ones retention would), inside a time budget -- the published run's collection and a result
@@ -401,7 +420,7 @@ $imageOnlyWake = {
 if ($housekeepingOnly) {
     # SEC-LANE-1: the one exception -- an image-only security release starts the updater (it never touches the running run)
     & $imageOnlyWake ''
-    $null = Invoke-SIPipelineUpkeep -Beat $wkBeat -Cleanup $upkeepCleanup -Log $say
+    $null = Invoke-SIPipelineUpkeep -Beat $wkBeat -Cleanup $upkeepCleanup -Log $say @upkeepPhaseArgs
     & $wkRelease
     & $say 'INFO' 'a wake-up during a run: the housekeeping is done for this wake-up; it starts nothing -- the running run goes on'
     exit 0
@@ -412,8 +431,8 @@ if ($pipeDefinition.Mode -eq 'schedules' -and -not $pipeRequest -and -not $Cance
     $schedPub = $null
     if ($publishSql) { $schedPub = Invoke-SIDataPublishRun -Invoke $publishSql -Source schedules -SolutionVersion $siVersion -Log $say -Beat $wkBeat }
     # the copies, then (a newer collection is shown) its statistics, then the clean-up -- never fails the wake-up
-    $null = Invoke-SIPipelineUpkeep -Beat $wkBeat -CatchUp $upkeepCatchUp -Statistics { param($Beat) $null = Invoke-SIDataStatisticsRefresh -Invoke $publishSql -When 'after the newest collection was shown' -Log $say -Beat $Beat -RecordInvoke $statsRecord } `
-        -Stats ([bool]($publishSql -and $statsOn -and $schedPub -and $schedPub.Published)) -Cleanup $upkeepCleanup -Log $say
+    $null = Invoke-SIPipelineUpkeep -Beat $wkBeat -CatchUp $upkeepCatchUp -Statistics { param($Beat) Invoke-SIDataStatisticsRefresh -Invoke $publishSql -When 'after the newest collection was shown' -Log $say -Beat $Beat -RecordInvoke $statsRecord } `
+        -Stats ([bool]($publishSql -and $statsOn -and $schedPub -and $schedPub.Published)) -Cleanup $upkeepCleanup -Log $say @upkeepPhaseArgs
     & $wkRelease
     exit 0
 }
@@ -1039,7 +1058,7 @@ if ($upkeepDo.Run) {
         try { $wkState.Held = [bool](& $wkEnterFn -Store $wkState.Store -Lock $wkLock -Holder $wkHolder -What $wkWhat) } catch { $wkState.Held = $false }
         if ($wkState.Held) { $wkState.Last = [datetime]::UtcNow } else { $upkeepMine = $false; & $say 'INFO' 'another wake-up is bringing the copies the pages show and the clean-up of old data up to date -- this one leaves it to it' }
     }
-    if ($upkeepMine) { $null = Invoke-SIPipelineUpkeep -Beat $wkBeat -CatchUp $upkeepCatchUp -Statistics $upkeepStats -Stats ([bool]$upkeepDo.Stats) -Cleanup $upkeepCleanup -Log $say }
+    if ($upkeepMine) { $null = Invoke-SIPipelineUpkeep -Beat $wkBeat -CatchUp $upkeepCatchUp -Statistics $upkeepStats -Stats ([bool]$upkeepDo.Stats) -Cleanup $upkeepCleanup -Log $say @upkeepPhaseArgs }
 } elseif ($upkeepDo.Why) { & $say 'INFO' $upkeepDo.Why }
 & $wkRelease
 # ---- #1201 DATA HEALTH NEVER DEPENDS ON A FINISHED RUN (engine\data-health\_shared\SI-DataHealthOnOwn.ps1): the check runs in the

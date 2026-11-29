@@ -48,6 +48,23 @@ function Get-SIReleasedDisplay {
     ''
 }
 
+function Resolve-SIRunningRelease {
+    <# PURE. #1476: the release this package RUNS. -Release = BUILD.json 'release'; -Running = the package's own VERSION. An
+       image-only patch (3.1.56 -> 3.1.56.1) carries the patch number in VERSION -- the job image tag (v<VERSION>-<hash>) and
+       the updater's "the jobs run X" read it -- while a patch archive made before #1476 kept 'release' at the base. -Running
+       wins ONLY when it is exactly an image-only patch of -Release: four parts, the same first three, and higher. Anything
+       else (another release, a lower or three-part VERSION, not a version, none) = -Release unchanged: a version is never
+       reported higher than what the package is, and never moves to another release. SI-TelemetrySend.ps1 holds the same
+       rule (Resolve-SITelemetryRunningRelease); the tests run both over one table. #>
+    param([AllowNull()][AllowEmptyString()][string]$Release, [AllowNull()][AllowEmptyString()][string]$Running)
+    $r = "$Release".Trim(); $n = "$Running".Trim()
+    if ($r -notmatch '^\d{1,6}(\.\d{1,12}){2,3}$' -or $n -notmatch '^\d{1,6}(\.\d{1,12}){3}$') { return $r }
+    $p3 = { param($x) (@("$x".Split('.')) | Select-Object -First 3) -join '.' }
+    if ((& $p3 $n) -ne (& $p3 $r)) { return $r }
+    try { if ([version]$n -gt [version]$r) { return $n } } catch { }
+    $r
+}
+
 function ConvertTo-SIDocsVersion {
     <# PURE. #1264: -Value when it is a SecurityInsight version -- digits and dots, 3 or 4 parts (3.1.24, 3.1.24.1) -- else ''.
        The only shape that is ever stamped or sent as docsVersion (Invardia's heartbeat contract refuses a bad version). #>
@@ -135,7 +152,11 @@ function Read-SIBuildInfo {
                 # the stamped display wins: it is what the build said, and the reader must not re-derive it differently
                 if ("$($j.display)".Trim()) { $o.display = "$($j.display)".Trim() }
                 # the release stamped by Publish-SIRelease travels on (an image build writes BUILD.json again from this)
-                if ($j.PSObject.Properties['release'] -and "$($j.release)".Trim()) { $o | Add-Member -NotePropertyName 'release' -NotePropertyValue "$($j.release)".Trim() -Force }
+                # #1476: an image-only patch's own number (VERSION) when the stamp still names its base (Resolve-SIRunningRelease)
+                if ($j.PSObject.Properties['release'] -and "$($j.release)".Trim()) {
+                    $j.release = Resolve-SIRunningRelease -Release ([string]$j.release) -Running (Read-SIVersionFile -SolutionRoot $SolutionRoot)
+                    $o | Add-Member -NotePropertyName 'release' -NotePropertyValue "$($j.release)".Trim() -Force
+                }
                 # #1264: the docs' live version stamped at build time travels on the same way (a value that is not a version: none)
                 $dv = if ($j.PSObject.Properties['docsVersion']) { ConvertTo-SIDocsVersion -Value $j.docsVersion } else { '' }
                 if ($dv) { $o | Add-Member -NotePropertyName 'docsVersion' -NotePropertyValue $dv -Force }

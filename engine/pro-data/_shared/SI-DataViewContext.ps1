@@ -257,8 +257,12 @@ function Get-SIDataIssueContextSql {
         highest EPSS, the most attack paths) and a DATE column the EARLIEST (the earliest end of support, the earliest due
         date) -- what a person prioritises on. A text is never cut. Reads the finding context COLUMNS (never DetailJson).
         Returns the number of issue rows.
+        -Timed (#1467, measurement only): the SAME statements with a time mark after each of its ten statement groups -- each mark
+        a line of its own ending in '-- #1467 timing', so the statement without those lines is exactly the statement without
+        -Timed -- and ONE more answer before the number: 'N|group=ms;group=ms;...' (the first answer, so a scalar read gets it;
+        the number itself still follows as before). ConvertFrom-SIDataIssueContextTimed reads it.
     #>
-    param([Parameter(Mandatory)]$List)
+    param([Parameter(Mandatory)]$List, [switch]$Timed)
     $by = @{}; foreach ($e in @($List.finding)) { $by[[string]$e.key] = [string]$e.column }
     $all = @(@($List.finding) | Where-Object { [string]$_.issue })
     $cols = @($all | Where-Object { [string]$_.type -like 'NVARCHAR*' })
@@ -313,7 +317,7 @@ function Get-SIDataIssueContextSql {
         if ($c[1] -like 'NVARCHAR*') { $how = 'CONVERT(varbinary(max), {0}.[' + $c[0] + '])' } elseif ($c[1] -eq 'FLOAT') { $how = 'CONVERT(binary(8), {0}.[' + $c[0] + '])' }
         $cmpX.Add(($how -f 'x')); $cmpT.Add(($how -f 't'))
     }
-    @"
+    $sql = @"
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 -- #1432 ONE SPELLING, EVERY RUN: a key, an item and an asset name are grouped ignoring case and trailing blanks (the database's
@@ -392,13 +396,19 @@ WITH d AS (
     SELECT g.K, $($pivot -join ",`r`n           ")
     FROM g GROUP BY g.K
 )
+-- #1467 the pivot is STORED first (one row per key), then joined: joined straight from the CTE the plan could compute the
+-- items' aggregates again for every key (100,000 findings: 231 s on one core, against 4 s for the same rows at 300,000) -- the
+-- same expressions, the same groups; every value is fixed by its group (the items of a key and column are told apart by the
+-- collation and ordered by place, then item), so the rows are the same bytes whatever the plan
+SELECT p.* INTO #p FROM p;
+CREATE UNIQUE CLUSTERED INDEX CX_p ON #p (K);
 INSERT #ic (CollectionId, IssueKey, Findings, Assets, AssetNamesShown, AssetNames, $names$typedCols)
 SELECT @CollectionId, a.K, a.Findings, a.Assets, ISNULL(nn.Shown, 0), nn.Names, $pnames$typedSel
 FROM #a AS a
 LEFT JOIN #n AS nn ON nn.K = a.K
-LEFT JOIN p ON p.K = a.K;
+LEFT JOIN #p AS p ON p.K = a.K;
 DECLARE @n INT = @@ROWCOUNT;
-DROP TABLE #v;
+DROP TABLE #v, #p;
 DECLARE @whole bit = CASE WHEN EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'sidata.IssueContext') AND name NOT IN ($knownSql)) THEN 1 ELSE 0 END;
 BEGIN TRAN;
 IF @whole = 1
@@ -416,6 +426,92 @@ UPDATE sidata.Collection SET ContextAt = SYSUTCDATETIME(), ContextSet = @Set WHE
 COMMIT;
 SELECT @n;
 "@
+    if (-not $Timed) { return $sql }
+    Add-SIDataIssueContextTiming -Sql $sql
+}
+
+# #1467 the issue rows' ten statement groups, each with the text its time mark follows (the end of the group's last
+# statement). Each anchor occurs exactly once in the statement; a mark after the INSERT #ic would change @@ROWCOUNT, so the
+# group 'items and pivot' is marked after the DECLARE @n that reads it.
+$script:SIDataIssueTimingMarks = @(
+    @('read findings',   'CREATE UNIQUE CLUSTERED INDEX CX_f ON #f (FindingId);'),
+    @('keys',            'ORDER BY m.RiskScore DESC, m.FindingId) FROM m;'),
+    @('distinct values', 'HASHBYTES(''SHA2_256'', CONVERT(varbinary(max), c.V)), DATALENGTH(c.V);'),
+    @('values read',     'WHERE c.Col = u.Col;'),
+    @('items split',     'DROP TABLE #u0, #u;'),
+    @('counts',          "FROM #k AS k JOIN #f AS f ON f.FindingId = k.FindingId`nGROUP BY k.K;"),
+    @('asset names',     'GROUP BY r.K;'),
+    @('items and pivot', 'CREATE UNIQUE CLUSTERED INDEX CX_p ON #p (K);'),
+    @('joined',          'DECLARE @n INT = @@ROWCOUNT;'),
+    @('write',           'COMMIT;')
+)
+$script:SIDataIssueTimingTag = '-- #1467 timing'
+# #1467 which failures of the timed issue rows are Azure SQL's platform answers (a timeout, a deadlock, throttling, a failover):
+# THE shared classifier Test-SISqlStatementTransient (engine\_shared\SI-SqlRetry.ps1). Such a failure fails the step as before --
+# the statement as it is would meet the same database, and a second full run is never started on it
+if (-not (Get-Command -Name Test-SISqlStatementTransient -ErrorAction SilentlyContinue)) {
+    $sqlRetryFile = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-SqlRetry.ps1')
+    if (Test-Path -LiteralPath $sqlRetryFile) { . $sqlRetryFile }
+}
+
+function Add-SIDataIssueContextTiming {
+    <#
+        PURE. The issue rows' statement (-Sql, Get-SIDataIssueContextSql) with its time marks: a declaration after SET XACT_ABORT
+        ON, one mark line after each group's anchor and, after COMMIT's mark, one answer 'N|group=ms;...' before 'SELECT @n;'.
+        Every added line ends in the timing tag; nothing else is changed. THROWS when an anchor is not there exactly once.
+    #>
+    param([Parameter(Mandatory)][string]$Sql)
+    # (the statement's own lines end as its source file's do, the lists joined into it end in CR LF: each added line ends as
+    # the line it follows does)
+    $tag = $script:SIDataIssueTimingTag
+    $at = {
+        param([string]$Text, [string]$Anchor)
+        $re = [regex]::Escape($Anchor).Replace('\n', '\r?\n')
+        $ms = [regex]::Matches($Text, $re)
+        if ($ms.Count -ne 1) { throw ("the issue context statement is not in the shape its timing knows ({0})" -f $Anchor) }
+        $e = $Text.IndexOf("`n", $ms[0].Index + $ms[0].Length, [StringComparison]::Ordinal)
+        if ($e -lt 0) { throw ("the issue context statement is not in the shape its timing knows ({0}: no line end)" -f $Anchor) }
+        $eol = $(if ($e -gt 0 -and $Text[$e - 1] -eq "`r") { "`r`n" } else { "`n" })
+        [pscustomobject]@{ At = $e + 1; Eol = $eol }
+    }
+    $out = $Sql
+    $p = & $at $out 'SET XACT_ABORT ON;'
+    $out = $out.Insert($p.At, ("DECLARE @tm nvarchar(max) = N'', @t0 datetime2(7) = SYSUTCDATETIME(); {0}{1}" -f $tag, $p.Eol))
+    foreach ($m in $script:SIDataIssueTimingMarks) {
+        $p = & $at $out $m[1]
+        $line = "SET @tm = CONCAT(@tm, N'{0}=', DATEDIFF(millisecond, @t0, SYSUTCDATETIME()), N';'); SET @t0 = SYSUTCDATETIME(); {1}{2}" -f $m[0], $tag, $p.Eol
+        if ($m[0] -eq 'write') { $line += ("SELECT CONCAT(@n, N'|', @tm); {0}{1}" -f $tag, $p.Eol) }
+        $out = $out.Insert($p.At, $line)
+    }
+    $out
+}
+
+function Remove-SIDataIssueContextTiming {
+    <# PURE. A statement with every line that ends in the timing tag taken out (what -Timed added) -- the tests' proof. #>
+    param([Parameter(Mandatory)][string]$Sql)
+    [regex]::Replace($Sql, ('(?m)^[^\r\n]*' + [regex]::Escape($script:SIDataIssueTimingTag) + '\r?\n'), '')
+}
+
+function ConvertFrom-SIDataIssueContextTimed {
+    <#
+        PURE. The answer of the timed issue statement -> @{ Issues = the number of issue rows; Groups = @(@{ Name; Seconds }) }.
+        An answer without the times (a number: a seam that answers as before) is its number and no groups. Never throws.
+    #>
+    param($Value)
+    $out = [ordered]@{ Issues = 0L; Groups = @(); Read = $true }
+    if ($null -eq $Value -or $Value -is [System.DBNull]) { return [pscustomobject]$out }
+    $s = [string]$Value
+    $bar = $s.IndexOf('|')
+    if ($bar -lt 0) { try { $out.Issues = [long]$Value } catch { $out.Issues = 0L }; return [pscustomobject]$out }
+    $n = 0L; if (-not [long]::TryParse($s.Substring(0, $bar), [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { $out.Read = $false }; $out.Issues = $n
+    $g = New-Object System.Collections.Generic.List[object]
+    foreach ($part in $s.Substring($bar + 1).Split(';')) {
+        $eq = $part.LastIndexOf('='); if ($eq -le 0) { continue }
+        $ms = 0L; if (-not [long]::TryParse($part.Substring($eq + 1), [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$ms)) { continue }
+        $g.Add([pscustomobject]@{ Name = $part.Substring(0, $eq); Seconds = ($ms / 1000.0) })
+    }
+    $out.Groups = $g.ToArray()
+    [pscustomobject]$out
 }
 
 function Get-SIDataFindingContextBoundsSql {
@@ -459,6 +555,25 @@ function Get-SIDataContextMarkWriteSql {
     "IF OBJECT_ID('sidata.ViewState') IS NOT NULL BEGIN UPDATE sidata.ViewState SET Value = @Value, UpdatedAt = SYSUTCDATETIME() WHERE Name = @Name; IF @@ROWCOUNT = 0 INSERT sidata.ViewState (Name, Value) VALUES (@Name, @Value); END"
 }
 
+function Get-SIDataContextLeftOutPrint {
+    <# PURE. #1488 the reports a field fill left out, as ONE fixed-width value (64 hex characters, the SHA-256 of the SORTED,
+       distinct report numbers '.'-joined): it always fits sidata.ViewState.Value, however many reports are left out. #>
+    param([AllowEmptyCollection()][int[]]$Reports = @())
+    $t = 'er1|' + ((@($Reports | Sort-Object -Unique) | ForEach-Object { [string]$_ }) -join '.')
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($t)) } finally { $sha.Dispose() }
+    -join @($h | ForEach-Object { $_.ToString('X2') })
+}
+
+function Test-SIDataContextResumeOk {
+    <# PURE. #1488 may a field fill go on from its resume mark? Only when the record of the reports the last run left out is
+       there and names EXACTLY the reports left out now (-Now, Get-SIDataContextLeftOutPrint). No record, an empty one, one in
+       another form (a list written before) = no. #>
+    param([AllowNull()]$Recorded, [Parameter(Mandatory)][string]$Now)
+    if ($null -eq $Recorded -or $Recorded -is [System.DBNull]) { return $false }
+    $r = ([string]$Recorded).Trim()
+    ($r -match '^[0-9A-F]{64}$') -and [string]::Equals($r, $Now, [StringComparison]::Ordinal)
+}
 function Get-SIDataContextMarkClearSql {
     <# The collection is prepared: its resume mark goes. #>
     "IF OBJECT_ID('sidata.ViewState') IS NOT NULL DELETE FROM sidata.ViewState WHERE Name = @Name;"
@@ -776,8 +891,14 @@ function Invoke-SIDataViewContext {
         # #1337 SI_Data_LoadPerReport (SI-DataReportEarly.ps1): '' = the setting; off = exactly as before; on (default) = their ranges are left out of this fill; shadow =
         # the reports Risk Analysis filled early are compared with this fill first (a difference is a warning), every row is
         # still filled here
-        [string]$LoadPerReport = '')
+        [string]$LoadPerReport = '',
+        # #1467 MEASUREMENT ONLY: { param([string]$Name, [double]$Seconds, [long]$Rows) } gets each statement group's time per
+        # collection ('field fill (collection 57)', 'issue rows: keys (collection 57)', ...); the issue rows then run with their
+        # time marks (Get-SIDataIssueContextSql -Timed). Not given = exactly as before. A failing callback is ignored.
+        [scriptblock]$PhaseTime)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
+    $vcPt = { param([string]$Name, [long]$Cid, [double]$Seconds, [long]$Rows = -1) if ($PhaseTime) { try { $null = & $PhaseTime ('{0} (collection {1})' -f $Name, $Cid) $Seconds $Rows } catch { } } }
+    $vcGw = [Diagnostics.Stopwatch]::new()
     $vcCsResults = New-Object System.Collections.Generic.List[object]
     $early = [ordered]@{ Mode = 'off'; Reports = 0; Rows = 0L; Compared = 0L; Differences = 0L; Rejected = 0 }
     if (Get-Command -Name Get-SIDataLoadPerReportMode -ErrorAction SilentlyContinue) { $early.Mode = $(if ($LoadPerReport) { Get-SIDataLoadPerReportMode -Value $LoadPerReport } else { Get-SIDataLoadPerReportMode }) }
@@ -804,12 +925,20 @@ function Invoke-SIDataViewContext {
         $fillAll = $fill
         $vcCsOn = ($ChangedSet -in 'shadow', 'on') -and [bool](Get-Command -Name Start-SIDataViewContextChangedSet -ErrorAction SilentlyContinue)
         $issue = Get-SIDataIssueContextSql -List $List
+        # #1467 the timed form is measurement only: when it cannot be made (the statement is not in the shape its marks know),
+        # the step goes on with the statement as it is -- said once -- and never fails because of its timing
+        $issueTimed = $null; $vcTimedFailed = New-Object System.Collections.Generic.List[string]; $vcTimedWhy = ''
+        if ($PhaseTime) {
+            try { $issueTimed = Get-SIDataIssueContextSql -List $List -Timed }
+            catch { $issueTimed = $null; & $Log 'WARN' ("context     : the issue rows are prepared without their statement times this run ({0})" -f $_.Exception.Message) }
+        }
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $size = [long]5000; $done = 0; $rows = [long]0; $issues = [long]0
         $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue); $lastMs = 0L
         foreach ($p in $pending) {
             if ($done -gt 0 -and $clock.Elapsed.TotalSeconds -gt $BudgetSeconds) { break }
             $cid = [int]$p['CollectionId']
+            $vcGw.Restart(); $vcFillSec = 0.0; $vcMine = -1L; $vcAll = [Diagnostics.Stopwatch]::StartNew()
             $bRaw = & $Invoke (Get-SIDataFindingContextBoundsSql) @{ CollectionId = $cid } 'reader'
             $b = @($bRaw) | Select-Object -First 1
             $fill = $fillAll; $vcCsState = $null; $vcCsCheck = $null
@@ -818,6 +947,7 @@ function Invoke-SIDataViewContext {
                 # #1319 shadow / on: the unchanged findings' prepared columns from the published collection (SI-DataChangedSet.ps1);
                 # $null (off) or a full build leaves the fill exactly as it is
                 $vcMarkTail = ''
+                $vcBoundSec = $vcGw.Elapsed.TotalSeconds; $vcGw.Restart()
                 if ($vcCsOn) {
                     # the mark as it is stored: a quick build's mark names its build, base and seed -- the same build goes on with the same
                     # sample, anything else is filled again from the start (a full fill always reads the whole collection)
@@ -829,32 +959,44 @@ function Invoke-SIDataViewContext {
                         $fill = [string]$vcCsState.Fill; $vcMarkTail = [string]$vcCsState.MarkTail
                         if (-not $vcCsState.ResumeOk) { try { $null = & $Invoke (Get-SIDataContextMarkWriteSql) @{ Name = (Get-SIDataContextMarkName -CollectionId $cid -SetId $setId); Value = [string]($lo - 1) } 'nonquery' } catch { } }
                     }
+                    & $vcPt 'what changed: prepare' $cid $vcGw.Elapsed.TotalSeconds -1
                 }
+                $vcGw.Restart()
                 # NO LIMITS (owner 2026-10-22, a large install: hours serial while the database sat at 4 % CPU): ONLY THE ROWS NOT YET
                 # FILLED -- a fill that a run left half done goes on from the last range it finished (sidata.ViewState
                 # 'ctx:<collection>:<list>', kept after every wave) instead of reading every finding's JSON again
                 $mark = Get-SIDataContextMarkName -CollectionId $cid -SetId $setId
-                try {
-                    $wm = & $Invoke (Get-SIDataContextMarkReadSql) @{ Name = $mark; CollectionId = $cid } 'scalar'
-                    if ($null -ne $wm -and -not ($wm -is [System.DBNull])) { $w = 0L; $wmText = [string]$wm; if ($vcMarkTail -and $wmText.EndsWith($vcMarkTail)) { $wmText = $wmText.Substring(0, $wmText.Length - $vcMarkTail.Length) }; if ([long]::TryParse($wmText, [ref]$w) -and $w -gt $after -and $w -le $hi) { & $Log 'INFO' ("context     : collection {0} goes on where the last run left its field fill" -f $cid); $after = $w } }
-                } catch { }
+                # (#1488: the resume mark is read further down, once this run's reports left out are known)
+                & $vcPt 'bounds and mark' $cid ($vcBoundSec + $vcGw.Elapsed.TotalSeconds) -1
+                $vcGw.Restart()
                 # #740: a long fill is never silent -- one plain line about once a minute: the rows so far, of how many, and
                 # about how long is left (from the pace so far)
                 $total = $hi - $lo + 1
                 $nv = $b['N']; if ($null -ne $nv -and -not ($nv -is [System.DBNull])) { $total = [long]$nv }
                 $mine = [long]0; $fillClock = [Diagnostics.Stopwatch]::StartNew(); $said = [double]0
                 # #1337 the reports Risk Analysis filled as each was complete (SI-DataReportEarly.ps1): only those that still
-                # match; shadow compares them with this fill first, on leaves their ranges out (not with a quick build of #1319)
-                $skipIv = New-Object System.Collections.Generic.List[object]
-                if ($early.Mode -ne 'off' -and (Get-Command -Name Get-SIDataReportEarlyIntervals -ErrorAction SilentlyContinue) -and ($null -eq $vcCsState -or [string]$vcCsState.Build -eq 'full')) {
-                    $eiv = Get-SIDataReportEarlyIntervals -Invoke $Invoke -CollectionId $cid -SetId $setId -Print (Get-SIDataEarlyPrint -Invoke $Invoke)
+                # match; shadow compares them with this fill first, on leaves their own rows out (not with a quick build of #1319)
+                $earlyOn = $early.Mode -ne 'off' -and [bool](Get-Command -Name Get-SIDataReportEarlyIntervals -ErrorAction SilentlyContinue)
+                $skipNow = @()
+                # #1488 a collection whose early fill is not used is never silent: ONE line naming why
+                if ($earlyOn -and $null -ne $vcCsState -and [string]$vcCsState.Build -ne 'full') {
+                    & $Log 'INFO' ("context     : collection {0} -- the reports filled as each was complete are not used: this run fills only the findings that changed ({1} build)" -f $cid, [string]$vcCsState.Build)
+                }
+                if ($earlyOn -and ($null -eq $vcCsState -or [string]$vcCsState.Build -eq 'full')) {
+                    $ePrint = Get-SIDataEarlyPrint -Invoke $Invoke
+                    $eiv = Get-SIDataReportEarlyIntervals -Invoke $Invoke -CollectionId $cid -SetId $setId -Print $ePrint
                     $early.Rejected += @($eiv.Rejected).Count
                     foreach ($rj in @($eiv.Rejected)) { & $Log 'WARN' ("context     : collection {0}, {1} -- that report filled as it was complete is not taken; it is filled here as before" -f $cid, $rj) }
+                    if (@($eiv.Intervals).Count -eq 0 -and @($eiv.Rejected).Count -eq 0) {
+                        $noWhy = if (-not $ePrint) { 'the view values are not worked out as the findings are stored' } else { 'Risk Analysis left no report filled (its log names why, report by report)' }
+                        & $Log 'INFO' ("context     : collection {0} -- no report was filled as it was complete: {1}; every finding is filled here" -f $cid, $noWhy)
+                    }
                     if (@($eiv.Intervals).Count -gt 0) {
                         if ($early.Mode -eq 'shadow') {
-                            $diffSql = Get-SIDataFindingContextDiffSql -Fill $fillAll
                             $dn = 0L; $dr = New-Object System.Collections.Generic.List[string]
                             foreach ($x in @($eiv.Intervals)) {
+                                # #1488 by report: that report's OWN rows of its range (rows of other reports inside it are not its)
+                                $diffSql = Get-SIDataFindingContextDiffSql -Fill (Get-SIDataContextReportFill -Fill $fillAll -Report ([int]$x.Report))
                                 $d = [long](& $Invoke $diffSql @{ CollectionId = $cid; After = ([long]$x.Lo - 1); Upto = [long]$x.Hi } 'scalar')
                                 $early.Compared += [long]$x.Rows; $dn += $d; if ($d -gt 0) { $dr.Add(('report {0}: {1}' -f $x.Report, $d)) }
                             }
@@ -862,11 +1004,62 @@ function Invoke-SIDataViewContext {
                             if ($dn -gt 0) { & $Log 'WARN' ("context     : collection {0} -- {1:N0} of {2:N0} finding(s) filled as their report was complete differ from the data sync's own fill ({3}); the data sync's values are kept" -f $cid, $dn, $early.Compared, ($dr -join ', ')) }
                             else { & $Log 'INFO' ("context     : collection {0} -- the {1:N0} finding(s) of {2} report(s) filled as each report was complete match the data sync's own fill (check mode: every row is filled here too)" -f $cid, $early.Compared, @($eiv.Intervals).Count) }
                         } else {
-                            foreach ($x in @($eiv.Intervals)) { $skipIv.Add($x) }
-                            $early.Reports += $skipIv.Count
+                            # #1488 on: the reports filled as each was complete are left out by their OWN rows (CollectionId +
+                            # RaReport), not by their FindingId range -- every other row, also one of another report or a carried
+                            # row inside such a range, is filled here exactly as before
+                            $skipNow = @($eiv.Intervals | ForEach-Object { [int]$_.Report } | Sort-Object -Unique)
+                            $fill = Get-SIDataContextReportFill -Fill $fill -SkipReports $skipNow
+                            foreach ($x in @($eiv.Intervals)) { $early.Rows += [long]$x.Rows; $mine += [long]$x.Rows }
+                            $early.Reports += @($eiv.Intervals).Count
                         }
                     }
+                    & $vcPt 'reports filled early' $cid $vcGw.Elapsed.TotalSeconds -1
                 }
+                # ONLY THE ROWS NOT YET FILLED (see above): the resume mark. #1488 the reports a run LEFT OUT are recorded beside
+                # it ('ctxer:<collection>:<list>' = Get-SIDataContextLeftOutPrint: a fixed-width print of the SORTED report list,
+                # whatever its length): a fill goes on from the mark ONLY when this run leaves out EXACTLY the same reports --
+                # else a report not taken this run would keep rows below the mark that no fill wrote; the fill then starts from
+                # the first row (it writes only rows whose values differ). No record (a mark written before) = from the first
+                # row. The record is NEVER written blindly: when it cannot be saved, this run does not resume, keeps no resume
+                # point at all (its mark is removed and not written again) and says so in one WARNING line.
+                $erName = 'ctxer:{0}:{1}' -f $cid, $setId
+                $erNow = Get-SIDataContextLeftOutPrint -Reports @($skipNow)
+                $markOff = $false
+                try {
+                    $wm = & $Invoke (Get-SIDataContextMarkReadSql) @{ Name = $mark; CollectionId = $cid } 'scalar'
+                    if ($null -ne $wm -and -not ($wm -is [System.DBNull])) {
+                        $w = 0L; $wmText = [string]$wm; if ($vcMarkTail -and $wmText.EndsWith($vcMarkTail)) { $wmText = $wmText.Substring(0, $wmText.Length - $vcMarkTail.Length) }
+                        if ([long]::TryParse($wmText, [ref]$w) -and $w -gt $after -and $w -le $hi) {
+                            $erWas = $null
+                            try { $erWas = & $Invoke (Get-SIDataContextMarkReadSql) @{ Name = $erName; CollectionId = $cid } 'scalar' } catch { $erWas = $null }
+                            if (Test-SIDataContextResumeOk -Recorded $erWas -Now $erNow) { & $Log 'INFO' ("context     : collection {0} goes on where the last run left its field fill" -f $cid); $after = $w }
+                            else { & $Log 'INFO' ("context     : collection {0} -- its field fill starts from the first finding again: the reports left out of the last run's fill are not the ones left out now" -f $cid) }
+                        }
+                    }
+                } catch { }
+                # a fill that starts from the first row: the OLD resume mark goes FIRST, before the new record is written -- a
+                # run stopped before its first range then leaves no mark that the new record would let the next run go on from
+                # ("starts from the first row" = $after is still Lo - 1: the fill position begins there for every collection,
+                # and only the resume above moves it. The changed-set path's own resume is the other case -- it uses no early
+                # fill, so its set of reports left out is empty and the record still pairs with its mark. Keep that true when
+                # editing the start of the fill.)
+                $erWrite = $true
+                if ($after -eq $lo - 1) {
+                    try { $null = & $Invoke (Get-SIDataContextMarkClearSql) @{ Name = $mark } 'nonquery' }
+                    catch {
+                        $erWrite = $false; $markOff = $true
+                        & $Log 'WARN' ("context     : collection {0} -- its old resume point could not be removed ({1}); the fill starts from the first finding and keeps no resume point this run" -f $cid, $_.Exception.Message)
+                    }
+                }
+                if ($erWrite) {
+                    try { $null = & $Invoke (Get-SIDataContextMarkWriteSql) @{ Name = $erName; Value = $erNow } 'nonquery' }
+                    catch {
+                        $markOff = $true; $after = $lo - 1
+                        try { $null = & $Invoke (Get-SIDataContextMarkClearSql) @{ Name = $mark } 'nonquery' } catch { }
+                        & $Log 'WARN' ("context     : collection {0} -- the record of the reports left out of its field fill could not be saved ({1}); the fill starts from the first finding and keeps no resume point this run" -f $cid, $_.Exception.Message)
+                    }
+                }
+                $vcGw.Restart()
                 # PARALLEL RANGES, SIZED TO THE DATABASE: as many ranges at once as the database has cores (its own
                 # resource governance), one fewer each time the database is saturated (SI-SqlPacing.ps1), one more again
                 # when it is not -- disjoint FindingId ranges, each on its own connection, no command time limit. A seam
@@ -896,13 +1089,7 @@ function Invoke-SIDataViewContext {
                         $wave = New-Object System.Collections.Generic.List[object]
                         $from = $after
                         for ($k = 0; $k -lt $workersNow -and $from -lt $hi; $k++) {
-                            # #1337 on: a report filled as it was complete is left out (its range is its own, checked above)
-                            while ($skipIv.Count -gt 0 -and [long]$skipIv[0].Hi -le $from) { $skipIv.RemoveAt(0) }
-                            if ($skipIv.Count -gt 0 -and $from -ge ([long]$skipIv[0].Lo - 1)) {
-                                $early.Rows += [long]$skipIv[0].Rows; $mine += [long]$skipIv[0].Rows; $from = [long]$skipIv[0].Hi; $skipIv.RemoveAt(0); $k--; continue
-                            }
                             $to = [Math]::Min($hi, $from + $size)
-                            if ($skipIv.Count -gt 0 -and $to -gt ([long]$skipIv[0].Lo - 1)) { $to = [long]$skipIv[0].Lo - 1 }
                             $wave.Add(@($from, $to)); $from = $to
                         }
                         if ($wave.Count -eq 0) { $after = $from; continue }
@@ -920,7 +1107,7 @@ function Invoke-SIDataViewContext {
                         if ($ctxTick) { $null = Step-SIStepProgressTicker -Ticker $ctxTick -Done $mine }
                         $after = $from
                         # the wave is whole: everything up to $after is filled -- the next run starts from there
-                        try { $null = & $Invoke (Get-SIDataContextMarkWriteSql) @{ Name = $mark; Value = ([string]$after + $vcMarkTail) } 'nonquery' } catch { }
+                        if (-not $markOff) { try { $null = & $Invoke (Get-SIDataContextMarkWriteSql) @{ Name = $mark; Value = ([string]$after + $vcMarkTail) } 'nonquery' } catch { } }
                         $size = Get-SIDataNextSize -Current $size -ElapsedMs $ms -TargetMs $TargetMs -Minimum 500
                         $now = $fillClock.Elapsed.TotalSeconds
                         if ($after -lt $hi -and ($now - $said) -ge $ProgressSeconds) {
@@ -932,7 +1119,10 @@ function Invoke-SIDataViewContext {
                     # difference: the whole collection is filled again with the field fill as it is (the full build), before anything
                     # is published -- the fill writes only what differs, so what it holds then is exactly the full build's
                     if ($vcCsPass -eq 1 -and $vcCsState -and [string]$vcCsState.Build -in 'shadow', 'changed-set') {
+                        $vcFillSec += $vcGw.Elapsed.TotalSeconds; $vcGw.Restart()
                         $vcCsCheck = Test-SIDataViewContextChangedSet -Invoke $Invoke -State $vcCsState -List $List -CollectionId $cid -Lo $lo -Hi $hi -Log $Log
+                        & $vcPt 'what changed: compare' $cid $vcGw.Elapsed.TotalSeconds -1
+                        $vcGw.Restart()
                         if ($vcCsCheck.Redo) {
                             $fill = $fillAll; $after = $lo - 1; $vcMarkTail = ''
                             try { $null = & $Invoke (Get-SIDataContextMarkWriteSql) @{ Name = $mark; Value = [string]$after } 'nonquery' } catch { }
@@ -941,10 +1131,39 @@ function Invoke-SIDataViewContext {
                     }
                     break
                 }
+                $vcFillSec += $vcGw.Elapsed.TotalSeconds; $vcMine = $mine
+                & $vcPt 'field fill' $cid $vcFillSec $vcMine
             }
-            $issues += [long](& $Invoke $issue @{ CollectionId = $cid; Set = $setId } 'scalar')
+            $vcGw.Restart()
+            $vcIt = $null
+            if ($issueTimed) {
+                # #1467: the timed statement answers 'N|group=ms;...' first -- the same number of issue rows, and its groups' times. A
+                # timed run that fails is said and the statement as it is runs instead (one transaction, XACT_ABORT: nothing of the
+                # failed run is kept; the statement writes only what differs); a failure of that one fails the step as before
+                try { $vcIt = ConvertFrom-SIDataIssueContextTimed (& $Invoke $issueTimed @{ CollectionId = $cid; Set = $setId } 'scalar') }
+                catch {
+                    # a platform answer (timeout, deadlock, throttling, failover: Test-SISqlStatementTransient) fails the step as before --
+                    # no second full run on a database that just answered so; any other failure of the timed form: the statement as it
+                    # is, said once for the step (below)
+                    $vcTe = $_
+                    $vcTransient = $true
+                    if (Get-Command -Name Test-SISqlStatementTransient -ErrorAction SilentlyContinue) { $vcTransient = [bool](Test-SISqlStatementTransient -ErrorRecord $vcTe) }
+                    if ($vcTransient) { & $Log 'WARN' ("context     : collection {0} -- the timed statement of the issue rows met a temporary database answer ({1}); the step stops as before and is tried again on the next run" -f $cid, [string]$vcTe.Exception.Message); throw }
+                    $vcIt = $null; $vcTimedFailed.Add([string]$cid); if (-not $vcTimedWhy) { $vcTimedWhy = [string]$vcTe.Exception.Message }
+                }
+                if ($vcIt -and -not $vcIt.Read) { & $Log 'WARN' ("context     : collection {0} -- the issue rows' answer was not a number; their count is not known this run (the rows are stored)" -f $cid) }
+            }
+            if ($vcIt) {
+                $issues += [long]$vcIt.Issues
+                & $vcPt 'issue rows' $cid $vcGw.Elapsed.TotalSeconds ([long]$vcIt.Issues)
+                foreach ($vg in @($vcIt.Groups)) { & $vcPt ('issue rows: ' + [string]$vg.Name) $cid ([double]$vg.Seconds) -1 }
+            } else {
+                $issues += [long](& $Invoke $issue @{ CollectionId = $cid; Set = $setId } 'scalar')
+            }
+            $vcGw.Restart()
             # the collection is prepared (its ContextAt is set): its resume mark is no longer needed
             try { $null = & $Invoke (Get-SIDataContextMarkClearSql) @{ Name = (Get-SIDataContextMarkName -CollectionId $cid -SetId $setId) } 'nonquery' } catch { }
+            try { $null = & $Invoke (Get-SIDataContextMarkClearSql) @{ Name = ('ctxer:{0}:{1}' -f $cid, $setId) } 'nonquery' } catch { }   # #1488 the reports left out go with it
             # #1337 and so are the marks of its reports filled early
             if (Get-Command -Name Remove-SIDataReportEarlyLoad -ErrorAction SilentlyContinue) { Remove-SIDataReportEarlyLoad -Invoke $Invoke -CollectionId $cid }
             # #1319 the phase's record is finished only now (a collection whose prepared context did not complete is never a base)
@@ -957,8 +1176,20 @@ function Invoke-SIDataViewContext {
                 }
                 $vcCsResults.Add($vcCsRes)
             }
+            & $vcPt 'marks and record' $cid $vcGw.Elapsed.TotalSeconds -1
+            # #1487 which path the collection took (its whole time; Rows = the findings carried unchanged, -1 when none were):
+            # 'full' (what changed is off or decided a full build), 'changed-set' / 'shadow' (the quick build / its check mode), or
+            # 'full after the quick build differed' (the sample check found a difference: everything filled again)
+            $vcPath = 'full'; $vcCarried = -1L
+            if ($vcCsState) {
+                $vcPath = [string]$vcCsState.Build
+                if ($vcPath -in 'changed-set', 'shadow') { $vcCarried = [long]$vcCsState.Carried }
+                if ($vcCsCheck -and $vcCsCheck.Redo) { $vcPath = 'full after the quick build differed' }
+            }
+            & $vcPt ('path: ' + $vcPath) $cid $vcAll.Elapsed.TotalSeconds $vcCarried
             $done++
         }
+        if ($vcTimedFailed.Count -gt 0) { & $Log 'WARN' ("context     : the timed issue rows did not run for {0} collection(s) ({1}: {2}); they were prepared without their statement times" -f $vcTimedFailed.Count, ($vcTimedFailed -join ', '), $vcTimedWhy) }
         $left = $pending.Count - $done
         & $Log 'OK' ("context     : {0} collection(s) got their prepared context ({1} finding row(s), {2} CVE / issue row(s))" -f $done, $rows, $issues)
         if ($early.Mode -eq 'on' -and $early.Rows -gt 0) { & $Log 'INFO' ("context     : {0:N0} finding row(s) of {1} report(s) were filled as each report was complete and are not read again here" -f $early.Rows, $early.Reports) }
@@ -1784,6 +2015,11 @@ function Get-SIDataViewsReadySql {
     if ($Views) { $ready = " AND (Kind <> N''Detailed'' OR DerivedAt IS NOT NULL)" }
     # #717: a collection whose finding rows the retention removed stays out of the collection views' list
     if (Get-Command -Name Get-SIDataLiveFilter -ErrorAction SilentlyContinue) { $ready += (Get-SIDataLiveFilter) }
+    # #1488 the build rule (#1226): a collection no build step may build is never marked shown -- not one recorded not trusted
+    # (a stopped run's), not one never shown beside a newer trusted one. Else such a collection, once its derive was done,
+    # became "built" on the next run's mark: shown, and built again by every step after any re-derive. (Inside the quoted
+    # statement below: its quotes doubled.)
+    if (Get-Command -Name Get-SIDataBuildFilter -ErrorAction SilentlyContinue) { $ready += ((Get-SIDataBuildFilter) -replace "'", "''") }
     @"
 SET NOCOUNT ON;
 IF COL_LENGTH('sidata.Collection', 'ViewsReadyAt') IS NULL BEGIN SELECT -1; RETURN; END
@@ -1839,3 +2075,202 @@ if (-not (Get-Command -Name Get-SIDataReportEarlyIntervals -ErrorAction Silently
     $__siEarly = Join-Path $PSScriptRoot 'SI-DataReportEarly.ps1'
     if (Test-Path -LiteralPath $__siEarly) { . $__siEarly }
 }
+
+# ---------------------------------------------------------------------------------------------------------------------
+#  #1480 (owner 2026-11-28 "Rebuild only what moved") THE VIEW STEPS' SCOPED VERSIONS -- a NEW asset merge into an older,
+#  already built collection (SI-DataScopedRederive.ps1). The rows moved from FromKey to ToKey (sidata.MergeScope). What these
+#  steps store from a finding is its own columns -- the asset KEY only in a count of DISTINCT assets and in the per-asset rows:
+#    CVE summary          Assets (both variants) of the CVEs of the moved findings; everything else is the findings' own values
+#    asset risk summary   the rows of every From and To asset (both variants), the state's asset counts
+#    domain / category    the pairs are the findings' own domain and category: nothing moves
+#    report preview       the counts are per report / domain / severity / tier / CVE: nothing moves
+#    view context         the field fill is each finding's own document: nothing moves; the issue rows' Assets of the keys of
+#                         the moved findings
+#  Never a collection's mark (DerivedAt, ContextAt ...) nor a state's BuiltAt: the steps after them see nothing new.
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Get-SIDataScopedAffectedAssetsSql {
+    <# PURE. #aff = every From and To asset of the collection's scope (@CollectionId). #>
+    'CREATE TABLE #aff (K NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #aff (K) SELECT ms.FromKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId UNION SELECT ms.ToKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId;'
+}
+
+function Get-SIDataScopedCveSummarySql {
+    <# ONE collection's scope: the per-CVE rows (both variants) of every CVE a moved finding carries, from the SAME expressions as
+       Get-SIDataCveSummarySql restricted to those CVEs -- so a moved finding's new tier, lifecycle or exemption counts in its
+       CVE as in today's step, and its old one no longer -- and the state's counts from the rows. #>
+    $n = (Get-SIDataCveSummarySql).Replace("`r`n", "`n")
+    $where = "WHERE f.CollectionId = @CollectionId AND f.Cve IS NOT NULL AND (f.CiLifecycle IS NULL OR f.CiLifecycle = N'active')"
+    $cut = $n.IndexOf('DECLARE @cves INT')
+    if ($n.IndexOf($where) -lt 0 -or $cut -lt 0) { throw 'the per-CVE statement could not be scoped' }
+    $head = $n.Substring(0, $cut).Replace($where, $where + ' AND f.Cve IN (SELECT k.Cve FROM #k AS k)')
+    $head = $head.Replace('SET XACT_ABORT ON;', @'
+SET XACT_ABORT ON;
+CREATE TABLE #k (Cve NVARCHAR(100) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #k (Cve) SELECT DISTINCT f.Cve FROM sidata.MergeScope AS ms JOIN sidata.Finding AS f ON f.CollectionId = ms.CollectionId AND f.FindingId = ms.FindingId
+WHERE ms.CollectionId = @CollectionId AND f.Cve IS NOT NULL;
+'@)
+    $head + @'
+BEGIN TRAN;
+DELETE FROM sidata.CveSummary WHERE CollectionId = @CollectionId AND Cve IN (SELECT k.Cve FROM #k AS k);
+INSERT sidata.CveSummary (CollectionId, Cve, Title, Severity, SeverityRank, Cvss, HasExploit, Assets, Findings, MaxRisk, TotalRisk, Tier, Tier0Findings)
+SELECT @CollectionId, s.Cve, s.Title, s.Severity, s.SeverityRank, s.Cvss, s.HasExploit, s.Assets, s.Findings, s.MaxRisk, s.TotalRisk, s.Tier, s.Tier0Findings FROM #s AS s WHERE s.Counted = 0;
+DELETE FROM sidata.CveSummaryCounted WHERE CollectionId = @CollectionId AND Cve IN (SELECT k.Cve FROM #k AS k);
+INSERT sidata.CveSummaryCounted (CollectionId, Cve, Title, Severity, SeverityRank, Cvss, HasExploit, Assets, Findings, MaxRisk, TotalRisk, Tier, Tier0Findings)
+SELECT @CollectionId, s.Cve, s.Title, s.Severity, s.SeverityRank, s.Cvss, s.HasExploit, s.Assets, s.Findings, s.MaxRisk, s.TotalRisk, s.Tier, s.Tier0Findings FROM #s AS s WHERE s.Counted = 1;
+UPDATE sidata.CveSummaryState SET
+    Cves = (SELECT COUNT(*) FROM sidata.CveSummary WHERE CollectionId = @CollectionId),
+    CountedCves = (SELECT COUNT(*) FROM sidata.CveSummaryCounted WHERE CollectionId = @CollectionId),
+    Findings = (SELECT ISNULL(SUM(CONVERT(bigint, Findings)), 0) FROM sidata.CveSummary WHERE CollectionId = @CollectionId)
+WHERE CollectionId = @CollectionId;
+COMMIT;
+SELECT (SELECT COUNT(*) FROM #s);
+'@
+}
+
+function Get-SIDataScopedAssetRiskSummarySql {
+    <# ONE collection's scope: the per-CI rows of every From and To asset, both variants, from the SAME expressions as
+       Get-SIDataAssetRiskSummarySql (restricted to those assets), and the state's counts from the rows (the findings without an
+       asset are not moved: their count stays). #>
+    $n = (Get-SIDataAssetRiskSummarySql).Replace("`r`n", "`n")
+    $from = 'WHERE f.CollectionId = @CollectionId AND f.AssetKey IS NOT NULL' + "`n" + 'GROUP BY f.AssetKey;'
+    if ($n.IndexOf($from) -lt 0 -or $n.IndexOf('DECLARE @assets INT') -lt 0) { throw 'the per-CI statement could not be scoped' }
+    $head = $n.Substring(0, $n.IndexOf('DECLARE @assets INT')).Replace($from, 'WHERE f.CollectionId = @CollectionId AND f.AssetKey IN (SELECT x.K FROM #aff AS x)' + "`n" + 'GROUP BY f.AssetKey;')
+    $head = $head.Replace('SET XACT_ABORT ON;', "SET XACT_ABORT ON;`n" + (Get-SIDataScopedAffectedAssetsSql))
+    $head + @'
+BEGIN TRAN;
+DELETE FROM sidata.AssetRiskSummary WHERE CollectionId = @CollectionId AND AssetKey IN (SELECT x.K FROM #aff AS x);
+INSERT sidata.AssetRiskSummary (CollectionId, AssetKey, AssetName, Tier, Findings, Vulnerabilities, TotalRisk, MaxRisk, AvgRisk, TotalWeighted, MaxWeighted, AvgWeighted, CriticalRated, HighRated, TotalWeightedOrRisk, CiLifecycle, Unclassified)
+SELECT @CollectionId, a.AssetKey, a.AssetName, a.Tier, a.Findings, a.Vulnerabilities, a.TotalRisk, a.MaxRisk, a.AvgRisk, a.TotalWeighted, a.MaxWeighted, a.AvgWeighted, a.CriticalRated, a.HighRated, a.Wr, a.Lc, a.Uncl FROM #a AS a;
+DELETE FROM sidata.AssetRiskSummaryCounted WHERE CollectionId = @CollectionId AND AssetKey IN (SELECT x.K FROM #aff AS x);
+INSERT sidata.AssetRiskSummaryCounted (CollectionId, AssetKey, AssetName, Tier, Findings, Vulnerabilities, TotalRisk, MaxRisk, AvgRisk, TotalWeighted, MaxWeighted, AvgWeighted, CriticalRated, HighRated, TotalWeightedOrRisk, CiLifecycle, Unclassified)
+SELECT @CollectionId, a.AssetKey, a.cAssetName, a.cTier, a.cFindings, a.cVulnerabilities, a.cTotalRisk, a.cMaxRisk, a.cAvgRisk, a.cTotalWeighted, a.cMaxWeighted, a.cAvgWeighted, a.cCriticalRated, a.cHighRated, a.cWr, a.Lc, a.cUncl FROM #a AS a WHERE a.cFindings > 0;
+UPDATE st SET
+    Assets = (SELECT COUNT(*) FROM sidata.AssetRiskSummary WHERE CollectionId = @CollectionId),
+    CountedAssets = (SELECT COUNT(*) FROM sidata.AssetRiskSummaryCounted WHERE CollectionId = @CollectionId),
+    Findings = (SELECT ISNULL(SUM(Findings), 0) FROM sidata.AssetRiskSummary WHERE CollectionId = @CollectionId),
+    UnclassifiedFindings = (SELECT ISNULL(SUM(Unclassified), 0) FROM sidata.AssetRiskSummary WHERE CollectionId = @CollectionId) + st.UnclassifiedWithoutAsset,
+    UnclassifiedAssets = (SELECT COUNT_BIG(*) FROM sidata.AssetRiskSummary WHERE CollectionId = @CollectionId AND Unclassified > 0),
+    CountedUnclassifiedFindings = (SELECT ISNULL(SUM(Unclassified), 0) FROM sidata.AssetRiskSummaryCounted WHERE CollectionId = @CollectionId) + st.CountedUnclassifiedWithoutAsset,
+    CountedUnclassifiedAssets = (SELECT COUNT_BIG(*) FROM sidata.AssetRiskSummaryCounted WHERE CollectionId = @CollectionId AND Unclassified > 0)
+FROM sidata.AssetRiskSummaryState AS st
+WHERE st.CollectionId = @CollectionId;
+COMMIT;
+SELECT (SELECT COUNT(*) FROM #a);
+'@
+}
+
+function Get-SIDataScopedIssueContextSql {
+    <# ONE collection's scope: the issue rows of every key (a CVE or a configuration id) the moved findings carry -- their distinct
+       assets and their asset names (the most risky first), from the SAME statements as Get-SIDataIssueContextSql over the
+       findings of those keys -- written only where they differ. The items and the typed columns are the findings' own
+       documents: a merge does not change them. #>
+    param([Parameter(Mandatory)]$List)
+    $n = (Get-SIDataIssueContextSql -List $List).Replace("`r`n", "`n")
+    $where = "WHERE f.CollectionId = @CollectionId AND ((f.Cve IS NOT NULL AND f.Cve <> N'') OR (f.ConfigurationId IS NOT NULL AND f.ConfigurationId <> N''));"
+    $cut = $n.IndexOf('SELECT TOP (0) CollectionId, IssueKey')
+    if ($n.IndexOf($where) -lt 0 -or $cut -lt 0) { throw 'the issue rows statement could not be scoped' }
+    $head = $n.Substring(0, $cut).Replace($where, $where.TrimEnd(';') + "`n  AND (f.Cve IN (SELECT t.K FROM #tk AS t) OR f.ConfigurationId IN (SELECT t.K FROM #tk AS t));")
+    $head = $head.Replace('SET XACT_ABORT ON;', @'
+SET XACT_ABORT ON;
+CREATE TABLE #tk (K NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #tk (K)
+SELECT x.K FROM (
+    SELECT f.Cve AS K FROM sidata.MergeScope AS ms JOIN sidata.Finding AS f ON f.CollectionId = ms.CollectionId AND f.FindingId = ms.FindingId
+    WHERE ms.CollectionId = @CollectionId AND f.Cve IS NOT NULL AND f.Cve <> N''
+    UNION
+    SELECT f.ConfigurationId FROM sidata.MergeScope AS ms JOIN sidata.Finding AS f ON f.CollectionId = ms.CollectionId AND f.FindingId = ms.FindingId
+    WHERE ms.CollectionId = @CollectionId AND f.ConfigurationId IS NOT NULL AND f.ConfigurationId <> N''
+) AS x;
+'@)
+    $head + @'
+BEGIN TRAN;
+UPDATE ic SET Assets = a.Assets, AssetNamesShown = ISNULL(nn.Shown, 0), AssetNames = nn.Names
+FROM sidata.IssueContext AS ic
+JOIN #a AS a ON a.K = ic.IssueKey
+LEFT JOIN #n AS nn ON nn.K = a.K
+WHERE ic.CollectionId = @CollectionId AND ic.IssueKey IN (SELECT t.K FROM #tk AS t)
+  AND (ic.Assets <> a.Assets OR ic.AssetNamesShown <> ISNULL(nn.Shown, 0)
+       OR CONVERT(varbinary(max), ISNULL(ic.AssetNames, N'~')) <> CONVERT(varbinary(max), ISNULL(nn.Names, N'~')));
+DECLARE @a INT = @@ROWCOUNT;
+COMMIT;
+SELECT @a;
+'@
+}
+
+function Get-SIDataScopedMovedKeysChangedSql {
+    <# ONE collection's scope: 1 when a moved finding's value among -Columns ('Domain', 'Category', 'Report', 'Severity', 'Tier')
+       is not what it was when it moved (sidata.MergeScope's recorded value), else 0. #>
+    param([Parameter(Mandatory)][string[]]$Columns)
+    $map = @{ Domain = @('OldDomain', 'SecurityDomain'); Category = @('OldCategory', 'RaCategory'); Report = @('OldReport', 'ReportName'); Severity = @('OldSeverity', 'Severity'); Tier = @('OldTier', 'Tier') }
+    $cond = @($Columns | ForEach-Object { $p = $map[$_]; "NOT ((ms.$($p[0]) IS NULL AND f.$($p[1]) IS NULL) OR CONVERT(varbinary(800), ms.$($p[0])) = CONVERT(varbinary(800), f.$($p[1])))" }) -join ' OR '
+    "SET NOCOUNT ON; SELECT CASE WHEN EXISTS (SELECT 1 FROM sidata.MergeScope AS ms JOIN sidata.Finding AS f ON f.CollectionId = ms.CollectionId AND f.FindingId = ms.FindingId WHERE ms.CollectionId = @C AND ($cond)) THEN 1 ELSE 0 END;"
+}
+
+function Get-SIDataScopedReportPreviewSql {
+    <# ONE collection's scope: the preview counts of the groups (report, domain, severity, tier, CVE or not) of the moved findings'
+       OLD and NEW values, recounted from the SAME expression as Get-SIDataReportPreviewSql. A group that comes or goes would
+       number the rows anew (RowId is the build's own order): then nothing is written and -1 is answered (today's step). #>
+    @'
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+CREATE TABLE #g (ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NULL, SecurityDomain NVARCHAR(128) COLLATE DATABASE_DEFAULT NULL,
+                 Severity NVARCHAR(30) COLLATE DATABASE_DEFAULT NULL, Tier TINYINT NULL, IsCve BIT NOT NULL);
+INSERT #g (ReportName, SecurityDomain, Severity, Tier, IsCve)
+SELECT ms.OldReport, ms.OldDomain, ms.OldSeverity, ms.OldTier, CASE WHEN f.Cve IS NULL OR f.Cve = N'' THEN 0 ELSE 1 END
+FROM sidata.MergeScope AS ms JOIN sidata.Finding AS f ON f.CollectionId = ms.CollectionId AND f.FindingId = ms.FindingId WHERE ms.CollectionId = @CollectionId
+UNION
+SELECT f.ReportName, f.SecurityDomain, f.Severity, f.Tier, CASE WHEN f.Cve IS NULL OR f.Cve = N'' THEN 0 ELSE 1 END
+FROM sidata.MergeScope AS ms JOIN sidata.Finding AS f ON f.CollectionId = ms.CollectionId AND f.FindingId = ms.FindingId WHERE ms.CollectionId = @CollectionId;
+CREATE TABLE #c (ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NULL, SecurityDomain NVARCHAR(128) COLLATE DATABASE_DEFAULT NULL,
+                 Severity NVARCHAR(30) COLLATE DATABASE_DEFAULT NULL, Tier TINYINT NULL, IsCve BIT NOT NULL, Findings BIGINT NOT NULL);
+INSERT #c (ReportName, SecurityDomain, Severity, Tier, IsCve, Findings)
+SELECT g.ReportName, g.SecurityDomain, g.Severity, g.Tier, g.IsCve,
+       (SELECT COUNT_BIG(*) FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId
+          AND (f.ReportName = g.ReportName OR (f.ReportName IS NULL AND g.ReportName IS NULL)) AND (f.SecurityDomain = g.SecurityDomain OR (f.SecurityDomain IS NULL AND g.SecurityDomain IS NULL))
+          AND (f.Severity = g.Severity OR (f.Severity IS NULL AND g.Severity IS NULL)) AND (f.Tier = g.Tier OR (f.Tier IS NULL AND g.Tier IS NULL))
+          AND CASE WHEN f.Cve IS NULL OR f.Cve = N'' THEN 0 ELSE 1 END = g.IsCve)
+FROM #g AS g;
+-- a group that comes (no stored row) or goes (no finding left): the rows are numbered anew -- today's step
+IF EXISTS (SELECT 1 FROM #c AS c WHERE c.Findings = 0)
+   OR EXISTS (SELECT 1 FROM #c AS c WHERE NOT EXISTS (SELECT 1 FROM sidata.ReportPreviewCount AS p WHERE p.CollectionId = @CollectionId
+          AND (p.ReportName = c.ReportName OR (p.ReportName IS NULL AND c.ReportName IS NULL)) AND (p.SecurityDomain = c.SecurityDomain OR (p.SecurityDomain IS NULL AND c.SecurityDomain IS NULL))
+          AND (p.Severity = c.Severity OR (p.Severity IS NULL AND c.Severity IS NULL)) AND (p.Tier = c.Tier OR (p.Tier IS NULL AND c.Tier IS NULL)) AND p.IsCve = c.IsCve))
+BEGIN SELECT -1; RETURN; END;
+BEGIN TRAN;
+UPDATE p SET Findings = c.Findings FROM sidata.ReportPreviewCount AS p JOIN #c AS c
+  ON (p.ReportName = c.ReportName OR (p.ReportName IS NULL AND c.ReportName IS NULL)) AND (p.SecurityDomain = c.SecurityDomain OR (p.SecurityDomain IS NULL AND c.SecurityDomain IS NULL))
+ AND (p.Severity = c.Severity OR (p.Severity IS NULL AND c.Severity IS NULL)) AND (p.Tier = c.Tier OR (p.Tier IS NULL AND c.Tier IS NULL)) AND p.IsCve = c.IsCve
+WHERE p.CollectionId = @CollectionId AND p.Findings <> c.Findings;
+DECLARE @a INT = @@ROWCOUNT;
+COMMIT;
+SELECT @a;
+'@
+}
+
+function Register-SIDataScopedStepsView {
+    <# #1480 the view steps' scoped versions (see above), in the scoped re-derive's step table. The groups of a moved finding's
+       OLD values (recorded in sidata.MergeScope when it moved) and of its NEW ones are both recounted (reviewer A, coordinator
+       2026-11-29). TODAY'S step for the collection only where a group cannot be kept by its key: a preview group that comes or
+       goes (its rows are numbered in the build's own order), a moved finding whose domain or category changed (the pairs). #>
+    # the foundation (SI-DataScopedRederive.ps1) not loaded: nothing to register -- a job without it never reaches a scoped step
+    if (-not (Get-Command -Name Register-SIDataScopedStep -ErrorAction SilentlyContinue) -or -not (Get-Command -Name Invoke-SIDataScopedFullStep -ErrorAction SilentlyContinue)) { return }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataCveSummary' -Block { param($Scope) [void](& $Scope.Invoke (Get-SIDataScopedCveSummarySql) @{ CollectionId = $Scope.CollectionId } 'scalar') }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataAssetRiskSummary' -Block { param($Scope) [void](& $Scope.Invoke (Get-SIDataScopedAssetRiskSummarySql) @{ CollectionId = $Scope.CollectionId } 'scalar') }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataDomainCategory' -Block {
+        param($Scope)
+        if ([string](& $Scope.Invoke (Get-SIDataScopedMovedKeysChangedSql -Columns 'Domain', 'Category') @{ C = $Scope.CollectionId } 'scalar') -eq '1') { Invoke-SIDataScopedFullStep -Scope $Scope -Name 'Invoke-SIDataDomainCategory' }
+    }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataReportPreview' -Block {
+        param($Scope)
+        if ([string](& $Scope.Invoke (Get-SIDataScopedMovedKeysChangedSql -Columns 'Report', 'Domain', 'Severity', 'Tier') @{ C = $Scope.CollectionId } 'scalar') -ne '1') { return }
+        if ([int](& $Scope.Invoke (Get-SIDataScopedReportPreviewSql) @{ CollectionId = $Scope.CollectionId } 'scalar') -lt 0) { Invoke-SIDataScopedFullStep -Scope $Scope -Name 'Invoke-SIDataReportPreview' }
+    }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataViewContext' -Block {
+        param($Scope)
+        $list = Get-SIViewStoredColumns
+        if (-not $list) { Invoke-SIDataScopedFullStep -Scope $Scope -Name 'Invoke-SIDataViewContext'; return }
+        [void](& $Scope.Invoke (Get-SIDataScopedIssueContextSql -List $list) @{ CollectionId = $Scope.CollectionId } 'scalar')
+    }
+}
+Register-SIDataScopedStepsView

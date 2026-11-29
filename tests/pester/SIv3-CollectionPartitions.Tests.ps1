@@ -349,6 +349,101 @@ Describe 'the update''s bounded step: a busy install (a run always going) still 
     }
 }
 
+Describe 'on a real SQL Server: a resumable index build PAUSED on sidata.Finding (#1321 review, reviewer B)' {
+    BeforeAll {
+        function script:Get-FindingOp($Inv) { [string](& $Inv "SELECT ISNULL((SELECT TOP (1) CONVERT(nvarchar(60), state_desc) FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N'sidata.Finding')), N'')" @{} 'scalar') }
+        function script:Test-OrderKey($Inv) { (Count $Inv "SELECT COUNT(*) FROM sys.indexes WHERE name = N'IX_Finding_RaOrderKey' AND object_id = OBJECT_ID(N'sidata.Finding')") -eq 1 }
+        function script:Add-FindingRows($Inv, [int]$C, [int]$N) {
+            [void](& $Inv @"
+SET NOCOUNT ON;
+INSERT sidata.Finding (CollectionId, AssetKey, RaSort, RaSeq)
+SELECT TOP ($N) $C, CONCAT(N'big', n.i), n.i % 997, n.i
+FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b CROSS JOIN (SELECT TOP (4) 1 AS x FROM sys.all_objects) AS c) AS n;
+"@ @{} 'nonquery')
+        }
+        # the job's own statement for the order index (online, resumable), started on its own connection and PAUSED while it
+        # runs -- as the job's window ends; finished too early = more rows and again
+        function script:Start-PausedOrderKey($Db, $Inv, [int]$C, [string]$Name = 'IX_Finding_RaOrderKey', [string]$Statement = '') {
+            $cs = "Server=$($env:SI_TEST_LOCALSQL);Database=$($Db.Name);$($env:SI_TEST_SQL_AUTH);TrustServerCertificate=True;Pooling=False"
+            $stmt = if ($Statement) { $Statement } else { (Get-SIIndexBuildRunSql -Row (Get-SIRaOrderIndexDefinition) -Minutes 60).Sql }
+            for ($try = 0; $try -lt 3; $try++) {
+                if ((Count $Inv ("SELECT COUNT(*) FROM sys.indexes WHERE name = N'{0}' AND object_id = OBJECT_ID(N'sidata.Finding')" -f $Name)) -eq 1) { [void](& $Inv ("DROP INDEX [{0}] ON sidata.Finding" -f $Name) @{} 'nonquery') }
+                $cn = New-Object System.Data.SqlClient.SqlConnection $cs; $cn.Open()
+                try {
+                    $cmd = $cn.CreateCommand(); $cmd.CommandTimeout = 0; $cmd.CommandText = $stmt
+                    $task = $cmd.ExecuteNonQueryAsync()
+                    $sw = [Diagnostics.Stopwatch]::StartNew()
+                    while (-not $task.IsCompleted -and $sw.Elapsed.TotalSeconds -lt 120) {
+                        $opNow = [string](& $Inv ("SELECT ISNULL((SELECT CONVERT(nvarchar(60), state_desc) FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N'sidata.Finding') AND name = N'{0}'), N'')" -f $Name) @{} 'scalar')
+                        if ($opNow -eq 'RUNNING') { try { [void](& $Inv ("ALTER INDEX [{0}] ON sidata.Finding PAUSE" -f $Name) @{} 'nonquery') } catch { }; break }
+                        Start-Sleep -Milliseconds 20
+                    }
+                    try { $task.Wait() } catch { }   # a paused statement ends with an error
+                } finally { $cn.Dispose() }
+                if ([string](& $Inv ("SELECT ISNULL((SELECT CONVERT(nvarchar(60), state_desc) FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N'sidata.Finding') AND name = N'{0}'), N'')" -f $Name) @{} 'scalar') -eq 'PAUSED') { return $true }
+                Add-FindingRows $Inv $C (400000 * [Math]::Pow(2, $try))
+            }
+            $false
+        }
+    }
+    It 'skipped while it is paused (INFO, the lease given up, never a failure; WARNING from the 7th in a row); resumed and built, the next step cuts the partitions; its own count row; the job''s stall count and abort on the real database' -Skip:(-not $script:LocalSql) {
+        $d = New-TestDb 'sippause_'
+        try {
+            $inv = $d.Invoke; $upd = $d.Updater
+            $null = Invoke-SIPartitionHousekeeping -Invoke $upd -Keep 2 -Sleep { param($ms) }
+            $ids = @(); foreach ($day in 1..5) { $ids += Add-Collection $inv ('2026-10-0{0}T08:00:00' -f $day) 40 }
+            Add-FindingRows $inv $ids[4] 400000
+            Mark $inv $ids[0]
+            (Start-PausedOrderKey $d $inv $ids[4]) | Should -BeTrue -Because 'the test needs a build that is really paused on sidata.Finding'
+            $total = Count $inv 'SELECT COUNT_BIG(*) FROM sidata.Finding'
+            # window 1: skipped -- nothing changed, one INFO line, the lease free again
+            $h1 = Invoke-SIPartitionHousekeeping -Invoke $upd -Keep 2 -Sleep { param($ms) }
+            $h1.Status | Should -Be 'progress' -Because ($h1.Lines -join ' / ')
+            ($h1.Lines -join "`n") | Should -Match 'partitions: INFO the index build job builds IX_Finding_RaOrderKey on sidata\.Finding a window at a time, paused between its windows \([0-9.]+ % done, resumable\) -- this partition step is skipped until it is built'
+            ($h1.Lines -join "`n") | Should -Not -Match 'WARNING'
+            @($h1.Removed).Count | Should -Be 0
+            Rows3 $inv $ids[0] | Should -Be '40/40/40'
+            (Get-FindingOp $inv) | Should -Be 'PAUSED' -Because 'the step never touches a paused build that moves'
+            (Enter-SIPartitionLease -Invoke $upd -Holder 'mover:probe') | Should -BeTrue -Because 'the skipped step gave the lease up'
+            Exit-SIPartitionLease -Invoke $upd -Holder 'mover:probe'
+            # the update's steps (they never count a window without progress): from the 7th in a row, ONE WARNING a run
+            foreach ($n in 2..7) { $h = Invoke-SIPartitionHousekeeping -Invoke $upd -Keep 2 -Sleep { param($ms) } }
+            @($h.Lines | Where-Object { $_ -match 'partitions: WARNING the collection partitions have waited 7 runs in a row for the index build of IX_Finding_RaOrderKey on sidata\.Finding' }).Count | Should -Be 1 -Because ($h.Lines -join ' / ')
+            (Get-FindingOp $inv) | Should -Be 'PAUSED' -Because 'the update''s steps never abort it'
+            # the next window resumes and finishes it: the step goes on and cuts the retired collection's partition
+            [void](& $inv 'ALTER INDEX IX_Finding_RaOrderKey ON sidata.Finding RESUME' @{} 'nonquery')
+            (Test-OrderKey $inv) | Should -BeTrue; (Get-FindingOp $inv) | Should -Be ''
+            $h2 = Invoke-SIPartitionHousekeeping -Invoke $upd -Keep 2 -Sleep { param($ms) }
+            ($h2.Lines -join "`n") | Should -Not -Match 'is skipped until it is built'
+            @($h2.Removed | ForEach-Object { [int]$_.CollectionId }) | Should -Contain $ids[0] -Because ($h2.Lines -join ' / ')
+            Rows3 $inv $ids[0] | Should -Be '0/0/0'
+            Count $inv 'SELECT COUNT_BIG(*) FROM sidata.Finding' | Should -Be ($total - 40) -Because 'exactly the retired collection''s rows went'
+            Count $inv "SELECT COUNT(*) FROM sidata.PartitionMove WHERE TableName = N'(paused-build)'" | Should -Be 0 -Because 'the count ends with the build'
+            # paused again: its own row, said by name; the job's stall statements on the real database
+            Mark $inv $ids[1]
+            (Start-PausedOrderKey $d $inv $ids[4]) | Should -BeTrue
+            $total2 = Count $inv 'SELECT COUNT_BIG(*) FROM sidata.Finding'
+            # PROBE (printed, one try, no rows added): does SQL start a SECOND resumable build on the table beside the paused one?
+            try { [void](& $inv 'CREATE INDEX IX_Finding_ProbeSecond ON sidata.Finding (CollectionId, AssetKey) WITH (ONLINE = ON, RESUMABLE = ON, MAX_DURATION = 1 MINUTES)' @{} 'nonquery'); Write-Host '    PROBE a second resumable build beside a paused one: allowed (built)' }
+            catch { Write-Host ('    PROBE a second resumable build beside a paused one: refused -- {0}' -f $_.Exception.Message) }
+            if ((Count $inv "SELECT COUNT(*) FROM sys.index_resumable_operations WHERE name = N'IX_Finding_ProbeSecond' AND object_id = OBJECT_ID(N'sidata.Finding')") -eq 1) { Write-Host '    PROBE: it paused at its 1 minute -- aborted'; [void](& $inv 'ALTER INDEX IX_Finding_ProbeSecond ON sidata.Finding ABORT' @{} 'nonquery') }
+            if ((Count $inv "SELECT COUNT(*) FROM sys.indexes WHERE name = N'IX_Finding_ProbeSecond' AND object_id = OBJECT_ID(N'sidata.Finding')") -eq 1) { [void](& $inv 'DROP INDEX IX_Finding_ProbeSecond ON sidata.Finding' @{} 'nonquery') }
+            $h3 = Invoke-SIPartitionHousekeeping -Invoke $upd -Keep 2 -Sleep { param($ms) }
+            ($h3.Lines -join "`n") | Should -Match 'partitions: INFO the index build job builds IX_Finding_RaOrderKey on sidata\.Finding a window at a time'
+            Count $inv "SELECT COUNT(*) FROM sidata.PartitionMove WHERE TableName = N'(paused-build):IX_Finding_RaOrderKey'" | Should -Be 1
+            # a window the job resumed it in without progress counts, a moved one resets (the job's own statement, as the updater's identity)
+            $cnt = { param($m) [int](& $upd (Get-SIIndexStallSql -Mode Count) @{ I = 'IX_Finding_RaOrderKey'; Moved = $m } 'scalar') }
+            (& $cnt '0') | Should -Be 1; (& $cnt '0') | Should -Be 2; (& $cnt '1') | Should -Be 0; (& $cnt '0') | Should -Be 1
+            # the job's abort of a stalled build: the paused operation gone, its row gone, the index not there (built again later)
+            [void](& $upd (Get-SIIndexStallSql -Mode Abort -Table 'sidata.Finding' -Index 'IX_Finding_RaOrderKey') @{} 'nonquery')
+            (Get-FindingOp $inv) | Should -Be ''; (Test-OrderKey $inv) | Should -BeFalse
+            Count $inv "SELECT COUNT(*) FROM sidata.PartitionMove WHERE TableName LIKE N'(paused-build)%'" | Should -Be 0
+            # nothing paused any more: the step goes on and cuts the retired collection; every other row as it was
+            $h5 = Invoke-SIPartitionHousekeeping -Invoke $upd -Keep 2 -Sleep { param($ms) }
+            @($h5.Removed | ForEach-Object { [int]$_.CollectionId }) | Should -Contain $ids[1] -Because ($h5.Lines -join ' / ')
+            Count $inv 'SELECT COUNT_BIG(*) FROM sidata.Finding' | Should -Be ($total2 - 40) -Because 'every row as it was, apart from the retired collection'        } finally { Remove-TestDb $d.Name }
+    }
+}
 Describe 'on a real SQL Server: a new install (the tables made on the partitions)' {
     It 'THE GUARD: retired collections leave by their partition in all three tables; the published, the newest, the one before it and the kept ones never -- also when marked; counts read back' -Skip:(-not $script:LocalSql) {
         $d = New-TestDb 'sipart_'

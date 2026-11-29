@@ -38,6 +38,11 @@
       them as they were is built from what changed as usual, an update that moves one is a full build, and the run says
       which part moved); the weekly full build is due -- ONLY when the rolling full check could not run (#1331, below);
       the phase's own reasons.
+      #1479 (SCALE-3), with the one model on (SI_Data_OneModel, the default): the phase's fingerprint is what THE PHASE reads
+      (its statements and lists) -- not the build fingerprint, whose parts reach a phase only through the finding's row, which
+      the hash holds -- and a finding is carried only when its REPORT's template print equals the published collection's
+      (sidata.ChangedSetReportPrint): a release that changes one report's template builds that report's findings in full and
+      carries the rest; one that changes nothing a phase reads builds nothing in full beyond the checks below. Off: as above.
 
     THE ROLLING FULL CHECK (#1331, SCALE-3 track D; on top of the ~10 % random sample): every quick build also builds IN FULL
     and compares one seventh of ALL CIs -- a CI's part is fixed (SHA-256 of its AssetKey, first 3 bytes, mod 7: the same part
@@ -483,6 +488,164 @@ function Reset-SIDataChangedSetRunState {
        fingerprint #1331) is forgotten. #>
     $script:SIDataChangedSetHashFailed = @{}
     $script:SIDataChangedSetBuildPrint = $null
+    $script:SIDataChangedSetOneModel = $null
+    $script:SIDataChangedSetPairsMemo = $null
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+#  #1479 (SCALE-3) THE FINGERPRINT PER PHASE AND PER REPORT -- behind the ONE switch SI_Data_OneModel (SI-DataOneModel.ps1)
+# ---------------------------------------------------------------------------------------------------------------------
+# ON (the default): a phase's fingerprint is made of what THE PHASE reads -- its statements (the fill, the pairs, the carry,
+# the compare), the field list of the hash and the list it fills -- and no longer of the one build fingerprint of the whole
+# solution. Both phases read only the finding's own row (its columns and its document): what shapes that row -- the
+# data-model files, the typing statement, the templates, the settings -- reaches the phase ONLY through the row, which the
+# finding hash holds (a test reads the phases' statements and fails on any other table). So a release that changes the data
+# model, the typing or a template no longer builds both phases in full. PER REPORT: the template of every report (cfg.Template
+# 'rareport' 'report/<name>' with the customer's override), and one print for everything else, recorded per collection
+# (sidata.ChangedSetReportPrint); a finding is carried only when its report's print equals the published collection's -- a
+# report whose template moved is built in full, every other report carries as before. The build fingerprint's parts are still
+# recorded with every run (BuildParts) and said in the log.
+# OFF: exactly the path before (the one build fingerprint in every phase's fingerprint, no report prints). The switch is part
+# of the fingerprint: the first run after it moved, either way, builds each phase in full once.
+$script:SIDataChangedSetOneModel = $null
+if (-not (Get-Command -Name Read-SIDataOneModelMode -ErrorAction SilentlyContinue)) {
+    $__siOneModel = Join-Path $PSScriptRoot 'SI-DataOneModel.ps1'
+    if (Test-Path -LiteralPath $__siOneModel) { . $__siOneModel }
+}
+
+function Get-SIDataChangedSetOneModel {
+    <# The one-model switch for this run, read once (Reset-SIDataChangedSetRunState forgets it): $true = on (the default).
+       Never throws (the reader never does; without the reader loaded = the default, on). #>
+    param([scriptblock]$Invoke)
+    if ($null -ne $script:SIDataChangedSetOneModel) { return [bool]$script:SIDataChangedSetOneModel }
+    $on = $true
+    if (Get-Command -Name Read-SIDataOneModelMode -ErrorAction SilentlyContinue) {
+        try { $on = [bool](Read-SIDataOneModelMode -Invoke $Invoke).On } catch { $on = $true }
+    }
+    $script:SIDataChangedSetOneModel = $on
+    $on
+}
+
+function Get-SIDataChangedSetReportPrintReadySql {
+    <# 1 when the database records the report prints (sql\si-data-schema.sql, #1479), else 0. #>
+    "SELECT CASE WHEN OBJECT_ID('sidata.ChangedSetReportPrint') IS NOT NULL THEN 1 ELSE 0 END;"
+}
+
+function Get-SIDataChangedSetReportPrintWriteSql {
+    <#
+        PURE. The report prints of ONE collection (@CollectionId), written once (a collection that has them keeps them): one row
+        per report -- every live template item keyed 'report/<ReportName>' (the report's query, kind 'rareport'; its weights,
+        kind 'weights') and every customer override of one: the SHA-256 of their kinds, contents and the overrides' state and
+        content, in ordinal order; and one row ReportName = '' for everything else
+        of the template set (every other template and override, ordinal order). Rows of collections that are gone are taken
+        away. Answers the collection's rows. A database without cfg.Template: one '' row ('none').
+    #>
+    # every item keyed to ONE report (the report's query 'rareport', its weights 'weights', any other kind keyed 'report/<name>')
+    $isReport = "i.ItemKey LIKE N'report/%' AND LEN(i.ItemKey) > 7"
+    @"
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+DECLARE @cid INT = CONVERT(int, @CollectionId);
+DELETE p FROM sidata.ChangedSetReportPrint AS p WHERE NOT EXISTS (SELECT 1 FROM sidata.Collection AS c WHERE c.CollectionId = p.CollectionId);
+BEGIN TRAN;
+IF NOT EXISTS (SELECT 1 FROM sidata.ChangedSetReportPrint WITH (UPDLOCK, HOLDLOCK) WHERE CollectionId = @cid)
+BEGIN
+    IF OBJECT_ID(N'cfg.Template') IS NULL
+        INSERT sidata.ChangedSetReportPrint (CollectionId, ReportName, [Print]) VALUES (@cid, N'', HASHBYTES('SHA2_256', N'none'));
+    ELSE
+    BEGIN
+        IF OBJECT_ID('tempdb..#cst') IS NOT NULL DROP TABLE #cst;
+        IF OBJECT_ID('tempdb..#cso') IS NOT NULL DROP TABLE #cso;
+        CREATE TABLE #cst (Kind NVARCHAR(32) NOT NULL, ItemKey NVARCHAR(128) NOT NULL, V NVARCHAR(64) NOT NULL);
+        CREATE TABLE #cso (Kind NVARCHAR(32) NOT NULL, ItemKey NVARCHAR(128) NOT NULL, V NVARCHAR(100) NOT NULL);
+        INSERT #cst (Kind, ItemKey, V) SELECT t.Kind, t.ItemKey, CONVERT(nvarchar(64), HASHBYTES('SHA2_256', t.BodyJson), 2) FROM cfg.Template AS t WHERE t.RetiredAt IS NULL;
+        IF OBJECT_ID(N'cfg.ItemOverride') IS NOT NULL
+            EXEC (N'INSERT #cso (Kind, ItemKey, V) SELECT o.Kind, o.ItemKey, CONCAT(o.State, N'':'', ISNULL(CONVERT(nvarchar(64), HASHBYTES(''SHA2_256'', o.BodyJson), 2), N''-'')) FROM cfg.ItemOverride AS o;');
+        ;WITH i AS (
+            SELECT COALESCE(t.Kind, o.Kind) AS Kind, COALESCE(t.ItemKey, o.ItemKey) AS ItemKey, CONCAT(ISNULL(t.V, N'-'), N'|', ISNULL(o.V, N'-')) AS V
+            FROM #cst AS t FULL JOIN #cso AS o ON o.Kind = t.Kind AND o.ItemKey = t.ItemKey)
+        INSERT sidata.ChangedSetReportPrint (CollectionId, ReportName, [Print])
+        SELECT @cid, SUBSTRING(i.ItemKey, 8, 256), HASHBYTES('SHA2_256', STRING_AGG(CONVERT(nvarchar(max), CONCAT(i.Kind, N'/', i.ItemKey, N'=', i.V)), N'|') WITHIN GROUP (ORDER BY i.Kind COLLATE Latin1_General_BIN2, i.ItemKey COLLATE Latin1_General_BIN2))
+        FROM i WHERE $isReport
+        GROUP BY SUBSTRING(i.ItemKey, 8, 256);
+        ;WITH i AS (
+            SELECT COALESCE(t.Kind, o.Kind) AS Kind, COALESCE(t.ItemKey, o.ItemKey) AS ItemKey, CONCAT(ISNULL(t.V, N'-'), N'|', ISNULL(o.V, N'-')) AS V
+            FROM #cst AS t FULL JOIN #cso AS o ON o.Kind = t.Kind AND o.ItemKey = t.ItemKey)
+        INSERT sidata.ChangedSetReportPrint (CollectionId, ReportName, [Print])
+        SELECT @cid, N'', HASHBYTES('SHA2_256', CONCAT(N'#', (SELECT STRING_AGG(CONVERT(nvarchar(max), CONCAT(i.Kind, N'/', i.ItemKey, N'=', i.V)), N'|') WITHIN GROUP (ORDER BY i.Kind COLLATE Latin1_General_BIN2, i.ItemKey COLLATE Latin1_General_BIN2)
+                                                           FROM i WHERE NOT ($isReport))));
+        DROP TABLE #cst; DROP TABLE #cso;
+    END
+END
+COMMIT;
+SELECT COUNT_BIG(*) FROM sidata.ChangedSetReportPrint WHERE CollectionId = @cid;
+"@
+}
+
+function Get-SIDataChangedSetReportPrintExpr {
+    <# PURE. The report print of one finding (-Alias: a sidata.Finding row) in the collection -Collection (an expression): its
+       report's row, else the row of everything else (''). #>
+    param([Parameter(Mandatory)][string]$Alias, [Parameter(Mandatory)][string]$Collection)
+    "COALESCE((SELECT rp.[Print] FROM sidata.ChangedSetReportPrint AS rp WHERE rp.CollectionId = $Collection AND rp.ReportName = $Alias.ReportName AND $Alias.ReportName <> N''), " +
+    "(SELECT rp.[Print] FROM sidata.ChangedSetReportPrint AS rp WHERE rp.CollectionId = $Collection AND rp.ReportName = N''))"
+}
+
+function Get-SIDataChangedSetMovedReportsSql {
+    <# PURE. The reports whose print differs between this collection (@CollectionId) and the published one (@BaseId): how many
+       (N), the first five names, and whether the print of everything else moved (S: 1 / 0 -- read only for a finding whose
+       report has no template of its own). #>
+    @'
+SET NOCOUNT ON;
+SELECT SUM(CASE WHEN n.ReportName <> N'' THEN 1 ELSE 0 END) AS N, MAX(CASE WHEN n.ReportName = N'' THEN 1 ELSE 0 END) AS S,
+       (SELECT STRING_AGG(x.ReportName, N', ') WITHIN GROUP (ORDER BY x.ReportName)
+        FROM (SELECT TOP (5) n2.ReportName FROM sidata.ChangedSetReportPrint AS n2 LEFT JOIN sidata.ChangedSetReportPrint AS b2 ON b2.CollectionId = CONVERT(int, @BaseId) AND b2.ReportName = n2.ReportName
+              WHERE n2.CollectionId = CONVERT(int, @CollectionId) AND n2.ReportName <> N'' AND (b2.[Print] IS NULL OR b2.[Print] <> n2.[Print]) ORDER BY n2.ReportName) AS x) AS Names
+FROM sidata.ChangedSetReportPrint AS n LEFT JOIN sidata.ChangedSetReportPrint AS b ON b.CollectionId = CONVERT(int, @BaseId) AND b.ReportName = n.ReportName
+WHERE n.CollectionId = CONVERT(int, @CollectionId) AND (b.[Print] IS NULL OR b.[Print] <> n.[Print]);
+'@
+}
+
+function Initialize-SIDataChangedSetReportPrint {
+    <# ONE collection's report prints written (once); answers the collection's rows. Says nothing itself: the reports that moved
+       are said by the phases (Get-SIDataChangedSetMovedReportsText, once their base is known). THROWS when the database does
+       not record them or they could not be written (the caller builds the phase in full). #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId)
+    if ([string](& $Invoke (Get-SIDataChangedSetReportPrintReadySql) @{} 'scalar') -ne '1') { throw 'the database does not record the report prints yet (the update adds them)' }
+    $n = [long](& $Invoke (Get-SIDataChangedSetReportPrintWriteSql) @{ CollectionId = [string]$CollectionId } 'scalar')
+    if ($n -lt 1) { throw 'the report prints of the collection were not written' }
+    $n
+}
+
+function Get-SIDataChangedSetMovedReportsText {
+    <# The reports whose template moved since the published collection (-BaseId), in a few words for the log; '' when none. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, $BaseId)
+    if ($null -eq $BaseId) { return '' }
+    try {
+        $r = @(@(& $Invoke (Get-SIDataChangedSetMovedReportsSql) @{ CollectionId = [string]$CollectionId; BaseId = [string]$BaseId } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        $nv = Get-SIDataChangedSetRowValue $r 'N'; $n = $(if ($null -eq $nv) { 0L } else { [long]$nv })
+        $sv = Get-SIDataChangedSetRowValue $r 'S'; $s = ($null -ne $sv -and [int]$sv -eq 1)
+        $other = $(if ($s) { '; the other templates changed too (read only for a report without a template of its own)' } else { '' })
+        if ($n -le 0) { return ('no report''s template changed since the published collection{0}' -f $other) }
+        ('the template of {0:N0} report(s) changed since the published collection ({1}{2}) -- their findings are built in full{3}' -f $n, [string](Get-SIDataChangedSetRowValue $r 'Names'), $(if ($n -gt 5) { ', ...' } else { '' }), $other)
+    } catch { return '' }
+}
+
+function Get-SIDataContextPhaseText {
+    <# PURE. #1479 (one model on) what the prepared view columns' phase reads, as text: the list's identity, the fill and every
+       statement the phase runs (the pairs, the copy, the check, the compare). #>
+    param([Parameter(Mandatory)][string]$SetId, [Parameter(Mandatory)][string]$Fill, [Parameter(Mandatory)]$List)
+    (@($SetId, $Fill, (Get-SIDataChangedSetPairsSql -ReportPrints), (Get-SIDataChangedSetSampleSql -Asset 'f.AssetKey')) +
+     @('copy', 'verify', 'base', 'compare', 'detail' | ForEach-Object { Get-SIDataContextCarrySql -List $List -Part $_ })) -join "`n|`n"
+}
+
+function Get-SIDataCiWorkPhaseText {
+    <# PURE. #1479 (one model on) what the findings per CI's work-row phase reads, as text: the fill and every statement the
+       phase runs (the pairs, the carry, the compare), with the work-row values it takes from the document. #>
+    param([AllowEmptyString()][string]$FillText = '')
+    # the fill as this phase runs it on the one model (the carried findings left out by their pairs), when the fill has that shape
+    $fc = ''; try { $fc = Get-SIDataCiWorkChangedSetFill -Fill $FillText -FromCarry } catch { $fc = '' }
+    (@($FillText, $fc, (Get-SIDataChangedSetPairsSql -Work -ReportPrints), (Get-SIDataChangedSetPairsFromViewSql), (Get-SIDataChangedSetSampleSql -Asset 'f.AssetKey'), (@($script:SIDataChangedSet.WorkJson) -join ',')) +
+     @('carry', 'compare', 'detail' | ForEach-Object { Get-SIDataCiWorkCarrySql -Part $_ })) -join "`n|`n"
 }
 
 function Invoke-SIDataFindingHash {
@@ -608,7 +771,9 @@ function Resolve-SIDataChangedSetBuild {
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Phase, [Parameter(Mandatory)][long]$CollectionId,
           [Parameter(Mandatory)][string]$Mode, [Parameter(Mandatory)][string]$Fingerprint, [Parameter(Mandatory)][string]$SetId,
-          [int]$FullDays = $script:SIDataChangedSet.FullDays, [int]$Seed = 0, [string[]]$Stamps, [string]$BuildParts = '')
+          [int]$FullDays = $script:SIDataChangedSet.FullDays, [int]$Seed = 0, [string[]]$Stamps, [string]$BuildParts = '',
+          # #1479 one model on: the phase's fingerprint is its own inputs; the published collection must have its report prints
+          [switch]$OneModel)
     $o = [ordered]@{ Phase = $Phase; Mode = $Mode; Build = 'full'; Why = ''; BaseId = $null; BaseTime = $null; Seed = $null; Fingerprint = $Fingerprint
                      RollSlot = $null; RollReady = $false; BuildParts = $BuildParts }
     if ($Mode -notin 'shadow', 'on') { $o.Build = 'off'; $o.Why = 'the switch is off'; return [pscustomobject]$o }
@@ -626,6 +791,9 @@ function Resolve-SIDataChangedSetBuild {
        (SELECT TOP (1) r.BuildParts FROM sidata.ChangedSetRun AS r WHERE r.Phase = @Phase AND r.CollectionId = p.DetailedCollectionId AND r.Outcome = N'ok' ORDER BY r.ChangedSetRunId DESC) AS BaseParts,
 "@
         } else { "       CAST(NULL AS tinyint) AS LastSlot, CAST(NULL AS bigint) AS NoRoll, CAST(NULL AS nvarchar(200)) AS BaseParts,`r`n" }
+        # #1479 (one model on) the published collection's report prints (none = built before this update: full once)
+        $omSql = ''
+        if ($OneModel) { $omSql = "       (SELECT COUNT_BIG(*) FROM sidata.ChangedSetReportPrint AS rp WHERE rp.CollectionId = p.DetailedCollectionId) AS BasePrints,`r`n" }
         $bsx = Get-SIDataChangedSetStampExpr -Alias 'b' -Have $Stamps
         $bshx = Get-SIDataChangedSetStampHashExpr -Alias 'b' -Have $Stamps
         $r = @(@(& $Invoke @"
@@ -637,7 +805,7 @@ SELECT p.DetailedCollectionId AS BaseId, CONVERT(int, p.[Partial]) AS BasePartia
        (SELECT COUNT_BIG(*) FROM sidata.FindingHash AS bh WHERE bh.CollectionId = p.DetailedCollectionId) AS BaseH, $bsx AS BaseStamp, CASE WHEN bs.StampHash = $bshx THEN 1 ELSE 0 END AS BaseSame, ns.HashSet AS NewSet,
        (SELECT TOP (1) r.ChangedSetRunId FROM sidata.ChangedSetRun AS r WHERE r.Phase = @Phase AND r.CollectionId = p.DetailedCollectionId AND r.Outcome = N'ok' AND r.Fingerprint = @Fp ORDER BY r.ChangedSetRunId DESC) AS BaseRun,
        (SELECT MAX(r.StartedAt) FROM sidata.ChangedSetRun AS r WHERE r.Phase = @Phase AND r.Outcome = N'ok' AND r.Build IN (N'full', N'shadow') AND r.Fingerprint = @Fp) AS LastFull,
-$rollSql       SYSUTCDATETIME() AS NowUtc
+$omSql$rollSql       SYSUTCDATETIME() AS NowUtc
 FROM (SELECT CollectionTime FROM sidata.Collection WHERE CollectionId = CONVERT(int, @CollectionId)) AS n
 LEFT JOIN sidata.PublishedRun AS p ON p.Name = N'current'
 LEFT JOIN sidata.Collection AS b ON b.CollectionId = p.DetailedCollectionId
@@ -660,6 +828,15 @@ LEFT JOIN sidata.FindingHashState AS ns ON ns.CollectionId = CONVERT(int, @Colle
         if ($null -eq $bRows -or [long]$bRows -ne $bN -or $bH -ne $bN) { $o.Why = 'the published collection''s findings and their hashes are not one for one any more'; return [pscustomobject]$o }
         if ([int](& $g 'BaseSame') -ne 1 -or ($null -ne $bst -and [datetime]$bst -gt [datetime](& $g 'BaseBuilt'))) { $o.Why = 'the published collection''s findings were rewritten after their hashes were made'; return [pscustomobject]$o }
         if ([string](& $g 'NewSet') -ne $SetId) { $o.Why = 'this collection''s finding hashes are not made'; return [pscustomobject]$o }
+        if ($OneModel -and $null -eq (& $g 'BaseRun')) {
+            # #1479 the fingerprint is the phase's own inputs: its statements or the field list moved, or the switch did
+            $o.Why = 'this phase''s own statements or its field list changed since the published collection (or the one-model switch moved)'
+            return [pscustomobject]$o
+        }
+        if ($OneModel -and [long](& $g 'BasePrints') -lt 1) {
+            $o.Why = 'the published collection has no report prints (it was built before this update or with the one model off) -- built in full once'
+            return [pscustomobject]$o
+        }
         if ($null -eq (& $g 'BaseRun')) {
             # #1331 say WHICH part of the build moved (the build fingerprint's parts recorded with the base), or that the field
             # list / the phase's own statement did
@@ -770,13 +947,20 @@ function Get-SIDataChangedSetPairsSql {
         PURE. ONE FindingId range of the new collection: its findings whose hash equals a finding of the base (@BaseId) -- the
         pairs whose result is carried -- into sidata.ChangedSetCarry (@P), with whether the finding's CI is in the sample
         (@Seed / @SamplePct). -Work (the findings per CI): only the keyed findings, and only a base finding that has its work row.
+        -ReportPrints (#1479, one model on): only a finding whose report's print (sidata.ChangedSetReportPrint) equals the base
+        finding's in the published collection -- a report whose template moved is never carried. Without it: the text before.
     #>
-    param([switch]$Work)
+    param([switch]$Work, [switch]$ReportPrints)
     $sample = Get-SIDataChangedSetSampleSql -Asset 'f.AssetKey'
     $wj = ''; $kw = ''
     if ($Work) {
         $wj = "`nJOIN sidata.CiFindingDbWork AS wb ON wb.FindingId = b.FindingId"
         $kw = " AND f.RaFindingKey IS NOT NULL AND CHARINDEX(N'|', f.RaFindingKey) > 1"
+    }
+    if ($ReportPrints) {
+        $wj += "`nCROSS APPLY (SELECT $(Get-SIDataChangedSetReportPrintExpr -Alias 'f' -Collection 'f.CollectionId') AS P) AS np" +
+               "`nCROSS APPLY (SELECT $(Get-SIDataChangedSetReportPrintExpr -Alias 'bf' -Collection 'bf.CollectionId') AS P) AS bp"
+        $kw += ' AND np.P = bp.P'
     }
     @"
 SET NOCOUNT ON;
@@ -790,6 +974,59 @@ WHERE h.CollectionId = CONVERT(int, @CollectionId) AND h.FindingId > CONVERT(big
 GROUP BY h.FindingId;
 SELECT @@ROWCOUNT;
 "@
+}
+
+$script:SIDataChangedSetPairsMemo = $null
+
+function Test-SIDataChangedSetPairsReuse {
+    <# PURE. #1479 May the findings per CI take this run's pairs of the prepared view columns (-Memo, what that phase remembered)?
+       Only for the SAME collection and FindingId range, the SAME published base and field list, and when this phase made no
+       hashes of its own (a hash made again = the rows moved between the phases: matched again). #>
+    param($Memo, [long]$CollectionId, $BaseId, [string]$HashSet, [long]$Lo, [long]$Hi, [switch]$HashBuilt)
+    if ($null -eq $Memo -or $HashBuilt) { return $false }
+    ([long]$Memo.CollectionId -eq $CollectionId) -and ([string]$Memo.BaseId -eq [string]$BaseId) -and ([string]$Memo.BaseId -ne '') -and
+    ([string]$Memo.HashSet -eq $HashSet) -and ([long]$Memo.Lo -eq $Lo) -and ([long]$Memo.Hi -eq $Hi)
+}
+
+function Get-SIDataChangedSetPairsFromViewSql {
+    <#
+        PURE. #1479 ONE FindingId range: the findings per CI's pairs (@P = 2) from the prepared view columns' pairs of the same
+        collection (Phase 1) -- the same pairs Get-SIDataChangedSetPairsSql -Work -ReportPrints finds: a pair of phase 1 is a
+        finding whose hash, report print and base row match; the work phase keeps the keyed ones whose base finding has its work
+        row (a keyed finding's twins are all keyed -- the key is hashed -- and the published collection's work rows are kept
+        whole, so the lowest twin is the same one), and draws the sample with ITS seed (@Seed / @SamplePct / @RollSlot).
+    #>
+    $sample = Get-SIDataChangedSetSampleSql -Asset 'f.AssetKey'
+    @"
+SET NOCOUNT ON;
+INSERT sidata.ChangedSetCarry (Phase, CollectionId, FindingId, BaseFindingId, Sample)
+SELECT CONVERT(tinyint, @P), k.CollectionId, k.FindingId, k.BaseFindingId, CONVERT(bit, $sample)
+FROM sidata.ChangedSetCarry AS k
+JOIN sidata.Finding AS f ON f.CollectionId = k.CollectionId AND f.FindingId = k.FindingId
+WHERE k.Phase = 1 AND k.CollectionId = CONVERT(int, @CollectionId) AND k.FindingId > CONVERT(bigint, @After) AND k.FindingId <= CONVERT(bigint, @Upto)
+  AND f.RaFindingKey IS NOT NULL AND CHARINDEX(N'|', f.RaFindingKey) > 1
+  AND EXISTS (SELECT 1 FROM sidata.CiFindingDbWork AS wb WHERE wb.FindingId = k.BaseFindingId);
+SELECT @@ROWCOUNT;
+"@
+}
+
+function Get-SIDataChangedSetPairsMapSql {
+    <# PURE. #1479 ONE statement over one collection's -Lo..-Hi: the keyed pairs of the prepared view columns (Phase 1, W), the
+       pairs the findings per CI took over (Phase 2: rows G, DISTINCT findings D) and the keyed pairs among them that are missing
+       (M). One to one = G = W, D = G and M = 0 -- a pair twice and one missing can never cancel out. #>
+    @'
+SET NOCOUNT ON;
+SELECT
+  (SELECT COUNT_BIG(*) FROM sidata.ChangedSetCarry AS k JOIN sidata.Finding AS f ON f.CollectionId = k.CollectionId AND f.FindingId = k.FindingId
+   WHERE k.Phase = 1 AND k.CollectionId = CONVERT(int, @CollectionId) AND k.FindingId > CONVERT(bigint, @After) AND k.FindingId <= CONVERT(bigint, @Upto)
+     AND f.RaFindingKey IS NOT NULL AND CHARINDEX(N'|', f.RaFindingKey) > 1) AS W,
+  (SELECT COUNT_BIG(*) FROM sidata.ChangedSetCarry AS c WHERE c.Phase = 2 AND c.CollectionId = CONVERT(int, @CollectionId) AND c.FindingId > CONVERT(bigint, @After) AND c.FindingId <= CONVERT(bigint, @Upto)) AS G,
+  (SELECT COUNT_BIG(DISTINCT c.FindingId) FROM sidata.ChangedSetCarry AS c WHERE c.Phase = 2 AND c.CollectionId = CONVERT(int, @CollectionId) AND c.FindingId > CONVERT(bigint, @After) AND c.FindingId <= CONVERT(bigint, @Upto)) AS D,
+  (SELECT COUNT_BIG(*) FROM sidata.ChangedSetCarry AS k JOIN sidata.Finding AS f ON f.CollectionId = k.CollectionId AND f.FindingId = k.FindingId
+   WHERE k.Phase = 1 AND k.CollectionId = CONVERT(int, @CollectionId) AND k.FindingId > CONVERT(bigint, @After) AND k.FindingId <= CONVERT(bigint, @Upto)
+     AND f.RaFindingKey IS NOT NULL AND CHARINDEX(N'|', f.RaFindingKey) > 1
+     AND NOT EXISTS (SELECT 1 FROM sidata.ChangedSetCarry AS c WHERE c.Phase = 2 AND c.CollectionId = k.CollectionId AND c.FindingId = k.FindingId AND c.BaseFindingId = k.BaseFindingId)) AS M;
+'@
 }
 
 function Get-SIDataChangedSetCountSql {
@@ -950,7 +1187,9 @@ function Start-SIDataViewContextChangedSet {
           # the collection's resume mark as it is stored (Get-SIDataContextMarkReadSql): a mark of a quick build names its build, base
           # and seed (ConvertFrom-SIDataContextResumeMark); the same build from the same base goes on with the SAME seed, anything
           # else is filled again from the start
-          [AllowNull()][AllowEmptyString()][string]$ResumeMark)
+          [AllowNull()][AllowEmptyString()][string]$ResumeMark,
+          # #1479 the one-model switch (SI_Data_OneModel); not given = read once per run
+          $OneModel = $null)
     if ($Mode -notin 'shadow', 'on') { return $null }
     if ($SamplePercent -lt 0) { $SamplePercent = [int]$script:SIDataChangedSet.SamplePercent }
     $st = [ordered]@{ Phase = 'view-context'; Build = 'full'; Why = ''; Mode = $Mode; BaseId = $null; Seed = $null; RunId = $null; Fill = $Fill
@@ -964,11 +1203,16 @@ function Start-SIDataViewContextChangedSet {
         $cols = Get-SIDataFindingHashColumns -Invoke $Invoke -List $List
         $hashSet = Get-SIDataFindingHashSetId -Columns $cols
         if ($null -eq $BuildPrint) { $BuildPrint = Get-SIDataChangedSetBuildFingerprint -Invoke $Invoke }
-        $fp = Get-SIDataChangedSetFingerprint -Phase 'view-context' -HashSet $hashSet -PhaseText ($SetId + '|' + $Fill) -Build ([string]$BuildPrint.Print)
+        # #1479 one model on: the phase's own inputs, and the report prints; off: exactly as before
+        if ($null -eq $OneModel) { $OneModel = Get-SIDataChangedSetOneModel -Invoke $Invoke }
+        $om = [bool]$OneModel
+        if ($om) { $fp = Get-SIDataChangedSetFingerprint -Phase 'view-context' -HashSet $hashSet -PhaseText (Get-SIDataContextPhaseText -SetId $SetId -Fill $Fill -List $List) -Build 'one-model' }
+        else { $fp = Get-SIDataChangedSetFingerprint -Phase 'view-context' -HashSet $hashSet -PhaseText ($SetId + '|' + $Fill) -Build ([string]$BuildPrint.Print) }
         $made = $true
         if (Test-SIDataChangedSetHashWanted -Invoke $Invoke -CollectionId $CollectionId) { try { $hr = Invoke-SIDataFindingHash -Invoke $Invoke -CollectionId $CollectionId -Columns $cols -SetId $hashSet -Log $Log; $st.Findings = [long]$hr.Rows }
         catch { $made = $false; $st.Problem = ('the finding hashes were not made: {0}' -f (Get-SIDataChangedSetSafeError $_)) } }
-        $d = Resolve-SIDataChangedSetBuild -Invoke $Invoke -Phase 'view-context' -CollectionId $CollectionId -Mode $Mode -Fingerprint $fp -SetId $hashSet -Seed $Seed -BuildParts ([string]$BuildPrint.Parts)
+        if ($om) { $null = Initialize-SIDataChangedSetReportPrint -Invoke $Invoke -CollectionId $CollectionId }
+        $d = Resolve-SIDataChangedSetBuild -Invoke $Invoke -Phase 'view-context' -CollectionId $CollectionId -Mode $Mode -Fingerprint $fp -SetId $hashSet -Seed $Seed -BuildParts ([string]$BuildPrint.Parts) -OneModel:$om
         if ($rm -and $rm.Tail -and $d.Build -in 'shadow', 'changed-set' -and $rm.Build -eq $d.Build -and [string]$rm.BaseId -eq [string]$d.BaseId) { $d.Seed = $rm.Seed }
         if ($read.Count) { $d.Build = 'full'; $d.Why = ('the prepared columns read a field the hash leaves out ({0})' -f ($read -join ', ')) }
         elseif (-not $made) { $d.Build = 'full'; $d.Why = $st.Problem }
@@ -979,9 +1223,13 @@ function Start-SIDataViewContextChangedSet {
         # a mark of another quick build (another seed, base or kind) is never gone on from; a plain mark (a full fill) is
         $st.ResumeOk = (-not $rm) -or (-not $rm.Tail) -or ($rm.Tail -eq $st.MarkTail)
         if ($st.Build -in 'shadow', 'changed-set') {
+            $script:SIDataChangedSetPairsMemo = $null
             Clear-SIDataChangedSetCarry -Invoke $Invoke -PhaseNo 1
             $p = @{ P = '1'; CollectionId = [string]$CollectionId; BaseId = [string]$st.BaseId; Seed = [string]$st.Seed; SamplePct = [string]$SamplePercent; RollSlot = $(if ($null -ne $st.RollSlot) { [string]$st.RollSlot } else { '-1' }) }
-            $null = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql (Get-SIDataChangedSetPairsSql) -Params $p -Lo $Lo -Hi $Hi -Log $Log
+            $null = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql (Get-SIDataChangedSetPairsSql -ReportPrints:$om) -Params $p -Lo $Lo -Hi $Hi -Log $Log
+            # #1479 (one model on) the pairs are remembered for the findings per CI of this run (Get-SIDataChangedSetPairsReuse)
+            if ($om) { $script:SIDataChangedSetPairsMemo = [pscustomobject]@{ CollectionId = [long]$CollectionId; BaseId = [string]$st.BaseId; HashSet = [string]$hashSet; Lo = [long]$Lo; Hi = [long]$Hi } }
+            if ($om) { $mv = Get-SIDataChangedSetMovedReportsText -Invoke $Invoke -CollectionId $CollectionId -BaseId $st.BaseId; if ($mv) { & $Log 'INFO' ('context     : collection {0} -- {1}' -f $CollectionId, $mv) } }
             $c = @(@(& $Invoke (Get-SIDataChangedSetCountSql) @{ P = '1'; CollectionId = [string]$CollectionId; RollSlot = $p['RollSlot'] } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
             $st.Carried = [long](Get-SIDataChangedSetRowValue $c 'N'); $st.Sampled = [long](Get-SIDataChangedSetRowValue $c 'S'); $st.SampleCis = [long](Get-SIDataChangedSetRowValue $c 'SC'); $st.RollCis = [long](Get-SIDataChangedSetRowValue $c 'RC')
             $all = $(if ($st.Build -eq 'shadow') { '1' } else { '0' })
@@ -1006,6 +1254,7 @@ function Start-SIDataViewContextChangedSet {
         }
     } catch {
         $st.Build = 'full'; $st.Fill = $Fill; $st.Problem = (Get-SIDataChangedSetSafeError $_); $st.MarkTail = ''
+        $script:SIDataChangedSetPairsMemo = $null
         # what was copied before the failure stays only until the full fill reads every finding: never go on from a mark
         $st.ResumeOk = $false
         & $Log 'WARN' ('context     : what changed could not be prepared for collection {0} ({1}) -- it is built in full' -f $CollectionId, (Get-SIDataChangedSetSafeError $_))
@@ -1104,10 +1353,16 @@ ORDER BY k.FindingId;
 
 function Get-SIDataCiWorkChangedSetFill {
     <# PURE. The work table's fill (-Fill, Get-SIDataCiDbWorkFillSql or its narrow form) leaving out a finding that already has its
-       work row (a carried one). #>
-    param([Parameter(Mandatory)][string]$Fill)
+       work row (a carried one). -FromCarry (#1479, one model on): the carried findings are left out by the range's own pairs
+       (sidata.ChangedSetCarry, phase 2, not sampled -- exactly the findings whose work row was carried: the work table held only
+       the published collection's rows before the carry, checked), read by the same key range as the findings, instead of a
+       look-up of the work table per finding. #>
+    param([Parameter(Mandatory)][string]$Fill, [switch]$FromCarry)
     $re = [regex]::new("CHARINDEX\(N'\|', f\.RaFindingKey\) > 1;")
     if (-not $re.IsMatch($Fill)) { throw 'the work table''s fill is not in the shape the carried findings are left out of' }
+    if ($FromCarry) {
+        return $re.Replace($Fill, "CHARINDEX(N'|', f.RaFindingKey) > 1`r`n  AND NOT EXISTS (SELECT 1 FROM sidata.ChangedSetCarry AS csk WHERE csk.Phase = 2 AND csk.CollectionId = f.CollectionId AND csk.FindingId = f.FindingId AND csk.Sample = 0);", 1)
+    }
     $re.Replace($Fill, "CHARINDEX(N'|', f.RaFindingKey) > 1`r`n  AND NOT EXISTS (SELECT 1 FROM sidata.CiFindingDbWork AS wx WHERE wx.FindingId = f.FindingId);", 1)
 }
 
@@ -1122,11 +1377,14 @@ function Start-SIDataCiWorkChangedSet {
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [Parameter(Mandatory)][long]$Lo, [Parameter(Mandatory)][long]$Hi,
           [Parameter(Mandatory)][string]$Mode, [string]$FillText = '', [int]$Seed = 0, [int]$SamplePercent = -1, $BuildPrint,
-          [scriptblock]$Log = { param($l, $m) })
+          [scriptblock]$Log = { param($l, $m) },
+          # #1479 the one-model switch (SI_Data_OneModel); not given = read once per run
+          $OneModel = $null)
     if ($Mode -notin 'shadow', 'on') { return $null }
     if ($SamplePercent -lt 0) { $SamplePercent = [int]$script:SIDataChangedSet.SamplePercent }
     $st = [ordered]@{ Phase = 'swap'; Build = 'full'; Why = ''; Mode = $Mode; BaseId = $null; Seed = $null; RunId = $null; Carried = 0L; Sampled = 0L; SampleCis = 0L
-                      Findings = 0L; BaseLo = $null; BaseHi = $null; Problem = ''; SamplePercent = $SamplePercent; Compared = 0L; Differences = 0L; Detail = ''; FellBack = $false; RollSlot = $null; RollCis = 0L }
+                      Findings = 0L; BaseLo = $null; BaseHi = $null; Problem = ''; SamplePercent = $SamplePercent; Compared = 0L; Differences = 0L; Detail = ''; FellBack = $false; RollSlot = $null; RollCis = 0L
+                      OneModel = $false; PairsReused = $false }
     try {
         $list = $null
         if (Get-Command -Name Get-SIViewStoredColumns -ErrorAction SilentlyContinue) { $list = Get-SIViewStoredColumns }
@@ -1134,11 +1392,16 @@ function Start-SIDataCiWorkChangedSet {
         $cols = Get-SIDataFindingHashColumns -Invoke $Invoke -List $list
         $hashSet = Get-SIDataFindingHashSetId -Columns $cols
         if ($null -eq $BuildPrint) { $BuildPrint = Get-SIDataChangedSetBuildFingerprint -Invoke $Invoke }
-        $fp = Get-SIDataChangedSetFingerprint -Phase 'swap' -HashSet $hashSet -PhaseText $FillText -Build ([string]$BuildPrint.Print)
-        $made = $true
-        if (Test-SIDataChangedSetHashWanted -Invoke $Invoke -CollectionId $CollectionId) { try { $hr = Invoke-SIDataFindingHash -Invoke $Invoke -CollectionId $CollectionId -Columns $cols -SetId $hashSet -Log $Log; $st.Findings = [long]$hr.Rows }
+        # #1479 one model on: the phase's own inputs, and the report prints; off: exactly as before
+        if ($null -eq $OneModel) { $OneModel = Get-SIDataChangedSetOneModel -Invoke $Invoke }
+        $om = [bool]$OneModel; $st.OneModel = $om
+        if ($om) { $fp = Get-SIDataChangedSetFingerprint -Phase 'swap' -HashSet $hashSet -PhaseText (Get-SIDataCiWorkPhaseText -FillText $FillText) -Build 'one-model' }
+        else { $fp = Get-SIDataChangedSetFingerprint -Phase 'swap' -HashSet $hashSet -PhaseText $FillText -Build ([string]$BuildPrint.Print) }
+        $made = $true; $hashBuilt = $false
+        if (Test-SIDataChangedSetHashWanted -Invoke $Invoke -CollectionId $CollectionId) { try { $hr = Invoke-SIDataFindingHash -Invoke $Invoke -CollectionId $CollectionId -Columns $cols -SetId $hashSet -Log $Log; $st.Findings = [long]$hr.Rows; $hashBuilt = [bool]$hr.Built }
         catch { $made = $false; $st.Problem = ('the finding hashes were not made: {0}' -f (Get-SIDataChangedSetSafeError $_)) } }
-        $d = Resolve-SIDataChangedSetBuild -Invoke $Invoke -Phase 'swap' -CollectionId $CollectionId -Mode $Mode -Fingerprint $fp -SetId $hashSet -Seed $Seed -BuildParts ([string]$BuildPrint.Parts)
+        if ($om) { $null = Initialize-SIDataChangedSetReportPrint -Invoke $Invoke -CollectionId $CollectionId }
+        $d = Resolve-SIDataChangedSetBuild -Invoke $Invoke -Phase 'swap' -CollectionId $CollectionId -Mode $Mode -Fingerprint $fp -SetId $hashSet -Seed $Seed -BuildParts ([string]$BuildPrint.Parts) -OneModel:$om
         if (-not $made) { $d.Build = 'full'; $d.Why = $st.Problem }
         if ($d.Build -in 'shadow', 'changed-set') {
             # the work table must hold the published collection's rows, whole: its mark, its count, and the index by finding
@@ -1159,7 +1422,24 @@ function Start-SIDataCiWorkChangedSet {
         if ($st.Build -in 'shadow', 'changed-set') {
             Clear-SIDataChangedSetCarry -Invoke $Invoke -PhaseNo 2
             $p = @{ P = '2'; CollectionId = [string]$CollectionId; BaseId = [string]$st.BaseId; Seed = [string]$st.Seed; SamplePct = [string]$SamplePercent; RollSlot = $(if ($null -ne $st.RollSlot) { [string]$st.RollSlot } else { '-1' }) }
-            $null = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql (Get-SIDataChangedSetPairsSql -Work) -Params $p -Lo $Lo -Hi $Hi -Log $Log
+            # #1479 (one model on) the pairs the prepared view columns made for THIS collection in this run, from the same base, field
+            # list and hashes, are the same pairs: taken from them (only the keyed findings whose base finding has its work row, the
+            # sample drawn with this phase's seed) instead of matched again
+            $st.PairsReused = ($om -and (Test-SIDataChangedSetPairsReuse -Memo $script:SIDataChangedSetPairsMemo -CollectionId $CollectionId -BaseId $st.BaseId -HashSet $hashSet -Lo $Lo -Hi $Hi -HashBuilt:$hashBuilt))
+            $pairsSql = $(if ($st.PairsReused) { Get-SIDataChangedSetPairsFromViewSql } else { Get-SIDataChangedSetPairsSql -Work -ReportPrints:$om })
+            $gotPairs = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql $pairsSql -Params $p -Lo $Lo -Hi $Hi -Log $Log
+            if ($st.PairsReused) {
+                # the pairs taken over must map ONE TO ONE: every keyed pair of the view columns has its published work row (what the
+                # reuse relies on: a keyed finding's twins are all keyed, the published work rows are kept whole). Any other count =
+                # the findings per CI are read in full (the catch below says it as a warning), never a pair more or less
+                $mp = @(@(& $Invoke (Get-SIDataChangedSetPairsMapSql) @{ CollectionId = [string]$CollectionId; After = [string]($Lo - 1); Upto = [string]$Hi } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                $mw = [long](Get-SIDataChangedSetRowValue $mp 'W'); $mg = [long](Get-SIDataChangedSetRowValue $mp 'G'); $md = [long](Get-SIDataChangedSetRowValue $mp 'D'); $mm = [long](Get-SIDataChangedSetRowValue $mp 'M')
+                if ($null -eq $mp -or $mg -ne $mw -or $md -ne $mg -or $mm -ne 0 -or [long]$gotPairs -ne $mg) {
+                    throw ('the unchanged findings of the prepared view columns did not map one to one onto the findings per CI ({0:N0} pairs, {1:N0} findings, {2:N0} keyed, {3:N0} missing)' -f $mg, $md, $mw, $mm)
+                }
+            }
+            if ($st.PairsReused) { & $Log 'INFO' 'v3 model    : the findings per CI -- the unchanged findings are those the prepared view columns found in this run (not matched again)' }
+            if ($om) { $mv = Get-SIDataChangedSetMovedReportsText -Invoke $Invoke -CollectionId $CollectionId -BaseId $st.BaseId; if ($mv) { & $Log 'INFO' ('v3 model    : the findings per CI -- {0}' -f $mv) } }
             $c = @(@(& $Invoke (Get-SIDataChangedSetCountSql) @{ P = '2'; CollectionId = [string]$CollectionId; RollSlot = $p['RollSlot'] } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
             $st.Carried = [long](Get-SIDataChangedSetRowValue $c 'N'); $st.Sampled = [long](Get-SIDataChangedSetRowValue $c 'S'); $st.SampleCis = [long](Get-SIDataChangedSetRowValue $c 'SC'); $st.RollCis = [long](Get-SIDataChangedSetRowValue $c 'RC')
             if ($st.Build -eq 'changed-set') {
@@ -1244,5 +1524,7 @@ function ConvertTo-SIDataChangedSetResult {
         Problem = [string](& $g $State 'Problem')
         # #1331 the rolling full check's part this run (0..6; $null = it did not run) and its CIs with unchanged findings
         RollSlot = (& $g $State 'RollSlot'); RollCis = [long](& $g $State 'RollCis')
+        # #1479 the sampled pairs, and whether the findings per CI took the prepared view columns' pairs of this run
+        Sampled = [long](& $g $State 'Sampled'); PairsReused = [bool](& $g $State 'PairsReused')
     }
 }

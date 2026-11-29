@@ -261,8 +261,12 @@ function Get-SIDataResolveAssetsSql {
         Every CI's own department: its asset override, else the policy's sources in their order (@Sources, a JSON array:
         "tags" / "rules"), else the default department (@DefaultDepartment, a name), else Unassigned. Only rows whose
         answer changed are written. Returns one row per source with its CI count.
+        -OnlyMerged (#1480, the rebuild of only what moved; @CollectionId): only the merged From / To CIs of that collection are
+        written -- an older collection keeps its build-time values for every other CI (the contract: the collection as built,
+        with the merge applied); the run's own department step resolves every CI as today.
     #>
-    @'
+    param([switch]$OnlyMerged)
+    $sql = @'
 SET XACT_ABORT ON;
 DECLARE @tagRank int = (SELECT TOP (1) CONVERT(int, j.[key]) FROM OPENJSON(@Sources) AS j WHERE j.[value] = N'tags');
 DECLARE @ruleRank int = (SELECT TOP (1) CONVERT(int, j.[key]) FROM OPENJSON(@Sources) AS j WHERE j.[value] = N'rules');
@@ -329,13 +333,17 @@ WITH n AS (
            COALESCE(b.DepartmentId, @default) AS NewDepartmentId,
            CASE WHEN b.AssetKey IS NOT NULL THEN b.Src WHEN @default IS NOT NULL THEN N'default' ELSE N'unassigned' END AS NewSource,
            CASE WHEN b.AssetKey IS NOT NULL THEN b.Detail WHEN @default IS NOT NULL THEN N'the default department' ELSE NULL END AS NewDetail
-    FROM sidata.Asset AS a LEFT JOIN #best AS b ON b.AssetKey = a.AssetKey
+    FROM sidata.Asset AS a LEFT JOIN #best AS b ON b.AssetKey = a.AssetKey{ONLY}
 )
 UPDATE n SET DepartmentId = NewDepartmentId, ResponsibilitySource = NewSource, ResponsibilityDetail = NewDetail
 WHERE EXISTS (SELECT n.DepartmentId, n.ResponsibilitySource, n.ResponsibilityDetail EXCEPT SELECT n.NewDepartmentId, n.NewSource, n.NewDetail);
 COMMIT;
 SELECT ISNULL(a.ResponsibilitySource, N'unassigned') AS Source, COUNT_BIG(*) AS N FROM sidata.Asset AS a GROUP BY ISNULL(a.ResponsibilitySource, N'unassigned');
 '@
+    $only = ''
+    if ($OnlyMerged) { $only = "
+    WHERE a.AssetKey IN (SELECT ms.ToKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId UNION SELECT ms.FromKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId)" }
+    $sql.Replace('{ONLY}', $only)
 }
 
 function Get-SIDataResponsibilityFingerprintSql {
@@ -562,7 +570,73 @@ function Invoke-SIDataResolveCollection {
         if ($BatchSize) { $BatchSize.Value = $size }
     }
     $facets = [int](Invoke-SIDataDepartmentFacet -Invoke $Invoke -CollectionId $CollectionId -Fingerprint $Fingerprint)
+    # #1495 the facet views' department facet follows the departments just resolved (the derive built it before them)
+    $null = Invoke-SIDataDepartmentFacetOfFindings -Invoke $Invoke -CollectionId $CollectionId
     [pscustomobject]@{ CollectionId = $CollectionId; Findings = $done; Facets = $facets }
+}
+
+# ------------------------------------------------------------------------------------------------------------------
+#  #1495 THE FACET VIEWS' DEPARTMENT FACET FOLLOWS THE RESOLVED DEPARTMENTS (owner 2026-11-28: data quality, prio 1). The
+#  derive builds sidata.FindingFacet -- its department facet too -- BEFORE this step resolves the findings' departments, so a
+#  collection prepared for the first time held only '(none)' there (the Department dropdown of the collection's views and the
+#  findings grid's Department filter counts offered no department) until the collection happened to be derived again. Now
+#  every collection this step resolves (and every one whose department names it fills in) has that facet built from its
+#  findings' departments (SI-DataSql.ps1 Get-SIDataFacetDepartmentSql: the full step's own expressions, only rows that differ
+#  written); the collections prepared before are repaired ONCE (Invoke-SIDataDepartmentFacetRepair, sidata.ViewState
+#  'dept-facet-resolved'). The counted twin (FindingFacetCounted) was always built after the departments.
+# ------------------------------------------------------------------------------------------------------------------
+
+function Invoke-SIDataDepartmentFacetOfFindings {
+    <# #1495 collection -CollectionId's department facet (sidata.FindingFacet) built from its findings' departments -- when the
+       collection's views' data is derived (DerivedAt) and the database has the facet table. Answers $true when built. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$CollectionId)
+    if (-not (Get-Command -Name Get-SIDataFacetDepartmentSql -ErrorAction SilentlyContinue)) { return $false }
+    $ok = [string](& $Invoke "SELECT CASE WHEN OBJECT_ID('sidata.FindingFacet') IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.Collection WHERE CollectionId = @CollectionId AND DerivedAt IS NOT NULL) THEN 1 ELSE 0 END" @{ CollectionId = $CollectionId } 'scalar')
+    if ($ok -ne '1') { return $false }
+    [void](& $Invoke (Get-SIDataFacetDepartmentSql) @{ CollectionId = $CollectionId } 'scalar')
+    $true
+}
+
+function Invoke-SIDataDepartmentFacetRepair {
+    <# #1495 ONCE per database: every complete, derived and resolved collection whose findings are kept has its department facet
+       built from its findings' departments, newest first, within -BudgetSeconds per data sync. After each collection the
+       progress mark (sidata.ViewState 'dept-facet-next' = that collection's CollectionTime) is written, so a run that stops --
+       the budget, a timeout, a failure -- goes on from there at the next data sync and never starts again from the newest; a
+       collection not reached yet is repaired by a later run (one warning says how many remain). A collection whose stored rows
+       are gone (history only) is passed over: its department rows stay byte for byte (Get-SIDataFacetDepartmentSql answers 0).
+       All done: 'dept-facet-resolved' = 1 and the progress mark removed. Never throws. Answers the collections built this run. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log, [int]$BudgetSeconds = 300)
+    if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Host ('[{0}] {1}' -f $level, $msg) } }
+    $done = 0
+    try {
+        if (-not (Get-Command -Name Get-SIDataFacetDepartmentSql -ErrorAction SilentlyContinue)) { return 0 }
+        $st = [string](& $Invoke "SELECT CASE WHEN OBJECT_ID('sidata.ViewState') IS NULL OR OBJECT_ID('sidata.FindingFacet') IS NULL THEN 'no' WHEN EXISTS (SELECT 1 FROM sidata.ViewState WHERE Name = N'dept-facet-resolved') THEN 'done' ELSE 'go' END" @{} 'scalar')
+        if ($st -ne 'go') { return 0 }
+        $live = ''; if (Get-Command -Name Get-SIDataLiveFilter -ErrorAction SilentlyContinue) { $live = Get-SIDataLiveFilter -Alias 'c' }
+        # the collections still to do: older than the progress mark (none = from the newest), with stored rows (history-only ones are passed over)
+        $todo = "SELECT c.CollectionId, CONVERT(nvarchar(40), c.CollectionTime, 126) AS T FROM sidata.Collection AS c WHERE c.Status = 'Complete' AND c.DerivedAt IS NOT NULL AND c.ResolvedVersion IS NOT NULL$live" +
+                " AND (NOT EXISTS (SELECT 1 FROM sidata.ViewState WHERE Name = N'dept-facet-next') OR c.CollectionTime < (SELECT TRY_CONVERT(datetime2(3), Value, 126) FROM sidata.ViewState WHERE Name = N'dept-facet-next'))" +
+                " AND EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) ORDER BY c.CollectionTime DESC"
+        $cols = @(@(& $Invoke $todo @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Id = [int]$_['CollectionId']; T = [string]$_['T'] } })
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($c in $cols) {
+            if ($done -gt 0 -and $clock.Elapsed.TotalSeconds -gt $BudgetSeconds) { break }
+            [void](& $Invoke (Get-SIDataFacetDepartmentSql) @{ CollectionId = $c.Id } 'scalar')
+            [void](& $Invoke "UPDATE sidata.ViewState SET Value = @T WHERE Name = N'dept-facet-next'; IF @@ROWCOUNT = 0 INSERT sidata.ViewState (Name, Value) VALUES (N'dept-facet-next', @T); SELECT 1;" @{ T = $c.T } 'scalar')
+            $done++
+        }
+        $left = $cols.Count - $done
+        if ($left -gt 0) {
+            & $Log 'WARN' ("departments : the department counts of the views of {0} earlier collection(s) were brought up to date; {1} remain and follow on the next run." -f $done, $left)
+            return $done
+        }
+        [void](& $Invoke "IF NOT EXISTS (SELECT 1 FROM sidata.ViewState WHERE Name = N'dept-facet-resolved') INSERT sidata.ViewState (Name, Value) VALUES (N'dept-facet-resolved', N'1'); DELETE FROM sidata.ViewState WHERE Name = N'dept-facet-next'; SELECT 1;" @{} 'scalar')
+        if ($done) { & $Log 'OK' ("departments : the department counts of the views of {0} earlier collection(s) now follow their findings' departments" -f $done) }
+        $done
+    } catch {
+        & $Log 'WARN' ("departments : the department counts of the views of earlier collections were not all brought up to date -- {0}. The next run goes on from the last one done." -f $_.Exception.Message)
+        $done
+    }
 }
 
 function Invoke-SIDataResponsibility {
@@ -601,6 +675,8 @@ function Invoke-SIDataResponsibility {
         $res.Resolved += (Invoke-SIDataResolveCollection -Invoke $Invoke -CollectionId ([int]$c['CollectionId']) -Fingerprint $res.Fingerprint -DefaultDepartment $p.DefaultDepartment -BatchSize ([ref]$batch) -WithName:$withName)
     }
     if ($withName) { $null = Invoke-SIDataDepartmentNameBackfill -Invoke $Invoke -Log $Log }
+    # #1495 the collections prepared before: their views' department facet built from their departments, once
+    $null = Invoke-SIDataDepartmentFacetRepair -Invoke $Invoke -Log $Log
     if ($pending.Count) {
         & $Log 'OK' ("departments : {0} collection(s) resolved ({1} finding row(s))" -f $pending.Count, (@($res.Resolved | ForEach-Object { $_.Findings }) | Measure-Object -Sum).Sum)
     } else { & $Log 'INFO' 'departments : every collection is resolved with the current policy.' }
@@ -621,11 +697,14 @@ function Invoke-SIDataDepartmentNameBackfill {
         $clock = [Diagnostics.Stopwatch]::StartNew(); $rows = [long]0
         foreach ($c in $cols) {
             $cid = $(if ($c -is [System.Collections.IDictionary]) { $c['CollectionId'] } else { $c.CollectionId })
+            $here = [long]0
             while ($true) {
                 $n = [long](& $Invoke (Get-SIDataDepartmentNameBackfillSql) @{ CollectionId = [int]$cid } 'scalar')
-                $rows += $n
+                $rows += $n; $here += $n
                 if ($n -eq 0 -or $clock.Elapsed.TotalSeconds -gt $BudgetSeconds) { break }
             }
+            # #1495 the names it wrote are what the views' department facet counts
+            if ($here -gt 0) { $null = Invoke-SIDataDepartmentFacetOfFindings -Invoke $Invoke -CollectionId ([int]$cid) }
             if ($clock.Elapsed.TotalSeconds -gt $BudgetSeconds) { break }
         }
         & $Log 'OK' ("departments : department names written on {0} earlier finding row(s)" -f $rows)
@@ -635,3 +714,177 @@ function Invoke-SIDataDepartmentNameBackfill {
         return 0
     }
 }
+
+# ------------------------------------------------------------------------------------------------------------------
+#  #1480 GROUP A, step 4 -- the departments of a collection a NEW merge moved findings in, only what changed (the seam:
+#  SI-DataScopedRederive.ps1; the group's notes: SI-DataSql.ps1 "#1480 GROUP A"). THE CONTRACT (coordinator 2026-11-29): the
+#  collection AS BUILT, WITH THE MERGE APPLIED -- the merged CIs (every FromKey / ToKey) and their findings take today's
+#  values; every other CI's findings keep the department they were built with (today's full re-derive would also copy a
+#  CI's department change since the build -- its tags, its name, its services -- onto every finding; that is not copied).
+#  So: the CIs resolved as the full step does, then the merged CIs' findings worked out with the full step's own expressions
+#  and ONLY the rows whose values differ written; the per-department aggregate made again for the departments those rows
+#  left or joined and the moved findings' departments (from the stored departments of every other finding). The run's settings are handed over by the data sync (Set-SIDataScopedResponsibilitySettings);
+#  without them, with a problem in them, with a collection resolved by another policy, or with a service rule while the
+#  newest collection's services are still to be rebuilt, the collection takes today's full path (said).
+# ------------------------------------------------------------------------------------------------------------------
+
+$script:SIDataScopedRespSettings = $null
+$script:SIDataScopedTouchedDepts = @{}
+
+function Set-SIDataScopedResponsibilitySettings {
+    <# The run's responsibility settings (Resolve-SIDataResponsibilitySettings) for the scoped department step. #>
+    param($Settings)
+    $script:SIDataScopedRespSettings = $Settings
+}
+
+function Get-SIDataScopedTouchedDepartments {
+    <# The departments (a JSON array of ids, 0 = Unassigned) the scoped department step touched in -CollectionId this run;
+       $null = it did not run for it. The counted twins (SI-DataSql.ps1 Invoke-SIDataExemptedVariantsScoped) read it. #>
+    param([Parameter(Mandatory)][int]$CollectionId)
+    if ($script:SIDataScopedTouchedDepts.ContainsKey($CollectionId)) { return [string]$script:SIDataScopedTouchedDepts[$CollectionId] }
+    $null
+}
+
+function Set-SIDataScopedTouchedDepartments {
+    <# The departments (a JSON array of ids) the scoped department step touched in -CollectionId; -Json $null forgets them. #>
+    param([Parameter(Mandatory)][int]$CollectionId, [AllowNull()][string]$Json)
+    if ($null -eq $Json -or $Json -eq '') { [void]$script:SIDataScopedTouchedDepts.Remove($CollectionId) } else { $script:SIDataScopedTouchedDepts[$CollectionId] = $Json }
+}
+
+function Get-SIDataResolveFindingScopedSql {
+    <#
+        PURE. One FindingId range of @CollectionId, the merged CIs' findings only (every FromKey / ToKey of sidata.MergeScope):
+        Get-SIDataResolveFindingSql's expressions, written only on the rows whose
+        values differ; answers the departments (0 = Unassigned) the written rows left and joined, one row each (D).
+    #>
+    param([switch]$WithName)
+    $d = 'COALESCE(ro.DepartmentId, a.DepartmentId, @default)'
+    $s = "CASE WHEN ro.DepartmentId IS NOT NULL THEN N'recommendation-override' WHEN a.DepartmentId IS NOT NULL THEN a.ResponsibilitySource WHEN @default IS NOT NULL THEN N'default' ELSE N'unassigned' END"
+    $t = "CASE WHEN ro.DepartmentId IS NOT NULL THEN LEFT(CONCAT(N'override ', ro.OverrideId, N': ', ro.Reason), 256) WHEN a.DepartmentId IS NOT NULL THEN a.ResponsibilityDetail WHEN @default IS NOT NULL THEN N'the default department' ELSE NULL END"
+    $setName = ''; $nameJoin = ''; $oldName = ''; $newName = ''
+    if ($WithName) {
+        $setName = ",`r`n    DepartmentName       = LEFT(dn.Name, 128)"
+        $nameJoin = "`r`nLEFT JOIN cfg.Department AS dn ON dn.DepartmentId = COALESCE(ro.DepartmentId, a.DepartmentId, @default)"
+        $oldName = ', f.DepartmentName'; $newName = ', LEFT(dn.Name, 128)'
+    }
+    @"
+SET NOCOUNT ON;
+DECLARE @default int = (SELECT TOP (1) d.DepartmentId FROM cfg.Department AS d WHERE d.RetiredAt IS NULL AND d.Name = NULLIF(LTRIM(RTRIM(@DefaultDepartment)), N''));
+DECLARE @o TABLE (o int NULL, n int NULL);
+WITH ro AS (
+    SELECT o.RecommendationKey AS K, o.OverrideId, o.DepartmentId, o.Reason
+    FROM cfg.ResponsibilityOverride AS o
+    JOIN cfg.Department AS d ON d.DepartmentId = o.DepartmentId AND d.RetiredAt IS NULL
+    WHERE o.Scope = N'recommendation' AND o.RevokedAt IS NULL
+)
+UPDATE f SET
+    DepartmentId         = $d,
+    ResponsibilitySource = $s,
+    ResponsibilityDetail = $t$setName
+OUTPUT deleted.DepartmentId, inserted.DepartmentId INTO @o (o, n)
+FROM sidata.Finding AS f
+LEFT JOIN sidata.Asset AS a ON a.AssetKey = f.AssetKey
+LEFT JOIN ro ON ro.K = COALESCE(f.ConfigurationId, f.Cve)$nameJoin
+WHERE f.CollectionId = @CollectionId AND f.FindingId > @After AND f.FindingId <= @Upto
+  AND f.AssetKey IN (SELECT ms.FromKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId UNION SELECT ms.ToKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId)
+  AND EXISTS (SELECT f.DepartmentId, f.ResponsibilitySource, f.ResponsibilityDetail$oldName EXCEPT SELECT $d, $s, $t$newName);
+SELECT DISTINCT ISNULL(v.d, 0) AS D FROM (SELECT o AS d FROM @o UNION ALL SELECT n FROM @o) AS v;
+"@
+}
+
+function Get-SIDataDepartmentFacetScopedSql {
+    <#
+        PURE. The per-department aggregate of @CollectionId (-Counted: its counted twin) made again -- Get-SIDataDepartmentFacetSql's
+        expressions -- for the departments in @Depts (a JSON array of ids) and the moved findings' departments; only the rows
+        that differ are written; the stamp is not moved. Answers 1.
+    #>
+    param([switch]$Counted)
+    $table = 'DepartmentFacet'; $mark = ''
+    if ($Counted) { $table = 'DepartmentFacetCounted'; $mark = ' AND x.ExemptionId IS NULL' }
+    @"
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+CREATE TABLE #td (D int NOT NULL PRIMARY KEY);
+INSERT #td (D) SELECT DISTINCT CONVERT(int, j.[value]) FROM OPENJSON(@Depts) AS j;
+INSERT #td (D)
+SELECT DISTINCT ISNULL(f.DepartmentId, 0) FROM sidata.Finding AS f
+JOIN sidata.MergeScope AS ms ON ms.CollectionId = f.CollectionId AND ms.FindingId = f.FindingId
+WHERE f.CollectionId = @CollectionId AND NOT EXISTS (SELECT 1 FROM #td AS t WHERE t.D = ISNULL(f.DepartmentId, 0));
+CREATE TABLE #df (DepartmentId int NOT NULL, Severity nvarchar(30) COLLATE DATABASE_DEFAULT NOT NULL, Tier nvarchar(12) COLLATE DATABASE_DEFAULT NOT NULL, Findings int NOT NULL, Assets int NOT NULL,
+                  ScoreTotal float NOT NULL, WeightedTotal float NULL);
+WITH f AS (
+    SELECT ISNULL(x.DepartmentId, 0) AS Dept, COALESCE(NULLIF(x.Severity, N''), N'(none)') AS Sev,
+           CASE WHEN x.Tier BETWEEN 0 AND 3 THEN CONVERT(nvarchar(12), x.Tier) ELSE N'Unclassified' END AS TierV,
+           x.AssetKey, x.RiskScore, x.RiskScoreWeighted
+    FROM sidata.Finding AS x WHERE x.CollectionId = @CollectionId$mark AND (x.CiLifecycle IS NULL OR x.CiLifecycle = N'active')
+      AND ISNULL(x.DepartmentId, 0) IN (SELECT t.D FROM #td AS t)
+)
+INSERT #df (DepartmentId, Severity, Tier, Findings, Assets, ScoreTotal, WeightedTotal)
+SELECT f.Dept, CASE WHEN GROUPING(f.Sev) = 1 THEN N'*' ELSE f.Sev END, CASE WHEN GROUPING(f.TierV) = 1 THEN N'*' ELSE f.TierV END,
+       COUNT(*), COUNT(DISTINCT f.AssetKey), ISNULL(SUM(f.RiskScore), 0), SUM(f.RiskScoreWeighted)
+FROM f
+GROUP BY GROUPING SETS ((f.Dept, f.Sev), (f.Dept, f.TierV), (f.Dept));
+BEGIN TRAN;
+DELETE t FROM sidata.$table AS t
+WHERE t.CollectionId = @CollectionId AND t.DepartmentId IN (SELECT x.D FROM #td AS x)
+  AND NOT EXISTS (SELECT 1 FROM #df AS d WHERE d.DepartmentId = t.DepartmentId
+                  AND CONVERT(varbinary(64), d.Severity) = CONVERT(varbinary(64), t.Severity) AND CONVERT(varbinary(32), d.Tier) = CONVERT(varbinary(32), t.Tier)
+                  AND EXISTS (SELECT d.Findings, d.Assets, d.ScoreTotal, d.WeightedTotal INTERSECT SELECT t.Findings, t.Assets, t.ScoreTotal, t.WeightedTotal));
+INSERT sidata.$table (CollectionId, DepartmentId, Severity, Tier, Findings, Assets, ScoreTotal, WeightedTotal)
+SELECT @CollectionId, d.DepartmentId, d.Severity, d.Tier, d.Findings, d.Assets, d.ScoreTotal, d.WeightedTotal FROM #df AS d
+WHERE NOT EXISTS (SELECT 1 FROM sidata.$table AS t WHERE t.CollectionId = @CollectionId AND t.DepartmentId = d.DepartmentId AND t.Severity = d.Severity AND t.Tier = d.Tier);
+COMMIT;
+SELECT 1;
+"@
+}
+
+function Get-SIDataScopedServiceRuleGuardSql {
+    <# PURE. 1 = an enabled service rule exists while the newest complete Detailed collection (whose services the CIs'
+       departments read) still has scope rows and is not @CollectionId -- its services are rebuilt later in the pass. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.MergeScope') IS NULL BEGIN SELECT 0; RETURN; END;
+SELECT CASE WHEN EXISTS (SELECT 1 FROM cfg.ResponsibilityRule AS r WHERE r.Enabled = 1 AND LOWER(r.Kind) = N'service')
+             AND EXISTS (SELECT 1 FROM sidata.MergeScope AS ms
+                         WHERE ms.CollectionId <> @CollectionId
+                           AND ms.CollectionId = (SELECT MAX(c.CollectionId) FROM sidata.Collection AS c WHERE c.Status = N'Complete' AND c.Kind = N'Detailed'))
+            THEN 1 ELSE 0 END;
+'@
+}
+
+function Invoke-SIDataResponsibilityScoped {
+    <# #1480 step 4 (Invoke-SIDataResponsibility) for -Scope (Get-SIDataScopedScope) -- see this section's head. Throws for the
+       full path; nothing when the collection is not resolved (the run's step resolves it). #>
+    param([Parameter(Mandatory)]$Scope)
+    $i = $Scope.Invoke; $c = [int]$Scope.CollectionId
+    [void]$script:SIDataScopedTouchedDepts.Remove($c)
+    $st = $script:SIDataScopedRespSettings
+    if (-not $st) { throw 'the run''s department settings were not handed to the rebuild of only what moved' }
+    if (@($st.Problems).Count) { throw 'the department settings have problems' }
+    if ([int](& $i (Get-SIDataResponsibilitySchemaCheckSql) @{} 'scalar') -ne 1) { return }
+    $mk = Read-SIDataScopedMarks -Invoke $i -CollectionId $c
+    if (-not $mk.ResolvedVersion) { return }
+    $fp = ([string](& $i (Get-SIDataResponsibilityFingerprintSql) @{ Settings = [string]$st.Text } 'scalar')).Trim()
+    if ($mk.ResolvedVersionText -cne $fp) { throw 'the collection was resolved with another department policy' }
+    if ([int](& $i (Get-SIDataScopedServiceRuleGuardSql) @{ CollectionId = $c } 'scalar') -eq 1) { throw 'a service rule decides departments and the newest collection''s services are still to be rebuilt' }
+    $pp = @{ Sources = (ConvertTo-SIDataJsonArrayText -Items $st.Sources); TagNames = (ConvertTo-SIDataJsonArrayText -Items $st.TagNames); DefaultDepartment = [string]$st.DefaultDepartment }
+    $null = & $i (Get-SIDataResolveAssetsSql -OnlyMerged) ($pp + @{ CollectionId = $c }) 'reader'
+    $withName = $false
+    try { $withName = ([int](& $i (Get-SIDataDepartmentNameCheckSql) @{} 'scalar')) -eq 1 } catch { $withName = $false }
+    $sql = Get-SIDataResolveFindingScopedSql -WithName:$withName
+    $set = New-Object 'System.Collections.Generic.HashSet[int]'
+    # the merged CIs' findings only (sought by their CI): one statement over the collection's whole FindingId range
+    foreach ($r in @(@(& $i $sql @{ CollectionId = $c; After = [long]-1; Upto = [long]::MaxValue; DefaultDepartment = $pp.DefaultDepartment } 'reader') | ForEach-Object { $_ } | Where-Object { $_ })) { [void]$set.Add([int]$r['D']) }
+    $json = '[' + ((@($set) | Sort-Object) -join ',') + ']'
+    [void](& $i (Get-SIDataDepartmentFacetScopedSql) @{ CollectionId = $c; Depts = $json } 'scalar')
+    $script:SIDataScopedTouchedDepts[$c] = $json
+    # #1495 as the full step: the views' department facet follows the departments now
+    if ($mk.DerivedAt) { [void](& $i (Get-SIDataFacetDepartmentSql) @{ CollectionId = $c } 'scalar') }
+}
+
+function Register-SIDataScopedStepsResponsibility {
+    <# #1480 group A: this file's scoped step (the seam: SI-DataScopedRederive.ps1 Invoke-SIDataScopedStepRegistrations). #>
+    if (-not (Get-Command -Name Register-SIDataScopedStep -ErrorAction SilentlyContinue)) { return }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataResponsibility' -Block { param($Scope) Invoke-SIDataResponsibilityScoped -Scope $Scope }
+}
+Register-SIDataScopedStepsResponsibility

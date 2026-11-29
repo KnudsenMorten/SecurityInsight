@@ -210,6 +210,11 @@ Describe 'the pure rules: the candidate, the nightly slot, the digest proof' {
         Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T17:00:00Z') -Cron '30 16,17 * * *' | Should -BeFalse
         Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T16:30:00Z') -Cron '' | Should -BeFalse
         Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T16:45:00Z') -Cron '30 16,17 * * *' | Should -BeFalse -Because 'the tick right after the nightly start checks again'
+        # #1457: the second daily check (08:30 local) -- the image check steps aside at its ticks too, and only there
+        Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T07:30:00Z') -Cron '30 6,7,16,17 * * *' | Should -BeTrue
+        Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T06:40:00Z') -Cron '30 6,7,16,17 * * *' | Should -BeTrue
+        Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T07:45:00Z') -Cron '30 6,7,16,17 * * *' | Should -BeFalse
+        Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T12:00:00Z') -Cron '30 6,7,16,17 * * *' | Should -BeFalse
         Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T16:45:40Z') -Cron '30 16,17 * * *' | Should -BeFalse -Because 'a late start of the tick (seconds) does not stretch the window'
     }
     It 'with the 15-minute tick NO check is skipped twice in a row by the slot rule: one tick per nightly start, over a whole day' {

@@ -21,8 +21,11 @@
     Then, in SQL, once per run: credential / identity -> principal in 0..3 steps (sidata.RaGraphCP) and role scope -> Azure
     target in 0..2 steps (sidata.RaGraphST), the target tests of the query applied. Each report slice (the engine's own
     slicing, unchanged) then asks SQL for its devices only: device -> credential -> principal -> role -> scope -> target,
-    grouped by device and target -- and the rest of the report query (the CI joins, the columns, the weights, the scope
-    filter) is done here in PowerShell, row for row as the KQL does it (ConvertTo-RAGpsDetailedRows / -SummaryRows).
+    grouped by device and target, with the query's sets of each device and target BUILT IN SQL (#1275 rest: entry vectors,
+    device edges, credentials, first-hop labels, reached identities -- each value exactly once; only the ordinal order of a
+    set is made here, by .NET as before) -- and the rest of the report query (the CI joins, the columns, the weights, the
+    scope filter) is done here in one pass, row for row as the KQL does it (ConvertTo-RAGpsDetailedRows / -SummaryRows),
+    the CI lookups indexed once per process.
 
     SEMANTICS (probed in advanced hunting 2026-11-18, .ops\ra-stage2-probe\semantics.json):
       * an edge whose end is not in the node table is KEPT: that end is a node without properties (name "", no category);
@@ -57,6 +60,7 @@ $script:RAGpsSetFailed = $null    # the load failed (a worker of the run learns 
 $script:RAGpsWorker = $false      # this process is a queue worker: it uses the producer's load, never loads itself
 $script:RAGpsShapeSaid = @{}      # report -> said once that its query is not the one this port was written for
 $script:RAGpsRun = $null          # per run: rows whose principal is a device read in another slice (said once at the end)
+$script:RAGpsCiCache = @{}        # the CI lookups indexed once per process (Get-RAGpsCiIndexOnce), while the lookup cache holds the same rows
 
 # ------------------------------------------------------------------------------------------------------------------
 #  S1 / S2 -- THE READS (KQL)
@@ -280,25 +284,50 @@ function Get-RAGpsEntryVector {
        (==: case-sensitive). #>
     param([AllowEmptyString()][AllowNull()][string]$DeviceEdge, [AllowEmptyString()][AllowNull()][string]$FirstHopLabel)
     $e = [string]$DeviceEdge; $l = [string]$FirstHopLabel
-    $oi = [System.StringComparison]::OrdinalIgnoreCase
-    if ([string]::Equals($e, 'contains', $oi)) {
-        $known = @{ 'entra-userCookie' = 'Entra session cookie'; 'azure-active-directory-app-secret' = 'AAD app secret'
-                    'azure-active-directory-user-credentials' = 'Cached AAD user credentials'; 'azure-storage-shared-access-signature' = 'SAS token'
-                    'azure-storage-connection-string' = 'Storage connection string'; 'azure-database-connection-string' = 'DB connection string'
-                    'azure-app-configuration-key' = 'App Configuration key'; 'github-personal-access-token' = 'GitHub PAT'
-                    'openai-api-key' = 'OpenAI API key'; 'user-azure-cli-secret' = 'Cached Azure CLI token' }
-        foreach ($k in $known.Keys) { if ([string]::Equals($k, $l, [System.StringComparison]::Ordinal)) { return $known[$k] } }
-        return ('Other secret: ' + $l)
+    switch (Get-RAGpsDeviceEdgeClass -DeviceEdge $e) {
+        1 { $k = Get-RAGpsKnownSecretIndex -Label $l; if ($k -gt 0) { return [string]$script:RAGpsKnownSecret[$k - 1][1] }; return ('Other secret: ' + $l) }
+        2 { return 'Owner / cached credential' }
+        3 { return 'Interactive logon' }
     }
-    if ([string]::Equals($e, 'has credentials of', $oi)) { return 'Owner / cached credential' }
-    if ([string]::Equals($e, 'frequently logged in by', $oi)) { return 'Interactive logon' }
     return $e
+}
+
+# the query's known secret kinds (its EntryVector case(), == : case-sensitive), in order -- the slice statement numbers them
+$script:RAGpsKnownSecret = @(
+    @('entra-userCookie', 'Entra session cookie'), @('azure-active-directory-app-secret', 'AAD app secret'),
+    @('azure-active-directory-user-credentials', 'Cached AAD user credentials'), @('azure-storage-shared-access-signature', 'SAS token'),
+    @('azure-storage-connection-string', 'Storage connection string'), @('azure-database-connection-string', 'DB connection string'),
+    @('azure-app-configuration-key', 'App Configuration key'), @('github-personal-access-token', 'GitHub PAT'),
+    @('openai-api-key', 'OpenAI API key'), @('user-azure-cli-secret', 'Cached Azure CLI token'))
+
+function Get-RAGpsDeviceEdgeClass {
+    <# PURE. The query's EntryVector case() over the device edge (=~: .NET OrdinalIgnoreCase): 1 contains, 2 has
+       credentials of, 3 frequently logged in by, 0 another text. #>
+    param([AllowEmptyString()][AllowNull()][string]$DeviceEdge)
+    $e = [string]$DeviceEdge; $oi = [System.StringComparison]::OrdinalIgnoreCase
+    if ([string]::Equals($e, 'contains', $oi)) { return 1 }
+    if ([string]::Equals($e, 'has credentials of', $oi)) { return 2 }
+    if ([string]::Equals($e, 'frequently logged in by', $oi)) { return 3 }
+    return 0
+}
+
+function Get-RAGpsKnownSecretIndex {
+    <# PURE. The position (1..10) of -Label among the query's known secret kinds (==: .NET Ordinal); 0 = none. #>
+    param([AllowEmptyString()][AllowNull()][string]$Label)
+    for ($k = 0; $k -lt $script:RAGpsKnownSecret.Count; $k++) { if ([string]::Equals([string]$script:RAGpsKnownSecret[$k][0], [string]$Label, [System.StringComparison]::Ordinal)) { return ($k + 1) } }
+    return 0
+}
+
+function Test-RAGpsStorageLabel {
+    <# PURE. Whether a target label is the storage-account label (Get-RAGpsTargetType: .NET OrdinalIgnoreCase). #>
+    param([AllowEmptyString()][AllowNull()][string]$Label)
+    return [string]::Equals([string]$Label, 'microsoft.storage/storageaccounts', [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 function Get-RAGpsTargetType {
     <# PURE. TargetType and AttackPathName of the query, from the target's label. #>
     param([AllowEmptyString()][AllowNull()][string]$TargetLabel)
-    if ([string]::Equals([string]$TargetLabel, 'microsoft.storage/storageaccounts', [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (Test-RAGpsStorageLabel -Label $TargetLabel) {
         return @{ Type = 'Storage account'; Name = 'Device with high severity vulnerabilities allows lateral movement to Azure storage account' }
     }
     return @{ Type = 'Azure resource'; Name = 'Device with high severity vulnerabilities allows lateral movement to Azure resource' }
@@ -376,25 +405,44 @@ function ConvertFrom-RAGpsWeightBlock {
     return [pscustomobject]@{ Path = ''; Engine = ''; Combine = $combine; MaxMultiplier = $max; Fields = $fields.ToArray() }
 }
 
+function Get-RAGpsWeightPlan {
+    <# PURE. -Config's fields made ready once for many rows (#1275 rest): per field its value map as ONE ordinal lookup of
+       the lower-cased names, the first name of a lower-cased spelling kept (the order Get-RAGpsWeight reads them in). A
+       value is converted only when a row meets it, its default only when a row needs it -- as before. #>
+    param($Config)
+    $fields = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $Config) {
+        foreach ($f in @($Config.Fields)) {
+            $map = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
+            if ($null -ne $f -and $null -ne $f.valueMap) { foreach ($q in $f.valueMap.PSObject.Properties) { $k = ([string]$q.Name).ToLowerInvariant(); if (-not $map.ContainsKey($k)) { $map[$k] = $q.Value } } }
+            $fields.Add(@{ Field = [string]$f.field; Map = $map; Default = $(if ($null -ne $f) { $f.default } else { $null }) })
+        }
+    }
+    return @{ Config = $Config; Fields = $fields.ToArray() }
+}
+
 function Get-RAGpsWeight {
     <# PURE. RiskScore_Weight_Factor (= RiskFactor_Weight) and RiskScore_Weight_Detailed of one row, as the generated KQL
        computes them (Build-WeightedFactorsKql): per field tolower(trim(" ", tostring(column_ifexists(field, "")))) looked up
        in its value map (else its default), combined in whole numbers (product / max / sum-of-deltas, then the cap); the
-       detail names each field whose multiplier is not 100. #>
-    param([Parameter(Mandatory)]$Row, $Config)
+       detail names each field whose multiplier is not 100. -Plan (Get-RAGpsWeightPlan of -Config) for many rows; -Over:
+       the row's columns set over -Row (a column -Over holds is read there, every other one from -Row). #>
+    param([Parameter(Mandatory)]$Row, $Config, $Plan, $Over)
+    if ($null -eq $Plan) { $Plan = Get-RAGpsWeightPlan -Config $Config } else { $Config = $Plan.Config }
     if ($null -eq $Config -or @($Config.Fields).Count -eq 0) { return @{ Factor = [long]100; Detailed = '' } }
     $mults = New-Object System.Collections.Generic.List[long]
     $parts = New-Object System.Collections.Generic.List[string]
-    foreach ($f in @($Config.Fields)) {
-        $field = [string]$f.field
+    foreach ($f in $Plan.Fields) {
+        $field = $f.Field
         $raw = ''
-        if (Test-RAGpsHasColumn -Row $Row -Name $field) { $raw = ConvertTo-RAGpsKqlString (Get-RAGpsValue -Row $Row -Name $field) }
+        if ($null -ne $Over -and (Test-RAGpsHasColumn -Row $Over -Name $field)) { $raw = ConvertTo-RAGpsKqlString (Get-RAGpsValue -Row $Over -Name $field) }
+        elseif (Test-RAGpsHasColumn -Row $Row -Name $field) { $raw = ConvertTo-RAGpsKqlString (Get-RAGpsValue -Row $Row -Name $field) }
         $key = $raw.Trim(' ').ToLowerInvariant()
-        $m = $null
-        foreach ($p in $f.valueMap.PSObject.Properties) { if ([string]::Equals(([string]$p.Name).ToLowerInvariant(), $key, [System.StringComparison]::Ordinal)) { $m = [long][int]([double]$p.Value); break } }
+        $m = $null; $hit = $null
+        if ($f.Map.TryGetValue($key, [ref]$hit)) { $m = [long][int]([double]$hit) }
         if ($null -eq $m) {
             $def = 100.0
-            if ($null -ne $f.default -and -not [string]::IsNullOrWhiteSpace([string]$f.default)) { $def = [double]$f.default }
+            if ($null -ne $f.Default -and -not [string]::IsNullOrWhiteSpace([string]$f.Default)) { $def = [double]$f.Default }
             $m = [long][int]$def
         }
         $mults.Add($m)
@@ -642,27 +690,56 @@ SELECT 1;
 
 function Get-RAGpsSliceSql {
     <#
-        PURE. One report slice's paths, in three reads on ONE connection (the slice's devices are kept in #temp tables
-        between them -- the 'session' mode of the data seam): -Count / -Index = the engine's slice of the device key
-        (the hash it cuts on, Bh), 1 / 0 = all. Every value is a whole number written into the text (a session batch runs
-        without parameters).
-          Paths   one row per device and target: the (credential / identity, device edge label) pairs, the principals, the
-                  role scope picked for the row (the lowest name, then label, then key: the same scope every run -- the
-                  query's take_any may give any of them)
-          Nodes   the node row the graph keeps for every key in those rows
-          Enrich  the slice's vulnerable-device rows of those devices (the query's _DeviceEnrichment join)
+        PURE. One report slice's rows, built in SQL on ONE connection (the slice's devices are kept in #temp tables between
+        the reads -- the 'session' mode of the data seam): -Count / -Index = the engine's slice of the device key (the hash
+        it cuts on, Bh), 1 / 0 = all. Every value is a whole number written into the text (a session batch runs without
+        parameters).
+          Build    the slice's devices, their (device, credential / identity, principal, scope, target) rows (#x), the node
+                   row the graph keeps for every key in them (#n), and the distinct device edge texts (#lt) and node labels
+                   (#lb) of the slice, each with a number
+          Classes  those distinct texts: the query's case rules are applied to each of them ONCE, by the same .NET string
+                   comparisons as before (Get-RAGpsClassApplySql writes the answers back as whole numbers) -- SQL only ever
+                   compares a text EXACTLY (binary collation and the same byte length: SQL's = ignores trailing spaces)
+          Paths    #1275 (rest): Detailed -- one FINISHED row per device and target: the device and the target, the five
+                   sets of the query's summarize (entry vectors, device edges, credentials, first-hop labels, reached
+                   identities: each value once, exactly, sent length-prefixed so that any character comes through), the role
+                   scope picked for the row (the lowest name, then label, then key: the same scope every run -- the query's
+                   take_any may give any of them) and whether a principal is a vulnerable device of another slice; in the
+                   order device key, target key
+          PathsSummary  Summary -- one row per device, target, first-hop label and device edge (each pair exactly once)
+          Enrich   the slice's vulnerable-device rows of those devices (the query's _DeviceEnrichment join)
+        Only the ORDINAL ORDER of each set is left to the caller (ConvertFrom-RAGpsSetText: .NET's ordinal sort, as
+        before) -- SQL's binary order is not .NET's for characters outside the basic plane.
     #>
     param([Parameter(Mandatory)][int]$RunNo, [long]$Count = 1, [long]$Index = 0)
     $r = [int]$RunNo; $n = [long][Math]::Max(1, $Count); $i = [long]$Index
+    $bin = 'COLLATE Latin1_General_100_BIN2'
+    # one set value, length-prefixed ("<UTF-16 length>:<text>"): no separator can collide with a value
+    $enc = { param($v) "CONVERT(NVARCHAR(MAX), CONCAT(DATALENGTH($v) / 2, N':', $v))" }
+    # one column of a finished path row, packed the same way (the row is ONE text: the data seam reads one value, not
+    # fifteen); the value is made NVARCHAR first (a VARCHAR's byte length is not its UTF-16 length); a NULL is '0:'
+    $pk = { param($v) "CONCAT(DATALENGTH(ISNULL(CONVERT(NVARCHAR(MAX), $v), N'')) / 2, N':', ISNULL(CONVERT(NVARCHAR(MAX), $v), N''))" }
+    $other = '0'
+    if ($n -gt 1) { $other = "MAX(CASE WHEN pn.K IS NOT NULL AND (pn.Fl & 16) = 16 AND (pn.Fl & 7) = 0 AND (pn.Bh IS NULL OR pn.Bh % $n <> $i) THEN 1 ELSE 0 END)" }
+    # the query's EntryVector case() over (the device edge's class, the first hop's label): the classes come from Classes
+    # (Kv = the position of the first hop's label in $script:RAGpsKnownSecret, 0 = none; Ev = Get-RAGpsDeviceEdgeClass)
+    $kv = New-Object System.Text.StringBuilder
+    for ($k = 0; $k -lt $script:RAGpsKnownSecret.Count; $k++) { [void]$kv.Append(' WHEN ').Append($k + 1).Append(" THEN CONVERT(NVARCHAR(MAX), N'").Append(([string]$script:RAGpsKnownSecret[$k][1]).Replace("'", "''")).Append("')") }
+    $ev = "CASE lt.Ev WHEN 1 THEN CASE lb.Kv$($kv.ToString()) ELSE CONVERT(NVARCHAR(MAX), N'Other secret: ') + (lb.Lb COLLATE DATABASE_DEFAULT) END" +
+          " WHEN 2 THEN CONVERT(NVARCHAR(MAX), N'Owner / cached credential') WHEN 3 THEN CONVERT(NVARCHAR(MAX), N'Interactive logon') ELSE CONVERT(NVARCHAR(MAX), lt.Lt COLLATE DATABASE_DEFAULT) END"
     @{
         Build = @"
 SET NOCOUNT ON;
 IF OBJECT_ID('tempdb..#x') IS NOT NULL DROP TABLE #x;
 IF OBJECT_ID('tempdb..#dc') IS NOT NULL DROP TABLE #dc;
 IF OBJECT_ID('tempdb..#d') IS NOT NULL DROP TABLE #d;
+IF OBJECT_ID('tempdb..#n') IS NOT NULL DROP TABLE #n;
+IF OBJECT_ID('tempdb..#lt') IS NOT NULL DROP TABLE #lt;
+IF OBJECT_ID('tempdb..#lb') IS NOT NULL DROP TABLE #lb;
+IF OBJECT_ID('tempdb..#pc') IS NOT NULL DROP TABLE #pc;
 CREATE TABLE #d (K BINARY(16) NOT NULL PRIMARY KEY);
 INSERT #d (K) SELECT DISTINCT K FROM sidata.RaGraphNode WHERE RunNo = $r AND Bh IS NOT NULL AND Bh % $n = $i;
-CREATE TABLE #dc (D BINARY(16) NOT NULL, C BINARY(16) NOT NULL, Lt NVARCHAR(4000) COLLATE Latin1_General_100_BIN2 NOT NULL);
+CREATE TABLE #dc (D BINARY(16) NOT NULL, C BINARY(16) NOT NULL, Lt NVARCHAR(4000) COLLATE Latin1_General_100_BIN2 NOT NULL, I INT NULL);
 INSERT #dc (D, C, Lt)
 SELECT DISTINCT e.S, e.T, ISNULL(CONVERT(NVARCHAR(4000), e.Lt), N'')
 FROM #d AS d
@@ -677,24 +754,87 @@ JOIN sidata.RaGraphCP AS cp ON cp.RunNo = $r AND cp.C = dc.C
 JOIN sidata.RaGraphEdge AS re ON re.RunNo = $r AND re.S = cp.P AND re.L = 1
 JOIN sidata.RaGraphST AS st ON st.RunNo = $r AND st.S = re.T;
 CREATE CLUSTERED INDEX cx ON #x (D, T);
+CREATE TABLE #n (K BINARY(16) NOT NULL PRIMARY KEY, Fl INT NOT NULL, NodeId NVARCHAR(MAX) NULL, NodeName NVARCHAR(MAX) NULL, NodeLabel NVARCHAR(MAX) NULL,
+                 Bh BIGINT NULL, Cvss FLOAT NULL, B INT NULL);
+INSERT #n (K, Fl, NodeId, NodeName, NodeLabel, Bh, Cvss)
+SELECT n.K, n.Fl, n.NodeId, n.NodeName, n.NodeLabel, n.Bh, n.Cvss
+FROM (SELECT D AS K FROM #x UNION SELECT C FROM #x UNION SELECT P FROM #x UNION SELECT S FROM #x UNION SELECT T FROM #x) AS k
+JOIN sidata.RaGraphNode AS n ON n.RunNo = $r AND n.K = k.K AND n.Pk = 1;
+CREATE TABLE #lt (I INT IDENTITY(1,1) NOT NULL PRIMARY KEY, Lt NVARCHAR(4000) $bin NOT NULL, N BIGINT NOT NULL, Ev TINYINT NULL);
+INSERT #lt (Lt, N) SELECT DISTINCT dc.Lt, DATALENGTH(dc.Lt) FROM #dc AS dc;
+UPDATE dc SET I = lt.I FROM #dc AS dc JOIN #lt AS lt ON lt.Lt = dc.Lt AND lt.N = DATALENGTH(dc.Lt);
+CREATE TABLE #lb (I INT IDENTITY(1,1) NOT NULL PRIMARY KEY, Lb NVARCHAR(MAX) $bin NOT NULL, N BIGINT NOT NULL, Kv TINYINT NULL, Ts TINYINT NULL);
+INSERT #lb (Lb, N)
+SELECT DISTINCT ISNULL(n.NodeLabel, N'') $bin, DATALENGTH(ISNULL(n.NodeLabel, N''))
+FROM #n AS n WHERE n.K IN (SELECT C FROM #x UNION SELECT T FROM #x);
+UPDATE n SET B = lb.I
+FROM #n AS n JOIN #lb AS lb ON lb.Lb = ISNULL(n.NodeLabel, N'') $bin AND lb.N = DATALENGTH(ISNULL(n.NodeLabel, N''))
+WHERE n.K IN (SELECT C FROM #x UNION SELECT T FROM #x);
+"@
+        Classes = @"
+SET NOCOUNT ON;
+SELECT W = 1, I, V = CONVERT(NVARCHAR(MAX), Lt) FROM #lt
+UNION ALL
+SELECT W = 2, I, V = Lb FROM #lb;
 "@
         Paths = @"
 SET NOCOUNT ON;
+IF EXISTS (SELECT 1 FROM #lt WHERE Ev IS NULL) OR EXISTS (SELECT 1 FROM #lb WHERE Kv IS NULL OR Ts IS NULL) BEGIN RAISERROR(N'the attack-path slice: a text of the slice was not classified', 16, 1); RETURN; END;
+CREATE TABLE #pc (D BINARY(16) NOT NULL, T BINARY(16) NOT NULL, C BINARY(16) NOT NULL, I INT NOT NULL, B INT NULL, Fl INT NOT NULL);
+INSERT #pc (D, T, C, I, B, Fl)
+SELECT q.D, q.T, q.C, q.I, cn.B, cn.Fl
+FROM (SELECT DISTINCT x.D, x.T, x.C, dc.I FROM (SELECT DISTINCT D, T, C FROM #x) AS x JOIN #dc AS dc ON dc.D = x.D AND dc.C = x.C) AS q JOIN #n AS cn ON cn.K = q.C;
+-- each set from the slice's numbered texts (each pair of numbers once); a text that comes twice is made one by the reader
 WITH dt AS (SELECT DISTINCT D, T FROM #x),
-pa AS (SELECT q.D, q.T, Pairs = STRING_AGG(CONVERT(NVARCHAR(MAX), CONCAT(CONVERT(VARCHAR(32), q.C, 2), N'|', q.Lt)), NCHAR(31))
-       FROM (SELECT DISTINCT x.D, x.T, x.C, dc.Lt FROM (SELECT DISTINCT D, T, C FROM #x) AS x JOIN #dc AS dc ON dc.D = x.D AND dc.C = x.C) AS q GROUP BY q.D, q.T),
-pp AS (SELECT q.D, q.T, Prins = STRING_AGG(CONVERT(NVARCHAR(MAX), CONVERT(VARCHAR(32), q.P, 2)), N',') FROM (SELECT DISTINCT D, T, P FROM #x) AS q GROUP BY q.D, q.T),
+ev AS (SELECT q.D, q.T, A = STRING_AGG($(& $enc $ev), N'')
+       FROM (SELECT DISTINCT D, T, I, B FROM #pc) AS q JOIN #lt AS lt ON lt.I = q.I JOIN #lb AS lb ON lb.I = q.B GROUP BY q.D, q.T),
+de AS (SELECT q.D, q.T, A = STRING_AGG($(& $enc 'CONVERT(NVARCHAR(MAX), lt.Lt COLLATE DATABASE_DEFAULT)'), N'')
+       FROM (SELECT DISTINCT D, T, I FROM #pc) AS q JOIN #lt AS lt ON lt.I = q.I GROUP BY q.D, q.T),
+cr AS (SELECT q.D, q.T, A = STRING_AGG($(& $enc 'cn.NodeName'), N'')
+       FROM (SELECT DISTINCT D, T, C FROM #pc WHERE (Fl & 1) = 1) AS q JOIN #n AS cn ON cn.K = q.C WHERE DATALENGTH(ISNULL(cn.NodeName, N'')) > 0 GROUP BY q.D, q.T),
+fh AS (SELECT q.D, q.T, A = STRING_AGG($(& $enc '(lb.Lb COLLATE DATABASE_DEFAULT)'), N'')
+       FROM (SELECT DISTINCT D, T, B FROM #pc) AS q JOIN #lb AS lb ON lb.I = q.B GROUP BY q.D, q.T),
+ri AS (SELECT q.D, q.T, A = STRING_AGG($(& $enc "ISNULL(pn.NodeName, N'')"), N'')
+       FROM (SELECT DISTINCT D, T, P FROM #x) AS q LEFT JOIN #n AS pn ON pn.K = q.P GROUP BY q.D, q.T),
+sp AS (SELECT dt.D, dt.T, Ev = ev.A, De = de.A, Cr = cr.A, Fh = fh.A, Ri = ri.A FROM dt
+       LEFT JOIN ev ON ev.D = dt.D AND ev.T = dt.T LEFT JOIN de ON de.D = dt.D AND de.T = dt.T LEFT JOIN cr ON cr.D = dt.D AND cr.T = dt.T
+       LEFT JOIN fh ON fh.D = dt.D AND fh.T = dt.T LEFT JOIN ri ON ri.D = dt.D AND ri.T = dt.T),
+ot AS (SELECT q.D, q.T, Other = $other FROM (SELECT DISTINCT D, T, P FROM #x) AS q LEFT JOIN #n AS pn ON pn.K = q.P GROUP BY q.D, q.T),
 sc AS (SELECT z.D, z.T, z.S FROM (
         SELECT q.D, q.T, q.S, rn = ROW_NUMBER() OVER (PARTITION BY q.D, q.T ORDER BY ISNULL(n.NodeName, N'') COLLATE Latin1_General_100_BIN2, ISNULL(n.NodeLabel, N'') COLLATE Latin1_General_100_BIN2, q.S)
         FROM (SELECT DISTINCT D, T, S FROM #x) AS q LEFT JOIN sidata.RaGraphNode AS n ON n.RunNo = $r AND n.K = q.S AND n.Pk = 1) AS z WHERE z.rn = 1)
-SELECT D = CONVERT(VARCHAR(32), dt.D, 2), T = CONVERT(VARCHAR(32), dt.T, 2), pa.Pairs, pp.Prins, S = CONVERT(VARCHAR(32), sc.S, 2)
-FROM dt JOIN pa ON pa.D = dt.D AND pa.T = dt.T JOIN pp ON pp.D = dt.D AND pp.T = dt.T JOIN sc ON sc.D = dt.D AND sc.T = dt.T;
+SELECT R = CONCAT($(& $pk "CONVERT(VARCHAR(32), dt.D, 2)"), $(& $pk "ISNULL(dn.NodeId, N'')"), $(& $pk "ISNULL(dn.NodeName, N'')"),
+                  $(& $pk "ISNULL(tn.NodeId, N'')"), $(& $pk "ISNULL(tn.NodeName, N'')"), $(& $pk "ISNULL(tn.NodeLabel, N'')"), $(& $pk "tb.Ts"),
+                  $(& $pk "ISNULL(sp.Ev, N'')"), $(& $pk "ISNULL(sp.De, N'')"), $(& $pk "ISNULL(sp.Cr, N'')"), $(& $pk "ISNULL(sp.Fh, N'')"), $(& $pk "ISNULL(sp.Ri, N'')"),
+                  $(& $pk "ISNULL(sn.NodeName, N'')"), $(& $pk "ISNULL(sn.NodeLabel, N'')"), $(& $pk "ot.Other")),
+       Cvss = dn.Cvss
+FROM dt
+JOIN sp ON sp.D = dt.D AND sp.T = dt.T
+JOIN ot ON ot.D = dt.D AND ot.T = dt.T
+JOIN sc ON sc.D = dt.D AND sc.T = dt.T
+LEFT JOIN #n AS dn ON dn.K = dt.D
+LEFT JOIN #n AS tn ON tn.K = dt.T
+LEFT JOIN #lb AS tb ON tb.I = tn.B
+LEFT JOIN #n AS sn ON sn.K = sc.S
+ORDER BY dt.D, dt.T;
+DROP TABLE #pc;
 "@
-        Nodes = @"
+        PathsSummary = @"
 SET NOCOUNT ON;
-SELECT K = CONVERT(VARCHAR(32), n.K, 2), n.Fl, n.NodeId, n.NodeName, n.NodeLabel, n.Bh, n.Cvss
-FROM (SELECT D AS K FROM #x UNION SELECT C FROM #x UNION SELECT P FROM #x UNION SELECT S FROM #x UNION SELECT T FROM #x) AS k
-JOIN sidata.RaGraphNode AS n ON n.RunNo = $r AND n.K = k.K AND n.Pk = 1;
+IF EXISTS (SELECT 1 FROM #lt WHERE Ev IS NULL) OR EXISTS (SELECT 1 FROM #lb WHERE Kv IS NULL OR Ts IS NULL) BEGIN RAISERROR(N'the attack-path slice: a text of the slice was not classified', 16, 1); RETURN; END;
+WITH pr AS (SELECT DISTINCT x.D, x.T, cn.B, dc.I
+            FROM (SELECT DISTINCT D, T, C FROM #x) AS x JOIN #dc AS dc ON dc.D = x.D AND dc.C = x.C JOIN #n AS cn ON cn.K = x.C)
+SELECT D = CONVERT(VARCHAR(32), pr.D, 2),
+       DId = ISNULL(dn.NodeId, N''), DName = ISNULL(dn.NodeName, N''), Cvss = dn.Cvss,
+       TId = ISNULL(tn.NodeId, N''), TName = ISNULL(tn.NodeName, N''), TLabel = ISNULL(tn.NodeLabel, N''), Ts = tb.Ts,
+       Fh = CONVERT(NVARCHAR(MAX), lb.Lb), De = CONVERT(NVARCHAR(MAX), lt.Lt)
+FROM pr
+JOIN #lb AS lb ON lb.I = pr.B
+JOIN #lt AS lt ON lt.I = pr.I
+LEFT JOIN #n AS dn ON dn.K = pr.D
+LEFT JOIN #n AS tn ON tn.K = pr.T
+LEFT JOIN #lb AS tb ON tb.I = tn.B
+ORDER BY pr.D, pr.T, pr.B, pr.I;
 "@
         Enrich = @"
 SET NOCOUNT ON;
@@ -703,7 +843,7 @@ FROM (SELECT DISTINCT D FROM #x) AS d
 JOIN sidata.RaGraphNode AS n ON n.RunNo = $r AND n.K = d.D AND n.Bh IS NOT NULL AND n.Bh % $n = $i
 ORDER BY n.K, n.Seq;
 "@
-        Done = "DROP TABLE #x; DROP TABLE #dc; DROP TABLE #d;"
+        Done = "DROP TABLE #x; DROP TABLE #dc; DROP TABLE #d; DROP TABLE #n; DROP TABLE #lt; DROP TABLE #lb;"
     }
 }
 
@@ -944,11 +1084,14 @@ function Complete-RAGraphStageRun {
         catch { if (Get-Command -Name Write-Warn2 -ErrorAction SilentlyContinue) { Write-Warn2 ('the attack-path graph of this run could not be removed from the database (the next run removes it): {0}' -f $_.Exception.Message) } }
     }
     $script:RAGpsSet = $null
+    $script:RAGpsCiCache = @{}
 }
 
 function Write-RAGraphStageNote {
     <# Once per run (per process): how many attack paths now name a principal that is a vulnerable device -- the query read
-       such a device as a node without a name when it was in another slice. Said only when there are any. #>
+       such a device as a node without a name when it was in another slice. Said only when there are any. Also the note on
+       slices made without the compiled helper (Write-RAGpsFastNote). #>
+    try { Write-RAGpsFastNote } catch { }
     if ($null -eq $script:RAGpsRun -or $script:RAGpsRun.Said) { return }
     $n = 0L; foreach ($v in $script:RAGpsRun.OtherPart.Values) { $n += [long]$v }
     $script:RAGpsRun.Said = $true
@@ -960,27 +1103,58 @@ function Write-RAGraphStageNote {
 # ------------------------------------------------------------------------------------------------------------------
 #  ONE SLICE: SQL -> the query's path rows -> the rest of the query
 # ------------------------------------------------------------------------------------------------------------------
+function Get-RAGpsClassApplySql {
+    <#
+        PURE. The query's case rules over the slice's distinct texts (-Rows of the Classes read: W 1 a device edge text, 2 a
+        node label; I its number; V the text), evaluated by the same .NET comparisons as before, written back as whole
+        numbers only (a session batch carries no parameters, and no text has to be written into SQL): #lt.Ev (the device
+        edge's class, Get-RAGpsDeviceEdgeClass), #lb.Kv (the known secret kind, Get-RAGpsKnownSecretIndex) and #lb.Ts (the
+        storage-account label, Test-RAGpsStorageLabel). One statement per 1,000 values (a VALUES list's limit).
+    #>
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    $lt = New-Object System.Collections.Generic.List[string]; $lb = New-Object System.Collections.Generic.List[string]
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    foreach ($x in @($Rows)) {
+        if ($null -eq $x) { continue }
+        $w = [int](Get-RAGpsValue -Row $x -Name 'W'); $i = [long](Get-RAGpsValue -Row $x -Name 'I')
+        $v = Get-RAGpsValue -Row $x -Name 'V'; $t = $(if ($null -eq $v) { '' } else { [string]$v })
+        if ($w -eq 1) { $lt.Add(('({0},{1})' -f $i.ToString($inv), (Get-RAGpsDeviceEdgeClass -DeviceEdge $t))) }
+        else { $lb.Add(('({0},{1},{2})' -f $i.ToString($inv), (Get-RAGpsKnownSecretIndex -Label $t), $(if (Test-RAGpsStorageLabel -Label $t) { 1 } else { 0 }))) }
+    }
+    $out = New-Object System.Collections.Generic.List[string]
+    for ($a = 0; $a -lt $lt.Count; $a += 1000) {
+        $part = $lt.GetRange($a, [Math]::Min(1000, $lt.Count - $a)) -join ','
+        $out.Add("SET NOCOUNT ON; UPDATE lt SET Ev = v.Ev FROM #lt AS lt JOIN (VALUES $part) AS v (I, Ev) ON v.I = lt.I;")
+    }
+    for ($a = 0; $a -lt $lb.Count; $a += 1000) {
+        $part = $lb.GetRange($a, [Math]::Min(1000, $lb.Count - $a)) -join ','
+        $out.Add("SET NOCOUNT ON; UPDATE lb SET Kv = v.Kv, Ts = v.Ts FROM #lb AS lb JOIN (VALUES $part) AS v (I, Kv, Ts) ON v.I = lb.I;")
+    }
+    return , $out.ToArray()
+}
+
 function Get-RAGpsSliceData {
-    <# One slice's paths, nodes and device rows from SQL, on one connection (the data seam's 'session' mode). Returns
-       @{ Paths; Nodes (key -> row); Enrich (key -> rows) }. -Session { param($Sql, $Mode) } is a test seam. #>
-    param([Parameter(Mandatory)]$Stream, [Parameter(Mandatory)][int]$RunNo, [long]$Count = 1, [long]$Index = 0)
+    <# One slice's finished path rows and device rows from SQL, on one connection (the data seam's 'session' mode): the
+       build, the case rules over the slice's distinct texts, the paths of -Grain, the device rows. Returns
+       @{ Grain; Paths; Enrich (key -> rows) }. #>
+    param([Parameter(Mandatory)]$Stream, [Parameter(Mandatory)][int]$RunNo, [long]$Count = 1, [long]$Index = 0, [ValidateSet('Detailed', 'Summary')][string]$Grain = 'Detailed')
     $q = Get-RAGpsSliceSql -RunNo $RunNo -Count $Count -Index $Index
     $inv = $Stream.Invoke
     if (-not ($inv.PSObject.Properties['SISqlSession'] -and [bool]$inv.SISqlSession)) { throw 'the database connection cannot hold one session for a slice (it is needed for the attack-path graph)' }
-    $box = @{ P = @(); N = @(); E = @() }
+    $box = @{ P = @(); E = @() }
+    $pathsSql = $q.Paths; if ($Grain -eq 'Summary') { $pathsSql = $q.PathsSummary }
     $step = {
         param($Run)
         $null = & $Run $q.Build 'nonquery'
-        $a1 = & $Run $q.Paths 'reader'; $box.P = Get-RAGpsRows $a1
-        $a2 = & $Run $q.Nodes 'reader'; $box.N = Get-RAGpsRows $a2
-        $a3 = & $Run $q.Enrich 'reader'; $box.E = Get-RAGpsRows $a3
+        $a0 = & $Run $q.Classes 'reader'
+        foreach ($s in (Get-RAGpsClassApplySql -Rows (Get-RAGpsRows $a0))) { $null = & $Run $s 'nonquery' }
+        $a1 = & $Run $pathsSql 'reader'; $box.P = Get-RAGpsRows $a1
+        $a2 = & $Run $q.Enrich 'reader'; $box.E = Get-RAGpsRows $a2
         $null = & $Run $q.Done 'nonquery'
         $true
     }   # not a closure: run from inside the seam, it still sees this function's $box / $q and the engine's functions
     $null = & $inv '' @{} 'session' $step
     $paths = @($box.P | Where-Object { $null -ne $_ })
-    $nodes = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($x in @($box.N)) { if ($null -ne $x) { $nodes[[string](Get-RAGpsValue -Row $x -Name 'K')] = $x } }
     $enrich = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($x in @($box.E)) {
         if ($null -eq $x) { continue }
@@ -988,79 +1162,107 @@ function Get-RAGpsSliceData {
         if (-not $enrich.ContainsKey($k)) { $enrich[$k] = New-Object System.Collections.Generic.List[object] }
         $enrich[$k].Add($x)
     }
-    return @{ Paths = $paths; Nodes = $nodes; Enrich = $enrich }
+    return @{ Grain = $Grain; Paths = $paths; Enrich = $enrich }
+}
+
+function ConvertFrom-RAGpsSetText {
+    <# PURE. One set as the slice statement sends it ("<UTF-16 length>:<text>" after one another) -> its values once each
+       (ordinal), in ordinal order: KQL make_set as Get-RAGpsSortedSet keeps it. -Take n keeps the first n (make_set(x, n)
+       after the sort, as before). A text that is not that form throws (never a set read short). #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [int]$Take = 0)
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    if ($null -ne $Text) {
+        $t = [string]$Text; $p = 0; $len = $t.Length
+        while ($p -lt $len) {
+            $c = $t.IndexOf([char]':', $p)
+            if ($c -le $p) { throw 'the attack-path slice: a set came back in a form it was not sent in' }
+            $n = [int]::Parse($t.Substring($p, $c - $p), [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture)
+            if ($c + 1 + $n -gt $len) { throw 'the attack-path slice: a set came back shorter than it was sent' }
+            [void]$set.Add($t.Substring($c + 1, $n))
+            $p = $c + 1 + $n
+        }
+    }
+    $arr = New-Object 'string[]' $set.Count
+    $set.CopyTo($arr)
+    [System.Array]::Sort($arr, [System.StringComparer]::Ordinal)
+    if ($Take -gt 0) {
+        # the credential list as before: an object[] (@(... | Where-Object)), cut after the sort
+        $n = [Math]::Min($Take, $arr.Length)
+        $o = New-Object 'object[]' $n
+        for ($i = 0; $i -lt $n; $i++) { $o[$i] = $arr[$i] }
+        return , $o
+    }
+    return , ([object[]]$arr)   # a string[] seen as object[], as Get-RAGpsSortedSet gives it
 }
 
 function ConvertTo-RAGpsPathRows {
     <#
-        PURE. The query's _Paths rows of one slice from its SQL rows. Detailed: one row per device and target (the query's
-        summarize: the entry vectors, device edges, credentials (at most 10, as make_set(..., 10)), first-hop labels,
-        reached identities, a role scope, the device's CVSS). Summary: one row per device, target, first-hop label and
-        device edge (the query keeps every match row; its summarize reads only sets / max / min / dcount, so the distinct
-        rows give the same result). Each row carries _K (the device key) for the device-row join. Also returns OtherPart:
-        the Detailed rows whose principal is a vulnerable device outside this slice (-Count / -Index).
+        PURE. The query's _Paths rows of one slice from its SQL rows, which carry them finished (Get-RAGpsSliceSql Paths /
+        PathsSummary): Detailed one row per device and target (the entry vectors, device edges, credentials (at most 10, as
+        make_set(..., 10)), first-hop labels, reached identities, a role scope, the device's CVSS); Summary one row per
+        device, target, first-hop label and device edge (the query keeps every match row; its summarize reads only sets /
+        max / min / dcount, so the distinct rows give the same result). Here only each set's ordinal order is made and the
+        columns named. Each row carries _K (the device key) for the device-row join. Also returns OtherPart: the Detailed
+        rows whose principal is a vulnerable device outside this slice (counted in SQL).
     #>
     param([Parameter(Mandatory)][hashtable]$Data, [Parameter(Mandatory)][ValidateSet('Detailed', 'Summary')][string]$Grain, [long]$Count = 1, [long]$Index = 0)
-    $nodes = $Data.Nodes
-    $nd = { param($k) $o = $null; if ($k -and $nodes.TryGetValue([string]$k, [ref]$o)) { $o } else { $null } }
-    $str = { param($row, $col) $v = Get-RAGpsValue -Row $row -Name $col; if ($null -eq $v) { '' } else { [string]$v } }
+    if ($Data.ContainsKey('Grain') -and [string]$Data.Grain -ne $Grain) { throw ('the attack-path slice was read for the {0} report, not for {1}' -f $Data.Grain, $Grain) }
     $out = New-Object System.Collections.Generic.List[object]
     $other = 0L
+    $types = @{}
+    # #1275 (rest): the compiled helper makes the Detailed rows when it is there (the same rows; $null = it could not)
+    if ($Grain -eq 'Detailed') {
+        $fx = Get-RAGpsFastType
+        if ($null -ne $fx) {
+            $cmp = $fx::ComparerOf(([ordered]@{}))
+            $st = Get-RAGpsTargetType -TargetLabel 'microsoft.storage/storageaccounts'; $az = Get-RAGpsTargetType -TargetLabel ''
+            $oth = [long[]]::new(1)
+            $fr = $null
+            try { $fr = $fx::DetailedPathRows([object[]]@($Data.Paths), $cmp, [string]$st.Type, [string]$st.Name, [string]$az.Type, [string]$az.Name, $oth) }
+            catch { $fr = $null; Write-RAGpsFastThrow -What 'the path rows' -Err $_ }
+            if ($null -ne $fr) { $script:RAGpsFastUsed['PathRows']++; return @{ Rows = $fr; OtherPart = [long]$oth[0] } }
+            Add-RAGpsFastFallback -Part 'PathRowsPs' -Why ([string]$fx::Why)
+        } else { Add-RAGpsFastFallback -Part 'PathRowsPs' -Why (Get-RAGpsFastNotThere) }
+    }
+    $cols = @('R', 'D', 'DId', 'DName', 'Cvss', 'TId', 'TName', 'TLabel', 'Ts', 'Ev', 'De', 'Cr', 'Fh', 'Ri', 'SName', 'SLabel', 'Other')
     foreach ($row in @($Data.Paths)) {
-        $dk = [string](Get-RAGpsValue -Row $row -Name 'D'); $tk = [string](Get-RAGpsValue -Row $row -Name 'T')
-        $d = & $nd $dk; $t = & $nd $tk
-        $tLabel = & $str $t 'NodeLabel'
-        $tt = Get-RAGpsTargetType -TargetLabel $tLabel
-        $cvss = ConvertTo-RAGpsDouble (Get-RAGpsValue -Row $d -Name 'Cvss')
-        $pairs = New-Object System.Collections.Generic.List[object]
-        foreach ($pr in ([string](Get-RAGpsValue -Row $row -Name 'Pairs')).Split([char]31)) {
-            if ($pr -eq '') { continue }
-            $bar = $pr.IndexOf('|')
-            $c = & $nd $pr.Substring(0, $bar)
-            $pairs.Add(@{ Lt = $pr.Substring($bar + 1); Label = (& $str $c 'NodeLabel'); Name = (& $str $c 'NodeName'); Secret = ((([int](Get-RAGpsValue -Row $c -Name 'Fl')) -band 1) -eq 1) })
+        # the row's values as Get-RAGpsValue reads them (a SQL row is a dictionary of plain values: read straight)
+        $h = $row
+        $plain = $row -is [hashtable]
+        if ($plain) { foreach ($v in $row.Values) { if ($v -is [System.DBNull] -or $v -is [System.Collections.IDictionary] -or $v -is [System.Management.Automation.PSCustomObject]) { $plain = $false; break } } }
+        if (-not $plain) { $h = @{}; foreach ($c in $cols) { $h[$c] = Get-RAGpsValue -Row $row -Name $c } }
+        if ($Grain -eq 'Detailed') {
+            # the finished row as ONE packed text (Get-RAGpsSliceSql Paths)
+            $f = ConvertFrom-RAGpsPackedRow -Text ([string]$h['R']) -Fields 15
+            $h = @{ D = $f[0]; DId = $f[1]; DName = $f[2]; TId = $f[3]; TName = $f[4]; TLabel = $f[5]; Ts = $f[6]; Ev = $f[7]; De = $f[8]; Cr = $f[9]; Fh = $f[10]; Ri = $f[11]
+                     SName = $f[12]; SLabel = $f[13]; Other = $f[14]; Cvss = $h['Cvss'] }
         }
+        $tLabel = [string]$h['TLabel']
+        $ts = [int]$h['Ts']
+        if (-not $types.ContainsKey($ts)) { $types[$ts] = $(if ($ts -eq 1) { Get-RAGpsTargetType -TargetLabel 'microsoft.storage/storageaccounts' } else { Get-RAGpsTargetType -TargetLabel '' }) }
+        $tt = $types[$ts]
+        $cv = $h['Cvss']; if ($null -ne $cv -and -not ($cv -is [double])) { $cv = ConvertTo-RAGpsDouble $cv }
+        $dk = [string]$h['D']
         if ($Grain -eq 'Summary') {
-            $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-            foreach ($p in $pairs) {
-                if (-not $seen.Add(([string]$p.Label + [char]31 + [string]$p.Lt))) { continue }
-                $out.Add([ordered]@{ _K = $dk; EntryPointDeviceId = (& $str $d 'NodeId'); EntryPointDevice = (& $str $d 'NodeName'); MaxCvssScore = $cvss
-                                     FirstHopLabel = [string]$p.Label; DeviceEdge = [string]$p.Lt
-                                     TargetAzureAssetId = (& $str $t 'NodeId'); TargetAzureAsset = (& $str $t 'NodeName'); TargetLabel = $tLabel
-                                     TargetType = $tt.Type; AttackPathName = $tt.Name })
-            }
+            $out.Add([ordered]@{ _K = $dk; EntryPointDeviceId = [string]$h['DId']; EntryPointDevice = [string]$h['DName']; MaxCvssScore = $cv
+                                 FirstHopLabel = [string]$h['Fh']; DeviceEdge = [string]$h['De']
+                                 TargetAzureAssetId = [string]$h['TId']; TargetAzureAsset = [string]$h['TName']; TargetLabel = $tLabel
+                                 TargetType = $tt.Type; AttackPathName = $tt.Name })
             continue
         }
-        $prins = New-Object System.Collections.Generic.List[object]
-        $isOther = $false
-        foreach ($pk in ([string](Get-RAGpsValue -Row $row -Name 'Prins')).Split(',')) {
-            if ($pk -eq '') { continue }
-            $p = & $nd $pk
-            $prins.Add((& $str $p 'NodeName'))
-            if ($null -ne $p -and $Count -gt 1) {
-                $fl = [int](Get-RAGpsValue -Row $p -Name 'Fl')
-                if ((($fl -band 16) -eq 16) -and (($fl -band 7) -eq 0)) {
-                    $bh = Get-RAGpsValue -Row $p -Name 'Bh'
-                    if ($null -eq $bh -or ([long]$bh % $Count) -ne $Index) { $isOther = $true }
-                }
-            }
-        }
-        if ($isOther) { $other++ }
-        $s = & $nd ([string](Get-RAGpsValue -Row $row -Name 'S'))
-        $credSet = Get-RAGpsSortedSet -Values @($pairs | ForEach-Object { if ($_.Secret) { [string]$_.Name } else { '' } })
-        $creds = @($credSet | Where-Object { $_ -ne '' })
-        if ($creds.Count -gt 10) { $creds = @($creds[0..9]) }
+        if ([int]$h['Other'] -eq 1) { $other++ }
         $out.Add([ordered]@{
             _K = $dk
-            EntryPointDeviceId = (& $str $d 'NodeId'); EntryPointDevice = (& $str $d 'NodeName')
-            TargetAzureAssetId = (& $str $t 'NodeId'); TargetAzureAsset = (& $str $t 'NodeName'); TargetLabel = $tLabel
-            EntryVectors      = (Get-RAGpsSortedSet -Values @($pairs | ForEach-Object { Get-RAGpsEntryVector -DeviceEdge $_.Lt -FirstHopLabel $_.Label }))
-            DeviceEdges       = (Get-RAGpsSortedSet -Values @($pairs | ForEach-Object { [string]$_.Lt }))
-            CredentialNodes   = ([object[]]$creds)
-            FirstHopLabels    = (Get-RAGpsSortedSet -Values @($pairs | ForEach-Object { [string]$_.Label }))
-            ReachedIdentities = (Get-RAGpsSortedSet -Values $prins.ToArray())
-            ViaRoleScope      = (& $str $s 'NodeName')
-            ViaRoleScopeType  = (& $str $s 'NodeLabel')
-            MaxCvssScore      = $cvss
+            EntryPointDeviceId = [string]$h['DId']; EntryPointDevice = [string]$h['DName']
+            TargetAzureAssetId = [string]$h['TId']; TargetAzureAsset = [string]$h['TName']; TargetLabel = $tLabel
+            EntryVectors      = (ConvertFrom-RAGpsSetText -Text $h['Ev'])
+            DeviceEdges       = (ConvertFrom-RAGpsSetText -Text $h['De'])
+            CredentialNodes   = (ConvertFrom-RAGpsSetText -Text $h['Cr'] -Take 10)
+            FirstHopLabels    = (ConvertFrom-RAGpsSetText -Text $h['Fh'])
+            ReachedIdentities = (ConvertFrom-RAGpsSetText -Text $h['Ri'])
+            ViaRoleScope      = [string]$h['SName']
+            ViaRoleScopeType  = [string]$h['SLabel']
+            MaxCvssScore      = $cv
             TargetType        = $tt.Type
             AttackPathName    = $tt.Name
         })
@@ -1084,19 +1286,241 @@ function New-RAGpsCiIndex {
     return @{ Index = $ix; Columns = $cols }
 }
 
+function Get-RAGpsCiIndexOnce {
+    <# #1275 (rest): the query's lookup -Name indexed by -Key ONCE per process, not again in every slice: read through the
+       engine's lookup cache as each slice reads it (Get-RAGpsLetRows), and the index made before is used only while that
+       cache hands back the very same rows (the same object, the same columns) -- any other answer is indexed again. #>
+    param([Parameter(Mandatory)][string]$Query, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Key)
+    $lr = Get-RAGpsLetRows -Query $Query -Name $Name
+    if ($null -eq $script:RAGpsCiCache) { $script:RAGpsCiCache = @{} }
+    $ck = $Name + '|' + $Key
+    $cols = (@($lr.Columns) -join [char]31)
+    $hit = $script:RAGpsCiCache[$ck]
+    if ($null -ne $hit -and $null -ne $lr.Source -and [object]::ReferenceEquals($hit.Source, $lr.Source) -and [string]::Equals($hit.Cols, $cols, [System.StringComparison]::Ordinal)) { return $hit.Index }
+    $ix = New-RAGpsCiIndex -Rows $lr.Rows -Key $Key -Columns $lr.Columns
+    if ($null -ne $lr.Source) { $script:RAGpsCiCache[$ck] = @{ Source = $lr.Source; Cols = $cols; Index = $ix } }
+    return $ix
+}
+
 function ConvertTo-RAGpsDetailedRows {
     <#
         PURE. The Detailed query after its _Paths, row for row: the device row (_DeviceEnrichment), the device's CI
         (_ciLink, kept when coalesce(si_in_scope_, true)), the target's CI (_ciPeer), the columns, the weights, the excluded
         configuration ids, the project and the sort. -Enrich: device key -> its slice rows (DeviceKey, RiskFactorSet).
+        #1275 (rest): ONE pass -- each (path, device row, CI) row is built once and the columns that do not depend on the
+        target's CI are worked out once for it; a target CI row adds only its own columns. The weights read the row's
+        columns exactly as before (Get-RAGpsWeight -Over: the columns this row sets, over the path's and the CI's), through a
+        plan made once (Get-RAGpsWeightPlan).
     #>
     param([AllowEmptyCollection()][object[]]$Paths = @(), $Enrich, [Parameter(Mandatory)][hashtable]$Link, [Parameter(Mandatory)][hashtable]$Peer, $Weights, [string[]]$FinalIds = @())
     $out = New-Object System.Collections.Generic.List[object]
     $excluded = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($x in @($FinalIds)) { [void]$excluded.Add([string]$x) }
-    foreach ($p in @($Paths)) {
+    $plan = Get-RAGpsWeightPlan -Config $Weights
+    $weighted = -not ($null -eq $Weights -or @($Weights.Fields).Count -eq 0)
+    $noWeight = @{ Factor = [long]100; Detailed = '' }
+    $linkCols = @($Link.Columns)
+    # ---- the fast way (#1275 rest): what depends only on a device row, a CI row or a target CI row is worked out ONCE for
+    # it (a device has many paths) -- exactly the values the row-by-row way below gives, so it is taken only when every
+    # column of a row can be read from where it comes from: no CI column has a name the path row, the device row's
+    # columns (NodeId, DeviceKey, RiskFactorSet) or TargetKey also have (the names compared as the row's own dictionary
+    # compares them), and no two CI columns differ only by case. A path that does not meet it goes the row-by-row way.
+    $linkDict = [ordered]@{}; $fastAll = $true
+    foreach ($c in $linkCols) { if ($linkDict.Contains([string]$c)) { $fastAll = $false }; $linkDict[[string]$c] = $true }
+    foreach ($n in 'NodeId', 'DeviceKey', 'RiskFactorSet', 'TargetKey', 'TargetType', 'AttackPathName', 'TargetAzureAssetId', 'TargetAzureAsset', 'EntryPointDevice', 'EntryPointDeviceId', 'MaxCvssScore') { if ($linkDict.Contains($n)) { $fastAll = $false } }
+    $colOf = @{}   # a column the query reads from the CI -> the CI column that holds it ($null = the row has no such column)
+    foreach ($n in 'si_asset_name', 'si_ci_id', 'si_class', 'si_rf_p', 'si_rf_names_') {
+        $colOf[$n] = $null
+        foreach ($c in $linkCols) { $one = [ordered]@{}; $one[[string]$c] = $true; if ($one.Contains($n)) { $colOf[$n] = [string]$c } }
+    }
+    # the columns the row has set when the query computes its weights (in the order it sets them); a weight field is read
+    # there first, then from the CI, the device row, the path row
+    $overNames = @('Target_Tier', 'Target_cmdbId', 'Target_cmdbName', 'Target_cmdbCriticality', 'Target_cmdbDataSensitivity', 'cmdbId', 'cmdbName', 'cmdbCriticality', 'cmdbDataSensitivity',
+                   'CriticalityTier', 'CriticalityTierLevel', 'SecurityDomain', 'Category', 'Subcategory', 'ConfigurationName', 'ConfigurationId', 'AssetName', 'AssetId', 'AssetType', 'Impact',
+                   'SecuritySeverity', 'RiskFactor_Consequence', 'RF_P_RiskFactorsCount', 'RF_P_CiFactors', 'RF_P_CiFactorNames', 'RiskFactorIds', 'RiskFactor_Probability', 'RiskFactor_Probability_Detailed')
+    $wFields = New-Object System.Collections.Generic.List[object]
+    if ($weighted) {
+        foreach ($f in $plan.Fields) {
+            $fn = [string]$f.Field; $kind = 'none'; $canon = $null
+            foreach ($o in $overNames) { $one = [ordered]@{}; $one[$o] = $true; if ($one.Contains($fn)) { $kind = 'over'; $canon = $o } }
+            if ($kind -eq 'none') {
+                $lc = $null; foreach ($c in $linkCols) { $one = [ordered]@{}; $one[[string]$c] = $true; if ($one.Contains($fn)) { $lc = [string]$c } }
+                if ($null -ne $lc) { $kind = 'link'; $canon = $lc }
+                else { foreach ($o in 'NodeId', 'DeviceKey', 'RiskFactorSet', 'TargetKey') { $one = [ordered]@{}; $one[$o] = $true; if ($one.Contains($fn)) { $kind = 'base'; $canon = $o } } }
+                if ($kind -eq 'none' -and $fn -ne '') { $kind = 'path' }
+            }
+            $wFields.Add(@{ Field = $fn; Kind = $kind; Canon = $canon })
+        }
+    }
+    $refCmp = [System.Collections.Generic.ReferenceEqualityComparer]::Instance
+    $eMemo = New-Object 'System.Collections.Generic.Dictionary[object,object]' ($refCmp)
+    $lMemo = New-Object 'System.Collections.Generic.Dictionary[object,object]' ($refCmp)
+    $peMemo = New-Object 'System.Collections.Generic.Dictionary[object,object]' ($refCmp)
+    $pdMemo = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
+    $nullE = New-Object object; $nullL = New-Object object; $nullPe = New-Object object
+    $memoNo = 0
+    $loopPaths = @($Paths)
+    # ---- the compiled way (#1275 rest): the same loop in .NET over the same worked-out device / CI / target CI values;
+    # $null from it = a value it does not answer exactly -> the PowerShell loop below makes every row
+    $fx = $null
+    if ($fastAll -and $loopPaths.Count -gt 0 -and -not ($weighted -and (Test-RAGpsAnyKindNone -Fields $wFields))) {
+        $fx = Get-RAGpsFastType
+        if ($null -eq $fx) { Add-RAGpsFastFallback -Part 'DetailedPs' -Why (Get-RAGpsFastNotThere) }
+    }
+    elseif ($fastAll -and $loopPaths.Count -gt 0) { Add-RAGpsFastFallback -Part 'DetailedPs' -Why 'a weight field names no column' }
+    if ($null -ne $fx) {
+        $fr = $null
+        try { $fr = Invoke-RAGpsFastDetailed -Fx $fx -Paths $loopPaths -Enrich $Enrich -Link $Link -Peer $Peer -LinkCols $linkCols -ColOf $colOf -Excluded $excluded -Weighted $weighted -Plan $plan -WFields $wFields }
+        catch { $fr = $null; Write-RAGpsFastThrow -What 'the report rows' -Err $_ }
+        if ($null -ne $fr) { $out.AddRange([object[]]$fr); $loopPaths = @(); $script:RAGpsFastUsed['Detailed']++ }
+        else { Add-RAGpsFastFallback -Part 'DetailedPs' -Why ([string]$fx::Why) }
+    }
+    foreach ($p in $loopPaths) {
         $enr = @($null); $l0 = $null
         if ($null -ne $Enrich -and $Enrich.TryGetValue([string]$p._K, [ref]$l0) -and $l0.Count -gt 0) { $enr = @($l0.ToArray()) }
+        $fastP = $fastAll
+        if ($fastP) {
+            foreach ($c in $linkCols) { if ($p.Contains([string]$c)) { $fastP = $false; break } }
+            if ($fastP) { foreach ($n in 'si_asset_name', 'si_ci_id', 'si_class', 'si_rf_p', 'si_rf_names_', 'NodeId', 'DeviceKey', 'RiskFactorSet', 'TargetKey') { if ($p.Contains($n)) { $fastP = $false; break } } }
+        }
+        if ($fastP) {
+            $sub = $p.TargetType; $cfgName = $p.AttackPathName
+            $tgt = [string]$p.TargetAzureAssetId; if ($p.TargetType -eq 'Storage account') { $tgt = [string]$p.TargetAzureAsset }
+            $cfgId = [string]$p.EntryPointDevice + '->' + $tgt
+            $impact = $p.MaxCvssScore; $severity = Get-RAGpsSeverity $p.MaxCvssScore
+            $targetKey = ([string]$p.TargetAzureAssetId).ToLowerInvariant()
+            $peers = @($null); $l2 = $null
+            if ($targetKey -ne '' -and $Peer.Index.TryGetValue($targetKey, [ref]$l2)) { $peers = @($l2.ToArray()) }
+            $excludedP = $excluded.Contains([string]$cfgId)
+            foreach ($e in $enr) {
+                $ek = $(if ($null -eq $e) { $nullE } else { $e })
+                $em = $null
+                if (-not $eMemo.TryGetValue($ek, [ref]$em)) {
+                    $memoNo++
+                    if ($null -ne $e) { $dk = [string](Get-RAGpsValue -Row $e -Name 'DeviceKey'); $rfs = ConvertTo-RAGpsArray (Get-RAGpsValue -Row $e -Name 'RiskFactorSet') } else { $dk = $null; $rfs = $null }
+                    $lk = @($null); $l1 = $null
+                    if (-not (Test-RAGpsEmpty $dk) -and $Link.Index.TryGetValue([string]$dk, [ref]$l1)) { $lk = @($l1.ToArray()) }
+                    $rfStr = New-Object System.Collections.Generic.List[string]
+                    foreach ($v in @($rfs)) { if ($null -ne $v) { $rfStr.Add((ConvertTo-RAGpsKqlString $v)) } }
+                    $em = @{ No = $memoNo; Dk = $dk; DkEmpty = (Test-RAGpsEmpty $dk); Rfs = $rfs; RfCount = $(if ($null -ne $rfs) { [long]@($rfs).Count } else { $null }); Links = $lk; RfStr = $rfStr.ToArray() }
+                    $eMemo[$ek] = $em
+                }
+                $nodeId = $(if ($null -ne $e) { $p.EntryPointDeviceId } else { $null })
+                foreach ($l in $em.Links) {
+                    $lkk = $(if ($null -eq $l) { $nullL } else { $l })
+                    $lm = $null
+                    if (-not $lMemo.TryGetValue($lkk, [ref]$lm)) {
+                        $memoNo++
+                        $vals = @{}; foreach ($c in $linkCols) { $vals[[string]$c] = Get-RAGpsValue -Row $l -Name ([string]$c) }
+                        $get = { param($n) if ($null -eq $colOf[$n]) { $null } else { $vals[$colOf[$n]] } }
+                        $inScope = ConvertTo-RAGpsBool (Get-RAGpsValue -Row $l -Name 'si_in_scope_')
+                        $ci = & $get 'si_ci_id'
+                        $cf = ConvertTo-RAGpsArray (& $get 'si_rf_p'); if ($null -eq $cf) { $cf = @() }
+                        $cn = ConvertTo-RAGpsArray (& $get 'si_rf_names_'); if ($null -eq $cn) { $cn = @() }
+                        $ids = New-Object System.Collections.Generic.List[string]
+                        foreach ($v in @($cf)) { $ids.Add((ConvertTo-RAGpsKqlString $v)) }
+                        $cnStr = New-Object System.Collections.Generic.List[string]
+                        foreach ($v in @($cn)) { if ($null -ne $v) { $cnStr.Add((ConvertTo-RAGpsKqlString $v)) } }
+                        $lm = @{ No = $memoNo; Out = ($null -ne $inScope -and -not $inScope); An = (ConvertTo-RAGpsKqlString (& $get 'si_asset_name')); Ci = $ci; CiEmpty = (Test-RAGpsEmpty $ci)
+                                 AssetType = $(if ((ConvertTo-RAGpsKqlString (& $get 'si_class')) -ne '') { 'Endpoint' } else { 'Device' }); Cf = $cf; Cn = $cn; CfCount = @($cf).Count
+                                 RfIds = ($ids -join ';'); CnStr = $cnStr.ToArray(); Vals = $vals }
+                        $lMemo[$lkk] = $lm
+                    }
+                    if ($lm.Out) { continue }
+                    $assetName = $(if ($lm.An -ne '') { $lm.An } else { [string]$p.EntryPointDevice })
+                    if (-not $lm.CiEmpty) { $assetId = [string]$lm.Ci }
+                    elseif (-not $em.DkEmpty) { $assetId = [string]$em.Dk }
+                    else { $assetId = ([string]$p.EntryPointDeviceId).ToLowerInvariant() }
+                    $cnt = 0L; if ($null -ne $em.RfCount) { $cnt = [long]$em.RfCount }
+                    $prob = [long]($cnt + $lm.CfCount)
+                    $pk = [string]$em.No + '|' + [string]$lm.No
+                    $probDet = $null
+                    if (-not $pdMemo.TryGetValue($pk, [ref]$probDet)) {
+                        $arr = New-Object 'string[]' ($em.RfStr.Length + $lm.CnStr.Length)
+                        [System.Array]::Copy($em.RfStr, 0, $arr, 0, $em.RfStr.Length); [System.Array]::Copy($lm.CnStr, 0, $arr, $em.RfStr.Length, $lm.CnStr.Length)
+                        [System.Array]::Sort($arr, [System.StringComparer]::Ordinal)
+                        $probDet = ($arr -join ';'); $pdMemo[$pk] = $probDet
+                    }
+                    foreach ($pe in $peers) {
+                        $pkk = $(if ($null -eq $pe) { $nullPe } else { $pe })
+                        $pm = $null
+                        if (-not $peMemo.TryGetValue($pkk, [ref]$pm)) {
+                            $tTier = Get-RAGpsValue -Row $pe -Name 'peer_tier'; $tId = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_id'; $tName = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_name'
+                            $tCrit = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_criticality'; $tSens = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_data_sensitivity'
+                            $tier = ConvertTo-RAGpsInt $tTier
+                            $pm = @{ TTier = $tTier; TId = $tId; TName = $tName; TCrit = $tCrit; TSens = $tSens; CmdbId = (ConvertTo-RAGpsKqlString $tId); CmdbName = (ConvertTo-RAGpsKqlString $tName)
+                                     CmdbCrit = (ConvertTo-RAGpsKqlString $tCrit); CmdbSens = (ConvertTo-RAGpsKqlString $tSens); Tier = $tier; Level = (Get-RAGpsTierLevel $tier) }
+                            $peMemo[$pkk] = $pm
+                        }
+                        $wt = $noWeight
+                        if ($weighted) {
+                            $wr = [ordered]@{}
+                            foreach ($wf in $wFields) {
+                                switch ($wf.Kind) {
+                                    'over' {
+                                        # (the two lists are set as they are: a switch would hand an array on element by element)
+                                        if ($wf.Canon -eq 'RF_P_CiFactors') { $wr[$wf.Field] = [object[]]@($lm.Cf); break }
+                                        if ($wf.Canon -eq 'RF_P_CiFactorNames') { $wr[$wf.Field] = [object[]]@($lm.Cn); break }
+                                        # each value set as it is (an arm's output would hand an array on element by element: [] would read as '', ["x"] as 'x')
+                                        switch ($wf.Canon) {
+                                            'Target_Tier' { $wr[$wf.Field] = $pm.TTier }
+                                            'Target_cmdbId' { $wr[$wf.Field] = $pm.TId }
+                                            'Target_cmdbName' { $wr[$wf.Field] = $pm.TName }
+                                            'Target_cmdbCriticality' { $wr[$wf.Field] = $pm.TCrit }
+                                            'Target_cmdbDataSensitivity' { $wr[$wf.Field] = $pm.TSens }
+                                            'cmdbId' { $wr[$wf.Field] = $pm.CmdbId }
+                                            'cmdbName' { $wr[$wf.Field] = $pm.CmdbName }
+                                            'cmdbCriticality' { $wr[$wf.Field] = $pm.CmdbCrit }
+                                            'cmdbDataSensitivity' { $wr[$wf.Field] = $pm.CmdbSens }
+                                            'CriticalityTier' { $wr[$wf.Field] = $pm.Tier }
+                                            'CriticalityTierLevel' { $wr[$wf.Field] = $pm.Level }
+                                            'SecurityDomain' { $wr[$wf.Field] = 'Endpoint' }
+                                            'Category' { $wr[$wf.Field] = 'AttackPath_VulnerableDeviceToAzure' }
+                                            'Subcategory' { $wr[$wf.Field] = $sub }
+                                            'ConfigurationName' { $wr[$wf.Field] = $cfgName }
+                                            'ConfigurationId' { $wr[$wf.Field] = $cfgId }
+                                            'AssetName' { $wr[$wf.Field] = $assetName }
+                                            'AssetId' { $wr[$wf.Field] = $assetId }
+                                            'AssetType' { $wr[$wf.Field] = $lm.AssetType }
+                                            'Impact' { $wr[$wf.Field] = $impact }
+                                            'SecuritySeverity' { $wr[$wf.Field] = $severity }
+                                            'RiskFactor_Consequence' { $wr[$wf.Field] = [long]0 }
+                                            'RF_P_RiskFactorsCount' { $wr[$wf.Field] = $em.RfCount }
+                                            'RiskFactorIds' { $wr[$wf.Field] = $lm.RfIds }
+                                            'RiskFactor_Probability' { $wr[$wf.Field] = $prob }
+                                            'RiskFactor_Probability_Detailed' { $wr[$wf.Field] = $probDet }
+                                        }
+                                    }
+                                    'link' { $wr[$wf.Field] = $lm.Vals[$wf.Canon] }
+                                    'base' {
+                                        if ($wf.Canon -eq 'NodeId') { $wr[$wf.Field] = $nodeId }
+                                        elseif ($wf.Canon -eq 'DeviceKey') { $wr[$wf.Field] = $em.Dk }
+                                        elseif ($wf.Canon -eq 'RiskFactorSet') { $wr[$wf.Field] = $em.Rfs }
+                                        else { $wr[$wf.Field] = $targetKey }
+                                    }
+                                    'path' { if ($wf.Field -ne '_K' -and $p.Contains($wf.Field)) { $wr[$wf.Field] = $p[$wf.Field] } }
+                                }
+                            }
+                            $wt = Get-RAGpsWeight -Row $wr -Plan $plan
+                        }
+                        if ($excludedP) { continue }
+                        $o = [ordered]@{
+                            SecurityDomain = 'Endpoint'; Category = 'AttackPath_VulnerableDeviceToAzure'; Subcategory = $sub; ConfigurationName = $cfgName; ConfigurationId = $cfgId
+                            AssetName = $assetName; AssetId = $assetId; AssetType = $lm.AssetType; Impact = $impact; SecuritySeverity = $severity
+                            CriticalityTier = $pm.Tier; CriticalityTierLevel = $pm.Level; RiskFactor_Consequence = [long]0; RiskFactor_Probability = $prob
+                            RiskFactor_Probability_Detailed = $probDet; RiskFactorIds = $lm.RfIds
+                            RiskScore_Weight_Detailed = [string]$wt.Detailed; RiskScore_Weight_Factor = [long]$wt.Factor; RiskFactor_Weight = [long]$wt.Factor
+                            cmdbId = $pm.CmdbId; cmdbName = $pm.CmdbName; cmdbCriticality = $pm.CmdbCrit; cmdbDataSensitivity = $pm.CmdbSens
+                            EntryPointDevice = $p['EntryPointDevice']; EntryVectors = $p['EntryVectors']; ReachedIdentities = $p['ReachedIdentities']; TargetAzureAsset = $p['TargetAzureAsset']
+                            ViaRoleScope = $p['ViaRoleScope']; ViaRoleScopeType = $p['ViaRoleScopeType']; MaxCvssScore = $p['MaxCvssScore']; CredentialNodes = $p['CredentialNodes']
+                        }
+                        $out.Add([pscustomobject]$o)
+                    }
+                }
+            }
+            continue
+        }
+        # ---- row by row (a path whose columns a CI column would overwrite)
         foreach ($e in $enr) {
             $base = [ordered]@{}
             foreach ($k in $p.Keys) { if ($k -ne '_K') { $base[$k] = $p[$k] } }
@@ -1105,66 +1529,79 @@ function ConvertTo-RAGpsDetailedRows {
             $links = @($null); $l1 = $null
             if (-not (Test-RAGpsEmpty $base.DeviceKey) -and $Link.Index.TryGetValue([string]$base.DeviceKey, [ref]$l1)) { $links = @($l1.ToArray()) }
             foreach ($l in $links) {
-                $r = [ordered]@{}; foreach ($k in $base.Keys) { $r[$k] = $base[$k] }
-                foreach ($c in @($Link.Columns)) { $r[$c] = Get-RAGpsValue -Row $l -Name $c }
+                # the (path, device row, CI) row: its own copy only when the device has more than one CI row
+                $r = $base
+                if ($links.Count -gt 1) { $r = [ordered]@{}; foreach ($k in $base.Keys) { $r[$k] = $base[$k] } }
+                foreach ($c in $linkCols) { $r[$c] = Get-RAGpsValue -Row $l -Name $c }
                 $inScope = ConvertTo-RAGpsBool (Get-RAGpsValue -Row $l -Name 'si_in_scope_')
                 if ($null -ne $inScope -and -not $inScope) { continue }
                 $r.TargetKey = ([string]$r.TargetAzureAssetId).ToLowerInvariant()
+                # what does not depend on the target's CI (read from this row, as the query reads it)
+                $sub = $r.TargetType
+                $cfgName = $r.AttackPathName
+                $tgt = [string]$r.TargetAzureAssetId; if ($r.TargetType -eq 'Storage account') { $tgt = [string]$r.TargetAzureAsset }
+                $cfgId = [string]$r.EntryPointDevice + '->' + $tgt
+                $an = ConvertTo-RAGpsKqlString $r.si_asset_name
+                $assetName = $(if ($an -ne '') { $an } else { [string]$r.EntryPointDevice })
+                $ci = Get-RAGpsValue -Row $r -Name 'si_ci_id'
+                if (-not (Test-RAGpsEmpty $ci)) { $assetId = [string]$ci }
+                elseif (-not (Test-RAGpsEmpty $r.DeviceKey)) { $assetId = [string]$r.DeviceKey }
+                else { $assetId = ([string]$r.EntryPointDeviceId).ToLowerInvariant() }
+                $assetType = $(if ((ConvertTo-RAGpsKqlString $r.si_class) -ne '') { 'Endpoint' } else { 'Device' })
+                $impact = $r.MaxCvssScore
+                $severity = Get-RAGpsSeverity $r.MaxCvssScore
+                $rfs = $r.RiskFactorSet
+                $rfCount = $(if ($null -ne $rfs) { [long]@($rfs).Count } else { $null })
+                $cf = ConvertTo-RAGpsArray $r.si_rf_p; if ($null -eq $cf) { $cf = @() }
+                $cn = ConvertTo-RAGpsArray $r.si_rf_names_; if ($null -eq $cn) { $cn = @() }
+                $ids = New-Object System.Collections.Generic.List[string]
+                foreach ($v in @($cf)) { $ids.Add((ConvertTo-RAGpsKqlString $v)) }
+                $rfIds = ($ids -join ';')
+                $cnt = 0L; if ($null -ne $rfCount) { $cnt = [long]$rfCount }
+                $prob = [long]($cnt + @($cf).Count)
+                $all = New-Object System.Collections.Generic.List[string]
+                foreach ($v in @($rfs)) { if ($null -ne $v) { $all.Add((ConvertTo-RAGpsKqlString $v)) } }
+                foreach ($v in @($cn)) { if ($null -ne $v) { $all.Add((ConvertTo-RAGpsKqlString $v)) } }
+                $arr = $all.ToArray(); [System.Array]::Sort($arr, [System.StringComparer]::Ordinal)
+                $probDet = ($arr -join ';')
                 $peers = @($null); $l2 = $null
                 if ($r.TargetKey -ne '' -and $Peer.Index.TryGetValue([string]$r.TargetKey, [ref]$l2)) { $peers = @($l2.ToArray()) }
                 foreach ($pe in $peers) {
-                    $w = [ordered]@{}; foreach ($k in $r.Keys) { $w[$k] = $r[$k] }
-                    $w.Target_Tier = Get-RAGpsValue -Row $pe -Name 'peer_tier'
-                    $w.Target_cmdbId = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_id'
-                    $w.Target_cmdbName = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_name'
-                    $w.Target_cmdbCriticality = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_criticality'
-                    $w.Target_cmdbDataSensitivity = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_data_sensitivity'
-                    $w.cmdbId = ConvertTo-RAGpsKqlString $w.Target_cmdbId
-                    $w.cmdbName = ConvertTo-RAGpsKqlString $w.Target_cmdbName
-                    $w.cmdbCriticality = ConvertTo-RAGpsKqlString $w.Target_cmdbCriticality
-                    $w.cmdbDataSensitivity = ConvertTo-RAGpsKqlString $w.Target_cmdbDataSensitivity
-                    $w.CriticalityTier = ConvertTo-RAGpsInt $w.Target_Tier
-                    $w.CriticalityTierLevel = Get-RAGpsTierLevel $w.CriticalityTier
-                    $w.SecurityDomain = 'Endpoint'
-                    $w.Category = 'AttackPath_VulnerableDeviceToAzure'
-                    $w.Subcategory = $w.TargetType
-                    $w.ConfigurationName = $w.AttackPathName
-                    $tgt = [string]$w.TargetAzureAssetId; if ($w.TargetType -eq 'Storage account') { $tgt = [string]$w.TargetAzureAsset }
-                    $w.ConfigurationId = [string]$w.EntryPointDevice + '->' + $tgt
-                    $an = ConvertTo-RAGpsKqlString $w.si_asset_name
-                    $w.AssetName = $(if ($an -ne '') { $an } else { [string]$w.EntryPointDevice })
-                    $ci = Get-RAGpsValue -Row $w -Name 'si_ci_id'
-                    if (-not (Test-RAGpsEmpty $ci)) { $w.AssetId = [string]$ci }
-                    elseif (-not (Test-RAGpsEmpty $w.DeviceKey)) { $w.AssetId = [string]$w.DeviceKey }
-                    else { $w.AssetId = ([string]$w.EntryPointDeviceId).ToLowerInvariant() }
-                    $w.AssetType = $(if ((ConvertTo-RAGpsKqlString $w.si_class) -ne '') { 'Endpoint' } else { 'Device' })
-                    $w.Impact = $w.MaxCvssScore
-                    $w.SecuritySeverity = Get-RAGpsSeverity $w.MaxCvssScore
-                    $w.RiskFactor_Consequence = [long]0
-                    $rfs = $w.RiskFactorSet
-                    $w.RF_P_RiskFactorsCount = $(if ($null -ne $rfs) { [long]@($rfs).Count } else { $null })
-                    $cf = ConvertTo-RAGpsArray $w.si_rf_p; if ($null -eq $cf) { $cf = @() }
-                    $cn = ConvertTo-RAGpsArray $w.si_rf_names_; if ($null -eq $cn) { $cn = @() }
-                    $w.RF_P_CiFactors = [object[]]@($cf)
-                    $w.RF_P_CiFactorNames = [object[]]@($cn)
-                    $w.RiskFactorIds = (@($cf | ForEach-Object { ConvertTo-RAGpsKqlString $_ }) -join ';')
-                    $cnt = 0L; if ($null -ne $w.RF_P_RiskFactorsCount) { $cnt = [long]$w.RF_P_RiskFactorsCount }
-                    $w.RiskFactor_Probability = [long]($cnt + @($cf).Count)
-                    $all = New-Object System.Collections.Generic.List[string]
-                    foreach ($v in @($rfs)) { if ($null -ne $v) { $all.Add((ConvertTo-RAGpsKqlString $v)) } }
-                    foreach ($v in @($cn)) { if ($null -ne $v) { $all.Add((ConvertTo-RAGpsKqlString $v)) } }
-                    $arr = $all.ToArray(); [System.Array]::Sort($arr, [System.StringComparer]::Ordinal)
-                    $w.RiskFactor_Probability_Detailed = ($arr -join ';')
-                    $wt = Get-RAGpsWeight -Row $w -Config $Weights
-                    $w.RiskScore_Weight_Detailed = [string]$wt.Detailed
-                    $w.RiskScore_Weight_Factor = [long]$wt.Factor
-                    $w.RiskFactor_Weight = [long]$wt.Factor
-                    if ($excluded.Contains([string]$w.ConfigurationId)) { continue }
-                    $o = [ordered]@{}
-                    foreach ($c in 'SecurityDomain', 'Category', 'Subcategory', 'ConfigurationName', 'ConfigurationId', 'AssetName', 'AssetId', 'AssetType', 'Impact', 'SecuritySeverity',
-                                   'CriticalityTier', 'CriticalityTierLevel', 'RiskFactor_Consequence', 'RiskFactor_Probability', 'RiskFactor_Probability_Detailed', 'RiskFactorIds',
-                                   'RiskScore_Weight_Detailed', 'RiskScore_Weight_Factor', 'RiskFactor_Weight', 'cmdbId', 'cmdbName', 'cmdbCriticality', 'cmdbDataSensitivity',
-                                   'EntryPointDevice', 'EntryVectors', 'ReachedIdentities', 'TargetAzureAsset', 'ViaRoleScope', 'ViaRoleScopeType', 'MaxCvssScore', 'CredentialNodes') { $o[$c] = $w[$c] }
+                    $tTier = Get-RAGpsValue -Row $pe -Name 'peer_tier'
+                    $tId = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_id'
+                    $tName = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_name'
+                    $tCrit = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_criticality'
+                    $tSens = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_data_sensitivity'
+                    $cmdbId = ConvertTo-RAGpsKqlString $tId
+                    $cmdbName = ConvertTo-RAGpsKqlString $tName
+                    $cmdbCrit = ConvertTo-RAGpsKqlString $tCrit
+                    $cmdbSens = ConvertTo-RAGpsKqlString $tSens
+                    $tier = ConvertTo-RAGpsInt $tTier
+                    $tierLevel = Get-RAGpsTierLevel $tier
+                    $wt = $noWeight
+                    if ($weighted) {
+                        # the columns this row has set when the query computes its weights (over the path's and the CI's)
+                        $set = [ordered]@{
+                            Target_Tier = $tTier; Target_cmdbId = $tId; Target_cmdbName = $tName; Target_cmdbCriticality = $tCrit; Target_cmdbDataSensitivity = $tSens
+                            cmdbId = $cmdbId; cmdbName = $cmdbName; cmdbCriticality = $cmdbCrit; cmdbDataSensitivity = $cmdbSens; CriticalityTier = $tier; CriticalityTierLevel = $tierLevel
+                            SecurityDomain = 'Endpoint'; Category = 'AttackPath_VulnerableDeviceToAzure'; Subcategory = $sub; ConfigurationName = $cfgName; ConfigurationId = $cfgId
+                            AssetName = $assetName; AssetId = $assetId; AssetType = $assetType; Impact = $impact; SecuritySeverity = $severity; RiskFactor_Consequence = [long]0
+                            RF_P_RiskFactorsCount = $rfCount; RF_P_CiFactors = [object[]]@($cf); RF_P_CiFactorNames = [object[]]@($cn); RiskFactorIds = $rfIds
+                            RiskFactor_Probability = $prob; RiskFactor_Probability_Detailed = $probDet
+                        }
+                        $wt = Get-RAGpsWeight -Row $r -Plan $plan -Over $set
+                    }
+                    if ($excluded.Contains([string]$cfgId)) { continue }
+                    $o = [ordered]@{
+                        SecurityDomain = 'Endpoint'; Category = 'AttackPath_VulnerableDeviceToAzure'; Subcategory = $sub; ConfigurationName = $cfgName; ConfigurationId = $cfgId
+                        AssetName = $assetName; AssetId = $assetId; AssetType = $assetType; Impact = $impact; SecuritySeverity = $severity
+                        CriticalityTier = $tier; CriticalityTierLevel = $tierLevel; RiskFactor_Consequence = [long]0; RiskFactor_Probability = $prob
+                        RiskFactor_Probability_Detailed = $probDet; RiskFactorIds = $rfIds
+                        RiskScore_Weight_Detailed = [string]$wt.Detailed; RiskScore_Weight_Factor = [long]$wt.Factor; RiskFactor_Weight = [long]$wt.Factor
+                        cmdbId = $cmdbId; cmdbName = $cmdbName; cmdbCriticality = $cmdbCrit; cmdbDataSensitivity = $cmdbSens
+                        EntryPointDevice = $r['EntryPointDevice']; EntryVectors = $r['EntryVectors']; ReachedIdentities = $r['ReachedIdentities']; TargetAzureAsset = $r['TargetAzureAsset']
+                        ViaRoleScope = $r['ViaRoleScope']; ViaRoleScopeType = $r['ViaRoleScopeType']; MaxCvssScore = $r['MaxCvssScore']; CredentialNodes = $r['CredentialNodes']
+                    }
                     $out.Add([pscustomobject]$o)
                 }
             }
@@ -1290,6 +1727,666 @@ function ConvertTo-RAGpsSummaryRows {
 }
 
 # ------------------------------------------------------------------------------------------------------------------
+#  #1275 (rest) THE COMPILED HELPER -- the per-row work in .NET (pwsh 7: Add-Type in memory, the engine's pattern)
+# ------------------------------------------------------------------------------------------------------------------
+$script:RAGpsFastUsed = @{ PathRows = 0; PathRowsPs = 0; Detailed = 0; DetailedPs = 0; PeerPs = 0; Threw = 0 }; $script:RAGpsFastWhy = ''; $script:RAGpsFastSaid = $false; $script:RAGpsFastThrowSaid = $false   # how often each way ran (tests, the run note)
+
+function Get-RAGpsFastSource {
+    <# PURE. The C# of the helper (one namespace per source hash: a changed source is a new type). #>
+    @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.Globalization;
+using System.Management.Automation;
+using System.Numerics;
+using System.Reflection;
+using System.Text;
+
+namespace SecurityInsight.GraphPathFast.@@NS@@
+{
+    // #1275 (rest): the per-row work of the attack-path report, compiled. Every method answers exactly what its PowerShell
+    // line answers, or says it cannot (returns null / false) -- the caller then runs the PowerShell body for that call.
+    public static class Fast
+    {
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        // a value PowerShell kept in a hashtable may come wrapped: read the value itself
+        static object U(object v) { var p = v as PSObject; return p != null && !(p.BaseObject is PSCustomObject) ? p.BaseObject : v; }
+        static object H(Hashtable h, string k) { return U(h[k]); }
+
+        // ---------------------------------------------------------------- sets: ConvertFrom-RAGpsSetText
+        public static object[] DecodeSet(string text, int take)
+        {
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            if (text != null)
+            {
+                int p = 0, len = text.Length;
+                while (p < len)
+                {
+                    int c = text.IndexOf(':', p);
+                    if (c <= p) throw new InvalidOperationException("the attack-path slice: a set came back in a form it was not sent in");
+                    int n = int.Parse(text.Substring(p, c - p), NumberStyles.None, Inv);
+                    if (c + 1 + n > len) throw new InvalidOperationException("the attack-path slice: a set came back shorter than it was sent");
+                    set.Add(text.Substring(c + 1, n));
+                    p = c + 1 + n;
+                }
+            }
+            var arr = new string[set.Count];
+            set.CopyTo(arr);
+            Array.Sort(arr, StringComparer.Ordinal);
+            if (take > 0)
+            {
+                int m = Math.Min(take, arr.Length);
+                var o = new object[m];
+                for (int i = 0; i < m; i++) o[i] = arr[i];
+                return o;
+            }
+            return arr;   // a string[] seen as object[] (Get-RAGpsSortedSet)
+        }
+
+        // one packed path row: "<len>:<text>" fields after one another
+        public static string[] Unpack(string text, int fields)
+        {
+            var o = new string[fields];
+            int p = 0, len = text == null ? 0 : text.Length;
+            for (int f = 0; f < fields; f++)
+            {
+                int c = p < len ? text.IndexOf(':', p) : -1;
+                if (c <= p) throw new InvalidOperationException("the attack-path slice: a path row came back in a form it was not sent in");
+                int n = int.Parse(text.Substring(p, c - p), NumberStyles.None, Inv);
+                if (c + 1 + n > len) throw new InvalidOperationException("the attack-path slice: a path row came back shorter than it was sent");
+                o[f] = text.Substring(c + 1, n);
+                p = c + 1 + n;
+            }
+            if (p != len) throw new InvalidOperationException("the attack-path slice: a path row came back longer than it was sent");
+            return o;
+        }
+
+        // the comparer a PowerShell [ordered] dictionary was made with (the path rows are made with the same one)
+        // (the field that holds it, found once; a template whose comparer is the default answers the default)
+        public static string Why = "";
+        static FieldInfo cmpField; static bool cmpLooked;
+        public static object ComparerOf(OrderedDictionary d)
+        {
+            if (!cmpLooked)
+            {
+                cmpLooked = true;
+                foreach (var f in typeof(OrderedDictionary).GetFields(BindingFlags.NonPublic | BindingFlags.Instance))
+                    if (typeof(IEqualityComparer).IsAssignableFrom(f.FieldType)) { cmpField = f; break; }
+            }
+            if (cmpField == null) { Why = "the comparer of an ordered dictionary could not be read"; return null; }
+            var c = cmpField.GetValue(d);
+            return c ?? (object)DBNull.Value;   // DBNull = the default comparer
+        }
+
+        // ---------------------------------------------------------------- the Detailed path rows (ConvertTo-RAGpsPathRows)
+        // rows: the Paths answer (hashtables R + Cvss). Returns object[] of OrderedDictionary, or null when a row is not
+        // what this was written for. other[0] = the rows whose principal is a device of another slice.
+        public static object[] DetailedPathRows(object[] rows, object cmpArg, string stType, string stName, string azType, string azName, long[] other)
+        {
+            if (cmpArg == null) return null;
+            IEqualityComparer cmp = cmpArg as IEqualityComparer;   // null here = the default comparer (DBNull came in)
+            var outRows = new object[rows.Length];
+            long oth = 0;
+            for (int i = 0; i < rows.Length; i++)
+            {
+                var h = U(rows[i]) as Hashtable;
+                if (h == null) { Why = "a path row is not a hashtable: " + (rows[i] == null ? "null" : rows[i].GetType().FullName); return null; }
+                object r = U(h["R"]), cv = U(h["Cvss"]);
+                if (!(r is string)) { Why = "a path row has no packed text"; return null; }
+                if (cv != null && !(cv is double)) { Why = "a path row's CVSS is a " + cv.GetType().FullName; return null; }
+                foreach (DictionaryEntry de in h) { var v = U(de.Value); if (v is DBNull || v is IDictionary || v is PSObject) { Why = "a path row holds a " + v.GetType().FullName; return null; } }
+                var f = Unpack((string)r, 15);
+                int ts = int.Parse(f[6], NumberStyles.AllowLeadingSign, Inv);
+                if (int.Parse(f[14], NumberStyles.AllowLeadingSign, Inv) == 1) oth++;
+                var d = new OrderedDictionary(cmp);
+                d.Add("_K", f[0]);
+                d.Add("EntryPointDeviceId", f[1]); d.Add("EntryPointDevice", f[2]);
+                d.Add("TargetAzureAssetId", f[3]); d.Add("TargetAzureAsset", f[4]); d.Add("TargetLabel", f[5]);
+                d.Add("EntryVectors", DecodeSet(f[7], 0));
+                d.Add("DeviceEdges", DecodeSet(f[8], 0));
+                d.Add("CredentialNodes", DecodeSet(f[9], 10));
+                d.Add("FirstHopLabels", DecodeSet(f[10], 0));
+                d.Add("ReachedIdentities", DecodeSet(f[11], 0));
+                d.Add("ViaRoleScope", f[12]); d.Add("ViaRoleScopeType", f[13]);
+                d.Add("MaxCvssScore", cv);
+                d.Add("TargetType", ts == 1 ? stType : azType);
+                d.Add("AttackPathName", ts == 1 ? stName : azName);
+                outRows[i] = d;
+            }
+            other[0] = oth;
+            return outRows;
+        }
+
+        // ---------------------------------------------------------------- values as the PowerShell helpers read them
+        // Get-RAGpsValue: a column of a row (dictionary or object); DBNull / an empty bag read as null. ok=false: a row of
+        // another kind.
+        public static object ValueOf(object row, string name)
+        {
+            if (row == null) return null;
+            object v = null;
+            var dict = row as IDictionary;
+            if (row is PSObject pso && !(pso.BaseObject is PSCustomObject) && pso.BaseObject is IDictionary bd) dict = bd;
+            if (dict != null) { if (dict.Contains(name)) v = dict[name]; }
+            else { var p = PSObject.AsPSObject(row).Properties[name]; if (p != null) v = p.Value; }
+            if (v is DBNull) return null;
+            if (v is IDictionary vd && vd.Count == 0) return null;
+            if (v is PSObject vp && vp.BaseObject is PSCustomObject)
+            {
+                int n = 0; foreach (var _ in vp.Properties) { n++; break; }
+                if (n == 0) return null;
+            }
+            return v;
+        }
+
+        // ConvertTo-RAGpsKqlString for the values this handles exactly: null, string, bool, a number (not a date); else ok=false
+        public static string Kql(object v, out bool ok)
+        {
+            ok = true;
+            if (v == null || v is DBNull) return "";
+            if (v is PSObject p) v = p.BaseObject;
+            if (v is string s) return s;
+            if (v is bool b) return b ? "true" : "false";
+            if (v is DateTime) { ok = false; return null; }
+            if (v is IFormattable fm) return fm.ToString(null, Inv);
+            ok = false; return null;
+        }
+
+        static bool IsAscii(string s) { foreach (char c in s) if (c > 127) return false; return true; }
+
+        // ConvertTo-RAGpsInt for strings / int / bool / null; ok=false for anything it cannot answer exactly
+        public static object ToKqlInt(object v, out bool ok)
+        {
+            ok = true;
+            if (v == null || v is DBNull) return null;
+            if (v is PSObject p) v = p.BaseObject;
+            if (v is int) return v;
+            if (v is bool b) return b ? 1 : 0;
+            if (!(v is string)) { ok = false; return null; }
+            string t = ((string)v).Trim();
+            if (t.Length == 0) return null;
+            double d;
+            if (double.TryParse(t, NumberStyles.Float, Inv, out d))
+            {
+                double tr = Math.Truncate(d);
+                if (double.IsNaN(tr) || double.IsInfinity(tr) || tr > int.MaxValue || tr < int.MinValue) { ok = false; return null; }
+                return (int)tr;
+            }
+            if (!IsAscii(t)) { ok = false; return null; }
+            if (string.Equals(t, "true", StringComparison.OrdinalIgnoreCase)) return 1;
+            if (string.Equals(t, "false", StringComparison.OrdinalIgnoreCase)) return 0;
+            return null;
+        }
+
+        public static string TierLevel(object tier)
+        {
+            if (tier == null) return "";
+            switch ((int)tier) { case 0: return "Critical - tier 0"; case 1: return "High - tier 1"; case 2: return "Medium - tier 2"; }
+            return "Low - tier 3";
+        }
+
+        public static string Severity(object cvss, out bool ok)
+        {
+            ok = true;
+            if (cvss == null) return "Low";
+            if (!(cvss is double)) { ok = false; return null; }
+            double c = (double)cvss;
+            if (c >= 9.0) return "Very High";
+            if (c >= 7.0) return "High";
+            if (c >= 5.0) return "Medium-High";
+            if (c >= 3.0) return "Medium";
+            return "Low";
+        }
+
+        // one target CI row (the peer columns), or null when a value is not one this answers exactly
+        public static Hashtable PeerMemo(object pe)
+        {
+            bool ok;
+            object tTier = ValueOf(pe, "peer_tier"), tId = ValueOf(pe, "peer_cmdb_id"), tName = ValueOf(pe, "peer_cmdb_name");
+            object tCrit = ValueOf(pe, "peer_cmdb_criticality"), tSens = ValueOf(pe, "peer_cmdb_data_sensitivity");
+            var h = new Hashtable();
+            h["TTier"] = tTier; h["TId"] = tId; h["TName"] = tName; h["TCrit"] = tCrit; h["TSens"] = tSens;
+            h["CmdbId"] = Kql(tId, out ok); if (!ok) return null;
+            h["CmdbName"] = Kql(tName, out ok); if (!ok) return null;
+            h["CmdbCrit"] = Kql(tCrit, out ok); if (!ok) return null;
+            h["CmdbSens"] = Kql(tSens, out ok); if (!ok) return null;
+            object tier = ToKqlInt(tTier, out ok); if (!ok) return null;
+            h["Tier"] = tier; h["Level"] = TierLevel(tier);
+            h["RawTTier"] = Kql(tTier, out ok); if (!ok) return null;
+            return h;
+        }
+
+        static string PsString(object v, out bool ok)
+        {
+            ok = true;
+            if (v == null) return "";
+            if (v is string s) return s;
+            ok = false; return null;
+        }
+
+        // ---------------------------------------------------------------- the Detailed rows (ConvertTo-RAGpsDetailedRows)
+        // The fast way of the PowerShell function, row for row, with the device / CI / target CI values worked out by the
+        // caller (eMemo / lMemo / peMemo, keyed by the row object; nullE / nullL / nullPe stand for "no row"). Weights:
+        // wKind 0 none, 1 over, 2 link, 3 base, 4 path; wCanon the column; wMap value -> multiplier (long) or a marker
+        // object (the value cannot be converted: the caller then runs PowerShell); wDef the default the same way. Returns
+        // object[] of PSObject rows, in the order the PowerShell loop makes them, or null when this cannot answer exactly.
+        public static object[] DetailedRows(object[] paths, IDictionary enrich, IDictionary linkIndex, IDictionary peerIndex,
+                                            IDictionary eMemo, IDictionary lMemo, IDictionary peMemo, object nullE, object nullL, object nullPe,
+                                            string[] linkCols, string[] mustNotHave, HashSet<string> excluded,
+                                            bool weighted, string[] wField, int[] wKind, string[] wCanon, Dictionary<string, object>[] wMap, object[] wDef,
+                                            int combine, bool capOn, long cap, object marker)
+        {
+            Why = "a value of a path, CI or weight the helper does not answer exactly";
+            var outRows = new List<object>(paths.Length);
+            var pd = new Dictionary<string, string>(StringComparer.Ordinal);
+            object mk = U(marker);
+            bool ok;
+            foreach (var po in paths)
+            {
+                var p = U(po) as OrderedDictionary;
+                if (p == null) return null;
+                foreach (var c in linkCols) if (p.Contains(c)) return null;
+                foreach (var c in mustNotHave) if (p.Contains(c)) return null;
+                object sub = p["TargetType"], cfgName = p["AttackPathName"];
+                string tid = PsString(p["TargetAzureAssetId"], out ok); if (!ok) return null;
+                string tnm = PsString(p["TargetAzureAsset"], out ok); if (!ok) return null;
+                string epd = PsString(p["EntryPointDevice"], out ok); if (!ok) return null;
+                string epid = PsString(p["EntryPointDeviceId"], out ok); if (!ok) return null;
+                if (sub != null && !(sub is string)) return null;
+                string tgt = tid; if (sub is string st && string.Equals(st, "Storage account", StringComparison.OrdinalIgnoreCase) && IsAscii(st)) tgt = tnm;
+                else if (sub is string st2 && !IsAscii(st2)) return null;
+                string cfgId = epd + "->" + tgt;
+                object impact = p["MaxCvssScore"];
+                string severity = Severity(impact, out ok); if (!ok) return null;
+                string targetKey = tid.ToLowerInvariant();
+                IList peers = null;
+                if (targetKey.Length > 0 && peerIndex.Contains(targetKey)) peers = (IList)U(peerIndex[targetKey]);
+                if (peers == null) peers = new object[] { null };
+                bool excludedP = excluded.Contains(cfgId);
+                object kk = p["_K"]; string k = kk == null ? "" : kk as string; if (k == null) return null;
+                IList enr = null;
+                if (enrich != null && enrich.Contains(k)) { var l0 = (IList)U(enrich[k]); if (l0.Count > 0) enr = l0; }
+                if (enr == null) enr = new object[] { null };
+                foreach (var e in enr)
+                {
+                    var em = (Hashtable)U(eMemo[e ?? nullE]); if (em == null) return null;
+                    object nodeId = e != null ? p["EntryPointDeviceId"] : null;
+                    foreach (var l in (IList)H(em, "Links"))
+                    {
+                        var lm = (Hashtable)U(lMemo[l ?? nullL]); if (lm == null) return null;
+                        if ((bool)H(lm, "Out")) continue;
+                        string an = (string)H(lm, "An");
+                        string assetName = an.Length != 0 ? an : epd;
+                        string assetId;
+                        if (!(bool)H(lm, "CiEmpty")) assetId = (string)H(lm, "CiStr");
+                        else if (!(bool)H(em, "DkEmpty")) assetId = (string)H(em, "Dk");
+                        else assetId = epid.ToLowerInvariant();
+                        long cnt = H(em, "RfCount") == null ? 0L : (long)H(em, "RfCount");
+                        long prob = cnt + (long)(int)H(lm, "CfCount");
+                        string pk = H(em, "No").ToString() + "|" + H(lm, "No").ToString();
+                        string probDet;
+                        if (!pd.TryGetValue(pk, out probDet))
+                        {
+                            var a = (string[])H(em, "RfStr"); var b = (string[])H(lm, "CnStr");
+                            var arr = new string[a.Length + b.Length];
+                            Array.Copy(a, 0, arr, 0, a.Length); Array.Copy(b, 0, arr, a.Length, b.Length);
+                            Array.Sort(arr, StringComparer.Ordinal);
+                            probDet = string.Join(";", arr); pd[pk] = probDet;
+                        }
+                        string assetType = (string)H(lm, "AssetType"), rfIds = (string)H(lm, "RfIds");
+                        foreach (var pe in peers)
+                        {
+                            var pm = (Hashtable)U(peMemo[pe ?? nullPe]); if (pm == null) return null;
+                            long factor = 100; string detailed = "";
+                            if (weighted)
+                            {
+                                var mults = new List<long>(wField.Length); var parts = new List<string>();
+                                for (int w = 0; w < wField.Length; w++)
+                                {
+                                    string raw;
+                                    switch (wKind[w])
+                                    {
+                                        case 1:
+                                            switch (wCanon[w])
+                                            {
+                                                case "Target_Tier": raw = (string)H(pm, "RawTTier"); break;
+                                                case "Target_cmdbId": case "cmdbId": raw = (string)H(pm, "CmdbId"); break;
+                                                case "Target_cmdbName": case "cmdbName": raw = (string)H(pm, "CmdbName"); break;
+                                                case "Target_cmdbCriticality": case "cmdbCriticality": raw = (string)H(pm, "CmdbCrit"); break;
+                                                case "Target_cmdbDataSensitivity": case "cmdbDataSensitivity": raw = (string)H(pm, "CmdbSens"); break;
+                                                case "CriticalityTier": raw = Kql(H(pm, "Tier"), out ok); break;
+                                                case "CriticalityTierLevel": raw = (string)H(pm, "Level"); break;
+                                                case "SecurityDomain": raw = "Endpoint"; break;
+                                                case "Category": raw = "AttackPath_VulnerableDeviceToAzure"; break;
+                                                case "Subcategory": raw = (string)sub ?? ""; break;
+                                                case "ConfigurationName": raw = Kql(cfgName, out ok); if (!ok) return null; break;
+                                                case "ConfigurationId": raw = cfgId; break;
+                                                case "AssetName": raw = assetName; break;
+                                                case "AssetId": raw = assetId; break;
+                                                case "AssetType": raw = assetType; break;
+                                                case "Impact": raw = Kql(impact, out ok); if (!ok) return null; break;
+                                                case "SecuritySeverity": raw = severity; break;
+                                                case "RiskFactor_Consequence": raw = "0"; break;
+                                                case "RF_P_RiskFactorsCount": raw = Kql(H(em, "RfCount"), out ok); break;
+                                                case "RF_P_CiFactors": raw = (string)H(lm, "RawCf"); break;
+                                                case "RF_P_CiFactorNames": raw = (string)H(lm, "RawCn"); break;
+                                                case "RiskFactorIds": raw = rfIds; break;
+                                                case "RiskFactor_Probability": raw = prob.ToString(Inv); break;
+                                                case "RiskFactor_Probability_Detailed": raw = probDet; break;
+                                                default: return null;
+                                            }
+                                            break;
+                                        case 2: raw = (string)U(((Hashtable)H(lm, "RawVals"))[wCanon[w]]); if (raw == null) return null; break;
+                                        case 3:
+                                            switch (wCanon[w])
+                                            {
+                                                case "NodeId": raw = Kql(nodeId, out ok); if (!ok) return null; break;
+                                                case "DeviceKey": raw = (string)H(em, "RawDk"); break;
+                                                case "RiskFactorSet": raw = (string)H(em, "RawRfs"); break;
+                                                default: raw = targetKey; break;
+                                            }
+                                            break;
+                                        case 4:
+                                            if (!string.Equals(wField[w], "_K", StringComparison.OrdinalIgnoreCase) && p.Contains(wField[w]))
+                                            {
+                                                var pv = p[wField[w]];
+                                                if (pv is IDictionary || pv is PSObject || (pv is IEnumerable && !(pv is string))) return null;
+                                                raw = Kql(pv, out ok); if (!ok) return null;
+                                            }
+                                            else raw = "";
+                                            break;
+                                        default: raw = ""; break;
+                                    }
+                                    string key = raw.Trim(' ').ToLowerInvariant();
+                                    object hit;
+                                    long m;
+                                    if (wMap[w].TryGetValue(key, out hit)) { hit = U(hit); if (ReferenceEquals(hit, mk)) return null; m = (long)hit; }
+                                    else { var dv = U(wDef[w]); if (ReferenceEquals(dv, mk)) return null; m = (long)dv; }
+                                    mults.Add(m);
+                                    if (m != 100) parts.Add(wField[w] + "=" + raw);
+                                }
+                                long x = 100;
+                                if (combine == 1) { foreach (var m in mults) if (m > x) x = m; }
+                                else if (combine == 2) { foreach (var m in mults) x += (m - 100); }
+                                else
+                                {
+                                    int n = mults.Count;
+                                    if (n == 1) x = mults[0];
+                                    else if (n > 1)
+                                    {
+                                        var prod = BigInteger.One; foreach (var m in mults) prod *= new BigInteger(m);
+                                        var div = BigInteger.Pow(new BigInteger(100), n - 1);
+                                        var q = BigInteger.Divide(prod, div);
+                                        if (q > long.MaxValue || q < long.MinValue) return null;
+                                        x = (long)q;
+                                    }
+                                }
+                                if (capOn && cap < x) x = cap;
+                                factor = x; detailed = string.Join(";", parts);
+                            }
+                            if (excludedP) continue;
+                            var o = new PSObject();
+                            var ps = o.Properties;
+                            ps.Add(new PSNoteProperty("SecurityDomain", "Endpoint"));
+                            ps.Add(new PSNoteProperty("Category", "AttackPath_VulnerableDeviceToAzure"));
+                            ps.Add(new PSNoteProperty("Subcategory", sub));
+                            ps.Add(new PSNoteProperty("ConfigurationName", cfgName));
+                            ps.Add(new PSNoteProperty("ConfigurationId", cfgId));
+                            ps.Add(new PSNoteProperty("AssetName", assetName));
+                            ps.Add(new PSNoteProperty("AssetId", assetId));
+                            ps.Add(new PSNoteProperty("AssetType", assetType));
+                            ps.Add(new PSNoteProperty("Impact", impact));
+                            ps.Add(new PSNoteProperty("SecuritySeverity", severity));
+                            ps.Add(new PSNoteProperty("CriticalityTier", H(pm, "Tier")));
+                            ps.Add(new PSNoteProperty("CriticalityTierLevel", H(pm, "Level")));
+                            ps.Add(new PSNoteProperty("RiskFactor_Consequence", 0L));
+                            ps.Add(new PSNoteProperty("RiskFactor_Probability", prob));
+                            ps.Add(new PSNoteProperty("RiskFactor_Probability_Detailed", probDet));
+                            ps.Add(new PSNoteProperty("RiskFactorIds", rfIds));
+                            ps.Add(new PSNoteProperty("RiskScore_Weight_Detailed", detailed));
+                            ps.Add(new PSNoteProperty("RiskScore_Weight_Factor", factor));
+                            ps.Add(new PSNoteProperty("RiskFactor_Weight", factor));
+                            ps.Add(new PSNoteProperty("cmdbId", H(pm, "CmdbId")));
+                            ps.Add(new PSNoteProperty("cmdbName", H(pm, "CmdbName")));
+                            ps.Add(new PSNoteProperty("cmdbCriticality", H(pm, "CmdbCrit")));
+                            ps.Add(new PSNoteProperty("cmdbDataSensitivity", H(pm, "CmdbSens")));
+                            ps.Add(new PSNoteProperty("EntryPointDevice", p["EntryPointDevice"]));
+                            ps.Add(new PSNoteProperty("EntryVectors", p["EntryVectors"]));
+                            ps.Add(new PSNoteProperty("ReachedIdentities", p["ReachedIdentities"]));
+                            ps.Add(new PSNoteProperty("TargetAzureAsset", p["TargetAzureAsset"]));
+                            ps.Add(new PSNoteProperty("ViaRoleScope", p["ViaRoleScope"]));
+                            ps.Add(new PSNoteProperty("ViaRoleScopeType", p["ViaRoleScopeType"]));
+                            ps.Add(new PSNoteProperty("MaxCvssScore", p["MaxCvssScore"]));
+                            ps.Add(new PSNoteProperty("CredentialNodes", p["CredentialNodes"]));
+                            outRows.Add(o);
+                        }
+                    }
+                }
+            }
+            Why = "";
+            return outRows.ToArray();
+        }
+
+        // the distinct target keys of the paths (the peer rows the caller works out)
+        public static string[] TargetKeys(object[] paths)
+        {
+            var s = new HashSet<string>(StringComparer.Ordinal); var o = new List<string>();
+            foreach (var po in paths)
+            {
+                var p = po as IDictionary; if (p == null) continue;
+                var t = p["TargetAzureAssetId"] as string; if (t == null) continue;
+                var k = t.ToLowerInvariant(); if (k.Length > 0 && s.Add(k)) o.Add(k);
+            }
+            return o.ToArray();
+        }
+    }
+}
+
+'@
+}
+
+function Get-RAGpsFastType {
+    <#
+        The compiled helper type, or $null (then every caller runs its PowerShell body, which gives the same rows). Built
+        once per process (pwsh 7 only), found by its NAME (a hash of the source). $global:SI_RAGpsFastOff = $true leaves
+        it out (the tests run both ways). -Reason: the build error when it failed.
+    #>
+    param([switch]$Reason)
+    if ($Reason) { return [string]$script:RAGpsFastError }
+    if ($PSVersionTable.PSEdition -ne 'Core' -or $global:SI_RAGpsFastOff -or $script:RAGpsFastBroken) { return $null }
+    if ($null -ne $script:RAGpsFastTypeObj) { return $script:RAGpsFastTypeObj }
+    $src = Get-RAGpsFastSource
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($src))) -replace '-', '').Substring(0, 20) } finally { $sha.Dispose() }
+    $name = 'SecurityInsight.GraphPathFast.H' + $h + '.Fast'
+    $t = $name -as [type]
+    if ($null -eq $t) {
+        try { Add-Type -TypeDefinition $src.Replace('@@NS@@', 'H' + $h) -Language CSharp -ErrorAction Stop }
+        catch { $script:RAGpsFastBroken = $true; $script:RAGpsFastError = $_.Exception.Message; return $null }
+        $t = $name -as [type]
+    }
+    $script:RAGpsFastTypeObj = $t
+    return $t
+}
+
+function Get-RAGpsFastNotThere {
+    <# PURE. Why the compiled helper is not there (for the run's note). #>
+    if ($PSVersionTable.PSEdition -ne 'Core') { return 'it is built only in PowerShell 7' }
+    if ($global:SI_RAGpsFastOff) { return 'it is turned off (SI_RAGpsFastOff)' }
+    $r = [string]$script:RAGpsFastError
+    if ($r) { return ('it could not be built: ' + $r) }
+    return 'it could not be built'
+}
+
+function Add-RAGpsFastFallback {
+    <# A slice part made in PowerShell, not by the compiled helper (-Part PathRowsPs | DetailedPs), and why -- counted for the
+       run's note (Write-RAGpsFastNote). The rows are the same; only the time is not. #>
+    param([Parameter(Mandatory)][string]$Part, [string]$Why = '')
+    $script:RAGpsFastUsed[$Part] = [long]$script:RAGpsFastUsed[$Part] + 1
+    if ($Why -and -not $script:RAGpsFastWhy) { $script:RAGpsFastWhy = $Why }
+}
+
+function Write-RAGpsFastThrow {
+    <# The compiled helper threw on one call (a value of a type it was not written for): the caller makes that call's rows in
+       PowerShell -- the same rows. The first throw of the process is a WARNING at once (with what threw); every one is
+       counted for the run's note (Write-RAGpsFastNote). -Warn { param($Text) } is a seam. Never throws. #>
+    param([string]$What, $Err, [scriptblock]$Warn)
+    try {
+        $m = $(if ($null -ne $Err -and $null -ne $Err.Exception) { [string]$Err.Exception.Message } else { [string]$Err })
+        $script:RAGpsFastUsed['Threw'] = [long]$script:RAGpsFastUsed['Threw'] + 1
+        if (-not $script:RAGpsFastWhy) { $script:RAGpsFastWhy = ('the compiled helper failed on {0}: {1}' -f $What, $m) }
+        if (-not $script:RAGpsFastThrowSaid) {
+            $script:RAGpsFastThrowSaid = $true
+            $text = ('the attack-path report: the compiled helper failed on {0} of a slice -- that slice is built in PowerShell (the same rows, slower): {1}' -f $What, $m)
+            if ($Warn) { & $Warn $text } elseif (Get-Command -Name Write-Warn2 -ErrorAction SilentlyContinue) { Write-Warn2 $text }
+        }
+    } catch { }
+}
+
+function Write-RAGpsFastNote {
+    <#
+        Once per process (a worker, the single job, the producer): when slices of the attack-path report were made in
+        PowerShell and not by the compiled helper -- the same rows, many times slower (an image update that breaks the
+        helper would otherwise only show as a slow report) -- ONE warning with the reason and the counts, and phase rows
+        with the counts (cfg.StepPhaseTime). Nothing when every slice used the helper. -Warn { param($Text) } and
+        -Phase { param($Phase, $Rows) } are seams. Never throws.
+    #>
+    param($Stream, [scriptblock]$Warn, [scriptblock]$Phase)
+    try {
+        if ($script:RAGpsFastSaid) { return }
+        $u = $script:RAGpsFastUsed
+        $pr = [long]$u['PathRowsPs']; $dr = [long]$u['DetailedPs']; $ci = [long]$u['PeerPs']
+        if (($pr + $dr + $ci) -eq 0) { return }
+        $script:RAGpsFastSaid = $true
+        if ($null -eq $Stream) { $Stream = $script:RAStream }
+        $why = [string]$script:RAGpsFastWhy; if (-not $why) { $why = 'a value it does not answer exactly' }
+        $text = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture,
+            "the attack-path report from vulnerable devices to Azure was built partly without its compiled helper -- the same rows, many times slower: {0:N0} slice(s) read their paths and {1:N0} slice(s) built their rows in PowerShell, and {2:N0} target CI row(s) were read in PowerShell; why: {3}", $pr, $dr, $ci, $why)
+        if ($Warn) { & $Warn $text } elseif (Get-Command -Name Write-Warn2 -ErrorAction SilentlyContinue) { Write-Warn2 $text }
+        $rowOf = $Phase
+        if (-not $rowOf) { $rowOf = { param($ph, $n) if (Get-Command -Name Write-RAStepPhaseRow -ErrorAction SilentlyContinue) { Write-RAStepPhaseRow -Stream $Stream -Phase $ph -Seconds 0 -Rows $n } } }
+        & $rowOf 'attack-path report: slices built without the compiled helper' ($pr + $dr)
+        & $rowOf 'attack-path report: target CI rows read without the compiled helper' $ci
+    } catch { }
+}
+
+function ConvertFrom-RAGpsPackedRow {
+    <# PURE. One packed path row (Get-RAGpsSliceSql Paths: "<UTF-16 length>:<text>" per column) -> its -Fields texts.
+       A text that is not that form throws (never a row read short). #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [int]$Fields = 15)
+    $o = New-Object 'string[]' $Fields
+    $t = [string]$Text; $q = 0; $len = $t.Length
+    for ($f = 0; $f -lt $Fields; $f++) {
+        $c = -1; if ($q -lt $len) { $c = $t.IndexOf([char]':', $q) }
+        if ($c -le $q) { throw 'the attack-path slice: a path row came back in a form it was not sent in' }
+        $n = [int]::Parse($t.Substring($q, $c - $q), [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture)
+        if ($c + 1 + $n -gt $len) { throw 'the attack-path slice: a path row came back shorter than it was sent' }
+        $o[$f] = $t.Substring($c + 1, $n)
+        $q = $c + 1 + $n
+    }
+    if ($q -ne $len) { throw 'the attack-path slice: a path row came back longer than it was sent' }
+    return , $o
+}
+
+function Test-RAGpsAnyKindNone {
+    <# PURE. Whether a weight field reads a column no row can have (its name is empty: the PowerShell way throws there, as the query's generator never writes it). #>
+    param($Fields)
+    if ($null -eq $Fields) { return $false }
+    foreach ($f in $Fields) { if ([string]$f.Kind -eq 'none') { return $true } }
+    return $false
+}
+
+function Invoke-RAGpsFastDetailed {
+    <#
+        ConvertTo-RAGpsDetailedRows' fast way through the compiled helper: the device rows, their CI rows and the target CI
+        rows are worked out ONCE here, by the same PowerShell helpers as the PowerShell loop (a target CI row by the helper
+        where its values are plain text, else here); the loop over the rows then runs in .NET. Returns the rows, or $null
+        when the helper cannot answer a value exactly (the caller then makes every row in PowerShell).
+    #>
+    param([Parameter(Mandatory)]$Fx, [object[]]$Paths, $Enrich, $Link, $Peer, [string[]]$LinkCols, $ColOf, $Excluded, [bool]$Weighted, $Plan, $WFields)
+    $refCmp = [System.Collections.Generic.ReferenceEqualityComparer]::Instance
+    $eMemo = New-Object 'System.Collections.Generic.Dictionary[object,object]' ($refCmp)
+    $lMemo = New-Object 'System.Collections.Generic.Dictionary[object,object]' ($refCmp)
+    $peMemo = New-Object 'System.Collections.Generic.Dictionary[object,object]' ($refCmp)
+    $nullE = New-Object object; $nullL = New-Object object; $nullPe = New-Object object
+    $no = 0
+    $get = { param($vals, $n) if ($null -eq $ColOf[$n]) { $null } else { $vals[$ColOf[$n]] } }
+    $eRows = New-Object System.Collections.Generic.List[object]; $eRows.Add($null)
+    if ($null -ne $Enrich) { foreach ($lst in $Enrich.Values) { foreach ($e in $lst) { $eRows.Add($e) } } }
+    foreach ($e in $eRows) {
+        $ek = $(if ($null -eq $e) { $nullE } else { $e })
+        if ($eMemo.ContainsKey($ek)) { continue }
+        $no++
+        if ($null -ne $e) { $dk = [string](Get-RAGpsValue -Row $e -Name 'DeviceKey'); $rfs = ConvertTo-RAGpsArray (Get-RAGpsValue -Row $e -Name 'RiskFactorSet') } else { $dk = $null; $rfs = $null }
+        $lk = @($null); $l1 = $null
+        if (-not (Test-RAGpsEmpty $dk) -and $Link.Index.TryGetValue([string]$dk, [ref]$l1)) { $lk = @($l1.ToArray()) }
+        $rfStr = New-Object System.Collections.Generic.List[string]
+        foreach ($v in @($rfs)) { if ($null -ne $v) { $rfStr.Add((ConvertTo-RAGpsKqlString $v)) } }
+        $eMemo[$ek] = @{ No = $no; Dk = $dk; DkEmpty = [bool](Test-RAGpsEmpty $dk); RfCount = $(if ($null -ne $rfs) { [long]@($rfs).Count } else { $null }); Links = [object[]]$lk
+                         RfStr = [string[]]$rfStr.ToArray(); RawDk = [string](ConvertTo-RAGpsKqlString $dk); RawRfs = [string](ConvertTo-RAGpsKqlString $rfs) }
+        foreach ($l in $lk) {
+            $lkk = $(if ($null -eq $l) { $nullL } else { $l })
+            if ($lMemo.ContainsKey($lkk)) { continue }
+            $no++
+            $vals = @{}; foreach ($c in $LinkCols) { $vals[[string]$c] = Get-RAGpsValue -Row $l -Name ([string]$c) }
+            $inScope = ConvertTo-RAGpsBool (Get-RAGpsValue -Row $l -Name 'si_in_scope_')
+            $ci = & $get $vals 'si_ci_id'
+            $cf = ConvertTo-RAGpsArray (& $get $vals 'si_rf_p'); if ($null -eq $cf) { $cf = @() }
+            $cn = ConvertTo-RAGpsArray (& $get $vals 'si_rf_names_'); if ($null -eq $cn) { $cn = @() }
+            $ids = New-Object System.Collections.Generic.List[string]
+            foreach ($v in @($cf)) { $ids.Add((ConvertTo-RAGpsKqlString $v)) }
+            $cnStr = New-Object System.Collections.Generic.List[string]
+            foreach ($v in @($cn)) { if ($null -ne $v) { $cnStr.Add((ConvertTo-RAGpsKqlString $v)) } }
+            $raw = @{}; foreach ($c in $LinkCols) { $raw[[string]$c] = [string](ConvertTo-RAGpsKqlString $vals[[string]$c]) }
+            $lMemo[$lkk] = @{ No = $no; Out = [bool]($null -ne $inScope -and -not $inScope); An = [string](ConvertTo-RAGpsKqlString (& $get $vals 'si_asset_name')); CiStr = [string]$ci; CiEmpty = [bool](Test-RAGpsEmpty $ci)
+                              AssetType = [string]$(if ((ConvertTo-RAGpsKqlString (& $get $vals 'si_class')) -ne '') { 'Endpoint' } else { 'Device' }); CfCount = [int]@($cf).Count
+                              RfIds = [string]($ids -join ';'); CnStr = [string[]]$cnStr.ToArray(); RawCf = [string](ConvertTo-RAGpsKqlString ([object[]]@($cf))); RawCn = [string](ConvertTo-RAGpsKqlString ([object[]]@($cn))); RawVals = $raw }
+        }
+    }
+    # the target CI rows the paths reach
+    $peRows = New-Object System.Collections.Generic.List[object]; $peRows.Add($null)
+    foreach ($k in $Fx::TargetKeys($Paths)) { $l2 = $null; if ($Peer.Index.TryGetValue($k, [ref]$l2)) { foreach ($pe in $l2) { $peRows.Add($pe) } } }
+    foreach ($pe in $peRows) {
+        $pkk = $(if ($null -eq $pe) { $nullPe } else { $pe })
+        if ($peMemo.ContainsKey($pkk)) { continue }
+        $pm = $Fx::PeerMemo($pe)
+        if ($null -eq $pm) {
+            $script:RAGpsFastUsed['PeerPs']++
+            $tTier = Get-RAGpsValue -Row $pe -Name 'peer_tier'; $tId = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_id'; $tName = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_name'
+            $tCrit = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_criticality'; $tSens = Get-RAGpsValue -Row $pe -Name 'peer_cmdb_data_sensitivity'
+            $tier = ConvertTo-RAGpsInt $tTier
+            $pm = @{ TTier = $tTier; TId = $tId; TName = $tName; TCrit = $tCrit; TSens = $tSens; CmdbId = [string](ConvertTo-RAGpsKqlString $tId); CmdbName = [string](ConvertTo-RAGpsKqlString $tName)
+                     CmdbCrit = [string](ConvertTo-RAGpsKqlString $tCrit); CmdbSens = [string](ConvertTo-RAGpsKqlString $tSens); Tier = $(if ($null -eq $tier) { $null } else { [int]$tier })
+                     Level = [string](Get-RAGpsTierLevel $tier); RawTTier = [string](ConvertTo-RAGpsKqlString $tTier) }
+        }
+        $peMemo[$pkk] = $pm
+    }
+    # the weights, made ready for the helper (a value that does not convert is a marker: the helper then says it cannot)
+    $marker = New-Object object
+    $n = 0; if ($null -ne $WFields) { $n = [int]$WFields.Count }
+    $wf = [string[]]::new($n); $wk = [int[]]::new($n); $wc = [string[]]::new($n)
+    $wm = [System.Collections.Generic.Dictionary[string,object][]]::new($n); $wd = [object[]]::new($n)
+    $combine = 0; $capOn = $false; $cap = 0L
+    if ($Weighted) {
+        for ($i = 0; $i -lt $n; $i++) {
+            $x = $WFields[$i]; $f = $Plan.Fields[$i]
+            $wf[$i] = [string]$x.Field; $wc[$i] = [string]$x.Canon
+            $wk[$i] = switch ([string]$x.Kind) { 'over' { 1 } 'link' { 2 } 'base' { 3 } 'path' { 4 } default { 0 } }
+            $d = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
+            foreach ($kv in $f.Map.GetEnumerator()) { $m = $marker; try { $m = [long][int]([double]$kv.Value) } catch { $m = $marker }; $d[$kv.Key] = $m }
+            $wm[$i] = $d
+            try { $def = 100.0; if ($null -ne $f.Default -and -not [string]::IsNullOrWhiteSpace([string]$f.Default)) { $def = [double]$f.Default }; $wd[$i] = [long][int]$def } catch { $wd[$i] = $marker }
+        }
+        $combine = switch ([string]$Plan.Config.Combine) { 'max' { 1 } 'sum-of-deltas' { 2 } default { 0 } }
+        try { if ([double]$Plan.Config.MaxMultiplier -gt 0) { $capOn = $true; $cap = [long][int]([double]$Plan.Config.MaxMultiplier) } } catch { return $null }
+    }
+    $must = [string[]]@('si_asset_name', 'si_ci_id', 'si_class', 'si_rf_p', 'si_rf_names_', 'NodeId', 'DeviceKey', 'RiskFactorSet', 'TargetKey')
+    $enrichArg = $null; if ($null -ne $Enrich) { $enrichArg = [System.Collections.IDictionary]$Enrich }
+    return $Fx::DetailedRows([object[]]$Paths, $enrichArg, [System.Collections.IDictionary]$Link.Index, [System.Collections.IDictionary]$Peer.Index, $eMemo, $lMemo, $peMemo, $nullE, $nullL, $nullPe,
+                             [string[]]@($LinkCols), $must, $Excluded, $Weighted, $wf, $wk, $wc, $wm, $wd, [int]$combine, [bool]$capOn, [long]$cap, $marker)
+}
+# ------------------------------------------------------------------------------------------------------------------
 #  THE HOOK: Invoke-GraphHuntingQuery asks here first
 # ------------------------------------------------------------------------------------------------------------------
 function Test-RAGraphStageNeeded {
@@ -1312,7 +2409,7 @@ function Get-RAGpsLetRows {
     catch { $e = ConvertTo-RALookupUnavailableError -What ('its lookup {0}' -f $Name) -Err $_; if ($e) { throw $e }; throw }
     $cols = @()
     if ($got.ColumnTypes -is [System.Collections.IDictionary] -and $got.ColumnTypes.Count -gt 0) { $cols = @($got.ColumnTypes.Keys) }
-    return @{ Rows = @($got.Rows); Columns = $cols }
+    return @{ Rows = @($got.Rows); Columns = $cols; Source = $got.Rows }
 }
 
 function Get-RAGraphStagePlan {
@@ -1365,12 +2462,12 @@ function Invoke-RAGraphStageAnswer {
     $set = $null
     if ($null -eq $Data) {
         $set = Sync-RAGraphStage -Stream $script:RAStream
-        $Data = Get-RAGpsSliceData -Stream $script:RAStream -RunNo ([int]$set.RunNo) -Count $Plan.Count -Index $Plan.Index
+        $Data = Get-RAGpsSliceData -Stream $script:RAStream -RunNo ([int]$set.RunNo) -Count $Plan.Count -Index $Plan.Index -Grain $Plan.Grain
     }
     $pr = ConvertTo-RAGpsPathRows -Data $Data -Grain $Plan.Grain -Count $Plan.Count -Index $Plan.Index
-    if ($null -eq $Link) { $lr = Get-RAGpsLetRows -Query $Plan.Body -Name '_ciLink'; $Link = New-RAGpsCiIndex -Rows $lr.Rows -Key '_ciKey' -Columns $lr.Columns }
+    if ($null -eq $Link) { $Link = Get-RAGpsCiIndexOnce -Query $Plan.Body -Name '_ciLink' -Key '_ciKey' }
     if ($Plan.Grain -eq 'Detailed') {
-        if ($null -eq $Peer) { $pp = Get-RAGpsLetRows -Query $Plan.Body -Name '_ciPeer'; $Peer = New-RAGpsCiIndex -Rows $pp.Rows -Key '_peerKey' -Columns $pp.Columns }
+        if ($null -eq $Peer) { $Peer = Get-RAGpsCiIndexOnce -Query $Plan.Body -Name '_ciPeer' -Key '_peerKey' }
         $rows = ConvertTo-RAGpsDetailedRows -Paths $pr.Rows -Enrich $Data.Enrich -Link $Link -Peer $Peer -Weights $Plan.Weights -FinalIds $Plan.FinalIds
     } else {
         $rows = ConvertTo-RAGpsSummaryRows -Paths $pr.Rows -Enrich $Data.Enrich -Link $Link -Weights $Plan.Weights -FinalIds $Plan.FinalIds
@@ -1413,8 +2510,8 @@ function Invoke-RAGraphStageSlicedCount {
     if (-not $OnSlice) { $OnSlice = { param($d, $t) if ($null -ne $script:RACountBeat -and (Get-Command -Name Step-RAReportProgressBeat -ErrorAction SilentlyContinue)) { Step-RAReportProgressBeat -Beat $script:RACountBeat } } }
     if (-not $Log) { $Log = { param($l, $t) if (Get-Command -Name Write-Info -ErrorAction SilentlyContinue) { Write-Info $t } } }
     # the CI lookups once for every slice (read through the engine's lookup cache, as each slice reads them)
-    if ($null -eq $Link) { $lr = Get-RAGpsLetRows -Query $Plan.Body -Name '_ciLink'; $Link = New-RAGpsCiIndex -Rows $lr.Rows -Key '_ciKey' -Columns $lr.Columns }
-    if ($null -eq $Peer) { $pp = Get-RAGpsLetRows -Query $Plan.Body -Name '_ciPeer'; $Peer = New-RAGpsCiIndex -Rows $pp.Rows -Key '_peerKey' -Columns $pp.Columns }
+    if ($null -eq $Link) { $Link = Get-RAGpsCiIndexOnce -Query $Plan.Body -Name '_ciLink' -Key '_ciKey' }
+    if ($null -eq $Peer) { $Peer = Get-RAGpsCiIndexOnce -Query $Plan.Body -Name '_ciPeer' -Key '_peerKey' }
     # (log lines only: the progress record stays the report's own -- one record per execution, the producer reads it)
     $tk = $null
     if (Get-Command -Name New-RAProgressTicker -ErrorAction SilentlyContinue) {

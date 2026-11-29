@@ -427,7 +427,10 @@ function Get-SIDataCiFindingHashRangeSql {
     #>
     param([Parameter(Mandatory)][string]$Alias, [Parameter(Mandatory)][string]$Table, [Parameter(Mandatory)][string]$Key,
           [Parameter(Mandatory)][string[]]$Names, [Parameter(Mandatory)][ValidateSet('#skh', '#tkh')][string]$Into,
-          [Parameter(Mandatory)][long]$After, [Parameter(Mandatory)][long]$Upto, [string]$Where = '')
+          [Parameter(Mandatory)][long]$After, [Parameter(Mandatory)][long]$Upto, [string]$Where = '',
+          # #1469 MEASUREMENT ONLY: each statement's time in microseconds, answered as ONE row (Tc copy, Tj run fields out, Th
+          # hash, Ti into the hash table) -- the same statements, the same rows; the caller reads it in mode 'reader'
+          [switch]$Timed)
     $fields = @(Get-SIDataCiFindingRunFields)
     $cols = @($Names | Where-Object { $_ -notin 'CollectionTime', 'DocJson' })
     $part = { param([string]$c) 'CASE WHEN {0}.[{1}] IS NULL THEN 0x00 ELSE 0x01 + CAST(DATALENGTH({0}.[{1}]) AS binary(4)) + CAST({0}.[{1}] AS varbinary(max)) END' -f $Alias, $c }
@@ -438,9 +441,13 @@ function Get-SIDataCiFindingHashRangeSql {
     $fCol = (@(for ($i = 1; $i -le $fields.Count; $i++) { 'F{0}' -f $i }) -join ', ')
     $fVal = (@(for ($i = 1; $i -le $fields.Count; $i++) { 'CASE WHEN CHARINDEX(N''"{0}"'', {1}) > 0 THEN 1 ELSE 0 END' -f $fields[$i - 1], $doc0 }) -join ', ')
     $sb = New-Object System.Text.StringBuilder
+    # (-Timed: a clock read after each statement -- SET never changes a row)
+    $tick = { param([string]$v) if ($Timed) { [void]$sb.AppendLine(('SET {0} = DATEDIFF_BIG(MICROSECOND, @ht0, SYSUTCDATETIME()); SET @ht0 = SYSUTCDATETIME();' -f $v)) } }
+    if ($Timed) { [void]$sb.AppendLine('DECLARE @ht0 datetime2(7) = SYSUTCDATETIME(), @htc bigint = 0, @htj bigint = 0, @hth bigint = 0, @hti bigint = 0;') }
     [void]$sb.AppendLine("IF OBJECT_ID('tempdb..#hd') IS NOT NULL DROP TABLE #hd;")
     [void]$sb.AppendLine(('CREATE TABLE #hd (K BIGINT NOT NULL PRIMARY KEY, J INT NOT NULL, {0}, D NVARCHAR(MAX) COLLATE DATABASE_DEFAULT NULL, H BINARY(32) NULL);' -f $fDef))
     [void]$sb.AppendLine(('INSERT #hd (K, J, {0}, D) SELECT {1}.[{2}], CASE WHEN {3} IS NULL THEN 0 ELSE ISJSON({3}) END, {4}, {3} FROM {5} AS {1} WHERE {6};' -f $fCol, $Alias, $Key, $doc0, $fVal, $Table, $range))
+    & $tick '@htc'
     # the run fields out in ONE update of the rows that name one (each document rewritten once): the chain of the one
     # expression, its conditions read from the flags (no document read for them)
     $chain = 'D'; $any = @()
@@ -449,11 +456,15 @@ function Get-SIDataCiFindingHashRangeSql {
         $any += ('F{0} = 1' -f $i)
     }
     [void]$sb.AppendLine(('UPDATE #hd SET D = {0} WHERE J = 1 AND ({1});' -f $chain, ($any -join ' OR ')))
+    & $tick '@htj'
     $expr = 'HASHBYTES(''SHA2_256'', ' + ((@(@($cols | ForEach-Object { & $part $_ }) + 'CASE WHEN d.D IS NULL THEN 0x00 ELSE 0x01 + CAST(d.D AS varbinary(max)) END')) -join ' + ') + ')'
     [void]$sb.AppendLine(('UPDATE d SET H = {0} FROM #hd AS d JOIN {1} AS {2} ON {2}.[{3}] = d.K;' -f $expr, $Table, $Alias, $Key))
+    & $tick '@hth'
     if ($Into -eq '#skh') { [void]$sb.AppendLine('INSERT #skh (StageId, H, C) SELECT K, H, H FROM #hd;') }
     else { [void]$sb.AppendLine('INSERT #tkh (CiFindingId, H) SELECT K, H FROM #hd;') }
+    & $tick '@hti'
     [void]$sb.Append('DROP TABLE #hd;')
+    if ($Timed) { [void]$sb.Append("`nSELECT @htc AS Tc, @htj AS Tj, @hth AS Th, @hti AS Ti;") }
     $sb.ToString()
 }
 
@@ -660,7 +671,10 @@ function Invoke-SIDataCiFindingSwap {
           # what the mark names (the collection's time, for a person reading it)
           [string]$CollectionText = '',
           # tests only: stop after this many write ranges, as a run that ends part-way
-          [int]$StopAfterRanges = 0)
+          [int]$StopAfterRanges = 0,
+          # #1469 MEASUREMENT ONLY: { param([string]$Part, [double]$Seconds, [long]$Rows) } -- each part of the replace once,
+          # after the replace (its seconds summed over the ranges); never changes a row, never called on a seam without sessions
+          [scriptblock]$PartTime = $null)
     if ($Invoke.PSObject.Properties['SIRangeFirstTake'] -and [long]$Invoke.SIRangeFirstTake -gt 0) { $FirstSize = [long]$Invoke.SIRangeFirstTake }
     $session = $Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo
     if (-not $session) { return [long](& $Invoke (Get-SIDataCiFindingSwapSql -SubCi:$SubCi -Category:$Category -ContentHash:$ContentHash -Full:$Full) @{ Expected = [string]$Expected } 'scalar') }
@@ -682,16 +696,29 @@ function Invoke-SIDataCiFindingSwap {
         # a kept row: its source record from its staged row ONLY where the record's text differs (#1116, owner 2026-11-05:
         # the run's time is no longer inside the record -- an unchanged finding's record is never rewritten); the run's time
         # (the CollectionTime column) and its hash where they differ, without touching the record
+        # #1469 (measured 2026-11-28: the two writes below each compared every kept row's record with its staged one, ~55 % of
+        # the replace at 150,000 rows): the record is compared ONCE, inside the range's transaction, into #rkeep.D -- 1 = the
+        # first write's own condition is true, else 0 -- and the writes read the flag. The same rows: the second write's record
+        # condition (equal lengths, and NULL or equal bytes) is true exactly where the first one's is not (two NULLs: neither
+        # differs); a row the first write rewrote has the staged time and hash after it, so the second never took it either.
+        # Joined by seeks (#rkeep is keyed on CiFindingId; a range holds a part of the stored rows, never read whole per range).
         $keep = @'
+UPDATE k SET D = CASE WHEN ISNULL(DATALENGTH(f.DocJson), -1) <> ISNULL(DATALENGTH(s.DocJson), -1) OR CAST(f.DocJson AS varbinary(max)) <> CAST(s.DocJson AS varbinary(max)) THEN 1 ELSE 0 END /* one-statement-ok: writes #rkeep, this hash range's rows only */
+FROM #rkeep AS k JOIN sidata.CiFinding AS f ON f.CiFindingId = k.CiFindingId JOIN sidata.CiFindingStage AS s ON s.StageId = k.StageId
+OPTION (LOOP JOIN);
+SET @tk0 = DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()); SET @t0 = SYSUTCDATETIME();
 UPDATE f SET CollectionTime = s.CollectionTime, DocJson = s.DocJson, ContentHash = k.C /* one-statement-ok: one hash range (#rkeep holds this range's rows only) */
 FROM sidata.CiFinding AS f JOIN #rkeep AS k ON k.CiFindingId = f.CiFindingId JOIN sidata.CiFindingStage AS s ON s.StageId = k.StageId
-WHERE ISNULL(DATALENGTH(f.DocJson), -1) <> ISNULL(DATALENGTH(s.DocJson), -1) OR CAST(f.DocJson AS varbinary(max)) <> CAST(s.DocJson AS varbinary(max));
+WHERE k.D = 1
+OPTION (LOOP JOIN);
 SET @w = @@ROWCOUNT;
+SET @tk1 = DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()); SET @t0 = SYSUTCDATETIME();
 UPDATE f SET CollectionTime = s.CollectionTime, ContentHash = k.C /* one-statement-ok: one hash range (#rkeep holds this range's rows only) */
 FROM sidata.CiFinding AS f JOIN #rkeep AS k ON k.CiFindingId = f.CiFindingId JOIN sidata.CiFindingStage AS s ON s.StageId = k.StageId
-WHERE (f.CollectionTime <> s.CollectionTime OR f.ContentHash IS NULL OR f.ContentHash <> k.C)
-  AND ISNULL(DATALENGTH(f.DocJson), -1) = ISNULL(DATALENGTH(s.DocJson), -1) AND (f.DocJson IS NULL OR CAST(f.DocJson AS varbinary(max)) = CAST(s.DocJson AS varbinary(max)));
+WHERE k.D = 0 AND (f.CollectionTime <> s.CollectionTime OR f.ContentHash IS NULL OR f.ContentHash <> k.C)
+OPTION (LOOP JOIN);
 SET @w += @@ROWCOUNT;
+SET @tk2 = DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()); SET @t0 = SYSUTCDATETIME();
 '@
     }
     $hex = { param($b) if ($null -eq $b -or $b -is [System.DBNull]) { $null } else { '0x' + ([BitConverter]::ToString([byte[]]$b)).Replace('-', '') } }
@@ -705,6 +732,17 @@ SET @w += @@ROWCOUNT;
     # staged rows placed, said and recorded every few minutes -- through the step's seam (its own short call, not this session).
     $tick = $null
     if (Get-Command -Name New-SIStepProgressTicker -ErrorAction SilentlyContinue) { $tick = New-SIStepProgressTicker -What 'v3 model    : findings per CI: replace' -Unit 'staged ids hashed' -Total -1 -Invoke $Invoke -Log $Log }
+    # #1469 MEASUREMENT: each part's seconds and rows, summed over the ranges (said after the replace, never inside it)
+    $swpPartAcc = [ordered]@{}
+    $addPart = { param([string]$n, [double]$s, [long]$r) if (-not $swpPartAcc.Contains($n)) { $swpPartAcc[$n] = @{ S = 0.0; R = 0L } }; $swpPartAcc[$n].S += $s; if ($r -gt 0) { $swpPartAcc[$n].R += $r } }
+    $addHashParts = {
+        param([string]$what, $row)
+        if ($null -eq $row) { return }
+        & $addPart ($what + ': copy documents') ([double]$row['Tc'] / 1e6) 0
+        & $addPart ($what + ': run fields out') ([double]$row['Tj'] / 1e6) 0
+        & $addPart ($what + ': hash') ([double]$row['Th'] / 1e6) 0
+        & $addPart ($what + ': into the hash table') ([double]$row['Ti'] / 1e6) 0
+    }
     $onSession = {
         param($Run)
         $lock = [int](& $Run "DECLARE @l int; EXEC @l = sp_getapplock @Resource = N'si-cifinding-swap', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 0; SELECT @l;" 'scalar')
@@ -720,17 +758,23 @@ SET @w += @@ROWCOUNT;
             while ($after -lt $hi) {
                 $upto = [long][Math]::Min([double]$hi, [double]$after + [double]$size)
                 $sw = [Diagnostics.Stopwatch]::StartNew()
+                $sideName = $(if ($side.A -eq 's') { 'hash staged' } else { 'hash stored' })
                 if ($side.A -eq 't' -and -not $byAll -and -not $Full) {
                     # a stored row's content hash is read where it has one; only a row without one has it worked out (in steps)
+                    $sw1 = [Diagnostics.Stopwatch]::StartNew()
                     & $Run ("INSERT #tkh (CiFindingId, H) SELECT t.CiFindingId, t.ContentHash FROM sidata.CiFinding AS t WHERE t.ContentHash IS NOT NULL AND t.CiFindingId > {0} AND t.CiFindingId <= {1};" -f $after, $upto) 'none'
-                    & $Run (Get-SIDataCiFindingHashRangeSql -Alias 't' -Table 'sidata.CiFinding' -Key 'CiFindingId' -Names $names -Into '#tkh' -After $after -Upto $upto -Where 't.ContentHash IS NULL') 'none'
+                    & $addPart 'hash stored: read the stored hash' $sw1.Elapsed.TotalSeconds 0
+                    $hr = @(& $Run (Get-SIDataCiFindingHashRangeSql -Alias 't' -Table 'sidata.CiFinding' -Key 'CiFindingId' -Names $names -Into '#tkh' -After $after -Upto $upto -Where 't.ContentHash IS NULL' -Timed) 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+                    & $addHashParts 'hash stored, no stored hash' $hr
                 } elseif (-not $byAll) {
                     # the content hash of the staged side, or (the weekly check) of every stored row: in steps, each document read once
-                    & $Run (Get-SIDataCiFindingHashRangeSql -Alias $side.A -Table $side.Tbl -Key $side.Key -Names $names -Into $side.Into -After $after -Upto $upto) 'none'
+                    $hr = @(& $Run (Get-SIDataCiFindingHashRangeSql -Alias $side.A -Table $side.Tbl -Key $side.Key -Names $names -Into $side.Into -After $after -Upto $upto -Timed) 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+                    & $addHashParts $sideName $hr
                 } else {
                     # the staged side; the stored side by every column, or (the weekly check) by its content worked out from its data
                     & $Run ("INSERT {0} ({1}, {2}) SELECT {3}.{1}, {4} FROM {5} AS {3}{6} WHERE {3}.{1} > {7} AND {3}.{1} <= {8};" -f $side.Into, $side.Key, $side.Cols, $side.A, $side.Sel, $side.Tbl, $side.Apply, $after, $upto) 'none'
                 }
+                & $addPart $sideName $sw.Elapsed.TotalSeconds 0
                 $after = $upto
                 if ($tick) { $null = Step-SIStepProgressTicker -Ticker $tick -Done ([long]($after - $lo0)) }
                 $size = & $nextSize $size $sw.ElapsedMilliseconds
@@ -755,37 +799,53 @@ SELECT (SELECT COUNT_BIG(*) FROM sidata.CiFindingStage) AS Staged, (SELECT ISNUL
         if ($tick) { Set-SIStepProgressTickerPhase -Ticker $tick -Unit 'staged rows placed' -Total ([long]$exp) }
         while ($true) {
             $lop = ''; if ($hasLo) { $lop = ' WHERE u.H > ' + $lo }
+            $swb = [Diagnostics.Stopwatch]::StartNew()
             $bd = @(& $Run ("SELECT MAX(x.k) AS Hi, COUNT_BIG(*) AS N FROM (SELECT TOP ({0}) u.H AS k FROM (SELECT H FROM #skh UNION ALL SELECT H FROM #tkh) AS u{1} ORDER BY u.H) AS x;" -f $take, $lop) 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+            & $addPart 'range bounds' $swb.Elapsed.TotalSeconds 0
             $hiHex = & $hex $bd['Hi']; $last = ($null -eq $hiHex) -or ([long]$bd['N'] -lt $take)
             $p = ''; if ($hasLo) { $p += ' AND H > ' + $lo }; if (-not $last) { $p += ' AND H <= ' + $hiHex }
             $i++
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $r = @(& $Run @"
 SET XACT_ABORT ON;
+DECLARE @t0 datetime2(7) = SYSUTCDATETIME(), @tm bigint = 0, @td bigint = 0, @tk0 bigint = 0, @tk1 bigint = 0, @tk2 bigint = 0, @ti bigint = 0, @tc bigint = 0;
 IF OBJECT_ID('tempdb..#rs') IS NOT NULL DROP TABLE #rs; IF OBJECT_ID('tempdb..#rt') IS NOT NULL DROP TABLE #rt;
 IF OBJECT_ID('tempdb..#rdel') IS NOT NULL DROP TABLE #rdel; IF OBJECT_ID('tempdb..#rins') IS NOT NULL DROP TABLE #rins; IF OBJECT_ID('tempdb..#rkeep') IS NOT NULL DROP TABLE #rkeep;
 SELECT StageId, H, C, ROW_NUMBER() OVER (PARTITION BY H ORDER BY StageId) AS Rn INTO #rs FROM #skh WHERE 1 = 1$p;
 SELECT CiFindingId, H, ROW_NUMBER() OVER (PARTITION BY H ORDER BY CiFindingId) AS Rn INTO #rt FROM #tkh WHERE 1 = 1$p;
 SELECT t.CiFindingId INTO #rdel FROM #rt AS t WHERE NOT EXISTS (SELECT 1 FROM #rs AS k WHERE k.H = t.H AND k.Rn = t.Rn);
 SELECT k.StageId, k.C INTO #rins FROM #rs AS k WHERE NOT EXISTS (SELECT 1 FROM #rt AS t WHERE t.H = k.H AND t.Rn = k.Rn);
-SELECT t.CiFindingId, k.StageId, k.C INTO #rkeep FROM #rt AS t JOIN #rs AS k ON k.H = t.H AND k.Rn = t.Rn;
+SELECT t.CiFindingId, k.StageId, k.C, CONVERT(bit, NULL) AS D INTO #rkeep FROM #rt AS t JOIN #rs AS k ON k.H = t.H AND k.Rn = t.Rn;
+CREATE UNIQUE CLUSTERED INDEX CX_rkeep ON #rkeep (CiFindingId);
 DECLARE @d BIGINT = (SELECT COUNT_BIG(*) FROM #rdel), @i BIGINT = (SELECT COUNT_BIG(*) FROM #rins), @k BIGINT = (SELECT COUNT_BIG(*) FROM #rkeep), @w BIGINT = 0, @x BIGINT;
+SET @tm = DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()); SET @t0 = SYSUTCDATETIME();
 BEGIN TRAN;
 DELETE f FROM sidata.CiFinding AS f JOIN #rdel AS d ON d.CiFindingId = f.CiFindingId /* one-statement-ok: one hash range (#rdel holds this range's rows only) */;
 SET @x = @@ROWCOUNT;
 IF @x <> @d BEGIN ROLLBACK; THROW 51000, N'the findings per CI changed while they were replaced -- this part is kept as it was and the next run finishes the replace', 1; END
+SET @td = DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()); SET @t0 = SYSUTCDATETIME();
 $keep
 INSERT sidata.CiFinding ($insCols)
 SELECT $insVals FROM sidata.CiFindingStage AS s JOIN #rins AS i ON i.StageId = s.StageId
 ORDER BY s.StageId;
 SET @x = @@ROWCOUNT;
 IF @x <> @i BEGIN ROLLBACK; THROW 51000, N'the staged findings per CI changed while they were replaced -- this part is kept as it was and the next run finishes the replace', 1; END
+SET @ti = DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()); SET @t0 = SYSUTCDATETIME();
 COMMIT;
+SET @tc = DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME());
 DROP TABLE #rs; DROP TABLE #rt; DROP TABLE #rdel; DROP TABLE #rins; DROP TABLE #rkeep;
-SELECT @d AS D, @i AS I, @k AS K, @w AS W;
+SELECT @d AS D, @i AS I, @k AS K, @w AS W, @tm AS Tm, @td AS Td, @tk0 AS Tk0, @tk1 AS Tk1, @tk2 AS Tk2, @ti AS Ti, @tc AS Tc;
 "@ 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
             $ms = $sw.ElapsedMilliseconds
             foreach ($q in 'D', 'I', 'K', 'W') { $tot[$q] += [long]$r[$q] }
+            & $addPart 'range: match stored and staged' ([double]$r['Tm'] / 1e6) ([long]$r['D'] + [long]$r['I'] + [long]$r['K'])
+            & $addPart 'range: remove' ([double]$r['Td'] / 1e6) ([long]$r['D'])
+            & $addPart 'range: keep, records compared' ([double]$r['Tk0'] / 1e6) ([long]$r['K'])
+            & $addPart 'range: keep, record rewritten' ([double]$r['Tk1'] / 1e6) ([long]$r['W'])
+            & $addPart 'range: keep, time and hash' ([double]$r['Tk2'] / 1e6) ([long]$r['K'])
+            & $addPart 'range: add' ([double]$r['Ti'] / 1e6) ([long]$r['I'])
+            & $addPart 'range: commit' ([double]$r['Tc'] / 1e6) 0
+            & $addPart 'range: whole command' ($ms / 1000.0) 0
             & $logFn 'INFO' ('v3 model    : findings per CI: swap -- range {0}: {1:N0} removed, {2:N0} kept ({3:N0} rewritten), {4:N0} added -- {5:N1} s' -f $i, [long]$r['D'], [long]$r['K'], [long]$r['W'], [long]$r['I'], ($ms / 1000.0))
             if ($tick) { $null = Step-SIStepProgressTicker -Ticker $tick -Done ([long]($tot.K + $tot.I)) }
             if ($last) { break }
@@ -806,7 +866,11 @@ SELECT @d AS D, @i AS I, @k AS K, @w AS W;
     $hasMark = $false
     try { $hasMark = ([string](& $Invoke "SELECT CASE WHEN OBJECT_ID('sidata.ViewState') IS NOT NULL THEN 1 ELSE 0 END;" @{} 'scalar') -eq '1') } catch { $hasMark = $false }
     if (-not $hasMark) { return [long](& $Invoke (Get-SIDataCiFindingSwapSql -SubCi:$SubCi -Category:$Category -ContentHash:$ContentHash -Full:$Full) @{ Expected = [string]$Expected } 'scalar') }
-    [long](& $Invoke $null $null 'session' $onSession)
+    try { [long](& $Invoke $null $null 'session' $onSession) }
+    finally {
+        # #1469 each part's time (also of a replace that stopped part-way: what it took until then) -- measurement only
+        if ($PartTime) { foreach ($pn in @($swpPartAcc.Keys)) { try { $null = & $PartTime $pn ([double]$swpPartAcc[$pn].S) ([long]$swpPartAcc[$pn].R) } catch { } } }
+    }
 }
 
 function Get-SIDataCiFindingSwapOpenSql {
@@ -1900,7 +1964,11 @@ function Invoke-SIDataCiFindingFromDbRanged {
             if ($nf -and (Use-SIDataFindingNarrow -Invoke $Invoke -CollectionId $cid -Log $Log)) { $fill = $nf }
         }
         # #1319 on: the carried findings already have their work row -- the fill reads only the others
-        if ($csWorkOn -and [string]$csWork.Build -eq 'changed-set') { $fill = Get-SIDataCiWorkChangedSetFill -Fill $fill }
+        if ($csWorkOn -and [string]$csWork.Build -eq 'changed-set') {
+            # #1479 one model on: the carried ones are left out by their pairs (set-based, the range's own keys); off: as before
+            $fromCarry = $false; if ($csWork.PSObject.Properties['OneModel']) { $fromCarry = [bool]$csWork.OneModel }
+            $fill = Get-SIDataCiWorkChangedSetFill -Fill $fill -FromCarry:$fromCarry
+        }
         $size = [Math]::Max(1L, $FillTake); $workersNow = $maxWorkers; $lastMs = 0L
         $total = [Math]::Max(0L, $hi - $after); $start = $after
         $clock = [Diagnostics.Stopwatch]::StartNew(); $said = [double]0
@@ -2260,7 +2328,15 @@ function Invoke-SIDataCiSync {
             $hashOn = $false; $fullDue = $false
             try { $hashOn = ([string](& $Invoke (Get-SIDataCiFindingContentHashCheckSql) @{} 'scalar') -eq '1') } catch { $hashOn = $false }
             if ($hashOn) { try { $fullDue = ([string](& $Invoke (Get-SIDataCiFindingFullDueSql) @{ Days = [string]$script:SIDataCiFindingFullDays } 'scalar') -ne '0') } catch { $fullDue = $true } }
-            [void](Invoke-SIDataCiFindingSwap -Invoke $Invoke -Expected ([long]$nF) -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -ContentHash:$hashOn -Full:$fullDue -Log $Log -CollectionText ([string]$timeText))
+            # #1469 MEASUREMENT: each part of the replace as its own phase row ('findings per CI: swap -- <part>'), with its own
+            # seconds -- the phase 'findings per CI: swap' below keeps its meaning (the whole replace)
+            # (through the data sync's own phase writer, -PartSeconds: its database and job; a caller's two-parameter timer
+            # without it is not called for the parts)
+            $swapPart = $null
+            if ($Phase -and $Phase.Ast.ParamBlock -and @($Phase.Ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'PartSeconds' }).Count) {
+                $swapPart = { param([string]$Part, [double]$Seconds, [long]$Rows) & $ph ('findings per CI: swap -- ' + $Part) $(if ($Rows -gt 0) { $Rows } else { -1L }) $Seconds }
+            }
+            [void](Invoke-SIDataCiFindingSwap -Invoke $Invoke -Expected ([long]$nF) -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -ContentHash:$hashOn -Full:$fullDue -Log $Log -CollectionText ([string]$timeText) -PartTime $swapPart)
             if ($hashOn -and $fullDue) { try { [void](& $Invoke (Get-SIDataCiFindingFullMarkSql) @{} 'scalar') } catch { & $Log 'WARN' ("v3 model    : the weekly full swap of the findings per CI ran, its mark was not set ({0}) -- the next run does it again" -f $_.Exception.Message) } }
             & $ph 'findings per CI: swap' ([long]$nF)
             try { Clear-SIDataCiStage -Invoke $Invoke -Table 'sidata.CiFindingStage' } catch { }

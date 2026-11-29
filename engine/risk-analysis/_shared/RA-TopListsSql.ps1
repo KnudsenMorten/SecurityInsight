@@ -178,7 +178,7 @@ function Get-RATopSetupSql {
     @'
 IF OBJECT_ID('tempdb..#ra') IS NOT NULL DROP TABLE #ra;
 CREATE TABLE #ra (
-    FindingId bigint NOT NULL PRIMARY KEY, RaSort float NULL, RaSeq bigint NOT NULL,
+    FindingId bigint NOT NULL PRIMARY KEY, RaSort float NULL, RaSeq bigint NOT NULL, RaDedup binary(16) NULL,
     WT nvarchar(max) NULL, UT nvarchar(max) NULL, W float NULL, U float NULL,
     Sev nvarchar(max) NULL, Tier nvarchar(max) NULL, Dom nvarchar(max) NULL, Cat nvarchar(max) NULL, Sub nvarchar(max) NULL,
     CName nvarchar(max) NULL, CId nvarchar(max) NULL, CmName nvarchar(max) NULL, CmCrit nvarchar(max) NULL,
@@ -255,10 +255,10 @@ CASE WHEN c.CId IS NULL THEN N''
     @"
 SET NOCOUNT ON; SET XACT_ABORT ON;
 $(Get-RATopWsDeclare)
-INSERT #ra (FindingId, RaSort, RaSeq, WT, UT, Sev, Tier, Dom, Cat, Sub, CName, CId, CmName, CmCrit, CmId, CmSens, MD,
+INSERT #ra (FindingId, RaSort, RaSeq, RaDedup, WT, UT, Sev, Tier, Dom, Cat, Sub, CName, CId, CmName, CmCrit, CmId, CmSens, MD,
             AName, AKey, AKeyH, ANH, ANUH, CKeyH, BucketH, KSev, KDom, KRep, KKpi, KTier, KIac, KIacStr,
             PCve, PGiven, PUid, PUpd, PDev, Odd, KH, PTripleH, PUidUH, PDevUH)
-SELECT x.FindingId, x.RaSort, x.RaSeq, x.WT, x.UT, x.Sev, x.Tier, x.Dom, x.Cat, x.Sub, x.CName, x.CId, x.CmName, x.CmCrit, x.CmId, x.CmSens, x.MD,
+SELECT x.FindingId, x.RaSort, x.RaSeq, x.RaDedup, x.WT, x.UT, x.Sev, x.Tier, x.Dom, x.Cat, x.Sub, x.CName, x.CId, x.CmName, x.CmCrit, x.CmId, x.CmSens, x.MD,
        x.AName, x.AKey, x.AKeyH, x.ANH, x.ANUH, x.CKeyH, x.BucketH, x.KSev, x.KDom, x.KRep, x.KKpi, x.KTier, x.KIac, x.KIacStr,
        x.PCve, x.PGiven, x.PUid, x.PUpd, x.PDev, x.Odd,
        $(Get-RATopKeyExpr -Cols @('x.KSev', 'x.KDom', 'x.KRep', 'x.KKpi', 'x.KTier', 'x.KIac', 'CONVERT(nvarchar(1), x.KIacStr)')),
@@ -266,7 +266,7 @@ SELECT x.FindingId, x.RaSort, x.RaSeq, x.WT, x.UT, x.Sev, x.Tier, x.Dom, x.Cat, 
        CASE WHEN x.PCve = 1 AND x.PUid <> N'' THEN HASHBYTES('SHA2_256', UPPER(x.PUid)) END,
        CASE WHEN x.PCve = 1 AND x.PDev <> N'' THEN HASHBYTES('SHA2_256', UPPER(x.PDev)) END
 FROM (
-SELECT f.FindingId, f.RaSort, f.RaSeq, c.WT, c.UT, c.Sev, c.Tier, c.Dom, c.Cat, c.Sub, c.CName, c.CId, c.CmName, c.CmCrit, c.CmId, c.CmSens, c.MD,
+SELECT f.FindingId, f.RaSort, f.RaSeq, f.RaDedup, c.WT, c.UT, c.Sev, c.Tier, c.Dom, c.Cat, c.Sub, c.CName, c.CId, c.CmName, c.CmCrit, c.CmId, c.CmSens, c.MD,
        d.AName, d.AKey, HASHBYTES('SHA2_256', d.AKey) AS AKeyH, HASHBYTES('SHA2_256', d.AName) AS ANH, HASHBYTES('SHA2_256', UPPER(d.AName)) AS ANUH,
        HASHBYTES('SHA2_256', UPPER(c.CId)) AS CKeyH, HASHBYTES('SHA2_256', $bucket) AS BucketH,
        $($sx[$idx[$k.KSev]]) AS KSev, $($sx[$idx[$k.KDom]]) AS KDom, $($sx[$idx[$k.KRep]]) AS KRep, $($sx[$idx[$k.KKpi]]) AS KKpi, $($sx[$idx[$k.KTier]]) AS KTier, $iacS AS KIac,
@@ -308,7 +308,7 @@ function Get-RATopPrepareSql {
     $pick = if ($Collapse) {
         @'
 IF OBJECT_ID('tempdb..#keep') IS NOT NULL DROP TABLE #keep;
-SELECT x.FindingId INTO #keep FROM (SELECT FindingId, ROW_NUMBER() OVER (PARTITION BY AKeyH, BucketH ORDER BY RaSort DESC, RaSeq) AS Rn FROM #ra WHERE AKeyH IS NOT NULL) x WHERE x.Rn = 1;
+SELECT x.FindingId INTO #keep FROM (SELECT FindingId, ROW_NUMBER() OVER (PARTITION BY AKeyH, BucketH ORDER BY RaSort DESC, RaDedup, RaSeq) AS Rn FROM #ra WHERE AKeyH IS NOT NULL) x WHERE x.Rn = 1;
 CREATE UNIQUE CLUSTERED INDEX CX_keep ON #keep (FindingId);
 '@
     } else { '' }
@@ -327,8 +327,8 @@ END
     @"
 SET NOCOUNT ON; SET XACT_ABORT ON;
 $kept
-CREATE INDEX IX_ra_Asset ON #ra (AKeyH, RaSort DESC, RaSeq) INCLUDE (W, U, Dom) WHERE Kept = 1;
-CREATE INDEX IX_ra_Conf ON #ra (CKeyH, RaSort DESC, RaSeq) INCLUDE (W, U, ANH, ANUH) WHERE Kept = 1;
+CREATE INDEX IX_ra_Asset ON #ra (AKeyH, RaSort DESC, RaDedup, RaSeq) INCLUDE (W, U, Dom) WHERE Kept = 1;
+CREATE INDEX IX_ra_Conf ON #ra (CKeyH, RaSort DESC, RaDedup, RaSeq) INCLUDE (W, U, ANH, ANUH) WHERE Kept = 1;
 SELECT COUNT_BIG(*) AS AllRows, SUM(CONVERT(bigint, Kept)) AS Kept, SUM(CASE WHEN AKeyH IS NULL THEN 1 ELSE 0 END) AS NoAsset FROM #ra;
 "@
 }
@@ -414,11 +414,11 @@ function Get-RATopAssetAggSql {
     @'
 SET NOCOUNT ON; SET XACT_ABORT ON;
 IF OBJECT_ID('tempdb..#aa') IS NOT NULL DROP TABLE #aa;
-SELECT a.AKeyH, a.Findings, a.SumU, a.SumW, f.RaSort AS FSort, f.RaSeq AS FSeq, f.AName, f.AKey, f.Tier,
+SELECT a.AKeyH, a.Findings, a.SumU, a.SumW, f.RaSort AS FSort, f.RaDedup AS FDed, f.RaSeq AS FSeq, f.AName, f.AKey, f.Tier,
        HASHBYTES('SHA2_256', ISNULL(f.Tier, N'')) AS TierH, CONVERT(int, NULL) AS TierKey
 INTO #aa
 FROM (SELECT AKeyH, COUNT_BIG(*) AS Findings, SUM(U) AS SumU, SUM(W) AS SumW FROM #ra WHERE Kept = 1 GROUP BY AKeyH) a
-JOIN (SELECT AKeyH, RaSort, RaSeq, AName, AKey, Tier, ROW_NUMBER() OVER (PARTITION BY AKeyH ORDER BY RaSort DESC, RaSeq) AS Rn FROM #ra WHERE Kept = 1) f
+JOIN (SELECT AKeyH, RaSort, RaDedup, RaSeq, AName, AKey, Tier, ROW_NUMBER() OVER (PARTITION BY AKeyH ORDER BY RaSort DESC, RaDedup, RaSeq) AS Rn FROM #ra WHERE Kept = 1) f
   ON f.AKeyH = a.AKeyH AND f.Rn = 1;
 SELECT CONVERT(varchar(64), TierH, 2) AS H, MIN(ISNULL(Tier, N'')) AS T FROM #aa GROUP BY TierH;
 '@
@@ -433,19 +433,19 @@ function Get-RATopAssetsSql {
     param([int]$N = 50, [bool]$WithAi)
     $ai = if ($WithAi) {
         @'
-, (SELECT TOP (1) r.CmId FROM #ra r WHERE r.AKeyH = t.AKeyH AND r.Kept = 1 AND r.CmId IS NOT NULL ORDER BY r.RaSort DESC, r.RaSeq) AS CmId
-, (SELECT TOP (1) r.CmSens FROM #ra r WHERE r.AKeyH = t.AKeyH AND r.Kept = 1 AND r.CmSens IS NOT NULL ORDER BY r.RaSort DESC, r.RaSeq) AS CmSens
+, (SELECT TOP (1) r.CmId FROM #ra r WHERE r.AKeyH = t.AKeyH AND r.Kept = 1 AND r.CmId IS NOT NULL ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS CmId
+, (SELECT TOP (1) r.CmSens FROM #ra r WHERE r.AKeyH = t.AKeyH AND r.Kept = 1 AND r.CmSens IS NOT NULL ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS CmSens
 '@
     } else { ', CONVERT(nvarchar(max), NULL) AS CmId, CONVERT(nvarchar(max), NULL) AS CmSens' }
     @"
 SET NOCOUNT ON; SET XACT_ABORT ON;
 UPDATE a SET TierKey = ISNULL(m.V, 99) FROM #aa a LEFT JOIN #tier m ON m.H = a.TierH;
 IF OBJECT_ID('tempdb..#ta') IS NOT NULL DROP TABLE #ta;
-SELECT TOP ($([int]$N)) ROW_NUMBER() OVER (ORDER BY TierKey, SumW DESC, SumU DESC, Findings DESC, FSort DESC, FSeq) AS Rk, *
-INTO #ta FROM #aa ORDER BY TierKey, SumW DESC, SumU DESC, Findings DESC, FSort DESC, FSeq;
+SELECT TOP ($([int]$N)) ROW_NUMBER() OVER (ORDER BY TierKey, SumW DESC, SumU DESC, Findings DESC, FSort DESC, FDed, FSeq) AS Rk, *
+INTO #ta FROM #aa ORDER BY TierKey, SumW DESC, SumU DESC, Findings DESC, FSort DESC, FDed, FSeq;
 SELECT t.Rk, t.AKey, t.AName, t.Tier, t.Findings, t.SumU, t.SumW, (SELECT COUNT_BIG(*) FROM #aa) AS Total
-, (SELECT TOP (1) r.CmName FROM #ra r WHERE r.AKeyH = t.AKeyH AND r.Kept = 1 AND r.CmName IS NOT NULL ORDER BY r.RaSort DESC, r.RaSeq) AS CmName
-, (SELECT TOP (1) r.CmCrit FROM #ra r WHERE r.AKeyH = t.AKeyH AND r.Kept = 1 AND r.CmCrit IS NOT NULL ORDER BY r.RaSort DESC, r.RaSeq) AS CmCrit
+, (SELECT TOP (1) r.CmName FROM #ra r WHERE r.AKeyH = t.AKeyH AND r.Kept = 1 AND r.CmName IS NOT NULL ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS CmName
+, (SELECT TOP (1) r.CmCrit FROM #ra r WHERE r.AKeyH = t.AKeyH AND r.Kept = 1 AND r.CmCrit IS NOT NULL ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS CmCrit
 $ai
 FROM #ta t ORDER BY t.Rk;
 "@
@@ -460,8 +460,8 @@ function Get-RATopAssetItemsSql {
     $md = if ($WithAi) {
         @'
 UNION ALL
-SELECT 'L', x.Rk, x.RaSort, x.RaSeq, x.MD, CONVERT(nvarchar(max), NULL), CONVERT(nvarchar(max), NULL), CONVERT(nvarchar(max), NULL) FROM (
-    SELECT t.Rk, r.RaSort, r.RaSeq, r.MD, ROW_NUMBER() OVER (PARTITION BY t.Rk, HASHBYTES('SHA2_256', r.MD) ORDER BY r.RaSort DESC, r.RaSeq) AS Rn
+SELECT 'L', x.Rk, x.RaSort, x.RaDedup, x.RaSeq, x.MD, CONVERT(nvarchar(max), NULL), CONVERT(nvarchar(max), NULL), CONVERT(nvarchar(max), NULL) FROM (
+    SELECT t.Rk, r.RaSort, r.RaDedup, r.RaSeq, r.MD, ROW_NUMBER() OVER (PARTITION BY t.Rk, HASHBYTES('SHA2_256', r.MD) ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Rn
     FROM #ta t JOIN #ra r ON r.AKeyH = t.AKeyH AND r.Kept = 1
     WHERE r.MD IS NOT NULL AND CHARINDEX(N'http', r.MD COLLATE Latin1_General_BIN2) > 0) x WHERE x.Rn = 1
 '@
@@ -469,15 +469,15 @@ SELECT 'L', x.Rk, x.RaSort, x.RaSeq, x.MD, CONVERT(nvarchar(max), NULL), CONVERT
     @"
 SET NOCOUNT ON; SET XACT_ABORT ON;
 SELECT y.Kind, y.Rk, y.A, y.B, y.C, y.D FROM (
-SELECT 'D' AS Kind, x.Rk, x.RaSort, x.RaSeq, x.Dom AS A, CONVERT(nvarchar(max), NULL) AS B, CONVERT(nvarchar(max), NULL) AS C, CONVERT(nvarchar(max), NULL) AS D FROM (
-    SELECT t.Rk, r.RaSort, r.RaSeq, r.Dom, ROW_NUMBER() OVER (PARTITION BY t.Rk, HASHBYTES('SHA2_256', r.Dom) ORDER BY r.RaSort DESC, r.RaSeq) AS Rn
+SELECT 'D' AS Kind, x.Rk, x.RaSort, x.RaDedup, x.RaSeq, x.Dom AS A, CONVERT(nvarchar(max), NULL) AS B, CONVERT(nvarchar(max), NULL) AS C, CONVERT(nvarchar(max), NULL) AS D FROM (
+    SELECT t.Rk, r.RaSort, r.RaDedup, r.RaSeq, r.Dom, ROW_NUMBER() OVER (PARTITION BY t.Rk, HASHBYTES('SHA2_256', r.Dom) ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Rn
     FROM #ta t JOIN #ra r ON r.AKeyH = t.AKeyH AND r.Kept = 1 WHERE r.Dom IS NOT NULL) x WHERE x.Rn = 1
 UNION ALL
-SELECT 'I', x.Rk, x.RaSort, x.RaSeq, x.CName, x.CId, x.Cat, x.Sub FROM (
-    SELECT t.Rk, r.RaSort, r.RaSeq, r.CName, r.CId, r.Cat, r.Sub, ROW_NUMBER() OVER (PARTITION BY t.Rk ORDER BY r.RaSort DESC, r.RaSeq) AS Rn
+SELECT 'I', x.Rk, x.RaSort, x.RaDedup, x.RaSeq, x.CName, x.CId, x.Cat, x.Sub FROM (
+    SELECT t.Rk, r.RaSort, r.RaDedup, r.RaSeq, r.CName, r.CId, r.Cat, r.Sub, ROW_NUMBER() OVER (PARTITION BY t.Rk ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Rn
     FROM #ta t JOIN #ra r ON r.AKeyH = t.AKeyH AND r.Kept = 1) x WHERE x.Rn <= 12
 $md
-) y ORDER BY y.Rk, y.Kind, y.RaSort DESC, y.RaSeq;
+) y ORDER BY y.Rk, y.Kind, y.RaSort DESC, y.RaDedup, y.RaSeq;
 "@
 }
 
@@ -490,20 +490,20 @@ function Get-RATopFindingsSql {
     @"
 SET NOCOUNT ON; SET XACT_ABORT ON;
 IF OBJECT_ID('tempdb..#fa') IS NOT NULL DROP TABLE #fa;
-SELECT a.CKeyH, a.SumU, a.SumW, a.Aac, f.RaSort AS FSort, f.RaSeq AS FSeq, f.CId
+SELECT a.CKeyH, a.SumU, a.SumW, a.Aac, f.RaSort AS FSort, f.RaDedup AS FDed, f.RaSeq AS FSeq, f.CId
 INTO #fa
 FROM (SELECT CKeyH, SUM(U) AS SumU, SUM(W) AS SumW, COUNT(DISTINCT ANH) AS Aac FROM #ra WHERE Kept = 1 AND CKeyH IS NOT NULL GROUP BY CKeyH) a
-JOIN (SELECT CKeyH, RaSort, RaSeq, CId, ROW_NUMBER() OVER (PARTITION BY CKeyH ORDER BY RaSort DESC, RaSeq) AS Rn FROM #ra WHERE Kept = 1 AND CKeyH IS NOT NULL) f
+JOIN (SELECT CKeyH, RaSort, RaDedup, RaSeq, CId, ROW_NUMBER() OVER (PARTITION BY CKeyH ORDER BY RaSort DESC, RaDedup, RaSeq) AS Rn FROM #ra WHERE Kept = 1 AND CKeyH IS NOT NULL) f
   ON f.CKeyH = a.CKeyH AND f.Rn = 1;
 IF OBJECT_ID('tempdb..#tf') IS NOT NULL DROP TABLE #tf;
-SELECT TOP ($([int]$N)) ROW_NUMBER() OVER (ORDER BY SumW DESC, SumU DESC, Aac DESC, FSort DESC, FSeq) AS Rk, *
-INTO #tf FROM #fa ORDER BY SumW DESC, SumU DESC, Aac DESC, FSort DESC, FSeq;
+SELECT TOP ($([int]$N)) ROW_NUMBER() OVER (ORDER BY SumW DESC, SumU DESC, Aac DESC, FSort DESC, FDed, FSeq) AS Rk, *
+INTO #tf FROM #fa ORDER BY SumW DESC, SumU DESC, Aac DESC, FSort DESC, FDed, FSeq;
 SELECT t.Rk, t.CId, t.SumU, t.SumW, t.Aac
-, (SELECT TOP (1) r.CName FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.CName IS NOT NULL ORDER BY r.RaSort DESC, r.RaSeq) AS CName
-, (SELECT TOP (1) r.Cat FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.Cat IS NOT NULL ORDER BY r.RaSort DESC, r.RaSeq) AS Cat
-, (SELECT TOP (1) r.Sub FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.Sub IS NOT NULL ORDER BY r.RaSort DESC, r.RaSeq) AS Sub
-, (SELECT TOP (1) r.Sev FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.Sev IS NOT NULL ORDER BY r.RaSort DESC, r.RaSeq) AS Sev
-, (SELECT TOP (1) r.Dom FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.Dom IS NOT NULL ORDER BY r.RaSort DESC, r.RaSeq) AS Dom
+, (SELECT TOP (1) r.CName FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.CName IS NOT NULL ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS CName
+, (SELECT TOP (1) r.Cat FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.Cat IS NOT NULL ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Cat
+, (SELECT TOP (1) r.Sub FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.Sub IS NOT NULL ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Sub
+, (SELECT TOP (1) r.Sev FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.Sev IS NOT NULL ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Sev
+, (SELECT TOP (1) r.Dom FROM #ra r WHERE r.CKeyH = t.CKeyH AND r.Kept = 1 AND r.Dom IS NOT NULL ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Dom
 FROM #tf t ORDER BY t.Rk;
 "@
 }
@@ -518,8 +518,8 @@ function Get-RATopFindingItemsSql {
     $md = if ($WithAi) {
         @'
 UNION ALL
-SELECT 'L', x.Rk, x.RaSort, x.RaSeq, x.MD, CONVERT(float, NULL), CONVERT(int, NULL) FROM (
-    SELECT t.Rk, r.RaSort, r.RaSeq, r.MD, ROW_NUMBER() OVER (PARTITION BY t.Rk, HASHBYTES('SHA2_256', r.MD) ORDER BY r.RaSort DESC, r.RaSeq) AS Rn
+SELECT 'L', x.Rk, x.RaSort, x.RaDedup, x.RaSeq, x.MD, CONVERT(float, NULL), CONVERT(int, NULL) FROM (
+    SELECT t.Rk, r.RaSort, r.RaDedup, r.RaSeq, r.MD, ROW_NUMBER() OVER (PARTITION BY t.Rk, HASHBYTES('SHA2_256', r.MD) ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Rn
     FROM #tf t JOIN #ra r ON r.CKeyH = t.CKeyH AND r.Kept = 1
     WHERE r.MD IS NOT NULL AND CHARINDEX(N'http', r.MD COLLATE Latin1_General_BIN2) > 0) x WHERE x.Rn = 1
 '@
@@ -529,14 +529,14 @@ SET NOCOUNT ON; SET XACT_ABORT ON;
 ;WITH s AS (
     SELECT t.Rk, r.ANUH, SUM(r.W) AS S FROM #tf t JOIN #ra r ON r.CKeyH = t.CKeyH AND r.Kept = 1 GROUP BY t.Rk, r.ANUH),
 n AS (
-    SELECT t.Rk, r.ANUH, r.AName, ROW_NUMBER() OVER (PARTITION BY t.Rk, r.ANUH ORDER BY r.RaSort DESC, r.RaSeq) AS Rn FROM #tf t JOIN #ra r ON r.CKeyH = t.CKeyH AND r.Kept = 1),
+    SELECT t.Rk, r.ANUH, r.AName, ROW_NUMBER() OVER (PARTITION BY t.Rk, r.ANUH ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Rn FROM #tf t JOIN #ra r ON r.CKeyH = t.CKeyH AND r.Kept = 1),
 d AS (
     SELECT s.Rk, s.S, n.AName, DENSE_RANK() OVER (PARTITION BY s.Rk ORDER BY s.S DESC) AS Dr, COUNT(*) OVER (PARTITION BY s.Rk) AS Cnt
     FROM s JOIN n ON n.Rk = s.Rk AND n.ANUH = s.ANUH AND n.Rn = 1)
 SELECT y.Kind, y.Rk, y.A, y.B, y.C FROM (
-SELECT 'A' AS Kind, d.Rk, CONVERT(float, NULL) AS RaSort, CONVERT(bigint, NULL) AS RaSeq, d.AName AS A, d.S AS B, d.Cnt AS C FROM d WHERE d.Dr <= 5
+SELECT 'A' AS Kind, d.Rk, CONVERT(float, NULL) AS RaSort, CONVERT(binary(16), NULL) AS RaDedup, CONVERT(bigint, NULL) AS RaSeq, d.AName AS A, d.S AS B, d.Cnt AS C FROM d WHERE d.Dr <= 5
 $md
-) y ORDER BY y.Rk, y.Kind, y.RaSort DESC, y.RaSeq;
+) y ORDER BY y.Rk, y.Kind, y.RaSort DESC, y.RaDedup, y.RaSeq;
 "@
 }
 
@@ -578,7 +578,7 @@ UNION ALL
 SELECT 'F', f.PUid, f.PUpd, a.N, a.D FROM (
     SELECT r.PUidUH, COUNT_BIG(*) AS N, COUNT(DISTINCT r.PDevUH) AS D FROM #ra r JOIN #cyc c ON c.H = r.PTripleH
     WHERE r.PCve = 1 AND c.V = N'catchup' AND r.PUid <> N'' GROUP BY r.PUidUH) a
-JOIN (SELECT x.PUidUH, r2.PUid, r2.PUpd FROM (SELECT r.PUidUH, r.FindingId, ROW_NUMBER() OVER (PARTITION BY r.PUidUH ORDER BY r.RaSort DESC, r.RaSeq) AS Rn FROM #ra r JOIN #cyc c ON c.H = r.PTripleH
+JOIN (SELECT x.PUidUH, r2.PUid, r2.PUpd FROM (SELECT r.PUidUH, r.FindingId, ROW_NUMBER() OVER (PARTITION BY r.PUidUH ORDER BY r.RaSort DESC, r.RaDedup, r.RaSeq) AS Rn FROM #ra r JOIN #cyc c ON c.H = r.PTripleH
       WHERE r.PCve = 1 AND c.V = N'catchup' AND r.PUid <> N'') x INNER JOIN #ra r2 ON r2.FindingId = x.FindingId WHERE x.Rn = 1) f ON f.PUidUH = a.PUidUH;
 '@
 }
@@ -631,6 +631,22 @@ function Add-RATopLinks {
 #  THE PASS
 # ------------------------------------------------------------------------------------------------------------------
 
+function ConvertTo-RATopOrderSql {
+    <#
+        PURE. #1321 (S2, coordinator 2026-11-29): the Top lists break ties of equal score by the finding's own key (RaDedup, the
+        key a finding is kept once by) before the write order -- so a cut at 50 is the same run after run, whichever slice or
+        worker wrote a row -- ONLY once the findings' order index with that key is there (IX_Finding_RaOrderKey, built by the
+        index build job; $Stream.OrderKey). Until then every statement keeps TODAY's order (score, then the write order), the
+        same order the pager reads the rows in -- so the lists and the row-by-row pass agree in both states. -OrderKey $false:
+        the key taken out of every ORDER BY / ranking / index of the statement (its column stays, read by nothing).
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Sql, [bool]$OrderKey)
+    if ($OrderKey) { return $Sql }
+    $s = [regex]::Replace($Sql, '\b((?:[a-z]\.)?)RaSort DESC, \1RaDedup, \1RaSeq\b', '$1RaSort DESC, $1RaSeq')
+    $s = $s.Replace('FSort DESC, FDed, FSeq', 'FSort DESC, FSeq')
+    $s
+}
+
 function Invoke-RATopListsInSql {
     <#
         The Top -TopAssetsN assets, the Top -TopFindingsN findings and the key figures of the run's View rows, set-based in the
@@ -645,7 +661,7 @@ function Invoke-RATopListsInSql {
           [Parameter(Mandatory)][hashtable]$KpiState, $Progress = $null, [scriptblock]$Log, [double]$TargetSeconds = 20, [long]$FirstSpan = 200000)
     if (-not $Log) { $Log = { param($l, $m) } }
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
-    $out = [ordered]@{ Status = 'declined'; Why = ''; Rows = 0L; Assets = 0L; Kept = 0L; NoAsset = 0L; TopAssets = @(); TopFindings = @(); KpiState = $null; Seconds = 0.0; Ranges = 0; Variants = @() }
+    $out = [ordered]@{ Status = 'declined'; Why = ''; Rows = 0L; Assets = 0L; Kept = 0L; NoAsset = 0L; TopAssets = @(); TopFindings = @(); KpiState = $null; Seconds = 0.0; Ranges = 0; Variants = @(); Parts = [ordered]@{} }
     try {
         if ($null -eq $Stream -or -not ($Stream.Invoke -is [scriptblock])) { $out.Why = 'no database seam'; return [pscustomobject]$out }
         if ([string]$Stream.Grain -ne 'Detailed' -or [int]$Stream.CollectionId -le 0) { $out.Why = 'not a Detailed run with a collection'; return [pscustomobject]$out }
@@ -660,13 +676,22 @@ function Invoke-RATopListsInSql {
         $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue)
         $tick = ($null -ne $Progress) -and [bool](Get-Command -Name Step-SIStepProgressTicker -ErrorAction SilentlyContinue)
         $res = @{}
+        # #1470 MEASUREMENT ONLY: each statement's seconds (the rows read: summed over the ranges) -- never changes a value
+        $parts = $out.Parts
+        $psw = [System.Diagnostics.Stopwatch]::StartNew()
+        $lap = { param([string]$n) $parts[$n] = $(if ($parts.Contains($n)) { [double]$parts[$n] } else { 0.0 }) + $psw.Elapsed.TotalSeconds; $psw.Restart() }
         $onSession = {
             param($Run)
+            # #1321 every statement in the order the findings' index allows (ConvertTo-RATopOrderSql: today's until the key index is there)
+            $__runTop = $Run; $__okTop = [bool]$Stream.OrderKey
+            $Run = { param($Sql, $Mode) & $__runTop (ConvertTo-RATopOrderSql -Sql ([string]$Sql) -OrderKey $__okTop) $Mode }
             $rd = { param([string]$Sql) @(& $Run $Sql 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ } }
             $null = & $Run (Get-RATopSetupSql) 'nonquery'
+            & $lap 'work table'
             # ---- the rows, a FindingId range at a time (two seeks on the clustered key, never a count of the rows) ----
             $res.Step = 'reading the rows'
             $rg = @(& $rd ("SELECT MIN(FindingId) AS Lo, MAX(FindingId) AS Hi FROM sidata.Finding WHERE CollectionId = {0};" -f $cid)) | Select-Object -First 1
+            & $lap 'the id range'
             $lo = $null; $hi = $null
             if ($rg) { $lo = $rg['Lo']; $hi = $rg['Hi']; if ($lo -is [System.DBNull]) { $lo = $null }; if ($hi -is [System.DBNull]) { $hi = $null } }
             $rows = 0L; $odd = 0L
@@ -679,7 +704,9 @@ function Invoke-RATopListsInSql {
                     }
                     $to = [long][Math]::Min([double]$top, [double]$from + $span)
                     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                    $psw.Restart()
                     $r1 = @(& $rd (Get-RATopRangeSql -CollectionId $cid -Lo $from -Hi $to -Held $held -WithAi $WithAi -Variants $variants)) | Select-Object -First 1
+                    & $lap 'read the rows (every range)'
                     $sec = [Math]::Max(0.05, $sw.Elapsed.TotalSeconds); $lastMs = [long]$sw.ElapsedMilliseconds
                     $res.Ranges = [int]$res.Ranges + 1
                     if ($r1) { $rows += [long]$r1['N']; $odd += [long]$r1['Odd'] }
@@ -695,35 +722,52 @@ function Invoke-RATopListsInSql {
             if ($ViewRows -ge 0 -and $rows -ne $ViewRows) { $res.Why = ('{0} rows read, the run counted {1} (collection {2}, finding ids {3}..{4}, {5} range(s))' -f $rows, $ViewRows, $cid, $lo, $hi, [int]$res.Ranges); return }
             # ---- the scores: each distinct text through ConvertTo-RADouble ----
             $res.Step = 'the scores'
+            $psw.Restart()
             $nums = @(& $rd (Get-RATopNumberTextsSql))
+            & $lap 'scores: distinct texts'
             $pairs = @(foreach ($x in $nums) { @{ H = [string]$x['H']; V = (ConvertTo-RADouble -Value (ConvertFrom-RATopStoredValue -Text $x['T'] -AsJsonNumber $true) -Default 0.0) } })
+            & $lap 'scores: turned into numbers'
             $null = & $Run (Get-RATopMapInsertSql -Table 'num' -SqlType 'float' -Pairs $pairs -Bits) 'nonquery'
+            & $lap 'scores: mapping sent'
             $null = & $Run (Get-RATopApplyNumbersSql) 'nonquery'
+            & $lap 'scores: applied to every row'
             $p = @(& $rd (Get-RATopPrepareSql -Collapse $Collapse)) | Select-Object -First 1
+            & $lap 'collapse and indexes'
             if ($p) { $res.Kept = [long]$p['Kept']; $res.NoAsset = [long]$p['NoAsset'] }
             # ---- the assets ----
             $res.Step = 'the assets'
             $tiers = @(& $rd (Get-RATopAssetAggSql))
+            & $lap 'assets: every asset summed'
             $tp = @(foreach ($x in $tiers) { @{ H = [string]$x['H']; V = [long](Get-RATopTierSortKey -Text ([string]$x['T'])) } })
             $null = & $Run (Get-RATopMapInsertSql -Table 'tier' -SqlType 'int' -Pairs $tp) 'nonquery'
+            & $lap 'assets: tiers'
             $res.TA = @(& $rd (Get-RATopAssetsSql -N $TopAssetsN -WithAi $WithAi))
+            & $lap 'assets: the Top list'
             $res.TAI = @(& $rd (Get-RATopAssetItemsSql -WithAi $WithAi))
+            & $lap 'assets: items and domains'
             # ---- the findings ----
             $res.Step = 'the findings'
             $res.TF = @(& $rd (Get-RATopFindingsSql -N $TopFindingsN))
+            & $lap 'findings: summed and the Top list'
             $res.TFI = @(& $rd (Get-RATopFindingItemsSql -WithAi $WithAi))
+            & $lap 'findings: hottest assets'
             # ---- the key figures ----
             $res.Step = 'the key figures'
             $res.K = @(& $rd (Get-RATopKpiGroupsSql))
+            & $lap 'key figures: groups'
             $tri = @(& $rd (Get-RATopPatchTriplesSql))
+            & $lap 'patch cycle: distinct triples'
             $ct = $KpiState.Patch.CollectionTime; $cd = [int]$KpiState.Patch.CatchUpDays
             $cp = @(foreach ($x in $tri) { @{ H = [string]$x['H']; V = [string](Get-SIPatchCycle -Given ([string]$x['G']) -UpdateId ([string]$x['I']) -UpdateName ([string]$x['U']) -CollectionTime $ct -CatchUpDays $cd) } })
             $null = & $Run (Get-RATopMapInsertSql -Table 'cyc' -SqlType 'nvarchar(16)' -Pairs $cp) 'nonquery'
+            & $lap 'patch cycle: decided'
             $res.P = @(& $rd (Get-RATopPatchSql))
+            & $lap 'patch cycle: counted'
             $res.Done = $true
             $null
         }
         $null = & $inv $null $null 'session' $onSession
+        $psw.Restart()
         $out.Rows = [long]$res.Rows; $out.Ranges = [int]$res.Ranges; $out.Kept = [long]$res.Kept; $out.NoAsset = [long]$res.NoAsset
         if (-not $res.Done) { $out.Why = $(if ($res.Why) { [string]$res.Why } else { 'the database pass did not finish' }); return [pscustomobject]$out }
 
@@ -805,6 +849,7 @@ function Invoke-RATopListsInSql {
         $KpiState.Rows = $total
         if ($total -ne $out.Rows) { $out.Why = ('the key figures counted {0} rows of {1}' -f $total, $out.Rows); return [pscustomobject]$out }
         $KpiState.Complete = $true
+        & $lap 'shaped in PowerShell'
         $out.TopAssets = $assets.ToArray(); $out.TopFindings = $findings.ToArray(); $out.KpiState = $KpiState
         $out.Status = 'ok'
     } catch {

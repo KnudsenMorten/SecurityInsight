@@ -286,6 +286,142 @@ function Get-SIUpdaterPartitionSwitch {
     -not (("$g".Trim().ToLowerInvariant()) -in @('0', 'false', 'off', 'no', '$false'))
 }
 
+function Invoke-SIUpdaterMemberRebuildAbort {
+    <#
+        #1497 (review 2026-11-28): every resumable index rebuild left on sidata.FindingStateMember (paused or running: a stopped
+        index build job) is ABORTED before the update's schema apply, one line each -- every row stays as it was, only the
+        rebuild's progress is given up (the next idle window starts it again). Nothing there = nothing said. NEVER throws.
+        Returns the indexes aborted.
+    #>
+    param($Store, [scriptblock]$Log = { param($m) Write-UpdLog $m })
+    $done = New-Object System.Collections.Generic.List[string]
+    if (-not $Store) { return , $done.ToArray() }
+    $sql = @"
+SET NOCOUNT ON;
+DECLARE @a TABLE (N sysname NOT NULL, Pct float NULL);
+IF OBJECT_ID(N'sidata.FindingStateMember', N'U') IS NOT NULL AND OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
+    INSERT @a (N, Pct) EXEC sp_executesql N'SELECT r.name, CONVERT(float, r.percent_complete) FROM sys.index_resumable_operations AS r WHERE r.object_id = OBJECT_ID(N''sidata.FindingStateMember'')';
+-- #1485 review S1: the index build job's MARKED resumable member build (one over the cap, built a slice per window) is left alone
+IF OBJECT_ID(N'cfg.InstallState', N'U') IS NOT NULL DELETE siA FROM @a AS siA WHERE EXISTS (SELECT 1 FROM cfg.InstallState AS siMk WHERE siMk.Name = N'SI_IndexBuild.Member' AND ISJSON(siMk.Value) = 1 AND JSON_VALUE(siMk.Value, '`$.i') = siA.N AND JSON_VALUE(siMk.Value, '`$.r') = '1');
+DECLARE @n sysname, @s nvarchar(400);
+DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT N FROM @a;
+OPEN c; FETCH NEXT FROM c INTO @n;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @s = N'ALTER INDEX ' + QUOTENAME(@n) + N' ON [sidata].[FindingStateMember] ABORT;';
+    BEGIN TRY EXEC (@s); END TRY BEGIN CATCH END CATCH;
+    FETCH NEXT FROM c INTO @n;
+END
+CLOSE c; DEALLOCATE c;
+-- (#1497 rel57 follow-up) after an abort SQL Server cleans the online build up in the background; DDL on the table fails until
+-- then ("pending cleanup of online index build"). Waited for: a harmless DDL (the table's own LOCK_ESCALATION) retried on
+-- exactly that error with backoff, at most 5 minutes; only when a rebuild was aborted.
+DECLARE @SICwOk bit = 0, @SICwStop bit = 0, @SICwWaited int = 0, @SICwStep int = 1, @SICwLe nvarchar(60), @SICwSql nvarchar(300), @SICwMsg nvarchar(2048) = N'', @SICwDelay char(8);
+SELECT @SICwLe = lock_escalation_desc FROM sys.tables WHERE object_id = OBJECT_ID(N'sidata.FindingStateMember');
+IF @SICwLe IS NULL OR @SICwLe NOT IN (N'TABLE', N'AUTO', N'DISABLE') OR ((NOT EXISTS (SELECT 1 FROM @a)) AND COL_LENGTH(N'sidata.FindingStateMember', N'SiCleanupProbe') IS NULL) SET @SICwOk = 1;
+WHILE @SICwOk = 0 AND @SICwStop = 0
+BEGIN
+    BEGIN TRY
+        -- the probe is the very DDL the cleanup blocks (a column of the table added and dropped again; the table's own
+        -- LOCK_ESCALATION was found not to wait for it): a probe column left by an earlier bound is dropped first
+        IF COL_LENGTH(N'sidata.FindingStateMember', N'SiCleanupProbe') IS NULL EXEC sp_executesql N'ALTER TABLE [sidata].[FindingStateMember] ADD [SiCleanupProbe] bit NULL;';
+        EXEC sp_executesql N'ALTER TABLE [sidata].[FindingStateMember] DROP COLUMN [SiCleanupProbe];';
+        SET @SICwOk = 1;
+    END TRY
+    BEGIN CATCH
+        SET @SICwMsg = ERROR_MESSAGE();
+        IF @SICwMsg NOT LIKE N'%pending cleanup%' OR @SICwWaited >= 300 SET @SICwStop = 1;
+        ELSE
+        BEGIN
+            SET @SICwDelay = CONVERT(char(8), DATEADD(second, @SICwStep, 0), 108);
+            WAITFOR DELAY @SICwDelay;
+            SET @SICwWaited = @SICwWaited + @SICwStep;
+            SET @SICwStep = CASE WHEN @SICwStep * 2 > 15 THEN 15 ELSE @SICwStep * 2 END;
+        END
+    END CATCH
+END
+SELECT a.N, a.Pct, CASE WHEN EXISTS (SELECT 1 FROM sys.index_resumable_operations AS r WHERE r.object_id = OBJECT_ID(N'sidata.FindingStateMember') AND r.name = a.N) THEN 0 ELSE 1 END AS Gone,
+       @SICwOk AS CleanupOk, @SICwMsg AS CleanupMsg FROM @a AS a;
+"@
+    try {
+        $rows = @(@(& $Store.Invoke $sql @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        foreach ($r in $rows) {
+            $n = [string]$r['N']; $pct = if ($null -ne $r['Pct'] -and $r['Pct'] -isnot [DBNull]) { [double]$r['Pct'] } else { 0.0 }
+            if ([int]$r['Gone'] -eq 1) {
+                $done.Add($n)
+                & $Log ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'database: the finding history''s members had a compression rebuild left ({0}, {1:0.#} % done) -- aborted before the schema changes them; every row is as it was, a later idle window starts it again', $n, $pct))
+            } else {
+                & $Log ('database: WARNING the finding history''s members have a compression rebuild ({0}) that could not be aborted -- the schema''s own guard tries again' -f $n)
+            }
+        }
+        $notClean = @($rows | Where-Object { $null -ne $_['CleanupOk'] -and [int]$_['CleanupOk'] -ne 1 })
+        if ($notClean.Count) { & $Log ('database: WARNING the finding history''s members are still cleaning up an aborted rebuild after 5 minutes ({0}) -- the schema apply may fail on them now; the next update tries again' -f [string]$notClean[0]['CleanupMsg']) }
+    } catch { & $Log ('database: the finding history''s members could not be checked for a compression rebuild left ({0}) -- the schema''s own guard aborts one' -f $_.Exception.Message) }
+    , $done.ToArray()
+}
+function Get-SIUpdaterMemberIndexBuildSql {
+    <# PURE. #1485 the index of the finding history's members the index build job builds now: H = the mover lease's holder
+       ('index-build:<index>') while it is held and beaten within @S seconds; no row = none. #>
+    "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL SELECT TOP (1) Note AS H FROM sidata.PartitionMove WHERE TableName = N'(mover)' AND State = N'held' AND Note LIKE N'index-build:%' AND UpdatedAt >= DATEADD(second, -TRY_CONVERT(int, @S), SYSUTCDATETIME());"
+}
+
+function Get-SIUpdaterMemberMarkSql {
+    <# PURE. #1485 review: the member build's mark in cfg.InstallState 'SI_IndexBuild.Member' (JSON: i index, s the run's start UTC,
+       e estimate minutes, r 1 = resumable, p percent, c 1 = asked to pause, k partition steps skipped beside it) -- the updater's
+       own copy of SI-IndexBuild.ps1 Get-SIIndexMemberMarkSql -Mode Read / Cancel (the same SQL; a test holds them together). #>
+    param([Parameter(Mandatory)][ValidateSet('Read', 'Cancel')][string]$Mode)
+    $head = "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.InstallState') IS NULL RETURN; "
+    if ($Mode -eq 'Cancel') { return $head + "UPDATE cfg.InstallState SET Value = JSON_MODIFY(Value, '`$.c', 1), UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = N'SI_IndexBuild.Member' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '`$.i') = @I;" }
+    $head + "SELECT JSON_VALUE(Value, '`$.i') AS I, TRY_CONVERT(datetime2(3), JSON_VALUE(Value, '`$.s')) AS StartUtc, TRY_CONVERT(int, JSON_VALUE(Value, '`$.e')) AS EstMinutes, TRY_CONVERT(int, JSON_VALUE(Value, '`$.r')) AS Resumable, TRY_CONVERT(decimal(5, 1), JSON_VALUE(Value, '`$.p')) AS [Percent], TRY_CONVERT(int, JSON_VALUE(Value, '`$.c')) AS Cancel, TRY_CONVERT(int, JSON_VALUE(Value, '`$.st')) AS Stalled, TRY_CONVERT(int, JSON_VALUE(Value, '`$.k')) AS Skips FROM cfg.InstallState WHERE Name = N'SI_IndexBuild.Member' AND ISJSON(Value) = 1;"
+}
+
+function Wait-SIUpdaterMemberIndexBuild {
+    <#
+        #1485 x #1497 (review round 3, coordinator 2026-11-29): every index the index build job builds on the finding history's
+        members is RESUMABLE, under the mover lease (holder 'index-build:<index>', beaten at every check). While one runs, the
+        update PAUSES it before its schema -- never waits behind it, never cancels it, no right beyond its own: it asks (the
+        job's check pauses it within seconds and gives up the lease), else pauses it itself (ALTER INDEX ... PAUSE: db_ddladmin)
+        and sets the lease free. The schema then leaves the paused build alone unless it changes the members' table (then it
+        aborts it first, and the job builds it again from the start); the job resumes it in the next window. A build that
+        cannot be paused: one WARNING, and the schema goes on (its statements may then wait for the build). Nothing held =
+        returns at once. NEVER throws. -AskMinutes: how long the job is given to answer.
+        Returns @{ Waited (seconds); Held ($true = still held at the end); Index; Paused }.
+    #>
+    param($Store, [double]$AskMinutes = 2, [double]$PollSeconds = 5, [int]$StaleSeconds = 180,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Milliseconds ([int]([double]$s * 1000)) }, [scriptblock]$Log = { param($m) Write-UpdLog $m })
+    $res = [pscustomobject]@{ Waited = 0; Held = $false; Index = ''; Paused = $false }
+    if (-not $Store) { return $res }
+    # (the comma: one row stays an array of one -- unrolled, $r[0] would index the row itself)
+    $rows = { param($sql, $p) , @(@(& $Store.Invoke $sql $p 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
+    $val = { param($r, $n) try { $v = $r[$n]; if ($v -is [DBNull]) { $null } else { $v } } catch { $null } }
+    $read = {
+        try { $r = & $rows (Get-SIUpdaterMemberIndexBuildSql) @{ S = [string]$StaleSeconds }; if ($r.Count) { return ([string](& $val $r[0] 'H')).Substring(12) } } catch { }
+        ''
+    }
+    $ix = & $read
+    if (-not $ix) { return $res }
+    $res.Index = $ix
+    $pct = 0.0
+    try { $m = & $rows (Get-SIUpdaterMemberMarkSql -Mode Read) @{}; if ($m.Count -and [string](& $val $m[0] 'I') -eq $ix) { $pct = [double](& $val $m[0] 'Percent') } } catch { }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    & $Log ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'database: the index build job builds {0} on the finding history''s members now ({1:0.#} % done) -- it is paused for the schema and resumed in the next window', $ix, $pct))
+    try { $null = & $Store.Invoke (Get-SIUpdaterMemberMarkSql -Mode Cancel) @{ I = $ix } 'nonquery' } catch { }
+    $dl = [datetime]::UtcNow.AddMinutes([Math]::Max([double]0, [double]$AskMinutes))
+    while ($ix -and [datetime]::UtcNow -lt $dl) { & $Sleep $PollSeconds; $ix = & $read }
+    if ($ix) {
+        # the job did not answer: the update pauses it itself (its own rights) and sets the lease free
+        try {
+            $null = & $Store.Invoke ("SET NOCOUNT ON; ALTER INDEX [{0}] ON [sidata].[FindingStateMember] PAUSE;" -f $res.Index.Replace(']', ']]')) @{} 'nonquery'
+            $null = & $Store.Invoke "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL UPDATE sidata.PartitionMove SET State = N'free', UpdatedAt = SYSUTCDATETIME() WHERE TableName = N'(mover)' AND State = N'held' AND Note = @H;" @{ H = 'index-build:' + $res.Index } 'nonquery'
+            & $Log ('database: the build of {0} did not pause when asked -- it is paused here (every row as it was; the next window resumes it)' -f $res.Index)
+        } catch { & $Log ('database: WARNING the build of {0} could not be paused ({1}) -- the schema goes on; its statements may wait for the build' -f $res.Index, $_.Exception.Message) }
+        $ix = & $read
+    }
+    $res.Held = [bool]$ix; $res.Paused = -not $res.Held; $res.Waited = [int]$sw.Elapsed.TotalSeconds
+    if ($res.Paused) { & $Log ('database: the index build of {0} is paused after {1} s -- the schema goes on' -f $res.Index, $res.Waited) }
+    $res
+}
+
 function Invoke-SIUpdaterPartitionStep {
     <#
         #1317 THE COLLECTION PARTITIONS IN THE GAP AFTER AN UPDATE (owner 2026-11-23: the large installs run almost back to back,
@@ -318,7 +454,7 @@ function Invoke-SIUpdaterPartitionStep {
         # the install's lock beaten before every range (the stop seam is asked there); a beat that fails never stops the step
         # by itself -- the deadline does
         $beat = { if (Get-Command -Name Invoke-SIUpdaterLockBeat -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterLockBeat -What 'the collection partitions' -Force }; '' }
-        $r = Invoke-SIPartitionHousekeeping -Invoke $Store.Invoke -DeadlineUtc $dl -Keep $kp -Log $Log -BatchSize $BatchSize -ShouldStop $beat -Holder ('caj-si-updater:' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $r = Invoke-SIPartitionHousekeeping -Invoke $Store.Invoke -DeadlineUtc $dl -Keep $kp -Log $Log -BatchSize $BatchSize -ShouldStop $beat -Holder ('caj-si-updater:' + [guid]::NewGuid().ToString('n').Substring(0, 8)) -Compress $false
         & $Log ('partitions: {0} in this update -- {1} retired collection(s) left by their partition{2}' -f $(switch ([string]$r.Status) { 'done' { 'everything that waited is done' } 'progress' { 'a part done, the next update or idle window goes on' } 'nothing' { 'nothing waited' } default { 'a part did not finish' } }), @($r.Removed).Count, $(if ($r.Status -eq 'failed') { ' (the update goes on; the paced removal goes on as before)' } else { '' }))
         return $r
     } catch { & $Log ('partitions: not run in this update ({0}) -- the update goes on; old collections are removed a little at a time' -f $_.Exception.Message); return $null }
@@ -387,6 +523,10 @@ function Invoke-SIUpdaterDatabase {
     # #1112: the database window -- the install's lock says "database schema" while the files' transactions run, so the web
     # app answers "SecurityInsight is being updated" at once instead of waiting behind their locks. A release before #1112
     # has no -Window: the whole apply is the window (its no-op and its online index builds too -- the safe side).
+    # #1485 x #1497 an index of the members being built (resumable, under the mover lease) is PAUSED before the database
+    # window opens (the web app keeps answering meanwhile) -- review round 3: never waited behind, never cancelled; the
+    # schema leaves it paused unless it changes the members, and the job resumes it in the next window
+    $null = Wait-SIUpdaterMemberIndexBuild -Store $Store
     $hasWindow = (Get-Command -Name Set-SIUpdaterDatabaseWindow -ErrorAction SilentlyContinue)
     $outerWindow = $false
     if ($hasWindow) {
@@ -394,6 +534,9 @@ function Invoke-SIUpdaterDatabase {
         else { $outerWindow = $true }
     }
     if ($outerWindow) { $null = Set-SIUpdaterDatabaseWindow -On $true }
+    # #1497: a compression rebuild left on the history's members (a stopped index build job) is aborted -- and said -- before
+    # the schema changes them (SQL refuses ALTER TABLE on a table with one; the schema's own guard is the belt and braces)
+    $null = Invoke-SIUpdaterMemberRebuildAbort -Store $Store
     try { $apply = Invoke-SIProSchemaApply @applyArgs }
     finally { if ($outerWindow -or ($hasWindow -and $global:SI_UpdaterDbWindow)) { $null = Set-SIUpdaterDatabaseWindow -On $false } }
     switch ($apply.Action) {
@@ -757,6 +900,34 @@ function Complete-SIUpdaterSqlLp {
     $o
 }
 
+function Get-SIUpdaterDbJobOtherRunText {
+    <#
+        PURE. #1463: the last result row of ANOTHER run of the database setup job (-Record: run, by, at), said by when it was
+        written against -RunStartUtc (this run's start): at or after it = "another run ..., started beside this update";
+        before it = "an earlier run ..." (the installer's, or the last update's -- not a run beside this update); no time that
+        can be read = "another run ..." without either.
+    #>
+    param([Parameter(Mandatory)]$Record, [Nullable[datetime]]$RunStartUtc = $null)
+    $run = if ($Record.PSObject.Properties['run']) { [string]$Record.run } else { '' }
+    $by = if ($Record.PSObject.Properties['by'] -and [string]$Record.by) { ', by ' + [string]$Record.by } else { '' }
+    $raw = if ($Record.PSObject.Properties['at']) { $Record.at } else { $null }
+    $at = [datetime]::MinValue; $haveAt = $false; $atTxt = ''
+    if ($raw -is [datetime]) {
+        # PowerShell 7's ConvertFrom-Json reads the row's ISO time as a date already
+        $at = $(if ($raw.Kind -eq 'Unspecified') { [datetime]::SpecifyKind($raw, 'Utc') } else { $raw.ToUniversalTime() }); $haveAt = $true
+        $atTxt = $at.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    } elseif ("$raw".Trim()) {
+        $atTxt = "$raw".Trim()
+        $haveAt = [datetime]::TryParse($atTxt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$at)
+    }
+    if ($haveAt -and $null -ne $RunStartUtc) {
+        $s = ([datetime]$RunStartUtc).ToUniversalTime()
+        if ($at -ge $s) { return ('the last result is of another run of the job ({0}{1}, at {2}), started beside this update' -f $run, $by, $atTxt) }
+        return ('the last result recorded is of an earlier run of the job ({0}{1}, at {2})' -f $run, $by, $atTxt)
+    }
+    'the last result recorded is of another run of the job ({0}{1})' -f $run, $by
+}
+
 function Invoke-SIUpdaterDbJob {
     <#
         Framework SEC-08 (Invardia DESIGN ch 12, points 2, 5, 7, 9, 10) and §4.5 SQL-ADMIN-GROUP G2-G5: THE DATABASE SETUP JOB
@@ -906,6 +1077,9 @@ function Invoke-SIUpdaterDbJob {
         $settle = @($SettleWaits | Where-Object { $_ -gt 0 })
         $try = 0
         while ($true) {
+            # #1463: when this run was started (whole seconds, as the job's row records its time) -- a row of another run written
+            # after it ran BESIDE this update; one written before it is an EARLIER run
+            $runStart = ([datetime](& $Now)).ToUniversalTime(); $runStart = $runStart.AddTicks(-($runStart.Ticks % [TimeSpan]::TicksPerSecond))
             $r = Start-SIDbInitRun -Arm $Arm -JobId $job.JobId -Job $job.Job -By 'updater' -TimeoutSeconds $TimeoutSeconds -Sleep $Sleep -Extra $extra
             # #1146: THIS run's result -- the updater's own row first (DbJobUpdater: a support run started beside this update
             # writes its own row and can never overwrite it), else the shared row; a row of another run is never taken
@@ -923,9 +1097,10 @@ function Invoke-SIUpdaterDbJob {
             # written its result yet is given a BOUNDED wait (-LateResultSeconds) for THIS run's own row -- the job's proof
             # (#1146). Only a row with this run's id and state ok counts; another run's row never does; nothing in time = held.
             # A NEW membership ($fresh) keeps its own path: a run that could not sign in is started again after -SettleWaits.
-            if (-not $r.Ok -and [string]$r.Status -eq 'Failed' -and $r.Execution -and -not $mine -and -not $fresh -and $LateResultSeconds -gt 0) {
+            # #1463: a Stopped execution the same (one install 2026-11-26: Stopped while its run still wrote its result).
+            if (-not $r.Ok -and ([string]$r.Status -in @('Failed', 'Stopped')) -and $r.Execution -and -not $mine -and -not $fresh -and $LateResultSeconds -gt 0) {
                 $poll = [Math]::Max(1, $LateResultPollSeconds); $waited = 0
-                Write-UpdLog ('the database setup job {0}: Azure reports execution {1} Failed before this run wrote its result -- waiting up to {2} s for this run''s own result (only a result of this run counts)' -f $n.Job, $r.Execution, $LateResultSeconds)
+                Write-UpdLog ('the database setup job {0}: Azure reports execution {1} {3} before this run wrote its result -- waiting up to {2} s for this run''s own result (only a result of this run counts)' -f $n.Job, $r.Execution, $LateResultSeconds, $r.Status)
                 while ($waited -lt $LateResultSeconds) {
                     & $Sleep $poll; $waited += $poll
                     $late = $null
@@ -936,10 +1111,10 @@ function Invoke-SIUpdaterDbJob {
                     if ($late) { $after = $late; $mine = $true; break }
                 }
                 if ($mine -and [string]$after.state -eq 'ok') {
-                    Write-UpdLog ('the database setup job {0}: this run wrote its result (ok) {1} s after Azure reported execution {2} Failed -- the run''s own result is taken' -f $n.Job, $waited, $r.Execution)
+                    Write-UpdLog ('the database setup job {0}: this run wrote its result (ok) {1} s after Azure reported execution {2} {3} -- the run''s own result is taken' -f $n.Job, $waited, $r.Execution, $r.Status)
                     $r.Ok = $true
                 } elseif (-not $mine) {
-                    Write-UpdLog ('the database setup job {0}: no result of this run within {1} s after Azure reported execution {2} Failed' -f $n.Job, $LateResultSeconds, $r.Execution)
+                    Write-UpdLog ('the database setup job {0}: no result of this run within {1} s after Azure reported execution {2} {3}' -f $n.Job, $LateResultSeconds, $r.Execution, $r.Status)
                 }
             }
             if ($r.Ok -and $mine -and [string]$after.state -eq 'ok') {
@@ -969,7 +1144,7 @@ function Invoke-SIUpdaterDbJob {
             & $Sleep $w
         }
         $why = 'the database setup job {0} did not complete (execution {1}: {2}{3}) -- the update is held, the installed version keeps running; Invardia is told, and the next update run starts the job again by itself; {4}' -f $n.Job, $(if ($r.Execution) { $r.Execution } else { 'not started' }), $r.Status,
-                   $(if ($mine -and $after.PSObject.Properties['why'] -and [string]$after.why) { '; ' + [string]$after.why } elseif (-not $mine -and $after -and $after.PSObject.Properties['run'] -and [string]$after.run) { '; it recorded no result for this run -- the last result is of another run of the job ({0}{1}), started beside this update' -f [string]$after.run, $(if ($after.PSObject.Properties['by'] -and [string]$after.by) { ', by ' + [string]$after.by } else { '' }) } elseif (-not $mine) { '; it recorded no result for this run' } else { '' }), (Get-SIDbInitLogText -ResourceGroup $ResourceGroup -Execution $r.Execution)
+                   $(if ($mine -and $after.PSObject.Properties['why'] -and [string]$after.why) { '; ' + [string]$after.why } elseif (-not $mine -and $after -and $after.PSObject.Properties['run'] -and [string]$after.run) { '; it recorded no result for this run -- ' + (Get-SIUpdaterDbJobOtherRunText -Record $after -RunStartUtc $runStart) } elseif (-not $mine) { '; it recorded no result for this run' } else { '' }), (Get-SIDbInitLogText -ResourceGroup $ResourceGroup -Execution $r.Execution)
         Write-UpdLog ('WARNING: ' + $why)
         & $res $false 'failed' $why
     } catch {
@@ -1130,6 +1305,12 @@ function Invoke-SIUpdaterIndexBuildJob {
         if ((Get-Command -Name Invoke-SIHistoryIndexStep -ErrorAction SilentlyContinue) -and $Store.Invoke) {
             try { $null = Invoke-SIHistoryIndexStep -Invoke $Store.Invoke -Log { param($m) Write-UpdLog $m } }
             catch { Write-UpdLog ('WARNING: finding history indexes: not checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
+        }
+        # #1321 (S2): the findings' order index with the finding's key recorded for THIS job (never built here); once it is there
+        # the index it replaces is removed. Until it is there rows of equal score are read in the order they were written
+        if ((Get-Command -Name Invoke-SIRaOrderIndexStep -ErrorAction SilentlyContinue) -and $Store.Invoke) {
+            try { $null = Invoke-SIRaOrderIndexStep -Invoke $Store.Invoke -Log { param($m) Write-UpdLog $m } }
+            catch { Write-UpdLog ('WARNING: findings order index: not checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
         }
         $r
     } catch {

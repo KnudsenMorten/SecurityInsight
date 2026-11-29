@@ -66,7 +66,15 @@ $script:SIDataHistory = [ordered]@{
     # list), so the history is read off the member's narrow indexes; sidata.FindingAt takes them from the member
     PageKeys     = @('AssetKey', 'Severity', 'Tier', 'RiskScore', 'RiskScoreWeighted', 'Cvss', 'ExemptionId', 'Cve', 'ConfigurationId', 'RiskAssetSide', 'RiskVulnSide',
                      # the columns the top pages SHOW (the findings list, the CI page): a shown row needs no state
-                     'AssetName', 'RiskRating', 'Title', 'ReportName', 'SecurityDomain', 'CiLifecycle', 'HasExploit', 'Category', 'Subcategory', 'DepartmentName')
+                     'AssetName', 'RiskRating', 'Title', 'ReportName', 'SecurityDomain', 'CiLifecycle', 'HasExploit', 'Category', 'Subcategory', 'DepartmentName',
+                     # #1477 (for #1485): the rest of the findings page's columns -- a page served from the history reads no more pages than the stored one
+                     'MitreTactics', 'MitreTechniques', 'ComplianceTags', 'RiskAssetBase', 'RiskAssetFactors', 'RiskAssetPoints', 'RiskAssetDerived', 'RiskVulnBase', 'RiskVulnFactors', 'RiskVulnPoints', 'RiskVulnDerived',
+                     # (for #1485) the exempted-scope findings page shows it
+                     'ExemptedUntil')
+    # review B3: the page keys THIS release added -- a collection whose members were written without them gets them filled in
+    # place from its states (a page key is a copy of a state column), not written again in full
+    PageKeysAdded = @('MitreTactics', 'MitreTechniques', 'ComplianceTags', 'RiskAssetBase', 'RiskAssetFactors', 'RiskAssetPoints', 'RiskAssetDerived',
+                      'RiskVulnBase', 'RiskVulnFactors', 'RiskVulnPoints', 'RiskVulnDerived', 'ExemptedUntil')
     # the document's fields the run moves: emptied in the state when their value is plain (a string of [0-9A-Za-z:.+ _-] or a
     # whole number), put back from the member; any other value stays in the state as it is (the state then changes per run)
     # (#1354: SolutionVersion = the release that wrote the row, the document's twin of RaRowSolutionVersion; the same list and
@@ -75,6 +83,8 @@ $script:SIDataHistory = [ordered]@{
     # the collection's marks of a later rewrite of its rows (a history older than any of them is written again)
     Stamps       = @('DerivedAt', 'ResolvedAt', 'ServicesDerivedAt', 'ExemptedDerivedAt', 'CorrelatedAt', 'ContextAt', 'CiLifecycleAt', 'RiskPartsAt', 'TypedAt', 'RaRowsAt', 'RemediationAt')
     FirstSize    = 5000
+    WindowFirstSize = 100          # #1477 a bounded window's first range (grows by the time target, at most double a range)
+    FillBudgetSeconds = 1800       # review A (5f27fe6f8): the data sync's time a run for filling the new page keys in place (the rest next run)
     TargetMs     = 5000
     BudgetSeconds = 3600          # the OLDER kept collections (the migration) are paced by it; the newest is never left
     DaysDefault  = 30             # owner decision 3 (2026-11-23): 30 days of history
@@ -83,6 +93,21 @@ $script:SIDataHistory = [ordered]@{
 }
 
 function Get-SIDataHistoryContract { $script:SIDataHistory }
+
+function Resolve-SIDataHistoryOneModel {
+    <# #1481 the finding history's read of the ONE switch (SI_Data_OneModel), through the ONE shared reader (SI-DataOneModel.ps1
+       Read-SIDataOneModelMode, loaded here when it is not): @{ Mode; On; Source }. Read once per run by the data sync and handed
+       to Invoke-SIDataHistory and Invoke-SIDataHistoryServe. Never throws: without the reader the default, on. #>
+    param([scriptblock]$Invoke)
+    try {
+        if (-not (Get-Command -Name Read-SIDataOneModelMode -ErrorAction SilentlyContinue)) {
+            $p = Join-Path $PSScriptRoot 'SI-DataOneModel.ps1'
+            if ([IO.File]::Exists($p)) { . $p }
+        }
+        if (Get-Command -Name Read-SIDataOneModelMode -ErrorAction SilentlyContinue) { return (Read-SIDataOneModelMode -Invoke $Invoke) }
+    } catch { }
+    [pscustomobject]@{ Mode = 'on'; On = $true; Source = 'the default' }
+}
 
 # ---------------------------------------------------------------------------------------------------------------------
 #  THE SWITCH
@@ -141,6 +166,12 @@ function Read-SIDataHistoryColumns {
        FindingState does not have yet (the next schema apply adds them: nothing is written until then); Set = the column
        list's identity. Throws on a name that is not a plain identifier. #>
     param([Parameter(Mandatory)][scriptblock]$Invoke)
+    # review B3 (A and B nit): a page key is a copy of a STATE column -- never a run field the strip empties in the document, never a
+    # member column, never the identity; else the in-place fill (and the page copies) would not be what a full write writes
+    $pkClash = @($script:SIDataHistory.PageKeys | Where-Object { @($script:SIDataHistory.RunFields) -contains $_ -or @($script:SIDataHistory.Member) -contains $_ -or @($script:SIDataHistory.Identity) -contains $_ })
+    if ($pkClash.Count) { throw ("a page key is also a run field, a member column or the identity: {0}" -f ($pkClash -join ', ')) }
+    $paClash = @(@($script:SIDataHistory.PageKeysAdded) | Where-Object { $_ -and @($script:SIDataHistory.PageKeys) -notcontains $_ })
+    if ($paClash.Count) { throw ("a page key said to be added is not a page key: {0}" -f ($paClash -join ', ')) }
     $rows = @(@(& $Invoke "SELECT c.name AS N, c.column_id AS I, CASE WHEN COL_LENGTH(N'sidata.FindingState', c.name) IS NULL THEN 0 ELSE 1 END AS S, CASE WHEN COL_LENGTH(N'sidata.FindingStateMember', c.name) IS NULL THEN 0 ELSE 1 END AS M FROM sys.columns AS c JOIN sys.types AS t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID(N'sidata.Finding') AND c.is_computed = 0 AND t.name NOT IN (N'timestamp', N'rowversion') ORDER BY c.column_id;" @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
     $all = New-Object System.Collections.Generic.List[string]; $state = New-Object System.Collections.Generic.List[string]; $missing = New-Object System.Collections.Generic.List[string]
     $member = New-Object System.Collections.Generic.List[string]
@@ -165,7 +196,13 @@ function Read-SIDataHistoryColumns {
     $sorted = $state.ToArray(); [Array]::Sort($sorted, [StringComparer]::Ordinal)
     $keys = @($script:SIDataHistory.PageKeys | Where-Object { $sorted -contains $_ })
     $set = Get-SIDataChangedSetSha -Length 16 -Text ('{0}|{1}|{2}|keys:{3}' -f $script:SIDataHistory.Rule, ($sorted -join ','), ($script:SIDataHistory.RunFields -join ','), ($keys -join ','))
-    [pscustomobject]@{ All = $all.ToArray(); State = [string[]]$sorted; Member = [string[]]$member.ToArray(); Missing = $missing.ToArray(); Set = $set }
+    # review B3: the column set the members carried BEFORE this release added its page keys (PageKeysAdded) -- a collection written
+    # under it gets the new columns FILLED IN PLACE from its states (Invoke-SIDataHistoryPageKeyFill), never a full rewrite
+    $pka = @(@($script:SIDataHistory.PageKeysAdded) | Where-Object { $_ })
+    $keysBefore = @($keys | Where-Object { $pka -notcontains $_ })
+    $setBefore = Get-SIDataChangedSetSha -Length 16 -Text ('{0}|{1}|{2}|keys:{3}' -f $script:SIDataHistory.Rule, ($sorted -join ','), ($script:SIDataHistory.RunFields -join ','), ($keysBefore -join ','))
+    $added = @($keys | Where-Object { $pka -contains $_ })
+    [pscustomobject]@{ All = $all.ToArray(); State = [string[]]$sorted; Member = [string[]]$member.ToArray(); Missing = $missing.ToArray(); Set = $set; SetBefore = $setBefore; KeysAdded = [string[]]$added }
 }
 
 function Get-SIDataHistoryKeyHashExpr {
@@ -218,7 +255,10 @@ function Get-SIDataHistoryWriteRangeSql {
         replaced: a resumed range is written once), the states' first / last seen, and the resume mark -- ONE transaction.
         Answers the members written.
     #>
-    param([Parameter(Mandatory)][string[]]$StateColumns, [string[]]$MemberColumns = @($script:SIDataHistory.Member))
+    param([Parameter(Mandatory)][string[]]$StateColumns, [string[]]$MemberColumns = @($script:SIDataHistory.Member),
+          # #1480 -Ids: the findings @Ids (a JSON array of FindingIds) of the collection instead of a range -- the SAME hash and strip
+          # expressions; the resume mark is not moved (Invoke-SIDataHistoryRestate)
+          [switch]$Ids)
     $hash = Get-SIDataHistoryStateHashExpr -Columns $StateColumns
     $key = Get-SIDataHistoryKeyHashExpr -Alias 'f'
     $apply = Get-SIDataHistoryStripApply -Alias 'f'
@@ -233,7 +273,7 @@ function Get-SIDataHistoryWriteRangeSql {
     $msel = (@($mlist | ForEach-Object { 'f.[{0}]' -f $_ })) -join ', '
     $docIns = ''; $docSel = ''
     if ($StateColumns -contains 'DetailJson') { $docIns = ', [DetailJson]'; $docSel = ', h.Doc' }
-    @"
+    $sql = @"
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 DECLARE @C INT = CONVERT(int, @CollectionId), @A BIGINT = CONVERT(bigint, @After), @U BIGINT = CONVERT(bigint, @Upto);
@@ -262,6 +302,153 @@ UPDATE sidata.HistoryRun SET UptoFindingId = @U, Members = ISNULL(Members, 0) + 
 COMMIT;
 SELECT @m;
 "@
+    if (-not $Ids) { return $sql }
+    # #1480 the named findings instead of the range: the statement above with ONLY its range and its resume mark replaced --
+    # every hash, strip and member expression is the full write's own text
+    $t = $sql -replace "`r`n", "`n"
+    $swap = [ordered]@{
+        'DECLARE @C INT = CONVERT(int, @CollectionId), @A BIGINT = CONVERT(bigint, @After), @U BIGINT = CONVERT(bigint, @Upto);' = "DECLARE @C INT = CONVERT(int, @CollectionId);`nSELECT DISTINCT k.Id INTO #k FROM OPENJSON(@Ids) WITH (Id BIGINT '`$') AS k WHERE k.Id IS NOT NULL;`nCREATE UNIQUE CLUSTERED INDEX cx ON #k (Id);"
+        'WHERE f.CollectionId = @C AND f.FindingId > @A AND f.FindingId <= @U;' = 'WHERE f.CollectionId = @C AND f.FindingId IN (SELECT k.Id FROM #k AS k);'
+        'DELETE FROM sidata.FindingStateMember WHERE CollectionId = @C AND FindingId > @A AND FindingId <= @U /* one-statement-ok: one FindingId range of one collection */;' = 'DELETE FROM sidata.FindingStateMember WHERE CollectionId = @C AND FindingId IN (SELECT k.Id FROM #k AS k) /* one-statement-ok: the named findings of one collection */;'
+        'UPDATE sidata.HistoryRun SET UptoFindingId = @U, Members = ISNULL(Members, 0) + @m, NewStates = ISNULL(NewStates, 0) + @new WHERE CollectionId = @C;' = 'UPDATE sidata.HistoryRun SET NewStates = ISNULL(NewStates, 0) + @new WHERE CollectionId = @C;'
+    }
+    foreach ($k in $swap.Keys) {
+        if ($t.IndexOf($k) -lt 0 -or $t.IndexOf($k) -ne $t.LastIndexOf($k)) { throw 'the write statement is not the one the restate was written for' }
+        $t = $t.Replace($k, $swap[$k])
+    }
+    $t
+}
+
+function Invoke-SIDataHistoryPageKeyFill {
+    <#
+        Review B3 (wired: Invoke-SIDataHistory fills the page keys this release added before its collections are written or compared):
+        page-key columns added to the member row (-Columns) filled IN PLACE from each member's own state -- a page key IS a copy of a
+        state column (Get-SIDataHistoryWriteRangeSql writes f.[col] where the state holds the same f.[col]), so the state's value is
+        exactly what a full rewrite would write, also for a frozen collection whose stored rows are gone. In FindingId ranges, each
+        one statement, sized by its time; -StopNow is asked before every range (the run's budget, the window's end): a stop leaves
+        the collection to be filled again from its start (the fill only sets each copy to its state's value: doing it twice is the
+        same). Throws when a range cannot finish at one finding. Returns @{ Members; Seconds; Stopped }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [Parameter(Mandatory)][string[]]$Columns,
+          [long]$FirstSize = $script:SIDataHistory.FirstSize, [long]$TargetMs = $script:SIDataHistory.TargetMs, [scriptblock]$StopNow)
+    foreach ($col in $Columns) { if (-not (Test-SIDataChangedSetColumnName $col)) { throw 'a page key is not a plain name' } }
+    $setList = (@($Columns | ForEach-Object { 'm.[{0}] = s.[{0}]' -f $_ })) -join ', '
+    $sql = "SET NOCOUNT ON; UPDATE m SET $setList FROM sidata.FindingStateMember AS m JOIN sidata.FindingState AS s ON s.StateId = m.StateId WHERE m.CollectionId = CONVERT(int, @CollectionId) AND m.FindingId > CONVERT(bigint, @After) AND m.FindingId <= CONVERT(bigint, @Upto) /* one-statement-ok: one FindingId range of one collection */; SELECT @@ROWCOUNT;"
+    $c = [string]$CollectionId
+    $lh = @(@(& $Invoke 'SET NOCOUNT ON; SELECT MIN(FindingId) AS Lo, MAX(FindingId) AS Hi FROM sidata.FindingStateMember WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+    $lo = Get-SIDataChangedSetRowValue $lh 'Lo'; $hi = Get-SIDataChangedSetRowValue $lh 'Hi'
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $n = 0L
+    if ($null -ne $lo -and -not ($lo -is [System.DBNull])) {
+        $after = [long]$lo - 1; $size = [Math]::Max(1L, $FirstSize)
+        while ($after -lt [long]$hi) {
+            if ($StopNow) { $why = [string](& $StopNow); if ($why) { return [pscustomobject]@{ Members = $n; Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 1); Stopped = $why } } }
+            $upto = [long][Math]::Min([double]$hi, [double]$after + [double]$size)
+            $rr = Invoke-SIDataHistoryRange -Invoke $Invoke -Sql $sql -Mode 'scalar' -CollectionId $c -After $after -Upto $upto -What 'page-key range'
+            if ($rr.Stopped) { throw ('the page keys could not be filled: {0}' -f $rr.Stopped) }
+            if ($null -ne $rr.Answer -and -not ($rr.Answer -is [System.DBNull])) { $n += [long]$rr.Answer }
+            $span = [Math]::Max(1L, [long]$rr.Upto - $after); $after = [long]$rr.Upto
+            if (Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue) { $size = Get-SIDataNextSize -Current $span -ElapsedMs ([long]$rr.Ms) -TargetMs $TargetMs -Minimum 1 }
+        }
+    }
+    [pscustomobject]@{ Members = $n; Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 1); Stopped = '' }
+}
+
+function Update-SIDataHistoryDeltasAround {
+    <# The change sets a collection whose states were written again is in: its own against the collection before it, and the
+       NEXT collection's against it (review B1: a rewrite or a restate of an older collection must not leave the next one's
+       change set naming the replaced states). Returns @{ Prev; Next } (the collection ids, $null = none). #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$CollectionId)
+    $prev = & $Invoke (Get-SIDataHistoryPrevSql) @{ CollectionId = $CollectionId } 'scalar'
+    if ($null -ne $prev -and -not ($prev -is [System.DBNull])) { $null = & $Invoke (Get-SIDataHistoryDeltaSql) @{ CollectionId = $CollectionId; Prev = [string]$prev } 'reader' } else { $prev = $null }
+    $next = & $Invoke 'SET NOCOUNT ON; SELECT TOP (1) h.CollectionId FROM sidata.HistoryRun AS h WHERE h.PrevCollectionId = CONVERT(int, @C) ORDER BY h.CollectionId;' @{ C = $CollectionId } 'scalar'
+    if ($null -ne $next -and -not ($next -is [System.DBNull])) { $null = & $Invoke (Get-SIDataHistoryDeltaSql) @{ CollectionId = [string]$next; Prev = $CollectionId } 'reader' } else { $next = $null }
+    [pscustomobject]@{ Prev = $prev; Next = $next }
+}
+
+function Invoke-SIDataHistoryRestate {
+    <#
+        #1480 THE NAMED FINDINGS OF ONE COLLECTION STATED AGAIN from the collection's current rows (an asset merge / a report-name
+        repair moved them): their new states are written with the full write's own statement (Get-SIDataHistoryWriteRangeSql
+        -Ids: the same hash and strip expressions), their members re-pointed (a finding no longer in the collection loses its
+        member), the states nobody refers to any more go (as a full rewrite's Reset does), the change set of this collection
+        (against the one before it) and of the next one (against this) made again, the members counted, and the run row
+        re-stamped (HistoryRun.StampHash = the collection's marks now) -- so no full rewrite of the collection follows. The end
+        state equals a full rewrite of the collection (SIv3-FindingHistoryPerf). In FindingId batches, each one transaction;
+        a collection with no history row is left to the history step. Returns @{ CollectionId; Findings; NewStates; Restated }.
+    #>
+    param([Parameter(Mandatory)][long]$CollectionId, [Parameter(Mandatory)][AllowEmptyCollection()][long[]]$FindingIds, [scriptblock]$Invoke = $script:SIDataHistoryInvoke,
+          [int]$BatchSize = 5000)
+    if (-not $Invoke) { throw 'Invoke-SIDataHistoryRestate needs -Invoke (the data database seam)' }
+    $c = [string]$CollectionId
+    $res = [ordered]@{ CollectionId = $CollectionId; Findings = 0L; NewStates = 0L; Restated = $false }
+    $ids = @($FindingIds | Sort-Object -Unique)
+    if (-not $ids.Count) { return [pscustomobject]$res }
+    $hr = @(@(& $Invoke 'SET NOCOUNT ON; SELECT State, NewStates FROM sidata.HistoryRun WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+    if (-not $hr) { return [pscustomobject]$res }
+    # review B (c41e08c77) should-fix 1: the collection is NOT served and its marks are cleared FIRST -- whatever fails below (a
+    # write, the compare throwing), it is never served on restated states that were not compared; stamped current only after a clean compare
+    $null = & $Invoke "SET NOCOUNT ON; UPDATE sidata.HistoryRun SET StampHash = NULL WHERE CollectionId = CONVERT(int, @C); IF COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 0 WHERE CollectionId = CONVERT(int, @C)', N'@C nvarchar(20)', @C = @C;" @{ C = $c } 'nonquery'
+    $ns0 = Get-SIDataChangedSetRowValue $hr 'NewStates'; $ns0 = $(if ($null -eq $ns0 -or $ns0 -is [System.DBNull]) { 0L } else { [long]$ns0 })
+    $cols = Read-SIDataHistoryColumns -Invoke $Invoke
+    if ($cols.Missing.Count) { throw ('the history table lacks {0} column(s) of the findings: the next update adds them' -f $cols.Missing.Count) }
+    $mc = @($script:SIDataHistory.Member); if ($cols.PSObject.Properties['Member'] -and $null -ne $cols.Member) { $mc = @($cols.Member) }
+    $sql = Get-SIDataHistoryWriteRangeSql -StateColumns $cols.State -MemberColumns $mc -Ids
+    # review A2: the CIs the named findings stand on, before (their members) and after (their rows) -- every finding of them is
+    # compared after the restate, so a caller that left out a finding the merge also moved is found
+    $keyOf = {
+        param([string]$Sql)
+        $s = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        for ($i = 0; $i -lt $ids.Count; $i += 5000) {
+            $j = '[' + ((@($ids[$i..([Math]::Min($ids.Count, $i + 5000) - 1)]) | ForEach-Object { [string][long]$_ }) -join ',') + ']'
+            foreach ($r in @(@(& $Invoke $Sql @{ C = $c; Ids = $j } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) { $v = Get-SIDataChangedSetRowValue $r 'K'; if ($null -ne $v -and -not ($v -is [System.DBNull])) { [void]$s.Add([string]$v) } }
+        }
+        , $s
+    }
+    $keys = & $keyOf "SET NOCOUNT ON; SELECT DISTINCT m.AssetKey AS K FROM sidata.FindingStateMember AS m JOIN OPENJSON(@Ids) WITH (Id BIGINT '`$') AS k ON k.Id = m.FindingId WHERE m.CollectionId = CONVERT(int, @C);"
+    for ($i = 0; $i -lt $ids.Count; $i += [Math]::Max(1, $BatchSize)) {
+        $part = @($ids[$i..([Math]::Min($ids.Count, $i + [Math]::Max(1, $BatchSize)) - 1)])
+        $j = '[' + (($part | ForEach-Object { [string][long]$_ }) -join ',') + ']'
+        $m = & $Invoke $sql @{ CollectionId = $c; Ids = $j } 'scalar'
+        if ($null -ne $m -and -not ($m -is [System.DBNull])) { $res.Findings += [long]$m }
+    }
+    foreach ($k in (& $keyOf "SET NOCOUNT ON; SELECT DISTINCT f.AssetKey AS K FROM sidata.Finding AS f JOIN OPENJSON(@Ids) WITH (Id BIGINT '`$') AS k ON k.Id = f.FindingId WHERE f.CollectionId = CONVERT(int, @C);")) { [void]$keys.Add($k) }
+    # the states only the old members held (as the full rewrite's Reset removes them) -- the keyed walk (#1446); never while a
+    # pending collection is being written (the step's own rule)
+    $null = Remove-SIDataHistoryOrphanStates -Invoke $Invoke -UnlessWriting
+    # the change sets this collection is in: against the collection before it, and the next one's against it
+    $null = Update-SIDataHistoryDeltasAround -Invoke $Invoke -CollectionId $c
+    # the members counted (the marks are stamped current only after the compare below is clean)
+    $have = Get-SIDataHistoryStampColumns -Invoke $Invoke
+    $sh = Get-SIDataHistoryStampHashExpr -Alias 'c' -Have $have
+    $null = & $Invoke ("SET NOCOUNT ON; UPDATE h SET Members = (SELECT COUNT_BIG(*) FROM sidata.FindingStateMember AS m WHERE m.CollectionId = h.CollectionId) FROM sidata.HistoryRun AS h JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId WHERE h.CollectionId = CONVERT(int, @C);") @{ C = $c } 'nonquery'
+    $after = & $Invoke 'SET NOCOUNT ON; SELECT NewStates FROM sidata.HistoryRun WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'scalar'
+    if ($null -ne $after -and -not ($after -is [System.DBNull])) { $res.NewStates = [long]$after - $ns0 }
+    # review A2: the restated findings AND every finding of their CIs compared with the stored rows (the full compare's own
+    # statement over those findings). Any difference: the collection is not served and its marks are cleared, so the next
+    # history step writes it again in full and compares it -- never a restated state served without its compare
+    $cmpIds = New-Object 'System.Collections.Generic.HashSet[long]'
+    foreach ($i in $ids) { [void]$cmpIds.Add([long]$i) }
+    $kl = @($keys)
+    for ($i = 0; $i -lt $kl.Count; $i += 500) {
+        $kj = ConvertTo-Json -Compress -InputObject @($kl[$i..([Math]::Min($kl.Count, $i + 500) - 1)])
+        foreach ($r in @(@(& $Invoke "SET NOCOUNT ON; SELECT f.FindingId AS Id FROM sidata.Finding AS f WHERE f.CollectionId = CONVERT(int, @C) AND f.AssetKey IN (SELECT k.[value] FROM OPENJSON(@KeyList) AS k) UNION SELECT m.FindingId FROM sidata.FindingStateMember AS m WHERE m.CollectionId = CONVERT(int, @C) AND m.AssetKey IN (SELECT k.[value] FROM OPENJSON(@KeyList) AS k);" @{ C = $c; KeyList = $kj } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) { [void]$cmpIds.Add([long](Get-SIDataChangedSetRowValue $r 'Id')) }
+    }
+    $vsql = Get-SIDataHistoryVerifyRangeSql -Columns $cols.All -Ids
+    $all = @($cmpIds | Sort-Object); $res['Compared'] = [long]$all.Count; $res['Differences'] = 0L; $res['Detail'] = ''
+    for ($i = 0; $i -lt $all.Count; $i += [Math]::Max(1, $BatchSize)) {
+        $j = '[' + ((@($all[$i..([Math]::Min($all.Count, $i + [Math]::Max(1, $BatchSize)) - 1)]) | ForEach-Object { [string][long]$_ }) -join ',') + ']'
+        $r = @(@(& $Invoke $vsql @{ CollectionId = $c; Ids = $j } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        $d = [long](Get-SIDataChangedSetRowValue $r 'D')
+        if ($d -gt 0) { $res['Differences'] += $d; if (-not $res['Detail']) { $res['Detail'] = [string](Get-SIDataChangedSetRowValue $r 'Detail') } }
+    }
+    # stamped current ONLY after a clean compare (the marks were cleared first): the next history step then finds it current;
+    # it stays unserved until the serving step's readers' compare serves it again. Any difference: the marks stay cleared --
+    # the next history step writes it again in full and compares it
+    if ($res['Differences'] -eq 0) {
+        $null = & $Invoke ("SET NOCOUNT ON; UPDATE h SET StampHash = $sh FROM sidata.HistoryRun AS h JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId WHERE h.CollectionId = CONVERT(int, @C);") @{ C = $c } 'nonquery'
+    }
+    $res.Restated = $true
+    [pscustomobject]$res
 }
 
 function Get-SIDataHistoryStampHashExpr {
@@ -293,7 +480,25 @@ function Get-SIDataHistoryRowHashExpr {
 function Get-SIDataHistoryVerifyRangeSql {
     <# PURE. ONE FindingId range of one collection: sidata.Finding vs sidata.FindingAt, per FindingId, every column. Answers
        the rows that differ (missing on either side, or another hash) and up to 5 of them with the columns that differ. #>
-    param([Parameter(Mandatory)][string[]]$Columns)
+    # #1481 -Sample (SI_Data_OneModel on): only the findings of the sampled CIs on both sides -- the rolling part of the run
+    # (@RollSlot) and the 10 % sample (@Seed, @SamplePct), the changed set's own choice (Get-SIDataChangedSetSampleSql)
+    # -Ids (review A2, the restate's own compare): the findings @Ids (a JSON array of FindingIds) instead of a range -- the same
+    # statement with only its range swapped
+    param([Parameter(Mandatory)][string[]]$Columns, [switch]$Sample, [switch]$Ids)
+    if ($Ids) {
+        $t = (Get-SIDataHistoryVerifyRangeSql -Columns $Columns) -replace "`r`n", "`n"
+        $swap = [ordered]@{
+            'DECLARE @C INT = CONVERT(int, @CollectionId), @A BIGINT = CONVERT(bigint, @After), @U BIGINT = CONVERT(bigint, @Upto);' = "DECLARE @C INT = CONVERT(int, @CollectionId);`nSELECT DISTINCT k.Id INTO #k FROM OPENJSON(@Ids) WITH (Id BIGINT '`$') AS k WHERE k.Id IS NOT NULL;`nCREATE UNIQUE CLUSTERED INDEX cx ON #k (Id);"
+            'FROM sidata.Finding AS f WHERE f.CollectionId = @C AND f.FindingId > @A AND f.FindingId <= @U;' = 'FROM sidata.Finding AS f WHERE f.CollectionId = @C AND f.FindingId IN (SELECT k.Id FROM #k AS k);'
+            'FROM sidata.FindingAt(@C) AS f WHERE f.FindingId > @A AND f.FindingId <= @U;' = 'FROM sidata.FindingAt(@C) AS f WHERE f.FindingId IN (SELECT k.Id FROM #k AS k);'
+        }
+        foreach ($k in $swap.Keys) {
+            if ($t.IndexOf($k) -lt 0 -or $t.IndexOf($k) -ne $t.LastIndexOf($k)) { throw 'the compare statement is not the one the restate''s compare was written for' }
+            $t = $t.Replace($k, $swap[$k])
+        }
+        return $t
+    }
+    $smp = ''; if ($Sample) { $smp = ' AND (' + (Get-SIDataChangedSetSampleSql -Asset 'f.AssetKey') + ') = 1' }
     $h = Get-SIDataHistoryRowHashExpr -Columns $Columns -Alias 'f'
     # #1434 only the columns the hash reads go into the history rows' table (tempdb)
     $sel = (@($Columns | ForEach-Object { 'f.[{0}]' -f $_ })) -join ', '
@@ -301,20 +506,29 @@ function Get-SIDataHistoryVerifyRangeSql {
     @"
 SET NOCOUNT ON;
 DECLARE @C INT = CONVERT(int, @CollectionId), @A BIGINT = CONVERT(bigint, @After), @U BIGINT = CONVERT(bigint, @Upto);
-SELECT f.FindingId, $h AS H INTO #o FROM sidata.Finding AS f WHERE f.CollectionId = @C AND f.FindingId > @A AND f.FindingId <= @U;
+-- #1445 the STORED rows are read ONCE into a table of their own too (only the columns the hash reads) and hashed from there:
+-- hashed straight off sidata.Finding the statement was 85-90 % of the range (runner, 30k-finding collection: 20,000 rows
+-- 64.8 s, while the same hash over the same columns from a table took 3.4 s). Every table of the compare is KEYED by FindingId
+-- (both sides are unique by their primary keys) and the two sides are merged in key order: the same method at every size
+SELECT $sel INTO #or FROM sidata.Finding AS f WHERE f.CollectionId = @C AND f.FindingId > @A AND f.FindingId <= @U$smp;
+CREATE TABLE #o (FindingId BIGINT NOT NULL PRIMARY KEY CLUSTERED, H VARBINARY(8000) NULL);
+INSERT #o (FindingId, H) SELECT f.FindingId, $h FROM #or AS f;
 -- #1434 the history's rows are read ONCE into a table of their own (only the columns the hash reads) and hashed from there:
 -- hashed straight off sidata.FindingAt, the document's rebuild (a chain of JSON_MODIFY steps) was worked out again for every
 -- place the hash names the column (runner: 5,000 findings 32.7-36.1 s straight, 16.3-16.9 s through the table -- the same values
 -- hashed, the same answer)
-SELECT $sel INTO #nr FROM sidata.FindingAt(@C) AS f WHERE f.FindingId > @A AND f.FindingId <= @U;
-SELECT f.FindingId, $h AS H INTO #n FROM #nr AS f;
-DROP TABLE #nr;
-SELECT COALESCE(o.FindingId, n.FindingId) AS FindingId, CASE WHEN o.FindingId IS NULL OR n.FindingId IS NULL THEN 1 ELSE 0 END AS Missing
-INTO #d FROM #o AS o FULL JOIN #n AS n ON n.FindingId = o.FindingId WHERE o.FindingId IS NULL OR n.FindingId IS NULL OR o.H <> n.H;
+SELECT $sel INTO #nr FROM sidata.FindingAt(@C) AS f WHERE f.FindingId > @A AND f.FindingId <= @U$smp;
+CREATE TABLE #n (FindingId BIGINT NOT NULL PRIMARY KEY CLUSTERED, H VARBINARY(8000) NULL);
+INSERT #n (FindingId, H) SELECT f.FindingId, $h FROM #nr AS f;
+CREATE TABLE #d (FindingId BIGINT NOT NULL PRIMARY KEY CLUSTERED, Missing INT NOT NULL);
+INSERT #d (FindingId, Missing) SELECT COALESCE(o.FindingId, n.FindingId), CASE WHEN o.FindingId IS NULL OR n.FindingId IS NULL THEN 1 ELSE 0 END
+FROM #o AS o FULL JOIN #n AS n ON n.FindingId = o.FindingId WHERE o.FindingId IS NULL OR n.FindingId IS NULL OR o.H <> n.H OPTION (MERGE JOIN);
+-- the detail: the first five rows that differ, their columns compared from the two sides' rows already read (#or, #nr)
+SELECT TOP (5) d.FindingId, d.Missing INTO #t FROM #d AS d ORDER BY d.FindingId;
 SELECT (SELECT COUNT_BIG(*) FROM #o) AS N, (SELECT COUNT_BIG(*) FROM #n) AS NN, (SELECT COUNT_BIG(*) FROM #d) AS D,
        (SELECT CONCAT(ISNULL(SUM(CONVERT(decimal(38, 0), CONVERT(bigint, SUBSTRING(H, 1, 7)))), 0), N'|', ISNULL(SUM(CONVERT(decimal(38, 0), CONVERT(bigint, SUBSTRING(H, 8, 7)))), 0), N'|', ISNULL(SUM(CONVERT(decimal(38, 0), CONVERT(bigint, SUBSTRING(H, 15, 7)))), 0), N'|', ISNULL(SUM(CONVERT(decimal(38, 0), CONVERT(bigint, SUBSTRING(H, 22, 7)))), 0)) FROM #o) AS SO,
        (SELECT CONCAT(ISNULL(SUM(CONVERT(decimal(38, 0), CONVERT(bigint, SUBSTRING(H, 1, 7)))), 0), N'|', ISNULL(SUM(CONVERT(decimal(38, 0), CONVERT(bigint, SUBSTRING(H, 8, 7)))), 0), N'|', ISNULL(SUM(CONVERT(decimal(38, 0), CONVERT(bigint, SUBSTRING(H, 15, 7)))), 0), N'|', ISNULL(SUM(CONVERT(decimal(38, 0), CONVERT(bigint, SUBSTRING(H, 22, 7)))), 0)) FROM #n) AS SN,
-       (SELECT STRING_AGG(CONVERT(nvarchar(max), x.T), N'; ') FROM (SELECT TOP (5) CONCAT(N'finding ', d.FindingId, N': ', CASE WHEN d.Missing = 1 THEN N'missing' ELSE (SELECT CONCAT($cmp) FROM sidata.Finding AS a CROSS JOIN sidata.FindingAt(@C) AS b WHERE a.CollectionId = @C AND a.FindingId = d.FindingId AND b.FindingId = d.FindingId) END) AS T FROM #d AS d ORDER BY d.FindingId) AS x) AS Detail;
+       (SELECT STRING_AGG(CONVERT(nvarchar(max), x.T), N'; ') WITHIN GROUP (ORDER BY x.FindingId) FROM (SELECT t.FindingId, CONCAT(N'finding ', t.FindingId, N': ', CASE WHEN t.Missing = 1 THEN N'missing' ELSE (SELECT CONCAT($cmp) FROM #or AS a JOIN #nr AS b ON b.FindingId = a.FindingId WHERE a.FindingId = t.FindingId) END) AS T FROM #t AS t) AS x) AS Detail;
 "@
 }
 
@@ -418,8 +632,14 @@ function Get-SIDataHistoryPendingSql {
        recorded since the collection was verified that is not 'failed' (a verified collection without them gets only those). #>
     param([string[]]$Have = @())
     $sh = Get-SIDataHistoryStampHashExpr -Alias 'c' -Have $Have
-    $checked = "CASE WHEN h.State = N'verified' AND h.VerifiedAt IS NOT NULL AND NOT EXISTS (SELECT 1 FROM (VALUES (N'changes'), (N'summary-groups'), (N'key-figures')) AS r (R) WHERE NOT EXISTS (SELECT 1 FROM sidata.HistoryCompare AS q WHERE q.CollectionId = c.CollectionId AND q.Reader = r.R AND q.At >= h.VerifiedAt AND q.Outcome <> N'failed')) THEN 1 ELSE 0 END"
-    "SET NOCOUNT ON; SELECT c.CollectionId, c.CollectionTime, $sh AS Stamp, h.State, h.StampHash, h.ColumnSet, h.UptoFindingId, h.VerifyUpto, $checked AS Checked, (SELECT COUNT_BIG(*) FROM sidata.FindingStateMember AS hm WHERE hm.CollectionId = c.CollectionId) AS HM, (SELECT MIN(f.FindingId) FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) AS Lo, (SELECT MAX(f.FindingId) FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) AS Hi, (SELECT COUNT_BIG(*) FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) AS N FROM sidata.Collection AS c LEFT JOIN sidata.HistoryRun AS h ON h.CollectionId = c.CollectionId WHERE c.Kind = N'Detailed' AND c.Status = N'Complete' AND c.RetiredAt IS NULL ORDER BY c.CollectionTime, c.CollectionId;"
+    # #1478 (G) checked = a recorded outcome of each check, made since the collection was verified, that is not failed (a
+    # not-ready one stands while nothing changed: an aggregate the install does not build is never asked again every run), AND
+    # made against the pair as it is now: the change set's pair (PrevCollectionId) is the collection's base now
+    # (np: What changed's pair with a written / verified history, as Get-SIDataHistoryPrevSql) and that pair was not written
+    # again after the check -- else the change set is worked out again and the checks are made again
+    $np = "(SELECT h2.CollectionId, h2.WrittenAt FROM ($(Get-SIDataChangePrevSql -Of 'c')) AS pv JOIN sidata.HistoryRun AS h2 ON h2.CollectionId = pv.CollectionId AND h2.State IN (N'written', N'verified'))"
+    $checked = "CASE WHEN h.State = N'verified' AND h.VerifiedAt IS NOT NULL AND ISNULL(h.PrevCollectionId, -1) = ISNULL(np.CollectionId, -1) AND NOT EXISTS (SELECT 1 FROM (VALUES (N'changes'), (N'summary-groups'), (N'key-figures')) AS r (R) WHERE NOT EXISTS (SELECT 1 FROM sidata.HistoryCompare AS q WHERE q.CollectionId = c.CollectionId AND q.Reader = r.R AND q.At >= h.VerifiedAt AND q.At >= ISNULL(np.WrittenAt, h.VerifiedAt) AND q.Outcome <> N'failed')) THEN 1 ELSE 0 END"
+    "SET NOCOUNT ON; SELECT c.CollectionId, c.CollectionTime, $sh AS Stamp, h.State, h.StampHash, h.ColumnSet, h.UptoFindingId, h.VerifyUpto, $checked AS Checked, (SELECT COUNT_BIG(*) FROM sidata.FindingStateMember AS hm WHERE hm.CollectionId = c.CollectionId) AS HM, (SELECT MIN(f.FindingId) FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) AS Lo, (SELECT MAX(f.FindingId) FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) AS Hi, (SELECT COUNT_BIG(*) FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) AS N FROM sidata.Collection AS c LEFT JOIN sidata.HistoryRun AS h ON h.CollectionId = c.CollectionId OUTER APPLY $np AS np WHERE c.Kind = N'Detailed' AND c.Status = N'Complete' AND c.RetiredAt IS NULL ORDER BY c.CollectionTime, c.CollectionId;"
 }
 
 function ConvertTo-SIDataHistoryBytes {
@@ -429,6 +649,122 @@ function ConvertTo-SIDataHistoryBytes {
     if ($Value -is [byte[]]) { return [System.BitConverter]::ToString($Value) }
     if ($Value -is [object[]] -and @($Value | Where-Object { $_ -isnot [byte] }).Count -eq 0) { return [System.BitConverter]::ToString([byte[]]$Value) }
     [string]$Value
+}
+
+function Get-SIDataHistoryPendingWritingSql {
+    <# PURE. #1477 A subquery: one row (1) while a collection the step will still write -- Detailed, Complete, not retired -- has
+       its history 'writing'. A 'writing' row of a retired or gone collection is closed by the step (Close-SIDataHistoryLeftOver)
+       and never holds anything back. #>
+    "SELECT TOP (1) 1 FROM sidata.HistoryRun AS h JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId WHERE h.State = N'writing' AND c.Kind = N'Detailed' AND c.Status = N'Complete' AND c.RetiredAt IS NULL"
+}
+
+function Close-SIDataHistoryLeftOver {
+    <# #1477 The history a step left UNFINISHED ('writing' or 'failed') of a collection that is no longer pending (retired, gone or
+       not complete -- the step never visits it again) is closed: its members go (the keyed walk; never the published
+       collection's), its change set, compare records and run row go. It was never served (only a verified collection is).
+       A state another collection holds stays; the states nobody refers to any more go with the retention. Returns the
+       collections closed as @{ CollectionId; State; When }. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    $rows = @(@(& $Invoke @'
+SET NOCOUNT ON;
+SELECT h.CollectionId, h.State, c.CollectionTime FROM sidata.HistoryRun AS h LEFT JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId
+WHERE h.State IN (N'writing', N'failed')
+  AND (c.CollectionId IS NULL OR c.RetiredAt IS NOT NULL OR c.Status <> N'Complete' OR c.Kind <> N'Detailed')
+  AND NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p WHERE p.Name = N'current' AND p.DetailedCollectionId = h.CollectionId)
+ORDER BY h.CollectionId;
+'@ @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($r in $rows) {
+        $cid = [string](Get-SIDataChangedSetRowValue $r 'CollectionId')
+        $null = Remove-SIDataHistoryMembers -Invoke $Invoke -CollectionId $cid -KeepPublished
+        $null = & $Invoke 'SET NOCOUNT ON; DELETE FROM sidata.FindingStateDelta WHERE CollectionId = CONVERT(int, @C) OR PrevCollectionId = CONVERT(int, @C); DELETE FROM sidata.HistoryCompare WHERE CollectionId = CONVERT(int, @C); DELETE FROM sidata.HistoryRun WHERE CollectionId = CONVERT(int, @C) AND State IN (N''writing'', N''failed'') AND NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.CollectionId = CONVERT(int, @C));' @{ C = $cid } 'nonquery'
+        $when = Get-SIDataChangedSetRowValue $r 'CollectionTime'
+        $out.Add([pscustomobject]@{ CollectionId = [long]$cid; State = [string](Get-SIDataChangedSetRowValue $r 'State'); When = $(if ($when -is [datetime]) { $when.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { 'a collection no longer kept' }) })
+    }
+    # each closed collection as its own item (never one array as one item: the caller counts them)
+    $out.ToArray()
+}
+
+function Get-SIDataHistoryOrphanStatesRangeSql {
+    <# PURE. #1434 ONE KEY WINDOW of sidata.FindingState (@After < StateId <= @Upto; -Open: every state after @After, the walk's
+       last window): at most @Max states in it that no member refers to go (the old loop's 20,000 a statement: one transaction
+       never holds more). Answers Deleted; the walk repeats a window while a statement deleted @Max. -UnlessWriting: nothing goes
+       while a collection's history is being written (the retention's rule). Both bounds are the statement's own parameters
+       (two statements, no "@Upto IS NULL OR"): the clustered key's lead is sought on both ends, a window never reads past
+       itself. No ORDER BY: on the collection partitions an ordered TOP would read every partition's rest each time. Walked from
+       0 to past the last state, the states removed are EXACTLY those of the old loop (DELETE TOP (20000) ... WHERE NOT EXISTS
+       until 0) -- every state no member refers to. #>
+    param([switch]$UnlessWriting, [switch]$Open)
+    # #1477 only a collection still PENDING (Detailed, Complete, not retired) being written holds the states back: a row left
+    # 'writing' by a retired or gone collection is never resumed, and must never block the clean-up
+    $w = if ($UnlessWriting) { ' AND NOT EXISTS (' + (Get-SIDataHistoryPendingWritingSql) + ')' } else { '' }
+    $u = if ($Open) { '' } else { ' AND s.StateId <= CONVERT(bigint, @Upto)' }
+    @"
+SET NOCOUNT ON;
+DELETE TOP (CONVERT(int, @Max)) s FROM sidata.FindingState AS s WHERE s.StateId > CONVERT(bigint, @After)$u AND NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS o WHERE o.StateId = s.StateId)$w /* one-statement-ok: one key window of the states, at most @Max rows */;
+SELECT CONVERT(bigint, @@ROWCOUNT) AS Deleted;
+"@
+}
+
+function Remove-SIDataHistoryOrphanStates {
+    <# #1434 Every state no member refers to any more, in ONE walk of FindingState's key (Get-SIDataHistoryOrphanStatesRangeSql):
+       windows of StateIds up to the table's identity (IDENT_CURRENT: no state is above it unless reseeded; not readable =
+       MAX(StateId)), each window sized from the measured time of the one before (Get-SIDataNextSize), at most -MaxRows states
+       a statement (a window is repeated while it deletes that many), then the open window past it (whatever lies above -- a
+       state made since, a reseeded identity -- is never left). Returns the states removed. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [switch]$UnlessWriting, [long]$FirstSize = 50000, [long]$TargetMs = $script:SIDataHistory.TargetMs,
+          [int]$MaxRows = 20000)
+    # a history being written = nothing goes (the statement's own rule too): the walk is not started
+    if ($UnlessWriting -and [string](& $Invoke ('SET NOCOUNT ON; ' + (Get-SIDataHistoryPendingWritingSql) + ';') @{} 'scalar') -eq '1') { return 0L }
+    $sql = Get-SIDataHistoryOrphanStatesRangeSql -UnlessWriting:$UnlessWriting
+    $open = Get-SIDataHistoryOrphanStatesRangeSql -UnlessWriting:$UnlessWriting -Open
+    $top = & $Invoke "SET NOCOUNT ON; SELECT CONVERT(bigint, COALESCE(IDENT_CURRENT(N'sidata.FindingState'), (SELECT MAX(s.StateId) FROM sidata.FindingState AS s), 0));" @{} 'scalar'
+    $top = if ($null -eq $top -or $top -is [System.DBNull]) { 0L } else { [long]$top }
+    $after = 0L; $size = [Math]::Max(1L, $FirstSize); $total = 0L; $max = [Math]::Max(1, $MaxRows)
+    $sized = [bool](Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue)
+    while ($after -lt $top) {
+        $upto = [long][Math]::Min([double]$top, [double]$after + [double]$size)
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        do { $k = [long](& $Invoke $sql @{ After = [string]$after; Upto = [string]$upto; Max = [string]$max } 'scalar'); $total += $k } while ($k -ge $max)
+        $after = $upto
+        if ($sized) { $size = Get-SIDataNextSize -Current $size -ElapsedMs $sw.ElapsedMilliseconds -TargetMs $TargetMs -Minimum 1000 }
+    }
+    do { $k = [long](& $Invoke $open @{ After = [string]$after; Max = [string]$max } 'scalar'); $total += $k } while ($k -ge $max)
+    $total
+}
+function Remove-SIDataHistoryMembers {
+    <# #1434 One collection's members, in ONE walk of its FindingIds (each range read once; the old DELETE TOP (50000) loop sought
+       the collection's start again in every pass). -KeepPublished: never the published collection's (the retention's rule).
+       Returns the members removed. #>
+    # -MaxRows: at most the old loop's 50,000 members a statement (one transaction never holds more)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$CollectionId, [switch]$KeepPublished, [long]$FirstSize = 50000, [long]$TargetMs = $script:SIDataHistory.TargetMs, [long]$MaxRows = 50000)
+    $keep = if ($KeepPublished) { " AND NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p WHERE p.Name = N'current' AND p.DetailedCollectionId = @C)" } else { '' }
+    $sql = @"
+SET NOCOUNT ON;
+DECLARE @C INT = CONVERT(int, @CollectionId), @L BIGINT = CONVERT(bigint, @After), @H BIGINT, @n BIGINT = 0;
+SELECT @H = MAX(k.FindingId) FROM (SELECT TOP (CONVERT(int, @Size)) m.FindingId FROM sidata.FindingStateMember AS m WHERE m.CollectionId = @C AND m.FindingId > @L ORDER BY m.FindingId) AS k;
+IF @H IS NOT NULL
+BEGIN
+    DELETE FROM sidata.FindingStateMember WHERE CollectionId = @C AND FindingId > @L AND FindingId <= @H$keep /* one-statement-ok: one FindingId range of one collection */;
+    SET @n = @@ROWCOUNT;
+END
+SELECT @H AS Upto, @n AS Deleted;
+"@
+    $after = [long]::MinValue; $size = [Math]::Min([Math]::Max(1L, $FirstSize), [Math]::Max(1L, $MaxRows)); $total = 0L
+    $sized = [bool](Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue)
+    while ($true) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $r = @(@(& $Invoke $sql @{ CollectionId = $CollectionId; After = [string]$after; Size = [string]$size } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        $u = Get-SIDataChangedSetRowValue $r 'Upto'
+        if ($null -eq $u -or $u -is [System.DBNull]) { break }
+        $d = [long](Get-SIDataChangedSetRowValue $r 'Deleted'); $total += $d
+        # the published collection is kept: nothing of it goes, so nothing more is read
+        if ($KeepPublished -and $d -eq 0) { break }
+        $after = [long]$u
+        if ($sized) { $size = Get-SIDataNextSize -Current $size -ElapsedMs $sw.ElapsedMilliseconds -TargetMs $TargetMs -Minimum 1000 }
+        $size = [Math]::Min($size, [Math]::Max(1L, $MaxRows))
+    }
+    $total
 }
 
 function Reset-SIDataHistoryCollection {
@@ -449,8 +785,9 @@ function Reset-SIDataHistoryCollection {
     # rewrite left behind) is never matched again by its hash; a state another collection holds stays (it was checked there).
     # The members go FIRST (every member's state is there: FK_FindingStateMember_State), then every state no member refers to
     # any more -- exactly the states only this collection held (a new state is written in the same transaction as its members)
-    while ([long](& $Invoke 'SET NOCOUNT ON; DELETE TOP (50000) FROM sidata.FindingStateMember WHERE CollectionId = CONVERT(int, @C); SELECT @@ROWCOUNT;' @{ C = $c } 'scalar') -gt 0) { }
-    while ([long](& $Invoke 'SET NOCOUNT ON; DELETE TOP (20000) s FROM sidata.FindingState AS s WHERE NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS o WHERE o.StateId = s.StateId); SELECT @@ROWCOUNT;' @{ C = $c } 'scalar') -gt 0) { }
+    # #1434 each in ONE keyed walk (each row read once): the old DELETE TOP loops read again from the start in every pass
+    $null = Remove-SIDataHistoryMembers -Invoke $Invoke -CollectionId $c
+    $null = Remove-SIDataHistoryOrphanStates -Invoke $Invoke
     $upto = if ($null -eq $Lo -or $Lo -is [System.DBNull]) { '0' } else { [string]([long]$Lo - 1) }
     $null = & $Invoke @'
 SET NOCOUNT ON;
@@ -459,14 +796,60 @@ INSERT sidata.HistoryRun (CollectionId, State, UptoFindingId, Members, NewStates
 '@ @{ C = $c; Upto = $upto; Stamp = (ConvertTo-SIDataHistoryBytes $Stamp).Replace('-', ''); Set = $ColumnSet } 'nonquery'
 }
 
+function Test-SIDataHistoryTimeout {
+    <# PURE. #1477 Is this failure a statement that ran past its time limit (SQL -2 / 258 -- the client's timeout, e.g. the
+       bounded window's 120 s; SqlException numbers or the seam's SISqlNumbers anywhere in the chain)? #>
+    param([AllowNull()]$ErrorRecord)
+    $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } elseif ($ErrorRecord -is [System.Exception]) { $ErrorRecord } else { $null }
+    while ($ex) {
+        if ($ex -is [System.Data.SqlClient.SqlException]) { if ([int]$ex.Number -in -2, 258) { return $true }; foreach ($er in @($ex.Errors)) { if ([int]$er.Number -in -2, 258) { return $true } } }
+        try { if ($ex.Data -and $ex.Data.Contains('SISqlNumbers') -and @(@($ex.Data['SISqlNumbers']) | Where-Object { [int]$_ -in -2, 258 }).Count) { return $true } } catch { }
+        $ex = $ex.InnerException
+    }
+    $false
+}
+
+function Invoke-SIDataHistoryRange {
+    <# #1477 ONE range statement (@CollectionId, @After < FindingId <= @Upto) that never ends a step on a statement time limit:
+       a range that runs past it (Test-SIDataHistoryTimeout) is cut in half and run again from the same mark, down to ONE
+       finding. Safe to run again: a write range is one transaction (XACT_ABORT ON: a timeout rolls it back) that replaces
+       its own members; a compare range only reads. Only a single finding that cannot finish stops (Stopped = why; the
+       collection stays at its mark). Returns @{ Answer; Upto (where this range ended); Ms (the finished statement's time);
+       Cut (times halved); Stopped }. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Sql, [Parameter(Mandatory)][string]$Mode,
+          [Parameter(Mandatory)][string]$CollectionId, [Parameter(Mandatory)][long]$After, [Parameter(Mandatory)][long]$Upto,
+          [scriptblock]$Log = { param($l, $m) }, [string]$What = 'range', [hashtable]$Extra)
+    $u = $Upto; $cut = 0
+    while ($true) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $prm = @{ CollectionId = $CollectionId; After = [string]$After; Upto = [string]$u }; if ($Extra) { foreach ($k in $Extra.Keys) { $prm[$k] = [string]$Extra[$k] } }
+            $a = & $Invoke $Sql $prm $Mode
+            return [pscustomobject]@{ Answer = $a; Upto = $u; Ms = $sw.ElapsedMilliseconds; Cut = $cut; Stopped = '' }
+        } catch {
+            if (-not (Test-SIDataHistoryTimeout $_)) { throw }
+            $span = $u - $After
+            if ($span -le 1) {
+                return [pscustomobject]@{ Answer = $null; Upto = $After; Ms = $sw.ElapsedMilliseconds; Cut = $cut; Stopped = ('one finding (after {0}) ran past the statement''s time limit' -f $After) }
+            }
+            $half = [long][Math]::Floor($span / 2)
+            & $Log 'INFO' ("history     : a {0} of {1:N0} finding(s) ran past the statement's time limit -- cut to {2:N0} and run again from the same mark" -f $What, $span, $half)
+            $u = $After + $half; $cut++
+        }
+    }
+}
+
 function Invoke-SIDataHistoryWrite {
     <# One collection into the history: from its resume mark (or from the start), in FindingId ranges, then 'written' once every
        finding is a member (else it throws). Returns @{ Members; NewStates }. #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [Parameter(Mandatory)]$Columns,
           [Parameter(Mandatory)]$Lo, [Parameter(Mandatory)]$Hi, [Parameter(Mandatory)][long]$Findings, [long]$Upto,
           [long]$FirstSize = $script:SIDataHistory.FirstSize, [long]$TargetMs = $script:SIDataHistory.TargetMs, [scriptblock]$Log = { param($l, $m) },
-          [scriptblock]$StopNow)
+          [scriptblock]$StopNow, [scriptblock]$OnRange, [long]$DoneBefore = 0)
     $c = [string]$CollectionId
+    # #1445 the progress record: after every range, the ranges and the findings written so far (-OnRange: param($ranges, $done))
+    # (-DoneBefore, #1477: the members a resumed write already holds -- its progress goes on from there, never from 0)
+    $ranges = 0L; $doneW = [Math]::Max(0L, $DoneBefore)
     if ($null -ne $Lo -and -not ($Lo -is [System.DBNull])) {
         $from = [Math]::Max([long]$Lo, $Upto + 1)
         if ($from -le [long]$Hi) {
@@ -482,10 +865,13 @@ function Invoke-SIDataHistoryWrite {
                 if ($StopNow) { $why = [string](& $StopNow); if ($why) { return [pscustomobject]@{ Members = 0L; NewStates = 0L; Stopped = $why; Upto = $after } } }
                 if ($paced) { $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Log $Log; if ($pace.Shrink) { $size = [Math]::Max(1L, [long][Math]::Floor($size / 2)) } }
                 $upto = [long][Math]::Min([double]$Hi, [double]$after + [double]$size)
-                $sw = [Diagnostics.Stopwatch]::StartNew()
-                $null = & $Invoke $sql @{ CollectionId = $c; After = [string]$after; Upto = [string]$upto } 'scalar'
-                $lastMs = $sw.ElapsedMilliseconds
-                $after = $upto
+                # #1477 a range past the statement's time limit is cut and run again (Invoke-SIDataHistoryRange)
+                $rr = Invoke-SIDataHistoryRange -Invoke $Invoke -Sql $sql -Mode 'scalar' -CollectionId $c -After $after -Upto $upto -Log $Log -What 'write range'
+                if ($rr.Stopped) { return [pscustomobject]@{ Members = 0L; NewStates = 0L; Stopped = [string]$rr.Stopped; Upto = $after } }
+                $wm = $rr.Answer; $lastMs = [long]$rr.Ms
+                if ($rr.Cut -gt 0) { $size = [Math]::Max(1L, [long]$rr.Upto - $after) }
+                $after = [long]$rr.Upto
+                if ($OnRange) { $ranges++; if ($null -ne $wm -and -not ($wm -is [System.DBNull])) { $doneW += [long]$wm }; try { & $OnRange $ranges $doneW } catch { } }
                 if ($sized) { $size = Get-SIDataNextSize -Current $size -ElapsedMs $lastMs -TargetMs $TargetMs -Minimum 1 }
             }
         }
@@ -507,8 +893,12 @@ function Invoke-SIDataHistoryVerify {
        verified / differs. Returns @{ Rows; Differences; Detail; Stopped; Checksum; Upto }. #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [Parameter(Mandatory)]$Columns, $Lo, $Hi,
           [long]$FirstSize = $script:SIDataHistory.FirstSize, [long]$TargetMs = $script:SIDataHistory.TargetMs, [scriptblock]$Log = { param($l, $m) },
-          [scriptblock]$StopNow, [switch]$Resume)
-    $c = [string]$CollectionId; $rows = 0L; $diff = 0L; $detail = New-Object System.Collections.Generic.List[string]
+          [scriptblock]$StopNow, [switch]$Resume, [scriptblock]$OnRange,
+          # #1481 (SI_Data_OneModel on): @{ Seed; Pct; Slot } -- only the findings of the sampled CIs are compared (the rolling
+          # part Slot of 0..6 and Pct % of the CIs by Seed), on both sides; the members are still counted against EVERY finding
+          [hashtable]$Sample)
+    $c = [string]$CollectionId; $rows = 0L; $ranges = 0L; $diff = 0L; $detail = New-Object System.Collections.Generic.List[string]
+    $extra = $null; if ($Sample) { $extra = @{ Seed = [string][int]$Sample.Seed; SamplePct = [string][int]$Sample.Pct; RollSlot = [string][int]$Sample.Slot } }
     $sumO = '0|0|0|0|0'; $sumN = '0|0|0|0|0'
     $after = $(if ($null -ne $Lo -and -not ($Lo -is [System.DBNull])) { [long]$Lo - 1 } else { 0L })
     $resumed = $false
@@ -524,16 +914,20 @@ function Invoke-SIDataHistoryVerify {
     if (-not $resumed) { $null = & $Invoke 'SET NOCOUNT ON; UPDATE sidata.HistoryRun SET VerifyUpto = NULL, VerifyRows = NULL, VerifyDiff = NULL, SumStored = NULL, SumHistory = NULL WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'nonquery' }
     $nNew = $rows
     if ($null -ne $Lo -and -not ($Lo -is [System.DBNull])) {
-        $sql = Get-SIDataHistoryVerifyRangeSql -Columns $Columns.All
+        $sql = Get-SIDataHistoryVerifyRangeSql -Columns $Columns.All -Sample:([bool]$Sample)
         $size = [Math]::Max(1L, $FirstSize); $lastMs = 0L
         $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue)
         while ($after -lt [long]$Hi) {
             if ($StopNow) { $why = [string](& $StopNow); if ($why) { return [pscustomobject]@{ Rows = $rows; Differences = $diff; Detail = ($detail -join '; '); Stopped = $why; Checksum = ''; Upto = $after } } }
             if ($paced) { $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Log $Log; if ($pace.Shrink) { $size = [Math]::Max(1L, [long][Math]::Floor($size / 2)) } }
             $upto = [long][Math]::Min([double]$Hi, [double]$after + [double]$size)
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            $r = @(@(& $Invoke $sql @{ CollectionId = $c; After = [string]$after; Upto = [string]$upto } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
-            $lastMs = $sw.ElapsedMilliseconds
+            # #1477 a range past the statement's time limit is cut and run again (Invoke-SIDataHistoryRange); it only reads
+            $rr = Invoke-SIDataHistoryRange -Invoke $Invoke -Sql $sql -Mode 'reader' -CollectionId $c -After $after -Upto $upto -Log $Log -What 'compare range' -Extra $extra
+            if ($rr.Stopped) { return [pscustomobject]@{ Rows = $rows; Differences = $diff; Detail = ($detail -join '; '); Stopped = [string]$rr.Stopped; Checksum = ''; Upto = $after } }
+            $r = @(@($rr.Answer) | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+            $lastMs = [long]$rr.Ms
+            if ($rr.Cut -gt 0) { $size = [Math]::Max(1L, [long]$rr.Upto - $after) }
+            $upto = [long]$rr.Upto
             $n = [long](Get-SIDataChangedSetRowValue $r 'N'); $rows += $n; $d = [long](Get-SIDataChangedSetRowValue $r 'D'); $diff += $d
             $nn = [long](Get-SIDataChangedSetRowValue $r 'NN')
             $sumO = Add-SIDataHistorySum -A $sumO -B ('{0}|{1}' -f $n, (Get-SIDataChangedSetRowValue $r 'SO'))
@@ -542,21 +936,34 @@ function Invoke-SIDataHistoryVerify {
             $after = $upto
             $dt = ($detail -join '; '); if ($dt.Length -gt 1000) { $dt = $dt.Substring(0, 997) + '...' }
             $null = & $Invoke 'SET NOCOUNT ON; UPDATE sidata.HistoryRun SET VerifyUpto = CONVERT(bigint, @U), VerifyRows = CONVERT(bigint, @R), VerifyDiff = CONVERT(bigint, @D), SumStored = @SO, SumHistory = @SN, Diff = @T WHERE CollectionId = CONVERT(int, @C);' @{ C = $c; U = [string]$after; R = [string]$rows; D = [string]$diff; SO = $sumO; SN = $sumN; T = $(if ($dt) { $dt } else { $null }) } 'nonquery'
+            # #1445 the progress record: the ranges and the findings compared so far
+            if ($OnRange) { $ranges++; try { & $OnRange $ranges $rows } catch { } }
             if (Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue) { $size = Get-SIDataNextSize -Current $size -ElapsedMs $lastMs -TargetMs $TargetMs -Minimum 1 }
         }
     }
     $members = [long](& $Invoke 'SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'scalar')
-    if ($members -ne $rows) { $diff += [Math]::Abs($members - $rows); $detail.Add(('{0:N0} member(s) for {1:N0} finding(s)' -f $members, $rows)) }
+    # #1481 the members against EVERY finding of the collection (a sample compares only some of them)
+    $all = $rows; if ($Sample) { $all = [long](& $Invoke 'SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'scalar') }
+    if ($members -ne $all) { $diff += [Math]::Abs($members - $all); $detail.Add(('{0:N0} member(s) for {1:N0} finding(s)' -f $members, $all)) }
+    if ($Sample) {
+        # review A1: errors that net to zero outside the sample (a stray member + a missing one) -- both counted over the WHOLE
+        # collection, each one keyed anti-join (linear): members without a finding, findings without a member
+        $x = @(@(& $Invoke 'SET NOCOUNT ON; SELECT (SELECT COUNT_BIG(*) FROM sidata.FindingStateMember AS m WHERE m.CollectionId = CONVERT(int, @C) AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = m.CollectionId AND f.FindingId = m.FindingId)) AS Stray, (SELECT COUNT_BIG(*) FROM sidata.Finding AS f WHERE f.CollectionId = CONVERT(int, @C) AND NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.CollectionId = f.CollectionId AND m.FindingId = f.FindingId)) AS Lost;' @{ C = $c } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        $stray = [long](Get-SIDataChangedSetRowValue $x 'Stray'); $lost = [long](Get-SIDataChangedSetRowValue $x 'Lost')
+        if ($stray -gt 0 -or $lost -gt 0) { $diff += ($stray + $lost); $detail.Add(('{0:N0} member(s) without a finding, {1:N0} finding(s) without a member' -f $stray, $lost)) }
+    }
     if ($sumO -ne $sumN -and $diff -eq 0) { $diff += 1; $detail.Add('the checksums of the two sides differ') }
     $text = ($detail -join '; '); if ($text.Length -gt 1000) { $text = $text.Substring(0, 997) + '...' }
     $outcome = if ($diff -eq 0) { 'same' } else { 'differs' }
     $state = if ($diff -eq 0) { 'verified' } else { 'differs' }
     $null = & $Invoke @'
 SET NOCOUNT ON;
-INSERT sidata.HistoryCompare (CollectionId, Reader, [Rows], Differences, Outcome, Detail) VALUES (CONVERT(int, @C), N'collection', CONVERT(bigint, @R), CONVERT(bigint, @D), @O, @T);
+INSERT sidata.HistoryCompare (CollectionId, Reader, [Rows], Differences, Outcome, Detail) VALUES (CONVERT(int, @C), @Rd, CONVERT(bigint, @R), CONVERT(bigint, @D), @O, @T);
 UPDATE sidata.HistoryRun SET State = @S, Differences = CONVERT(bigint, @D), Diff = @T, VerifyUpto = NULL, VerifyRows = CONVERT(bigint, @R), VerifyDiff = CONVERT(bigint, @D), SumStored = @SO, SumHistory = @SN,
        VerifiedAt = CASE WHEN @S = N'verified' THEN SYSUTCDATETIME() ELSE VerifiedAt END WHERE CollectionId = CONVERT(int, @C);
-'@ @{ C = $c; R = [string]$rows; D = [string]$diff; O = $outcome; T = $(if ($text) { $text } else { $null }); S = $state; SO = $sumO; SN = $sumN } 'nonquery'
+IF @Slot <> N'' AND COL_LENGTH(N'sidata.HistoryRun', N'RollSlot') IS NOT NULL EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET RollSlot = CONVERT(tinyint, @Slot) WHERE CollectionId = CONVERT(int, @C);', N'@Slot nvarchar(4), @C nvarchar(20)', @Slot = @Slot, @C = @C;
+'@ @{ C = $c; R = [string]$rows; D = [string]$diff; O = $outcome; T = $(if ($text) { $text } else { $null }); S = $state; SO = $sumO; SN = $sumN
+       Rd = $(if ($Sample) { 'collection (sample)' } else { 'collection' }); Slot = $(if ($Sample) { [string][int]$Sample.Slot } else { '' }) } 'nonquery'
     [pscustomobject]@{ Rows = $rows; Differences = $diff; Detail = $text; Stopped = ''; Checksum = $sumN; Upto = $Hi }
 }
 
@@ -599,7 +1006,8 @@ function Invoke-SIDataHistoryChangesCheck {
     $rows = [long](Get-SIDataChangedSetRowValue $r 'Rows'); $d = [long](Get-SIDataChangedSetRowValue $r 'Differences'); $t = [string](Get-SIDataChangedSetRowValue $r 'Detail')
     $outcome = if ($d -lt 0) { 'not-ready' } elseif ($d -eq 0) { 'same' } else { 'differs' }
     $null = & $Invoke "SET NOCOUNT ON; INSERT sidata.HistoryCompare (CollectionId, Reader, [Rows], Differences, Outcome, Detail) VALUES (CONVERT(int, @C), N'changes', CONVERT(bigint, @R), CONVERT(bigint, @D), @O, @T);" @{ C = $c; R = [string]([Math]::Max(0L, $rows)); D = [string]([Math]::Max(0L, $d)); O = $outcome; T = $(if ($t) { $t } else { $null }) } 'nonquery'
-    if ($d -gt 0) { $null = & $Invoke "SET NOCOUNT ON; UPDATE sidata.HistoryRun SET State = N'differs', Differences = ISNULL(Differences, 0) + CONVERT(bigint, @D), Diff = LEFT(CONCAT(Diff, N' what changed: ', @T), 1000) WHERE CollectionId = CONVERT(int, @C);" @{ C = $c; D = [string]$d; T = $t } 'nonquery' }
+    # #1478 (D) a difference of an AGGREGATE never changes the history's state: the history was compared row for row and
+    # stays the base of the next change set (Invoke-SIDataHistoryChecks rebuilds the aggregate in full and checks again)
     [pscustomobject]@{ Rows = $rows; Differences = $d; Detail = $t; Outcome = $outcome }
 }
 
@@ -622,7 +1030,7 @@ function Invoke-SIDataHistorySummaryGroupsCheck {
     $rc = Get-SIDataChangedSetRowValue $r 'Recomputed'
     $outcome = if ($d -lt 0) { 'not-ready' } elseif ($d -eq 0) { 'same' } else { 'differs' }
     $null = & $Invoke "SET NOCOUNT ON; INSERT sidata.HistoryCompare (CollectionId, Reader, [Rows], Differences, Outcome, Detail) VALUES (CONVERT(int, @C), N'summary-groups', CONVERT(bigint, @R), CONVERT(bigint, @D), @O, @T);" @{ C = $c; R = [string]([Math]::Max(0L, $rows)); D = [string]([Math]::Max(0L, $d)); O = $outcome; T = $(if ($t) { $t } else { $null }) } 'nonquery'
-    if ($d -gt 0) { $null = & $Invoke "SET NOCOUNT ON; UPDATE sidata.HistoryRun SET State = N'differs', Differences = ISNULL(Differences, 0) + CONVERT(bigint, @D), Diff = LEFT(CONCAT(Diff, N' summary groups: ', @T), 1000) WHERE CollectionId = CONVERT(int, @C);" @{ C = $c; D = [string]$d; T = $t } 'nonquery' }
+    # #1478 (D) never the history's state (see Invoke-SIDataHistoryChangesCheck)
     [pscustomobject]@{ Rows = $rows; Differences = $d; Detail = $t; Outcome = $outcome; Recomputed = $(if ($null -eq $rc) { 0L } else { [long]$rc }) }
 }
 
@@ -635,9 +1043,27 @@ function Invoke-SIDataHistoryChecks {
         stays the base of the next collection's change set. A real difference still sets the collection 'differs' (unchanged).
         Returns @{ Changes; SummaryGroups; KeyFigures; Seconds = @{ Changes; SummaryGroups; KeyFigures } }.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId)
+    # #1478 -RefreshDelta: the change set is worked out again against the collection's pair as it is NOW before the checks (the
+    # checks-only path: a pair that became a base later, or was written again, after this collection's change set). -Log: the
+    # rebuild of an aggregate that differed is said.
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [switch]$RefreshDelta, [scriptblock]$Log = { param($l, $m) })
     $c = [string]$CollectionId
     $secs = [ordered]@{ Changes = 0L; SummaryGroups = 0L; KeyFigures = 0L }
+    # #1478 (E) NO PAIR: What changed lists this collection against no other (the first one kept, or the one before it was
+    # retired) -- nothing to check; said as such, never as not-ready
+    $listed = & $Invoke "SET NOCOUNT ON; SELECT pv.CollectionId FROM sidata.Collection AS b CROSS APPLY ($(Get-SIDataChangePrevSql -Of 'b')) AS pv WHERE b.CollectionId = CONVERT(int, @C);" @{ C = $c } 'scalar'
+    if ($null -eq $listed -or $listed -is [System.DBNull]) {
+        $null = & $Invoke "SET NOCOUNT ON; DELETE FROM sidata.FindingStateDelta WHERE CollectionId = CONVERT(int, @C); UPDATE sidata.HistoryRun SET PrevCollectionId = NULL WHERE CollectionId = CONVERT(int, @C) AND PrevCollectionId IS NOT NULL; INSERT sidata.HistoryCompare (CollectionId, Reader, [Rows], Differences, Outcome, Detail) SELECT CONVERT(int, @C), r.R, 0, 0, N'no-pair', NULL FROM (VALUES (N'changes'), (N'summary-groups'), (N'key-figures')) AS r (R);" @{ C = $c } 'nonquery'
+        $np = { [pscustomobject]@{ Rows = 0L; Differences = -1L; Detail = $null; Outcome = 'no-pair'; Recomputed = 0L; Carried = 0L; Rebuilt = $false } }
+        return [pscustomobject]@{ Changes = (& $np); SummaryGroups = (& $np); KeyFigures = (& $np); Seconds = [pscustomobject]$secs }
+    }
+    # #1478 (G) the change set against the pair as it is now: a pair that was no base when this collection was written (failed,
+    # written again) and is one now, or one written again after it -- the keys-only compare of the two memberships again
+    if ($RefreshDelta) {
+        $pv = & $Invoke (Get-SIDataHistoryPrevSql) @{ CollectionId = $c } 'scalar'
+        if ($null -ne $pv -and -not ($pv -is [System.DBNull])) { $null = @(& $Invoke (Get-SIDataHistoryDeltaSql) @{ CollectionId = $c; Prev = [string]$pv } 'reader') }
+        else { $null = & $Invoke 'SET NOCOUNT ON; DELETE FROM sidata.FindingStateDelta WHERE CollectionId = CONVERT(int, @C); UPDATE sidata.HistoryRun SET PrevCollectionId = NULL WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'nonquery' }
+    }
     $one = {
         param([string]$Reader, [scriptblock]$Do)
         $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -650,17 +1076,49 @@ function Invoke-SIDataHistoryChecks {
         $sw.Stop()
         , @($r, [long][Math]::Round($sw.Elapsed.TotalSeconds))
     }
+    # #1478 (D) A DIFFERENCE = THAT AGGREGATE REBUILT IN FULL from the collection's rows as they are now, then checked again
+    # (both outcomes recorded; the first is the run's WARNING). A wrong aggregate is never kept silently; the history's state
+    # is never changed by it. A rebuild that cannot finish is said, and the check is made again next run.
+    $rebuild = {
+        param([string]$Reader, $First, [scriptblock]$Build, [scriptblock]$Check)
+        $First | Add-Member -NotePropertyName Rebuilt -NotePropertyValue $false -Force
+        if ([long]$First.Differences -le 0 -or [string]$First.Outcome -ne 'differs') { return $First }
+        try {
+            & $Build
+            $First.Rebuilt = $true
+            $again = & $one $Reader $Check
+            $First | Add-Member -NotePropertyName After -NotePropertyValue $again[0] -Force
+            & $Log 'WARN' ("history     : {0} of the collection differed from the change set ({1}) -- it was built again in full from the collection's rows; checked again: {2}" -f $Reader, [string]$First.Detail, $(if ([string]$again[0].Outcome -eq 'same') { 'the same' } else { [string]$again[0].Outcome }))
+        } catch {
+            $e = Get-SIDataChangedSetSafeError $_
+            try { $null = & $Invoke "SET NOCOUNT ON; INSERT sidata.HistoryCompare (CollectionId, Reader, [Rows], Differences, Outcome, Detail) VALUES (CONVERT(int, @C), @R, NULL, NULL, N'failed', LEFT(CONCAT(N'the rebuild in full: ', @T), 1000));" @{ C = $c; R = $Reader; T = $e } 'nonquery' } catch { }
+            & $Log 'WARN' ("history     : {0} of the collection differed from the change set and was not built again this run ({1}); it is checked again next run" -f $Reader, $e)
+        }
+        $First
+    }
     $a = & $one 'changes' { Invoke-SIDataHistoryChangesCheck -Invoke $Invoke -CollectionId $CollectionId }
     $secs.Changes = $a[1]
+    $chg = & $rebuild 'changes' $a[0] { $null = & $Invoke (Get-SIDataChangesSql) @{ CollectionId = [int]$CollectionId } 'scalar' } { Invoke-SIDataHistoryChangesCheck -Invoke $Invoke -CollectionId $CollectionId }
     # #1334 the summary groups / key figures from the changes against the pair of the change set
     $sgPrev = $null; $sgErr = $null
     try { $sgPrev = & $Invoke 'SET NOCOUNT ON; SELECT PrevCollectionId FROM sidata.HistoryRun WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'scalar' } catch { $sgErr = $_ }
     $b = & $one 'summary-groups' { if ($sgErr) { throw $sgErr }; Invoke-SIDataHistorySummaryGroupsCheck -Invoke $Invoke -CollectionId $CollectionId -Prev $sgPrev }
     $secs.SummaryGroups = $b[1]
+    $sgb = & $rebuild 'summary-groups' $b[0] {
+        $plan = Get-SISummaryGroupingPlan
+        $null = & $Invoke (Invoke-SISummaryGrouping -AsSql -Plan $plan) @{ CollectionId = [int]$CollectionId; Hash = [string]$plan.Hash } 'scalar'
+    } { Invoke-SIDataHistorySummaryGroupsCheck -Invoke $Invoke -CollectionId $CollectionId -Prev $sgPrev }
     # figure by figure: carried where none of a figure's inputs moved
     $k = & $one 'key-figures' { if ($sgErr) { throw $sgErr }; Invoke-SIDataHistoryKeyFiguresCheck -Invoke $Invoke -CollectionId $CollectionId -Prev $sgPrev }
     $secs.KeyFigures = $k[1]
-    [pscustomobject]@{ Changes = $a[0]; SummaryGroups = $b[0]; KeyFigures = $k[0]; Seconds = [pscustomobject]$secs }
+    $kfb = & $rebuild 'key-figures' $k[0] {
+        # the key figures' own step builds the collection again (its mark cleared), then the lifecycle groupings built from them
+        $null = & $Invoke 'SET NOCOUNT ON; UPDATE sidata.Collection SET KeyFiguresAt = NULL WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'nonquery'
+        $kr = Invoke-SIDataKeyFigures -Invoke $Invoke -Log $Log
+        if ($kr -and $kr.PSObject.Properties['Status'] -and [string]$kr.Status -eq 'failed') { throw ('the key figures were not built: ' + [string]$kr.Error) }
+        if (Get-Command -Name Invoke-SIDataSummaryGroupsLifecycle -ErrorAction SilentlyContinue) { $null = Invoke-SIDataSummaryGroupsLifecycle -Invoke $Invoke -Log $Log }
+    } { Invoke-SIDataHistoryKeyFiguresCheck -Invoke $Invoke -CollectionId $CollectionId -Prev $sgPrev }
+    [pscustomobject]@{ Changes = $chg; SummaryGroups = $sgb; KeyFigures = $kfb; Seconds = [pscustomobject]$secs }
 }
 
 function Get-SIDataHistoryKeyFiguresCheckSql {
@@ -751,7 +1209,7 @@ function Invoke-SIDataHistoryKeyFiguresCheck {
     $cr = Get-SIDataChangedSetRowValue $r 'Carried'
     $outcome = if ($d -lt 0) { 'not-ready' } elseif ($d -eq 0) { 'same' } else { 'differs' }
     $null = & $Invoke "SET NOCOUNT ON; INSERT sidata.HistoryCompare (CollectionId, Reader, [Rows], Differences, Outcome, Detail) VALUES (CONVERT(int, @C), N'key-figures', CONVERT(bigint, @R), CONVERT(bigint, @D), @O, @T);" @{ C = $c; R = [string]([Math]::Max(0L, $rows)); D = [string]([Math]::Max(0L, $d)); O = $outcome; T = $(if ($t) { $t } else { $null }) } 'nonquery'
-    if ($d -gt 0) { $null = & $Invoke "SET NOCOUNT ON; UPDATE sidata.HistoryRun SET State = N'differs', Differences = ISNULL(Differences, 0) + CONVERT(bigint, @D), Diff = LEFT(CONCAT(Diff, N' key figures: ', @T), 1000) WHERE CollectionId = CONVERT(int, @C);" @{ C = $c; D = [string]$d; T = $t } 'nonquery' }
+    # #1478 (D) never the history's state (see Invoke-SIDataHistoryChangesCheck)
     [pscustomobject]@{ Rows = $rows; Differences = $d; Detail = $t; Outcome = $outcome; Carried = $(if ($null -eq $cr) { 0L } else { [long]$cr }) }
 }
 function Invoke-SIDataHistoryRetention {
@@ -772,18 +1230,14 @@ WHERE (c.CollectionId IS NULL OR c.RetiredAt IS NOT NULL OR c.Status <> N'Comple
     $n = 0
     foreach ($g in $gone) {
         $cid = [string](Get-SIDataChangedSetRowValue $g 'CollectionId')
-        while ([long](& $Invoke 'SET NOCOUNT ON; DELETE TOP (50000) FROM sidata.FindingStateMember WHERE CollectionId = CONVERT(int, @C) AND NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p WHERE p.Name = N''current'' AND p.DetailedCollectionId = CONVERT(int, @C)); SELECT @@ROWCOUNT;' @{ C = $cid } 'scalar') -gt 0) { }
+        $null = Remove-SIDataHistoryMembers -Invoke $Invoke -CollectionId $cid -KeepPublished
         $null = & $Invoke 'SET NOCOUNT ON; DELETE FROM sidata.FindingStateDelta WHERE CollectionId = CONVERT(int, @C) OR PrevCollectionId = CONVERT(int, @C); DELETE FROM sidata.HistoryRun WHERE CollectionId = CONVERT(int, @C) AND NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.CollectionId = CONVERT(int, @C)); DELETE FROM sidata.HistoryCompare WHERE CollectionId = CONVERT(int, @C);' @{ C = $cid } 'nonquery'
         $n++
     }
     # a state no member refers to any more can only come from a collection that left above: looked for only then
     $states = 0L
-    if ($n -gt 0) {
-        do {
-            $k = [long](& $Invoke 'SET NOCOUNT ON; DELETE TOP (20000) s FROM sidata.FindingState AS s WHERE NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.StateId = s.StateId) AND NOT EXISTS (SELECT 1 FROM sidata.HistoryRun AS h WHERE h.State = N''writing''); SELECT @@ROWCOUNT;' @{} 'scalar')
-            $states += $k
-        } while ($k -gt 0)
-    }
+    # #1434 in ONE keyed walk of the states (each read once); nothing goes while a collection's history is being written
+    if ($n -gt 0) { $states = Remove-SIDataHistoryOrphanStates -Invoke $Invoke -UnlessWriting }
     if ($n -or $states) { & $Log 'INFO' ("history     : {0} collection(s) left the history with their rows, {1:N0} finding state(s) no collection holds any more were removed" -f $n, $states) }
     [pscustomobject]@{ Collections = $n; States = $states; ByPartition = $false }
 }
@@ -883,9 +1337,12 @@ function Invoke-SIDataHistory {
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$Mode = 'on', [switch]$DryRun, [scriptblock]$Log,
           [int]$BudgetSeconds = $script:SIDataHistory.BudgetSeconds, [long]$FirstSize = $script:SIDataHistory.FirstSize, [int]$Days = -1,
-          [switch]$OutsideRun, $DeadlineUtc = $null, [scriptblock]$ShouldStop)
+          [switch]$OutsideRun, $DeadlineUtc = $null, [scriptblock]$ShouldStop, [scriptblock]$OnProgress,
+          # #1481 the ONE switch (SI_Data_OneModel, Read-SIDataOneModelMode -- read once by the caller; not given = read here, on by
+          # default): on = the compare of the sampled CIs only; off = the full compare of every finding, as before
+          $OneModel = $null)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
-    $res = [ordered]@{ Status = 'ok'; Mode = $Mode; Collections = 0; Written = 0; Verified = 0; Frozen = 0; Differences = 0L; Differing = @(); Error = $null; Lines = @() }
+    $res = [ordered]@{ Status = 'ok'; Mode = $Mode; Collections = 0; Written = 0; Verified = 0; Frozen = 0; Waiting = 0; Differences = 0L; Differing = @(); Error = $null; Lines = @() }
     if ($Mode -eq 'off') { $res.Status = 'off'; return [pscustomobject]$res }
     if ($DryRun) { $res.Status = 'dry-run'; return [pscustomobject]$res }
     $lines = New-Object System.Collections.Generic.List[string]
@@ -910,19 +1367,120 @@ function Invoke-SIDataHistory {
             $w0 = & $stopNow
             if ($w0) { & $say 'INFO' ("history     : the migration of the finding history waits -- {0}; nothing was written" -f $w0); $res.Status = 'waiting'; $res.Lines = $lines.ToArray(); return [pscustomobject]$res }
         }
+        # #1481 the one switch, once: on = the sample compare; off (or the switch's code not there) = the full compare, as before
+        $om = $OneModel
+        if ($null -eq $om) { $om = Resolve-SIDataHistoryOneModel -Invoke $Invoke }
+        $siHistOne = ($null -ne $om -and [bool]$om.On -and [bool](Get-Command -Name Get-SIDataChangedSetSampleSql -ErrorAction SilentlyContinue) -and [bool](Get-Command -Name Get-SIDataChangedSetNextRollSlot -ErrorAction SilentlyContinue))
         $cols = Read-SIDataHistoryColumns -Invoke $Invoke
         if ($cols.Missing.Count) {
             & $say 'WARN' ("history     : the finding history waits for the next update -- {0} column(s) of the findings are not in the history table yet; the stored rows serve as before" -f $cols.Missing.Count)
             $res.Status = 'no-schema'; $res.Lines = $lines.ToArray(); return [pscustomobject]$res
         }
         if ($Days -lt 0) { $Days = Read-SIDataHistoryDays -Invoke $Invoke }
+        # review B3: a collection whose members were written before this release's page keys gets them FILLED IN PLACE from its
+        # states (exactly what a full rewrite writes -- SIv3-FindingHistoryScale 'review B3'), and its column set moves on: no
+        # full rewrite. Review A (5f27fe6f8): BOUNDED like the migration -- the data sync gives it FillBudgetSeconds a run, a window
+        # its own stop question; a collection not reached (or cut mid-way: filled again from its start, the fill only sets each copy
+        # to its state's value) waits for the next run UNSERVED and is neither written again nor compared until it is filled (the
+        # step and the serving step leave it alone); one line says the progress. A fill that FAILS for one collection never stops
+        # the step: a warning naming it, the collection unserved and marked so the step writes it again in full, the others go on.
+        $siFillWaits = New-Object 'System.Collections.Generic.HashSet[long]'
+        if (@($cols.KeysAdded).Count -and $cols.SetBefore -ne $cols.Set) {
+            $toFill = @(@(& $Invoke 'SET NOCOUNT ON; SELECT h.CollectionId, c.CollectionTime FROM sidata.HistoryRun AS h LEFT JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId WHERE h.ColumnSet = @S ORDER BY h.CollectionId DESC;' @{ S = $cols.SetBefore } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+            # review B (b6736c997) nit 2: a collection whose members carry an OLDER column set than the one this release fills from (a
+            # fill of an earlier release that never finished) cannot be filled here -- the step writes it again in full; said once
+            $older = [long](& $Invoke "SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sidata.HistoryRun WHERE State IN (N'verified', N'written') AND ColumnSet IS NOT NULL AND ColumnSet NOT IN (@New, @S, N'fill-failed');" @{ New = $cols.Set; S = $cols.SetBefore } 'scalar')
+            if ($older -gt 0) { & $say 'WARN' ("history     : {0} collection(s) carry the page columns of a release before the last one (their fill never finished) -- they cannot be filled in place and are written again in full" -f $older) }
+            $fillClock = [Diagnostics.Stopwatch]::StartNew(); $fillDone = 0; $fillMembers = 0L
+            # (the step's stop question under a name of its own: inside the fill, "$StopNow" is the fill's own parameter -- this block)
+            $siHistFillOuterStop = $stopNow; $siHistFillOutside = [bool]$OutsideRun
+            $fillStop = {
+                if ($siHistFillOutside) { $w = & $siHistFillOuterStop; if ($w) { return $w } }
+                if ($fillClock.Elapsed.TotalSeconds -ge [double]$script:SIDataHistory.FillBudgetSeconds) { return ('this run''s {0:N0} s for the new page columns are used' -f [double]$script:SIDataHistory.FillBudgetSeconds) }
+                ''
+            }
+            $fillWhy = ''
+            foreach ($tf in $toFill) {
+                $tc = [long](Get-SIDataChangedSetRowValue $tf 'CollectionId'); $tw = Get-SIDataChangedSetRowValue $tf 'CollectionTime'
+                $twText = $(if ($tw -is [datetime]) { $tw.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { [string]$tc })
+                if (-not $fillWhy) { $fillWhy = [string](& $fillStop) }
+                if ($fillWhy) { [void]$siFillWaits.Add($tc); continue }
+                try {
+                    $f = Invoke-SIDataHistoryPageKeyFill -Invoke $Invoke -CollectionId $tc -Columns @($cols.KeysAdded) -FirstSize $FirstSize -StopNow $fillStop
+                    if ($f.Stopped) { $fillWhy = [string]$f.Stopped; [void]$siFillWaits.Add($tc); continue }
+                    # review B (b6736c997) nit 1: the fill was good -- only the column set's move can fail now: tried again once, else the
+                    # collection goes back to waiting (filled again next run, the same values); never written again in full for it
+                    $moved = $false
+                    foreach ($try in 1, 2) {
+                        try { $null = & $Invoke 'SET NOCOUNT ON; UPDATE sidata.HistoryRun SET ColumnSet = @New WHERE CollectionId = CONVERT(int, @C) AND ColumnSet = @S;' @{ C = [string]$tc; New = $cols.Set; S = $cols.SetBefore } 'nonquery'; $moved = $true; break } catch { $moveErr = Get-SIDataChangedSetSafeError $_ }
+                    }
+                    if (-not $moved) {
+                        [void]$siFillWaits.Add($tc)
+                        & $say 'WARN' ("history     : the collection of {0}: its new page column(s) were filled but could not be marked so ({1}) -- it waits, not read from its history, and is filled again next run" -f $twText, $moveErr)
+                        continue
+                    }
+                    # review A (b6736c997) S1: a FROZEN collection (its stored rows gone, its history what was published) cannot be compared
+                    # with its stored rows again -- once verified and filled exactly from its states, it is read from its history again
+                    $null = & $Invoke "SET NOCOUNT ON; IF COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = CONVERT(int, @C)) EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 1, ServedAt = SYSUTCDATETIME() WHERE CollectionId = CONVERT(int, @C) AND State = N''verified''', N'@C nvarchar(20)', @C = @C;" @{ C = [string]$tc } 'nonquery'
+                    $fillDone++; $fillMembers += [long]$f.Members
+                } catch {
+                    # never the step's end, the others go on. A collection that still has its stored rows is written again in full (its
+                    # column set is neither the one before nor this one); a FROZEN one (review A b6736c997 S1: never written again) waits,
+                    # unserved, and its fill is tried again next run
+                    $fe = Get-SIDataChangedSetSafeError $_
+                    $frozen = $false
+                    try { $frozen = ([long](& $Invoke 'SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = CONVERT(int, @C);' @{ C = [string]$tc } 'scalar') -eq 0) } catch { $frozen = $true }
+                    if ($frozen) {
+                        [void]$siFillWaits.Add($tc)
+                        try { $null = & $Invoke "SET NOCOUNT ON; IF COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 0 WHERE CollectionId = CONVERT(int, @C)', N'@C nvarchar(20)', @C = @C;" @{ C = [string]$tc } 'nonquery' } catch { }
+                        & $say 'WARN' ("history     : the collection of {0}: its new page column(s) could not be filled ({1}) -- it keeps only its history, so it waits, not read from its history, and its fill is tried again next run" -f $twText, $fe)
+                    } else {
+                        try { $null = & $Invoke "SET NOCOUNT ON; UPDATE sidata.HistoryRun SET ColumnSet = N'fill-failed' WHERE CollectionId = CONVERT(int, @C) AND ColumnSet = @S; IF COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 0 WHERE CollectionId = CONVERT(int, @C)', N'@C nvarchar(20)', @C = @C;" @{ C = [string]$tc; S = $cols.SetBefore } 'nonquery' } catch { }
+                        & $say 'WARN' ("history     : the collection of {0}: its new page column(s) could not be filled ({1}) -- it is not read from its history, and its history is written again in full" -f $twText, $fe)
+                    }
+                }
+            }
+            if ($toFill.Count) { & $say 'INFO' ("history     : the {0} page column(s) this release added: {1} of {2} collection(s) filled in place ({3:N0} member(s), {4:N1} s){5}" -f @($cols.KeysAdded).Count, $fillDone, $toFill.Count, $fillMembers, $fillClock.Elapsed.TotalSeconds, $(if ($siFillWaits.Count) { ('; {0} wait for the next run, not read from their history until then ({1})' -f $siFillWaits.Count, $fillWhy) } else { ' -- no collection is written again' })) }
+            # review A (b6736c997) N2: the collections waiting for their fill, on their own in the step's result (the run report reads it)
+            $res.Waiting = $siFillWaits.Count
+        }
         $have = Get-SIDataHistoryStampColumns -Invoke $Invoke
+        # #1477 the history an earlier step left UNFINISHED of a collection no longer kept (retired before its write could go on)
+        # is closed first, and said: never resumed, it would otherwise stay 'writing' and hold the retention's clean-up back
+        foreach ($lc in @(Close-SIDataHistoryLeftOver -Invoke $Invoke | Where-Object { $null -ne $_ -and $_.PSObject.Properties['CollectionId'] })) {
+            & $say 'INFO' ("history     : the unfinished history of the collection of {0} ({1} by an earlier step) was removed -- the collection is no longer kept, so it is never written again" -f $lc.When, $(if ($lc.State -eq 'writing') { 'left writing' } else { 'failed' }))
+        }
+        # #1477 a bounded window (the update's step, the index build job: a time limit on every statement) starts its first range
+        # small and grows it by the time target (at most double a range), never at the run's first size
+        if ($OutsideRun) { $FirstSize = [Math]::Max(1L, [Math]::Min($FirstSize, [long]$script:SIDataHistory.WindowFirstSize)) }
         $pending = @(@(& $Invoke (Get-SIDataHistoryPendingSql -Have $have) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $i = 0; $stopped = ''
+        # #1445 THE PROGRESS RECORD (-OnProgress: param($phase, $done, $total); the data sync writes it to the step's progress record,
+        # Operations > Jobs): which collection of how many, writing or comparing, the ranges and the findings done -- at the start
+        # and end of each sub-step and at most every 15 s between. Measurement only: it never touches the history, never throws.
+        # Plain blocks (no closures): called from the range loops below, they find the step's variables by scope.
+        $siHistProg = [pscustomobject]@{ At = [datetime]::MinValue; Key = ''; Nth = 0; All = $pending.Count; Total = 0L; R = 0L }
+        $siHistTell = {
+            param([string]$What, [long]$Ranges, [long]$Done, [bool]$Now)
+            if (-not $OnProgress) { return }
+            $siHistProg.R = $Ranges
+            try {
+                $key = '{0}|{1}' -f $siHistProg.Nth, $What
+                if (-not $Now -and $siHistProg.Key -eq $key -and ([datetime]::UtcNow - $siHistProg.At).TotalSeconds -lt 15) { return }
+                $siHistProg.Key = $key; $siHistProg.At = [datetime]::UtcNow
+                $txt = 'finding history: collection {0} of {1} -- {2}, {3:N0} range(s), {4:N0} of {5:N0} finding(s)' -f $siHistProg.Nth, $siHistProg.All, $What, $Ranges, $Done, $siHistProg.Total
+                $null = & $OnProgress $txt $Done $siHistProg.Total
+            } catch { }
+        }
+        $siHistOnWrite = $(if ($OnProgress) { { param($r, $d) & $siHistTell 'writing' $r $d $false } } else { $null })
+        $siHistOnVerify = $(if ($OnProgress) { { param($r, $d) & $siHistTell 'comparing' $r $d $false } } else { $null })
         foreach ($p in $pending) {
             $i++
+            $siHistProg.Nth = $i
             $cid = [long](Get-SIDataChangedSetRowValue $p 'CollectionId'); $when = Get-SIDataChangedSetRowValue $p 'CollectionTime'
+            # review A (5f27fe6f8): a collection waiting for its new page columns is neither written again nor compared until filled
+            if ($siFillWaits.Contains($cid)) { $res.Collections++; continue }
             $whenText = if ($when -is [datetime]) { $when.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { [string]$when }
             $newest = ($i -eq $pending.Count)
             $state = [string](Get-SIDataChangedSetRowValue $p 'State')
@@ -949,10 +1507,16 @@ function Invoke-SIDataHistory {
                 $resumeVerify = $current -and $state -eq 'written' -and $null -ne (Get-SIDataChangedSetRowValue $p 'VerifyUpto')
                 if (-not $current) {
                     $resume = ($state -eq 'writing') -and ((ConvertTo-SIDataHistoryBytes $stampNow) -eq (ConvertTo-SIDataHistoryBytes $stampWas)) -and ([string](Get-SIDataChangedSetRowValue $p 'ColumnSet') -eq $cols.Set)
-                    $upto = 0L
-                    if ($resume) { $u = Get-SIDataChangedSetRowValue $p 'UptoFindingId'; if ($null -ne $u) { $upto = [long]$u } }
+                    $upto = 0L; $had = 0L
+                    if ($resume) {
+                        $u = Get-SIDataChangedSetRowValue $p 'UptoFindingId'; if ($null -ne $u) { $upto = [long]$u }
+                        # #1477 a write that could not finish goes on from its mark -- and says so
+                        $had = [long](& $Invoke 'SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = CONVERT(int, @C);' @{ C = [string]$cid } 'scalar')
+                        & $say 'INFO' ("history     : the collection of {0}: its history goes on from where an earlier step stopped ({1:N0} of {2:N0} finding(s) written)" -f $whenText, $had, $n)
+                    }
                     else { Reset-SIDataHistoryCollection -Invoke $Invoke -CollectionId $cid -Stamp $stampNow -ColumnSet $cols.Set -Lo $lo; if ($null -ne $lo -and -not ($lo -is [System.DBNull])) { $upto = [long]$lo - 1 } }
-                    $w = Invoke-SIDataHistoryWrite -Invoke $Invoke -CollectionId $cid -Columns $cols -Lo $lo -Hi $hi -Findings $n -Upto $upto -FirstSize $FirstSize -Log $Log -StopNow $stopArg
+                    $siHistProg.Total = $n; & $siHistTell 'writing' 0 $had $true
+                    $w = Invoke-SIDataHistoryWrite -Invoke $Invoke -CollectionId $cid -Columns $cols -Lo $lo -Hi $hi -Findings $n -Upto $upto -FirstSize $FirstSize -Log $Log -StopNow $stopArg -OnRange $siHistOnWrite -DoneBefore $had
                     if ($w.Stopped) {
                         $stopped = [string]$w.Stopped
                         $done = [long](& $Invoke 'SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = CONVERT(int, @C);' @{ C = [string]$cid } 'scalar')
@@ -965,7 +1529,31 @@ function Invoke-SIDataHistory {
                     if ($null -ne $prev -and -not ($prev -is [System.DBNull])) { $dl = @(@(& $Invoke (Get-SIDataHistoryDeltaSql) @{ CollectionId = [string]$cid; Prev = [string]$prev } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1 }
                     & $say 'INFO' ("history     : the collection of {0}: {1:N0} finding(s), {2:N0} new state(s){3}{4}" -f $whenText, $w.Members, $w.NewStates, $(if ($resume) { ' (resumed)' } else { '' }), $(if ($dl) { (', {0:N0} opened / {1:N0} closed against the collection before it' -f [long](Get-SIDataChangedSetRowValue $dl 'Opened'), [long](Get-SIDataChangedSetRowValue $dl 'Closed')) } else { '' }))
                 }
-                $v = Invoke-SIDataHistoryVerify -Invoke $Invoke -CollectionId $cid -Columns $cols -Lo $lo -Hi $hi -FirstSize $FirstSize -Log $Log -StopNow $stopArg -Resume:$resumeVerify
+                $siHistProg.Total = $n; & $siHistTell 'comparing' 0 0 $true
+                # #1481 SI_Data_OneModel on: only the sampled CIs are compared -- this collection's rolling part (the one after the
+                # part of the newest earlier collection, so every CI is compared in full within 7 collections) and 10 % of the CIs
+                $smp = $null
+                if ($siHistOne) {
+                    $ls = & $Invoke 'SET NOCOUNT ON; IF COL_LENGTH(N''sidata.HistoryRun'', N''RollSlot'') IS NOT NULL EXEC sys.sp_executesql N''SELECT TOP (1) RollSlot FROM sidata.HistoryRun WHERE CollectionId < CONVERT(int, @C) AND RollSlot IS NOT NULL ORDER BY CollectionId DESC'', N''@C nvarchar(20)'', @C = @C;' @{ C = [string]$cid } 'scalar'
+                    $smp = @{ Seed = [int]($cid % 2147483647); Pct = [int](Get-SIDataChangedSetContract).SamplePercent; Slot = (Get-SIDataChangedSetNextRollSlot -Last $ls) }
+                }
+                $v = Invoke-SIDataHistoryVerify -Invoke $Invoke -CollectionId $cid -Columns $cols -Lo $lo -Hi $hi -FirstSize $FirstSize -Log $Log -StopNow $stopArg -Resume:$resumeVerify -OnRange $siHistOnVerify -Sample $smp
+                if ($smp -and -not $v.Stopped -and $v.Differences -gt 0) {
+                    # a difference in the sample: the collection's history is written again IN FULL and compared IN FULL, in this
+                    # step, before anything is published from it -- and it stays a warning (the fix request), whatever the full compare finds
+                    $differing.Add([pscustomobject]@{ When = $whenText; Reader = 'the collection (sample)'; Differences = $v.Differences; Detail = $v.Detail })
+                    & $say 'WARN' ("history     : the collection of {0}: the compare of its sampled CIs (part {1} of 7 and {2} %) found {3:N0} difference(s) -- its history is written again in full and compared in full now" -f $whenText, $smp.Slot, $smp.Pct, $v.Differences)
+                    Reset-SIDataHistoryCollection -Invoke $Invoke -CollectionId $cid -Stamp $stampNow -ColumnSet $cols.Set -Lo $lo
+                    $u2 = $(if ($null -ne $lo -and -not ($lo -is [System.DBNull])) { [long]$lo - 1 } else { 0L })
+                    $w2 = Invoke-SIDataHistoryWrite -Invoke $Invoke -CollectionId $cid -Columns $cols -Lo $lo -Hi $hi -Findings $n -Upto $u2 -FirstSize $FirstSize -Log $Log -StopNow $stopArg -OnRange $siHistOnWrite
+                    if ($w2.Stopped) { $v = [pscustomobject]@{ Rows = 0L; Differences = $v.Differences; Detail = $v.Detail; Stopped = [string]$w2.Stopped; Checksum = ''; Upto = $u2 } }
+                    else {
+                        # its own change set AND the next collection's against it (review B1)
+                        $null = Update-SIDataHistoryDeltasAround -Invoke $Invoke -CollectionId ([string]$cid)
+                        $v = Invoke-SIDataHistoryVerify -Invoke $Invoke -CollectionId $cid -Columns $cols -Lo $lo -Hi $hi -FirstSize $FirstSize -Log $Log -StopNow $stopArg -OnRange $siHistOnVerify
+                    }
+                }
+                if (-not $v.Stopped) { & $siHistTell 'compared' $siHistProg.R ([long]$v.Rows) $true }
                 if ($v.Stopped) {
                     $stopped = [string]$v.Stopped
                     & $say 'INFO' ("history     : migration -- the collection of {0}: written, {1:N0} of {2:N0} finding(s) compared ({3} %), stopped ({4}); the next window goes on from there" -f $whenText, $v.Rows, $n, $(if ($n -gt 0) { [Math]::Floor(100.0 * $v.Rows / $n) } else { 100 }), $stopped)
@@ -987,13 +1575,13 @@ function Invoke-SIDataHistory {
                     & $say $(if ($v.Differences -gt 0) { 'WARN' } else { 'OK' }) ("history     : migration -- the collection of {0} compared row for row with the stored rows: {1}; the checks from the change set follow in the next data sync" -f $whenText, $vText)
                     continue
                 }
-                $ck = Invoke-SIDataHistoryChecks -Invoke $Invoke -CollectionId $cid
+                $ck = Invoke-SIDataHistoryChecks -Invoke $Invoke -CollectionId $cid -RefreshDelta:$checksOnly -Log $Log
                 $ch = $ck.Changes; $sg = $ck.SummaryGroups; $kf = $ck.KeyFigures
                 if ($ch.Differences -gt 0) { $differing.Add([pscustomobject]@{ When = $whenText; Reader = 'what changed'; Differences = $ch.Differences; Detail = $ch.Detail }) }
                 if ($sg.Differences -gt 0) { $differing.Add([pscustomobject]@{ When = $whenText; Reader = 'the summary groups'; Differences = $sg.Differences; Detail = $sg.Detail }) }
                 if ($kf.Differences -gt 0) { $differing.Add([pscustomobject]@{ When = $whenText; Reader = 'the key figures'; Differences = $kf.Differences; Detail = $kf.Detail }) }
                 $res.Differences += [Math]::Max(0L, [long]$v.Differences) + [Math]::Max(0L, [long]$ch.Differences) + [Math]::Max(0L, [long]$sg.Differences) + [Math]::Max(0L, [long]$kf.Differences)
-                $sayOutcome = { param($o) switch ($o.Outcome) { 'same' { 'the same' } 'not-ready' { 'not checked (no stored build of the pair or no change set yet)' } 'failed' { ('not finished ({0}) -- made again next run' -f $o.Detail) } default { ('{0:N0} difference(s)' -f $o.Differences) } } }
+                $sayOutcome = { param($o) switch ($o.Outcome) { 'same' { 'the same' } 'not-ready' { 'not checked (no stored build of the pair or no change set yet)' } 'no-pair' { 'nothing to check (What changed lists it against no collection)' } 'failed' { ('not finished ({0}) -- made again next run' -f $o.Detail) } default { ('{0:N0} difference(s){1}' -f $o.Differences, $(if ($o.PSObject.Properties['Rebuilt'] -and $o.Rebuilt -and $o.PSObject.Properties['After']) { (' -- built again in full, then ' + $(if ([string]$o.After.Outcome -eq 'same') { 'the same' } else { [string]$o.After.Outcome })) } else { '' })) } } }
                 $warn = $v.Differences -gt 0 -or $ch.Differences -gt 0 -or $sg.Differences -gt 0 -or $kf.Differences -gt 0 -or @($ch, $sg, $kf | Where-Object { $_.Outcome -eq 'failed' }).Count -gt 0
                 & $say $(if ($warn) { 'WARN' } else { 'OK' }) ("history     : the collection of {0} compared row for row with the stored rows: {1}; from the change set -- what changed (findings and CIs): {2}; the summary groups ({3:N0} group row(s) computed again, the rest carried): {4}; the key figures ({5:N0} figure(s) carried): {6} (the checks took {7:N0} s: {8:N0} / {9:N0} / {10:N0})" -f $whenText, $vText, (& $sayOutcome $ch), [long]$sg.Recomputed, (& $sayOutcome $sg), [long]$kf.Carried, (& $sayOutcome $kf), ($ck.Seconds.Changes + $ck.Seconds.SummaryGroups + $ck.Seconds.KeyFigures), $ck.Seconds.Changes, $ck.Seconds.SummaryGroups, $ck.Seconds.KeyFigures)
             } catch {

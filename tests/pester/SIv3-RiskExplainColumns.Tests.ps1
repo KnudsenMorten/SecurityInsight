@@ -51,6 +51,11 @@ BeforeAll {
         'RA-RiskScore.ps1'  = '2F9EDA93E4D784379A1384B3C40EF358D156EDB0335D29A284B6120B0AC0741C'
     }
     $script:BeforeText = @{}
+    # #1321 (2026-11-29, later than the explained score): the defined order of a slice's rows, the slice's key set and -NoSort
+    # in RA-RiskScore.ps1. The code run as "before" keeps them (the order of equal scores is the same in both runs); only
+    # the hash check takes them out (tests\fixtures\ra-chunked\TieOrderEdit.ps1, proven to give the file at its base byte
+    # for byte) before comparing with the recorded hash
+    . (Join-Path $script:SIRoot 'tests\fixtures\ra-chunked\TieOrderEdit.ps1')
     foreach ($k in $script:BeforeHash.Keys) {
         $script:BeforeText[$k] = Invoke-RiskExplainEdit -Text ([IO.File]::ReadAllText((Join-Path $script:Ra $k))) -File $k -Reverse
     }
@@ -182,6 +187,7 @@ Describe '2. the score does not change: every column that existed before is iden
         }
         foreach ($k in $script:BeforeHash.Keys) {
             $t = $script:BeforeText[$k]
+            if ($k -eq 'RA-RiskScore.ps1') { $t = Undo-RA1321ScoreEdit -Text $t }
             foreach ($p in @($later[$k])) {
                 if ($null -eq $p) { continue }
                 ([regex]::Matches($t, [regex]::Escape($p[0]))).Count | Should -Be 1 -Because "$k carries the later edit '$($p[0])' exactly once"

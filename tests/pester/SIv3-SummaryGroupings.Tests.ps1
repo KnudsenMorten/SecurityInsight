@@ -147,8 +147,12 @@ Describe '#812 tokens and bands: the named views Risk rating / MITRE ATT&CK / Co
             $g[0].Findings | Should -Be 3
         }
         $sql = Invoke-SISummaryGrouping -AsSql -Grouping 'domain-category'
-        $sql | Should -Match ([regex]::Escape("SELECT N'domain-category', v.Counted, MIN(f.x_domain COLLATE Latin1_General_100_BIN2), MIN(f.x_category COLLATE Latin1_General_100_BIN2), N''"))
-        $sql | Should -Match 'GROUP BY v\.Counted, f\.x_domain, f\.x_category;' -Because 'the grouping itself is unchanged: ignoring case, as the database groups'
+        # #1468 two levels: the binary-first spelling per level-1 row, then the binary-first of those
+        # #1474 level 1 carries the spelling of every finding (sa) and of the counted ones (sc); level 2 takes its variant's
+        $sql | Should -Match ([regex]::Escape("SELECT N'domain-category', v.Counted, MIN(CASE WHEN v.Counted = 0 THEN r.sa1 ELSE r.sc1 END COLLATE Latin1_General_100_BIN2), MIN(CASE WHEN v.Counted = 0 THEN r.sa2 ELSE r.sc2 END COLLATE Latin1_General_100_BIN2), N''"))
+        $sql | Should -Match ([regex]::Escape("MIN(f.x_domain COLLATE Latin1_General_100_BIN2) AS sa1, MIN(CASE WHEN f.x_exempted = N'0' THEN f.x_domain END COLLATE Latin1_General_100_BIN2) AS sc1"))
+        $sql | Should -Match 'GROUP BY f\.x_domain, f\.x_category, f\.x_asset\) AS r' -Because 'the grouping itself is unchanged: ignoring case, as the database groups'
+        $sql | Should -Match 'GROUP BY v\.Counted, r\.g1, r\.g2;'
         Get-SISummaryGroupingKeySql -Expr "N''" -Field $script:Plan.Fields['domain'] | Should -Be "N''"
         Get-SISummaryGroupingKeySql -Expr 'f.x_tierNumber' -Field $script:Plan.Fields['tierNumber'] | Should -Be 'f.x_tierNumber'
     }
@@ -175,9 +179,10 @@ Describe '#812 tokens and bands: the named views Risk rating / MITRE ATT&CK / Co
         $sql = Invoke-SISummaryGrouping -AsSql
         $sql | Should -Match ([regex]::Escape("REPLACE(ISNULL(CONVERT(nvarchar(4000), f.MitreTactics), N''), N',', N';')"))
         $sql | Should -Match ([regex]::Escape("ISNULL(CONVERT(nvarchar(4000), f.ComplianceTags), N'')"))
-        @([regex]::Matches($sql, 'CROSS APPLY \(SELECT MIN\(t\.V COLLATE Latin1_General_100_BIN2\) COLLATE DATABASE_DEFAULT AS V FROM \(SELECT LEFT\(LTRIM\(RTRIM\(ts\.\[value\]\)\), 400\) AS V FROM STRING_SPLIT\(f\.x_')).Count | Should -Be 3
-        $sql | Should -Match "SELECT N'mitre-tactic', v\.Counted, MIN\(tk\.V COLLATE Latin1_General_100_BIN2\), N'', N''"
-        $sql | Should -Match 'GROUP BY v\.Counted, tk\.V;'
+        @([regex]::Matches($sql, 'CROSS APPLY \(SELECT MIN\(t\.V COLLATE Latin1_General_100_BIN2\) COLLATE DATABASE_DEFAULT AS V FROM \(SELECT LEFT\(LTRIM\(RTRIM\(ts\.\[value\]\)\), 400\) AS V FROM STRING_SPLIT\(f\.x_')).Count | Should -Be 6 -Because 'three tokens groupings, each read in its two levels (the assets, the recommendations; #1468)'
+        $sql | Should -Match "SELECT N'mitre-tactic', v\.Counted, MIN\(CASE WHEN v\.Counted = 0 THEN r\.sa1 ELSE r\.sc1 END COLLATE Latin1_General_100_BIN2\), N'', N''"
+        $sql | Should -Match 'MIN\(tk\.V COLLATE Latin1_General_100_BIN2\) AS sa1'
+        $sql | Should -Match 'GROUP BY tk\.V, f\.x_asset\) AS r'
         $sql | Should -Match "x_mitreTactic nvarchar\(4000\) COLLATE DATABASE_DEFAULT NOT NULL"
         $sql | Should -Match "N';recommendation-tier;recommendation;asset;.*;mitre-tactic;mitre-technique;compliance-control;cvss-band;'"
     }
@@ -251,19 +256,72 @@ Describe 'the statement of one stored collection (Pro, -AsSql)' {
         @([regex]::Matches($script:Sql, 'FROM sidata\.Finding AS f')).Count | Should -Be 1
         $script:Sql | Should -Match 'WHERE f\.CollectionId = @CollectionId AND \(f\.CiLifecycle IS NULL OR f\.CiLifecycle = N''active''\);'   # #855: the stored groupings count active CIs
         $script:Sql | Should -Not -Match 'DetailJson'
-        # the one TOP is a list attribute's own length (the first ten asset names shown on a row), never a cap on the findings
-        ([regex]::Replace($script:Sql, '(?i)SELECT DISTINCT TOP \(\d+\) f2\.x_\w+ AS V FROM #f AS f2', '')) | Should -Not -Match '(?i)\bTOP\s*\('
+        # the TOPs are a list attribute's own length (the first ten asset names shown on a row) and #1473's one spelling of a
+        # label / attribute (TOP (1) of the group's own findings) -- never a cap on the findings
+        $noTops = [regex]::Replace($script:Sql, '(?i)SELECT TOP \(\d+\) MIN\(f2\.x_\w+ COLLATE Latin1_General_100_BIN2\) COLLATE DATABASE_DEFAULT AS V FROM #f AS f2', '')
+        $noTops = [regex]::Replace($noTops, '(?i)\(SELECT TOP \(1\) f3\.x_\w+ FROM #f AS f3 WHERE ', '')
+        $noTops | Should -Not -Match '(?i)\bTOP\s*\('
         $script:Sql | Should -Not -Match '(?i)TABLESAMPLE'
     }
     It 'one aggregate per grouping, both variants, and the state in ONE transaction' {
         foreach ($g in $script:Plan.Groupings) { $script:Sql | Should -Match ("SELECT N'{0}', v\.Counted" -f [regex]::Escape($g.Id)) }
-        $script:Sql | Should -Match "WHERE v\.Counted = 0 OR f\.x_exempted = N'0'"
+        $script:Sql | Should -Match "WHERE v\.Counted = 0 OR r\.nc > 0"
         $tran = $script:Sql.Substring($script:Sql.IndexOf('BEGIN TRAN;'))
         foreach ($t in 'SummaryGroup', 'SummaryGroupCounted', 'SummaryGroupState') { $tran | Should -Match ("DELETE FROM sidata\.{0} WHERE CollectionId = @CollectionId;" -f $t) }
         $tran.IndexOf('COMMIT;') | Should -BeGreaterThan $tran.IndexOf('INSERT sidata.SummaryGroupState')
         $script:Sql | Should -Match 'SET XACT_ABORT ON;'
         foreach ($m in $script:Plan.MeasureIds) { $script:Sql | Should -Match ("\b{0}\b" -f $m) }
-        $script:Sql | Should -Match "COUNT\(DISTINCT NULLIF\(f\.x_asset, N''\)\)"
+    }
+    It '#1468 the distinct counts in two levels: no COUNT(DISTINCT) left, one level-1 pass per distinct field, every group met or nothing written' {
+        $script:Sql | Should -Not -Match '(?i)COUNT\(DISTINCT' -Because 'five COUNT(DISTINCT) in one GROUP BY made the server aggregate the rows once per distinct expression'
+        $dFields = @($script:Plan.Measures | Where-Object { $_.Op -eq 'countDistinct' } | ForEach-Object { $_.Field } | Select-Object -Unique)
+        $dFields.Count | Should -BeGreaterThan 1
+        foreach ($g in $script:Plan.Groupings) {
+            $script:Sql | Should -Match ("SELECT N'{0}', v\.Counted" -f [regex]::Escape($g.Id))
+            $script:Sql | Should -Match ("UPDATE s SET [^\r\n]*\r?\nFROM #s AS s JOIN [\s\S]*?WHERE s\.GroupingId = N'{0}';\r?\nSET @sgMet\d+ = @@ROWCOUNT;\r?\nIF @sgMet\d+ <> \(SELECT COUNT\(\*\) FROM #s WHERE GroupingId = N'{0}'\) THROW" -f [regex]::Escape($g.Id))
+        }
+        $script:Sql | Should -Match ([regex]::Escape("SUM(CASE WHEN NULLIF(r.d, N'') IS NOT NULL THEN 1 ELSE 0 END)"))
+        $script:Sql | Should -Match ([regex]::Escape("SUM(CASE WHEN NULLIF(r.d, N'') IS NOT NULL AND CASE WHEN v.Counted = 0 THEN r.a12 ELSE r.c12 END = 1 THEN 1 ELSE 0 END) AS CriticalRecommendations"))
+        $script:Sql | Should -Match ([regex]::Escape('CONVERT(float, SUM(CASE WHEN v.Counted = 0 THEN r.a5 ELSE r.c5 END))')) -Because 'the exact sum of the exact partial sums'
+        $script:Sql.IndexOf('THROW 50001') | Should -BeLessThan $script:Sql.IndexOf('BEGIN TRAN;') -Because 'a group not met stops the statement before anything is written'
+        # -Changes and -Lifecycle carry the same two levels
+        $ch = Get-SISummaryGroupingSqlText -Plan $script:Plan -Groupings @($script:Plan.Groupings) -Changes
+        $ch | Should -Not -Match '(?i)COUNT\(DISTINCT'
+        $ch | Should -Match "WHERE EXISTS \(SELECT 1 FROM #ak AS ak WHERE ak\.GroupingId = N'asset'"
+        $ch.IndexOf('THROW 50001') | Should -BeLessThan $ch.IndexOf('-- every group no changed finding stands in')
+        $lc = Invoke-SISummaryGrouping -AsSql -Lifecycle -Plan $script:Plan
+        $lc | Should -Not -Match '(?i)COUNT\(DISTINCT'
+        $lc | Should -Not -Match '\(CONVERT\(bit, 1\)\)'
+        $lc | Should -Match "THROW 50001[^\r\n]*\r?\n"
+        $lc | Should -Not -Match '#[fs]\b'
+    }
+    It '#1474 the two variants folded into level 1: every level-1 pass reads each finding once; level 2 makes the variants, the counted one from the rows with a counted finding' {
+        $passes = 0; foreach ($g in $script:Plan.Groupings) { $passes += @($script:Plan.Measures | Where-Object { $_.Op -eq 'countDistinct' } | ForEach-Object { $_.Field } | Select-Object -Unique).Count }
+        $script:Sql | Should -Not -Match '(?s)FROM #f AS f CROSS APPLY \(VALUES' -Because 'level 1 no longer reads the findings once per variant'
+        @([regex]::Matches($script:Sql, "SUM\(CASE WHEN f\.x_exempted = N'0' THEN 1 ELSE 0 END\) AS nc")).Count | Should -Be $passes
+        @([regex]::Matches($script:Sql, '\) AS r\r?\nCROSS APPLY \(VALUES \(CONVERT\(bit, 0\)\), \(CONVERT\(bit, 1\)\)\) AS v\(Counted\)\r?\nWHERE v\.Counted = 0 OR r\.nc > 0')).Count | Should -Be $passes
+        $script:Sql | Should -Match ([regex]::Escape("SUM(CASE WHEN f.x_exempted = N'0' AND f.x_severity = N'Very High' THEN 1 ELSE 0 END) AS c8"))
+        $script:Sql | Should -Match ([regex]::Escape("SUM(CONVERT(decimal(38, 10), CASE WHEN f.x_exempted = N'0' THEN f.x_risk END)) AS c5"))
+        $script:Sql | Should -Match ([regex]::Escape("MAX(CASE WHEN f.x_exempted = N'0' THEN f.x_recommendationName END) AS Lc"))
+        $ch = Get-SISummaryGroupingSqlText -Plan $script:Plan -Groupings @($script:Plan.Groupings) -Changes
+        $ch | Should -Not -Match '(?s)FROM #f AS f CROSS APPLY \(VALUES'
+        $lc = Invoke-SISummaryGrouping -AsSql -Lifecycle -Plan $script:Plan
+        $lc | Should -Not -Match '(?s)FROM #lf AS f CROSS APPLY \(VALUES'
+        @([regex]::Matches($lc, '\) AS r\r?\nCROSS APPLY \(VALUES \(CONVERT\(bit, 0\)\)\) AS v\(Counted\)')).Count | Should -Be $passes -Because 'the lifecycle rows keep the one variant'
+        $lc | Should -Not -Match ' AS nc\b|AS c\d+\b|AS sc\d\b|AS Lc\b' -Because 'the lifecycle level 1 carries the every-finding columns only'
+        # a number key: its raw value in N<n> (in #s only), the further pass joins on it -- never on the key's text
+        $d = Get-Content -Raw -LiteralPath (Join-Path $script:Root 'data-model\summary-groupings.locked.json') | ConvertFrom-Json
+        $d.groupings += [pscustomobject]@{ id = 'risk-score'; label = 'Risk score'; keys = @('risk') }
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) ('sg-numkey-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
+        try {
+            [IO.File]::WriteAllText($tmp, ($d | ConvertTo-Json -Depth 20))
+            $np = Get-SISummaryGroupingPlan -Definition (Get-SISummaryGroupingDefinition -Path $tmp)
+            $ns = Get-SISummaryGroupingSqlText -Plan $np -Groupings @($np.Groupings | Where-Object { $_.Id -eq 'risk-score' })
+            $ns | Should -Match 'N1 FLOAT NULL, N2 FLOAT NULL, N3 FLOAT NULL, AttributesJson NVARCHAR\(MAX\) NULL\);'
+            $ns | Should -Match "ExploitedRecommendations, N1\)\r?\nSELECT N'risk-score', v\.Counted, r\.g1, N'', N''"
+            $ns | Should -Match '\) AS a ON a\.Counted = s\.Counted AND s\.N1 = a\.g1\r?\nWHERE s\.GroupingId = N''risk-score'''
+            $ns | Should -Not -Match 's\.Key1 = a\.g1' -Because 'the stored key is the number as text, which read back need not be the number'
+        } finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
     }
 }
 
@@ -321,11 +379,36 @@ Describe 'the Summary report''s shape: per recommendation AND tier with the repo
         ($all.AssetNames -split '; ')[0] | Should -Be 'srv01'
         (Attr (Pick $r 'recommendation-tier' 'CVE-9' $true '1')[0]).AssetNames.Split('; ')[0] | Should -Be 'srv02' -Because 'the exempted srv01 is not in the counted row'
     }
+    It '#1473 a label, a max / first attribute and a list item spelled two ways are ONE spelling (the ordinal-first), whatever order the findings come in' {
+        $mk = { param($an, $ttl, $dom, $sev) Row @{ SI_AssetId = "id-$an"; AssetName = $an; ConfigurationId = 'CVE-77'; ConfigurationName = $ttl; CriticalityTier = 1; SecuritySeverity = $sev; SecurityDomain = $dom } }
+        $rows = @((& $mk 'case host' 'case title' 'endpoint' 'odd'), (& $mk 'Case Host' 'Case Title' 'Endpoint' 'ODD'), (& $mk 'other' 'CASE TITLE' 'ENDPOINT' 'Odd'))
+        $seen = @(foreach ($order in @($rows, @($rows[2], $rows[1], $rows[0]), @($rows[1], $rows[0], $rows[2]))) {
+            $r = @(Invoke-SISummaryGrouping -Rows $order -Grouping 'recommendation-tier', 'recommendation')
+            $g = (Pick $r 'recommendation-tier' 'CVE-77' $false '1')[0]
+            '{0}|{1}|{2}' -f $g.Label, $g.AttributesJson, (Pick $r 'recommendation' 'CVE-77')[0].Label
+        })
+        @($seen | Select-Object -Unique).Count | Should -Be 1 -Because ($seen -join "`n")
+        $first = @(Invoke-SISummaryGrouping -Rows $rows -Grouping 'recommendation-tier')
+        $g = (Pick $first 'recommendation-tier' 'CVE-77' $false '1')[0]
+        $g.Label | Should -BeExactly 'CASE TITLE' -Because 'the ordinal-first of the three spellings'
+        $a = Attr $g
+        $a.Domain | Should -BeExactly 'ENDPOINT'
+        $a.Severity | Should -BeExactly 'Other' -Because 'an unknown severity word normalises to Other (unranked)'
+        $a.AssetNames | Should -BeExactly 'Case Host; other'
+    }
     It 'the SQL: per grouping with attributes ONE update from the findings of its keys, as one JSON object -- the same rules' {
         $sql = Invoke-SISummaryGrouping -AsSql
         $sql | Should -Match 'AttributesJson NVARCHAR\(MAX\) NULL\);'
         $sql | Should -Match 'CREATE INDEX IX_f_recommendation_tier ON #f \(x_recommendation, x_tier\)'
-        $sql | Should -Match "UPDATE s SET AttributesJson = \(SELECT MAX\(NULLIF\(f\.x_domain, N''\)\) AS \[Domain\]"
+        # #1473 the largest value under the collation, spelled by its binary-first spelling among the group's findings
+        $sql | Should -Match ([regex]::Escape("UPDATE s SET AttributesJson = (SELECT (SELECT TOP (1) f3.x_domain FROM #f AS f3 WHERE f3.x_recommendation = s.Key1 AND f3.x_tier = s.Key2 AND (s.Counted = 0 OR f3.x_exempted = N'0') AND f3.x_domain <> N'' ORDER BY f3.x_domain DESC, f3.x_domain COLLATE Latin1_General_100_BIN2) AS [Domain]"))
+        $sql | Should -Match ([regex]::Escape("SELECT TOP (10) MIN(f2.x_assetName COLLATE Latin1_General_100_BIN2) COLLATE DATABASE_DEFAULT AS V FROM #f AS f2"))
+        $sql | Should -Match ([regex]::Escape("GROUP BY f2.x_assetName ORDER BY f2.x_assetName) AS n) AS [AssetNames]"))
+        # the label: one update per grouping with a label, its binary-first spelling of MAX's value
+        foreach ($g in @($script:Plan.Groupings | Where-Object { $_.LabelField })) {
+            $sql | Should -Match ([regex]::Escape("UPDATE s SET Label = (SELECT TOP (1) f3.x_$($g.LabelField) FROM #f AS f3 WHERE "))
+            $sql | Should -Match ([regex]::Escape("ORDER BY f3.x_$($g.LabelField) DESC, f3.x_$($g.LabelField) COLLATE Latin1_General_100_BIN2)`r`nFROM #s AS s WHERE s.GroupingId = N'$($g.Id)' AND s.Label IS NOT NULL;").Replace('\r\n', '\r?\n'))
+        }
         $sql | Should -Match "WHEN f\.x_severity = N'Very High' THEN 1"
         $sql | Should -Match 'FOR JSON PATH, WITHOUT_ARRAY_WRAPPER\)'
         $sql | Should -Match "FROM #s AS s WHERE s\.GroupingId = N'recommendation-tier';"

@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 <#
     #1318 PARSE ONCE AT INSERT (SCALE-2 #1314) -- THE VIEW VALUES WORKED OUT WHEN RISK ANALYSIS STORES A FINDING, THE SAME
     VALUES AS THE DATA SYNC'S DERIVE (owner 2026-11-23: "data quality + stability in the runs are prio 1, performance is prio 2").
@@ -85,7 +85,14 @@ Describe 'the setting and the statements' {
         (Get-RAStreamInsertFindingSql -Typed $null) | Should -Be $old
         $new = Get-RAStreamInsertFindingSql -Typed $script:AllOn
         $new | Should -Match 'OUTPUT inserted\.FindingId INTO @ins \(id\)\s+SELECT CONVERT\(int, @CollectionId\),'
-        $new | Should -Match 'f\.FindingId IN \(SELECT id FROM @ins\)'
+        # #1498: the rows just inserted, reached only through their ids (a slice of @ins at a time, each a statement under the
+        # escalation threshold), row locks by the clustered key -- never a range, never a page another writer's rows share
+        $new | Should -Match 'INSERT @tslice \(id\) SELECT TOP \(3000\) id FROM @ins WHERE id > @tafter ORDER BY id;'
+        $new | Should -Match 'FROM @tslice AS fid INNER LOOP JOIN sidata\.Finding AS f WITH \(ROWLOCK, FORCESEEK \(PK_Finding \(CollectionId, FindingId\)\)\) ON f\.CollectionId = CONVERT\(int, @CollectionId\) AND f\.FindingId = fid\.id'
+        $new | Should -Not -Match 'IN \(SELECT id FROM'
+        ([regex]::Matches($new, 'WITH \(ROWLOCK, FORCESEEK \(PK_Finding \(CollectionId, FindingId\)\)\)')).Count | Should -Be 2 -Because 'both updates of the typed statement'
+        # the derive without an id table (the data sync) keeps its plain statement
+        (Get-SIDataDeriveTypedSql -Fix) | Should -Not -Match 'ROWLOCK|FORCESEEK|@tslice'
         $new | Should -Match 'TypedOnInsert = 63'
         $new | Should -Match ('TypedStatement = 0x' + $script:AllOn.Print)
         $new.TrimEnd() | Should -Match 'COMMIT;\s+SELECT @w;$'
@@ -346,6 +353,22 @@ Describe 'on a real SQL Server: typed at insert = derived the old way, byte for 
         $d2 = Compare-Findings (Read-Findings $a) (Read-Findings $b); Show-Diff $d2
         $d2.Count | Should -Be 0
         Assert-SameFacets (Read-Facets $a) (Read-Facets $b)
+    }
+    It '#1498 ONE insert statement past the typed update''s first 3,000 rows (8,100 rows, three slices): every row typed, byte-identical to the old way' -Skip:(-not $script:LocalSql) {
+        # the 900 rows' every shape, nine times, in ONE statement (as a large batch is sent): the typed update walks its own
+        # ids in slices of 3,000 -- every slice's rows must be typed and equal the derive's
+        $many = @(for ($r = 0; $r -lt 9; $r++) { $script:Items }) ; $many.Count | Should -Be (9 * $script:N)
+        $j = '[' + ($many -join ',') + ']'
+        $a = New-Collection '2026-11-29T01:00:00'; $b = New-Collection '2026-11-29T02:00:00'
+        [long](@(& $script:Inv (Get-RAStreamInsertFindingSql -Typed $null) @{ CollectionId = [string]$a; j = $j } 'scalar')[-1]) | Should -Be $many.Count
+        [long](@(& $script:Inv (Get-RAStreamInsertFindingSql -Typed $script:Plan) @{ CollectionId = [string]$b; j = $j } 'scalar')[-1]) | Should -Be $many.Count
+        [int](& $script:Inv 'SELECT COUNT(*) FROM sidata.Finding WHERE CollectionId = @c AND TypedOnInsert = 63' @{ c = $b } 'scalar') | Should -Be $many.Count -Because 'every slice of the ids was typed, not only the first 3,000'
+        $null = Invoke-OldDerive $a
+        $fa = Read-Findings $a; $fb = Read-Findings $b
+        $d = Compare-Findings $fa $fb; Show-Diff $d
+        $d.Count | Should -Be 0
+        Write-Host ('PARSE-AT-INSERT-SLICES: {0} rows in one statement x {1} columns compared, 0 differences' -f $fa.Count, (@($fa[0].Keys).Count - $script:Skip.Count))
+        @($fb | Select-Object -Last 3000 | Where-Object { $null -ne $_['RiskScoreWeighted'] }).Count | Should -BeGreaterThan 300 -Because 'the last slice carries filled values too'
     }
     It 'on: rows carried in afterwards (no mark) are still derived, the same as the old way' -Skip:(-not $script:LocalSql) {
         $a = New-Collection '2026-11-23T03:00:00'; $b = New-Collection '2026-11-23T04:00:00'

@@ -1681,6 +1681,8 @@ function Resolve-ReportInclude {
 . (Join-Path $PSScriptRoot '_shared/RA-RiskScore.ps1')   # forward slash works on both Win + Linux
 # the risk scores of a large slice on several processor cores (SI_RA_ScoringThreads; 1 = one core)
 . (Join-Path $PSScriptRoot '_shared/RA-ParallelScore.ps1')
+# #1321 a Detailed query slice a part at a time, written once in its final order (staged when it does not fit in memory)
+. (Join-Path $PSScriptRoot '_shared/RA-ChunkedSlice.ps1')
 
 function Filter-ObjectsByColumn {
   [CmdletBinding()]
@@ -2952,7 +2954,10 @@ Write-Info ("SecurityInsight RiskAnalysis engine v{0} ({1})" -f $global:RA_Solut
 # per report otherwise (the rows join the export pool, as before). It reads the report's settings from the report loop.
 # =====================================================================================================================
 function Invoke-RAReportRows {
-    param([AllowEmptyCollection()][object[]]$ResultAll = @(), [string]$RABucket = '')
+    # #1321 -Chunk (New-RAChunkSlice, RA-ChunkedSlice.ps1): these rows are ONE PART of a Detailed query slice -- scored
+    # with the slice's de-duplication keys and not sorted, shaped, and handed to Add-RAChunkPart as text; what needs the
+    # whole slice (order, columns, trace names, the write, the slice's counts) is done once by Complete-RAChunkSlice.
+    param([AllowEmptyCollection()][object[]]$ResultAll = @(), [string]$RABucket = '', [hashtable]$Chunk = $null)
     $ResultAll = @($ResultAll)
 if ($ResultAll.Count -eq 0) {
         Write-Info "No rows returned from query"
@@ -3036,7 +3041,8 @@ if ($ResultAll.Count -eq 0) {
     $totalAfter = ($ResultFiltered | Measure-Object).Count
     # #641 item 4: what this slice does with its rows is accounted for -- what is not stored must be named
     $__acLbl = $(if ($RABucket) { $RABucket } else { 'whole' })
-    if ($script:RAStreamOn) { Set-RAStreamAccount -Stream $script:RAStream -Bucket $__acLbl -Values @{ In = $ResultAll.Count; Scope = ($ResultAll.Count - [int]$totalAfter); Excluded = 0; Duplicate = 0; Written = 0 } }
+    if ($null -ne $Chunk) { $Chunk.Account.In += [long]$ResultAll.Count; $Chunk.Account.Scope += [long]($ResultAll.Count - [int]$totalAfter) }
+    elseif ($script:RAStreamOn) { Set-RAStreamAccount -Stream $script:RAStream -Bucket $__acLbl -Values @{ In = $ResultAll.Count; Scope = ($ResultAll.Count - [int]$totalAfter); Excluded = 0; Duplicate = 0; Written = 0 } }
     Tick "apply filters"
     Write-Info ("rows after filters:  {0}" -f $totalAfter)
     if (-not $script:RAStreamOn -and [int]$totalAfter -eq 0 -and (Get-Command -Name Write-RAZeroRowWarning -ErrorAction SilentlyContinue)) { Write-RAZeroRowWarning -ReportName ([string]$ReportName) }
@@ -3044,7 +3050,8 @@ if ($ResultAll.Count -eq 0) {
     # AUDIT #57.1(a) -- record the post-filter count for the run-over-run guard. Post-filter, not
     # raw, because that is the number that reaches the customer's export and Log Analytics.
     if ($null -ne $global:RA_RowCountsThisRun) {
-        if ($script:RAStreamOn) { $global:RA_RowCountsThisRun[[string]$ReportName] = [int]$global:RA_RowCountsThisRun[[string]$ReportName] + [int]$totalAfter } else { $global:RA_RowCountsThisRun[[string]$ReportName] = [int]$totalAfter }
+        if ($null -ne $Chunk) { $Chunk.RowCount += [long]$totalAfter }
+        elseif ($script:RAStreamOn) { $global:RA_RowCountsThisRun[[string]$ReportName] = [int]$global:RA_RowCountsThisRun[[string]$ReportName] + [int]$totalAfter } else { $global:RA_RowCountsThisRun[[string]$ReportName] = [int]$totalAfter }
     }
 
     if ($EnableFilterAudit -and $FilteredOut.Count -gt 0) {
@@ -3107,13 +3114,17 @@ if ($ResultAll.Count -eq 0) {
             foreach ($l in (Format-RARecommendationExclusionLines -ReportName $ReportName -Suppressed $raRecSel.Suppressed)) { Write-Info $l }
         }
     } catch { Write-Warn2 ("recommendation exclusion rules could not be applied -- no finding was left out: {0}" -f $_.Exception.Message) }
-    if ($script:RAStreamOn) { Set-RAStreamAccount -Stream $script:RAStream -Bucket $__acLbl -Values @{ Excluded = ([int]$totalAfter - @($ResultFiltered).Count) } }
+    if ($null -ne $Chunk) { $Chunk.Account.Excluded += [long]([int]$totalAfter - @($ResultFiltered).Count) }
+    elseif ($script:RAStreamOn) { Set-RAStreamAccount -Stream $script:RAStream -Bucket $__acLbl -Values @{ Excluded = ([int]$totalAfter - @($ResultFiltered).Count) } }
     if (@($ResultFiltered).Count -eq 0) { Write-Info "No rows after the default exclusion rules"; return }
 
     # Risk calc
     Tock
     Write-Info "calculating risk scores"
     $__phScoreSw = [System.Diagnostics.Stopwatch]::StartNew()   # #873 A
+    # #1321 the slice's key set, in a plain statement (a `$(if ...)` would unroll it: an empty set would be passed as nothing)
+    $__seen = $null
+    if ($null -ne $Chunk) { $__seen = $Chunk.SeenKeys }
     $RiskScoreArray = Calculate-RiskScore `
       -Rows @($ResultFiltered) `
       -RiskIndex $global:RiskIndex `
@@ -3129,10 +3140,16 @@ if ($ResultAll.Count -eq 0) {
       -RiskConsequenceScoreOutputName $RiskConsequenceScoreOutputName `
       -RiskProbabilityScoreOutputName $RiskProbabilityScoreOutputName `
       -RiskScoreOutputName $RiskScoreOutputName `
-      -ReportName $ReportName
+      -ReportName $ReportName `
+      -SharedSeenKeys $__seen -NoSort:($null -ne $Chunk)
     if ($script:RAStreamOn) { Add-RAStreamTime -Stream $script:RAStream -Phase 'score' -Seconds $__phScoreSw.Elapsed.TotalSeconds }
     Tick "risk scoring"
-    if ($script:RAStreamOn) { Set-RAStreamAccount -Stream $script:RAStream -Bucket $__acLbl -Values @{ Duplicate = (@($ResultFiltered).Count - @($RiskScoreArray).Count) } }
+    if ($null -ne $Chunk) { $Chunk.Account.Duplicate += [long](@($ResultFiltered).Count - @($RiskScoreArray).Count) }
+    elseif ($script:RAStreamOn) { Set-RAStreamAccount -Stream $script:RAStream -Bucket $__acLbl -Values @{ Duplicate = (@($ResultFiltered).Count - @($RiskScoreArray).Count) } }
+    # #1321: what the whole slice needs of each scored row, read where the one pass read it (before the asset fill-in)
+    $__chunkPre = $null
+    $cnInChunk = $(if ($ConfigurationIdInputName) { [string]$ConfigurationIdInputName } else { 'ConfigurationId' })
+    if ($null -ne $Chunk) { $__chunkPre = Get-RAChunkPre -Rows @($RiskScoreArray) -SortBy @($Chunk.SortBy) -ConfigurationIdInputName $cnInChunk -IsSummary ([string]$ReportName -like '*_Summary*') }
 
     # -------------------------------------------------------------------------
     # TraceName + TraceID -- applied IMMEDIATELY after risk scoring, BEFORE the
@@ -3352,7 +3369,7 @@ if ($ResultAll.Count -eq 0) {
       }
     }
     $DesiredColumns = $__dcList.ToArray()
-    if ($rescued.Count -gt 0) {
+    if ($rescued.Count -gt 0 -and $null -eq $Chunk) {   # (#1321: a part's are not the slice's -- said once by Complete-RAChunkSlice)
       # Name them: these are exactly the columns the old row-1 discovery would have lost.
       Write-Info ("[columns] '{0}': {1} column(s) recovered that are absent from row 1 -- {2}" -f `
         $ReportName, $rescued.Count, (($rescued | Sort-Object) -join ', '))
@@ -3427,8 +3444,13 @@ if ($ResultAll.Count -eq 0) {
     # Union across reports instead, in first-seen order.
     # STORED-ONLY columns (RA-SqlStream.ps1 Get-RAOutputColumns -- where the affected software is): on the stored finding
     # for the web pages and a switched-on output column, never a column of the workbook / JSON file / Log Analytics
-    $__outCols = @(Get-RAOutputColumns -Columns @($DesiredColumns))
-    if (-not $global:FinalDesiredColumns) {
+    # the column NAMES, one per item: Get-RAOutputColumns hands its list back as one element, so @(...) around it made the
+    # run's list ONE joined text -- the end of the run kept only legal names, and the Details sheet had the four trace
+    # columns alone (two slices and more) or none at all (since 3.1.30)
+    $__outCols = [string[]](Get-RAOutputColumns -Columns @($DesiredColumns))
+    if ($null -ne $Chunk) {
+        # #1321: a part's columns are not the slice's -- the slice's are added once, by Complete-RAChunkSlice
+    } elseif (-not $global:FinalDesiredColumns) {
         $global:FinalDesiredColumns = @($__outCols)
     } else {
         # 🔴 THE UNION MUST BE CASE-INSENSITIVE, AND THIS LINE IS THE WHOLE FIX.
@@ -3482,7 +3504,10 @@ if ($ResultAll.Count -eq 0) {
     # loses data.
     if ($null -ne $global:RA_ColumnFillThisRun) {
         try {
-            $__snap = Get-RAColumnFillSnapshot -Rows @($Shaped) -Exclude @($script:RAStreamStoredOnlyCols); if ($script:RAStreamOn) { $__snap = Merge-RAColumnFillSnapshot -Into $global:RA_ColumnFillThisRun[[string]$ReportName] -Add $__snap }; $global:RA_ColumnFillThisRun[[string]$ReportName] = $__snap
+            $__snap = Get-RAColumnFillSnapshot -Rows @($Shaped) -Exclude @($script:RAStreamStoredOnlyCols)
+            # #1321: a part's counts are added up over the slice and counted when the slice is in (the counts add up)
+            if ($null -ne $Chunk) { $Chunk.ColumnFill = Merge-RAColumnFillSnapshot -Into $Chunk.ColumnFill -Add $__snap }
+            else { if ($script:RAStreamOn) { $__snap = Merge-RAColumnFillSnapshot -Into $global:RA_ColumnFillThisRun[[string]$ReportName] -Add $__snap }; $global:RA_ColumnFillThisRun[[string]$ReportName] = $__snap }
         } catch {
             Write-Warn2 ("[ColumnFillGuard] snapshot skipped for {0}: {1}" -f $ReportName, $_.Exception.Message)
         }
@@ -3490,7 +3515,13 @@ if ($ResultAll.Count -eq 0) {
     Write-Info ("{0:N0} row(s) put in the report's {1} columns and their filled columns counted in {2:N1} s" -f @($Shaped).Count, @($DesiredColumns).Count, $__shapeSw.Elapsed.TotalSeconds)
     if ($script:RAStreamOn) { Add-RAStreamTime -Stream $script:RAStream -Phase 'shape' -Seconds $__shapeSw.Elapsed.TotalSeconds }   # #873 A
 
-    if ($script:RAStreamOn) {
+    if ($null -ne $Chunk) {
+        # #1321: this part's rows become text (Add-RAChunkPart) and are let go; the slice is written once, in its final order
+        if ($null -eq $Chunk.Report) {
+            $Chunk.Report = @{ ReportName = [string]$ReportName; OutputPropertyOrder = @($OutputPropertyOrder); ComputedCols = @($ComputedCols); TraceCols = @($TraceCols) }
+        }
+        Add-RAChunkPart -Chunk $Chunk -Shaped @($Shaped) -Scored @($RiskScoreArray) -Pre @($__chunkPre)
+    } elseif ($script:RAStreamOn) {
         # #638: this bucket's rows go to SQL now and are let go -- nothing of the report is gathered in memory
         $__w = Write-RAStreamBucketRows -Shaped @($Shaped) -Bucket $RABucket -IsDetailedShape $isDetailedShape -DesiredColumns $DesiredColumns
         Set-RAStreamAccount -Stream $script:RAStream -Bucket $__acLbl -Values @{ Written = [long](@($__w)[-1]) }
@@ -3583,7 +3614,10 @@ function Write-RAStreamBucketRows {
     <# One bucket's (or one staged page's) scored rows -> SQL, with which of them the workbook / mail view shows. #>
     param([AllowEmptyCollection()][object[]]$Shaped = @(), [string]$Bucket, [bool]$IsDetailedShape, [string[]]$DesiredColumns)
     # the report's columns as its rows are read back for the outputs: never a stored-only one (Get-RAOutputColumns)
-    Add-RAStreamColumns -Stream $script:RAStream -Columns @(Get-RAOutputColumns -Columns @($DesiredColumns))
+    # #1501 the list itself, never @(...) around it: Get-RAOutputColumns answers ONE list (", @(...)"), and @() made it ONE
+    # element -- bound to [string[]] it became a single text no column name matches, and the report's columns stayed empty
+    # (a row read back then carried only its stored fields, the stored-only ones included)
+    Add-RAStreamColumns -Stream $script:RAStream -Columns (Get-RAOutputColumns -Columns @($DesiredColumns))
     $view = Select-RAReportRows -Rows @($Shaped) -IncludeExempted:([bool]$global:SI_Exempted_CountInManagement)
     $script:RAStreamExemptedNotCounted += [long]$view.Exempted
     $vr = @($view.Rows)
@@ -3604,6 +3638,7 @@ function Add-RAStreamBucket {
         Without: they join the report's rows in memory, as before. Returns nothing.
     #>
     param([AllowEmptyCollection()][object[]]$Rows = @(), [Parameter(Mandatory)][string]$Bucket, [switch]$Complete)
+    $__sliceIn = $Rows
     $rows = @($Rows | Where-Object { $null -ne $_ })
     if (-not $script:RAStreamOn) { return }
     if ($Complete) { Clear-RAStreamReport -Stream $script:RAStream -Why 'one query slice returned the complete result'; Reset-RAProof }
@@ -3616,7 +3651,51 @@ function Add-RAStreamBucket {
     } else {
         $script:RAStream.Current.Retrieved += $rows.Count
         Add-RAProofRows -Rows $rows
-        Invoke-RAReportRows -ResultAll $rows -RABucket $Bucket
+        if ($script:RAStream.Grain -eq 'Detailed') {
+            # #1321: a Detailed slice a part at a time -- the slice's own array is handed over (its rows are let go as
+            # their part is done), never a copy that would hold every row to the end
+            # ($rows and $Rows are ONE variable in PowerShell: the slice's own array was kept in $__sliceIn above)
+            $rows = $null
+            Invoke-RAChunkedSlice -Rows $__sliceIn -Bucket $Bucket
+            $__sliceIn = $null
+        } else {
+            Invoke-RAReportRows -ResultAll $rows -RABucket $Bucket
+        }
+    }
+}
+
+function Invoke-RAChunkedSlice {
+    <#
+        #1321 ONE Detailed query slice, a part at a time (RA-ChunkedSlice.ps1): each part of -Rows (in their order, SI_RA_ChunkRows
+        rows) through Invoke-RAReportRows -Chunk, its rows let go from -Rows as it is taken; then the slice is completed once
+        (Complete-RAChunkSlice: the order, the columns, the trace names, the write in the final order, the counts). What the
+        slice staged is removed whether it goes in or fails; a failure is thrown on (the memory guard asks the same rows again
+        in smaller slices when it is one of memory). Returns the rows written.
+    #>
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [Parameter(Mandatory)][string]$Bucket)
+    $ctx = @{ ConfigurationIdInputName = $ConfigurationIdInputName; SortColumn = 'RiskScoreTotal_Weighted'
+              FallbackSortColumn = $(if ($RiskScoreOutputName) { $RiskScoreOutputName } else { 'RiskScoreTotal' })
+              Dedup = (-not ([string]$ReportName -like '*_Summary*')); Equivalence = $script:RAEqIdx }
+    $chunk = New-RAChunkSlice -Stream $script:RAStream -Bucket $Bucket -SortBy @($SortBy) -Context $ctx -ExcelScope $script:RAExcelScope
+    try {
+        $size = Get-RAChunkRows
+        $part = [System.Collections.Generic.List[object]]::new()
+        for ($i = 0; $i -lt $Rows.Length; $i++) {
+            $row = $Rows[$i]; $Rows[$i] = $null
+            if ($null -eq $row) { continue }
+            $part.Add($row)
+            if ($part.Count -ge $size) {
+                $a = $part.ToArray(); $part.Clear()
+                Invoke-RAReportRows -ResultAll $a -RABucket $Bucket -Chunk $chunk
+                $a = $null
+            }
+        }
+        if ($part.Count -gt 0) { $a = $part.ToArray(); $part.Clear(); Invoke-RAReportRows -ResultAll $a -RABucket $Bucket -Chunk $chunk; $a = $null }
+        $part = $null; $row = $null
+        Complete-RAChunkSlice -Chunk $chunk -Report $(if ($chunk.Report) { $chunk.Report } else { @{ ReportName = [string]$ReportName; OutputPropertyOrder = @(); ComputedCols = @(); TraceCols = @() } })
+    } catch {
+        Clear-RAChunkSliceStage -Chunk $chunk
+        throw
     }
 }
 
@@ -8399,6 +8478,13 @@ if ([bool]$global:BuildSummaryByAI -or [long]$script:RAViewCount -gt 0) {
                 $__sb = Invoke-RATopListsInSql -Stream $script:RAStream -ViewRows ([long]$script:RAViewCount) -Collapse $isDetailedTemplate -WithAi (-not $script:_RATopListsOnly) `
                             -TopAssetsN $TopAssetsN -TopFindingsN $TopFindingsN -KpiState $__sbKpi -Progress $__sbTick -Log { param($l, $t) Write-Info $t }
                 Write-Info (Format-RATopListsLine -Result $__sb)
+                # #1470 MEASUREMENT ONLY: each statement of the database pass as its own phase row (the rows: the rows read)
+                if ($__sb.PSObject.Properties['Parts'] -and $__sb.Parts) {
+                    foreach ($__sbPn in @($__sb.Parts.Keys)) {
+                        Write-Info ("Top 50 lists and key figures -- {0}: {1:N1} s" -f $__sbPn, [double]$__sb.Parts[$__sbPn])
+                        Write-RAStepPhaseRow -Stream $script:RAStream -Phase ('after the reports: the Top 50 lists -- ' + [string]$__sbPn) -Seconds ([double]$__sb.Parts[$__sbPn]) -Rows $(if ([string]$__sbPn -like 'read the rows*') { [long]$__sb.Rows } else { -1L })
+                    }
+                }
                 # #1275: why the database pass declined, as a phase row (measurement only; cfg.StepPhaseTime.Phase is 128 characters)
                 if ([string]$__sb.Status -ne 'ok') {
                     $__sbWhy = ('after the reports: the Top 50 lists declined: ' + [string]$__sb.Why)

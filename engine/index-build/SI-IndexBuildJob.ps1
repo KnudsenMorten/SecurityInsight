@@ -168,6 +168,8 @@ function Invoke-SIIndexBuildJob {
           Rate { param($Table, $Seconds) }         -> the measured rate recorded
           ColumnstoreSetting { }                   -> @{ Known; On } (#1316: Read-SIColumnstoreSetting)
           RemoveRow { param($Table, $Index) }      -> a columnstore row removed while the setting is off
+          Lease { param($Mode, $Holder) }          -> #1485 the mover lease for an index of the history's members: Enter
+                                                      (taken / beaten: $true) or Exit (SI-ProPartitionMove.ps1)
         Returns @{ ExitCode (0; 1 = failed / stopped); Outcome; Line; Index }. Every path logs exactly one outcome and the
         closing line INDEX-BUILD outcome=... -- also when the run is STOPPED from outside (the finally).
     #>
@@ -180,7 +182,24 @@ function Invoke-SIIndexBuildJob {
     # ONE context, read by the plain scriptblocks below through PowerShell's dynamic scope (never GetNewClosure: a closure
     # does not see the functions dot-sourced into the caller); a distinct name, so no callee's variable hides it
     $siIxJobCtx = [pscustomobject]@{ Store = $Store; Holder = $Holder; Seams = $Seams; C = (Get-SIIndexBuildContract); Log = $Log
-                                     Outcome = ''; Line = ''; Step = 'start'; Row = $null; LockTaken = $false; Started = $false; Resumable = $false; Forced = $false; Aligned = $false }
+                                     Outcome = ''; Line = ''; Step = 'start'; Row = $null; LockTaken = $false; Started = $false; Resumable = $false; Forced = $false; Aligned = $false
+                                     Member = $false; LeaseHolder = ''; LeaseTaken = $false; MarkSet = $false; KeepMark = $false }
+    # #1485 x #1497 (coordinator 2026-11-28): an index of the finding history's members is built ONLINE in one go -- never left
+    # paused across windows (a paused resumable operation blocks the members' partition DDL and the schema apply, 10637, and
+    # #1497 aborts every one it finds). While it builds, this job holds the MOVER LEASE (SI-ProPartitionMove.ps1
+    # Enter-SIPartitionLease, holder 'index-build:<index>'): the window's and the update's partition step skip their step
+    # while it is held, and the update's schema apply waits for it (bounded). It starts only when its estimate fits the
+    # time it has, and it is never cancelled once started.
+    $lease = {
+        param([string]$Mode)
+        $ls = & $seam 'Lease'
+        try {
+            if ($ls) { return [bool](& $ls $Mode $siIxJobCtx.LeaseHolder) }
+            if ($Mode -eq 'Exit') { if (Get-Command -Name Exit-SIPartitionLease -ErrorAction SilentlyContinue) { Exit-SIPartitionLease -Invoke $siIxJobCtx.Store.Invoke -Holder $siIxJobCtx.LeaseHolder }; return $true }
+            if (Get-Command -Name Enter-SIPartitionLease -ErrorAction SilentlyContinue) { return [bool](Enter-SIPartitionLease -Invoke $siIxJobCtx.Store.Invoke -Holder $siIxJobCtx.LeaseHolder) }
+            return $false
+        } catch { return $false }
+    }
     if (-not $Request) { $Request = [pscustomobject]@{ Table = ''; Index = ''; Minutes = 0; Force = $false } }
     $say = { param([string]$m) try { $null = & $siIxJobCtx.Log ('index build: ' + $m) } catch { } }
     $seam = { param([string]$n) if ($siIxJobCtx.Seams.ContainsKey($n) -and $siIxJobCtx.Seams[$n]) { $siIxJobCtx.Seams[$n] } else { $null } }
@@ -213,6 +232,13 @@ function Invoke-SIIndexBuildJob {
         $row = Select-SIIndexBuildJobRow -Rows $rows -Table ([string]$Request.Table) -Index ([string]$Request.Index)
         if (-not $row) { & $end 'nothing' 'no index waits -- nothing to build'; return }
         $siIxJobCtx.Row = $row
+        # #1485 a member index retired by measurement (SI-IndexBuild.ps1 $script:SIHistoryIndexRetired) is never built: its waiting
+        # row is removed (the updater's step drops the index where an earlier build made it)
+        if ([string]$row.Table -ieq 'sidata.FindingStateMember' -and @($script:SIHistoryIndexRetired) -contains [string]$row.Name) {
+            $rm = & $seam 'RemoveRow'
+            try { if ($rm) { $null = & $rm $row.Table $row.Name } else { $null = & $Store.Invoke (Get-SIColumnstoreRemoveRowSql) ([ordered]@{ T = [string]$row.Table; I = [string]$row.Name }) 'nonquery' } } catch { }
+            & $end 'nothing' ('{0} on {1} is no longer an index of the finding history (its write cost was not worth it) -- its waiting row is removed, nothing built' -f $row.Name, $row.Table); return
+        }
         # ---- 1b. #1316 a COLUMNSTORE index is built only while its setting (SI_Data_ColumnstoreIndexes) is on, and only one
         # of SI's own list -- off = its waiting row is removed and nothing is built (the updater drops a built one) ----
         if (Test-SIIndexBuildColumnstore -Statement ([string]$row.Statement)) {
@@ -280,8 +306,99 @@ function Invoke-SIIndexBuildJob {
         $capped = [bool]($Request.PSObject.Properties['Cap'] -and $Request.Cap -and [int]$Request.Minutes -gt 0)
         if (-not $run.Resumable -and -not $capped) { $siIxJobCtx.Forced = $force }
         $est = if ($row.EstMinutes) { 'about ' + (Format-SIIndexDuration ([int]$row.EstMinutes)) } else { 'its time is not known' }
-        if (-not $run.Resumable -and -not $force -and [int]$Request.Minutes -gt 0 -and $row.EstMinutes -and [int]$row.EstMinutes -gt [int]$Request.Minutes) {
+        if (-not $run.Resumable -and -not $force -and [int]$Request.Minutes -gt 0 -and $row.EstMinutes -and [int]$row.EstMinutes -gt [int]$Request.Minutes -and [string]$row.Table -ne 'sidata.FindingStateMember') {
             & $end 'not-now' ('{0} on {1}: {2}, more than the {3} before the next run -- it waits for a longer window' -f $row.Name, $row.Table, $est, (Format-SIIndexDuration ([int]$Request.Minutes))); return
+        }
+        # #1485 x #1497 an index of the history's members: started only with a KNOWN estimate, and only under the mover lease.
+        # Review rounds 3 and 4 (coordinator 2026-11-29): EVERY member build is RESUMABLE -- a slice of the whole window (the time
+        # before the next run, or a day when none is due), paused at its end and resumed in the next until done; an update PAUSES
+        # it (with the updater's own rights), never cancels it
+        $siIxJobCtx.Member = ([string]$row.Table -eq 'sidata.FindingStateMember')
+        $estMin = 0
+        if ($siIxJobCtx.Member) {
+            # the estimate: the row's (the update's, from the table's pages at the measured rate), else worked out now -- the
+            # table's pages at this database's measured rate, or at a conservative default rate when none is measured yet
+            $estMin = if ($row.EstMinutes) { [int]$row.EstMinutes } else { 0 }
+            if ($estMin -le 0) {
+                try {
+                    $es = & $seam 'Estimate'
+                    if ($es) { $estMin = [int](& $es $row) }
+                    else {
+                        $pg = Get-SIIndexTablePages -Invoke $Store.Invoke -Table $row.Table
+                        $rt = Get-SIIndexMemberRate -Samples @(Read-SIIndexBuildRate -Invoke $Store.Invoke)
+                        if ($pg) { $estMin = [int](Get-SIIndexBuildEstimate -Pages $pg.Pages -Rate $rt).Minutes }
+                    }
+                } catch { $estMin = 0 }
+                if ($estMin -gt 0) { $est = 'about ' + (Format-SIIndexDuration $estMin) }
+            }
+            $plan = Get-SIIndexMemberBuildPlan -EstMinutes $estMin -RequestMinutes ([int]$Request.Minutes)
+            # its MARKED build, paused at the end of an earlier window or by an update, is resumed (its estimate known or not);
+            # any other resumable operation left paused on the members is aborted below, as before
+            $rm = & $seam 'ReadMark'
+            $mark = $null; try { $mark = if ($rm) { & $rm } else { Read-SIIndexMemberMark -Invoke $Store.Invoke } } catch { $mark = $null }
+            $ours = [bool]($now0 -and [string]$now0.State -eq 'PAUSED' -and $mark -and $mark.Index -eq [string]$row.Name -and $mark.Resumable)
+            # round 4 (review A/B): THE STALL RULE -- a marked build whose percent has not moved across MemberStallWindows windows is
+            # aborted (every row as it was) and started again from the start, with one WARNING; a build that moves is never aborted
+            $stallAt = [int]$siIxJobCtx.C.MemberStallWindows; if ($stallAt -lt 1) { $stallAt = 3 }
+            if ($ours -and [int]$mark.Stalled -ge $stallAt) {
+                $sa = & $seam 'AbortOne'
+                try {
+                    if ($sa) { $null = & $sa $row.Name }
+                    else {
+                        $abSql = 'SET NOCOUNT ON; ALTER INDEX {0} ON [sidata].[FindingStateMember] ABORT;' -f (Get-SIIndexQuotedName ([string]$row.Name))
+                        if (Get-Command -Name Get-SIHistoryMemberCleanupWaitSql -ErrorAction SilentlyContinue) { $abSql += "`n" + (Get-SIHistoryMemberCleanupWaitSql -MaxSeconds 120) }
+                        $null = & $Store.Invoke $abSql @{} 'nonquery'
+                    }
+                    & $say ('WARNING: {0} on {1}: its build has not moved past {2:0.#} % in {3} windows -- it is aborted (every row as it was) and started again from the start' -f $row.Name, $row.Table, [double]$now0.Percent, [int]$mark.Stalled)
+                    $ours = $false; $now0 = $null
+                } catch { & $say ('WARNING: {0} on {1}: its stalled build could not be aborted ({2}) -- it is resumed; the next window tries again' -f $row.Name, $row.Table, $_.Exception.Message) }
+            }
+            if (-not $plan.Go -and -not $ours) {
+                & $end 'not-now' ('{0} on {1}: {2} -- an index of the finding history''s members starts only with a known estimate; it waits for the next window' -f $row.Name, $row.Table, $plan.Why); return
+            }
+            $minutes = [int]$plan.Cap
+            if ($ours) { $est = 'resumed at {0:0.#} % (paused in an earlier window)' -f [double]$now0.Percent }
+            elseif ($plan.Resumable) { $est = 'about {0}, more than the {1} one window builds -- {1} a window, paused at its end and resumed in the next until done' -f (Format-SIIndexDuration $estMin), (Format-SIIndexDuration $minutes) }
+            $siIxJobCtx.Step = 'take the mover lease'
+            $siIxJobCtx.LeaseHolder = 'index-build:' + [string]$row.Name
+            if (-not (& $lease 'Enter')) {
+                & $end 'not-now' ('not now -- {0} on {1} waits: a partition step or the update works on the finding history''s members now; the next idle window builds it' -f $row.Name, $row.Table); return
+            }
+            $siIxJobCtx.LeaseTaken = $true
+            # a resumable operation left PAUSED on the members that is NOT this job's marked build (an earlier release's, a
+            # stopped compression) is aborted first (every row as it was); this index is then built from the start
+            if ($now0 -and [string]$now0.State -eq 'PAUSED' -and -not $ours) {
+                $ab = & $seam 'AbortMember'
+                try { if ($ab) { $null = & $ab } elseif (Get-Command -Name Stop-SIHistoryMemberPausedRebuild -ErrorAction SilentlyContinue) { foreach ($l in @(Stop-SIHistoryMemberPausedRebuild -Invoke $Store.Invoke)) { & $say $l } } } catch { }
+            }
+            # round 4 (review A, runner experiment 2026-11-29): beside a paused or running build SQL refuses every SPLIT on the
+            # collection partitions (10637) -- so BEFORE a NEW build starts, the boundaries ahead are cut for the windows it is
+            # estimated to take (16 ids a window, as the partition step keeps), and the collections made meanwhile land alone
+            if (-not $ours) {
+                $ah = & $seam 'Ahead'
+                $wins = [int][Math]::Ceiling([double][Math]::Max(1, $estMin) / [double][Math]::Max(1, $minutes))
+                $per = 16; if (Get-Variable -Name SIPartitionAhead -Scope Script -ErrorAction SilentlyContinue) { $per = [int]$script:SIPartitionAhead }
+                $aheadN = $per * ($wins + 1)
+                try {
+                    if ($ah) { $null = & $ah $aheadN }
+                    elseif (Get-Command -Name Get-SIPartitionAheadSql -ErrorAction SilentlyContinue) {
+                        $ar = @(ConvertTo-SIPartitionMoveRows (& $Store.Invoke (Get-SIPartitionAheadSql) @{ Ahead = [string]$aheadN } 'reader'))[0]
+                        & $say ('{0} on {1}: the collection partitions are cut {2} ids ahead before it starts (no boundary can be cut while it builds): {3}' -f $row.Name, $row.Table, $aheadN, [string](Get-SIPartitionMoveValue $ar 'Outcome'))
+                    }
+                } catch { & $say ('WARNING: {0}: the collection partitions could not be cut ahead before it starts ({1}) -- collections made while it builds may share a partition' -f $row.Name, $_.Exception.Message) }
+            }
+            $run = Get-SIIndexBuildRunSql -Row $row -ResumableState $(if ($ours) { 'PAUSED' } else { '' }) -Minutes $minutes -OnPartitionScheme:([bool]$siIxJobCtx.Aligned)
+            $siIxJobCtx.Resumable = [bool]$run.Resumable
+            # the lease renewed right before the build: not held = not started
+            if (-not (& $lease 'Enter')) {
+                $siIxJobCtx.LeaseTaken = $false
+                & $end 'not-now' ('WARNING: {0} on {1}: the mover lease could not be renewed before the build -- nothing started; the next idle window builds it' -f $row.Name, $row.Table); return
+            }
+            # the mark the update reads (this build, resumable, its percent) and where it asks it to pause
+            $mk = & $seam 'Mark'
+            # (a NEW build -- not its marked one resumed -- starts its counts from nought)
+            try { if ($mk) { $null = & $mk 'Start' $row.Name $estMin ([int]$siIxJobCtx.Resumable) ([int](-not $ours)) } else { $null = & $Store.Invoke (Get-SIIndexMemberMarkSql -Mode Start) ([ordered]@{ I = [string]$row.Name; E = [string]$estMin; R = [string][int]$siIxJobCtx.Resumable; N = [string][int](-not $ours) }) 'nonquery' } } catch { }
+            $siIxJobCtx.MarkSet = $true
         }
         # ---- 5. the build ----
         $siIxJobCtx.Step = 'build'
@@ -293,6 +410,24 @@ function Invoke-SIIndexBuildJob {
         $interrupt = {
             param($Minutes)
             $why = ''
+            # #1485 an index of the history's members (resumable) PAUSES -- for a lease renewal that fails (review 2026-11-29: the
+            # build is then no longer treated as holding it -- nothing may run beside an unleased build), for the update's ask,
+            # and for the checks every resumable build has (below: the gap's limit, an update that waits, the install's lock);
+            # its percent goes into its mark
+            if ($siIxJobCtx.Member) {
+                if (-not (& $lease 'Enter')) {
+                    $siIxJobCtx.LeaseTaken = $false
+                    & $say ('WARNING: {0}: the mover lease could not be renewed ({1} min in) -- the build no longer holds it, so it is paused; the next idle window resumes it' -f $siIxJobCtx.Row.Name, $Minutes)
+                    return 'the mover lease could not be renewed'
+                }
+                $cx = & $seam 'Cancelled'
+                $askd = $false; try { $askd = if ($cx) { [bool](& $cx $siIxJobCtx.Row.Name) } else { Test-SIIndexMemberCancel -Invoke $siIxJobCtx.Store.Invoke -Index $siIxJobCtx.Row.Name } } catch { $askd = $false }
+                if ($askd) { return 'the update asked it to pause' }
+                if (([datetime]::UtcNow - $sayEvery.Last).TotalMinutes -ge $siIxJobCtx.C.SayEveryMinutes) {
+                    $o = $null; try { $o = & $op $siIxJobCtx.Row.Table $siIxJobCtx.Row.Name } catch { }
+                    if ($o) { $pr = & $seam 'Mark'; try { if ($pr) { $null = & $pr 'Progress' $siIxJobCtx.Row.Name $o.Percent 1 } else { $null = & $siIxJobCtx.Store.Invoke (Get-SIIndexMemberMarkSql -Mode Progress) ([ordered]@{ I = [string]$siIxJobCtx.Row.Name; P = [string]$o.Percent }) 'nonquery' } } catch { } }
+                }
+            }
             # review item 6: a build in the gap before a run stops at its limit (a resumable one pauses, any other is cancelled)
             if ($capped -and [double]$Minutes -ge [double]$Request.Minutes) { return ('the gap''s limit of {0} before the run is reached' -f (Format-SIIndexDuration ([int]$Request.Minutes))) }
             try { $why = [string](& $updateFirst) } catch { $why = '' }
@@ -336,12 +471,45 @@ function Invoke-SIIndexBuildJob {
         }
         $after = & $op $row.Table $row.Name
         if ($after -and [string]$after.State -eq 'PAUSED') {
+            # #1321 review (reviewers A + B): A STALLED BUILD on sidata.Finding is judged only HERE -- this window RESUMED it
+            # (it was paused before) and ran to the window's end (no update stopped it): its percent not moved = one more window
+            # without progress, moved = the count starts again; after SIIndexStall.Windows it is aborted (every row as it was)
+            # and built again from the start in the next idle window (SI-IndexBuild.ps1 Get-SIIndexStallSql)
+            $stall = 0
+            if ($now0 -and [string]$now0.State -eq 'PAUSED' -and -not $stopWhy -and [string]$row.Table -eq [string]$script:SIIndexStall.Table) {
+                $moved = [double]$after.Percent -gt [double]$now0.Percent
+                try {
+                    $sx = & $seam 'Stall'
+                    $stall = if ($sx) { [int](& $sx $row.Name $moved) } else { [int](& $Store.Invoke (Get-SIIndexStallSql -Mode Count) @{ I = [string]$row.Name; Moved = $(if ($moved) { '1' } else { '0' }) } 'scalar') }
+                } catch { $stall = 0 }
+            }
+            if ($stall -ge [int]$script:SIIndexStall.Windows) {
+                $aborted = $false
+                try {
+                    $ax = & $seam 'Abort'
+                    if ($ax) { $null = & $ax $row.Table $row.Name } else { $null = & $Store.Invoke (Get-SIIndexStallSql -Mode Abort -Table $row.Table -Index $row.Name) @{} 'nonquery' }
+                    $aborted = $true
+                } catch { & $say ('WARNING: {0} on {1}: its stalled build could not be stopped ({2}) -- it is resumed again in the next idle window' -f $row.Name, $row.Table, $_.Exception.Message) }
+                if ($aborted) {
+                    $why = 'it did not move in the last {0} windows it was resumed in ({1}%) -- stopped and built again from the start in the next idle window; every row is as it was' -f $stall, $after.Percent
+                    $null = & $save 'waiting' $why
+                    & $end 'restarted' ('WARNING: {0} on {1}: {2}' -f $row.Name, $row.Table, $why); return
+                }
+            }
             $why = if ($stopWhy) { 'paused at {0}% -- {1}; the update went first' -f $after.Percent, $stopWhy } else { 'paused at {0}% at the end of its window' -f $after.Percent }
             $null = & $save 'paused' $why
+            # review S1: a member build paused between its windows keeps its mark (its percent in it): #1497's aborts and the
+            # schema's guard leave exactly it alone, the next window resumes it
+            if ($siIxJobCtx.Member) { $siIxJobCtx.KeepMark = $true; $pr = & $seam 'Mark'; try { if ($pr) { $null = & $pr 'Window' $row.Name $after.Percent 1 } else { $null = & $Store.Invoke (Get-SIIndexMemberMarkSql -Mode Window) ([ordered]@{ I = [string]$row.Name; P = [string]$after.Percent }) 'nonquery' } } catch { } }
             & $end 'paused' ('{0} on {1}: {2} -- it resumes in the next idle window' -f $row.Name, $row.Table, $why); return
         }
+        if ($stopWhy -and $siIxJobCtx.Member) {
+            $why = 'cancelled -- {0}; an index of the finding history''s members is never left half built, so every row is as it was -- it is built again in the next idle window' -f $stopWhy
+            $null = & $save 'waiting' $why
+            & $end 'waiting' ('{0} on {1}: {2}' -f $row.Name, $row.Table, $why); return
+        }
         if ($stopWhy) {
-            $why = 'stopped for an update ({0}): {1} cannot pause, so it was cancelled -- it is built again in the next idle window' -f $stopWhy, $(if (Test-SIIndexBuildColumnstore -Statement ([string]$row.Statement)) { 'a columnstore index' } else { 'a filtered index' })
+            $why ='stopped for an update ({0}): {1} cannot pause, so it was cancelled -- it is built again in the next idle window' -f $stopWhy, $(if (Test-SIIndexBuildColumnstore -Statement ([string]$row.Statement)) { 'a columnstore index' } else { 'a filtered index' })
             $null = & $save 'waiting' $why
             & $end 'waiting' ('{0} on {1}: {2}' -f $row.Name, $row.Table, $why); return
         }
@@ -358,12 +526,20 @@ function Invoke-SIIndexBuildJob {
             $state = 'waiting'
             if ($siIxJobCtx.Started) {
                 $o2 = $null; try { $o2 = & $op $siIxJobCtx.Row.Table $siIxJobCtx.Row.Name } catch { }
-                if ($o2 -and [string]$o2.State -eq 'PAUSED') { $state = 'paused' }
+                if ($o2 -and [string]$o2.State -eq 'PAUSED') { $state = 'paused'; if ($siIxJobCtx.Member -and $siIxJobCtx.Resumable) { $siIxJobCtx.KeepMark = $true } }
                 $null = & $save $state ('the index build job was stopped at "{0}" without an outcome -- it is built again in the next idle window' -f $siIxJobCtx.Step)
             }
             $siIxJobCtx.Outcome = 'stopped'
             $siIxJobCtx.Line = ('WARNING: the run ended at "{0}" without an outcome (the job was stopped){1}' -f $siIxJobCtx.Step, $(if ($siIxJobCtx.Started) { ' -- the index row is set back to ' + $state + ', the next idle window builds it again' } else { '' }))
             $null = & $say $siIxJobCtx.Line
+        }
+        if ($siIxJobCtx.MarkSet -and -not $siIxJobCtx.KeepMark) {
+            $mk = & $seam 'Mark'
+            try { if ($mk) { $null = & $mk 'Clear' $siIxJobCtx.Row.Name 0 } else { $null = & $siIxJobCtx.Store.Invoke (Get-SIIndexMemberMarkSql -Mode Clear) ([ordered]@{ I = [string]$siIxJobCtx.Row.Name }) 'nonquery' } } catch { }
+        }
+        if ($siIxJobCtx.LeaseTaken) {
+            $null = & $lease 'Exit'
+            $null = & $say 'the mover lease is released'
         }
         if ($siIxJobCtx.LockTaken) {
             try { $x = & $seam 'ExitGate'; if ($x) { $null = & $x $Holder } else { $null = Exit-SIUpdaterRunGate -Store $Store -Holder $Holder } } catch { }
@@ -432,7 +608,7 @@ function Invoke-SIIndexBuildPartitionRun {
         & $say ('the collection partitions -- in an idle window, up to {0}' -f (Format-SIIndexDuration $minutes))
         $ps = & $seam 'Partitions'
         $r = if ($ps) { & $ps $deadline $shouldStop ([int]$Request.Keep) }
-             else { Invoke-SIPartitionHousekeeping -Invoke $Store.Invoke -DeadlineUtc $deadline -ShouldStop $shouldStop -Keep ([int]$Request.Keep) -Log { param($m) & $say $m } -Holder $Holder }
+             else { Invoke-SIPartitionHousekeeping -Invoke $Store.Invoke -DeadlineUtc $deadline -ShouldStop $shouldStop -Keep ([int]$Request.Keep) -Log { param($m) & $say $m } -Holder $Holder -Compress $true }
         $removed = @($r.Removed).Count; $left = @($r.Left).Count
         $sum = '{0} retired collection(s) left by their partition, {1} left to the paced removal' -f $removed, $left
         switch ([string]$r.Status) {

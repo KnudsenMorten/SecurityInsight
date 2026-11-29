@@ -1023,6 +1023,14 @@ function Invoke-SIUpdateNightlySchedule {
                     if (@($u9.Lines).Count) { Step '9l. NIGHTLY 19:00 (the nightly update)' }
                     foreach ($l in @($u9.Lines)) { if ($u9.Action -eq 'failed') { Warn $l } elseif (-not ($regionSaid -and $l -eq $rz.Line)) { Info $l } }
                 }
+                # 9t #1457: the SECOND daily update check (08:30 local, after the nightly pipeline normally ends), once (tag
+                # si-nightly-late): the 19:00 move's 18:30 ticks -> the 18:30 + 08:30 ticks in the same zone, read back; a timer of
+                # the customer's own is kept. A new install has it from the start. Never fails the update.
+                if (Get-Command -Name Get-SINightlyLateUpdaterPlan -ErrorAction SilentlyContinue) {
+                    $um = Invoke-SINightlyUpdaterSchedule -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -JobName $name.Trim() -Region $rz.Region -WhatIf:$wi -Step 'late'
+                    if (@($um.Lines).Count) { Step '9t. SECOND DAILY UPDATE CHECK (08:30)' }
+                    foreach ($l in @($um.Lines)) { if ($um.Action -eq 'failed') { Warn $l } elseif (-not ($regionSaid -and $l -eq $rz.Line)) { Info $l } }
+                }
                 # 9n #1344 (owner IMAGE-30MIN-1, framework SEC-LANE-1 G5): the image check job next to the updater -- every 15 minutes
                 # ('*/15 * * * *') it installs a newer image-only (security) release of the ring at once; made from the updater job
                 # (its image, identity and settings: no new right), read back. Existing installs get it here. Never fails the update.
@@ -1068,11 +1076,11 @@ function Invoke-SIUpdateNightlySchedule {
             if (@($p9.Lines).Count) { Step '9l. NIGHTLY 19:00 (the daily pipeline)' }
             foreach ($l in @($p9.Lines)) { if ($p9.Action -eq 'failed') { Warn $l } else { Info $l } }
         }
-        # 9m #986: the pipeline's start time lives in the Pro database only -- its stale copy is removed from the jobs' settings
+        # 9u #986: the pipeline's start time lives in the Pro database only -- its stale copy is removed from the jobs' settings
         # (a start time the customer chose that exists only there is kept in the database first)
         if ($rest -and (Get-Command -Name Invoke-SINightlyJobEnvCleanup -ErrorAction SilentlyContinue)) {
             $je = Invoke-SINightlyJobEnvCleanup -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Sql $sql -WhatIf:$wi
-            if (@($je.Lines).Count) { Step '9m. THE PIPELINE''S START TIME (the database only)' }
+            if (@($je.Lines).Count) { Step '9u. THE PIPELINE''S START TIME (the database only)' }
             foreach ($l in @($je.Lines)) { if ($je.Action -eq 'failed') { Warn $l } else { Info $l } }
         }
     } catch { Warn ("nightly schedule: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }

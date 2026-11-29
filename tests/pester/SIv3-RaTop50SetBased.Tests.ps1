@@ -41,6 +41,8 @@ BeforeAll {
     . ([scriptblock]::Create($script:LibText)) -SIRoot $script:SIRoot
     $ra = Join-Path $script:SIRoot 'engine\risk-analysis\_shared'
     foreach ($f in 'RA-RunProgress.ps1', 'RA-AISummaryMode.ps1', 'RA-KpiTally.ps1', 'RA-TopListsSql.ps1', 'RA-ExecView.ps1') { . (Join-Path $ra $f) }
+    # #1321 (S2) the findings' order index (its definition and the updater's step)
+    . (Join-Path $script:SIRoot 'engine\_shared\SI-IndexBuild.ps1')
     function script:Write-Info { param($m) }
     function script:Write-Warn2 { param($m) }
 
@@ -245,7 +247,9 @@ Describe '#1212: the engine wiring' {
     }
 }
 
-Describe '#1212: identical results -- the row-by-row rollup and the database form on the same stored rows (SQL Server)' -Skip:(-not $script:HasSql) {
+# #1321 (S2) in BOTH states of the findings' order index: 'before' = IX_Finding_RaOrder (rows of equal score in the order they
+# were written, as before), 'key' = IX_Finding_RaOrderKey (in the order of their finding's key) -- the proof is exact in each
+Describe '#1212: identical results -- the row-by-row rollup and the database form on the same stored rows (SQL Server), order index <State>' -Skip:(-not $script:HasSql) -ForEach @(@{ State = 'before' }, @{ State = 'key' }) {
     BeforeAll {
         $up = $false
         for ($try = 0; $try -lt 3 -and -not $up; $try++) {
@@ -262,7 +266,22 @@ Describe '#1212: identical results -- the row-by-row rollup and the database for
             $script:Dbs.Add($name)
             $name
         }
-        # the seam as the engine's (New-SIDataSqlInvoke): a connection per call; mode 'session' = ONE connection for the
+        # #1321 (S2): the findings' order index of a state -- 'key': IX_Finding_RaOrderKey only; 'before': IX_Finding_RaOrder only
+        function script:Set-OrderIndexState([string]$Db, [string]$State) {
+            $cn = New-Object System.Data.SqlClient.SqlConnection ("Server=$($env:SI_TEST_LOCALSQL);Database=$Db;$($env:SI_TEST_SQL_AUTH);Connection Timeout=30;Pooling=false")
+            $cn.Open()
+            try {
+                $c = $cn.CreateCommand(); $c.CommandTimeout = 300
+                $c.CommandText = if ($State -eq 'key') {
+                    "IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Finding_RaOrderKey' AND object_id = OBJECT_ID(N'sidata.Finding')) EXEC (N'$((Get-SIRaOrderIndexDefinition).Statement)'); " +
+                    "IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Finding_RaOrder' AND object_id = OBJECT_ID(N'sidata.Finding')) DROP INDEX IX_Finding_RaOrder ON sidata.Finding;"
+                } else {
+                    "IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Finding_RaOrderKey' AND object_id = OBJECT_ID(N'sidata.Finding')) DROP INDEX IX_Finding_RaOrderKey ON sidata.Finding; " +
+                    "IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Finding_RaOrder' AND object_id = OBJECT_ID(N'sidata.Finding')) CREATE INDEX IX_Finding_RaOrder ON sidata.Finding (CollectionId, RaSort DESC, RaSeq) INCLUDE (RaReport, RaInView) WHERE RaSeq IS NOT NULL;"
+                }
+                [void]$c.ExecuteNonQuery()
+            } finally { $cn.Dispose() }
+        }        # the seam as the engine's (New-SIDataSqlInvoke): a connection per call; mode 'session' = ONE connection for the
         # caller's batches (#temp tables live from one to the next), its reader hands DBNull as $null
         function script:New-SessionSeam([string]$Db) {
             $cs = "Server=$($env:SI_TEST_LOCALSQL);Database=$Db;$($env:SI_TEST_SQL_AUTH);Connection Timeout=30;Pooling=false"
@@ -368,7 +387,8 @@ Describe '#1212: identical results -- the row-by-row rollup and the database for
         }
         # ONE run's stored result through the engine's own stream path: per report its rows written (every 23rd outside the
         # view), finished in SQL (the duplicates kept once, the shared trace names); -Held: that report is held back
-        function script:New-StoredRun([string]$Db, [int]$Reports, [int]$Assets, [int]$PerAsset, [int]$Held = 0, [scriptblock]$Mutate) {
+        # -Reverse (#1321 S2): each report's second slice written before its first (another slice / worker order, the same rows)
+        function script:New-StoredRun([string]$Db, [int]$Reports, [int]$Assets, [int]$PerAsset, [int]$Held = 0, [scriptblock]$Mutate, [switch]$Reverse) {
             $s = New-RAStream -Invoke (New-SessionSeam -Db $Db) -Grain Detailed -CollectionTime $script:CT -RunId 'top50' -Log { param($l, $t) }
             for ($r = 1; $r -le $Reports; $r++) {
                 $name = 'Top50Gen{0}_Detailed' -f $r
@@ -384,8 +404,9 @@ Describe '#1212: identical results -- the row-by-row rollup and the database for
                 $view = New-Object 'System.Collections.Generic.HashSet[object]'
                 for ($i = 0; $i -lt $rows.Count; $i++) { if ($i % 23 -ne 22) { [void]$view.Add($rows[$i]) } }
                 $half = [int][Math]::Floor($rows.Count / 2)
+                if ($Reverse) { $null = Write-RAStreamRows -Stream $s -Rows @($rows[$half..($rows.Count - 1)]) -Bucket '2/2' -InView $view -IsDetailedShape $true }
                 $null = Write-RAStreamRows -Stream $s -Rows @($rows[0..($half - 1)]) -Bucket '1/2' -InView $view -IsDetailedShape $true
-                $null = Write-RAStreamRows -Stream $s -Rows @($rows[$half..($rows.Count - 1)]) -Bucket '2/2' -InView $view -IsDetailedShape $true
+                if (-not $Reverse) { $null = Write-RAStreamRows -Stream $s -Rows @($rows[$half..($rows.Count - 1)]) -Bucket '2/2' -InView $view -IsDetailedShape $true }
                 $null = Complete-RAStreamReport -Stream $s
                 if ($r -eq $Held) { $null = Add-RAStreamHeldReport -Stream $s -ReportName $name -Ordinal ([int]$s.Reports[$name].Ordinal) -Cause 'test: held back' }
             }
@@ -416,7 +437,10 @@ Describe '#1212: identical results -- the row-by-row rollup and the database for
         }
 
         $script:Db = New-Db -Tag 'same'
+        # the order index of the state (a fresh database gets the key index; 'before' = the index as installs have it today)
+        Set-OrderIndexState -Db $script:Db -State $State
         $script:Run = New-StoredRun -Db $script:Db -Reports 4 -Assets 120 -PerAsset 4 -Held 4
+        $script:Run.OrderKey | Should -Be ($State -eq 'key') -Because 'the run reads the index state once, when it begins'
         $script:Old = Invoke-OldRollup -Stream $script:Run
         $script:NewAi = Invoke-NewRollup -Stream $script:Run -Ai $true
         $script:NewOff = Invoke-NewRollup -Stream $script:Run -Ai $false
@@ -506,6 +530,34 @@ Describe '#1212: identical results -- the row-by-row rollup and the database for
         Format-RATopListsLine -Result $r.R | Should -Match 'read row by row as before'
         # a different row count than the run's own is declined too
         (Invoke-RATopListsInSql -Stream $s -ViewRows 1 -Collapse $true -WithAi $false -KpiState (New-RAKpiState)).Status | Should -Be 'declined'
+    }
+    It '#1501 x B''s note: a report whose ONLY CVE column is spelled CVE -- the key figures (the patch cycle) as 3.1.56 read them (the stream''s report columns empty) and as now, against the row loop (printed)' {
+        # the live shape: report 2's CVE is in 'CVE' only (its ConfigurationId is not a CVE id), its severity 'securityseverity'
+        $mut = {
+            param($rows, $r)
+            if ($r -ne 2) { return }
+            foreach ($x in $rows) {
+                $p = $x.PSObject.Properties['SecuritySeverity']
+                if ($p) { $val = $p.Value; [void]$x.PSObject.Properties.Remove('SecuritySeverity'); $x | Add-Member -NotePropertyName securityseverity -NotePropertyValue $val -Force }
+                if ([string]$x.ConfigurationId -like 'CVE-*') { $x | Add-Member -NotePropertyName CVE -NotePropertyValue ([string]$x.ConfigurationId).ToUpperInvariant() -Force; $x.ConfigurationId = 'PublicIPWithCVE' }
+            }
+        }
+        $db = New-Db -Tag 'spell'
+        $s = New-StoredRun -Db $db -Reports 3 -Assets 120 -PerAsset 4 -Mutate $mut
+        (@($s.Reports['Top50Gen2_Detailed'].Columns) -ccontains 'CVE') | Should -BeTrue -Because 'the fixture really carries the other spelling'
+        $o = Invoke-OldRollup -Stream $s
+        $now = Invoke-NewRollup -Stream $s -Ai $false
+        # 3.1.56: every report's stream columns were empty (#1501) -- so no other spelling was known to the database pass
+        $keep = @{}; foreach ($k in @($s.Reports.Keys)) { $keep[$k] = @($s.Reports[$k].Columns); $s.Reports[$k].Columns.Clear(); $s.Reports[$k].ColSet.Clear() }
+        try { $old = Invoke-NewRollup -Stream $s -Ai $false }
+        finally { foreach ($k in @($keep.Keys)) { foreach ($c in $keep[$k]) { if ($s.Reports[$k].ColSet.Add($c)) { $s.Reports[$k].Columns.Add($c) } } } }
+        $now.R.Status | Should -Be 'ok'; $old.R.Status | Should -Be 'ok'
+        $ko = ConvertTo-Canon $o.Kpi; $kn = ConvertTo-Canon $now.Kpi; $k5 = ConvertTo-Canon $old.Kpi
+        Write-Host ('    NOW vs the row loop: {0}' -f $(if ($kn -eq $ko) { 'the same key figures' } else { Get-CanonDiff $kn $ko }))
+        Write-Host ('    3.1.56 SHAPE vs the row loop: {0}' -f $(if ($k5 -eq $ko) { 'the same key figures' } else { Get-CanonDiff $k5 $ko }))
+        $fo = @($o.Findings | ForEach-Object { ConvertTo-Canon (Get-FindingFace $_ $false) }) -join "`n"; $f5 = @($old.Findings | ForEach-Object { ConvertTo-Canon (Get-FindingFace $_ $false) }) -join "`n"
+        Write-Host ('    3.1.56 SHAPE Top findings vs the row loop: {0}' -f $(if ($f5 -eq $fo) { 'the same' } else { 'different' }))
+        $kn | Should -Be $ko -Because 'now: every key figure equals the row loop''s'
     }
     It '#1275 (4) a report naming read columns in ANOTHER CASE (CVE, securityseverity, cmdbname): the database form runs and gives the row loop''s lists and figures field by field' {
         # the live case: ONE report of the run spells columns differently (Attack_Paths_..._CVE_Exploitation: 'CVE')
@@ -656,5 +708,276 @@ EXEC sp_executesql @sql, N'@cid int, @c int', @cid = @cid, @c = @c;
             (ConvertTo-Canon @($n.Findings | ForEach-Object { Get-FindingFace $_ $false })) | Should -Be (ConvertTo-Canon @($o2.Findings | ForEach-Object { Get-FindingFace $_ $false }))
             Write-Host ([string]::Format($inv, '[#1275 scale] the row loop over {0:N0} rows: {1:N1} s', $o2.Rows, $o2.Seconds))
         }
+    }
+    It '#1470 every statement of the database pass is timed (Parts) and the engine writes each as a phase row -- the lists unchanged' {
+        $p = $script:NewAi.R.Parts
+        $p | Should -Not -BeNullOrEmpty
+        foreach ($pn in 'work table', 'read the rows (every range)', 'scores: distinct texts', 'scores: applied to every row', 'collapse and indexes', 'assets: every asset summed', 'assets: the Top list',
+                        'assets: items and domains', 'findings: summed and the Top list', 'findings: hottest assets', 'key figures: groups', 'patch cycle: distinct triples', 'patch cycle: counted', 'shaped in PowerShell') {
+            $p.Contains($pn) | Should -BeTrue -Because "the part '$pn' is timed"
+            [double]$p[$pn] | Should -BeGreaterOrEqual 0
+        }
+        $sum = 0.0; foreach ($v in $p.Values) { $sum += [double]$v }
+        $sum | Should -BeLessOrEqual ([double]$script:NewAi.R.Seconds + 0.5) -Because 'the parts are parts of the pass'
+        $script:Engine | Should -Match ([regex]::Escape("-Phase ('after the reports: the Top 50 lists -- ' + [string]`$__sbPn)"))
+    }
+
+    It '#1470 SCALE (on demand): the base database form and this one on the same rows at SI_SCALE_RA_ROWS -- the same lists (ties included) and figures; each statement''s seconds printed' -Tag 'Scale', 'Top50Scale' {
+        . (Join-Path $PSScriptRoot '_SIScaleSqlMemory.ps1')
+        $mem = Set-SIScaleSqlMemory
+        try {
+            # the base's database form (tests\fixtures\ra-top50-base), its functions renamed -RATopBase* so both are loaded at once
+            $baseText = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'tests\fixtures\ra-top50-base\RA-TopListsSql.base-ef9a7bc43.ps1.txt')).Replace('-RATop', '-RATopBase') -replace '(?m)^#Requires.*$', ''
+            . ([scriptblock]::Create($baseText))
+            $target = [long]$(if ($env:SI_SCALE_RA_ROWS) { $env:SI_SCALE_RA_ROWS } else { 150000 })
+            $db = New-Db -Tag 'm1470'
+            $s = New-StoredRun -Db $db -Reports 4 -Assets 2000 -PerAsset 4 -Mutate $script:CaseMutate
+            $baseRows = [long](Get-RAStreamCount -Stream $s -Source View)
+            $k = [int][Math]::Ceiling([double]$target / [double]$baseRows) - 1
+            $cs = "Server=$($env:SI_TEST_LOCALSQL);Database=$db;$($env:SI_TEST_SQL_AUTH);Connection Timeout=30;Pooling=false"
+            $cn = New-Object System.Data.SqlClient.SqlConnection $cs; $cn.Open()
+            try {
+                for ($c = 1; $c -le $k; $c++) {
+                    $cmd = $cn.CreateCommand(); $cmd.CommandTimeout = 1800
+                    $cmd.CommandText = @"
+DECLARE @cid int = $([int]$s.CollectionId), @c int = $c;
+DECLARE @cols nvarchar(max) = (SELECT STRING_AGG(CONVERT(nvarchar(max), QUOTENAME(name)), N',') WITHIN GROUP (ORDER BY column_id) FROM sys.columns WHERE object_id = OBJECT_ID('sidata.Finding') AND is_identity = 0 AND is_computed = 0);
+DECLARE @sel nvarchar(max) = (SELECT STRING_AGG(CONVERT(nvarchar(max), CASE name
+    WHEN 'RaSeq' THEN N'RaSeq + CONVERT(bigint, @c) * 1000000000'
+    WHEN 'DetailJson' THEN N'REPLACE(REPLACE(REPLACE(DetailJson, N''"AssetName":"'', N''"AssetName":"c'' + CONVERT(nvarchar(10), @c) + N''-''), N''"DeviceName":"'', N''"DeviceName":"c'' + CONVERT(nvarchar(10), @c) + N''-''), N''"AssetId":"'', N''"AssetId":"c'' + CONVERT(nvarchar(10), @c) + N''-'')'
+    ELSE QUOTENAME(name) END), N',') WITHIN GROUP (ORDER BY column_id) FROM sys.columns WHERE object_id = OBJECT_ID('sidata.Finding') AND is_identity = 0 AND is_computed = 0);
+DECLARE @sql nvarchar(max) = N'INSERT sidata.Finding (' + @cols + N') SELECT ' + @sel + N' FROM sidata.Finding WHERE CollectionId = @cid AND (RaSeq IS NULL OR RaSeq < 1000000000);';
+EXEC sp_executesql @sql, N'@cid int, @c int', @cid = @cid, @c = @c;
+"@
+                    [void]$cmd.ExecuteNonQuery()
+                }
+            } finally { $cn.Dispose() }
+            $view = [long](Get-RAStreamCount -Stream $s -Source View)
+            $view | Should -Be ($baseRows * ($k + 1))
+            # SI_SCALE_RA_PAD_KEYS=N: every document gets N more keys (40 characters each) the lists never read, put first -- the
+            # live documents carry every column of their report (~4-6 KB, 100+ keys), the fixture's ~40 (live 2026-11-28, #1487:
+            # ~170 rows/s at the large installs against ~1,090 on this fixture)
+            $inv0 = [Globalization.CultureInfo]::InvariantCulture
+            if ([int]$env:SI_SCALE_RA_PAD_KEYS -gt 0) {
+                $pad = (@(for ($pk = 1; $pk -le [int]$env:SI_SCALE_RA_PAD_KEYS; $pk++) { '"ReportColumn{0:d3}":"{1}"' -f $pk, ('v' * 40) }) -join ',') + ','
+                $pcn = New-Object System.Data.SqlClient.SqlConnection $cs; $pcn.Open()
+                try {
+                    $pc = $pcn.CreateCommand(); $pc.CommandTimeout = 0
+                    $pc.CommandText = "DECLARE @lo bigint = 0, @hi bigint = (SELECT MAX(FindingId) FROM sidata.Finding); WHILE @lo < @hi BEGIN UPDATE sidata.Finding SET DetailJson = STUFF(DetailJson, 2, 0, N'$pad') WHERE CollectionId = $([int]$s.CollectionId) AND FindingId > @lo AND FindingId <= @lo + 100000 AND LEFT(DetailJson, 1) = N'{'; SET @lo = @lo + 100000; CHECKPOINT; END; SELECT AVG(CONVERT(bigint, DATALENGTH(DetailJson))) FROM sidata.Finding WHERE CollectionId = $([int]$s.CollectionId);"
+                    Write-Host ([string]::Format($inv0, '[#1470 scale] {0} key(s) put into every document: {1:N0} bytes a document on average', [int]$env:SI_SCALE_RA_PAD_KEYS, [long]$pc.ExecuteScalar()))
+                } finally { $pcn.Dispose() }
+            }
+            $inv0 = [Globalization.CultureInfo]::InvariantCulture
+            Write-SIScaleDbSpace $db ('{0:N0} view rows' -f $view)
+            $inv = [Globalization.CultureInfo]::InvariantCulture
+            $script:RAStreamOn = $true; $script:RAStream = $s
+            $sides = [ordered]@{}
+            # SI_SCALE_RA_AI: on | off | both (the default) -- the largest size runs one of them within the runner's hour
+            $aiSides = @(switch ([string]$env:SI_SCALE_RA_AI) { 'on' { $true } 'off' { $false } default { $true; $false } })
+            foreach ($side in 'old', 'new') {
+                foreach ($ai in $aiSides) {
+                    Clear-SIScaleSqlCache $db
+                    $fn = $(if ($side -eq 'old') { 'Invoke-RATopBaseListsInSql' } else { 'Invoke-RATopListsInSql' })
+                    $r = & $fn -Stream $s -ViewRows $view -Collapse $true -WithAi $ai -KpiState (New-RAKpiState)
+                    $r.Status | Should -Be 'ok' -Because ('{0} (AI {1}): {2}' -f $side, $ai, [string]$r.Why)
+                    [long]$r.Rows | Should -Be $view -Because 'Rows = ViewRows: every View row read, none lost'
+                    $kp = Invoke-RAKpiPass -FromAiPass $r.KpiState -NewPager { throw 'the key figures must not read the rows again' }
+                    $sides[('{0}-{1}' -f $side, $ai)] = [pscustomobject]@{ R = $r; Kpi = (Complete-RAKpiState -State $kp.State) }
+                    Write-Host ([string]::Format($inv, '[#1470 scale] {0} AI {1}: {2:N0} rows in {3:N1} s ({4} range(s))', $side, $ai, $view, [double]$r.Seconds, [int]$r.Ranges))
+                    if ($r.PSObject.Properties['Parts']) { foreach ($pn in @($r.Parts.Keys)) { Write-Host ([string]::Format($inv, '[#1470 scale]     {0,-36} {1,9:N1} s', $pn, [double]$r.Parts[$pn])) } }
+                }
+            }
+            foreach ($ai in $aiSides) {
+                $o = $sides[('old-{0}' -f $ai)]; $n = $sides[('new-{0}' -f $ai)]
+                $oa = ConvertTo-Canon @($o.R.TopAssets | ForEach-Object { Get-AssetFace $_ $ai }); $na = ConvertTo-Canon @($n.R.TopAssets | ForEach-Object { Get-AssetFace $_ $ai })
+                $na | Should -BeExactly $oa -Because ('the Top 50 assets in the same order, ties included (AI {0}): {1}' -f $ai, (Get-CanonDiff $na $oa))
+                $of = ConvertTo-Canon @($o.R.TopFindings | ForEach-Object { Get-FindingFace $_ $ai }); $nf = ConvertTo-Canon @($n.R.TopFindings | ForEach-Object { Get-FindingFace $_ $ai })
+                $nf | Should -BeExactly $of -Because ('the Top 50 findings in the same order, ties included (AI {0}): {1}' -f $ai, (Get-CanonDiff $nf $of))
+                (ConvertTo-Canon $n.Kpi) | Should -BeExactly (ConvertTo-Canon $o.Kpi) -Because "every key figure (AI $ai)"
+                ([long]$n.R.Assets, [long]$n.R.Kept, [long]$n.R.NoAsset) | Should -Be @([long]$o.R.Assets, [long]$o.R.Kept, [long]$o.R.NoAsset)
+            }
+            # SI_SCALE_RA_BENCH=1: WHERE THE RANGE READ'S TIME GOES (measurement only; nothing of it is used): the same range
+            # statement, then variants of it with one part taken out -- each run twice on one connection, the second timed
+            if ($env:SI_SCALE_RA_BENCH -eq '1') {
+                $held = @(Get-RAStreamHeldOrdinals -Stream $s)
+                $variants = Get-RATopCaseVariants -Reports $s.Reports -WithAi $true
+                $bcn = New-Object System.Data.SqlClient.SqlConnection $cs; $bcn.Open()
+                try {
+                    $q1 = { param([string]$t) $c = $bcn.CreateCommand(); $c.CommandTimeout = 0; $c.CommandText = $t; $v = $c.ExecuteScalar(); $v }
+                    $lohi = @(& $q1 ("SELECT CONVERT(varchar(20), MIN(FindingId) - 1) + ',' + CONVERT(varchar(20), MAX(FindingId)) FROM sidata.Finding WHERE CollectionId = {0}" -f [int]$s.CollectionId)) -split ','
+                    $full = Get-RATopRangeSql -CollectionId ([int]$s.CollectionId) -Lo ([long]$lohi[0]) -Hi ([long]$lohi[1]) -Held $held -WithAi $true -Variants $variants
+                    $noQ = [regex]::Replace($full, ",\r?\n    q\d+(v\d+)? nvarchar\(max\) '[^']*' AS JSON", '')
+                    $noQ = [regex]::Replace($noQ, '\bj\.q\d+(v\d+)?\b', 'CONVERT(nvarchar(max), NULL)')
+                    $s4000 = [regex]::Replace($noQ, "(\bs\d+(v\d+)?) nvarchar\(max\) '", '$1 nvarchar(4000) ''')
+                    $withOnly = [regex]::Match($full, "(?s)OUTER APPLY OPENJSON\(f\.DetailJson\) WITH \((.*?)\r?\n\) j").Groups[1].Value
+                    $where = ('f.CollectionId = {0} AND f.FindingId > {1} AND f.FindingId <= {2} AND f.RaSeq IS NOT NULL AND f.RaInView = 1' -f [int]$s.CollectionId, $lohi[0], $lohi[1])
+                    $sNames = @([regex]::Matches($withOnly, "\b(s\d+(?:v\d+)?) nvarchar\(max\) '") | ForEach-Object { $_.Groups[1].Value })
+                    $parseAll = "SELECT COUNT_BIG(*) FROM sidata.Finding f OUTER APPLY OPENJSON(f.DetailJson) WITH ($withOnly) j WHERE $where AND (" + ((@($sNames | ForEach-Object { "j.$_ IS NOT NULL" })) -join ' OR ') + ' OR 1 = 1);'
+                    $withS = [regex]::Replace($withOnly, ",\r?\n    q\d+(v\d+)? nvarchar\(max\) '[^']*' AS JSON", '')
+                    $parseS = "SELECT COUNT_BIG(*) FROM sidata.Finding f OUTER APPLY OPENJSON(f.DetailJson) WITH ($withS) j WHERE $where AND (" + ((@($sNames | ForEach-Object { "j.$_ IS NOT NULL" })) -join ' OR ') + ' OR 1 = 1);'
+                    $sumLen = "SELECT SUM(CONVERT(bigint, DATALENGTH(f.DetailJson))) FROM sidata.Finding f WHERE $where;"
+                    # the blank test of every value taken out (the value as it is), the hashes taken out, the write into #ra taken out
+                    $noBlank = [regex]::Replace($full, "CASE WHEN TRIM\(@ws FROM ([^)]*?)\) = N'' THEN NULL ELSE \1 END AS (n\d+)", '$1 AS $2')
+                    $noHash = [regex]::Replace($full, "HASHBYTES\('SHA2_256', ", 'CONVERT(binary(32), ')
+                    $sel = [regex]::Match($full, '(?s)\nFROM \(\r?\n(SELECT f\.FindingId.*?)\r?\n\) x;').Groups[1].Value
+                    $noWrite = (Get-RATopWsDeclare) + "`nSELECT COUNT_BIG(*) FROM (`n$sel`n) x;"
+                    $noTrimAny = [regex]::Replace($noBlank, 'TRIM\(@ws FROM ', '(')
+                    $marks = @{ 'the range statement as it is' = $full; 'without the AS JSON columns' = $noQ; 'without the AS JSON columns, values nvarchar(4000)' = $s4000; 'without the blank test of each value' = $noBlank; 'without the blank test and any trim' = $noTrimAny; 'without the hashes' = $noHash }
+                    foreach ($nm in @($marks.Keys | Sort-Object)) {
+                        $tt = 0.0
+                        for ($rep = 1; $rep -le 2; $rep++) {
+                            $null = & $q1 ((Get-RATopSetupSql) + ' SELECT 1;')
+                            $sw = [Diagnostics.Stopwatch]::StartNew(); $null = & $q1 $marks[$nm]; $tt = $sw.Elapsed.TotalSeconds
+                        }
+                        Write-Host ([string]::Format($inv, '[#1470 bench] {0,-52} {1,8:N1} s', $nm, $tt))
+                    }
+                    foreach ($pair in @(@('the select alone, nothing written to #ra', $noWrite), @('OPENJSON with every column, nothing else', $parseAll), @('OPENJSON with the value columns only', $parseS), @('the documents read (their bytes summed)', $sumLen))) {
+                        $tt = 0.0; $v = $null
+                        for ($rep = 1; $rep -le 2; $rep++) { $sw = [Diagnostics.Stopwatch]::StartNew(); $v = & $q1 $pair[1]; $tt = $sw.Elapsed.TotalSeconds }
+                        Write-Host ([string]::Format($inv, '[#1470 bench] {0,-52} {1,8:N1} s ({2})', $pair[0], $tt, $v))
+                    }
+                    Write-Host ([string]::Format($inv, '[#1470 bench] {0} read name(s) -> {1} value column(s) and as many AS JSON columns', @(Get-RATopReadNames -WithAi $true).Count, $sNames.Count))
+                } finally { $bcn.Dispose() }
+            }
+            Write-Host ([string]::Format($inv, '[#1470 scale] {0:N0} rows: old and new give the same lists and figures (AI on and off); memory {1} MB', $view, $mem.Mb))
+        } finally { Restore-SIScaleSqlMemory $mem }
+    }
+}
+
+Describe '#1321 (S2): rows of equal score across slices -- the order index before and with the finding''s key, and the switch-over (SQL Server)' -Skip:(-not $script:HasSql) {
+    BeforeAll {
+        # the same rows, each report's two slices written in the two orders (as two runs whose slices or workers finished in
+        # another order): two databases per state
+        $script:Pair = @{}
+        foreach ($st in 'before', 'key') {
+            $a = New-Db -Tag ("s2a{0}" -f $st.Substring(0, 1)); Set-OrderIndexState -Db $a -State $st
+            $b = New-Db -Tag ("s2b{0}" -f $st.Substring(0, 1)); Set-OrderIndexState -Db $b -State $st
+            $ra = New-StoredRun -Db $a -Reports 2 -Assets 90 -PerAsset 4
+            $rb = New-StoredRun -Db $b -Reports 2 -Assets 90 -PerAsset 4 -Reverse
+            $script:Pair[$st] = @{ A = $ra; B = $rb; DbA = $a; DbB = $b }
+        }
+        # a run's rows in the pager's order: who they are (the asset, the finding, the score), page by page
+        function script:Get-PagedFaces($Stream, [long]$TargetChars = 8MB) {
+            $pg = New-RARowPager -Stream $Stream -Source View -TargetChars $TargetChars -OneCore
+            $out = New-Object System.Collections.Generic.List[string]
+            while ($null -ne ($page = $pg.Next())) { foreach ($r in $page) { $out.Add(('{0}|{1}|{2}' -f $r.SI_AssetId, $r.ConfigurationId, $r.RiskScoreTotal_Weighted)) } }
+            , $out.ToArray()
+        }
+    }
+    It 'N1 GUARD: without the key index NO ordering of any statement reads the key -- every ORDER BY, ranking and index of the Top lists and of the pager; with it they do' {
+        # every ordering in the SQL text: an ORDER BY (to its end or the closing parenthesis of its OVER), and a CREATE INDEX
+        $orderings = { param([string]$Sql) @([regex]::Matches($Sql, '(?is)ORDER\s+BY\s[^;()]*(\([^()]*\)[^;()]*)*|CREATE\s+(UNIQUE\s+)?(NONCLUSTERED\s+|CLUSTERED\s+)?INDEX\s[^;]*') | ForEach-Object { $_.Value }) }
+        foreach ($st in 'before', 'key') {
+            $run = $script:Pair[$st].A
+            $seen = New-Object System.Collections.Generic.List[string]
+            $inner = $run.Invoke
+            # (the Top lists run on ONE held session -- mode 'session' with a body: what that session runs is recorded too)
+            $run.Invoke = { param($Sql, $Params, $Mode, $Body)
+                if ($Mode -eq 'session' -and $Body) { $sn = $seen; $bd = $Body; return (& $inner $Sql $Params $Mode ({ param($Run) $r0 = $Run; $sn2 = $sn; & $bd ({ param($q, $m) $sn2.Add([string]$q); & $r0 $q $m }.GetNewClosure()) }.GetNewClosure())) }
+                $seen.Add([string]$Sql); & $inner $Sql $Params $Mode }.GetNewClosure()
+            try { $n = Invoke-NewRollup -Stream $run -Ai $true } finally { $run.Invoke = $inner }
+            $n.R.Status | Should -Be 'ok' -Because $n.R.Why
+            foreach ($src in 'All', 'View') { foreach ($af in $false, $true) { $seen.Add((Get-RAStreamPageSql -Grain Detailed -Source $src -After:$af -OrderKey:($st -eq 'key'))) } }
+            $ords = @(foreach ($q in $seen) { & $orderings $q })
+            $ords.Count | Should -BeGreaterThan 20 -Because 'the Top lists and the pager order and rank in many statements'
+            $withKey = @($ords | Where-Object { $_ -match '\b(RaDedup|FDed)\b' })
+            if ($st -eq 'before') {
+                ($withKey -join "`n---`n") | Should -BeNullOrEmpty -Because 'before the key index every ordering is the one before it (score, then the write order) -- the lists and the pager agree'
+            } else {
+                $withKey.Count | Should -BeGreaterThan 10 -Because 'with the key index the orderings read the key (the guard sees what it looks for)'
+            }
+        }
+    }
+    It 'the runs read the state of the index' {
+        $script:Pair['before'].A.OrderKey | Should -BeFalse
+        $script:Pair['key'].A.OrderKey | Should -BeTrue
+    }
+    It 'before the key index: rows of equal score follow the write order (it differs when the slices come in another order) -- as today' {
+        $fa = Get-PagedFaces $script:Pair['before'].A; $fb = Get-PagedFaces $script:Pair['before'].B
+        $fa.Count | Should -Be $fb.Count
+        # an ORDINAL sort: the fixture has values that differ only in case (CVE / cve), which Sort-Object would leave in either order
+        $sa = [string[]]@($fa); [Array]::Sort($sa, [StringComparer]::Ordinal); $sb = [string[]]@($fb); [Array]::Sort($sb, [StringComparer]::Ordinal)
+        ($sa -join "`n") | Should -BeExactly ($sb -join "`n") -Because 'the same rows'
+        ($fa -join "`n") | Should -Not -BeExactly ($fb -join "`n") -Because 'the order of equal scores is the write order -- the reason for the key'
+    }
+    It 'with the key index: the same rows in the SAME order whichever slice was written first -- and paged one row at a time the same again' {
+        $fa = Get-PagedFaces $script:Pair['key'].A; $fb = Get-PagedFaces $script:Pair['key'].B
+        ($fb -join "`n") | Should -BeExactly ($fa -join "`n")
+        # keyset paging through ties (a missing key included) gives every row once in the same order
+        $one = Get-PagedFaces $script:Pair['key'].A -TargetChars 1
+        ($one -join "`n") | Should -BeExactly ($fa -join "`n")
+    }
+    It 'with the key index: the Top 50 assets and findings are the same for both write orders, and equal the row-by-row pass in each' {
+        $na = Invoke-NewRollup -Stream $script:Pair['key'].A -Ai $false; $nb = Invoke-NewRollup -Stream $script:Pair['key'].B -Ai $false
+        $na.R.Status | Should -Be 'ok'; $nb.R.Status | Should -Be 'ok'
+        (@($nb.Assets | ForEach-Object { ConvertTo-Canon (Get-AssetFace $_ $false) }) -join "`n") | Should -BeExactly (@($na.Assets | ForEach-Object { ConvertTo-Canon (Get-AssetFace $_ $false) }) -join "`n")
+        (@($nb.Findings | ForEach-Object { ConvertTo-Canon (Get-FindingFace $_ $false) }) -join "`n") | Should -BeExactly (@($na.Findings | ForEach-Object { ConvertTo-Canon (Get-FindingFace $_ $false) }) -join "`n")
+        foreach ($run in $script:Pair['key'].A, $script:Pair['key'].B) {
+            $o = Invoke-OldRollup -Stream $run; $n = Invoke-NewRollup -Stream $run -Ai $false
+            (@($n.Assets | ForEach-Object { ConvertTo-Canon (Get-AssetFace $_ $false) }) -join "`n") | Should -BeExactly (@($o.Assets | ForEach-Object { ConvertTo-Canon (Get-AssetFace $_ $false) }) -join "`n")
+            (@($n.Findings | ForEach-Object { ConvertTo-Canon (Get-FindingFace $_ $false) }) -join "`n") | Should -BeExactly (@($o.Findings | ForEach-Object { ConvertTo-Canon (Get-FindingFace $_ $false) }) -join "`n")
+        }
+    }
+    It 'the switch-over: recorded for the index build job (never built by the update); the old index is removed only once the new one is there; the next run reads the key order' {
+        $db = $script:Pair['before'].DbA
+        $inv = New-SessionSeam -Db $db
+        $calls = New-Object System.Collections.Generic.List[string]
+        $spy = { param($Sql, $Params, $Mode) $calls.Add([string]$Sql); & $inv $Sql $Params $Mode }.GetNewClosure()
+        # 1. the new index is not there: it is recorded 'waiting' (cfg.IndexBuild is the seam's rows here), nothing is built or dropped
+        $r1 = Invoke-SIRaOrderIndexStep -Invoke $spy -Rows @() -Estimate { param($i) $null }
+        @($calls | Where-Object { $_ -match 'CREATE INDEX|DROP INDEX' }).Count | Should -Be 0 -Because 'the update never builds or drops an index here'
+        ($r1.Lines -join ' ') | Should -Match 'IX_Finding_RaOrderKey'
+        $st = Read-SIRaOrderIndexState -Invoke $inv
+        $st.New | Should -BeFalse; $st.Old | Should -BeTrue
+        # 2. while it waits, the old index stays
+        $calls.Clear()
+        $r2 = Invoke-SIRaOrderIndexStep -Invoke $spy -Rows @([pscustomobject]@{ Table = 'sidata.Finding'; Name = 'IX_Finding_RaOrderKey'; State = 'waiting' })
+        $r2.Dropped | Should -BeFalse
+        @($calls | Where-Object { $_ -match 'DROP INDEX' }).Count | Should -Be 0
+        # 3. the index build job built it (its statement, as the job runs it); the next update removes the old one
+        $null = & $inv (Get-SIRaOrderIndexDefinition).Statement @{} 'nonquery'
+        $r3 = Invoke-SIRaOrderIndexStep -Invoke $inv
+        $r3.Dropped | Should -BeTrue
+        $st = Read-SIRaOrderIndexState -Invoke $inv
+        $st.New | Should -BeTrue; $st.Old | Should -BeFalse
+        # 4. a new run reads the key order; the rows already stored come in the key order of the other database
+        $s = New-RAStream -Invoke $inv -Grain Detailed -CollectionTime ([datetime]::new(2026, 11, 29, 9, 0, 0, [DateTimeKind]::Utc)) -RunId 'switch' -Log { param($l, $t) }
+        $s.OrderKey | Should -BeTrue
+        $run = $script:Pair['before'].A; $run.OrderKey = $true
+        ((Get-PagedFaces $run) -join "`n") | Should -BeExactly ((Get-PagedFaces $script:Pair['key'].A) -join "`n") -Because 'the same rows, read with the key, in the key order'
+    }
+}
+Describe '#1321 S1: while the order index with the finding''s key is not built, the run says so ONCE as a WARNING with how far its build is' {
+    BeforeAll {
+        function script:New-WarnSeam([AllowNull()]$Percent, [int]$Key = 0) {
+            { param($Sql, $Params, $Mode)
+              if ($Sql -match 'index_resumable_operations') { return $Percent }
+              if ($Sql -match "name = N'IX_Finding_RaOrderKey' AND object_id") { return $Key }
+              if ($Sql -match 'COL_LENGTH') { return 1 }
+              if ($Sql -match 'OUTPUT inserted.CollectionId') { return 7 }
+              if ($Sql -match 'SELECT Status FROM sidata.Collection') { return 'Loading' }
+              0 }.GetNewClosure()
+        }
+        function script:Get-StreamLog($Seam, [int]$Attach = 0) {
+            $log = New-Object System.Collections.Generic.List[string]
+            $null = New-RAStream -Invoke $Seam -Grain Detailed -CollectionTime ([datetime]::new(2026, 11, 29, 0, 0, 0, [DateTimeKind]::Utc)) -Log { param($l, $m) $log.Add("$l $m") }.GetNewClosure() -AttachCollectionId $Attach
+            , $log.ToArray()
+        }
+    }
+    It 'a paused build: one WARNING with its percent' {
+        $w = @((Get-StreamLog (New-WarnSeam 42.5)) | Where-Object { $_ -like 'WARN *' })
+        $w.Count | Should -Be 1
+        $w[0] | Should -Match 'not built yet \(its build is 42\.5% done'
+    }
+    It 'no build of it yet: one WARNING that says so' {
+        $w = @((Get-StreamLog (New-WarnSeam $null)) | Where-Object { $_ -like 'WARN *' })
+        $w.Count | Should -Be 1
+        $w[0] | Should -Match 'its build has not started yet'
+    }
+    It 'a worker joining the run says nothing (the run said it once); with the index there no WARNING at all' {
+        @((Get-StreamLog (New-WarnSeam 10) -Attach 7) | Where-Object { $_ -like 'WARN *' }).Count | Should -Be 0
+        $l = @((Get-StreamLog (New-WarnSeam 10 -Key 1)))
+        @($l | Where-Object { $_ -like 'WARN *' }).Count | Should -Be 0
+        @($l | Where-Object { $_ -like "INFO *finding's key*" }).Count | Should -Be 1
     }
 }

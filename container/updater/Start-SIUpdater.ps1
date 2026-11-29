@@ -1163,7 +1163,11 @@ function Invoke-SIUpdaterRoll {
     if ($Store -and (Get-Command -Name Invoke-SIUpdaterDbJob -ErrorAction SilentlyContinue)) {
         # (reported under the step 'database' -- the update's database stage, a step name Invardia's uplink already knows)
         $global:SI_UpdaterStep = 'database'
-        $dj = Invoke-SIUpdaterDbJob -SIRoot $SIRoot -Store $Store -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId
+        # #1493 (c): every wait of the job (its run, a late result, the settle waits -- up to 25 minutes per run, silent) beats
+        # the install's lock at least once a minute: a lock older than 15 minutes is taken by the pipeline runner, which would
+        # start a run UNDER this update
+        $djSleep = if (Get-Command -Name Invoke-SIUpdaterBeatingSleep -ErrorAction SilentlyContinue) { { param($s) Invoke-SIUpdaterBeatingSleep -Seconds ([int]$s) -What 'the database setup job' } } else { { param($s) Start-Sleep -Seconds $s } }
+        $dj = Invoke-SIUpdaterDbJob -SIRoot $SIRoot -Store $Store -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Sleep $djSleep
         if (-not $dj.Ok) {
             Add-SIUpdaterFailureIf 'database' ([string]$dj.Reason)
             Write-UpdLog 'the database setup job failed: the installed version keeps running, Invardia is told, and the next update run tries again by itself'

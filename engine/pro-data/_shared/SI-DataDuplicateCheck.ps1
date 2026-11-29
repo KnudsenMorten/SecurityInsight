@@ -32,6 +32,24 @@ $script:SIDupRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not (Get-Command -Name Find-SIDuplicateFindings -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIDupRoot, 'data-model', 'SI-DuplicateCheck.ps1')) }
 # #1403 the affected lists read in full (a list that fills its column, from the finding's document)
 if (-not (Get-Command -Name Get-SIDataFullListSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIDupRoot, '_shared', 'data-sql', 'SI-FullListSql.ps1')) }
+# #1492 the linked-findings fold's own check (a collection not folded, a carried report's evidence rows missing) -- two key numbers
+if (-not (Get-Command -Name Invoke-SIDataFindingFoldCheck -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-DataFindingFold.ps1') }
+
+function Get-SIDupFoldStateMetrics {
+    <#
+        #1492 THE FOLD'S STATE AS KEY NUMBERS (kind dup, stored with the run like every dup.* number): dup.fold-unfolded = the
+        complete collections not put through the linked-findings rules; dup.fold-carry-lost = the evidence rows of a carried
+        report's source missing from the collection that carried it. Read after every build of the data sync (the duplicate
+        check's place). The check's own WARN line is said where the fold runs; here it is quiet. A database without the tables, or
+        a read that fails: no number (never a 0 that was not measured).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, $Index)
+    if (-not (Get-Command -Name Invoke-SIDataFindingFoldCheck -ErrorAction SilentlyContinue)) { return @() }
+    $c = Invoke-SIDataFindingFoldCheck -Invoke $Invoke -Equivalence $Index -Log { param($l, $m) }
+    if ([string]$c.Status -ne 'ok') { return @() }
+    @([pscustomobject]@{ Key = 'dup.fold-unfolded'; Kind = 'dup'; Label = 'Collections not put through the linked-findings rules'; Value = [double]$c.Unfolded; Step = 'data-sync' },
+      [pscustomobject]@{ Key = 'dup.fold-carry-lost'; Kind = 'dup'; Label = 'Linked findings of a carried report missing from the collection that carried it'; Value = [double]$c.CarryLost; Step = 'data-sync' })
+}
 
 function Get-SIDupColumns {
     <# PURE. The si fields that are a column of sidata.CiFinding (c) -> the column. #>
@@ -325,28 +343,66 @@ WHERE {SIDE}
             return "SET NOCOUNT ON;`nDECLARE @o TABLE (Owner NVARCHAR(450) NOT NULL PRIMARY KEY);`nINSERT @o SELECT DISTINCT CONVERT(nvarchar(450), [value]) FROM OPENJSON(@Owners);`n$a`nUNION ALL`n$b;"
         }
         'tasks' {
+            # #1518 SET-BASED, linear in the tasks and their links (the correlated form -- per "Update <software>" task an APPLY
+            # over every software task of its owner, each with an EXISTS over its findings' product lists -- ran for more than a
+            # day at a large install): (1) each "Update <software>" task's software normalised ONCE (#ut); (2) each open software
+            # task's product AND its linked findings' full product lists normalised ONCE, one row per distinct (owner, software,
+            # task) (#sv); (3) one join on (owner, software). The same rows, counts and examples as the correlated form: a
+            # software task counts once per task however many of its values match (COUNT DISTINCT), the comparison is the same
+            # '=' in the database's collation, and a value longer than 4,000 characters can never equal a software name (at most
+            # 4,000) so it is not kept.
             $sw = "N'security-update', N'software-upgrade', N'bundled-upgrade'"
             return (@'
 SET NOCOUNT ON;
 DECLARE @c INT = (SELECT TOP (1) CollectionId FROM sidata.Collection WHERE Kind = N'Detailed' AND RemediationTasksAt IS NOT NULL ORDER BY CollectionTime DESC);
 IF OBJECT_ID('tempdb..#d') IS NOT NULL DROP TABLE #d;
+IF OBJECT_ID('tempdb..#ut') IS NOT NULL DROP TABLE #ut;
+IF OBJECT_ID('tempdb..#sv') IS NOT NULL DROP TABLE #sv;
+IF OBJECT_ID('tempdb..#pr') IS NOT NULL DROP TABLE #pr;
 CREATE TABLE #d (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, AssetName NVARCHAR(400) NULL, TaskName NVARCHAR(MAX) NULL, Software NVARCHAR(4000) NULL, OntoName NVARCHAR(MAX) NULL, N INT NOT NULL);
+CREATE TABLE #ut (TaskId BINARY(32) NOT NULL PRIMARY KEY, OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, Software NVARCHAR(4000) COLLATE DATABASE_DEFAULT NOT NULL);
+CREATE TABLE #sv (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, Software NVARCHAR(4000) COLLATE DATABASE_DEFAULT NOT NULL, TaskId BINARY(32) NOT NULL);
+CREATE TABLE #pr (U BINARY(32) NOT NULL, V BINARY(32) NOT NULL, PRIMARY KEY (U, V));
 IF @c IS NOT NULL
-INSERT #d
-SELECT t.OwnerKey, t.AssetName, t.TaskName, sw.Software, d.OntoName, d.N
-FROM sidata.RemediationTask AS t
-CROSS APPLY (SELECT {NORM_SW} AS Software) AS sw
-CROSS APPLY (SELECT COUNT(*) AS N, MIN(t2.TaskName) AS OntoName
-             FROM sidata.RemediationTask AS t2
-             WHERE t2.CollectionId = @c AND t2.OwnerKey = t.OwnerKey AND t2.State = N'open' AND t2.TaskId <> t.TaskId AND t2.Kind IN ({SW})
-               AND ({NORM_P} = sw.Software
-                    OR EXISTS (SELECT 1 FROM sidata.RemediationTaskFinding AS l
-                               JOIN sidata.Finding AS f ON f.CollectionId = l.CollectionId AND f.FindingId = l.FindingId
-                               CROSS APPLY (SELECT {FULL_PRODUCT} AS P) AS fp
-                               CROSS APPLY STRING_SPLIT(ISNULL(fp.P, N''), N';') AS s
-                               WHERE l.CollectionId = @c AND l.TaskId = t2.TaskId AND {NORM_S} = sw.Software))) AS d
-WHERE t.CollectionId = @c AND t.State = N'open' AND t.Kind NOT IN ({SW}) AND LOWER(LTRIM(t.TaskName)) LIKE N'update %'
-  AND LEN(LTRIM(t.TaskName)) > 7 AND d.N > 0;
+BEGIN
+    INSERT #ut (TaskId, OwnerKey, Software)
+    SELECT t.TaskId, t.OwnerKey, {NORM_SW}
+    FROM sidata.RemediationTask AS t
+    WHERE t.CollectionId = @c AND t.State = N'open' AND t.Kind NOT IN ({SW}) AND LOWER(LTRIM(t.TaskName)) LIKE N'update %'
+      AND LEN(LTRIM(t.TaskName)) > 7;
+    CREATE INDEX IX_ut_Owner ON #ut (OwnerKey) INCLUDE (Software);
+    IF EXISTS (SELECT 1 FROM #ut)
+    BEGIN
+        INSERT #sv (OwnerKey, Software, TaskId)
+        SELECT x.OwnerKey, x.Software, x.TaskId FROM (
+            SELECT t2.OwnerKey, {NORM_P} AS Software, t2.TaskId
+            FROM sidata.RemediationTask AS t2
+            WHERE t2.CollectionId = @c AND t2.State = N'open' AND t2.Kind IN ({SW})
+            UNION
+            SELECT t2.OwnerKey, CONVERT(nvarchar(4000), nv.V), t2.TaskId
+            FROM sidata.RemediationTask AS t2
+            JOIN sidata.RemediationTaskFinding AS l ON l.CollectionId = @c AND l.TaskId = t2.TaskId
+            JOIN sidata.Finding AS f ON f.CollectionId = l.CollectionId AND f.FindingId = l.FindingId
+            CROSS APPLY (SELECT {FULL_PRODUCT} AS P) AS fp
+            CROSS APPLY STRING_SPLIT(ISNULL(fp.P, N''), N';') AS s
+            CROSS APPLY (SELECT {NORM_S} AS V) AS nv
+            WHERE t2.CollectionId = @c AND t2.State = N'open' AND t2.Kind IN ({SW}) AND LEN(nv.V) <= 4000
+        ) AS x
+        WHERE EXISTS (SELECT 1 FROM #ut AS u WHERE u.OwnerKey = x.OwnerKey);
+        CREATE CLUSTERED INDEX IX_sv_Owner ON #sv (OwnerKey);
+        INSERT #pr (U, V)
+        SELECT DISTINCT u.TaskId, v.TaskId
+        FROM #ut AS u JOIN #sv AS v ON v.OwnerKey = u.OwnerKey AND v.Software = u.Software AND v.TaskId <> u.TaskId;
+        INSERT #d
+        SELECT t.OwnerKey, t.AssetName, t.TaskName, u.Software, g.OntoName, g.N
+        FROM (SELECT p.U, COUNT(*) AS N, MIN(t2.TaskName) AS OntoName
+              FROM #pr AS p JOIN sidata.RemediationTask AS t2 ON t2.CollectionId = @c AND t2.TaskId = p.V
+              GROUP BY p.U) AS g
+        JOIN #ut AS u ON u.TaskId = g.U
+        JOIN sidata.RemediationTask AS t ON t.CollectionId = @c AND t.TaskId = g.U;
+    END
+END
+DROP TABLE #ut; DROP TABLE #sv; DROP TABLE #pr;
 SELECT @c AS CollectionId, (SELECT COUNT(*) FROM #d) AS Duplicates, (SELECT COUNT(DISTINCT OwnerKey) FROM #d) AS Owners,
        (SELECT TOP (CONVERT(int, @Take)) d.OwnerKey AS o, d.AssetName AS n, d.TaskName AS t, d.OntoName AS x, d.N AS c, d.Software AS v FROM #d AS d ORDER BY d.AssetName, d.TaskName FOR JSON PATH) AS Examples;
 DROP TABLE #d;
@@ -494,11 +550,29 @@ function Invoke-SIDataDuplicateCheck {
     .PARAMETER OwnersPerPage candidate CIs per page read (default 200)
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [switch]$DryRun, [switch]$ReadOnly, [scriptblock]$Log, $Index,
-          [int]$CisPerRange = 2000, [int]$OwnersPerPage = 200, [long]$FindingIdsPerRange = 500000, [switch]$NoStore)
+          [int]$CisPerRange = 2000, [int]$OwnersPerPage = 200, [long]$FindingIdsPerRange = 500000, [switch]$NoStore,
+          # #1518 the check's TIME BUDGET in seconds (0 = none, as before): every statement gets the budget left as its command
+          # time limit and none starts once it is spent -- the check then stops as 'not-finished' (one WARN line, a WARNING of
+          # the run, no dup.* numbers) and the data sync goes on (a part fails alone, the job completes)
+          [double]$BudgetSeconds = 0)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     $check = [guid]::NewGuid().ToString()
     $staged = $false
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    $inner = $Invoke
+    if ($BudgetSeconds -gt 0) {
+        # a plain block (no closure: the seam it wraps may name functions of its caller); it runs inside this function and
+        # finds the three values below by scope -- names no function it calls uses
+        $__siDupBudgetInvoke = $inner; $__siDupBudgetClock = $clock; $__siDupBudgetSeconds = $BudgetSeconds
+        $Invoke = {
+            param($sql, $p, $mode)
+            $left = $__siDupBudgetSeconds - $__siDupBudgetClock.Elapsed.TotalSeconds
+            if ($left -le 0) { throw 'the duplicate check used its time budget' }
+            $q = @{}; if ($p -is [System.Collections.IDictionary]) { foreach ($k in @($p.Keys)) { $q[$k] = $p[$k] } }
+            $q['SICommandTimeoutSec'] = [int][Math]::Max(1, [Math]::Ceiling($left))
+            & $__siDupBudgetInvoke $sql $q $mode
+        }
+    }
     $one = { param($sql, $p, $mode) @(@(& $Invoke $sql $p $mode) | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
     try {
         if (([int](& $Invoke (Get-SIDuplicateCheckSql -Part 'schema' -ReadOnlyCheck:$ReadOnly) @{} 'scalar')) -ne 1) {
@@ -569,8 +643,10 @@ function Invoke-SIDataDuplicateCheck {
             $tasks = [pscustomobject]@{ Duplicates = [int](Get-SIDupRowValue $tr 'Duplicates'); Owners = [int](Get-SIDupRowValue $tr 'Owners'); Examples = $tex }
         }
         $sum = Get-SIDuplicateCheckSummary -Tally $tally -Tasks $tasks -Checked $checked.ToArray() -Examples (Get-SIDuplicateExampleCount)
+        # #1492 the fold's state joins the key numbers (dup.fold-unfolded, dup.fold-carry-lost)
+        $foldState = @(); try { $foldState = @(Get-SIDupFoldStateMetrics -Invoke $Invoke -Index $idx) } catch { $foldState = @() }
         $res = [pscustomobject][ordered]@{ Status = 'ok'; CheckId = $check; CollectionTime = $ctText; Candidates = $owners.Count; Ranges = $ranges; Rules = $sum.Rules
-            Total = $sum.Total; Lines = $sum.Lines; Issue = $sum.Issue; Metrics = $sum.Metrics; Items = @(foreach ($tr in @($tally.Rules.Values)) { Get-SIDuplicateTallyExamples -Rule $tr -Examples $tally.Examples })
+            Total = $sum.Total; Lines = $sum.Lines; Issue = $sum.Issue; Metrics = @(@($sum.Metrics) + $foldState); Items = @(foreach ($tr in @($tally.Rules.Values)) { Get-SIDuplicateTallyExamples -Rule $tr -Examples $tally.Examples })
             Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 1); Phases = ('candidates={0:N1} s; facts={1:N1} s; pages={2:N1} s' -f $candSec, ($factSec - $candSec), ($clock.Elapsed.TotalSeconds - $factSec)) }
         if (-not $ReadOnly -and -not $DryRun -and -not $NoStore) {
             $rj = ConvertTo-Json -Compress -Depth 6 -InputObject @(@($sum.Rules) | ForEach-Object { [ordered]@{ r = $_.Id; k = $_.Kind; l = $_.Label; d = [int]$_.Duplicates; o = [int]$_.Owners; s = 'ok'; x = @($_.Examples) } })
@@ -581,10 +657,16 @@ function Invoke-SIDataDuplicateCheck {
         else { & $Log 'OK' ('duplicates  : no duplicate finding or task that the merge rules make one -- {0} rule(s) checked over {1} candidate asset(s) ({2} s)' -f (@($sum.Rules).Count), $owners.Count, $res.Seconds) }
         return $res
     } catch {
+        if ($BudgetSeconds -gt 0 -and ($clock.Elapsed.TotalSeconds -ge ($BudgetSeconds - 1) -or [string]$_.Exception.Message -match '(?i)time budget|timeout expired|timeout period elapsed')) {
+            $min = [Math]::Round($BudgetSeconds / 60, 1)
+            & $Log 'WARN' ('duplicates  : not checked this run -- the duplicate check took longer than its budget of {0} min and was stopped ({1}). Nothing was blocked; no duplicate numbers this run.' -f $min, $_.Exception.Message)
+            return [pscustomobject]@{ Status = 'not-finished'; Error = $_.Exception.Message; Metrics = @()
+                Issue = ('the duplicate-task check took longer than its budget ({0} min) and was stopped; the check is being rebuilt -- nothing was blocked, and no duplicate numbers were recorded this run' -f $min) }
+        }
         & $Log 'WARN' ('duplicates  : the duplicate check was not completed this run -- {0}. Nothing was blocked; it runs again on the next run.' -f $_.Exception.Message)
         return [pscustomobject]@{ Status = 'failed'; Error = $_.Exception.Message; Metrics = @(); Issue = '' }
     } finally {
-        if ($staged) { try { $null = & $Invoke (Get-SIDuplicateCheckSql -Part 'clear') @{ Check = $check } 'nonquery' } catch { } }
+        if ($staged) { try { $null = & $inner (Get-SIDuplicateCheckSql -Part 'clear') @{ Check = $check } 'nonquery' } catch { } }
     }
 }
 

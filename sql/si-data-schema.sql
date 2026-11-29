@@ -2862,8 +2862,15 @@ CREATE TABLE sidata.RaDefenderKey (
     CreatedAt   DATETIME2(0)   NOT NULL CONSTRAINT DF_RaDefenderKey_CreatedAt DEFAULT SYSUTCDATETIME(),
     CONSTRAINT PK_RaDefenderKey PRIMARY KEY CLUSTERED (RunKey, K)
 );
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Finding_RaOrder' AND object_id = OBJECT_ID('sidata.Finding'))
-    EXEC (N'CREATE INDEX IX_Finding_RaOrder ON sidata.Finding (CollectionId, RaSort DESC, RaSeq) INCLUDE (RaReport, RaInView) WHERE RaSeq IS NOT NULL');
+-- #1321 (S2): the findings' order index WITH the finding's key (IX_Finding_RaOrderKey) replaces IX_Finding_RaOrder. On a table with
+-- rows it is built ONLY by the index build job in an idle window (engine\_shared\SI-IndexBuild.ps1 Invoke-SIRaOrderIndexStep records it;
+-- the updater drops IX_Finding_RaOrder once it is there) -- never by this file or the update's own index step. An EMPTY table (a new
+-- install) gets it here at once. IX_Finding_RaOrder is no longer made here: an install that has it keeps it until the new one is there.
+-- Not filtered, so the job can build it resumably a window at a time on the largest tables (a filtered index cannot pause).
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Finding_RaOrderKey' AND object_id = OBJECT_ID('sidata.Finding'))
+   AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Finding_RaOrder' AND object_id = OBJECT_ID('sidata.Finding'))
+   AND NOT EXISTS (SELECT 1 FROM sidata.Finding)
+    EXEC (N'CREATE INDEX IX_Finding_RaOrderKey ON sidata.Finding (CollectionId, RaSort DESC, RaDedup, RaSeq) INCLUDE (RaReport, RaInView)');
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Finding_RaBucket' AND object_id = OBJECT_ID('sidata.Finding'))
     EXEC (N'CREATE INDEX IX_Finding_RaBucket ON sidata.Finding (CollectionId, RaReport, RaBucket) WHERE RaSeq IS NOT NULL');
 -- #881 the removal of ONE PART of a split report (RA-SqlStream.ps1 Remove-RAStreamSeqRanges: its write-number range
@@ -6151,6 +6158,18 @@ IF COL_LENGTH('sidata.ChangedSetRun', 'RollingSlot') IS NULL
     ALTER TABLE sidata.ChangedSetRun ADD RollingSlot TINYINT NULL;
 IF COL_LENGTH('sidata.ChangedSetRun', 'BuildParts') IS NULL
     ALTER TABLE sidata.ChangedSetRun ADD BuildParts NVARCHAR(200) NULL;
+-- #1479 (SCALE-3) THE FINGERPRINT PER REPORT (one model on, SI_Data_OneModel): per collection, the print of every report's
+-- template (cfg.Template 'rareport' 'report/<ReportName>' with the customer's override) and one row ReportName = '' for every
+-- other template -- written once, when the collection is built. A finding is carried from the published collection only when
+-- its report's print is the same in both: a report whose template moved is built in full, every other one carries. Rows of a
+-- collection that is gone are taken away by the next write. A few rows per collection.
+IF OBJECT_ID('sidata.ChangedSetReportPrint') IS NULL
+CREATE TABLE sidata.ChangedSetReportPrint (
+    CollectionId     INT            NOT NULL,
+    ReportName       NVARCHAR(256)  NOT NULL,
+    [Print]          BINARY(32)     NOT NULL,
+    CONSTRAINT PK_ChangedSetReportPrint PRIMARY KEY CLUSTERED (CollectionId, ReportName)
+);
 
 -- (#1317 stability + data quality, 2026-11-23) the collections whose copy was compared with the table -- rows AND a checksum
 -- of every value, range by range -- at the row count kept here; the swap needs one for every kept collection (and the check
@@ -6165,6 +6184,47 @@ CREATE TABLE sidata.PartitionMoveVerified (
 );
 -- the windows in a row in which runs changed rows the move had copied (after SIPartitionGiveUpWindows it gives up and cleans up)
 IF COL_LENGTH('sidata.PartitionMove', 'Attempts') IS NULL ALTER TABLE sidata.PartitionMove ADD Attempts INT NULL;
+
+-- ---------------------------------------------------------------------------------------------
+-- #1480 / #1472 (SCALE-3 #1475) AN ASSET MERGE IS A KEY MAPPING (engine\pro-data\_shared\SI-DataAssetKeyMap.ps1). Written only
+-- while SI_Data_OneModel is on, inside the merge's own transaction: every merge (FromKey -> ToKey, Via = the identifier that
+-- matched); AssetKeyMapFinal = the same mapping with every hop followed (rebuilt on each write, with a cycle check). The load
+-- resolves the keys it knows through it. No reader view maps through it: a key mapped inside sidata.vFinding cannot be sought
+-- by a CI page (measured: the CI page read 49 pages instead of 7), and the merge moves the rows themselves. Additive.
+-- ---------------------------------------------------------------------------------------------
+IF OBJECT_ID('sidata.AssetKeyMap') IS NULL
+CREATE TABLE sidata.AssetKeyMap (
+    FromKey   NVARCHAR(400) NOT NULL CONSTRAINT PK_AssetKeyMap PRIMARY KEY,
+    ToKey     NVARCHAR(400) NOT NULL,
+    MergeId   BIGINT        IDENTITY(1, 1) NOT NULL,
+    MergedAt  DATETIME2(3)  NOT NULL CONSTRAINT DF_AssetKeyMap_MergedAt DEFAULT SYSUTCDATETIME(),
+    Via       NVARCHAR(64)  NULL
+);
+IF OBJECT_ID('sidata.AssetKeyMapFinal') IS NULL
+CREATE TABLE sidata.AssetKeyMapFinal (
+    FromKey   NVARCHAR(400) NOT NULL CONSTRAINT PK_AssetKeyMapFinal PRIMARY KEY,
+    FinalKey  NVARCHAR(400) NOT NULL
+);
+-- #1480 (owner 2026-11-28 "Rebuild only what moved") the findings a NEW merge moved in a collection that was already built,
+-- written in the merge's own transaction while SI_Data_OneModel is on (that collection's marks are no longer cleared): the
+-- data sync rebuilds what moved, or derives the collection again in full, and only then removes its rows -- a run that stops
+-- first leaves them for the next (engine\pro-data\_shared\SI-DataScopedRederive.ps1). Additive.
+IF OBJECT_ID('sidata.MergeScope') IS NULL
+CREATE TABLE sidata.MergeScope (
+    CollectionId  INT            NOT NULL,
+    FindingId     BIGINT         NOT NULL,
+    FromKey       NVARCHAR(400)  NOT NULL,
+    ToKey         NVARCHAR(400)  NOT NULL,
+    RowHash       VARBINARY(32)  NULL,          -- the moved finding's own values when it moved (Get-SIDataMergeScopeRowHashExpr)
+    MarkedAt      DATETIME2(3)   NOT NULL CONSTRAINT DF_MergeScope_MarkedAt DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_MergeScope PRIMARY KEY CLUSTERED (CollectionId, FindingId)
+);
+IF COL_LENGTH('sidata.MergeScope', 'RowHash') IS NULL AND OBJECT_ID('sidata.MergeScope') IS NOT NULL ALTER TABLE sidata.MergeScope ADD RowHash VARBINARY(32) NULL;
+-- (reviewer A, coordinator 2026-11-29) the moved finding's own values when it moved, so the steps after the merge recount the
+-- groups of its OLD values as well as of its new ones (a merge into the real CI can give it another tier, department, name)
+IF COL_LENGTH('sidata.MergeScope', 'OldTier') IS NULL AND OBJECT_ID('sidata.MergeScope') IS NOT NULL
+    ALTER TABLE sidata.MergeScope ADD OldTier TINYINT NULL, OldSeverity NVARCHAR(30) NULL, OldDomain NVARCHAR(128) NULL, OldReport NVARCHAR(256) NULL,
+        OldLc NVARCHAR(16) NULL, OldExempt BIGINT NULL, OldAssetName NVARCHAR(400) NULL, OldCategory NVARCHAR(128) NULL;
 
 -- ---------------------------------------------------------------------------------------------
 -- #1332 / #1334 (SCALE-3 #1330 track B) THE FINDING HISTORY MODEL -- SI_Data_HistoryModel on (default) | shadow | off
@@ -6182,6 +6242,61 @@ IF COL_LENGTH('sidata.PartitionMove', 'Attempts') IS NULL ALTER TABLE sidata.Par
 -- FindingState's columns follow sidata.Finding's: created from the catalog here, and a column Finding gains later is added
 -- on the next schema apply (FindingAt is made again with it). The data sync checks the two match before it writes.
 -- ---------------------------------------------------------------------------------------------
+-- #1497 (review 2026-11-28) NO RESUMABLE REBUILD LEFT ON THE MEMBERS before this script changes them: SQL Server refuses
+-- ALTER TABLE ... ADD on a table with a paused resumable index operation (error 10637). The idle window's compression never
+-- leaves one behind; this is the belt and braces for one left by a stopped job: aborted, every row as it was.
+-- (not a creation guard: shaped as the schema's other blocks that change no object -- IF EXISTS on the catalog)
+IF EXISTS (SELECT 1 FROM sys.tables WHERE object_id = OBJECT_ID(N'sidata.FindingStateMember')) AND OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
+BEGIN
+    DECLARE @SIResumableLeft TABLE (N sysname NOT NULL);
+    -- #1485 review S1: the index build job's MARKED resumable member build (one over the cap, built a slice per window) is left
+    -- alone here (it is not read into the list: the schema stays additive -- no DELETE, even of a table variable's row); it is
+    -- aborted below only when this script changes the members' table (before the first such change)
+    DECLARE @SIResumableRead nvarchar(max) = N'SELECT r.name FROM sys.index_resumable_operations AS r WHERE r.object_id = OBJECT_ID(N''sidata.FindingStateMember'')'
+        + CASE WHEN OBJECT_ID(N'cfg.InstallState', N'U') IS NOT NULL THEN N' AND NOT EXISTS (SELECT 1 FROM cfg.InstallState AS siMk WHERE siMk.Name = N''SI_IndexBuild.Member'' AND ISJSON(siMk.Value) = 1 AND JSON_VALUE(siMk.Value, ''$.i'') = r.name AND JSON_VALUE(siMk.Value, ''$.r'') = ''1'')' ELSE N'' END;
+    INSERT @SIResumableLeft (N) EXEC sp_executesql @SIResumableRead;
+    DECLARE @SIResumableN sysname, @SIResumableSql nvarchar(400);
+    DECLARE SIResumableLeft CURSOR LOCAL FAST_FORWARD FOR SELECT N FROM @SIResumableLeft;
+    OPEN SIResumableLeft;
+    FETCH NEXT FROM SIResumableLeft INTO @SIResumableN;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SET @SIResumableSql = N'ALTER INDEX ' + QUOTENAME(@SIResumableN) + N' ON [sidata].[FindingStateMember] ABORT;';
+        BEGIN TRY EXEC (@SIResumableSql); PRINT N'history: the members'' index ' + @SIResumableN + N' had a compression rebuild left -- aborted before this schema changes the members; every row is as it was'; END TRY
+        BEGIN CATCH PRINT N'history: WARNING the members'' index ' + @SIResumableN + N' has a compression rebuild that could not be aborted: ' + ERROR_MESSAGE(); END CATCH;
+        FETCH NEXT FROM SIResumableLeft INTO @SIResumableN;
+    END
+    CLOSE SIResumableLeft;
+    DEALLOCATE SIResumableLeft;
+    -- (rel57 follow-up) the online build's cleanup after an abort runs in the background; DDL on the table fails until then
+    -- ("pending cleanup of online index build"). Waited for, only when one was aborted: a harmless DDL (the table's own
+    -- LOCK_ESCALATION) retried on exactly that error with backoff, at most 5 minutes, then one WARNING line.
+    DECLARE @SICwOk bit = 0, @SICwStop bit = 0, @SICwWaited int = 0, @SICwStep int = 1, @SICwLe nvarchar(60), @SICwSql nvarchar(300), @SICwMsg nvarchar(2048) = N'', @SICwDelay char(8);
+    SELECT @SICwLe = lock_escalation_desc FROM sys.tables WHERE object_id = OBJECT_ID(N'sidata.FindingStateMember');
+    IF @SICwLe IS NULL OR @SICwLe NOT IN (N'TABLE', N'AUTO', N'DISABLE') OR ((NOT EXISTS (SELECT 1 FROM @SIResumableLeft)) AND COL_LENGTH(N'sidata.FindingStateMember', N'SiCleanupProbe') IS NULL) SET @SICwOk = 1;
+    WHILE @SICwOk = 0 AND @SICwStop = 0
+    BEGIN
+        BEGIN TRY
+            -- the probe is the very DDL the cleanup blocks (a column of the table added and dropped again; the table's own
+            -- LOCK_ESCALATION was found not to wait for it): a probe column left by an earlier bound is dropped first
+            IF COL_LENGTH(N'sidata.FindingStateMember', N'SiCleanupProbe') IS NULL EXEC sp_executesql N'ALTER TABLE [sidata].[FindingStateMember] ADD [SiCleanupProbe] bit NULL;';
+            EXEC sp_executesql N'ALTER TABLE [sidata].[FindingStateMember] DROP COLUMN [SiCleanupProbe];';
+            SET @SICwOk = 1;
+        END TRY
+        BEGIN CATCH
+            SET @SICwMsg = ERROR_MESSAGE();
+            IF @SICwMsg NOT LIKE N'%pending cleanup%' OR @SICwWaited >= 300 SET @SICwStop = 1;
+            ELSE
+            BEGIN
+                SET @SICwDelay = CONVERT(char(8), DATEADD(second, @SICwStep, 0), 108);
+                WAITFOR DELAY @SICwDelay;
+                SET @SICwWaited = @SICwWaited + @SICwStep;
+                SET @SICwStep = CASE WHEN @SICwStep * 2 > 15 THEN 15 ELSE @SICwStep * 2 END;
+            END
+        END CATCH
+    END
+    IF @SICwOk = 0 PRINT N'history: WARNING the members'' table is still cleaning up an aborted rebuild: ' + @SICwMsg;
+END
 IF OBJECT_ID('sidata.FindingStateMember') IS NULL
 CREATE TABLE sidata.FindingStateMember (
     CollectionId     INT            NOT NULL,
@@ -6297,6 +6412,16 @@ END
 -- partitions and its states leave in the data sync's paced removal)
 IF OBJECT_ID('sidata.FindingState') IS NOT NULL AND COL_LENGTH('sidata.FindingState', 'HomeCollectionId') IS NULL
     EXEC (N'ALTER TABLE sidata.FindingState ADD HomeCollectionId INT NULL');
+-- #1114 (2026-11-28) THE STATE'S DOCUMENT IS STORED OUT OF THE ROW -- the same option, for the same reason, as "THE DOCUMENTS
+-- ARE STORED OUT OF THE ROW" above (2026-11-05: sidata.Finding and the CI tables). FindingState came later (#1332) and kept
+-- DetailJson in the row: about one state per page, so every read of a state (the served view's state, sidata.FindingAt, the
+-- compares, the summary groups, the state-hash seeks, the partition step's scans) read the document too. Here, right after
+-- the table is made (the list above runs before it exists on a new database). A metadata change: no data moves here, no
+-- statement changes, every value read back the same. A state written from now on keeps its document on its own pages; an
+-- older state's document moves out when its row is next written (moved forward to a newer collection's partition, #1332),
+-- else it leaves with its partition.
+IF EXISTS (SELECT 1 FROM sys.tables WHERE object_id = OBJECT_ID(N'sidata.FindingState') AND large_value_types_out_of_row = 0)
+    EXEC sys.sp_tableoption @TableNamePattern = N'sidata.FindingState', @OptionName = N'large value types out of row', @OptionValue = N'1';
 DECLARE @SIHistTodo TABLE (N int IDENTITY(1, 1) NOT NULL, Stmt nvarchar(max) NOT NULL);
 INSERT @SIHistTodo (Stmt)
 SELECT N'ALTER TABLE sidata.FindingState ADD ' + QUOTENAME(k.Name) + N' ' + k.TypeText + N' NULL;'
@@ -6346,15 +6471,40 @@ JOIN (VALUES (N'AssetKey'), (N'Severity'), (N'Tier'), (N'RiskScore'), (N'RiskSco
              (N'Cve'), (N'ConfigurationId'), (N'RiskAssetSide'), (N'RiskVulnSide'),
              -- the columns the top pages SHOW (the findings list, the CI page): a shown row needs no state
              (N'AssetName'), (N'RiskRating'), (N'Title'), (N'ReportName'), (N'SecurityDomain'), (N'CiLifecycle'), (N'HasExploit'), (N'Category'),
-             (N'Subcategory'), (N'DepartmentName')) AS v (K) ON v.K = c.Name
+             (N'Subcategory'), (N'DepartmentName'),
+             -- #1477 (for #1485): the rest of the findings page's columns (the same list as SI-DataHistory.ps1 PageKeys)
+             (N'MitreTactics'), (N'MitreTechniques'), (N'ComplianceTags'), (N'RiskAssetBase'), (N'RiskAssetFactors'), (N'RiskAssetPoints'), (N'RiskAssetDerived'),
+             (N'RiskVulnBase'), (N'RiskVulnFactors'), (N'RiskVulnPoints'), (N'RiskVulnDerived'), (N'ExemptedUntil')) AS v (K) ON v.K = c.Name
 WHERE c.Member = 0 AND c.Id = 0;
 DECLARE @SIHistKeyTodo TABLE (N int IDENTITY(1, 1) NOT NULL, Stmt nvarchar(max) NOT NULL);
 INSERT @SIHistKeyTodo (Stmt)
 SELECT N'ALTER TABLE sidata.FindingStateMember ADD ' + QUOTENAME(k.K) + N' ' + k.TypeText + N' NULL;'
 FROM @SIHistKeys AS k WHERE OBJECT_ID(N'sidata.FindingStateMember') IS NOT NULL AND COL_LENGTH(N'sidata.FindingStateMember', k.K) IS NULL;
 DECLARE @SIHistKeyN int = (SELECT COUNT(*) FROM @SIHistKeyTodo);
+-- #1485 review S1: THIS SCRIPT CHANGES THE MEMBERS' TABLE (a page key or a per-run column to add) -- the index build job's marked
+-- resumable member build left paused there would refuse it (10637): it is aborted now (every row as it was), its mark kept
+-- and the job builds it again from the start in a later window. No change of the members = it is left alone, resumed later.
+IF OBJECT_ID(N'sidata.FindingStateMember', N'U') IS NOT NULL AND OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL AND OBJECT_ID(N'cfg.InstallState', N'U') IS NOT NULL
+   AND (@SIHistKeyN > 0 OR EXISTS (SELECT 1 FROM @SIHistCols AS c WHERE c.Member = 1 AND COL_LENGTH(N'sidata.FindingStateMember', c.Name) IS NULL))
+BEGIN
+    DECLARE @SIMarkedN sysname = (SELECT TOP (1) JSON_VALUE(Value, '$.i') FROM cfg.InstallState WHERE Name = N'SI_IndexBuild.Member' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '$.r') = '1');
+    DECLARE @SIMarkedOp TABLE (N sysname NOT NULL);
+    IF @SIMarkedN IS NOT NULL
+        INSERT @SIMarkedOp (N) EXEC sp_executesql N'SELECT r.name FROM sys.index_resumable_operations AS r WHERE r.object_id = OBJECT_ID(N''sidata.FindingStateMember'') AND r.name = @n', N'@n sysname', @n = @SIMarkedN;
+    IF EXISTS (SELECT 1 FROM @SIMarkedOp)
+    BEGIN
+        DECLARE @SIMarkedSql nvarchar(400) = N'ALTER INDEX ' + QUOTENAME(@SIMarkedN) + N' ON [sidata].[FindingStateMember] ABORT;';
+        BEGIN TRY EXEC (@SIMarkedSql); PRINT N'history: the index build of ' + @SIMarkedN + N' (resumable, paused between its windows) is aborted -- this update changes the finding history''s members; every row is as it was, the index build job builds it again from the start in a later window'; END TRY
+        BEGIN CATCH PRINT N'history: WARNING the index build of ' + @SIMarkedN + N' could not be aborted before this update changes the members: ' + ERROR_MESSAGE(); END CATCH;
+    END
+    -- (its mark stays: with the build gone, the index build job's next window starts it again from the start, every count from
+    -- nought -- the schema stays additive)
+END
 SET @SIHistI = 1;
-WHILE @SIHistI <= @SIHistKeyN BEGIN SELECT @SIHistSql = Stmt FROM @SIHistKeyTodo WHERE N = @SIHistI; EXEC (@SIHistSql); SET @SIHistI += 1; END
+-- (#1497 rel57 follow-up) each change of the members retried on exactly "pending cleanup of online index build" (an aborted
+-- rebuild's cleanup still running), with backoff, at most 20 tries; any other error -- or the bound -- fails the apply as before
+DECLARE @SICrDone bit, @SICrTry int, @SICrWait int, @SICrDelay char(8);
+WHILE @SIHistI <= @SIHistKeyN BEGIN SELECT @SIHistSql = Stmt FROM @SIHistKeyTodo WHERE N = @SIHistI; SET @SICrDone = 0; SET @SICrTry = 0; SET @SICrWait = 1; WHILE @SICrDone = 0 BEGIN BEGIN TRY EXEC (@SIHistSql); SET @SICrDone = 1; END TRY BEGIN CATCH IF ERROR_MESSAGE() NOT LIKE N'%pending cleanup%' OR @SICrTry >= 20 BEGIN IF ERROR_MESSAGE() LIKE N'%pending cleanup%' PRINT N'history: WARNING the members'' table was still cleaning up an aborted rebuild after 20 tries'; THROW; END; SET @SICrTry += 1; SET @SICrDelay = CONVERT(char(8), DATEADD(second, @SICrWait, 0), 108); WAITFOR DELAY @SICrDelay; SET @SICrWait = CASE WHEN @SICrWait * 2 > 15 THEN 15 ELSE @SICrWait * 2 END; END CATCH END; SET @SIHistI += 1; END
 -- (#1354, 2026-11-24) a per-run column the member does not have yet (moved from the state to the member by a later build):
 -- added from the catalog. Members written before it hold NULL there and point at states written before it, which still carry
 -- the value -- sidata.FindingAt / vFinding read COALESCE(member, state) for such a column (below), so every collection
@@ -6365,13 +6515,15 @@ SELECT N'ALTER TABLE sidata.FindingStateMember ADD ' + QUOTENAME(c.Name) + N' ' 
 FROM @SIHistCols AS c WHERE c.Member = 1 AND OBJECT_ID(N'sidata.FindingStateMember') IS NOT NULL AND COL_LENGTH(N'sidata.FindingStateMember', c.Name) IS NULL ORDER BY c.ColumnId;
 DECLARE @SIHistMemN int = (SELECT COUNT(*) FROM @SIHistMemTodo);
 SET @SIHistI = 1;
-WHILE @SIHistI <= @SIHistMemN BEGIN SELECT @SIHistSql = Stmt FROM @SIHistMemTodo WHERE N = @SIHistI; EXEC (@SIHistSql); SET @SIHistI += 1; END
+WHILE @SIHistI <= @SIHistMemN BEGIN SELECT @SIHistSql = Stmt FROM @SIHistMemTodo WHERE N = @SIHistI; SET @SICrDone = 0; SET @SICrTry = 0; SET @SICrWait = 1; WHILE @SICrDone = 0 BEGIN BEGIN TRY EXEC (@SIHistSql); SET @SICrDone = 1; END TRY BEGIN CATCH IF ERROR_MESSAGE() NOT LIKE N'%pending cleanup%' OR @SICrTry >= 20 BEGIN IF ERROR_MESSAGE() LIKE N'%pending cleanup%' PRINT N'history: WARNING the members'' table was still cleaning up an aborted rebuild after 20 tries'; THROW; END; SET @SICrTry += 1; SET @SICrDelay = CONVERT(char(8), DATEADD(second, @SICrWait, 0), 108); WAITFOR DELAY @SICrDelay; SET @SICrWait = CASE WHEN @SICrWait * 2 > 15 THEN 15 ELSE @SICrWait * 2 END; END CATCH END; SET @SIHistI += 1; END
 SET @SIHistKeyN = @SIHistKeyN + @SIHistMemN;
 -- which collection the readers are served from (sidata.FindingSourceOf below): set by the data sync's history step only after
 -- every compare of the collection was the same; any column added to the states or the members above = nothing is served
 -- from the history until its next history step wrote and compared it again
 IF COL_LENGTH('sidata.HistoryRun', 'Serves') IS NULL ALTER TABLE sidata.HistoryRun ADD Serves BIT NULL;
 IF COL_LENGTH('sidata.HistoryRun', 'ServedAt') IS NULL ALTER TABLE sidata.HistoryRun ADD ServedAt DATETIME2(3) NULL;
+-- #1481 the rolling part (0..6) the history's sample compare of this collection used (SI_Data_OneModel on): the next collection takes the next part, so every CI is compared in full within 7 collections
+IF COL_LENGTH('sidata.HistoryRun', 'RollSlot') IS NULL ALTER TABLE sidata.HistoryRun ADD RollSlot TINYINT NULL;
 IF COL_LENGTH('sidata.PublishedRun', 'FindingSource') IS NULL ALTER TABLE sidata.PublishedRun ADD FindingSource NVARCHAR(16) NULL;
 IF @SIHistN > 0 OR @SIHistKeyN > 0 EXEC (N'UPDATE sidata.HistoryRun SET Serves = 0 WHERE Serves = 1;');
 DECLARE @SIHistSel nvarchar(max) = (
@@ -6426,11 +6578,62 @@ DECLARE @SIHistModeOn nvarchar(max) = CASE WHEN OBJECT_ID(N'cfg.Setting') IS NOT
 SET @SIHistSql = N'CREATE OR ALTER FUNCTION sidata.FindingHistoryServes (@CollectionId INT) RETURNS TABLE AS RETURN SELECT CONVERT(bit, 1) AS Serves '
     + N'FROM sidata.HistoryRun AS h JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId '
     + N'WHERE h.CollectionId = @CollectionId AND h.Serves = 1 AND h.State = N''verified'' AND h.StampHash = ' + @SIHistStampExpr + @SIHistModeOn + N';'; EXEC (@SIHistSql);
--- what a reader of one collection reads: 1 = its history, 0 = its stored rows (the published collection: as its pointer says)
+-- #1485 (SCALE-3, owner 2026-11-28 "we have only one model now" / "can we turn it off in the code so we have a backup"): THE ONE
+-- SWITCH as the readers see it -- SI_Data_OneModel, the very setting the data sync reads (engine\pro-data\_shared\
+-- SI-DataOneModel.ps1, ConvertTo-SIDataOneModelMode: the same rule): ON BY DEFAULT; only the words off / false / 0 / $false
+-- (trimmed, one surrounding quote removed, any case) switch it off; no row, NULL, anything else = on. The web app and the MCP
+-- server read it through sidata.FindingSourceLists (OneModel), the engine's reader jobs the same way.
+-- (review A 2026-11-28, ONE rule) the value THE DATA SYNC RAN WITH wins -- cfg.InstallState 'SI_Data_OneModel.Effective', written
+-- every run by Save-SIDataOneModelEffective (the job's custom-file value included), so a custom-file 'off' turns the readers
+-- off too; before the first data sync of this release (no such row) the solution setting decides as below.
+-- #1486 (review B 2) OFF WINS AT ONCE: off when EITHER the value the data sync ran with OR the solution setting says off -- an
+-- admin who switches the setting off has the readers off at the next read (the readers ask at most every 15 s), not at the
+-- next data sync; on needs both (or no row) as before.
+DECLARE @SIOneModelSql nvarchar(max) = N'CREATE OR ALTER FUNCTION sidata.OneModelOn () RETURNS TABLE AS RETURN SELECT CONVERT(bit, CASE WHEN '
+    + CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NOT NULL THEN
+        N'EXISTS (SELECT 1 FROM cfg.InstallState AS ie WHERE ie.Name = N''SI_Data_OneModel.Effective'' AND LOWER(LTRIM(RTRIM(CONVERT(nvarchar(16), ie.Value)))) = N''off'') OR '
+      ELSE N'' END
+    + CASE WHEN OBJECT_ID(N'cfg.Setting') IS NOT NULL THEN
+        N'EXISTS (SELECT 1 FROM cfg.Setting AS st'
+      + N' CROSS APPLY (SELECT TRIM(NCHAR(32) + NCHAR(9) + NCHAR(10) + NCHAR(13) FROM CONVERT(nvarchar(4000), st.ValueJson)) AS v0) AS a'
+      + N' CROSS APPLY (SELECT CASE WHEN LEFT(a.v0, 1) = N''"'' THEN SUBSTRING(a.v0, 2, 4000) ELSE a.v0 END AS v1) AS b'
+      + N' CROSS APPLY (SELECT CASE WHEN RIGHT(b.v1, 1) = N''"'' THEN LEFT(b.v1, LEN(b.v1 + N''x'') - 2) ELSE b.v1 END AS v2) AS c'
+      + N' WHERE st.Name = N''SI_Data_OneModel'' AND st.Scope = N''solution'''
+      + N' AND LOWER(TRIM(NCHAR(32) + NCHAR(9) + NCHAR(10) + NCHAR(13) FROM c.v2)) IN (N''off'', N''false'', N''0'', N''$false''))'
+      ELSE N'1 = 0' END
+    + N' THEN 0 ELSE 1 END) AS [On];';
+-- (every CREATE of this schema has its guard: the function lives in schema sidata; it reads the settings tables only when they exist)
+IF SCHEMA_ID('sidata') IS NOT NULL
+    EXEC (@SIOneModelSql);
+-- #1485 THE WORKING SET (coordinator 2026-11-28, owner rule "views fast by default"): the collections whose rows the readers read
+-- from sidata.Finding itself, with the one model on too -- the newest Detailed collection (the run's working set) and the
+-- published one. ONE definition: the readers' lists hand it to the seams (WorkingSet), sidata.FindingSourceOf answers 0 for it,
+-- and the full-copy delete (#1486) keeps exactly these collections' rows.
+-- (review A 2026-11-28) and the collection whose remediation tasks the task grids show for each of those (the newest MARKED
+-- one at or before it, Collection.RemediationTasksAt -- RemediationTaskViews.cs MarkedCollection): a task grid reads that
+-- collection's findings, so its rows stay in sidata.Finding too.
+DECLARE @SIWorkingSetSql nvarchar(max) = N'CREATE OR ALTER FUNCTION sidata.FindingWorkingSet () RETURNS TABLE AS RETURN
+WITH b AS (SELECT (SELECT MAX(c.CollectionId) FROM sidata.Collection AS c WHERE c.Kind = N''Detailed'') AS CollectionId
+           UNION SELECT p.DetailedCollectionId FROM sidata.PublishedRun AS p WHERE p.Name = N''current'')
+SELECT w.CollectionId FROM (SELECT b.CollectionId FROM b'
+    + CASE WHEN COL_LENGTH(N'sidata.Collection', N'RemediationTasksAt') IS NOT NULL THEN N'
+    UNION SELECT mk.CollectionId FROM b CROSS APPLY (SELECT TOP (1) mc.CollectionId FROM sidata.Collection AS mc
+        WHERE mc.RemediationTasksAt IS NOT NULL AND mc.CollectionTime <= (SELECT pc.CollectionTime FROM sidata.Collection AS pc WHERE pc.CollectionId = b.CollectionId)
+        ORDER BY mc.CollectionTime DESC, mc.CollectionId DESC) AS mk' ELSE N'' END
+    + N') AS w
+WHERE w.CollectionId IS NOT NULL;';
+-- (its guard: the two tables it reads -- the collections and the published run)
+IF OBJECT_ID(N'sidata.Collection') IS NOT NULL AND OBJECT_ID(N'sidata.PublishedRun') IS NOT NULL
+    EXEC (@SIWorkingSetSql);
+-- what a reader of one collection reads: 1 = its history, 0 = its stored rows (the published collection: as its pointer says).
+-- #1485 the one model ON: the pointer is not asked; a collection of the working set (sidata.FindingWorkingSet) is read from its
+-- rows, every other one from its history once its history serves it (FindingHistoryServes), else from its rows. OFF: as before.
 EXEC (N'CREATE OR ALTER FUNCTION sidata.FindingSourceOf (@CollectionId INT) RETURNS TABLE AS RETURN
 SELECT CONVERT(bit, CASE o.V WHEN N''stored'' THEN 0 WHEN N''history'' THEN 1
        ELSE CASE WHEN EXISTS (SELECT 1 FROM sidata.FindingHistoryServes(@CollectionId) AS hs)
-                  AND NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p WHERE p.Name = N''current'' AND p.DetailedCollectionId = @CollectionId AND ISNULL(p.FindingSource, N'''') <> N''history'')
+                  AND CASE WHEN EXISTS (SELECT 1 FROM sidata.OneModelOn() AS om WHERE om.[On] = 1)
+                           THEN CASE WHEN EXISTS (SELECT 1 FROM sidata.FindingWorkingSet() AS ws WHERE ws.CollectionId = @CollectionId) THEN 0 ELSE 1 END
+                           ELSE CASE WHEN NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p WHERE p.Name = N''current'' AND p.DetailedCollectionId = @CollectionId AND ISNULL(p.FindingSource, N'''') <> N''history'') THEN 1 ELSE 0 END END = 1
             THEN 1 ELSE 0 END END) AS FromHistory
 FROM (SELECT CONVERT(nvarchar(16), SESSION_CONTEXT(N''si.finding.source'')) AS V) AS o;');
 -- is ANY collection served from the history (the readers' seams ask this, cached; no = they read the tables as before)
@@ -6445,7 +6648,9 @@ EXEC (N'CREATE OR ALTER FUNCTION sidata.FindingSourceLists () RETURNS TABLE AS R
 SELECT ISNULL((SELECT CONCAT(N''['', STRING_AGG(CONVERT(nvarchar(max), h.CollectionId), N'',''), N'']'') FROM sidata.HistoryRun AS h CROSS APPLY sidata.FindingSourceOf(h.CollectionId) AS s WHERE h.Serves = 1 AND s.FromHistory = 1), N''[]'') AS Served,
        ISNULL((SELECT CONCAT(N''['', STRING_AGG(CONVERT(nvarchar(max), c.CollectionId), N'',''), N'']'') FROM sidata.Collection AS c
                WHERE NOT EXISTS (SELECT 1 FROM sidata.HistoryRun AS h CROSS APPLY sidata.FindingSourceOf(h.CollectionId) AS s WHERE h.CollectionId = c.CollectionId AND h.Serves = 1 AND s.FromHistory = 1)), N''[]'') AS Stored,
-       ISNULL((SELECT MAX(c.CollectionId) FROM sidata.Collection AS c), 0) AS MaxId;');
+       ISNULL((SELECT MAX(c.CollectionId) FROM sidata.Collection AS c), 0) AS MaxId,
+       ISNULL((SELECT TOP (1) om.[On] FROM sidata.OneModelOn() AS om), CONVERT(bit, 1)) AS OneModel,
+       ISNULL((SELECT CONCAT(N''['', STRING_AGG(CONVERT(nvarchar(max), ws.CollectionId), N'','') WITHIN GROUP (ORDER BY ws.CollectionId), N'']'') FROM sidata.FindingWorkingSet() AS ws), N''[]'') AS WorkingSet;');
 -- the served view: three branches, each read only for the collections its list names (a list is a constant of the statement:
 -- the optimizer seeks each collection's rows directly, no per-row decision); the history's shown columns come from the member
 -- (its state is read only for a column the member does not carry: OUTER APPLY TOP (1), left out when nothing of it is read)
@@ -6458,7 +6663,21 @@ IF @SIHistAt = 1
         + N' FROM OPENJSON(CONVERT(nvarchar(4000), SESSION_CONTEXT(N''si.finding.served''))) WITH (Id int ''$'') AS hv JOIN sidata.FindingStateMember AS m ON m.CollectionId = hv.Id'
         + N' OUTER APPLY (SELECT TOP (1) s0.* FROM sidata.FindingState AS s0 WHERE s0.StateId = m.StateId) AS s CROSS APPLY (SELECT s.DetailJson AS D) AS d0' + @SIHistApply + N';';
 ELSE
-    SET @SIHistSql = N'CREATE OR ALTER VIEW sidata.vFinding AS SELECT ' + @SIHistAll + N' FROM sidata.Finding AS f;'; EXEC (@SIHistSql);-- the two shared views' twins for the readers (the data sync's builders keep the originals: they read while rows are rewritten)
+    SET @SIHistSql = N'CREATE OR ALTER VIEW sidata.vFinding AS SELECT ' + @SIHistAll + N' FROM sidata.Finding AS f;'; EXEC (@SIHistSql);
+-- #1485 THE FINDINGS LIST'S HISTORY READ (one model on, an older collection the history serves): the history branch ALONE -- no
+-- union, so a page's order, count and paging are planned over the member's indexes as the stored rows' are over sidata.Finding's.
+-- The seams send ONLY the findings list's statements of ONE collection the history SERVES here (FindingSource.cs Decide /
+-- SI-FindingSource.ps1 Get-SIFindingSourceDecision: its CollectionId is in the served list), so the view itself names no list:
+-- the member table as it is, its statistics as they are -- the plan is chosen as sidata.Finding's is (measured: the served
+-- list's join made the optimizer seek row by row where a scan of the covering index reads fewer pages).
+IF @SIHistAt = 1
+    SET @SIHistSql = N'CREATE OR ALTER VIEW sidata.vFindingHistory AS SELECT ' + @SIHistSel
+        + N' FROM sidata.FindingStateMember AS m'
+        + N' OUTER APPLY (SELECT TOP (1) s0.* FROM sidata.FindingState AS s0 WHERE s0.StateId = m.StateId) AS s CROSS APPLY (SELECT s.DetailJson AS D) AS d0' + @SIHistApply + N';';
+ELSE
+    SET @SIHistSql = N'CREATE OR ALTER VIEW sidata.vFindingHistory AS SELECT ' + @SIHistAll + N' FROM sidata.Finding AS f WHERE 1 = 0;';
+EXEC (@SIHistSql);
+-- the two shared views' twins for the readers (the data sync's builders keep the originals: they read while rows are rewritten)
 EXEC (N'CREATE OR ALTER VIEW sidata.vExemptedFindingServed AS
 SELECT f.CollectionId, f.FindingId, f.AssetKey, f.AssetName, f.SecurityDomain, f.ReportName, f.Cve, f.ConfigurationId, f.Severity, f.Tier,
        f.DepartmentId, f.ExemptionId, f.ExemptedUntil, f.ExemptionRequestId
@@ -6766,3 +6985,106 @@ CREATE TABLE sidata.GroupGoneWatch (
     FirstMissedAt   DATETIME2(3)   NOT NULL,
     LastMissedAt    DATETIME2(3)   NOT NULL
 );
+
+-- ---------------------------------------------------------------------------------------------
+-- #1480 (owner 2026-11-28 "Rebuild only what moved") A SCOPED PASS STARTED: one row per collection while its rebuild of only
+-- what moved runs (engine\pro-data\_shared\SI-DataScopedRederive.ps1). A pass that dies part way leaves it, and the next run
+-- derives that collection in full instead of applying the scoped count updates a second time. Removed with the collection's
+-- sidata.MergeScope rows. Additive.
+-- ---------------------------------------------------------------------------------------------
+IF OBJECT_ID('sidata.MergeScopePass') IS NULL
+CREATE TABLE sidata.MergeScopePass (
+    CollectionId  INT           NOT NULL CONSTRAINT PK_MergeScopePass PRIMARY KEY,
+    StartedAt     DATETIME2(3)  NOT NULL
+);
+-- #1480 THE BUILD INPUTS A COLLECTION WAS BUILT WITH (engine\pro-data\_shared\SI-DataBuildInputs.ps1 Get-SIDataBuildInputsPrint):
+-- written at the end of the run that built it; a later merge into it rebuilds only what moved only when today's inputs print the
+-- same (else, or when not recorded, the collection is derived again in full). Additive.
+IF COL_LENGTH('sidata.Collection', 'BuildInputsPrint') IS NULL ALTER TABLE sidata.Collection ADD BuildInputsPrint CHAR(64) NULL;
+IF COL_LENGTH('sidata.Collection', 'BuildInputsParts') IS NULL ALTER TABLE sidata.Collection ADD BuildInputsParts NVARCHAR(MAX) NULL;
+-- #1484 (SI_Data_OneModel on): THE EVIDENCE IS WRITTEN FROM CHANGES -- a row that did not change is not written again, so a
+-- row's own CollectionTime is the run that last changed it; the view (as every reader) shows the DEVICE's run, exactly as the
+-- full write showed it. The device's state row carries the change signal: ContentHash (its rows' content, order-free; NULL =
+-- not read), HashAt (the run the hash is of -- trusted only while HashAt = CollectionTime: the full write never sets it, so a
+-- device written in full is never taken as unchanged), ChangedAt (the run its content or state last changed), HasBundled.
+IF COL_LENGTH('sidata.SoftwareEvidenceDevice', 'ContentHash') IS NULL ALTER TABLE sidata.SoftwareEvidenceDevice ADD ContentHash BINARY(32) NULL;
+IF COL_LENGTH('sidata.SoftwareEvidenceDevice', 'HashAt') IS NULL ALTER TABLE sidata.SoftwareEvidenceDevice ADD HashAt DATETIME2(3) NULL;
+IF COL_LENGTH('sidata.SoftwareEvidenceDevice', 'ChangedAt') IS NULL ALTER TABLE sidata.SoftwareEvidenceDevice ADD ChangedAt DATETIME2(3) NULL;
+IF COL_LENGTH('sidata.SoftwareEvidenceDevice', 'HasBundled') IS NULL ALTER TABLE sidata.SoftwareEvidenceDevice ADD HasBundled BIT NULL;
+EXEC (N'CREATE OR ALTER VIEW sidata.vSoftwareEvidence AS
+SELECT e.EvidenceId, s.CollectionTime, l.CiId, e.DeviceId, e.Vendor, e.Product, e.Version, e.PathType, e.FullPath, e.Drive, e.InstallKind,
+       e.Application, e.ApplicationVendor, e.ApplicationVersion, e.ApplicationSource, e.LastSeen
+FROM sidata.SoftwareEvidence e
+JOIN sidata.SoftwareEvidenceDevice s ON s.DeviceId = e.DeviceId AND s.State = N''read''
+OUTER APPLY (SELECT TOP (1) c.CiId FROM sidata.CiLink c WHERE c.Provider = N''mde'' AND c.NativeId = e.DeviceId ORDER BY c.IsPrimary DESC, c.CiId) l');
+-- ---------------------------------------------------------------------------------------------
+-- #1484 THE REMEDIATION TASKS FROM CHANGES (SCALE-3, SI_Data_OneModel on; off = the full build as before, none of this written).
+-- A CI whose inputs did not change is CARRIED from the previous build (its rows copied, the per-run fields set as the full
+-- build sets them); every other CI is built as before. Equal to the full build row for row -- checked every run on a rotating
+-- seventh + a 10 % sample built in full (a difference = the whole collection built in full before it is marked, a WARNING).
+--   RemediationTaskBuildInput  per collection: the build's fingerprint (code, statements, field map, value maps, settings; a
+--                              difference = every CI built), how many CIs were carried / built / sampled, the differences
+--   RemediationTaskCiInput     per collection and CI: InputHash (every value the build reads for it: its findings' rows, its
+--                              lifecycle rows, its CI / asset values, its devices' evidence), Stable (its build changed
+--                              nothing against its base: a carry needs it), Dirty / Sample, and the run counts it adds
+--   RemediationTaskLinkInput   per collection and link of a task worked out from the collection: the content hashes of the
+--                              finding rows behind it (a carried link points at the newest collection's row of that content)
+--   RemediationTaskRowStage    the build's working rows (one per finding: owner, key, content hash), removed when it ends
+-- Removed with the collection's task rows (the same retention). Additive.
+-- ---------------------------------------------------------------------------------------------
+IF OBJECT_ID('sidata.RemediationTaskBuildInput') IS NULL
+CREATE TABLE sidata.RemediationTaskBuildInput (
+    CollectionId  INT            NOT NULL CONSTRAINT PK_RemediationTaskBuildInput PRIMARY KEY,
+    Fingerprint   BINARY(32)     NOT NULL,
+    BaseId        INT            NULL,
+    BuildId       UNIQUEIDENTIFIER NULL,          -- the build that wrote it: its working rows are kept until the next build has read them
+    Life          BIT            NOT NULL,
+    Carried       INT            NOT NULL,
+    Built         INT            NOT NULL,
+    Sampled       INT            NOT NULL,
+    Differences   INT            NOT NULL,
+    Why           NVARCHAR(200)  NULL,
+    At            DATETIME2(3)   NOT NULL CONSTRAINT DF_RemediationTaskBuildInput_At DEFAULT SYSUTCDATETIME()
+);
+IF OBJECT_ID('sidata.RemediationTaskCiInput') IS NULL
+CREATE TABLE sidata.RemediationTaskCiInput (
+    CollectionId  INT            NOT NULL,
+    OwnerKey      NVARCHAR(450)  NOT NULL,
+    InputHash     BINARY(32)     NOT NULL,
+    Dirty         BIT            NOT NULL,
+    Sample        BIT            NOT NULL,
+    Stable        BIT            NULL,
+    Findings      INT            NULL,
+    OwnRows       INT            NULL,
+    NoTask        INT            NULL,
+    HeldLists     INT            NULL,
+    CONSTRAINT PK_RemediationTaskCiInput PRIMARY KEY NONCLUSTERED (CollectionId, OwnerKey)
+);
+IF OBJECT_ID('sidata.RemediationTaskLinkInput') IS NULL
+CREATE TABLE sidata.RemediationTaskLinkInput (
+    CollectionId  INT            NOT NULL,
+    TaskId        BINARY(32)     NOT NULL,
+    FindingKey    NVARCHAR(256)  NOT NULL,
+    FindingId     BIGINT         NOT NULL,      -- a row of the collection behind the link (its content: the build's kept working rows)
+    OwnerKey      NVARCHAR(450)  NOT NULL,
+    CONSTRAINT PK_RemediationTaskLinkInput PRIMARY KEY CLUSTERED (CollectionId, TaskId, FindingKey, FindingId)
+);
+IF OBJECT_ID('sidata.RemediationTaskRowStage') IS NULL
+CREATE TABLE sidata.RemediationTaskRowStage (
+    BuildId       UNIQUEIDENTIFIER NOT NULL,
+    FindingId     BIGINT         NOT NULL,
+    OwnerKey      NVARCHAR(450)  NOT NULL,
+    FindingKey    NVARCHAR(256)  NOT NULL,
+    AssetKey      NVARCHAR(400)  NULL,
+    SigHash       BINARY(32)     NOT NULL,
+    RowHash       BINARY(32)     NOT NULL,
+    CreatedAt     DATETIME2(0)   NOT NULL CONSTRAINT DF_RemediationTaskRowStage_Created DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_RemediationTaskRowStage PRIMARY KEY CLUSTERED (BuildId, FindingId)
+);
+-- (the owner keys are up to 900 bytes: their indexes are nonclustered -- the 1,700-byte key limit)
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'CX_RemediationTaskCiInput' AND object_id = OBJECT_ID('sidata.RemediationTaskCiInput'))
+    CREATE CLUSTERED INDEX CX_RemediationTaskCiInput ON sidata.RemediationTaskCiInput (CollectionId);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_RemediationTaskLinkInput_Owner' AND object_id = OBJECT_ID('sidata.RemediationTaskLinkInput'))
+    CREATE INDEX IX_RemediationTaskLinkInput_Owner ON sidata.RemediationTaskLinkInput (CollectionId, OwnerKey);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_RemediationTaskRowStage_Owner' AND object_id = OBJECT_ID('sidata.RemediationTaskRowStage'))
+    CREATE INDEX IX_RemediationTaskRowStage_Owner ON sidata.RemediationTaskRowStage (BuildId, OwnerKey, FindingKey) INCLUDE (RowHash, AssetKey, SigHash);

@@ -289,10 +289,160 @@ function script:Get-RAGsSlicePaths {
     param([Parameter(Mandatory)]$Stream, [Parameter(Mandatory)][int]$RunNo, [long]$Count = 1, [ValidateSet('Detailed', 'Summary')][string]$Grain = 'Detailed')
     $all = New-Object System.Collections.Generic.List[object]; $other = 0L
     for ($i = 0L; $i -lt $Count; $i++) {
-        $data = Get-RAGpsSliceData -Stream $Stream -RunNo $RunNo -Count $Count -Index $i
+        $data = Get-RAGpsSliceData -Stream $Stream -RunNo $RunNo -Count $Count -Index $i -Grain $Grain
         $pr = ConvertTo-RAGpsPathRows -Data $data -Grain $Grain -Count $Count -Index $i
         foreach ($r in $pr.Rows) { $r['_Slice'] = $i; $r['_Data'] = $data; $all.Add($r) }
         $other += [long]$pr.OtherPart
     }
     @{ Rows = $all; OtherPart = $other }
+}
+
+# ------------------------------------------------------------------------------------------------------------------
+#  #1275 (rest): THE BASE beside this code -- the port as released before the sets moved into SQL
+# ------------------------------------------------------------------------------------------------------------------
+# tests\fixtures\ra-graph-stage\before\RA-GraphPathStage.ps1 = engine\risk-analysis\_shared\RA-GraphPathStage.ps1 at ad4523a45
+# (si-v3-rel/3.1.56), checked by its git blob id (line ends as git stores them) -- so the base is the released text, not a copy
+# that drifted.
+$script:RAGsBaseBlob = '48f7c77bbcf053f902cc69fcc235db58a5d2d50f'
+
+function script:Get-RAGsGitBlobId {
+    <# The git blob id (SHA-1 of "blob <length>\0" + the bytes, line ends as LF) of a file. #>
+    param([Parameter(Mandatory)][string]$Path)
+    $b = [IO.File]::ReadAllBytes($Path)
+    $t = [Text.Encoding]::UTF8.GetString($b).Replace("`r`n", "`n")
+    $body = [Text.Encoding]::UTF8.GetBytes($t)   # a byte-order mark stays (it is read as U+FEFF and written back)
+    $head = [Text.Encoding]::ASCII.GetBytes(('blob {0}' -f $body.Length) + [char]0)
+    $sha = [Security.Cryptography.SHA1]::Create()
+    try { ([BitConverter]::ToString($sha.ComputeHash([byte[]]($head + $body))) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+}
+
+function script:Import-RAGsBase {
+    <# The base port as a module of its own (nothing exported: it never replaces this code's functions). Call into it with
+       & $module { ... }. Throws when the file is not the released text. #>
+    $path = Join-Path $script:RAGsRoot 'tests\fixtures\ra-graph-stage\before\RA-GraphPathStage.ps1'
+    $id = Get-RAGsGitBlobId -Path $path
+    if ($id -ne $script:RAGsBaseBlob) { throw "the base port is not the released text (blob $id, expected $($script:RAGsBaseBlob))" }
+    # (#Requires is for a script file, not a script block: that one line is left out)
+    $text = ([regex]::Replace([IO.File]::ReadAllText($path), '(?m)^#Requires[^\r\n]*', '')) + "`nExport-ModuleMember -Function @()`n"
+    New-Module -Name ('RAGsBase' + [guid]::NewGuid().ToString('N').Substring(0, 6)) -ScriptBlock ([scriptblock]::Create($text))
+}
+
+function script:ConvertTo-RAGsValueText {
+    <# A value as text that keeps its type and every character (length-prefixed): two values are the same text only when
+       they are the same value of the same type. #>
+    param($Value)
+    if ($null -eq $Value) { return 'n' }
+    if ($Value -is [System.DBNull]) { return 'N' }
+    if ($Value -is [string]) { return ('s{0}:{1}' -f $Value.Length, $Value) }
+    if ($Value -is [double]) { return ('d' + $Value.ToString('R', [Globalization.CultureInfo]::InvariantCulture)) }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $sb = New-Object System.Text.StringBuilder; [void]$sb.Append('{')
+        foreach ($k in $Value.Keys) { [void]$sb.Append((ConvertTo-RAGsValueText ([string]$k))).Append('=').Append((ConvertTo-RAGsValueText $Value[$k])).Append(';') }
+        return $sb.Append('}').ToString()
+    }
+    if ($Value -is [System.Array]) {
+        $sb = New-Object System.Text.StringBuilder; [void]$sb.Append($Value.GetType().Name).Append('[')
+        foreach ($x in $Value) { [void]$sb.Append((ConvertTo-RAGsValueText $x)).Append(',') }
+        return $sb.Append(']').ToString()
+    }
+    if ($Value -is [System.IFormattable]) { return ($Value.GetType().Name + ':' + $Value.ToString($null, [Globalization.CultureInfo]::InvariantCulture)) }
+    return ($Value.GetType().FullName + ':' + [string]$Value)
+}
+
+function script:ConvertTo-RAGsRowText {
+    <# One row (an object or a dictionary) as text: every column in its order, name and typed value. #>
+    param($Row)
+    if ($null -eq $Row) { return 'null-row' }
+    $sb = New-Object System.Text.StringBuilder
+    if ($Row -is [System.Collections.IDictionary]) { foreach ($k in $Row.Keys) { if ([string]$k -in '_Slice', '_Data') { continue }; [void]$sb.Append((ConvertTo-RAGsValueText ([string]$k))).Append('=').Append((ConvertTo-RAGsValueText $Row[$k])).Append('|') } }
+    else { foreach ($p in $Row.PSObject.Properties) { [void]$sb.Append((ConvertTo-RAGsValueText $p.Name)).Append('=').Append((ConvertTo-RAGsValueText $p.Value)).Append('|') } }
+    $sb.ToString()
+}
+
+function script:Get-RAGsRowsHash {
+    <# @{ Ordered (SHA-256 over the rows in their order: ties included); Multiset (SHA-256 over the rows' own hashes,
+       sorted: the same rows in any order); Count }. #>
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hs = New-Object System.Collections.Generic.List[string]
+        $all = New-Object System.Text.StringBuilder
+        foreach ($r in @($Rows)) {
+            $t = ConvertTo-RAGsRowText $r
+            $h = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($t))) -replace '-', ''
+            $hs.Add($h); [void]$all.Append($h).Append("`n")
+        }
+        $ord = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($all.ToString()))) -replace '-', ''
+        $arr = $hs.ToArray(); [Array]::Sort($arr, [StringComparer]::Ordinal)
+        $mul = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($arr -join "`n")))) -replace '-', ''
+        @{ Ordered = $ord; Multiset = $mul; Count = $hs.Count }
+    } finally { $sha.Dispose() }
+}
+
+function script:Compare-RAGsRows {
+    <# The base's rows against this code's: ordered (ties included) and multiset SHA-256. A difference is added to -Diff
+       and the first row that differs is printed on both sides (RAGS-SETS DIFFROW), so a red run says what differs. #>
+    param([string]$Tag, [AllowEmptyCollection()][object[]]$Base = @(), [AllowEmptyCollection()][object[]]$New = @(), [System.Collections.Generic.List[string]]$Diff)
+    $hb = Get-RAGsRowsHash -Rows $Base; $hn = Get-RAGsRowsHash -Rows $New
+    if ($hb.Multiset -eq $hn.Multiset -and $hb.Ordered -eq $hn.Ordered) { return }
+    $Diff.Add(('{0}: rows base {1} / new {2}, multiset {3}, ordered {4}' -f $Tag, $hb.Count, $hn.Count, $(if ($hb.Multiset -eq $hn.Multiset) { 'same' } else { 'DIFFERENT' }), $(if ($hb.Ordered -eq $hn.Ordered) { 'same' } else { 'DIFFERENT' })))
+    $bt = @($Base | ForEach-Object { ConvertTo-RAGsRowText $_ }); $nt = @($New | ForEach-Object { ConvertTo-RAGsRowText $_ })
+    if ($hb.Multiset -ne $hn.Multiset) {
+        $bs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal); foreach ($t in $nt) { [void]$bs.Add($t) }
+        $onlyB = @($bt | Where-Object { -not $bs.Contains($_) })
+        $ns = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal); foreach ($t in $bt) { [void]$ns.Add($t) }
+        $onlyN = @($nt | Where-Object { -not $ns.Contains($_) })
+        Write-Host ('RAGS-SETS DIFFROW {0} only base ({1}): {2}' -f $Tag, $onlyB.Count, $(if ($onlyB.Count) { $onlyB[0] } else { '' }))
+        Write-Host ('RAGS-SETS DIFFROW {0} only new ({1}): {2}' -f $Tag, $onlyN.Count, $(if ($onlyN.Count) { $onlyN[0] } else { '' }))
+    } else {
+        for ($i = 0; $i -lt $bt.Count; $i++) { if ($bt[$i] -cne $nt[$i]) { Write-Host ('RAGS-SETS DIFFROW {0} first other position {1}: base {2} || new {3}' -f $Tag, $i, $bt[$i], $nt[$i]); break } }
+        $seq = { param($rows) (@($rows | Select-Object -First 16 | ForEach-Object { $o = $_; $q = { param($n) if ($o -is [System.Collections.IDictionary]) { $o[$n] } else { $o.$n } }; ('{0}>{1}#{2}' -f (& $q 'EntryPointDevice'), (& $q 'TargetAzureAsset'), (& $q 'AssetId')) }) -join ' , ') }
+        Write-Host ('RAGS-SETS DIFFORDER {0} base: {1}' -f $Tag, (& $seq $Base))
+        Write-Host ('RAGS-SETS DIFFORDER {0} new : {1}' -f $Tag, (& $seq $New))
+    }
+}
+
+function script:Add-RAGsAdversarial {
+    <# #1275 (rest): the cases where SQL and .NET compare text differently, added to a New-RAGsGraph graph: names that differ
+       only by a trailing space or by case, a separator / control character, characters outside the basic plane (their
+       ordinal order is not their code-point order) placed at the ten-credential cut, labels that differ only by a trailing
+       space or by case (a known secret kind spelt another way), two devices and two targets of the same name (ties in the
+       report's sort), a device with two device rows. #>
+    param([Parameter(Mandatory)][hashtable]$Graph)
+    $n = $Graph.Nodes; $e = $Graph.Edges
+    $key = { param([string]$Id) (Get-RAGpsHex -Text $Id).Substring(0, 32) }
+    $node = {
+        param([string]$Id, [string]$Name, [string]$Label, [int]$Fl, [bool]$Vuln = $false, $Cvss = $null)
+        $dk = ''; $bh = $null; if ($Vuln) { $dk = ('mde-' + $Id).ToLowerInvariant(); $bh = Get-RAGsHash8 $dk }
+        $cats = @(); if ($Fl -band 1) { $cats += 'secret' }; if ($Fl -band 2) { $cats += 'identity' }; if ($Fl -band 4) { $cats += 'environmentAzure' }; if ($Fl -band 8) { $cats += 'device' }
+        $n.Add([ordered]@{ K = (& $key $Id); NodeId = $Id; NodeName = $Name; NodeLabel = $Label; Fl = $Fl; DeviceKey = $dk; RiskFactorSet = $(if ($Vuln) { [object[]]@('internet_exposed') } else { $null }); Cvss = $Cvss; Bh = $bh; _Cats = $cats; _V = $Vuln })
+    }
+    $edge = {
+        param([string]$S, [string]$T, [string]$Label)
+        $low = $Label.ToLowerInvariant(); $L = 3; if ($low -eq 'has role on') { $L = 1 } elseif ($low -in 'contains', 'has credentials of', 'frequently logged in by') { $L = 2 }
+        $e.Add([ordered]@{ S = (& $key $S); T = (& $key $T); L = $L; Lt = $(if ($L -eq 2) { $Label } else { '' }); _S = $S; _T = $T; _L = $Label })
+    }
+    # a target pair of the same name and a scope pair of the same name (ties), storage and not
+    & $node 'adv-sub' 'Adv sub' 'subscriptions' 68
+    & $node 'adv-rg-a' 'Adv RG' 'resourcegroups' 68; & $node 'adv-rg-b' 'Adv RG' 'resourcegroups ' 4
+    & $edge 'adv-sub' 'adv-rg-a' 'contains'; & $edge 'adv-sub' 'adv-rg-b' 'contains'
+    & $node 'adv-st-1' 'dup-store' 'microsoft.storage/storageaccounts' 164; & $node 'adv-st-2' 'dup-store' 'Microsoft.Storage/storageAccounts' 164
+    & $node 'adv-vm-1' 'dup-vm' 'microsoft.compute/virtualmachines' 132; & $node 'adv-vm-2' 'dup-vm' 'microsoft.compute/virtualmachines' 132
+    foreach ($t in 'adv-st-1', 'adv-st-2', 'adv-vm-1', 'adv-vm-2') { & $edge 'adv-rg-a' $t 'contains'; & $edge 'adv-rg-b' $t 'contains' }
+    # identities: names that differ only by a trailing space or by case, a label with a trailing space
+    & $node 'adv-u1' 'User X' 'user' 2; & $node 'adv-u2' 'User X ' 'user' 2; & $node 'adv-u3' 'user x' 'user ' 2; & $node 'adv-u4' "Odd`u{1f}name|with,sep" 'User' 2
+    & $node 'adv-g' 'Adv group' 'group' 2
+    foreach ($u in 'adv-u1', 'adv-u2', 'adv-u3', 'adv-u4') { & $edge $u 'adv-g' 'member of' }
+    & $edge 'adv-g' 'adv-rg-a' 'has role on'; & $edge 'adv-u3' 'adv-rg-b' 'has role on'; & $edge 'adv-u4' 'adv-sub' 'has role on'
+    # secrets: twelve names around the ten-credential cut (ordinal: a1..a9, then U+1D49C (a surrogate pair), U+E000, U+FF21)
+    $names = @(1..9 | ForEach-Object { "a$_" }) + @("`u{1D49C} secret", "`u{E000} private", "`u{FF21} wide", 'Secret A', 'Secret A ', 'secret a')
+    $labels = @('entra-userCookie', 'entra-userCookie ', 'Entra-userCookie', 'openai-api-key', 'azure-storage-shared-access-signature', 'something-else')
+    for ($k = 0; $k -lt $names.Count; $k++) { & $node "adv-sec-$k" $names[$k] $labels[$k % $labels.Count] 1; & $edge "adv-sec-$k" 'adv-g' 'can authenticate as' }
+    # devices: two of the same name, one with two device rows; device edges in every spelling
+    & $node 'adv-dev-1' 'PC-dup' 'device' 24 $true 9.1; & $node 'adv-dev-2' 'PC-dup' 'device' 24 $true 7.0; & $node 'adv-dev-3' 'PC-adv ' 'device' 24 $true $null
+    $n.Add([ordered]@{ K = (& $key 'adv-dev-3'); NodeId = 'adv-dev-3'; NodeName = 'PC-adv '; NodeLabel = 'device'; Fl = 24; DeviceKey = 'mde-adv-dev-3'; RiskFactorSet = [object[]]@('unsupported_os', 'internet_exposed'); Cvss = $null; Bh = (Get-RAGsHash8 'mde-adv-dev-3'); _Cats = @('device'); _V = $true })
+    for ($k = 0; $k -lt $names.Count; $k++) { & $edge 'adv-dev-1' "adv-sec-$k" $(if ($k % 2) { 'contains' } else { 'CONTAINS' }) }
+    & $edge 'adv-dev-2' 'adv-u1' 'frequently logged in by'; & $edge 'adv-dev-2' 'adv-u2' 'Frequently Logged In By'; & $edge 'adv-dev-2' 'adv-u3' 'has credentials of'; & $edge 'adv-dev-2' 'adv-sec-11' 'Contains'
+    & $edge 'adv-dev-3' 'adv-u4' 'HAS CREDENTIALS OF'; & $edge 'adv-dev-3' 'adv-sec-10' 'contains'; & $edge 'adv-dev-3' 'adv-sec-1' 'contains'
+    $Graph
 }

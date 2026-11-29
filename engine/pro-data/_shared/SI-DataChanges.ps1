@@ -73,8 +73,23 @@ function Get-SIDataChangesSql {
         in ONE transaction. Answers the number of listed finding rows (every finding); -1 when B has no previous collection.
         Reads the narrow finding columns only (never DetailJson). Exactly CollectionViewSql.FindingChanges (every finding),
         FindingChangesExcluding over the counted rows (the counted variant), AssetChanges and ChangeSummary.
+        -Scoped (#1480, a new asset merge into an older built collection): the SAME statement over only the merged assets of
+        the pair (#sa: every FromKey / ToKey sidata.MergeScope holds for A or B) -- their rows replaced, the counts moved by
+        exactly the rows taken out and put in; see Get-SIDataChangesScopedTail. Answers -1 when the pair is not stored.
     #>
+    param([switch]$Scoped)
     $prev = Get-SIDataChangePrevSql -Of 'b'
+    $saWhere = ''; $saAnd = ''; $saHead = ''
+    if ($Scoped) {
+        $saWhere = "`r`nWHERE f.AssetKey IN (SELECT sa.K FROM #sa AS sa)"
+        $saAnd = ' AND f.AssetKey IN (SELECT sa.K FROM #sa AS sa)'
+        $saHead = @'
+
+IF NOT EXISTS (SELECT 1 FROM sidata.ChangeState AS cs WHERE cs.CollectionId = @CollectionId AND cs.PrevCollectionId = @A) BEGIN SELECT CONVERT(bigint, -1); RETURN; END;
+CREATE TABLE #sa (K NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #sa (K) SELECT ms.FromKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId IN (@A, @CollectionId) UNION SELECT ms.ToKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId IN (@A, @CollectionId);
+'@
+    }
     $tierA = $script:SIDataAssetTierWords.Replace('f.Tier', 'ka.Tier'); $tierB = $script:SIDataAssetTierWords.Replace('f.Tier', 'kb.Tier')
     $tierAa = $script:SIDataAssetTierWords.Replace('f.Tier', 'aa.Tier'); $tierAb = $script:SIDataAssetTierWords.Replace('f.Tier', 'ab.Tier')
     # 2026-10-20 (owner: "fix the things i reported"): the build that did not finish within 40 minutes at 1.1 M findings per
@@ -116,27 +131,55 @@ FROM (SELECT * FROM #w WHERE Counted = $c AND Side = 0) AS aa
 FULL OUTER JOIN (SELECT * FROM #w WHERE Counted = $c AND Side = 1) AS ab ON ab.AssetKey = aa.AssetKey;
 "@
     }
-    (@'
+    $text = (@'
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 DECLARE @A INT = (SELECT pv.CollectionId FROM sidata.Collection AS b CROSS APPLY ({PREV}) AS pv WHERE b.CollectionId = @CollectionId);
-IF @A IS NULL BEGIN SELECT -1; RETURN; END;
+IF @A IS NULL BEGIN SELECT -1; RETURN; END;{SAHEAD}
 -- one row per finding key and side: every finding (the plain columns) and the findings without an exemption mark (c*)
 CREATE TABLE #k (Side TINYINT NOT NULL, IdKey NVARCHAR(410) COLLATE DATABASE_DEFAULT NOT NULL, IssueKey NVARCHAR(1000) COLLATE DATABASE_DEFAULT NOT NULL,
                  ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL,
                  AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NULL, AssetName NVARCHAR(400) NULL, Title NVARCHAR(1000) NULL, Severity NVARCHAR(30) NULL, RiskScore FLOAT NULL, Tier TINYINT NULL, RiskRating NVARCHAR(16) NULL,
-                 cN INT NOT NULL, cAssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NULL, cAssetName NVARCHAR(400) NULL, cTitle NVARCHAR(1000) NULL, cSeverity NVARCHAR(30) NULL, cRiskScore FLOAT NULL, cTier TINYINT NULL, cRiskRating NVARCHAR(16) NULL);
+                 cN INT NOT NULL, cAssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NULL, cAssetName NVARCHAR(400) NULL, cTitle NVARCHAR(1000) NULL, cSeverity NVARCHAR(30) NULL, cRiskScore FLOAT NULL, cTier TINYINT NULL, cRiskRating NVARCHAR(16) NULL,
+                 N BIGINT NOT NULL);
 INSERT #k
-SELECT s.Side, COALESCE(f.AssetKey, N'name:' + LOWER(COALESCE(f.AssetName, N''))), COALESCE(f.Cve, f.ConfigurationId, f.Title, N''), COALESCE(f.ReportName, N''),
-       MAX(COALESCE(f.AssetKey, N'')), COALESCE(MAX(an.AssetName), MAX(f.AssetName)), MAX(f.Title), MAX(f.Severity), MAX(f.RiskScore), MIN(f.Tier), MAX(f.RiskRating),
-       SUM(CASE WHEN f.ExemptionId IS NULL THEN 1 ELSE 0 END), MAX(CASE WHEN f.ExemptionId IS NULL THEN COALESCE(f.AssetKey, N'') END),
+SELECT s.Side, MIN(COALESCE(f.AssetKey, N'name:' + LOWER(COALESCE(f.AssetName, N''))) COLLATE Latin1_General_100_BIN2), MIN(COALESCE(f.Cve, f.ConfigurationId, f.Title, N'') COLLATE Latin1_General_100_BIN2), MIN(COALESCE(f.ReportName, N'') COLLATE Latin1_General_100_BIN2),
+       MIN(COALESCE(f.AssetKey, N'') COLLATE Latin1_General_100_BIN2), COALESCE(MAX(an.AssetName), MAX(f.AssetName)), MAX(f.Title), MAX(f.Severity), MAX(f.RiskScore), MIN(f.Tier), MAX(f.RiskRating),
+       SUM(CASE WHEN f.ExemptionId IS NULL THEN 1 ELSE 0 END), MIN(CASE WHEN f.ExemptionId IS NULL THEN COALESCE(f.AssetKey, N'') END COLLATE Latin1_General_100_BIN2),
        COALESCE(MAX(CASE WHEN f.ExemptionId IS NULL THEN an.AssetName END), MAX(CASE WHEN f.ExemptionId IS NULL THEN f.AssetName END)),
        MAX(CASE WHEN f.ExemptionId IS NULL THEN f.Title END), MAX(CASE WHEN f.ExemptionId IS NULL THEN f.Severity END), MAX(CASE WHEN f.ExemptionId IS NULL THEN f.RiskScore END),
-       MIN(CASE WHEN f.ExemptionId IS NULL THEN f.Tier END), MAX(CASE WHEN f.ExemptionId IS NULL THEN f.RiskRating END)
+       MIN(CASE WHEN f.ExemptionId IS NULL THEN f.Tier END), MAX(CASE WHEN f.ExemptionId IS NULL THEN f.RiskRating END), COUNT_BIG(*)
 FROM sidata.Finding AS f
 JOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON f.CollectionId = s.C
-LEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey
+LEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey{SAWHERE}
 GROUP BY s.Side, COALESCE(f.AssetKey, N'name:' + LOWER(COALESCE(f.AssetName, N''))), COALESCE(f.Cve, f.ConfigurationId, f.Title, N''), COALESCE(f.ReportName, N'');
+-- #1478 THE ONE SPELLING: the keys above are their binary-first spelling (MIN under a binary collation, #1358's rule); a key
+-- held by more than one finding (duplicates) takes, of each text MAX gave it, the binary-first spelling among its findings
+-- that is equal to it under the collation -- the same value as before, never the spelling the plan met first (the full
+-- build and the build from the changes, or two builds of the same rows, spelled a title another way)
+IF EXISTS (SELECT 1 FROM #k WHERE N > 1)
+BEGIN
+    SELECT Side, IdKey, IssueKey, ReportName, AssetName, Title, Severity, RiskRating, cAssetName, cTitle, cSeverity, cRiskRating INTO #kd FROM #k WHERE N > 1;
+    CREATE CLUSTERED INDEX cx ON #kd (Side, IdKey, IssueKey, ReportName);
+    SELECT d.Side, d.IdKey, d.IssueKey, d.ReportName,
+           COALESCE(MIN(CASE WHEN an.AssetName = d.AssetName COLLATE DATABASE_DEFAULT THEN an.AssetName COLLATE Latin1_General_100_BIN2 END), MIN(CASE WHEN f.AssetName = d.AssetName COLLATE DATABASE_DEFAULT THEN f.AssetName COLLATE Latin1_General_100_BIN2 END)) AS AssetName,
+           MIN(CASE WHEN f.Title = d.Title COLLATE DATABASE_DEFAULT THEN f.Title COLLATE Latin1_General_100_BIN2 END) AS Title,
+           MIN(CASE WHEN f.Severity = d.Severity COLLATE DATABASE_DEFAULT THEN f.Severity COLLATE Latin1_General_100_BIN2 END) AS Severity,
+           MIN(CASE WHEN f.RiskRating = d.RiskRating COLLATE DATABASE_DEFAULT THEN f.RiskRating COLLATE Latin1_General_100_BIN2 END) AS RiskRating,
+           COALESCE(MIN(CASE WHEN f.ExemptionId IS NULL AND an.AssetName = d.cAssetName COLLATE DATABASE_DEFAULT THEN an.AssetName COLLATE Latin1_General_100_BIN2 END), MIN(CASE WHEN f.ExemptionId IS NULL AND f.AssetName = d.cAssetName COLLATE DATABASE_DEFAULT THEN f.AssetName COLLATE Latin1_General_100_BIN2 END)) AS cAssetName,
+           MIN(CASE WHEN f.ExemptionId IS NULL AND f.Title = d.cTitle COLLATE DATABASE_DEFAULT THEN f.Title COLLATE Latin1_General_100_BIN2 END) AS cTitle,
+           MIN(CASE WHEN f.ExemptionId IS NULL AND f.Severity = d.cSeverity COLLATE DATABASE_DEFAULT THEN f.Severity COLLATE Latin1_General_100_BIN2 END) AS cSeverity,
+           MIN(CASE WHEN f.ExemptionId IS NULL AND f.RiskRating = d.cRiskRating COLLATE DATABASE_DEFAULT THEN f.RiskRating COLLATE Latin1_General_100_BIN2 END) AS cRiskRating
+    INTO #ku
+    FROM #kd AS d
+    JOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON s.Side = d.Side
+    JOIN sidata.Finding AS f ON f.CollectionId = s.C AND COALESCE(f.AssetKey, N'name:' + LOWER(COALESCE(f.AssetName, N''))) = d.IdKey COLLATE DATABASE_DEFAULT AND COALESCE(f.Cve, f.ConfigurationId, f.Title, N'') = d.IssueKey COLLATE DATABASE_DEFAULT AND COALESCE(f.ReportName, N'') = d.ReportName COLLATE DATABASE_DEFAULT
+    LEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey{SAWHERE}
+    GROUP BY d.Side, d.IdKey, d.IssueKey, d.ReportName;
+    UPDATE k SET AssetName = COALESCE(u.AssetName COLLATE DATABASE_DEFAULT, k.AssetName), Title = COALESCE(u.Title COLLATE DATABASE_DEFAULT, k.Title), Severity = COALESCE(u.Severity COLLATE DATABASE_DEFAULT, k.Severity), RiskRating = COALESCE(u.RiskRating COLLATE DATABASE_DEFAULT, k.RiskRating),
+                 cAssetName = COALESCE(u.cAssetName COLLATE DATABASE_DEFAULT, k.cAssetName), cTitle = COALESCE(u.cTitle COLLATE DATABASE_DEFAULT, k.cTitle), cSeverity = COALESCE(u.cSeverity COLLATE DATABASE_DEFAULT, k.cSeverity), cRiskRating = COALESCE(u.cRiskRating COLLATE DATABASE_DEFAULT, k.cRiskRating)
+    FROM #k AS k JOIN #ku AS u ON u.Side = k.Side AND u.IdKey = k.IdKey AND u.IssueKey = k.IssueKey AND u.ReportName = k.ReportName;
+END
 CREATE TABLE #v (Counted BIT NOT NULL, Side TINYINT NOT NULL, K BINARY(32) NOT NULL, XK BINARY(32) NULL,
                  IdKey NVARCHAR(410) COLLATE DATABASE_DEFAULT NOT NULL, IssueKey NVARCHAR(1000) COLLATE DATABASE_DEFAULT NOT NULL,
                  ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NULL, AssetName NVARCHAR(400) NULL, Title NVARCHAR(1000) NULL,
@@ -155,7 +198,7 @@ CREATE CLUSTERED INDEX cx ON #ba (Counted, AssetKey);
 -- the newer collection's EXEMPTED finding keys ($script:SIDataChangeExemptedInB: an exempted finding of B with the CI, issue
 -- and report of the A row), read once
 SELECT DISTINCT HASHBYTES('SHA2_256', CONCAT(UPPER(RTRIM(COALESCE(f.AssetKey, N''))), NCHAR(31), UPPER(RTRIM(COALESCE(f.Cve, f.ConfigurationId, f.Title, N''))), NCHAR(31), UPPER(RTRIM(COALESCE(f.ReportName, N''))))) AS XK
-INTO #xb FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId AND f.ExemptionId IS NOT NULL;
+INTO #xb FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId AND f.ExemptionId IS NOT NULL{SAAND};
 CREATE CLUSTERED INDEX cx ON #xb (XK);
 CREATE TABLE #fc (Counted BIT NOT NULL, ChangeKey NVARCHAR(1800) NOT NULL, Change NVARCHAR(16) NOT NULL, ChangeReason NVARCHAR(16) NULL, AssetKey NVARCHAR(400) NULL, AssetName NVARCHAR(400) NULL,
                   Issue NVARCHAR(1000) NULL, Title NVARCHAR(1000) NULL, ReportName NVARCHAR(256) NULL, SeverityBefore NVARCHAR(30) NULL, SeverityAfter NVARCHAR(30) NULL,
@@ -163,17 +206,31 @@ CREATE TABLE #fc (Counted BIT NOT NULL, ChangeKey NVARCHAR(1800) NOT NULL, Chang
 {FCINSERTS}
 -- one row per CI and side, both variants (#1334: the risk totals summed EXACTLY, decimal(38,10) -- the same bits in whatever order SQL adds)
 CREATE TABLE #a (Side TINYINT NOT NULL, AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL, AssetName NVARCHAR(400) NULL, Findings BIGINT NOT NULL, TotalRisk FLOAT NULL, Tier TINYINT NULL,
-                 cFindings BIGINT NOT NULL, cAssetName NVARCHAR(400) NULL, cTotalRisk FLOAT NULL, cTier TINYINT NULL);
+                 cFindings BIGINT NOT NULL, cAssetName NVARCHAR(400) NULL, cTotalRisk FLOAT NULL, cTier TINYINT NULL, HasAn BIT NOT NULL);
 INSERT #a
-SELECT s.Side, f.AssetKey, COALESCE(MAX(an.AssetName), MAX(f.AssetName)), COUNT_BIG(*), CONVERT(float, SUM(CONVERT(decimal(38, 10), f.RiskScore))), MIN(f.Tier),
+SELECT s.Side, MIN(f.AssetKey COLLATE Latin1_General_100_BIN2), COALESCE(MAX(an.AssetName), MAX(f.AssetName)), COUNT_BIG(*), CONVERT(float, SUM(CONVERT(decimal(38, 10), f.RiskScore))), MIN(f.Tier),
        SUM(CASE WHEN f.ExemptionId IS NULL THEN 1 ELSE 0 END),
        COALESCE(MAX(CASE WHEN f.ExemptionId IS NULL THEN an.AssetName END), MAX(CASE WHEN f.ExemptionId IS NULL THEN f.AssetName END)),
-       CONVERT(float, SUM(CONVERT(decimal(38, 10), CASE WHEN f.ExemptionId IS NULL THEN f.RiskScore END))), MIN(CASE WHEN f.ExemptionId IS NULL THEN f.Tier END)
+       CONVERT(float, SUM(CONVERT(decimal(38, 10), CASE WHEN f.ExemptionId IS NULL THEN f.RiskScore END))), MIN(CASE WHEN f.ExemptionId IS NULL THEN f.Tier END),
+       CASE WHEN MAX(an.AssetName) IS NULL THEN CONVERT(bit, 0) ELSE CONVERT(bit, 1) END
 FROM sidata.Finding AS f
 JOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON f.CollectionId = s.C
 LEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey
-WHERE f.AssetKey IS NOT NULL
+WHERE f.AssetKey IS NOT NULL{SAAND}
 GROUP BY s.Side, f.AssetKey;
+-- #1478 the one spelling of a CI's name taken from its findings (no asset row names it) when more than one finding gives it
+IF EXISTS (SELECT 1 FROM #a WHERE HasAn = 0 AND Findings > 1)
+BEGIN
+    SELECT a.Side, a.AssetKey, MIN(CASE WHEN f.AssetName = a.AssetName COLLATE DATABASE_DEFAULT THEN f.AssetName COLLATE Latin1_General_100_BIN2 END) AS AssetName,
+           MIN(CASE WHEN f.ExemptionId IS NULL AND f.AssetName = a.cAssetName COLLATE DATABASE_DEFAULT THEN f.AssetName COLLATE Latin1_General_100_BIN2 END) AS cAssetName
+    INTO #au
+    FROM #a AS a
+    JOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON s.Side = a.Side
+    JOIN sidata.Finding AS f ON f.CollectionId = s.C AND f.AssetKey = a.AssetKey COLLATE DATABASE_DEFAULT
+    WHERE a.HasAn = 0 AND a.Findings > 1{SAAND}
+    GROUP BY a.Side, a.AssetKey;
+    UPDATE a SET AssetName = COALESCE(u.AssetName COLLATE DATABASE_DEFAULT, a.AssetName), cAssetName = COALESCE(u.cAssetName COLLATE DATABASE_DEFAULT, a.cAssetName) FROM #a AS a JOIN #au AS u ON u.Side = a.Side AND u.AssetKey = a.AssetKey;
+END
 CREATE TABLE #w (Counted BIT NOT NULL, Side TINYINT NOT NULL, AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL, AssetName NVARCHAR(400) NULL, Findings BIGINT NOT NULL, TotalRisk FLOAT NULL, Tier TINYINT NULL);
 INSERT #w SELECT 0, Side, AssetKey, AssetName, Findings, TotalRisk, Tier FROM #a;
 INSERT #w SELECT 1, Side, AssetKey, cAssetName, cFindings, cTotalRisk, cTier FROM #a WHERE cFindings > 0;
@@ -211,6 +268,100 @@ INSERT sidata.ChangeState (CollectionId, PrevCollectionId, BuiltAt, FindingRows,
 COMMIT;
 SELECT @rows;
 '@).Replace('{PREV}', $prev).Replace('{FCINSERTS}', ($fcInsert -join "`n")).Replace('{ACINSERTS}', ($acInsert -join "`n"))
+    $text = $text.Replace('{SAHEAD}', $saHead).Replace('{SAWHERE}', $saWhere).Replace('{SAAND}', $saAnd)
+    if (-not $Scoped) { return $text }
+    $m = [regex]::Match($text, '(?s)DECLARE @rows BIGINT = .*SELECT @rows;')
+    if (-not $m.Success) { throw 'the comparison statement has no write part to replace' }
+    $text.Substring(0, $m.Index) + (Get-SIDataChangesScopedTail) + $text.Substring($m.Index + $m.Length)
+}
+
+function Get-SIDataChangesScopedTail {
+    <#
+        PURE. #1480 The write part of Get-SIDataChangesSql -Scoped: the pair's rows of the merged assets (#sa) replaced by the
+        rows just built for them (#fc / #ac), in ONE transaction, and the counts moved by exactly the rows taken out and put in
+        (so a repeated pass gives the same counts). The unchanged findings are not stored as rows, so their count is worked out
+        from the number of finding keys of B (new + changed + unchanged): counted once from B's findings when B's own findings
+        moved (B has scope rows), else the stored counts already hold it. A count that would go below zero stops the statement
+        (nothing is written; the collection is then built again in full). The state row keeps its time (no mark moves).
+    #>
+    $u = { param($t, $c) "INSERT #n SELECT $c, N'$t', Change, -COUNT_BIG(*) FROM sidata.{0} WHERE CollectionId = @CollectionId AND AssetKey IN (SELECT sa.K FROM #sa AS sa) GROUP BY Change;" }
+    $cols = 'CollectionId, PrevCollectionId, ChangeKey, Change, ChangeReason, AssetKey, AssetName, Issue, Title, ReportName, SeverityBefore, SeverityAfter, RiskBefore, RiskAfter, RiskDelta, TierBefore, TierAfter'
+    $vals = 'ChangeKey, Change, ChangeReason, AssetKey, AssetName, Issue, Title, ReportName, SeverityBefore, SeverityAfter, RiskBefore, RiskAfter, RiskDelta, TierBefore, TierAfter'
+    $acols = 'CollectionId, PrevCollectionId, AssetKey, AssetName, Change, FindingsBefore, FindingsAfter, RiskBefore, RiskAfter, RiskDelta, TierBefore, TierAfter'
+    $avals = 'AssetKey, AssetName, Change, FindingsBefore, FindingsAfter, RiskBefore, RiskAfter, RiskDelta, TierBefore, TierAfter'
+    $sa = 'AssetKey IN (SELECT sa.K FROM #sa AS sa)'
+@"
+-- the finding keys of B (both variants): counted from its findings when they moved, else from the stored counts
+DECLARE @nb BIGINT, @nbc BIGINT;
+IF EXISTS (SELECT 1 FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId)
+BEGIN
+    SELECT @nb = COUNT_BIG(*), @nbc = ISNULL(SUM(CASE WHEN x.c > 0 THEN 1 ELSE 0 END), 0)
+    FROM (SELECT SUM(CASE WHEN f.ExemptionId IS NULL THEN 1 ELSE 0 END) AS c FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId
+          GROUP BY COALESCE(f.AssetKey, N'name:' + LOWER(COALESCE(f.AssetName, N''))), COALESCE(f.Cve, f.ConfigurationId, f.Title, N''), COALESCE(f.ReportName, N'')) AS x;
+END
+ELSE
+BEGIN
+    SET @nb = (SELECT ISNULL(SUM(N), 0) FROM sidata.ChangeCount WHERE CollectionId = @CollectionId AND What = N'findings' AND Change <> N'gone');
+    SET @nbc = (SELECT ISNULL(SUM(N), 0) FROM sidata.ChangeCountCounted WHERE CollectionId = @CollectionId AND What = N'findings' AND Change <> N'gone');
+END
+CREATE TABLE #n (Counted BIT NOT NULL, What NVARCHAR(16) COLLATE DATABASE_DEFAULT NOT NULL, Change NVARCHAR(16) COLLATE DATABASE_DEFAULT NOT NULL, N BIGINT NOT NULL);
+BEGIN TRAN;
+INSERT #n SELECT 0, What, Change, N FROM sidata.ChangeCount WHERE CollectionId = @CollectionId AND NOT (What = N'findings' AND Change = N'unchanged');
+INSERT #n SELECT 1, What, Change, N FROM sidata.ChangeCountCounted WHERE CollectionId = @CollectionId AND NOT (What = N'findings' AND Change = N'unchanged');
+$((& $u 'findings' 0) -f 'FindingChange')
+$((& $u 'findings' 1) -f 'FindingChangeCounted')
+$((& $u 'assets' 0) -f 'AssetChange')
+$((& $u 'assets' 1) -f 'AssetChangeCounted')
+DELETE FROM sidata.FindingChange WHERE CollectionId = @CollectionId AND $sa;
+INSERT sidata.FindingChange ($cols)
+SELECT @CollectionId, @A, $vals FROM #fc WHERE Counted = 0 AND Change <> N'unchanged';
+DELETE FROM sidata.FindingChangeCounted WHERE CollectionId = @CollectionId AND $sa;
+INSERT sidata.FindingChangeCounted ($cols)
+SELECT @CollectionId, @A, $vals FROM #fc WHERE Counted = 1 AND Change <> N'unchanged';
+DELETE FROM sidata.AssetChange WHERE CollectionId = @CollectionId AND $sa;
+INSERT sidata.AssetChange ($acols)
+SELECT @CollectionId, @A, $avals FROM #ac WHERE Counted = 0;
+DELETE FROM sidata.AssetChangeCounted WHERE CollectionId = @CollectionId AND $sa;
+INSERT sidata.AssetChangeCounted ($acols)
+SELECT @CollectionId, @A, $avals FROM #ac WHERE Counted = 1;
+INSERT #n SELECT Counted, N'findings', Change, COUNT_BIG(*) FROM #fc WHERE Change <> N'unchanged' GROUP BY Counted, Change;
+INSERT #n SELECT Counted, N'assets', Change, COUNT_BIG(*) FROM #ac GROUP BY Counted, Change;
+SELECT Counted, What, Change, SUM(N) AS N INTO #t FROM #n GROUP BY Counted, What, Change;
+INSERT #t (Counted, What, Change, N)
+SELECT v.Counted, N'findings', N'unchanged',
+       CASE WHEN v.Counted = 0 THEN @nb ELSE @nbc END - ISNULL((SELECT SUM(t.N) FROM #t AS t WHERE t.Counted = v.Counted AND t.What = N'findings' AND t.Change IN (N'new', N'changed')), 0)
+FROM (VALUES (CONVERT(bit, 0)), (CONVERT(bit, 1))) AS v (Counted);
+IF EXISTS (SELECT 1 FROM #t WHERE N < 0) THROW 50001, N'the stored comparison''s counts do not add up for the merged assets -- nothing was written', 1;
+DELETE FROM sidata.ChangeCount WHERE CollectionId = @CollectionId;
+INSERT sidata.ChangeCount (CollectionId, PrevCollectionId, What, Change, N) SELECT @CollectionId, @A, What, Change, N FROM #t WHERE Counted = 0 AND N > 0;
+DELETE FROM sidata.ChangeCountCounted WHERE CollectionId = @CollectionId;
+INSERT sidata.ChangeCountCounted (CollectionId, PrevCollectionId, What, Change, N) SELECT @CollectionId, @A, What, Change, N FROM #t WHERE Counted = 1 AND N > 0;
+UPDATE sidata.ChangeState SET FindingRows = (SELECT ISNULL(SUM(N), 0) FROM #t WHERE Counted = 0 AND What = N'findings' AND Change <> N'unchanged'),
+                              AssetRows = (SELECT ISNULL(SUM(N), 0) FROM #t WHERE Counted = 0 AND What = N'assets')
+WHERE CollectionId = @CollectionId;
+COMMIT;
+SELECT (SELECT COUNT_BIG(*) FROM #fc WHERE Counted = 0 AND Change <> N'unchanged');
+"@
+}
+
+function Invoke-SIDataChangesScoped {
+    <#
+        #1480 The scoped "what changed" step for ONE collection C whose findings a new merge moved (-Scope: Get-SIDataScopedScope):
+        the pair (the collection before C, C) and every pair (C, D) where D's stored comparison is with C -- only the merged
+        assets' rows (Get-SIDataChangesSql -Scoped). A pair not stored (or stored with another collection) is left to the run's
+        step, as today. -Parts: which pairs ('before', 'after'; the tests leave one out on purpose). Throws on a failure (the
+        collection then takes today's full path).
+    #>
+    param([Parameter(Mandatory)]$Scope, [string[]]$Parts = @('before', 'after'))
+    $i = $Scope.Invoke; $c = [int]$Scope.CollectionId
+    if ([int](& $i (Get-SIDataChangesSchemaCheckSql) @{} 'scalar') -ne 1) { return }
+    $sql = Get-SIDataChangesSql -Scoped
+    $pairs = New-Object System.Collections.Generic.List[int]
+    if ($Parts -contains 'before') { $pairs.Add($c) }
+    if ($Parts -contains 'after') {
+        foreach ($r in @(@(& $i 'SET NOCOUNT ON; SELECT CollectionId FROM sidata.ChangeState WHERE PrevCollectionId = @C AND CollectionId <> @C ORDER BY CollectionId;' @{ C = $c } 'reader') | ForEach-Object { $_ } | Where-Object { $_ })) { $pairs.Add([int]$r['CollectionId']) }
+    }
+    foreach ($b in $pairs) { [void](& $i $sql @{ CollectionId = $b } 'scalar') }
 }
 
 function Invoke-SIDataChanges {
@@ -241,13 +392,27 @@ function Get-SIDataTier0Sql {
         ONE collection: per asset with tier-0 findings, the distinct Very High and High CVEs, the total risk score, the asset's
         own name and kind -- every finding and the counted variant -- and the state row, ONE transaction. Exactly
         ProDataSql.Tier0TopText's aggregate (without its TOP: every tier-0 asset is stored, the board reads the first ten).
+        -Scoped (#1480): the SAME aggregate over only the merged assets of the collection (#sa: sidata.MergeScope's FromKey /
+        ToKey) -- their rows replaced, the state's counts read from the stored rows, its time kept. -1 when the collection has
+        no tier-0 rows stored yet (the run's step builds them).
     #>
+    param([switch]$Scoped)
     $rank = $script:SIDataCveSeverityRank
     $t0 = "$($script:SIDataAssetTierWords) = N'0'"
-    (@'
+    $head = ''; $and = ''
+    if ($Scoped) {
+        $head = @'
+IF NOT EXISTS (SELECT 1 FROM sidata.Tier0AssetState AS s WHERE s.CollectionId = @CollectionId) BEGIN SELECT -1; RETURN; END;
+CREATE TABLE #sa (K NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #sa (K) SELECT ms.FromKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId UNION SELECT ms.ToKey FROM sidata.MergeScope AS ms WHERE ms.CollectionId = @CollectionId;
+
+'@
+        $and = ' AND f.AssetKey IN (SELECT sa.K FROM #sa AS sa)'
+    }
+    $text = (@'
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
-CREATE TABLE #t (AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NULL, AssetName NVARCHAR(400) NULL, AssetKind NVARCHAR(16) NULL, VeryHigh INT NOT NULL, High INT NOT NULL, RiskTotal FLOAT NULL,
+{HEAD}CREATE TABLE #t (AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NULL, AssetName NVARCHAR(400) NULL, AssetKind NVARCHAR(16) NULL, VeryHigh INT NOT NULL, High INT NOT NULL, RiskTotal FLOAT NULL,
                  cN INT NOT NULL, cAssetName NVARCHAR(400) NULL, cAssetKind NVARCHAR(16) NULL, cVeryHigh INT NOT NULL, cHigh INT NOT NULL, cRiskTotal FLOAT NULL,
                  Lc NVARCHAR(16) COLLATE DATABASE_DEFAULT NULL);
 -- #855: each asset row carries its CI's lifecycle -- the wall board's top ten are the active CIs' (a retired tier-0 CI is never on it)
@@ -264,7 +429,7 @@ SELECT f.AssetKey, COALESCE(MAX(a.AssetName), MAX(f.AssetName)), MAX(a.AssetKind
        MAX(f.CiLifecycle)
 FROM sidata.Finding AS f
 LEFT JOIN sidata.Asset AS a ON a.AssetKey = f.AssetKey
-WHERE f.CollectionId = @CollectionId AND {T0}
+WHERE f.CollectionId = @CollectionId AND {T0}{AND}
 GROUP BY f.AssetKey;
 DECLARE @assets INT = (SELECT COUNT(*) FROM #t);
 DECLARE @counted INT = (SELECT COUNT(*) FROM #t WHERE cN > 0);
@@ -279,8 +444,44 @@ DELETE FROM sidata.Tier0AssetState WHERE CollectionId = @CollectionId;
 INSERT sidata.Tier0AssetState (CollectionId, BuiltAt, Assets, CountedAssets) VALUES (@CollectionId, SYSUTCDATETIME(), @assets, @counted);
 COMMIT;
 SELECT @assets;
-'@).Replace('{RANK}', $rank).Replace('{T0}', $t0)
+'@).Replace('{RANK}', $rank).Replace('{T0}', $t0).Replace('{HEAD}', $head).Replace('{AND}', $and)
+    if (-not $Scoped) { return $text }
+    $m = [regex]::Match($text, '(?s)BEGIN TRAN;.*COMMIT;')
+    if (-not $m.Success) { throw 'the tier-0 statement has no write part to replace' }
+    $sa = 'AssetKey IN (SELECT sa.K FROM #sa AS sa)'
+    $tail = @"
+BEGIN TRAN;
+DELETE FROM sidata.Tier0Asset WHERE CollectionId = @CollectionId AND $sa;
+INSERT sidata.Tier0Asset (CollectionId, AssetKey, AssetName, AssetKind, VeryHigh, High, RiskTotal, CiLifecycle)
+SELECT @CollectionId, AssetKey, AssetName, AssetKind, VeryHigh, High, RiskTotal, Lc FROM #t;
+DELETE FROM sidata.Tier0AssetCounted WHERE CollectionId = @CollectionId AND $sa;
+INSERT sidata.Tier0AssetCounted (CollectionId, AssetKey, AssetName, AssetKind, VeryHigh, High, RiskTotal, CiLifecycle)
+SELECT @CollectionId, AssetKey, cAssetName, cAssetKind, cVeryHigh, cHigh, cRiskTotal, Lc FROM #t WHERE cN > 0;
+UPDATE sidata.Tier0AssetState SET Assets = (SELECT COUNT(*) FROM sidata.Tier0Asset WHERE CollectionId = @CollectionId),
+                                  CountedAssets = (SELECT COUNT(*) FROM sidata.Tier0AssetCounted WHERE CollectionId = @CollectionId)
+WHERE CollectionId = @CollectionId;
+COMMIT;
+"@
+    $text.Substring(0, $m.Index) + $tail + $text.Substring($m.Index + $m.Length)
 }
+
+function Invoke-SIDataTier0Scoped {
+    <# #1480 The scoped tier-0 step for ONE collection whose findings a new merge moved: only the merged assets' rows
+       (Get-SIDataTier0Sql -Scoped). Throws on a failure (the collection then takes today's full path). #>
+    param([Parameter(Mandatory)]$Scope)
+    $i = $Scope.Invoke
+    if ([int](& $i (Get-SIDataTier0SchemaCheckSql) @{} 'scalar') -ne 1) { return }
+    [void](& $i (Get-SIDataTier0Sql -Scoped) @{ CollectionId = [int]$Scope.CollectionId } 'scalar')
+}
+
+function Register-SIDataScopedStepsChanges {
+    <# #1480 This file's scoped steps (what changed, the wall board's tier-0 rows), registered with the scoped re-derive
+       (SI-DataScopedRederive.ps1 calls every Register-SIDataScopedSteps* function once it is loaded). #>
+    if (-not (Get-Command -Name Register-SIDataScopedStep -ErrorAction SilentlyContinue)) { return }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataChanges' -Block { param($Scope) Invoke-SIDataChangesScoped -Scope $Scope }
+    Register-SIDataScopedStep -Name 'Invoke-SIDataTier0' -Block { param($Scope) Invoke-SIDataTier0Scoped -Scope $Scope }
+}
+Register-SIDataScopedStepsChanges
 
 function Invoke-SIDataTier0 {
     <# .SYNOPSIS Writes the wall board's tier-0 rows of every complete collection that has none (or older ones). Never throws. #>

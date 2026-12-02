@@ -406,6 +406,7 @@ Describe '#1397 GUARD: every database read of Risk Analysis is bounded -- a new 
             'RA-SqlStream.ps1|Read-RAStreamLastGood'             = 'one row per report'
             'RA-SqlStream.ps1|Read-RAStreamHoldStreak'           = 'one row per report'
             'RA-SqlStream.ps1|New-RARowPager'                    = 'one page (32 MB / 8 MB of text)'
+            'RA-SqlStream.ps1|Get-RAStreamColumnFill'            = 'one page of -PageRows (50,000) stored rows by row id (TOP + keyset), answered as one count per JSON key'
             'RA-SqlStream.ps1|Get-RAStreamTrendRollup'           = 'grouped: one row per dimension value'
             'RA-TopListsSql.ps1|Invoke-RATopListsInSql'          = 'the top lists (TOP n each)'
         }

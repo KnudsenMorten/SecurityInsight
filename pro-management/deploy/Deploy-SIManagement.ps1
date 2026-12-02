@@ -114,10 +114,18 @@ param(
     # size the customer chose; SI_Bootstrap_WebAppCpu / SI_Bootstrap_WebAppMemory win). With the sign-in front sidecar
     # (0.25 CPU / 0.5 GiB) the app is 2.25 CPU / 4.5 GiB. Earlier: 1 CPU / 2 GiB (2026-10-11), 4 CPU / 8 GiB (2026-10-12).
     # The MCP server: -McpCpu / -McpMemory.
-    [string]$Cpu = '2.0',      # the same as the update's size
-    [string]$Memory = '4Gi',
+    # #1510 (owner 2026-11-29, measured on internal): the web app is 1 CPU / 2 GiB, one replica ALWAYS ("web app must run 24x7").
+    [string]$Cpu = '1.0',      # the same as the update's size
+    [string]$Memory = '2Gi',
     [string]$McpCpu = '0.5',
     [string]$McpMemory = '1Gi',
+    # #1510: the MCP server runs only when AI is on (SI_EnableAI): its minimum replicas 1 when on, 0 when off (it then still
+    # answers a request, after a cold start). -1 = decided from SI_EnableAI; the update keeps it so (Invoke-SIMcpAppScale).
+    [int]$McpMinReplicas = -1,
+    # WEBAPP-ONDEMAND-1: the install parameter WebAppAlwaysOn -- 'true' = one replica always, 'false' = on demand (min 0, an HTTP
+    # scale rule), '' = the product's default (setup\_shared\SI-JobSizing.ps1 $script:SIWebAppAlwaysOnDefault). A given value is
+    # recorded on the app as the tag invardia-webapp-alwayson, so every update keeps it.
+    [ValidateSet('', 'true', 'false')][string]$WebAppAlwaysOn = '',
     # Internal = reachable only from the environment's network; External = public, protected by Entra sign-in and the
     # customer's Conditional Access (the operator's decision for Pro, 2026-10-03)
     [ValidateSet('Internal', 'External')][string]$Ingress = 'Internal',
@@ -245,7 +253,9 @@ function Set-ContainerApp {
     param([string]$Name, [string]$FullImage, $Identity, [string[]]$Settings, [switch]$Sticky, [string]$Cpu = $script:Cpu, [string]$Memory = $script:Memory,
           # this app's own ingress (default: -Ingress). The MCP server passes Internal ALWAYS (owner 2026-11-16, framework 12.34:
           # the MCP is closed to the internet until a person-only MCP replaces it) -- a re-run never reopens it
-          [ValidateSet('', 'Internal', 'External')][string]$AppIngress = '')
+          [ValidateSet('', 'Internal', 'External')][string]$AppIngress = '',
+          # #1510: the minimum replicas of a NEW app (the web app 1, always; the MCP app 0 when AI is off)
+          [int]$MinReplicas = 1, [hashtable]$Tags = @{})
     $path = Get-SIManagementContainerAppPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name
     $external = ($(if ($AppIngress) { $AppIngress } else { $Ingress }) -eq 'External')
     Write-Call 'GET' $path
@@ -268,7 +278,7 @@ function Set-ContainerApp {
         Write-Call 'PUT' ('{0}  (api {1}: {2} ingress first, port 8080, identity, registry, settings)' -f $path, $appApi, $(if ($stageExternal) { 'external' } else { 'internal' }))
         if ($Apply) {
             $body = New-SIManagementContainerAppBody -Name $Name -Location $script:location -EnvironmentId $caeId -Image $FullImage -RegistryServer $loginServer `
-                        -IdentityId $Identity.Id -External $stageExternal -Settings $Settings -Sticky:$Sticky -Cpu $Cpu -Memory $Memory -WorkloadProfileName $script:workloadProfile
+                        -IdentityId $Identity.Id -External $stageExternal -Settings $Settings -Sticky:$Sticky -Cpu $Cpu -Memory $Memory -WorkloadProfileName $script:workloadProfile -MinReplicas $MinReplicas -Tags $Tags
             $app = Invoke-SIManagementArmWrite -Method PUT -Path $path -Body $body
         }
     } else {
@@ -485,11 +495,17 @@ function New-Settings($Identity, [switch]$Web) {
     }
     return $s
 }
-$webApp = Set-ContainerApp -Name $AppName -FullImage ('{0}/{1}' -f $loginServer, $image) -Identity $webId -Settings (New-Settings $webId -Web) -Sticky -Cpu $Cpu -Memory $Memory
+# WEBAPP-ONDEMAND-1: 24 x 7 (min 1) unless the install chose on demand (min 0 + an HTTP scale rule); a given choice is recorded as
+# the tag invardia-webapp-alwayson so every update keeps it (an existing app's replicas are the update's step 8d)
+$webMin = if ($WebAppAlwaysOn -eq 'false') { 0 } else { 1 }
+$webTags = if ($WebAppAlwaysOn) { @{ 'invardia-webapp-alwayson' = $WebAppAlwaysOn } } else { @{} }
+$webApp = Set-ContainerApp -Name $AppName -FullImage ('{0}/{1}' -f $loginServer, $image) -Identity $webId -Settings (New-Settings $webId -Web) -Sticky -Cpu $Cpu -Memory $Memory -MinReplicas $webMin -Tags $webTags
 $fqdn = Get-AppFqdn $webApp $AppName
 $mcpApp = $null; $mcpFqdn = $null
 if (-not $NoMcp) {
-    $mcpApp = Set-ContainerApp -Name $McpAppName -FullImage ('{0}/{1}' -f $loginServer, $mcpImage) -Identity $mcpId -Settings (New-Settings $mcpId) -Cpu $McpCpu -Memory $McpMemory -AppIngress Internal
+    # #1510: the MCP server runs only while AI is on (SI_EnableAI) -- minimum replicas 1 then, else 0
+    $mcpMin = if ($McpMinReplicas -ge 0) { [Math]::Min(1, $McpMinReplicas) } elseif ("$global:SI_EnableAI".Trim() -match '^(?i)(1|true|on|yes)$') { 1 } else { 0 }
+    $mcpApp = Set-ContainerApp -Name $McpAppName -FullImage ('{0}/{1}' -f $loginServer, $mcpImage) -Identity $mcpId -Settings (New-Settings $mcpId) -Cpu $McpCpu -Memory $McpMemory -AppIngress Internal -MinReplicas $mcpMin
     $mcpFqdn = [string](Get-SIManagementProp $mcpApp @('properties', 'configuration', 'ingress', 'fqdn'))
     if (-not $mcpFqdn) { $mcpFqdn = '{0}.internal.<environment-domain>' -f $McpAppName }
 }

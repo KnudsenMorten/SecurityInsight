@@ -294,6 +294,8 @@ builder.Services.AddSingleton<SI.Management.Web.Guards.IGuardReleaseStore, SI.Ma
 builder.Services.AddSingleton<SI.Management.Web.Collection.IPartialCollections, SI.Management.Web.Collection.SqlPartialCollections>();
 // a source whose newest collection did not complete: the banner on every page, the note on a collection, an export's line
 builder.Services.AddSingleton<SI.Management.Web.Collection.ISourceNotes, SI.Management.Web.Collection.SqlSourceNotes>();
+// 3.1.66 an earlier collection a merge changed and the data sync has not rebuilt yet, and What changed compared with one: the marks
+builder.Services.AddSingleton<SI.Management.Web.Collection.IRebuildMarks, SI.Management.Web.Collection.SqlRebuildMarks>();
 // a data sync is running: one calm line on every page ("the pages show the previous data until it is done")
 builder.Services.AddSingleton<SI.Management.Web.Collection.ISyncNotices, SI.Management.Web.Collection.SqlSyncNotices>();
 // ONE TRUSTED RUN (owner 2026-10-19): which run every page shows -- "Data from the run of ... · a newer run is in progress"
@@ -734,6 +736,8 @@ app.Use(async (ctx, next) =>
     }
     // the request's source notes, for code without services at hand (the Excel export adds them to its info sheet)
     SI.Management.Web.Collection.SourceNoteScope.Current = ctx.RequestServices.GetService<SI.Management.Web.Collection.ISourceNotes>();
+    // 3.1.66 the rebuild marks, for the same export sheet
+    SI.Management.Web.Collection.RebuildMarkScope.Current = ctx.RequestServices.GetService<SI.Management.Web.Collection.IRebuildMarks>();
     await next();
 });
 // #1112: while an update changes the database: the notice at once, before the sign-in or any page reads the database

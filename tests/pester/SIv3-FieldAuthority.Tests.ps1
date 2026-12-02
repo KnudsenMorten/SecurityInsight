@@ -14,7 +14,7 @@
                      Defender for Identity record.
       3. UNKNOWN     a field that cannot be decided is in si_unknown_fields; a factor that reads it (or a date / number that
                      was never read) is in si_rf_unknown, its si_rf_<id> column is null, and it is never a finding -- it
-                     is COUNTED (the CI build's run-log line, Risk Analysis' per-report line)
+                     is COUNTED (the CI build's run-log line; Risk Analysis' per-report line was removed 2026-12-01)
       4. THE REPORTS the stale-password reports read the old_password factor; every report reads an undecided sign-in or
                      password age as null; no report turns a missing value into a finding (guard over the locked YAML)
       5. EXCLUSIONS  a provider recommendation that is a known false positive in a stated situation is left out by a
@@ -28,7 +28,6 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\data-model\SI-CiEnrich.ps1')
     . (Join-Path $script:SIRoot 'engine\data-model\SI-CiBuild.ps1')
     . (Join-Path $script:SIRoot 'engine\data-model\SI-RecommendationExclusions.ps1')
-    . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-UnknownCount.ps1')
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-RecommendationExclusions.ps1')
     $script:Model = Get-SIDataModel
     $script:Cat = $script:Model['field-catalog']
@@ -275,41 +274,20 @@ Describe 'the reports: unknown is never a finding (guard over the locked catalog
     }
 }
 
-Describe 'Risk Analysis says how much it could not judge, per report (#546)' {
-    BeforeAll {
-        $script:Cis = @(
-            [pscustomobject]@{ si_ci_id = 'a'; si_tier = 0; si_rf_unknown = @('old_password'); si_unknown_fields = @('si_password_last_changed') }
-            [pscustomobject]@{ si_ci_id = 'b'; si_tier = 1; si_rf_unknown = '["old_password","never_signed_in"]'; si_unknown_fields = '["si_last_sign_in"]' }
-            [pscustomobject]@{ si_ci_id = 'c'; si_tier = 3; si_rf_unknown = @('old_password'); si_unknown_fields = $null }
-            [pscustomobject]@{ si_ci_id = 'd'; si_tier = 0; si_rf_unknown = $null; si_unknown_fields = $null })
-        $script:Idx = @{ ById = @{ a = $script:Cis[0]; b = $script:Cis[1]; c = $script:Cis[2]; d = $script:Cis[3]; 'alias-of-a' = $script:Cis[0] }; ByName = @{}; Count = 4 }
-    }
-    It 'reads what the query judges, ignoring comments' {
-        $s = Get-RAUnknownSubjects -Query "| where set_has_element(si_rf_p, `"old_password`")`n// set_has_element(si_rf_p, `"no_mfa`")`n| extend X = iff(set_has_element(si_unknown_fields, `"si_last_sign_in`"), long(null), 1)"
-        @($s.Factors) | Should -Be @('old_password')
-        @($s.Fields) | Should -Be @('si_last_sign_in')
-    }
-    It 'counts distinct CIs within the report''s tier scope' {
-        $c = Get-RAUnknownCounts -Index $script:Idx -Factors @('old_password') -Tiers @(0, 1)
-        $c.Total | Should -Be 2
-        $c.By['old_password'] | Should -Be 2
-        (Get-RAUnknownCounts -Index $script:Idx -Factors @('old_password')).Total | Should -Be 3
-        (Get-RAUnknownCounts -Index $script:Idx -Fields @('si_last_sign_in')).By['si_last_sign_in'] | Should -Be 1
-    }
-    It 'the tier scope comes from the scope block; the line names the report and says NOT findings' {
-        @(Get-RAQueryScopeTiers -Query 'let SI_ScopeTiers = dynamic([0, 1]);') | Should -Be @(0, 1)
-        $line = Get-RAUnknownLine -Query "let SI_ScopeTiers = dynamic([0, 1]);`n| where set_has_element(si_rf_p, `"old_password`")" -ReportName 'Identity_PrivilegedUser_StalePassword_Summary' -Index $script:Idx
-        $line | Should -Match '^Identity_PrivilegedUser_StalePassword_Summary: 2 asset\(s\) in scope could not be judged \(value unknown, NOT counted as findings\) -- old_password 2$'
-        Get-RAUnknownLine -Query '| take 1' -ReportName 'X' -Index $script:Idx | Should -BeExactly ''
-    }
-    It 'is wired into the engine after the scope, and the stale-password report judges old_password' {
+# moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- Risk Analysis' per-report
+# "could not be judged" run-log line (RA-UnknownCount.ps1) walked the whole CI index for every report; it is removed. It wrote only
+# a log line: what a report finds is decided by its query, which reads an unknown value as null (the guard above).
+Describe 'Risk Analysis no longer counts the unknown per report; unknown is still never a finding (#546)' {
+    It 'the counter is gone from the engine' {
+        Test-Path (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-UnknownCount.ps1') | Should -BeFalse
         $t = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\risk-analysis\Invoke-RiskAnalysis.ps1'))
-        $t | Should -Match "_shared/RA-UnknownCount.ps1"
-        $t.IndexOf('Get-RAUnknownLine -Query $Query') | Should -BeGreaterThan $t.IndexOf('$raScope = Resolve-RAScopePreamble')
-        @((Get-RAUnknownSubjects -Query (ReportText 'Identity_PrivilegedUser_StalePassword_Summary')).Factors) | Should -Contain 'old_password'
+        $t | Should -Not -Match 'RA-UnknownCount\.ps1|Get-RAUnknownLine'
+    }
+    It 'the stale-password report still judges old_password and reads an unknown age as no finding' {
+        $q = ReportText 'Identity_PrivilegedUser_StalePassword_Summary'
+        $q | Should -Match 'set_has_element\(\s*si_rf_[pc]\s*,\s*"old_password"\s*\)'
     }
 }
-
 Describe 'default exclusion rules for known false positives of a provider recommendation (#546 (5))' {
     BeforeAll {
         $script:Rule = [pscustomobject]@{ id = 'test-synced-password-expiry'; configurationIds = @('scid-9999'); reason = 'the password of a synchronised account is governed by Active Directory'

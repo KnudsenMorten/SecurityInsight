@@ -335,6 +335,8 @@ public sealed class GuestObjectIdsInBackground(GuestObjectIdResolver resolver, I
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // the web app's own timer, never a person: its SQL connections say so (the engine paces only for people, SqlApplicationName)
+        SI.Management.Core.SqlApplicationName.MarkBackground();
         try { await Task.Delay(FirstDelay, stoppingToken); } catch (OperationCanceledException) { return; }
         while (!stoppingToken.IsCancellationRequested)
         {

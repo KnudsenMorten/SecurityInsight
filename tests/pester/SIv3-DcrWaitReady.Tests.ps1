@@ -115,3 +115,55 @@ Describe 'Wait-SIDcrReady: until ready, never a fixed give-up' {
         $src | Should -Match ([regex]::Escape("is not ready in the target resource group -- {1}"))
     }
 }
+
+Describe 'RUN-WEIGHT-1 (3.1.66): the audit tables (schema catalog, tag activity) wait only when the schema changed' {
+    # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- was a fixed
+    # 15 s sleep and a full DCE / DCR re-list after the table / rule step on EVERY run of Invoke-SchemaOutput / Invoke-Tagging
+    BeforeAll {
+        . ([scriptblock]::Create((([System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'engine\asset-profiling\stages\Invoke-Output.ps1'), [ref]$null, [ref]$null)).FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-SIOutputSchemaChangeNeeded' }, $true) | Select-Object -First 1).Extent.Text))
+    }
+    BeforeEach { $script:Pauses.Clear(); $script:Lines.Clear() }
+    It 'the audit rule decides "changed" exactly as the output stage does (<O>)' -ForEach @(
+        @{ O = 'table SI_SchemaCatalog_CL and rule dcr-x: every column is declared' }
+        @{ O = 'Existing table+DCR already match schema -- no create/update needed.' }
+        @{ O = 'data collection rule dcr-x: created on endpoint e with 12 column(s)' }
+        @{ O = 'Step 3 threw a terminating exception: AuthorizationFailed' }
+        @{ O = '' }
+    ) {
+        Test-SILogSchemaChanged -CreateOutput $O | Should -Be (Test-SIOutputSchemaChangeNeeded -CreateOutput $O)
+    }
+    It 'nothing changed: no wait, no re-list -- the lists read before the step stand' {
+        $n = @{ Relist = 0; Wait = 0 }
+        $r = Sync-SIAuditDcrAfterSchema -CreateOutput 'table T_CL and rule dcr-x: every column is declared' -DcrName 'dcr-x' `
+                -Relist { param($s) $n.Relist++; $script:Ok } -Wait { param($d, $p) $n.Wait++; @{ Ready = $true } } -Log $script:LogSeam
+        $r.Changed | Should -BeFalse; $r.Ready | Should -BeTrue; $r.Waited | Should -Be 0
+        $n.Relist | Should -Be 0; $n.Wait | Should -Be 0
+    }
+    It 'the schema changed: the rule is waited for until ready, every read re-lists (no fixed sleep first)' {
+        $rlAnswers = @($null, @{ ImmutableId = ''; State = 'Creating' }, $script:Ok); $rlState = @{ i = 0; scopes = (New-Object System.Collections.Generic.List[string]) }
+        $relist = { param($s) $rlState.scopes.Add([string]$s); $x = $rlAnswers[[Math]::Min($rlState.i, $rlAnswers.Count - 1)]; $rlState.i++; $x }
+        $wait = { param($d, $p, $o, $loc, $lg) Wait-SIDcrReady -DcrName $d -Probe $p -CreateOutput $o -Location $loc -Log $lg -Sleep $script:SleepSeam }
+        $r = Sync-SIAuditDcrAfterSchema -CreateOutput 'data collection rule dcr-x: created on endpoint e with 3 column(s)' -DcrName 'dcr-x' -ScopePrefix 'tag' -Relist $relist -Wait $wait -Log $script:LogSeam
+        $r.Changed | Should -BeTrue; $r.Ready | Should -BeTrue
+        $rlState.scopes.Count | Should -Be 3
+        $rlState.scopes[0] | Should -Be 'tag-post-create-1'
+        $rlState.scopes[2] | Should -Be 'tag-post-create-3'
+    }
+    It 'a refused create is said and not waited for; the caller still posts as before' {
+        $r = Sync-SIAuditDcrAfterSchema -CreateOutput 'Step 3 threw a terminating exception: AuthorizationFailed' -DcrName 'dcr-x' `
+                -Relist { param($s) $null } -Wait { param($d, $p, $o, $loc, $lg) Wait-SIDcrReady -DcrName $d -Probe $p -CreateOutput $o -Location $loc -Log $lg -Sleep $script:SleepSeam } -Log $script:LogSeam
+        $r.Ready | Should -BeFalse
+        $r.Why | Should -Match 'AuthorizationFailed'
+        $script:Pauses.Count | Should -Be 0
+    }
+    It 'WIRING: both audit stages capture the step''s words, sync through Sync-SIAuditDcrAfterSchema, and still post; the fixed 15 s sleep is gone' {
+        foreach ($p in @(@{ F = 'Invoke-SchemaOutput.ps1'; S = 'schema' }, @{ F = 'Invoke-Tagging.ps1'; S = 'tag' })) {
+            $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot ('engine\asset-profiling\stages\' + $p.F)))
+            $src | Should -Match '\$_schemaOut = \(Update-SILogTableSchema `' -Because $p.F
+            $src | Should -Match ("Sync-SIAuditDcrAfterSchema -CreateOutput \`$_schemaOut -DcrName \`$auditDcr -AuthParams \`$authParams -ScopePrefix '{0}'" -f $p.S) -Because $p.F
+            $src | Should -Not -Match 'Start-Sleep -Seconds 15' -Because $p.F
+            $src | Should -Not -Match "-post-create'" -Because $p.F
+            $src.IndexOf('Sync-SIAuditDcrAfterSchema') | Should -BeLessThan $src.IndexOf('$null = Send-SILogData') -Because "$($p.F) still posts after it"
+        }
+    }
+}

@@ -66,6 +66,9 @@ if (-not (Get-Command -Name Get-SISqlTierTenantCounts -ErrorAction SilentlyConti
     . ([IO.Path]::Combine($PSScriptRoot, 'SI-SqlTier.ps1'))
 }
 
+# #1509 / #1510: THE ONE SIZING RULE (classes, minimums, auto-raise, the override tag) -- the floor below reads its minimums
+if (-not (Get-Command -Name Get-SISizingJobDecision -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SizingRule.ps1')) }
+
 # The bands a job moves through (Container Apps consumption pairs). Level 0 = the job kind's own default (below 4 GiB).
 $script:SIJobSizeBands = @{
     1 = [pscustomobject]@{ Cpu = '2.0'; Memory = '4.0Gi'; Text = '2 CPU / 4 GiB' }
@@ -712,14 +715,17 @@ function Get-SIJobFloorChange {
     $name = [string]$Job.name
     $cur = Get-SIJobCurrentSize -Job $Job
     $was = '{0} CPU / {1}, {2}' -f $cur.Cpu.ToString('0.0#', $inv), $cur.Memory, (Format-SIJobTimeout -Seconds $cur.ReplicaTimeout)
-    $fCpu = 2.0; $fMem = 4.0
-    # OPEN-27 (owner 2026-11-04: "heavy jobs start 4/8"; 2026-11-04 night at a large private install whose every job ran
-    # 2 CPU / 4 GiB: "you should size bigger. that is too small"): the HEAVY jobs -- the collections, correlation, Risk
-    # Analysis and its workers, the data sync, vulnerabilities -- are raised to at least 4 CPU / 8 GiB on every update; the
-    # light ones (runner, heartbeat, mail, support, ...) keep 2 CPU / 4 GiB. Never lowers a job.
+    # #1510 (owner 2026-11-29, framework SIZING-1): THE FLOOR IS THE SIZING RULE'S MINIMUM (setup\_shared\SI-SizingRule.ps1) --
+    # the old fixed floor (every job 2 CPU / 4 GiB, a heavy one 4 / 8, OPEN-27) is REPLACED: a tiny 5- / 15-minute job 0.5 / 1,
+    # a heavy job 2 / 4 (its start size by tenant size, its measured size and the auto-raise are the rule's step 8g), every
+    # other job 2 / 4. A job with a valid override tag keeps its size here (only its run limit is looked at). Never lowers.
     $heavy = ($null -ne (Get-SIJobSizingEngine -JobName $name)) -or ($name -match '(?i)^caj-si-raworker-')
-    if ($heavy) { $fCpu = 4.0; $fMem = 8.0 }
-    if ($name -like '*-producer') {
+    $fCpu = 2.0; $fMem = 4.0
+    $klass = if (Get-Command -Name Get-SISizingJobClass -ErrorAction SilentlyContinue) { Get-SISizingJobClass -JobName $name } else { $null }
+    if ($klass) { $mn = @((Get-SISizingConfig).Ladder)[(Get-SISizingJobLimits -Class $klass).Min]; $fCpu = [double]$mn.Cpu; $fMem = [double]$mn.MemGi }
+    $ovr = if (Get-Command -Name ConvertFrom-SISizingOverride -ErrorAction SilentlyContinue) { ConvertFrom-SISizingOverride -Value (Get-SISizingTag -Resource $Job -Name (Get-SISizingConfig).OverrideTag) } else { $null }
+    if ($ovr -and $ovr.Ok) { $fCpu = 0.0; $fMem = 0.0 }
+    if ($name -like '*-producer' -and -not ($ovr -and $ovr.Ok)) {
         $single = @(@($AllJobs) | Where-Object { $_ -and [string]$_.name -eq ($name -replace '-producer$', '') }) | Select-Object -First 1
         if ($single) { $s = Get-SIJobCurrentSize -Job $single; $fCpu = [Math]::Max($fCpu, [double]$s.Cpu); $fMem = [Math]::Max($fMem, [double]$s.MemoryGi) }
     }
@@ -728,7 +734,7 @@ function Get-SIJobFloorChange {
     $sizeUp = ($cur.Cpu -lt $fCpu -or $cur.MemoryGi -lt $fMem)
     if ($sizeUp) {
         if ($nMem -lt 2 * $nCpu) { $nMem = 2 * $nCpu }   # a consumption pair: memory = 2 x CPU
-        $reasons.Add($(if ($heavy) { 'a heavy job runs with at least 4 CPU / 8 GiB' } else { 'every job runs with at least 2 CPU / 4 GiB' }))
+        $reasons.Add(('a {0} job runs with at least {1} CPU / {2} GiB' -f $(if ($klass) { $klass } elseif ($heavy) { 'heavy' } else { 'light' }), $fCpu.ToString('0.0#', $inv), $fMem.ToString('0.#', $inv)))
     }
     # the run limit
     $limit = [int](Get-SIJobRunLimit); $nTo = [int]$cur.ReplicaTimeout; $kept = ''
@@ -897,6 +903,10 @@ function Invoke-SIJobSizing {
     $arm = 'https://management.azure.com/'
     $flowDone = @(Invoke-SIFlowJobRunLimit -Rest $Rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Jobs $Jobs -Globals $Globals -WhatIf:$WhatIf)
     $sized = @(@($Jobs) | Where-Object { $_ -and (Get-SIJobSizingEngine -JobName ([string]$_.name)) })
+    # #1510: a job the sizing rule manages (its mark si-sizing: sized from its measurements / an auto-raise) or the customer
+    # pinned (a valid override tag) is left to the rule (step 8g) -- the tenant-count raise here would undo a measured size
+    # (the counts are still read for them: the rule's tenant band comes from this step)
+    $ruleManaged = { param($job) [bool]((Get-Command -Name Test-SISizingRuleManaged -ErrorAction SilentlyContinue) -and (Test-SISizingRuleManaged -Job $job)) }
     if (-not $sized.Count) {
         $lines.Add('job size: no collection, CI build or Risk Analysis job in this install -- nothing to size')
         foreach ($f in $flowDone) { $results.Add($f); $lines.Add([string]$f.Line) }
@@ -950,6 +960,10 @@ function Invoke-SIJobSizing {
         $rhRows = @(& $la (Get-SIJobSizingKql -Kind RunHealthRows))
         foreach ($j in $sized) {
             $name = [string]$j.name; $e = Get-SIJobSizingEngine -JobName $name
+            if (& $ruleManaged $j) {
+                $lines.Add(('job size: {0} is sized by the sizing rule (its measured size, an auto-raise or its override tag) -- not by the tenant''s counts' -f $name))
+                $results.Add([pscustomobject]@{ Job = $name; Action = 'keep'; Line = '' }); continue
+            }
             try {
                 $cur = Get-SIJobCurrentSize -Job $j
                 # the job's executions: how its LAST run ended (CPU and memory go up one band after an out-of-memory run or a
@@ -990,7 +1004,8 @@ function Invoke-SIJobSizing {
         $lines.Add(('job size: not checked ({0}) -- the update goes on; the next update tries again' -f $_.Exception.Message))
     }
     foreach ($f in $flowDone) { $results.Add($f); $lines.Add([string]$f.Line) }
-    [pscustomobject]@{ Results = $results.ToArray(); Lines = $lines.ToArray(); CountsFrom = $cnt.From }
+    # Counts (#1510): the tenant's counts this step read -- the sizing rule's band (step 8g) comes from them
+    [pscustomobject]@{ Results = $results.ToArray(); Lines = $lines.ToArray(); CountsFrom = $cnt.From; Counts = $cnt.Counts }
 }
 
 # THE WEB APP'S SIZE. What setup gives a new install (pro-management/deploy/Deploy-SIManagement.ps1 -Cpu / -Memory), and what
@@ -1002,10 +1017,22 @@ function Invoke-SIJobSizing {
 # that default less the sign-in front's share); any other larger size is the customer's and is kept. A size the customer set
 # (SI_Bootstrap_WebAppCpu / SI_Bootstrap_WebAppMemory) wins in both directions. Only the web app's own container (the first) is
 # sized: the sign-in front sidecar (0.25 CPU / 0.5 GiB) and the MCP server keep theirs.
-$script:SIWebAppCpu = 2.0
-$script:SIWebAppMemoryGi = 4.0
-# the product's own earlier defaults that the update lowers (CPU, GiB) -- the 4 / 8 of 2026-10-12, alone or behind the front
-$script:SIWebAppEarlierDefaults = @(@(4.0, 8.0), @(3.75, 7.5))
+# 1 CPU / 2 GiB since #1510 (owner 2026-11-29, approved from internal's measurement: "web app 1 CPU / 2 GiB"). Its minimum
+# replicas follow WebAppAlwaysOn (below). A web app tagged invardia-sizing-override (setup\_shared\SI-SizingRule.ps1) keeps its size.
+$script:SIWebAppCpu = 1.0
+$script:SIWebAppMemoryGi = 2.0
+# the product's own earlier defaults that the update lowers (CPU, GiB) -- the 4 / 8 of 2026-10-12, alone or behind the front,
+# and the 2 / 4 of 2026-10-18
+$script:SIWebAppEarlierDefaults = @(@(4.0, 8.0), @(3.75, 7.5), @(2.0, 4.0))
+# the web app's minimum replicas: the setting WebAppAlwaysOn (framework WEBAPP-ONDEMAND-1, owner 2026-11-29:
+# "customers can decide to enable/disable the web app 24x7 or let it start on demand ... on demand by default"), recorded on the
+# app as the tag invardia-webapp-alwayson. true = 1 (24 x 7), false = 0 (on demand: an HTTP scale rule starts a replica).
+# THE DEFAULT STAYS 24 x 7 IN THIS BUILD: the web app still runs background work (the management report and Get Started
+# reminder schedulers, the support grant sweep, the guest lookup -- #1510 inventory) that must move into a job before an
+# install may go on demand by default. Flip SIWebAppAlwaysOnDefault to $false (the ONLY place) once that move has shipped.
+$script:SIWebAppAlwaysOnDefault = $true
+$script:SIWebAppAlwaysOnTag = 'invardia-webapp-alwayson'
+$script:SIWebAppMinReplicas = 1
 # what one revision of a Consumption container app may hold (all its containers together)
 $script:SIWebAppMaxCpu = 4.0
 $script:SIWebAppMaxMemoryGi = 8.0
@@ -1037,6 +1064,25 @@ function Get-SIWebAppSizeSetting {
     [pscustomobject]@{ Set = $true; Cpu = $c; MemoryGi = $m; Note = '' }
 }
 
+function Resolve-SIWebAppAlwaysOn {
+    <#
+        PURE (WEBAPP-ONDEMAND-1). Does the web app run 24 x 7? -Setting: WebAppAlwaysOn (the Settings page, the install
+        parameter, the support script); -Tag: the app's tag invardia-webapp-alwayson. The setting when it is set, else the
+        tag, else the product's default ($script:SIWebAppAlwaysOnDefault). A value that is not true / false is ignored, said.
+        Returns @{ On; MinReplicas; Source = setting | tag | default; Note }.
+    #>
+    param([AllowNull()]$Setting, [AllowNull()][string]$Tag = '')
+    $parse = { param($v) $t = "$v".Trim().Trim('"').ToLowerInvariant(); if ($t -in @('true', '1', 'on', 'yes', '$true')) { $true } elseif ($t -in @('false', '0', 'off', 'no', '$false')) { $false } else { $null } }
+    $note = ''
+    $s = & $parse $Setting
+    if ($null -ne $s) { return [pscustomobject]@{ On = [bool]$s; MinReplicas = $(if ($s) { 1 } else { 0 }); Source = 'setting'; Note = '' } }
+    if ("$Setting".Trim()) { $note = ("WebAppAlwaysOn = '{0}' is not true / false -- ignored" -f "$Setting".Trim()) }
+    $t = & $parse $Tag
+    if ($null -ne $t) { return [pscustomobject]@{ On = [bool]$t; MinReplicas = $(if ($t) { 1 } else { 0 }); Source = 'tag'; Note = $note } }
+    $d = [bool]$script:SIWebAppAlwaysOnDefault
+    [pscustomobject]@{ On = $d; MinReplicas = $(if ($d) { 1 } else { 0 }); Source = 'default'; Note = $note }
+}
+
 function New-SIWebAppSizePatchBody {
     <#
         PURE. The ARM PATCH body that sizes a container app's web container (-App: ARM shape, as just read; the FIRST container):
@@ -1049,8 +1095,10 @@ function New-SIWebAppSizePatchBody {
         is lowered to it, any other larger size is the customer's and kept. All containers together stay within one revision's
         4 CPU / 8 GiB (the web container gives up what the others take). $null when nothing changes.
     #>
+    # -KeepSize (#1510): the app's override tag holds its size -- only the minimum replicas are looked at; -NoMinReplicas: an
+    # app that may scale to zero (the MCP app, Invoke-SIMcpAppScale) -- its replicas are not touched here
     param([Parameter(Mandatory)]$App, [Alias('MinCpu')][double]$Cpu = $script:SIWebAppCpu, [Alias('MinMemoryGi')][double]$MemoryGi = $script:SIWebAppMemoryGi,
-          [switch]$CustomerSet)
+          [switch]$CustomerSet, [switch]$KeepSize, [switch]$NoMinReplicas, [ValidateRange(0, 1)][int]$MinReplicas = $script:SIWebAppMinReplicas)
     # (the current size is $have / $haveMem: PowerShell names are case-insensitive, $cpu would overwrite -Cpu)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $tpl = ConvertTo-Json -InputObject $App.properties.template -Depth 60 | ConvertFrom-Json
@@ -1070,8 +1118,31 @@ function New-SIWebAppSizePatchBody {
         $oMem += ConvertTo-SIJobMemoryGi ([string]$o.resources.memory)
     }
     $tCpu = [Math]::Max(0.25, [Math]::Min($Cpu, $script:SIWebAppMaxCpu - $oCpu)); $tMem = [Math]::Max(0.5, [Math]::Min($MemoryGi, $script:SIWebAppMaxMemoryGi - $oMem))
-    if ($CustomerSet) {
-        if ($have -eq $tCpu -and $haveMem -eq $tMem) { return $null }
+    # #1510 / WEBAPP-ONDEMAND-1: the web app's minimum replicas follow WebAppAlwaysOn (-MinReplicas: 1 = 24 x 7, 0 = on demand,
+    # with an HTTP scale rule so a request starts a replica) -- set with or without a size change
+    $scaleFix = $false
+    if (-not $NoMinReplicas) {
+        $mr = 0; if ($tpl.PSObject.Properties['scale'] -and $tpl.scale -and $tpl.scale.PSObject.Properties['minReplicas'] -and $null -ne $tpl.scale.minReplicas) { $mr = [int]$tpl.scale.minReplicas }
+        if (-not ($tpl.PSObject.Properties['scale'] -and $tpl.scale)) { $tpl | Add-Member -NotePropertyName scale -NotePropertyValue ([pscustomobject]@{}) -Force }
+        if ($mr -ne $MinReplicas) {
+            $scaleFix = $true
+            $tpl.scale | Add-Member -NotePropertyName minReplicas -NotePropertyValue ([int]$MinReplicas) -Force
+            if (-not $tpl.scale.PSObject.Properties['maxReplicas'] -or $null -eq $tpl.scale.maxReplicas -or [int]$tpl.scale.maxReplicas -lt 1) { $tpl.scale | Add-Member -NotePropertyName maxReplicas -NotePropertyValue 2 -Force }
+        }
+        if ($MinReplicas -eq 0) {
+            $rules = @(); if ($tpl.scale.PSObject.Properties['rules'] -and $tpl.scale.rules) { $rules = @($tpl.scale.rules | Where-Object { $_ }) }
+            if (-not @($rules | Where-Object { $_.PSObject.Properties['http'] -and $_.http }).Count) {
+                $scaleFix = $true
+                $rules += [pscustomobject]@{ name = 'http-on-demand'; http = [pscustomobject]@{ metadata = [pscustomobject]@{ concurrentRequests = '50' } } }
+                $tpl.scale | Add-Member -NotePropertyName rules -NotePropertyValue ([object[]]$rules) -Force
+            }
+        }
+    }
+    if ($KeepSize) {
+        if (-not $scaleFix) { return $null }
+        $nCpu = $have; $nMem = $haveMem
+    } elseif ($CustomerSet) {
+        if ($have -eq $tCpu -and $haveMem -eq $tMem -and -not $scaleFix) { return $null }
         $nCpu = $tCpu; $nMem = $tMem
     } elseif ($have -lt $tCpu -or $haveMem -lt $tMem) {
         # raise: the larger of now and the rule, as a pair Container Apps takes
@@ -1081,7 +1152,8 @@ function New-SIWebAppSizePatchBody {
     } elseif (($have -gt $tCpu -or $haveMem -gt $tMem) -and @($script:SIWebAppEarlierDefaults | Where-Object { $have -eq $_[0] -and $haveMem -eq $_[1] }).Count) {
         # lower: the product's own earlier default only
         $nCpu = $tCpu; $nMem = $tMem
-    } else { return $null }
+    } elseif ($scaleFix) { $nCpu = $have; $nMem = $haveMem }
+    else { return $null }
     if (-not $first.PSObject.Properties['resources'] -or -not $first.resources) { $first | Add-Member -NotePropertyName resources -NotePropertyValue ([pscustomobject]@{}) -Force }
     $first.resources | Add-Member -NotePropertyName cpu -NotePropertyValue $nCpu -Force
     $first.resources | Add-Member -NotePropertyName memory -NotePropertyValue ('{0}Gi' -f $nMem.ToString($inv)) -Force
@@ -1105,7 +1177,9 @@ function Invoke-SIWebAppSize {
         Lines }. Never throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
-          [string]$Name = 'ca-si-management', [AllowNull()]$Cpu, [AllowNull()]$Memory, [int]$WaitSeconds = 300, [int]$PollSeconds = 10, [switch]$WhatIf)
+          [string]$Name = 'ca-si-management', [AllowNull()]$Cpu, [AllowNull()]$Memory, [int]$WaitSeconds = 300, [int]$PollSeconds = 10, [switch]$WhatIf,
+          # WEBAPP-ONDEMAND-1: WebAppAlwaysOn ($null / '' = not set: the app's tag, else the product's default)
+          [AllowNull()]$AlwaysOn)
     $lines = New-Object System.Collections.Generic.List[string]
     $uri = 'https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/containerApps/{2}?api-version={3}' -f $SubscriptionId, $ResourceGroup, $Name, $script:SIWebAppArmApi
     try {
@@ -1113,11 +1187,41 @@ function Invoke-SIWebAppSize {
         if ($want.Note) { $lines.Add(('web app size: {0}' -f $want.Note)) }
         $app = Invoke-SIRestJson -Rest $Rest -Uri $uri -AllowNotFound -What ('the web app {0}' -f $Name)
         if (-not $app) { $lines.Add(('web app size: no web app {0} in this install -- nothing to size' -f $Name)); return [pscustomobject]@{ Action = 'none'; Lines = $lines.ToArray() } }
+        # WEBAPP-ONDEMAND-1: 24 x 7 or on demand -- the setting, else the app's tag, else the default; the tag records it
+        $aoTag = if (Get-Command -Name Get-SISizingTag -ErrorAction SilentlyContinue) { Get-SISizingTag -Resource $app -Name $script:SIWebAppAlwaysOnTag } else { '' }
+        $ao = Resolve-SIWebAppAlwaysOn -Setting $AlwaysOn -Tag $aoTag
+        if ($ao.Note) { $lines.Add(('web app: WARNING: {0}' -f $ao.Note)) }
+        $aoVal = $ao.On.ToString().ToLowerInvariant()
+        # the tag records a choice that was SET (the setting); the product's default writes no tag
+        $writeTag = ($ao.Source -eq 'setting' -and $aoTag -ne $aoVal)
+        if ($ao.Source -ne 'default') { $lines.Add(('web app: {0} runs {1} (WebAppAlwaysOn {2}, from the {3})' -f $Name, $(if ($ao.On) { '24 x 7 (one replica always)' } else { 'on demand (no replica while idle; a request starts one)' }), $aoVal, $ao.Source)) }
         $first = @($app.properties.template.containers | Where-Object { $_ }) | Select-Object -First 1
         $cur = '{0} CPU / {1}' -f $first.resources.cpu, $first.resources.memory
-        $whose = if ($want.Set) { 'the size this install set' } else { 'the product''s size' }
-        $body = if ($want.Set) { New-SIWebAppSizePatchBody -App $app -Cpu $want.Cpu -MemoryGi $want.MemoryGi -CustomerSet } else { New-SIWebAppSizePatchBody -App $app }
-        if (-not $body) { $lines.Add(('web app size: {0} runs {1} -- kept ({2})' -f $Name, $cur, $(if ($want.Set) { $whose } else { 'the product''s size, or a size the customer chose' }))); return [pscustomobject]@{ Action = 'keep'; Lines = $lines.ToArray() } }
+        # #1510: the app's override tag (framework SIZING-1) is the customer's size: kept, also below the product's (only its
+        # minimum replicas -- WebAppAlwaysOn -- are looked at); a malformed one is ignored, said
+        $ovTag = if (Get-Command -Name Get-SISizingTag -ErrorAction SilentlyContinue) { Get-SISizingTag -Resource $app -Name (Get-SISizingConfig).OverrideTag } else { '' }
+        $ov = if ($ovTag) { ConvertFrom-SISizingOverride -Value $ovTag } else { $null }
+        if ($ov -and -not $ov.Ok) { $lines.Add(('web app size: WARNING: {0} {1}' -f $Name, $ov.Note)) }
+        $pinned = [bool]($ov -and $ov.Ok)
+        $whose = if ($pinned) { ('its override tag {0} = ''{1}'' (the customer''s size)' -f (Get-SISizingConfig).OverrideTag, $ovTag) } elseif ($want.Set) { 'the size this install set' } else { 'the product''s size' }
+        $mrW = [int]$ao.MinReplicas
+        $body = if ($pinned) { New-SIWebAppSizePatchBody -App $app -KeepSize -MinReplicas $mrW } elseif ($want.Set) { New-SIWebAppSizePatchBody -App $app -Cpu $want.Cpu -MemoryGi $want.MemoryGi -CustomerSet -MinReplicas $mrW } else { New-SIWebAppSizePatchBody -App $app -MinReplicas $mrW }
+        if ($body -and $writeTag) {
+            # the choice's tag in the SAME one PATCH (every tag the app has + invardia-webapp-alwayson)
+            $bo = $body | ConvertFrom-Json
+            $tg = [ordered]@{}; if ($app.PSObject.Properties['tags'] -and $app.tags) { foreach ($p in @($app.tags.PSObject.Properties)) { $tg[$p.Name] = [string]$p.Value } }
+            $tg[$script:SIWebAppAlwaysOnTag] = $aoVal
+            $bo | Add-Member -NotePropertyName tags -NotePropertyValue ([pscustomobject]$tg) -Force
+            $body = ConvertTo-Json -InputObject $bo -Depth 60 -Compress
+            $writeTag = $false
+        }
+        if (-not $body) {
+            if ($writeTag -and -not $WhatIf -and (Get-Command -Name Invoke-SISizingTagWrite -ErrorAction SilentlyContinue)) {
+                $tw = Invoke-SISizingTagWrite -Rest $Rest -Uri $uri -Resource $app -Set @{ $script:SIWebAppAlwaysOnTag = $aoVal }
+                if (-not $tw.Ok) { $lines.Add(('web app: WARNING: its tag {0} was not written ({1}) -- the next update tries again' -f $script:SIWebAppAlwaysOnTag, $tw.Why)) }
+            }
+            $lines.Add(('web app size: {0} runs {1} -- kept ({2})' -f $Name, $cur, $(if ($pinned -or $want.Set) { $whose } else { 'the product''s size, or a size the customer chose' }))); return [pscustomobject]@{ Action = 'keep'; Lines = $lines.ToArray() }
+        }
         $res = ($body | ConvertFrom-Json).properties.template.containers[0].resources
         $to = '{0} CPU / {1}' -f $res.cpu, $res.memory
         $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -1150,6 +1254,148 @@ function Invoke-SIWebAppSize {
         [pscustomobject]@{ Action = $(if ($down) { 'lower' } else { 'raise' }); Lines = $lines.ToArray() }
     } catch {
         $lines.Add(('web app size: {0} could not be checked ({1}) -- the update goes on; the next update tries again' -f $Name, $_.Exception.Message))
+        [pscustomobject]@{ Action = 'failed'; Lines = $lines.ToArray() }
+    }
+}
+
+function New-SIAppScalePatchBody {
+    <#
+        PURE (#1510). The ARM PATCH body that sets a container app's minimum replicas (-MinReplicas) -- its WHOLE template as
+        read (a template PATCH replaces the container list), the revision suffix dropped, the default imageType and the
+        read-only ephemeralStorage left out; the configuration is never sent. $null when the app already has that minimum
+        (a minimum that is not set counts as 0, as Container Apps reads it).
+    #>
+    param([Parameter(Mandatory)]$App, [Parameter(Mandatory)][ValidateRange(0, 1)][int]$MinReplicas)
+    $tpl = ConvertTo-Json -InputObject $App.properties.template -Depth 60 | ConvertFrom-Json
+    if (-not $tpl) { throw 'the app has no template' }
+    $have = 0
+    if ($tpl.PSObject.Properties['scale'] -and $tpl.scale -and $tpl.scale.PSObject.Properties['minReplicas'] -and $null -ne $tpl.scale.minReplicas) { $have = [int]$tpl.scale.minReplicas }
+    if ($have -eq $MinReplicas) { return $null }
+    if (-not ($tpl.PSObject.Properties['scale'] -and $tpl.scale)) { $tpl | Add-Member -NotePropertyName scale -NotePropertyValue ([pscustomobject]@{}) -Force }
+    $tpl.scale | Add-Member -NotePropertyName minReplicas -NotePropertyValue $MinReplicas -Force
+    if (-not $tpl.scale.PSObject.Properties['maxReplicas'] -or $null -eq $tpl.scale.maxReplicas -or [int]$tpl.scale.maxReplicas -lt 1) { $tpl.scale | Add-Member -NotePropertyName maxReplicas -NotePropertyValue 2 -Force }
+    foreach ($c in (@($tpl.containers) + @($tpl.initContainers))) {
+        if (-not $c) { continue }
+        if ($c.PSObject.Properties['imageType'] -and ([string]$c.imageType -in '', 'ContainerImage')) { $c.PSObject.Properties.Remove('imageType') }
+        if ($c.PSObject.Properties['resources'] -and $c.resources -and $c.resources.PSObject.Properties['ephemeralStorage']) { $c.resources.PSObject.Properties.Remove('ephemeralStorage') }
+    }
+    if ($tpl.PSObject.Properties['revisionSuffix']) { $tpl.PSObject.Properties.Remove('revisionSuffix') }
+    ConvertTo-Json -InputObject ([ordered]@{ properties = [ordered]@{ template = $tpl } }) -Depth 60 -Compress
+}
+
+function Invoke-SITickFold {
+    <#
+        THE FOLDED TICK for an EXISTING install (#1510): -Heartbeat = caj-si-heartbeat, -Old = caj-si-signin-methods (ARM shapes
+        as listed; either may be $null).
+          1. the tick's run limit set to its own (Get-SIHeartbeatJobRunLimit, 14 minutes: a hung tick ends before the next is
+             due) -- ONE read-modify-write PATCH of the trigger (size as it is), read back;
+          2. the old job REMOVED -- only when the tick is there and provisioned, and no run of the old job is going on -- ONE
+             ARM DELETE, READ BACK gone (404). Any other job is never touched.
+        -WhatIf: the plan only. Returns @{ Lines; Removed; LimitSet }. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          $Heartbeat, $Old, [switch]$WhatIf, [int]$Polls = 12, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    $lines = New-Object System.Collections.Generic.List[string]
+    $removed = $false; $limitSet = $false
+    $base = 'https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $SubscriptionId, $ResourceGroup
+    try {
+        $want = [int](Get-SIHeartbeatJobRunLimit)
+        if ($Heartbeat) {
+            $hbUri = '{0}/caj-si-heartbeat?api-version={1}' -f $base, $script:SIJobSizePatchApi
+            $cur = Get-SIJobCurrentSize -Job $Heartbeat
+            if ($cur.ReplicaTimeout -gt 0 -and $cur.ReplicaTimeout -ne $want) {
+                if ($WhatIf) { $lines.Add(('the tick: caj-si-heartbeat would get the run limit {0} (was {1}) -- a hung tick ends before the next one is due (re-run with -Apply)' -f (Format-SIJobTimeout -Seconds $want), (Format-SIJobTimeout -Seconds $cur.ReplicaTimeout))) }
+                else {
+                    $now = Invoke-SIRestJson -Rest $Rest -Uri $hbUri -What 'the job caj-si-heartbeat'
+                    $sz = Get-SIJobCurrentSize -Job $now
+                    if ($sz.Cpu -le 0 -or -not $sz.Memory) { throw 'the tick''s CPU and memory could not be read -- nothing is written over them' }
+                    $body = New-SIJobSizePatchBody -Job $now -Cpu ($sz.Cpu.ToString('0.0#', [Globalization.CultureInfo]::InvariantCulture)) -Memory ([string]$sz.Memory) -ReplicaTimeout $want
+                    $r = & $Rest 'PATCH' $hbUri $body 'https://management.azure.com/' @{ 'Content-Type' = 'application/json' }
+                    if (-not ($r -and [int]$r.Status -ge 200 -and [int]$r.Status -lt 300)) { $lines.Add(('the tick: WARNING: caj-si-heartbeat''s run limit was NOT set ({0}) -- the next update tries again' -f (Format-SIRestFailure -Response $r))) }
+                    else {
+                        $back = Invoke-SIRestJson -Rest $Rest -Uri $hbUri -What 'the job caj-si-heartbeat'
+                        if ([int](Get-SIJobCurrentSize -Job $back).ReplicaTimeout -eq $want) { $limitSet = $true; $lines.Add(('the tick: caj-si-heartbeat has the run limit {0} (read back) -- a hung tick ends before the next one is due' -f (Format-SIJobTimeout -Seconds $want))) }
+                        else { $lines.Add('the tick: WARNING: caj-si-heartbeat does not read back its new run limit -- the next update checks again') }
+                    }
+                }
+            }
+        }
+        if (-not $Old) { return [pscustomobject]@{ Lines = $lines.ToArray(); Removed = $false; LimitSet = $limitSet } }
+        if (-not $Heartbeat -or [string]$Heartbeat.properties.provisioningState -notin @('', 'Succeeded')) {
+            $lines.Add('the tick: caj-si-signin-methods is kept -- the tick caj-si-heartbeat is not there (or not ready) to read the sign-in methods; the next update looks again')
+            return [pscustomobject]@{ Lines = $lines.ToArray(); Removed = $false; LimitSet = $limitSet }
+        }
+        $ex = @(); try { $ex = @(Get-SIRestList -Rest $Rest -Uri ('{0}/caj-si-signin-methods/executions?api-version={1}' -f $base, $script:SIJobSizeArmApi) -What 'the executions of caj-si-signin-methods') } catch { $ex = $null }
+        if ($null -eq $ex) { $lines.Add('the tick: caj-si-signin-methods is kept this time -- its runs could not be read; the next update tries again'); return [pscustomobject]@{ Lines = $lines.ToArray(); Removed = $false; LimitSet = $limitSet } }
+        $running = @($ex | Where-Object { $_ -and [string]$_.properties.status -in @('Running', 'Processing', 'Pending') })
+        if ($running.Count) { $lines.Add(('the tick: caj-si-signin-methods is kept this time -- its run {0} is going on (never stopped); the next update removes it' -f [string]$running[0].name)); return [pscustomobject]@{ Lines = $lines.ToArray(); Removed = $false; LimitSet = $limitSet } }
+        if ($WhatIf) { $lines.Add('the tick: caj-si-signin-methods would be removed -- the tick caj-si-heartbeat reads the sign-in methods now (re-run with -Apply)'); return [pscustomobject]@{ Lines = $lines.ToArray(); Removed = $false; LimitSet = $limitSet } }
+        $oldUri = '{0}/caj-si-signin-methods?api-version={1}' -f $base, $script:SIJobSizePatchApi
+        $d = & $Rest 'DELETE' $oldUri $null 'https://management.azure.com/' @{}
+        if (-not ($d -and ([int]$d.Status -ge 200 -and [int]$d.Status -lt 300 -or [int]$d.Status -eq 404))) {
+            $lines.Add(('the tick: WARNING: caj-si-signin-methods was NOT removed ({0}) -- the next update tries again' -f (Format-SIRestFailure -Response $d)))
+            return [pscustomobject]@{ Lines = $lines.ToArray(); Removed = $false; LimitSet = $limitSet }
+        }
+        for ($i = 0; $i -lt [Math]::Max(1, $Polls); $i++) {
+            $g = & $Rest 'GET' $oldUri $null 'https://management.azure.com/' @{}
+            if ($g -and [int]$g.Status -eq 404) { $removed = $true; break }
+            & $Sleep 10
+        }
+        if ($removed) { $lines.Add('the tick: caj-si-signin-methods removed (read back: gone) -- the tick caj-si-heartbeat reads the users'' sign-in methods as its second part, every 15 minutes') }
+        else { $lines.Add('the tick: WARNING: caj-si-signin-methods was asked to be removed but still reads back -- the next update checks again') }
+    } catch { $lines.Add(('the tick: not checked ({0}) -- the next update tries again' -f $_.Exception.Message)) }
+    [pscustomobject]@{ Lines = $lines.ToArray(); Removed = $removed; LimitSet = $limitSet }
+}
+
+function Test-SIAiOn {
+    <# PURE (#1510). Is AI on for this install? SI_EnableAI (the one AI switch of the Settings page): true / on / 1 / yes. #>
+    param([AllowNull()]$Value)
+    [bool]("$Value".Trim().Trim('"') -match '^(?i)(1|true|on|yes|\$true)$')
+}
+
+function Invoke-SIMcpAppScale {
+    <#
+        Every update (#1510, coordinator 2026-11-29: "MCP app only when AI is on"): the MCP app (-Name, a container app in
+        -ResourceGroup) runs only while AI is on (-AiOn: SI_EnableAI) -- minimum replicas 1 while on, 0 while off (it then
+        still answers a request after a cold start; nothing is removed), back to 1 when AI is turned on. ONE read-modify-write
+        PATCH of its template, READ BACK. An app with a valid invardia-sizing-override keeps what it has. No such app: nothing.
+        -WhatIf: the plan only. Returns @{ Action = set | keep | none | plan | failed; Lines }. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [string]$Name = 'ca-si-mcp', [bool]$AiOn = $false, [int]$WaitSeconds = 300, [int]$PollSeconds = 10, [switch]$WhatIf)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $uri = 'https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/containerApps/{2}?api-version={3}' -f $SubscriptionId, $ResourceGroup, $Name, $script:SIWebAppArmApi
+    $want = if ($AiOn) { 1 } else { 0 }
+    $why = if ($AiOn) { 'AI is on -- it runs (one replica)' } else { 'AI is off -- no replica while idle; a request still starts one' }
+    try {
+        $app = Invoke-SIRestJson -Rest $Rest -Uri $uri -AllowNotFound -What ('the MCP app {0}' -f $Name)
+        if (-not $app) { $lines.Add(('MCP app: no {0} in this install -- nothing to do' -f $Name)); return [pscustomobject]@{ Action = 'none'; Lines = $lines.ToArray() } }
+        $ov = ConvertFrom-SISizingOverride -Value (Get-SISizingTag -Resource $app -Name (Get-SISizingConfig).OverrideTag)
+        if ($ov -and $ov.Ok) { $lines.Add(('MCP app: {0} keeps its replicas -- its override tag {1} is the customer''s choice' -f $Name, (Get-SISizingConfig).OverrideTag)); return [pscustomobject]@{ Action = 'keep'; Lines = $lines.ToArray() } }
+        $body = New-SIAppScalePatchBody -App $app -MinReplicas $want
+        if (-not $body) { $lines.Add(('MCP app: {0} has minimum replicas {1} -- kept ({2})' -f $Name, $want, $why)); return [pscustomobject]@{ Action = 'keep'; Lines = $lines.ToArray() } }
+        if ($WhatIf) { $lines.Add(('MCP app: {0} would get minimum replicas {1} -- {2} (re-run with -Apply)' -f $Name, $want, $why)); return [pscustomobject]@{ Action = 'plan'; Lines = $lines.ToArray() } }
+        $r = & $Rest 'PATCH' $uri $body 'https://management.azure.com' @{ 'Content-Type' = 'application/json' }
+        if (-not ($r -and [int]$r.Status -ge 200 -and [int]$r.Status -lt 300)) {
+            $lines.Add(('MCP app: WARNING: {0} was NOT set to minimum replicas {1} ({2}) -- the next update tries again' -f $Name, $want, (Format-SIRestFailure -Response $r)))
+            return [pscustomobject]@{ Action = 'failed'; Lines = $lines.ToArray() }
+        }
+        # read back: the new revision provisioned, the minimum what was written
+        $now = $null; $deadline = [datetime]::UtcNow.AddSeconds([Math]::Max(0, $WaitSeconds))
+        do {
+            try { $now = Invoke-SIRestJson -Rest $Rest -Uri $uri -What ('the MCP app {0}' -f $Name) } catch { $now = $null }
+            if ($now -and [string]$now.properties.provisioningState -in 'Succeeded', 'Failed', 'Canceled') { break }
+            if ($PollSeconds -gt 0) { Start-Sleep -Seconds $PollSeconds }
+        } while ([datetime]::UtcNow -lt $deadline)
+        $got = 0; try { if ($null -ne $now.properties.template.scale.minReplicas) { $got = [int]$now.properties.template.scale.minReplicas } } catch { $got = -1 }
+        if ($got -ne $want) {
+            $lines.Add(('MCP app: WARNING: {0} reads back minimum replicas {1}, not {2} -- the next update checks again' -f $Name, $got, $want))
+            return [pscustomobject]@{ Action = 'failed'; Lines = $lines.ToArray() }
+        }
+        $lines.Add(('MCP app: {0} set to minimum replicas {1} and read back -- {2}' -f $Name, $want, $why))
+        [pscustomobject]@{ Action = 'set'; Lines = $lines.ToArray() }
+    } catch {
+        $lines.Add(('MCP app: {0} could not be checked ({1}) -- the update goes on; the next update tries again' -f $Name, $_.Exception.Message))
         [pscustomobject]@{ Action = 'failed'; Lines = $lines.ToArray() }
     }
 }

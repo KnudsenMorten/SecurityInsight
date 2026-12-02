@@ -454,7 +454,9 @@ function Invoke-SIUpdaterPartitionStep {
         # the install's lock beaten before every range (the stop seam is asked there); a beat that fails never stops the step
         # by itself -- the deadline does
         $beat = { if (Get-Command -Name Invoke-SIUpdaterLockBeat -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterLockBeat -What 'the collection partitions' -Force }; '' }
-        $r = Invoke-SIPartitionHousekeeping -Invoke $Store.Invoke -DeadlineUtc $dl -Keep $kp -Log $Log -BatchSize $BatchSize -ShouldStop $beat -Holder ('caj-si-updater:' + [guid]::NewGuid().ToString('n').Substring(0, 8)) -Compress $false
+        # 3.1.67 HIST-NEWEST-1 (review A M1): the history's idle retire is never made in an update (its own copy may predate -Retire)
+        $siHkRetire = @{}; if ((Get-Command -Name Invoke-SIPartitionHousekeeping).Parameters.ContainsKey('Retire')) { $siHkRetire['Retire'] = $false }
+        $r = Invoke-SIPartitionHousekeeping -Invoke $Store.Invoke -DeadlineUtc $dl -Keep $kp -Log $Log -BatchSize $BatchSize -ShouldStop $beat -Holder ('caj-si-updater:' + [guid]::NewGuid().ToString('n').Substring(0, 8)) -Compress $false @siHkRetire
         & $Log ('partitions: {0} in this update -- {1} retired collection(s) left by their partition{2}' -f $(switch ([string]$r.Status) { 'done' { 'everything that waited is done' } 'progress' { 'a part done, the next update or idle window goes on' } 'nothing' { 'nothing waited' } default { 'a part did not finish' } }), @($r.Removed).Count, $(if ($r.Status -eq 'failed') { ' (the update goes on; the paced removal goes on as before)' } else { '' }))
         return $r
     } catch { & $Log ('partitions: not run in this update ({0}) -- the update goes on; old collections are removed a little at a time' -f $_.Exception.Message); return $null }

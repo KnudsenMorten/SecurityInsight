@@ -36,7 +36,7 @@
       locked model files), the #1318 typing statement's fingerprint, the template set in force with the customer's
       overrides, and the solution settings that change what the build writes; NOT the version: an update that leaves all of
       them as they were is built from what changed as usual, an update that moves one is a full build, and the run says
-      which part moved); the weekly full build is due -- ONLY when the rolling full check could not run (#1331, below);
+      which part moved);
       the phase's own reasons.
       #1479 (SCALE-3), with the one model on (SI_Data_OneModel, the default): the phase's fingerprint is what THE PHASE reads
       (its statements and lists) -- not the build fingerprint, whose parts reach a phase only through the finding's row, which
@@ -44,13 +44,12 @@
       (sidata.ChangedSetReportPrint): a release that changes one report's template builds that report's findings in full and
       carries the rest; one that changes nothing a phase reads builds nothing in full beyond the checks below. Off: as above.
 
-    THE ROLLING FULL CHECK (#1331, SCALE-3 track D; on top of the ~10 % random sample): every quick build also builds IN FULL
-    and compares one seventh of ALL CIs -- a CI's part is fixed (SHA-256 of its AssetKey, first 3 bytes, mod 7: the same part
-    every run), the run's part is the next one after the part of the phase's last finished run (0 after none, recorded per
-    run in sidata.ChangedSetRun.RollingSlot and logged). So every CI is built in full and compared at least once in any 7
-    consecutive quick builds. Any difference = the run is built in full before anything is published and the same warning
-    (the fix request) -- exactly as the random sample. The weekly full build stays ONLY as the fallback when the rolling
-    check could not run: the database does not record it yet, or a quick build in the last 7 days ran without it.
+    NO SCHEDULED FULL BUILD (3.1.66, RUN-WEIGHT-1; owner 2026-12-01 "no weekly chk, we do runs daily and fix bugs if found"):
+    the rolling full check of one seventh of all CIs (#1331) and the weekly full build left the run, and so did the sample's
+    compare -- what a phase carries is a function of the finding's own hashed row only (no other table, no current date: the
+    guard tests read every statement of both phases), every rewrite of a hashed column moves a collection mark (the hashes
+    go stale: a full build), and the run keeps its counts (the sampled pairs' compare values, the carried pairs' base rows,
+    the work rows each once). The ~10 % sample is still built in full.
 
     CARRIED, NEVER INFERRED: a finding of the new collection whose hash equals a finding of the base carries THAT finding's
     result (set-based, by id, in ranges); every other finding is built as before. What a phase carries is a pure function of
@@ -490,6 +489,7 @@ function Reset-SIDataChangedSetRunState {
     $script:SIDataChangedSetBuildPrint = $null
     $script:SIDataChangedSetOneModel = $null
     $script:SIDataChangedSetPairsMemo = $null
+    $script:SIDataContextMeasuredFull = @{}
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -848,17 +848,17 @@ LEFT JOIN sidata.FindingHashState AS ns ON ns.CollectionId = CONVERT(int, @Colle
         }
         $lf = & $g 'LastFull'; $now = & $g 'NowUtc'
         if ($null -eq $lf) { $o.Why = 'no full build of this build is recorded'; return [pscustomobject]$o }
-        # #1331 the weekly full build is the FALLBACK only: when the rolling full check could not run
-        $noRoll = & $g 'NoRoll'
-        $rollRan = $roll -and ($null -ne $noRoll) -and ([long]$noRoll -eq 0)
-        if (-not $rollRan -and ([datetime]$now - [datetime]$lf).TotalDays -ge $FullDays) {
-            $o.Why = ('the weekly full build is due (none in the last {0} days, and the rolling full check could not run: {1})' -f $FullDays, $(if (-not $roll) { 'the database does not record it yet' } else { ('{0:N0} quick build(s) of the last {1} days ran without it' -f [long]$noRoll, $FullDays) }))
-            return [pscustomobject]$o
-        }
+        # moved on purpose 2026-12-01 (3.1.66): owner "no weekly chk, we do runs daily and fix bugs if found" / "all must go in"
+        # (RUN-WEIGHT-1) -- the SCHEDULED full builds left the run: the weekly full build (the fallback) and the rolling full build
+        # of one seventh of all CIs (#1331: RollSlot stays $null, the run records none). Safe because what both phases carry is a
+        # function of the finding's own hashed row only -- no other table, no current date (the guard tests in
+        # SIv3-DataChangedSet read every statement of both phases) -- and every rewrite of a finding's hashed columns moves a
+        # collection mark that makes the hashes stale (the writer guard there). A full build happens only on a real trigger,
+        # each one above: nothing published, a hash missing / stale / of another field list, another build or phase fingerprint
+        # (a new model or hash version), no full build of this build recorded, the switch (off / shadow)
         $o.Build = $(if ($Mode -eq 'shadow') { 'shadow' } else { 'changed-set' })
         $o.Why = ('built from what changed since the published collection of {0}' -f (& $fmt $o.BaseTime))
         $o.Seed = $(if ($Seed -ne 0) { $Seed } else { Get-Random -Minimum 1 -Maximum 2147483647 })
-        if ($roll) { $o.RollSlot = Get-SIDataChangedSetNextRollSlot -Last (& $g 'LastSlot') }
     } catch {
         $o.Build = 'full'; $o.Why = ('what changed could not be read ({0})' -f (Get-SIDataChangedSetSafeError $_))
     }
@@ -926,7 +926,9 @@ function Clear-SIDataChangedSetCarry {
 function Clear-SIDataChangedSetOldHashes {
     <# Only the hashes a later run can use are kept: the published collection's and every newer one's; the others go (their
        collections are older than the trusted base, or no longer stored). Never throws. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log = { param($l, $m) })
+    # -StopNow (3.1.68 part 2, the data sync's idle mode): asked before every collection ('' = go on)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$StopNow)
+    $ask = { if (-not $StopNow) { return '' }; $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'stop' }; $w }
     try {
         $old = @(@(& $Invoke @'
 SET NOCOUNT ON;
@@ -936,8 +938,9 @@ WHERE c.CollectionId IS NULL
    OR c.CollectionTime < (SELECT b.CollectionTime FROM sidata.PublishedRun AS p JOIN sidata.Collection AS b ON b.CollectionId = p.DetailedCollectionId WHERE p.Name = N'current');
 '@ @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { [string](Get-SIDataChangedSetRowValue $_ 'CollectionId') })
         foreach ($c in $old) {
+            if (& $ask) { return }
             $null = & $Invoke 'SET NOCOUNT ON; DELETE FROM sidata.FindingHashState WHERE CollectionId = CONVERT(int, @C);' @{ C = $c } 'nonquery'
-            while ([long](& $Invoke 'SET NOCOUNT ON; DELETE TOP (50000) FROM sidata.FindingHash WHERE CollectionId = CONVERT(int, @C); SELECT @@ROWCOUNT;' @{ C = $c } 'scalar') -gt 0) { }
+            while ([long](& $Invoke 'SET NOCOUNT ON; DELETE TOP (50000) FROM sidata.FindingHash WHERE CollectionId = CONVERT(int, @C); SELECT @@ROWCOUNT;' @{ C = $c } 'scalar') -gt 0) { }   # (a collection begun is finished: its state is gone first)
         }
     } catch { & $Log 'INFO' ('what changed: older finding hashes were not cleared this run ({0}) -- the next run does it' -f (Get-SIDataChangedSetSafeError $_)) }
 }
@@ -1040,7 +1043,7 @@ function Get-SIDataChangedSetCountSql {
 function Get-SIDataChangedSetRollText {
     <# PURE. The rolling full check in a few words for the log (-Slot 0..6 or $null, -Cis). #>
     param($Slot, [long]$Cis)
-    if ($null -eq $Slot) { return 'the rolling full check did not run' }
+    if ($null -eq $Slot) { return 'no rolling full check (it left the run in 3.1.66; the ~10 % sample is built in full)' }
     'the rolling full check builds part {0} of {1} of all CIs in full ({2:N0} CI(s) with unchanged findings)' -f ([int]$Slot + 1), [int]$script:SIDataChangedSet.RollParts, $Cis
 }
 
@@ -1110,15 +1113,15 @@ SELECT @@ROWCOUNT;
 "@
         }
         'verify' {
-            $cb = (@($cols | ForEach-Object { 'CONVERT(varbinary(max), b.[{0}])' -f $_ })) -join ', '
-            $cf = (@($cols | ForEach-Object { 'CONVERT(varbinary(max), f.[{0}])' -f $_ })) -join ', '
+            # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- until 3.1.65
+            # every carried finding's columns were compared with its base finding's (EXCEPT over every column). Now a ROW COUNT:
+            # the carried pairs (not sampled) whose finding AND base finding both exist -- the caller wants exactly Carried - Sampled
             @"
 SET NOCOUNT ON;
 SELECT COUNT_BIG(*) FROM sidata.ChangedSetCarry AS k
 JOIN sidata.Finding AS f ON f.CollectionId = k.CollectionId AND f.FindingId = k.FindingId
-LEFT JOIN sidata.Finding AS b ON b.CollectionId = CONVERT(int, @BaseId) AND b.FindingId = k.BaseFindingId
-WHERE $k AND k.Sample = 0
-  AND (b.FindingId IS NULL OR EXISTS (SELECT $cb EXCEPT SELECT $cf));
+JOIN sidata.Finding AS b ON b.CollectionId = CONVERT(int, @BaseId) AND b.FindingId = k.BaseFindingId
+WHERE $k AND k.Sample = 0;
 "@
         }
         'base' {
@@ -1189,7 +1192,11 @@ function Start-SIDataViewContextChangedSet {
           # else is filled again from the start
           [AllowNull()][AllowEmptyString()][string]$ResumeMark,
           # #1479 the one-model switch (SI_Data_OneModel); not given = read once per run
-          $OneModel = $null)
+          $OneModel = $null,
+          # 3.1.66 the measured times say the full fill is cheaper for this collection (Get-SIDataContextPathChoice): a quick
+          # build decided for it is built in full instead (its hashes are still made: it can be the next run's base), and
+          # the findings per CI of the same collection follow (Start-SIDataCiWorkChangedSet)
+          [switch]$PreferFull, [string]$PreferFullWhy = '')
     if ($Mode -notin 'shadow', 'on') { return $null }
     if ($SamplePercent -lt 0) { $SamplePercent = [int]$script:SIDataChangedSet.SamplePercent }
     $st = [ordered]@{ Phase = 'view-context'; Build = 'full'; Why = ''; Mode = $Mode; BaseId = $null; Seed = $null; RunId = $null; Fill = $Fill
@@ -1216,6 +1223,11 @@ function Start-SIDataViewContextChangedSet {
         if ($rm -and $rm.Tail -and $d.Build -in 'shadow', 'changed-set' -and $rm.Build -eq $d.Build -and [string]$rm.BaseId -eq [string]$d.BaseId) { $d.Seed = $rm.Seed }
         if ($read.Count) { $d.Build = 'full'; $d.Why = ('the prepared columns read a field the hash leaves out ({0})' -f ($read -join ', ')) }
         elseif (-not $made) { $d.Build = 'full'; $d.Why = $st.Problem }
+        elseif ($PreferFull -and $d.Build -eq 'changed-set') {
+            $d.Build = 'full'; $d.Why = $(if ($PreferFullWhy) { $PreferFullWhy } else { 'the full fill is the cheaper path, measured' })
+            if ($null -eq $script:SIDataContextMeasuredFull) { $script:SIDataContextMeasuredFull = @{} }
+            $script:SIDataContextMeasuredFull[[string]$CollectionId] = [string]$d.Why
+        }
         $st.Build = $d.Build; $st.Why = $d.Why; $st.BaseId = $d.BaseId; $st.Seed = $d.Seed
         if ($st.Build -in 'shadow', 'changed-set') { $st.RollSlot = $d.RollSlot }
         $st.RunId = Start-SIDataChangedSetRun -Invoke $Invoke -Decision $d -CollectionId $CollectionId
@@ -1237,10 +1249,10 @@ function Start-SIDataViewContextChangedSet {
             $null = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql (Get-SIDataContextCarrySql -List $List -Part base) -Params $pb -Lo $Lo -Hi $Hi -Log $Log
             if ($st.Build -eq 'changed-set') {
                 $null = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql (Get-SIDataContextCarrySql -List $List -Part copy) -Params $pb -Lo $Lo -Hi $Hi -Log $Log
-                # every carried finding now holds exactly its base finding's columns (a base finding gone or rewritten meanwhile = the
-                # collection is built in full: the caller's fill then reads every finding)
-                $bad = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql (Get-SIDataContextCarrySql -List $List -Part verify) -Params $pb -Lo $Lo -Hi $Hi -Log $Log
-                if ($bad -ne 0) { throw ('{0:N0} carried finding(s) do not hold their published finding''s columns' -f $bad) }
+                # every carried finding still has its base finding (a ROW COUNT since 3.1.66, RUN-WEIGHT-1; a base finding gone meanwhile =
+                # the collection is built in full: the caller's fill then reads every finding)
+                $kept = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql (Get-SIDataContextCarrySql -List $List -Part verify) -Params $pb -Lo $Lo -Hi $Hi -Log $Log
+                if ([long]$kept -ne ($st.Carried - $st.Sampled)) { throw ('{0:N0} of {1:N0} carried finding(s) still have their published finding' -f [long]$kept, ($st.Carried - $st.Sampled)) }
                 # the base's compare value of every sampled pair is there (a pair without one would never be compared)
                 $noOut = [long](& $Invoke 'SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sidata.ChangedSetCarry WHERE Phase = 1 AND CollectionId = CONVERT(int, @CollectionId) AND Sample = 1 AND OutHash IS NULL;' @{ CollectionId = [string]$CollectionId } 'scalar')
                 if ($noOut -ne 0) { throw ('{0:N0} sampled finding(s) have no value to be compared with' -f $noOut) }
@@ -1274,23 +1286,12 @@ function Test-SIDataViewContextChangedSet {
           [Parameter(Mandatory)][long]$Lo, [Parameter(Mandatory)][long]$Hi, [scriptblock]$Log = { param($l, $m) })
     $out = [ordered]@{ Compared = 0L; Differences = 0L; Detail = ''; Redo = $false }
     if ($null -eq $State -or $State.Build -notin 'shadow', 'changed-set') { return [pscustomobject]$out }
-    try {
-        $p = @{ CollectionId = [string]$CollectionId; BaseId = [string]$State.BaseId }
-        $out.Compared = $(if ($State.Build -eq 'shadow') { [long]$State.Carried } else { [long]$State.Sampled })
-        $out.Differences = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql (Get-SIDataContextCarrySql -List $List -Part compare) -Params $p -Lo $Lo -Hi $Hi -Log $Log
-        if ($out.Differences -gt 0) {
-            $rows = @(@(& $Invoke (Get-SIDataContextCarrySql -List $List -Part detail) (@{ CollectionId = [string]$CollectionId; BaseId = [string]$State.BaseId; After = [string]($Lo - 1); Upto = [string]$Hi }) 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
-            $out.Detail = Format-SIDataChangedSetDetail -Rows $rows
-            $out.Redo = ($State.Build -eq 'changed-set')
-            & $Log 'WARN' ('context     : collection {0} -- the quick build differed from the full build in {1:N0} of {2:N0} compared finding(s) ({3}) -- {4}' -f $CollectionId, $out.Differences, $out.Compared, $out.Detail, $(if ($out.Redo) { 'the whole collection is built in full now' } else { 'the full build is kept' }))
-        } else {
-            & $Log 'OK' ('context     : collection {0} -- the quick build equals the full build on {1:N0} compared finding(s)' -f $CollectionId, $out.Compared)
-        }
-    } catch {
-        $State.Problem = ('the compare could not run: {0}' -f (Get-SIDataChangedSetSafeError $_))
-        $out.Redo = ($State.Build -eq 'changed-set')
-        & $Log 'WARN' ('context     : collection {0} -- the quick build could not be compared ({1}) -- {2}' -f $CollectionId, (Get-SIDataChangedSetSafeError $_), $(if ($out.Redo) { 'the whole collection is built in full now' } else { 'the full build is kept' }))
-    }
+    # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the sample compare
+    # (every compared pair's columns hashed against its base's) left the run. What is carried is a function of the finding's own
+    # hashed row only (the guard test in SIv3-DataChangedSet reads every statement of the phase); the guards that stay are counts,
+    # made before the fill (Start-SIDataViewContextChangedSet: the missing-OutHash count and the row count). A failed count = the
+    # full build there. The compare itself runs in the tests (Get-SIDataContextCarrySql -Part compare / detail).
+    & $Log 'OK' ('context     : collection {0} -- the quick build carried {1:N0} unchanged finding(s), checked by counts' -f $CollectionId, ([long]$State.Carried - [long]$State.Sampled))
     [pscustomobject]$out
 }
 
@@ -1403,6 +1404,10 @@ function Start-SIDataCiWorkChangedSet {
         if ($om) { $null = Initialize-SIDataChangedSetReportPrint -Invoke $Invoke -CollectionId $CollectionId }
         $d = Resolve-SIDataChangedSetBuild -Invoke $Invoke -Phase 'swap' -CollectionId $CollectionId -Mode $Mode -Fingerprint $fp -SetId $hashSet -Seed $Seed -BuildParts ([string]$BuildPrint.Parts) -OneModel:$om
         if (-not $made) { $d.Build = 'full'; $d.Why = $st.Problem }
+        elseif ($d.Build -eq 'changed-set' -and $script:SIDataContextMeasuredFull -and $script:SIDataContextMeasuredFull.ContainsKey([string]$CollectionId)) {
+            # 3.1.66 the same measured decision as the prepared view columns of this collection (Start-SIDataViewContextChangedSet)
+            $d.Build = 'full'; $d.Why = [string]$script:SIDataContextMeasuredFull[[string]$CollectionId]
+        }
         if ($d.Build -in 'shadow', 'changed-set') {
             # the work table must hold the published collection's rows, whole: its mark, its count, and the index by finding
             $hasIx = [string](& $Invoke "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CiFindingDbWork_FindingId' AND object_id = OBJECT_ID('sidata.CiFindingDbWork')) THEN 1 ELSE 0 END;" @{} 'scalar') -eq '1'
@@ -1471,20 +1476,9 @@ function Complete-SIDataCiWorkChangedSet {
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$State, [Parameter(Mandatory)][long]$CollectionId,
           [Parameter(Mandatory)][long]$Lo, [Parameter(Mandatory)][long]$Hi, [Parameter(Mandatory)][long]$Rows, [scriptblock]$Log = { param($l, $m) })
     $out = [ordered]@{ Compared = 0L; Differences = 0L; Detail = ''; Redo = $false }
-    $all = $(if ($State.Build -eq 'shadow') { '1' } else { '0' })
-    $p = @{ CollectionId = [string]$CollectionId; All = $all }
-    try {
-        $out.Compared = $(if ($State.Build -eq 'shadow') { [long]$State.Carried } else { [long]$State.Sampled })
-        $out.Differences = Invoke-SIDataChangedSetRanges -Invoke $Invoke -Sql (Get-SIDataCiWorkCarrySql -Part compare) -Params $p -Lo $Lo -Hi $Hi -Log $Log
-        if ($out.Differences -gt 0) {
-            $pd = @{ CollectionId = [string]$CollectionId; All = $all; After = [string]($Lo - 1); Upto = [string]$Hi }
-            $out.Detail = Format-SIDataChangedSetDetail -Rows @(@(& $Invoke (Get-SIDataCiWorkCarrySql -Part detail) $pd 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
-            $out.Redo = ($State.Build -eq 'changed-set')
-        }
-    } catch {
-        $State.Problem = ('the compare could not run: {0}' -f (Get-SIDataChangedSetSafeError $_))
-        $out.Redo = ($State.Build -eq 'changed-set')
-    }
+    # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the sample compare of
+    # the work rows (Get-SIDataCiWorkCarrySql -Part compare / detail, kept for the tests) left the run; the ROW COUNT below stays
+    # (exactly -Rows rows of the new collection, each once -- else the full build)
     # the base's rows go (they are older ids: a range of the index by finding at a time), and the work table must then hold
     # exactly -Rows rows of the new collection, each once. Either going wrong = the full build (the caller empties the work
     # table and reads the collection in full), never a failure of the findings per CI (review 2026-11-23)
@@ -1506,7 +1500,7 @@ function Complete-SIDataCiWorkChangedSet {
     } elseif ($State.Problem) {
         & $Log 'WARN' ('v3 model    : the findings per CI -- the quick build could not be compared ({0}) -- {1}' -f $State.Problem, $(if ($out.Redo) { 'the collection is read in full now' } else { 'the full build is kept' }))
     } else {
-        & $Log 'OK' ('v3 model    : the findings per CI -- the quick build equals the full build on {0:N0} compared finding(s)' -f $out.Compared)
+        & $Log 'OK' ('v3 model    : the findings per CI -- the quick build carried {0:N0} unchanged finding(s); the work rows counted: {1:N0}, each once' -f ([long]$State.Carried - [long]$State.Sampled), $Rows)
     }
     [pscustomobject]$out
 }

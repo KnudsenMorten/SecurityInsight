@@ -250,6 +250,28 @@ Describe 'refusal until the restriction is verified' {
     }
 }
 
+Describe 'RUN-WEIGHT-1 (3.1.66): the close-loop mail job uses the restriction answer the process holds' {
+    # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) --
+    # the close-loop mail job no longer forces a second pair of Graph probes when the process already checked
+    BeforeEach { $script:SIMailRestrictionCache.Clear() }
+    It 'the cached answer gives the same send decision as a forced probe, with no Graph call (allowed and refused)' -ForEach @(
+        @{ Allowed = @('securityinsight@contoso.example'); Sends = $true }
+        @{ Allowed = @();                                  Sends = $false }
+    ) {
+        $s = Get-SIMailSettings -Globals $script:Shared
+        $g = New-Graph -Allowed $Allowed
+        $first = Get-SIMailRestriction -Settings $s -Http $g.Http -TokenProvider { New-FakeJwt }
+        $n = $g.Calls.Count
+        $n | Should -BeGreaterThan 0
+        $cached = Get-SIMailRestriction -Settings $s -Http $g.Http -TokenProvider { New-FakeJwt }
+        $g.Calls.Count | Should -Be $n -Because 'the answer this process holds is used -- no second probe'
+        $forced = Get-SIMailRestriction -Settings $s -Http $g.Http -TokenProvider { New-FakeJwt } -Force
+        $g.Calls.Count | Should -BeGreaterThan $n -Because '-Force (the web app''s Verify) still asks Graph'
+        foreach ($x in $cached, $forced) { $x.AllowsSend | Should -Be $first.AllowsSend; $x.State | Should -Be $first.State }
+        $first.AllowsSend | Should -Be $Sends
+    }
+}
+
 Describe '#719 every send leaves its outcome for the heartbeat (cfg.InstallState MailLastSent / MailLastFailed)' {
     BeforeEach {
         $script:SIMailRestrictionCache.Clear()

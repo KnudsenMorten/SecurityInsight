@@ -34,7 +34,9 @@ $script:SISigninFrontAppMaxMemoryGi = 8.0
 # database and no dependency (its README: "/healthz stays up so the platform does not restart-loop it"), so a probe only
 # fails when the process itself does not answer: liveness after 6 misses of 10 s (a minute), each given 5 s; readiness the
 # same, so a busy moment never takes the ONLY replica out of rotation (the web app answers "being updated" meanwhile).
-$script:SISigninFrontProbeSettings = [ordered]@{ timeoutSeconds = 5; periodSeconds = 10; failureThreshold = 6 }
+# #1510 (the idle rate): every 30 s, failure after 2 misses -- the same minute before a restart, a third of the wake-ups (two
+# probes every 10 s kept the idle replica busy around the clock)
+$script:SISigninFrontProbeSettings = [ordered]@{ timeoutSeconds = 5; periodSeconds = 30; failureThreshold = 2 }
 
 function Get-SISigninFrontPin {
     <# PURE (reads one shipped file). The pinned component (pro-management\signin-front.pin.json under -SIRoot). Throws when

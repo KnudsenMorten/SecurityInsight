@@ -218,6 +218,133 @@ function Invoke-SICollectRecordsIfLast {
     if ($marker.State -eq 'done') { 'published' } else { 'failed' }
 }
 
+function Get-SIWatchedChildWindow {
+    <# PURE. 3.1.66 M4: how long a child process may show no sign of life (no CPU used, no new output) before it is abandoned:
+       the larger of -FloorSeconds (the queue's own hold on an item: a child that dies is replaced after it anyway) and three
+       times the longest quiet stretch the children before it showed (-LongestQuietSeconds) -- measured, never a fixed cap. #>
+    param([double]$FloorSeconds = 600, [double]$LongestQuietSeconds = 0)
+    [Math]::Max([double]$FloorSeconds, 3.0 * [Math]::Max(0.0, [double]$LongestQuietSeconds))
+}
+
+function Get-SIContainerMemory {
+    <# 3.1.66 R-1: the memory limit of THIS container and what this process uses now, in bytes: @{ Limit; Used } or $null.
+       Limit = cgroup v2 memory.max / v1 memory.limit_in_bytes, else what .NET sees as available (it honours the limit). #>
+    try {
+        $num = { param($p) if (Test-Path -LiteralPath $p) { $t = ([IO.File]::ReadAllText($p)).Trim(); $v = 0L; if ([long]::TryParse($t, [ref]$v) -and $v -gt 0) { return $v } }; $null }
+        $lim = & $num '/sys/fs/cgroup/memory.max'
+        if ($null -eq $lim) { $lim = & $num '/sys/fs/cgroup/memory/memory.limit_in_bytes' }
+        if ($null -eq $lim -or $lim -gt [long]::MaxValue / 4) { $lim = [long][GC]::GetGCMemoryInfo().TotalAvailableMemoryBytes }
+        if ($lim -le 0) { return $null }
+        @{ Limit = [long]$lim; Used = [long][Diagnostics.Process]::GetCurrentProcess().WorkingSet64 }
+    } catch { $null }
+}
+
+function Get-SIWatchedChildHeapLimit {
+    <# PURE. 3.1.66 R-1: the .NET heap hard limit (bytes) a watched child gets, so that a child that needs more memory than the
+       container has left fails ALONE (an out-of-memory in the child) before the container's own limit kills every process in
+       it: -Share of what the container has left once the caller's own use is taken off (-Limit, -Used: Get-SIContainerMemory).
+       0 = no limit (not known, or nothing left to share). #>
+    param([long]$Limit = 0, [long]$Used = 0, [double]$Share = 0.75)
+    if ($Limit -le 0 -or $Share -le 0) { return 0L }
+    $left = [double]($Limit - [Math]::Max(0L, $Used))
+    if ($left -le 0) { return 0L }
+    [long][Math]::Floor($left * [Math]::Min(1.0, $Share))
+}
+
+function Invoke-SIWatchedChild {
+    <#
+        3.1.66 M4 (release review B): a worker the producer runs ITSELF is a child process WATCHED for life: its output goes to
+        a file that is echoed as it grows, and it counts as alive while it uses CPU, writes output or -- R-1 -- holds an open SQL
+        command (SI_CHILD_BUSY_FILE, written by Invoke-SIRecordSqlDb while a statement runs; an HTTP call of SI's own ends by its
+        own time limit, 120-300 s, inside the window). One that shows none of it for -WindowSeconds (Get-SIWatchedChildWindow)
+        is ABANDONED: killed with every process it started, so its hold on its item ends and the queue gives the item to another
+        worker. A child that is killed or ends with an error only ends ITSELF: never the caller.
+        R-1 -HeapLimitBytes (Get-SIWatchedChildHeapLimit, 0 = none): the child's .NET heap hard limit (DOTNET_GCHeapHardLimit),
+        so a child that needs more than the container has left fails alone instead of the container being killed; such a
+        failure is MemoryFailure (its words: out of memory / OutOfMemory, or exit 137 / 134).
+        -Command: the pwsh command line (-Command text); -Env: variables for the child only.
+        Answers @{ Outcome ('exited' | 'abandoned' | 'not-started'); ExitCode; Seconds; LongestQuietSeconds; Why; Pid; MemoryFailure }.
+        Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$Command, [hashtable]$Env = @{}, [double]$WindowSeconds = 600, [int]$PollMilliseconds = 15000,
+          [long]$HeapLimitBytes = 0,
+          [scriptblock]$Echo = { param($t) Write-Host $t -NoNewline }, [scriptblock]$Log = { param($m) Write-Host $m })
+    $out = [ordered]@{ Outcome = 'not-started'; ExitCode = $null; Seconds = 0.0; LongestQuietSeconds = 0.0; Why = ''; Pid = 0; MemoryFailure = $false }
+    $tag = [guid]::NewGuid().ToString('N')
+    $logF = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('si-child-{0}.log' -f $tag))
+    $busyF = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('si-child-{0}.busy' -f $tag))
+    $p = $null; $oom = '(?i)OutOfMemory|out of memory'
+    $seen = { param($text) if ($text -match $oom) { $out.MemoryFailure = $true }; & $Echo $text }
+    try {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new('pwsh')
+        foreach ($a in @('-NoProfile', '-Command', ('try {{ & {{ {0} }} *> ''{1}'' }} catch {{ ($_ | Out-String) | Add-Content -LiteralPath ''{1}''; exit 1 }}; exit $LASTEXITCODE' -f $Command, $logF.Replace("'", "''")))) { $psi.ArgumentList.Add($a) }
+        $psi.UseShellExecute = $false
+        foreach ($k in $Env.Keys) { if ($null -eq $Env[$k] -or [string]$Env[$k] -eq '') { [void]$psi.Environment.Remove([string]$k) } else { $psi.Environment[[string]$k] = [string]$Env[$k] } }
+        $psi.Environment['SI_CHILD_BUSY_FILE'] = $busyF
+        if ($HeapLimitBytes -gt 0) { $psi.Environment['DOTNET_GCHeapHardLimit'] = ('0x{0:X}' -f $HeapLimitBytes) }
+        $p = [System.Diagnostics.Process]::Start($psi); $out.Pid = $p.Id
+        $out.Outcome = 'exited'
+        $sw = [Diagnostics.Stopwatch]::StartNew(); $lastLife = 0.0; $cpu = [TimeSpan]::Zero; $len = 0L; $echoed = 0L
+        while (-not $p.WaitForExit($PollMilliseconds)) {
+            $alive = $false
+            try { $p.Refresh(); $c = $p.TotalProcessorTime; if (($c - $cpu).TotalSeconds -ge 1) { $cpu = $c; $alive = $true } } catch { }
+            $l = 0L; try { if (Test-Path -LiteralPath $logF) { $l = (Get-Item -LiteralPath $logF).Length } } catch { }
+            if ($l -gt $len) { $len = $l; $alive = $true }
+            if ($l -gt $echoed) { try { $fs = [IO.File]::Open($logF, 'Open', 'Read', 'ReadWrite'); try { [void]$fs.Seek($echoed, 'Begin'); $buf = New-Object byte[] ($l - $echoed); $n = $fs.Read($buf, 0, $buf.Length); $echoed += $n; & $seen ([Text.Encoding]::UTF8.GetString($buf, 0, $n)) } finally { $fs.Dispose() } } catch { } }
+            # an open SQL command (its mark is there while the statement runs) is a sign of life
+            if (Test-Path -LiteralPath $busyF) { $alive = $true }
+            $now = $sw.Elapsed.TotalSeconds
+            if ($alive) { $out.LongestQuietSeconds = [Math]::Max($out.LongestQuietSeconds, $now - $lastLife); $lastLife = $now; continue }
+            if (($now - $lastLife) -ge $WindowSeconds) {
+                $out.Outcome = 'abandoned'
+                $out.Why = ('no CPU used, no output and no open SQL command for {0:N0} s (the window: {1:N0} s)' -f ($now - $lastLife), $WindowSeconds)
+                try { $p.Kill($true) } catch { }
+                try { [void]$p.WaitForExit(30000) } catch { }
+                break
+            }
+        }
+        if ($out.Outcome -eq 'exited') { try { $out.ExitCode = $p.ExitCode } catch { } }
+        $out.Seconds = $sw.Elapsed.TotalSeconds
+        try { if (Test-Path -LiteralPath $logF) { $all = [IO.File]::ReadAllBytes($logF); if ($all.Length -gt $echoed) { & $seen ([Text.Encoding]::UTF8.GetString($all, [int]$echoed, $all.Length - [int]$echoed)) } } } catch { }
+        if ($out.Outcome -eq 'exited' -and $out.ExitCode -in 137, 134) { $out.MemoryFailure = $true }
+        if ($out.Outcome -ne 'exited' -or $out.ExitCode -eq 0) { $out.MemoryFailure = ($out.MemoryFailure -and $out.Outcome -eq 'exited' -and $out.ExitCode -ne 0) }
+    } catch { $out.Why = $_.Exception.Message }
+    finally {
+        try { if ($p) { $p.Dispose() } } catch { }
+        foreach ($x in $logF, $busyF) { try { Remove-Item -LiteralPath $x -Force -ErrorAction SilentlyContinue } catch { } }
+    }
+    [pscustomobject]$out
+}
+
+function Invoke-SICollectProducerDrain {
+    <#
+        3.1.66 (moved on purpose 2026-12-01: owner 'if they block time let them go too'): THE PRODUCER WORKS ON THE PARTS
+        ITSELF while the queue-scaled workers start -- all of them when there are few. Once its parts are queued it runs the
+        SAME worker (this entry point as a queue worker, a child process: one part each, its memory given back after) again and
+        again, each taking the next part from the same queue, until the queue answers empty. A part is taken by exactly one
+        worker (the queue's hold), so the records are the ones the queue-scaled workers would write. -RunWorker { } runs one
+        worker and answers 'part' (it took one), 'empty' (the queue had none) or anything else (it could not say: the drain
+        stops, the queue-scaled workers take the rest). Answers @{ Parts; Ended }. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$RunWorker, [scriptblock]$Log = { param($m) Write-Host $m })
+    $n = 0; $ended = ''
+    while ($true) {
+        $r = ''
+        try { $r = [string](& $RunWorker) } catch { $r = 'error: ' + $_.Exception.Message }
+        if ($r -eq 'part') { $n++; continue }
+        # 3.1.66 M4: a worker that crashed (killed out of memory, an error) or hung (abandoned) fails only ITS part: the part goes back
+        # to the queue when its hold ends and a queue-scaled worker takes it -- this job stops working on parts (never fails for it)
+        $ended = $(if ($r -eq 'empty') { 'the queue is empty' }
+                   elseif ($r -like 'crashed*') { 'a worker in this job ended with an error ({0}) -- its part goes back to the queue and the queue-scaled workers take it and the rest' -f $r }
+                   elseif ($r -like 'retried*') { 'a part that was handed out before is left to the queue-scaled workers ({0}) -- they take it and the rest' -f $r }
+                   elseif ($r -like 'abandoned*') { 'a worker in this job showed no sign of life and was stopped ({0}) -- its part goes back to the queue and the queue-scaled workers take it and the rest' -f $r }
+                   else { 'a worker in this job could not say what it did ({0}) -- the queue-scaled workers take the rest' -f $(if ($r) { $r } else { 'no answer' }) })
+        break
+    }
+    & $Log ('[producer] this job worked on {0} part(s) itself; {1}' -f $n, $ended)
+    [pscustomobject]@{ Parts = $n; Ended = $ended }
+}
+
 function Read-SICollectManifest {
     <# The manifest of a run, or $null (not written yet). #>
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string]$Engine, [Parameter(Mandatory)][string]$RunId)

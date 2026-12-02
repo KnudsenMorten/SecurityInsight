@@ -1,5 +1,136 @@
 # What's new in SecurityInsight
 
+## 3.1.68 · 2026-12-02 · Fix-only
+
+The data sync works on the newest data only; clean-up of older data runs between runs.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Data sync works on the newest data only** - The data sync writes and builds the newest collection and reads the one before it to show what changed. A check of all stored finding history no longer runs during the data sync.
+- **Clean-up runs between runs** - Removing data past its retention, old tasks and old asset details, and filling in values on older rows now happen when no run is active, and stop as soon as a run starts.
+- **Results unchanged** - The newest collection's results are the same as before. Older collections keep what is already stored. Vulnerabilities over time is updated from the days with new events.
+
+## 3.1.67 · 2026-12-01 · Fix-only
+
+The finding history works on the newest collection only, and the data check is fast again.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Run writes only the newest history** - A run now writes only the newest collection's finding history and reads only the one before it. Older collections are no longer checked again in every run.
+- **History keeps the newest three collections** - The finding history keeps the newest collection and the two before it. Older collections, and collections whose history was never completely written, are removed in idle time in small paced steps that give way as soon as a run starts.
+- **Faster, correct data check** - The data check reads its sample in a few requests instead of one per record. Its Defender for Cloud sample is now read correctly, so that source's result can change toward the correct one.
+
+## 3.1.66 · 2026-12-01 · Fix-only
+
+The data sync finishes reliably and in about half the time.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Shorter, reliable data sync** - Heavy self-checks no longer run inside the data sync. One quick check of counts and checksums remains; when it does not add up, the stored rows are shown as before.
+- **History written in idle time** - When writing the finding history cannot finish in this run at its measured pace, it now stops early and goes on in idle time. The stored rows are shown meanwhile.
+
+## 3.1.64 · 2026-12-01 · Fix-only
+
+The data sync looks rows up directly in more places, so large installations finish sooner.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Faster data sync** - Several steps of the data sync searched a whole working table for each row. They now look rows up directly. Every stored row is the same as before; only the time changed.
+
+## 3.1.63 · 2026-12-01 · Fix-only
+
+A slow check of the finding history no longer holds up the data sync.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Data sync finishes on small databases** - On a small database the check of the finding history could take hours and hold up the data sync. It now gets as long as the rest of the run, then goes on later. The stored rows are shown meanwhile.
+
+## 3.1.62 · 2026-11-30 · Fix-only
+
+A large installation's data sync no longer stalls while it updates the issue rows.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Data sync on large installations** - Updating the issue rows compared every stored row with every new one, which could take hours on a large installation. It now looks each row up directly. Every stored row is the same as before; only the time changed.
+
+## 3.1.61 · 2026-11-30 · Fix-only
+
+The data sync no longer repeats work, and a long one shows its progress.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Data sync speed** - The data sync no longer repeats work or waits on small batches. Every stored row and every report result is the same as before; only the time changed.
+- **Progress while it loads** - A long data sync writes a progress line every few minutes, so it never looks stuck.
+
+## 3.1.60 · 2026-11-30 · Feature update
+
+An urgent update reaches every installation at once, and SecurityInsight sizes its jobs, web app and databases to what they use.
+
+### New features
+
+- **Urgent updates applied at once** - When an update is marked urgent for your installation, the running run is cancelled, the update is installed and a full run starts right after. If your updates are switched off, nothing changes and the installation says so.
+- **Sized to what it uses** - Jobs grow by themselves after a run that needed more memory. At a small installation, a database that stayed quiet for a full week is lowered one tier. A size you set yourself always stays.
+- **Easier asset exclusions** - An excluded asset now also matches by display name and by its id at each source, and an entry ending in * matches every name that starts with it.
+
+### Fixes
+
+- **Runs always visible** - A pipeline run shows as running however it was started.
+- **Web app after a sign-in change** - Changing the sign-in settings waits until the web app is fully ready, so the web app stays available.
+- **Blue New badge** - The New badge on Help and What's new is blue. Red and amber are only for things that need your action.
+
+## 3.1.59 · 2026-11-30 · Fix-only
+
+The data sync and the Detailed risk reports complete while an index is being built.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Data sync during an index build** - The data sync no longer stops while an index of the finding table is being built in the background after an update. The last complete results stayed published meanwhile.
+- **Detailed reports from the workers** - The step that collects the Detailed risk reports from the workers that built them is more robust.
+
+## 3.1.58 · 2026-11-29 · Fix-only
+
+The Detailed risk reports and the data sync complete again.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Detailed reports and data sync** - On 3.1.57 the Detailed risk reports ended incomplete and the data sync after them stopped. Both are fixed. The last complete reports stayed published meanwhile, and the first run on 3.1.58 writes every report again.
+
 ## 3.1.57 · 2026-11-28 · Fix-only
 
 Updates are checked twice a day, and the data sync of large installations is faster.

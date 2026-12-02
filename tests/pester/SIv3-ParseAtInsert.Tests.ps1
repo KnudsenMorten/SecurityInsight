@@ -88,9 +88,11 @@ Describe 'the setting and the statements' {
         # #1498: the rows just inserted, reached only through their ids (a slice of @ins at a time, each a statement under the
         # escalation threshold), row locks by the clustered key -- never a range, never a page another writer's rows share
         $new | Should -Match 'INSERT @tslice \(id\) SELECT TOP \(3000\) id FROM @ins WHERE id > @tafter ORDER BY id;'
-        $new | Should -Match 'FROM @tslice AS fid INNER LOOP JOIN sidata\.Finding AS f WITH \(ROWLOCK, FORCESEEK \(PK_Finding \(CollectionId, FindingId\)\)\) ON f\.CollectionId = CONVERT\(int, @CollectionId\) AND f\.FindingId = fid\.id'
+        $new | Should -Match 'FROM @tslice AS fid INNER LOOP JOIN sidata\.Finding AS f WITH \(FORCESEEK \(PK_Finding \(CollectionId, FindingId\)\)\) ON f\.CollectionId = CONVERT\(int, @CollectionId\) AND f\.FindingId = fid\.id'
         $new | Should -Not -Match 'IN \(SELECT id FROM'
-        ([regex]::Matches($new, 'WITH \(ROWLOCK, FORCESEEK \(PK_Finding \(CollectionId, FindingId\)\)\)')).Count | Should -Be 2 -Because 'both updates of the typed statement'
+        ([regex]::Matches($new, 'WITH \(FORCESEEK \(PK_Finding \(CollectionId, FindingId\)\)\)')).Count | Should -Be 2 -Because 'both updates of the typed statement'
+        # 3.1.58: sidata.Finding carries a columnstore index (row/page locks off) -- SQL refuses ANY row/page granularity hint on it
+        $new | Should -Not -Match 'sidata\.Finding AS \w+ WITH \([^)]*(ROWLOCK|PAGLOCK)' -Because 'every RA Detailed report failed on 3.1.57 with "locking at the specified granularity is inhibited"'
         # the derive without an id table (the data sync) keeps its plain statement
         (Get-SIDataDeriveTypedSql -Fix) | Should -Not -Match 'ROWLOCK|FORCESEEK|@tslice'
         $new | Should -Match 'TypedOnInsert = 63'

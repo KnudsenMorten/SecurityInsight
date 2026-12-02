@@ -683,13 +683,17 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Bootstrap_RaScaleOut         = $true
 # $global:SI_Bootstrap_RaMaxWorkers       = 4
 
-# Sizes (Pro). Empty = the product's size, which setup and every update give: the web app 2 CPU / 4 GiB, the Pro database
-# Standard S3. A size set here is kept by every update, also when it is SMALLER: the web app's CPU (0.5 to 4 in steps of
+# Sizes (Pro). Empty = the product's size, which setup and every update give: the web app 1 CPU / 2 GiB, the Pro database
+# S2 for a small tenant, else S3 (an update never raises a tier). A size set here is kept by every update, also when it is SMALLER: the web app's CPU (0.5 to 4 in steps of
 # 0.25; memory is 2 x CPU unless WebAppMemory says it), and the Pro database's service objective (S1, S2, S3, S4, S6, S7,
-# S9, S12 -- never below S1). Support sets them per install in the Pro database (Settings page, setup\Set-SIProSetting.ps1).
+# S9, S12 -- never below S1). Support sets them per install in the Pro database (Settings page, setup\Set-SIProSetting.ps1),
+# or pins one resource with setup\Set-SISizing.ps1 (the tags invardia-sizing-override / invardia-sql-tier-pin).
 # $global:SI_Bootstrap_WebAppCpu           = ''
 # $global:SI_Bootstrap_WebAppMemory        = ''
 # $global:SI_Bootstrap_SqlServiceObjective = ''
+# Whether the web app runs around the clock ($true: one replica always) or starts on demand ($false). Empty = the product's
+# choice (around the clock in this release). Recorded on the app as the tag invardia-webapp-alwayson.
+# $global:WebAppAlwaysOn               = ''
 
 # Asset tagging (Community edition and Pro): its job runs under its OWN identity, never the read-only collection identity, after the profilers.
 # Its write grants (Defender machine tags, Tag Contributor, Entra custom security attributes) are given only when
@@ -947,6 +951,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # SecurityInsight Pro: the updater job checks Invardia every night for a release approved for this install's ring and
 # applies it (signed, verified, restored on failure). On by default; $false never checks or applies anything.
 # $global:SI_InvardiaUpdate_Enabled = $true
+# SecurityInsight Pro: a forced update from Invardia (it cancels the running pipeline run, installs the version at once and
+# starts a full run) is followed only when its reason names this install or says "all" -- for the largest installs, whose
+# runs take a day. Off by default: a forced update is followed (never past the switch above).
+# $global:SI_Update_ForceNamedOnly = $false
 # SecurityInsight Pro: template packs (new Microsoft content and template updates between releases) wait on Template
 # releases for a manual Install instead of being installed automatically by the updater job. Off by default.
 # $global:SI_InvardiaUpdate_HoldMicrosoftContent = $false
@@ -1347,6 +1355,11 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # 'off' = every collection is built in full. 'shadow' = troubleshooting only: built both ways and compared, the full
 # build kept (twice the work).
 # $global:SI_Data_ChangedSet = 'on'
+# The grouped Summary rows from what changed (while 'Build the data from what changed', SI_Data_ChangedSet, is on).
+# 'on' (the default) = only the groups a new, gone or changed finding stands in are worked out again, in full; every
+# other group keeps its rows from the collection before. 'off' = every group is worked out again in full by the same
+# statement (slower at a large install).
+# $global:SI_Data_SummaryGroupsFromChanges = 'on'
 # The one data model. 'on' (the default) = the parts of the data sync that have moved to the one data model use it,
 # checked every run (a rotating seventh of the CIs and a sample built in full and compared; any difference and that run
 # is built in full before anything is published). 'off' = those parts work as in the release before they moved (a
@@ -7859,6 +7872,21 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      On (the default).
 #   More info:        https://invardia.com/docs/si/settings/SI_SqlPacing_Enabled/
 #
+# Summary groups from what changed  [SI_Data_SummaryGroupsFromChanges]  (advanced)
+#   What it is for:   How the nightly data sync builds the grouped Summary rows: only the groups a changed finding
+#                     stands in (the default), or every group.
+#   Choices:          'on' (On: work out only the groups that changed); 'off' (Off: work out every group)
+#   Default:          On -- only the groups a changed finding stands in are worked out again
+#   If you change it: On: only the groups a new, gone or changed finding stands in are worked out again, each in full;
+#                     every other group keeps its rows from the collection before; the totals are checked before
+#                     anything is written and any doubt builds every group. Off: every group is worked out again every
+#                     run (slower at a large install). What the pages show is the same either way.
+#   When to change:   Keep on. Off only when support asks for it.
+#   Risk:             What is shown is the same either way. Off makes a large install's nightly run longer. Reversible
+#                     at once (the next run).
+#   Recommended:      On.
+#   More info:        https://invardia.com/docs/si/settings/SI_Data_SummaryGroupsFromChanges/
+#
 # Work out the view values as findings are stored  [SI_Data_ParseAtInsert]  (advanced)
 #   What it is for:   Where the values the views read from each finding (its rating, score, CVSS, MITRE and compliance
 #                     lists, fix, CMDB service, score parts) are worked out: by the data sync re-reading every stored
@@ -8403,6 +8431,25 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only if you renamed the destination table.
 #   More info:        https://invardia.com/docs/si/settings/SI_Endpoint_TableName/
 #
+# Forced updates only when named  [SI_Update_ForceNamedOnly]  (advanced)
+#   What it is for:   Whether this installation follows a forced update from Invardia only when the update's reason
+#                     names this installation or says all. A forced update cancels the pipeline run that is going,
+#                     installs the version at once and starts a full run; for the largest installations, whose runs
+#                     take a day, that is done only when they are named.
+#   Default:          Off: a forced update is followed (it never overrides Pro updates from Invardia when that is
+#                     off).
+#   If you change it: On: a forced update that does not name this installation (or say all) is not followed; the
+#                     updater job reports that it was not updated and why, and the installation takes the version with
+#                     its next normal update.
+#   When to change:   Turn it on for an installation whose pipeline run takes most of a day, so a forced update never
+#                     cancels it unless it is named.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Turn it on for an installation whose pipeline run takes most
+#                     of a day, so a forced update never cancels it unless it is named.
+#   More info:        https://invardia.com/docs/si/settings/SI_Update_ForceNamedOnly/
+#
 # Identity data collection rule name  [SI_Identity_DcrName]  (advanced)
 #   What it is for:   The name of the data collection rule the identity engine sends its rows through to Log
 #                     Analytics.
@@ -8472,12 +8519,13 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # Pro database size  [SI_Bootstrap_SqlServiceObjective]  (advanced)
 #   What it is for:   The size (Azure SQL service objective) of the Pro database. Allowed values: S1, S2, S3, S4, S6,
 #                     S7, S9, S12. Empty = the product's rule.
-#   Default:          Empty: the product's rule -- Standard S3 for every install, raised to it when smaller, never
-#                     lowered.
+#   Default:          Empty: the product's rule -- a new install gets S2 (small tenant) or S3; an update never raises
+#                     a tier, and lowers a small install's database to S2 only when its 7-day load fits.
 #   If you change it: Every update sets the Pro database to this size, raising or LOWERING it, by one online change
 #                     (no data loss; open connections reconnect once). Never below S1. A database on Premium, vCore or
-#                     in an elastic pool is left as it is. The identity database is not affected: it stays S1. A
-#                     smaller size costs less but makes pages and the nightly writes slower.
+#                     in an elastic pool, or tagged invardia-sql-tier-pin, is left as it is. The identity database is
+#                     not affected (it is S0). A smaller size costs less but makes pages and the nightly writes
+#                     slower.
 #   When to change:   Only when support advises it -- for example S2 for a small install whose database is mostly
 #                     idle.
 #   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
@@ -8789,21 +8837,21 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #
 # Web app CPU  [SI_Bootstrap_WebAppCpu]  (advanced, CPU)
 #   What it is for:   The CPU of the web app's own container: 0.5 to 4, in steps of 0.25. Empty = the product's size.
-#   Default:          Empty: the product's size, 2 CPU / 4 GiB.
+#   Default:          Empty: the product's size, 1 CPU / 2 GiB.
 #   If you change it: Every update sets the web app to this CPU, raising or lowering it, with memory twice the CPU
 #                     unless Web app memory says otherwise. The sign-in front next to it keeps its own 0.25 CPU / 0.5
 #                     GiB; together they stay within 4 CPU / 8 GiB.
-#   When to change:   Only when support advises it -- the web app normally uses a small part of 2 CPU.
+#   When to change:   Only when support advises it -- the web app normally uses a small part of 1 CPU.
 #   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
 #                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
 #                     jobs more access than they need. Reversible: correct it and run again.
 #   Recommended:      Keep the default. Change it when: Only when support advises it -- the web app normally uses a
-#                     small part of 2 CPU.
+#                     small part of 1 CPU.
 #   More info:        https://invardia.com/docs/si/settings/SI_Bootstrap_WebAppCpu/
 #
 # Web app memory  [SI_Bootstrap_WebAppMemory]  (advanced, GiB)
 #   What it is for:   The memory of the web app's own container, for example 4Gi. Empty = twice the web app's CPU.
-#   Default:          Empty: twice the CPU (4 GiB with the product's 2 CPU).
+#   Default:          Empty: twice the CPU (2 GiB with the product's 1 CPU).
 #   If you change it: Every update sets the web app to this memory. Azure takes memory as twice the CPU, so a memory
 #                     set alone also sets the CPU to half of it.
 #   When to change:   Rarely; set Web app CPU instead.
@@ -8812,6 +8860,22 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     jobs more access than they need. Reversible: correct it and run again.
 #   Recommended:      Keep the default. Change it when: Rarely; set Web app CPU instead.
 #   More info:        https://invardia.com/docs/si/settings/SI_Bootstrap_WebAppMemory/
+#
+# Web app runs around the clock  [WebAppAlwaysOn]  (advanced)
+#   What it is for:   Whether the web app keeps one replica running at all times (true) or starts when someone opens
+#                     it (false).
+#   Default:          Empty: the product's choice -- around the clock (one replica always) in this release.
+#   If you change it: Every update sets the web app's minimum replicas to 1 (true) or 0 (false, with a rule that
+#                     starts a replica on the first request) and records the choice on the app (tag
+#                     invardia-webapp-alwayson). On demand costs less; the first page after a quiet time takes a
+#                     little longer while the web app starts.
+#   When to change:   When the web app is used only now and then and a slower first page is acceptable.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: When the web app is used only now and then and a slower first
+#                     page is acceptable.
+#   More info:        https://invardia.com/docs/si/settings/WebAppAlwaysOn/
 #
 # ----------------------------------------------------------------------------------------------------
 # Advanced / diagnostics

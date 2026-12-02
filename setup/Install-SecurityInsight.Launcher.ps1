@@ -103,6 +103,9 @@
     The Entra group (object id) that administers the database (default: you).
 .PARAMETER WebApp
     Install the web app ($true, the default; -WebApp $false = no web app).
+.PARAMETER WebAppAlwaysOn
+    The web app runs around the clock ($true, today's default) or starts on demand ($false: no replica while nobody uses it;
+    the first page after a quiet time takes a little longer). Framework WEBAPP-ONDEMAND-1; every update keeps the choice.
 .PARAMETER WebAppAccess
     external (default: from the internet behind Entra sign-in) or internal (from your network only).
 .PARAMETER WebAppAdmins
@@ -264,6 +267,7 @@ param(
     [string]$SqlLocation,
     [string]$SqlAdminGroupId,
     [bool]$WebApp,
+    [bool]$WebAppAlwaysOn,
     [ValidateSet('external', 'internal')][string]$WebAppAccess,
     [string[]]$WebAppAdmins,
     [switch]$AssetTaggingWrites,

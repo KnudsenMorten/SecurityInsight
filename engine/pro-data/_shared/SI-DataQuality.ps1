@@ -27,6 +27,18 @@
                                     carry a value -- driven by the catalog and the mappings, never a hand-written list, so
                                     a field added to a source is watched from the next run on. A source that stops filling
                                     a field is a fill drop like any other.
+    RUN-WEIGHT-1 -- WHAT THE RUN MEASURES (moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block
+    time'; only seconds-cost checks in a customer's run, heavy verification lives in the tests):
+      * assets per source           from the counts the data sync ALREADY HOLDS (Invoke-SIDataSyncCore .HeldSources: the
+                                    profile rows it read for the load, per source the assets of its newest collection) --
+                                    the same number the Log Analytics read above gave, without reading Log Analytics again.
+                                    A run that read no profile (it loaded no collection) does not measure them: not a 0.
+      * rows per Summary report     NOT measured in the run (a Log Analytics read). Not a 0, never compared, never "back".
+      * fill % per source field     NOT measured in the run (a scan over sidata.CiRecord). Not a 0, never compared.
+    Not measured = no metric row for the run (sidata.DataQualityMetric.Value is NOT NULL; the panel draws a gap for a
+    missing number) and the key prefix is in .NotMeasured / .Unread, so no zero is filled in and a mailed warning on it is
+    carried, never "back to normal". The full computation (-Full) stays for the tests only; the data sync never passes it.
+
     One row per pipeline run in sidata.DataQualityRun (+ its numbers in sidata.DataQualityMetric and its anomalies in
     sidata.DataQualityAnomaly). A run whose Risk Analysis Detailed collection was fingerprinted already (a data sync re-run
     that loaded nothing new) adds nothing.
@@ -606,34 +618,79 @@ function New-SIDataQualityMetric {
     [pscustomobject]@{ Key = $Key; Kind = $Kind; Label = $Label; Value = [math]::Round($Value, 2); Step = $Step }
 }
 
+function ConvertTo-SIDataQualityHeldSourceMetrics {
+    <#
+        PURE (RUN-WEIGHT-1). The assets per source from the counts the data sync already holds (-HeldSources: source ->
+        @{ Source; Rows; Newest; Assets } -- Invoke-SIDataSyncCore .HeldSources). The same number the Log Analytics read
+        (Get-SIDataQualitySourceKql) gave: the assets of the source's newest collection inside the look-back window. A
+        source whose table was not there, that read no row, or whose newest collection is older than the window gives NO
+        number -- exactly as the Log Analytics read gave no row for it -- so Add-SIDataQualityZeros makes it the 0 it was
+        before ("a source that loaded nothing"). Returns the metrics.
+    #>
+    param([AllowNull()]$HeldSources, [datetime]$Now = [datetime]::UtcNow, [int]$LookbackDays = 3)
+    $out = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $HeldSources) { return $out.ToArray() }
+    $edge = $Now.AddDays(-$LookbackDays)
+    foreach ($src in $script:SIDataQuality.Sources.Keys) {
+        $h = $null
+        if ($HeldSources -is [System.Collections.IDictionary]) { if ($HeldSources.Contains($src)) { $h = $HeldSources[$src] } }
+        elseif ($HeldSources.PSObject.Properties[$src]) { $h = $HeldSources.$src }
+        if ($null -eq $h) { continue }
+        $n = ConvertTo-SIDataQualityNumber (Get-SIDataQualityValue $h 'Assets')
+        $newest = ConvertTo-SIDataQualityUtc (Get-SIDataQualityValue $h 'Newest')
+        if ($null -eq $n -or $n -le 0 -or $null -eq $newest -or $newest -le $edge) { continue }
+        $out.Add((New-SIDataQualityMetric -Key ('assets.' + $src) -Kind 'assets' -Label $script:SIDataQuality.Sources[$src].Label -Value $n -Step $src))
+    }
+    $out.ToArray()
+}
+
 function New-SIDataQualityFingerprint {
     <#
-        The run's key numbers, read ONCE: Log Analytics through -Query ({ param($kql) rows }) and the Pro database through
-        -Invoke (sql, params, mode). A source that cannot be read is left out (said in .Problems) -- the other numbers still
-        count; a number left out is never compared. Returns @{ Metrics; CollectionTime (the Detailed collection); Problems }.
+        The run's key numbers, read ONCE: the Pro database through -Invoke (sql, params, mode), and the assets per source
+        from the counts the data sync holds (-HeldSources; RUN-WEIGHT-1). A source that cannot be read is left out (said in
+        .Problems) -- the other numbers still count; a number left out is never compared. .NotMeasured: the key prefixes
+        the run does not measure (not a 0, never compared).
+        -Full (THE TESTS ONLY -- the data sync never passes it; moved on purpose 2026-12-01 (3.1.66): owner 'then let them
+        go' / 'if they block time' (RUN-WEIGHT-1)): the full computation as before -- the assets per source and the Summary
+        rows from Log Analytics (-Query, { param($kql) rows }) and the fill per source field over sidata.CiRecord.
+        Returns @{ Metrics; CollectionTime (the Detailed collection); Problems; NotRun; Unread; NotMeasured; ClassGroups }.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Query, [Parameter(Mandatory)][scriptblock]$Invoke, [int]$LookbackDays = 3, [string]$DataModelRoot)
+    param([scriptblock]$Query, [Parameter(Mandatory)][scriptblock]$Invoke, [int]$LookbackDays = 3, [string]$DataModelRoot,
+          [AllowNull()]$HeldSources, [datetime]$Now = [datetime]::UtcNow, [switch]$Full)
     $metrics = New-Object System.Collections.Generic.List[object]
     $problems = New-Object System.Collections.Generic.List[string]
     # the key prefixes of a source that could not be read: never filled with zeros (a failed read is not "nothing produced")
     $unread = New-Object System.Collections.Generic.List[string]
     # the steps with no collection in the window -- not a failed read: nothing ran, so nothing is measured or compared
     $notRun = New-Object System.Collections.Generic.List[string]
+    # RUN-WEIGHT-1: what the run does not measure at all (not a 0, never compared, a mailed warning on it is carried)
+    $notMeasured = New-Object System.Collections.Generic.List[string]
     $collection = $null
+    if ($Full -and -not $Query) { throw 'New-SIDataQualityFingerprint -Full needs -Query (Log Analytics)' }
 
     # assets per source
-    try {
-        foreach ($r in @(& $Query (Get-SIDataQualitySourceKql -LookbackDays $LookbackDays))) {
-            $src = [string](Get-SIDataQualityValue $r 'Source')
-            if (-not $src -or -not $script:SIDataQuality.Sources.Contains($src)) { continue }
-            $n = ConvertTo-SIDataQualityNumber (Get-SIDataQualityValue $r 'Assets')
-            if ($null -eq $n) { continue }
-            $metrics.Add((New-SIDataQualityMetric -Key ('assets.' + $src) -Kind 'assets' -Label $script:SIDataQuality.Sources[$src].Label -Value $n -Step $src))
-        }
-    } catch { $problems.Add(('assets per source: ' + $_.Exception.Message)); $unread.Add('assets.') }
+    if ($Full) {
+        try {
+            foreach ($r in @(& $Query (Get-SIDataQualitySourceKql -LookbackDays $LookbackDays))) {
+                $src = [string](Get-SIDataQualityValue $r 'Source')
+                if (-not $src -or -not $script:SIDataQuality.Sources.Contains($src)) { continue }
+                $n = ConvertTo-SIDataQualityNumber (Get-SIDataQualityValue $r 'Assets')
+                if ($null -eq $n) { continue }
+                $metrics.Add((New-SIDataQualityMetric -Key ('assets.' + $src) -Kind 'assets' -Label $script:SIDataQuality.Sources[$src].Label -Value $n -Step $src))
+            }
+        } catch { $problems.Add(('assets per source: ' + $_.Exception.Message)); $unread.Add('assets.') }
+    } elseif ($null -ne $HeldSources) {
+        foreach ($m in @(ConvertTo-SIDataQualityHeldSourceMetrics -HeldSources $HeldSources -Now $Now -LookbackDays $LookbackDays)) { $metrics.Add($m) }
+    } else {
+        # the data sync read no profile this run (it loaded no collection): the assets per source are not measured
+        $notRun.Add('assets per source: this data sync read no profile (it loaded no collection) -- the assets per source are not compared this run')
+        $unread.Add('assets.'); $notMeasured.Add('assets.')
+    }
 
     # rows per Risk Analysis report, and the key columns' fill of the Detailed rows
-    $sumStep = 'unknown'; try { $sumStep = Get-SISummaryStepState -Invoke $Invoke -StoredOnly } catch { $sumStep = 'unknown' }
+    $sumStep = 'off'
+    if ($Full) { $sumStep = 'unknown'; try { $sumStep = Get-SISummaryStepState -Invoke $Invoke -StoredOnly } catch { $sumStep = 'unknown' } }
+    else { $unread.Add('rows.summary.'); $notMeasured.Add('rows.summary.') }   # RUN-WEIGHT-1: a Log Analytics read -- not in the run
     foreach ($grain in $script:SIDataQuality.RaTables.Keys) {
         if ($grain -eq 'summary' -and $sumStep -eq 'off') { continue }   # #636: a step that is off has no numbers to watch
         $t = $script:SIDataQuality.RaTables[$grain]
@@ -701,14 +758,17 @@ function New-SIDataQualityFingerprint {
         }
     } catch { $problems.Add(('assets per class: ' + $_.Exception.Message)); $unread.Add('class.') }
 
-    # the fill of every catalog field per source that fills it (the field catalog and the mappings decide which)
-    try {
-        $plan = @(Get-SIDataQualityFieldPlan -Root $DataModelRoot)
-        if ($plan.Count) {
-            $fillRows = @(Read-SIDataQualityRows $Invoke (Get-SIDataQualityFieldFillSql) @{})
-            foreach ($m in @(ConvertTo-SIDataQualityFieldFill -Plan $plan -Rows $fillRows)) { $metrics.Add($m) }
-        }
-    } catch { $problems.Add(('fill per source field: ' + $_.Exception.Message)); $unread.Add('fill.src.') }
+    # the fill of every catalog field per source that fills it (the field catalog and the mappings decide which) -- a scan
+    # over sidata.CiRecord: -Full only (the tests), never in the run (RUN-WEIGHT-1)
+    if ($Full) {
+        try {
+            $plan = @(Get-SIDataQualityFieldPlan -Root $DataModelRoot)
+            if ($plan.Count) {
+                $fillRows = @(Read-SIDataQualityRows $Invoke (Get-SIDataQualityFieldFillSql) @{})
+                foreach ($m in @(ConvertTo-SIDataQualityFieldFill -Plan $plan -Rows $fillRows)) { $metrics.Add($m) }
+            }
+        } catch { $problems.Add(('fill per source field: ' + $_.Exception.Message)); $unread.Add('fill.src.') }
+    } else { $unread.Add('fill.src.'); $notMeasured.Add('fill.src.') }
 
     # the age of each source's last good collection, in days (0 = its newest collection completed) -- a number of the run,
     # never a warning by itself (kind 'age' has no rule); engine\_shared\SI-SourceState.ps1
@@ -730,7 +790,7 @@ function New-SIDataQualityFingerprint {
         $classGroups = $cls.Groups
     } catch { $problems.Add(('classification: ' + $_.Exception.Message)); $unread.Add('classgap.') }
 
-    [pscustomobject]@{ Metrics = $metrics.ToArray(); CollectionTime = $collection; Problems = @($problems); NotRun = @($notRun); Unread = @($unread); ClassGroups = $classGroups }
+    [pscustomobject]@{ Metrics = $metrics.ToArray(); CollectionTime = $collection; Problems = @($problems); NotRun = @($notRun); Unread = @($unread); NotMeasured = @($notMeasured); ClassGroups = $classGroups }
 }
 
 # =====================================================================================================================
@@ -1482,9 +1542,13 @@ function Invoke-SIDataQuality {
         Seams: -Query (Log Analytics), -Invoke (the data database: sidata), -SettingsInvoke (the settings database: cfg.ChangeLog,
         the SuperAdmins; default -Invoke), -Send ({ param([string[]]$To, [string]$Subject, [string]$Html) } -> $true when sent;
         none = no mail), -Globals, -Now, -RunId. -DryRun: measures and compares, writes and sends nothing.
-        Returns @{ Status; RunId; CollectionTime; Metrics; Anomalies; Learning; EarlierRuns; Lines; Mailed; MailNote; Problems }.
+        RUN-WEIGHT-1 (moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time'): -HeldSources
+        (the data sync's .HeldSources) gives the assets per source; Log Analytics (-Query) is NOT read in the run, nor
+        sidata.CiRecord. -Full (the tests only) is the full computation as before (New-SIDataQualityFingerprint -Full).
+        Returns @{ Status; RunId; CollectionTime; Metrics; Anomalies; Learning; EarlierRuns; Lines; Mailed; MailNote; Problems;
+        NotRun; NotMeasured (the key prefixes not measured this run -- not a 0) }.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Query, [Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$SettingsInvoke, [scriptblock]$Send,
+    param([scriptblock]$Query, [Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$SettingsInvoke, [scriptblock]$Send,
           [System.Collections.IDictionary]$Globals, [string]$RunId = ([guid]::NewGuid().ToString()), [datetime]$Now = [datetime]::UtcNow,
           [int]$LookbackDays = 3, [switch]$DryRun, [scriptblock]$Log = { param($l, $m) }, [string]$DataModelRoot,
           # #1053 the correlation gatekeeper's result of this run (Invoke-SICorrelationSuspects, run at the start of the data
@@ -1492,8 +1556,13 @@ function Invoke-SIDataQuality {
           $CorrelationSuspects,
           # #1365 the duplicate check's result of this run (Invoke-SIDataDuplicateCheck): its key numbers (kind dup, dup.*) join the
           # run's -- stored for the trend, never compared, never a warning of this check (its own WARN line and run issue say it)
-          $DuplicateCheck)
-    $res = [ordered]@{ Status = ''; RunId = $RunId; CollectionTime = $null; Metrics = @(); Anomalies = @(); Learning = $true; EarlierRuns = 0; Lines = @(); Mailed = $false; MailNote = ''; MailState = ''; Problems = @(); NotRun = @() }
+          $DuplicateCheck,
+          # RUN-WEIGHT-1 the counts the data sync holds (Invoke-SIDataSyncCore .HeldSources); none = the assets per source
+          # are not measured this run
+          [AllowNull()]$HeldSources,
+          # the tests only: the full computation (Log Analytics + the sidata.CiRecord scan) -- never passed by the data sync
+          [switch]$Full)
+    $res = [ordered]@{ Status = ''; RunId = $RunId; CollectionTime = $null; Metrics = @(); Anomalies = @(); Learning = $true; EarlierRuns = 0; Lines = @(); Mailed = $false; MailNote = ''; MailState = ''; Problems = @(); NotRun = @(); NotMeasured = @() }
     if (-not $SettingsInvoke) { $SettingsInvoke = $Invoke }
     try {
         $settings = Get-SIDataQualitySettings -Globals $Globals
@@ -1504,7 +1573,8 @@ function Invoke-SIDataQuality {
             & $Log 'INFO' 'data quality: the fingerprint tables are not in the database yet (setup and the updater apply sql\si-data-schema.sql) -- nothing measured this run'
             return [pscustomobject]$res
         }
-        $fp = New-SIDataQualityFingerprint -Query $Query -Invoke $Invoke -LookbackDays $LookbackDays -DataModelRoot $DataModelRoot
+        $fp = New-SIDataQualityFingerprint -Query $Query -Invoke $Invoke -LookbackDays $LookbackDays -DataModelRoot $DataModelRoot -HeldSources $HeldSources -Now $Now -Full:$Full
+        $res.NotMeasured = @($fp.NotMeasured)
         $res.Problems = @($fp.Problems); foreach ($p in @($fp.Problems)) { & $Log 'WARN' ('data quality: not measured -- ' + $p) }
         $res.NotRun = @($fp.NotRun); foreach ($p in @($fp.NotRun)) { & $Log 'INFO' ('data quality: not compared -- ' + $p) }
         $res.CollectionTime = $fp.CollectionTime

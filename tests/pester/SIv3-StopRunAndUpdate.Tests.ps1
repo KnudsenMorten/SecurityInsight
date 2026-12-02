@@ -255,6 +255,37 @@ Describe 'THE ORDER: the updater is never started before the stop is confirmed' 
         $env['SI_ProSqlServer'] | Should -Be 'server.database.windows.net'
         ($script:Said -join "`n") | Should -Match '1\. CANCEL: caj-si-flow started once with SI_FLOW_CANCEL=1 for run run-8 -- execution caj-si-flow-z\d+ \(read back: Running\); audit: job\.flowrun\.cancel written'
     }
+    It 'framework UPDATE-NOW: -CancelEnv marks the cancel forced (SI_FLOW_CANCEL_FORCED=1) and never replaces the cancel''s own values; -SkipUpdate starts no updater' {
+        New-TestWorld -Running $true
+        $script:Said = New-Object System.Collections.Generic.List[string]
+        $r = Invoke-SIStopRunAndUpdate -Arm $script:Arm -SubscriptionId $script:Sub -ResourceGroup $script:Rg -Reason 'forced update to 3.1.60: owner' -Apply -SkipUpdate -PollSeconds 30 -By 'SecurityInsight update (forced)' `
+                 -Sql $script:Sql -ReadUpdateState $script:ReadState -Sleep $script:Sleep -Now $script:Now -Say { param($l, $c) $script:Said.Add($l) } `
+                 -CancelEnv @{ SI_FLOW_CANCEL_FORCED = '1'; SI_FLOW_CANCEL = '0'; SI_FLOW_CANCEL_RUN = 'run-x' }
+        $r.Outcome | Should -Be 'stopped'
+        $starts = @(Get-StartCalls)
+        $starts.Count | Should -Be 1 -Because 'only the cancel is started'
+        $env = Get-BodyEnv $starts[0].Body
+        $env['SI_FLOW_CANCEL_FORCED'] | Should -Be '1'
+        $env['SI_FLOW_CANCEL'] | Should -Be '1'
+        $env['SI_FLOW_CANCEL_RUN'] | Should -Be 'run-8'
+        $env['SI_AUDIT_STARTED_BY'] | Should -Be 'SecurityInsight update (forced)'
+    }
+    It 'review 3.1.60 B#2: -StepFilter / -OnlyRunExecutions -- a job outside the set, or an execution older than the run, never holds the confirmation' {
+        $mk = {
+            New-TestWorld -Running $true
+            # a config backup that never ends, and an identity execution that started long before the run (never stopped by the cancel)
+            $script:W.Jobs += (New-TestJob 'caj-si-config-backup'); $script:W.Ex['caj-si-config-backup'] = New-Object System.Collections.Generic.List[object]
+            $script:W.Ex['caj-si-config-backup'].Add((New-TestExec 'caj-si-config-backup-b1' 'Running' $script:T0.AddMinutes(-5)))
+            $script:W.Ex['caj-si-asset-datasync'].Add((New-TestExec 'caj-si-asset-datasync-old' 'Running' $script:T0.AddHours(-10)))
+        }
+        $args0 = @{ Arm = $script:Arm; SubscriptionId = $script:Sub; ResourceGroup = $script:Rg; Reason = 'forced update to 3.1.60: owner'; Apply = $true; SkipUpdate = $true; PollSeconds = 30; TimeoutMinutes = 5
+                    Sql = $script:Sql; ReadUpdateState = $script:ReadState; Sleep = $script:Sleep; Now = $script:Now; Say = { param($l, $c) } }
+        & $mk
+        (Invoke-SIStopRunAndUpdate @args0).Outcome | Should -Be 'timeout' -Because 'without the set, the backup and the old execution hold the confirmation'
+        & $mk
+        $r = Invoke-SIStopRunAndUpdate @args0 -StepFilter { param($n) $n -notmatch 'config-backup' } -OnlyRunExecutions
+        $r.Outcome | Should -Be 'stopped'
+    }
     It 'each step has its line, and both starts are on the audit trail' {
         New-TestWorld -Running $true
         $null = Invoke-TestRun -Apply

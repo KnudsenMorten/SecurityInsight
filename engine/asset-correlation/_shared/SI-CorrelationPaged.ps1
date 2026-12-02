@@ -208,6 +208,79 @@ function Get-SICorrelationBatchSql {
     "SET NOCOUNT ON; SELECT RowNo, Doc FROM sidata.CorrInput WHERE BatchNo = CONVERT(INT, @b) ORDER BY RowNo;"
 }
 
+function Get-SICorrelationRecordsExpectation {
+    <#
+        3.1.66 CORRECTNESS (2026-12-01, the waits sweep): in a container the freshness wait had nothing to wait for -- no
+        launcher transcripts (an empty run-start list) and no -ExpectFreshSince -- so correlation could read the PREVIOUS
+        snapshot of a collection whose records were still being published. Now it waits on the mark the collection steps
+        already write: per engine, the NEWEST run in parts (collect/<engine>/<runId>/manifest.json, not closed) whose records
+        are handed over; its records marker (records.json):
+          done     -> that run's collection time is the snapshot the engine must show (the freshness wait then waits for it
+                      in Log Analytics, as before);
+          failed   -> said; the engine's last published collection is used;
+          missing  -> waited for, polled every -PollSeconds, at most -MaxWaitSeconds (the freshness wait's own bound,
+                      SI_CorrelationFreshnessWaitSec, default 600); still missing -> ONE line, the engine's last published
+                      collection is used and the run is marked (Missing).
+        An engine without a run in parts is not looked at (as before). -Store: the state store seam (Read / List).
+        Never throws: a store that cannot be read is said (Why) and nothing is expected from it. Returns
+        @{ Expect (engine -> UTC time); Missing (engines); Failed (engines); Why; Lines }.
+    #>
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string[]]$Engines, [int]$MaxWaitSeconds = -1, [int]$PollSeconds = 10,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Now = { [datetime]::UtcNow }, [scriptblock]$Log = { param($m) Write-Host $m })
+    if ($MaxWaitSeconds -lt 0) { $MaxWaitSeconds = if ($global:SI_CorrelationFreshnessWaitSec) { [int]$global:SI_CorrelationFreshnessWaitSec } else { 600 } }
+    $out = [ordered]@{ Expect = @{}; Missing = @(); Failed = @(); Why = ''; Lines = @() }
+    $asTime = { param($v) if ($v -is [datetime]) { return ([datetime]$v).ToUniversalTime() }; $d = [datetime]::MinValue; if ([datetime]::TryParse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$d)) { $d } else { $null } }
+    $pending = @{}
+    try {
+        foreach ($e in @($Engines)) {
+            $prefix = 'collect/{0}/' -f $e.ToLowerInvariant()
+            $runs = @{}
+            foreach ($p in @(& $Store.List $prefix)) {
+                if (-not $p) { continue }
+                $rest = ([string]$p).Substring([Math]::Min($prefix.Length, ([string]$p).Length)); $id = ($rest -split '/', 2)[0]
+                if (-not $id) { continue }
+                if (-not $runs.ContainsKey($id)) { $runs[$id] = @{ Manifest = $false; Closed = $false } }
+                if ($rest -eq "$id/manifest.json") { $runs[$id].Manifest = $true }
+                if ($rest -eq "$id/closed.json") { $runs[$id].Closed = $true }
+            }
+            $best = $null
+            foreach ($id in @($runs.Keys)) {
+                if (-not $runs[$id].Manifest -or $runs[$id].Closed) { continue }
+                $m = $null; try { $t = & $Store.Read ('{0}{1}/manifest.json' -f $prefix, $id); if (-not [string]::IsNullOrWhiteSpace([string]$t)) { $m = $t | ConvertFrom-Json } } catch { $m = $null }
+                if ($null -eq $m -or -not ($m.PSObject.Properties['RecordsHandover'] -and [bool]$m.RecordsHandover)) { continue }
+                $w = & $asTime $m.WrittenUtc; $ct = & $asTime $m.CollectionTime
+                if ($null -eq $w -or $null -eq $ct) { continue }
+                if ($null -eq $best -or $w -gt $best.Written) { $best = [pscustomobject]@{ Id = $id; Written = $w; Collection = $ct } }
+            }
+            if ($best) { $pending[$e] = $best }
+        }
+    } catch { $out.Why = ('the collections'' records markers could not be read ({0}) -- the freshness wait works as before' -f $_.Exception.Message); return [pscustomobject]$out }
+    $start = & $Now; $said = $false
+    while ($pending.Count -gt 0) {
+        foreach ($e in @($pending.Keys)) {
+            $r = $pending[$e]; $mk = $null
+            try { $mk = Read-SICollectRecordsMarker -Store $Store -Engine $e -RunId $r.Id } catch { $mk = $null }
+            if ($null -eq $mk) { continue }
+            if ([string]$mk.State -eq 'done') { $out.Expect[$e] = $r.Collection }
+            else { $out.Failed += $e; $out.Lines += ('correlation: the records of {0}''s collection of {1:u} were not all published ({2}) -- its last published collection is used' -f $e, $r.Collection, [string]$mk.Reason) }
+            $pending.Remove($e)
+        }
+        if ($pending.Count -eq 0) { break }
+        $waited = ((& $Now) - $start).TotalSeconds
+        if ($waited -ge $MaxWaitSeconds) {
+            foreach ($e in @($pending.Keys | Sort-Object)) {
+                $out.Missing += $e
+                $out.Lines += ('correlation: the records of {0}''s collection of {1:u} were not published after {2:N0} s -- correlated on its last published collection; this run is marked' -f $e, $pending[$e].Collection, $waited)
+            }
+            break
+        }
+        if (-not $said) { & $Log ('correlation: waiting for the records of {0} to be published (at most {1} s)' -f ((@($pending.Keys | Sort-Object)) -join ', '), $MaxWaitSeconds); $said = $true }
+        & $Sleep $PollSeconds
+    }
+    foreach ($l in @($out.Lines)) { & $Log $l }
+    [pscustomobject]$out
+}
+
 function Wait-SICorrelationFreshSnapshot {
     <#
         The freshness wait of Get-SICorrelationSnapshot (the same expectations, the same bounded wait, the same lines) over

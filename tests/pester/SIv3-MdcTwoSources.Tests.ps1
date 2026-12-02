@@ -192,9 +192,15 @@ Describe 'per subscription: a release never makes a working install worse' {
         $r.Complete | Should -BeFalse
     }
     It 'data health follows the same rule: it reads the same result and says the warning' {
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- data health no
+        # longer reads every assessment (Get-SIMdcAssessmentRows -NoCache); it reads its sampled resources from BOTH sources
+        # with the same per-source rule: the API failing for a resource Resource Graph answers for = Resource Graph's rows,
+        # said; neither = that resource is not read (never "nothing there")
+        # 3.1.67: the API is read for every sampled resource as before, 4 at once ($mdcArmRead); the same per-source rule
         $t = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\data-health\Invoke-SIDataHealth.ps1'))
-        $t | Should -Match ([regex]::Escape("foreach (`$w in @(`$read.Warnings)) { if (`$w) { & `$log 'WARN' ([string]`$w) } }"))
-        $t.IndexOf('$read = Get-SIMdcAssessmentRows -NoCache') | Should -BeLessThan $t.IndexOf("if (-not `$read.Complete) { throw")
+        $t | Should -Match ([regex]::Escape("if (`$gHas.ContainsKey(`$rid)) { & `$log 'WARN'"))
+        $t | Should -Match ([regex]::Escape("else { `$failed.Add('mdc:' + `$rid) }"))
+        $t | Should -Not -Match ([regex]::Escape('Get-SIMdcAssessmentRows -NoCache'))
     }
 }
 
@@ -255,12 +261,20 @@ Describe 'the data-health check judges the combined data' {
         $h[0].Changed | Should -Be ([datetime]::new(2026, 10, 20, 0, 0, 0, [DateTimeKind]::Utc))
     }
     It 'the check is wired to the combined read, says the gap, and a read that is not whole is not a read' {
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the combined
+        # read (Resource Graph + the API, union per assessment) now covers the SAMPLED resources only: the same Resource Graph
+        # query narrowed to them, the API per resource, merged by Merge-SIMdcAssessmentRows into the same health rows
         $t = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\data-health\Invoke-SIDataHealth.ps1'))
-        $t | Should -Match ([regex]::Escape('$read = Get-SIMdcAssessmentRows -NoCache'))
-        $t | Should -Match ([regex]::Escape("if (-not `$read.Complete) { throw"))
-        $t | Should -Match ([regex]::Escape('Format-SIMdcSourceGapText -Subscriptions @($read.GraphEmptySubscriptions)'))
-        $t | Should -Match ([regex]::Escape('$hr = ConvertTo-SIMdcHealthRows -Rows @($read.Rows)'))
+        $t | Should -Match ([regex]::Escape("(Get-SIMdcAssessmentRowsKql) -replace '\| where isnotempty\(ResourceId\)'"))
+        $t | Should -Match ([regex]::Escape('/providers/Microsoft.Security/assessments?api-version=2021-06-01'))
+        # moved on purpose 2026-12-01 (3.1.67): @( ) around Merge-SIMdcAssessmentRows (`, $rows`) made one list of one list --
+        # every sampled resource became one row; the merged rows are assigned first and passed as they are
+        $t | Should -Match ([regex]::Escape('$merged = Merge-SIMdcAssessmentRows -Graph @($g | Where-Object { $_ }) -Api $api.ToArray()'))
+        $t | Should -Match ([regex]::Escape('$hr = ConvertTo-SIMdcHealthRows -Rows $merged'))
+        $t | Should -Not -Match ([regex]::Escape('-Rows @(Merge-SIMdcAssessmentRows'))
         $t | Should -Not -Match "Search-SIResourceGraph -Query \`$q\)"
+        # the narrowed query keeps the shape the rows are read with
+        ((Get-SIMdcAssessmentRowsKql) -replace '\| where isnotempty\(ResourceId\)', '| where ResourceId in (dynamic(["/x"]))') | Should -Match 'where ResourceId in \(dynamic\(\["/x"\]\)\)'
     }
 }
 

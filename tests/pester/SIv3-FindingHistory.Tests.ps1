@@ -23,6 +23,9 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    # moved on purpose 2026-12-01 (3.1.66): owner 'i propose these chk go out' -- no run makes the checks from the change set any more;
+    # this suite proves them ON DEMAND (Invoke-SIDataHistory -ChangeSetChecks), as every run made them before
+    $script:SIChkDefaults = $global:PSDefaultParameterValues.Clone(); $global:PSDefaultParameterValues['Invoke-SIDataHistory:ChangeSetChecks'] = $true
     # #1481 the cases of this suite prove the OLD full path (SI_Data_OneModel off = the base, exactly); the one-model cases say on themselves
     $script:OneModelBefore = $global:SI_Data_OneModel; $global:SI_Data_OneModel = 'off'
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -420,7 +423,9 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
         [string](& $db.Seam "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c2" @{} 'scalar') | Should -Be 'differs'
         $w = @(Get-SIDataHistoryWarningText -Result $r)
         $w.Count | Should -BeGreaterThan 0
-        ($w -join ' ') | Should -Match 'Title'
+        # moved on purpose 2026-12-01 (3.1.66): owner 'history only, warehouse style' -- reconciliation per load, the full compare on demand (the sample is part of the on-demand full compare: -FullCompare 'on')
+        # (the reconciliation says WHAT differs -- counts / checksum -- and that the full compare names the columns on demand)
+        ($w -join ' ') | Should -Match 'reconciliation \(counts and content checksums\) differs'
         ($w -join ' ') | Should -Not -Match 'secret value'
         [long](& $db.Seam "SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = $c2 AND Title = N'secret value'" @{} 'scalar') | Should -Be 0 -Because 'the stored rows are untouched'
         # the next run writes it again (a differing collection is never a base) and it is the same again
@@ -434,12 +439,224 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
         $only | Should -BeGreaterThan 0
         $total = [long](& $db.Seam 'SELECT COUNT_BIG(*) FROM sidata.FindingState' @{} 'scalar')
         $null = & $db.Seam "DELETE FROM sidata.Finding WHERE CollectionId = $c1; UPDATE sidata.Collection SET RetiredAt = SYSUTCDATETIME() WHERE CollectionId = $c1;" @{} 'nonquery'
-        $r = Invoke-SIDataHistory -Invoke $db.Seam -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0
+        # 3.1.67 HIST-NEWEST-1 (review A H1): a run removes no history of another collection -- it counts it; idle time removes it
+        $rr = Invoke-SIDataHistory -Invoke $db.Seam -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0
+        $rr.RetireLeft | Should -Be 1
+        [long](& $db.Seam "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $c1" @{} 'scalar') | Should -BeGreaterThan 0 -Because 'the run leaves it to idle time'
+        $r = Invoke-SIDataHistory -Invoke $db.Seam -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0 -OutsideRun
         $r.Status | Should -Be 'ok'
         [long](& $db.Seam "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $c1" @{} 'scalar') | Should -Be 0
         [long](& $db.Seam "SELECT COUNT_BIG(*) FROM sidata.HistoryRun WHERE CollectionId = $c1" @{} 'scalar') | Should -Be 0
         [long](& $db.Seam 'SELECT COUNT_BIG(*) FROM sidata.FindingState' @{} 'scalar') | Should -Be ($total - $only)
         foreach ($c in $script:E.C[1], $script:E.C[2]) { Assert-Same $db $c "collection $c after the retention" }
+    }
+    It '3.1.67 HIST-NEWEST-1: THE RUN writes the newest only and deletes no history of another collection (every statement captured); an incomplete history is RETIRED (marked, never filled or written again); IDLE TIME removes everything beyond the newest + 2; the complete ones stay byte-identical; the readers read only complete collections' {
+        . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataHistoryServe.ps1')
+        $e = New-Estate
+        $db = $e.Db; $s = $db.Seam
+        $r0 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0
+        $r0.Verified | Should -Be 3
+        $c0 = $e.C[0]; $c1 = $e.C[1]; $c2 = $e.C[2]
+        # a fourth collection (the newest); the oldest leaves the collection store (rows removed, marked) with its history VERIFIED --
+        # before 3.1.67 kept "frozen" for SI_Data_HistoryDays (30); c1's history: a write by an EARLIER release that stopped part way
+        $c3 = [long](& $s $script:Seed @{ When = '2026-11-23T03:00:00'; Side = '3' } 'scalar')
+        $null = & $s "DELETE FROM sidata.Finding WHERE CollectionId = $c0; UPDATE sidata.Collection SET RetiredAt = SYSUTCDATETIME() WHERE CollectionId = $c0; UPDATE sidata.HistoryRun SET State = N'writing', ColumnSet = 'an-old-release' WHERE CollectionId = $c1;" @{} 'nonquery'
+        $mem = { param($c) [long](& $s "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $c" @{} 'scalar') }
+        $m0 = & $mem $c0; $m1 = & $mem $c1
+        $m0 | Should -BeGreaterThan 0; $m1 | Should -BeGreaterThan 0
+        $m2 = "SELECT m.*, CONVERT(varchar(64), st.StateHash, 2) AS H FROM sidata.FindingStateMember AS m JOIN sidata.FindingState AS st ON st.StateId = m.StateId WHERE m.CollectionId = $c2"
+        $before2 = Get-Rows $db $m2
+        $runSql = "SELECT State, Members, ColumnSet, SumStored, SumHistory, VerifyRows FROM sidata.HistoryRun WHERE CollectionId = $c2"
+        $run2 = Get-Rows $db $runSql
+        $stored1 = [long](& $s "SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = $c1" @{} 'scalar')
+        # THE RUN (the data sync: -Part newest; the history window not given = the product's, always 0), every statement captured
+        $cap = New-Object System.Collections.Generic.List[object]
+        $inner = $s
+        $spy = { param($Sql, $Params, $Mode) $cap.Add([pscustomobject]@{ Sql = [string]$Sql; P = $Params }); & $inner $Sql $Params $Mode }.GetNewClosure()
+        $lines = New-Object System.Collections.Generic.List[string]
+        $r = Invoke-SIDataHistory -Invoke $spy -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Part newest -DeadlineUtc ([datetime]::UtcNow.AddHours(1))
+        $why = $lines -join "`n"
+        $r.Status | Should -Be 'ok' -Because $why
+        $r.Written | Should -Be 1 -Because "the run writes the newest collection only`n$why"
+        $r.Retired | Should -Be 1 -Because $why
+        $r.RetireLeft | Should -Be 2 -Because "c0 (no longer kept) and c1 (retired) are left to idle time`n$why"
+        @($lines | Where-Object { $_ -match '^INFO history     : the collection of 2026-11-21 03:00 UTC: its history is incomplete -- its write by an earlier release stopped part way and never finished -- so it is retired, never filled or written again' }).Count | Should -Be 1 -Because $why
+        $why | Should -Not -Match 'written again in full'
+        # NO statement of the run deletes history rows of any collection but the newest (the newest one's own rewrite: its members,
+        # change set and run row, and the walk of the states no member refers to any more)
+        $hist = 'sidata\.(FindingStateMember|FindingStateDelta|HistoryRun|HistoryCompare)\b'
+        # 3.1.68 (review A M-A): and no walk of every finding state in the run -- the newest one's first write removed no member
+        @($cap | Where-Object { $_.Sql -match 'FROM sidata\.FindingState AS s WHERE s\.StateId >' }).Count | Should -Be 0 -Because 'the run never walks sidata.FindingState'
+        $bad = @($cap | Where-Object { $_.Sql -match ('(DELETE|TRUNCATE)[^;]*' + $hist) } | Where-Object {
+            $ids = @(); foreach ($k in 'C', 'CollectionId') { if ($_.P -and $_.P.ContainsKey($k)) { $ids += [string]$_.P[$k] } }
+            -not ($ids -contains [string]$c3) })
+        $bad.Count | Should -Be 0 -Because ("the run deleted history of another collection:`n" + (@($bad | Select-Object -First 2 | ForEach-Object { $_.Sql.Substring(0, [Math]::Min(300, $_.Sql.Length)) }) -join "`n"))
+        @($cap | Where-Object { $_.Sql -match 'TRUNCATE TABLE' }).Count | Should -Be 0
+        (& $mem $c0) | Should -Be $m0 -Because 'the run removes nothing of the collection no longer kept'
+        (& $mem $c1) | Should -Be $m1 -Because 'the run only marks the incomplete one'
+        [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c1" @{} 'scalar') | Should -Be 'retired'
+        # the complete older one: BYTE-IDENTICAL; the newest verified; both read back exactly as stored
+        $after2 = Get-Rows $db $m2
+        (Compare-Object -ReferenceObject @($before2) -DifferenceObject @($after2) -CaseSensitive | Measure-Object).Count | Should -Be 0 -Because 'collection c2''s history is byte-identical'
+        $run2b = Get-Rows $db $runSql
+        (Compare-Object -ReferenceObject @($run2) -DifferenceObject @($run2b) -CaseSensitive | Measure-Object).Count | Should -Be 0
+        [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c3" @{} 'scalar') | Should -Be 'verified'
+        foreach ($c in $c2, $c3) { Assert-Same $db $c "kept complete collection $c" }
+        # THE READERS: only complete, verified collections are served; the retired one reads its stored rows, every row
+        $idx = [pscustomobject]@{ Known = $true; Missing = @() }
+        $sv = Invoke-SIDataHistoryServe -Invoke $s -Mode 'on' -Log $script:Quiet -Indexes $idx
+        @($sv.Served) | Should -Not -Contain $c1
+        @($sv.Served) | Should -Not -Contain $c0
+        @($sv.Served) | Should -Contain $c3
+        [int](& $s "SELECT COUNT(*) FROM sidata.FindingHistoryServes($c1)" @{} 'scalar') | Should -Be 0
+        [int](& $s "SELECT CONVERT(int, FromHistory) FROM sidata.FindingSourceOf($c1)" @{} 'scalar') | Should -Be 0
+        (Get-Rows $db "SELECT * FROM sidata.vFinding WHERE CollectionId = $c1").Count | Should -Be $stored1 -Because 'the retired history''s collection is read from its stored rows, every row'
+        # IDLE TIME (the bounded window, -OutsideRun): everything beyond the newest + 2 leaves -- writes nothing
+        $li = New-Object System.Collections.Generic.List[string]
+        $ri = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $li.Add("$l $m") }.GetNewClosure() -FirstSize 50 -OutsideRun
+        $wi = $li -join "`n"
+        $ri.Status | Should -Be 'ok' -Because $wi
+        $ri.Written | Should -Be 0 -Because $wi
+        $wi | Should -Match 'history     : retire -- 2 collection\(s\) left the history'
+        (& $mem $c0) | Should -Be 0; (& $mem $c1) | Should -Be 0
+        [long](& $s "SELECT COUNT_BIG(*) FROM sidata.HistoryRun WHERE CollectionId = $c0" @{} 'scalar') | Should -Be 0
+        [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c1" @{} 'scalar') | Should -Be 'retired' -Because 'its marker stays while it is kept: never written again'
+        @(& $s 'SELECT DISTINCT CollectionId FROM sidata.FindingStateMember ORDER BY CollectionId' @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [long]$_['CollectionId'] }) | Should -Be @($c2, $c3)
+        [long](& $s 'SELECT COUNT_BIG(*) FROM sidata.FindingStateMember AS m WHERE NOT EXISTS (SELECT 1 FROM sidata.FindingState AS x WHERE x.StateId = m.StateId)' @{} 'scalar') | Should -Be 0 -Because 'no state a kept collection holds was removed'
+        [long](& $s 'SELECT COUNT_BIG(*) FROM sidata.FindingState AS x WHERE NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.StateId = x.StateId)' @{} 'scalar') | Should -Be 0 -Because 'no state is left that no collection holds'
+        $after2i = Get-Rows $db $m2
+        (Compare-Object -ReferenceObject @($before2) -DifferenceObject @($after2i) -CaseSensitive | Measure-Object).Count | Should -Be 0
+        foreach ($c in $c2, $c3) { Assert-Same $db $c "kept complete collection $c after the idle retire" }
+        # NEVER rewritten: neither the next run nor idle time writes it
+        $r2 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -Part newest -DeadlineUtc ([datetime]::UtcNow.AddHours(1))
+        $r2.Written | Should -Be 0; $r2.Retired | Should -Be 0; $r2.RetireLeft | Should -Be 0
+        (Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -OutsideRun).Written | Should -Be 0
+        [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c1" @{} 'scalar') | Should -Be 'retired'
+        # once c1 leaves the collection store, idle time takes its marker too
+        $null = & $s "DELETE FROM sidata.Finding WHERE CollectionId = $c1; UPDATE sidata.Collection SET RetiredAt = SYSUTCDATETIME() WHERE CollectionId = $c1;" @{} 'nonquery'
+        $null = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -OutsideRun
+        [long](& $s "SELECT COUNT_BIG(*) FROM sidata.HistoryRun WHERE CollectionId = $c1" @{} 'scalar') | Should -Be 0
+    }
+    It '3.1.67 HIST-NEWEST-1, MANY OVER THE LIMIT (internal: 18 in the history, 7 incomplete): the run removes NOTHING and only counts; idle time removes them collection after collection and YIELDS AT ONCE when a run takes the install''s lock (resumed after); the updater''s path never retires; the kept three stay byte-identical' {
+        $e = New-Estate
+        $db = $e.Db; $s = $db.Seam
+        $all = @($e.C)
+        foreach ($k in 3..8) { $all += [long](& $s $script:Seed @{ When = ('2026-11-{0:00}T03:00:00' -f (20 + $k)); Side = [string](($k % 3) + 1) } 'scalar') }
+        $r0 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 200 -Days 0
+        $r0.Verified | Should -Be 9
+        $old = @($all[0..5]); $kept = @($all[6..8])
+        $null = & $s ("DELETE FROM sidata.Finding WHERE CollectionId IN ({0}); UPDATE sidata.Collection SET RetiredAt = SYSUTCDATETIME() WHERE CollectionId IN ({0}); UPDATE sidata.HistoryRun SET ColumnSet = 'fill-failed' WHERE CollectionId IN ({1});" -f ($old -join ','), (@($old[0], $old[2], $old[4]) -join ',')) @{} 'nonquery'
+        $oldMembers = { [long](& $s ("SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId IN ({0})" -f ($old -join ',')) @{} 'scalar') }
+        $oldLeft = { [long](& $s ("SELECT COUNT(DISTINCT CollectionId) FROM sidata.FindingStateMember WHERE CollectionId IN ({0})" -f ($old -join ',')) @{} 'scalar') }
+        $mAll = & $oldMembers
+        $keptSql = "SELECT m.*, CONVERT(varchar(64), st.StateHash, 2) AS H FROM sidata.FindingStateMember AS m JOIN sidata.FindingState AS st ON st.StateId = m.StateId WHERE m.CollectionId IN ($($kept -join ','))"
+        $before = Get-Rows $db $keptSql
+        # THE RUN: counts, removes nothing
+        $r1 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 200 -Part newest -DeadlineUtc ([datetime]::UtcNow.AddHours(1))
+        $r1.Status | Should -Be 'ok'
+        $r1.Written | Should -Be 0
+        $r1.RetireLeft | Should -Be 6
+        (& $oldMembers) | Should -Be $mAll -Because 'a run removes no history of another collection'
+        # THE UPDATER'S PATH (-NoRetire; the update's partition step passes it): removes nothing either
+        $ru = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 200 -OutsideRun -NoRetire
+        $ru.Written | Should -Be 0
+        (& $oldMembers) | Should -Be $mAll -Because 'the updater never retires'
+        $pm = Get-Content -Raw -LiteralPath (Join-Path $script:Root 'engine\pro-settings\SI-ProPartitionMove.ps1')
+        $pm | Should -Match ([regex]::Escape('-NoRetire:(-not $Retire)'))
+        $pm | Should -Match ([regex]::Escape('-FirstSize $FirstSize -NoRetire:$NoRetire'))
+        $ud = Get-Content -Raw -LiteralPath (Join-Path $script:Root 'container\updater\_shared\SI-UpdaterDatabase.ps1')
+        $ud | Should -Match ([regex]::Escape("`$siHkRetire['Retire'] = `$false"))
+        $ud | Should -Match ([regex]::Escape('-Compress $false @siHkRetire'))
+        # IDLE TIME, and a pipeline run takes the install's lock after two collections: the retire YIELDS (at the next question)
+        $null = & $s "IF SCHEMA_ID(N'cfg') IS NULL EXEC (N'CREATE SCHEMA cfg'); IF OBJECT_ID(N'cfg.PipelineLock') IS NULL CREATE TABLE cfg.PipelineLock (LockId NVARCHAR(32) NOT NULL PRIMARY KEY, Holder NVARCHAR(128) NULL, What NVARCHAR(200) NULL, FlowRunId NVARCHAR(64) NULL, AcquiredUtc DATETIME2(0) NULL, HeartbeatUtc DATETIME2(0) NULL); IF NOT EXISTS (SELECT 1 FROM cfg.PipelineLock WHERE LockId = N'install') INSERT cfg.PipelineLock (LockId) VALUES (N'install');" @{} 'nonquery'
+        $runLock = "UPDATE cfg.PipelineLock SET Holder = N'flow:daily:run-1', What = N'the daily run', FlowRunId = N'run-1', HeartbeatUtc = SYSUTCDATETIME() WHERE LockId = N'install';"
+        $contract = Get-SIDataHistoryContract; $everyWas = $contract.StopEverySeconds
+        $n = @{ D = 0 }
+        $inner = $s
+        try {
+            $contract.StopEverySeconds = 0
+            $l1 = New-Object System.Collections.Generic.List[string]
+            # the run takes the lock the moment the second collection has left (its line said)
+            $logTake = { param($l, $m) $l1.Add("$l $m"); if ([string]$m -match '^history     : retire -- the collection of .* member\(s\) removed in .* rows/s') { $n.D++; if ($n.D -eq 2) { $null = & $inner $runLock @{} 'nonquery' } } }.GetNewClosure()
+            $w1 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $logTake -FirstSize 200 -OutsideRun
+            $t1 = $l1 -join "`n"
+            $w1.Status | Should -Be 'progress' -Because $t1
+            $t1 | Should -Match 'stopped \(a pipeline run holds the install''s lock\)'
+            (& $oldLeft) | Should -Be 4 -Because "two left before the run took the lock, the rest waits`n$t1"
+            $w1.RetireLeft | Should -Be 4
+            # the run ends (its lock released): the next idle pass goes on and finishes
+            $null = & $s "UPDATE cfg.PipelineLock SET Holder = NULL, FlowRunId = NULL, HeartbeatUtc = NULL WHERE LockId = N'install';" @{} 'nonquery'
+            $l2 = New-Object System.Collections.Generic.List[string]
+            $w2 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $l2.Add("$l $m") }.GetNewClosure() -FirstSize 200 -OutsideRun
+            $w2.Status | Should -Be 'ok' -Because ($l2 -join "`n")
+            @($l2 | Where-Object { $_ -match 'history     : retire -- the collection of .* member\(s\) removed in .* rows/s' }).Count | Should -Be 4 -Because ($l2 -join "`n")
+        } finally { $contract.StopEverySeconds = $everyWas }
+        (& $oldMembers) | Should -Be 0
+        [long](& $s ("SELECT COUNT_BIG(*) FROM sidata.HistoryRun WHERE CollectionId IN ({0})" -f ($old -join ',')) @{} 'scalar') | Should -Be 0
+        (Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 200 -Part newest -DeadlineUtc ([datetime]::UtcNow.AddHours(1))).RetireLeft | Should -Be 0
+        $after = Get-Rows $db $keptSql
+        $after.Count | Should -Be $before.Count
+        (Compare-Object -ReferenceObject @($before) -DifferenceObject @($after) -CaseSensitive | Measure-Object).Count | Should -Be 0 -Because 'the kept collections'' history is byte-identical'
+        foreach ($c in $kept) { Assert-Same $db $c "kept collection $c" }
+        @(& $s 'SELECT DISTINCT CollectionId FROM sidata.FindingStateMember ORDER BY CollectionId' @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [long]$_['CollectionId'] }) | Should -Be $kept
+        [long](& $s 'SELECT COUNT_BIG(*) FROM sidata.FindingStateMember AS m WHERE NOT EXISTS (SELECT 1 FROM sidata.FindingState AS x WHERE x.StateId = m.StateId)' @{} 'scalar') | Should -Be 0
+        [long](& $s 'SELECT COUNT_BIG(*) FROM sidata.FindingState AS x WHERE NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.StateId = x.StateId)' @{} 'scalar') | Should -Be 0
+    }
+    It '3.1.67 HIST-NEWEST-1, THE IDLE RETIRE AT SIZE: 2 collections x 500,000 members + 200,000 states beyond the limit leave continuously in batches, a stop between batches leaves the rest for the next pass, the kept three untouched -- rows/s measured' {
+        $e = New-Estate
+        $db = $e.Db; $s = $db.Seam
+        $null = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 200 -Days 0
+        $keptSql = "SELECT m.*, CONVERT(varchar(64), st.StateHash, 2) AS H FROM sidata.FindingStateMember AS m JOIN sidata.FindingState AS st ON st.StateId = m.StateId WHERE m.CollectionId IN ($($e.C -join ','))"
+        $before = Get-Rows $db $keptSql
+        $states0 = [long](& $s 'SELECT COUNT_BIG(*) FROM sidata.FindingState' @{} 'scalar')
+        # two old collections, retired from the store, whose (verified) histories are big: synthetic members and states
+        $gen = [Diagnostics.Stopwatch]::StartNew()
+        $ids = @()
+        foreach ($d in '2026-10-01T03:00:00', '2026-10-02T03:00:00') { $ids += [long](& $s "INSERT sidata.Collection (CollectionTime, Kind, Status, RetiredAt) VALUES (CONVERT(datetime2(3), @T), 'Detailed', 'Complete', SYSUTCDATETIME()); SELECT CONVERT(bigint, SCOPE_IDENTITY());" @{ T = $d } 'scalar') }
+        $null = & $s @"
+SET NOCOUNT ON;
+;WITH n AS (SELECT TOP (200000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+INSERT sidata.FindingState (HomeCollectionId, StateHash, KeyHash, FirstCollectionId, LastCollectionId)
+SELECT $($ids[0]), HASHBYTES('SHA2_256', CONCAT(N'state-', i)), HASHBYTES('SHA2_256', CONCAT(N'key-', i)), $($ids[0]), $($ids[1]) FROM n;
+"@ @{} 'nonquery'
+        $s0 = [long](& $s "SELECT MIN(StateId) FROM sidata.FindingState WHERE HomeCollectionId = $($ids[0])" @{} 'scalar')
+        foreach ($c in $ids) {
+            $null = & $s @"
+SET NOCOUNT ON;
+;WITH n AS (SELECT TOP (500000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+INSERT sidata.FindingStateMember (CollectionId, FindingId, StateId, KeyHash)
+SELECT $c, 10000000 + i, $s0 + (i % 200000), HASHBYTES('SHA2_256', CONCAT(N'key-', i % 200000)) FROM n;
+INSERT sidata.HistoryRun (CollectionId, State, Members, ColumnSet) VALUES ($c, N'verified', 500000, N'x');
+"@ @{} 'nonquery'
+        }
+        Write-Host ('  [{0:HH:mm:ss}] retire at size: 1,000,000 members + 200,000 states made in {1:N1} s' -f [datetime]::UtcNow, $gen.Elapsed.TotalSeconds)
+        [long](& $s ("SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId IN ({0})" -f ($ids -join ',')) @{} 'scalar') | Should -Be 1000000
+        # (1) a pass stopped after a few batches: committed batches stay removed, the rest waits, said
+        $k = @{ N = 0 }
+        $stop = { $k.N++; if ($k.N -ge 4) { 'the window''s time is used (test)' } else { '' } }.GetNewClosure()
+        $l1 = New-Object System.Collections.Generic.List[string]
+        $p1 = Invoke-SIDataHistoryIdleRetire -Invoke $s -StopNow $stop -Log { param($l, $m) $l1.Add("$l $m") }.GetNewClosure()
+        $p1.Stopped | Should -Not -BeNullOrEmpty -Because ($l1 -join "`n")
+        $left1 = [long](& $s ("SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId IN ({0})" -f ($ids -join ',')) @{} 'scalar')
+        $left1 | Should -BeGreaterThan 0
+        $left1 | Should -BeLessThan 1000000
+        ($l1 -join "`n") | Should -Match 'stopped \(the window''s time is used \(test\)\)'
+        # (2) the next pass, never stopped: everything beyond the kept collections leaves, batch after batch -- measured
+        $l2 = New-Object System.Collections.Generic.List[string]
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $p2 = Invoke-SIDataHistoryIdleRetire -Invoke $s -Log { param($l, $m) $l2.Add("$l $m") }.GetNewClosure()
+        $sw.Stop()
+        $p2.Stopped | Should -BeNullOrEmpty -Because ($l2 -join "`n")
+        $p2.Collections | Should -Be 2
+        [long](& $s ("SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId IN ({0})" -f ($ids -join ',')) @{} 'scalar') | Should -Be 0
+        [long](& $s ("SELECT COUNT_BIG(*) FROM sidata.HistoryRun WHERE CollectionId IN ({0})" -f ($ids -join ',')) @{} 'scalar') | Should -Be 0
+        [long](& $s 'SELECT COUNT_BIG(*) FROM sidata.FindingState' @{} 'scalar') | Should -Be $states0 -Because 'every synthetic state left, every kept state stayed'
+        foreach ($x in $l2) { Write-Host ('  ' + $x) }
+        Write-Host ('[hist-retire] {0:N0} members + {1:N0} states removed in {2:N1} s = {3:N0} rows/s (members alone {4:N0}/s)' -f ($left1), $p2.States, $sw.Elapsed.TotalSeconds, (($left1 + $p2.States) / [Math]::Max(0.001, $sw.Elapsed.TotalSeconds)), ($left1 / [Math]::Max(0.001, $sw.Elapsed.TotalSeconds)))
+        # the kept three: byte-identical, read back exactly as stored
+        $after = Get-Rows $db $keptSql
+        (Compare-Object -ReferenceObject @($before) -DifferenceObject @($after) -CaseSensitive | Measure-Object).Count | Should -Be 0
+        foreach ($c in $e.C) { Assert-Same $db $c "kept collection $c" }
     }
     It 'a migration interrupted mid-way resumes from its mark and ends verified, every finding a member once' {
         $script:M = New-Estate
@@ -522,10 +739,10 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
         $orph = [long](& $s 'SELECT COUNT_BIG(*) FROM sidata.FindingState AS s WHERE NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.StateId = s.StateId)' @{} 'scalar')
         $orph | Should -BeGreaterThan 0
         (Remove-SIDataHistoryOrphanStates -Invoke $s -UnlessWriting) | Should -Be $orph -Because 'the only writing row is of a retired collection'
-        # a bounded window (no retention there) closes both, and says so
+        # a bounded window closes both, and says so -- 3.1.67 HIST-NEWEST-1 (review A H3): through the idle retire, one line each
         $lines = New-Object System.Collections.Generic.List[string]
         $r = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -OutsideRun -Days 0
-        @($lines | Where-Object { $_ -match 'unfinished history of the collection of .* was removed' }).Count | Should -Be 2 -Because ($lines -join "`n")
+        @($lines | Where-Object { $_ -match 'retire -- the collection of .* \(no longer kept\): [0-9,]+ member\(s\) removed' }).Count | Should -Be 2 -Because ($lines -join "`n")
         [long](& $s "SELECT COUNT_BIG(*) FROM sidata.HistoryRun WHERE CollectionId IN ($c1, $c2)" @{} 'scalar') | Should -Be 0
         [long](& $s "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId IN ($c1, $c2)" @{} 'scalar') | Should -Be 0
         # every member left still has its state, and the kept collection is as it was
@@ -540,7 +757,8 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
         $db = $e.Db; $s = $db.Seam
         $on = [pscustomobject]@{ Mode = 'on'; On = $true; Source = 'test' }
         $lines = New-Object System.Collections.Generic.List[string]
-        $r1 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Days 0 -OneModel $on
+        # moved on purpose 2026-12-01 (3.1.66): owner 'history only, warehouse style' -- reconciliation per load, the full compare on demand (the sample is part of the on-demand full compare: -FullCompare 'on')
+        $r1 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Days 0 -OneModel $on -FullCompare 'on'
         $r1.Status | Should -Be 'ok' -Because ($lines -join "`n"); $r1.Verified | Should -Be 3
         # the parts rotate oldest first (0, 1, 2) and the compare is recorded as the sample's, with fewer rows than the collection
         @(& $s 'SELECT RollSlot FROM sidata.HistoryRun ORDER BY CollectionId' @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [int]$_['RollSlot'] }) | Should -Be @(0, 1, 2)
@@ -554,7 +772,7 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
         $null -ne $outside | Should -BeTrue
         $null = & $s "DELETE FROM sidata.FindingStateMember WHERE CollectionId = $c3 AND FindingId = $outside; UPDATE sidata.HistoryRun SET State = N'written' WHERE CollectionId = $c3;" @{} 'nonquery'
         $lines.Clear()
-        $r2 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Days 0 -OneModel $on
+        $r2 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Days 0 -OneModel $on -FullCompare 'on'
         ($lines -join "`n") | Should -Match 'found [0-9,]+ difference\(s\) -- its history is written again in full and compared in full now'
         @($r2.Differing | Where-Object { $_.Reader -eq 'the collection (sample)' }).Count | Should -Be 1 -Because 'the sample''s difference stays a warning (the fix request)'
         [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c3" @{} 'scalar') | Should -Be 'verified'
@@ -565,25 +783,24 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
         $null -ne $sid | Should -BeTrue
         $null = & $s "UPDATE sidata.FindingState SET Title = CONCAT(Title, N' (changed)') WHERE StateId = $sid; UPDATE sidata.HistoryRun SET State = N'written' WHERE CollectionId = $c3;" @{} 'nonquery'
         $lines.Clear()
-        $r3 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Days 0 -OneModel $on
+        $r3 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Days 0 -OneModel $on -FullCompare 'on'
         ($lines -join "`n") | Should -Match 'its history is written again in full'
         [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c3" @{} 'scalar') | Should -Be 'verified'
         Assert-Same $db $c3 'after the second full rewrite'
-        # review B2: served after the readers are compared on the SAMPLED CIs (fewer rows than the whole collection's)
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- served because verified;
+        # the readers are no longer compared in the run (no 'reader:' row)
         . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataHistoryServe.ps1')
         $idx = [pscustomobject]@{ Known = $true; Missing = @() }
         $sv = Invoke-SIDataHistoryServe -Invoke $s -Mode 'on' -Log $script:Quiet -Indexes $idx -OneModel $on
         @($sv.Served).Count | Should -Be 3
-        # (the middle collection kept its rolling part; the newest was written again in full above, so its readers were compared whole once)
-        $ci = [long](& $s "SELECT TOP (1) [Rows] FROM sidata.HistoryCompare WHERE CollectionId = $($e.C[1]) AND Reader = N'reader: CI page' ORDER BY HistoryCompareId DESC" @{} 'scalar')
-        $ci | Should -BeGreaterThan 0
-        $ci | Should -BeLessThan ([long](& $s "SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = $($e.C[1]) AND AssetKey IS NOT NULL" @{} 'scalar')) -Because 'the readers read the sampled CIs only'
+        [long](& $s "SELECT COUNT_BIG(*) FROM sidata.HistoryCompare WHERE Reader LIKE N'reader: %'" @{} 'scalar') | Should -Be 0
     }
-    It '#1481 review: one model on -- a stray + a missing member outside the sample (they net to zero) are found; an older collection written again re-makes the NEXT collection''s change set; the readers'' sampled compare keeps a collection with a wrong page copy unserved' {
+    It '#1481 review: one model on -- a stray + a missing member outside the sample (they net to zero) are found; an older collection written again re-makes the NEXT collection''s change set; a wrong page copy is found by the readers'' sampled compare in the test (3.1.66: the run serves the verified)' {
         $e = New-Estate -Changes
         $db = $e.Db; $s = $db.Seam
         $on = [pscustomobject]@{ Mode = 'on'; On = $true; Source = 'test' }
-        $null = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0 -OneModel $on
+        # moved on purpose 2026-12-01 (3.1.66): owner 'history only, warehouse style' -- reconciliation per load, the full compare on demand (the sample is part of the on-demand full compare: -FullCompare 'on')
+        $null = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0 -OneModel $on -FullCompare 'on'
         $c2 = $e.C[1]; $c3 = $e.C[2]
         $slot2 = [int](& $s "SELECT RollSlot FROM sidata.HistoryRun WHERE CollectionId = $c2" @{} 'scalar')
         $outSql = "SELECT TOP (2) m.FindingId FROM sidata.FindingStateMember AS m JOIN sidata.Finding AS f ON f.CollectionId = m.CollectionId AND f.FindingId = m.FindingId WHERE m.CollectionId = $c2 AND ($(Get-SIDataChangedSetSampleSql -Asset 'f.AssetKey')) = 0 ORDER BY m.FindingId"
@@ -595,7 +812,7 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
         $null = & $s "INSERT sidata.FindingStateMember ($mc, [FindingId]) SELECT $mc, m.FindingId + 900000000 FROM sidata.FindingStateMember AS m WHERE m.CollectionId = $c2 AND m.FindingId = $($out[0]); DELETE FROM sidata.FindingStateMember WHERE CollectionId = $c2 AND FindingId = $($out[1]); UPDATE sidata.HistoryRun SET State = N'written' WHERE CollectionId = $c2;" @{} 'nonquery'
         [long](& $s "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $c2" @{} 'scalar') | Should -Be ([long](& $s "SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = $c2" @{} 'scalar')) -Because 'the two errors net to zero'
         $lines = New-Object System.Collections.Generic.List[string]
-        $r = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Days 0 -OneModel $on
+        $r = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Days 0 -OneModel $on -FullCompare 'on'
         ($lines -join "`n") | Should -Match 'collection of .* found [0-9,]+ difference\(s\) -- its history is written again in full'
         @($r.Differing | Where-Object { $_.Reader -eq 'the collection (sample)' -and $_.Detail -match 'without a finding' }).Count | Should -Be 1
         [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c2" @{} 'scalar') | Should -Be 'verified'
@@ -617,11 +834,14 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
         $null = & $s "UPDATE sidata.FindingStateMember SET AssetName = CONCAT(AssetName, N' (wrong copy)') WHERE CollectionId = $c3 AND FindingId = $in;" @{} 'nonquery'
         $idx = [pscustomobject]@{ Known = $true; Missing = @() }
         $sl = New-Object System.Collections.Generic.List[string]
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the serving step no longer
+        # compares the readers: a verified collection is served; the wrong page copy is found by the readers' compare, which runs
+        # here in the test (Invoke-SIDataHistoryReaderCompare on the sampled CIs), never in a customer's run
         $sv = Invoke-SIDataHistoryServe -Invoke $s -Mode 'on' -Log { param($l, $m) $sl.Add("$l $m") }.GetNewClosure() -Indexes $idx -OneModel $on
-        @($sv.Served) | Should -Not -Contain ([long]$c3)
-        @($sv.Fallback).Count | Should -BeGreaterThan 0
-        ($sl -join "`n") | Should -Match 'differed between the history and the stored rows'
-        [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c3" @{} 'scalar') | Should -Be 'differs'
+        @($sv.Served) | Should -Contain ([long]$c3)
+        @($sv.Fallback).Count | Should -Be 0
+        $cmp = Invoke-SIDataHistoryReaderCompare -Invoke $s -CollectionId $c3 -Sample @{ Seed = [int]($c3 % 2147483647); Pct = 10; Slot = $slot3 }
+        $cmp.Differences | Should -BeGreaterThan 0 -Because 'the test''s readers'' compare finds the wrong page copy'
     }
     It 'review B3: members written before this release''s page keys get them FILLED IN PLACE from their states -- no collection written again, the copies equal the states, the column set moves on' {
         $e = New-Estate
@@ -668,7 +888,8 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
             $r2 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0
             $r2.Written | Should -Be 0
             [long](& $s 'SELECT COUNT_BIG(*) FROM sidata.HistoryRun WHERE ColumnSet <> @S' @{ S = $cols.Set } 'scalar') | Should -Be 0
-            # (b) one collection's fill fails: a warning naming it, that one written again in full, the others filled, the step goes on
+            # (b) one OLDER collection's fill fails: the step goes on, the others are filled, and (3.1.67 HIST-NEWEST-1, owner
+            # 2026-12-01 "all incomplete must go") that one is RETIRED -- never written again in full, its stored rows serve
             & $before
             $bad = [long]$e.C[1]
             $inner = $s
@@ -676,10 +897,20 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
             $lines.Clear()
             $r3 = Invoke-SIDataHistory -Invoke $failing -Mode 'on' -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure() -FirstSize 50 -Days 0
             $r3.Status | Should -Be 'ok' -Because ($lines -join "`n")
-            ($lines -join "`n") | Should -Match 'its new page column\(s\) could not be filled .* its history is written again in full'
-            $r3.Written | Should -Be 1 -Because 'the collection whose fill failed is written again in full'
-            @(& $s 'SELECT ColumnSet FROM sidata.HistoryRun ORDER BY CollectionId' @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_['ColumnSet'] } | Sort-Object -Unique) | Should -Be @($cols.Set)
-            foreach ($c in $e.C) { Assert-Same $e.Db $c "collection $c" }
+            ($lines -join "`n") | Should -Match 'its new page column\(s\) could not be filled .* so it is retired, never filled or written again'
+            $r3.Written | Should -Be 0 -Because 'an older collection whose fill failed is retired, never written again in full'
+            $r3.Retired | Should -Be 1
+            [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $bad" @{} 'scalar') | Should -Be 'retired'
+            [long](& $s "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $bad" @{} 'scalar') | Should -BeGreaterThan 0 -Because 'a run removes no history of another collection (review A H1): idle time does'
+            @(& $s "SELECT ColumnSet FROM sidata.HistoryRun WHERE CollectionId <> $bad ORDER BY CollectionId" @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_['ColumnSet'] } | Sort-Object -Unique) | Should -Be @($cols.Set)
+            foreach ($c in @($e.C | Where-Object { [long]$_ -ne $bad })) { Assert-Same $e.Db $c "collection $c" }
+            # the next run never writes it again either (in a run or outside one)
+            $r4 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0
+            $r4.Written | Should -Be 0
+            $r5 = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0 -OutsideRun
+            $r5.Written | Should -Be 0
+            [string](& $s "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $bad" @{} 'scalar') | Should -Be 'retired'
+            [long](& $s "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $bad" @{} 'scalar') | Should -Be 0 -Because 'idle time removed its members'
         } finally { $script:SIDataHistory.FillBudgetSeconds = $budget }
     }
     It 'review A (b6736c997) S1: a FROZEN collection whose fill fails WAITS and is tried again -- the next run fills it and it is read from its history again; S2: a column set that cannot be read serves nothing new' {
@@ -915,4 +1146,4 @@ WHERE w.StateId IS NULL OR d.StateId IS NULL
     }
 }
 
-AfterAll { $global:SI_Data_OneModel = $script:OneModelBefore }
+AfterAll { $global:SI_Data_OneModel = $script:OneModelBefore; $global:PSDefaultParameterValues = $script:SIChkDefaults }

@@ -106,8 +106,10 @@ function Invoke-SIDataScopedFullStep {
 function Get-SIDataMergeScopeReadySql { "SELECT CASE WHEN OBJECT_ID('sidata.MergeScope') IS NOT NULL AND OBJECT_ID('sidata.MergeScopePass') IS NOT NULL AND COL_LENGTH('sidata.MergeScope', 'OldTier') IS NOT NULL THEN 1 ELSE 0 END" }
 
 function Get-SIDataMergeScopePendingSql {
-    <# The collections with scope rows, oldest first, with their counts. #>
-    'SET NOCOUNT ON; SELECT s.CollectionId, COUNT_BIG(*) AS Findings FROM sidata.MergeScope AS s GROUP BY s.CollectionId ORDER BY s.CollectionId;'
+    <# The collections with scope rows, oldest first, with their counts. 3.1.66 S0-7: within the build scope (SI-DataBuildRule.ps1)
+       -- the run rebuilds the newest collection; an older one's rebuild is the data sync's idle mode's (scope 'all' = as before). #>
+    $scope = ''; if (Get-Command -Name Get-SIDataBuildScope -ErrorAction SilentlyContinue) { if ((Get-SIDataBuildScope) -ne 'all') { $scope = ' WHERE EXISTS (SELECT 1 FROM sidata.Collection AS c WHERE c.CollectionId = s.CollectionId' + (Get-SIDataBuildFilter -Alias 'c') + ')' } }
+    "SET NOCOUNT ON; SELECT s.CollectionId, COUNT_BIG(*) AS Findings FROM sidata.MergeScope AS s$scope GROUP BY s.CollectionId ORDER BY s.CollectionId;"
 }
 
 function Get-SIDataMergeScopeFullSql {

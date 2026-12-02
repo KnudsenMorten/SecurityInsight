@@ -214,6 +214,39 @@ function Select-SIRunHealthIngestTarget {
     return $true
 }
 
+# RUN-WEIGHT-1 (3.1.66, owner 2026-12-01 "then let them go" / "if they block time"): the run-health rule, resolved once per
+# process. Key -> @{ Dce; Dcr } (the endpoint and rule pinned when a row of this process was last resolved and posted).
+if ($null -eq $script:SIRunHealthResolved) { $script:SIRunHealthResolved = @{} }
+
+function Get-SIRunHealthResolveKey {
+    <# PURE. What a resolve holds for: the target (subscription, both resource groups, both names) and the row's columns
+       (a new column needs the table / rule step again). #>
+    param([string]$SubscriptionId, [string]$DcrResourceGroup, [string]$DcrName, [string]$DceResourceGroup, [string]$DceName, $Row)
+    $cols = if ($null -ne $Row) { (@($Row.PSObject.Properties.Name | Sort-Object) -join ',') } else { '' }
+    ('{0}|{1}|{2}|{3}|{4}|{5}' -f $SubscriptionId, $DcrResourceGroup, $DcrName, $DceResourceGroup, $DceName, $cols).ToLowerInvariant()
+}
+
+function Get-SIRunHealthResolved {
+    <# The endpoint and rule pinned for -Key in this process, or $null (resolve in full). #>
+    param([string]$Key)
+    if ($null -eq $script:SIRunHealthResolved -or -not $Key) { return $null }
+    if ($script:SIRunHealthResolved.ContainsKey($Key)) { return $script:SIRunHealthResolved[$Key] }
+    $null
+}
+
+function Set-SIRunHealthResolved {
+    <# Remember -Dce / -Dcr for -Key; nothing is remembered without both. #>
+    param([string]$Key, $Dce, $Dcr)
+    if ($null -eq $script:SIRunHealthResolved) { $script:SIRunHealthResolved = @{} }
+    if (-not $Key -or $null -eq $Dce -or $null -eq $Dcr) { return }
+    $script:SIRunHealthResolved[$Key] = [pscustomobject]@{ Dce = $Dce; Dcr = $Dcr }
+}
+
+function Clear-SIRunHealthResolved {
+    <# A failed post: forget every resolve, so the next row resolves in full. #>
+    $script:SIRunHealthResolved = @{}
+}
+
 function Resolve-SIRunHealthSubscriptionId {
     <#
         #281. The subscription the run-health rule and endpoint are looked up in. The first that has one:
@@ -498,6 +531,31 @@ function Send-SIRunHealthRow {
         $tableName = 'SI_RunHealth'
         $dcrName   = if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_RunHealth_DcrName)) { [string]$global:SI_RunHealth_DcrName } else { 'dcr-si-run-health' }
 
+        # RUN-WEIGHT-1 (3.1.66, owner 2026-12-01 "then let them go" / "if they block time"): the rule is resolved ONCE per
+        # process (the reachability pre-flight, the endpoint pin, the table / rule step, the cache refresh, the rule pin
+        # below) -- every later row of this process with the same target and the same columns is posted only, against the
+        # endpoint and rule pinned then (the flow runner posts a Start and an End per step). A failed post forgets it, so
+        # the next row resolves again.
+        $rhKey = Get-SIRunHealthResolveKey -SubscriptionId $subId -DcrResourceGroup $global:SI_DcrResourceGroup -DcrName $dcrName `
+                     -DceResourceGroup $dceRg -DceName $global:SI_DceName -Row $row
+        $rhKnown = Get-SIRunHealthResolved -Key $rhKey
+        if ($rhKnown) {
+            $global:AzDceDetails = @($rhKnown.Dce)
+            $global:AzDcrDetails = @($rhKnown.Dcr)
+            try {
+                $data = @($row)
+                $data = Repair-SILogColumnName -Data $data 4>$null
+                $data = Format-SILogRowsToSchema -Data $data 4>$null
+                $null = Send-SILogData `
+                    -DceName     $global:SI_DceName `
+                    -DcrName     $dcrName `
+                    -Data        $data `
+                    -TableName   $tableName `
+                    @authParams 4>$null
+            } catch { Clear-SIRunHealthResolved; throw }
+            return
+        }
+
         # v2.2.382 -- pre-flight check the DCR/DCE association before calling
         # AzLogDcrIngestPS. The actual post failure is already caught by the
         # outer try/catch in this function, but PowerShell 7's transcript
@@ -617,8 +675,11 @@ function Send-SIRunHealthRow {
             -Data        $data `
             -TableName   $tableName `
             @authParams 4>$null
+        # resolved and posted: the later rows of this process post only (RUN-WEIGHT-1, see above)
+        Set-SIRunHealthResolved -Key $rhKey -Dce @($global:AzDceDetails | Where-Object { $_ -and $_.name -eq $global:SI_DceName })[0] -Dcr @($global:AzDcrDetails | Where-Object { $_ -and $_.name -eq $dcrName })[0]
     }
     catch {
+        Clear-SIRunHealthResolved
         # Telemetry must never kill the run -- and must never fail INVISIBLY (#198). This was Write-Verbose under a
         # verbose preference this function itself forces off, so no failure here could ever be seen; the table
         # stayed empty for 30 days. Once per run, as a warning; the run continues.

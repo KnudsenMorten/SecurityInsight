@@ -118,6 +118,8 @@ Describe 'the container''s env -> ingest globals mapping (#281)' {
 Describe 'the run-health record reaches Log Analytics from a container (#281)' {
     BeforeEach {
         $script:st = Save-RHState; Clear-RHState; Set-Ring1Env
+        # RUN-WEIGHT-1 (3.1.66): the rule is resolved once per process -- every test here starts a "new process"
+        Clear-SIRunHealthResolved
         $script:calls = @{ Reach = @(); Update = @(); Send = @(); CacheAtUpdate = $null }
         Mock Get-SIAzContext { $null }
         Mock Send-SITelemetryRunEnd { }
@@ -217,6 +219,65 @@ Describe 'the run-health record reaches Log Analytics from a container (#281)' {
         $null = Initialize-SIContainerIngestGlobals
         Send-SIRunHealthRow -RunContext (New-RHContext) -Phase Start -WarningAction SilentlyContinue
         $script:calls.Send[0].Rules[0].id | Should -Be $script:OurDcr.id
+    }
+
+    # RUN-WEIGHT-1 (3.1.66, owner 2026-12-01 "then let them go" / "if they block time"): the rule is resolved ONCE per process,
+    # then every row is posted only -- the same endpoint, the same rule, the same table as the full resolve gives.
+    It 'RUN-WEIGHT-1: the second row of a process is posted only -- the same rule and endpoint as the full resolve, even after another publisher narrowed the cache' {
+        Mock Get-SIDcrList { @($script:ForeignDcr, $script:OurDcr) }
+        $global:SI_SPN_AppId = 'app-si'; $global:SI_SPN_Secret = 's'; $global:SI_SPN_TenantId = 't'
+        $null = Initialize-SIContainerIngestGlobals
+        $w = @()
+        Send-SIRunHealthRow -RunContext (New-RHContext) -Phase Start -NoTelemetry -WarningVariable +w -WarningAction SilentlyContinue
+        $reach1 = @($script:calls.Reach).Count; $reach1 | Should -BeGreaterThan 0
+        @($script:calls.Update).Count | Should -Be 1
+        # another publisher (Invoke-Output, the Defender recommendations) narrows the shared cache to ITS rule
+        $global:AzDcrDetails = @($script:OtherDcr); $global:AzDceDetails = @()
+        Send-SIRunHealthRow -RunContext (New-RHContext) -Phase End -ExitReason success -NoTelemetry -WarningVariable +w -WarningAction SilentlyContinue
+        @($w).Count | Should -Be 0 -Because ([string]($w -join ' | '))
+        @($script:calls.Update).Count | Should -Be 1 -Because 'the table / rule step ran once in this process'
+        @($script:calls.Reach).Count | Should -Be $reach1 -Because 'no second pre-flight read of the rule'
+        Should -Invoke Get-SIDcrList -Times 1 -Exactly -Because 'no second re-list (the first resolve listed once)'
+        @($script:calls.Send).Count | Should -Be 2
+        foreach ($s in $script:calls.Send) {
+            $s.DcrName | Should -Be 'dcr-si-run-health'; $s.Table | Should -Be 'SI_RunHealth'
+            @($s.Rules).Count | Should -Be 1; $s.Rules[0].id | Should -Be $script:OurDcr.id
+            $s.Endpoints[0].id | Should -Be $script:DceId
+        }
+    }
+    It 'RUN-WEIGHT-1: a failed post forgets the resolve -- the next row resolves in full again (as every row did before)' {
+        Mock Get-SIDcrList { @($script:ForeignDcr, $script:OurDcr) }
+        $global:SI_SPN_AppId = 'app-si'; $global:SI_SPN_Secret = 's'; $global:SI_SPN_TenantId = 't'
+        $null = Initialize-SIContainerIngestGlobals
+        Send-SIRunHealthRow -RunContext (New-RHContext) -Phase Start -NoTelemetry -WarningAction SilentlyContinue
+        Mock Send-SILogData { throw 'ingest refused' }
+        $w = @()
+        Send-SIRunHealthRow -RunContext (New-RHContext) -Phase End -ExitReason success -NoTelemetry -WarningVariable +w -WarningAction SilentlyContinue
+        [string]($w -join ' | ') | Should -Match 'Run-health record could not be saved: ingest refused' -Because 'the failure is said, as before'
+        Mock Send-SILogData { $script:calls.Send += [pscustomobject]@{ DcrName = $DcrName; Rules = @($global:AzDcrDetails) } }
+        Send-SIRunHealthRow -RunContext (New-RHContext) -Phase End -ExitReason success -NoTelemetry -WarningAction SilentlyContinue
+        @($script:calls.Update).Count | Should -Be 2 -Because 'after the failed post the rule is resolved in full again'
+        $script:calls.Send[-1].Rules[0].id | Should -Be $script:OurDcr.id
+    }
+    It 'RUN-WEIGHT-1: a row with a new column is not posted only -- the table / rule step runs for it' {
+        Mock Get-SIDcrList { @($script:ForeignDcr, $script:OurDcr) }
+        $global:SI_SPN_AppId = 'app-si'; $global:SI_SPN_Secret = 's'; $global:SI_SPN_TenantId = 't'
+        $null = Initialize-SIContainerIngestGlobals
+        $r1 = [pscustomobject]@{ A = 1 }; $r2 = [pscustomobject]@{ A = 1; B = 2 }
+        $k1 = Get-SIRunHealthResolveKey -SubscriptionId 's' -DcrResourceGroup 'rg' -DcrName 'd' -DceResourceGroup 'rg' -DceName 'e' -Row $r1
+        $k2 = Get-SIRunHealthResolveKey -SubscriptionId 's' -DcrResourceGroup 'rg' -DcrName 'd' -DceResourceGroup 'rg' -DceName 'e' -Row $r2
+        $k1 | Should -Not -Be $k2
+        (Get-SIRunHealthResolveKey -SubscriptionId 's' -DcrResourceGroup 'rg' -DcrName 'd' -DceResourceGroup 'rg' -DceName 'e' -Row ([pscustomobject]@{ A = 9 })) | Should -Be $k1 -Because 'values never matter, only the columns'
+        (Get-SIRunHealthResolveKey -SubscriptionId 's' -DcrResourceGroup 'rg' -DcrName 'other' -DceResourceGroup 'rg' -DceName 'e' -Row $r1) | Should -Not -Be $k1
+    }
+    It 'RUN-WEIGHT-1: a confirmed endpoint mismatch still posts nothing, on every row (nothing is remembered)' {
+        Mock Test-SIRunHealthDcrReachable { $false }
+        $global:SI_SPN_AppId = 'app-si'; $global:SI_SPN_Secret = 's'; $global:SI_SPN_TenantId = 't'
+        $null = Initialize-SIContainerIngestGlobals
+        Send-SIRunHealthRow -RunContext (New-RHContext) -Phase Start -NoTelemetry -WarningAction SilentlyContinue
+        Send-SIRunHealthRow -RunContext (New-RHContext) -Phase End -ExitReason success -NoTelemetry -WarningAction SilentlyContinue
+        @($script:calls.Send).Count | Should -Be 0
+        Should -Invoke Test-SIRunHealthDcrReachable -Times 2 -Exactly
     }
 }
 

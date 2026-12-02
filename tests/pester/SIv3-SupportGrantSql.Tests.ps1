@@ -222,7 +222,7 @@ Describe 'the engine''s and the web app''s rights on the support grant (least pr
         $g | Should -Not -Match "cfg\.Support(Consent|JitMarker|GrantOpen|GrantClose)'"
         $cs = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'pro-management\src\SI.Management.Web\Support\SupportGrantSweep.cs'))
         $cs | Should -Match "EXEC cfg\.SupportGrantSweep @By = N'web app';"
-        $cs | Should -Match 'TimeSpan\.FromMinutes\(5\)'
+        $cs | Should -Match 'TimeSpan\.FromMinutes\(30\)' -Because 'every 30 minutes since the idle web app no longer keeps its database awake (the heartbeat tick sweeps every 15)'
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'pro-management\src\SI.Management.Web\Notify\WebFeatureServices.cs')) | Should -Match 'AddHostedService<SI\.Management\.Web\.Support\.SupportGrantSweep>'
     }
 }

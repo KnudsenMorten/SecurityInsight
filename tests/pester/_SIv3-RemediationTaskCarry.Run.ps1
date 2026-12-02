@@ -8,7 +8,10 @@
 #>
 param([Parameter(Mandatory)][string]$EngineRoot, [Parameter(Mandatory)][string]$DataModel, [Parameter(Mandatory)][string]$Database,
       [Parameter(Mandatory)][ValidateSet('evidence', 'build')][string]$Step, [string]$In = '', [Parameter(Mandatory)][string]$Out,
-      [string]$OneModel = '', [int]$KeepClosedDays = 0, [int]$MinAssets = 0, [switch]$CheckAll)
+      [string]$OneModel = '', [int]$KeepClosedDays = 0, [int]$MinAssets = 0, [switch]$CheckAll,
+      # 3.1.66: the finding hashes of every collection made first (as the data sync's view context does), and after the build every
+      # working row's hashes compared with the same hashes worked out fresh from the row
+      [switch]$FindingHash)
 $ErrorActionPreference = 'Stop'
 $ans = [ordered]@{ Ok = $false; Error = ''; Result = $null; Log = @(); Evidence = @() }
 try {
@@ -58,7 +61,46 @@ try {
         $cmd = Get-Command Invoke-SIDataRemediationTasks
         if ($cmd.Parameters.ContainsKey('OneModel') -and $OneModel) { $prm['OneModel'] = $OneModel }
         if ($cmd.Parameters.ContainsKey('CheckAll') -and $CheckAll) { $prm['CheckAll'] = $true }
+        if ($FindingHash) {
+            # (as the data sync's view context does, before the tasks: the finding hashes of each collection that has none)
+            foreach ($dep in '_shared\SI-KqlError.ps1', 'pro-data\_shared\SI-DataKql.ps1', '_shared\data-sql\SI-DataModel.ps1', '_shared\data-sql\SI-DataSql.ps1', 'pro-data\_shared\SI-DataViewContext.ps1') { . (Join-Path $EngineRoot $dep) }; . (Join-Path $EngineRoot 'pro-data\_shared\SI-DataChangedSet.ps1')
+            $hcols = Get-SIDataFindingHashColumns -Invoke $seam -List (Get-SIViewStoredColumns)
+            $hset = Get-SIDataFindingHashSetId -Columns $hcols
+            foreach ($hc in @(& $sql 'SELECT c.CollectionId FROM sidata.Collection AS c WHERE NOT EXISTS (SELECT 1 FROM sidata.FindingHashState AS s WHERE s.CollectionId = c.CollectionId)' @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [long]$_['CollectionId'] })) {
+                Reset-SIDataChangedSetRunState
+                $null = Invoke-SIDataFindingHash -Invoke $seam -CollectionId $hc -Columns $hcols -SetId $hset -Log { param($l, $m) }
+            }
+        }
         $r = Invoke-SIDataRemediationTasks @prm
+        if ($FindingHash -and $r.Built -and $r.FromChanges) {
+            # every working row of this build: its kept or made hashes against the same hashes worked out fresh from its row now
+            $fields = [string[]]@((Get-SIRemediationTaskRuleFields -Plan (Get-SIFindingFieldPlan -Map $map)).Known)
+            $vsql = @"
+SET NOCOUNT ON;
+DECLARE @c INT = CONVERT(int, @Cid);
+DECLARE @bid UNIQUEIDENTIFIER = (SELECT BuildId FROM sidata.RemediationTaskBuildInput WHERE CollectionId = @c);
+DECLARE @ct DATETIME2(3) = (SELECT CollectionTime FROM sidata.Collection WHERE CollectionId = @c);
+DECLARE @runOk BIT = ISNULL((SELECT CASE WHEN NULLIF(x.RaPartialReason, N'') IS NULL OR x.RaPartialScope = N'reports' THEN 1 ELSE 0 END FROM sidata.Collection AS x WHERE x.CollectionId = @c), 0);
+CREATE TABLE #rep (ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+IF @runOk = 1 INSERT #rep (ReportName) SELECT DISTINCT s.ReportName FROM sidata.RaReportStatus AS s WHERE s.CollectionTime = @ct AND s.Grain = N'Detailed' AND s.State = N'Complete';
+DECLARE @life BIT = 0;
+IF EXISTS (SELECT 1 FROM sidata.KeyFigure AS kf WHERE kf.CollectionId = @c AND kf.Block = N'meta' AND kf.Figure = N'lifecycle_rows') SET @life = 1;
+$(Get-SIRemediationTaskEvidenceHashSql)
+SELECT COUNT_BIG(*) AS N, ISNULL(SUM(x.M), 0) AS Missing, ISNULL(SUM(x.D), 0) AS Differ,
+       (SELECT COUNT_BIG(*) FROM sidata.RemediationTaskRowStage AS z WHERE z.BuildId = @bid) AS Staged
+FROM (SELECT CASE WHEN rs.FindingId IS NULL THEN 1 ELSE 0 END AS M,
+             CASE WHEN rs.FindingId IS NOT NULL AND (rs.RowHash <> fr.RowHash OR rs.SigHash <> sg.SigHash OR rs.CtxHash <> fr.CtxHash) THEN 1 ELSE 0 END AS D
+      FROM sidata.Finding AS f
+$(Get-SIRemediationTaskKeyApplySql)
+      CROSS APPLY (SELECT CONVERT(binary(32), $(Get-SIRemediationTaskSigExpr -Fields $fields)) AS SigHash) AS sg
+      LEFT JOIN #feh AS feh ON feh.CanonicalKey = f.RaFindingKey
+      CROSS APPLY (SELECT $(Get-SIRemediationTaskRowHashSql -Fields $fields) AS RowHash, $(Get-SIRemediationTaskCtxHashSql -Fields $fields) AS CtxHash) AS fr
+      LEFT JOIN sidata.RemediationTaskRowStage AS rs ON rs.BuildId = @bid AND rs.FindingId = f.FindingId
+      WHERE f.CollectionId = @c AND f.RaFindingKey IS NOT NULL AND sp.P > 1) AS x;
+"@
+            $vr = @(& $sql $vsql @{ Cid = [string]$r.CollectionId } 'reader' | ForEach-Object { $_ })[0]
+            $r | Add-Member -NotePropertyName HashCheck -NotePropertyValue ([pscustomobject]@{ N = [long]$vr['N']; Missing = [long]$vr['Missing']; Differ = [long]$vr['Differ']; Staged = [long]$vr['Staged'] }) -Force
+        }
         $ans.Result = $r
         $ans.Log = @($log)
         $ids = @(& $sql 'SELECT DeviceId FROM sidata.SoftwareEvidenceDevice' @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_['DeviceId'] })

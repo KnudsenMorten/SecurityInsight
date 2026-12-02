@@ -71,6 +71,8 @@ BeforeAll {
         if ($Extra.ContainsKey('KeepClosedDays')) { $pa += @('-KeepClosedDays', [string]$Extra['KeepClosedDays']) }
         if ($Extra.ContainsKey('MinAssets')) { $pa += @('-MinAssets', [string]$Extra['MinAssets']) }
         if ($Extra.ContainsKey('CheckAll')) { $pa += '-CheckAll' }
+        # 3.1.66 the finding hashes made first (the data sync's order) and every working row's hashes checked after the build
+        if ($Step -eq 'build' -and $V.Hash) { $pa += '-FindingHash' }
         if ($Step -eq 'build') { Sql $V.Db 'INSERT dbo.BuildTimes (Ord, StartAt) VALUES (@o, SYSUTCDATETIME())' @{ o = $Ord } }
         $sw = [Diagnostics.Stopwatch]::StartNew()
         # each step in a process of its own, bounded (a step that hangs is said and stopped -- never a silent wait)
@@ -148,7 +150,14 @@ IF @v >= 3 UPDATE sidata.Ci SET Owner = N'owner-2' WHERE CiId = N'ci-3';
 IF @v >= 3 UPDATE sidata.Asset SET DepartmentId = 2 WHERE AssetKey = N'ci-8';
 -- the lifecycle marker of the collection, and the findings within their accepted lifecycle (ci-10)
 INSERT sidata.KeyFigure (CollectionId, Block, Figure, Value) VALUES (@c, N'meta', N'lifecycle_rows', 1);
-INSERT sidata.FindingLifecycleRisk (CollectionId, FindingId) SELECT @c, FindingId FROM sidata.Finding WHERE CollectionId = @c AND AssetKey = N'ci-10';
+INSERT sidata.FindingLifecycleRisk (CollectionId, FindingId) SELECT @c, FindingId FROM sidata.Finding WHERE CollectionId = @c AND (AssetKey = N'ci-10' OR (@v >= 5 AND AssetKey = N'ci-11'));
+-- 3.1.66 a joined input as the derive writes it onto the finding (the department of ci-12's asset) from variant 4
+IF @v >= 4 UPDATE sidata.Finding SET DepartmentId = 9 WHERE CollectionId = @c AND AssetKey = N'ci-12';
+-- 3.1.66 review B (M2) PREPARED view columns the finding hash leaves out move from variant 5 (as a release that fills them otherwise):
+-- a due date (ci-14), an end of support (ci-15), a CMDB name (ci-16) -- the finding hash stays, the row hash must be worked out again
+IF @v >= 5 UPDATE sidata.Finding SET FixDueDate = '2027-01-15' WHERE CollectionId = @c AND AssetKey = N'ci-14';
+IF @v >= 5 UPDATE sidata.Finding SET EosDate = '2027-02-01', EosStatus = N'End of support' WHERE CollectionId = @c AND AssetKey = N'ci-15';
+IF @v >= 5 UPDATE sidata.Finding SET ContextCmdbName = N'cmdb-ci-16-renamed' WHERE CollectionId = @c AND AssetKey = N'ci-16';
 MERGE sidata.CiBuildState AS b USING (SELECT N'FindingStateSnapshot' AS Name, CONVERT(NVARCHAR(400), @t, 127) AS Value) AS v ON b.Name = v.Name
 WHEN MATCHED THEN UPDATE SET Value = v.Value WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (v.Name, v.Value);
 SELECT @c;
@@ -224,10 +233,13 @@ Describe 'the remediation tasks from changes are the full build, row for row, co
         $script:NewTree = $(if ($env:SI_1484_UNDER_TEST_REF) { Get-Tree $env:SI_1484_UNDER_TEST_REF } else { $script:SIRoot })
         $script:V = [ordered]@{
             base  = @{ Name = 'base'; Tree = $script:BaseTree; OneModel = '' }
-            on    = @{ Name = 'on'; Tree = $script:NewTree; OneModel = 'on' }
+            on    = @{ Name = 'on'; Tree = $script:NewTree; OneModel = 'on'; Hash = (-not $env:SI_1484_UNDER_TEST_REF) }
             off   = @{ Name = 'off'; Tree = $script:NewTree; OneModel = 'off' }
             check = @{ Name = 'check'; Tree = $script:NewTree; OneModel = 'on' }
-            flip  = @{ Name = 'flip'; Tree = $script:NewTree; OneModel = 'on' }
+            flip  = @{ Name = 'flip'; Tree = $script:NewTree; OneModel = 'on'; Hash = (-not $env:SI_1484_UNDER_TEST_REF) }
+            # 3.1.66 (owner 2026-12-01 "i propose these chk go out"): the check out of the run -- 'every' makes it ON DEMAND
+            # (-CheckAll) on every collection, 'on' never does; the output must be the same, row for row
+            every = @{ Name = 'every'; Tree = $script:NewTree; OneModel = 'on'; Hash = (-not $env:SI_1484_UNDER_TEST_REF) }
         }
         # #1486 the flip database's switch per collection (the evidence write and the build of that collection alike)
         $script:FlipAt = @{ 1 = 'on'; 2 = 'off'; 3 = 'on'; 4 = 'off'; 5 = 'on'; 6 = 'on' }
@@ -259,6 +271,7 @@ Describe 'the remediation tasks from changes are the full build, row for row, co
                 $script:EvIds[$k][$ord] = @(Sql $vr.Db 'SELECT CONCAT(DeviceId, N''|'', EvidenceId) AS X FROM sidata.SoftwareEvidence' @{} 'reader' | ForEach-Object { $_.X } | Sort-Object)
                 $bx = @{ KeepClosedDays = 1 }
                 if ($k -eq 'flip') { $bx['OneModel'] = $script:FlipAt[$ord] }
+                if ($k -eq 'every') { $bx['CheckAll'] = $true }
                 if ($k -eq 'check' -and $ord -eq 4) {
                     # THE CHECK'S OWN PROOF: a stored row of the previous build a carry would copy, but the full build works out
                     # again (its context words) -- the check must find it, build the collection in full and say so
@@ -305,6 +318,28 @@ DELETE FROM sidata.Finding WHERE CollectionId = @c AND AssetKey = @a AND Affecte
             $e = @(Compare-Object @($script:Res['base'][$Ord].Evidence | Sort-Object) @($script:Res[$k][$Ord].Evidence | Sort-Object))
             $e.Count | Should -Be 0 -Because "$k collection ${Ord}: the evidence read back is the base's"
         }
+    }
+    It '3.1.66 THE HASHES OF AN UNCHANGED FINDING ARE KEPT: every working row of every build from changes holds exactly the hashes worked out fresh from its row; unchanged collections keep most, a changed input (a department on the finding, a lifecycle-risk mark, an incomplete report) is hashed again' {
+        if (-not $script:LocalSql) { Set-ItResult -Skipped -Because 'needs SI_TEST_LOCALSQL'; return }
+        if ($env:SI_1484_UNDER_TEST_REF) { Set-ItResult -Skipped -Because 'the code under test is another commit'; return }
+        $kept = @{}
+        foreach ($k in 'on', 'flip') {
+            foreach ($o in 1..6) {
+                $r = $script:Res[$k][$o].Result
+                if (-not $r.FromChanges) { continue }
+                $r.HashCheck | Should -Not -BeNullOrEmpty -Because "$k $o"
+                [long]$r.HashCheck.Missing | Should -Be 0 -Because "$k collection ${o}: every finding has its working row"
+                [long]$r.HashCheck.Differ | Should -Be 0 -Because "$k collection ${o}: a kept hash equals the fresh one"
+                [long]$r.HashCheck.Staged | Should -Be ([long]$r.HashCheck.N) -Because "$k collection ${o}: one working row per finding"
+                if ($k -eq 'on') { $kept[$o] = @{ Kept = [long]$r.HashesKept; N = [long]$r.HashCheck.N } }
+            }
+        }
+        Write-Host ('[3.1.66] hashes kept per collection (on): ' + ((@($kept.Keys | Sort-Object | ForEach-Object { '{0}: {1}/{2}' -f $_, $kept[$_].Kept, $kept[$_].N })) -join '; '))
+        $kept[3].Kept | Should -BeGreaterThan 0 -Because 'collection 3 keeps the hashes of its unchanged findings'
+        foreach ($o in 3, 4, 5, 6) { if ($kept.ContainsKey($o)) { $kept[$o].Kept | Should -BeLessThan $kept[$o].N -Because "collection $o changed some inputs: those findings are hashed again" } }
+        # M2: collection 5 moved the lifecycle-risk mark of ci-11 AND the prepared due date / end of support / CMDB name of ci-14..16
+        # (8 findings each): at least those 32 are hashed again although their finding hashes did not move
+        ($kept[5].N - $kept[5].Kept) | Should -BeGreaterOrEqual 32 -Because 'a changed prepared column hashes the finding again'
     }
     It 'THE FLIP (#1486): switching the one model on and off from collection to collection is the base''s, row for row; each ON collection after an OFF one is worked out in full, never carried from the OFF build' {
         if (-not $script:LocalSql) { Set-ItResult -Skipped -Because 'needs SI_TEST_LOCALSQL'; return }
@@ -384,6 +419,21 @@ DELETE FROM sidata.Finding WHERE CollectionId = @c AND AssetKey = @a AND Affecte
         [int]$c[5].Result.Carried | Should -Be 0
         $d5 = Compare-Snapshot $script:Snap['base'][5] $script:Snap['check'][5]
         ($d5 -join "`n") | Should -BeNullOrEmpty
+    }
+    It '3.1.66 THE CHECK OUT OF THE RUN: a run checks no CI and says nothing of it; the check made on demand (-CheckAll) on every collection gives the SAME rows -- it was pure verification' {
+        if (-not $script:LocalSql) { Set-ItResult -Skipped -Because 'needs SI_TEST_LOCALSQL'; return }
+        foreach ($ord in 1..6) {
+            $d = Compare-Snapshot $script:Snap['on'][$ord] $script:Snap['every'][$ord]
+            ($d -join "`n") | Should -BeNullOrEmpty -Because "collection ${ord}: with the check (every carriable CI built in full and compared) and without it, the same tasks, links, reports, hand-off views"
+            foreach ($n in $script:Counts) { [string]$script:Res['every'][$ord].Result.$n | Should -Be ([string]$script:Res['on'][$ord].Result.$n) -Because "collection $ord count $n" }
+            [int]$script:Res['on'][$ord].Result.Checked | Should -Be 0 -Because "collection ${ord}: a run checks no CI"
+            [int]$script:Res['every'][$ord].Result.CheckDifferences | Should -Be 0 -Because "collection ${ord}: nothing to find"
+            ($script:Res['on'][$ord].Log -join "`n") | Should -Not -Match 'checked in full' -Because 'a run says nothing about the check'
+        }
+        foreach ($ord in 3..5) { [int]$script:Res['every'][$ord].Result.Checked | Should -BeGreaterThan 0 -Because "control: collection $ord had carriable CIs the on-demand check built in full" }
+        $tOn = (3..6 | ForEach-Object { [double]$script:Res['on'][$_].WallSeconds } | Measure-Object -Sum).Sum
+        $tEv = (3..6 | ForEach-Object { [double]$script:Res['every'][$_].WallSeconds } | Measure-Object -Sum).Sum
+        Write-Host ('[3.1.66] remediation tasks, collections 3-6: without the check {0:N1} s, with the check on every carriable CI {1:N1} s' -f $tOn, $tEv)
     }
     It 'OFF IS THE BASE: with the switch off the task statements are the base commit''s, word for word' {
         if (-not $script:LocalSql) { Set-ItResult -Skipped -Because 'needs SI_TEST_LOCALSQL'; return }

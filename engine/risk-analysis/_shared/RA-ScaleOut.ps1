@@ -44,7 +44,9 @@ if (-not (Get-Command -Name Get-SIRaFixedSliceSeconds -ErrorAction SilentlyConti
 
 $script:RAScaleOut = @{
     MaxDequeue        = 3          # an item that ended its worker this many times is parked (the report NOT COMPLETE)
-    StartGraceMinutes = 15         # no item started this long after queueing -> the producer runs a worker itself
+    # 3.1.66 (moved on purpose 2026-12-01: owner 'if they block time let them go too'; release review B M4): the producer's own
+    # worker starts once the queue-scaled workers took as many reports as they are (Wait-RAScaleOutItems -ScaledWorkers)
+    StartGraceMinutes = 15         # no item started this long after queueing -> the producer runs a worker itself (3.1.66 M4: with the scaled workers counted it starts once they took theirs)
     PollSeconds       = 20
     ProgressSeconds   = 300
     SeqStride         = 1000000000000   # each report's rows are numbered from Ordinal x this (RaSeq is a BIGINT)
@@ -185,6 +187,25 @@ function Get-RAScaleOutMeasuredRows {
     0L
 }
 
+function Get-RAScaleOutMeasuredSeconds {
+    <#
+        PURE. 3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary'): the TIME a
+        report's query slices took at its newest run that measured it (the bucket history: MaxBucketSeconds, the longest
+        slice, x RanCount, the slices it ran -- the work the slices did at most, #833). 0 = not measured.
+    #>
+    param([hashtable]$History = @{}, [Parameter(Mandatory)][string]$Report)
+    if ($null -eq $History -or -not $History.ContainsKey($Report)) { return 0.0 }
+    $num = { param($h, $n) $v = $null; if ($h.PSObject.Properties[$n]) { $v = $h.$n }; if ($null -eq $v -or $v -is [System.DBNull]) { return 0.0 }
+             $d = 0.0; $t = $(if ($v -is [string]) { $v } else { [System.Convert]::ToString($v, [System.Globalization.CultureInfo]::InvariantCulture) })
+             if ([double]::TryParse($t, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { $d } else { 0.0 } }
+    foreach ($h in @($History[$Report])) {
+        if ($null -eq $h) { continue }
+        $s = & $num $h 'MaxBucketSeconds'; $c = & $num $h 'RanCount'
+        if ($s -gt 0 -and $c -ge 1) { return [double]($s * $c) }
+    }
+    0.0
+}
+
 function Get-RAScaleOutSplitRange {
     <# PURE. #831 B: the query slices [From, To) part -Part of -Parts covers of a report asked in -Buckets slices (contiguous,
        in slice order, every slice in exactly one part, the parts' sizes differ by one at most). #>
@@ -223,10 +244,10 @@ function Test-RAScaleOutSplittable {
         PURE. #831 B: whether a report MAY be split into parts -- only where the single job asks it in query slices whose count
         is remembered: the query carries the slice block, the report does not switch slicing off and is not set to one slice,
         the bucket counts are learned (AutoBucketCount), the report is not staged (a Summary report's groups are combined over
-        all its slices at once), and the on-demand bucket proof is off (it compares the whole report in one process).
+        all its slices at once). (The on-demand bucket proof and its -Proof switch were removed 2026-12-01, 3.1.66, RUN-WEIGHT-1.)
     #>
-    param([string]$Name, [AllowEmptyString()][string]$Query = '', $UseBucketFilter = $null, $BucketCount = $null, [bool]$AutoBucket = $true, [bool]$Proof = $false)
-    if (-not $AutoBucket -or $Proof) { return $false }
+    param([string]$Name, [AllowEmptyString()][string]$Query = '', $UseBucketFilter = $null, $BucketCount = $null, [bool]$AutoBucket = $true)
+    if (-not $AutoBucket) { return $false }
     if ([string]$Name -like '*_Summary*') { return $false }
     if ($null -ne $UseBucketFilter -and -not [bool]$UseBucketFilter) { return $false }
     if ($null -ne $BucketCount -and [string]$BucketCount -ne '' -and [int]$BucketCount -eq 1) { return $false }
@@ -277,17 +298,31 @@ function New-RAScaleOutPlan {
         $sp = $false; if ($r.PSObject.Properties['Splittable']) { $sp = [bool]$r.Splittable }
         # #873 B: the rows the report returned at its last run (0 = not measured)
         $rw = 0L; if ($r.PSObject.Properties['Rows'] -and $null -ne $r.Rows) { $rw = [long][Math]::Max(0L, [long]$r.Rows) }
-        $kept.Add([pscustomobject]@{ Name = $n; Ordinal = $ord; Buckets = $b; Splittable = $sp; Rows = $rw })
+        # 3.1.66: the seconds its slices took at its last run (Get-RAScaleOutMeasuredSeconds; 0 = not measured)
+        $sec = 0.0; if ($r.PSObject.Properties['Seconds'] -and $null -ne $r.Seconds) { $sec = [Math]::Max(0.0, [double]$r.Seconds) }
+        $kept.Add([pscustomobject]@{ Name = $n; Ordinal = $ord; Buckets = $b; Splittable = $sp; Rows = $rw; Seconds = $sec })
     }
     $runBuckets = 0L; foreach ($k in $kept) { $runBuckets += [long][Math]::Max(1, [int]$k.Buckets) }
     $runRows = 0L; foreach ($k in $kept) { $runRows += [long]$k.Rows }
+    # 3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary') THE MEASURED TIME
+    # decides: every report's expected seconds -- its own measurement, else the run's measured seconds per slice x its
+    # slices (a report never measured is estimated from what was measured, never a fixed number). No report measured =
+    # exactly as before (rows, else slices).
+    $mSec = 0.0; $mSl = 0L
+    foreach ($k in $kept) { if ([double]$k.Seconds -gt 0) { $mSec += [double]$k.Seconds; $mSl += [long][Math]::Max(1, [int]$k.Buckets) } }
+    $perSlice = 0.0; if ($mSec -gt 0 -and $mSl -gt 0) { $perSlice = $mSec / [double]$mSl }
+    $estOf = { param($k) if ([double]$k.Seconds -gt 0) { [double]$k.Seconds } elseif ($perSlice -gt 0) { $perSlice * [Math]::Max(1, [int]$k.Buckets) } else { 0.0 } }
+    $runSec = 0.0; foreach ($k in $kept) { $runSec += (& $estOf $k) }
     foreach ($k in $kept) {
         $parts = 1
+        $est = & $estOf $k
         if ($k.Splittable -and [int]$k.Buckets -gt 0) {
             # #873 B: a report whose rows were measured is split by its share of the run's measured rows (the work of a
             # Detailed report grows with its rows: scoring, the stored form, the write); without a measurement, by its
             # slices as before (#831 B). The parts and their slice ranges are made the same way either way.
-            if ([long]$k.Rows -gt 0) { $parts = Get-RAScaleOutCostSplitCount -Buckets ([int]$k.Buckets) -Cost ([long]$k.Rows) -RunCost $runRows -Workers $Workers }
+            # 3.1.66: a report whose TIME was measured is split by its share of the run's measured time first.
+            if ([double]$k.Seconds -gt 0) { $parts = Get-RAScaleOutCostSplitCount -Buckets ([int]$k.Buckets) -Cost ([long][Math]::Ceiling([double]$k.Seconds)) -RunCost ([long][Math]::Ceiling($runSec)) -Workers $Workers }
+            elseif ([long]$k.Rows -gt 0) { $parts = Get-RAScaleOutCostSplitCount -Buckets ([int]$k.Buckets) -Cost ([long]$k.Rows) -RunCost $runRows -Workers $Workers }
             else { $parts = Get-RAScaleOutSplitCount -Buckets ([int]$k.Buckets) -RunBuckets $runBuckets -Workers $Workers }
         }
         for ($p = 0; $p -lt $parts; $p++) {
@@ -296,7 +331,9 @@ function New-RAScaleOutPlan {
             # Size: the query slices this item asks (its range; a whole report: its remembered count, 1 when none) -- the queue
             # hands out the largest first (Publish-RAScaleOutItems); the ordinals and write numbers do not depend on it
             $sz = $(if ($parts -gt 1) { $t - $f } else { [Math]::Max(1, [int]$k.Buckets) })
-            $out.Add([pscustomobject]@{ Item = $out.Count; Report = $k.Name; Ordinal = $k.Ordinal; Part = $p; Parts = $parts; Buckets = $nb; From = $f; To = $t; Size = $sz })
+            # 3.1.66 Cost: the item's expected seconds (its share of the report's) -- the queue starts the LONGEST first
+            $cost = $(if ($parts -gt 1 -and [int]$k.Buckets -gt 0) { $est * ($t - $f) / [double]$k.Buckets } else { $est })
+            $out.Add([pscustomobject]@{ Item = $out.Count; Report = $k.Name; Ordinal = $k.Ordinal; Part = $p; Parts = $parts; Buckets = $nb; From = $f; To = $t; Size = $sz; Cost = [Math]::Round([double]$cost, 3) })
         }
     }
     $out.ToArray()
@@ -320,7 +357,8 @@ function New-RAScaleOutManifest {
         $pp = 0; $pn = 1; $pb = 0; $pf = 0; $pt = 0
         if ($_.PSObject.Properties['Parts'] -and [int]$_.Parts -gt 1) { $pp = [int]$_.Part; $pn = [int]$_.Parts; $pb = [int]$_.Buckets; $pf = [int]$_.From; $pt = [int]$_.To }
         $sz = 1; if ($_.PSObject.Properties['Size'] -and [int]$_.Size -gt 0) { $sz = [int]$_.Size }
-        [ordered]@{ Item = [int]$_.Item; Report = [string]$_.Report; Ordinal = [int]$_.Ordinal; Part = $pp; Parts = $pn; Buckets = $pb; From = $pf; To = $pt; Size = $sz } })
+        $co = 0.0; if ($_.PSObject.Properties['Cost'] -and $null -ne $_.Cost -and [double]$_.Cost -gt 0) { $co = [double]$_.Cost }
+        [ordered]@{ Item = [int]$_.Item; Report = [string]$_.Report; Ordinal = [int]$_.Ordinal; Part = $pp; Parts = $pn; Buckets = $pb; From = $pf; To = $pt; Size = $sz; Cost = $co } })
     $d = [ordered]@{ State = 'none'; Error = ''; Keys = 0L; Pages = 0 }
     if ($Defender) { foreach ($k in 'State', 'Error', 'Keys', 'Pages') { $v = $null; if ($Defender -is [System.Collections.IDictionary]) { $v = $Defender[$k] } elseif ($Defender.PSObject.Properties[$k]) { $v = $Defender.$k }; if ($null -ne $v) { $d[$k] = $v } } }
     $m['Defender'] = $d
@@ -331,10 +369,10 @@ function New-RAScaleOutManifest {
 }
 
 function Test-RAScaleOutNeedsDefenderKeys {
-    <# PURE. #673: the run's Defender recommendation list is loaded once by the producer when plan B (or its comparison) is on
-       and a report of the plan carries the hand-off markers -- never by two workers at once (each load clears the list). #>
-    param([AllowEmptyCollection()][string[]]$Queries = @(), [bool]$InEngine = $true, [bool]$Compare = $false)
-    if (-not $InEngine -and -not $Compare) { return $false }
+    <# PURE. #673: the run's Defender recommendation list is loaded once by the producer when plan B is on and a report of
+       the plan carries the hand-off markers -- never by two workers at once (each load clears the list). #>
+    param([AllowEmptyCollection()][string[]]$Queries = @(), [bool]$InEngine = $true)
+    if (-not $InEngine) { return $false }
     foreach ($q in @($Queries)) { if ([string]$q -and ([string]$q).IndexOf('//__SI_DFC_ANTIJOIN_BEGIN__') -ge 0) { return $true } }
     $false
 }
@@ -452,6 +490,19 @@ function Test-RAScaleOutRunLive {
     & $o $true ''
 }
 
+function Test-RAScaleOutLiveCheckDue {
+    <#
+        PURE. RUN-WEIGHT-1 (2026-12-01, 3.1.66; owner "then let them go" / "if they block time"): whether a worker asks
+        Test-RAScaleOutRunLive NOW. The answer is asked at most once a minute (-MinSeconds) at a query slice, a late retry or
+        a smaller slice -- a run that is over still stops the worker, at the latest a minute later and always before it hands
+        its report over (-Always). Only a LIVE answer is remembered (-LastLiveUtc); a run that is over stops the worker at
+        once, so there is nothing to remember. $null -LastLiveUtc = never asked = due.
+    #>
+    param([AllowNull()]$LastLiveUtc, [datetime]$Now = [datetime]::UtcNow, [int]$MinSeconds = 60, [switch]$Always)
+    if ($Always -or $null -eq $LastLiveUtc) { return $true }
+    return (($Now.ToUniversalTime() - ([datetime]$LastLiveUtc).ToUniversalTime()).TotalSeconds -ge $MinSeconds)
+}
+
 function Close-RAScaleOutRun {
     <# The run is over: a straggling message of it is discarded by any worker that takes it. Never throws. #>
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string]$Engine, [Parameter(Mandatory)][string]$RunId, [string]$Why = 'the run is over', [datetime]$Now = [datetime]::UtcNow)
@@ -498,7 +549,10 @@ function Publish-RAScaleOutItems {
     if (-not $Enqueue) { Initialize-SIQueue -Context $Context -QueueName $QueueName | Out-Null }
     $n = 0
     $sizeOf = { param($x) $s = $x['Size']; if ($null -eq $s -or [int]$s -lt 1) { 1 } else { [int]$s } }
-    foreach ($it in @(@($Manifest.Items) | Sort-Object -Property @{ Expression = { & $sizeOf $_ }; Descending = $true }, @{ Expression = { [int]$_['Item'] }; Ascending = $true })) {
+    # 3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary'): the LONGEST first --
+    # by the item's measured seconds (Cost) when the run measured any, then by its slices as before
+    $costOf = { param($x) $c = $x['Cost']; if ($null -eq $c) { 0.0 } else { [double]$c } }
+    foreach ($it in @(@($Manifest.Items) | Sort-Object -Property @{ Expression = { & $costOf $_ }; Descending = $true }, @{ Expression = { & $sizeOf $_ }; Descending = $true }, @{ Expression = { [int]$_['Item'] }; Ascending = $true })) {
         $payload = @{ RunId = [string]$Manifest.RunId; Engine = [string]$Manifest.Engine; Item = [int]$it.Item; Report = [string]$it.Report; Ordinal = [int]$it.Ordinal
                       ShardIndex = [int]$it.Item; ShardCount = [int]$Manifest.Parts; CollectionTime = [string]$Manifest.TimeText }
         # #831 B: one part of a split report -- which slices it runs
@@ -606,7 +660,7 @@ function Wait-RAScaleOutItems {
         counts passed are the same as without it. Workers whose records do not move leave the step's record where it is.
     #>
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)]$Manifest, [scriptblock]$LocalWorker, [bool]$UseKeda = $true,
-          [int]$StartGraceMinutes = $script:RAScaleOut.StartGraceMinutes, [int]$TimeoutMinutes = 0, [int]$PollSeconds = $script:RAScaleOut.PollSeconds,
+          [int]$StartGraceMinutes = $script:RAScaleOut.StartGraceMinutes, [int]$ScaledWorkers = 0, [int]$TimeoutMinutes = 0, [int]$PollSeconds = $script:RAScaleOut.PollSeconds,
           [int]$ProgressSeconds = $script:RAScaleOut.ProgressSeconds, [int]$MaxLocalRuns = ($script:RAScaleOut.MaxDequeue + 1), [int]$LeaseSeconds = 660,
           [scriptblock]$Sleep, [scriptblock]$Now, [scriptblock]$Log, [scriptblock]$SliceProgress, [scriptblock]$OnProgress)
     if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
@@ -655,8 +709,13 @@ function Wait-RAScaleOutItems {
         $runLocal = $false
         if ($LocalWorker) {
             if (-not $UseKeda -and $localRuns -lt $MaxLocalRuns -and $nowT -ge $nextLocalAt) { $runLocal = $true }
-            elseif ($UseKeda -and -not $graceUsed -and $started.Count -eq 0 -and ($nowT - $t0).TotalMinutes -ge $StartGraceMinutes) {
-                & $Log 'WARN' ('[scale-out] no worker has started a report {0} minute(s) after they were queued -- this job runs a worker itself, so the run does not wait' -f $StartGraceMinutes)
+            # 3.1.66 M4 (release review B): with -ScaledWorkers the job's own worker starts once the queue-scaled workers have taken
+            # as many reports as they are (the queue hands out the longest first, so this job takes from the END of the measured
+            # order, never the largest report); none started after -StartGraceMinutes: as before
+            elseif ($UseKeda -and -not $graceUsed -and (($ScaledWorkers -gt 0 -and $started.Count -ge [Math]::Min($ScaledWorkers, $n)) -or ($started.Count -eq 0 -and ($nowT - $t0).TotalMinutes -ge $StartGraceMinutes))) {
+                if ($ScaledWorkers -gt 0 -and $started.Count -gt 0) { & $Log 'INFO' ('[scale-out] the queue-scaled workers took {0} report(s), the longest first -- this job runs a worker itself on the rest, alongside them' -f $started.Count) }
+                elseif ($StartGraceMinutes -le 0) { & $Log 'INFO' '[scale-out] this job runs a worker itself at once, alongside the queue-scaled workers (the same worker: the reports are taken from the same queue)' }
+                else { & $Log 'WARN' ('[scale-out] no worker has started a report {0} minute(s) after they were queued -- this job runs a worker itself, so the run does not wait' -f $StartGraceMinutes) }
                 $graceUsed = $true; $runLocal = $true
             }
         }
@@ -987,7 +1046,7 @@ function New-RAScaleOutHandover {
     $per = [ordered]@{}
     foreach ($r in @($Reports)) {
         $e = [ordered]@{}
-        foreach ($k in 'RowCounts', 'ColumnFill', 'StatusDone', 'Notes', 'QueryHash', 'Retries', 'EmptyGivers', 'DfcCompare') {
+        foreach ($k in 'RowCounts', 'ColumnFill', 'StatusDone', 'Notes', 'QueryHash', 'Retries', 'EmptyGivers') {
             $t = $State[$k]
             if ($null -ne $t -and $t -is [System.Collections.IDictionary] -and $t.Contains($r)) { $e[$k] = ConvertTo-RAScaleOutPlain $t[$r] }
         }
@@ -1069,7 +1128,6 @@ function Merge-RAScaleOutHandovers {
             if ($e.ContainsKey('Notes')) { & $ensureHash 'Notes'; $State['Notes'][[string]$r] = ConvertFrom-RAScaleOutNote $e['Notes'] }
             if ($e.ContainsKey('QueryHash')) { & $ensureHash 'QueryHash'; $State['QueryHash'][[string]$r] = [string]$e['QueryHash'] }
             if ($e.ContainsKey('Retries')) { & $ensureHash 'Retries'; $rt = @{}; foreach ($k in @($e['Retries'].Keys)) { $rt[$k] = [long]$e['Retries'][$k] }; $State['Retries'][[string]$r] = $rt }
-            if ($e.ContainsKey('DfcCompare')) { & $ensureHash 'DfcCompare'; $State['DfcCompare'][[string]$r] = $e['DfcCompare'] }
             if ($e.ContainsKey('Stream')) { $streamReports[[string]$r] = $e['Stream'] }
         }
         $l = $h['Lists']
@@ -1096,7 +1154,9 @@ function Merge-RAScaleOutHandovers {
         }
         $kt = $Handovers[$i]['KqlTypes']
         if ($kt -and $null -ne $State['KqlTypes']) {
-            foreach ($k in @($kt.Keys)) { $prev = $null; if ($State['KqlTypes'].TryGetValue($k, [ref]$prev)) { if ($prev -ne [string]$kt[$k]) { $State['KqlTypes'][$k] = 'mixed' } } else { $State['KqlTypes'][$k] = [string]$kt[$k] } }
+            # 3.1.59: ContainsKey with a [string] key, never TryGetValue($k, [ref]): a key that is not a plain string (a hand-over parsed from JSON)
+            # made the by-ref call fail to bind ("Argument types do not match") and every report of the run ended not collected (3.1.58, one install)
+            foreach ($k in @($kt.Keys)) { $ks = [string]$k; if ($State['KqlTypes'].ContainsKey($ks)) { if ([string]$State['KqlTypes'][$ks] -ne [string]$kt[$k]) { $State['KqlTypes'][$ks] = 'mixed' } } else { $State['KqlTypes'][$ks] = [string]$kt[$k] } }
         }
     }
     [pscustomobject]@{ Counters = $ctr; FinalDesiredColumns = $cols; StreamReports = $streamReports; Reports = $names.ToArray(); Broken = $broken.ToArray(); Held = $held.ToArray() }

@@ -89,6 +89,67 @@ SELECT @t AS CollectionTime, ISNULL(@n, 0) AS Records;
 '@
 }
 
+function Get-SIDataHealthFeedCountSql {
+    <#
+        RUN-WEIGHT-1 (2026-12-01). The newest collection of a source's records and how many it holds, over EVERY record type
+        the source is stored as (@RecordTypes: a JSON array -- an Azure public IP is a public_ip record) of @Provider:
+          CollectionTime  the newest good feed close (sidata.RecordCollection) of those types, else their newest record;
+          Records         each type's newest good feed close within 6 h of it (the record writer's own count, summed), else
+                          the records of the newest collection counted.
+        @ActiveDays > 0: only the records the source saw in the @ActiveDays before the collection (SourceLastSeen; none
+        known = counted) -- the same window as the source's own count (Defender devices: advanced hunting). For ONE record
+        type and @ActiveDays 0 this is exactly Get-SIDataHealthNewestFeedSql.
+    #>
+    @'
+SET NOCOUNT ON;
+DECLARE @types TABLE (RecordType NVARCHAR(32) NOT NULL PRIMARY KEY);
+INSERT @types SELECT DISTINCT LEFT([value], 32) FROM OPENJSON(@RecordTypes) WHERE [value] IS NOT NULL;
+DECLARE @d INT = ISNULL(TRY_CONVERT(INT, @ActiveDays), 0);
+DECLARE @t DATETIME2(3) = NULL, @n BIGINT = NULL;
+IF OBJECT_ID('sidata.RecordCollection') IS NOT NULL
+    SELECT @t = MAX(c.CollectionTime) FROM sidata.RecordCollection AS c JOIN @types AS y ON y.RecordType = c.RecordType WHERE c.Provider = @Provider AND c.State = N'good';
+IF @t IS NULL AND OBJECT_ID('sidata.CiRecord') IS NOT NULL
+    SELECT @t = MAX(r.CollectionTime) FROM sidata.CiRecord AS r JOIN @types AS y ON y.RecordType = r.RecordType WHERE r.Provider = @Provider;
+IF @d = 0 AND @t IS NOT NULL AND OBJECT_ID('sidata.RecordCollection') IS NOT NULL
+    SELECT @n = SUM(CAST(x.Records AS BIGINT))
+    FROM (SELECT (SELECT TOP (1) c.Records FROM sidata.RecordCollection AS c
+                  WHERE c.Provider = @Provider AND c.RecordType = y.RecordType AND c.State = N'good' AND c.CollectionTime >= DATEADD(HOUR, -6, @t)
+                  ORDER BY c.CollectionTime DESC) AS Records
+          FROM @types AS y) AS x;
+IF @n IS NULL AND @t IS NOT NULL AND OBJECT_ID('sidata.CiRecord') IS NOT NULL
+    SELECT @n = COUNT_BIG(*) FROM sidata.CiRecord AS r JOIN @types AS y ON y.RecordType = r.RecordType
+    WHERE r.Provider = @Provider AND r.CollectionTime >= DATEADD(HOUR, -6, @t)
+      AND (@d = 0 OR r.SourceLastSeen IS NULL OR r.SourceLastSeen >= DATEADD(DAY, -@d, @t));
+SELECT @t AS CollectionTime, ISNULL(@n, 0) AS Records;
+'@
+}
+
+function Get-SIDataHealthStoredSampleSql {
+    <#
+        RUN-WEIGHT-1 (2026-12-01). The fixed sample of check (a): @Size record keys of the newest collection (@Newest, 6 h
+        tolerance) of @Provider / @RecordTypes (a JSON array), in the order of a checksum of the key and @Seed -- another
+        seed (another day) another pick, the same seed the same pick. @ActiveDays as Get-SIDataHealthFeedCountSql.
+    #>
+    @'
+SET NOCOUNT ON;
+DECLARE @types TABLE (RecordType NVARCHAR(32) NOT NULL PRIMARY KEY);
+INSERT @types SELECT DISTINCT LEFT([value], 32) FROM OPENJSON(@RecordTypes) WHERE [value] IS NOT NULL;
+DECLARE @d INT = ISNULL(TRY_CONVERT(INT, @ActiveDays), 0);
+DECLARE @t DATETIME2(3) = TRY_CONVERT(DATETIME2(3), @Newest);
+SELECT TOP (@Size) r.RecordKey
+FROM sidata.CiRecord AS r JOIN @types AS y ON y.RecordType = r.RecordType
+WHERE @t IS NOT NULL AND r.Provider = @Provider AND r.CollectionTime >= DATEADD(HOUR, -6, @t)
+  AND (@d = 0 OR r.SourceLastSeen IS NULL OR r.SourceLastSeen >= DATEADD(DAY, -@d, @t))
+ORDER BY CHECKSUM(r.RecordKey, @Seed), r.RecordKey;
+'@
+}
+
+function Get-SIDataHealthProducerMarkSql {
+    <# RUN-WEIGHT-1 (2026-12-01). The counts the collections recorded when they read the sources (cfg.InstallState
+       'TenantSize', engine\_shared\SI-TenantSizeMark.ps1) -- the producer's count of check (a). No table = no row. #>
+    "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT TOP (1) Value FROM cfg.InstallState WHERE Name = N'TenantSize';"
+}
+
 function Get-SIDataHealthStoredRecordsSql {
     <# The sampled records as the newest collection holds them: @RecordKeys (a JSON array of record keys; never a parameter named "Keys": a dictionary's .Keys would read it). The record's document
        comes whole; the key fields are read from it here (a JSON path from a column is not on every SQL Server version). #>

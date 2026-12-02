@@ -2,8 +2,12 @@
 @model SI.Management.Web.Pages.Collection.CollectionPageModel
 @inject SI.Management.Web.Collection.IPartialCollections PartialMarks
 @inject SI.Management.Web.Collection.ISourceNotes SourceNotes
+@inject SI.Management.Web.Collection.IRebuildMarks RebuildMarkReader
 @{
     ViewData["Title"] = Model.Heading;
+    // 3.1.66 an earlier collection a merge changed that the data sync has not rebuilt yet says so (its counts show it as built)
+    var rebuildMarks = await RebuildMarkReader.MarksAsync(default);
+    var mergeMark = rebuildMarks.MergeOf(Model.Current?.CollectionId);
     // a collection an Admin released although its run was incomplete is MARKED PARTIAL wherever it is shown
     var marks = await PartialMarks.MarksAsync(default);
     var currentMark = Model.Current is { } cur && marks.TryGetValue(cur.CollectionId, out var cm) ? cm : null;
@@ -44,7 +48,7 @@
                 <select id="pick-c" name="c">
                     @foreach (var c in Model.Collections)
                     {
-                        <option data-utc value="@c.CollectionId" selected="@(c.CollectionId == Model.Current?.CollectionId)">@Fmt.When(c.CollectionTime)@(c.Rows is { } n ? " · " + Fmt.Int(n) + " rows" : "")@(c == Model.Collections[0] ? " · newest" : "")@c.HistoryOnlyNote@(marks.TryGetValue(c.CollectionId, out var pm) && !pm.PerReport && pm.ShowsOn(Model.PagePath) ? " · " + pm.Badge : "")</option>
+                        <option data-utc value="@c.CollectionId" selected="@(c.CollectionId == Model.Current?.CollectionId)">@Fmt.When(c.CollectionTime)@(c.Rows is { } n ? " · " + Fmt.Int(n) + " rows" : "")@(c == Model.Collections[0] ? " · newest" : "")@c.HistoryOnlyNote@(marks.TryGetValue(c.CollectionId, out var pm) && !pm.PerReport && pm.ShowsOn(Model.PagePath) ? " · " + pm.Badge : "")@(rebuildMarks.MergeOf(c.CollectionId) is not null ? " · " + SI.Management.Web.Collection.MergeRebuildMark.Badge : "")</option>
                     }
                 </select>
                 <noscript><button type="submit">Open</button></noscript>
@@ -73,6 +77,7 @@
     <div class="notice error" role="alert" data-view-error="@(Model.TimedOut ? "timeout" : "failed")" data-ref="@Model.ErrorRef">@Model.Error@if (Model.TimedOut) { <text> </text><a href="@Model.Link()">Try again</a> }</div>
 }
 @if (partialNotice is not null) { <partial name="~/Pages/Shared/_PartialNotice.cshtml" model="partialNotice" /> }
+@if (mergeMark is not null) { <div class="notice warn" role="status" data-merge-rebuild-pending="@mergeMark.CollectionId">@SI.Management.Web.Collection.MergeRebuildMark.Text</div> }
 @foreach (var srcNote in srcShow) { <div class="notice warn" role="status" data-utc data-collection-source="@srcNote.Source">When this collection was calculated: @(srcNote.Text(t => Fmt.When(t)))</div> }
 @if (Model.Notice is not null) { <div class="notice warn" role="status">@Model.Notice</div> }
 @* #1189: what the search matched (the fast search off an index) and the way to search anywhere in the text -- never a narrowed answer shown as the whole one *@

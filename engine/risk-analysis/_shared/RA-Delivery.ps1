@@ -22,6 +22,20 @@
 # the ingest client's wrappers (Add-SICollectionTime, Add-SIColumnData, Repair-SILogColumnName, Format-SILogRowsToSchema)
 if (-not (Get-Command -Name Format-SILogRowsToSchema -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', '_shared', 'SI-LogIngest.ps1')) }
 
+function Test-RASchemaStepChanged {
+    <#
+        PURE. 3.1.66 (moved on purpose 2026-12-01: owner 'if they block time let them go too'): did the table / rule step
+        (Update-SILogTableSchema, its captured output) CREATE or CHANGE anything? Nothing to do = its own words "every column
+        is declared" (or "already match"), or no words at all (it returned before any create: upload via the hub, not a machine
+        that creates). Anything else -- a create, an update, an error -- is a change: the wait for Azure stays.
+    #>
+    param([AllowNull()][object[]]$Output)
+    $t = (@($Output | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ }) -join "`n").Trim()
+    if (-not $t) { return $false }
+    if ($t -match '(?i)every column is declared|already match') { return $false }
+    $true
+}
+
 function Get-RALaChunkBytes {
     <#
         The JSON size one chunk is built to (bytes): what one chunk's prepared rows hold in memory is a few times this. A

@@ -31,6 +31,10 @@ public static class ExcelExport
                 if (SI.Management.Web.Collection.SourceNoteScope.Current is { } sourceNotes)
                     foreach (var line in await SI.Management.Web.Collection.SourceNoteView.ExportLinesAsync(sourceNotes, collection ?? info.Collection, ct))
                         if (!info.Notes.Contains(line)) info.Notes.Add(line);
+                // 3.1.66 an earlier collection a merge changed and not rebuilt yet: the page's sentence on the Export sheet too
+                if (SI.Management.Web.Collection.RebuildMarkScope.Current is { } rebuildMarks)
+                    foreach (var line in await SI.Management.Web.Collection.RebuildMarkView.ExportLinesAsync(rebuildMarks, collection ?? info.Collection, ct))
+                        if (!info.Notes.Contains(line)) info.Notes.Add(line);
                 // #1400 what the export found about itself (its rows against the count it began with): on the Export sheet too
                 if (SI.Management.Web.Data.ExportSession.Current is { } session)
                     foreach (var n in session.Notes) if (!info.Notes.Contains(n)) info.Notes.Add(n);

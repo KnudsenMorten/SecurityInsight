@@ -105,10 +105,11 @@ ORDER BY CASE m.Status WHEN N'reopened' THEN 0 WHEN N'open' THEN 1 WHEN N'exempt
 OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY;
 """;
 
-    /// The CI's findings with their lifecycle counted: all, open (open or reopened) and overdue (the CI page's heading).
+    /// The CI's findings with their lifecycle counted: all, open (open or reopened, not frozen -- a frozen finding of a disabled asset
+/// left out by a setting is kept, not open) and overdue (the CI page's heading).
     public const string FindingCounts = """
 SELECT COUNT_BIG(*) AS Total,
-       SUM(CASE WHEN fm.Status IN (N'open', N'reopened') THEN 1 ELSE 0 END) AS OpenN,
+       SUM(CASE WHEN fm.Status IN (N'open', N'reopened') AND fm.Excluded = 0 THEN 1 ELSE 0 END) AS OpenN,
        SUM(CASE WHEN fm.Overdue = 1 THEN 1 ELSE 0 END) AS OverdueN
 FROM sidata.vCiFindingModel AS fm
 WHERE fm.CiId = @CiId;

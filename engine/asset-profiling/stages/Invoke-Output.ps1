@@ -813,38 +813,8 @@ function Write-SIClassificationToLogAnalytics {
                                -DceResourceGroup $global:SI_DceResourceGroup `
                                -DcrResourceGroup $global:SI_DcrResourceGroup
 
-        # Step 1c: Active auth + RBAC probe (v2.2.256). Operator: "can we
-        # verify that auth is working as expected with cert".
-        # ---------------------------------------------------------------
-        # Two questions to answer in <5s, before we burn 240s waiting:
-        #   1. Does the cert-based SPN authentication produce a usable ARM
-        #      token RIGHT NOW? (separate from the earlier Get-AzDcrListAll
-        #      success -- that might be from a cached token; this proves
-        #      the current session can mint a fresh one)
-        #   2. Does the SPN hold a role that allows CREATING a DCR in the
-        #      target RG? Reader is enough for listing (which is why the
-        #      scope filter sees 83 cross-scope DCRs) but not for write.
-        #      Need "Monitoring Contributor" or higher.
-        # If either check fails, log loud + actionable but DO NOT abort
-        # (the engine still runs the JSON + Excel sinks; LA fails predictably).
-        # v2.2.266 -- token-mint probe only. RBAC visibility line dropped --
-        # informational at best (the SPN only sees its own assignments at
-        # scopes where it has roleAssignments/read, so partial view is the
-        # norm and the line never told us anything actionable). True write-
-        # capability test = Step 3's DCR create.
-        try {
-            $_ctx = Get-SIAzContext -ErrorAction SilentlyContinue
-            if ($_ctx) {
-                try {
-                    $null = Get-SIAzAccessToken -ResourceUrl 'https://management.azure.com/' -ErrorAction Stop
-                    Write-SIInfo ('auth probe : ARM token OK ({0}, {1})' -f $_ctx.Account.Type, $_ctx.Account.Id)
-                } catch {
-                    Write-Warning ('auth probe : ARM token MINT FAILED -- {0}' -f $_.Exception.Message)
-                }
-            } else {
-                Write-Warning 'auth probe : NO Az context (Connect-AzAccount not run this session).'
-            }
-        } catch { }
+        # Step 1c (the ARM token-mint probe, log only) is gone -- RUN-WEIGHT-1 (3.1.66, owner 2026-12-01 "then let them
+        # go" / "if they block time"): a token that cannot be minted fails the create / send below with its own error.
 
         # Step 2: schema sample (full dataset for type inference) + CollectionTime stamp.
         $schemaSample = @($flat | ForEach-Object {

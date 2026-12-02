@@ -34,6 +34,29 @@
     THE LOG says it in ONE plain line per minute at most: "pacing: the database is at 97 % log write -- slower batches (8 s
     pause before each)" / "pacing: the database is back at 42 % -- the usual pace". No internal numbers.
 
+    ONLY WHILE PEOPLE USE THE WEB APP (moved on purpose 2026-12-01 (3.1.66): owner "i want both" -- pace only while web users
+    are active; measured at internal: ~10 of an 86-minute data sync were pauses, also at night with nobody on the pages).
+    The pauses are there so the web app keeps a share of a busy database. So the writers' rule above applies only while a
+    person uses the web app; with nobody on it the writer goes at its full pace -- no pause and no smaller batch (the
+    database's own resource governance still applies). THE SIGNAL is the database's own sessions (sys.dm_exec_sessions,
+    read through the writer's seam at most every 20 s): a session of this database named 'SecurityInsight web' (the web
+    app's and the MCP server's connections for a person -- SI.Management.Core\SqlApplicationName.cs; the web app's own timers
+    are named 'SecurityInsight web background' and never count) or the unnamed .NET client of an older web app (under
+    another identity than the engine's own), that runs or asked something in the last 5 minutes. It is reliable because
+    the name travels in every connection's login record (program_name), costs no right beyond the one the load read
+    already needs, and reads no table data. Not seen = today's behaviour, never less safe: a database that does not show
+    the engine the other sessions (VIEW DATABASE STATE not granted -- it then shows only the caller's own session, without
+    an error), a failed read, or a seam that is not a real connection -> the pacing rule as before. One plain line when the
+    pacing switches on or off because of people. No time of day. The removal of retired collections (-Housekeeping) keeps
+    its own rule: it is background work that gives way to the database itself.
+    SCOPE (coordinator review 2026-12-01): ONLY the data sync's load and build work follows the people -- the data sync's
+    entry (engine\pro-data\Invoke-SIDataSync.ps1) switches it on around its work (Set-SISqlPacingUserAware). Risk Analysis,
+    every other job, the deletes of retention (-AlwaysPace) and the housekeeping are paced as before, people or not.
+    REAL DISTRESS STILL BACKS OFF: nobody on the web app removes only the PRE-EMPTIVE pauses. A statement that timed out or
+    was throttled (-2, 258, 40501, 49918-49920, 10928/10929; noted by the data seam, Write-SISqlPacingDistress) within the
+    last 2 minutes, or the writer's own batch far slower than the ones before, brings back the rule as before -- a smaller
+    batch and a pause -- with or without people (Get-SISqlPacingDistress).
+
     PS 5.1 safe: no ?. / ??, no ternary. No module.
 #>
 
@@ -42,6 +65,30 @@ $script:SISqlPacers = New-Object 'System.Runtime.CompilerServices.ConditionalWea
 
 $script:SISqlPacingDmvSql = 'SELECT TOP (2) end_time, avg_cpu_percent, avg_data_io_percent, avg_log_write_percent FROM sys.dm_db_resource_stats ORDER BY end_time DESC'
 $script:SISqlPacingArmApi = '2023-10-01'
+
+# 2026-12-01 (3.1.66) who uses the web app: the names its SQL connections carry (SI.Management.Core\SqlApplicationName.cs --
+# the same texts, a test checks both), the unnamed .NET client of an older web app, and how recent a request still counts
+$script:SISqlPacingWebApp = 'SecurityInsight web'
+$script:SISqlPacingWebBackground = 'SecurityInsight web background'
+$script:SISqlPacingWebUnnamed = 'Core Microsoft SqlClient Data Provider'
+$script:SISqlPacingUsersWindowSeconds = 300
+# ONLY the data sync's load and build work follows the people (Set-SISqlPacingUserAware, switched on by
+# engine\pro-data\Invoke-SIDataSync.ps1 around its work): Risk Analysis, every other job, the deletes of retention
+# (-AlwaysPace) and the housekeeping keep the pacing as before -- on a small database the data sync's log writes must still
+# give way to Risk Analysis' stream at night (coordinator review 2026-12-01)
+$script:SISqlPacingUserAware = $false
+# Seen = sessions other than the caller's own (none = the database does not show them: not known); People = a person's
+# session of THIS database that runs or asked something within the window. Catalog views only, no table data.
+$script:SISqlPacingUsersSql = @'
+SET NOCOUNT ON;
+SELECT (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE session_id <> @@SPID) AS Seen,
+       (SELECT COUNT(*) FROM sys.dm_exec_sessions AS s
+         WHERE s.session_id <> @@SPID AND s.is_user_process = 1 AND s.database_id = DB_ID()
+           AND (s.program_name = @Web OR (s.program_name = @Unnamed AND s.login_name <> SUSER_SNAME()))
+           AND (s.status = N'running'
+                OR s.last_request_start_time >= DATEADD(second, -@WindowSeconds, GETDATE())
+                OR s.last_request_end_time >= DATEADD(second, -@WindowSeconds, GETDATE()))) AS People;
+'@
 
 # the step's progress mark (Write-SIStepProgress) -- a written batch is progress (Invoke-SISqlPacing)
 if (-not (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue)) { $__spf = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'SI-StepPhase.ps1'); if ([System.IO.File]::Exists($__spf)) { . $__spf } }
@@ -182,6 +229,13 @@ function Format-SISqlPacingLine {
     <# PURE. The one plain line: what the database is at, and what the writer does about it. -State from the decision. #>
     param([Parameter(Mandatory)][string]$State, $Load, [long]$PauseMs = 0)
     $pct = { param($x) ('{0:0}' -f [double]$x) + ' %' }
+    # 2026-12-01 (3.1.66) a statement timed out or the database throttled (nobody on the web app: the back-off still applies)
+    if ($Load -and $Load.PSObject.Properties['Source'] -and [string]$Load.Source -eq 'throttled') {
+        switch ($State) {
+            'saturated' { return ('pacing: the database timed out or throttled a statement -- slower batches ({0:0} s pause before each)' -f ($PauseMs / 1000.0)) }
+            'holding'   { return ('pacing: the database timed out or throttled a statement -- still slower batches ({0:0} s pause before each)' -f ($PauseMs / 1000.0)) }
+        }
+    }
     # #881 measured on the writer's own statements (the database's figures cannot be read): said as how much slower it answers
     if ($Load -and $Load.PSObject.Properties['Source'] -and [string]$Load.Source -eq 'measured') {
         $times = [double]$Load.Max / 50.0
@@ -199,14 +253,160 @@ function Format-SISqlPacingLine {
     }
 }
 
+function ConvertFrom-SISqlPacingUsersRow {
+    <#
+        PURE. 2026-12-01 (3.1.66) the answer of the users read ($script:SISqlPacingUsersSql) -> 'active' (a person used the web
+        app within the window), 'none' (the database shows its sessions and none is a person's) or 'unknown' (no row, or the
+        database shows the caller only its own session -- VIEW DATABASE STATE not granted: today's behaviour).
+    #>
+    param($Row)
+    if ($null -eq $Row) { return 'unknown' }
+    $get = { param($k) $v = $null; if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains($k)) { $v = $Row[$k] } } elseif ($Row.PSObject.Properties[$k]) { $v = $Row.$k }; if ($v -is [System.DBNull]) { $null } else { $v } }
+    $seen = & $get 'Seen'; $people = & $get 'People'
+    if ($null -eq $seen -or $null -eq $people) { return 'unknown' }
+    if ([long]$people -gt 0) { return 'active' }
+    if ([long]$seen -le 0) { return 'unknown' }
+    'none'
+}
+
+function Format-SISqlPacingUsersLine {
+    <# PURE. The one plain line when the pacing switches on or off because of people (-Users: active | none | unknown). #>
+    param([Parameter(Mandatory)][string]$Users)
+    switch ($Users) {
+        'none'   { return 'pacing: no one is using the web app -- the writes go at full pace (the database''s own limits still apply)' }
+        'active' { return 'pacing: people are using the web app -- the batches give way to them while the database is busy' }
+        default  { return 'pacing: whether people are using the web app is not visible to the engine -- the batches give way while the database is busy, as before' }
+    }
+}
+
+function New-SISqlPacingUsersReader {
+    <#
+        2026-12-01 (3.1.66) the users signal of a REAL connection: one read of the database's own sessions through the seam
+        ($script:SISqlPacingUsersSql) -> 'active' | 'none' | 'unknown'. A read that is refused is not asked again in this
+        process (-Pacer.UsersOff): 'unknown' -- today's behaviour. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][hashtable]$Pacer)
+    $sql = $script:SISqlPacingUsersSql
+    $par = @{ Web = $script:SISqlPacingWebApp; Unnamed = $script:SISqlPacingWebUnnamed; WindowSeconds = [int]$script:SISqlPacingUsersWindowSeconds }
+    $fromRow = ${function:ConvertFrom-SISqlPacingUsersRow}
+    {
+        if ($Pacer.UsersOff) { return 'unknown' }
+        try {
+            $rows = @(& $Invoke $sql $par.Clone() 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+            if ($rows.Count -eq 0) { return 'unknown' }
+            return (& $fromRow -Row $rows[0])
+        } catch {
+            if ([string]$_.Exception.Message -match '(?i)permission|denied|VIEW DATABASE|VIEW SERVER') { $Pacer.UsersOff = $true }
+            return 'unknown'
+        }
+    }.GetNewClosure()
+}
+
+# 2026-12-01 (3.1.66, coordinator review: "with no web users the run alone holds an S2 database at 100 % reads and starves the
+# index build, the close loop and the heartbeat"): nobody on the web app removes only the PRE-EMPTIVE pauses. The pacer still
+# backs off -- smaller batches and a pause, exactly the rule as before -- whenever the database actually throttles or a
+# statement times out: a statement of this process that met one of these answers within the last 2 minutes
+# (Write-SISqlPacingDistress, called by the data seam on every failed statement), or the writer's own batch far slower than
+# the batches before it (Get-SISqlPacingMeasuredLoad at the high mark).
+$script:SISqlPacingDistressNumbers = @(-2, 258, 40501, 49918, 49919, 49920, 10928, 10929)
+$script:SISqlPacingDistressSeconds = 120
+
+function Write-SISqlPacingDistress {
+    <#
+        SELF-CONTAINED (it travels as a value into the seam's closure). -ErrorRecord: a failed statement's error (an ErrorRecord,
+        an exception or a text). A statement timeout (-2 / 258, "Timeout expired", "Execution Timeout") or the database's
+        throttling (40501 busy, 49918 / 49919 / 49920 not enough resources / too many requests, 10928 / 10929 resource limits)
+        is noted for the process ($global:SI_SqlPacingDistressUtc) and $true is answered; anything else is ignored ($false).
+        Never throws.
+    #>
+    param([AllowNull()]$ErrorRecord)
+    try {
+        if ($null -eq $ErrorRecord) { return $false }
+        $codes = @(-2, 258, 40501, 49918, 49919, 49920, 10928, 10929)
+        $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } elseif ($ErrorRecord -is [System.Exception]) { $ErrorRecord } else { $null }
+        $hit = $false
+        $texts = New-Object System.Collections.Generic.List[string]
+        if ($null -eq $ex) { $texts.Add([string]$ErrorRecord) }
+        while ($ex) {
+            try { if ($ex.PSObject.Properties['Number'] -and ([int]$ex.Number) -in $codes) { $hit = $true } } catch { }
+            try { foreach ($er in @($ex.Errors)) { if ($er -and $er.PSObject.Properties['Number'] -and ([int]$er.Number) -in $codes) { $hit = $true } } } catch { }
+            try { if ($ex.Data -and $ex.Data.Contains('SISqlNumbers')) { foreach ($n in @($ex.Data['SISqlNumbers'])) { if ([int]$n -in $codes) { $hit = $true } } } } catch { }
+            $texts.Add([string]$ex.Message); $ex = $ex.InnerException
+        }
+        if (-not $hit) { foreach ($t in $texts) { if ($t -match '(?i)Timeout expired|Execution Timeout|is currently busy|insufficient resources|too many requests|resource limit') { $hit = $true } } }
+        if ($hit) { $global:SI_SqlPacingDistressUtc = [datetime]::UtcNow }
+        $hit
+    } catch { $false }
+}
+
+function Get-SISqlPacingDistress {
+    <#
+        2026-12-01 (3.1.66) the database in REAL distress while nobody uses the web app: a load reading that brings back the rule
+        as before, or $null (full pace). -P: the seam's pacer (its measured batch times, before -LastBatchMs is added);
+        -NowUtc: the time. A throttled / timed-out statement within the last 2 minutes = Source 'throttled' (Max 100); else the
+        writer's own batch at or above the high mark of its measured time = that measured load; else $null.
+    #>
+    param([Parameter(Mandatory)][hashtable]$P, [long]$LastBatchMs = 0, [datetime]$NowUtc = [datetime]::UtcNow)
+    $at = $global:SI_SqlPacingDistressUtc
+    if ($at -is [datetime] -and ($NowUtc - $at).TotalSeconds -le $script:SISqlPacingDistressSeconds -and ($NowUtc - $at).TotalSeconds -ge -5) {
+        $l = New-SISqlPacingLoad -Log 100 -Source 'throttled'
+        $l.What = 'a statement timed out or was throttled'
+        return $l
+    }
+    $m = Get-SISqlPacingMeasuredLoad -Times $P.Times.ToArray() -LastBatchMs $LastBatchMs
+    if ($null -ne $m -and [double]$m.Max -ge [double]$P.High) { return $m }
+    $null
+}
+
+function Set-SISqlPacingUserAware {
+    <#
+        2026-12-01 (3.1.66) switches the people rule on (-On $true) or off for THIS process: only the data sync's load and build
+        work runs with it on (engine\pro-data\Invoke-SIDataSync.ps1, around Invoke-SIDataSyncCore, off again in its finally).
+        Returns what it was. Off (the default) = the pacing as before for every writer.
+    #>
+    param([Parameter(Mandatory)][bool]$On)
+    $was = [bool]$script:SISqlPacingUserAware
+    $script:SISqlPacingUserAware = $On
+    $was
+}
+
+function Update-SISqlPacingUsers {
+    <#
+        2026-12-01 (3.1.66) the pacer's view of who uses the web app, read at most every -P.UsersEvery seconds (20) through
+        -P.Users; no reader (a seam that is not a real connection, a test's own source) = 'unknown'. Says ONE plain line when
+        the pacing switches on or off because of people (the first reading included); a reading that keeps the pacing as it
+        is says nothing. Returns 'active' | 'none' | 'unknown'. Never throws.
+    #>
+    param([Parameter(Mandatory)][hashtable]$P, [double]$Now)
+    if (-not $P.Users) { return 'unknown' }
+    if (($Now - $P.UsersAt) -ge $P.UsersEvery) {
+        $P.UsersAt = $Now
+        $u = 'unknown'
+        try { $u = [string](& $P.Users) } catch { $u = 'unknown' }
+        if ($u -notin @('active', 'none')) { $u = 'unknown' }
+        $was = [string]$P.UsersState
+        # the pacing is on for 'active' and 'unknown' alike: only a switch to or from 'none' (or the first reading) is said
+        if ($was -eq 'unset' -or (($was -eq 'none') -ne ($u -eq 'none'))) {
+            $line = Format-SISqlPacingUsersLine -Users $u
+            if ($P.Log) { try { & $P.Log 'INFO' $line } catch { } } else { Write-Host ('[INFO] ' + $line) }
+        }
+        $P.UsersState = $u
+    }
+    if ([string]$P.UsersState -in @('active', 'none')) { return [string]$P.UsersState }
+    'unknown'
+}
+
 function Register-SISqlPacingSource {
     <#
         A load source of its own for -Invoke (the tests; a measurement): -Read returns a load (New-SISqlPacingLoad) or $null.
         -Sleep replaces the wait (param($ms)); -Clock replaces the time in seconds (a scriptblock). -Globals: the settings to use.
+        -Users: who uses the web app ('active' | 'none' | 'unknown'; New-SISqlPacingUsersReader for a real database); none =
+        not known -- the pacing rule as before.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Read, [scriptblock]$Sleep, [scriptblock]$Clock, [System.Collections.IDictionary]$Globals, [scriptblock]$Log)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Read, [scriptblock]$Sleep, [scriptblock]$Clock, [System.Collections.IDictionary]$Globals, [scriptblock]$Log, [scriptblock]$Users)
     $p = Get-SISqlPacer -Invoke $Invoke -Log $Log -Globals $Globals -Force
     if ($Read) { $p.Read = $Read }
+    if ($Users) { $p.Users = $Users }
     if ($Sleep) { $p.Sleep = $Sleep }
     if ($Clock) { $p.Clock = $Clock }
     $p
@@ -233,10 +433,12 @@ function Get-SISqlPacer {
                 PausedMs = 0L; Pauses = 0L; UnknownSaid = $false
                 HkRan = $false; HkWaiting = $false; HkPauseMs = 0L
                 DmvOff = $false; ArmOff = $false; ArmFails = 0; ArmAt = [double]::NegativeInfinity
+                # 2026-12-01 (3.1.66) who uses the web app: the reader, its last answer and when it was read
+                Users = $null; UsersState = 'unset'; UsersAt = [double]::NegativeInfinity; UsersEvery = 20.0; UsersOff = $false
                 Times = (New-Object 'System.Collections.Generic.List[long]') }
         $t = $null
         if ($Invoke.PSObject.Properties['SISqlTarget']) { $t = $Invoke.SISqlTarget }
-        if ($t) { $p.Read = (New-SISqlPacingReader -Invoke $Invoke -Target $t -Pacer $p) }
+        if ($t) { $p.Read = (New-SISqlPacingReader -Invoke $Invoke -Target $t -Pacer $p); $p.Users = (New-SISqlPacingUsersReader -Invoke $Invoke -Pacer $p) }
         [void]$script:SISqlPacers.Remove($Invoke)
         $script:SISqlPacers.Add($Invoke, $p)
     }
@@ -409,11 +611,17 @@ function Invoke-SISqlPacing {
     <#
         BEFORE A BATCH. Reads the load of -Invoke's database (at most every 15 s), applies the rule (Get-SISqlPacingDecision)
         and waits the pause. -LastBatchMs: the measured time of the batch just written. NEVER THROWS: anything that goes wrong
-        is "unknown" -- today's behaviour. Returns @{ WaitedMs; Shrink; State; Load }.
+        is "unknown" -- today's behaviour. Returns @{ WaitedMs; Shrink; State; Load; Users }.
+        2026-12-01 (3.1.66) only while people use the web app (Update-SISqlPacingUsers): nobody on it (Users 'none') = no
+        pause, no shrink, State 'normal' (the writers' extra workers come back); 'active' or 'unknown' = the rule as before.
+        That applies ONLY inside the data sync's work (Set-SISqlPacingUserAware) and never with -AlwaysPace (the deletes of
+        retention) or -Housekeeping: everything else is paced as before, people or not.
         -Housekeeping (the removal of retired collections ONLY): the housekeeping rule (Invoke-SISqlPacingHousekeeping) --
         wait until the database is calm, never past -DeadlineUtc. Every other writer keeps the rule above.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [long]$LastBatchMs = 0, [scriptblock]$Log, [switch]$Housekeeping, [datetime]$DeadlineUtc = [datetime]::MaxValue)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [long]$LastBatchMs = 0, [scriptblock]$Log, [switch]$Housekeeping, [datetime]$DeadlineUtc = [datetime]::MaxValue,
+          # 2026-12-01 (3.1.66) a delete of retention: the pacing as before, whether people use the web app or not
+          [switch]$AlwaysPace)
     $none = [pscustomobject]@{ WaitedMs = 0L; Shrink = $false; State = 'off'; Load = $null }
     # owner 2026-10-29: a batch that was written is progress -- the step's progress mark (cfg.StepProgress, at most every
     # 5 minutes, SI-StepPhase.ps1) lets the heartbeat tell a long step that moves from one that stands still. Never fails.
@@ -427,6 +635,23 @@ function Invoke-SISqlPacing {
         if (-not $p.Enabled -or -not $p.Read) { return $none }
         if ($Housekeeping) { return (Invoke-SISqlPacingHousekeeping -P $p -LastBatchMs $LastBatchMs -DeadlineUtc $DeadlineUtc) }
         $now = [double](& $p.Clock)
+        # moved on purpose 2026-12-01 (3.1.66): owner "i want both" -- pace only while web users are active. Nobody on the web
+        # app (seen, not guessed): no pause and no smaller batch -- the database's own governance still applies; the measured
+        # times are kept, so the rule picks up where it is the moment a person comes. Not known = the rule below, as before.
+        # only the data sync's load and build work (Set-SISqlPacingUserAware), never a delete of retention (-AlwaysPace)
+        $users = 'unknown'
+        if ($script:SISqlPacingUserAware -and -not $AlwaysPace) { $users = Update-SISqlPacingUsers -P $p -Now $now }
+        # nobody on the web app removes only the pre-emptive pauses: a database in real distress (a statement timed out or
+        # throttled, or a batch far slower than the ones before) gets the rule as before -- back-off with or without people
+        $forced = $null
+        if ($script:SISqlPacingUserAware -and -not $AlwaysPace) { $forced = Get-SISqlPacingDistress -P $p -LastBatchMs $LastBatchMs }
+        if ($users -eq 'none' -and $null -eq $forced) {
+            if ($LastBatchMs -gt 0) { $p.Times.Add($LastBatchMs); while ($p.Times.Count -gt 20) { $p.Times.RemoveAt(0) } }
+            $p.PauseMs = 0L; $p.State = 'normal'
+            # the users line said the way back to the full pace: no second "back at x %" line for it
+            if ($p.SaidState -eq 'pacing') { $p.SaidState = 'normal' }
+            return [pscustomobject]@{ WaitedMs = 0L; Shrink = $false; State = 'normal'; Load = $p.Load; Users = 'none' }
+        }
         if (($now - $p.ReadAt) -ge $p.ReadEvery) {
             $p.ReadAt = $now
             $l = $null
@@ -437,6 +662,8 @@ function Invoke-SISqlPacing {
         # #881 the database's figures cannot be read (no right, no metrics): the writer's own measured statement time, against
         # the batches before it (the window is a measurement, never a limit on the work)
         if ($null -eq $load) { $load = Get-SISqlPacingMeasuredLoad -Times $p.Times.ToArray() -LastBatchMs $LastBatchMs }
+        # nobody on the web app but the database in real distress: at least that distress -- the back-off as before
+        if ($null -ne $forced -and ($null -eq $load -or [double]$load.Max -lt [double]$forced.Max)) { $load = $forced }
         if ($LastBatchMs -gt 0) { $p.Times.Add($LastBatchMs); while ($p.Times.Count -gt 20) { $p.Times.RemoveAt(0) } }
         $d = Get-SISqlPacingDecision -Load $load -PauseMs $p.PauseMs -LastBatchMs $LastBatchMs -High $p.High -Low $p.Low
         $p.PauseMs = $d.PauseMs
@@ -462,7 +689,7 @@ function Invoke-SISqlPacing {
             $waited = $d.PauseMs
             $p.PausedMs += $waited; $p.Pauses++
         }
-        [pscustomobject]@{ WaitedMs = $waited; Shrink = [bool]$d.Shrink; State = $d.State; Load = $load }
+        [pscustomobject]@{ WaitedMs = $waited; Shrink = [bool]$d.Shrink; State = $d.State; Load = $load; Users = $users }
     } catch { $none }
 }
 

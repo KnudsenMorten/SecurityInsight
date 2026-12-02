@@ -546,20 +546,62 @@ function Remove-RALookupCacheEntries {
     return $gone.Count
 }
 
+function Get-RALookupMemoryReleasePercent {
+    <# PURE. 3.1.66: the share of the container's memory limit (percent) at or above which the lookups the previous report
+       did not use are let go (SI_RA_LookupReleasePercent, default 60; a value outside 10-95 = the default). Below it every
+       lookup stays for the reports after -- each is read once per run. 60 % leaves 40 % of the limit for the report that
+       starts next before the process could come near an out-of-memory kill (the out-of-memory path stays: it lets go of
+       every lookup). #>
+    param($Value = $global:SI_RA_LookupReleasePercent)
+    $n = 0
+    if ($null -ne $Value -and [int]::TryParse(([string]$Value).Trim(), [ref]$n) -and $n -ge 10 -and $n -le 95) { return $n }
+    60
+}
+
+function Get-RAMemoryUse {
+    <# 3.1.66: the memory in use and the limit it is measured against, in bytes: @{ Used; Limit } or $null when it cannot be
+       read. Limit = the container's own limit (cgroup v2 memory.max / v1 memory.limit_in_bytes), else what .NET sees as
+       available (it honours the container's limit); Used = the larger of the container's use (memory.current / v1
+       usage_in_bytes) and this process's working set -- the larger, so pressure is never read too low. #>
+    try {
+        $num = { param($p) if (Test-Path -LiteralPath $p) { $t = ([IO.File]::ReadAllText($p)).Trim(); $v = 0L; if ([long]::TryParse($t, [ref]$v) -and $v -gt 0) { return $v } }; $null }
+        $limit = & $num '/sys/fs/cgroup/memory.max'
+        if ($null -eq $limit) { $limit = & $num '/sys/fs/cgroup/memory/memory.limit_in_bytes' }
+        $avail = [long][GC]::GetGCMemoryInfo().TotalAvailableMemoryBytes
+        if ($null -eq $limit -or $limit -gt [long]::MaxValue / 4) { $limit = $avail }
+        $used = [long][Diagnostics.Process]::GetCurrentProcess().WorkingSet64
+        $cg = & $num '/sys/fs/cgroup/memory.current'
+        if ($null -eq $cg) { $cg = & $num '/sys/fs/cgroup/memory/memory.usage_in_bytes' }
+        if ($null -ne $cg -and $cg -gt $used) { $used = $cg }
+        if ($limit -le 0) { return $null }
+        return @{ Used = $used; Limit = [long]$limit }
+    } catch { return $null }
+}
+
 function Start-RALookupCacheReport {
     <# #711. Called at the top of every report: lets go of the lookups the previous report did not use. Returns
-       @{ Released; Kept } (lookups). #>
+       @{ Released; Kept } (lookups).
+       3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary'): ONLY UNDER MEMORY
+       PRESSURE -- when the memory in use is at or above Get-RALookupMemoryReleasePercent of the container's limit, or
+       cannot be read (then as before). Below it nothing is let go: a lookup the next reports need again is not read
+       again from Log Analytics. -Memory: the reading (@{ Used; Limit }; tests), Get-RAMemoryUse when left out. Also
+       answers Pressure (the decision) and Percent (the reading, -1 = unknown). #>
+    param($Memory = $(if ($script:RALookupMemoryProbe) { & $script:RALookupMemoryProbe } else { Get-RAMemoryUse }))
     $prev = [int]$script:_HybridCacheReport
     $script:_HybridCacheReport = $prev + 1
+    $pct = -1.0
+    if ($Memory -and [double]$Memory.Limit -gt 0) { $pct = 100.0 * [double]$Memory.Used / [double]$Memory.Limit }
+    $pressure = ($pct -lt 0 -or $pct -ge (Get-RALookupMemoryReleasePercent))
     $keep = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     if ($script:_HybridCacheLastUse) {
-        foreach ($k in @($script:_HybridCacheLastUse.Keys)) { if ([int]$script:_HybridCacheLastUse[$k] -ge $prev) { [void]$keep.Add([string]$k) } }
+        foreach ($k in @($script:_HybridCacheLastUse.Keys)) { if (-not $pressure -or [int]$script:_HybridCacheLastUse[$k] -ge $prev) { [void]$keep.Add([string]$k) } }
     }
-    $released = Remove-RALookupCacheEntries -Keep $keep
+    $released = 0
+    if ($pressure) { $released = Remove-RALookupCacheEntries -Keep $keep }
     if ($released -gt 0 -and (Get-Command -Name Write-Diag -ErrorAction SilentlyContinue)) {
-        Write-Diag ("lookups: {0} lookup(s) no longer used were let go, {1} kept for this report" -f $released, $keep.Count)
+        Write-Diag ("lookups: {0} lookup(s) no longer used were let go ({2}), {1} kept for this report" -f $released, $keep.Count, $(if ($pct -lt 0) { 'memory use unknown' } else { 'memory at {0:N0} % of the limit' -f $pct }))
     }
-    return @{ Released = [int]$released; Kept = [int]$keep.Count }
+    return @{ Released = [int]$released; Kept = [int]$keep.Count; Pressure = [bool]$pressure; Percent = [double]$pct }
 }
 
 function Clear-RALookupCaches {

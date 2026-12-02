@@ -24,6 +24,8 @@ public sealed class AccessCarryOverAtStart(IServiceProvider services, IConfigura
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // the web app's own timer, never a person: its SQL connections say so (the engine paces only for people, SqlApplicationName)
+        SI.Management.Core.SqlApplicationName.MarkBackground();
         try { await Task.Delay(FirstDelay, stoppingToken); } catch (OperationCanceledException) { return; }
         try { await RunOnceAsync(services.GetRequiredService<IAccessStore>(), services.GetRequiredService<IDirectoryNames>(), config["AzureAd:ClientId"] ?? "", log, stoppingToken); }
         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the Entra app roles could not be carried over into SecurityInsight's access table this time"); }

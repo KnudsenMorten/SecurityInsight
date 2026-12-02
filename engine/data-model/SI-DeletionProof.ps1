@@ -285,7 +285,7 @@ IF OBJECT_ID(N'sidata.CiRecord') IS NULL BEGIN SELECT CAST(NULL AS NVARCHAR(450)
            LEFT JOIN sidata.CiRecord AS r ON r.RecordKey = j.k
            WHERE j.k IS NOT NULL),
      c AS (SELECT LOWER(r2.RecordKey) AS lk, r2.FirstSeen,
-                  LOWER(RIGHT(r2.RecordKey, CHARINDEX(N'/', REVERSE(r2.RecordKey)) - 1)) AS nm
+                  LOWER(RIGHT(r2.RecordKey, IIF(CHARINDEX(N'/', REVERSE(r2.RecordKey)) > 1, CHARINDEX(N'/', REVERSE(r2.RecordKey)) - 1, 0))) AS nm
            FROM sidata.CiRecord AS r2 JOIN fl ON fl.RecordType = ISNULL(r2.RecordType, N'') AND r2.CollectionTime = fl.Latest
            WHERE r2.Provider = N'azure' AND CHARINDEX(N'/', r2.RecordKey) > 0)
 SELECT x.k AS RecordKey,

@@ -153,7 +153,7 @@ Describe '#1372 the statistics read is KEPT: read again only after a refresh or 
         $k = Get-SIHeartbeatStatsKeepSql
         $k | Should -Match "UPDATE cfg\.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME\(\), UpdatedBy = @By WHERE Name = N'StatisticsStaleRead'"
         $k | Should -Match "INSERT cfg\.InstallState \(Name, Value, \[Version\], UpdatedBy\) VALUES \(N'StatisticsStaleRead'"
-        Get-SIHeartbeatFieldsCfgSql | Should -Match "N'StatisticsRefresh', N'StatisticsStaleRead'\);"
+        Get-SIHeartbeatFieldsCfgSql | Should -Match "N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing'\);"
         # round trip: what is kept is read back as the same answer
         $sr = Get-SIHeartbeatStoredStatsRows -Rows @((& $script:Kept ([datetime]'2026-11-12T09:00:00') (ConvertTo-SIHeartbeatStatsKeepValue -Rows @(@{ Async = $false; Total = 40; Stale = 4 })))) -NowUtc $script:Now
         (ConvertFrom-SIHeartbeatDatabaseStats -Rows @($sr)).statsStalePct | Should -Be 10
@@ -226,7 +226,7 @@ Describe '#1210 (d) the refresh time is recorded by the pipeline''s refresh and 
         Save-SIDataStatisticsRefreshRecord -Invoke { param($s, $p, $m) throw 'denied' } -Result $r | Should -BeFalse
     }
     It 'the heartbeat''s settings read carries the row; the engine may write it (cfg.InstallState INSERT, UPDATE)' {
-        Get-SIHeartbeatFieldsCfgSql | Should -Match "N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead'\)"
+        Get-SIHeartbeatFieldsCfgSql | Should -Match "N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing'\)"
         Get-SIHeartbeatStatsRefreshedUtc -Rows @($script:StateRow) | Should -Be '2026-11-12T03:41:07Z'
         Get-SIHeartbeatStatsRefreshedUtc -Rows @([pscustomobject]@{ K = 'state'; Name = 'Housekeeping'; T1 = $script:Refreshed }) | Should -BeNullOrEmpty
         . (Join-Path $script:SIRoot 'engine\pro-settings\SI-EngineGrants.ps1')

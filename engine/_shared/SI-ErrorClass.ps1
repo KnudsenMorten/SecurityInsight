@@ -69,6 +69,9 @@ function Get-SIErrorClassesState {
     #                      waited for a new column and gave up): the next run stores / reads them
     'upstream-partial',
     'column-not-ready',
+    # framework UPDATE-NOW point 7 + 8.16 (Invardia 2026-11-30): the pipeline run a FORCED update cancelled (Outcome warning,
+    # never failed; Invardia believes it while a force order for the install is live). Set by the cancel, never from a text.
+    'force-cancelled',
     'unknown'
 ) }
     , $script:SIErrorClasses

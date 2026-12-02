@@ -146,7 +146,8 @@ function Get-SISupportGrantEventTriggerConfig {
     param([Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$IdentityResourceId, [string]$Queue = '')
     $c = $script:SISupportGrantUpdate
     $qn = if ("$Queue".Trim()) { "$Queue".Trim() } else { $c.Queue }; $rn = if ("$Queue".Trim()) { "$Queue".Trim() } else { $c.RuleName }
-    $rule = [ordered]@{ name = $rn; type = 'azure-queue'; metadata = [ordered]@{ queueName = $qn; accountName = $StorageAccount.Trim(); queueLength = '1' }; identity = $IdentityResourceId.Trim() }
+    # #1511: queueLengthStrategy visibleonly -- only visible messages start a run (never a taken message or the lingering count)
+    $rule = [ordered]@{ name = $rn; type = 'azure-queue'; metadata = [ordered]@{ queueName = $qn; accountName = $StorageAccount.Trim(); queueLength = '1'; queueLengthStrategy = 'visibleonly' }; identity = $IdentityResourceId.Trim() }
     [ordered]@{ parallelism = 1; replicaCompletionCount = 1
                 scale = [ordered]@{ minExecutions = 0; maxExecutions = [int]$c.MaxExecutions; pollingInterval = [int]$c.PollingInterval; rules = @($rule) } }
 }
@@ -174,6 +175,8 @@ function Get-SISupportGrantTriggerState {
         $_ -and [string](Get-SISupportGrantProp $_ @('type')) -eq 'azure-queue' -and
         [string](Get-SISupportGrantProp $_ @('metadata', 'queueName')) -eq $qn -and
         [string](Get-SISupportGrantProp $_ @('metadata', 'accountName')) -ieq $acct -and
+        # #1511: a rule without queueLengthStrategy visibleonly is brought to it (the same one PATCH)
+        [string](Get-SISupportGrantProp $_ @('metadata', 'queueLengthStrategy')) -ieq 'visibleonly' -and
         [string](Get-SISupportGrantProp $_ @('identity')) -ieq $id }).Count
     if ($ok) { return (& $out 'event' '') }
     & $out 'convert' ('its queue rule is not on {0} in {1} signed in as the engine identity' -f $qn, $acct)

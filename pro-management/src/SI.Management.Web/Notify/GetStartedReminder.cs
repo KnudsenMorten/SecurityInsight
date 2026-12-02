@@ -243,6 +243,8 @@ public sealed class GetStartedReminderScheduler(IServiceProvider services, ILogg
     public static readonly TimeSpan Every = TimeSpan.FromMinutes(15);
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // the web app's own timer, never a person: its SQL connections say so (the engine paces only for people, SqlApplicationName)
+        SI.Management.Core.SqlApplicationName.MarkBackground();
         var wait = First;
         while (!stoppingToken.IsCancellationRequested)
         {

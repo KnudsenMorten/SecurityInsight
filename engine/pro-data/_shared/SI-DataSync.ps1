@@ -153,10 +153,13 @@ function Invoke-SIDataFoldEarly {
         the departments and the rest of the context (no reader reads those from it: the pages read the evidence row's own columns,
         the data quality its load columns); a row restored from it comes back that way and its collection is derived again (the
         rebuild after the fold), so every column of it is filled as in the order of before. The evidence rows it moves carry
-        every value the fold reads. Not run (today's order: the fold after the prepared context, the rebuild after it) when
-        the collection is derived already, when Risk Analysis did not write its row columns at insert (RaRowsAt not set
-        before the derive: the evidence copy would lack the values the data quality counts read), or when the database lacks
-        the columns. Returns the fold's answer with its CollectionId, or $null (with -Why). Never throws.
+        every value the fold reads. Row columns not written yet (RaRowsAt not set: no vulnerability step ran first) are filled
+        first by that step's own fill (Invoke-SIDataRowColumnsFill), so the evidence copy carries the values the data quality
+        counts read. The fold writes the collection's fold mark (-BeforeContext): the fold after the prepared context passes it
+        over, so the collection is folded and built ONCE per run (2026-11-30). Not run (today's order: the fold after the
+        prepared context, the rebuild after it) when the collection is derived already, when its row columns could not be
+        filled, or when the database lacks the columns. Returns the fold's answer with its CollectionId, or $null (with -Why).
+        Never throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log = { param($l, $m) }, $Equivalence)
     $why = ''
@@ -176,6 +179,15 @@ function Invoke-SIDataFoldEarly {
         $hm = Get-SIDataSyncRowValue $tg 'HasMark'
         $rowsAtInsert = $false
         if ($null -ne $hm -and -not ($hm -is [System.DBNull])) { $rowsAtInsert = ([string](& $Invoke 'SET NOCOUNT ON; SELECT CASE WHEN EXISTS (SELECT 1 FROM sidata.Collection WHERE CollectionId = CONVERT(int, @C) AND RaRowsAt IS NOT NULL) THEN 1 ELSE 0 END;' @{ C = [string]$cid } 'scalar')) -eq '1' }
+        # 2026-11-30 the row columns not written yet (no vulnerability step ran before this data sync, and Risk Analysis does not
+        # stamp RaRowsAt): they are filled NOW, by the fill the vulnerability step runs (Invoke-SIDataRowColumnsFill -- the same
+        # expressions and rows as the derive; the derive then writes them once, not again). Before this the early fold gave up
+        # here on most runs, and the fold after the context moved the rows and the whole collection was built a second time.
+        # A fill that does not complete: today's order, as before.
+        if (-not $rowsAtInsert -and $null -ne $hm -and -not ($hm -is [System.DBNull]) -and (Get-Command -Name Invoke-SIDataRowColumnsFill -ErrorAction SilentlyContinue)) {
+            $rf = Invoke-SIDataRowColumnsFill -Invoke $Invoke -CollectionId ([int]$cid) -Log $Log
+            if ($rf -and $rf.Filled) { $rowsAtInsert = ([string](& $Invoke 'SET NOCOUNT ON; SELECT CASE WHEN EXISTS (SELECT 1 FROM sidata.Collection WHERE CollectionId = CONVERT(int, @C) AND RaRowsAt IS NOT NULL) THEN 1 ELSE 0 END;' @{ C = [string]$cid } 'scalar')) -eq '1' }
+        }
         if (-not $rowsAtInsert) { return [pscustomobject]@{ Fold = $null; Why = 'Risk Analysis did not write the row columns at insert' } }
         # the six columns, in FindingId ranges sized from the time of the one before (THE context fill's statement over six columns)
         $fill = Get-SIDataFindingContextSql -List $sub
@@ -184,6 +196,9 @@ function Invoke-SIDataFoldEarly {
         if ($null -ne $lo -and -not ($lo -is [System.DBNull])) {
             $after = [long]$lo - 1; $size = 5000L; $lastMs = 0L
             $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue)
+            # 2026-11-30 each range's size from this loop's own measurements (Get-SIDataNextSize -Fit): a fixed cost per range
+            # no longer halves the size down to one id
+            $fit = $null; if (Get-Command -Name New-SIDataSizeFit -ErrorAction SilentlyContinue) { $fit = New-SIDataSizeFit }
             while ($after -lt [long]$hi) {
                 # paced by the database's own load between ranges, as the full context fill (SI-SqlPacing.ps1)
                 if ($paced) { $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Log $Log; if ($pace -and $pace.Shrink) { $size = [Math]::Max(1L, [long][Math]::Floor($size / 2)) } }
@@ -191,10 +206,12 @@ function Invoke-SIDataFoldEarly {
                 $sw = [Diagnostics.Stopwatch]::StartNew()
                 $null = & $Invoke $fill @{ CollectionId = [int]$cid; After = $after; Upto = $upto } 'scalar'
                 $after = $upto; $lastMs = $sw.ElapsedMilliseconds
-                if (Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue) { $size = Get-SIDataNextSize -Current $size -ElapsedMs $lastMs -TargetMs 5000 -Minimum 1 }
+                if (Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue) { $size = Get-SIDataNextSize -Current $size -ElapsedMs $lastMs -TargetMs 5000 -Minimum 1 -Fit $fit }
             }
         }
-        $fold = if ($null -ne $Equivalence) { Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId $cid -Equivalence $Equivalence -Log $Log } else { Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId $cid -Log $Log }
+        # -BeforeContext: the fold writes the collection's fold mark now -- the fold after the prepared context (every collection
+        # due its fold, Invoke-SIDataFindingFoldPending) then passes this one over: ONE fold of it per run
+        $fold = if ($null -ne $Equivalence) { Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId $cid -Equivalence $Equivalence -Log $Log -BeforeContext } else { Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId $cid -Log $Log -BeforeContext }
         if ($fold) { $fold | Add-Member -NotePropertyName CollectionId -NotePropertyValue $cid -Force }
         return [pscustomobject]@{ Fold = $fold; Why = '' }
     } catch {
@@ -263,8 +280,8 @@ function Invoke-SIDataSyncCore {
     $phaseClock = [Diagnostics.Stopwatch]::StartNew()
     # #1372 the data sync's whole time so far: the measure of the statistics refresh's budget at its end (step 6d)
     $syncClock = [Diagnostics.Stopwatch]::StartNew()
-    # the SQL pacing's own waits (SI-SqlPacing.ps1: the job sleeps before a range while the database is saturated -- time that
-    # is in no SQL statement): per phase, the seconds the pacer waited, as a row of its own ('<phase>: paused')
+    # the phases finished so far (the progress mark). The SQL pacing's own waits are said once at the end of the step
+    # (Write-SIDataSyncStepLoad, 3.1.66), no longer per phase
     $phasePaced = @{ S = 0.0; N = 0 }
     $phase = {
         # -Part (#1469, measurement only): a PART of the phase running now, its seconds given -- written as its own row, the
@@ -282,19 +299,9 @@ function Invoke-SIDataSyncCore {
         # (the data sync does not know its number of phases in advance: no total). Best effort, never fails the sync.
         $phasePaced.N = [int]$phasePaced.N + 1
         if (-not $DryRun -and (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue)) { $null = Write-SIStepProgress -Invoke $phaseInvoke -Job 'asset-datasync' -Phase ('finished: ' + $Name) -Done $phasePaced.N -Force }
-        $pz = 0.0; if (Get-Command -Name Get-SISqlPacingSummary -ErrorAction SilentlyContinue) { try { $pz = [double](Get-SISqlPacingSummary -Invoke $Invoke).PausedSeconds } catch { $pz = $phasePaced.S } }
-        $pd = $pz - $phasePaced.S; $phasePaced.S = $pz
-        if ($pd -gt 0) {
-            & $Log 'INFO' ("timing      : {0} -- of it {1:N1} s waited by the SQL pacing (the database was saturated)" -f $Name, $pd)
-            if (-not $DryRun -and (Get-Command -Name Write-SIStepPhase -ErrorAction SilentlyContinue)) { $null = Write-SIStepPhase -Invoke $phaseInvoke -Job 'asset-datasync' -Phase ($Name + ': paused') -Seconds $pd }
-        }
-        # #1489 the database's peak data read and log write while the phase ran: two more rows of the phase and one line
-        # (SI-StepPhase.ps1 Write-SIStepPhaseDbPeak; read through the data seam). Measurement only, never fails the sync.
-        if (-not $DryRun -and (Get-Command -Name Write-SIStepPhaseDbPeak -ErrorAction SilentlyContinue)) {
-            $pk = Write-SIStepPhaseDbPeak -Invoke $phaseInvoke -Read $Invoke -Job 'asset-datasync' -Phase $Name -Seconds $sec -Log $Log
-            $pkText = Format-SIStepPhasePeakText -Peak $pk
-            if ($pkText) { & $Log 'INFO' ("timing      : {0} -- {1}" -f $Name, $pkText) }
-        }
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the SQL pacing's
+        # waits and the database's peak (#1489: a DMV read, or an Azure metrics call, per phase) are read ONCE at the end of the
+        # step (Write-SIDataSyncStepLoad), never per phase
     }
 
     # A table that does not exist yet reads as $null (said once); every other failure is rethrown.
@@ -316,12 +323,15 @@ function Invoke-SIDataSyncCore {
     # The highest finding score per daily group (#245) -- an ADDITIVE column a database set up earlier does not have yet.
     if (-not $DryRun) { [void](& $Invoke (Get-SIDataScoreMaxColumnSql) @{} 'scalar') }
     # The exemption MARK on every finding (#264) -- additive columns, so a finding exempted before this sync lands marked.
-    if (-not $DryRun) { [void](& $Invoke (Get-SIDataExemptionColumnsSql) @{} 'scalar') }
+    # 3.1.59: an index build of sidata.Finding that is PAUSED (an update pauses it; the index build job resumes it) makes SQL refuse
+    # schema work on the table (10637). The columns are then added by a later run -- one INFO line, never a failed sync (3.1.58: the
+    # data sync failed at installs with a paused build). Any other error fails the sync as before.
+    if (-not $DryRun) { try { [void](& $Invoke (Get-SIDataExemptionColumnsSql) @{} 'scalar') } catch { if ("$($_.Exception.Message)" -match '(?i)resumable index|10637') { & $info 'exemptions  : the exemption columns could not be checked while an index build of the finding table is paused -- this run uses the columns the table already has; a later run checks them again' } else { throw } } }
     # The distinct assets at every grain (#295) -- additive tables a database set up earlier does not have yet.
     if (-not $DryRun) { [void](& $Invoke (Get-SIDataAssetDailyTablesSql) @{} 'scalar') }
     # #855 W10: the CI lifecycle on every finding and on the derived tables that carry it -- additive columns (the schema file's
     # own statements), so an install whose schema was applied before them stamps from this run on. Never fails the sync.
-    if (-not $DryRun) { try { [void](& $Invoke (Get-SIDataCiLifecycleColumnsSql) @{} 'scalar') } catch { & $warn ("lifecycle   : the lifecycle columns could not be added ({0}) -- the findings count as active this run; the next update adds them" -f $_.Exception.Message) } }
+    if (-not $DryRun) { try { [void](& $Invoke (Get-SIDataCiLifecycleColumnsSql) @{} 'scalar') } catch { if ("$($_.Exception.Message)" -match '(?i)resumable index|10637') { & $info 'lifecycle   : the lifecycle columns could not be checked while an index build of the finding table is paused -- this run uses the columns the table already has; a later run checks them again' } else { & $warn ("lifecycle   : the lifecycle columns could not be added ({0}) -- the findings count as active this run; the next update adds them" -f $_.Exception.Message) } } }
     # #717: the retention mark (sidata.Collection.RetiredAt) -- additive; from here on every step leaves a collection whose
     # rows the retention removed out (Get-SIDataLiveFilter). A database without it reads as before.
     $retiredReady = $false
@@ -335,6 +345,13 @@ function Invoke-SIDataSyncCore {
     if (Get-Command -Name Set-SIDataBuildReady -ErrorAction SilentlyContinue) {
         try { Set-SIDataBuildReady -Answer (& $Invoke (Get-SIDataBuildReadySql) @{} 'scalar') } catch { Set-SIDataBuildReady -Answer 0 }
     }
+    # 3.1.66 S0-6 / S0-7 THE RUN BUILDS THE NEWEST COLLECTION ONLY (SI-DataBuildRule.ps1 Set-SIDataBuildScope): every build step
+    # below builds the newest trusted complete collection; older collections and the backfills go to the data sync's idle mode
+    # (SI-DataSyncIdle.ps1) -- only where it is loaded, and not when its fallback is set (SI_Data_NewestOnly = off: every
+    # collection and backfill in the run, as before). Back to 'all' at the end of the core. (Each name asked first: a job that loads
+    # this file without the idle mode's -- the correlation, through SI-DataCi.ps1 -- has none of them.)
+    $siOlderInIdle = $false
+    if ((Get-Command -Name Set-SIDataBuildScope -ErrorAction SilentlyContinue) -and (Get-Command -Name Invoke-SIDataSyncIdle -ErrorAction SilentlyContinue) -and (Get-Command -Name Test-SIDataNewestOnlyOff -ErrorAction SilentlyContinue) -and -not (Test-SIDataNewestOnlyOff)) { Set-SIDataBuildScope -Scope 'newest'; $siOlderInIdle = $true }
     # #1488 (owner 2026-11-12: a stopped run is never built): a collection never shown whose run ended cancelled, stopped or
     # failed (and that no re-run continues) is recorded not trusted here -- before the stopped-run finish, the loads and every
     # build step below, so none of them takes it. One line per collection. Never fails the sync.
@@ -447,11 +464,25 @@ function Invoke-SIDataSyncCore {
         } else {
             # ---- identity sources, read once per run -------------------------------------------------------------
             $profiles = New-Object System.Collections.Generic.List[object]
+            # RUN-WEIGHT-1 (moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time'): the profiled
+            # assets per source are COUNTED here, from the rows this run reads anyway -- per source the assets of its newest
+            # collection (each row is an asset's newest profile, so the assets whose newest row is the source's newest
+            # collection). The data-quality step takes these counts (.HeldSources) instead of reading Log Analytics again.
+            # A table that does not exist is left out (as before: the data-quality step reads a missing source as nothing).
+            $heldSources = [ordered]@{}
             foreach ($pair in @(@('endpoint', 'SI_Endpoint_Profile_CL'), @('identity', 'SI_Identity_Profile_CL'), @('azure', 'SI_Azure_Profile_CL'), @('publicip', 'SI_PublicIP_Profile_CL'))) {
                 $rows = & $readOrSkip (Get-SIDataProfileKql -TableName $pair[1]) $pair[1]
+                $byTime = @{}; $timeOf = @{}; $nRows = [long]0
                 foreach ($r in @($rows)) { if ($r) { $profiles.Add([pscustomobject]@{ Kind = $pair[0]; SI_AssetId = [string]$r.SI_AssetId; SI_AssetName = [string]$r.SI_AssetName; Tier = $r.Tier; CollectionTime = $r.CollectionTime
-                    SI_TierSetBy = [string]$r.SI_TierSetBy; SI_TierReason = [string]$r.SI_TierReason; SI_TierClaims = [string]$r.SI_TierClaims }) } }
+                    SI_TierSetBy = [string]$r.SI_TierSetBy; SI_TierReason = [string]$r.SI_TierReason; SI_TierClaims = [string]$r.SI_TierClaims })
+                    $nRows++; $tk = [string]$r.CollectionTime; if ($byTime.ContainsKey($tk)) { $byTime[$tk]++ } else { $byTime[$tk] = [long]1; $timeOf[$tk] = $r.CollectionTime } } }
+                if ($null -ne $rows) {
+                    $newest = $null; $atNewest = [long]0
+                    foreach ($tk in @($byTime.Keys)) { $t = $null; try { $t = ConvertTo-SIDataUtc $timeOf[$tk] } catch { $t = $null }; if ($null -eq $t) { continue }; if ($null -eq $newest -or $t -gt $newest) { $newest = $t; $atNewest = [long]$byTime[$tk] } elseif ($t -eq $newest) { $atNewest += [long]$byTime[$tk] } }
+                    $heldSources[$pair[0]] = [pscustomobject]@{ Source = $pair[0]; Rows = $nRows; Newest = $newest; Assets = $atNewest }
+                }
             }
+            $result['HeldSources'] = $heldSources
             $mapRows = & $readOrSkip (Get-SIDataObjectMapKql) 'SI_ObjectMap_CL'
             $index = New-SIDataIdentityIndex -MapRows @($mapRows)
             # #297/#298: an asset id that is only an IDENTIFIER of one asset (an Entra or Defender device id) is that asset
@@ -541,7 +572,8 @@ function Invoke-SIDataSyncCore {
     # Guarded and idempotent (SI-DataRepair.ps1); a dry run reports only. The days they touched are re-aggregated here;
     # the views, services, departments and counted twins of those collections are derived again by the steps below.
     $repairDays = New-Object System.Collections.Generic.List[string]
-    if (Get-Command -Name Invoke-SIDataReportNameBackfill -ErrorAction SilentlyContinue) {
+    # 3.1.66 S0-6: the report names of earlier loads are a backfill of the idle mode (new loads always carry them)
+    if (-not $siOlderInIdle -and (Get-Command -Name Invoke-SIDataReportNameBackfill -ErrorAction SilentlyContinue)) {
         $rb = [long]0
         $result.ReportNames = Invoke-SIDataReportNameBackfill -Invoke $Invoke -DryRun:$DryRun -BatchSize ([ref]$rb) -Log $Log
         if (-not $DryRun) { foreach ($d in @($result.ReportNames.Days)) { if ($d -and -not $repairDays.Contains([string]$d)) { $repairDays.Add([string]$d) } } }
@@ -550,11 +582,24 @@ function Invoke-SIDataSyncCore {
     # #1480 step 6 (switch on): the database's clock before this run's merges and the days other repairs touched -- a merge day
     # whose collection's scope rows are all from this run has only what moved counted again (below); any other day in full
     $scopeSince = ''; $preMergeDays = @(); if ($oneModel.On -and -not $DryRun -and (Get-Command -Name Invoke-SIDataFindingDailyScoped -ErrorAction SilentlyContinue)) { $scopeSince = [string](& $Invoke 'SELECT CONVERT(nvarchar(40), SYSUTCDATETIME(), 126)' @{} 'scalar'); $preMergeDays = @($repairDays) }
+    # 3.1.66 S0-7b: the older collections already waiting for a rebuild before this run's merges (the merges' own are marked below)
+    $siMergeBefore = $null; if ($siOlderInIdle -and -not $DryRun -and (Get-Command -Name Get-SIDataOlderUnbuiltIds -ErrorAction SilentlyContinue)) { $siMergeBefore = Get-SIDataOlderUnbuiltIds -Invoke $Invoke }
     if (Get-Command -Name Invoke-SIDataDuplicateAssetMerge -ErrorAction SilentlyContinue) {
         # #1480 (SI_Data_OneModel on): every merge is also recorded in the key map, in its own transaction; off: as before
         if ($oneModel.On) { $result.Merges = Invoke-SIDataDuplicateAssetMerge -Invoke $Invoke -DryRun:$DryRun -Log $Log -KeyMap -Scoped }
         else { $result.Merges = Invoke-SIDataDuplicateAssetMerge -Invoke $Invoke -DryRun:$DryRun -Log $Log }
         if (-not $DryRun) { foreach ($d in @($result.Merges.Days)) { if ($d -and -not $repairDays.Contains([string]$d)) { $repairDays.Add([string]$d) } } }
+    }
+    # 3.1.68 part 2 (RUN-WEIGHT-1, review A MED 4): in the newest-only mode only the NEWEST collection's day is counted again here;
+    # an older day the merge touched is marked ('daily-pending:<day>', the idle mode's work signal) and counted in idle time, as the
+    # merge's rebuild of its older collection is ("Updating" until then)
+    if ($siOlderInIdle -and -not $DryRun -and $repairDays.Count -and (Get-Command -Name Set-SIDataIdleFlag -ErrorAction SilentlyContinue)) {
+        $siNewestDay = [string](& $Invoke "SET NOCOUNT ON; SELECT TOP (1) CONVERT(nvarchar(10), CAST(c.CollectionTime AS date), 23) FROM sidata.Collection AS c WHERE c.Kind = N'Detailed' AND c.Status = N'Complete' ORDER BY c.CollectionTime DESC, c.CollectionId DESC;" @{} 'scalar')
+        foreach ($d in @($repairDays.ToArray())) {
+            if ([string]$d -eq $siNewestDay) { continue }
+            $null = Set-SIDataIdleFlag -Invoke $Invoke -Name ('daily-pending:' + [string]$d)
+            [void]$repairDays.Remove([string]$d)
+        }
     }
     foreach ($d in $repairDays) { if ($scopeSince -and $preMergeDays -notcontains [string]$d -and (Invoke-SIDataFindingDailyScoped -Invoke $Invoke -Day ([string]$d) -Since $scopeSince -Log $Log)) { continue }; [void](Invoke-SIDataFindingDaily -Invoke $Invoke -Day ([string]$d) -Log $Log) }
     # #1480 (owner 2026-11-28 "Rebuild only what moved") every collection a NEW merge moved findings in that was already built
@@ -580,6 +625,9 @@ function Invoke-SIDataSyncCore {
         if ($oneModel.On -and (Get-Command -Name Set-SIDataScopedResponsibilitySettings -ErrorAction SilentlyContinue)) { Set-SIDataScopedResponsibilitySettings -Settings $Responsibility }
         $result['ScopedRederive'] = Invoke-SIDataScopedRederivePending -Invoke $Invoke -Log $Log -Full:(-not $oneModel.On) -Current $buildInputs
     }
+    # 3.1.66 S0-7 / S0-7b: a merge's rebuild of an OLDER collection is the idle mode's (the newest is rebuilt by this run's steps);
+    # until then such a collection keeps its published state and is marked "Updating" (SI-DataSyncIdle.ps1)
+    if ($null -ne $siMergeBefore -and (Get-Command -Name Set-SIDataMergeRebuildMarks -ErrorAction SilentlyContinue)) { $result['MergeRebuildMarks'] = Set-SIDataMergeRebuildMarks -Invoke $Invoke -Before $siMergeBefore -Log $Log }
 
     & $phase 'repairs (report names, duplicate assets)'
     # ---- 4 (y). #855 W10: the newest and the published collection, stored before the lifecycle was stamped, are stamped ONCE
@@ -592,7 +640,8 @@ function Invoke-SIDataSyncCore {
     # Each such day is recomputed ONCE (its FindingDaily and AssetDaily, and the counted twins where the day has them):
     # until then its trend shows the assets as unknown, never as a sum of per-group counts. Idempotent.
     # the seam answers its rows as ONE array: unrolled here, so each pending day is one item (never the whole answer as one)
-    $pendAd = @(@(& $Invoke (Get-SIDataAssetDailyPendingSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ })
+    # 3.1.66 S0-6: days loaded before the table existed are a backfill of the idle mode (a load works out its own day's assets)
+    $pendAd = @(); if (-not $siOlderInIdle) { $pendAd = @(@(& $Invoke (Get-SIDataAssetDailyPendingSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ }) }
     $result.AssetDays = $pendAd.Count
     if ($pendAd.Count -gt 0) {
         if ($DryRun) { & $info ("assets      : {0} day(s) would get their distinct asset counts; nothing is written." -f $pendAd.Count) }
@@ -763,6 +812,9 @@ function Invoke-SIDataSyncCore {
     if ($viewsReady -eq 1 -and (Get-Command -Name Invoke-SIDataChanges -ErrorAction SilentlyContinue)) {
         $result['Changes'] = Invoke-SIDataChanges -Invoke $Invoke -DryRun:$DryRun -Log $Log
     }
+    # 3.1.66 S0-7c: the newest pair compared with a collection before it that waits for its rebuild is marked so -- the page says
+    # it (SI-DataSyncIdle.ps1); the idle mode compares the pair again once that collection is rebuilt
+    if ($siOlderInIdle -and -not $DryRun -and $viewsReady -eq 1 -and (Get-Command -Name Set-SIDataChangesSpanMarks -ErrorAction SilentlyContinue)) { $null = Set-SIDataChangesSpanMarks -Invoke $Invoke -Log $Log }
     & $phase 'changes'
     if ($viewsReady -eq 1 -and (Get-Command -Name Invoke-SIDataTier0 -ErrorAction SilentlyContinue)) {
         $result['Tier0'] = Invoke-SIDataTier0 -Invoke $Invoke -DryRun:$DryRun -Log $Log
@@ -808,7 +860,8 @@ function Invoke-SIDataSyncCore {
         if ($csRead) {
             $csMode = [string]$csRead.Mode
             & $info ("what changed: {0} ({1}) -- {2}" -f $csMode, [string]$csRead.Source, $(if ($csMode -eq 'off') { 'every phase is built in full' } else { 'the findings that did not change since the published collection carry its results; checked by a sample every run' }))
-            if ($csMode -ne 'off') { Clear-SIDataChangedSetOldHashes -Invoke $Invoke -Log $Log }
+            # 3.1.68 part 2 (RUN-WEIGHT-1): the earlier collections' finding hashes go in idle time (SI-DataSyncIdle.ps1 'old hashes')
+            if ($csMode -ne 'off' -and -not $siOlderInIdle) { Clear-SIDataChangedSetOldHashes -Invoke $Invoke -Log $Log }
         }
     }
     if (-not $DryRun) { & $vcPhase 'what changed: mode and old hashes' $vcSub.Elapsed.TotalSeconds -1 }
@@ -869,7 +922,8 @@ function Invoke-SIDataSyncCore {
     # the data sync.
     if ($viewsReady -eq 1 -and (Get-Command -Name Invoke-SIDataSummaryGroups -ErrorAction SilentlyContinue)) {
         # #1218: the shown set = the published collection + the newest kept ones at or before it + the newer ones
-        $result['SummaryGroups'] = Invoke-SIDataSummaryGroups -Invoke $Invoke -DryRun:$DryRun -Log $Log -Keep $keepNow
+        # 2026-12-01 built from what changed under the run's SI_Data_ChangedSet mode (off = exactly as before)
+        $result['SummaryGroups'] = Invoke-SIDataSummaryGroups -Invoke $Invoke -DryRun:$DryRun -Log $Log -Keep $keepNow -ChangedSet $csMode
     }
 
     & $phase 'summary groups'
@@ -970,7 +1024,10 @@ function Invoke-SIDataSyncCore {
     # the newest collection's tasks, AFTER the findings per CI and their lifecycle (a task closes only on what the lifecycle
     # knows). Additive to the Remediations of 4d (5), which are unchanged. Never fails the data sync.
     if ($viewsReady -eq 1 -and (Get-Command -Name Invoke-SIDataRemediationTasks -ErrorAction SilentlyContinue)) {
-        $result['RemediationTasks'] = Invoke-SIDataRemediationTasks -Invoke $Invoke -DryRun:$DryRun -Log $Log
+        # #1524 the step says where it is on Operations > Jobs (a plain block: it runs inside the step, which finds $phaseInvoke and
+        # Write-SIStepProgress by scope); best effort
+        $rtProgress = { param($ph, $d, $t) if (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue) { $null = Write-SIStepProgress -Invoke $phaseInvoke -Job 'asset-datasync' -Phase $ph -Done $d -Total $t -Force } }
+        $result['RemediationTasks'] = Invoke-SIDataRemediationTasks -Invoke $Invoke -DryRun:$DryRun -Log $Log -OnProgress $rtProgress
     }
     & $phase 'remediation tasks'
     # ---- 4g (2c). #1332 / #1334 THE FINDING HISTORY MODEL (SI_Data_HistoryModel, SI-DataHistory.ps1; on by default): after the
@@ -987,7 +1044,7 @@ function Invoke-SIDataSyncCore {
         $hmRead = $null
         try { $hmRead = Read-SIDataHistoryMode -Invoke $Invoke } catch { $hmRead = $null }
         if ($hmRead) {
-            & $info ("history     : {0} ({1}){2}" -f [string]$hmRead.Mode, [string]$hmRead.Source, $(if ([string]$hmRead.Mode -eq 'off') { ' -- not written' } else { ' -- every kept collection recorded as finding states, checked row for row against the stored rows every run' }))
+            & $info ("history     : {0} ({1}){2}" -f [string]$hmRead.Mode, [string]$hmRead.Source, $(if ([string]$hmRead.Mode -eq 'off') { ' -- not written' } else { ' -- the newest collection recorded as finding states and reconciled with its stored rows when written (counts and checksums); the history keeps the newest + 2 complete collections' }))
             # #1445 the history step says where it is on Operations > Jobs (which collection, writing / comparing, ranges and findings
             # done) -- the step paces these itself (start / end of each part, at most every 15 s between); best effort. A plain block
             # (no closure): it runs inside the step, which finds $phaseInvoke and Write-SIStepProgress (loaded in this function) by scope
@@ -995,7 +1052,42 @@ function Invoke-SIDataSyncCore {
             # #1481 the ONE switch (SI_Data_OneModel), read once for the history step and its serving: on = the sample compare and no
             # every-run readers' compare; off = the full compare and the readers' compare, as before
             $histOne = $null; if (Get-Command -Name Resolve-SIDataHistoryOneModel -ErrorAction SilentlyContinue) { $histOne = Resolve-SIDataHistoryOneModel -Invoke $Invoke; if (Get-Command -Name Get-SIDataOneModelText -ErrorAction SilentlyContinue) { & $info ("history     : {0}" -f (Get-SIDataOneModelText $histOne)) } }
-            if ([string]$hmRead.Mode -ne 'off') { $result['History'] = Invoke-SIDataHistory -Invoke $Invoke -Mode ([string]$hmRead.Mode) -Log $Log -OnProgress $histProgress -OneModel $histOne }
+            # speed lane D2: when the history leaves by partition, the index build job's idle window runs its migration (the oldest-first
+            # loop, resumable) -- the data sync then does only the NEWEST collection and its change-set pair (and the change-set checks
+            # of older collections that are current); the fill and the rewrite of the other older collections follow in idle time,
+            # read from their stored rows until then. Otherwise (no partitions, or SI_Data_RetireByPartition off: no idle window
+            # writes the history) every collection, as before.
+            $histPart = 'all'
+            if ((Get-Command -Name Test-SIDataHistoryOnPartitions -ErrorAction SilentlyContinue) -and (Get-Command -Name Invoke-SIDataHistory).Parameters.ContainsKey('Part')) {
+                try { if (Test-SIDataHistoryOnPartitions -Invoke $Invoke) { $histPart = 'newest' } } catch { $histPart = 'all' }
+            }
+            # 3.1.66 S0-6: the data sync's idle mode writes the older collections' history (Invoke-SIDataHistory -OutsideRun, the same
+            # oldest-first loop) -- the run always does only the newest collection and its pair
+            if ($siOlderInIdle -and (Get-Command -Name Invoke-SIDataHistory).Parameters.ContainsKey('Part')) { $histPart = 'newest' }
+            # 3.1.67 HIST-NEWEST-1 (owner 2026-12-01, RUN-WEIGHT-1): THE RUN WRITES THE NEWEST COLLECTION ONLY, always -- nothing of
+            # an older collection is written, compared or checked in a run (an older one not current is read from its stored rows)
+            if ((Get-Command -Name Invoke-SIDataHistory).Parameters.ContainsKey('Part')) { $histPart = 'newest' }
+            # 2026-11-30 (3.1.63) THE HISTORY NEVER HOLDS THE RUN: its compare hashes every column of every finding, and on a small
+            # database (S2: 446k page reads per compare range; another install: 260 of 135,068 findings in 21 h) the newest
+            # collection's compare crawled for hours while the customer got no data. The step now gets as long as the data sync
+            # has taken so far (at least 10 minutes) -- measured, not a fixed cap -- and then stops the way it already stops at a
+            # window's end: the stored rows and the full builds are what is shown and sent, nothing unverified is served, and the
+            # write / compare goes on from where it stopped (the idle window, or the next run).
+            # (said only when the history is written at all; where the rest goes on depends on who writes the older collections:
+            # -Part newest = the idle window and the next run, -Part all = the next run only)
+            $histDeadline = $null
+            if ([string]$hmRead.Mode -ne 'off') {
+                if ((Get-Command -Name Invoke-SIDataHistory).Parameters.ContainsKey('DeadlineUtc')) {
+                    $histDeadline = [datetime]::UtcNow.AddSeconds([Math]::Max(600.0, [double]$syncClock.Elapsed.TotalSeconds))
+                    & $info ("history     : the finding history may take until {0:HH:mm} UTC this run (as long as the data sync so far){1}" -f $histDeadline, $(if ($histPart -eq 'newest') { ' -- only the newest collection is written and checked; if it is not done by then it goes on in idle time or on the next run' } else { '; what is left goes on on the next run' }))
+                }
+                $result['History'] = Invoke-SIDataHistory -Invoke $Invoke -Mode ([string]$hmRead.Mode) -Log $Log -OnProgress $histProgress -OneModel $histOne -Part $histPart -DeadlineUtc $histDeadline
+                # 3.1.66 S0-6: older collections left to idle time -- the idle mode's work signal says so (SI-DataSyncIdle.ps1)
+                # 3.1.67 HIST-NEWEST-1 (review B M3): the run always writes the newest only, so the signal is raised whenever older
+                # collections were left (whatever the newest-only switch) -- and while histories beyond the newest + 2 (or incomplete)
+                # are left to retire: the idle mode removes them continuously until done (owner "how can we start cleanup that runs all night")
+                if ($result['History'] -and ([int]$result['History'].Deferred -gt 0 -or [string]$result['History'].Status -eq 'progress' -or ($result['History'].PSObject.Properties['RetireLeft'] -and [int]$result['History'].RetireLeft -gt 0)) -and (Get-Command -Name Set-SIDataIdleFlag -ErrorAction SilentlyContinue)) { $null = Set-SIDataIdleFlag -Invoke $Invoke -Name 'idle:history' }
+            }
             # #1332 the readers on the history: a collection is read from its history only once what every reader returns was
             # compared the same (SI-DataHistoryServe.ps1); any difference = its readers read the stored rows + a warning
             if ([string]$hmRead.Mode -ne 'off' -and (Get-Command -Name Invoke-SIDataHistoryServe -ErrorAction SilentlyContinue)) { $result['HistoryServe'] = Invoke-SIDataHistoryServe -Invoke $Invoke -Mode ([string]$hmRead.Mode) -Log $Log -OneModel $histOne }
@@ -1017,7 +1109,9 @@ function Invoke-SIDataSyncCore {
     & $phase 'column choices'
     if (-not $DryRun) {
         # ---- 5. close-loop statistics ----------------------------------------------------------------------------
-        $n = [int](& $Invoke (Get-SIDataVulnLifecycleSql) @{} 'scalar')
+        # 3.1.68 part 2 (RUN-WEIGHT-1): only the days from the earliest day a new event came in for (its mark); every day only when
+        # the mark is missing -- the same rows as the full statement (Get-SIDataVulnLifecycleIncrementalSql; SIv3-RunNewestOnly)
+        $n = [int](& $Invoke (Get-SIDataVulnLifecycleIncrementalSql) @{ Full = '0' } 'scalar')
         $result.Lifecycle = $n
         if ($n -lt 0) { & $info 'lifecycle   : the vulnerability close-loop is not installed in this database -- no lifecycle statistics.' }
         else { & $ok ("lifecycle   : {0} day(s) of opened / closed / reopened statistics recomputed" -f $n) }
@@ -1029,10 +1123,19 @@ function Invoke-SIDataSyncCore {
 
         & $phase 'close-loop statistics'
         # ---- 6. retention ----------------------------------------------------------------------------------------
-        $ret = Invoke-SIDataRetention -Invoke $Invoke -RetentionDays ([int]$Settings.RetentionDays) -LookbackDays $lookback -Now $Now
-        $result.Retention = $ret
-        & $ok ("retention   : {0} day(s) -- removed {1} collection(s) ({2} finding row(s), {3} recommendation row(s)), {4} run(s), {5} asset(s) not seen since {6:yyyy-MM-dd}" -f `
-            $Settings.RetentionDays, $ret.Collections, $ret.Findings, $ret.Recommendations, $ret.Runs, $ret.Assets, $ret.Cutoff)
+        # 3.1.68 part 2 (RUN-WEIGHT-1, owner "remove all the code that touches old collections"): the removal of collections past
+        # the retention days (and of what no collection refers to any more) is the data sync's IDLE MODE's work ('retention')
+        if ($siOlderInIdle) {
+            # the idle mode's work signal: the earlier collections' clean-up and backfills wait for it (SI-DataSyncIdle.ps1 CleanupFlag)
+            if (Get-Command -Name Set-SIDataIdleFlag -ErrorAction SilentlyContinue) { $null = Set-SIDataIdleFlag -Invoke $Invoke -Name 'idle:cleanup' }
+            $result.Retention = [pscustomobject]@{ Cutoff = (Get-SIDataRetentionCutoff -RetentionDays ([int]$Settings.RetentionDays) -Now $Now); Collections = 0; Findings = 0L; Recommendations = 0L; Runs = 0L; Assets = 0L; Identifiers = 0L; Tags = 0L; Evidence = 0L; InIdle = $true }
+            & $info ("retention   : {0} day(s) -- collections past it are removed in idle time" -f $Settings.RetentionDays)
+        } else {
+            $ret = Invoke-SIDataRetention -Invoke $Invoke -RetentionDays ([int]$Settings.RetentionDays) -LookbackDays $lookback -Now $Now
+            $result.Retention = $ret
+            & $ok ("retention   : {0} day(s) -- removed {1} collection(s) ({2} finding row(s), {3} recommendation row(s)), {4} run(s), {5} asset(s) not seen since {6:yyyy-MM-dd}" -f `
+                $Settings.RetentionDays, $ret.Collections, $ret.Findings, $ret.Recommendations, $ret.Runs, $ret.Assets, $ret.Cutoff)
+        }
 
         & $phase 'retention'
         # ---- 6a. #717 / #1218 the collections' own retention: per grain the newest $keepNow complete collections are kept
@@ -1067,9 +1170,14 @@ function Invoke-SIDataSyncCore {
         # ---- 6b. the full asset metadata's own retention (#301; SI_AssetProperties_RetentionDays, default 3) ------
         $apDays = 3
         if ($Settings.PSObject.Properties['AssetPropertiesRetentionDays'] -and [int]$Settings.AssetPropertiesRetentionDays -ge 1) { $apDays = [int]$Settings.AssetPropertiesRetentionDays }
-        $apr = Invoke-SIDataAssetPropertiesPrune -Invoke $Invoke -RetentionDays $apDays -Now $Now
-        $result['AssetPropertiesPrune'] = $apr
-        & $ok ("asset data  : full asset metadata older than {0} day(s) removed -- {1} stored object(s), {2} older asset bag(s) (collected before {3:yyyy-MM-dd HH:mm} UTC)" -f $apr.RetentionDays, $apr.MetadataRows, $apr.Assets, $apr.Cutoff)
+        # 3.1.68 part 2 (RUN-WEIGHT-1): a read of every asset's stored metadata -- the data sync's idle mode does it ('asset metadata retention')
+        if ($siOlderInIdle) {
+            & $info ("asset data  : full asset metadata older than {0} day(s) is removed in idle time" -f $apDays)
+        } else {
+            $apr = Invoke-SIDataAssetPropertiesPrune -Invoke $Invoke -RetentionDays $apDays -Now $Now
+            $result['AssetPropertiesPrune'] = $apr
+            & $ok ("asset data  : full asset metadata older than {0} day(s) removed -- {1} stored object(s), {2} older asset bag(s) (collected before {3:yyyy-MM-dd HH:mm} UTC)" -f $apr.RetentionDays, $apr.MetadataRows, $apr.Assets, $apr.Cutoff)
+        }
 
         & $phase 'asset metadata retention'
         # ---- 6d. #1372 (owner 2026-11-25: "Refresh stats in the run") the statistics of the tables this data sync rewrote,
@@ -1095,7 +1203,41 @@ function Invoke-SIDataSyncCore {
         }
     }
     & $phase 'views mark'
+    # the SQL pacing's waits and the database's peak over the whole step: once, at its end (RUN-WEIGHT-1, 3.1.66)
+    $result['StepLoad'] = Write-SIDataSyncStepLoad -Invoke $Invoke -PhaseInvoke $phaseInvoke -Seconds $syncClock.Elapsed.TotalSeconds -DryRun:([bool]$DryRun) -Log $Log
+    # 3.1.66: the build scope back to 'all' for whatever runs after the core in this process
+    if ($siOlderInIdle) { Set-SIDataBuildScope -Scope 'all' }
     [pscustomobject]$result
+}
+
+function Write-SIDataSyncStepLoad {
+    <#
+        The data sync's load, ONCE at the end of the step (moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' /
+        'if they block time' (RUN-WEIGHT-1) -- until 3.1.65 every phase read it):
+          * the seconds the SQL pacing waited in this process (Get-SISqlPacingSummary, in memory): one row 'data sync: paused'
+            and one line -- the sum the per-phase rows '<phase>: paused' gave;
+          * the database's peak data read and log write over the whole step (Write-SIStepPhaseDbPeak, ONE read): the rows
+            'data sync: peak data read %' / 'data sync: peak log write %' and one line.
+        -Invoke: the data seam (the pacer's key and the peak's read); -PhaseInvoke: the phase rows' seam. -DryRun writes nothing.
+        Measurement only: NEVER throws, never fails the sync. Returns @{ PausedSeconds; Peak }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$PhaseInvoke, [double]$Seconds = 0, [switch]$DryRun, [scriptblock]$Log)
+    $out = [pscustomobject]@{ PausedSeconds = 0.0; Peak = $null }
+    try {
+        if (-not $PhaseInvoke) { $PhaseInvoke = $Invoke }
+        if (-not $Log) { $Log = { param($l, $m) } }
+        if (Get-Command -Name Get-SISqlPacingSummary -ErrorAction SilentlyContinue) { try { $out.PausedSeconds = [double](Get-SISqlPacingSummary -Invoke $Invoke).PausedSeconds } catch { $out.PausedSeconds = 0.0 } }
+        if ($out.PausedSeconds -gt 0) {
+            & $Log 'INFO' ("timing      : data sync -- of it {0:N1} s waited by the SQL pacing (the database was saturated)" -f $out.PausedSeconds)
+            if (-not $DryRun -and (Get-Command -Name Write-SIStepPhase -ErrorAction SilentlyContinue)) { $null = Write-SIStepPhase -Invoke $PhaseInvoke -Job 'asset-datasync' -Phase 'data sync: paused' -Seconds $out.PausedSeconds }
+        }
+        if (-not $DryRun -and (Get-Command -Name Write-SIStepPhaseDbPeak -ErrorAction SilentlyContinue)) {
+            $out.Peak = Write-SIStepPhaseDbPeak -Invoke $PhaseInvoke -Read $Invoke -Job 'asset-datasync' -Phase 'data sync' -Seconds $Seconds -Log $Log
+            $pkText = Format-SIStepPhasePeakText -Peak $out.Peak
+            if ($pkText) { & $Log 'INFO' ("timing      : data sync -- {0}" -f $pkText) }
+        }
+    } catch { }
+    $out
 }
 
 # =====================================================================================================================
@@ -1794,7 +1936,7 @@ DECLARE @pend NVARCHAR(64) = N'carry:' + CONVERT(nvarchar(20), @c);
 -- the marks of collections that are gone
 DELETE v FROM sidata.ViewState v
 WHERE (v.Name LIKE N'carry:%' AND NOT EXISTS (SELECT 1 FROM sidata.Collection x WHERE x.CollectionId = TRY_CONVERT(int, SUBSTRING(v.Name, 7, 20))))
-   OR (v.Name LIKE N'xc:%' AND NOT EXISTS (SELECT 1 FROM sidata.Collection x WHERE x.CollectionId = TRY_CONVERT(int, SUBSTRING(v.Name, 4, CHARINDEX(N':', v.Name + N':', 4) - 4))));
+   OR (v.Name LIKE N'xc:%' AND NOT EXISTS (SELECT 1 FROM sidata.Collection x WHERE x.CollectionId = TRY_CONVERT(int, SUBSTRING(v.Name, 4, IIF(CHARINDEX(N':', v.Name + N':', 4) > 4, CHARINDEX(N':', v.Name + N':', 4) - 4, 0)))));
 DECLARE @inc TABLE (ReportName NVARCHAR(256) NOT NULL PRIMARY KEY, Reason NVARCHAR(2000) NULL);
 INSERT @inc SELECT ReportName, MAX(Reason) FROM sidata.RaReportStatus WHERE CollectionTime = @t AND Grain = N'Detailed' AND State = N'NotComplete' GROUP BY ReportName;
 DECLARE @max INT = ISNULL(TRY_CONVERT(int, @MaxDays), 0);
@@ -1820,11 +1962,11 @@ FROM @inc i OUTER APPLY (
 -- left -- fails closed (the report stays held, the collection is never marked complete).
 DECLARE @pinLost TABLE (ReportName NVARCHAR(256) NOT NULL PRIMARY KEY);
 INSERT @pinLost (ReportName)
-SELECT s.ReportName FROM @src s CROSS APPLY (SELECT TRY_CONVERT(int, SUBSTRING(v.Value, 3, CHARINDEX(N';', v.Value + N';') - 3)) AS F FROM sidata.ViewState v WHERE v.Name = s.Mark) m
+SELECT s.ReportName FROM @src s CROSS APPLY (SELECT TRY_CONVERT(int, SUBSTRING(v.Value, 3, IIF(CHARINDEX(N';', v.Value + N';') > 3, CHARINDEX(N';', v.Value + N';') - 3, 0))) AS F FROM sidata.ViewState v WHERE v.Name = s.Mark) m
 WHERE EXISTS (SELECT 1 FROM sidata.ViewState v WHERE v.Name = @pend)
   AND (m.F IS NULL OR NOT EXISTS (SELECT 1 FROM sidata.Collection x WHERE x.CollectionId = m.F AND x.Kind = N'Detailed' AND x.Status = N'Complete'$(if (Get-Command -Name Get-SIDataLiveFilter -ErrorAction SilentlyContinue) { Get-SIDataLiveFilter -Alias x })));
 UPDATE s SET FromId = m.F, FromTime = (SELECT x.CollectionTime FROM sidata.Collection x WHERE x.CollectionId = m.F), TooOldTime = NULL
-FROM @src s CROSS APPLY (SELECT TRY_CONVERT(int, SUBSTRING(v.Value, 3, CHARINDEX(N';', v.Value + N';') - 3)) AS F FROM sidata.ViewState v WHERE v.Name = s.Mark) m
+FROM @src s CROSS APPLY (SELECT TRY_CONVERT(int, SUBSTRING(v.Value, 3, IIF(CHARINDEX(N';', v.Value + N';') > 3, CHARINDEX(N';', v.Value + N';') - 3, 0))) AS F FROM sidata.ViewState v WHERE v.Name = s.Mark) m
 WHERE EXISTS (SELECT 1 FROM sidata.ViewState v WHERE v.Name = @pend) AND m.F IS NOT NULL AND s.ReportName NOT IN (SELECT l.ReportName FROM @pinLost l);
 -- #1323 review (owner: no mixing): a report HELD for slices that could not be read and that HAS a last complete result
 -- shows EXACTLY that result, row for row (the clear and the ranges below)
@@ -1868,6 +2010,23 @@ function Get-SIDataCarryDropCarriedSql {
     "DELETE TOP (@Batch) FROM sidata.Finding WHERE CollectionId = CONVERT(int, @CollectionId) AND ReportName = @ReportName AND CarriedFrom IS NOT NULL; SELECT @@ROWCOUNT;"
 }
 
+function Get-SIDataCarrySameFindingSql {
+    <#
+        PURE. THE CARRY'S ONE RULE "this run has a row of the same finding" for source row -Source of collection -Target, as a
+        NOT EXISTS condition: a row of this run's own (CarriedFrom NULL) of the same report with the same asset and
+        configuration -- or the same title when the source row has no configuration. Exactly the rule of before
+        (ISNULL(k.AssetKey, '') = ISNULL(f.AssetKey, '')), written so the asset is a SEEK on the collection's rows by asset
+        (the existing index IX_Finding_Views (CollectionId, AssetKey), which carries ReportName, ConfigurationId and Title):
+        ISNULL(k, '') = ISNULL(f, '') holds exactly when k is not NULL and k = ISNULL(f, ''), or k is NULL and
+        ISNULL(f, '') = ''. Before (2026-11-30, a large install): the ISNULL around the row's own column read every row of the
+        collection for every range -- ~20 s per range, all of it the same.
+    #>
+    param([string]$Target = '@c', [string]$Source = 'f')
+    $same = "k.ReportName = $Source.ReportName AND k.CarriedFrom IS NULL AND ISNULL(k.ConfigurationId, N'') = ISNULL($Source.ConfigurationId, N'') AND ($Source.ConfigurationId IS NOT NULL OR ISNULL(k.Title, N'') = ISNULL($Source.Title, N''))"
+    "NOT EXISTS (SELECT 1 FROM sidata.Finding k WHERE k.CollectionId = $Target AND k.AssetKey = ISNULL($Source.AssetKey, N'') AND $same)
+                  AND NOT (ISNULL($Source.AssetKey, N'') = N'' AND EXISTS (SELECT 1 FROM sidata.Finding k WHERE k.CollectionId = $Target AND k.AssetKey IS NULL AND $same))"
+}
+
 function Get-SIDataCarryRangeSql {
     <#
         ONE range of a report's source rows (FindingId after the mark's last, up to @UpTo), in its own transaction together with
@@ -1895,9 +2054,7 @@ BEGIN
     SELECT @c, $cols, @ft
     FROM sidata.Finding f
     WHERE f.CollectionId = @src AND f.ReportName = @ReportName AND f.FindingId > @last AND f.FindingId <= @hi
-      AND (CONVERT(int, @Exact) = 1 OR NOT EXISTS (SELECT 1 FROM sidata.Finding k WHERE k.CollectionId = @c AND k.ReportName = f.ReportName AND k.CarriedFrom IS NULL
-                  AND ISNULL(k.AssetKey, N'') = ISNULL(f.AssetKey, N'') AND ISNULL(k.ConfigurationId, N'') = ISNULL(f.ConfigurationId, N'')
-                  AND (f.ConfigurationId IS NOT NULL OR ISNULL(k.Title, N'') = ISNULL(f.Title, N''))));
+      AND (CONVERT(int, @Exact) = 1 OR ($(Get-SIDataCarrySameFindingSql -Target '@c' -Source 'f')));
     SET @n = @@ROWCOUNT;
     UPDATE sidata.ViewState SET Value = N'f=' + CONVERT(nvarchar(20), @src) + N';l=' + CONVERT(nvarchar(20), @hi), UpdatedAt = SYSUTCDATETIME() WHERE Name = @Mark;
 END
@@ -1914,7 +2071,7 @@ function Get-SIDataCarryFinishSql {
         is written and the marks go, in one transaction. Answers the record rows (Ok = 1) or the reports that do not match
         (Ok = 0, Expected, Carried, ThisRun) and writes nothing.
     #>
-    @'
+    (@'
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 DECLARE @c INT = CONVERT(int, @CollectionId);
@@ -1927,9 +2084,7 @@ BEGIN
     DECLARE @chk TABLE (ReportName NVARCHAR(256) NOT NULL, Expected BIGINT NOT NULL, Carried BIGINT NOT NULL, ThisRun BIGINT NOT NULL, Exact BIT NOT NULL);
     INSERT @chk SELECT r.ReportName,
         (SELECT COUNT_BIG(*) FROM sidata.Finding f WHERE f.CollectionId = r.FromId AND f.ReportName = r.ReportName
-            AND (r.Exact = 1 OR NOT EXISTS (SELECT 1 FROM sidata.Finding k WHERE k.CollectionId = @c AND k.ReportName = f.ReportName AND k.CarriedFrom IS NULL
-                  AND ISNULL(k.AssetKey, N'') = ISNULL(f.AssetKey, N'') AND ISNULL(k.ConfigurationId, N'') = ISNULL(f.ConfigurationId, N'')
-                  AND (f.ConfigurationId IS NOT NULL OR ISNULL(k.Title, N'') = ISNULL(f.Title, N''))))),
+            AND (r.Exact = 1 OR ({SAME}))),
         (SELECT COUNT_BIG(*) FROM sidata.Finding f WHERE f.CollectionId = @c AND f.ReportName = r.ReportName AND f.CarriedFrom IS NOT NULL),
         (SELECT COUNT_BIG(*) FROM sidata.Finding f WHERE f.CollectionId = @c AND f.ReportName = r.ReportName AND f.CarriedFrom IS NULL),
         r.Exact
@@ -1953,7 +2108,7 @@ END
 SELECT x.ReportName, x.FromCollectionId, x.FromTime, x.CarriedRows, x.ThisRunRows, x.Reason, CAST(1 AS bit) AS Ok,
        (SELECT r.TooOldTime FROM @r r WHERE r.ReportName = x.ReportName) AS TooOldTime, CONVERT(int, @MaxDays) AS MaxDays
 FROM sidata.CollectionReportCarry x WHERE x.CollectionId = @c ORDER BY x.ReportName;
-'@
+'@).Replace('{SAME}', (Get-SIDataCarrySameFindingSql -Target '@c' -Source 'f'))
 }
 
 function Get-SIDataScopeSql {
@@ -2009,8 +2164,12 @@ function Invoke-SIDataCarryRanged {
         range's size in source FindingIds; each next one follows the last one's measured time (Get-SIDataNextSize).
     #>
     param([Parameter(Mandatory)][int]$CollectionId, [Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string[]]$Columns,
-          [scriptblock]$Log, [long]$RangeRows = 20000, [long]$TargetMs = 5000)
+          [scriptblock]$Log, [long]$RangeRows = 20000, [long]$TargetMs = 5000,
+          # progress inside the load: a line (and the step's progress record through -ProgressInvoke) at most every
+          # -ProgressSeconds while a report is carried
+          [int]$ProgressSeconds = 180, [scriptblock]$ProgressInvoke)
     $inv = [Globalization.CultureInfo]::InvariantCulture
+    $ProgressClock = [Diagnostics.Stopwatch]::StartNew()
     $max = [string](Get-SIDataCarryMaxDays)
     $plan = @(@(& $Invoke (Get-SIDataCarrySql) @{ CollectionId = [string]$CollectionId; MaxDays = $max } 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] -and $_['ReportName'] })
     $v = { param($r, [string]$n) $x = $r[$n]; if ($x -is [System.DBNull]) { $null } else { $x } }
@@ -2049,6 +2208,10 @@ function Invoke-SIDataCarryRanged {
             if ($last -lt ($srcMin - 1)) { $last = $srcMin - 1 }
             $size = [Math]::Max(500L, $RangeRows)
             $rangeSql = Get-SIDataCarryRangeSql -Columns $Columns
+            # 2026-11-30 each range's size from this report's own measurements (a part every range costs + a part per id):
+            # a fixed cost per range no longer halves the size to its floor and stays there (Get-SIDataNextSize -Fit)
+            $fit = $null; if (Get-Command -Name New-SIDataSizeFit -ErrorAction SilentlyContinue) { $fit = New-SIDataSizeFit }
+            $walkFrom = $last; $span = [Math]::Max(1L, $srcMax - $walkFrom)
             while ($last -lt $srcMax) {
                 $hi = [Math]::Min($srcMax, $last + $size)
                 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -2057,7 +2220,15 @@ function Invoke-SIDataCarryRanged {
                 $sw.Stop()
                 $added[$name] += $n
                 $last = $hi
-                $size = Get-SIDataNextSize -Current $size -ElapsedMs $sw.ElapsedMilliseconds -TargetMs $TargetMs -Minimum 500
+                $size = Get-SIDataNextSize -Current $size -ElapsedMs $sw.ElapsedMilliseconds -TargetMs $TargetMs -Minimum 500 -Fit $fit
+                # progress inside the load (a carry can take a long time): rows carried so far and how much of the earlier
+                # result is read, every few minutes -- in the log and in the step's progress record
+                if ($last -lt $srcMax -and $ProgressClock.Elapsed.TotalSeconds -ge $ProgressSeconds) {
+                    $ProgressClock.Restart()
+                    $pct = [int][Math]::Floor(100.0 * [double]($last - $walkFrom) / [double]$span)
+                    if ($Log) { & $Log 'INFO' ([string]::Format($inv, '  per report  : {0}: {1:N0} row(s) of its last complete result carried so far ({2} % of it read)', $name, $added[$name], $pct)) }
+                    if ($ProgressInvoke -and (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue)) { $null = Write-SIStepProgress -Invoke $ProgressInvoke -Phase ('loading a collection: carrying ' + $name) -Done $added[$name] -Force }
+                }
             }
         }
     }
@@ -2095,7 +2266,7 @@ function Invoke-SIDataCarryReports {
         return [pscustomobject]@{ Ready = $false; Reports = @(); Text = ''; Scope = '' }
     }
     $cols = @(@(& $Invoke (Get-SIDataCarryColumnsSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { [string]$_['name'] } | Where-Object { $_ })
-    $rows = @(Invoke-SIDataCarryRanged -CollectionId $CollectionId -Invoke $Invoke -Columns $cols -Log $Log)
+    $rows = @(Invoke-SIDataCarryRanged -CollectionId $CollectionId -Invoke $Invoke -Columns $cols -Log $Log -ProgressInvoke $Invoke)
     $scope = ''
     try { $scope = ([string](& $Invoke (Get-SIDataScopeSql) @{ CollectionId = [string]$CollectionId } 'scalar')).Trim().ToLowerInvariant() } catch { $scope = '' }
     $fmt = Format-SIDataCarryText -Rows $rows
@@ -2293,8 +2464,13 @@ function Invoke-SIDataAdoptRaCollection {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $cid = [int]$Item.CollectionId
     $tText = Format-SIDataSqlTime -Time $Item.CollectionTime
+    # progress inside the load (2026-11-30): the step's progress record names the part of the load running now, so a long
+    # load is seen moving between its first and its last line (Write-SIStepProgress: nothing outside a job execution, never throws)
+    $part = { param([string]$What) if (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue) { $null = Write-SIStepProgress -Invoke $Invoke -Phase ('loading a collection: ' + $What) -Force } }
+    & $part 'reports held back'
     # ---- #877 FIRST: the rows of a report the run HELD BACK go before anything reads the collection (see above) ---------
     $null = Remove-SIDataHeldReportRows -CollectionId $cid -Invoke $Invoke -Log $Log -What $tText
+    & $part 'the CI of each finding'
     # ---- each finding's CI key (#297/#298: an id that is only another asset's identifier belongs to that asset) ----------
     $raw = @(& $Invoke (Get-SIDataRaAssetsSql) @{ CollectionId = [string]$cid } 'reader')
     $byAsset = @{}; $map = New-Object System.Collections.Generic.List[string]; $resolved = 0
@@ -2321,6 +2497,7 @@ function Invoke-SIDataAdoptRaCollection {
     }
     if ($resolved -gt 0) { & $Log 'INFO' ("  {0} asset id(s) Risk Analysis wrote are another asset's identifier -- their findings are kept on that asset" -f $resolved) }
     # ---- the CIs ------------------------------------------------------------------------------------------------
+    & $part 'the CIs'
     $set = Build-SIDataAssets -Profiles $Profiles -FindingAssets @($byAsset.Values) -Index $Index -Properties $Properties -SeenAt $Item.CollectionTime
     $kindCoverage = Get-SIDataKindCoverage -FindingAssets @($byAsset.Values) -Set $set
     foreach ($dk in @($kindCoverage.Dropped)) { & $Log 'WARN' ("  {0}: findings on {1} {2} asset(s), but 0 CIs of kind {2} were stored -- the web app's '{2}' filter shows none of them" -f $tText, $kindCoverage.Implied[$dk], $dk) }
@@ -2335,18 +2512,23 @@ function Invoke-SIDataAdoptRaCollection {
     if ($tierFilled -gt 0) { & $Log 'INFO' ("  {0} finding(s) without a tier took the tier of their asset" -f $tierFilled) }
     $evidence = $null
     if ($EvidenceReady) {
+        & $part 'the correlation evidence'
         try { $evidence = Invoke-SIDataEvidence -Invoke $Invoke -Set $set -CollectionId $cid -CollectionTime $Item.CollectionTime -Index $Index -EvidenceProfiles $EvidenceProfiles -ChunkChars $ChunkChars -Log $Log }
         catch { & $Log 'WARN' ("  {0}: the correlation evidence could not be written ({1}) -- the collection loads without it; the next collection's load computes it." -f $tText, $_.Exception.Message) }
     }
+    & $part 'the recommendations'
     $nRec = Invoke-SIDataLoadRecommendations -Item $Item -Query $Query -Invoke $Invoke -CollectionId $cid -Set $set -AssetOfId $AssetOfId -ChunkChars $ChunkChars -Log $Log
     # ---- per report: a report this run could not complete keeps its last complete rows, marked (see above) -----------
     $carry = $null
+    & $part 'the reports this run could not complete'
     if (Get-Command -Name Invoke-SIDataCarryReports -ErrorAction SilentlyContinue) { $carry = Invoke-SIDataCarryReports -CollectionId $cid -Invoke $Invoke -Log $Log }
     # ---- #855 W10: each finding's CI lifecycle, BEFORE the collection is marked complete and any aggregate is built from it.
     # A failure leaves the collection unstamped (its findings count as active, as before) and never stops the load.
+    & $part 'the CI lifecycle of each finding'
     try { $null = Invoke-SIDataCiLifecycleStamp -Invoke $Invoke -CollectionId $cid }
     catch { & $Log 'WARN' ("  {0}: the CIs' lifecycle was not stamped on the findings ({1}) -- they count as active until the collection is stamped (the newest one is, on the next run)." -f $tText, $_.Exception.Message) }
     # ---- complete --------------------------------------------------------------------------------------------------
+    & $part 'marking it complete'
     $rows = [long](& $Invoke 'SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = CONVERT(int, @CollectionId);' @{ CollectionId = [string]$cid } 'scalar')
     $done = [int](& $Invoke (Get-SIDataCompleteCollectionSql) @{ CollectionId = $cid; Rows = [int]$rows } 'scalar')
     if ($done -ne 1) { throw ("{0}: the collection Risk Analysis wrote could not be marked complete ({1} row(s))" -f $tText, $rows) }
@@ -2687,4 +2869,74 @@ function Send-SIDataSyncPartFailures {
         $out.Add([pscustomobject]@{ Step = [string]$f.Step; ErrorClass = [string]$f.ErrorClass; Code = $code; Status = $st })
     }
     $out.ToArray()
+}
+
+# =====================================================================================================================
+#  3.1.66 THE DATA SYNC STARTS WHEN RISK ANALYSIS DETAILED ENDS (moved on purpose 2026-12-01: owner 'if they block time let
+#  them go too'). It no longer NEEDS the vulnerability connector to start (config\job-flow.locked.json 'waitsInside'); it
+#  waits for it INSIDE, by the run's own record -- right before its first heavy database write, so two heavy writers never
+#  run at once on the database (the vulnerability connector fills the collection's row columns). The wait ends when that
+#  step has ENDED (done or failed), when it is not part of this run, or when the run is no longer running -- never on a
+#  clock (a step that runs ends by its own run limit). A failed one: the data sync goes on with what is stored (the ticket
+#  states as the last complete load left them) and no absent finding is counted or closed this run -- one plain line.
+# =====================================================================================================================
+
+function Get-SIDataWaitInsideSql {
+    <# READS ONLY (the settings database). This execution's pipeline run and the state of the step it waits for: one row
+       (RunState, State, Ended (1 = the step has ended), Error, Found (0 = that step is not part of the run)), none = this
+       execution is not a step of a pipeline run. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.FlowStepRun') IS NULL OR OBJECT_ID(N'cfg.FlowRun') IS NULL
+    SELECT CAST(NULL AS nvarchar(16)) AS RunState, CAST(NULL AS nvarchar(16)) AS State, CAST(0 AS int) AS Ended, CAST(NULL AS nvarchar(1000)) AS Error, CAST(NULL AS nvarchar(64)) AS ErrorClass, CAST(0 AS int) AS Found WHERE 1 = 0;
+ELSE
+    SELECT TOP (1) r.State AS RunState, v.State,
+           CASE WHEN v.EndedUtc IS NOT NULL OR v.State NOT IN (N'Waiting', N'Queued', N'Starting', N'Running') THEN 1 ELSE 0 END AS Ended,
+           v.Error, v.ErrorClass, CASE WHEN v.Job IS NULL THEN 0 ELSE 1 END AS Found
+    FROM cfg.FlowStepRun AS me
+    JOIN cfg.FlowRun AS r ON r.FlowRunId = me.FlowRunId
+    LEFT JOIN cfg.FlowStepRun AS v ON v.FlowRunId = me.FlowRunId AND v.Job IN (@Wait, N'si-' + @Wait, N'caj-si-' + @Wait)
+    WHERE me.Job IN (@Job, N'si-' + @Job, N'caj-si-' + @Job) AND me.Execution = @Execution
+    ORDER BY r.StartedUtc DESC;
+'@
+}
+
+function Wait-SIDataSyncInsideStep {
+    <#
+        The wait INSIDE (see above) for -Wait (a job key) in this execution's pipeline run. -Invoke: the settings database
+        ('reader'). -Sleep / -Log / -Clock seams. Answers @{ Outcome; Seconds; Why }: Outcome 'none' (no pipeline run, or the
+        step is not in it -- nothing waited for), 'ended' (it ended done), 'failed' (it ended, not done: Why says how),
+        'run-ended' (the run is no longer running), 'unknown' (the record could not be read: said, not waited for). A line
+        about once a minute while it waits. Never throws.
+    #>
+    param([scriptblock]$Invoke, [string]$Job = 'asset-datasync', [string]$Wait = 'asset-vulnerabilities', [string]$Execution = [string]$env:CONTAINER_APP_JOB_EXECUTION_NAME,
+          [int]$PollSeconds = 10, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Log = { param($l, $m) Write-Host $m }, [scriptblock]$Clock)
+    $out = [ordered]@{ Outcome = 'none'; Seconds = 0.0; Why = '' }
+    if (-not $Invoke -or -not $Execution) { $out.Why = 'not a step of a pipeline run'; return [pscustomobject]$out }
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $said = -1.0
+    $el = { if ($Clock) { [double](& $Clock) } else { $sw.Elapsed.TotalSeconds } }
+    $get = { param($r, $n) if ($null -eq $r) { $null } elseif ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($r.PSObject.Properties[$n]) { $r.$n } else { $null } }
+    while ($true) {
+        $row = $null
+        try { $row = @(@(& $Invoke (Get-SIDataWaitInsideSql) @{ Job = $Job; Wait = $Wait; Execution = $Execution } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1 }
+        catch { $out.Outcome = 'unknown'; $out.Why = $_.Exception.Message; & $Log 'WARN' ("data sync : whether the step {0} of this run has ended could not be read ({1}) -- the data sync goes on without waiting for it" -f $Wait, $out.Why); break }
+        if ($null -eq $row) { $out.Why = 'not a step of a pipeline run'; break }
+        if ([int](& $get $row 'Found') -ne 1) { $out.Why = ('{0} is not a step of this run' -f $Wait); break }
+        if ([int](& $get $row 'Ended') -eq 1) {
+            $st = [string](& $get $row 'State')
+            $ec = [string](& $get $row 'ErrorClass')
+            # 3.1.66 H1 (release review): a step switched off (Disabled / Off) or skipped because this run was started again from a
+            # later step (Skipped, before-rerun) brought NO vulnerability input this run -- nothing is frozen ('none'); only a step
+            # that failed, was held (Held / Skipped for another reason) or never ended is 'failed'
+            if ($st -in 'Disabled', 'Off' -or ($st -eq 'Skipped' -and $ec -eq 'before-rerun')) { $out.Outcome = 'none'; $out.Why = ('{0} was {1} this run{2}' -f $Wait, $st, $(if ($ec) { ' (' + $ec + ')' } else { '' })) }
+            elseif ($st -in 'Succeeded', 'Success', 'Done') { $out.Outcome = 'ended' } else { $out.Outcome = 'failed'; $e = & $get $row 'Error'; $out.Why = ('{0}{1}' -f $st, $(if ($e -and $e -isnot [System.DBNull]) { ': ' + [string]$e } else { '' })) }
+            break
+        }
+        if ([string](& $get $row 'RunState') -ne 'Running') { $out.Outcome = 'run-ended'; $out.Why = ('the run is {0}' -f [string](& $get $row 'RunState')); break }
+        $now = & $el
+        if ($said -lt 0 -or ($now - $said) -ge 60) { & $Log 'INFO' ("data sync : waiting for the step {0} of this run to end before the first heavy database write ({1:N0} s so far; it is {2})" -f $Wait, $now, [string](& $get $row 'State')); $said = $now }
+        & $Sleep $PollSeconds
+    }
+    $out.Seconds = & $el
+    [pscustomobject]$out
 }

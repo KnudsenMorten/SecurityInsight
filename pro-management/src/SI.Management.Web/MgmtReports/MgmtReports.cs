@@ -595,6 +595,8 @@ public sealed class MgmtReportScheduler(IServiceProvider services, ILogger<MgmtR
     public static readonly TimeSpan Every = TimeSpan.FromMinutes(5);
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // the web app's own timer, never a person: its SQL connections say so (the engine paces only for people, SqlApplicationName)
+        SI.Management.Core.SqlApplicationName.MarkBackground();
         while (!stoppingToken.IsCancellationRequested)
         {
             try { await Task.Delay(Every, stoppingToken); } catch (OperationCanceledException) { return; }

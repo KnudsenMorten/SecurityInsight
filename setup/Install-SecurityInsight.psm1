@@ -55,6 +55,7 @@ function Install-SecurityInsight {
         [string]$SqlLocation,
         [string]$SqlAdminGroupId,
         [bool]$WebApp,
+        [bool]$WebAppAlwaysOn,
         [ValidateSet('external', 'internal')][string]$WebAppAccess,
         [string[]]$WebAppAdmins,
         [switch]$AssetTaggingWrites,

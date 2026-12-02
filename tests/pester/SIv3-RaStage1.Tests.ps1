@@ -325,9 +325,12 @@ Describe '#1275 (2) the slices are sized at half the back end''s documented time
     }
 }
 
-Describe '#1275 (3) after review F1: the count just after the read is ALWAYS asked; the slices stand for the count only when both counts failed and no slice was lost' {
+# moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the count just after the read
+# is asked whenever the count before it gave NO number (Test-RAReadCountAfterNeeded): review F1's case is still covered; a report
+# whose count before the read answered is counted once
+Describe '#1275 (3) after review F1: the count just after the read is asked when the one before it gave no number; the slices stand for the count only when both counts failed and no slice was lost' {
     BeforeAll {
-        foreach ($fn in 'Reset-RAReadCounts', 'Invoke-RAReadCount', 'Get-RAReportExpectedRows') { . ([scriptblock]::Create((Get-EngineFunction $fn))) }
+        foreach ($fn in 'Reset-RAReadCounts', 'Invoke-RAReadCount', 'Get-RAReportExpectedRows', 'Test-RAReadCountAfterNeeded') { . ([scriptblock]::Create((Get-EngineFunction $fn))) }
         function script:Test-QueryHasBucketFilterBlock { param($Query) $true }
         function script:Replace-BucketFilterBlock { param($Query, $BucketFilterKql) $Query }
         function script:New-BucketFilterKql { param($BucketCount, $BucketIndex, $ReportName) '' }
@@ -343,13 +346,25 @@ Describe '#1275 (3) after review F1: the count just after the read is ALWAYS ask
     It 'THE REVIEW''S CASE: the count before the read answers 504, the one after answers 20,878, the slices returned 16,943 -> NOT COMPLETE' {
         $script:Answers = @('Response status code does not indicate success: 504 (Gateway Timeout).', 20878)
         Invoke-RAReadCount -When Before -Query 'T' -ReportName 'R_Detailed'
+        Test-RAReadCountAfterNeeded | Should -BeTrue -Because 'the count before the read gave no number: the independent check after the read is asked'
         Invoke-RAReadCount -When After -Query 'T' -ReportName 'R_Detailed'
-        $script:Hunted | Should -Be 2 -Because 'the independent check is asked after the read, whatever the count before it answered'
+        $script:Hunted | Should -Be 2 -Because 'the independent check is asked after the read when the count before it failed'
         $script:RAReadCounts['Before'].Count | Should -BeNullOrEmpty
         $script:RAReadCounts['After'].Count | Should -Be 20878
         $v = Get-RAReadCountVerdict -Before $script:RAReadCounts['Before'].Count -After $script:RAReadCounts['After'].Count -Retrieved 16943
         $v.State | Should -Be 'NotComplete' -Because 'a slice that answered but returned fewer rows than the whole query is never taken as complete'
         $script:Engine | Should -Not -Match 'Test-RAReadCountTimedOut' -Because 'nothing skips the count after the read any more'
+    }
+    # moved on purpose 2026-12-01 (3.1.66 review H2): the count after the read is skipped only when the read reached the count before it
+    It 'RUN-WEIGHT-1 + review H2: the count before the read answered and the read reached it -> counted once; a SHORT read gets the count after it and is still NOT COMPLETE' {
+        $script:Answers = @(20878, 20878)
+        Invoke-RAReadCount -When Before -Query 'T' -ReportName 'R_Detailed'
+        Test-RAReadCountAfterNeeded -ReadSoFar 20878 | Should -BeFalse -Because 'a read that reached the count is counted once'
+        $script:Hunted | Should -Be 1
+        Test-RAReadCountAfterNeeded -ReadSoFar 16943 | Should -BeTrue -Because 'a short read gets the count after it, as before'
+        Invoke-RAReadCount -When After -Query 'T' -ReportName 'R_Detailed'
+        $script:Hunted | Should -Be 2
+        (Get-RAReadCountVerdict -Before $script:RAReadCounts['Before'].Count -After $script:RAReadCounts['After'].Count -Retrieved 16943).State | Should -Be 'NotComplete'
     }
     It 'BOTH counts failed and no slice was lost: the slices'' rows stand for the count (as before stage 1) and the report SAYS "count taken from the slices"' {
         $w = @{ Count = $null; Error = 'Response status code does not indicate success: 504 (Gateway Timeout).'; How = 'whole' }

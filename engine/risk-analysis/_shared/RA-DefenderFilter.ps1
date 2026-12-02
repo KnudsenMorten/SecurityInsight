@@ -23,11 +23,11 @@
         existing merge, its plan built from the ORIGINAL query text;
       * completeness: the rows retrieved BEFORE the filter are counted, and the rows the filter removed are a named
         category, "handed to the Defender recommendation report" (Add-RADfcAccount, Get-RAStoredVerdict -Handed).
-    SI_RA_DefenderFilterCompare on runs BOTH paths for every answer and writes a comparison (Detailed rows exact; Summary
-    groups equal after lists are compared as sets; rows removed per key kind) -- for the live side by side on internal.
     SI_RA_DefenderFilterInEngine is ON by default since rc2 (owner 2026-10-16: "we need all out now"; not set = on, 'off'
-    turns it off -- Test-RADefenderFilterInEngineOn); SI_RA_DefenderFilterCompare stays OFF by default.
-    REMOVE-ME: the settings, once plan B has held live and the query's own anti-joins can go.
+    turns it off -- Test-RADefenderFilterInEngineOn). REMOVE-ME: the setting, once the query's own anti-joins can go.
+    The side-by-side comparison of both paths in a run (SI_RA_DefenderFilterCompare, off by default) was removed 2026-12-01
+    (3.1.66, owner "then let them go" / "if they block time", RUN-WEIGHT-1): it asked every Azure recommendation answer
+    twice. The plan-A = plan-B proof stays offline (tests\pester\SIv3-DefenderFilterInEngine.Tests.ps1).
 
     🔴 THE KEYS ARE SHA-256, NOT KQL hash() (2026-10-16, after build 1938 on internal: Azure_Recommendations_Detailed 51 ->
     865 rows, _Summary 29 -> 439 -- plan B handed 13 rows where plan A's anti-joins remove ~830). Plan A compares
@@ -51,7 +51,6 @@ $script:RADfcBegin       = '//__SI_DFC_ANTIJOIN_BEGIN__'
 $script:RADfcEnd         = '//__SI_DFC_ANTIJOIN_END__'
 $script:RADfcLast        = $null      # the numbers of the last answer the filter handled (Add-RADfcAccount books them)
 $script:RADfcSet         = $null      # the run's Defender list in SQL: @{ RunKey; Keys; Verdict }
-$script:RADfcCompare     = $null      # SI_RA_DefenderFilterCompare: report -> totals
 $script:RADfcSetFailed   = $null      # #742: the producer's load of the list failed -- the reason, for the workers' reports
 $script:RADfcWorker      = $false     # #742: this process is a queue worker -- it uses the producer's list, never loads one
 
@@ -519,12 +518,11 @@ function Invoke-RADefenderRowFilter {
 }
 
 function Get-RADefenderFilterPlan {
-    <# Whether THIS hunting call goes plan B (or both, to compare): $null = as it is. Loads the run's Defender list into
+    <# Whether THIS hunting call goes plan B: $null = as it is. Loads the run's Defender list into
        SQL on first use (Sync-RADefenderKeySet; its "lookup unavailable" error ends the report as not complete). #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Query)
     $inEngine = Test-RADefenderFilterInEngineOn $global:SI_RA_DefenderFilterInEngine
-    $compare  = Test-RADefenderFilterSetting $global:SI_RA_DefenderFilterCompare
-    if (-not $inEngine -and -not $compare) { return $null }
+    if (-not $inEngine) { return $null }
     if ($Query.IndexOf($script:RADfcBegin) -lt 0) { return $null }
     $cut = ConvertTo-RADefenderFilterQuery -Query $Query
     if (-not $cut.Applied) { return $null }
@@ -537,7 +535,7 @@ function Get-RADefenderFilterPlan {
     }
     $ws = if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_WorkspaceResourceId)) { [string]$global:SI_WorkspaceResourceId } else { [string]$global:WorkspaceResourceId }
     $null = Sync-RADefenderKeySet -Stream $script:RAStream -WorkspaceResourceId $ws
-    return @{ Original = $Query; Cut = $cut; InEngine = $inEngine; Compare = $compare; IsCount = (Test-RACountQuery -Query $Query) }
+    return @{ Original = $Query; Cut = $cut; InEngine = $inEngine; IsCount = (Test-RACountQuery -Query $Query) }
 }
 
 function Get-RAHuntingAnswerRows {
@@ -635,129 +633,22 @@ function Get-RADfcHandedText {
     return ('{0} handed to the Defender recommendation report (by name {1}, by resource id {2}, by assessment {3})' -f [long]$Total.Handed, [long]$Total.HandedName, [long]$Total.HandedId, [long]$Total.HandedAk)
 }
 
-# ------------------------------------------------------------------------------------------------------------------
-#  SI_RA_DefenderFilterCompare -- BOTH paths in one run, compared answer by answer (REMOVE-ME with the setting)
-# ------------------------------------------------------------------------------------------------------------------
-function ConvertTo-RADfcCompareText {
-    <# PURE. A value as the comparison reads it: a list (an array or JSON array text) as its sorted distinct items, a
-       number in invariant form, everything else as text. #>
-    param([AllowNull()][object]$Value)
-    if ($null -eq $Value) { return '' }
-    $items = $null
-    if ($Value -is [string]) {
-        $t = $Value.Trim()
-        if ($t.StartsWith('[')) { try { $items = @((ConvertFrom-Json -InputObject $t) | ForEach-Object { $_ }) } catch { $items = $null } }
-        if ($null -eq $items) { return $Value }
-    } elseif ($Value -is [System.Collections.IEnumerable]) { $items = @($Value) }
-    if ($null -ne $items) { return ('[' + ((@($items | ForEach-Object { [string]$_ } | Sort-Object -Unique)) -join [char]30) + ']') }
-    if ($Value -is [System.IFormattable]) { return $Value.ToString($null, [System.Globalization.CultureInfo]::InvariantCulture) }
-    return [string]$Value
-}
-
-function Get-RADfcRowSignature {
-    <# PURE. One row as the comparison sees it: every column (sorted by name), lists as sets. -Skip: columns not compared. #>
-    param([Parameter(Mandatory)]$Row, [string[]]$Skip = @())
-    $parts = foreach ($n in @($Row.PSObject.Properties.Name | Sort-Object)) { if ($Skip -contains $n) { continue }; $n + '=' + (ConvertTo-RADfcCompareText -Value $Row.$n) }
-    return (@($parts) -join [char]31)
-}
-
-function Compare-RADefenderFilterAnswer {
-    <#
-        PURE. One answer of both paths: -Old (the query with its own anti-joins), -New (plan B, filtered and combined).
-        Detailed: rows compared exactly (as multisets of signatures). Summary: groups (the final summarize-by of the
-        ORIGINAL query) compared after lists are compared as sets. Returns @{ Old; New; Missing; Extra; Samples }.
-    #>
-    param([AllowEmptyCollection()][object[]]$Old = @(), [AllowEmptyCollection()][object[]]$New = @(), [string]$Grain = 'Detailed', [string]$OriginalQuery = '', [int]$MaxSamples = 5)
-    $plan = $null
-    if ($Grain -eq 'Summary' -and $OriginalQuery -and (Get-Command -Name Get-RASummaryMergePlan -ErrorAction SilentlyContinue)) { $plan = Get-RASummaryMergePlan -Query $OriginalQuery }
-    $sig = {
-        param($r)
-        if ($null -ne $plan) {
-            $g = (@($plan.Keys | ForEach-Object { [string]$r.PSObject.Properties[$_].Value }) -join [char]29).ToLowerInvariant()
-            return ($g + [char]28 + (Get-RADfcRowSignature -Row $r))
-        }
-        Get-RADfcRowSignature -Row $r
-    }
-    $a = New-Object 'System.Collections.Generic.Dictionary[string,int]'
-    foreach ($r in @($Old | Where-Object { $null -ne $_ })) { $s = & $sig $r; if ($a.ContainsKey($s)) { $a[$s]++ } else { $a[$s] = 1 } }
-    $b = New-Object 'System.Collections.Generic.Dictionary[string,int]'
-    foreach ($r in @($New | Where-Object { $null -ne $_ })) { $s = & $sig $r; if ($b.ContainsKey($s)) { $b[$s]++ } else { $b[$s] = 1 } }
-    $missing = 0L; $extra = 0L; $samples = New-Object System.Collections.Generic.List[string]
-    foreach ($k in $a.Keys) { $n = 0; if ($b.ContainsKey($k)) { $n = $b[$k] }; if ($a[$k] -gt $n) { $missing += ($a[$k] - $n); if ($samples.Count -lt $MaxSamples) { $samples.Add('only in the query path: ' + $k) } } }
-    foreach ($k in $b.Keys) { $n = 0; if ($a.ContainsKey($k)) { $n = $a[$k] }; if ($b[$k] -gt $n) { $extra += ($b[$k] - $n); if ($samples.Count -lt $MaxSamples) { $samples.Add('only in the engine path: ' + $k) } } }
-    return @{ Old = [long]@($Old).Count; New = [long]@($New).Count; Missing = $missing; Extra = $extra; Samples = $samples.ToArray() }
-}
-
-function Add-RADefenderFilterComparison {
-    <# Adds one answer's comparison to the run's totals for the current report and says it when it differs. #>
-    param([Parameter(Mandatory)][hashtable]$Cmp, [hashtable]$Filter, [string]$ReportName = '')
-    if (-not $ReportName) { $ReportName = [string](Get-Variable -Name ReportName -ValueOnly -ErrorAction SilentlyContinue) }
-    if (-not $ReportName) { $ReportName = '(unknown report)' }
-    if ($null -eq $script:RADfcCompare) { $script:RADfcCompare = [ordered]@{} }
-    if (-not $script:RADfcCompare.Contains($ReportName)) { $script:RADfcCompare[$ReportName] = [ordered]@{ Answers = 0; Old = 0L; New = 0L; Missing = 0L; Extra = 0L; Pre = 0L; Handed = 0L; HandedName = 0L; HandedId = 0L; HandedAk = 0L; Samples = (New-Object System.Collections.Generic.List[string]) } }
-    $t = $script:RADfcCompare[$ReportName]
-    $t.Answers++; $t.Old += $Cmp.Old; $t.New += $Cmp.New; $t.Missing += $Cmp.Missing; $t.Extra += $Cmp.Extra
-    if ($Filter) { $t.Pre += [long]$Filter.Pre; $t.Handed += [long]$Filter.Handed; $t.HandedName += [long]$Filter.Name; $t.HandedId += [long]$Filter.Id; $t.HandedAk += [long]$Filter.Ak }
-    foreach ($s in @($Cmp.Samples)) { if ($t.Samples.Count -lt 20) { $t.Samples.Add($s) } }
-    if (($Cmp.Missing + $Cmp.Extra) -gt 0 -and (Get-Command -Name Write-Warn2 -ErrorAction SilentlyContinue)) {
-        Write-Warn2 ("Defender hand-off comparison, {0}: the two paths DIFFER in this answer -- query path {1} row(s), engine path {2}; {3} only in the query path, {4} only in the engine path" -f $ReportName, $Cmp.Old, $Cmp.New, $Cmp.Missing, $Cmp.Extra)
-    }
-}
-
-function Write-RADefenderFilterComparison {
-    <# At the end of the run: one line per report and the comparison as JSON (-Path; default the run's staging folder). #>
-    param([string]$Path = '')
-    if ($null -eq $script:RADfcCompare -or $script:RADfcCompare.Count -eq 0) { return $null }
-    foreach ($k in $script:RADfcCompare.Keys) {
-        $t = $script:RADfcCompare[$k]
-        $verdict = if (($t.Missing + $t.Extra) -eq 0) { 'EQUAL' } else { 'DIFFERENT' }
-        if (Get-Command -Name Write-Info -ErrorAction SilentlyContinue) {
-            Write-Info ("Defender hand-off comparison, {0}: {1} -- {2} answer(s); query path {3} row(s), engine path {4}; {5} only in the query path, {6} only in the engine path; the engine retrieved {7} row(s) and handed {8} to the Defender recommendation report (by name {9}, by resource id {10}, by assessment {11})" -f $k, $verdict, $t.Answers, $t.Old, $t.New, $t.Missing, $t.Extra, $t.Pre, $t.Handed, $t.HandedName, $t.HandedId, $t.HandedAk)
-        }
-    }
-    if (-not $Path) {
-        $dir = if ($global:SI_StagingPath) { Join-Path $global:SI_StagingPath 'risk-analysis' } elseif ($global:OutputPath) { Join-Path $global:OutputPath 'staging\risk-analysis' } else { Join-Path ([IO.Path]::GetTempPath()) 'si-ra' }
-        try { New-Item -Path $dir -ItemType Directory -Force -ErrorAction Stop | Out-Null } catch { }
-        $Path = Join-Path $dir ('ra-defender-handoff-compare-{0}.json' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    }
-    $doc = [ordered]@{ Written = (Get-Date).ToUniversalTime().ToString('o'); Reports = [ordered]@{} }
-    foreach ($k in $script:RADfcCompare.Keys) { $t = $script:RADfcCompare[$k]; $doc.Reports[$k] = [ordered]@{ Verdict = $(if (($t.Missing + $t.Extra) -eq 0) { 'EQUAL' } else { 'DIFFERENT' }); Answers = $t.Answers; QueryPathRows = $t.Old; EnginePathRows = $t.New; OnlyInQueryPath = $t.Missing; OnlyInEnginePath = $t.Extra; EngineRetrieved = $t.Pre; Handed = $t.Handed; HandedByName = $t.HandedName; HandedByResourceId = $t.HandedId; HandedByAssessment = $t.HandedAk; Samples = @($t.Samples) } }
-    try { [IO.File]::WriteAllText($Path, (ConvertTo-Json -InputObject $doc -Depth 6), (New-Object System.Text.UTF8Encoding($false))) } catch { return $null }
-    return $Path
-}
-
 function Complete-RADefenderFilterRun {
-    <# The run's end: the comparison is said and written (SI_RA_DefenderFilterCompare), and the run's Defender list is
-       removed from SQL (a list a failed run leaves behind is removed by the next load, after two days). #>
-    $path = Write-RADefenderFilterComparison
-    if ($path -and (Get-Command -Name Write-Info -ErrorAction SilentlyContinue)) { Write-Info ("Defender hand-off comparison written: {0}" -f $path) }
+    <# The run's end: the run's Defender list is removed from SQL (a list a failed run leaves behind is removed by the next
+       load, after two days). Returns $null. #>
     if ($null -ne $script:RADfcSet -and $script:RAStreamOn -and $null -ne $script:RAStream) {
         $null = Invoke-RAStreamSql -Stream $script:RAStream -Sql (Get-RADefenderKeyTableSql).Drop -Params @{ RunKey = $script:RAStream.RunKey } -Mode 'scalar'
     }
     $script:RADfcSet = $null
-    return $path
+    return $null
 }
 
 function Invoke-RADefenderFilterAnswer {
     <#
-        The hunting call under plan B: -Core runs ONE query (the hunting layer, Invoke-GraphHuntingQueryCore). In-engine
-        only: the cut query, filtered. Compare: BOTH, compared; the answer returned is the engine path's when
-        SI_RA_DefenderFilterInEngine is on, else the query path's (the run's result stays what it was). A count runs one
-        path only (the in-engine one when on).
+        The hunting call under plan B: -Core runs ONE query (the hunting layer, Invoke-GraphHuntingQueryCore): the cut
+        query, filtered; a count is the cut query's count.
     #>
     param([Parameter(Mandatory)][hashtable]$Plan, [Parameter(Mandatory)][scriptblock]$Core, [scriptblock]$Match)
-    if ($Plan.IsCount) {
-        if ($Plan.InEngine) { return (& $Core $Plan.Cut.Query) }
-        return (& $Core $Plan.Original)
-    }
-    if (-not $Plan.Compare) { return (Complete-RADefenderFilterAnswer -Resp (& $Core $Plan.Cut.Query) -Plan $Plan -Match $Match) }
-    $oldResp = & $Core $Plan.Original
-    $newResp = Complete-RADefenderFilterAnswer -Resp (& $Core $Plan.Cut.Query) -Plan $Plan -Match $Match
-    $filterNumbers = $script:RADfcLast
-    $old = Get-RAHuntingAnswerRows -Resp $oldResp
-    $cmp = Compare-RADefenderFilterAnswer -Old @($old.Rows) -New @($newResp._SIDirectRows) -Grain $Plan.Cut.Grain -OriginalQuery $Plan.Original
-    Add-RADefenderFilterComparison -Cmp $cmp -Filter $filterNumbers
-    if ($Plan.InEngine) { return $newResp }
-    $script:RADfcLast = $null      # the run's result is the query path's: nothing was handed in the engine
-    return $oldResp
+    if ($Plan.IsCount) { return (& $Core $Plan.Cut.Query) }
+    return (Complete-RADefenderFilterAnswer -Resp (& $Core $Plan.Cut.Query) -Plan $Plan -Match $Match)
 }

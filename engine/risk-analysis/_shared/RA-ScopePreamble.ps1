@@ -671,6 +671,62 @@ function Get-RAScopeActive {
     return $a
 }
 
+function Split-RAExcludedAssets {
+    <#
+    .SYNOPSIS  PURE. The Exclusions page's excluded assets as @{ Exact; Prefixes; Refused }: an entry ending in * is a NAME
+               PREFIX (the text before the *, lower-cased); every other entry is matched whole. A bare * (it would leave
+               every asset out) is refused, never applied.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Values)
+    $exact = New-Object System.Collections.Generic.List[string]
+    $pre = New-Object System.Collections.Generic.List[string]
+    $refused = New-Object System.Collections.Generic.List[string]
+    foreach ($v in @($Values)) {
+        if ($null -eq $v -or [string]::IsNullOrWhiteSpace([string]$v)) { continue }
+        $s = ([string]$v).Trim()
+        if ($s.EndsWith('*')) {
+            $p = $s.TrimEnd('*').Trim().ToLowerInvariant()
+            if ($p.Length -eq 0) { $refused.Add($s); continue }
+            if (-not $pre.Contains($p)) { $pre.Add($p) }
+            continue
+        }
+        $exact.Add($s)
+    }
+    @{ Exact = $exact.ToArray(); Prefixes = $pre.ToArray(); Refused = $refused.ToArray() }
+}
+
+# the CI columns an excluded asset's id is matched on (besides the CI id and the asset name): the display name, a service
+# principal's application (client) id and each provider's object id -- a customer copies whichever id the portal shows
+$script:RAExcludedAssetIdColumns = @('si_display_name', 'si_app_id', 'si_link_entra', 'si_link_mde', 'si_link_azure', 'si_link_eg', 'si_link_ad', 'si_link_intune')
+
+function Get-RAExcludedAssetPredicate {
+    <#
+    .SYNOPSIS  PURE. The excluded-assets test of one CI row ('' when nothing applies): NOT (the CI id or the asset name is
+               listed -- the test as before, first -- or the display name / application id / any provider id is listed, or
+               the asset name / display name starts with a listed prefix). One line, no semicolon (the CI blocks run alone).
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Values)
+    $ex = Split-RAExcludedAssets -Values $Values
+    $alt = New-Object System.Collections.Generic.List[string]
+    if (@($ex.Exact).Count) {
+        $d = ConvertTo-RAKqlDynamic -Values @($ex.Exact) -Lower
+        $alt.Add(('tolower(_ciId) in ({0}) or tolower(tostring(si_asset_name)) in ({0})' -f $d))
+        $ids = @($script:RAExcludedAssetIdColumns | ForEach-Object { 'tolower(tostring(column_ifexists("{0}", "")))' -f $_ })
+        $alt.Add(('array_length(set_intersect(pack_array({0}), {1})) > 0' -f ($ids -join ', '), $d))
+    }
+    foreach ($p in @($ex.Prefixes)) {
+        $s = ConvertTo-RAKqlString $p
+        $alt.Add(('tolower(tostring(si_asset_name)) startswith {0} or tolower(tostring(column_ifexists("si_display_name", ""))) startswith {0}' -f $s))
+    }
+    if (@($ex.Refused).Count -and -not $script:_RAExcludedAssetRefusedWarned) {
+        $script:_RAExcludedAssetRefusedWarned = $true
+        $msg = ('[exclude] an excluded asset entry of only "*" would leave every asset out -- it is not applied: {0}' -f (@($ex.Refused) -join ', '))
+        if (Get-Command -Name Write-Warn2 -ErrorAction SilentlyContinue) { Write-Warn2 $msg } else { Write-Warning $msg }
+    }
+    if ($alt.Count -eq 0) { return '' }
+    return ('not(' + ($alt.ToArray() -join ' or ') + ')')
+}
+
 function Get-RAScopeCiPredicate {
     <#
     .SYNOPSIS  PURE. The in-scope test of one CI row (the CI blocks' columns), with every value inlined -- the CI blocks
@@ -685,7 +741,7 @@ function Get-RAScopeCiPredicate {
     if ($Active.Apply -and -not $Active.Apply.tier) { $tiers = @() }
     if ($tiers.Count -gt 0 -and $tiers.Count -lt 4) { $parts.Add(('(isnull(toint(column_ifexists("si_tier", int(null)))) or toint(column_ifexists("si_tier", int(null))) in ({0}))' -f ((ConvertTo-RAKqlDynamic -Values $tiers -Type int) -replace '^dynamic\(\[|\]\)$', ''))) }
     $on = { param($p) (-not $Active.Apply) -or [bool]$Active.Apply[$p] }
-    if ((& $on 'excludedAssets') -and @($Active.ExcludedAssets).Count) { $parts.Add(('not(tolower(_ciId) in ({0}) or tolower(tostring(si_asset_name)) in ({0}))' -f (ConvertTo-RAKqlDynamic -Values @($Active.ExcludedAssets) -Lower))) }
+    if ((& $on 'excludedAssets') -and @($Active.ExcludedAssets).Count) { $ea = Get-RAExcludedAssetPredicate -Values @($Active.ExcludedAssets); if ($ea) { $parts.Add($ea) } }
     if ((& $on 'assetTags') -and @($Active.ExcludedAssetTags).Count) { $parts.Add(('not(si_tags_ has_any ({0}))' -f (ConvertTo-RAKqlDynamic -Values @($Active.ExcludedAssetTags) -Lower))) }
     # #690 (35) an address Shodan scans is a public IP whatever CI owns it -- an Azure public IP resource is a cloud_resource
     # CI with a Shodan link -- so the excluded ranges apply to it as well

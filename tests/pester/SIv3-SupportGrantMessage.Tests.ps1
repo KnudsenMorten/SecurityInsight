@@ -117,6 +117,23 @@ Describe 'the newest fresh message is the request; the queue answer is read' {
         $m = @(ConvertFrom-SISupportGrantQueueXml -Xml $xml)
         $m.Count | Should -Be 1; $m[0].Text | Should -Be $json; $m[0].Inserted | Should -Be $script:Now.AddMinutes(-2)
     }
+    It '#1511: TWO or more messages are each read (in order), and an EMPTY list (an empty QueueMessagesList element) is none -- never an error' {
+        $one = '<QueueMessage><MessageId>m1</MessageId><InsertionTime>Sun, 01 Nov 2026 09:58:00 GMT</InsertionTime><PopReceipt>p1</PopReceipt><MessageText>{"a":1}</MessageText></QueueMessage>'
+        $two = '<QueueMessage><MessageId>m2</MessageId><InsertionTime>Sun, 01 Nov 2026 09:59:00 GMT</InsertionTime><PopReceipt>p2</PopReceipt><MessageText>{"b":2}</MessageText></QueueMessage>'
+        $three = '<QueueMessage><MessageId>m3</MessageId><InsertionTime>Sun, 01 Nov 2026 09:59:30 GMT</InsertionTime><PopReceipt>p3</PopReceipt><MessageText>{"c":3}</MessageText></QueueMessage>'
+        # the function answers ONE array (', $out.ToArray()'): assigned as it is, never wrapped in @( ) (checklist 6)
+        $m = ConvertFrom-SISupportGrantQueueXml -Xml ('<?xml version="1.0" encoding="utf-8"?><QueueMessagesList>' + $one + $two + $three + '</QueueMessagesList>')
+        $m.Count | Should -Be 3
+        @($m | ForEach-Object { $_.Id }) | Should -Be @('m1', 'm2', 'm3')
+        $m[1].PopReceipt | Should -Be 'p2'; $m[2].Text | Should -Be '{"c":3}'
+        $e = ConvertFrom-SISupportGrantQueueXml -Xml '<?xml version="1.0" encoding="utf-8"?><QueueMessagesList />'
+        $e.Count | Should -Be 0
+        $e2 = ConvertFrom-SISupportGrantQueueXml -Xml '<?xml version="1.0" encoding="utf-8"?><QueueMessagesList></QueueMessagesList>'
+        $e2.Count | Should -Be 0
+        Set-StrictMode -Version Latest
+        try { (ConvertFrom-SISupportGrantQueueXml -Xml '<QueueMessagesList/>').Count | Should -Be 0 -Because 'strict mode: no property read on an empty element' }
+        finally { Set-StrictMode -Off }
+    }
 }
 
 Describe 'THE line Invardia reads and the exit codes' {

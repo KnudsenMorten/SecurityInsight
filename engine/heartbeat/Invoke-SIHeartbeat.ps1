@@ -24,6 +24,8 @@ param()
 
 $ErrorActionPreference = 'Continue'
 try { Set-StrictMode -Off } catch { }
+# #1510: when the tick started (each part's time budget is counted from it)
+$script:SITickStartedUtc = [datetime]::UtcNow
 $here = $PSScriptRoot
 $siRoot = Split-Path -Parent (Split-Path -Parent $here)
 $say = { param([string]$Level, [string]$Message) Write-Host ('[{0}] {1}' -f $Level, $Message) -ForegroundColor $(if ($Level -eq 'WARN') { 'Yellow' } else { 'Gray' }) }
@@ -168,5 +170,24 @@ try {
         foreach ($l in @($ob.Lines)) { & $say $(if ($ob.Status -in @('stopped', 'error')) { 'WARN' } else { 'INFO' }) $l }
     }
 } catch { & $say 'INFO' ('Invardia support link, run results: not sent this tick ({0})' -f $_.Exception.Message) }
+
+# #1510 THE FOLDED TICK (coordinator 2026-11-29: heartbeat + sign-in methods in ONE 15-minute job; #718's safety kept): the users'
+# sign-in methods are read LAST, in what is left of the tick's time budget (Get-SITickPartBudget: the tick's run limit,
+# Get-SIHeartbeatJobRunLimit, less a margin) -- the heartbeat above always goes FIRST, and the part's slice is cut so the tick
+# ends before its run limit; Azure ends a tick that hangs at that limit, before the next tick is due, so no tick is ever kept
+# from starting. A part that cannot be loaded or fails is said and the tick ends well. Until the update removed the old job
+# caj-si-signin-methods both may run: the fill's claim row (cfg.InstallState 'SignInMethodsFill') lets only one read at a time.
+# SI_TICK_SIGNIN_METHODS = off on the job: the tick sends the heartbeat only.
+try {
+    $sm = Join-Path $siRoot 'engine/signin-methods/Invoke-SISignInMethods.ps1'
+    if (-not (Test-Path -LiteralPath $sm)) { exit 0 }
+    if (-not (Get-Command -Name Get-SITickPartBudget -ErrorAction SilentlyContinue)) { $cc = Join-Path $siRoot 'container/_shared/SI-ContainerConfig.ps1'; if (Test-Path -LiteralPath $cc) { . $cc } }
+    if ("$([Environment]::GetEnvironmentVariable('SI_TICK_SIGNIN_METHODS'))".Trim() -match '^(?i)(0|off|false|no)$') { exit 0 }
+    $bud = Get-SITickPartBudget -StartedUtc $script:SITickStartedUtc -NowUtc ([datetime]::UtcNow)
+    if ($bud.Minutes -lt 1) { & $say 'INFO' ('sign-in methods (part of the tick): not read this tick -- {0}' -f $bud.Why); exit 0 }
+    $global:SI_TickSignInBudgetMinutes = [int]$bud.Minutes
+    & $say 'STEP' ('the tick''s second part: the users'' sign-in methods (at most {0} min)' -f [int]$bud.Minutes)
+    & $sm
+} catch { & $say 'INFO' ('sign-in methods (part of the tick): not run this tick ({0})' -f $_.Exception.Message) }
 # never a failed execution: a heartbeat that did not go out is said, and the next tick tries again
 exit 0

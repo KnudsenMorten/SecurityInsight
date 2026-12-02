@@ -1,0 +1,17 @@
+{
+  "version": "3.1.59",
+  "date": "2026-11-30",
+  "type": "fix-only",
+  "summary": "The data sync and the Detailed risk reports complete while an index is being built.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Data sync during an index build",
+      "text": "The data sync no longer stops while an index of the finding table is being built in the background after an update. The last complete results stayed published meanwhile."
+    },
+    {
+      "title": "Detailed reports from the workers",
+      "text": "The step that collects the Detailed risk reports from the workers that built them is more robust."
+    }
+  ]
+}

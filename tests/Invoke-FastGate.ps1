@@ -81,7 +81,10 @@
     its own; a full run is never a gate, never a diagnostic, never "to be safe" after a large merge, never part of a
     release. A selection that comes to EVERY suite by another road (-Suites / -Paths naming them all) is the same run
     and is refused the same way. Every release -- fix or feature, whatever its size -- runs the suites that cover the
-    change + the core set (-Hotfix); setup\Release-SI.ps1 never passes -Full. There is no nightly or scheduled run.
+    change + the core set (-Hotfix); setup\Release-SI.ps1 never passes -Full.
+    RELEASE-FLOW-2 (owner 2026-11-30): the suites of fast-gate.map.json notInGate (SIv3-ScopedRederive, ~1 h 50 min) are never
+    in a quick gate, whatever selects them -- each said by name with its reason (Remove-SIFastGateNotInGate). They run in
+    the nightly full run Invardia starts from tests\nightly.json, and on demand (Invoke-Pester -Path tests\pester\<suite>).
     -ListOnly prints the selection with the reason for each suite and runs nothing.
 
 .EXAMPLE
@@ -179,6 +182,8 @@ function Get-SIFastGateMap {
             Suites = @($j.grantChecks.suites | Where-Object { $_ } | ForEach-Object { [string]$_ })
             Dotnet = @($j.grantChecks.dotnet | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Project = [string]$_.project; Classes = @($_.classes | ForEach-Object { [string]$_ }) } }) } } else { $null })
         Hubs     = @($j.hubs | Where-Object { $_ } | ForEach-Object { [string]$_.path })
+        # RELEASE-FLOW-2: the suites never in a quick gate, each with its reason (Remove-SIFastGateNotInGate)
+        NotInGate = @($(if ($j.PSObject.Properties['notInGate']) { $j.notInGate }) | Where-Object { $_ -and "$($_.suite)".Trim() } | ForEach-Object { [pscustomobject]@{ Suite = [string]$_.suite; Why = [string]$_.why } })
         Quick    = [pscustomobject]@{
             BroadOver = $(if ($j.quick -and $j.quick.broadOver) { [int]$j.quick.broadOver } else { 3 })
             NamedMax  = $(if ($j.quick -and $j.quick.namedMax) { [int]$j.quick.namedMax } else { 3 })
@@ -1091,6 +1096,28 @@ function Get-SIQuickGateItemLabel {
     if ($Outcome.PSObject.Properties['NotGreen'] -and $Outcome.NotGreen) { return 'NOT GREEN (skipped)' }
     'FAIL'
 }
+function Remove-SIFastGateNotInGate {
+    <#
+        PURE (changes -Reasons). RELEASE-FLOW-2 (owner 2026-11-30; Invardia: SIv3-ScopedRederive leaves the release gate now,
+        nightly only): every suite of -NotInGate (fast-gate.map.json notInGate: @{ Suite; Why }) is taken out of -Reasons (the
+        selection: suite -> why it runs), whatever selected it. -Full (the owner's own full run) keeps them. Returns the ordered
+        suite -> 'not in the release gate: <why>' of every suite taken out (an empty one when none was selected), so the gate
+        says each by name -- never a silent drop.
+    #>
+    param([Parameter(Mandatory)][System.Collections.Specialized.IOrderedDictionary]$Reasons, [object[]]$NotInGate = @(), [switch]$Full)
+    $out = [ordered]@{}
+    if ($Full) { return $out }
+    foreach ($n in @($NotInGate)) {
+        if (-not $n) { continue }
+        $s = "$($n.Suite)".Trim(); if ($s -and $s -notlike '*.Tests.ps1') { $s = "$s.Tests.ps1" }
+        if (-not $s -or -not $Reasons.Contains($s)) { continue }
+        $was = "$($Reasons[$s])"
+        $Reasons.Remove($s)
+        $out[$s] = ('not in the release gate: {0} (selected for: {1})' -f $(if ("$($n.Why)".Trim()) { "$($n.Why)".Trim() } else { 'listed in fast-gate.map.json notInGate' }), $was)
+    }
+    $out
+}
+
 function Test-SIFastGateFullRun {
     <#
         PURE. ONLY THE OWNER STARTS A FULL RUN (owner 2026-10-13: "no boddy can trigger full test, newer ! only me can start
@@ -1303,6 +1330,11 @@ if ($onlyList.Count) {
     foreach ($k in @($reasons.Keys)) { if ($onlyList -notcontains $k) { $reasons.Remove($k) } }
     foreach ($n in $onlyList) { if (-not $reasons.Contains($n) -and @($allSuites | Where-Object Name -eq $n).Count) { $reasons[$n] = 'this lane''s share (-Only)' } }
 }
+# RELEASE-FLOW-2: the suites never in a quick gate (fast-gate.map.json notInGate) -- after every road that selects (what
+# changed, -Suites, a lane's share, a selection handed in) and after the full-run check, so the count it checks is unchanged;
+# each said by name with its reason (log, selection file, result), never dropped silently
+$notInGate = Remove-SIFastGateNotInGate -Reasons $reasons -NotInGate @($map.NotInGate) -Full:$Full
+foreach ($k in $notInGate.Keys) { Write-Host ('  NOT IN THE GATE {0} -- {1}' -f $k, $notInGate[$k]) -ForegroundColor DarkYellow }
 if ($NoPester) { foreach ($k in @($reasons.Keys)) { $reasons.Remove($k) } }
 # a selection handed in read no suite's text: the suites that run here are read now (the run asks which of them need SQL)
 foreach ($k in @($reasons.Keys)) { if (-not $suiteText.ContainsKey($k)) { $sp = Join-Path $pesterDir $k; if (Test-Path -LiteralPath $sp) { $suiteText[$k] = [IO.File]::ReadAllText($sp) } } }
@@ -1355,7 +1387,8 @@ if ($SelectionFile) {
     # Reasons: every suite with why it runs -- what a gate handed this file (-SelectionIn) runs as it is (select once)
     $selDoc = [ordered]@{ Full = [bool]$Full; Hotfix = [bool]$Hotfix; Base = "$Base"; Changed = @($changed); Suites = @($reasons.Keys); Reasons = $reasons; Dotnet = @($dotnetPick.Keys); Unmapped = @($unmapped)
                           OverBudget = @($overBudget.Keys); Dropped = @(); DotnetClasses = [ordered]@{}
-                          DotnetGrantOnly = @($dotnetPick.Keys | Where-Object { $grantDotnet.ContainsKey("only:$_") }) }
+                          DotnetGrantOnly = @($dotnetPick.Keys | Where-Object { $grantDotnet.ContainsKey("only:$_") })
+                          NotInGate = $notInGate }
     foreach ($pj in $dotnetPlan) { $selDoc.DotnetClasses[$pj.Name] = $(if ($pj.Whole) { @('*') } else { @($pj.Classes) }) }
     # for the release command's STOP (setup\Release-SI.ps1: a selection of every suite, or one that cannot fit the
     # 10-minute target, is said): how many suites there are, and the selection's measured seconds
@@ -1475,7 +1508,7 @@ $summary = [ordered]@{ Mode = $(if ($Full) { 'full' } else { 'quick' }); Base = 
                        Limits = [ordered]@{ HangSeconds = $qHang; TargetSeconds = $map.Quick.TargetSeconds; Throttle = $qThrottle }
                        Only = @($onlyList)
                        CoreSet = $(if ($quickSel) { [bool]$quickSel.Core } else { $false }); Broad = $(if ($quickSel) { $quickSel.Broad } else { [ordered]@{} }); Hubs = $(if ($quickSel) { @($quickSel.Hubs) } else { @() })
-                       SuiteResults = @(); OwnerWords = [string]$fullRun.Words }
+                       SuiteResults = @(); OwnerWords = [string]$fullRun.Words; NotInGate = $notInGate }
 $global:LASTEXITCODE = 0
 $newDurations = @{ pwsh = @{}; ps51 = @{} }
 foreach ($rt in $qRuntimes) {

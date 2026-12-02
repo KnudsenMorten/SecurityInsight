@@ -52,7 +52,9 @@ param(
     [string]$RequestedBy = $(if ($env:SI_AUDIT_STARTED_BY) { $env:SI_AUDIT_STARTED_BY } else { '' }),
     # VM: which launcher flavour each step runs (community-vm | internal-vm)
     [string]$Flavour = 'community-vm',
-    [int]$PollSeconds = 30,
+    # 3.1.66 (moved on purpose 2026-12-01: owner 'if they block time let them go too'): 10 s, was 30 -- a step that ended
+    # starts the next one up to 20 s sooner; one execution read per running step per poll (well within ARM's read rate)
+    [int]$PollSeconds = 10,
     # #700: cancel the running pipeline run (and nothing else) -- who asks is -RequestedBy, why is -CancelReason (required)
     [switch]$Cancel,
     [string]$CancelReason = $env:SI_FLOW_CANCEL_REASON,
@@ -114,6 +116,20 @@ if ($HostKind -eq 'Container') {
     $seams = New-SIJobFlowArmSeams -SubscriptionId $sub -ResourceGroup $rg
     # the plain ARM seams, kept: collecting in parts wraps $seams below, and the wrapper has no Arm / Base of its own
     $armSeams = $seams
+    # framework UPDATE-NOW point 8: an execution started WITHOUT the job's own settings (an ARM start whose template named only
+    # SI_FLOW_FORCE / SI_FLOW_TRIGGER replaced the environment) would keep its run outside cfg.FlowRun -- invisible to the
+    # heartbeat and the web app. The job's own settings are read; one it carries that this execution lacks = nothing is run.
+    # A read that fails changes nothing (the runner goes on as before).
+    if (-not $proStore) {
+        $rsf = Join-Path $siRoot 'engine/_shared/SI-RunnerSettings.ps1'
+        if (Test-Path -LiteralPath $rsf) {
+            if (-not (Get-Command -Name Get-SIRunnerMissingSettings -ErrorAction SilentlyContinue)) { . $rsf }
+            $ownJob = $null
+            try { $ownJob = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $(if ($env:CONTAINER_APP_JOB_NAME) { [string]$env:CONTAINER_APP_JOB_NAME } else { Get-SIJobFlowJobName 'flow' })) $null } catch { $ownJob = $null }
+            $rsMiss = @(Get-SIRunnerMissingSettings -Job $ownJob)
+            if ($rsMiss.Count) { & $say 'ERROR' (Get-SIRunnerMissingSettingsLine -Missing $rsMiss -Job $(if ($env:CONTAINER_APP_JOB_NAME) { [string]$env:CONTAINER_APP_JOB_NAME } else { 'caj-si-flow' })); exit 1 }
+        }
+    }
     # the runner's own health check, on a run somebody asked for (a scheduled wake-up proves the timer is on): "neither mode"
     # -- caj-si-flow without its timer and no job of the pipeline on its own -- means nothing runs by itself. Said plainly;
     # every update repairs it (Invoke-SIJobOrchestrationRepair).
@@ -167,10 +183,27 @@ if ($proStore -and -not $housekeepingOnly) {
         }
     } catch { & $say 'WARN' ('signed requests: not checked in this wake-up ({0})' -f $_.Exception.Message) }
 }
+# ---- framework UPDATE-NOW: A FORCED UPDATE HOLDS NEW RUNS (engine\_shared\SI-ForceUpdate.ps1). From the moment the updater's
+# forced path cancels the running run until its update is installed and read back, cfg.InstallState 'UpdateForce' holds every
+# NEW run (schedule, catch-up, Run now -- the queue loop's -StartHold, as the signed-request hold) and the job trigger / start
+# requests wait. Never the cancel itself (SI_FLOW_CANCEL), never for ever: a hold past its time holds nothing and is a WARNING.
+# A hold that cannot be read holds nothing.
+$forceHold = $false
+if ($proStore -and -not $housekeepingOnly -and -not $Cancel) {
+    try {
+        $fuf = Join-Path $siRoot 'engine/_shared/SI-ForceUpdate.ps1'
+        if (Test-Path -LiteralPath $fuf) {
+            if (-not (Get-Command -Name Read-SIForceUpdateHold -ErrorAction SilentlyContinue)) { . $fuf }
+            $fh = Read-SIForceUpdateHold -Invoke $proStore.Invoke
+            if ($fh.Held) { $forceHold = $true; if (-not $signedHold.Text) { $signedHold.Text = [string]$fh.Text }; & $say 'INFO' $fh.Text }
+            elseif ($fh.Expired) { & $say 'WARN' $fh.Text }
+        }
+    } catch { & $say 'WARN' ('forced update: whether new runs are held was not read in this wake-up ({0}) -- nothing is held' -f $_.Exception.Message) }
+}
 # ---- CR8 (framework 12.11f item 1): the job trigger changes the web app ASKED for (it holds start-only rights on the jobs)
 # -- applied first, as this job's own identity, the trigger and tags only, read back, each row recorded. Never stops the run.
-# They wait while a change without a verified signed request holds the pipeline (above).
-if ($signedHold.Text) { & $say 'INFO' 'job trigger and job start requests wait while the pipeline is held for a change without a verified signed request' }
+# They wait while a change without a verified signed request holds the pipeline (above), and while a forced update holds it.
+if ($signedHold.Text) { & $say 'INFO' $(if ($forceHold -and $signedHold.Text -match '^a forced update') { 'job trigger and job start requests wait while a forced update holds the pipeline' } else { 'job trigger and job start requests wait while the pipeline is held for a change without a verified signed request' }) }
 if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $housekeepingOnly -and -not $signedHold.Text) {
     try {
         $jtr = Join-Path $siRoot 'engine/_shared/SI-JobTriggerRequests.ps1'
@@ -527,6 +560,18 @@ if ($Cancel) {
         $cx = Invoke-SIPipelineCancelRun @cancelArgs
     } catch { & $say 'ERROR' ('the pipeline run could not be cancelled: {0}' -f $_.Exception.Message); exit 1 }
     & $say $(if ($cx.Outcome -eq 'Cancelled' -and -not @($cx.StopFailed).Count) { 'INFO' } else { 'WARN' }) $cx.Text
+    # framework UPDATE-NOW point 7 + 8.16: a run a FORCED update cancelled (SI_FLOW_CANCEL_FORCED=1, set only by the updater's
+    # forced path) sends ONE run record -- Outcome warning, ErrorClass force-cancelled, Reports [ si-flow-1207 ] -- where a
+    # cancelled run otherwise sends none. Never fails the cancel.
+    if ($cx.Outcome -eq 'Cancelled' -and "$env:SI_FLOW_CANCEL_FORCED" -in @('1', 'true', 'yes')) {
+        try {
+            if (-not (Get-Command -Name Send-SIForceCancelledRunRecord -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-ForceUpdate.ps1') }
+            if (-not (Get-Command -Name Send-SITelemetryRunEnd -ErrorAction SilentlyContinue)) { $tsf = Join-Path $siRoot 'engine/_shared/SI-TelemetrySend.ps1'; if (Test-Path -LiteralPath $tsf) { . $tsf } }
+            $fcStarted = $null; try { $fcLast = $runStore.Load(); if ($fcLast -and [string]$fcLast.FlowRunId -eq [string]$cx.FlowRunId) { $fcStarted = $fcLast.StartedUtc } } catch { $fcStarted = $null }
+            $fc = Send-SIForceCancelledRunRecord -FlowRunId ([string]$cx.FlowRunId) -StartedUtc $fcStarted -Reason $CancelReason.Trim()
+            & $say 'INFO' ('the run record of the run the forced update cancelled: {0}{1}' -f $fc.Status, $(if ($fc.PSObject.Properties['Reason'] -and "$($fc.Reason)".Trim()) { ' -- ' + $fc.Reason } else { '' }))
+        } catch { & $say 'WARN' ('the run record of the run the forced update cancelled was not sent ({0})' -f $_.Exception.Message) }
+    }
     exit $(if (@($cx.StopFailed).Count) { 1 } else { 0 })
 }
 
@@ -864,7 +909,21 @@ if ($HostKind -eq 'Container' -and $updaterJobName -and $proStore -and $runStore
         if (Test-SIIndexBuildPartitionSwitch -Value $global:SI_Data_RetireByPartition) {
             try { $ptWork = [int](& $proStore.Invoke (Get-SIPartitionWorkSql) @{ Low = '4' } 'scalar') -eq 1 } catch { $ptWork = $false; & $say 'WARN' ('whether the collection partitions wait could not be read ({0}) -- the next wake-up looks again' -f $_.Exception.Message) }
         }
-        if (@($ixRows | Where-Object { $_.State -in @('waiting', 'paused', 'building') }).Count -or $ptWork) {
+        # 3.1.66 S0-6 THE DATA SYNC'S IDLE MODE (engine\pro-data\_shared\SI-DataSyncIdle.ps1): older collections or backfills wait --
+        # read with the engine's own read rights; since when they wait is recorded (the gap rule: no idle window in 24 h). A full
+        # pass that ran since the last run ended and left work waits for the next run (work it cannot do now)
+        $dsWork = $false; $dsState = $null; $dsJobKey = 'asset-datasync'
+        $dsFile = Join-Path $siRoot 'engine/pro-data/_shared/SI-DataSyncIdle.ps1'
+        if ((-not @($installed).Count -or @($installed) -contains ('caj-si-' + $dsJobKey)) -and (Test-Path -LiteralPath $dsFile)) {
+            try {
+                if (-not (Get-Command -Name Get-SIDataIdleWorkSql -ErrorAction SilentlyContinue)) { . $dsFile }
+                $dsWork = [int](& $proStore.Invoke (Get-SIDataIdleWorkSql) @{} 'scalar') -eq 1
+                $dsState = Read-SIDataIdleState -Invoke $proStore.Invoke
+                $null = Save-SIDataIdleWaitSince -Invoke $proStore.Invoke -Work $dsWork -State $dsState
+                if ($dsWork) { $dsState = Read-SIDataIdleState -Invoke $proStore.Invoke; if (Test-SIDataIdleRanSinceRun -State $dsState -Invoke $proStore.Invoke) { $dsWork = $false } }
+            } catch { $dsWork = $false; & $say 'WARN' ('whether the data sync''s idle work waits could not be read ({0}) -- the next wake-up looks again' -f $_.Exception.Message) }
+        }
+        if (@($ixRows | Where-Object { $_.State -in @('waiting', 'paused', 'building') }).Count -or $ptWork -or $dsWork) {
             if (-not (Get-Command -Name Get-SIDataHousekeepingBusy -ErrorAction SilentlyContinue)) {
                 . (Join-Path $siRoot 'engine/_shared/data-sql/SI-DataModel.ps1')
                 . (Join-Path $siRoot 'engine/_shared/data-sql/SI-DataSql.ps1')
@@ -917,6 +976,28 @@ if ($HostKind -eq 'Container' -and $updaterJobName -and $proStore -and $runStore
                     $null = Save-SIIndexBuildGapHold -Invoke $proStore.Invoke -NowUtc $ixNow
                     $ixHoldsRun = ('the scheduled run starts late: index {0} on {1} is built first (the runs go back to back, so no idle window comes); the next wake-up starts the run once the index build job lets the install go' -f $ixDec.Index.Name, $ixDec.Index.Table)
                     & $say 'WARN' $ixHoldsRun
+                }
+            }
+            # 3.1.66 S0-6 / S0-6b: no index and no partition work starts now -- the data sync's idle mode (the data sync job, its own
+            # identity and environment), by the same window rule (Get-SIDataIdleDecision). The gap before a scheduled run only once
+            # the work waited 24 h without an idle pass: a BOUNDED slice after the run that was published (a run that runs or has
+            # open steps is Busy), and the next run starts late -- at most once a day. While the pass works no NEW run starts (the
+            # drain's hold below, from the pass's state).
+            if (-not $ixDec.Start -and $dsWork) {
+                $dsLock = ''; try { $dsLock = [string](& $proStore.Invoke (Get-SIDataIdleLockSql) @{} 'scalar') } catch { $dsLock = 'whether the install''s lock is held could not be read' }
+                $dsDec = Get-SIDataIdleDecision -NowUtc $ixNow -State $dsState -NextRunUtc $ixDue.NextUtc -Busy $ixBusy -UpdaterRunning $ixUpd -UpdateWaits $ixWaits -IndexJobRunning $ixJobRunning -LockHeld $dsLock `
+                    -RunDue ([string]$ixDue.Action -in @('Resume', 'Busy') -or [bool]$pipeRequest) -StartDue $ixStartDue -LastGapHoldUtc $(if ($ixStartDue) { Read-SIIndexBuildGapHold -Invoke $proStore.Invoke -NowUtc $ixNow } else { $null })
+                if ($dsDec.Start) {
+                    $dsJobName = 'caj-si-' + $dsJobKey
+                    $dsJob = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $dsJobName) $null
+                    $dsR = & $armSeams.Arm 'POST' ('{0}/{1}/start' -f $armSeams.Base, $dsJobName) (New-SIJobStartTemplate -Job $dsJob -Env (Get-SIDataIdleStartEnv -Minutes ([int]$dsDec.Minutes) -Slice:([bool]$dsDec.HoldsRun)) -What 'the data sync job')
+                    $null = Save-SIDataIdleState -Invoke $proStore.Invoke -By 'caj-si-flow' -Set ([ordered]@{ last = (Format-SIDataIdleTime $ixNow); until = (Format-SIDataIdleTime $ixNow.AddMinutes([int]$dsDec.Minutes + 5)); end = $null; outcome = $null; slice = $(if ($dsDec.HoldsRun) { 1 } else { 0 }) })
+                    & $say 'INFO' ('the data sync works on earlier collections and backfills in idle time ({0}) -- execution {1}' -f $dsDec.Why, $(if ($dsR -and $dsR.PSObject.Properties['name']) { [string]$dsR.name } else { '(started)' }))
+                    if ($dsDec.HoldsRun) {
+                        $null = Save-SIIndexBuildGapHold -Invoke $proStore.Invoke -NowUtc $ixNow
+                        $ixHoldsRun = ('the scheduled run starts late: the data sync works on earlier collections and backfills first, at most {0} min (the runs go back to back, so no idle window came in 24 h); the next wake-up starts the run once it has ended' -f [int]$dsDec.Minutes)
+                        & $say 'WARN' $ixHoldsRun
+                    }
                 }
             }
         }
@@ -1005,6 +1086,52 @@ $drain = $null
 try {
     # OPEN-04: a change without a verified signed request holds every NEW run (the sentence said above); a resume never
     $startHold = { [string]$signedHold.Text }.GetNewClosure()
+    # 3.1.66 S0-6 / release review B: so does an idle pass of the data sync while it is ALIVE (its execution runs, read from
+    # Azure -- whatever the time; not read: its state, inside its window + margin) and a NEW run would start now: the pass is
+    # asked to stop at its next unit and the run starts once it has ended (a run never meets it at its data sync step); a pass
+    # asked StopGraceMinutes ago that still runs is stopped (its work is resumable). Nothing would start = nothing held.
+    $dsHoldText = ''
+    if ($proStore -and (Test-Path -LiteralPath (Join-Path $siRoot 'engine/pro-data/_shared/SI-DataSyncIdle.ps1'))) {
+        try {
+            if (-not (Get-Command -Name Get-SIDataIdleRunHold -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/pro-data/_shared/SI-DataSyncIdle.ps1') }
+            $dsState = Read-SIDataIdleState -Invoke $proStore.Invoke
+            if ($dsState) {
+                $dsAlive = $null; $dsExec = ''
+                if ($armSeams -and $armSeams.PSObject.Methods['Running']) {
+                    try { $dsR = $armSeams.Running('asset-datasync'); $dsExec = $(if ($dsR -and $dsR.PSObject.Properties['IdleExecution']) { [string]$dsR.IdleExecution } else { '' }); $dsAlive = [bool]$dsExec } catch { $dsAlive = $null; $dsExec = '' }
+                }
+                # review A delta: the record says a pass runs, Azure lists none (a stop, a kill) -- its end is recorded ('gone'), so
+                # nothing (the updater's run gate, the hold of runs) waits for a pass that is not there
+                if (Test-SIDataIdleGone -State $dsState -Alive $dsAlive) {
+                    $null = Save-SIDataIdleState -Invoke $proStore.Invoke -By 'caj-si-flow' -Set ([ordered]@{ end = (Format-SIDataIdleTime ([datetime]::UtcNow)); outcome = 'gone' })
+                    & $say 'INFO' ('the data sync''s idle pass that started {0} is not running any more (stopped, or it ended without saying so) -- recorded as ended' -f [string]$dsState.last)
+                    $dsState = Read-SIDataIdleState -Invoke $proStore.Invoke
+                }
+                $dsWould = [bool]$pipeRequest
+                if (-not $dsWould) { try { $dsWould = ([string](Get-SIJobFlowDue -Definition $pipeDefinition -Previous $runStore.Load() -NowUtc ([datetime]::UtcNow)).Action -eq 'Start') } catch { $dsWould = $true } }
+                if (-not $dsWould) { try { $dsWould = [bool]@(@($control.List()) | Where-Object { $_ -and [string]$_.State -eq 'Queued' }).Count } catch { $dsWould = $true } }
+                $dsHold = Get-SIDataIdleRunHold -State $dsState -Alive $dsAlive -RunWould $dsWould
+                $dsHoldText = [string]$dsHold.Text
+                if ($dsHold.AskStop) {
+                    $dsAsked = Request-SIDataIdleStop -Invoke $proStore.Invoke -State $dsState -Why 'a pipeline run is due -- it starts when this pass has ended'
+                    # review B NEW-2: a slice past its own end is stopped at once (no grace: the run it delays starts when the slice's
+                    # time is used, as the runner said); any other pass when it still runs StopGraceMinutes after it was asked
+                    if ($dsExec -and $armSeams.PSObject.Methods['Stop'] -and ($dsHold.StopAtOnce -or (Test-SIDataIdleStopOverdue -AskedUtc $dsAsked -Alive $dsAlive))) {
+                        try {
+                            $armSeams.Stop('asset-datasync', $dsExec)
+                            # its end recorded at once (the pass cannot say it any more): the updater's gate never waits for it
+                            $null = Save-SIDataIdleState -Invoke $proStore.Invoke -By 'caj-si-flow' -Set ([ordered]@{ end = (Format-SIDataIdleTime ([datetime]::UtcNow)); outcome = 'stopped' })
+                            & $say 'WARN' ('the data sync''s idle pass {0} {1} -- its execution was stopped (its work goes on in the next idle window); the run starts now' -f $dsExec, $(if ($dsHold.StopAtOnce) { 'used its slice''s time' } else { 'was asked to stop {0} min ago and still ran' -f [int](Get-SIDataIdleContract).StopGraceMinutes }))
+                            # stopped: the run it held starts in this wake-up (its first steps collect; the data sync step comes long after)
+                            $dsHoldText = ''
+                        }
+                        catch { & $say 'WARN' ('the data sync''s idle pass {0} could not be stopped ({1}) -- the run waits for it; the next wake-up tries again' -f $dsExec, $_.Exception.Message) }
+                    }
+                }
+            }
+        } catch { $dsHoldText = '' }
+    }
+    if ($dsHoldText) { $dsHoldSigned = $startHold; $startHold = { $h = [string](& $dsHoldSigned); if (-not $h) { $h = [string]$dsHoldText }; $h }.GetNewClosure() }
     # #1316 follow-up: the index build job was started for the gap before the scheduled run -- no run from this wake-up (it
     # would take the install before the job does); held like a busy install, the next wake-up starts the run
     if ($ixHoldsRun) { $drain = [pscustomobject]@{ Outcome = 'Blocked'; Runs = @(); Lock = [pscustomobject]@{ What = $ixHoldsRun } } }

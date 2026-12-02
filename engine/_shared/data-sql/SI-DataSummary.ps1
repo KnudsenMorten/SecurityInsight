@@ -367,7 +367,10 @@ function Invoke-SIDataSummarySync {
         [switch]$DryRun,
         [datetime]$Now = [datetime]::UtcNow,
         [scriptblock]$Log,
-        [string]$TableName = 'SI_RiskAnalysis_Summary_CL'
+        [string]$TableName = 'SI_RiskAnalysis_Summary_CL',
+        # 3.1.68 part 2 (RUN-WEIGHT-1): -NoPurge = a run in the newest-only mode -- the Summary rows past retention are removed by
+        # the data sync's idle mode (Invoke-SIDataSummaryPurge), never in the run
+        [switch]$NoPurge
     )
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Host ('[{0}] {1}' -f $level, $msg) } }
     $result = [ordered]@{ Ready = $false; Plan = @(); Loaded = @(); Held = @(); Failed = @(); Purged = 0L; DryRun = [bool]$DryRun; Problem = ''; ListDays = 0 }
@@ -438,13 +441,51 @@ function Invoke-SIDataSummarySync {
             & $Log 'WARN' ("summary     : {0}" -f $_.Exception.Message)
         }
     }
-    # retention: sidata.Summary* only, children first, in batches
-    $cutoff = Get-SIDataRetentionCutoff -RetentionDays ([int]$Settings.RetentionDays) -Now $Now
-    $pp = @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff); StaleLoading = (Format-SIDataSqlTime -Time $Now.ToUniversalTime().AddDays(-($lookback + 1))) }
-    $batch = [long]5000
-    foreach ($t in 'SummaryAsset', 'SummaryRow', 'SummaryLoad') {
-        $result.Purged += Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataSummaryPurgeSql -Table $t) -Params $pp -BatchSize ([ref]$batch)
+    # retention: sidata.Summary* only, children first, in batches -- 3.1.68 part 2: never in a newest-only run (-NoPurge: idle time)
+    if (-not $NoPurge) {
+        $result.Purged = Invoke-SIDataSummaryPurge -Invoke $Invoke -RetentionDays ([int]$Settings.RetentionDays) -LookbackDays $lookback -Now $Now
+        if ($result.Purged -gt 0) { & $Log 'OK' ("summary     : {0} Summary row(s) past retention removed" -f $result.Purged) }
     }
-    if ($result.Purged -gt 0) { & $Log 'OK' ("summary     : {0} Summary row(s) past retention removed" -f $result.Purged) }
     [pscustomobject]$result
+}
+
+function Get-SIDataSummaryPurgeKeyedSql {
+    <#
+        3.1.68 part 2: ONE batch (@Batch rows) of the Summary rows past retention, SEEKABLE -- the old statement's OR split into
+        its two parts, each by the key's lead (CollectionTime): -Part Cutoff = the rows before @Cutoff; -Part Stale = the rows of
+        a load that died outside the look-back window (a 'Loading' SummaryLoad before @StaleLoading). The two parts together
+        remove exactly the rows of Get-SIDataSummaryPurgeSql. -Table from an allow-list, children first.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('SummaryAsset', 'SummaryRow', 'SummaryLoad')][string]$Table, [Parameter(Mandatory)][ValidateSet('Cutoff', 'Stale')][string]$Part)
+    if ($Table -eq 'SummaryLoad') {
+        $w = if ($Part -eq 'Cutoff') { "l.CollectionTime < CONVERT(datetime2(3), @Cutoff, 126)" } else { "l.Status = 'Loading' AND l.CollectionTime < CONVERT(datetime2(3), @StaleLoading, 126)" }
+        return "DELETE TOP (CONVERT(int, @Batch)) l FROM sidata.SummaryLoad AS l WHERE $w AND NOT EXISTS (SELECT 1 FROM sidata.SummaryRow AS r WHERE r.CollectionTime = l.CollectionTime) /* one-statement-ok: one batch */; SELECT @@ROWCOUNT;"
+    }
+    if ($Part -eq 'Cutoff') { return "DELETE TOP (CONVERT(int, @Batch)) t FROM sidata.$Table AS t WHERE t.CollectionTime < CONVERT(datetime2(3), @Cutoff, 126) /* one-statement-ok: one batch */; SELECT @@ROWCOUNT;" }
+    "DELETE TOP (CONVERT(int, @Batch)) t FROM sidata.$Table AS t WHERE t.CollectionTime IN (SELECT l.CollectionTime FROM sidata.SummaryLoad AS l WHERE l.Status = 'Loading' AND l.CollectionTime < CONVERT(datetime2(3), @StaleLoading, 126)) /* one-statement-ok: one batch */; SELECT @@ROWCOUNT;"
+}
+
+function Invoke-SIDataSummaryPurge {
+    <#
+        3.1.68 part 2 (RUN-WEIGHT-1): the Summary rows past retention and of loads that died, children first, each part by its
+        key (Get-SIDataSummaryPurgeKeyedSql), in batches; -StopNow asked before every batch (the idle mode's stop question -- a
+        stop leaves the rest for the next pass). The same rows as before. Answers the rows removed.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [int]$RetentionDays, [int]$LookbackDays = 3, [datetime]$Now = [datetime]::UtcNow, [scriptblock]$StopNow, [int]$Batch = 5000)
+    if ($LookbackDays -lt 1) { $LookbackDays = 3 }
+    $cutoff = Get-SIDataRetentionCutoff -RetentionDays $RetentionDays -Now $Now
+    $pp = @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff); StaleLoading = (Format-SIDataSqlTime -Time $Now.ToUniversalTime().AddDays(-($LookbackDays + 1))); Batch = [string]$Batch }
+    $total = 0L
+    foreach ($t in 'SummaryAsset', 'SummaryRow', 'SummaryLoad') {
+        foreach ($part in 'Cutoff', 'Stale') {
+            $sql = Get-SIDataSummaryPurgeKeyedSql -Table $t -Part $part
+            while ($true) {
+                if ($StopNow) { $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'stop' }; if ($w) { return $total } }
+                $n = [long](& $Invoke $sql $pp 'scalar')
+                $total += $n
+                if ($n -lt $Batch) { break }
+            }
+        }
+    }
+    $total
 }

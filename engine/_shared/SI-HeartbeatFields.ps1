@@ -99,6 +99,12 @@
                 out as "empty". Invardia judges "more than one cycle behind" from oldestUtc. Only an install with the Pro
                 database sends it. DEPLOYED by Invardia 2026-11-05 (f0f2403b; its wire contract is closed): ON on every
                 ring; its own switch SI_Uplink_SendUplinkBacklog 'off' turns it off.
+      Sizing    { countedUtc, webAppAlwaysOn (WEBAPP-ONDEMAND-1 point 4: the install's choice, reported here only), items[<= 40] { name, kind app | job | sql, reservedCpu, reservedMemGi, sku, peakCpu7d, peakMemGi7d,
+                dtuP95Pct7d, dtuMaxPct7d, autoRaises[<= 10, newest first] { atUtc, from, to, reason oom-restart | sql-load |
+                cpu-sustained | other }, overridePinned [, alwaysOn, minReplicas: an app only] } } (#1509 framework SIZING-1, the
+                shape agreed with Invardia 2026-11-29, the same for SI / PIM / EPS; every key soft, each only when known) -- from
+                cfg.InstallState 'Sizing', which the updater's sizing step and the 15-minute guard write. Invardia's contract is
+                CLOSED: OFF on every ring (ConfirmedRings none) until Invardia confirms it live; SI_Uplink_SendSizing 'on' per install.
 
     THE RULES (the same as Collections, #718):
       * identified heartbeats only; each field behind ITS OWN switch (SI_Uplink_Send<Field>, job variable
@@ -129,7 +135,7 @@ if (-not (Get-Command -Name Get-SIDatabaseTierAdvice -ErrorAction SilentlyContin
 
 $script:SIHeartbeatFields = @{
     # the fields in the order they go on the record (Published: 2026-10-26, agreed with Invardia -- what customers see)
-    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog')
+    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing')
     # REMOVE-ME (#719): the rings whose heartbeat carries each field while its switch is 'auto' -- EVERY ring since 2026-10-17
     # (Invardia's validator has taken the eight fields since its migration 118; owner: "i want data" / "i need to see it in my
     # backend via telemetry"). SI_Uplink_Send<Field> 'off' still turns a field off per install; then drop the switches.
@@ -151,9 +157,15 @@ $script:SIHeartbeatFields = @{
                          # each step. Invardia's parser carries it LIVE (SI_HEARTBEAT_CONTRACT.LastRun, heartbeatstate.ts, soft: a
                          # bad value drops LastRun alone; steps at most 40 since 844f8562), so #1423 (3.1.53) sends it on EVERY
                          # ring. SI_Uplink_SendLastRun 'off' still turns it off per install.
-                         LastRun = @(0, 1, 2, 3) }
+                         LastRun = @(0, 1, 2, 3)
+                         # REMOVE-ME (#1509 framework SIZING-1, the shape agreed with Invardia 2026-11-29 for SI / PIM / EPS): Sizing
+                         # { countedUtc, items[<= 40] { name, kind, reservedCpu, reservedMemGi, sku, peakCpu7d, peakMemGi7d,
+                         # dtuP95Pct7d, dtuMaxPct7d, autoRaises[<= 10], overridePinned [, alwaysOn, minReplicas] } }. Invardia's wire
+                         # contract is CLOSED (an unknown key can drop the heartbeat): OFF on every ring until the coordinator says
+                         # Invardia confirmed it live -- then list the rings here. SI_Uplink_SendSizing 'on' turns it on per install.
+                         Sizing = @() }
     # over the size limit the fields go in THIS order (the least needed first); Collections (#718) is in the list too
-    DropOrder        = @('Jobs', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'Warnings', 'Pipeline')
+    DropOrder        = @('Jobs', 'Sizing', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
@@ -279,9 +291,21 @@ $script:SIHeartbeatFields = @{
                      'lastEndedUtc', 'lastResult', 'lastErrorCode', 'heldReason')
         BuildPool = @('tier', 'count', 'building', 'checkedUtc')
         UplinkBacklog = @('pending', 'oldestUtc', 'checkedUtc')
+        # #1509 SIZING-1 (agreed 2026-11-29): every key soft, each only when known
+        # webAppAlwaysOn: WEBAPP-ONDEMAND-1 point 4 -- the install's choice, the ONE place it is reported
+        Sizing   = @('countedUtc', 'webAppAlwaysOn', 'items')
+        SizingItem = @('name', 'kind', 'reservedCpu', 'reservedMemGi', 'sku', 'peakCpu7d', 'peakMemGi7d', 'dtuP95Pct7d', 'dtuMaxPct7d', 'autoRaises', 'overridePinned', 'alwaysOn', 'minReplicas')
+        SizingRaise = @('atUtc', 'from', 'to', 'reason')
         Domain   = @('domain', 'reports', 'reportsComplete', 'findings', 'findingsCritical', 'findingsHigh', 'impactedAssets', 'detailedRows',
                      'cveDevicePairs', 'cveDevices', 'missingCves', 'recommendations', 'recommendationPairs')
     }
+    # #1509 SIZING-1: the Sizing block's caps and closed lists (agreed with Invardia 2026-11-29)
+    MaxSizingItems   = 40
+    MaxSizingRaises  = 10
+    SizingKinds      = @('app', 'job', 'sql')
+    SizingReasons    = @('oom-restart', 'sql-load', 'cpu-sustained', 'other')
+    SizingShortMax   = 16
+    SizingState      = 'Sizing'
     # the runs read for Jobs (the newest N run records and their steps -- by the FlowRun index and the step primary key)
     RunsRead         = 10
     ExecutionPages   = 3
@@ -899,6 +923,38 @@ function Test-SIHeartbeatField {
             }
             return ''
         }
+        'Sizing' {
+            # #1509 SIZING-1 (agreed 2026-11-29): only agreed keys, in order, each only when known; items <= 40, autoRaises <= 10
+            # newest first, from / to short strings, reason in the closed list
+            $w = & $known $Value $c.Fields.Sizing 'Sizing'; if ($w) { return $w }
+            if ($Value.PSObject.Properties['countedUtc'] -and -not (& $isTime $Value.countedUtc)) { return 'Sizing.countedUtc is not ISO-8601 UTC' }
+            if ($Value.PSObject.Properties['webAppAlwaysOn'] -and -not ($Value.webAppAlwaysOn -is [bool])) { return 'Sizing.webAppAlwaysOn is not true / false' }
+            if ($Value.PSObject.Properties['items']) {
+                $w = & $array $Value.items $c.MaxSizingItems 'Sizing.items'; if ($w) { return $w }
+                foreach ($it in @($Value.items)) {
+                    $w = & $known $it $c.Fields.SizingItem 'a Sizing.items entry' @('name', 'kind'); if ($w) { return $w }
+                    if (-not ($it.name -is [string] -and $it.name -cmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$')) { return ("Sizing.items.name '{0}' is not a resource name" -f $it.name) }
+                    if (-not (& $inList $it.kind $c.SizingKinds $false)) { return ("Sizing.items.kind '{0}' is not in the list" -f $it.kind) }
+                    foreach ($n in 'reservedCpu', 'reservedMemGi', 'peakCpu7d', 'peakMemGi7d', 'dtuP95Pct7d', 'dtuMaxPct7d') { if ($it.PSObject.Properties[$n] -and -not (& $isNum $it.$n)) { return "Sizing.items.$n is not a number >= 0" } }
+                    foreach ($n in 'dtuP95Pct7d', 'dtuMaxPct7d') { if ($it.PSObject.Properties[$n] -and [double]$it.$n -gt 100) { return "Sizing.items.$n is above 100" } }
+                    if ($it.PSObject.Properties['sku'] -and -not ($it.sku -is [string] -and $it.sku -cmatch ('^[A-Za-z0-9_]{1,' + [int]$c.SizingShortMax + '}$'))) { return 'Sizing.items.sku is not a short tier name' }
+                    foreach ($n in 'overridePinned', 'alwaysOn') { if ($it.PSObject.Properties[$n] -and -not ($it.$n -is [bool])) { return "Sizing.items.$n is not true / false" } }
+                    if ($it.PSObject.Properties['minReplicas'] -and -not (($it.minReplicas -is [int] -or $it.minReplicas -is [long]) -and $it.minReplicas -ge 0)) { return 'Sizing.items.minReplicas is not a whole number >= 0' }
+                    if ($it.PSObject.Properties['autoRaises']) {
+                        $w = & $array $it.autoRaises $c.MaxSizingRaises 'Sizing.items.autoRaises'; if ($w) { return $w }
+                        $prev = $null
+                        foreach ($ar in @($it.autoRaises)) {
+                            $w = & $known $ar $c.Fields.SizingRaise 'a Sizing.items.autoRaises entry'; if ($w) { return $w }
+                            if ($ar.PSObject.Properties['atUtc'] -and -not (& $isTime $ar.atUtc)) { return 'Sizing.items.autoRaises.atUtc is not ISO-8601 UTC' }
+                            foreach ($n in 'from', 'to') { if ($ar.PSObject.Properties[$n] -and -not ($ar.$n -is [string] -and $ar.$n -cmatch ('^[A-Za-z0-9./]{1,' + [int]$c.SizingShortMax + '}$'))) { return "Sizing.items.autoRaises.$n is not a short size ('1/2', 'S2')" } }
+                            if ($ar.PSObject.Properties['reason'] -and -not (& $inList $ar.reason $c.SizingReasons $false)) { return ("Sizing.items.autoRaises.reason '{0}' is not in the list" -f $ar.reason) }
+                            if ($ar.PSObject.Properties['atUtc']) { if ($null -ne $prev -and [string]$ar.atUtc -gt $prev) { return 'Sizing.items.autoRaises are not newest first' }; $prev = [string]$ar.atUtc }
+                        }
+                    }
+                }
+            }
+            return ''
+        }
         'BuildPool' {
             # framework rule 11g: { tier (string), count (whole number), building (true / false), checkedUtc (ISO string) } -- all
             # four required; an install without an agent pool leaves the field out
@@ -994,7 +1050,7 @@ IF OBJECT_ID(N'cfg.JobFlow') IS NOT NULL
     INSERT @r (K, Name, Txt) SELECT TOP (1) N'def', Mode, DefinitionJson FROM cfg.JobFlow WHERE FlowId = N'daily';
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState
-    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead');
+    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing');
 IF OBJECT_ID(N'cfg.ServiceNowCheck') IS NOT NULL
     INSERT @r (K, Name, T1, Txt, T2)
     SELECT N'snow', c.[Output], c.CheckedAt, c.Outcome,
@@ -1671,6 +1727,42 @@ function Get-SIHeartbeatPipeline {
     $o.remainingSteps = [object[]]@($e.remainingSteps | Where-Object { $null -ne $_ })
     if ($nrOn -and $null -ne $nrMin) { $o = Add-SIPipelineNormalRun -Pipeline $o -Minutes $nrMin }
     $o
+}
+
+function Resolve-SIHeartbeatPipelineByExecutions {
+    <#
+        PURE. framework UPDATE-NOW point 8 (live 2026-11-30 at a private install on 3.1.58: a full run started over ARM was
+        executing -- the runner and two steps -- while the heartbeat said 'idle', last run 'cancelled'): the run record is not
+        the only witness. When -Pipeline (Get-SIHeartbeatPipeline, from cfg.FlowRun) is NOT 'running' but the job executions
+        say a run IS going -- an execution of the runner older than a wake-up (-WakeMinutes) AND an execution of a pipeline
+        step that started AFTER the newest record's own start / end (a leftover of the run the record names never counts) --
+        Pipeline reads 'running' with that step (the earliest such) and since when, startedUtc = the runner's execution start,
+        runId null (no record names this run), lastEndedUtc / nextStartUtc / version kept. Otherwise $null (Pipeline as read).
+        -RunnerExecutions / -StepExecutions (job key -> executions): the ARM shape.
+    #>
+    param($Pipeline, [object[]]$RunnerExecutions = @(), [System.Collections.IDictionary]$StepExecutions = @{}, [Parameter(Mandatory)][datetime]$NowUtc, [int]$WakeMinutes = 5)
+    if ($Pipeline -and [string]$Pipeline.state -eq 'running') { return $null }
+    $live = { param($e) $p = if ($e -and $e.PSObject.Properties['properties']) { $e.properties } else { $e }
+              if (-not $p -or [string]$p.status -notin @('Running', 'Processing') -or ($p.PSObject.Properties['endTime'] -and "$($p.endTime)".Trim())) { return $null }
+              ConvertTo-SIHeartbeatTime $(if ($p.PSObject.Properties['startTime']) { $p.startTime }) }
+    $now = $NowUtc.ToUniversalTime()
+    $runner = $null
+    foreach ($e in @($RunnerExecutions)) { $t = & $live $e; if ($null -ne $t -and ($now - $t).TotalMinutes -ge $WakeMinutes -and ($null -eq $runner -or $t -lt $runner)) { $runner = $t } }
+    if ($null -eq $runner) { return $null }
+    $since = $null
+    if ($Pipeline) { foreach ($k in 'startedUtc', 'lastEndedUtc') { if ($Pipeline.PSObject.Properties[$k]) { $x = ConvertTo-SIHeartbeatTime $Pipeline.$k; if ($null -ne $x -and ($null -eq $since -or $x -gt $since)) { $since = $x } } } }
+    $best = $null
+    foreach ($k in @($StepExecutions.Keys)) {
+        foreach ($e in @($StepExecutions[$k])) {
+            $t = & $live $e
+            if ($null -eq $t -or ($null -ne $since -and $t -le $since)) { continue }
+            if ($null -eq $best -or $t -lt $best.T) { $best = [pscustomobject]@{ Job = [string]$k; T = $t } }
+        }
+    }
+    if ($null -eq $best) { return $null }
+    $keep = { param($n) if ($Pipeline -and $Pipeline.PSObject.Properties[$n]) { $Pipeline.$n } else { $null } }
+    New-SIHeartbeatOrdered -Names $script:SIHeartbeatFields.Fields.Pipeline -Values @{ runId = $null; state = 'running'; startedUtc = (ConvertTo-SIHeartbeatUtc $runner)
+        step = $best.Job; stepSinceUtc = (ConvertTo-SIHeartbeatUtc $best.T); lastEndedUtc = (& $keep 'lastEndedUtc'); nextStartUtc = (& $keep 'nextStartUtc'); version = (& $keep 'version') }
 }
 
 function Get-SIPipelineNormalRunMinutes {
@@ -3249,6 +3341,59 @@ function Get-SIHeartbeatDataOut {
 # =====================================================================================================================
 #  BuildPool (framework rule 11g) -- PURE
 # =====================================================================================================================
+function Get-SIHeartbeatSizing {
+    <#
+        PURE. #1509 SIZING-1: Sizing from cfg.InstallState 'Sizing' (the record the updater's sizing step and the 15-minute
+        guard write, setup\_shared\SI-SizingRule.ps1 ConvertTo-SISizingStateJson): { countedUtc, items[<= 40] { name, kind,
+        reservedCpu, reservedMemGi, sku, peakCpu7d, peakMemGi7d, dtuP95Pct7d, dtuMaxPct7d, autoRaises[<= 10] { atUtc, from, to,
+        reason }, overridePinned [, alwaysOn, minReplicas] } } with ONLY the known, valid values (a value that does not pass is
+        left out, never sent half-right); autoRaises newest first. $null when there is no record, it does not parse, or no
+        item is left.
+    #>
+    param([object[]]$Rows)
+    $c = $script:SIHeartbeatFields
+    $row = @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq [string]$c.SizingState })[0]
+    if (-not $row) { return $null }
+    $o = $null; try { $o = [string](Get-SIHeartbeatRowValue $row 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ($null -eq $o -or $o -is [string] -or $o -is [array] -or -not $o.PSObject.Properties['items']) { return $null }
+    $num = { param($v) if ($null -eq $v) { return $null }; $d = 0.0; if ([double]::TryParse("$v", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and $d -ge 0 -and -not [double]::IsNaN($d) -and -not [double]::IsInfinity($d)) { [Math]::Round($d, 2) } else { $null } }
+    $short = { param($v) $t = "$v".Trim(); if ($t -cmatch ('^[A-Za-z0-9./]{1,' + [int]$c.SizingShortMax + '}$')) { $t } else { $null } }
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($i in @($o.items)) {
+        if ($items.Count -ge [int]$c.MaxSizingItems) { break }
+        if ($null -eq $i -or $i -is [string]) { continue }
+        $p = { param($n) if ($i.PSObject.Properties[$n]) { $i.$n } else { $null } }
+        $name = "$(& $p 'name')".Trim(); $kind = "$(& $p 'kind')".Trim()
+        if ($name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' -or @($c.SizingKinds) -cnotcontains $kind) { continue }
+        $v = [ordered]@{ name = $name; kind = $kind }
+        foreach ($n in 'reservedCpu', 'reservedMemGi') { $x = & $num (& $p $n); if ($null -ne $x) { $v[$n] = $x } }
+        $sku = "$(& $p 'sku')".Trim(); if ($sku -cmatch ('^[A-Za-z0-9_]{1,' + [int]$c.SizingShortMax + '}$')) { $v.sku = $sku }
+        foreach ($n in 'peakCpu7d', 'peakMemGi7d') { $x = & $num (& $p $n); if ($null -ne $x) { $v[$n] = $x } }
+        foreach ($n in 'dtuP95Pct7d', 'dtuMaxPct7d') { $x = & $num (& $p $n); if ($null -ne $x -and $x -le 100) { $v[$n] = $x } }
+        $ars = New-Object System.Collections.Generic.List[object]
+        foreach ($a in @(@(& $p 'autoRaises') | Where-Object { $_ -and -not ($_ -is [string]) } | Sort-Object { [string](ConvertTo-SIHeartbeatUtc $_.atUtc) } -Descending)) {
+            if ($ars.Count -ge [int]$c.MaxSizingRaises) { break }
+            $e = [ordered]@{}
+            $at = ConvertTo-SIHeartbeatUtc $a.atUtc; if ($at) { $e.atUtc = $at }
+            $f = & $short $a.from; if ($f) { $e.from = $f }
+            $t = & $short $a.to; if ($t) { $e.to = $t }
+            $r = "$($a.reason)".Trim(); $e.reason = $(if (@($c.SizingReasons) -ccontains $r) { $r } else { 'other' })
+            $ars.Add([pscustomobject]$e)
+        }
+        if ($ars.Count) { $v.autoRaises = [object[]]$ars.ToArray() }
+        $op = & $p 'overridePinned'; if ($op -is [bool]) { $v.overridePinned = $op }
+        $ao = & $p 'alwaysOn'; if ($kind -eq 'app' -and $ao -is [bool]) { $v.alwaysOn = $ao }
+        $mr = & $p 'minReplicas'; if ($kind -eq 'app' -and $null -ne $mr) { $mi = ConvertTo-SIHeartbeatInt $mr; if ($null -ne $mi) { $v.minReplicas = [int]$mi } }
+        $items.Add([pscustomobject]$v)
+    }
+    if (-not $items.Count) { return $null }
+    $out = [ordered]@{}
+    $cu = ConvertTo-SIHeartbeatUtc $o.countedUtc; if ($cu) { $out.countedUtc = $cu }
+    if ($o.PSObject.Properties['webAppAlwaysOn'] -and $o.webAppAlwaysOn -is [bool]) { $out.webAppAlwaysOn = [bool]$o.webAppAlwaysOn }
+    $out.items = [object[]]$items.ToArray()
+    [pscustomobject]$out
+}
+
 function Get-SIHeartbeatBuildPool {
     <#
         PURE. BuildPool from a private install's agent pool -Pool (as ARM returns it) and its registry's newest runs -Runs:
@@ -3524,6 +3669,32 @@ function New-SIHeartbeatFields {
                     } catch { $problems.Add(('the pipeline estimate could not be made ({0})' -f $_.Exception.Message)) }
                 }
                 if ($null -eq $pv) { $pv = Get-SIHeartbeatPipeline -Rows $CfgRows -NowUtc $NowUtc -Stopped:$stoppedOn }
+                # framework UPDATE-NOW point 8: what RUNS, however the run was started (a person's start, an ARM start with
+                # SI_FLOW_FORCE, a forced update's full run) -- the record says not running but the runner and a step execute
+                # (a run the record does not name): 'running'. ONE read of the runner's executions, the steps' only then. In its
+                # own try: a read that fails leaves Pipeline as the record says.
+                if ($null -ne $pv -and [string]$pv.state -ne 'running' -and $Arm -and $scope.Sub -and $scope.Rg -and $null -ne $armJobs) {
+                    try {
+                        $fbase = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $scope.Sub, $scope.Rg
+                        $fj = @($armJobs | Where-Object { $_.Key -eq 'flow' })[0]
+                        if ($fj) {
+                            $rx = @(Invoke-SIHeartbeatArmList -Arm $Arm -Path ('{0}/{1}/executions?api-version={2}' -f $fbase, $fj.Name, $c.ArmJobsApi) -Pages 1)
+                            if (@($rx | Where-Object { $_ -and [string]$_.properties.status -in @('Running', 'Processing') }).Count) {
+                                $fmap = $null; try { $fmap = Get-SIJobFlowMap } catch { $fmap = $null }
+                                $sx = @{}
+                                foreach ($j in @($armJobs | Where-Object { $_.Key -and $_.Key -ne 'flow' -and $fmap -and $fmap.Jobs.Contains($_.Key) -and -not $fmap.Jobs[$_.Key].NeverInFlow })) {
+                                    try { $sx[$j.Key] = @(Invoke-SIHeartbeatArmList -Arm $Arm -Path ('{0}/{1}/executions?api-version={2}' -f $fbase, $j.Name, $c.ArmJobsApi) -Pages 1) } catch { }
+                                }
+                                $px = Resolve-SIHeartbeatPipelineByExecutions -Pipeline $pv -RunnerExecutions $rx -StepExecutions $sx -NowUtc $NowUtc
+                                if ($null -ne $px) {
+                                    $why = Test-SIHeartbeatField -Name 'Pipeline' -Value $px
+                                    if (-not $why) { $pv = $px; $problems.Add(('the pipeline runs ({0} since {1}) although no run record names it -- Pipeline says running from the job executions' -f $px.step, $px.stepSinceUtc)) }
+                                    else { $problems.Add(('the running pipeline read from the job executions was left out: {0}' -f $why)) }
+                                }
+                            }
+                        }
+                    } catch { $problems.Add(('whether the pipeline runs was not read from the job executions ({0}) -- Pipeline as its record says' -f $_.Exception.Message)) }
+                }
                 # the running steps far past their last run's time with no progress (si-flow-1204), named -- in their own try:
                 # a problem there never costs the rest of Pipeline; none = the key is left out
                 # (a killed run reads 'failed': its steps are not stalled, they ended with it)
@@ -3722,6 +3893,9 @@ function New-SIHeartbeatFields {
                 if ($null -eq $b0) { return }
                 ConvertTo-SIUplinkBacklog -Row $b0 -NowUtc $NowUtc
             }
+            # #1509 SIZING-1: reserved vs 7-day peak per app / job / SQL and each auto-raise -- from the settings read already made
+            # (cfg.InstallState 'Sizing', written by the updater); no record = the field is left out
+            Sizing = { if ($null -ne $CfgRows) { Get-SIHeartbeatSizing -Rows @($CfgRows) } }
         }
         foreach ($n in $c.Names) {
             if (-not $on[$n]) { continue }

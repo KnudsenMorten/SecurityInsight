@@ -149,6 +149,17 @@ if ($siAutoRoot -and (Test-Path -LiteralPath ([IO.Path]::Combine($siAutoRoot, 'e
 if ($siAutoRoot -and (Test-Path -LiteralPath ([IO.Path]::Combine($siAutoRoot, 'engine', '_shared', 'SI-UpdaterStart.ps1')))) {
     . ([IO.Path]::Combine($siAutoRoot, 'engine', '_shared', 'SI-UpdaterStart.ps1'))
 }
+# framework UPDATE-NOW, A FORCED UPDATE: read on the 15-minute image check (Invardia's update-now signal, force + forceReason),
+# carried out by SI_UPDATER_MODE = force-update (_shared/SI-UpdaterForce.ps1): the state row, the hold and the queue clear
+# (engine/_shared/SI-ForceUpdate.ps1; the signal's reader engine/_shared/SI-UpdateNowSignal.ps1 is loaded only where the check asks), the product's cancel with its
+# confirmation by the executions (setup/_shared/SI-StopRunAndUpdate.ps1, which loads the pipeline's queue statements). A file
+# that is missing or does not load = no forced update from this image (said by the check), never a failed update.
+foreach ($siFuLib in @(@('engine', '_shared', 'SI-ForceUpdate.ps1'), @('setup', '_shared', 'SI-StopRunAndUpdate.ps1'))) {
+    $siFuPath = if ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, $siFuLib[0], $siFuLib[1], $siFuLib[2]) } else { '' }
+    if ($siFuPath -and (Test-Path -LiteralPath $siFuPath)) { try { . $siFuPath } catch { Write-Host ('[updater] forced updates: {0} did not load ({1})' -f $siFuLib[2], $_.Exception.Message) } }
+}
+$siForce = Join-Path $PSScriptRoot '_shared/SI-UpdaterForce.ps1'
+if (Test-Path -LiteralPath $siForce) { . $siForce }
 
 function Get-SIUpdaterInstallName {
     <#
@@ -999,7 +1010,7 @@ function ConvertTo-SIUpdaterPipelineScheduleValue {
 
 function Save-SIUpdaterInstallStateValue {
     <# One cfg.InstallState row (-Name, -Value) written by the updater. Never throws: $true written, $false not. #>
-    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName')][string]$Name, [AllowEmptyString()][string]$Value)
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing')][string]$Name, [AllowEmptyString()][string]$Value)
     if (-not "$Value".Trim()) { return $false }
     $sql = @'
 IF OBJECT_ID('cfg.InstallState') IS NOT NULL
@@ -1218,12 +1229,14 @@ function Invoke-SIUpdaterRoll {
     Write-UpdLog 'building and rolling the engine jobs'
     $global:SI_UpdaterStep = 'build'
     # #427: the release's Invoke-SIContainerUpdate.ps1 names its stage and its first warning here (build / roll / restore)
-    $global:SI_UpdateStage = ''; $global:SI_UpdateFirstWarn = ''; $global:SI_UpdateSqlTier = ''; $global:SI_UpdateOrchestration = $null; $global:SI_UpdateFailures = $null
+    $global:SI_UpdateStage = ''; $global:SI_UpdateFirstWarn = ''; $global:SI_UpdateSqlTier = ''; $global:SI_UpdateSizing = ''; $global:SI_UpdateOrchestration = $null; $global:SI_UpdateFailures = $null
     $global:LASTEXITCODE = 0
     & (Join-Path $SIRoot 'setup/Invoke-SIContainerUpdate.ps1') -Apply -ResourceGroupName $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId
     $code = if ($LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
     # #507: the release's SQL database size step (one line) -- recorded where the web app reads the install's state
     if ($Store -and "$global:SI_UpdateSqlTier".Trim()) { $null = Save-SIUpdaterSqlTierRow -Store $Store -Line ([string]$global:SI_UpdateSqlTier) }
+    # #1509 / #1510: the sizing rule's record (reserved vs 7-day peak, the auto-raises) -- the heartbeat's Sizing block reads it
+    if ($Store -and "$global:SI_UpdateSizing".Trim()) { $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'Sizing' -Value ([string]$global:SI_UpdateSizing) }
     # the pipeline-schedule check ("neither mode" repaired, or not) -- the heartbeat's setup report says it (job-layout)
     if ($Store -and $global:SI_UpdateOrchestration) { $null = Save-SIUpdaterPipelineScheduleRow -Store $Store -Result $global:SI_UpdateOrchestration }
     # CR4 (#654): the engine fingerprint of the code the jobs now run -- a changed one starts the 24-hour stricter period
@@ -1295,13 +1308,15 @@ function Invoke-SIUpdaterSizingPass {
         }
         Write-UpdLog ("sizes: {0} -- nothing is built or rolled; checking the SQL database, job and web app sizes against the settings" -f $Why)
         $global:SI_UpdaterStep = 'sizes'
-        $global:SI_UpdateStage = ''; $global:SI_UpdateFirstWarn = ''; $global:SI_UpdateSqlTier = ''
+        $global:SI_UpdateStage = ''; $global:SI_UpdateFirstWarn = ''; $global:SI_UpdateSqlTier = ''; $global:SI_UpdateSizing = ''
         $a = @{ Apply = $true; SizingOnly = $true; ResourceGroupName = $ResourceGroup; AcrName = $AcrName; SubscriptionId = $SubscriptionId }
         $global:LASTEXITCODE = 0
         # its lines go to the log (Out-Host), never into this function's answer
         if ($Run) { & $Run $upd $a | Out-Host } else { & $upd @a | Out-Host }
         # the same record as after a roll (#507): the web app reads the install's database size from it
         if ($Store -and "$global:SI_UpdateSqlTier".Trim()) { $null = Save-SIUpdaterSqlTierRow -Store $Store -Line ([string]$global:SI_UpdateSqlTier) }
+        # #1509 / #1510: the sizing rule's record (reserved vs 7-day peak, the auto-raises) -- the heartbeat's Sizing block reads it
+        if ($Store -and "$global:SI_UpdateSizing".Trim()) { $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'Sizing' -Value ([string]$global:SI_UpdateSizing) }
         $true
     } catch { Write-UpdLog ("WARNING: sizes: not checked ({0}) -- the run goes on; the next run tries again" -f $_.Exception.Message); $false }
 }
@@ -1739,6 +1754,17 @@ function Invoke-SIUpdaterCore {
     # here only the post-roll steps (the web app steps, the built-in sign-in incl. the MCP standard and the key-ring move),
     # each with its own read-back. No licence request, no manifest read, no image roll, and it never starts another run.
     if ($updMode -eq 'post-roll') { return (Invoke-SIUpdaterPostRollRun -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg) }
+    # framework UPDATE-NOW, THE FORCED RUN (SI_UPDATER_MODE = force-update, started by the 15-minute image check for a forced
+    # environment signal): the customer's switches read again, new runs held, the queue cleared, the running run cancelled
+    # and confirmed by its executions, the signal's version installed from the ring's signed manifest, ONE full run started,
+    # the outcome reported at once (_shared/SI-UpdaterForce.ps1). The web app's after-steps run as after every update.
+    if ($updMode -eq 'force-update') {
+        if (-not (Get-Command -Name Invoke-SIUpdaterForceRun -ErrorAction SilentlyContinue)) { Write-UpdLog 'forced update: this updater image does not carry the forced path -- nothing was done; the nightly update runs as always'; return 0 }
+        $rcForce = Invoke-SIUpdaterForceRun -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg -AcrName $acrName -Blocked $blocked -Switches $switches
+        Invoke-SIUpdaterWebAppStepsAfter -Rc $rcForce -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
+        if ("$(@($rcForce)[-1])".Trim() -eq '0') { $null = Invoke-SIUpdaterVulnViewStep -Store $proStore }
+        return $rcForce
+    }
     $global:SI_UpdaterStep = 'updater'
     # #350: both of the customer's switches, stated on every run (PIM: 'licence.autoRequest' / 'updates.invardia')
     if ($switches) { foreach ($k in 'SI_LicenseRequest_Auto', 'SI_InvardiaUpdate_Enabled') { if ($switches[$k]) { Write-UpdLog ("switch {0} = {1}: {2}" -f $k, $(if ($switches[$k].On) { 'ON' } else { 'OFF' }), $switches[$k].Text) } } }

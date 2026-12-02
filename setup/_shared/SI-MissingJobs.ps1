@@ -120,17 +120,9 @@ $script:SIMissingJobCatalog = @(
         OwnSize = $true
         ScheduleSetting = 'SI_Bootstrap_ScheduleHeartbeat'
     }
-    # the users' sign-in methods read in the background (owner 2026-11-05: "same with caching as sep job") -- its OWN timer every
-    # 15 minutes (never a step: neverInFlow in the map), the floor size and the status report's short run limit (OwnSize), the
-    # engine identity of the donor (it holds UserAuthenticationMethod.Read.All). Every install with its code gets it; the
-    # setting SI_Identity_SignInMethodsPerUser 'off' makes each run end at once.
-    [pscustomobject]@{
-        Engine = 'signin-methods'; Code = @('engine/signin-methods/Invoke-SISignInMethods.ps1', 'engine/asset-profiling/shared/SI-SignInMethodsChoice.ps1')
-        Donors = @('caj-si-heartbeat', 'caj-si-asset-datasync', 'caj-si-close-loop-mail', 'caj-si-asset-cmdb-sql', 'caj-si-verification')
-        What   = 'the background read of the users'' sign-in methods'
-        Cron   = '3,18,33,48 * * * *'
-        OwnSize = $true
-    }
+    # #1510 (the folded tick, 2026-11-29): the users' sign-in methods are no longer a job of their own -- the 15-minute tick
+    # (caj-si-heartbeat, above) reads them as its second part, in its time budget; the update removes caj-si-signin-methods
+    # (setup\Invoke-SIContainerUpdate.ps1 step 9t), so this catalog no longer makes it.
     # #1038 (1): the data-out job (the ServiceNow hand-off and the other outputs) -- MANUAL in both orchestration modes (the
     # map's manualOnly): the data sync starts it the moment it has stored the findings per CI, and a person starts it to
     # resend. Until it exists the install's data sync sends data out itself, so an install without it loses nothing.

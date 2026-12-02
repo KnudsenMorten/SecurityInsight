@@ -70,7 +70,11 @@ try {
     }
 } catch { & $say 'INFO' ('the people picker''s tenant searches were not looked at this run ({0})' -f $_.Exception.Message); $searchTick = $null }
 
-$r = Invoke-SISignInMethodsFillTick -DataInvoke $dataInvoke -ProInvoke $proInvoke -SIRoot $siRoot -Between $searchTick
+# #1510 THE FOLDED TICK: run as the tick's sign-in methods part (engine\heartbeat\Invoke-SIHeartbeat.ps1), the slice is cut to the
+# minutes the tick has left ($global:SI_TickSignInBudgetMinutes) -- the tick ends before its run limit, so a slow part never keeps
+# the next tick (and its heartbeat) from starting. On its own (an install still on caj-si-signin-methods): its own slice.
+$budget = 0; try { $budget = [int]$global:SI_TickSignInBudgetMinutes } catch { $budget = 0 }
+$r = Invoke-SISignInMethodsFillTick -DataInvoke $dataInvoke -ProInvoke $proInvoke -SIRoot $siRoot -Between $searchTick -BudgetMinutes $budget
 if ($r -and "$($r.Line)".Trim()) { & $say $(if ($r.Status -eq 'error') { 'WARN' } else { 'INFO' }) $r.Line }
 # never a failed execution: what was not read is read by a later run
 exit 0

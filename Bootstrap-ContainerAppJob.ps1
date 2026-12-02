@@ -325,9 +325,9 @@ if ((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\pro-settings\SI-Pro
 # code gets it whatever the engine list -- its OWN timer, never a step, never the pipeline's or the updater's lock. Its setting
 # SI_Identity_SignInMethodsPerUser 'off' makes each run end at once. An existing install gets it from the update
 # (setup\_shared\SI-MissingJobs.ps1).
-if ((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine/signin-methods/Invoke-SISignInMethods.ps1')) -and @($Engines) -notcontains 'signin-methods') {
-    $Engines = @($Engines) + @('signin-methods')
-}
+# #1510 (the folded tick, 2026-11-29): the sign-in methods are now read by the 15-minute tick itself (caj-si-heartbeat runs them
+# as its second part, engine\heartbeat\Invoke-SIHeartbeat.ps1) -- a new install gets NO separate caj-si-signin-methods job; the
+# update removes it from an existing install (setup\Invoke-SIContainerUpdate.ps1, step 9t). -Engines naming it still makes it.
 # #1038 (1): the data-out job (caj-si-data-out: the ServiceNow hand-off and the other outputs, started by the data sync the
 # moment it has stored the findings per CI, and by a person to resend) is INFRASTRUCTURE like the template job: every install
 # with the data sync and the data-out job's code gets it whatever the engine list -- MANUAL only, never a timer, never a step.

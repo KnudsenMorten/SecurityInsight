@@ -51,16 +51,21 @@ function Get-SIUpdaterRunGateSql {
         #1111: @TakeFrom (a LIKE pattern, NULL = none): a lock whose holder matches it is TAKEN, never waited for -- the
         updater takes the lock of the index build job (caj-si-index-build:%) at once; that job sees it at its next check,
         pauses its build and ends. The update never waits for an index build.
+        3.1.66 (release review B, M5): a LIVE idle pass of the data sync (Get-SIUpdaterIdlePassSql) is waited for like a run --
+        and asked to stop at its next unit (cfg.InstallState 'DataSyncIdleStop'), so no schema change runs beside its
+        statements; IdlePass = 1 says it.
     #>
-    @'
+    $idle = Get-SIUpdaterIdlePassSql
+    @"
 SET NOCOUNT ON; SET XACT_ABORT ON;
 IF OBJECT_ID(N'cfg.FlowRun') IS NULL
 BEGIN
     SELECT N'Fresh' AS Verdict, CAST(NULL AS nvarchar(64)) AS RunId, CAST(NULL AS nvarchar(16)) AS RunState, CAST(NULL AS datetime2) AS RunStartedUtc,
            CAST(NULL AS nvarchar(64)) AS StepJob, CAST(NULL AS nvarchar(16)) AS StepState, CAST(NULL AS nvarchar(128)) AS LockHolder,
-           CAST(NULL AS nvarchar(200)) AS LockWhat, CAST(NULL AS datetime2) AS LockHeartbeatUtc;
+           CAST(NULL AS nvarchar(200)) AS LockWhat, CAST(NULL AS datetime2) AS LockHeartbeatUtc, CAST(0 AS bit) AS IdlePass;
     RETURN;
 END
+$idle
 DECLARE @hasLock bit = CASE WHEN OBJECT_ID(N'cfg.PipelineLock') IS NULL THEN 0 ELSE 1 END;
 -- (T-SQL names are not case-sensitive: these never share a name with the parameters @Holder / @What2 / @StaleMinutes)
 DECLARE @lockHolder nvarchar(128), @lockWhat nvarchar(200), @lockHb datetime2(0);
@@ -81,6 +86,7 @@ SELECT TOP (1) @stepJob = s.Job, @stepState = s.State
  ORDER BY CASE WHEN s.FlowRunId = @runId THEN 0 ELSE 1 END, s.StepOrder;
 IF @runId IS NOT NULL AND ISNULL(@runState, N'') NOT IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled') SET @verdict = N'Wait'
 ELSE IF @stepJob IS NOT NULL SET @verdict = N'Wait'
+ELSE IF @idlePass = 1 SET @verdict = N'Wait'
 ELSE IF @hasLock = 0 SET @verdict = N'Go'
 ELSE
 BEGIN
@@ -91,9 +97,87 @@ BEGIN
                                     OR (@TakeFrom IS NOT NULL AND Holder LIKE @TakeFrom));
     SET @verdict = CASE WHEN @@ROWCOUNT = 1 THEN N'Go' ELSE N'Busy' END;
 END
+-- 3.1.66 (release review B, M5): the live idle pass waited for is asked to stop at its next unit -- once per pass (a request
+-- made since it started keeps its time)
+IF @verdict = N'Wait' AND @idlePass = 1
+BEGIN
+    UPDATE cfg.InstallState SET Value = N'an update goes first', UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@Holder, 256)
+     WHERE Name = N'DataSyncIdleStop' AND UpdatedAt < @idleLast;
+    IF NOT EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'DataSyncIdleStop')
+        INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'DataSyncIdleStop', N'an update goes first', LEFT(@Holder, 256));
+END
 COMMIT;
 SELECT @verdict AS Verdict, @runId AS RunId, @runState AS RunState, @runStarted AS RunStartedUtc, @stepJob AS StepJob, @stepState AS StepState,
-       @lockHolder AS LockHolder, @lockWhat AS LockWhat, @lockHb AS LockHeartbeatUtc;
+       @lockHolder AS LockHolder, @lockWhat AS LockWhat, @lockHb AS LockHeartbeatUtc, @idlePass AS IdlePass;
+"@
+}
+
+function Get-SIUpdaterIdlePassSql {
+    <#
+        PURE. 3.1.66 (release review B, M5): T-SQL that sets @idlePass (bit) = a LIVE idle pass of the data sync -- its state
+        (cfg.InstallState 'DataSyncIdle', engine\pro-data\_shared\SI-DataSyncIdle.ps1) says it started, has not said its end,
+        and is inside its window + 60 minutes (a pass that ended without saying so holds nothing longer) -- and @idleLast (its
+        start). The run gate and its peek read it.
+    #>
+    @'
+DECLARE @idlePass bit = 0, @idleLast datetime2(0);
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    DECLARE @idleState nvarchar(max) = (SELECT TOP (1) Value FROM cfg.InstallState WHERE Name = N'DataSyncIdle');
+    IF ISJSON(@idleState) = 1
+    BEGIN
+        DECLARE @idleEnd datetime2(0) = TRY_CONVERT(datetime2(0), REPLACE(JSON_VALUE(@idleState, '$.end'), N'Z', N''), 126),
+                @idleUntil datetime2(0) = TRY_CONVERT(datetime2(0), REPLACE(JSON_VALUE(@idleState, '$.until'), N'Z', N''), 126);
+        SET @idleLast = TRY_CONVERT(datetime2(0), REPLACE(JSON_VALUE(@idleState, '$.last'), N'Z', N''), 126);
+        IF @idleLast IS NOT NULL AND (@idleEnd IS NULL OR @idleEnd < @idleLast)
+           AND SYSUTCDATETIME() < DATEADD(minute, 60, ISNULL(@idleUntil, DATEADD(minute, 30, @idleLast))) SET @idlePass = 1;
+    END
+END
+'@
+}
+
+function Test-SIUpdaterRunGateIdleOnly {
+    <# PURE. 3.1.66 (review A delta): is this WAIT (a gate row) ONLY for an idle pass of the data sync -- no run going, no open
+       step, IdlePass = 1? #>
+    param($Row)
+    $v = { param($n) if ($Row -and $Row.ContainsKey($n) -and $null -ne $Row[$n] -and -not ($Row[$n] -is [DBNull])) { $Row[$n] } else { $null } }
+    $idle = & $v 'IdlePass'
+    if ($null -eq $idle -or -not [bool]$idle) { return $false }
+    if (& $v 'StepJob') { return $false }
+    $run = & $v 'RunId'; $state = & $v 'RunState'
+    -not ($run -and "$state" -notin $script:SIUpdaterRunGate.RunFinished)
+}
+
+function Test-SIUpdaterIdlePassRunning {
+    <# PURE. 3.1.66 (review A delta): of the data sync job's executions (ARM shape), does one run now (Running / Processing) that
+       was started as its IDLE pass (SI_DATASYNC_MODE = idle in its template, engine\pro-data\_shared\SI-DataSyncIdle.ps1)? #>
+    param([object[]]$Executions = @())
+    foreach ($e in @($Executions | Where-Object { $_ })) {
+        $p = $e.properties
+        if (-not $p -or "$($p.status)" -notin @('Running', 'Processing') -or -not $p.PSObject.Properties['template'] -or $null -eq $p.template) { continue }
+        foreach ($c in @($p.template.containers)) {
+            if ($null -eq $c -or -not $c.PSObject.Properties['env']) { continue }
+            foreach ($x in @($c.env)) { if ($x -and [string]$x.name -eq 'SI_DATASYNC_MODE' -and ("$($x.value)".Trim().ToLowerInvariant()) -eq 'idle') { return $true } }
+        }
+    }
+    $false
+}
+
+function Get-SIUpdaterIdleGoneSql {
+    <# PURE. 3.1.66 (review A delta): the idle pass whose record says it runs but that Azure does not list (Invoke-SIUpdaterRunGate
+       -IdlePassAlive) is recorded as ended -- end now, outcome 'gone' -- only while its record still names that pass (its end
+       not said) and never within 5 minutes of its start (a pass just started may not be listed yet). Answers the rows written. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.InstallState') IS NULL BEGIN SELECT 0; RETURN; END
+UPDATE cfg.InstallState
+   SET Value = JSON_MODIFY(JSON_MODIFY(Value, '$.end', CONVERT(nvarchar(19), SYSUTCDATETIME(), 126) + N'Z'), '$.outcome', N'gone'),
+       UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@Holder, 256)
+ WHERE Name = N'DataSyncIdle' AND ISJSON(Value) = 1
+   AND TRY_CONVERT(datetime2(0), REPLACE(JSON_VALUE(Value, '$.last'), N'Z', N''), 126) < DATEADD(minute, -5, SYSUTCDATETIME())
+   AND (JSON_VALUE(Value, '$.end') IS NULL
+        OR TRY_CONVERT(datetime2(0), REPLACE(JSON_VALUE(Value, '$.end'), N'Z', N''), 126) < TRY_CONVERT(datetime2(0), REPLACE(JSON_VALUE(Value, '$.last'), N'Z', N''), 126));
+SELECT @@ROWCOUNT;
 '@
 }
 
@@ -102,17 +186,22 @@ function Get-SIUpdaterRunGatePeekSql {
         PURE. #1493 THE PEEK: the gate's question WITHOUT its claim -- the newest pipeline run and its open steps, read only (no
         lock row made or taken, no transaction, no lock hint). Asked BEFORE the update downloads its release: a run that is
         going defers the update at once, so nothing that could fail (the download, the check of the package) runs while it
-        waits. Returns one row: Verdict (Fresh | Wait | Go), RunId, RunState, RunStartedUtc, StepJob, StepState. Go here only
+        waits. Returns one row: Verdict (Fresh | Wait | Go), RunId, RunState, RunStartedUtc, StepJob, StepState, IdlePass. Go here only
         means "ask the real gate" (Get-SIUpdaterRunGateSql decides, and takes the install's lock).
+        3.1.66 (release review B, M5): a live idle pass of the data sync that was already asked to stop is waited for here too
+        (it ends at its next unit); one not asked yet = Go -- the real gate asks it (the peek writes nothing).
     #>
-    @'
+    $idle = Get-SIUpdaterIdlePassSql
+    @"
 SET NOCOUNT ON;
 IF OBJECT_ID(N'cfg.FlowRun') IS NULL
 BEGIN
     SELECT N'Fresh' AS Verdict, CAST(NULL AS nvarchar(64)) AS RunId, CAST(NULL AS nvarchar(16)) AS RunState, CAST(NULL AS datetime2) AS RunStartedUtc,
-           CAST(NULL AS nvarchar(64)) AS StepJob, CAST(NULL AS nvarchar(16)) AS StepState;
+           CAST(NULL AS nvarchar(64)) AS StepJob, CAST(NULL AS nvarchar(16)) AS StepState, CAST(0 AS bit) AS IdlePass;
     RETURN;
 END
+$idle
+DECLARE @idleAsked bit = CASE WHEN @idlePass = 1 AND EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'DataSyncIdleStop' AND UpdatedAt >= @idleLast) THEN 1 ELSE 0 END;
 DECLARE @runId nvarchar(64), @runState nvarchar(16), @runStarted datetime2(0), @stepJob nvarchar(64), @stepState nvarchar(16);
 SELECT TOP (1) @runId = FlowRunId, @runState = State, @runStarted = StartedUtc FROM cfg.FlowRun WHERE FlowId = N'daily' ORDER BY StartedUtc DESC;
 SELECT TOP (1) @stepJob = s.Job, @stepState = s.State
@@ -121,9 +210,9 @@ SELECT TOP (1) @stepJob = s.Job, @stepState = s.State
    AND (s.FlowRunId = @runId OR r.State IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled'))
  ORDER BY CASE WHEN s.FlowRunId = @runId THEN 0 ELSE 1 END, s.StepOrder;
 SELECT CASE WHEN @runId IS NOT NULL AND ISNULL(@runState, N'') NOT IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled') THEN N'Wait'
-            WHEN @stepJob IS NOT NULL THEN N'Wait' ELSE N'Go' END AS Verdict,
-       @runId AS RunId, @runState AS RunState, @runStarted AS RunStartedUtc, @stepJob AS StepJob, @stepState AS StepState;
-'@
+            WHEN @stepJob IS NOT NULL THEN N'Wait' WHEN @idleAsked = 1 THEN N'Wait' ELSE N'Go' END AS Verdict,
+       @runId AS RunId, @runState AS RunState, @runStarted AS RunStartedUtc, @stepJob AS StepJob, @stepState AS StepState, @idleAsked AS IdlePass;
+"@
 }
 
 function Invoke-SIUpdaterRunGatePeek {
@@ -196,6 +285,9 @@ function ConvertTo-SIUpdaterRunGateText {
         return ('update waits: run {0} is running{1}{2} -- the update is installed when it has ended, before the next run starts' -f $run, $since, $(if ($job) { (', step {0}' -f $job) } else { '' }))
     }
     if ($job) { return ('update waits: step {0} is still {1} -- the update is installed when it has ended, before the next run starts' -f $job, "$stepState".ToLowerInvariant()) }
+    # 3.1.66 (release review B, M5): a live idle pass of the data sync (asked to stop at its next unit)
+    $idle = & $v 'IdlePass'
+    if ($null -ne $idle -and [bool]$idle) { return 'update waits: the data sync works on earlier collections in idle time and was asked to stop at its next step -- the update is installed when it has ended, before the next run starts' }
     $h = & $v 'LockHolder'; $w = & $v 'LockWhat'
     ('update waits: the pipeline runner holds the install ({0}{1}) -- the update is installed before the next run starts' -f $h, $(if ($w) { ", $w" } else { '' }))
 }
@@ -268,7 +360,12 @@ function Invoke-SIUpdaterRunGate {
           # #1150: { } -> the pipeline runner's executions that started minutes ago and still run (Get-SIUpdaterStartingRun);
           # given for an "update now" start: such a run may be starting and not be recorded yet -- asked again for a short
           # while (a wake-up that runs nothing ends in seconds), then WAIT. $null = not asked (every other start).
-          [scriptblock]$StartingRun)
+          [scriptblock]$StartingRun,
+          # 3.1.66 (review A delta): { } -> does an idle pass of the data sync run now (Azure's list of the data sync job's
+          # executions, Test-SIUpdaterIdlePassRunning): $true / $false. A WAIT only for an idle pass whose record says it runs
+          # is confirmed with it: none runs (a stop, a kill -- the pass could not say its end) = its end is recorded ('gone') and
+          # the gate asks once more; not read (it throws) = WAIT. $null = not asked.
+          [scriptblock]$IdlePassAlive)
     $res = { param($v, $kind, $why, $row, [bool]$lock) [pscustomobject]@{ Go = ($v -in @('Go', 'Fresh')); Verdict = $v; Kind = $kind; Reason = $why
                                                                        RunId = $(if ($row -and $row.ContainsKey('RunId') -and -not ($row['RunId'] -is [DBNull])) { [string]$row['RunId'] } else { '' })
                                                                        LockTaken = $lock; Holder = $Holder } }
@@ -293,6 +390,7 @@ function Invoke-SIUpdaterRunGate {
     }
     $sql = Get-SIUpdaterRunGateSql
     $attempt = 0
+    $idleAsked = $false; $goneNote = ''
     while ($true) {
         $attempt++
         $row = $null
@@ -311,8 +409,20 @@ function Invoke-SIUpdaterRunGate {
         $verdict = [string]$row['Verdict']
         switch ($verdict) {
             'Fresh' { return (& $res 'Fresh' '' 'a new install: no pipeline run has been recorded yet (the state store has no run table yet)' $row $false) }
-            'Go'    { return (& $res 'Go' '' ('no pipeline run is going -- the install''s lock is held by this update ({0})' -f $Holder) $row $true) }
-            'Wait'  { return (& $res 'Wait' 'run' (ConvertTo-SIUpdaterRunGateText -Row $row) $row $false) }
+            'Go'    { return (& $res 'Go' '' ($goneNote + ('no pipeline run is going -- the install''s lock is held by this update ({0})' -f $Holder)) $row $true) }
+            'Wait'  {
+                # review A delta: a WAIT only for an idle pass whose record says it runs -- confirmed from Azure once: none runs =
+                # its end is recorded ('gone') and the gate asks again; not read = WAIT
+                if (-not $idleAsked -and $IdlePassAlive -and (Test-SIUpdaterRunGateIdleOnly -Row $row)) {
+                    $idleAsked = $true
+                    $alive = $null; try { $alive = & $IdlePassAlive } catch { $alive = $null }
+                    if ($null -ne $alive -and -not [bool]$alive) {
+                        $gone = 0; try { $gone = [int](& $Store.Invoke (Get-SIUpdaterIdleGoneSql) ([ordered]@{ Holder = $Holder }) 'scalar') } catch { $gone = 0 }
+                        if ($gone -gt 0) { $goneNote = 'the data sync''s idle pass its record said runs is not running (stopped or killed) -- recorded as ended; '; continue }
+                    }
+                }
+                return (& $res 'Wait' 'run' (ConvertTo-SIUpdaterRunGateText -Row $row) $row $false)
+            }
             default {
                 # Busy: a runner holds the lock and runs nothing (a wake-up, seconds) -- asked again for a short while
                 if ($attempt -le $BusyRetries) { & $Sleep ([int]$script:SIUpdaterRunGate.BusyRetrySeconds); continue }

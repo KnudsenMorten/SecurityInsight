@@ -177,7 +177,7 @@ function Invoke-SISchemaOutput {
             # argument after it is dropped -- including the `-Data` this comment was added to explain.
             # Its twin in the correlation engine failed loudly on exactly that; here the call sits
             # inside a try/catch, so the audit table simply stopped being maintained.
-            $null = Update-SILogTableSchema `
+            $_schemaOut = (Update-SILogTableSchema `
                 -AzLogWorkspaceResourceId                   $global:SI_WorkspaceResourceId `
                 @authParams `
                 -DceName                                    $global:SI_DceName `
@@ -188,18 +188,13 @@ function Invoke-SISchemaOutput {
                 -LogIngestServicePricipleObjectId           (Get-SILogIngestObjectId) `
                 -AzDcrSetLogIngestApiAppPermissionsDcrLevel $false `
                 -AzLogDcrTableCreateFromAnyMachine          $true `
-                -AzLogDcrTableCreateFromReferenceMachine    @()
-            Write-SIInfo '-> waiting 15s for ARM eventual consistency...'
-            Start-Sleep -Seconds 15
+                -AzLogDcrTableCreateFromReferenceMachine    @()) | Out-String
+            # RUN-WEIGHT-1 (3.1.66, owner 2026-12-01 "then let them go" / "if they block time"): no fixed 15 s sleep and no
+            # re-list on every run -- only when the table / rule step changed the schema, the rule is waited for until it is
+            # ready (Sync-SIAuditDcrAfterSchema -> Wait-SIDcrReady, SI-LogIngest.ps1); the post below runs as before
+            $_dcrSync = Sync-SIAuditDcrAfterSchema -CreateOutput $_schemaOut -DcrName $auditDcr -AuthParams $authParams -ScopePrefix 'schema' -Location ([string]$global:SI_Location) -Log { param($m) Write-SIInfo $m }
+            if (-not $_dcrSync.Ready) { Write-SIInfo ('audit rule  : DCR {0} is not ready -- {1}; the rows are posted as before' -f $auditDcr, $_dcrSync.Why) }
             # Re-scope-filter post-create so Post-* resolves to the local-scope DCR.
-            $global:AzDceDetails = Get-SIDceList @authParams -Verbose:$false 4>$null
-            $global:AzDcrDetails = Get-SIDcrList @authParams -Verbose:$false 4>$null
-            if (Get-Command Apply-SIDcrScopeFilter -ErrorAction SilentlyContinue) {
-                Apply-SIDcrScopeFilter -Scope 'schema-post-create' -DcrName $auditDcr -DceName $global:SI_DceName `
-                                       -SubscriptionId $global:SI_AzSubscriptionId `
-                                       -DceResourceGroup $global:SI_DceResourceGroup `
-                                       -DcrResourceGroup $global:SI_DcrResourceGroup
-            }
 
             $payload = @($auditRows)
             # a Linux container has no COMPUTERNAME, and an empty value fails the parameter binding

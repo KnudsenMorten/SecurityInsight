@@ -42,6 +42,9 @@ function Get-SIDataBuildFilter {
               kind exists (not retired) -- the collection of a stopped run beside the newer one (the "two collections in one
               run" of 2026-11-12, 34,261 s of views at a large install); no page could ever show it.
         A database without the verdict table / the mark: that part is off (every complete collection is built, as before).
+        3.1.66 THE BUILD SCOPE (Set-SIDataBuildScope): 'newest' (the run) adds "and no newer trusted complete collection of its
+        kind" -- the run builds the newest collection only; 'one' adds "and it is collection N" (the data sync's idle mode, one
+        collection at a time); 'all' (the default) adds nothing.
         -Alias: the outer alias of sidata.Collection ('' = the table itself, unaliased).
     #>
     param([string]$Alias = '')
@@ -49,14 +52,59 @@ function Get-SIDataBuildFilter {
     $out = ''
     $untrusted = { param($a) "EXISTS (SELECT 1 FROM sidata.CollectionTrust AS bt WHERE bt.CollectionTime = $a.CollectionTime AND bt.Grain = $a.Kind AND bt.Trusted = 0)" }
     if ($script:SIDataBuildTrustReady) { $out += ' AND NOT ' + (& $untrusted $o) }
+    $newerTrusted = Get-SIDataNewerTrustedSql -Alias $o
     if ($script:SIDataBuildViewsReady) {
-        $newerTrusted = "EXISTS (SELECT 1 FROM sidata.Collection AS bn WHERE bn.Kind = $o.Kind AND bn.Status = N'Complete' AND bn.CollectionTime > $o.CollectionTime"
-        if ($script:SIDataBuildRetiredReady) { $newerTrusted += ' AND bn.RetiredAt IS NULL' }
-        if ($script:SIDataBuildTrustReady) { $newerTrusted += ' AND NOT ' + (& $untrusted 'bn') }
-        $newerTrusted += ')'
         $out += " AND NOT ($o.ViewsReadyAt IS NULL AND $newerTrusted)"
     }
-    $out
+    $out + (Get-SIDataBuildScopeFilter -Alias $o -NewerTrusted $newerTrusted)
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+#  3.1.66 S0-7 (consensus plan, owner 2026-12-01 "stability is core") THE RUN BUILDS THE NEWEST COLLECTION ONLY. Every build
+#  step's "which collections are pending" query appends Get-SIDataBuildFilter -- so the data sync sets the scope 'newest' at its
+#  start: the views' data, the departments, the counted twins, the per-collection summaries, What changed (the newest pair),
+#  the pivots, the prepared context, the fold, the Summary groupings, the remediations and the key figures are built for the
+#  newest trusted complete collection only. An OLDER collection that is pending (an asset merge cleared its marks, a release
+#  added a read model, a backfill) keeps its published state and is built by the data sync's IDLE MODE (SI-DataSyncIdle.ps1),
+#  one collection at a time, oldest first: scope 'one'. Every other caller (the update's key figures, the tests) keeps 'all'.
+#  Per process, as the rule's parts above.
+# ---------------------------------------------------------------------------------------------------------------------
+$script:SIDataBuildScope = 'all'
+$script:SIDataBuildScopeId = 0
+
+function Get-SIDataNewerTrustedSql {
+    <# "A NEWER trusted complete collection of its kind exists (not retired)" for alias -Alias (sidata.Collection or its outer
+       alias) -- the rule's parts the database carries (Set-SIDataBuildReady). An OLDER collection is one for which it holds. #>
+    param([Parameter(Mandatory)][string]$Alias)
+    $o = $Alias.TrimEnd('.')
+    $t = "EXISTS (SELECT 1 FROM sidata.Collection AS bn WHERE bn.Kind = $o.Kind AND bn.Status = N'Complete' AND bn.CollectionTime > $o.CollectionTime"
+    if ($script:SIDataBuildRetiredReady) { $t += ' AND bn.RetiredAt IS NULL' }
+    if ($script:SIDataBuildTrustReady) { $t += ' AND NOT EXISTS (SELECT 1 FROM sidata.CollectionTrust AS bt WHERE bt.CollectionTime = bn.CollectionTime AND bt.Grain = bn.Kind AND bt.Trusted = 0)' }
+    $t + ')'
+}
+
+function Set-SIDataBuildScope {
+    <# The build scope for this process: 'all' (as before), 'newest' (the run), 'one' with -CollectionId (the idle mode). #>
+    param([ValidateSet('all', 'newest', 'one')][string]$Scope = 'all', [long]$CollectionId = 0)
+    if ($Scope -eq 'one' -and $CollectionId -le 0) { throw 'the build scope ''one'' needs -CollectionId' }
+    $script:SIDataBuildScope = $Scope
+    $script:SIDataBuildScopeId = $(if ($Scope -eq 'one') { $CollectionId } else { 0 })
+}
+
+function Get-SIDataBuildScope {
+    <# The build scope in force: 'all' | 'newest' | 'one'. #>
+    $script:SIDataBuildScope
+}
+
+function Get-SIDataBuildScopeFilter {
+    <# PURE (but for the scope in force). The text the scope adds for alias -Alias: '' for 'all'; for 'newest' "and no newer
+       trusted complete collection of its kind" (-NewerTrusted: Get-SIDataBuildFilter's own subquery); for 'one' the collection id. #>
+    param([Parameter(Mandatory)][string]$Alias, [Parameter(Mandatory)][string]$NewerTrusted)
+    switch ($script:SIDataBuildScope) {
+        'newest' { return " AND NOT $NewerTrusted" }
+        'one'    { return (' AND {0}.CollectionId = {1}' -f $Alias, [long]$script:SIDataBuildScopeId) }
+        default  { return '' }
+    }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

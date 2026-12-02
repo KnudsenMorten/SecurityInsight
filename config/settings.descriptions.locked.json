@@ -92,8 +92,9 @@
     "SI_Bootstrap_ScheduleSchemaDiscovery": "Cron schedule (UTC) for the schema-discovery container job; defaults to Sundays at 03:00.",
     "SI_Bootstrap_SkipImageBuild": "When on, container setup skips building the container image and reuses the image already in the registry; off by default.",
     "SI_Bootstrap_SqlServiceObjective": "The Pro database's size (Azure SQL service objective, S1 to S12) that setup and every update keep, also when it is smaller than the product's; empty = the product's rule (Standard S3).",
-    "SI_Bootstrap_WebAppCpu": "The web app's CPU (0.5 to 4, in steps of 0.25) that every update keeps, also when it is smaller than the product's; empty = the product's size (2 CPU / 4 GiB).",
-    "SI_Bootstrap_WebAppMemory": "The web app's memory (for example 4Gi) that every update keeps; empty = twice the CPU.",
+    "SI_Bootstrap_WebAppCpu": "The web app's CPU (0.5 to 4, in steps of 0.25) that every update keeps, also when it is smaller than the product's; empty = the product's size (1 CPU / 2 GiB).",
+    "SI_Bootstrap_WebAppMemory": "The web app's memory (for example 2Gi) that every update keeps; empty = twice the CPU.",
+    "WebAppAlwaysOn": "Whether the web app runs around the clock (true: one replica always) or starts on demand (false: no replica while nobody uses it; the first page after a quiet time takes a little longer). Every update applies it and records it on the app as the tag invardia-webapp-alwayson.",
     "SI_Bootstrap_UseKEDA": "When on, collection engines run as queue-driven workers that scale from zero with the amount of work instead of one scheduled job each; risk analysis is unaffected.",
     "SI_Bootstrap_UseManagedIdentity": "Container setup signs the jobs in as one user-assigned managed identity (the default unless the configuration carries a client secret).",
     "SI_CmdbCsvPath": "Full path to your CMDB export CSV when it is kept outside the SecurityInsight folder; when empty, the CSV is looked for in the CMDB provider folder.",
@@ -1349,8 +1350,8 @@
     "SI_Bootstrap_SqlServiceObjective": {
       "label": "Pro database size",
       "purpose": "The size (Azure SQL service objective) of the Pro database. Allowed values: S1, S2, S3, S4, S6, S7, S9, S12. Empty = the product's rule.",
-      "defaultText": "Empty: the product's rule -- Standard S3 for every install, raised to it when smaller, never lowered.",
-      "effect": "Every update sets the Pro database to this size, raising or LOWERING it, by one online change (no data loss; open connections reconnect once). Never below S1. A database on Premium, vCore or in an elastic pool is left as it is. The identity database is not affected: it stays S1. A smaller size costs less but makes pages and the nightly writes slower.",
+      "defaultText": "Empty: the product's rule -- a new install gets S2 (small tenant) or S3; an update never raises a tier, and lowers a small install's database to S2 only when its 7-day load fits.",
+      "effect": "Every update sets the Pro database to this size, raising or LOWERING it, by one online change (no data loss; open connections reconnect once). Never below S1. A database on Premium, vCore or in an elastic pool, or tagged invardia-sql-tier-pin, is left as it is. The identity database is not affected (it is S0). A smaller size costs less but makes pages and the nightly writes slower.",
       "whenToChange": "Only when support advises it -- for example S2 for a small install whose database is mostly idle.",
       "advanced": true,
       "group": "Sign-in & Azure resources"
@@ -1358,9 +1359,9 @@
     "SI_Bootstrap_WebAppCpu": {
       "label": "Web app CPU",
       "purpose": "The CPU of the web app's own container: 0.5 to 4, in steps of 0.25. Empty = the product's size.",
-      "defaultText": "Empty: the product's size, 2 CPU / 4 GiB.",
+      "defaultText": "Empty: the product's size, 1 CPU / 2 GiB.",
       "effect": "Every update sets the web app to this CPU, raising or lowering it, with memory twice the CPU unless Web app memory says otherwise. The sign-in front next to it keeps its own 0.25 CPU / 0.5 GiB; together they stay within 4 CPU / 8 GiB.",
-      "whenToChange": "Only when support advises it -- the web app normally uses a small part of 2 CPU.",
+      "whenToChange": "Only when support advises it -- the web app normally uses a small part of 1 CPU.",
       "unit": "CPU",
       "advanced": true,
       "group": "Sign-in & Azure resources"
@@ -1368,10 +1369,19 @@
     "SI_Bootstrap_WebAppMemory": {
       "label": "Web app memory",
       "purpose": "The memory of the web app's own container, for example 4Gi. Empty = twice the web app's CPU.",
-      "defaultText": "Empty: twice the CPU (4 GiB with the product's 2 CPU).",
+      "defaultText": "Empty: twice the CPU (2 GiB with the product's 1 CPU).",
       "effect": "Every update sets the web app to this memory. Azure takes memory as twice the CPU, so a memory set alone also sets the CPU to half of it.",
       "whenToChange": "Rarely; set Web app CPU instead.",
       "unit": "GiB",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "WebAppAlwaysOn": {
+      "label": "Web app runs around the clock",
+      "purpose": "Whether the web app keeps one replica running at all times (true) or starts when someone opens it (false).",
+      "defaultText": "Empty: the product's choice -- around the clock (one replica always) in this release.",
+      "effect": "Every update sets the web app's minimum replicas to 1 (true) or 0 (false, with a rule that starts a replica on the first request) and records the choice on the app (tag invardia-webapp-alwayson). On demand costs less; the first page after a quiet time takes a little longer while the web app starts.",
+      "whenToChange": "When the web app is used only now and then and a slower first page is acceptable.",
       "advanced": true,
       "group": "Sign-in & Azure resources"
     },
@@ -2260,6 +2270,15 @@
       "advanced": false,
       "group": "Sign-in & Azure resources"
     },
+    "SI_Update_ForceNamedOnly": {
+      "label": "Forced updates only when named",
+      "purpose": "Whether this installation follows a forced update from Invardia only when the update's reason names this installation or says all. A forced update cancels the pipeline run that is going, installs the version at once and starts a full run; for the largest installations, whose runs take a day, that is done only when they are named.",
+      "defaultText": "Off: a forced update is followed (it never overrides Pro updates from Invardia when that is off).",
+      "effect": "On: a forced update that does not name this installation (or say all) is not followed; the updater job reports that it was not updated and why, and the installation takes the version with its next normal update.",
+      "whenToChange": "Turn it on for an installation whose pipeline run takes most of a day, so a forced update never cancels it unless it is named.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
     "SI_Update_RenameDisplayNames": {
       "label": "Rename to the agreed names",
       "purpose": "Whether the update gives this installation's directory objects the names a new installation gets: the engine's application \"SecurityInsight Engine\", the web app's sign-in application \"SecurityInsight\" and the SQL admin group shown as \"SecurityInsight SQL admins\". Only SecurityInsight's earlier names are renamed; a name you chose is kept. Each object is renamed once, read back, and put back if the rename does not take. Azure resources keep their names.",
@@ -2593,6 +2612,25 @@
       "advanced": true,
       "unit": "days",
       "group": "Data & retention"
+    },
+    "SI_Data_SummaryGroupsFromChanges": {
+      "label": "Summary groups from what changed",
+      "purpose": "How the nightly data sync builds the grouped Summary rows: only the groups a changed finding stands in (the default), or every group.",
+      "defaultText": "On -- only the groups a changed finding stands in are worked out again",
+      "effect": "On: only the groups a new, gone or changed finding stands in are worked out again, each in full; every other group keeps its rows from the collection before; the totals are checked before anything is written and any doubt builds every group. Off: every group is worked out again every run (slower at a large install). What the pages show is the same either way.",
+      "whenToChange": "Keep on. Off only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention",
+      "hint": "On = only the groups a changed finding stands in are worked out again. Off = every group, every run.",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ],
+      "valueLabels": {
+        "on": "On: work out only the groups that changed",
+        "off": "Off: work out every group"
+      }
     },    "SI_Data_ChangedSet": {
       "label": "Build the data from what changed",
       "purpose": "How the nightly data sync builds a collection: from what changed since the published collection (the default), or in full.",
@@ -6324,6 +6362,7 @@
         "SI_LicenseRequest_ContactEmail",
         "SI_InvardiaUpdate_Enabled",
         "SI_InvardiaUpdate_HoldMicrosoftContent",
+        "SI_Update_ForceNamedOnly",
         "SI_Update_RenameDisplayNames",
         "SI_UpdateRing",
         "SI_Telemetry_Enabled",

@@ -794,10 +794,22 @@ if ($useQueue) {
     if ($partLeaseSeconds -lt 120) { $partLeaseSeconds = 120 }; if ($partLeaseSeconds -gt 3600) { $partLeaseSeconds = 3600 }
     $partBeat = $null
     $msg = Get-SINextWorkItem -Context $kctx -QueueName $queueName -VisibilityTimeoutSeconds $partLeaseSeconds
+    # 3.1.66: a worker the producer runs itself (Invoke-SICollectProducerDrain) says what it did in SI_QUEUE_RESULT_FILE
+    $drainResult = [string](Get-OptionalEnv 'SI_QUEUE_RESULT_FILE' '')
     if (-not $msg) {
+        if ($drainResult) { try { [IO.File]::WriteAllText($drainResult, 'empty') } catch { } }
         Write-Host '[trigger] queue empty -- nothing to do, exiting cleanly.'
         exit 0
     }
+    # 3.1.66 R-1 (release review B): a worker the producer runs itself leaves a part that was handed out before (it failed
+    # once somewhere) to the queue-scaled workers -- it gives the part back at once and says so; the producer stops taking parts
+    if ($drainResult -and [int]$msg.DequeueCount -gt 1) {
+        try { $null = Update-SIWorkItemLease -Context $kctx -QueueName $queueName -Id ([string]$msg.Id) -PopReceipt ([string]$msg.PopReceipt) -VisibilityTimeoutSeconds 0 -RawText ([string]$msg.RawText) } catch { }
+        try { [IO.File]::WriteAllText($drainResult, ('retried: part {0} was handed out {1} times' -f ([int]$msg.Payload.ShardIndex + 1), [int]$msg.DequeueCount)) } catch { }
+        Write-Host ('[trigger] part {0} was handed out before ({1} times) -- it is left to the queue-scaled workers' -f ([int]$msg.Payload.ShardIndex + 1), [int]$msg.DequeueCount)
+        exit 0
+    }
+    if ($drainResult) { try { [IO.File]::WriteAllText($drainResult, 'part') } catch { } }
     # A shard that has failed its worker this many times will fail the next one too. It is PARKED in
     # '<queue>-poison' with its original text (re-queue it once the cause is fixed), not retried for
     # ever and not dropped. The run is marked failed so the missing shard is visible.
@@ -1159,7 +1171,7 @@ if ($useQueue -and $queueMessageId -and ($orchExit -eq 0 -or $null -eq $orchExit
 # producer's failure.
 if ($producerDiscovers -and ($orchExit -eq 0 -or $null -eq $orchExit)) {
     # #720: how far the hand-over got -- a failure after the manifest marks the parts no worker will get as failed
-    $pParts = 0; $pQueued = 0; $pManifest = $false; $pKey = ''; $pCt = $null; $pStore = $null
+    $pParts = 0; $pQueued = 0; $pManifest = $false; $pKey = ''; $pCt = $null; $pStore = $null; $pDrain = $false
     try {
         $ri = $global:SI_CollectRunInfo
         if (-not $ri -or -not $ri.RunId) { throw 'the engine did not report its run' }
@@ -1199,6 +1211,7 @@ if ($producerDiscovers -and ($orchExit -eq 0 -or $null -eq $orchExit)) {
             $pQueued = $i + 1
         }
         Write-Host ('[producer] {0} part(s) queued on {1} (run {2})' -f $parts, $pq, $ri.RunId)
+        $pDrain = $true
     } catch {
         $pErr = $_.Exception.Message
         Write-Warning ('[producer] the parts could not be queued: {0}' -f $pErr)
@@ -1213,6 +1226,35 @@ if ($producerDiscovers -and ($orchExit -eq 0 -or $null -eq $orchExit)) {
             }
             & $endRunNotComplete $pFail $(if ($ri -and $ri.RunId) { [string]$ri.RunId } else { '' }) $pCt
         } catch { Write-Warning ('[producer] the failed hand-over could not be recorded: {0}' -f $_.Exception.Message) }
+    }
+    # 3.1.66 (moved on purpose 2026-12-01: owner 'if they block time let them go too'): the producer works on the parts itself
+    # while the queue-scaled workers start (Invoke-SICollectProducerDrain) -- the SAME worker: this entry point as a queue
+    # worker, a child process per part, the part taken from the same queue (one worker per part). What discovery held is
+    # let go first (it is handed over already).
+    if ($pDrain) {
+        if (-not (Get-Command -Name Invoke-SICollectProducerDrain -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'engine/_shared/SI-CollectParts.ps1') }
+        $global:SIRecordCaptureState = $null; $global:SI_DiscoverStream = $null; [System.GC]::Collect()
+        # 3.1.66 M4: each part's worker is a WATCHED child (Invoke-SIWatchedChild): killed out of memory or ended with an error, it
+        # fails only its part (the part goes back to the queue for a queue-scaled worker); with no sign of life for the window
+        # (the queue's hold on a part, or three times the longest quiet stretch measured so far) it is stopped and abandoned
+        $dq = @{ Quiet = 0.0 }
+        $partLease = [double](Get-OptionalEnv 'SI_QUEUE_PART_LEASE_SECONDS' 0); if ($partLease -le 0) { $partLease = 600; if (Get-Command -Name Get-SIWorkItemLeaseSeconds -ErrorAction SilentlyContinue) { $partLease = [double](Get-SIWorkItemLeaseSeconds) } }
+        $null = Invoke-SICollectProducerDrain -RunWorker {
+            $resF = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('si-drain-{0}.txt' -f [guid]::NewGuid().ToString('N')))
+            $vars = @{ SI_ROLE = 'worker'; SI_TRIGGER_FROM_QUEUE = '1'; SI_PRODUCER_DISCOVERS = ''; SI_COLLECT_PHASE = ''; SI_QUEUE_RESULT_FILE = $resF }
+            # 3.1.66 R-1: the child's .NET heap is held below what the container has left, so a part that needs more fails ALONE
+            $mem = Get-SIContainerMemory; $heap = 0L; if ($mem) { $heap = Get-SIWatchedChildHeapLimit -Limit $mem.Limit -Used $mem.Used }
+            $c = Invoke-SIWatchedChild -Command "& '/app/container/Start-SIInContainer.ps1'" -Env $vars -HeapLimitBytes $heap -WindowSeconds (Get-SIWatchedChildWindow -FloorSeconds $partLease -LongestQuietSeconds $dq.Quiet)
+            if ($c.LongestQuietSeconds -gt $dq.Quiet -and $c.Outcome -eq 'exited') { $dq.Quiet = [double]$c.LongestQuietSeconds }
+            $r = ''; if (Test-Path -LiteralPath $resF) { $r = ([IO.File]::ReadAllText($resF)).Trim(); Remove-Item -LiteralPath $resF -Force -ErrorAction SilentlyContinue }
+            if ($c.Outcome -eq 'abandoned') { return ('abandoned: ' + $c.Why) }
+            if ($c.Outcome -ne 'exited') { return ('crashed: the worker did not start ({0})' -f $c.Why) }
+            if ($r -like 'retried*') { return $r }
+            if ($c.MemoryFailure) { return ('crashed: out of memory in the worker (exit code {0}) -- this job takes no more parts' -f $c.ExitCode) }
+            if ($r -eq 'part' -and $c.ExitCode -ne 0) { return ('crashed: exit code {0}' -f $c.ExitCode) }
+            if ($r -eq '' -and $c.ExitCode -ne 0) { return ('crashed: exit code {0} before it took a part' -f $c.ExitCode) }
+            $r
+        } -Log { param($m) Write-Host $m }
     }
 }
 

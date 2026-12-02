@@ -803,7 +803,9 @@ public abstract class CollectionPageModel : PageModel
             if (r is null) return NotFound(Error ?? Notice ?? "nothing to export");
             var (plan, page) = r.Value;
             var cols = DisplayColumns.Count > 0 ? DisplayColumns : Visible(plan.Spec);
-            var name = ExportName + (Current is null ? "" : "-" + Current.CollectionId) + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + "Z.csv";
+            // 3.1.66 an earlier collection a merge changed that is not rebuilt yet: a CSV has no Export sheet, so its name says it
+            var rebuildPart = await SI.Management.Web.Collection.RebuildMarkView.CsvNamePartAsync(HttpContext.RequestServices.GetService<SI.Management.Web.Collection.IRebuildMarks>(), Current?.CollectionId, ct);
+            var name = ExportName + (Current is null ? "" : "-" + Current.CollectionId) + rebuildPart + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + "Z.csv";
             return await CsvExport.FileAsync(name, SI.Management.Core.ProData.DataColumnKeys.UniqueTitles(cols).ToList(), async sink =>
             {
                 // machine-readable: numbers invariant, no grouping, "." decimal -- whatever the viewer's regional format

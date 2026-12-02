@@ -11,6 +11,8 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    # framework TEST-PROGRESS-1: a progress line every 30 s while the suite works (no longer a hang override)
+    . (Join-Path $PSScriptRoot '_SITestProgress.ps1'); Start-SITestProgress -Suite 'SIv3-CiBuildSpeedThreads'
     . (Join-Path $PSScriptRoot '_SIv3CiBuildSpeedSetup.ps1')
 }
 

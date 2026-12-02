@@ -345,7 +345,7 @@ else
     <section class="card" aria-labelledby="h-lifecycle" data-ci-lifecycle>
         @{
             // counted over EVERY finding of the CI (never one page); a reader that does not count says what its page holds
-            var lc = gr.FindingCounts ?? new CiFindingCounts(gr.FindingsSkip + gr.Findings.Count, gr.Findings.Count(f => f.Status is "open" or "reopened"), gr.Findings.Count(f => f.Overdue));
+            var lc = gr.FindingCounts ?? new CiFindingCounts(gr.FindingsSkip + gr.Findings.Count, gr.Findings.Count(f => f.Status is "open" or "reopened" && !f.Excluded), gr.Findings.Count(f => f.Overdue));
             var lPage = gr.FindingsSkip / CiGraphSql.FindingsPageSize + 1;
         }
         <h2 id="h-lifecycle" data-lifecycle-total="@lc.Total">Findings and their lifecycle: @Fmt.Int(lc.Total) in all (@Fmt.Int(lc.Open) open, @Fmt.Int(lc.Overdue) overdue)</h2>

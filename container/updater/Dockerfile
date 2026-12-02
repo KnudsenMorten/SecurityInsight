@@ -66,6 +66,9 @@ COPY pro-management/deploy/SI-ManagementSignInCredential.ps1 /si/pro-management/
 # #1270 the control-plane values (setup/_shared/SI-ControlPlaneValues.ps1): SI_UPDATER_SETTINGS is written with SI's ONE
 # setting writer and checked by the settings catalog -- those two files and the catalog, not the whole settings layer
 COPY engine/pro-settings/SI-Settings.ps1 engine/pro-settings/SI-ProSettingWrite.ps1 /si/engine/pro-settings/
+# a forced update cancels the running run from inside the install (setup\_shared\SI-StopRunAndUpdate.ps1): its audit rows
+COPY engine/pro-settings/SI-Audit.ps1 /si/engine/pro-settings/
+COPY config/audit-actions.locked.json /si/config/
 COPY config/settings.catalog.locked.json /si/config/
 # ... and SI_UPDATER_OUTPUTS: the output column writer (the web app's own statement), the output maps and the data-out
 # catalog the allow-list is derived from -- not the data model's other templates

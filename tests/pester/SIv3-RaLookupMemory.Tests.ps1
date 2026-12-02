@@ -52,6 +52,9 @@ BeforeAll {
         $script:_CrossDomainBucketCoalesce = @()
         $script:Reads = New-Object System.Collections.Generic.List[string]
         $script:Errs = @()
+        # moved on purpose 2026-12-01 (3.1.66): owner 'are there more findings that kills time unneccassary' -- the release
+        # runs only under memory pressure; these #711 tests hold what it does THEN (memory at 90 % of the limit)
+        $script:RALookupMemoryProbe = { @{ Used = 90L; Limit = 100L } }
     }
     function script:Use-Lookup([string]$Name) {
         # what a report does with its lookup: read it (cached), index it for a slice's keys, keep its inline text
@@ -123,6 +126,69 @@ Describe 'a lookup is kept for the reports that use it, never for the whole run'
         $call = $src.IndexOf('Start-RALookupCacheReport', $loop)
         $call | Should -BeGreaterThan $loop
         $call | Should -BeLessThan $src.IndexOf('$inc = Resolve-ReportInclude -Item $includeItem', $loop) -Because 'before the report reads anything'
+    }
+}
+
+Describe '3.1.66 the lookups are let go only under memory pressure (a stated share of the container''s limit)' {
+    # moved on purpose 2026-12-01 (3.1.66): owner 'are there more findings that kills time unneccassary'
+    BeforeEach { Reset-State }
+    AfterEach { $global:SI_RA_LookupReleasePercent = $null }
+
+    It 'the threshold: 60 % of the limit by default; a setting 10-95 overrides; anything else = the default' {
+        Get-RALookupMemoryReleasePercent -Value $null | Should -Be 60
+        Get-RALookupMemoryReleasePercent -Value '75' | Should -Be 75
+        Get-RALookupMemoryReleasePercent -Value 5 | Should -Be 60
+        Get-RALookupMemoryReleasePercent -Value 99 | Should -Be 60
+        Get-RALookupMemoryReleasePercent -Value 'x' | Should -Be 60
+    }
+    It 'BELOW the threshold nothing is let go: a lookup used by a report three reports back is NOT read again, and its rows are the same rows' {
+        $script:RALookupMemoryProbe = { @{ Used = 30L; Limit = 100L } }
+        $s = Start-RALookupCacheReport; $a1 = Use-Lookup 'A'
+        $s.Pressure | Should -BeFalse
+        $null = Start-RALookupCacheReport; $null = Use-Lookup 'B'
+        $s3 = Start-RALookupCacheReport; $null = Use-Lookup 'C'
+        $s3.Released | Should -Be 0
+        $s4 = Start-RALookupCacheReport
+        $s4.Released | Should -Be 0
+        $a2 = Use-Lookup 'A'
+        @($script:Reads | Where-Object { $_ -match 'lookup-A' }).Count | Should -Be 1 -Because 'kept: read once for the run'
+        # the report gets the same rows either way: the rows kept equal the rows a fresh read gives
+        $script:RALookupMemoryProbe = { @{ Used = 99L; Limit = 100L } }
+        $null = Start-RALookupCacheReport; $null = Start-RALookupCacheReport; $null = Start-RALookupCacheReport
+        $script:_HybridRowsCache.ContainsKey($a2.CacheKey) | Should -BeFalse -Because 'under pressure A (not used by the report before) is let go'
+        $a3 = Use-Lookup 'A'
+        @($script:Reads | Where-Object { $_ -match 'lookup-A' }).Count | Should -Be 2
+        $j = { param($r) (@($r.Rows) | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_._peerKey, $_.peer_ci_id, $_.peer_tier, $_.peer_cmdb_id, $_.peer_rf_p }) -join "`n" }
+        (& $j $a2) | Should -Be (& $j $a3)
+        (& $j $a1) | Should -Be (& $j $a3)
+    }
+    It 'AT or ABOVE the threshold (and when the memory cannot be read) the lookups the previous report did not use are let go, as before' {
+        foreach ($probe in @({ @{ Used = 60L; Limit = 100L } }, { @{ Used = 95L; Limit = 100L } }, { $null })) {
+            Reset-State
+            $script:RALookupMemoryProbe = $probe
+            $null = Start-RALookupCacheReport; $null = Use-Lookup 'A'
+            $null = Start-RALookupCacheReport; $null = Use-Lookup 'B'
+            $s = Start-RALookupCacheReport
+            $s.Pressure | Should -BeTrue
+            $s.Released | Should -Be 1
+        }
+    }
+    It 'the decision follows the setting (the measured share against the stated threshold)' {
+        $global:SI_RA_LookupReleasePercent = '80'
+        $script:RALookupMemoryProbe = { @{ Used = 70L; Limit = 100L } }
+        $null = Start-RALookupCacheReport; $null = Use-Lookup 'A'
+        $null = Start-RALookupCacheReport; $null = Use-Lookup 'B'
+        (Start-RALookupCacheReport).Released | Should -Be 0
+        $script:RALookupMemoryProbe = { @{ Used = 81L; Limit = 100L } }
+        $r = Start-RALookupCacheReport
+        $r.Pressure | Should -BeTrue
+        [int]$r.Percent | Should -Be 81
+    }
+    It 'the reading of this process: a limit and a use above zero' {
+        $m = Get-RAMemoryUse
+        $m | Should -Not -BeNullOrEmpty
+        $m.Limit | Should -BeGreaterThan 0
+        $m.Used | Should -BeGreaterThan 0
     }
 }
 

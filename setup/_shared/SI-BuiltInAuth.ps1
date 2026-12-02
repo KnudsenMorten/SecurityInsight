@@ -585,6 +585,95 @@ function Invoke-SIBuiltInAuthTokenStoreReady {
     & $out $false $uri
 }
 
+# ============================================================================ 4b. THE APP'S REVISION IS READY BY ITS REPLICAS
+# EPS lab finding (2026-11-29): an authConfigs PUT while the web app's first revision was still provisioning changed that
+# revision in place -> ImagePullBackOff -> ActivationFailed -> 503. The revision's healthState alone is not enough: the OLD pod
+# reads Healthy while the changed pod is still pulling. So before the first write, the app's latest revision must be the
+# ready one, provisioned, not unhealthy, and EVERY replica running with every container ready. A replica whose container
+# cannot start (ImagePullBackOff / ErrImagePull / CrashLoopBackOff) or a failed revision: that revision is restarted ONCE,
+# then waited for again; still broken = stop, nothing changed, "run the install again".
+
+$script:SIBuiltInAuthBrokenContainer = '(?i)ImagePullBackOff|ErrImagePull|CrashLoopBackOff|CreateContainerConfigError|InvalidImageName'
+
+function Get-SIBuiltInAuthReplicaState {
+    <#
+        PURE. One revision's readiness from what was read: -App (the app), -Revision (its latest revision), -Replicas (the
+        replicas list answer, or $null when it could not be read). @{ Ready; Broken; Why }.
+        Zero replicas of a provisioned, ready revision = scaled to zero (nothing is starting): ready.
+    #>
+    param($App, $Revision, $Replicas, [bool]$ReplicasRead = $true)
+    $latest = [string](Get-SIBuiltInAuthProp $App @('properties', 'latestRevisionName'))
+    $readyName = [string](Get-SIBuiltInAuthProp $App @('properties', 'latestReadyRevisionName'))
+    $r = { param([bool]$Ready, [bool]$Broken, [string]$Why) [pscustomobject]@{ Ready = $Ready; Broken = $Broken; Why = $Why } }
+    if (-not $latest) { return (& $r $true $false '') }
+    if (-not $Revision) { return (& $r $false $false ('its revision {0} could not be read' -f $latest)) }
+    $prov = [string](Get-SIBuiltInAuthProp $Revision @('properties', 'provisioningState'))
+    $health = [string](Get-SIBuiltInAuthProp $Revision @('properties', 'healthState'))
+    $running = [string](Get-SIBuiltInAuthProp $Revision @('properties', 'runningState'))
+    if ($prov -match '^(?i)Failed$' -or $running -match '^(?i)Failed$') { return (& $r $false $true ('its revision {0} failed to start ({1})' -f $latest, $(if ($running) { $running } else { $prov }))) }
+    $reps = @()
+    if ($ReplicasRead) { $reps = @(@(Get-SIBuiltInAuthProp $Replicas @('value')) | Where-Object { $null -ne $_ }) }
+    foreach ($rep in $reps) {
+        foreach ($c in @(Get-SIBuiltInAuthProp $rep @('properties', 'containers'))) {
+            if ($null -eq $c) { continue }
+            $txt = ('{0} {1}' -f [string](Get-SIBuiltInAuthProp $c @('runningState')), [string](Get-SIBuiltInAuthProp $c @('runningStateDetails')))
+            if ($txt -match $script:SIBuiltInAuthBrokenContainer) { return (& $r $false $true ('its revision {0}: the container {1} cannot start ({2})' -f $latest, [string](Get-SIBuiltInAuthProp $c @('name')), $Matches[0])) }
+        }
+    }
+    if ($latest -ne $readyName) { return (& $r $false $false ('its revision {0} is not ready yet' -f $latest)) }
+    if ($prov -and $prov -notmatch '^(?i)Provisioned$') { return (& $r $false $false ('its revision {0} is {1}' -f $latest, $prov)) }
+    if ($health -match '^(?i)Unhealthy$') { return (& $r $false $false ('its revision {0} is Unhealthy' -f $latest)) }
+    if (-not $ReplicasRead) {
+        # the replicas could not be read: the revision's own state decides (as before this check)
+        if ($health -and $health -notmatch '^(?i)Healthy$') { return (& $r $false $false ('its revision {0} is {1}, not Healthy' -f $latest, $health)) }
+        return (& $r $true $false '')
+    }
+    foreach ($rep in $reps) {
+        $rn = [string](Get-SIBuiltInAuthProp $rep @('name'))
+        $rs = [string](Get-SIBuiltInAuthProp $rep @('properties', 'runningState'))
+        if ($rs -and $rs -notmatch '^(?i)Running$') { return (& $r $false $false ('its revision {0}: the replica {1} is {2}' -f $latest, $rn, $rs)) }
+        foreach ($c in @(Get-SIBuiltInAuthProp $rep @('properties', 'containers'))) {
+            if ($null -eq $c) { continue }
+            if ("$(Get-SIBuiltInAuthProp $c @('ready'))" -notmatch '^(?i)true$') { return (& $r $false $false ('its revision {0}: the container {1} of the replica {2} is not ready yet' -f $latest, [string](Get-SIBuiltInAuthProp $c @('name')), $rn)) }
+        }
+    }
+    & $r $true $false ''
+}
+
+function Wait-SIBuiltInAuthRevisionReady {
+    <#
+        Waits until the container app's latest revision is ready by its replicas (Get-SIBuiltInAuthReplicaState) before a
+        write changes the app or its authConfig. A broken revision is restarted ONCE (POST .../revisions/<r>/restart) and
+        waited for again. NEVER THROWS. @{ Ok; Restarted; Why; Waited (tries) }. Ok = false: nothing may be changed.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$AppId,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$Tries = 36, [int]$PauseSeconds = 10,
+          [string]$AppApiVersion = $script:SIBuiltInAuthAppApi)
+    $base = $AppId.TrimEnd('/')
+    $restarted = $false; $why = ''
+    for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) {
+        try {
+            $app = & $Arm 'GET' ('{0}?api-version={1}' -f $base, $AppApiVersion) $null
+            $latest = [string](Get-SIBuiltInAuthProp $app @('properties', 'latestRevisionName'))
+            $rev = $null; $reps = $null; $repsRead = $true
+            if ($latest) {
+                $rev = & $Arm 'GET' ('{0}/revisions/{1}?api-version={2}' -f $base, $latest, $AppApiVersion) $null
+                try { $reps = & $Arm 'GET' ('{0}/revisions/{1}/replicas?api-version={2}' -f $base, $latest, $AppApiVersion) $null } catch { $repsRead = $false }
+            }
+            $st = Get-SIBuiltInAuthReplicaState -App $app -Revision $rev -Replicas $reps -ReplicasRead $repsRead
+            if ($st.Ready) { return [pscustomobject]@{ Ok = $true; Restarted = $restarted; Why = ''; Waited = $i } }
+            $why = $st.Why
+            if ($st.Broken) {
+                if ($restarted) { return [pscustomobject]@{ Ok = $false; Restarted = $true; Why = ('{0}, also after one restart -- nothing was changed; run the install again' -f $why); Waited = $i } }
+                $null = & $Arm 'POST' ('{0}/revisions/{1}/restart?api-version={2}' -f $base, $latest, $AppApiVersion) $null
+                $restarted = $true
+            }
+        } catch { $why = ('its revision could not be read ({0})' -f $_.Exception.Message) }
+        if ($i -lt $Tries) { & $Sleep $PauseSeconds }
+    }
+    [pscustomobject]@{ Ok = $false; Restarted = $restarted; Why = ('{0} after {1} s -- nothing was changed; run the install again' -f $why, ([Math]::Max(1, $Tries) * $PauseSeconds)); Waited = $Tries }
+}
+
 # ============================================================================================================== 5. THE CONVERGE
 
 function Invoke-SIBuiltInAuthConverge {
@@ -613,6 +702,8 @@ function Invoke-SIBuiltInAuthConverge {
           [int]$Tries = 6, [int]$PauseSeconds = 10, [int]$ProbeTries = 6,
           # a web app still busy with another operation (an image roll): waited for / retried this many times, -PauseSeconds apart
           [int]$BusyTries = 30,
+          # the web app's revision ready by its replicas before the first write: this many reads, -PauseSeconds apart
+          [int]$RevisionTries = 36,
           [string]$AuthApiVersion = $script:SIBuiltInAuthApi, [string]$AppApiVersion = $script:SIBuiltInAuthAppApi,
           [string]$StorageApiVersion = $script:SIBuiltInAuthStorageApi, [string]$RoleApiVersion = $script:SIBuiltInAuthRoleApi)
     $lines = New-Object System.Collections.Generic.List[string]
@@ -790,6 +881,11 @@ function Invoke-SIBuiltInAuthConverge {
             $lines.Add(('{0}: Microsoft''s built-in sign-in is in place (an 8-hour session; a request without a sign-in is refused)' -f $web))
             return (& $res $true 'in-place')
         }
+        # 0. nothing is changed while the web app's revision is still starting (its replicas ready -- not only the revision's
+        #    health: the old pod reads Healthy while the changed one still pulls its image)
+        $rw = Wait-SIBuiltInAuthRevisionReady -Arm $rawArm -AppId $AppId -Sleep $Sleep -Tries $RevisionTries -PauseSeconds $PauseSeconds -AppApiVersion $AppApiVersion
+        if ($rw.Restarted -and $rw.Ok) { $lines.Add(('{0}: the web app''s revision could not start its containers; it was restarted once and runs now' -f $web)) }
+        if (-not $rw.Ok) { $lines.Add(('{0}: Microsoft''s built-in sign-in was NOT set up -- the web app is not running yet: {1}' -f $web, $rw.Why)); return (& $res $false 'failed') }
         # 1. the secret (the identity's client id) -- every other secret kept
         $sv = ConvertTo-SIBuiltInAuthSecretValues (& $Arm 'POST' $listPath $null)
         $sp = Get-SIBuiltInAuthSecretPatch -App $app -IdentityClientId $id.ClientId -SecretValues $sv -Setting keep

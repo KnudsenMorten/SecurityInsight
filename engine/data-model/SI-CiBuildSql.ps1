@@ -189,7 +189,7 @@ $script:SICiBuildVersion = 15
 # 2026-11-28 (#1489): the build's phases are also written as rows of cfg.StepPhaseTime ('finish' split, the mark pass on its
 # own) -- measurement only, the same statements and CIs (SIv3-PhaseTimers): re-baselined, version unchanged. The review
 # follow-up hands the build's log to the peak writer (its one line when the Azure metrics cannot be read): re-baselined again.
-$script:SICiBuildLogicHash = '5b724b6bcc64b9d4e98f9eaec61aec241efdc2196ef4a5285a01cdff5751ccf4'
+$script:SICiBuildLogicHash = 'c188646537368d8ca8532359aea54f5f39c28f75d207d4695346ae372c64e6d9'
 # a CI's fields that change without the CI changing (left out of its content hash)
 # (#406 si_not_seen_days: the days since a not seen / retired CI was last seen -- it grows every day by itself)
 $script:SICiVolatileFields = @('si_collection_time', 'si_run_id', 'si_days_inactive', 'si_ci_action', 'si_last_seen', 'si_field_sources', 'si_not_seen_days')
@@ -2044,10 +2044,14 @@ IF OBJECT_ID('sidata.AssetIdHistory') IS NOT NULL
 DECLARE @fm INT = 0, @sm INT = 0;
 IF OBJECT_ID('sidata.CiFinding') IS NOT NULL
 BEGIN
-    UPDATE f SET CiId = x.IntoCiId
-    FROM sidata.CiFinding f JOIN @r x ON f.CiId = x.CiId
+    -- RUN-WEIGHT-1 (3.1.66): a moved row loses its stored content hash (it named the old CI), so the next swap works it out
+    -- from the row again -- no weekly full swap is needed to set it right
+    DECLARE @cfj NVARCHAR(MAX) = (SELECT CiId, IntoCiId FROM @r FOR JSON PATH);
+    DECLARE @cfSql NVARCHAR(MAX) = N'UPDATE f SET CiId = x.IntoCiId' + CASE WHEN COL_LENGTH(N'sidata.CiFinding', N'ContentHash') IS NOT NULL THEN N', ContentHash = NULL' ELSE N'' END + N'
+    FROM sidata.CiFinding f JOIN OPENJSON(@j) WITH (CiId NVARCHAR(64), IntoCiId NVARCHAR(64)) x ON f.CiId = x.CiId
     WHERE NOT EXISTS (SELECT 1 FROM sidata.CiFinding s WHERE s.CiId = x.IntoCiId AND s.FindingKey = f.FindingKey) /* one-statement-ok: only the merged twins of this build (@r) and their survivors */;
-    SET @fm = @@ROWCOUNT;
+    SET @n = @@ROWCOUNT;';
+    EXEC sys.sp_executesql @cfSql, N'@j NVARCHAR(MAX), @n INT OUTPUT', @j = @cfj, @n = @fm OUTPUT;
 END;
 IF OBJECT_ID('sidata.CiFindingState') IS NOT NULL
 BEGIN
@@ -2079,9 +2083,11 @@ IF OBJECT_ID('sidata.CiFinding') IS NOT NULL AND EXISTS (SELECT 1 FROM @r)
 BEGIN
     DECLARE @tot TABLE (CiId NVARCHAR(64) PRIMARY KEY, Score FLOAT, Weighted FLOAT, Cnt INT);
     DECLARE @hasState BIT = CASE WHEN OBJECT_ID('sidata.CiFindingState') IS NULL THEN 0 ELSE 1 END;
-    INSERT @tot SELECT f.CiId, SUM(ISNULL(f.RiskScore, 0)), SUM(ISNULL(f.WeightedRiskScore, 0)), COUNT(*)
+    -- a frozen finding (its asset disabled and left out by a setting: Excluded) is not counted open, as the data sync counts it
+    INSERT @tot SELECT f.CiId, SUM(ISNULL(f.RiskScore, 0)), SUM(ISNULL(f.WeightedRiskScore, 0)), SUM(CASE WHEN fz.Frozen IS NULL THEN 1 ELSE 0 END)
     FROM sidata.CiFinding f
     OUTER APPLY (SELECT TOP (1) 1 AS Closed FROM sidata.CiFindingState s WHERE @hasState = 1 AND s.OwnerKey = f.CiId AND s.FindingKey = f.FindingKey AND s.State = N'closed') cl
+    OUTER APPLY (SELECT TOP (1) 1 AS Frozen FROM sidata.CiFindingState z WHERE @hasState = 1 AND z.OwnerKey = f.CiId AND z.FindingKey = f.FindingKey AND z.Excluded = 1) fz
     WHERE f.CiId IN (SELECT IntoCiId FROM @r) AND ISNULL(f.ExemptionId, N'') = N'' AND cl.Closed IS NULL
     GROUP BY f.CiId /* one-statement-ok: only the merged twins of this build (@r) and their survivors */;
     UPDATE c SET RiskScore = t.Score, WeightedRiskScore = t.Weighted, OpenFindings = ISNULL(t.Cnt, 0)

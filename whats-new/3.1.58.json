@@ -1,0 +1,13 @@
+{
+  "version": "3.1.58",
+  "date": "2026-11-29",
+  "type": "fix-only",
+  "summary": "The Detailed risk reports and the data sync complete again.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Detailed reports and data sync",
+      "text": "On 3.1.57 the Detailed risk reports ended incomplete and the data sync after them stopped. Both are fixed. The last complete reports stayed published meanwhile, and the first run on 3.1.58 writes every report again."
+    }
+  ]
+}

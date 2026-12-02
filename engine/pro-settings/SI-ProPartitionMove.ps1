@@ -1487,17 +1487,14 @@ function Get-SIPartitionLeftSaveSql {
 #  Each step stops at the window's end or when an update wants to go; the next window goes on (the state is the database).
 # =====================================================================================================================
 
-$script:SIHistoryDaysDefault = 30
+# 3.1.67 HIST-NEWEST-1 (owner 2026-12-01 "prior we kept only 2 extra besides new" / "all incomplete must go"; replaces the 30
+# days of 2026-11-23): the history FOLLOWS THE KEPT COLLECTIONS -- nothing is kept frozen beyond the newest + 2
+$script:SIHistoryDaysDefault = 0
 
 function Read-SIHistoryPartitionDays {
-    <# The history window in days: $global:SI_Data_HistoryDays, else the solution setting (cfg.Setting), else 30 (the owner's
-       decision). 0 = the history follows the kept collections. Never throws. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, $Value = (Get-Variable -Name 'SI_Data_HistoryDays' -Scope Global -ValueOnly -ErrorAction SilentlyContinue))
-    $v = $Value
-    if ($null -eq $v -or "$v".Trim() -eq '') {
-        try { $v = & $Invoke "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.Setting') IS NOT NULL SELECT TOP (1) ValueJson FROM cfg.Setting WHERE Name = N'SI_Data_HistoryDays' AND Scope = N'solution';" @{} 'scalar' } catch { $v = $null }
-    }
-    if ($null -ne $v -and -not ($v -is [System.DBNull]) -and "$v" -match '^\s*"?(\d{1,5})"?\s*$') { return [int]$Matches[1] }
+    <# The history window in days: ALWAYS 0 = the history follows the kept collections (HIST-NEWEST-1). SI_Data_HistoryDays is
+       no longer read (-Value is kept so a caller's call stays valid). Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, $Value = $null)
     $script:SIHistoryDaysDefault
 }
 
@@ -1535,7 +1532,7 @@ function Get-SIHistoryMemberRemoveSql {
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 DECLARE @atv int = TRY_CONVERT(int, @At), @dw int = TRY_CONVERT(int, @Days);
-IF @dw IS NULL OR @dw < 0 SET @dw = 30;
+IF @dw IS NULL OR @dw < 0 SET @dw = 0;
 DECLARE @outcome nvarchar(32) = NULL, @detail nvarchar(400) = NULL, @ids nvarchar(400) = NULL, @n bigint = 0, @merged int = 0;
 DECLARE @pf int = (SELECT function_id FROM sys.partition_functions WHERE name = N'PF_SICollection');
 DECLARE @ps int = (SELECT data_space_id FROM sys.partition_schemes WHERE name = N'PS_SICollection');
@@ -2190,7 +2187,9 @@ function Invoke-SIHistoryMigrationStep {
         Invoke-SIDataHistory's result, or @{ Status = 'skipped'; Lines } when the history code is not there.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [datetime]$DeadlineUtc = ([datetime]::UtcNow.AddMinutes(10)), [scriptblock]$ShouldStop,
-          [scriptblock]$Log = { param($m) }, [long]$FirstSize = 5000)
+          [scriptblock]$Log = { param($m) }, [long]$FirstSize = 5000,
+          # 3.1.67 HIST-NEWEST-1 (review A M1): -NoRetire = no idle retire of the history (the UPDATER's bounded step: never there)
+          [switch]$NoRetire)
     try {
         if (-not (Get-Command -Name Invoke-SIDataHistory -ErrorAction SilentlyContinue)) {
             $hp = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'pro-data', '_shared', 'SI-DataHistory.ps1')
@@ -2202,7 +2201,7 @@ function Invoke-SIHistoryMigrationStep {
         # the caller's log captured under its own name: inside Invoke-SIDataHistory "$Log" is this block itself
         $siMigrationLog = $Log
         $logIt = { param($l, $m) try { $null = & $siMigrationLog $m } catch { } }.GetNewClosure()
-        Invoke-SIDataHistory -Invoke $Invoke -Mode $mode.Mode -Log $logIt -OutsideRun -DeadlineUtc $DeadlineUtc -ShouldStop $ShouldStop -FirstSize $FirstSize
+        Invoke-SIDataHistory -Invoke $Invoke -Mode $mode.Mode -Log $logIt -OutsideRun -DeadlineUtc $DeadlineUtc -ShouldStop $ShouldStop -FirstSize $FirstSize -NoRetire:$NoRetire
     } catch {
         $l = ('history     : the migration of the finding history stopped ({0}) -- the stored rows serve as before; the next window goes on' -f $_.Exception.Message)
         try { $null = & $Log $l } catch { }
@@ -2303,7 +2302,9 @@ function Invoke-SIPartitionHousekeeping {
     param([Parameter(Mandatory)][scriptblock]$Invoke, [datetime]$DeadlineUtc = ([datetime]::UtcNow.AddMinutes(30)), [scriptblock]$ShouldStop,
           [scriptblock]$Log = { param($m) }, [int]$Keep = 2, [int]$Ahead = $script:SIPartitionAhead,
           [scriptblock]$Sleep = { param($ms) Start-Sleep -Milliseconds ([int]$ms) }, [long]$BatchSize = 5000,
-          [string]$Holder = '', [int]$StatementSeconds = $script:SIPartitionStatementSeconds, [bool]$Migrate = $true, [bool]$Compress = $false)
+          [string]$Holder = '', [int]$StatementSeconds = $script:SIPartitionStatementSeconds, [bool]$Migrate = $true, [bool]$Compress = $false,
+          # 3.1.67 HIST-NEWEST-1 (review A M1): $false = the history's idle retire is not made here (the UPDATER passes $false)
+          [bool]$Retire = $true)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $out = [pscustomobject]@{ Status = 'nothing'; Lines = @(); Removed = @(); Left = @(); Move = $null; History = $null; Migration = $null }
     $lines = New-Object System.Collections.Generic.List[string]
@@ -2421,7 +2422,7 @@ function Invoke-SIPartitionHousekeeping {
         $we = & $stop
         if ($we) { $more = $true }
         elseif ($Migrate) {
-            $hm = Invoke-SIHistoryMigrationStep -Invoke $Invoke -DeadlineUtc $DeadlineUtc -ShouldStop $ShouldStop -Log { param($m) }
+            $hm = Invoke-SIHistoryMigrationStep -Invoke $Invoke -DeadlineUtc $DeadlineUtc -ShouldStop $ShouldStop -Log { param($m) } -NoRetire:(-not $Retire)
             $out.Migration = $hm
             foreach ($l in @($hm.Lines)) { & $say $l }
             if ([string]$hm.Status -in 'progress', 'waiting') { $more = $true } elseif ([string]$hm.Status -eq 'failed') { $failed = $true } elseif ([long]$hm.Written -gt 0) { $did = $true }

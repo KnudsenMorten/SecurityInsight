@@ -90,7 +90,7 @@ Describe 'the plan, the numbering and the names' {
     It 'the Defender list is loaded by the producer only when a report of the plan needs it and plan B is on' {
         Test-RAScaleOutNeedsDefenderKeys -Queries @('x', "a`n//__SI_DFC_ANTIJOIN_BEGIN__`nb") | Should -BeTrue
         Test-RAScaleOutNeedsDefenderKeys -Queries @('x') | Should -BeFalse
-        Test-RAScaleOutNeedsDefenderKeys -Queries @("//__SI_DFC_ANTIJOIN_BEGIN__") -InEngine $false -Compare $false | Should -BeFalse
+        Test-RAScaleOutNeedsDefenderKeys -Queries @("//__SI_DFC_ANTIJOIN_BEGIN__") -InEngine $false | Should -BeFalse
     }
 }
 
@@ -379,7 +379,8 @@ Describe '#831 B -- a big report in several parts: the plan' {
         Test-RAScaleOutSplittable -Name 'A_Detailed' -Query $q -UseBucketFilter $false | Should -BeFalse
         Test-RAScaleOutSplittable -Name 'A_Detailed' -Query $q -BucketCount 1 | Should -BeFalse
         Test-RAScaleOutSplittable -Name 'A_Detailed' -Query $q -AutoBucket $false | Should -BeFalse
-        Test-RAScaleOutSplittable -Name 'A_Detailed' -Query $q -Proof $true | Should -BeFalse
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the on-demand bucket proof is gone, and with it -Proof
+        (Get-Command Test-RAScaleOutSplittable).Parameters.ContainsKey('Proof') | Should -BeFalse
         Get-RAScaleOutRememberedBuckets -Report 'A_Detailed' -Cache @{ 'A_Detailed|1' = 64; 'A_Detailed|2' = 128; 'A_Detailed_X|3' = 999; '__confirmed' = @{ 'A_Detailed|1' = 't' } } | Should -Be 128
         Get-RAScaleOutRememberedBuckets -Report 'B_Detailed' -Cache @{ 'A_Detailed|1' = 64 } | Should -Be 0
     }

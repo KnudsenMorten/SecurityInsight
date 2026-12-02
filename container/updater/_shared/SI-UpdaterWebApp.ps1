@@ -59,10 +59,26 @@ function Get-SIUpdaterHealthWaits {
     $out.ToArray()
 }
 
+# A COLD START (Invardia WEBAPP-ONDEMAND-1, seen live at EPS): a web app scaled to zero answers its first request only once a
+# replica has started -- often more than the 30 / 60 s an ask used to wait, and the update then reported a healthy app as
+# failed. So the FIRST request of an update to an address waits at least this long, and an unanswered first request is asked
+# ONCE more with the same time before it counts (Invoke-SIUpdaterAnonymousProbe; Wait-SIUpdaterWebHealthy's first ask).
+$script:SIUpdaterColdStartSeconds = 90
+$script:SIUpdaterWarmHosts = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+function Get-SIUpdaterProbeHost {
+    <# PURE. The host of an address ('' when it is not one). #>
+    param([string]$Url)
+    $u = $null
+    if ([Uri]::TryCreate([string]$Url, [UriKind]::Absolute, [ref]$u)) { return $u.Host }
+    ''
+}
+
 function Invoke-SIUpdaterHealthProbe {
-    <# One GET of a /healthz address: the HTTP status, 0 = no answer (a timeout, a closed connection). Tests mock it. #>
-    param([Parameter(Mandatory)][string]$Url)
-    try { [int](Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 30).StatusCode }
+    <# One GET of a /healthz address: the HTTP status, 0 = no answer (a timeout, a closed connection). Tests mock it.
+       -TimeoutSec: how long it waits (the first ask after a roll: the cold-start time). #>
+    param([Parameter(Mandatory)][string]$Url, [int]$TimeoutSec = 30)
+    try { [int](Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec ([Math]::Max(1, $TimeoutSec))).StatusCode }
     catch { $s = 0; try { if ($_.Exception.Response) { $s = [int]$_.Exception.Response.StatusCode } } catch { $s = 0 }; $s }
 }
 
@@ -113,10 +129,11 @@ function Wait-SIUpdaterWebHealthy {
     $waits = @(Get-SIUpdaterHealthWaits -GraceSeconds $GraceSeconds)
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $why = 'not checked yet'; $asks = 0
-    for ($i = 0; $i -le $waits.Count; $i++) {
+    for ($i = 0; $i -le [Math]::Max(1, $waits.Count); $i++) {
         if ($i -gt 0) {
-            if ($sw.Elapsed.TotalSeconds -ge $GraceSeconds) { break }
-            if ($PollSeconds -gt 0) { Start-Sleep -Seconds $waits[$i - 1] }
+            # (a first ask that went unanswered is always asked once more, also when the cold start used up the grace period)
+            if ($sw.Elapsed.TotalSeconds -ge $GraceSeconds -and $asks -ne 1) { break }
+            if ($PollSeconds -gt 0 -and ($i - 1) -lt $waits.Count) { Start-Sleep -Seconds $waits[$i - 1] }
         }
         $serving = $true
         if ($Revision) {
@@ -132,7 +149,9 @@ function Wait-SIUpdaterWebHealthy {
         }
         if (-not $serving) { continue }
         if (-not $Fqdn) { return [pscustomobject]@{ Ok = $true; Why = ''; Asks = $asks } }
-        $hc = Invoke-SIUpdaterHealthProbe -Url ("https://$Fqdn/healthz"); $asks++
+        # the first ask, and its one retry, allow a cold start (an app scaled to zero starts a replica first); later asks 30 s
+        $to = if ($asks -lt 2) { $script:SIUpdaterColdStartSeconds } else { 30 }
+        $hc = Invoke-SIUpdaterHealthProbe -Url ("https://$Fqdn/healthz") -TimeoutSec $to; $asks++
         if ($hc -eq 200) { return [pscustomobject]@{ Ok = $true; Why = ''; Asks = $asks } }
         $why = if ($hc -gt 0) { '/healthz answered HTTP {0}' -f $hc } else { '/healthz gave no answer' }
     }
@@ -214,16 +233,34 @@ function Invoke-SIUpdaterSigninFrontRoll {
 
 function Invoke-SIUpdaterAnonymousProbe {
     <# One request WITHOUT a sign-in and without following a redirect: @{ Status (0 = no answer); Location }. Tests mock it. #>
-    param([Parameter(Mandatory)][string]$Url)
-    $h = New-Object System.Net.Http.HttpClientHandler
-    $h.AllowAutoRedirect = $false
-    $c = New-Object System.Net.Http.HttpClient($h)
-    $c.Timeout = [TimeSpan]::FromSeconds(60)
-    try {
-        $r = $c.GetAsync($Url).GetAwaiter().GetResult()
-        $loc = ''; if ($r.Headers.Location) { $loc = [string]$r.Headers.Location }
-        [pscustomobject]@{ Status = [int]$r.StatusCode; Location = $loc }
-    } catch { [pscustomobject]@{ Status = 0; Location = '' } } finally { $c.Dispose() }
+    #  The FIRST request of this update to a host allows a cold start ($script:SIUpdaterColdStartSeconds) and, unanswered, is
+    #  sent ONCE more; once a host has answered, a request waits 60 s as before.
+    param([Parameter(Mandatory)][string]$Url, [scriptblock]$Send)
+    if (-not $Send) {
+        $Send = {
+            param([string]$U, [int]$Seconds)
+            $h = New-Object System.Net.Http.HttpClientHandler
+            $h.AllowAutoRedirect = $false
+            $c = New-Object System.Net.Http.HttpClient($h)
+            $c.Timeout = [TimeSpan]::FromSeconds($Seconds)
+            try {
+                $r = $c.GetAsync($U).GetAwaiter().GetResult()
+                $loc = ''; if ($r.Headers.Location) { $loc = [string]$r.Headers.Location }
+                [pscustomobject]@{ Status = [int]$r.StatusCode; Location = $loc }
+            } catch { [pscustomobject]@{ Status = 0; Location = '' } } finally { $c.Dispose() }
+        }
+    }
+    $hostName = Get-SIUpdaterProbeHost -Url $Url
+    $cold = $hostName -and -not $script:SIUpdaterWarmHosts.Contains($hostName)
+    $tries = if ($cold) { 2 } else { 1 }
+    $secs = if ($cold) { [Math]::Max(60, $script:SIUpdaterColdStartSeconds) } else { 60 }
+    $p = $null
+    for ($i = 1; $i -le $tries; $i++) {
+        $p = & $Send $Url $secs
+        if ($p -and [int]$p.Status -gt 0) { if ($hostName) { [void]$script:SIUpdaterWarmHosts.Add($hostName) }; return $p }
+    }
+    if ($p) { return $p }
+    [pscustomobject]@{ Status = 0; Location = '' }
 }
 
 function Test-SIUpdaterAnonymousRefused {

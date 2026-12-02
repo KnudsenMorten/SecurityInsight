@@ -109,6 +109,61 @@ Describe 'the bucket sizing keeps nothing for a run that is over' {
     }
 }
 
+Describe 'RUN-WEIGHT-1: the worker asks whether its run is live at most once a minute -- the same stop, never a write after it' {
+    BeforeAll {
+        # the engine's own Assert-RAScaleOutWorkerLive, with its 'exit 0' turned into a throw the test can see
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:Engine, [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Assert-RAScaleOutWorkerLive' }, $true)
+        . ([scriptblock]::Create($fn.Extent.Text.Replace('exit 0', "throw 'WORKER-STOPPED'")))
+        function script:Stop-SIWorkItemLeaseBeat { param($Beat) }
+    }
+    BeforeEach {
+        $script:RAScaleRole = 'worker'; $script:RAScaleItem = $null; $script:RAScaleFirst = $null; $script:RAScaleLiveAtUtc = $null
+        $global:SI_RA_ScaleOutRunOver = $null
+        $script:Asked = 0; $script:IsLive = $true
+        $script:RAScaleLive = { $script:Asked++; [pscustomobject]@{ Live = $script:IsLive; Why = $(if ($script:IsLive) { '' } else { 'the run ct-1 is closed' }) } }
+    }
+    AfterAll { $script:RAScaleRole = $null; $script:RAScaleLive = $null; $global:SI_RA_ScaleOutRunOver = $null }
+    It 'the due rule: never asked = due; within a minute of a live answer = not due; a minute later = due; -Always = due' {
+        $now = [datetime]'2026-12-01T10:00:00Z'
+        Test-RAScaleOutLiveCheckDue -LastLiveUtc $null -Now $now | Should -BeTrue
+        Test-RAScaleOutLiveCheckDue -LastLiveUtc $now.AddSeconds(-59) -Now $now | Should -BeFalse
+        Test-RAScaleOutLiveCheckDue -LastLiveUtc $now.AddSeconds(-60) -Now $now | Should -BeTrue
+        Test-RAScaleOutLiveCheckDue -LastLiveUtc $now.AddSeconds(-1) -Now $now -Always | Should -BeTrue
+    }
+    It 'many slices within a minute ask once' {
+        for ($i = 0; $i -lt 50; $i++) { Assert-RAScaleOutWorkerLive -Where 'before query slice' }
+        $script:Asked | Should -Be 1
+    }
+    It 'same decision as the old per-slice check: a run that is over stops the worker (the first ask, and the first ask after the minute)' {
+        $script:IsLive = $false
+        { Assert-RAScaleOutWorkerLive -Where 'before query slice' } | Should -Throw 'WORKER-STOPPED'
+        $global:SI_RA_ScaleOutRunOver | Should -Match 'closed'
+        # live, then over: the next due ask stops it
+        $global:SI_RA_ScaleOutRunOver = $null; $script:IsLive = $true; $script:Asked = 0
+        Assert-RAScaleOutWorkerLive -Where 'before query slice'
+        $script:IsLive = $false
+        $script:RAScaleLiveAtUtc = [datetime]::UtcNow.AddSeconds(-61)
+        { Assert-RAScaleOutWorkerLive -Where 'before query slice' } | Should -Throw 'WORKER-STOPPED'
+        $script:Asked | Should -Be 2
+    }
+    It 'the hand-over ALWAYS asks: a run that ended seconds after a live answer writes no hand-over' {
+        Assert-RAScaleOutWorkerLive -Where 'before query slice'
+        $script:IsLive = $false
+        Assert-RAScaleOutWorkerLive -Where 'before query slice'   # within the minute: not asked
+        { Assert-RAScaleOutWorkerLive -Always -Where 'before handing report R over' } | Should -Throw 'WORKER-STOPPED'
+        $script:Asked | Should -Be 2
+    }
+    It 'a check that throws is NOT live (fail closed), as before' {
+        $script:RAScaleLive = { throw 'storage down' }
+        { Assert-RAScaleOutWorkerLive -Where 'before query slice' } | Should -Throw 'WORKER-STOPPED'
+    }
+    It 'a single job or a producer asks nothing' {
+        $script:RAScaleRole = 'single'
+        Assert-RAScaleOutWorkerLive -Always -Where 'x'
+        $script:Asked | Should -Be 0
+    }
+}
 Describe 'the engine wiring' {
     It 'the worker sets the gate from Test-RAScaleOutRunLive with its collection''s state' {
         $script:EngineText | Should -Match ([regex]::Escape('$script:AutoBucketWriteGate = $script:RAScaleLive'))
@@ -116,12 +171,15 @@ Describe 'the engine wiring' {
         $script:EngineText | Should -Match "SELECT Status FROM sidata\.Collection WHERE CollectionId = CONVERT\(int, @CollectionId\) AND RaCompletedAt IS NULL"
     }
     It 'it asks at every query slice, late retry, smaller slice and before the hand-over -- and stops there (exit, nothing written)' {
-        foreach ($w in 'before query slice', 'before the late retry of slice', 'before a smaller slice of', 'before handing report') {
+        foreach ($w in 'before query slice', 'before the late retry of slice', 'before a smaller slice of') {
             $script:EngineText | Should -Match ("Assert-RAScaleOutWorkerLive -Where \('{0}" -f [regex]::Escape($w))
         }
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the slices ask at
+        # most once a minute; the hand-over asks EVERY time (-Always)
+        $script:EngineText | Should -Match ("Assert-RAScaleOutWorkerLive -Always -Where \('{0}" -f [regex]::Escape('before handing report'))
         $script:EngineText | Should -Match '(?s)function Assert-RAScaleOutWorkerLive.{0,1800}\$global:SI_RA_ScaleOutRunOver = \$why.{0,600}exit 0'
         # the hand-over check comes BEFORE the hand-over is written
-        $i = $script:EngineText.IndexOf("Assert-RAScaleOutWorkerLive -Where ('before handing report"); $j = $script:EngineText.IndexOf('Write-RAScaleOutItemResult -Store $script:RAScaleStore')
+        $i = $script:EngineText.IndexOf("Assert-RAScaleOutWorkerLive -Always -Where ('before handing report"); $j = $script:EngineText.IndexOf('Write-RAScaleOutItemResult -Store $script:RAScaleStore')
         ($i -gt 0 -and $j -gt $i) | Should -BeTrue
     }
     It 'the entry point keeps no count of a worker whose run was over' {

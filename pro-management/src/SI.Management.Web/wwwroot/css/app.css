@@ -748,6 +748,11 @@ ol.meta-snapshots tr[data-change="removed"] td:nth-child(2) { color: var(--bad, 
 /* WHATS-NEW-1: the "New" badge on Help and on What's new is rendered hidden and shown by whats-new-badge.js; site.css's
    `.badge { display: inline-block }` would otherwise beat the [hidden] attribute and show it for ever */
 .badge[data-whatsnew-badge][hidden] { display: none; }
+/* #1512 (owner 2026-11-29, framework WHATS-NEW-1 point 2: "red makes people think something is wrong, standardize across
+   all"): the "New" badge is a pill in Invardia brand blue with white text -- #1B4FE4 light, #4493F8 dark; never red or amber */
+.badge.badge-new { background: #1B4FE4; color: #fff; border: 0; border-radius: 999px; padding: 1px 8px; font-weight: 700; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .badge.badge-new { background: #4493F8; color: #fff; } }
+:root[data-theme="dark"] .badge.badge-new { background: #4493F8; color: #fff; }
 @media (max-width: 560px) {
   .gs-actions .button { flex: 1 1 45%; text-align: center; }
   .gs-actions .gs-recheck { margin-left: 0; }

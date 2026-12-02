@@ -551,6 +551,61 @@ function Wait-SIDcrReady {
     }
 }
 
+function Test-SILogSchemaChanged {
+    <#
+        PURE. Did a table / rule step (Update-SILogTableSchema, its captured output) have something to create or extend? It
+        says so itself when it had nothing to do ("every column is declared" / "already match schema"); anything else -- a
+        create, an added column, an error, no text at all -- counts as changed. The same rule as the output stage's
+        Test-SIOutputSchemaChangeNeeded (stages\Invoke-Output.ps1), here because the audit stages run without that file.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$CreateOutput)
+    -not ("$CreateOutput" -match 'every column is declared|already match schema')
+}
+
+function Sync-SIAuditDcrAfterSchema {
+    <#
+        RUN-WEIGHT-1 (3.1.66, owner 2026-12-01 "then let them go" / "if they block time"): after the table / rule step of an
+        AUDIT table (Invoke-SchemaOutput SI_SchemaCatalog, Invoke-Tagging SI_AssetTagActivity). It was a fixed 15 s sleep and
+        a full re-list of every endpoint and rule on EVERY run. Now: when the step had nothing to create or extend
+        (Test-SILogSchemaChanged), the lists read just before it already hold the rule -- nothing is waited for or read
+        again. When the schema changed, the rule is waited for until it is ready (Wait-SIDcrReady: the first read is at
+        once, no fixed sleep); each read re-reads $global:AzDceDetails / AzDcrDetails with -AuthParams and scope-filters them
+        (Apply-SIDcrScopeFilter), as the fixed-sleep path did once. -Relist { param($scope) } -> @{ ImmutableId; State } |
+        $null and -Wait are seams (tests); -Log says progress. Returns @{ Changed; Ready; Waited; Why }. The post after it is
+        unchanged: it runs either way (as it did after the fixed sleep).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$CreateOutput, [Parameter(Mandatory)][string]$DcrName, [hashtable]$AuthParams = @{},
+          [string]$ScopePrefix = 'audit', [scriptblock]$Relist = $null, [scriptblock]$Wait = $null,
+          [scriptblock]$Log = { param($m) Write-Host $m }, [AllowEmptyString()][string]$Location = '')
+    if (-not (Test-SILogSchemaChanged -CreateOutput $CreateOutput)) {
+        & $Log ("DCR '{0}': the table and rule already carry every column -- no wait, no re-list" -f $DcrName)
+        return [pscustomobject]@{ Changed = $false; Ready = $true; Waited = 0; Why = '' }
+    }
+    if (-not $Relist) {
+        $Relist = {
+            param($scope)
+            $global:AzDceDetails = Get-SIDceList @AuthParams -Verbose:$false 4>$null
+            $global:AzDcrDetails = Get-SIDcrList @AuthParams -Verbose:$false 4>$null
+            if (Get-Command Apply-SIDcrScopeFilter -ErrorAction SilentlyContinue) {
+                Apply-SIDcrScopeFilter -Scope $scope -DcrName $DcrName -DceName $global:SI_DceName `
+                                       -SubscriptionId $global:SI_AzSubscriptionId `
+                                       -DceResourceGroup $global:SI_DceResourceGroup `
+                                       -DcrResourceGroup $global:SI_DcrResourceGroup
+            }
+            $row = @($global:AzDcrDetails | Where-Object { $_.name -eq $DcrName } | Select-Object -First 1)[0]
+            if (-not $row) { return $null }
+            $imm = if ($row.properties -and $row.properties.immutableId) { [string]$row.properties.immutableId } elseif ($row.immutableId) { [string]$row.immutableId } else { '' }
+            $st = if ($row.properties -and $row.properties.provisioningState) { [string]$row.properties.provisioningState } else { '' }
+            @{ ImmutableId = $imm; State = $st }
+        }
+    }
+    $reads = @{ N = 0 }
+    $probe = { $reads.N++; & $Relist ('{0}-post-create-{1}' -f $ScopePrefix, $reads.N) }
+    if (-not $Wait) { $Wait = { param($d, $p, $o, $loc, $lg) Wait-SIDcrReady -DcrName $d -Probe $p -CreateOutput $o -Location $loc -Log $lg } }
+    $w = & $Wait $DcrName $probe ([string]$CreateOutput) $Location $Log
+    [pscustomobject]@{ Changed = $true; Ready = [bool]$w.Ready; Waited = $w.Waited; Why = [string]$w.Why }
+}
+
 function Update-SILogTableSchema {
     [CmdletBinding()]
     param([Array]$Data, [string]$AzLogWorkspaceResourceId, [string]$TableName, [string]$DcrName, [string]$DcrResourceGroup, [string]$DceName,

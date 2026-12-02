@@ -162,7 +162,9 @@ function New-SIManagementContainerAppBody {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Location, [Parameter(Mandatory)][string]$EnvironmentId,
           [Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$RegistryServer, [Parameter(Mandatory)][string]$IdentityId,
           [Parameter(Mandatory)][bool]$External, [string[]]$Settings = @(), [switch]$Sticky, [string]$Cpu = '0.5', [string]$Memory = '1Gi',
-          [int]$TargetPort = 8080, [string]$WorkloadProfileName = '')
+          [int]$TargetPort = 8080, [string]$WorkloadProfileName = '',
+          # #1510: the web app 1 (it runs 24 x 7, never scale-to-zero); the MCP app 0 while AI is off
+          [ValidateRange(0, 1)][int]$MinReplicas = 1, [hashtable]$Tags = @{})
     $ingress = [ordered]@{ external = $External; targetPort = $TargetPort; transport = 'auto'; allowInsecure = $false }
     if ($Sticky) { $ingress.stickySessions = [ordered]@{ affinity = 'sticky' } }
     $envList = @(@($Settings | Where-Object { $_ }) | ForEach-Object { ConvertTo-SIManagementEnvEntry -Setting ([string]$_) })
@@ -172,10 +174,13 @@ function New-SIManagementContainerAppBody {
     $props = [ordered]@{
         environmentId = $EnvironmentId
         configuration = [ordered]@{ activeRevisionsMode = 'Single'; ingress = $ingress; registries = @([ordered]@{ server = $RegistryServer; identity = $IdentityId }) }
-        template      = [ordered]@{ containers = @($container); scale = [ordered]@{ minReplicas = 1; maxReplicas = 2 } }
+        template      = [ordered]@{ containers = @($container); scale = $(if ($MinReplicas -eq 0) { [ordered]@{ minReplicas = 0; maxReplicas = 2; rules = @([ordered]@{ name = 'http-on-demand'; http = [ordered]@{ metadata = [ordered]@{ concurrentRequests = '50' } } }) } } else { [ordered]@{ minReplicas = $MinReplicas; maxReplicas = 2 } }) }
     }
     if ($WorkloadProfileName) { $props.workloadProfileName = $WorkloadProfileName }
-    [ordered]@{ location = $Location; identity = [ordered]@{ type = 'UserAssigned'; userAssignedIdentities = $uai }; properties = $props }
+    $b = [ordered]@{ location = $Location; identity = [ordered]@{ type = 'UserAssigned'; userAssignedIdentities = $uai }; properties = $props }
+    # WEBAPP-ONDEMAND-1: the app's tags (invardia-webapp-alwayson records the install's choice), only when given
+    if ($Tags -and $Tags.Count) { $t = [ordered]@{}; foreach ($k in @($Tags.Keys | Sort-Object)) { $t[[string]$k] = [string]$Tags[$k] }; $b.tags = $t }
+    $b
 }
 
 function Merge-SIManagementContainerAppUpdate {

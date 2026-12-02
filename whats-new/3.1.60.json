@@ -1,0 +1,34 @@
+{
+  "version": "3.1.60",
+  "date": "2026-11-30",
+  "type": "feature",
+  "summary": "An urgent update reaches every installation at once, and SecurityInsight sizes its jobs, web app and databases to what they use.",
+  "new": [
+    {
+      "title": "Urgent updates applied at once",
+      "text": "When an update is marked urgent for your installation, the running run is cancelled, the update is installed and a full run starts right after. If your updates are switched off, nothing changes and the installation says so."
+    },
+    {
+      "title": "Sized to what it uses",
+      "text": "Jobs grow by themselves after a run that needed more memory. At a small installation, a database that stayed quiet for a full week is lowered one tier. A size you set yourself always stays."
+    },
+    {
+      "title": "Easier asset exclusions",
+      "text": "An excluded asset now also matches by display name and by its id at each source, and an entry ending in * matches every name that starts with it."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Runs always visible",
+      "text": "A pipeline run shows as running however it was started."
+    },
+    {
+      "title": "Web app after a sign-in change",
+      "text": "Changing the sign-in settings waits until the web app is fully ready, so the web app stays available."
+    },
+    {
+      "title": "Blue New badge",
+      "text": "The New badge on Help and What's new is blue. Red and amber are only for things that need your action."
+    }
+  ]
+}

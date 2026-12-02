@@ -963,7 +963,11 @@ function Invoke-SIRecordSqlDb {
             Register-SISqlInfoMessages -Connection $cn
             $script:SIRecordSqlConnections[$key] = $cn
         }
+        # 3.1.66 R-1 (release review B): a worker the producer runs itself (Invoke-SIWatchedChild) counts as ALIVE while it holds an
+        # open SQL command -- the mark (SI_CHILD_BUSY_FILE, set only for such a worker) is there while the statement runs
+        $busy = [Environment]::GetEnvironmentVariable('SI_CHILD_BUSY_FILE')
         try {
+            if ($busy) { try { [IO.File]::WriteAllText($busy, ('sql ' + [datetime]::UtcNow.ToString('o'))) } catch { } }
             $script:SISqlInfoMessages.Clear()
             $c = $cn.CreateCommand(); $c.CommandText = $Sql; $c.CommandTimeout = $TimeoutSeconds
             if ($Params) { foreach ($k in $Params.Keys) { $pp = $c.Parameters.Add('@' + $k, [System.Data.SqlDbType]::NVarChar, -1); $pp.Value = [string]$Params[$k] } }
@@ -990,7 +994,7 @@ function Invoke-SIRecordSqlDb {
             $ex = New-Object System.Exception((Format-SISqlError -Exception $err.Exception -InfoMessages @($script:SISqlInfoMessages)), $err.Exception)
             if ($transient) { $ex.Data['SIErrorClass'] = 'transient-sql' }
             throw $ex
-        }
+        } finally { if ($busy) { try { [IO.File]::Delete($busy) } catch { } } }
     }
 }
 

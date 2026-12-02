@@ -23,9 +23,15 @@ function Get-SIDataDuplicateAssetsSql {
         comments, service links) that name From: a merge would orphan them, so it is left for a person. -1 when the
         settings tables are not in this database (cannot be checked: not merged).
     #>
+    # -NewestOnly (3.1.68 part 2, RUN-WEIGHT-1; a run in the newest-only mode): only the assets of the NEWEST complete Detailed
+    # collection are looked at as a duplicate (an asset that is not in it cannot become a new duplicate in this run) -- read from that
+    # collection's own findings, never a walk of every asset; the merge of their rows in older collections stays as it is
+    param([switch]$NewestOnly)
     $refTables = @('cfg.Exemption', 'cfg.ResponsibilityOverride', 'cfg.CmdbServiceAsset', 'cfg.ExemptionRequestItem', 'cfg.GovernanceEntry', 'cfg.GovernanceState', 'cfg.FindingComment', 'cfg.FindingTask')
     $refs = ($refTables | ForEach-Object { "CASE WHEN OBJECT_ID('$_') IS NULL THEN 0 ELSE 1 END" }) -join ' + '
     $count = ($refTables | ForEach-Object { "(SELECT COUNT_BIG(*) FROM $_ AS r WHERE r.AssetKey = d.FromKey)" }) -join ' + '
+    $newest = ''
+    if ($NewestOnly) { $newest = "`r`n      AND p.AssetKey IN (SELECT DISTINCT fn.AssetKey FROM sidata.Finding AS fn WHERE fn.CollectionId = (SELECT TOP (1) nc.CollectionId FROM sidata.Collection AS nc WHERE nc.Kind = N'Detailed' AND nc.Status = N'Complete' ORDER BY nc.CollectionTime DESC, nc.CollectionId DESC) AND fn.AssetKey IS NOT NULL)" }
     @"
 WITH d AS (
     SELECT p.AssetKey AS FromKey, MAX(p.AssetName) AS FromName, t.AssetKey AS ToKey, MAX(t.AssetName) AS ToName, MAX(t.KeySource) AS ToSource,
@@ -35,7 +41,7 @@ WITH d AS (
     FROM sidata.Asset AS p
     JOIN sidata.AssetIdentifier AS i ON i.IdentifierValue = LOWER(p.AssetKey) AND i.AssetKey <> p.AssetKey
     JOIN sidata.Asset AS t ON t.AssetKey = i.AssetKey
-    WHERE p.KeySource <> N'ledger'
+    WHERE p.KeySource <> N'ledger'$newest
     GROUP BY p.AssetKey, t.AssetKey
 )
 SELECT d.FromKey, d.FromName, d.ToKey, d.ToName, d.ToSource, d.Via, d.Owners, d.Findings, CAST(-1 AS bigint) AS Refs
@@ -177,7 +183,9 @@ function Invoke-SIDataDuplicateAssetMerge {
             foreach ($r in @(@($mk) | Where-Object { $_ })) { [void]$mapped.Add([string]$r['FromKey']) }
         }
     } else { $Scoped = $false }
-    $raw = & $Invoke (Get-SIDataDuplicateAssetsSql) @{} 'reader'
+    # 3.1.68 part 2 (RUN-WEIGHT-1): in a run (build scope 'newest') only the newest collection's assets are looked at
+    $dupNewest = [bool]((Get-Command -Name Get-SIDataBuildScope -ErrorAction SilentlyContinue) -and (Get-SIDataBuildScope) -eq 'newest')
+    $raw = & $Invoke (Get-SIDataDuplicateAssetsSql -NewestOnly:$dupNewest) @{} 'reader'
     $cands = @(@($raw) | Where-Object { $_ } | ForEach-Object {
         [pscustomobject]@{ FromKey = [string]$_['FromKey']; FromName = [string]$_['FromName']; ToKey = [string]$_['ToKey']; ToName = [string]$_['ToName']; Via = [string]$_['Via']
                            Owners = [long]$_['Owners']; Findings = [long]$_['Findings']; Refs = [long]$_['Refs'] } })

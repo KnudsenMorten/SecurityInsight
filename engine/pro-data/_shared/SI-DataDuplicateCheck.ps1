@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 <#
-    SecurityInsight Pro -- THE DUPLICATE CHECK IN THE DATA SYNC (REQUIREMENTS #1365, #693 (6) / (9), #688; the design principle
-    #1366). After the findings per CI (sidata.CiFinding) and the remediation tasks (sidata.RemediationTask) are written, it
+    SecurityInsight Pro -- THE DUPLICATE CHECK (REQUIREMENTS #1365, #693 (6) / (9), #688; the design principle #1366).
+    3.1.66 (owner 2026-12-01 "i propose these chk go out"): ON DEMAND only -- the data sync no longer runs it (the diagnostics
+    script and the tests do; the proof lives in the tests before release). After the findings per CI (sidata.CiFinding) and the remediation tasks (sidata.RemediationTask) are written, it
     counts what is still TWO where the merge rules make ONE -- and says it. It WARNS, it never blocks (owner: a field problem
     never blocks), it never changes a finding or a task.
 
@@ -554,7 +555,9 @@ function Invoke-SIDataDuplicateCheck {
           # #1518 the check's TIME BUDGET in seconds (0 = none, as before): every statement gets the budget left as its command
           # time limit and none starts once it is spent -- the check then stops as 'not-finished' (one WARN line, a WARNING of
           # the run, no dup.* numbers) and the data sync goes on (a part fails alone, the job completes)
-          [double]$BudgetSeconds = 0)
+          [double]$BudgetSeconds = 0,
+          # 3.1.66 the fold's own check run a second time for the two dup.fold-* numbers: on demand only (diagnosis)
+          [switch]$FoldState)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     $check = [guid]::NewGuid().ToString()
     $staged = $false
@@ -643,10 +646,12 @@ function Invoke-SIDataDuplicateCheck {
             $tasks = [pscustomobject]@{ Duplicates = [int](Get-SIDupRowValue $tr 'Duplicates'); Owners = [int](Get-SIDupRowValue $tr 'Owners'); Examples = $tex }
         }
         $sum = Get-SIDuplicateCheckSummary -Tally $tally -Tasks $tasks -Checked $checked.ToArray() -Examples (Get-SIDuplicateExampleCount)
-        # #1492 the fold's state joins the key numbers (dup.fold-unfolded, dup.fold-carry-lost)
-        $foldState = @(); try { $foldState = @(Get-SIDupFoldStateMetrics -Invoke $Invoke -Index $idx) } catch { $foldState = @() }
+        # #1492 the fold's state joins the key numbers (dup.fold-unfolded, dup.fold-carry-lost) -- 3.1.66 ON DEMAND only
+        # (-FoldState): the fold makes this same check itself every data sync (Invoke-SIDataFindingFoldPending .Check)
+        # (its own name: PowerShell names are case-blind -- $foldState IS the -FoldState switch)
+        $siDupFoldNums = @(); if ($FoldState) { try { $siDupFoldNums = @(Get-SIDupFoldStateMetrics -Invoke $Invoke -Index $idx) } catch { $siDupFoldNums = @() } }
         $res = [pscustomobject][ordered]@{ Status = 'ok'; CheckId = $check; CollectionTime = $ctText; Candidates = $owners.Count; Ranges = $ranges; Rules = $sum.Rules
-            Total = $sum.Total; Lines = $sum.Lines; Issue = $sum.Issue; Metrics = @(@($sum.Metrics) + $foldState); Items = @(foreach ($tr in @($tally.Rules.Values)) { Get-SIDuplicateTallyExamples -Rule $tr -Examples $tally.Examples })
+            Total = $sum.Total; Lines = $sum.Lines; Issue = $sum.Issue; Metrics = @(@($sum.Metrics) + $siDupFoldNums); Items = @(foreach ($tr in @($tally.Rules.Values)) { Get-SIDuplicateTallyExamples -Rule $tr -Examples $tally.Examples })
             Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 1); Phases = ('candidates={0:N1} s; facts={1:N1} s; pages={2:N1} s' -f $candSec, ($factSec - $candSec), ($clock.Elapsed.TotalSeconds - $factSec)) }
         if (-not $ReadOnly -and -not $DryRun -and -not $NoStore) {
             $rj = ConvertTo-Json -Compress -Depth 6 -InputObject @(@($sum.Rules) | ForEach-Object { [ordered]@{ r = $_.Id; k = $_.Kind; l = $_.Label; d = [int]$_.Duplicates; o = [int]$_.Owners; s = 'ok'; x = @($_.Examples) } })
@@ -670,6 +675,50 @@ function Invoke-SIDataDuplicateCheck {
     }
 }
 
+function Get-SIDupSameKeySql {
+    <#
+        PURE. 3.1.66 THE SECONDS-COST CHECK THAT STAYS IN THE RUN (the duplicate check left it, owner 2026-12-01 "i propose these chk
+        go out"): sidata.CiFinding has NO unique key on a finding per CI (CX_CiFinding (CiId, FindingKey) is not unique), so a
+        finding stored TWICE under the same key is not made impossible by the schema. Only the keys of the rows of the newest
+        collection time (this run's rows) are grouped, each by a seek on the clustered key. Answers Keys (keys stored more than
+        once), Extra (the rows too many) and Examples ('<ci or asset> | <key>', up to 3).
+    #>
+    @'
+SET NOCOUNT ON;
+DECLARE @t DATETIME2(3) = (SELECT MAX(CollectionTime) FROM sidata.CiFinding);
+SELECT f.CiId, CASE WHEN f.CiId IS NULL THEN f.AssetId END AS A, f.FindingKey, COUNT_BIG(*) AS N
+INTO #sk
+FROM sidata.CiFinding AS f
+WHERE @t IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.CiFinding AS c WHERE c.CollectionTime = @t AND ((c.CiId = f.CiId) OR (c.CiId IS NULL AND f.CiId IS NULL)) AND c.FindingKey = f.FindingKey)
+GROUP BY f.CiId, CASE WHEN f.CiId IS NULL THEN f.AssetId END, f.FindingKey
+HAVING COUNT_BIG(*) > 1;
+SELECT COUNT_BIG(*) AS Keys, ISNULL(SUM(N - 1), 0) AS Extra,
+       (SELECT STRING_AGG(CONVERT(nvarchar(max), x.T), N'; ') FROM (SELECT TOP (3) CONCAT(ISNULL(s.CiId, s.A), N' | ', s.FindingKey) AS T FROM #sk AS s ORDER BY s.CiId, s.A, s.FindingKey) AS x) AS Examples
+FROM #sk;
+DROP TABLE #sk;
+'@
+}
+
+function Invoke-SIDataDuplicateKeyCheck {
+    <# 3.1.66 the run's one duplicate check (Get-SIDupSameKeySql): a finding stored twice under the same key per CI. Warn only,
+       never blocks, never throws. Returns @{ Status (ok | failed | no-schema); Keys; Extra; Issue (the run's WARNING, '' = none) }. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log = { param($l, $m) })
+    try {
+        if ([int](& $Invoke "SELECT CASE WHEN OBJECT_ID('sidata.CiFinding') IS NOT NULL THEN 1 ELSE 0 END" @{} 'scalar') -ne 1) { return [pscustomobject]@{ Status = 'no-schema'; Keys = 0L; Extra = 0L; Issue = '' } }
+        $r = @(@(& $Invoke (Get-SIDupSameKeySql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        $k = [long](Get-SIDupRowValue $r 'Keys'); $x = [long](Get-SIDupRowValue $r 'Extra'); $e = [string](Get-SIDupRowValue $r 'Examples')
+        $issue = ''
+        if ($k -gt 0) {
+            $issue = ('{0} finding(s) per CI are stored more than once under the same key ({1} row(s) too many) -- a data-quality defect; nothing was blocked' -f $k, $x)
+            & $Log 'WARN' ('duplicates  : {0}; e.g. {1}' -f $issue, $e)
+        }
+        [pscustomobject]@{ Status = 'ok'; Keys = $k; Extra = $x; Issue = $issue }
+    } catch {
+        & $Log 'WARN' ('duplicates  : whether a finding per CI is stored twice could not be checked this run -- {0}. Nothing was blocked.' -f $_.Exception.Message)
+        [pscustomobject]@{ Status = 'failed'; Keys = 0L; Extra = 0L; Issue = '' }
+    }
+}
+
 function Get-SIDuplicateCheckReadOnlyPageSql {
     <# PURE. The page read without the work table (the read-only diagnostics): the facts of the page's CIs are read in the same
        statement (one pass over the collection's rows per page -- fine for a diagnostic run, never the nightly path). #>
@@ -687,6 +736,7 @@ CROSS APPLY (SELECT CONVERT(nvarchar(450), LEFT(f.RaFindingKey, CASE WHEN sp.P >
 $(Get-SIDupFullListApplySql)
 WHERE f.CollectionId = CONVERT(int, @cid) AND f.RaFindingKey IS NOT NULL AND sp.P > 1 AND o.Owner IN (SELECT Owner FROM @o)
 GROUP BY o.Owner, o.KeyPart;
+CREATE CLUSTERED INDEX CX_fx ON #fx (Owner);
 "@
     $page.Replace("INSERT @o SELECT DISTINCT CONVERT(nvarchar(450), [value]) FROM OPENJSON(@Owners);", ("INSERT @o SELECT DISTINCT CONVERT(nvarchar(450), [value]) FROM OPENJSON(@Owners);`n" + $fx))
 }

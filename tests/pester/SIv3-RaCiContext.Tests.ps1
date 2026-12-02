@@ -173,17 +173,8 @@ Describe '#639 the keyed CI index: a slice at a time, every CI a page at a time'
         @($ids | Select-Object -Unique).Count | Should -Be 12
         $script:Held | Should -Be 5 -Because 'one page of 5 is the most ever read at once'
     }
-    It 'the unknown counts over the keyed index equal the counts over the whole index' {
-        $global:SI_RA_CiIndexPageRows = 5
-        . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-UnknownCount.ps1')
-        $whole = New-RACiIndex -Cis @($script:Docs | ForEach-Object { ConvertFrom-Json $_.DocJson })
-        $ix = Get-RACiIndex -Invoke $script:Inv
-        $a = Get-RAUnknownCounts -Index $whole -Factors @('patched') -Tiers @(0, 1)
-        $b = Get-RAUnknownCounts -Index $ix -Factors @('patched') -Tiers @(0, 1)
-        $b.Total | Should -Be $a.Total
-        $b.By['patched'] | Should -Be $a.By['patched']
-        $a.Total | Should -BeGreaterThan 0
-    }
+    # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the per-report unknown
+    # count (RA-UnknownCount.ps1) is removed; the keyed index is still proven equal to the whole one (the Its around this one)
     It 'Add-RACiContext on a slice gives the same rows as over the whole index' {
         $whole = New-RACiIndex -Cis @($script:Docs | ForEach-Object { ConvertFrom-Json $_.DocJson })
         $mk = { @([pscustomobject]@{ MdeDeviceId = 'm3' }, [pscustomobject]@{ DeviceName = 'host07' }, [pscustomobject]@{ MdeDeviceId = 'nope' }) }

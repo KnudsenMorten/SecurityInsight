@@ -2964,3 +2964,88 @@ function Merge-RAColumnFillSnapshot {
     foreach ($k in $Add.Keys) { if ($out.ContainsKey($k)) { $out[$k] = [long]$out[$k] + [long]$Add[$k] } else { $out[$k] = [long]$Add[$k] } }
     $out
 }
+
+# ---------------------------------------------------------------------------------------------------------------------
+# RUN-WEIGHT-1 (2026-12-01, 3.1.66; owner "then let them go" / "if they block time"): THE COLUMN-FILL COUNT IN SQL.
+# The column-fill guard (RA-ColumnFillGuard.ps1) counted, for every shaped row of every slice, every one of its columns in
+# PowerShell (Get-RAColumnFillSnapshot) -- the cost of a value walk over every cell the run produced. With the result in
+# SQL the same numbers come from the report's STORED rows, once per report, as set-based counts: the rows, and per column
+# the rows whose value is filled. "Filled" is the guard's own rule (Get-RAColumnFillSnapshot): a value that is not null and
+# not blank -- a 0 and a false are filled; a text of only white space, an empty list and a list of only nulls / empty
+# texts are not (the stored row leaves null, '' and an empty list out: ConvertTo-RAStreamJson). A column of the report
+# that no stored row carries counts 0 (present but empty -- COLUMN-EMPTIED, never COLUMN-VANISHED).
+# ---------------------------------------------------------------------------------------------------------------------
+function Get-RAStreamColumnFillSql {
+    <# One page (@Rows rows after row id @AfterId, in row id order) of the report's stored rows: one '__rows' line with the
+       rows and the last row id, then per JSON key the rows whose value is filled. #>
+    param([ValidateSet('Detailed', 'Summary')][string]$Grain)
+    $t = 'sidata.Finding'; $run = 'CollectionId = CONVERT(int, @CollectionId)'; $cond = 'RaSeq IS NOT NULL'; $id = 'FindingId'; $j = 'DetailJson'
+    if ($Grain -eq 'Summary') { $t = 'sidata.SummaryRow'; $run = 'CollectionTime = CONVERT(datetime2(3), @CollectionTime, 126)'; $cond = 'RaReport IS NOT NULL'; $id = 'RowNo'; $j = 'RowJson' }
+    @"
+SET NOCOUNT ON;
+DECLARE @i bigint = CONVERT(bigint, NULLIF(@AfterId, N''));
+DECLARE @ws nvarchar(16) = NCHAR(9) + NCHAR(10) + NCHAR(11) + NCHAR(12) + NCHAR(13) + NCHAR(32) + NCHAR(133) + NCHAR(160);
+DECLARE @p TABLE (Id bigint NOT NULL PRIMARY KEY, J nvarchar(max) NULL);
+INSERT @p (Id, J) SELECT TOP (CONVERT(int, @Rows)) $id, $j FROM $t
+WHERE $run AND RaReport = CONVERT(int, @Report) AND $cond AND (@i IS NULL OR $id > @i)
+ORDER BY $id
+OPTION (RECOMPILE);
+SELECT N'__rows' AS K, COUNT_BIG(*) AS N, MAX(Id) AS LastId FROM @p
+UNION ALL
+SELECT k.[key] AS K,
+       SUM(CASE k.[type]
+             WHEN 0 THEN 0
+             WHEN 1 THEN CASE WHEN LEN(TRIM(@ws FROM k.[value])) > 0 THEN 1 ELSE 0 END
+             WHEN 4 THEN CASE WHEN LEN(TRIM(@ws FROM REPLACE(REPLACE(REPLACE(REPLACE(SUBSTRING(k.[value], 2, LEN(k.[value]) - 2), N' ', N''), N'null', N''), N'""', N''), N',', N''))) > 0 THEN 1 ELSE 0 END
+             ELSE 1 END) AS N,
+       NULL AS LastId
+FROM @p p CROSS APPLY OPENJSON(p.J) k
+WHERE ISJSON(p.J) = 1
+GROUP BY k.[key];
+"@
+}
+
+function ConvertTo-RAColumnFillFromCounts {
+    <# PURE. The snapshot Get-RAColumnFillSnapshot builds, from counts: -Rows (the report's rows), -Filled (JSON key -> rows
+       filled, any case), -Columns (the report's columns, the stored-only ones left out by the caller). Every column of the
+       report is in it (0 when no row carries it). #>
+    param([long]$Rows, [System.Collections.IDictionary]$Filled, [AllowEmptyCollection()][string[]]$Columns = @())
+    $snap = @{}
+    $snap['__rows'] = [int]$Rows
+    if ($Rows -le 0) { return $snap }
+    $f = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([StringComparer]::OrdinalIgnoreCase)
+    if ($null -ne $Filled) { foreach ($k in @($Filled.Keys)) { $f[[string]$k] = [long]$Filled[$k] } }
+    foreach ($c in @($Columns)) {
+        if (-not $c -or $c -eq '__rows') { continue }
+        $n = 0L; if ($f.ContainsKey([string]$c)) { $n = $f[[string]$c] }
+        $snap[[string]$c] = [int]$n
+    }
+    $snap
+}
+
+function Get-RAStreamColumnFill {
+    <# The current report's column-fill snapshot from its stored rows, -PageRows rows a statement (keyset on the row id).
+       -Columns: the report's columns (default: the stream's own list for the report). Throws when the database cannot
+       answer -- the caller then compares no fill for that report this run (it never fails a report). #>
+    param([Parameter(Mandatory)]$Stream, [string[]]$Columns = $null, [int]$PageRows = 50000)
+    $r = $Stream.Current
+    if ($null -eq $Columns) { $Columns = @($r.Columns) }
+    $sql = Get-RAStreamColumnFillSql -Grain $Stream.Grain
+    $rows = 0L; $filled = @{}; $after = ''
+    while ($true) {
+        $p = @{ CollectionTime = $Stream.TimeText; CollectionId = [string]$Stream.CollectionId; Report = [string]$r.Ordinal; Rows = [string]$PageRows; AfterId = $after }
+        $n = 0L; $last = $null
+        foreach ($x in @(Invoke-RAStreamSql -Stream $Stream -Sql $sql -Params $p -Mode 'reader' -What 'counting the filled values of the report''s columns')) {
+            foreach ($h in @($x)) {
+                if (-not ($h -is [System.Collections.IDictionary])) { continue }
+                $k = [string]$h['K']
+                if ($k -eq '__rows' -and $null -eq $last) { $n = [long]$h['N']; if ($null -ne $h['LastId'] -and $h['LastId'] -isnot [System.DBNull]) { $last = [string][long]$h['LastId'] }; continue }
+                if ($filled.ContainsKey($k)) { $filled[$k] = [long]$filled[$k] + [long]$h['N'] } else { $filled[$k] = [long]$h['N'] }
+            }
+        }
+        $rows += $n
+        if ($n -lt $PageRows -or -not $last) { break }
+        $after = $last
+    }
+    ConvertTo-RAColumnFillFromCounts -Rows $rows -Filled $filled -Columns @($Columns)
+}

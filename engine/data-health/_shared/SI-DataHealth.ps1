@@ -4,11 +4,20 @@
     SecurityInsight ONLY (owner 2026-10-14: "it is solely for si"): nothing here is shared with or aligned to another product.
 
     Every day SecurityInsight checks its OWN data, read-only, as its engine identity:
-      (a) COLLECTIONS  per source 10% of the source's records (at least 50, all when fewer), picked at random every day,
-                       read from the source and looked up in the newest collection: present + key fields;
-      (b) RISK ANALYSIS 10% of the in-scope assets (at least 50, random) re-asked from Defender for Endpoint and compared
-                       with the stored findings, per report.
+      (a) COLLECTIONS  per source (RUN-WEIGHT-1, 2026-12-01: only seconds-cost reads in a customer's run -- no source is
+                       listed whole any more):
+                         * THE COUNT -- how many records the source holds against how many the newest collection holds:
+                           the count the collection itself recorded when it read the source (the producer's count), else
+                           the source's own cheap count (Graph $count, a Resource Graph count, an advanced hunting count).
+                           What the source holds and SecurityInsight does not is MISSING;
+                         * THE FIELDS -- a small fixed sample of the newest collection's records (SampleSize, default 50; a
+                           parameter), each read by id from the source: key fields equal?
+      (b) RISK ANALYSIS the same fixed sample of the in-scope devices re-asked from Defender for Endpoint and compared with
+                       the stored findings, per report.
     A source / report is ANOMALOUS when what does not match is MORE than its margin: max(minimum, floor(sampled x percent)).
+    A source whose sample covers every stored record is judged in ONE sum, missing + differing (exactly the rule before);
+    a larger one is judged per part: the missing against the margin of the source's count, the differing against the
+    margin of the sample (Get-SIDataHealthSourceJudgement).
     What does not match because the SOURCE changed after the collection (a CVE fixed since, a CVE published since, a field
     the source changed since) is DRIFT (#747): counted and said separately, never against the margin.
     The install is Healthy or Unhealthy: Healthy -> Unhealthy after THREE anomalous cycles in a row, Unhealthy -> Healthy
@@ -23,10 +32,10 @@
 #>
 
 # The approved defaults (owner 2026-10-14, "defaults approved as proposed, editable by an Admin"): margin percent per source,
-# at least 5 records. The sample: 10 % of the records, at least 50, all when fewer (the design's rule, not a cap).
+# at least 5 records. The sample (RUN-WEIGHT-1, 2026-12-01): a fixed number of records per source, all when fewer -- the
+# cycle's -SampleSize parameter (default 50); the counts, not the sample, are what scales with the tenant.
 $script:SIDataHealth = @{
-    SamplePercent   = 10
-    SampleMinimum   = 50
+    SampleSize      = 50
     MarginMinimum   = 5
     # a record of the newest collection carries that collection's time; a record older than the newest collection by more
     # than this was NOT in it (runs are daily; shards and engines of one run land within minutes of each other)
@@ -47,19 +56,30 @@ function Get-SIDataHealthSourceCatalog {
         record type IS when it does not carry the field -- an Azure public IP address is a public_ip record (same key as
         an Azure resource), and the azure mapping writes si_azure_resource_type on azure_resource records only; a type the
         record does carry is compared as it is, so a public IP stored as something else still differs.
+        RUN-WEIGHT-1 (2026-12-01): StoredTypes = every record type of the provider the source's records are stored as (an
+        Azure public IP is a public_ip record, the rest azure_resource -- both are counted and sampled); ProducerCount = the
+        count the collection recorded when it read the source (cfg.InstallState 'TenantSize', SI-TenantSizeMark.ps1), '' =
+        none; ActiveDays = the window the source's cheap count covers (Defender devices: the devices advanced hunting saw in
+        the 30 days before the collection), the stored side is counted over the same window -- like with like.
     #>
     @(
         [pscustomobject]@{ Id = 'entra-users';     Label = 'Entra users';                         Provider = 'entra'; RecordType = 'user';              MarginPercent = 1; Setting = 'SI_DataHealth_Margin_EntraUsers'
+                           StoredTypes = @('user'); ProducerCount = 'users'; ActiveDays = 0
                            Fields = @(@{ Source = 'userPrincipalName'; Stored = 'si_upn'; Kind = 'lower' }, @{ Source = 'accountEnabled'; Stored = 'si_account_enabled'; Kind = 'bool' }) }
         [pscustomobject]@{ Id = 'entra-apps';      Label = 'Entra apps and service principals'    ; Provider = 'entra'; RecordType = 'service_principal'; MarginPercent = 1; Setting = 'SI_DataHealth_Margin_EntraApps'
+                           StoredTypes = @('service_principal'); ProducerCount = 'servicePrincipals'; ActiveDays = 0
                            Fields = @(@{ Source = 'appId'; Stored = 'entra_app_id'; Kind = 'lower' }, @{ Source = 'accountEnabled'; Stored = 'si_account_enabled'; Kind = 'bool' }) }
         [pscustomobject]@{ Id = 'devices';         Label = 'Defender devices';                    Provider = 'mde';   RecordType = 'device';            MarginPercent = 2; Setting = 'SI_DataHealth_Margin_Devices'
+                           StoredTypes = @('device'); ProducerCount = ''; ActiveDays = 30; CountMissingWarnOnly = $true
                            Fields = @(@{ Source = 'aadDeviceId'; Stored = 'entra_device_id'; Kind = 'lower' }) }
         [pscustomobject]@{ Id = 'azure';           Label = 'Azure resources';                     Provider = 'azure'; RecordType = 'azure_resource';    MarginPercent = 3; Setting = 'SI_DataHealth_Margin_Azure'
+                           StoredTypes = @('azure_resource', 'public_ip'); ProducerCount = ''; ActiveDays = 0
                            Fields = @(@{ Source = 'type'; Stored = 'si_azure_resource_type'; Kind = 'lower'; ByRecordType = @{ public_ip = 'microsoft.network/publicipaddresses' } }, @{ Source = 'location'; Stored = 'si_azure_location'; Kind = 'lower' }) }
         [pscustomobject]@{ Id = 'mdc';             Label = 'Defender for Cloud recommendations';  Provider = 'mdc';   RecordType = 'azure_resource';    MarginPercent = 5; Setting = 'SI_DataHealth_Margin_DefenderForCloud'
+                           StoredTypes = @('azure_resource'); ProducerCount = ''; ActiveDays = 0
                            Fields = @(@{ Source = 'unhealthy'; Stored = 'si_mdc_unhealthy_count'; Kind = 'number' }) }
         [pscustomobject]@{ Id = 'vulnerabilities'; Label = 'Vulnerabilities';                     Provider = '';      RecordType = '';                  MarginPercent = 5; Setting = 'SI_DataHealth_Margin_Vulnerabilities'
+                           StoredTypes = @(); ProducerCount = ''; ActiveDays = 0
                            Fields = @() }
     )
 }
@@ -103,11 +123,113 @@ function Get-SIDataHealthMargins {
 }
 
 function Get-SIDataHealthSampleSize {
-    <# PURE. How many of -Count records are checked: all when 50 or fewer, else 10 % rounded up, at least 50. #>
-    param([Parameter(Mandatory)][long]$Count, [int]$Percent = $script:SIDataHealth.SamplePercent, [int]$Minimum = $script:SIDataHealth.SampleMinimum)
+    <# PURE. How many of -Count records are read by id: all when -Size or fewer, else -Size (RUN-WEIGHT-1, 2026-12-01: a
+       fixed sample -- the count of each source, not the sample, is what follows the tenant's size; it was 10 %, at least
+       50). -Size below 1 = the default. #>
+    param([Parameter(Mandatory)][long]$Count, [int]$Size = $script:SIDataHealth.SampleSize)
+    if ($Size -lt 1) { $Size = $script:SIDataHealth.SampleSize }
     if ($Count -le 0) { return 0 }
-    if ($Count -le $Minimum) { return [int]$Count }
-    [int][Math]::Max($Minimum, [Math]::Ceiling($Count * $Percent / 100.0))
+    [int][Math]::Min([long]$Size, $Count)
+}
+
+function ConvertFrom-SIDataHealthProducerMark {
+    <#
+        PURE. The counts the collections recorded when they read the sources (cfg.InstallState 'TenantSize' -- written by
+        engine\_shared\SI-TenantSizeMark.ps1 with the collection's own directory rights): @{ users; servicePrincipals;
+        identityAt } -> @{ Users; ServicePrincipals; IdentityAt ([datetime] UTC or $null) }; $null when the value is empty
+        or not JSON. A count that is absent or not a whole number is $null (never 0).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    $o = $null
+    try { $o = $Value | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ($null -eq $o) { return $null }
+    $out = @{ Users = $null; ServicePrincipals = $null; IdentityAt = $null }
+    foreach ($pair in @(@('users', 'Users'), @('servicePrincipals', 'ServicePrincipals'))) {
+        $pp = $o.PSObject.Properties[$pair[0]]; $n = 0L
+        if ($pp -and $null -ne $pp.Value -and [long]::TryParse("$($pp.Value)", [ref]$n) -and $n -ge 0) { $out[$pair[1]] = $n }
+    }
+    # the time as the text that was written (ConvertFrom-Json on pwsh 7 would turn it into a local date)
+    $m = [regex]::Match($Value, '"identityAt"\s*:\s*"([^"]*)"')
+    if ($m.Success) { $out.IdentityAt = ConvertTo-SIDataHealthUtc $m.Groups[1].Value }
+    $out
+}
+
+function Get-SIDataHealthProducerCount {
+    <#
+        PURE. The source's record count AS THE COLLECTION READ IT -- the producer's own count -- or $null when there is none
+        for this source (-Source.ProducerCount ''), none was recorded, or it was not recorded by the collection being judged
+        (its time more than PresentToleranceHours from -NewestCollection: a count of another day is not this collection's).
+        -Mark: ConvertFrom-SIDataHealthProducerMark.
+    #>
+    param([Parameter(Mandatory)]$Source, [AllowNull()]$Mark, [AllowNull()]$NewestCollection)
+    $name = [string]$Source.ProducerCount
+    if (-not $name -or $null -eq $Mark) { return $null }
+    $key = $(if ($name -eq 'users') { 'Users' } elseif ($name -eq 'servicePrincipals') { 'ServicePrincipals' } else { '' })
+    if (-not $key) { return $null }
+    $n = $Mark[$key]
+    if ($null -eq $n) { return $null }
+    $nc = ConvertTo-SIDataHealthUtc $NewestCollection; $at = $Mark.IdentityAt
+    if ($null -eq $nc -or $null -eq $at) { return $null }
+    if ([Math]::Abs(($at - $nc).TotalHours) -gt $script:SIDataHealth.PresentToleranceHours) { return $null }
+    [long]$n
+}
+
+function Get-SIDataHealthSourceJudgement {
+    <#
+        PURE (RUN-WEIGHT-1, 2026-12-01). One source of check (a) from its COUNT and its SAMPLE:
+          -SourceCount   how many records the source holds (the producer's count, else the source's own count)
+          -StoredCount   how many the newest collection holds
+          -Compare       Compare-SIDataHealthSource over the sampled records the source still holds (Sampled; FieldMismatches; Drift)
+          -Whole         the sample read EVERY stored record (the source has no more than the sample size)
+          -Gone / -Asked the sampled records the source no longer holds, of those it was asked about (failed reads left
+                         out). With -CountIsNow (the source's own count, taken now): those records were in the source at the
+                         collection and were deleted since -- the count no longer has them, so neither does the stored side:
+                         the stored count less the gone part of it (exact when -Whole, else the sample's share, rounded down).
+                         With the collection's own count (taken at the collection) nothing is taken off.
+        MISSING = what the source holds beyond the newest collection: max(0, SourceCount - what SecurityInsight still holds).
+          * an empty source while the collection holds records: anomalous, said (as before);
+          * -Whole: ONE sum, missing + differing - drift, against the margin of the source's count -- the rule before,
+            when every record was read;
+          * else per part: the missing against the margin of the source's count; the differing (less the drift) against
+            the margin of the sample -- each with the source's own percent and minimum.
+        Returns @{ Sampled (= SourceCount); Found; Missing; FieldMismatches; Drift; Allowed; FieldsRead; FieldsAllowed; Verdict; Why }.
+    #>
+    param([long]$SourceCount, [long]$StoredCount, [AllowNull()]$Compare, [switch]$Whole, [Parameter(Mandatory)]$Margin,
+          [long]$Gone = 0, [long]$Asked = 0, [switch]$CountIsNow, [switch]$MissingWarnOnly)
+    $read = 0L; $mism = 0L; $drift = 0L
+    if ($Compare) { $read = [long]$Compare.Sampled; $mism = [long]$Compare.FieldMismatches; $drift = [long]$Compare.Drift }
+    $src = [long][Math]::Max(0L, $SourceCount); $st = [long][Math]::Max(0L, $StoredCount)
+    $held = $st
+    if ($CountIsNow -and $Gone -gt 0 -and $Asked -gt 0) {
+        $g = $(if ($Whole) { [long]$Gone } else { [long][Math]::Floor([double]$Gone * $st / [double]$Asked) })
+        $held = [long][Math]::Max(0L, $st - $g)
+    }
+    $missing = [long][Math]::Max(0L, $src - $held)
+    $allowed = Get-SIDataHealthAllowed -Sampled $src -Margin $Margin
+    $fAllowed = Get-SIDataHealthAllowed -Sampled $read -Margin $Margin
+    $why = ''
+    if ($src -le 0) {
+        $v = Get-SIDataHealthVerdict -Sampled 0 -Differ 0 -Margin $Margin -StoredCount $st
+        if ($st -gt 0) { $why = ('the source answered with no records while the newest collection holds {0}' -f $st) }
+        return [pscustomobject]@{ Sampled = 0L; Found = 0L; Missing = 0L; FieldMismatches = $mism; Drift = $drift; Allowed = $allowed; FieldsRead = $read; FieldsAllowed = $fAllowed; Verdict = $v; Why = $why }
+    }
+    # 3.1.66 review M1: a count of a DIFFERENT set than the collection's (-MissingWarnOnly: Defender's devices seen in 30 days,
+    # offboarded / re-onboarded ids included) says its missing records only -- they never make the source anomalous (never
+    # Unhealthy, never a data-out hold) until both numbers are compared on internal; the sampled fields still judge
+    $judgedMissing = $(if ($MissingWarnOnly) { 0L } else { $missing })
+    if ($Whole) {
+        $v = Get-SIDataHealthVerdict -Sampled $src -Differ (Get-SIDataHealthDiffer -Missing $judgedMissing -Mismatches $mism -Drift $drift) -Margin $Margin
+    } else {
+        $v = 'ok'
+        if ($judgedMissing -gt $allowed) { $v = 'anomalous' }
+        if ((Get-SIDataHealthDiffer -Missing 0 -Mismatches $mism -Drift $drift) -gt $fAllowed) { $v = 'anomalous' }
+        $why = ('fields: {0} sampled record(s) read from the source, {1} differing (allowed {2})' -f $read, ($mism - [Math]::Min($mism, $drift)), $fAllowed)
+    }
+    if ($missing -gt 0) { $why = @(@(('{0} record(s) the source holds are not in the newest collection (source {1}, SecurityInsight {2})' -f $missing, $src, $held), $why) | Where-Object { $_ }) -join '; ' }
+    $warn = [bool]($MissingWarnOnly -and $missing -gt $allowed)
+    if ($warn) { $why = $why + ' -- said only: the source''s count covers another set than the collection (it never makes this source anomalous or holds data out)' }
+    [pscustomobject]@{ Sampled = $src; Found = [long][Math]::Min($src, $held); Missing = $missing; FieldMismatches = $mism; Drift = $drift; Allowed = $allowed; FieldsRead = $read; FieldsAllowed = $fAllowed; Verdict = $v; Why = $why; WarnMissing = $warn }
 }
 
 function Select-SIDataHealthSample {

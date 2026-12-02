@@ -687,9 +687,8 @@ function Get-SISetupResourceProviderList {
         or public IP; the Container Apps environment is a consumption one without a virtual network).
     #>
     param([switch]$Pro)
-    $l = @('Microsoft.App', 'Microsoft.OperationalInsights', 'Microsoft.Insights', 'Microsoft.ContainerRegistry', 'Microsoft.ManagedIdentity', 'Microsoft.KeyVault', 'Microsoft.Storage')
-    if ($Pro) { $l += 'Microsoft.Sql' }
-    $l
+    # #1516: the ONE list, engine\_shared\SI-AzRest.ps1 (the update registers the same providers)
+    Get-SIResourceProviderList -Pro:$Pro
 }
 
 function Register-SIResourceProvider {

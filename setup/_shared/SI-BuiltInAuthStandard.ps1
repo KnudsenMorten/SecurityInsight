@@ -233,7 +233,7 @@ function Invoke-SIBuiltInAuthMcpConverge {
     param([Parameter(Mandatory)][scriptblock]$Arm, [ValidateSet('plan', 'apply')][string]$Mode = 'plan',
           [Parameter(Mandatory)][string]$McpAppId, [Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ClientId,
           [scriptblock]$Probe, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [string]$OpenIdIssuer = '',
-          [int]$Tries = 6, [int]$PauseSeconds = 10, [int]$ProbeTries = 6, [int]$BusyTries = 30,
+          [int]$Tries = 6, [int]$PauseSeconds = 10, [int]$ProbeTries = 6, [int]$BusyTries = 30, [int]$RevisionTries = 36,
           [string]$AuthApiVersion = $script:SIBuiltInAuthApi, [string]$AppApiVersion = $script:SIBuiltInAuthAppApi)
     $lines = New-Object System.Collections.Generic.List[string]
     $warn = New-Object System.Collections.Generic.List[string]
@@ -284,6 +284,9 @@ function Invoke-SIBuiltInAuthMcpConverge {
             $lines.Add(('{0}: Microsoft''s authentication is in front (bearer tokens only; a request without a token is refused by the platform)' -f $mcp))
             return (& $res $true 'in-place')
         }
+        # nothing is changed while the MCP app's revision is still starting (ready by its replicas, SI-BuiltInAuth.ps1)
+        $rw = Wait-SIBuiltInAuthRevisionReady -Arm $Arm -AppId $McpAppId -Sleep $Sleep -Tries $RevisionTries -PauseSeconds $PauseSeconds -AppApiVersion $AppApiVersion
+        if (-not $rw.Ok) { $warn.Add(('{0}: Microsoft''s authentication was NOT put in front -- the MCP app is not running yet: {1}' -f $mcp, $rw.Why)); return (& $res $false 'failed') }
         $written = $true
         $null = Invoke-SIBuiltInAuthBusyWrite -Arm $Arm -Method 'PUT' -Path $authPath -Body $want -AppPath $appPath -Sleep $Sleep -BusyTries $BusyTries -PauseSeconds $PauseSeconds
         $ok = $false; $last = $null

@@ -10,13 +10,13 @@
     row for row, What changed and the summary groups from the change set compared with their full builds):
       1. the page indexes of the history are there (SI-IndexBuild.ps1 $script:SIHistoryIndexes, built in the index-build
          window) -- else the stored rows serve, said, so a page never reads slower than today;
-      2. WHAT EACH READER RETURNS is compared: the reader's own statement run twice on the same connection, once forced to the
-         stored rows and once to the history (SESSION_CONTEXT 'si.finding.source'), every row as JSON, hashed (SHA-256, byte
-         exact, case sensitive) and compared as a multiset -- recorded in sidata.HistoryCompare (Reader 'reader: <name>');
-      3. all the same = Serves 1 (the readers read the history); ANY difference = Serves 0, the history row 'differs', a WARNING
-         of the run (the fix request; ids, reader names and counts only, never a value) -- that collection's readers read the
-         stored rows, and a published run's pointer (PublishedRun.FindingSource) says 'stored'. A difference never publishes
-         unverified rows.
+      2. Serves 1 (the readers read the history) for a collection still 'verified' with its marks unmoved. Not verified (the
+         history step found a difference: 'differs', 'written', ...) = Serves 0 -- its readers read the stored rows, and a
+         published run's pointer (PublishedRun.FindingSource) says 'stored'. Unverified rows are never published.
+      moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- until 3.1.65 step 2
+      also ran WHAT EACH READER RETURNS twice per collection (stored vs history, every row hashed, sidata.HistoryCompare 'reader:
+      <name>', a difference = 'differs' + a run warning). That compare (Invoke-SIDataHistoryReaderCompare, kept below) runs in the
+      tests (SIv3-FindingHistoryReaders) only.
     Mode shadow = nothing is served from the history (every Serves 0); off = nothing of this runs (sidata.FindingSourceOf also
     reads the setting, so the readers go back to the stored rows at once). Never fails the data sync.
     PowerShell 5.1 and 7 (no ?. / ??). No PowerShell module.
@@ -135,7 +135,8 @@ function ConvertTo-SIDataHistoryRowText {
 
 function Invoke-SIDataHistoryReaderCompare {
     <# Every reader of Get-SIDataHistoryReaders for one collection: stored vs history. Records sidata.HistoryCompare
-       'reader: <name>' per reader. Returns @{ Readers = [@{ Name; Rows; Differences; Outcome; Detail }]; Differences }. #>
+       'reader: <name>' per reader. Returns @{ Readers = [@{ Name; Rows; Differences; Outcome; Detail }]; Differences }.
+       Since 3.1.66 (RUN-WEIGHT-1) a TEST tool only: no customer run calls it (Invoke-SIDataHistoryServe serves the verified). #>
     # -Sample (review B2, SI_Data_OneModel on): @{ Seed; Pct; Slot } -- every reader that reads its collection by "<alias>.CollectionId =
     # @CollectionId" reads only the sampled CIs (the rolling part + the 10 %: the same choice as the history's compare), so the
     # compare is linear in the sample; a reader without that filter (a bounded batch) is compared whole
@@ -287,28 +288,13 @@ EXEC (N'UPDATE h SET Serves = 0 FROM sidata.HistoryRun AS h WHERE h.Serves = 1 A
             $whenText = if ($when -is [datetime]) { $when.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { [string]$when }
             if ([int](Get-SIDataHistoryRowValue $cd 'Serves') -eq 1 -and [int](Get-SIDataHistoryRowValue $cd 'Fresh') -eq 0) { $served.Add($cid); continue }
             if ($setUnknown) { continue }
-            $oneModelOn = ($null -ne $OneModel -and [bool]$OneModel.On)
-            # review B2: with the switch on the readers ARE compared every run -- on the same sampled CIs as the history's compare
-            # (the collection's rolling part, kept in HistoryRun.RollSlot, + the 10 %); a collection compared before its part was
-            # recorded is compared whole once. A difference = not served (the stored rows serve) and the warning, until it compares clean
-            $smp = $null
-            if ($oneModelOn -and (Get-Command -Name Get-SIDataChangedSetContract -ErrorAction SilentlyContinue)) {
-                $slot = & $Invoke "SET NOCOUNT ON; IF COL_LENGTH(N'sidata.HistoryRun', N'RollSlot') IS NOT NULL EXEC sys.sp_executesql N'SELECT RollSlot FROM sidata.HistoryRun WHERE CollectionId = CONVERT(int, @C)', N'@C nvarchar(20)', @C = @C;" @{ C = [string]$cid } 'scalar'
-                if ($null -ne $slot -and -not ($slot -is [System.DBNull])) { $smp = @{ Seed = [int]($cid % 2147483647); Pct = [int](Get-SIDataChangedSetContract).SamplePercent; Slot = [int]$slot } }
-            }
-            $cmp = Invoke-SIDataHistoryReaderCompare -Invoke $Invoke -CollectionId $cid -Readers $Readers -Sample $smp
-            if ($cmp.Differences -eq 0) {
-                $null = & $Invoke "SET NOCOUNT ON; EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 1, ServedAt = SYSUTCDATETIME() WHERE CollectionId = CONVERT(int, @C) AND State = N''verified''', N'@C nvarchar(20)', @C = @C;" @{ C = [string]$cid } 'nonquery'
-                $served.Add($cid)
-                if ($smp) { & $Log 'OK' ("history     : the collection of {0} is read from its history -- what {1} reader(s) return for its sampled CIs (part {2} of 7 and {3} %) compared with the stored rows: the same" -f $whenText, @($cmp.Readers).Count, $smp.Slot, $smp.Pct) }
-                else { & $Log 'OK' ("history     : the collection of {0} is read from its history -- what {1} reader(s) return compared with the stored rows: the same ({2})" -f $whenText, @($cmp.Readers).Count, ((@($cmp.Readers) | ForEach-Object { '{0} {1:N0}' -f $_.Name, $_.Rows }) -join ', ')) }
-            } else {
-                $bad = @($cmp.Readers | Where-Object { $_.Differences -gt 0 })
-                $text = ((@($bad) | ForEach-Object { '{0}: {1}' -f $_.Name, $_.Detail }) -join '; '); if ($text.Length -gt 900) { $text = $text.Substring(0, 897) + '...' }
-                $null = & $Invoke "SET NOCOUNT ON; EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 0, State = N''differs'', Differences = ISNULL(Differences, 0) + CONVERT(bigint, @D), Diff = LEFT(CONCAT(Diff, N'' readers: '', @T), 1000) WHERE CollectionId = CONVERT(int, @C)', N'@C nvarchar(20), @D nvarchar(20), @T nvarchar(1000)', @C = @C, @D = @D, @T = @T;" @{ C = [string]$cid; D = [string]$cmp.Differences; T = $text } 'nonquery'
-                $fall.Add([pscustomobject]@{ When = $whenText; Reader = ((@($bad) | ForEach-Object { $_.Name }) -join ', '); Differences = $cmp.Differences; Detail = $text })
-                & $Log 'WARN' ("history     : the collection of {0}: what its readers return differed between the history and the stored rows ({1}) -- its readers read the stored rows; nothing different was published" -f $whenText, $text)
-            }
+            # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the readers'
+            # compare (every reader run twice, stored vs history, Invoke-SIDataHistoryReaderCompare) left the run: serving FOLLOWS THE
+            # RECONCILIATION'S VERIFIED STATE (the candidates are 'verified' with their marks unmoved; the UPDATE below serves only a
+            # row still 'verified'). What every reader returns from the history is proven by the tests (SIv3-FindingHistoryReaders).
+            $null = & $Invoke "SET NOCOUNT ON; EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 1, ServedAt = SYSUTCDATETIME() WHERE CollectionId = CONVERT(int, @C) AND State = N''verified''', N'@C nvarchar(20)', @C = @C;" @{ C = [string]$cid } 'nonquery'
+            $served.Add($cid)
+            & $Log 'OK' ("history     : the collection of {0} is read from its history (its history is verified)" -f $whenText)
         }
         $res.Served = $served.ToArray(); $res.Fallback = $fall.ToArray()
     } catch {

@@ -796,8 +796,6 @@ foreach ($__raSqlDep in @('../_shared/data-sql/SI-DataModel.ps1', '../_shared/da
 . (Join-Path $PSScriptRoot '_shared/RA-OutBlock.ps1')   # #692 the generated data-out block of every report
 # #541: the scope preamble -- the one reader of the customer's scope, the report's factor set, the typed KQL builders.
 . (Join-Path $PSScriptRoot '_shared/RA-ScopePreamble.ps1')
-# #546: unknown is never a finding -- the run log says, per report, how many assets could not be judged.
-. (Join-Path $PSScriptRoot '_shared/RA-UnknownCount.ps1')
 # #546: shipped default exclusion rules for Microsoft recommendations that are known false positives in a stated situation.
 . (Join-Path $PSScriptRoot '_shared/RA-RecommendationExclusions.ps1')
 # #561 / #562: the one classification mechanism -- every output row's finding dimensions (si_component: SQL, OS, ...).
@@ -1005,7 +1003,7 @@ $script:_GlobalExcludeFileName = 'RiskAnalysisGlobalExclusions.custom.json'
 # #278: reports that hand their findings to another report -- the query side (Resolve-RADefenderHandoffBlock) and the run-over-run guards.
 . (Join-Path $PSScriptRoot '_shared/RA-ReportHandoff.ps1')
 # #673 plan B: the Defender de-duplication of the Azure recommendation reports done in the engine against the run's
-# Defender list in SQL (SI_RA_DefenderFilterInEngine / SI_RA_DefenderFilterCompare, in-engine on by default since rc2, compare off -- REMOVE-ME)
+# Defender list in SQL (SI_RA_DefenderFilterInEngine, on by default since rc2 -- REMOVE-ME)
 . (Join-Path $PSScriptRoot '_shared/RA-DefenderFilter.ps1')
 # #1275 stage 2: the attack-path reports from vulnerable devices to Azure -- the Exposure Graph read ONCE per run and joined
 # in SQL slice by slice (Invoke-GraphHuntingQuery asks it first; a worker uses its producer's load).
@@ -1070,18 +1068,23 @@ if ($script:RAScaleRole -eq 'worker') {
         Test-RAScaleOutRunLive -Store $script:RAScaleStore -Engine ([string]$script:RAScaleManifest['Engine']) -RunId ([string]$script:RAScaleRunId) -CollectionState $cs
     }
     $script:AutoBucketWriteGate = $script:RAScaleLive
+    $script:RAScaleLiveAtUtc = $null   # RUN-WEIGHT-1: the last LIVE answer (Assert-RAScaleOutWorkerLive asks at most once a minute)
     Write-Info ('[scale-out] worker of run {0}: report {1} first' -f $script:RAScaleRunId, [string]$script:RAScaleFirst.Payload.Report)
 }
 function Assert-RAScaleOutWorkerLive {
     <# #882: a queue worker whose run is over (Test-RAScaleOutRunLive, fail closed) stops HERE and writes nothing more for it --
        no rows, no hand-over, no marker, no bucket counts. The report's message is left to the queue: the run is over, so the
        worker that takes it next discards it. The entry point sees $global:SI_RA_ScaleOutRunOver and keeps no counts either.
-       -Where: what the worker was about to do (the line says it). A single job or a producer: nothing is asked. #>
-    param([string]$Where = 'here')
+       -Where: what the worker was about to do (the line says it). A single job or a producer: nothing is asked.
+       RUN-WEIGHT-1 (2026-12-01, 3.1.66): at a slice it is asked at most once a minute (Test-RAScaleOutLiveCheckDue); -Always
+       (before the hand-over) asks every time. #>
+    param([string]$Where = 'here', [switch]$Always)
     if ($script:RAScaleRole -ne 'worker' -or $null -eq $script:RAScaleLive) { return }
+    if (-not (Test-RAScaleOutLiveCheckDue -LastLiveUtc $script:RAScaleLiveAtUtc -Always:$Always)) { return }
     $l = $null
     try { $l = & $script:RAScaleLive } catch { $l = [pscustomobject]@{ Live = $false; Why = [string]$_.Exception.Message } }
-    if ($l -and [bool]$l.Live) { return }
+    if ($l -and [bool]$l.Live) { $script:RAScaleLiveAtUtc = [datetime]::UtcNow; return }
+    $script:RAScaleLiveAtUtc = $null
     $why = if ($l) { [string]$l.Why } else { 'the check answered nothing' }
     $global:SI_RA_ScaleOutRunOver = $why
     Write-Warn2 ("[scale-out] this worker stops {0}: {1} -- it writes nothing more for that run (no rows, no hand-over, no bucket counts)" -f $Where, $why)
@@ -3502,7 +3505,10 @@ if ($ResultAll.Count -eq 0) {
     # it would DROP THE WHOLE REPORT FROM THE CUSTOMER'S EXPORT, silently, in the name of a feature
     # whose entire purpose is to prevent silent loss. A guard must never be the reason a good run
     # loses data.
-    if ($null -ne $global:RA_ColumnFillThisRun) {
+    # RUN-WEIGHT-1 (2026-12-01, 3.1.66; owner 'then let them go' / 'if they block time'): with the result in SQL the report's
+    # filled values are counted ONCE, in SQL, over its stored rows (Complete-RAReportInStream, Get-RAStreamColumnFill) --
+    # never here, cell by cell, for every slice. Without the database (the result in memory) the count is taken here as before.
+    if ($null -ne $global:RA_ColumnFillThisRun -and -not $script:RAStreamOn) {
         try {
             $__snap = Get-RAColumnFillSnapshot -Rows @($Shaped) -Exclude @($script:RAStreamStoredOnlyCols)
             # #1321: a part's counts are added up over the slice and counted when the slice is in (the counts add up)
@@ -3544,53 +3550,6 @@ if ($null -eq $script:RAReportStatusDone) { $script:RAReportStatusDone = @{} }
 if ($null -eq $script:RAReportQueryHash) { $script:RAReportQueryHash = @{} }
 # #692: per report, the fingerprint(s) it had before a declared structure-only change (Get-RAReportQueryFingerprintCarry, ';')
 if ($null -eq $script:RAReportQueryHashCarry) { $script:RAReportQueryHashCarry = @{} }
-
-# #641 THE BUCKET PROOF (on demand: SI_RA_BucketProof = on): for every report small enough to run WHOLE (at most
-# SI_RA_BucketProofMaxRows rows, default 20,000), the rows its buckets returned are compared with the rows the unbucketed
-# query returns -- row by row, every column. The verdict is said and stored with the report's completeness.
-$script:RAProof = $null
-function Reset-RAProof {
-    $on = ([string]$global:SI_RA_BucketProof).Trim().ToLowerInvariant() -in 'on', 'true', '1', 'yes'
-    $max = 20000; if ([int]$global:SI_RA_BucketProofMaxRows -gt 0) { $max = [int]$global:SI_RA_BucketProofMaxRows }
-    $script:RAProof = @{ On = $on; Max = $max; Sigs = (New-Object 'System.Collections.Generic.Dictionary[string,int]'); Rows = 0L; Over = $false }
-}
-function Get-RAProofSig {
-    param($Row)
-    $o = [ordered]@{}; foreach ($n in @($Row.PSObject.Properties.Name | Sort-Object)) { $o[$n] = $Row.$n }
-    Get-RAStreamHash16 -Text ((ConvertTo-RAStreamJson -Row ([pscustomobject]$o)).Json)
-}
-function Add-RAProofRows {
-    param([AllowEmptyCollection()][object[]]$Rows = @())
-    if ($null -eq $script:RAProof -or -not $script:RAProof.On -or $script:RAProof.Over) { return }
-    foreach ($r in $Rows) {
-        if ($null -eq $r) { continue }
-        $script:RAProof.Rows++
-        if ($script:RAProof.Rows -gt $script:RAProof.Max) { $script:RAProof.Over = $true; $script:RAProof.Sigs.Clear(); return }
-        $s = Get-RAProofSig $r
-        if ($script:RAProof.Sigs.ContainsKey($s)) { $script:RAProof.Sigs[$s]++ } else { $script:RAProof.Sigs[$s] = 1 }
-    }
-}
-function Get-RAProofVerdict {
-    <# The report's rows from its buckets against the unbucketed query's rows. '' when the proof is off. #>
-    param([Parameter(Mandatory)][string]$Query)
-    if ($null -eq $script:RAProof -or -not $script:RAProof.On) { return '' }
-    if ($script:RAProof.Over) { return ('bucket proof: not run -- more than {0} rows, too large to run whole' -f $script:RAProof.Max) }
-    $q = $Query
-    if (Test-QueryHasBucketFilterBlock -Query $q) { $q = Replace-BucketFilterBlock -Query $q -BucketFilterKql (New-BucketFilterKql -BucketCount 1 -BucketIndex 0 -ReportName $ReportName) }
-    $script:_CurrentBucketCount = 0; $script:_CurrentBucketIndex = 0
-    try {
-        $conv = Get-RABucketRows -Resp (Invoke-GraphHuntingQuery -Query $q -ReconnectMaxAgeMinutes $global:GraphReconnectMaxAgeMinutes -MaxRetries 1)
-        if (-not $conv.Ok) { return ('bucket proof: the whole query''s result could not be read -- {0}' -f $conv.Error) }
-    } catch { return ('bucket proof: the whole query could not run -- {0}' -f $_.Exception.Message) }
-    $whole = New-Object 'System.Collections.Generic.Dictionary[string,int]'
-    $n = 0L
-    foreach ($r in @($conv.Rows)) { if ($null -eq $r) { continue }; $n++; $s = Get-RAProofSig $r; if ($whole.ContainsKey($s)) { $whole[$s]++ } else { $whole[$s] = 1 } }
-    $missing = 0L; $extra = 0L
-    foreach ($k in $whole.Keys) { $b = 0; if ($script:RAProof.Sigs.ContainsKey($k)) { $b = $script:RAProof.Sigs[$k] }; if ($whole[$k] -gt $b) { $missing += ($whole[$k] - $b) } }
-    foreach ($k in $script:RAProof.Sigs.Keys) { $w = 0; if ($whole.ContainsKey($k)) { $w = $whole[$k] }; if ($script:RAProof.Sigs[$k] -gt $w) { $extra += ($script:RAProof.Sigs[$k] - $w) } }
-    if ($missing -eq 0 -and $extra -eq 0) { return ('bucket proof: EQUAL -- the buckets returned the same {0} row(s) as the whole query' -f $n) }
-    ('bucket proof: DIFFERENT -- the whole query returned {0} row(s); {1} of them were missing from the buckets, {2} bucket row(s) are not in it' -f $n, $missing, $extra)
-}
 
 function Test-RABucketRowCount {
     <#
@@ -3641,7 +3600,7 @@ function Add-RAStreamBucket {
     $__sliceIn = $Rows
     $rows = @($Rows | Where-Object { $null -ne $_ })
     if (-not $script:RAStreamOn) { return }
-    if ($Complete) { Clear-RAStreamReport -Stream $script:RAStream -Why 'one query slice returned the complete result'; Reset-RAProof }
+    if ($Complete) { Clear-RAStreamReport -Stream $script:RAStream -Why 'one query slice returned the complete result' }
     # #673 plan B: what this slice retrieved before the Defender filter and what the filter handed off (nothing when off)
     if (Get-Command -Name Add-RADfcAccount -ErrorAction SilentlyContinue) { Add-RADfcAccount -Bucket $Bucket }
     if ($rows.Count -eq 0) { return }
@@ -3650,7 +3609,6 @@ function Add-RAStreamBucket {
         $null = Add-RAStreamStage -Stream $script:RAStream -Rows $rows -Bucket $Bucket
     } else {
         $script:RAStream.Current.Retrieved += $rows.Count
-        Add-RAProofRows -Rows $rows
         if ($script:RAStream.Grain -eq 'Detailed') {
             # #1321: a Detailed slice a part at a time -- the slice's own array is handed over (its rows are let go as
             # their part is done), never a copy that would hold every row to the end
@@ -3720,8 +3678,6 @@ function Add-RAStreamBucketGuarded {
         $Rows = $null
         [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); [System.GC]::Collect()
         $removed = [long](Undo-RAStreamBucket -Stream $script:RAStream -Bucket $Bucket -Retrieved $count)
-        # the bucket proof (on demand) cannot prove a report whose slice was taken back: it says so instead of mis-counting
-        if ($null -ne $script:RAProof -and $script:RAProof.On) { $script:RAProof.Over = $true; $script:RAProof.Sigs.Clear() }
         Write-Warn2 ("query slice {0}: not enough memory to process its {1:N0} row(s) at once -- nothing of it is kept ({2:N0} stored row(s) removed); the same rows are asked again in smaller slices" -f $Bucket, $count, $removed)
         return $false
     }
@@ -3847,10 +3803,47 @@ function Get-RAReportExpectedRows {
 # read) and the run's publish was refused. The source is now counted right next to the read: once just BEFORE the
 # report's first query slice (C1) and once just AFTER its last (C2), before that slice is scored and written. Both are
 # the report's query whole ('| count', Get-RAReportExpectedRows -WholeOnly); the verdict is Get-RAReadCountVerdict.
+# RUN-WEIGHT-1 (2026-12-01, 3.1.66; owner 'then let them go' / 'if they block time'): ONE whole count per report. C1 is
+# taken as before; C2 only when C1 had no count (a 504, a refusal) -- the independent check after the read that review F1
+# (#1275 (3)) requires before the slices' rows may ever stand for the count. A report whose C1 answered is judged on C1.
 # ---------------------------------------------------------------------------------------------------------------------
 function Reset-RAReadCounts {
     <# The report's two counts of the source are not taken yet (a report's start, and each run of its slices again). #>
     $script:RAReadCounts = @{ Before = $null; After = $null }
+}
+
+function Test-RAReadCountAfterNeeded {
+    <# RUN-WEIGHT-1 (2026-12-01): whether the count just after the read (C2) is asked, right where it always was. Asked when
+       the count just before the read (C1) gave no number, AND (3.1.66 review H2, the 2026-10-26 case: a source that shrinks
+       while it is read -- 20,547 before, 20,470 after, 20,475 read = Complete) whenever fewer rows were read than C1 says, or
+       the rows read are not known here (-ReadSoFar $null): the verdict then judges on the lower of the two counts, as before.
+       Only a read that reached C1 is counted once. #>
+    param([AllowNull()]$ReadSoFar = $null)
+    if ($null -eq $script:RAReadCounts) { return $true }
+    $b = $script:RAReadCounts['Before']
+    if ($null -eq $b -or $null -eq $b['Count']) { return $true }
+    if ($null -eq $ReadSoFar) { return $true }
+    return ([long]$ReadSoFar -lt [long]$b['Count'])
+}
+
+function Get-RARespRowCount {
+    <# PURE. The rows one hunting answer holds, without converting it ($null when its shape does not say -- C2 is then asked). #>
+    param($Resp)
+    if ($null -eq $Resp) { return 0L }
+    try {
+        if ($Resp -is [pscustomobject] -and $Resp.PSObject.Properties['_SIDirectRows']) { return [long]@($Resp._SIDirectRows).Count }
+        if ($null -eq $Resp.Results -or $null -eq $Resp.Results.AdditionalProperties) { return 0L }
+        # the ROWS are the answer's results -- never the property bag of one row (PowerShell unrolls a single row, whose bag's
+        # Count is its number of COLUMNS: a one-row slice read as many rows, review A of 3.1.66)
+        return [long]@($Resp.Results).Count
+    } catch { }
+    $null
+}
+
+function Get-RAStreamReadSoFar {
+    <# The rows the report's converted slices hold so far (the result in SQL), or $null when it is not known here. #>
+    if ($script:RAStreamOn -and $null -ne $script:RAStream -and $null -ne $script:RAStream.Current) { return [long]$script:RAStream.Current.Retrieved }
+    $null
 }
 
 function Invoke-RAReadCount {
@@ -3936,17 +3929,21 @@ function Complete-RAReportCompleteness {
         $exp = @{ Count = $null; Error = [string]$__lostV.Reason; How = '' }
         $v = @{ State = 'NotComplete'; Reason = [string]$__lostV.Reason }
     } else {
-        # COUNT TIMING: the source was counted right next to the read -- C1 just before its first slice, C2 just after its
-        # last (Invoke-RAReadCount). C2's whole count is the report's count; when it could not be sent whole (or was not
-        # taken), the count is had here as before -- its fallbacks on what the slices returned, the whole query not asked
-        # again when C2 already asked it. A report with no count taken next to its read is counted here, as before.
+        # COUNT TIMING: the source is counted right next to the read -- C1 just before its first slice; C2 just after its last
+        # ONLY when C1 gave no number (RUN-WEIGHT-1, 2026-12-01, 3.1.66: every report ran its whole query as '| count' twice).
+        # C2's count, else C1's, is the report's count (Get-RAReadCountVerdict: retrieved below it = NOT COMPLETE -- the short
+        # read still freezes the report). When neither had a number, its fallbacks run here as before on what the slices
+        # returned -- the whole query not asked again (C2's answer, else C1's, is handed over).
         $__c1 = $null; $__c2 = $null
         if ($script:RAReadCounts -is [System.Collections.IDictionary]) { $__c1 = $script:RAReadCounts['Before']; $__c2 = $script:RAReadCounts['After'] }
         if ($null -ne $__c1) { $__c1Count = $__c1['Count'] }
         $__c2At = $(if ($null -ne $__c2) { $__c2['At'] } else { $null })
         if ($null -ne $__c2 -and $null -ne $__c2['Count']) { $exp = @{ Count = $__c2['Count']; Error = ''; How = 'whole' } }
+        # a C2 that was asked and gave no number: its fallbacks as before (both counts then judge, as before RUN-WEIGHT-1)
+        elseif ($null -eq $__c2 -and $null -ne $__c1Count) { $exp = @{ Count = $__c1Count; Error = ''; How = 'whole' }; $__c2At = $__c1['At'] }
         else {
-            $exp = Get-RAReportExpectedRows -Query $Query -ReportName $ReportName -BucketCount ([int]$script:RACountBuckets) -RowColumns $RowColumns -Retrieved $__srcRetrieved -ExtraGroupKeys $__extraKeys -LostSlices @($script:_RABucketLoss | Where-Object { $_ }).Count -Whole $__c2
+            $__wholeAsked = $(if ($null -ne $__c2) { $__c2 } else { $__c1 })
+            $exp = Get-RAReportExpectedRows -Query $Query -ReportName $ReportName -BucketCount ([int]$script:RACountBuckets) -RowColumns $RowColumns -Retrieved $__srcRetrieved -ExtraGroupKeys $__extraKeys -LostSlices @($script:_RABucketLoss | Where-Object { $_ }).Count -Whole $__wholeAsked
             $__c2At = [datetime]::UtcNow
         }
         $v = Get-RAReadCountVerdict -Before $__c1Count -After $exp.Count -Retrieved $__srcRetrieved -CountError ([string]$exp.Error) -BeforeUtc $(if ($null -ne $__c1) { $__c1['At'] } else { $null }) -AfterUtc $__c2At
@@ -3977,11 +3974,6 @@ function Complete-RAReportCompleteness {
         $sv = Get-RAStoredVerdict -Retrieved $__svRetrieved -Stored ([long]$Stored) -Total (Get-RAStreamAccountTotal -Account $script:RAStream.Current.Account) -CrossSliceDuplicates $CrossSliceDuplicates -Handed $__svHanded
         if ($sv.State -eq 'NotComplete') { $v = @{ State = 'NotComplete'; Reason = (@([string]$sv.Reason, [string]$v.Reason) | Where-Object { $_ }) -join ' | ' } }
         elseif ($sv.Reason) { $v.Reason = (@([string]$v.Reason, [string]$sv.Reason) | Where-Object { $_ }) -join ' | ' }
-    }
-    $proof = Get-RAProofVerdict -Query $Query
-    if ($proof) {
-        if ($proof -match 'DIFFERENT') { Write-Err2 ("{0}: {1}" -f $ReportName, $proof) } else { Write-Info $proof }
-        $v.Reason = (@([string]$v.Reason, $proof) | Where-Object { $_ }) -join ' | '
     }
     switch ($v.State) {
         'Complete'    { Write-Info ("completeness: the source holds {0} row(s) for this report, the run retrieved {0}" -f $Retrieved) }
@@ -4031,13 +4023,18 @@ function Complete-RAReportInStream {
                 if ($m.Applied -and [int]$m.Refused -gt 0) { Write-Info ("{0} group(s) kept as separate rows per asset slice -- a column could not be combined safely, so nothing was dropped" -f $m.Refused) }
             }
             $script:__raMerged += $rowsP.Count
-            Add-RAProofRows -Rows $rowsP
             Invoke-RAReportRows -ResultAll $rowsP -RABucket ('page:{0}' -f $pageNo)
         }
         $cur.Retrieved = [long]$script:__raMerged
     }
     $fin = Complete-RAStreamReport -Stream $script:RAStream
     Write-Info ("this report: {0} row(s) retrieved from the source, {1} stored" -f $cur.Retrieved, $fin.Stored)
+    # RUN-WEIGHT-1 (2026-12-01): the column-fill guard's counts, ONCE per report, in SQL over the stored rows (its own try:
+    # the guard never costs a report -- a count that cannot be had leaves the report out of this run's comparison)
+    if ($null -ne $global:RA_ColumnFillThisRun) {
+        try { $global:RA_ColumnFillThisRun[[string]$ReportName] = Get-RAStreamColumnFill -Stream $script:RAStream -Columns @($cur.Columns) }
+        catch { $global:RA_ColumnFillThisRun.Remove([string]$ReportName); Write-Warn2 ("[ColumnFillGuard] snapshot skipped for {0}: {1}" -f $ReportName, $_.Exception.Message) }
+    }
     Write-Info (Format-RAPhaseLine -Times $cur.Times -What ("report '{0}'{1}" -f $cur.Name, $(if ($script:RAScaleSplit) { ' (the part put together here, and its own slices)' } else { '' })))   # #873 A
     Write-RAPhaseTimesToSql -Stream $script:RAStream -Times $cur.Times -What $(if ($script:RAScaleSplit) { 'report {0} part {1} of {2} (put together here)' -f $cur.Name, ([int]$script:RAScaleSplit.Part + 1), $script:RAScaleSplit.Parts } else { 'report {0}' -f $cur.Name })
     if ($null -ne $global:RA_RowCountsThisRun -and [int]$global:RA_RowCountsThisRun[[string]$ReportName] -eq 0) { Write-RAZeroRowWarning -ReportName ([string]$ReportName) }
@@ -4176,7 +4173,7 @@ function Get-RAScaleOutEngineState {
     if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = New-Object System.Collections.Generic.List[object] }
     if ($null -eq $global:RA_KqlColumnTypes -and (Get-Command -Name Reset-RAKqlColumnTypes -ErrorAction SilentlyContinue)) { Reset-RAKqlColumnTypes }
     @{ RowCounts = $global:RA_RowCountsThisRun; ColumnFill = $global:RA_ColumnFillThisRun; StatusDone = $script:RAReportStatusDone; Notes = $script:RAReportNotes
-       QueryHash = $script:RAReportQueryHash; Retries = $global:SI_UplinkRetryAnswers; EmptyGivers = $script:_RAHandoffEmptyGivers; DfcCompare = $script:RADfcCompare
+       QueryHash = $script:RAReportQueryHash; Retries = $global:SI_UplinkRetryAnswers; EmptyGivers = $script:_RAHandoffEmptyGivers
        KqlTypes = $global:RA_KqlColumnTypes; Stream = $script:RAStream; Failures = $script:_RAReportFailures; BucketLossRun = $script:_RABucketLossRun
        Jumps = $script:AutoBucketJumps; Attempted = $global:RA_ReportsAttemptedThisRun; PublishFailures = $script:_RAPublishFailures
        IngestRefused = $script:_RAIngestRefused; NotDelivered = $script:_RAResultNotDelivered; IngestNotes = $global:SI_LogIngestNotes }
@@ -4302,7 +4299,19 @@ function Invoke-RAScaleOutLocalWorker {
     $old = [Environment]::GetEnvironmentVariable('SI_RA_SCALEOUT_ROLE')
     [Environment]::SetEnvironmentVariable('SI_RA_SCALEOUT_ROLE', 'worker')
     [Environment]::SetEnvironmentVariable('SI_RA_SCALEOUT_LOCAL', '1')
-    try { & pwsh -NoProfile -File $entry | Out-Host; Write-Info ('[scale-out] the worker in this job ended (exit {0})' -f $LASTEXITCODE) }
+    # 3.1.66 M4 (release review B): a WATCHED child (SI-CollectParts.ps1 Invoke-SIWatchedChild) -- killed out of memory or ended with
+    # an error, it fails only the report it held (back to the queue for a queue-scaled worker); no CPU and no output for the window
+    # (the queue's hold on a report, twice a query slice's time limit, or three times the longest quiet stretch so far) = stopped
+    try {
+        $floor = [double](Get-SIWorkItemLeaseSeconds); try { $floor = [Math]::Max($floor, 2.0 * [double](Get-SIRaSliceSecondsLimit)) } catch { }
+        if ($null -eq $script:RALocalQuiet) { $script:RALocalQuiet = 0.0 }
+        # 3.1.66 R-1: the child's .NET heap is held below what the container has left (a report that needs more fails ALONE)
+        $mem = Get-SIContainerMemory; $heap = 0L; if ($mem) { $heap = Get-SIWatchedChildHeapLimit -Limit $mem.Limit -Used $mem.Used }
+        $c = Invoke-SIWatchedChild -Command ("& '{0}'" -f $entry.Replace("'", "''")) -Env @{ SI_RA_SCALEOUT_ROLE = 'worker'; SI_RA_SCALEOUT_LOCAL = '1' } -HeapLimitBytes $heap -WindowSeconds (Get-SIWatchedChildWindow -FloorSeconds $floor -LongestQuietSeconds $script:RALocalQuiet)
+        if ($c.Outcome -eq 'exited' -and $c.LongestQuietSeconds -gt $script:RALocalQuiet) { $script:RALocalQuiet = [double]$c.LongestQuietSeconds }
+        if ($c.Outcome -eq 'abandoned') { Write-Warn2 ('[scale-out] the worker in this job showed no sign of life and was stopped ({0}) -- the report it held goes back to the queue for a queue-scaled worker; this job goes on' -f $c.Why) }
+        else { Write-Info ('[scale-out] the worker in this job ended (exit {0}){1}' -f $c.ExitCode, $(if ($c.ExitCode -ne 0) { ' -- a report it held goes back to the queue for a queue-scaled worker; this job goes on' } else { '' })) }
+    }
     finally { [Environment]::SetEnvironmentVariable('SI_RA_SCALEOUT_ROLE', $old); [Environment]::SetEnvironmentVariable('SI_RA_SCALEOUT_LOCAL', $null) }
 }
 function Invoke-RAScaleOutProducerPass {
@@ -4328,23 +4337,26 @@ function Invoke-RAScaleOutProducerPass {
         try { $__soCache = Read-AutoBucketCache -Path (Get-AutoBucketCachePath -SettingsPath $global:SettingsPath) } catch { $__soCache = @{} }
         if ($__soCache -isnot [hashtable]) { $__soCache = @{} }
     }
-    $__soProof = ([string]$global:SI_RA_BucketProof).Trim().ToLowerInvariant() -in 'on', 'true', '1', 'yes'
     # #873 B: the rows each report returned at its last run (the bucket history in the database) -- a report is split by
     # its share of the run's measured rows; a report never measured, by its slices as before
     $__soHist = @{}
     if ((Test-AutoBucketSqlActive) -and $script:AutoBucketSql.History -is [hashtable]) { $__soHist = $script:AutoBucketSql.History }
     $plan = @(New-RAScaleOutPlan -Workers $__soWorkers -Reports @(foreach ($n in @($global:RA_TemplateReportNames)) {
         $e = & $entryOf ([string]$n)
-        $sp = $false; $nb = 0; $rw = 0L
+        $sp = $false; $nb = 0; $rw = 0L; $sec = 0.0
         if ($e) {
+            # 3.1.66: the report's measured time (its slices' seconds at its last run) decides its split and its place in the queue
+            $sec = Get-RAScaleOutMeasuredSeconds -History $__soHist -Report ([string]$n)
             $ub = $null; if ($e.PSObject.Properties['UseBucketFilter']) { $ub = $e.UseBucketFilter }
             $bc = $null; if ($e.PSObject.Properties['BucketCount']) { $bc = $e.BucketCount }
-            $sp = Test-RAScaleOutSplittable -Name ([string]$n) -Query ([string]$e.ReportQuery) -UseBucketFilter $ub -BucketCount $bc -AutoBucket ([bool]$global:AutoBucketCount) -Proof $__soProof
+            $sp = Test-RAScaleOutSplittable -Name ([string]$n) -Query ([string]$e.ReportQuery) -UseBucketFilter $ub -BucketCount $bc -AutoBucket ([bool]$global:AutoBucketCount)
             # every report's remembered slices: the run's fair share, and the queue's largest-first order (#831)
             $nb = Get-RAScaleOutRememberedBuckets -Cache $__soCache -Report ([string]$n)
             $rw = Get-RAScaleOutMeasuredRows -History $__soHist -Report ([string]$n)
         }
-        [pscustomobject]@{ Name = [string]$n; HasEntry = [bool]$e; Buckets = $nb; Splittable = $sp; Rows = $rw } }))
+        [pscustomobject]@{ Name = [string]$n; HasEntry = [bool]$e; Buckets = $nb; Splittable = $sp; Rows = $rw; Seconds = $sec } }))
+    $__soFirst = @($plan | Sort-Object -Property @{ Expression = { [double]$_.Cost }; Descending = $true } | Select-Object -First 1)
+    if ($__soFirst.Count -and [double]$__soFirst[0].Cost -gt 0) { Write-Info ('[scale-out] the longest report starts first: {0} (about {1:N0} s of query slices measured at its last run, in {2} part(s))' -f $__soFirst[0].Report, ([double]$__soFirst[0].Cost * [int]$__soFirst[0].Parts), [int]$__soFirst[0].Parts) }
     $__soRunRows = 0L; foreach ($n in @($global:RA_TemplateReportNames)) { $__soRunRows += [long](Get-RAScaleOutMeasuredRows -History $__soHist -Report ([string]$n)) }
     foreach ($__soR in @($plan | Where-Object { [int]$_.Parts -gt 1 -and [int]$_.Part -eq 0 })) {
         $__soRw = Get-RAScaleOutMeasuredRows -History $__soHist -Report ([string]$__soR.Report)
@@ -4355,7 +4367,7 @@ function Invoke-RAScaleOutProducerPass {
     # #673: the run's Defender recommendation list, ONCE, before any worker starts (a load clears the list: never two at once)
     $dfc = @{ State = 'none'; Error = ''; Keys = 0L; Pages = 0 }
     $queries = @($plan | ForEach-Object { [string](& $entryOf ([string]$_.Report)).ReportQuery })
-    if (Test-RAScaleOutNeedsDefenderKeys -Queries $queries -InEngine (Test-RADefenderFilterInEngineOn $global:SI_RA_DefenderFilterInEngine) -Compare (Test-RADefenderFilterSetting $global:SI_RA_DefenderFilterCompare)) {
+    if (Test-RAScaleOutNeedsDefenderKeys -Queries $queries -InEngine (Test-RADefenderFilterInEngineOn $global:SI_RA_DefenderFilterInEngine)) {
         try {
             $ws = if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_WorkspaceResourceId)) { [string]$global:SI_WorkspaceResourceId } else { [string]$global:WorkspaceResourceId }
             $set = Sync-RADefenderKeySet -Stream $script:RAStream -WorkspaceResourceId $ws
@@ -4393,7 +4405,7 @@ function Invoke-RAScaleOutProducerPass {
     # #1180: the wait shows it moves -- the query slices of the reports still running (the workers' progress records) are in
     # its line, and the step's progress record moves with them (progress only: nothing about the wait changes)
     $__soSince = [datetime]::UtcNow.AddMinutes(-5)
-    $w = Wait-RAScaleOutItems -Store $store -Manifest $m -UseKeda $useKeda -LocalWorker { Invoke-RAScaleOutLocalWorker } -Log { param($l, $t) if ($l -eq 'WARN') { Write-Warn2 $t } else { Write-Info $t } } `
+    $w = Wait-RAScaleOutItems -Store $store -Manifest $m -UseKeda $useKeda -ScaledWorkers $(if ($useKeda) { $__soWorkers } else { 0 }) -LocalWorker { Invoke-RAScaleOutLocalWorker } -Log { param($l, $t) if ($l -eq 'WARN') { Write-Warn2 $t } else { Write-Info $t } } `
             -SliceProgress { param($open) Get-RAScaleOutSliceProgress -Rows (Get-RAWorkerSliceRows -Stream $script:RAStream -SinceUtc $__soSince) -OpenReports $open } `
             -OnProgress { param($rd, $rn, $sd, $st) Write-RAStepProgressRow -Stream $script:RAStream -Phase $(if ($st -gt 0) { 'reports {0} of {1} done; the running reports: query slices {2} of {3} done' -f $rd, $rn, $sd, $st } else { 'reports {0} of {1} done' -f $rd, $rn }) -Done $rd -Total $rn }
     $handovers = Read-RAScaleOutHandovers -Store $store -Manifest $m
@@ -4488,6 +4500,9 @@ function Step-RALoopPass {
             # the reports are with the workers and this job could not follow them: every report of the plan without a
             # verdict is NOT COMPLETE with this cause (the end of the run names them), and the run is closed for the workers
             Write-Err2 ("[scale-out] the reports were handed to queue workers, and this job could not follow them: {0}" -f $why)
+            # 3.1.59: where it stopped (the first frame only), on the normal log -- Write-Diag prints only in verbose runs, so a support case
+            # would not name the line (reviewers A + B)
+            try { $fr = @(([string]$_.ScriptStackTrace) -split "`r?`n" | Where-Object { $_ })[0]; if ($fr) { Write-Info ("[scale-out] it stopped {0}" -f $fr.Trim()) } } catch { }
             foreach ($it in @($script:RAScaleManifest['Items'])) { Add-RAReportFailure -ReportName ([string]$it['Report']) -Reason ("not complete: this run could not collect it from its worker ({0})" -f $why) }
             try { $null = Close-RAScaleOutRun -Store (New-RAScaleOutBlobStore -Account ([string]$global:SI_StorageAccount)) -Engine ([string]$script:RAScaleManifest['Engine']) -RunId ([string]$script:RAScaleManifest['RunId']) -Why $why } catch { }
             $script:RALoopList = @()
@@ -4504,7 +4519,7 @@ function Complete-RALoopPass {
        rows in Log Analytics twice; Log Analytics gets exactly the rows a single job posts. #>
     if ($script:RAScaleRole -ne 'worker' -or $null -eq $script:RAScaleItem) { return }
     # #882: a hand-over for a run that is over is never written (the worker stops, its counts are not kept)
-    Assert-RAScaleOutWorkerLive -Where ('before handing report {0} over' -f [string]$script:RAScaleItem.Payload.Report)
+    Assert-RAScaleOutWorkerLive -Always -Where ('before handing report {0} over' -f [string]$script:RAScaleItem.Payload.Report)
     $it = $script:RAScaleItem; $script:RAScaleItem = $null
     $rep = [string]$it.Payload.Report; $ord = [int]$it.Payload.Ordinal
     $stored = 0L
@@ -4736,9 +4751,8 @@ foreach ($includeItem in $script:RALoopList) {
     $raScope = Resolve-RAScopePreamble -Query $Query -ReportName $ReportName -TierLabels @($CriticalityTierLevelScope) -Policy $script:RA_DisabledAssetPolicy
     $Query = $raScope.Query
     if ($raScope.Active -and -not $raScope.Active.IncludeDisabled) { $script:RA_DisabledFilteredReports++ }
-    # #546 unknown is never a finding: say how many in-scope assets this report could not judge (warn-free, never fails)
-    $raUnknownLine = Get-RAUnknownLine -Query $Query -ReportName $ReportName
-    if ($raUnknownLine) { Write-Info $raUnknownLine }
+    # (#546 the per-report 'could not be judged' log line walked the whole CI index per report; removed 2026-12-01, 3.1.66,
+    # RUN-WEIGHT-1 -- an unknown value is still never a finding: the queries read it as null)
 
     # v2.2.203 -- substitute __CVE_FILTER__ block from $global:SI_CVE_* globals.
     # Cuts the CVE-finding set at source (severity / cvssScore / hasExploit /
@@ -4781,7 +4795,6 @@ foreach ($includeItem in $script:RALoopList) {
     $querySupportsBucket = Test-QueryHasBucketFilterBlock -Query $Query
 
     $ResultAll = @()
-    Reset-RAProof
     # #697 (3): a key answer of the previous report is never used for this one
     if (Get-Command -Name Clear-RALookupKeyAnswerMemo -ErrorAction SilentlyContinue) { Clear-RALookupKeyAnswerMemo }
     # #641: the slices the report's rows are asked in -- its completeness count is asked in the same (set after the bucket loop)
@@ -5101,7 +5114,6 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
   # a finer slice exists: the hash partition can address it, and the slice is not the whole report (#401: built without the
   # exposure-graph side slice filter, with every lookup replicated -- each half would be the whole report again)
   $__gwCanSplit = { param([long]$Count) (Test-RASubSplitAddressable -SliceCount $Count -FanOut 2) -and -not ([bool]$script:_SkipEGBucketForCrossDomain -and [bool]$script:_RACrossDomainReplicated) }
-  Reset-RAProof
   # count timing: each run of the report's slices is framed by its own two counts (a run again with more slices counts again)
   Reset-RAReadCounts
   # (#831 B: a part already in keeps its rows -- it runs no slice again)
@@ -5441,8 +5453,9 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
       if ($needEscalation) { break }
       if ($reportCannotFit) { break }     # no slice count can fit: the remaining slices are not tried
       # count timing C2: the source's count just AFTER the report's last query slice is read -- before that slice is
-      # converted, scored and written (a slice that returned the whole report, #401, is its last)
-      if ($b -eq ($__soTo - 1) -or ($null -ne $resp -and $egFilterOffAtBuild -and [bool]$script:_RACrossDomainReplicated)) { Invoke-RAReadCount -When After -Query $Query -ReportName $ReportName -Slices ([long]$bucketCountToUse) -Beat $__rpBeat }
+      # converted, scored and written (a slice that returned the whole report, #401, is its last). RUN-WEIGHT-1 (2026-12-01,
+      # 3.1.66): asked when C1 had no count or the read is short of it (Test-RAReadCountAfterNeeded, 3.1.66 review H2) -- a read that reached C1 is counted once
+      if (($b -eq ($__soTo - 1) -or ($null -ne $resp -and $egFilterOffAtBuild -and [bool]$script:_RACrossDomainReplicated)) -and (Test-RAReadCountAfterNeeded -ReadSoFar $($__rs = Get-RAStreamReadSoFar; $__rr = Get-RARespRowCount -Resp $resp; if ($null -ne $__rs -and $null -ne $__rr) { $__rs + $__rr } else { $null }))) { Invoke-RAReadCount -When After -Query $Query -ReportName $ReportName -Slices ([long]$bucketCountToUse) -Beat $__rpBeat }
       # #753: this part's request is answered -- the next parts are asked ahead while it is processed. Not for a part built
       # without the slice filter (#401: the next part would be the whole report again) nor once the lake answers.
       if (-not [bool]$script:_SkipEGBucketForCrossDomain -and -not [bool]$script:RALakeAnswered) {
@@ -5603,8 +5616,9 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
   $__mgLine = Format-RASliceMergeLine -Merge $__mg
   if ($__mgLine) { Write-Info $__mgLine }
   $script:RASliceMerge = $null
-  # count timing C2: a main pass whose last slice did not take it (it ended before its last slice) takes it here
-  if (-not $needEscalation -and -not $reportCannotFit -and $null -ne $script:RAReadCounts['Before'] -and $null -eq $script:RAReadCounts['After']) { Invoke-RAReadCount -When After -Query $Query -ReportName $ReportName -Slices ([long]$bucketCountToUse) -Beat $__rpBeat }
+  # count timing C2: a main pass whose last slice did not take it (it ended before its last slice) takes it here -- only when
+  # C1 had no count (RUN-WEIGHT-1, Test-RAReadCountAfterNeeded)
+  if (-not $needEscalation -and -not $reportCannotFit -and $null -ne $script:RAReadCounts['Before'] -and $null -eq $script:RAReadCounts['After'] -and (Test-RAReadCountAfterNeeded -ReadSoFar (Get-RAStreamReadSoFar))) { Invoke-RAReadCount -When After -Query $Query -ReportName $ReportName -Slices ([long]$bucketCountToUse) -Beat $__rpBeat }
 
   # No slice count can fit: leave the escalation loop too -- no late retry, no sub-slices, no larger count.
   if ($reportCannotFit) { break }
@@ -6515,11 +6529,12 @@ if ($bucketRunSucceeded -and [bool]$global:AutoBucketCount) {
         Tock
         try {
             Write-Info "running query (auto-routed: LA-direct or XDR Advanced Hunting based on table mix)"
-            # count timing: the source's count just before the report's one query (C1) and just after it (C2)
+            # count timing: the source's count just before the report's one query (C1) and -- only when C1 had no count
+            # (RUN-WEIGHT-1 2026-12-01, Test-RAReadCountAfterNeeded) -- just after it (C2)
             Invoke-RAReadCount -When Before -Query $Query -ReportName $ReportName
             $resp = Invoke-GraphHuntingQuery -Query $Query -ReconnectMaxAgeMinutes $global:GraphReconnectMaxAgeMinutes -MaxRetries $global:GraphQueryMaxRetries
             Tick "hunting query"
-            Invoke-RAReadCount -When After -Query $Query -ReportName $ReportName
+            if (Test-RAReadCountAfterNeeded -ReadSoFar (Get-RARespRowCount -Resp $resp)) { Invoke-RAReadCount -When After -Query $Query -ReportName $ReportName }
         } catch {
             if ((Get-Command Test-RANoDataSource -ErrorAction SilentlyContinue) -and (Test-RANoDataSource -Message $_.Exception.Message)) {
                 # No data source in this tenant (no Defender XDR, or an SI profile table with no row yet): not a failed report
@@ -6588,7 +6603,6 @@ if ($bucketRunSucceeded -and [bool]$global:AutoBucketCount) {
     # finished there -- a Summary report's staged groups, the findings two slices both returned, the shared trace names,
     # the counts and the completeness check (#641).
     if ($script:RAStreamOn) { Complete-RAReportInStream -Query $Query; continue }
-    Add-RAProofRows -Rows @($ResultAll)
     Complete-RAReportCompleteness -Query $Query -Retrieved ([long]@($ResultAll).Count) -RowColumns $(if (@($ResultAll).Count -gt 0 -and $null -ne @($ResultAll)[0]) { [string[]]@(@($ResultAll)[0].PSObject.Properties.Name) } else { [string[]]@() })
     Invoke-RAReportRows -ResultAll $ResultAll
   }
@@ -6620,8 +6634,7 @@ if ($script:RAScaleRole -eq 'worker') {
     return
 }
 
-# #673 plan B: every report has run -- the comparison of both paths is said and written (SI_RA_DefenderFilterCompare),
-# and the run's Defender list is removed from SQL. Never fails the run.
+# #673 plan B: every report has run -- the run's Defender list is removed from SQL. Never fails the run.
 try { $null = Complete-RADefenderFilterRun } catch { Write-Warn2 ("the Defender recommendation list of this run could not be removed from the database (the next run removes it): {0}" -f $_.Exception.Message) }
 # #1275 stage 2: the run's attack-path graph is removed from SQL (what a run that stopped leaves is removed by the next load)
 try { Complete-RAGraphStageRun } catch { Write-Warn2 ("the attack-path graph of this run could not be removed from the database (the next run removes it): {0}" -f $_.Exception.Message) }
@@ -7241,6 +7254,7 @@ elseif ([bool]$global:SendToLogAnalytics) {
                             -AzAppId                                    $__raIngestAppId `
                             @__ingestAuth `
                             -TenantId                                   $global:SpnTenantId `
+                            -OutVariable __raSchemaOut `
                             -Verbose:$false `
                             -DceName                                    $laDceName `
                             -DcrName                                    $laDcrName `
@@ -7256,7 +7270,9 @@ elseif ([bool]$global:SendToLogAnalytics) {
                 # immutableId via $global:AzDcrDetails; a newly created DCR isn't there
                 # yet, and the module's fallback can send a bogus id (e.g. the DCE's
                 # 'westeurope' location) causing a 404 at the Log Ingestion API.
-                Start-Sleep -Seconds 15
+                # 3.1.66 (moved on purpose 2026-12-01: owner 'if they block time let them go too'): the wait only when the
+                # step created or changed the table / rule (Test-RASchemaStepChanged); nothing to do = no wait
+                if (Test-RASchemaStepChanged -Output @($__raSchemaOut)) { Start-Sleep -Seconds 15 } else { Write-Info ("DCR '{0}': the table and rule already declare every column -- no wait" -f $laDcrName) }
                 Ensure-SecurityInsightAzDceDcrCache `
                     -AzAppId           $__raIngestAppId `
                     @__ingestAuth `

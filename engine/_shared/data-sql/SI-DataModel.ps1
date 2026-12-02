@@ -147,18 +147,86 @@ function Get-SIDataNextSize {
           # OPT-IN (2026-11-07): the part of each call's time that does not grow with its size (Update-SIDataFixedCostMs). The
           # size is then worked out on the rest (measured - fixed, at least 1 ms): a call whose fixed cost alone is over the
           # target no longer halves the size down to the minimum and stays there. 0 = exactly the proportional rule of before.
-          [long]$FixedMs = 0)
+          [long]$FixedMs = 0,
+          # OPT-IN (2026-11-30): the loop's own measurements (New-SIDataSizeFit, one per loop). Every call's size and time are
+          # kept, and once two calls of clearly different sizes are measured the time is read as a part every call costs plus
+          # a part per unit of size (Get-SIDataSizeFitLine). The next size is the one whose part that grows fills the target --
+          # and when the part every call costs is itself near or over the target, each call is made long enough that this part
+          # is at most half of it: a loop whose every call has a fixed cost GROWS instead of halving to its minimum and staying
+          # there. Measured, never a ceiling: at most double per call, smaller at once when a call ran far over its aim.
+          $Fit)
     if ($Current -lt $Minimum) { $Current = $Minimum }
     # worked out in [double] and held to double the current size BEFORE it becomes a whole number: a fast call on a large
     # size must never overflow (live 2026-10-13: "Cannot convert value 4.294967296E+19 to type System.Int64" failed 20+
     # Risk Analysis reports -- the size had doubled on every call of the run)
     $limit = [double][Math]::Min([double]([long]::MaxValue / 2), 2.0 * [double]$Current)
+    if ($null -ne $Fit -and $ElapsedMs -gt 0) {
+        Add-SIDataSizeFitSample -Fit $Fit -Size $Current -ElapsedMs $ElapsedMs
+        $line = Get-SIDataSizeFitLine -Fit $Fit
+        if ($null -ne $line) {
+            $goal = [Math]::Max([double]$TargetMs, 2.0 * [double]$line.FixedMs)
+            $want = if ($line.PerUnitMs -le 0) { $limit } else { [Math]::Floor(($goal - [double]$line.FixedMs) / [double]$line.PerUnitMs) }
+            # a call far over its aim (a lock wait, a busy database): smaller at once, on the part of its time that grows
+            if ([double]$ElapsedMs -gt 2.0 * $goal) {
+                $over = [Math]::Floor([double]$Current * ($goal - [double]$line.FixedMs) / [Math]::Max(1.0, [double]$ElapsedMs - [double]$line.FixedMs))
+                if ($over -lt $want) { $want = $over }
+            }
+            if ($want -gt $limit) { $want = $limit }
+            $want = [long]$want
+            if ($want -lt $Minimum) { $want = $Minimum }
+            return $want
+        }
+    }
     $grows = $ElapsedMs
     if ($FixedMs -gt 0 -and $ElapsedMs -gt 0) { $grows = [Math]::Max(1L, $ElapsedMs - $FixedMs) }
     $want = if ($grows -le 0) { $limit } else { [Math]::Min($limit, [Math]::Floor([double]$Current * ([double]$TargetMs / [double]$grows))) }
     $want = [long]$want
     if ($want -lt $Minimum) { $want = $Minimum }
     $want
+}
+
+function New-SIDataSizeFit {
+    <# PURE. One loop's measurements for Get-SIDataNextSize -Fit: the size and time of its newest calls (-Keep of them, so the
+       line follows a loop whose cost per row changes as it walks). #>
+    param([int]$Keep = 12)
+    [pscustomobject]@{ Size = (New-Object System.Collections.Generic.List[double]); Ms = (New-Object System.Collections.Generic.List[double]); Keep = [Math]::Max(2, $Keep) }
+}
+
+function Add-SIDataSizeFitSample {
+    <# One more measured call (size, ms) into -Fit; the oldest goes once more than -Keep are held. #>
+    param([Parameter(Mandatory)]$Fit, [Parameter(Mandatory)][long]$Size, [Parameter(Mandatory)][long]$ElapsedMs)
+    if ($Size -le 0 -or $ElapsedMs -le 0) { return }
+    $Fit.Size.Add([double]$Size); $Fit.Ms.Add([double]$ElapsedMs)
+    while ($Fit.Size.Count -gt [int]$Fit.Keep) { $Fit.Size.RemoveAt(0); $Fit.Ms.RemoveAt(0) }
+}
+
+function Get-SIDataSizeFitLine {
+    <#
+        PURE. The loop's time per call as a line over its measured calls: ms = FixedMs + PerUnitMs x size (least squares). $null
+        until two calls of clearly different sizes (the larger at least 1.25 x the smaller) are measured -- one size alone
+        cannot tell the part every call costs from the part that grows. A line that would make the fixed part negative is
+        taken through zero (no fixed part); a line that does not rise with the size (PerUnitMs <= 0: larger calls are not
+        slower) answers PerUnitMs 0 and FixedMs = the mean time -- the caller then grows.
+    #>
+    param([Parameter(Mandatory)]$Fit)
+    $n = $Fit.Size.Count
+    if ($n -lt 2) { return $null }
+    $lo = [double]::MaxValue; $hi = 0.0; $sx = 0.0; $sy = 0.0
+    for ($i = 0; $i -lt $n; $i++) { $x = $Fit.Size[$i]; if ($x -lt $lo) { $lo = $x }; if ($x -gt $hi) { $hi = $x }; $sx += $x; $sy += $Fit.Ms[$i] }
+    if ($lo -le 0 -or $hi -lt 1.25 * $lo) { return $null }
+    $mx = $sx / $n; $my = $sy / $n
+    $sxx = 0.0; $sxy = 0.0
+    for ($i = 0; $i -lt $n; $i++) { $dx = $Fit.Size[$i] - $mx; $sxx += $dx * $dx; $sxy += $dx * ($Fit.Ms[$i] - $my) }
+    if ($sxx -le 0) { return $null }
+    $b = $sxy / $sxx
+    if ($b -le 0) { return [pscustomobject]@{ FixedMs = $my; PerUnitMs = 0.0 } }
+    $a = $my - $b * $mx
+    if ($a -lt 0) {
+        $s2 = 0.0; $s1 = 0.0
+        for ($i = 0; $i -lt $n; $i++) { $s2 += $Fit.Size[$i] * $Fit.Size[$i]; $s1 += $Fit.Size[$i] * $Fit.Ms[$i] }
+        $a = 0.0; $b = $s1 / $s2
+    }
+    [pscustomobject]@{ FixedMs = $a; PerUnitMs = $b }
 }
 
 function Update-SIDataFixedCostMs {

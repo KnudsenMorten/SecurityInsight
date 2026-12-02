@@ -192,6 +192,8 @@ public sealed class KeyRingRotation(IKeyManager keys, IKeyRingKeyWrapper wrapper
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // the web app's own timer, never a person: its SQL connections say so (the engine paces only for people, SqlApplicationName)
+        SI.Management.Core.SqlApplicationName.MarkBackground();
         while (!stoppingToken.IsCancellationRequested)
         {
             if (TryOnce(DateTimeOffset.UtcNow)) return;

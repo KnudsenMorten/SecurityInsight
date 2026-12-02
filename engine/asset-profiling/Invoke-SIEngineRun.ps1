@@ -298,18 +298,16 @@ if (-not $PSBoundParameters.ContainsKey('CollectionTime')) {
 }
 
 # ============================================================================
-# What the run needs in Azure: CHECKED, never created and never granted
+# What the run needs in Azure: never created and never granted
 # ============================================================================
 # A collection run assigns no role and creates no resource group, workspace, data collection endpoint or storage
 # account -- setup does (setup\ConfigWizard\backend\Initialize-SIInfra.ps1 creates them, setup\Grant-SIIdentity.ps1
-# grants the identity). The run resolves the names the later stages read and then only LOOKS, read-only and once per
-# process (shared\SI-RunAccessCheck.ps1): do the workspace, the rules' resource group and the endpoint exist, and may
-# its identity send? Something missing is ONE line naming it and the setup command that fixes it; the run goes on and
-# the send fails with its own error, as before. An identity that may not read its role assignments gets no line.
+# grants the identity). The run resolves the names the later stages read (shared\SI-RunAccessCheck.ps1). It no longer
+# looks the resources and role assignments up before the send (RUN-WEIGHT-1, 3.1.66): something missing fails the send
+# with its own error, as before.
 # Skipped when:
 #   - 'LA' is not in $Sinks (nothing is sent to Log Analytics -- a dry run included)
 #   - Mock mode (no Azure)
-#   - the check only: a worker (-Phase parts) does not repeat what its producer checked
 if ($PSCmdlet.ParameterSetName -ne 'Mock' -and $Sinks -contains 'LA') {
     try {
         . (Join-Path $PSScriptRoot 'shared\SI-RunAccessCheck.ps1')
@@ -323,11 +321,12 @@ if ($PSCmdlet.ParameterSetName -ne 'Mock' -and $Sinks -contains 'LA') {
             if (-not $global:SI_DcrResourceGroup)    { $global:SI_DcrResourceGroup    = $_acc.DcrResourceGroup }
             if (-not $global:SI_DceResourceGroup)    { $global:SI_DceResourceGroup    = $_acc.DceResourceGroup }
             if (-not $global:SI_AzSubscriptionId)    { $global:SI_AzSubscriptionId    = $_acc.SubscriptionId }
-
-            if ($Phase -ne 'parts') { Write-SIRunAccessNote -Target $_acc -Need Send -Resources }
+            # RUN-WEIGHT-1 (3.1.66, owner 2026-12-01 "then let them go" / "if they block time"): the run no longer looks up
+            # the resources and role assignments before it sends (a log line only) -- a missing resource or right fails the
+            # send with its own error; the create check after a schema change (stages\Invoke-Output.ps1) stays
         }
     } catch {
-        Write-Verbose ('access check skipped: {0}' -f $_.Exception.Message)
+        Write-Verbose ('access target not resolved: {0}' -f $_.Exception.Message)
     }
 }
 

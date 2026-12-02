@@ -101,6 +101,8 @@ $siRoot = Split-Path -Parent (Split-Path -Parent $here)
 . (Join-Path $here '_shared\SI-DataKeyFigures.ps1')
 # what two pages open with, written by the data sync: the column chooser's lists and the open vulnerabilities by severity and tier
 . (Join-Path $here '_shared\SI-DataPageLists.ps1')
+# 3.1.66 S0-6 / S0-7: the run builds the newest collection only -- the older collections and the backfills are the idle mode's
+. (Join-Path $here '_shared\SI-DataSyncIdle.ps1')
 
 Write-DataStep 'SecurityInsight -- Pro data backend sync'
 . (Join-Path $siRoot 'engine\SI-FeatureCatalog.ps1')
@@ -171,6 +173,24 @@ Write-DataInfo ("departments: sources {0}; tags {1}; default {2}" -f $(if (@($re
 # #277: a tripped guard mails and reports itself (never fails the run)
 try { . (Join-Path $siRoot 'engine\_shared\SI-Guard.ps1'); . (Join-Path $siRoot 'engine\pro-settings\SI-Audit.ps1') } catch { Write-DataWarn ("guard events are not sent: {0}" -f $_.Exception.Message) }
 $guardCommon = @{ Engine = 'datasync'; Invoke = $(if (Get-Command -Name Get-SIGuardProInvoke -ErrorAction SilentlyContinue) { Get-SIGuardProInvoke -Default $invoke -Server $settings.Server -Database $settings.Database } else { $null }) }
+# ---- 3.1.66 S0-6 / S0-7 THE IDLE MODE (SI_DATASYNC_MODE = idle: the pipeline runner's idle wake-up, or the bounded slice after a
+# run when no idle window came in 24 h): the older collections and the backfills the run no longer does, with this job's own
+# identity, settings, data model, responsibility policy and equivalence (all loaded above) -- _shared\SI-DataSyncIdle.ps1. Not a
+# run: no run record, no data out, no run health; the repairs it makes are on the audit trail.
+$siIdleReq = Read-SIDataIdleRequest
+if ($siIdleReq.Idle -and -not $DryRun) {
+    $siIdleSettings = $(if ($guardCommon.Invoke) { $guardCommon.Invoke } else { $invoke })
+    $siIdleAudit = {
+        param([string]$What, $R)
+        if ($What -eq 'report-names' -and (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) {
+            [void](Write-SIAuditEvent -Invoke $siIdleSettings -Action 'datasync.reportname.backfill' -Actor (Get-SIAuditActor -Job 'data sync') -ActorSource 'job' -Target 'sidata.Finding (ReportName)' `
+                -Reason 'findings stored without the report they came from; each one''s own data names it (filled in idle time)' -Log $log `
+                -After ([ordered]@{ findings = [long]$R.Findings; collections = @(@($R.Collections) | ForEach-Object { [ordered]@{ collectionId = $_.CollectionId; day = $_.Day; findings = $_.Findings } }) }))
+        }
+    }
+    $siIdleCode = Invoke-SIDataSyncIdleEntry -Invoke $invoke -SettingsInvoke $siIdleSettings -Settings $settings -Responsibility $responsibility -Minutes $siIdleReq.Minutes -Slice:$siIdleReq.Slice -Log $log -Audit $siIdleAudit
+    exit $siIdleCode
+}
 # #294: run health (SI_RunHealth_CL), as the CMDB connector records its own -- so a snapshot this sync REFUSED is said
 # where the operator looks for a run's verdict, not only in the log. Never fails the sync.
 $runContext = [pscustomobject]@{ RunId = [guid]::NewGuid().ToString(); Engine = 'asset-datasync'; ShardIndex = 0; ShardCount = 1; StartedAt = [datetime]::UtcNow; CollectionTime = [datetime]::UtcNow }
@@ -277,6 +297,25 @@ try {
     . (Join-Path $here '_shared\SI-CorrelationSuspects.ps1')
     $global:SI_CorrelationSuspectsResult = Invoke-SICorrelationSuspects -Invoke $invoke -DryRun:$DryRun -Log $log
 } catch { Write-DataWarn ("correlation suspects: not checked this run -- {0}. Nothing was blocked." -f $_.Exception.Message) }
+# 3.1.66 (moved on purpose 2026-12-01: owner 'if they block time let them go too'): the data sync starts when Risk Analysis
+# Detailed ends and waits for the vulnerability connector HERE, right before its first heavy database write (two heavy writers
+# never at once). A failed one: what is stored is used and no absent finding is counted or closed this run (SI-DataCi.ps1).
+$global:SI_DataSync_VulnStepFailed = $false
+if (-not $DryRun -and (Get-Command -Name Wait-SIDataSyncInsideStep -ErrorAction SilentlyContinue)) {
+    # Risk Analysis Summary (optional, off by default) writes the database heavily too: waited for the same way when it is in the run
+    $ws = Wait-SIDataSyncInsideStep -Invoke $(if ($guardCommon.Invoke) { $guardCommon.Invoke } else { $invoke }) -Wait 'risk-analysis' -Log $log
+    if ($ws.Outcome -in 'ended', 'failed' -and $ws.Seconds -ge 1) { Write-DataInfo ("data sync : Risk Analysis Summary of this run ended ({0}); waited {1:N0} s for it" -f $ws.Outcome, $ws.Seconds) }
+    $wi = Wait-SIDataSyncInsideStep -Invoke $(if ($guardCommon.Invoke) { $guardCommon.Invoke } else { $invoke }) -Log $log
+    if ($wi.Outcome -eq 'failed') {
+        $global:SI_DataSync_VulnStepFailed = $true
+        Write-DataWarn ("data sync : the vulnerability connector of this run did not end done ({0}) -- the data sync goes on with what is stored: the ticket states as the last complete load left them, and no absent finding is counted or closed this run" -f $wi.Why)
+    } elseif ($wi.Outcome -eq 'ended' -and $wi.Seconds -ge 1) { Write-DataInfo ("data sync : the vulnerability connector of this run ended; waited {0:N0} s for it" -f $wi.Seconds) }
+}
+# 2026-12-01 (3.1.66) owner "i want both": the data sync's load and build work gives way to a busy database only while people
+# use the web app (SI-SqlPacing.ps1, Set-SISqlPacingUserAware); its deletes, the housekeeping and every other job keep the
+# pacing as before. Off again when the data sync's work is done.
+$paceUsers = [bool](Get-Command -Name Set-SISqlPacingUserAware -ErrorAction SilentlyContinue)
+if ($paceUsers) { $null = Set-SISqlPacingUserAware -On $true }
 try {
     # #834 -SettingsInvoke: the settings database, where the pipeline records its runs (the rows of the collections this
     # sync marks removed are then removed by the pipeline runner while no run is running)
@@ -292,6 +331,8 @@ try {
         $null = Send-SIGuardEvent @guardCommon -GuardId 'datasync.collection.short-read' -Outcome 'refused' -Detail $_.Exception.Message
     }
     throw
+} finally {
+    if ($paceUsers) { $null = Set-SISqlPacingUserAware -On $false }
 }
 $guardResults = @()
 # owner 2026-10-17: a sync that LOADED a newer complete collection, held none, and leaves NOTHING held for this check clears
@@ -401,11 +442,14 @@ $__sumStep = if (Get-Command -Name Get-SISummaryStepState -ErrorAction SilentlyC
 if ($__sumStep -eq 'off') {
     Write-DataInfo 'summary   : the Risk Analysis Summary step is off -- no Summary rows to load (Security recommendations > Summary shows the groupings of the detailed findings).'
 } else {
+# 3.1.68 part 2 (RUN-WEIGHT-1): in the newest-only mode the Summary rows past retention are removed in idle time (-NoPurge),
+# and only the newest Summary collection's rows get their risk parts here -- earlier rows are the idle mode's backfill
+$__sumNewest = [bool]((Get-Command -Name Test-SIDataNewestOnlyOff -ErrorAction SilentlyContinue) -and -not (Test-SIDataNewestOnlyOff))
 try {
     . (Join-Path $here '..\_shared\data-sql\SI-DataSummary.ps1')
-    $global:SI_DataSummaryResult = Invoke-SIDataSummarySync -Query $query -Invoke $invoke -EditionMajor $edition -Settings $settings -DryRun:$DryRun -Log $log
+    $global:SI_DataSummaryResult = Invoke-SIDataSummarySync -Query $query -Invoke $invoke -EditionMajor $edition -Settings $settings -DryRun:$DryRun -Log $log -NoPurge:$__sumNewest
     # the Summary rows just loaded get the risk score's parts as columns (never fails the step)
-    if (Get-Command -Name Invoke-SIDataSummaryRiskParts -ErrorAction SilentlyContinue) { $null = Invoke-SIDataSummaryRiskParts -Invoke $invoke -DryRun:$DryRun -Log $log }
+    if (Get-Command -Name Invoke-SIDataSummaryRiskParts -ErrorAction SilentlyContinue) { $null = Invoke-SIDataSummaryRiskParts -Invoke $invoke -DryRun:$DryRun -Log $log -NewestOnly:$__sumNewest }
     # #881 a part that fails is a WARNING (it opens a fix request), never a failed step: the Summary collection stays out of the
     # database, so the run is not published (the publisher checks its summary) and the trusted run stays shown
     if ([string]$global:SI_DataSummaryResult.Problem) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('Risk Analysis Summary: ' + [string]$global:SI_DataSummaryResult.Problem + ' -- this part failed; the next run loads it') }
@@ -638,18 +682,16 @@ if (-not $DryRun) {
     } catch { Write-DataWarn ("tenant    : the tenant's name was not refreshed -- {0}. The header keeps what is recorded." -f $_.Exception.Message) }
 }
 
-# ---- #1365 THE DUPLICATE CHECK (#693 (6) / (9)): after the findings per CI and the remediation tasks are written, what is
-# still TWO where the merge rules make ONE -- counted per rule with examples (sidata.DuplicateCheck), a WARN line, the
-# data-quality key numbers dup.* and a WARNING of the run (counts only). Never blocks; a failure is said and ignored.
+# ---- #1365 THE DUPLICATE CHECK -- 3.1.66 (owner 2026-12-01 "i propose these chk go out"): NOT run by the data sync any more.
+# It only counted what the merge rules should have made one (it never changed a row); it stays callable ON DEMAND
+# (Invoke-SIDataDuplicateCheck: the diagnostics script, the tests). No dup.* numbers from a run.
 $global:SI_DuplicateCheckResult = $null
+# What stays (seconds): no unique key makes a finding per CI stored twice impossible (sidata.CiFinding CX_CiFinding is not
+# unique) -- the keys of this run's rows grouped once; a WARNING of the run when one is stored twice. Never blocks.
 try {
-    if (Get-Command -Name Invoke-SIDataDuplicateCheck -ErrorAction SilentlyContinue) {
-        # #1518 the phase mark (telemetry shows the duplicate check, not the last phase of the core) and the check's time budget:
-        # 15 minutes for the whole check (owner 2026-11-29 "We need quickfix for this"; limit-ok: a data-quality count never holds up the data sync)
-        if (-not $DryRun -and (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue)) { $null = Write-SIStepProgress -Invoke $(if ($guardCommon.Invoke) { $guardCommon.Invoke } else { $invoke }) -Job 'asset-datasync' -Phase 'duplicate check' -Force }
-        $global:SI_DuplicateCheckResult = Invoke-SIDataDuplicateCheck -Invoke $invoke -DryRun:$DryRun -Log $log -BudgetSeconds (15 * 60)
-        $dupIssue = [string]$global:SI_DuplicateCheckResult.Issue
-        if ($dupIssue) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text $dupIssue }
+    if (-not $DryRun -and (Get-Command -Name Invoke-SIDataDuplicateKeyCheck -ErrorAction SilentlyContinue)) {
+        $siDupKey = Invoke-SIDataDuplicateKeyCheck -Invoke $invoke -Log $log
+        if ([string]$siDupKey.Issue) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ([string]$siDupKey.Issue) }
     }
 } catch { Write-DataWarn ("duplicates  : not checked this run -- {0}. Nothing was blocked." -f $_.Exception.Message) }
 # #1492 the linked-findings check's two counts recorded for Invardia's status (cfg.InstallState 'LinkedFindings' -> Warnings
@@ -669,7 +711,8 @@ try {
 # ---- #577 step 2: DATA-QUALITY WARNINGS from a three-run fingerprint -------------------------------------------------
 # The ONE point that measures the run's key numbers (assets per source, rows per Risk Analysis report, fill of the key
 # columns, CIs per tier, active / to-retire CIs, CI owner fill) -- here, because this is the last Deliver step after every
-# engine that produces them, and it holds both Log Analytics and the Pro database. Each number against the median of the
+# engine that produces them, and it holds the Pro database and the counts it loaded (RUN-WEIGHT-1: no Log Analytics read
+# and no sidata.CiRecord scan for it in the run -- the Summary rows and the fill per source field are not measured here). Each number against the median of the
 # last 3 runs; the likely cause from cfg.ChangeLog (the settings database); one line per anomaly on this run's END record;
 # a mail only when the warnings differ from the last mailed run (at most one a day). NEVER blocks: no guard event, the verdict is unchanged, and a
 # failure here is said and ignored (_shared\SI-DataQuality.ps1).
@@ -679,8 +722,12 @@ try {
     if ((Get-Command -Name Send-SIMail -ErrorAction SilentlyContinue) -and (Get-Command -Name Get-SIGuardSmtp -ErrorAction SilentlyContinue)) { $dqSmtp = Get-SIGuardSmtp }
     # a plain block (no closure): it sees this script's functions and $dqSmtp when Invoke-SIDataQuality calls it
     $dqSend = { param([string[]]$to, [string]$subject, [string]$html) if (-not $dqSmtp) { return $false }; $r = Send-SIMail -Settings $dqSmtp -To $to -Subject $subject -BodyHtml $html; [bool]$r.Sent }
+    # RUN-WEIGHT-1 (moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time'): the assets per
+    # source come from the counts this sync already holds (.HeldSources of the core); Log Analytics and sidata.CiRecord are
+    # not read for the data quality in the run (the full computation, -Full, is the tests' only)
+    $dqHeld = $null; if ($res -and ($res -is [System.Collections.IDictionary] -or $res.PSObject.Properties['HeldSources'])) { $dqHeld = $res.HeldSources }
     $global:SI_DataQualityResult = Invoke-SIDataQuality -Query $query -Invoke $invoke -SettingsInvoke $auditInvoke -Send $dqSend -RunId $runContext.RunId `
-        -LookbackDays ([int]$settings.LookbackDays) -DryRun:$DryRun -Log $log -CorrelationSuspects $global:SI_CorrelationSuspectsResult -DuplicateCheck $global:SI_DuplicateCheckResult
+        -LookbackDays ([int]$settings.LookbackDays) -DryRun:$DryRun -Log $log -CorrelationSuspects $global:SI_CorrelationSuspectsResult -DuplicateCheck $global:SI_DuplicateCheckResult -HeldSources $dqHeld
     $dqLines = @($global:SI_DataQualityResult.Lines)
     if ($dqLines.Count) { $rhEnd.Message = (@([string]$rhEnd.Message) + $dqLines | Where-Object { $_ }) -join ' | ' }
     # classification incomplete (owner 2026-10-19): a WARNING of the run -- counts only -- that the telemetry carries to Invardia

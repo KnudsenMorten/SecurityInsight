@@ -422,14 +422,18 @@
     "Get-SICanonicalIdType",
     "Get-SIDataChangedSetSafeError",
     "Get-SIMemberIdentifiers",
+    "Get-SIOrdinalSortedEntries",
     "Get-SIRunStateContext",
     "Invoke-SIDataDepartmentFacet",
     "Invoke-SIDataKeyRanges",
     "Invoke-SIGraphPaged",
+    "Merge-SIDiscoveredAssets",
+    "Read-SIStageShards",
     "Sort-SIOrdinal",
     "Test-SIDataViewContextChangedSet",
     "Test-SIVulnSnapshotComplete",
-    "Write-SIInfo"
+    "Write-SIInfo",
+    "Write-SIStageShard"
   ],
   "setup/Publish-SITemplates.ps1": [
     "Add-SIDataRangeParams",

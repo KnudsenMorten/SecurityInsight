@@ -192,8 +192,12 @@ function ConvertFrom-SIUpdateNowSignal {
         $u = $o.updateNow
         if (-not ($u -is [bool])) { if ("$u" -in @('true', 'True')) { $u = $true } elseif ("$u" -in @('false', 'False')) { $u = $false } else { return $null } }
         $txt = { param($n, $max) if ($o.PSObject.Properties[$n] -and $null -ne $o.$n) { $s = ("$($o.$n)" -replace '[\r\n\t]+', ' ').Trim(); if ($s.Length -gt $max) { $s.Substring(0, $max) } else { $s } } else { '' } }
+        $scope = (& $txt 'scope' 16)
+        # framework UPDATE-NOW (Invardia 1.0.1472): force + forceReason at the TOP level of an ENVIRONMENT signal only; force
+        # must be the JSON boolean true (a text "true", a ring signal, an updateNow false never forces)
+        $force = [bool]([bool]$u -and $scope -ieq 'environment' -and $o.PSObject.Properties['force'] -and ($o.force -is [bool]) -and [bool]$o.force)
         [pscustomobject]@{ UpdateNow = [bool]$u; Version = (& $txt 'version' 64); RaisedAt = (ConvertTo-SIUpdateNowUtc $(if ($o.PSObject.Properties['raisedAt']) { $o.raisedAt }))
-                           By = (& $txt 'by' 80); Scope = (& $txt 'scope' 16) }
+                           By = (& $txt 'by' 80); Scope = $scope; Force = $force; ForceReason = $(if ($force) { & $txt 'forceReason' 400 } else { '' }) }
     } catch { $null }
 }
 
@@ -431,7 +435,8 @@ function Get-SIUpdateNowLine {
 function Invoke-SIUpdateNowCheck {
     <#
         One check of the signal. NEVER throws; returns @{ Status; Line; Started (bool); Signal }. Status: off | skipped |
-        unavailable | none | expired | not-newer | already | waiting | no-database | no-updater | started | start-failed | error.
+        unavailable | none | expired | not-newer | already | waiting | no-database | no-updater | started | start-failed | error |
+        forced (framework UPDATE-NOW: a forced environment signal -- the image check's, nothing started here).
         Line: the plain line to say ('' = say nothing: a check that could not reach Invardia says so only on the hour's first
         tick, -FullTick). Seams (tests):
           -Context   Get-SITelemetryContext (Mode, Endpoint, AccessCode, Ring)
@@ -539,6 +544,9 @@ function Invoke-SIUpdateNowCheck {
         }
         if (-not $sig.UpdateNow) { return (& $out 'none' (Get-SIUpdateNowLine -Status 'none') $sig) }
         if (-not $sig.RaisedAt -or -not $sig.Version) { return (& $out 'none' (Get-SIUpdateNowLine -Status 'ignored' -Why 'the signal names no version or no time') $sig) }
+        # framework UPDATE-NOW: a FORCED update is the install's own updater's (the 15-minute image check inside the install's
+        # network starts it, cancels the run and holds new ones) -- this job starts nothing for it, or the two starts would race
+        if ($sig.PSObject.Properties['Force'] -and $sig.Force) { return (& $out 'forced' ('update now: Invardia forces {0} (signal raised {1}) -- the install''s 15-minute image check takes it; nothing is started from here' -f $sig.Version, $sig.RaisedAt) $sig) }
         $raised = [datetime]::Parse($sig.RaisedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
         if (($nowUtc - $raised).TotalHours -gt $script:SIUpdateNow.MaxAgeHours) { return (& $out 'expired' (Get-SIUpdateNowLine -Status 'expired' -Signal $sig) $sig) }
         # (PowerShell 7's ConvertFrom-Json turns an ISO time into a [datetime] -- compared as ISO UTC text, never as [string])

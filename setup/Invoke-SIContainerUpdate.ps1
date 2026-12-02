@@ -389,6 +389,19 @@ if ($rest -and -not $SizingOnly -and (Get-Command -Name Get-SINightlyInstallRegi
 }
 Invoke-SIUpdateNightlyFiles
 
+# #1516: THE RESOURCE PROVIDERS, before any create of this update -- the install's one list (engine\_shared\SI-AzRest.ps1
+# Get-SIResourceProviderList; Pro adds Azure SQL), each not Registered registered and waited for (about 4 minutes at most).
+# Never fails the update: one still registering is said, and the create that needs it registers and retries once itself.
+if ($rest -and $Apply -and -not $DetectOnly -and -not $SizingOnly -and (Get-Command -Name Invoke-SIResourceProviderEnsure -ErrorAction SilentlyContinue)) {
+    try {
+        $rpPro = [bool]((Get-Variable -Name SI_ProSqlServer -Scope Global -ValueOnly -ErrorAction Ignore) -or (Get-Variable -Name SI_Pro_DataSqlServer -Scope Global -ValueOnly -ErrorAction Ignore))
+        $rpGet = { param($Ns) $p = Invoke-SIRestJson -Rest $rest -Method GET -Uri ('https://management.azure.com/subscriptions/{0}/providers/{1}?api-version=2021-04-01' -f $sub, $Ns) -AllowNotFound; if ($p) { [string]$p.registrationState } else { '' } }
+        $rpReg = { param($Ns) $null = Invoke-SIRestJson -Rest $rest -Method POST -Uri ('https://management.azure.com/subscriptions/{0}/providers/{1}/register?api-version=2021-04-01' -f $sub, $Ns) -Body '{}' -Headers @{ 'Content-Type' = 'application/json' } }
+        $rp = Invoke-SIResourceProviderEnsure -Namespace @(Get-SIResourceProviderList -Pro:$rpPro) -Get $rpGet -Register $rpReg
+        foreach ($l in @($rp.Lines)) { if (@($rp.Pending).Count -or @($rp.Failed).Count) { Warn $l } else { Info $l } }
+    } catch { Warn ("the resource providers could not be checked ({0}) -- a create that needs one registers it itself" -f $_.Exception.Message) }
+}
+
 # The install's customisation files (CMDB.csv, custom queries, exclusions, enrichment rules...) reach the container jobs
 # through its storage account, never through the image -- so a change made here since the last sync is shared now, whoever
 # rolls the image. Not on an install that keeps its configuration in the Pro settings database. Never fails the update.
@@ -495,7 +508,8 @@ function Invoke-SIUpdateSqlTier {
         $envOr = { param($n) $v = [Environment]::GetEnvironmentVariable($n); if ("$v".Trim()) { "$v".Trim() } else { '' } }
         $gv = { param($n) if ($globals.ContainsKey($n) -and "$($globals[$n])".Trim()) { "$($globals[$n])".Trim() } else { '' } }
         # the tenant's size: Graph $count as this identity; else the collection jobs setup sized for it; else S1
-        $objects = Get-SISqlTierObjectCount -Counts (Get-SISqlTierTenantCounts -Rest $rest -SubscriptionId $sub)
+        $sqlCounts = Get-SISqlTierTenantCounts -Rest $rest -SubscriptionId $sub
+        $objects = Get-SISqlTierObjectCount -Counts $sqlCounts
         $sizeFrom = 'the directory'
         if ($null -eq $objects) { $objects = Get-SISqlTierObjectsFromJobs -Jobs @($script:SISqlTierJobs); $sizeFrom = 'the collection jobs'' size' }
         Info ("tenant size: {0}" -f $(if ($null -ne $objects) { '{0:N0}+ directory objects (from {1})' -f $objects, $sizeFrom } else { 'not readable by this identity (no directory read, no sized collection job)' }))
@@ -504,8 +518,11 @@ function Invoke-SIUpdateSqlTier {
         $dbs = @((& $envOr 'SI_UPDATER_PRO_SQL_DATABASE'), (& $gv 'SI_ProSqlDatabase'), (& $gv 'SI_Pro_DataSqlDatabase')) | Where-Object { $_ }
         # the identity ledger: S1 at any tenant size (identifiers only; the record writes are in the Pro database)
         $ledger = @((& $gv 'SI_LedgerDatabase')) | Where-Object { $_ }
+        # only a Pro install's database below its minimum is raised (to the minimum); a Community one never (owner 2026-11-30)
+        $sqlEdition = Resolve-SISqlTierEdition -Recorded (& $gv 'SI_Edition') -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName
+        Info ('SQL database size: the edition is {0}' -f $(if ($sqlEdition) { $sqlEdition } else { 'not known (treated as Community: no tier is raised)' }))
         $up = Invoke-SISqlTierUpgrade -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -ServerFqdns @($servers) -DatabaseNames @($dbs) -LedgerDatabaseNames @($ledger) `
-                -Objects $objects -Override $override -WhatIf:(-not $Apply -or $DetectOnly)
+                -Objects $objects -Override $override -Band (Get-SISizingTenantBand -Counts $sqlCounts) -Edition $sqlEdition -WhatIf:(-not $Apply -or $DetectOnly)
         foreach ($l in @($up.Lines)) { if ($l -match 'NOT raised|NOT lowered|may not change|refused this identity|was not found') { Warn $l } else { Info $l } }
         $global:SI_UpdateSqlTier = Get-SISqlTierSummaryLine -Upgrade $up
     } catch { Warn ("SQL database size: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
@@ -549,6 +566,8 @@ function Invoke-SIUpdateJobSizing {
         $js = Invoke-SIJobSizing -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Jobs @($script:SISqlTierJobs) -Globals $globals `
                 -SqlRows $sqlRows -WorkspaceResourceId $ws -WhatIf:(-not $Apply -or $DetectOnly)
         foreach ($l in @($js.Lines)) { if ($l -match 'NOT raised|not checked') { Warn $l } else { Info $l } }
+        # #1510: the tenant's counts read here -- the sizing rule's band (step 8g)
+        if ($js.PSObject.Properties['Counts']) { $script:SIUpdateSizingCounts = $js.Counts }
     } catch { Warn ("job size: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
 }
 # #519: QUEUE SCALING FOR EXISTING INSTALLS (setup/_shared/SI-KedaConvert.ps1) -- an install made before queue scaling still
@@ -672,7 +691,7 @@ function Invoke-SIUpdateJobFloor {
         . $lib
         $all = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName)
         if (-not @($all | Where-Object { [string]$_.name -like 'caj-si-*' }).Count) { return }
-        Step ('8c. JOB FLOOR (heavy jobs 4 CPU / 8 GiB, the others 2 CPU / 4 GiB; run limit {0}, the longest Azure takes)' -f (Format-SIJobTimeout -Seconds ([int](Get-SIJobRunLimit))))
+        Step ('8c. JOB FLOOR (the sizing rule''s minimum: the 5- / 15-minute jobs 0.5 CPU / 1 GiB, the others 2 CPU / 4 GiB; run limit {0}, the longest Azure takes)' -f (Format-SIJobTimeout -Seconds ([int](Get-SIJobRunLimit))))
         $fl = Invoke-SIJobFloor -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Jobs $all -Globals $globals `
                 -UpdaterName ([string](Get-SIUpdaterManagedJob -Globals $globals)) -WhatIf:(-not $Apply -or $DetectOnly)
         foreach ($l in @($fl.Lines)) { if ($l -match 'NOT raised|not checked') { Warn $l } else { Info $l } }
@@ -878,11 +897,119 @@ function Invoke-SIUpdateWebAppSize {
         $namesLib = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'engine', '_shared', 'SI-InstallNames.ps1')
         if (Test-Path -LiteralPath $namesLib) { . $namesLib; $name = Get-SIInstallName -Role web }
         else { $name = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_WEB_APP'))".Trim(); if (-not $name) { $name = 'ca-si-management' } }
-        Step '8d. WEB APP SIZE (2 CPU / 4 GiB)'
+        Step '8d. WEB APP SIZE (1 CPU / 2 GiB; 24 x 7 or on demand by WebAppAlwaysOn)'
         $webCpu = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppCpu'; $webMem = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppMemory'
-        $r = Invoke-SIWebAppSize -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Name $name -Cpu $webCpu -Memory $webMem -WhatIf:(-not $Apply -or $DetectOnly)
+        # WEBAPP-ONDEMAND-1: the setting WebAppAlwaysOn (the Settings page / the support script), recorded as the app's tag
+        $webOn = Get-SIUpdateSetting -Name 'WebAppAlwaysOn' -EnvName 'SI_UPDATER_WEBAPP_ALWAYSON'
+        $r = Invoke-SIWebAppSize -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Name $name -Cpu $webCpu -Memory $webMem -AlwaysOn $webOn -WhatIf:(-not $Apply -or $DetectOnly)
         foreach ($l in @($r.Lines)) { if ($l -match 'NOT raised|NOT lowered|could not') { Warn $l } else { Info $l } }
     } catch { Warn ("web app size: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
+}
+# #1509 / #1510 THE SIZING RULE (setup/_shared/SI-SizingRule.ps1; framework SIZING-1, the owner's cost round 2026-11-29): every
+# job sized by ONE rule -- the auto-raise first (an out-of-memory run or a peak at 85 % of what it has: one step up), the class
+# minimum, the start size by tenant size, then a lowering only after 7 quiet runs, one step at a time; an override tag
+# (invardia-sizing-override) is never changed. The SQL databases: LOWERED only (small S2 / medium S3 / the identity
+# database S0, by the 7-day load rule; a large install never), a pinned one (invardia-sql-tier-pin) never touched. The MCP
+# app runs only while AI is on. Everything measured goes into cfg.InstallState 'Sizing' (the heartbeat's Sizing block, behind
+# its switch). Never fails the update.
+function Invoke-SIUpdateSizingRule {
+    $lib = Join-Path $PSScriptRoot '_shared/SI-JobSizing.ps1'
+    if (-not (Test-Path -LiteralPath $lib) -or -not $rest) { return }
+    try {
+        . $lib
+        . (Join-Path $PSScriptRoot '_shared/SI-SqlTier.ps1')
+        Step '8g. SIZING RULE (auto-raise first; lowered only after 7 quiet runs; override / pin tags kept; SQL lowered only)'
+        $wi = (-not $Apply -or $DetectOnly)
+        $envOr = { param($n) $v = [Environment]::GetEnvironmentVariable($n); if ("$v".Trim()) { "$v".Trim() } else { '' } }
+        $gv = { param($n) if ($globals.ContainsKey($n) -and "$($globals[$n])".Trim()) { "$($globals[$n])".Trim() } else { '' } }
+        $band = Get-SISizingTenantBand -Counts $script:SIUpdateSizingCounts
+        Info ('sizing: the tenant is {0} (from the counts the job size step read)' -f $band)
+        $now = [datetime]::UtcNow
+        # the state recorded by the last update (the auto-raise history), read from the Pro database
+        $proSrv = & $envOr 'SI_UPDATER_PRO_SQL_SERVER'; if (-not $proSrv) { $proSrv = & $gv 'SI_ProSqlServer' }
+        $proDb = & $envOr 'SI_UPDATER_PRO_SQL_DATABASE'; if (-not $proDb) { $proDb = & $gv 'SI_ProSqlDatabase' }
+        $state = $null
+        if ($proSrv -and $proDb) {
+            try {
+                if ($proSrv -notmatch '\.') { $proSrv = $proSrv + '.database.windows.net' }
+                # the update's one Pro statement seam (a new connection per call, under the beat)
+                $sqlStep = '8g. SIZING RULE'; $sql = $script:SIUpdateProSql   # dynamic scope: $proSrv, $proDb, $sqlStep come from this function
+                $row = @(& $sql -Query "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'Sizing';" -Params $null -Mode 'reader') | Select-Object -First 1
+                $v = if ($row -and $row.PSObject.Properties['Value']) { $row.Value } else { $null }
+                if ($v) { $state = ConvertFrom-SISizingStateJson -Json ([string]$v) }
+            } catch { Info ('sizing: the last sizing record could not be read ({0}) -- the auto-raise history starts again' -f $_.Exception.Message) }
+        }
+        # the runs that ended out of memory (Container Apps system log), read once
+        $oom = @()
+        $ws = & $envOr 'SI_UPDATER_WORKSPACE_RESOURCE_ID'; if (-not $ws) { $ws = & $gv 'SI_WorkspaceResourceId' }
+        if ($ws) {
+            try {
+                $url = 'https://management.azure.com{0}/api/query?api-version=2017-10-01' -f $ws.TrimEnd('/')
+                $rows = @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIJobSizingKql -Kind SystemLogs) }) -Compress) -What 'the Log Analytics query'))
+                $oom = @($rows | ForEach-Object { [string]$_.Exec } | Where-Object { $_ } | Select-Object -Unique)
+            } catch { $oom = @() }
+        }
+        $jobs = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName)
+        $sr = Invoke-SISizingRule -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Jobs $jobs -Band $band -Globals $globals `
+                -OomExecutions $oom -State $state -UpdaterName ([string](Get-SIUpdaterManagedJob -Globals $globals)) -WhatIf:$wi -NowUtc $now
+        foreach ($l in @($sr.Lines)) { if ($l -match 'WARNING|NOT ') { Warn $l } else { Info $l } }
+        $items = New-Object System.Collections.Generic.List[object]
+        foreach ($i in @($sr.Items)) { $items.Add($i) }
+        # the SQL databases: lowered only
+        $servers = @((& $envOr 'SI_UPDATER_PRO_SQL_SERVER'), (& $gv 'SI_ProSqlServer'), (& $gv 'SI_LedgerSqlServer'), (& $gv 'SI_Pro_DataSqlServer')) | Where-Object { $_ }
+        $dbs = @((& $envOr 'SI_UPDATER_PRO_SQL_DATABASE'), (& $gv 'SI_ProSqlDatabase'), (& $gv 'SI_Pro_DataSqlDatabase')) | Where-Object { $_ }
+        $ledger = @((& $gv 'SI_LedgerDatabase')) | Where-Object { $_ }
+        $sq = Invoke-SISizingSqlLower -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -ServerFqdns @($servers) -DatabaseNames @($dbs) -LedgerDatabaseNames @($ledger) `
+                -Band $band -Override (Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective' -EnvName 'SI_UPDATER_SQL_SERVICE_OBJECTIVE') -WhatIf:$wi
+        foreach ($l in @($sq.Lines)) { if ($l -match 'WARNING|NOT ') { Warn $l } else { Info $l } }
+        foreach ($i in @($sq.Items)) { $items.Add($i) }
+        # the apps: the web app and the MCP app -- reserved and the 7-day peak; the MCP app only while AI is on
+        $namesLib = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'engine', '_shared', 'SI-InstallNames.ps1')
+        $webName = 'ca-si-management'; $mcpName = 'ca-si-mcp'
+        if (Test-Path -LiteralPath $namesLib) { . $namesLib; $webName = Get-SIInstallName -Role web; try { $mcpName = Get-SIInstallName -Role mcp } catch { } }
+        $ai = Test-SIAiOn -Value (Get-SIUpdateSetting -Name 'SI_EnableAI')
+        $mc = Invoke-SIMcpAppScale -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Name $mcpName -AiOn $ai -WhatIf:$wi
+        foreach ($l in @($mc.Lines)) { if ($l -match 'WARNING') { Warn $l } else { Info $l } }
+        foreach ($an in @($webName, $mcpName)) {
+            try {
+                $au = 'https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/containerApps/{2}?api-version=2025-07-01' -f $sub, $target.ResourceGroupName, $an
+                $app = Invoke-SIRestJson -Rest $rest -Uri $au -AllowNotFound -What ('the app {0}' -f $an)
+                if (-not $app) { continue }
+                $c0 = @($app.properties.template.containers | Where-Object { $_ })[0]
+                $pts = @(Read-SISizingMetricPoints -Rest $rest -ResourceId ([string]$app.id) -Metrics @('WorkingSetBytes', 'UsageNanoCores') -Interval 'PT1H')
+                $pm = @($pts | Where-Object { $_.Metric -eq 'WorkingSetBytes' } | ForEach-Object { if ($null -ne $_.Max) { $_.Max } else { $_.Avg } }) | Measure-Object -Maximum
+                $pc = @($pts | Where-Object { $_.Metric -eq 'UsageNanoCores' } | ForEach-Object { if ($null -ne $_.Max) { $_.Max } else { $_.Avg } }) | Measure-Object -Maximum
+                $ov = ConvertFrom-SISizingOverride -Value (Get-SISizingTag -Resource $app -Name (Get-SISizingConfig).OverrideTag)
+                $mr = 0; try { if ($null -ne $app.properties.template.scale.minReplicas) { $mr = [int]$app.properties.template.scale.minReplicas } } catch { }
+                $aoV = if ($an -eq $webName) { $mr -ge 1 } else { $null }
+                $items.Add((New-SISizingItem -Name $an -Kind app -ReservedCpu ([double]$c0.resources.cpu) -ReservedMemGi (ConvertTo-SIJobMemoryGi ([string]$c0.resources.memory)) `
+                    -PeakCpu7d $(if ($pc.Count) { [double]$pc.Maximum / 1e9 } else { $null }) -PeakMemGi7d $(if ($pm.Count) { [double]$pm.Maximum / 1GB } else { $null }) -OverridePinned ([bool]($ov -and $ov.Ok)) `
+                    -AlwaysOn $aoV -MinReplicas $mr))
+            } catch { Info ('sizing: the app {0} was not measured ({1})' -f $an, $_.Exception.Message) }
+        }
+        # the record (cfg.InstallState 'Sizing', saved by the updater) -- the auto-raises the 15-minute guard recorded are kept
+        $webItem = @($items | Where-Object { $_ -and [string]$_.name -eq $webName -and $_.PSObject.Properties['alwaysOn'] })[0]
+        $global:SI_UpdateSizing = ConvertTo-SISizingStateJson -Items $items.ToArray() -NowUtc $now -WebAppAlwaysOn $(if ($webItem) { [bool]$webItem.alwaysOn } else { $null })
+    } catch { Warn ("sizing: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
+}
+# #1510 THE FOLDED TICK (coordinator 2026-11-29: heartbeat + sign-in methods in ONE 15-minute job, each part its own time budget;
+# #718's safety kept by the tick's 14-minute run limit): an existing install's caj-si-signin-methods is REMOVED -- only when the
+# tick caj-si-heartbeat is there and runs this release's code (it then reads the sign-in methods itself), and no run of the old
+# job is going on (else one line, the next update tries again) -- by one ARM DELETE, READ BACK gone; the tick's run limit is
+# set to the tick's own (Get-SIHeartbeatJobRunLimit, 14 minutes), read back. Never any other job. Never fails the update.
+function Invoke-SIUpdateTickFold {
+    $lib = Join-Path $PSScriptRoot '_shared/SI-JobSizing.ps1'
+    if (-not (Test-Path -LiteralPath $lib) -or -not $rest) { return }
+    try {
+        . $lib
+        $all = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName)
+        $hb = @($all | Where-Object { [string]$_.name -eq 'caj-si-heartbeat' })[0]
+        $old = @($all | Where-Object { [string]$_.name -eq 'caj-si-signin-methods' })[0]
+        if (-not $hb -and -not $old) { return }
+        Step '9t. THE TICK (heartbeat + sign-in methods in one 15-minute job)'
+        $res = Invoke-SITickFold -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Heartbeat $hb -Old $old -WhatIf:(-not $Apply -or $DetectOnly)
+        foreach ($l in @($res.Lines)) { if ($l -match 'WARNING|NOT ') { Warn $l } else { Info $l } }
+    } catch { Warn ("the tick: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
 }
 # THE PERMISSIONS AN EXISTING INSTALL HAS NOT GRANTED YET (setup/_shared/SI-PermissionNote.ps1; owner 2026-10-11: SecurityInsight
 # may ask for more read-only permissions, "customers grant on their next permission setup run"). Every update compares what
@@ -1174,7 +1301,7 @@ function Invoke-SIUpdateSummaryRebuild {
         }
         $sql = { param([string]$Query, $Params, [string]$Mode) & $open $proSrv $proDb $Query $Params }        # dynamic scope: this function's values
         $dataSql = { param([string]$Query, $Params, [string]$Mode) & $open $dataSrv $dataDb $Query $Params }
-        $r = Invoke-SISummaryGroupsRebuild -DataSql $dataSql -Sql $sql -Hash ([string](Get-SISummaryGroupingDefinition).Hash) -DataSyncInstalled $hasDataSync -WhatIf:(-not $Apply -or $DetectOnly)
+        $r = Invoke-SISummaryGroupsRebuild -DataSql $dataSql -Sql $sql -Hash ([string](Get-SISummaryGroupingDefinition).Hash) -DataSyncInstalled $hasDataSync -WhatIf:(-not $Apply -or $DetectOnly) -FullRunFollows:("$([Environment]::GetEnvironmentVariable('SI_UPDATE_FULL_RUN_FOLLOWS'))".Trim() -eq '1')
         if (@($r.Lines).Count) { Step '9f. SUMMARY VIEWS' }
         foreach ($l in @($r.Lines)) { if ($r.Action -eq 'failed') { Warn $l } else { Info $l } }
         $global:SI_UpdateSummaryRebuild = $r
@@ -1806,7 +1933,7 @@ function Invoke-SIUpdateSingleRevision {
         $null
     }
 }
-function Complete-SIUpdate { $null = Invoke-SIUpdateSqlTier; $null = Invoke-SIUpdateJobFloor; $null = Invoke-SIUpdateJobSizing; $null = Invoke-SIUpdateUpdaterSize; $null = Invoke-SIUpdateKedaConvert; $null = Invoke-SIUpdateRaWorkers; $null = Invoke-SIUpdateOldCollectJobs; $null = Invoke-SIUpdateEngineRetryLimit; $null = Invoke-SIUpdateRaGcSetting; $null = Invoke-SIUpdateMissingJobs; $null = Invoke-SIUpdateNightlySchedule; $null = Invoke-SIUpdateDeadIdentities; $null = Invoke-SIUpdateReportCopy; $null = Invoke-SIUpdateOrchestration; $null = Invoke-SIUpdatePipelineLayout; $null = Invoke-SIUpdateSummaryRebuild; $null = Invoke-SIUpdatePublishedCopy; $null = Invoke-SIUpdateKeyFigures; $null = Invoke-SIUpdateOwnSqlConnector; $null = Invoke-SIUpdateSnowDataOut; $null = Invoke-SIUpdateSnowStagingStatus; $null = Invoke-SIUpdateSnowOneRoute; $null = Invoke-SIUpdateSupportGrant; $null = Invoke-SIUpdateWebAppSize; $null = Invoke-SIUpdateSigninStore; $null = Invoke-SIUpdatePermissionGrant; $null = Invoke-SIUpdatePermissionNote; $null = Invoke-SIUpdateSingleRevision; $null = Invoke-SIUpdateDisplayNames; if ($global:SI_UpdateRunBeat) { Stop-SIUpdateRunBeatAtEnd }; Install-SIUpdateDefaultTemplates }
+function Complete-SIUpdate { $null = Invoke-SIUpdateSqlTier; $null = Invoke-SIUpdateJobFloor; $null = Invoke-SIUpdateJobSizing; $null = Invoke-SIUpdateUpdaterSize; $null = Invoke-SIUpdateKedaConvert; $null = Invoke-SIUpdateRaWorkers; $null = Invoke-SIUpdateOldCollectJobs; $null = Invoke-SIUpdateEngineRetryLimit; $null = Invoke-SIUpdateRaGcSetting; $null = Invoke-SIUpdateMissingJobs; $null = Invoke-SIUpdateNightlySchedule; $null = Invoke-SIUpdateDeadIdentities; $null = Invoke-SIUpdateReportCopy; $null = Invoke-SIUpdateOrchestration; $null = Invoke-SIUpdatePipelineLayout; $null = Invoke-SIUpdateSummaryRebuild; $null = Invoke-SIUpdatePublishedCopy; $null = Invoke-SIUpdateKeyFigures; $null = Invoke-SIUpdateOwnSqlConnector; $null = Invoke-SIUpdateSnowDataOut; $null = Invoke-SIUpdateSnowStagingStatus; $null = Invoke-SIUpdateSnowOneRoute; $null = Invoke-SIUpdateSupportGrant; $null = Invoke-SIUpdateWebAppSize; $null = Invoke-SIUpdateSizingRule; $null = Invoke-SIUpdateTickFold; $null = Invoke-SIUpdateSigninStore; $null = Invoke-SIUpdatePermissionGrant; $null = Invoke-SIUpdatePermissionNote; $null = Invoke-SIUpdateSingleRevision; $null = Invoke-SIUpdateDisplayNames; if ($global:SI_UpdateRunBeat) { Stop-SIUpdateRunBeatAtEnd }; Install-SIUpdateDefaultTemplates }
 $script:SISqlTierJobs = @()
 
 # #756 THE CODE IS CURRENT, THE SIZES STILL FOLLOW THE SETTINGS (live 2026-10-19: SI_Bootstrap_SqlServiceObjective = S2 set,
@@ -1817,7 +1944,7 @@ if ($SizingOnly) {
     if (-not $rest) { Warn ("sizes: not checked -- no Azure sign-in ({0}); the next update tries again." -f $signInError); exit 0 }
     try { $script:SISqlTierJobs = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName) }
     catch { Info ("sizes: the jobs could not be listed ({0}) -- the job size is not checked this run" -f $_.Exception.Message) }
-    $null = Invoke-SIUpdateSqlTier; $null = Invoke-SIUpdateJobSizing; $null = Invoke-SIUpdateWebAppSize
+    $null = Invoke-SIUpdateSqlTier; $null = Invoke-SIUpdateJobSizing; $null = Invoke-SIUpdateWebAppSize; $null = Invoke-SIUpdateSizingRule
     Info 'sizes: the code is current -- the SQL database, job and web app sizes were checked against the settings; no image was built or rolled.'
     exit 0
 }

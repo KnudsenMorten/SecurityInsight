@@ -76,7 +76,7 @@ Describe 'the rule: never Basic -- the Pro database S3 at any size (#509; S2 unt
         (Get-SISqlDatabaseTier -Objects 100 -Override 'S2').Name | Should -Be 'S2' -Because 'a smaller size the customer set wins too'
         # the identity ledger ignores a size the customer set (owner 2026-10-18: "identity database: keep S1 everywhere")
         $b = Get-SISqlDatabaseTier -Objects 50000 -Override 'Basic' -Role Ledger
-        $b.Name | Should -Be 'S1'; $b.Source | Should -Be 'ledger'; $b.MaxSizeBytes | Should -Be $script:GB250
+        $b.Name | Should -Be 'S0'; $b.Source | Should -Be 'ledger'; $b.MaxSizeBytes | Should -Be $script:GB250 -Because '#1510: the identity database is S0 (owner 2026-11-29)'
         # the Pro database never below S1 (owner 2026-10-18: a size the customer set lowers too): Basic or S0 -> S1 + 250 GB, said
         foreach ($ov in 'Basic', 'S0', 's0') {
             $d = Get-SISqlDatabaseTier -Objects 50000 -Override $ov -Role Data
@@ -87,26 +87,26 @@ Describe 'the rule: never Basic -- the Pro database S3 at any size (#509; S2 unt
         $bad = Get-SISqlDatabaseTier -Objects 50000 -Override 'GP_Gen5_2'
         $bad.Name | Should -Be 'S3'; $bad.Note | Should -Match "'GP_Gen5_2'.*not a DTU size"
     }
-    It 'the identity ledger is S1 at any tenant size (identifiers only) and whatever size the customer set (owner 2026-10-18: "identity database: keep S1 everywhere")' {
-        foreach ($n in $null, 10, 5000, 100000) { (Get-SISqlDatabaseTier -Objects $n -Role Ledger).Name | Should -Be 'S1' }
+    It '#1510: the identity ledger is S0 at any tenant size (owner 2026-11-29, replaces "S1 everywhere") and whatever size the customer set' {
+        foreach ($n in $null, 10, 5000, 100000) { (Get-SISqlDatabaseTier -Objects $n -Role Ledger).Name | Should -Be 'S0' }
         (Get-SISqlDatabaseTier -Objects 100000 -Role Ledger).Source | Should -Be 'ledger'
         foreach ($ov in 'S2', 'S3', 'S0', 'Basic', 'P1', 'nonsense') {
             $l = Get-SISqlDatabaseTier -Objects 100000 -Role Ledger -Override $ov
-            $l.Name | Should -Be 'S1' -Because "$ov is for the Pro database only"; $l.Source | Should -Be 'ledger'; $l.Note | Should -BeNullOrEmpty
+            $l.Name | Should -Be 'S0' -Because "$ov is for the Pro database only"; $l.Source | Should -Be 'ledger'; $l.Note | Should -BeNullOrEmpty
         }
     }
-    It 'a ledger kept in the Pro database is sized as data; a configured ledger name is S1' {
+    It 'a ledger kept in the Pro database is sized as data; a configured ledger name is S0' {
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'Basic' 'Basic' 'Basic' 5), (New-Db 'my-ledger' 'Basic' 'Basic' 'Basic' 5))
         $u = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -LedgerDatabaseNames @('my-ledger') -Objects 9000
-        @($u.Results | ForEach-Object { '{0}={1}' -f $_.Database, $_.Target }) | Should -Be @('sqldb-si-pro=S3', 'my-ledger=S1')
+        @($u.Results | ForEach-Object { '{0}={1}' -f $_.Database, $_.Target }) | Should -Be @('sqldb-si-pro=S1', 'my-ledger=S0')
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'Basic' 'Basic' 'Basic' 5))
         $u = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -LedgerDatabaseNames @('sqldb-si-pro') -Objects 9000
-        $u.Results[0].Target | Should -Be 'S3'
+        $u.Results[0].Target | Should -Be 'S1' -Because 'below the minimum: raised to S1 only (owner 2026-11-30)'
     }
     It 'a new database is created with the service objective and 250 GB -- no Basic edition' {
         (Get-SISqlDatabaseCreateArgs -Target (Get-SISqlDatabaseTier -Objects 9000)) -join ' ' | Should -Be '--service-objective S3 --max-size 250GB'
         (Get-SISqlDatabaseCreateArgs -Target (Get-SISqlDatabaseTier -Objects 10)) -join ' ' | Should -Be '--service-objective S3 --max-size 250GB'
-        (Get-SISqlDatabaseCreateArgs -Target (Get-SISqlDatabaseTier -Objects 10 -Role Ledger)) -join ' ' | Should -Be '--service-objective S1 --max-size 250GB'
+        (Get-SISqlDatabaseCreateArgs -Target (Get-SISqlDatabaseTier -Objects 10 -Role Ledger)) -join ' ' | Should -Be '--service-objective S0 --max-size 250GB'
     }
     It 'the tenant size from the collection jobs setup sized (an updater that cannot read the directory)' {
         $job = { param($n, $m) [pscustomobject]@{ name = $n; properties = [pscustomobject]@{ template = [pscustomobject]@{ containers = @([pscustomobject]@{ resources = [pscustomobject]@{ memory = $m } }) } } } }
@@ -118,25 +118,80 @@ Describe 'the rule: never Basic -- the Pro database S3 at any size (#509; S2 unt
 
 Describe 'one database: raise, never lower, never the customer''s own size' {
     BeforeAll { $script:Pro = Get-SISqlDatabaseTier -Objects 9000; $script:S1 = Get-SISqlDatabaseTier -Objects 10 -Role Ledger }
-    It 'Basic -> S3: the PATCH body names the service objective and grows the max size to 250 GB' {
+    It 'Basic -> S1 (the minimum, never higher -- owner 2026-11-30): the PATCH body names the service objective and grows the max size to 250 GB' {
         $c = Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'Basic' 'Basic' 'Basic' 5)) -Target $script:Pro
         $c.Action | Should -Be 'raise'; $c.From | Should -Be 'Basic'
-        ConvertTo-SISqlTierPatchJson -Body $c.Body | Should -BeExactly '{"sku":{"name":"S3","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}'
+        ConvertTo-SISqlTierPatchJson -Body $c.Body | Should -BeExactly '{"sku":{"name":"S1","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}'
     }
-    It 'S1 (sku Standard/20) -> S3; a max size already 250 GB is not sent' {
+    It 'owner 2026-11-30 "Raise to S1 only": a Pro database at S0 goes to S1 and NEVER higher, at every tenant size; a pinned S0 is kept; a size the customer set still applies' {
+        $s0 = As-Arm (New-Db 'd' 'S0' 'Standard' 'Standard' 10 $script:GB250)
+        foreach ($b in 'small', 'medium', 'large', 'unknown') {
+            $c = Get-SISqlTierChange -Current $s0 -Target (Get-SISqlDatabaseTier -Objects 9000 -Band $b)
+            $c.Action | Should -Be 'raise' -Because $b
+            ConvertTo-SISqlTierPatchJson -Body $c.Body | Should -BeExactly '{"sku":{"name":"S1","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}' -Because "$b -- S1 only, never S2 / S3"
+            $c.Reason | Should -Match 'S0 -> S1: below the minimum.*never higher by the update'
+        }
+        # a pinned S0 (at or above the shared floor) is the customer's tier: kept, nothing but the storage rule
+        (Get-SISqlTierChange -Current $s0 -Target $script:Pro -Pin 'S0').Action | Should -Be 'keep'
+        # the identity database at S0 is at its own minimum: kept
+        (Get-SISqlTierChange -Current $s0 -Target $script:S1).Action | Should -Be 'keep'
+        # a size the customer set (the owner's yes for that install) still goes where it says
+        (Get-SISqlTierChange -Current $s0 -Target (Get-SISqlDatabaseTier -Objects 1 -Override 'S3')).Body.sku.name | Should -Be 'S3'
+        # an install already at or above S1 (either edition: one update path) is not touched by the floor
+        foreach ($t in @(@('S1', 20), @('S2', 50))) { (Get-SISqlTierChange -Current (As-Arm (New-Db 'd' $t[0] 'Standard' 'Standard' $t[1] $script:GB250)) -Target $script:Pro).Action | Should -Be 'keep' -Because $t[0] }
+    }
+    It 'a COMMUNITY install''s database is NEVER raised (no S0 -> S1, no Basic -> S0, pinned or not, any band); an edition not known is treated the same' {
+        foreach ($ed in 'community', '', 'something') {
+            foreach ($d in @(@('S0', 'Standard', 10), @('Basic', 'Basic', 5))) {
+                $db = As-Arm (New-Db 'd' $d[0] $d[1] $d[1] $d[2] $script:GB250)
+                foreach ($b in 'small', 'large') {
+                    $c = Get-SISqlTierChange -Current $db -Target (Get-SISqlDatabaseTier -Objects 9000 -Band $b) -Edition $ed
+                    $c.Action | Should -Be 'keep' -Because "$ed / $($d[0]) / $b"
+                    $c.Reason | Should -Match ("it stays {0} -- a Community installation's database is never raised by SecurityInsight" -f $d[0])
+                }
+                (Get-SISqlTierChange -Current $db -Target $script:S1 -Edition $ed).Action | Should -Be 'keep' -Because "the identity database, $ed / $($d[0])"
+                (Get-SISqlTierChange -Current $db -Target $script:Pro -Pin 'Basic' -Edition $ed).Action | Should -Be 'keep' -Because 'the pinned floor raise is Pro only'
+            }
+        }
+        # the free storage limit alone may still grow; the tier is never sent
+        $c = Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'S0' 'Standard' 'Standard' 10 2147483648)) -Target $script:Pro -Edition community
+        $c.Action | Should -Be 'raise'; $c.Body.Contains('sku') | Should -BeFalse; $c.Reason | Should -Match 'S0 keeps its size'
+        # the same database on a Pro install goes to S1
+        (Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'S0' 'Standard' 'Standard' 10 $script:GB250)) -Target $script:Pro -Edition pro).Body.sku.name | Should -Be 'S1'
+    }
+    It 'Invoke-SISqlTierUpgrade -Edition community: a Basic / S0 database is left as it is, ONE line naming its tier, nothing sent' {
+        $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'S0' 'Standard' 'Standard' 10 $script:GB250), (New-Db 'sqldb-si-identity' 'Basic' 'Basic' 'Basic' 5))
+        $u = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Objects 10 -Edition community
+        @($u.Results | ForEach-Object Action) | Should -Be @('keep', 'keep')
+        @($script:World.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 0
+        @($u.Lines)[0] | Should -Match 'sqldb-si-pro stays S0 -- it stays S0 -- a Community installation''s database is never raised'
+        @($u.Lines)[1] | Should -Match 'sqldb-si-identity stays Basic -- it stays Basic'
+        @($u.Lines | Where-Object { $_ -match 'NOT raised|NOT lowered|may not change' }).Count | Should -Be 0 -Because 'an INFO line, never a warning'
+    }
+    It 'the edition: the recorded SI_Edition wins, else the resource group''s edition tag on an SI group, else not known; the update passes it' {
+        Resolve-SISqlTierEdition -Recorded 'Pro' | Should -Be 'pro'
+        Resolve-SISqlTierEdition -Recorded 'community' | Should -Be 'community'
+        $rg = { param($tags) { param($Method, $Uri, $Body, $Resource, $Headers) [pscustomobject]@{ Status = 200; Body = ([pscustomobject]@{ tags = $tags } | ConvertTo-Json -Compress) } }.GetNewClosure() }
+        Resolve-SISqlTierEdition -Rest (& $rg ([pscustomobject]@{ product = 'si'; edition = 'pro' })) -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be 'pro'
+        Resolve-SISqlTierEdition -Rest (& $rg ([pscustomobject]@{ purpose = 'securityinsight'; edition = 'community' })) -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be 'community'
+        Resolve-SISqlTierEdition -Rest (& $rg ([pscustomobject]@{ edition = 'pro' })) -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be '' -Because 'not an SI group'
+        Resolve-SISqlTierEdition -Rest { throw 'down' } -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be ''
+        $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))
+        $u | Should -Match ([regex]::Escape("`$sqlEdition = Resolve-SISqlTierEdition -Recorded (& `$gv 'SI_Edition') -Rest `$rest"))
+        $u | Should -Match ([regex]::Escape('-Edition $sqlEdition -WhatIf:'))
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallData.ps1')) | Should -Match ([regex]::Escape("-Edition `$(if ([string]`$ctx.Edition -eq 'pro') { 'pro' } else { 'community' })"))
+    }
+    It '#1510 (owner "we will not touch azure sql"): S1 is at the minimum -- KEPT, never raised by the rule; a max size already 250 GB is not sent' {
         $c = Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'S1' 'Standard' 'Standard' 20 $script:GB250)) -Target $script:Pro
-        $c.Action | Should -Be 'raise'
-        ConvertTo-SISqlTierPatchJson -Body $c.Body | Should -BeExactly '{"sku":{"name":"S3","tier":"Standard"}}'
+        $c.Action | Should -Be 'keep'; $c.Reason | Should -Match 'never raised by the update'
         # the objective found from the sku alone (no currentServiceObjectiveName)
         $bare = [pscustomobject]@{ sku = [pscustomobject]@{ name = 'Standard'; tier = 'Standard'; capacity = 10 }; properties = [pscustomobject]@{ maxSizeBytes = $script:GB250 } }
         (Get-SISqlTierChange -Current $bare -Target $script:S1).From | Should -Be 'S0'
     }
-    It 'an existing S2 Pro database (the rule until 2026-10-11) is raised to S3 -- the sku alone, online (owner: "database S3 100 DTU")' {
+    It '#1510: an existing S2 Pro database is KEPT (no automatic raise any more); an S2 still at Basic''s 2 GB gets the storage limit alone' {
         $c = Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'S2' 'Standard' 'Standard' 50 $script:GB250)) -Target $script:Pro
-        $c.Action | Should -Be 'raise'; $c.From | Should -Be 'S2'; $c.Reason | Should -Match '^S2 -> S3'
-        ConvertTo-SISqlTierPatchJson -Body $c.Body | Should -BeExactly '{"sku":{"name":"S3","tier":"Standard"}}'
-        # an S2 still at Basic's 2 GB: the size AND the limit in the one PATCH
-        ConvertTo-SISqlTierPatchJson -Body (Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'S2' 'Standard' 'Standard' 50)) -Target $script:Pro).Body | Should -BeExactly '{"sku":{"name":"S3","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}'
+        $c.Action | Should -Be 'keep'; $c.From | Should -Be 'S2'
+        ConvertTo-SISqlTierPatchJson -Body (Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'S2' 'Standard' 'Standard' 50)) -Target $script:Pro).Body | Should -BeExactly '{"properties":{"maxSizeBytes":268435456000}}'
     }
     It 'never lowers: S3 stays S3; S2 against the ledger rule stays S2; S1 stays S1' {
         (Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'S3' 'Standard' 'Standard' 100 $script:GB250)) -Target $script:Pro).Action | Should -Be 'keep'
@@ -148,7 +203,7 @@ Describe 'one database: raise, never lower, never the customer''s own size' {
         $nb.Action | Should -Be 'raise'
         ConvertTo-SISqlTierPatchJson -Body $nb.Body | Should -BeExactly '{"sku":{"name":"S1","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}'
         $nl = Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'Basic' 'Basic' 'Basic' 5)) -Target (Get-SISqlDatabaseTier -Objects 9000 -Override 'Basic' -Role Ledger)
-        ConvertTo-SISqlTierPatchJson -Body $nl.Body | Should -BeExactly '{"sku":{"name":"S1","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}'
+        ConvertTo-SISqlTierPatchJson -Body $nl.Body | Should -BeExactly '{"sku":{"name":"S0","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}'
     }
     It 'S3 still at Basic''s 2 GB storage limit: the limit alone grows to 250 GB (ring 1 2026-10-09: the database filled up)' {
         $c = Get-SISqlTierChange -Current (As-Arm (New-Db 'd' 'S3' 'Standard' 'Standard' 100)) -Target $script:Pro
@@ -182,7 +237,7 @@ Describe 'one database: raise, never lower, never the customer''s own size' {
 }
 
 Describe 'every update raises an existing install''s databases (Invoke-SISqlTierUpgrade)' {
-    It 'Basic -> S3 by ONE ARM PATCH per SI database; a database SI does not own is never touched' {
+    It 'Basic -> S1 (the minimum only) by ONE ARM PATCH per SI database; a database SI does not own is never touched' {
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'Basic' 'Basic' 'Basic' 5), (New-Db 'sqldb-si-identity' 'Basic' 'Basic' 'Basic' 5), (New-Db 'customer-db' 'Basic' 'Basic' 'Basic' 5), (New-Db 'master' 'System' 'System' 'System' 0))
         $u = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -ServerFqdns @('sql-si.db.example') -DatabaseNames @('sqldb-si-pro') -Objects 27800
         @($u.Results | Where-Object Action -eq 'raised' | ForEach-Object Database) | Should -Be @('sqldb-si-pro', 'sqldb-si-identity')
@@ -190,12 +245,12 @@ Describe 'every update raises an existing install''s databases (Invoke-SISqlTier
         $patches.Count | Should -Be 2
         $patches | ForEach-Object { $_ | Should -Not -Match 'customer-db|master' }
         $url = 'https://management.azure.com/subscriptions/s1/resourceGroups/rg-si/providers/Microsoft.Sql/servers/sql-si/databases/sqldb-si-pro?api-version=2021-11-01'
-        $script:World.Bodies[$url] | Should -BeExactly '{"sku":{"name":"S3","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}'
+        $script:World.Bodies[$url] | Should -BeExactly '{"sku":{"name":"S1","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}' -Because 'below the minimum: S1 only, never the product''s S3 (owner 2026-11-30)'
         @($script:World.Calls) | ForEach-Object { $_ | Should -Match '^(GET|PATCH) https://management\.azure\.com/subscriptions/s1/' }
-        @($u.Lines)[0] | Should -Match 'sql-si/sqldb-si-pro raised Basic -> S3: S3 \(every SecurityInsight Pro database, at any tenant size\).*online change'
+        @($u.Lines)[0] | Should -Match 'sql-si/sqldb-si-pro raised Basic -> S1: below the minimum of this database \(S1\); raised to the minimum only, never higher by the update.*online change'
         $idUrl = 'https://management.azure.com/subscriptions/s1/resourceGroups/rg-si/providers/Microsoft.Sql/servers/sql-si/databases/sqldb-si-identity?api-version=2021-11-01'
-        $script:World.Bodies[$idUrl] | Should -BeExactly '{"sku":{"name":"S1","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}' -Because 'the identity ledger is S1 at any tenant size'
-        Get-SISqlTierSummaryLine -Upgrade $u | Should -Be 'SQL database size S3 (every SecurityInsight Pro database, at any tenant size): sqldb-si-pro raised to S3, sqldb-si-identity raised to S1'
+        $script:World.Bodies[$idUrl] | Should -BeExactly '{"sku":{"name":"S0","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}' -Because 'the identity ledger is S0 at any tenant size (#1510)'
+        Get-SISqlTierSummaryLine -Upgrade $u | Should -Be 'SQL database size S3 (every SecurityInsight Pro database, at any tenant size): sqldb-si-pro raised to S1, sqldb-si-identity raised to S0'
     }
     It 'an S3 database left at 2 GB by an earlier raise gets ONE PATCH that grows only its storage limit' {
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'S3' 'Standard' 'Standard' 100), (New-Db 'sqldb-si-identity' 'S1' 'Standard' 'Standard' 20 $script:GB250))
@@ -206,14 +261,34 @@ Describe 'every update raises an existing install''s databases (Invoke-SISqlTier
         @($script:World.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 1
         @($u.Lines)[0] | Should -Match 'sqldb-si-pro raised S3 keeps its size; its storage limit grows 2 GB -> 250 GB'
     }
-    It 'an existing install on S2 (the rule until 2026-10-11) is raised to S3 by ONE sku PATCH; the ledger stays S1' {
+    It '#1510: an existing install on S2 is KEPT (the update never raises a tier); the ledger S1 is kept here too (its lowering is step 8g''s load rule); nothing sent' {
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'S2' 'Standard' 'Standard' 50 $script:GB250), (New-Db 'sqldb-si-identity' 'S1' 'Standard' 'Standard' 20 $script:GB250))
         $u = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Objects 10
-        @($u.Results | ForEach-Object Action) | Should -Be @('raised', 'keep')
+        @($u.Results | ForEach-Object Action) | Should -Be @('keep', 'keep')
+        @($script:World.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 0
+        @($u.Lines)[0] | Should -Match 'sqldb-si-pro stays S2 -- S2 is below the product''s S3 but at or above the minimum'
+    }
+    It '#1510: a PINNED database (invardia-sql-tier-pin, any value) is never changed by the update -- also below the product''s size; its storage limit still grows' {
+        $db = New-Db 'sqldb-si-pro' 'S1' 'Standard' 'Standard' 20
+        $db | Add-Member -NotePropertyName tags -NotePropertyValue ([pscustomobject]@{ 'invardia-sql-tier-pin' = 'keep-it' }) -Force
+        $script:World = New-World -Dbs @($db)
+        $u = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Objects 10
         $url = 'https://management.azure.com/subscriptions/s1/resourceGroups/rg-si/providers/Microsoft.Sql/servers/sql-si/databases/sqldb-si-pro?api-version=2021-11-01'
-        $script:World.Bodies[$url] | Should -BeExactly '{"sku":{"name":"S3","tier":"Standard"}}'
-        @($script:World.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 1
-        @($u.Lines)[0] | Should -Match 'sqldb-si-pro raised S2 -> S3'
+        $script:World.Bodies[$url] | Should -BeExactly '{"properties":{"maxSizeBytes":268435456000}}' -Because 'the tier is the customer''s; only the 250 GB storage rule applies'
+        @($u.Lines)[0] | Should -Match 'pinned by its tag invardia-sql-tier-pin'
+    }
+    It '#1510 framework SIZING-1 floor: a PINNED database BELOW the floor (Basic) is RAISED to S0 + 250 GB first -- never Basic, also when pinned' {
+        $db = New-Db 'sqldb-si-pro' 'Basic' 'Basic' 'Basic' 5
+        $db | Add-Member -NotePropertyName tags -NotePropertyValue ([pscustomobject]@{ 'invardia-sql-tier-pin' = 'Basic' }) -Force
+        $script:World = New-World -Dbs @($db)
+        $u = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Objects 10
+        $url = 'https://management.azure.com/subscriptions/s1/resourceGroups/rg-si/providers/Microsoft.Sql/servers/sql-si/databases/sqldb-si-pro?api-version=2021-11-01'
+        $script:World.Bodies[$url] | Should -BeExactly '{"sku":{"name":"S0","tier":"Standard"},"properties":{"maxSizeBytes":268435456000}}'
+        @($u.Lines)[0] | Should -Match 'below the SQL floor.*raised although pinned'
+        # pure: the same for a pinned ledger; a pinned S0 / S1 is kept (the pin above the floor holds)
+        $c = { param($n, $tier, $cap) [pscustomobject]@{ sku = [pscustomobject]@{ name = $n; tier = $tier; capacity = $cap }; properties = [pscustomobject]@{ maxSizeBytes = 268435456000; currentServiceObjectiveName = $n } } }
+        (Get-SISqlTierChange -Current (& $c 'Basic' 'Basic' 5) -Target (Get-SISqlDatabaseTier -Objects 1 -Role Ledger) -Pin 'x').Body.sku.name | Should -Be 'S0'
+        (Get-SISqlTierChange -Current (& $c 'S0' 'Standard' 10) -Target (Get-SISqlDatabaseTier -Objects 1) -Pin 'S0').Action | Should -Be 'keep'
     }
     It 'never lowers and never touches the customer''s own size: nothing is sent' {
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'S4' 'Standard' 'Standard' 200 $script:GB250), (New-Db 'sqldb-si-identity' 'GP_Gen5_2' 'GP_Gen5' 'GeneralPurpose' 2))
@@ -332,14 +407,14 @@ Describe 'a size the customer set lowers too (owner 2026-10-18); the rule alone 
     It 'NEGATIVE: S2 set on an install whose identity ledger is S1 -- the Pro database is lowered, the ledger stays S1 (owner 2026-10-18: "identity database: keep S1 everywhere")' {
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'S3' 'Standard' 'Standard' 100 $script:GB250), (New-Db 'sqldb-si-identity' 'S1' 'Standard' 'Standard' 20 $script:GB250))
         $u = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Objects 10 -Override 'S2'
-        @($u.Results | ForEach-Object { '{0}={1}:{2}' -f $_.Database, $_.Action, $_.Target }) | Should -Be @('sqldb-si-pro=lowered:S2', 'sqldb-si-identity=keep:S1')
+        @($u.Results | ForEach-Object { '{0}={1}:{2}' -f $_.Database, $_.Action, $_.Target }) | Should -Be @('sqldb-si-pro=lowered:S2', 'sqldb-si-identity=keep:S0') -Because '#1510: the ledger''s target is S0; an S1 ledger is kept here (lowered only by the load rule, step 8g)'
         $patches = @($script:World.Calls | Where-Object { $_ -like 'PATCH *' })
         $patches.Count | Should -Be 1; $patches[0] | Should -Match '/databases/sqldb-si-pro\?'
         @($script:World.Bodies.Keys | Where-Object { $_ -match 'sqldb-si-identity' }) | Should -BeNullOrEmpty -Because 'the ledger is never sent a size'
         # a larger size set (S4) does not raise the ledger either; a configured ledger name is treated the same
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'S3' 'Standard' 'Standard' 100 $script:GB250), (New-Db 'my-ledger' 'S1' 'Standard' 'Standard' 20 $script:GB250))
         $v = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -LedgerDatabaseNames @('my-ledger') -Objects 10 -Override 'S4'
-        @($v.Results | ForEach-Object { '{0}={1}:{2}' -f $_.Database, $_.Action, $_.Target }) | Should -Be @('sqldb-si-pro=raised:S4', 'my-ledger=keep:S1')
+        @($v.Results | ForEach-Object { '{0}={1}:{2}' -f $_.Database, $_.Action, $_.Target }) | Should -Be @('sqldb-si-pro=raised:S4', 'my-ledger=keep:S0')
         # a data database the install is configured with follows the setting like the Pro database
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'S3' 'Standard' 'Standard' 100 $script:GB250), (New-Db 'sqldb-si-data' 'S3' 'Standard' 'Standard' 100 $script:GB250))
         $w = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -DatabaseNames @('sqldb-si-data') -Objects 10 -Override 'S2'

@@ -1,8 +1,11 @@
 @page
 @model SI.Management.Web.Pages.Collection.ChangesModel
+@inject SI.Management.Web.Collection.IRebuildMarks RebuildMarkReader
 @{
     ViewData["Title"] = Model.Heading;
     var baseId = Model.Base?.CollectionId ?? Model.A;
+    // 3.1.66 S0-7c: this pair compared with an earlier collection that waits for its rebuild -- or compared again once it was
+    var spanMark = (await RebuildMarkReader.MarksAsync(default)).ChangesOf(Model.Current?.CollectionId, Model.Base?.CollectionId);
     // #1386: the "To" picker shows the collection's date -- the layout's plain run line would say it again
     if (Model.Current is not null) { ViewContext.HttpContext.Items[SI.Management.Web.Pages.Collection.ViewHead.RunShownKey] = true; }
 }
@@ -31,6 +34,7 @@
 }
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
 @if (Model.Notice is not null) { <div class="notice warn" role="status">@Model.Notice</div> }
+@if (spanMark is not null) { <div class="notice@(spanMark.Pending ? " warn" : "")" role="status" data-changes-span="@(spanMark.Pending ? "pending" : "rebuilt")">@spanMark.Text</div> }
 @if (Model.Base is not null && Model.Current is not null && Model.Base.CollectionId != Model.Current.CollectionId)
 {
     @if (Model.Base.CollectionTime > Model.Current.CollectionTime) { <div class="notice warn" role="status">"From" is the later of the two: new and no longer reported read backwards.</div> }

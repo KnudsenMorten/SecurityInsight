@@ -123,12 +123,19 @@ Describe 'the statements, the schema and the wiring' {
         $script:Schema | Should -Match "IF OBJECT_ID\('sidata\.DuplicateCheck'\) IS NULL\s+CREATE TABLE sidata\.DuplicateCheck \("
         $script:Schema | Should -Match "IF OBJECT_ID\('sidata\.DuplicateCheckWork'\) IS NULL\s+CREATE TABLE sidata\.DuplicateCheckWork \("
     }
-    It 'the data sync runs it after the findings and tasks, before the data-quality step, and it only warns' {
+    # moved on purpose 2026-12-01 (3.1.66): owner 'i propose these chk go out' -- the data sync no longer runs the duplicate check;
+    # it is callable on demand (the diagnostics script, these tests), and the data-quality step still takes a result when given one
+    It 'the data sync does NOT run it (on demand only since 3.1.66); the data-quality step still accepts a result' {
         $sync = Get-Content -Raw -LiteralPath (Join-Path $script:Root 'engine\pro-data\Invoke-SIDataSync.ps1')
-        $sync | Should -Match '(?s)Invoke-SIDataSyncCore .*Invoke-SIDataDuplicateCheck -Invoke \$invoke .*Invoke-SIDataQuality .*-DuplicateCheck \$global:SI_DuplicateCheckResult'
-        $sync | Should -Match "Add-SIRunIssue -Issues \`$runIssues -Level WARNING -Text \`$dupIssue"
+        $sync | Should -Not -Match 'Invoke-SIDataDuplicateCheck -Invoke'
+        $sync | Should -Match ([regex]::Escape('$global:SI_DuplicateCheckResult = $null'))
+        $sync | Should -Match '(?s)Invoke-SIDataSyncCore .*Invoke-SIDataQuality .*-DuplicateCheck \$global:SI_DuplicateCheckResult'
         $dq = Get-Content -Raw -LiteralPath (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataQuality.ps1')
         $dq | Should -Match "-Kind 'dup'"
+    }
+    It 'the fold''s own check is run a second time only on demand (-FoldState)' {
+        $dc = (Get-Command Invoke-SIDataDuplicateCheck).Definition
+        $dc | Should -Match ([regex]::Escape('if ($FoldState) { try { $siDupFoldNums = @(Get-SIDupFoldStateMetrics -Invoke $Invoke -Index $idx) }'))
     }
     It 'never fails the data sync: a database error is one WARN line' {
         $log = New-Object System.Collections.Generic.List[string]
@@ -315,6 +322,47 @@ VALUES (@c, HASHBYTES('SHA2_256', @o + N'|' + @n), @o, @o, @o, @an, LOWER(@k + N
         (Sql "SELECT ExamplesJson FROM sidata.DuplicateCheck WHERE CheckId = @i AND RuleId = N'fold:mdc-update-software-on-mde-cve'" @{ i = $r.CheckId } 'scalar') | Should -Match 'Update openssl'
         [int](Sql 'SELECT COUNT(*) FROM sidata.DuplicateCheckWork' @{} 'scalar') | Should -Be 0
         @($r.Metrics | ForEach-Object Key) | Should -Contain 'dup.task-update-restates-software'
+    }
+    It '3.1.66 out of the run: the check (and the fold''s own check run again, -FoldState) changes NO row a customer sees -- every row of every table but its own two is byte-identical before and after' {
+        if (-not $script:LocalSql) { Set-ItResult -Skipped -Because 'needs SI_TEST_LOCALSQL'; return }
+        # every row of every user table as one SHA-256 (all columns, JSON), the multiset per table; the check's own tables left out
+        $snap = {
+            $out = New-Object System.Collections.Generic.List[string]
+            foreach ($t in @(Sql "SELECT s.name AS S, t.name AS T FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id WHERE t.is_ms_shipped = 0 AND NOT (s.name = N'sidata' AND t.name IN (N'DuplicateCheck', N'DuplicateCheckWork'))" @{} 'reader' | ForEach-Object { $_ })) {
+                $q = "SELECT CONVERT(varchar(64), HASHBYTES('SHA2_256', (SELECT x.* FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER)), 2) AS H FROM [$($t['S'])].[$($t['T'])] AS x"
+                foreach ($r in @(Sql $q @{} 'reader' | ForEach-Object { $_ })) { $out.Add(('{0}.{1}:{2}' -f $t['S'], $t['T'], $r['H'])) }
+            }
+            $a = $out.ToArray(); [Array]::Sort($a, [StringComparer]::Ordinal); , $a
+        }
+        $before = & $snap
+        @($before | Where-Object { $_ -like 'sidata.RemediationTask:*' }).Count | Should -BeGreaterThan 5 -Because 'control: the estate is read'
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-SIDataDuplicateCheck -Invoke $script:Seam -Index $script:Idx -FoldState -Log { param($l, $m) }
+        $sw.Stop()
+        $r.Status | Should -Be 'ok'
+        $r.Total | Should -BeGreaterThan 0 -Because 'control: the planted duplicates are still found on demand'
+        @($r.Metrics | ForEach-Object Key) | Should -Contain 'dup.fold-unfolded' -Because '-FoldState adds the fold''s own numbers on demand'
+        $after = & $snap
+        $d = @(Compare-Object -ReferenceObject @($before) -DifferenceObject @($after) -CaseSensitive | Select-Object -First 8 | ForEach-Object { '{0} {1}' -f $_.SideIndicator, $_.InputObject })
+        $d.Count | Should -Be 0 -Because ("the duplicate check is pure verification (first rows that differ):`n" + ($d -join "`n"))
+        Write-Host ('[3.1.66] duplicate check (with the fold''s check again) on the fixture: {0:N2} s, {1} row(s) compared byte for byte' -f $sw.Elapsed.TotalSeconds, $before.Count)
+    }
+    It '3.1.66 the check that stays in the run: a finding per CI stored TWICE under one key (no unique key prevents it) is found in seconds and said; none = no warning' {
+        if (-not $script:LocalSql) { Set-ItResult -Skipped -Because 'needs SI_TEST_LOCALSQL'; return }
+        $r0 = Invoke-SIDataDuplicateKeyCheck -Invoke $script:Seam
+        $r0.Status | Should -Be 'ok'; $r0.Keys | Should -Be 0; $r0.Issue | Should -BeNullOrEmpty
+        # PLANTED: the same finding of ci-a stored a second time (the same key, this run's time)
+        Sql "INSERT sidata.CiFinding (CiId, AssetId, FindingKey, FindingType, Title, Severity, CollectionTime, DocJson) SELECT TOP (1) CiId, AssetId, FindingKey, FindingType, Title, Severity, CollectionTime, DocJson FROM sidata.CiFinding WHERE CiId = N'ci-a' AND FindingKey = N'CVE-2025-1001'"
+        try {
+            $lines = New-Object System.Collections.Generic.List[string]
+            $r1 = Invoke-SIDataDuplicateKeyCheck -Invoke $script:Seam -Log { param($l, $m) $lines.Add("$l $m") }.GetNewClosure()
+            $r1.Status | Should -Be 'ok'; $r1.Keys | Should -Be 1; $r1.Extra | Should -Be 1
+            $r1.Issue | Should -Be '1 finding(s) per CI are stored more than once under the same key (1 row(s) too many) -- a data-quality defect; nothing was blocked'
+            ($lines -join "`n") | Should -Match ([regex]::Escape('e.g. ci-a | CVE-2025-1001'))
+        } finally {
+            Sql "DELETE FROM sidata.CiFinding WHERE CiFindingId = (SELECT MAX(CiFindingId) FROM sidata.CiFinding WHERE CiId = N'ci-a' AND FindingKey = N'CVE-2025-1001')"
+        }
+        (Invoke-SIDataDuplicateKeyCheck -Invoke $script:Seam).Keys | Should -Be 0
     }
     It 'the read-only mode (the diagnostics) finds the same and writes nothing' {
         if (-not $script:LocalSql) { Set-ItResult -Skipped -Because 'needs SI_TEST_LOCALSQL'; return }

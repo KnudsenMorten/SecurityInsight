@@ -135,7 +135,9 @@ Describe 'it says which collection it judged' {
             1
         }.GetNewClosure()
         $j = Get-SIDataHealthJudged -Row ([pscustomobject]@{ CollectionId = 412; CollectionTime = [datetime]::new(2026, 11, 10, 3, 15, 0, [DateTimeKind]::Utc) }) -OnOwn $true -Why 'x'
-        $r = Invoke-SIDataHealthCycle -Sources @{ 'entra-users' = { } } -Invoke $inv -NowUtc $script:Now -Judged $j -Log { param($l, $m) }
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- a source is a
+        # count + a by-id read now (never a listing)
+        $r = Invoke-SIDataHealthCycle -Sources @{ 'entra-users' = @{ Count = { 0 }; ById = { } } } -Invoke $inv -NowUtc $script:Now -Judged $j -Log { param($l, $m) }
         $r.Written | Should -BeTrue
         $cap.Summary | Should -Match '"trigger":"on-its-own"'
         $cap.Summary | Should -Match '"collectionId":412'

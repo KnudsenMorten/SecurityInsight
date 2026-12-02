@@ -7,7 +7,7 @@
 }
 <h1>Reports</h1>
 <partial name="_Tabs" model="@("/Reports/Exclusions")" />
-<p class="lede">What Risk Analysis never reports: assets carrying an excluded tag (every report), and per report CVEs, configuration ids, tags and a minimum CVE age. These are your "never report" rules -- an exemption of one finding is a different thing (Exemptions).</p>
+<p class="lede">What Risk Analysis never reports: assets carrying an excluded tag and the assets you list (every report, or per report), and per report CVEs, configuration ids, tags and a minimum CVE age. These are your "never report" rules -- an exemption of one finding is a different thing (Exemptions).</p>
 <partial name="_Notices" model="Model" />
 
 @if (Model.State is not null)
@@ -34,6 +34,9 @@
             }
             <div class="list-editor" data-list-editor="AssetTags"><label for="ex-tags">Excluded asset tags</label>
                 <textarea id="ex-tags" name="AssetTags" rows="4" class="code" readonly="@(!edit)" data-list-source placeholder="--Excluded--SI (one per line)">@Model.AssetTags</textarea></div>
+            <div class="list-editor" data-list-editor="Assets"><label for="ex-assets">Excluded assets</label>
+                <p class="hint">One per line: an asset's name, its id or a service principal's application id -- or the start of a name followed by * (for example <code>SkyKick*</code>) to leave out every asset whose name starts with it.</p>
+                <textarea id="ex-assets" name="Assets" rows="4" class="code" readonly="@(!edit)" data-list-source placeholder="server01 (one per line)">@Model.Assets</textarea></div>
             @if (!Model.Global)
             {
                 <div><label for="ex-age">Only report CVEs older than (days, 0 = all)</label><input id="ex-age" type="number" min="0" max="3650" step="1" name="CveMinAgeDays" value="@Model.CveMinAgeDays" readonly="@(!edit)" /></div>

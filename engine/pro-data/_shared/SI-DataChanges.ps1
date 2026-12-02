@@ -344,6 +344,141 @@ SELECT (SELECT COUNT_BIG(*) FROM #fc WHERE Counted = 0 AND Change <> N'unchanged
 "@
 }
 
+function Get-SIDataChangesDeltaSql {
+    <#
+        PURE. DATASYNC-DELTA (owner 2026-12-01 "all phases" -- every phase works on what changed): WHAT CHANGED OF ONE PAIR FROM
+        ITS CHANGED KEYS. THE SAME statement as Get-SIDataChangesSql (the full build), with the finding keys and CIs it groups
+        cut to those that changed between the two collections; what it writes is the full build's, row for row:
+          THE CHANGED FINDINGS   per finding of A and of B a 32-byte hash of exactly the columns the statement reads from it
+                                 (the three key parts, the CI key and name, the title, severity, risk score, tier, rating and the
+                                 exemption), each NULL-marked, length-prefixed, its bytes as stored. A hash held by as many findings
+                                 of A as of B is balanced; every other one is CHANGED (new, gone, or a value moved).
+          THE CHANGED KEYS       the finding keys (CI, issue, report -- compared as the full build groups them) of the changed
+                                 findings. Only these keys are grouped, compared and listed. Every other key has the same findings,
+                                 value for value, in both collections: it is 'unchanged' in both variants and never listed --
+                                 an unchanged key contributes nothing to the diff, only to the 'unchanged' count.
+          THE CHANGED CIs        the CIs of the changed findings: both sides grouped as before. Every other CI holds the same
+                                 findings in both: its row is grouped from B once and is the same on both sides ('unchanged').
+          'ABSENT'               the newer collection's CIs are read from ALL of its findings (keys only), never from the cut set.
+          THE COUNTS             new / changed / gone from the listed rows; 'unchanged' = the finding keys of B (per variant)
+                                 less its new and changed ones -- exactly the full build's count. A count below zero stops
+                                 the statement (nothing is written; the next run builds the pair again).
+        -AllKeys: every key and CI counts as changed -- the full build, by the same code (the proof compares both with
+        Get-SIDataChangesSql byte for byte). Answers what Get-SIDataChangesSql answers.
+    #>
+    param([switch]$AllKeys)
+    $full = (Get-SIDataChangesSql) -replace "`r`n", "`n"
+    $hp = { param($c) "CASE WHEN f.[$c] IS NULL THEN 0x00 ELSE 0x01 + CAST(DATALENGTH(f.[$c]) AS binary(4)) + CAST(f.[$c] AS varbinary(max)) END" }
+    $hash = "HASHBYTES('SHA2_256', " + ((@('AssetKey', 'AssetName', 'Cve', 'ConfigurationId', 'Title', 'ReportName', 'Severity', 'RiskScore', 'Tier', 'RiskRating', 'ExemptionId') | ForEach-Object { & $hp $_ }) -join ' + ') + ')'
+    $keyEq = "tk.IdKey = COALESCE(f.AssetKey, N'name:' + LOWER(COALESCE(f.AssetName, N''))) AND tk.IssueKey = COALESCE(f.Cve, f.ConfigurationId, f.Title, N'') AND tk.ReportName = COALESCE(f.ReportName, N'')"
+    $swap = {
+        param([string]$Text, [string]$From, [string]$To, [string]$What)
+        $i = $Text.IndexOf($From)
+        if ($i -lt 0 -or $Text.IndexOf($From, $i + 1) -ge 0) { throw ("What changed's statement is not the one the build from the changed keys was written for ({0})" -f $What) }
+        $Text.Substring(0, $i) + $To + $Text.Substring($i + $From.Length)
+    }
+    # (1) the changed findings, keys and CIs -- right after the pair is known
+    $declA = 'IF @A IS NULL BEGIN SELECT -1; RETURN; END;'
+    $prep = $declA + @"
+
+DECLARE @All BIT = $(if ($AllKeys) { '1' } else { '0' });
+-- the changed findings: a hash of the columns this statement reads, per finding of both sides; a hash not held by as many
+-- findings of A as of B is changed (the full build: none needed, every key is grouped)
+CREATE TABLE #hc (Side TINYINT NOT NULL, FindingId BIGINT NOT NULL, C BINARY(32) NOT NULL);
+IF @All = 0
+    INSERT #hc (Side, FindingId, C)
+    SELECT s.Side, f.FindingId, $hash
+    FROM sidata.Finding AS f
+    JOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON f.CollectionId = s.C;
+CREATE TABLE #tc (C BINARY(32) NOT NULL PRIMARY KEY);
+INSERT #tc (C) SELECT h.C FROM #hc AS h GROUP BY h.C HAVING SUM(CASE WHEN h.Side = 0 THEN 1 ELSE -1 END) <> 0;
+-- the changed finding keys (as the full build groups them) and the changed CIs: those of the changed findings
+CREATE TABLE #tk (IdKey NVARCHAR(410) COLLATE DATABASE_DEFAULT NOT NULL, IssueKey NVARCHAR(1000) COLLATE DATABASE_DEFAULT NOT NULL, ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL);
+CREATE TABLE #tca (AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL);
+SELECT h.Side, h.FindingId INTO #tf FROM #hc AS h JOIN #tc AS t ON t.C = h.C;
+DROP TABLE #hc;
+INSERT #tk (IdKey, IssueKey, ReportName)
+SELECT DISTINCT COALESCE(f.AssetKey, N'name:' + LOWER(COALESCE(f.AssetName, N''))), COALESCE(f.Cve, f.ConfigurationId, f.Title, N''), COALESCE(f.ReportName, N'')
+FROM #tf AS x JOIN sidata.Finding AS f ON f.CollectionId = CASE WHEN x.Side = 0 THEN @A ELSE @CollectionId END AND f.FindingId = x.FindingId;
+INSERT #tca (AssetKey)
+SELECT DISTINCT f.AssetKey
+FROM #tf AS x JOIN sidata.Finding AS f ON f.CollectionId = CASE WHEN x.Side = 0 THEN @A ELSE @CollectionId END AND f.FindingId = x.FindingId
+WHERE f.AssetKey IS NOT NULL;
+DROP TABLE #tf;
+"@
+    $full = & $swap $full $declA $prep 'the pair'
+    # (2) only the changed keys are grouped (both sides; the one-spelling pass below reads the grouped keys only)
+    $kFrom = "LEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey`nGROUP BY s.Side, COALESCE(f.AssetKey"
+    $kTo = "LEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey`nWHERE @All = 1 OR EXISTS (SELECT 1 FROM #tk AS tk WHERE $keyEq)`nGROUP BY s.Side, COALESCE(f.AssetKey"
+    $full = & $swap $full $kFrom $kTo 'the finding keys'
+    # (3) 'absent': the newer collection's CIs from ALL of its findings, per variant (keys only)
+    $ba = 'SELECT Counted, AssetKey INTO #ba FROM #v WHERE Side = 1 AND AssetKey IS NOT NULL GROUP BY Counted, AssetKey;'
+    $baTo = "SELECT x.Counted, x.AssetKey INTO #ba FROM (SELECT CONVERT(bit, 0) AS Counted, COALESCE(f.AssetKey, N'') AS AssetKey FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId UNION SELECT CONVERT(bit, 1), COALESCE(f.AssetKey, N'') FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId AND f.ExemptionId IS NULL) AS x GROUP BY x.Counted, x.AssetKey;"
+    $full = & $swap $full $ba $baTo 'the CIs of the newer collection'
+    # (4) the CI rows: a changed CI from both sides; every other CI from B once, then the same row for A
+    $aFrom = "LEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey`nWHERE f.AssetKey IS NOT NULL`nGROUP BY s.Side, f.AssetKey;"
+    $aTo = "LEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey`nWHERE f.AssetKey IS NOT NULL AND (@All = 1 OR s.Side = 1 OR EXISTS (SELECT 1 FROM #tca AS t WHERE t.AssetKey = f.AssetKey))`nGROUP BY s.Side, f.AssetKey;"
+    $full = & $swap $full $aFrom $aTo 'the CI rows'
+    $w = 'CREATE TABLE #w ('
+    $wTo = @'
+-- an unchanged CI holds the same findings in both collections: its row of A is its row of B
+INSERT #a (Side, AssetKey, AssetName, Findings, TotalRisk, Tier, cFindings, cAssetName, cTotalRisk, cTier, HasAn)
+SELECT 0, a.AssetKey, a.AssetName, a.Findings, a.TotalRisk, a.Tier, a.cFindings, a.cAssetName, a.cTotalRisk, a.cTier, a.HasAn
+FROM #a AS a WHERE @All = 0 AND a.Side = 1 AND NOT EXISTS (SELECT 1 FROM #tca AS t WHERE t.AssetKey = a.AssetKey);
+CREATE TABLE #w (
+'@
+    $full = & $swap $full $w $wTo 'the CI work table'
+    # (5) the 'findings' counts: 'unchanged' = B's finding keys (per variant) less its new and changed ones
+    $rowsDecl = 'DECLARE @rows BIGINT = '
+    $cnt = @'
+-- the finding keys of each collection per report (both variants), keys only
+CREATE TABLE #kr (Side TINYINT NOT NULL, ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, N BIGINT NOT NULL, NC BIGINT NOT NULL);
+INSERT #kr (Side, ReportName, N, NC)
+SELECT x.Side, x.R, COUNT_BIG(*), SUM(CASE WHEN x.c > 0 THEN 1 ELSE 0 END)
+FROM (SELECT s.Side, COALESCE(f.ReportName, N'') AS R, SUM(CASE WHEN f.ExemptionId IS NULL THEN 1 ELSE 0 END) AS c
+      FROM sidata.Finding AS f JOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON f.CollectionId = s.C
+      GROUP BY s.Side, COALESCE(f.AssetKey, N'name:' + LOWER(COALESCE(f.AssetName, N''))), COALESCE(f.Cve, f.ConfigurationId, f.Title, N''), COALESCE(f.ReportName, N'')) AS x
+GROUP BY x.Side, x.R /* one-statement-ok: the total check reads the FULL key set of both collections by design (keys only, a count per report -- never decided from a delta) */;
+DECLARE @nb BIGINT = (SELECT ISNULL(SUM(N), 0) FROM #kr WHERE Side = 1), @nbc BIGINT = (SELECT ISNULL(SUM(NC), 0) FROM #kr WHERE Side = 1);
+-- THE TOTAL CHECK, per (collection pair, report): the keys that did not change are in BOTH collections, so per report A's keys
+-- less those it has in the listed rows equal B's keys less those it has there (both variants). Anything else = the changed
+-- keys missed one: nothing is written (the run builds the pair again with every key -- Invoke-SIDataChanges)
+SELECT x.R, SUM(x.a0) AS a0, SUM(x.b0) AS b0, SUM(x.a1) AS a1, SUM(x.b1) AS b1 INTO #ck
+FROM (SELECT k.ReportName AS R, CASE WHEN k.Side = 0 THEN k.N ELSE 0 END AS a0, CASE WHEN k.Side = 1 THEN k.N ELSE 0 END AS b0,
+             CASE WHEN k.Side = 0 THEN k.NC ELSE 0 END AS a1, CASE WHEN k.Side = 1 THEN k.NC ELSE 0 END AS b1 FROM #kr AS k
+      UNION ALL
+      SELECT ISNULL(c.ReportName, N'') COLLATE DATABASE_DEFAULT,
+             CASE WHEN c.Counted = 0 AND c.Change <> N'new' THEN -1 ELSE 0 END, CASE WHEN c.Counted = 0 AND c.Change <> N'gone' THEN -1 ELSE 0 END,
+             CASE WHEN c.Counted = 1 AND c.Change <> N'new' THEN -1 ELSE 0 END, CASE WHEN c.Counted = 1 AND c.Change <> N'gone' THEN -1 ELSE 0 END FROM #fc AS c) AS x
+GROUP BY x.R;
+IF EXISTS (SELECT 1 FROM #ck WHERE a0 <> b0 OR a1 <> b1) THROW 50003, N'What changed from the changed keys: the key totals per report of the two collections do not agree -- nothing was written', 1;
+CREATE TABLE #cf (Counted BIT NOT NULL, Change NVARCHAR(16) COLLATE DATABASE_DEFAULT NOT NULL, N BIGINT NOT NULL);
+INSERT #cf (Counted, Change, N) SELECT Counted, Change, COUNT_BIG(*) FROM #fc WHERE Change <> N'unchanged' GROUP BY Counted, Change;
+INSERT #cf (Counted, Change, N)
+SELECT v.Counted, N'unchanged', v.N - ISNULL((SELECT SUM(q.N) FROM #cf AS q WHERE q.Counted = v.Counted AND q.Change IN (N'new', N'changed')), 0)
+FROM (VALUES (CONVERT(bit, 0), @nb), (CONVERT(bit, 1), @nbc)) AS v (Counted, N);
+IF EXISTS (SELECT 1 FROM #cf WHERE N < 0) THROW 50001, N'What changed from the changed keys: the counts do not add up -- nothing was written', 1;
+DELETE FROM #cf WHERE N = 0;
+DECLARE @rows BIGINT =
+'@
+    $full = & $swap $full $rowsDecl $cnt 'the counts'
+    $full = & $swap $full "SELECT @CollectionId, @A, N'findings', Change, COUNT_BIG(*) FROM #fc WHERE Counted = 0 GROUP BY Change" "SELECT @CollectionId, @A, N'findings', Change, N FROM #cf WHERE Counted = 0" 'the counts (every finding)'
+    $full = & $swap $full "SELECT @CollectionId, @A, N'findings', Change, COUNT_BIG(*) FROM #fc WHERE Counted = 1 GROUP BY Change" "SELECT @CollectionId, @A, N'findings', Change, N FROM #cf WHERE Counted = 1" 'the counts (counted)'
+    $full
+}
+
+function Test-SIDataChangesAllKeys {
+    <# DATASYNC-DELTA: $true = build with every key changed (the full path). -ChangedSet given = that mode; '' = the data sync's
+       one switch SI_Data_ChangedSet read through its own reader (Read-SIDataChangedSetMode) when it is loaded, else the
+       default (from the changed keys). Only the mode 'off' is the full path. Never throws. #>
+    param([scriptblock]$Invoke, [string]$ChangedSet = '')
+    $m = "$ChangedSet".Trim().ToLowerInvariant()
+    if (-not $m -and $Invoke -and (Get-Command -Name Read-SIDataChangedSetMode -ErrorAction SilentlyContinue)) {
+        try { $m = [string](Read-SIDataChangedSetMode -Invoke $Invoke).Mode } catch { $m = '' }
+    }
+    $m -eq 'off'
+}
+
 function Invoke-SIDataChangesScoped {
     <#
         #1480 The scoped "what changed" step for ONE collection C whose findings a new merge moved (-Scope: Get-SIDataScopedScope):
@@ -365,11 +500,27 @@ function Invoke-SIDataChangesScoped {
 }
 
 function Invoke-SIDataChanges {
-    <# .SYNOPSIS Writes the comparison of every complete collection with the one before it (missing or stale). Never throws. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [switch]$DryRun, [scriptblock]$Log, [int]$BudgetSeconds = 900)
-    Invoke-SIDataCollectionSummary -Invoke $Invoke -Tag 'changes' -Rows 'stored comparison' -Page 'What changed' `
-        -SchemaSql (Get-SIDataChangesSchemaCheckSql) -PendingSql (Get-SIDataChangesPendingSql) -BuildSql (Get-SIDataChangesSql) `
+    <# .SYNOPSIS Writes the comparison of every complete collection with the one before it (missing or stale). Never throws.
+       DATASYNC-DELTA (2026-12-01): each pair from its changed keys (Get-SIDataChangesDeltaSql) -- the full build's rows. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [switch]$DryRun, [scriptblock]$Log, [int]$BudgetSeconds = 900,
+          # the data sync's ONE switch SI_Data_ChangedSet (Read-SIDataChangedSetMode): 'off' = every key changed (the full build,
+          # the same code) -- no release needed to go back; '' = read it here; anything else = from the changed keys
+          [string]$ChangedSet = '')
+    $all = Test-SIDataChangesAllKeys -Invoke $Invoke -ChangedSet $ChangedSet
+    if ($all -and $Log) { & $Log 'INFO' 'changes     : SI_Data_ChangedSet is off -- every pair is built with every key (the full build)' }
+    $r = Invoke-SIDataCollectionSummary -Invoke $Invoke -Tag 'changes' -Rows 'stored comparison' -Page 'What changed' `
+        -SchemaSql (Get-SIDataChangesSchemaCheckSql) -PendingSql (Get-SIDataChangesPendingSql) -BuildSql (Get-SIDataChangesDeltaSql -AllKeys:$all) `
         -DryRun:$DryRun -Log $Log -BudgetSeconds $BudgetSeconds
+    # THE TOTAL CHECK said no (the key totals per report of a pair did not agree; nothing of that pair was written): the pairs
+    # still pending are built again with every key -- the full build -- this run, and the run says so (a fix request)
+    if (-not $all -and $r -and $r.PSObject.Properties['Error'] -and [string]$r.Error -match 'key totals per report') {
+        if ($Log) { & $Log 'WARN' 'changes     : WARNING -- What changed from the changed keys did not add up per report for a collection pair; nothing of it was written and the pairs are built again in full now. A fix request: the build from the changed keys missed a key.' }
+        $r = Invoke-SIDataCollectionSummary -Invoke $Invoke -Tag 'changes' -Rows 'stored comparison' -Page 'What changed' `
+            -SchemaSql (Get-SIDataChangesSchemaCheckSql) -PendingSql (Get-SIDataChangesPendingSql) -BuildSql (Get-SIDataChangesDeltaSql -AllKeys) `
+            -DryRun:$DryRun -Log $Log -BudgetSeconds $BudgetSeconds
+        $r | Add-Member -NotePropertyName FullAfterCheck -NotePropertyValue $true -Force
+    }
+    $r
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

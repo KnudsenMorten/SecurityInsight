@@ -69,6 +69,8 @@ function Invoke-SIDataReportNameFillWalk {
     $sql = Get-SIDataReportNameFillSql
     $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue); $lastMs = 0L
     $after = 0L; $total = 0L
+    # 2026-11-30 the batch's size from this walk's own measurements (a part every batch costs + a part per row; Get-SIDataNextSize -Fit)
+    $fit = $null; if (Get-Command -Name New-SIDataSizeFit -ErrorAction SilentlyContinue) { $fit = New-SIDataSizeFit }
     while ($true) {
         if ($paced) { $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs; if ($pace -and $pace.Shrink) { $size = [Math]::Max(100L, [long][Math]::Floor($size / 2)) } }
         $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -79,7 +81,7 @@ function Invoke-SIDataReportNameFillWalk {
         $total += [long]$parts[0]
         if ([long]$parts[1] -lt $size -or $parts[2] -eq '') { break }
         $after = [long]$parts[2]
-        $size = Get-SIDataNextSize -Current $size -ElapsedMs $lastMs -TargetMs $TargetMs -Minimum 100
+        $size = Get-SIDataNextSize -Current $size -ElapsedMs $lastMs -TargetMs $TargetMs -Minimum 100 -Fit $fit
     }
     if ($BatchSize) { $BatchSize.Value = $size }
     $total

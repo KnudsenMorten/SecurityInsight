@@ -409,6 +409,9 @@ LEFT JOIN #n AS nn ON nn.K = a.K
 LEFT JOIN #p AS p ON p.K = a.K;
 DECLARE @n INT = @@ROWCOUNT;
 DROP TABLE #v, #p;
+-- the compare below looks up each stored row's IssueKey in #ic: without this index every stored row scanned all of #ic
+-- (rows x rows -- a large install's DELETE ran 2 h+ at 2.6 billion page reads on 2026-11-30); same rows, same values
+CREATE CLUSTERED INDEX CX_ic ON #ic (IssueKey);
 DECLARE @whole bit = CASE WHEN EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'sidata.IssueContext') AND name NOT IN ($knownSql)) THEN 1 ELSE 0 END;
 BEGIN TRAN;
 IF @whole = 1
@@ -872,6 +875,91 @@ WHERE s.program_name LIKE @tag + N'-%' AND s.program_name <> @tag + N'-watch';
     }
 }
 
+# ---------------------------------------------------------------------------------------------------------------------
+#  3.1.66 THE CHEAPER PATH PER COLLECTION, FROM MEASURED TIME (moved on purpose 2026-12-01: owner 'are there more findings
+#  that kills time unneccassary'). The quick build (what changed) pays its preparation -- the pairs, the copy, its check,
+#  the compare -- before it saves anything; at a collection where most findings changed (17,000 findings, a large share
+#  moving) the full fill is cheaper. Each collection's whole time and path is already a row of cfg.StepPhaseTime ('view
+#  context: path: full (collection 57)', 'path: changed-set (...)' -- its preparation included). Per collection: the
+#  newest measurements of both paths, as seconds per finding (the collection's own size), and the cheaper path is taken;
+#  the other one is measured again once the time spent on the chosen path since its last measurement is ten times what
+#  measuring it again costs extra (at most a tenth of the time goes to re-measuring -- a measured pace, no fixed count).
+#  Nothing measured for one of the two = the quick build, exactly as before. Both paths write the same rows (the quick
+#  build's own sample check and the tests hold it); the full path also covers the findings per CI of that collection.
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Get-SIDataContextPathTimesSql {
+    <# READS ONLY. The newest path rows of the view context (cfg.StepPhaseTime, the data sync's) with their collection's
+       finding count; none when the database has no such table. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.StepPhaseTime') IS NULL OR OBJECT_ID(N'sidata.Finding') IS NULL
+    SELECT CAST(NULL AS nvarchar(128)) AS Phase, CAST(NULL AS float) AS Seconds, CAST(NULL AS bigint) AS Findings WHERE 1 = 0;
+ELSE
+    SELECT t.Phase, t.Seconds, (SELECT COUNT_BIG(*) FROM sidata.Finding AS f WHERE f.CollectionId = t.Cid) AS Findings
+    FROM (SELECT TOP (60) p.StepPhaseTimeId, p.Phase, p.Seconds,
+                 TRY_CONVERT(int, SUBSTRING(p.Phase, CHARINDEX(N'(collection ', p.Phase) + 12, CHARINDEX(N')', p.Phase + N')', CHARINDEX(N'(collection ', p.Phase) + 12) - CHARINDEX(N'(collection ', p.Phase) - 12)) AS Cid
+          FROM cfg.StepPhaseTime AS p
+          WHERE p.Job = N'asset-datasync' AND p.Phase LIKE N'view context: path: %(collection %)'
+          ORDER BY p.StepPhaseTimeId DESC) AS t
+    ORDER BY t.StepPhaseTimeId DESC;
+'@
+}
+
+function Select-SIDataContextPath {
+    <#
+        PURE. The path for the next collection from the measured path rows, NEWEST FIRST: @(@{ Path; Seconds; Findings }) --
+        Path 'full' or 'changed-set' ('full after the quick build differed' counts as the quick build's cost: that is what
+        choosing it cost). Returns @{ Path ('full' | 'changed-set'); Why; Full; Quick (seconds per 1,000 findings, the
+        median of the newest three; -1 = not measured); Remeasure }.
+    #>
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    $get = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($null -ne $r -and $r.PSObject.Properties[$n]) { $r.$n } else { $null } }
+    $seq = New-Object System.Collections.Generic.List[object]
+    foreach ($r in @($Rows)) {
+        if ($null -eq $r) { continue }
+        $ph = [string](& $get $r 'Path'); $s = & $get $r 'Seconds'; $n = & $get $r 'Findings'
+        if ($null -eq $s -or $null -eq $n -or $s -is [System.DBNull] -or $n -is [System.DBNull] -or [double]$n -le 0) { continue }
+        $k = $null
+        if ($ph -eq 'full') { $k = 'full' } elseif ($ph -eq 'changed-set' -or $ph -eq 'full after the quick build differed') { $k = 'changed-set' }
+        if ($null -eq $k) { continue }
+        $seq.Add([pscustomobject]@{ K = $k; Cost = (1000.0 * [double]$s / [double]$n) })
+    }
+    $med = { param($xs) $a = @($xs | Select-Object -First 3 | Sort-Object); if ($a.Count -eq 0) { -1.0 } else { [double]$a[[int][Math]::Floor(($a.Count - 1) / 2)] } }
+    $full = & $med @($seq | Where-Object { $_.K -eq 'full' } | ForEach-Object { $_.Cost })
+    $quick = & $med @($seq | Where-Object { $_.K -eq 'changed-set' } | ForEach-Object { $_.Cost })
+    $o = [ordered]@{ Path = 'changed-set'; Why = ''; Full = $full; Quick = $quick; Remeasure = $false }
+    if ($full -lt 0 -or $quick -lt 0) { $o.Why = 'both paths are not measured yet: what changed, as before'; return [pscustomobject]$o }
+    $cheap = $(if ($full -lt $quick) { 'full' } else { 'changed-set' })
+    $other = $(if ($cheap -eq 'full') { 'changed-set' } else { 'full' })
+    $cc = $(if ($cheap -eq 'full') { $full } else { $quick }); $oc = $(if ($cheap -eq 'full') { $quick } else { $full })
+    # the chosen path's time since the other one was last measured (newest first: up to the first row of the other)
+    $spent = 0.0
+    foreach ($x in $seq) { if ($x.K -eq $other) { break }; $spent += [double]$x.Cost }
+    $extra = $oc - $cc
+    if ($spent -ge 10.0 * $extra) {
+        $o.Path = $other; $o.Remeasure = $true
+        $o.Why = ('measured again: the {0} path ({1:N1} s per 1,000 findings) is timed once more -- the {2} path ({3:N1} s) ran ten times what this costs extra since its last measurement' -f $other, $oc, $cheap, $cc)
+    } else {
+        $o.Path = $cheap
+        $o.Why = ('the {0} path is the cheaper one here, measured: {1:N1} s per 1,000 findings against {2:N1} s for the {3} path' -f $cheap, $cc, $oc, $other)
+    }
+    [pscustomobject]$o
+}
+
+function Get-SIDataContextPathChoice {
+    <# The path for the collection now (Select-SIDataContextPath over Get-SIDataContextPathTimesSql). Never throws: a read that
+       fails = the quick build, as before. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try {
+        $rows = @(@(& $Invoke (Get-SIDataContextPathTimesSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object {
+            $ph = [string]$(if ($_ -is [System.Collections.IDictionary]) { $_['Phase'] } else { $_.Phase })
+            $m = [regex]::Match($ph, '^view context: path: (?<p>.+?) \(collection \d+\)$')
+            [pscustomobject]@{ Path = $(if ($m.Success) { $m.Groups['p'].Value } else { '' }); Seconds = $(if ($_ -is [System.Collections.IDictionary]) { $_['Seconds'] } else { $_.Seconds }); Findings = $(if ($_ -is [System.Collections.IDictionary]) { $_['Findings'] } else { $_.Findings }) } })
+        return (Select-SIDataContextPath -Rows $rows)
+    } catch { return [pscustomobject]@{ Path = 'changed-set'; Why = ('the measured times could not be read ({0}): what changed, as before' -f $_.Exception.Message); Full = -1.0; Quick = -1.0; Remeasure = $false } }
+}
+
 function Invoke-SIDataViewContext {
     <#
     .SYNOPSIS  Prepares the finding context and the issue context of every complete collection that has none. Never throws.
@@ -954,7 +1042,12 @@ function Invoke-SIDataViewContext {
                     $vcMarkRaw = $null
                     try { $vcMarkRaw = & $Invoke (Get-SIDataContextMarkReadSql) @{ Name = (Get-SIDataContextMarkName -CollectionId $cid -SetId $setId); CollectionId = $cid } 'scalar' } catch { $vcMarkRaw = $null }
                     if ($vcMarkRaw -is [System.DBNull]) { $vcMarkRaw = $null }
-                    $vcCsState = Start-SIDataViewContextChangedSet -Invoke $Invoke -CollectionId $cid -List $List -SetId $setId -Fill $fillAll -Mode $ChangedSet -Lo $lo -Hi $hi -Seed $ChangedSetSeed -SamplePercent $ChangedSetSamplePercent -Log $Log -ResumeMark ([string]$vcMarkRaw)
+                    # 3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary'): the
+                    # cheaper path for THIS collection from the measured times of both (cfg.StepPhaseTime 'path: ...' rows)
+                    $vcChoice = $null
+                    if ($ChangedSet -eq 'on') { $vcChoice = Get-SIDataContextPathChoice -Invoke $Invoke; if ($vcChoice.Path -eq 'full') { & $Log 'INFO' ("context     : collection {0} -- {1}" -f $cid, $vcChoice.Why) } }
+                    $vcPreferFull = ($null -ne $vcChoice -and $vcChoice.Path -eq 'full')
+                    $vcCsState = Start-SIDataViewContextChangedSet -Invoke $Invoke -CollectionId $cid -List $List -SetId $setId -Fill $fillAll -Mode $ChangedSet -Lo $lo -Hi $hi -Seed $ChangedSetSeed -SamplePercent $ChangedSetSamplePercent -Log $Log -ResumeMark ([string]$vcMarkRaw) -PreferFull:$vcPreferFull -PreferFullWhy $(if ($vcPreferFull) { [string]$vcChoice.Why } else { '' })
                     if ($vcCsState) {
                         $fill = [string]$vcCsState.Fill; $vcMarkTail = [string]$vcCsState.MarkTail
                         if (-not $vcCsState.ResumeOk) { try { $null = & $Invoke (Get-SIDataContextMarkWriteSql) @{ Name = (Get-SIDataContextMarkName -CollectionId $cid -SetId $setId); Value = [string]($lo - 1) } 'nonquery' } catch { } }
@@ -1077,6 +1170,9 @@ function Invoke-SIDataViewContext {
                 $ctxTick = $null
                 $ctxWarn = { param($l, $m) if ([string]$l -ne 'INFO') { & $Log $l $m } }.GetNewClosure()
                 if (Get-Command -Name New-SIStepProgressTicker -ErrorAction SilentlyContinue) { $ctxTick = New-SIStepProgressTicker -What ("the views' prepared context of collection {0}" -f $cid) -Unit 'field fill rows' -Total $total -Invoke $Invoke -Log $ctxWarn }
+                # 2026-11-30 each range's size from this fill's own measurements (a part every range costs + a part per id):
+                # a fixed cost per range no longer halves the size to its floor (Get-SIDataNextSize -Fit)
+                $ctxFit = $null; if (Get-Command -Name New-SIDataSizeFit -ErrorAction SilentlyContinue) { $ctxFit = New-SIDataSizeFit }
                 foreach ($vcCsPass in 1, 2) {
                     while ($after -lt $hi) {
                         # the database's own load paces the ranges (SI-SqlPacing.ps1): a pause, a smaller range and fewer ranges
@@ -1108,7 +1204,7 @@ function Invoke-SIDataViewContext {
                         $after = $from
                         # the wave is whole: everything up to $after is filled -- the next run starts from there
                         if (-not $markOff) { try { $null = & $Invoke (Get-SIDataContextMarkWriteSql) @{ Name = $mark; Value = ([string]$after + $vcMarkTail) } 'nonquery' } catch { } }
-                        $size = Get-SIDataNextSize -Current $size -ElapsedMs $ms -TargetMs $TargetMs -Minimum 500
+                        $size = Get-SIDataNextSize -Current $size -ElapsedMs $ms -TargetMs $TargetMs -Minimum 500 -Fit $ctxFit
                         $now = $fillClock.Elapsed.TotalSeconds
                         if ($after -lt $hi -and ($now - $said) -ge $ProgressSeconds) {
                             $said = $now
@@ -1262,6 +1358,7 @@ GROUP BY d.CiId;
 SELECT g.CiId, $($sel -join ', ')
 INTO #p
 FROM #g AS g GROUP BY g.CiId;
+CREATE UNIQUE CLUSTERED INDEX CX_pci ON #p (CiId);
 UPDATE c SET $($set -join ', ')
 FROM sidata.Ci AS c LEFT JOIN #p AS p ON p.CiId = c.CiId
 WHERE ($($diff -join ' OR '))/*R:c.CiId*/;

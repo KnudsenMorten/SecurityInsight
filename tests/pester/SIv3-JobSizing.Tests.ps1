@@ -346,7 +346,7 @@ Describe 'THE RUN LIMIT: SecurityInsight chooses none -- every engine job gets t
         $jobs = @((New-Job 'caj-si-publicip' '0.5' '1.0Gi' 1800), (New-Job 'caj-si-identity' '4.0' '8.0Gi' 604800), (New-Job 'caj-si-identity-producer' '0.25' '0.5Gi' 600))
         $script:World = New-World -Counts $null -Jobs $jobs
         $r = Invoke-Floor $jobs
-        @($r.Lines)[0] | Should -Be "job size: caj-si-publicip raised 0.5 CPU / 1.0Gi, 30 min -> 2.0 CPU / 4Gi, 7 days -- every job runs with at least 2 CPU / 4 GiB; $($script:Why)"
+        @($r.Lines)[0] | Should -Be "job size: caj-si-publicip raised 0.5 CPU / 1.0Gi, 30 min -> 2.0 CPU / 4Gi, 7 days -- a light job runs with at least 2.0 CPU / 4 GiB; $($script:Why)"
         @($r.Lines)[1] | Should -Be 'job size: caj-si-identity runs 4.0 CPU / 8.0Gi, 7 days -- nothing to raise'
         @($r.Lines)[2] | Should -Match '^job size: caj-si-identity-producer raised 0\.25 CPU / 0\.5Gi, 10 min -> 4\.0 CPU / 8Gi, 7 days -- '
         @($script:World.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 2
@@ -356,20 +356,29 @@ Describe 'THE RUN LIMIT: SecurityInsight chooses none -- every engine job gets t
         $pb = $script:World.Bodies['caj-si-identity-producer'] | ConvertFrom-Json
         [double]$pb.properties.template.containers[0].resources.cpu | Should -Be 4.0; $pb.properties.template.containers[0].resources.memory | Should -Be '8Gi'
     }
-    It 'OPEN-27 (owner 2026-11-04): the HEAVY jobs are raised to at least 4 CPU / 8 GiB, the light ones keep 2 CPU / 4 GiB; never lowered' {
+    It '#1510 (replaces OPEN-27''s fixed 4 / 8): the floor is the sizing rule''s MINIMUM -- a heavy job at 2 / 4 is NOT raised (its start size and its measured size are the rule''s step 8g), a light one keeps 2 / 4, a tiny one is raised only below 0.5 / 1; never lowered' {
         $jobs = @((New-Job 'caj-si-risk-analysis-detailed' '2.0' '4.0Gi' 604800), (New-Job 'caj-si-raworker-detailed' '2.0' '4.0Gi' 604800),
                   (New-Job 'caj-si-asset-correlation' '2.0' '4.0Gi' 604800), (New-Job 'caj-si-asset-datasync' '2.0' '4.0Gi' 604800),
                   (New-Job 'caj-si-identity-worker' '2.0' '4.0Gi' 604800), (New-Job 'caj-si-flow' '2.0' '4.0Gi' 604800),
-                  (New-Job 'caj-si-close-loop-mail' '2.0' '4.0Gi' 604800), (New-Job 'caj-si-risk-analysis' '8.0' '16.0Gi' 604800))
+                  (New-Job 'caj-si-close-loop-mail' '2.0' '4.0Gi' 604800), (New-Job 'caj-si-risk-analysis' '8.0' '16.0Gi' 604800),
+                  (New-Job 'caj-si-heartbeat' '0.5' '1.0Gi' 840), (New-Job 'caj-si-image-check' '0.25' '0.5Gi' 7200), (New-Job 'caj-si-asset-cmdb-sql' '1.0' '2.0Gi' 604800))
         $script:World = New-World -Counts $null -Jobs $jobs
         $r = Invoke-Floor $jobs
-        foreach ($h in 'caj-si-risk-analysis-detailed', 'caj-si-raworker-detailed', 'caj-si-asset-correlation', 'caj-si-asset-datasync', 'caj-si-identity-worker') {
-            @($r.Lines | Where-Object { $_ -like "job size: $h raised *" }) | Should -Match '-> 4\.0 CPU / 8Gi, 7 days -- a heavy job runs with at least 4 CPU / 8 GiB' -Because $h
-            $b = $script:World.Bodies[$h] | ConvertFrom-Json
-            [double]$b.properties.template.containers[0].resources.cpu | Should -Be 4.0; $b.properties.template.containers[0].resources.memory | Should -Be '8Gi'
+        foreach ($h in 'caj-si-risk-analysis-detailed', 'caj-si-raworker-detailed', 'caj-si-asset-correlation', 'caj-si-asset-datasync', 'caj-si-identity-worker', 'caj-si-flow', 'caj-si-close-loop-mail', 'caj-si-heartbeat') {
+            @($r.Lines | Where-Object { $_ -like "job size: $h runs *nothing to raise" }).Count | Should -Be 1 -Because "$h is at or above its class minimum"
+            $script:World.Bodies.ContainsKey($h) | Should -BeFalse -Because "$h is not patched"
         }
-        foreach ($l in 'caj-si-flow', 'caj-si-close-loop-mail') { @($r.Lines | Where-Object { $_ -like "job size: $l runs 2.0 CPU / 4.0Gi*nothing to raise" }).Count | Should -Be 1 -Because "$l is a light job" }
+        @($r.Lines | Where-Object { $_ -like 'job size: caj-si-image-check raised 0.25 CPU / 0.5Gi*-> 0.5 CPU / 1Gi*a tiny job runs with at least 0.5 CPU / 1 GiB*' }).Count | Should -Be 1
+        @($r.Lines | Where-Object { $_ -like 'job size: caj-si-asset-cmdb-sql raised 1.0 CPU / 2.0Gi*-> 2.0 CPU / 4Gi*a light job runs with at least 2.0 CPU / 4 GiB*' }).Count | Should -Be 1
         @($r.Lines | Where-Object { $_ -like 'job size: caj-si-risk-analysis runs 8.0 CPU / 16.0Gi*nothing to raise' }).Count | Should -Be 1 -Because 'never lowered'
+    }
+    It '#1510: a job with a valid override tag keeps its size in the floor (only its run limit is looked at), also below the minimum' {
+        $j = New-Job 'caj-si-asset-cmdb-sql' '0.5' '1.0Gi' 604800
+        $j | Add-Member -NotePropertyName tags -NotePropertyValue ([pscustomobject]@{ 'invardia-sizing-override' = 'Cpu:0.5+Memory:1Gi' }) -Force
+        $ch = Get-SIJobFloorChange -Job $j
+        $ch.Action | Should -Be 'keep'; $ch.SizeUp | Should -BeFalse
+        $j.tags.'invardia-sizing-override' = 'Cpu:9+Memory:1Gi'
+        (Get-SIJobFloorChange -Job $j).SizeUp | Should -BeTrue -Because 'a malformed override is ignored: the minimum applies'
     }
     It 'the customer''s own run limit: a SHORTER one set on purpose is kept (the update leaves that job''s run limit alone, as it did), also under the engine''s long name; a longer one than 7 days cannot be set; CPU and memory are still raised' {
         $jobs = @((New-Job 'caj-si-asset-correlation' '4.0' '8.0Gi' 21600), (New-Job 'caj-si-ptc' '1.0' '2.0Gi' 3600), (New-Job 'caj-si-endpoint' '4.0' '8.0Gi' 604800))
@@ -377,7 +386,7 @@ Describe 'THE RUN LIMIT: SecurityInsight chooses none -- every engine job gets t
         $script:World = New-World -Counts $null -Jobs $jobs
         $r = Invoke-Floor $jobs -Globals $own
         @($r.Lines)[0] | Should -Be 'job size: caj-si-asset-correlation runs 4.0 CPU / 8.0Gi, 6 h (its run limit is the customer''s own, SI_Bootstrap_ReplicaTimeout_AssetCorrelation -- kept) -- nothing to raise'
-        @($r.Lines)[1] | Should -Be 'job size: caj-si-ptc raised 1.0 CPU / 2.0Gi, 1 h -> 2.0 CPU / 4Gi, 1 h -- every job runs with at least 2 CPU / 4 GiB'
+        @($r.Lines)[1] | Should -Be 'job size: caj-si-ptc raised 1.0 CPU / 2.0Gi, 1 h -> 2.0 CPU / 4Gi, 1 h -- a light job runs with at least 2.0 CPU / 4 GiB'
         @($r.Lines)[2] | Should -Be 'job size: caj-si-endpoint runs 4.0 CPU / 8.0Gi, 7 days -- nothing to raise'
         @($script:World.Bodies.Keys) | Should -Be @('caj-si-ptc')
         ($script:World.Bodies['caj-si-ptc'] | ConvertFrom-Json).properties.PSObject.Properties['configuration'] | Should -BeNullOrEmpty -Because 'its run limit is not sent: the customer''s own stays'
@@ -449,7 +458,7 @@ Describe 'THE RUN LIMIT: SecurityInsight chooses none -- every engine job gets t
     It 'the update''s floor step is this function, before the sizing step, and it reads the jobs again after raising one' {
         $h = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))
         $h | Should -Match 'Invoke-SIJobFloor -Rest \$rest'
-        $h | Should -Match ([regex]::Escape("Step ('8c. JOB FLOOR (heavy jobs 4 CPU / 8 GiB, the others 2 CPU / 4 GiB; run limit {0}, the longest Azure takes)'"))
+        $h | Should -Match ([regex]::Escape("Step ('8c. JOB FLOOR (the sizing rule''s minimum: the 5- / 15-minute jobs 0.5 CPU / 1 GiB, the others 2 CPU / 4 GiB; run limit {0}, the longest Azure takes)'"))
         $h | Should -Match '(?s)function Invoke-SIUpdateJobFloor \{.*?\$script:SISqlTierJobs = \$v.*?\n\}'
         $h | Should -Not -Match '\$fTo\b|JOB FLOOR \(2 CPU / 4 GiB, 2 h\)'
     }
@@ -486,12 +495,12 @@ Describe 'A RUN LIMIT ABOVE 24 HOURS THAT AZURE REFUSES is written as 24 hours: 
         foreach ($n in 'caj-si-asset-correlation', 'caj-si-risk-analysis') {
             $b = $script:World.Bodies[$n] | ConvertFrom-Json
             $b.properties.configuration.replicaTimeout | Should -Be 86400
-            [double]$b.properties.template.containers[0].resources.cpu | Should -Be 4.0 -Because 'the size raise is never lost (a heavy job: 4 CPU / 8 GiB)'
-            $b.properties.template.containers[0].resources.memory | Should -Be '8Gi'
+            [double]$b.properties.template.containers[0].resources.cpu | Should -Be 2.0 -Because 'the size raise is never lost (#1510: a heavy job''s minimum, 2 CPU / 4 GiB)'
+            $b.properties.template.containers[0].resources.memory | Should -Be '4Gi'
         }
         @($r.Results | Where-Object { $_.Action -eq 'raised' }).Count | Should -Be 2
         @($r.Lines | Where-Object { $_ -match 'did not accept' }) | Should -Be @('job size: Azure did not accept a run limit of 168 hours for caj-si-asset-correlation; it keeps 24 hours.')
-        @($r.Lines | Where-Object { $_ -match 'caj-si-asset-correlation raised' })[0] | Should -Match '1 h -> 4.0 CPU / 8Gi, 24 h -- a heavy job runs with at least 4 CPU / 8 GiB; a step gets the longest run limit Azure takes'
+        @($r.Lines | Where-Object { $_ -match 'caj-si-asset-correlation raised' })[0] | Should -Match '1 h -> 2.0 CPU / 4Gi, 24 h -- a heavy job runs with at least 2.0 CPU / 4 GiB; a step gets the longest run limit Azure takes'
         @($r.Lines) -join "`n" | Should -Not -Match 'NOT raised'
         # a job that has 24 h already on such an Azure: asked once, kept, said -- and no update fails for it
         Set-SIRunLimitRefused -Value $false
@@ -726,7 +735,7 @@ Describe 'Invoke-SIJobSizing against a fake Azure (REST seam)' {
 
 # 2 CPU / 4 GiB since 2026-10-18 (owner: "reduce web app to 2cpus 4 gb ram" -- 7 days of telemetry: at most 0.1 CPU / 0.5 GiB
 # used of 4 CPU / 8 GiB). Earlier: 1 CPU / 2 GiB (2026-10-11), 4 CPU / 8 GiB (2026-10-12).
-Describe 'THE WEB APP''S SIZE: every update SETS 2 CPU / 4 GiB (owner 2026-10-18: "reduce web app to 2cpus 4 gb ram"); a size the customer set wins' {
+Describe 'THE WEB APP''S SIZE: every update SETS 1 CPU / 2 GiB (#1510, owner 2026-11-29; was 2 / 4 since 2026-10-18); a size the customer set wins' {
     BeforeAll {
         function script:New-App([string]$Cpu = '0.5', [string]$Memory = '1Gi', [string]$State = 'Succeeded', [switch]$WithFront) {
             $cs = @([pscustomobject]@{ name = 'web'; image = 'acr.io/si-management:src-1'; imageType = 'ContainerImage'
@@ -757,7 +766,7 @@ Describe 'THE WEB APP''S SIZE: every update SETS 2 CPU / 4 GiB (owner 2026-10-18
         function script:New-AppWorld([hashtable]$Apps, [int]$PatchStatus = 0, [switch]$NoApply) { [pscustomobject]@{ Apps = $Apps; PatchStatus = $PatchStatus; NoApply = [bool]$NoApply; Bodies = @{}; Calls = (New-Object System.Collections.Generic.List[string]) } }
         function script:Get-Sent([string]$Name = 'ca-si-management') { $r = ($script:AppWorld.Bodies[$Name] | ConvertFrom-Json).properties.template.containers[0].resources; ('{0}/{1}' -f $r.cpu, $r.memory) }
     }
-    It 'raises a web app on 0.5 CPU / 1 GiB to 2 CPU / 4 GiB by ONE PATCH of its whole template -- secrets, suffix and the read-only size left out' {
+    It 'raises a web app on 0.5 CPU / 1 GiB to 1 CPU / 2 GiB by ONE PATCH of its whole template -- secrets, suffix and the read-only size left out' {
         $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App); 'ca-si-mcp' = (New-App) }
         $r = Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Name 'ca-si-management' -PollSeconds 0
         $r.Action | Should -Be 'raise'
@@ -765,7 +774,7 @@ Describe 'THE WEB APP''S SIZE: every update SETS 2 CPU / 4 GiB (owner 2026-10-18
         $script:AppWorld.Bodies.Keys | Should -Be @('ca-si-management') -Because 'the MCP server keeps its size'
         $b = $script:AppWorld.Bodies['ca-si-management'] | ConvertFrom-Json
         $c = $b.properties.template.containers[0]
-        ([string]$c.resources.cpu, [string]$c.resources.memory) | Should -Be @('2', '4Gi')
+        ([string]$c.resources.cpu, [string]$c.resources.memory) | Should -Be @('1', '2Gi')
         $c.image | Should -Be 'acr.io/si-management:src-1'
         $c.env[0].name | Should -Be 'A'
         $b.properties.template.scale.maxReplicas | Should -Be 2
@@ -775,19 +784,19 @@ Describe 'THE WEB APP''S SIZE: every update SETS 2 CPU / 4 GiB (owner 2026-10-18
         $c.PSObject.Properties['imageType'] | Should -BeNullOrEmpty
         $script:AppWorld.Calls[0] | Should -Match '^GET https://management\.azure\.com/subscriptions/s1/resourceGroups/rg-si/providers/Microsoft\.App/containerApps/ca-si-management\?api-version='
         @($r.Lines).Count | Should -Be 1 -Because 'one plain line'
-        @($r.Lines)[0] | Should -Match '^web app size: ca-si-management raised from 0.5 CPU / 1Gi to 2 CPU / 4Gi, the product''s size$'
+        @($r.Lines)[0] | Should -Match '^web app size: ca-si-management raised from 0.5 CPU / 1Gi to 1 CPU / 2Gi, the product''s size$'
     }
-    It 'LOWERS the product''s earlier 4 CPU / 8 GiB to 2 CPU / 4 GiB; the size of 2026-10-11 (1 CPU / 2 GiB) is raised; 2 / 4 is left alone' {
+    It 'LOWERS the product''s earlier 4 CPU / 8 GiB and 2 CPU / 4 GiB to 1 CPU / 2 GiB; 1 / 2 is left alone' {
         $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App -Cpu '4' -Memory '8Gi') }
         $r = Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0
-        $r.Action | Should -Be 'lower'; Get-Sent | Should -Be '2/4Gi'
-        @($r.Lines)[0] | Should -Match 'lowered from 4 CPU / 8Gi to 2 CPU / 4Gi, the product''s size$'
-        $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App -Cpu '1' -Memory '2Gi') }
-        (Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0).Action | Should -Be 'raise'
-        Get-Sent | Should -Be '2/4Gi'
+        $r.Action | Should -Be 'lower'; Get-Sent | Should -Be '1/2Gi'
+        @($r.Lines)[0] | Should -Match 'lowered from 4 CPU / 8Gi to 1 CPU / 2Gi, the product''s size$'
         $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App -Cpu '2' -Memory '4Gi') }
+        (Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0).Action | Should -Be 'lower'
+        Get-Sent | Should -Be '1/2Gi'
+        $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App -Cpu '1' -Memory '2Gi') }
         $k = Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0
-        $k.Action | Should -Be 'keep'; @($k.Lines)[0] | Should -Match 'runs 2 CPU / 4Gi -- kept'
+        $k.Action | Should -Be 'keep'; @($k.Lines)[0] | Should -Match 'runs 1 CPU / 2Gi -- kept'
         @($script:AppWorld.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 0
     }
     It 'NEGATIVE: any other larger size is the customer''s and is kept (3 / 6, 8 / 16); a pair is kept valid (memory = 2 x CPU)' {
@@ -796,9 +805,9 @@ Describe 'THE WEB APP''S SIZE: every update SETS 2 CPU / 4 GiB (owner 2026-10-18
             (Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0).Action | Should -Be 'keep' -Because "$($s[0]) CPU / $($s[1]) is not a size the product gave"
             @($script:AppWorld.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 0
         }
-        New-SIWebAppSizePatchBody -App (New-App -Cpu '2' -Memory '4Gi') | Should -BeNullOrEmpty
-        # 1.5 CPU with 6 GiB (not a pair Azure takes, under the size): CPU raised to 3 to match the memory
-        $p = (New-SIWebAppSizePatchBody -App (New-App -Cpu '1.5' -Memory '6Gi') | ConvertFrom-Json).properties.template.containers[0].resources
+        New-SIWebAppSizePatchBody -App (New-App -Cpu '1' -Memory '2Gi') | Should -BeNullOrEmpty
+        # 1.5 CPU with 6 GiB (not a pair Azure takes, under a 2 / 4 rule): CPU raised to 3 to match the memory
+        $p = (New-SIWebAppSizePatchBody -App (New-App -Cpu '1.5' -Memory '6Gi') -Cpu 2 -MemoryGi 4 | ConvertFrom-Json).properties.template.containers[0].resources
         ([string]$p.cpu, [string]$p.memory) | Should -Be @('3', '6Gi')
         # the rule at a size given by hand: 2 CPU with 1 GiB -> memory raised to 4 GiB, CPU kept
         $q = (New-SIWebAppSizePatchBody -App (New-App -Cpu '2' -Memory '1Gi') -Cpu 1 -MemoryGi 2 | ConvertFrom-Json).properties.template.containers[0].resources
@@ -825,21 +834,21 @@ Describe 'THE WEB APP''S SIZE: every update SETS 2 CPU / 4 GiB (owner 2026-10-18
         $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App -Cpu '4' -Memory '8Gi') }
         $bad = Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0 -Cpu '1.3'
         @($bad.Lines)[0] | Should -Match 'is not one Container Apps takes .* the product''s size applies'
-        $bad.Action | Should -Be 'lower'; Get-Sent | Should -Be '2/4Gi'
+        $bad.Action | Should -Be 'lower'; Get-Sent | Should -Be '1/2Gi'
         (Get-SIWebAppSizeSetting -Cpu 'lots').Note | Should -Match 'not a number'
         (Get-SIWebAppSizeSetting -Cpu '' -Memory '').Set | Should -BeFalse
         (Get-SIWebAppSizeSetting -Cpu '"2.5"').Cpu | Should -Be 2.5
         (Get-SIWebAppSizeSetting -Cpu '5').Set | Should -BeFalse -Because 'above one revision''s 4 CPU'
     }
-    It 'behind the sign-in front: only the web container is sized (2 / 4, the app 2.25 / 4.5 -- a total Container Apps takes); the front keeps 0.25 / 0.5' {
-        foreach ($was in @(@('1', '2Gi', 'raise'), @('3.75', '7.5Gi', 'lower'), @('4', '8Gi', 'lower'))) {
+    It 'behind the sign-in front: only the web container is sized (1 / 2, the app 1.25 / 2.5 -- a total Container Apps takes); the front keeps 0.25 / 0.5' {
+        foreach ($was in @(@('0.5', '1Gi', 'raise'), @('2', '4Gi', 'lower'), @('3.75', '7.5Gi', 'lower'), @('4', '8Gi', 'lower'))) {
             $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App -Cpu $was[0] -Memory $was[1] -WithFront) }
             (Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0).Action | Should -Be $was[2]
             $cs = ($script:AppWorld.Bodies['ca-si-management'] | ConvertFrom-Json).properties.template.containers
-            ('{0}/{1}' -f $cs[0].resources.cpu, $cs[0].resources.memory) | Should -Be '2/4Gi'
+            ('{0}/{1}' -f $cs[0].resources.cpu, $cs[0].resources.memory) | Should -Be '1/2Gi'
             $cs[1].name | Should -Be 'signin-front'; ('{0}/{1}' -f $cs[1].resources.cpu, $cs[1].resources.memory) | Should -Be '0.25/0.5Gi'
             $cs[1].image | Should -Be 'acr.io/signin-front:1.0.0'
-            ([double]$cs[0].resources.cpu + [double]$cs[1].resources.cpu) | Should -Be 2.25
+            ([double]$cs[0].resources.cpu + [double]$cs[1].resources.cpu) | Should -Be 1.25
         }
         # a customer's 4 CPU behind the front: the web container takes what is left of one revision (3.75 / 7.5)
         $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App -Cpu '2' -Memory '4Gi' -WithFront) }
@@ -851,9 +860,9 @@ Describe 'THE WEB APP''S SIZE: every update SETS 2 CPU / 4 GiB (owner 2026-10-18
         (Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0).Action | Should -Be 'none'
         $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App) }
         $w = Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0 -WhatIf
-        $w.Action | Should -Be 'plan'; @($w.Lines)[0] | Should -Match 'would be raised from 0.5 CPU / 1Gi to 2 CPU / 4Gi'
+        $w.Action | Should -Be 'plan'; @($w.Lines)[0] | Should -Match 'would be raised from 0.5 CPU / 1Gi to 1 CPU / 2Gi'
         $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App -Cpu '4' -Memory '8Gi') }
-        @((Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0 -WhatIf).Lines)[0] | Should -Match 'would be lowered from 4 CPU / 8Gi to 2 CPU / 4Gi'
+        @((Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0 -WhatIf).Lines)[0] | Should -Match 'would be lowered from 4 CPU / 8Gi to 1 CPU / 2Gi'
         @($script:AppWorld.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 0
         $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App -Cpu '4' -Memory '8Gi') } -PatchStatus 403
         $f = Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0
@@ -885,7 +894,7 @@ Describe 'THE WEB APP''S SIZE: every update SETS 2 CPU / 4 GiB (owner 2026-10-18
         # CR5 step 1 (#655): the install record's name first (Get-SIInstallName -Role web); a release without the resolver: the variable, then today's name
         $u | Should -Match '\$name = Get-SIInstallName -Role web'
         $u | Should -Match "GetEnvironmentVariable\('SI_UPDATER_WEB_APP'\)\)""\.Trim\(\); if \(-not \`$name\) \{ \`$name = 'ca-si-management' \}"
-        $u | Should -Match 'Invoke-SIWebAppSize -Rest \$rest -SubscriptionId \$sub -ResourceGroup \$target\.ResourceGroupName -Name \$name -Cpu \$webCpu -Memory \$webMem -WhatIf:\(-not \$Apply -or \$DetectOnly\)'
+        $u | Should -Match 'Invoke-SIWebAppSize -Rest \$rest -SubscriptionId \$sub -ResourceGroup \$target\.ResourceGroupName -Name \$name -Cpu \$webCpu -Memory \$webMem -AlwaysOn \$webOn -WhatIf:\(-not \$Apply -or \$DetectOnly\)'
         # the size the customer set: the Pro database's setting first, then the config (Get-SIUpdateSetting), read for this step
         $u | Should -Match "\`$webCpu = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppCpu'; \`$webMem = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppMemory'"
         $u | Should -Match "'SI_Bootstrap_WebAppCpu', 'SI_Bootstrap_WebAppMemory',"

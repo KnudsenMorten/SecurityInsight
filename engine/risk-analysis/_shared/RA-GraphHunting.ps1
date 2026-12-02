@@ -279,7 +279,7 @@ function Invoke-GraphHuntingQuery {
     # fails a report on it. A script flag, not a parameter: it reaches the Defender filter's inner calls by itself.
     $NoFailureWarning = [bool]$script:_RAHuntingMeasurement
 
-    # #673 PLAN B (SI_RA_DefenderFilterInEngine / SI_RA_DefenderFilterCompare, in-engine ON by default since rc2, compare off -- REMOVE-ME): the
+    # #673 PLAN B (SI_RA_DefenderFilterInEngine, ON by default since rc2 -- REMOVE-ME): the
     # Azure recommendation reports' Defender de-duplication is taken out of the query and done against the run's Defender
     # list in SQL (RA-DefenderFilter.ps1). Off, or for any other query, nothing here changes.
     if (-not $SIDefenderFilterDone -and (Get-Command -Name Get-RADefenderFilterPlan -ErrorAction SilentlyContinue)) {

@@ -1430,6 +1430,31 @@
     "since": null
   },
   {
+    "code": "si-flow-1207",
+    "title": "A pipeline run was cancelled for a forced update",
+    "causeClass": "force-cancelled",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "The pipeline run that was going was cancelled on purpose so that a required update could be installed at once. A full run was started right after the update; until it completes, the pages keep showing the newest complete data. Nothing is lost.",
+    "internalNote": "framework UPDATE-NOW point 7 + 8.16 (Invardia 2026-11-30): the run record of a run a FORCED update cancelled -- Outcome warning, ErrorClass force-cancelled, one Reports item of class force-cancelled. Sent once by the pipeline runner's cancel execution (SI_FLOW_CANCEL=1 with SI_FLOW_CANCEL_FORCED=1, started by the updater's forced path, container/updater/_shared/SI-UpdaterForce.ps1). Invardia believes it while a force order for the install is live (24 h); otherwise it stores force-cancelled-unproven and tickets as usual.",
+    "whoActs": "nobody",
+    "priority": "P4",
+    "opensTicket": false,
+    "action": "none",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "nobody",
+        "text": "Nothing to do. The full run that was started after the update brings the data up to date."
+      }
+    ],
+    "lesson": "A run cancelled on the owner's order is information, not a failure: it must say so with its own class, or it reads as a broken run.",
+    "since": "3.1.60"
+  },
+  {
     "code": "si-snow-1301",
     "title": "A ServiceNow output's check failed",
     "causeClass": "settings-unreachable",

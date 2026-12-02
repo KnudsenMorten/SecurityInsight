@@ -36,6 +36,8 @@ $script:Recs = @((Write-CiPerfTenant -Scale 0.005 -Model $script:Model -Collect 
 function script:Groups { $g = Get-SICiGroups -Records $script:Recs; @($g.Groups) }
 $script:Feeds = Get-SIFeedLatest -Records $script:Recs
 function script:Canon($x) { ConvertTo-CiPerfCanonicalJson (ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $x -Depth 20 -Compress) -AsHashtable) }
+# L-cost-1: every CI field is compared byte for byte, the derived hashes (PostHash, si_content_hash) included -- the old copy
+# carries the behaviour changes made after the speed-up (New-CiPerfBeforeWorld, CiPerfFixture.ps1), so they match.
 
 function script:Restore-CiPerfSpeedGlobals {
     if ($PSVersionTable.PSVersion.Major -ge 7) { $global:SI_CiParallel = $script:ParallelWas; $global:SI_Pro_CmdbSql_SeenWithinDays = $script:SeenWas }

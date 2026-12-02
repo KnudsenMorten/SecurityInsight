@@ -462,7 +462,9 @@ function Get-SISummaryGroupingLifecycleSql {
 function Get-SISummaryGroupingSqlText {
     <# The -AsSql statement (see Invoke-SISummaryGrouping). One pass over the collection into #f (the normalised fields), one
        aggregate per grouping into #s, then ONE transaction replaces the stored rows and the state row. #>
-    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][object[]]$Groupings, [switch]$Changes, [switch]$Lifecycle)
+    # -Parts: the statement's parts instead of its text (with -Changes: each grouping's aggregate over the groups in #ak only) -- the summary groups built from what changed
+    # (engine\pro-data\_shared\SI-DataSummaryGroups.ps1 Get-SIDataSummaryGroupsDeltaSql) puts them together with its own read
+    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][object[]]$Groupings, [switch]$Changes, [switch]$Lifecycle, [switch]$Parts)
     # -Lifecycle (#1355, Pro; owner 2026-11-24: the security recommendations views' "Within Accepted Lifecycle"): the SAME
     # statement over the findings the lifecycle view counts (sidata.FindingLifecycleRisk -- written by the key figures from the
     # wall board's own verdict), into sidata.SummaryGroupLifecycle / SummaryGroupLifecycleState. Those findings carry no
@@ -719,6 +721,10 @@ FROM #s AS s WHERE s.GroupingId = N'$($g.Id)' AND s.Label IS NOT NULL;
     $list = "GroupingId, Key1, Key2, Key3, Label, $($mCols -join ', '), AttributesJson"
     # #812: the groupings these rows hold -- a page whose grouping is not among them says the collection is being prepared
     $gids = ';' + ((@($Groupings | ForEach-Object { $_.Id })) -join ';') + ';'
+    if ($Parts) {
+        return [pscustomobject]@{ Def = $def; Cols = $cols; Used = $used.ToArray(); SelList = @($used | ForEach-Object { Get-SISummaryGroupingSqlValue -Field $Plan.Fields[$_] -Plan $Plan })
+            MDef = $mDef; List = $list; Ins = @($ins); Attr = @($attr); AkIns = $akIns.ToArray(); Gids = $gids }
+    }
     if ($Changes) { return (Get-SISummaryGroupingChangesTail -Plan $Plan -Def $def -Cols $cols -Sel $sel -MDef $mDef -List $list -Ins $ins -Attr $attr -AkIns $akIns.ToArray() -Gids $gids) }
     if ($Lifecycle) {
         $insSingleVariant = @($ins | ForEach-Object { $_.Replace('CROSS APPLY (VALUES (CONVERT(bit, 0)), (CONVERT(bit, 1))) AS v(Counted)', 'CROSS APPLY (VALUES (CONVERT(bit, 0))) AS v(Counted)') })

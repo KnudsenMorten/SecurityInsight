@@ -30,6 +30,63 @@ if (-not (Get-Command -Name Get-SIImageCheckJobNames -ErrorAction SilentlyContin
     foreach ($__siIcF in @('/si/setup/_shared/SI-ImageCheckJob.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'setup', '_shared', 'SI-ImageCheckJob.ps1'))) { if (Test-Path -LiteralPath $__siIcF) { . $__siIcF; break } }
 }
 
+function Invoke-SIUpdaterSizingGuard {
+    <#
+        #1509 / #1510 THE AUTO-RAISE GUARD, every 15 minutes (framework SIZING-1 point 2: a product lowers no default until it
+        has a guard that raises one step by itself on an out-of-memory restart). Runs inside the image check (the updater's
+        identity: it may change the jobs), before Invardia is asked: every engine job's newest run since its last size change
+        -- out of memory (the Container Apps system log) or a memory peak at 85 % of its reserved memory -- makes the NEXT run
+        one step larger (setup\_shared\SI-SizingRule.ps1 Invoke-SISizingRule -RaiseOnly: never a lowering, never a start
+        size). Each raise is a WARNING line and is added to cfg.InstallState 'Sizing' (the heartbeat's Sizing block). At most
+        -BudgetSeconds; the jobs after it are looked at on the next tick. -Seams (tests): Rest, Jobs, NowUtc. Never throws.
+        Returns @{ Raised; Lines }.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, $Store, [hashtable]$Env = @{}, [int]$BudgetSeconds = 180, [hashtable]$Seams = @{})
+    $lines = New-Object System.Collections.Generic.List[string]
+    try {
+        if (-not (Get-Command -Name Invoke-SISizingRule -ErrorAction SilentlyContinue)) {
+            foreach ($f in @('/si/setup/_shared/SI-JobSizing.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'setup', '_shared', 'SI-JobSizing.ps1'))) { if (Test-Path -LiteralPath $f) { . $f; break } }
+        }
+        if (-not (Get-Command -Name Invoke-SISizingRule -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Raised = 0; Lines = @('sizing guard: not in this image -- the nightly update sizes the jobs') } }
+        $rest = if ($Seams['Rest']) { $Seams.Rest } else { Get-SIUpdaterRest }
+        $now = if ($Seams['NowUtc']) { [datetime]$Seams.NowUtc } else { [datetime]::UtcNow }
+        $jobs = if ($Seams.ContainsKey('Jobs')) { @($Seams.Jobs) } else { @(Get-SIRestList -Rest $rest -Uri ('https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs?api-version=2025-07-01' -f $SubscriptionId, $ResourceGroup) -What 'the jobs') }
+        # the runs that ended out of memory (the Container Apps system log, ONE query) -- none readable = the memory peaks only
+        $oom = @()
+        $ws = if ($Env.ContainsKey('SI_UPDATER_WORKSPACE_RESOURCE_ID')) { "$($Env['SI_UPDATER_WORKSPACE_RESOURCE_ID'])" } else { "$([Environment]::GetEnvironmentVariable('SI_UPDATER_WORKSPACE_RESOURCE_ID'))" }
+        if ($ws.Trim()) {
+            try {
+                $url = 'https://management.azure.com{0}/api/query?api-version=2017-10-01' -f $ws.Trim().TrimEnd('/')
+                $rows = @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIJobSizingKql -Kind SystemLogs) }) -Compress) -What 'the Log Analytics query'))
+                $oom = @($rows | ForEach-Object { [string]$_.Exec } | Where-Object { $_ } | Select-Object -Unique)
+            } catch { $oom = @() }
+        }
+        # the recorded state (the auto-raise history), read from the Pro database
+        $state = $null
+        if ($Store -and $Store.Invoke) {
+            try {
+                $v = @(& $Store.Invoke "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'Sizing'" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+                if ($v) { $state = ConvertFrom-SISizingStateJson -Json ([string]$(if ($v -is [System.Collections.IDictionary]) { $v['Value'] } else { $v.Value })) }
+            } catch { $state = $null }
+        }
+        $upd = if (Get-Command -Name Get-SIUpdaterInstallName -ErrorAction SilentlyContinue) { [string](Get-SIUpdaterInstallName -Role updater -Env $Env) } else { 'caj-si-updater' }
+        $g = Invoke-SISizingRule -Rest $rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Jobs $jobs -OomExecutions $oom -State $state -RaiseOnly -BudgetSeconds $BudgetSeconds -UpdaterName $upd -NowUtc $now
+        foreach ($l in @($g.Lines)) { $lines.Add($l) }
+        # a raise is recorded at once (the nightly update keeps the history): the item of each raised job replaced in the record
+        if ([int]$g.Raised -gt 0 -and $Store -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) {
+            $raisedNames = @($g.Results | Where-Object { $_.Action -eq 'raised' } | ForEach-Object { [string]$_.Job })
+            $keep = @(); if ($state) { $keep = @(@($state.items) | Where-Object { $_ -and [string]$_.name -notin $raisedNames }) }
+            $new = @(@($g.Items) | Where-Object { [string]$_.name -in $raisedNames })
+            $wao = if ($state -and $state.PSObject.Properties['webAppAlwaysOn'] -and $state.webAppAlwaysOn -is [bool]) { $state.webAppAlwaysOn } else { $null }
+            $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'Sizing' -Value (ConvertTo-SISizingStateJson -Items (@($new) + @($keep)) -NowUtc $now -WebAppAlwaysOn $wao)
+        }
+        [pscustomobject]@{ Raised = [int]$g.Raised; Lines = $lines.ToArray() }
+    } catch {
+        $lines.Add(('sizing guard: not run this tick ({0}) -- the next tick tries again' -f $_.Exception.Message))
+        [pscustomobject]@{ Raised = 0; Lines = $lines.ToArray() }
+    }
+}
+
 function Test-SIImageCheckBuildDigest {
     <#
         PURE. Framework RELEASE-DRYRUN-1 case (h) for ONE job: -Name 'repo:tag' (registry stripped), -RunningDigest (the digest
@@ -282,12 +339,25 @@ function Invoke-SIUpdaterImageCheckRun {
         $ownEx = if ($Seams['OwnExecutions']) { @(& $Seams.OwnExecutions) } else { @(& $execOf $n.Job) }
         $run = Get-SIImageCheckRunningOther -Executions $ownEx -Self (& $get 'CONTAINER_APP_JOB_EXECUTION_NAME') -NowUtc $NowUtc
         if ($run) { return (& $idle ('image check: the earlier check {0} still runs -- nothing checked here; it was not stopped' -f $run)) }
+        # 1b. #1510 THE AUTO-RAISE GUARD (its own time budget; a raise is a WARNING line, said even when the check finds nothing)
+        if (-not $Seams.ContainsKey('NoSizingGuard') -and (Get-Command -Name Invoke-SIUpdaterSizingGuard -ErrorAction SilentlyContinue)) {
+            $sg = Invoke-SIUpdaterSizingGuard -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Store $Store -Env $Env -Seams $(if ($Seams['Sizing']) { $Seams['Sizing'] } else { @{} })
+            if ([int]$sg.Raised -gt 0) { Stop-SIUpdaterQuiet -Flush }
+            foreach ($l in @($sg.Lines)) { if ($l -match '^WARNING') { Write-UpdLog $l } }
+        }
         # 2. the install's names, and the customer's switch for updates from Invardia (off = no check either)
         if (Get-Command -Name Invoke-SIUpdaterInstallNames -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterInstallNames -Env $Env -Store $Store }
-        if (Get-Command -Name Get-SIUpdaterAutoSwitches -ErrorAction SilentlyContinue) {
-            $sw = Get-SIUpdaterAutoSwitches -Env $Env -Store $Store -StoreFailed:([bool]$StoreError) -StoreError $StoreError
-            if ($sw -and $sw['SI_InvardiaUpdate_Enabled'] -and -not $sw['SI_InvardiaUpdate_Enabled'].On) { return (& $idle ('image check: updates from Invardia are off on this install -- nothing checked ({0})' -f $sw['SI_InvardiaUpdate_Enabled'].Text)) }
+        $sw = $null
+        if (Get-Command -Name Get-SIUpdaterAutoSwitches -ErrorAction SilentlyContinue) { $sw = Get-SIUpdaterAutoSwitches -Env $Env -Store $Store -StoreFailed:([bool]$StoreError) -StoreError $StoreError }
+        # framework UPDATE-NOW: a FORCED update is read on THIS check (Invardia's update-now signal, force + forceReason) --
+        # BEFORE the off-switch's return below, so an install whose updates are off says "NOT updated: ..." once instead of
+        # nothing. A force it follows starts the updater in forced mode, and this check ends (nothing else changes the install
+        # at the same time). SI-UpdaterForce.ps1; a check that fails is one line, the image check goes on.
+        if ($Seams['Force'] -or (Get-Command -Name Invoke-SIUpdaterForceCheck -ErrorAction SilentlyContinue)) {
+            $fc = if ($Seams['Force']) { & $Seams.Force $sw } else { Invoke-SIUpdaterForceCheck -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -AcrName $AcrName -Switches $sw -Blocked $Blocked -NowUtc $NowUtc }
+            if ($fc -and [string]$fc.Action -eq 'started') { Stop-SIUpdaterQuiet -Flush; $global:SI_ImageCheckIdle = $false; return 0 }
         }
+        if ($sw -and $sw['SI_InvardiaUpdate_Enabled'] -and -not $sw['SI_InvardiaUpdate_Enabled'].On) { return (& $idle ('image check: updates from Invardia are off on this install -- nothing checked ({0})' -f $sw['SI_InvardiaUpdate_Enabled'].Text)) }
         # 3-5. the one update client, in its image-check mode (it says the one line itself when there is nothing to do)
         $dep = if ($Seams['Deployed']) { [string](& $Seams.Deployed) } else { Get-SIUpdaterDeployed -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -Env $Env }
         $fa = @{ Env = $Env; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; AcrName = $AcrName; Blocked = $Blocked; Store = $Store; Deployed = $dep }

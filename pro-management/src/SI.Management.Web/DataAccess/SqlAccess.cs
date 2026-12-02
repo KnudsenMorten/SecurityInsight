@@ -43,6 +43,9 @@ public sealed class AzureSqlExecutor : ISqlExecutor
     {
         DataSource = $"tcp:{_o.SqlServer},1433", InitialCatalog = _o.SqlDatabase, Encrypt = SqlConnectionEncryptOption.Mandatory,
         TrustServerCertificate = false, ConnectTimeout = 30,
+        // owner 2026-12-01 "i want both": the engine gives way to a busy database only while people use the web app -- it
+        // tells a person's request from the web app's own timers by this name (SI.Management.Core.SqlApplicationName)
+        ApplicationName = SqlApplicationName.Current,
     }.ConnectionString;
 
     public async Task<string> TokenAsync(CancellationToken ct)

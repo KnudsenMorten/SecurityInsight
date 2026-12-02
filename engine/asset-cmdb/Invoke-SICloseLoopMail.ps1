@@ -153,7 +153,10 @@ if ($smtp.Mode -eq 'sharedMailbox' -and -not @($smtp.Problems).Count -and -not $
         try { $att = @(& $minv "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'MailRestrictionAttestation'" @{} 'reader' | ForEach-Object { $_ }) | Select-Object -First 1
               if ($att -and $att.Value) { $smtp.Attestation = [string]$att.Value } } catch { }
     }
-    $mr = Get-SIMailRestriction -Settings $smtp -Force
+    # RUN-WEIGHT-1 (3.1.66, owner 2026-12-01 "then let them go" / "if they block time"): the answer this process already
+    # holds is used (Get-SIMailRestriction caches it per process and mailbox; the send path asks the same cache) -- only
+    # the web app's Verify (SI_MAIL_VERIFY=1) asks Microsoft Graph again
+    $mr = Get-SIMailRestriction -Settings $smtp -Force:$mailVerifyOnly
     $lvl = if ($mr.AllowsSend) { 'OK' } else { 'WARN' }
     & { param($l, $m) switch ($l) { 'OK' { Write-MailOk $m } default { Write-MailWarn $m } } } $lvl ("mail      : shared mailbox {0} -- {1}: {2}" -f $smtp.SharedMailbox, $mr.State, $mr.Detail)
     if ($minv) { if (-not (Write-SIMailRestrictionState -Invoke $minv -Restriction $mr -By 'close-loop mail job')) { Write-MailWarn 'mail      : the restriction status could not be saved for the web app' } }

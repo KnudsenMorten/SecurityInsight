@@ -715,15 +715,33 @@ function Invoke-SISignInMethodsFill {
     & $say $stop $txt
 }
 
+function Set-SISignInMethodsChoiceBudget {
+    <# PURE (#1510). The choice with its slice cut to -BudgetMinutes (the folded tick's time budget for this part): a slice
+       (the adaptive backlog slice included) longer than the budget becomes the budget (at least 1 minute) and is no longer
+       adaptive. 0 = unchanged. #>
+    param([Parameter(Mandatory)]$Choice, [int]$BudgetMinutes = 0)
+    if ($BudgetMinutes -le 0) { return $Choice }
+    $adaptive = [bool]($Choice.PSObject.Properties['FillAdaptive'] -and $Choice.FillAdaptive)
+    $eff = if ($adaptive) { [Math]::Max([int]$Choice.FillMinutes, [int]$script:SISignInMethodsFill.BacklogFillMinutes) } else { [int]$Choice.FillMinutes }
+    if ($eff -le $BudgetMinutes) { return $Choice }
+    $c = [pscustomobject]@{}
+    foreach ($p in @($Choice.PSObject.Properties)) { $c | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
+    $c.FillMinutes = [int][Math]::Max(1, [Math]::Min([int]$Choice.FillMinutes, $BudgetMinutes))
+    if ($c.PSObject.Properties['FillAdaptive']) { $c.FillAdaptive = $false }
+    $c
+}
+
 function Invoke-SISignInMethodsFillTick {
     <#
         The job's call (engine\signin-methods\Invoke-SISignInMethods.ps1): loads the read, takes the install's choice (cfg.Setting over the shipped defaults), a Microsoft
         Graph token, and runs one tick (Invoke-SISignInMethodsFill). Never throws; answers the tick's outcome.
     #>
-    param([scriptblock]$DataInvoke, [scriptblock]$ProInvoke, [string]$SIRoot, [scriptblock]$Between)
+    # -BudgetMinutes (#1510, the folded tick): the minutes this part may still use of the tick (0 = its own slice as before) --
+    # the slice is cut to it, so the tick ends before its run limit and the next tick is never kept from starting
+    param([scriptblock]$DataInvoke, [scriptblock]$ProInvoke, [string]$SIRoot, [scriptblock]$Between, [int]$BudgetMinutes = 0)
     try {
         if (-not (Get-Command -Name Get-SIEntraPasswordlessByUser -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-AuthMethodsRead.ps1')) }
-        $choice = Read-SISignInMethodsStoredChoice -ProInvoke $ProInvoke
+        $choice = Set-SISignInMethodsChoiceBudget -Choice (Read-SISignInMethodsStoredChoice -ProInvoke $ProInvoke) -BudgetMinutes $BudgetMinutes
         if ($choice.Mode -eq 'off' -or -not $DataInvoke -or -not $ProInvoke) { return (Invoke-SISignInMethodsFill -Choice $choice -DataInvoke $DataInvoke -ProInvoke $ProInvoke -ReadUsers { param($Users) @{} }) }
         if (-not $SIRoot) { $SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) }
         if (-not (Get-Command -Name Get-SIGraphToken -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($SIRoot, 'auth', 'Get-SIGraphToken.ps1')) }

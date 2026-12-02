@@ -110,7 +110,8 @@ AfterAll { if ($script:Dbs) { Remove-TestDbs } }
 Describe 'the step (offline)' {
     It 'runs only in the index build job''s idle window: OFF by default, the job passes -Compress $true, the UPDATER -Compress $false; every partition step first aborts a rebuild left behind' {
         $hk = (Get-Command Invoke-SIPartitionHousekeeping).Definition
-        $hk | Should -Match '\[bool\]\$Compress = \$false\)'
+        # (3.1.67 HIST-NEWEST-1: -Retire follows it -- the updater passes $false)
+        $hk | Should -Match '\[bool\]\$Compress = \$false[,)]'
         $hk.IndexOf('Invoke-SIHistoryMemberCompression -Invoke $siRawInvoke -DeadlineUtc $DeadlineUtc -ShouldStop $ShouldStop -Log') | Should -BeGreaterThan $hk.IndexOf('Invoke-SIHistoryMigrationStep -Invoke')
         $hk | Should -Not -Match '-ResumeOnly' -Because 'a rebuild is never resumed across windows'
         $first = $hk.IndexOf('Stop-SIHistoryMemberPausedRebuild -Invoke $Invoke')

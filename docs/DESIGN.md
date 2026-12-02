@@ -1643,9 +1643,9 @@ do not) against the rows the buckets returned (the combined groups for a Summary
 `NotComplete` (a failed report: the run is partial, nothing downstream closes on it, the run record names it); no count (the
 query too large to run whole, or `SI_RA_CompletenessCheck` off) = `Unverified`, said. **A short answer is caught**: every bucket is checked against the source's own count of the same query (`Test-RABucketRowCount`, `SI_RA_BucketCountCheck`); short = asked again once, still short = a recorded bucket loss (the report is partial). A Log Analytics answer that carries its partial-error object (HTTP 200, rows cut at a limit) and an advanced-hunting answer AT its 100,000-row limit (`SI_RA_HuntingRowCap`; the API says nothing when it cuts) are refused as too large, so the slice is made smaller. A template report with no verdict at the
 end (failed, not found, could not be sent) is `NotComplete`. Stored per run and report in `sidata.RaReportStatus` (expected,
-retrieved, stored, state, reason). **The bucket proof** (on demand, `SI_RA_BucketProof = on`): for a report of at most
-`SI_RA_BucketProofMaxRows` (20,000) rows the buckets' rows are compared row by row with the unbucketed query's -- the verdict in
-the reason. `diagnostics/Compare-SIRiskAnalysisRuns.ps1` compares an old-path run with a new-path run on an install (rows per
+retrieved, stored, state, reason). **The bucket proof** (the buckets' rows compared row by row with the unbucketed query's) is
+no longer a run setting since 3.1.66 (RUN-WEIGHT-1, owner 2026-12-01): SI's tests prove it before every release and the
+settings `SI_RA_BucketProof` / `SI_RA_BucketProofMaxRows` are gone. `diagnostics/Compare-SIRiskAnalysisRuns.ps1` compares an old-path run with a new-path run on an install (rows per
 report, a row-level diff, Summary groups, KPI and top 50, trend, Log Analytics, the verdicts).
 **Since #753 a part's own count is asked only for a part whose rows reach half the source's row limit**
 (`Test-RABucketCountWanted`; `SI_RA_BucketCountCheck = all` = every part, `off` = none): an answer AT the limit is refused and
@@ -1734,7 +1734,7 @@ temporary service failure, also when the answer did not pass through the retry t
 SecurityInsight does not recognise stays reported as not recognised.
 
 **#673 -- plan B for the Azure recommendation reports: the Defender de-duplication in the engine, against a list in SQL
-(SI_RA_DefenderFilterInEngine ON by default since rc2 -- owner 2026-10-16 "we need all out now", not set = on, 'off' = off; SI_RA_DefenderFilterCompare OFF by default; REMOVE-ME once plan B has held live).** Azure_Recommendations_*
+(SI_RA_DefenderFilterInEngine ON by default since rc2 -- owner 2026-10-16 "we need all out now", not set = on, 'off' = off; the both-paths compare SI_RA_DefenderFilterCompare was removed in 3.1.66 -- RUN-WEIGHT-1).** Azure_Recommendations_*
 drop every (resource, recommendation) the Defender recommendation reports carry with three `join kind=leftanti (_dfcPairs)` on
 three pair keys (name, resource id, assessment). _dfcPairs has no key the query slices are cut on, so it travels with every
 request and grows with the Defender list. Between those anti-joins and the final summarize / project every step is a per-row
@@ -1759,10 +1759,9 @@ BEFORE the filter (per slice `Get-RADfcCountedRows`; per report the `Pre` total,
 groups); the rows the filter removed are a named category, "N handed to the Defender recommendation report (by name a, by
 resource id b, by assessment c)", so a normal run stays Complete (`Get-RAStoredVerdict -Handed`). The list is removed at the
 end of the run; one a failed run leaves behind is removed by the next load after two days. Without the result in SQL the
-query stays as it is (said once). **`SI_RA_DefenderFilterCompare = on`** runs BOTH paths for every answer and compares them
-(Detailed rows exactly; Summary groups with lists compared as sets; the handed rows per kind), says a differing answer at once
-and writes `staging/risk-analysis/ra-defender-handoff-compare-<time>.json` at the end of the run; the run's result is the query
-path's unless in-engine is also on. Cost: a Summary answer is per (group, asset) instead of per group -- about the size of the
+query stays as it is (said once). **The both-paths compare** (Detailed rows exactly; Summary groups with lists compared as
+sets; the handed rows per kind) left the run in 3.1.66 (RUN-WEIGHT-1): it lives in the tests (`SIv3-DefenderFilterInEngine`),
+and the setting `SI_RA_DefenderFilterCompare` and its compare file are gone. Cost: a Summary answer is per (group, asset) instead of per group -- about the size of the
 Detailed answer -- so its slices may need to be more; the request no longer carries the list.
 **The keys (fixed 2026-10-16 after build 1938 stored 865 Detailed / 439 Summary rows on internal where plan A stores 51 / 29):**
 plan A compares `hash(<text>)` of a row with `hash(<text>)` of the list INSIDE ONE QUERY; the first plan B kept `hash()` numbers
@@ -1901,9 +1900,9 @@ It fails on each shape #677 found.
 **Forcing N slices for the live check (internal, after the merge).** Two settings for that run: `AutoBucketCount = false`
 (no adaptive escalation, no cached count) and `SI_AutoBucketDefaultDetailed = N` -- every Detailed report then runs in exactly
 N slices; a Summary report runs in 2 (the engine's starting count) unless its template carries `BucketCount` (the two
-vulnerable-device attack paths: 8). Add `SI_RA_BucketProof = on`: for every report of at most `SI_RA_BucketProofMaxRows`
-(20,000) rows the sliced rows are compared row by row with the unsliced query's, and the verdict is stored with the report's
-completeness -- the live counterpart of `SIv3-OtherSideCiSliced`. Put the settings back afterwards.
+vulnerable-device attack paths: 8). The row-by-row compare of the sliced rows with the unsliced query's is no longer a run
+setting since 3.1.66 (`SI_RA_BucketProof` is gone): `SIv3-OtherSideCiSliced` and the risk analysis scale tests hold it before
+every release. Put the settings back afterwards.
 
 **Where the new path's output can differ from the old.** (1) Order among rows of EQUAL score: old = the whole report sorted
 (Sort-Object, not guaranteed stable), new = report order, then bucket, then the per-bucket sort -- deterministic. (2) The row
@@ -4649,8 +4648,8 @@ they REPLACE the tokens a report derived from provider columns, so one factor is
 twice; finding factors such as exploit or remote code execution and report-scoped factors stay the report's), its
 criticality factor as the weight (`weighted = score x factor`) and its owning CMDB's values. The score formula, the
 risk index and the rating bands are unchanged. The CI index reads `SI_CI_CL`: the CI set from the latest build, each
-CI's properties from its latest full row within `SI_ActiveStaleDays` (30), stale CIs marked. `engine/risk-analysis/_shared/RA-ModelCompare.ps1` scores the same rows in both models and explains every
-difference; a moved score without a reason fails the comparison.
+CI's properties from its latest full row within `SI_ActiveStaleDays` (30), stale CIs marked. (The legacy-vs-ci side-by-side scorer `RA-ModelCompare.ps1` was never called by a run and was removed
+2026-12-01, 3.1.66, RUN-WEIGHT-1.)
 
 ### Risk Analysis -- the scope preamble, the factor support model, criteria (REQUIREMENTS #541, #550-#553)
 
@@ -6188,6 +6187,74 @@ Or globally on next bootstrap:
 $global:SI_Bootstrap_KedaMaxReplicas = 60
 .\Bootstrap-ContainerAppJob.ps1
 ```
+
+### 8a. Sizing -- one rule for every job, app and database (#1509 framework SIZING-1, #1510 the owner's cost round)
+
+Container Apps bill what is **reserved**, not what is used. ONE rule (`setup\_shared\SI-SizingRule.ps1`) sizes everything;
+the guided install gives a NEW install its sizes and every update (step **8g**, `Invoke-SIUpdateSizingRule`) brings an
+EXISTING install to the same state, read back.
+
+| What | Size | Rule |
+|---|---|---|
+| Tiny 5- / 15-minute jobs: the tick `caj-si-heartbeat` (heartbeat + sign-in methods), `caj-si-image-check`, the runner `caj-si-flow` | **0.5 CPU / 1 GiB** start and minimum | auto-raise on an out-of-memory run |
+| Heavy jobs: collections, CI build, Risk Analysis (+ workers), data sync, vulnerabilities | **minimum 2 / 4**; start small tenant 2 / 4, medium / large / not known 4 / 8 | measured: memory >= 2 x the 7-run peak; a large tenant's never lowered |
+| Light jobs (mail, verification, support grant, job requests, ...) | **2 / 4** start and minimum | unchanged by the owner's list |
+| Web app | **1 CPU / 2 GiB**; minimum replicas by `WebAppAlwaysOn` (24 x 7 by default in this build) | tag `invardia-webapp-alwayson` records it |
+| MCP app | 0.5 / 1 GiB; **minimum replicas 1 while AI is on (`SI_EnableAI`), 0 while off** | `Invoke-SIMcpAppScale`, read back |
+| Pro database | new install: small tenant **S2**, else S3 | update: **lowered only** (below) |
+| Identity database | **S0** | lowered S1 -> S0 by the same load rule |
+
+**The ladder** is 0.5/1 -> 1/2 -> 2/4 -> 4/8. **Tenant bands** (users + groups + service principals + devices): small below
+5,000, large from 50,000, medium between; not known = no lowering, the larger start.
+
+**Auto-raise first** (framework SIZING-1 point 2): the newest run since the job's last size change ended out of memory (the
+Container Apps system log OOMKilled / exit 137, the engine's own out-of-memory end) or its memory peak (Azure Monitor
+`WorkingSetBytes`) reached **85 %** of what it has: the next run gets one step more (never above 4/8), by itself, at once --
+the **image check runs this guard every 15 minutes** (it holds the updater's right to change jobs;
+`Invoke-SIUpdaterSizingGuard`, its own time budget), the nightly update too. Each raise is a WARNING line, the job's mark
+`si-sizing = <cpu>/<mem>@<utc>` and an entry in `cfg.InstallState 'Sizing'` (newest first, at most 10).
+
+**Lowering**: only after **7 quiet runs since the last change** (succeeded, not out of memory, a measured peak whose 2 x fits
+the step below, CPU peak within it), **one step at a time**, never below the class minimum, never without a measurement.
+
+**Overrides stick** (framework SIZING-1 point 3; the names in ONE constant): a job / app tagged
+`invardia-sizing-override = 'Cpu:1.0+Memory:2Gi'` (CPU 0.25-4 in 0.25 steps, memory 0.5-8 GiB in 0.5 steps) and a database
+tagged `invardia-sql-tier-pin = '<sku>'` (ANY non-empty value) are never changed by the update, also below the product's
+size (reported only). A malformed override is ignored with a note. The tag is read again right before every change. One
+exception: an out-of-memory **auto-raise** still raises an overridden job and **rewrites its override** to the new size.
+`SI_Bootstrap_Cpu_ / _Memory_<Engine>`, `SI_Bootstrap_WebAppCpu / Memory` and `SI_Bootstrap_SqlServiceObjective` still win.
+A size that cannot be read is never written over.
+
+**SQL** (owner "we will not touch azure sql"; coordinator 2026-11-29): the update **never raises a tier** (only a database
+below the minimum, and then ONLY TO the minimum -- the Pro database at S0 or Basic to S1, the identity database at Basic to
+S0, never higher (owner 2026-11-30: "Raise to S1 only"), and ONLY on a Pro install: a Community install's database is never
+raised at all (kept, its tier named in one line); a pinned tier is kept -- and the free 250 GB storage limit). It **lowers** the Pro database to S2
+(small tenant) or S3 (medium) and the identity database to S0 only when, over 7 days of 5-minute `dtu_consumption_percent`,
+the **p95 of DTU used <= 35 % of the target** AND the time above **60 % of the tier above the target is under 5 % of the
+week** (a daily burst of a few minutes does not block it; a busy database never goes down). Only from the product's own tier
+(the Pro database from S3, the identity database from S1): a tier above it was chosen for that install. A large install's
+database is never lowered, and neither is a database measured for less than the full week (a new install, a gap in the
+metrics: the points must span at least 6.5 days). One online sku PATCH, the pin read again first.
+
+**The folded tick**: `caj-si-heartbeat` sends the heartbeat FIRST, then reads the users' sign-in methods in what is left of
+its budget (`Get-SITickPartBudget`: the run limit 14 minutes less 2 minutes margin, at most 12). Azure ends a hung tick at 14
+minutes -- before the next tick is due -- so no tick is ever kept from starting (#718's safety). `caj-si-signin-methods` is
+removed by the update (step 9t, only when no run of it is going on, read back gone). The image check stays its own job: it
+runs the updater's image as the updater's identity, which the heartbeat must never carry.
+
+**Visibility**: `cfg.InstallState 'Sizing'` = `{ countedUtc, webAppAlwaysOn (WEBAPP-ONDEMAND-1 point 4), items[<= 40] { name, kind, reservedCpu, reservedMemGi, sku,
+peakCpu7d, peakMemGi7d, dtuP95Pct7d, dtuMaxPct7d, autoRaises[<= 10], overridePinned [, alwaysOn, minReplicas] } }`; the
+heartbeat's `Sizing` block (SI-HeartbeatFields.ps1) sends it behind its switch, OFF until Invardia confirms it live.
+
+**Support** (`setup\Set-SISizing.ps1`, the Invardia Support app session): sets one job / app size, a database tier or the web
+app's 24 x 7 choice in ONE PATCH with every tag plus the override / pin, reads it back every 10 s for up to 15 minutes, and
+records it (cfg.InstallState 'SizingSupport'); `-Unpin` removes the tag so the next update returns to the rule.
+
+**Web app background work** (before the on-demand default, WEBAPP-ONDEMAND-1): the web app still runs the management
+summary scheduler (5 min), the Get Started reminder (15 min), the support grant sweep (30 min since #1510; the heartbeat and
+the grant job sweep too), the guest lookup (6 h) and the key ring rotation retry; the sign-in front keeps its keys in memory
+and requires exactly one replica. These must move into jobs before a web app goes on demand by default -- the default stays
+24 x 7 (`$script:SIWebAppAlwaysOnDefault`).
 
 ### 9a. No PowerShell modules: the module-free runtime
 
@@ -13493,7 +13560,14 @@ only: no other product implements or mirrors it, and nothing here is aligned wit
 remains the contract for the record sent to Invardia and the promotion hold Invardia keeps.
 
 **What is checked (read-only, as the engine identity).** Every day, inside the verification job (after the verification
-checks, never failing them; its own run-health records, engine `data-health`), `engine/data-health/Invoke-SIDataHealth.ps1`:
+checks, never failing them; its own run-health records, engine `data-health`), `engine/data-health/Invoke-SIDataHealth.ps1`.
+**Since 3.1.66 (RUN-WEIGHT-1, owner 2026-12-01) no source is listed whole in a customer's run:** per source a **count** (the
+collection's own count when it recorded one, else the source's cheap count -- Graph `$count`, a Resource Graph count, an
+advanced hunting count of the devices seen in the 30 days before the collection) and a **fixed sample** of the newest
+collection's records read **by id** for the key fields (`-SampleSize`, default 50, all when fewer). Missing = what the
+source's count holds beyond the newest collection; the sample's differing fields are judged against the margin of the sample
+(`Get-SIDataHealthSourceJudgement`). A count or a sample that cannot be read = the source is not checked. The table's
+"Read from the source" column below names what is counted and what the sampled ids are read from.
 
 **It never depends on a finished run.** The verification job is the pipeline's last step, so an install whose runs end earlier
 (a failed step, a run stopped for an update) would get no report. At the end of every full wake-up -- after the queue and the
@@ -13522,7 +13596,7 @@ and why it ran (after the run's verification, or on its own with the reason), ke
 | Vulnerabilities (`vulnerabilities`) | Defender `/api/machines/<id>/vulnerabilities` for the sampled devices | the CVE findings of the newest complete Detailed collection | present in any report | 5 % |
 | Risk Analysis, per report holding CVE findings | the same answers | the report's findings for those devices | matched / missing / extra | 3 % |
 
-The sample: 10 % of the source's records, at least 50, all when 50 or fewer, picked at random every day. A source read that is
+The sample: a fixed number of the newest collection's records per source (50 by default, all when fewer; it was 10 %, at least 50, until 3.1.66) -- the counts, not the sample, scale with the tenant. A sampled record the source no longer holds was deleted there since the collection: not SI's miss, said. A source read that is
 not complete is no read (it would show what it missed as missing). A record the source says was created after the newest
 collection is not asked about. A record is **found** when it is in `sidata.CiRecord` and its collection time is within 6 hours
 of the feed's newest good collection (`sidata.RecordCollection`); one whose key fields differ counts once as a field mismatch.

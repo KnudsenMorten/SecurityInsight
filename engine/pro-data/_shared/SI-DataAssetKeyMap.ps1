@@ -93,6 +93,9 @@ function Get-SIDataMergeTableClasses {
     # summary groups (the aggregates file group, #1478)
     foreach ($n in 'SummaryGroup', 'SummaryGroupCounted') { & $add $n 'regroup' 'Invoke-SIDataSummaryGroups' 'MaxRisk and the best tier per group' }
     & $add 'SummaryGroupState' 'step-state' 'Invoke-SIDataSummaryGroups' 'the step''s counts'
+    # 3.1.66 the builds from what changed keep their own working state per collection: written again by the step that rebuilds
+    & $add 'SummaryGroupFindingHash' 'step-state' 'Invoke-SIDataSummaryGroups' 'each finding''s hash of the values the groupings read, the base of the next build from what changed -- written again by the step; a merge that moves a finding changes its hash, so its groups are built again'
+    & $add 'CiFindingKeyInput' 'step-state' 'the findings per CI (SI-DataCiFindingDelta.ps1)' 'per finding key the hash of what its stored row is made from and its part (the CI) -- the findings per CI build from changes; a merge that moves a key to another CI changes its part, so that part is built again in full'
     & $add 'SummaryGroupLifecycle' 'cross-collection' 'Invoke-SIDataSummaryGroupsLifecycle' 'the groups'' lifecycle across the kept collections'
     & $add 'SummaryGroupLifecycleState' 'step-state' 'Invoke-SIDataSummaryGroupsLifecycle' 'the step''s counts'
     # remediations

@@ -345,8 +345,16 @@ Describe 'WIRING: the run' {
         $script:Run | Should -Not -Match 'Invoke-SIPrestageInfra|SI_PrestageInfra'
         Test-Path -LiteralPath (Join-Path $script:SIRoot 'engine\asset-profiling\shared\Invoke-SIPrestageInfra.ps1') | Should -BeFalse
     }
-    It 'checks once, where it starts -- not in a worker of a run collected in parts' {
-        $script:Run | Should -Match "if \(\`$Phase -ne 'parts'\) \{ Write-SIRunAccessNote -Target \`$_acc -Need Send -Resources \}"
+    It 'no longer looks the resources and roles up before the send (log only; the create check after a schema change stays)' {
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) --
+        # was: checks once, where it starts (Write-SIRunAccessNote -Target $_acc -Need Send -Resources)
+        $script:Run | Should -Not -Match 'Write-SIRunAccessNote'
+        $script:Run | Should -Not -Match 'Invoke-SIRunAccessCheck'
+        (Get-Code 'engine\asset-profiling\stages\Invoke-Output.ps1') | Should -Match 'Write-SIRunAccessNote -Need Create'
+    }
+    It 'the ARM token-mint probe (log only) is gone from the output stage' {
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1)
+        (Get-Code 'engine\asset-profiling\stages\Invoke-Output.ps1') | Should -Not -Match 'auth probe :'
     }
     It 'still resolves the names the later stages read (before the storage context is built)' {
         foreach ($g in 'SI_WorkspaceResourceId', 'SI_DceName', 'SI_DcrResourceGroup', 'SI_DceResourceGroup', 'SI_AzSubscriptionId') {
@@ -355,7 +363,9 @@ Describe 'WIRING: the run' {
         $script:Run.IndexOf('Resolve-SIRunAccessTarget') | Should -BeLessThan $script:Run.IndexOf('$ctx = New-SIStorageContext -AccountName')
     }
     It 'a failing check never stops the run' {
-        $script:Run | Should -Match "(?s)Write-SIRunAccessNote -Target.{0,200}\} catch \{\s+Write-Verbose \('access check skipped"
+        # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the
+        # name resolution is what is left in the run, and it still never stops it
+        $script:Run | Should -Match "(?s)Resolve-SIRunAccessTarget -Values.{0,2500}\} catch \{\s+Write-Verbose \('access target not resolved"
         (Get-Code 'engine\asset-profiling\shared\SI-RunAccessCheck.ps1') | Should -Match "(?s)function Write-SIRunAccessNote \{.{0,900}try \{.{0,700}\} catch \{ Write-Verbose"
     }
     It 'setup no longer writes the setting that switched the old step into a new configuration' {

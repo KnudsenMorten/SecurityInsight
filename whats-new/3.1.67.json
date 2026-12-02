@@ -1,0 +1,21 @@
+{
+  "version": "3.1.67",
+  "date": "2026-12-01",
+  "type": "fix-only",
+  "summary": "The finding history works on the newest collection only, and the data check is fast again.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Run writes only the newest history",
+      "text": "A run now writes only the newest collection's finding history and reads only the one before it. Older collections are no longer checked again in every run."
+    },
+    {
+      "title": "History keeps the newest three collections",
+      "text": "The finding history keeps the newest collection and the two before it. Older collections, and collections whose history was never completely written, are removed in idle time in small paced steps that give way as soon as a run starts."
+    },
+    {
+      "title": "Faster, correct data check",
+      "text": "The data check reads its sample in a few requests instead of one per record. Its Defender for Cloud sample is now read correctly, so that source's result can change toward the correct one."
+    }
+  ]
+}

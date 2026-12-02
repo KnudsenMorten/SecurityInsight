@@ -38,14 +38,18 @@ function Get-SIUplinkCausesState {
                        'settings-unreachable', 'permission', 'missing-licence', 'out-of-memory', 'held-last-good', 'held-too-long',
                        # #1462 (Invardia 2026-11-28): the catch-all si-ra-0900 -- Invardia splits a cause of this class by report
                        # and text (reportCauseSignature, as PIM's pim-gen-0001), so one unknown failure never reopens another's
-                       'unclassified')
-    Actions        = @('none', 'fixed-in', 'support', 'customer')
+                       'unclassified',
+                       # framework UPDATE-NOW point 7 + 8.16 (Invardia 2026-11-30): the run a forced update cancelled (si-flow-1207)
+                       'force-cancelled')
+    Actions       = @('none', 'fixed-in', 'support', 'customer')
     # most severe first: a run that could not read its settings, rows that are missing, SecurityInsight's own defects, a
     # permission, the platform; then what does not apply (licence, data source) and last a count that was only higher
     # #711: out of memory is SecurityInsight's own defect (the run held more than it needed) -- ranked with the query defects
     # #902: a hold held too long ranks with the missing rows (count-less), a hold that is information only comes last
     Severity       = @{ 'settings-unreachable' = 1; 'count-less' = 2; 'held-too-long' = 2; 'out-of-memory' = 3; 'query-defect' = 4; 'unclassified' = 4; 'permission' = 5; 'platform-timeout' = 6
-                        'too-large' = 7; 'missing-column' = 8; 'missing-licence' = 9; 'no-data-source' = 10; 'count-more' = 11; 'held-last-good' = 12 }
+                        'too-large' = 7; 'missing-column' = 8; 'missing-licence' = 9; 'no-data-source' = 10; 'count-more' = 11; 'held-last-good' = 12
+                        # UPDATE-NOW point 7: a run a forced update cancelled -- information (the owner's order), ranked last
+                        'force-cancelled' = 13 }
     MaxReports     = 20
     DetailMax      = 500
     IdMax          = 60
@@ -68,7 +72,9 @@ function Get-SIUplinkCausesState {
                         # the classes' generic codes for the catalogue's rule "every class has one"
                         'held-last-good' = 'si-ra-0911'; 'held-too-long' = 'si-ra-0913'
                         # #1462: a failure nothing recognises -- its only code is the catch-all
-                        'unclassified' = 'si-ra-0900' }
+                        'unclassified' = 'si-ra-0900'
+                        # UPDATE-NOW point 7: the run a forced update cancelled
+                        'force-cancelled' = 'si-flow-1207' }
     # a failure whose cause is not recognised at all (the support worker escalates these for a human)
     UnknownCode    = 'si-ra-0900'
     # =================================================================================================================

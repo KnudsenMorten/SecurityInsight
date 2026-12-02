@@ -13,6 +13,158 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.68 — the finding history no longer holds the data sync
+
+### Fixes
+- **The data sync works on the newest data only.** It writes and builds the newest collection and reads the one before
+  it to show what changed. In 3.1.67 a check of all stored finding history ran in every run and could use up the
+  history step's time; that check no longer runs during the data sync.
+- **Clean-up of older data runs between runs.** Removing data past its retention, removing old tasks and old asset
+  details, and filling in values on older rows now happen when no run is active, in small steps that stop as soon as a
+  run starts. Vulnerabilities over time is now updated from the days with new events instead of being rebuilt every run.
+- The newest collection's results are the same as before, and older collections keep what is already stored. Pages,
+  trends, data out and tickets were never affected.
+
+## v3.1.67 — the finding history works on the newest collection only
+
+### Fixes
+- **A run now writes only the newest collection's finding history** and reads only the one before it. Older collections
+  are no longer checked again row by row in every run.
+- **The finding history keeps the newest collection and the two before it.** Older collections, and collections whose
+  history was never completely written, are removed in idle time, in small paced steps that give way as soon as a run
+  starts. They are never written again. The update itself removes nothing.
+- The finding history always follows the kept collections; the setting SI_Data_HistoryDays no longer applies.
+- **The data check reads its sample in a few requests instead of one per record**, so the check step is back to its
+  earlier time. Its Defender for Cloud sample is now read correctly: in 3.1.66 that one source was judged on a wrong
+  row, so its result can change, toward the correct one.
+- Every stored finding is the same as before.
+
+## v3.1.66 — the data sync finishes reliably and in about half the time
+
+### Fixes
+- **The data sync spent most of its time checking itself, and could hang there for hours.** It checked its finding
+  history against the stored rows row for row, rebuilt its remediation tasks a second time to compare them, and ran
+  several other self-checks in every run. These checks no longer run inside the data sync. One quick check remains:
+  the counts and checksums of the finding history must match the stored rows; when they do not, the stored rows are
+  shown and sent, as always, and the run says so plainly.
+- On installations where the history is completed in idle time, writing it stops early when its measured pace cannot
+  finish within this run, and goes on in idle time.
+- Every stored row is the same as before; only the time changed.
+
+### Checks moved out of the run
+- A run no longer checks its own results again in full. These checks are gone from the run: the finding history compared
+  with the stored rows, the duplicate checks, the comparisons of a quick build with a full one, the weekly full rebuilds, the
+  risk analysis bucket proof and the comparison of the Defender recommendation hand-off, and the data health check's full
+  read of every source.
+- The data health check now compares a count per source and reads a sample of records; it still holds data out when the
+  data does not add up.
+- These checks now run in SecurityInsight's tests before every release, and stay available on demand.
+- Their run messages are gone, and so are the settings SI_RA_BucketProof, SI_RA_BucketProofMaxRows and
+  SI_RA_DefenderFilterCompare; a value still set for them has no effect. Error codes are unchanged.
+
+3.1.65 was not released; its change (the history writing that stops early, above) ships in this release.
+
+This release also contains everything in 3.1.64.
+
+## v3.1.64 — the data sync looks rows up directly in more places
+
+### Fixes
+- **Parts of the data sync searched a whole working table for every row.** The finding history, the linked findings,
+  the remediation tasks, the duplicate check, the CI identifiers and the correlation suspects now
+  look rows up directly. Every stored row is the same as before; only the time changed.
+- The first data sync after this update builds the remediation tasks in full once, because how they are built
+  changed; the tasks are the same, and the next runs build only what changed again.
+
+This release also contains everything in 3.1.63.
+
+## v3.1.63 — a slow check of the finding history no longer holds up the data sync
+
+### Fixes
+- **The data sync could run for many hours on a small database.** Every run checks the finding history row for row
+  against the stored rows. On a small database that check could take hours, and the data sync waited for it. The check
+  now gets as long as the rest of the data sync has taken (at least 10 minutes), then goes on from where it stopped in
+  idle time or on the next run. The stored rows are shown and sent in the meantime, as always; nothing that is not yet
+  checked is ever shown.
+- If the history stays more than one run behind, the run now says so as a warning. An installation that is still
+  bringing its older history up to date may see this warning on several runs until it has caught up.
+
+This release also contains everything in 3.1.62.
+
+## v3.1.62 — a large installation's data sync no longer stalls on the issue rows
+
+### Fixes
+- **The data sync could run for hours on a large installation.** Updating the issue rows compared every stored row
+  with every new row of the collection. It now looks each row up directly. Every stored row is the same as before;
+  only the time changed.
+
+This release also contains everything in 3.1.61.
+
+## v3.1.61 — the data sync no longer repeats work, and shows its progress
+
+### Fixes
+- **The data sync took about twice as long as before.** Several parts of it repeated work or waited on small batches:
+  - the newest collection was prepared twice in one run; it is now prepared once;
+  - carrying a risk report's results from an earlier run looked for duplicates the slow way and in very small batches;
+    it now uses the table's index and batches sized by how fast each one goes;
+  - the remediation tasks read the same evidence again for every finding of a key, and their clean-up searched
+    the whole table on every batch; they now read each key once and clean up by key;
+  - the history of older collections was brought up to date during the nightly run; it now happens while the
+    installation is idle, and the nightly results are complete without it.
+  Every stored row and every report result is the same as before; only the time changed.
+- **A long data sync looked stuck.** It now writes a progress line every few minutes while it loads a collection,
+  carries report results, builds the remediation tasks and writes the finding history.
+
+This release also contains everything in 3.1.60.
+## v3.1.60 — an urgent update reaches every installation, and SecurityInsight sizes itself to what it uses
+
+### New
+- **An urgent update is applied at once.** When an update is marked urgent for your installation, the 15-minute check
+  cancels the run that is going, installs the update, reads the new version back and starts a full run. New runs wait
+  while this happens, never for more than six hours. An installation whose updates are switched off is not updated and
+  says so. If it cancelled a run and the update cannot be installed, a full run starts on the version you have, so the
+  cancelled run is replaced. If the update stops part way, the next check ends the wait and starts that run.
+- **One sizing rule for the jobs, the web app and the databases.** Jobs are sized to your tenant and grow one step by
+  themselves after a run that ran out of memory or came close to its limit; they shrink one step only after seven quiet
+  runs. The short 5- and 15-minute jobs run at 0.5 CPU / 1 GiB, the web app at 1 CPU / 2 GiB, and the AI assistant's
+  app runs only while AI is switched on. At a small installation, a database that stayed quiet for a full measured week
+  is lowered one tier, and the identity database runs at S0 at every size; a large installation's main database is never
+  changed. A size you set yourself always stays.
+- **Excluding an asset is easier.** An entry on the Exclusions page now also matches the asset's display name, an
+  application's id and the asset's id at each source, and an entry ending in `*` matches every name that starts with it.
+
+### Fixes
+- **A run that was started in another way showed as idle.** Your installation now reports a pipeline run as running
+  however it was started, and a run started without the installation's own settings stops at once and says why,
+  instead of running where the web app cannot see it.
+- **A first create could fail in a subscription where an Azure resource provider was not registered yet.**
+  SecurityInsight now registers the provider, waits until it is ready and tries once more; the update checks the
+  providers before it creates anything.
+- **Changing the web app's sign-in settings while a new version of the web app was still starting could leave the web
+  app unavailable.** The change now waits until the web app is fully ready, and restarts it once if a container cannot
+  start. The check after an update also gives a web app that is just waking up more time to answer.
+- **The support access and job request jobs started without a waiting request.** They now start only when a request
+  is waiting.
+- **The "New" badge on Help and What's new is blue,** like every other information badge. Red and amber stay for
+  things that need your action.
+- **A few database statements could fail on a value without the separator they look for.** They now handle it.
+## v3.1.59 — the data sync and the Detailed risk reports complete while an index is being built
+
+### Fixes
+- **The data sync could stop at an installation where an index of the finding table was being built in the background.**
+  An update pauses that build until the installation is idle again; while it was paused, the data sync's first check of
+  the table's columns was refused and the data sync stopped. That check now leaves
+  the table alone while the build is paused, and the data sync carries on. The last complete results stayed published meanwhile: no finding was shown as resolved, and nothing was removed.
+- **At one installation every Detailed risk report ended incomplete because the run could not collect them from the
+  workers that had built them.** The step that combines the workers' results now handles every result the same way.
+
+## v3.1.58 — the Detailed risk reports and the data sync complete again
+
+### Fixes
+- **The Detailed risk reports were not written on 3.1.57, and the data sync after them stopped with an error.** A change
+  in 3.1.57 asked the database for a locking mode that its finding table does not allow, so every Detailed report ended
+  incomplete; the step that keeps a report's last complete result then met a second fault and stopped the data sync.
+  Both are fixed. While a report was incomplete, its last complete result stayed published: no finding was shown as
+  resolved, and nothing was removed. The first run on 3.1.58 writes every report again.
 ## v3.1.57 — updates are checked twice a day, and the data sync of large installations is faster
 
 ### Fixes

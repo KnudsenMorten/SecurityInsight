@@ -9,8 +9,9 @@ using SI.Management.Web.Reports;
 namespace SI.Management.Web.Pages.Reports;
 
 /// <summary>
-/// The Exclusions editor (#275 G7): the global excluded asset tags, and per report the excluded CVEs, configuration ids,
-/// asset tags and the CVE minimum age -- as lists (add, remove, search) instead of raw JSON. The existing cfg.Document is
+/// The Exclusions editor (#275 G7): the global excluded asset tags and excluded assets (an asset id, application id or
+/// name, or a name prefix ending in *), and per report the excluded assets, CVEs, configuration ids, asset tags and the
+/// CVE minimum age -- as lists (add, remove, search) instead of raw JSON. The existing cfg.Document is
 /// read into the lists; a v2.2 file (RiskAnalysisGlobalExclusions.custom.json, &lt;Report&gt;.exclude(.custom).json) can be
 /// imported. Saved through THE existing document change (ChangeService.NewDocumentAsync -> Review &amp; commit), every
 /// other property of the document (notes) kept; an unchanged document is never staged, so it stays byte for byte.
@@ -24,6 +25,7 @@ public sealed class ExclusionsModel : ReportsPage
     [BindProperty] public string? Cves { get; set; }
     [BindProperty] public string? ConfigurationIds { get; set; }
     [BindProperty] public string? AssetTags { get; set; }
+    [BindProperty] public string? Assets { get; set; }
     [BindProperty] public int? CveMinAgeDays { get; set; }
     [BindProperty] public IFormFile? Upload { get; set; }
 
@@ -50,11 +52,11 @@ public sealed class ExclusionsModel : ReportsPage
 
     private void Fill(ExclusionLists l)
     {
-        Cves = string.Join("\n", l.Cves); ConfigurationIds = string.Join("\n", l.ConfigurationIds); AssetTags = string.Join("\n", l.AssetTags); CveMinAgeDays = l.CveMinAgeDays;
+        Cves = string.Join("\n", l.Cves); ConfigurationIds = string.Join("\n", l.ConfigurationIds); AssetTags = string.Join("\n", l.AssetTags); Assets = string.Join("\n", l.AssetList); CveMinAgeDays = l.CveMinAgeDays;
     }
 
     private static IReadOnlyList<string> Lines(string? s) => (s ?? "").Split('\n').Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
-    public ExclusionLists Draft => new(Lines(Cves), Lines(ConfigurationIds), Lines(AssetTags), CveMinAgeDays);
+    public ExclusionLists Draft => new(Lines(Cves), Lines(ConfigurationIds), Lines(AssetTags), CveMinAgeDays, Lines(Assets));
 
     public async Task OnGetAsync(CancellationToken ct)
     {
@@ -67,7 +69,7 @@ public sealed class ExclusionsModel : ReportsPage
     public static (string? Action, string? Body) Change(DocumentRow? current, ExclusionLists draft, bool global)
     {
         var body = ExclusionDocument.Write(current?.Body, draft, global);
-        var empty = draft.AssetTags.Count == 0 && (global || (draft.Cves.Count == 0 && draft.ConfigurationIds.Count == 0 && (draft.CveMinAgeDays ?? 0) == 0));
+        var empty = draft.AssetTags.Count == 0 && draft.AssetList.Count == 0 && (global || (draft.Cves.Count == 0 && draft.ConfigurationIds.Count == 0 && (draft.CveMinAgeDays ?? 0) == 0));
         if (current is null) return empty ? (null, null) : ("Set", body);
         if (ProJson.Same(body, current.Body)) return (null, null);
         var hasNotes = (ProJson.Parse(body) as System.Text.Json.Nodes.JsonObject)?.Any(p => !p.Key.StartsWith('_')) == true;
@@ -105,9 +107,9 @@ public sealed class ExclusionsModel : ReportsPage
         using (var r = new StreamReader(Upload.OpenReadStream(), Encoding.UTF8, detectEncodingFromByteOrderMarks: true)) text = await r.ReadToEndAsync(ct);
         if (ProJson.Parse(text) is not System.Text.Json.Nodes.JsonObject) { Messages.Add("Not imported: the file is not a JSON object"); Edited = true; return Page(); }
         var l = ExclusionDocument.Read(text);
-        Fill(Global ? new ExclusionLists([], [], l.AssetTags, null) : l);
+        Fill(Global ? new ExclusionLists([], [], l.AssetTags, null, l.AssetList) : l);
         Edited = true;
-        Messages.Add($"Imported {Upload.FileName}: {l.Cves.Count} CVE(s), {l.ConfigurationIds.Count} configuration id(s), {l.AssetTags.Count} tag(s). Nothing is saved until you stage it and commit.");
+        Messages.Add($"Imported {Upload.FileName}: {l.Cves.Count} CVE(s), {l.ConfigurationIds.Count} configuration id(s), {l.AssetTags.Count} tag(s), {l.AssetList.Count} asset(s). Nothing is saved until you stage it and commit.");
         return Page();
     }
 }

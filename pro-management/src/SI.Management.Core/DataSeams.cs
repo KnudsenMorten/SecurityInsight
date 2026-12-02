@@ -84,15 +84,20 @@ public sealed class SqlReader : ISqlReader
             ApplicationIntent = ApplicationIntent.ReadOnly,
             ConnectTimeout = 30,
             CommandTimeout = Math.Max(0, o.QueryTimeoutSeconds),   // #881 no ceiling of our own (0 = none)
+            ApplicationName = SqlApplicationName.People,
         }.ConnectionString;
+        // owner 2026-12-01 "i want both": a person's read and the web app's own timers carry different names (SqlApplicationName)
+        _backgroundConnectionString = new SqlConnectionStringBuilder(_connectionString) { ApplicationName = SqlApplicationName.Background }.ConnectionString;
     }
+
+    private readonly string _backgroundConnectionString;
 
     public string SourceName => "Azure SQL";
 
     public async Task<IReadOnlyList<DataRow>> QueryAsync(string sql, IReadOnlyDictionary<string, object?> parameters, CancellationToken ct)
     {
         SqlGuard.AssertReadOnly(sql);
-        await using var cn = new SqlConnection(_connectionString)
+        await using var cn = new SqlConnection(SqlApplicationName.Current == SqlApplicationName.Background ? _backgroundConnectionString : _connectionString)
         {
             AccessTokenCallback = async (_, token) =>
             {

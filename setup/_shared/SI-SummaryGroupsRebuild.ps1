@@ -19,7 +19,10 @@
         going finishes first), then the pipeline job takes it on its next wake-up (every 5 minutes);
       * a pipeline run, the Deliver stage or a data sync already waiting -> nothing is queued (that run writes them);
       * the install runs its jobs on their own schedules (Operations > Jobs: Schedules), or the pipeline has no data sync
-        step -> nothing is queued; the data sync's next run writes them (said).
+        step -> nothing is queued; the data sync's next run writes them (said);
+      * #1520 (b) THE FOLD: a FULL pipeline run follows this update (the forced update starts one right after it,
+        SI_UPDATE_FULL_RUN_FOLLOWS = 1) -> nothing is queued; that run's data sync writes them (said). A one-step run never
+        stands in for the full pipe.
     One plain line in the update log. Never fails the update. PURE planning (Get-SISummaryGroupsRebuildPlan) over two SQL
     seams (the data database, the Pro database).
 #>
@@ -72,10 +75,11 @@ function Get-SISummaryGroupsRebuildPlan {
         PURE. -Stale: collections written from another definition (-1 = no Summary views in the database yet); -Mode / -DefinitionJson:
         the stored pipeline (empty = none stored: the default pipeline over the installed jobs); -Queued: the waiting requests
         (Scope, Target); -HasQueue: cfg.PipelineQueue exists; -DataSyncInstalled: the install has the data sync job.
-        Returns @{ Action = none | schedules | no-step | no-queue | already | queue; Stale; Lines }.
+        -FullRunFollows: a full pipeline run follows this update (#1520 (b)) -- its data sync writes them, nothing is queued.
+        Returns @{ Action = none | schedules | no-step | no-queue | already | folded | queue; Stale; Lines }.
     #>
     param([int]$Stale = 0, [string]$Mode = '', [string]$DefinitionJson = '', [AllowEmptyCollection()][object[]]$Queued = @(),
-          [bool]$HasQueue = $true, [bool]$DataSyncInstalled = $true)
+          [bool]$HasQueue = $true, [bool]$DataSyncInstalled = $true, [switch]$FullRunFollows)
     $n = [Math]::Max(0, $Stale)
     $what = '{0} collection(s) hold Summary views from the previous version' -f $n
     $out = { param($a, $l) [pscustomobject]@{ Action = $a; Stale = $n; Lines = @($l | Where-Object { $_ }) } }
@@ -90,6 +94,9 @@ function Get-SISummaryGroupsRebuildPlan {
     if (-not $HasQueue) {
         return (& $out 'no-queue' ('summary views: {0} -- the pipeline''s queue is not in the database yet, so nothing is queued; the next data sync writes them again' -f $what))
     }
+    if ($FullRunFollows) {
+        return (& $out 'folded' ('summary views: {0} -- the full pipeline run that starts right after this update writes them again; no separate data sync is queued' -f $what))
+    }
     if (@($Queued | Where-Object { $_ -and (Test-SISummaryGroupsRebuildCovered $_) }).Count) {
         return (& $out 'already' ('summary views: {0} -- a data sync already waits in the queue and writes them again' -f $what))
     }
@@ -100,11 +107,12 @@ function Invoke-SISummaryGroupsRebuild {
     <#
         -DataSql / -Sql: { param($Query, $Params, $Mode) } over the data database and the Pro database ('reader' -> rows);
         -Hash: the shipped definition's hash (Get-SISummaryGroupingDefinition .Hash); -DataSyncInstalled: the install has the
-        data sync job. -WhatIf: the plan only. Never throws. Returns @{ Action = none | schedules | no-step | no-queue | already
+        data sync job. -WhatIf: the plan only. -FullRunFollows: a full pipeline run follows this update (#1520 (b), the fold:
+        nothing is queued). Never throws. Returns @{ Action = none | schedules | no-step | no-queue | already | folded
         | queued | plan | failed; Lines }.
     #>
     param([Parameter(Mandatory)][scriptblock]$DataSql, [Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][string]$Hash,
-          [bool]$DataSyncInstalled = $true, [switch]$WhatIf)
+          [bool]$DataSyncInstalled = $true, [switch]$WhatIf, [switch]$FullRunFollows)
     $rows = { param($r) @($r | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }) }
     $val = { param($o, $n) if ($null -eq $o) { return $null }; $p = $o.PSObject.Properties[$n]; if ($p -and $null -ne $p.Value -and -not ($p.Value -is [DBNull])) { $p.Value } else { $null } }
     try {
@@ -115,7 +123,7 @@ function Invoke-SISummaryGroupsRebuild {
         $p = @(& $rows (& $Sql (Get-SISummaryGroupsRebuildSql -Name Pipeline) @{} 'reader'))
         $flow = @($p | Where-Object { [string]$_.Kind -eq 'flow' })[0]
         $plan = Get-SISummaryGroupsRebuildPlan -Stale $stale -Mode ([string](& $val $flow 'Scope')) -DefinitionJson ([string](& $val $flow 'Target')) `
-            -Queued @($p | Where-Object { [string]$_.Kind -eq 'queued' }) -HasQueue ($flow -and [int](& $val $flow 'HasQueue') -eq 1) -DataSyncInstalled $DataSyncInstalled
+            -Queued @($p | Where-Object { [string]$_.Kind -eq 'queued' }) -HasQueue ($flow -and [int](& $val $flow 'HasQueue') -eq 1) -DataSyncInstalled $DataSyncInstalled -FullRunFollows:$FullRunFollows
         if ($plan.Action -ne 'queue') { return [pscustomobject]@{ Action = $plan.Action; Lines = $plan.Lines } }
         if ($WhatIf) { return [pscustomobject]@{ Action = 'plan'; Lines = @($plan.Lines | ForEach-Object { $_ -replace 'is queued now', 'would be queued (re-run with -Apply)' }) } }
         if (-not (Get-Command -Name Get-SIPipelineSqlText -ErrorAction SilentlyContinue)) { throw 'the pipeline''s queue statement is not loaded' }

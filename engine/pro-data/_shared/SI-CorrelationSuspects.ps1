@@ -273,6 +273,7 @@ DELETE FROM #n WHERE LEN(Short) < 2;
 -- generic names never make CIs one machine; a placeholder name is its own rule
 DELETE n FROM #n n WHERE EXISTS (SELECT 1 FROM OPENJSON(@Generic) g WHERE n.Short LIKE g.[value] COLLATE DATABASE_DEFAULT OR n.Nm LIKE g.[value] COLLATE DATABASE_DEFAULT)
                       OR EXISTS (SELECT 1 FROM OPENJSON(@Placeholder) p WHERE n.Short = p.[value] COLLATE DATABASE_DEFAULT OR n.Nm = p.[value] COLLATE DATABASE_DEFAULT);
+CREATE CLUSTERED INDEX CX_n ON #n (Short);
 ;WITH grp AS (
     SELECT n.Short, COUNT(DISTINCT n.CiId) AS Cis, COUNT(DISTINCT NULLIF(n.Suffix, N'')) AS Suffixes
     FROM #n n GROUP BY n.Short
@@ -307,7 +308,7 @@ CREATE TABLE #az (CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KE
     FROM sidata.CiLink l JOIN #c x ON x.CiId = l.CiId
     WHERE l.Provider IN (N'azure', N'mdc') AND ISNULL(l.RecordType, N'') <> N'child_resource' AND l.NativeId LIKE N'/subscriptions/%/providers/%/%/%'),
 t AS (
-    SELECT a.CiId, LEFT(a.Rest, CHARINDEX(N'/', a.Rest + N'/', CHARINDEX(N'/', a.Rest + N'/') + 1) - 1) AS AzType FROM a)
+    SELECT a.CiId, LEFT(a.Rest, IIF(CHARINDEX(N'/', a.Rest + N'//', CHARINDEX(N'/', a.Rest + N'/') + 1) > 1, CHARINDEX(N'/', a.Rest + N'//', CHARINDEX(N'/', a.Rest + N'/') + 1) - 1, 0)) AS AzType FROM a)
 INSERT #az (CiId, AzType, IsVm)
 SELECT t.CiId, MIN(t.AzType), MAX(CASE WHEN t.AzType IN (N'microsoft.compute/virtualmachines', N'microsoft.hybridcompute/machines') THEN 1 ELSE 0 END)
 FROM t WHERE t.AzType LIKE N'microsoft.%/%' GROUP BY t.CiId;

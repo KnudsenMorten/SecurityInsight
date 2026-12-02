@@ -353,6 +353,17 @@ function Invoke-SIInstallSqlScriptAfterAdmin {
         -WaitSec 300 -StepSec 30 -WindowSec 900
 }
 
+function ConvertTo-SIInstallAlwaysOnText {
+    <# PURE (WEBAPP-ONDEMAND-1). The install parameter webAppAlwaysOn as Deploy-SIManagement's -WebAppAlwaysOn: 'true' | 'false',
+       '' when it was not given (the product's default applies). #>
+    param([System.Collections.IDictionary]$Values)
+    if (-not $Values -or -not $Values.Contains('webAppAlwaysOn') -or $null -eq $Values['webAppAlwaysOn'] -or "$($Values['webAppAlwaysOn'])".Trim() -eq '') { return '' }
+    $t = "$($Values['webAppAlwaysOn'])".Trim().ToLowerInvariant()
+    if ($t -in @('true', '1', 'yes', 'on', '$true')) { return 'true' }
+    if ($t -in @('false', '0', 'no', 'off', '$false')) { return 'false' }
+    ''
+}
+
 function Get-SIInstallSqlTier {
     <#
         #507: the size the Pro databases are created at. The tenant's directory counts (Graph $count: users, groups, service
@@ -369,7 +380,10 @@ function Get-SIInstallSqlTier {
             if ($null -ne $r -and [long]::TryParse(("$r" -replace '[^\d]', ''), [ref]$n)) { $counts[$k.N] = $n } else { $counts = $null; break }
         } catch { $counts = $null; break }
     }
-    Get-SISqlDatabaseTier -Objects (Get-SISqlTierObjectCount -Counts $counts)
+    # #1510 (owner 2026-11-29): by tenant size -- a small tenant's Pro database S2, any other (or one not counted) S3; the
+    # identity database S0. The same rule the update uses (setup\_shared\SI-SizingRule.ps1 Get-SISizingTenantBand)
+    $band = if (Get-Command -Name Get-SISizingTenantBand -ErrorAction SilentlyContinue) { Get-SISizingTenantBand -Counts $counts } else { 'unknown' }
+    Get-SISqlDatabaseTier -Objects (Get-SISqlTierObjectCount -Counts $counts) -Band $band
 }
 
 function Invoke-SIInstallSqlTierRestCall {
@@ -1212,7 +1226,8 @@ function Get-SIInstallDataStepTable {
             $sqlRest = { param([string]$Method, [string]$Uri, $Body, [string]$Resource, [hashtable]$Headers) Invoke-SIInstallSqlTierRestCall -Ctx $__siSqlTierCtx -Method $Method -Uri $Uri -Body $Body -Resource $Resource -Headers $Headers }
             try {
                 $up = Invoke-SISqlTierUpgrade -Rest $sqlRest -SubscriptionId $sub -ResourceGroup $n.ResourceGroup -ServerFqdns @(('{0}.database.windows.net' -f $n.SqlServer)) `
-                        -DatabaseNames @($script:SIInstallProDatabase) -LedgerDatabaseNames @($script:SIInstallLedgerDatabase) -Objects (Get-SIInstallSqlTier -Ctx $ctx).Objects
+                        -DatabaseNames @($script:SIInstallProDatabase) -LedgerDatabaseNames @($script:SIInstallLedgerDatabase) -Objects (Get-SIInstallSqlTier -Ctx $ctx).Objects `
+                        -Edition $(if ([string]$ctx.Edition -eq 'pro') { 'pro' } else { 'community' })
                 foreach ($x in @($up.Results)) { if ($x.Database -and $x.Action -ne 'keep') { $sizes.Add(($x.Line -replace '^SQL database size: ', '')) } }
             } catch { $sizes.Add(('the size of the existing databases was not checked ({0}) -- the next update checks it' -f $_.Exception.Message)) }
         }
@@ -1479,6 +1494,8 @@ function Get-SIInstallDataStepTable {
             # virtual network only -- there is no public address; "Internal" would be reachable from nowhere
             SqlAllowAzureServices = (-not [bool]$v['privateNetwork']); GrantSql = $true; Ingress = $(if ([bool]$v['privateNetwork']) { 'External' } elseif ([string]$v['webAppAccess'] -eq 'internal') { 'Internal' } else { 'External' })
             JobsResourceGroup = $n.ResourceGroup; Apply = $true
+            # WEBAPP-ONDEMAND-1: the install parameter webAppAlwaysOn -> the web app's minimum replicas + its tag invardia-webapp-alwayson
+            WebAppAlwaysOn = (ConvertTo-SIInstallAlwaysOnText -Values $v)
             # CR5 step 1 (#655): the components' names from the install's names table, never a literal in this step
             AppName = (Get-SISetupComponentName -Names $n -Key WebApp); IdentityName = (Get-SISetupComponentName -Names $n -Key WebIdentity)
             McpAppName = (Get-SISetupComponentName -Names $n -Key McpApp); McpIdentityName = (Get-SISetupComponentName -Names $n -Key McpIdentity)

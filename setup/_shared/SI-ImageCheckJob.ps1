@@ -13,8 +13,10 @@
     THE JOB IS A SECOND SCHEDULE OF THE UPDATER, not a new program: the SAME image (si-updater), the SAME identity, registry
     pull identity and Key Vault references as caj-si-updater, the same environment -- plus SI_UPDATER_MODE = image-check and
     SI_UPDATER_JOB_NAME = the updater job (so every part the update names is the updater's). No new right is given: it can
-    do exactly what the updater can, and in this mode does less. Its size is the floor (2 CPU / 4 GiB -- the images are
-    built by the registry, not in the job); one replica, no retry; it runs at most 2 hours.
+    do exactly what the updater can, and in this mode does less. Its size is 0.5 CPU / 1 GiB (#1510, a tiny 15-minute job --
+    the images are built by the registry, not in the job; the sizing rule's guard raises it after an out-of-memory run and
+    that size, or the customer's override tag, is kept here); one replica, no retry; it runs at most 2 hours. It also runs the
+    sizing rule's AUTO-RAISE GUARD every 15 minutes (container\updater\_shared\SI-UpdaterImageCheck.ps1).
 
     KEPT PRESENT (new installs and existing ones alike, read back): setup\Install-SIUpdaterJob.ps1 makes it with the updater;
     the release's update script (setup\Invoke-SIContainerUpdate.ps1, step 9c) and every updater run
@@ -25,6 +27,8 @@
 
 # #1413: only live identities are carried into the job (Read-SILiveIdentities / Select-SILiveIdentityKeys)
 if (-not (Get-Command -Name Select-SILiveIdentityKeys -ErrorAction SilentlyContinue)) { $__siLiF = Join-Path $PSScriptRoot 'SI-LiveIdentities.ps1'; if (Test-Path -LiteralPath $__siLiF) { . $__siLiF } }
+# #1510: the sizing rule's kept size (an auto-raise, the customer's override tag) -- Get-SISizingKeptSize
+if (-not (Get-Command -Name Get-SISizingKeptSize -ErrorAction SilentlyContinue)) { $__siSrF = Join-Path $PSScriptRoot 'SI-SizingRule.ps1'; if (Test-Path -LiteralPath $__siSrF) { . $__siSrF } }
 
 function Get-SIImageCheckJobNames {
     <# PURE. The job's fixed names and values (a function: a caller that dot-sources this file inside a function sees it). #>
@@ -39,8 +43,10 @@ function Get-SIImageCheckJobNames {
         SpecTag   = 'si-image-check-spec'
         AppApi    = '2025-07-01'
         RunLimit  = 7200                # seconds: an image-only swap (the registry builds + the swap) fits well inside
-        Cpu       = 2.0
-        Memory    = '4Gi'
+        # #1510 (owner 2026-11-29): a tiny 15-minute job, 0.5 CPU / 1 GiB (the images are built by the registry, not in the job);
+        # an out-of-memory run raises it one step by itself (the sizing rule's guard) and that size is kept here
+        Cpu       = 0.5
+        Memory    = '1Gi'
     }
 }
 
@@ -76,8 +82,16 @@ function Get-SIImageCheckJobBody {
     #>
     # -LiveIdentities (#1413): Read-SILiveIdentities (setup\_shared\SI-LiveIdentities.ps1) -- an identity of the resource group
     # that no longer exists is not carried; not given / not read = every identity, as before
-    param($UpdaterJob, [string]$UpdaterName = 'caj-si-updater', $LiveIdentities = $null)
+    # -CurrentJob (#1510): the job as it is now -- the size the sizing rule gave it (its mark si-sizing) or the customer's override
+    # tag is KEPT, and those tags are carried into the new body (a PUT replaces the tags)
+    param($UpdaterJob, [string]$UpdaterName = 'caj-si-updater', $LiveIdentities = $null, $CurrentJob = $null)
     $n = Get-SIImageCheckJobNames
+    $sizeCpu = $n.Cpu; $sizeMem = $n.Memory; $carryTags = [ordered]@{}
+    if ($CurrentJob -and (Get-Command -Name Get-SISizingKeptSize -ErrorAction SilentlyContinue)) {
+        $ks = Get-SISizingKeptSize -Job $CurrentJob
+        if ($ks) { $sizeCpu = [double]$ks.Cpu; $sizeMem = [string]$ks.Memory }
+        foreach ($tn in @((Get-SISizingConfig).OverrideTag, (Get-SISizingConfig).StateTag)) { $tv = Get-SISizingTag -Resource $CurrentJob -Name $tn; if ($tv) { $carryTags[$tn] = $tv } }
+    }
     $no = { param($p) [pscustomobject]@{ Ok = $false; Body = $null; Image = ''; Problem = $p } }
     if (-not $UpdaterJob) { return (& $no ('the updater job {0} is not there' -f $UpdaterName)) }
     $c0 = @(Get-SIImageCheckProp $UpdaterJob @('properties', 'template', 'containers'))[0]
@@ -121,6 +135,7 @@ function Get-SIImageCheckJobBody {
         $uaKeys = @($sel.Keep); $idLines = @($sel.Lines)
     }
     $tags = [ordered]@{ product = 'securityinsight' }; $tags[$n.TagName] = $n.TagValue
+    foreach ($k in @($carryTags.Keys)) { $tags[$k] = $carryTags[$k] }
     $c = [ordered]@{
         triggerType = 'Schedule'; replicaTimeout = $n.RunLimit; replicaRetryLimit = 0
         scheduleTriggerConfig = [ordered]@{ cronExpression = $n.Cron; parallelism = 1; replicaCompletionCount = 1 }
@@ -136,7 +151,7 @@ function Get-SIImageCheckJobBody {
     $body.properties = [ordered]@{
         environmentId = $envId
         configuration = $c
-        template = [ordered]@{ containers = @([ordered]@{ name = $n.Container; image = $image; resources = [ordered]@{ cpu = $n.Cpu; memory = $n.Memory }; env = $env.ToArray() }) }
+        template = [ordered]@{ containers = @([ordered]@{ name = $n.Container; image = $image; resources = [ordered]@{ cpu = $sizeCpu; memory = $sizeMem }; env = $env.ToArray() }) }
     }
     $tags[$n.SpecTag] = Get-SIImageCheckJobFingerprint -Body $body
     [pscustomobject]@{ Ok = $true; Body = $body; Image = $image; Problem = ''; IdentityLines = [string[]]$idLines }
@@ -198,10 +213,10 @@ function Invoke-SIImageCheckJobEnsure {
         $upd = & $Arm 'GET' ('{0}/{1}' -f $base, $UpdaterJob) $null
         $live = $null
         if ($Rest -and (Get-Command -Name Read-SILiveIdentities -ErrorAction SilentlyContinue)) { $live = Read-SILiveIdentities -Rest $Rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
-        $plan = Get-SIImageCheckJobBody -UpdaterJob $upd -UpdaterName $UpdaterJob -LiveIdentities $live
-        if (-not $plan.Ok) { return (& $res $true 'not-ready' ('the image check job {0}: {1} -- checked again at the next update' -f $n.Job, $plan.Problem)) }
         $path = '{0}/{1}' -f $base, $n.Job
         $cur = & $Arm 'GET' $path $null
+        $plan = Get-SIImageCheckJobBody -UpdaterJob $upd -UpdaterName $UpdaterJob -LiveIdentities $live -CurrentJob $cur
+        if (-not $plan.Ok) { return (& $res $true 'not-ready' ('the image check job {0}: {1} -- checked again at the next update' -f $n.Job, $plan.Problem)) }
         if ($cur -and (Test-SIImageCheckJobReadBack -Job $cur -Body $plan.Body).Ok) { return (& $res $true 'kept' ('the image check job {0} is there as it must be (every 15 minutes, ''{1}'' UTC; read back)' -f $n.Job, $n.Cron)) }
         if ($WhatIf) { return (& $res $true 'plan' ('the image check job {0} would be {1}: every 15 minutes (''{2}'' UTC), the updater''s image, identity and settings, image-only releases of its ring only (re-run with -Apply)' -f $n.Job, $(if ($cur) { 'brought up to date' } else { 'made' }), $n.Cron)) }
         $null = & $Arm 'PUT' $path $plan.Body

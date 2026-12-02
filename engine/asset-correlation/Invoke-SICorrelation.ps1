@@ -157,6 +157,19 @@ if ([string]::IsNullOrWhiteSpace($logRoot)) {
     $logRoot = Join-Path $PSScriptRoot '..\..\logs'
 }
 $localRunStart = Get-SILocalEngineRunStart -Engines @($engineTables.Keys) -LogRoot $logRoot
+# 3.1.66 CORRECTNESS: in a container there are no launcher transcripts -- the records-published marks of the collections
+# in parts say which collection each engine must show (Get-SICorrelationRecordsExpectation); one that never comes is said
+# once, the engine's last published collection is used and the run is marked (below, $corrRecordsMissing)
+$corrRecordsMissing = @()
+if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_StorageAccount) -and (Get-Command -Name Get-SICorrelationRecordsExpectation -ErrorAction SilentlyContinue)) {
+    try {
+        if (-not (Get-Command -Name Read-SICollectRecordsMarker -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) '_shared\SI-CollectParts.ps1') }
+        $__crExp = Get-SICorrelationRecordsExpectation -Store (New-SICollectBlobStore -Account ([string]$global:SI_StorageAccount)) -Engines @($engineTables.Keys) -Log { param($m) Write-CorrWarn $m }
+        if ($__crExp.Why) { Write-CorrWarn $__crExp.Why }
+        foreach ($__e in @($__crExp.Expect.Keys)) { if (-not $localRunStart.ContainsKey($__e) -or [datetime]$__crExp.Expect[$__e] -gt [datetime]$localRunStart[$__e]) { $localRunStart[$__e] = [datetime]$__crExp.Expect[$__e] } }
+        $corrRecordsMissing = @($__crExp.Missing) + @($__crExp.Failed)
+    } catch { Write-CorrWarn ("correlation: the collections' records marks could not be read ({0}) -- the freshness wait works as before" -f $_.Exception.Message) }
+}
 if ($localRunStart.Count -gt 0) {
     Write-CorrInfo ("  local run history: {0}" -f (($localRunStart.GetEnumerator() | Sort-Object Name | ForEach-Object { '{0} {1:HH:mm}Z' -f $_.Key, $_.Value }) -join ' · '))
 }
@@ -167,6 +180,8 @@ if ($localRunStart.Count -gt 0) {
 # tenant size. Without a database, or with one the updater has not updated (no sidata.CorrInput), the whole-snapshot path
 # below runs as before -- and says so, as a warning of the run.
 $corrIssues = New-Object System.Collections.Generic.List[object]
+# 3.1.66: a collection whose records were not published marks the run (correlated on its last published collection)
+foreach ($__e in @($corrRecordsMissing)) { $corrIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('the records of {0}''s newest collection were not published -- the map was built from its last published collection' -f $__e) }) }
 $pagedSql = $null
 if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_ProSqlServer) -and -not [string]::IsNullOrWhiteSpace([string]$global:SI_ProSqlDatabase)) {
     try {

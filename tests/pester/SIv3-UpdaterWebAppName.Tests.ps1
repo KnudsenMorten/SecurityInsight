@@ -747,7 +747,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
         $u | Should -Not -Match 'Invoke-SIUpdaterFromCommunity' -Because 'one update client for both editions (PRO-COMMUNITY-SAME)'
         $u | Should -Match '(?s)\$rcInvardia = \(Invoke-SIUpdaterFromInvardia .*?Invoke-SIUpdaterWebAppStepsAfter -Rc \$rcInvardia .*?return \$rcInvardia'
-        $u | Should -Match "ValidateSet\([^)]*'SignInAppOwner', 'WebAppName'\)"
+        $u | Should -Match "ValidateSet\([^)]*'SignInAppOwner', 'WebAppName'(, 'Sizing')?\)" -Because 'the sizing rule''s record (#1510) may follow them'
         Mock Invoke-SIUpdaterWebAppSteps { $script:Calls.Add('STEPS') }
         Mock Write-UpdLog { $script:Logged.Add($m) }
         Invoke-SIUpdaterWebAppStepsAfter -Rc 1 -Env @{} -SubscriptionId 'sub' -ResourceGroup 'rg'

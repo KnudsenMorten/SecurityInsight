@@ -86,6 +86,7 @@
     { "key": "sqlAdminGroupId", "page": "database", "label": "Entra group that administers the database (object id, optional)", "type": "guid",
       "help": "Empty = you (the person running the install) become its administrator; when the install runs as an application (the Invardia Support app), that application does." },
     { "key": "webApp",         "page": "database", "label": "Install the SecurityInsight web app", "type": "bool", "default": true },
+    { "key": "webAppAlwaysOn", "page": "database", "label": "Web app runs around the clock (off = it starts when someone opens it)", "type": "bool", "default": true, "showIf": { "webApp": true } },
     { "key": "webAppAccess",   "page": "database", "label": "Web app access", "type": "enum", "default": "external", "showIf": { "webApp": true },
       "options": [ { "value": "external", "label": "From the internet, behind Entra sign-in (add Conditional Access)" },
                    { "value": "internal", "label": "From your network only" } ] },

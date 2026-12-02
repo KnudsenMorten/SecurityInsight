@@ -3,9 +3,19 @@
     SECURITYINSIGHT PRO -- the data health cycle behind seams (the reads, the database, the clock, the random pick, the
     telemetry), so the whole cycle is tested on fixtures. The real reads are wired in ..\Invoke-SIDataHealth.ps1.
 
-    -Sources: a hashtable of scriptblocks, one per source id of Get-SIDataHealthSourceCatalog, each returning the source's
-    records as @{ Key ('<provider>:<id>', lower-case); Name; Created; Values = @{ <source field> = value } }. A source that
-    THROWS (or one left out) is NOT CHECKED with the reason -- never "ok".
+    -Sources (RUN-WEIGHT-1, 2026-12-01 -- no source is listed whole any more): a hashtable, one entry per source id of
+    Get-SIDataHealthSourceCatalog, each @{
+        Count = { param($NewestCollection) } -> how many records the source holds (its own cheap count: Graph $count, a
+                Resource Graph count, an advanced hunting count -- never a listing); used only when the collection recorded
+                no count of its own (Get-SIDataHealthProducerCount). $null or a throw = the count cannot be read.
+        ById  = { param([string[]]$Keys) } -> the records of those keys the source still holds, as @{ Key ('<provider>:<id>',
+                lower-case); Name; Created; Modified; Values = @{ <source field> = value } } -- or @{ Rows; Failed = the keys
+                whose read failed }. A key the source does not answer for (deleted since) is simply not in the rows.
+        AdjustProducer (optional) = { param([long]$Count) } -> the producer's count in the collection's scope (Entra apps:
+                Microsoft's own service principals off unless SI_IncludeFirstPartySpns). }
+    A source whose count or sample cannot be read (a throw), or one left out, is NOT CHECKED with the reason -- never "ok".
+    -SampleSize: how many stored records per source are read by id (default 50, Get-SIDataHealthSampleSize); also the
+    devices of check (b).
     -Defender: { param([string[]]$MdeIds) } -> MdeId -> the CVEs (ids, or @{ Cve; LastModified; Published }; a machine whose read failed: $null). Left out = check (b)
     and the 'vulnerabilities' source are not checked.
     -Invoke: the Pro database (stored records, the population of (b), the state, the writes).
@@ -31,6 +41,8 @@ function Invoke-SIDataHealthCycle {
           [int[]]$StoredReadWaits = @(15, 60), [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
           # #1201: what the check judged and why it ran (Get-SIDataHealthJudged) -- kept in the cycle's summary; $null = not said
           [AllowNull()]$Judged,
+          # RUN-WEIGHT-1: the fixed sample per source (and of check (b)'s devices) -- a parameter, never a cap in a path that scales
+          [int]$SampleSize = 50,
           [scriptblock]$Log = { param($level, $msg) Write-Host ("[{0}] {1}" -f $level, $msg) })
     $margins = Get-SIDataHealthMargins -Globals $Globals
     $results = New-Object System.Collections.Generic.List[object]
@@ -41,42 +53,83 @@ function Invoke-SIDataHealthCycle {
     $script:dhSeedN = 0
     $addResult = {
         # $drift (#747): the part of missing + mismatches explained by a change in the source after the collection
-        param($kind, $name, $label, $sampled, $found, $missing, $mism, $margin, $verdict, $reason, $drift = 0)
+        # $allowed (RUN-WEIGHT-1): the margin of a source judged by its count (Get-SIDataHealthSourceJudgement); $null = of $sampled
+        param($kind, $name, $label, $sampled, $found, $missing, $mism, $margin, $verdict, $reason, $drift = 0, $allowed = $null)
+        if ($null -eq $allowed) { $allowed = Get-SIDataHealthAllowed -Sampled ([long]$sampled) -Margin $margin }
         $results.Add([pscustomobject]@{ Kind = $kind; Name = $name; Label = $label; Sampled = [long]$sampled; Found = [long]$found; Missing = [long]$missing
             FieldMismatches = [long]$mism; Drift = [long]$drift; Margin = $margin; MarginPercent = [double]$margin.Percent; MarginMinimum = [int]$margin.Minimum
-            Allowed = (Get-SIDataHealthAllowed -Sampled ([long]$sampled) -Margin $margin); Verdict = $verdict; Reason = [string]$reason })
+            Allowed = [long]$allowed; Verdict = $verdict; Reason = [string]$reason })
     }
     $joinWhy = { param($a, $b) @(@([string]$a, [string]$b) | Where-Object { $_ }) -join '; ' }
     $canRead = [bool]$Invoke
-    # ---------------- (a) collections ----------------
+    # ---------------- (a) collections: the COUNT + a fixed SAMPLE read by id (RUN-WEIGHT-1) ----------------
+    # the counts the collections recorded when they read the sources -- read once; none / unreadable = each source's own count
+    $mark = $null
+    if ($canRead) { try { $mr = @(Read-SIDataHealthRows -Invoke $Invoke -Sql (Get-SIDataHealthProducerMarkSql)) | Select-Object -First 1; $mark = ConvertFrom-SIDataHealthProducerMark ([string](Get-SIDataHealthItem $mr 'Value')) } catch { $mark = $null } }
     foreach ($s in (Get-SIDataHealthSourceCatalog)) {
         if ($s.Id -eq 'vulnerabilities') { continue }
         $m = $margins[$s.Id]
         if (-not $Sources.ContainsKey($s.Id) -or $null -eq $Sources[$s.Id]) { & $addResult 'source' $s.Id $s.Label 0 0 0 0 $m 'not-used' ('the source {0} is not configured for the check' -f $s.Label); continue }
         if (-not $canRead) { & $addResult 'source' $s.Id $s.Label 0 0 0 0 $m 'not-checked' 'no Pro database -- the newest collection cannot be read'; continue }
+        $seam = $Sources[$s.Id]
         try {
-            $feed = @(Read-SIDataHealthRows -Invoke $Invoke -Sql (Get-SIDataHealthNewestFeedSql) -Params @{ Provider = $s.Provider; RecordType = $s.RecordType }) | Select-Object -First 1
+            $types = ConvertTo-SIDataHealthJsonArray -Items @($s.StoredTypes)
+            $feed = @(Read-SIDataHealthRows -Invoke $Invoke -Sql (Get-SIDataHealthFeedCountSql) -Params @{ Provider = $s.Provider; RecordTypes = $types; ActiveDays = [int]$s.ActiveDays }) | Select-Object -First 1
             $newest = Get-SIDataHealthItem $feed 'CollectionTime'
             $storedCount = 0L; $sc = Get-SIDataHealthItem $feed 'Records'; if ($null -ne $sc -and "$sc" -match '^\d+$') { $storedCount = [long]"$sc" }
-            $rows = @(& $Sources[$s.Id] | Where-Object { $null -ne $_ })
+            # THE COUNT: the producer's (the collection's own, same collection), else the source's own cheap count
+            $count = Get-SIDataHealthProducerCount -Source $s -Mark $mark -NewestCollection $newest
+            $countFrom = 'the collection''s own count'
+            if ($null -ne $count -and (Get-SIDataHealthItem $seam 'AdjustProducer')) { $count = & (Get-SIDataHealthItem $seam 'AdjustProducer') ([long]$count) }
+            if ($null -eq $count) {
+                $countFrom = 'the source''s count'
+                # no collection of the source here: counted as of now (only whether the source holds anything is asked)
+                $at = $newest; if ($null -eq (ConvertTo-SIDataHealthUtc $newest)) { $at = $NowUtc.ToUniversalTime() }
+                $count = & (Get-SIDataHealthItem $seam 'Count') $at
+                if ($null -eq $count -or -not ("$(@($count)[0])" -match '^-?\d+$')) { throw ('the source''s count could not be read') }
+            }
+            $count = [long][Math]::Max(0L, [long]"$(@($count)[0])")
             if ($null -eq (ConvertTo-SIDataHealthUtc $newest)) {
                 # this install holds no collection of the source: nothing to compare (an empty source is simply ok)
-                if ($rows.Count -eq 0) { & $addResult 'source' $s.Id $s.Label 0 0 0 0 $m 'ok' '' }
-                else { & $addResult 'source' $s.Id $s.Label 0 0 0 0 $m 'not-used' ('SecurityInsight holds no collection of this source here ({0} record(s) in the source)' -f $rows.Count) }
+                if ($count -eq 0) { & $addResult 'source' $s.Id $s.Label 0 0 0 0 $m 'ok' '' }
+                else { & $addResult 'source' $s.Id $s.Label 0 0 0 0 $m 'not-used' ('SecurityInsight holds no collection of this source here ({0} record(s) in the source)' -f $count) }
                 continue
             }
-            $eligible = @(Get-SIDataHealthEligible -Rows $rows -NewestCollection $newest)
-            $size = Get-SIDataHealthSampleSize -Count $eligible.Count
-            $script:dhSeedN++
-            $sample = @(Select-SIDataHealthSample -Items $eligible -Size $size -Seed (& $nextSeed))
-            $stored = Read-SIDataHealthStored -Invoke $Invoke -Keys @($sample | ForEach-Object { [string](Get-SIDataHealthItem $_ 'Key') }) -Fields @($s.Fields | ForEach-Object { [string]$_.Stored })
-            $cmp = Compare-SIDataHealthSource -Source $s -Sampled $sample -Stored $stored -NewestCollection $newest
-            $v = Get-SIDataHealthVerdict -Sampled $cmp.Sampled -Differ (Get-SIDataHealthDiffer -Missing $cmp.Missing -Mismatches $cmp.FieldMismatches -Drift $cmp.Drift) -Margin $m -StoredCount $storedCount
-            $why = ''
-            if ($cmp.Sampled -eq 0 -and $storedCount -gt 0) { $why = ('the source answered with no records while the newest collection holds {0}' -f $storedCount) }
-            $why = & $joinWhy $why (Format-SIDataHealthDriftText -Drift $cmp.Drift -Kind 'source')
-            & $addResult 'source' $s.Id $s.Label $cmp.Sampled $cmp.Found $cmp.Missing $cmp.FieldMismatches $m $v $why $cmp.Drift
-            foreach ($p in @($cmp.Problems)) { $problems.Add([pscustomobject]@{ Kind = 'source'; Name = $s.Id; RecordKey = [string]$p.Key; RecordName = [string]$p.Name; Problem = [string]$p.Problem }) }
+            # THE SAMPLE: a fixed number of the newest collection's records, read by id from the source
+            $cmp = $null; $whole = $false; $failedN = 0; $goneN = 0; $keys = @()
+            if ($count -gt 0) {
+                $script:dhSeedN++
+                $sd = & $nextSeed; if ($null -eq $sd) { $sd = (New-Object System.Random).Next() }
+                $size = Get-SIDataHealthSampleSize -Count ([Math]::Max($storedCount, 1L)) -Size $SampleSize
+                $keys = @(Read-SIDataHealthRows -Invoke $Invoke -Sql (Get-SIDataHealthStoredSampleSql) -Params @{ Provider = $s.Provider; RecordTypes = $types; ActiveDays = [int]$s.ActiveDays; Newest = $newest; Size = [int]$size; Seed = [int]$sd } |
+                    ForEach-Object { [string](Get-SIDataHealthItem $_ 'RecordKey') } | Where-Object { $_ })
+                $stored = Read-SIDataHealthStored -Invoke $Invoke -Keys $keys -Fields @($s.Fields | ForEach-Object { [string]$_.Stored })
+                $got = ConvertTo-SIDataHealthByIdResult (& (Get-SIDataHealthItem $seam 'ById') $keys)
+                $failedN = @($got.Failed).Count
+                if ($keys.Count -gt 0 -and $failedN -ge $keys.Count) { throw ('none of the {0} sampled record(s) could be read from the source' -f $keys.Count) }
+                $failed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                foreach ($k in @($got.Failed)) { if ($k) { [void]$failed.Add([string]$k) } }
+                $want = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                foreach ($k in $keys) { [void]$want.Add($k) }
+                $present = @($got.Rows | Where-Object { $null -ne $_ -and $want.Contains([string](Get-SIDataHealthItem $_ 'Key')) -and -not $failed.Contains([string](Get-SIDataHealthItem $_ 'Key')) })
+                # a sampled record the source no longer holds was deleted there since the collection: not SI's miss, said
+                $goneN = [Math]::Max(0, $keys.Count - $failedN - $present.Count)
+                $cmp = Compare-SIDataHealthSource -Source $s -Sampled $present -Stored $stored -NewestCollection $newest
+                # every stored record read, none failed: the rule before applies whole (one sum)
+                $whole = [bool]($keys.Count -ge $storedCount -and $failedN -eq 0)
+            }
+            $j = Get-SIDataHealthSourceJudgement -SourceCount $count -StoredCount $storedCount -Compare $cmp -Whole:$whole -Margin $m `
+                     -Gone $goneN -Asked ([Math]::Max(0, $keys.Count - $failedN)) -CountIsNow:($countFrom -ne 'the collection''s own count') `
+                     -MissingWarnOnly:([bool]($s.PSObject.Properties['CountMissingWarnOnly'] -and $s.CountMissingWarnOnly) -and $countFrom -ne 'the collection''s own count')
+            $why = $j.Why
+            if ($count -gt 0 -and $countFrom) { $why = & $joinWhy $why ('counted by {0}' -f $countFrom) }
+            if ($failedN -gt 0) { $why = & $joinWhy $why ('{0} of {1} sampled record(s) could not be read from the source and were left out' -f $failedN, $keys.Count) }
+            if ($goneN -gt 0) { $why = & $joinWhy $why ('{0} sampled record(s) were deleted in the source after the collection' -f $goneN) }
+            $why = & $joinWhy $why (Format-SIDataHealthDriftText -Drift $j.Drift -Kind 'source')
+            & $addResult 'source' $s.Id $s.Label $j.Sampled $j.Found $j.Missing $j.FieldMismatches $m $j.Verdict $why $j.Drift $j.Allowed
+            if ($j.PSObject.Properties['WarnMissing'] -and $j.WarnMissing) { & $Log 'WARN' ('source {0}: {1} record(s) the source''s count has beyond the newest collection -- said only, never a hold (3.1.66: the count covers another set until both are compared)' -f $s.Label, $j.Missing) }
+            if ($j.Missing -gt 0) { $problems.Add([pscustomobject]@{ Kind = 'source'; Name = $s.Id; RecordKey = ''; RecordName = ''; Problem = ('{0} record(s) the source holds are not in the newest collection (source {1}, SecurityInsight {2})' -f $j.Missing, $j.Sampled, $j.Found) }) }
+            if ($cmp) { foreach ($p in @($cmp.Problems)) { $problems.Add([pscustomobject]@{ Kind = 'source'; Name = $s.Id; RecordKey = [string]$p.Key; RecordName = [string]$p.Name; Problem = [string]$p.Problem }) } }
         } catch {
             & $addResult 'source' $s.Id $s.Label 0 0 0 0 $m 'not-checked' ('{0} could not be read: {1}' -f $s.Label, $_.Exception.Message)
         }
@@ -94,7 +147,8 @@ function Invoke-SIDataHealthCycle {
                 & $addResult 'source' 'vulnerabilities' $vLabel 0 0 0 0 $vm 'not-used' 'the newest complete collection holds no vulnerability findings to compare'
             } else {
                 $script:dhSeedN++
-                $sample = @(Select-SIDataHealthSample -Items $pop -Size (Get-SIDataHealthSampleSize -Count $pop.Count) -Seed (& $nextSeed))
+                # RUN-WEIGHT-1: the same fixed sample size as check (a) (it was 10 %, at least 50: one Defender read per device)
+                $sample = @(Select-SIDataHealthSample -Items $pop -Size (Get-SIDataHealthSampleSize -Count $pop.Count -Size $SampleSize) -Seed (& $nextSeed))
                 $ids = @($sample | ForEach-Object { ([string](Get-SIDataHealthItem $_ 'MdeId')).ToLowerInvariant() })
                 # the collection the population was taken from: the stored findings are read from THAT one (#1185)
                 $collId = $null; foreach ($p0 in $pop) { $v0 = Get-SIDataHealthItem $p0 'CollectionId'; if ($null -ne $v0 -and "$v0" -match '^\d+$') { $collId = [int]"$v0"; break } }
@@ -209,6 +263,22 @@ function Invoke-SIDataHealthCycle {
     }
     if ($out.TelemetryNote) { & $Log 'INFO' $out.TelemetryNote }
     [pscustomobject]$out
+}
+
+function ConvertTo-SIDataHealthByIdResult {
+    <# PURE (RUN-WEIGHT-1). A source's by-id answer as @{ Rows; Failed }: the rows as they came, or an answer that already
+       carries Rows (and Failed: the keys whose read failed). Nothing = no rows, nothing failed. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Answer = @())
+    $a = @($Answer | Where-Object { $null -ne $_ })
+    if ($a.Count -eq 1) {
+        $x = $a[0]
+        $hasRows = $false
+        if ($x -is [System.Collections.IDictionary]) { $hasRows = $x.Contains('Rows') } elseif ($x.PSObject.Properties['Rows']) { $hasRows = $true }
+        if ($hasRows) {
+            return [pscustomobject]@{ Rows = @(@(Get-SIDataHealthItem $x 'Rows') | Where-Object { $null -ne $_ }); Failed = @(@(Get-SIDataHealthItem $x 'Failed') | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+        }
+    }
+    [pscustomobject]@{ Rows = $a; Failed = @() }
 }
 
 function Get-SIDataHealthOutcome {

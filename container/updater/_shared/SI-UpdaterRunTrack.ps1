@@ -134,7 +134,7 @@ function Get-SIUpdateTrack {
     <# The tracking state of this process ($global:SI_UpdateTrack), created empty. #>
     if ($null -eq $global:SI_UpdateTrack) {
         $global:SI_UpdateTrack = @{ Open = $false; Broken = $false; Closed = $false; RunId = ''; Token = ''; EventsUrl = ''; Seq = 0; Stage = ''; StageAt = $null
-                                    Outcome = ''; OutcomeText = ''; ToVersion = ''; Transport = $null; Now = $null; Log = $null; Posted = (New-Object System.Collections.Generic.List[object]) }
+                                    Outcome = ''; OutcomeText = ''; ForceLine = ''; ToVersion = ''; Transport = $null; Now = $null; Log = $null; Posted = (New-Object System.Collections.Generic.List[object]) }
     }
     $global:SI_UpdateTrack
 }
@@ -261,6 +261,13 @@ function Set-SIUpdateTrackOutcome {
     try { $t = Get-SIUpdateTrack; $t.Outcome = $Outcome; $t.OutcomeText = "$Text" } catch { }
 }
 
+function Set-SIUpdateTrackForceLine {
+    <# framework UPDATE-NOW: the forced update's own outcome line ("<v> installed -- updated + full run started" / "NOT updated:
+       <why>") -- the message the run ends with (Stop-SIUpdateTrack), the report Invardia reads at once. No new wire key. #>
+    param([AllowEmptyString()][AllowNull()][string]$Line)
+    try { $t = Get-SIUpdateTrack; $t.ForceLine = "$Line" } catch { }
+}
+
 function Stop-SIUpdateTrack {
     <#
         Closes the open run at the end of the update run. Returns the stage events it posted (or @()). NEVER throws.
@@ -288,6 +295,7 @@ function Stop-SIUpdateTrack {
             $last = @($fails | Where-Object { "$($_.Step)" -notin @('licence', 'claim', 'signin', 'settings', 'manifest', 'updater') } | Select-Object -Last 1)
             if (-not $last.Count) { $last = @($fails | Select-Object -Last 1) }
             $text = if ($last.Count) { "$($last[0].Text)" } else { ("the update run ended with exit code {0}" -f $ExitCode) }
+            if ("$($t.ForceLine)".Trim()) { $text = "forced update: $($t.ForceLine)" }
             $stage = if ($last.Count -and "$($last[0].Step)" -notin @('restore')) { ConvertTo-SIUpdateTrackStage -Step "$($last[0].Step)" -Stage $global:SI_UpdateStage } else { $t.Stage }
             if ($stage -eq 'rollback' -or ($stage -eq 'check' -and $t.Stage -ne 'check')) { $stage = $t.Stage }
             $cls = ''
@@ -295,6 +303,11 @@ function Stop-SIUpdateTrack {
             & $send $stage 'failed' $(if ($stage -eq $t.Stage) { $dur } else { $null }) $text $cls
             $rolledBack = ("$global:SI_UpdateStage" -match '(?i)ROLLBACK|RESTORE') -or @($fails | Where-Object { "$($_.Step)" -eq 'restore' -or "$($_.Text)" -match '(?i)\brestored\b' }).Count -gt 0
             if ($rolledBack) { & $send 'rollback' 'completed' $null 'rolled back to the previous version' '' }
+        } elseif ("$($t.ForceLine)".Trim()) {
+            # framework UPDATE-NOW: the forced update's outcome, said at once in the run's own last event
+            $fl = "forced update: $($t.ForceLine)"
+            if ($t.ForceLine -match '^NOT updated') { & $send $t.Stage 'warning' $dur $fl ''; & $send 'done' 'completed' $null $fl '' }
+            else { & $send $t.Stage 'ok' $dur '' ''; & $send 'done' 'completed' $null $fl '' }
         } elseif ($t.Outcome -eq 'waiting') {
             & $send $t.Stage 'waiting' $null $(if ($t.OutcomeText) { $t.OutcomeText } else { 'waiting for the next update run' }) ''
         } elseif ($t.Outcome -eq 'applied') {

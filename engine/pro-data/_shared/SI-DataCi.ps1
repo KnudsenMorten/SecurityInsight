@@ -473,19 +473,6 @@ function Get-SIDataCiFindingContentHashCheckSql {
     "SELECT CASE WHEN COL_LENGTH('sidata.CiFinding', 'ContentHash') IS NOT NULL THEN 1 ELSE 0 END"
 }
 
-$script:SIDataCiFindingFullMark = 'CiFindingFullSwap'
-$script:SIDataCiFindingFullDays = 7
-
-function Get-SIDataCiFindingFullDueSql {
-    <# 1 when the weekly full swap is due: never done, or its mark (sidata.CiBuildState) older than @Days days. #>
-    "SELECT CASE WHEN OBJECT_ID('sidata.CiBuildState') IS NULL THEN 1 WHEN EXISTS (SELECT 1 FROM sidata.CiBuildState WHERE Name = N'$script:SIDataCiFindingFullMark' AND TRY_CONVERT(datetime2(0), Value, 126) > DATEADD(day, -CONVERT(int, @Days), SYSUTCDATETIME())) THEN 0 ELSE 1 END"
-}
-
-function Get-SIDataCiFindingFullMarkSql {
-    <# The weekly full swap is done: its mark set to now. #>
-    "MERGE sidata.CiBuildState AS b USING (SELECT N'$script:SIDataCiFindingFullMark' AS Name, CONVERT(nvarchar(400), SYSUTCDATETIME(), 126) AS Value) AS v ON b.Name = v.Name WHEN MATCHED THEN UPDATE SET Value = v.Value, UpdatedAt = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (v.Name, v.Value); SELECT 1;"
-}
-
 function Get-SIDataCiFindingSwapSql {
     <#
         ONE transaction: the stored findings per CI are replaced by the staged ones. Answers the rows now stored. XACT_ABORT:
@@ -674,9 +661,16 @@ function Invoke-SIDataCiFindingSwap {
           [int]$StopAfterRanges = 0,
           # #1469 MEASUREMENT ONLY: { param([string]$Part, [double]$Seconds, [long]$Rows) } -- each part of the replace once,
           # after the replace (its seconds summed over the ranges); never changes a row, never called on a seam without sessions
-          [scriptblock]$PartTime = $null)
+          [scriptblock]$PartTime = $null,
+          # 2026-12-01 a build from changes (Start-SIDataCiFindingDelta, .Delta): the stage holds the CIs built again; only the
+          # stored rows of those CIs (sidata.CiFindingTouched) are matched against it, every other stored row is kept and gets
+          # the collection's time -- the end state the full swap's
+          $Delta = $null)
     if ($Invoke.PSObject.Properties['SIRangeFirstTake'] -and [long]$Invoke.SIRangeFirstTake -gt 0) { $FirstSize = [long]$Invoke.SIRangeFirstTake }
     $session = $Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo
+    $dOn = ($null -ne $Delta -and $Delta.Delta)
+    if ($dOn -and (-not $session -or -not $ContentHash)) { throw 'the findings per CI from changes need a database connection that replaces in steps and the content hash -- the stored findings are kept as they are' }
+    $dPred = ''; if ($dOn) { $dPred = ' AND ' + (Get-SIDataCiTouchedPredSql -Alias 't') }
     if (-not $session) { return [long](& $Invoke (Get-SIDataCiFindingSwapSql -SubCi:$SubCi -Category:$Category -ContentHash:$ContentHash -Full:$Full) @{ Expected = [string]$Expected } 'scalar') }
     $cols = $script:SIDataCiFindingColumns; if ($SubCi) { $cols += ', SubCi, PatchCycle, CvePublished' }; if ($Category) { $cols += ', Category, Subcategory' }
     $names = @($cols -split ',\s*' | Where-Object { $_ })
@@ -762,13 +756,14 @@ SET @tk2 = DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()); SET @t0 = SYSUTCDAT
                 if ($side.A -eq 't' -and -not $byAll -and -not $Full) {
                     # a stored row's content hash is read where it has one; only a row without one has it worked out (in steps)
                     $sw1 = [Diagnostics.Stopwatch]::StartNew()
-                    & $Run ("INSERT #tkh (CiFindingId, H) SELECT t.CiFindingId, t.ContentHash FROM sidata.CiFinding AS t WHERE t.ContentHash IS NOT NULL AND t.CiFindingId > {0} AND t.CiFindingId <= {1};" -f $after, $upto) 'none'
+                    & $Run ("INSERT #tkh (CiFindingId, H) SELECT t.CiFindingId, t.ContentHash FROM sidata.CiFinding AS t WHERE t.ContentHash IS NOT NULL AND t.CiFindingId > {0} AND t.CiFindingId <= {1}{2};" -f $after, $upto, $dPred) 'none'
                     & $addPart 'hash stored: read the stored hash' $sw1.Elapsed.TotalSeconds 0
-                    $hr = @(& $Run (Get-SIDataCiFindingHashRangeSql -Alias 't' -Table 'sidata.CiFinding' -Key 'CiFindingId' -Names $names -Into '#tkh' -After $after -Upto $upto -Where 't.ContentHash IS NULL' -Timed) 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+                    $hr = @(& $Run (Get-SIDataCiFindingHashRangeSql -Alias 't' -Table 'sidata.CiFinding' -Key 'CiFindingId' -Names $names -Into '#tkh' -After $after -Upto $upto -Where ('t.ContentHash IS NULL' + $dPred) -Timed) 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
                     & $addHashParts 'hash stored, no stored hash' $hr
                 } elseif (-not $byAll) {
                     # the content hash of the staged side, or (the weekly check) of every stored row: in steps, each document read once
-                    $hr = @(& $Run (Get-SIDataCiFindingHashRangeSql -Alias $side.A -Table $side.Tbl -Key $side.Key -Names $names -Into $side.Into -After $after -Upto $upto -Timed) 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+                    $sWhere = ''; if ($side.A -eq 't' -and $dOn) { $sWhere = $dPred.Substring(5) }
+                    $hr = @(& $Run (Get-SIDataCiFindingHashRangeSql -Alias $side.A -Table $side.Tbl -Key $side.Key -Names $names -Into $side.Into -After $after -Upto $upto -Where $sWhere -Timed) 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
                     & $addHashParts $sideName $hr
                 } else {
                     # the staged side; the stored side by every column, or (the weekly check) by its content worked out from its data
@@ -784,9 +779,13 @@ SET @tk2 = DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()); SET @t0 = SYSUTCDAT
         $chk = @(& $Run @"
 SELECT (SELECT COUNT_BIG(*) FROM sidata.CiFindingStage) AS Staged, (SELECT ISNULL(MIN(StageId), 0) FROM sidata.CiFindingStage) AS SLo, (SELECT ISNULL(MAX(StageId), 0) FROM sidata.CiFindingStage) AS SHi,
        (SELECT COUNT_BIG(*) FROM #skh) AS SkCount, (SELECT ISNULL(MIN(StageId), 0) FROM #skh) AS SkLo, (SELECT ISNULL(MAX(StageId), 0) FROM #skh) AS SkHi,
-       (SELECT COUNT_BIG(*) FROM sidata.CiFinding) AS Stored, (SELECT ISNULL(MAX(CiFindingId), 0) FROM sidata.CiFinding) AS THi,
+       (SELECT COUNT_BIG(*) FROM sidata.CiFinding AS t WHERE 1 = 1$dPred) AS Stored, (SELECT ISNULL(MAX(CiFindingId), 0) FROM sidata.CiFinding AS t WHERE 1 = 1$dPred) AS THi,
+       (SELECT COUNT_BIG(*) FROM sidata.CiFinding) AS StoredAll,
        (SELECT COUNT_BIG(*) FROM #tkh) AS TkCount, (SELECT ISNULL(MAX(CiFindingId), 0) FROM #tkh) AS TkHi;
 "@ 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+        # (a build from changes: the stored rows outside the CIs built again are kept -- the end count is the staged plus those)
+        $kept = [long]$chk['StoredAll'] - [long]$chk['Stored']
+        if ($dOn -and $kept -ne [long]$Delta.Keep) { throw ('the kept findings per CI changed while they were compared ({0:N0} kept, {1:N0} recorded) -- the stored findings are kept as they are' -f $kept, [long]$Delta.Keep) }
         if ([long]$chk['Staged'] -ne $exp) { throw ('the staged findings per CI are not the set this run wrote ({0} staged, {1} written) -- the stored findings are kept as they are' -f [long]$chk['Staged'], $exp) }
         if ([long]$chk['Staged'] -ne [long]$chk['SkCount'] -or [long]$chk['SLo'] -ne [long]$chk['SkLo'] -or [long]$chk['SHi'] -ne [long]$chk['SkHi'] -or
             [long]$chk['Stored'] -ne [long]$chk['TkCount'] -or [long]$chk['THi'] -ne [long]$chk['TkHi']) {
@@ -813,6 +812,7 @@ IF OBJECT_ID('tempdb..#rs') IS NOT NULL DROP TABLE #rs; IF OBJECT_ID('tempdb..#r
 IF OBJECT_ID('tempdb..#rdel') IS NOT NULL DROP TABLE #rdel; IF OBJECT_ID('tempdb..#rins') IS NOT NULL DROP TABLE #rins; IF OBJECT_ID('tempdb..#rkeep') IS NOT NULL DROP TABLE #rkeep;
 SELECT StageId, H, C, ROW_NUMBER() OVER (PARTITION BY H ORDER BY StageId) AS Rn INTO #rs FROM #skh WHERE 1 = 1$p;
 SELECT CiFindingId, H, ROW_NUMBER() OVER (PARTITION BY H ORDER BY CiFindingId) AS Rn INTO #rt FROM #tkh WHERE 1 = 1$p;
+CREATE UNIQUE CLUSTERED INDEX CX_rs ON #rs (H, Rn); CREATE UNIQUE CLUSTERED INDEX CX_rt ON #rt (H, Rn);
 SELECT t.CiFindingId INTO #rdel FROM #rt AS t WHERE NOT EXISTS (SELECT 1 FROM #rs AS k WHERE k.H = t.H AND k.Rn = t.Rn);
 SELECT k.StageId, k.C INTO #rins FROM #rs AS k WHERE NOT EXISTS (SELECT 1 FROM #rt AS t WHERE t.H = k.H AND t.Rn = k.Rn);
 SELECT t.CiFindingId, k.StageId, k.C, CONVERT(bit, NULL) AS D INTO #rkeep FROM #rt AS t JOIN #rs AS k ON k.H = t.H AND k.Rn = t.Rn;
@@ -853,9 +853,23 @@ SELECT @d AS D, @i AS I, @k AS K, @w AS W, @tm AS Tm, @td AS Td, @tk0 AS Tk0, @t
             $hasLo = $true; $lo = $hiHex
             $take = & $nextSize $take $ms
         }
+        # a build from changes: every kept stored row gets the collection's time (what the full swap writes on a kept row),
+        # a CiFindingId range at a time
+        if ($dOn) {
+            $kb = @(& $Run 'SELECT ISNULL(MIN(CiFindingId), 0) AS Lo, ISNULL(MAX(CiFindingId), -1) AS Hi FROM sidata.CiFinding;' 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+            $ka = [long]$kb['Lo'] - 1; $kh = [long]$kb['Hi']; $ks = [Math]::Max(1L, $FirstSize); $kw = 0L
+            $swk = [Diagnostics.Stopwatch]::StartNew()
+            while ($ka -lt $kh) {
+                $ku = [long][Math]::Min([double]$kh, [double]$ka + [double]$ks)
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $kw += [long](& $Run (Get-SIDataCiDeltaKeptTimeSql -CollectionTime ([string]$Delta.CollectionTime) -After $ka -Upto $ku) 'scalar')
+                $ka = $ku; $ks = & $nextSize $ks $sw.ElapsedMilliseconds
+            }
+            & $addPart 'kept CIs: the collection time' $swk.Elapsed.TotalSeconds $kw
+        }
         # the stored set must come out as the staged one -- only then is the mark taken away
         $n = [long](& $Run 'SELECT COUNT_BIG(*) FROM sidata.CiFinding;' 'scalar')
-        if ($n -ne [long]$chk['Staged']) { throw ('the findings per CI did not come out as the staged set ({0} stored, {1} staged) -- the next run finishes the replace; until then the pages keep showing the published run' -f $n, [long]$chk['Staged']) }
+        if ($n -ne [long]$chk['Staged'] + $(if ($dOn) { $kept } else { 0L })) { throw ('the findings per CI did not come out as the staged set ({0} stored, {1} staged) -- the next run finishes the replace; until then the pages keep showing the published run' -f $n, [long]$chk['Staged']) }
         & $Run "DELETE FROM sidata.ViewState WHERE Name = N'cifinding-swap';" 'none'
         $null = & $Run "EXEC sp_releaseapplock @Resource = N'si-cifinding-swap', @LockOwner = N'Session';" 'none'
         $how = if (-not $ContentHash) { 'every column (the database has no content hash yet)' } elseif ($Full) { 'their content worked out again from every row (the weekly full check)' } else { 'their content hash' }
@@ -887,7 +901,10 @@ function Invoke-SIDataCiLifecycleFromStage {
         a different number throws -- the lifecycle never runs on a part of the set (a short input would close findings).
         A seam without the work-table helpers takes the one statement as before. Answers the rows written.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [long]$FirstSize = 50000, [long]$TargetMs = 5000)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [long]$FirstSize = 50000, [long]$TargetMs = 5000,
+          # 2026-12-01 a build from changes (Start-SIDataCiFindingDelta, .Delta): the KEPT stored rows go in too, a CiFindingId
+          # range at a time -- the input is the whole collection's, as from a full staging
+          $Delta = $null)
     Clear-SIDataCiDbTable -Invoke $Invoke -Table 'sidata.CiFindingLifecycleStage'
     $b = @(@(& $Invoke 'SELECT ISNULL(MIN(StageId), 0) AS Lo, ISNULL(MAX(StageId), -1) AS Hi FROM sidata.CiFindingStage;' @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
     $get = { param($n) if ($b -is [System.Collections.IDictionary]) { $b[$n] } else { $b.$n } }
@@ -901,6 +918,20 @@ function Invoke-SIDataCiLifecycleFromStage {
         if (Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue) { $size = Get-SIDataNextSize -Current $size -ElapsedMs $sw.ElapsedMilliseconds -TargetMs $TargetMs -Minimum 1 }
     }
     $want = [long](& $Invoke "SELECT COUNT_BIG(*) FROM sidata.CiFindingStage s CROSS APPLY (SELECT NULLIF(JSON_VALUE(s.DocJson, '`$.si_ci_id'), N'') AS Ci) o WHERE s.FindingKey IS NOT NULL AND COALESCE(o.Ci, NULLIF(s.AssetId, N'')) IS NOT NULL;" @{} 'scalar')
+    if ($null -ne $Delta -and $Delta.Delta) {
+        $kb = @(@(& $Invoke 'SELECT ISNULL(MIN(CiFindingId), 0) AS Lo, ISNULL(MAX(CiFindingId), -1) AS Hi FROM sidata.CiFinding;' @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        $kg = { param($n) if ($kb -is [System.Collections.IDictionary]) { $kb[$n] } else { $kb.$n } }
+        $after = [long](& $kg 'Lo') - 1; $hi = [long](& $kg 'Hi'); $size = [Math]::Max(1L, $FirstSize)
+        $ksql = Get-SIDataCiDeltaLifecycleKeptSql
+        while ($after -lt $hi) {
+            $upto = [long][Math]::Min([double]$hi, [double]$after + [double]$size)
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $written += [long](& $Invoke $ksql @{ After = [string]$after; Upto = [string]$upto } 'scalar')
+            $after = $upto
+            if (Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue) { $size = Get-SIDataNextSize -Current $size -ElapsedMs $sw.ElapsedMilliseconds -TargetMs $TargetMs -Minimum 1 }
+        }
+        $want += [long](& $Invoke (Get-SIDataCiDeltaLifecycleKeptCountSql) @{} 'scalar')
+    }
     if ($written -ne $want) { throw ('the lifecycle input of the staged findings is not whole ({0:N0} written, {1:N0} staged) -- no finding is closed this run' -f $written, $want) }
     $written
 }
@@ -947,6 +978,9 @@ function Get-SIDataCiTotalsSql {
         lifecycle row is closed (sidata.CiFindingState: fixed, asset retired, no longer monitored) is not, and a RETIRED CI
         has none (its findings close as asset retired; the lifecycle step may close them after this step in the same run).
         So a retired CI never keeps its open findings and risk score -- here, on the CI list, and in what goes to ServiceNow.
+        A FROZEN finding (its asset disabled and left out by a setting, sidata.CiFindingState.Excluded = 1 -- a deactivated
+        service principal) is not counted OPEN: it is kept as it was, never closed, and its score stays in the CI's score.
+        (Excluded is written by the finding model after this step: a finding that froze in this run stops counting next run.)
         -Ranged (2026-10-29): the same statement for ONE CiId range (@RangeLo / @RangeHi, Invoke-SIDataCiTotals) -- every
         finding of a CI is in its CI's range, so each CI's totals are exactly the whole statement's.
     #>
@@ -955,8 +989,9 @@ function Get-SIDataCiTotalsSql {
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 DECLARE @t TABLE (CiId NVARCHAR(64) PRIMARY KEY, Score FLOAT, Weighted FLOAT, Cnt INT);
-INSERT @t SELECT f.CiId, SUM(ISNULL(f.RiskScore, 0)), SUM(ISNULL(f.WeightedRiskScore, 0)), COUNT(*) FROM sidata.CiFinding AS f
+INSERT @t SELECT f.CiId, SUM(ISNULL(f.RiskScore, 0)), SUM(ISNULL(f.WeightedRiskScore, 0)), SUM(CASE WHEN fz.Frozen IS NULL THEN 1 ELSE 0 END) FROM sidata.CiFinding AS f
 JOIN sidata.Ci AS ci ON ci.CiId = f.CiId AND ISNULL(ci.Lifecycle, N'') <> N'retired'
+OUTER APPLY (SELECT TOP (1) 1 AS Frozen FROM sidata.CiFindingState AS z WHERE z.OwnerKey = f.CiId AND z.FindingKey = f.FindingKey AND z.Excluded = 1) AS fz
 WHERE f.CiId IS NOT NULL AND ISNULL(f.ExemptionId, N'') = N''/*R:f.CiId*/
   AND NOT EXISTS (SELECT 1 FROM sidata.CiFindingState AS s WHERE s.OwnerKey = f.CiId AND s.FindingKey = f.FindingKey AND s.State = N'closed')
 GROUP BY f.CiId;
@@ -1550,7 +1585,10 @@ function Get-SIDataCiFindingFromDbSql {
           # (sidata.CiFindingDbWork, filled from sidata.Finding a page of ids at a time) for the key hashes in (@After,
           # @Upper] -- every row of a finding key is in one range -- and ADDED to the staging table (emptied before the first
           # range), each range its own statement; the swap follows once every range is in
-          [switch]$FromWork)
+          [switch]$FromWork,
+          # 2026-12-01 (with -FromWork) only the keys of the CIs built again this run (SI-DataCiFindingDelta.ps1: the key
+          # inputs of slot @DeltaSlot flagged Touched) -- every key of such a CI, by this same statement
+          [switch]$Delta)
     $raf = ''; $ins = ''; $val = ''; $doc = ''
     if ($SubCi) {
         $raf += ",`n       NULLIF(LEFT(LTRIM(RTRIM(JSON_VALUE(f.DetailJson, '`$.si_servicenow_subci'))), 64), N'') AS SubCi," +
@@ -1609,8 +1647,8 @@ SELECT COALESCE(k.OwnerCi, ci.CiId, ck.CiId, lk.CiId), LEFT(ISNULL(k.AssetIdK, N
 FROM (SELECT RaFindingKey, MIN(Tier) AS Tier, MAX(RiskScore) AS Score, MAX(Weighted) AS Weighted, MAX(SevRank) AS SevRank, MAX(ExemptionId) AS ExemptionId, COUNT(*) AS Cnt
       FROM #raf GROUP BY RaFindingKey) g
 JOIN #raf f1 ON f1.RaFindingKey = g.RaFindingKey AND f1.Rn = 1
-CROSS APPLY (SELECT LEFT(g.RaFindingKey, CHARINDEX(N'|', g.RaFindingKey) - 1) AS Owner, SUBSTRING(g.RaFindingKey, CHARINDEX(N'|', g.RaFindingKey) + 1, 900) AS KeyPart) o
-CROSS APPLY (SELECT CASE WHEN o.Owner LIKE N'asset:%' THEN NULL ELSE LEFT(o.Owner, 64) END AS OwnerCi,
+CROSS APPLY (SELECT LEFT(g.RaFindingKey, IIF(CHARINDEX(N'|', g.RaFindingKey) > 1, CHARINDEX(N'|', g.RaFindingKey) - 1, 0)) AS Owner, SUBSTRING(g.RaFindingKey, CHARINDEX(N'|', g.RaFindingKey) + 1, 900) AS KeyPart) o
+CROSS APPLY (SELECT CASE WHEN o.Owner LIKE N'asset:%' THEN NULL ELSE NULLIF(LEFT(o.Owner, 64), N'') END AS OwnerCi,
                     CASE WHEN o.Owner LIKE N'asset:%' THEN SUBSTRING(o.Owner, 7, 450) END AS AssetIdK,
                     CASE WHEN LOWER(f1.ConfigurationId) = o.KeyPart THEN f1.ConfigurationId ELSE o.KeyPart END AS FKey) k
 CROSS APPLY (SELECT CASE WHEN k.FKey LIKE N'CVE-[0-9][0-9][0-9][0-9]-%' THEN N'cve' ELSE N'recommendation' END AS FType,
@@ -1658,6 +1696,7 @@ SELECT @n;
         if ($SubCi) { $wcols += ', w.SubCi, w.PatchCycle, w.CvePublished' }
         if ($Category) { $wcols += ', w.Cat, w.SubCat' }
         $sel = "SELECT $wcols, ROW_NUMBER() OVER (PARTITION BY w.RaFindingKey ORDER BY w.RaSeq, w.FindingId) AS Rn`nINTO #raf`nFROM sidata.CiFindingDbWork w`nWHERE w.KeyHash > CONVERT(bigint, @After) AND w.KeyHash <= CONVERT(bigint, @Upper);"
+        if ($Delta) { $sel = $sel.TrimEnd(';') + "`n  AND EXISTS (SELECT 1 FROM sidata.CiFindingKeyInput AS dki WHERE dki.Slot = CONVERT(tinyint, @DeltaSlot) AND dki.KeyHash = w.KeyHash AND dki.RaFindingKey = w.RaFindingKey AND dki.Touched = 1);" }
         $text = $text.Substring(0, $a) + $sel + $text.Substring($b)
         # (the line, whatever line ending the file was checked out with)
         $text = [regex]::Replace($text, 'DELETE FROM sidata\.CiFindingStage;\r?\n', '')
@@ -2029,6 +2068,17 @@ function Invoke-SIDataCiFindingFromDbRanged {
 
         # ---- 2. the staging: key ranges, a wave at a time -----------------------------------------------------------------
         $sql = Get-SIDataCiFindingFromDbSql -SubCi:$SubCi -Category:$Category -FromWork
+        # 2026-12-01 (owner: "all phases" on changed rows only) only the CIs whose inputs changed are staged; a full build is the
+        # same statement over every key (SI-DataCiFindingDelta.ps1)
+        if (-not (Get-Command -Name Start-SIDataCiFindingDelta -ErrorAction SilentlyContinue)) { $dp = Join-Path $PSScriptRoot 'SI-DataCiFindingDelta.ps1'; if ([IO.File]::Exists($dp)) { . $dp } }
+        if (Get-Command -Name Start-SIDataCiFindingDelta -ErrorAction SilentlyContinue) {
+            $delta = Start-SIDataCiFindingDelta -Invoke $Invoke -CollectionId $cid -StageSql $sql -Params $Params -ChangedSet $ChangedSet -RangeTake $RangeTake -ConnectionInfo $ci -Workers $maxWorkers -Log $Log
+            if ($ChangedSetOut) { $ChangedSetOut['Delta'] = $delta }
+            if ($delta.Delta) {
+                $sql = Get-SIDataCiFindingFromDbSql -SubCi:$SubCi -Category:$Category -FromWork -Delta
+                $dParams = @{}; foreach ($k2 in $Params.Keys) { $dParams[$k2] = $Params[$k2] }; $dParams['DeltaSlot'] = [string]$delta.Slot; $Params = $dParams
+            }
+        }
         $staged = 0L; $hAfter = [long][int]::MinValue - 1; $end = $false
         while (-not $end) {
             $wave = New-Object System.Collections.Generic.List[object]
@@ -2119,7 +2169,9 @@ function Invoke-SIDataCiSync {
     try {
         if (-not $DryRun) { [void](& $Invoke (Get-SIDataCiTablesSql) @{} 'scalar') }
         # #881 a stored column the schema added is filled for the findings already stored, a range at a time (a real database)
-        if (-not $DryRun -and $Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo) { $null = Invoke-SIDataCiColumnBackfill -Invoke $Invoke -Log $Log }
+        # 3.1.66 S0-6: a backfill of the data sync's idle mode -- never in a run that builds the newest collection only
+        $siCiColIdle = (Get-Command -Name Get-SIDataBuildScope -ErrorAction SilentlyContinue) -and (Get-SIDataBuildScope) -eq 'newest'
+        if (-not $DryRun -and -not $siCiColIdle -and $Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo) { $null = Invoke-SIDataCiColumnBackfill -Invoke $Invoke -Log $Log }
         # the page reader and its helpers (the data sync has them loaded; a caller of this file alone gets them here)
         if (-not (Get-Command -Name Read-SIDataPages -ErrorAction SilentlyContinue)) {
             $sharedRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -2129,6 +2181,7 @@ function Invoke-SIDataCiSync {
             . (Join-Path $PSScriptRoot 'SI-DataSync.ps1')
         }
         if (-not (Get-Command -Name Invoke-SIDataCiLifecycle -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-DataCiLifecycle.ps1') }
+        if (-not (Get-Command -Name Clear-SIDataCiDeltaMark -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-DataCiFindingDelta.ps1') }
         if (-not (Get-Command -Name Invoke-SIDataFindingFold -ErrorAction SilentlyContinue)) { try { . (Join-Path $PSScriptRoot 'SI-DataFindingFold.ps1') } catch { & $Log 'WARN' ('linked findings: the meaning rules could not be loaded -- ' + $_.Exception.Message) } }
 
         # #829 "Copy findings per CI to Log Analytics (SI_Finding_CL)" -- an optional output of Risk Analysis, OFF by default
@@ -2205,7 +2258,7 @@ function Invoke-SIDataCiSync {
         # ---- 2. the pages, each staged before the next is read -------------------------------------------------------
         $state = @{ Read = 0L; Staged = 0L; LcStaged = 0L; First = $true; PreCleared = $false; Snap = $null; LcStage = $false; Pages = 0L; Cuts = 0L; SubCi = $false; Category = $false }
         # #1319 the work rows' quick build (Invoke-SIDataCiFindingFromDbRanged): its result, for the run's warnings
-        $csOut = @{}
+        $csOut = @{}; $ciDelta = $null; $dOn = $false; $noClose = $false; $fold = $null; $pDb = $null
         if (($expected -gt 0 -or $useDb) -and -not $DryRun) {
             $hasStage = $false
             try { $hasStage = ([string](& $Invoke (Get-SIDataCiFindingStageCheckSql) @{} 'scalar') -eq '1') } catch { $hasStage = $false }
@@ -2232,9 +2285,11 @@ function Invoke-SIDataCiSync {
             $state.Read = $nDb; $state.Staged = $nDb; $expected = $nDb; $state.First = $false
             $state.Snap = [string]$dbSrc.TimeText; $timeText = [string]$dbSrc.TimeText
             & $ph 'findings per CI: staged from the database' ([long]$nDb)
+            # 2026-12-01 a build from changes: the stage holds the CIs built again; the kept stored rows are part of the set
+            $ciDelta = $csOut['Delta']; $dOn = ($null -ne $ciDelta -and $ciDelta.Delta)
             # #881 a real database: a StageId range at a time, counted whole (a seam without connections: the one statement)
-            if ($state.LcStage -and $nDb -gt 0) {
-                if ($Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo) { $state.LcStaged = Invoke-SIDataCiLifecycleFromStage -Invoke $Invoke }
+            if ($state.LcStage -and ($nDb -gt 0 -or $dOn)) {
+                if ($Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo) { $state.LcStaged = Invoke-SIDataCiLifecycleFromStage -Invoke $Invoke -Delta $ciDelta }
                 else { $state.LcStaged = [long](& $Invoke (Get-SIDataCiLifecycleFromStageSql) @{} 'scalar') }
                 # #1364 an evidence finding's lifecycle row is carried onto the finding it is evidence on (never closed as fixed)
                 if ($null -ne $fold -and [string]$fold.Status -eq 'ok') { $null = & $Invoke (Get-SIDataFoldAliasStageSql) @{ CollectionId = [string]$dbSrc.CollectionId } 'scalar' }
@@ -2317,17 +2372,18 @@ function Invoke-SIDataCiSync {
             return [pscustomobject]@{ Findings = $state.Read; Totals = 0; DryRun = $true; Rows = $state.Read; Expected = $expected; Status = 'ok'; Issues = $issues.ToArray() }
         }
         $nF = 0
-        if ($state.Read -gt 0) {
+        if ($state.Read -gt 0 -or $dOn) {
             # ONE STEP for the readers: the staged rows replace the stored set in one transaction (a failure of it leaves
             # the stored findings as they were); the staged count must be the count this run wrote
             $nF = [int]$state.Staged
             # #881 the hashes and the matching outside the transaction (a key range at a time); the transaction only writes
             # what changed, after checking nothing changed meanwhile (a seam without sessions: the one statement as before)
             # 2026-10-25 matched by the CONTENT HASH (the data only, not what every run moves) where the database has the column
-            # -- ON by default; without it every column, as before. Once a week the full swap (every column) as the safety net.
+            # -- ON by default; without it every column, as before. (moved on purpose 2026-12-01 (3.1.66): owner "no weekly chk, we do runs daily and fix bugs if found" / "all must go in" (RUN-WEIGHT-1) --
+            # the weekly full swap left the run: only the swap writes a stored row's ContentHash and the column back-fill clears it,
+            # so a stored hash is always its row's -- the guard test in SIv3-DataChangedSet keeps it so; no column = the full swap)
             $hashOn = $false; $fullDue = $false
             try { $hashOn = ([string](& $Invoke (Get-SIDataCiFindingContentHashCheckSql) @{} 'scalar') -eq '1') } catch { $hashOn = $false }
-            if ($hashOn) { try { $fullDue = ([string](& $Invoke (Get-SIDataCiFindingFullDueSql) @{ Days = [string]$script:SIDataCiFindingFullDays } 'scalar') -ne '0') } catch { $fullDue = $true } }
             # #1469 MEASUREMENT: each part of the replace as its own phase row ('findings per CI: swap -- <part>'), with its own
             # seconds -- the phase 'findings per CI: swap' below keeps its meaning (the whole replace)
             # (through the data sync's own phase writer, -PartSeconds: its database and job; a caller's two-parameter timer
@@ -2336,8 +2392,46 @@ function Invoke-SIDataCiSync {
             if ($Phase -and $Phase.Ast.ParamBlock -and @($Phase.Ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'PartSeconds' }).Count) {
                 $swapPart = { param([string]$Part, [double]$Seconds, [long]$Rows) & $ph ('findings per CI: swap -- ' + $Part) $(if ($Rows -gt 0) { $Rows } else { -1L }) $Seconds }
             }
-            [void](Invoke-SIDataCiFindingSwap -Invoke $Invoke -Expected ([long]$nF) -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -ContentHash:$hashOn -Full:$fullDue -Log $Log -CollectionText ([string]$timeText) -PartTime $swapPart)
-            if ($hashOn -and $fullDue) { try { [void](& $Invoke (Get-SIDataCiFindingFullMarkSql) @{} 'scalar') } catch { & $Log 'WARN' ("v3 model    : the weekly full swap of the findings per CI ran, its mark was not set ({0}) -- the next run does it again" -f $_.Exception.Message) } }
+            # 2026-12-01 a build from changes (the weekly full swap left the run with guards-out, RUN-WEIGHT-1; a full build is the same code with every CI built:
+            # nothing recorded, an update that changes the staging, or asked for -- SI-DataCiFindingDelta.ps1); nothing is
+            # recorded for the stored rows while any swap writes them
+            if ($dOn) { $fullDue = $false }
+            if (Get-Command -Name Clear-SIDataCiDeltaMark -ErrorAction SilentlyContinue) { Clear-SIDataCiDeltaMark -Invoke $Invoke }
+            $nSw = [long](Invoke-SIDataCiFindingSwap -Invoke $Invoke -Expected ([long]$nF) -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -ContentHash:$hashOn -Full:$fullDue -Log $Log -CollectionText ([string]$timeText) -PartTime $swapPart -Delta $(if ($dOn) { $ciDelta } else { $null }))
+            if ($dOn) { $nF = [int]$nSw }
+            # (N1) the seconds-cost total check: one stored row per finding key of the collection (the key inputs counted the work
+            # table's keys) -- else a WARNING and nothing recorded: the next run builds in full
+            $deltaOk = $true
+            if ($null -ne $ciDelta -and $ciDelta.Filled -and $nSw -ne [long]$ciDelta.Keys) {
+                $deltaOk = $false
+                # 3.1.66 review B (M1): a build from changes that fails its total check is built again IN FULL now, before the
+                # lifecycle reads anything (nothing is recorded for the stored rows, so the staging takes every CI); a full build
+                # that fails it too closes nothing this run
+                if ($dOn -and $useDb) {
+                    & $Log 'WARN' ('v3 model    : the findings per CI from changes came out {0:N0} stored for {1:N0} finding keys -- they are built again in full now, before the lifecycle' -f $nSw, [long]$ciDelta.Keys)
+                    $csOut2 = @{}
+                    if (Test-SIDataCiDbWork -Invoke $Invoke) { $nDb = Invoke-SIDataCiFindingFromDbRanged -Invoke $Invoke -Params $pDb -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -Log $Log -ChangedSet $ChangedSet -ChangedSetOut $csOut2 }
+                    else { $nDb = [long](& $Invoke (Get-SIDataCiFindingFromDbSql -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category)) $pDb 'scalar') }
+                    $ciDelta = $csOut2['Delta']; $dOn = $false
+                    if ($null -ne $ciDelta -and $ciDelta.Delta) { throw 'the findings per CI were to be built in full and were not' }
+                    $state.Read = $nDb; $state.Staged = $nDb; $expected = $nDb; $nF = [int]$nDb
+                    if ($state.LcStage) {
+                        if ($Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo) { $state.LcStaged = Invoke-SIDataCiLifecycleFromStage -Invoke $Invoke }
+                        else { $state.LcStaged = [long](& $Invoke (Get-SIDataCiLifecycleFromStageSql) @{} 'scalar') }
+                        if ($null -ne $fold -and [string]$fold.Status -eq 'ok') { $null = & $Invoke (Get-SIDataFoldAliasStageSql) @{ CollectionId = [string]$dbSrc.CollectionId } 'scalar' }
+                    }
+                    Clear-SIDataCiDeltaMark -Invoke $Invoke
+                    $nSw = [long](Invoke-SIDataCiFindingSwap -Invoke $Invoke -Expected ([long]$nF) -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -ContentHash:$hashOn -Full:$fullDue -Log $Log -CollectionText ([string]$timeText) -PartTime $swapPart -Delta $null)
+                    $nF = [int]$nSw
+                    $deltaOk = -not ($null -ne $ciDelta -and $ciDelta.Filled -and $nSw -ne [long]$ciDelta.Keys)
+                }
+                if (-not $deltaOk) {
+                    $noClose = $true
+                    $tw = ('the findings per CI came out {0:N0} stored for {1:N0} finding keys of the collection -- no finding is closed this run; the next run builds them in full' -f $nSw, [long]$ciDelta.Keys)
+                    & $Log 'WARN' ('v3 model    : ' + $tw); & $say 'WARNING' $tw
+                }
+            }
+            if ($null -ne $ciDelta -and $hashOn -and $deltaOk) { Complete-SIDataCiDelta -Invoke $Invoke -State $ciDelta -Log $Log }
             & $ph 'findings per CI: swap' ([long]$nF)
             try { Clear-SIDataCiStage -Invoke $Invoke -Table 'sidata.CiFindingStage' } catch { }
             if ($state.Pages -gt 1 -or $state.Cuts -gt 0) { & $Log 'INFO' ("v3 model    : the collection of {0} was read in {1} page(s) ({2} row(s), every one counted)" -f $collText, $state.Pages, $state.Read) }
@@ -2408,7 +2502,7 @@ function Invoke-SIDataCiSync {
             & $Log 'WARN' 'v3 model    : the finding lifecycle was not updated this run -- the database does not have the staging table of its input yet (the updater adds it). The findings are stored; nothing was closed.'
             & $say 'WARNING' 'the finding lifecycle was not updated this run (the database is not updated yet) -- the findings are stored; nothing was closed'
         } else {
-            $lc = Invoke-SIDataCiLifecycle -Invoke $Invoke -Staged:($state.LcStaged -gt 0) -SnapshotTime $snap -Complete ([bool]$cmp.Complete -and [bool]$dis.Known -and [bool]$oos.Known -and [bool]$srcFreeze.Known) -Log $Log -DisabledOwners $frozenOwners -OwnersKnown ([bool]$dis.Known -and [bool]$oos.Known) -SourceOwners @($srcFreeze.Owners) -FrozenReports $frozenReports
+            $lc = Invoke-SIDataCiLifecycle -Invoke $Invoke -Staged:($state.LcStaged -gt 0) -SnapshotTime $snap -Complete ([bool]$cmp.Complete -and [bool]$dis.Known -and [bool]$oos.Known -and [bool]$srcFreeze.Known -and -not [bool]$global:SI_DataSync_VulnStepFailed -and -not $noClose) -Log $Log -DisabledOwners $frozenOwners -OwnersKnown ([bool]$dis.Known -and [bool]$oos.Known) -SourceOwners @($srcFreeze.Owners) -FrozenReports $frozenReports
             if ($lc -and $lc.PSObject.Properties['Problem'] -and [string]$lc.Problem) { & $say 'WARNING' ('the finding lifecycle was not updated this run ({0}) -- the findings are stored; nothing was closed' -f [string]$lc.Problem) }
         }
         & $ph 'findings per CI: lifecycle' ([long]$(if ($lc) { [long]$lc.Seen + [long]$lc.Opened } else { -1 }))

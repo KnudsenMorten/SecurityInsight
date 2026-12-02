@@ -674,9 +674,13 @@ function Invoke-SIDataResponsibility {
     foreach ($c in $pending) {
         $res.Resolved += (Invoke-SIDataResolveCollection -Invoke $Invoke -CollectionId ([int]$c['CollectionId']) -Fingerprint $res.Fingerprint -DefaultDepartment $p.DefaultDepartment -BatchSize ([ref]$batch) -WithName:$withName)
     }
-    if ($withName) { $null = Invoke-SIDataDepartmentNameBackfill -Invoke $Invoke -Log $Log }
+    # 3.1.68 part 2 RUN-WEIGHT-1 (owner "remove all the code that touches old collections"): the two backfills of EARLIER collections
+    # are idle-time work -- the run (build scope 'newest') resolves its newest collection above, with its names; the data sync's
+    # idle mode (any other scope) does them
+    $siRespOlder = -not ((Get-Command -Name Get-SIDataBuildScope -ErrorAction SilentlyContinue) -and (Get-SIDataBuildScope) -eq 'newest')
+    if ($withName -and $siRespOlder) { $null = Invoke-SIDataDepartmentNameBackfill -Invoke $Invoke -Log $Log }
     # #1495 the collections prepared before: their views' department facet built from their departments, once
-    $null = Invoke-SIDataDepartmentFacetRepair -Invoke $Invoke -Log $Log
+    if ($siRespOlder) { $null = Invoke-SIDataDepartmentFacetRepair -Invoke $Invoke -Log $Log }
     if ($pending.Count) {
         & $Log 'OK' ("departments : {0} collection(s) resolved ({1} finding row(s))" -f $pending.Count, (@($res.Resolved | ForEach-Object { $_.Findings }) | Measure-Object -Sum).Sum)
     } else { & $Log 'INFO' 'departments : every collection is resolved with the current policy.' }

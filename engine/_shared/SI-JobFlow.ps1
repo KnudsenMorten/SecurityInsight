@@ -118,6 +118,8 @@ function Get-SIJobFlowMap {
                                                    StartsWhenReady = $(if ($j.PSObject.Properties['startsWhenReady']) { [bool]$j.startsWhenReady } else { $false })
                                                    # #754 'heldBy': steps it does not read but waits for by the owner's rule (a failed Detailed holds every connector)
                                                    HeldBy = @($(if ($j.PSObject.Properties['heldBy']) { @($j.heldBy) | Where-Object { $_ } | ForEach-Object { [string]$_ } }))
+                                                   # 3.1.66 'waitsInside': steps of the run the job waits for INSIDE (its own record), not to start
+                                                   WaitsInside = @($(if ($j.PSObject.Properties['waitsInside']) { @($j.waitsInside) | Where-Object { $_ } | ForEach-Object { [string]$_ } }))
                                                    # #748 'required': the update adds the step to a stored pipeline without it (where its job is installed)
                                                    Required = $(if ($j.PSObject.Properties['required']) { [bool]$j.required } else { $false })
                                                    # 'requiredWhy': the plain words the update says when it adds that step (and the web app when it keeps it)
@@ -1832,19 +1834,41 @@ function Test-SIJobFlowExecutionAtLimit {
     [bool](($end - $start).TotalSeconds -ge ($LimitSeconds - [Math]::Max(120, $LimitSeconds * 0.02)))
 }
 
+function Test-SIJobFlowIdleExecution {
+    <# PURE. 3.1.66 (release review B): was this execution (ARM shape) started as the data sync's IDLE pass -- SI_DATASYNC_MODE =
+       idle in its template (engine\pro-data\_shared\SI-DataSyncIdle.ps1, Get-SIDataIdleStartEnv)? Such an execution is never a
+       pipeline run's step. #>
+    param($Execution)
+    if ($null -eq $Execution) { return $false }
+    $p = if ($Execution.PSObject.Properties['properties']) { $Execution.properties } else { $Execution }
+    if ($null -eq $p -or -not $p.PSObject.Properties['template'] -or $null -eq $p.template) { return $false }
+    foreach ($c in @($p.template.containers)) {
+        if ($null -eq $c -or -not $c.PSObject.Properties['env']) { continue }
+        foreach ($e in @($c.env)) { if ($e -and [string]$e.name -eq 'SI_DATASYNC_MODE' -and ("$($e.value)".Trim().ToLowerInvariant()) -eq 'idle') { return $true } }
+    }
+    $false
+}
+
 function Select-SIJobFlowRunningExecution {
     <#
         PURE. Of a job's executions (Azure's list), the one that is running NOW (Running / Processing) -- the one that
-        started first when there are several. @{ Execution; StartedUtc ($null when Azure does not say) }, or $null when
+        started first when there are several. @{ Execution; StartedUtc ($null when Azure does not say); Idle }, or $null when
         none is running. The pipeline follows it as the step's run instead of starting a second one beside it.
+        3.1.66 (release review B): an execution started as the data sync's IDLE pass (Test-SIJobFlowIdleExecution) is never a
+        step's run: a step's own execution is answered first; when only an idle pass runs it is answered with Idle = $true --
+        the pipeline never follows it (it stops it and starts its step), while a reader that asks "does the job run" sees it.
+        IdleExecution: the idle pass that runs now ('' = none) -- whether one runs, whatever else runs beside it.
     #>
     param([AllowNull()][AllowEmptyCollection()][object[]]$Executions = @())
     $live = @(@($Executions) | Where-Object { $_ -and [string]$_.name -and $_.properties -and ([string]$_.properties.status) -in @('Running', 'Processing') } |
               Sort-Object { if ($_.properties.startTime) { ([datetime]$_.properties.startTime).ToUniversalTime() } else { [datetime]::MaxValue } })
     if (-not $live.Count) { return $null }
+    $steps = @($live | Where-Object { -not (Test-SIJobFlowIdleExecution -Execution $_) })
+    $idles = @($live | Where-Object { Test-SIJobFlowIdleExecution -Execution $_ })
+    $pick = if ($steps.Count) { $steps[0] } else { $live[0] }
     $started = $null
-    if ($live[0].properties.startTime) { try { $started = ([datetime]$live[0].properties.startTime).ToUniversalTime() } catch { $started = $null } }
-    [pscustomobject]@{ Execution = [string]$live[0].name; StartedUtc = $started }
+    if ($pick.properties.startTime) { try { $started = ([datetime]$pick.properties.startTime).ToUniversalTime() } catch { $started = $null } }
+    [pscustomobject]@{ Execution = [string]$pick.name; StartedUtc = $started; Idle = (-not $steps.Count); IdleExecution = $(if ($idles.Count) { [string]$idles[0].name } else { '' }) }
 }
 
 function Get-SIJobFlowExecutionStatusOf {
@@ -2489,6 +2513,19 @@ function Invoke-SIJobFlow {
         if (@(@($state.Steps) | Where-Object { @($a.Jobs) -contains [string]$_.Job -and -not (& $isEnded $_) }).Count) { return $null }
         $a
     }
+    # 3.1.66 (release review B): the data sync's IDLE pass found running where a step would follow its job ($st, the pass's
+    # execution) -- never followed: stopped (its work is resumable; the next idle window goes on where it stopped), and the
+    # step starts its own run, so the run loads its collection. A stop that fails is said; the pass then stops at its next
+    # step on its own (it sees the run). Dot-sourced: it reads this function's variables.
+    $stopIdlePass = {
+        param($st, [string]$IdleExecution)
+        $ipWhat = 'it stops at its next step'
+        if ($Stop) {
+            try { & $Stop $st.Job $IdleExecution; $ipWhat = 'it was stopped (it goes on in the next idle window)' }
+            catch { $ipWhat = ('it could not be stopped ({0}) and stops at its next step' -f $_.Exception.Message) }
+        }
+        & $Log 'WARN' ('step {0} {1}: the data sync''s idle pass ({2}) was still running -- never followed as the step: {3}; the step starts its own run' -f $st.Order, $st.Job, $IdleExecution, $ipWhat)
+    }
     # one step that may start now ($st, its awaited steps $aw). Dot-sourced: it reads and sets this function's variables;
     # $blocked and $gates are this pass's (computed once for the steps that become ready together, as for one group before)
     $startStep = {
@@ -2565,6 +2602,9 @@ function Invoke-SIJobFlow {
                 try { $already = & $Running $st.Job }
                 catch { $already = $null; & $Log 'INFO' ('step {0} {1}: whether its job is already running could not be checked ({2}) -- it is started' -f $st.Order, $st.Job, $_.Exception.Message) }
             }
+            # 3.1.66 (release review B): the data sync's IDLE pass is never followed as the step (it would end with nothing loaded
+            # and the step "Success": a day skipped) -- it is stopped (resumable: the next idle window goes on), the step starts
+            if ($already -and $already.PSObject.Properties['Idle'] -and $already.Idle) { . $stopIdlePass $st ([string]$already.Execution); $already = $null }
             $st.Attempts = [int]$st.Attempts + 1
             if ($already -and [string]$already.Execution) {
                 $st.Execution = [string]$already.Execution; $st.State = 'Running'
@@ -2610,6 +2650,8 @@ function Invoke-SIJobFlow {
             try { $saLive = & $Running $st.Job }
             catch { $saLive = $null; & $Log 'INFO' ('step {0} {1}: whether its job is already running could not be checked ({2}) -- it is started again' -f $st.Order, $st.Job, $_.Exception.Message) }
         }
+        # 3.1.66 (release review B): never the data sync's idle pass -- stopped, and the step starts again on its own run
+        if ($saLive -and $saLive.PSObject.Properties['Idle'] -and $saLive.Idle) { . $stopIdlePass $st ([string]$saLive.Execution); $saLive = $null }
         $st.Attempts = [int]$st.Attempts + 1
         if ($saLive -and [string]$saLive.Execution -and [string]$saLive.Execution -ne $saOld.Execution) {
             $st.Execution = [string]$saLive.Execution; $st.State = 'Running'
@@ -3417,6 +3459,8 @@ function Close-SIJobFlowCancelledRun {
         if ($Running -and [string]$st.State -notin @('Waiting', 'Skipped', 'Disabled', 'Success')) {
             $live = $null
             try { $live = & $Running $job } catch { $live = $null }
+            # 3.1.66 (release review B): the data sync's idle pass is never a run's step -- not this cancelled run's either
+            if ($live -and $live.PSObject.Properties['Idle'] -and $live.Idle) { $live = $null }
             if ($live -and [string]$live.Execution -and ((-not $since) -or (-not $live.StartedUtc) -or ([datetime]$live.StartedUtc).ToUniversalTime() -ge $since)) {
                 & $stopOne $job ([string]$live.Execution)
                 if ($StopWorkers) { try { $null = & $StopWorkers $job $(if ($live.StartedUtc) { ([datetime]$live.StartedUtc).ToUniversalTime() } else { $since }) ([string]$live.Execution) } catch { $failed.Add(('{0} (its workers): {1}' -f $job, $_.Exception.Message)) } }

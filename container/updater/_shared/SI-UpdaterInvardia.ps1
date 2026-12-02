@@ -397,7 +397,10 @@ function Invoke-SIUpdaterFromInvardia {
     $askGate = {
         if ($s['RunGate']) { & $s.RunGate $holder }
         elseif ($real -and (Get-Command -Name Invoke-SIUpdaterRunGate -ErrorAction SilentlyContinue)) {
+            # 3.1.66 (review A delta): a WAIT only for the data sync's idle pass is confirmed from Azure (its executions): a pass
+            # stopped or killed without saying its end never holds the update (an "update now" included)
             Invoke-SIUpdaterRunGate -Store $Store -Holder $holder -SubscriptionId $SubscriptionId -StartingRun $startingRun `
+                -IdlePassAlive { Test-SIUpdaterIdlePassRunning -Executions @(Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider 'Microsoft.App/jobs/caj-si-asset-datasync/executions') -List) } `
                 -BusyJobs { $en = Get-SIUpdaterEnvironment -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -UpdaterJob $updaterJob
                             @(Get-SIUpdaterBusyJobs -JobNames @($en.JobNames) -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId) } `
                 -DatabaseMissing { if ($Store -and "$($Store.Server)" -and "$($Store.Database)") { Test-SIUpdaterDatabaseMissing -Server ([string]$Store.Server) -Database ([string]$Store.Database) -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } else { $false } }
@@ -588,6 +591,15 @@ function Invoke-SIUpdaterFromInvardia {
         if ($Blocked -contains 'engine-image') { Write-UpdLog 'code: the customer blocks engine-image updates -- not asked' }
         else { $code = & $ask 'code' }
         if ($imgCheck -and -not $code) { & $icIdle (Get-SIImageCheckCandidate -Result $null).Line; return 0 }
+        # framework UPDATE-NOW: a FORCED update installs the signal's version from this ring's signed manifest ONLY -- a
+        # manifest that was not read, or that serves another version, installs nothing (said; the forced run reports it)
+        if (-not $imgCheck -and $global:SI_UpdaterForce -and "$($global:SI_UpdaterForce.Version)".Trim()) {
+            $fv = "$($global:SI_UpdaterForce.Version)".Trim()
+            $fWhy = if (-not $code) { 'the ring''s signed manifest was not read this run, so {0} was not installed' -f $fv }
+                    elseif ((Compare-SIInvardiaVersion "$($code.Version)" $fv) -ne 0) { 'the ring''s signed manifest serves {0}, not the {1} the force names -- nothing was installed' -f $code.Version, $fv }
+                    else { '' }
+            if ($fWhy) { $global:SI_UpdaterForce.Refused = $fWhy; Write-UpdLog ('code: forced update -- {0}' -f $fWhy); & $save; return 0 }
+        }
         if ($code) {
             $dec = Get-SIUpdaterInvardiaCodeDecision -Result $code -Deployed $Deployed -AppliedSequence $state.code.appliedSequence -AppliedWave ([string]$state.code.appliedWave) -Recorded ([string]$global:SI_UpdaterRecordedVersion)
             if ($imgCheck) {

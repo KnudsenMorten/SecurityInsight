@@ -51,8 +51,11 @@ if (-not (Get-Command -Name New-SIJobStartTemplate -ErrorAction SilentlyContinue
 if (-not (Get-Command -Name New-SIJobFlowSqlStore -ErrorAction SilentlyContinue)) {
     . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-JobFlow.ps1'))
 }
+# (the updater image carries it since 3.1.60 -- the forced update cancels from inside the install; a copy without it says
+# "not written" for its audit rows, Write-SIStopRunAudit)
 if (-not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) {
-    . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', 'pro-settings', 'SI-Audit.ps1'))
+    $__siSrAudit = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', 'pro-settings', 'SI-Audit.ps1')
+    if (Test-Path -LiteralPath $__siSrAudit) { . $__siSrAudit }
 }
 # the audit rows from a Support session at an install where support is read-only: the support grant opened just for the
 # write and closed again (setup\_shared\SI-SupportWrite.ps1)
@@ -536,7 +539,14 @@ function Invoke-SIStopRunAndUpdate {
         [System.Collections.IDictionary]$SupportGrant,
         # #1150: how near the next scheduled run makes the plan warn, and how long the start waits for a wake-up of the runner
         [int]$SlotWarnMinutes = 10,
-        [int]$WakeWaitMinutes = 5
+        [int]$WakeWaitMinutes = 5,
+        # framework UPDATE-NOW: more values on the cancel execution (the updater's forced path: SI_FLOW_CANCEL_FORCED = 1, so
+        # the runner's cancel sends the force-cancelled run record). Never one of the cancel's own names.
+        [System.Collections.IDictionary]$CancelEnv = @{},
+        # review 3.1.60 B#2 (the forced update): the jobs whose executions confirm the stop -- { param($JobName) } -> bool (default:
+        # every job of a run); and with -OnlyRunExecutions only executions that started with the cancelled run (10 min grace)
+        [scriptblock]$StepFilter,
+        [switch]$OnlyRunExecutions
     )
     $c = $script:SIStopRun
     $why = "$Reason".Trim()
@@ -560,7 +570,7 @@ function Invoke-SIStopRunAndUpdate {
     # ---- 0. PLAN ----
     $inst = Read-SIStopRunInstall -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
     if (-not @($inst.Jobs).Count) { throw ('No Container Apps job was found in {0} (subscription {1}) -- is this the install''s resource group? Nothing was started.' -f $ResourceGroup, $SubscriptionId) }
-    $watch = @(@($inst.StepJobs) + @($(if ($inst.Flow) { $c.FlowJob })) | Where-Object { $_ })
+    $watch = @(@($inst.StepJobs | Where-Object { -not $StepFilter -or [bool](& $StepFilter ([string]$_)) }) + @($(if ($inst.Flow) { $c.FlowJob })) | Where-Object { $_ })
     $ex = Read-SIStopRunExecutions -Arm $Arm -Base $inst.Base -JobNames $watch
     $t0 = & $nowU
     $act = Get-SIStopRunActivity -Executions $ex -FlowJob $c.FlowJob -NowUtc $t0
@@ -637,6 +647,7 @@ function Invoke-SIStopRunAndUpdate {
         if (-not $flowJob) { throw ('{0} could not be read -- nothing was started' -f $c.FlowJob) }
         $envC = [ordered]@{ SI_FLOW_CANCEL = '1'; SI_FLOW_CANCEL_REASON = $why; SI_AUDIT_STARTED_BY = $by; SI_FLOW_TRIGGER = 'manual' }
         if ($targetId) { $envC['SI_FLOW_CANCEL_RUN'] = $targetId }
+        foreach ($ck in @($CancelEnv.Keys)) { if (-not $envC.Contains([string]$ck)) { $envC[[string]$ck] = [string]$CancelEnv[$ck] } }
         $ans = & $Arm 'POST' ('{0}/{1}/start?api-version={2}' -f $inst.Base, $c.FlowJob, $c.ArmApi) (New-SIJobStartTemplate -Job $flowJob -Env $envC -What $c.FlowJob)
         $cancelExec = Get-SIStopRunExecName $ans
         if (-not $cancelExec) { throw ('{0} was asked to start but named no execution -- check Operations > Jobs; the updater was NOT started' -f $c.FlowJob) }
@@ -652,6 +663,8 @@ function Invoke-SIStopRunAndUpdate {
         while ($true) {
             $tn = & $nowU
             $exN = Read-SIStopRunExecutions -Arm $Arm -Base $inst.Base -JobNames $watch
+            # review 3.1.60 B#2: only the cancelled run's own executions confirm its stop (one older than the run is not its)
+            if ($OnlyRunExecutions -and $rv -and $rv.StartedUtc) { $since = ([datetime]$rv.StartedUtc).ToUniversalTime().AddMinutes(-10); foreach ($jk in @($exN.Map.Keys)) { $exN.Map[$jk] = @(@($exN.Map[$jk]) | Where-Object { $_ -and (-not $_.StartUtc -or $_.StartUtc -ge $since) }) } }
             $cx = @(@($exN.Map[$c.FlowJob]) | Where-Object { $_ -and $_.Name -eq $cancelExec })[0]
             $cancelEnded = [bool]($cx -and -not $cx.Running -and $cx.Status)
             $actN = Get-SIStopRunActivity -Executions $exN -FlowJob $c.FlowJob -NowUtc $tn -Ignore @($cancelExec)
@@ -808,6 +821,7 @@ function Write-SIStopRunAudit {
     param([scriptblock]$Sql, [string]$SqlWhy, [Parameter(Mandatory)][string]$Action, [string]$By, [string]$Target, [string]$Reason, [string]$OutcomeText, $After,
           [System.Collections.IDictionary]$SupportGrant, [scriptblock]$Say)
     if (-not $Sql) { return ('not written from here ({0}){1}' -f $(if ($SqlWhy) { $SqlWhy } else { 'the install''s database is not reachable' }), $(if ($Action -eq 'job.flowrun.cancel') { ' -- the cancel execution writes job.flowrun.stop itself' } else { '' })) }
+    if (-not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) { return ('{0} not written (the audit writer is not in this copy){1}' -f $Action, $(if ($Action -eq 'job.flowrun.cancel') { ' -- the cancel execution writes job.flowrun.stop itself' } else { '' })) }
     $warn = New-Object System.Collections.Generic.List[string]
     # the warning collector is made HERE: GetNewClosure copies only the variables of the scope it runs in, so made inside
     # $write it held no $warn and a refused audit write THREW ("cannot call a method on a null-valued expression") -- after

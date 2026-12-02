@@ -1,0 +1,21 @@
+{
+  "version": "3.1.68",
+  "date": "2026-12-02",
+  "type": "fix-only",
+  "summary": "The data sync works on the newest data only; clean-up of older data runs between runs.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Data sync works on the newest data only",
+      "text": "The data sync writes and builds the newest collection and reads the one before it to show what changed. A check of all stored finding history no longer runs during the data sync."
+    },
+    {
+      "title": "Clean-up runs between runs",
+      "text": "Removing data past its retention, old tasks and old asset details, and filling in values on older rows now happen when no run is active, and stop as soon as a run starts."
+    },
+    {
+      "title": "Results unchanged",
+      "text": "The newest collection's results are the same as before. Older collections keep what is already stored. Vulnerabilities over time is updated from the days with new events."
+    }
+  ]
+}

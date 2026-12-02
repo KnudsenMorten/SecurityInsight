@@ -141,16 +141,20 @@ Describe 'the schema and the wiring' {
         (Get-SIHistoryStateRemoveSql) | Should -Match ([regex]::Escape("TRUNCATE TABLE sidata.FindingState WITH (PARTITIONS ("))
         (Get-SIHistoryMemberRemoveSql) | Should -Match "sp_getapplock @Resource = N'sidata\.PublishedRun'"
     }
-    It 'the history window: 30 days by default (owner decision, the engine''s own fallback), 0 = the kept collections; the catalog says 30 days' {
+    It 'the history window: 3.1.67 HIST-NEWEST-1 -- ALWAYS 0 = the history follows the kept collections (newest + 2); SI_Data_HistoryDays is no longer read' {
         $old = Get-Variable -Name SI_Data_HistoryDays -Scope Global -ValueOnly -ErrorAction SilentlyContinue
         try {
             Remove-Variable -Name SI_Data_HistoryDays -Scope Global -ErrorAction SilentlyContinue
             $none = { param($s, $p, $m) if ($m -eq 'scalar') { return $null }; , @() }
-            Read-SIDataHistoryDays -Invoke $none | Should -Be 30
-            Read-SIHistoryPartitionDays -Invoke $none | Should -Be 30
-            Read-SIDataHistoryDays -Invoke $none -Value '0' | Should -Be 0
-            Read-SIHistoryPartitionDays -Invoke { param($s, $p, $m) '"45"' } | Should -Be 45
-        } finally { if ($null -ne $old) { $global:SI_Data_HistoryDays = $old } }
+            Read-SIDataHistoryDays -Invoke $none | Should -Be 0
+            Read-SIHistoryPartitionDays -Invoke $none | Should -Be 0
+            Read-SIDataHistoryDays -Invoke $none -Value '45' | Should -Be 0
+            Read-SIHistoryPartitionDays -Invoke { param($s, $p, $m) '"45"' } | Should -Be 0
+            $global:SI_Data_HistoryDays = 30
+            Read-SIDataHistoryDays -Invoke $none | Should -Be 0
+            Read-SIHistoryPartitionDays -Invoke $none | Should -Be 0
+            (Get-SIHistoryMemberRemoveSql) | Should -Match 'IF @dw IS NULL OR @dw < 0 SET @dw = 0;'
+        } finally { Remove-Variable -Name SI_Data_HistoryDays -Scope Global -ErrorAction SilentlyContinue; if ($null -ne $old) { $global:SI_Data_HistoryDays = $old } }
         $cat = Get-Content -Raw (Join-Path $script:Root 'config\settings.catalog.locked.json') | ConvertFrom-Json
         $e = @($cat.settings | Where-Object { $_.name -eq 'SI_Data_HistoryDays' })[0]
         # the catalog is the generator's output (SIv3-SettingsCatalogGenerated): a commented-out example has no default value, only
@@ -192,30 +196,30 @@ Describe 'REAL SQL: the history on the collection partitions' -Skip:(-not $scrip
             $r.Status | Should -Be 'ok'; $r.Verified | Should -Be 4
             $sum1 = Sum $inv $ids[0] 'stored'
             (Sum $inv $ids[0] 'history') | Should -Be $sum1
-            [string](& $inv "SELECT SumHistory FROM sidata.HistoryRun WHERE CollectionId = $($ids[0])" @{} 'scalar') | Should -Be $sum1 -Because 'the compare''s own checksum is the collection''s'
+            # moved on purpose 2026-12-01 (3.1.66): owner 'history only, warehouse style' -- reconciliation per load, the full compare on demand (the run keeps the reconciliation's checksum)
+            $rs1 = Get-SIDataHistoryReconcileSum -Invoke $inv -CollectionId $ids[0] -Columns (Read-SIDataHistoryColumns -Invoke $inv)
+            $rs1.History | Should -Be $rs1.Stored
+            [string](& $inv "SELECT SumHistory FROM sidata.HistoryRun WHERE CollectionId = $($ids[0])" @{} 'scalar') | Should -Be $rs1.History -Because 'the reconciliation''s own checksum is the collection''s'
             $states = Count $inv 'SELECT COUNT_BIG(*) FROM sidata.FindingState'
             $members = Count $inv 'SELECT COUNT_BIG(*) FROM sidata.FindingStateMember'
             $b0 = Boundaries $inv
             Mark $inv $ids[0]
             $h = Invoke-SIPartitionHousekeeping -Invoke $upd -Keep 2 -Migrate $false -Sleep { param($ms) }
             @($h.Removed | ForEach-Object { [long]$_.CollectionId }) | Should -Be @($ids[0]) -Because ($h.Lines -join ' / ')
-            @($h.Removed)[0].Merged | Should -Be 0 -Because 'the history still holds rows in the range: it is never folded'
-            HasBoundary $inv $ids[0] | Should -BeTrue -Because 'the range of the retired collection is not folded while the history holds it'
+            @($h.Removed)[0].Merged | Should -Be 0 -Because 'the history still held rows in the range when the rows left: never folded then'
             Count $inv "SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = $($ids[0])" | Should -Be 0
-            Count $inv 'SELECT COUNT_BIG(*) FROM sidata.FindingState' | Should -Be $states -Because 'every state is kept'
-            Count $inv 'SELECT COUNT_BIG(*) FROM sidata.FindingStateMember' | Should -Be $members
-            (Sum $inv $ids[0] 'history') | Should -Be $sum1 -Because 'FROZEN: the history gives the collection back exactly as it was stored in full'
-            # the data sync's next run: never writes a frozen collection again, and leaves its retention to the partition step
+            # 3.1.67 HIST-NEWEST-1 (owner 2026-12-01 "prior we kept only 2 extra besides new"; replaces the 30 days, decision 3):
+            # nothing is kept FROZEN -- the history follows the kept collections, so the retired collection's history leaves by its
+            # partition in the same housekeeping (the history window is 0 whatever SI_Data_HistoryDays says)
+            Count $inv "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $($ids[0])" | Should -Be 0 -Because ($h.Lines -join ' / ')
+            Count $inv "SELECT COUNT_BIG(*) FROM sidata.HistoryRun WHERE CollectionId = $($ids[0])" | Should -Be 0
+            Count $inv 'SELECT COUNT_BIG(*) FROM sidata.FindingStateMember' | Should -BeLessThan $members
+            Count $inv 'SELECT COUNT_BIG(*) FROM sidata.FindingState' | Should -BeLessOrEqual $states
+            # the data sync's next run: writes nothing (the kept ones are current), leaves no state nobody holds
             $r2 = Invoke-SIDataHistory -Invoke $inv -Mode 'on' -Log $script:Quiet -FirstSize 17
             $r2.Status | Should -Be 'ok'; $r2.Written | Should -Be 0
-            (Sum $inv $ids[0] 'history') | Should -Be $sum1
             Orphans $inv | Should -Be 0
-            # the same collection with an UNVERIFIED history is not kept frozen: its members leave by their partition
-            [void](& $inv "UPDATE sidata.HistoryRun SET State = N'differs' WHERE CollectionId = $($ids[0])" @{} 'nonquery')
-            $h2 = Invoke-SIPartitionHousekeeping -Invoke $upd -Keep 2 -Migrate $false -Sleep { param($ms) }
-            Count $inv "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $($ids[0])" | Should -Be 0 -Because ($h2.Lines -join ' / ')
-            Orphans $inv | Should -Be 0
-            foreach ($c in $ids[1..3]) { Assert-Same $inv $c "kept collection $c after the fold and the frozen one left" }
+            foreach ($c in $ids[1..3]) { Assert-Same $inv $c "kept collection $c after the fold and the retired one's history left" }
         } finally { Remove-TestDb $d.Name }
     }
 
@@ -319,8 +323,11 @@ Describe 'REAL SQL: the history on the collection partitions' -Skip:(-not $scrip
                 [string](& $a.Invoke "SELECT State FROM sidata.HistoryRun WHERE CollectionId = $c" @{} 'scalar') | Should -Be 'verified'
                 $stored = Sum $a.Invoke $c 'stored'
                 (Sum $a.Invoke $c 'history') | Should -Be $stored -Because "collection ${c}: the history is the stored rows"
-                [string](& $a.Invoke "SELECT SumHistory FROM sidata.HistoryRun WHERE CollectionId = $c" @{} 'scalar') | Should -Be $stored -Because 'the checksum the resumed compare added up is the whole collection''s'
-                [string](& $a.Invoke "SELECT SumStored FROM sidata.HistoryRun WHERE CollectionId = $c" @{} 'scalar') | Should -Be $stored
+                # moved on purpose 2026-12-01 (3.1.66): owner 'history only, warehouse style' -- reconciliation per load, the full compare on demand (the run keeps the reconciliation's checksum)
+                $rsc = Get-SIDataHistoryReconcileSum -Invoke $a.Invoke -CollectionId $c -Columns (Read-SIDataHistoryColumns -Invoke $a.Invoke)
+                [string](& $a.Invoke "SELECT SumHistory FROM sidata.HistoryRun WHERE CollectionId = $c" @{} 'scalar') | Should -Be $rsc.History -Because 'the checksum the resumed reconciliation added up is the whole collection''s'
+                [string](& $a.Invoke "SELECT SumStored FROM sidata.HistoryRun WHERE CollectionId = $c" @{} 'scalar') | Should -Be $rsc.Stored
+                $rsc.Stored | Should -Be $rsc.History
                 (Sum $b.Invoke $c 'history') | Should -Be $stored -Because 'interrupted + resumed = uninterrupted'
                 Count $a.Invoke "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $c" | Should -Be 240
                 Assert-Same $a.Invoke $c "migrated collection $c"

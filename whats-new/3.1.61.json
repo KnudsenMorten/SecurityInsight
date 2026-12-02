@@ -1,0 +1,17 @@
+{
+  "version": "3.1.61",
+  "date": "2026-11-30",
+  "type": "fix-only",
+  "summary": "The data sync no longer repeats work, and a long one shows its progress.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Data sync speed",
+      "text": "The data sync no longer repeats work or waits on small batches. Every stored row and every report result is the same as before; only the time changed."
+    },
+    {
+      "title": "Progress while it loads",
+      "text": "A long data sync writes a progress line every few minutes, so it never looks stuck."
+    }
+  ]
+}

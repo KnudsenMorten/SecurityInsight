@@ -1,12 +1,15 @@
 @page
 @model SI.Management.Web.Pages.Findings.IndexModel
 @inject SI.Management.Web.Collection.IPartialCollections PartialMarks
+@inject SI.Management.Web.Collection.IRebuildMarks RebuildMarkReader
 @using SI.Management.Core.ProData
 @{
     ViewData["Title"] = "Findings";
     // a collection an Admin released although its run was incomplete is MARKED PARTIAL wherever it is shown
     var marks = await PartialMarks.MarksAsync(default);
     var shownId = Model.C ?? Model.Collections.FirstOrDefault()?.CollectionId;
+    // 3.1.66 an earlier collection a merge changed that the data sync has not rebuilt yet says so
+    var mergeMark = (await RebuildMarkReader.MarksAsync(default)).MergeOf(shownId);
     var shownMark = shownId is not null && marks.TryGetValue(shownId, out var sm) ? sm : null;
     // per report (owner 2026-10-19): only when the findings shown can come from one of those reports (a report filter narrows it)
     var partialNotice = SI.Management.Web.Collection.PartialNotice.For(shownMark, "/Findings", User.IsAdmin(), Model.Rep);
@@ -84,6 +87,7 @@
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
 @if (Model.Notice is not null) { <div class="notice warn" role="status">@Model.Notice</div> }
 @if (partialNotice is not null) { <partial name="~/Pages/Shared/_PartialNotice.cshtml" model="partialNotice" /> }
+@if (mergeMark is not null) { <div class="notice warn" role="status" data-merge-rebuild-pending="@mergeMark.CollectionId">@SI.Management.Web.Collection.MergeRebuildMark.Text</div> }
 
 @* the filter form: the collection is picked here (it submits on change); the search, the filters, the sort and the size
    sit in the list's toolbar row (form attribute), the one row of every view (owner 2026-10-19) *@

@@ -290,7 +290,9 @@ function ConvertFrom-SISupportGrantQueueXml {
     if (-not "$Xml".Trim()) { return @() }
     $x = [xml]($Xml -replace '^﻿', '')
     $out = [System.Collections.Generic.List[object]]::new()
-    foreach ($m in @($x.QueueMessagesList.QueueMessage)) {
+    # #1511: by XPath -- an EMPTY list (<QueueMessagesList/>) reads as a string through the property path, so the messages are
+    # selected as nodes: none = @(), one or more = each of them
+    foreach ($m in @($x.SelectNodes('/QueueMessagesList/QueueMessage'))) {
         if ($null -eq $m) { continue }
         $ins = [datetime]::UtcNow
         try { $ins = [datetime]::Parse([string]$m.InsertionTime, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal') } catch { }

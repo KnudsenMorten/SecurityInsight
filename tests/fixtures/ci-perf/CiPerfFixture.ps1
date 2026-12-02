@@ -442,7 +442,11 @@ function New-CiPerfBeforeWorld {
         # comparison runs with an empty ledger, so nothing is merged away)
         # #1054 (CI build version 12): the placeholder device names -- the old function takes them and ignores them (the fixture's
         # devices all have real names, so both builds name every CI the same)
-        $extra = @{ 'New-SICiDocument' = @('$Lifecycle', '$Previous', '[hashtable]$ScopeChangedAt', '[string[]]$PlaceholderNames', '[hashtable]$DeletionProof'); 'Invoke-SICiCore' = @('$Lifecycle', '[hashtable]$PreviousLifecycle', '[hashtable]$ScopeChangedAt'); 'Resolve-SIObjectIdentity' = @('[hashtable]$MergedAway') }[$fd.Name]
+        # L-cost-1 (2026-11-29): the pinned identity keys (the merge's pins, SI-CiBuildRun passes -PinnedIdKeys) -- the old identity
+        # resolution takes them and ignores them (the comparison runs with an empty ledger and no merge decisions, so nothing is pinned);
+        # and the software exceptions (Invoke-SICiCore passes -SoftwareExceptions to the enrichment) -- the old enrichment takes them
+        # and ignores them (the fixture has no software exception, so both builds enrich the same)
+        $extra = @{ 'New-SICiDocument' = @('$Lifecycle', '$Previous', '[hashtable]$ScopeChangedAt', '[string[]]$PlaceholderNames', '[hashtable]$DeletionProof'); 'Invoke-SICiCore' = @('$Lifecycle', '[hashtable]$PreviousLifecycle', '[hashtable]$ScopeChangedAt'); 'Resolve-SIObjectIdentity' = @('[hashtable]$MergedAway', '[hashtable]$PinnedIdKeys'); 'Invoke-SICiEnrichment' = @('$SoftwareExceptions') }[$fd.Name]
         if ($extra -and $fd.Body.ParamBlock) {
             $have = @($fd.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
             $add = @($extra | Where-Object { $have -notcontains (($_ -replace '^\[[^\]]+\]', '').TrimStart('$')) })
@@ -451,9 +455,22 @@ function New-CiPerfBeforeWorld {
                 $text = $text.Substring(0, $at) + $(if (@($have).Count) { ', ' } else { '' }) + ($add -join ', ') + $text.Substring($at)
             }
         }
+        # L-cost-1 refresh (coordinator decision 2026-11-29): the behaviour changes the CI build took AFTER the speed-up (80609aace,
+        # 2026-10-17) are carried into the old copy, in the old copy's own form (pipelines, not loops), so the "same CIs" compare
+        # holds every field and still measures the speed-up. A refresh to a later commit cannot do this: every commit after
+        # 80609aace already holds the sped-up code. bff811655 (2026-11-09): SI_CI_CL's linked objects carry the link's state
+        # ($script:SICiPostLinkedFields -- left out where the link has none). The anchor is checked: a changed copy throws.
+        $port = @{ 'ConvertTo-SICiPostRow' = @(, @(
+                    'if ($f -eq ''si_linked_objects'') { $v = @(@($v) | Where-Object { $_ } | ForEach-Object { [ordered]@{ provider = $_.provider; id = $_.id } }) }',
+                    'if ($f -eq ''si_linked_objects'') { $v = @(@($v) | Where-Object { $_ } | ForEach-Object { $o = [ordered]@{ provider = $_.provider; id = $_.id }; $st = [string](Get-SIItemValue $_ ''state''); if ($st) { $o[''state''] = $st }; $o }) }')) }[$fd.Name]
+        foreach ($pp in @($port)) {
+            if (-not $pp) { continue }
+            if (-not $text.Contains($pp[0])) { throw ('CiPerfFixture: the old copy of {0} no longer holds the line the L-cost-1 port replaces' -f $fd.Name) }
+            $text = $text.Replace($pp[0], $pp[1])
+        }
         $texts[$fd.Name] = $text.Replace('$PSScriptRoot', ("'{0}'" -f $dir.Replace("'", "''")))
     }
-    $names = [string[]]@($texts.Keys | Sort-Object { -$_.Length })
+    $names =[string[]]@($texts.Keys | Sort-Object { -$_.Length })
     $map = @{}; foreach ($n in $names) { $i = $n.IndexOf('-'); $map[$n.ToLowerInvariant()] = $n.Substring(0, $i + 1) + 'Before' + $n.Substring($i + 1) }
     $rx = New-Object System.Text.RegularExpressions.Regex(('(?<![\w-])(' + (($names | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(?![\w-])'), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     $sb = New-Object System.Text.StringBuilder

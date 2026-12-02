@@ -178,22 +178,29 @@ DECLARE @carried INT = 0;
 -- would have. A database without the column reads as before.
 DECLARE @rc TABLE (Seen DATETIME2(3) NOT NULL, Name NVARCHAR(256) NOT NULL, PRIMARY KEY (Seen, Name));
 DECLARE @rcCarry NVARCHAR(200) = CASE WHEN COL_LENGTH('sidata.RaReportStatus', 'QueryHashCarry') IS NOT NULL THEN N'MAX(r.QueryHashCarry)' ELSE N'CAST(NULL AS NVARCHAR(400))' END;
+-- 3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary'): the fingerprint each
+-- report had at a sighting is read from its SEGMENTS (#rcs: a run of the same fingerprint, cut where it changes or where
+-- 400 days pass without a row -- Get-SIDataReportChangeSegmentSql), computed once (once per run in ranges: @rcSeg), never
+-- a sort of every earlier row per distinct sighting -- the same reports, the same sightings.
+IF OBJECT_ID('tempdb..#rcs') IS NOT NULL DROP TABLE #rcs;
+CREATE TABLE #rcs (ReportName NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, FromTime DATETIME2(3) NOT NULL, LastTime DATETIME2(3) NOT NULL,
+    NextFrom DATETIME2(3) NULL, QueryHash NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL);
 DECLARE @rcSql NVARCHAR(MAX) = N'
 ;WITH seen AS (SELECT DISTINCT s.LastSeen AS Seen FROM sidata.CiFindingState s WHERE s.State <> N''closed'' AND s.LastSeen < @t/*R:s.OwnerKey*/),
 cur AS (SELECT r.ReportName, MAX(r.QueryHash) AS H, ' + @rcCarry + N' AS C FROM sidata.RaReportStatus r
         WHERE r.Grain = N''Detailed'' AND r.CollectionTime BETWEEN DATEADD(second, -5, @t) AND DATEADD(second, 5, @t) GROUP BY r.ReportName),
-prev AS (SELECT x.Seen, p.ReportName, p.QueryHash FROM seen x
-         CROSS APPLY (SELECT r.ReportName, r.QueryHash, ROW_NUMBER() OVER (PARTITION BY r.ReportName ORDER BY r.CollectionTime DESC) AS rn
-                      FROM sidata.RaReportStatus r
-                      WHERE r.Grain = N''Detailed'' AND r.QueryHash IS NOT NULL AND r.CollectionTime <= DATEADD(second, 5, x.Seen)
-                        AND r.CollectionTime < DATEADD(second, -5, @t) AND r.CollectionTime >= DATEADD(day, -400, x.Seen)) p
-         WHERE p.rn = 1)
+prev AS (SELECT x.Seen, g.ReportName, g.QueryHash FROM seen x
+         JOIN #rcs g ON g.FromTime <= DATEADD(second, 5, x.Seen) AND (g.NextFrom IS NULL OR g.NextFrom > DATEADD(second, 5, x.Seen))
+                    AND g.LastTime >= DATEADD(day, -400, x.Seen))
 SELECT DISTINCT p.Seen, LEFT(p.ReportName, 256) FROM prev p LEFT JOIN cur c ON c.ReportName = p.ReportName
 WHERE (c.ReportName IS NOT NULL AND c.H IS NOT NULL AND c.H <> p.QueryHash
        AND NOT (c.C IS NOT NULL AND CHARINDEX(N'';'' + p.QueryHash + N'';'', N'';'' + REPLACE(c.C, N'' '', N'''') + N'';'') > 0))
    OR (c.ReportName IS NULL AND EXISTS (SELECT 1 FROM cur WHERE cur.H IS NOT NULL));';
 IF @complete = N'1' AND OBJECT_ID('sidata.RaReportStatus') IS NOT NULL AND COL_LENGTH('sidata.RaReportStatus', 'QueryHash') IS NOT NULL
+BEGIN
+/*SI_RC_SEGMENTS*/
     INSERT @rc EXEC sp_executesql @rcSql, N'@t DATETIME2(3)/*RPL*/', @t = @t/*RPV*/;
+END
 /*SI_EQUIVALENCE_DECL*/
 -- #406 OWNER DECISION 2026-10-19 ("Close as asset retired"): the CIs SecurityInsight has RETIRED (sidata.Ci Lifecycle). A
 -- finding on such a CI is closed as 'asset_retired' -- also one this collection still reports -- and is neither seen nor
@@ -343,6 +350,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (v.Name, v.Value);/*}SNAP*/
 COMMIT TRANSACTION;
 DROP TABLE #lcf;
 DROP TABLE #rk;
+DROP TABLE #rcs;
 SELECT @opened AS Opened, @seen AS Seen, @reopened AS Reopened, @closed AS Closed, @absent AS Absent, @frozen AS Frozen, 0 AS Skipped, N'' AS Note, @carried AS Carried, 0 AS Repaired,
        @retiredClosed AS RetiredClosed, (SELECT COUNT(*) FROM @reo WHERE WasReason = N'asset_retired' OR WasReason LIKE N'asset deleted in %') AS Reactivated, @rekeyed AS Rekeyed;
 '@
@@ -401,7 +409,14 @@ END
     }
     $frFill = ''
     if ($WithFrozenReports) { $frFill = 'INSERT @fr SELECT DISTINCT LEFT(z.k, 256) FROM OPENJSON(ISNULL(@frozenReports, N''[]'')) WITH (k NVARCHAR(MAX) ''$'') z WHERE z.k IS NOT NULL AND z.k <> N'''';' }
-    $out = $sql.Replace('/*SI_DISABLED_OWNERS*/', $fill).Replace('/*SI_FROZEN_REPORTS*/', $frFill).Replace('/*SI_EQUIVALENCE_DECL*/', $eqDecl).Replace('/*SI_EQUIVALENCE*/', $eqStep)
+    # 3.1.66 the report segments: computed here (the one statement), or -- in ranges -- read from @rcSeg, which the ranged
+    # runner computes ONCE per run (Invoke-SIDataFindingStateRanged); an empty @rcSeg computes them here as well
+    # (the ranged runner swaps the marked block for Get-SIDataReportChangeSegmentFromParamSql when it has read them; any
+    # other caller of the ranged statement -- a range run again on its own -- computes them here, no parameter needed)
+    $rcSeg = "    INSERT #rcs (ReportName, FromTime, LastTime, NextFrom, QueryHash)`n" + (Get-SIDataReportChangeSegmentSql) + ';'
+    if ($Ranged) { $rcSeg = '/*RCJ{*/' + $rcSeg + '/*}RCJ*/' }
+    $out = $sql.Replace('/*SI_RC_SEGMENTS*/', $rcSeg)
+    $out = $out.Replace('/*SI_DISABLED_OWNERS*/', $fill).Replace('/*SI_FROZEN_REPORTS*/', $frFill).Replace('/*SI_EQUIVALENCE_DECL*/', $eqDecl).Replace('/*SI_EQUIVALENCE*/', $eqStep)
     $out = Convert-SIDataFindingStateRangeText -Sql $out -Ranged:$Ranged
     if ($FromStage) {
         # 2026-11-07: NO forced seek on the staged rows (review): an install without the key index (Kind, OwnerKey) would then
@@ -466,6 +481,62 @@ ELSE
     $out = $out.Replace($ret, ("    FROM sidata.Ci c WHERE c.Lifecycle = N'retired'`n" +
         "      AND c.CiId IN (SELECT s.CiId FROM sidata.CiFindingState s WHERE s.CiId IS NOT NULL/*R:s.OwnerKey*/ UNION SELECT f.CiId FROM #lcf f WHERE f.CiId IS NOT NULL);"))
     $out.Replace('/*RSKIP*/', $skip).Replace('/*ABS*/', ' AND s.LastSnapshot < @t')
+}
+
+function Get-SIDataReportChangeSegmentSql {
+    <#
+        PURE. 3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary') -- #690 (34)
+        REPORT CHANGED read from SEGMENTS instead of one sort of every earlier row per distinct sighting: per report (as the
+        database's collation groups its names), the Detailed rows before this collection (@t) with a fingerprint, cut into
+        runs where the fingerprint or the spelling of the name changes (exactly, binary) or where more than 400 days pass
+        between two rows. A sighting X (+5 s) falls in exactly one segment (FromTime <= X < NextFrom); its newest row at or
+        before X is in that segment, and it is within the 400 days of before exactly when the segment's LastTime is (inside a
+        segment no gap is over 400 days) -- so the segment's fingerprint and name are the ones the per-sighting sort picked.
+        Columns: ReportName, FromTime, LastTime, NextFrom, QueryHash (aliases n, f, l, x, h with -Json).
+    #>
+    param([switch]$Json)
+    $names = if ($Json) { 'g.ReportName AS n, g.FromTime AS f, g.LastTime AS l, LEAD(g.FromTime) OVER (PARTITION BY g.ReportName ORDER BY g.FromTime) AS x, g.QueryHash AS h' }
+             else { 'g.ReportName, g.FromTime, g.LastTime, LEAD(g.FromTime) OVER (PARTITION BY g.ReportName ORDER BY g.FromTime), g.QueryHash' }
+    @"
+    SELECT $names
+    FROM (SELECT MAX(b.ReportName) AS ReportName, b.Seg, MIN(b.CollectionTime) AS FromTime, MAX(b.CollectionTime) AS LastTime, MAX(b.QueryHash) AS QueryHash
+          FROM (SELECT a.ReportName, a.CollectionTime, a.QueryHash,
+                       SUM(CASE WHEN a.PT IS NULL OR a.CollectionTime > DATEADD(day, 400, a.PT)
+                                  OR CAST(a.PH AS VARBINARY(MAX)) <> CAST(a.QueryHash AS VARBINARY(MAX))
+                                  OR CAST(a.PN AS VARBINARY(MAX)) <> CAST(a.ReportName AS VARBINARY(MAX)) THEN 1 ELSE 0 END)
+                           OVER (PARTITION BY a.ReportName ORDER BY a.CollectionTime ROWS UNBOUNDED PRECEDING) AS Seg,
+                       MIN(a.ReportName) OVER (PARTITION BY a.ReportName) AS Grp
+                FROM (SELECT r.ReportName, r.CollectionTime, r.QueryHash,
+                             LAG(r.QueryHash) OVER (PARTITION BY r.ReportName ORDER BY r.CollectionTime) AS PH,
+                             LAG(r.ReportName) OVER (PARTITION BY r.ReportName ORDER BY r.CollectionTime) AS PN,
+                             LAG(r.CollectionTime) OVER (PARTITION BY r.ReportName ORDER BY r.CollectionTime) AS PT
+                      FROM sidata.RaReportStatus r
+                      WHERE r.Grain = N'Detailed' AND r.QueryHash IS NOT NULL AND r.CollectionTime < DATEADD(second, -5, @t)) a) b
+          GROUP BY b.Grp, b.Seg) g
+"@
+}
+
+function Get-SIDataReportChangeSegmentFromParamSql {
+    <# PURE. The segments' fill from @rcSeg (the JSON Get-SIDataReportChangeSegmentJsonSql answered once for the run); a text
+       that is not JSON computes them as the statement does. #>
+    "    IF ISJSON(@rcSeg) = 1`n        INSERT #rcs (ReportName, FromTime, LastTime, NextFrom, QueryHash)`n" +
+    "        SELECT j.n, j.f, j.l, j.x, j.h FROM OPENJSON(@rcSeg) WITH (n NVARCHAR(256) '`$.n', f DATETIME2(3) '`$.f', l DATETIME2(3) '`$.l', x DATETIME2(3) '`$.x', h NVARCHAR(64) '`$.h') AS j;`n" +
+    "    ELSE BEGIN`n    INSERT #rcs (ReportName, FromTime, LastTime, NextFrom, QueryHash)`n" + (Get-SIDataReportChangeSegmentSql) + ";`n    END"
+}
+
+function Get-SIDataReportChangeSegmentJsonSql {
+    <# PURE. The report segments of collection @snap as ONE JSON text (the ranged lifecycle's @rcSeg, read once per run);
+       '[]' when the run is not complete or the database has no fingerprints (the statement then has none either). #>
+    @"
+SET NOCOUNT ON;
+DECLARE @t DATETIME2(3) = TRY_CONVERT(DATETIME2(3), @snap, 127);
+IF @t IS NULL OR @complete <> N'1' OR OBJECT_ID('sidata.RaReportStatus') IS NULL OR COL_LENGTH('sidata.RaReportStatus', 'QueryHash') IS NULL
+    SELECT N'[]';
+ELSE
+    SELECT ISNULL((
+$(Get-SIDataReportChangeSegmentSql -Json)
+    FOR JSON PATH), N'[]');
+"@
 }
 
 function Get-SIDataCiStagedFrozenOwnersSql {
@@ -779,6 +850,21 @@ WHERE ISJSON(c.DocJson) = 1 AND c.CiId IN (SELECT s.CiId FROM sidata.CiFindingSt
 IF OBJECT_ID('sidata.CiService') IS NOT NULL
     UPDATE o SET ServiceKeys = LEFT((SELECT STRING_AGG(CAST(cs.ServiceKey AS NVARCHAR(MAX)), N';') WITHIN GROUP (ORDER BY cs.ServiceKey) FROM sidata.CiService cs WHERE cs.CiId = o.CiId), 1000)
     FROM #o o;
+-- 3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary') a state WITHOUT a CI
+-- reads its stored finding by asset id: N'asset:' + LOWER(AssetId) can use no index, so it was matched per state against
+-- every stored finding of its key. Now ONCE per statement (per range): the newest stored finding per (asset owner key,
+-- finding key) of the finding keys those states have, hash-joined -- the same candidates, the same newest one.
+CREATE TABLE #am (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, FindingKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL,
+    FindingType NVARCHAR(32) COLLATE DATABASE_DEFAULT NULL, Title NVARCHAR(1000) COLLATE DATABASE_DEFAULT NULL, PRIMARY KEY (OwnerKey, FindingKey));
+INSERT #am (OwnerKey, FindingKey, FindingType, Title)
+SELECT x.OwnerKey, x.FindingKey, x.FindingType, x.Title
+FROM (SELECT N'asset:' + LOWER(cf.AssetId) AS OwnerKey, cf.FindingKey, cf.FindingType, cf.Title,
+             ROW_NUMBER() OVER (PARTITION BY N'asset:' + LOWER(cf.AssetId), cf.FindingKey ORDER BY cf.CollectionTime DESC, cf.CiFindingId DESC) AS rn
+      FROM sidata.CiFinding cf
+      WHERE cf.AssetId IS NOT NULL
+        AND cf.FindingKey IN (SELECT s.FindingKey FROM sidata.CiFindingState s WHERE s.CiId IS NULL AND (s.State <> N'closed' OR s.ClosedAt >= @last)/*R:s.OwnerKey*/)) x
+WHERE x.rn = 1
+  AND EXISTS (SELECT 1 FROM sidata.CiFindingState s WHERE s.CiId IS NULL AND s.OwnerKey = x.OwnerKey AND s.FindingKey = x.FindingKey/*R:s.OwnerKey*/);
 -- the new columns are written through dynamic SQL: this statement compiles on a database the updater has not updated yet
 EXEC sp_executesql N'
 UPDATE s SET
@@ -797,8 +883,8 @@ OUTER APPLY (SELECT TOP (1) u.FindingType, u.Title FROM (
                  SELECT TOP (1) cf.FindingType, cf.Title, cf.CollectionTime FROM sidata.CiFinding cf
                  WHERE s.CiId IS NOT NULL AND cf.CiId = s.CiId AND cf.FindingKey = s.FindingKey ORDER BY cf.CollectionTime DESC
                  UNION ALL
-                 SELECT TOP (1) cf.FindingType, cf.Title, cf.CollectionTime FROM sidata.CiFinding cf
-                 WHERE s.CiId IS NULL AND cf.FindingKey = s.FindingKey AND N''asset:'' + LOWER(cf.AssetId) = s.OwnerKey ORDER BY cf.CollectionTime DESC) u
+                 SELECT am.FindingType, am.Title, CAST(NULL AS DATETIME2(3)) FROM #am am
+                 WHERE s.CiId IS NULL AND am.OwnerKey = s.OwnerKey AND am.FindingKey = s.FindingKey) u
              ORDER BY u.CollectionTime DESC) f
 CROSS APPLY (SELECT CASE LOWER(REPLACE(REPLACE(ISNULL(s.Severity, N''''), N'' '', N''''), N''-'', N''''))
                         WHEN N''critical'' THEN @crit WHEN N''veryhigh'' THEN @crit WHEN N''high'' THEN @high
@@ -862,7 +948,12 @@ EXEC sp_executesql N'
 UPDATE d SET Lifecycle = c.Lifecycle, InternetExposed = c.InternetExposed,
        ServiceCount = (SELECT COUNT(*) FROM sidata.CiService sv WHERE sv.CiId = d.CiId),
        ServiceCriticality = LEFT(JSON_VALUE(c.DocJson, ''$.si_service_criticality''), 64),
-       RelationCount = (SELECT COUNT(*) FROM sidata.CiRelation r WHERE (r.FromCiId = d.CiId OR r.ToCiId = d.CiId) AND r.State = N''active''),
+       -- 3.1.66 (moved on purpose 2026-12-01: owner ''are there more findings that kills time unneccassary''): the relations
+       -- from the CI (From index) plus those to it (To index) minus those both from and to it -- the count of the one OR,
+       -- which could use neither index
+       RelationCount = (SELECT COUNT(*) FROM sidata.CiRelation r WHERE r.FromCiId = d.CiId AND r.State = N''active'')
+                     + (SELECT COUNT(*) FROM sidata.CiRelation r WHERE r.ToCiId = d.CiId AND r.State = N''active'')
+                     - (SELECT COUNT(*) FROM sidata.CiRelation r WHERE r.FromCiId = d.CiId AND r.ToCiId = d.CiId AND r.State = N''active''),
        OverdueFindings = (SELECT COUNT(*) FROM sidata.CiFindingState s WHERE s.CiId = d.CiId AND s.State <> N''closed'' AND s.Excluded = 0 AND s.DueAt < SYSUTCDATETIME()
                             AND NOT (s.ExemptionId IS NOT NULL AND (s.ExemptedUntil IS NULL OR s.ExemptedUntil > SYSUTCDATETIME()))),
        ExemptedFindings = (SELECT COUNT(*) FROM sidata.CiFindingState s WHERE s.CiId = d.CiId AND s.State <> N''closed''
@@ -905,8 +996,10 @@ function Invoke-SIDataCiRetention {
     if (-not $Log) { $Log = { param($l, $m) } }
     $total = 0L; $clock = [Diagnostics.Stopwatch]::StartNew(); $said = 0.0; $lastMs = 0L
     $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue)
+    # 2026-12-01 (3.1.66) a delete of retention: paced as before, whether people use the web app or not
+    $always = @{}; if ($paced -and (Get-Command -Name Invoke-SISqlPacing).Parameters.ContainsKey('AlwaysPace')) { $always['AlwaysPace'] = $true }
     while ($true) {
-        if ($paced) { $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Log $Log; if ($pace.Shrink) { $Batch = [Math]::Max(1000L, [long][Math]::Floor($Batch / 2)) } }
+        if ($paced) { $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Log $Log @always; if ($pace.Shrink) { $Batch = [Math]::Max(1000L, [long][Math]::Floor($Batch / 2)) } }
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $v = & $Invoke (Get-SIDataCiRetentionSql -Batch ([int][Math]::Min([double][int]::MaxValue, [double]$Batch))) $Params 'scalar'
         $n = 0L; if ($null -ne $v -and -not ($v -is [System.DBNull])) { $n = [long]$v }
@@ -1127,6 +1220,20 @@ function Invoke-SIDataFindingStateRanged {
         if ($Log) { & $Log 'INFO' 'v3 model    : finding lifecycle -- goes on where the last run left this collection (the owners before its mark are done)' }
     }
     if ($Invoke.PSObject.Properties['SIRangeFirstTake'] -and [long]$Invoke.SIRangeFirstTake -gt 0) { $FirstTake = [long]$Invoke.SIRangeFirstTake }
+    # 3.1.66 the reports' fingerprint segments (report changed) ONCE for the run, not once per range; not read = '' and every
+    # range computes them itself (the same rows, only slower)
+    $rcm = [regex]::Match($Sql, '/\*RCJ\{\*/.*?/\*\}RCJ\*/', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if ($rcm.Success) {
+        $seg = $null
+        if ($Params.ContainsKey('rcSeg')) { $seg = [string]$Params['rcSeg'] }
+        else {
+            try { $v = & $Invoke (Get-SIDataReportChangeSegmentJsonSql) @{ snap = $Snap; complete = [string]$Params['complete'] } 'scalar'; if ($null -ne $v -and $v -isnot [System.DBNull]) { $seg = [string]$v } } catch { $seg = $null }
+        }
+        if ($seg) {
+            $Sql = $Sql.Substring(0, $rcm.Index) + (Get-SIDataReportChangeSegmentFromParamSql) + $Sql.Substring($rcm.Index + $rcm.Length)
+            $Params = @{} + $Params; $Params['rcSeg'] = $seg
+        } elseif ($Params.ContainsKey('rcSeg')) { $Params = @{} + $Params; $Params.Remove('rcSeg') }
+    }
     $take = [Math]::Max(1L, $FirstTake); $i = 0; $lastMs = 0L
     # 2026-11-07 the fixed cost per range, learned from the ranges of a tiny size (Update-SIDataFixedCostMs): the next size is
     # worked out on the part of the time that grows with it (a large install: ~8 s per range whatever its size kept every

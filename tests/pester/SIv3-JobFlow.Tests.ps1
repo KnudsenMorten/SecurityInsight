@@ -107,7 +107,9 @@ Describe 'the dependency map and the default flow' {
     It 'the ServiceNow vulnerability connector runs after the CMDB connector and the SQL connector; mails after both' {
         $script:Map.Jobs['asset-vulns-servicenow'].Needs | Should -Contain 'asset-cmdb'
         $script:Map.Jobs['close-loop-mail'].Needs | Should -Contain 'asset-vulns-servicenow'
-        $script:Map.Jobs['asset-datasync'].Needs | Should -Contain 'asset-vulnerabilities'
+        # moved on purpose 2026-12-01 (3.1.66): owner 'if they block time let them go too' -- the data sync waits for the vulnerability connector INSIDE ('waitsInside'), not to start
+        $script:Map.Jobs['asset-datasync'].Needs | Should -Not -Contain 'asset-vulnerabilities'
+        $script:Map.Jobs['asset-datasync'].WaitsInside | Should -Contain 'asset-vulnerabilities'
         $script:Map.Jobs['asset-datasync'].Needs | Should -Not -Contain 'asset-vulns-servicenow'
         $i = [array]::IndexOf($script:Map.DefaultFlow, 'asset-vulns-servicenow')
         $i | Should -BeGreaterThan ([array]::IndexOf($script:Map.DefaultFlow, 'asset-cmdb'))

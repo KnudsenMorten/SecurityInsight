@@ -1,0 +1,13 @@
+{
+  "version": "3.1.64",
+  "date": "2026-12-01",
+  "type": "fix-only",
+  "summary": "The data sync looks rows up directly in more places, so large installations finish sooner.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Faster data sync",
+      "text": "Several steps of the data sync searched a whole working table for each row. They now look rows up directly. Every stored row is the same as before; only the time changed."
+    }
+  ]
+}

@@ -87,7 +87,10 @@ function New-SIDataSqlInvoke {
     $openSql = ${function:Open-SISqlConnectionRetry}
     # the statement retry (SI-SqlRetry.ps1), as values: which failures are Azure SQL's platform answers, and the pauses
     $isTransient = ${function:Test-SISqlStatementTransient}
-    $waits = if ($PSBoundParameters.ContainsKey('StatementWaits')) { @($StatementWaits) } else { @(Get-SISqlStatementRetryWaits) }
+    # 2026-12-01 (3.1.66) a statement that timed out or was throttled is noted for the SQL pacing (SI-SqlPacing.ps1): it backs
+    # off then, whether people use the web app or not (as a value: the closure cannot see dot-sourced functions)
+    $distressFn = ${function:Write-SISqlPacingDistress}
+    $waits =if ($PSBoundParameters.ContainsKey('StatementWaits')) { @($StatementWaits) } else { @(Get-SISqlStatementRetryWaits) }
     $sleepFn = if ($Sleep) { $Sleep } else { { param($s) Start-Sleep -Seconds $s } }
     $connectFn = $Connect
     # #1310 (framework 8.18): one call that runs long says what it waits on (SI-WaitBeat.ps1), as values for the closure.
@@ -194,6 +197,8 @@ function New-SIDataSqlInvoke {
                     default  { [void]$cmd.ExecuteNonQuery() }
                 }
             } catch {
+                # 2026-12-01 (3.1.66) a timeout or the database's throttling: the pacing backs off (never fails the statement's own path)
+                if ($distressFn) { try { $null = & $distressFn -ErrorRecord $_ } catch { } }
                 # a broken connection is not handed out again by the pool
                 if ($cn -is [System.Data.SqlClient.SqlConnection]) { try { [System.Data.SqlClient.SqlConnection]::ClearPool($cn) } catch { } }
                 throw
@@ -703,8 +708,10 @@ function Get-SIDataCiLifecycleRestampSql {
         The collections the views open by default that were stored before the lifecycle was stamped: the newest complete
         Detailed collection and the published one (sidata.PublishedRun), when their CiLifecycleAt is empty. Older collections
         stay as they were (their findings count as active -- their trend days are what they were). Never a retired collection.
+        3.1.66 S0-6: within the build scope (SI-DataBuildRule.ps1) -- the run stamps the newest one, the idle mode the published one.
     #>
     $live = Get-SIDataLiveFilter -Alias 'c'
+    if (Get-Command -Name Get-SIDataBuildScope -ErrorAction SilentlyContinue) { if ((Get-SIDataBuildScope) -ne 'all') { $live += Get-SIDataBuildFilter -Alias 'c' } }
     @"
 SELECT c.CollectionId, CONVERT(nvarchar(10), c.CollectionTime, 23) AS [Day], c.CollectionTime
 FROM sidata.Collection AS c
@@ -815,6 +822,97 @@ SELECT [Day], Opened, Closed, Reopened, OpenAtEndOfDay FROM #lc;
 -- #855 W9: the closes by reason, where the database carries the columns (the data sync adds them: Get-SIDataCiLifecycleColumnsSql)
 IF COL_LENGTH('sidata.VulnLifecycleDaily', 'ClosedFixed') IS NOT NULL
     EXEC sp_executesql N'UPDATE d SET ClosedFixed = l.ClosedFixed, ClosedRetired = l.ClosedRetired, ClosedOther = l.ClosedOther FROM sidata.VulnLifecycleDaily AS d JOIN #lc AS l ON l.[Day] = d.[Day];';
+COMMIT;
+SELECT COUNT(*) FROM #lc;
+'@
+}
+
+function Get-SIDataVulnLifecycleIncrementalSql {
+    <#
+        3.1.68 part 2 (RUN-WEIGHT-1): THE SAME DAYS AS Get-SIDataVulnLifecycleSql, worked out again only from the earliest day an
+        event came in for since the last build -- the events are written once and never changed (vuln.VulnerabilityEvent, an
+        identity key), so a day before the first new event's day cannot change. THE MARK: sidata.ViewState 'vuln-lifecycle' =
+        'v1|<the highest EventId the last build read>'. From the day D = the earliest day of an event above the mark (no new event:
+        the last day built -- today's row grows): the days D .. today are deleted and written again, each day's open total the
+        day before D's total plus the running sum of the changes from D on, and the BASELINE of each source with an event in that
+        window (its first Open event and that event's run, #292) read by the source's own first Open event (the same expressions
+        as the full statement). A full build -- every day, as Get-SIDataVulnLifecycleSql -- when the mark is missing or not this
+        version, when the mark is above the events (events were removed), when the table is empty, or with @Full = 1. Answers
+        the days written; -1 without the close-loop.
+    #>
+    @'
+SET XACT_ABORT ON;
+IF OBJECT_ID('vuln.VulnerabilityEvent') IS NULL BEGIN SELECT -1; RETURN; END;
+DECLARE @maxId bigint = (SELECT MAX(EventId) FROM vuln.VulnerabilityEvent);
+IF @maxId IS NULL BEGIN SELECT 0; RETURN; END;
+DECLARE @last date = CAST(SYSUTCDATETIME() AS date);
+DECLARE @markV nvarchar(64) = CASE WHEN OBJECT_ID('sidata.ViewState') IS NOT NULL THEN (SELECT Value FROM sidata.ViewState WHERE Name = N'vuln-lifecycle') END;
+DECLARE @markId bigint = CASE WHEN @markV LIKE N'v1|%' THEN TRY_CONVERT(bigint, SUBSTRING(@markV, 4, 40)) END;
+DECLARE @from date = NULL;   -- NULL = every day (the full build)
+IF ISNULL(CONVERT(int, @Full), 0) = 0 AND @markId IS NOT NULL AND @markId <= @maxId AND EXISTS (SELECT 1 FROM sidata.VulnLifecycleDaily)
+BEGIN
+    DECLARE @built date = (SELECT MAX([Day]) FROM sidata.VulnLifecycleDaily);
+    SET @from = (SELECT CAST(MIN([At]) AS date) FROM vuln.VulnerabilityEvent WHERE EventId > @markId);
+    IF @from IS NULL OR @from > @built SET @from = @built;
+END
+DECLARE @first date = ISNULL(@from, (SELECT CAST(MIN([At]) AS date) FROM vuln.VulnerabilityEvent));
+DECLARE @fromAt datetime2(0) = CAST(@first AS datetime2(0));
+-- the open total at the end of the day before the window (0 for the full build: the running sum starts at the first event)
+DECLARE @open0 int = CASE WHEN @from IS NULL THEN 0 ELSE ISNULL((SELECT TOP (1) d.OpenAtEndOfDay FROM sidata.VulnLifecycleDaily AS d WHERE d.[Day] < @from ORDER BY d.[Day] DESC), 0) END;
+CREATE TABLE #src (Source nvarchar(60) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+IF @from IS NULL INSERT #src (Source) SELECT DISTINCT i.Source FROM vuln.VulnerabilityItem AS i;
+ELSE INSERT #src (Source) SELECT DISTINCT i.Source FROM vuln.VulnerabilityEvent AS e JOIN vuln.VulnerabilityItem AS i ON i.SysId = e.SysId WHERE e.[At] >= @fromAt;
+CREATE TABLE #lc ([Day] date PRIMARY KEY, Opened int, Closed int, Reopened int, OpenAtEndOfDay int, ClosedFixed int, ClosedRetired int, ClosedOther int);
+WITH firstopen AS (
+    -- #292 THE BASELINE (as the full statement): each source's first Open event -- read per source of the window, by its own
+    -- first Open event (the same MIN as GROUP BY i.Source over every event)
+    SELECT s.Source, x.FirstAt
+    FROM #src AS s
+    CROSS APPLY (SELECT MIN(e.[At]) AS FirstAt FROM vuln.VulnerabilityEvent AS e JOIN vuln.VulnerabilityItem AS i ON i.SysId = e.SysId WHERE i.Source = s.Source AND e.Action = 'Open') AS x
+    WHERE x.FirstAt IS NOT NULL
+), baseline AS (
+    SELECT f.Source, f.FirstAt,
+           (SELECT TOP (1) e2.RunId FROM vuln.VulnerabilityEvent AS e2 JOIN vuln.VulnerabilityItem AS i2 ON i2.SysId = e2.SysId
+             WHERE i2.Source = f.Source AND e2.Action = 'Open' AND e2.[At] = f.FirstAt) AS RunId
+    FROM firstopen AS f
+), ev AS (
+    SELECT CAST(e.[At] AS date) AS [Day],
+           SUM(CASE WHEN e.Action = 'Open'
+                     AND NOT (b.Source IS NOT NULL AND ((b.RunId IS NOT NULL AND e.RunId = b.RunId)
+                                                     OR (b.RunId IS NULL AND CAST(e.[At] AS date) = CAST(b.FirstAt AS date))))
+                    THEN 1 ELSE 0 END) AS Opened,
+           SUM(CASE WHEN e.Action IN ('Close', 'EngineerClose') THEN 1 ELSE 0 END) AS Closed,
+           SUM(CASE WHEN e.Action IN ('Close', 'EngineerClose') AND LEFT(ISNULL(e.Reason, N''), CHARINDEX(N':', ISNULL(e.Reason, N'') + N':') - 1) = N'Remediated' THEN 1 ELSE 0 END) AS ClosedFixed,
+           SUM(CASE WHEN e.Action IN ('Close', 'EngineerClose') AND LEFT(ISNULL(e.Reason, N''), CHARINDEX(N':', ISNULL(e.Reason, N'') + N':') - 1) = N'AssetRetired' THEN 1 ELSE 0 END) AS ClosedRetired,
+           SUM(CASE WHEN e.Action = 'Reopen' THEN 1 ELSE 0 END) AS Reopened,
+           SUM(CASE WHEN e.ToState = 'Open' AND ISNULL(e.FromState, '') <> 'Open' THEN 1
+                    WHEN e.FromState = 'Open' AND ISNULL(e.ToState, '') <> 'Open' THEN -1 ELSE 0 END) AS Delta
+    FROM vuln.VulnerabilityEvent AS e
+    LEFT JOIN vuln.VulnerabilityItem AS i ON i.SysId = e.SysId
+    LEFT JOIN baseline AS b ON b.Source = i.Source
+    WHERE e.[At] >= @fromAt
+    GROUP BY CAST(e.[At] AS date)
+), cal AS (
+    SELECT @first AS [Day] UNION ALL SELECT DATEADD(day, 1, [Day]) FROM cal WHERE [Day] < @last
+)
+INSERT #lc ([Day], Opened, Closed, Reopened, OpenAtEndOfDay, ClosedFixed, ClosedRetired, ClosedOther)
+SELECT cal.[Day], ISNULL(ev.Opened, 0), ISNULL(ev.Closed, 0), ISNULL(ev.Reopened, 0),
+       @open0 + SUM(ISNULL(ev.Delta, 0)) OVER (ORDER BY cal.[Day] ROWS UNBOUNDED PRECEDING),
+       ISNULL(ev.ClosedFixed, 0), ISNULL(ev.ClosedRetired, 0), ISNULL(ev.Closed, 0) - ISNULL(ev.ClosedFixed, 0) - ISNULL(ev.ClosedRetired, 0)
+FROM cal LEFT JOIN ev ON ev.[Day] = cal.[Day]
+OPTION (MAXRECURSION 0);
+BEGIN TRAN;
+IF @from IS NULL DELETE FROM sidata.VulnLifecycleDaily;
+ELSE DELETE FROM sidata.VulnLifecycleDaily WHERE [Day] >= @from;
+INSERT sidata.VulnLifecycleDaily ([Day], Opened, Closed, Reopened, OpenAtEndOfDay)
+SELECT [Day], Opened, Closed, Reopened, OpenAtEndOfDay FROM #lc;
+IF COL_LENGTH('sidata.VulnLifecycleDaily', 'ClosedFixed') IS NOT NULL
+    EXEC sp_executesql N'UPDATE d SET ClosedFixed = l.ClosedFixed, ClosedRetired = l.ClosedRetired, ClosedOther = l.ClosedOther FROM sidata.VulnLifecycleDaily AS d JOIN #lc AS l ON l.[Day] = d.[Day];';
+IF OBJECT_ID('sidata.ViewState') IS NOT NULL
+BEGIN
+    UPDATE sidata.ViewState SET Value = CONCAT(N'v1|', @maxId), UpdatedAt = SYSUTCDATETIME() WHERE Name = N'vuln-lifecycle';
+    IF @@ROWCOUNT = 0 INSERT sidata.ViewState (Name, Value) VALUES (N'vuln-lifecycle', CONCAT(N'v1|', @maxId));
+END
 COMMIT;
 SELECT COUNT(*) FROM #lc;
 '@
@@ -971,9 +1069,9 @@ function Get-SIDataDeriveFindingSql {
     # committed, while that worker waited on this one's: a deadlock. By the key only, each transaction reads only its own rows.
     # #1498 (four queue workers deadlocked again at 100,000 rows, 2026-11-28 -- the graphs: each batch held X on its own new keys
     # and waited U on the OTHER worker's keys and on shared PAGES, the two writers' new rows being interleaved on the same pages):
-    # ROWLOCK = the update locks rows, never a page another writer's rows share; FORCESEEK on BOTH key columns = by the full clustered key (a plain FORCESEEK was met by a seek on CollectionId alone -- the whole collection' range, the graphs at the first fix), never a
+    # 3.1.58: NO ROWLOCK -- sidata.Finding carries the columnstore index NCCI_Finding_Load (row/page locks off), so SQL refuses a ROW granularity hint on it ("locking at the specified granularity is inhibited": every RA Detailed report failed on 3.1.57). FORCESEEK on BOTH key columns = by the full clustered key (a plain FORCESEEK was met by a seek on CollectionId alone -- the whole collection' range, the graphs at the first fix), never a
     # range. Each transaction then locks only its own rows.
-    $from = if ($IdTable) { "FROM $IdTable AS fid INNER LOOP JOIN sidata.Finding AS f WITH (ROWLOCK, FORCESEEK (PK_Finding (CollectionId, FindingId))) ON f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId = fid.id" } else { 'FROM sidata.Finding AS f' }
+    $from = if ($IdTable) { "FROM $IdTable AS fid INNER LOOP JOIN sidata.Finding AS f WITH (FORCESEEK (PK_Finding (CollectionId, FindingId))) ON f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId = fid.id" } else { 'FROM sidata.Finding AS f' }
     $tail = if ($CarriedRowColumns -and -not $RowColumns) { "DECLARE @n int = @@ROWCOUNT;`r`n" + (Get-SIDataRowColumnsSql -Carried -NoCount) + "`r`nSELECT @n;" } else { 'SELECT @@ROWCOUNT;' }
     (@'
 UPDATE f SET
@@ -1142,9 +1240,9 @@ function Get-SIDataDeriveTypedSql {
     # committed, while that worker waited on this one's: a deadlock. By the key only, each transaction reads only its own rows.
     # #1498 (four queue workers deadlocked again at 100,000 rows, 2026-11-28 -- the graphs: each batch held X on its own new keys
     # and waited U on the OTHER worker's keys and on shared PAGES, the two writers' new rows being interleaved on the same pages):
-    # ROWLOCK = the update locks rows, never a page another writer's rows share; FORCESEEK on BOTH key columns = by the full clustered key (a plain FORCESEEK was met by a seek on CollectionId alone -- the whole collection' range, the graphs at the first fix), never a
+    # 3.1.58: NO ROWLOCK -- sidata.Finding carries the columnstore index NCCI_Finding_Load (row/page locks off), so SQL refuses a ROW granularity hint on it ("locking at the specified granularity is inhibited": every RA Detailed report failed on 3.1.57). FORCESEEK on BOTH key columns = by the full clustered key (a plain FORCESEEK was met by a seek on CollectionId alone -- the whole collection' range, the graphs at the first fix), never a
     # range. Each transaction then locks only its own rows.
-    $from = if ($IdTable) { "FROM $IdTable AS fid INNER LOOP JOIN sidata.Finding AS f WITH (ROWLOCK, FORCESEEK (PK_Finding (CollectionId, FindingId))) ON f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId = fid.id" } else { 'FROM sidata.Finding AS f' }
+    $from = if ($IdTable) { "FROM $IdTable AS fid INNER LOOP JOIN sidata.Finding AS f WITH (FORCESEEK (PK_Finding (CollectionId, FindingId))) ON f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId = fid.id" } else { 'FROM sidata.Finding AS f' }
     $tail = if ($CarriedRowColumns -and -not $RowColumns) { (Get-SIDataRowColumnsSql -Carried -NoCount) + "`r`n" } else { '' }
     # (1) the rows whose DetailJson is JSON (the old derive's rows): every column; (2) the others in the range: only what the
     # old statements wrote on them (the parts) and the two new columns -- found by what (1) wrote, never by reading DetailJson
@@ -1289,7 +1387,7 @@ function Get-SIDataTypedInsertSql {
         no answer of its own (the batch answers its own count). The caller declares -IdTable and @CollectionId.
     #>
     param([Parameter(Mandatory)]$Plan, [string]$IdTable = '@ins')
-    # #1498 IN SLICES OF THE IDS, each its own statement: with ROWLOCK (Get-SIDataDeriveTypedSql -IdTable) a statement over more
+    # #1498 IN SLICES OF THE IDS, each its own statement: with row locks (the full-key FORCESEEK of Get-SIDataDeriveTypedSql -IdTable; no ROWLOCK hint since 3.1.58 -- the columnstore index refuses it) a statement over more
     # than ~5,000 rows would have its row locks ESCALATED to the whole table (sidata.Finding keeps the default escalation) --
     # every other worker's insert would then wait. 3,000 rows a statement stays below the threshold with its page intent locks.
     # THE INSERT BEFORE IT is not sliced: its batches are sized by their text (Write-SIDataLoadRows), not by rows, and can hold
@@ -1858,6 +1956,9 @@ function Invoke-SIDataFindingRanges {
     $size = [long]20000; if ($BatchSize -and $BatchSize.Value -gt 0) { $size = [long]$BatchSize.Value }
     $after = $Lo - 1
     $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue); $lastMs = 0L
+    # 2026-11-30 each range's size from this loop's own measurements (a part every range costs + a part per id): a statement
+    # whose every range has a fixed cost no longer halves the size to its floor and stays there (Get-SIDataNextSize -Fit)
+    $fit = $null; if (Get-Command -Name New-SIDataSizeFit -ErrorAction SilentlyContinue) { $fit = New-SIDataSizeFit }
     while ($after -lt $Hi) {
         if ($paced) { $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs; if ($pace.Shrink) { $size = [Math]::Max(500L, [long][Math]::Floor($size / 2)) } }
         $upto = [Math]::Min($Hi, $after + $size)
@@ -1870,7 +1971,7 @@ function Invoke-SIDataFindingRanges {
         $done += [long]$ans
         $sw.Stop(); $lastMs = $sw.ElapsedMilliseconds
         $after = $upto
-        $size = Get-SIDataNextSize -Current $size -ElapsedMs $sw.ElapsedMilliseconds -TargetMs $TargetMs -Minimum 500
+        $size = Get-SIDataNextSize -Current $size -ElapsedMs $sw.ElapsedMilliseconds -TargetMs $TargetMs -Minimum 500 -Fit $fit
     }
     if ($BatchSize) { $BatchSize.Value = $size }
     $done
@@ -2008,15 +2109,18 @@ function Get-SIDataRiskPartsStampSql {
 }
 
 function Get-SIDataRiskPartsPendingSql {
-    <# The complete collections (rows not removed) whose rows do not all carry the parts yet, newest first, with how far a fill came. #>
-    @'
+    <# The complete collections (rows not removed) whose rows do not all carry the parts yet, newest first, with how far a fill came.
+       3.1.66 S0-6: within the build scope (SI-DataBuildRule.ps1) -- the run's newest collection gets its parts with its derive, the
+       older ones are the idle mode's backfill. #>
+    $scope = ''; if (Get-Command -Name Get-SIDataBuildScope -ErrorAction SilentlyContinue) { if ((Get-SIDataBuildScope) -ne 'all') { $scope = Get-SIDataBuildFilter -Alias 'c' } }
+    @"
 SELECT c.CollectionId, c.RiskPartsUpto AS Upto,
        (SELECT MIN(f.FindingId) FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) AS Lo,
        (SELECT MAX(f.FindingId) FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) AS Hi
 FROM sidata.Collection AS c
-WHERE c.Status = N'Complete' AND c.RiskPartsAt IS NULL AND c.RetiredAt IS NULL
+WHERE c.Status = N'Complete' AND c.RiskPartsAt IS NULL AND c.RetiredAt IS NULL$scope
 ORDER BY c.CollectionTime DESC;
-'@
+"@
 }
 
 function Invoke-SIDataRiskPartsBackfill {
@@ -2093,8 +2197,12 @@ function Get-SIDataSummaryRiskPartsSql {
         the base worked out as the side's score minus its factors' points and the factors by name, from the row's own columns
         (the same rule as the findings, Get-SIDataRiskPartsSql). The sides' scores and points stay the row's own columns.
         Answers the rows written; the caller repeats until 0.
+        -NewestOnly (3.1.68 part 2, RUN-WEIGHT-1): only the rows of the newest Summary collection (its CollectionTime, the key's
+        lead) -- what a run may write; the earlier rows are the idle mode's backfill.
     #>
+    param([switch]$NewestOnly)
     $n = { param($t) Get-SIDataRiskPartsNumberExpr -Text $t }
+    $only = if ($NewestOnly) { ' AND s.CollectionTime = (SELECT MAX(x.CollectionTime) FROM sidata.SummaryRow AS x)' } else { '' }
     @"
 SET NOCOUNT ON;
 UPDATE TOP (CONVERT(int, @Batch)) s SET
@@ -2109,7 +2217,7 @@ OUTER APPLY OPENJSON(CASE WHEN ISJSON(s.RowJson) = 1 THEN s.RowJson END) WITH (
     cb nvarchar(max) N'$.RiskConsequenceBase', ci nvarchar(max) N'$.RiskFactor_Consequence_Impacts',
     pb nvarchar(max) N'$.RiskProbabilityBase', pi nvarchar(max) N'$.RiskFactor_Probability_Impacts') AS j
 CROSS APPLY (SELECT $(& $n 'j.cb') AS ABase, $(& $n 'j.pb') AS VBase) AS p
-WHERE s.RiskAssetDerived IS NULL;
+WHERE s.RiskAssetDerived IS NULL$only;
 SELECT @@ROWCOUNT;
 "@
 }
@@ -2119,15 +2227,21 @@ function Invoke-SIDataSummaryRiskParts {
         The Summary rows (new and earlier) get the risk score's parts, in batches, within -BudgetSeconds (the rest on the next
         run). NEVER THROWS: @{ Ready; Rows; Error }.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log, [int]$BudgetSeconds = 300, [int]$Batch = 20000, [switch]$DryRun)
+    # -NewestOnly (3.1.68 part 2, RUN-WEIGHT-1): the newest Summary collection's rows only -- also whenever the build scope is
+    # 'newest' (the run); the earlier rows are the data sync's idle mode's backfill (any other scope)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log, [int]$BudgetSeconds = 300, [int]$Batch = 20000, [switch]$DryRun, [switch]$NewestOnly,
+          # -StopNow (the idle mode): asked before every batch ('' = go on)
+          [scriptblock]$StopNow)
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Host ('[{0}] {1}' -f $level, $msg) } }
     $res = [ordered]@{ Ready = $false; Rows = 0L; Error = '' }
     try {
         if ([string](& $Invoke (Get-SIDataSummaryRiskPartsReadySql) @{} 'scalar') -ne '1') { return [pscustomobject]$res }
         $res.Ready = $true
         if ($DryRun) { return [pscustomobject]$res }
-        $clock = [Diagnostics.Stopwatch]::StartNew(); $sql = Get-SIDataSummaryRiskPartsSql
+        $newest = [bool]$NewestOnly -or ((Get-Command -Name Get-SIDataBuildScope -ErrorAction SilentlyContinue) -and (Get-SIDataBuildScope) -eq 'newest')
+        $clock = [Diagnostics.Stopwatch]::StartNew(); $sql = Get-SIDataSummaryRiskPartsSql -NewestOnly:$newest
         while ($clock.Elapsed.TotalSeconds -lt $BudgetSeconds) {
+            if ($StopNow) { $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'stop' }; if ($w) { break } }
             $n = [long](& $Invoke $sql @{ Batch = $Batch } 'scalar')
             $res.Rows += $n
             if ($n -lt $Batch) { break }
@@ -3025,6 +3139,7 @@ IF OBJECT_ID('sidata.FindingPivotState') IS NOT NULL DELETE FROM sidata.FindingP
 IF OBJECT_ID('sidata.SummaryGroup') IS NOT NULL DELETE FROM sidata.SummaryGroup WHERE CollectionId = @CollectionId;
 IF OBJECT_ID('sidata.SummaryGroupCounted') IS NOT NULL DELETE FROM sidata.SummaryGroupCounted WHERE CollectionId = @CollectionId;
 IF OBJECT_ID('sidata.SummaryGroupState') IS NOT NULL DELETE FROM sidata.SummaryGroupState WHERE CollectionId = @CollectionId;
+IF OBJECT_ID('sidata.SummaryGroupFindingHash') IS NOT NULL DELETE FROM sidata.SummaryGroupFindingHash WHERE CollectionId = @CollectionId;
 IF OBJECT_ID('sidata.SummaryGroupLifecycle') IS NOT NULL DELETE FROM sidata.SummaryGroupLifecycle WHERE CollectionId = @CollectionId;
 IF OBJECT_ID('sidata.SummaryGroupLifecycleState') IS NOT NULL DELETE FROM sidata.SummaryGroupLifecycleState WHERE CollectionId = @CollectionId;
 IF OBJECT_ID('sidata.FindingLifecycleRisk') IS NOT NULL DELETE FROM sidata.FindingLifecycleRisk WHERE CollectionId = @CollectionId;
@@ -3082,9 +3197,11 @@ function Invoke-SIDataBatchedDelete {
     if ($LockBound -gt 0 -and $size -gt $LockBound) { $size = $LockBound }
     # the database's own load paces the batches (SI-SqlPacing.ps1): a pause and a smaller batch only while it is saturated
     $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue); $lastMs = 0L
+    # 2026-12-01 (3.1.66) a delete of retention: paced as before, whether people use the web app or not (-AlwaysPace)
+    $always = @{}; if ($paced -and (Get-Command -Name Invoke-SISqlPacing).Parameters.ContainsKey('AlwaysPace')) { $always['AlwaysPace'] = $true }
     while ($true) {
         if ($paced) {
-            $pace = if ($Housekeeping) { Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Housekeeping -DeadlineUtc $DeadlineUtc } else { Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs }
+            $pace = if ($Housekeeping) { Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Housekeeping -DeadlineUtc $DeadlineUtc } else { Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs @always }
             if ($pace.Shrink) { $size = [Math]::Max(100L, [long][Math]::Floor($size / 2)) }
             if ($LockBound -gt 0 -and $size -gt $LockBound) { $size = $LockBound }
             if ($Housekeeping -and $pace.PSObject.Properties['Deadline'] -and $pace.Deadline) { if ($Stopped) { $Stopped.Value = $true }; break }
@@ -3221,16 +3338,21 @@ function Remove-SIDataCollection {
        tables of a collection in ONE transaction filled the log), the comparisons that name it as the earlier collection too;
        then the purge's own transaction removes whatever is left (nothing, normally) and the collection row. The same rows
        go as before -- the last statement is the purge as it was. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$CollectionId, [ref]$BatchSize)
+    # -StopNow (3.1.68 part 2, the idle mode): asked between the tables; a stop leaves the collection part way (Stopped set) -- its
+    # row stays, so it is a target of the next pass, which goes on with what is left
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$CollectionId, [ref]$BatchSize, [scriptblock]$StopNow)
+    $ask = { if (-not $StopNow) { return '' }; $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'stop' }; $w }
     $f = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeBatchSql -Table Finding) -Params @{ CollectionId = $CollectionId } -BatchSize $BatchSize
+    $w = & $ask; if ($w) { return [pscustomobject]@{ CollectionId = $CollectionId; Findings = $f; Recommendations = 0L; Stopped = $w } }
     $r = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeBatchSql -Table Recommendation) -Params @{ CollectionId = $CollectionId } -BatchSize $BatchSize
     foreach ($d in (Get-SIDataPurgeDerivedTables)) {
+        $w = & $ask; if ($w) { return [pscustomobject]@{ CollectionId = $CollectionId; Findings = $f; Recommendations = $r; Stopped = $w } }
         $null = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeDerivedBatchSql -Table $d.Table) -Params @{ CollectionId = $CollectionId } -BatchSize $BatchSize
         if ($d.Prev) { $null = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeDerivedBatchSql -Table $d.Table -Column PrevCollectionId) -Params @{ CollectionId = $CollectionId } -BatchSize $BatchSize }
     }
     $c = [int](& $Invoke (Get-SIDataPurgeCollectionSql) @{ CollectionId = $CollectionId } 'scalar')
     if ($c -ne 1) { throw ("collection {0} could not be removed (rows still refer to it)" -f $CollectionId) }
-    [pscustomobject]@{ CollectionId = $CollectionId; Findings = $f; Recommendations = $r }
+    [pscustomobject]@{ CollectionId = $CollectionId; Findings = $f; Recommendations = $r; Stopped = '' }
 }
 
 function Invoke-SIDataRetention {
@@ -3239,19 +3361,25 @@ function Invoke-SIDataRetention {
         collection refers to and CIs not seen since the cutoff that no remaining finding refers to. sidata only.
         Returns @{ Cutoff; Collections; Findings; Recommendations; Runs; Assets; Identifiers }.
     #>
+    # -StopNow (3.1.68 part 2, the data sync's idle mode): asked before every collection and between its tables; a stop leaves the
+    # rest (a collection part way stays a target: the next pass goes on) -- '' = go on
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$RetentionDays, [int]$LookbackDays = 3,
-          [datetime]$Now = [datetime]::UtcNow)
+          [datetime]$Now = [datetime]::UtcNow, [scriptblock]$StopNow)
     $cutoff = Get-SIDataRetentionCutoff -RetentionDays $RetentionDays -Now $Now
     $stale = $Now.ToUniversalTime().AddDays(-($LookbackDays + 1))
     $targetsRaw = (& $Invoke (Get-SIDataPurgeTargetsSql) @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff); StaleLoading = (Format-SIDataSqlTime -Time $stale) } 'reader')
     $targets = @($targetsRaw)
     $batch = [long]5000
-    $sum = [ordered]@{ Cutoff = $cutoff; Collections = 0; Findings = 0L; Recommendations = 0L; Runs = 0L; Assets = 0L; Identifiers = 0L; Tags = 0L; Evidence = 0L }
+    $sum = [ordered]@{ Cutoff = $cutoff; Collections = 0; Findings = 0L; Recommendations = 0L; Runs = 0L; Assets = 0L; Identifiers = 0L; Tags = 0L; Evidence = 0L; Stopped = '' }
+    $ask = { if (-not $StopNow) { return '' }; $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'stop' }; $w }
     foreach ($t in $targets) {
         if ($null -eq $t) { continue }
-        $r = Remove-SIDataCollection -Invoke $Invoke -CollectionId ([int]$t['CollectionId']) -BatchSize ([ref]$batch)
+        $w = & $ask; if ($w) { $sum.Stopped = $w; return [pscustomobject]$sum }
+        $r = Remove-SIDataCollection -Invoke $Invoke -CollectionId ([int]$t['CollectionId']) -BatchSize ([ref]$batch) -StopNow $StopNow
+        if ($r.Stopped) { $sum.Stopped = $r.Stopped; $sum.Findings += $r.Findings; $sum.Recommendations += $r.Recommendations; return [pscustomobject]$sum }
         $sum.Collections++; $sum.Findings += $r.Findings; $sum.Recommendations += $r.Recommendations
     }
+    $w = & $ask; if ($w) { $sum.Stopped = $w; return [pscustomobject]$sum }
     $cp = @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff) }
     $sum.Runs = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What Run) -Params $cp -BatchSize ([ref]$batch)
     $sum.Identifiers = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What AssetIdentifier) -Params $cp -BatchSize ([ref]$batch)
@@ -3683,7 +3811,7 @@ IF OBJECT_ID('sidata.ViewState') IS NOT NULL
 BEGIN
     DECLARE @pin bit = 0;
     EXEC sp_executesql N'SELECT @p = CASE WHEN EXISTS (SELECT 1 FROM sidata.ViewState AS v WITH (UPDLOCK, HOLDLOCK)
-        WHERE (v.Name LIKE N''xc:%'' AND v.Value LIKE N''f=%'' AND TRY_CONVERT(int, SUBSTRING(v.Value, 3, CHARINDEX(N'';'', v.Value + N'';'') - 3)) = @c)
+        WHERE (v.Name LIKE N''xc:%'' AND v.Value LIKE N''f=%'' AND TRY_CONVERT(int, SUBSTRING(v.Value, 3, IIF(CHARINDEX(N'';'', v.Value + N'';'') > 3, CHARINDEX(N'';'', v.Value + N'';'') - 3, 0))) = @c)
            OR v.Name = N''carry:'' + CONVERT(nvarchar(20), @c)) THEN 1 ELSE 0 END', N'@c int, @p bit OUTPUT', @c = @c, @p = @pin OUTPUT;
     IF @pin = 1 BEGIN ROLLBACK TRANSACTION; SELECT 0; RETURN; END
 END

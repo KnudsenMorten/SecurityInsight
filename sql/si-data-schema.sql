@@ -3460,6 +3460,27 @@ IF COL_LENGTH('sidata.SummaryGroup', 'AttributesJson') IS NULL
     ALTER TABLE sidata.SummaryGroup ADD AttributesJson NVARCHAR(MAX) NULL;
 IF COL_LENGTH('sidata.SummaryGroupCounted', 'AttributesJson') IS NULL
     ALTER TABLE sidata.SummaryGroupCounted ADD AttributesJson NVARCHAR(MAX) NULL;
+-- ADDED 2026-12-01 (owner: the largest install rebuilt unchanged groups for ~2 h a run): THE SUMMARY GROUPS FROM WHAT CHANGED
+-- (engine\pro-data\_shared\SI-DataSummaryGroups.ps1 Get-SIDataSummaryGroupsDeltaSql). BuildPrint = the statement that built the
+-- rows (NULL = another one, or rows rewritten since: never a base); HashedRows = how many finding hashes were written with them.
+-- sidata.SummaryGroupFindingHash: per finding of the newest built collections, the SHA-256 of every value the groupings read --
+-- the next collection compares its own against them and computes again only the groups a changed finding stands in.
+IF COL_LENGTH('sidata.SummaryGroupState', 'BuildPrint') IS NULL
+    ALTER TABLE sidata.SummaryGroupState ADD BuildPrint CHAR(64) NULL;
+IF COL_LENGTH('sidata.SummaryGroupState', 'HashedRows') IS NULL
+    ALTER TABLE sidata.SummaryGroupState ADD HashedRows BIGINT NULL;
+-- how the rows were built (changes | full | before) and how long it took: the step picks the faster path from them
+IF COL_LENGTH('sidata.SummaryGroupState', 'BuildKind') IS NULL
+    ALTER TABLE sidata.SummaryGroupState ADD BuildKind VARCHAR(8) NULL;
+IF COL_LENGTH('sidata.SummaryGroupState', 'BuildSeconds') IS NULL
+    ALTER TABLE sidata.SummaryGroupState ADD BuildSeconds FLOAT NULL;
+IF OBJECT_ID('sidata.SummaryGroupFindingHash') IS NULL
+CREATE TABLE sidata.SummaryGroupFindingHash (
+    CollectionId INT        NOT NULL,
+    FindingId    BIGINT     NOT NULL,
+    RowHash      BINARY(32) NOT NULL,
+    CONSTRAINT PK_SummaryGroupFindingHash PRIMARY KEY CLUSTERED (CollectionId, FindingId)
+);
 
 -- =============================================================================================
 -- ONE TRUSTED RUN (ADDED 2026-10-19; owner: "it is a big problem that we have a mix of old and new data, so trust is
@@ -6353,6 +6374,15 @@ IF COL_LENGTH('sidata.HistoryRun', 'VerifyRows') IS NULL ALTER TABLE sidata.Hist
 IF COL_LENGTH('sidata.HistoryRun', 'VerifyDiff') IS NULL ALTER TABLE sidata.HistoryRun ADD VerifyDiff BIGINT NULL;
 IF COL_LENGTH('sidata.HistoryRun', 'SumStored') IS NULL ALTER TABLE sidata.HistoryRun ADD SumStored NVARCHAR(200) NULL;
 IF COL_LENGTH('sidata.HistoryRun', 'SumHistory') IS NULL ALTER TABLE sidata.HistoryRun ADD SumHistory NVARCHAR(200) NULL;
+-- 3.1.66 (owner 2026-12-01 "history only, warehouse style") THE LOAD'S CONTROL TOTALS: the write adds, per range and in the range's own
+-- transaction, the count and the four 7-byte slice sums of every written row's hash (SHA-256 of FindingId + state hash + key hash +
+-- the member's columns + run values; SI-DataHistory.ps1 Get-SIDataHistoryWriteRangeSql); the reconciliation compares the history's
+-- members with them. NULL = a write begun before them (the reconciliation then reads the stored rows itself)
+IF COL_LENGTH('sidata.HistoryRun', 'WriteN') IS NULL ALTER TABLE sidata.HistoryRun ADD WriteN BIGINT NULL;
+IF COL_LENGTH('sidata.HistoryRun', 'WriteS1') IS NULL ALTER TABLE sidata.HistoryRun ADD WriteS1 DECIMAL(38, 0) NULL;
+IF COL_LENGTH('sidata.HistoryRun', 'WriteS2') IS NULL ALTER TABLE sidata.HistoryRun ADD WriteS2 DECIMAL(38, 0) NULL;
+IF COL_LENGTH('sidata.HistoryRun', 'WriteS3') IS NULL ALTER TABLE sidata.HistoryRun ADD WriteS3 DECIMAL(38, 0) NULL;
+IF COL_LENGTH('sidata.HistoryRun', 'WriteS4') IS NULL ALTER TABLE sidata.HistoryRun ADD WriteS4 DECIMAL(38, 0) NULL;
 IF OBJECT_ID('sidata.HistoryCompare') IS NULL
 CREATE TABLE sidata.HistoryCompare (
     HistoryCompareId BIGINT IDENTITY(1, 1) NOT NULL CONSTRAINT PK_HistoryCompare PRIMARY KEY,
@@ -7088,3 +7118,29 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_RemediationTaskLinkInp
     CREATE INDEX IX_RemediationTaskLinkInput_Owner ON sidata.RemediationTaskLinkInput (CollectionId, OwnerKey);
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_RemediationTaskRowStage_Owner' AND object_id = OBJECT_ID('sidata.RemediationTaskRowStage'))
     CREATE INDEX IX_RemediationTaskRowStage_Owner ON sidata.RemediationTaskRowStage (BuildId, OwnerKey, FindingKey) INCLUDE (RowHash, AssetKey, SigHash);
+-- 2026-12-01 THE FINDINGS PER CI ON CHANGED CIs ONLY (engine/pro-data/_shared/SI-DataCiFindingDelta.ps1): per finding key ONE
+-- SHA-256 over everything its stored row is made from, and its part (the CI it lands on, else its asset) -- in two slots: the
+-- slot the stored rows were built from (sidata.CiBuildState 'CiFindingKeyState') and the run's own. A part whose keys
+-- moved (CiFindingTouched) is built again in full; every other part keeps its rows. Additive; no table = the full build.
+IF OBJECT_ID(N'sidata.CiFindingKeyInput') IS NULL
+CREATE TABLE sidata.CiFindingKeyInput (
+    KeyInputId    BIGINT IDENTITY(1, 1) NOT NULL,
+    Slot          TINYINT        NOT NULL,
+    CollectionId  INT            NOT NULL,
+    KeyHash       INT            NOT NULL,
+    RaFindingKey  NVARCHAR(900)  NOT NULL,
+    Part          NVARCHAR(410)  NOT NULL,
+    H             BINARY(32)     NOT NULL,
+    Touched       BIT            NOT NULL CONSTRAINT DF_CiFindingKeyInput_Touched DEFAULT 0,
+    CONSTRAINT PK_CiFindingKeyInput PRIMARY KEY CLUSTERED (Slot, KeyHash, KeyInputId)
+);
+IF OBJECT_ID(N'sidata.CiFindingKeyInput') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CiFindingKeyInput_Part' AND object_id = OBJECT_ID('sidata.CiFindingKeyInput'))
+    CREATE INDEX IX_CiFindingKeyInput_Part ON sidata.CiFindingKeyInput (Part) INCLUDE (Slot, Touched);
+IF OBJECT_ID(N'sidata.CiFindingTouched') IS NULL
+CREATE TABLE sidata.CiFindingTouched (
+    Part          NVARCHAR(410)  NOT NULL CONSTRAINT PK_CiFindingTouched PRIMARY KEY
+);
+-- 3.1.66 the context of a finding's working row (SI-DataRemediationTask.ps1 Get-SIRemediationTaskCtxHashSql): its hashes are carried
+-- from the base build only when its finding hash and this context are the base's. Additive; NULL = never carried.
+IF COL_LENGTH('sidata.RemediationTaskRowStage', 'CtxHash') IS NULL
+    ALTER TABLE sidata.RemediationTaskRowStage ADD CtxHash BINARY(32) NULL;

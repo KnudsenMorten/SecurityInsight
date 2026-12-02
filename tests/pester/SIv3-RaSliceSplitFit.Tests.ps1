@@ -111,14 +111,10 @@ Describe 'a slice too large for memory is taken back and asked again smaller (Ad
         { Add-RAStreamBucketGuarded -Rows @(1) -Bucket '1/2' } | Should -Throw -Because 'one row cannot be made smaller'
         $script:Sql.Count | Should -Be 0 -Because 'nothing is taken back when the slice is not split'
     }
-    It 'the bucket proof (on demand) says it cannot prove a report whose slice was taken back' {
-        $script:RAStream = New-FakeStream
-        $script:RAProof = @{ On = $true; Max = 20000; Sigs = (New-Object 'System.Collections.Generic.Dictionary[string,int]'); Rows = 3L; Over = $false }
-        $script:RAProof.Sigs['a'] = 1
-        function Add-RAStreamBucket { param($Rows, $Bucket, [switch]$Complete) throw [System.OutOfMemoryException]::new() }
-        $null = Add-RAStreamBucketGuarded -Rows @(1, 2) -Bucket '1/2'
-        $script:RAProof.Over | Should -BeTrue
-        $script:RAProof.Sigs.Count | Should -Be 0
+    # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the on-demand
+    # bucket proof (SI_RA_BucketProof) is removed; a slice taken back is still taken back and split (the tests above)
+    It 'the on-demand bucket proof is gone from the engine' {
+        $script:CodeNC | Should -Not -Match 'RAProof|SI_RA_BucketProof'
     }
     It 'is wired: the main loop and the sub-bucket pass write every slice through the guard; a slice taken back is split, never lost' {
         $script:CodeNC | Should -Not -Match 'Add-RAStreamBucket -Rows \$bucketResult' -Because 'the main loop goes through the guard'

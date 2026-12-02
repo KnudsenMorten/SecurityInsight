@@ -31,6 +31,20 @@
         puts the server. A server elsewhere: the run reads the identity's permissions first and says what is missing
         ('SQL DB Contributor' on the server) -- it grants nothing itself.
 
+    #1509 / #1510 (owner 2026-11-29 "downgrade the sql at the smaller installs"; "we will not touch azure sql" for large ones;
+    coordinator: no automatic raise) -- THIS FILE'S RULE NOW, superseding the S3-for-every-install and S1-ledger lines above:
+      * NEW INSTALLS by tenant size (Get-SISqlDatabaseTier -Band): the Pro database small S2, medium S3, large / not known S3;
+        the identity database S0 (owner-approved, replaces "S1 everywhere").
+      * EXISTING INSTALLS: the product's rule NEVER RAISES a tier any more -- only a database below the minimum (Basic; the Pro
+        database below S1) is raised, and the storage limit still grows to 250 GB. LOWERING is the sizing rule's step
+        (Invoke-SISizingSqlLower, the update's step 8g): small -> S2 / medium -> S3 / the identity database -> S0, only from S3
+        (the identity database from S1) and only when the 7-day load fits (setup\_shared\SI-SizingRule.ps1
+        Get-SISizingSqlDecision); a large install's database is never lowered.
+      * THE PIN TAG invardia-sql-tier-pin (ANY non-empty value) on a database: its tier is never changed -- by the rule, by
+        SI_Bootstrap_SqlServiceObjective or by anything else in the update; the 250 GB storage rule still applies. A pin
+        below the product's size is reported only. setup\Set-SISizing.ps1 sets / removes it (the Invardia Support app).
+      * SI_Bootstrap_SqlServiceObjective still applies both ways (the Pro database never below S1), unless pinned.
+
     #521 NO az CLI on the update: every call goes through the REST seam -Rest { param($Method, $Uri, $Body, $Resource,
     $Headers) } -> @{ Status; Body } (setup/_shared/SI-UpdateRest.ps1): ARM Microsoft.Sql servers / databases list, the
     permissions read, the sku PATCH; Microsoft Graph $count for the tenant's size. The guided install passes -Rest too:
@@ -40,6 +54,8 @@
 #>
 
 if (-not (Get-Command -Name Invoke-SIRestJson -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-UpdateRest.ps1')) }
+# #1509 / #1510: the ONE sizing rule -- the pin tag, the tenant-size bands and the lower-only SQL decision (Get-SISizingSqlDecision)
+if (-not (Get-Command -Name Get-SISizingSqlDecision -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SizingRule.ps1')) }
 
 # The tenant size the collection-job fallback reports (Get-SISqlTierObjectsFromJobs). Since #509 the Pro database is S2 (S3 since 2026-10-11) at
 # any size, so this only feeds the log line.
@@ -91,13 +107,14 @@ function Get-SISqlDatabaseTier {
         writes Basic could not take -- are in the Pro database (Role Data). -Override NEVER applies to it (owner 2026-10-18:
         "identity database: keep S1 everywhere"): SI_Bootstrap_SqlServiceObjective sizes the Pro and data databases only.
     #>
-    param([AllowNull()]$Objects, [AllowEmptyString()][string]$Override, [ValidateSet('Data', 'Ledger')][string]$Role = 'Data')
+    # -Band (#1510): small | medium | large | unknown (Get-SISizingTenantBand) -- the Pro database's size for a NEW install
+    param([AllowNull()]$Objects, [AllowEmptyString()][string]$Override, [ValidateSet('Data', 'Ledger')][string]$Role = 'Data', [string]$Band = 'unknown')
     $note = ''
-    # THE IDENTITY LEDGER IS S1 EVERYWHERE (owner 2026-10-18: "identity database: keep S1 everywhere"): a size the customer set
-    # is for the Pro database (and a data database) only -- never for the ledger, which keeps its own rule.
+    # THE IDENTITY LEDGER IS S0 (#1510, owner 2026-11-29 -- it was S1 everywhere since 2026-10-18): a size the customer set is
+    # for the Pro database (and a data database) only -- never for the ledger, which keeps its own rule.
     if ($Role -eq 'Ledger') {
-        return [pscustomobject]@{ Name = 'S1'; Tier = 'Standard'; Capacity = 20; MaxSizeBytes = $script:SISqlTierStandardMaxBytes; Objects = $Objects
-            Source = 'ledger'; Reason = 'S1 (the identity ledger: identifiers only, S1 at any tenant size)'; Note = '' }
+        return [pscustomobject]@{ Name = 'S0'; Tier = 'Standard'; Capacity = 10; MaxSizeBytes = $script:SISqlTierStandardMaxBytes; Objects = $Objects
+            Source = 'ledger'; Reason = 'S0 (the identity ledger: identifiers only, S0 at any tenant size)'; Note = '' }
     }
     # THE PRO DATABASE NEVER BELOW S1 (owner 2026-10-18: a size the customer set now LOWERS too -- "S2 on an S3 database lowers
     # it" -- so the floor matters): a Basic or S0 override of the Pro database becomes S1 + 250 GB, said.
@@ -124,8 +141,12 @@ function Get-SISqlDatabaseTier {
         }
         $note = ("the database size '{0}' that was set is not a DTU size (Basic, S0-S12, P1-P15) -- it is ignored" -f "$Override".Trim())
     }
-    # #509: S3 (was S2) at ANY tenant size. -Objects is kept on the result (the logs show it) but decides nothing any more.
+    # #1510: by tenant size -- a small tenant S2, every other (and one whose size is not known) S3. -Objects is kept on the result.
     $n = if ($null -eq $Objects -or "$Objects".Trim() -eq '') { $null } else { [long]$Objects }
+    if ($Band -eq 'small') {
+        return [pscustomobject]@{ Name = 'S2'; Tier = 'Standard'; Capacity = 50; MaxSizeBytes = $script:SISqlTierStandardMaxBytes; Objects = $n
+            Source = 'tenant-size'; Reason = 'S2 (a small tenant''s Pro database)'; Note = $note }
+    }
     [pscustomobject]@{ Name = 'S3'; Tier = 'Standard'; Capacity = 100; MaxSizeBytes = $script:SISqlTierStandardMaxBytes; Objects = $n
         Source = 'every-install'; Reason = 'S3 (every SecurityInsight Pro database, at any tenant size)'; Note = $note }
 }
@@ -161,7 +182,13 @@ function Get-SISqlTierChange {
         S1, never Basic or S0. Never changes: an elastic pool member, vCore / Premium / any tier but Basic and Standard, a
         database already at the target, or (without a size the customer set) one at or above the target or above S3.
     #>
-    param([Parameter(Mandatory)]$Current, [Parameter(Mandatory)]$Target)
+    # -Pin (#1510): the database's invardia-sql-tier-pin value -- ANY non-empty value keeps its tier (only the storage limit
+    # may still grow to 250 GB)
+    # -Edition (owner 2026-11-30, via the coordinator): ONLY a Pro install's database below its minimum is raised (to the minimum).
+    # A Community install's database -- or one whose edition is not known -- NEVER has its tier raised by SecurityInsight (no S0 ->
+    # S1, no Basic -> S0: the free user's Azure cost); it is kept and its tier named. The free 250 GB storage limit may still grow.
+    param([Parameter(Mandatory)]$Current, [Parameter(Mandatory)]$Target, [AllowEmptyString()][string]$Pin = '', [AllowEmptyString()][string]$Edition = 'pro')
+    $isPro = ("$Edition".Trim().ToLowerInvariant() -eq 'pro')
     $p = { param($o, $n) if ($o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     $sku = & $p $Current 'sku'; $props = & $p $Current 'properties'
     # A DTU database's sku is { name = 'Standard', tier = 'Standard', capacity = 20 } (Basic: name 'Basic'); its service
@@ -186,6 +213,24 @@ function Get-SISqlTierChange {
     # A SIZE THE CUSTOMER SET LOWERS TOO (owner 2026-10-18): a Standard target of at least S1 below the database's size. The
     # storage limit is kept, unless the smaller size cannot hold it (above the target's own maximum: it becomes that maximum).
     $src = if ($Target.PSObject.Properties['Source']) { [string]$Target.Source } else { '' }
+    # THE PIN (framework SIZING-1): the tier is the customer's -- never changed, also when it is below the product's size
+    # (reported only); the storage limit still grows to the Standard tier's 250 GB
+    if ("$Pin".Trim()) {
+        # EXCEPT THE SHARED SQL FLOOR (framework SIZING-1 method / TENANT-SIZING-1 point 4, Invardia 2026-11-29): a pinned
+        # database BELOW the floor (Basic) is raised to S0 + 250 GB first -- never Basic, also when pinned; the pin then keeps S0
+        if ($isPro -and ($cur.Tier -eq 'Basic' -or $cur.Capacity -lt 10)) {
+            return [pscustomobject]@{ Action = 'raise'; From = $cur.Name
+                Reason = ('{0} -> S0: below the SQL floor (never Basic; S0 + 250 GB), raised although pinned by its tag {1} = ''{2}''' -f $cur.Name, (Get-SISizingConfig).PinTag, "$Pin".Trim())
+                Body = [ordered]@{ sku = [ordered]@{ name = 'S0'; tier = 'Standard' }; properties = [ordered]@{ maxSizeBytes = [long]$script:SISqlTierStandardMaxBytes } } }
+        }
+        $pinWhy = 'pinned by its tag {0} = ''{1}'' -- the customer''s tier, never changed{2}' -f (Get-SISizingConfig).PinTag, "$Pin".Trim(), $(if ($cur.Capacity -lt [int]$Target.Capacity) { (' (below the product''s {0}: reported only)' -f $Target.Name) } else { '' })
+        if ($cur.Tier -eq 'Standard' -and [long]$Target.MaxSizeBytes -gt 0 -and $curMax -gt 0 -and $curMax -lt [long]$Target.MaxSizeBytes) {
+            return [pscustomobject]@{ Action = 'raise'; From = $cur.Name
+                Reason = ('{0} keeps its size ({1}); its storage limit grows {2:N0} GB -> {3:N0} GB' -f $cur.Name, $pinWhy, ($curMax / 1GB), ([long]$Target.MaxSizeBytes / 1GB))
+                Body = [ordered]@{ properties = [ordered]@{ maxSizeBytes = [long]$Target.MaxSizeBytes } } }
+        }
+        return (& $keep $pinWhy)
+    }
     if ($src -eq 'customer' -and [string]$Target.Tier -eq 'Standard' -and [int]$Target.Capacity -ge 20 -and $cur.Capacity -gt [int]$Target.Capacity) {
         $body = [ordered]@{ sku = [ordered]@{ name = [string]$Target.Name; tier = [string]$Target.Tier } }
         if ([long]$Target.MaxSizeBytes -gt 0 -and [int]$Target.Capacity -lt 100 -and $curMax -gt [long]$Target.MaxSizeBytes) { $body['properties'] = [ordered]@{ maxSizeBytes = [long]$Target.MaxSizeBytes } }
@@ -202,6 +247,37 @@ function Get-SISqlTierChange {
                 Body = [ordered]@{ properties = [ordered]@{ maxSizeBytes = [long]$Target.MaxSizeBytes } } }
         }
         return (& $keep ('{0} is already at or above {1}; never lowered' -f $cur.Name, $Target.Name))
+    }
+    # #1510 (owner 2026-11-28 "we will not touch azure sql"; coordinator 2026-11-29: no automatic raise): the product's rule
+    # raises ONLY a database below the minimum (Basic; the Pro database below S1) -- any other smaller tier is kept (its load
+    # is reported in the heartbeat's Sizing block); the storage limit still grows
+    $minCap = if ($src -eq 'ledger') { 10 } else { 20 }
+    if ($src -ne 'customer' -and $cur.Capacity -ge $minCap) {
+        if ($cur.Tier -eq 'Standard' -and [long]$Target.MaxSizeBytes -gt 0 -and $curMax -gt 0 -and $curMax -lt [long]$Target.MaxSizeBytes) {
+            return [pscustomobject]@{ Action = 'raise'; From = $cur.Name
+                Reason = ('{0} keeps its size; its storage limit grows {1:N0} GB -> {2:N0} GB' -f $cur.Name, ($curMax / 1GB), ([long]$Target.MaxSizeBytes / 1GB))
+                Body = [ordered]@{ properties = [ordered]@{ maxSizeBytes = [long]$Target.MaxSizeBytes } } }
+        }
+        return (& $keep ('{0} is below the product''s {1} but at or above the minimum -- the tier is never raised by the update (its load is reported)' -f $cur.Name, $Target.Name))
+    }
+    # BELOW THE MINIMUM (owner 2026-11-30: "Raise to S1 only"): the product's rule raises it TO THE MINIMUM and never higher --
+    # the Pro / a data database to S1, the identity database to S0 -- with the 250 GB limit; any larger size needs a measured
+    # rule or the owner's yes for that install. A size the customer set (-Target.Source 'customer') is still raised to that size.
+    if ($src -ne 'customer' -and -not $isPro) {
+        # a Community (or not-known-edition) install: SQL is never raised -- kept, its tier named (the storage limit alone may grow)
+        $why = 'it stays {0} -- a Community installation''s database is never raised by SecurityInsight (its size is the customer''s choice and cost)' -f $cur.Name
+        if ($cur.Tier -eq 'Standard' -and [long]$Target.MaxSizeBytes -gt 0 -and $curMax -gt 0 -and $curMax -lt [long]$Target.MaxSizeBytes) {
+            return [pscustomobject]@{ Action = 'raise'; From = $cur.Name
+                Reason = ('{0} keeps its size ({1}); its storage limit grows {2:N0} GB -> {3:N0} GB' -f $cur.Name, $why, ($curMax / 1GB), ([long]$Target.MaxSizeBytes / 1GB))
+                Body = [ordered]@{ properties = [ordered]@{ maxSizeBytes = [long]$Target.MaxSizeBytes } } }
+        }
+        return (& $keep $why)
+    }
+    if ($src -ne 'customer') {
+        $minName = if ($minCap -ge 20) { 'S1' } else { 'S0' }
+        $minBody = [ordered]@{ sku = [ordered]@{ name = $minName; tier = 'Standard' }; properties = [ordered]@{ maxSizeBytes = [long]$script:SISqlTierStandardMaxBytes } }
+        return [pscustomobject]@{ Action = 'raise'; From = $cur.Name; Body = $minBody
+            Reason = ('{0} -> {1}: below the minimum of this database ({1}); raised to the minimum only, never higher by the update' -f $cur.Name, $minName) }
     }
     # the service objective by name (ARM's own example: { "sku": { "name": "S2", "tier": "Standard" } })
     $body = [ordered]@{ sku = [ordered]@{ name = [string]$Target.Name; tier = [string]$Target.Tier } }
@@ -298,6 +374,27 @@ function Invoke-SISqlTierPatch {
     [pscustomobject]@{ Ok = $ok; Text = $(if ($ok) { '' } else { Format-SIRestFailure -Response $r }) }
 }
 
+function Resolve-SISqlTierEdition {
+    <#
+        The install's edition for the SQL size rule: the edition the installer RECORDED (SI_Edition, -Recorded) wins; else the
+        resource group's 'edition' tag on a SecurityInsight group (tag product si or purpose securityinsight), read over -Rest.
+        'pro' | 'community' | '' (not known -- treated like Community: no tier is raised). Never throws.
+    #>
+    param([AllowEmptyString()][string]$Recorded = '', [scriptblock]$Rest, [string]$SubscriptionId, [string]$ResourceGroup)
+    $r = "$Recorded".Trim().ToLowerInvariant()
+    if ($r -in @('pro', 'community')) { return $r }
+    if (-not $Rest -or -not "$SubscriptionId".Trim() -or -not "$ResourceGroup".Trim()) { return '' }
+    try {
+        $g = Invoke-SIRestJson -Rest $Rest -Uri ('https://management.azure.com/subscriptions/{0}/resourceGroups/{1}?api-version=2021-04-01' -f $SubscriptionId, $ResourceGroup) -What 'the resource group'
+        if (-not $g -or -not $g.PSObject.Properties['tags'] -or -not $g.tags) { return '' }
+        $t = $g.tags
+        $tv = { param($n) $p = @($t.PSObject.Properties | Where-Object { $_.Name -ieq $n }) | Select-Object -First 1; if ($p) { "$($p.Value)".Trim().ToLowerInvariant() } else { '' } }
+        $ed = & $tv 'edition'
+        if (((& $tv 'product') -eq 'si' -or (& $tv 'purpose') -eq 'securityinsight') -and $ed -in @('pro', 'community')) { return $ed }
+        ''
+    } catch { '' }
+}
+
 function Invoke-SISqlTierUpgrade {
     <#
         EXISTING INSTALLS: raise this install's SI databases to the rule's size. -Rest: the update's REST seam
@@ -314,10 +411,13 @@ function Invoke-SISqlTierUpgrade {
           # the identity ledger databases (always S1 -- a size the customer set never applies to them; sqldb-si-identity is always one); a name
           # also in -DatabaseNames (a ledger kept in the Pro database) is sized as data
           [string[]]$LedgerDatabaseNames = @(),
-          [switch]$WhatIf, [string]$WorkDir)
+          [switch]$WhatIf, [string]$WorkDir, [string]$Band = 'unknown',
+          # the install's edition: 'pro' raises a database below its minimum to the minimum; anything else (community, not
+          # known) never has a tier raised by SecurityInsight (Get-SISqlTierChange -Edition)
+          [AllowEmptyString()][string]$Edition = 'pro')
     if (-not $Rest) { throw 'Invoke-SISqlTierUpgrade: pass -Rest (the REST seam of setup\_shared\SI-UpdateRest.ps1).' }
-    $target = Get-SISqlDatabaseTier -Objects $Objects -Override $Override
-    $ledgerTarget = Get-SISqlDatabaseTier -Objects $Objects -Override $Override -Role Ledger
+    $target = Get-SISqlDatabaseTier -Objects $Objects -Override $Override -Band $Band
+    $ledgerTarget = Get-SISqlDatabaseTier -Objects $Objects -Override $Override -Role Ledger -Band $Band
     $dataNames = @(@('sqldb-si-pro') + @($DatabaseNames) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
     $ledgerNames = @(@('sqldb-si-identity') + @($LedgerDatabaseNames) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ -notin $dataNames })
     $results = New-Object System.Collections.Generic.List[object]
@@ -367,11 +467,15 @@ function Invoke-SISqlTierUpgrade {
                 properties = [pscustomobject]@{ maxSizeBytes = (& $dv 'maxSizeBytes'); elasticPoolId = [string](& $dv 'elasticPoolId'); currentServiceObjectiveName = [string](& $dv 'currentServiceObjectiveName') }
             }
             $want = if ($dbName.ToLowerInvariant() -in $ledgerNames) { $ledgerTarget } else { $target }
-            $ch = Get-SISqlTierChange -Current $cur -Target $want
+            # #1510: the database's pin tag (framework SIZING-1) -- checked before every change
+            $pin = Get-SISizingTag -Resource $db -Name (Get-SISizingConfig).PinTag
+            $ch = Get-SISqlTierChange -Current $cur -Target $want -Pin $pin -Edition $Edition
             if ($ch.Action -eq 'keep') { & $add $srvName $dbName 'keep' ('SQL database size: {0}/{1} stays {2} -- {3}' -f $srvName, $dbName, $ch.From, $ch.Reason) $want.Name; continue }
             # a size the customer set may LOWER a database (owner 2026-10-18); the product's rule only raises
+            # the size the change goes TO (the minimum when the rule raises a database below it; else the target)
+            $chTo = if ($ch.Body -and $ch.Body.Contains('sku')) { [string]$ch.Body.sku.name } else { $want.Name }
             $vb = if ($ch.Action -eq 'lower') { 'lowered' } else { 'raised' }
-            if ($WhatIf) { & $add $srvName $dbName $(if ($ch.Action -eq 'lower') { 'would-lower' } else { 'would-raise' }) ('SQL database size: {0}/{1} would be {3} {2} (an online change, re-run with -Apply)' -f $srvName, $dbName, $ch.Reason, $vb) $want.Name; continue }
+            if ($WhatIf) { & $add $srvName $dbName $(if ($ch.Action -eq 'lower') { 'would-lower' } else { 'would-raise' }) ('SQL database size: {0}/{1} would be {3} {2} (an online change, re-run with -Apply)' -f $srvName, $dbName, $ch.Reason, $vb) $chTo; continue }
             if ($canWrite -eq $false) {
                 & $add $srvName $dbName 'missing-right' ('SQL database size: {0}/{1} should be {4} {2}, but this identity may not change it (it lacks Microsoft.Sql/servers/databases/write) -- give it the role ''SQL DB Contributor'' on server {0} (or Contributor on resource group {3}); nothing was changed' -f $srvName, $dbName, $ch.Reason, $srvRg, $vb) $want.Name
                 continue
@@ -380,7 +484,7 @@ function Invoke-SISqlTierUpgrade {
             $url = 'https://management.azure.com{0}?api-version={1}' -f $id, $script:SISqlTierArmApi
             $r = Invoke-SISqlTierPatch @read -Url $url -Json (ConvertTo-SISqlTierPatchJson -Body $ch.Body) -WorkDir $WorkDir -Name $dbName
             if ($r.Ok) {
-                & $add $srvName $dbName $vb ('SQL database size: {0}/{1} {3} {2} -- an online change (no data loss; open connections reconnect once when Azure switches over, within minutes)' -f $srvName, $dbName, $ch.Reason, $vb) $want.Name
+                & $add $srvName $dbName $vb ('SQL database size: {0}/{1} {3} {2} -- an online change (no data loss; open connections reconnect once when Azure switches over, within minutes)' -f $srvName, $dbName, $ch.Reason, $vb) $chTo
             } elseif ("$($r.Text)" -match '(?i)AuthorizationFailed|\b403\b|Forbidden|does not have authorization') {
                 & $add $srvName $dbName 'missing-right' ('SQL database size: {0}/{1} should be {4} {2}, but Azure refused this identity (Microsoft.Sql/servers/databases/write) -- give it the role ''SQL DB Contributor'' on server {0} (or Contributor on resource group {3}); nothing was changed' -f $srvName, $dbName, $ch.Reason, $srvRg, $vb)
             } else {
@@ -392,6 +496,73 @@ function Invoke-SISqlTierUpgrade {
     Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
     if (-not $results.Count) { & $add '' '' 'keep' 'SQL database size: no SecurityInsight database was found on this install''s SQL servers -- nothing to size' }
     [pscustomobject]@{ Results = $results.ToArray(); Lines = $lines.ToArray(); Target = $target }
+}
+
+function Invoke-SISizingSqlLower {
+    <#
+        THE UPDATE'S STEP 8g, SQL (#1510; lower only): each SI database of the install (the servers in -ResourceGroup and the
+        configured -ServerFqdns; only -DatabaseNames / -LedgerDatabaseNames and the names SI creates) -- its 7-day load read
+        (Azure Monitor dtu_consumption_percent, maximum + average per 5 minutes, with the updater's own rights), the decision
+        (Get-SISizingSqlDecision: pin, SI_Bootstrap_SqlServiceObjective, band, the load rule) and, to lower, ONE online sku PATCH
+        (Invoke-SISqlTierPatch, the same as the raise), read back. NEVER raises. -Band: Get-SISizingTenantBand of real counts
+        ('unknown' lowers nothing). -WhatIf: the plan only. Returns @{ Results; Lines; Items (the Sizing items of the
+        databases) }. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [string]$ResourceGroup,
+          [string[]]$ServerFqdns = @(), [string[]]$DatabaseNames = @(), [string[]]$LedgerDatabaseNames = @(), [string]$Band = 'unknown',
+          [AllowEmptyString()][string]$Override = '', [switch]$WhatIf)
+    $results = New-Object System.Collections.Generic.List[object]
+    $lines = New-Object System.Collections.Generic.List[string]
+    $items = New-Object System.Collections.Generic.List[object]
+    $read = @{ Rest = $Rest; SubscriptionId = $SubscriptionId }
+    try {
+        $dataNames = @(@('sqldb-si-pro') + @($DatabaseNames) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
+        $ledgerNames = @(@('sqldb-si-identity') + @($LedgerDatabaseNames) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ -notin $dataNames })
+        $servers = New-Object System.Collections.Generic.List[object]; $seen = @{}
+        $keepSrv = { param($s) if ($s -and $s.id -and -not $seen.ContainsKey(([string]$s.id).ToLowerInvariant())) { $seen[([string]$s.id).ToLowerInvariant()] = $true; $servers.Add($s) } }
+        if ($ResourceGroup) { foreach ($s in @(Invoke-SISqlTierRead @read -Kind ServersInRg -ResourceGroup $ResourceGroup)) { & $keepSrv $s } }
+        $fqdns = @($ServerFqdns | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Select-Object -Unique)
+        if (@($fqdns | Where-Object { $f = $_; -not @($servers | Where-Object { (Get-SISqlTierServerFqdn $_) -eq $f }).Count }).Count) {
+            foreach ($s in @(Invoke-SISqlTierRead @read -Kind ServersAll)) { if ($s -and (Get-SISqlTierServerFqdn $s) -in $fqdns) { & $keepSrv $s } }
+        }
+        foreach ($srv in $servers) {
+            foreach ($db in @(Invoke-SISqlTierRead @read -Kind Databases -Server $srv | Where-Object { $_ -and ([string]$_.name).ToLowerInvariant() -in @($dataNames + $ledgerNames) })) {
+                $dbName = [string]$db.name
+                $role = if ($dbName.ToLowerInvariant() -in $ledgerNames) { 'Ledger' } else { 'Data' }
+                $cur = [string]$db.properties.currentServiceObjectiveName
+                if (-not $cur -and $db.sku) { $cur = [string]$db.sku.name }
+                $pin = Get-SISizingTag -Resource $db -Name (Get-SISizingConfig).PinTag
+                $id = if ($db.id) { [string]$db.id } else { '{0}/databases/{1}' -f [string]$srv.id, $dbName }
+                $pts = @(Read-SISizingMetricPoints -Rest $Rest -ResourceId $id -Metrics @('dtu_consumption_percent'))
+                $d = Get-SISizingSqlDecision -Current $cur -Role $role -Band $Band -Pin $pin -Override $(if ($role -eq 'Data') { $Override } else { '' }) -Points $pts
+                $items.Add((New-SISizingItem -Name $dbName -Kind sql -Sku $cur -DtuP95Pct7d $d.P95Pct -DtuMaxPct7d $d.MaxPct -OverridePinned ([bool]"$pin".Trim())))
+                if ($null -ne $d.P95Pct -and [double]$d.P95Pct -gt 70) { $lines.Add(('SQL database size: WARNING: {0}/{1} ({2}) ran at a 7-day p95 of {3:0.#} % -- reported (sql-load); the update never raises a tier' -f $srv.name, $dbName, $cur, [double]$d.P95Pct)) }
+                if ($d.Action -ne 'lower') {
+                    $results.Add([pscustomobject]@{ Server = [string]$srv.name; Database = $dbName; Action = $d.Action; Line = ('SQL database size: {0}/{1} stays {2} -- {3}' -f $srv.name, $dbName, $cur, $d.Reason) })
+                    $lines.Add($results[$results.Count - 1].Line); continue
+                }
+                if ($WhatIf) { $l = 'SQL database size: {0}/{1} would be lowered {2} -> {3}: {4} (re-run with -Apply)' -f $srv.name, $dbName, $d.From, $d.To, $d.Reason; $results.Add([pscustomobject]@{ Server = [string]$srv.name; Database = $dbName; Action = 'would-lower'; Line = $l }); $lines.Add($l); continue }
+                # the pin checked again on the database as it is now, right before the change
+                $url = 'https://management.azure.com{0}?api-version={1}' -f $id, $script:SISqlTierArmApi
+                $now = $null; try { $now = Invoke-SIRestJson -Rest $Rest -Uri $url -What ('the database {0}' -f $dbName) } catch { $now = $null }
+                if (-not $now -or (Get-SISizingTag -Resource $now -Name (Get-SISizingConfig).PinTag)) {
+                    $l = 'SQL database size: {0}/{1} was not lowered -- {2}' -f $srv.name, $dbName, $(if (-not $now) { 'it could not be read right before the change' } else { 'it was pinned meanwhile' })
+                    $results.Add([pscustomobject]@{ Server = [string]$srv.name; Database = $dbName; Action = 'keep'; Line = $l }); $lines.Add($l); continue
+                }
+                $r = Invoke-SISqlTierPatch @read -Url $url -Json (ConvertTo-SISqlTierPatchJson -Body ([ordered]@{ sku = [ordered]@{ name = $d.To; tier = 'Standard' } }))
+                if ($r.Ok) {
+                    $l = 'SQL database size: {0}/{1} lowered {2} -> {3}: {4} -- an online change (no data loss; open connections reconnect once)' -f $srv.name, $dbName, $d.From, $d.To, $d.Reason
+                    $results.Add([pscustomobject]@{ Server = [string]$srv.name; Database = $dbName; Action = 'lowered'; Line = $l }); $lines.Add($l)
+                } else {
+                    $why = ("$($r.Text)" -replace '\s+', ' ').Trim(); if ($why.Length -gt 300) { $why = $why.Substring(0, 297) + '...' }
+                    $l = 'SQL database size: WARNING: {0}/{1} was NOT lowered {2} -> {3}: {4} -- the next update tries again' -f $srv.name, $dbName, $d.From, $d.To, $why
+                    $results.Add([pscustomobject]@{ Server = [string]$srv.name; Database = $dbName; Action = 'failed'; Line = $l }); $lines.Add($l)
+                }
+            }
+        }
+        if (-not $results.Count) { $lines.Add('SQL database size: no SecurityInsight database found to look at for lowering') }
+    } catch { $lines.Add(('SQL database size: the lower check did not run ({0}) -- nothing was changed; the next update tries again' -f $_.Exception.Message)) }
+    [pscustomobject]@{ Results = $results.ToArray(); Lines = $lines.ToArray(); Items = $items.ToArray() }
 }
 
 function Get-SISqlTierSummaryLine {

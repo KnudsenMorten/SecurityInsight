@@ -1,0 +1,17 @@
+{
+  "version": "3.1.66",
+  "date": "2026-12-01",
+  "type": "fix-only",
+  "summary": "The data sync finishes reliably and in about half the time.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Shorter, reliable data sync",
+      "text": "Heavy self-checks no longer run inside the data sync. One quick check of counts and checksums remains; when it does not add up, the stored rows are shown as before."
+    },
+    {
+      "title": "History written in idle time",
+      "text": "When writing the finding history cannot finish in this run at its measured pace, it now stops early and goes on in idle time. The stored rows are shown meanwhile."
+    }
+  ]
+}

@@ -789,9 +789,28 @@ function Get-SIRunLimitRefusedLine {
 }
 
 function Get-SIHeartbeatJobRunLimit {
-    <# PURE. #718: the run limit of the hourly status report job (caj-si-heartbeat), in seconds -- 30 minutes. #>
-    1800
+    <# PURE. #718: the run limit of the status report job (caj-si-heartbeat), in seconds. #1510 (the folded tick: the heartbeat
+       + the users' sign-in methods every 15 minutes): 14 minutes -- a tick that hangs is ended by Azure BEFORE the next tick is
+       due, so no tick is ever kept from starting (#718's safety; it was 30 minutes, which could cost one tick). #>
+    840
 }
+
+function Get-SITickPartBudget {
+    <# PURE (#1510). The minutes the tick's LAST part (the sign-in methods) may still use: the tick's run limit less 2 minutes
+       of margin less what the tick has used since -StartedUtc, at most 12 (the sign-in methods' backlog slice). @{ Minutes;
+       Why }. #>
+    param([AllowNull()]$StartedUtc, [datetime]$NowUtc = [datetime]::UtcNow, [int]$RunLimitSeconds = (Get-SIHeartbeatJobRunLimit))
+    $used = 0.0
+    if ($StartedUtc -is [datetime]) { $used = [Math]::Max(0.0, ($NowUtc - $StartedUtc).TotalMinutes) }
+    $left = [int][Math]::Floor(($RunLimitSeconds / 60.0) - 2 - $used)
+    if ($left -gt 12) { $left = 12 }
+    if ($left -lt 1) { return [pscustomobject]@{ Minutes = 0; Why = ('the tick used {0:0} of its {1:0} minutes for the heartbeat' -f $used, ($RunLimitSeconds / 60.0)) } }
+    [pscustomobject]@{ Minutes = $left; Why = '' }
+}
+
+# #1510 (owner 2026-11-29): the TINY 5- / 15-minute jobs run 0.5 CPU / 1 GiB (the sizing rule's minimum and start for them,
+# setup\_shared\SI-SizingRule.ps1; an out-of-memory run raises them one step by itself)
+$script:SITinyJobEngines = @('heartbeat', 'signin-methods', 'flow')
 
 function Get-SIContainerJobResources {
     <#
@@ -816,6 +835,8 @@ function Get-SIContainerJobResources {
     # the users' sign-in methods read in the background: the same short limit -- a run reads for its slice (8 minutes by
     # default, at most 25) and a run that hangs must never keep the next one from starting
     if ($Engine -eq 'signin-methods') { $timeout = Get-SIHeartbeatJobRunLimit }
+    # #1510: the tiny jobs start at 0.5 CPU / 1 GiB (a size the customer set still wins below)
+    if (@($script:SITinyJobEngines) -contains $Engine.Trim().ToLowerInvariant()) { $cpu = '0.5'; $mem = '1.0Gi' }
     if ($TenantCounts) {
         $sized = Get-SITenantSizedJobResources -Engine $Engine -Counts $TenantCounts
         if ($sized -and [double]($sized.Memory -replace 'Gi$', '') -gt [double]($mem -replace 'Gi$', '')) {
@@ -1513,7 +1534,9 @@ function Get-SISupportGrantTriggerArgs {
         '--polling-interval', ([string]$t.PollingInterval),
         '--scale-rule-name', $t.RuleName,
         '--scale-rule-type', 'azure-queue',
-        '--scale-rule-metadata', ('queueName={0}' -f $t.Queue), ('accountName={0}' -f $StorageAccount.Trim()), 'queueLength=1',
+        # #1511: queueLengthStrategy visibleonly (KEDA azure-queue scaler) -- only VISIBLE messages count, so a message the job
+        # has already taken (invisible while it works) or the queue's lingering approximate count never starts another run
+        '--scale-rule-metadata', ('queueName={0}' -f $t.Queue), ('accountName={0}' -f $StorageAccount.Trim()), 'queueLength=1', 'queueLengthStrategy=visibleonly',
         '--scale-rule-identity', $IdentityResourceId.Trim()
     )
 }

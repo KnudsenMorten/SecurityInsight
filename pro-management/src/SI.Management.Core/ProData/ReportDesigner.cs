@@ -605,7 +605,12 @@ public static class OutputPreview
 //  is kept as it was.
 // =====================================================================================================================
 
-public sealed record ExclusionLists(IReadOnlyList<string> Cves, IReadOnlyList<string> ConfigurationIds, IReadOnlyList<string> AssetTags, int? CveMinAgeDays);
+/// Assets: the excluded assets (ExcludedAssets, global and per report) -- an asset id, application id or name, or a name
+/// prefix ending in * (Risk Analysis's scope preamble, Get-RAExcludedAssetPredicate). Null = none.
+public sealed record ExclusionLists(IReadOnlyList<string> Cves, IReadOnlyList<string> ConfigurationIds, IReadOnlyList<string> AssetTags, int? CveMinAgeDays, IReadOnlyList<string>? Assets = null)
+{
+    public IReadOnlyList<string> AssetList => Assets ?? Array.Empty<string>();
+}
 
 public static class ExclusionDocument
 {
@@ -613,7 +618,7 @@ public static class ExclusionDocument
     {
         var o = ProJson.Parse(body) as JsonObject;
         int? age = o?["CveMinAgeDays"] is JsonValue v && double.TryParse(v.ToJsonString().Trim('"'), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? (int)d : null;
-        return new ExclusionLists(ReportBody.List(o, "ExcludedCves"), ReportBody.List(o, "ExcludedConfigurationIds"), ReportBody.List(o, "ExcludedAssetTags"), age);
+        return new ExclusionLists(ReportBody.List(o, "ExcludedCves"), ReportBody.List(o, "ExcludedConfigurationIds"), ReportBody.List(o, "ExcludedAssetTags"), age, ReportBody.List(o, "ExcludedAssets"));
     }
 
     /// The document with its lists replaced (blank / repeated entries dropped, order kept); an emptied list is removed;
@@ -627,6 +632,8 @@ public static class ExclusionDocument
             if (clean.Count == 0) o.Remove(name); else o[name] = ProJson.Array(clean);
         }
         Set("ExcludedAssetTags", lists.AssetTags);
+        // (null = the caller does not edit them: the document's list is kept as it is)
+        if (lists.Assets is not null) Set("ExcludedAssets", lists.Assets);
         if (!global)
         {
             Set("ExcludedCves", lists.Cves.Select(c => c.Trim().ToUpperInvariant()).ToList());

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
-    M4 -- RISK ANALYSIS ON CIs (V3-DATA-MODEL 2.21; engine/risk-analysis/_shared/RA-CiContext.ps1, RA-RiskScore.ps1,
-    RA-ModelCompare.ps1). What these tests keep true:
+    M4 -- RISK ANALYSIS ON CIs (V3-DATA-MODEL 2.21; engine/risk-analysis/_shared/RA-CiContext.ps1, RA-RiskScore.ps1).
+    What these tests keep true:
       * the data model is 'legacy' unless SI_DataModel = ci; the stale days are SI_ActiveStaleDays (default 30);
       * the 'ci' index query takes the CI SET from the latest build (seen or full rows) and each CI's PROPERTIES from its
         latest FULL row within the stale days, marks stale CIs, and reads a table without si_row_kind as all full; the
@@ -12,8 +12,6 @@
         counted), the CI's criticality factor is the weight over the report's, the CI's CMDB values win; the scorer drops
         asset tokens it derived from provider columns that the CI did not set; finding / report-scoped tokens stay;
       * 'legacy' is unchanged: the CI context on top, the report's weighting kept;
-      * THE COMPARISON (M4's proof): the fixture scored legacy vs ci -- every moved row explained, none unexplained, and
-        rows without a CI identical.
     Offline. PS 5.1 and pwsh 7.
 #>
 
@@ -24,7 +22,6 @@ BeforeAll {
     function script:Write-Ok { param($m) }
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-FactorKeys.ps1')        # #559: the scorer's factor impacts (Measure-RARowFactors)
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-CiContext.ps1')
-    . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-ModelCompare.ps1')
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-RiskIndexOrder.ps1')      # New-RiskIndex reads the index in precedence order
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-RiskIndexSi.ps1')         # #559: the index keyed by the SI fields
     $global:RA_FactorAliasMap = $null; $global:RA_FactorImpactMap = $null; $global:RA_FactorCatalogFactors = $null
@@ -159,43 +156,12 @@ Describe 'a finding''s CI context in each data model' {
     }
 }
 
-Describe 'M4''s proof: the fixture scored legacy vs ci, every difference explained' {
-    BeforeAll {
-        $global:RA_FactorCatalog = $script:Cat
-        $script:Res = @(Compare-RADataModelScores -Rows (Clone $script:FxFindings) -Index $script:Index -Catalog $script:Cat -Score $script:Score)
-        $script:ByCase = @{}
-        for ($i = 0; $i -lt $script:FxFindings.Count; $i++) { $script:ByCase[[string]$script:FxFindings[$i].case] = $script:Res[$i] }
-    }
-    AfterAll { $global:RA_FactorCatalog = $null }
-    It 'compares every finding and leaves nothing unexplained' {
-        $script:Res.Count | Should -Be $script:FxFindings.Count
-        @($script:Res | Where-Object Unexplained).Count | Should -Be 0
-    }
-    It 'moves exactly the rows the fixture expects to move, each for its reason' {
-        foreach ($f in $script:FxFindings) {
-            $r = $script:ByCase[[string]$f.case]
-            if ($f.expect -eq 'moved') {
-                $r.Moved | Should -BeTrue -Because $f.case
-                (@($r.Reasons) -join '; ') | Should -Match ([regex]::Escape([string]$f.why)) -Because $f.case
-            } else {
-                $r.Moved | Should -BeFalse -Because $f.case
-            }
-        }
-    }
-    It '#559: the factor a report names twice counts once in BOTH models -- the two scores are equal' {
-        $r = $script:ByCase['double-count']
-        $r.CiScore | Should -Be $r.LegacyScore
-        $r.Moved | Should -BeFalse
-    }
-    It 'the weight: the CI''s criticality factor 1.5 instead of the report''s 1.25' {
-        $r = $script:ByCase['weight-from-ci']
-        $r.CiScore | Should -Be $r.LegacyScore
-        $r.CiWeighted | Should -BeGreaterThan $r.LegacyWeighted
-        (@($r.Reasons) -join ';') | Should -Match 'weight: 125 -> 150'
-    }
-    It 'writes the comparison as a report' {
-        $md = ConvertTo-RAModelCompareMarkdown -Results $script:Res
-        $md | Should -Match ('{0} row\(s\) compared; [1-9]\d* moved; 0 unexplained\.' -f $script:FxFindings.Count)
-        $md | Should -Match '\| row \| asset \| CI \|'
+# moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- RA-ModelCompare.ps1
+# (M4's legacy-vs-ci side-by-side scoring) was never called by the engine and is removed; the scoring of each data model is
+# pinned by the Describes above, so what a report shows is unchanged.
+Describe 'the legacy-vs-ci comparison is not shipped (removed 2026-12-01)' {
+    It 'the engine has no RA-ModelCompare.ps1 and nothing calls Compare-RADataModelScores' {
+        Test-Path (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-ModelCompare.ps1') | Should -BeFalse
+        @(Get-ChildItem -Path (Join-Path $script:SIRoot 'engine') -Recurse -Filter *.ps1 | Select-String -Pattern 'Compare-RADataModelScores|RA-ModelCompare' -SimpleMatch:$false).Count | Should -Be 0
     }
 }

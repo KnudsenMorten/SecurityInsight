@@ -1,0 +1,21 @@
+{
+  "version": "3.1.70",
+  "date": "2026-12-02",
+  "type": "fix-only",
+  "summary": "A run that waits always starts before background work on earlier collections.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "A waiting run starts first",
+      "text": "While a run waits in the queue, no background work on earlier collections starts. The run starts at the next check, and the log says why the background work waited."
+    },
+    {
+      "title": "Background work makes room",
+      "text": "Background work that is already going stops at the end of its current piece when a run waits. The run request is kept until its run starts."
+    },
+    {
+      "title": "Once-a-day rule unchanged",
+      "text": "When runs go back to back and no quiet time came in 24 hours, a short, bounded piece of background work may still go before the scheduled run, at most once a day."
+    }
+  ]
+}

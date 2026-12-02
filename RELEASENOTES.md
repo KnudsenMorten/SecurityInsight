@@ -13,6 +13,44 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.72 — the 'What changed' comparison finishes quickly on very large installs
+
+### Fixes
+- **'What changed' finishes in minutes on very large installs.** On very large installs the 'What changed' comparison with
+  the previous collection could run for hours and hold back the remaining summaries of a data sync. It now reads each
+  collection directly and finishes in minutes. Same results.
+
+## v3.1.71 — the newest security updates of the base images are part of every release
+
+### Fixes
+- **Your containers run on Microsoft's newest base images again.** Version 3.1.70 was built on the base images from before
+  the latest security update, so installations that took it went back to the older images. This release is built on the
+  newest base images, with their security updates.
+- **A release can no longer bring older base images.** Before a release goes out, its base images are compared with the
+  ones every installation already runs. A release that would bring older ones is stopped before it reaches anyone.
+
+## v3.1.70 — a waiting run always starts before background clean-up
+
+### Fixes
+- **A run you asked for starts first.** When a run waited in the queue, the pipeline could start the background work on
+  earlier collections at every check instead, and the run kept waiting. Now no background work starts while a run waits:
+  the run starts at the next check, and the pipeline's log says why the background work waited.
+- **Background work makes room for a run.** Background work that is already going stops at the end of its current piece
+  as soon as any run waits, and the waiting run starts at the next check. The run request is kept until its run starts.
+- **The once-a-day rule is unchanged.** When runs go back to back and no quiet time came in 24 hours, a short, bounded
+  piece of background work may still go before the scheduled run, at most once a day.
+
+## v3.1.69 — the data sync no longer keeps a second copy of the findings
+
+### Fixes
+- **No second copy of the findings.** The data sync kept every collection twice: once as the stored findings that every
+  page reads, and once more as a finding history beside them. Nothing a page shows needs that second copy, and keeping it
+  cost several minutes of every data sync, even at a small installation. It is now off by default, so the data sync
+  finishes sooner.
+- **Every page reads the stored findings of the collections you keep.** Pages, trends, data out and tickets show what they showed before.
+- **The copy left by earlier releases is removed between runs:** at once in the nightly maintenance window where it runs, otherwise in small steps between runs, never while a run is active.
+- Support can still switch the history on for a diagnosis (setting "Keep the finding history").
+
 ## v3.1.68 — the finding history no longer holds the data sync
 
 ### Fixes

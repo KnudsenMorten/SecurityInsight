@@ -2584,23 +2584,23 @@
     },
     "SI_Data_HistoryModel": {
       "label": "Keep the finding history",
-      "purpose": "Whether the nightly data sync also keeps every collection as a history of finding states and checks it against the stored findings every run.",
-      "defaultText": "On -- every kept collection is also kept as finding states, checked row for row every run",
-      "effect": "On: after each run every kept collection is also recorded as the states of its findings (one row per distinct state, and a small row per finding), checked row for row against the stored findings, and What changed is checked from the findings that changed. Any difference and the stored findings and the full builds are what is shown and sent, and support is told. What the pages show and what is sent to ServiceNow, the CMDB and data out is the same either way. Shadow: the same, for troubleshooting. Off: no history is kept.",
-      "whenToChange": "Keep on. Off only when support asks for it.",
+      "purpose": "Whether the nightly data sync also keeps a second copy of the findings, as a history of finding states, for support to diagnose.",
+      "defaultText": "Off -- the pages read the stored findings; no second copy is kept",
+      "effect": "Off (the default): the data sync keeps no second copy and spends no time on it; every page, ServiceNow, the CMDB and data out read the stored findings; a history kept by an earlier release is removed in idle time, in small batches. On: after each run the newest collection is also recorded as the states of its findings and checked against the stored findings; pages may read it once it is checked the same. Shadow: the same, but no page reads it. What the pages show and what is sent is the same either way.",
+      "whenToChange": "Keep off. On or shadow only when support asks for it.",
       "advanced": true,
       "group": "Data & retention",
-      "hint": "On = the history is kept and checked every run. Off = no history.",
+      "hint": "Off = no second copy (the default). On / shadow = support only.",
       "type": "enum",
       "values": [
+        "off",
         "on",
-        "shadow",
-        "off"
+        "shadow"
       ],
       "valueLabels": {
-        "on": "On: keep the history, checked every run",
-        "shadow": "Shadow: keep and check it (troubleshooting)",
-        "off": "Off: no history"
+        "off": "Off: no second copy (the default)",
+        "on": "On: keep the history and read it (support only)",
+        "shadow": "Shadow: keep and check it, never read it (support only)"
       }
     },
     "SI_Data_HistoryDays": {

@@ -26,7 +26,7 @@ BeforeAll {
     function script:New-Rev([string]$Name, [bool]$Active = $true, [string]$Health = 'Healthy', [string]$Run = 'Running', [string]$Prov = 'Provisioned', $Replicas = 1) {
         [pscustomobject]@{ name = $Name; properties = [pscustomobject]@{ active = $Active; healthState = $Health; runningState = $Run; provisioningState = $Prov; replicas = $Replicas } }
     }
-    function script:New-App([string]$Name, [string]$Mode = 'Single', [string]$Latest = 'r2', [string]$Ready = '', $Traffic = $null, [bool]$Ingress = $true, [bool]$External = $true) {
+    function script:New-App([string]$Name, [string]$Mode = 'Single', [string]$Latest = 'r2', [string]$Ready = '', $Traffic = $null, [bool]$Ingress = $true, [bool]$External = $true, $MinReplicas = $null) {
         if (-not $Ready) { $Ready = $Latest }
         $cfg = [pscustomobject]@{ activeRevisionsMode = $Mode }
         if ($Ingress) {
@@ -37,8 +37,10 @@ BeforeAll {
             if ($null -ne $Traffic) { $ing | Add-Member -NotePropertyName traffic -NotePropertyValue @($Traffic) }
             $cfg | Add-Member -NotePropertyName ingress -NotePropertyValue $ing
         }
-        [pscustomobject]@{ name = $Name; properties = [pscustomobject]@{ provisioningState = 'Succeeded'; latestRevisionName = $Latest; latestReadyRevisionName = $Ready; configuration = $cfg
+        $a0 = [pscustomobject]@{ name = $Name; properties = [pscustomobject]@{ provisioningState = 'Succeeded'; latestRevisionName = $Latest; latestReadyRevisionName = $Ready; configuration = $cfg
                                                                        template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = $Name; image = "acr.io/$($Name):new" }) } } }
+        if ($null -ne $MinReplicas) { $a0.properties.template | Add-Member -NotePropertyName scale -NotePropertyValue ([pscustomobject]@{ minReplicas = $MinReplicas; maxReplicas = 10 }) }
+        $a0
     }
     # a fake ARM world: apps by name, revisions by app. PATCH sets the mode / traffic, the app InProgress for ProvGets GETs
     # (then Succeeded); AutoDeactivate = Azure deactivates the others itself on Single. POST .../deactivate deactivates
@@ -267,10 +269,38 @@ Describe 'Invoke-SISingleRevision (setup/_shared/SI-SingleRevision.ps1)' {
         @($w.Calls | Where-Object { $_ -like 'PATCH *' -or $_ -like 'POST *' }).Count | Should -Be 0
         $w.Revs['ca-si-management'][0].properties.active | Should -BeTrue
     }
+    It '3.1.69 an app whose scale allows zero replicas: its newest revision ScaledToZero is HEALTHY (no failure); with minReplicas 1 it is NOT proven; Failed stays a failure' {
+        # minReplicas 0 (ca-si-mcp) and minReplicas not set (Azure's default, 0): proven, nothing reported
+        foreach ($mr in @(0, $null)) {
+            $w = New-World
+            $w.Apps['ca-si-mcp'] = New-App 'ca-si-mcp' -MinReplicas $mr
+            $w.Revs['ca-si-mcp'] = @((New-Rev 'r2' -Run 'ScaledToZero' -Replicas 0))
+            $r = & $script:Run $w
+            $r.Ok | Should -BeTrue -Because ("minReplicas $mr : " + $r.Text)
+            @($r.Failures).Count | Should -Be 0
+            $r.Text | Should -Not -Match 'NOT proven'
+            @($w.Calls | Where-Object { $_ -like 'PATCH *' -or $_ -like 'POST *' }).Count | Should -Be 0
+        }
+        # minReplicas 1: an app that keeps a replica and runs none is NOT proven
+        $w = New-World
+        $w.Apps['ca-si-mcp'] = New-App 'ca-si-mcp' -MinReplicas 1
+        $w.Revs['ca-si-mcp'] = @((New-Rev 'r2' -Run 'ScaledToZero' -Replicas 0))
+        $r = & $script:Run $w
+        $r.Ok | Should -BeFalse; $r.Text | Should -Match 'NOT proven'; $r.Text | Should -Match 'r2 is ScaledToZero \(the app keeps at least 1 replica\(s\)\)'
+        # Failed (provisioning) and Unhealthy stay failures, minReplicas 0 or not
+        foreach ($case in @(@{ Prov = 'Failed'; Run = 'ScaledToZero' }, @{ Health = 'Unhealthy'; Run = 'ScaledToZero' }, @{ Run = 'Degraded' })) {
+            $w = New-World
+            $w.Apps['ca-si-mcp'] = New-App 'ca-si-mcp' -MinReplicas 0
+            $pv = if ($case.ContainsKey('Prov')) { $case.Prov } else { 'Provisioned' }
+            $hl = if ($case.ContainsKey('Health')) { $case.Health } else { 'Healthy' }
+            $w.Revs['ca-si-mcp'] = @((New-Rev 'r2' -Run $case.Run -Replicas 0 -Prov $pv -Health $hl))
+            (& $script:Run $w).Ok | Should -BeFalse -Because ($case | ConvertTo-Json -Compress)
+        }
+    }
     It 'running states: only Running / RunningAtMaxScale with a replica count as running; Stopped, Degraded, 0 replicas, an empty provisioning state do not' {
         foreach ($case in @(@{ Run = 'Stopped' }, @{ Run = 'Degraded' }, @{ Run = 'Running'; Replicas = 0 }, @{ Run = 'Running'; Prov = '' })) {
             $w = New-World
-            $w.Apps['ca-si-management'] = New-App 'ca-si-management' -Mode 'Multiple'
+            $w.Apps['ca-si-management'] = New-App 'ca-si-management' -Mode 'Multiple' -MinReplicas 1
             $rp = if ($case.ContainsKey('Replicas')) { $case.Replicas } else { 1 }
             $pv = if ($case.ContainsKey('Prov')) { $case.Prov } else { 'Provisioned' }
             $w.Revs['ca-si-management'] = @((New-Rev 'r1'), (New-Rev 'r2' -Run $case.Run -Replicas $rp -Prov $pv))

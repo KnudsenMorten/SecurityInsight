@@ -985,8 +985,12 @@ if ($HostKind -eq 'Container' -and $updaterJobName -and $proStore -and $runStore
             # drain's hold below, from the pass's state).
             if (-not $ixDec.Start -and $dsWork) {
                 $dsLock = ''; try { $dsLock = [string](& $proStore.Invoke (Get-SIDataIdleLockSql) @{} 'scalar') } catch { $dsLock = 'whether the install''s lock is held could not be read' }
-                $dsDec = Get-SIDataIdleDecision -NowUtc $ixNow -State $dsState -NextRunUtc $ixDue.NextUtc -Busy $ixBusy -UpdaterRunning $ixUpd -UpdateWaits $ixWaits -IndexJobRunning $ixJobRunning -LockHeld $dsLock `
+                # 3.1.70 (live 2026-12-02): a run request that waits in the queue starts first -- no idle pass at this wake-up
+                # (a due scheduled run's own request keeps the gap rule, -StartDue). Unreadable queue = a request may wait.
+                $dsRunWaits = ''; try { $dsRunWaits = Get-SIDataIdleRunWaits -Queue @($control.List()) -StartDue $ixStartDue } catch { $dsRunWaits = 'whether a run waits in the queue could not be read' }
+                $dsDec = Get-SIDataIdleDecision -NowUtc $ixNow -State $dsState -NextRunUtc $ixDue.NextUtc -Busy $ixBusy -UpdaterRunning $ixUpd -UpdateWaits $ixWaits -IndexJobRunning $ixJobRunning -LockHeld $dsLock -RunWaits $dsRunWaits `
                     -RunDue ([string]$ixDue.Action -in @('Resume', 'Busy') -or [bool]$pipeRequest) -StartDue $ixStartDue -LastGapHoldUtc $(if ($ixStartDue) { Read-SIIndexBuildGapHold -Invoke $proStore.Invoke -NowUtc $ixNow } else { $null })
+                if (-not $dsDec.Start -and $dsDec.PSObject.Properties['RunWaits'] -and $dsDec.RunWaits) { & $say 'INFO' ('the data sync''s idle work does not start now: {0}' -f $dsDec.Why) }
                 if ($dsDec.Start) {
                     $dsJobName = 'caj-si-' + $dsJobKey
                     $dsJob = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $dsJobName) $null

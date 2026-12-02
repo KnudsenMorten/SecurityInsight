@@ -14643,7 +14643,9 @@ AND its CHECKSUM on both sides is equal (`rows|s1|s2|s3|s4`: exact decimal sums 
 SHA-256 over every column -- additive, so the same whatever ranges it was read in; `HistoryRun.SumStored` / `SumHistory`). Until every kept collection is
 `verified`, the old model serves that collection (as a difference would). Switched off = nothing of this runs; dropping the five tables is the rollback.
 
-**7. Prio-1 proof.** Setting `SI_Data_HistoryModel` = `off` | `shadow` | `on`, **default ON** (owner 2026-11-23): on = the
+**Since 3.1.69 the history is OFF BY DEFAULT** (the second copy beside the stored findings is not needed by any page and cost several minutes of every data sync): with it off the data sync writes, compares and retires nothing of it in a run; it sets every `HistoryRun.Serves` to 0 once per run (one bounded update of the run rows; the schema apply does the same at the update), so every reader reads the stored rows; the index build job's partition step (its idle window, the job that already truncates partitions with that right -- never a run, never the updater) EMPTIES the history tables at once by TRUNCATE (members, change sets, compares, run rows, then the states; a foreign key between them dropped and made again in the same transaction; only when no collection is served from the history, after the readers' lists had time to see it; one INFO line with the rows removed; idempotent), and the idle mode removes what is left in small paced, stoppable batches. `on` and `shadow` remain a support-only opt-in for diagnosing the history itself; the text below describes the history when it is on.
+
+**7. Prio-1 proof.** Setting `SI_Data_HistoryModel` = `off` | `shadow` | `on`, **default OFF since 3.1.69** (on by default 2026-11-23 .. 3.1.68): on = the
 new model serves from the first run (the delta-built aggregates, the history for any point in time) AND the old model is
 still built every run as the check; every reader is compared row for row every run; ANY difference = a fix request and THAT
 run falls back to the old model's rows before publish -- a difference never publishes unverified data. Shadow = both built,
@@ -14683,7 +14685,7 @@ measurement at internal + a large install 2. About 26 days; 11 for the core (tab
 changed rebuilt from the change set and compared with the stored full build (`Invoke-SIDataHistoryChangesCheck`, the stored
 statement itself with the grouped keys restricted to the change set); a collection already verified with unmoved marks is not
 read again; a collection whose marks moved, or that differed, is written again (the states only it held are made again from
-its rows, never matched by their hash); then the retention. Settings `SI_Data_HistoryModel` (on | shadow | off, default on)
+its rows, never matched by their hash); then the retention. Settings `SI_Data_HistoryModel` (off | on | shadow, default off since 3.1.69; on / shadow = support only)
 and `SI_Data_HistoryDays` (0 = the history follows the kept collections). Every difference is a run WARNING with ids and
 column names. What the pages and connectors read is still the stored rows and the full builds -- with the old model built
 every run as the check, a difference cannot reach a page.
@@ -14729,6 +14731,18 @@ names the aggregate and the counts, never a value, and the collection is `differ
 * *What changed, the CI rows* (`AssetChange` / `AssetChangeCounted`, the `assets` counts): a CI a changed state stands on is
   grouped from the two collections' rows; every other CI from the narrow members and their states (count, exact risk total,
   lowest tier, the name), never the wide rows.
+* *What changed, the plan at size (3.1.72, engineering note).* Live at a large install (~1.27 M findings per collection) ONE
+  statement of the build (`engine/pro-data/_shared/SI-DataChanges.ps1`) ran 4.5 h: 1.65 billion logical reads, 0 rows. Its
+  reads of `sidata.Finding` joined the findings to a `(VALUES (@A, 0), (@CollectionId, 1))` list and to `sidata.Asset` per
+  row; the build from the changed keys cut the keys with `@All = 1 OR EXISTS (... #tk ...)` (a run-time OR: a scan of the
+  unindexed key set per finding row), and the one-spelling pass (#1478, `#ku`) joined its duplicate keys to the findings on
+  the computed keys (a probe of the whole collection per duplicate key). Now every read of the findings is ONE statement PER
+  SIDE, a seek on its own `CollectionId` (`IX_Finding_Views` covers the columns); the asset names are read once into an
+  indexed `#an` (the CIs of the two collections only); the key cut is given to the statement as text (none in the full
+  build) and, like `#ku`, joins its key set by hash (`OPTION (HASH JOIN)`: one pass over each side's findings); the changed
+  CIs (`#tca`) are indexed. Same rows byte for byte (`tests/pester/SIv3-ChangesDelta.Tests.ps1`: the old statement, kept in
+  `tests/fixtures/lifecycle-delta/before`, against the new one and the every-key build, at small size and at ~200k findings
+  per collection with thousands of duplicate keys, the reads logged and bounded).
 * *Summary groups* (`SummaryGroup` / `SummaryGroupCounted`): `Get-SISummaryGroupingSqlText -Changes` -- the groups a changed
   finding stands in (either side; @Prev's side read through `sidata.FindingAt`) are computed again by the SAME statement the
   full build runs (one key filter added), every other group is CARRIED from @Prev's stored rows as they are; checked only

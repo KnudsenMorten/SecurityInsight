@@ -183,8 +183,13 @@ function Get-SIDataIdleDecision {
           [bool]$StartDue = $false, $LastGapHoldUtc = $null,
           # the install's lock held by another (Get-SIDataIdleLockSql: a runner that publishes a run, the updater, the index build
           # job) -- never then: a run's publish happens under the lock, so the slice never starts before it
-          [AllowEmptyString()][string]$LockHeld = '')
+          [AllowEmptyString()][string]$LockHeld = '',
+          # 3.1.70 (live 2026-12-02: a full run waited in the queue while every wake-up started a NEW idle pass): a run request
+          # that waits in the pipeline's queue (Get-SIDataIdleRunWaits: what waits, '' = nothing) -- the run starts first, no
+          # idle pass starts at this wake-up. The scheduled run's own request is left to -StartDue (the gap rule) by the caller.
+          [AllowEmptyString()][string]$RunWaits = '')
     $row = Get-SIDataIdleWorkRow -NowUtc $NowUtc -State $State
+    if ("$RunWaits".Trim()) { return [pscustomobject]@{ Start = $false; Force = $false; Index = $row; Why = ('a run waits in the queue ({0}) -- it starts first; the earlier collections and backfills wait for an idle window' -f $RunWaits); Minutes = 0; Resumable = $true; HoldsRun = $false; RunWaits = $true } }
     if ("$LockHeld".Trim()) { return [pscustomobject]@{ Start = $false; Force = $false; Index = $row; Why = ('the install''s lock is held ({0})' -f $LockHeld); Minutes = 0; Resumable = $true; HoldsRun = $false } }
     $recent = $false
     if ($row.LastStartUtc) { $recent = (($NowUtc.ToUniversalTime() - ([datetime]$row.LastStartUtc)).TotalMinutes -lt 60) }
@@ -192,6 +197,20 @@ function Get-SIDataIdleDecision {
             -IndexJobRunning $IndexJobRunning -RunDue $RunDue -StartDue $StartDue -IndexJobStartedRecently $recent -LastGapHoldUtc $LastGapHoldUtc
     if ($d.Start -and $d.HoldsRun) { $d.Minutes = [int]$script:SIDataIdle.SliceMinutes }
     $d
+}
+
+function Get-SIDataIdleRunWaits {
+    <#
+        PURE. 3.1.70: which run request waits in the pipeline's queue (-Queue: the control's List(), rows with State / Scope /
+        Target / Trigger) -- '' = none. A request of the schedule itself (trigger schedule / catch-up) counts only when no
+        scheduled start is due now (-StartDue $false): a due scheduled run keeps the once-a-day gap rule (-StartDue).
+    #>
+    param([object[]]$Queue = @(), [bool]$StartDue = $false)
+    $w = @($Queue | Where-Object { $_ -and [string]$_.State -eq 'Queued' -and -not ($StartDue -and [string]$_.Trigger -in @('schedule', 'catch-up')) })
+    if (-not $w.Count) { return '' }
+    $r = $w[0]
+    $what = switch ([string]$r.Scope) { 'step' { 'the step {0}' -f $r.Target } 'stage' { 'the stage {0}' -f $r.Target } 'from-step' { 'a run from the step {0}' -f $r.Target } default { 'a full run' } }
+    '{0}{1}{2}' -f $what, $(if ([string]$r.RequestedBy) { ', asked by ' + [string]$r.RequestedBy } else { '' }), $(if ($w.Count -gt 1) { ('; {0} request(s) wait' -f $w.Count) } else { '' })
 }
 
 function Get-SIDataIdleLockSql {
@@ -1103,7 +1122,14 @@ function Invoke-SIDataSyncIdle {
         if (-not (& $stop) -and (Get-Command -Name Read-SIDataHistoryMode -ErrorAction SilentlyContinue) -and (Get-Command -Name Invoke-SIDataHistory -ErrorAction SilentlyContinue)) {
             $h = & $unit 'finding history' {
                 $hm = Read-SIDataHistoryMode -Invoke $Invoke
-                if ([string]$hm.Mode -eq 'off') { return [pscustomobject]@{ Status = 'off'; Rows = 0L } }
+                if ([string]$hm.Mode -eq 'off') {
+                    # 3.1.69 THE HISTORY OFF (the default): the history an earlier release kept leaves here, in idle time only --
+                    # every collection's, in the paced, stoppable batches of the idle retire (served ones stop being served first);
+                    # 'progress' keeps the work signal while any is left, the next idle pass goes on
+                    if (-not (Get-Command -Name Invoke-SIDataHistoryIdleRetire -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Status = 'off'; Rows = 0L; Written = 0 } }
+                    $ir = Invoke-SIDataHistoryIdleRetire -Invoke $Invoke -StopNow $siIdleStopNow -Log $Log -DeadlineUtc $siIdleClock.Deadline -All
+                    return [pscustomobject]@{ Status = $(if ([int]$ir.Left -gt 0 -or $ir.Stopped) { 'progress' } else { 'off' }); Rows = [long]$ir.Members; Written = 0; Retired = [int]$ir.Collections; RetireLeft = [int]$ir.Left }
+                }
                 $one = $null; if (Get-Command -Name Resolve-SIDataHistoryOneModel -ErrorAction SilentlyContinue) { $one = Resolve-SIDataHistoryOneModel -Invoke $Invoke }
                 $x = Invoke-SIDataHistory -Invoke $Invoke -Mode ([string]$hm.Mode) -Log $Log -OutsideRun -DeadlineUtc $siIdleClock.Deadline -ShouldStop $ShouldStop -OneModel $one
                 $x | Add-Member -NotePropertyName Rows -NotePropertyValue ([long]$x.Written) -Force
@@ -1172,7 +1198,9 @@ IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.FlowRun W
 IF @w = N'' AND OBJECT_ID(N'cfg.PipelineLock') IS NOT NULL
     SELECT TOP (1) @w = CASE WHEN Holder LIKE N'caj-si-updater:%' THEN N'an update goes first' WHEN FlowRunId IS NOT NULL THEN N'a pipeline run holds the install' ELSE N'' END
     FROM cfg.PipelineLock WHERE LockId = N'install' AND Holder IS NOT NULL AND HeartbeatUtc >= DATEADD(minute, -15, SYSUTCDATETIME());
-IF @w = N'' AND CONVERT(nvarchar(1), @Slice) <> N'1' AND OBJECT_ID(N'cfg.PipelineQueue') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.PipelineQueue WHERE State = N'Queued' AND Trg = N'manual')
+-- 3.1.70: ANY run request that waits (a person's, the update's, a scheduled start queued while the install was busy) -- the
+-- request is never touched here; it stays queued and the next wake-up starts its run
+IF @w = N'' AND CONVERT(nvarchar(1), @Slice) <> N'1' AND OBJECT_ID(N'cfg.PipelineQueue') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.PipelineQueue WHERE State = N'Queued')
     SET @w = N'a run was asked for';
 -- release review B: asked to stop since this pass started (the runner: a new run would start; the updater's run gate)
 IF @w = N'' AND OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND TRY_CONVERT(datetime2(0), REPLACE(NULLIF(CONVERT(nvarchar(40), @Since), N''), N'Z', N''), 126) IS NOT NULL

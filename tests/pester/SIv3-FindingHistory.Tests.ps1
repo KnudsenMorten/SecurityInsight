@@ -43,28 +43,37 @@ BeforeAll {
     $script:Quiet = { param($l, $m) }
 }
 
-Describe 'the setting: on by default, off and shadow only when said' {
+Describe 'the setting: OFF by default (3.1.69), on and shadow only when said' {
     It 'reads <V> as <Want>' -ForEach @(
-        @{ V = $null; Want = 'on' }, @{ V = ''; Want = 'on' }, @{ V = '"on"'; Want = 'on' }, @{ V = 'typo'; Want = 'on' }
-        @{ V = 'off'; Want = 'off' }, @{ V = '"off"'; Want = 'off' }, @{ V = 'false'; Want = 'off' }, @{ V = 'shadow'; Want = 'shadow' }
+        @{ V = $null; Want = 'off' }, @{ V = ''; Want = 'off' }, @{ V = 'typo'; Want = 'off' }, @{ V = '"off"'; Want = 'off' }, @{ V = 'false'; Want = 'off' }
+        @{ V = 'on'; Want = 'on' }, @{ V = '"on"'; Want = 'on' }, @{ V = 'true'; Want = 'on' }, @{ V = '1'; Want = 'on' }, @{ V = 'shadow'; Want = 'shadow' }
     ) {
         ConvertTo-SIDataHistoryMode $V | Should -Be $Want
+    }
+    It 'no job value and no setting = off, the default -- not one statement more than the setting read' {
+        $calls = New-Object System.Collections.Generic.List[string]
+        $inv = { param($s, $p, $m) $calls.Add([string]$s); , @() }.GetNewClosure()
+        $r = Read-SIDataHistoryMode -Invoke $inv -Value $null
+        $r.Mode | Should -Be 'off'; $r.Source | Should -Be 'the default'
+        @($calls | Where-Object { $_ -notmatch 'cfg\.Setting' }).Count | Should -Be 0
     }
     It 'a database without the objects of this build = off, said; off writes and reads nothing of it' {
         $calls = New-Object System.Collections.Generic.List[string]
         $inv = { param($s, $p, $m) $calls.Add([string]$s); if ($s -match 'cfg\.Setting') { return , @() }; if ($m -eq 'scalar') { return '0' }; , @() }.GetNewClosure()
-        $r = Read-SIDataHistoryMode -Invoke $inv -Value $null
+        $r = Read-SIDataHistoryMode -Invoke $inv -Value 'on'
         $r.Mode | Should -Be 'off'; $r.Source | Should -Match 'does not have its tables yet'
         $calls.Clear()
         $o = Invoke-SIDataHistory -Invoke $inv -Mode 'off' -Log $script:Quiet
         $o.Status | Should -Be 'off'; $calls.Count | Should -Be 0
     }
-    It 'the catalog carries both settings, the model on by default with its three values' {
+    It 'the catalog carries both settings, the model OFF by default with its three values' {
         $cat = Get-Content -Raw (Join-Path $script:Root 'config\settings.catalog.locked.json') | ConvertFrom-Json
         $e = @($cat.settings | Where-Object { $_.name -eq 'SI_Data_HistoryModel' })
         $e.Count | Should -Be 1
-        @($e[0].values) | Should -Be @('on', 'shadow', 'off')
-        [string]$e[0].defaultText | Should -Match '^On'
+        @($e[0].values) | Should -Be @('off', 'on', 'shadow')
+        [string]$e[0].defaultText | Should -Match '^Off'
+        [string]$e[0].info.default | Should -Match '^Off'
+        $null -eq $e[0].default | Should -BeTrue -Because 'no value is seeded: an install that never set it reads the default, off'
         @($cat.settings | Where-Object { $_.name -eq 'SI_Data_HistoryDays' }).Count | Should -Be 1
     }
     It 'the data sync runs the step after the last writer of the rows, and says its differences as a warning' {

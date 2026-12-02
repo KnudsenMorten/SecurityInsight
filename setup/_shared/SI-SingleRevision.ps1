@@ -88,10 +88,18 @@ function Get-SISingleRevisionState {
         $rp = & $p $lr @('properties', 'replicas')
         # the web app roll's own rule (Test-SIUpdaterRevisionServing): provisioned, Healthy, Running / RunningAtMaxScale ONLY; and
         # at least one replica when the read says how many. An empty provisioning state = not ready yet.
+        # 3.1.69 (live: a false "update failed" at every pass): an app whose scale allows ZERO replicas (its template's
+        # scale.minReplicas 0 -- not set = 0, Azure's own default; e.g. ca-si-mcp) is HEALTHY when its newest revision has
+        # scaled to zero: ScaledToZero and no replica are what it should be when idle. An app that keeps at least one replica
+        # (minReplicas >= 1) and runs none is still NOT proven; Failed / Unhealthy / Degraded / not provisioned as before.
+        $minRep = 0; $mrv = & $p $App @('properties', 'template', 'scale', 'minReplicas')
+        if ($null -ne $mrv -and "$mrv".Trim() -match '^\d+$') { $minRep = [int]"$mrv".Trim() }
+        $zeroOk = ($minRep -eq 0)
+        $runOk = ($rs -in 'Running', 'RunningAtMaxScale') -or ($rs -eq 'ScaledToZero' -and $zeroOk)
         if ($ps -ne 'Provisioned') { $why = ('its newest revision {0} is {1}' -f $latest, $(if ($ps) { $ps } else { 'not provisioned yet' })) }
         elseif ($hs -ne 'Healthy') { $why = ('its newest revision {0} is {1}' -f $latest, $(if ($hs) { $hs } else { 'not healthy yet' })) }
-        elseif ($rs -notin 'Running', 'RunningAtMaxScale') { $why = ('its newest revision {0} is {1}' -f $latest, $(if ($rs) { $rs } else { 'not running yet' })) }
-        elseif ($null -ne $rp -and "$rp" -match '^\d+$' -and [int]"$rp" -lt 1) { $why = ('its newest revision {0} runs no replica' -f $latest) }
+        elseif (-not $runOk) { $why = ('its newest revision {0} is {1}{2}' -f $latest, $(if ($rs) { $rs } else { 'not running yet' }), $(if ($rs -eq 'ScaledToZero') { (' (the app keeps at least {0} replica(s))' -f $minRep) } else { '' })) }
+        elseif ($null -ne $rp -and "$rp" -match '^\d+$' -and [int]"$rp" -lt 1 -and -not $zeroOk) { $why = ('its newest revision {0} runs no replica (the app keeps at least {1})' -f $latest, $minRep) }
         elseif ($active -notcontains $latest) { $why = ('its newest revision {0} is not active' -f $latest) }
         else { $keeper = $latest }
     }

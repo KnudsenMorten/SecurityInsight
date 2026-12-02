@@ -4944,29 +4944,29 @@
       "secret": false,
       "advanced": true,
       "default": null,
-      "defaultText": "On -- every kept collection is also kept as finding states, checked row for row every run",
-      "description": "Keep the finding history: every kept collection is also recorded as the states of its findings, checked row for row against the stored findings every run (any difference and the stored findings are what is shown and sent). 'on' (the default) | 'shadow' (troubleshooting) | 'off' (no history).",
-      "purpose": "Whether the nightly data sync also keeps every collection as a history of finding states and checks it against the stored findings every run.",
-      "effect": "On: after each run every kept collection is also recorded as the states of its findings (one row per distinct state, and a small row per finding), checked row for row against the stored findings, and What changed is checked from the findings that changed. Any difference and the stored findings and the full builds are what is shown and sent, and support is told. What the pages show and what is sent to ServiceNow, the CMDB and data out is the same either way. Shadow: the same, for troubleshooting. Off: no history is kept.",
-      "whenToChange": "Keep on. Off only when support asks for it.",
+      "defaultText": "Off -- the pages read the stored findings; no second copy is kept",
+      "description": "Keep a second copy of the findings as a history of finding states, beside the stored findings. 'off' (the default: no second copy, every page reads the stored findings) | 'on' (support only: the history is kept and checked against the stored findings every run) | 'shadow' (support only: kept and checked, never read by a page).",
+      "purpose": "Whether the nightly data sync also keeps a second copy of the findings, as a history of finding states, for support to diagnose.",
+      "effect": "Off (the default): the data sync keeps no second copy and spends no time on it; every page, ServiceNow, the CMDB and data out read the stored findings; a history kept by an earlier release is removed in idle time, in small batches. On: after each run the newest collection is also recorded as the states of its findings and checked against the stored findings; pages may read it once it is checked the same. Shadow: the same, but no page reads it. What the pages show and what is sent is the same either way.",
+      "whenToChange": "Keep off. On or shadow only when support asks for it.",
       "values": [
+        "off",
         "on",
-        "shadow",
-        "off"
+        "shadow"
       ],
       "valueLabels": {
-        "on": "On: keep the history, checked every run",
-        "shadow": "Shadow: keep and check it (troubleshooting)",
-        "off": "Off: no history"
+        "off": "Off: no second copy (the default)",
+        "on": "On: keep the history and read it (support only)",
+        "shadow": "Shadow: keep and check it, never read it (support only)"
       },
-      "hint": "On = the history is kept and checked every run. Off = no history.",
+      "hint": "Off = no second copy (the default). On / shadow = support only.",
       "info": {
-        "what": "Whether the nightly data sync also keeps every collection as a history of finding states and checks it against the stored findings every run.",
-        "whenChanged": "On: after each run every kept collection is also recorded as the states of its findings (one row per distinct state, and a small row per finding), checked row for row against the stored findings, and What changed is checked from the findings that changed. Any difference and the stored findings and the full builds are what is shown and sent, and support is told. What the pages show and what is sent to ServiceNow, the CMDB and data out is the same either way. Shadow: the same, for troubleshooting. Off: no history is kept.",
-        "risk": "What is shown and sent is the same either way: the history is checked row for row against the stored findings every run, and on any difference the stored findings are what is used. On adds a read of the newest collection per run and a little storage. Reversible at once (the next run).",
+        "what": "Whether the nightly data sync also keeps a second copy of the findings, as a history of finding states, for support to diagnose.",
+        "whenChanged": "Off (the default): the data sync keeps no second copy and spends no time on it; every page, ServiceNow, the CMDB and data out read the stored findings; a history kept by an earlier release is removed in idle time, in small batches. On: after each run the newest collection is also recorded as the states of its findings and checked against the stored findings; pages may read it once it is checked the same. Shadow: the same, but no page reads it. What the pages show and what is sent is the same either way.",
+        "risk": "What is shown and sent is the same either way. On or shadow add time to every data sync (several minutes even at a small install) and storage. Reversible at once (the next run).",
         "requires": "Nothing else.",
-        "default": "On -- every kept collection is also kept as finding states, checked row for row every run",
-        "recommended": "Keep on (the default).",
+        "default": "Off -- the pages read the stored findings; no second copy is kept",
+        "recommended": "Keep off (the default).",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Data_HistoryModel/"
       }
     },

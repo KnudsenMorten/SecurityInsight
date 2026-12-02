@@ -35,7 +35,7 @@ FROM (
     SELECT x.CollectionId, x.CollectionTime, x.Kind, x.[Rows], x.DerivedAt, x.RiskPartsAt,
            LEAD(x.CollectionTime) OVER (ORDER BY x.CollectionTime) AS NextTime
     FROM sidata.Collection AS x
-    WHERE x.Status = N'Complete' AND x.Kind = N'Detailed'
+    WHERE x.Status = N'Complete' AND x.Kind = N'Detailed' AND x.RetiredAt IS NULL
 ) AS col
 ORDER BY col.CollectionTime DESC;
 """;
@@ -57,7 +57,7 @@ FROM (
     SELECT x.CollectionId, x.CollectionTime, x.Kind, x.[Rows], x.DerivedAt, x.RiskPartsAt,
            LEAD(x.CollectionTime) OVER (ORDER BY x.CollectionTime) AS NextTime
     FROM sidata.Collection AS x
-    WHERE x.Status = N'Complete' AND x.Kind = N'Detailed'
+    WHERE x.Status = N'Complete' AND x.Kind = N'Detailed' AND x.RetiredAt IS NULL
       AND (x.ViewsReadyAt IS NOT NULL OR NOT EXISTS (SELECT 1 FROM sidata.Collection AS r WHERE r.ViewsReadyAt IS NOT NULL))
       AND x.CollectionTime <= ISNULL({PublishedRun.DetailedTime}, x.CollectionTime)
 ) AS col

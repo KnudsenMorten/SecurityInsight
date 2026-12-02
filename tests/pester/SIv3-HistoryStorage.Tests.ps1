@@ -29,6 +29,8 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    # 3.1.69: the finding history is OFF by default -- this suite proves it switched ON (the support opt-in)
+    $script:HistModelBefore = $global:SI_Data_HistoryModel; $global:SI_Data_HistoryModel = 'on'
     # #1481 the cases of this suite prove the OLD full path (SI_Data_OneModel off = the base, exactly); the one-model cases say on themselves
     $script:OneModelBefore = $global:SI_Data_OneModel; $global:SI_Data_OneModel = 'off'
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -389,4 +391,4 @@ Describe 'REAL SQL: the history on the collection partitions' -Skip:(-not $scrip
     }
 }
 
-AfterAll { $global:SI_Data_OneModel = $script:OneModelBefore }
+AfterAll { $global:SI_Data_OneModel = $script:OneModelBefore; $global:SI_Data_HistoryModel = $script:HistModelBefore }

@@ -20,6 +20,8 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    # 3.1.69: the finding history is OFF by default -- this suite proves it switched ON (the support opt-in)
+    $script:HistModelBefore = $global:SI_Data_HistoryModel; $global:SI_Data_HistoryModel = 'on'
     . (Join-Path $PSScriptRoot '_SITestProgress.ps1'); Start-SITestProgress -Suite 'SIv3-RunNewestOnly'
     $script:OneModelBefore = $global:SI_Data_OneModel; $global:SI_Data_OneModel = 'off'
     . (Join-Path $PSScriptRoot '_SIHistoryScaleKit.ps1')
@@ -49,7 +51,7 @@ BeforeAll {
     }
 }
 
-AfterAll { $global:SI_Data_OneModel = $script:OneModelBefore }
+AfterAll { $global:SI_Data_OneModel = $script:OneModelBefore; $global:SI_Data_HistoryModel = $script:HistModelBefore }
 
 Describe 'offline: no orphan-state walk is reachable from a run path' {
     It 'Reset-SIDataHistoryCollection and Invoke-SIDataHistoryRestate never call the walk; the idle retire is its only caller' {

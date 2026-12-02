@@ -1,0 +1,21 @@
+{
+  "version": "3.1.69",
+  "date": "2026-12-02",
+  "type": "fix-only",
+  "summary": "The data sync no longer keeps a second copy of the findings, so it finishes sooner.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "No second copy of the findings",
+      "text": "The data sync no longer keeps a finding history beside the stored findings. It is off by default and the data sync finishes sooner."
+    },
+    {
+      "title": "Results unchanged",
+      "text": "Every page, trend, data out and ticket reads the stored findings of the collections you keep and shows what it showed before."
+    },
+    {
+      "title": "Old copy removed between runs",
+      "text": "The copy kept by earlier releases is removed at once in the nightly maintenance window where it runs, otherwise in small steps between runs, never while a run is active."
+    }
+  ]
+}

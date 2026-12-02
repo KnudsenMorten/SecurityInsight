@@ -55,7 +55,10 @@
 
 if (-not (Get-Command -Name Invoke-SIRestJson -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-UpdateRest.ps1')) }
 # #1509 / #1510: the ONE sizing rule -- the pin tag, the tenant-size bands and the lower-only SQL decision (Get-SISizingSqlDecision)
-if (-not (Get-Command -Name Get-SISizingSqlDecision -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SizingRule.ps1')) }
+# 3.1.69 (live at two installs, 3.1.68): the functions may already be defined by ANOTHER script (the updater's own Start-SIUpdater.ps1 loads
+# them through SI-ImageCheckJob.ps1) -- their $script:SISizing then does not exist in THIS script's scope and every tag read got an empty
+# name ('Cannot bind argument to parameter ''Name''') -- so the file is loaded again whenever this scope lacks its contract
+if (-not (Get-Command -Name Get-SISizingSqlDecision -ErrorAction SilentlyContinue) -or $null -eq $script:SISizing) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SizingRule.ps1')) }
 
 # The tenant size the collection-job fallback reports (Get-SISqlTierObjectsFromJobs). Since #509 the Pro database is S2 (S3 since 2026-10-11) at
 # any size, so this only feeds the log line.

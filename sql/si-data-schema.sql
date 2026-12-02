@@ -6248,7 +6248,7 @@ IF COL_LENGTH('sidata.MergeScope', 'OldTier') IS NULL AND OBJECT_ID('sidata.Merg
         OldLc NVARCHAR(16) NULL, OldExempt BIGINT NULL, OldAssetName NVARCHAR(400) NULL, OldCategory NVARCHAR(128) NULL;
 
 -- ---------------------------------------------------------------------------------------------
--- #1332 / #1334 (SCALE-3 #1330 track B) THE FINDING HISTORY MODEL -- SI_Data_HistoryModel on (default) | shadow | off
+-- #1332 / #1334 (SCALE-3 #1330 track B) THE FINDING HISTORY MODEL -- SI_Data_HistoryModel off (default since 3.1.69) | on | shadow
 -- (engine\pro-data\_shared\SI-DataHistory.ps1; docs\DESIGN.md "Finding history model"). Beside sidata.Finding, never instead
 -- of it: every collection is ALSO recorded as content-addressed finding STATES (one row per distinct state) and a NARROW
 -- membership (one row per finding per collection: its FindingId, its state, the columns the run itself moves);
@@ -6582,7 +6582,7 @@ END
 -- stored rows OR its history (sidata.FindingAt's rows), never both. Which one -- sidata.FindingSourceOf(@CollectionId):
 --   the HISTORY when the collection's history was the same in every compare of its run (HistoryRun.Serves = 1, 'verified'),
 --   its marks did not move since (a later rewrite of its rows = its stored rows until it is compared again), the setting
---   SI_Data_HistoryModel is not off / shadow, and -- for the PUBLISHED collection -- the publish pointer names the history
+--   SI_Data_HistoryModel is not off / shadow (3.1.69: off by default -- Serves is then 0, set by every data sync), and -- for the PUBLISHED collection -- the publish pointer names the history
 --   (PublishedRun.FindingSource, written when the run published: a run whose compare differed publishes 'stored', and its
 --   readers read the stored rows -- a difference never publishes unverified rows); else the STORED rows.
 --   SESSION_CONTEXT 'si.finding.source' = 'stored' | 'history' forces one (the run's reader compare, the tests).
@@ -6604,6 +6604,18 @@ SET @SIHistSql = N'CREATE OR ALTER FUNCTION sidata.HistoryStampOf (@CollectionId
 DECLARE @SIHistModeOn nvarchar(max) = CASE WHEN OBJECT_ID(N'cfg.Setting') IS NOT NULL
     THEN N' AND NOT EXISTS (SELECT 1 FROM cfg.Setting AS st WHERE st.Name = N''SI_Data_HistoryModel'' AND st.Scope = N''solution'' AND LOWER(LTRIM(RTRIM(REPLACE(CONVERT(nvarchar(4000), st.ValueJson), N''"'', N'''')))) IN (N''off'', N''false'', N''0'', N''shadow''))'
     ELSE N'' END;
+-- 3.1.69 (owner 2026-12-02 "turn off then as default"): the history is OFF BY DEFAULT. Serves = 1 is set only by the data sync's
+-- serving step, which runs only with the history ON (the support opt-in: the setting or the job's value on); with it off the data
+-- sync sets every Serves = 0 each run (SI-DataHistory.ps1 Get-SIDataHistoryServesOffSql). The UPDATE reaches the new-install state
+-- at once: unless the solution setting says on, no collection is served from its history from this schema apply on (one bounded
+-- UPDATE of the run rows -- an install that has it on through its job's value only is served again by its next data sync).
+-- (dynamic: the settings table is named only when it exists)
+DECLARE @SIHistServesOff nvarchar(max) = CASE WHEN OBJECT_ID(N'sidata.HistoryRun') IS NOT NULL AND COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL
+    THEN N'UPDATE sidata.HistoryRun SET Serves = 0 WHERE Serves = 1'
+       + CASE WHEN OBJECT_ID(N'cfg.Setting') IS NOT NULL
+              THEN N' AND NOT EXISTS (SELECT 1 FROM cfg.Setting AS st WHERE st.Name = N''SI_Data_HistoryModel'' AND st.Scope = N''solution'' AND LOWER(LTRIM(RTRIM(REPLACE(CONVERT(nvarchar(4000), st.ValueJson), N''"'', N'''')))) IN (N''on'', N''true'', N''1''))'
+              ELSE N'' END + N';' END;
+IF @SIHistServesOff IS NOT NULL EXEC (@SIHistServesOff);
 -- the history SERVES a collection: compared the same (Serves, verified), its marks unmoved, the setting on
 SET @SIHistSql = N'CREATE OR ALTER FUNCTION sidata.FindingHistoryServes (@CollectionId INT) RETURNS TABLE AS RETURN SELECT CONVERT(bit, 1) AS Serves '
     + N'FROM sidata.HistoryRun AS h JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId '

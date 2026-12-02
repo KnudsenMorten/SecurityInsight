@@ -28,7 +28,10 @@
 # #1413: only live identities are carried into the job (Read-SILiveIdentities / Select-SILiveIdentityKeys)
 if (-not (Get-Command -Name Select-SILiveIdentityKeys -ErrorAction SilentlyContinue)) { $__siLiF = Join-Path $PSScriptRoot 'SI-LiveIdentities.ps1'; if (Test-Path -LiteralPath $__siLiF) { . $__siLiF } }
 # #1510: the sizing rule's kept size (an auto-raise, the customer's override tag) -- Get-SISizingKeptSize
-if (-not (Get-Command -Name Get-SISizingKeptSize -ErrorAction SilentlyContinue)) { $__siSrF = Join-Path $PSScriptRoot 'SI-SizingRule.ps1'; if (Test-Path -LiteralPath $__siSrF) { . $__siSrF } }
+# 3.1.69 (live at two installs, 3.1.68): the functions may already be defined by ANOTHER script (the updater's own Start-SIUpdater.ps1 loads
+# them through SI-ImageCheckJob.ps1) -- their $script:SISizing then does not exist in THIS script's scope and every tag read got an empty
+# name ('Cannot bind argument to parameter ''Name''') -- so the file is loaded again whenever this scope lacks its contract
+if (-not (Get-Command -Name Get-SISizingKeptSize -ErrorAction SilentlyContinue) -or $null -eq $script:SISizing) { $__siSrF = Join-Path $PSScriptRoot 'SI-SizingRule.ps1'; if (Test-Path -LiteralPath $__siSrF) { . $__siSrF } }
 
 function Get-SIImageCheckJobNames {
     <# PURE. The job's fixed names and values (a function: a caller that dot-sources this file inside a function sees it). #>

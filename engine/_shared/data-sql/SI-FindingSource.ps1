@@ -253,6 +253,12 @@ function Get-SIFindingSourceStoredGuardText {
     "    DECLARE @siStoredGone int = 0$decl;`n" +
     "    EXEC sys.sp_executesql N'SELECT @o = CASE WHEN EXISTS (SELECT 1 FROM sidata.HistoryRun AS h WHERE $in AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = h.CollectionId) AND EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.CollectionId = h.CollectionId)$served) THEN 1 ELSE 0 END', N'$plist', $(($as -join ''))@o = @siStoredGone OUTPUT;`n" +
     "    IF @siStoredGone = 1 THROW 50401, N'si-set-0401: a collection this read needs is kept only in its history (its stored findings are gone) and cannot be read from it now -- nothing is read rather than fewer findings', 1;`n" +
+    $(if ($ins.Count) {
+        # 3.1.69 review A M2: a NAMED collection that is no longer kept (retired) with neither stored rows nor history stops the
+        # same way -- never an empty page (only when the database has the retirement mark; a read naming none goes as before)
+        "    IF COL_LENGTH(N'sidata.Collection', N'RetiredAt') IS NOT NULL EXEC sys.sp_executesql N'SELECT @o = CASE WHEN EXISTS (SELECT 1 FROM sidata.Collection AS h WHERE $in AND h.RetiredAt IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = h.CollectionId) AND NOT EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.CollectionId = h.CollectionId)) THEN 2 ELSE 0 END', N'$plist', $(($as -join ''))@o = @siStoredGone OUTPUT;`n" +
+        "    IF @siStoredGone = 2 THROW 50401, N'si-set-0401: a collection this read needs is no longer kept (retired: its findings were removed) -- nothing is read rather than an empty page', 1;`n"
+    } else { '' }) +
     "END;`n" + $Sql
 }
 function Test-SIFindingSourceActive {

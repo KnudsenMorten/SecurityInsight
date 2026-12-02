@@ -1,5 +1,58 @@
 # What's new in SecurityInsight
 
+## 3.1.72 · 2026-12-02 · Fix-only
+
+'What changed' finishes quickly on very large installs.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **'What changed' in minutes** - On very large installs the 'What changed' comparison with the previous collection could run for hours and hold back the remaining summaries of a data sync. It now reads each collection directly and finishes in minutes. Same results.
+
+## 3.1.71 · 2026-12-02 · Fix-only
+
+The newest security updates of the base images are part of every release.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **The newest base images again** - Version 3.1.70 was built on the base images from before the latest security update. This release is built on Microsoft's newest base images, with their security updates.
+- **Never older base images** - Before a release goes out, its base images are compared with the ones every installation already runs. A release that would bring older ones is stopped before it reaches anyone.
+
+## 3.1.70 · 2026-12-02 · Fix-only
+
+A run that waits always starts before background work on earlier collections.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **A waiting run starts first** - While a run waits in the queue, no background work on earlier collections starts. The run starts at the next check, and the log says why the background work waited.
+- **Background work makes room** - Background work that is already going stops at the end of its current piece when a run waits. The run request is kept until its run starts.
+- **Once-a-day rule unchanged** - When runs go back to back and no quiet time came in 24 hours, a short, bounded piece of background work may still go before the scheduled run, at most once a day.
+
+## 3.1.69 · 2026-12-02 · Fix-only
+
+The data sync no longer keeps a second copy of the findings, so it finishes sooner.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **No second copy of the findings** - The data sync no longer keeps a finding history beside the stored findings. It is off by default and the data sync finishes sooner.
+- **Results unchanged** - Every page, trend, data out and ticket reads the stored findings of the collections you keep and shows what it showed before.
+- **Old copy removed between runs** - The copy kept by earlier releases is removed at once in the nightly maintenance window where it runs, otherwise in small steps between runs, never while a run is active.
+
 ## 3.1.68 · 2026-12-02 · Fix-only
 
 The data sync works on the newest data only; clean-up of older data runs between runs.

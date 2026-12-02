@@ -1030,7 +1030,7 @@ function Invoke-SIDataSyncCore {
         $result['RemediationTasks'] = Invoke-SIDataRemediationTasks -Invoke $Invoke -DryRun:$DryRun -Log $Log -OnProgress $rtProgress
     }
     & $phase 'remediation tasks'
-    # ---- 4g (2c). #1332 / #1334 THE FINDING HISTORY MODEL (SI_Data_HistoryModel, SI-DataHistory.ps1; on by default): after the
+    # ---- 4g (2c). #1332 / #1334 THE FINDING HISTORY MODEL (SI_Data_HistoryModel, SI-DataHistory.ps1; OFF by default since 3.1.69, on = a support-only opt-in): after the
     # LAST writer of the collection's rows, every kept complete collection is also recorded as states + a narrow membership
     # (the oldest first -- an existing install's migration is this same loop, resumable), compared row for row with the stored
     # rows and What changed checked from its change set. A difference is a WARNING (the fix request); the stored rows and the
@@ -1051,14 +1051,15 @@ function Invoke-SIDataSyncCore {
             $histProgress = { param($ph, $d, $t) if (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue) { $null = Write-SIStepProgress -Invoke $phaseInvoke -Job 'asset-datasync' -Phase $ph -Done $d -Total $t -Force } }
             # #1481 the ONE switch (SI_Data_OneModel), read once for the history step and its serving: on = the sample compare and no
             # every-run readers' compare; off = the full compare and the readers' compare, as before
-            $histOne = $null; if (Get-Command -Name Resolve-SIDataHistoryOneModel -ErrorAction SilentlyContinue) { $histOne = Resolve-SIDataHistoryOneModel -Invoke $Invoke; if (Get-Command -Name Get-SIDataOneModelText -ErrorAction SilentlyContinue) { & $info ("history     : {0}" -f (Get-SIDataOneModelText $histOne)) } }
+            # (3.1.69: with the history off nothing more is read for it -- the switch, the partitions)
+            $histOne = $null; if ([string]$hmRead.Mode -ne 'off' -and (Get-Command -Name Resolve-SIDataHistoryOneModel -ErrorAction SilentlyContinue)) { $histOne = Resolve-SIDataHistoryOneModel -Invoke $Invoke; if (Get-Command -Name Get-SIDataOneModelText -ErrorAction SilentlyContinue) { & $info ("history     : {0}" -f (Get-SIDataOneModelText $histOne)) } }
             # speed lane D2: when the history leaves by partition, the index build job's idle window runs its migration (the oldest-first
             # loop, resumable) -- the data sync then does only the NEWEST collection and its change-set pair (and the change-set checks
             # of older collections that are current); the fill and the rewrite of the other older collections follow in idle time,
             # read from their stored rows until then. Otherwise (no partitions, or SI_Data_RetireByPartition off: no idle window
             # writes the history) every collection, as before.
             $histPart = 'all'
-            if ((Get-Command -Name Test-SIDataHistoryOnPartitions -ErrorAction SilentlyContinue) -and (Get-Command -Name Invoke-SIDataHistory).Parameters.ContainsKey('Part')) {
+            if ([string]$hmRead.Mode -ne 'off' -and (Get-Command -Name Test-SIDataHistoryOnPartitions -ErrorAction SilentlyContinue) -and (Get-Command -Name Invoke-SIDataHistory).Parameters.ContainsKey('Part')) {
                 try { if (Test-SIDataHistoryOnPartitions -Invoke $Invoke) { $histPart = 'newest' } } catch { $histPart = 'all' }
             }
             # 3.1.66 S0-6: the data sync's idle mode writes the older collections' history (Invoke-SIDataHistory -OutsideRun, the same
@@ -1091,6 +1092,22 @@ function Invoke-SIDataSyncCore {
             # #1332 the readers on the history: a collection is read from its history only once what every reader returns was
             # compared the same (SI-DataHistoryServe.ps1); any difference = its readers read the stored rows + a warning
             if ([string]$hmRead.Mode -ne 'off' -and (Get-Command -Name Invoke-SIDataHistoryServe -ErrorAction SilentlyContinue)) { $result['HistoryServe'] = Invoke-SIDataHistoryServe -Invoke $Invoke -Mode ([string]$hmRead.Mode) -Log $Log -OneModel $histOne }
+            # 3.1.69 THE HISTORY OFF (the default, owner 2026-12-02 "turn off then as default"): nothing of the history is written,
+            # compared or retired in the run -- only ONE bounded UPDATE of the run rows: no collection is served from its history
+            # any more (every HistoryRun.Serves = 0), so every reader reads the stored rows. The history an earlier release left
+            # is removed by the idle mode in small paced batches (its work signal raised when any is left); never in the run.
+            if ([string]$hmRead.Mode -eq 'off' -and (Get-Command -Name Get-SIDataHistoryServesOffSql -ErrorAction SilentlyContinue)) {
+                try {
+                    $hsOff = [int](& $Invoke (Get-SIDataHistoryServesOffSql) @{} 'scalar')
+                    $result['HistoryServe'] = [pscustomobject]@{ Status = 'off'; ServedOff = $hsOff }
+                    if ($hsOff -gt 0) { & $info ("history     : off -- {0} collection(s) are no longer read from the finding history; every page reads the stored findings" -f $hsOff) }
+                    $hsLeft = [string](& $Invoke "SET NOCOUNT ON; SELECT CASE WHEN OBJECT_ID(N'sidata.HistoryRun') IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.HistoryRun) THEN 1 ELSE 0 END;" @{} 'scalar')
+                    if ($hsLeft -eq '1' -and (Get-Command -Name Set-SIDataIdleFlag -ErrorAction SilentlyContinue)) {
+                        $null = Set-SIDataIdleFlag -Invoke $Invoke -Name 'idle:history'
+                        & $info 'history     : off -- the finding history kept by an earlier release is removed in idle time, in small batches (the run does not wait for it)'
+                    }
+                } catch { & $Log 'WARN' ("history     : the finding history could not be switched off for the readers this run ({0}) -- the next run tries again" -f $_.Exception.Message) }
+            }
         }
     }
     & $phase 'finding history'

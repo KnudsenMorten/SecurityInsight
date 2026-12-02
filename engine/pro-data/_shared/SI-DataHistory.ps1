@@ -1,7 +1,12 @@
 #Requires -Version 5.1
 <#
     THE FINDING HISTORY MODEL (REQUIREMENTS #1332, with #1334; design note SCALE-3 #1330 track B; docs\DESIGN.md
-    "Finding history model"). One setting, SI_Data_HistoryModel = on (the default, owner 2026-11-23) | shadow | off.
+    "Finding history model"). One setting, SI_Data_HistoryModel = off (THE DEFAULT since 3.1.69, owner 2026-12-02: "turn off
+    then as default") | on | shadow. On and shadow are a support-only opt-in (diagnosis of the history itself). Off = the data
+    sync writes, compares and retires nothing of the history in a run; the readers read the stored rows (every
+    HistoryRun.Serves set to 0 -- Get-SIDataHistoryServesOffSql, one bounded UPDATE of the run rows); the idle mode removes the
+    history left by earlier releases in small paced batches (Invoke-SIDataHistoryIdleRetire -All, stoppable). Until 3.1.69 it
+    was on by default (owner 2026-11-23); the text below describes the history when it is switched on.
 
     BESIDE sidata.Finding, never instead of it. After the last writer of a collection's rows (the data sync's remediation
     tasks), every kept complete Detailed collection is ALSO recorded as:
@@ -130,14 +135,23 @@ function Resolve-SIDataHistoryOneModel {
 # ---------------------------------------------------------------------------------------------------------------------
 
 function ConvertTo-SIDataHistoryMode {
-    <# PURE. A stored value -> 'off' | 'shadow' | 'on'. ON BY DEFAULT (owner 2026-11-23): only the exact words off / shadow
-       switch it; anything else -- empty, not set, a typo -- is on. #>
+    <# PURE. A stored value -> 'off' | 'shadow' | 'on'. OFF BY DEFAULT (3.1.69, owner 2026-12-02 "turn off then as default";
+       on by default 2026-11-23 .. 3.1.68): only the exact words on / true / 1 and shadow switch it on (a support-only opt-in);
+       anything else -- empty, not set, off, a typo -- is off. #>
     param($Value)
-    if ($null -eq $Value -or $Value -is [System.DBNull]) { return 'on' }
+    if ($null -eq $Value -or $Value -is [System.DBNull]) { return 'off' }
+    if ($Value -is [bool]) { if ($Value) { return 'on' }; return 'off' }
     $v = ("$Value".Trim() -replace '^"|"$', '').Trim().ToLowerInvariant()
-    if ($v -in 'off', 'false', '0') { return 'off' }
+    if ($v -in 'on', 'true', '1', '$true') { return 'on' }
     if ($v -eq 'shadow') { return 'shadow' }
-    'on'
+    'off'
+}
+
+function Get-SIDataHistoryServesOffSql {
+    <# PURE. 3.1.69 THE HISTORY OFF: no collection is served from its history -- every HistoryRun.Serves = 0, ONE bounded UPDATE
+       of the run rows only (one row per collection; nothing on a database without them). Answers how many it turned off.
+       The readers then read the stored rows (sidata.FindingHistoryServes asks Serves = 1), exactly as with no history. #>
+    "SET NOCOUNT ON; DECLARE @n int = 0; IF OBJECT_ID(N'sidata.HistoryRun') IS NOT NULL AND COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL EXEC sys.sp_executesql N'UPDATE sidata.HistoryRun SET Serves = 0 WHERE Serves = 1; SET @n = @@ROWCOUNT;', N'@n int OUTPUT', @n = @n OUTPUT; SELECT @n;"
 }
 
 function Get-SIDataHistorySchemaCheckSql {
@@ -157,7 +171,7 @@ function Read-SIDataHistorySetting {
 
 function Read-SIDataHistoryMode {
     <# The install's switch: the job's own value when set (-Value, $global:SI_Data_HistoryModel), else the solution setting.
-       Not set / not readable = the default, ON. A database without this build's objects = off, said. @{ Mode; Source }. #>
+       Not set / not readable = the default, OFF (3.1.69). A database without this build's objects = off, said. @{ Mode; Source }. #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, $Value = $global:SI_Data_HistoryModel)
     if ($null -ne $Value -and "$Value".Trim() -ne '') { $o = [pscustomobject]@{ Mode = (ConvertTo-SIDataHistoryMode $Value); Source = 'job' } }
     else {
@@ -753,23 +767,28 @@ function Get-SIDataHistoryChangesCheckSql {
         column byte for byte, with sidata.FindingChange / FindingChangeCounted / ChangeCount / ChangeCountCounted of the pair.
         Answers @{ Rows; Differences; Detail }; Differences -1 = the stored pair is another or missing (not checked).
     #>
-    $full = Get-SIDataChangesSql
-    $kFrom = "FROM sidata.Finding AS f`nJOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON f.CollectionId = s.C`nLEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey`nGROUP BY s.Side, COALESCE(f.AssetKey"
-    $full = $full -replace "`r`n", "`n"
-    $i = $full.IndexOf($kFrom)
-    if ($i -lt 0) { throw 'What changed''s statement is not the one this check was written for' }
-    $kTo = "FROM sidata.Finding AS f`nJOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON f.CollectionId = s.C`nJOIN sidata.FindingStateMember AS hm ON hm.CollectionId = f.CollectionId AND hm.FindingId = f.FindingId`nJOIN #dk AS dk ON dk.K = hm.KeyHash`nLEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey`nGROUP BY s.Side, COALESCE(f.AssetKey"
-    $full = $full.Substring(0, $i) + $kTo + $full.Substring($i + $kFrom.Length)
+    # 3.1.72 What changed reads each side by its own CollectionId and the asset names once (#an); the check gives its key cut
+    # to the statement (the finding keys whose states moved: a finding's member -- one per finding, PK_FindingStateMember --
+    # with a moved key hash) and swaps each side's CI read for its own source (the same rows as before)
+    $cut = "`nAND EXISTS (SELECT 1 FROM sidata.FindingStateMember AS hm JOIN #dk AS dk ON dk.K = hm.KeyHash WHERE hm.CollectionId = f.CollectionId AND hm.FindingId = f.FindingId)"
+    $full = (Get-SIDataChangesSql -KeyCut $cut) -replace "`r`n", "`n"
     $ba = 'SELECT Counted, AssetKey INTO #ba FROM #v WHERE Side = 1 AND AssetKey IS NOT NULL GROUP BY Counted, AssetKey;'
     if (-not $full.Contains($ba)) { throw 'What changed''s statement is not the one this check was written for (the CIs)' }
     $full = $full.Replace($ba, "SELECT x.Counted, x.AssetKey INTO #ba FROM (SELECT CONVERT(bit, 0) AS Counted, COALESCE(f.AssetKey, N'') AS AssetKey FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId UNION SELECT CONVERT(bit, 1), COALESCE(f.AssetKey, N'') FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId AND f.ExemptionId IS NULL) AS x GROUP BY x.Counted, x.AssetKey;")
+    # the asset names: also those of the CIs the two collections' members stand on (the CI rows below read them)
+    $anFrom = "UNION SELECT f.AssetKey FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId AND f.AssetKey IS NOT NULL);"
+    $ani = $full.IndexOf($anFrom)
+    if ($ani -lt 0 -or $full.IndexOf($anFrom, $ani + 1) -ge 0) { throw 'What changed''s statement is not the one this check was written for (the asset names)' }
+    $full = $full.Substring(0, $ani) + "UNION SELECT f.AssetKey FROM sidata.Finding AS f WHERE f.CollectionId = @CollectionId AND f.AssetKey IS NOT NULL`n                     UNION SELECT st.AssetKey FROM sidata.FindingStateMember AS m JOIN sidata.FindingState AS st ON st.StateId = m.StateId WHERE m.CollectionId IN (@A, @CollectionId) AND st.AssetKey IS NOT NULL);" + $full.Substring($ani + $anFrom.Length)
     # #1334 the CI rows (AssetChange): a CI a changed finding stands on is grouped from the two collections' rows; every other
     # CI from the narrow members and their states (the same columns: name, risk, tier, exemption) -- never the wide rows
-    $aFrom = "FROM sidata.Finding AS f`nJOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON f.CollectionId = s.C`nLEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey`nWHERE f.AssetKey IS NOT NULL`nGROUP BY s.Side, f.AssetKey;"
-    $ai = $full.IndexOf($aFrom)
-    if ($ai -lt 0) { throw 'What changed''s statement is not the one this check was written for (the CI rows)' }
-    $aTo = "FROM (SELECT f.CollectionId, f.AssetKey, f.AssetName, f.RiskScore, f.Tier, f.ExemptionId FROM sidata.Finding AS f WHERE f.CollectionId IN (@A, @CollectionId) AND f.AssetKey IS NOT NULL AND EXISTS (SELECT 1 FROM #dca AS dc WHERE dc.AssetKey = f.AssetKey)`n      UNION ALL`n      SELECT m.CollectionId, st.AssetKey, st.AssetName, st.RiskScore, st.Tier, st.ExemptionId FROM sidata.FindingStateMember AS m JOIN sidata.FindingState AS st ON st.StateId = m.StateId WHERE m.CollectionId IN (@A, @CollectionId) AND st.AssetKey IS NOT NULL AND NOT EXISTS (SELECT 1 FROM #dca AS dc WHERE dc.AssetKey = st.AssetKey)) AS f`nJOIN (VALUES (@A, CONVERT(tinyint, 0)), (@CollectionId, CONVERT(tinyint, 1))) AS s (C, Side) ON f.CollectionId = s.C`nLEFT JOIN sidata.Asset AS an ON an.AssetKey = f.AssetKey`nGROUP BY s.Side, f.AssetKey;"
-    $full = $full.Substring(0, $ai) + $aTo + $full.Substring($ai + $aFrom.Length)
+    foreach ($c in '@A', '@CollectionId') {
+        $aFrom = "FROM sidata.Finding AS f`nLEFT JOIN #an AS an ON an.AssetKey = f.AssetKey`nWHERE f.CollectionId = $c AND f.AssetKey IS NOT NULL`nGROUP BY f.AssetKey;"
+        $ai = $full.IndexOf($aFrom)
+        if ($ai -lt 0 -or $full.IndexOf($aFrom, $ai + 1) -ge 0) { throw 'What changed''s statement is not the one this check was written for (the CI rows)' }
+        $aTo = "FROM (SELECT f.AssetKey, f.AssetName, f.RiskScore, f.Tier, f.ExemptionId FROM sidata.Finding AS f WHERE f.CollectionId = $c AND f.AssetKey IS NOT NULL AND EXISTS (SELECT 1 FROM #dca AS dc WHERE dc.AssetKey = f.AssetKey)`n      UNION ALL`n      SELECT st.AssetKey, st.AssetName, st.RiskScore, st.Tier, st.ExemptionId FROM sidata.FindingStateMember AS m JOIN sidata.FindingState AS st ON st.StateId = m.StateId WHERE m.CollectionId = $c AND st.AssetKey IS NOT NULL AND NOT EXISTS (SELECT 1 FROM #dca AS dc WHERE dc.AssetKey = st.AssetKey)) AS f`nLEFT JOIN #an AS an ON an.AssetKey = f.AssetKey`nGROUP BY f.AssetKey;"
+        $full = $full.Substring(0, $ai) + $aTo + $full.Substring($ai + $aFrom.Length)
+    }
     $declA = 'IF @A IS NULL BEGIN SELECT -1; RETURN; END;'
     if (-not $full.Contains($declA)) { throw 'What changed''s statement is not the one this check was written for (the pair)' }
     $pre = @'
@@ -919,25 +938,52 @@ UPDATE sidata.HistoryRun SET State = N'retired', Diff = LEFT(CONCAT(N'retired as
     $out.ToArray()
 }
 
+function Get-SIDataHistoryOnlyCopySql {
+    <# PURE. 3.1.69 (review: data safety) THE ONE TEST of a HISTORY-ONLY copy: a collection still KEPT (not retired) whose stored
+       rows are gone (no row in sidata.Finding) while its history members are there -- the history is then its ONLY copy and must
+       never be removed while the collection is kept (retention retires the collection first). -Alias: the sidata.Collection
+       alias. Used by every path that removes history (Get-SIDataHistoryRetireWorkSql, both branches; engine\pro-settings\
+       SI-ProPartitionMove.ps1, the emptying of the history when it is off) so the two can never drift. No single quote in it (it is also put inside
+       a dynamic statement). #>
+    param([string]$Alias = 'c')
+    if ($Alias -notmatch '^[A-Za-z_][A-Za-z0-9_]{0,30}$') { throw 'not a plain alias' }
+    "$Alias.RetiredAt IS NULL AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS hof WHERE hof.CollectionId = $Alias.CollectionId) AND EXISTS (SELECT 1 FROM sidata.FindingStateMember AS hom WHERE hom.CollectionId = $Alias.CollectionId)"
+}
+
 function Get-SIDataHistoryRetireWorkSql {
     <# PURE. 3.1.67 HIST-NEWEST-1. The histories to retire, oldest first: every history row of a collection NO LONGER KEPT (gone,
        retired from the store, not complete) -- unless @Days > 0 keeps a verified one that young -- and every KEPT collection's
-       history retired as incomplete that still has members; never the published collection's. Kept = 1 for the latter. #>
-    @'
+       history retired as incomplete that still has members; never the published collection's. Kept = 1 for the latter.
+       -All (3.1.69, the history OFF): EVERY history row, the published collection's too, oldest first, Kept = 0 (its run row
+       goes once its members are gone) -- nothing is served from the history when it is off, every reader reads the stored rows.
+       3.1.69 (review, data safety): NEITHER branch ever lists a HISTORY-ONLY copy (Get-SIDataHistoryOnlyCopySql: a kept
+       collection whose stored rows are gone and whose members are there) -- it leaves only once retention retires it. #>
+    param([switch]$All)
+    $only = Get-SIDataHistoryOnlyCopySql -Alias 'c'
+    if ($All) {
+        return @"
+SET NOCOUNT ON;
+SELECT h.CollectionId, c.CollectionTime, 0 AS Kept
+FROM sidata.HistoryRun AS h LEFT JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId
+WHERE NOT (c.CollectionId IS NOT NULL AND $only)
+ORDER BY h.CollectionId;
+"@
+    }
+    @"
 SET NOCOUNT ON;
 SELECT h.CollectionId, c.CollectionTime,
        CASE WHEN c.CollectionId IS NOT NULL AND c.Kind = N'Detailed' AND c.Status = N'Complete' AND c.RetiredAt IS NULL THEN 1 ELSE 0 END AS Kept
 FROM sidata.HistoryRun AS h LEFT JOIN sidata.Collection AS c ON c.CollectionId = h.CollectionId
 WHERE NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p WHERE p.Name = N'current' AND p.DetailedCollectionId = h.CollectionId)
+  AND NOT (c.CollectionId IS NOT NULL AND $only)
   AND (
         ((c.CollectionId IS NULL OR c.RetiredAt IS NOT NULL OR c.Status <> N'Complete' OR c.Kind <> N'Detailed')
          AND (CONVERT(int, @Days) <= 0 OR c.CollectionId IS NULL OR c.CollectionTime < DATEADD(day, -CONVERT(int, @Days), SYSUTCDATETIME()) OR h.State <> N'verified'))
      OR (h.State = N'retired' AND EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.CollectionId = h.CollectionId))
       )
 ORDER BY h.CollectionId;
-'@
+"@
 }
-
 function Invoke-SIDataHistoryIdleRetire {
     <# 3.1.67 HIST-NEWEST-1 (owner 2026-12-01 "how can we start cleanup that runs all night"): IN IDLE TIME, the histories beyond
        the kept collections (newest + 2) and the incomplete ones leave CONTINUOUSLY -- collection after collection, batch after
@@ -954,9 +1000,13 @@ function Invoke-SIDataHistoryIdleRetire {
           $DeadlineUtc = $null, $ReaderWaitSeconds = $null,
           # -NoOrphanWalk (3.1.68 part 2): with no collection to retire, do NOT walk the states here -- the caller does it at its
           # own end (Invoke-SIDataHistory -OutsideRun: after its migration, the lowest priority of the window)
-          [switch]$NoOrphanWalk)
+          [switch]$NoOrphanWalk,
+          # -All (3.1.69, the history OFF -- the idle mode only, never a run): every collection's history leaves, the published
+          # one's too (Get-SIDataHistoryRetireWorkSql -All), the same paced, stoppable batches; served collections stop being
+          # served first, as below
+          [switch]$All)
     $inv = [Globalization.CultureInfo]::InvariantCulture
-    $work = @(@(& $Invoke (Get-SIDataHistoryRetireWorkSql) @{ Days = [string]$Days } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+    $work = @(@(& $Invoke (Get-SIDataHistoryRetireWorkSql -All:$All) @{ Days = [string]$Days } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
     $out = [pscustomobject]@{ Collections = 0; Members = 0L; States = 0L; Seconds = 0.0; RowsPerSecond = 0.0; Stopped = ''; Left = $work.Count }
     $ask = { if (-not $StopNow) { return '' }; $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'whether to stop could not be read' }; $w }
     if (-not $work.Count) {
@@ -987,7 +1037,7 @@ function Invoke-SIDataHistoryIdleRetire {
         $when = Get-SIDataChangedSetRowValue $x 'CollectionTime'
         $whenText = $(if ($when -is [datetime]) { $when.ToString('yyyy-MM-dd HH:mm', $inv) + ' UTC' } else { ('{0} (no longer stored)' -f $cid) })
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $m = [long](Remove-SIDataHistoryMembers -Invoke $Invoke -CollectionId $cid -KeepPublished -StopNow $StopNow -Pace $pace)
+        $m = [long](Remove-SIDataHistoryMembers -Invoke $Invoke -CollectionId $cid -KeepPublished:(-not $All) -StopNow $StopNow -Pace $pace)
         $out.Members += $m
         $rest = [string](& $Invoke 'SET NOCOUNT ON; SELECT CASE WHEN EXISTS (SELECT 1 FROM sidata.FindingStateMember WHERE CollectionId = CONVERT(int, @C)) THEN 1 ELSE 0 END;' @{ C = $cid } 'scalar')
         if ($rest -eq '1') {

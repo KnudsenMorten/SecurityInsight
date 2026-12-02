@@ -21,6 +21,8 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    # 3.1.69: the finding history is OFF by default -- this suite proves it switched ON (the support opt-in)
+    $script:HistModelBefore = $global:SI_Data_HistoryModel; $global:SI_Data_HistoryModel = 'on'
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     . (Join-Path $script:Root 'engine\_shared\SI-KqlError.ps1')
     . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataKql.ps1')
@@ -105,7 +107,7 @@ UPDATE sidata.Collection SET Status = N'Complete', [Rows] = $Rows WHERE Collecti
     function script:Initialize-Estate($D) { $h = Invoke-SIPartitionHousekeeping -Invoke $D.Updater -Keep 2 -Migrate $false -Compress $false -Sleep { param($ms) }; $h.Status | Should -BeIn @('done', 'nothing') -Because ($h.Lines -join ' / ') }
 }
 
-AfterAll { if ($script:Dbs) { Remove-TestDbs } }
+AfterAll { if ($script:Dbs) { Remove-TestDbs }; $global:SI_Data_HistoryModel = $script:HistModelBefore }
 
 Describe 'the step (offline)' {
     It 'runs only in the index build job''s idle window: OFF by default, the job passes -Compress $true, the UPDATER -Compress $false; every partition step first aborts a rebuild left behind' {

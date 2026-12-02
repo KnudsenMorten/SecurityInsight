@@ -67,7 +67,10 @@ if (-not (Get-Command -Name Get-SISqlTierTenantCounts -ErrorAction SilentlyConti
 }
 
 # #1509 / #1510: THE ONE SIZING RULE (classes, minimums, auto-raise, the override tag) -- the floor below reads its minimums
-if (-not (Get-Command -Name Get-SISizingJobDecision -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SizingRule.ps1')) }
+# 3.1.69 (live at two installs, 3.1.68): the functions may already be defined by ANOTHER script (the updater's own Start-SIUpdater.ps1 loads
+# them through SI-ImageCheckJob.ps1) -- their $script:SISizing then does not exist in THIS script's scope and every tag read got an empty
+# name ('Cannot bind argument to parameter ''Name''') -- so the file is loaded again whenever this scope lacks its contract
+if (-not (Get-Command -Name Get-SISizingJobDecision -ErrorAction SilentlyContinue) -or $null -eq $script:SISizing) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SizingRule.ps1')) }
 
 # The bands a job moves through (Container Apps consumption pairs). Level 0 = the job kind's own default (below 4 GiB).
 $script:SIJobSizeBands = @{

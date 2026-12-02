@@ -1,0 +1,13 @@
+{
+  "version": "3.1.72",
+  "date": "2026-12-02",
+  "type": "fix-only",
+  "summary": "'What changed' finishes quickly on very large installs.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "'What changed' in minutes",
+      "text": "On very large installs the 'What changed' comparison with the previous collection could run for hours and hold back the remaining summaries of a data sync. It now reads each collection directly and finishes in minutes. Same results."
+    }
+  ]
+}

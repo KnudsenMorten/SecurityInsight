@@ -2178,6 +2178,135 @@ function Invoke-SIHistoryMemberCompression {
     $out
 }
 
+function Get-SIHistoryEmptySql {
+    <#
+        PURE. 3.1.69 (owner 2026-12-02 "ok fine"): THE HISTORY OFF -> ITS TABLES EMPTIED AT ONCE, by TRUNCATE (instant, minimal
+        log), never batched deletes. Every history table this database has (FindingStateMember, FindingStateDelta, HistoryCompare,
+        HistoryChangeCheck, HistoryRun, FindingState -- the referencing ones first) in ONE transaction, only when no collection is
+        served from the history (every HistoryRun.Serves = 0, read under an exclusive table lock). A foreign key onto one of them
+        from another of them (FK_FindingStateMember_State on a database that still has it) is dropped and made again around the
+        truncate in the same transaction (the tables are empty then: nothing to check); a foreign key from any OTHER table =
+        refused, nothing done. The rows left after must be 0, else everything is rolled back (mismatch). A lock not had within
+        5 s = busy (the next window). Review A M1 (3.1.69): REFUSED while any KEPT collection (RetiredAt IS NULL) has no stored
+        rows in sidata.Finding but has history members -- that history-only (frozen) copy is the only copy of it: the truncate
+        waits until retention retires it (Outcome frozen, the count and the first ids in Detail); the count is answered every
+        time (Frozen). Review L5: the solution setting saying on / true / 1 / shadow = refused (on), whatever the caller read.
+        Answers ONE row: Outcome (none | empty | truncated | served | frozen | on | refused | mismatch | busy | failed); Rows
+        (counted before, sys.partitions); Frozen; Detail. The history-only test is THE shared one (SI-DataHistory.ps1
+        Get-SIDataHistoryOnlyCopySql, loaded here when it is not).
+    #>
+    if (-not (Get-Command -Name Get-SIDataHistoryOnlyCopySql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'pro-data', '_shared', 'SI-DataHistory.ps1')) }
+    $siOnly = Get-SIDataHistoryOnlyCopySql -Alias 'c'
+    (@'
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+DECLARE @outcome nvarchar(32) = NULL, @detail nvarchar(400) = NULL, @rows bigint = 0, @left bigint = 0, @sv int = 0, @frozen int = 0, @frozenIds nvarchar(400) = NULL, @fq nvarchar(max), @son int = 0;
+DECLARE @trunc nvarchar(max), @fkDrop nvarchar(max), @fkAdd nvarchar(max);
+DECLARE @t TABLE (N int NOT NULL, Name sysname NOT NULL, Id int NULL);
+INSERT @t (N, Name, Id) SELECT v.N, v.Name, OBJECT_ID(N'sidata.' + v.Name, N'U')
+FROM (VALUES (1, N'FindingStateMember'), (2, N'FindingStateDelta'), (3, N'HistoryCompare'), (4, N'HistoryChangeCheck'), (5, N'HistoryRun'), (6, N'FindingState')) AS v (N, Name);
+DELETE FROM @t WHERE Id IS NULL;
+IF NOT EXISTS (SELECT 1 FROM @t) BEGIN SELECT N'none' AS Outcome, CONVERT(bigint, 0) AS [Rows], 0 AS Frozen, CAST(NULL AS nvarchar(400)) AS Detail; RETURN; END
+SELECT @rows = ISNULL(SUM(p.rows), 0) FROM sys.partitions AS p JOIN @t AS t ON t.Id = p.object_id WHERE p.index_id IN (0, 1);
+IF @rows = 0 BEGIN SELECT N'empty' AS Outcome, CONVERT(bigint, 0) AS [Rows], 0 AS Frozen, CAST(NULL AS nvarchar(400)) AS Detail; RETURN; END
+SET LOCK_TIMEOUT 5000;
+BEGIN TRY
+    BEGIN TRANSACTION;
+    IF OBJECT_ID(N'sidata.HistoryRun', N'U') IS NOT NULL AND COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL
+        EXEC sys.sp_executesql N'SELECT @o = COUNT(*) FROM sidata.HistoryRun WITH (TABLOCKX, HOLDLOCK) WHERE Serves = 1;', N'@o int OUTPUT', @o = @sv OUTPUT;
+    IF @sv > 0 BEGIN SET @outcome = N'served'; SET @detail = CONCAT(@sv, N' collection(s) are still read from the history'); END
+    -- review L5: the solution setting on (or shadow) = keep, whatever the caller read
+    IF @outcome IS NULL AND OBJECT_ID(N'cfg.Setting', N'U') IS NOT NULL
+        EXEC sys.sp_executesql N'SELECT @o = COUNT(*) FROM cfg.Setting AS st WHERE st.Name = N''SI_Data_HistoryModel'' AND st.Scope = N''solution'' AND LOWER(LTRIM(RTRIM(REPLACE(CONVERT(nvarchar(4000), st.ValueJson), N''"'', N'''')))) IN (N''on'', N''true'', N''1'', N''$true'', N''shadow'');', N'@o int OUTPUT', @o = @son OUTPUT;
+    IF @son > 0 BEGIN SET @outcome = N'on'; SET @detail = N'the solution setting keeps the finding history'; END
+    -- review A M1: a KEPT collection held only in the history (its stored rows gone, its members there) -- the history is its only
+    -- copy; counted every time, the truncate waits while there is one
+    IF OBJECT_ID(N'sidata.Collection', N'U') IS NOT NULL AND OBJECT_ID(N'sidata.Finding', N'U') IS NOT NULL AND OBJECT_ID(N'sidata.FindingStateMember', N'U') IS NOT NULL
+    BEGIN
+        -- (the ONE test of a history-only copy: SI-DataHistory.ps1 Get-SIDataHistoryOnlyCopySql, shared with the idle retire)
+        SET @fq = N'SELECT @n = COUNT(*), @ids = LEFT(STRING_AGG(CONVERT(nvarchar(max), x.CollectionId) COLLATE DATABASE_DEFAULT, N'', '') WITHIN GROUP (ORDER BY x.CollectionId), 400) FROM (SELECT c.CollectionId FROM sidata.Collection AS c WHERE '
+                + N'{{SI_HISTORY_ONLY_COPY}}) AS x;';
+        EXEC sys.sp_executesql @fq, N'@n int OUTPUT, @ids nvarchar(400) OUTPUT', @n = @frozen OUTPUT, @ids = @frozenIds OUTPUT;
+    END
+    IF @outcome IS NULL AND @frozen > 0 BEGIN SET @outcome = N'frozen'; SET @detail = LEFT(CONCAT(@frozen, N' kept collection(s) are held only in the finding history (collection ', @frozenIds, N')'), 400); END
+    IF @outcome IS NULL AND EXISTS (SELECT 1 FROM sys.foreign_keys AS fk JOIN @t AS t ON t.Id = fk.referenced_object_id WHERE NOT EXISTS (SELECT 1 FROM @t AS o WHERE o.Id = fk.parent_object_id))
+    BEGIN SET @outcome = N'refused'; SET @detail = N'another table refers to the finding history'; END
+    IF @outcome IS NULL
+    BEGIN
+        SELECT @fkDrop = STRING_AGG(CONVERT(nvarchar(max), N'ALTER TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(fk.parent_object_id)) + N'.' + QUOTENAME(OBJECT_NAME(fk.parent_object_id)) + N' DROP CONSTRAINT ' + QUOTENAME(fk.name) + N';') COLLATE DATABASE_DEFAULT, N' '),
+               @fkAdd = STRING_AGG(CONVERT(nvarchar(max), N'ALTER TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(fk.parent_object_id)) + N'.' + QUOTENAME(OBJECT_NAME(fk.parent_object_id))
+                        + N' WITH CHECK ADD CONSTRAINT ' + QUOTENAME(fk.name) + N' FOREIGN KEY (' + k.Pc + N') REFERENCES ' + QUOTENAME(OBJECT_SCHEMA_NAME(fk.referenced_object_id)) + N'.' + QUOTENAME(OBJECT_NAME(fk.referenced_object_id))
+                        + N' (' + k.Rc + N') ON DELETE ' + REPLACE(fk.delete_referential_action_desc, N'_', N' ') + N' ON UPDATE ' + REPLACE(fk.update_referential_action_desc, N'_', N' ') + N';') COLLATE DATABASE_DEFAULT, N' ')
+        FROM sys.foreign_keys AS fk JOIN @t AS t ON t.Id = fk.referenced_object_id
+        CROSS APPLY (SELECT STRING_AGG(CONVERT(nvarchar(max), QUOTENAME(COL_NAME(c.parent_object_id, c.parent_column_id))) COLLATE DATABASE_DEFAULT, N', ') WITHIN GROUP (ORDER BY c.constraint_column_id) AS Pc,
+                            STRING_AGG(CONVERT(nvarchar(max), QUOTENAME(COL_NAME(c.referenced_object_id, c.referenced_column_id))) COLLATE DATABASE_DEFAULT, N', ') WITHIN GROUP (ORDER BY c.constraint_column_id) AS Rc
+                     FROM sys.foreign_key_columns AS c WHERE c.constraint_object_id = fk.object_id) AS k;
+        SELECT @trunc = STRING_AGG(CONVERT(nvarchar(max), N'TRUNCATE TABLE sidata.' + QUOTENAME(Name) + N';') COLLATE DATABASE_DEFAULT, N' ') WITHIN GROUP (ORDER BY N) FROM @t;
+        IF @fkDrop IS NOT NULL EXEC (@fkDrop);
+        EXEC (@trunc);
+        IF @fkAdd IS NOT NULL EXEC (@fkAdd);
+        SELECT @left = ISNULL(SUM(p.rows), 0) FROM sys.partitions AS p JOIN @t AS t ON t.Id = p.object_id WHERE p.index_id IN (0, 1);
+        IF @left <> 0 BEGIN SET @outcome = N'mismatch'; SET @detail = CONCAT(@left, N' row(s) left after the truncate'); END
+        ELSE SET @outcome = N'truncated';
+    END
+    IF @outcome = N'truncated' COMMIT TRANSACTION; ELSE IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+    SET @outcome = CASE WHEN ERROR_NUMBER() = 1222 THEN N'busy' ELSE N'failed' END;
+    SET @detail = LEFT(ERROR_MESSAGE(), 400);
+END CATCH
+SELECT ISNULL(@outcome, N'failed') AS Outcome, @rows AS [Rows], @frozen AS Frozen, @detail AS Detail;
+'@).Replace('{{SI_HISTORY_ONLY_COPY}}', $siOnly)
+}
+
+function Invoke-SIHistoryEmptyWhenOff {
+    <#
+        3.1.69 THE HISTORY OFF -> EMPTIED AT ONCE (the index build job's partition step, an idle window: the job that already
+        truncates partitions with that right; never a run -- SEC-CHANGE-1). Only when SI_Data_HistoryModel is off
+        (Read-SIDataHistoryMode). First no collection is served from the history (Get-SIDataHistoryServesOffSql); when that
+        changed anything, or whenever rows are there, the readers' lists (cached at most 15 s) are let to see it first (-WaitSeconds,
+        default 20); then Get-SIHistoryEmptySql. Idempotent: an empty history = nothing (no wait, no line). ONE INFO line with the
+        rows removed. NEVER throws. Returns @{ Status (off-not | none | empty | truncated | waiting | failed); Rows; Lines }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log = { param($m) }, [int]$WaitSeconds = 20, [scriptblock]$ShouldStop)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $say = { param([string]$m) $lines.Add($m); try { $null = & $Log $m } catch { } }
+    $res = { param($s, $n) [pscustomobject]@{ Status = $s; Rows = [long]$n; Lines = $lines.ToArray() } }
+    try {
+        if (-not (Get-Command -Name Read-SIDataHistoryMode -ErrorAction SilentlyContinue)) {
+            $hp = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'pro-data', '_shared', 'SI-DataHistory.ps1')
+            if (-not (Test-Path -LiteralPath $hp)) { return (& $res 'off-not' 0) }
+            . $hp
+        }
+        # review L5: read as the data sync reads it (Read-SIDataHistoryMode) AND the job's own value and the solution setting each on
+        # its own -- any of them on (or shadow) = keep (fail safe); the statement checks the setting again under its lock
+        if ([string](Read-SIDataHistoryMode -Invoke $Invoke).Mode -ne 'off') { return (& $res 'off-not' 0) }
+        $jobV = $global:SI_Data_HistoryModel
+        if ($null -ne $jobV -and "$jobV".Trim() -ne '' -and (ConvertTo-SIDataHistoryMode $jobV) -ne 'off') { return (& $res 'off-not' 0) }
+        $setV = Read-SIDataHistorySetting -Invoke $Invoke -Name 'SI_Data_HistoryModel'
+        if ($null -ne $setV -and "$setV".Trim() -ne '' -and (ConvertTo-SIDataHistoryMode $setV) -ne 'off') { return (& $res 'off-not' 0) }
+        $any =[string](& $Invoke "SET NOCOUNT ON; SELECT CASE WHEN (OBJECT_ID(N'sidata.HistoryRun', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'sidata.HistoryRun') AND p.index_id IN (0, 1) AND p.rows > 0)) OR (OBJECT_ID(N'sidata.FindingState', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'sidata.FindingState') AND p.index_id IN (0, 1) AND p.rows > 0)) OR (OBJECT_ID(N'sidata.FindingStateMember', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'sidata.FindingStateMember') AND p.index_id IN (0, 1) AND p.rows > 0)) OR (OBJECT_ID(N'sidata.FindingStateDelta', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'sidata.FindingStateDelta') AND p.index_id IN (0, 1) AND p.rows > 0)) OR (OBJECT_ID(N'sidata.HistoryCompare', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'sidata.HistoryCompare') AND p.index_id IN (0, 1) AND p.rows > 0)) THEN 1 ELSE 0 END;" @{} 'scalar')
+        if ($any -ne '1') { return (& $res 'empty' 0) }
+        $null = & $Invoke (Get-SIDataHistoryServesOffSql) @{} 'scalar'
+        if ($WaitSeconds -gt 0) { Start-Sleep -Seconds $WaitSeconds }
+        if ($ShouldStop) { $w = ''; try { $w = [string](& $ShouldStop) } catch { $w = 'whether to stop could not be read' }; if ($w) { & $say ('history: emptying the finding history waits -- {0}' -f $w); return (& $res 'waiting' 0) } }
+        $r = ConvertTo-SIPartitionMoveRows (& $Invoke (Get-SIHistoryEmptySql) @{} 'reader') | Select-Object -First 1
+        $o = [string](Get-SIPartitionMoveValue $r 'Outcome'); $n = [long](Get-SIPartitionMoveValue $r 'Rows'); $d = [string](Get-SIPartitionMoveValue $r 'Detail'); $fz = [int](Get-SIPartitionMoveValue $r 'Frozen')
+        switch ($o) {
+            'truncated' { & $say ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'history: INFO the finding history is off -- its tables were emptied at once ({0:N0} row(s) removed; {1} kept collection(s) were held only in the history); every page reads the stored findings', $n, $fz)); return (& $res 'truncated' $n) }
+            'frozen' { & $say ('history: INFO emptying the finding history waits -- {0}; it is emptied once retention retires them' -f $d); return (& $res 'waiting' 0) }
+            'on' { return (& $res 'off-not' 0) }
+            { $_ -in 'none', 'empty' } { return (& $res $o 0) }
+            { $_ -in 'busy', 'served' } { & $say ('history: emptying the finding history waits ({0}) -- the next window goes on' -f $(if ($d) { $d } else { $o })); return (& $res 'waiting' 0) }
+            default { & $say ('history: the finding history could not be emptied ({0}: {1}) -- nothing was removed; the idle mode removes it in small batches meanwhile' -f $o, $d); return (& $res 'failed' 0) }
+        }
+    } catch {
+        & $say ('history: the finding history could not be emptied ({0}) -- nothing was removed; the next window tries again' -f $_.Exception.Message)
+        return (& $res 'failed' 0)
+    }
+}
+
 function Invoke-SIHistoryMigrationStep {
     <#
         THE MIGRATION OUTSIDE A RUN (the index build job's idle window, the update's bounded step): the finding history's
@@ -2409,6 +2538,14 @@ function Invoke-SIPartitionHousekeeping {
 
         # #1497 belt and braces before the history's partitions change: no members' rebuild left on the table
         foreach ($l in @(Stop-SIHistoryMemberPausedRebuild -Invoke $Invoke)) { & $say $l }
+        # (d0) 3.1.69 the history OFF (the default): its tables emptied at once by TRUNCATE (the index build job's window only --
+        # the updater passes -Retire $false; idempotent: an empty history = nothing)
+        if ($Retire -and -not (& $stop)) {
+            $he = Invoke-SIHistoryEmptyWhenOff -Invoke $Invoke -ShouldStop $ShouldStop -Log { param($m) }
+            $out | Add-Member -NotePropertyName HistoryEmpty -NotePropertyValue $he -Force
+            foreach ($l in @($he.Lines)) { & $say $l }
+            if ($he.Status -eq 'truncated') { $did = $true } elseif ($he.Status -eq 'waiting') { $more = $true } elseif ($he.Status -eq 'failed') { $failed = $true }
+        }
         # (d) #1332 the finding history leaves by partition (30 days by default; frozen collections kept; never row deletes)
         $wd = & $stop
         if ($wd) { $more = $true; & $say ('history: the partition step waits -- {0}' -f $wd) }

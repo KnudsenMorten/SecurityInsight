@@ -1377,10 +1377,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # each is added here.
 # Off is NOT a full build of every collection. The first run after a change works the listed parts out in full once.
 # $global:SI_Data_OneModel = 'on'
-# Keep the finding history: every kept collection is also recorded as the states of its findings, checked row for row
-# against the stored findings every run (any difference and the stored findings are what is shown and sent). 'on' (the
-# default) | 'shadow' (troubleshooting) | 'off' (no history).
-# $global:SI_Data_HistoryModel = 'on'
+# Keep a second copy of the findings as a history of finding states, beside the stored findings. 'off' (the default: no
+# second copy, every page reads the stored findings) | 'on' (support only: the history is kept and checked against the
+# stored findings every run) | 'shadow' (support only: kept and checked, never read by a page).
+# $global:SI_Data_HistoryModel = 'off'
 # Days of finding history kept: a collection stays in the history, as it was published, until it is this many days old
 # (not set = 30; 0 = the history follows the kept collections).
 # $global:SI_Data_HistoryDays = 30
@@ -7546,22 +7546,21 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   More info:        https://invardia.com/docs/si/settings/SI_AssetProperties_RetentionDays/
 #
 # Keep the finding history  [SI_Data_HistoryModel]  (advanced)
-#   What it is for:   Whether the nightly data sync also keeps every collection as a history of finding states and
-#                     checks it against the stored findings every run.
-#   Choices:          'on' (On: keep the history, checked every run); 'shadow' (Shadow: keep and check it
-#                     (troubleshooting)); 'off' (Off: no history)
-#   Default:          On -- every kept collection is also kept as finding states, checked row for row every run
-#   If you change it: On: after each run every kept collection is also recorded as the states of its findings (one row
-#                     per distinct state, and a small row per finding), checked row for row against the stored
-#                     findings, and What changed is checked from the findings that changed. Any difference and the
-#                     stored findings and the full builds are what is shown and sent, and support is told. What the
-#                     pages show and what is sent to ServiceNow, the CMDB and data out is the same either way. Shadow:
-#                     the same, for troubleshooting. Off: no history is kept.
-#   When to change:   Keep on. Off only when support asks for it.
-#   Risk:             What is shown and sent is the same either way: the history is checked row for row against the
-#                     stored findings every run, and on any difference the stored findings are what is used. On adds a
-#                     read of the newest collection per run and a little storage. Reversible at once (the next run).
-#   Recommended:      Keep on (the default).
+#   What it is for:   Whether the nightly data sync also keeps a second copy of the findings, as a history of finding
+#                     states, for support to diagnose.
+#   Choices:          'off' (Off: no second copy (the default)); 'on' (On: keep the history and read it (support
+#                     only)); 'shadow' (Shadow: keep and check it, never read it (support only))
+#   Default:          Off -- the pages read the stored findings; no second copy is kept
+#   If you change it: Off (the default): the data sync keeps no second copy and spends no time on it; every page,
+#                     ServiceNow, the CMDB and data out read the stored findings; a history kept by an earlier release
+#                     is removed in idle time, in small batches. On: after each run the newest collection is also
+#                     recorded as the states of its findings and checked against the stored findings; pages may read
+#                     it once it is checked the same. Shadow: the same, but no page reads it. What the pages show and
+#                     what is sent is the same either way.
+#   When to change:   Keep off. On or shadow only when support asks for it.
+#   Risk:             What is shown and sent is the same either way. On or shadow add time to every data sync (several
+#                     minutes even at a small install) and storage. Reversible at once (the next run).
+#   Recommended:      Keep off (the default).
 #   More info:        https://invardia.com/docs/si/settings/SI_Data_HistoryModel/
 #
 # Load the large writes in bulk  [SI_Data_BulkLoad]  (advanced)

@@ -1,0 +1,17 @@
+{
+  "version": "3.1.71",
+  "date": "2026-12-02",
+  "type": "fix-only",
+  "summary": "The newest security updates of the base images are part of every release.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "The newest base images again",
+      "text": "Version 3.1.70 was built on the base images from before the latest security update. This release is built on Microsoft's newest base images, with their security updates."
+    },
+    {
+      "title": "Never older base images",
+      "text": "Before a release goes out, its base images are compared with the ones every installation already runs. A release that would bring older ones is stopped before it reaches anyone."
+    }
+  ]
+}

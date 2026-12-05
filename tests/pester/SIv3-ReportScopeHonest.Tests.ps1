@@ -27,7 +27,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-FactorKeys.ps1')
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-ScopePreamble.ps1')
     # the vulnerability loop is Pro: its reader is loaded only where Test-Path finds it (the Community copy skips that case)
-    $script:VulnDesired = Join-Path $script:SIRoot 'engine\asset-cmdb\_shared\SI-VulnDesired.ps1'
+    $script:VulnDesired = Join-Path $script:SIRoot 'engine\close-loop\_shared\SI-VulnDesired.ps1'
     $script:HasVulnLoop = Test-Path -LiteralPath $script:VulnDesired
     if ($script:HasVulnLoop) { . $script:VulnDesired }
     $script:Path = Join-Path $script:SIRoot 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml'

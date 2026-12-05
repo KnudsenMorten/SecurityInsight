@@ -298,7 +298,7 @@ function Publish-SIProfilerAssetProperties {
         $verdicts = @(Test-SIAssetPropertiesCollectionChange -Previous $prev -Current (Measure-SIAssetPropertiesCollection -Rows $rows) -Attempted @($built.Attempted) -Percent (Get-SIAssetPropertiesChangeGuardPercent))
         if ($null -eq $Store) {
             try {
-                if (-not (Get-Command -Name New-SIVulnReleaseStore -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'asset-cmdb', '_shared', 'SI-VulnRelease.ps1')) }
+                if (-not (Get-Command -Name New-SIVulnReleaseStore -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'close-loop', '_shared', 'SI-VulnRelease.ps1')) }
                 if (-not (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-Guard.ps1')) }
                 $proInvoke = $null
                 if (Get-Command -Name Get-SIGuardProInvoke -ErrorAction SilentlyContinue) { $proInvoke = Get-SIGuardProInvoke }

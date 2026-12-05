@@ -124,7 +124,7 @@
         "engine/asset-cmdb/_shared/SI-ServiceModel.ps1",
         "engine/asset-cmdb/_shared/SI-AssetLifecycle.ps1",
         "engine/asset-cmdb/_shared/SI-CollectionSend.ps1",
-        "engine/asset-cmdb/_shared/SI-ReconcileGuards.ps1"
+        "engine/close-loop/_shared/SI-ReconcileGuards.ps1"
       ]
     },
     {
@@ -133,7 +133,8 @@
       "engines": [ "vuln-closeloop", "asset-vulnerabilities", "asset-vulnerabilities-servicenow" ],
       "patterns": [
         "engine/asset-cmdb/Invoke-SIVulnLoop.ps1",
-        "engine/asset-cmdb/_shared/SI-Vuln*.ps1"
+        "engine/asset-cmdb/_shared/SI-Vuln*.ps1",
+        "engine/close-loop/_shared/SI-Vuln*.ps1"
       ]
     },
     {
@@ -141,6 +142,9 @@
       "label": "Data out: mail (close-loop, exemptions, governance, digests)",
       "engines": [ "close-loop-mail" ],
       "patterns": [
+        "engine/close-loop/Invoke-SIMailJob.ps1",
+        "engine/close-loop/_shared/SI-MailOutbox.ps1",
+        "engine/close-loop/_shared/SI-MailSendFrame.ps1",
         "engine/asset-cmdb/Invoke-SICloseLoopMail.ps1",
         "engine/asset-cmdb/_shared/SI-CloseLoopMail.ps1",
         "engine/asset-cmdb/_shared/SI-ExemptionMail.ps1",

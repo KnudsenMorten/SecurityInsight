@@ -1,6 +1,6 @@
 # Departments
 
-Departments own assets and the findings on them. With departments, each team sees its own findings, gets its own
+*SecurityInsight Pro.* Departments own assets and the findings on them. With departments, each team sees its own findings, gets its own
 reports, and decides on its own requests.
 
 There are two places in the web app:
@@ -26,8 +26,11 @@ again.
 Each department has **one people table**: one row per person and role. Choose **+ Add person**, pick the person, and
 pick a role. Remove a row with **Remove**. **Save people** saves the whole table in one go, and each change is recorded.
 
-You find people by typing. When directory lookup is on, the list searches your organisation's users and groups. You
-can also pick someone already on a department, or type an e-mail address (an outside person, with name and company).
+You find people by typing. The list searches every user and group SecurityInsight collected from your directory
+and shows the best matches; a name not collected yet is looked up by the engine. The web app itself does not read
+your directory. You can also pick someone already on a department, or type an e-mail address (an outside person, with
+name and company). A guest kept on a department or as advisor by e-mail address is recognised when they sign in; no object id is
+needed.
 
 | Role | What the person does |
 |---|---|

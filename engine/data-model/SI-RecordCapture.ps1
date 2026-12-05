@@ -1011,7 +1011,7 @@ function Publish-SIRecords {
             if ($SqlInvoke -and -not $script:SIRecordSchemaReady) {
                 try {
                     $missing = @(Get-SIRecordSchemaMissing -Sql $SqlInvoke)
-                    $needed = @($missing | Where-Object { $_ -in 'sidata.CiRecord', 'sidata.RecordIdentifier', 'sidata.CiRecord.ContentHash' })
+                    $needed = @($missing | Where-Object { $_ -in 'sidata.CiRecord', 'sidata.RecordIdentifier', 'sidata.CiRecord.ContentHash', 'sidata.CiRecord.ScopeOut', 'sidata.CiRecord.ScopeOutHash' })
                     if ($needed.Count -gt 0) {
                         Write-Warning ('records were NOT kept: the database is not updated yet (missing {0}) -- run the updater.' -f ($needed -join ', '))
                         $SqlInvoke = $null

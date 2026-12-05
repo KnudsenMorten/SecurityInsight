@@ -277,15 +277,15 @@ $siPatternLabel = $defaultNames.EnvLabel + $(if ($sfx) { $sfx } else { '' })
 if (-not "$(_CfgValue $cfg.Resources 'StorageAccountName')".Trim()) {
     if ($rgDefaulted) {
         $saOld = _GlobalName $defaultNames.StorageAccount
-        $saNew = _NewGlobalName 'StorageAccount' $siPatternLabel $saOld
+        $saNew = _NewGlobalName 'StorageAccount' $siPatternLabel $saOld; $saLabel = $siPatternLabel
     } else {
         # The customer's own resource group: earlier releases derived the name from it (st<group>si).
         $saOld = ('st' + (($cfg.Resources.ResourceGroupName -replace '[^a-z0-9]','') + 'si')).ToLowerInvariant()
         if ($saOld.Length -gt 24) { $saOld = $saOld.Substring(0, 24) }
-        $saNew = _NewGlobalName 'StorageAccount' ([string]$cfg.Resources.ResourceGroupName) $saOld
+        $saNew = _NewGlobalName 'StorageAccount' ([string]$cfg.Resources.ResourceGroupName) $saOld; $saLabel = [string]$cfg.Resources.ResourceGroupName
     }
     _CfgSet $cfg.Resources 'StorageAccountName' $saNew
-    $siGlobalDefaults['StorageAccount'] = @{ Wanted = $saNew; Legacy = @($saOld) }
+    $siGlobalDefaults['StorageAccount'] = @{ Wanted = $saNew; Legacy = @($saOld); Label = $saLabel }
 }
 # Container names: in a default-named resource group, the pattern names (explicit, so a NamingSuffix carries over).
 # In the customer's own resource group they stay unset, and the container setup picks them itself.
@@ -296,7 +296,7 @@ if ($rgDefaulted) {
     $containerDefaults.EnvName             = $defaultNames.ContainerEnv + $(if ($sfx) { $sfx } else { '' })
     $containerDefaults.ManagedIdentityName = $defaultNames.ManagedIdentity + $(if ($sfx) { $sfx } else { '' })
     if ($cfg.Container.Enabled -and -not "$(_CfgValue $cfg.Container 'AcrName')".Trim()) {
-        $siGlobalDefaults['Acr'] = @{ Wanted = $containerDefaults.AcrName; Legacy = @($acrOld) }
+        $siGlobalDefaults['Acr'] = @{ Wanted = $containerDefaults.AcrName; Legacy = @($acrOld); Label = $siPatternLabel }
     }
 }
 
@@ -483,18 +483,31 @@ if ($SkipPhase1) {
 # ----------------------------------------------------------------------------
 if ($siGlobalDefaults.Count) {
     $siInRg = @(); $siReadFailed = $false
+    # review round 2 (item 1): only a PLAIN not-found means the group is missing -- a 403 / 5xx / 429 on the group itself is
+    # UNKNOWN: setup stops in plain words (never new names next to an install it could not see)
+    $siRg = $null
+    try { $siRg = Get-SIAzResourceGroup -Name $cfg.Resources.ResourceGroupName -ErrorAction Stop }
+    catch {
+        if (-not (Test-SISetupNotFoundError -Text "$($_.Exception.Message)" -ErrorId "$($_.FullyQualifiedErrorId)")) {
+            $phaseStatus.names = 'failed'
+            _Err ("The resource group {0} could not be read ({1}), so setup cannot tell whether SecurityInsight is already installed there or which names it uses. Nothing was created. Give the account that runs setup Reader (or Contributor) on it, then run setup again." -f $cfg.Resources.ResourceGroupName, $_.Exception.Message)
+            throw
+        }
+        $siRg = $null
+    }
     try {
-        if (Get-SIAzResourceGroup -Name $cfg.Resources.ResourceGroupName -ErrorAction SilentlyContinue) {
+        if ($siRg) {
             $siInRg = @(Get-SIArmResource -ResourceGroupName $cfg.Resources.ResourceGroupName -SubscriptionId $cfg.Sub.SubscriptionId -ErrorAction Stop | Where-Object { $_ })
         }
     } catch {
         $siReadFailed = $true
         _Warn ("Could not read the resource group {0} to find this install's storage account and registry, so the names earlier releases used are kept: {1}" -f $cfg.Resources.ResourceGroupName, $_.Exception.Message)
     }
+    # framework 12.11d (review round 2, item 5): every defaulted name at once -- a half-made 6-hex install keeps its token for
+    # the names it does not have yet
+    $siPicks = Resolve-SISetupDefaultGlobalNames -Defaults $siGlobalDefaults -InRg $siInRg -ReadFailed:$siReadFailed -ResourceGroup ([string]$cfg.Resources.ResourceGroupName)
     foreach ($k in @($siGlobalDefaults.Keys)) {
-        $type = $script:SISetupGlobalNameTypes[$k]
-        $have = @($siInRg | Where-Object { [string]$_.ResourceType -eq $type } | ForEach-Object { [string]$_.Name })
-        $pick = Resolve-SISetupDefaultGlobalName -Kind $k -Wanted $siGlobalDefaults[$k].Wanted -Legacy $siGlobalDefaults[$k].Legacy -Existing $have -ReadFailed:$siReadFailed
+        $pick = [string]$siPicks[$k]
         if ($pick -eq $siGlobalDefaults[$k].Wanted) { continue }
         if ($k -eq 'StorageAccount') { $cfg.Resources.StorageAccountName = $pick } else { $containerDefaults.AcrName = $pick }
         if (-not $siReadFailed) { _Info ("{0}: keeps the existing {1}" -f $(if ($k -eq 'Acr') { 'Container registry' } else { 'Storage account' }), $pick) }

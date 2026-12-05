@@ -48,10 +48,11 @@ BeforeAll {
         $s.Invoke = {
             param($Sql, $Params, $Mode)
             $s.Calls.Add(@{ Sql = $Sql; Params = $Params; Mode = $Mode })
+            # the write first: since #1539 it reads sidata.ContextDiscoveryRun too (its run row only when not there yet)
+            if ($Sql -match 'INSERT sidata\.ContextProposal') { return [pscustomobject]@{ Proposals = 3; NewProposals = 2 } }
             if ($Sql -match 'FROM sidata\.ContextDiscoveryRun') { return [pscustomobject]@{ LastRunAt = $LastRunAt } }
             if ($Sql -match 'OPENJSON\(c\.DocJson\)') { if ($FailFill) { throw 'timeout' }; return $Fill }
             if ($Sql -match 'FROM sidata\.SourceProperty') { return $Gaps }
-            if ($Sql -match 'INSERT sidata\.ContextProposal') { return [pscustomobject]@{ Proposals = 3; NewProposals = 2 } }
             throw "unexpected statement"
         }.GetNewClosure()
         $s

@@ -108,6 +108,10 @@ function Get-SIDataMergeAssetSql {
 CREATE TABLE #u (CollectionId int PRIMARY KEY);
 INSERT #u (CollectionId) SELECT t.CollectionId FROM #t AS t JOIN sidata.Collection AS c ON c.CollectionId = t.CollectionId WHERE c.DerivedAt IS NULL;
 UPDATE s SET ToKey = @To FROM sidata.MergeScope AS s WHERE s.ToKey = @From;
+-- #1538 a merge may only re-point scope rows (ToKey above) and leave a scope's newest mark and row count as they were: the
+-- scoped steps' done marks of every collection this merge touches go in its own transaction, so their deltas run again
+IF OBJECT_ID('sidata.MergeScopeStepDone') IS NOT NULL
+    DELETE FROM sidata.MergeScopeStepDone WHERE CollectionId IN (SELECT t.CollectionId FROM #t AS t UNION SELECT s.CollectionId FROM sidata.MergeScope AS s WHERE s.ToKey = @To);
 INSERT sidata.MergeScope (CollectionId, FindingId, FromKey, ToKey, RowHash, OldTier, OldSeverity, OldDomain, OldReport, OldLc, OldExempt, OldAssetName, OldCategory)
 SELECT f.CollectionId, f.FindingId, @From, @To, {ROWHASH}, f.Tier, f.Severity, f.SecurityDomain, f.ReportName, f.CiLifecycle, f.ExemptionId, f.AssetName, f.RaCategory FROM sidata.Finding AS f
 WHERE f.AssetKey = @From AND NOT EXISTS (SELECT 1 FROM #u AS u WHERE u.CollectionId = f.CollectionId)

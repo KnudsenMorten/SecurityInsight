@@ -57,15 +57,17 @@ public static class NavModel
 {
     public const string Separator = " > ";
 
-    /// #415 (operator 2026-10-06: "make a home button in the menu also"): Home, the FIRST entry of the menu, a direct link
+    /// #415 (operator 2026-10-06: "make a home button in the menu also"): Home, the first entry of the menu after Get Started
+    /// (only an Admin has Get Started, so for every other role Home is the first entry; #1549), a direct link
     /// (no drop-down) with a home icon. It opens "/" -- the landing page, which sends each role to its start: the wall
     /// board for every role that may see it, else the role's own start page (Pages/Index.cshtml.cs). Not one of
     /// <see cref="Items"/>: "/" is a redirect, not a page of its own, and the wall board already has its menu item.
     public static readonly NavItem Home = new("Home", "/Index", "Home", "home");
 
     /// Get Started (operator 2026-10-07, "similar to how i have made it in ELDK ... it should show the incompleted steps"):
-    /// the second entry, right after Home, a direct link for Admins. It carries a red ! while a required step is open --
-    /// asked shortly after a page loads (wwwroot/js/getstarted-badge.js), gone by itself when the step is done. Not one of
+    /// #1549 (framework WIZARD-1 "Always in the main menu", owner 2026-12-04): the FIRST entry of the menu, before Home and
+    /// Overview, a direct link for Admins, kept after every step is done. It carries the red COUNT of open required steps
+    /// (PENDING-1) -- asked shortly after a page loads (wwwroot/js/getstarted-badge.js), gone by itself when the last is done. Not one of
     /// <see cref="Items"/>: it guides through the pages of the menu, it is not a page of a group.
     public static readonly NavItem GetStarted = new("Get Started", "/Admin/GetStarted", "Get Started", "admin");
 

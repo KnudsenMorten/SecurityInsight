@@ -622,7 +622,99 @@ function Invoke-SIDataCiColumnBackfill {
             if ($n -gt 0) { & $Log 'INFO' ("v3 model    : the findings per CI already stored got their {0} from their own row ({1:N0} row(s))" -f $col, $n) }
         } catch { & $Log 'WARN' ("v3 model    : the findings per CI already stored did not all get their {0} this run ({1}) -- the next run goes on" -f $col, $_.Exception.Message) }
     }
+    # 2026-12-03 the records already stored get their collection scope (sidata.CiRecord.ScopeOut) the same way
+    if (Get-Command -Name Invoke-SIDataCiRecordScopeBackfill -ErrorAction SilentlyContinue) {
+        $out['ScopeOut'] = Invoke-SIDataCiRecordScopeBackfill -Invoke $Invoke -FirstSize $FirstSize -TargetMs $TargetMs -Log $Log
+    }
     $out
+}
+
+function Get-SIDataCiRecordScopeBackfillSql {
+    <# 2026-12-03 ONE RecordKey range of sidata.CiRecord.ScopeOut filled from the record's own document: the next -Size keys
+       after @After (@HasAfter '0' = from the first), every record with a content hash whose stored scope was not worked out
+       from it (ScopeOutHash NULL or not its ContentHash -- never set, or the document changed under a writer that does not
+       keep the scope): ScopeOut = the writer's expression (SI-RecordSql.ps1 Get-SIRecordScopeOutSql), ScopeOutHash = its
+       ContentHash -- so a second pass writes nothing. A record without a document, or with one that is not JSON, gets NULL
+       (not known: its readers read the document itself, as before); one without a content hash is left (never trusted).
+       Answers Upto (the range's last key; NULL = no key after @After) and Written. #>
+    $expr = 'CASE WHEN r.DocJson IS NULL OR ISJSON(r.DocJson) <> 1 THEN NULL WHEN LOWER(JSON_VALUE(r.DocJson, ''$.si_in_scope'')) = N''false'' THEN 1 ELSE 0 END'
+    if (Get-Command -Name Get-SIRecordScopeOutSql -ErrorAction SilentlyContinue) { $expr = Get-SIRecordScopeOutSql -Doc 'r.DocJson' }
+    @"
+SET NOCOUNT ON;
+DECLARE @upto nvarchar(450) = (SELECT MAX(k.RecordKey) FROM (SELECT TOP (CONVERT(int, @Size)) x.RecordKey FROM sidata.CiRecord AS x
+                                WHERE @HasAfter = N'0' OR x.RecordKey > @After ORDER BY x.RecordKey) AS k);
+IF @upto IS NULL BEGIN SELECT CAST(NULL AS nvarchar(450)) AS Upto, 0 AS Written; RETURN; END
+UPDATE r SET ScopeOut = $expr, ScopeOutHash = r.ContentHash
+FROM sidata.CiRecord AS r
+WHERE (@HasAfter = N'0' OR r.RecordKey > @After) AND r.RecordKey <= @upto
+  AND r.ContentHash IS NOT NULL AND (r.ScopeOutHash IS NULL OR r.ScopeOutHash <> r.ContentHash);
+DECLARE @w int = @@ROWCOUNT;
+SELECT @upto AS Upto, @w AS Written;
+"@
+}
+
+function Get-SIDataCiRecordScopeStaleSql {
+    <# PURE. 2026-12-04 Is ONE record stale -- a content hash its stored scope was not worked out from (never set, or the document
+       changed under a writer that does not keep the scope)? Answers 1, or no row. IX_CiRecord_ScopeOut carries both hashes. #>
+    'SELECT TOP (1) 1 FROM sidata.CiRecord WHERE ContentHash IS NOT NULL AND (ScopeOutHash IS NULL OR ScopeOutHash <> ContentHash);'
+}
+
+function Invoke-SIDataCiRecordScopeBackfill {
+    <#
+        2026-12-03 THE RECORDS ALREADY STORED GET THEIR COLLECTION SCOPE (sidata.CiRecord.ScopeOut) from their own document --
+        a RecordKey range at a time, each its own statement, sized from the measured time of the one before and paced (the
+        pattern of Invoke-SIDataCiColumnBackfill); never one statement over the whole table. Once per database: the mark
+        sidata.ViewState 'cirecord:scopeout' holds the last key done (a stopped run goes on from there) and 'done' at the
+        end, with the release that finished it ('done:<version>'). A run of ANY other release (newer or older) asks first, in one
+        cheap read, whether a record is stale (a content hash its stored scope was not worked out from: an older writer changed
+        the document -- a roll back in between); none = the new mark is written with no pass, one = the fill runs once more
+        (the readers never trust a stale record; the fill only makes them fast again). Going back and forward to the SAME
+        release does not ask again: correct (the readers read those documents), only slower for those CIs. -Version: tests;
+        default = the release's VERSION file. Until a record has its scope, the readers read its document as before -- the
+        same CIs either way. Never throws (said; the next run goes on). Returns the rows written.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [long]$FirstSize = 50000, [long]$TargetMs = 5000, [scriptblock]$Log = { param($l, $m) }, [string]$Version = '')
+    $mark = 'cirecord:scopeout'; $n = 0L
+    if (-not $Version) {
+        try { $vf = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))), 'VERSION'); if ([IO.File]::Exists($vf)) { $Version = ([IO.File]::ReadAllText($vf)).Trim() } } catch { $Version = '' }
+    }
+    $done = if ($Version) { 'done:' + $Version } else { 'done' }
+    if ($done.Length -gt 64) { $done = $done.Substring(0, 64) }
+    try {
+        $st = [string](& $Invoke "SELECT CASE WHEN OBJECT_ID('sidata.CiRecord') IS NULL OR COL_LENGTH('sidata.CiRecord', 'ScopeOut') IS NULL OR COL_LENGTH('sidata.CiRecord', 'ScopeOutHash') IS NULL OR OBJECT_ID('sidata.ViewState') IS NULL THEN N'none' ELSE ISNULL((SELECT Value FROM sidata.ViewState WHERE Name = @Name), N'') END;" @{ Name = $mark } 'scalar')
+        # done by this release (or, without a known release, done at all): nothing to do; done by another release: once more
+        if ($st -eq 'none' -or $st -eq $done -or ($st -eq 'done' -and $done -eq 'done')) { return 0L }
+        $setMark = { param([string]$v) $null = & $Invoke "IF EXISTS (SELECT 1 FROM sidata.ViewState WHERE Name = @Name) UPDATE sidata.ViewState SET Value = @Value, UpdatedAt = SYSUTCDATETIME() WHERE Name = @Name; ELSE INSERT sidata.ViewState (Name, Value) VALUES (@Name, @Value);" @{ Name = $mark; Value = $v } 'nonquery' }
+        # done by ANOTHER release: one cheap read first -- no stale record = the new mark, no pass over the table
+        if ($st.StartsWith('done')) {
+            $stale = & $Invoke (Get-SIDataCiRecordScopeStaleSql) @{} 'scalar'
+            if ($null -eq $stale -or $stale -is [DBNull]) { & $setMark $done; return 0L }
+        }
+        # the mark holds the last key done as 'k:<key>' (a key may be any text)
+        $after = $null; if ($st.StartsWith('k:')) { $after = $st.Substring(2) }
+        $sql = Get-SIDataCiRecordScopeBackfillSql
+        $size = [Math]::Max(1L, $FirstSize); $lastMs = 0L
+        $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue)
+        while ($true) {
+            if ($paced) { $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Log $Log; if ($pace.Shrink) { $size = [Math]::Max(1L, [long][Math]::Floor($size / 2)) } }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = @{ Size = [string]$size; After = [string]$after; HasAfter = $(if ($null -ne $after) { '1' } else { '0' }) }
+            $r = @(@(& $Invoke $sql $p 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+            $lastMs = $sw.ElapsedMilliseconds
+            $get = { param($k) if ($r -is [System.Collections.IDictionary]) { $r[$k] } else { $r.$k } }
+            $upto = if ($r) { & $get 'Upto' } else { $null }
+            if ($null -eq $upto -or $upto -is [DBNull]) { break }
+            $n += [long](& $get 'Written')
+            $after = [string]$upto
+            # the mark's value column holds 64 characters: a longer key is not kept (a stopped run then goes on from the last
+            # key that was -- a range done again writes nothing)
+            if ($after.Length -le 62) { & $setMark ('k:' + $after) }
+            if (Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue) { $size = Get-SIDataNextSize -Current $size -ElapsedMs $lastMs -TargetMs $TargetMs -Minimum 1 }
+        }
+        & $setMark $done
+        if ($n -gt 0) { & $Log 'INFO' ("v3 model    : the records already stored got their collection scope from their own document ({0:N0} record(s))" -f $n) }
+    } catch { & $Log 'WARN' ("v3 model    : the records already stored did not all get their collection scope this run ({0}) -- the next run goes on; until then the document is read, as before" -f $_.Exception.Message) }
+    $n
 }
 
 function Invoke-SIDataCiFindingSwap {
@@ -1411,12 +1503,39 @@ function Get-SIDataCiDisabledOwners {
 }
 
 function Get-SIDataCiOutOfScopeSql {
-    <# The CIs every provider record of which is marked out of the collection scope (si_in_scope = false). Guarded. #>
-    @'
+    <# The CIs every provider record of which is marked out of the collection scope (si_in_scope = false). Guarded.
+       2026-12-03: through the stored scope (sidata.CiRecord.ScopeOut, Get-SIDataCiScopeOutReadSql) where the column is
+       there; the same CIs as the document test alone. #>
+    @"
 IF OBJECT_ID('sidata.CiRecord') IS NULL SELECT CAST(NULL AS NVARCHAR(64)) AS CiId WHERE 1 = 0;
-ELSE SELECT r.CiId FROM sidata.CiRecord AS r WHERE r.CiId IS NOT NULL
+ELSE IF COL_LENGTH('sidata.CiRecord', 'ScopeOut') IS NULL OR COL_LENGTH('sidata.CiRecord', 'ScopeOutHash') IS NULL
+SELECT r.CiId FROM sidata.CiRecord AS r WHERE r.CiId IS NOT NULL
 GROUP BY r.CiId
-HAVING MIN(CASE WHEN LOWER(JSON_VALUE(r.DocJson, '$.si_in_scope')) = N'false' THEN 1 ELSE 0 END) = 1;
+HAVING MIN(CASE WHEN LOWER(JSON_VALUE(r.DocJson, '`$.si_in_scope')) = N'false' THEN 1 ELSE 0 END) = 1;
+ELSE EXEC sp_executesql N'$((Get-SIDataCiScopeOutReadSql).Replace("'", "''"))';
+"@
+}
+
+function Get-SIDataCiScopeOutReadSql {
+    <#
+        PURE. 2026-12-03 (Query Store at the internal install: the document test over every record, 20 s a call) the CIs every
+        record of which is out of the collection scope, read through the stored scope sidata.CiRecord.ScopeOut
+        (IX_CiRecord_ScopeOut, built by the index build job; without it the same answer from a read of the table's rows). A
+        stored value is TRUSTED only where ScopeOutHash = ContentHash: it was worked out from the document stored now (a writer
+        that does not keep the scope -- an older release after a roll back -- changes the document and its hash, not the
+        stored value). A CI is out only when EVERY record says so, so it has at least one record that is trusted 1 or not
+        trusted: those CIs are the candidates, and over every record of each candidate the SAME test as before decides -- the
+        trusted value, else the document read itself (never taken as 0: a wrong "in scope" closes findings). Needs both
+        columns (the callers ask COL_LENGTH first). The same text in SI-VulnDesired.ps1 (Get-SIVulnOutOfScopeKeysSql), kept
+        apart on purpose.
+    #>
+    @'
+SELECT r.CiId FROM sidata.CiRecord AS r
+WHERE r.CiId IN (SELECT c.CiId FROM sidata.CiRecord AS c WHERE c.CiId IS NOT NULL
+                 AND (c.ScopeOut = 1 OR c.ScopeOut IS NULL OR c.ScopeOutHash IS NULL OR c.ContentHash IS NULL OR c.ScopeOutHash <> c.ContentHash))
+GROUP BY r.CiId
+HAVING MIN(CASE WHEN r.ScopeOut IS NOT NULL AND r.ScopeOutHash = r.ContentHash THEN CONVERT(int, r.ScopeOut)
+                WHEN LOWER(JSON_VALUE(r.DocJson, '$.si_in_scope')) = N'false' THEN 1 ELSE 0 END) = 1;
 '@
 }
 
@@ -1926,11 +2045,17 @@ function Invoke-SIDataCiFindingFromDbRanged {
           [long]$FillTake = 100000, [int]$RangeTake = 100000, [long]$TargetMs = 5000, [int]$Workers = 0, [scriptblock]$Log,
           # how often a long fill says how far it is (seconds; a line only while rows are left)
           [double]$ProgressSeconds = 60,
-          # #1319 (SCALE-2) the data sync's SI_Data_ChangedSet: off = exactly as before; on (the default) / shadow = the work rows of
-          # the findings that did not change since the published collection are carried from its kept work rows
-          # (SI-DataChangedSet.ps1); -ChangedSetOut: a hashtable that gets the phase's result ('Result'). Seed / share: tests only
-          [string]$ChangedSet = 'off', [hashtable]$ChangedSetOut, [int]$ChangedSetSeed = 0, [int]$ChangedSetSamplePercent = -1)
+          # #1319 (SCALE-2) the data sync's SI_Data_ChangedSet: off = exactly as before; on (the default) / shadow = the staging by
+          # changed CIs (CiFindingDelta). The carry of the unchanged findings' work rows (SI-DataChangedSet.ps1) follows
+          # -WorkChangedSet, which the data sync sets to 'off' since 2026-12-04 (below). -ChangedSetOut: a hashtable that gets the
+          # phase's result ('Result'). Seed / share: tests only
+          [string]$ChangedSet = 'off', [hashtable]$ChangedSetOut, [int]$ChangedSetSeed = 0, [int]$ChangedSetSamplePercent = -1,
+          # 2026-12-04 (datasync speed batch A, item 1): the work rows' carry from the finding hashes on its own -- '' = as
+          # -ChangedSet (a direct caller, the tests of that phase); the data sync passes 'off' (Invoke-SIDataCiSync): the work
+          # rows are always read in full and no finding hash is made. -ChangedSet still drives the staging by changed CIs.
+          [string]$WorkChangedSet = '')
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
+    if (-not "$WorkChangedSet".Trim()) { $WorkChangedSet = $ChangedSet }
     $cid = [long]$Params.CollectionId
     # the parallel ranges and the database's cores (SI-DataViewContext.ps1; the data sync has it loaded)
     $ci = $null; if ($Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo) { $ci = $Invoke.SIConnectionInfo }
@@ -1977,8 +2102,8 @@ function Invoke-SIDataCiFindingFromDbRanged {
     # findings' work rows are carried from them (SI-DataChangedSet.ps1) -- the work table is then NOT emptied first: the base's
     # rows go after the fill (and the compare). Off, or a full build: exactly as before.
     $csWork = $null; $csWorkOn = $false
-    if (-not $kept -and $ChangedSet -in 'shadow', 'on' -and $hi -ge $lo -and (Get-Command -Name Start-SIDataCiWorkChangedSet -ErrorAction SilentlyContinue)) {
-        $csWork = Start-SIDataCiWorkChangedSet -Invoke $Invoke -CollectionId $cid -Lo $lo -Hi $hi -Mode $ChangedSet -FillText (Get-SIDataCiDbWorkFillSql) -Seed $ChangedSetSeed -SamplePercent $ChangedSetSamplePercent -Log $Log
+    if (-not $kept -and $WorkChangedSet -in 'shadow', 'on' -and $hi -ge $lo -and (Get-Command -Name Start-SIDataCiWorkChangedSet -ErrorAction SilentlyContinue)) {
+        $csWork = Start-SIDataCiWorkChangedSet -Invoke $Invoke -CollectionId $cid -Lo $lo -Hi $hi -Mode $WorkChangedSet -FillText (Get-SIDataCiDbWorkFillSql) -Seed $ChangedSetSeed -SamplePercent $ChangedSetSamplePercent -Log $Log
         $csWorkOn = $csWork -and [string]$csWork.Build -in 'shadow', 'changed-set'
         if ($ChangedSetOut) { $ChangedSetOut['Result'] = ConvertTo-SIDataChangedSetResult -State $csWork -Check $null; $ChangedSetOut['State'] = $csWork }
     }
@@ -2134,6 +2259,24 @@ function Get-SIDataCiRatingBandParams {
     @{ B0 = ([double]$b[0]).ToString($ci); B1 = ([double]$b[1]).ToString($ci); B2 = ([double]$b[2]).ToString($ci) }
 }
 
+function Invoke-SIDataCiFold {
+    <#
+        #1364 the meaning rules (fold) applied to the collection the findings per CI are made from (idempotent; the data sync ran
+        them after the view context already). 2026-12-04 (datasync speed batch A, review 1): with the data sync's switches ON
+        (SI_Data_ChangedSet on -- not shadow, round 2 -- AND the one model on) a collection folded already under these rules (its mark, newer than its derive and context fill) is not
+        folded again (Invoke-SIDataFindingFoldOnce); with either switch OFF the fold of before runs, sending exactly the
+        statements of before. No fold loaded = $null. -Equivalence: tests only (default: the run's).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [string]$ChangedSet = 'off', $Equivalence, [scriptblock]$Log)
+    $on = ("$ChangedSet" -eq 'on') -and [bool](Get-Command -Name Invoke-SIDataFindingFoldOnce -ErrorAction SilentlyContinue)
+    if ($on -and (Get-Command -Name Get-SIDataChangedSetOneModel -ErrorAction SilentlyContinue)) { $on = [bool](Get-SIDataChangedSetOneModel -Invoke $Invoke) }
+    $p = @{ Invoke = $Invoke; CollectionId = $CollectionId; Log = $Log }
+    if ($null -ne $Equivalence) { $p['Equivalence'] = $Equivalence }
+    if ($on) { return (Invoke-SIDataFindingFoldOnce @p) }
+    if (Get-Command -Name Invoke-SIDataFindingFold -ErrorAction SilentlyContinue) { return (Invoke-SIDataFindingFold @p) }
+    $null
+}
+
 function Invoke-SIDataCiSync {
     <#
     .SYNOPSIS  SI_Finding_CL -> the Pro database, then the CIs' finding totals in SQL. Returns a summary; never throws.
@@ -2223,7 +2366,7 @@ function Invoke-SIDataCiSync {
             if (-not $dbWhy -and $expected -gt 0) {
                 $runs = @()
                 try {
-                    if (-not (Get-Command -Name Get-SIVulnRunHealthKql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'asset-cmdb', '_shared', 'SI-VulnDesired.ps1')) }
+                    if (-not (Get-Command -Name Get-SIVulnRunHealthKql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'close-loop', '_shared', 'SI-VulnDesired.ps1')) }
                     $rAns = & $ReadOrSkip (Get-SIVulnRunHealthKql) 'SI_RunHealth_CL'
                     $runs = @(@($rAns) | Where-Object { $_ } | ForEach-Object {
                             $st = $null; try { $st = [datetime]::Parse([string]$_.StartedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') } catch { }
@@ -2275,12 +2418,13 @@ function Invoke-SIDataCiSync {
             $pDb = Get-SIDataCiRatingBandParams; $pDb['CollectionId'] = [string]$dbSrc.CollectionId
             # #1364 the meaning rules of the recommendation equivalence (fold) applied to the result first (idempotent; the data
             # sync ran them after the view context already): a finding that restates another of the same CI is evidence on it
-            $fold = $null
-            if (Get-Command -Name Invoke-SIDataFindingFold -ErrorAction SilentlyContinue) { $fold = Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId ([long]$dbSrc.CollectionId) -Log $Log }
+            # 2026-12-04 (datasync speed batch A): a collection the data sync folded already under these rules (its fold mark) is not
+            # folded again here (Invoke-SIDataFindingFoldOnce) -- the same rows. The fold before the views writes its mark BEFORE the derive and the context fill, so the findings per CI fold the newest collection again and the remediation tasks pass it over: two folds a run instead of three; not folded = the fold as before
+            $fold = Invoke-SIDataCiFold -Invoke $Invoke -CollectionId ([long]$dbSrc.CollectionId) -ChangedSet $ChangedSet -Log $Log
             # #639: in key ranges through the work table where the database has it (each range its own statement); a database
             # without it (the updater adds it) takes the one statement as before. #879: the ranges run at once, as many as
             # the database has cores, and the collection's rows already read are not read again
-            if (Test-SIDataCiDbWork -Invoke $Invoke) { $nDb = Invoke-SIDataCiFindingFromDbRanged -Invoke $Invoke -Params $pDb -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -Log $Log -ChangedSet $ChangedSet -ChangedSetOut $csOut }
+            if (Test-SIDataCiDbWork -Invoke $Invoke) { $nDb = Invoke-SIDataCiFindingFromDbRanged -Invoke $Invoke -Params $pDb -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -Log $Log -ChangedSet $ChangedSet -WorkChangedSet 'off' -ChangedSetOut $csOut }
             else { $nDb = [long](& $Invoke (Get-SIDataCiFindingFromDbSql -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category)) $pDb 'scalar') }
             $state.Read = $nDb; $state.Staged = $nDb; $expected = $nDb; $state.First = $false
             $state.Snap = [string]$dbSrc.TimeText; $timeText = [string]$dbSrc.TimeText
@@ -2410,7 +2554,7 @@ function Invoke-SIDataCiSync {
                 if ($dOn -and $useDb) {
                     & $Log 'WARN' ('v3 model    : the findings per CI from changes came out {0:N0} stored for {1:N0} finding keys -- they are built again in full now, before the lifecycle' -f $nSw, [long]$ciDelta.Keys)
                     $csOut2 = @{}
-                    if (Test-SIDataCiDbWork -Invoke $Invoke) { $nDb = Invoke-SIDataCiFindingFromDbRanged -Invoke $Invoke -Params $pDb -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -Log $Log -ChangedSet $ChangedSet -ChangedSetOut $csOut2 }
+                    if (Test-SIDataCiDbWork -Invoke $Invoke) { $nDb = Invoke-SIDataCiFindingFromDbRanged -Invoke $Invoke -Params $pDb -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -Log $Log -ChangedSet $ChangedSet -WorkChangedSet 'off' -ChangedSetOut $csOut2 }
                     else { $nDb = [long](& $Invoke (Get-SIDataCiFindingFromDbSql -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category)) $pDb 'scalar') }
                     $ciDelta = $csOut2['Delta']; $dOn = $false
                     if ($null -ne $ciDelta -and $ciDelta.Delta) { throw 'the findings per CI were to be built in full and were not' }

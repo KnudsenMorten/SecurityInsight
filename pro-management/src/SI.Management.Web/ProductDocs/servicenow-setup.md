@@ -32,8 +32,11 @@ target shares are on [The SecurityInsight data contract](data-out-contract).
    say. The CI is the one whose `u_si_correlation_id` is the row's. A `cve` finding maps to its NVD entry; any other type
    to a third-party entry with `u_vulnerability` as its id and `u_title` as its name. Only `Remediated` closes as fixed.
    Never touch a record whose `u_source` is not `SecurityInsight`.
-7. **State.** Decide what `u_si_state` `not-seen` and `retired` mean in your CMDB.
-8. **Gate on the batch.** Import a batch only when it is complete (see
+7. **Remediation tasks and their links** (if you take them). Coalesce the task transform on `u_si_task_id` and the link
+   transform on `u_si_task_id` + `u_vulnerability`. Never coalesce them on `u_si_correlation_id`: on those rows it is the
+   CI key, or the asset's key for an asset that is not a CI.
+8. **State.** Decide what `u_si_state` `not-seen` and `retired` mean in your CMDB.
+9. **Gate on the batch.** Import a batch only when it is complete (see
    [Knowing when a sync is complete](servicenow-sync-complete)).
 
 ## Hand-off database steps
@@ -67,7 +70,7 @@ target shares are on [The SecurityInsight data contract](data-out-contract).
    (see the [example scripts](#example-transform-scripts)).
 4. **The integration user and its roles** (see below).
 5. **Give your SecurityInsight admin** the instance URL, the table names (CI, vulnerable items, remediation tasks, remediation task links and staging status), and the API key, or the user and the
-   password.
+   password. Also name who should get the [hold alert](#the-hold-alert) mail, for example your ServiceNow team.
 6. **Network.** The instance must be reachable over https from Azure, where SecurityInsight runs. If your instance allows
    only listed IP addresses, add SecurityInsight's outbound address (your SecurityInsight admin has it).
 7. **Test it.** Your SecurityInsight admin can send a test batch (**Send a test batch...** on the card *ServiceNow: one
@@ -85,7 +88,7 @@ sync or makes SecurityInsight warn on every run.
 | `personalize_dictionary` | Reading the staging table (`sys_db_object`) and its columns (`sys_dictionary`) | ServiceNow answers 403 `unauthorized to access table: sys_db_object`. The check before each sync fails, and **nothing is sent** |
 | `import_admin` | Reading the REST Insert Multiple column mapping (`sys_rest_insert_multiple`, `sys_rest_insert_multiple_column_mapping`) | A warning on every check: the mapping is not checked |
 | Read on `sys_import_set_row` (`import_admin` gives it on a standard instance) | Reading your import's result per batch | A warning on every run; the import result is not shown |
-| Read and create on every staging table; for a **scoped application**'s tables (`x_<scope>_...`), the application's own role its access controls use | Writing the rows, and reading one row back after each page and each staging status row after it is written | The send or the read-back is refused (403) |
+| Read and create on every staging table; for a **scoped application**'s tables (`x_<scope>_...`), the application's own role its access controls use | Writing the rows, and reading back, after each page, a row SecurityInsight sent (found by its own key) and each staging status row after it is written | The send or the read-back is refused (403) |
 
 **Each staging table** (System Definition > Tables > the table > *Application Access*): *Accessible from* =
 All application scopes; *Can read* and *Can create* on; *Allow access to this table via web services* on.
@@ -101,7 +104,7 @@ All application scopes; *Can read* and *Can create* on; *Allow access to this ta
 | `POST /api/now/import/<vulnerable item staging table>/insertMultiple` | create (the same) | The vulnerable items, when that output is on |
 | `POST /api/now/import/<remediation task staging table>/insertMultiple`, `.../<remediation task links staging table>/insertMultiple` | create (the same) | The remediation tasks and their links, once their table names are entered |
 | `POST /api/now/import/<staging status table>` | create (the same) | The batch's writing row and end row |
-| `GET /api/now/table/<each staging table>` | read (the tables' role) | The read-back of one row per page and of each status row |
+| `GET /api/now/table/<each staging table>` | read (the tables' role) | The read-back of one sent row per page (by its import set and its own key) and of each status row |
 | `GET /api/now/table/sys_import_set_row`, `/api/now/stats/sys_import_set_row` | read (`import_admin`) | Your import's result per batch |
 
 The section **For your ServiceNow team** on the connector page shows this same list, ticked from the newest checks.
@@ -126,11 +129,35 @@ SecurityInsight checks each output with the same credential the push uses:
 4. **The column mapping** (`sys_rest_insert_multiple`): by name, by label, or not readable.
 5. **The staging status table:** it exists, is an import set table and has every column.
 
-A missing column, a value that would be cut, a mapping by label or a staging status table that is missing or short of a
-column **holds** the push: the batch ends `held` (when the staging status table can be written), nothing is sent, and
-every record goes again in the next batch once the table is right. A column type that differs, or an extra column of
-yours, is said and never holds. The page shows the newest result per output; a failed check reaches *Data health*, the
-heartbeat and the daily mail.
+A missing column, a mapping by label or a staging status table that is missing or short of a column **holds** the push:
+the batch ends `held` (when the staging status table can be written), nothing is sent, and every record goes again in
+the next batch once the table is right. Two cases hold less:
+
+- **A column the remediation task outputs send by default** (the task's context columns, and the extra columns of the
+  links) that your table lacks is left out of the send with a warning. The rows go without it. A column an admin
+  switched on still holds the push when it is missing.
+- **A value longer than its column** holds only the rows with such a value. The rest is sent, the run names the column
+  and how long the values are, and the held rows go once the column is wider. Values are never cut.
+
+A column type that differs, or an extra column of yours, is said and never holds. The page shows the newest result per
+output; a failed check reaches *Data health*, the heartbeat and the daily mail.
+
+**After the first call of each page**, SecurityInsight reads back the first row it sent, found by its import set and its
+own key (the task id, the finding and the correlation id the row carries). When the rows arrived empty (the table maps by
+label), or the row cannot be found while the other rows of the call carry their values, the push stops: nothing more is
+sent from that output, and the rest goes on the next run once the cause is fixed. A row that cannot be found is not a
+column mapping problem: check the business rules and data policies on the staging table, and the length of the key
+columns.
+
+### The hold alert
+
+When a push is held as a whole, or stops while sending as above, SecurityInsight sends an alert mail at once. It names
+the output, the staging table, what holds it and how many rows were sent before. It goes to the safety-check mail
+recipients and, in addition, to the addresses in the setting **ServiceNow hold alert recipients**
+(*Configuration > Settings*, Mail & notifications; empty by default), for example your ServiceNow team. One mail per
+episode: a push that stays held is not mailed on every run. The next push that goes through clears it. Rows held only
+because a value is longer than its column, and a failure the next run retries by itself (a timeout or a server error),
+send no alert. The daily mail says *held* while the newest send of an output was held.
 
 The section **For your ServiceNow team** on the connector page lists what is still to do (roles, tables, columns, the
 REST Insert Multiple records, the discovery source, the network), ticked from the newest checks. **Copy** or the text

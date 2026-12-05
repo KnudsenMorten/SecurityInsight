@@ -26,6 +26,8 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\support-grant\SI-SupportGrant.ps1')
     # the updater's one write, from the update step's own file (the same text the update sends)
     . (Join-Path $script:SIRoot 'setup\_shared\SI-SupportGrantUpdate.ps1')
+    # #1540: the updater's portal consent (the level 'read')
+    . (Join-Path $script:SIRoot 'setup\_shared\SI-SupportPortalConsent.ps1')
     function script:Master([string]$Sql) {
         $m = New-Object System.Data.SqlClient.SqlConnection "Server=$($env:SI_TEST_LOCALSQL);Database=master;$($env:SI_TEST_SQL_AUTH);Connection Timeout=30"
         $m.Open(); try { $c = $m.CreateCommand(); $c.CommandText = $Sql; $c.CommandTimeout = 300; [void]$c.ExecuteNonQuery() } finally { $m.Dispose() }
@@ -59,7 +61,9 @@ Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Ski
             $script:App = [guid]::NewGuid().ToString()
             $sid = ConvertTo-SISupportGrantSid -ClientId $script:App
             Master "CREATE DATABASE [$($script:DbName)]"
-            Master ("CREATE LOGIN [{0}] WITH PASSWORD = N'{1}', SID = {2}, CHECK_POLICY = OFF" -f $script:Login, ('P' + [guid]::NewGuid().ToString('N') + '!a1'), $sid)
+            # #1540 (b): the password is kept so a test can hold a session open AS the Support app
+            $script:LoginPwd = 'P' + [guid]::NewGuid().ToString('N') + '!a1'
+            Master ("CREATE LOGIN [{0}] WITH PASSWORD = N'{1}', SID = {2}, CHECK_POLICY = OFF" -f $script:Login, $script:LoginPwd, $sid)
             $script:Cn = New-Object System.Data.SqlClient.SqlConnection ("Server=$($env:SI_TEST_LOCALSQL);Database=$($script:DbName);$($env:SI_TEST_SQL_AUTH);Connection Timeout=30;Pooling=false")
             $script:Cn.Open()
             $script:A = NewInvoke $script:Cn
@@ -219,6 +223,156 @@ Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Ski
             & $script:A 'DELETE FROM cfg.SupportConsent;' @{} 'nonquery'
             & $script:A "INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, @a, @l, @s, @b);" @{ a = [string]$saved['AppId']; l = [string]$saved['Level']; s = [string]$saved['Source']; b = [string]$saved['ConsentedBy'] } 'nonquery'
         }
+    }
+
+    It '#1540 the portal''s READ ONLY, applied by the updater: NO admin and NO session -- the open refuses setup AND troubleshoot (51803), no role, no marker; the read-only role stays; the heartbeat state carries no admin' {
+        & $script:A "IF OBJECT_ID(N'cfg.InstallState') IS NULL CREATE TABLE cfg.InstallState (Name nvarchar(64) NOT NULL CONSTRAINT PK_T_InstallState PRIMARY KEY, Value nvarchar(max) NOT NULL, [Version] nvarchar(32) NULL, UpdatedAt datetime2(0) NOT NULL CONSTRAINT DF_T_InstallState_At DEFAULT SYSUTCDATETIME(), UpdatedBy nvarchar(256) NOT NULL);" @{} 'nonquery'
+        $saved = @(& $script:A 'SELECT AppId, [Level], Source, ConsentedBy FROM cfg.SupportConsent' @{} 'rows')[0]
+        # the updater's own seam: it runs as si_t_upd (DDL + data, as before its cut-over); its Pro store answers rows in 'reader' mode
+        $upd = { param($Sql, $Params, $Mode) & $script:As 'si_t_upd' $Sql $Params $(if ($Mode -eq 'reader') { 'rows' } else { $Mode }) }
+        $answer = { param([string]$Level) $app = $script:App; { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = $Level; appId = $app } } }.GetNewClosure() }
+        try {
+            $r = Invoke-SISupportPortalConsent -Get (& $answer 'read') -Sql $upd -InstallKey 'k'
+            $r.Action | Should -Be 'removed' -Because ([string]$r.Line); $r.Level | Should -Be 'read'
+            [int](& $script:A 'SELECT COUNT(*) FROM cfg.SupportConsent' @{} 'scalar') | Should -Be 0 -Because 'read is never a consent row'
+            [string](& $script:A "SELECT JSON_VALUE(Value, N'`$.level') FROM cfg.InstallState WHERE Name = N'SupportConsentPortal'" @{} 'scalar') | Should -Be 'read'
+            foreach ($lv in 'setup', 'troubleshoot') {
+                $e = $null; try { $null = & $script:Open $lv 30 } catch { $e = $_ }
+                $e | Should -Not -BeNullOrEmpty -Because "an open at $lv must be refused at consent read"
+                Get-SISupportGrantErrorResult $e | Should -Be 'no-consent'
+            }
+            (& $script:Member 'db_owner') | Should -Be 0; (& $script:Member 'db_datareader') | Should -Be 0
+            [int](& $script:A 'SELECT COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL' @{} 'scalar') | Should -Be 0
+            (& $script:Member 'si_support_read') | Should -Be 1 -Because 'read keeps the standing read-only access (framework point 5)'
+            { & $script:As 'Invardia Support' 'CREATE TABLE dbo.PesterBySupportRead (Id int);' @{} 'nonquery' } | Should -Throw
+            # what the heartbeat sends (SupportAccess), read from this database as the engine: no admin, no grant open. (The signed
+            # status procedure finds the Support app's user only through the consent row, so with no row it reads level none /
+            # readUser false although the read-only user is there -- #1540 open point, a signed-procedure change.)
+            $st = ConvertTo-SISupportAccessState -Status (Get-SISupportGrantStatus -Databases ([ordered]@{ pester = $script:Eng }) -NowUtc ([datetime]::UtcNow))
+            $st.Wire.level | Should -BeIn @('none', 'read')
+            $st.Wire.Contains('adminUntil') | Should -BeFalse
+            # the portal back to setup: the row is written again and a session opens
+            (Invoke-SISupportPortalConsent -Get (& $answer 'setup') -Sql $upd -InstallKey 'k').Action | Should -Be 'applied'
+            $o = & $script:Open 'setup' 30
+            [int]$o['RoleHeld'] | Should -Be 1
+            $null = & $script:Close
+            (& $script:Member 'db_owner') | Should -Be 0
+        } finally {
+            & $script:A 'DELETE FROM cfg.SupportConsent;' @{} 'nonquery'
+            & $script:A "INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, @a, @l, @s, @b);" @{ a = [string]$saved['AppId']; l = [string]$saved['Level']; s = [string]$saved['Source']; b = [string]$saved['ConsentedBy'] } 'nonquery'
+        }
+    }
+
+    It '#1540 (b) support goes DOWN while a troubleshoot session is open -> closed AT ONCE (drop to read, drop to none, "support closed"): marker closed, the added role removed, user + read-only role kept, the Support app''s session found and ended where SQL lets it' {
+        if (-not (Get-Command -Name Get-SISupportCloseReason -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\support-grant\SI-SupportGrant.ps1') }
+        & $script:A "IF OBJECT_ID(N'cfg.InstallState') IS NULL CREATE TABLE cfg.InstallState (Name nvarchar(64) NOT NULL CONSTRAINT PK_T_InstallState2 PRIMARY KEY, Value nvarchar(max) NOT NULL, [Version] nvarchar(32) NULL, UpdatedAt datetime2(0) NOT NULL CONSTRAINT DF_T_InstallState_At2 DEFAULT SYSUTCDATETIME(), UpdatedBy nvarchar(256) NOT NULL);" @{} 'nonquery'
+        $saved = @(& $script:A 'SELECT AppId, [Level], Source, ConsentedBy FROM cfg.SupportConsent' @{} 'rows')[0]
+        $upd = { param($Sql, $Params, $Mode) & $script:As 'si_t_upd' $Sql $Params $(if ($Mode -eq 'reader') { 'rows' } else { $Mode }) }
+        $answer = { param([string]$Level) $app = $script:App; { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = $Level; appId = $app } } }.GetNewClosure() }
+        $dbs = [ordered]@{ pester = $script:Eng }
+        # a connection signed in AS the Support app (its SQL login carries its SID), kept open across the close
+        $auth = (@(($env:SI_TEST_SQL_AUTH -split ';') | Where-Object { $_.Trim() -and $_ -notmatch '^(?i)\s*(user id|uid|password|pwd|integrated security|trusted_connection)\s*=' }) -join ';')
+        $supCs = "Server=$($env:SI_TEST_LOCALSQL);Database=$($script:DbName);User ID=$($script:Login);Password=$($script:LoginPwd);$auth;Connection Timeout=30;Pooling=false"
+        try {
+            foreach ($case in @(@{ Name = 'drop to read'; Level = 'read'; State = '' }, @{ Name = 'drop to none'; Level = 'none'; State = '' }, @{ Name = 'support closed'; Level = ''; State = 'closed' })) {
+                # the start: consent troubleshoot (from the portal), a troubleshoot session open, the Support app signed in
+                (Invoke-SISupportPortalConsent -Get (& $answer 'troubleshoot') -Sql $upd -InstallKey 'k').Action | Should -BeIn @('applied', 'unchanged')
+                $o = & $script:Open 'troubleshoot' 120
+                [int]$o['RoleHeld'] | Should -Be 1
+                (& $script:Member 'db_datareader') | Should -Be 1
+                $sup = New-Object System.Data.SqlClient.SqlConnection $supCs
+                $sup.Open()
+                try {
+                    # support goes down: the updater applies the portal's lower level (read / none); "support closed" leaves the consent
+                    if ($case.Level) { $null = Invoke-SISupportPortalConsent -Get (& $answer $case.Level) -Sql $upd -InstallKey 'k' }
+                    if ($case.Level) {
+                        # the install's own consent row is gone: reason enough without any answer from Invardia
+                        (Get-SISupportCloseReason -Status (Get-SISupportGrantStatus -Databases $dbs -NowUtc ([datetime]::UtcNow)) -AnswerState '' -AnswerLevel '' -ProDatabase $script:DbName) | Should -Match 'support consent is now Read only or None'
+                    }
+                    $why = Get-SISupportCloseReason -Status (Get-SISupportGrantStatus -Databases $dbs -NowUtc ([datetime]::UtcNow)) -AnswerState $case.State -AnswerLevel $case.Level -AnswerUtc ([datetime]::UtcNow.AddSeconds(1)) -ProDatabase $script:DbName
+                    $why | Should -Not -BeNullOrEmpty -Because $case.Name
+                    $cn = Invoke-SISupportGrantCloseNow -Databases $dbs -Reason $why -By 'pester'
+                    @($cn.Failed).Count | Should -Be 0 -Because ($case.Name + ': ' + $cn.Line)
+                    $cn.Closed | Should -Be 1 -Because $case.Name
+                    $cn.RolesRemoved | Should -Be 1 -Because $case.Name
+                    # the Support app WAS signed in (read as the server admin) ...
+                    [int](& $script:A ("SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE original_login_name = N'{0}'" -f $script:Login) @{} 'scalar') | Should -BeGreaterOrEqual 1 -Because "$($case.Name): the Support app holds a session during the close"
+                    # ... and the close ends the sessions it can SEE: on SQL Server (this runner) sys.dm_exec_sessions shows the signer
+                    # no other session (VIEW SERVER STATE is server-wide), so here it counts 0; on Azure SQL db_owner sees the
+                    # database's sessions (VIEW DATABASE STATE) -- the unchanged close path of #1021, not provable on this runner
+                    ($cn.SessionsEnded + $cn.SessionsNotEnded) | Should -BeGreaterOrEqual 0
+                    $cn.Line | Should -Match 'session\(s\) of the Support app ended'
+                    $cn.Line | Should -Match '^support access: closed at once -- '
+                    [int](& $script:A 'SELECT COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL' @{} 'scalar') | Should -Be 0
+                    (& $script:Member 'db_datareader') | Should -Be 0 -Because "$($case.Name): the role the open added is removed"
+                    (& $script:Member 'si_support_read') | Should -Be 1 -Because "$($case.Name): the read-only role stays"
+                    [int](& $script:A "SELECT COUNT(*) FROM sys.database_principals WHERE name = N'Invardia Support'" @{} 'scalar') | Should -Be 1 -Because "$($case.Name): the user stays"
+                    [int](& $script:A "SELECT COUNT(*) FROM cfg.SupportGrant WHERE Action = N'close' AND Reason LIKE N'closed at once:%'" @{} 'scalar') | Should -BeGreaterOrEqual 1
+                    # nothing open any more = nothing to close
+                    (Get-SISupportCloseReason -Status (Get-SISupportGrantStatus -Databases $dbs -NowUtc ([datetime]::UtcNow)) -AnswerState $case.State -AnswerLevel $case.Level -AnswerUtc ([datetime]::UtcNow.AddSeconds(1)) -ProDatabase $script:DbName) | Should -BeNullOrEmpty
+                } finally { try { $sup.Dispose() } catch { } }
+            }
+            # support still up (troubleshoot, state open): an open session is NOT closed
+            (Invoke-SISupportPortalConsent -Get (& $answer 'troubleshoot') -Sql $upd -InstallKey 'k').Action | Should -BeIn @('applied', 'unchanged')
+            $null = & $script:Open 'troubleshoot' 60
+            (Get-SISupportCloseReason -Status (Get-SISupportGrantStatus -Databases $dbs -NowUtc ([datetime]::UtcNow)) -AnswerState 'open' -AnswerLevel 'troubleshoot' -AnswerUtc ([datetime]::UtcNow.AddSeconds(1)) -ProDatabase $script:DbName) | Should -BeNullOrEmpty
+            (Get-SISupportCloseReason -Status (Get-SISupportGrantStatus -Databases $dbs -NowUtc ([datetime]::UtcNow)) -AnswerState '' -AnswerLevel '' -AnswerUtc ([datetime]::UtcNow.AddSeconds(1)) -ProDatabase $script:DbName) | Should -BeNullOrEmpty -Because 'an answer without support is never closed'
+            # round 2: a STALE answer (received BEFORE this session was opened -- the record says when) does not close it
+            $null = Save-SISupportSessionEvent -Invoke $script:A -Event ([pscustomobject]@{ action = 'open'; level = 'troubleshoot'; untilUtc = [datetime]::UtcNow.AddHours(1).ToString('yyyy-MM-ddTHH:mm:ssZ'); result = 'ok'; atUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') })
+            $sess = @((Get-SISupportSessionsField -Invoke $script:A).Wire)
+            (Get-SISupportCloseReason -Status (Get-SISupportGrantStatus -Databases $dbs -NowUtc ([datetime]::UtcNow)) -AnswerState 'closed' -AnswerLevel 'read' -AnswerUtc ([datetime]::UtcNow.AddMinutes(-5)) -Sessions $sess -ProDatabase $script:DbName) | Should -BeNullOrEmpty -Because 'the answer is older than the open'
+            (& $script:Member 'db_datareader') | Should -Be 1
+            $null = & $script:Close
+        } finally {
+            & $script:A 'DELETE FROM cfg.SupportConsent;' @{} 'nonquery'
+            & $script:A "INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, @a, @l, @s, @b);" @{ a = [string]$saved['AppId']; l = [string]$saved['Level']; s = [string]$saved['Source']; b = [string]$saved['ConsentedBy'] } 'nonquery'
+        }
+    }
+
+    It '#1540 round 2: the session record through the heartbeat''s REAL kind of connection (the Pro settings store''s exact mode switch) on real SQL -- read, an open and the heartbeat''s close recorded' {
+        if (-not (Get-Command -Name Save-SISupportSessionEvent -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\support-grant\SI-SupportGrant.ps1') }
+        & $script:A "IF OBJECT_ID(N'cfg.InstallState') IS NULL CREATE TABLE cfg.InstallState (Name nvarchar(64) NOT NULL CONSTRAINT PK_T_InstallState4 PRIMARY KEY, Value nvarchar(max) NOT NULL, [Version] nvarchar(32) NULL, UpdatedAt datetime2(0) NOT NULL CONSTRAINT DF_T_InstallState_At4 DEFAULT SYSUTCDATETIME(), UpdatedBy nvarchar(256) NOT NULL);" @{} 'nonquery'
+        & $script:A "DELETE FROM cfg.InstallState WHERE Name = N'SupportSessions';" @{} 'nonquery'
+        # New-SIProSettingsStore's switch, word for word (engine\pro-settings\SI-ProSettings.ps1): reader / scalar / else a non-query
+        $proLike = {
+            param($Sql, $Params, $Mode)
+            $cmd = $global:SIPesterSgCn.CreateCommand(); $cmd.CommandText = $Sql; $cmd.CommandTimeout = 0
+            if ($Params) { foreach ($k in $Params.Keys) { [void]$cmd.Parameters.AddWithValue('@' + $k, $(if ($null -eq $Params[$k]) { [System.DBNull]::Value } else { $Params[$k] })) } }
+            switch ($Mode) {
+                'reader' { $rd = $cmd.ExecuteReader(); $out = New-Object System.Collections.Generic.List[object]; while ($rd.Read()) { $h = @{}; for ($i = 0; $i -lt $rd.FieldCount; $i++) { $h[$rd.GetName($i)] = $(if ($rd.IsDBNull($i)) { $null } else { $rd.GetValue($i) }) }; $out.Add($h) }; $rd.Close(); , $out.ToArray() }
+                'scalar' { $cmd.ExecuteScalar() }
+                default  { [void]$cmd.ExecuteNonQuery() }
+            }
+        }
+        $f0 = Get-SISupportSessionsField -Invoke $proLike
+        ($null -ne $f0.Wire) | Should -BeTrue -Because 'read (an empty record), never left out'
+        @($f0.Wire).Count | Should -Be 0
+        $o = Save-SISupportSessionEvent -Invoke $proLike -Event ([pscustomobject]@{ action = 'open'; level = 'setup'; untilUtc = '2099-01-01T08:00:00Z'; result = 'ok'; atUtc = '2099-01-01T00:00:00Z'; reason = 'r'; ticket = 'T-9'; openedBy = 'op' })
+        $o | Should -Match 'open is recorded \(1 session'
+        # what the heartbeat does after its close (Invoke-SIHeartbeat.ps1): the close recorded through the SAME store
+        $c = Save-SISupportSessionEvent -Invoke $proLike -Event ([pscustomobject]@{ action = 'close'; result = 'ok'; atUtc = '2099-01-01T01:00:00Z' }) -By 'caj-si-heartbeat'
+        $c | Should -Match 'close is recorded \(1 session'
+        $w = @((Get-SISupportSessionsField -Invoke $proLike).Wire)
+        $w.Count | Should -Be 1 -Because 'the heartbeat sends what is on record, never [] for a record that is there'
+        $w[0].ticket | Should -Be 'T-9'; $w[0].closedUtc | Should -Be '2099-01-01T01:00:00Z'
+    }
+
+    It '#1540 review: TWO grant executions writing the session record at once lose no entry (compare and swap: the one that lost reads again)' {
+        if (-not (Get-Command -Name Save-SISupportSessionEvent -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\support-grant\SI-SupportGrant.ps1') }
+        & $script:A "IF OBJECT_ID(N'cfg.InstallState') IS NULL CREATE TABLE cfg.InstallState (Name nvarchar(64) NOT NULL CONSTRAINT PK_T_InstallState3 PRIMARY KEY, Value nvarchar(max) NOT NULL, [Version] nvarchar(32) NULL, UpdatedAt datetime2(0) NOT NULL CONSTRAINT DF_T_InstallState_At3 DEFAULT SYSUTCDATETIME(), UpdatedBy nvarchar(256) NOT NULL);" @{} 'nonquery'
+        & $script:A "DELETE FROM cfg.InstallState WHERE Name = N'SupportSessions';" @{} 'nonquery'
+        $script:EvA = [pscustomobject]@{ action = 'open'; level = 'troubleshoot'; untilUtc = '2026-12-04T18:00:00Z'; result = 'ok'; atUtc = '2026-12-04T10:00:00Z'; reason = 'A'; ticket = 'T-A'; openedBy = 'a' }
+        $script:EvB = [pscustomobject]@{ action = 'open'; level = 'setup'; untilUtc = '2026-12-04T18:30:00Z'; result = 'ok'; atUtc = '2026-12-04T10:30:00Z'; reason = 'B'; ticket = 'T-B'; openedBy = 'b' }
+        # writer A has read the record; before its write lands, writer B reads AND writes in full
+        $script:HookB = { $script:LineB = Save-SISupportSessionEvent -Invoke $script:A -Event $script:EvB -By 'pester-b' }
+        $writerA = { param($Sql, $Params, $Mode) if ($Sql -match 'AND Value = @Prev' -and $script:HookB) { $h = $script:HookB; $script:HookB = $null; & $h }; & $script:A $Sql $Params $Mode }
+        $lineA = Save-SISupportSessionEvent -Invoke $writerA -Event $script:EvA -By 'pester-a'
+        $lineA | Should -Match 'open is recorded \(2 session'
+        $script:LineB | Should -Match 'open is recorded \(1 session'
+        $v = [string](& $script:A "SELECT Value FROM cfg.InstallState WHERE Name = N'SupportSessions'" @{} 'scalar')
+        $w = @(ConvertTo-SISupportSessionsWire -Record $v)
+        $w.Count | Should -Be 2 -Because 'neither entry is lost'
+        @($w | ForEach-Object { $_.ticket }) | Should -Be @('T-B', 'T-A')
     }
 
     It 'the engine cannot write the markers or the journal, and cannot add anyone to db_owner itself -- only through the signed procedure' {

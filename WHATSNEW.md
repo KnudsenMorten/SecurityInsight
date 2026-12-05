@@ -1,5 +1,124 @@
 # What's new in SecurityInsight
 
+## 3.1.81 · 2026-12-04 · Feature update
+
+Get Started now leads the menu with a count of open steps, a new Read only support level, a faster data sync, and correct asset counts after a dropped database connection.
+
+### New features
+
+- **Get Started first in the menu** - For admins, Get Started is now the first menu entry. It shows how many required setup steps are still open, and it stays in the menu when every step is done.
+- **New support level: Read only** - Read only opens no support session and gives no admin rights in the database. It takes full effect at the first nightly update after 3.1.81; until then, a support session still open is closed at the next half-hourly report.
+- **Size report** - A registered installation now reports the size of its parts, including how its web app is set to run, so it can be sized right. The web app keeps running all the time in this version.
+
+### Fixes
+
+- **Faster data sync, same rows** - The data sync pauses between batches mainly while people may be using the web app, builds summary groups in full and repeats less work. The rows are the same. The first data sync after the update takes longer once.
+- **Correct asset counts after a dropped connection** - When Azure SQL drops and recovers a connection just after a step finished, the asset counts stay correct, most queued mails and records are queued only once, and no false failure is reported for it.
+- **Duplicate vulnerability records reported clearly** - Vulnerability records the target already holds through an older duplicate are reported per record instead of counted as opened. Such runs show as partial, with a clear reason.
+- **Longer unique names for new installations** - A new installation's database server, key vault, storage account and container registry get a longer unique part in their names, so a name is less likely to be taken already. Existing installations keep their names.
+- **Licence checks** - When the licence or installation service is busy, the licence request, its pickup and the installation key claim wait and ask again. A licence whose signed part names another product is refused; older licences without a product are still accepted.
+
+## 3.1.80 · 2026-12-04 · Fix-only
+
+A brief database connection drop no longer fails the daily run, slow pages are faster, and updates wait when the update service is busy.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **A dropped connection no longer fails the run** - When Azure SQL dropped and recovered a connection while assets were being correlated or their CIs built, the step could fail and the rest of the run was skipped. Those steps now give the same result when they run again.
+- **Faster pages and reads** - Closed vulnerabilities, CI names and lifecycle views read through new indexes. The same rows are shown, sooner.
+- **Updates wait when the update service is busy** - When the update service answers that it is busy and says when to ask again, the update check now waits up to two minutes and asks again, at most twice, instead of failing that check.
+- **Product documentation** - The documentation pages are refreshed, including new pages on the protection score and on AI.
+
+## 3.1.79 · 2026-12-03 · Fix-only
+
+Remediation tasks and links for assets that are not a CI get a stable correlation id, and a send is only stopped for a real ServiceNow problem.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Tasks for assets that are not a CI** - Before you update, check your transforms: tasks coalesce on u_si_task_id, links on u_si_task_id and u_vulnerability, never u_si_correlation_id. That column now holds the asset's key for such rows, so rows already sent go once more.
+- **A truer check after each send** - After sending, SecurityInsight now checks a row it sent by its own id. A blank row of ours no longer stops a send as a ServiceNow column problem, and a row that cannot be found alerts too.
+
+## 3.1.78 · 2026-12-03 · Fix-only
+
+A ServiceNow send that stops part-way now sends an alert mail too.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Alert when a send stops part-way** - When ServiceNow starts storing rows empty during a send, SecurityInsight stops it and now sends the alert mail, naming the table and the ServiceNow setting to fix. The rest goes on the next run.
+
+## 3.1.77 · 2026-12-03 · Fix-only
+
+A ServiceNow send that is held now sends an alert mail at once.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Alert when ServiceNow is held** - When ServiceNow cannot take the send (a table, a column or the connection), an alert mail says why and what was not sent. A new setting adds people who get only this alert.
+- **Daily mail says held** - The daily mail now says held when the last ServiceNow send was held, even if a later check only warned.
+
+## 3.1.76 · 2026-12-03 · Fix-only
+
+Remediation tasks reach ServiceNow again when the task tables lack a new column.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **ServiceNow remediation tasks** - A remediation task table in ServiceNow that lacks a new column no longer holds the whole push. The missing column is left out with a warning, and the tasks and their links are sent, including those held since November.
+
+## 3.1.75 · 2026-12-03 · Fix-only
+
+One more length in the risk analysis is guarded against short values.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **A guarded length** - One more text length in the risk analysis's column count is guarded against short values. Your results do not change.
+
+## 3.1.74 · 2026-12-02 · Fix-only
+
+The update notice says whether a security or a feature update installs.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Which update installs** - While an update installs, the web app's notice now says whether it is a security update of the base images or a feature update, in the app's own style.
+
+## 3.1.73 · 2026-12-02 · Fix-only
+
+The Community edition carries only its own parts, and keeps every mail it sends.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Only its own parts** - The Community edition no longer carries parts that belong only to the Pro edition; every mail it sends today (sign-in, test and safety-check mails) is still sent.
+
 ## 3.1.72 · 2026-12-02 · Fix-only
 
 'What changed' finishes quickly on very large installs.

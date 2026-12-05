@@ -462,6 +462,19 @@ function Invoke-SIUpdaterPartitionStep {
     } catch { & $Log ('partitions: not run in this update ({0}) -- the update goes on; old collections are removed a little at a time' -f $_.Exception.Message); return $null }
 }
 
+function Get-SIUpdaterReleaseVersion {
+    <# PURE (one file read). UPDATE-NOTICE-1: the version of the EXTRACTED release (-SIRoot\VERSION) -- three parts (a feature
+       release) or four (an image-only release); anything else, or no file, = '' (the notice then says only "being updated").
+       Never throws. #>
+    param([string]$SIRoot)
+    try {
+        $f = [IO.Path]::Combine("$SIRoot", 'VERSION')
+        if (-not "$SIRoot" -or -not (Test-Path -LiteralPath $f)) { return '' }
+        $v = ([IO.File]::ReadAllText($f)).Trim()
+        if ($v -match '^[0-9]{1,9}(\.[0-9]{1,9}){2,3}$') { $v } else { '' }
+    } catch { '' }
+}
+
 function Invoke-SIUpdaterDatabase {
     <#
         The database step of one update, from an EXTRACTED, verified release (-SIRoot) to the install's Pro database (-Store:
@@ -530,12 +543,17 @@ function Invoke-SIUpdaterDatabase {
     # schema leaves it paused unless it changes the members, and the job resumes it in the next window
     $null = Wait-SIUpdaterMemberIndexBuild -Store $Store
     $hasWindow = (Get-Command -Name Set-SIUpdaterDatabaseWindow -ErrorAction SilentlyContinue)
+    # UPDATE-NOTICE-1: the release being installed (its VERSION) rides in the window's text, so the web app's notice says
+    # "Feature update to <version>" or, for an image-only four-part version, the security update of the base images
+    # (an updater image before it has no -Version: the window opens as before)
+    $siWinVer = @{}
+    if ($hasWindow -and (Get-Command -Name Set-SIUpdaterDatabaseWindow).Parameters.ContainsKey('Version')) { $siWinVer['Version'] = Get-SIUpdaterReleaseVersion -SIRoot $SIRoot }
     $outerWindow = $false
     if ($hasWindow) {
-        if ($applyParams.ContainsKey('Window')) { $applyArgs.Window = { param([bool]$On) $null = Set-SIUpdaterDatabaseWindow -On $On } }
+        if ($applyParams.ContainsKey('Window')) { $applyArgs.Window = { param([bool]$On) $null = Set-SIUpdaterDatabaseWindow -On $On @siWinVer } }
         else { $outerWindow = $true }
     }
-    if ($outerWindow) { $null = Set-SIUpdaterDatabaseWindow -On $true }
+    if ($outerWindow) { $null = Set-SIUpdaterDatabaseWindow -On $true @siWinVer }
     # #1497: a compression rebuild left on the history's members (a stopped index build job) is aborted -- and said -- before
     # the schema changes them (SQL refuses ALTER TABLE on a table with one; the schema's own guard is the belt and braces)
     $null = Invoke-SIUpdaterMemberRebuildAbort -Store $Store
@@ -1313,6 +1331,12 @@ function Invoke-SIUpdaterIndexBuildJob {
         if ((Get-Command -Name Invoke-SIRaOrderIndexStep -ErrorAction SilentlyContinue) -and $Store.Invoke) {
             try { $null = Invoke-SIRaOrderIndexStep -Invoke $Store.Invoke -Log { param($m) Write-UpdLog $m } }
             catch { Write-UpdLog ('WARNING: findings order index: not checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
+        }
+        # 2026-12-03: the read indexes of large tables (IX_CiFindingState_Closed) recorded for THIS job (never built here; until
+        # they are there the reads are the same, only slower)
+        if ((Get-Command -Name Invoke-SIReadIndexStep -ErrorAction SilentlyContinue) -and $Store.Invoke) {
+            try { $null = Invoke-SIReadIndexStep -Invoke $Store.Invoke -Log { param($m) Write-UpdLog $m } }
+            catch { Write-UpdLog ('WARNING: read indexes: not checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
         }
         $r
     } catch {

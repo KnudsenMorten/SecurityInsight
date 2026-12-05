@@ -21,7 +21,7 @@ Permissions* and on the run's health record with the command that fixes it; the 
 | Identity (name on a new install) | Kind | What it is for | Lifetime |
 |---|---|---|---|
 | `id-si-engine` | User-assigned managed identity | Every engine job: collection, correlation, Risk Analysis, data sync, connectors, verification, data health, the pipeline | As long as the install |
-| `id-si-web` | User-assigned managed identity | The web app: reads the database, writes the decisions people make, starts named jobs | As long as the install |
+| `id-si-web` | User-assigned managed identity | The web app: reads the database, writes the decisions people make, and asks for a job to start by putting a request on the job-request queue (it cannot start a job itself) | As long as the install |
 | `id-si-mcp` | User-assigned managed identity | The MCP server: read-only answers to MCP clients. On a new installation the MCP server is closed to the internet and answers only inside the installation. | As long as the install |
 | `id-si-updater` | User-assigned managed identity | The updater: licence, signed releases, image build, database schema, rolling the jobs | As long as the install |
 | `id-si-tagging` | User-assigned managed identity | Asset tagging, only when you opt in | Until you remove asset tagging |
@@ -95,7 +95,8 @@ the names an existing install shows.
 |---|---|---|
 | Container registry | AcrPull | Pull its image |
 | Log Analytics workspace | Log Analytics Reader | The Jobs page reads the jobs' console logs |
-| The install's resource group | Container Apps Jobs Reader | The Jobs page lists the jobs and their runs. It holds no right to start, stop or change a job: *Run now* on the pipeline, a stage or a step is a request the pipeline takes up. |
+| The install's resource group | Container Apps Jobs Reader | The Jobs page lists the jobs and their runs. It holds no right to start, stop or change a job: *Run now* on the pipeline, a stage or a step goes through the job-request queue (the next row). |
+| SecurityInsight's storage account, the job-request queue only | Storage Queue Data Message Sender (send only) | *Run now*, *Stop*, schedule changes, a template release and *Send now* on mail each put one request on this queue. SecurityInsight's job-request job, which runs as the engine identity, takes the request and starts the job. The web app can only add a message to this one queue: it cannot read, change or delete one. |
 | SecurityInsight's storage account, its sign-in token container only | Storage Blob Data Contributor | Microsoft's built-in sign-in keeps its sign-in tokens there |
 | SecurityInsight database | The role `si_web` | Read the views; write only the tables people's decisions go to. See [SQL access](sql-access). |
 | Azure OpenAI resource (optional) | Cognitive Services OpenAI User | The web chat signs in to Azure OpenAI with this identity when AI is switched on, so no key is needed. You or your support partner give this role; SecurityInsight never gives it to itself. |

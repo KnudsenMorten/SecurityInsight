@@ -189,7 +189,7 @@ $script:SICiBuildVersion = 15
 # 2026-11-28 (#1489): the build's phases are also written as rows of cfg.StepPhaseTime ('finish' split, the mark pass on its
 # own) -- measurement only, the same statements and CIs (SIv3-PhaseTimers): re-baselined, version unchanged. The review
 # follow-up hands the build's log to the peak writer (its one line when the Azure metrics cannot be read): re-baselined again.
-$script:SICiBuildLogicHash = 'c188646537368d8ca8532359aea54f5f39c28f75d207d4695346ae372c64e6d9'
+$script:SICiBuildLogicHash = 'e23aa030bb06ca73f43c811a8fa294accfe21028b7b57828f7412f6e9a90589e'
 # a CI's fields that change without the CI changing (left out of its content hash)
 # (#406 si_not_seen_days: the days since a not seen / retired CI was last seen -- it grows every day by itself)
 $script:SICiVolatileFields = @('si_collection_time', 'si_run_id', 'si_days_inactive', 'si_ci_action', 'si_last_seen', 'si_field_sources', 'si_not_seen_days')
@@ -2916,10 +2916,14 @@ function Get-SICiIdentityStageSql {
         the build's stage ONCE (Kind 'idk': K = the value, lower case; V = the ordinally smallest CI id that carries it --
         ConvertTo-SICiIdentityIndex's rule), set-based in SQL. Each batch then looks up only the values its CIs name
         (Get-SICiIdentityLookupSql). Answers Staged.
+        Safe to run twice: it empties its own kind first, so a statement the SQL helper runs again after a dropped
+        connection (SQL error 4083: the first attempt may already have written rows) gives the same stage, never a
+        duplicate key.
     #>
     @'
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
+DELETE FROM sidata.CiBuildStage WHERE Kind = N'idk';
 INSERT sidata.CiBuildStage (Kind, K, V)
 SELECT N'idk', x.K, MIN(x.CiId COLLATE Latin1_General_BIN2) FROM (
     SELECT LEFT(LOWER(LTRIM(RTRIM(ri.IdValue))), 450) AS K, r.CiId FROM sidata.RecordIdentifier ri JOIN sidata.CiRecord r ON r.RecordKey = ri.RecordKey

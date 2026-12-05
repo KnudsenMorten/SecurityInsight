@@ -29,6 +29,8 @@
     { "slug": "servicenow-test-pack", "title": "Testing with the SecurityInsight test pack", "order": 706, "file": "servicenow-test-pack.md" },
     { "slug": "servicenow-troubleshooting", "title": "ServiceNow troubleshooting and FAQ", "order": 707, "file": "servicenow-troubleshooting.md" },
     { "slug": "side-by-side",               "title": "SecurityInsight 3 beside 2.2",       "order": 19, "file": "side-by-side.md" },
-    { "slug": "remediation-tasks",          "title": "Remediation tasks",                  "order": 20, "file": "remediation-tasks.md" }
+    { "slug": "remediation-tasks",          "title": "Remediation tasks",                  "order": 20, "file": "remediation-tasks.md" },
+    { "slug": "protection-score",           "title": "The protection score",               "order": 21, "file": "protection-score.md" },
+    { "slug": "ai",                         "title": "AI in SecurityInsight",              "order": 22, "file": "ai.md" }
   ]
 }

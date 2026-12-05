@@ -654,7 +654,9 @@ DECLARE @fa nvarchar(64) = (SELECT TOP (1) Value FROM sidata.ViewState WHERE Nam
 DECLARE @stale bit = CASE
     WHEN @ms = 1 THEN 1
     WHEN EXISTS (SELECT 1 FROM sidata.Collection AS pa WHERE pa.CollectionId = @a AND (pa.DerivedAt IS NULL OR pa.DerivedAt > @built)) THEN 1
-    WHEN @fb IS NOT NULL AND ISNULL(@fa, N'') <> @fb THEN 1
+    -- (2026-12-04) the RULES part of the fold marks only (their first 48; Get-SIDataFoldRulesHash): an update that changes only the
+    -- fold's own version keeps the pair as compared
+    WHEN @fb IS NOT NULL AND LEFT(ISNULL(@fa, N''), 48) <> LEFT(@fb, 48) THEN 1
     ELSE 0 END;
 DECLARE @want nvarchar(64) = NULL;
 IF @stale = 1 SET @want = CONCAT(N'pending:', @a);
@@ -957,7 +959,8 @@ function Invoke-SIDataSyncIdle {
                         # review B NEW-2: the pass's time left as its budget (it goes on where it stopped: its fill keeps a resume
                         # mark after every wave)
                         $vcBud = 1200; if ($null -ne $siIdleClock.Deadline) { $vcBud = [int][Math]::Max(60, ($siIdleClock.Deadline - [datetime]::UtcNow).TotalSeconds) }
-                        $x = if ($csMode -ne 'off') { Invoke-SIDataViewContext -Invoke $Invoke -Log $Log -ChangedSet $csMode -BudgetSeconds $vcBud } else { Invoke-SIDataViewContext -Invoke $Invoke -Log $Log -BudgetSeconds $vcBud }
+                        # 2026-12-04 (datasync speed batch A, item 1): always the full fill, as in the run (SI-DataSync.ps1)
+                        $x = Invoke-SIDataViewContext -Invoke $Invoke -Log $Log -BudgetSeconds $vcBud
                         $n = 0; if ($x -and $x.PSObject.Properties['Collections']) { $n = [int]$x.Collections }
                         [pscustomobject]@{ Rows = [long]$(if ($x -and $x.PSObject.Properties['Findings']) { $x.Findings } else { 0 }); Count = $n }
                     }
@@ -1091,9 +1094,10 @@ function Invoke-SIDataSyncIdle {
             [pscustomobject]@{ Rows = $n }
         }
         $null = & $unit 'old hashes' {
-            if ($csMode -eq 'off' -or -not (Get-Command -Name Clear-SIDataChangedSetOldHashes -ErrorAction SilentlyContinue)) { return $null }
-            Clear-SIDataChangedSetOldHashes -Invoke $Invoke -Log $Log -StopNow $siIdleStopNow
-            [pscustomobject]@{ Rows = 0L }
+            # 2026-12-04 (speed batch A item 1): no run makes or reads the finding hashes and working pairs any more -- all of
+            # them go, whatever SI_Data_ChangedSet says, in bounded batches under the idle mode's stop rule
+            if (-not (Get-Command -Name Clear-SIDataChangedSetLeftovers -ErrorAction SilentlyContinue)) { return $null }
+            [pscustomobject]@{ Rows = [long](Clear-SIDataChangedSetLeftovers -Invoke $Invoke -Log $Log -StopNow $siIdleStopNow) }
         }
         $null = & $unit 'summary groups hashes' {
             if (-not (Get-Command -Name Invoke-SIDataSummaryGroupsHashPrune -ErrorAction SilentlyContinue)) { return $null }

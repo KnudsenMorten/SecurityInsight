@@ -586,7 +586,12 @@ function Get-SIIndexBuildWindowDecision {
     $now = $NowUtc.ToUniversalTime()
     $jobRuns = [bool]"$IndexJobRunning".Trim()
     $states = @('waiting', 'paused'); if (-not $jobRuns) { $states += 'building' }
-    $cand = @($Rows | Where-Object { $_ -and $_.State -in $states -and "$($_.Statement)".Trim() } | Sort-Object { if ($_.SinceUtc) { ([datetime]$_.SinceUtc).ToUniversalTime() } else { [datetime]::MaxValue } })
+    # 2026-12-04 (reviewers A and B): on a tie of the wait (SinceUtc is kept to the second -- rows recorded in one updater step
+    # tie), a published copy's index (sidata.<Table>Pub) goes before any other: built after its source, the next schema
+    # apply's copy pass would build it inline and offline
+    $cand = @($Rows | Where-Object { $_ -and $_.State -in $states -and "$($_.Statement)".Trim() } |
+              Sort-Object @{ Expression = { if ($_.SinceUtc) { ([datetime]$_.SinceUtc).ToUniversalTime() } else { [datetime]::MaxValue } } },
+                          @{ Expression = { if ("$($_.Table)" -match '^sidata\.\w+Pub$') { 0 } else { 1 } } })
     if (-not $cand.Count) { return (& $no '' $null) }
     $row = $cand[0]
     if ($RunDue) { return (& $no 'a pipeline run starts or runs now' $row) }
@@ -1496,4 +1501,107 @@ function Invoke-SIRaOrderIndexStep {
         else { & $say ('WARNING: findings order index: {0} could not be recorded -- the next update tries again' -f $ix.Name) }
     } catch { & $say ('WARNING: findings order index: not checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
     [pscustomobject]@{ Queued = $queued; Dropped = $dropped; Lines = $lines.ToArray() }
+}
+
+# =====================================================================================================================
+#  2026-12-03 THE READ INDEXES BUILT BY THE INDEX BUILD JOB (Query Store at the internal install, the database bound by disk
+#  reads; reviewers 2026-12-04: no index of a large table is built inline and offline in an update)
+# =====================================================================================================================
+#  An index a read needs on a table that is large at the large installs, built ONLY by the index build job in an idle window
+#  -- ONLINE, RESUMABLE, MAX_DURATION = the window, paused at its end and by an update -- never inside an update (the updater
+#  records it 'waiting'; Invoke-SIReadIndexStep). Until it is there the read answers the same rows, only slower. Additive.
+#    IX_CiFindingState_Closed  the lifecycle's closes of one collection and how many were a change of key (SI-DataCiLifecycle.ps1)
+#    IX_CiRecord_ScopeOut      the out-of-scope CIs' candidates (SI-DataCi.ps1 / SI-VulnDesired.ps1): the stored scope and the
+#                              two hashes that say whether it is trusted
+#    IX_Ci_Name                Risk Analysis' CI context of one bucket (RA-SqlStream.ps1 Get-RAStreamCiSql): a seek per name
+#    IX_Ci_LifecycleTier       the tier board / Get started tiles under the lifecycle filter (CiViews.TierCountsByLifecycle)
+#  THE PUBLISHED COPY FIRST: the schema apply's copy pass (sidata.PublishedCopyEnsure) gives a copy (sidata.<Table>Pub) every
+#  index its source has -- inline and offline. So the copy's index is recorded and built first, and the source's is recorded
+#  only once the copy has it (Invoke-SIReadIndexStep); the window decision also takes a copy first when two rows tie
+#  (Get-SIIndexBuildWindowDecision).
+function Get-SIReadIndexDefinitions {
+    <# PURE. The read indexes -- built ONLY by the index build job (the updater's identity), never by the engine. Each
+       published copy is listed before its source. #>
+    $defs = @(
+        @{ T = 'CiFindingState'; N = 'IX_CiFindingState_Closed'; K = '(State, ClosedAt) INCLUDE (CloseReason)' }
+        @{ T = 'CiRecord';       N = 'IX_CiRecord_ScopeOut';     K = '(ScopeOut, CiId) INCLUDE (ScopeOutHash, ContentHash)' }
+        @{ T = 'Ci';             N = 'IX_Ci_Name';               K = '(Name) INCLUDE (Lifecycle)' }
+        @{ T = 'Ci';             N = 'IX_Ci_LifecycleTier';      K = '(Lifecycle, Tier) INCLUDE (Class, TierSetBy)' }
+    )
+    @(foreach ($d in $defs) {
+        foreach ($t in ($d.T + 'Pub'), $d.T) {
+            [pscustomobject]@{ Table = 'sidata.' + $t; Name = $d.N; Statement = ('CREATE INDEX {0} ON sidata.{1} {2}' -f $d.N, $t, $d.K); Source = 'sidata.' + $d.T }
+        }
+    })
+}
+$script:SIReadIndexes = Get-SIReadIndexDefinitions
+
+function Get-SIReadIndexStateSql {
+    <# Per index of the list: its table there (O), the index there (X), how many of its columns are missing (C). One result set. #>
+    $rows = foreach ($ix in $script:SIReadIndexes) {
+        $cols = @([regex]::Matches(($ix.Statement -replace '^.*? ON \S+ \((.*)$', '$1'), '[A-Za-z_][A-Za-z0-9_]*') | ForEach-Object { $_.Value } | Where-Object { $_ -notin 'DESC', 'ASC', 'INCLUDE' } | Select-Object -Unique)
+        $miss = (@($cols | ForEach-Object { "CASE WHEN COL_LENGTH(N'$($ix.Table)', N'$_') IS NULL THEN 1 ELSE 0 END" })) -join ' + '
+        "SELECT N'$($ix.Table)' AS T, N'$($ix.Name)' AS Name, CASE WHEN OBJECT_ID(N'$($ix.Table)', N'U') IS NULL THEN 0 ELSE 1 END AS O, " +
+        "CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'$($ix.Name)' AND object_id = OBJECT_ID(N'$($ix.Table)')) THEN 1 ELSE 0 END AS X, $miss AS C"
+    }
+    'SET NOCOUNT ON; ' + ($rows -join ' UNION ALL ') + ';'
+}
+
+function Read-SIReadIndexState {
+    <# @{ Known; There; NoTable; ColumnsMissing } of the list -- each 'table|name' in lower case. Known $false = not readable. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try {
+        $r = @(Get-SIIndexReaderRows (& $Invoke (Get-SIReadIndexStateSql) @{} 'reader'))
+        $key = { param($x) ('{0}|{1}' -f [string](Get-SIIndexRowValue $x 'T'), [string](Get-SIIndexRowValue $x 'Name')).ToLowerInvariant() }
+        [pscustomobject]@{ Known = ($r.Count -gt 0)
+                           There = @($r | Where-Object { [int](Get-SIIndexRowValue $_ 'X') -eq 1 } | ForEach-Object { & $key $_ })
+                           NoTable = @($r | Where-Object { [int](Get-SIIndexRowValue $_ 'O') -ne 1 } | ForEach-Object { & $key $_ })
+                           ColumnsMissing = @($r | Where-Object { [int](Get-SIIndexRowValue $_ 'O') -eq 1 -and [int](Get-SIIndexRowValue $_ 'X') -ne 1 -and [int](Get-SIIndexRowValue $_ 'C') -gt 0 } | ForEach-Object { & $key $_ }) }
+    } catch { [pscustomobject]@{ Known = $false; There = @(); NoTable = @(); ColumnsMissing = @() } }
+}
+
+function Invoke-SIReadIndexStep {
+    <#
+        2026-12-03 THE UPDATER'S STEP (every run, beside the history and order-index steps): each read index of the list that is
+        not there, whose table and columns are there and that has no row waiting / paused / building is recorded 'waiting' in
+        cfg.IndexBuild with its statement and estimate -- the index build job builds it in an idle window. A SOURCE table's
+        index is recorded only once its published copy has the index (or has no copy): the next schema apply's copy pass would
+        otherwise build the copy's index inline and offline. NEVER builds one itself, never throws, never holds the update.
+        Seams: -State (Read-SIReadIndexState), -Rows (cfg.IndexBuild), -Estimate. Returns @{ Queued; Lines }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log = { param($m) }, $State, [object[]]$Rows, [scriptblock]$Estimate, [string]$By = 'caj-si-updater')
+    $lines = New-Object System.Collections.Generic.List[string]
+    $say = { param($m) $lines.Add($m); try { $null = & $Log $m } catch { } }
+    $queued = New-Object System.Collections.Generic.List[string]
+    try {
+        if ($null -eq $State) { $State = Read-SIReadIndexState -Invoke $Invoke }
+        if (-not $State.Known) { & $say 'read indexes: not readable -- nothing changed; the next update looks again'; return [pscustomobject]@{ Queued = @(); Lines = $lines.ToArray() } }
+        if ($null -eq $Rows) { try { $Rows = @(Read-SIIndexBuildRows -Invoke $Invoke) } catch { $Rows = $null } }
+        if ($null -eq $Rows) { & $say 'read indexes: the waiting indexes could not be read -- nothing changed; the next update looks again'; return [pscustomobject]@{ Queued = @(); Lines = $lines.ToArray() } }
+        $kOf = { param($t, $n) ('{0}|{1}' -f $t, $n).ToLowerInvariant() }
+        $cm = @(); if ($State.PSObject.Properties['ColumnsMissing']) { $cm = @($State.ColumnsMissing) }
+        $waitCopy = 0
+        foreach ($ix in $script:SIReadIndexes) {
+            $k = & $kOf $ix.Table $ix.Name
+            if (@($State.There) -contains $k -or @($State.NoTable) -contains $k -or $cm -contains $k) { continue }
+            # the source waits for its copy: the copy is there (its table) and has not got the index yet
+            if ($ix.Table -ieq $ix.Source) {
+                $ck = & $kOf ($ix.Source + 'Pub') $ix.Name
+                if (@($State.NoTable) -notcontains $ck -and @($State.There) -notcontains $ck) { $waitCopy++; continue }
+            }
+            $row = @($Rows | Where-Object { $_ -and [string]$_.Table -ieq $ix.Table -and [string]$_.Name -ieq $ix.Name })[0]
+            if ($row -and [string]$row.State -in @('waiting', 'paused', 'building')) { continue }
+            if (-not $Estimate) { $Estimate = New-SIIndexBuildEstimator -Invoke $Invoke }
+            $est = $null; try { $est = & $Estimate ([pscustomobject]@{ Table = $ix.Table; Name = $ix.Name }) } catch { $est = $null }
+            $ok = Save-SIIndexBuildRow -Invoke $Invoke -Table $ix.Table -Index $ix.Name -State 'waiting' -Statement $ix.Statement `
+                    -Pages $(if ($est -and $est.Pages) { [long]$est.Pages } else { $null }) -EstMinutes $(if ($est -and $est.Known) { [int]$est.Minutes } else { $null }) `
+                    -Source $(if ($est) { [string]$est.Source } else { '' }) -Why 'a read index: built by the index build job in an idle window; until it is there the read answers the same rows, only slower' -By $By
+            if ($ok) { $queued.Add(('{0} on {1}' -f $ix.Name, $ix.Table)); & $say ('read indexes: {0} on {1} recorded for the index build job' -f $ix.Name, $ix.Table) }
+            else { & $say ('WARNING: read indexes: {0} on {1} could not be recorded -- the next update tries again' -f $ix.Name, $ix.Table) }
+        }
+        $there = @($script:SIReadIndexes | Where-Object { @($State.There) -contains (& $kOf $_.Table $_.Name) }).Count
+        & $say ('read indexes: {0} of {1} there, {2} recorded now for the index build job{3}' -f $there, @($script:SIReadIndexes).Count, $queued.Count,
+                 $(if ($waitCopy) { ('; {0} wait(s) for its published copy''s index first' -f $waitCopy) } else { '' }))
+    } catch { & $say ('WARNING: read indexes: not checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
+    [pscustomobject]@{ Queued = $queued.ToArray(); Lines = $lines.ToArray() }
 }

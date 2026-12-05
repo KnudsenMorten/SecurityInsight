@@ -354,5 +354,5 @@ $part
 "@
 }
 
-# The run-health read and the completeness verdict are the close-loop's own (engine\asset-cmdb\_shared\SI-VulnDesired.ps1:
+# The run-health read and the completeness verdict are the close-loop's own (engine\close-loop\_shared\SI-VulnDesired.ps1:
 # Get-SIVulnRunHealthKql, Test-SIVulnSnapshotComplete) -- loaded, not copied, so "complete" means one thing in Pro.

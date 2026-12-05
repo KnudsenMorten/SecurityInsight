@@ -188,6 +188,7 @@ function Invoke-SIUpdaterLicencePull {
         if (-not $SIRoot) { & $refuse 'this updater image does not carry the licence client'; return (& $done) }
         if (-not (Get-Command -Name Test-SIControlPlaneReason -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-ControlPlaneValues.ps1')) }
         if (-not (Get-Command -Name Test-SILicenceRequestFile -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($SIRoot, 'engine', '_shared', 'SI-LicenceRequest.ps1')) }
+        if (-not (Get-Command -Name Invoke-SIInvardiaRetry -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($SIRoot, 'engine', '_shared', 'SI-InvardiaRetry.ps1')) }
 
         # ---- once per value ----
         if (-not $Store) { & $refuse 'no Pro database is configured on the updater job, so it cannot be done once'; return (& $done) }
@@ -251,6 +252,9 @@ function Invoke-SIUpdaterLicencePull {
             if ($Switch -and -not $Switch.On) { & $refuse 'licence requests are switched off at this install (SI_LicenseRequest_Auto), so Invardia is not asked'; return (& $done) }
             $base = Get-SILicenceRequestBaseUrl -BaseUrl (& $read 'SI_LICENSE_REQUEST_BASE_URL')
             $http = if ($s['Http']) { $s['Http'] } else { { param($u, $b, $t, $k, $i) Invoke-SILicenceRequestHttp -Uri $u -Body $b -Token $t -InstallKey $k -InstallId $i } }
+            # framework UPDATE-RETRY-AFTER-1: the knock and the pull honour 503 / 429 + Retry-After (Invoke-SIInvardiaRetry, loaded
+            # with SI-LicenceRequest.ps1); RetrySleep { param($Seconds) } is the wait (tests; default Start-Sleep)
+            $lpSleep = $s['RetrySleep']
             $tok = ''
             $filed = ($pend -and "$($pend.value)" -ceq $value.Value -and "$($pend.requestId)")
             if ($filed) { $tok = "$(& $s.ReadSecret $script:SIUpdLicPullToken)".Trim(); if ($tok -eq '-') { $tok = '' } }
@@ -260,7 +264,7 @@ function Invoke-SIUpdaterLicencePull {
                 if ($iid -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { & $refuse 'this install has no install id (SI-InstallId) yet -- the licence request step makes it'; return (& $done) }
                 $version = ''; $vf = [IO.Path]::Combine($SIRoot, 'VERSION'); if (Test-Path -LiteralPath $vf) { $version = ([IO.File]::ReadAllText($vf)).Trim() }; if (-not $version) { $version = '0.0.0' }
                 $body = New-SILicenceRequestBody -Version $version -TenantId $tenant -InstallId $iid -Edition $value.Edition -ContactEmail (& $read 'SI_LICENSE_REQUEST_CONTACT_EMAIL')
-                $k = & $http ($base + '/api/licence-requests') $body $null '' (ConvertTo-SIInvardiaInstallId $iid)
+                $k = Invoke-SIInvardiaRetry -Call { & $http ($base + '/api/licence-requests') $body $null '' (ConvertTo-SIInvardiaInstallId $iid) } -Sleep $lpSleep
                 $kj = $null; try { $kj = "$($k.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { }
                 if ([int]$k.Status -notin @(200, 201, 202) -or -not $kj -or -not "$($kj.pullToken)".Trim() -or -not "$($kj.requestId)".Trim()) {
                     & $refuse $(if ([int]$k.Status -eq 0) { "Invardia could not be reached ($($k.Error)) -- the next update files the request" } else { "Invardia answered $([int]$k.Status) to the licence request -- the next update files it again" }) 'failed'
@@ -279,7 +283,7 @@ function Invoke-SIUpdaterLicencePull {
                 } catch { }
             }
             # ---- PULL what Invardia approved (the request's own token) ----
-            $p = & $http ($base + '/api/licence-requests/pull') '{}' $tok
+            $p = Invoke-SIInvardiaRetry -Call { & $http ($base + '/api/licence-requests/pull') '{}' $tok } -Sleep $lpSleep
             $tok = $null
             if ([int]$p.Status -eq 401) { & $clearPending; & $refuse ('Invardia no longer knows request {0} -- the next update files a new one' -f $pend.requestId) 'failed'; return (& $done) }
             $pj = $null; try { $pj = "$($p.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { }

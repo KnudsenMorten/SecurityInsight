@@ -124,7 +124,7 @@ public sealed class GetStartedFactsReader : IGetStartedFactsSource
 }
 
 /// <summary>
-/// Get Started as it stands: the page evaluates it FRESH on every visit (and refreshes the cached copy); the menu's red !
+/// Get Started as it stands: the page evaluates it FRESH on every visit (and refreshes the cached copy); the menu's red count
 /// asks the cached copy (at most <see cref="CacheFor"/> old), so the badge never costs a page its load time and is gone by
 /// itself within a minute of the last required step being done. Nothing is stored anywhere but this in-memory cache.
 /// </summary>

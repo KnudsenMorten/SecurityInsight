@@ -310,20 +310,23 @@ function Get-SILicense {
         if ($null -eq $doc) { $lic.Status = 'Invalid'; $lic.Reason = 'the SI-License secret is neither licence JSON nor base64 of it' }
         Add-Member -InputObject $lic -NotePropertyName Source -NotePropertyValue 'Key Vault secret SI-License' -Force
         Add-Member -InputObject $lic -NotePropertyName Limits -NotePropertyValue (Get-SILicenceLimitsOf -Document $doc -License $lic) -Force
+        # framework 12.6c LICENCE-PRODUCT-SIGNED: the product named INSIDE the signed payload (the verifier just checked these bytes)
+        $null = Set-SILicenceProductStatus -License $lic -Document $doc
     } else {
         $dir = if ("$LicenseDirectory".Trim()) { $LicenseDirectory } else { [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'config') }
         $lic = Get-AitLicense -Directory $dir -TrustedCertsB64 $TrustedCertsB64 -Now $Now
         Add-Member -InputObject $lic -NotePropertyName Source -NotePropertyValue $(if ($lic.Path) { "file $($lic.Path)" } else { 'none' }) -Force
-        # the file is read again for its limits -- and verified again, so a file swapped in between gives none
-        $limits = $null
+        # the file is read again for its limits and its signed product -- and verified again, so a file swapped in between gives none
+        $limits = $null; $pdoc = $null
         if ($lic.Path) {
             try {
                 $fdoc = Get-Content -LiteralPath $lic.Path -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
                 $again = Resolve-AitLicenseStatus -Document $fdoc -TrustedCertsB64 $TrustedCertsB64 -Now $Now
-                if ($again.Status -eq $lic.Status) { $limits = Get-SILicenceLimitsOf -Document $fdoc -License $again }
-            } catch { $limits = $null }
+                if ($again.Status -eq $lic.Status) { $limits = Get-SILicenceLimitsOf -Document $fdoc -License $again; $pdoc = $fdoc }
+            } catch { $limits = $null; $pdoc = $null }
         }
         Add-Member -InputObject $lic -NotePropertyName Limits -NotePropertyValue $limits -Force
+        $null = Set-SILicenceProductStatus -License $lic -Document $pdoc
     }
     if (-not $injected) { $script:SILicenseCache = $lic }
     return $lic
@@ -448,6 +451,76 @@ function Assert-SIFeatureOrSkip {
     return $false
 }
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Framework 12.6c LICENCE-PRODUCT-SIGNED (owner 2026-12-01: "Sign the product inside"): the licence names its PRODUCT inside the
+# SIGNED payload; SecurityInsight accepts only its own. The envelope's 'product' is NOT signed and decides nothing. Kept here,
+# in SI's own catalog -- the shared engine/_shared/AitLicense.ps1 is not changed (isolation rule).
+# ---------------------------------------------------------------------------------------------------------------------
+$script:SILicenceProductCode = 'SecurityInsight'   # Invardia's catalogue licence.product -- compared exactly, case-sensitive
+# Framework 12.6c TRANSITION -- a CODE DEFAULT, never a setting (review round 1, 3.1.81): a licence issued before format
+# revision 2 names no product and is accepted ONLY until Invardia confirms SecurityInsight's live licences were re-issued.
+# Invardia then flips the framework rule, and a SecurityInsight release sets this to $false -- for EVERY install at once. No
+# settings row, no environment variable and no $global: can change it (a customer must not be able to keep or end it).
+$script:SILicenceAcceptLegacyWithoutProduct = $true
+
+function Test-SILicenceAcceptWithoutProduct {
+    <# Framework 12.6c: is a licence that names no product still accepted? THE ONE PLACE the transition is read: the code
+       default set just above (the reference verifier's option of the same meaning). #>
+    [bool]$script:SILicenceAcceptLegacyWithoutProduct
+}
+
+function Get-SILicenceSignedProduct {
+    <# PURE. The 'product' INSIDE the signed payload (payloadB64) of a licence document -- never the envelope's field. Call it
+       only for a document whose signature verified. Returns @{ Present; Product } (Present false: the payload names none). #>
+    param([AllowNull()][object]$Document)
+    $r = [pscustomobject]@{ Present = $false; Product = '' }
+    if ($null -eq $Document -or -not $Document.PSObject.Properties['payloadB64']) { return $r }
+    $p = $null
+    try { $p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("$($Document.payloadB64)")) | ConvertFrom-Json -ErrorAction Stop } catch { return $r }
+    if ($null -ne $p -and $p.PSObject.Properties['product'] -and $null -ne $p.product -and "$($p.product)" -ne '') { $r.Present = $true; $r.Product = "$($p.product)" }
+    $r
+}
+
+function Get-SILicenceProductProblem {
+    <# PURE apart from the transition setting. Why this licence is not SecurityInsight's ('' = it is, or its product was not
+       read). The signed product present and not exactly 'SecurityInsight' -> "this licence is for <product>"; absent -> accepted
+       while Test-SILicenceAcceptWithoutProduct is on, else refused. #>
+    param([AllowNull()][object]$License)
+    if ($null -eq $License -or -not $License.PSObject.Properties['ProductPresent']) { return '' }
+    # the signed payload could not be read again (a config file that failed its second read): unknown, never "names no product"
+    if ($License.PSObject.Properties['ProductUnread'] -and [bool]$License.ProductUnread) { return '' }
+    if ([bool]$License.ProductPresent) {
+        if ("$($License.Product)" -cne $script:SILicenceProductCode) { return ('this licence is for {0}' -f $License.Product) }
+        return ''
+    }
+    if (Test-SILicenceAcceptWithoutProduct) { return '' }
+    'this licence does not name its product (it was issued before licences named it): ask Invardia support for a re-issued licence'
+}
+
+function Set-SILicenceProductStatus {
+    <#
+        Adds Product / ProductPresent / ProductProblem to a verifier result (Resolve-AitLicenseStatus / Get-AitLicense), reading
+        the product from the SIGNED payload of -Document only when the signature verified (status not Invalid / Missing). A
+        licence for another product -- or, after the transition, one naming none -- becomes Invalid with that reason: every
+        Pro gate refuses it, free behaviour is never gated (framework 12.6c). Returns the same object.
+    #>
+    param([Parameter(Mandatory)][object]$License, [AllowNull()][object]$Document)
+    $sp = [pscustomobject]@{ Present = $false; Product = '' }
+    $verified = "$($License.Status)" -notin @('Invalid', 'Missing')
+    if ($verified) { $sp = Get-SILicenceSignedProduct -Document $Document }
+    Add-Member -InputObject $License -NotePropertyName Product -NotePropertyValue ([string]$sp.Product) -Force
+    Add-Member -InputObject $License -NotePropertyName ProductPresent -NotePropertyValue ([bool]$sp.Present) -Force
+    # review round 1 (LOW 5): a verified licence whose document is not at hand (the config file's second read failed) is
+    # UNREAD for its product -- said as "could not be read", and it never costs Pro (not "names no product")
+    $unread = ($verified -and $null -eq $Document)
+    Add-Member -InputObject $License -NotePropertyName ProductUnread -NotePropertyValue $unread -Force
+    if ($unread) { Add-Member -InputObject $License -NotePropertyName ProductNote -NotePropertyValue 'the licence file could not be read again for the product it names -- checked on the next read' -Force }
+    $problem = if ($verified) { Get-SILicenceProductProblem -License $License } else { '' }
+    Add-Member -InputObject $License -NotePropertyName ProductProblem -NotePropertyValue $problem -Force
+    if ($problem) { $License.Status = 'Invalid'; $License.Reason = $problem }
+    $License
+}
+
 function Test-SILicenseForInstall {
     <#
       PURE (#173). May this licence be INSTALLED? Checked by setup\Set-SILicense.ps1 before anything is written,
@@ -459,17 +532,25 @@ function Test-SILicenseForInstall {
           old features[] installs; feature ids SecurityInsight does not have are a NOTE, never a refusal. (The first
           licence issued granted 'SI.ServiceNow' / 'SI.Correlation' -- under the edition rule its sku Pro covers SI.)
         * when it is bound to tenants and the tenant is known, this tenant must be one of them.
+        * framework 12.6c LICENCE-PRODUCT-SIGNED: the product inside the SIGNED payload (Get-SILicense records it) is exactly
+          'SecurityInsight' -- another product is refused with "this licence is for <product>"; none is accepted during the
+          transition (Test-SILicenceAcceptWithoutProduct). -Document: the licence document, when the caller has it and the
+          licence object did not come from Get-SILicense.
       Returns @{ Ok; Problems; Notes; Edition; Summary }.
     #>
     param(
         [Parameter(Mandatory)][object]$License,          # Get-SILicense / Resolve-AitLicenseStatus output
         [AllowEmptyCollection()][string[]]$KnownFeatures = @(),
-        [AllowNull()][string]$TenantId
+        [AllowNull()][string]$TenantId,
+        [AllowNull()][object]$Document
     )
     $problems = New-Object System.Collections.Generic.List[string]
     $notes = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $Document -and -not $License.PSObject.Properties['ProductPresent']) { $null = Set-SILicenceProductStatus -License $License -Document $Document }
     $st = "$($License.Status)"
-    if ($st -notin 'Valid', 'Grace', 'NotYetValid') { $problems.Add(("the licence does not verify: {0} ({1})" -f $st, $License.Reason)) }
+    $prodProblem = "$(if ($License.PSObject.Properties['ProductProblem'] -and "$($License.ProductProblem)") { $License.ProductProblem } elseif ($st -notin 'Invalid', 'Missing') { Get-SILicenceProductProblem -License $License })"
+    if ($prodProblem) { $problems.Add($prodProblem) }
+    elseif ($st -notin 'Valid', 'Grace', 'NotYetValid') { $problems.Add(("the licence does not verify: {0} ({1})" -f $st, $License.Reason)) }
     $feats = @($License.Features | Where-Object { $_ } | ForEach-Object { "$_".Trim() })
     $edition = Get-SILicenceEdition -License $License
     $addOns = @($script:SIFeatureCatalog | Where-Object { [bool]$_.AddOn } | ForEach-Object { "$($_.Name)" })

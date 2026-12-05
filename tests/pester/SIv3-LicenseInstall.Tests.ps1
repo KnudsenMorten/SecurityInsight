@@ -19,9 +19,14 @@ BeforeAll {
 }
 
 Describe 'Test-SILicenseForInstall -- what may be installed' {
-    It 'the catalog is what the check compares against (correlation + servicenow-connector)' {
-        $script:Known | Should -Contain 'correlation'
+    It 'the catalog is what the check compares against: the paid features Get-SIFeatureCatalog lists (correlation is Community since 2026-10-27)' {
+        # read from the catalog itself, never a literal list -- a feature moving between editions changes no test here
+        $paid = @(Get-SIFeatureCatalog | Where-Object { Test-SIFeatureIsPaid -Feature $_.Name } | ForEach-Object { $_.Name })
+        $paid.Count | Should -BeGreaterThan 0
+        foreach ($f in $paid) { $script:Known | Should -Contain $f }
         $script:Known | Should -Contain 'servicenow-connector'
+        $script:Known | Should -Not -Contain 'correlation' -Because 'correlation is Community (owner 2026-10-27): no licence gates it'
+        (Test-SIFeatureAvailable -Feature 'correlation' -License $null).Edition | Should -Be 'Free'
     }
     It 'a valid licence for known features installs' {
         (Test-SILicenseForInstall -License (New-Status) -KnownFeatures $script:Known).Ok | Should -BeTrue

@@ -41,10 +41,12 @@ step's log, and (for a batch) in `u_si_reason` of the staging status table. Each
 | `No REST Insert Multiple record for …` / `matches the columns by LABEL` / `has no column mapping` | Rows would land empty | Add the REST Insert Multiple record with Column mappings = Column name |
 | `The column mapping could not be read:` | No `import_admin` (a warning) | Grant it, or check the mapping by hand |
 | `the column … is missing in …: its values would be lost` | A column is missing, a contract column too; the push is held | Add the column |
-| `value(s) of … are longer than the column` | A column is too short; the push is held | Make it as long as the schema says |
+| `the column … (on by default) is not in …: it is not sent until the column is added` | A remediation task or link column that is on by default is not in your table (a warning). The rows go without it | Add the column if you want its values |
+| `value(s) of … are longer than the column` / `their rows are held, the rest is sent` / `held in part:` | A column is too short. Only the rows with such a value are held; the rest is sent | Make it as long as the schema says; the held rows go once the column is wider |
 | `the column … of … is not sent by SecurityInsight` | A column of yours SecurityInsight does not fill (information) | Nothing |
-| `held, nothing was sent` / `held, nothing more was sent` | The check found one of the problems above; the batch ends `held` | Fix it; every record goes in the next batch |
-| `the rows reached … EMPTY` | The first call's rows arrived empty: mapping by label | Add the REST Insert Multiple record; nothing more was sent |
+| `held, nothing was sent` / `held, nothing more was sent` | The check found one of the problems above that holds the push; the batch ends `held`, and the hold alert mail goes out | Fix it; every record goes in the next batch |
+| `the rows reached … EMPTY` | The rows of a call arrived empty: mapping by label. The push stops, and the hold alert mail goes out | Add the REST Insert Multiple record with Column mappings = Column name; the rest goes on the next run |
+| `the row SecurityInsight sent (…) is not in import set …` | The read-back did not find the row SecurityInsight sent, by its own key, although the other rows of the call landed. Not a column mapping problem. The push stops, and the hold alert mail goes out | Check the business rules and data policies on the staging table, and the length of the key columns; the rest goes on the next run |
 | `is a ServiceNow record table, not a staging table` / `is not an import set table` / `is not a ServiceNow table name` / `no staging table is configured` | The table setting names a record table, a non-`u_`/`x_` table, or nothing | Set the import set table's name |
 
 ### The staging status table and batches
@@ -114,6 +116,15 @@ lowest-priority source for the rest.
 rules' decision. The proposed CIs report lists the assets no CMDB CI matches.
 
 **What if a push is sent twice?** Your transform coalesces on the keys, so a row sent twice updates the same record.
+
+**Which keys do the remediation task tables coalesce on?** Tasks on `u_si_task_id`, task links on `u_si_task_id` +
+`u_vulnerability`. Never on `u_si_correlation_id`: on those rows it is the CI key, or the asset's key for an asset that
+is not a CI. With the correlation id as key, a row sent again would create a second record.
+
+**Who hears about a held push?** When a push is held as a whole, or stops while sending, an alert mail goes out at once
+to the safety-check mail recipients and to the addresses in the setting *ServiceNow hold alert recipients*. It names the
+table and what to fix. One mail per episode; the next push that goes through clears it. Ask your SecurityInsight admin to
+add your ServiceNow team there.
 
 **Why do closed items close as something other than Remediated?** Because only an absence on an asset SecurityInsight
 saw, over complete runs, is evidence of a fix. Every other reason is bookkeeping and must not count as fixed.

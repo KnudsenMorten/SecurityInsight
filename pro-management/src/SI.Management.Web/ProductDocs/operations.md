@@ -8,6 +8,9 @@ anything that needs a person says so in plain words.
 
 ![What runs and when: the pipeline runner every 5 minutes, the Invardia support link every 15 minutes and the configuration backup at 18:00 UTC on their own timers; the updater at 18:30 and the daily pipeline at 19:00 in the local time of the install's region, with its stages Collect, Correlate and Deliver; the updater and the pipeline never run at the same time](images/daily-schedule.png)
 
+The drawing shows the evening. The updater also checks at 08:30, and a security image check runs every 15 minutes; see
+the table below.
+
 | Component | What it does | When |
 |---|---|---|
 | The pipeline job | Starts the daily run and follows each step to its end: Collect, Correlate, Deliver. See [The daily pipeline](pipeline). | Daily at the time you chose (default 19:00 in the local time of the install's Azure region; Danish time when the region is not known) |
@@ -20,7 +23,8 @@ anything that needs a person says so in plain words.
 | The pipeline runner | Starts the daily pipeline at its time and each step when it is due; follows a running step. | Every 5 minutes |
 | The Invardia support link | Sends SecurityInsight's health and run results to Invardia support, so support can see problems and updates can roll out. See [The Invardia support link](#the-invardia-support-link). | Every 15 minutes (it sends at most once per half hour) |
 | Configuration backup | A daily backup of every configuration record you made, in the SecurityInsight database; kept 90 days by default. | Daily, 18:00 UTC |
-| The updater | Keeps the install on its update ring. See [Updates and upgrades](upgrade). | Daily, 18:30 in the local time of the install's Azure region (Danish time when the region is not known) |
+| The updater | Keeps the install on its update ring. See [Updates and upgrades](upgrade). A running pipeline run is never stopped: the update waits until the run has ended. | Twice a day, at 18:30 and at 08:30 in the local time of the install's Azure region (Danish time when the region is not known). The 08:30 check can install a release during working hours; the web app is then briefly unavailable while it restarts. |
+| The security image check | Asks whether your update ring has a newer security update of SecurityInsight's images, and applies it at once without stopping a run that is going. A feature release is never applied by this check; it waits for the updater. The one exception is an update marked urgent for your installation: the check then stops the run that is going, installs the update, reads the new version back and starts a full run. An installation whose updates are switched off is not updated and says so. | Every 15 minutes |
 | The web app and MCP server | Views, settings, approvals; the MCP server answers read-only questions from MCP clients inside the installation (on a new installation it is closed to the internet). | Always on (the web app scales to zero) |
 
 ## Where you watch it
@@ -36,6 +40,10 @@ anything that needs a person says so in plain words.
 Every page of the web app carries one line per source that is running on an older collection, with the time that data
 is from. Excel exports and data mails carry the same sentence.
 
+When no new data has been published for 36 hours (the setting *Warn when the newest complete data is older than*), a
+warning appears at the top of every page for Admins, with the last run's result, and on the Home page and the wall
+board for readers. It is a warning only: nothing is held or stopped by it.
+
 ## Mails
 
 Every mail SecurityInsight sends has one subject format:
@@ -48,8 +56,11 @@ identities may send from and nothing else, or through your own SMTP relay.
 
 ## What SecurityInsight does by itself
 
-- **Sizing.** Every job is sized for your tenant (2 CPU / 4 GiB, from 5,000 objects 4 CPU / 8 GiB) at install and again
-  on every update. A job that ran out of memory goes up one size on the next update.
+- **Sizing.** One rule sizes the jobs, the web app and the databases, at install and again on every update. The heavy
+  jobs (collections, the CI build, Risk Analysis and the data jobs) start at 2 CPU / 4 GiB, or 4 CPU / 8 GiB from 5,000
+  objects. The short 5- and 15-minute jobs run at 0.5 CPU / 1 GiB, the web app at 1 CPU / 2 GiB. A job that ran out of
+  memory, or came close to its limit, is one step larger on its next run, by itself. A job is lowered one step only
+  after seven quiet runs, and a large tenant's heavy jobs are never lowered. A size you set yourself always stays, except that a job that ran out of memory is raised one step.
 - **Run limits.** SecurityInsight chooses no run limit: every engine job gets the longest one Azure accepts (7 days).
   A step that runs long is reported once ("no sign of progress for 2 hours") and keeps running; a step stopped at its
   limit is given the longest limit and started again once in the same run.
@@ -62,6 +73,14 @@ identities may send from and nothing else, or through your own SMTP relay.
   followed, never started twice.
 - **A failed step costs only what depends on it.** Steps that work on stored data still run; nothing is closed, no
   ticket changed and no mail sent because a step failed.
+- **Findings kept.** The newest 3 complete collections keep all their findings (the setting *Collections kept with all
+  their findings*, never fewer than 2); older ones keep only their totals for the trends. While the database is 70 %
+  full or more, one fewer is kept each run, with a warning. Clean-up of older data runs between runs, in small steps
+  that stop as soon as a run starts. A run you asked for always starts before background clean-up.
+- **The finding history is off by default.** SecurityInsight keeps no second copy of the findings beside the stored
+  findings, so the data sync spends no time on it. Every page, export, connector and mail reads the stored findings.
+  Support can switch the history on for a diagnosis (the setting *Keep the finding history*); a history kept by an
+  earlier release is removed between runs.
 - **The first run of a new install** shows nothing before the assets are built whole, then the merged assets, then the
   findings. A failed step is started again up to two times.
 

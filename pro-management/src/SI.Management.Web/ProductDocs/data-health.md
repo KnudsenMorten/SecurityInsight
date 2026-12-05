@@ -4,7 +4,7 @@ SecurityInsight checks its own data every day. It asks the sources again for a r
 compares the answers with what it stored. While the data is not healthy, nothing leaves SecurityInsight: no ticket is
 closed, nothing is handed to your CMDB or ServiceNow, no tag is written. Releases to other customers wait as well.
 
-![Check, hold and release: a safety check holds, refuses or stops a step that would do damage and records an event; the next good run clears it, or an Admin releases the held set once. The daily data health check turns Unhealthy after three anomalous days, then every data-out channel plans and reports only until one good day](images/guards-data-health.png)
+![Check, hold and release: a safety check holds, refuses or stops a step that would do damage and records an event; the next good run clears it, or a SuperAdmin releases the held set once. The daily data health check turns Unhealthy after three anomalous days, then every data-out channel plans and reports only until one good day](images/guards-data-health.png)
 
 ## What is checked
 
@@ -20,13 +20,21 @@ Every day, inside the verification job, as the engine identity and read only:
 | Vulnerabilities | Defender for Endpoint, for the sampled devices | Present in the newest complete Risk Analysis | 5 % |
 | Risk Analysis, per report with vulnerability findings | The same answers | Matched, missing and extra findings | 3 % |
 
-**The sample.** 10 % of a source's records, at least 50, all of them when there are 50 or fewer, picked at random every
-day, so it is never the same records. A record the source created after the newest collection is not asked about. A
-source that could not be read in full counts as *not checked*, never as healthy.
+**The count.** For every source, SecurityInsight compares how many records the source holds with how many the newest
+collection holds. What the source holds and SecurityInsight does not counts as *missing*.
+
+**The sample.** A fixed sample of 50 records per source (all of them when there are 50 or fewer), picked at random every
+day, so it is never the same records. Each sampled record is read again from the source and its key fields are
+compared. The sample does not grow with your tenant; the count does the scaling. A record the source created after the
+newest collection is not asked about. What differs only because the source changed after the collection (for example a
+vulnerability fixed since) is counted and shown separately, never against the margin. A source that could not be read
+in full counts as *not checked*, never as healthy.
 
 **The margin.** A source or report is *anomalous* when more records differ than its margin allows:
-`allowed = max(minimum, floor(checked x percent / 100))`, with a minimum of 5. An Admin can change every margin in
-*Settings*.
+`allowed = max(minimum, floor(checked x percent / 100))`, with a minimum of 5. When the sample covers every record of a
+source, missing and differing records are judged together. For a larger source, the missing records are judged against
+the margin of the source's count, and the differing ones against the margin of the sample. An Admin can change every
+margin in *Settings*.
 
 ## The states
 

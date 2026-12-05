@@ -12,7 +12,8 @@
                        rows are untouched; every reader of run health filters on Phase == 'End');
       (b) AUDIT        one AUDIT-1 event 'guard.event.trip' on the Pro database's audit trail (Pro only: needs the database);
       (c) MAIL         one mail per guard per run to SI_GuardMail_To (else the install's report recipients, MailTo; else the
-                       Pro SuperAdmins), through the Risk Analysis relay settings and transports. ON by default
+                       Pro SuperAdmins; a guard listed in Get-SIGuardExtraMailSettings also mails its own setting's
+                       addresses, in addition), through the Risk Analysis relay settings and transports. ON by default
                        (SI_GuardMail_Enabled). DE-DUPLICATED: a guard that keeps tripping mails again only after 24 hours,
                        and that mail says "still tripping (N times)". The trip state lives in the Pro database
                        (cfg.GuardState) when there is one, else in a small file (%ProgramData%\SecurityInsight\guards);
@@ -262,19 +263,42 @@ function Split-SIGuardAddresses {
     $out.ToArray()
 }
 
+function Get-SIGuardExtraMailSettings {
+    <#
+        PURE. The guards whose mail ALSO goes to the addresses of their own setting, IN ADDITION to the normal guard recipients
+        (owner 2026-12-03: a held ServiceNow push was silent for a week). Guard id -> setting name. Every other guard: none.
+    #>
+    @{ 'dataout.servicenow.push-held' = 'SI_ServiceNowHoldMail_To' }
+}
+
 function Get-SIGuardMailRecipients {
     <#
         PURE. Who the guard mails go to: SI_GuardMail_To, else the install's report recipients (MailTo), else the Pro
-        SuperAdmins' mail addresses (-SuperAdminMails). Returns @{ To; Source }.
+        SuperAdmins' mail addresses (-SuperAdminMails). Returns @{ To; Source; Extra }.
+        -GuardId: a guard listed in Get-SIGuardExtraMailSettings also mails the addresses of its own setting, added to the
+        recipients above (each address once; Extra names them). Without -GuardId, or for any other guard, Extra is empty and
+        the answer is exactly as before.
     #>
-    param([System.Collections.IDictionary]$Globals, [AllowNull()][string[]]$SuperAdminMails)
+    param([System.Collections.IDictionary]$Globals, [AllowNull()][string[]]$SuperAdminMails, [string]$GuardId)
+    $extra = @()
+    if ($GuardId) {
+        $xs = (Get-SIGuardExtraMailSettings)[$GuardId]
+        if ($xs) { $extra = @(Split-SIGuardAddresses (Get-SIGuardSetting -Name $xs -Globals $Globals)) }
+    }
+    $with = {
+        param([string[]]$base, [string]$src)
+        $all = New-Object System.Collections.Generic.List[string]
+        foreach ($a in @($base) + @($extra)) { if ($a -and -not ($all -contains $a)) { $all.Add($a) } }
+        $added = @($extra | Where-Object { @($base) -notcontains $_ })
+        [pscustomobject]@{ To = $all.ToArray(); Source = $src; Extra = $added }
+    }
     $to = @(Split-SIGuardAddresses (Get-SIGuardSetting -Name 'SI_GuardMail_To' -Globals $Globals))
-    if ($to.Count) { return [pscustomobject]@{ To = $to; Source = 'SI_GuardMail_To' } }
+    if ($to.Count) { return (& $with $to 'SI_GuardMail_To') }
     $to = @(Split-SIGuardAddresses (Get-SIGuardSetting -Name 'MailTo' -Globals $Globals))
-    if ($to.Count) { return [pscustomobject]@{ To = $to; Source = 'MailTo' } }
+    if ($to.Count) { return (& $with $to 'MailTo') }
     $to = @(Split-SIGuardAddresses $SuperAdminMails)
-    if ($to.Count) { return [pscustomobject]@{ To = $to; Source = 'SuperAdmins' } }
-    [pscustomobject]@{ To = @(); Source = '' }
+    if ($to.Count) { return (& $with $to 'SuperAdmins') }
+    & $with @() ''
 }
 
 function Get-SIGuardSmtp {
@@ -936,13 +960,18 @@ function Resolve-SIGuardHealOutcomesSwitch {
     [pscustomobject]@{ On = ($rn -ge 0 -and @($ConfirmedRings) -contains $rn); Setting = 'auto'; Reason = "$name is auto (confirmed rings: $(if (@($ConfirmedRings).Count) { @($ConfirmedRings) -join ', ' } else { 'none' }))" }
 }
 
+# 3.1.77 (review round 1): the guards whose Outcome 'held' means the WHOLE step was held, whatever its count of items -- the
+# report to Invardia says 'held' (a ticket) even when no row count is known. A function, so it exists in whatever script calls it.
+function Get-SIGuardWholeStepHolds { , @('dataout.servicenow.push-held') }
+
 function ConvertTo-SIGuardWireOutcome {
     <# PURE. The receiver's GuardOutcome (halted | refused | held | skipped | warning -- GUARD-1.3). A trip that HELD
        NOTHING -- SI's own 'warning' (a licence in grace, a report that lost findings), or a 'held' with no held count --
        travels as 'warning': recorded and shown, no ticket, no release-health alert. 'held' is kept for a trip that
-       really held something (HeldCount > 0). #>
-    param([Parameter(Mandatory)][string]$Outcome, [long]$HeldCount = 0)
-    if ($Outcome -eq 'held' -and $HeldCount -le 0) { return 'warning' }
+       really held something (HeldCount > 0) -- or for a guard whose 'held' IS a whole step held (Get-SIGuardWholeStepHolds,
+       -GuardId): a ServiceNow push held before a row was read has no row count, and is still held (3.1.77). #>
+    param([Parameter(Mandatory)][string]$Outcome, [long]$HeldCount = 0, [string]$GuardId)
+    if ($Outcome -eq 'held' -and $HeldCount -le 0 -and -not ($GuardId -and (Get-SIGuardWholeStepHolds) -contains $GuardId)) { return 'warning' }
     if ((Get-SIGuardWire).Outcomes -contains $Outcome) { return $Outcome }
     throw ("'{0}' is not a guard outcome" -f $Outcome)
 }
@@ -978,7 +1007,7 @@ function New-SIGuardTelemetryRecord {
     foreach ($k in 'Edition', 'Hosting', 'RuntimeIdentity', 'LicenceState') { $val = "$($Context.$k)".Trim(); if ($val) { $r[$k] = $val } }
     if ([string]$Event.Job) { $r.Job = [string]$Event.Job }
     $r.GuardId      = $gid
-    $r.GuardOutcome = ConvertTo-SIGuardWireOutcome -Outcome ([string]$Event.Outcome) -HeldCount ([long]$Event.HeldCount)
+    $r.GuardOutcome = ConvertTo-SIGuardWireOutcome -Outcome ([string]$Event.Outcome) -HeldCount ([long]$Event.HeldCount) -GuardId ([string]$Event.GuardId)
     $r.Severity     = [string]$Event.Severity
     $r.Area         = [string]$Event.Area
     $r.Measured     = [pscustomobject]$measured
@@ -1183,7 +1212,7 @@ function Send-SIGuardEvent {
         # still mailed and reported -- with "inside a range the owner accepted" -- so held data is never silent.
         $acceptedHold = $false
         if ($accepted) {
-            $wireOc = 'warning'; try { $wireOc = ConvertTo-SIGuardWireOutcome -Outcome ([string]$ev.Outcome) -HeldCount ([long]$ev.HeldCount) } catch { $wireOc = 'held' }
+            $wireOc = 'warning'; try { $wireOc = ConvertTo-SIGuardWireOutcome -Outcome ([string]$ev.Outcome) -HeldCount ([long]$ev.HeldCount) -GuardId ([string]$ev.GuardId) } catch { $wireOc = 'held' }
             if ($wireOc -ne 'warning') {
                 $acceptedHold = $true
                 $note = 'This version is inside a range the owner accepted ({0}), but this run still held or stopped something, so it is mailed and reported as usual.' -f [string](Get-SIGuardField $accepted 'AcceptedBy')
@@ -1205,10 +1234,12 @@ function Send-SIGuardEvent {
         else {
             try {
                 $admins = @()
-                $rcp = Get-SIGuardMailRecipients -Globals $Globals
-                if (-not @($rcp.To).Count -and $hasTables) {
+                # a guard with recipients of its own (Get-SIGuardExtraMailSettings) mails them IN ADDITION: the SuperAdmins are
+                # still the fallback when the normal recipients are empty (Source '')
+                $rcp = Get-SIGuardMailRecipients -Globals $Globals -GuardId $ev.GuardId
+                if (-not [string]$rcp.Source -and $hasTables) {
                     try { $admins = @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { [string]$_.Mail }) } catch { }
-                    $rcp = Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails $admins
+                    $rcp = Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails $admins -GuardId $ev.GuardId
                 }
                 $mailTo = @($rcp.To)
                 $tag = Get-SIGuardTenantTag -Globals $Globals
@@ -1427,7 +1458,7 @@ function Invoke-SIGuardOutbox {
                     elseif (-not $trip.Mail) { $mailState = 'deduped' }
                     elseif ($DryRun) { $mailState = 'pending' }
                     else {
-                        $rcp = Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { [string]$_.Mail })
+                        $rcp = Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { [string]$_.Mail }) -GuardId ([string]$ev.GuardId)
                         $to = @($rcp.To)
                         if (-not $to.Count) { $mailState = 'no-recipients' }
                         else {

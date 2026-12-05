@@ -58,7 +58,7 @@ $siRoot = Split-Path -Parent (Split-Path -Parent $here)
 . (Join-Path $siRoot 'engine\_shared\SI-V3Snapshot.ps1')
 . (Join-Path $siRoot 'engine\_shared\SI-KqlError.ps1')
 # The completeness verdict is the close-loop's own (Get-SIVulnRunHealthKql, Test-SIVulnSnapshotComplete).
-. (Join-Path $siRoot 'engine\asset-cmdb\_shared\SI-VulnDesired.ps1')
+. (Join-Path $siRoot 'engine\close-loop\_shared\SI-VulnDesired.ps1')
 . (Join-Path $here '_shared\SI-DataKql.ps1')
 . (Join-Path $here '..\_shared\data-sql\SI-DataModel.ps1')
 . (Join-Path $here '..\_shared\data-sql\SI-DataSql.ps1')
@@ -218,7 +218,7 @@ try {
 # same store as the vulnerability connector's held closes. No store = holds stay holds (said once).
 $releaseStore = $null
 try {
-    if (-not (Get-Command -Name New-SIVulnReleaseStore -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\asset-cmdb\_shared\SI-VulnRelease.ps1') }
+    if (-not (Get-Command -Name New-SIVulnReleaseStore -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\close-loop\_shared\SI-VulnRelease.ps1') }
     $relInvoke = if ($guardCommon.Invoke) { $guardCommon.Invoke } else { $invoke }
     $releaseStore = New-SIVulnReleaseStore -Invoke $relInvoke
 } catch { Write-DataWarn ("release   : held collections cannot be offered for release -- {0}" -f $_.Exception.Message) }

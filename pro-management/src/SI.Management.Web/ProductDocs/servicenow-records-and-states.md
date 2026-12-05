@@ -22,8 +22,9 @@ columns are on [ServiceNow staging tables and columns](servicenow-columns); the 
 
 ## The actions on the push
 
-Every sync sends the full scoped state of each output, one row per record, each with `u_action`. The action comes from
-what the record is in SecurityInsight now and what your instance last received for it in a complete batch:
+Every sync sends the full scoped state of the CI and vulnerable item outputs, one row per record, each with `u_action`.
+The action comes from what the record is in SecurityInsight now and what your instance last received for it in a
+complete batch:
 
 | `u_action` | When | What your importer does |
 |---|---|---|
@@ -196,6 +197,20 @@ The SQL vulnerability connector (hand-off database) also holds a record while th
 the CI is `not-seen`, while the collection scope leaves the asset out, while every source of the asset failed, while a
 twin record waits for its re-key, and while a run is halted by a safety limit.
 
+## Remediation tasks and their links
+
+A task is one thing to do on one CI; its links name the findings it resolves (see
+[Remediation tasks](servicenow-columns#remediation-tasks-vimportremediationtask-task-staging-table)). A task or a link is
+sent when its values change, with `u_action`, `u_row_hash` and the batch columns.
+
+- **Keys.** Coalesce a task on `u_si_task_id` and a link on `u_si_task_id` + `u_vulnerability`. Never coalesce either on
+  `u_si_correlation_id`: on these rows it is the CI key, or the asset's key for an asset that is not a CI.
+- **Open or closed.** `u_state` says it. A closed task carries `u_close_reason` and `u_closed_at`: fixed, exempted, asset
+  retired, report changed, task changed or out of scope. Only *fixed* means the work was done.
+- **Reopened.** A reopened task lists `u_close_reason` and `u_closed_at` in `u_si_cleared`: clear them.
+- **Out of scope.** A task once sent is always sent again in its final state. A task that leaves the scope arrives
+  closed, reason *out of scope*; it never just stops arriving.
+
 ## Tags
 
 Hand-off database only.
@@ -288,7 +303,8 @@ own also hashes the owner and the department. Compare hashes within one route on
 ### Re-sent rows
 
 Every row can arrive more than once: every sync sends the full state, a failed call is tried again, and the rows of a
-batch that did not complete go again in the next batch. Coalescing on the keys makes this safe.
+batch that did not complete go again in the next batch. Coalescing on the keys makes this safe. A row held because a
+value is longer than its column in your table is not in the batch; it comes once the column is wider.
 
 ### Duplicates
 

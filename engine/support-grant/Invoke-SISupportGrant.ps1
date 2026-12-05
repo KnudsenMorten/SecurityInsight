@@ -69,6 +69,9 @@ $remove = { param($m) Remove-SIQueueMessage -Account $account -Queue $queue -Mes
 # support-access: it sends at once, outside the half hour's claim, with the state read from the install). Never fails the job.
 $report = {
     param($Event)
+    # #1540 (framework SUPPORT-ACCESS-1 point 3): the session this job opened / closed, recorded in the Pro database FIRST, so
+    # the extra heartbeat below already carries it in SupportSessions. Never fails the job.
+    try { $sl = Save-SISupportSessionEvent -Invoke (@($dbs.Values)[0]) -Event $Event; if ($sl) { & $say 'INFO' $sl } } catch { & $say 'INFO' ('support sessions: the record could not be written ({0})' -f $_.Exception.Message) }
     try {
         $hb = Start-SISupportAccessHeartbeat
         if ($hb.Started) { & $say 'INFO' ('support access: the heartbeat is sent now, so Invardia sees the change ({0})' -f $(if ($hb.Execution) { $hb.Execution } else { 'started' })) }

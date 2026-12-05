@@ -70,9 +70,11 @@ function Read-SIUpdaterForceSignal {
     <#
         Asks Invardia's update-now signal (the heartbeat's own GET, engine\_shared\SI-UpdateNowSignal.ps1) with this install's
         key. @{ Signal (ConvertFrom-SIUpdateNowSignal's shape with Force / ForceReason, or $null); Why }. Never throws.
-        -Http { param($Uri, $AccessCode) } -> @{ Status; Body } (tests; default Invoke-SIUpdateNowSignalHttp).
+        -Http { param($Uri, $AccessCode) } -> @{ Status; Body } (tests; default Invoke-SIUpdateNowSignalHttp). A 503 / 429 is
+        asked again after Retry-After (at most 120 s; 30 s without one), at most 3 attempts (Invoke-SIInvardiaRetry, engine\_shared\
+        SI-InvardiaRetry.ps1); -Sleep { param($Seconds) } is the wait (tests; default Start-Sleep).
     #>
-    param([AllowEmptyString()][string]$InstallKey, [AllowNull()]$Ring, [AllowEmptyString()][string]$BaseUrl = '', [scriptblock]$Http)
+    param([AllowEmptyString()][string]$InstallKey, [AllowNull()]$Ring, [AllowEmptyString()][string]$BaseUrl = '', [scriptblock]$Http, [scriptblock]$Sleep)
     try {
         if ("$InstallKey".Trim() -notmatch '^inv-') { return [pscustomobject]@{ Signal = $null; Why = 'no install key' } }
         # the heartbeat's signal reader, loaded HERE (this function's own scope) -- the updater never carries it beside its own
@@ -88,7 +90,7 @@ function Read-SIUpdaterForceSignal {
             if (Get-Module -Name Pester) { return [pscustomobject]@{ Signal = $null; Why = 'a test session never asks Invardia' } }
             $Http = { param($Uri, $AccessCode) Invoke-SIUpdateNowSignalHttp -Uri $Uri -AccessCode $AccessCode -ETag '' }
         }
-        $ans = & $Http $uri "$InstallKey".Trim()
+        $ans = Invoke-SIInvardiaRetry -Call { & $Http $uri "$InstallKey".Trim() } -Sleep $Sleep
         $code = if ($ans) { [int]$ans.Status } else { 0 }
         if ($code -lt 200 -or $code -ge 300) { return [pscustomobject]@{ Signal = $null; Why = $(if ($code) { "HTTP $code" } else { 'no answer' }) } }
         [pscustomobject]@{ Signal = (ConvertFrom-SIUpdateNowSignal -Body $ans.Body); Why = '' }

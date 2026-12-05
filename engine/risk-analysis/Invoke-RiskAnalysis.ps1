@@ -332,7 +332,7 @@ function Send-RARunHealthEnd {
     # SUP-2026-00322: the reports held ON PURPOSE (#901) are named as information, not as incomplete, and a run whose ONLY
     # partial cause is such a hold reports 'success' to Invardia (no report-incomplete class, no fix request).
     # 🔒 THE EXIT REASON STAYS PARTIAL for them: the per-report freeze of the closes is reached ONLY through it.
-    # Test-SIVulnSnapshotComplete (asset-cmdb\_shared\SI-VulnDesired.ps1) reads a 'success' run as complete, and then
+    # Test-SIVulnSnapshotComplete (close-loop\_shared\SI-VulnDesired.ps1) reads a 'success' run as complete, and then
     # Invoke-SIVulnLoop.ps1 and Test-SIDataFindingCollectionComplete (pro-data\_shared\SI-DataCiLifecycle.ps1) never read
     # sidata.RaReportStatus (Resolve-SIReportScopedComplete): FrozenReports would be empty and a held report's absent
     # findings could close. So only the presentation changes here; the run-health record keeps the exit as before.

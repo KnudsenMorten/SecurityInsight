@@ -16,7 +16,7 @@ namespace SI.Management.Web.Pages.Admin;
 /// its card -- the settings it needs (the Settings page's editor, saved through the same <see cref="SettingsSaver"/>),
 /// the people picker for who can manage it, Run now for the collection. Previous / Save &amp; exit / Save &amp; next ->;
 /// every save redirects (post / redirect / get); a refused save shows the same step with the reasons under the fields.
-/// Done is CHECKED FROM THE DATA on every visit -- there is no tick to set. The menu's red ! asks <see cref="OnGetBadgeAsync"/>.
+/// Done is CHECKED FROM THE DATA on every visit -- there is no tick to set. The menu's red count (#1549) asks <see cref="OnGetBadgeAsync"/>.
 /// </summary>
 public sealed class GetStartedModel : PageModel
 {
@@ -444,7 +444,7 @@ public sealed class GetStartedModel : PageModel
         }
     }
 
-    /// The menu's red !: how many required steps are open (from the cached evaluation, at most a minute old).
+    /// The menu's red count (#1549): how many required steps are open (from the cached evaluation, at most a minute old).
     public async Task<IActionResult> OnGetBadgeAsync(CancellationToken ct)
     {
         Response.Headers.CacheControl = "no-store";

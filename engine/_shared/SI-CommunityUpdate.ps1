@@ -192,30 +192,9 @@ function Get-SICommunityManifestUri {
     '{0}/api/updates/{1}/community/{2}' -f $BaseUrl.TrimEnd('/', '\'), $script:SICommunityUpdateProduct, $Ring
 }
 
-function Invoke-SICommunityManifestHttp {
-    <#
-        The one anonymous GET of the Community manifest (the default GetManifest seam). Returns @{ Status; Body } -- an HTTP
-        error is a status, never a throw; no answer at all throws. A base that is a local folder (tests, an offline rehearsal)
-        reads <folder>\<ring>.json: present = 200, absent = 204.
-    #>
-    param([Parameter(Mandatory)][string]$Url)
-    if ($Url -notmatch '^[a-z][a-z0-9+.-]*://' -or $Url -match '^file://') {
-        $p = ($Url -replace '^file:///?', '')
-        $ring = Split-Path -Leaf $p
-        $file = Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $p))))) ($ring + '.json')
-        if (Test-Path -LiteralPath $file) { return [pscustomobject]@{ Status = 200; Body = [IO.File]::ReadAllText($file) } }
-        return [pscustomobject]@{ Status = 204; Body = '' }
-    }
-    try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.ServicePointManager]::SecurityProtocol } catch { }
-    try {
-        $r = Invoke-WebRequest -Uri $Url -Method Get -UseBasicParsing -TimeoutSec 60 -Headers @{ Accept = 'application/json'; 'Cache-Control' = 'no-cache' } -ErrorAction Stop
-        [pscustomobject]@{ Status = [int]$r.StatusCode; Body = $(if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { [string]$r.Content }) }
-    } catch {
-        $resp = $null; try { $resp = $_.Exception.Response } catch { }
-        if ($resp -and $resp.StatusCode) { return [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = '' } }
-        throw
-    }
-}
+# (Invoke-SICommunityManifestHttp, this retired VM client's own manifest GET, was removed in 3.1.81 -- framework
+# UPDATE-RETRY-AFTER-1: it had no caller, and an unwrapped call to Invardia must not stay. The container updater's Community GET
+# is Invoke-SIUpdaterCommunityManifestHttp, through Invoke-SIInvardiaRetry.)
 
 function Read-SICommunityManifestAnswer {
     <#
@@ -444,7 +423,9 @@ function Read-SICommunityInstalledFiles {
 # =====================================================================================================================
 function New-SICommunityUpdateSeams {
     @{
-        GetManifest = { param($Url) Invoke-SICommunityManifestHttp -Url $Url }
+        # the retired VM client reads no manifest by itself any more (its GET was removed in 3.1.81): a caller passes its own
+        # GetManifest; without one the update says so and changes nothing
+        GetManifest = { param($Url) throw 'this update client is retired -- SecurityInsight updates through its updater job (setup\Install-SIUpdaterJob.ps1)' }
         Download = { param($Url, $OutFile)
             try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.ServicePointManager]::SecurityProtocol } catch { }
             Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 600 -ErrorAction Stop | Out-Null }

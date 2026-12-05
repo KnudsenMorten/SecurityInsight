@@ -147,11 +147,15 @@ SELECT @a + @@ROWCOUNT AS Deleted;
 }
 
 function Get-SICorrelationStageWriteSql {
-    <# One chunk of staged inputs: @r = [{ n; e; d }] (row number, engine, the input's JSON), @k = [{ n; k }] (its keys). #>
+    <# One chunk of staged inputs: @r = [{ n; e; d }] (row number, engine, the input's JSON), @k = [{ n; k }] (its keys).
+       Safe to run twice: it first removes its own row numbers, so a chunk the SQL helper runs again after a dropped
+       connection (SQL error 4083: the first attempt may already be committed) gives the same stage, never a duplicate key. #>
     @'
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 BEGIN TRANSACTION;
+DELETE k FROM sidata.CorrInputKey k WHERE k.RowNo IN (SELECT x.n FROM OPENJSON(@r) WITH (n INT) x WHERE x.n IS NOT NULL);
+DELETE i FROM sidata.CorrInput i WHERE i.RowNo IN (SELECT x.n FROM OPENJSON(@r) WITH (n INT) x WHERE x.n IS NOT NULL);
 INSERT sidata.CorrInput (RowNo, Engine, Lbl, BatchNo, Doc)
 SELECT x.n, x.e, x.n, NULL, x.d FROM OPENJSON(@r) WITH (n INT, e NVARCHAR(32), d NVARCHAR(MAX)) x WHERE x.n IS NOT NULL;
 INSERT sidata.CorrInputKey (K, RowNo)

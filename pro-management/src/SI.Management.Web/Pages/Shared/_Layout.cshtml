@@ -278,16 +278,19 @@
     @if (User.Identity?.IsAuthenticated == true && !magic)
     {
         <nav class="navgroups" aria-label="Main" data-navgroups>
-            @* #415: Home first -- a direct link (no menu) to "/", which sends each role to its start (the wall board) *@
+            @* #1549 (framework WIZARD-1 "Always in the main menu", owner 2026-12-04): Get Started (Admin) is the FIRST entry of the
+               menu, before Home and Overview, and it stays there after every step is done. Its red badge is the COUNT of open
+               required steps (PENDING-1), filled in by getstarted-badge.js from the Get Started page's own evaluation shortly
+               after the page loads -- never stored, gone by itself when the last required step is done *@
+            @if (Shown(NavModel.GetStarted.Need))
+            {
+                <a class="nav-group-btn nav-home nav-getstarted@(current == NavModel.GetStarted.Page ? " active" : "")" href="@NavModel.GetStarted.Href" aria-current="@(current == NavModel.GetStarted.Page ? "page" : "false")" data-nav-getstarted><span>@NavModel.GetStarted.Label</span><span class="gs-nav-badge" data-getstarted-badge role="img" aria-label="Required setup steps open" title="Required setup steps open" hidden></span></a>
+            }
+            @* #415: Home -- a direct link (no menu) to "/", which sends each role to its start (the wall board). The first entry for
+               every role without Get Started; right after Get Started for an Admin (#1549) *@
             @if (Shown(NavModel.Home.Need))
             {
                 <a class="nav-group-btn nav-home@(current == "/Wallboard" ? " active" : "")" href="@NavModel.Home.Href" data-nav-home><svg class="nav-home-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"><path d="M8 1.6 1.2 7.4l.9 1 .9-.8V14h3.8v-4h2.4v4H13V7.6l.9.8.9-1Z" fill="currentColor" /></svg><span>@NavModel.Home.Label</span></a>
-            }
-            @* Get Started (Admin): the red ! is filled in by getstarted-badge.js shortly after the page loads, while a required
-               step is open -- it is never stored, and it goes by itself when the step is done *@
-            @if (Shown(NavModel.GetStarted.Need))
-            {
-                <a class="nav-group-btn nav-home nav-getstarted@(current == NavModel.GetStarted.Page ? " active" : "")" href="@NavModel.GetStarted.Href" aria-current="@(current == NavModel.GetStarted.Page ? "page" : "false")" data-nav-getstarted><span>@NavModel.GetStarted.Label</span><span class="gs-nav-badge" data-getstarted-badge hidden title="A required setup step is still open">!</span></a>
             }
             @foreach (var g in links.Where(l => ItemShown(l)).GroupBy(l => l.Section))
             {

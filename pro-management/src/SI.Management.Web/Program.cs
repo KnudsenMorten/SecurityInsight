@@ -692,7 +692,7 @@ builder.Services.AddSingleton<SI.Management.Web.Tasks.FindingTaskService>();
 builder.Services.AddSingleton<SI.Management.Web.Tasks.FindingThreadService>();
 // #272: the ONE registry of actions on selected findings (a new action = its class + one line in AddFindingActions)
 SI.Management.Web.Actions.FindingActionRegistration.AddFindingActions(builder.Services);
-// Get Started (Admin): the setup steps, each checked from the install's data on every visit; the menu's red ! reads the
+// Get Started (Admin): the setup steps, each checked from the install's data on every visit; the menu's red count reads the
 // same evaluation, cached in memory for a minute. Nothing is stored.
 builder.Services.AddSingleton<SI.Management.Web.GetStarted.IGetStartedFactsSource, SI.Management.Web.GetStarted.GetStartedFactsReader>();
 builder.Services.AddSingleton<SI.Management.Web.GetStarted.GetStartedService>();

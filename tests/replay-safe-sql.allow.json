@@ -1,0 +1,840 @@
+{
+  "$comment": "#1538 the statements the SQL helpers may run again (a redo after a COMMIT the client did not see, Azure SQL 4083) that are NOT safe to run twice by their shape, reviewed one by one (tests\\pester\\SIv3-ReplaySafeSql.Tests.ps1): file, kind (add = 'SET x = x + ...', insert = a plain INSERT into a keyed table), target, how many such statements, and why each is acceptable. A new one raises a count and fails the guard -- make it safe (NOT EXISTS, MERGE, delete its own rows first, a done mark in the same transaction) or add it here with its reason. 'requires': every flagged text of the entry must carry that text.",
+  "entries": [
+    {
+      "file": "engine/_shared/data-sql/SI-DataBulkLoad.ps1",
+      "kind": "insert",
+      "target": "sidata.viewstate",
+      "count": 1,
+      "reason": "by design: the bulk batch's own key, written in the batch's transaction; after a commit that did not answer the loader READS this key (SIDataBulkMarkReadSql) and never runs the batch again -- a duplicate key here is the proof the batch committed"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-DataSql.ps1",
+      "kind": "add",
+      "target": "Assets@sidata.$assets",
+      "count": 1,
+      "reason": "#1538 the scoped asset-count deltas (AssetDaily / its counted twin): inside the same step-done mark as the day totals (Get-SIDataScopedStepDoneSql); twice = once proven on real SQL (SIv3-ScopedDeltaReplay)",
+      "requires": "@sdDone = 0"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-DataSql.ps1",
+      "kind": "add",
+      "target": "Assets@sidata.$table",
+      "count": 2,
+      "reason": "#1538 the scoped asset-count deltas (facet, day totals): applied only when the step-done mark of the same scope is not there, the mark written in the same transaction (Get-SIDataScopedStepDoneSql); twice = once proven on real SQL (SIv3-ScopedDeltaReplay)",
+      "requires": "@sdDone = 0"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-DataSql.ps1",
+      "kind": "insert",
+      "target": "sidata.collection",
+      "count": 1,
+      "reason": "safe by the unique key UQ_Collection_KindTime (Kind, CollectionTime): a redo after the COMMIT meets the key (the Risk Analysis stream checks it first and THROWs 50001) -- never a second collection; the step fails loudly that run and the collection the first attempt made stays 'Loading', which is never published (Get-SIDataCompleteCollectionSql completes a collection only when its finding count equals the source's)"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-DataSql.ps1",
+      "kind": "insert",
+      "target": "sidata.finding",
+      "count": 1,
+      "reason": "checked by its count: a load chunk of the data sync (SI-DataSql / RA stream) -- a collection is complete only when its rows equal the source's count, so a chunk written twice fails the count and the collection is loaded again; never published half or doubled"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-DataSql.ps1",
+      "kind": "insert",
+      "target": "sidata.recommendation",
+      "count": 1,
+      "reason": "checked by its count: a load chunk of the data sync (SI-DataSql / RA stream) -- a collection is complete only when its rows equal the source's count, so a chunk written twice fails the count and the collection is loaded again; never published half or doubled"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-DataSummary.ps1",
+      "kind": "insert",
+      "target": "sidata.summaryasset",
+      "count": 1,
+      "reason": "checked by its count: a load chunk of the data sync (SI-DataSql / RA stream) -- a collection is complete only when its rows equal the source's count, so a chunk written twice fails the count and the collection is loaded again; never published half or doubled"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-DataSummary.ps1",
+      "kind": "insert",
+      "target": "sidata.summaryrow",
+      "count": 1,
+      "reason": "checked by its count: a load chunk of the data sync (SI-DataSql / RA stream) -- a collection is complete only when its rows equal the source's count, so a chunk written twice fails the count and the collection is loaded again; never published half or doubled"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-MailSendRecord.ps1",
+      "kind": "add",
+      "target": "Attempts@sidata.mailsendrecord",
+      "count": 1,
+      "reason": "harmless: a retry / progress counter -- a redo counts one attempt or beat twice; a retry count or a progress beat one higher (a mail at worst reaches its retry limit one attempt early); nothing is sent twice by it (the SentAt / State guards)"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-RaMailOutbox.ps1",
+      "kind": "add",
+      "target": "Attempts@sidata.ramailoutbox",
+      "count": 1,
+      "reason": "harmless: a retry / progress counter -- a redo counts one attempt or beat twice; a retry count or a progress beat one higher (a mail at worst reaches its retry limit one attempt early); nothing is sent twice by it (the SentAt / State guards)"
+    },
+    {
+      "file": "engine/_shared/data-sql/SI-RaMailOutbox.ps1",
+      "kind": "insert",
+      "target": "sidata.ramailoutbox",
+      "count": 1,
+      "reason": "review (follow-up, backlog #1550 for 3.1.82): queues one Risk Analysis mail under a new MailId -- a redo after a COMMIT queues it twice, so the report mail could be sent twice. Fix proposal: a request id from the caller (a GUID column + unique index, the statement answers the existing MailId) -- not a natural key, because a collection's mail may be re-sent on purpose (the collection resend)"
+    },
+    {
+      "file": "engine/_shared/SI-Guard.ps1",
+      "kind": "insert",
+      "target": "cfg.guardevent",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/_shared/SI-Pipeline.ps1",
+      "kind": "insert",
+      "target": "cfg.pipelinequeue",
+      "count": 1,
+      "reason": "safe (checked 2026-12-04): the same statement first looks for a Queued request of the same pipeline, scope and target under UPDLOCK, HOLDLOCK and answers it as Deduplicated -- a redo after the COMMIT finds the request the first attempt queued"
+    },
+    {
+      "file": "engine/_shared/SI-ReleaseControl.ps1",
+      "kind": "add",
+      "target": "GoodDays@cfg.releasescope",
+      "count": 1,
+      "reason": "safe: a good day is counted only WHERE (LastGoodDay IS NULL OR LastGoodDay < @Today) and the same statement sets LastGoodDay = @Today -- a redo the same day matches no row"
+    },
+    {
+      "file": "engine/_shared/SI-StepPhase.ps1",
+      "kind": "add",
+      "target": "Beats@cfg.stepprogress",
+      "count": 2,
+      "reason": "harmless: a retry / progress counter -- a redo counts one attempt or beat twice; a retry count or a progress beat one higher (a mail at worst reaches its retry limit one attempt early); nothing is sent twice by it (the SentAt / State guards)"
+    },
+    {
+      "file": "engine/_shared/SI-StepPhase.ps1",
+      "kind": "insert",
+      "target": "cfg.stepphasetime",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/_shared/SI-UplinkOutbox.ps1",
+      "kind": "add",
+      "target": "Attempts@cfg.uplinkoutbox",
+      "count": 1,
+      "reason": "harmless: a retry / progress counter -- a redo counts one attempt or beat twice; a retry count or a progress beat one higher (a mail at worst reaches its retry limit one attempt early); nothing is sent twice by it (the SentAt / State guards)"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-AssetLifecycle.ps1",
+      "kind": "insert",
+      "target": "cmdbsync.assetlifecycleevent",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-CmdbSqlConnector.ps1",
+      "kind": "insert",
+      "target": "snowstage.batchci",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-CmdbSqlConnector.ps1",
+      "kind": "insert",
+      "target": "snowstage.batchcikeyvalue",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-CmdbSqlConnector.ps1",
+      "kind": "insert",
+      "target": "snowstage.batchcirelation",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-CmdbSqlSync.ps1",
+      "kind": "insert",
+      "target": "cmdbsync.assetlifecycleevent",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-CmdbSqlSync.ps1",
+      "kind": "insert",
+      "target": "cmdbsync.configurationitem",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-CmdbSqlSync.ps1",
+      "kind": "insert",
+      "target": "cmdbsync.configurationitemhistory",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-CmdbSqlSync.ps1",
+      "kind": "insert",
+      "target": "cmdbsync.syncstage",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-Connector.ps1",
+      "kind": "insert",
+      "target": "cfg.changelog",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-Connector.ps1",
+      "kind": "insert",
+      "target": "cfg.connectorchange",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-Connector.ps1",
+      "kind": "insert",
+      "target": "cfg.connectorrun",
+      "count": 1,
+      "reason": "harmless: one record of a run / check, keyed by its own identity (OUTPUT / SCOPE_IDENTITY gives the caller the id) -- a redo leaves a second record of the same run, read only as the newest record"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-SnowVerify.ps1",
+      "kind": "insert",
+      "target": "cfg.servicenowcheck",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-VulnSetBased.ps1",
+      "kind": "insert",
+      "target": "sidata.vulnsbfinding",
+      "count": 2,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/asset-cmdb/_shared/SI-VulnSetBased.ps1",
+      "kind": "insert",
+      "target": "sidata.vulnsbseen",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/asset-profiling/shared/SI-IdentityScopeChoice.ps1",
+      "kind": "insert",
+      "target": "sidata.collectionleftout",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/close-loop/_shared/SI-MailOutbox.ps1",
+      "kind": "add",
+      "target": "Attempts@cfg.exemptionmail",
+      "count": 2,
+      "reason": "harmless: a retry / progress counter -- a redo counts one attempt or beat twice; a retry count or a progress beat one higher (a mail at worst reaches its retry limit one attempt early); nothing is sent twice by it (the SentAt / State guards)"
+    },
+    {
+      "file": "engine/close-loop/_shared/SI-MailOutbox.ps1",
+      "kind": "add",
+      "target": "Attempts@cfg.reportmail",
+      "count": 2,
+      "reason": "harmless: a retry / progress counter -- a redo counts one attempt or beat twice; a retry count or a progress beat one higher (a mail at worst reaches its retry limit one attempt early); nothing is sent twice by it (the SentAt / State guards)"
+    },
+    {
+      "file": "engine/close-loop/_shared/SI-MailOutbox.ps1",
+      "kind": "add",
+      "target": "Attempts@cfg.signinmail",
+      "count": 2,
+      "reason": "harmless: a retry / progress counter -- a redo counts one attempt or beat twice; a retry count or a progress beat one higher (a mail at worst reaches its retry limit one attempt early); nothing is sent twice by it (the SentAt / State guards)"
+    },
+    {
+      "file": "engine/close-loop/_shared/SI-VulnTarget.ps1",
+      "kind": "insert",
+      "target": "vuln.vulnerabilityevent",
+      "count": 3,
+      "reason": "safe (fixed 2026-12-04, SIv3-ReplaySafeQueues; these events ARE counted -- vuln.SyncRun New / Close / ReopenRows read them by run): the single Open writes its event only inside IF @id IS NULL (a record this run already opened is answered, not created again); the batch Open only for records that did not exist (a redo finds them Existing); an Update (close / reopen) only when the state changes or this run has not written that event yet (@from = @to and the run's event there = no second event). The re-key's event carries NOT EXISTS for the run (not flagged)."
+    },
+    {
+      "file": "engine/close-loop/_shared/SI-VulnTarget.ps1",
+      "kind": "insert",
+      "target": "vuln.vulnerabilityitem",
+      "count": 2,
+      "reason": "safe (fixed / checked 2026-12-04, SIv3-ReplaySafeQueues): the single Open answers the record THIS run already opened (its Open event carries the run id, read under UPDLOCK) before it inserts; the batch Open reads Existing by (Source, CorrelationId, Cve) under UPDLOCK, HOLDLOCK and inserts only the new ones -- a redo creates nothing twice (and the unique key UQ_VulnerabilityItem_Finding stands behind both)"
+    },
+    {
+      "file": "engine/data-health/_shared/SI-DataHealthStore.ps1",
+      "kind": "insert",
+      "target": "cfg.datahealthcycle",
+      "count": 1,
+      "reason": "harmless: one record of a run / check, keyed by its own identity (OUTPUT / SCOPE_IDENTITY gives the caller the id) -- a redo leaves a second record of the same run, read only as the newest record"
+    },
+    {
+      "file": "engine/data-health/_shared/SI-DataHealthStore.ps1",
+      "kind": "insert",
+      "target": "cfg.datahealthmissing",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/data-health/_shared/SI-DataHealthStore.ps1",
+      "kind": "insert",
+      "target": "cfg.datahealthresult",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/data-model/SI-CiBuildSql.ps1",
+      "kind": "insert",
+      "target": "sidata.cichange",
+      "count": 3,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/data-model/SI-CiBuildSql.ps1",
+      "kind": "insert",
+      "target": "sidata.cifindingstategone",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/data-model/SI-CiCutoff.ps1",
+      "kind": "insert",
+      "target": "sidata.cichange",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/data-model/SI-CiGraph.ps1",
+      "kind": "insert",
+      "target": "sidata.cichange",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/data-out/SI-DataOut.ps1",
+      "kind": "insert",
+      "target": "sidata.dataoutsummarygroupstage",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/data-out/SI-DataOut.ps1",
+      "kind": "insert",
+      "target": "sidata.dataoutsummarystage",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/data-out/SI-DataOutJob.ps1",
+      "kind": "add",
+      "target": "Attempts@sidata.dataoutready",
+      "count": 1,
+      "reason": "harmless: a retry / progress counter -- a redo counts one attempt or beat twice; a retry count or a progress beat one higher (a mail at worst reaches its retry limit one attempt early); nothing is sent twice by it (the SentAt / State guards)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataAssetMerge.ps1",
+      "kind": "insert",
+      "target": "sidata.mergescope",
+      "count": 1,
+      "reason": "not a statement: the text the merge builder looks for in its own SQL ($s.IndexOf('INSERT sidata.MergeScope')); the statement itself carries NOT EXISTS"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataAssetMetadata.ps1",
+      "kind": "insert",
+      "target": "sidata.assetmetadata",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataChangedSet.ps1",
+      "kind": "insert",
+      "target": "sidata.changedsetcarry",
+      "count": 2,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataChangedSet.ps1",
+      "kind": "insert",
+      "target": "sidata.changedsetrun",
+      "count": 2,
+      "reason": "harmless: one record of a run / check, keyed by its own identity (OUTPUT / SCOPE_IDENTITY gives the caller the id) -- a redo leaves a second record of the same run, read only as the newest record"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataChangedSet.ps1",
+      "kind": "insert",
+      "target": "sidata.findinghashstate",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCi.ps1",
+      "kind": "insert",
+      "target": "sidata.cifindingdbwork",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCi.ps1",
+      "kind": "insert",
+      "target": "sidata.cifindinglifecyclestage",
+      "count": 3,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCi.ps1",
+      "kind": "insert",
+      "target": "sidata.cifindingstage",
+      "count": 2,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCi.ps1",
+      "kind": "insert",
+      "target": "sidata.viewstate",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCiFindingDelta.ps1",
+      "kind": "insert",
+      "target": "sidata.cifindingkeyinput",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCiFindingDelta.ps1",
+      "kind": "insert",
+      "target": "sidata.cifindinglifecyclestage",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCiLifecycle.ps1",
+      "kind": "add",
+      "target": "AbsentRuns@s",
+      "count": 1,
+      "reason": "safe by its own mark (checked 2026-12-04, proven in SIv3-ScopedDeltaReplay): the lifecycle statement writes sidata.CiBuildState FindingStateSnapshot = @t in the SAME transaction, and a statement whose @t is not newer than that mark only repairs missing records (nothing counted absent) -- a redo after its COMMIT counts no second absence; the ranged form adds AND s.LastSnapshot < @t (/*ABS*/) and its own range mark (SIv3-DataSyncRanges)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCiLifecycle.ps1",
+      "kind": "add",
+      "target": "ReopenCount@sidata.cifindingstate",
+      "count": 1,
+      "reason": "safe: the reopen update reads WHERE State = closed and sets State = reopened -- a redo finds no closed row, so ReopenCount is counted once"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCiLifecycle.ps1",
+      "kind": "insert",
+      "target": "sidata.cibuildstate",
+      "count": 2,
+      "reason": "safe: each one-time repair first returns when its marker row is there (IF EXISTS ... Name = N'FindingFreezeRepair' / N'LifecycleStaleOpenRepair' ... RETURN) and writes the marker in its own transaction -- a redo after the COMMIT returns at that check and repeats nothing (the marker's key, PK_CiBuildState, stands behind it)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataCiLifecycle.ps1",
+      "kind": "insert",
+      "target": "sidata.cichange",
+      "count": 2,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataDuplicateCheck.ps1",
+      "kind": "insert",
+      "target": "sidata.duplicatecheck",
+      "count": 1,
+      "reason": "harmless: one record of a run / check, keyed by its own identity (OUTPUT / SCOPE_IDENTITY gives the caller the id) -- a redo leaves a second record of the same run, read only as the newest record"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataEvidence.ps1",
+      "kind": "insert",
+      "target": "sidata.assetcorrelation",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataFindingFold.ps1",
+      "kind": "insert",
+      "target": "sidata.cifindinglifecyclestage",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataFindingFold.ps1",
+      "kind": "insert",
+      "target": "sidata.finding",
+      "count": 1,
+      "reason": "checked by its count: a load chunk of the data sync (SI-DataSql / RA stream) -- a collection is complete only when its rows equal the source's count, so a chunk written twice fails the count and the collection is loaded again; never published half or doubled"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataFindingFold.ps1",
+      "kind": "insert",
+      "target": "sidata.findingevidence",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataFindingNarrow.ps1",
+      "kind": "insert",
+      "target": "sidata.findingnarrow",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataHistory.ps1",
+      "kind": "add",
+      "target": "Members@sidata.historyrun",
+      "count": 2,
+      "reason": "safe by design (3.1.66): the history load's control totals subtract the range's previous contribution (x = x - @prev + @new, \"a range rolled back or written again counts once\"); the one add after a verified re-state (line ~534) is followed by the reconciliation -- a doubled total differs and the next history step writes the collection again in full"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataHistory.ps1",
+      "kind": "add",
+      "target": "NewStates@sidata.historyrun",
+      "count": 3,
+      "reason": "safe by design (3.1.66): the history load's control totals subtract the range's previous contribution (x = x - @prev + @new, \"a range rolled back or written again counts once\"); the one add after a verified re-state (line ~534) is followed by the reconciliation -- a doubled total differs and the next history step writes the collection again in full"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataHistory.ps1",
+      "kind": "add",
+      "target": "WriteN@sidata.historyrun",
+      "count": 3,
+      "reason": "safe by design (3.1.66): the history load's control totals subtract the range's previous contribution (x = x - @prev + @new, \"a range rolled back or written again counts once\"); the one add after a verified re-state (line ~534) is followed by the reconciliation -- a doubled total differs and the next history step writes the collection again in full"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataHistory.ps1",
+      "kind": "add",
+      "target": "WriteS1@sidata.historyrun",
+      "count": 3,
+      "reason": "safe by design (3.1.66): the history load's control totals subtract the range's previous contribution (x = x - @prev + @new, \"a range rolled back or written again counts once\"); the one add after a verified re-state (line ~534) is followed by the reconciliation -- a doubled total differs and the next history step writes the collection again in full"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataHistory.ps1",
+      "kind": "add",
+      "target": "WriteS2@sidata.historyrun",
+      "count": 3,
+      "reason": "safe by design (3.1.66): the history load's control totals subtract the range's previous contribution (x = x - @prev + @new, \"a range rolled back or written again counts once\"); the one add after a verified re-state (line ~534) is followed by the reconciliation -- a doubled total differs and the next history step writes the collection again in full"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataHistory.ps1",
+      "kind": "add",
+      "target": "WriteS3@sidata.historyrun",
+      "count": 3,
+      "reason": "safe by design (3.1.66): the history load's control totals subtract the range's previous contribution (x = x - @prev + @new, \"a range rolled back or written again counts once\"); the one add after a verified re-state (line ~534) is followed by the reconciliation -- a doubled total differs and the next history step writes the collection again in full"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataHistory.ps1",
+      "kind": "add",
+      "target": "WriteS4@sidata.historyrun",
+      "count": 3,
+      "reason": "safe by design (3.1.66): the history load's control totals subtract the range's previous contribution (x = x - @prev + @new, \"a range rolled back or written again counts once\"); the one add after a verified re-state (line ~534) is followed by the reconciliation -- a doubled total differs and the next history step writes the collection again in full"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataHistory.ps1",
+      "kind": "insert",
+      "target": "sidata.historycompare",
+      "count": 9,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataHistoryServe.ps1",
+      "kind": "insert",
+      "target": "sidata.historycompare",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataQuality.ps1",
+      "kind": "insert",
+      "target": "sidata.dataqualityanomaly",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataQuality.ps1",
+      "kind": "insert",
+      "target": "sidata.dataqualityanomalyfield",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataQuality.ps1",
+      "kind": "insert",
+      "target": "sidata.dataqualitycause",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataQuality.ps1",
+      "kind": "insert",
+      "target": "sidata.dataqualitychange",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataQuality.ps1",
+      "kind": "insert",
+      "target": "sidata.dataqualitymetric",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataQuality.ps1",
+      "kind": "insert",
+      "target": "sidata.dataqualityrun",
+      "count": 1,
+      "reason": "harmless: one record of a run / check, keyed by its own identity (OUTPUT / SCOPE_IDENTITY gives the caller the id) -- a redo leaves a second record of the same run, read only as the newest record"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataRemediationTask.ps1",
+      "kind": "insert",
+      "target": "sidata.remediationtasklinkinput",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataRemediationTask.ps1",
+      "kind": "insert",
+      "target": "sidata.remediationtasksig",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataRemediationTask.ps1",
+      "kind": "insert",
+      "target": "sidata.remediationtasksplit",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataSummaryGroups.ps1",
+      "kind": "add",
+      "target": "CountedGroups@sidata.summarygroupstate",
+      "count": 1,
+      "reason": "safe: the same statement deletes the affected groups (@dg) and inserts them again (@ig) before Groups = Groups - @dg + @ig -- a redo deletes exactly the rows the first run inserted and inserts them again, so the count moves by 0"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataSummaryGroups.ps1",
+      "kind": "add",
+      "target": "Groups@sidata.summarygroupstate",
+      "count": 1,
+      "reason": "safe: the same statement deletes the affected groups (@dg) and inserts them again (@ig) before Groups = Groups - @dg + @ig -- a redo deletes exactly the rows the first run inserted and inserts them again, so the count moves by 0"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-DataSync.ps1",
+      "kind": "insert",
+      "target": "sidata.finding",
+      "count": 1,
+      "reason": "checked by its count: a load chunk of the data sync (SI-DataSql / RA stream) -- a collection is complete only when its rows equal the source's count, so a chunk written twice fails the count and the collection is loaded again; never published half or doubled"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-GovernanceMail.ps1",
+      "kind": "add",
+      "target": "Attempts@cfg.governancemail",
+      "count": 2,
+      "reason": "harmless: a retry / progress counter -- a redo counts one attempt or beat twice; a retry count or a progress beat one higher (a mail at worst reaches its retry limit one attempt early); nothing is sent twice by it (the SentAt / State guards)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-GovernanceMail.ps1",
+      "kind": "insert",
+      "target": "cfg.changelog",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-data/_shared/SI-GovernanceMail.ps1",
+      "kind": "insert",
+      "target": "cfg.governancestate",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-settings/SI-Audit.ps1",
+      "kind": "insert",
+      "target": "cfg.auditevent",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-Audit.ps1",
+      "kind": "insert",
+      "target": "cfg.changeattribution",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-ConfigJournal.ps1",
+      "kind": "insert",
+      "target": "cfg.configjournal",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-OutputColumnWrite.ps1",
+      "kind": "insert",
+      "target": "cfg.changelog",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-ProConfig.ps1",
+      "kind": "insert",
+      "target": "cfg.changelog",
+      "count": 6,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-ProConfig.ps1",
+      "kind": "insert",
+      "target": "cfg.exemption",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-settings/SI-ProConfig.ps1",
+      "kind": "insert",
+      "target": "cfg.template",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-settings/SI-ProPartitionMove.ps1",
+      "kind": "insert",
+      "target": "sidata.partitionmove",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-settings/SI-ProSettings.ps1",
+      "kind": "insert",
+      "target": "cfg.changelog",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-ProSettingWrite.ps1",
+      "kind": "insert",
+      "target": "cfg.changelog",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-SupportGrantSql.ps1",
+      "kind": "insert",
+      "target": "cfg.supportgrant",
+      "count": 3,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-SupportGrantSql.ps1",
+      "kind": "insert",
+      "target": "cfg.supportjitmarker",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-TemplatePacks.ps1",
+      "kind": "insert",
+      "target": "cfg.changelog",
+      "count": 2,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/pro-settings/SI-TemplatePacks.ps1",
+      "kind": "insert",
+      "target": "cfg.templatepackstaged",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/pro-settings/SI-TemplateVersioning.ps1",
+      "kind": "insert",
+      "target": "cfg.changelog",
+      "count": 2,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/risk-analysis/_shared/RA-BucketStore.ps1",
+      "kind": "insert",
+      "target": "cfg.rabuckethistory",
+      "count": 2,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/risk-analysis/_shared/RA-DefenderFilter.ps1",
+      "kind": "insert",
+      "target": "sidata.radefenderkey",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/risk-analysis/_shared/RA-GraphPathStage.ps1",
+      "kind": "insert",
+      "target": "sidata.ragraphedge",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/risk-analysis/_shared/RA-GraphPathStage.ps1",
+      "kind": "insert",
+      "target": "sidata.ragraphnode",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/risk-analysis/_shared/RA-GraphPathStage.ps1",
+      "kind": "insert",
+      "target": "sidata.ragraphrun",
+      "count": 1,
+      "reason": "harmless: one record of a run / check, keyed by its own identity (OUTPUT / SCOPE_IDENTITY gives the caller the id) -- a redo leaves a second record of the same run, read only as the newest record"
+    },
+    {
+      "file": "engine/risk-analysis/_shared/RA-SilentSource.ps1",
+      "kind": "insert",
+      "target": "cfg.changelog",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/risk-analysis/_shared/RA-SqlStream.ps1",
+      "kind": "insert",
+      "target": "sidata.collection",
+      "count": 1,
+      "reason": "safe by the unique key UQ_Collection_KindTime (Kind, CollectionTime): a redo after the COMMIT meets the key (the Risk Analysis stream checks it first and THROWs 50001) -- never a second collection; the step fails loudly that run and the collection the first attempt made stays 'Loading', which is never published (Get-SIDataCompleteCollectionSql completes a collection only when its finding count equals the source's)"
+    },
+    {
+      "file": "engine/risk-analysis/_shared/RA-SqlStream.ps1",
+      "kind": "insert",
+      "target": "sidata.finding",
+      "count": 1,
+      "reason": "checked by its count: a load chunk of the data sync (SI-DataSql / RA stream) -- a collection is complete only when its rows equal the source's count, so a chunk written twice fails the count and the collection is loaded again; never published half or doubled"
+    },
+    {
+      "file": "engine/risk-analysis/_shared/RA-SqlStream.ps1",
+      "kind": "insert",
+      "target": "sidata.rastage",
+      "count": 1,
+      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
+    },
+    {
+      "file": "engine/verification/_shared/SI-VerificationStore.ps1",
+      "kind": "insert",
+      "target": "cfg.verificationcheckrun",
+      "count": 2,
+      "reason": "harmless: one record of a run / check, keyed by its own identity (OUTPUT / SCOPE_IDENTITY gives the caller the id) -- a redo leaves a second record of the same run, read only as the newest record"
+    },
+    {
+      "file": "engine/verification/_shared/SI-VerificationStore.ps1",
+      "kind": "insert",
+      "target": "cfg.verificationfindingevent",
+      "count": 1,
+      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
+    },
+    {
+      "file": "engine/verification/_shared/SI-VerificationStore.ps1",
+      "kind": "insert",
+      "target": "cfg.verificationrun",
+      "count": 1,
+      "reason": "harmless: one record of a run / check, keyed by its own identity (OUTPUT / SCOPE_IDENTITY gives the caller the id) -- a redo leaves a second record of the same run, read only as the newest record"
+    }
+  ]
+}

@@ -8251,10 +8251,10 @@ A vulnerability is closed as fixed only when it has been missing for several com
 
 **Findings on frozen, retired or not-seen CIs are not worked through one by one.** A finding on a CI that is frozen (its account is disabled, or the collection scope leaves it out), retired or not seen is never sent as open: its records are kept as they are, or closed as retired, by the CI's state alone. On a large install these CIs carry a large share of all findings, and each run used to read and convert every one of them twice (once to measure, once to apply) only to set it aside. When the run compares records in the database, it now leaves those findings out of both passes and takes from the database exactly what the passes took from them -- how many there are of each type, and which reports found them on the CI (a record whose report no longer covers its asset's tier closes as out of scope only when nothing of that report is reported on the CI). The records of those CIs are read and decided as before. A CI is read in full as before whenever there is any doubt: it also holds records under a previous id (they are moved to the current id), it is kept back for any other reason, another CI's findings land on it, or one of its findings cannot be rebuilt exactly in the database. The run log says how many CIs and findings were left out, and why each CI that is planned in full is planned that way (disabled, out of the collection scope, retired, not seen, records under a previous id), with its findings.
 
-**The work done once per finding runs as compiled code.** Each page pass handles every finding of its CIs: it copies the row into the CI key's space, turns it into the finding the plan compares (its key, type, title, report, component, sub-CI, OS family, patch cycle, affected software), keys it on the CI's current id, and sorts the page's findings into those to plan and those set aside (retired, not seen, frozen, another page's). On a large install that is close to a million findings, twice per run, and most of the time went into the scripting language's own cost per step, not into the database. These steps now run in a small helper written in C# and compiled once when the run starts (`engine/asset-cmdb/_shared/SI-VulnFast.ps1`; plain .NET, nothing installed). Every decision about a value stays where it was: the finding key, the type, the fields taken from a row's multi-value columns, the affected software and the CI key are still worked out by the same functions as before, once for each distinct value (the run already remembered them per page); the helper only reads the fields, builds the same entries in the same order and filters the same lists. Where the helper meets a shape it does not handle exactly (a list where one value is expected, an empty slot in a list, a set of another kind), that one call runs the previous code; where the helper cannot be built at all, the whole run does. Nothing it produces differs: each function was run old against new on the same varied input with every value, type, key order and dictionary compared, and the whole paged block old against new on real SQL, run after run, with every record, event and item change identical (`SIv3-VulnFastSame`, `SIv3-VulnFastPagesSame`).
+**The work done once per finding runs as compiled code.** Each page pass handles every finding of its CIs: it copies the row into the CI key's space, turns it into the finding the plan compares (its key, type, title, report, component, sub-CI, OS family, patch cycle, affected software), keys it on the CI's current id, and sorts the page's findings into those to plan and those set aside (retired, not seen, frozen, another page's). On a large install that is close to a million findings, twice per run, and most of the time went into the scripting language's own cost per step, not into the database. These steps now run in a small helper written in C# and compiled once when the run starts (`engine/close-loop/_shared/SI-VulnFast.ps1`; plain .NET, nothing installed). Every decision about a value stays where it was: the finding key, the type, the fields taken from a row's multi-value columns, the affected software and the CI key are still worked out by the same functions as before, once for each distinct value (the run already remembered them per page); the helper only reads the fields, builds the same entries in the same order and filters the same lists. Where the helper meets a shape it does not handle exactly (a list where one value is expected, an empty slot in a list, a set of another kind), that one call runs the previous code; where the helper cannot be built at all, the whole run does. Nothing it produces differs: each function was run old against new on the same varied input with every value, type, key order and dictionary compared, and the whole paged block old against new on real SQL, run after run, with every record, event and item change identical (`SIv3-VulnFastSame`, `SIv3-VulnFastPagesSame`).
 
 **Only what changed is planned one by one, and the page fold is compiled (setting `SI_VulnLoop_ChangedSet`: `on` by default, `off`, `shadow`).** Nearly every finding of a run is the same as in the run before, yet each page read every finding into groups in the scripting language (the fold: the first severity, name and title, the highest risk score, the lowest tier, the distinct values of each field -- the larger part of a page pass) and then planned every finding one by one. With the setting on:
-- *The fold is compiled.* The same helper folds a page's rows into the same groups, with the same dictionaries, values and order, and turns them into the same rows (`engine/asset-cmdb/_shared/SI-VulnFast.ps1`, `FoldRows` / `FoldComplete`). A set of more than one distinct value is still sorted by the previous function (it sorts with the language's own culture). A page the helper does not read exactly -- a list where one value is expected, a text a culture compare would read as empty, a tier the language would refuse as a number -- is folded by the previous code; where the helper cannot be built at all, every page is. The helper first checks every row of the page without keeping it, then folds one row at a time into the page's own copy and puts it in only at the end: an error while folding leaves the run's state as it was and the page is folded by the previous code.
+- *The fold is compiled.* The same helper folds a page's rows into the same groups, with the same dictionaries, values and order, and turns them into the same rows (`engine/close-loop/_shared/SI-VulnFast.ps1`, `FoldRows` / `FoldComplete`). A set of more than one distinct value is still sorted by the previous function (it sorts with the language's own culture). A page the helper does not read exactly -- a list where one value is expected, a text a culture compare would read as empty, a tier the language would refuse as a number -- is folded by the previous code; where the helper cannot be built at all, every page is. The helper first checks every row of the page without keeping it, then folds one row at a time into the page's own copy and puts it in only at the end: an error while folding leaves the run's state as it was and the page is folded by the previous code.
 - *Only what changed goes through the plan.* On each page, a finding and the one record its key matches are set aside when the plan could only decide "still reported, nothing sent changed": the key appears once on each side, the record is open, belongs to this source, is not stored under a previous id, is not counted absent, was not released by an Admin, and every field the connector sends is the same (compared trimmed and case-sensitively; an empty value keeps the stored one). Such a pair is added to the plan's result as exactly the item the plan makes for it -- a "seen" refresh with the same fields sent, no change logged -- and every count the plan keeps for it is added (desired, records, seen; for the guards: desired, open, still reported). The plan works out everything else as before: new, changed, reopened and absent findings, frozen and held records. Anything in doubt stays with the plan.
 - *Closes come only from every key.* On every page the open records whose key is not among the page's findings are worked out from the full lists (keys only) and compared with the records the plan judged absent (closes, held, counted). They must be the same; if not, that page is planned in full, and -- found in the first pass -- the second pass plans every page in full; the run warns. A close is therefore never inferred from what changed.
 - *The guards decide once, on the whole run.* The close limits, the absolute cap, the collapse floor and the empty-result check are decided once over every page's totals, exactly as before -- the set-aside pairs are counted in them as the plan would have counted them -- and a data-health hold still makes the run plan-only.
@@ -12092,7 +12092,17 @@ reads must therefore travel WITH the release and always describe the version the
 Anything that waits for a person's decision and blocks work carries a **count badge in the attention colour** on the
 top-menu group AND on the entry where it is decided (and on its tab), plus **one line on Home (the wall board) and the
 Overview** naming each item, who decides it, and a link for whoever may open that page. Counted from the data on every
-page load (`Navigation/BlockingItems.cs`) -- no acknowledgement; it is gone once decided or expired:
+page load (`Navigation/BlockingItems.cs`) -- no acknowledgement; it is gone once decided or expired.
+
+**Get Started, always the first menu entry (framework WIZARD-1 "Always in the main menu").** For an Admin the menu starts
+with **Get Started**, then Home, then the groups (Overview first) -- on a phone the same order, each a full-width row.
+While a required setup step is open it carries a red **count** of those steps (read out as "3 required setup steps
+open"); the number is the Get Started page's own "required and open", asked shortly after the page loads
+(`/Admin/GetStarted?handler=Badge`, the same `GetStartedService` evaluation, at most a minute old) and never stored. When
+every required step is done the count goes and the entry stays, to change an answer later. Other roles have no Get
+Started, so Home is their first entry.
+
+The blocking items:
 
 | item | counted from | decided on | by |
 |---|---|---|---|
@@ -12412,6 +12422,38 @@ Operator review 2026-10-09: *"i want ai integration on, what to choose ... there
   table), a warning card on Configuration > Connectors > Data-health hold, a *Warnings* line in the daily close-loop mail
   (with *Action*), and the heartbeat Warning `si-snow-1301` (a FAILED newest check; since = its first check that was not
   ok after the last ok one).
+- **A held push is told at once** (owner 2026-12-03: held pushes were silent for a week). When a ServiceNow output's push
+  is held AS A WHOLE -- by the check before the run (a missing column, a mapping by label, no connection, the staging status
+  table) or by a page check that holds the rest of the push -- the writer raises the safety check
+  `dataout.servicenow.push-held` after it closes the session (`Invoke-SIDataOutSnowHoldGuard`, on both writer paths: the
+  contract outputs and the remediation task outputs): Outcome held, the subject is the output (one episode per output, so a
+  push that goes through to a newly set table clears it), the detail names the Import Set table, the problems in plain
+  words, that nothing was sent and that the rows go on the next run. The report to Invardia says *held* even when no row
+  was read yet. No data-out connector switched on is the install's choice: no alert (two switched on is a failure and
+  alerts) -- the same rule as the check's record. Like
+  every safety check it goes to run health, the Guards page, the report to Invardia and ONE mail per episode (a push that
+  stays held is not mailed on every run; at most a daily reminder) -- to the safety-check mail recipients and, in
+  addition, `SI_ServiceNowHoldMail_To` (only this check). The next run that goes through clears it (no mail). Rows held
+  only because a value is longer than its column are not a held push (the rest was sent; the run and the check say so).
+  The call never throws and is told the result after the push is over, so it cannot change or slow the push. On by
+  default; off (`SI_Guard_DataoutServicenowPushHeld_Enabled`) the push is held exactly the same, only not told. The daily
+  mail's line reads the newest RUN check beside the newest check: when that run held, the line says *held -- nothing is
+  sent from it until fixed* with the run's time and words, even when a later daily check only warned.
+  The same alert covers a push that STOPS while it sends because ServiceNow needs a change: the first batch is read back
+  and its rows arrived EMPTY (the instance matches the rows by column label although the check before the run saw nothing
+  wrong). That batch ends *failed*, not held; the alert names the table, the setting to change (REST Insert Multiple,
+  Column mappings = Column name), how many rows were accepted before the stop, and that the rest goes on the next run. A
+  failure the next run retries by itself (a timeout, a server error, rows not accepted) neither alerts nor clears an open
+  alert; only a later push that really goes through (nothing held, failed or refused) clears it.
+  The read-back looks at the row SecurityInsight itself sent first in the batch, found by its own key (the import set, the
+  task id, the finding and the correlation id it carries). Found = landed. Not found while every row of the batch is blank =
+  the rows landed empty (the mapping stop above). Not found while the batch's other rows carry their values = a separate
+  result that never claims a mapping: the batch ends failed, the rows go again on the next run, and -- since that run stops
+  at the same row -- the same alert is raised, naming the table and the key, saying it is not a column mapping problem and
+  what to check (business rules or data policies on the import set table, the key column's length or trimming); a clean
+  push clears it. A key value that holds `^` is not read back (not judged). A remediation task (and its links) on an asset that is not a CI carries the asset key
+  (`asset:<id>`) as `u_si_correlation_id`, on the push and in the SQL hand-off views alike, so no task row goes with a
+  blank id; a CI's rows carry the CI id, as before.
 - **The rows it would send (#845)** -- for BOTH ServiceNow outputs, test mode or live: "N rows would be sent" with the
   filter it applies, counted from stored data (the vulnerable items by the scope's indexed count; the CIs by one count of
   the CI table with the output's own filter on the CI's class -- a filter on another field is said and applied by the
@@ -14277,6 +14319,19 @@ Azure SQL Database: Standard S3 and above, every Premium / vCore size (Basic and
 why). Risk: a later schema change that ALTERs or DROPs a column inside one of these indexes is refused while the index is
 there -- the columns are stable key columns, and such a change drops the index first. Writes of new findings cost a little
 more with the index there; on by default (owner 2026-11-23: new features ship on), off per install is the rollback.
+
+**Moved on purpose 2026-12-04 (the data sync's speed batch A, item 1) -- what the setting does NOW.** The finding views'
+prepared columns and the findings per CI's own rows are ALWAYS built in full, and no finding hash is made: measured at a large
+install, the finding hashes of one collection cost about 6,000 s -- more than the full fill of the views' columns (about
+3,400 s) -- while 86-96 % of the findings changed from one run to the next (their exposure figures and the CVE's last-modified
+date move every day), so only about 4 % were ever carried. `SI_Data_ChangedSet` still decides: the findings per CI are
+staged only for the CIs whose findings changed; What changed compares only the findings that changed; a collection the data sync
+already folded under the current rules is not folded again by the findings per CI; `shadow` builds the Summary groupings in
+full and compares them with the build from what changed (the finding views and the findings per CI are no longer compared --
+the run says so once). The remediation tasks hash every finding as they did before the finding hashes existed. The finding
+hashes and the working pairs left by earlier releases are removed in idle time. The text below describes the design as built
+on 2026-11-23 and is kept for its history; where it speaks of the finding views or the findings per CI's rows, this paragraph
+wins.
 
 **The data sync works on what changed (#1319, SCALE-2 -- one setting, ON by default).** At a large install every phase of the
 data sync rebuilt from the WHOLE newest collection every run; most findings are the same as the run before. The setting

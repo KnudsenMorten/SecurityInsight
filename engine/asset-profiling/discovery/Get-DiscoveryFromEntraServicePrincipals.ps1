@@ -3,6 +3,7 @@
     Discovery source: Entra ID service principals (for the identity engine).
 
     Endpoint: GET https://graph.microsoft.com/v1.0/servicePrincipals
+              + (LIST KEPT: the beta read below adds only the deactivated state -- the whole record comes from the v1.0 read)
               + GET beta/servicePrincipals?$select=id,isDisabled,disabledByMicrosoftStatus (#1515, the deactivated apps)
     Auth:     Microsoft Graph with Application.Read.All
 
@@ -47,6 +48,7 @@ function Get-SISpDeactivationMap {
     [CmdletBinding()]
     param([string]$Token, [scriptblock]$Fetch)
     $map = @{}
+    # LIST KEPT: this beta read adds only the deactivated state (id + isDisabled + disabledByMicrosoftStatus); the whole record comes from the v1.0 read
     $url = 'https://graph.microsoft.com/beta/servicePrincipals?$select=id,isDisabled,disabledByMicrosoftStatus&$top=999'
     $onPage = {
         param($PageRows)

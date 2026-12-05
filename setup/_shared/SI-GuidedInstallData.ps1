@@ -468,6 +468,9 @@ function Invoke-SIInstallInvardiaKey {
             }
         }
         if ($Ctx.Seams['InvardiaClaimHttp']) { $s.ClaimHttp = $Ctx.Seams['InvardiaClaimHttp'] }
+        # framework UPDATE-RETRY-AFTER-1: a 503 / 429 claim is asked again -- the person sees each wait (and tests never sleep)
+        $s.RetryOnWait = { param($st, $sec, $att) Write-SIInstallConsole -Ctx $c -Text ('      Invardia is busy -- asking again in {0} s (attempt {1} of 3)' -f $sec, ($att + 1)) -Color 'Yellow' }
+        if ($Ctx.Seams['Sleep']) { $s.RetrySleep = { param($sec) & $c.Seams.Sleep $sec } }
         $community = ([string]$Ctx.Edition -ne 'pro')
         $lic = if ($community) { '' } else { [IO.File]::ReadAllText($Ctx.LicencePath).Trim() }
         $state = ConvertFrom-SIInvardiaUpdateState -Json (& $s.ReadSecret 'SI-Update-State')
@@ -987,8 +990,10 @@ function Test-SIInstallArmUnregistered {
 }
 
 function Test-SIInstallSqlUnregistered {
-    <# True when preflight-providers found Microsoft.Sql not registered yet (the install registers it before pro-sql). #>
+    <# True when preflight-providers found Microsoft.Sql not registered yet (the install registers it before pro-sql) and the
+       resource-group step has not registered it since (providersRegisteredNow: framework 12.11d, the name is checked then). #>
     param($Ctx)
+    if (@($Ctx.Facts['providersRegisteredNow'] | Where-Object { $_ }) -contains 'Microsoft.Sql') { return $false }
     @($Ctx.Facts['providersToRegister'] | Where-Object { $_ }) -contains 'Microsoft.Sql'
 }
 
@@ -1118,8 +1123,9 @@ function Get-SIInstallDataStepTable {
         $n = $ctx.Names
         $srv = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SISqlServer' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; ServerName = $n.SqlServer; ErrorAction = 'SilentlyContinue' })
         if ($srv) { $ctx.Facts['sqlServerExisted'] = $true; return @() }
-        # Before Microsoft.Sql is registered ARM refuses the name check (MissingSubscriptionRegistration): the name is
-        # checked when the server is created, after the install registers the provider (preflight-names lists it).
+        # Before Microsoft.Sql is registered ARM refuses the name check (MissingSubscriptionRegistration): the resource-group
+        # step runs this check again right after it registers the provider, before anything is created (framework 12.11d);
+        # a create refused for the name is caught and said in plain words (Get-SIInstallNameConflictFailure).
         if (Test-SIInstallSqlUnregistered -Ctx $ctx) { return @() }
         $chk = Invoke-SIInstallAz -Ctx $ctx -Command 'Invoke-SIAzRestMethod' -Arguments ([ordered]@{ Method = 'POST'
             Path = ('/subscriptions/{0}/providers/Microsoft.Sql/checkNameAvailability?api-version=2021-11-01' -f $ctx.Values['subscriptionId'])

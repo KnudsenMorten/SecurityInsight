@@ -57,6 +57,13 @@
     that removes or closes keeps its own full key-to-key compare (the findings per CI's swap, the lifecycle, the changes,
     the remediation tasks), unchanged.
 
+    moved on purpose 2026-12-04 (datasync speed batch A item 1, owner-approved): THE DATA SYNC NO LONGER USES THE TWO PHASES
+    BELOW -- the prepared view columns and the findings per CI's work rows are always built in full and no finding hash is made
+    (measured at a large install: the hashes cost ~6,000 s per collection, more than the full fill, while ~86-96 % of the
+    findings change every run). The functions stay for their tests and a direct caller (-ChangedSet / -WorkChangedSet); the
+    remediation tasks hash every finding when no finding hashes are there (as before the hashes existed); the old hashes go by
+    Clear-SIDataChangedSetOldHashes. SI_Data_ChangedSet still drives the phases that keep their own keys (the findings per
+    CI's staging by changed CIs, What changed).
     PER PHASE (docs\DESIGN.md "The data sync works on what changed"):
       view context (finding side)  changed-set -- the prepared view columns are a function of the finding's document only
       findings per CI (work rows)  changed-set -- the projected document fields of the work table, carried from the
@@ -191,6 +198,37 @@ function Read-SIDataChangedSetMode {
         if (-not $ready) { $o = [pscustomobject]@{ Mode = 'off'; Source = 'the database does not have its tables yet (the update adds them)' } }
     }
     $o
+}
+
+function Clear-SIDataChangedSetLeftovers {
+    <#
+        2026-12-04 (speed batch A item 1, review 1): THE IDLE MODE'S CLEAN-UP of what the two phases left behind -- the data sync no
+        longer makes or reads any of it, whatever SI_Data_ChangedSet says: the working pairs (sidata.ChangedSetCarry), the
+        finding hashes (sidata.FindingHash, FindingHashState), the phases' records (sidata.ChangedSetRun) and the report prints
+        (sidata.ChangedSetReportPrint). In batches of at most -Batch rows (a statement per batch, DELETE TOP), asking -StopNow
+        before every batch (the idle mode's own stop rule; a stop leaves the rest to the next idle pass). ONE plain INFO line
+        when rows went. Never throws: a failure is one INFO line and the next pass goes on. Answers the rows removed. A test may
+        keep a direct caller's working rows -- the data sync's own calls never write them any more.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$StopNow, [scriptblock]$Log = { param($l, $m) }, [int]$Batch = 50000)
+    $total = 0L
+    $ask = { if (-not $StopNow) { return '' }; $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'stop' }; $w }
+    # the hashes' state first: a collection whose state is gone is never taken as hashed while its rows are still going
+    $tables = @('sidata.ChangedSetCarry', 'sidata.FindingHashState', 'sidata.FindingHash', 'sidata.ChangedSetRun', 'sidata.ChangedSetReportPrint')
+    try {
+        foreach ($t in $tables) {
+            while ($true) {
+                if (& $ask) { break }
+                $sql = "SET NOCOUNT ON; IF OBJECT_ID(N'$t') IS NULL SELECT CONVERT(bigint, 0); ELSE BEGIN DELETE TOP (CONVERT(int, @Batch)) FROM $t /* one-statement-ok: at most @Batch rows of a table no run reads any more */; SELECT CONVERT(bigint, @@ROWCOUNT); END"
+                $n = [long](& $Invoke $sql @{ Batch = [string]$Batch } 'scalar')
+                $total += $n
+                if ($n -lt $Batch) { break }
+            }
+            if (& $ask) { break }
+        }
+        if ($total -gt 0) { & $Log 'INFO' ('what changed: {0:N0} row(s) of finding hashes and working pairs that no run reads any more were removed in idle time' -f $total) }
+    } catch { & $Log 'INFO' ('what changed: the finding hashes and working pairs no run reads any more were not all removed ({0}) -- the next idle pass goes on' -f (Get-SIDataChangedSetSafeError $_)) }
+    $total
 }
 
 function Get-SIDataChangedSetSchemaCheckSql {

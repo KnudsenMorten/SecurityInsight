@@ -19,14 +19,15 @@ BeforeAll {
             param($Sql, $Params, $Mode)
             $box.Calls++; $box.Modes += $Mode
             if ($Mode -ne 'reader') { return }   # the updater's store answers rows ONLY in reader mode
-            $pl = $box.Level; $pb = $box.By; $app = if ($Params.AppId) { $Params.AppId } else { $box.AppId }
+            $pl = $box.Level; $pb = $box.By; $pm = $box.Marker; $app = if ($Params.AppId) { $Params.AppId } else { $box.AppId }
+            $box.Params = $Params
             $o = ''
             if (-not $Params.Level) { if (-not $pl) { $o = 'unchanged' } else { $box.Level = ''; $box.By = ''; $box.Source = ''; $o = 'removed' } }
             elseif (-not $app) { $o = 'no-app' }
             elseif ($pl -eq $Params.Level -and $pb -eq 'Invardia portal' -and $box.AppId -eq $app) { $o = 'unchanged' }
             else { $box.Level = $Params.Level; $box.By = 'Invardia portal'; $box.Source = 'customer'; $box.AppId = $app; $o = 'applied' }
-            if ($o -ne 'no-app') { $box.Marker = $(if ($Params.Level) { $Params.Level } else { 'none' }) }
-            , @(@{ Outcome = $o; PrevLevel = $pl; PrevBy = $pb; Level = [string]$Params.Level; Consent = $(if ($box.Level) { '{0}|{1}|{2}' -f $box.Level, $box.Source, $box.By } else { '' }) })
+            if ($o -ne 'no-app') { $box.Marker = $(if ($Params.Level) { $Params.Level } elseif ($Params.MarkLevel -eq 'read') { 'read' } else { 'none' }) }
+            , @(@{ Outcome = $o; PrevLevel = $pl; PrevBy = $pb; PrevMark = $pm; Level = [string]$Params.Level; Consent = $(if ($box.Level) { '{0}|{1}|{2}' -f $box.Level, $box.Source, $box.By } else { '' }) })
         }.GetNewClosure()
         [pscustomobject]@{ Invoke = $inv; Box = $box }
     }
@@ -54,6 +55,39 @@ Describe 'the call to Invardia' {
     }
 }
 
+Describe '#1540 (3): SI reads its OWN product''s level' {
+    It 'a portal with a level per product: the call with SI''s install key gets SecurityInsight''s level, and SI applies exactly that one' {
+        # a fake Invardia holding the environment's level and a level per product (DESIGN ch 7: inv.SupportAccessProductLevels);
+        # the install key names the product, and the answer is that product's own level (else the environment's)
+        $portal = @{ env = 'setup'; products = @{ securityinsight = 'read'; 'pim-manager' = 'troubleshoot' }; keys = @{ 'inv-si-key' = 'securityinsight'; 'inv-pim-key' = 'pim-manager' }; asked = @() }
+        $get = {
+            param($Uri, $Headers)
+            $prod = $portal.keys[$Headers['X-Invardia-Install-Key']]; $portal.asked += $prod
+            $lv = if ($portal.products.ContainsKey($prod)) { $portal.products[$prod] } else { $portal.env }
+            [pscustomobject]@{ environmentId = 'e'; product = $prod; supportConsent = [pscustomobject]@{ level = $lv; appId = $script:App } }
+        }.GetNewClosure()
+        $db = New-FakePro -Level 'setup' -By 'Invardia portal' -AppId $script:App
+        $r = Invoke-SISupportPortalConsent -Get $get -Sql $db.Invoke -InstallKey 'inv-si-key'
+        @($portal.asked) | Should -Be @('securityinsight') -Because 'SI asks with its OWN install key only'
+        $r.Level | Should -Be 'read' -Because 'SecurityInsight''s own level, not the environment''s setup nor PIM''s troubleshoot'
+        $db.Box.Marker | Should -Be 'read'; $db.Box.Level | Should -Be ''
+        # no product level: the environment's
+        $portal.products.Remove('securityinsight')
+        (Invoke-SISupportPortalConsent -Get $get -Sql $db.Invoke -InstallKey 'inv-si-key').Level | Should -Be 'setup'
+    }
+    It 'an answer that names ANOTHER product is never applied (nothing is changed); securityinsight / si / no product name are SI''s' {
+        $db = New-FakePro -Level 'setup' -By 'Invardia portal' -AppId $script:App
+        $other = { [pscustomobject]@{ environmentId = 'e'; product = 'pim-manager'; supportConsent = [pscustomobject]@{ level = 'none' } } }
+        $r = Invoke-SISupportPortalConsent -Get $other -Sql $db.Invoke -InstallKey 'k'
+        $r.Action | Should -Be 'skipped'; $r.Line | Should -Match 'another product'
+        $db.Box.Calls | Should -Be 0; $db.Box.Level | Should -Be 'setup'
+        foreach ($p in 'securityinsight', 'SecurityInsight', 'si') {
+            (ConvertFrom-SISupportPortalAnswer -Answer ([pscustomobject]@{ product = $p; supportConsent = [pscustomobject]@{ level = 'read' } })).Ok | Should -BeTrue
+        }
+        (ConvertFrom-SISupportPortalAnswer -Answer ([pscustomobject]@{ supportConsent = [pscustomobject]@{ level = 'read' } })).Level | Should -Be 'read'
+    }
+}
+
 Describe 'applying the level, read back' {
     It 'setup over a derived troubleshoot: applied as customer / Invardia portal, read back, the marker written, the change named' {
         $db = New-FakePro -Level 'troubleshoot' -By 'caj-si-updater (derived)' -AppId $script:App
@@ -68,10 +102,40 @@ Describe 'applying the level, read back' {
     It 'none removes the consent (read back as removed); unknown values are none; the same level again changes nothing' {
         $db = New-FakePro -Level 'setup' -By 'Invardia portal' -AppId $script:App
         (Invoke-SISupportPortalConsent -Get (Answer 'setup') -Sql $db.Invoke -InstallKey 'k').Action | Should -Be 'unchanged'
-        $r = Invoke-SISupportPortalConsent -Get (Answer 'read') -Sql $db.Invoke -InstallKey 'k'
+        $r = Invoke-SISupportPortalConsent -Get (Answer 'admin') -Sql $db.Invoke -InstallKey 'k'
         $r.Action | Should -Be 'removed'; $r.Change.To | Should -Be 'none'
         $db.Box.Level | Should -Be ''
         $db.Box.Marker | Should -Be 'none'
+        (Invoke-SISupportPortalConsent -Get (Answer 'none') -Sql $db.Invoke -InstallKey 'k').Action | Should -Be 'unchanged'
+    }
+    It '#1540 read: NO consent row (the signed open then refuses every session), the marker says read, the change is said and audited' {
+        $db = New-FakePro -Level 'setup' -By 'Invardia portal' -AppId $script:App
+        $r = Invoke-SISupportPortalConsent -Get (Answer 'read') -Sql $db.Invoke -InstallKey 'k'
+        $r.Action | Should -Be 'removed'; $r.Level | Should -Be 'read'
+        $r.Change.From | Should -Match '^setup'; $r.Change.To | Should -Be 'read'
+        $r.Line | Should -Match 'the standing read-only access only: no new support session can open; one still open is closed by the heartbeat at its next tick'
+        $db.Box.Level | Should -Be '' -Because 'read is never written into cfg.SupportConsent'
+        $db.Box.Params.Level | Should -Be ''; $db.Box.Params.MarkLevel | Should -Be 'read'
+        $db.Box.Marker | Should -Be 'read'
+        # the same read again: nothing changes; none after read: a change of the level (no row either way), said
+        (Invoke-SISupportPortalConsent -Get (Answer 'read') -Sql $db.Invoke -InstallKey 'k').Action | Should -Be 'unchanged'
+        $n = Invoke-SISupportPortalConsent -Get (Answer 'none') -Sql $db.Invoke -InstallKey 'k'
+        $n.Action | Should -Be 'applied'; $n.Change.From | Should -Be 'read'; $n.Change.To | Should -Be 'none'
+        $db.Box.Marker | Should -Be 'none'
+        $b = Invoke-SISupportPortalConsent -Get (Answer 'read') -Sql $db.Invoke -InstallKey 'k'
+        $b.Action | Should -Be 'applied'; $b.Change.From | Should -Be 'none'; $b.Change.To | Should -Be 'read'
+        # read -> troubleshoot writes the row again
+        $t = Invoke-SISupportPortalConsent -Get (Answer 'troubleshoot') -Sql $db.Invoke -InstallKey 'k'
+        $t.Action | Should -Be 'applied'; $db.Box.Level | Should -Be 'troubleshoot'
+    }
+    It '#1540 a level is never written for read: the statement''s row level is only troubleshoot / setup; the marker takes read' {
+        $s = Get-SISupportPortalConsentSql
+        $s | Should -Match "WHEN @MarkLevel = N'read' THEN N'read'"
+        $s | Should -Match 'PrevMark'
+        # SQL variable names ignore case: a parameter must never also be DECLAREd (the first 3.1.81 build sent @Mark next to
+        # the statement's own @mark -- "The variable name '@mark' has already been declared", caught by the REAL SQL test)
+        foreach ($k in 'Level', 'MarkLevel', 'AppId', 'By') { $s | Should -Not -Match ("(?i)(DECLARE|,)\s*@{0}\s+n?varchar|DECLARE[^;]*\s@{0}\s+(n?varchar|uniqueidentifier)" -f $k) -Because "@$k is a parameter" }
+        (Get-SISupportPortalAppliedLevels) | Should -Be @('none', 'read', 'troubleshoot', 'setup')
     }
     It 'the app id comes from the answer, else the recorded one; none anywhere = said, not applied' {
         $db = New-FakePro

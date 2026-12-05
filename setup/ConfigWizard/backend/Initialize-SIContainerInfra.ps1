@@ -168,15 +168,18 @@ else {
         $acrNew = if ($patternNames) { [string](Get-SISetupNamesFromResourceGroup -ResourceGroupName $ResourceGroupName -SubscriptionId $SubscriptionId)['Acr'] }
                   else { Get-SISetupGlobalName -Kind Acr -Label $ResourceGroupName -Suffix $acrSfx }
     }
-    $acrHave = @(); $acrReadFailed = $false
+    # every resource of the group (not only registries): framework 12.11d (review round 2, item 5) -- a half-made install of an
+    # earlier release with the 6-hex token (its storage account or Key Vault made, no registry yet) keeps that token for the registry
+    $acrInRg = @(); $acrReadFailed = $false
     try {
         if (Get-SIResourceGroupArm -Name $ResourceGroupName -SubscriptionId $SubscriptionId) {
-            $acrHave = @(Get-SIArmResource -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.ContainerRegistry/registries' -SubscriptionId $SubscriptionId |
-                         ForEach-Object { "$($_.Name)".Trim() } | Where-Object { $_ })
+            $acrInRg = @(Get-SIArmResource -ResourceGroupName $ResourceGroupName -SubscriptionId $SubscriptionId | Where-Object { $_ -and "$($_.Name)".Trim() })
         }
     } catch { $acrReadFailed = $true }
     if ($acrReadFailed) { _Warn ("Could not read the resource group {0} for an existing container registry, so the name earlier releases used is kept: {1}" -f $ResourceGroupName, $acrOld) }
-    $AcrName = Resolve-SISetupDefaultGlobalName -Kind Acr -Wanted $acrNew -Legacy @($acrOld) -Existing $acrHave -ReadFailed:$acrReadFailed
+    $acrLabel = if ($patternNames) { [string](Get-SISetupNamesFromResourceGroup -ResourceGroupName $ResourceGroupName -SubscriptionId $SubscriptionId)['EnvLabel'] } else { $ResourceGroupName }
+    $acrPicks = Resolve-SISetupDefaultGlobalNames -Defaults ([ordered]@{ Acr = @{ Wanted = $acrNew; Legacy = @($acrOld); Label = $(if ($acrSfx) { $acrLabel } else { '' }) } }) -InRg $acrInRg -ReadFailed:$acrReadFailed -ResourceGroup $ResourceGroupName
+    $AcrName = [string]$acrPicks['Acr']
 }
 $EnvName             = _PickName $EnvName 'SI_Bootstrap_EnvName' 'ContainerEnv' 'cae-securityinsight'
 $ManagedIdentityName = _PickName $ManagedIdentityName 'SI_Bootstrap_ManagedIdentityName' 'ManagedIdentity' 'uami-securityinsight'

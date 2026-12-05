@@ -39,6 +39,8 @@ if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Jo
 if (-not (Get-Command -Name Read-SILicenceSupersededMark -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-LicenceSuperseded.ps1') }
 # Invardia S16: the install's lasting id (SI-InstallId) as X-Invardia-Install-Id on the knock
 if (-not (Get-Command -Name ConvertTo-SIInvardiaInstallId -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-InvardiaInstallId.ps1') }
+# framework UPDATE-RETRY-AFTER-1 (Invardia 2026-12-04): the knock and the pull honour 503 / 429 + Retry-After -- the ONE rule
+if (-not (Get-Command -Name Invoke-SIInvardiaRetry -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-InvardiaRetry.ps1') }
 
 # NO Set-StrictMode HERE -- a dot-sourced file that sets it leaks into the caller's scope.
 
@@ -180,7 +182,7 @@ function Test-SILicenceRequestFile {
           * the signature verifies against the trusted signers (the framework verifier);
           * the dates make it valid today;
           * the REAL tenant is one of its tenantIds;
-          * the product is securityinsight;
+          * the product INSIDE the signed payload is exactly SecurityInsight (framework 12.6c; none = accepted during the transition);
           * every feature it grants is one SecurityInsight has.
         Returns @{ Ok; Problems; License; Text }. Never throws.
     #>
@@ -208,17 +210,16 @@ function Test-SILicenceRequestFile {
     if (-not (Get-Command -Name Resolve-AitLicenseStatus -ErrorAction SilentlyContinue)) { $problems.Add('the licence verifier is not installed'); return (& $res $null $text) }
     $lic = Resolve-AitLicenseStatus -Document $doc -TrustedCertsB64 $TrustedCertsB64 -Now $Now
     if ("$($lic.Status)" -eq 'Invalid') { $problems.Add(("the licence does not verify: {0}" -f $lic.Reason)); return (& $res $lic $text) }
+    # Framework 12.6c LICENCE-PRODUCT-SIGNED: the product is read ONLY from the SIGNED payload (the bytes just verified) and must
+    # be exactly 'SecurityInsight' (case-sensitive) -- the envelope's 'product' is not signed and decides nothing. A licence
+    # naming none is accepted during the transition (Test-SILicenceAcceptWithoutProduct, SI-FeatureCatalog.ps1).
+    if (-not (Get-Command -Name Set-SILicenceProductStatus -ErrorAction SilentlyContinue)) { $problems.Add('the licence verifier is not installed'); return (& $res $lic $text) }
+    $lic = Set-SILicenceProductStatus -License $lic -Document $doc
+    if ("$($lic.ProductProblem)") { $problems.Add([string]$lic.ProductProblem); return (& $res $lic $text) }
     if ("$($lic.Status)" -ne 'Valid')   { $problems.Add(("the licence dates are not valid today: {0} ({1})" -f $lic.Status, $lic.Reason)) }
     $ids = @($lic.TenantIds | Where-Object { $_ } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
     if ($ids -notcontains $TenantId.ToLowerInvariant()) {
         $problems.Add(("the licence is for tenant(s) {0}, not for this tenant {1}" -f $(if ($ids.Count) { $ids -join ', ' } else { 'none' }), $TenantId))
-    }
-    # The product: the signed payload's when it says one, else the file's own field. Never absent.
-    $prod = ''
-    try { $p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("$($doc.payloadB64)")) | ConvertFrom-Json; if ($p.PSObject.Properties['product']) { $prod = "$($p.product)" } } catch { }
-    if (-not $prod -and $doc.PSObject.Properties['product']) { $prod = "$($doc.product)" }
-    if (($prod -replace '[^A-Za-z]', '').ToLowerInvariant() -ne $script:SILicenceRequestProduct) {
-        $problems.Add(("the licence is for product '{0}', not SecurityInsight" -f $prod))
     }
     if (Get-Command -Name Test-SILicenseForInstall -ErrorAction SilentlyContinue) {
         $known = @(); if (Get-Command -Name Get-SIFeatureCatalog -ErrorAction SilentlyContinue) { $known = @(Get-SIFeatureCatalog | ForEach-Object { $_.Name }) }
@@ -370,12 +371,12 @@ function Invoke-SILicenceRequestHttp {
         elseif ($resp -is [System.Net.WebResponse]) {
             try { $sr = New-Object System.IO.StreamReader($resp.GetResponseStream()); $body = $sr.ReadToEnd(); $sr.Close() } catch { }
         }
-        $ra = 0
-        try {
-            if ($resp -is [System.Net.WebResponse]) { [void][int]::TryParse([string]$resp.Headers['Retry-After'], [ref]$ra) }
-            elseif ($resp.Headers.RetryAfter) { if ($resp.Headers.RetryAfter.Delta) { $ra = [int]$resp.Headers.RetryAfter.Delta.Value.TotalSeconds } }
-        } catch { }
-        return [pscustomobject]@{ Status = $code; Body = $body; RetryAfter = $ra; Error = "HTTP $code" }
+        # the Retry-After header as sent (Windows PowerShell's WebResponse, or PowerShell 7's HttpResponseMessage) -- read by the
+        # ONE helper of the rule (review round 1, 3.1.81: on PowerShell 7 the old '.Delta.Value' read 0, as PowerShell unwraps
+        # the Nullable[TimeSpan], so every 503 / 429 waited 30 s whatever Invardia said)
+        $rah = ''; try { $rah = [string](Get-SIInvardiaRetryAfterHeader $resp) } catch { $rah = '' }
+        $ra = 0; [void][int]::TryParse("$rah".Trim(), [ref]$ra)
+        return [pscustomobject]@{ Status = $code; Body = $body; RetryAfter = $ra; RetryAfterHeader = $rah; Error = "HTTP $code" }
     }
 }
 
@@ -399,6 +400,8 @@ function Invoke-SILicenceRequest {
           SaveState     { param($CompactJson) }  the Pro database mirror                          (optional)
           Now           { } -> [datetime] UTC                                                      (default)
           Log           { param($Level, $Text) }  Level = info | warn                              (default Write-Host / Write-Warning)
+          RetrySleep    { param($Seconds) }  the wait before a 503 / 429 knock or pull is asked again (framework
+                        UPDATE-RETRY-AFTER-1, Invoke-SIInvardiaRetry; default Start-Sleep)          (optional)
         Returns @{ Status; Action; Message; Problems; State }.
           Action: none | waiting | knocked | pending | installed | refused | rejected | invalid | network | error
     #>
@@ -431,6 +434,10 @@ function Invoke-SILicenceRequest {
         # (no GetNewClosure anywhere a file function is called: a closure cannot see functions dot-sourced into a caller's scope)
         $http = if ($Seams['Http']) { $Seams['Http'] } else { { param($u, $b, $t, $k, $iid) Invoke-SILicenceRequestHttp -Uri $u -Body $b -Token $t -TimeoutSec $TimeoutSec -InstallKey $k -InstallId $iid } }
         $base = Get-SILicenceRequestBaseUrl -BaseUrl $BaseUrl
+        # framework UPDATE-RETRY-AFTER-1: a 503 / 429 on the knock or the pull is asked again after Retry-After (at most 120 s;
+        # 30 s without one), 3 attempts in all; a Retry-After above 120 s gives up at once and the later-run rule below applies
+        $lrSleep = $Seams['RetrySleep']
+        $lrOnWait = { param($st, $sec, $att) & $log 'info' ("Invardia is busy -- asking again in {0} s (attempt {1} of 3)" -f $sec, ($att + 1)) }
         $now = ([datetime](& $nowF)).ToUniversalTime()
         $state = ConvertFrom-SILicenceRequestState -Json (& $Seams.ReadSecret $script:SILicenceRequestSecretState)
         $state.lastCheckUtc = $now
@@ -501,7 +508,8 @@ function Invoke-SILicenceRequest {
             $body = New-SILicenceRequestBody -Version $Version -TenantId $tenant -InstallId $iid -Edition $Edition -ContactEmail $ContactEmail -CurrentLicenceId $cid -CurrentValidTo $cv -CurrentLicenceSha256 $csha
             & $log 'info' ("asking Invardia for a licence ({0}) for tenant {1}" -f $Why, $tenant)
             # Invardia S16: the same lasting id as X-Invardia-Install-Id (the knock only -- the pull carries its token, no id)
-            $r = & $http ($base + '/api/licence-requests') $body $null $ikey (ConvertTo-SIInvardiaInstallId $iid)
+            # framework UPDATE-RETRY-AFTER-1: the knock too (a repeat knock returns the same request -- asking again doubles nothing)
+            $r = Invoke-SIInvardiaRetry -Call { & $http ($base + '/api/licence-requests') $body $null $ikey (ConvertTo-SIInvardiaInstallId $iid) } -Sleep $lrSleep -OnWait $lrOnWait
             $code = [int]$r.Status
             if ($code -in @(200, 201, 202)) {
                 $j = $null; try { $j = "$($r.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { }
@@ -559,7 +567,7 @@ function Invoke-SILicenceRequest {
         $pull = {
             $tok = "$(& $Seams.ReadSecret $script:SILicenceRequestSecretToken)".Trim()
             if (-not $tok -or $tok -eq '-') { return 'reknock' }
-            $r = & $http ($base + '/api/licence-requests/pull') '{}' $tok
+            $r = Invoke-SIInvardiaRetry -Call { & $http ($base + '/api/licence-requests/pull') '{}' $tok } -Sleep $lrSleep -OnWait $lrOnWait
             $tok = $null
             $code = [int]$r.Status
             if ($code -eq 401) { & $log 'info' 'the pull token is no longer accepted -- asking again'; return 'reknock' }

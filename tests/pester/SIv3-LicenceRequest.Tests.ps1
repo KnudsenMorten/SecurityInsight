@@ -43,13 +43,16 @@ BeforeAll {
     }
     function script:New-LicText {
         param([string[]]$TenantIds = @($script:Tenant), [int]$FromDays = -1, [int]$ToDays = 365, [string]$Product = 'SecurityInsight',
-              [string[]]$Features = @('correlation', 'servicenow-connector'), [switch]$OtherSigner, [string]$LicenseId = ([guid]::NewGuid().ToString()), [string]$Sku = 'Pro')
-        $payload = [ordered]@{
-            licenseId = $LicenseId; customer = 'Test Customer'; sku = $Sku; features = $Features; tenantIds = $TenantIds
-            validFrom = $script:T0.Date.AddDays($FromDays).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
-            validTo   = $script:T0.Date.AddDays($ToDays).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
-            graceDays = 30
-        } | ConvertTo-Json -Compress
+              [string[]]$Features = @('correlation', 'servicenow-connector'), [switch]$OtherSigner, [string]$LicenseId = ([guid]::NewGuid().ToString()), [string]$Sku = 'Pro',
+              # framework 12.6c: -SignedProduct puts 'product' first INSIDE the signed payload; -Product is the unsigned envelope's
+              [string]$SignedProduct)
+        $pl = [ordered]@{}
+        if ($PSBoundParameters.ContainsKey('SignedProduct')) { $pl.product = $SignedProduct }
+        $pl.licenseId = $LicenseId; $pl.customer = 'Test Customer'; $pl.sku = $Sku; $pl.features = $Features; $pl.tenantIds = $TenantIds
+        $pl.validFrom = $script:T0.Date.AddDays($FromDays).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        $pl.validTo   = $script:T0.Date.AddDays($ToDays).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        $pl.graceDays = 30
+        $payload = $pl | ConvertTo-Json -Compress
         $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
         $key = if ($OtherSigner) { $script:OtherRsa } else { $script:Rsa }
         $sig = $key.SignData($bytes, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
@@ -69,6 +72,7 @@ BeforeAll {
         $script:Calls = New-Object System.Collections.Generic.List[object]
         $script:Installed = New-Object System.Collections.Generic.List[object]
         $script:LogLines = New-Object System.Collections.Generic.List[string]
+        $script:Waits = New-Object System.Collections.Generic.List[int]
         $script:Clock = $script:T0
         $script:TokenN = 0
         $script:TokenTid = $script:Tenant
@@ -86,6 +90,8 @@ BeforeAll {
             Install     = { param($text, $tid) $script:Installed.Add([pscustomobject]@{ Text = $text; Tenant = $tid }); $script:Secrets['SI-License'] = $text; [pscustomobject]@{ Ok = $true; Message = 'installed' } }
             Now         = { $script:Clock }
             Log         = { param($l, $t) $script:LogLines.Add("$l $t") }
+            # framework UPDATE-RETRY-AFTER-1: a 503 / 429 knock or pull is asked again -- recorded, never a real wait
+            RetrySleep  = { param($s) $script:Waits.Add([int]$s) }
         }
     }
     function script:Run([switch]$Force, [string]$Contact, [string]$Edition) {
@@ -347,7 +353,9 @@ Describe 'approved: verify OFFLINE, then Set-SILicense, then read back' {
         @{ Case = 'a bad signature';    Expect = 'does not verify' }
         @{ Case = 'expired dates';      Expect = 'dates are not valid' }
         @{ Case = 'not valid yet';      Expect = 'dates are not valid' }
-        @{ Case = 'another product';    Expect = 'product' }
+        @{ Case = 'another product';    Expect = 'this licence is for PIM4EntraPS' }
+        @{ Case = 'the envelope says SecurityInsight, the signed payload another'; Expect = 'this licence is for ScheduleIT' }
+        @{ Case = 'a case variant';     Expect = 'this licence is for securityinsight' }
         @{ Case = 'a Community sku';    Expect = 'names no SecurityInsight Pro edition' }   # #510: the edition decides, features[] does not
     ) {
         $file = switch ($Case) {
@@ -356,7 +364,9 @@ Describe 'approved: verify OFFLINE, then Set-SILicense, then read back' {
             'a bad signature'  { New-LicFile (New-LicText -OtherSigner) }
             'expired dates'    { New-LicFile (New-LicText -FromDays -400 -ToDays -40) }
             'not valid yet'    { New-LicFile (New-LicText -FromDays 5 -ToDays 400) }
-            'another product'  { New-LicFile (New-LicText -Product 'PIM4EntraPS') }
+            'another product'  { New-LicFile (New-LicText -Product 'PIM4EntraPS' -SignedProduct 'PIM4EntraPS') }
+            'the envelope says SecurityInsight, the signed payload another' { New-LicFile (New-LicText -Product 'SecurityInsight' -SignedProduct 'ScheduleIT') }
+            'a case variant'   { New-LicFile (New-LicText -SignedProduct 'securityinsight') }
             'a Community sku'  { New-LicFile (New-LicText -Features @('*') -Sku 'Community') }
         }
         $script:File = $file; $script:Pull = { Ok 200 @{ status = 'Approved'; licence = $script:File } }
@@ -371,14 +381,27 @@ Describe 'approved: verify OFFLINE, then Set-SILicense, then read back' {
         (State).status | Should -Be 'pending'
         ($script:LogLines -join "`n") | Should -Match 'warn the licence Invardia sent was NOT installed'
     }
-    It 'a real Invardia-signed file (the dual-signer fixture) verifies its SIGNATURE but is refused: it is another product''s' {
+    It 'a real Invardia-signed file (the dual-signer fixture) verifies its SIGNATURE but is refused -- never by its unsigned envelope (framework 12.6c)' {
         $fx = Join-Path $script:RepoRoot 'sync\tests\fixtures\pime2e-dual-signer.aitlicense'
         if (-not (Test-Path -LiteralPath $fx)) { Set-ItResult -Skipped -Because 'sync/ is not in this checkout'; return }
         $text = [IO.File]::ReadAllText($fx)
+        # its envelope says PIM4EntraPS; its signed payload (issued before revision 2) names no product and sku Community
         $v = Test-SILicenceRequestFile -Licence (New-LicFile $text) -TenantId '00000000-0000-0000-0000-000000000001' -Now ([datetime]'2026-10-04')
         $v.License.Status | Should -Be 'Valid'                       # the real trusted signers, no test key
         $v.Ok | Should -BeFalse
-        ($v.Problems -join ' ') | Should -Match "product 'PIM4EntraPS'"
+        ($v.Problems -join ' ') | Should -Not -Match 'PIM4EntraPS' -Because 'the envelope is not signed and decides nothing'
+        ($v.Problems -join ' ') | Should -Match 'names no SecurityInsight Pro edition'
+        # after the transition (the release that sets the code default off) a licence naming no product is refused for that
+        Mock Test-SILicenceAcceptWithoutProduct { $false }
+        $v2 = Test-SILicenceRequestFile -Licence (New-LicFile $text) -TenantId '00000000-0000-0000-0000-000000000001' -Now ([datetime]'2026-10-04')
+        ($v2.Problems -join ' ') | Should -Match 'does not name its product'
+    }
+    It 'framework 12.6c: signed SecurityInsight passes; signed with no product passes during the transition; the source has no envelope fallback' {
+        (Test-SILicenceRequestFile -Licence (New-LicFile (New-LicText -SignedProduct 'SecurityInsight')) -TenantId $script:Tenant -TrustedCertsB64 @($script:TestCertB64) -Now $script:T0).Ok | Should -BeTrue
+        (Test-SILicenceRequestFile -Licence (New-LicFile (New-LicText -Product 'PIM4EntraPS')) -TenantId $script:Tenant -TrustedCertsB64 @($script:TestCertB64) -Now $script:T0).Ok | Should -BeTrue
+        $src = (Get-Command Test-SILicenceRequestFile).Definition
+        $src | Should -Not -Match '\$doc\.product'
+        $src | Should -Not -Match "-replace '\[\^A-Za-z\]'"
     }
     It 'the default Install seam is setup/Set-SILicense.ps1 with the token tenant and the vault -- over REST on the updater too (#521: no az)' {
         $root = Join-Path $TestDrive 'si'
@@ -460,15 +483,17 @@ Describe 'rejected, 422, 429, other 4xx, network' {
         $null = Run
         @(Knocks).Count | Should -Be 2
     }
-    It '429 with Retry-After 60 -> the next try is at least 60 s later (pull: and never before pollAfterSeconds)' {
+    It '429 with Retry-After 60 -> asked again in the run (UPDATE-RETRY-AFTER-1, 3 attempts), then the next try is at least 60 s later (pull: and never before pollAfterSeconds)' {
         $script:Knock = { Ok 429 @{ error = 'rate' } 60 }
         $r = Run
         $r.Action | Should -Be 'waiting'
+        @(Knocks).Count | Should -Be 3 -Because 'a 429 with Retry-After <= 120 s is asked again: 3 attempts in all'
+        @($script:Waits) | Should -Be @(60, 60)
         ((State).nextKnockUtc - $script:T0).TotalSeconds | Should -BeGreaterOrEqual 60
         $script:Clock = $script:T0.AddSeconds(30); $null = Run
-        @(Knocks).Count | Should -Be 1
+        @(Knocks).Count | Should -Be 3
         $script:Clock = $script:T0.AddSeconds(61); $null = Run
-        @(Knocks).Count | Should -Be 2
+        @(Knocks).Count | Should -Be 6
         # on pull
         Reset-World
         $null = Run

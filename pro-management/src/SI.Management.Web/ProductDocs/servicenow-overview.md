@@ -47,7 +47,7 @@ rules and Vulnerability Response transform own every record and make every chang
 | **How the data moves** | The ServiceNow data-out connector posts rows to your Import Set staging tables through the Import Set API | Your MID Server reads SQL views through a JDBC data source into an import set |
 | **ServiceNow credential in SecurityInsight** | An API key, or a user and a password, in your Key Vault | None |
 | **Objects** | CIs (output *ServiceNow CI hand-off*), vulnerable items (output *ServiceNow vulnerable items*), remediation tasks and their links (outputs *ServiceNow remediation tasks* and *ServiceNow remediation task links*) | CIs, tags, relations, proposed CIs, vulnerable items, remediation tasks and their links, batches |
-| **Which rows** | The full current scoped state, every sync, each row with `u_action` | Every row, every time; you filter on `u_changed_at` |
+| **Which rows** | CIs and vulnerable items: the full current scoped state, every sync, each row with `u_action`. Remediation tasks and links: a row when its values change | Every row, every time; you filter on `u_changed_at` |
 | **When to import** | When the batch's `complete` row is in the staging status table | When the batch is complete in `snowstage.vImportBatch` |
 
 Both routes follow [the SecurityInsight data contract](data-out-contract): one key per record, one set of values, one
@@ -61,7 +61,8 @@ test batch...**.
 
 ## What every sync sends
 
-Every sync of the push sends, per output, **one batch** with the full current state of the records in scope:
+Every sync of the push sends, per output, **one batch**. For the CIs and the vulnerable items it holds the full current
+state of the records in scope:
 
 1. a `writing` row in the staging status table;
 2. every record in scope, each row with `u_action` (`new`, `update`, `close`, `reopen`, `held` or `out_of_scope`),
@@ -70,6 +71,22 @@ Every sync of the push sends, per output, **one batch** with the full current st
 
 The CIs are sent before the vulnerable items. An unchanged record arrives as `update` with the same `u_row_hash`, so your
 transform can skip it. Import a batch only when its `complete` row exists.
+
+## When ServiceNow cannot take a send
+
+SecurityInsight checks your staging tables before every sync and reads back a row of each send. What you see:
+
+- **A column a task or link output sends by default is missing** in your table: that column is left out with a warning,
+  and the rows go.
+- **A value is longer than its column**: only the rows with such a value are held; the rest go, and the held rows go once
+  the column is wider.
+- **The push is held as a whole** (a column that must be there is missing, the table maps by label, the staging status
+  table is missing or short of a column, or no connection), or **it stops while sending** because the rows arrive empty
+  or a row SecurityInsight sent cannot be found: an alert mail goes to the safety-check mail recipients, and also to the
+  addresses in the setting *ServiceNow hold alert recipients*. It names the table and what to fix. One mail per episode;
+  the next send that goes through clears it.
+
+Every message, its cause and its fix are on [ServiceNow troubleshooting and FAQ](servicenow-troubleshooting).
 
 ## The scoped subset
 
@@ -129,5 +146,7 @@ when a record leaves the scope:
 
 `u_si_correlation_id` is SecurityInsight's key for one CI, and the CI rows and the vulnerability rows carry the same
 key. A vulnerable item's key is `u_si_correlation_id` + `u_vulnerability`. In IRE, keep your own identification rules
-first, and use `u_si_correlation_id` at most as the last identifier entry. See
+first, and use `u_si_correlation_id` at most as the last identifier entry. A remediation task's key is `u_si_task_id`, a
+task link's `u_si_task_id` + `u_vulnerability`; never coalesce either on `u_si_correlation_id`, which on those rows is the
+CI key, or the asset's key for an asset that is not a CI. See
 [ServiceNow staging tables and columns](servicenow-columns#keys).

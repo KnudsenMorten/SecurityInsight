@@ -153,8 +153,11 @@ IF OBJECT_ID(N'cfg.UplinkOutbox') IS NULL
     SELECT CAST(0 AS int) AS Kept;
 ELSE
 BEGIN
+    -- #1538 the record once: the SQL helper may run this again after a COMMIT it did not see -- the same job, kind and moment
+    -- (@NowUtc, the caller's own) is kept once, never sent twice
     INSERT cfg.UplinkOutbox (Job, Kind, RecordJson, CreatedUtc, Attempts, LastAttemptUtc, LastAnswer)
-    VALUES (@Job, @Kind, @Json, @NowUtc, 1, @NowUtc, @Answer);
+    SELECT @Job, @Kind, @Json, @NowUtc, 1, @NowUtc, @Answer
+    WHERE NOT EXISTS (SELECT 1 FROM cfg.UplinkOutbox AS x WHERE x.Job = @Job AND x.Kind = @Kind AND x.CreatedUtc = CONVERT(datetime2(3), @NowUtc));
 $bound
     SELECT CAST(1 AS int) AS Kept;
 END

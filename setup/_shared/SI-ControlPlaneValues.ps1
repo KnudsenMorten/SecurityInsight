@@ -95,12 +95,14 @@ function Get-SIControlPlaneMailList {
        sign-in): those stay with Invardia's rights path. A recipient list is
        SET AS A WHOLE (it replaces the list); each address is checked as the web app checks it. Written at the scope the web
        app writes it (the setting's one engine, else 'solution'). ONCE PER VALUE (cfg.InstallState 'CPSetting:<name>'): a
-       change an Admin makes afterwards in the web app is kept. A constant, changed in code only. #>
+       change an Admin makes afterwards in the web app is kept. A constant, changed in code only. 3.1.79: + SI_ServiceNowHoldMail_To. #>
     @('SI_Mail_Mode', 'SI_Mail_From',
       'SendMail', 'MailTo', 'RiskAnalysis_Summary_SendMail', 'RiskAnalysis_Summary_To', 'RiskAnalysis_Detailed_SendMail', 'RiskAnalysis_Detailed_To',
       'Mail_CloseLoop_Daily_SendMail', 'Mail_CloseLoop_Daily_To',
       'SI_Pro_DepartmentReport_SendMail', 'SI_Pro_TechnicalReview_SendMail', 'SI_Pro_GovernanceNotify_SendMail', 'SI_Pro_TaskDigest_SendMail',
-      'SI_GuardMail_Enabled', 'SI_GuardMail_To', 'SI_Pro_DataQuality_Mail_Enabled', 'SI_Pro_DataQuality_Mail_To')
+      'SI_GuardMail_Enabled', 'SI_GuardMail_To', 'SI_Pro_DataQuality_Mail_Enabled', 'SI_Pro_DataQuality_Mail_To',
+      # 3.1.79 (the owner's decision, relayed by Invardia: set for the customer by us): the ServiceNow hold alert's extra recipients
+      'SI_ServiceNowHoldMail_To')
 }
 
 function Test-SIControlPlaneMailAddress {

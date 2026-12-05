@@ -35,7 +35,8 @@ To test in a developer or sub-production instance:
    changes nothing, the columns in `u_si_cleared` are cleared and no other empty column is, and a batch is imported only
    after its `complete` row.
 5. Work through the approval checklist in `HOW-TO-TEST.md`.
-6. Connect the real feed: the JDBC data sources, or the three table names on the data-out connector. Then ask your
+6. Connect the real feed: the JDBC data sources, or the table names on the data-out connector (CI, vulnerable items,
+   staging status, and the remediation task and task link tables if you take them). Then ask your
    SecurityInsight admin for a test batch (**Send a test batch...** on the card *ServiceNow: one route*): at most 5 real
    rows per output, mode `test`, which your importer must skip.
 

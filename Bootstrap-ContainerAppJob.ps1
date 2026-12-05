@@ -279,8 +279,8 @@ if (-not $cliBound.ContainsKey('Engines') -and -not $global:SI_Bootstrap_Engines
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\pro-data\Invoke-SIDataSync.ps1')) { $Engines += 'asset-datasync' }
     # #271: the SQL CMDB connector, for a Pro install with a Pro database (its CI table lives there).
     if ((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\asset-cmdb\Invoke-SICmdbSql.ps1')) -and (($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase) -or ($global:SI_Pro_DataSqlServer -and $global:SI_Pro_DataSqlDatabase))) { $Engines += 'asset-cmdb-sql' }
-    # The close-loop's daily mail is its own job; its code lives in the asset-cmdb engine folder, beside the close-loop.
-    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\asset-cmdb\Invoke-SICloseLoopMail.ps1')) { $Engines += 'close-loop-mail' }
+    # The mail job (the outbox in both editions; SecurityInsight Pro's close-loop mails where the package carries them).
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\close-loop\Invoke-SIMailJob.ps1')) { $Engines += 'close-loop-mail' }
     # #236: asset tagging as a container job (Community edition and Pro, #750 (2)) -- where the settings layer exists, because the job's
     # rules come from the Pro templates (SI_ProAssetTaggingPath). Report only until SI_Pro_AssetTagging_Apply is on.
     if ((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\pro-settings\SI-ProSettings.ps1')) -and

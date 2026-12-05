@@ -586,7 +586,7 @@ function Sync-SIAuditDcrAfterSchema {
             param($scope)
             $global:AzDceDetails = Get-SIDceList @AuthParams -Verbose:$false 4>$null
             $global:AzDcrDetails = Get-SIDcrList @AuthParams -Verbose:$false 4>$null
-            if (Get-Command Apply-SIDcrScopeFilter -ErrorAction SilentlyContinue) {
+            if (Get-Command Apply-SIDcrScopeFilter -ErrorAction Ignore) {
                 Apply-SIDcrScopeFilter -Scope $scope -DcrName $DcrName -DceName $global:SI_DceName `
                                        -SubscriptionId $global:SI_AzSubscriptionId `
                                        -DceResourceGroup $global:SI_DceResourceGroup `

@@ -10,8 +10,9 @@
              -> 201 { runId, token, tokenHeader: 'X-Invardia-Install-Token', eventsUrl, statusUrl }
       EVENTS POST <eventsUrl> (= <base>/api/install/events), header X-Invardia-Install-Token = the run's token, body
              { seq, step: { id, title }, state: started|ok|warning|failed|skipped|waiting|completed, at, durationMs?,
-             message?, errorClass? } -- step ids: check, download, verify, build, apply, migrate, health, done, failed,
-             rollback. The same (seq, state) twice is stored once.
+             message?, errorClass?, fixKind? } -- step ids: check, download, verify, build, apply, migrate, health, done,
+             failed, rollback. The same (seq, state) twice is stored once. fixKind (#1540, only on a failed event):
+             customer-config | product-defect -- Get-SIUpdateTrackFixKind.
       ENDS   done + completed | the failed stage as the last event (failed) | rollback + completed ("rolled back").
              A run that only checked (check / done only, or from = to) is closed by Invardia and not listed by default.
 
@@ -101,10 +102,13 @@ function New-SIUpdateRunOpenBody {
 }
 
 function New-SIUpdateRunEventBody {
-    <# PURE. One stage event. -ErrorClass only when it fits Invardia's shape; the message is scrubbed here. #>
+    <# PURE. One stage event. -ErrorClass only when it fits Invardia's shape; the message is scrubbed here. -FixKind (#1540,
+       UPDATE-TRACK "who acts", Invardia 1.0.1545): customer-config | product-defect, ONLY on a failed event -- anything else
+       is left out (Invardia reads absent as "what the kind of run implies"). #>
     param([Parameter(Mandatory)][int]$Seq, [Parameter(Mandatory)][string]$Stage,
           [Parameter(Mandatory)][ValidateSet('started', 'ok', 'warning', 'failed', 'skipped', 'waiting', 'completed')][string]$State,
-          [Parameter(Mandatory)][datetime]$At, [AllowNull()]$DurationMs, [AllowEmptyString()][AllowNull()][string]$Message, [AllowEmptyString()][AllowNull()][string]$ErrorClass)
+          [Parameter(Mandatory)][datetime]$At, [AllowNull()]$DurationMs, [AllowEmptyString()][AllowNull()][string]$Message, [AllowEmptyString()][AllowNull()][string]$ErrorClass,
+          [AllowEmptyString()][AllowNull()][string]$FixKind)
     if ($script:SIUpdateTrackStages -notcontains $Stage) { throw "not an update stage: $Stage" }
     $b = [ordered]@{ seq = $Seq; step = [ordered]@{ id = $Stage; title = $script:SIUpdateTrackTitles[$Stage] }; state = $State
                      at = $At.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
@@ -114,7 +118,49 @@ function New-SIUpdateRunEventBody {
     if ($m) { $b.message = $m }
     $c = "$ErrorClass".Trim()
     if ($c -match '^[A-Za-z][A-Za-z0-9._-]{0,39}$') { $b.errorClass = $c }
+    $fk = "$FixKind".Trim()
+    if ($State -eq 'failed' -and $script:SIUpdateTrackFixKinds -ccontains $fk) { $b.fixKind = $fk }
     $b | ConvertTo-Json -Compress -Depth 4
+}
+
+# #1540 (framework UPDATE-TRACK "Who acts", Invardia 2026-12-04, live 1.0.1545): the closed list a failed event may carry --
+# the same list and meaning as a run report's FixKind (CLOSE-LOOP; Invardia packages/core REPORT_FIX_KINDS)
+$script:SIUpdateTrackFixKinds = @('customer-config', 'product-defect')
+# a failure whose cause is the CUSTOMER's own Azure resources or rules, not SI's code: a policy that denies, a lock, a quota,
+# a subscription that is disabled / gone / read only, a resource provider not registered, a consent not given
+$script:SIUpdateTrackCustomerResourceRx = '(?i)RequestDisallowedByPolicy|disallowed by policy|\bpolicy (assignment|definition)\b.*\bden|\bScopeLocked\b|\bresource lock\b|\bQuotaExceeded\b|\bquota\b.*\b(exceeded|reached|limit)\b|\bSubscriptionNotFound\b|\bSubscriptionDisabled\b|ReadOnlyDisabledSubscription|\bThe subscription\b[^.;:\n]{0,80}\b(is disabled|could not be found|was not found|is in read-?only state)\b|MissingSubscriptionRegistration|\bnot registered to use namespace\b|\bAADSTS65001\b|\bconsent\b.*\b(not|has not been) (been )?granted\b|\badmin consent\b.*\brequired\b'
+
+function Get-SIUpdateTrackFixKind {
+    <#
+        PURE. #1540: WHO ACTS on a failed update stage -- SI classifies its own step failures:
+          customer-config  a missing right, setting or consent (the error class's own FixKind -- engine\_shared\SI-ErrorClass.ps1
+                           Get-SIErrorFixKind: the -403 classes, licence-invalid, config-missing, settings-error, grant-missing),
+                           a customer action the updater recorded (-Kind customer-action), or a problem with the customer's own
+                           Azure resources (a policy deny, a lock, a quota, a disabled / missing subscription, a provider not
+                           registered, a consent not given)
+          ''               a class that is nobody's fix (transient-sql, #913: never a fix request) -- no fixKind is sent
+          product-defect   everything else
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$ErrorClass, [AllowEmptyString()][AllowNull()][string]$Message, [AllowEmptyString()][AllowNull()][string]$Kind)
+    if ("$Kind".Trim() -eq 'customer-action') { return 'customer-config' }
+    # review round 1: the error CLASS decides first; the customer-resource words are read ONLY when the class is empty or the
+    # generic 'error' / 'unknown' -- a transient-sql or a product class is never turned into customer-config by its text
+    $c = "$ErrorClass".Trim().ToLowerInvariant()
+    if (-not $c -or $c -in 'error', 'unknown') {
+        if ("$Message" -match $script:SIUpdateTrackCustomerResourceRx) { return 'customer-config' }
+        return 'product-defect'
+    }
+    if ($c) {
+        $k = ''
+        if (Get-Command -Name Get-SIErrorFixKind -ErrorAction SilentlyContinue) { try { $k = [string](Get-SIErrorFixKind -ErrorClass $c) } catch { $k = 'product-defect' } }
+        # the classifier not loaded: the same two lists, so a missing right is never reported as SI's defect
+        elseif ($c -in @('graph-403', 'defender-403', 'arm-403', 'kv-403', 'storage-403', 'licence-invalid', 'config-missing', 'settings-error', 'grant-missing')) { $k = 'customer-config' }
+        elseif ($c -eq 'transient-sql') { $k = '' }
+        else { $k = 'product-defect' }
+        if ($k -eq 'customer-config') { return 'customer-config' }
+        if (-not $k) { return '' }
+    }
+    'product-defect'
 }
 
 function Send-SIUpdateTrackHttp {
@@ -149,13 +195,13 @@ function Get-SIUpdateTrackNow {
 
 function Send-SIUpdateTrackEvent {
     <# One event of the open run. A failed post stops the tracking for the rest of the run. Returns $true when accepted. #>
-    param([Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$State, [AllowNull()]$DurationMs, [string]$Message, [string]$ErrorClass, $At)
+    param([Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$State, [AllowNull()]$DurationMs, [string]$Message, [string]$ErrorClass, $At, [string]$FixKind)
     $t = Get-SIUpdateTrack
     if (-not $t.Open -or $t.Broken -or $t.Closed) { return $false }
     try {
         $when = if ($At) { ([datetime]$At).ToUniversalTime() } else { Get-SIUpdateTrackNow }
         $t.Seq++
-        $body = New-SIUpdateRunEventBody -Seq $t.Seq -Stage $Stage -State $State -At $when -DurationMs $DurationMs -Message $Message -ErrorClass $ErrorClass
+        $body = New-SIUpdateRunEventBody -Seq $t.Seq -Stage $Stage -State $State -At $when -DurationMs $DurationMs -Message $Message -ErrorClass $ErrorClass -FixKind $FixKind
         $h = @{ Accept = 'application/json' }; $h[$script:SIUpdateTrackConfig.TokenHeader] = $t.Token
         $r = & $t.Transport $t.EventsUrl $h $body
         $code = [int]$r.Status
@@ -288,19 +334,27 @@ function Stop-SIUpdateTrack {
         }
         $now = Get-SIUpdateTrackNow
         $dur = if ($t.StageAt) { [long][Math]::Max(0, ($now - [datetime]$t.StageAt).TotalMilliseconds) } else { $null }
-        $send = { param($st, $state, $d, $msg, $cls) if (Send-SIUpdateTrackEvent -Stage $st -State $state -DurationMs $d -Message $msg -ErrorClass $cls -At $now) { $posted.Add("$st/$state") } }
+        $send = { param($st, $state, $d, $msg, $cls, $fk) if (Send-SIUpdateTrackEvent -Stage $st -State $state -DurationMs $d -Message $msg -ErrorClass $cls -At $now -FixKind "$fk") { $posted.Add("$st/$state") } }
         if ($ExitCode -ne 0) {
             # the failure that ended it: the last one recorded outside the check (a refused licence request does not stop an update)
             $fails = @($Failures | Where-Object { $_ })
             $last = @($fails | Where-Object { "$($_.Step)" -notin @('licence', 'claim', 'signin', 'settings', 'manifest', 'updater') } | Select-Object -Last 1)
             if (-not $last.Count) { $last = @($fails | Select-Object -Last 1) }
             $text = if ($last.Count) { "$($last[0].Text)" } else { ("the update run ended with exit code {0}" -f $ExitCode) }
+            # round 2: who acts is judged on the REAL failure text, never on the forced update's outcome line that replaces it
+            $failText = $text
             if ("$($t.ForceLine)".Trim()) { $text = "forced update: $($t.ForceLine)" }
             $stage = if ($last.Count -and "$($last[0].Step)" -notin @('restore')) { ConvertTo-SIUpdateTrackStage -Step "$($last[0].Step)" -Stage $global:SI_UpdateStage } else { $t.Stage }
             if ($stage -eq 'rollback' -or ($stage -eq 'check' -and $t.Stage -ne 'check')) { $stage = $t.Stage }
             $cls = ''
             if (Get-Command -Name Get-SIErrorClass -ErrorAction SilentlyContinue) { try { $cls = [string](Get-SIErrorClass -Message $text) } catch { $cls = '' } }
-            & $send $stage 'failed' $(if ($stage -eq $t.Stage) { $dur } else { $null }) $text $cls
+            # #1540 UPDATE-TRACK "who acts": the failure SI classified -- a customer action it recorded carries its own class
+            $fkCls = $cls
+            if ($failText -ne $text -and (Get-Command -Name Get-SIErrorClass -ErrorAction SilentlyContinue)) { try { $fkCls = [string](Get-SIErrorClass -Message $failText) } catch { $fkCls = '' } }
+            $fkClass = if ($last.Count -and $last[0].PSObject.Properties['Class'] -and "$($last[0].Class)".Trim()) { "$($last[0].Class)" } else { $fkCls }
+            $fkKind = if ($last.Count -and $last[0].PSObject.Properties['Kind']) { "$($last[0].Kind)" } else { '' }
+            $fix = Get-SIUpdateTrackFixKind -ErrorClass $fkClass -Message $failText -Kind $fkKind
+            & $send $stage 'failed' $(if ($stage -eq $t.Stage) { $dur } else { $null }) $text $cls $fix
             $rolledBack = ("$global:SI_UpdateStage" -match '(?i)ROLLBACK|RESTORE') -or @($fails | Where-Object { "$($_.Step)" -eq 'restore' -or "$($_.Text)" -match '(?i)\brestored\b' }).Count -gt 0
             if ($rolledBack) { & $send 'rollback' 'completed' $null 'rolled back to the previous version' '' }
         } elseif ("$($t.ForceLine)".Trim()) {

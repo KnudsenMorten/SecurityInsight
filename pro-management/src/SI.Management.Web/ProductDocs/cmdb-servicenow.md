@@ -4,8 +4,8 @@ SecurityInsight Pro works with your CMDB in two directions:
 
 - **In:** your business services, their criticality and data sensitivity, and which assets belong to them. This
   weights the risk score (see [Weighted risk](weighted-risk)) and places assets in departments.
-- **Out:** SecurityInsight's view of every configuration item (CI) and every vulnerable item, handed to ServiceNow
-  through ServiceNow's own standard import. Your ServiceNow rules make every change.
+- **Out:** SecurityInsight's view of every configuration item (CI), every vulnerable item and every remediation task,
+  handed to ServiceNow through ServiceNow's own standard import. Your ServiceNow rules make every change.
 
 This page is for the SecurityInsight admin. The ServiceNow pages below are written for your ServiceNow administrators
 and developers.
@@ -81,9 +81,15 @@ To set it up in SecurityInsight:
   `database`.
 - **ServiceNow push:** on **Configuration > Connectors > Setup**, set up one ServiceNow connector with direction
   **data-out**: its instance URL, how it signs in (an API key, or a user and a password), **Verify**, and **Switch on**.
-  Set each output's table on *Data out: ServiceNow CI Import Set table* and *Data out: ServiceNow vulnerable item Import
-  Set table*, and the staging status table on *Data out: ServiceNow staging status table* (`u_si_staging_status` when not
-  set). Send the section **For your ServiceNow team** to your ServiceNow team.
+  Set each output's table on *Data out: ServiceNow CI Import Set table*, *Data out: ServiceNow vulnerable item Import
+  Set table*, *Data out: ServiceNow remediation task Import Set table* and *Data out: ServiceNow remediation task links
+  Import Set table*, and the staging status table on *Data out: ServiceNow staging status table*
+  (`u_si_staging_status` when not set). The two task outputs are on by default and send nothing until their tables are
+  set. Send the section **For your ServiceNow team** to your ServiceNow team.
+- **The hold alert:** when a push to ServiceNow is held as a whole, or stops while sending, an alert mail goes at once to
+  the safety-check mail recipients. Add your ServiceNow team in the setting **ServiceNow hold alert recipients**
+  (Mail & notifications); they get only this alert. See
+  [Setting up ServiceNow for SecurityInsight](servicenow-setup#the-hold-alert).
 - **Full resync and test batch:** the card **ServiceNow: one route** on the same page offers **Full resync...** (the next
   sync sends every record in scope as new) and **Send a test batch...** (the next sync first sends at most 5 rows per
   output in a batch the importer never imports). Each proposes the setting *SI_DataOut_ServiceNowRequest* on the settings
@@ -98,7 +104,9 @@ period of its kind, it is **retired**. The grace period is 30 days by default an
 **Configuration > Settings** (client PCs, servers, service principals, users, Azure VMs, other Azure resources).
 **Assets & services > CMDB > Not seen anymore** lists the assets in their grace period with their open findings; an
 Admin can retire one early, with a reason. Both changes are recorded in the audit log, and an asset that is seen again
-is active again. SecurityInsight hands the state to ServiceNow and never retires or deletes a CI there (see
+is active again. An asset deleted in Entra ID, Azure or Intune retires at once, on proof of the deletion, and its
+findings close as *asset deleted in* the source, never as fixed; a deletion that is undone reopens it. This is on by
+default, with one switch per source (*Retire at once when deleted in …*) on **Configuration > Settings**. SecurityInsight hands the state to ServiceNow and never retires or deletes a CI there (see
 [Handling records and states](servicenow-records-and-states)).
 
 ## ServiceNow credentials

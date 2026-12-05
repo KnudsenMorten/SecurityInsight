@@ -438,7 +438,8 @@ $imageOnlyWake = {
         $iwJob = "$UpdaterJob".Trim()
         $iw = Invoke-SIImageOnlyWakeCheck -Installed $siVersion -Ring $iwRing `
             -Ask { $rs = { param($n) if (Get-Command -Name Get-SITelemetryInstallKey -ErrorAction SilentlyContinue) { [string](Get-SITelemetryInstallKey -Name $n) } else { '' } }
-                   Request-SIInvardiaManifest -Kind code -Seams @{ ReadSecret = $rs } -RunningVersion $siVersion -Ring $iwRing -InstallId '' } `
+                   # -MaxAttempts 1: a 503 / 429 is never waited for here (the wake-up holds its lock before the run; the next one asks again)
+                   Request-SIInvardiaManifest -Kind code -Seams @{ ReadSecret = $rs } -RunningVersion $siVersion -Ring $iwRing -InstallId '' -MaxAttempts 1 } `
             -ReadMark { $row = @(& $proStore.Invoke (Get-SIImageOnlyWakeReadSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
                         if ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } elseif ($row) { [string]$row.Value } else { '' } } `
             -SaveMark { param($Json) $null = & $proStore.Invoke (Get-SIImageOnlyWakeSaveSql) ([ordered]@{ Value = $Json; By = 'caj-si-flow' }) 'nonquery' } `

@@ -54,8 +54,18 @@
     every other job, the deletes of retention (-AlwaysPace) and the housekeeping are paced as before, people or not.
     REAL DISTRESS STILL BACKS OFF: nobody on the web app removes only the PRE-EMPTIVE pauses. A statement that timed out or
     was throttled (-2, 258, 40501, 49918-49920, 10928/10929; noted by the data seam, Write-SISqlPacingDistress) within the
-    last 2 minutes, or the writer's own batch far slower than the ones before, brings back the rule as before -- a smaller
-    batch and a pause -- with or without people (Get-SISqlPacingDistress).
+    last 2 minutes brings back the rule as before -- a smaller batch and a pause -- with or without people
+    (Get-SISqlPacingDistress).
+    moved on purpose 2026-12-04 (datasync speed batch A, owner-approved; review 2): with NOBODY seen on the web app inside
+    the data sync, a batch far slower than the batches before it is NO LONGER distress (it was: 1.7 x their median) --
+    measured at a large install, ~2,100 s of a data sync were such pauses while nobody used the web app and no statement was
+    throttled (the batches are sized by their own time, so a range twice the median is normal, not distress). Only a
+    statement that timed out or was throttled brings the pauses back then. WHAT IS TRUE PER CASE, inside the data sync:
+      nobody seen     no pause; a timed-out / throttled statement in the last 2 minutes = the rule as before
+      people seen     exactly as at the release before: the database's figures (source 1 / 2) or, when neither can be read,
+      / not known     the measured statement time (source 3, #881); AND a batch far slower than the batches before it is
+                      still distress (Get-SISqlPacingDistress -Users) -- a slow batch pauses even with low figures, as before
+    Outside the data sync (Risk Analysis, the other jobs, the deletes of retention, the housekeeping) nothing changed.
 
     PS 5.1 safe: no ?. / ??, no ternary. No module.
 #>
@@ -307,7 +317,7 @@ function New-SISqlPacingUsersReader {
 # backs off -- smaller batches and a pause, exactly the rule as before -- whenever the database actually throttles or a
 # statement times out: a statement of this process that met one of these answers within the last 2 minutes
 # (Write-SISqlPacingDistress, called by the data seam on every failed statement), or the writer's own batch far slower than
-# the batches before it (Get-SISqlPacingMeasuredLoad at the high mark).
+# the batches before it (Get-SISqlPacingMeasuredLoad at the high mark) -- since 2026-12-04 NOT while nobody is seen (the header).
 $script:SISqlPacingDistressNumbers = @(-2, 258, 40501, 49918, 49919, 49920, 10928, 10929)
 $script:SISqlPacingDistressSeconds = 120
 
@@ -345,14 +355,18 @@ function Get-SISqlPacingDistress {
         as before, or $null (full pace). -P: the seam's pacer (its measured batch times, before -LastBatchMs is added);
         -NowUtc: the time. A throttled / timed-out statement within the last 2 minutes = Source 'throttled' (Max 100); else the
         writer's own batch at or above the high mark of its measured time = that measured load; else $null.
+        moved on purpose 2026-12-04 (datasync speed batch A, owner-approved): with -Users 'none' (nobody seen on the web app) the
+        writer's own slower batch is NO LONGER distress -- only a throttled / timed-out statement is; with people seen or not
+        known ('active' / 'unknown', or not given) exactly as before.
     #>
-    param([Parameter(Mandatory)][hashtable]$P, [long]$LastBatchMs = 0, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][hashtable]$P, [long]$LastBatchMs = 0, [datetime]$NowUtc = [datetime]::UtcNow, [string]$Users = 'unknown')
     $at = $global:SI_SqlPacingDistressUtc
     if ($at -is [datetime] -and ($NowUtc - $at).TotalSeconds -le $script:SISqlPacingDistressSeconds -and ($NowUtc - $at).TotalSeconds -ge -5) {
         $l = New-SISqlPacingLoad -Log 100 -Source 'throttled'
         $l.What = 'a statement timed out or was throttled'
         return $l
     }
+    if ($Users -eq 'none') { return $null }
     $m = Get-SISqlPacingMeasuredLoad -Times $P.Times.ToArray() -LastBatchMs $LastBatchMs
     if ($null -ne $m -and [double]$m.Max -ge [double]$P.High) { return $m }
     $null
@@ -642,9 +656,9 @@ function Invoke-SISqlPacing {
         $users = 'unknown'
         if ($script:SISqlPacingUserAware -and -not $AlwaysPace) { $users = Update-SISqlPacingUsers -P $p -Now $now }
         # nobody on the web app removes only the pre-emptive pauses: a database in real distress (a statement timed out or
-        # throttled, or a batch far slower than the ones before) gets the rule as before -- back-off with or without people
+        # throttled; a batch far slower than the ones before only while people are seen or not known, 2026-12-04) gets the rule as before
         $forced = $null
-        if ($script:SISqlPacingUserAware -and -not $AlwaysPace) { $forced = Get-SISqlPacingDistress -P $p -LastBatchMs $LastBatchMs }
+        if ($script:SISqlPacingUserAware -and -not $AlwaysPace) { $forced = Get-SISqlPacingDistress -P $p -LastBatchMs $LastBatchMs -Users $users }
         if ($users -eq 'none' -and $null -eq $forced) {
             if ($LastBatchMs -gt 0) { $p.Times.Add($LastBatchMs); while ($p.Times.Count -gt 20) { $p.Times.RemoveAt(0) } }
             $p.PauseMs = 0L; $p.State = 'normal'

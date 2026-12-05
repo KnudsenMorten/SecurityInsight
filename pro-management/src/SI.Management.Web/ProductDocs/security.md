@@ -11,7 +11,9 @@ review pack for your CISO is published at https://invardia.com/products/security
    The one exception is asset tagging, which has its own identity and writes tags only after you switch writing on.
 3. **One identity per role, each with only what its job needs.** See [Identities and permissions](identities-and-permissions).
 4. **The engine is one-way.** The web app writes requests and decisions; the engine pulls them and acts. The web app
-   can start named jobs but can never change the engine, its image or its database schema.
+   holds no right to start a job: a button such as *Run now* drops one request on a job-request queue (the web app may
+   only send to that one queue), and a job that runs as the engine identity starts the job. The web app can never change
+   the engine, its image or its database schema.
 5. **No secrets in settings.** Every job and app signs in with its managed identity: no password, client secret or
    certificate is created for them. The secrets that exist are the install key and what you supply (an SMTP password, an
    API key, a connector credential); they live only in the install's Key Vault and reach a job as a Key Vault reference.
@@ -56,7 +58,8 @@ control; the only difference by design is that an unconnected Community install 
 | Private network: private endpoints, private DNS, public endpoints closed (your choice at install) | Yes | Yes |
 | Browser hardening: HSTS, Content Security Policy, framing refused, anti-forgery on every change | Yes | Yes |
 | Signed updates: the release verified against keys shipped inside SecurityInsight, then by size and SHA-256 | Yes | Yes |
-| An audit trail the database protects from change, and its viewer (Configuration > History) | Yes | Yes |
+| An audit trail the database protects from change, and its viewer (Operations > Audit trail) | Yes | Yes |
+| Signed requests: the engine checks the signed sign-in of the person behind every web app change (Configuration > Signed requests) | Yes | Yes |
 | Second-person approval of a restore or a guard release (optional setting) | Yes | Yes |
 | Support access by the Invardia Support app: optional, off until you create it, at the level you choose | Yes | Yes |
 
@@ -100,6 +103,11 @@ trail cannot be changed or deleted, enforced by the database itself. See [SQL ac
 
 - Changes in the web app are staged and written only on *Review & commit*, each in one transaction with an audit row.
 - A change a job carries out names the person who asked for it, and the approver.
+- **Signed requests.** Every change made in the web app carries the signed sign-in of the person who made it, and the
+  engine checks that sign-in (signature, issuer, audience, time and person) before it acts on the change. At first
+  SecurityInsight only observes and reports what it would hold. Once a SuperAdmin adopts the recorded configuration on
+  *Configuration > Signed requests*, a change without a verified signed request is held and explained: new pipeline runs
+  wait until the change is undone or made again by a signed-in person. A run that is going is never stopped.
 - Exemptions are requested, approved by the domain's owners, reviewed monthly and ended, never deleted.
 - One deviation report lists every override, exemption, exclusion, disabled detection and changed setting.
 

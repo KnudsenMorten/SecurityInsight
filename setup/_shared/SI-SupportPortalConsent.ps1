@@ -7,10 +7,18 @@
     only EXECUTE the four signed support-grant procedures; SECAUDIT-1a: "the engine can never name a principal or raise a
     level") -- reads it with its OWN authenticated call:
         GET <base>/api/support/consent   header X-Invardia-Install-Key: <the install key>
-        -> 200 { environmentId, product, supportConsent: { level: 'troubleshoot' | 'setup' | 'none', appId?: '<guid>' } }
-    (the answer is for the key's own environment + product) and applies it on every run in the Pro database:
+        -> 200 { environmentId, product, supportConsent: { level: 'troubleshoot' | 'setup' | 'read' | 'none', appId?: '<guid>' } }
+    (the answer is for the key's own environment + product -- the level set for SecurityInsight itself in the portal, else
+    the environment's; an answer naming ANOTHER product is not applied) and applies it on every run in the Pro database:
       troubleshoot | setup   row 1 of cfg.SupportConsent = that level, Source 'customer' (the customer set it), ConsentedBy
                              'Invardia portal', the Support app = the answer's appId, else the one recorded there
+      read (#1540, framework SUPPORT-ACCESS-1 point 2 "Read only")
+                             the standing read-only access ONLY: the row is removed exactly as for none, so the signed open
+                             procedure refuses EVERY session (51803, no consent) -- no admin role, no session, whatever is
+                             asked; the read-only user and its role are NOT touched. The marker says 'read'. 'read' reaches
+                             SI only because the heartbeat lists it in SupportLevels (Invardia sends troubleshoot otherwise).
+                             'read' is NEVER written into cfg.SupportConsent: an install's earlier signed open procedure
+                             would read any level it does not know as troubleshoot (db_datareader).
       none / anything else   the row is removed: the support grant refuses to open (the read-only user is NOT touched --
                              framework point 5: never lose access)
       Invardia unreachable, or an answer without supportConsent: nothing is changed -- the last level stays
@@ -27,33 +35,53 @@ $script:SISupportPortalConsent = @{
     Path    = '/api/support/consent'
     Header  = 'X-Invardia-Install-Key'
     Base    = 'https://invardia.com'
+    # the levels that write a consent row (a session may be opened, never above it)
     Levels  = @('troubleshoot', 'setup')
+    # #1540 (framework SUPPORT-ACCESS-1 point 2): EVERY level this updater applies -- the heartbeat lists exactly these in its
+    # state field SupportLevels, so Invardia sends 'read' (else 'troubleshoot' in its place). Order: lowest first.
+    Applies = @('none', 'read', 'troubleshoot', 'setup')
+    # the product ids Invardia names SecurityInsight by in the answer's 'product' (its catalogue id; 'si' in the session record)
+    Products = @('securityinsight', 'si')
     GuidRx  = '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$'
 }
 
+function Get-SISupportPortalAppliedLevels {
+    <# PURE. #1540: the support levels this updater applies. The heartbeat (the engine, which never loads this file) sends
+       the same list as SupportLevels (engine\support-grant\SI-SupportGrant.ps1 Get-SISupportLevelsWire; a test holds the
+       two equal). #>
+    # unrolled on purpose (PS-LIST-1): callers collect it with @( )
+    $script:SISupportPortalConsent.Applies | ForEach-Object { [string]$_ }
+}
+
 function ConvertFrom-SISupportPortalAnswer {
-    <# PURE. Invardia's answer -> @{ Ok; Level ('troubleshoot' | 'setup' | 'none'); AppId (lower-case guid or ''); Why }. An
-       answer without supportConsent is NOT ok (nothing is changed); a level it does not know is 'none'. #>
+    <# PURE. Invardia's answer -> @{ Ok; Level ('troubleshoot' | 'setup' | 'read' | 'none'); AppId (lower-case guid or '');
+       Why }. An answer without supportConsent is NOT ok (nothing is changed); nor is an answer that names a product other
+       than SecurityInsight (#1540: the level is per product -- SI applies only its OWN); a level it does not know is 'none'. #>
     param($Answer)
     $bad = { param($w) [pscustomobject]@{ Ok = $false; Level = ''; AppId = ''; Why = $w } }
     if ($null -eq $Answer) { return (& $bad 'no answer') }
     $get = { param($o, $n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { $o[$n] } else { $null } } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     $sc = & $get $Answer 'supportConsent'
     if ($null -eq $sc) { return (& $bad 'the answer carries no supportConsent') }
+    $prod = ("" + (& $get $Answer 'product')).Trim().ToLowerInvariant()
+    if ($prod -and $prod -notin $script:SISupportPortalConsent.Products) { return (& $bad ('the answer is for another product ({0}), not SecurityInsight' -f ($prod -replace '[^a-z0-9._-]', '?'))) }
     $lv = ("" + (& $get $sc 'level')).Trim().ToLowerInvariant()
-    if ($lv -notin $script:SISupportPortalConsent.Levels) { $lv = 'none' }
+    if ($lv -notin $script:SISupportPortalConsent.Applies) { $lv = 'none' }
     $app = ("" + (& $get $sc 'appId')).Trim().ToLowerInvariant()
     if ($app -notmatch $script:SISupportPortalConsent.GuidRx) { $app = '' }
     [pscustomobject]@{ Ok = $true; Level = $lv; AppId = $app; Why = '' }
 }
 
 function Get-SISupportPortalConsentSql {
-    <# PURE. THE write (parameters @Level: troubleshoot | setup | '' = none; @AppId: '' = keep the recorded one; @By), then the
-       marker cfg.InstallState 'SupportConsentPortal'. ONE row back: Outcome (applied | removed | unchanged | no-app),
-       PrevLevel, PrevBy, Level, Consent (the row now: level|source|by; '' = none). #>
+    <# PURE. THE write (parameters @Level: troubleshoot | setup | '' = no row (none, and read); @MarkLevel: the level the marker
+       records -- none | read | troubleshoot | setup (#1540); @AppId: '' = keep the recorded one; @By), then the marker
+       cfg.InstallState 'SupportConsentPortal'. ONE row back: Outcome (applied | removed | unchanged | no-app), PrevLevel,
+       PrevBy, PrevMark (the level the marker recorded before; '' = none recorded), Level, Consent (the row now:
+       level|source|by; '' = none). #>
     @'
-DECLARE @pl nvarchar(16), @pb nvarchar(256), @pa uniqueidentifier, @app uniqueidentifier, @o nvarchar(16);
+DECLARE @pl nvarchar(16), @pb nvarchar(256), @pa uniqueidentifier, @app uniqueidentifier, @o nvarchar(16), @pm nvarchar(16) = N'';
 SELECT @pl = [Level], @pb = ConsentedBy, @pa = AppId FROM cfg.SupportConsent WHERE Id = 1;
+SELECT @pm = ISNULL(CASE WHEN ISJSON(Value) = 1 THEN LEFT(JSON_VALUE(Value, N'$.level'), 16) END, N'') FROM cfg.InstallState WHERE Name = N'SupportConsentPortal';
 SET @app = COALESCE(TRY_CONVERT(uniqueidentifier, NULLIF(@AppId, N'')), @pa);
 IF ISNULL(@Level, N'') = N''
 BEGIN
@@ -74,11 +102,12 @@ BEGIN
 END
 IF @o <> N'no-app'
 BEGIN
-    DECLARE @mark nvarchar(400) = LEFT(N'{"level":"' + CASE WHEN ISNULL(@Level, N'') = N'' THEN N'none' ELSE @Level END + N'","checkedUtc":"' + CONVERT(nvarchar(19), SYSUTCDATETIME(), 126) + N'Z"}', 400);
+    DECLARE @ml nvarchar(16) = CASE WHEN ISNULL(@Level, N'') <> N'' THEN @Level WHEN @MarkLevel = N'read' THEN N'read' ELSE N'none' END;
+    DECLARE @mark nvarchar(400) = LEFT(N'{"level":"' + @ml + N'","checkedUtc":"' + CONVERT(nvarchar(19), SYSUTCDATETIME(), 126) + N'Z"}', 400);
     UPDATE cfg.InstallState SET Value = @mark, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'SupportConsentPortal';
     IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'SupportConsentPortal', @mark, LEFT(@By, 256));
 END
-SELECT @o AS Outcome, ISNULL(@pl, N'') AS PrevLevel, ISNULL(@pb, N'') AS PrevBy, ISNULL(@Level, N'') AS [Level],
+SELECT @o AS Outcome, ISNULL(@pl, N'') AS PrevLevel, ISNULL(@pb, N'') AS PrevBy, @pm AS PrevMark, ISNULL(@Level, N'') AS [Level],
        ISNULL((SELECT [Level] + N'|' + Source + N'|' + ConsentedBy FROM cfg.SupportConsent WHERE Id = 1), N'') AS Consent;
 '@
 }
@@ -102,16 +131,28 @@ function Invoke-SISupportPortalConsent {
     if (-not $p.Ok) { return (& $out 'skipped' '' ('support consent (Invardia portal): {0} -- the last level stays' -f $p.Why) $null) }
     if ($WhatIf) { return (& $out 'planned' $p.Level ('support consent (Invardia portal): would apply level {0}' -f $p.Level) $null) }
     try {
+        # #1540: 'read' (like 'none') writes NO consent row -- the signed open refuses every session; only the marker says read
+        $rowLevel = if ($p.Level -in $c.Levels) { $p.Level } else { '' }
+        # review round 1: true words -- a session open right now is not closed by THIS step (the updater may not run the close);
+        # the heartbeat closes it at its next tick (#1540 b)
+        $what = if ($p.Level -in 'read', 'none') { (' -- {0}: no new support session can open; one still open is closed by the heartbeat at its next tick' -f $(if ($p.Level -eq 'read') { 'the standing read-only access only' } else { 'no support access' })) } else { '' }
         # 'reader': the updater's Pro store reads rows only in that mode (any other mode runs the statement without an answer)
-        $r = @(& $Sql (Get-SISupportPortalConsentSql) @{ Level = $(if ($p.Level -eq 'none') { '' } else { $p.Level }); AppId = $p.AppId; By = 'caj-si-updater' } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
-        $o = & $val $r 'Outcome'; $now = & $val $r 'Consent'
-        $from = if (& $val $r 'PrevLevel') { '{0} ({1})' -f (& $val $r 'PrevLevel'), (& $val $r 'PrevBy') } else { 'none' }
+        $r = @(& $Sql (Get-SISupportPortalConsentSql) @{ Level = $rowLevel; MarkLevel = $p.Level; AppId = $p.AppId; By = 'caj-si-updater' } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+        $o = & $val $r 'Outcome'; $now = & $val $r 'Consent'; $pm = & $val $r 'PrevMark'
+        $from = if (& $val $r 'PrevLevel') { '{0} ({1})' -f (& $val $r 'PrevLevel'), (& $val $r 'PrevBy') } elseif ($pm -eq 'read') { 'read' } else { 'none' }
         switch ($o) {
-            'unchanged' { return (& $out 'unchanged' $p.Level '' $null) }
+            'unchanged' {
+                # no row before and none now: none <-> read is still a change of the level (the marker), said and audited
+                if (-not $rowLevel -and $from -ne $p.Level) {
+                    if ($now) { return (& $out 'failed' $p.Level ('support consent (Invardia portal): level {0} received, but the consent still reads {1} -- the next update tries again' -f $p.Level, $now) $null) }
+                    return (& $out 'applied' $p.Level ('support consent (Invardia portal): {0} -> {1} (the level set in the Invardia portal){2}, read back' -f $from, $p.Level, $what) ([pscustomobject]@{ From = $from; To = $p.Level }))
+                }
+                return (& $out 'unchanged' $p.Level '' $null)
+            }
             'no-app' { return (& $out 'no-app' $p.Level ('support consent (Invardia portal): level {0} received, but no Support app is known here (Invardia sent no app id and none is recorded) -- not applied' -f $p.Level) $null) }
             'removed' {
-                if ($now) { return (& $out 'failed' 'none' ('support consent (Invardia portal): level none received, but the consent still reads {0} -- the next update tries again' -f $now) $null) }
-                return (& $out 'removed' 'none' ('support consent (Invardia portal): {0} -> none (the level set in the Invardia portal), read back' -f $from) ([pscustomobject]@{ From = $from; To = 'none' }))
+                if ($now) { return (& $out 'failed' $p.Level ('support consent (Invardia portal): level {0} received, but the consent still reads {1} -- the next update tries again' -f $p.Level, $now) $null) }
+                return (& $out 'removed' $p.Level ('support consent (Invardia portal): {0} -> {1} (the level set in the Invardia portal){2}, read back' -f $from, $p.Level, $what) ([pscustomobject]@{ From = $from; To = $p.Level }))
             }
             'applied' {
                 if ($now -ne ('{0}|customer|{1}' -f $p.Level, $c.By)) { return (& $out 'failed' $p.Level ('support consent (Invardia portal): level {0} sent, but the row reads {1} -- the next update tries again' -f $p.Level, $(if ($now) { $now } else { 'nothing' })) $null) }

@@ -20,7 +20,7 @@ A job you did not install (for example the ServiceNow steps without ServiceNow) 
 ## When it runs
 
 The pipeline starts every day at **19:00 in the local time of the install's Azure region** (for example Europe/Amsterdam
-for West Europe; Danish time when the region is not known), after the nightly update at 18:30 in the same time zone, so
+for West Europe; Danish time when the region is not known), after the evening update check at 18:30 in the same time zone, so
 the night's run is complete by 08:00. The Jobs page shows the time zone your install uses. The local time stays the same all year; summer time is handled for you. A start
 time you choose yourself is read in your installation's own time zone, which the guided install asks for.
 
@@ -64,9 +64,10 @@ If a scheduled start comes while a manual run is going, it also waits in the que
 
 ## The updater is never a pipeline step
 
-The updater job runs on its **own daily schedule, at 18:30 in the local time of the install's Azure region** (Danish
-time when the region is not known), in every mode. It is listed on the Jobs page under the
-jobs that are not a step of the pipeline, and it cannot be added to the pipeline.
+The updater job runs on its **own schedule, twice a day, at 18:30 and at 08:30 in the local time of the install's Azure
+region** (Danish time when the region is not known), in every mode. Its 15-minute check for security updates of the
+images (`caj-si-image-check`) is not a pipeline step either. The updater is listed on the Jobs page under the jobs that
+are not a step of the pipeline, and it cannot be added to the pipeline.
 
 - An update waits while a SecurityInsight job runs.
 - The pipeline waits while an update runs. Its requests stay queued and start after the update.

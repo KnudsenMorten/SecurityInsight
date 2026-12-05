@@ -1,0 +1,13 @@
+{
+  "version": "3.1.73",
+  "date": "2026-12-02",
+  "type": "fix-only",
+  "summary": "The Community edition carries only its own parts, and keeps every mail it sends.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Only its own parts",
+      "text": "The Community edition no longer carries parts that belong only to the Pro edition; every mail it sends today (sign-in, test and safety-check mails) is still sent."
+    }
+  ]
+}

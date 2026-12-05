@@ -322,8 +322,9 @@ BEGIN
         WHERE s.State <> N'closed'/*R:s.OwnerKey*/ AND NOT EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey)
           AND NOT EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = s.OwnerKey)
           AND EXISTS (SELECT 1 FROM @fr r WHERE s.DetectedBy IS NULL OR s.DetectedBy = N'' OR CHARINDEX(N';' + REPLACE(r.Name, N' ', N'') + N';', N';' + REPLACE(s.DetectedBy, N' ', N'') + N';') > 0));
-    SELECT @closed = COUNT(*) FROM sidata.CiFindingState WHERE State = N'closed' AND ClosedAt = @t/*R:OwnerKey*/;
-    SELECT @rekeyed = COUNT(*) FROM sidata.CiFindingState WHERE State = N'closed' AND ClosedAt = @t AND CloseReason = N'rekeyed'/*R:OwnerKey*/;
+    -- (2026-12-03) the closes of this collection and how many of them were a change of key, in ONE read (IX_CiFindingState_Closed:
+    -- a seek on the closed state and this time, the reason carried) -- the same two numbers as the two counts before
+    SELECT @closed = COUNT(*), @rekeyed = COUNT(CASE WHEN CloseReason = N'rekeyed' THEN 1 END) FROM sidata.CiFindingState WHERE State = N'closed' AND ClosedAt = @t/*R:OwnerKey*/;
 END
 ELSE
 BEGIN
@@ -1035,7 +1036,7 @@ function Test-SIDataFindingCollectionComplete {
         if ($null -eq $snap) { return [pscustomobject]@{ Complete = $false; Reason = 'the collection has no time' } }
         if (-not $ReadOrSkip) { return [pscustomobject]@{ Complete = $false; Reason = 'no run-health reader' } }
         if (-not (Get-Command -Name Test-SIVulnSnapshotComplete -ErrorAction SilentlyContinue)) {
-            . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'asset-cmdb', '_shared', 'SI-VulnDesired.ps1'))
+            . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'close-loop', '_shared', 'SI-VulnDesired.ps1'))
         }
         $a = & $ReadOrSkip (Get-SIVulnRunHealthKql) 'SI_RunHealth_CL'
         $runs = @(@($a) | Where-Object { $_ } | ForEach-Object {

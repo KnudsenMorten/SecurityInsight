@@ -39,7 +39,7 @@ $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Server -or -not $Database) { throw 'Initialize-SIVulnTargetSql: pass -Server and -Database (or set SI_VulnSync_SqlServer / SI_VulnSync_SqlDatabase).' }
 if (-not $AppId -or -not $TenantId -or -not $CertThumbprint) { throw 'Initialize-SIVulnTargetSql: the engine identity (SI_SPN_AppId / SI_SPN_TenantId / SI_SPN_CertThumbprint) is not set.' }
-. (Join-Path $siRoot 'engine\asset-cmdb\_shared\SI-VulnTarget.ps1')
+. (Join-Path $siRoot 'engine\close-loop\_shared\SI-VulnTarget.ps1')
 
 $schema = Get-Content -LiteralPath (Join-Path $siRoot 'sql\si-vulnerability-target.sql') -Raw
 if ($WhatIfPreference) {

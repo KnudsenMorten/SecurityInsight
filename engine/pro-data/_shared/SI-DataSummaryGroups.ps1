@@ -650,13 +650,13 @@ function Invoke-SIDataSummaryGroups {
         }
         if ($pending.Count -eq 0) { return [pscustomobject]@{ Status = 'ok'; Collections = 0; Pending = 0; Groups = 0 } }
         $sql = Get-SIDataSummaryGroupsSql -Plan $Plan
-        $dSql = $null; $dPrint = $null
+        $dSql = $null; $dPrint = $null; $sgNoCompare = $false
         if ("$ChangedSet" -in 'on', 'shadow') {
             try {
                 if ([string](& $Invoke (Get-SIDataSummaryGroupsDeltaSchemaCheckSql) @{} 'scalar') -eq '1') {
                     $dSql = Get-SIDataSummaryGroupsDeltaSql -Plan $Plan; $dPrint = Get-SIDataSummaryGroupsBuildPrint -Plan $Plan -Sql $dSql
                     # SI_Data_SummaryGroupsFromChanges 'off' (the job's own value, else the solution setting): every group, by the same statement
-                    if (-not $FullBuild -and -not (Test-SIDataSummaryGroupsFromChangesOn -Invoke $Invoke)) { $FullBuild = [switch]$true; & $Log 'INFO' 'groupings   : SI_Data_SummaryGroupsFromChanges is off -- every group is worked out again' }
+                    if (-not $FullBuild -and -not (Test-SIDataSummaryGroupsFromChangesOn -Invoke $Invoke)) { $FullBuild = [switch]$true; $sgNoCompare = $true; & $Log 'INFO' 'groupings   : SI_Data_SummaryGroupsFromChanges is off -- every group is worked out again' }
                 }
                 else { & $Log 'INFO' 'groupings   : the database does not have the summary groups'' finding hashes yet (the update adds them) -- built in full as before' }
             } catch { $dSql = $null; & $Log 'INFO' ("groupings   : the build from what changed is not available ({0}) -- built in full as before" -f $_.Exception.Message) }
@@ -706,7 +706,8 @@ function Invoke-SIDataSummaryGroups {
                     $kind = $(if ($fb -eq $true -or "$fb" -eq '1' -or "$fb" -eq 'True') { 'full' } else { 'changes' })
                     if ($fb -eq $true -or "$fb" -eq '1' -or "$fb" -eq 'True') { & $Log 'INFO' ("groupings   : collection {0} built in full -- {1}" -f $cidNow, (Get-SIDataSummaryGroupsRowValue $r 'Why')) }
                     else { & $Log 'INFO' ("groupings   : collection {0} built from what changed since collection {1} -- {2:N0} changed finding row(s), {3:N0} group row(s) computed again, {4:N0} carried" -f $cidNow, (Get-SIDataSummaryGroupsRowValue $r 'Base'), [long](Get-SIDataSummaryGroupsRowValue $r 'ChangedRows'), [long](Get-SIDataSummaryGroupsRowValue $r 'Recomputed'), [long](Get-SIDataSummaryGroupsRowValue $r 'Carried')) }
-                    if ("$ChangedSet" -eq 'shadow') {
+                    # (2026-12-04) SI_Data_SummaryGroupsFromChanges off = no shadow comparison either (the setting's text says so)
+                    if ("$ChangedSet" -eq 'shadow' -and -not $sgNoCompare) {
                         try {
                             $c = & $runOne $cidNow '0' '1'
                             $dd = [long](Get-SIDataSummaryGroupsRowValue $c 'Differences')

@@ -15,8 +15,9 @@
     Registry, storage account, Key Vault and SQL server names must be unique in ALL of Azure (they are DNS names:
     <name>.database.windows.net, <name>.vault.azure.net, ...). Without a subscription they carry the instance number 01
     (stsiprodcommunityca01) -- every install of the same edition then wants the SAME name. With -SubscriptionId they
-    carry a short STABLE per-install suffix instead: the first 6 hex characters of SHA-256(subscription id, lower case),
-    e.g. sql-si-prod-pro-ca-1a2b3c. Live 2026-10-07: a second customer's Pro install failed preflight because another
+    carry a STABLE per-install suffix instead: the first 12 hex characters of SHA-256(subscription id, lower case),
+    e.g. sql-si-prod-pro-ca-1a2b3c4d5e6f (framework 12.11d GLOBAL-NAME-TOKEN-1: 12 hex for every NEW install; releases
+    before 3.1.81 used 6 hex, and those installs keep them). Live 2026-10-07: a second customer's Pro install failed preflight because another
     tenant's install already held sql-si-prod-pro-ca. An EXISTING install keeps its names: the guided install looks for
     its resources first (Resolve-SIInstallExistingNames), the server / unattended / container setup the same way
     (Resolve-SISetupDefaultGlobalName), and only a resource none of them finds gets a new name.
@@ -179,33 +180,38 @@ function Get-SISetupResourceNames {
 }
 
 function Get-SISetupSubscriptionSuffix {
-    <# PURE. The per-install suffix for globally unique names: the first 6 hex characters of SHA-256 of the subscription
-       id (trimmed, lower case). The same subscription always gives the same suffix; '' without a subscription. #>
+    <# PURE. The per-install suffix for globally unique names: the first 12 hex characters (48 bits) of SHA-256 of the
+       subscription id (trimmed, lower case) -- framework 12.11d GLOBAL-NAME-TOKEN-1. Releases before 3.1.81 used the first
+       6 of the same hash; an install made with those keeps its names (Select-SISetupExistingName finds the 6-hex name, the
+       first 6 characters of this suffix). The same subscription always gives the same suffix; '' without a subscription. #>
     param([AllowEmptyString()][AllowNull()][string]$SubscriptionId)
     $id = "$SubscriptionId".Trim().ToLowerInvariant()
     if (-not $id) { return '' }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($id)) } finally { $sha.Dispose() }
-    (-join ($h[0..2] | ForEach-Object { $_.ToString('x2') }))
+    (-join ($h[0..5] | ForEach-Object { $_.ToString('x2') }))
 }
 
 # ------------------------------------------------------------------------------------------------------------------------
 # Framework section 5.5 (owner 2026-11-04, OPEN-30: "i hate the si method, and love the pim method"): the names a NEW guided install
 # gets. <type>-si[-<purpose>] -- no edition, ring, prod or hosting in any name (the 7 resource-group tags carry those) -- and
-# the globally unique names end in <t> = 6 hex characters of SHA-256 of the install id (PIM's Get-PimInstallToken, the
-# reference). NEW INSTALLS ONLY: an existing install keeps every name it has (Resolve-SIInstallDefaultResourceGroup,
-# Resolve-SIInstallExistingNames); the updater never derives a name.
+# the globally unique names end in <t> = 12 hex characters of SHA-256 of the install id (framework 12.11d GLOBAL-NAME-TOKEN-1,
+# from 3.1.81; 6 hex before). NEW INSTALLS ONLY: an existing install keeps every name it has, 6-hex token included
+# (Resolve-SIInstallDefaultResourceGroup, Resolve-SIInstallExistingNames); the updater never derives a name.
 # ------------------------------------------------------------------------------------------------------------------------
 
 $script:SISetupDefaultInstallId = 'securityinsight'
 
 function Get-SISetupInstallToken {
-    <# PURE. <t>: the first 6 hex characters (lower case) of SHA-256 over the install id, trimmed and lower-cased, UTF-8 --
-       byte for byte PIM's Get-PimInstallToken (framework section 5.5). The same install id always gives the same <t>. #>
+    <# PURE. <t>: the first 12 hex characters (lower case, 48 bits) of SHA-256 over the install id, trimmed and lower-cased,
+       UTF-8 -- framework 12.11d GLOBAL-NAME-TOKEN-1 (every NEW install from SecurityInsight 3.1.81). The same hash as PIM's
+       Get-PimInstallToken; PIM moves its own token to 12 hex in its own release, so the two are not byte for byte the same
+       until then. Releases before 3.1.81 used the first 6 hex of this same hash: an install made with those keeps its
+       6-hex names (the 6-hex token is the first half of this one). The same install id always gives the same <t>. #>
     param([Parameter(Mandatory)][string]$InstallId)
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$InstallId".Trim().ToLowerInvariant())) } finally { $sha.Dispose() }
-    (-join ($h[0..2] | ForEach-Object { $_.ToString('x2') }))
+    (-join ($h[0..5] | ForEach-Object { $_.ToString('x2') }))
 }
 
 function Get-SISetupDerivedInstallId {
@@ -241,11 +247,12 @@ function Get-SISetupInstallNames {
           the components of Get-SISetupComponentNames -New (ca-si-management, ca-si-mcp, caj-si-updater, id-si-web / -mcp /
           -updater / -tagging) and the -New display names (grp-si-sql-admins). -ResourceGroup: the customer's own group wins.
         Length rules: storage 3-24 lower-case letters and digits, Key Vault 3-24, registry 5-50 letters and digits, SQL 1-63
-        -- every name here is 13 characters or fewer.
+        -- every name here is 19 characters or fewer with a 12-hex token (sql-si-<12>; kv-si-<12> 18, stsi<12> 16).
+        -InstallToken: 12 hex for a new install (framework 12.11d); 6 hex for an install made before 3.1.81 that keeps its token.
     #>
     param(
         [Parameter(Mandatory)][ValidateSet('community', 'pro')][string]$Edition,
-        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{6}$')][string]$InstallToken,
+        [Parameter(Mandatory)][ValidatePattern('^([0-9a-f]{6}|[0-9a-f]{12})$')][string]$InstallToken,
         [AllowEmptyString()][AllowNull()][string]$ResourceGroup
     )
     $t = $InstallToken
@@ -319,13 +326,153 @@ function Select-SISetupExistingName {
         PURE. Which existing resource of one kind in the install's resource group IS the install's: the name this release
         would give it, else a name older releases gave it (-Legacy, in order), else the only one of that kind whose name
         is SecurityInsight's (-Prefix: stsi, kv-si / kvsi, acrsi, sql-si) -- a customer's own resource that happens to
-        share the group is never taken over. Two or more candidates: none -- the new name is used.
+        share the group is never taken over.
+        Framework 12.11d GLOBAL-NAME-TOKEN-1: when -Wanted ends in a 12-hex token, the one SecurityInsight name that ends in
+        that token's first 6 hex is the install's own (an install made before 3.1.81 with a 6-hex token keeps it).
+        Two or more candidates and none of the rules above picks one: STOPS (throws, in plain words) -- never a new name
+        beside an install setup cannot tell apart. -Kind / -ResourceGroup only make that message say what and where.
     #>
-    param([AllowEmptyCollection()][string[]]$Existing = @(), [string]$Wanted, [AllowEmptyCollection()][string[]]$Legacy = @(), [string]$Prefix = '^$')
+    param([AllowEmptyCollection()][string[]]$Existing = @(), [string]$Wanted, [AllowEmptyCollection()][string[]]$Legacy = @(), [string]$Prefix = '^$',
+          [string]$Kind = '', [string]$ResourceGroup = '')
     $e = @($Existing | Where-Object { $_ })
-    foreach ($c in @(@($Wanted) + @($Legacy))) { if ($c) { $hit = @($e | Where-Object { $_ -eq $c }); if ($hit.Count) { return [string]$hit[0] } } }
     $si = @($e | Where-Object { $_ -match $Prefix })
-    if ($si.Count -eq 1) { return [string]$si[0] }
+    # 1. the name this release would give it
+    if ($Wanted) { $hit = @($e | Where-Object { $_ -eq $Wanted }); if ($hit.Count) { return [string]$hit[0] } }
+    # 2. framework 12.11d: the same name with the 6-hex token releases before 3.1.81 gave it -- right after the wanted name and
+    #    BEFORE the older names (-Legacy, e.g. '...01'), the order 3.1.80 had when its wanted name WAS the 6-hex one
+    if ("$Wanted" -cmatch '([0-9a-f]{12})$') {
+        $t6 = $Matches[1].Substring(0, 6)
+        $sib = @($si | Where-Object { $_.EndsWith($t6, [StringComparison]::Ordinal) -and $_ -notmatch '[0-9a-f]{12}$' })
+        if ($sib.Count -eq 1) { return [string]$sib[0] }
+    }
+    # 3. a name older releases gave it
+    foreach ($c in @($Legacy)) { if ($c) { $hit = @($e | Where-Object { $_ -eq $c }); if ($hit.Count) { return [string]$hit[0] } } }
+    # the in-group names (workspace, endpoint, environment) and a call without -Kind keep the earlier rule: the only one of
+    # that kind whose name has the prefix is the install's; two or more: the new name (review round 1, LOW 6)
+    if ($Kind -notin @('StorageAccount', 'KeyVault', 'Acr', 'SqlServer')) {
+        if ($si.Count -eq 1) { return [string]$si[0] }
+        return $null
+    }
+    # 4. the GLOBALLY UNIQUE names (scoped review, MEDIUM): only names of SecurityInsight's REAL shape count -- the prefix + a
+    #    6- or 12-hex token, the earlier pattern's ring / edition label, a name older releases gave it (-Legacy), or a name
+    #    ending in this install's own token; a customer's stsiem* / stsignin* that merely shares the prefix is never adopted
+    #    and never hides the install's real one. ONE real name = the install's; two or more = STOP; none = the new name.
+    $real = @($si | Where-Object { Test-SISetupRealShapeName -Kind $Kind -Name $_ -Wanted $Wanted -Legacy $Legacy })
+    if ($real.Count -eq 1) { return [string]$real[0] }
+    if ($real.Count -gt 1) {
+        $what = Get-SISetupKindText -Kind $Kind -Plural
+        $where = if ($ResourceGroup) { "The resource group $ResourceGroup" } else { 'The resource group' }
+        $ex = New-Object System.Exception(("{0} holds {1} {2} whose names are SecurityInsight's ({3}), and setup cannot tell which one belongs to this install. Setup stops here and creates nothing, so no second one is made beside them. Remove (or move to another resource group) the ones that do not belong to this install -- or, if they are not SecurityInsight's, choose another resource group for this install -- then run setup again." -f $where, $real.Count, $what, ($real -join ', ')))
+        $ex.Data['SISetupNamesAmbiguous'] = $true
+        throw $ex
+    }
+    $null
+}
+
+function Test-SISetupRealShapeName {
+    <# PURE. Review round 2 (item 3): has -Name the shape SecurityInsight gives a -Kind? The prefix followed by a 6- or 12-hex
+       token (stsi<t>, kv-si-<t>, acrsi<t>, sql-si-<t>), the earlier pattern (the prefix + ring + edition: stsiprodpro...,
+       kv-si-r1-community-...), one of -Legacy, or a name ending in -Wanted's own token (12 hex, or its 6-hex half). #>
+    param([string]$Kind, [string]$Name, [string]$Wanted, [string[]]$Legacy = @())
+    if (-not $Name) { return $false }
+    if (@($Legacy) -contains $Name) { return $true }
+    $p = switch ($Kind) { 'StorageAccount' { 'stsi' } 'KeyVault' { '(kv-si-|kvsi)' } 'Acr' { 'acrsi' } 'SqlServer' { 'sql-si-' } default { return $false } }
+    if ($Name -cmatch ('^{0}([0-9a-f]{{6}}|[0-9a-f]{{12}})$' -f $p)) { return $true }
+    if ($Name -cmatch ('^{0}-?(r0|r1|r2|prod)-?(community|pro)' -f $p)) { return $true }
+    if ("$Wanted" -cmatch '([0-9a-f]{12})$') {
+        $t12 = $Matches[1]
+        if ($Name.EndsWith($t12, [StringComparison]::Ordinal) -or $Name.EndsWith($t12.Substring(0, 6), [StringComparison]::Ordinal)) { return $true }
+    }
+    $false
+}
+
+function Test-SISetupNotFoundError {
+    <# PURE. Review round 2 (item 1): is this error a PLAIN not-found (the resource group does not exist)? Only then is the group
+       "missing"; any other failure (403, 5xx / 429 after the retries, a network error) leaves it UNKNOWN. #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [AllowNull()][AllowEmptyString()][string]$ErrorId)
+    if ("$ErrorId" -like 'SIAzRestNotFound*') { return $true }
+    "$Text" -match '(?i)\bResourceGroupNotFound\b|resource group .* (does not exist|could not be found)|\b404\b.*\bNot ?Found\b'
+}
+
+function Test-SISetupShortTokenInUse {
+    <# PURE. Framework 12.11d: does the group (-InRg: resources with Name + ResourceType) hold a SecurityInsight globally unique
+       name ending in the 6-hex token -Short (an install made before 3.1.81, or half made by one)? #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$InRg = @(), [Parameter(Mandatory)][string]$Short)
+    foreach ($r in @($InRg | Where-Object { $_ })) {
+        foreach ($k in $script:SISetupGlobalNameTypes.Keys) {
+            if ([string]$r.ResourceType -ne $script:SISetupGlobalNameTypes[$k]) { continue }
+            $nm = [string]$r.Name
+            if ($nm -match $script:SISetupGlobalNamePrefixes[$k] -and $nm.EndsWith($Short, [StringComparison]::Ordinal) -and $nm -notmatch '[0-9a-f]{12}$') { return $true }
+        }
+    }
+    $false
+}
+
+function Resolve-SISetupDefaultGlobalNames {
+    <#
+        PURE. The server / unattended / container setup's defaulted globally unique names, all at once: Resolve-SISetupDefaultGlobalName
+        per kind (-Defaults: kind -> @{ Wanted; Legacy; Label }), then framework 12.11d item 2 (review round 2, item 5): when the
+        group already holds a SecurityInsight name with the 6-hex token of the wanted 12-hex one (an install of an earlier
+        release, or half made by one), every kind still at its new 12-hex name gets the 6-hex name of the same label -- never a
+        12-hex name beside the install's 6-hex ones. -InRg: the group's resources (Name, ResourceType). Returns kind -> name.
+    #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Defaults, [AllowNull()][AllowEmptyCollection()][object[]]$InRg = @(),
+          [switch]$ReadFailed, [string]$ResourceGroup = '')
+    $out = [ordered]@{}
+    foreach ($k in @($Defaults.Keys)) {
+        $type = $script:SISetupGlobalNameTypes[$k]
+        $have = @(@($InRg) | Where-Object { $_ -and [string]$_.ResourceType -eq $type } | ForEach-Object { [string]$_.Name })
+        $out[$k] = Resolve-SISetupDefaultGlobalName -Kind $k -Wanted ([string]$Defaults[$k].Wanted) -Legacy @($Defaults[$k].Legacy) -Existing $have -ReadFailed:$ReadFailed -ResourceGroup $ResourceGroup
+    }
+    if ($ReadFailed) { return $out }
+    $s6 = $null
+    foreach ($k in @($Defaults.Keys)) { if ([string]$Defaults[$k].Wanted -cmatch '([0-9a-f]{12})$') { $s6 = $Matches[1].Substring(0, 6); break } }
+    if (-not $s6 -or -not (Test-SISetupShortTokenInUse -InRg $InRg -Short $s6)) { return $out }
+    foreach ($k in @($Defaults.Keys)) {
+        $lbl = [string]$Defaults[$k].Label
+        if ($lbl -and [string]$out[$k] -ceq [string]$Defaults[$k].Wanted) { $out[$k] = Get-SISetupGlobalName -Kind $k -Label $lbl -Suffix $s6 }
+    }
+    $out
+}
+
+function Get-SISetupKindText {
+    <# PURE. The words for one resource kind in a message a person reads (-Plural: for two or more). #>
+    param([string]$Kind, [switch]$Plural)
+    $w = switch ($Kind) {
+        'StorageAccount' { 'storage account' }
+        'KeyVault'       { 'Key Vault' }
+        'Acr'            { 'container registry' }
+        'SqlServer'      { 'database server' }
+        'Workspace'      { 'Log Analytics workspace' }
+        'Dce'            { 'data collection endpoint' }
+        'ContainerEnv'   { 'container apps environment' }
+        default          { 'resource' }
+    }
+    if (-not $Plural) { return $w }
+    if ($w -like '*registry') { return ($w.Substring(0, $w.Length - 1) + 'ies') }
+    $w + 's'
+}
+
+function Get-SISetupShortTokenNames {
+    <#
+        PURE. Framework 12.11d GLOBAL-NAME-TOKEN-1: the globally unique names an install made BEFORE 3.1.81 has -- the same
+        names as -Names (a names table of Get-SISetupInstallNames or of the subscription-suffixed earlier pattern) with the
+        first 6 hex of the token instead of all 12. $null when -Names carries no 12-hex token (nothing to keep apart).
+        Used so a half-made or existing 6-hex install gets its missing names with the token it already has.
+    #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Names)
+    $t = [string]$Names['InstallToken']
+    if ($t -cmatch '^[0-9a-f]{12}$') {
+        $s = $t.Substring(0, 6)
+        return [ordered]@{ StorageAccount = 'stsi{0}' -f $s; Acr = 'acrsi{0}' -f $s; KeyVault = 'kv-si-{0}' -f $s; SqlServer = 'sql-si-{0}' -f $s }
+    }
+    $label = [string]$Names['EnvLabel']
+    if ($label -and ([string]$Names['SqlServer']) -cmatch '-([0-9a-f]{12})$') {
+        $s = $Matches[1].Substring(0, 6)
+        $r = [ordered]@{}
+        foreach ($k in 'StorageAccount', 'Acr', 'KeyVault', 'SqlServer') { $r[$k] = Get-SISetupGlobalName -Kind $k -Label $label -Suffix $s }
+        return $r
+    }
     $null
 }
 
@@ -335,18 +482,20 @@ function Resolve-SISetupDefaultGlobalName {
         (the guided install has its own, Resolve-SIInstallExistingNames): the resource of that kind already in the
         install's resource group (Select-SISetupExistingName) -- an existing install keeps its name; else, when the
         group could not be read (-ReadFailed), the name older releases gave it (the first -Legacy) -- never a second
-        storage account or registry next to an install setup could not see; else the new name (-Wanted).
+        storage account or registry next to an install setup could not see; else the new name (-Wanted). Two or more of
+        SecurityInsight's of that kind and none is this install's: stops in plain words (Select-SISetupExistingName).
     #>
     param(
         [Parameter(Mandatory)][ValidateSet('StorageAccount', 'Acr', 'KeyVault', 'SqlServer')][string]$Kind,
         [Parameter(Mandatory)][string]$Wanted,
         [AllowEmptyCollection()][string[]]$Legacy = @(),
         [AllowEmptyCollection()][string[]]$Existing = @(),
-        [switch]$ReadFailed
+        [switch]$ReadFailed,
+        [string]$ResourceGroup = ''
     )
     $old = @($Legacy | Where-Object { $_ })
     if ($ReadFailed) { if ($old.Count) { return [string]$old[0] }; return $Wanted }
-    $pick = Select-SISetupExistingName -Existing $Existing -Wanted $Wanted -Legacy $old -Prefix $script:SISetupGlobalNamePrefixes[$Kind]
+    $pick = Select-SISetupExistingName -Existing $Existing -Wanted $Wanted -Legacy $old -Prefix $script:SISetupGlobalNamePrefixes[$Kind] -Kind $Kind -ResourceGroup $ResourceGroup
     if ($pick) { return $pick }
     $Wanted
 }

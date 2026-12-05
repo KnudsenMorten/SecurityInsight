@@ -1253,6 +1253,22 @@ IF COL_LENGTH('sidata.CiRecord', 'NextDueAt') IS NULL
     ALTER TABLE sidata.CiRecord ADD NextDueAt DATETIME2(3) NULL;
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CiRecord_NextDue' AND object_id = OBJECT_ID('sidata.CiRecord'))
     EXEC (N'CREATE INDEX IX_CiRecord_NextDue ON sidata.CiRecord (NextDueAt) WHERE NextDueAt IS NOT NULL');
+-- THE COLLECTION SCOPE OF A RECORD, STORED (ADDED 2026-12-03; Query Store at the internal install: the out-of-scope CIs read
+-- every record's document, 20 s a call). CiRecord.ScopeOut = the record's si_in_scope read when its document is written:
+-- 1 = marked out of the collection scope (LOWER(JSON_VALUE(DocJson, '$.si_in_scope')) = 'false'), 0 = not, NULL = not known
+-- (no document, or a document that is not JSON). CiRecord.ScopeOutHash = the record's content hash (ContentHash) the value was
+-- worked out from. Written by the record writer (SI-RecordSql.ps1, its MERGE) with the document and its hash, and filled for
+-- the records stored before a RecordKey range at a time by the data sync (Invoke-SIDataCiRecordScopeBackfill).
+-- The readers (the out-of-scope CIs: SI-DataCi.ps1, SI-VulnDesired.ps1) trust ScopeOut ONLY where ScopeOutHash = ContentHash;
+-- any other record (NULL, or written by a writer that does not keep the scope -- an older release after a roll back) is read
+-- from its document as before -- never taken as 0 (a wrong "in scope" closes findings).
+-- Plain columns, not computed ones (the published copy sidata.CiRecordPub takes columns that are not computed); added here,
+-- metadata only, in the database step that runs before any code of the release is rolled. Their index IX_CiRecord_ScopeOut is
+-- built by the index build job (SI-IndexBuild.ps1 Get-SIReadIndexDefinitions), never in this apply.
+IF COL_LENGTH('sidata.CiRecord', 'ScopeOut') IS NULL
+    ALTER TABLE sidata.CiRecord ADD ScopeOut BIT NULL;
+IF COL_LENGTH('sidata.CiRecord', 'ScopeOutHash') IS NULL
+    ALTER TABLE sidata.CiRecord ADD ScopeOutHash VARBINARY(32) NULL;
 IF OBJECT_ID('sidata.CiCmdbRef') IS NULL
 CREATE TABLE sidata.CiCmdbRef (
     RecordKey   NVARCHAR(450)  NOT NULL,
@@ -5343,6 +5359,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Ci_Version' AND object
     EXEC (N'CREATE INDEX IX_Ci_Version ON sidata.Ci (CollectionTime) INCLUDE (DocFieldsHash, ContentHash, CtxHash, CtxSet)');
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Ci_Tier' AND object_id = OBJECT_ID('sidata.Ci'))
     EXEC (N'CREATE INDEX IX_Ci_Tier ON sidata.Ci (Tier) INCLUDE (Lifecycle)');
+-- (2026-12-03) IX_Ci_Name and IX_Ci_LifecycleTier (sidata.Ci and sidata.CiPub) are built by the index build job, online and
+-- resumable (SI-IndexBuild.ps1 Get-SIReadIndexDefinitions) -- never in this apply.
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Finding_RaAsset' AND object_id = OBJECT_ID('sidata.Finding'))
     EXEC (N'CREATE INDEX IX_Finding_RaAsset ON sidata.Finding (CollectionId, RaAssetId) INCLUDE (AssetKey, ExemptionId)');
 
@@ -5411,6 +5429,8 @@ END
 --                                  (500 changes on a table of up to 500 rows, else the lower of 500 + 20 % of the rows and
 --                                  the square root of 1,000 x the rows) is updated with the database's default sampling --
 --                                  never a full scan. One statistic that fails is counted and named, the others go on.
+--                                  (2026-12-03, v2 marker si-statistics-refresh wide-skip, both definitions: a statistic the
+--                                  database made by itself on a column wider than 900 bytes or of max length is left out.)
 --                                  Changes no row. Gated to a job identity (the product's gated-procedure pattern).
 --                                  @AsyncOnly = 1: only the database setting below.
 --   sidata.StatisticsRefreshTable  the work, WITH EXECUTE AS SELF -- the identity that applied this schema: setup's admin on a
@@ -5468,6 +5488,13 @@ BEGIN
     OUTER APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS sp
     OUTER APPLY (SELECT SUM(p.rows) AS N FROM sys.partitions AS p WHERE p.object_id = s.object_id AND p.index_id IN (0, 1)) AS tr
     WHERE ISNULL(i.is_hypothetical, 0) = 0
+      -- (2026-12-03) a statistic the DATABASE made by itself (auto-created) on a column wider than 900 bytes or of max length
+      -- is left out: refreshing it read the whole wide column at the storage limit (Query Store: StatMan on a converted
+      -- nvarchar column, 50 s a call) and no SI read seeks on it. A statistic of SI''s own index is always refreshed.
+      AND (s.auto_created = 0 OR NOT EXISTS (SELECT 1 FROM sys.stats_columns AS sc
+                                             JOIN sys.columns AS c ON c.object_id = sc.object_id AND c.column_id = sc.column_id
+                                             WHERE sc.object_id = s.object_id AND sc.stats_id = s.stats_id
+                                               AND NOT (c.max_length BETWEEN 1 AND 900)))
       -- never computed: only an unfiltered statistic (a filtered one whose filter matches no row stays empty after an update)
       AND (   (sp.last_updated IS NULL AND s.has_filter = 0 AND ISNULL(tr.N, 0) > 500)
            OR (sp.last_updated IS NOT NULL AND ISNULL(sp.modification_counter, 0) >
@@ -5868,6 +5895,8 @@ DECLARE @SIRemLinkOn nvarchar(max) = CASE WHEN OBJECT_ID('cfg.Setting') IS NOT N
 -- collection whose tasks are built, and the task id is the same in every collection, so an old ticket's link still opens it.
 -- No address set (or no settings table) = no link.
 DECLARE @SIRemWeb nvarchar(max) = CASE WHEN OBJECT_ID('cfg.Setting') IS NOT NULL THEN N'(SELECT TOP (1) CASE WHEN wu.U LIKE N''https://_%'' THEN wu.U END FROM cfg.Setting AS ws CROSS APPLY (SELECT LTRIM(RTRIM(CASE WHEN ISJSON(N''['' + ws.ValueJson + N'']'') = 1 THEN JSON_VALUE(N''['' + ws.ValueJson + N'']'', ''$[0]'') ELSE ws.ValueJson END)) AS U0) AS w0 CROSS APPLY (SELECT CASE WHEN RIGHT(w0.U0, 1) = N''/'' THEN LEFT(w0.U0, LEN(w0.U0) - 1) ELSE w0.U0 END AS U) AS wu WHERE ws.Name = N''SIWeb_PublicBaseUrl'' AND ws.Scope = N''engine:management-web'')' ELSE N'CAST(NULL AS nvarchar(4000))' END;
+-- 3.1.79: u_si_correlation_id = the CI id, or the task's owner key ('asset:<id>') when no CI holds the task -- the push's own text
+-- (engine\data-out\SI-DataOut.ps1: Get-SIDataOutTaskCorrelationSql); a CI-owned row is unchanged.
 -- THE SAME ROWS AS THE PUSH (review 3.1.30): the columns of the output maps (u_source_run, u_changed_at and the envelope
 -- u_action / u_si_batch_id / u_si_cleared included); every date in WHOLE SECONDS, UTC -- the vulnerable items' datetime2(0),
 -- cut (never rounded) as the push's 'yyyy-MM-dd HH:mm:ss' is; u_row_hash and u_source_run worked out by the SAME SQL the push
@@ -5881,7 +5910,7 @@ DECLARE @SIRemWeb nvarchar(max) = CASE WHEN OBJECT_ID('cfg.Setting') IS NOT NULL
 IF COL_LENGTH('sidata.RemediationTask', 'SoftwareListsComplete') IS NULL ALTER TABLE sidata.RemediationTask ADD SoftwareListsComplete NVARCHAR(3) NULL;
 IF OBJECT_ID('vuln.VulnerabilityItem') IS NOT NULL
     EXEC (N'CREATE OR ALTER VIEW snowstage.vImportRemediationTask AS
-SELECT LOWER(CONVERT(nvarchar(64), t.TaskId, 2)) AS u_si_task_id, t.CiId AS u_si_correlation_id, t.AssetName AS u_asset_name, t.CmdbId AS u_cmdb_ci,
+SELECT LOWER(CONVERT(nvarchar(64), t.TaskId, 2)) AS u_si_task_id, COALESCE(NULLIF(t.CiId, N''''), t.OwnerKey) AS u_si_correlation_id, t.AssetName AS u_asset_name, t.CmdbId AS u_cmdb_ci,
        t.TaskName AS u_task, t.Kind AS u_task_kind, t.Product AS u_product, t.Version AS u_product_version, t.Application AS u_application,
        t.ApplicationPaths AS u_application_paths, t.Findings AS u_findings, t.Cves AS u_cves, t.HighestSeverity AS u_severity,
        t.MaxRiskScore AS u_risk_score, t.Tier AS u_tier, t.CiOwner AS u_owner, t.CiDepartment AS u_department,
@@ -5957,7 +5986,7 @@ WHERE t.CollectionId = (SELECT TOP (1) x.CollectionId FROM sidata.Collection AS 
   AND sc.Sent > 0');
 IF OBJECT_ID('vuln.VulnerabilityItem') IS NOT NULL
     EXEC (N'CREATE OR ALTER VIEW snowstage.vImportRemediationTaskFinding AS
-SELECT LOWER(CONVERT(nvarchar(64), l.TaskId, 2)) AS u_si_task_id, t.CiId AS u_si_correlation_id, k.Vk AS u_vulnerability,
+SELECT LOWER(CONVERT(nvarchar(64), l.TaskId, 2)) AS u_si_task_id, COALESCE(NULLIF(t.CiId, N''''), t.OwnerKey) AS u_si_correlation_id, k.Vk AS u_vulnerability,
        l.OwnerKey + N''|'' + l.FindingKey AS u_source_record_id, l.Cve AS u_cve, l.Title AS u_title, l.Severity AS u_severity,
        l.Version AS u_product_version, l.InThisCollection AS u_in_collection, N''SecurityInsight'' AS u_source,
        LOWER(CONVERT(nvarchar(64), HASHBYTES(''SHA2_256'', CONCAT(CONVERT(nvarchar(64), l.TaskId, 2), NCHAR(31), l.FindingKey, NCHAR(31), l.OwnerKey, NCHAR(31), l.Cve, NCHAR(31), l.Title, NCHAR(31), l.Severity, NCHAR(31), l.Version, NCHAR(31), l.InThisCollection)), 2)) AS u_row_hash,
@@ -6900,18 +6929,25 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_FindingEvidence_Canoni
 -- or the identity it runs as is gone. The gate keeps its grant (above).
 -- ---------------------------------------------------------------------------------------------
 DECLARE @SIStatsProc2 nvarchar(max) = N'CREATE OR ALTER PROCEDURE sidata.StatisticsRefreshTable @After nvarchar(300) = NULL, @AsyncOnly bit = 0, @Table nvarchar(300) = NULL OUTPUT,
-    @Refreshed int = NULL OUTPUT, @Failed int = NULL OUTPUT, @Error nvarchar(2000) = NULL OUTPUT, @Async bit = NULL OUTPUT, @Only nvarchar(300) = NULL
+    @Refreshed int = NULL OUTPUT, @Failed int = NULL OUTPUT, @Error nvarchar(2000) = NULL OUTPUT, @Async bit = NULL OUTPUT, @Only nvarchar(300) = NULL,
+    @Deferred int = NULL OUTPUT
 WITH EXECUTE AS SELF
 AS
 BEGIN
     -- si-statistics-refresh v2
+    -- si-statistics-refresh wide-skip (2026-12-03: auto-created statistics on wide / max columns left out; made again over
+    -- an older v2 by this marker)
+    -- si-statistics-refresh wide-norecompute (2026-12-04, datasync speed batch A: the database''s OWN automatic update of such a
+    -- statistic is turned off, once per statistic; made again over an older v2 by this marker)
+    -- si-statistics-refresh wide-deferred (2026-12-04, round 2: a turn-off a reader''s lock held back is counted in @Deferred and
+    -- said in one INFO line by the caller -- tried again by the next call; made again over an older v2 by this marker)
     -- (it carries the first definition''s marker si-statistics-refresh v1 too, so the first definition above is not made
     -- again over this one on every apply)
     -- v2 (#1372): @Only = ONE table (its name; only matched against the catalog by OBJECT_ID, never run as text) -- the data
     -- sync''s refresh of the tables it rewrote, at its end; the catalog is then read for that table only
     -- the statistics of ONE table brought up to date (see the section header in sql\si-data-schema.sql). Changes no row.
     SET NOCOUNT ON;
-    SELECT @Table = NULL, @Refreshed = 0, @Failed = 0, @Error = NULL;
+    SELECT @Table = NULL, @Refreshed = 0, @Failed = 0, @Error = NULL, @Deferred = 0;
     SELECT @Async = d.is_auto_update_stats_async_on FROM sys.databases AS d WHERE d.database_id = DB_ID();
     -- inside a caller''s transaction nothing is done: a database setting cannot change there, and a statistic is not updated
     -- under a caller''s locks
@@ -6933,6 +6969,55 @@ BEGIN
         SELECT @Async = d.is_auto_update_stats_async_on FROM sys.databases AS d WHERE d.database_id = DB_ID();
     END
     IF @AsyncOnly = 1 RETURN;
+    -- (2026-12-04, review 1) THE DATABASE''S OWN UPDATE of the auto-created statistic on THREE named columns is turned off:
+    -- sidata.Finding DetailJson, DescriptionFull and FixRemediationFull (and the same columns of sidata.FindingNarrow, where it
+    -- carries them) -- the finding''s document and its two full texts. No SI read filters, joins or sorts on DescriptionFull or
+    -- FixRemediationFull; DetailJson IS read in a WHERE, but only as ISJSON(DetailJson) = 1 (SI-DataSql.ps1, SI-DataRepair.ps1,
+    -- the web app''s dimension-mapping preview) and as DetailJson IS NOT NULL (a filter that reads only the null count, which
+    -- even a stale statistic of a column that is nearly never NULL gets right -- negligible); the ISJSON test is a predicate on
+    -- an expression the optimizer does not estimate from the column''s histogram -- so its statistic is never what a plan is built on (every page reads these columns by the
+    -- finding''s key). Measured at a large install: the database updated these by itself in the middle of a
+    -- data sync (Query Store: StatMan over exactly these three, 250-820 s each, ~2,400 s a day at the storage limit). Every
+    -- other statistic -- Title, names, ids, any column a read filters on -- keeps its automatic update. sp_autostats OFF sets the
+    -- statistic''s flag only (the statistic is kept as it is, the column is not read). THE LOCK, MEASURED (test runner,
+    -- SIv3-DatasyncBatchASameRows): sp_autostats OFF holds OBJECT Sch-M (with OBJECT IX, KEY X) on the table ONLY while it
+    -- flips the flag -- one flip per statistic, once. LOCK_TIMEOUT 0: it never waits and never queues the readers behind it --
+    -- a table a reader holds = skipped now (0.2 s measured), retried by the next call (not counted as a failure); the flip
+    -- makes the plans on that table compile once again. Any other error is reported (@Failed / @Error). REVERSIBLE: a later release turns it back on with
+    -- EXEC sp_autostats N''sidata.Finding'', N''ON'', N''<statistic>'' (or UPDATE STATISTICS on it without NORECOMPUTE) for the
+    -- statistics of a column taken off this list. Changes no row.
+    DECLARE @nr TABLE (N int IDENTITY(1, 1) NOT NULL, TableName nvarchar(300) NOT NULL, StatName sysname NOT NULL);
+    INSERT @nr (TableName, StatName)
+    SELECT QUOTENAME(SCHEMA_NAME(t.schema_id)) + N''.'' + QUOTENAME(t.name), s.name
+    FROM sys.stats AS s
+    JOIN sys.tables AS t ON t.object_id = s.object_id
+    WHERE s.auto_created = 1 AND s.no_recompute = 0
+      AND s.object_id IN (OBJECT_ID(N''sidata.Finding''), OBJECT_ID(N''sidata.FindingNarrow''))
+      AND (@Only IS NULL OR s.object_id = OBJECT_ID(@Only))
+      AND (SELECT COUNT(*) FROM sys.stats_columns AS sc WHERE sc.object_id = s.object_id AND sc.stats_id = s.stats_id) = 1
+      AND EXISTS (SELECT 1 FROM sys.stats_columns AS sc
+                  JOIN sys.columns AS c ON c.object_id = sc.object_id AND c.column_id = sc.column_id
+                  WHERE sc.object_id = s.object_id AND sc.stats_id = s.stats_id AND c.name IN (N''DetailJson'', N''DescriptionFull'', N''FixRemediationFull''));
+    DECLARE @ni int = 1, @nn int = (SELECT COUNT(*) FROM @nr), @nt nvarchar(300), @ns sysname;
+    SET LOCK_TIMEOUT 0;
+    WHILE @ni <= @nn
+    BEGIN
+        SELECT @nt = TableName, @ns = StatName FROM @nr WHERE N = @ni;
+        BEGIN TRY
+            EXEC sys.sp_autostats @tblname = @nt, @flagc = N''OFF'', @indname = @ns;
+        END TRY
+        BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK;
+            IF ERROR_NUMBER() <> 1222
+            BEGIN
+                SET @Failed += 1;
+                IF @Error IS NULL SET @Error = @nt + N'' '' + QUOTENAME(@ns) + N'' (automatic update off): '' + ERROR_MESSAGE();
+            END
+            ELSE SET @Deferred += 1;   -- a reader holds the table: not now, counted, tried again by the next call
+        END CATCH
+        SET @ni += 1;
+    END
+    SET LOCK_TIMEOUT -1;
     -- every statistic of every user table, stale by the database''s own threshold; a statistic never computed counts once its
     -- table holds more than 500 rows
     DECLARE @st TABLE (ObjectId int NOT NULL, TableName nvarchar(300) NOT NULL, StatName sysname NOT NULL, StatsId int NOT NULL);
@@ -6945,6 +7030,13 @@ BEGIN
     OUTER APPLY (SELECT SUM(p.rows) AS N FROM sys.partitions AS p WHERE p.object_id = s.object_id AND p.index_id IN (0, 1)) AS tr
     WHERE ISNULL(i.is_hypothetical, 0) = 0
       AND (@Only IS NULL OR s.object_id = OBJECT_ID(@Only))
+      -- (2026-12-03) a statistic the DATABASE made by itself (auto-created) on a column wider than 900 bytes or of max length
+      -- is left out: refreshing it read the whole wide column at the storage limit (Query Store: StatMan on a converted
+      -- nvarchar column, 50 s a call) and no SI read seeks on it. A statistic of SI''s own index is always refreshed.
+      AND (s.auto_created = 0 OR NOT EXISTS (SELECT 1 FROM sys.stats_columns AS sc
+                                             JOIN sys.columns AS c ON c.object_id = sc.object_id AND c.column_id = sc.column_id
+                                             WHERE sc.object_id = s.object_id AND sc.stats_id = s.stats_id
+                                               AND NOT (c.max_length BETWEEN 1 AND 900)))
       -- never computed: only an unfiltered statistic (a filtered one whose filter matches no row stays empty after an update)
       AND (   (sp.last_updated IS NULL AND s.has_filter = 0 AND ISNULL(tr.N, 0) > 500)
            OR (sp.last_updated IS NOT NULL AND ISNULL(sp.modification_counter, 0) >
@@ -6976,11 +7068,15 @@ BEGIN
 END';
 IF OBJECT_ID(N'sidata.StatisticsRefreshTable') IS NULL
    OR CHARINDEX(N'si-statistics-refresh v2', ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'sidata.StatisticsRefreshTable')), N'')) = 0
+   OR CHARINDEX(N'si-statistics-refresh wide-skip', ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'sidata.StatisticsRefreshTable')), N'')) = 0
+   OR CHARINDEX(N'si-statistics-refresh wide-norecompute', ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'sidata.StatisticsRefreshTable')), N'')) = 0
+   OR CHARINDEX(N'si-statistics-refresh wide-deferred', ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'sidata.StatisticsRefreshTable')), N'')) = 0
    OR NOT EXISTS (SELECT 1 FROM sys.sql_modules AS m JOIN sys.database_principals AS p ON p.principal_id = m.execute_as_principal_id
                   WHERE m.object_id = OBJECT_ID(N'sidata.StatisticsRefreshTable'))
     EXEC (@SIStatsProc2);
 EXEC (N'CREATE OR ALTER PROCEDURE sidata.StatisticsRefresh @After nvarchar(300) = NULL, @AsyncOnly bit = 0, @Table nvarchar(300) = NULL OUTPUT,
-    @Refreshed int = NULL OUTPUT, @Failed int = NULL OUTPUT, @Error nvarchar(2000) = NULL OUTPUT, @Async bit = NULL OUTPUT, @Only nvarchar(300) = NULL
+    @Refreshed int = NULL OUTPUT, @Failed int = NULL OUTPUT, @Error nvarchar(2000) = NULL OUTPUT, @Async bit = NULL OUTPUT, @Only nvarchar(300) = NULL,
+    @Deferred int = NULL OUTPUT
 AS
 BEGIN
     -- the gate (a job identity: db_datawriter / si_engine, or the owner), then the work -- sidata.StatisticsRefreshTable, reached
@@ -6989,7 +7085,7 @@ BEGIN
     IF ISNULL(IS_ROLEMEMBER(N''db_datawriter''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1
         THROW 51793, N''only a job identity may refresh the statistics -- nothing was changed'', 1;
     EXEC sidata.StatisticsRefreshTable @After = @After, @AsyncOnly = @AsyncOnly, @Table = @Table OUTPUT, @Refreshed = @Refreshed OUTPUT,
-        @Failed = @Failed OUTPUT, @Error = @Error OUTPUT, @Async = @Async OUTPUT, @Only = @Only;
+        @Failed = @Failed OUTPUT, @Error = @Error OUTPUT, @Async = @Async OUTPUT, @Only = @Only, @Deferred = @Deferred OUTPUT;
 END');
 
 -- ---------------------------------------------------------------------------------------------
@@ -7038,6 +7134,21 @@ IF OBJECT_ID('sidata.MergeScopePass') IS NULL
 CREATE TABLE sidata.MergeScopePass (
     CollectionId  INT           NOT NULL CONSTRAINT PK_MergeScopePass PRIMARY KEY,
     StartedAt     DATETIME2(3)  NOT NULL
+);
+-- #1538 A SCOPED COUNT UPDATE WAS APPLIED: one row per collection and step ('facet', 'facet-counted', 'daily:<day>',
+-- 'daily-counted:<day>'), written IN THE SAME TRANSACTION as that step's 'Assets = Assets + delta' update
+-- (engine\_shared\data-sql\SI-DataSql.ps1 Get-SIDataScopedStepDoneSql). It names the scope it was applied for (the newest
+-- MarkedAt and the number of the collection's sidata.MergeScope rows): the same scope again -- the SQL helper running the
+-- statement again after a connection lost after its COMMIT (Azure SQL 4083) -- finds it and skips; a new merge in that
+-- collection changes the scope, so its update is applied. Removed with the collection's sidata.MergeScope rows. Additive.
+IF OBJECT_ID('sidata.MergeScopeStepDone') IS NULL
+CREATE TABLE sidata.MergeScopeStepDone (
+    CollectionId   INT            NOT NULL,
+    Step           NVARCHAR(64)   NOT NULL,
+    ScopeMarkedAt  DATETIME2(3)   NULL,
+    ScopeRows      BIGINT         NULL,
+    DoneAt         DATETIME2(3)   NULL,
+    CONSTRAINT PK_MergeScopeStepDone PRIMARY KEY CLUSTERED (CollectionId, Step)
 );
 -- #1480 THE BUILD INPUTS A COLLECTION WAS BUILT WITH (engine\pro-data\_shared\SI-DataBuildInputs.ps1 Get-SIDataBuildInputsPrint):
 -- written at the end of the run that built it; a later merge into it rebuilds only what moved only when today's inputs print the

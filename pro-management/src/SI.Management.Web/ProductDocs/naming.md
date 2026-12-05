@@ -9,7 +9,7 @@ and its tags say which environment an install is.
 | Kind | Pattern | SecurityInsight |
 |---|---|---|
 | Container app | `ca-<code>-<purpose>` | `ca-si-management` (the web app), `ca-si-mcp` (the MCP server) |
-| Container Apps job | `caj-<code>-<purpose>` | `caj-si-<step>` for each pipeline step, `caj-si-updater` |
+| Container Apps job | `caj-<code>-<purpose>` | `caj-si-<step>` for each pipeline step, `caj-si-updater`, `caj-si-image-check` (the updater's 15-minute check for security updates of the images), `caj-si-job-requests` (starts the jobs the web app asks for) |
 | Managed identity | `id-<code>-<role>` | `id-si-engine`, `id-si-web`, `id-si-mcp`, `id-si-updater`, `id-si-tagging` |
 | Entra group | `grp-<code>-<purpose>` | `grp-si-sql-admins` |
 

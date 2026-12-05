@@ -74,7 +74,8 @@ BeforeAll {
         $w = @{ Channel = $Channel; Files = $Files; Vault = @{}; OldRow = $OldRow; Gate = $Gate; Edition = $Edition
                 ChannelReads = (New-Object System.Collections.Generic.List[string]); ProPulls = (New-Object System.Collections.Generic.List[string])
                 Downloads = (New-Object System.Collections.Generic.List[string]); PostRolls = (New-Object System.Collections.Generic.List[string])
-                Sizings = (New-Object System.Collections.Generic.List[string]); Waits = (New-Object System.Collections.Generic.List[string]) }
+                Sizings = (New-Object System.Collections.Generic.List[string]); Waits = (New-Object System.Collections.Generic.List[string])
+                RetryWaits = (New-Object System.Collections.Generic.List[int]) }
         if (-not $w.Gate) { $w.Gate = [pscustomobject]@{ Go = $true; Verdict = 'Go'; Kind = ''; Reason = 'no pipeline run is going'; RunId = ''; LockTaken = $false; Holder = '' } }
         $w.Seams = @{
             # Invardia's anonymous Community route, faked: GET .../community/<ring> -> 200 + the ring's signed entry, 204 when
@@ -96,6 +97,8 @@ BeforeAll {
             # the install key claim (an install with a licence and no key): Invardia is not reached in a test
             ClaimHttp   = { param($u, $b) [pscustomobject]@{ Status = 0; Body = ''; RetryAfter = 0; Error = 'offline in tests' } }
             ReadEdition = { $w.Edition }.GetNewClosure()
+            # a 503 / 429 is asked again after Retry-After (Invoke-SIInvardiaRetry): recorded, never slept in a test
+            RetrySleep  = { param($s) $w.RetryWaits.Add([int]$s) }.GetNewClosure()
             ReadCommunityState = { $w.OldRow }.GetNewClosure()
             Now         = { [datetime]'2026-10-27T18:30:00Z' }
             CommunityTrustedKeys = { $script:Keys }

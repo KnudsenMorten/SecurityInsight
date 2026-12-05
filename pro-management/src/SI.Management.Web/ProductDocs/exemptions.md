@@ -1,6 +1,6 @@
 # Exemptions
 
-An exemption accepts a risk for a while: a finding you will not fix now, for a stated reason, until a stated date. An
+*SecurityInsight Pro.* An exemption accepts a risk for a while: a finding you will not fix now, for a stated reason, until a stated date. An
 exemption is **requested**, then **approved or rejected** by the right people, and reviewed every month. Only an
 approved exemption applies.
 

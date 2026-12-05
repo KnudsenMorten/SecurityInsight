@@ -132,7 +132,7 @@ public sealed class SqlGuardReleaseStore : IGuardReleaseStore
     public static readonly string FindSql = Either("", "WHERE ReleaseId = @Id");
     /// The one write: a held, unexpired set becomes released -- once, and only for the plan the SuperAdmin saw (GUARD-1.6:
     /// a changed plan needs a new release), until a time of at most 24 hours. Every apply path checks both again
-    /// (engine\asset-cmdb\_shared\SI-VulnRelease.ps1 'Expire' puts a release whose plan changed or whose time ran out back).
+    /// (engine\close-loop\_shared\SI-VulnRelease.ps1 'Expire' puts a release whose plan changed or whose time ran out back).
     public const string ReleaseSql =
         "UPDATE cfg.GuardRelease SET State = N'released', ReleasedBy = @By, ReleasedUtc = SYSUTCDATETIME(), ReleaseReason = @Reason, PlanHash = CurrentPlanHash,\n" +
         "       ReleaseUntilUtc = @Until, ReleaseScope = @Scope, ReleaseCorrelationId = @Cid, ReleaseApprovedBy = @ApprovedBy\n" +

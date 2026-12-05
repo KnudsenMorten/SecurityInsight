@@ -1,0 +1,42 @@
+{
+  "version": "3.1.81",
+  "date": "2026-12-04",
+  "type": "feature",
+  "summary": "Get Started now leads the menu with a count of open steps, a new Read only support level, a faster data sync, and correct asset counts after a dropped database connection.",
+  "new": [
+    {
+      "title": "Get Started first in the menu",
+      "text": "For admins, Get Started is now the first menu entry. It shows how many required setup steps are still open, and it stays in the menu when every step is done."
+    },
+    {
+      "title": "New support level: Read only",
+      "text": "Read only opens no support session and gives no admin rights in the database. It takes full effect at the first nightly update after 3.1.81; until then, a support session still open is closed at the next half-hourly report."
+    },
+    {
+      "title": "Size report",
+      "text": "A registered installation now reports the size of its parts, including how its web app is set to run, so it can be sized right. The web app keeps running all the time in this version."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Faster data sync, same rows",
+      "text": "The data sync pauses between batches mainly while people may be using the web app, builds summary groups in full and repeats less work. The rows are the same. The first data sync after the update takes longer once."
+    },
+    {
+      "title": "Correct asset counts after a dropped connection",
+      "text": "When Azure SQL drops and recovers a connection just after a step finished, the asset counts stay correct, most queued mails and records are queued only once, and no false failure is reported for it."
+    },
+    {
+      "title": "Duplicate vulnerability records reported clearly",
+      "text": "Vulnerability records the target already holds through an older duplicate are reported per record instead of counted as opened. Such runs show as partial, with a clear reason."
+    },
+    {
+      "title": "Longer unique names for new installations",
+      "text": "A new installation's database server, key vault, storage account and container registry get a longer unique part in their names, so a name is less likely to be taken already. Existing installations keep their names."
+    },
+    {
+      "title": "Licence checks",
+      "text": "When the licence or installation service is busy, the licence request, its pickup and the installation key claim wait and ask again. A licence whose signed part names another product is refused; older licences without a product are still accepted."
+    }
+  ]
+}

@@ -1174,7 +1174,9 @@ function Get-SIContainerEngineDispatch {
         'close-loop-mail' {
             # The close-loop's daily mail. Whether it sends (Mail_CloseLoop_Daily_SendMail / _To) is decided by the engine
             # itself, after its licence gate -- off or without recipients it says so in one line and ends successfully.
-            return [pscustomobject]@{ Script = 'engine/asset-cmdb/Invoke-SICloseLoopMail.ps1'; Args = $a; Skip = $null }
+            # 3.1.73: the mail job of both editions (engine\close-loop\Invoke-SIMailJob.ps1) -- the outbox everywhere; where the package
+            # carries SecurityInsight Pro's mail job (engine\asset-cmdb\Invoke-SICloseLoopMail.ps1) that runs instead and sends both
+            return [pscustomobject]@{ Script = 'engine/close-loop/Invoke-SIMailJob.ps1'; Args = $a; Skip = $null }
         }
         'asset-tagging' {
             # #236: asset tagging as a Pro job, under its OWN identity. REPORT ONLY unless the Pro setting

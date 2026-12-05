@@ -73,6 +73,16 @@ if ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase) {
     } catch { $dataInvoke = $null }
 }
 
+# #1548: THE INSTALL'S NAMES BEFORE THE FIRST SEND -- the heartbeat's Sizing block finds the web app by its name (the install
+# record: ca-si-web after the move, or the install's own name), so the names and the record are loaded HERE, not only for the
+# performance samples below. A record that cannot be read is no error: the defaults answer. Never fails the job.
+try {
+    if (-not (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue)) { $nl = Join-Path $siRoot 'engine/_shared/SI-InstallNames.ps1'; if (Test-Path -LiteralPath $nl) { . $nl } }
+    if ($proInvoke -and $null -eq $global:SI_InstallNames -and (Get-Command -Name Read-SIInstallNamesRecord -ErrorAction SilentlyContinue)) {
+        $global:SI_InstallNames = Read-SIInstallNamesRecord -Store ([pscustomobject]@{ Invoke = $proInvoke })
+    }
+} catch { & $say 'INFO' ('the install''s names could not be read ({0}) -- the defaults are used' -f $_.Exception.Message) }
+
 # Invardia 2026-11-20 (OPEN-01): THE EXTRA HEARTBEAT -- the support grant job started this execution right after a grant opened
 # or closed (SI_HEARTBEAT_EXTRA = support-access): the heartbeat goes at once, outside the half hour's claim, so the change of
 # SupportAccess lands within a minute. Nothing else of the tick runs in it (the regular ticks keep their own schedule).
@@ -109,7 +119,31 @@ try {
             foreach ($l in @($sg.Lines)) { & $say $(if ($l -match 'failed|WARNING') { 'WARN' } else { 'INFO' }) ('support access: {0}' -f $l) }
             # Invardia 2026-11-20: an expired grant was revoked just now -- the new SupportAccess goes at once (one extra
             # heartbeat in this execution, outside the half hour's claim), not with the next half hour's
-            if ([int]$sg.Closed -gt 0) {
+            # #1540 (b): support went DOWN (Invardia's answer: level read / none, or the session closed; or this install's consent
+            # row is gone) while a grant is open -> it is closed AT ONCE through the signed close (the same path as an explicit
+            # close), recorded in the session list, said in one plain line (SI-SupportGrant.ps1 Get-SISupportCloseReason)
+            $cn = $null
+            # round 2: in its OWN try -- a failure here is said as the close's, and never skips the sweep's extra heartbeat
+            try {
+                if (Get-Command -Name Get-SISupportCloseReason -ErrorAction SilentlyContinue) {
+                    # the session record (opened times) through the heartbeat's Pro settings store -- read in mode scalar
+                    $sess = @(); try { $sf = Get-SISupportSessionsField -Invoke $proInvoke; if ($null -ne $sf.Wire) { $sess = @($sf.Wire) } } catch { $sess = @() }
+                    $why = Get-SISupportCloseReason -Status (Get-SISupportGrantStatus -Databases $sgDbs -NowUtc ([datetime]::UtcNow)) `
+                        -AnswerState $(if ($r -and $r.PSObject.Properties['SupportState']) { [string]$r.SupportState } else { '' }) `
+                        -AnswerLevel $(if ($r -and $r.PSObject.Properties['SupportLevel']) { [string]$r.SupportLevel } else { '' }) `
+                        -AnswerUtc $(if ($r -and $r.PSObject.Properties['SupportAnswerUtc']) { [string]$r.SupportAnswerUtc } else { '' }) `
+                        -Sessions $sess -ProDatabase ([string]@($sgDbs.Keys)[0])
+                    if ($why) {
+                        $cn = Invoke-SISupportGrantCloseNow -Databases $sgDbs -Reason $why -By 'caj-si-heartbeat'
+                        & $say $(if (@($cn.Failed).Count) { 'WARN' } else { 'INFO' }) $cn.Line
+                        if ([int]$cn.Closed -gt 0 -and -not @($cn.Failed).Count) {
+                            $sl = Save-SISupportSessionEvent -Invoke $proInvoke -Event ([pscustomobject]@{ action = 'close'; result = 'ok'; atUtc = (Format-SISupportGrantUtc ([datetime]::UtcNow)) }) -By 'caj-si-heartbeat'
+                            if ($sl) { & $say 'INFO' $sl }
+                        }
+                    }
+                }
+            } catch { & $say 'WARN' ('support access: the close when support went down could not run ({0}) -- the next tick tries again' -f $_.Exception.Message) }
+            if ([int]$sg.Closed -gt 0 -or ($cn -and [int]$cn.Closed -gt 0)) {
                 $rx = Send-SIHeartbeatTick -RunStore $runStore -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra
                 & $say $(if ($rx.Status -in @('failed', 'error')) { 'WARN' } else { 'INFO' }) ('Invardia support link (support access changed): {0}' -f $(if ("$($rx.Reason)".StartsWith("$($rx.Status)")) { $rx.Reason } else { '{0} -- {1}' -f $rx.Status, $rx.Reason }))
             }

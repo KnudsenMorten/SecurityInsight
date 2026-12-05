@@ -45,10 +45,17 @@ public enum UpdateWindowReading
     TimedOut,
 }
 
+/// One read of the update window with the release being installed (UPDATE-NOTICE-1; "" when the lock does not say).
+public readonly record struct UpdateWindowInfo(UpdateWindowReading Reading, string TargetVersion);
+
 /// The ONE read of the update window (tests replace it).
 public interface IUpdateWindowProbe
 {
     Task<UpdateWindowReading> ReadAsync(CancellationToken ct);
+
+    /// The read with the target version the updater wrote into the lock ("(to 3.1.74)"). A probe that knows no version
+    /// answers its plain reading.
+    async Task<UpdateWindowInfo> ReadInfoAsync(CancellationToken ct) => new(await ReadAsync(ct), "");
 }
 
 /// No Pro database: never an update window.
@@ -67,21 +74,34 @@ public sealed class SqlUpdateWindowProbe : IUpdateWindowProbe
     /// The lock's What while the schema files run -- the SAME text as SI-UpdaterRunGate.ps1 WindowWhat (a Pester test checks both).
     public const string WindowWhat = "an update of SecurityInsight: database schema";
 
+    /// The lock's What when the window is open, or no row (UPDATE-NOTICE-1: the What carries the target version).
     public const string Sql = """
         SET NOCOUNT ON; SET LOCK_TIMEOUT @LockMs;
-        IF OBJECT_ID(N'cfg.PipelineLock') IS NULL SELECT CAST(0 AS int) AS Updating
-        ELSE SELECT CASE WHEN EXISTS (SELECT 1 FROM cfg.PipelineLock WITH (NOLOCK)
-                                      WHERE LockId = N'install' AND Holder LIKE N'caj-si-updater:%' AND What LIKE @What
-                                        AND HeartbeatUtc >= DATEADD(minute, -@StaleMinutes, SYSUTCDATETIME()))
-                         THEN 1 ELSE 0 END AS Updating;
+        IF OBJECT_ID(N'cfg.PipelineLock') IS NULL SELECT CAST(NULL AS nvarchar(400)) AS What
+        ELSE SELECT TOP (1) What FROM cfg.PipelineLock WITH (NOLOCK)
+                    WHERE LockId = N'install' AND Holder LIKE N'caj-si-updater:%' AND What LIKE @What
+                      AND HeartbeatUtc >= DATEADD(minute, -@StaleMinutes, SYSUTCDATETIME());
         """;
+
+    private static readonly System.Text.RegularExpressions.Regex TargetRx =
+        new(@"^\(to ([0-9]{1,9}(?:\.[0-9]{1,9}){2,3})\)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// The target version in the lock's What ("an update of SecurityInsight: database schema (to 3.1.74) -- step"), else "".
+    public static string TargetVersionOf(string? what)
+    {
+        if (string.IsNullOrEmpty(what) || !what.StartsWith(WindowWhat, StringComparison.Ordinal)) return "";
+        var m = TargetRx.Match(what[WindowWhat.Length..].TrimStart());
+        return m.Success ? m.Groups[1].Value : "";
+    }
 
     private readonly AzureSqlExecutor _sql;
     private readonly UpdateWindowOptions _o;
 
     public SqlUpdateWindowProbe(AzureSqlExecutor sql, IOptions<UpdateWindowOptions> o) { _sql = sql; _o = o.Value; }
 
-    public async Task<UpdateWindowReading> ReadAsync(CancellationToken ct)
+    public async Task<UpdateWindowReading> ReadAsync(CancellationToken ct) => (await ReadInfoAsync(ct)).Reading;
+
+    public async Task<UpdateWindowInfo> ReadInfoAsync(CancellationToken ct)
     {
         SqlConnection? cn = null;
         try
@@ -93,7 +113,7 @@ public sealed class SqlUpdateWindowProbe : IUpdateWindowProbe
         catch (Exception) when (!ct.IsCancellationRequested)
         {
             if (cn is not null) await cn.DisposeAsync();
-            return UpdateWindowReading.NotUpdating;
+            return new(UpdateWindowReading.NotUpdating, "");
         }
         await using (cn)
         {
@@ -108,13 +128,15 @@ public sealed class SqlUpdateWindowProbe : IUpdateWindowProbe
                 cmd.Parameters.AddWithValue("@What", WindowWhat + "%");
                 cmd.Parameters.AddWithValue("@StaleMinutes", Math.Max(1, _o.StaleMinutes));
                 var v = await cmd.ExecuteScalarAsync(cts.Token);
-                return v is not null && v is not DBNull && Convert.ToInt32(v, System.Globalization.CultureInfo.InvariantCulture) == 1
-                    ? UpdateWindowReading.Updating : UpdateWindowReading.NotUpdating;
+                // a row = the window is open; its What carries the release being installed (UPDATE-NOTICE-1)
+                return v is string what
+                    ? new UpdateWindowInfo(UpdateWindowReading.Updating, TargetVersionOf(what))
+                    : new UpdateWindowInfo(UpdateWindowReading.NotUpdating, "");
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return UpdateWindowReading.TimedOut; }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return new(UpdateWindowReading.TimedOut, ""); }
             // -2 = the command's time ran out; 1222 = the lock time ran out
-            catch (SqlException ex) when (ex.Number is -2 or 1222) { return UpdateWindowReading.TimedOut; }
-            catch (Exception) when (!ct.IsCancellationRequested) { return UpdateWindowReading.NotUpdating; }
+            catch (SqlException ex) when (ex.Number is -2 or 1222) { return new(UpdateWindowReading.TimedOut, ""); }
+            catch (Exception) when (!ct.IsCancellationRequested) { return new(UpdateWindowReading.NotUpdating, ""); }
         }
     }
 }
@@ -142,6 +164,9 @@ public sealed class UpdateWindowState
     /// The last reading's raw answer (for the log and the tests).
     public UpdateWindowReading LastReading { get; private set; } = UpdateWindowReading.NotUpdating;
 
+    /// UPDATE-NOTICE-1: the release the open window installs ("" = not known: the notice names no kind).
+    public string TargetVersion { get; private set; } = "";
+
     /// Is an update changing the database now? Off (<see cref="UpdateWindowOptions.Enabled"/>): never.
     public Task<bool> IsUpdatingAsync()
     {
@@ -159,13 +184,14 @@ public sealed class UpdateWindowState
     private async Task<bool> RefreshAsync()
     {
         UpdateWindowReading r;
+        var target = "";
         try
         {
             // bounded here too: a read that does not end within its own time (plus a second) is a locked table -- never a wait
             using var stop = new CancellationTokenSource();
-            var read = _probe.ReadAsync(stop.Token);
+            var read = _probe.ReadInfoAsync(stop.Token);
             var bound = Task.Delay(Math.Max(250, _o.ProbeTimeoutMs) + 1000, stop.Token);
-            if (await Task.WhenAny(read, bound) == read) r = await read;
+            if (await Task.WhenAny(read, bound) == read) { var info = await read; r = info.Reading; target = info.TargetVersion ?? ""; }
             else
             {
                 r = UpdateWindowReading.TimedOut;
@@ -178,6 +204,9 @@ public sealed class UpdateWindowState
         lock (_gate)
         {
             if (v != _last) _log?.LogInformation("update window: {State} ({Reading})", v ? "SecurityInsight is being updated -- pages answer the notice" : "ended", r);
+            // a timed-out read keeps the version the window last said (the same window, its table busy); no window = none
+            if (r == UpdateWindowReading.Updating) TargetVersion = target;
+            else if (r == UpdateWindowReading.NotUpdating) TargetVersion = "";
             _last = v; _at = _now(); _inflight = null; LastReading = r;
         }
         return v;
@@ -250,6 +279,8 @@ public static class UpdateWindowNotice
 {
     public const string Title = "SecurityInsight is being updated";
     public const string Text = "SecurityInsight is being updated -- this page refreshes by itself.";
+    /// The page's first line under its heading (the heading already says "being updated"; UPDATE-NOTICE-1 text round).
+    public const string PageLine = "This page refreshes by itself.";
     public const string ApiText = "SecurityInsight is being updated -- try again in a moment.";
 
     public static bool Is(Exception? ex)
@@ -268,15 +299,98 @@ public static class UpdateWindowNotice
         return r.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static string Page(int refreshSeconds) =>
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        + $"<meta http-equiv=\"refresh\" content=\"{refreshSeconds}\"><meta name=\"robots\" content=\"noindex\"><title>{Title}</title></head>"
-        + $"<body><main><h1>{Title}</h1><p>{Text}</p><p>It usually takes a few minutes. Nothing you saved is lost.</p></main></body></html>\n";
+    /// UPDATE-NOTICE-1 (framework, exact text): an image-only release -- a FOUR-part version (3.1.69.2; the same rule as
+    /// SI-ImageOnlyRelease.ps1 / COMMUNITY-IMAGE-PATCH-1).
+    public const string SecurityLine = "Security update: Microsoft base image patch (no feature changes)";
+    /// UPDATE-NOTICE-1: a feature release -- a three-part version.
+    public const string FeaturePrefix = "Feature update to ";
+    public const string LaterLine = "It usually takes a few minutes. Nothing you saved is lost.";
 
-    public static async Task WriteAsync(HttpContext ctx, UpdateWindowOptions o)
+    private static readonly System.Text.RegularExpressions.Regex VersionRx =
+        new(@"^[0-9]{1,9}(\.[0-9]{1,9}){2,3}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// "security" (four parts), "feature" (three parts), "" (no or an unreadable version: the notice names no kind).
+    public static string KindOf(string? targetVersion)
+    {
+        var v = (targetVersion ?? "").Trim();
+        if (!VersionRx.IsMatch(v)) return "";
+        return v.Split('.').Length == 4 ? "security" : "feature";
+    }
+
+    /// The kind line of the notice (exact text, UPDATE-NOTICE-1), or "" when the version is not known.
+    public static string KindLine(string? targetVersion) => KindOf(targetVersion) switch
+    {
+        "security" => SecurityLine,
+        "feature" => FeaturePrefix + targetVersion!.Trim(),
+        _ => "",
+    };
+
+    /// The notice page. BRAND-2: the app's own stylesheets (site.css + app.css: its font stack and colour variables -- in the
+    /// window the middleware answers them itself, also before sign-in: <see cref="Stylesheets"/>); the app's CSP allows no inline style, so the look lives in
+    /// site.css (.update-notice).
+    public static string Page(int refreshSeconds, string? targetVersion = null, string? pathBase = null)
+    {
+        var enc = System.Text.Encodings.Web.HtmlEncoder.Default;
+        var b = enc.Encode((pathBase ?? "").TrimEnd('/'));
+        var kind = KindOf(targetVersion);
+        var line = KindLine(targetVersion);
+        var kindHtml = line.Length > 0 ? $"<p class=\"update-notice-kind\" data-update-kind=\"{kind}\">{enc.Encode(line)}</p>" : "";
+        return "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            + "<meta name=\"color-scheme\" content=\"light dark\">"
+            + $"<meta http-equiv=\"refresh\" content=\"{refreshSeconds}\"><meta name=\"robots\" content=\"noindex\"><title>{Title}</title>"
+            + $"<link rel=\"stylesheet\" href=\"{b}/css/site.css\"><link rel=\"stylesheet\" href=\"{b}/css/app.css\"></head>"
+            + "<body class=\"update-notice-page\"><header class=\"topbar update-notice-bar\"><span class=\"update-notice-brand\">SecurityInsight</span></header>"
+            + $"<main class=\"update-notice\"><h1>{Title}</h1>{kindHtml}<p>{PageLine}</p><p class=\"update-notice-later\">{LaterLine}</p></main></body></html>\n";
+    }
+
+    /// The security headers the app sets on every answer (Program.cs) -- kept across the notice's Clear().
+    public static readonly string[] SecurityHeaders = { "Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options", "Strict-Transport-Security" };
+    /// The notice's own CSP when the app set none on the answer (behind the sign-in front the front adds its own): the page
+    /// needs nothing but the app's stylesheets.
+    public const string NoticeCsp = "default-src 'none'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+    /// Clears the answer for the notice, keeping the app's security headers (review A of 3.1.74: Clear() dropped them).
+    public static void ClearKeepingSecurityHeaders(HttpResponse res)
+    {
+        var keep = new List<KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues>>();
+        foreach (var h in SecurityHeaders) if (res.Headers.TryGetValue(h, out var v) && v.Count > 0) keep.Add(new(h, v));
+        res.Clear();
+        foreach (var kv in keep) res.Headers[kv.Key] = kv.Value;
+        if (!res.Headers.ContainsKey("Content-Security-Policy")) res.Headers.ContentSecurityPolicy = NoticeCsp;
+        if (!res.Headers.ContainsKey("X-Content-Type-Options")) res.Headers.XContentTypeOptions = "nosniff";
+    }
+
+    /// The two stylesheets the notice links (BRAND-2), answered by the window itself while it is open -- also to a visitor who
+    /// is not signed in (static files sit behind authorization, Program.cs UseStaticFiles; review A of 3.1.74: the notice
+    /// showed unstyled to them). Exactly these paths, GET/HEAD only.
+    public static readonly string[] Stylesheets = { "/css/site.css", "/css/app.css" };
+
+    public static bool IsNoticeStylesheet(HttpRequest r) =>
+        (HttpMethods.IsGet(r.Method) || HttpMethods.IsHead(r.Method))
+        && Stylesheets.Any(s => string.Equals(r.Path.Value, s, StringComparison.OrdinalIgnoreCase));
+
+    /// Writes the stylesheet from the web root (200 text/css, the security headers as on every answer). False when the file
+    /// is not there (the request then goes on as before).
+    public static async Task<bool> WriteStylesheetAsync(HttpContext ctx, Microsoft.Extensions.FileProviders.IFileProvider webRoot)
+    {
+        var f = webRoot.GetFileInfo((ctx.Request.Path.Value ?? "").TrimStart('/'));
+        if (!f.Exists || f.IsDirectory) return false;
+        var res = ctx.Response;
+        ClearKeepingSecurityHeaders(res);
+        res.StatusCode = StatusCodes.Status200OK;
+        res.ContentType = "text/css; charset=utf-8";
+        res.Headers.CacheControl = "no-cache";
+        res.ContentLength = f.Length;
+        if (HttpMethods.IsHead(ctx.Request.Method)) return true;
+        await using var s = f.CreateReadStream();
+        await s.CopyToAsync(res.Body, ctx.RequestAborted);
+        return true;
+    }
+
+    public static async Task WriteAsync(HttpContext ctx, UpdateWindowOptions o, string? targetVersion = null)
     {
         var res = ctx.Response;
-        res.Clear();
+        ClearKeepingSecurityHeaders(res);
         res.StatusCode = StatusCodes.Status503ServiceUnavailable;
         var retry = Math.Max(5, o.RetryAfterSeconds);
         res.Headers.RetryAfter = retry.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -284,12 +398,13 @@ public static class UpdateWindowNotice
         if (WantsPage(ctx.Request))
         {
             res.ContentType = "text/html; charset=utf-8";
-            if (!HttpMethods.IsHead(ctx.Request.Method)) await res.WriteAsync(Page(retry));
+            if (!HttpMethods.IsHead(ctx.Request.Method)) await res.WriteAsync(Page(retry, targetVersion, ctx.Request.PathBase.Value));
         }
         else
         {
             res.ContentType = "application/json; charset=utf-8";
-            await res.WriteAsync(System.Text.Json.JsonSerializer.Serialize(new { status = "updating", message = ApiText, retryAfterSeconds = retry }));
+            var kind = KindOf(targetVersion);
+            await res.WriteAsync(System.Text.Json.JsonSerializer.Serialize(new { status = "updating", message = ApiText, retryAfterSeconds = retry, kind, version = kind.Length > 0 ? targetVersion!.Trim() : "" }));
         }
     }
 }
@@ -310,8 +425,10 @@ public sealed class UpdateWindowMiddleware
 
     private readonly RequestDelegate _next;
     private readonly UpdateWindowState _window;
+    private readonly Microsoft.Extensions.FileProviders.IFileProvider? _webRoot;
 
-    public UpdateWindowMiddleware(RequestDelegate next, UpdateWindowState window) { _next = next; _window = window; }
+    public UpdateWindowMiddleware(RequestDelegate next, UpdateWindowState window, IWebHostEnvironment? env = null)
+    { _next = next; _window = window; _webRoot = env?.WebRootFileProvider; }
 
     /// Never answered with the notice (a path equal to one of them or under it; a static file by its extension).
     public static bool IsExcluded(PathString path)
@@ -326,13 +443,17 @@ public sealed class UpdateWindowMiddleware
 
     public async Task InvokeAsync(HttpContext ctx)
     {
-        if (!_window.Options.Enabled || IsExcluded(ctx.Request.Path)) { await _next(ctx); return; }
-        if (await _window.IsUpdatingAsync()) { await UpdateWindowNotice.WriteAsync(ctx, _window.Options); return; }
+        if (!_window.Options.Enabled) { await _next(ctx); return; }
+        // the notice's own stylesheets: in the window answered here, also before sign-in (one cached read of the window)
+        if (_webRoot is not null && UpdateWindowNotice.IsNoticeStylesheet(ctx.Request) && await _window.IsUpdatingAsync()
+            && await UpdateWindowNotice.WriteStylesheetAsync(ctx, _webRoot)) return;
+        if (IsExcluded(ctx.Request.Path)) { await _next(ctx); return; }
+        if (await _window.IsUpdatingAsync()) { await UpdateWindowNotice.WriteAsync(ctx, _window.Options, _window.TargetVersion); return; }
         UpdateWindowScope.Enter();
         try { await _next(ctx); }
         catch (Exception ex) when (UpdateWindowNotice.Is(ex) && !ctx.Response.HasStarted)
         {
-            await UpdateWindowNotice.WriteAsync(ctx, _window.Options);
+            await UpdateWindowNotice.WriteAsync(ctx, _window.Options, _window.TargetVersion);
         }
         finally { UpdateWindowScope.Exit(); }
     }

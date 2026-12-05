@@ -99,12 +99,15 @@
                 out as "empty". Invardia judges "more than one cycle behind" from oldestUtc. Only an install with the Pro
                 database sends it. DEPLOYED by Invardia 2026-11-05 (f0f2403b; its wire contract is closed): ON on every
                 ring; its own switch SI_Uplink_SendUplinkBacklog 'off' turns it off.
-      Sizing    { countedUtc, webAppAlwaysOn (WEBAPP-ONDEMAND-1 point 4: the install's choice, reported here only), items[<= 40] { name, kind app | job | sql, reservedCpu, reservedMemGi, sku, peakCpu7d, peakMemGi7d,
-                dtuP95Pct7d, dtuMaxPct7d, autoRaises[<= 10, newest first] { atUtc, from, to, reason oom-restart | sql-load |
-                cpu-sustained | other }, overridePinned [, alwaysOn, minReplicas: an app only] } } (#1509 framework SIZING-1, the
-                shape agreed with Invardia 2026-11-29, the same for SI / PIM / EPS; every key soft, each only when known) -- from
-                cfg.InstallState 'Sizing', which the updater's sizing step and the 15-minute guard write. Invardia's contract is
-                CLOSED: OFF on every ring (ConfirmedRings none) until Invardia confirms it live; SI_Uplink_SendSizing 'on' per install.
+      Sizing    { countedUtc, webAppAlwaysOn (WEBAPP-ONDEMAND-1 point 4: the install's choice, reported here only), items[<= 20] { name, kind app | job | sql, reservedCpu, reservedMemGi, sku, peakCpu7d, peakMemGi7d,
+                dtuP95Pct7d, dtuMaxPct7d [, dtuAvgPct7d, cpuAvgPct7d, cpuMaxPct7d: sql only], autoRaises[<= 3, newest first; sql
+                none] { atUtc, from, to, reason oom-restart | cpu-sustained | other }, minReplicas, overridePinned } } (#1509
+                framework SIZING-1, the shape shared by SI / PIM / EPS / ScheduleIT; #1548: EXACTLY Invardia's validator,
+                heartbeatstate.ts:91-121, at most 12 000 bytes) -- the record cfg.InstallState 'Sizing' (the updater's sizing step
+                and the 15-minute guard write it), with the WEB APP read LIVE on every heartbeat (#1548: its reserved size and
+                minReplicas from ARM; webAppAlwaysOn = the setting / the app's tag / the default, as Resolve-SIWebAppAlwaysOn
+                decides). ON on every ring and ALWAYS sent (#1548, owner 2026-12-04 "make sure all solutions report it daily"):
+                SI_Uplink_SendSizing no longer turns it off.
 
     THE RULES (the same as Collections, #718):
       * identified heartbeats only; each field behind ITS OWN switch (SI_Uplink_Send<Field>, job variable
@@ -158,14 +161,17 @@ $script:SIHeartbeatFields = @{
                          # bad value drops LastRun alone; steps at most 40 since 844f8562), so #1423 (3.1.53) sends it on EVERY
                          # ring. SI_Uplink_SendLastRun 'off' still turns it off per install.
                          LastRun = @(0, 1, 2, 3)
-                         # REMOVE-ME (#1509 framework SIZING-1, the shape agreed with Invardia 2026-11-29 for SI / PIM / EPS): Sizing
-                         # { countedUtc, items[<= 40] { name, kind, reservedCpu, reservedMemGi, sku, peakCpu7d, peakMemGi7d,
-                         # dtuP95Pct7d, dtuMaxPct7d, autoRaises[<= 10], overridePinned [, alwaysOn, minReplicas] } }. Invardia's wire
-                         # contract is CLOSED (an unknown key can drop the heartbeat): OFF on every ring until the coordinator says
-                         # Invardia confirmed it live -- then list the rings here. SI_Uplink_SendSizing 'on' turns it on per install.
-                         Sizing = @() }
-    # over the size limit the fields go in THIS order (the least needed first); Collections (#718) is in the list too
-    DropOrder        = @('Jobs', 'Sizing', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'Warnings', 'Pipeline')
+                         # #1548 (3.1.81, framework WEBAPP-ONDEMAND-1 point 4; owner 2026-12-04 "make sure all solutions report
+                         # it daily"; Invardia confirmed the SIZING block live, heartbeatstate.ts SIZING): Sizing on EVERY ring --
+                         # and it is in AlwaysSentFields below, so SI_Uplink_SendSizing no longer turns it off (an unknown ring too).
+                         Sizing = @(0, 1, 2, 3) }
+    # #1548: the fields EVERY install sends on every heartbeat, whatever their SI_Uplink_Send<Field> says (the owner wants them
+    # daily from every install; a test's -Switch still overrides)
+    AlwaysSentFields = @('Sizing')
+    # over the size limit the fields go in THIS order (the least needed first); Collections (#718) is in the list too.
+    # #1540: SupportSessions (up to 20 sessions, Invardia keeps its own record of them too) goes early
+    # #1548: Sizing (at most 12 000 bytes, Invardia's SIZING_MAX_BYTES) goes after Database -- never the first field dropped
+    DropOrder        = @('Jobs', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
@@ -230,6 +236,18 @@ $script:SIHeartbeatFields = @{
     DataOutTrustHeldReason = 'untrusted'
     DataOutTrustFields     = @('heldSinceUtc', 'newestTrustedUtc')
     DataOutSendTrustHold   = $true
+    # 3.1.77 (agreed with Invardia 2026-12-03; built OFF until its receiver took them) -- 3.1.78: both ON, Invardia's receiver
+    # (1.0.1529) accepts heldSinceUtc on any held entry and heldReason 'missing-column' + si-snow-1301; $false = the entries
+    # exactly as before (the fallback should Invardia ever refuse them): (a) heldSinceUtc on EVERY held entry, not only 'untrusted' -- the StartedAt of
+    # the first held run after the output's newest complete / partial run (the K 'run' row's HeldSince), ISO-8601 UTC, a soft
+    # key after the others, only when known (never null); >>> THE SWITCH: DataOutSendHeldSince. (b) heldReason
+    # 'missing-column' for "the column X is missing in T: its values would be lost" (checked before the mapping words; with it
+    # lastErrorCode si-snow-1301, as for the other named reasons); off = 'other' exactly as before. >>> THE SWITCH:
+    # DataOutSendMissingColumnReason.
+    DataOutHeldSinceField          = 'heldSinceUtc'
+    DataOutSendHeldSince           = $true
+    DataOutMissingColumnReason     = 'missing-column'
+    DataOutSendMissingColumnReason = $true
     # the catalogue code of a ServiceNow output held by its check (data-model/errors.locked.json); every other result: null
     DataOutSnowHeldCode = 'si-snow-1301'
     # #1188 (owner 2026-11-11; Invardia 2026-11-11 asked for it): rowsHeld counts ONLY the real holds since 3.1.2 -- the rows
@@ -294,18 +312,54 @@ $script:SIHeartbeatFields = @{
         # #1509 SIZING-1 (agreed 2026-11-29): every key soft, each only when known
         # webAppAlwaysOn: WEBAPP-ONDEMAND-1 point 4 -- the install's choice, the ONE place it is reported
         Sizing   = @('countedUtc', 'webAppAlwaysOn', 'items')
-        SizingItem = @('name', 'kind', 'reservedCpu', 'reservedMemGi', 'sku', 'peakCpu7d', 'peakMemGi7d', 'dtuP95Pct7d', 'dtuMaxPct7d', 'autoRaises', 'overridePinned', 'alwaysOn', 'minReplicas')
+        # #1548: EXACTLY Invardia's sizingItem fields (heartbeatstate.ts:106-114, the order SI sends them in) -- an item's
+        # 'alwaysOn' is NOT one (an unknown key dropped the whole block; WEBAPP-ONDEMAND-1 point 4 reports the choice ONLY as
+        # Sizing.webAppAlwaysOn). dtuAvgPct7d / cpuAvgPct7d / cpuMaxPct7d: an sql item only (SIZING_SQL_LOAD, :105)
+        SizingItem = @('name', 'kind', 'reservedCpu', 'reservedMemGi', 'sku', 'peakCpu7d', 'peakMemGi7d', 'dtuP95Pct7d', 'dtuMaxPct7d', 'dtuAvgPct7d', 'cpuAvgPct7d', 'cpuMaxPct7d', 'autoRaises', 'minReplicas', 'overridePinned')
         SizingRaise = @('atUtc', 'from', 'to', 'reason')
         Domain   = @('domain', 'reports', 'reportsComplete', 'findings', 'findingsCritical', 'findingsHigh', 'impactedAssets', 'detailedRows',
                      'cveDevicePairs', 'cveDevices', 'missingCves', 'recommendations', 'recommendationPairs')
     }
-    # #1509 SIZING-1: the Sizing block's caps and closed lists (agreed with Invardia 2026-11-29)
-    MaxSizingItems   = 40
-    MaxSizingRaises  = 10
-    SizingKinds      = @('app', 'job', 'sql')
-    SizingReasons    = @('oom-restart', 'sql-load', 'cpu-sustained', 'other')
-    SizingShortMax   = 16
+    # #1509 SIZING-1: the Sizing block's caps and closed lists -- #1548: EXACTLY Invardia's validator (packages/core/src/
+    # heartbeatstate.ts:91-121; its wire contract is closed and Sizing is soft: ONE bad value drops the whole block, silently)
+    MaxSizingItems   = 20                                          # SIZING_ITEMS_MAX (:91)
+    MaxSizingRaises  = 3                                           # SIZING_RAISES_MAX (:92); an sql item none (:121)
+    SizingMaxBytes   = 12000                                       # SIZING_MAX_BYTES (:93), dropOverBytes as sent (:115, :545)
+    SizingSendBytes  = 11000                                       # what SI builds to: a margin under it for JSON spelling
+    SizingKinds      = @('app', 'job', 'sql')                      # SIZING_KINDS (:96)
+    SizingReasons    = @('oom-restart', 'cpu-sustained', 'other')  # SIZING_RAISE_REASONS (:98); any other reason sent as 'other'
+    SizingNameRe     = '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$'         # SIZING_NAME (:99), str max 63 (:107)
+    SizingSizeRe     = '^(\d{1,2}(\.\d{1,3})?/\d{1,3}(\.\d{1,3})?|[A-Za-z][A-Za-z0-9_]{0,19})$'   # SIZING_SIZE (:101), max 20 (:102)
+    # the number caps (:108-109 num(64) / num(512) / num(100); :105 the sql load; :113 minReplicas int(false, 30))
+    SizingNumMax     = @{ reservedCpu = 64; reservedMemGi = 512; peakCpu7d = 64; peakMemGi7d = 512; dtuP95Pct7d = 100; dtuMaxPct7d = 100
+                          dtuAvgPct7d = 100; cpuAvgPct7d = 100; cpuMaxPct7d = 100 }
+    SizingSqlOnly    = @('dtuAvgPct7d', 'cpuAvgPct7d', 'cpuMaxPct7d')
+    SizingMaxReplicas = 30
     SizingState      = 'Sizing'
+    # #1548 WEBAPP-ONDEMAND-1: the web app's 24 x 7 choice, read LIVE on each heartbeat -- the setting WebAppAlwaysOn (cfg.Setting,
+    # else the run's config), else the app's tag, else the product's default. THE SAME RULE AND DEFAULT AS
+    # setup\_shared\SI-JobSizing.ps1 Resolve-SIWebAppAlwaysOn / $script:SIWebAppAlwaysOnDefault (which the engine image does
+    # not carry; SIv3-SizingReport.Tests.ps1 fails when the two differ)
+    WebAppAlwaysOnSetting = 'WebAppAlwaysOn'
+    WebAppAlwaysOnTag     = 'invardia-webapp-alwayson'
+    WebAppAlwaysOnDefault = $true
+    # #1548 (owner decision 2026-12-04, relayed by Invardia): the web app's Sizing item is named EXACTLY this, kind 'app', with
+    # minReplicas -- Invardia's daily check matches on the name, whatever the install named the app itself (Get-SIInstallName)
+    WebAppItemName        = 'ca-si-management'
+    # #1548 review 1: the names the web app may have, after the install's own (Get-SIInstallNameCandidates -Role web: the
+    # record, the updater's variable, today's name) -- ca-si-web is the name after the move (SI-SetupSteps)
+    WebAppMoreNames       = @('ca-si-web', 'ca-si-management')
+    # #1548 review 1: the live read is at most SizingArmPages short ARM calls (one per page; one attempt each, SizingArmTimeoutSec,
+    # no Retry-After wait) before the heartbeat goes; the block itself always goes. >>> THE EMERGENCY SWITCH (review 2: NOT a
+    # Settings-page / cfg.Setting value -- it is not in settings.catalog.locked.json, and an unknown setting is refused): the
+    # heartbeat job's variable SI_UPLINK_SIZINGLIVEREAD, or SI_CFG_SI_Uplink_SizingLiveRead, or $global:SI_Uplink_SizingLiveRead
+    # in the config file = 'off' -> the record without the web app's live values, said in the one "leaves out" line. An 'off'
+    # from ANY of the three routes wins (review 3).
+    SizingLiveReadSetting = 'SI_Uplink_SizingLiveRead'
+    SizingArmTimeoutSec   = 20
+    SizingArmPages        = 2
+    # the updater's job variable for WebAppAlwaysOn (Invoke-SIContainerUpdate.ps1 Get-SIUpdateSetting -EnvName)
+    WebAppAlwaysOnEnv     = 'SI_UPDATER_WEBAPP_ALWAYSON'
     # the runs read for Jobs (the newest N run records and their steps -- by the FlowRun index and the step primary key)
     RunsRead         = 10
     ExecutionPages   = 3
@@ -471,6 +525,11 @@ function Resolve-SIUplinkHeartbeatFieldSwitch {
     param([Parameter(Mandatory)][string]$Field, [AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings)
     if ($script:SIHeartbeatFields.Names -cnotcontains $Field) { throw "not a heartbeat field: $Field" }
     $setting = 'SI_Uplink_Send' + $Field
+    # #1548: a field every install sends (AlwaysSentFields -- Sizing, owner 2026-12-04 "make sure all solutions report it
+    # daily"): on for every ring, also an unknown one; its switch is not read (an 'off' there changes nothing)
+    if (@($script:SIHeartbeatFields.AlwaysSentFields) -ccontains $Field) {
+        return [pscustomobject]@{ On = $true; Setting = 'always'; Reason = ('{0} is sent by every install (WEBAPP-ONDEMAND-1); {1} is not read' -f $Field, $setting) }
+    }
     if ("$Value" -eq '__read__') { $Value = Get-Variable -Name $setting -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
     if ("$EnvValue" -eq '__read__') { $EnvValue = [Environment]::GetEnvironmentVariable($setting.ToUpperInvariant()) }
     if (-not $PSBoundParameters.ContainsKey('ConfirmedRings')) { $ConfirmedRings = @($script:SIHeartbeatFields.ConfirmedRings[$Field]) }
@@ -919,36 +978,45 @@ function Test-SIHeartbeatField {
                 if ($null -ne $x.stalled -and -not ($x.stalled -is [bool])) { return 'DataOut.stalled is not true / false' }
                 if (-not (& $inList $x.lastResult $c.DataOutResults $true)) { return ("DataOut.lastResult '{0}' is not in the list" -f $x.lastResult) }
                 if ($null -ne $x.lastErrorCode -and -not ($x.lastErrorCode -is [string] -and $x.lastErrorCode -cmatch '^si-[a-z]{2,8}-\d{4}$' -and @(Get-SIErrorCatalogue | ForEach-Object { [string]$_.code }) -ccontains $x.lastErrorCode)) { return ("DataOut.lastErrorCode '{0}' is not a published code" -f $x.lastErrorCode) }
-                if (-not (& $inList $x.heldReason $c.DataOutHeldReasons $true)) { return ("DataOut.heldReason '{0}' is not in the list" -f $x.heldReason) }
+                # 3.1.77 'missing-column' is a listed reason only while DataOutSendMissingColumnReason is on
+                $hrList = @($c.DataOutHeldReasons) + @(if ($c.DataOutSendMissingColumnReason) { [string]$c.DataOutMissingColumnReason })
+                if (-not (& $inList $x.heldReason $hrList $true)) { return ("DataOut.heldReason '{0}' is not in the list" -f $x.heldReason) }
             }
             return ''
         }
         'Sizing' {
-            # #1509 SIZING-1 (agreed 2026-11-29): only agreed keys, in order, each only when known; items <= 40, autoRaises <= 10
-            # newest first, from / to short strings, reason in the closed list
+            # #1509 SIZING-1 -- #1548: EXACTLY Invardia's validator (heartbeatstate.ts:91-121): only its keys, in SI's order, each
+            # only when known; items <= 20, autoRaises <= 3 newest first (an sql item none), every raise key there; names, sizes,
+            # number caps and reasons as Invardia checks them; the whole block at most 12 000 bytes
             $w = & $known $Value $c.Fields.Sizing 'Sizing'; if ($w) { return $w }
             if ($Value.PSObject.Properties['countedUtc'] -and -not (& $isTime $Value.countedUtc)) { return 'Sizing.countedUtc is not ISO-8601 UTC' }
             if ($Value.PSObject.Properties['webAppAlwaysOn'] -and -not ($Value.webAppAlwaysOn -is [bool])) { return 'Sizing.webAppAlwaysOn is not true / false' }
+            $szBytes = [System.Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $Value -Depth 8 -Compress))
+            if ($szBytes -gt [int]$c.SizingMaxBytes) { return ('Sizing is {0} bytes (at most {1})' -f $szBytes, [int]$c.SizingMaxBytes) }
             if ($Value.PSObject.Properties['items']) {
                 $w = & $array $Value.items $c.MaxSizingItems 'Sizing.items'; if ($w) { return $w }
                 foreach ($it in @($Value.items)) {
                     $w = & $known $it $c.Fields.SizingItem 'a Sizing.items entry' @('name', 'kind'); if ($w) { return $w }
-                    if (-not ($it.name -is [string] -and $it.name -cmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$')) { return ("Sizing.items.name '{0}' is not a resource name" -f $it.name) }
+                    if (-not ($it.name -is [string] -and $it.name -cmatch $c.SizingNameRe)) { return ("Sizing.items.name '{0}' is not a resource name" -f $it.name) }
                     if (-not (& $inList $it.kind $c.SizingKinds $false)) { return ("Sizing.items.kind '{0}' is not in the list" -f $it.kind) }
-                    foreach ($n in 'reservedCpu', 'reservedMemGi', 'peakCpu7d', 'peakMemGi7d', 'dtuP95Pct7d', 'dtuMaxPct7d') { if ($it.PSObject.Properties[$n] -and -not (& $isNum $it.$n)) { return "Sizing.items.$n is not a number >= 0" } }
-                    foreach ($n in 'dtuP95Pct7d', 'dtuMaxPct7d') { if ($it.PSObject.Properties[$n] -and [double]$it.$n -gt 100) { return "Sizing.items.$n is above 100" } }
-                    if ($it.PSObject.Properties['sku'] -and -not ($it.sku -is [string] -and $it.sku -cmatch ('^[A-Za-z0-9_]{1,' + [int]$c.SizingShortMax + '}$'))) { return 'Sizing.items.sku is not a short tier name' }
-                    foreach ($n in 'overridePinned', 'alwaysOn') { if ($it.PSObject.Properties[$n] -and -not ($it.$n -is [bool])) { return "Sizing.items.$n is not true / false" } }
-                    if ($it.PSObject.Properties['minReplicas'] -and -not (($it.minReplicas -is [int] -or $it.minReplicas -is [long]) -and $it.minReplicas -ge 0)) { return 'Sizing.items.minReplicas is not a whole number >= 0' }
+                    foreach ($n in @($c.SizingNumMax.Keys)) {
+                        if (-not $it.PSObject.Properties[$n]) { continue }
+                        if (-not (& $isNum $it.$n) -or [double]::IsNaN([double]$it.$n) -or [double]::IsInfinity([double]$it.$n)) { return "Sizing.items.$n is not a number >= 0" }
+                        if ([double]$it.$n -gt [double]$c.SizingNumMax[$n]) { return ("Sizing.items.{0} is above {1}" -f $n, $c.SizingNumMax[$n]) }
+                        if ($it.kind -cne 'sql' -and @($c.SizingSqlOnly) -ccontains $n) { return "Sizing.items.$n is for an sql item only" }
+                    }
+                    if ($it.PSObject.Properties['sku'] -and -not ($it.sku -is [string] -and $it.sku -cmatch $c.SizingSizeRe)) { return 'Sizing.items.sku is not a short size or tier' }
+                    if ($it.PSObject.Properties['overridePinned'] -and -not ($it.overridePinned -is [bool])) { return 'Sizing.items.overridePinned is not true / false' }
+                    if ($it.PSObject.Properties['minReplicas'] -and -not (($it.minReplicas -is [int] -or $it.minReplicas -is [long]) -and $it.minReplicas -ge 0 -and $it.minReplicas -le [int]$c.SizingMaxReplicas)) { return ('Sizing.items.minReplicas is not a whole number 0 - {0}' -f [int]$c.SizingMaxReplicas) }
                     if ($it.PSObject.Properties['autoRaises']) {
-                        $w = & $array $it.autoRaises $c.MaxSizingRaises 'Sizing.items.autoRaises'; if ($w) { return $w }
+                        $w = & $array $it.autoRaises $(if ($it.kind -ceq 'sql') { 0 } else { $c.MaxSizingRaises }) 'Sizing.items.autoRaises'; if ($w) { return $w }
                         $prev = $null
                         foreach ($ar in @($it.autoRaises)) {
-                            $w = & $known $ar $c.Fields.SizingRaise 'a Sizing.items.autoRaises entry'; if ($w) { return $w }
-                            if ($ar.PSObject.Properties['atUtc'] -and -not (& $isTime $ar.atUtc)) { return 'Sizing.items.autoRaises.atUtc is not ISO-8601 UTC' }
-                            foreach ($n in 'from', 'to') { if ($ar.PSObject.Properties[$n] -and -not ($ar.$n -is [string] -and $ar.$n -cmatch ('^[A-Za-z0-9./]{1,' + [int]$c.SizingShortMax + '}$'))) { return "Sizing.items.autoRaises.$n is not a short size ('1/2', 'S2')" } }
-                            if ($ar.PSObject.Properties['reason'] -and -not (& $inList $ar.reason $c.SizingReasons $false)) { return ("Sizing.items.autoRaises.reason '{0}' is not in the list" -f $ar.reason) }
-                            if ($ar.PSObject.Properties['atUtc']) { if ($null -ne $prev -and [string]$ar.atUtc -gt $prev) { return 'Sizing.items.autoRaises are not newest first' }; $prev = [string]$ar.atUtc }
+                            $w = & $known $ar $c.Fields.SizingRaise 'a Sizing.items.autoRaises entry' @($c.Fields.SizingRaise); if ($w) { return $w }
+                            if (-not (& $isTime $ar.atUtc)) { return 'Sizing.items.autoRaises.atUtc is not ISO-8601 UTC' }
+                            foreach ($n in 'from', 'to') { if (-not ($ar.$n -is [string] -and $ar.$n -cmatch $c.SizingSizeRe)) { return "Sizing.items.autoRaises.$n is not a short size ('1/2', 'S2')" } }
+                            if (-not (& $inList $ar.reason $c.SizingReasons $false)) { return ("Sizing.items.autoRaises.reason '{0}' is not in the list" -f $ar.reason) }
+                            if ($null -ne $prev -and [string]$ar.atUtc -gt $prev) { return 'Sizing.items.autoRaises are not newest first' }; $prev = [string]$ar.atUtc
                         }
                     }
                 }
@@ -1060,6 +1128,9 @@ IF OBJECT_ID(N'cfg.ServiceNowCheck') IS NOT NULL
 -- #903: which outputs are switched on (SI_DataOut_Outputs) -- a switched-off ServiceNow output never raises si-snow-1301
 IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
     INSERT @r (K, Name, Txt) SELECT N'dataout', Name, LEFT(ValueJson, 4000) FROM cfg.Setting WHERE Name = N'SI_DataOut_Outputs' AND Scope = N'solution';
+-- #1548 WEBAPP-ONDEMAND-1: the web app's 24 x 7 setting (Sizing.webAppAlwaysOn, read live on every heartbeat)
+IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
+    INSERT @r (K, Name, Txt) SELECT N'setting', Name, LEFT(ValueJson, 200) FROM cfg.Setting WHERE Name = N'WebAppAlwaysOn' AND Scope = N'solution';
 IF OBJECT_ID(N'cfg.ExemptionMail') IS NOT NULL
     INSERT @r (K, Name, T1, N1, Txt, T2)
     SELECT N'mail', N'ExemptionMail', (SELECT MAX(SentAt) FROM cfg.ExemptionMail), (SELECT COUNT_BIG(*) FROM cfg.ExemptionMail WHERE SentAt IS NULL),
@@ -3164,15 +3235,31 @@ function Get-SIHeartbeatSecurity {
 function Get-SIHeartbeatDataOutSql {
     <#
         Rows: K = batch (the newest live / resync batch of each output: its state, times, counts and the progress columns --
-        NULL on a schema without them) | run (the newest run of each data-out connector: its outcome, times and why) |
+        NULL on a schema without them) | run (the newest run of each data-out connector: its outcome, times and why, and --
+        3.1.77 -- HeldSince: the start of the first held run after its newest complete / partial run, NULL when none) |
         trust (#1237: the data sync's record cfg.InstallState 'DataOutTrust' -- Reason = its value, EndedAt = when written).
         A database without a table gives no rows of it.
     #>
-    @'
+    # 3.1.77: the HeldSince subquery only while DataOutSendHeldSince is on (off = the read as before; the column stays, NULL)
+    $c = $script:SIHeartbeatFields
+    $hsCol = ''; $hsExpr = ''
+    if ($c.DataOutSendHeldSince) {
+        $hsCol = ', HeldSince'
+        $hsExpr = @"
+,
+           -- 3.1.77 the first held run after the newest complete / partial run (IX_ConnectorRun_Name: ConnectorName, StartedAt)
+           (SELECT MIN(h.StartedAt) FROM cfg.ConnectorRun h
+             WHERE h.ConnectorName = n.ConnectorName AND h.Outcome IN (N'held', N'source-empty')
+               AND h.StartedAt > ISNULL((SELECT MAX(g.StartedAt) FROM cfg.ConnectorRun g
+                                          WHERE g.ConnectorName = n.ConnectorName AND g.Outcome IN (N'success', N'partial')), '00010101'))
+"@
+        $hsExpr = $hsExpr.TrimEnd("`r", "`n")
+    }
+    (@'
 SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
 DECLARE @r TABLE (K NVARCHAR(8) NOT NULL, OutputId NVARCHAR(64) NULL, BatchId NVARCHAR(160) NULL, RunId NVARCHAR(64) NULL, State NVARCHAR(16) NULL,
                   StartedAt DATETIME2(3) NULL, EndedAt DATETIME2(3) NULL, Phase NVARCHAR(16) NULL, RowsPlanned BIGINT NULL, RowsSent BIGINT NULL,
-                  RowsHeld BIGINT NULL, KeptOpenRows BIGINT NULL, LastProgressUtc DATETIME2(3) NULL, Reason NVARCHAR(1000) NULL);
+                  RowsHeld BIGINT NULL, KeptOpenRows BIGINT NULL, LastProgressUtc DATETIME2(3) NULL, Reason NVARCHAR(1000) NULL, HeldSince DATETIME2(3) NULL);
 -- #1188 the kept-open rows (not seen this run) apart from the held ones; NULL on a schema without the column
 DECLARE @ko NVARCHAR(40) = CASE WHEN COL_LENGTH(N'cfg.DataOutBatch', N'KeptOpenRows') IS NULL THEN N'CAST(NULL AS bigint)' ELSE N'b.KeptOpenRows' END;
 IF OBJECT_ID(N'cfg.DataOutBatch') IS NOT NULL
@@ -3190,16 +3277,16 @@ BEGIN
         CROSS APPLY (SELECT TOP (1) * FROM cfg.DataOutBatch x WHERE x.OutputId = o.OutputId AND x.Mode IN (N'live', N'resync') ORDER BY x.StartedAt DESC) b;
 END
 IF OBJECT_ID(N'cfg.ConnectorRun') IS NOT NULL
-    INSERT @r (K, OutputId, RunId, State, StartedAt, EndedAt, Reason)
-    SELECT N'run', SUBSTRING(n.ConnectorName, 10, 64), x.RunId, x.Outcome, x.StartedAt, x.EndedAt, x.HaltReason
+    INSERT @r (K, OutputId, RunId, State, StartedAt, EndedAt, Reason__HSCOL__)
+    SELECT N'run', SUBSTRING(n.ConnectorName, 10, 64), x.RunId, x.Outcome, x.StartedAt, x.EndedAt, x.HaltReason__HSEXPR__
     FROM (SELECT DISTINCT ConnectorName FROM cfg.ConnectorRun WHERE ConnectorName LIKE N'data-out-%') n
     CROSS APPLY (SELECT TOP (1) r.RunId, r.Outcome, r.StartedAt, r.EndedAt, r.HaltReason FROM cfg.ConnectorRun r
                  WHERE r.ConnectorName = n.ConnectorName ORDER BY r.StartedAt DESC, r.ConnectorRunId DESC) x;
 -- #1237 the data sync's record of its newest decision on the collection's trust (one row, its primary key)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, EndedAt, Reason) SELECT N'trust', UpdatedAt, LEFT(Value, 1000) FROM cfg.InstallState WHERE Name = N'DataOutTrust';
-SELECT K, OutputId, BatchId, RunId, State, StartedAt, EndedAt, Phase, RowsPlanned, RowsSent, RowsHeld, KeptOpenRows, LastProgressUtc, Reason FROM @r;
-'@
+SELECT K, OutputId, BatchId, RunId, State, HeldSince, StartedAt, EndedAt, Phase, RowsPlanned, RowsSent, RowsHeld, KeptOpenRows, LastProgressUtc, Reason FROM @r;
+'@).Replace('__HSCOL__', $hsCol).Replace('__HSEXPR__', $hsExpr)
 }
 
 function Get-SIHeartbeatDataOutFieldNames {
@@ -3216,7 +3303,10 @@ function Get-SIHeartbeatDataOutHeldReason {
     <# PURE. The closed-list reason of a hold, from its text (the check's summary, the run's why): never free text. #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
     $t = "$Text"
+    $c = $script:SIHeartbeatFields
     if ($t -match '(?i)would be cut|longer than the column') { return 'column-too-long' }
+    # 3.1.77 (behind DataOutSendMissingColumnReason, off = 'other' as before): "the column X is missing in T: its values would be lost"
+    if ($c.DataOutSendMissingColumnReason -and $t -match '(?i)\bthe column \S+ is missing in \S+: its values would be lost') { return [string]$c.DataOutMissingColumnReason }
     if ($t -match '(?i)by label|column mappings?|\bmapping\b') { return 'mapping' }
     if ($t -match '(?i)\b40[13]\b|sign-in|refused the request|api key|credential|\brole\b|password') { return 'auth' }
     if ($t -match '(?i)could not be (reached|found)|not reachable|unreachable|\bDNS\b|\bTLS\b|connection|timed? ?out|no connection') { return 'connection' }
@@ -3319,6 +3409,12 @@ function Get-SIHeartbeatDataOut {
         $e[[string]$c.DataOutKeptOpenField] = $(if ($same) { & $int (& $v $b 'KeptOpenRows') } else { $null })
         $at = ConvertTo-SIHeartbeatTime $en; if ($null -eq $at) { $at = ConvertTo-SIHeartbeatTime $st }; if ($null -eq $at) { $at = [datetime]::MinValue }
         $names = Get-SIHeartbeatDataOutFieldNames
+        # 3.1.77 (DataOutSendHeldSince, off = as before): a held entry says since when -- the first held run after the output's
+        # newest complete / partial run -- a soft key after the others, only when known (never null)
+        if ($c.DataOutSendHeldSince -and $res -eq 'held' -and $r) {
+            $hs = ConvertTo-SIHeartbeatUtc (& $v $r 'HeldSince')
+            if ($hs) { $e[[string]$c.DataOutHeldSinceField] = [string]$hs; $names = @($names) + @([string]$c.DataOutHeldSinceField) }
+        }
         # #1237: the data sync held data out AFTER this output's newest run started -- that hold is the output's newest attempt
         $holdAt = $(if ($c.DataOutSendTrustHold -and $trust -and $trust.Held -and $trust.AtUtc) { ConvertTo-SIHeartbeatTime $trust.AtUtc } else { $null })
         $lastStart = ConvertTo-SIHeartbeatTime $st; if ($null -eq $lastStart) { $lastStart = $at }
@@ -3327,7 +3423,10 @@ function Get-SIHeartbeatDataOut {
             $e.phase = 'held'; $e.lastResult = 'held'; $e.heldReason = [string]$c.DataOutTrustHeldReason; $e.stalled = $false
             $e.startedUtc = [string]$trust.AtUtc; $e.lastEndedUtc = [string]$trust.AtUtc
             $e[[string]$c.DataOutKeptOpenField] = $null
-            # the two SOFT keys, after the others, each only when known (never null)
+            # the two SOFT keys, after the others, each only when known (never null) -- the trust hold's own heldSinceUtc replaces
+            # the run's (3.1.77), never a key twice
+            foreach ($k in @($c.DataOutTrustFields)) { if ($e.Contains($k)) { $e.Remove($k) } }
+            $names = @(@($names) | Where-Object { @($c.DataOutTrustFields) -notcontains $_ })
             foreach ($k in @($c.DataOutTrustFields)) { if ($trust.$k) { $e[$k] = [string]$trust.$k; $names = @($names) + @([string]$k) } }
             $at = $holdAt
         }
@@ -3341,57 +3440,248 @@ function Get-SIHeartbeatDataOut {
 # =====================================================================================================================
 #  BuildPool (framework rule 11g) -- PURE
 # =====================================================================================================================
+function Resolve-SIHeartbeatWebAppAlwaysOn {
+    <#
+        PURE (#1548, WEBAPP-ONDEMAND-1). Does the web app run 24 x 7? -Setting: WebAppAlwaysOn (cfg.Setting's ValueJson, else
+        the run's config); -Tag: the app's tag invardia-webapp-alwayson. The setting when it is set, else the tag, else the
+        product's default (WebAppAlwaysOnDefault). THE SAME RULE as setup\_shared\SI-JobSizing.ps1 Resolve-SIWebAppAlwaysOn,
+        which the updater applies (the engine image does not carry that file; a test keeps the two equal). @{ On; Source }.
+    #>
+    param([AllowNull()]$Setting, [AllowNull()][AllowEmptyString()][string]$Tag = '')
+    $parse = { param($v) $t = "$v".Trim().Trim('"').ToLowerInvariant(); if ($t -in @('true', '1', 'on', 'yes', '$true')) { $true } elseif ($t -in @('false', '0', 'off', 'no', '$false')) { $false } else { $null } }
+    $s = & $parse $Setting
+    if ($null -ne $s) { return [pscustomobject]@{ On = [bool]$s; Source = 'setting' } }
+    $t = & $parse $Tag
+    if ($null -ne $t) { return [pscustomobject]@{ On = [bool]$t; Source = 'tag' } }
+    [pscustomobject]@{ On = [bool]$script:SIHeartbeatFields.WebAppAlwaysOnDefault; Source = 'default' }
+}
+
+function ConvertTo-SIHeartbeatSizingItem {
+    <#
+        PURE (#1548). ONE Sizing.items entry exactly as Invardia's validator takes it (heartbeatstate.ts:106-114, :121), from a
+        record item -Item (setup\_shared\SI-SizingRule.ps1 New-SISizingItem) -- or $null when it cannot be one (no valid name or
+        kind). Every other key only when it passes: numbers >= 0 and under their caps (SizingNumMax), the sql load keys on an
+        sql item only, sku a short size or tier, autoRaises at most 3 newest first with all four keys (any other reason sent as
+        'other'; an sql item none), minReplicas a whole number 0-30, overridePinned true / false. 'alwaysOn' is never sent (not
+        an item key at Invardia: WEBAPP-ONDEMAND-1 point 4 reports the choice only as Sizing.webAppAlwaysOn).
+    #>
+    param($Item)
+    $c = $script:SIHeartbeatFields
+    if ($null -eq $Item -or $Item -is [string] -or $Item -is [array]) { return $null }
+    $p = { param($n) if ($Item.PSObject.Properties[$n]) { $Item.$n } else { $null } }
+    $name = "$(& $p 'name')".Trim(); $kind = "$(& $p 'kind')".Trim()
+    if ($name -cnotmatch $c.SizingNameRe -or @($c.SizingKinds) -cnotcontains $kind) { return $null }
+    $num = { param($v, $max) if ($null -eq $v -or $v -is [bool]) { return $null }; $d = 0.0; if ([double]::TryParse("$v", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and -not [double]::IsNaN($d) -and -not [double]::IsInfinity($d) -and $d -ge 0) { $r = [Math]::Round($d, 2); if ($r -le [double]$max) { $r } else { $null } } else { $null } }
+    $size = { param($v) $t = "$v".Trim(); if ($t -cmatch $c.SizingSizeRe) { $t } else { $null } }
+    $v = [ordered]@{ name = $name; kind = $kind }
+    foreach ($n in @($c.Fields.SizingItem)) {
+        if ($n -in 'name', 'kind', 'sku', 'autoRaises', 'minReplicas', 'overridePinned') {
+            if ($n -eq 'sku') { $s = & $size (& $p 'sku'); if ($s) { $v.sku = $s } }
+            elseif ($n -eq 'autoRaises' -and $kind -cne 'sql') {
+                $ars = New-Object System.Collections.Generic.List[object]
+                foreach ($a in @(@(& $p 'autoRaises') | Where-Object { $_ -and -not ($_ -is [string]) } | Sort-Object { [string](ConvertTo-SIHeartbeatUtc $_.atUtc) } -Descending)) {
+                    if ($ars.Count -ge [int]$c.MaxSizingRaises) { break }
+                    # every key is required at Invardia (:111): an entry missing one is left out, never sent half
+                    $at = ConvertTo-SIHeartbeatUtc $a.atUtc; $f = & $size $a.from; $t = & $size $a.to
+                    if (-not $at -or -not $f -or -not $t) { continue }
+                    $r = "$($a.reason)".Trim()
+                    $ars.Add([pscustomobject][ordered]@{ atUtc = $at; from = $f; to = $t; reason = $(if (@($c.SizingReasons) -ccontains $r) { $r } else { 'other' }) })
+                }
+                if ($ars.Count) { $v.autoRaises = [object[]]$ars.ToArray() }
+            }
+            elseif ($n -eq 'minReplicas') {
+                $mr = & $p 'minReplicas'
+                if ($null -ne $mr -and -not ($mr -is [bool])) { $mi = ConvertTo-SIHeartbeatInt $mr; if ($null -ne $mi -and $mi -le [int]$c.SizingMaxReplicas) { $v.minReplicas = [int]$mi } }
+            }
+            elseif ($n -eq 'overridePinned') { $op = & $p 'overridePinned'; if ($op -is [bool]) { $v.overridePinned = $op } }
+            continue
+        }
+        if ($kind -cne 'sql' -and @($c.SizingSqlOnly) -ccontains $n) { continue }
+        $x = & $num (& $p $n) $c.SizingNumMax[$n]; if ($null -ne $x) { $v[$n] = $x }
+    }
+    [pscustomobject]$v
+}
+
+function Get-SIHeartbeatWebAppLive {
+    <#
+        PURE (#1548). The web app's LIVE values from its ARM record -App (as a containerApps GET / list returns it): @{ Name;
+        ReservedCpu; ReservedMemGi; MinReplicas; Tag } -- MinReplicas = template.scale.minReplicas (not set = 0, the platform's
+        default), the size of its FIRST container (the web container), Tag = its invardia-webapp-alwayson. $null = no record.
+    #>
+    param($App)
+    if ($null -eq $App -or $App -is [string]) { return $null }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $get = { param($o, [string[]]$path) foreach ($k in $path) { if ($null -eq $o -or -not ($o.PSObject.Properties[$k])) { return $null }; $o = $o.$k }; $o }
+    $mr = 0; $m = & $get $App @('properties', 'template', 'scale', 'minReplicas'); if ($null -ne $m) { $mi = ConvertTo-SIHeartbeatInt $m; if ($null -ne $mi) { $mr = [int]$mi } }
+    $c0 = @(@(& $get $App @('properties', 'template', 'containers')) | Where-Object { $_ })[0]
+    $cpu = $null; $mem = $null
+    if ($c0 -and $c0.PSObject.Properties['resources'] -and $c0.resources) {
+        $d = 0.0; if ([double]::TryParse("$($c0.resources.cpu)", [Globalization.NumberStyles]::Float, $inv, [ref]$d)) { $cpu = $d }
+        $ms = "$($c0.resources.memory)".Trim()
+        if ($ms -match '^(\d+(\.\d+)?)\s*Gi$') { $mem = [double]::Parse($Matches[1], $inv) } elseif ($ms -match '^(\d+(\.\d+)?)\s*Mi$') { $mem = [double]::Parse($Matches[1], $inv) / 1024 }
+    }
+    $tag = ''; $tg = & $get $App @('tags'); if ($tg -and $tg.PSObject.Properties[$script:SIHeartbeatFields.WebAppAlwaysOnTag]) { $tag = [string]$tg.($script:SIHeartbeatFields.WebAppAlwaysOnTag) }
+    [pscustomobject]@{ Name = [string]$App.name; ReservedCpu = $cpu; ReservedMemGi = $mem; MinReplicas = $mr; Tag = $tag }
+}
+
+function Get-SIHeartbeatWebAppNames {
+    <#
+        #1548 review 1. Every name the install's web app may have, in order, no duplicates (case-insensitive): the install's own
+        (Get-SIInstallNameCandidates -Role web: the install record $global:SI_InstallNames, the updater's variable, today's
+        name -- when SI-InstallNames.ps1 is loaded), then WebAppMoreNames (ca-si-web: the name after the move; ca-si-management).
+    #>
+    $out = New-Object System.Collections.Generic.List[string]
+    $cands = @()
+    if (Get-Command -Name Get-SIInstallNameCandidates -ErrorAction SilentlyContinue) { try { $cands = @(Get-SIInstallNameCandidates -Role web) } catch { $cands = @() } }
+    foreach ($n in @($cands) + @($script:SIHeartbeatFields.WebAppMoreNames)) {
+        $t = "$n".Trim()
+        if ($t -and -not @($out | Where-Object { $_ -ieq $t }).Count) { $out.Add($t) }
+    }
+    $out.ToArray()
+}
+
+function Find-SIHeartbeatWebApp {
+    <# PURE (#1548). The web app among -Apps (a containerApps list): the first of -Names (in order) that an app carries; $null = none. #>
+    param([object[]]$Apps = @(), [string[]]$Names = @())
+    foreach ($n in @($Names)) {
+        $a = @(@($Apps) | Where-Object { $_ -and [string]$_.name -ieq $n })[0]
+        if ($a) { return $a }
+    }
+    $null
+}
+
+function Resolve-SIHeartbeatSizingLiveRead {
+    <# PURE (#1548). Is the web app's live read on? Three routes: the config file's $global:SI_Uplink_SizingLiveRead, the job
+       variable SI_CFG_SI_Uplink_SizingLiveRead and the job variable SI_UPLINK_SIZINGLIVEREAD. An 'off' (off / false / no / 0 /
+       disabled, or $false) from ANY of them wins (review 3: an emergency switch must never be overridden by another route);
+       anything else (also not set) = on. Not a cfg.Setting value (not in the settings catalog). -Value (the config) /
+       -EnvValue (one value or a list: the job variables) override the reads (tests). #>
+    param($Value = '__read__', $EnvValue = '__read__')
+    $name = [string]$script:SIHeartbeatFields.SizingLiveReadSetting
+    if ("$Value" -eq '__read__') { $Value = Get-Variable -Name $name -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
+    if ("$EnvValue" -eq '__read__') { $EnvValue = @([Environment]::GetEnvironmentVariable('SI_CFG_' + $name), [Environment]::GetEnvironmentVariable($name.ToUpperInvariant())) }
+    foreach ($v in @(@($Value) + @($EnvValue))) {
+        if ($null -eq $v) { continue }
+        if ($v -is [bool]) { if (-not $v) { return $false }; continue }
+        if ("$v".Trim().Trim('$').ToLowerInvariant() -in @('off', 'false', 'no', '0', 'disabled')) { return $false }
+    }
+    $true
+}
+
+function New-SIHeartbeatSizingReader {
+    <#
+        #1548 review 1/2. The Sizing block's ARM reader: { param($Path) } -> the parsed page, through ONE short call --
+        Invoke-SIAzRestRequest -MaxAttempts 1 (a transient answer throws at once: no Retry-After wait, no retry)
+        -TimeoutSec SizingArmTimeoutSec. $null when Invoke-SIAzRestRequest is not loaded: the caller then SKIPS the live read
+        (review 3: never the long default reader) and says so.
+    #>
+    if (-not (Get-Command -Name Invoke-SIAzRestRequest -ErrorAction SilentlyContinue)) { return $null }
+    {
+        param($P)
+        $u = if ("$P" -match '^https://') { [string]$P } else { 'https://management.azure.com' + $P }
+        $r = Invoke-SIAzRestRequest -Method GET -Uri $u -MaxAttempts 1 -TimeoutSec ([int]$script:SIHeartbeatFields.SizingArmTimeoutSec) -What 'the container apps list (Sizing)'
+        if (-not $r -or [string]::IsNullOrWhiteSpace([string]$r.Content)) { return $null }
+        $r.Content | ConvertFrom-Json
+    }
+}
+
 function Get-SIHeartbeatSizing {
     <#
-        PURE. #1509 SIZING-1: Sizing from cfg.InstallState 'Sizing' (the record the updater's sizing step and the 15-minute
-        guard write, setup\_shared\SI-SizingRule.ps1 ConvertTo-SISizingStateJson): { countedUtc, items[<= 40] { name, kind,
-        reservedCpu, reservedMemGi, sku, peakCpu7d, peakMemGi7d, dtuP95Pct7d, dtuMaxPct7d, autoRaises[<= 10] { atUtc, from, to,
-        reason }, overridePinned [, alwaysOn, minReplicas] } } with ONLY the known, valid values (a value that does not pass is
-        left out, never sent half-right); autoRaises newest first. $null when there is no record, it does not parse, or no
-        item is left.
+        PURE. #1509 SIZING-1 -- #1548: the Sizing block EXACTLY as Invardia's validator takes it (heartbeatstate.ts:91-121):
+        { countedUtc, webAppAlwaysOn, items[<= 20] } at most SizingSendBytes, from
+          * -Rows: cfg.InstallState 'Sizing' (the record the updater's sizing step and the 15-minute guard write,
+            setup\_shared\SI-SizingRule.ps1 ConvertTo-SISizingStateJson) -- each item through ConvertTo-SIHeartbeatSizingItem;
+          * -WebApp: the web app's ARM record read LIVE on this heartbeat (Get-SIHeartbeatWebAppLive): its item (named
+            WebAppItemName, ca-si-management, whatever the app is called) goes FIRST with the live reserved size and minReplicas
+            (the record's peaks and raises kept), and webAppAlwaysOn = Resolve-SIHeartbeatWebAppAlwaysOn of the setting and the
+            app's tag. The setting as the updater reads it (Get-SIUpdateSetting): the K 'setting' row WebAppAlwaysOn, else
+            -ConfigSetting (the run's config), else -EnvSetting (SI_UPDATER_WEBAPP_ALWAYSON); an empty value ('', '"', null)
+            falls through to the next. Without a live read (-WebApp $null: not read, read off, or no web app) the record's web
+            minReplicas and webAppAlwaysOn are LEFT OUT -- never a value from a record that may be days old.
+          * -WebAppNames: every name the web app may have (Get-SIHeartbeatWebAppNames); a record app item under ANY of them (or
+            under ca-si-management) is the web app's -- sent ONCE, as ca-si-management (the one of the live app's name first),
+            never as a second app item with a stale minReplicas.
+        countedUtc = the record's (when its reserved / peak values were counted), else -NowUtc. The items are RANKED (the web
+        app, the SQL databases, the other apps, then the jobs) before Invardia's 20-item cut and the SizingSendBytes trim, which
+        take from the end -- the jobs first; the count cut goes to -LeftOut. $null when there is nothing to send.
     #>
-    param([object[]]$Rows)
+    param([object[]]$Rows, $WebApp = $null, [string]$WebAppName = '', [string[]]$WebAppNames = @(), [AllowNull()]$ConfigSetting = $null,
+          [AllowNull()]$EnvSetting = $null, [datetime]$NowUtc = [datetime]::UtcNow,
+          # #1548 review 2: how many items the cut left out (Invardia's 20 items / the byte limit), for the "leaves out" line
+          [System.Collections.Generic.List[string]]$LeftOut = $null)
     $c = $script:SIHeartbeatFields
+    $o = $null
     $row = @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq [string]$c.SizingState })[0]
-    if (-not $row) { return $null }
-    $o = $null; try { $o = [string](Get-SIHeartbeatRowValue $row 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
-    if ($null -eq $o -or $o -is [string] -or $o -is [array] -or -not $o.PSObject.Properties['items']) { return $null }
-    $num = { param($v) if ($null -eq $v) { return $null }; $d = 0.0; if ([double]::TryParse("$v", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and $d -ge 0 -and -not [double]::IsNaN($d) -and -not [double]::IsInfinity($d)) { [Math]::Round($d, 2) } else { $null } }
-    $short = { param($v) $t = "$v".Trim(); if ($t -cmatch ('^[A-Za-z0-9./]{1,' + [int]$c.SizingShortMax + '}$')) { $t } else { $null } }
-    $items = New-Object System.Collections.Generic.List[object]
-    foreach ($i in @($o.items)) {
-        if ($items.Count -ge [int]$c.MaxSizingItems) { break }
-        if ($null -eq $i -or $i -is [string]) { continue }
-        $p = { param($n) if ($i.PSObject.Properties[$n]) { $i.$n } else { $null } }
-        $name = "$(& $p 'name')".Trim(); $kind = "$(& $p 'kind')".Trim()
-        if ($name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' -or @($c.SizingKinds) -cnotcontains $kind) { continue }
-        $v = [ordered]@{ name = $name; kind = $kind }
-        foreach ($n in 'reservedCpu', 'reservedMemGi') { $x = & $num (& $p $n); if ($null -ne $x) { $v[$n] = $x } }
-        $sku = "$(& $p 'sku')".Trim(); if ($sku -cmatch ('^[A-Za-z0-9_]{1,' + [int]$c.SizingShortMax + '}$')) { $v.sku = $sku }
-        foreach ($n in 'peakCpu7d', 'peakMemGi7d') { $x = & $num (& $p $n); if ($null -ne $x) { $v[$n] = $x } }
-        foreach ($n in 'dtuP95Pct7d', 'dtuMaxPct7d') { $x = & $num (& $p $n); if ($null -ne $x -and $x -le 100) { $v[$n] = $x } }
-        $ars = New-Object System.Collections.Generic.List[object]
-        foreach ($a in @(@(& $p 'autoRaises') | Where-Object { $_ -and -not ($_ -is [string]) } | Sort-Object { [string](ConvertTo-SIHeartbeatUtc $_.atUtc) } -Descending)) {
-            if ($ars.Count -ge [int]$c.MaxSizingRaises) { break }
-            $e = [ordered]@{}
-            $at = ConvertTo-SIHeartbeatUtc $a.atUtc; if ($at) { $e.atUtc = $at }
-            $f = & $short $a.from; if ($f) { $e.from = $f }
-            $t = & $short $a.to; if ($t) { $e.to = $t }
-            $r = "$($a.reason)".Trim(); $e.reason = $(if (@($c.SizingReasons) -ccontains $r) { $r } else { 'other' })
-            $ars.Add([pscustomobject]$e)
-        }
-        if ($ars.Count) { $v.autoRaises = [object[]]$ars.ToArray() }
-        $op = & $p 'overridePinned'; if ($op -is [bool]) { $v.overridePinned = $op }
-        $ao = & $p 'alwaysOn'; if ($kind -eq 'app' -and $ao -is [bool]) { $v.alwaysOn = $ao }
-        $mr = & $p 'minReplicas'; if ($kind -eq 'app' -and $null -ne $mr) { $mi = ConvertTo-SIHeartbeatInt $mr; if ($null -ne $mi) { $v.minReplicas = [int]$mi } }
-        $items.Add([pscustomobject]$v)
+    if ($row) {
+        try { $o = [string](Get-SIHeartbeatRowValue $row 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { $o = $null }
+        if ($null -eq $o -or $o -is [string] -or $o -is [array] -or -not $o.PSObject.Properties['items']) { $o = $null }
     }
-    if (-not $items.Count) { return $null }
-    $out = [ordered]@{}
-    $cu = ConvertTo-SIHeartbeatUtc $o.countedUtc; if ($cu) { $out.countedUtc = $cu }
-    if ($o.PSObject.Properties['webAppAlwaysOn'] -and $o.webAppAlwaysOn -is [bool]) { $out.webAppAlwaysOn = [bool]$o.webAppAlwaysOn }
-    $out.items = [object[]]$items.ToArray()
-    [pscustomobject]$out
+    $live = Get-SIHeartbeatWebAppLive -App $WebApp
+    $webNames = @(@($(if ($live -and $live.Name) { $live.Name }), $WebAppName) + @($WebAppNames) + @([string]$c.WebAppItemName) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() })
+    $items = New-Object System.Collections.Generic.List[object]
+    $web = $null; $webRank = [int]::MaxValue
+    if ($o) {
+        foreach ($i in @($o.items)) {
+            $x = ConvertTo-SIHeartbeatSizingItem -Item $i
+            if ($null -eq $x) { continue }
+            # every record item of the web app (under any of its names) is ONE item: the one whose name comes first wins
+            $rank = -1; for ($k = 0; $k -lt $webNames.Count; $k++) { if ($webNames[$k] -ieq [string]$x.name) { $rank = $k; break } }
+            if ($x.kind -ceq 'app' -and $rank -ge 0) {
+                if ($rank -lt $webRank) { $web = $x; $webRank = $rank }
+                continue
+            }
+            $items.Add($x)
+        }
+    }
+    $wao = $null
+    if ($live) {
+        # the web app, LIVE: its reserved size and minimum replicas now; its 24 x 7 choice as the updater decides it
+        $rec = [ordered]@{}
+        if ($web) { foreach ($pp in @($web.PSObject.Properties)) { $rec[$pp.Name] = $pp.Value } }
+        # the item's name is the one Invardia's daily check matches on (WebAppItemName), whatever the app is called here
+        $rec.name = [string]$c.WebAppItemName; $rec.kind = 'app'
+        if ($null -ne $live.ReservedCpu) { $rec.reservedCpu = $live.ReservedCpu } elseif ($rec.Contains('reservedCpu')) { $rec.Remove('reservedCpu') }
+        if ($null -ne $live.ReservedMemGi) { $rec.reservedMemGi = $live.ReservedMemGi } elseif ($rec.Contains('reservedMemGi')) { $rec.Remove('reservedMemGi') }
+        $rec.minReplicas = [int]$live.MinReplicas
+        $web = ConvertTo-SIHeartbeatSizingItem -Item ([pscustomobject]$rec)
+        $set = @(Get-SIHeartbeatRowsOf $Rows 'setting' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq [string]$c.WebAppAlwaysOnSetting })[0]
+        # the updater's order (Get-SIUpdateSetting): the Pro database's setting, the config, the job variable -- an empty one
+        # ('', '""', null) is not set and falls through
+        $isSet = { param($v) $t = "$v".Trim().Trim('"').Trim(); [bool]($t -and $t -ne 'null') }
+        $sv = $null
+        foreach ($cand in @($(if ($set) { Get-SIHeartbeatRowValue $set 'Txt' }), $ConfigSetting, $EnvSetting)) { if (& $isSet $cand) { $sv = $cand; break } }
+        $wao = [bool](Resolve-SIHeartbeatWebAppAlwaysOn -Setting $sv -Tag $live.Tag).On
+    } elseif ($web) {
+        # no live read: the record's web minReplicas may be stale -- left out
+        if ($web.PSObject.Properties['minReplicas']) { $web.PSObject.Properties.Remove('minReplicas') }
+        $web.name = [string]$c.WebAppItemName
+    }
+    # #1548 review 2: RANKED before any cut -- the web app, the SQL databases, the other apps (MCP), then the jobs (the
+    # updater records the jobs FIRST, so cutting from the end of its order dropped every SQL item and the MCP app); a cut
+    # (Invardia's 20 items, the byte limit below) only ever takes jobs from the end, and is counted in -LeftOut
+    $rankOf = { param($x) switch ([string]$x.kind) { 'sql' { 1 } 'app' { 2 } default { 3 } } }
+    $ranked = New-Object System.Collections.Generic.List[object]
+    if ($web) { $ranked.Add($web) }
+    foreach ($r in 1, 2, 3) { foreach ($x in $items) { if ((& $rankOf $x) -eq $r) { $ranked.Add($x) } } }
+    $items = $ranked
+    $cut = 0
+    while ($items.Count -gt [int]$c.MaxSizingItems) { $items.RemoveAt($items.Count - 1); $cut++ }
+    if (-not $items.Count -and $null -eq $wao) { return $null }
+    $cu = if ($o) { ConvertTo-SIHeartbeatUtc $o.countedUtc } else { $null }
+    if (-not $cu) { $cu = ConvertTo-SIHeartbeatUtc $NowUtc }
+    $build = {
+        $out = [ordered]@{ countedUtc = $cu }
+        if ($null -ne $wao) { $out.webAppAlwaysOn = $wao }
+        $out.items = [object[]]$items.ToArray()
+        [pscustomobject]$out
+    }
+    $s = & $build
+    # Invardia drops a block over SIZING_MAX_BYTES as a whole (:93, :545): the last items go first, the web app's stays
+    while ($items.Count -gt 1 -and [System.Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $s -Depth 8 -Compress)) -gt [int]$c.SizingSendBytes) {
+        $items.RemoveAt($items.Count - 1); $cut++; $s = & $build
+    }
+    if ($cut -and $null -ne $LeftOut) { $LeftOut.Add(([string]$cut)) }
+    $s
 }
 
 function Get-SIHeartbeatBuildPool {
@@ -3510,7 +3800,13 @@ function New-SIHeartbeatFields {
           # read through -CfgInvoke and ONE key read through -DataInvoke, only while LastRun's switch is on; never in a test session)
           [object[]]$LastRunRows, [object[]]$LastRunPublishedRows,
           # SI #1414: the Update.revisions value (the test seam -- default: Get-SIHeartbeatRevisions, never in a test session)
-          $Revisions)
+          $Revisions,
+          # #1548: the web app's ARM record for Sizing (the test seam -- default: ONE list of the install's container apps
+          # through -Arm, the web app picked by its name; never in a test session; $null = no web app)
+          $SizingWebApp,
+          # #1548 review 2 (tests only): Update.revisions read through the given -Arm in a test session too -- proves the
+          # Sizing block reuses the containerApps page that read takes (one list per tick)
+          [switch]$ReadRevisionsInTest)
     $out = [ordered]@{}
     $problems = New-Object System.Collections.Generic.List[string]
     try {
@@ -3522,13 +3818,21 @@ function New-SIHeartbeatFields {
         $want = { param([string[]]$names) [bool](@($names | Where-Object { $on[$_] }).Count) }
 
         # the settings database: Pipeline, Jobs, Update, Mail, Warnings
-        if ($null -eq $CfgRows -and $CfgInvoke -and (& $want @('Pipeline', 'Jobs', 'Update', 'Mail', 'Warnings'))) {
+        if ($null -eq $CfgRows -and $CfgInvoke -and (& $want @('Pipeline', 'Jobs', 'Update', 'Mail', 'Warnings', 'Sizing'))) {
             try { $CfgRows = @(& $CfgInvoke (Get-SIHeartbeatFieldsCfgSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }) }
             catch { $CfgRows = $null; $problems.Add(('the settings database could not be read ({0})' -f $_.Exception.Message)) }
         }
         # ARM: ONE list of the install's jobs (+ the executions of the jobs that are never a step), the database + its metrics
         $armJobs = $null; $execs = @{}
+        # #1548: a caller's own -Arm (a test, a seam) is used for the Sizing read too; without one the Sizing read is SHORT
+        $armBound = $PSBoundParameters.ContainsKey('Arm') -and $null -ne $Arm
         if (-not $Arm -and -not $testSession -and (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { $Arm = { param($Path) Invoke-SIArm -Method GET -Path $Path } }
+        # #1548 review 1: ONE containerApps list per tick -- the pages Update.runningImages / Update.revisions read are kept and
+        # the Sizing block reuses them (a page of any other path is never kept). No GetNewClosure: a closure's module cannot see
+        # the functions the job dot-sourced; $hbArmCache / $hbArmInner resolve by scope (every caller runs inside this function)
+        $hbArmCache = @{}
+        $hbArmInner = $Arm
+        $armApps = if ($Arm) { { param($Path) if ("$Path" -match '/providers/Microsoft\.App/containerApps\?') { if ($hbArmCache.ContainsKey($Path)) { return $hbArmCache[$Path] }; $v = & $hbArmInner $Path; $hbArmCache[$Path] = $v; return $v }; & $hbArmInner $Path } } else { $null }
         $scope = Get-SIHeartbeatArmScope
         if ($Arm -and $scope.Sub -and $scope.Rg -and (& $want @('Jobs', 'Update', 'Mail', 'Warnings'))) {
             try {
@@ -3568,6 +3872,7 @@ function New-SIHeartbeatFields {
         $hasInstalled = $PSBoundParameters.ContainsKey('Installed')
         $hasRunningImages = $PSBoundParameters.ContainsKey('RunningImages')
         $hasRevisions = $PSBoundParameters.ContainsKey('Revisions')
+        $hasSizingWebApp = $PSBoundParameters.ContainsKey('SizingWebApp')
         # the security scores' permission state, as the Counts read left it (si-perm-1004)
         if (-not $PSBoundParameters.ContainsKey('ScoreState') -and (Get-Command -Name Get-SISecurityScoreState -ErrorAction SilentlyContinue)) {
             try { $ScoreState = Get-SISecurityScoreState } catch { $ScoreState = $null }
@@ -3763,7 +4068,7 @@ function New-SIHeartbeatFields {
                 if ($null -ne $uv -and $c.UpdateSendRunningImages) {
                     try {
                         $ri = if ($hasRunningImages) { $RunningImages }
-                              elseif (-not $testSession -and $Arm -and $scope.Sub -and $scope.Rg) { @(Get-SIHeartbeatRunningImages -Arm $Arm -Scope $scope -NowUtc $NowUtc) }
+                              elseif (-not $testSession -and $Arm -and $scope.Sub -and $scope.Rg) { @(Get-SIHeartbeatRunningImages -Arm $armApps -Scope $scope -NowUtc $NowUtc) }
                               else { $null }
                         if ($null -ne $ri -and @($ri).Count) {
                             $ux = Add-SIHeartbeatUpdateRunningImages -Update $uv -Images @($ri)
@@ -3791,7 +4096,7 @@ function New-SIHeartbeatFields {
                 if ($null -ne $uv -and $c.UpdateSendRevisions) {
                     try {
                         $rvs = if ($hasRevisions) { $Revisions }
-                               elseif (-not $testSession -and $Arm -and $scope.Sub -and $scope.Rg) { Get-SIHeartbeatRevisions -Arm $Arm -Scope $scope -NowUtc $NowUtc }
+                               elseif ((-not $testSession -or $ReadRevisionsInTest) -and $Arm -and $scope.Sub -and $scope.Rg) { Get-SIHeartbeatRevisions -Arm $armApps -Scope $scope -NowUtc $NowUtc }
                                else { $null }
                         if ($null -ne $rvs) {
                             $ur = Add-SIHeartbeatUpdateRevisions -Update $uv -Revisions $rvs
@@ -3894,8 +4199,49 @@ function New-SIHeartbeatFields {
                 ConvertTo-SIUplinkBacklog -Row $b0 -NowUtc $NowUtc
             }
             # #1509 SIZING-1: reserved vs 7-day peak per app / job / SQL and each auto-raise -- from the settings read already made
-            # (cfg.InstallState 'Sizing', written by the updater); no record = the field is left out
-            Sizing = { if ($null -ne $CfgRows) { Get-SIHeartbeatSizing -Rows @($CfgRows) } }
+            # (cfg.InstallState 'Sizing', written by the updater). #1548: the WEB APP read live on every heartbeat -- ONE list of
+            # the install's container apps (the page Update read this tick is reused), the web app found by every name it may
+            # have (Get-SIHeartbeatWebAppNames: the install record, ca-si-web, ca-si-management): its size, minReplicas and the
+            # 24 x 7 choice. The read is SHORT (one attempt, SizingArmTimeoutSec, no Retry-After wait) unless the caller gave its
+            # own -Arm; SI_UPLINK_SIZINGLIVEREAD / SI_CFG_SI_Uplink_SizingLiveRead / the config's $global:SI_Uplink_SizingLiveRead 'off' skips it. Not read / no web app = the record's web minReplicas and
+            # webAppAlwaysOn are left out, said in the one problems line of the process; the block itself still goes.
+            Sizing = {
+                $names = @(Get-SIHeartbeatWebAppNames)
+                $wa = $null
+                if ($hasSizingWebApp) { $wa = $SizingWebApp }
+                elseif (-not (Resolve-SIHeartbeatSizingLiveRead)) { $problems.Add(('the web app''s live read is off ({0}) -- Sizing goes without its live minReplicas / webAppAlwaysOn' -f $c.SizingLiveReadSetting)) }
+                elseif ($scope.Sub -and $scope.Rg -and ($armBound -or -not $testSession)) {
+                    $path = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/containerApps?api-version={2}' -f $scope.Sub, $scope.Rg, $c.ArmJobsApi
+                    # the reader: the caller's -Arm, else ONE short call (a hung ARM must never hold the heartbeat for minutes)
+                    $short = if (-not $armBound) { New-SIHeartbeatSizingReader } else { $null }
+                    # review 3: no short reader (Invoke-SIAzRestRequest not loaded) = NO live read, said -- never the long default
+                    # reader; a page this tick already read (Update) is still used
+                    $reader = if ($short) { $short } elseif ($armBound) { $Arm } else { $null }
+                    if (-not $reader -and -not $hbArmCache.ContainsKey($path)) { $problems.Add('the short reader for the web app is not loaded -- Sizing goes without its live minReplicas / webAppAlwaysOn') }
+                    else { try {
+                        $apps = New-Object System.Collections.Generic.List[object]
+                        $next = $path; $pg = 0; $answered = $false
+                        while ($next -and $pg -lt [int]$c.SizingArmPages) {
+                            $pg++
+                            $page = if ($hbArmCache.ContainsKey($next)) { $hbArmCache[$next] } elseif ($reader) { $v = & $reader $next; $hbArmCache[$next] = $v; $v } else { $null }
+                            if ($null -eq $page) { break }
+                            $answered = $true
+                            foreach ($a in @($page.value)) { if ($null -ne $a) { $apps.Add($a) } }
+                            $next = if ($page.PSObject.Properties['nextLink'] -and "$($page.nextLink)".Trim()) { [string]$page.nextLink } else { '' }
+                        }
+                        if (-not $answered) { $problems.Add('the container apps list answered nothing -- Sizing goes without the web app''s live minReplicas / webAppAlwaysOn') }
+                        else {
+                            $wa = Find-SIHeartbeatWebApp -Apps $apps.ToArray() -Names $names
+                            if ($null -eq $wa) { $problems.Add(('no web app named {0} -- Sizing goes without its live minReplicas / webAppAlwaysOn' -f ($names -join ' / '))) }
+                        }
+                    } catch { $wa = $null; $problems.Add(('the web app could not be read ({0}) -- Sizing goes without its live minReplicas / webAppAlwaysOn' -f $_.Exception.Message)) } }
+                }
+                $cfgSet = Get-Variable -Name $c.WebAppAlwaysOnSetting -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+                $envSet = [Environment]::GetEnvironmentVariable([string]$c.WebAppAlwaysOnEnv)
+                $szLeft = New-Object System.Collections.Generic.List[string]
+                $sz = Get-SIHeartbeatSizing -Rows @($CfgRows) -WebApp $wa -WebAppNames $names -ConfigSetting $cfgSet -EnvSetting $envSet -NowUtc $NowUtc -LeftOut $szLeft
+                if ($szLeft.Count) { $problems.Add(('Sizing has room for {0} items within {1} bytes -- {2} item(s) not in it, the jobs last in the order first (the web app, the databases and the other apps go before any job)' -f [int]$c.MaxSizingItems, [int]$c.SizingSendBytes, $szLeft[0])) }
+                $sz }
         }
         foreach ($n in $c.Names) {
             if (-not $on[$n]) { continue }

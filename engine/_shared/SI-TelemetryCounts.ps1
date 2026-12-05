@@ -257,7 +257,9 @@ function ConvertTo-SITelemetryCountsWire {
     THE CLOSE-LOOP'S REAL REMEDIATIONS (the 2026-10-13 adoption numbers, Invardia's adoption dashboard):
       fixedLast30Days  vuln.VulnerabilityItem items CLOSED in the last 30 days with reason Remediated (the reason's first
                        word -- never AssetRetired / NoLongerMonitored / an engineer's other reason). Read on the Pro database
-                       through IX_VulnerabilityItem_UpdatedAt (a close sets UpdatedAt); left out when the close-loop holds
+                       through IX_VulnerabilityItem_Closed (a seek on State = Closed and the ClosedAt range, CloseReason
+                       carried in the index -- IX_VulnerabilityItem_UpdatedAt does not carry ClosedAt or CloseReason, so
+                       SQL read every closed item through it or the table); left out when the close-loop holds
                        no item there (not in use, or its own database elsewhere).
     The other 2026-10-13 adoption numbers are covered here already or by the heartbeat's own fields: assetsProfiled = cis;
     findingsOpen / Critical / High = Security.domains[].findings / findingsCritical / findingsHigh (the Detailed findings'

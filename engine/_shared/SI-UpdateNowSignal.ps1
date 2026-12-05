@@ -56,8 +56,15 @@
         contract: "a failed head call = the install does nothing"), said once an hour.
     The mark's reason text is never printed (it is Invardia's own note); the head call writes nothing at Invardia.
 
+    503 / 429 on the head call or the signal (framework rule 2026-12-04: invardia.com answers 503 while it deploys): asked
+    again in the same tick after Retry-After (at most 120 s; 30 s without one), at most 3 attempts in all -- then the last
+    answer decides exactly as above (SI-InvardiaRetry.ps1). Both are reads: the head call writes nothing at Invardia.
+
     NEVER THROWS where the job calls it (Invoke-SIUpdateNowCheck). PowerShell 5.1 and 7. No PowerShell modules.
 #>
+
+# the 503 / 429 rule of every update call to Invardia (Invoke-SIInvardiaRetry)
+if (-not (Get-Command -Name Invoke-SIInvardiaRetry -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-InvardiaRetry.ps1')) }
 
 $script:SIUpdateNow = @{
     # the rings where the signal is acted on while the switch is 'auto' -- every ring (#985, owner 2026-11-01)
@@ -356,7 +363,7 @@ function Invoke-SIUpdateNowHeadHttp {
 function Invoke-SIUpdateNowHttp {
     <# THE one call to Invardia for the heartbeat job's small reads (HttpClient: every status comes back, no exception for
        304 / 404 / 5xx): the signal, the head call (#1151 (5)), the environment name (#1151 (5) NAM-02). -Body (JSON text) only
-       with POST. Returns @{ Status (0 = no answer); Body; ETag; Error }. Never throws. #>
+       with POST. Returns @{ Status (0 = no answer); Body; ETag; Error; RetryAfterHeader }. Never throws. #>
     param([ValidateSet('GET', 'POST')][string]$Method = 'GET', [Parameter(Mandatory)][string]$Uri, [System.Collections.IDictionary]$Headers = @{},
           [AllowNull()][AllowEmptyString()][string]$Body, [int]$TimeoutSec = $script:SIUpdateNow.TimeoutSec)
     $client = $null
@@ -372,10 +379,10 @@ function Invoke-SIUpdateNowHttp {
         $resp = $client.SendAsync($req).GetAwaiter().GetResult()
         $tag = ''; try { if ($resp.Headers.ETag) { $tag = [string]$resp.Headers.ETag.ToString() } } catch { $tag = '' }
         $body = ''; try { $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() } catch { $body = '' }
-        [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $body; ETag = $tag; Error = '' }
+        [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $body; ETag = $tag; Error = ''; RetryAfterHeader = (Get-SIInvardiaRetryAfterHeader $resp) }
     } catch {
         $m = $_.Exception; while ($m.InnerException) { $m = $m.InnerException }
-        [pscustomobject]@{ Status = 0; Body = ''; ETag = ''; Error = [string]$m.Message }
+        [pscustomobject]@{ Status = 0; Body = ''; ETag = ''; Error = [string]$m.Message; RetryAfterHeader = '' }
     } finally { if ($client) { try { $client.Dispose() } catch { } } }
 }
 
@@ -452,11 +459,14 @@ function Invoke-SIUpdateNowCheck {
                      Invoke-SIUpdateNowHeadHttp; a test session without it never asks the head call -- the signal decides)
           -Licence   the licence file text (default Get-SILicenseSecretText; none = the head call is not asked)
           -InstallId the lasting install id (default the context's LastingInstallId)
+          -Sleep     { param($Seconds) } the wait before a 503 / 429 head call or signal is asked again (Invoke-SIInvardiaRetry;
+                     default Start-Sleep)
     #>
     [CmdletBinding()]
     param($Context, [scriptblock]$Invoke, [scriptblock]$Http, [scriptblock]$Arm, $Scope, $Now, [AllowNull()][AllowEmptyString()][string]$Installed,
           $RunState, $RunStore, [switch]$FullTick, [AllowNull()]$Enabled,
-          [scriptblock]$HeadHttp, [AllowNull()][AllowEmptyString()][string]$Licence, [AllowNull()][AllowEmptyString()][string]$InstallId)
+          [scriptblock]$HeadHttp, [AllowNull()][AllowEmptyString()][string]$Licence, [AllowNull()][AllowEmptyString()][string]$InstallId,
+          [scriptblock]$Sleep)
     $out = { param($s, $line, $sig, [bool]$started = $false) [pscustomobject]@{ Status = $s; Line = $line; Started = $started; Signal = $sig } }
     $sig = $null
     try {
@@ -494,7 +504,7 @@ function Invoke-SIUpdateNowCheck {
                          else { $null }
             if ($headBody) {
                 $hans = $null
-                try { $hans = & $HeadHttp $headUri ([string]$Context.AccessCode) ([string]$InstallId) $headBody }
+                try { $hans = Invoke-SIInvardiaRetry -Call { & $HeadHttp $headUri ([string]$Context.AccessCode) ([string]$InstallId) $headBody } -Sleep $Sleep }
                 catch { $hans = [pscustomobject]@{ Status = 0; Body = ''; ETag = ''; Error = $_.Exception.Message } }
                 $hcode = if ($hans) { [int]$hans.Status } else { 0 }
                 if ($hcode -eq 404) {
@@ -514,7 +524,9 @@ function Invoke-SIUpdateNowCheck {
                     $fromHead = $true
                 } else {
                     $why = if ($hcode -gt 0) { 'HTTP {0}' -f $hcode } else { 'no answer: {0}' -f $(if ($hans -and "$($hans.Error)".Trim()) { ConvertTo-AitUplinkRedacted -Text ([string]$hans.Error) } else { 'unknown' }) }
-                    # a failed head call = the install does nothing (the contract); the nightly update runs as always
+                    # a failed head call = the install does nothing (the contract); the nightly update runs as always. This
+                    # includes a head call still 503 / 429 after its attempts: the signal (the same host, the same outage) is
+                    # then NOT asked this tick -- no second round of waits (SIv3-UpdatesRetryAfter pins it)
                     return (& $out 'unavailable' $(if ($FullTick) { 'update now: Invardia''s head call could not be read ({0}) -- nothing is done this tick; the daily update runs as always' -f $why } else { '' }) $null)
                 }
             }
@@ -526,7 +538,7 @@ function Invoke-SIUpdateNowCheck {
             $Http = { param($Uri, $AccessCode, $ETag) Invoke-SIUpdateNowSignalHttp -Uri $Uri -AccessCode $AccessCode -ETag $ETag }
         }
         $etag = if ($state -and $state.PSObject.Properties['etag'] -and $state.etag) { [string]$state.etag } else { '' }
-        $ans = $null; try { $ans = & $Http $uri ([string]$Context.AccessCode) $etag } catch { $ans = [pscustomobject]@{ Status = 0; Body = ''; ETag = ''; Error = $_.Exception.Message } }
+        $ans = $null; try { $ans = Invoke-SIInvardiaRetry -Call { & $Http $uri ([string]$Context.AccessCode) $etag } -Sleep $Sleep } catch { $ans = [pscustomobject]@{ Status = 0; Body = ''; ETag = ''; Error = $_.Exception.Message } }
         $code = if ($ans) { [int]$ans.Status } else { 0 }
         if ($code -eq 304) {
             # unchanged since the last ask: the signal is the one recorded (only an updateNow signal is ever recorded)

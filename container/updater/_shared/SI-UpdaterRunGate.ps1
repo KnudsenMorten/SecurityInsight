@@ -725,6 +725,10 @@ function Get-SIUpdaterLockWhat {
     param([string]$What = 'an update step')
     $w = if ($global:SI_UpdaterDbWindow) {
         $m = [string]$script:SIUpdaterRunGate.WindowWhat
+        # UPDATE-NOTICE-1: the release being installed, right after the window's text -- "(to 3.1.74)" -- so the web app's
+        # notice can say a feature update or (four parts) a security update of the base images. No version known: as before.
+        $tv = "$global:SI_UpdaterDbWindowVersion".Trim()
+        if ($tv -match '^[0-9]{1,9}(\.[0-9]{1,9}){2,3}$') { $m = '{0} (to {1})' -f $m, $tv }
         if ("$What".Trim() -and "$What".Trim() -ne 'database schema') { '{0} -- {1}' -f $m, "$What".Trim() } else { $m }
     } else { 'an update of SecurityInsight: {0}' -f $What }
     if ($w.Length -gt 200) { $w = $w.Substring(0, 200) }
@@ -737,8 +741,10 @@ function Set-SIUpdaterDatabaseWindow {
         transactions (Invoke-SIProSchemaApply -Window). The install's lock is beaten at once (-Force) with the window's text,
         or, closed, with the step's own; the web app sees it at its next read (seconds). Never throws; $true when beaten.
     #>
-    param([Parameter(Mandatory)][bool]$On, [string]$Step = 'database')
+    param([Parameter(Mandatory)][bool]$On, [string]$Step = 'database', [string]$Version = '')
     $global:SI_UpdaterDbWindow = $On
+    # UPDATE-NOTICE-1: the release's version is carried in the lock's text only while the window is open
+    $global:SI_UpdaterDbWindowVersion = if ($On) { "$Version".Trim() } else { '' }
     $what = if ($On) { 'database schema' } else { $Step }
     try { [bool](Invoke-SIUpdaterLockBeat -What $what -Force) } catch { $false }
 }

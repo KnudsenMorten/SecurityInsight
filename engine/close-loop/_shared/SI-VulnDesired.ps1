@@ -1447,12 +1447,27 @@ function Get-SIVulnConnectorFrozenKeys {
 }
 
 function Get-SIVulnOutOfScopeKeysSql {
-    <# The CI keys whose every provider record is marked out of the collection scope (si_in_scope = false). Guarded. #>
+    <# The CI keys whose every provider record is marked out of the collection scope (si_in_scope = false). Guarded.
+       2026-12-03 (Query Store at the internal install: the document test over every record, 20 s a call): where the stored
+       scope sidata.CiRecord.ScopeOut is there, the candidates first -- the CIs with a record whose stored value is 1 or is not
+       TRUSTED (NULL, or ScopeOutHash <> ContentHash: the document changed under a writer that does not keep the scope, e.g.
+       an older release after a roll back); a CI is out only when EVERY record is, so it has one -- then the SAME test as
+       before over every record of each: the trusted value (the writer stores exactly that test with the hash it came from),
+       else the document read itself -- never taken as 0 (a wrong "in scope" closes findings). The same CIs as the document
+       test alone; IX_CiRecord_ScopeOut (built by the index build job) only makes it faster.
+       The same text as SI-DataCi.ps1 Get-SIDataCiScopeOutReadSql, kept apart on purpose (the close-loop loads alone). #>
     @'
 IF OBJECT_ID('sidata.CiRecord') IS NULL SELECT CAST(NULL AS NVARCHAR(64)) AS CiId WHERE 1 = 0;
-ELSE SELECT r.CiId FROM sidata.CiRecord AS r WHERE r.CiId IS NOT NULL
+ELSE IF COL_LENGTH('sidata.CiRecord', 'ScopeOut') IS NULL OR COL_LENGTH('sidata.CiRecord', 'ScopeOutHash') IS NULL
+SELECT r.CiId FROM sidata.CiRecord AS r WHERE r.CiId IS NOT NULL
 GROUP BY r.CiId
 HAVING MIN(CASE WHEN LOWER(JSON_VALUE(r.DocJson, '$.si_in_scope')) = N'false' THEN 1 ELSE 0 END) = 1;
+ELSE EXEC sp_executesql N'SELECT r.CiId FROM sidata.CiRecord AS r
+WHERE r.CiId IN (SELECT c.CiId FROM sidata.CiRecord AS c WHERE c.CiId IS NOT NULL
+                 AND (c.ScopeOut = 1 OR c.ScopeOut IS NULL OR c.ScopeOutHash IS NULL OR c.ContentHash IS NULL OR c.ScopeOutHash <> c.ContentHash))
+GROUP BY r.CiId
+HAVING MIN(CASE WHEN r.ScopeOut IS NOT NULL AND r.ScopeOutHash = r.ContentHash THEN CONVERT(int, r.ScopeOut)
+                WHEN LOWER(JSON_VALUE(r.DocJson, ''$.si_in_scope'')) = N''false'' THEN 1 ELSE 0 END) = 1;';
 '@
 }
 

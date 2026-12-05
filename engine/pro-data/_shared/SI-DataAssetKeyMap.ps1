@@ -112,6 +112,7 @@ function Get-SIDataMergeTableClasses {
     # the run's own bookkeeping
     & $add 'MergeScope' 'not-derived' 'the merge (SI-DataScopedRederive.ps1)' 'the moved findings a collection still owes a rebuild for'
     & $add 'MergeScopePass' 'not-derived' 'the merge (SI-DataScopedRederive.ps1)' 'a scoped pass that started and has not finished'
+    & $add 'MergeScopeStepDone' 'not-derived' 'the scoped count updates (SI-DataSql.ps1 Get-SIDataScopedStepDoneSql)' 'a scoped count update applied for the scope it names (#1538), removed with the scope'
     foreach ($n in 'Collection', 'CollectionPartial', 'CollectionReportCarry', 'CollectionSource', 'ChangedSetRun', 'ChangedSetCarry', 'ChangedSetReportPrint', 'FindingHash', 'FindingHashState',
                    'PartitionMoveTouched', 'PartitionMoveVerified', 'RaMailOutbox', 'VulnOpenCountState', 'VulnSbFinding') {
         & $add $n 'not-derived' 'the data sync''s own bookkeeping' 'not an aggregate of the findings'

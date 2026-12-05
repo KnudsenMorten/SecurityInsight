@@ -240,6 +240,9 @@ Describe 'the remediation tasks from changes are the full build, row for row, co
             # 3.1.66 (owner 2026-12-01 "i propose these chk go out"): the check out of the run -- 'every' makes it ON DEMAND
             # (-CheckAll) on every collection, 'on' never does; the output must be the same, row for row
             every = @{ Name = 'every'; Tree = $script:NewTree; OneModel = 'on'; Hash = (-not $env:SI_1484_UNDER_TEST_REF) }
+            # 2026-12-04 (datasync speed batch A item 1): the data sync makes NO finding hash any more -- the build from changes with the
+            # one model on and no finding hashes (every finding hashed, the fallback) must be the base's, row for row
+            nohash = @{ Name = 'nohash'; Tree = $script:NewTree; OneModel = 'on' }
         }
         # #1486 the flip database's switch per collection (the evidence write and the build of that collection alike)
         $script:FlipAt = @{ 1 = 'on'; 2 = 'off'; 3 = 'on'; 4 = 'off'; 5 = 'on'; 6 = 'on' }
@@ -310,7 +313,7 @@ DELETE FROM sidata.Finding WHERE CollectionId = @c AND AssetKey = @a AND Affecte
         $b = $script:Snap['base'][$Ord]
         @($b | Where-Object { $_ -like 'task:*' }).Count | Should -BeGreaterThan 0 -Because 'the proof is not empty'
         @($b | Where-Object { $_ -like 'link:*' }).Count | Should -BeGreaterThan 0
-        foreach ($k in 'on', 'off', 'flip') {
+        foreach ($k in 'on', 'off', 'flip', 'nohash') {
             $d = Compare-Snapshot $b $script:Snap[$k][$Ord]
             ($d -join "`n") | Should -BeNullOrEmpty -Because ("{0}: collection {1} must be row for row the base's ({2} row(s) differ)" -f $k, $Ord, @($d).Count)
             foreach ($n in $script:Counts) { [string]$script:Res[$k][$Ord].Result.$n | Should -Be ([string]$script:Res['base'][$Ord].Result.$n) -Because "$k collection $Ord count $n" }
@@ -334,6 +337,10 @@ DELETE FROM sidata.Finding WHERE CollectionId = @c AND AssetKey = @a AND Affecte
                 if ($k -eq 'on') { $kept[$o] = @{ Kept = [long]$r.HashesKept; N = [long]$r.HashCheck.N } }
             }
         }
+        # 2026-12-04 (speed batch A item 1, review 1): the 'nohash' database -- no finding hash, so the build keeps no hash (every
+        # finding hashed, the fallback) and the 'on' one kept some: the comparison above is a comparison with teeth
+        foreach ($o in 1..6) { [long]$script:Res['nohash'][$o].Result.HashesKept | Should -Be 0 -Because "nohash collection ${o}: nothing to keep a hash from" }
+        @($kept.Values | Where-Object { $_.Kept -gt 0 }).Count | Should -BeGreaterThan 0 -Because 'the database with finding hashes did keep hashes'
         Write-Host ('[3.1.66] hashes kept per collection (on): ' + ((@($kept.Keys | Sort-Object | ForEach-Object { '{0}: {1}/{2}' -f $_, $kept[$_].Kept, $kept[$_].N })) -join '; '))
         $kept[3].Kept | Should -BeGreaterThan 0 -Because 'collection 3 keeps the hashes of its unchanged findings'
         foreach ($o in 3, 4, 5, 6) { if ($kept.ContainsKey($o)) { $kept[$o].Kept | Should -BeLessThan $kept[$o].N -Because "collection $o changed some inputs: those findings are hashed again" } }

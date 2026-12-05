@@ -323,9 +323,13 @@ SELECT r.ProposalKey, r.Kind, r.Subject, r.Target, r.Why, r.FillPct, r.Evidence,
 FROM @r r WHERE NOT EXISTS (SELECT 1 FROM sidata.ContextProposal p WHERE p.ProposalKey = r.ProposalKey);
 UPDATE sidata.ContextProposal SET StillSeen = 0
 WHERE StillSeen = 1 AND RunId <> @runId AND Kind IN (SELECT CONVERT(NVARCHAR(16), [value]) FROM OPENJSON(@kinds));
+-- #1539 the run's row once: the SQL helper may run this statement again after a COMMIT it did not see (Azure SQL 4083) --
+-- the first attempt's row (its counts) stays, never a duplicate key
 INSERT sidata.ContextDiscoveryRun (RunId, RunAt, Proposals, NewProposals, FillRateRead, EdgesRead, Note)
-VALUES (LEFT(@runId, 64), @now, (SELECT COUNT(*) FROM @r), @new, TRY_CONVERT(BIT, @fill), TRY_CONVERT(BIT, @edges), LEFT(@note, 1000));
-SELECT (SELECT COUNT(*) FROM @r) AS Proposals, @new AS NewProposals;
+SELECT LEFT(@runId, 64), @now, (SELECT COUNT(*) FROM @r), @new, TRY_CONVERT(BIT, @fill), TRY_CONVERT(BIT, @edges), LEFT(@note, 1000)
+WHERE NOT EXISTS (SELECT 1 FROM sidata.ContextDiscoveryRun AS x WHERE x.RunId = LEFT(@runId, 64));
+-- (a redo answers the stored run's own count of new proposals, never "0 new")
+SELECT (SELECT COUNT(*) FROM @r) AS Proposals, ISNULL((SELECT x.NewProposals FROM sidata.ContextDiscoveryRun AS x WHERE x.RunId = LEFT(@runId, 64)), @new) AS NewProposals;
 '@
 }
 

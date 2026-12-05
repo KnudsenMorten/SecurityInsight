@@ -78,7 +78,7 @@ $script:SIMissingJobCatalog = @(
     # Analysis jobs when their relay is authenticated) -- taken from the first of From that has it, as Env. CronSetting:
     # the customer's send time (HH:mm UTC), used in schedules mode when no SI_Bootstrap_Schedule<Engine> is set.
     [pscustomobject]@{
-        Engine = 'close-loop-mail'; Code = @('engine/asset-cmdb/Invoke-SICloseLoopMail.ps1', 'engine/pro-settings/SI-ProSettings.ps1')
+        Engine = 'close-loop-mail'; Code = @('engine/close-loop/Invoke-SIMailJob.ps1', 'engine/pro-settings/SI-ProSettings.ps1')
         Donors = @('caj-si-asset-datasync', 'caj-si-asset-cmdb-sql', 'caj-si-asset-correlation', 'caj-si-verification')
         What   = 'the mail job (every mail SecurityInsight sends, and the mail restriction check)'
         Borrow = @([pscustomobject]@{ Secret = 'smtp-password'; Env = 'SMTP_PASSWORD'; From = @('caj-si-risk-analysis', 'caj-si-risk-analysis-detailed') })

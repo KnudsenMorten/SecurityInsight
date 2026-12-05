@@ -480,61 +480,79 @@ Describe 'the MCP app runs only while AI is on; the web app''s 24 x 7 choice' {
     }
 }
 
-Describe 'the heartbeat''s Sizing block (agreed shape, inside its limits, OFF until Invardia confirms)' {
+Describe 'the heartbeat''s Sizing block (Invardia''s shape, inside its limits, sent by every install)' {
     BeforeAll {
         . (Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatJob.ps1')
         . (Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatFields.ps1')
         function script:New-StateRow([string]$Json) { [pscustomobject]@{ K = 'state'; Name = 'Sizing'; S = $null; T1 = $script:T0; T2 = $null; T3 = $null; T4 = $null; N1 = $null; N2 = $null; Txt = $Json; Txt2 = $null } }
     }
-    It 'from the updater''s record: only known values, at most 40 items, at most 10 raises newest first, short from / to, the reason in the list' {
+    It 'from the updater''s record: only known values, at most 20 items, at most 3 raises newest first, short from / to, the reason in the list (#1548)' {
         $items = @(1..45 | ForEach-Object {
             $ar = @(1..12 | ForEach-Object { [ordered]@{ atUtc = $script:T0.AddHours(-$_).ToString('yyyy-MM-ddTHH:mm:ssZ'); from = '0.5/1'; to = '1/2'; reason = $(if ($_ -eq 2) { 'weird' } else { 'oom-restart' }) } })
             [ordered]@{ name = "caj-si-job$_"; kind = 'job'; reservedCpu = 0.5; reservedMemGi = 1; peakCpu7d = 0.1; peakMemGi7d = 0.25; autoRaises = $ar; overridePinned = $false } })
         $items += [ordered]@{ name = 'sqldb-si-pro'; kind = 'sql'; sku = 'S2'; dtuP95Pct7d = 4; dtuMaxPct7d = 100; overridePinned = $true }
         $json = ConvertTo-Json -InputObject ([ordered]@{ countedUtc = $script:T0.ToString('yyyy-MM-ddTHH:mm:ssZ'); webAppAlwaysOn = $false; items = $items }) -Depth 8 -Compress
         $s = Get-SIHeartbeatSizing -Rows @((New-StateRow $json))
-        @($s.items).Count | Should -Be 40
-        # WEBAPP-ONDEMAND-1 point 4: the install's choice at the top of the block, in the agreed order
-        $s.webAppAlwaysOn | Should -BeFalse; @($s.PSObject.Properties.Name) | Should -Be @('countedUtc', 'webAppAlwaysOn', 'items')
+        @($s.items).Count | Should -Be 20
+        # #1548 review 2: the SQL item recorded AFTER the 45 jobs is KEPT (ranked before any job); only jobs are cut
+        @($s.items | Where-Object { $_.kind -eq 'sql' }).Count | Should -Be 1
+        $s.items[0].name | Should -Be 'sqldb-si-pro'
+        @($s.items | Where-Object { $_.kind -eq 'job' }).Count | Should -Be 19
+        # #1548: the record's webAppAlwaysOn is NEVER sent (it may be days old) -- only a live read of the web app gives it
+        $s.PSObject.Properties['webAppAlwaysOn'] | Should -BeNullOrEmpty; @($s.PSObject.Properties.Name) | Should -Be @('countedUtc', 'items')
         Test-SIHeartbeatField -Name 'Sizing' -Value ([pscustomobject]@{ webAppAlwaysOn = 'yes'; items = @() }) | Should -Match 'webAppAlwaysOn is not true / false'
         (ConvertTo-SISizingStateJson -Items @() -NowUtc $script:T0 -WebAppAlwaysOn $true) | Should -Match '"webAppAlwaysOn":true'
         (ConvertTo-SISizingStateJson -Items @() -NowUtc $script:T0) | Should -Not -Match 'webAppAlwaysOn'
-        $first = @($s.items)[0]
-        @($first.autoRaises).Count | Should -Be 10
+        $first = @($s.items | Where-Object { $_.kind -eq 'job' })[0]
+        $first.name | Should -Be 'caj-si-job1' -Because 'the jobs keep the record''s order'
+        @($first.autoRaises).Count | Should -Be 3
         [string]$first.autoRaises[0].atUtc | Should -Be $script:T0.AddHours(-1).ToString('yyyy-MM-ddTHH:mm:ssZ')
         $first.autoRaises[1].reason | Should -Be 'other'
         Test-SIHeartbeatField -Name 'Sizing' -Value $s | Should -BeNullOrEmpty
     }
-    It 'an app item carries alwaysOn / minReplicas; a job or SQL item never does; bad values are left out, never sent half-right' {
+    It 'no item carries alwaysOn (#1548: not an item key at Invardia); without a live read the web app''s record minReplicas is left out; bad values are left out, never sent half-right' {
         $json = ConvertTo-Json -InputObject ([ordered]@{ countedUtc = 'not a time'; items = @(
             [ordered]@{ name = 'ca-si-management'; kind = 'app'; reservedCpu = 1; reservedMemGi = 2; alwaysOn = $true; minReplicas = 1 },
             [ordered]@{ name = 'caj-si-flow'; kind = 'job'; reservedCpu = -1; alwaysOn = $true },
             [ordered]@{ name = 'bad name!'; kind = 'job' }, [ordered]@{ name = 'x'; kind = 'vm' },
             [ordered]@{ name = 'sqldb-si-pro'; kind = 'sql'; dtuP95Pct7d = 140; sku = 'S2' }) }) -Depth 8 -Compress
-        $s = Get-SIHeartbeatSizing -Rows @((New-StateRow $json))
-        $s.PSObject.Properties['countedUtc'] | Should -BeNullOrEmpty
+        $s = Get-SIHeartbeatSizing -Rows @((New-StateRow $json)) -WebAppName 'ca-si-management' -NowUtc $script:T0
+        # a record countedUtc that is not a time: the heartbeat's own time (countedUtc is always there)
+        $s.countedUtc | Should -Be $script:T0.ToString('yyyy-MM-ddTHH:mm:ssZ')
         @($s.items).Count | Should -Be 3
-        $s.items[0].alwaysOn | Should -BeTrue; $s.items[0].minReplicas | Should -Be 1
-        $s.items[1].PSObject.Properties['alwaysOn'] | Should -BeNullOrEmpty; $s.items[1].PSObject.Properties['reservedCpu'] | Should -BeNullOrEmpty
-        $s.items[2].PSObject.Properties['dtuP95Pct7d'] | Should -BeNullOrEmpty
+        $s.items[0].name | Should -Be 'ca-si-management'
+        $s.items[0].PSObject.Properties['alwaysOn'] | Should -BeNullOrEmpty; $s.items[0].PSObject.Properties['minReplicas'] | Should -BeNullOrEmpty
+        # #1548 review 2: ranked -- the web app, the SQL database, then the job
+        @($s.items.name) | Should -Be @('ca-si-management', 'sqldb-si-pro', 'caj-si-flow')
+        $s.items[2].PSObject.Properties['alwaysOn'] | Should -BeNullOrEmpty; $s.items[2].PSObject.Properties['reservedCpu'] | Should -BeNullOrEmpty
+        $s.items[1].PSObject.Properties['dtuP95Pct7d'] | Should -BeNullOrEmpty
         Test-SIHeartbeatField -Name 'Sizing' -Value $s | Should -BeNullOrEmpty
     }
     It 'the validator refuses what is outside the agreed shape' {
         $ok = [pscustomobject]@{ items = @([pscustomobject]@{ name = 'a'; kind = 'job' }) }
         Test-SIHeartbeatField -Name 'Sizing' -Value $ok | Should -BeNullOrEmpty
         Test-SIHeartbeatField -Name 'Sizing' -Value ([pscustomobject]@{ items = @([pscustomobject]@{ name = 'a'; kind = 'job'; extra = 1 }) }) | Should -Match 'agreed'
-        Test-SIHeartbeatField -Name 'Sizing' -Value ([pscustomobject]@{ items = @(1..41 | ForEach-Object { [pscustomobject]@{ name = "a$_"; kind = 'job' } }) }) | Should -Match 'at most 40'
+        Test-SIHeartbeatField -Name 'Sizing' -Value ([pscustomobject]@{ items = @(1..21 | ForEach-Object { [pscustomobject]@{ name = "a$_"; kind = 'job' } }) }) | Should -Match 'at most 20'
         $r = @(1..2 | ForEach-Object { [pscustomobject]@{ atUtc = $script:T0.AddHours($_).ToString('yyyy-MM-ddTHH:mm:ssZ'); from = '1/2'; to = '2/4'; reason = 'oom-restart' } })
         Test-SIHeartbeatField -Name 'Sizing' -Value ([pscustomobject]@{ items = @([pscustomobject]@{ name = 'a'; kind = 'job'; autoRaises = $r }) }) | Should -Match 'newest first'
-        Test-SIHeartbeatField -Name 'Sizing' -Value ([pscustomobject]@{ items = @([pscustomobject]@{ name = 'a'; kind = 'job'; autoRaises = @([pscustomobject]@{ reason = 'boom' }) }) }) | Should -Match 'not in the list'
+        Test-SIHeartbeatField -Name 'Sizing' -Value ([pscustomobject]@{ items = @([pscustomobject]@{ name = 'a'; kind = 'job'; autoRaises = @([pscustomobject]@{ atUtc = $script:T0.ToString('yyyy-MM-ddTHH:mm:ssZ'); from = '1/2'; to = '2/4'; reason = 'boom' }) }) }) | Should -Match 'not in the list'
+        # #1548: an item's alwaysOn is not an Invardia key
+        Test-SIHeartbeatField -Name 'Sizing' -Value ([pscustomobject]@{ items = @([pscustomobject]@{ name = 'a'; kind = 'app'; alwaysOn = $true }) }) | Should -Match 'agreed'
     }
-    It 'its switch is OFF on every ring until Invardia confirms (ConfirmedRings none); the setting on turns it on per install' {
+    It 'is sent on EVERY ring by every install -- SI_Uplink_SendSizing ''off'' does not stop it (#1548, owner 2026-12-04 "make sure all solutions report it daily")' {
         $c = Get-SIHeartbeatFieldsContract
-        @($c.Names) | Should -Contain 'Sizing'; @($c.ConfirmedRings['Sizing']).Count | Should -Be 0
+        @($c.Names) | Should -Contain 'Sizing'; @($c.ConfirmedRings['Sizing']) | Should -Be @(0, 1, 2, 3)
+        @($c.AlwaysSentFields) | Should -Contain 'Sizing'
         (Get-SIHeartbeatFieldDropOrder) | Should -Contain 'Sizing'
-        foreach ($ring in 0, 1, 2, 3) { (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'Sizing' -Ring $ring -Value $null -EnvValue '').On | Should -BeFalse -Because "ring $ring" }
-        (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'Sizing' -Ring 1 -Value 'on' -EnvValue '').On | Should -BeTrue
+        foreach ($ring in 0, 1, 2, 3, $null) {
+            (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'Sizing' -Ring $ring -Value $null -EnvValue '').On | Should -BeTrue -Because "ring '$ring'"
+            (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'Sizing' -Ring $ring -Value 'off' -EnvValue 'off').On | Should -BeTrue -Because "the switch no longer turns it off (ring '$ring')"
+        }
+        (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'Sizing' -Ring 1 -Value 'off').Setting | Should -Be 'always'
+        # another field's 'off' still works
+        (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'BuildPool' -Ring 1 -Value 'off').On | Should -BeFalse
         (Get-SIHeartbeatFieldsCfgSql) | Should -Match "N'Sizing'"
+        (Get-SIHeartbeatFieldsCfgSql) | Should -Match "N'setting', Name, LEFT\(ValueJson, 200\) FROM cfg\.Setting WHERE Name = N'WebAppAlwaysOn' AND Scope = N'solution'"
     }
 }
 

@@ -992,6 +992,9 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_GuardMail_Enabled = $true
 # Who gets them. Default: the report recipients (MailTo), else the SecurityInsight Pro SuperAdmins.
 # $global:SI_GuardMail_To = @('secops@contoso.com')
+# Extra addresses for ONE alert: a push to ServiceNow held as a whole (nothing is sent from that output until the cause is
+# fixed). They get it IN ADDITION to the recipients above; every other guard mail is unchanged. Default: empty.
+# $global:SI_ServiceNowHoldMail_To = @('servicenow-team@contoso.com')
 
 # ---- Data-quality warnings (Pro, #577) -------------------------------------------------------------
 # Every pipeline run stores its key numbers (assets per source, rows per Risk Analysis report, fill of the key columns,
@@ -1140,6 +1143,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Guard_CmdbServicenowUnreachable_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_CmdbServicenowUnreachable_Mail = $true
+# ServiceNow push held (dataout.servicenow.push-held). Off: no event and no mail when a ServiceNow push is held. The push itself is still held, and the run, the ServiceNow check and the daily mail still say so.
+# $global:SI_Guard_DataoutServicenowPushHeld_Enabled = $true
+# Its mail: off = the event is still shown on the Guards page, but not mailed.
+# $global:SI_Guard_DataoutServicenowPushHeld_Mail = $true
 # ServiceNow: CIs not accepted (cmdb.servicenow.create-gate). Off: no event and no mail. The rows ServiceNow did not accept are still sent again with the next run.
 # $global:SI_Guard_CmdbServicenowCreateGate_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
@@ -1346,19 +1353,17 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # and the next update drops any built. An index only: results are the same either way. Azure SQL Standard S3 or above; on
 # Basic and S0-S2 nothing is built and the update says why.
 # $global:SI_Data_ColumnstoreIndexes = $true
-# How the nightly data sync builds a collection. 'on' (the default) = the findings that did not change since the published
-# collection keep their prepared results (only what changed is worked out again). Every run also builds a rotating
-# seventh of all CIs in full (every CI at least once in 7 runs) and about one CI in ten at random, and compares -- any
-# difference and that run is built in full before anything is published. A full build is made automatically when nothing
-# trusted is published and when the build fingerprint changes (the fields and their mapping, the typing, the templates,
-# the settings that change the output) -- not after every update; once a week only when the rotating check could not run.
-# 'off' = every collection is built in full. 'shadow' = troubleshooting only: built both ways and compared, the full
-# build kept (twice the work).
+# How much of the nightly data sync is worked out again. 'on' (the default) = the findings per CI are worked out again only
+# for the CIs whose findings changed since the run before, What changed compares only the findings that changed, and a
+# collection the findings per CI just checked for findings that restate another finding is not checked again by the
+# remediation tasks (only with SI_Data_OneModel on; two checks a run instead of three). The prepared columns of the
+# finding views and the findings per CI's own rows are always built in full. 'off' = every CI and every key in full.
+# 'shadow' = troubleshooting only: the Summary groupings are built in full and compared with a build from what changed.
 # $global:SI_Data_ChangedSet = 'on'
-# The grouped Summary rows from what changed (while 'Build the data from what changed', SI_Data_ChangedSet, is on).
-# 'on' (the default) = only the groups a new, gone or changed finding stands in are worked out again, in full; every
-# other group keeps its rows from the collection before. 'off' = every group is worked out again in full by the same
-# statement (slower at a large install).
+# Troubleshooting only: read only while 'Build the data from what changed' (SI_Data_ChangedSet) is 'shadow'. A normal
+# run always builds every group of the grouped Summary rows in full and does not read this setting. In shadow: 'on' (the
+# default) = the groups a new, gone or changed finding stands in are also worked out from what changed and compared with
+# the full rows (the full rows are kept); 'off' = no comparison.
 # $global:SI_Data_SummaryGroupsFromChanges = 'on'
 # The one data model. 'on' (the default) = the parts of the data sync that have moved to the one data model use it,
 # checked every run (a rotating seventh of the CIs and a sample built in full and compared; any difference and that run
@@ -1817,6 +1822,22 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     intercepted. Reversible at once.
 #   Recommended:      Off (sign in to the mail server, or use the shared mailbox).
 #   More info:        https://invardia.com/docs/si/settings/Mail_SendAnonymous/
+#
+# ServiceNow hold alert recipients  [SI_ServiceNowHoldMail_To]
+#   What it is for:   Extra addresses that receive the mail when a push to ServiceNow is held as a whole, so nothing
+#                     is sent from that output until the cause is fixed (for example a missing column in the Import
+#                     Set table, the connector, or no connection; rows held only because a value is longer than its
+#                     column are not an alert -- the rest is sent).
+#   Default:          Empty: the ServiceNow hold alert goes to the safety-check mail recipients only
+#   If you change it: These addresses get the ServiceNow hold alert IN ADDITION to the safety-check mail recipients.
+#                     Every other safety-check mail is unchanged.
+#   When to change:   Set it to the ServiceNow team, or whoever owns the Import Set tables, so the cause is fixed
+#                     quickly.
+#   Risk:             A wrong value can mean that alerts and reports go to the wrong people or to nobody, or that mail
+#                     stops; no collected data is changed. Reversible at once: change it back.
+#   Recommended:      Keep the default. Change it when: Set it to the ServiceNow team, or whoever owns the Import Set
+#                     tables, so the cause is fixed quickly.
+#   More info:        https://invardia.com/docs/si/settings/SI_ServiceNowHoldMail_To/
 #
 # Shared mailbox (sender)  [SI_Mail_From]
 #   What it is for:   The shared mailbox SecurityInsight sends as. With an SMTP relay it is the From address (and wins
@@ -2841,6 +2862,35 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Turn it off for a check whose mails you do not need, instead
 #                     of turning the check off.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_RaBucketCountJump_Mail/
+#
+# ServiceNow push held  [SI_Guard_DataoutServicenowPushHeld_Enabled]
+#   What it is for:   The safety check that protects the rows SecurityInsight sends to ServiceNow: A ServiceNow output
+#                     held its push: nothing (more) was sent from it in this run.
+#   Default:          On
+#   If you change it: Off: no event and no mail when a ServiceNow push is held. The push itself is still held, and the
+#                     run, the ServiceNow check and the daily mail still say so. On: the check works as described on
+#                     the Guards page.
+#   When to change:   Leave it on: it only tells you, and nothing more is stopped by it. Without it a held push is
+#                     shown only on the run and in the daily mail.
+#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
+#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
+#                     run.
+#   Recommended:      Keep it on. Change it when: Leave it on: it only tells you, and nothing more is stopped by it.
+#                     Without it a held push is shown only on the run and in the daily mail.
+#   More info:        https://invardia.com/docs/si/settings/SI_Guard_DataoutServicenowPushHeld_Enabled/
+#
+# ServiceNow push held: mail  [SI_Guard_DataoutServicenowPushHeld_Mail]
+#   What it is for:   Whether this safety check sends a mail when it trips.
+#   Default:          On (follows the check: nothing is mailed while the check is off)
+#   If you change it: Off: the event is still shown on the Guards page and kept in run health and the audit trail, but
+#                     no mail is sent for it. The install-wide switch "Mail when a safety check stops a step" still
+#                     applies to every check.
+#   When to change:   Turn it off for a check whose mails you do not need, instead of turning the check off.
+#   Risk:             Low: no data is changed and the check still works; only its mail stops, so a trip is seen only
+#                     on the Guards page, in run health and in the audit trail. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Turn it off for a check whose mails you do not need, instead
+#                     of turning the check off.
+#   More info:        https://invardia.com/docs/si/settings/SI_Guard_DataoutServicenowPushHeld_Mail/
 #
 # ServiceNow: CIs not accepted  [SI_Guard_CmdbServicenowCreateGate_Enabled]
 #   What it is for:   The safety check that protects the configuration items (CIs) in ServiceNow: ServiceNow's import
@@ -7184,27 +7234,25 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   More info:        https://invardia.com/docs/si/settings/SI_Pro_AuditRetentionMonths/
 #
 # Build the data from what changed  [SI_Data_ChangedSet]  (advanced)
-#   What it is for:   How the nightly data sync builds a collection: from what changed since the published collection
-#                     (the default), or in full.
-#   Choices:          'on' (On: build from what changed (checked every run)); 'shadow' (Shadow: build both ways and
-#                     compare (troubleshooting, twice the work)); 'off' (Off: always build in full)
-#   Default:          On -- only what changed is worked out again; every run checks a rotating seventh of the CIs and
-#                     a sample in full
-#   If you change it: On: a finding that did not change since the published collection keeps its prepared results (the
-#                     views' columns, the findings per CI's rows); everything that changed, is new or is gone is
-#                     worked out as before. Every run also builds a rotating seventh of all CIs in full (every CI at
-#                     least once in 7 runs) and about one CI in ten at random, and compares: any difference and that
-#                     run is built in full before anything is published, and support is told. A full build is made
-#                     automatically when nothing trusted is published and when the build fingerprint changes (the
-#                     fields and their mapping, the typing, the templates, the settings that change the output) -- not
-#                     after every update; once a week only when the rotating check could not run. What the pages show
-#                     and what is sent to ServiceNow, the CMDB and data out is the same either way. Off: every
-#                     collection is built in full (slower at a large install). Shadow: built both ways and compared,
-#                     the full build kept -- for troubleshooting only, it doubles the work.
+#   What it is for:   How much of the nightly data sync is worked out again: only the CIs and findings that changed
+#                     since the run before (the default), or everything.
+#   Choices:          'on' (On: only the CIs that changed are worked out again); 'shadow' (Shadow: compare the Summary
+#                     groupings with a full build (troubleshooting)); 'off' (Off: always work everything out in full)
+#   Default:          On -- only the CIs that changed are worked out again for the findings per CI and What changed
+#   If you change it: On: the findings per CI are worked out again only for the CIs whose findings changed since the
+#                     run before, What changed compares only the findings that changed, and, with the one data model
+#                     (SI_Data_OneModel) on, the remediation tasks do not check the newest collection again for
+#                     findings that restate another finding when the findings per CI just checked it (two checks a run
+#                     instead of three). The prepared columns of the finding views and the findings per CI's own rows
+#                     are always built in full (a large install showed that most findings change every run, so keeping
+#                     the unchanged ones cost more than it saved). What the pages show and what is sent to ServiceNow,
+#                     the CMDB and data out is the same either way. Off: every CI and every key is worked out in full
+#                     (slower at a large install). Shadow: for troubleshooting only -- the Summary groupings are built
+#                     in full and compared with a build from what changed (the full rows are kept); the finding views
+#                     and the findings per CI are not compared.
 #   When to change:   Keep on. Off or shadow only when support asks for it.
-#   Risk:             What is shown and sent is the same either way: every run checks a sample against a full build
-#                     and builds in full on any difference. Off makes a large install's nightly run much longer;
-#                     shadow doubles its work. Reversible at once (the next run).
+#   Risk:             What is shown and sent is the same either way. Off makes a large install's nightly run longer;
+#                     shadow builds the Summary groupings twice. Reversible at once (the next run).
 #   Recommended:      On.
 #   More info:        https://invardia.com/docs/si/settings/SI_Data_ChangedSet/
 #
@@ -7872,18 +7920,19 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   More info:        https://invardia.com/docs/si/settings/SI_SqlPacing_Enabled/
 #
 # Summary groups from what changed  [SI_Data_SummaryGroupsFromChanges]  (advanced)
-#   What it is for:   How the nightly data sync builds the grouped Summary rows: only the groups a changed finding
-#                     stands in (the default), or every group.
-#   Choices:          'on' (On: work out only the groups that changed); 'off' (Off: work out every group)
-#   Default:          On -- only the groups a changed finding stands in are worked out again
-#   If you change it: On: only the groups a new, gone or changed finding stands in are worked out again, each in full;
-#                     every other group keeps its rows from the collection before; the totals are checked before
-#                     anything is written and any doubt builds every group. Off: every group is worked out again every
-#                     run (slower at a large install). What the pages show is the same either way.
-#   When to change:   Keep on. Off only when support asks for it.
-#   Risk:             What is shown is the same either way. Off makes a large install's nightly run longer. Reversible
-#                     at once (the next run).
-#   Recommended:      On.
+#   What it is for:   Troubleshooting only, read only while Build the data from what changed (SI_Data_ChangedSet) is
+#                     shadow: whether the grouped Summary rows are also built from what changed and compared with the
+#                     full build. A normal run always builds every group in full and does not read this setting.
+#   Choices:          'on' (On: in shadow, compare a build from what changed); 'off' (Off: no comparison)
+#   Default:          On -- in shadow, the build from what changed is compared with the full build
+#   If you change it: Every run builds every group of the grouped Summary rows in full; this setting changes nothing
+#                     then. Only while SI_Data_ChangedSet is shadow (troubleshooting): On = the groups a new, gone or
+#                     changed finding stands in are also worked out from what changed and compared with the full rows
+#                     (the full rows are kept); Off = no comparison. What the pages show is the same either way.
+#   When to change:   Leave it as it is. It only matters while support has SI_Data_ChangedSet on shadow.
+#   Risk:             None: what is shown is the same either way, and a normal run does not read it. In shadow, On
+#                     adds the comparison's time to the run. Reversible at once (the next run).
+#   Recommended:      On (leave it).
 #   More info:        https://invardia.com/docs/si/settings/SI_Data_SummaryGroupsFromChanges/
 #
 # Work out the view values as findings are stored  [SI_Data_ParseAtInsert]  (advanced)

@@ -43,9 +43,10 @@ SecurityInsight says so per source and report; it is never shown as a clean esta
 
 The reads from Defender XDR (advanced hunting) need at least one of these Defender products in your tenant.
 
-**Cost (estimate, list prices).** The two databases run on the Standard tier (S3 for the SecurityInsight database, S1
-for the identity ledger) whatever the tenant's size, plus the web app (one replica always on), the Container Apps jobs
-and Log Analytics ingestion, which grows with the number of assets.
+**Cost (estimate, list prices).** The two databases run on the Standard tier. A new install sizes the SecurityInsight
+database to your tenant (S2 for a small tenant, S3 otherwise) and the identity ledger at S0. Add the web app (one replica
+always on), the Container Apps jobs and Log Analytics ingestion, which grows with the number of assets. A size you set
+yourself always stays, except that a job that ran out of memory is raised one step.
 
 ## 1. Answer the wizard
 
@@ -55,7 +56,7 @@ The wizard asks seven short pages of questions. It never asks for a password or 
 |---|---|
 | **Where to install** | Tenant, subscription, region, resource group, an optional owner tag. SecurityInsight runs as Azure Container Apps jobs. |
 | **Data and scope** | A new or an existing Log Analytics workspace. Your Microsoft Sentinel / Defender workspace (optional; Risk Analysis reads sign-in and security logs from it). What SecurityInsight reads in Azure: this subscription (the default), a management group, or the whole tenant. |
-| **Features** | AI classification and summaries with your own Azure OpenAI deployment (off by default). Shodan enrichment of your own public IP addresses (off by default). The start time of the daily pipeline (default 19:00 in the local time of the install's Azure region, after the nightly update at 18:30; Danish time when the region is not known) and your time zone. |
+| **Features** | AI classification and summaries with your own Azure OpenAI deployment (off by default). Shodan enrichment of your own public IP addresses (off by default). The start time of the daily pipeline (default 19:00 in the local time of the install's Azure region, after the evening update check at 18:30; Danish time when the region is not known) and your time zone. |
 | **Reports by e-mail** | Whether to mail the Risk Analysis reports, the recipients, and how mail is sent: a shared mailbox (recommended) or your own SMTP relay. |
 | **Database and web app** | The region for the database. Whether to install the web app, and whether it is reachable from the internet behind Entra sign-in or from your network only. The web app administrators. The install's update ring. Whether asset tagging may write tags (it runs as its own identity and only reports what it would tag until you also switch writing on in the web app). |
 | **SecurityInsight Pro** | Pro only: your ServiceNow instance URL (optional). |
@@ -136,7 +137,7 @@ Then it installs, one step at a time:
 | Configuration templates | The default templates (reports, rules, risk index). |
 | Settings | Your answers as settings in the database. Records the install's update ring, its tenant and its resource names. |
 | SecurityInsight web app | The web app, its MCP server and their Entra sign-in. The sign-in uses no secret and no certificate. The MCP server is closed to the internet: it answers only inside the installation, and running the install again never opens it. |
-| The updater | The nightly job that keeps the install on its update ring. See [Releases, rings and waves](releases). |
+| The updater | The job that keeps the install on its update ring: it checks twice a day (18:30 and 08:30), and every 15 minutes for a security update of the images. See [Updates and upgrades](upgrade) and [Releases, rings and waves](releases). |
 | Invardia Support access | Only when you chose a support level. |
 | First run | Starts the first pipeline run. |
 | Health check | Lists anything still waiting. |

@@ -1,0 +1,13 @@
+{
+  "version": "3.1.74",
+  "date": "2026-12-02",
+  "type": "fix-only",
+  "summary": "The update notice says whether a security or a feature update installs.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Which update installs",
+      "text": "While an update installs, the web app's notice now says whether it is a security update of the base images or a feature update, in the app's own style."
+    }
+  ]
+}

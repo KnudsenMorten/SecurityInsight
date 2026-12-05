@@ -592,9 +592,13 @@ function Get-SIVulnSqlUpdateStatement {
     }
     # An EVENT is written only for a STATE change. "Still seen" refreshes every open record on every run --
     # thousands of rows -- and an event per refresh would bury the changes the history exists to show.
+    # #1538 the SQL helper may run this again after a COMMIT it did not see (Azure SQL 4083): the redo finds the state already
+    # set (@from = @to) and this run's event already written -- no second Close / Reopen (the run's counts read these events)
     $event = if ($Values.ContainsKey('State')) { @"
-INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor)
-VALUES (@SysId, @Action, @from, (SELECT State FROM vuln.VulnerabilityItem WHERE SysId = @SysId), @Reason, @RunId, @Actor);
+DECLARE @to nvarchar(20) = (SELECT State FROM vuln.VulnerabilityItem WHERE SysId = @SysId);
+IF NOT (@from = @to AND EXISTS (SELECT 1 FROM vuln.VulnerabilityEvent WHERE SysId = @SysId AND Action = @Action AND ToState = @to AND RunId = @RunId))
+    INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor)
+    VALUES (@SysId, @Action, @from, @to, @Reason, @RunId, @Actor);
 "@ } else { '' }
     $sql = @"
 DECLARE @from nvarchar(20) = (SELECT State FROM vuln.VulnerabilityItem WITH (UPDLOCK) WHERE SysId = @SysId);
@@ -605,6 +609,21 @@ $event
     @{ Sql = $sql; Params = $params; WithEvent = [bool]$event }
 }
 
+function Get-SIVulnNotAppliedLine {
+    <#
+        PURE. The run's "not fully applied" line from its errors (each @{ Reason; ... }). When EVERY error is a key the target
+        already holds (ConvertFrom-SIVulnSqlOpenAnswer: "already recorded on the target ... -- not opened twice": an older record
+        closed as a duplicate) no run resolves it -- said so, nothing to retry; any other error: the next run retries them.
+        The outcome (FullyApplied) is not changed here. #1538 review.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Errors = @())
+    $e = @($Errors | Where-Object { $null -ne $_ })
+    $held = @($e | Where-Object { [string]$_.Reason -match 'already recorded on the target .* -- not opened twice' })
+    if ($e.Count -gt 0 -and $held.Count -eq $e.Count) {
+        return ('NOT fully applied: {0} finding(s) are held by an older record on the target that was closed as a duplicate; they are not opened again. Nothing to retry.' -f $held.Count)
+    }
+    'NOT fully applied: {0} change(s) did not land -- the next run retries them.' -f $e.Count
+}
 function ConvertFrom-SIVulnSqlOpenAnswer {
     <#
         PURE. #429 -- the SQL target's OpenMany answer (one row per record: Pos, SysId, Existing, ExistingState, Twin) -> the
@@ -614,7 +633,9 @@ function ConvertFrom-SIVulnSqlOpenAnswer {
     #>
     param([AllowEmptyCollection()][object[]]$Answer = @(), [int]$Count = 0)
     $get = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { $o[$n] } else { $null } } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
-    $rows = @($Answer | Where-Object { $null -ne $_ -and $null -ne (& $get $_ 'Pos') })
+    # every row, also when the seam answers its rows as ONE array (the default seam's ', $out.ToArray()'): each row was taken
+    # for one object without a Pos and the whole answer read as 'all opened' (#1538 review, PS-LIST-1)
+    $rows = @($Answer | ForEach-Object { $_ } | Where-Object { $null -ne $_ -and $null -ne (& $get $_ 'Pos') })
     if (-not $rows.Count) { return @{ Ok = $true; Count = $Count; Error = '' } }
     $results = New-Object object[] ($Count)
     $ok = 0; $first = ''
@@ -623,7 +644,11 @@ function ConvertFrom-SIVulnSqlOpenAnswer {
         $ex = & $get $r 'Existing'; $tw = & $get $r 'Twin'
         $exS = if ($null -eq $ex -or $ex -is [System.DBNull]) { '' } else { [string]$ex }
         $twS = if ($null -eq $tw -or $tw -is [System.DBNull]) { '' } else { [string]$tw }
-        if ($exS) {
+        $tr = & $get $r 'ThisRun'; $thisRun = ($null -ne $tr -and $tr -isnot [System.DBNull] -and [int]$tr -eq 1)
+        if ($exS -and $thisRun) {
+            # #1538 opened by THIS run (a redo of the committed chunk): opened, with its record
+            $results[$pos] = @{ Ok = $true; Id = $exS; Existing = $false; Error = '' }; $ok++
+        } elseif ($exS) {
             $st = [string](& $get $r 'ExistingState'); if ($st -eq '' -or (& $get $r 'ExistingState') -is [System.DBNull]) { $st = 'unknown' }
             $results[$pos] = @{ Ok = $false; Id = $exS; Existing = $true; Error = ('already recorded on the target as record {0} ({1}) -- not opened twice' -f $exS, $st) }
         } elseif ($twS) {
@@ -856,12 +881,23 @@ function New-SIVulnTargetSql {
         if ($this.HasPatchCycleColumn) { $fc += ', PatchCycle'; $fv += ", NULLIF(@PatchCycle, N'')" }
         $stamp = ($this.HasContractColumns -and [bool]$this.SiBatchId)
         if ($stamp) { $fc += ', SiBatchId, LastAction'; $fv += ", @SiBatch, N'new'" }
+        # #1538 the SQL helper may run this again after a COMMIT it did not see (Azure SQL 4083): the record THIS run opened
+        # (its Open event carries the run) is answered again -- never a duplicate key for a record that was created
         $sql = @"
-DECLARE @id uniqueidentifier = NEWID();
-INSERT vuln.VulnerabilityItem (SysId, CorrelationId, CiId, AssetName, Cve, Severity, State, FirstSeen, LastSeen, Source$fc)
-VALUES (@id, @CorrelationId, @CiId, @AssetName, @Cve, @Severity, 'Open', SYSUTCDATETIME(), SYSUTCDATETIME(), @Source$fv);
-INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor)
-VALUES (@id, 'Open', NULL, 'Open', @Reason, @RunId, @Actor);
+SET XACT_ABORT ON;
+BEGIN TRAN;
+DECLARE @id uniqueidentifier = (SELECT TOP (1) i.SysId FROM vuln.VulnerabilityItem AS i WITH (UPDLOCK, HOLDLOCK)
+    JOIN vuln.VulnerabilityEvent AS e ON e.SysId = i.SysId AND e.Action = 'Open' AND e.RunId = @RunId
+    WHERE i.Source = @Source AND i.CorrelationId = @CorrelationId AND i.Cve = @Cve);
+IF @id IS NULL
+BEGIN
+    SET @id = NEWID();
+    INSERT vuln.VulnerabilityItem (SysId, CorrelationId, CiId, AssetName, Cve, Severity, State, FirstSeen, LastSeen, Source$fc)
+    VALUES (@id, @CorrelationId, @CiId, @AssetName, @Cve, @Severity, 'Open', SYSUTCDATETIME(), SYSUTCDATETIME(), @Source$fv);
+    INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor)
+    VALUES (@id, 'Open', NULL, 'Open', @Reason, @RunId, @Actor);
+END
+COMMIT;
 SELECT CONVERT(nvarchar(36), @id);
 "@
         $p = [ordered]@{ CorrelationId = [string]$rec.CorrelationId; CiId = [string]$rec.CiId; AssetName = [string]$rec.AssetName
@@ -920,12 +956,16 @@ SELECT CONVERT(nvarchar(36), @id);
 SET XACT_ABORT ON;
 BEGIN TRAN;
 DECLARE @in TABLE (Pos int PRIMARY KEY, SysId uniqueidentifier NOT NULL, CorrelationId nvarchar(400), CiId nvarchar(400), AssetName nvarchar(400), Cve nvarchar(100), Severity nvarchar(30)$fcols,
-                   Existing uniqueidentifier NULL, ExistingState nvarchar(20) NULL, Twin int NULL);
+                   Existing uniqueidentifier NULL, ExistingState nvarchar(20) NULL, Twin int NULL, ThisRun bit NULL);
 INSERT @in (Pos, SysId, CorrelationId, CiId, AssetName, Cve, Severity$($fc))
 SELECT CAST(a.[key] AS int), NEWID(), j.CorrelationId, j.CiId, j.AssetName, j.Cve, j.Severity$fsel
 FROM OPENJSON(@j) a CROSS APPLY OPENJSON(a.[value]) WITH (CorrelationId nvarchar(400), CiId nvarchar(400), AssetName nvarchar(400), Cve nvarchar(100), Severity nvarchar(30)$fw) j;
 UPDATE x SET Existing = v.SysId, ExistingState = v.State
 FROM @in x JOIN vuln.VulnerabilityItem v WITH (UPDLOCK, HOLDLOCK) ON v.Source = @Source AND v.CorrelationId = x.CorrelationId AND v.Cve = x.Cve;
+-- #1538 a record THIS run already opened (its Open event carries the run id): the SQL helper ran the chunk again after its
+-- COMMIT (Azure SQL 4083) -- answered as opened, never as "not opened twice"
+UPDATE x SET ThisRun = 1 FROM @in x WHERE x.Existing IS NOT NULL AND @RunId IS NOT NULL
+    AND EXISTS (SELECT 1 FROM vuln.VulnerabilityEvent AS e WHERE e.SysId = x.Existing AND e.Action = 'Open' AND e.RunId = @RunId);
 UPDATE x SET Twin = f.Pos FROM @in x CROSS APPLY (SELECT MIN(y.Pos) AS Pos FROM @in y WHERE y.CorrelationId = x.CorrelationId AND y.Cve = x.Cve) f WHERE f.Pos < x.Pos;
 INSERT vuln.VulnerabilityItem (SysId, CorrelationId, CiId, AssetName, Cve, Severity, State, FirstSeen, LastSeen, Source$fc$bc)
 SELECT x.SysId, x.CorrelationId, NULLIF(x.CiId, ''), NULLIF(x.AssetName, ''), x.Cve, NULLIF(x.Severity, ''), 'Open', SYSUTCDATETIME(), SYSUTCDATETIME(), @Source$fv$bv
@@ -933,7 +973,7 @@ FROM @in x WHERE x.Existing IS NULL AND x.Twin IS NULL;
 INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor)
 SELECT x.SysId, 'Open', NULL, 'Open', 'Reported by SecurityInsight', @RunId, @Actor FROM @in x WHERE x.Existing IS NULL AND x.Twin IS NULL;
 COMMIT;
-SELECT x.Pos, CONVERT(nvarchar(36), x.SysId) AS SysId, CONVERT(nvarchar(36), x.Existing) AS Existing, x.ExistingState, x.Twin FROM @in x ORDER BY x.Pos;
+SELECT x.Pos, CONVERT(nvarchar(36), x.SysId) AS SysId, CONVERT(nvarchar(36), x.Existing) AS Existing, x.ExistingState, x.Twin, x.ThisRun FROM @in x ORDER BY x.Pos;
 "@
         $opt = { param($o, [string]$n) if ($o.PSObject.Properties[$n]) { [string]$o.$n } else { '' } }
         $rows = @($records | ForEach-Object { [pscustomobject]@{ CorrelationId = [string]$_.CorrelationId; CiId = [string]$_.CiId; AssetName = [string]$_.AssetName; Cve = [string]$_.Cve; Severity = [string]$_.Severity
@@ -1024,7 +1064,9 @@ UPDATE i SET CorrelationId = o.NewId, AssetName = COALESCE(o.NewName, i.AssetNam
 FROM vuln.VulnerabilityItem i JOIN @ops o ON o.SysId = i.SysId;
 INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor)
 SELECT o.SysId, CASE WHEN o.Retire = 1 THEN 'Duplicate' ELSE 'Rekey' END, b.State, CASE WHEN o.Retire = 1 THEN 'Closed' ELSE b.State END, o.Why, @RunId, @Actor
-FROM @ops o JOIN @before b ON b.SysId = o.SysId;
+FROM @ops o JOIN @before b ON b.SysId = o.SysId
+-- #1538 one event per record and run: a redo of the committed call (Azure SQL 4083) writes no second Rekey / Duplicate
+WHERE NOT EXISTS (SELECT 1 FROM vuln.VulnerabilityEvent AS e WHERE e.SysId = o.SysId AND e.RunId = @RunId AND e.Action = CASE WHEN o.Retire = 1 THEN 'Duplicate' ELSE 'Rekey' END);
 COMMIT;
 SELECT COUNT(*) FROM @ops;
 '@

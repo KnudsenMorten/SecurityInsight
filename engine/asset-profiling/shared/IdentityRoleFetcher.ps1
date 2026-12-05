@@ -1237,6 +1237,7 @@ function Resolve-SIGoneGroups {
     if ($ids.Count -eq 0) { return [pscustomobject]@{ Gone = @(); NotGone = @() } }
     $deleted = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     try {
+        # LIST KEPT: only whether the id is in the deleted items is asked ($select=id) -- nothing else of a deleted object is used
         $read = Invoke-SIGraphBatchGet -Token $Token -PostMany $PostMany -Sleep $Sleep -Label 'groups: the Entra ID deleted items' `
             -Requests @(foreach ($id in $ids) { @{ Key = $id; Url = ('/directory/deletedItems/{0}?$select=id' -f $id) } })
         foreach ($id in $ids) {

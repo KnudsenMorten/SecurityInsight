@@ -922,6 +922,42 @@ INSERT sidata.HistoryRun (CollectionId, State, Members, ColumnSet) VALUES ($c, N
             [long](& $s "SELECT COUNT_BIG(*) FROM sidata.FindingStateMember WHERE CollectionId = $bad" @{} 'scalar') | Should -Be 0 -Because 'idle time removed its members'
         } finally { $script:SIDataHistory.FillBudgetSeconds = $budget }
     }
+    It 'UPDATE PATH (3.1.75, Invardia): a collection written under an OLDER column set is not served -- the serve step itself sets Serves = 0 and the readers'' own check (sidata.FindingHistoryServes) answers nothing, so they read its STORED rows -- and the next history step writes it again under the current set, after which it is served again' {
+        # the serve step's gate (SI-DataHistoryServe.ps1: a candidate whose ColumnSet is not this code's set gets Serves = 0) and
+        # the history step's (SI-DataHistory.ps1: not 'current' when its ColumnSet differs -> reset and written again under the set)
+        $e = New-Estate
+        $s = $e.Db.Seam
+        . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataHistoryServe.ps1')
+        $idx = [pscustomobject]@{ Known = $true; Missing = @() }
+        $null = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0
+        $cols = Read-SIDataHistoryColumns -Invoke $s
+        $null = Invoke-SIDataHistoryServe -Invoke $s -Mode 'on' -Log $script:Quiet -Indexes $idx
+        $c = [long]$e.C[-1]
+        $state = { @(& $s "SELECT ColumnSet, ISNULL(Serves, 0) AS Serves, State FROM sidata.HistoryRun WHERE CollectionId = $c" @{} 'reader' | ForEach-Object { $_ })[0] }
+        $readerSees = { [int](& $s "SELECT COUNT(*) FROM sidata.FindingHistoryServes($c)" @{} 'scalar') }
+        # before: written under the current set, served, and the readers read it from its history
+        $r0 = & $state
+        [string]$r0['ColumnSet'] | Should -Be $cols.Set
+        [int]$r0['Serves'] | Should -Be 1 -Because 'precondition: a verified collection under the current set is served'
+        (& $readerSees) | Should -BeGreaterThan 0 -Because 'precondition: the readers read it from its history'
+        # it was written under an OLDER set (another release's rule): only its ColumnSet differs -- it is still marked as served
+        $null = & $s "UPDATE sidata.HistoryRun SET ColumnSet = N'an-older-set' WHERE CollectionId = $c" @{} 'nonquery'
+        $sv = Invoke-SIDataHistoryServe -Invoke $s -Mode 'on' -Log $script:Quiet -Indexes $idx
+        @($sv.Served) | Should -Not -Contain $c -Because 'a collection under another column set is never served'
+        [int](& $state)['Serves'] | Should -Be 0 -Because 'the serve step itself takes the flag away (not the test)'
+        (& $readerSees) | Should -Be 0 -Because 'the readers'' own check answers nothing: they read the collection''s stored rows'
+        # the next history step writes it again under the current set; then it is served again
+        $r = Invoke-SIDataHistory -Invoke $s -Mode 'on' -Log $script:Quiet -FirstSize 50 -Days 0
+        $r.Written | Should -BeGreaterOrEqual 1 -Because 'the collection is written again'
+        $r1 = & $state
+        [string]$r1['ColumnSet'] | Should -Be $cols.Set -Because 'written again under the current set'
+        [string]$r1['State'] | Should -Be 'verified'
+        Assert-Same $e.Db $c "collection $c, written again under the current set"
+        $sv2 = Invoke-SIDataHistoryServe -Invoke $s -Mode 'on' -Log $script:Quiet -Indexes $idx
+        @($sv2.Served) | Should -Contain $c
+        [int](& $state)['Serves'] | Should -Be 1
+        (& $readerSees) | Should -BeGreaterThan 0 -Because 'the readers read it from its history again'
+    }
     It 'review A (b6736c997) S1: a FROZEN collection whose fill fails WAITS and is tried again -- the next run fills it and it is read from its history again; S2: a column set that cannot be read serves nothing new' {
         $e = New-Estate
         $s = $e.Db.Seam

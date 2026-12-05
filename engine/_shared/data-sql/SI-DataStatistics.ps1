@@ -35,9 +35,13 @@ function Get-SIDataStatisticsRefreshSql {
 SET NOCOUNT ON;
 IF OBJECT_ID(N'sidata.StatisticsRefresh') IS NULL BEGIN SELECT CONVERT(bit, 0) AS Ready; RETURN; END
 DECLARE @af nvarchar(300) = NULLIF(@After, N''), @ao bit = ISNULL(TRY_CONVERT(bit, @AsyncOnly), 0),
-        @t nvarchar(300), @r int, @f int, @e nvarchar(2000), @a bit;
-EXEC sidata.StatisticsRefresh @After = @af, @AsyncOnly = @ao, @Table = @t OUTPUT, @Refreshed = @r OUTPUT, @Failed = @f OUTPUT, @Error = @e OUTPUT, @Async = @a OUTPUT;
-SELECT CONVERT(bit, 1) AS Ready, @t AS TableName, @r AS Refreshed, @f AS Failed, @e AS Error, @a AS Async;
+        @t nvarchar(300), @r int, @f int, @e nvarchar(2000), @a bit, @d int = 0;
+-- (2026-12-04) @Deferred: the turn-offs a reader's lock held back (a procedure from before it has none)
+IF EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'sidata.StatisticsRefresh') AND name = N'@Deferred')
+    EXEC sidata.StatisticsRefresh @After = @af, @AsyncOnly = @ao, @Table = @t OUTPUT, @Refreshed = @r OUTPUT, @Failed = @f OUTPUT, @Error = @e OUTPUT, @Async = @a OUTPUT, @Deferred = @d OUTPUT;
+ELSE
+    EXEC sidata.StatisticsRefresh @After = @af, @AsyncOnly = @ao, @Table = @t OUTPUT, @Refreshed = @r OUTPUT, @Failed = @f OUTPUT, @Error = @e OUTPUT, @Async = @a OUTPUT;
+SELECT CONVERT(bit, 1) AS Ready, @t AS TableName, @r AS Refreshed, @f AS Failed, @e AS Error, @a AS Async, ISNULL(@d, 0) AS Deferred;
 '@
 }
 
@@ -73,6 +77,12 @@ LEFT JOIN sys.indexes AS i ON i.object_id = s.object_id AND i.index_id = s.stats
 OUTER APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS sp
 OUTER APPLY (SELECT SUM(p.rows) AS N FROM sys.partitions AS p WHERE p.object_id = s.object_id AND p.index_id IN (0, 1)) AS tr
 WHERE ISNULL(i.is_hypothetical, 0) = 0
+  -- the same rule as the procedure (2026-12-03): an auto-created statistic on a column wider than 900 bytes or of max length
+  -- is never refreshed, so it never makes its table count as rewritten
+  AND (s.auto_created = 0 OR NOT EXISTS (SELECT 1 FROM sys.stats_columns AS sc
+                                         JOIN sys.columns AS c ON c.object_id = sc.object_id AND c.column_id = sc.column_id
+                                         WHERE sc.object_id = s.object_id AND sc.stats_id = s.stats_id
+                                           AND NOT (c.max_length BETWEEN 1 AND 900)))
   AND (   (sp.last_updated IS NULL AND s.has_filter = 0 AND ISNULL(tr.N, 0) > 500)
        OR (sp.last_updated IS NOT NULL AND ISNULL(sp.modification_counter, 0) >
               CASE WHEN ISNULL(sp.rows, 0) <= 500 THEN 500.0
@@ -91,9 +101,12 @@ SET NOCOUNT ON;
 IF OBJECT_ID(N'sidata.StatisticsRefresh') IS NULL
    OR NOT EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'sidata.StatisticsRefresh') AND name = N'@Only')
 BEGIN SELECT CONVERT(bit, 0) AS Ready; RETURN; END
-DECLARE @t nvarchar(300), @r int, @f int, @e nvarchar(2000), @a bit;
-EXEC sidata.StatisticsRefresh @After = NULL, @AsyncOnly = 0, @Table = @t OUTPUT, @Refreshed = @r OUTPUT, @Failed = @f OUTPUT, @Error = @e OUTPUT, @Async = @a OUTPUT, @Only = @Only;
-SELECT CONVERT(bit, 1) AS Ready, @t AS TableName, @r AS Refreshed, @f AS Failed, @e AS Error, @a AS Async;
+DECLARE @t nvarchar(300), @r int, @f int, @e nvarchar(2000), @a bit, @d int = 0;
+IF EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'sidata.StatisticsRefresh') AND name = N'@Deferred')
+    EXEC sidata.StatisticsRefresh @After = NULL, @AsyncOnly = 0, @Table = @t OUTPUT, @Refreshed = @r OUTPUT, @Failed = @f OUTPUT, @Error = @e OUTPUT, @Async = @a OUTPUT, @Only = @Only, @Deferred = @d OUTPUT;
+ELSE
+    EXEC sidata.StatisticsRefresh @After = NULL, @AsyncOnly = 0, @Table = @t OUTPUT, @Refreshed = @r OUTPUT, @Failed = @f OUTPUT, @Error = @e OUTPUT, @Async = @a OUTPUT, @Only = @Only;
+SELECT CONVERT(bit, 1) AS Ready, @t AS TableName, @r AS Refreshed, @f AS Failed, @e AS Error, @a AS Async, ISNULL(@d, 0) AS Deferred;
 '@
 }
 
@@ -116,7 +129,7 @@ function Invoke-SIDataStatisticsRefreshRewritten {
     param([scriptblock]$Invoke, [double]$SyncSeconds = 0, [double]$BudgetSeconds = 0, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Clock)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $budget = if ($BudgetSeconds -gt 0) { $BudgetSeconds } else { Get-SIDataStatisticsRewrittenBudget -SyncSeconds $SyncSeconds }
-    $res = [pscustomobject]@{ Ready = $false; Tables = 0; Names = @(); Refreshed = 0; Failed = 0; FailedError = ''; Left = 0; LeftNames = @(); Budget = $budget; Seconds = 0.0; Error = ''; Lines = @() }
+    $res = [pscustomobject]@{ Ready = $false; Tables = 0; Names = @(); Refreshed = 0; Failed = 0; Deferred = 0; FailedError = ''; Left = 0; LeftNames = @(); Budget = $budget; Seconds = 0.0; Error = ''; Lines = @() }
     if (-not $Invoke) { return $res }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     if (-not $Clock) { $Clock = { $sw.Elapsed.TotalSeconds }.GetNewClosure() }
@@ -135,6 +148,7 @@ function Invoke-SIDataStatisticsRefreshRewritten {
             if (-not (& $bit (& $val $r 'Ready'))) { $res.Ready = $false; $res.LeftNames = @($todo[$i..($todo.Count - 1)]); $res.Error = 'the database''s refresh procedure is not updated yet'; break }
             $res.Tables++; $res.Names += $todo[$i]
             $res.Refreshed += [int](& $val $r 'Refreshed')
+            $res.Deferred += [int](& $val $r 'Deferred')
             $f = [int](& $val $r 'Failed')
             if ($f -gt 0) { $res.Failed += $f; if (-not $res.FailedError) { $res.FailedError = [string](& $val $r 'Error') } }
         }
@@ -152,6 +166,7 @@ function Invoke-SIDataStatisticsRefreshRewritten {
         $leftText = if ($res.Left -gt 0) { [string]::Format($inv, '; {0} table(s) left to the refresh after the run ({1})', $res.Left, $(if ($res.Error) { $res.Error } else { [string]::Format($inv, 'the {0:0} s budget, a tenth of the data sync, was spent', $budget) })) } else { '' }
         & $add 'INFO' ([string]::Format($inv, 'statistics   : {0} statistic(s) of {1} table(s) this data sync rewrote refreshed in {2:0.0} s (budget {3:0} s){4}', $res.Refreshed, $res.Tables, $res.Seconds, $budget, $leftText))
         if ($res.Failed -gt 0) { & $add 'WARN' ('{0} statistic(s) could not be refreshed ({1}) -- the refresh after the run tries again; the data is not affected' -f $res.Failed, $res.FailedError) }
+        if ($res.Deferred -gt 0) { & $add 'INFO' (Get-SIDataStatisticsDeferredText -Deferred $res.Deferred) }
         if ($res.Error -and $res.Left -eq 0) { & $add 'WARN' ('the statistics refresh stopped part-way ({0}) -- the refresh after the run goes on; the data is not affected' -f $res.Error) }
     }
     $res.Lines = $lines.ToArray()
@@ -193,6 +208,14 @@ function Save-SIDataStatisticsRefreshRecord {
     } catch { $false }
 }
 
+function Get-SIDataStatisticsDeferredText {
+    <# PURE. (2026-12-04, datasync speed batch A round 2) The one INFO line for the turn-offs of the automatic update of a wide
+       statistic that a reader's lock held back this time (sidata.StatisticsRefreshTable @Deferred, LOCK_TIMEOUT 0): not a
+       failure, tried again by the next refresh. #>
+    param([int]$Deferred)
+    ('statistics   : {0} automatic update(s) of a wide column''s statistic were not turned off this time -- another session held the table; the next refresh tries again (the data is not affected)' -f $Deferred)
+}
+
 function Get-SIDataStatisticsRefreshText {
     <# PURE. The plain line(s) a refresh says. -Result: Invoke-SIDataStatisticsRefresh's answer; -When: the words for when it
        ran ('at the end of the run, after the pages moved to it'). Rows @{ Level; Text }; none when nothing was stale and nothing went wrong.
@@ -209,6 +232,7 @@ function Get-SIDataStatisticsRefreshText {
     }
     if ($Result.Tables -gt 0) { & $add 'INFO' ([string]::Format($inv, 'the database''s statistics refreshed{0}: {1} statistic(s) of {2} table(s) in {3:0} s', $at, $Result.Refreshed, $Result.Tables, $Result.Seconds)) }
     if ($Result.Failed -gt 0) { & $add 'WARN' ('{0} statistic(s) could not be refreshed{1} ({2}) -- the pages may be slower on that table until the next run; the data is not affected' -f $Result.Failed, $at, $Result.FailedError) }
+    if ($Result.PSObject.Properties['Deferred'] -and [int]$Result.Deferred -gt 0) { & $add 'INFO' (Get-SIDataStatisticsDeferredText -Deferred ([int]$Result.Deferred)) }
     if ($Result.Stopped) { & $add 'WARN' ('the database''s statistics were refreshed only in part{0} ({1}) -- the next run goes on; the data is not affected' -f $at, $Result.Error) }
     $lines.ToArray()
 }
@@ -226,7 +250,7 @@ function Invoke-SIDataStatisticsRefresh {
           # #1210: the SETTINGS database seam (sql, params, 'nonquery') -- a pass through every table is recorded there
           # (cfg.InstallState 'StatisticsRefresh', Save-SIDataStatisticsRefreshRecord); $null = not recorded
           [scriptblock]$RecordInvoke)
-    $res = [pscustomobject]@{ Ready = $false; AsyncOnly = [bool]$AsyncOnly; Tables = 0; Names = @(); Refreshed = 0; Failed = 0; FailedError = ''; Async = $null; AsyncOff = $false; AsyncError = ''; Error = ''; Stopped = $false; Seconds = 0.0; Lines = @() }
+    $res = [pscustomobject]@{ Ready = $false; AsyncOnly = [bool]$AsyncOnly; Tables = 0; Names = @(); Refreshed = 0; Failed = 0; Deferred = 0; FailedError = ''; Async = $null; AsyncOff = $false; AsyncError = ''; Error = ''; Stopped = $false; Seconds = 0.0; Lines = @() }
     if (-not $Invoke) { return $res }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $after = ''
@@ -253,6 +277,7 @@ function Invoke-SIDataStatisticsRefresh {
             $res.Tables++
             $res.Names += $t
             $res.Refreshed += [int](& $val 'Refreshed')
+            $res.Deferred = [Math]::Max([int]$res.Deferred, [int](& $val 'Deferred'))   # every call of the pass sees the same wide statistics: the largest, never the sum
             $f = [int](& $val 'Failed')
             if ($f -gt 0) { $res.Failed += $f; if (-not $res.FailedError) { $res.FailedError = $err } }
             $after = $t

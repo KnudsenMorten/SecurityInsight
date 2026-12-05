@@ -313,7 +313,8 @@ param(
     # Tests only: Download { param($Url, $OutFile) }, RunInstaller { param($Path, $Arguments) } -> exit code, TempRoot,
     # NoteDir, SignIn { param($TenantId, $SubscriptionId) } -> @{ TenantId; Account; Token }, GetPackage { param($Url, $Token) } ->
     # @{ Status; Body; Error }, TrustedKeys { } -> the update-signing keys, CodeRoot (the package root its code is loaded from),
-    # RestHttp (replaces the REST layer's one HTTP call, Invoke-SIAzRestHttp, under the real sign-in)
+    # RestHttp (replaces the REST layer's one HTTP call, Invoke-SIAzRestHttp, under the real sign-in), RetrySleep { param($Seconds) }
+    # (the wait before a 503 / 429 answer from Invardia is asked again)
     [Parameter(DontShow)][System.Collections.IDictionary]$LauncherSeams
 )
 #Requires -Version 5.1
@@ -550,23 +551,24 @@ function Get-SILauncherRouteRefusal {
 }
 
 function Invoke-SILauncherPackageGet {
-    <# GET the release route: Pro with the admin's ARM token, Community anonymous (-Token ''). Returns @{ Status (0 = no answer); Body; Error }; never
-       throws, and the token is never in what it returns. #>
+    <# GET the release route: Pro with the admin's ARM token, Community anonymous (-Token ''). Returns @{ Status (0 = no answer); Body; Error;
+       RetryAfterHeader }; never throws, and the token is never in what it returns. #>
     param([Parameter(Mandatory)][string]$Url, [AllowEmptyString()][string]$Token = '', [int]$TimeoutSec = 60)
     $h = @{ Accept = 'application/json'; 'User-Agent' = 'SecurityInsight-Installer' }
     if ("$Token".Trim()) { $h['Authorization'] = 'Bearer ' + $Token }
     try {
         $r = Invoke-WebRequest -Method Get -Uri $Url -Headers $h -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
         $c = $r.Content; if ($c -is [byte[]]) { $c = [System.Text.Encoding]::UTF8.GetString($c) }
-        return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$c; Error = '' }
+        return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$c; Error = ''; RetryAfterHeader = '' }
     } catch {
         $resp = $null; try { $resp = $_.Exception.Response } catch { }
-        if (-not $resp) { return [pscustomobject]@{ Status = 0; Body = ''; Error = $(if ("$Token".Trim()) { ("$($_.Exception.Message)").Replace($Token, '<withheld>') } else { "$($_.Exception.Message)" }) } }
+        if (-not $resp) { return [pscustomobject]@{ Status = 0; Body = ''; Error = $(if ("$Token".Trim()) { ("$($_.Exception.Message)").Replace($Token, '<withheld>') } else { "$($_.Exception.Message)" }); RetryAfterHeader = '' } }
         $code = 0; try { $code = [int]$resp.StatusCode } catch { }
         $text = ''
         if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $text = [string]$_.ErrorDetails.Message }
         elseif ($resp -is [System.Net.WebResponse]) { try { $sr = New-Object System.IO.StreamReader($resp.GetResponseStream()); $text = $sr.ReadToEnd(); $sr.Close() } catch { } }
-        return [pscustomobject]@{ Status = $code; Body = $text; Error = ('HTTP {0}' -f $code) }
+        $ra = ''; if (Get-Command -Name Get-SIInvardiaRetryAfterHeader -ErrorAction SilentlyContinue) { $ra = Get-SIInvardiaRetryAfterHeader $resp }
+        return [pscustomobject]@{ Status = $code; Body = $text; Error = ('HTTP {0}' -f $code); RetryAfterHeader = $ra }
     }
 }
 
@@ -752,7 +754,10 @@ do {
         # Pro: the admin's ARM token (Invardia hands the Pro package only to a signed-in admin of the tenant); Community: anonymous
         $bearer = if ($isPro) { "$($who.Token)" } else { '' }
         $ans = $null
-        try { $ans = & $getPackage $url $bearer } catch { $ans = [pscustomobject]@{ Status = 0; Body = ''; Error = "$($_.Exception.Message)" } }
+        # 503 / 429 (invardia.com deploying, or asking to slow down): asked again after Retry-After (at most 120 s; 30 s without
+        # one), at most 3 attempts (Invoke-SIInvardiaRetry, engine/_shared/SI-InvardiaRetry.ps1) -- a GET, so asking again changes nothing
+        $raWait = { param($st, $s, $n) Write-Host ('  Invardia answered {0} -- asking again in {1} s (attempt {2} of 3)' -f $st, $s, ($n + 1)) -ForegroundColor Yellow }
+        try { $ans = Invoke-SIInvardiaRetry -Call { & $getPackage $url $bearer } -Sleep $seam['RetrySleep'] -OnWait $raWait } catch { $ans = [pscustomobject]@{ Status = 0; Body = ''; Error = "$($_.Exception.Message)" } }
         $who = $null; $bearer = ''   # the token is not kept by the launcher (the sign-in itself stays in the process for the installer)
         if (-not $ans -or [int]$ans.Status -ne 200) {
             $why = Get-SILauncherRouteRefusal -Status $(if ($ans) { [int]$ans.Status } else { 0 }) -Body $(if ($ans) { [string]$ans.Body } else { '' }) -ErrorText $(if ($ans -and $ans.PSObject.Properties['Error']) { [string]$ans.Error } else { '' }) -Edition $edition

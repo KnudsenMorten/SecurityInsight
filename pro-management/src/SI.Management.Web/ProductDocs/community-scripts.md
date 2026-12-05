@@ -1,9 +1,10 @@
 # Community edition: the scripts you run
 
-SecurityInsight Community is free on GitHub. It is a set of PowerShell scripts that you install and run yourself, in
-your own Azure: on a Windows server (Task Scheduler) or as Azure Container Apps jobs. **It has no web app.** Settings
-live in configuration files, and results arrive as an Excel workbook, a mail and Log Analytics tables. An Azure Monitor
-workbook that you import is the Community dashboard.
+SecurityInsight Community is free on GitHub. The guided install sets it up in your own Azure as Container Apps jobs,
+with the SecurityInsight database, the web app (its free pages) and the updater, the same way as Pro. Results also
+arrive as an Excel workbook, a mail and Log Analytics tables, and an Azure Monitor workbook that you import shows them
+in the Azure portal. The same scripts can run on a Windows server (Task Scheduler); settings then live in
+configuration files.
 
 This page lists every file in the Community download that you run, one by one: what it is for, how you run it, what it
 produces and what it needs. Every script runs on Windows PowerShell 5.1 and PowerShell 7 and needs no PowerShell
@@ -18,7 +19,7 @@ modules: Azure, Microsoft Graph and Defender are called over REST.
 | Analyse | Risk Analysis (Summary and Detailed) and the risk trend | Log Analytics finding and trend tables |
 | Deliver | Risk Analysis | Excel workbook, mail, JSON files, blob storage or a file share |
 | Operate | The daily pipeline, the health check, the deviation report | Run health table, console, CSV |
-| Update | The updater job, in Azure (the same job as Pro) | The release Invardia signs for your update ring, at the nightly run |
+| Update | The updater job, in Azure (the same job as Pro) | The release Invardia signs for your update ring, checked twice a day (18:30 and 08:30), and security updates of the images every 15 minutes |
 
 On a server, one scheduled task runs the daily pipeline: every step in order, each when the one before it has ended.
 In Container Apps, a pipeline job does the same with one job per engine.
@@ -185,7 +186,9 @@ Reports, exclusions, risk weights and the scoring matrix are files: `RiskAnalysi
 | `setup\Install-SIUpdaterJob.ps1` | Creates the updater job (setup does this for you; run it again to repair the job). The job takes the release your update ring approves from Invardia's signed release channel: it checks the signature, the product, the ring and that the version is not older, checks the download's size and SHA-256, and restores the previous version on any failure. Ring 3 (broad) is the default; ring 2 is early release. | `.\setup\Install-SIUpdaterJob.ps1` | The updater job |
 | `setup\Invoke-SIContainerUpdate.ps1` | Container install: after an update, rebuilds the engine image in your own registry, rolls the jobs, verifies them and rolls back on failure. The updater job runs it for you. | `.\setup\Invoke-SIContainerUpdate.ps1 -Apply` | A new image and updated jobs |
 
-Community updates exactly like Pro: the updater job takes the release of your update ring at its nightly run, checks its signature and SHA-256, and rolls the jobs and the web app.
+Community updates exactly like Pro: twice a day, at 18:30 and 08:30 in the local time of the install's Azure region,
+the updater job takes the release of your update ring from Invardia's public Community channel, checks its signature
+and SHA-256, and rolls the jobs and the web app. See [Updates and upgrades](upgrade).
 
 ## Container entry points
 
@@ -198,26 +201,31 @@ from the job's settings, `container\Start-RiskAnalysisInContainer.ps1` runs a Ri
 
 | File | Why it is there |
 |---|---|
-| `setup\Upgrade-SIToPro.ps1`, `setup\Install-SIUpdaterJob.ps1`, `container\updater\Start-SIUpdater.ps1` | The automatic updater for Pro installs. Its update client ships only in the Pro package, so in Community it has nothing to update from. |
+| `setup\Upgrade-SIToPro.ps1` | Installs or refreshes the updater job for an install made before 3.1 and records it as the Pro edition's; with a Pro licence the job then asks Invardia's Pro route. Without `-Apply` it only prints the plan. |
+| `container\updater\Start-SIUpdater.ps1` | The updater job's own entry point; the job starts it, you do not. |
 | `engine\asset-tagging\Invoke-SIAssetTaggingJob.ps1` | Asset tagging as a container job (caj-si-asset-tagging), in the Community edition and Pro alike; it only reports until its writes are granted and switched on. |
-| `setup\Set-SISqlAdminGroup.ps1`, `setup\Grant-SISupportAccess.ps1` | The Pro database's admin group, and access for the Invardia Support app, which is part of a Pro agreement. |
 | `launcher\<engine>\launcher.internal-vm.ps1` | Launchers for an internal automation framework; Community uses `launcher.community-vm.ps1`. |
 | `tools\Push-PreviewBundle.ps1`, `demo\Install-DemoConfig.ps1`, the schema and query documentation tools and the measuring scripts in `diagnostics\` | Tools the SecurityInsight team uses to publish releases, build documentation and measure engine changes. |
 
 ## What Community does not include
 
-These are in the Pro editions only, and their code is not in the Community download:
+The Community edition includes the collection, cross-source correlation, Risk Analysis, the database, the web app's
+free pages (every view of your risk, settings, jobs, run health, the risk index and rules), remediation tasks, roles and
+scopes (*Configuration > Access*), the audit trail, signed requests and the signed updates from Invardia's Community
+channel. Every security control is the same in both editions.
 
-- The **management web app**: wall board, risk score and management views, collection views, findings workspace, tier
-  board, CMDB and service map, settings with Review & commit and change history, the deviation page, Ask
-  SecurityInsight and the MCP server.
-- The **Pro database**: every collection with its assets and findings, daily aggregates and retention.
-- **Cross-source correlation**: one configuration item per asset across every source, with durable ids.
-- **Connectors**: ServiceNow (CMDB and vulnerabilities), a SQL table or any REST system, and the **vulnerability
-  close-loop** with its guards and daily mail.
-- **Governance**: exemptions with approval and review, departments, external advisors, roles and scopes.
-- **Template releases** by update ring with roll back, the **signed licence**, **automatic signed updates** through
-  Invardia, and **support** through an app you control.
+These are in the Pro editions only. The web app ships as one set of files, and the licence switches its paid pages
+off; the paid engines are not in the Community download:
+
+- **Governance**: exemptions with approval and review, departments, follow-up tasks, security owners, and a software
+  detection marked a false positive on one server.
+- **The CMDB and its connectors**: the CMDB in the database and the service map, ServiceNow (CMDB, vulnerabilities and
+  remediation tasks), the SQL hand-off, and the **vulnerability close-loop** with its guards and daily mail.
+- **Mail alerts** and management summary mails.
+- **Template releases** by update ring, template conformance and deviations.
+- **Ask SecurityInsight** (the AI chat) and the MCP server.
+- **Management presentations** (PowerPoint); the Community edition keeps the Executive report's PDF.
+- The **signed licence** and the Pro update channel.
 
 Community sends anonymous status reports to Invardia, once a day and at the end of each engine run (version, edition,
 hosting, how the run ended and counts in ranges; no tenant, no host name, no error text). It is on by default; turn it

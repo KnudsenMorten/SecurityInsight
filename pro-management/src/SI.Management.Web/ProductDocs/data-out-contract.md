@@ -5,7 +5,7 @@ states and the same rule for when a reader may act. This page is the contract. I
 
 | Target | What it carries | Where the batch state is | Batch id on the rows |
 |---|---|---|---|
-| **ServiceNow push** (the ServiceNow data-out connector) | CIs and vulnerable items, posted to your Import Set staging tables | The staging status table (`u_si_staging_status`) | `u_si_batch_id` on every row |
+| **ServiceNow push** (the ServiceNow data-out connector) | CIs, vulnerable items, remediation tasks and their links, posted to your Import Set staging tables | The staging status table (`u_si_staging_status`) | `u_si_batch_id` on every row |
 | **Hand-off database, the SecurityInsight database** (your MID Server reads SQL views) | CIs, tags, relations, proposed CIs, vulnerable items | `snowstage.vImportBatch` (the batches of the CI hand-off and of the two SQL connectors below) | `u_si_batch_id` on `snowstage.vImportCi` and `snowstage.vImportVulnerableItem` |
 | **Hand-off database of your own** (a connector of kind **sql**, direction **cmdb**) | CIs, tags, relations, proposed CIs | Its own `snowstage.vImportBatch` (`u_si_batch_id`, `u_state`) | `u_si_batch_id` (and the older `u_batch_id`, the same value) on every row |
 | **CMDB SQL connector** | SecurityInsight's CI table `cmdbsync.ConfigurationItem` | `cmdbsync.SyncRun` | `SiBatchId` on each CI it wrote |
@@ -40,6 +40,10 @@ and [Knowing when a sync is complete](servicenow-sync-complete).
 Each batch moves one way. A batch id never comes back. There is never more than one `writing` batch per output: when a
 sync starts and finds a batch of the same output still `writing`, it ends that batch as `failed` with the reason *a
 later sync started while this batch was still writing*, and the rows of that batch go again in the new one.
+
+On the ServiceNow push, a row with a value longer than its column in your staging table is never cut: that row is held on
+its own and is not part of the batch, the rest of the batch goes, and the end row's reason says how many rows were held.
+The run names the column. The held rows go once the column is wider.
 
 How each target makes a batch:
 
@@ -81,15 +85,22 @@ keeps working when a column is added.
 |---|---|---|
 | CI | `u_si_correlation_id` | One stable key per CI. An opaque text of up to 400 characters |
 | Vulnerable item | `u_si_correlation_id` + `u_vulnerability` | The CI key and the finding key |
+| Remediation task | `u_si_task_id` | `u_si_correlation_id` is the CI key, or the asset key (`asset:<id>`) when the task is owned by an asset that is not a CI |
+| Remediation task link | `u_si_task_id` + `u_vulnerability` | `u_si_correlation_id` as on its task |
 | Vulnerable item, stable id | `u_source_record_id` | ServiceNow push: `<CI key>|<finding key>`. Hand-off database: the record's GUID. Both never change for one finding on one CI |
 | Tag | `u_si_correlation_id` + `u_source` + `u_key` | Hand-off database only |
 | Relation | `u_parent_correlation_id` + `u_child_object_id` + `u_relation_type` | Hand-off database only |
 
-Coalesce on the key. A row sent twice then updates the same record and never makes a second one.
+Coalesce on the key. A row sent twice then updates the same record and never makes a second one. Coalesce remediation
+tasks on `u_si_task_id` and task links on `u_si_task_id` + `u_vulnerability`, never on `u_si_correlation_id`: on those
+rows it is the CI key, or the asset key for an asset that is not a CI. Rows sent earlier for such assets go once more
+with the asset key (since version 3.1.79); with these keys they update the records you already have.
 
 ## The columns on every pushed row
 
-Every row of both ServiceNow push outputs carries these columns, whatever else an admin changes in the output's columns:
+Every row of the CI and vulnerable item push outputs carries these columns, whatever else an admin changes in the
+output's columns. The remediation task and task link rows carry `u_action`, `u_row_hash`, `u_si_batch_id`,
+`u_si_cleared` and `u_source_run` (see [ServiceNow staging tables and columns](servicenow-columns#remediation-tasks-vimportremediationtask-task-staging-table)):
 
 | Column | Meaning |
 |---|---|
@@ -124,9 +135,9 @@ carries no clear marker.
 
 ## Every sync sends the full state
 
-Every sync of a ServiceNow push output sends the **full current scoped state** of that output, as one batch: every CI in
-scope, every vulnerable item in scope, open and closed, each with its `u_action`. The CI output runs before the vulnerable
-item output.
+Every sync of the CI and vulnerable item push outputs sends the **full current scoped state** of that output, as one
+batch: every CI in scope, every vulnerable item in scope, open and closed, each with its `u_action`. The CI output runs
+before the vulnerable item output. The remediation task outputs send a task or a link when its values change.
 
 The action of each record comes from what the record is in SecurityInsight now, and what your instance last received
 for it in a **complete** batch (the *base*):

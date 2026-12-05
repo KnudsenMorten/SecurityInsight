@@ -7,7 +7,7 @@ reported as a warning and never blocks your work.
 
 You see every event on **Operations > Guards (safety checks)**.
 
-![Check, hold and release: a safety check holds, refuses or stops a step that would do damage and records an event; the next good run clears it, or an Admin releases the held set once. The daily data health check turns Unhealthy after three anomalous days, then every data-out channel plans and reports only until one good day](images/guards-data-health.png)
+![Check, hold and release: a safety check holds, refuses or stops a step that would do damage and records an event; the next good run clears it, or a SuperAdmin releases the held set once. The daily data health check turns Unhealthy after three anomalous days, then every data-out channel plans and reports only until one good day](images/guards-data-health.png)
 
 ## Which checks are on
 
@@ -48,14 +48,20 @@ in *Configuration > Settings > Mail & notifications > Safety-check mails* (by de
 
 | Action | Meaning |
 |---|---|
-| **Release (Admin, once)** | An Admin releases the set the guard held (held vulnerability closes, a held asset-properties collection, or a held CMDB hand-off batch) for that run only. |
-| **Release: load this collection anyway** | An Admin loads a held Risk Analysis collection once, with a reason. It is marked *partial* wherever it is shown. |
+| **Release (SuperAdmin, once)** | A SuperAdmin releases the set the guard held (held vulnerability closes, a held asset-properties collection, or a held CMDB hand-off batch): for the next run only, or until a time of at most 24 hours. |
+| **Release: load this collection anyway** | A SuperAdmin loads a held Risk Analysis collection once. It is marked *partial* wherever it is shown. |
 | **Can't be released: fix the source** | The data itself is wrong. Fix the cause. |
 | **Resolved by the next successful run** | Nothing to release. The next good run clears it. |
 | **Re-run the job** | Start the job again on *Operations > Jobs*. |
 | **Change the setting** | A setting or the licence needs attention. |
 | **Review the result** | Check the result before you trust it. |
 | **Nothing to do** | Information only. |
+
+A release covers exactly the plan you saw: if what is held changed since you opened it, open it again and release it as
+it is now. A held set can be released for 7 days. A reason is optional; left empty, it reads "Released by" and your
+name. Every release is on the audit trail. An Admin sees what is held and can acknowledge the event, but only a
+SuperAdmin releases. When your installation asks for a second person on changes, the release waits on this page until
+another SuperAdmin approves or rejects it.
 
 Every event can be **acknowledged** once you have read it. An acknowledgement also covers later repeats of exactly the
 same event. Acknowledging does not release anything.

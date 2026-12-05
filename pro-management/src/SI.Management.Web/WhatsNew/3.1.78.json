@@ -1,0 +1,13 @@
+{
+  "version": "3.1.78",
+  "date": "2026-12-03",
+  "type": "fix-only",
+  "summary": "A ServiceNow send that stops part-way now sends an alert mail too.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Alert when a send stops part-way",
+      "text": "When ServiceNow starts storing rows empty during a send, SecurityInsight stops it and now sends the alert mail, naming the table and the ServiceNow setting to fix. The rest goes on the next run."
+    }
+  ]
+}

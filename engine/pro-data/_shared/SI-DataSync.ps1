@@ -859,16 +859,20 @@ function Invoke-SIDataSyncCore {
         try { $csRead = Read-SIDataChangedSetMode -Invoke $Invoke } catch { $csRead = $null }
         if ($csRead) {
             $csMode = [string]$csRead.Mode
-            & $info ("what changed: {0} ({1}) -- {2}" -f $csMode, [string]$csRead.Source, $(if ($csMode -eq 'off') { 'every phase is built in full' } else { 'the findings that did not change since the published collection carry its results; checked by a sample every run' }))
-            # 3.1.68 part 2 (RUN-WEIGHT-1): the earlier collections' finding hashes go in idle time (SI-DataSyncIdle.ps1 'old hashes')
-            if ($csMode -ne 'off' -and -not $siOlderInIdle) { Clear-SIDataChangedSetOldHashes -Invoke $Invoke -Log $Log }
+            & $info ("what changed: {0} ({1}) -- {2}" -f $csMode, [string]$csRead.Source, $(switch ($csMode) { 'off' { 'every phase is built in full' } 'shadow' { 'troubleshooting: the Summary groupings are built in full and compared with a build from what changed; the finding views and the findings per CI are always built in full and are no longer compared' } default { 'only the CIs that changed are worked out again for the findings per CI and What changed; the finding views are always built in full' } }))
+            # 2026-12-04 (speed batch A item 1): no run makes finding hashes any more -- every leftover goes in idle time (SI-DataSyncIdle.ps1
+            # 'old hashes', Clear-SIDataChangedSetLeftovers); the run itself removes none
         }
     }
     if (-not $DryRun) { & $vcPhase 'what changed: mode and old hashes' $vcSub.Elapsed.TotalSeconds -1 }
     $siContextChain = {
     if ($viewsReady -eq 1 -and (Get-Command -Name Invoke-SIDataViewContext -ErrorAction SilentlyContinue)) {
-        if ($csMode -ne 'off') { $result['ViewContext'] = Invoke-SIDataViewContext -Invoke $Invoke -DryRun:$DryRun -Log $Log -ChangedSet $csMode -PhaseTime $vcPhase }
-        else { $result['ViewContext'] = Invoke-SIDataViewContext -Invoke $Invoke -DryRun:$DryRun -Log $Log -PhaseTime $vcPhase }
+        # moved on purpose 2026-12-04 (datasync speed batch A, item 1, owner-approved): the prepared view columns are ALWAYS the
+        # full fill -- no finding hashes, no pairs, no carry. Measured at a large install: the build from what changed spent
+        # ~6,000 s on its finding hashes per collection (the hashes were made even when the full fill was chosen) and carried
+        # 4 % of the findings; ~86-96 % of the findings change every run. SI_Data_ChangedSet still drives the phases that do not
+        # hash findings (the findings per CI's staging by changed CIs, What changed); the findings per CI's work rows are full too.
+        $result['ViewContext'] = Invoke-SIDataViewContext -Invoke $Invoke -DryRun:$DryRun -Log $Log -PhaseTime $vcPhase
     }
     }
     . $siContextChain
@@ -922,8 +926,15 @@ function Invoke-SIDataSyncCore {
     # the data sync.
     if ($viewsReady -eq 1 -and (Get-Command -Name Invoke-SIDataSummaryGroups -ErrorAction SilentlyContinue)) {
         # #1218: the shown set = the published collection + the newest kept ones at or before it + the newer ones
-        # 2026-12-01 built from what changed under the run's SI_Data_ChangedSet mode (off = exactly as before)
-        $result['SummaryGroups'] = Invoke-SIDataSummaryGroups -Invoke $Invoke -DryRun:$DryRun -Log $Log -Keep $keepNow -ChangedSet $csMode
+        # moved on purpose 2026-12-04 (datasync speed batch A, owner-approved): the grouped rows are built by the statement of before
+        # (every group, no finding hashes) -- the build from what changed (2026-12-01, -ChangedSet) cost MORE than the full build
+        # at a large install (measured: 5,752 s from what changed against 5,207 s in full for ~800k findings; ~90 % of the
+        # findings' grouped values move every run, so nearly every group was computed again AND the hashes were made and stored).
+        # The same rows either way (SIv3-SummaryGroupsDelta proves the build from what changed equals the full one).
+        # (review 1) SI_Data_ChangedSet = shadow (troubleshooting) keeps its compare: built in full and compared with the build
+        # from what changed, the full rows kept -- exactly as before; on / off = the statement of before
+        if ($csMode -eq 'shadow') { $result['SummaryGroups'] = Invoke-SIDataSummaryGroups -Invoke $Invoke -DryRun:$DryRun -Log $Log -Keep $keepNow -ChangedSet 'shadow' }
+        else { $result['SummaryGroups'] = Invoke-SIDataSummaryGroups -Invoke $Invoke -DryRun:$DryRun -Log $Log -Keep $keepNow }
     }
 
     & $phase 'summary groups'
@@ -1027,7 +1038,7 @@ function Invoke-SIDataSyncCore {
         # #1524 the step says where it is on Operations > Jobs (a plain block: it runs inside the step, which finds $phaseInvoke and
         # Write-SIStepProgress by scope); best effort
         $rtProgress = { param($ph, $d, $t) if (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue) { $null = Write-SIStepProgress -Invoke $phaseInvoke -Job 'asset-datasync' -Phase $ph -Done $d -Total $t -Force } }
-        $result['RemediationTasks'] = Invoke-SIDataRemediationTasks -Invoke $Invoke -DryRun:$DryRun -Log $Log -OnProgress $rtProgress
+        $result['RemediationTasks'] = Invoke-SIDataRemediationTasks -Invoke $Invoke -DryRun:$DryRun -Log $Log -OnProgress $rtProgress -ChangedSet $csMode
     }
     & $phase 'remediation tasks'
     # ---- 4g (2c). #1332 / #1334 THE FINDING HISTORY MODEL (SI_Data_HistoryModel, SI-DataHistory.ps1; OFF by default since 3.1.69, on = a support-only opt-in): after the
@@ -1869,7 +1880,7 @@ function Invoke-SIDataLoadRecommendations {
 #    * per report, what was done is stored (sidata.CollectionReportCarry) and said on the collection (sidata.CollectionPartial,
 #      by 'per report' when every cause of the run's incompleteness is a named report -- the run's own judgement,
 #      sidata.Collection.RaPartialScope; anything else keeps the whole-collection partial mark as before).
-#  The closes act per report too (Resolve-SIReportScopedComplete, asset-cmdb\_shared\SI-VulnDesired.ps1): a report that is
+#  The closes act per report too (Resolve-SIReportScopedComplete, close-loop\_shared\SI-VulnDesired.ps1): a report that is
 #  not complete closes nothing, the complete ones close as usual. A database the updater has not updated yet (no
 #  CarriedFrom column / CollectionReportCarry table) is said once and gets the whole-collection mark as before.
 # =====================================================================================================================

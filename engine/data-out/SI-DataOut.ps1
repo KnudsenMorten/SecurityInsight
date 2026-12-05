@@ -864,7 +864,7 @@ DECLARE @a BINARY(32) = CASE WHEN NULLIF(@AfterId, N'') IS NULL THEN NULL ELSE C
         $head += ("DECLARE @web NVARCHAR(4000) = NULL;`nIF OBJECT_ID('cfg.Setting') IS NOT NULL SET @web = {0};" -f (Get-SIDataOutTaskWebBaseSql)) + "`n"
         if (-not $Links) {
             return $head + @'
-SELECT TOP (CONVERT(int, @Take)) t.CollectionId, CONVERT(varchar(64), t.TaskId, 2) AS TaskHex, t.OwnerKey, t.CiId, t.AssetKey, t.AssetName, t.CmdbId, t.Tier,
+SELECT TOP (CONVERT(int, @Take)) t.CollectionId, CONVERT(varchar(64), t.TaskId, 2) AS TaskHex, t.OwnerKey, t.CiId, {CORR} AS CorrelationId, t.AssetKey, t.AssetName, t.CmdbId, t.Tier,
        t.TaskName, t.Kind, t.Product, t.Vendor, t.Version, t.Application, t.ApplicationPaths, t.Findings, t.Cves, t.HighestSeverity, t.MaxRiskScore,
        t.CiOwner, t.CiDepartment, t.State, t.ClosedWhy, t.ClosedAt, t.FirstSeen, t.LastSeen, t.ChangedAt, t.InThisCollection,
        CONVERT(varchar(64), {HASH}, 2) AS RowHashHex, @run AS SourceRun,
@@ -875,10 +875,10 @@ FROM sidata.RemediationTask AS t
 CROSS APPLY (SELECT @web AS Web) AS wb
 WHERE t.CollectionId = @c AND (@a IS NULL OR t.TaskId > @a)
 ORDER BY t.TaskId;
-'@.Replace('{HASH}', (Get-SIDataOutTaskHashSql)).Replace('{MOREINFO}', (Get-SIDataOutTaskMoreInfoSql))
+'@.Replace('{CORR}', (Get-SIDataOutTaskCorrelationSql)).Replace('{HASH}', (Get-SIDataOutTaskHashSql)).Replace('{MOREINFO}', (Get-SIDataOutTaskMoreInfoSql))
         }
         return $head + @'
-SELECT TOP (CONVERT(int, @Take)) l.CollectionId, CONVERT(varchar(64), l.TaskId, 2) AS TaskHex, l.FindingKey, l.OwnerKey, t.CiId, t.AssetName, l.Cve, l.Title,
+SELECT TOP (CONVERT(int, @Take)) l.CollectionId, CONVERT(varchar(64), l.TaskId, 2) AS TaskHex, l.FindingKey, l.OwnerKey, t.CiId, {CORR} AS CorrelationId, t.AssetName, l.Cve, l.Title,
        l.Severity, l.Version, l.InThisCollection, t.ChangedAt, CONVERT(varchar(64), {HASH}, 2) AS RowHashHex, @run AS SourceRun,
        lf.Cvss, l.RiskScore, l.RiskRating, l.WeightedRisk, lf.HasExploit, lf.SourceFirstDetected, COALESCE(lf.FixDueDate, dst.DueAt) AS FixDueDate, {MOREINFO} AS MoreInfo
 FROM sidata.RemediationTaskFinding AS l
@@ -889,27 +889,27 @@ LEFT JOIN sidata.CiFindingState AS dst ON dst.OwnerKey = l.OwnerKey AND dst.Find
 CROSS APPLY (SELECT @web AS Web) AS wb
 WHERE l.CollectionId = @c AND (@a IS NULL OR l.TaskId > @a OR (l.TaskId = @a AND l.FindingKey > @AfterKey))
 ORDER BY l.TaskId, l.FindingKey;
-'@.Replace('{HASH}', (Get-SIDataOutTaskHashSql -Links)).Replace('{MOREINFO}', (Get-SIDataOutTaskMoreInfoSql -Alias 'l'))
+'@.Replace('{CORR}', (Get-SIDataOutTaskCorrelationSql)).Replace('{HASH}', (Get-SIDataOutTaskHashSql -Links)).Replace('{MOREINFO}', (Get-SIDataOutTaskMoreInfoSql -Alias 'l'))
     }
     if (-not $Links) {
         return $head + @'
-SELECT TOP (CONVERT(int, @Take)) t.CollectionId, CONVERT(varchar(64), t.TaskId, 2) AS TaskHex, t.OwnerKey, t.CiId, t.AssetKey, t.AssetName, t.CmdbId, t.Tier,
+SELECT TOP (CONVERT(int, @Take)) t.CollectionId, CONVERT(varchar(64), t.TaskId, 2) AS TaskHex, t.OwnerKey, t.CiId, {CORR} AS CorrelationId, t.AssetKey, t.AssetName, t.CmdbId, t.Tier,
        t.TaskName, t.Kind, t.Product, t.Vendor, t.Version, t.Application, t.ApplicationPaths, t.Findings, t.Cves, t.HighestSeverity, t.MaxRiskScore,
        t.CiOwner, t.CiDepartment, t.State, t.ClosedWhy, t.ClosedAt, t.FirstSeen, t.LastSeen, t.ChangedAt, t.InThisCollection,
        CONVERT(varchar(64), {HASH}, 2) AS RowHashHex, @run AS SourceRun
 FROM sidata.RemediationTask AS t
 WHERE t.CollectionId = @c AND (@a IS NULL OR t.TaskId > @a)
 ORDER BY t.TaskId;
-'@.Replace('{HASH}', (Get-SIDataOutTaskHashSql))
+'@.Replace('{CORR}', (Get-SIDataOutTaskCorrelationSql)).Replace('{HASH}', (Get-SIDataOutTaskHashSql))
     }
     $head + @'
-SELECT TOP (CONVERT(int, @Take)) l.CollectionId, CONVERT(varchar(64), l.TaskId, 2) AS TaskHex, l.FindingKey, l.OwnerKey, t.CiId, t.AssetName, l.Cve, l.Title,
+SELECT TOP (CONVERT(int, @Take)) l.CollectionId, CONVERT(varchar(64), l.TaskId, 2) AS TaskHex, l.FindingKey, l.OwnerKey, t.CiId, {CORR} AS CorrelationId, t.AssetName, l.Cve, l.Title,
        l.Severity, l.Version, l.InThisCollection, t.ChangedAt, CONVERT(varchar(64), {HASH}, 2) AS RowHashHex, @run AS SourceRun
 FROM sidata.RemediationTaskFinding AS l
 JOIN sidata.RemediationTask AS t ON t.CollectionId = l.CollectionId AND t.TaskId = l.TaskId
 WHERE l.CollectionId = @c AND (@a IS NULL OR l.TaskId > @a OR (l.TaskId = @a AND l.FindingKey > @AfterKey))
 ORDER BY l.TaskId, l.FindingKey;
-'@.Replace('{HASH}', (Get-SIDataOutTaskHashSql -Links))
+'@.Replace('{CORR}', (Get-SIDataOutTaskCorrelationSql)).Replace('{HASH}', (Get-SIDataOutTaskHashSql -Links))
 }
 
 # =====================================================================================================================
@@ -931,6 +931,16 @@ function Get-SIDataOutTaskHashSql {
     param([switch]$Links)
     if ($Links) { return "HASHBYTES('SHA2_256', CONCAT(CONVERT(nvarchar(64), l.TaskId, 2), NCHAR(31), l.FindingKey, NCHAR(31), l.OwnerKey, NCHAR(31), l.Cve, NCHAR(31), l.Title, NCHAR(31), l.Severity, NCHAR(31), l.Version, NCHAR(31), l.InThisCollection))" }
     "HASHBYTES('SHA2_256', t.RowHash + CONVERT(varbinary(max), ISNULL(t.AssetName, N'')))"
+}
+
+function Get-SIDataOutTaskCorrelationSql {
+    <#
+        PURE. 3.1.79 The SQL of u_si_correlation_id on the two remediation task outputs (alias t = sidata.RemediationTask): the
+        task's CI id; a task owned by an asset that is not a CI (no CiId -- its OwnerKey is 'asset:<id>') sends that owner key, as
+        stored, so every row carries a stable, non-blank id (LIVE 2026-12-03: such rows went with a blank id). A CI-owned row is
+        unchanged. The SQL hand-off views state the same text (sql\si-data-schema.sql, vImportRemediationTask / -Finding).
+    #>
+    "COALESCE(NULLIF(t.CiId, N''), t.OwnerKey)"
 }
 
 function Get-SIDataOutTaskSourceRunSql {
@@ -1198,6 +1208,9 @@ function ConvertFrom-SIDataOutTaskRow {
     # every stored time is UTC (datetime2 without a zone): marked so, so its one wire format never depends on the host's zone
     $g = { param($n) if (-not $Row.Contains($n)) { return $null }; $x = $Row[$n]; if ($x -is [System.DBNull]) { $null } elseif ($x -is [datetime]) { [datetime]::SpecifyKind($x, [DateTimeKind]::Utc) } else { $x } }
     $h = [ordered]@{ task_id = ([string](& $g 'TaskHex')).ToLowerInvariant(); si_ci_id = (& $g 'CiId'); si_asset_name = (& $g 'AssetName'); owner_key = (& $g 'OwnerKey') }
+    # 3.1.79: u_si_correlation_id -- the CI id, or the asset's owner key when no CI holds the task (Get-SIDataOutTaskCorrelationSql);
+    # a row read without the column (an older caller) keeps the CI id. si_ci_id stays the CI's: the scope reads it.
+    $h['correlation_id'] = $(if ($Row.Contains('CorrelationId')) { & $g 'CorrelationId' } else { & $g 'CiId' })
     # the row hash and the source run: the SQL the hand-off views use (Get-SIDataOutTaskHashSql / Get-SIDataOutTaskSourceRunSql)
     $rh = & $g 'RowHashHex'; $h['row_hash'] = $(if ($null -ne $rh) { ([string]$rh).ToLowerInvariant() } else { $null }); $h['source_run'] = (& $g 'SourceRun')
     if ($Links) {
@@ -2084,9 +2097,11 @@ function Open-SIDataOutSnowSession {
     # is held and nothing is sent (said). Never the install's own secrets, a switched-off connector or the close-loop's. The
     # data-out connector reaches only the Import Set API: it never writes records directly.
     $sel = [pscustomobject]@{ Entry = $null; Problem = 'the connector registry is not available here -- nothing is sent to ServiceNow'; On = @() }
+    # 3.1.77 review round 2: a list that could not be read is a real failure (never "the install's choice")
+    $listFailed = $false
     if ($Store -and (Get-Command -Name Read-SIConnectorRows -ErrorAction SilentlyContinue)) {
         try { $sel = Select-SISnowDataOutConnector -Rows @(Read-SIConnectorRows -Store $Store) }
-        catch { $sel = [pscustomobject]@{ Entry = $null; Problem = ('the connectors could not be read ({0}) -- nothing is sent to ServiceNow' -f $_.Exception.Message); On = @() } }
+        catch { $listFailed = $true; $sel = [pscustomobject]@{ Entry = $null; Problem = ('the connectors could not be read ({0}) -- nothing is sent to ServiceNow' -f $_.Exception.Message); On = @() } }
     }
     $snowEntry = $sel.Entry
     $s.Connector = $(if ($snowEntry) { [string]$snowEntry.Name } else { '' })
@@ -2115,7 +2130,11 @@ function Open-SIDataOutSnowSession {
     # recorded (cfg.ServiceNowCheck -> Data health, the heartbeat, the daily mail) when there is a connector to check, or two
     # are switched on (a real failure: nothing is sent). No data-out connector switched on is the install's choice: the run
     # holds and says so, and no failed check is recorded (owner: no unnecessary alerts)
-    if ($Store -and ($snowEntry -or @($sel.On).Count -gt 1)) { $null = Write-SISnowCheck -Store $Store -Result $chk -Trigger run -Connector $s.Connector }
+    # the same rule decides the hold alert (Get-SIDataOutSnowHoldAlert): ONLY "the list was read and none is switched on" is the
+    # install's choice (no record, no alert). One switched on that is not valid (Entry $null, On 1), two or more, or a list that
+    # could not be read are real failures: recorded and alerted (3.1.77 review round 2 -- one invalid connector held silently)
+    $s.ConnectorChosen = [bool]($snowEntry -or @($sel.On).Count -ge 1 -or $listFailed)
+    if ($Store -and $s.ConnectorChosen) { $null = Write-SISnowCheck -Store $Store -Result $chk -Trigger run -Connector $s.Connector }
     if ($chk.Hold) { $s.Held = $true; $s.Reason = ('held, nothing was sent -- {0} The rows go on the next run once this is fixed.' -f $chk.Summary) }
     # the writing row: before any data row. It cannot be written -> nothing is sent (data trust: never rows without the marker).
     # Held by the check: writing, then held at the close -- when the status table itself is fine (else nothing can be written).
@@ -2223,10 +2242,12 @@ function Send-SIDataOutSnowPage {
         }
         elseif ($cmp.Hold) {
             # recorded as the run's check (the values that would be cut), as the check before the run would have said it
-            $chk = Invoke-SISnowOutputCheck -Output ([string]$s.Entry.output) -Table $s.Table -Connection $s.Connection -ConnectionProblem $s.ConnProblem -Source $s.Source -Header $s.Header -Rows $rows
+            $chk = Invoke-SISnowOutputCheck -Output ([string]$s.Entry.output) -Table $s.Table -Connection $s.Connection -ConnectionProblem $s.ConnProblem -Source $s.Source -Header $s.Header -Rows $rows -Soft ([string[]]@($s.Soft))
             if ($s.Store) { $null = Write-SISnowCheck -Store $s.Store -Result $chk -Trigger run -Connector $s.Connector }
             $s.Held = $true
-            $what = $(if ($s.Sent -gt 0) { 'nothing more was sent ({0} row(s) were sent before)' -f $s.Sent } else { 'nothing was sent' })
+            # the hold alert names this check's problems (Invoke-SIDataOutSnowHoldGuard)
+            $s.HoldCheck = $(if ($chk.Hold) { $chk } else { [pscustomobject]@{ Summary = ''; Compare = $cmp } })
+            $what =$(if ($s.Sent -gt 0) { 'nothing more was sent ({0} row(s) were sent before)' -f $s.Sent } else { 'nothing was sent' })
             $s.Reason = ('held, {0} -- {1} The rows go on the next run once this is fixed.' -f $what, $(if ($chk.Hold) { $chk.Summary } else { ('{0}: {1}' -f $s.Table, ((@($cmp.Problems) | Select-Object -First 3 | ForEach-Object { $_.Text }) -join '; ')) }))
             return [pscustomobject]@{ Ok = $false; Held = $true; Reason = $s.Reason; Errors = @(); HeldIndex = @() }
         }
@@ -2238,6 +2259,18 @@ function Send-SIDataOutSnowPage {
     if ($s.ContainsKey('NotAccepted')) { $s.NotAccepted += [long]([Math]::Max(0, $rows.Count - [int]$push.Sent)) }
     foreach ($e in @($push.Errors)) { if ($e) { $s.Errors.Add([string]$e) } }
     if ([string]$push.Reason) { $s.PushReason = [string]$push.Reason }
+    # 3.1.78 (a customer, 2026-12-03): the first batch's read-back found the rows EMPTY (the instance maps insertMultiple by
+    # column LABEL) -- the push stops and its batch ends failed; it stays stopped until someone changes the table's mapping in
+    # ServiceNow, so the session names the stop for the push alert (Get-SIDataOutSnowHoldAlert). The page's earlier rows count.
+    if ($push.PSObject.Properties['LandedEmpty'] -and $push.LandedEmpty -and -not ($s.ContainsKey('LandedEmpty') -and $s.LandedEmpty)) {
+        $s.LandedEmpty = [pscustomobject]@{ Column = [string]$push.LandedEmpty.Column; ImportSet = [string]$push.LandedEmpty.ImportSet; SentBefore = [long]$s.Sent }
+    }
+    # 3.1.79 review: the read-back did not find the row we sent by its key while the batch's other rows landed -- the push stops
+    # the same way, and the next run resumes at the same page and reads back the same row: whatever hides it (a business rule or
+    # data policy on the import set table, a trimmed key) stops the push EVERY run. Named for the same push alert.
+    if ($push.PSObject.Properties['ReadBackNotFound'] -and $push.ReadBackNotFound -and -not ($s.ContainsKey('ReadBackNotFound') -and $s.ReadBackNotFound)) {
+        $s.ReadBackNotFound = [pscustomobject]@{ Key = [string]$push.ReadBackNotFound.Key; ImportSet = [string]$push.ReadBackNotFound.ImportSet; SentBefore = [long]$s.Sent }
+    }
     [pscustomobject]@{ Ok = $true; Held = $false; Reason = [string]$push.Reason; Errors = @($push.Errors | Where-Object { $_ }); HeldIndex = $heldIx }
 }
 
@@ -2968,6 +3001,8 @@ function Invoke-SIDataOutSnowContract {
     # #928: the CI push is THE route into the ServiceNow CMDB -- its result feeds the ServiceNow CMDB guard (instance not
     # reachable = halted, rows not accepted = held); a complete batch clears them
     if ($out -eq 'servicenow-ci' -and -not $W.WhatIf) { $null = Invoke-SIDataOutSnowGuards -Session $sn -Complete ([bool]$whole) -Log $W.Log }
+    # owner 2026-12-03: a push held as a whole is told at once (guard event + mail); a push that went through clears it
+    if (-not $W.WhatIf) { $null = Invoke-SIDataOutSnowHoldGuard -Session $sn -Log $W.Log }
     $dw
 }
 
@@ -2993,6 +3028,109 @@ function Invoke-SIDataOutSnowGuards {
         @(Invoke-SIGuardCalls -Calls $calls -Common $Common)
     } catch {
         if ($Log) { & $Log 'WARN' ('the ServiceNow CMDB guard could not be told the push result ({0}) -- the push itself is not affected' -f $_.Exception.Message) }
+        @()
+    }
+}
+
+function Get-SIDataOutSnowHoldAlert {
+    <#
+        PURE. (owner 2026-12-03: a customer's remediation-task pushes were held on every run for a week and nobody was told.)
+        A ServiceNow session after its close -> what the hold alert says: @{ Held (the WHOLE push was held -- by the check
+        before the run or a page check that held the rest of the push; rows held only for a value too long for its column are
+        NOT a whole-push hold: the rest was sent, the run and the check record say so; and NOT when no data-out connector is
+        switched on -- the install's choice, the same rule as the check's record in Open-SIDataOutSnowSession, ConnectorChosen;
+        3.1.78: also a push that STOPPED because the read-back found the rows EMPTY -- a mapping by label, Session.LandedEmpty;
+        3.1.79: or because the row it sent is not in the import set by its key -- Session.ReadBackNotFound);
+        Ok (the push went through: not held, not failed, Pro installed -- an open alert can clear); Subject (the output's label
+        ONLY -- the episode is the output's, so pointing the setting at another table and pushing there clears it); Detail
+        (plain words: the table, what holds it, nothing was sent, the rows go on the next run); HeldCount (rows built and not
+        sent, when known; 0 = not known -- the guard's 'held' is the whole push either way) }.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Session)
+    $s = $Session
+    $label = [string]$s.Entry.label
+    if (-not $label) { $label = [string]$s.Entry.output }
+    $table = [string]$s.Table
+    $notChosen = $s.ContainsKey('ConnectorChosen') -and -not $s.ConnectorChosen
+    $held = [bool]$s.Held -and -not $s.Unavailable -and -not $notChosen
+    # 3.1.78: a push that STOPPED at push time because ServiceNow needs a change -- the read-back found the rows EMPTY (a mapping
+    # by column LABEL the check before the run did not see). Its batch ends failed, not held, but nothing more is sent until
+    # someone changes the table in ServiceNow: the same alert. A transient failure (a timeout, a 5xx) is NOT named here: the
+    # next run retries it without anyone acting.
+    $stop = $(if ($s.ContainsKey('LandedEmpty') -and $s.LandedEmpty -and -not $s.Unavailable -and -not $notChosen) { $s.LandedEmpty } else { $null })
+    # 3.1.79 review: a push that STOPPED because the row we sent is not in the import set by its key (Session.ReadBackNotFound)
+    # -- the next run stops at the same row, so it is the same alert; never a mapping claim.
+    $lost = $(if ($s.ContainsKey('ReadBackNotFound') -and $s.ReadBackNotFound -and -not $s.Unavailable -and -not $notChosen) { $s.ReadBackNotFound } else { $null })
+    # 3.1.77 review round 2 (reviewer R): 'went through' = nothing held, failed or not accepted -- rows ServiceNow refused, an error
+    # of the push or a batch that ended failed never clears an open alert
+    $notAcc = $(if ($s.ContainsKey('NotAccepted')) { [long]$s.NotAccepted } else { 0L })
+    $errN = $(if ($s.ContainsKey('Errors') -and $null -ne $s.Errors) { @($s.Errors).Count } else { 0 })
+    $ok = (-not $s.Held) -and (-not $s.Failed) -and (-not $s.Unavailable) -and $notAcc -eq 0 -and $errN -eq 0 -and ([string]$s.BatchState -ne 'failed')
+    $detail = ''
+    if ($held) {
+        $hc = $(if ($s.ContainsKey('HoldCheck') -and $s.HoldCheck) { $s.HoldCheck } else { $s.Check })
+        $probs = @()
+        if ($hc -and $hc.PSObject.Properties['Compare'] -and $hc.Compare) {
+            $probs = @(@($hc.Compare.Problems) | Where-Object { $_ -and [string]$_.Text } | ForEach-Object { [string]$_.Text })
+        }
+        if ($probs.Count) {
+            $cause = (@($probs) | Select-Object -First 10) -join '; '
+            if ($probs.Count -gt 10) { $cause += (' (and {0} more)' -f ($probs.Count - 10)) }
+        }
+        elseif ($hc -and [string]$hc.Summary) { $cause = [string]$hc.Summary }
+        else { $cause = [string]$s.Reason }
+        $cause = $cause.Trim().TrimEnd('.')
+        $sentBefore = [long]$s.Sent
+        $what = $(if ($sentBefore -gt 0) { 'Nothing more was sent from this output after the first {0} row(s)' -f $sentBefore } else { 'Nothing was sent from this output' })
+        $detail = ('{0}: the push to the ServiceNow Import Set table {1} was held -- {2}. {3}; the rows go on the next run once this is fixed.' -f $label, $(if ($table) { $table } else { '(not set)' }), $cause, $what)
+    }
+    elseif ($stop) {
+        $held = $true
+        $tbl = $(if ($table) { $table } else { '(not set)' })
+        $detail = ('{0}: the push to the ServiceNow Import Set table {1} STOPPED -- the rows reached {1} EMPTY ({2} is blank in import set {3}): ServiceNow matches the rows to the table''s columns by LABEL. In ServiceNow, set REST Insert Multiple (sys_rest_insert_multiple) for {1} to Column mappings = Column name. {4} row(s) were accepted before the stop; nothing more was sent, and the rest goes on the next run once this is fixed.' -f
+                   $label, $tbl, [string]$stop.Column, [string]$stop.ImportSet, [long]$stop.SentBefore)
+    }
+    elseif ($lost) {
+        $held = $true
+        $tbl = $(if ($table) { $table } else { '(not set)' })
+        $detail = ('{0}: the push to the ServiceNow Import Set table {1} STOPPED -- the row SecurityInsight sent ({2}) is not in import set {3}, although the batch''s other rows landed with their values. This is not a column mapping problem. In ServiceNow, check the business rules and data policies on {1} (one that rejects or changes that row) and the length of the key column (a value cut or trimmed no longer matches). {4} row(s) were accepted before the stop; nothing more was sent, and the rest goes on the next run once this is fixed.' -f
+                   $label, $tbl, [string]$lost.Key, [string]$lost.ImportSet, [long]$lost.SentBefore)
+    }
+    $notSent = [long][Math]::Max(0, [long]$s.Delta - [long]$s.Sent)
+    [pscustomobject]@{ Held = $held; Ok = $ok; Subject = $label; Detail = $detail; HeldCount = $(if ($held) { $notSent } else { 0L }) }
+}
+
+function Invoke-SIDataOutSnowHoldGuard {
+    <#
+        THE HOLD ALERT of every ServiceNow output (guard dataout.servicenow.push-held), called after the session is closed on
+        every path that pushes (the contract writer and the plain Import Set writer). A WHOLE push held -> one guard event
+        (Outcome held, Engine data-out, Subject = the output's label, the table and the cause in Detail): run health, the Guards
+        page, the report to Invardia and ONE mail per episode (Send-SIGuardEvent's de-duplication: a held push that stays held
+        is not mailed on every run) to the guard recipients AND SI_ServiceNowHoldMail_To; the report to Invardia says 'held'
+        even when no row count is known (Get-SIGuardWholeStepHolds). No alert when no data-out connector is switched on (the
+        install's choice; two switched on is a real failure and alerts). A push that went through clears an
+        open episode (Invoke-SIGuardCalls -Checked -Complete -> Send-SIGuardClear, How passed); with no open episode nothing is
+        written but the guard's version marker. -Common: the guard calls' shared arguments (tests); default the data-out engine
+        and the Pro settings database. Nothing when the guards are not loaded (a run without them). NEVER throws and never
+        changes the push's result: it is told the result after the push is over.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Session, [scriptblock]$Log, [hashtable]$Common)
+    try {
+        if (-not (Get-Command -Name Invoke-SIGuardCalls -ErrorAction Ignore) -or -not (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore)) { return @() }
+        $a = Get-SIDataOutSnowHoldAlert -Session $Session
+        if (-not $a.Held -and -not $a.Ok) { return @() }   # failed / not installed: not a hold, and not a push that went through
+        if (-not $Common) { $Common = @{ Engine = 'data-out'; Invoke = (Get-SIGuardProInvoke) } }
+        if (-not $Common.ContainsKey('RunId') -and [string]$Session.RunId) { $Common['RunId'] = [string]$Session.RunId }
+        if ($Log -and -not $Common.ContainsKey('Log')) { $Common['Log'] = $Log }
+        $gid = 'dataout.servicenow.push-held'
+        if ($a.Held) {
+            $call = @{ GuardId = $gid; Outcome = 'held'; Subject = $a.Subject; Detail = $a.Detail; HeldCount = [long]$a.HeldCount }
+            return @(Invoke-SIGuardCalls -Calls @($call) -Common $Common)
+        }
+        $checked = @(@{ GuardId = $gid; Subject = $a.Subject; Detail = 'The push to ServiceNow went through again.' })
+        @(Invoke-SIGuardCalls -Calls @() -Common $Common -Checked $checked -Complete $true)
+    } catch {
+        try { if ($Log) { & $Log 'WARN' ('the ServiceNow hold alert could not be raised ({0}) -- the push itself is not affected' -f $_.Exception.Message) } } catch { }
         @()
     }
 }
@@ -3172,9 +3310,17 @@ function Invoke-SIDataOutWriter {
             $sent.Written = [int]$W.SentWritten; $sent.Updated = [int]$W.SentUpdated
         }
         elseif ([string]$Entry.kind -eq 'servicenow-importset') {
-            $sn = Open-SIDataOutSnowSession -Entry $Entry -Header $header -Store $Store -SnowConnect $SnowConnect -Here $PSScriptRoot -RunId $RunId
+            # 3.1.76 (a customer's remediation task pushes held since 27-11): the remediation task outputs come HERE, not through
+            # the contract path -- they get the columns on by default too (-Soft): one the task table does not have is left out
+            # with a warning, never a hold of the whole push (a65990dc7 had passed them only on the contract path)
+            $sn = Open-SIDataOutSnowSession -Entry $Entry -Header $header -Store $Store -SnowConnect $SnowConnect -Here $PSScriptRoot -RunId $RunId -Soft ([string[]]@(Get-SIOutputSoftColumns -Map $Map))
             $W.Target = [string]$sn.Table
             $W.Snow = $sn
+            # #1367 as on the contract path: a column the task table does not have yet is not compared either -- a task whose only
+            # change is a value ServiceNow cannot receive is not sent again; once the column is added, each task goes once with it
+            if ($W.Grain -in 'remediation_task', 'remediation_task_finding' -and $sn -and $sn.ContainsKey('SoftMissing') -and @($sn.SoftMissing).Count) {
+                $W.Volatile = [string[]]@(@($W.Volatile) + @($sn.SoftMissing) | Select-Object -Unique)
+            }
             # the batch every data row names (u_si_batch_id, the remediation task outputs: Set-SIDataOutTaskWire)
             $W.BatchId = [string]$sn.BatchId
             # #912: a run that stopped mid-push never wrote its end row -- what it recorded as sent goes again in THIS batch
@@ -3233,6 +3379,9 @@ function Invoke-SIDataOutWriter {
             }
             Step-SIDataOutProgress -Progress $prog -Phase close
             $dw = Close-SIDataOutSnowSession -Session $sn
+            # owner 2026-12-03 (the remediation task outputs come here): a push held as a whole is told at once (guard event +
+            # mail); a push that went through clears it
+            $null = Invoke-SIDataOutSnowHoldGuard -Session $sn -Log $Log
         }
         else { $dw = [pscustomobject]@{ Ok = $false; Reason = ("the output kind '{0}' is not written here" -f $Entry.kind); Errors = @(); Target = '' } }
 
@@ -3364,7 +3513,9 @@ function Invoke-SIDataOutDestination {
           $Store,
           # tests: { param($connector) } -> a Resolve-SISnowOutputConnection result (default: the real one)
           [scriptblock]$SnowConnect,
-          [int]$SheetRows = 0)
+          [int]$SheetRows = 0,
+          # the columns ON BY DEFAULT (Get-SIOutputSoftColumns): one the table does not have is left out, said -- never a hold
+          [AllowEmptyCollection()][string[]]$Soft = @())
     switch ([string]$Entry.kind) {
         'excel' {
             $dir = $OutputDir
@@ -3387,7 +3538,7 @@ function Invoke-SIDataOutDestination {
             return [pscustomobject]@{ Ok = $true; Reason = ''; Errors = @(); Target = $tg }
         }
         'servicenow-importset' {
-            $sn = Open-SIDataOutSnowSession -Entry $Entry -Header $Header -Store $Store -SnowConnect $SnowConnect -Here $PSScriptRoot
+            $sn = Open-SIDataOutSnowSession -Entry $Entry -Header $Header -Store $Store -SnowConnect $SnowConnect -Here $PSScriptRoot -Soft $Soft
             if (-not $sn.Failed -and -not $sn.Unavailable) { $null = Send-SIDataOutSnowPage -Session $sn -Rows @($Delta) } else { $sn.Delta += @($Delta).Count }
             return (Close-SIDataOutSnowSession -Session $sn)
         }

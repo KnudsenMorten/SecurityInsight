@@ -3,7 +3,7 @@
   "kind": "output-map",
   "id": "servicenow-remediation-task",
   "version": "1.0.0",
-  "description": "ServiceNow remediation tasks (Import Set): one row per CI and task to perform -- the update, the software upgrade (per version; a library bundled in another product: per application, with its paths), the configuration change -- with its counts, highest severity and risk, the CI's owner and department, and its state run to run (open / closed and why). Raw lines, never summarised. The SQL hand-off view snowstage.vImportRemediationTask carries the same columns, the same row hash and source run. Every date UTC 'yyyy-MM-dd HH:mm:ss' (the vulnerable items' format); u_si_cleared names the columns now empty (a reopened task: u_close_reason, u_closed_at); u_source_run = 'si-<collection id>-<yyyyMMddHHmmss>', at most 28 characters. The task's context for a ticket follows (u_what_to_do: for a library bundled in an application, the application to update first, with its version and where it is installed, the library and its CVEs as the reason; the recommended update, the remediation, every CVE id, the risk, the exploit, the end of support, the earliest due date, the CI's type, OS, IP address and environment, what else reported the same weakness, and u_si_more_info: the task's page in SecurityInsight) -- worked out once by the task build; each sent only when the Import Set table has its column (on by default). u_si_context_hash fingerprints the context; u_row_hash keeps its meaning. Key u_si_task_id. Column names are a contract; append only.",
+  "description": "ServiceNow remediation tasks (Import Set): one row per CI and task to perform -- the update, the software upgrade (per version; a library bundled in another product: per application, with its paths), the configuration change -- with its counts, highest severity and risk, the CI's owner and department, and its state run to run (open / closed and why). Raw lines, never summarised. The SQL hand-off view snowstage.vImportRemediationTask carries the same columns, the same row hash and source run. Every date UTC 'yyyy-MM-dd HH:mm:ss' (the vulnerable items' format); u_si_cleared names the columns now empty (a reopened task: u_close_reason, u_closed_at); u_source_run = 'si-<collection id>-<yyyyMMddHHmmss>', at most 28 characters. The task's context for a ticket follows (u_what_to_do: for a library bundled in an application, the application to update first, with its version and where it is installed, the library and its CVEs as the reason; the recommended update, the remediation, every CVE id, the risk, the exploit, the end of support, the earliest due date, the CI's type, OS, IP address and environment, what else reported the same weakness, and u_si_more_info: the task's page in SecurityInsight) -- worked out once by the task build; each sent only when the Import Set table has its column (on by default). u_si_context_hash fingerprints the context; u_row_hash keeps its meaning. Key u_si_task_id. Column names are a contract; append only. u_si_correlation_id is the CI id, or the asset key (asset:<id>) when the task is owned by an asset that is not a CI -- never blank.",
   "grain": "remediation_task",
   "columns": [
     {
@@ -12,7 +12,7 @@
     },
     {
       "target": "u_si_correlation_id",
-      "from": "si_ci_id"
+      "from": "record.correlation_id"
     },
     {
       "target": "u_asset_name",

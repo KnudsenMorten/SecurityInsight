@@ -1,0 +1,13 @@
+{
+  "version": "3.1.76",
+  "date": "2026-12-03",
+  "type": "fix-only",
+  "summary": "Remediation tasks reach ServiceNow again when the task tables lack a new column.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "ServiceNow remediation tasks",
+      "text": "A remediation task table in ServiceNow that lacks a new column no longer holds the whole push. The missing column is left out with a warning, and the tasks and their links are sent, including those held since November."
+    }
+  ]
+}

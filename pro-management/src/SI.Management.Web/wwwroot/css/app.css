@@ -689,7 +689,7 @@ ol.meta-snapshots tr[data-change="removed"] td:nth-child(2) { color: var(--bad, 
   ol.meta-snapshots .table-wrap { max-width: calc(100vw - 4rem); overflow-x: auto; }
 }
 
-/* ---- Get Started (Pages/Admin/GetStarted.cshtml): progress, the step pills, one step card; the menu's red ! ----------
+/* ---- Get Started (Pages/Admin/GetStarted.cshtml): progress, the step pills, one step card; the menu's red count ------
    Pill colours are the status tokens with a label always next to them (a mark + the words for a screen reader). No inline
    style anywhere (the CSP): the bar's width is one of the gs-w-* classes, in steps of 5 %. */
 .gs-count { display: flex; justify-content: space-between; gap: 8px; font-size: .82rem; color: var(--text-secondary); }
@@ -738,7 +738,7 @@ ol.meta-snapshots tr[data-change="removed"] td:nth-child(2) { color: var(--bad, 
 .gs-actions { align-items: center; }
 .gs-actions .gs-recheck { margin-left: auto; }
 .gs-disabled { opacity: .5; cursor: default; pointer-events: none; }
-/* the menu entry and its red ! */
+/* the menu entry and its red count of open required steps (#1549; the same on a phone, where the entry is a full-width row) */
 .nav-getstarted { gap: 6px; }
 .gs-nav-badge {
   display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px;

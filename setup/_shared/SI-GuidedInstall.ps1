@@ -551,6 +551,20 @@ function Resolve-SIInstallDefaultResourceGroup {
     @{ ResourceGroup = $cur; Source = 'new' }
 }
 
+function Get-SIInstallGroupState {
+    <# Review round 2 (item 1): one read of a resource group -> @{ State = exists | missing | unknown; Group; Error }. Only a PLAIN
+       not-found is 'missing' (Test-SISetupNotFoundError); a 403, a 5xx / 429 after the retries, a network error = 'unknown'. #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Name)
+    try {
+        $g = Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzResourceGroup' -Arguments ([ordered]@{ Name = $Name; ErrorAction = 'Stop' })
+        if ($g) { return [pscustomobject]@{ State = 'exists'; Group = $g; Error = '' } }
+        return [pscustomobject]@{ State = 'missing'; Group = $null; Error = '' }
+    } catch {
+        if (Test-SISetupNotFoundError -Text "$($_.Exception.Message)" -ErrorId "$($_.FullyQualifiedErrorId)") { return [pscustomobject]@{ State = 'missing'; Group = $null; Error = '' } }
+        return [pscustomobject]@{ State = 'unknown'; Group = $null; Error = (Protect-SIInstallText "$($_.Exception.Message)") }
+    }
+}
+
 function Resolve-SIInstallEarlierDefaultGroup {
     <#
         Framework section 5.5: an EXISTING install the new default would miss. When the run uses the new default group (rg-si, not
@@ -565,11 +579,23 @@ function Resolve-SIInstallEarlierDefaultGroup {
     if ([string]$n.ResourceGroup -cne 'rg-si') { return $null }
     $old = Get-SIInstallEarlierDefaultResourceGroup -Edition $Ctx.Edition
     $sub = [string]$Ctx.Values['subscriptionId']
-    try {
-        if (Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzResourceGroup' -Arguments ([ordered]@{ Name = $n.ResourceGroup; ErrorAction = 'SilentlyContinue' })) { return $null }
-        if (-not (Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzResourceGroup' -Arguments ([ordered]@{ Name = $old; ErrorAction = 'SilentlyContinue' }))) { return $null }
-        $inRg = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIArmResource' -Arguments ([ordered]@{ ResourceGroupName = $old; SubscriptionId = $sub; ErrorAction = 'SilentlyContinue' }) | Where-Object { $_ })
-    } catch { return $null }
+    # review round 2 (item 1): only a PLAIN not-found means a group is missing; a read that fails otherwise (403, 5xx / 429
+    # after the retries) is UNKNOWN, and a failed listing is never read as "holds nothing of SecurityInsight" -- setup stops
+    # in plain words instead of starting a second install beside one it could not see
+    $unknown = {
+        param([string]$Rg, [string]$Why)
+        throw (New-SIInstallFailure -Message ('The resource group {0} could not be read ({1}), so setup cannot tell whether SecurityInsight is already installed there. Nothing was created.' -f $Rg, $Why) `
+            -ActionText ('Give the account that runs the install Reader (or Contributor) on the subscription, or on the resource group {0}, then run the install command again:' -f $Rg) -Command $Ctx.ResumeCommand)
+    }
+    $gNew = Get-SIInstallGroupState -Ctx $Ctx -Name ([string]$n.ResourceGroup)
+    if ($gNew.State -eq 'unknown') { & $unknown ([string]$n.ResourceGroup) $gNew.Error }
+    if ($gNew.State -eq 'exists') { return $null }
+    $gOld = Get-SIInstallGroupState -Ctx $Ctx -Name $old
+    if ($gOld.State -eq 'unknown') { & $unknown $old $gOld.Error }
+    if ($gOld.State -eq 'missing') { return $null }
+    $inRg = @()
+    try { $inRg = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIArmResource' -Arguments ([ordered]@{ ResourceGroupName = $old; SubscriptionId = $sub; ErrorAction = 'Stop' }) | Where-Object { $_ }) }
+    catch { & $unknown $old ("its resources could not be listed: {0}" -f (Protect-SIInstallText "$($_.Exception.Message)")) }
     $legacy = Get-SISetupNamesFromResourceGroup -ResourceGroupName $old
     $ours = Test-SIInstallHasTodayComponents -InRg $inRg -Legacy $legacy
     if (-not $ours) {
@@ -650,10 +676,10 @@ $script:SIInstallGroupNameTypes = [ordered]@{
 $script:SIInstallGroupNamePrefixes = @{ Workspace = '^log-si'; Dce = '^dce-si'; ContainerEnv = '^cae-si' }
 
 function Select-SIInstallExistingName {
-    <# PURE. Select-SISetupExistingName (setup\_shared\SI-SetupNaming.ps1) with one older name; two or more candidates:
-       none -- the new name is used, preflight checks it. #>
-    param([AllowEmptyCollection()][string[]]$Existing = @(), [string]$Wanted, [string]$Legacy, [string]$Prefix = '^$')
-    Select-SISetupExistingName -Existing $Existing -Wanted $Wanted -Legacy @($Legacy) -Prefix $Prefix
+    <# PURE. Select-SISetupExistingName (setup\_shared\SI-SetupNaming.ps1) with one older name; two or more candidates
+       that no rule tells apart: stops in plain words (framework 12.11d) -- never a new name beside them. #>
+    param([AllowEmptyCollection()][string[]]$Existing = @(), [string]$Wanted, [string]$Legacy, [string]$Prefix = '^$', [string]$Kind = '', [string]$ResourceGroup = '')
+    Select-SISetupExistingName -Existing $Existing -Wanted $Wanted -Legacy @($Legacy) -Prefix $Prefix -Kind $Kind -ResourceGroup $ResourceGroup
 }
 
 function Resolve-SIInstallExistingNames {
@@ -674,17 +700,32 @@ function Resolve-SIInstallExistingNames {
     param([Parameter(Mandatory)]$Ctx)
     $n = $Ctx.Names; $sub = [string]$Ctx.Values['subscriptionId']
     $recorded = $Ctx.Facts['names']
+    # review round 1 (MEDIUM 3): the names an earlier run recorded belong to the resource group it recorded. A run in ANOTHER
+    # group (the customer chose another name, e.g. after a taken name) starts from that group's own names -- so "choose another
+    # resource group name" is true; the earlier group's names are never carried into it.
+    # Review round 2 (item 7): only the GROUP-scoped names are dropped; the tenant-level names (the sign-in app's display name,
+    # the SQL admin group) are the install's in every group and are kept.
+    $recRg = [string](Get-SIInstallProp $recorded 'ResourceGroup')
+    if ($recRg.Trim() -and $recRg.Trim() -ine [string]$n.ResourceGroup) {
+        $keepTenant = [ordered]@{}
+        foreach ($tk in 'WebAppDisplayName', 'SqlAdminGroupDisplayName', 'SqlAdminGroupName', 'SpnDisplayName') { $tv = [string](Get-SIInstallProp $recorded $tk); if ($tv) { $keepTenant[$tk] = $tv } }
+        $recorded = $keepTenant
+    }
     $legacy = Get-SISetupNamesFromResourceGroup -ResourceGroupName $n.ResourceGroup
     if (-not $legacy) { $legacy = Get-SISetupResourceNames -Ring 'prod' -Edition $Ctx.Edition -Hosting 'ca' }
-    $inRg = $null; $readFailed = $false
-    # the resource group's resources, read once (dot-sourced: sets $inRg / $readFailed here)
+    $inRg = $null; $readFailed = $false; $rgSeen = $false; $rgUnknown = $false; $rgObj = $null; $rgUnknownWhy = ''
+    # the resource group's resources, read once (dot-sourced: sets $inRg / $readFailed / $rgSeen / $rgUnknown / $rgObj here)
     $list = {
         if ($null -ne $inRg) { return }
         $inRg = @(); $rgObj = $null
         try {
-            # a new install's group does not exist yet: nothing to keep, and no not-found error to show
-            $rgObj = Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzResourceGroup' -Arguments ([ordered]@{ Name = $n.ResourceGroup; ErrorAction = 'SilentlyContinue' })
+            # a new install's group does not exist yet: nothing to keep. Review round 2 (item 1): only a PLAIN not-found is
+            # "missing" -- a 403 / 5xx / 429 on the group itself is UNKNOWN (never read as missing)
+            $gs = Get-SIInstallGroupState -Ctx $Ctx -Name ([string]$n.ResourceGroup)
+            if ($gs.State -eq 'unknown') { $rgUnknown = $true; $rgUnknownWhy = [string]$gs.Error }
+            $rgObj = $gs.Group
             if ($rgObj) {
+                $rgSeen = $true
                 $errBefore = $global:Error.Count
                 $inRg = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIArmResource' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; SubscriptionId = $sub; ErrorAction = 'SilentlyContinue' }) | Where-Object { $_ })
                 # a swallowed error on an EMPTY answer: the group's contents are unknown, not empty
@@ -693,6 +734,9 @@ function Resolve-SIInstallExistingNames {
         } catch { $inRg = @(); if ($rgObj) { $readFailed = $true } }
     }
     $kept = @()
+    # framework 12.11d GLOBAL-NAME-TOKEN-1: the names with the 6-hex token an install made before 3.1.81 has ($null: no 12-hex token)
+    $short = Get-SISetupShortTokenNames -Names $n
+    $long = [ordered]@{}; foreach ($k in $script:SIInstallGlobalNameTypes.Keys) { $long[$k] = [string]$n[$k] }
     foreach ($k in $script:SIInstallGlobalNameTypes.Keys) {
         if ($k -eq 'SqlServer' -and -not ($Ctx.Data -or $Ctx.Pro)) { continue }
         $rec = [string](Get-SIInstallProp $recorded $k)
@@ -700,8 +744,52 @@ function Resolve-SIInstallExistingNames {
         . $list
         $type = $script:SIInstallGlobalNameTypes[$k]
         $names = @($inRg | Where-Object { [string](Get-SIInstallProp $_ 'ResourceType') -eq $type -or [string](Get-SIInstallProp $_ 'Type') -eq $type } | ForEach-Object { [string](Get-SIInstallProp $_ 'Name') })
-        $pick = Select-SIInstallExistingName -Existing $names -Wanted $n[$k] -Legacy $legacy[$k] -Prefix $script:SIInstallGlobalNamePrefixes[$k]
+        try { $pick = Select-SIInstallExistingName -Existing $names -Wanted $n[$k] -Legacy $legacy[$k] -Prefix $script:SIInstallGlobalNamePrefixes[$k] -Kind $k -ResourceGroup ([string]$n.ResourceGroup) }
+        catch {
+            # review round 2 (item 3): the guided install's own words -- an action and the resume command, not a bare throw
+            if (-not $_.Exception.Data['SISetupNamesAmbiguous']) { throw }
+            throw (New-SIInstallFailure -Message ("{0}" -f ($_.Exception.Message -replace ' Remove \(or move.*$', '')) `
+                -ActionText ('Remove (or move to another resource group) the ones that do not belong to this install -- or, if they are not SecurityInsight''s, choose another resource group name in the wizard -- then run the install command again:') `
+                -Command $Ctx.ResumeCommand)
+        }
         if ($pick) { if ($pick -ne $n[$k]) { $kept += $pick }; $n[$k] = $pick }
+    }
+    # framework 12.11d item 2: an install that already uses a 6-hex token (its recorded token, or a name of its own kept above --
+    # a half-made install of an earlier release) KEEPS it: every name of it not found yet gets that token too, never a
+    # 12-hex name beside its 6-hex ones
+    if ($short) {
+        $recTok = [string](Get-SIInstallProp $recorded 'InstallToken')
+        $uses6 = ($recTok -cmatch '^[0-9a-f]{6}$')
+        # review round 1 (HIGH 1): the resource group EXISTS and nothing is recorded for this install, but what is in it is not
+        # known -- the 12-hex names are NEVER used then (an install of an earlier release in it would get a second set):
+        #   * the read FAILED: setup stops in plain words (it cannot tell whether SecurityInsight is there, nor its names);
+        #   * the read answered an EMPTY group: the 6-hex names (what every earlier release would name it) -- an empty answer
+        #     cannot be told apart from one that hides resources, and the 6-hex names are the install's own if one is there;
+        #     the 6-hex token is the first half of the same hash, so a new install there is still unique per install.
+        $anyRec = @($short.Keys | Where-Object { [string](Get-SIInstallProp $recorded $_) }).Count -gt 0
+        if (-not $anyRec -and ($rgUnknown -or ($rgSeen -and $readFailed))) {
+            # review round 2 (item 1): the group itself could not be read (403, 5xx / 429 after the retries) -- unknown, never "missing"
+            $why = if ($rgUnknown) { 'it could not be read' } else { 'it exists, but what is in it could not be read' }
+            throw (New-SIInstallFailure -Message ('The resource group {0}: {1}, so setup cannot tell whether SecurityInsight is already installed there or which names it uses. Nothing was created.' -f [string]$n.ResourceGroup, $why) `
+                -ActionText ('Give the account that runs the install Reader (or Contributor) on the resource group {0} (Azure portal: the resource group > Access control (IAM) > Add role assignment), then run the install command again:' -f [string]$n.ResourceGroup) `
+                -Command $Ctx.ResumeCommand)
+        }
+        if ($rgSeen -and -not $anyRec -and -not @($inRg).Count) {
+            # review round 2 (item 2): an EMPTY group with nothing recorded gets the 6-hex names ONLY when it carries SecurityInsight's
+            # own group tags (product si: an install of an earlier release made it -- its resources may simply not be listable);
+            # an untagged group someone made ready for the install (#223, the Support app's least-privilege mode) is a NEW install: 12 hex
+            if (Get-SIInstallGroupEdition -Group $rgObj) { $uses6 = $true; $Ctx.Facts['namesShortTokenWhy'] = 'the resource group carries SecurityInsight''s tags and its listing was empty' }
+        }
+        if ($uses6 -and [string]$n['InstallToken'] -cmatch '^[0-9a-f]{12}$' -and -not ([string]$n['InstallToken']).StartsWith($recTok, [StringComparison]::Ordinal)) {
+            # the recorded token came from another install id than today's derivation: the record wins
+            $short = [ordered]@{ StorageAccount = 'stsi{0}' -f $recTok; Acr = 'acrsi{0}' -f $recTok; KeyVault = 'kv-si-{0}' -f $recTok; SqlServer = 'sql-si-{0}' -f $recTok }
+            $n['InstallToken'] = $recTok
+        }
+        if (-not $uses6) { foreach ($k in $short.Keys) { if ([string]$n[$k] -and [string]$n[$k] -ceq [string]$short[$k]) { $uses6 = $true; break } } }
+        if ($uses6) {
+            foreach ($k in $short.Keys) { if ([string]$n[$k] -ceq [string]$long[$k]) { $n[$k] = [string]$short[$k] } }
+            if ([string]$n['InstallToken'] -cmatch '^[0-9a-f]{12}$') { $n['InstallToken'] = ([string]$n['InstallToken']).Substring(0, 6) }
+        }
     }
     # Framework section 5.5 (OPEN-30): the names INSIDE the group that the new install names changed (log-si, dce-si, cae-si). An
     # earlier run's record wins; else the one of that kind already in the group (today's name or an earlier one) -- an
@@ -717,7 +805,7 @@ function Resolve-SIInstallExistingNames {
         $type = $script:SIInstallGroupNameTypes[$k]
         # (the private environment cae-si-private is decided below, never taken as the install's own environment here)
         $names = @($inRg | Where-Object { [string](Get-SIInstallProp $_ 'ResourceType') -eq $type -or [string](Get-SIInstallProp $_ 'Type') -eq $type } | ForEach-Object { [string](Get-SIInstallProp $_ 'Name') } | Where-Object { $_ -cne 'cae-si-private' })
-        $pick = Select-SISetupExistingName -Existing $names -Wanted $n[$k] -Legacy @($legacy[$k]) -Prefix $script:SIInstallGroupNamePrefixes[$k]
+        $pick = Select-SISetupExistingName -Existing $names -Wanted $n[$k] -Legacy @($legacy[$k]) -Prefix $script:SIInstallGroupNamePrefixes[$k] -Kind $k -ResourceGroup ([string]$n.ResourceGroup)
         if ($pick) { if ($pick -ne $n[$k]) { $kept += $pick }; $n[$k] = $pick }
     }
     # #681: an install moved onto private networking (setup\Set-SIPrivateNetworking.ps1) runs in cae-si-private: every later
@@ -747,6 +835,9 @@ function Resolve-SIInstallExistingNames {
             foreach ($dk in 'WebAppDisplayName', 'SqlAdminGroupDisplayName', 'SqlAdminGroupName') { $n[$dk] = [string]$legacy[$dk] }
         }
     }
+    # review round 2 (item 7): the TENANT-level names a run recorded (the sign-in app, the SQL admin group) are the install's in
+    # every resource group -- kept also when the group-scoped names were dropped for another group
+    foreach ($dk in 'WebAppDisplayName', 'SqlAdminGroupDisplayName', 'SqlAdminGroupName') { $rd = [string](Get-SIInstallProp $recorded $dk); if ($rd) { $n[$dk] = $rd } }
     # the kept names, one per pipeline item (callers wrap the call in @())
     @($kept | Select-Object -Unique)
 }
@@ -803,6 +894,148 @@ function Get-SIInstallNameTakenText {
         return ('the {0} name {1} is used by the resource group {2} in this subscription' -f $What, $Name, [string](Get-SIInstallProp @($here)[0] 'ResourceGroupName'))
     }
     'the {0} name {1} is taken by another Azure subscription or tenant ({0} names are unique across all of Azure)' -f $What, $Name
+}
+
+function Test-SIInstallNamesFromInstallId {
+    <# PURE apart from reading $Ctx. Framework 12.11d: are the globally unique names made from an install id of its OWN (Invardia's
+       install id, or -InstallId) -- then another resource group name gives the SAME names. $false when they follow the resource
+       group: the id derived from tenant | subscription | resource group (Get-SISetupDerivedInstallId), SecurityInsight's
+       default id, or the earlier pattern (no install id recorded: the names follow the resource group's name). #>
+    param([Parameter(Mandatory)]$Ctx)
+    $nid = "$(Get-SIInstallProp $Ctx.Names 'NamingInstallId')".Trim()
+    if (-not $nid -or $nid -ieq 'securityinsight') { return $false }
+    $tid = [string]$Ctx.Values['tenantId']; $sub = [string]$Ctx.Values['subscriptionId']
+    if ($tid.Trim() -and $sub.Trim() -and $nid -ieq (Get-SISetupDerivedInstallId -TenantId $tid -SubscriptionId $sub -ResourceGroup ([string]$Ctx.Names.ResourceGroup))) { return $false }
+    $true
+}
+
+function Get-SIInstallNameWayOutText {
+    <# PURE apart from reading $Ctx. Framework 12.11d item 3: the way out when a globally unique name is taken, right for how the
+       names are made. Names that follow the resource group: choose another resource group name (an earlier run's names are
+       recorded for ITS group only, so another group gets its own -- review round 1). Names made from the install's own id
+       (Invardia's): another resource group name gives the same names, so the way out is the earlier holder or a new install id.
+         -DeletedKeyVault   a deleted Key Vault (no purge protection) holds the name: purge it if it is yours;
+         -ProtectedKeyVault a deleted Key Vault WITH purge protection holds it (-ProtectedUntil: its purge date): it cannot be
+                            purged -- never advised;
+         -DeletedUnknown    a create said a deleted vault holds it, purge protection unknown: no purge advice either. #>
+    param([Parameter(Mandatory)]$Ctx, [string]$DeletedKeyVault = '', [string]$ProtectedKeyVault = '', [string]$ProtectedUntil = '', [string]$DeletedUnknown = '')
+    $sub = [string]$Ctx.Values['subscriptionId']
+    $lead = ''
+    if ($DeletedKeyVault) { $lead = "Purge the deleted Key Vault $DeletedKeyVault if it is yours (Azure portal: Key vaults > Manage deleted vaults > subscription $sub > $DeletedKeyVault > Purge). " }
+    elseif ($ProtectedKeyVault) { $lead = ("The deleted Key Vault {0} has purge protection: it cannot be purged and keeps its name{1}. " -f $ProtectedKeyVault, $(if ($ProtectedUntil) { " until $ProtectedUntil" } else { ' until its retention ends' })) }
+    elseif ($DeletedUnknown) { $lead = ("A deleted Key Vault holds the name {0}. If it was this install's own, run the install command again: setup recovers it with its keys and secrets. " -f $DeletedUnknown) }
+    $or = [bool]($DeletedKeyVault -or $DeletedUnknown)
+    if (Test-SIInstallNamesFromInstallId -Ctx $Ctx) {
+        $nid = "$(Get-SIInstallProp $Ctx.Names 'NamingInstallId')".Trim()
+        return ($lead + ("These names are made from this install's id ({0}), so another resource group name gives the same names. The name is held by an earlier install made with the same install id (in another subscription or tenant, or deleted but still holding the name): remove it there if it is yours, or start a new install on the installation page, which gives a new install id and new names. Then run the install command again:" -f $nid))
+    }
+    $lead + $(if ($or) { 'Or choose' } else { 'Choose' }) + ' another resource group name in the wizard: these names are made from it, so they all follow it. Then run the install command again:'
+}
+
+# review rounds 1 + 2 (LOW): the name-conflict answers of each create, per Microsoft Learn's error-code references -- each a
+# regex over the error text; only these count:
+#   storage    StorageAccountAlreadyTaken ("The storage account named X is already taken."), StorageAccountInAnotherResourceGroup
+#              ("The account X is already in another resource group in this subscription.")
+#   Key Vault  VaultAlreadyExists ("The vault name 'X' is already in use. ..."); the SOFT-DELETED case is ConflictError with
+#              "soft delete" / "deleted state" in its message (it names no vault: the one vault the install creates is meant)
+#   registry   the name check's reason AlreadyExists, and "... is already in use" (the create's text). UNVERIFIED (kept, not
+#              documented on Learn as create codes): AlreadyInUse, RegistryNameNotAvailable
+#   SQL        ServerAlreadyExists, NameAlreadyExists (ServerNameAlreadyExists is PostgreSQL's, not Azure SQL's -- dropped)
+$script:SIInstallNameConflictCodes = [ordered]@{
+    StorageAccount = @('\bStorageAccountAlreadyTaken\b', '\bStorageAccountInAnotherResourceGroup\b')
+    KeyVault       = @('\bVaultAlreadyExists\b')
+    Acr            = @('\bAlreadyExists\b', '(?i)\bis already in use\b', '\bAlreadyInUse\b', '\bRegistryNameNotAvailable\b')
+    SqlServer      = @('\bServerAlreadyExists\b', '\bNameAlreadyExists\b')
+}
+$script:SIInstallKvSoftDeletedConflict = '(?s)\bConflictError\b.*(?i:soft[- ]?delet|deleted state)'
+
+function Test-SIInstallNameToken {
+    <# PURE. Does -Text name -Name as a whole token -- not inside a longer name, and not as a segment of a resource id / scope
+       path (a '/' on either side)? Quoted, spaced, or followed by '.' (a DNS name, the end of a sentence) all count. #>
+    param([AllowEmptyString()][string]$Text, [string]$Name)
+    if (-not $Name) { return $false }
+    [regex]::IsMatch("$Text", ('(?<![A-Za-z0-9_/-]){0}(?![A-Za-z0-9_/-])' -f [regex]::Escape($Name)), 'IgnoreCase')
+}
+
+function Get-SIInstallNameConflictFailure {
+    <#
+        PURE apart from reading $Ctx. Framework 12.11d item 3: a CREATE that Azure refused because a globally unique name is
+        taken (or held by a deleted vault) -- caught where the step failed, said in plain words with the way out, never a raw
+        409. Only the real conflict codes of that resource kind (SIInstallNameConflictCodes) AND the kind's exact name as a whole
+        token (never inside a resource id / scope path). -Text: the step's error text. Returns @{ Message; ActionText } or $null.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [AllowEmptyString()][AllowNull()][string]$Text)
+    $t = "$Text"
+    $n = $Ctx.Names
+    $hit = $null
+    $del = ''
+    foreach ($k in $script:SIInstallNameConflictCodes.Keys) {
+        $codes = @($script:SIInstallNameConflictCodes[$k])
+        if (-not @($codes | Where-Object { [regex]::IsMatch($t, $_) }).Count) { continue }
+        if (Test-SIInstallNameToken -Text $t -Name ([string]$n[$k])) { $hit = $k; break }
+    }
+    # the soft-deleted Key Vault: ConflictError + "soft delete" / "deleted state" -- its message names no vault
+    if (-not $hit -and [string]$n['KeyVault'] -and [regex]::IsMatch($t, $script:SIInstallKvSoftDeletedConflict)) { $hit = 'KeyVault'; $del = [string]$n['KeyVault'] }
+    if (-not $hit) { return $null }
+    $what = Get-SISetupKindText -Kind $hit
+    $why = if ($del) { 'a deleted Key Vault still holds it' } else { "it is taken by another resource -- in another resource group, subscription or tenant ($what names are unique across all of Azure)" }
+    @{
+        Message    = ('Azure did not create the {0} {1}: {2}. Nothing else was changed for it.' -f $what, [string]$n[$hit], $why)
+        ActionText = (Get-SIInstallNameWayOutText -Ctx $Ctx -DeletedUnknown $del)
+    }
+}
+
+function Get-SIInstallGlobalNameProblems {
+    <#
+        Reads only. The name checks of preflight-names for the storage account, Key Vault and container registry (the SQL server
+        is checked by the Pro step): for each name NOT in -Skip, it is this install's (found in its resource group), or free, or
+        a problem in plain words. Returns @{ Problems; DeletedKeyVaults; Kept; ProtectedKeyVaults; ProtectedUntil }. Run again by the resource-group step for the
+        names whose resource provider was registered there (framework 12.11d item 3: a taken name is always said, even when
+        preflight could not ask).
+    #>
+    param([Parameter(Mandatory)]$Ctx, [string[]]$Skip = @())
+    $n = $Ctx.Names; $v = $Ctx.Values; $sub = [string]$v['subscriptionId']
+    $problems = @(); $cmds = @(); $keptNames = @(); $prot = @(); $protUntil = ''
+    # storage account
+    $sa = $null
+    if ($Skip -notcontains $n.StorageAccount) { $sa = Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzStorageAccount' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; Name = $n.StorageAccount; ErrorAction = 'SilentlyContinue' }) }
+    if (-not $sa -and $Skip -notcontains $n.StorageAccount) {
+        $av = Invoke-SIInstallAz -Ctx $Ctx -Command 'Test-SIStorageAccountNameAvailability' -Arguments ([ordered]@{ Name = $n.StorageAccount; SubscriptionId = $sub; ErrorAction = 'SilentlyContinue' })
+        if ($av -and -not [bool](Get-SIInstallProp $av 'NameAvailable')) { $problems += (Get-SIInstallNameTakenText -Ctx $Ctx -What 'storage account' -Name $n.StorageAccount -Type $script:SIInstallGlobalNameTypes.StorageAccount) }
+    }
+    # Key Vault (a deleted vault keeps its name until it is purged)
+    $kv = $null
+    if ($Skip -notcontains $n.KeyVault) { $kv = Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIKeyVault' -Arguments ([ordered]@{ VaultName = $n.KeyVault; ErrorAction = 'SilentlyContinue' }) }
+    if ($Skip -contains $n.KeyVault) { }
+    elseif ($kv) {
+        if ([string](Get-SIInstallProp $kv 'ResourceGroupName') -ne $n.ResourceGroup) { $problems += ('the Key Vault name {0} is used by another resource group' -f $n.KeyVault) }
+    } else {
+        $chk = Invoke-SIInstallAz -Ctx $Ctx -Command 'Test-SIKeyVaultNameAvailability' -Arguments ([ordered]@{ Name = $n.KeyVault; SubscriptionId = $sub; ErrorAction = 'SilentlyContinue' })
+        if ($chk -and -not [bool](Get-SIInstallProp $chk 'NameAvailable')) {
+            $deleted = Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIKeyVault' -Arguments ([ordered]@{ VaultName = $n.KeyVault; Location = [string]$v['location']; InRemovedState = $true; ErrorAction = 'SilentlyContinue' })
+            # framework installer rule 11: a re-install RECOVERS the install's own soft-deleted vault (the infrastructure
+            # step; with purge protection it cannot be purged at all) -- only another resource group's deleted vault
+            # still holds the name
+            $delRg = if ([string](Get-SIInstallProp $deleted 'ResourceId') -match '(?i)/resourceGroups/([^/]+)/') { $Matches[1] } else { '' }
+            if ($deleted -and $delRg -and $delRg -eq $n.ResourceGroup) { $keptNames += ('{0} (soft-deleted: it is recovered, with its keys and secrets)' -f $n.KeyVault) }
+            elseif ($deleted -and [bool](Get-SIInstallProp $deleted 'EnablePurgeProtection')) {
+                # review round 1 (LOW 7): purge protection -- it cannot be purged, so purging is never advised
+                $until = "$(Get-SIInstallProp $deleted 'ScheduledPurgeDate')".Trim()
+                $problems += ('a deleted Key Vault with purge protection holds the name {0}{1}' -f $n.KeyVault, $(if ($until) { " until $until" } else { '' }))
+                $prot += $n.KeyVault; if ($until) { $protUntil = $until }
+            }
+            elseif ($deleted) { $problems += ('a deleted Key Vault still holds the name {0}' -f $n.KeyVault); $cmds += $n.KeyVault }
+            else { $problems += (Get-SIInstallNameTakenText -Ctx $Ctx -What 'Key Vault' -Name $n.KeyVault -Type $script:SIInstallGlobalNameTypes.KeyVault) }
+        }
+    }
+    # container registry
+    $acr = $null
+    if ($Skip -notcontains $n.Acr) { $acr = (Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Get-SIContainerRegistry' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; Name = $n.Acr })).Value }
+    if (-not $acr -and $Skip -notcontains $n.Acr) {
+        $chk = (Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Test-SIContainerRegistryName' -Arguments ([ordered]@{ Name = $n.Acr })).Value
+        if ($chk -and -not [bool](Get-SIInstallProp $chk 'nameAvailable')) { $problems += (Get-SIInstallNameTakenText -Ctx $Ctx -What 'container registry' -Name $n.Acr -Type $script:SIInstallGlobalNameTypes.Acr) }
+    }
+    @{ Problems = @($problems); DeletedKeyVaults = @($cmds); Kept = @($keptNames); ProtectedKeyVaults = @($prot); ProtectedUntil = $protUntil }
 }
 
 function Get-SIInstallReaderScopes {
@@ -1851,6 +2084,14 @@ function Invoke-SIInstallStep {
             if ($detail -is [System.Collections.IDictionary]) { $detail['error'] = $full }
         }
         $failMsg = $ex.Message
+        # framework 12.11d item 3: a create Azure refused because a globally unique name is taken (a raw 409 Conflict) is said
+        # in plain words with the way out, whatever the step wrapped it in ("... failed: <Azure's 409 text>"); never over the
+        # name check's own plain message
+        if ($failMsg -notmatch '^(Names:|Azure did not create)') {
+            $nc = $null
+            try { $nc = Get-SIInstallNameConflictFailure -Ctx $Ctx -Text ((@($ex.Message) + @($full)) -join "`n") } catch { $nc = $null }
+            if ($nc) { $failMsg = $nc.Message; $action = [ordered]@{ text = $nc.ActionText; command = $Ctx.ResumeCommand } }
+        }
         # #876: a handed-over token ran out INSIDE the step (whatever the step made of the error): said in one plain line
         $hoExp = [string](Get-Variable -Scope Global -Name SI_SetupHandoffExpired -ValueOnly -ErrorAction Ignore)
         if ($hoExp) {
@@ -2503,39 +2744,12 @@ function Get-SIInstallStepTable {
         if ($unreg -contains 'Microsoft.KeyVault') { $later += $n.KeyVault }
         if ($unreg -contains 'Microsoft.ContainerRegistry') { $later += $n.Acr }
         if (($ctx.Data -or $ctx.Pro) -and $unreg -contains 'Microsoft.Sql') { $later += $n.SqlServer }
-        # storage account
-        $sa = $null
-        if ($later -notcontains $n.StorageAccount) { $sa = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIAzStorageAccount' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; Name = $n.StorageAccount; ErrorAction = 'SilentlyContinue' }) }
-        if (-not $sa -and $later -notcontains $n.StorageAccount) {
-            $av = Invoke-SIInstallAz -Ctx $ctx -Command 'Test-SIStorageAccountNameAvailability' -Arguments ([ordered]@{ Name = $n.StorageAccount; SubscriptionId = $sub; ErrorAction = 'SilentlyContinue' })
-            if ($av -and -not [bool](Get-SIInstallProp $av 'NameAvailable')) { $problems += (Get-SIInstallNameTakenText -Ctx $ctx -What 'storage account' -Name $n.StorageAccount -Type $script:SIInstallGlobalNameTypes.StorageAccount) }
-        }
-        # Key Vault (a deleted vault keeps its name until it is purged)
-        $kv = $null
-        if ($later -notcontains $n.KeyVault) { $kv = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIKeyVault' -Arguments ([ordered]@{ VaultName = $n.KeyVault; ErrorAction = 'SilentlyContinue' }) }
-        if ($later -contains $n.KeyVault) { }
-        elseif ($kv) {
-            if ([string](Get-SIInstallProp $kv 'ResourceGroupName') -ne $n.ResourceGroup) { $problems += ('the Key Vault name {0} is used by another resource group' -f $n.KeyVault) }
-        } else {
-            $chk = Invoke-SIInstallAz -Ctx $ctx -Command 'Test-SIKeyVaultNameAvailability' -Arguments ([ordered]@{ Name = $n.KeyVault; SubscriptionId = $sub; ErrorAction = 'SilentlyContinue' })
-            if ($chk -and -not [bool](Get-SIInstallProp $chk 'NameAvailable')) {
-                $deleted = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIKeyVault' -Arguments ([ordered]@{ VaultName = $n.KeyVault; Location = [string]$v['location']; InRemovedState = $true; ErrorAction = 'SilentlyContinue' })
-                # framework installer rule 11: a re-install RECOVERS the install's own soft-deleted vault (the infrastructure
-                # step; with purge protection it cannot be purged at all) -- only another resource group's deleted vault
-                # still holds the name
-                $delRg = if ([string](Get-SIInstallProp $deleted 'ResourceId') -match '(?i)/resourceGroups/([^/]+)/') { $Matches[1] } else { '' }
-                if ($deleted -and $delRg -and $delRg -eq $n.ResourceGroup) { $keptNames += ('{0} (soft-deleted: it is recovered, with its keys and secrets)' -f $n.KeyVault) }
-                elseif ($deleted) { $problems += ('a deleted Key Vault still holds the name {0}' -f $n.KeyVault); $cmds += $n.KeyVault }
-                else { $problems += (Get-SIInstallNameTakenText -Ctx $ctx -What 'Key Vault' -Name $n.KeyVault -Type $script:SIInstallGlobalNameTypes.KeyVault) }
-            }
-        }
-        # container registry
-        $acr = $null
-        if ($later -notcontains $n.Acr) { $acr = (Invoke-SIInstallArmTry -Ctx $ctx -Command 'Get-SIContainerRegistry' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; Name = $n.Acr })).Value }
-        if (-not $acr -and $later -notcontains $n.Acr) {
-            $chk = (Invoke-SIInstallArmTry -Ctx $ctx -Command 'Test-SIContainerRegistryName' -Arguments ([ordered]@{ Name = $n.Acr })).Value
-            if ($chk -and -not [bool](Get-SIInstallProp $chk 'nameAvailable')) { $problems += (Get-SIInstallNameTakenText -Ctx $ctx -What 'container registry' -Name $n.Acr -Type $script:SIInstallGlobalNameTypes.Acr) }
-        }
+        # framework 12.11d item 3: the names checked later are checked again by the resource-group step once their provider is
+        # registered there (a taken name is said in plain words, never a raw 409 when it is created)
+        $ctx.Facts['namesCheckedLater'] = @($later)
+        # storage account, Key Vault, container registry
+        $g = Get-SIInstallGlobalNameProblems -Ctx $ctx -Skip $later
+        $problems += @($g.Problems); $cmds += @($g.DeletedKeyVaults); $keptNames += @($g.Kept)
         # the existing workspace (v1: in SecurityInsight's resource group)
         if ([string]$v['workspaceMode'] -eq 'existing') {
             $ws = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIAzOperationalInsightsWorkspace' -Arguments ([ordered]@{ ResourceGroupName = $n.WorkspaceResourceGroup; Name = $n.Workspace; ErrorAction = 'SilentlyContinue' })
@@ -2546,9 +2760,10 @@ function Get-SIInstallStepTable {
         }
         if (($ctx.Data -or $ctx.Pro) -and $ctx.ProSteps.Contains('preflight-names-pro')) { $pp = & $ctx.ProSteps['preflight-names-pro'] $ctx; $problems += @($pp) }
         if ($problems.Count) {
+            # framework 12.11d: the way out is right for how the names are made (the resource group, or Invardia's install id)
             throw (New-SIInstallFailure -Message ('Names: {0}.' -f ($problems -join '; ')) `
-                -ActionText $(if ($cmds.Count) { Get-SIInstallPortalText -Kind 'PurgeKeyVault' -Ctx $ctx -Names $cmds } else { 'Choose another resource group name in the wizard: the other names follow it.' }) `
-                -Command $(if ($cmds.Count) { $ctx.ResumeCommand } else { $null }))
+                -ActionText (Get-SIInstallNameWayOutText -Ctx $ctx -DeletedKeyVault $(if ($cmds.Count) { [string]$cmds[0] } else { '' }) -ProtectedKeyVault $(if (@($g.ProtectedKeyVaults).Count) { [string]@($g.ProtectedKeyVaults)[0] } else { '' }) -ProtectedUntil ([string]$g.ProtectedUntil)) `
+                -Command $ctx.ResumeCommand)
         }
         Save-SIInstallNames -Ctx $ctx
         $all = @($n.ResourceGroup, $n.StorageAccount, $n.KeyVault, $n.Acr) + @(if ($ctx.Data -or $ctx.Pro) { $n.SqlServer })
@@ -2695,6 +2910,37 @@ function Get-SIInstallStepTable {
         # most) before the first resource of those providers. A provider still registering then is a WARNING, never a stop:
         # the step that creates its first resource reports the real error if it is still not ready.
         $pending = @(Wait-SIInstallProviderRegistration -Ctx $ctx -ProviderNamespace $reg)
+        # framework 12.11d item 3: preflight could not check these names (their provider was not registered yet) -- now that it
+        # is, they are checked BEFORE anything is created: a taken name stops here in plain words with the way out. A provider
+        # still registering: its create is caught instead (Get-SIInstallNameConflictFailure), never a raw 409.
+        $laterNames = @($ctx.Facts['namesCheckedLater'] | Where-Object { $_ })
+        if ($laterNames.Count) {
+            $nsOf = @{ StorageAccount = 'Microsoft.Storage'; KeyVault = 'Microsoft.KeyVault'; Acr = 'Microsoft.ContainerRegistry'; SqlServer = 'Microsoft.Sql' }
+            $nowOk = @(); $stillLater = @()
+            foreach ($k in $nsOf.Keys) {
+                $nm = [string]$n[$k]
+                if (-not $nm -or $laterNames -notcontains $nm) { continue }
+                if ($pending -contains $nsOf[$k]) { $stillLater += $nm } else { $nowOk += $k }
+            }
+            $problems = @(); $dels = @(); $prot = ''; $protUntil = ''
+            if (@($nowOk | Where-Object { $_ -ne 'SqlServer' }).Count) {
+                $skip = @(foreach ($k in 'StorageAccount', 'KeyVault', 'Acr') { if ($nowOk -notcontains $k) { [string]$n[$k] } })
+                $g = Get-SIInstallGlobalNameProblems -Ctx $ctx -Skip $skip
+                $problems += @($g.Problems); $dels += @($g.DeletedKeyVaults)
+                if (@($g.ProtectedKeyVaults).Count) { $prot = [string]@($g.ProtectedKeyVaults)[0]; $protUntil = [string]$g.ProtectedUntil }
+            }
+            if ($nowOk -contains 'SqlServer' -and ($ctx.Data -or $ctx.Pro) -and $ctx.ProSteps.Contains('preflight-names-pro')) {
+                $ctx.Facts['providersRegisteredNow'] = @(@($ctx.Facts['providersRegisteredNow'] | Where-Object { $_ }) + 'Microsoft.Sql')
+                $problems += @(& $ctx.ProSteps['preflight-names-pro'] $ctx)
+            }
+            $ctx.Facts['namesCheckedLater'] = @($stillLater)
+            if ($problems.Count) {
+                # review round 2 (item 6): precise -- the resource providers may have been registered above, nothing else was made
+                throw (New-SIInstallFailure -Message ('Names: {0}. No Azure resource was created{1}.' -f ($problems -join '; '), $(if ($reg.Count) { ' (only the resource providers this install needs were registered on the subscription)' } else { '' })) `
+                    -ActionText (Get-SIInstallNameWayOutText -Ctx $ctx -DeletedKeyVault $(if ($dels.Count) { [string]$dels[0] } else { '' }) -ProtectedKeyVault $prot -ProtectedUntil $protUntil) `
+                    -Command $ctx.ResumeCommand)
+            }
+        }
         $note = if ($reg.Count) { (' Registered: {0}.' -f (@($reg | Where-Object { $pending -notcontains $_ }) -join ', ')) } else { '' }
         if ($pending.Count) { $note += (' Still registering (Azure finishes it in the background; the install goes on): {0}.' -f ($pending -join ', ')) }
         $state = if ($pending.Count) { 'warning' } else { 'ok' }

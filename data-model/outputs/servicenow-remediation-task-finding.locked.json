@@ -3,7 +3,7 @@
   "kind": "output-map",
   "id": "servicenow-remediation-task-finding",
   "version": "1.0.0",
-  "description": "ServiceNow remediation task links (Import Set): one row per task and finding it resolves (many-to-many: one finding can belong to several tasks). u_source_record_id is the vulnerable item's own record id (<CI key>|<finding>), unchanged. The SQL hand-off view snowstage.vImportRemediationTaskFinding carries the same columns, the same row hash and source run. Every date UTC 'yyyy-MM-dd HH:mm:ss'; u_changed_at is when its task last changed. Each link also carries its finding's CVSS, risk score and rating, weighted risk, exploit, first detection and due date, and u_si_more_info (its task's page in SecurityInsight) -- each sent only when the Import Set table has its column (on by default). Key u_si_task_id + u_vulnerability. Column names are a contract; append only.",
+  "description": "ServiceNow remediation task links (Import Set): one row per task and finding it resolves (many-to-many: one finding can belong to several tasks). u_source_record_id is the vulnerable item's own record id (<CI key>|<finding>), unchanged. The SQL hand-off view snowstage.vImportRemediationTaskFinding carries the same columns, the same row hash and source run. Every date UTC 'yyyy-MM-dd HH:mm:ss'; u_changed_at is when its task last changed. Each link also carries its finding's CVSS, risk score and rating, weighted risk, exploit, first detection and due date, and u_si_more_info (its task's page in SecurityInsight) -- each sent only when the Import Set table has its column (on by default). Key u_si_task_id + u_vulnerability. Column names are a contract; append only. u_si_correlation_id is the CI id, or the asset key (asset:<id>) when the task is owned by an asset that is not a CI -- never blank.",
   "grain": "remediation_task_finding",
   "columns": [
     {
@@ -12,7 +12,7 @@
     },
     {
       "target": "u_si_correlation_id",
-      "from": "si_ci_id"
+      "from": "record.correlation_id"
     },
     {
       "target": "u_vulnerability",

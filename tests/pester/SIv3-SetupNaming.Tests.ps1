@@ -93,12 +93,12 @@ Describe 'globally unique names carry a stable per-subscription suffix (live 202
         $script:SubA = '22222222-2222-2222-2222-222222222222'
         $script:SubB = 'f8de5145-1111-2222-3333-444444444444'
     }
-    It 'the suffix is the first 6 hex of SHA-256(subscription id, lower case): stable, case-insensitive, empty without a subscription' {
+    It 'the suffix is the first 12 hex of SHA-256(subscription id, lower case) (framework 12.11d): stable, case-insensitive, empty without a subscription' {
         $sha = [System.Security.Cryptography.SHA256]::Create()
-        $want = (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:SubA))[0..2] | ForEach-Object { $_.ToString('x2') })); $sha.Dispose()
+        $want = (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:SubA))[0..5] | ForEach-Object { $_.ToString('x2') })); $sha.Dispose()
         Get-SISetupSubscriptionSuffix -SubscriptionId $script:SubA | Should -BeExactly $want
         Get-SISetupSubscriptionSuffix -SubscriptionId (' ' + $script:SubA.ToUpperInvariant() + ' ') | Should -BeExactly $want
-        Get-SISetupSubscriptionSuffix -SubscriptionId $script:SubA | Should -Match '^[0-9a-f]{6}$'
+        Get-SISetupSubscriptionSuffix -SubscriptionId $script:SubA | Should -Match '^[0-9a-f]{12}$'
         Get-SISetupSubscriptionSuffix -SubscriptionId '' | Should -BeExactly ''
         Get-SISetupSubscriptionSuffix -SubscriptionId $script:SubB | Should -Not -Be $want
     }
@@ -107,8 +107,9 @@ Describe 'globally unique names carry a stable per-subscription suffix (live 202
         $b = Get-SISetupResourceNames -Ring prod -Edition pro -Hosting ca -SubscriptionId $script:SubB
         $sfx = Get-SISetupSubscriptionSuffix -SubscriptionId $script:SubA
         $a.SqlServer      | Should -BeExactly ('sql-si-prod-pro-ca-' + $sfx)
-        $a.KeyVault       | Should -BeExactly ('kv-si-prod-pro-ca-' + $sfx)
-        $a.StorageAccount | Should -BeExactly ('stsiprodproca' + $sfx)
+        # 12 hex: kv-si-prod-pro-ca-<12> is longer than 24, so the short form (the label cut, never the suffix)
+        $a.KeyVault       | Should -BeExactly ('kvsiprodproc' + $sfx)
+        $a.StorageAccount | Should -BeExactly ('stsiprodproc' + $sfx)
         $a.Acr            | Should -BeExactly ('acrsiprodproca' + $sfx)
         foreach ($k in 'StorageAccount', 'KeyVault', 'Acr', 'SqlServer') { $a[$k] | Should -Not -Be $b[$k] -Because $k }
         foreach ($k in 'ResourceGroup', 'Workspace', 'Dce', 'ContainerEnv', 'ManagedIdentity', 'SpnDisplayName') { $a[$k] | Should -BeExactly $b[$k] -Because "$k is not a global name" }
@@ -272,8 +273,9 @@ Describe 'server / unattended / container setup: a defaulted storage or registry
     BeforeAll { $script:Sfx = Get-SISetupSubscriptionSuffix -SubscriptionId '11111111-2222-3333-4444-555555555555' }
     It 'a new install (nothing in the group) gets the new suffixed name' {
         $want = Get-SISetupGlobalName -Kind StorageAccount -Label 'prod-community-vm' -Suffix $script:Sfx
-        # stsiprodcommunityvm + 6 hex = 25 > 24: the label is shortened, never the suffix
-        $want | Should -BeExactly ('stsiprodcommunityv' + $script:Sfx)
+        # stsiprodcommunityvm + 12 hex = 31 > 24: the label is shortened, never the suffix (framework 12.11d: 12 hex)
+        $script:Sfx | Should -MatchExactly '^[0-9a-f]{12}$'
+        $want | Should -BeExactly ('stsiprodcomm' + $script:Sfx)
         Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @('stsiprodcommunityvm01') -Existing @() | Should -BeExactly $want
     }
     It 'an existing install keeps the name an earlier release gave it -- pattern group and the customer''s own group' {
@@ -281,10 +283,79 @@ Describe 'server / unattended / container setup: a defaulted storage or registry
         Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted ('stsirgsecurityinsight' + $script:Sfx) -Legacy @('strgsecurityinsightsi') -Existing @('strgsecurityinsightsi', 'customerdata') | Should -BeExactly 'strgsecurityinsightsi'
         Resolve-SISetupDefaultGlobalName -Kind Acr -Wanted ('acrsirgsecurityinsight' + $script:Sfx) -Legacy @('acrrgsecurityinsight') -Existing @('acrrgsecurityinsight') | Should -BeExactly 'acrrgsecurityinsight'
     }
-    It 'the only SecurityInsight-named resource of the kind is kept; a customer''s own resource is never taken over; two candidates: the new name' {
-        Resolve-SISetupDefaultGlobalName -Kind Acr -Wanted 'acrsinew' -Legacy @('acrsiold01') -Existing @('acrsicustomname') | Should -BeExactly 'acrsicustomname'
+    It 'the only SecurityInsight-named resource of the kind is kept; a customer''s own resource is never taken over; two candidates: STOP in plain words (framework 12.11d)' {
+        # scoped review (MEDIUM): only a SecurityInsight-SHAPED name is adopted -- a lone look-alike (acrsicustomname) is not
+        Resolve-SISetupDefaultGlobalName -Kind Acr -Wanted 'acrsinew' -Legacy @('acrsiold01') -Existing @('acrsicustomname') | Should -BeExactly 'acrsinew'
+        Resolve-SISetupDefaultGlobalName -Kind Acr -Wanted 'acrsinew' -Legacy @('acrsiold01') -Existing @('acrsi0a1b2c') | Should -BeExactly 'acrsi0a1b2c'
         Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted 'stsinew' -Legacy @('stsiold01') -Existing @('customerdata') | Should -BeExactly 'stsinew'
-        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted 'stsinew' -Legacy @('stsiold01') -Existing @('stsia', 'stsib') | Should -BeExactly 'stsinew'
+        $err = $null
+        try { $null = Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted 'stsinew' -Legacy @('stsiold01') -Existing @('stsi0a1b2c', 'stsi3d4e5f') -ResourceGroup 'rg-si-prod-community-vm' } catch { $err = $_.Exception.Message }
+        $err | Should -Match 'The resource group rg-si-prod-community-vm holds 2 storage accounts'
+        $err | Should -Match 'stsi0a1b2c, stsi3d4e5f'
+        $err | Should -Match 'if they are not SecurityInsight''s, choose another resource group'
+        $err | Should -Match 'creates nothing'
+    }
+    It 'an existing install with the 6-hex suffix of an earlier release keeps it, even beside another SecurityInsight-looking name (framework 12.11d)' {
+        $s6 = $script:Sfx.Substring(0, 6)
+        $old = Get-SISetupGlobalName -Kind StorageAccount -Label 'prod-community-vm' -Suffix $s6
+        $old | Should -BeExactly ('stsiprodcommunityv' + $s6)
+        $want = Get-SISetupGlobalName -Kind StorageAccount -Label 'prod-community-vm' -Suffix $script:Sfx
+        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @('stsiprodcommunityvm01') -Existing @($old) | Should -BeExactly $old
+        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @('stsiprodcommunityvm01') -Existing @('stsicustomerarchive', $old) | Should -BeExactly $old
+    }
+    It 'review round 2 (item 5): unattended / container -- a half-made 6-hex install keeps its token for the names it does not have yet' {
+        $s6 = $script:Sfx.Substring(0, 6)
+        $lbl = 'prod-community-vm'
+        $def = [ordered]@{
+            StorageAccount = @{ Wanted = (Get-SISetupGlobalName -Kind StorageAccount -Label $lbl -Suffix $script:Sfx); Legacy = @('stsiprodcommunityvm01'); Label = $lbl }
+            Acr            = @{ Wanted = (Get-SISetupGlobalName -Kind Acr -Label $lbl -Suffix $script:Sfx); Legacy = @('acrsiprodcommunityvm01'); Label = $lbl }
+        }
+        $st6 = Get-SISetupGlobalName -Kind StorageAccount -Label $lbl -Suffix $s6
+        $acr6 = Get-SISetupGlobalName -Kind Acr -Label $lbl -Suffix $s6
+        $kv6 = Get-SISetupGlobalName -Kind KeyVault -Label $lbl -Suffix $s6
+        # only the storage account was made (6 hex): the registry gets the 6-hex name too
+        $r = Resolve-SISetupDefaultGlobalNames -Defaults $def -InRg @([pscustomobject]@{ Name = $st6; ResourceType = 'Microsoft.Storage/storageAccounts' })
+        $r.StorageAccount | Should -BeExactly $st6
+        $r.Acr | Should -BeExactly $acr6
+        # only the Key Vault (not a defaulted kind here) carries the 6-hex token: both defaulted names follow it
+        $r2 = Resolve-SISetupDefaultGlobalNames -Defaults $def -InRg @([pscustomobject]@{ Name = $kv6; ResourceType = 'Microsoft.KeyVault/vaults' })
+        $r2.StorageAccount | Should -BeExactly $st6; $r2.Acr | Should -BeExactly $acr6
+        # nothing of the install in the group: the new (12-hex) names; a failed listing: the older names
+        $r3 = Resolve-SISetupDefaultGlobalNames -Defaults $def -InRg @([pscustomobject]@{ Name = 'customerdata'; ResourceType = 'Microsoft.Storage/storageAccounts' })
+        $r3.StorageAccount | Should -BeExactly $def.StorageAccount.Wanted; $r3.Acr | Should -BeExactly $def.Acr.Wanted
+        $r4 = Resolve-SISetupDefaultGlobalNames -Defaults $def -ReadFailed
+        $r4.StorageAccount | Should -BeExactly 'stsiprodcommunityvm01'; $r4.Acr | Should -BeExactly 'acrsiprodcommunityvm01'
+        # no label recorded: the kind keeps the new name (never guessed)
+        $def2 = [ordered]@{ Acr = @{ Wanted = $def.Acr.Wanted; Legacy = @(); Label = '' } }
+        (Resolve-SISetupDefaultGlobalNames -Defaults $def2 -InRg @([pscustomobject]@{ Name = $st6; ResourceType = 'Microsoft.Storage/storageAccounts' })).Acr | Should -BeExactly $def.Acr.Wanted
+    }
+    It 'scoped review (MEDIUM): a real SecurityInsight name beside a look-alike is kept (never a second account); a lone look-alike is not adopted; two real names stop' {
+        $want = 'stsiprodcomm' + $script:Sfx
+        $real = 'stsiprodcommunityvm01'
+        # the real one is not in -Legacy here: it is found by its shape, the look-alike does not hide it
+        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @() -Existing @('stsiemlogs', $real) | Should -BeExactly $real
+        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @() -Existing @($real, 'stsignindata') | Should -BeExactly $real
+        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @() -Existing @('stsi0a1b2c', 'stsiemlogs') | Should -BeExactly 'stsi0a1b2c'
+        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @() -Existing @('stsiemlogs') | Should -BeExactly $want
+        Select-SISetupExistingName -Existing @('kvsitesecrets') -Wanted 'kv-si-x' -Prefix '^(kv-si-|kvsi)' -Kind KeyVault | Should -BeNullOrEmpty
+        { Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @() -Existing @('stsi0a1b2c', 'stsiemlogs', 'stsi3d4e5f') } | Should -Throw '*2 storage accounts*stsi0a1b2c, stsi3d4e5f*'
+        # the in-group kinds keep the earlier rule
+        Select-SISetupExistingName -Existing @('log-si-custom') -Wanted 'log-si' -Prefix '^log-si' -Kind Workspace | Should -BeExactly 'log-si-custom'
+    }
+    It 'review round 2 (item 3): a customer''s stsiem* pair does not stop (not SecurityInsight''s shape) -- the new name' {
+        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted ('stsiprodcomm' + $script:Sfx) -Legacy @('stsiprodcommunityvm01') -Existing @('stsiemlogs', 'stsignindata') | Should -BeExactly ('stsiprodcomm' + $script:Sfx)
+    }
+    It 'review round 1 (MEDIUM 2): the 6-hex name is tested right after the wanted name and BEFORE the older names -- a group holding both keeps the 6-hex one (as 3.1.80 did)' {
+        $s6 = $script:Sfx.Substring(0, 6)
+        $old = Get-SISetupGlobalName -Kind StorageAccount -Label 'prod-community-vm' -Suffix $s6
+        $want = Get-SISetupGlobalName -Kind StorageAccount -Label 'prod-community-vm' -Suffix $script:Sfx
+        foreach ($order in @(@('stsiprodcommunityvm01', $old), @($old, 'stsiprodcommunityvm01'))) {
+            Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @('stsiprodcommunityvm01') -Existing $order | Should -BeExactly $old
+        }
+        # the wanted (12-hex) name itself still comes first
+        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @('stsiprodcommunityvm01') -Existing @('stsiprodcommunityvm01', $old, $want) | Should -BeExactly $want
+        # without a 6-hex name the older one is kept, as before
+        Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted $want -Legacy @('stsiprodcommunityvm01') -Existing @('stsiprodcommunityvm01') | Should -BeExactly 'stsiprodcommunityvm01'
     }
     It 'a group setup could not read keeps the name earlier releases used -- never a second storage account next to an unseen install' {
         Resolve-SISetupDefaultGlobalName -Kind StorageAccount -Wanted 'stsinew' -Legacy @('stsiprodcommunityvm01') -ReadFailed | Should -BeExactly 'stsiprodcommunityvm01'
@@ -307,8 +378,12 @@ Describe 'server / unattended / container setup: a defaulted storage or registry
         $u | Should -Match "_NewGlobalName 'StorageAccount' \`$siPatternLabel \`$saOld"
         $u | Should -Match "_NewGlobalName 'StorageAccount' \(\[string\]\`$cfg\.Resources\.ResourceGroupName\) \`$saOld"
         $u | Should -Match "_NewGlobalName 'Acr' \`$siPatternLabel \`$acrOld"
-        $u | Should -Match 'Resolve-SISetupDefaultGlobalName -Kind \$k -Wanted \$siGlobalDefaults\[\$k\]\.Wanted -Legacy \$siGlobalDefaults\[\$k\]\.Legacy -Existing \$have -ReadFailed:\$siReadFailed'
-        $call = $u.IndexOf('$pick = Resolve-SISetupDefaultGlobalName')
+        $u | Should -Match 'Resolve-SISetupDefaultGlobalNames -Defaults \$siGlobalDefaults -InRg \$siInRg -ReadFailed:\$siReadFailed'
+        $u | Should -Match 'Get-SIAzResourceGroup -Name \$cfg\.Resources\.ResourceGroupName -ErrorAction Stop' -Because 'review round 2: a failed read of the group is never "missing"'
+        $u | Should -Match 'Test-SISetupNotFoundError -Text'
+        $u | Should -Match 'Label = \$saLabel'
+        $u | Should -Match 'Label = \$siPatternLabel'
+        $call = $u.IndexOf('$siPicks = Resolve-SISetupDefaultGlobalNames')
         $call | Should -BeLessThan $u.IndexOf('# Phase 2 -- Infrastructure')
         $call | Should -BeGreaterThan $u.IndexOf('Community flavour -- using this session''s sign-in')
         $u | Should -Match "\('st' \+ \(\(\`$cfg\.Resources\.ResourceGroupName -replace '\[\^a-z0-9\]',''\) \+ 'si'\)\)\.ToLowerInvariant\(\)" -Because 'the name earlier releases derived from the customer''s own group stays the legacy candidate'
@@ -316,8 +391,9 @@ Describe 'server / unattended / container setup: a defaulted storage or registry
     It 'the container setup: an explicit or saved registry name wins; otherwise the group''s existing registry; otherwise the suffixed name' {
         $c = Read-SI 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1'
         $c | Should -Match "_PickName \`$AcrName 'SI_Bootstrap_AcrName' '' ''"
-        $c | Should -Match "Get-SIArmResource -ResourceGroupName \`$ResourceGroupName -ResourceType 'Microsoft\.ContainerRegistry/registries'"   # #521: ARM, not az resource list
-        $c | Should -Match 'Resolve-SISetupDefaultGlobalName -Kind Acr -Wanted \$acrNew -Legacy @\(\$acrOld\) -Existing \$acrHave -ReadFailed:\$acrReadFailed'
+        $c | Should -Match "Get-SIArmResource -ResourceGroupName \`$ResourceGroupName -SubscriptionId \`$SubscriptionId"   # #521: ARM; every resource of the group (round 2: a half-made install's 6-hex token)
+        $c | Should -Match 'Resolve-SISetupDefaultGlobalNames -Defaults \(\[ordered\]@\{ Acr = @\{ Wanted = \$acrNew; Legacy = @\(\$acrOld\)'
+        $c | Should -Match '-InRg \$acrInRg -ReadFailed:\$acrReadFailed'
         $c | Should -Match "\('acr' \+ \(\`$ResourceGroupName -replace '\[\^a-z0-9\]',''\)\)\.ToLowerInvariant\(\)" -Because 'the name earlier releases derived stays the legacy candidate'
     }
 }

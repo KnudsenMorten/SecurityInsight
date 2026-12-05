@@ -118,7 +118,7 @@ public sealed record GetStartedResult(IReadOnlyList<StepState> Steps)
     public int Total => Steps.Count(s => s.Required);
     public int Done => Steps.Count(s => s.Required && s.Done);
     public int Percent => Total == 0 ? 100 : (int)Math.Round(100.0 * Done / Total);
-    /// Required steps a person must do now: the red ! on the menu while this is above 0. A required step that only
+    /// Required steps a person must do now: the red count on the menu (#1549) while this is above 0. A required step that only
     /// waits (the licence being checked) is not one of them.
     public int OpenRequired => Steps.Count(s => s.OpenRequired);
     public bool Ready => OpenRequired == 0;

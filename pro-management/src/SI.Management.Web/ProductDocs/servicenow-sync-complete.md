@@ -20,13 +20,13 @@ a push that stopped halfway.
 ### How a batch works
 
 Each sync sends each output as **one batch**: the configuration items (`servicenow-ci`) first, then the vulnerable items
-(`servicenow-vulnerable-item`). A batch holds the **full current state** of the output's records in scope, each row with
-its `u_action`. Its id, `u_si_batch_id`, has the form `<SecurityInsight run id>:<output>`, for example
+(`servicenow-vulnerable-item`). A batch of these two holds the **full current state** of the output's records in scope,
+each row with its `u_action`. The remediation task outputs (`servicenow-remediation-task`,
+`servicenow-remediation-task-finding`) send the tasks and links whose values changed. A batch's id, `u_si_batch_id`, has the form `<SecurityInsight run id>:<output>`, for example
 `7d1c…e2:servicenow-ci`.
 
 1. **Before the first data row**, SecurityInsight writes a row with `u_si_state` = `writing`.
-2. **Every data row** of the batch, in the CI staging table or the vulnerable item staging table, carries the same
-   `u_si_batch_id`.
+2. **Every data row** of the batch, in the output's staging table, carries the same `u_si_batch_id`.
 3. **After the last data row**, SecurityInsight writes a second row with the same `u_si_batch_id` and the end state:
    `complete`, `failed` or `held`, with the counts per action and the reason.
 
@@ -84,7 +84,7 @@ columns and example rows (`rest/u_si_staging_status.json`).
    SecurityInsight sends. Save.
 4. Add a **REST Insert Multiple** record for the table with **Column mappings = Column name**. SecurityInsight writes
    this table one row at a time, which maps by name; the record keeps it that way.
-5. Give both data staging tables the contract's columns, `u_si_batch_id` among them (see
+5. Give every data staging table the contract's columns, `u_si_batch_id` among them (see
    [The contract's columns](servicenow-columns#the-contracts-columns)).
 6. The integration user needs every role on [Roles of the integration user](servicenow-setup#roles-of-the-integration-user):
    `import_set_loader` and `import_transformer`, `personalize_dictionary`, `import_admin` (it also reads
@@ -111,7 +111,8 @@ cannot be sent.
 | `writing`, then `complete`, mode `test` | A test batch | Never import it. Check its rows by hand |
 | `writing`, then `failed` | Some rows were not accepted; `u_si_failed_rows` and `u_si_reason` say how many and why | Do not import. The records go again in the next batch |
 | `writing`, then `failed`, reason *a later sync started while this batch was still writing* | The batch never ended (for example the job was stopped); the next sync ended it | Do not import |
-| `writing`, then `held` | SecurityInsight stopped before or while sending, for example on a check of your staging table; `u_si_reason` says why | Do not import. What you imported before stays as it is |
+| `writing`, then `held` | SecurityInsight stopped before or while sending, for example on a check of your staging table; `u_si_reason` says why, and an alert mail goes out (see [The hold alert](servicenow-setup#the-hold-alert)) | Do not import. What you imported before stays as it is |
+| `writing`, then `complete`, reason names rows *not in this batch* | Rows with a value longer than its column were held on their own; every other row was accepted | Import the batch. The held rows come once the column is wider |
 | `feedback` | Your import's result for an earlier complete batch, as SecurityInsight read it back | Nothing to import. Check `u_si_import_errors` |
 | No new batch | SecurityInsight did not send this output (no sync, a sync that stopped before it started sending, or a data-health hold) | Nothing to do. What you imported before stays as it is |
 
@@ -204,8 +205,8 @@ and whose `u_si_mode` is not `test` works the same way as the Business Rule.
 ### My transform runs as the rows arrive
 
 Many integrations transform each row as it arrives. That stays safe for row-by-row updates, because every row is matched
-on its key (`u_si_correlation_id`, plus `u_vulnerability` for a vulnerable item), so a row sent twice never makes a
-second record. Two things still need the batch:
+on its key (`u_si_correlation_id`, plus `u_vulnerability` for a vulnerable item; `u_si_task_id` for a remediation task,
+plus `u_vulnerability` for a task link), so a row sent twice never makes a second record. Two things still need the batch:
 
 - **Skip `test` batches**: a row whose `u_si_batch_id` ends in `:test` is never imported.
 - **Every decision that depends on the whole batch** waits for the `complete` row: counts and reports, and anything
@@ -392,7 +393,7 @@ told you left its data; CIs with the class public IP (the CI output sends device
   405, SecurityInsight falls back to one row per call (`POST /api/now/import/<table>`) for the rest. Each staging status
   row is one call.
 - **Calls per sync:** per output, the records in scope divided by 200, rounded up; one read-back after the first call of
-  each page of up to 5,000 records; two calls per status row (the write and its read-back); one or two calls for the
+  each page of up to 5,000 records (the first row SecurityInsight sent, found by its import set and its own key); two calls per status row (the write and its read-back); one or two calls for the
   import result. Example: 30,000 vulnerable items in scope are 150 calls, 6 read-backs and about 8 calls for status rows
   and the import result.
 - **When:** in the Deliver stage of the daily pipeline, at the end of the data sync step.
@@ -403,4 +404,6 @@ told you left its data; CIs with the class public IP (the CI output sends device
   500 is not tried again: it says the request must be fixed. Sending a row twice is safe: your transform coalesces it.
   Your instance's REST rate limits and transaction quota apply.
 - **What a failure looks like:** the batch ends `failed` or `held` in the staging status table, and the run's line on
-  *Configuration > Connectors > Runs* and the step's log say why. The next batch carries every record again.
+  *Configuration > Connectors > Runs* and the step's log say why. The next batch carries every record again. A push
+  held as a whole, or stopped because the rows arrived empty or a sent row cannot be found, also sends the hold alert
+  mail (see [The hold alert](servicenow-setup#the-hold-alert)).

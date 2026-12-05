@@ -2864,6 +2864,10 @@ function Get-RAStreamCiSql {
     # #1116 (c) (SCALE-3 A): the ids and names loaded ONCE into keyed #temp tables (statistics: the plan seeks the CI and link
     # keys by the real number of ids; a table variable is planned as one row), in the database's collation as the table
     # variables were -- the same predicate, the same CIs
+    # 2026-12-03 (Query Store at the internal install: 30 s a call, the planner read every CI for the three-way OR): the CIs
+    # matched are gathered first into #hit, each way by its own seek -- the ids on PK_Ci, the ids on the linked objects
+    # (IX_CiLink_Native), the names on IX_Ci_Name with the same "exactly one current CI has it" test -- then read with the
+    # same lifecycle and document filters, the same columns and the same Stale. The same CIs as the one statement.
     @'
 -- (temp tables named apart from the parameters: T-SQL names are case-insensitive)
 SET NOCOUNT ON;
@@ -2871,16 +2875,21 @@ CREATE TABLE #idList (v nvarchar(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY 
 INSERT #idList (v) SELECT DISTINCT LEFT(value, 450) FROM OPENJSON(@Ids) WHERE value IS NOT NULL AND value <> '';
 CREATE TABLE #nameList (v nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
 INSERT #nameList (v) SELECT DISTINCT LEFT(value, 400) FROM OPENJSON(@Names) WHERE value IS NOT NULL AND value <> '';
+CREATE TABLE #hit (CiId nvarchar(64) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #hit (CiId)
+SELECT c.CiId FROM #idList AS i JOIN sidata.Ci AS c ON c.CiId = i.v
+UNION
+SELECT l.CiId FROM #idList AS i JOIN sidata.CiLink AS l ON l.NativeId = i.v
+UNION
+SELECT c.CiId FROM #nameList AS n JOIN sidata.Ci AS c ON c.Name = n.v COLLATE DATABASE_DEFAULT
+WHERE ISNULL(c.Lifecycle, '') <> 'retired'
+  AND (SELECT COUNT(*) FROM sidata.Ci c2 WHERE c2.Name = c.Name AND ISNULL(c2.Lifecycle, '') <> 'retired') = 1;
 SELECT c.CiId, c.DocJson,
        CASE WHEN NULLIF(c.Lifecycle, '') IS NOT NULL THEN CASE WHEN c.Lifecycle = 'not_seen' THEN 1 ELSE 0 END
             WHEN c.LastSeen IS NOT NULL AND c.LastSeen < DATEADD(day, -CONVERT(int, @StaleDays), SYSUTCDATETIME()) THEN 1 ELSE 0 END AS Stale
-FROM sidata.Ci c
-WHERE ISNULL(c.Lifecycle, '') <> 'retired' AND c.DocJson IS NOT NULL
-  AND (c.CiId IN (SELECT v FROM #idList)
-       OR c.CiId IN (SELECT l.CiId FROM sidata.CiLink l WHERE l.NativeId IN (SELECT v FROM #idList))
-       OR (c.Name IN (SELECT v FROM #nameList)
-           AND (SELECT COUNT(*) FROM sidata.Ci c2 WHERE c2.Name = c.Name AND ISNULL(c2.Lifecycle, '') <> 'retired') = 1));
-DROP TABLE #idList; DROP TABLE #nameList;
+FROM #hit AS h JOIN sidata.Ci c ON c.CiId = h.CiId
+WHERE ISNULL(c.Lifecycle, '') <> 'retired' AND c.DocJson IS NOT NULL;
+DROP TABLE #idList; DROP TABLE #nameList; DROP TABLE #hit;
 '@
 }
 
@@ -2996,7 +3005,7 @@ SELECT k.[key] AS K,
        SUM(CASE k.[type]
              WHEN 0 THEN 0
              WHEN 1 THEN CASE WHEN LEN(TRIM(@ws FROM k.[value])) > 0 THEN 1 ELSE 0 END
-             WHEN 4 THEN CASE WHEN LEN(TRIM(@ws FROM REPLACE(REPLACE(REPLACE(REPLACE(SUBSTRING(k.[value], 2, LEN(k.[value]) - 2), N' ', N''), N'null', N''), N'""', N''), N',', N''))) > 0 THEN 1 ELSE 0 END
+             WHEN 4 THEN CASE WHEN LEN(TRIM(@ws FROM REPLACE(REPLACE(REPLACE(REPLACE(SUBSTRING(k.[value], 2, IIF(LEN(k.[value]) > 2, LEN(k.[value]) - 2, 0)), N' ', N''), N'null', N''), N'""', N''), N',', N''))) > 0 THEN 1 ELSE 0 END
              ELSE 1 END) AS N,
        NULL AS LastId
 FROM @p p CROSS APPLY OPENJSON(p.J) k

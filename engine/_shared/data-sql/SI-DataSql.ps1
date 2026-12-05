@@ -4,7 +4,7 @@
     writes, the daily aggregates and the retention purge, against sql/si-data-schema.sql (schema `sidata`).
 
     ONE SEAM. Every statement goes through -Invoke: a scriptblock (sql, params-hashtable, mode 'reader'|'nonquery'|
-    'scalar') -- the vulnerability target's seam (engine/asset-cmdb/_shared/SI-VulnTarget.ps1), so the tests replace
+    'scalar') -- the vulnerability target's seam (engine/close-loop/_shared/SI-VulnTarget.ps1), so the tests replace
     the database with a fake that records calls. The default opens a connection per call with an Entra token: the
     container job's MANAGED IDENTITY when $global:SI_UseManagedIdentity, else the engine SPN's CERTIFICATE. No SQL
     login, no secret. ONE token per ~45 minutes.
@@ -132,8 +132,10 @@ function New-SIDataSqlInvoke {
         # A STATEMENT that meets one of Azure SQL's platform answers (Test-SISqlStatementTransient: the log not available, a
         # rollback during recovery, a failover, busy, a reset connection, "a severe error occurred") is run again on a NEW
         # connection after a pause (Get-SISqlStatementRetryWaits: 6 more attempts over about 9 minutes, owner 2026-10-29), and
-        # the log says so. Live 2026-10-28: one 9001 here ended a 52-hour data sync. Redoing is safe: those answers roll the
-        # statement back; a reset connection may hide a commit, and every writer of the data sync is checked by its own count
+        # the log says so. Live 2026-10-28: one 9001 here ended a 52-hour data sync. Most of those answers roll the statement
+        # back, but 4083 and a reset connection may hide a COMMIT, so a statement sent here must be safe to run twice (a
+        # 'SET x = x + n' is not, unless it skips by a mark written in its own transaction -- the scoped asset-count deltas,
+        # Get-SIDataScopedStepDoneSql; SIv3-ReplaySafeSql.Tests.ps1 checks every statement); every writer of the data sync is checked by its own count
         # (a collection is complete only when its rows equal the source's; the findings per CI and the key figures are
         # replaced in one checked transaction). NEVER redone: a stream that has handed a row on (it would hand it on twice),
         # an open that failed (Open-SISqlConnectionRetry retried it already), and every other error (a query defect fails on
@@ -2662,18 +2664,56 @@ function Read-SIDataScopedMarks {
     [pscustomobject]$h
 }
 
+function Get-SIDataScopedStepDoneSql {
+    <#
+        PURE. #1538 THE "STEP DONE" MARK of a scoped count update ('Assets = Assets + delta' is not safe to run twice, and the
+        SQL helpers run a statement again after a connection lost after its COMMIT -- Azure SQL 4083). Three pieces for the
+        statement of @CollectionId whose step is the SQL expression -StepExpr (nvarchar(64)):
+          .Declare -- before the transaction: the scope the update is for (the newest MarkedAt and the number of the
+                      collection's sidata.MergeScope rows) and @sdDone = 0;
+          .Check   -- FIRST INSIDE the transaction: @sdDone = 1 when the mark of that step names the same scope (locked);
+          .Write   -- INSIDE the same transaction, after the update: the mark written for that scope.
+        The update runs only when @sdDone = 0. A new merge in the collection changes the scope (a later MarkedAt or more
+        rows), so its update is applied; the marks go with the collection's scope rows (SI-DataScopedRederive.ps1). A
+        database without the mark table (its schema not applied yet) runs the update as before.
+    #>
+    param([Parameter(Mandatory)][string]$StepExpr)
+    [pscustomobject]@{
+        Declare = @"
+DECLARE @sdStep nvarchar(64) = $StepExpr, @sdAt datetime2(3), @sdRows bigint, @sdDone bit = 0, @sdMark bit = 0;
+SELECT @sdAt = MAX(MarkedAt), @sdRows = COUNT_BIG(*) FROM sidata.MergeScope WHERE CollectionId = @CollectionId;
+IF OBJECT_ID('sidata.MergeScopeStepDone') IS NOT NULL SET @sdMark = 1;
+"@
+        Check = @"
+IF @sdMark = 1
+    SELECT @sdDone = 1 FROM sidata.MergeScopeStepDone AS sd WITH (UPDLOCK, HOLDLOCK)
+    WHERE sd.CollectionId = @CollectionId AND sd.Step = @sdStep AND EXISTS (SELECT sd.ScopeMarkedAt, sd.ScopeRows INTERSECT SELECT @sdAt, @sdRows);
+"@
+        Write = @"
+IF @sdMark = 1 AND @sdDone = 0
+BEGIN
+    DELETE FROM sidata.MergeScopeStepDone WHERE CollectionId = @CollectionId AND Step = @sdStep;
+    INSERT sidata.MergeScopeStepDone (CollectionId, Step, ScopeMarkedAt, ScopeRows, DoneAt) VALUES (@CollectionId, @sdStep, @sdAt, @sdRows, SYSUTCDATETIME());
+END;
+"@
+    }
+}
+
 function Get-SIDataFacetScopedDeltaSql {
     <#
         PURE. The facet aggregate (-Counted: its counted twin) of @CollectionId after a merge: every (facet, value) whose
         distinct asset count changed gets Assets + (keys now - keys then) over the affected set; findings, sums and highest
         values stay (the same findings carry each value). The department facet is not touched here (built in full,
         Get-SIDataFacetDepartmentSql). The facts are the full step's own text (Get-SIDataFacetFactsSql) with the same
-        switches. Answers the rows written.
+        switches. #1538: the update and its step-done mark ('facet' / 'facet-counted') in one transaction -- the same
+        statement run again for the same scope changes nothing (Get-SIDataScopedStepDoneSql). Answers the rows written
+        (0 when the mark says it was done).
     #>
     param([switch]$Counted, [switch]$FixColumn, [switch]$Typed)
-    $table = 'FindingFacet'; $where = 'CollectionId = @CollectionId AND AssetKey IN (SELECT a.AssetKey FROM #aff AS a)'
-    if ($Counted) { $table = 'FindingFacetCounted'; $where += ' AND ExemptionId IS NULL' }
+    $table = 'FindingFacet'; $where = 'CollectionId = @CollectionId AND AssetKey IN (SELECT a.AssetKey FROM #aff AS a)'; $step = "N'facet'"
+    if ($Counted) { $table = 'FindingFacetCounted'; $where += ' AND ExemptionId IS NULL'; $step = "N'facet-counted'" }
     $facts = Get-SIDataFacetFactsSql -Where $where -FixColumn:$FixColumn -Typed:$Typed
+    $sd = Get-SIDataScopedStepDoneSql -StepExpr $step
     @"
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
@@ -2686,10 +2726,20 @@ $facts, dd AS (
 INSERT #fd (Facet, Value, Delta)
 SELECT Facet, Value, COUNT(DISTINCT Ak) - COUNT(DISTINCT Bk) FROM dd WHERE Facet <> N'department'
 GROUP BY Facet, Value HAVING COUNT(DISTINCT Ak) <> COUNT(DISTINCT Bk);
-UPDATE t SET Assets = t.Assets + x.Delta
-FROM sidata.$table AS t JOIN #fd AS x ON x.Facet = t.Facet AND x.Value = t.Value
-WHERE t.CollectionId = @CollectionId;
-SELECT @@ROWCOUNT;
+DECLARE @n int = 0;
+$($sd.Declare)
+BEGIN TRAN;
+$($sd.Check)
+IF @sdDone = 0
+BEGIN
+    UPDATE t SET Assets = t.Assets + x.Delta
+    FROM sidata.$table AS t JOIN #fd AS x ON x.Facet = t.Facet AND x.Value = t.Value
+    WHERE t.CollectionId = @CollectionId;
+    SET @n = @@ROWCOUNT;
+END;
+$($sd.Write)
+COMMIT;
+SELECT @n;
 "@
 }
 
@@ -2885,12 +2935,15 @@ function Get-SIDataFindingDailyScopedSql {
     <#
         PURE. The day's totals (-Counted: the counted twins) of @Day ('yyyy-MM-dd') whose collection is @CollectionId, after a
         merge in it: every group (FindingDaily) and every cell of the CUBE (AssetDaily) whose distinct asset count changed gets
-        Assets + (keys now - keys then) over the affected set; findings, sums and highest scores stay. Answers the FindingDaily
-        rows written.
+        Assets + (keys now - keys then) over the affected set; findings, sums and highest scores stay. #1538: both updates and
+        their step-done mark ('daily:<day>' / 'daily-counted:<day>') in one transaction -- the same statement run again for
+        the same scope changes nothing (Get-SIDataScopedStepDoneSql). Answers the FindingDaily rows written (0 when the mark
+        says it was done).
     #>
     param([switch]$Counted)
-    $table = 'FindingDaily'; $assets = 'AssetDaily'; $mark = ''
-    if ($Counted) { $table = 'FindingDailyCounted'; $assets = 'AssetDailyCounted'; $mark = ' AND f.ExemptionId IS NULL' }
+    $table = 'FindingDaily'; $assets = 'AssetDaily'; $mark = ''; $step = "N'daily:' + CONVERT(nvarchar(10), @d, 23)"
+    if ($Counted) { $table = 'FindingDailyCounted'; $assets = 'AssetDailyCounted'; $mark = ' AND f.ExemptionId IS NULL'; $step = "N'daily-counted:' + CONVERT(nvarchar(10), @d, 23)" }
+    $sd = Get-SIDataScopedStepDoneSql -StepExpr $step
     @"
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
@@ -2905,15 +2958,22 @@ SELECT Lc, Tier, Sev, Dom, Rep, COUNT(DISTINCT Ak) - COUNT(DISTINCT Bk) AS Delta
 FROM #x GROUP BY Lc, Tier, Sev, Dom, Rep HAVING COUNT(DISTINCT Ak) <> COUNT(DISTINCT Bk);
 SELECT GROUPING_ID(Tier, Sev, Dom, Rep) AS G, Tier, Sev, Dom, Rep, Lc, COUNT(DISTINCT Ak) - COUNT(DISTINCT Bk) AS Delta INTO #cd
 FROM #x GROUP BY Lc, CUBE (Tier, Sev, Dom, Rep) HAVING COUNT(DISTINCT Ak) <> COUNT(DISTINCT Bk);
+DECLARE @n int = 0;
+$($sd.Declare)
 BEGIN TRAN;
-UPDATE t SET Assets = t.Assets + g.Delta
-FROM sidata.$table AS t JOIN #gd AS g ON EXISTS (SELECT t.Tier, t.Severity, t.SecurityDomain, t.ReportName, t.CiLifecycle INTERSECT SELECT g.Tier, g.Sev, g.Dom, g.Rep, g.Lc)
-WHERE t.[Day] = @d AND t.CollectionId = @CollectionId;
-DECLARE @n int = @@ROWCOUNT;
-IF OBJECT_ID('sidata.$assets') IS NOT NULL
+$($sd.Check)
+IF @sdDone = 0
+BEGIN
     UPDATE t SET Assets = t.Assets + g.Delta
-    FROM sidata.$assets AS t JOIN #cd AS g ON t.GroupingId = g.G AND EXISTS (SELECT t.Tier, t.Severity, t.SecurityDomain, t.ReportName, t.CiLifecycle INTERSECT SELECT g.Tier, g.Sev, g.Dom, g.Rep, g.Lc)
+    FROM sidata.$table AS t JOIN #gd AS g ON EXISTS (SELECT t.Tier, t.Severity, t.SecurityDomain, t.ReportName, t.CiLifecycle INTERSECT SELECT g.Tier, g.Sev, g.Dom, g.Rep, g.Lc)
     WHERE t.[Day] = @d AND t.CollectionId = @CollectionId;
+    SET @n = @@ROWCOUNT;
+    IF OBJECT_ID('sidata.$assets') IS NOT NULL
+        UPDATE t SET Assets = t.Assets + g.Delta
+        FROM sidata.$assets AS t JOIN #cd AS g ON t.GroupingId = g.G AND EXISTS (SELECT t.Tier, t.Severity, t.SecurityDomain, t.ReportName, t.CiLifecycle INTERSECT SELECT g.Tier, g.Sev, g.Dom, g.Rep, g.Lc)
+        WHERE t.[Day] = @d AND t.CollectionId = @CollectionId;
+END;
+$($sd.Write)
 COMMIT;
 SELECT @n;
 "@

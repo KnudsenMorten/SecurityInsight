@@ -1,6 +1,6 @@
 # Remediation tasks
 
-*SecurityInsight Pro.* A remediation task is one thing to do on one asset: install an update, upgrade a piece of
+*Both editions; sending the tasks to ServiceNow or SQL is SecurityInsight Pro.* A remediation task is one thing to do on one asset: install an update, upgrade a piece of
 software, or change a setting. The findings and CVEs the task resolves are listed on it. SecurityInsight works the
 tasks out from every daily run, so you can hand IT operations a list of work instead of a list of findings.
 
@@ -10,13 +10,18 @@ You find them on **Remediations > Tasks per asset**.
 
 - **A security update for the operating system**: one task per update on each asset.
 - **A software upgrade**: one task per product and installed version on each asset. Two versions of the same product
-  on one asset are two tasks.
+  on one asset are two tasks. A vulnerability that names several products gives one task per product and version,
+  each with its own paths. Software found only in the registry shows its registry key as the path.
 - **A library bundled inside another program**: one task per application that bundles it, with every path of that
   copy. The fix comes from the vendor of that application.
 - **A configuration setting**: one task per setting on each asset. The same goes for an Azure recommendation, an
   attack path and an identity rule.
 
 A finding with no known fix gets no task. A task is never named after the asset itself.
+
+A Defender recommendation's task follows Defender's own remediation type, so each task says the kind of work it needs.
+When Defender for Cloud reports *Update &lt;software&gt;* for software whose CVEs are already on the same asset, it
+becomes evidence on those CVE findings (*Also reported by*) instead of a task of its own.
 
 ## Tasks per asset and their findings
 
@@ -82,5 +87,7 @@ matches, and it is then counted over those findings.
 
 ## To ServiceNow
 
-The tasks and their findings can be sent to ServiceNow as two outputs of their own. See [ServiceNow staging tables
-and columns](servicenow-columns).
+The tasks and their findings can be sent to ServiceNow, and to the SQL hand-off, as two outputs of their own. Each task
+carries its full context: what to do first, the detected paths, the recommended update, the CVEs, risk, exploit, due
+date, the asset, *Also reported by*, and a *More info* link to the task's page in SecurityInsight. See [ServiceNow
+staging tables and columns](servicenow-columns).

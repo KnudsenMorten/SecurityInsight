@@ -5,11 +5,21 @@ and how you stay in control.
 
 ## How an install updates itself
 
-Every install has one updater: a Container Apps job (`caj-si-updater`) that runs once a day, at 18:30 in the local time
-of the install's Azure region (Danish time when the region is not known), before the daily pipeline (19:00 in the same
-time zone). It reads the release of **its own update ring** and applies it. Nothing is pushed into your environment: the
-install pulls, checks and applies, with its own identity. See [Releases, rings and waves](releases) for how a release
-travels from ring to ring.
+Every install has one updater: a Container Apps job (`caj-si-updater`) that checks for an update twice a day, at 18:30
+and at 08:30 in the local time of the install's Azure region (Danish time when the region is not known). The 18:30 check
+comes before the daily pipeline (19:00 in the same time zone). The 08:30 check means a release that comes out in the
+evening is installed the next morning; it can install during working hours, and the web app is then briefly unavailable
+while it restarts. A running pipeline run is never stopped: the update waits until the run has ended. The updater reads
+the release of **its own update ring** and applies it. Nothing is pushed into your environment: the install pulls, checks
+and applies, with its own identity. See [Releases, rings and waves](releases) for how a release travels from ring to
+ring.
+
+**Security updates of the images within 15 minutes.** A second schedule of the same updater (`caj-si-image-check`)
+asks every 15 minutes whether your ring has a newer security update of the base images. Such an update is applied at
+once, without stopping a run that is going. A release that changes SecurityInsight's code is never applied by this
+check; it waits for the twice-daily update. Only an update marked urgent for your installation is different: the 15-minute
+check cancels the run that is going, installs the update, reads the new version back and starts a full run. An
+installation whose updates are switched off is not updated and says so.
 
 | | Community | Pro |
 |---|---|---|

@@ -44,10 +44,10 @@ in the install's Key Vault. The jobs read the secret at run time with their own 
 | **Schedules & what runs** | The daily pipeline's start time and time zone. See [The daily pipeline](pipeline). |
 | **Collection scope & limits** | Which devices, identities and subscriptions are included. Optional extra data, such as Defender for Cloud recommendations. Shodan checks of public IP addresses. |
 | **Risk Analysis reports** | Vulnerability (CVE) filters. Which report runs by default and where results are written. Whether the Summary and Detailed reports show the same headline figures. |
-| **AI** | The Azure OpenAI connection, which features use AI, and spending limits. |
+| **AI** | The Azure OpenAI connection, which features use AI, and the AI daily limit. Every AI feature is off until you switch it on, in both editions. The daily limit caps the tokens all engines may use per UTC day (default 200,000); at the limit no more AI requests are sent that day, the runs go on, assets not yet asked are classified by rules only, and the run writes one warning. See [AI in SecurityInsight](ai). |
 | **Departments & owners** | How SecurityInsight finds the department that owns an asset. When open findings count as overdue. See [Departments](departments). |
 | **Connectors & CMDB** | CMDB enrichment, the SQL CMDB connector, and asset tagging. See [CMDB and ServiceNow](cmdb-servicenow). |
-| **Data & retention** | Where each collection's data goes (Log Analytics, JSON, Excel). How long run logs and SecurityInsight data are kept. How exempted findings are counted. |
+| **Data & retention** | Where each collection's data goes (Log Analytics, JSON, Excel). How long run logs and SecurityInsight data are kept, including how many collections keep all their findings (the newest 3 by default; one fewer each run while the database is 70 % full or more, never fewer than 2). How exempted findings are counted. *Keep the finding history* is off by default and is for support only. |
 | **Licence & updates** | The licence and updates from Invardia (see below). |
 | **Sign-in & Azure resources** | The identity the jobs sign in as, the Key Vault, the Log Analytics workspace, storage and container hosting. These are set at install. |
 | **Web app** | The header, the chat, the wall board and number formats. |
@@ -69,16 +69,16 @@ The **Licence** card shows the licence that is installed: customer, edition, val
 | Does not verify | The licence file is damaged or not genuine. |
 | Missing | No licence is installed. |
 
-The updater job checks the licence every night and records what it found. The card shows that record. A second line
+The updater job checks the licence every day and records what it found. The card shows that record. A second line
 shows the state of a renewal request.
 
 The settings on this card:
 
 | Setting | Default | What it does |
 |---|---|---|
-| Automatic licence request | On | Every night the updater job checks the licence. When there is none, it ends within 30 days, or it is in grace, the job asks Invardia for one, checks it and installs it. The result is written to the audit trail and mailed to you. |
+| Automatic licence request | On | Every day the updater job checks the licence. When there is none, it ends within 30 days, or it is in grace, the job asks Invardia for one, checks it and installs it. The result is written to the audit trail and mailed to you. |
 | Licence contact e-mail | Not set | The address Invardia may use about a licence request. |
-| Pro updates from Invardia | On | Every night the updater job asks Invardia for the release approved for this installation's ring, checks its signature and contents, and applies it. If anything fails, the previous version is restored. A release that needs a manual step first is held and shown here. Off = the installation stays on its current version. |
+| Pro updates from Invardia | On | Twice a day (18:30 and 08:30) the updater job asks Invardia for the release approved for this installation's ring, checks its signature and contents, and applies it. If anything fails, the previous version is restored. A release that needs a manual step first is held and shown here. Off = the installation stays on its current version. |
 | Update ring | Not set | Only corrects the ring the header shows. Which ring an installation receives releases on is decided by the update service. |
 | Invardia support link | On | Sends SecurityInsight's health and run results to Invardia support, so support can see problems and updates can roll out: the install's health and one short report per engine run (which engine, whether it ended ok, with warnings or failed, how long it took, and the kind of error). Pro reports are identified by the install's key; secrets are removed before anything is sent. A report that cannot be delivered never fails or slows a run, and is retried next cycle. Off stops ALL reports to Invardia support: health, run results and what update rollout relies on. |
 

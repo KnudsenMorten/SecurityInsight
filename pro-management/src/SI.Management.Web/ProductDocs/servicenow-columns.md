@@ -24,7 +24,9 @@ out: ServiceNow remediation task links Import Set table* and *Data out: ServiceN
 status table must be a table of its own.
 
 The two task outputs are on for every installation that sends to ServiceNow. They send nothing until their table names
-are entered: until then they show as *not set up*, with no error. An admin can switch them off.
+are entered: until then they show as *not set up*, with no error. An admin can switch them off. Their columns are on by
+default too: a task or link column your table does not have yet is left out of the send with a warning, and the rest of
+the row still goes (see [Remediation tasks](#remediation-tasks-vimportremediationtask-task-staging-table)).
 
 *Configuration > Connectors > Fields sent* shows the columns in force for each output (an admin can rename, move or remove
 a content column; the contract's columns are always sent) and offers **ServiceNow schema (JSON)** and **ServiceNow team
@@ -100,7 +102,7 @@ for the first run that creates the tables. The account your MID Server connects 
 
 ### The CI key
 
-`u_si_correlation_id` is SecurityInsight's key for one CI. Coalesce your staging transform on it.
+`u_si_correlation_id` is SecurityInsight's key for one CI. Coalesce your CI and vulnerable item staging transforms on it. Never coalesce the remediation task tables on it: there it is the CI key or the asset key, so a task coalesces on `u_si_task_id` and a task link on `u_si_task_id` + `u_vulnerability` (see [Keys](data-out-contract#keys)).
 
 - **ServiceNow push:** the CI id from SecurityInsight's CI table, minted once per real-world object by the identity
   ledger. `u_id_source` is always `ledger`. It survives re-imaging, a renamed device and a rotated Defender or Entra id.
@@ -283,8 +285,9 @@ Nothing is created from this report. Whether a class may be created is your IRE 
 #### Optional vulnerable item fields
 
 Fourteen more fields can be sent with each vulnerable item. They are off by default. Switch each on under
-*Configuration > Connectors > Fields sent* (or ask your support partner) once your staging table has the column; a field
-your table lacks is left out with one warning per run, and the rest of the row still goes.
+*Configuration > Connectors > Fields sent* (or ask your support partner) once your staging table has the column. A field
+switched on that your table lacks holds the push of this output until the column is added, as any column chosen by an
+admin does (see [What SecurityInsight checks before it sends](servicenow-setup#what-securityinsight-checks-before-it-sends)).
 
 | Column | Meaning |
 |---|---|
@@ -305,13 +308,15 @@ your table lacks is left out with one warning per run, and the rest of the row s
 
 ### Remediation tasks (vImportRemediationTask, task staging table)
 
-One row per CI and task. The key is `u_si_task_id`. A task is sent only when at least one of its findings is a
+One row per CI and task. The key is `u_si_task_id`: coalesce on it, never on `u_si_correlation_id`. A task sent earlier
+for an asset that is not a CI goes once more with the asset key in `u_si_correlation_id` (since version 3.1.79); with
+these keys it updates the record you already have. A task is sent only when at least one of its findings is a
 vulnerable item ServiceNow receives.
 
 | Column | Filled | Meaning |
 |---|---|---|
 | `u_si_task_id` | always | The task's key on this CI |
-| `u_si_correlation_id` | always | The CI key, the same as on the CI rows |
+| `u_si_correlation_id` | always | The CI key, the same as on the CI rows. For a task on an asset that is not a CI, it is the asset key (`asset:<id>`), so the column is never blank |
 | `u_asset_name` | when known | The asset the task is on |
 | `u_cmdb_ci` | when known | The CI's id in your CMDB when SecurityInsight knows it |
 | `u_task` | always | What to do, for example the update or the upgrade with its version |
@@ -330,8 +335,9 @@ vulnerable item ServiceNow receives.
 | `u_action`, `u_si_batch_id`, `u_si_cleared` | | As on the vulnerable items. A reopened task lists `u_close_reason` and `u_closed_at` in `u_si_cleared` |
 
 **The task's context.** So an engineer can act without opening SecurityInsight, every task also carries the columns below.
-Each is sent only when your task staging table has the column: create the ones you want (the connector page's table
-definition lists them with their lengths); a missing one is left out with one warning and never holds the push.
+They are on by default. Each is sent only when your task staging table has the column: create the ones you want (the
+connector page's table definition lists them with their lengths); a missing one is left out with a warning and never
+holds the push.
 `u_row_hash` does not cover them, so adding them changes no record. `u_si_context_hash` changes when the context changes;
 compare it too if your transform skips rows whose `u_row_hash` is unchanged.
 
@@ -357,12 +363,12 @@ compare it too if your transform skips rows whose `u_row_hash` is unchanged.
 
 ### Remediation task links (vImportRemediationTaskFinding, task links staging table)
 
-One row per task and finding it resolves. One finding can belong to several tasks.
+One row per task and finding it resolves. One finding can belong to several tasks. The key is `u_si_task_id` + `u_vulnerability`: coalesce on them, never on `u_si_correlation_id`.
 
 | Column | Filled | Meaning |
 |---|---|---|
 | `u_si_task_id` | always | The task |
-| `u_si_correlation_id` | always | The CI key |
+| `u_si_correlation_id` | always | The CI key, or the asset key (`asset:<id>`) when the task is owned by an asset that is not a CI; never blank |
 | `u_vulnerability` | always | The finding id, as on the vulnerable item |
 | `u_source_record_id` | always | The vulnerable item's own stable id, so the link finds it |
 | `u_cve` | when known | The CVE |
@@ -375,7 +381,9 @@ One row per task and finding it resolves. One finding can belong to several task
 | `u_exploit_available`, `u_first_detected`, `u_due_date` | when known | Whether an exploit is known, when the source first detected it, its fix due date (sent when the table has the column) |
 | `u_si_more_info` | when the web address is set | The page of its task in SecurityInsight (sent when the table has the column) |
 
-Every date is UTC, as on the vulnerable items, and long values are sent whole.
+Every date is UTC, as on the vulnerable items, and long values are sent whole, never cut. A row with a value longer than
+its column in your table is held on its own: the rest of the rows go, the run says which column is too short, and the
+held rows go once the column is wider. The same holds for every ServiceNow output.
 
 ### The contract's columns
 

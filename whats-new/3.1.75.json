@@ -1,0 +1,13 @@
+{
+  "version": "3.1.75",
+  "date": "2026-12-03",
+  "type": "fix-only",
+  "summary": "One more length in the risk analysis is guarded against short values.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "A guarded length",
+      "text": "One more text length in the risk analysis's column count is guarded against short values. Your results do not change."
+    }
+  ]
+}

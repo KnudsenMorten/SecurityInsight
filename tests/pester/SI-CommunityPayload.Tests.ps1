@@ -38,12 +38,30 @@ BeforeAll {
         foreach ($e in $script:Exclude) { if ($r -ieq $e -or $r.StartsWith("$e/", [StringComparison]::OrdinalIgnoreCase)) { return $true } }
         $false
     }
+    # 3.1.73: the same test against a given list (the negative control of the recipe check below)
+    function script:Test-SIExcludedBy([string]$Rel, [string[]]$List) {
+        $r = $Rel.Replace('\', '/').Trim('/')
+        foreach ($e in $List) { if ($r -ieq $e -or $r.StartsWith("$e/", [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+        $false
+    }
+    # 3.1.73: the tracked files of the solution, '/' separated, relative to its root (git when there is one; else the files on disk)
+    function script:Get-SITrackedFiles {
+        $t = @()
+        Push-Location -LiteralPath $script:SIRoot
+        try { $t = @(& git -c core.quotepath=off ls-files 2>$null | Where-Object { $_ }) } catch { $t = @() } finally { Pop-Location }
+        if (-not $t.Count) {
+            $t = @(Get-ChildItem -LiteralPath $script:SIRoot -Recurse -File -Force |
+                Where-Object { $_.FullName -notmatch '[\\/](\.git|bin|obj|node_modules)[\\/]' } |
+                ForEach-Object { $_.FullName.Substring($script:SIRoot.Length + 1).Replace('\', '/') })
+        }
+        @($t | ForEach-Object { "$_".Replace('\', '/') } | Where-Object { Test-Path -LiteralPath (Join-Path $script:SIRoot $_) -PathType Leaf })
+    }
 }
 
 Describe 'every Pro component is excluded from the public payload' {
 
-    It '<_> is in excludePaths' -ForEach @(
-        'launcher/asset-cmdb',
+    It '<_> is excluded by excludePaths' -ForEach @(
+        'launcher/asset-cmdb', 'engine/asset-cmdb',
         'engine/asset-cmdb/Invoke-SICmdb.ps1', 'engine/asset-cmdb/Invoke-SIVulnLoop.ps1',
         'engine/asset-cmdb/Invoke-SICmdbSql.ps1', 'engine/asset-cmdb/Invoke-SICmdbImport.ps1', 'engine/asset-cmdb/_shared/SI-ServiceNowClient.ps1',
         'engine/pro-data/Invoke-SIDepartmentReport.ps1', 'engine/pro-data/Invoke-SIGovernanceMail.ps1', 'engine/pro-data/Invoke-SITaskDigest.ps1',
@@ -51,7 +69,8 @@ Describe 'every Pro component is excluded from the public payload' {
         # the vendor's rights source (role ids, file:line references, review notes) and its review sheet are internal
         'setup/_shared/si-identity-rights.json', 'docs/RIGHTS-REVIEW-DRAFT.md'
     ) {
-        $script:Exclude | Should -Contain $_
+        # 3.1.73: engine/asset-cmdb is ONE folder entry (it covers every file in it), so a file there is excluded by that entry
+        Test-SIExcluded $_ | Should -BeTrue
     }
     It 'no data file under setup/_shared ships with review notes about a check that does not work (public mirror)' {
         $shipped = @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'setup\_shared') -File -Filter '*.json' | Where-Object {
@@ -69,19 +88,27 @@ Describe 'every Pro component is excluded from the public payload' {
         Test-SIExcluded $_ | Should -BeFalse -Because "$_ is the update client both editions run"
     }
 
-    It 'every file under engine/asset-cmdb is listed, except the four helpers the free data sync needs -- a NEW file there never ships by default' {
-        # engine/asset-cmdb is listed file by file since 2026-10-18 (the data sync and the database setup need three of its
-        # helpers in the free version: the completeness verdict, the release store, the vulnerability target's SQL seam and the close guards they load); a folder entry would have kept a new file out by itself, so this does it now.
+    It 'engine/asset-cmdb is excluded as ONE folder entry, and the close-loop helpers both editions load ship from engine/close-loop' {
+        # 3.1.73: engine/asset-cmdb was listed file by file from 2026-10-18 to 3.1.72 (the free data sync, the asset properties,
+        # the database setup and the mail job load some of its helpers), and the list missed the eight shared helpers -- which
+        # Invardia's publish recipe (engine/asset-cmdb/** never public) would strip. The shared helpers moved to engine/close-loop;
+        # engine/asset-cmdb is Pro only and excluded as a folder, so a NEW file there never ships.
         # framework PRO-COMMUNITY-SAME (2026-11-11): the mail job (Invoke-SICloseLoopMail.ps1 + the two mail helpers it loads) ships
         # in both editions -- the free mails go everywhere, its paid kinds ask the licence when it runs
         # (2026-11-16 SI-VulnFast.ps1: SI-VulnDesired.ps1's compiled helper -- loaded by it, so it ships with it)
-        $shared = @('engine/asset-cmdb/_shared/SI-VulnDesired.ps1', 'engine/asset-cmdb/_shared/SI-VulnFast.ps1', 'engine/asset-cmdb/_shared/SI-VulnRelease.ps1', 'engine/asset-cmdb/_shared/SI-VulnTarget.ps1', 'engine/asset-cmdb/_shared/SI-ReconcileGuards.ps1',
-                    'engine/asset-cmdb/Invoke-SICloseLoopMail.ps1', 'engine/asset-cmdb/_shared/SI-CloseLoopMail.ps1', 'engine/asset-cmdb/_shared/SI-ExemptionMail.ps1')
-        $root = Join-Path $script:SIRoot 'engine\asset-cmdb'
-        $unlisted = @(Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object { 'engine/asset-cmdb/' + $_.FullName.Substring($root.Length + 1).Replace('\', '/') } |
-            Where-Object { $shared -notcontains $_ -and -not (Test-SIExcluded $_) })
-        $unlisted | Should -BeNullOrEmpty -Because 'a Pro file under engine/asset-cmdb must be in excludePaths (or be named a shared helper here, on purpose)'
-        foreach ($s in $shared) { Test-SIExcluded $s | Should -BeFalse -Because "$s is loaded by the free data sync / database setup" }
+        $script:Exclude | Should -Contain 'engine/asset-cmdb'
+        @($script:Exclude | Where-Object { $_ -like 'engine/asset-cmdb/*' }) | Should -BeNullOrEmpty -Because 'the folder entry covers every file in it'
+        $shared = @('engine/close-loop/_shared/SI-VulnDesired.ps1', 'engine/close-loop/_shared/SI-VulnFast.ps1', 'engine/close-loop/_shared/SI-VulnRelease.ps1', 'engine/close-loop/_shared/SI-VulnTarget.ps1', 'engine/close-loop/_shared/SI-ReconcileGuards.ps1')
+        foreach ($s in $shared) {
+            Test-Path -LiteralPath (Join-Path $script:SIRoot $s) | Should -BeTrue -Because "$s must exist"
+            Test-SIExcluded $s | Should -BeFalse -Because "$s is loaded by the free data sync / asset properties / database setup"
+        }
+        # Invardia 3.1.73 (rule of 2026-10-03: SecurityInsight Pro sends the close-loop's daily mail): the mail job and its two mail
+        # helpers are PRO -- they stay in engine/asset-cmdb, out of the public payload
+        foreach ($s in 'engine/asset-cmdb/Invoke-SICloseLoopMail.ps1', 'engine/asset-cmdb/_shared/SI-CloseLoopMail.ps1', 'engine/asset-cmdb/_shared/SI-ExemptionMail.ps1') {
+            Test-Path -LiteralPath (Join-Path $script:SIRoot $s) | Should -BeTrue -Because "$s must exist"
+            Test-SIExcluded $s | Should -BeTrue -Because "$s is SecurityInsight Pro (the close-loop mail)"
+        }
     }
     It 'every excludePaths entry still exists -- a renamed Pro folder would otherwise ship' {
         $missing = @($script:Exclude | Where-Object { -not (Test-Path -LiteralPath (Join-Path $script:SIRoot $_)) })
@@ -97,8 +124,8 @@ Describe 'every Pro component is excluded from the public payload' {
         $gated | Should -Not -BeNullOrEmpty
         # SHIPPED on purpose, each with its reason: verification (Community since 2026-10-27, #750 (8)) asks the gate only to
         # SKIP its ServiceNow output check (after Test-Path finds the Pro helper) -- it gates nothing of its own
-        # ...and the mail job (PRO-COMMUNITY-SAME, 2026-11-11) gates only its paid mail kinds; its free mails run in both editions
-        $shippedGateCallers = @('engine\verification\Invoke-SIVerification.ps1', 'engine\asset-cmdb\Invoke-SICloseLoopMail.ps1')
+        # (the mail job is Pro since 3.1.73 -- under the excluded engine/asset-cmdb, so it is no shipped caller any more)
+        $shippedGateCallers = @('engine\verification\Invoke-SIVerification.ps1')
         @($gated | Where-Object { -not (Test-SIExcluded $_) -and $shippedGateCallers -notcontains $_ }) | Should -BeNullOrEmpty
     }
 }
@@ -110,7 +137,7 @@ Describe 'the free version has the database and the web app (owner 2026-10-18, #
         'pro-management/src/SI.Management.Web/Licensing/ProFeatures.cs',
         'sql/si-data-schema.sql', 'sql/si-identity-schema.sql', 'sql/si-pro-settings.sql', 'sql/si-vulnerability-target.sql', 'sql/si-cmdbsync-schema.sql',
         'engine/pro-settings', 'engine/pro-data/Invoke-SIDataSync.ps1', 'engine/pro-data/_shared/SI-DataSync.ps1', 'engine/data-model',
-        'engine/asset-cmdb/_shared/SI-VulnDesired.ps1',
+        'engine/close-loop/_shared/SI-VulnDesired.ps1',
         'setup/_shared/SI-GuidedInstallData.ps1', 'setup/Initialize-SIDataSql.ps1', 'setup/Initialize-SIVulnTargetSql.ps1', 'setup/Import-SIProSettings.ps1',
         'setup/Publish-SITemplates.ps1', 'setup/Install-SIUpdaterJob.ps1',
         'config/settings.catalog.locked.json', 'config/audit-actions.locked.json', 'config/config-entities.locked.json',
@@ -218,8 +245,10 @@ Describe 'no free file loads a Pro file' {
                 $two = if ($parts.Count -ge 2) { $parts[-2] + '/' + $parts[-1] } else { $leaf + '/' }
                 $two; $two.Replace('/', '\')
             }
-        } | Sort-Object -Unique)
-        $skipDirs = '[\\/](internal|logs|output|staging|bin|obj|node_modules)[\\/]'
+        })
+        # 3.1.73: engine/asset-cmdb is ONE folder entry; each of its files stays a term of its own, as when it was listed file by file
+        $terms = @(@($terms) + @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'engine\asset-cmdb') -Recurse -File -Filter '*.ps1' -ErrorAction SilentlyContinue | ForEach-Object Name) | Sort-Object -Unique)
+        $skipDirs ='[\\/](internal|logs|output|staging|bin|obj|node_modules)[\\/]'
         # Free TESTS that check a Pro file only where it exists (Test-Path, then skip). Named one by one:
         # a free ENGINE is never allowed here -- it would have to run without the file.
         $guarded = @(
@@ -413,18 +442,12 @@ Describe 'no free file loads a Pro file' {
         $guarded += 'tests\pester\SIv3-MailSendOnce.Tests.ps1|asset-cmdb'
         foreach ($e in 'SI-CloseLoopMail.ps1', 'SI-ExemptionMail.ps1', 'Invoke-SICloseLoopMail.ps1', 'SI-GovernanceMail.ps1') { $guarded += "tests\pester\SIv3-MailSendOnce.Tests.ps1|$e" }
         $guarded += 'tests\pester\SIv3-KqlError.Tests.ps1|Invoke-SIVulnLoop.ps1'
-        # The four close-loop helpers the free data sync and the database setup load SHIP (engine\asset-cmdb\_shared\
-        # SI-VulnDesired / SI-VulnRelease / SI-VulnTarget / SI-ReconcileGuards); their folder's name is still a Pro term
-        # (launcher/asset-cmdb), so the shipped files that load them by path are named here.
-        $guarded += 'engine\pro-data\Invoke-SIDataSync.ps1|asset-cmdb'
-        $guarded += 'engine\pro-data\_shared\SI-DataCiLifecycle.ps1|asset-cmdb'
-        # #829: the CI build's run-health check loads the shipped helper SI-VulnDesired.ps1 by its path
-        $guarded += 'engine\pro-data\_shared\SI-DataCi.ps1|asset-cmdb'
+        # The close-loop helpers the free data sync, the asset properties and the database setup load SHIP -- since 3.1.73 from
+        # engine\close-loop\_shared (no Pro term), so their loaders need no entry here any more.
         # #903: the update's ServiceNow data-out step loads the Pro connector rule only after Test-Path finds it (file-by-file term)
         $guarded += 'setup\Invoke-SIContainerUpdate.ps1|SI-Connector.ps1'
-        $guarded += 'setup\Initialize-SIVulnTargetSql.ps1|asset-cmdb'
         # ...a held release's audit target is the text 'release/<run id>', never the release kit folder
-        $guarded += 'engine\asset-cmdb\_shared\SI-VulnRelease.ps1|release/'
+        $guarded += 'engine\close-loop\_shared\SI-VulnRelease.ps1|release/'
         # The database layer and its setup NAME Pro things without loading them: the settings layer maps container job
         # names to engine folders (labels) and materialises the CMDB ownership map / service model under their file names
         # (read only where they exist); the grant catalog lists the Pro files the engine role covers (labels); the data
@@ -436,9 +459,7 @@ Describe 'no free file loads a Pro file' {
         foreach ($e in 'asset-cmdb', 'SI-SnowTestPack.ps1', 'New-SIServiceNowTestPack.ps1', 'SI-Connector.ps1') { $guarded += "engine\pro-settings\SI-EngineGrants.ps1|$e" }
         $guarded += 'engine\pro-data\_shared\SI-DataQuality.ps1|asset-correlation'
         # 2026-10-27 (#750): the full asset properties (now Community) hold a large change through the SHIPPED release store
-        # engine\asset-cmdb\_shared\SI-VulnRelease.ps1 -- loaded by its path; the folder name is still a Pro term (launcher/asset-cmdb)
-        $guarded += 'engine\asset-properties\_shared\SI-AssetPropertiesProfiler.ps1|asset-cmdb'
-        $guarded += 'engine\asset-properties\Invoke-SIAssetProperties.ps1|asset-cmdb'
+        # engine\close-loop\_shared\SI-VulnRelease.ps1 (3.1.73: no longer under a Pro folder, so no entry here)
         # ...and verification (now Community) runs the ServiceNow output check only after Test-Path finds it AND the licence
         # allows 'servicenow-connector' -- the Community copy has neither file
         foreach ($e in 'asset-cmdb', 'SI-SnowVerify.ps1', 'SI-Connector.ps1') { $guarded += "engine\verification\Invoke-SIVerification.ps1|$e" }
@@ -457,13 +478,19 @@ Describe 'no free file loads a Pro file' {
         $guarded += 'tests\pester\SIv3-CommunityEdition.Tests.ps1|SI-GuidedInstallPro.ps1'
         # ...and asserts the retired 2.2 hand-over folder (release\handover-2.2.x) is GONE -- named, never loaded
         $guarded += 'tests\pester\SIv3-CommunityEdition.Tests.ps1|release\'
+        # the Retry-After suite checks the Community publisher's read-back, the launcher build's embedded files and the vendor job
+        # image list only where Test-Path finds them (skipped in a Community copy)
+        foreach ($e in 'Publish-SICommunityRelease.ps1', 'release\', 'vendor-jobs') { $guarded += "tests\pester\SIv3-UpdatesRetryAfter.Tests.ps1|$e" }
         foreach ($e in 'asset-cmdb', 'SI-Connector.ps1', 'Import-SICmdbCsv.ps1') { $guarded += "setup\Import-SIProSettings.ps1|$e" }
         foreach ($e in 'asset-cmdb', 'SI-CmdbSqlSync.ps1') { $guarded += "setup\Initialize-SIDataSql.ps1|$e" }
         # ---- framework PRO-COMMUNITY-SAME (owner 2026-11-11, #1207): the update's missing-jobs repair ships in both editions; its
         # catalog NAMES the paid engines' jobs and code files as Test-Path conditions (labels, never loaded). The mail job ships too:
         # it runs the paid department / governance / task mails and the ServiceNow checks only after Test-Path finds them (and the
         # licence allows them) -- a Community copy has neither file.
-        foreach ($e in 'asset-cmdb', 'Invoke-SIVulnLoop.ps1', 'Invoke-SICmdb.ps1') { $guarded += "setup\_shared\SI-MissingJobs.ps1|$e" }
+        foreach ($e in 'asset-cmdb', 'Invoke-SIVulnLoop.ps1', 'Invoke-SICmdb.ps1', 'Invoke-SICloseLoopMail.ps1') { $guarded += "setup\_shared\SI-MissingJobs.ps1|$e" }
+        # 3.1.73: the mail outbox (Community) finds SecurityInsight Pro's mail job by Test-Path (Get-SIMailJobProPart) -- named, then run
+        # only where it is; the mail job (engine\close-loop\Invoke-SIMailJob.ps1) runs it instead of its own outbox
+        foreach ($e in 'asset-cmdb', 'Invoke-SICloseLoopMail.ps1') { $guarded += "engine\close-loop\_shared\SI-MailOutbox.ps1|$e" }
         # ...and the shared install file's engine job list (Get-SIInstallProEngines, both editions) NAMES the paid jobs (asset-cmdb,
         # asset-cmdb-sql) -- job names, never a load; a package without a paid engine's code ends that job with one line
         $guarded += 'setup\_shared\SI-GuidedInstallData.ps1|asset-cmdb'
@@ -563,11 +590,359 @@ Describe 'the licence files match the edition split' {
 
     It 'LICENSE-PRO names every excluded Pro code/config path' {
         $pro = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'LICENSE-PRO')
-        # a path is named by itself, or by the folder it is in (engine/asset-cmdb: listed file by file in excludePaths, named
-        # once in LICENSE-PRO with the three shared helpers it does not cover)
+        # a path is named by itself, or by the folder it is in (engine/asset-cmdb: one folder entry since 3.1.73)
         $named = { param([string]$Path) $parts = $Path -split '/'; for ($i = $parts.Count; $i -ge [Math]::Min(2, $parts.Count); $i--) { if ($pro.IndexOf(($parts[0..($i - 1)] -join '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; $false }
         $missing = @($script:ProExclude | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'tests/*' -and $_ -ne 'LICENSE-PRO' -and $_ -notin 'pro-management/tests', 'pro-management/SI.Management.sln', 'pro-management/docs-screens', 'pro-management/deploy/internal' } |
             Where-Object { -not (& $named $_) })
         $missing | Should -BeNullOrEmpty
+    }
+}
+
+# ======================================================================================================================
+# 3.1.73 THE PUBLIC PAYLOAD AS THE PUBLISH BUILDS IT. Until 3.1.72 engine/asset-cmdb was listed in excludePaths file by
+# file and eight files there shipped on purpose (the data sync, the asset properties, the database setup and the mail job
+# load them) -- while Invardia's publish recipe reads every published zip back against engine/asset-cmdb/** as NEVER
+# PUBLIC. The shared helpers moved to engine/close-loop and engine/asset-cmdb became one folder entry. These two blocks
+# hold both sides: (a) every never-public glob of the recipe is covered by excludePaths, read with the recipe's own glob
+# rules; (b) the payload (tracked files minus excludePaths, built in a temp folder) loads only what it carries.
+# ======================================================================================================================
+
+Describe 'every never-public glob of Invardia''s publish recipe is covered by excludePaths (3.1.73)' {
+
+    BeforeAll {
+        # Invardia framework approval-steps, product securityinsight, neverPublic: the read-back of every published zip (PUB-6).
+        $script:RecipeNeverPublic = @(
+            'engine/asset-cmdb/**', 'engine/pro-data/**/Invoke-SIDepartmentReport*', 'engine/pro-data/**/*GovernanceMail*', 'engine/pro-data/**/*TaskDigest*',
+            'setup/_shared/SI-GuidedInstallPro.ps1', 'setup/Set-SILicense.ps1', 'setup/Request-SILicense.ps1', 'docs/PRO.md', 'docs/screenshots/pro/**',
+            'release/**', 'setup/Publish-SIRelease.ps1', 'setup/Publish-SICommunityRelease.ps1', 'setup/_shared/SI-InvardiaPublisher.ps1',
+            'setup/_shared/SI-ReleaseGateProof.ps1', 'ops/**', 'pro-management/tests/**', 'SI.Management.sln', 'docs-screens/**', 'deploy/internal/**',
+            'setup/_shared/si-identity-rights.json'
+        )
+        # The recipe's glob rules (Invardia packages/core approvalsteps.ts pathGlobMatch): no '/' = the NAME at any depth; with
+        # '/' = from the payload root, '**' = any number of folders (none too); '*' = any run of characters in one name; case folded.
+        function script:Test-SIRecipeName([string]$Glob, [string]$Name) {
+            $Name.ToLowerInvariant() -match ('^' + ([regex]::Escape($Glob.ToLowerInvariant()) -replace '\\\*', '.*') + '$')
+        }
+        function script:Test-SIRecipeGlob([string]$Glob, [string]$Path) {
+            $ps = $Path.Split('/')
+            if (-not $Glob.Contains('/')) { return [bool](Test-SIRecipeName $Glob $ps[-1]) }
+            $gs = $Glob.Split('/')
+            $rec = $null
+            $rec = {
+                param([int]$i, [int]$j)
+                if ($i -eq $gs.Count) { return ($j -eq $ps.Count) }
+                if ($gs[$i] -eq '**') { for ($k = $j; $k -le $ps.Count; $k++) { if (& $rec ($i + 1) $k) { return $true } }; return $false }
+                return (($j -lt $ps.Count) -and (Test-SIRecipeName $gs[$i] $ps[$j]) -and (& $rec ($i + 1) ($j + 1)))
+            }
+            [bool](& $rec 0 0)
+        }
+        function script:Get-SIRecipeLeaks([string[]]$Files, [string[]]$Exclude) {
+            foreach ($f in $Files) {
+                $g = @($script:RecipeNeverPublic | Where-Object { Test-SIRecipeGlob $_ $f } | Select-Object -First 1)
+                if ($g.Count -and -not (Test-SIExcludedBy $f $Exclude)) { '{0} ({1})' -f $f, $g[0] }
+            }
+        }
+        $script:Tracked = @(Get-SITrackedFiles)
+    }
+
+    It 'reads a glob the way the recipe does (controls)' {
+        Test-SIRecipeGlob 'engine/asset-cmdb/**' 'engine/asset-cmdb/_shared/SI-Connector.ps1' | Should -BeTrue
+        Test-SIRecipeGlob 'engine/asset-cmdb/**' 'engine/asset-cmdb/Invoke-SICmdb.ps1' | Should -BeTrue
+        Test-SIRecipeGlob 'engine/asset-cmdb/**' 'Engine/Asset-CMDB/New.ps1' | Should -BeTrue -Because 'the recipe folds case'
+        Test-SIRecipeGlob 'engine/asset-cmdb/**' 'engine/close-loop/_shared/SI-VulnDesired.ps1' | Should -BeFalse
+        Test-SIRecipeGlob 'engine/asset-cmdb/**' 'engine/asset-cmdb2/x.ps1' | Should -BeFalse
+        Test-SIRecipeGlob 'engine/pro-data/**/*TaskDigest*' 'engine/pro-data/Invoke-SITaskDigest.ps1' | Should -BeTrue -Because "'**' is also no folder"
+        Test-SIRecipeGlob 'engine/pro-data/**/*TaskDigest*' 'engine/pro-data/_shared/SI-TaskDigest.ps1' | Should -BeTrue
+        Test-SIRecipeGlob 'engine/pro-data/**/*TaskDigest*' 'engine/pro-data/_shared/SI-DataSync.ps1' | Should -BeFalse
+        Test-SIRecipeGlob 'SI.Management.sln' 'pro-management/SI.Management.sln' | Should -BeTrue -Because "a glob without '/' is a NAME at any depth"
+        Test-SIRecipeGlob 'release/**' 'setup/release/x.ps1' | Should -BeFalse -Because "a glob with '/' starts at the payload root"
+    }
+
+    It 'finds the tracked files, and engine/asset-cmdb/** names real files (the check is not vacuous)' {
+        $script:Tracked.Count | Should -BeGreaterThan 500
+        @($script:Tracked | Where-Object { Test-SIRecipeGlob 'engine/asset-cmdb/**' $_ }).Count | Should -BeGreaterThan 3
+    }
+
+    It 'no tracked file matches a never-public glob unless excludePaths excludes it' {
+        $leaks = @(Get-SIRecipeLeaks -Files $script:Tracked -Exclude $script:Exclude)
+        ($leaks -join ' ;; ') | Should -BeNullOrEmpty -Because 'the publish recipe reads the published zip back and stops the version on a never-public path'
+    }
+
+    It 'NEGATIVE CONTROL: without the engine/asset-cmdb folder entry, the same check finds the leak' {
+        $without = @($script:Exclude | Where-Object { $_ -ne 'engine/asset-cmdb' })
+        $leaks = @(Get-SIRecipeLeaks -Files @($script:Tracked | Where-Object { $_ -like 'engine/asset-cmdb/*' }) -Exclude $without)
+        $leaks.Count | Should -BeGreaterThan 3
+    }
+}
+
+Describe 'the public payload loads only what it carries (3.1.73)' {
+
+    BeforeAll {
+        # --- the payload, as the publish builds it: the tracked files minus excludePaths, copied to a folder of its own ---
+        $script:Full = $script:SIRoot
+        $script:PayRoot = Join-Path ([IO.Path]::GetTempPath()) ('si-payload-' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $script:PayFiles = @(Get-SITrackedFiles | Where-Object { -not (Test-SIExcludedBy $_ $script:Exclude) })
+        foreach ($rel in $script:PayFiles) {
+            $dst = Join-Path $script:PayRoot $rel
+            $dir = Split-Path -Parent $dst
+            if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Force -Path $dir) }
+            [IO.File]::Copy((Join-Path $script:Full $rel), $dst, $true)
+        }
+
+        # --- the loads one file makes: every dot-source, with the literal path it names (static, AST) ---
+        # per root: the .ps1 files by their lower-case file name
+        $script:SIIndex = @{}
+        function script:Get-SIPs1Index([string]$Root) {
+            if (-not $script:SIIndex.ContainsKey($Root)) {
+                $byLeaf = @{}
+                Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.ps1' |
+                    Where-Object { $_.FullName -notmatch '[\\/](\.git|bin|obj|node_modules)[\\/]' } |
+                    ForEach-Object {
+                        $k = $_.Name.ToLowerInvariant()
+                        if (-not $byLeaf.ContainsKey($k)) { $byLeaf[$k] = New-Object System.Collections.Generic.List[string] }
+                        $byLeaf[$k].Add($_.FullName.Substring($Root.Length).TrimStart('\', '/').Replace('\', '/'))
+                    }
+                $script:SIIndex[$Root] = $byLeaf
+            }
+            $script:SIIndex[$Root]
+        }
+        function script:Resolve-SIPayloadLoad([string]$Root, [string]$From, [string[]]$Segments) {
+            # the repo file a load names: its literal segments after the last '..', matched as a path TAIL; several = the one
+            # nearest the loading file (the reading of tests\pester\_EntryPointLoads.ps1, without its PowerShell 7 calls)
+            $parts = @(foreach ($s in $Segments) { foreach ($p in ($s -split '[\\/]')) { if ($p) { $p } } })
+            $last = [Array]::LastIndexOf([string[]]$parts, '..')
+            if ($last -ge 0) { $parts = @($parts | Select-Object -Skip ($last + 1)) }
+            if (-not $parts.Count -or $parts[-1] -notlike '*.ps1') { return $null }
+            $tail = ($parts -join '/').ToLowerInvariant()
+            $idx = Get-SIPs1Index $Root
+            $cand = $idx[$parts[-1].ToLowerInvariant()]
+            $hits = @(if ($cand) { $cand | Where-Object { $_.ToLowerInvariant() -eq $tail -or $_.ToLowerInvariant().EndsWith('/' + $tail) } })
+            if ($hits.Count -le 1) { return ($hits | Select-Object -First 1) }
+            $dir = ($From -replace '/[^/]+$', '').ToLowerInvariant()
+            $hits | Sort-Object { $h = $_.ToLowerInvariant(); $n = 0; while ($n -lt [Math]::Min($h.Length, $dir.Length) -and $h[$n] -eq $dir[$n]) { $n++ }; -$n } | Select-Object -First 1
+        }
+        $script:SILoads = @{}
+        function script:Get-SIDotLoads([string]$Root, [string]$Rel) {
+            $key = "$Root|$Rel"
+            if (-not $script:SILoads.ContainsKey($key)) { $script:SILoads[$key] = @(Get-SIDotLoadsUncached -Root $Root -Rel $Rel) }
+            $script:SILoads[$key]
+        }
+        function script:Get-SIDotLoadsUncached([string]$Root, [string]$Rel) {
+            $tok = $null; $err = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root $Rel), [ref]$tok, [ref]$err)
+            $code = (([IO.File]::ReadAllText((Join-Path $Root $Rel)) -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' })
+            $guardLines = @($code | Where-Object { $_ -match 'Test-Path|Exists\(' })
+            $consts = { param($a) @($a.FindAll({ param($n) ($n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::BareWord) -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true) | ForEach-Object { $_.Value }) }
+            $dots = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot }, $true)
+            foreach ($d in $dots) {
+                $e = $d.CommandElements[0]
+                $segs = @(& $consts $e); $var = ''
+                if ($e -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                    $var = $e.VariablePath.UserPath
+                    if (-not ($segs | Where-Object { $_ -like '*.ps1' })) {
+                        $asg = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.Left.VariablePath.UserPath -eq $var }, $true)
+                        foreach ($a in $asg) { $s2 = @(& $consts $a.Right); if ($s2 | Where-Object { $_ -like '*.ps1' -or $_ -match 'asset-cmdb' }) { $segs = $s2; break } }
+                    }
+                }
+                $i = -1; for ($k = $segs.Count - 1; $k -ge 0; $k--) { if ($segs[$k] -like '*.ps1') { $i = $k; break } }
+                $named = if ($i -ge 0) { @($segs[0..$i]) } else { @($segs) }
+                $leaf = if ($i -ge 0) { @($segs[$i] -split '[\\/]')[-1] } else { '' }
+                # a load is GUARDED when it sits in an 'if' that asks Test-Path / File.Exists, or the file asks Test-Path /
+                # Exists about the same file (its name or the variable that holds it). Get-Command is NOT a guard: it asks
+                # whether a function is defined, not whether the file is there.
+                $guarded = $false
+                $p = $d.Parent
+                while ($p) {
+                    if ($p -is [System.Management.Automation.Language.IfStatementAst] -and @($p.Clauses | Where-Object { $_.Item1.Extent.Text -match 'Test-Path|Exists\(' }).Count) { $guarded = $true; break }
+                    $p = $p.Parent
+                }
+                if (-not $guarded -and @($guardLines | Where-Object { ($leaf -and $_.IndexOf($leaf, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($var -and $_ -match ('\$' + [regex]::Escape($var) + '\b')) }).Count) { $guarded = $true }
+                [pscustomobject]@{
+                    Line = $d.Extent.StartLineNumber; Named = $named; Leaf = $leaf; Guarded = $guarded
+                    AssetCmdb = [bool](@($named | Where-Object { $_ -match '(^|[\\/])asset-cmdb([\\/]|$)' -or $_ -eq 'asset-cmdb' }).Count)
+                    Target = $(if ($i -ge 0) { Resolve-SIPayloadLoad -Root $Root -From $Rel -Segments $named } else { $null })
+                }
+            }
+        }
+        function script:Get-SIPayloadClosure([string]$Root, [string]$Entry) {
+            $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            $order = New-Object System.Collections.Generic.List[string]
+            $visit = $null
+            $visit = { param($f) if (-not $seen.Add($f)) { return }; foreach ($l in @(Get-SIDotLoads -Root $Root -Rel $f)) { if ($l.Target -and $l.Target -ne $f) { & $visit $l.Target } }; $order.Add($f) }
+            & $visit $Entry
+            @($order)
+        }
+        # a function each moved close-loop helper defines
+        $script:MovedFunctions = @('Get-SIReconcilePlan', 'Get-SIVulnRunHealthKql', 'Test-SIVulnSnapshotComplete', 'Read-SIVulnOutOfScopeKeys', 'Get-SIVulnFastType', 'New-SIVulnReleaseStore')
+        # a fresh process dot-sources a file list in order (the job's shape) and reports each file and the functions defined
+        $script:Loader = Join-Path ([IO.Path]::GetTempPath()) ('si-payload-loader-' + [guid]::NewGuid().ToString('n').Substring(0, 8) + '.ps1')
+        [IO.File]::WriteAllText($script:Loader, @'
+param([string]$__SIPLRoot, [string]$__SIPLList, [string]$__SIPLOut, [string]$__SIPLFunctions)
+# the helpers are dot-sourced into THIS scope (the job's shape), so they may set any variable: the loader keeps its own in
+# a constant it reads back, and writes one line per file AS IT GOES (a helper that ends the process still leaves its trail)
+Set-Variable -Name __SIPL -Option Constant -Value ([pscustomobject]@{ Root = $__SIPLRoot; Out = $__SIPLOut; Functions = $__SIPLFunctions; Files = [IO.File]::ReadAllLines($__SIPLList) })
+foreach ($__SIPLRel in $__SIPL.Files) {
+    if (-not $__SIPLRel) { continue }
+    $__SIPLItem = $__SIPLRel
+    try { . (Join-Path $__SIPL.Root $__SIPLItem); $__SIPLLine = [pscustomobject]@{ Kind = 'file'; File = $__SIPLItem; Ok = $true; Error = '' } }
+    catch { $__SIPLLine = [pscustomobject]@{ Kind = 'file'; File = $__SIPLItem; Ok = $false; Error = "$($_.Exception.Message)" } }
+    [IO.File]::AppendAllText($__SIPL.Out, (ConvertTo-Json -Compress -InputObject $__SIPLLine) + "`n")
+}
+foreach ($__SIPLName in ($__SIPL.Functions -split ',')) {
+    if (-not $__SIPLName) { continue }
+    [IO.File]::AppendAllText($__SIPL.Out, (ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ Kind = 'function'; Name = $__SIPLName; Defined = [bool](Get-Command -Name $__SIPLName -CommandType Function -ErrorAction SilentlyContinue) })) + "`n")
+}
+[IO.File]::AppendAllText($__SIPL.Out, '{"Kind":"end"}' + "`n")
+'@)
+        function script:Invoke-SIPayloadLoad([string]$Root, [string[]]$Files) {
+            $tag = [guid]::NewGuid().ToString('n').Substring(0, 8)
+            $list = Join-Path ([IO.Path]::GetTempPath()) "si-payload-list-$tag.txt"; $out = Join-Path ([IO.Path]::GetTempPath()) "si-payload-out-$tag.json"
+            [IO.File]::WriteAllLines($list, [string[]]$Files)
+            $exe = (Get-Process -Id $PID).Path
+            $said = @(& $exe -NoProfile -NonInteractive -File $script:Loader -__SIPLRoot $Root -__SIPLList $list -__SIPLOut $out -__SIPLFunctions ($script:MovedFunctions -join ',') 2>&1 | ForEach-Object { "$_" })
+            try {
+                $lines = @(if (Test-Path -LiteralPath $out) { [IO.File]::ReadAllLines($out) | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json } })
+                [pscustomobject]@{
+                    Files = @($lines | Where-Object Kind -eq 'file'); Functions = @($lines | Where-Object Kind -eq 'function')
+                    Ended = [bool](@($lines | Where-Object Kind -eq 'end').Count)
+                    Said = (@($said | Select-Object -Last 15) -join ' | ')
+                }
+            } finally { Remove-Item -LiteralPath $list, $out -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    AfterAll {
+        if ($script:PayRoot -and (Test-Path -LiteralPath $script:PayRoot)) { Remove-Item -LiteralPath $script:PayRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($script:Loader) { Remove-Item -LiteralPath $script:Loader -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'the payload is built: it carries the close-loop helpers and nothing of engine/asset-cmdb (the close-loop mail included)' {
+        $script:PayFiles.Count | Should -BeGreaterThan 500
+        Test-Path -LiteralPath (Join-Path $script:PayRoot 'engine/asset-cmdb') | Should -BeFalse
+        foreach ($f in 'engine/close-loop/_shared/SI-VulnDesired.ps1', 'engine/close-loop/_shared/SI-VulnFast.ps1',
+                       'engine/close-loop/_shared/SI-VulnRelease.ps1', 'engine/close-loop/_shared/SI-VulnTarget.ps1', 'engine/close-loop/_shared/SI-ReconcileGuards.ps1',
+                       'engine/close-loop/Invoke-SIMailJob.ps1', 'engine/close-loop/_shared/SI-MailOutbox.ps1', 'engine/close-loop/_shared/SI-MailSendFrame.ps1') {
+            Test-Path -LiteralPath (Join-Path $script:PayRoot $f) -PathType Leaf | Should -BeTrue -Because "$f ships in both editions"
+        }
+    }
+
+    It 'the mail job: the payload SENDS the outbox (the test mail, a stubbed sender) from Community files only, and skips the Pro close-loop mail in one line' {
+        # Invardia 3.1.73: the outbox (sign-in, test, management summary and exemption mails) is Community (engine\close-loop); the
+        # close-loop's daily mail and the exemption planning are Pro (engine\asset-cmdb, rule of 2026-10-03)
+        $exe = (Get-Process -Id $PID).Path
+        $probe = Join-Path ([IO.Path]::GetTempPath()) ('si-payload-outbox-' + [guid]::NewGuid().ToString('n').Substring(0, 8) + '.ps1')
+        [IO.File]::WriteAllText($probe, @'
+param([string]$__SIPORoot)
+. (Join-Path $__SIPORoot 'engine/close-loop/_shared/SI-MailSendFrame.ps1')
+. (Join-Path $__SIPORoot 'engine/close-loop/_shared/SI-MailOutbox.ps1')
+$__SIPOWrites = New-Object System.Collections.Generic.List[string]
+$__SIPOSent = New-Object System.Collections.Generic.List[string]
+$fake = {
+    param([string]$sql, $p, [string]$mode)
+    if ($mode -eq 'scalar') { return 1 }   # the claim: claimed
+    if ($mode -eq 'nonquery') { $__SIPOWrites.Add($sql + ' #' + [string]$p['MailId']); return 1 }
+    if ($sql -like 'SELECT CASE WHEN OBJECT_ID*') { return , @([pscustomobject]@{ Ready = 1 }) }
+    if ($sql -like "IF OBJECT_ID(N'cfg.SignInMail')*") { return , @([pscustomobject]@{ MailId = 7; Kind = 'mail-test'; ToList = 'admin@contoso.example'; Subject = 'SecurityInsight: test mail'; BodyHtml = '<p>test</p>'; Attempts = 0 }) }
+    return , @()
+}.GetNewClosure()
+$send = { param([string[]]$to, [string]$subject, [string]$html, [bool]$noPdf = $false, [string[]]$attachments = @()) $__SIPOSent.Add(($to -join ';') + '|' + $subject + '|nopdf=' + $noPdf) }.GetNewClosure()
+$r = Invoke-SIExemptionMailCore -Globals @{ SI_ProSqlServer = 'sql.contoso.example'; SI_ProSqlDatabase = 'si' } -NewInvoke { param($s, $d) $fake }.GetNewClosure() -Send $send -NoPlan -Log { param($l, $m) }
+$files = @(Get-ChildItem function: | ForEach-Object { $_.ScriptBlock.File } | Where-Object { $_ } | Sort-Object -Unique)
+ConvertTo-Json -Compress -Depth 4 -InputObject ([pscustomobject]@{ Sent = $r.Sent; Failed = $r.Failed; Mails = @($__SIPOSent); Marked = [bool](@($__SIPOWrites | Where-Object { $_ -like 'UPDATE cfg.SignInMail SET SentAt*#7' }).Count); Files = $files; ProPart = (Get-SIMailJobProPart -Root $__SIPORoot) })
+'@)
+        try {
+            $pay = @(& $exe -NoProfile -NonInteractive -File $probe -__SIPORoot $script:PayRoot 2>&1 | ForEach-Object { "$_" })
+            $full = @(& $exe -NoProfile -NonInteractive -File $probe -__SIPORoot $script:Full 2>&1 | ForEach-Object { "$_" })
+        } finally { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
+        $p = ($pay | Where-Object { $_ -like '{*' } | Select-Object -Last 1) | ConvertFrom-Json
+        $f = ($full | Where-Object { $_ -like '{*' } | Select-Object -Last 1) | ConvertFrom-Json
+        $p | Should -Not -BeNullOrEmpty -Because ('the payload''s outbox answered: ' + ($pay -join ' | '))
+        $p.Sent | Should -Be 1; $p.Failed | Should -Be 0
+        @($p.Mails) | Should -Be @('admin@contoso.example|SecurityInsight: test mail|nopdf=False') -Because 'the test mail goes out, with its PDF copy'
+        $p.Marked | Should -BeTrue -Because 'a sent mail is marked sent (it goes once)'
+        @($p.Files | Where-Object { $_ -match '[\\/]asset-cmdb[\\/]' }) | Should -BeNullOrEmpty -Because 'the outbox loads no Pro file'
+        $p.ProPart | Should -BeNullOrEmpty -Because 'the payload carries no Pro mail job'
+        # the full tree: the same outbox, and the Pro mail job is there to run both parts
+        $f.Sent | Should -Be 1
+        $f.ProPart | Should -Match '[\\/]engine[\\/]asset-cmdb[\\/]Invoke-SICloseLoopMail\.ps1$'
+
+        # the payload's mail JOB end to end (no database, mail not set up): the skip line and a clean exit; the dispatch starts it
+        $job = Join-Path $script:PayRoot 'engine/close-loop/Invoke-SIMailJob.ps1'
+        $out = @(& $exe -NoProfile -NonInteractive -File $job 2>&1 | ForEach-Object { "$_" })
+        $LASTEXITCODE | Should -Be 0 -Because ('the job ends cleanly: ' + ($out -join ' | '))
+        ($out -join "`n") | Should -Match ([regex]::Escape('close-loop mail is a Pro feature - skipped'))
+        ($out -join "`n") | Should -Match 'the mail outbox'
+        $src = [IO.File]::ReadAllText($job)
+        $src.IndexOf('if ($proJob) { & $proJob @PSBoundParameters; return }') | Should -BeGreaterThan 0
+        $src.IndexOf('if ($proJob) { & $proJob @PSBoundParameters; return }') | Should -BeLessThan $src.IndexOf('Invoke-SIExemptionMailCore') -Because 'with the Pro job the outbox is sent ONCE, by it'
+        $exe2 = (Get-Process -Id $PID).Path
+        $d = @(& $exe2 -NoProfile -NonInteractive -Command ". '$((Join-Path $script:PayRoot 'container/_shared/SI-ContainerConfig.ps1').Replace("'", "''"))'; (Get-SIContainerEngineDispatch -Engine 'close-loop-mail').Script" 2>&1 | ForEach-Object { "$_" })
+        $d[-1] | Should -Be 'engine/close-loop/Invoke-SIMailJob.ps1'
+        Test-Path -LiteralPath (Join-Path $script:PayRoot $d[-1]) -PathType Leaf | Should -BeTrue
+        [IO.File]::ReadAllText((Join-Path $script:PayRoot 'Bootstrap-ContainerAppJob.ps1')) | Should -Match ([regex]::Escape("if (Test-Path -LiteralPath (Join-Path `$PSScriptRoot 'engine\close-loop\Invoke-SIMailJob.ps1')) { `$Engines += 'close-loop-mail' }"))
+    }
+
+    It 'no shipped PowerShell file dot-sources a path under engine/asset-cmdb without asking Test-Path / File.Exists first' {
+        $bad = New-Object System.Collections.Generic.List[string]
+        foreach ($rel in @($script:PayFiles | Where-Object { $_ -like '*.ps1' -or $_ -like '*.psm1' })) {
+            foreach ($l in @(Get-SIDotLoads -Root $script:Full -Rel $rel)) {
+                if ($l.AssetCmdb -and -not $l.Guarded) { $bad.Add(('{0}:{1} -> {2}' -f $rel, $l.Line, ($l.Named -join ' | '))) }
+            }
+        }
+        (@($bad) -join ' ;; ') | Should -BeNullOrEmpty -Because 'engine/asset-cmdb is not in the public payload: an unguarded load of it fails every Community install'
+    }
+
+    It 'no shipped PowerShell file dot-sources a Pro file (one the payload does not carry) without asking Test-Path / File.Exists first' {
+        $bad = New-Object System.Collections.Generic.List[string]
+        # the product code (tests\ is the job of 'no free file loads a Pro file' above: a shipped test checks a Pro file only where
+        # Test-Path finds it, and a fixture's frozen copies name each other by file name -- not loads a Community install makes)
+        foreach ($rel in @($script:PayFiles | Where-Object { ($_ -like '*.ps1' -or $_ -like '*.psm1') -and $_ -notlike 'tests/*' })) {
+            foreach ($l in @(Get-SIDotLoads -Root $script:Full -Rel $rel)) {
+                if (-not $l.Target -or $l.Guarded) { continue }
+                if (Test-SIExcludedBy $l.Target $script:Exclude) { $bad.Add(('{0}:{1} -> {2}' -f $rel, $l.Line, $l.Target)) }
+            }
+        }
+        (@($bad) -join ' ;; ') | Should -BeNullOrEmpty -Because 'a load of a file the payload does not carry fails every Community install'
+    }
+
+    It 'the load chain of <_> in the payload is the same as in the full tree, and carries the moved helpers' -ForEach @('engine/pro-data/Invoke-SIDataSync.ps1', 'engine/asset-properties/Invoke-SIAssetProperties.ps1') {
+        $entry = $_
+        $pay = @(Get-SIPayloadClosure -Root $script:PayRoot -Entry $entry)
+        # what the job loads UNCONDITIONALLY in the private tree: from the entry point, only the loads that do not ask Test-Path /
+        # File.Exists first (a guarded load is a Pro extra the Community copy goes on without) -- every one must ship
+        $need = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $todo = New-Object System.Collections.Generic.Queue[string]; $todo.Enqueue($_); [void]$need.Add($_)
+        while ($todo.Count) { $c = $todo.Dequeue(); foreach ($l in @(Get-SIDotLoads -Root $script:Full -Rel $c)) { if ($l.Target -and -not $l.Guarded -and $need.Add($l.Target)) { $todo.Enqueue($l.Target) } } }
+        $need.Count | Should -BeGreaterThan 1
+        @($need | Where-Object { $script:PayFiles -notcontains $_ } | Sort-Object) -join ', ' | Should -BeNullOrEmpty -Because 'every file the job loads unconditionally in the private tree ships in the payload'
+        @($need | Where-Object { $pay -notcontains $_ } | Sort-Object) -join ', ' | Should -BeNullOrEmpty -Because 'the payload''s own load chain reaches every one of them'
+        $want = if ($_ -like '*DataSync*') { @('engine/close-loop/_shared/SI-VulnDesired.ps1', 'engine/close-loop/_shared/SI-VulnFast.ps1', 'engine/close-loop/_shared/SI-ReconcileGuards.ps1') } else { @('engine/close-loop/_shared/SI-VulnRelease.ps1') }
+        foreach ($w in $want) { $pay | Should -Contain $w }
+    }
+
+    It 'every file of the load chain of <_> parses, and dot-sourcing them from the payload works as from the full tree' -ForEach @('engine/pro-data/Invoke-SIDataSync.ps1', 'engine/asset-properties/Invoke-SIAssetProperties.ps1') {
+        $entry = $_
+        $chain = @(Get-SIPayloadClosure -Root $script:PayRoot -Entry $entry)
+        foreach ($c in $chain) {
+            $tok = $null; $err = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:PayRoot $c), [ref]$tok, [ref]$err)
+            @($err).Count | Should -Be 0 -Because "$c must parse"
+        }
+        # the helpers only (dependencies first; the entry point itself would run the job)
+        $helpers = @($chain | Where-Object { $_ -ne $entry })
+        $helpers.Count | Should -BeGreaterThan 0
+        $pay = Invoke-SIPayloadLoad -Root $script:PayRoot -Files $helpers
+        $full = Invoke-SIPayloadLoad -Root $script:Full -Files $helpers
+        $full.Ended | Should -BeTrue -Because "the loader ends on the full tree (it said: $($full.Said); last file: $(@($full.Files)[-1].File))"
+        $pay.Ended | Should -BeTrue -Because "the loader ends on the payload (it said: $($pay.Said); last file: $(@($pay.Files)[-1].File))"
+        @($pay.Files).Count | Should -Be $helpers.Count -Because 'the loader reports every file'
+        $okFull = @($full.Files | Where-Object Ok | ForEach-Object File)
+        $okFull.Count | Should -BeGreaterThan 0
+        $failPay = @($pay.Files | Where-Object { -not $_.Ok -and $okFull -contains $_.File } | ForEach-Object { '{0}: {1}' -f $_.File, $_.Error })
+        ($failPay -join ' ;; ') | Should -BeNullOrEmpty -Because 'a helper that loads from the private tree must load from the public payload'
+        @($pay.Files | Where-Object { -not $_.Ok -and "$($_.Error)" -match 'asset-cmdb' } | ForEach-Object File) | Should -BeNullOrEmpty
+        foreach ($fn in @($full.Functions | Where-Object Defined | ForEach-Object Name)) {
+            @($pay.Functions | Where-Object { $_.Name -eq $fn -and $_.Defined }).Count | Should -Be 1 -Because "$fn (a moved close-loop helper) is defined from the payload as from the full tree"
+        }
+        @($pay.Functions | Where-Object Defined).Count | Should -BeGreaterThan 0
     }
 }

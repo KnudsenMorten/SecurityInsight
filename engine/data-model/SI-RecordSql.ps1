@@ -238,9 +238,9 @@ MERGE sidata.CiRecord AS t
 USING (SELECT s.* FROM @s s JOIN @changed c ON c.RecordKey = s.RecordKey) AS s
 ON t.RecordKey = s.RecordKey
 WHEN MATCHED AND {NOTOLDER} THEN UPDATE SET Provider = s.Provider, RecordType = s.RecordType, Class = s.Class, Name = s.Name, SourceLastSeen = s.SourceLastSeen,
-    CollectionTime = s.CollectionTime, Complete = s.Complete, ContentHash = s.Hash, DocJson = s.DocJson
-WHEN NOT MATCHED THEN INSERT (RecordKey, Provider, RecordType, Class, Name, SourceLastSeen, CollectionTime, Complete, ContentHash, DocJson)
-    VALUES (s.RecordKey, s.Provider, s.RecordType, s.Class, s.Name, s.SourceLastSeen, s.CollectionTime, s.Complete, s.Hash, s.DocJson)
+    CollectionTime = s.CollectionTime, Complete = s.Complete, ContentHash = s.Hash, DocJson = s.DocJson, ScopeOut = {SCOPEOUT}, ScopeOutHash = s.Hash
+WHEN NOT MATCHED THEN INSERT (RecordKey, Provider, RecordType, Class, Name, SourceLastSeen, CollectionTime, Complete, ContentHash, DocJson, ScopeOut, ScopeOutHash)
+    VALUES (s.RecordKey, s.Provider, s.RecordType, s.Class, s.Name, s.SourceLastSeen, s.CollectionTime, s.Complete, s.Hash, s.DocJson, {SCOPEOUT}, s.Hash)
 OUTPUT $action, inserted.RecordKey INTO @ins (Act, RecordKey);
 -- #1403 when a record was FIRST seen (its first collection): the deletion proof tells a resource MOVED to another resource
 -- group / subscription (a new id first seen after the delete) from a same-named one that was always there
@@ -257,7 +257,20 @@ DECLARE @ids INT = @@ROWCOUNT;
 COMMIT TRANSACTION;
 SELECT (SELECT COUNT(*) FROM @s) AS Seen, (SELECT COUNT(*) FROM @changed) AS Changed, @ids AS Identifiers, (SELECT COUNT(*) FROM @older) AS Older,
        (SELECT COUNT(*) FROM @stale) AS Stale;
-'@).Replace('{WRITELOCK}', $lock).Replace('{NOTOLDER}', $notOlder)
+'@).Replace('{WRITELOCK}', $lock).Replace('{NOTOLDER}', $notOlder).Replace('{SCOPEOUT}', (Get-SIRecordScopeOutSql -Doc 's.DocJson'))
+}
+
+function Get-SIRecordScopeOutSql {
+    <#
+        PURE. 2026-12-03 sidata.CiRecord.ScopeOut from a record's document (-Doc: the column or value holding it): EXACTLY the
+        test the out-of-scope readers made on the document -- 1 when LOWER(JSON_VALUE(doc, '$.si_in_scope')) = N'false', else
+        0 -- and NULL when the document is missing or not JSON (not known: the readers then read the document itself, as
+        before; a NULL is never taken as 0). The one expression of the writer, the backfill and the tests. The writer and the
+        backfill store with it the content hash it was worked out from (ScopeOutHash): a reader trusts it only while that is
+        still the record's ContentHash.
+    #>
+    param([Parameter(Mandatory)][ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$')][string]$Doc)
+    "CASE WHEN $Doc IS NULL OR ISJSON($Doc) <> 1 THEN NULL WHEN LOWER(JSON_VALUE($Doc, '`$.si_in_scope')) = N'false' THEN 1 ELSE 0 END"
 }
 
 # a batch write that lost a DEADLOCK (1205) or waited too long for a lock (1222; 51222 = the record write lock above) is
@@ -885,6 +898,9 @@ SELECT CONCAT_WS(N', ',
     CASE WHEN OBJECT_ID('sidata.CiIdentityRef') IS NULL THEN N'sidata.CiIdentityRef' END,
     -- #534 follow-up: when a record is next due, and the owning CMDB's items per CI
     CASE WHEN OBJECT_ID('sidata.CiRecord') IS NOT NULL AND COL_LENGTH('sidata.CiRecord', 'NextDueAt') IS NULL THEN N'sidata.CiRecord.NextDueAt' END,
+    -- 2026-12-03 the record's collection scope, written with its document (Get-SIRecordSqlWriteSql's MERGE)
+    CASE WHEN OBJECT_ID('sidata.CiRecord') IS NOT NULL AND COL_LENGTH('sidata.CiRecord', 'ScopeOut') IS NULL THEN N'sidata.CiRecord.ScopeOut' END,
+    CASE WHEN OBJECT_ID('sidata.CiRecord') IS NOT NULL AND COL_LENGTH('sidata.CiRecord', 'ScopeOutHash') IS NULL THEN N'sidata.CiRecord.ScopeOutHash' END,
     CASE WHEN OBJECT_ID('sidata.CiCmdbUse') IS NULL THEN N'sidata.CiCmdbUse' END,
     CASE WHEN OBJECT_ID('sidata.CiCmdbKey') IS NULL THEN N'sidata.CiCmdbKey' END
 ) AS Missing;
@@ -941,8 +957,11 @@ function Invoke-SIRecordSqlDb {
         A STATEMENT that meets one of Azure SQL's platform answers (Test-SISqlStatementTransient, engine\_shared\SI-SqlRetry.ps1:
         4083 "the connection was recovered and rowcount ... not available", 9001, a failover, busy, a reset connection, "a
         severe error occurred") is run again on a NEW connection after a pause (Get-SISqlStatementRetryWaits), and the log
-        says so. Live 2026-11-04: one 4083 failed a correlation run's CI build. Redoing is safe: every statement sent here is
-        one batch (its own transaction, MERGE by key; no #temp table outlives it) and the CI build is re-runnable; a 'rows'
+        says so. Live 2026-11-04: one 4083 failed a correlation run's CI build. A redo may follow a COMMITTED first attempt
+        (4083 and a reset connection can hide a commit), so a statement sent here must be safe to run twice -- MERGE by key,
+        NOT EXISTS, or delete its own rows first; a plain INSERT into a keyed table or a 'SET x = x + n' is not (2026-12-04: two
+        stage inserts failed a run with a duplicate key on a redo, fixed; SIv3-ReplaySafeSql.Tests.ps1 checks every statement
+        of the engine, each reviewed exception named with its reason). No #temp table outlives a statement; a 'rows'
         answer is read whole before it is handed on. The CI build's lock lives on its own connection (Enter-SICiBuildLock),
         never this one. Past the last attempt the error is thrown tagged transient-sql (Exception.Data['SIErrorClass']).
         Any other failure is the answer at once.

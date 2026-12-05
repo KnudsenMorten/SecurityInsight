@@ -124,9 +124,16 @@ IF COL_LENGTH('sidata.Collection', 'ServicesDerivedAt') IS NOT NULL EXEC sp_exec
 IF COL_LENGTH('sidata.Collection', 'ResolvedVersion') IS NOT NULL EXEC sp_executesql N'UPDATE sidata.Collection SET ResolvedVersion = NULL WHERE CollectionId = @c', N'@c int', @c = @C;
 DELETE FROM sidata.MergeScope WHERE CollectionId = @C;
 IF OBJECT_ID('sidata.MergeScopePass') IS NOT NULL DELETE FROM sidata.MergeScopePass WHERE CollectionId = @C;
+IF OBJECT_ID('sidata.MergeScopeStepDone') IS NOT NULL DELETE FROM sidata.MergeScopeStepDone WHERE CollectionId = @C;
 COMMIT;
 SELECT 1;
 '@
+}
+
+function Get-SIDataMergeScopeDoneSql {
+    <# THE END OF A SCOPED PASS of ONE collection (@C): its scope rows, its pass row and its steps' done marks (#1538) gone, in
+       one transaction. #>
+    "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRAN; DELETE FROM sidata.MergeScope WHERE CollectionId = @C; DELETE FROM sidata.MergeScopePass WHERE CollectionId = @C; IF OBJECT_ID('sidata.MergeScopeStepDone') IS NOT NULL DELETE FROM sidata.MergeScopeStepDone WHERE CollectionId = @C; COMMIT; SELECT 1;"
 }
 
 function Get-SIDataScopedScope {
@@ -231,7 +238,8 @@ function Invoke-SIDataScopedRederive {
         if ($rs -and $rs.PSObject.Properties['Differences'] -and [long]$rs.Differences -gt 0) {
             & $Log 'WARN' ("assets      : collection {0}: the finding history of the moved findings differed from their rows after the rebuild ({1} difference(s) in {2} compared) -- the next history step writes that collection's history again in full." -f $CollectionId, [long]$rs.Differences, [long]$rs.Compared)
         }
-        [void](& $Invoke 'SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRAN; DELETE FROM sidata.MergeScope WHERE CollectionId = @C; DELETE FROM sidata.MergeScopePass WHERE CollectionId = @C; COMMIT; SELECT 1;' @{ C = $CollectionId } 'scalar')
+        # #1538 the steps' done marks go with the scope they were for (Get-SIDataScopedStepDoneSql)
+        [void](& $Invoke (Get-SIDataMergeScopeDoneSql) @{ C = $CollectionId } 'scalar')
         & $Log 'INFO' ("assets      : collection {0}: only the {1} moved finding(s) and what they touch were rebuilt ({2} step(s) rebuilt in full)." -f $CollectionId, @($scope.FindingIds).Count, $left.Count)
         [pscustomobject]@{ CollectionId = $CollectionId; Path = 'scoped'; Why = ''; Scoped = $scoped.ToArray(); Full = $left.ToArray() }
     } catch {

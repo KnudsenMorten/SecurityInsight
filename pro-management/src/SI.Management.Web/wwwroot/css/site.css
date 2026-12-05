@@ -550,3 +550,17 @@ button.secondary, .button.secondary { background: var(--surface-2); color: var(-
 .mail-banner-actions form { margin: 0; }
 .mail-setup-steps li[data-state="failed"] { color: var(--critical); }
 .mail-setup-steps li[data-state="ok"] { color: var(--good); }
+
+/* UPDATE-NOTICE-1 (BRAND-2): the page every request answers while an update changes the database (Updating/UpdateWindow.cs
+   UpdateWindowNotice.Page) -- the app's own font and colours; the CSP allows no inline style, so its look lives here. */
+.update-notice-bar { min-height: 44px; }
+.update-notice-brand { font-weight: 600; font-size: 1rem; letter-spacing: .01em; }
+main.update-notice {
+  max-width: 36rem; margin: 3rem auto; padding: 1.5rem 1.75rem;
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.update-notice h1 { margin-bottom: .75rem; }
+.update-notice p { margin: .5rem 0; }
+.update-notice-kind { font-weight: 600; color: var(--text-heading); padding-left: .6rem; border-left: 3px solid var(--accent-fill); }
+.update-notice-kind[data-update-kind="security"] { border-left-color: var(--good); }
+.update-notice-later { color: var(--text-secondary); }

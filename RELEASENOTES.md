@@ -13,6 +13,76 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.81 — Get Started leads the menu, a Read only support level and a faster data sync
+
+### New
+- **Get Started is the first menu entry.** For admins, Get Started now comes before Home in the menu and shows the number of required setup steps still open (read out as, for example, "3 required setup steps open"). The entry stays in the menu when every step is done; only the number goes.
+- **The support level Read only.** Read only opens no support session and gives no admin rights in the database. It takes full effect at the first nightly update after 3.1.81 is installed; until then, a support session still open is closed at the next half-hourly report.
+- **Support sessions closed at once when support goes down.** When the support level drops to Read only or None, or support is closed, a support session still open is closed at the next half-hourly report through the same signed close as an explicit close, and recorded. The installation also reports the support levels it knows and the sessions it opened itself (at most 20).
+- **Known limitation:** at Read only the support access the installation reports is None until 3.1.82.
+- **A failed update step says who acts.** When an installation or update step fails, Invardia is told whether it is the customer's configuration (a missing right, setting or consent, an Azure policy, lock or quota) or a product defect.
+- **The size report.** Every registered installation now reports the size of its parts to Invardia with every half-hourly report, including how its web app is set to run (read live), so it can be sized right. The report sent by 3.1.80 was not accepted by Invardia; this one is. Installations keep their web app running 24 x 7 in 3.1.81; running on demand follows in a later version.
+
+### Fixes
+- **A faster data sync, the same rows.** The data sync pauses between batches mainly while people may be using the web app (seen or not known); it repeats less work on the findings, builds the summary groups in full, stops the database's automatic statistics updates on three wide text columns, and cleans up working data it no longer needs in idle time. The rows are the same.
+  - The first data sync after the update prepares the findings of every kept collection once more (a one-time cost, the same rows). When only the newest collection is built in the run, the older ones are prepared in idle time, and until then the on-demand check still lists them as not prepared.
+  - The remediation tasks now work out every finding again each run instead of reusing a stored fingerprint of it; tasks of CIs whose findings did not change are still carried (no extra time seen at a small size; not yet measured at a large installation).
+  - When nobody is using the web app, a slow batch no longer makes the data sync pause; throttling or a timeout still does.
+- **Asset counts and most queued items stay correct after a dropped database connection.** When Azure SQL drops and recovers a connection just after a step finished, the asset counts are no longer counted twice, most queued mails and Invardia records are queued only once, and no false failure is reported for them. The statements that may run again were reviewed; the remaining ones are tracked for a later version.
+- **Vulnerability records held by an older duplicate.** Vulnerability records already held on the target by an older duplicate are now reported per record instead of counted as opened; such runs show as partial with a clear reason.
+- **Longer unique names for new installations.** A new installation's globally unique names (SQL server, Key Vault, storage, container registry) carry a 12-character hex part. Existing installations keep their names; when two candidate names cannot be told apart, setup stops and says which to remove instead of making a new one.
+- **The licence's product is read from its signed part only.** A licence for another product is not valid for SecurityInsight Pro; a licence issued before the product was part of it is still accepted.
+- **Licence requests wait when Invardia is busy.** The licence request, its pickup and the installation key claim wait and ask again when Invardia answers that it is busy, as the update check does.
+
+## v3.1.80 — a brief database connection drop no longer fails the daily run
+
+### Fixes
+- **A dropped connection no longer fails the run.** When Azure SQL briefly dropped and recovered a connection while assets were being correlated or their CIs built, the step could fail and the rest of the run was skipped. Those steps now give the same result when they run again.
+- **Faster pages and reads.** Closed vulnerabilities, CI names and lifecycle views read through new indexes. The same rows are shown, sooner.
+- **Updates wait when the update service is busy.** When the update service answers that it is busy and says when to ask again, the update check now waits up to two minutes and asks again, at most twice, instead of failing that check.
+- **Product documentation.** The documentation pages are refreshed, including new pages on the protection score and on AI.
+
+## v3.1.79 — tasks and links for assets that are not a CI get a stable correlation id
+
+### Fixes
+- **Tasks for assets that are not a CI.** Before you update, check your transforms: tasks coalesce on u_si_task_id, links on u_si_task_id and u_vulnerability, never u_si_correlation_id. That column now holds the asset's key for such rows, so rows already sent go once more.
+- **Before you update: check your transform keys.** In ServiceNow, the staging transforms for the two remediation tables must coalesce tasks on `u_si_task_id` and links on `u_si_task_id` + `u_vulnerability` -- never on `u_si_correlation_id`. Rows already sent for assets that are not a CI go once more with their new id; with these keys they update the records you already have, with the correlation id as key they would create a second record.
+- **A truer check after each send.** After sending, SecurityInsight now checks a row it sent by its own id. A blank row of ours no longer stops a send as a ServiceNow column problem, and a row that cannot be found alerts too.
+
+## v3.1.78 — a ServiceNow send that stops part-way now sends an alert mail too
+
+### Fixes
+- **Alert when a send stops part-way.** When ServiceNow starts storing rows empty during a send, SecurityInsight stops it and now sends the alert mail, naming the table and the ServiceNow setting to fix. The rest goes on the next run.
+
+## v3.1.77 — a held ServiceNow send now sends an alert mail at once
+
+### Fixes
+- **Alert when ServiceNow is held.** When ServiceNow cannot take the send (a table, a column or the connection), an alert mail says why and what was not sent. A new setting adds people who get only this alert.
+- **Daily mail says held.** The daily mail now says held when the last ServiceNow send was held, even if a later check only warned.
+
+## v3.1.76 — remediation tasks reach ServiceNow again when the task tables lack a new column
+
+### Fixes
+- **ServiceNow remediation tasks.** A remediation task table in ServiceNow that lacks a new column no longer holds the whole push. The missing column is left out with a warning, and the tasks and their links are sent, including those held since November.
+
+## v3.1.75 — one more length in the risk analysis is guarded
+
+### Fixes
+- **A guarded length.** One more text length in the risk analysis's column count is guarded against short values.
+  Your results do not change.
+
+## v3.1.74 — the update notice says whether a security or a feature update installs
+
+### Fixes
+- **The update notice says which update installs.** While an update installs, the web app's notice now says whether it
+  is a security update of the base images or a feature update, in the app's own style.
+
+## v3.1.73 — the Community edition carries only its own parts, and keeps every mail it sends
+
+### Fixes
+- **The Community edition carries only its own parts.** The Community edition no longer carries parts that belong only to
+  the Pro edition; every mail it sends today (sign-in, test and safety-check mails) is still sent.
+
 ## v3.1.72 — the 'What changed' comparison finishes quickly on very large installs
 
 ### Fixes

@@ -29,6 +29,9 @@
 #>
 
 $script:SIFoldRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# 2026-12-04 the fold statement's own version, part of every collection's fold mark (Get-SIDataFoldRulesHash): BUMP IT whenever
+# the fold's statements change what a fold writes -- every kept collection is then folded once more by the next run
+$script:SIDataFoldVersion = 'fold-2'
 if (-not (Get-Command -Name Test-SIFindingFoldSide -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIFoldRoot, 'data-model', 'SI-RecommendationEquivalence.ps1')) }
 if (-not (Get-Command -Name Get-SIDataFullListSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIFoldRoot, '_shared', 'data-sql', 'SI-FullListSql.ps1')) }
 
@@ -219,7 +222,14 @@ AND NOT EXISTS (SELECT 1 FROM sidata.FindingEvidence AS x WHERE x.CollectionId =
 }
 
 function Get-SIDataFoldRulesHash {
-    <# PURE. #1492 the fold rules as one value (SHA-256 hex, 64): a collection folded under other rules is folded once more. #>
+    <#
+        PURE. #1492 the fold rules as one value (64 hex): a collection folded under other rules is folded once more.
+        2026-12-04 (datasync speed batch A, reviews 1 + 3): TWO PARTS. The first 48 = the SHA-256 of the RULES exactly as every
+        release before wrote it (a 3.1.80 mark has the same first 48), so What changed's pair check (Get-SIDataChangesSpanSql,
+        LEFT 48) sees the same rules across an update; the last 16 = the SHA-256 of the fold's own version
+        ($script:SIDataFoldVersion) and the columns its rules read -- a release that changes either (or the rules) folds every
+        kept collection once more (the whole value differs).
+    #>
     param($Equivalence)
     $sb = New-Object System.Text.StringBuilder
     foreach ($r in @(if ($null -ne $Equivalence) { $Equivalence.Folds })) {
@@ -232,8 +242,70 @@ function Get-SIDataFoldRulesHash {
         foreach ($p in @($r.On)) { if ($null -ne $p) { [void]$sb.Append(';on=').Append([string]$p.Evidence).Append('>').Append([string]$p.Canonical) } }
         [void]$sb.Append("`n")
     }
+    $vc = New-Object System.Text.StringBuilder
+    [void]$vc.Append('v=').Append([string]$script:SIDataFoldVersion).Append("`n")
+    $fc = $null; try { $fc = Get-SIDataFoldColumns } catch { $fc = $null }
+    if ($fc) { foreach ($k in @($fc.Keys | Sort-Object)) { [void]$vc.Append('c=').Append([string]$k).Append('>').Append([string]$fc[$k]).Append("`n") } }
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    try { -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+    try {
+        $h1 = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())) | ForEach-Object { $_.ToString('x2') })
+        $h2 = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($vc.ToString() + '|' + $sb.ToString())) | ForEach-Object { $_.ToString('x2') })
+        $h1.Substring(0, 48) + $h2.Substring(0, 16)
+    } finally { $sha.Dispose() }
+}
+
+function Get-SIDataFoldCurrentSql {
+    <#
+        PURE. 2026-12-04 (datasync speed batch A; review 3): 1 when collection @CollectionId is folded under the rules @Hash AND the
+        fold is newer than every write of the columns the rules read, else 0 -- the mark sidata.ViewState 'fold:<id>' names the
+        rules, its UpdatedAt is LATER than the collection's ContextAt (the prepared context, which writes the six fold-read
+        columns, set at the end of every fill) and its DerivedAt (the derive), both set, and the collection's ContextSet is the
+        list this release fills (@Set). Every writer of those columns therefore makes the mark stale:
+          * the view context's fill (first fill, a ContextSet change, a refill after DerivedAt moved) -- ContextAt moves on;
+          * a rederive (the asset merge, the repair, the scoped rederive, the run's own rederive) -- DerivedAt goes NULL, then
+            moves on; the scoped rederive's 'ContextAt NULL' -- ContextAt NULL;
+          * a fill still pending for another list -- ContextSet <> @Set;
+          * the fold before the views (its early fill of the six columns) -- the mark it writes predates the derive and context
+            of the same run, so the findings per CI fold once more (and write a fresh mark the tasks then trust).
+        Strictly later (DATETIME2(0) seconds): a fold in the same second as a fill is not trusted -- the safe side.
+    #>
+    "SET NOCOUNT ON; SELECT CASE WHEN OBJECT_ID(N'sidata.ViewState') IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.ViewState AS v JOIN sidata.Collection AS c ON c.CollectionId = CONVERT(int, @CollectionId) WHERE v.Name = N'fold:' + CONVERT(nvarchar(20), CONVERT(int, @CollectionId)) AND v.Value = @Hash AND c.ContextAt IS NOT NULL AND c.DerivedAt IS NOT NULL AND v.UpdatedAt > c.ContextAt AND v.UpdatedAt > c.DerivedAt AND c.ContextSet = @Set) THEN 1 ELSE 0 END;"
+}
+
+function Test-SIDataFindingFoldCurrent {
+    <#
+        2026-12-04 (datasync speed batch A, owner-approved: "the fold runs 3 times and moves 0 rows: run it once"). $true when the
+        collection is already folded under the run's rules AND after the last write of the columns the rules read
+        (Get-SIDataFoldCurrentSql) -- the findings per CI and the remediation tasks then do not fold it again: a second fold under
+        the same rules on the same rows moves nothing. Any doubt (no mark, other rules, a fill or derive after it, the prepared
+        list not known here, a read that fails) = $false: the fold runs exactly as before. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, $Equivalence)
+    try {
+        if (-not (Get-Command -Name Get-SIViewFindingSetId -ErrorAction SilentlyContinue) -or -not (Get-Command -Name Get-SIViewStoredColumns -ErrorAction SilentlyContinue)) { return $false }
+        $list = Get-SIViewStoredColumns
+        if (-not $list) { return $false }
+        $set = Get-SIViewFindingSetId -List $list
+        $idx = $Equivalence; if ($null -eq $idx) { $idx = Get-SIRecommendationEquivalence }
+        $v = & $Invoke (Get-SIDataFoldCurrentSql) @{ CollectionId = [string]$CollectionId; Hash = (Get-SIDataFoldRulesHash -Equivalence $idx); Set = [string]$set } 'scalar'
+        return ([string]$v -eq '1')
+    } catch { return $false }
+}
+
+function Invoke-SIDataFindingFoldOnce {
+    <#
+        2026-12-04 (datasync speed batch A): the fold of a step that reads the collection AFTER the data sync folded it (the findings
+        per CI, the remediation tasks). Folded already under these rules (Test-SIDataFindingFoldCurrent) = nothing is run and the
+        answer is the fold's own 'ok' with nothing moved (Skipped = $true) -- the callers' next steps (the lifecycle's aliases of
+        the evidence) read the evidence rows the first fold stored, as before. Not folded = Invoke-SIDataFindingFold, exactly as
+        before. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, $Equivalence, [scriptblock]$Log)
+    if (Test-SIDataFindingFoldCurrent -Invoke $Invoke -CollectionId $CollectionId -Equivalence $Equivalence) {
+        return [pscustomobject]@{ Status = 'ok'; Rules = 0; Folded = 0L; Findings = 0L; Restored = 0L; Moved = 0L; Carried = 0L; Error = ''; Skipped = $true }
+    }
+    if ($null -ne $Equivalence) { return (Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId $CollectionId -Equivalence $Equivalence -Log $Log) }
+    Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId $CollectionId -Log $Log
 }
 
 function Get-SIDataFoldPendingWhere {

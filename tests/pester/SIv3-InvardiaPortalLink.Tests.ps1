@@ -24,7 +24,8 @@
 BeforeDiscovery {
     # the close-loop and exemption mails are Pro (engine\asset-cmdb): their Describe runs only where Test-Path finds them --
     # skipped in a Community copy, which has neither mail
-    $script:HasCloseLoopMail = Test-Path -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))) 'engine\asset-cmdb\_shared\SI-CloseLoopMail.ps1')
+    $script:HasCloseLoopMail = (Test-Path -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))) 'engine\asset-cmdb\_shared\SI-CloseLoopMail.ps1')) -and
+        (Test-Path -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))) 'engine\asset-cmdb\_shared\SI-ExemptionMail.ps1'))
 }
 
 BeforeAll {
@@ -290,7 +291,7 @@ Describe 'the two mails without a summary carry it at the TOP (owner 2026-10-16:
         $job = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\asset-cmdb\Invoke-SICloseLoopMail.ps1'))
         # [bool]: the answer tells the daily mail's send record whether anything went out (mail off = $false)
         $job | Should -Match ([regex]::Escape('[bool](Send-SICloseLoopMail -Smtp $smtp -To $to -Subject $subject -BodyHtml $html)'))
-        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\asset-cmdb\_shared\SI-CloseLoopMail.ps1')) | Should -Match '\$r = Send-SIMail -Settings \$Smtp'
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\close-loop\_shared\SI-MailSendFrame.ps1')) | Should -Match '\$r = Send-SIMail -Settings \$Smtp'
     }
 
     It 'the management summary: the place-holder goes right after <body> -- once, never into a mail with a summary' {
@@ -316,7 +317,7 @@ Describe 'the two mails without a summary carry it at the TOP (owner 2026-10-16:
         $n.Html | Should -Not -Match 'SI portal link'
     }
     It 'the mail job marks every queued management summary before it sends (wiring; the job itself: SIv3-ExemptionMail)' {
-        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\asset-cmdb\_shared\SI-ExemptionMail.ps1')) | Should -Match ([regex]::Escape('$body = Add-SIInvardiaPortalLinkAnchor -BodyHtml ([string](Get-SIExemptionValue $p ''BodyHtml''))'))
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\close-loop\_shared\SI-MailOutbox.ps1')) | Should -Match ([regex]::Escape('$body = Add-SIInvardiaPortalLinkAnchor -BodyHtml ([string](Get-SIExemptionValue $p ''BodyHtml''))'))
     }
 }
 

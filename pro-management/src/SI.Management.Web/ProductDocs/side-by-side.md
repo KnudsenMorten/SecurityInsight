@@ -28,7 +28,7 @@ risk: 2.2 keeps running unchanged until you decide that 3 gives you what you nee
 ## What you need
 
 - An Azure subscription where you may create a resource group. It can be the subscription 2.2 uses.
-- The rights the guided install asks for. See [Install SecurityInsight Pro](install). The same rights apply to
+- The rights the guided install asks for. See [Install SecurityInsight](install). The same rights apply to
   Community, except the Pro licence.
 - For Pro: your SecurityInsight Pro licence. Without a licence, the install sets up Community.
 - Azure Cloud Shell (PowerShell).
@@ -55,8 +55,8 @@ You do not need anything from your 2.2 install to start.
    person who can. SecurityInsight 3 has its own managed identity, so it needs its own read rights, even when 2.2
    already has them.
 
-The setup steps are the same for both editions. Pro adds the licence, the Pro features in the web app and the
-updater job. See [Install SecurityInsight Pro](install) for every step.
+The setup steps are the same for both editions, and both get the updater job. Pro adds the licence and the Pro
+features in the web app. See [Install SecurityInsight](install) for every step.
 
 ## Run both and compare
 

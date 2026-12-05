@@ -44,7 +44,7 @@ Write-Host '[INFO] This job can be removed from the install: the pipeline drops 
 
 if ($ReleaseCollectionChange) {
     try {
-        . (Join-Path (Split-Path -Parent $PSScriptRoot) 'asset-cmdb/_shared/SI-VulnRelease.ps1')
+        . (Join-Path (Split-Path -Parent $PSScriptRoot) 'close-loop/_shared/SI-VulnRelease.ps1')
         . (Join-Path (Split-Path -Parent $PSScriptRoot) '_shared/SI-Guard.ps1')
         $proInvoke = $null
         if (Get-Command -Name Get-SIGuardProInvoke -ErrorAction SilentlyContinue) { $proInvoke = Get-SIGuardProInvoke }

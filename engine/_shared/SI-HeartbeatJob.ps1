@@ -713,7 +713,9 @@ function Send-SIHeartbeatTick {
           # OPEN-04: forces the signedRequests field's switch (tests)
           [AllowNull()]$SignedRequestsField,
           # #1395 LAST-RUN-1: the rows LastRun is built from (tests; default: read through -ClaimInvoke / -DataInvoke)
-          [object[]]$LastRunRows, [object[]]$LastRunPublishedRows)
+          [object[]]$LastRunRows, [object[]]$LastRunPublishedRows,
+          # #1540: the session record's row (tests; default: read through -ClaimInvoke, the Pro database)
+          [AllowNull()][object[]]$SupportSessionRows)
     $out ={ param($s, $why, $rec, $sent) [pscustomobject]@{ Status = $s; Reason = $why; Record = $rec; Sent = [bool]$sent } }
     # LIVE 2026-10-16 (#718): the hour is recorded SENT only after Invardia answered 2xx; every other end of a claimed tick
     # records it FAILED (with why), so the next execution takes the hour again -- never a claimed hour that sent nothing
@@ -798,6 +800,26 @@ function Send-SIHeartbeatTick {
             }
         } catch { if ($w.PSObject.Properties['SupportAccess']) { $w.PSObject.Properties.Remove('SupportAccess') }; $saLine = 'support access: not sent this time -- ' + $_.Exception.Message }
 
+        # #1540 (framework SUPPORT-ACCESS-1 points 2 + 3, Invardia 1.0.1545): two more SOFT state fields, every identified
+        # heartbeat, no switch (a bad shape drops that field alone at Invardia, so neither is on the resend-without list):
+        #   SupportLevels    the levels the updater applies -- Invardia sends 'read' only to an install that lists it
+        #   SupportSessions  the sessions this install's support grant job opened (its own record), newest first, at most 20;
+        #                    left OUT when the record could not be read (never an empty list invented)
+        # each in its own try: SupportLevels is never lost because SupportSessions could not be read (review round 1)
+        try {
+            if (Get-Command -Name Get-SISupportLevelsWire -ErrorAction SilentlyContinue) { $w | Add-Member -NotePropertyName 'SupportLevels' -NotePropertyValue ([object[]]@(Get-SISupportLevelsWire)) -Force }
+        } catch { if ($w.PSObject.Properties['SupportLevels']) { $w.PSObject.Properties.Remove('SupportLevels') } }
+        try {
+            if (Get-Command -Name Get-SISupportSessionsField -ErrorAction SilentlyContinue) {
+                $ssa2 = if ($PSBoundParameters.ContainsKey('SupportSessionRows')) { Get-SISupportSessionsField -Rows $SupportSessionRows } else { Get-SISupportSessionsField -Invoke $ClaimInvoke }
+                if ($null -ne $ssa2.Wire) { $w | Add-Member -NotePropertyName 'SupportSessions' -NotePropertyValue ([object[]]@($ssa2.Wire)) -Force }
+                # said when it could not be read -- "no Pro database" (Community without one) once per process, not every tick
+                $quiet = ($ssa2.Line -match 'no Pro database') -and [bool]$global:SI_SupportSessionsNoProSaid
+                if ($ssa2.Line -match 'no Pro database') { $global:SI_SupportSessionsNoProSaid = $true }
+                if ($null -eq $ssa2.Wire -and -not $quiet) { if ($saLine) { $saLine = $saLine + '; ' + $ssa2.Line } else { $saLine = $ssa2.Line } }
+            }
+        } catch { if ($w.PSObject.Properties['SupportSessions']) { $w.PSObject.Properties.Remove('SupportSessions') } }
+
         # #1065 (3.0.30, Invardia's alignment gap no-setup-steps): every one-time step this install can check, with its state
         # -- the updater's record of its last run (cfg.InstallState) and this tick's support grant read. Identified only (this
         # job sends nothing else); no step checked = no field. Never costs the tick.
@@ -864,7 +886,7 @@ function Send-SIHeartbeatTick {
             $lim = Limit-SIHeartbeatRecordSize -Record $w
             if (@($lim.Dropped).Count) { $sizeNote = ('over 48 KB: sent without {0}' -f (@($lim.Dropped) -join ', ')) }
         } catch { foreach ($k in (Get-SIHeartbeatFieldsContract).Names) { if ($w.PSObject.Properties[$k]) { $w.PSObject.Properties.Remove($k) } } }
-        $had = @(@('guardMode', 'wave', 'releaseMode', 'components', 'evidence', 'Collections', 'runProgress', 'supportSqlAccess', 'SupportAccess') + @((Get-SIHeartbeatFieldsContract).Names) + @('setupSteps', 'docsVersion', 'SignedRequests') | Where-Object { $w.PSObject.Properties[$_] })
+        $had = @(@('guardMode', 'wave', 'releaseMode', 'components', 'evidence', 'Collections', 'runProgress', 'supportSqlAccess', 'SupportAccess', 'SupportLevels', 'SupportSessions') + @((Get-SIHeartbeatFieldsContract).Names) + @('setupSteps', 'docsVersion', 'SignedRequests') | Where-Object { $w.PSObject.Properties[$_] })
 
         # the pipeline's progress and estimated end are newer than the rest of Pipeline: a heartbeat Invardia refuses (4xx)
         # WITH them is sent again with Pipeline WITHOUT them first -- never the rest of the record lost to them (the same for
@@ -898,7 +920,14 @@ function Send-SIHeartbeatTick {
         $dropped = @($had | Where-Object { -not $s.Record.PSObject.Properties[$_] })
         $etaNote = if ($etaState.Dropped -and $s.Record.PSObject.Properties['Pipeline']) { 'Invardia did not take the pipeline estimate -- sent again without it' } else { '' }
         $note = @($sizeNote, $etaNote, $(if ($dropped.Count) { 'Invardia did not take ' + ($dropped -join ', ') + ' -- sent again without them' } else { '' }), $(if ($progress -and $s.Record.PSObject.Properties['runProgress']) { 'pipeline ' + $progress.state } else { '' }), $(if ($ssa) { [string]$ssa.Text } else { '' }), $(if ($sgs) { [string]$sgs.Text } else { '' }), $saLine, $(if ($Extra) { 'the extra heartbeat after a support access change' } else { '' })) | Where-Object { $_ }
-        & $out 'sent' (Get-SIHeartbeatTickLine -Status 'sent' -Context $Context -Answer $answer -Fields $sentFields -Note ($note -join '; ')) $s.Record $true
+        $sentRes = & $out 'sent' (Get-SIHeartbeatTickLine -Status 'sent' -Context $Context -Answer $answer -Fields $sentFields -Note ($note -join '; ')) $s.Record $true
+        # #1540: what Invardia's answer said about support (support.state, supportConsent.level) -- the heartbeat script closes
+        # an open support grant at once when it went down; '' = not said
+        $sentRes | Add-Member -NotePropertyName 'SupportState' -NotePropertyValue $(if ($s.Result.PSObject.Properties['SupportState']) { [string]$s.Result.SupportState } else { '' }) -Force
+        $sentRes | Add-Member -NotePropertyName 'SupportLevel' -NotePropertyValue $(if ($s.Result.PSObject.Properties['SupportLevel']) { [string]$s.Result.SupportLevel } else { '' }) -Force
+        # round 2: WHEN the answer was received (the real clock) -- a session opened after it is not judged by it
+        $sentRes | Add-Member -NotePropertyName 'SupportAnswerUtc' -NotePropertyValue ([datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)) -Force
+        $sentRes
     } catch {
         $failWhy = ConvertTo-AitUplinkRedacted -Text $_.Exception.Message
         if (-not $global:SI_HeartbeatJobWarned) { $global:SI_HeartbeatJobWarned = $true; try { Write-Warning ("The Invardia support link could not prepare this report ({0}). Nothing else is affected; it is retried next cycle." -f $failWhy) } catch { } }

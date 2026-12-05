@@ -313,7 +313,8 @@ param(
     # Tests only: Download { param($Url, $OutFile) }, RunInstaller { param($Path, $Arguments) } -> exit code, TempRoot,
     # NoteDir, SignIn { param($TenantId, $SubscriptionId) } -> @{ TenantId; Account; Token }, GetPackage { param($Url, $Token) } ->
     # @{ Status; Body; Error }, TrustedKeys { } -> the update-signing keys, CodeRoot (the package root its code is loaded from),
-    # RestHttp (replaces the REST layer's one HTTP call, Invoke-SIAzRestHttp, under the real sign-in)
+    # RestHttp (replaces the REST layer's one HTTP call, Invoke-SIAzRestHttp, under the real sign-in), RetrySleep { param($Seconds) }
+    # (the wait before a 503 / 429 answer from Invardia is asked again)
     [Parameter(DontShow)][System.Collections.IDictionary]$LauncherSeams
 )
 #Requires -Version 5.1
@@ -321,7 +322,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.72'
+$__siLauncherVersion = '3.1.81'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -4954,7 +4955,7 @@ $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = 'd6068eb409f17
 |    [pscustomobject]$out
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '2361577424cf19032300687da982d06ad389ec8b527655701bf7140ced582973'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '5a22e0f1575183709f39fc4ab0b3febe614be767841b116fb93bb20e174f5d47'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SI -- publish rows to a Log Analytics custom table through the normal DCR path.
@@ -5543,7 +5544,7 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '2361577424c
 |            param($scope)
 |            $global:AzDceDetails = Get-SIDceList @AuthParams -Verbose:$false 4>$null
 |            $global:AzDcrDetails = Get-SIDcrList @AuthParams -Verbose:$false 4>$null
-|            if (Get-Command Apply-SIDcrScopeFilter -ErrorAction SilentlyContinue) {
+|            if (Get-Command Apply-SIDcrScopeFilter -ErrorAction Ignore) {
 |                Apply-SIDcrScopeFilter -Scope $scope -DcrName $DcrName -DceName $global:SI_DceName `
 |                                       -SubscriptionId $global:SI_AzSubscriptionId `
 |                                       -DceResourceGroup $global:SI_DceResourceGroup `
@@ -9466,7 +9467,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |    $st['Exchange'] = $null
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b6d63f55a48ad4d959c5bf033994c3218500240aeec91aef5bd00679d0c'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c9edf2a2960ab2114f233fc07b6f3a271a5268cd689b088239c53c14034488c8'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- UPDATES FROM INVARDIA (#240). The client side of Invardia's frozen update contract v1 (owner
@@ -9490,6 +9491,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |        200 { manifest, manifestB64, signature, keyId, downloadUrl }
 |        204 nothing released for this install's ring + kind     401 the install key     403 the licence (reason)
 |        404 product   422 invalid request (fields; 'ring' when the pull carries none)   429 slow down (Retry-After)
+|        503 + 429 are asked again in the same run after Retry-After (up to 120 s; 30 s without one), at most 3 attempts in
+|        all (SI-InvardiaRetry.ps1, framework rule 2026-12-04: invardia.com answers 503 while it deploys); then as above. A
+|        Retry-After above 120 s is not waited for: the answer decides at once (429 -> nextTryUtc)
 |    THE RING IS SECURITYINSIGHT'S (framework UPDATE-1.7, operator 2026-10-06: "Solution (si, pim) decides WHAT version and
 |      WHICH Ring to release in updates, Invardia relays only"): the pull carries this environment's OWN ring -- the updater's
 |      SI_UPDATER_RING, else the ring recorded for the install (cfg.InstallState 'Ring', #308). With no ring known, NO pull is
@@ -9519,6 +9523,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |
 |# Invardia S16: the install's lasting id (SI-InstallId) as X-Invardia-Install-Id on the manifest pull
 |if (-not (Get-Command -Name ConvertTo-SIInvardiaInstallId -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-InvardiaInstallId.ps1')) }
+|# 503 / 429 + Retry-After on Invardia's update calls (framework rule, 2026-12-04): the ONE rule, Invoke-SIInvardiaRetry
+|if (-not (Get-Command -Name Invoke-SIInvardiaRetry -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-InvardiaRetry.ps1')) }
 |
 |$script:SIInvardiaUpdateProduct      = 'securityinsight'
 |$script:SIInvardiaUpdateDefaultBase   = 'https://invardia.com'
@@ -9886,8 +9892,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |function Invoke-SIInvardiaUpdateHttp {
 |    <#
 |        One POST with a JSON body and, when given, the install key in its header (-KeyHeader; the key claim sends none).
-|        Returns @{ Status (0 = no answer); Body; RetryAfter; Error }; never throws. Headers are not part of exception text,
-|        and the error text is scrubbed anyway.
+|        Returns @{ Status (0 = no answer); Body; RetryAfter; RetryAfterHeader (the header as sent, for Invoke-SIInvardiaRetry);
+|        Error }; never throws. Headers are not part of exception text, and the error text is scrubbed anyway.
 |    #>
 |    param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][string]$Body, [AllowEmptyString()][string]$InstallKey,
 |          [string]$KeyHeader = $script:SIInvardiaUpdateKeyHeader, [int]$TimeoutSec = 60,
@@ -9900,15 +9906,15 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |    try {
 |        $r = Invoke-WebRequest -Method Post -Uri $Uri -Headers $h -Body $Body -ContentType 'application/json' -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
 |        $content = $r.Content; if ($content -is [byte[]]) { $content = [System.Text.Encoding]::UTF8.GetString($content) }
-|        return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$content; RetryAfter = 0; Error = '' }
+|        return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$content; RetryAfter = 0; RetryAfterHeader = ''; Error = '' }
 |    } catch {
 |        $resp = $null; try { $resp = $_.Exception.Response } catch { }
-|        if (-not $resp) { return [pscustomobject]@{ Status = 0; Body = ''; RetryAfter = 0; Error = (Hide-SIInvardiaSecret "$($_.Exception.Message)" -Secret $InstallKey) } }
+|        if (-not $resp) { return [pscustomobject]@{ Status = 0; Body = ''; RetryAfter = 0; RetryAfterHeader = ''; Error = (Hide-SIInvardiaSecret "$($_.Exception.Message)" -Secret $InstallKey) } }
 |        $code = 0; try { $code = [int]$resp.StatusCode } catch { }
 |        $text = ''
 |        if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $text = [string]$_.ErrorDetails.Message }
 |        elseif ($resp -is [System.Net.WebResponse]) { try { $sr = New-Object System.IO.StreamReader($resp.GetResponseStream()); $text = $sr.ReadToEnd(); $sr.Close() } catch { } }
-|        return [pscustomobject]@{ Status = $code; Body = (Hide-SIInvardiaSecret $text -Secret $InstallKey); RetryAfter = (Get-SIInvardiaRetryAfter $resp); Error = "HTTP $code" }
+|        return [pscustomobject]@{ Status = $code; Body = (Hide-SIInvardiaSecret $text -Secret $InstallKey); RetryAfter = (Get-SIInvardiaRetryAfter $resp); RetryAfterHeader = (Get-SIInvardiaRetryAfterHeader $resp); Error = "HTTP $code" }
 |    }
 |}
 |
@@ -9963,6 +9969,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |        -Seams.ReadSecret (SI-Invardia-InstallKey, SI-License).
 |        -Seams (hashtable of scriptblocks, all optional except ReadSecret when the key / licence are not given):
 |          Http        { param($Uri, $Body, $InstallKey, $KeyHeader, $InstallId) } -> @{ Status; Body; RetryAfter; Error }   (default Invoke-SIInvardiaUpdateHttp)
+|                      -- through Invoke-SIInvardiaRetry (SI-InvardiaRetry.ps1): a 503 / 429 is asked again, at most 3 attempts
+|          RetrySleep  { param($Seconds) } the wait between those attempts (default Start-Sleep)
 |          ReadSecret  { param($Name) } -> text or $null
 |        -InstallId (Invardia S16): the install's LASTING id; not given = read (only) from SI-InstallId through ReadSecret.
 |        A GUID goes as X-Invardia-Install-Id; none / not a GUID / unreadable = no header (the pull itself is unchanged).
@@ -9994,7 +10002,10 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |        [AllowEmptyString()][string]$AppliedWave = '',
 |        [AllowEmptyString()][string]$AppliedVersion = '',
 |        # Invardia S16: the install's lasting id (SI-InstallId); not given = read through -Seams.ReadSecret
-|        [AllowNull()][AllowEmptyString()][string]$InstallId
+|        [AllowNull()][AllowEmptyString()][string]$InstallId,
+|        # the attempts on a 503 / 429 (Invoke-SIInvardiaRetry; 1-3): 1 = asked once -- the pipeline runner's wake-up, which
+|        # must not wait before its run (its next wake-up asks again)
+|        [ValidateRange(1, 3)][int]$MaxAttempts = 3
 |    )
 |    $key = $InstallKey
 |    try {
@@ -10021,7 +10032,12 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |        # Invardia S16: the lasting id, READ ONLY (never created by the pull); '' = no header
 |        $iid = if ($PSBoundParameters.ContainsKey('InstallId')) { ConvertTo-SIInvardiaInstallId $InstallId } elseif ($Seams['ReadSecret'] -or $Seams['ReadVersions']) { Get-SIInvardiaInstallId -ReadSecret $Seams['ReadSecret'] -ReadVersions $Seams['ReadVersions'] } else { '' }
 |        $http = if ($Seams['Http']) { $Seams['Http'] } else { { param($u, $b, $k, $hn, $id) Invoke-SIInvardiaUpdateHttp -Uri $u -Body $b -InstallKey $k -KeyHeader $hn -InstallId $id -TimeoutSec $TimeoutSec } }
-|        $r = & $http $ManifestUri (New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN) $key $KeyHeader $iid
+|        # 503 / 429: asked again after Retry-After (up to 120 s, 30 s without one; above 120 s not waited for -- nextTryUtc
+|        # applies), at most -MaxAttempts; then the last answer decides below exactly as before. The pull is a READ -- Invardia
+|        # changes nothing for it -- so asking again doubles nothing.
+|        $body0 = New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN
+|        $onWait = { param($st, $s, $n) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog ("{0} manifest: Invardia answered {1} -- asked again in {2} s (attempt {3} of {4})" -f $Kind, $st, $s, ($n + 1), $MaxAttempts) } }
+|        $r = Invoke-SIInvardiaRetry -Call { & $http $ManifestUri $body0 $key $KeyHeader $iid } -Sleep $Seams['RetrySleep'] -OnWait $onWait -MaxAttempts $MaxAttempts
 |        $code = [int]$r.Status
 |        # Parsed RAW (downloadUrl carries its token); every text taken from it for a reason is scrubbed in $why.
 |        $body = [string]$r.Body
@@ -10388,7 +10404,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |             the identity's own token (-Seams.TenantId), never config. 201 -> the key is stored and read back, and the
 |             answer's updates.endpoint / updates.header are kept in the state for the manifest pulls.
 |        -State is the update state (ConvertFrom-SIInvardiaUpdateState); the claim's outcome is recorded in it.
-|        -Seams: ReadSecret, WriteSecret, TenantId (required); ClaimHttp { param($Uri, $Body) } (default: a POST with no key).
+|        -Seams: ReadSecret, WriteSecret, TenantId (required); ClaimHttp { param($Uri, $Body) } (default: a POST with no key);
+|        RetrySleep { param($Seconds) } (the wait before a 503 / 429 claim is asked again, UPDATE-RETRY-AFTER-1; default Start-Sleep);
+|        RetryOnWait { param($Status, $Seconds, $Attempt) } (told before each wait -- the guided install prints it).
 |        Returns @{ Action; Reason; StatusCode; HasKey; Environment; TelemetryEnabled }. Action: bundle | present | claimed |
 |        conflict | held | forbidden | invalid | waiting | network | off | error. The key is never in it.
 |    #>
@@ -10444,7 +10462,19 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |
 |        $base = Get-SIInvardiaUpdateBaseUrl -BaseUrl $BaseUrl
 |        $http = if ($Seams['ClaimHttp']) { $Seams['ClaimHttp'] } else { { param($u, $b) Invoke-SIInvardiaUpdateHttp -Uri $u -Body $b -InstallKey '' -TimeoutSec $TimeoutSec } }
-|        $r = & $http ('{0}/api/install-keys/claim' -f $base) $(if ($Community) { New-SIInvardiaClaimBody -TenantId $tenant -Community } else { New-SIInvardiaClaimBody -TenantId $tenant -Licence ([string]$lic) })
+|        $claimUri = '{0}/api/install-keys/claim' -f $base
+|        $claimBody = if ($Community) { New-SIInvardiaClaimBody -TenantId $tenant -Community } else { New-SIInvardiaClaimBody -TenantId $tenant -Licence ([string]$lic) }
+|        # framework UPDATE-RETRY-AFTER-1 (scope 2026-12-04: the install-key claim too): a 503 / 429 is asked again after
+|        # Retry-After (at most 120 s; 30 s without one), 3 attempts in all; above 120 s the answer comes back at once (the
+|        # 'waiting' rule below). RetrySleep: the wait (tests). A 503 / 429 is meant as "not served" -- but if Invardia served the
+|        # claim and only its answer was lost, the ask again is answered 409 keyExists: the key exists at Invardia and never
+|        # reached this install. That answer cannot be told from a key claimed by someone else, so it is said for what it is
+|        # (review round 2, item 8): the conflict's reason names the earlier busy answer and asks for the key to be sent again.
+|        # (scoped review, LOW: only a 503 counts -- a 429 is "slow down", an ask that was NOT served)
+|        $claimSeen = @{ Waits = 0 }
+|        $claimOnWait = { param($st, $sec, $att) if ([int]$st -eq 503) { $claimSeen.Waits++ }; if ($Seams['RetryOnWait']) { & $Seams['RetryOnWait'] $st $sec $att } }
+|        $r = Invoke-SIInvardiaRetry -Call { & $http $claimUri $claimBody } -Sleep $Seams['RetrySleep'] -OnWait $claimOnWait
+|        $claimBody = $null
 |        $code = [int]$r.Status
 |        $j = $null; if ("$($r.Body)".Trim()) { try { $j = "$($r.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
 |        $p = { param($o, $n) if ($o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
@@ -10477,6 +10507,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c3687b
 |                    '^keyExists$'                     { 'the key was reset or exists: ask Invardia support for a reset of this install''s key' }
 |                    '^tenantBelongsToAnotherCompany$' { 'this tenant belongs to another company at Invardia -- contact Invardia support' }
 |                    default                           { "Invardia refused the claim (409{0}) -- contact Invardia support" -f $(if ($err) { ": $err" } else { '' }) }
+|                }
+|                if ($err -eq 'keyExists' -and $claimSeen.Waits -gt 0) {
+|                    $msg = 'Invardia was busy at the first ask and then answered that the key already exists: the first ask was probably served, so the key exists at Invardia but did not reach this install -- ask Invardia support to send this install''s key again (or reset it), then claim it again once'
 |                }
 |                return (& $out 'conflict' $msg 409)
 |            }
@@ -11342,6 +11375,154 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaInstallId.ps1'] = @{ Sha256 = '981
 |    return $Record
 |}
 '@ }
+$__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = '2abc9ad2960d309fcedd126f05e46cc82e23d8ed7d7a191debfb7d5f8288b7e2'; Text = @'
+|#Requires -Version 5.1
+|<#
+|    SecurityInsight -- RETRY-AFTER ON INVARDIA'S UPDATE CALLS (framework rule agreed with Invardia 2026-12-04, for every product:
+|    while invardia.com deploys, /api/updates/* can answer 503 with Retry-After: 30).
+|
+|    THE ONE RULE, used by every invardia.com update call SecurityInsight makes:
+|      * 503 and 429 are asked again: wait the Retry-After header's seconds (up to 120 s); 30 s when the header is missing,
+|        0, or not a number of seconds (an HTTP date is not a number: 30 s); at most 3 attempts in all (a caller may ask for
+|        fewer: -MaxAttempts 1 = never asked again);
+|      * a Retry-After ABOVE 120 s is not waited for here: the answer comes back at once, so the caller's own "not before"
+|        (the update state's nextTryUtc, the next tick, the next check) applies;
+|      * every other answer -- 2xx (204 and 304 too), any other 4xx, 5xx other than 503, and no answer at all (status 0, or a
+|        call that throws) -- comes back from the FIRST attempt, exactly as before;
+|      * after the last attempt the LAST answer comes back unchanged, so each caller gives up exactly as it did before
+|        (the same reason text, the same status).
+|    WHICH CALLS: framework UPDATE-RETRY-AFTER-1 (scope clarified 2026-12-04) covers every Invardia update / keys / signal /
+|    community / licence / install-package call. A 503 / 429 is an answer to a request that was NOT served, so asking again
+|    cannot double anything: the manifest pull is a POST but a read; the licence knock (POST /api/licence-requests) returns
+|    the same request on a repeat knock (with a new pull token, which replaces the old); the licence pull
+|    (POST /api/licence-requests/pull) is a read of that request. Each caller listed below goes through it.
+|
+|    The callers: Request-SIInvardiaManifest (engine/_shared/SI-InvardiaUpdate.ps1, POST .../manifest; the pipeline runner's
+|    wake-up asks it with -MaxAttempts 1); the Community manifest GET (container/updater/_shared/SI-UpdaterCommunity.ps1); the
+|    update-now head call and signal GET of the heartbeat (engine/_shared/SI-UpdateNowSignal.ps1) and of the forced-update
+|    check (container/updater/_shared/SI-UpdaterForce.ps1); the launcher's release-of-the-ring GET
+|    (setup/Install-SecurityInsight.Launcher.ps1); the Community publisher's read-back (setup/Publish-SICommunityRelease.ps1);
+|    the licence knock and pull (engine/_shared/SI-LicenceRequest.ps1 Invoke-SILicenceRequest, and the updater's edition
+|    request container/updater/_shared/SI-UpdaterLicencePull.ps1).
+|
+|    PURE apart from the wait, and the wait is injected (-Sleep), so a test never sleeps. The values are LITERALS inside each
+|    function (no $script: state): these functions are loaded by one script and called from another's scope. PS 5.1 and 7.
+|#>
+|
+|function Get-SIInvardiaRetryAfterSeconds {
+|    <# PURE. A Retry-After value (the header text, a number, a TimeSpan, .NET's RetryConditionHeaderValue, or nothing) -> its
+|       whole seconds (a number of any length; never more than [int]::MaxValue), or -1 when it is missing, 0 or less, or not
+|       a number of seconds (an HTTP date included). #>
+|    param([AllowNull()]$RetryAfter)
+|    $v = $RetryAfter
+|    if ($null -eq $v) { return -1 }
+|    if ($v -is [System.Array]) { if ($v.Count -lt 1) { return -1 }; $v = $v[0]; if ($null -eq $v) { return -1 } }
+|    $sec = -1.0
+|    if ($v -is [TimeSpan]) { $sec = $v.TotalSeconds }
+|    elseif ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal] -or $v -is [single] -or $v -is [int16] -or $v -is [byte]) { $sec = [double]$v }
+|    elseif ($v.GetType().FullName -eq 'System.Net.Http.Headers.RetryConditionHeaderValue') {
+|        if ($null -ne $v.Delta) { $sec = $v.Delta.TotalSeconds } else { return -1 }
+|    } else {
+|        $t = "$v".Trim()
+|        if ($t -notmatch '^\d+$') { return -1 }
+|        $sec = [double]$t
+|    }
+|    if ($sec -le 0) { return -1 }
+|    [int][Math]::Min([double][int]::MaxValue, [Math]::Ceiling($sec))
+|}
+|
+|function ConvertTo-SIInvardiaRetryWait {
+|    <# PURE. A Retry-After value -> the seconds one wait of the rule lasts: its whole seconds clamped to 120; 30 when it is
+|       missing, 0 (0 waits 30 s, never a tight loop), less, or not a number of seconds (an HTTP date included). Whether a
+|       value above 120 is waited for at all is Get-SIInvardiaRetryStep's: it is not. #>
+|    param([AllowNull()]$RetryAfter)
+|    $s = Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter
+|    if ($s -lt 1) { return 30 }
+|    [int][Math]::Min(120, $s)
+|}
+|
+|function Get-SIInvardiaRetryAfterValue {
+|    <# PURE. The Retry-After an answer carries (hashtable or object): RetryAfterHeader (the header as sent), else RetryAfter /
+|       retryAfter, else Headers['Retry-After']; $null when it carries none. #>
+|    param([AllowNull()]$Answer)
+|    if ($null -eq $Answer) { return $null }
+|    $get = { param($o, $n)
+|        if ($null -eq $o) { return $null }
+|        if ($o -is [System.Collections.IDictionary]) { foreach ($k in @($o.Keys)) { if ("$k" -ieq $n) { return $o[$k] } }; return $null }
+|        $p = $o.PSObject.Properties[$n]; if ($p) { $p.Value } else { $null } }
+|    foreach ($n in 'RetryAfterHeader', 'RetryAfter') {
+|        $x = & $get $Answer $n
+|        if ($null -ne $x -and "$x".Trim()) { return $x }
+|    }
+|    $h = & $get $Answer 'Headers'
+|    if ($null -ne $h) { $x = & $get $h 'Retry-After'; if ($null -ne $x -and "$x".Trim()) { return $x } }
+|    $null
+|}
+|
+|function Get-SIInvardiaRetryStep {
+|    <# PURE. THE RULE. -Status of attempt -Attempt (1 = the first) and its -RetryAfter -> the seconds to wait before asking
+|       again, or -1 = no further attempt (return this answer as it is): not a 503 / 429, the last of -MaxAttempts (default 3),
+|       or a Retry-After above 120 s (the caller's own next check applies). #>
+|    param([int]$Status, [AllowNull()]$RetryAfter, [int]$Attempt = 1, [ValidateRange(1, 3)][int]$MaxAttempts = 3)
+|    if ($Status -ne 503 -and $Status -ne 429) { return -1 }
+|    if ($Attempt -ge $MaxAttempts) { return -1 }
+|    if ((Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter) -gt 120) { return -1 }
+|    ConvertTo-SIInvardiaRetryWait -RetryAfter $RetryAfter
+|}
+|
+|function Get-SIInvardiaAnswerStatus {
+|    <# PURE. The HTTP status of an answer: Status / status / StatusCode; 0 when it carries none. #>
+|    param([AllowNull()]$Answer)
+|    if ($null -eq $Answer) { return 0 }
+|    foreach ($n in 'Status', 'StatusCode') {
+|        $x = $null
+|        if ($Answer -is [System.Collections.IDictionary]) { foreach ($k in @($Answer.Keys)) { if ("$k" -ieq $n) { $x = $Answer[$k]; break } } }
+|        else { $p = $Answer.PSObject.Properties[$n]; if ($p) { $x = $p.Value } }
+|        if ($null -ne $x) { try { return [int]$x } catch { return 0 } }
+|    }
+|    0
+|}
+|
+|function Get-SIInvardiaRetryAfterHeader {
+|    <# The Retry-After header of an HTTP response as sent ('' when none): Windows PowerShell's WebResponse, or PowerShell 7's /
+|       HttpClient's HttpResponseMessage. Never throws. #>
+|    param([AllowNull()]$Response)
+|    try {
+|        if ($null -eq $Response) { return '' }
+|        if ($Response -is [System.Net.WebResponse]) { return [string]$Response.Headers['Retry-After'] }
+|        if ($Response.PSObject.Properties['Headers'] -and $Response.Headers -and $Response.Headers.PSObject.Properties['RetryAfter'] -and $null -ne $Response.Headers.RetryAfter) {
+|            $ra = $Response.Headers.RetryAfter
+|            if ($null -ne $ra.Delta) { return [string][int][Math]::Ceiling($ra.Delta.TotalSeconds) }
+|            return [string]$ra
+|        }
+|    } catch { }
+|    ''
+|}
+|
+|function Invoke-SIInvardiaRetry {
+|    <#
+|        Runs -Call (an Invardia update / licence call of the list above; it returns an answer with Status, and RetryAfter / RetryAfterHeader /
+|        Headers['Retry-After'] when it has one) under THE RULE above, and returns the answer to give up on or use -- the first
+|        one the rule does not ask again for, or the last attempt's. A -Call that throws (no answer) is not asked again: the
+|        throw goes to the caller as before. -Sleep { param($Seconds) } waits (default Start-Sleep; tests pass their own).
+|        -OnWait { param($Status, $Seconds, $Attempt) } is told before each wait (a log line; never required).
+|    #>
+|    param([Parameter(Mandatory)][scriptblock]$Call, [AllowNull()][scriptblock]$Sleep, [AllowNull()][scriptblock]$OnWait,
+|          # the attempts in all (1-3; 1 = asked once, never again -- a caller that must not wait)
+|          [ValidateRange(1, 3)][int]$MaxAttempts = 3)
+|    $__siRtSleep = if ($Sleep) { $Sleep } else { { param($s) Start-Sleep -Seconds $s } }
+|    $__siRtAttempt = 0
+|    while ($true) {
+|        $__siRtAttempt++
+|        $__siRtAnswer = & $Call
+|        $__siRtStatus = Get-SIInvardiaAnswerStatus -Answer $__siRtAnswer
+|        $__siRtWait = Get-SIInvardiaRetryStep -Status $__siRtStatus -RetryAfter (Get-SIInvardiaRetryAfterValue -Answer $__siRtAnswer) -Attempt $__siRtAttempt -MaxAttempts $MaxAttempts
+|        if ($__siRtWait -lt 0) { return $__siRtAnswer }
+|        if ($OnWait) { try { & $OnWait $__siRtStatus $__siRtWait $__siRtAttempt } catch { } }
+|        & $__siRtSleep $__siRtWait
+|    }
+|}
+'@ }
 $__siLauncherFiles['engine/_shared/SI-InvardiaUpdateKeys.json'] = @{ Sha256 = 'df34af77594ad139e018fc08d6bcd909442f5c9bfccad4c71a26e4bee7c42a02'; Text = @'
 |{
 |  "_comment": "SecurityInsight Pro -- the TRUSTED update-signing public keys. A manifest from Invardia is used only when its RS256 signature verifies against one of these, chosen by the manifest answer's keyId (exact string). Only PUBLIC keys are here; rotation = Invardia sends a new key, it is added here (old and new side by side) and shipped, then the old one is removed. A key list fetched at run time (GET /api/updates/keys) is never trusted on its own: a key is trusted only when it is in this file, which ships with the release. An empty list refuses every manifest. Entry forms: { keyId, certificateB64 (+ thumbprint, checked) } | { keyId, jwk: { kty: 'RSA', n, e } } | { keyId, publicKeyPem } | { keyId, modulus, exponent }.",
@@ -11579,23 +11760,24 @@ function Get-SILauncherRouteRefusal {
 }
 
 function Invoke-SILauncherPackageGet {
-    <# GET the release route: Pro with the admin's ARM token, Community anonymous (-Token ''). Returns @{ Status (0 = no answer); Body; Error }; never
-       throws, and the token is never in what it returns. #>
+    <# GET the release route: Pro with the admin's ARM token, Community anonymous (-Token ''). Returns @{ Status (0 = no answer); Body; Error;
+       RetryAfterHeader }; never throws, and the token is never in what it returns. #>
     param([Parameter(Mandatory)][string]$Url, [AllowEmptyString()][string]$Token = '', [int]$TimeoutSec = 60)
     $h = @{ Accept = 'application/json'; 'User-Agent' = 'SecurityInsight-Installer' }
     if ("$Token".Trim()) { $h['Authorization'] = 'Bearer ' + $Token }
     try {
         $r = Invoke-WebRequest -Method Get -Uri $Url -Headers $h -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
         $c = $r.Content; if ($c -is [byte[]]) { $c = [System.Text.Encoding]::UTF8.GetString($c) }
-        return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$c; Error = '' }
+        return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$c; Error = ''; RetryAfterHeader = '' }
     } catch {
         $resp = $null; try { $resp = $_.Exception.Response } catch { }
-        if (-not $resp) { return [pscustomobject]@{ Status = 0; Body = ''; Error = $(if ("$Token".Trim()) { ("$($_.Exception.Message)").Replace($Token, '<withheld>') } else { "$($_.Exception.Message)" }) } }
+        if (-not $resp) { return [pscustomobject]@{ Status = 0; Body = ''; Error = $(if ("$Token".Trim()) { ("$($_.Exception.Message)").Replace($Token, '<withheld>') } else { "$($_.Exception.Message)" }); RetryAfterHeader = '' } }
         $code = 0; try { $code = [int]$resp.StatusCode } catch { }
         $text = ''
         if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $text = [string]$_.ErrorDetails.Message }
         elseif ($resp -is [System.Net.WebResponse]) { try { $sr = New-Object System.IO.StreamReader($resp.GetResponseStream()); $text = $sr.ReadToEnd(); $sr.Close() } catch { } }
-        return [pscustomobject]@{ Status = $code; Body = $text; Error = ('HTTP {0}' -f $code) }
+        $ra = ''; if (Get-Command -Name Get-SIInvardiaRetryAfterHeader -ErrorAction SilentlyContinue) { $ra = Get-SIInvardiaRetryAfterHeader $resp }
+        return [pscustomobject]@{ Status = $code; Body = $text; Error = ('HTTP {0}' -f $code); RetryAfterHeader = $ra }
     }
 }
 
@@ -11781,7 +11963,10 @@ do {
         # Pro: the admin's ARM token (Invardia hands the Pro package only to a signed-in admin of the tenant); Community: anonymous
         $bearer = if ($isPro) { "$($who.Token)" } else { '' }
         $ans = $null
-        try { $ans = & $getPackage $url $bearer } catch { $ans = [pscustomobject]@{ Status = 0; Body = ''; Error = "$($_.Exception.Message)" } }
+        # 503 / 429 (invardia.com deploying, or asking to slow down): asked again after Retry-After (at most 120 s; 30 s without
+        # one), at most 3 attempts (Invoke-SIInvardiaRetry, engine/_shared/SI-InvardiaRetry.ps1) -- a GET, so asking again changes nothing
+        $raWait = { param($st, $s, $n) Write-Host ('  Invardia answered {0} -- asking again in {1} s (attempt {2} of 3)' -f $st, $s, ($n + 1)) -ForegroundColor Yellow }
+        try { $ans = Invoke-SIInvardiaRetry -Call { & $getPackage $url $bearer } -Sleep $seam['RetrySleep'] -OnWait $raWait } catch { $ans = [pscustomobject]@{ Status = 0; Body = ''; Error = "$($_.Exception.Message)" } }
         $who = $null; $bearer = ''   # the token is not kept by the launcher (the sign-in itself stays in the process for the installer)
         if (-not $ans -or [int]$ans.Status -ne 200) {
             $why = Get-SILauncherRouteRefusal -Status $(if ($ans) { [int]$ans.Status } else { 0 }) -Body $(if ($ans) { [string]$ans.Body } else { '' }) -ErrorText $(if ($ans -and $ans.PSObject.Properties['Error']) { [string]$ans.Error } else { '' }) -Edition $edition

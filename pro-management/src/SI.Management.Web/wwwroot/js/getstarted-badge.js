@@ -1,14 +1,33 @@
-// Get Started's red ! on the menu (Admins): shortly after a page has loaded, ask the server how many REQUIRED setup steps
-// are still open (/Admin/GetStarted?handler=Badge -- computed from the install's data, cached there for a minute) and show
-// the ! while any is. Nothing is stored in the browser: the ! is gone by itself once the steps are done.
+// Get Started's red count on the menu (Admins; #1549, framework WIZARD-1 + PENDING-1): shortly after a page has loaded, ask
+// the server how many REQUIRED setup steps are still open (/Admin/GetStarted?handler=Badge -- the Get Started page's own
+// evaluation of the install's data, cached there for a minute) and show that number while any is open. Nothing is stored
+// in the browser: the count is gone by itself once the steps are done; the menu entry itself always stays.
+// The number is written in the viewer's number format (BRAND-2.6): the page's <html data-number-locale> through
+// Intl.NumberFormat, exactly as wwwroot/js/app/numbers.js does. numbers.js also offers window.SINumber.format, but this
+// script keeps its own copy because it may run before main.js (which loads numbers.js) has loaded.
 (function () {
   'use strict';
   var DELAY_MS = 1500;
+  var IDLE_LABEL = 'Required setup steps open';
+  function formatCount(n) {
+    var l = document.documentElement.getAttribute('data-number-locale');
+    try { return new Intl.NumberFormat(l && l.length ? l : 'en-US', { maximumFractionDigits: 0 }).format(n); }
+    catch (e) { return new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(n); }
+  }
+  function label(open, text) {
+    return open === 1 ? '1 required setup step open' : text + ' required setup steps open';
+  }
   function apply(badge, open) {
     if (open > 0) {
+      var text = formatCount(open);
+      badge.textContent = text;
+      badge.setAttribute('aria-label', label(open, text));
+      badge.title = label(open, text);
       badge.hidden = false;
-      badge.title = open === 1 ? 'A required setup step is still open' : open + ' required setup steps are still open';
     } else {
+      badge.textContent = '';
+      badge.setAttribute('aria-label', IDLE_LABEL);
+      badge.title = IDLE_LABEL;
       badge.hidden = true;
     }
   }

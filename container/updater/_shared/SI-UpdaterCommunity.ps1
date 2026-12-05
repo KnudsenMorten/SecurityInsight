@@ -40,15 +40,15 @@ function Get-SIUpdaterCommunityBase {
 }
 
 function Invoke-SIUpdaterCommunityManifestHttp {
-    <# The one anonymous GET (the default GetManifest seam). Returns @{ Status; Body } -- an HTTP error is a status, never a throw;
-       no answer at all throws (the run then says the endpoint could not be read and changes nothing). #>
+    <# The one anonymous GET (the default GetManifest seam). Returns @{ Status; Body; RetryAfterHeader } -- an HTTP error is a
+       status, never a throw; no answer at all throws (the run then says the endpoint could not be read and changes nothing). #>
     param([Parameter(Mandatory)][string]$Url)
     try {
         $r = Invoke-WebRequest -Uri $Url -Method Get -UseBasicParsing -TimeoutSec 60 -Headers @{ Accept = 'application/json' } -ErrorAction Stop
-        [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$r.Content }
+        [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$r.Content; RetryAfterHeader = '' }
     } catch {
         $resp = $null; try { $resp = $_.Exception.Response } catch { }
-        if ($resp -and $resp.StatusCode) { return [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = '' } }
+        if ($resp -and $resp.StatusCode) { return [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = ''; RetryAfterHeader = (Get-SIInvardiaRetryAfterHeader $resp) } }
         throw
     }
 }
@@ -123,6 +123,23 @@ function Get-SIUpdaterCommunityReleaseCommit {
 $script:SIUpdaterCommunityRequiredFiles = @('setup/Invoke-SIContainerUpdate.ps1', 'container/updater/Start-SIUpdater.ps1',
     'container/updater/_shared/SI-UpdaterInvardia.ps1', 'container/updater/_shared/SI-UpdaterCommunity.ps1', 'engine/_shared/SI-InvardiaUpdate.ps1')
 
+function Test-SIUpdaterCommunityRetryHelper {
+    <#
+        engine/_shared/SI-InvardiaRetry.ps1 (the 503 / 429 rule) is required ONLY of a release whose own
+        engine/_shared/SI-InvardiaUpdate.ps1 loads it: an older release (a rollback) has neither, and is accepted as before.
+        Returns '' when the payload is whole, else the reason it would end updates. Never throws (unreadable = '' -- the
+        required files above already said whether the client is there).
+    #>
+    param([Parameter(Mandatory)][string]$PayloadRoot)
+    try {
+        $client = [IO.Path]::Combine($PayloadRoot, 'engine', '_shared', 'SI-InvardiaUpdate.ps1')
+        if (-not (Test-Path -LiteralPath $client)) { return '' }
+        if ([IO.File]::ReadAllText($client) -notmatch 'SI-InvardiaRetry\.ps1') { return '' }
+        if (Test-Path -LiteralPath ([IO.Path]::Combine($PayloadRoot, 'engine', '_shared', 'SI-InvardiaRetry.ps1'))) { return '' }
+        'the release does not carry engine/_shared/SI-InvardiaRetry.ps1, which its update client loads -- installing it would end updates for this install'
+    } catch { '' }
+}
+
 function Test-SIUpdaterCommunityMajor {
     <#
         PURE. Owner 2026-10-28: a release whose MAJOR version differs from the installed one is refused (3.x never moves to
@@ -145,7 +162,8 @@ function Request-SIUpdaterCommunityCode {
         as the install route's (New-SIInvardiaManifestResult, Kind 'code'), so the one flow decides, records and rolls it the
         same way. NEVER throws. Action: update | current | hold | none (204) | notfound (404) | refused | network (no answer,
         429, 5xx) | error (any other answer).
-        -Seams: GetManifest { param($Url) } -> @{ Status; Body } (default the anonymous GET); CommunityTrustedKeys { } -> the
+        -Seams: GetManifest { param($Url) } -> @{ Status; Body } (default the anonymous GET; a 503 / 429 asked again through
+        Invoke-SIInvardiaRetry); RetrySleep { param($Seconds) } (the wait between attempts; default Start-Sleep); CommunityTrustedKeys { } -> the
         trust list (default: the keys embedded in engine/_shared/InvardiaUpdate.verify.ps1 -- the same keys the install route
         trusts); DownloadPrefix (default https://).
     #>
@@ -163,7 +181,11 @@ function Request-SIUpdaterCommunityCode {
         $url = Get-SIUpdaterCommunityManifestUri -BaseUrl $base -Ring $Ring
         $get = if ($Seams -and $Seams['GetManifest']) { $Seams['GetManifest'] } else { { param($u) Invoke-SIUpdaterCommunityManifestHttp -Url $u } }
         $ans = $null
-        try { $ans = & $get $url } catch { return (& $res 'network' ("the Community manifest could not be read: {0}" -f $_.Exception.Message)) }
+        # 503 / 429: asked again after Retry-After (at most 120 s, 30 s without one), at most 3 attempts (engine/_shared/
+        # SI-InvardiaRetry.ps1); then the last answer decides below exactly as before. No answer (a throw) is not asked again.
+        $sleep = if ($Seams -and $Seams['RetrySleep']) { $Seams['RetrySleep'] } else { $null }
+        $onWait = { param($st, $s, $n) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog ("the Community manifest answered {0} -- asked again in {1} s (attempt {2} of 3)" -f $st, $s, ($n + 1)) } }
+        try { $ans = Invoke-SIInvardiaRetry -Call { & $get $url } -Sleep $sleep -OnWait $onWait } catch { return (& $res 'network' ("the Community manifest could not be read: {0}" -f $_.Exception.Message)) }
         $st = [int]$ans.Status
         if ($st -eq 204) { return (& $res 'none' ("nothing is released for ring {0} (code)" -f $Ring) $null -1 '' '' 204) }
         if ($st -eq 404) { return (& $res 'notfound' ("Invardia knows no Community ring {0} (404)" -f $Ring) $null -1 '' '' 404) }
@@ -224,6 +246,9 @@ function Save-SIUpdaterCommunityRelease {
             $full = [string]$payload; foreach ($seg in @("$c" -split '/')) { $full = [IO.Path]::Combine($full, $seg) }
             if (-not (Test-Path -LiteralPath $full)) { return (& $no ("the release does not carry {0} -- installing it would end updates for this install" -f $c)) }
         }
+        # the 503 / 429 rule: required only when the release's own update client loads it (an older release -- a rollback -- has neither)
+        $rh = Test-SIUpdaterCommunityRetryHelper -PayloadRoot ([string]$payload)
+        if ($rh) { return (& $no $rh) }
         # the public copy carries no BUILD.json; the web app image needs one (pro-management/Dockerfile) -- stamped from the
         # release's own VERSION before anything is built (engine/_shared/SI-BuildInfo.ps1)
         try {

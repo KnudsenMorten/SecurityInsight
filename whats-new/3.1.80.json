@@ -1,0 +1,25 @@
+{
+  "version": "3.1.80",
+  "date": "2026-12-04",
+  "type": "fix-only",
+  "summary": "A brief database connection drop no longer fails the daily run, slow pages are faster, and updates wait when the update service is busy.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "A dropped connection no longer fails the run",
+      "text": "When Azure SQL dropped and recovered a connection while assets were being correlated or their CIs built, the step could fail and the rest of the run was skipped. Those steps now give the same result when they run again."
+    },
+    {
+      "title": "Faster pages and reads",
+      "text": "Closed vulnerabilities, CI names and lifecycle views read through new indexes. The same rows are shown, sooner."
+    },
+    {
+      "title": "Updates wait when the update service is busy",
+      "text": "When the update service answers that it is busy and says when to ask again, the update check now waits up to two minutes and asks again, at most twice, instead of failing that check."
+    },
+    {
+      "title": "Product documentation",
+      "text": "The documentation pages are refreshed, including new pages on the protection score and on AI."
+    }
+  ]
+}

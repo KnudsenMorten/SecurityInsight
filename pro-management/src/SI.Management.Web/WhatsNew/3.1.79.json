@@ -1,0 +1,17 @@
+{
+  "version": "3.1.79",
+  "date": "2026-12-03",
+  "type": "fix-only",
+  "summary": "Remediation tasks and links for assets that are not a CI get a stable correlation id, and a send is only stopped for a real ServiceNow problem.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Tasks for assets that are not a CI",
+      "text": "Before you update, check your transforms: tasks coalesce on u_si_task_id, links on u_si_task_id and u_vulnerability, never u_si_correlation_id. That column now holds the asset's key for such rows, so rows already sent go once more."
+    },
+    {
+      "title": "A truer check after each send",
+      "text": "After sending, SecurityInsight now checks a row it sent by its own id. A blank row of ours no longer stops a send as a ServiceNow column problem, and a row that cannot be found alerts too."
+    }
+  ]
+}

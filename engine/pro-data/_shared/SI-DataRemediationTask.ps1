@@ -2077,6 +2077,20 @@ function Get-SIRemediationTaskLockSql {
     "SET NOCOUNT ON; IF APPLOCK_MODE(N'public', N'si-remediation-task-build', N'Session') <> N'NoLock' EXEC sp_releaseapplock @Resource = N'si-remediation-task-build', @LockOwner = N'Session'; SELECT 1;"
 }
 
+function Invoke-SIRemediationTaskFold {
+    <#
+        #1364 the meaning rules (fold) applied to the collection first (idempotent; the findings per CI did the same): a finding that
+        is evidence on another of its CI gives no task of its own. 2026-12-04 (datasync speed batch A, review 2): with BOTH switches on
+        (-OneModel given and not 'off' -- an empty one counts as not on -- AND -ChangedSet on; shadow = the fold of before, round 2) a collection folded already under these rules (its mark) is not folded
+        again (Invoke-SIDataFindingFoldOnce); otherwise -- either switch off, or not given (a direct caller) -- the fold of before,
+        sending exactly the statements of before.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [string]$OneModel = '', [string]$ChangedSet = '', $Equivalence, [scriptblock]$Log)
+    $p = @{ Invoke = $Invoke; CollectionId = $CollectionId; Log = $Log }
+    if ($null -ne $Equivalence) { $p['Equivalence'] = $Equivalence }
+    if ("$OneModel".Trim() -notin '', 'off' -and "$ChangedSet" -eq 'on' -and (Get-Command -Name Invoke-SIDataFindingFoldOnce -ErrorAction SilentlyContinue)) { return (Invoke-SIDataFindingFoldOnce @p) }
+    Invoke-SIDataFindingFold @p
+}
 function Invoke-SIDataRemediationTasks {
     <#
     .SYNOPSIS  Builds the remediation tasks of the NEWEST complete collection (once; after the finding lifecycle processed it),
@@ -2103,7 +2117,10 @@ function Invoke-SIDataRemediationTasks {
           # "i propose these chk go out"): a run checks none (before: a rotating seventh + 10 % every run)
           [switch]$CheckAll,
           # #1524 where the step is (the data sync's progress record): param([string]$Phase, [long]$Done, [long]$Total); best effort
-          [scriptblock]$OnProgress)
+          [scriptblock]$OnProgress,
+          # 2026-12-04 (datasync speed batch A, review 2): the data sync's SI_Data_ChangedSet mode -- the fold once runs only with it on
+          # (not shadow) AND the one model on; '' (a direct caller) or off = the fold of before, the statements of before
+          [AllowEmptyString()][string]$ChangedSet = '')
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     # #1524 PROGRESS: one plain line at each part's end (the inputs, the software evidence, the build, the clean-up) and at most
     # every 3 minutes inside the clean-up -- counts of rows and CIs only; the progress record (-OnProgress) at the same moments
@@ -2157,12 +2174,15 @@ function Invoke-SIDataRemediationTasks {
         $st.Staged = $true
         # #1364 the meaning rules (fold) applied to the collection first (idempotent; the findings per CI did the same): a finding that
         # is evidence on another of its CI gives no task of its own -- ONE task, the canonical finding's
-        $null = Invoke-SIDataFindingFold -Invoke $Invoke -CollectionId $cid -Log $Log -Equivalence $Equivalence
         # #1484 SI_Data_OneModel (the ONE switch, read once for this build): on = the build from changes (a CI whose inputs did not
         # change is carried; checked every run); off = the full build below, exactly as before (the backup). The test seam -BuildSql
         # (a reference build) is always the full build. A database without the change tables yet builds in full (said).
+        # (read before the fold since 2026-12-04: the fold once below follows it)
         $om = $OneModel
         if (-not $om) { $om = Resolve-SIRemediationTaskOneModel -Invoke $Invoke }
+        # 2026-12-04 (datasync speed batch A): folded already under these rules (its fold mark) = not folded again -- the same rows.
+        # The one model OFF or SI_Data_ChangedSet off / not given sends exactly the statements of before (SIv3-OneModelGuard): the fold as before
+        $null = Invoke-SIRemediationTaskFold -Invoke $Invoke -CollectionId $cid -OneModel $om -ChangedSet $ChangedSet -Equivalence $Equivalence -Log $Log
         $chg = $false; $firstBuild = $false
         # a FIRST build (no base) has nothing to carry from and nothing to compare with: the full build, with no bookkeeping --
         # the next build records the inputs and shows which CIs are Stable, the one after it carries

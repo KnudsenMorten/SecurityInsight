@@ -242,7 +242,10 @@ $script:SIEngineNotEngine = @(
     @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIRaOrderIndexDefinition';  Why = 'the findings'' order index with the finding''s key (#1321): its statement, run only by caj-si-index-build (the updater''s identity)' }
     @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIRaOrderIndexDropSql';     Why = 'the updater''s order-index step (caj-si-updater, Invoke-SIRaOrderIndexStep): drops the old order index once the new one is there' }
     @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Invoke-SIRaOrderIndexStep';     Why = 'the updater''s order-index step (caj-si-updater): records the index for caj-si-index-build, drops the old one' }
-    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIIndexStallSql';           Why = 'caj-si-index-build (the updater''s identity): a stalled build on sidata.Finding counted and aborted in the job''s own resume path' }
+    # 2026-12-03 the read indexes of large tables (IX_CiFindingState_Closed): recorded by the updater's step, built by caj-si-index-build
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIReadIndexDefinitions';    Why = 'the read indexes of large tables: their statements, run only by caj-si-index-build (the updater''s identity)' }
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Invoke-SIReadIndexStep';        Why = 'the updater''s read-index step (caj-si-updater): records the indexes for caj-si-index-build' }
+    @{ File = 'engine/_shared/SI-IndexBuild.ps1';               Function = 'Get-SIIndexStallSql';         Why = 'caj-si-index-build (the updater''s identity): a stalled build on sidata.Finding counted and aborted in the job''s own resume path' }
     # #1485 the finding history's member index builds: their mark (cfg.InstallState 'SI_IndexBuild.Member') is written and
     # cleared only by caj-si-index-build and the updater's step, and the retired / orphaned builds are cleared only by the
     # updater's step (Invoke-SIHistoryIndexStep) -- all the updater's identity; the engine only READS the mark

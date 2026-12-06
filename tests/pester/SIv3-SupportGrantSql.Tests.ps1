@@ -57,8 +57,8 @@ Describe 'the procedures: the principal, the level, the time, what is removed' {
     }
     It 'OPEN: the principal is ALWAYS the consent''s app (no principal parameter); the lower level; at most 8 h; a reason; a GUID request id' {
         $t = $script:Proc['Open']
-        $t | Should -Match 'SELECT @app = AppId, @consent = \[Level\] FROM cfg\.SupportConsent WHERE Id = 1'
-        $t | Should -Match 'DECLARE @sid varbinary\(85\) = CONVERT\(varbinary\(16\), @app\)'
+        $t | Should -Match 'SELECT @app = AppId, @consent = \[Level\] FROM cfg\.SupportConsent WITH \(UPDLOCK, HOLDLOCK\) WHERE Id = 1'
+        $t | Should -Match 'SET @sid = CONVERT\(varbinary\(16\), @app\)'
         ($t -split "`n" | Select-Object -First 3) -join ' ' | Should -Not -Match '(?i)@(Sid|AppId|User|Principal|Role)\b'
         $t | Should -Match "WHEN @Level = N'setup' AND @consent = N'setup' THEN N'setup' ELSE N'troubleshoot'"
         $t | Should -Match "CASE @granted WHEN N'setup' THEN N'db_owner' ELSE N'db_datareader' END"
@@ -120,8 +120,9 @@ Describe 'the admin steps ONLY ADD (4a) and sign only this release''s text' {
         $oldHash | Should -Not -Be (Get-SISupportGrantProcedureSha256 -Name Open)
         # the drop: in the admin schema step, BEFORE the create, only for the listed hash -- never in the file the updater runs
         $renew = Get-SISupportGrantRenewSql
-        $renew | Should -Match ([regex]::Escape("IF OBJECT_ID(N'cfg.SupportGrantOpen') IS NOT NULL AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(N'cfg.SupportGrantOpen')), NCHAR(13), N'')) IN ($oldHash) DROP PROCEDURE cfg.SupportGrantOpen;"))
-        @([regex]::Matches($renew, 'DROP PROCEDURE')).Count | Should -Be 1 -Because 'only the open procedure has an earlier text'
+        # (#1547: the IN list holds every earlier text -- the 24 h one among them)
+        $renew | Should -Match ([regex]::Escape("IF OBJECT_ID(N'cfg.SupportGrantOpen') IS NOT NULL AND HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(N'cfg.SupportGrantOpen')), NCHAR(13), N'')) IN (") + '[^)]*' + [regex]::Escape($oldHash) + '[^)]*\) DROP PROCEDURE cfg\.SupportGrantOpen;')
+        @([regex]::Matches($renew, 'DROP PROCEDURE')).Count | Should -Be 2 -Because 'the open and (#1547) the status procedure have earlier texts; close and sweep none'
         $schemaStep = @($script:Steps | Where-Object Step -eq 'schema')[0].Sql
         $schemaStep.IndexOf('DROP PROCEDURE cfg.SupportGrantOpen') | Should -BeLessThan $schemaStep.IndexOf("IF OBJECT_ID(N'cfg.SupportGrantOpen') IS NULL EXEC (N'CREATE PROCEDURE")
         $script:Schema | Should -Not -Match 'DROP PROCEDURE' -Because 'the schema file (run by the updater) never drops a procedure'

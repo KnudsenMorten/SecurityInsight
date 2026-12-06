@@ -6,7 +6,8 @@
         Test-SISecurityBaselineNewInstall; Key Vault purge protection has its own switch, default OFF);
       - an EXISTING install: setup\Set-SICr8QuickWins.ps1, run through the Invardia Support app, one environment at a time
         (check first, a rollback record, read back after every change).
-    The product updater changes NONE of this (§12.23 P8: "the updater changes no security; it only checks for drift").
+    The product updater changes none of this (§12.23 P8: "the updater changes no security; it only checks for drift") --
+    EXCEPT Key Vault purge protection (#1151) and SQL auditing (#1559), which it converges on every update.
 
       1. the container registry's admin user OFF -- a static user name + password that can PUSH the image every job runs;
          only when no job and no app pulls with it (a managed-identity install pulls as its identity). Reversible.
@@ -14,7 +15,10 @@
          ONE-WAY: Azure never turns purge protection off again.
       3. SQL auditing ON for the install's database server (every database on it) to the install's own Log Analytics
          workspace (diagnostic setting -> table SQLSecurityAuditEvents), the table kept at least 90 days. Reversible (the
-         auditing setting is put back, the diagnostic setting removed). The same model PIM uses.
+         auditing setting is put back, the diagnostic setting removed). #1559: every sign-in and change by people and other
+         identities is recorded (Azure's default groups + the change groups); SI's own engine / web / MCP service traffic is
+         left out by ONE filter (the extended auditing setting's predicate). A server that already audits to a target that
+         is not SI's is left as it is (skip, with the reason). The updater converges this on every update.
 
     Every function that talks to Azure takes -Arm, a script block  { param([string]$Method, [string]$Path, $Body) }:
     -Path is '/subscriptions/...?api-version=...'; it returns the parsed answer, $null for "not found" on a GET, and
@@ -34,6 +38,18 @@ $script:SIBaselineAppApi   = '2025-07-01'
 $script:SIBaselineAuditDiagName = 'si-sql-audit'
 $script:SIBaselineAuditTable    = 'SQLSecurityAuditEvents'
 $script:SIBaselineAuditDays     = 90
+$script:SIBaselineMiApi         = '2023-01-31'
+# #1559 (owner 2026-12-04: "most important is that we can troubleshoot in full and can show who made what change"; framework
+# SECURITY-BASELINE-1, the ONE form): Azure's three default groups KEPT, the change groups ADDED, AUDIT_CHANGE_GROUP too (who
+# changed or turned off the audit itself -- coordinator 2026-12-04). A customer's own extra groups are never dropped.
+$script:SIBaselineAuditGroups = @(
+    'SUCCESSFUL_DATABASE_AUTHENTICATION_GROUP', 'FAILED_DATABASE_AUTHENTICATION_GROUP', 'BATCH_COMPLETED_GROUP',
+    'DATABASE_ROLE_MEMBER_CHANGE_GROUP', 'DATABASE_PERMISSION_CHANGE_GROUP', 'DATABASE_PRINCIPAL_CHANGE_GROUP',
+    'SCHEMA_OBJECT_PERMISSION_CHANGE_GROUP', 'DATABASE_OBJECT_CHANGE_GROUP', 'SCHEMA_OBJECT_CHANGE_GROUP', 'AUDIT_CHANGE_GROUP')
+# ONLY SI's own high-volume service identities are left out of the audit (the predicate). NEVER the updater, the database
+# setup job (dbinit), tagging or the Support app: they make SI's schema and permission changes and must stay audited.
+$script:SIBaselineAuditExcludedRoles = @('engine', 'web', 'mcp')
+$script:SIBaselineAuditKeptRoles     = @('updater', 'dbinit', 'tagging')
 
 # ON by default for a NEW install (2026-10-31, security audit): the registry's admin user off (only when every job and app
 # pulls as its managed identity) and SQL auditing on. Off for one install: SI_SECURITY_BASELINE_NEW_INSTALL=0. An EXISTING
@@ -272,10 +288,216 @@ function Get-SISqlAuditDiagnosticBody {
                        logs = @(@{ category = $script:SIBaselineAuditTable; enabled = $true }) } }
 }
 
+function Get-SISqlAuditPrincipal {
+    <# PURE. How Azure SQL's audit names a managed identity: '<clientId>@<tenantId>' (lower case). '' unless BOTH are GUIDs --
+       nothing else ever enters the predicate (no quote, no operator). #>
+    param([AllowNull()][string]$ClientId, [AllowNull()][string]$TenantId)
+    $g = '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+    $c = ([string]$ClientId).Trim(); $t = ([string]$TenantId).Trim()
+    if ($c -notmatch $g -or $t -notmatch $g) { return '' }
+    ('{0}@{1}' -f $c, $t).ToLowerInvariant()
+}
+
+function Get-SISqlAuditActionId {
+    <# PURE. A server-audit action code ('BCM ', 'RCM ': 4 characters, space padded) as the INTEGER a predicate's action_id
+       compares with: the code's ASCII bytes read little-endian ('BCM ' = 0x204D4342 = 541934402). The 4-character code
+       itself is refused or mismatched by the audit (framework SECURITY-BASELINE-1, proven live 2026-12-04). #>
+    param([Parameter(Mandatory)][ValidatePattern('^[A-Z ]{1,4}$')][string]$Code)
+    $b = [Text.Encoding]::ASCII.GetBytes($Code.PadRight(4))
+    [int64][BitConverter]::ToUInt32($b, 0)
+}
+
+function Get-SISqlAuditPredicate {
+    <#
+        PURE. THE ONE AUDIT FILTER (framework SECURITY-BASELINE-1, proven live at internal 2026-12-04): PRINCIPAL **AND** ACTION,
+        never the principal alone -- the engine and the web app run the support open / close / sweep, whose rights changes a
+        principal-only filter would hide. Left out are ONLY the excluded identities' BATCH COMPLETED and RPC COMPLETED events:
+          (server_principal_name <> '<engine>' AND server_principal_name <> '<web>' AND server_principal_name <> '<mcp>')
+            OR (action_id <> 541934402 AND action_id <> 541934418)
+        action_id as INTEGERS (Get-SISqlAuditActionId 'BCM ' / 'RCM '). Principals that are not '<guid>@<guid>' are dropped
+        (never quoted into the filter); duplicates once. No principal = '' (audit everything).
+    #>
+    param([AllowNull()][string[]]$Principals = @())
+    $ok = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($Principals)) {
+        $x = ([string]$p).Trim().ToLowerInvariant()
+        if ($x -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -and -not $ok.Contains($x)) { $ok.Add($x) }
+    }
+    if (-not $ok.Count) { return '' }
+    '({0}) OR (action_id <> {1} AND action_id <> {2})' -f (@($ok | ForEach-Object { "server_principal_name <> '{0}'" -f $_ }) -join ' AND '), (Get-SISqlAuditActionId 'BCM '), (Get-SISqlAuditActionId 'RCM ')
+}
+
+function Get-SISqlAuditPredicateShape {
+    <# PURE. What a predicate as Azure returns it says: @{ Form = 'none' | 'si' (SecurityInsight's form: the principals, OR the
+       batch / RPC completed actions) | 'other' (anything else -- a principal-only filter included); Principals (sorted,
+       lower case; SI's form only) }. #>
+    param([AllowNull()][string]$Predicate)
+    $p = [regex]::Replace(([string]$Predicate), '\s+', ' ').Trim()
+    if (-not $p) { return @{ Form = 'none'; Principals = @() } }
+    $m = [regex]::Match($p, "(?i)^\((?<p>[^()]*)\) OR \(action_id ?<> ?(?<a>\d+) AND action_id ?<> ?(?<b>\d+)\)$")
+    if (-not $m.Success) { return @{ Form = 'other'; Principals = @() } }
+    $acts = @([int64]$m.Groups['a'].Value, [int64]$m.Groups['b'].Value | Sort-Object)
+    $wantActs = (@((Get-SISqlAuditActionId 'BCM '), (Get-SISqlAuditActionId 'RCM ')) | Sort-Object) -join ','
+    if (($acts -join ',') -ne $wantActs) { return @{ Form = 'other'; Principals = @() } }
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($term in ([regex]::Split($m.Groups['p'].Value, '(?i) AND '))) {
+        $t = [regex]::Match($term, "(?i)^ ?server_principal_name ?<> ?N?'([^']+)' ?$")
+        if (-not $t.Success) { return @{ Form = 'other'; Principals = @() } }
+        $n = $t.Groups[1].Value.Trim().ToLowerInvariant(); if (-not $names.Contains($n)) { $names.Add($n) }
+    }
+    @{ Form = 'si'; Principals = @($names | Sort-Object) }
+}
+
+function Test-SISqlAuditScopeMatch {
+    <# PURE. Do the audited groups and the filter of -Setting (an auditing / extended auditing setting) match what SI wants:
+       every group of the list present (a customer's extra group is fine) and the filter in SecurityInsight's form leaving out
+       EXACTLY -Principals? A filter in any other form (a principal-only one, a customer's) does not match: it is REPLACED by
+       SI's form, and the reason quotes it (the log). @{ Groups; Predicate; MissingGroups; Foreign; Reason }. #>
+    param($Setting, [AllowNull()][string[]]$Principals = @())
+    $have = @(@(Get-SIBaselineProp $Setting @('properties', 'auditActionsAndGroups')) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToUpperInvariant() })
+    $missing = @($script:SIBaselineAuditGroups | Where-Object { $have -notcontains $_ })
+    $wantText = Get-SISqlAuditPredicate -Principals $Principals
+    $want = Get-SISqlAuditPredicateShape -Predicate $wantText
+    $raw = [string](Get-SIBaselineProp $Setting @('properties', 'predicateExpression'))
+    $is = Get-SISqlAuditPredicateShape -Predicate $raw
+    $predOk = ($is.Form -eq $want.Form) -and ((@($is.Principals) -join ',') -eq (@($want.Principals) -join ','))
+    $why = New-Object System.Collections.Generic.List[string]
+    if ($missing.Count) { $why.Add(('{0} audit group(s) missing ({1})' -f $missing.Count, ($missing -join ', '))) }
+    if (-not $predOk) {
+        if ($is.Form -eq 'other') { $q = [regex]::Replace($raw, '\s+', ' ').Trim(); if ($q.Length -gt 300) { $q = $q.Substring(0, 297) + '...' }; $why.Add(('the filter on the server is not SecurityInsight''s form and is replaced: {0}' -f $q)) }
+        else { $why.Add(('the filter leaves out {0} identit{1}, SI wants {2}' -f @($is.Principals).Count, $(if (@($is.Principals).Count -eq 1) { 'y' } else { 'ies' }), @($want.Principals).Count)) }
+    }
+    @{ Groups = (-not $missing.Count); Predicate = $predOk; MissingGroups = $missing; Foreign = ($is.Form -eq 'other'); Reason = ($why -join '; ') }
+}
+
 function Get-SISqlAuditSettingBody {
-    <# PURE. The server's auditing setting: on, to Azure Monitor (the diagnostic setting above). The audited action groups
-       are Azure's defaults (successful + failed sign-ins and every batch) -- the same as PIM. #>
-    @{ properties = @{ state = 'Enabled'; isAzureMonitorTargetEnabled = $true } }
+    <# PURE. The server's EXTENDED auditing setting (#1559; only that one carries predicateExpression, and it is the same server
+       audit): on, to Azure Monitor (the diagnostic setting above), the groups of $script:SIBaselineAuditGroups plus any group
+       -Current already audits (a customer's own group is never dropped), and SI's filter for -ExcludePrincipals
+       ('<clientId>@<tenantId>', SI's engine / web / MCP identities only). No principal = an empty filter (audit everything).
+       EVERY OTHER FIELD -Current holds (isDevopsAuditEnabled, queueDelayMs, retentionDays, isManagedIdentityInUse, the storage
+       fields, ...) is SENT BACK as read: a PUT resets what it omits (framework SECURITY-BASELINE-1).
+       -KeepPredicate: the filter -Current holds is sent back as it is (the identities to leave out were not all read: the
+       missing groups are still added, the filter is never changed on a partial read). #>
+    param([AllowNull()][string[]]$ExcludePrincipals = @(), $Current, [switch]$KeepPredicate)
+    $groups = New-Object System.Collections.Generic.List[string]
+    foreach ($g in @($script:SIBaselineAuditGroups) + @(@(Get-SIBaselineProp $Current @('properties', 'auditActionsAndGroups')) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToUpperInvariant() })) {
+        if (-not $groups.Contains($g)) { $groups.Add($g) }
+    }
+    $props = [ordered]@{}
+    $cp = Get-SIBaselineProp $Current @('properties')
+    if ($cp -is [System.Collections.IDictionary]) { foreach ($k in @($cp.Keys)) { $props[[string]$k] = $cp[$k] } }
+    elseif ($null -ne $cp) { foreach ($pp in @($cp.PSObject.Properties)) { $props[$pp.Name] = $pp.Value } }
+    $props['state'] = 'Enabled'; $props['isAzureMonitorTargetEnabled'] = $true
+    $props['auditActionsAndGroups'] = $groups.ToArray()
+    $props['predicateExpression'] = if ($KeepPredicate) { [string](Get-SIBaselineProp $Current @('properties', 'predicateExpression')) } else { (Get-SISqlAuditPredicate -Principals $ExcludePrincipals) }
+    # 3.1.82 (found live by PIM, framework SECURITY-BASELINE-1): Azure refuses predicateExpression = '' (HTTP 400
+    # BlobAuditingPredicateExpressionEmpty -- the whole PUT fails). No filter = the field LEFT OUT (everything audited), never ''.
+    if (-not ([string]$props['predicateExpression']).Trim()) { $props.Remove('predicateExpression') }
+    @{ properties = $props }
+}
+
+function Get-SISqlAuditForeignTarget {
+    <# PURE. Does the server already send its audit somewhere that is NOT SI's own workspace? THE ONE LIST (framework
+       SECURITY-BASELINE-1): a diagnostic setting on master that carries the audit (SQLSecurityAuditEvents, or the audit /
+       allLogs group) with a workspaceId that is not SI's, a storageAccountId, an eventHubAuthorizationRuleId OR an
+       eventHubName alone, or a marketplacePartnerId; or the auditing setting's own storageEndpoint. '' = none; else one line
+       naming it. Owner 2026-12-04: such a server is left as it is -- no second target, no change to the customer's feed. #>
+    param($Auditing, $Extended, [object[]]$DiagnosticSettings = @(), [Parameter(Mandatory)][string]$WorkspaceResourceId)
+    foreach ($a in @($Auditing, $Extended)) {
+        $ep = [string](Get-SIBaselineProp $a @('properties', 'storageEndpoint'))
+        if ($ep.Trim()) { return ('the server''s auditing already writes to the storage account {0}' -f $ep.Trim()) }
+    }
+    $mine = $WorkspaceResourceId.Trim().TrimEnd('/').ToLowerInvariant()
+    foreach ($s in @($DiagnosticSettings | Where-Object { $null -ne $_ })) {
+        $audit = $false
+        foreach ($l in @(Get-SIBaselineProp $s @('properties', 'logs'))) {
+            if ($null -eq $l) { continue }
+            $cat = [string](Get-SIBaselineProp $l @('category')); $grp = [string](Get-SIBaselineProp $l @('categoryGroup'))
+            if ([bool](Get-SIBaselineProp $l @('enabled')) -and ($cat -eq $script:SIBaselineAuditTable -or $grp -in 'audit', 'allLogs')) { $audit = $true }
+        }
+        if (-not $audit) { continue }
+        $name = [string](Get-SIBaselineProp $s @('name'))
+        $v = { param($n) ([string](Get-SIBaselineProp $s @('properties', $n))).Trim() }
+        $ws = (& $v 'workspaceId').TrimEnd('/')
+        if ($ws -and $ws.ToLowerInvariant() -ne $mine) { return ('the diagnostic setting {0} already sends the SQL audit to the workspace {1}' -f $name, ($ws -split '/')[-1]) }
+        if (& $v 'storageAccountId') { return ('the diagnostic setting {0} already sends the SQL audit to the storage account {1}' -f $name, ((& $v 'storageAccountId') -split '/')[-1]) }
+        if ((& $v 'eventHubAuthorizationRuleId') -or (& $v 'eventHubName')) { return ('the diagnostic setting {0} already sends the SQL audit to an event hub{1}' -f $name, $(if (& $v 'eventHubName') { ' (' + (& $v 'eventHubName') + ')' } else { '' })) }
+        if (& $v 'marketplacePartnerId') { return ('the diagnostic setting {0} already sends the SQL audit to a partner solution' -f $name) }
+    }
+    ''
+}
+
+function Get-SISqlAuditExcludedPrincipals {
+    <#
+        #1559. The principals the audit filter leaves out: the install's OWN engine, web and MCP identities ONLY
+        ($script:SIBaselineAuditExcludedRoles), each name from the identity-names record (cfg.InstallState 'IdentityNames',
+        -IdentityNames: its JSON or the parsed object; no record = the standard names id-si-<role>), resolved to its client id
+        by an ARM GET of the user-assigned identity in -ResourceGroup (re-read on every call: an identity move changes the
+        client id). The tenant is the identity's own (properties.tenantId), else -TenantId.
+        NEVER excluded: the updater, the database setup job, tagging, the Support app -- and an engine / web / MCP identity
+        that is ALSO one of those (the same name or the same client id, an older install's shared identity) stays audited.
+        A role that cannot be resolved is left out of the filter: that identity stays audited (more audit, never less).
+        Returns @{ Principals = @('<clientId>@<tenantId>'); Complete; Lines }. Complete = $false when a read FAILED (not a
+        plain 'not there'): the caller then changes no filter that is already set (the next update tries again). Never throws.
+        -IdentityNamesUnreadable: the caller's read of the record FAILED (or its JSON does not parse): INCOMPLETE -- never
+        'no record = the standard names'; nothing is left out (more audit, never less) and the filter that is set is kept.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [string]$TenantId = '', $IdentityNames, [switch]$IdentityNamesUnreadable)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $rec = $IdentityNames
+    $unread = [bool]$IdentityNamesUnreadable
+    if ($rec -is [string]) { $rec = if ($rec.Trim()) { try { $rec | ConvertFrom-Json -ErrorAction Stop } catch { $unread = $true; $null } } else { $null } }
+    if ($unread) {
+        $lines.Add('the identity names of this install could not be read -- the audit filter that is set is kept (the next update tries again)')
+        return @{ Principals = @(); Complete = $false; Lines = $lines.ToArray() }
+    }
+    $roles = Get-SIBaselineProp $rec @('roles')
+    $nameOf = {
+        param([string]$Role)
+        $n = [string](Get-SIBaselineProp (Get-SIBaselineProp $roles @($Role)) @('name'))
+        if (-not $n -and -not $roles) { $n = 'id-si-{0}' -f $Role }
+        if ($n -match '^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$') { $n } else { '' }
+    }
+    $resolve = {
+        param([string]$Name)
+        if (-not $Name) { return $null }
+        $path = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{2}?api-version={3}' -f $SubscriptionId, $ResourceGroup, $Name, $script:SIBaselineMiApi
+        try { $o = & $Arm 'GET' $path $null } catch { return @{ Error = (([string]$_.Exception.Message) -split "`n")[0]; Transient = $true } }
+        if (-not $o) { return @{ Error = 'not found in the install''s resource group' } }
+        $t = [string](Get-SIBaselineProp $o @('properties', 'tenantId')); if (-not $t) { $t = $TenantId }
+        @{ ClientId = ([string](Get-SIBaselineProp $o @('properties', 'clientId'))).ToLowerInvariant(); Principal = (Get-SISqlAuditPrincipal -ClientId ([string](Get-SIBaselineProp $o @('properties', 'clientId'))) -TenantId $t) }
+    }
+    try {
+        # the identities that stay audited, by name and by client id
+        $keptNames = @{}; $keptIds = @{}; $keptFailed = $false
+        foreach ($k in $script:SIBaselineAuditKeptRoles) {
+            $kn = & $nameOf $k
+            if (-not $kn -or -not $roles -or -not (Get-SIBaselineProp $roles @($k))) { continue }
+            $keptNames[$kn.ToLowerInvariant()] = $k
+            $kr = & $resolve $kn
+            if ($kr -and $kr.Transient) { $keptFailed = $true }
+            if ($kr -and $kr.ClientId) { $keptIds[$kr.ClientId] = $k }
+        }
+        $out = New-Object System.Collections.Generic.List[string]; $complete = $true
+        foreach ($role in $script:SIBaselineAuditExcludedRoles) {
+            $n = & $nameOf $role
+            if (-not $n) { if ($roles -and (Get-SIBaselineProp $roles @($role))) { $lines.Add(('{0}: no usable identity name in the record -- it stays audited' -f $role)) }; continue }
+            if ($keptNames.ContainsKey($n.ToLowerInvariant())) { $lines.Add(('{0}: {1} is also the {2} identity -- it stays audited' -f $role, $n, $keptNames[$n.ToLowerInvariant()])); continue }
+            $r = & $resolve $n
+            if ($r -and $r.Transient) { $complete = $false }
+            if (-not $r -or $r.Error -or -not $r.Principal) { $lines.Add(('{0}: {1} was not resolved ({2}) -- it stays audited' -f $role, $n, $(if ($r -and $r.Error) { $r.Error } else { 'no client id' }))); continue }
+            if ($keptIds.ContainsKey($r.ClientId)) { $lines.Add(('{0}: {1} is also the {2} identity -- it stays audited' -f $role, $n, $keptIds[$r.ClientId])); continue }
+            if (-not $out.Contains($r.Principal)) { $out.Add($r.Principal) }
+            $lines.Add(('{0}: {1} ({2}) -- its service traffic is left out of the audit' -f $role, $n, $r.ClientId))
+        }
+        if ($keptFailed) { $complete = $false; $lines.Add('an identity that stays audited could not be read -- the filter is not changed this time') }
+        return @{ Principals = $out.ToArray(); Complete = $complete; Lines = $lines.ToArray() }
+    } catch {
+        $lines.Add(('the identities were not resolved ({0}) -- the filter is not changed this time' -f $_.Exception.Message))
+        return @{ Principals = @(); Complete = $false; Lines = $lines.ToArray() }
+    }
 }
 
 function Test-SISqlAuditDiagnosticMatch {
@@ -294,12 +516,27 @@ function Test-SISqlAuditDiagnosticMatch {
 function Get-SISqlAuditDecision {
     <#
         PURE. -Auditing: the server's auditingSettings/default; -DiagnosticSettings: the master database's diagnostic
-        settings; -Table: the workspace's SQLSecurityAuditEvents table ($null = not there yet).
-        @{ Action = 'none' | 'on' | 'retention'; Reason; NeedsAuditing; NeedsDiagnostic; NeedsRetention }.
+        settings; -Table: the workspace's SQLSecurityAuditEvents table ($null = not there yet). #1559: -Extended: the server's
+        extendedAuditingSettings/default (the groups and the filter are read there; $null = read from -Auditing, no filter);
+        -ExcludePrincipals: the filter SI wants (Get-SISqlAuditExcludedPrincipals).
+        @{ Action = 'none' | 'on' | 'scope' | 'retention' | 'skip'; Reason; NeedsAuditing; NeedsDiagnostic; NeedsRetention;
+           NeedsScope }.
+          skip   the server already audits to a target that is not SI's workspace -- nothing is changed (owner 2026-12-04)
+          scope  auditing is on to SI's workspace, but the groups or the filter differ -- the extended setting is rewritten
+                 (existing installs reach the new-install state on their next update)
         Retention is only ever RAISED to 90 days, never lowered.
     #>
-    param($Auditing, [object[]]$DiagnosticSettings = @(), $Table, [Parameter(Mandatory)][string]$WorkspaceResourceId, [int]$Days = $script:SIBaselineAuditDays)
-    $on = ([string](Get-SIBaselineProp $Auditing @('properties', 'state'))) -eq 'Enabled' -and [bool](Get-SIBaselineProp $Auditing @('properties', 'isAzureMonitorTargetEnabled'))
+    param($Auditing, [object[]]$DiagnosticSettings = @(), $Table, [Parameter(Mandatory)][string]$WorkspaceResourceId, [int]$Days = $script:SIBaselineAuditDays,
+          $Extended, [AllowNull()][string[]]$ExcludePrincipals = @())
+    $foreign = Get-SISqlAuditForeignTarget -Auditing $Auditing -Extended $Extended -DiagnosticSettings $DiagnosticSettings -WorkspaceResourceId $WorkspaceResourceId
+    if ($foreign) {
+        return @{ Action = 'skip'; NeedsAuditing = $false; NeedsDiagnostic = $false; NeedsRetention = $false; NeedsScope = $false
+                  Reason = ('{0} -- left as it is: SecurityInsight adds no second audit target and does not change the existing one' -f $foreign) }
+    }
+    $scopeOf = if ($Extended) { $Extended } else { $Auditing }
+    $scope = Test-SISqlAuditScopeMatch -Setting $scopeOf -Principals $ExcludePrincipals
+    $needScope = -not ($scope.Groups -and $scope.Predicate)
+    $on =([string](Get-SIBaselineProp $Auditing @('properties', 'state'))) -eq 'Enabled' -and [bool](Get-SIBaselineProp $Auditing @('properties', 'isAzureMonitorTargetEnabled'))
     $diag = [bool]@($DiagnosticSettings | Where-Object { $null -ne $_ -and (Test-SISqlAuditDiagnosticMatch -Setting $_ -WorkspaceResourceId $WorkspaceResourceId) }).Count
     $ret = $null
     if ($Table) {
@@ -309,39 +546,50 @@ function Get-SISqlAuditDecision {
     }
     $needRet = ($null -eq $ret) -or ($ret -lt $Days)
     $ws = ($WorkspaceResourceId -split '/')[-1]
-    if ($on -and $diag -and -not $needRet) { return @{ Action = 'none'; NeedsAuditing = $false; NeedsDiagnostic = $false; NeedsRetention = $false; Reason = ('SQL auditing is on to {0}; {1} is kept {2} days' -f $ws, $script:SIBaselineAuditTable, $ret) } }
-    if ($on -and $diag) { return @{ Action = 'retention'; NeedsAuditing = $false; NeedsDiagnostic = $false; NeedsRetention = $true
+    $left = @($ExcludePrincipals | Where-Object { "$_".Trim() }).Count
+    $what = 'every sign-in and change by people and other identities is recorded; SecurityInsight''s own service traffic ({0} identit{1}) is left out' -f $left, $(if ($left -eq 1) { 'y' } else { 'ies' })
+    if ($on -and $diag -and -not $needScope -and -not $needRet) { return @{ Action = 'none'; NeedsAuditing = $false; NeedsDiagnostic = $false; NeedsRetention = $false; NeedsScope = $false; Reason = ('SQL auditing is on to {0}: {1}; {2} is kept {3} days' -f $ws, $what, $script:SIBaselineAuditTable, $ret) } }
+    if ($on -and $diag -and $needScope) { return @{ Action = 'scope'; NeedsAuditing = $true; NeedsDiagnostic = $false; NeedsRetention = $needRet; NeedsScope = $true
+                                                    Reason = ('SQL auditing is on to {0}, but {1} -- set it so that {2}' -f $ws, $scope.Reason, $what) } }
+    if ($on -and $diag) { return @{ Action = 'retention'; NeedsAuditing = $false; NeedsDiagnostic = $false; NeedsRetention = $true; NeedsScope = $false
                                     Reason = ('SQL auditing is on to {0}; {1} is kept {2} -- raise it to {3} days' -f $ws, $script:SIBaselineAuditTable, $(if ($null -eq $ret) { '(the table is not there yet)' } else { '{0} days' -f $ret }), $Days) } }
-    @{ Action = 'on'; NeedsAuditing = -not $on; NeedsDiagnostic = -not $diag; NeedsRetention = $needRet
-       Reason = ('SQL auditing can be turned on: every sign-in and statement on the database server is recorded in {0} ({1}, kept {2} days)' -f $ws, $script:SIBaselineAuditTable, $Days) }
+    @{ Action = 'on'; NeedsAuditing = $true; NeedsDiagnostic = -not $diag; NeedsRetention = $needRet; NeedsScope = $true
+       Reason = ('SQL auditing can be turned on: {0}, in {1} ({2}, kept {3} days)' -f $what, $ws, $script:SIBaselineAuditTable, $Days) }
 }
 
 function Set-SISqlServerAudit {
     <#
         Turns SQL auditing on for -ServerId to -WorkspaceResourceId and READS IT BACK: the Microsoft.Insights provider is
-        registered when it is not (a diagnostic setting is refused without it -- PIM, 2026-10-14), the diagnostic setting on
+        registered when it is not AND the diagnostic setting is made (it is refused without it -- PIM, 2026-10-14; never
+        with -SkipDiagnostic), the diagnostic setting on
         master, the server's auditing setting, then the table's retention raised to 90 days (best effort: the table may
         only appear with the first events -- said, never a failure). Returns @{ Ok; Lines }.
+        #1559: the EXTENDED auditing setting (the only one with the filter): the list of groups + -ExcludePrincipals (SI's
+        engine / web / MCP identities, '<clientId>@<tenantId>'); a group the server already audits is kept. The read-back checks
+        the state, the target, every group and the filter.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$ServerId, [Parameter(Mandatory)][string]$WorkspaceResourceId,
           [int]$Days = $script:SIBaselineAuditDays, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$ProviderWaitSeconds = 300,
           # a diagnostic setting that already sends the audit to the workspace is there (Azure refuses a second one to the
           # same workspace): only the auditing setting and the retention are set
-          [switch]$SkipDiagnostic)
+          [switch]$SkipDiagnostic,
+          [AllowNull()][string[]]$ExcludePrincipals = @())
     $lines = New-Object System.Collections.Generic.List[string]
     $sub = ($ServerId -split '/')[2]
-    $prov = '/subscriptions/{0}/providers/Microsoft.Insights?api-version=2021-04-01' -f $sub
-    $p = & $Arm 'GET' $prov $null
-    if ([string](Get-SIBaselineProp $p @('registrationState')) -ne 'Registered') {
-        $null = & $Arm 'POST' ('/subscriptions/{0}/providers/Microsoft.Insights/register?api-version=2021-04-01' -f $sub) @{}
-        $waited = 0
-        do { & $Sleep 10; $waited += 10; $p = & $Arm 'GET' $prov $null } while ([string](Get-SIBaselineProp $p @('registrationState')) -ne 'Registered' -and $waited -lt $ProviderWaitSeconds)
-        $lines.Add(('the Microsoft.Insights provider: {0}' -f [string](Get-SIBaselineProp $p @('registrationState'))))
-    }
     $master = '{0}/databases/master' -f $ServerId.TrimEnd('/')
     $diagPath = '{0}/providers/Microsoft.Insights/diagnosticSettings/{1}?api-version={2}' -f $master, $script:SIBaselineAuditDiagName, $script:SIBaselineDiagApi
-    $audPath = '{0}/auditingSettings/default?api-version={1}' -f $ServerId.TrimEnd('/'), $script:SIBaselineSqlApi
+    $audPath = '{0}/extendedAuditingSettings/default?api-version={1}' -f $ServerId.TrimEnd('/'), $script:SIBaselineSqlApi
     if (-not $SkipDiagnostic) {
+        # the Microsoft.Insights provider ONLY on the diagnostic-setting path (a diagnostic setting is refused without it --
+        # PIM, 2026-10-14); a run that only rewrites the auditing setting (the diagnostic setting is there) registers nothing
+        $prov = '/subscriptions/{0}/providers/Microsoft.Insights?api-version=2021-04-01' -f $sub
+        $p = & $Arm 'GET' $prov $null
+        if ([string](Get-SIBaselineProp $p @('registrationState')) -ne 'Registered') {
+            $null = & $Arm 'POST' ('/subscriptions/{0}/providers/Microsoft.Insights/register?api-version=2021-04-01' -f $sub) @{}
+            $waited = 0
+            do { & $Sleep 10; $waited += 10; $p = & $Arm 'GET' $prov $null } while ([string](Get-SIBaselineProp $p @('registrationState')) -ne 'Registered' -and $waited -lt $ProviderWaitSeconds)
+            $lines.Add(('the Microsoft.Insights provider: {0}' -f [string](Get-SIBaselineProp $p @('registrationState'))))
+        }
         # a provider that reads Registered can still refuse the setting for a while (409 "register the subscription with
         # Microsoft.Insights" -- PIM, 2026-10-14): tried again for up to -ProviderWaitSeconds, then said plainly
         $waited = 0
@@ -355,15 +603,19 @@ function Set-SISqlServerAudit {
             }
         }
     }
-    $null = & $Arm 'PUT' $audPath (Get-SISqlAuditSettingBody)
+    $cur = & $Arm 'GET' $audPath $null
+    $null = & $Arm 'PUT' $audPath (Get-SISqlAuditSettingBody -ExcludePrincipals $ExcludePrincipals -Current $cur)
     $diagOk = if ($SkipDiagnostic) {
         [bool]@(Get-SIBaselineArmList -Arm $Arm -Path ('{0}/providers/Microsoft.Insights/diagnosticSettings?api-version={1}' -f $master, $script:SIBaselineDiagApi) | Where-Object { Test-SISqlAuditDiagnosticMatch -Setting $_ -WorkspaceResourceId $WorkspaceResourceId }).Count
     } else { Test-SISqlAuditDiagnosticMatch -Setting (& $Arm 'GET' $diagPath $null) -WorkspaceResourceId $WorkspaceResourceId }
-    $audBack = Read-SIBaselineBack -Arm $Arm -Path $audPath -Sleep $Sleep -Test { param($o) ([string](Get-SIBaselineProp $o @('properties', 'state'))) -eq 'Enabled' }
-    $ok = $diagOk -and
-          ([string](Get-SIBaselineProp $audBack @('properties', 'state'))) -eq 'Enabled' -and [bool](Get-SIBaselineProp $audBack @('properties', 'isAzureMonitorTargetEnabled'))
+    $wantEx = @($ExcludePrincipals)
+    $audOk = { param($o) $m = Test-SISqlAuditScopeMatch -Setting $o -Principals $wantEx; ([string](Get-SIBaselineProp $o @('properties', 'state'))) -eq 'Enabled' -and [bool](Get-SIBaselineProp $o @('properties', 'isAzureMonitorTargetEnabled')) -and $m.Groups -and $m.Predicate }
+    $audBack = Read-SIBaselineBack -Arm $Arm -Path $audPath -Sleep $Sleep -Test $audOk
+    $scopeBack = Test-SISqlAuditScopeMatch -Setting $audBack -Principals $wantEx
+    $ok = $diagOk -and (& $audOk $audBack)
     $srv = ($ServerId -split '/')[-1]; $ws = ($WorkspaceResourceId -split '/')[-1]
-    $lines.Add($(if ($ok) { 'SQL auditing of server {0} is ON to {1} (read back)' -f $srv, $ws } else { 'SQL auditing of server {0} does NOT read back as on to {1}' -f $srv, $ws }))
+    $nEx = @($wantEx | Where-Object { "$_".Trim() }).Count
+    $lines.Add($(if ($ok) { 'SQL auditing of server {0} is ON to {1} (read back: {2} audit groups; {3} SecurityInsight service identit{4} left out)' -f $srv, $ws, @(Get-SIBaselineProp $audBack @('properties', 'auditActionsAndGroups')).Count, $nEx, $(if ($nEx -eq 1) { 'y' } else { 'ies' }) } elseif (-not $diagOk) { 'SQL auditing of server {0} does NOT read back as on to {1}' -f $srv, $ws } elseif ($scopeBack.Reason) { 'SQL auditing of server {0} does NOT read back as set: {1}' -f $srv, $scopeBack.Reason } else { 'SQL auditing of server {0} does NOT read back as on to {1}' -f $srv, $ws }))
     $r = Set-SILaTableRetention -Arm $Arm -WorkspaceResourceId $WorkspaceResourceId -Days $Days
     $lines.Add($r.Line)
     @{ Ok = $ok; Lines = $lines.ToArray() }
@@ -393,19 +645,38 @@ function Restore-SISqlServerAudit {
        diagnostic setting SI made removed (only when it was not there before). The table's retention is left (raising a
        retention loses nothing). Returns @{ Ok; Line }. #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$ServerId, $Before, [bool]$DiagnosticExisted)
-    $audPath = '{0}/auditingSettings/default?api-version={1}' -f $ServerId.TrimEnd('/'), $script:SIBaselineSqlApi
-    $props = if ($Before) { $Before } else { @{ state = 'Disabled' } }
+    # #1559: the EXTENDED setting (the same server audit; the only one that carries the filter) -- the groups and the filter
+    # put back as recorded; a record from before #1559 (read from auditingSettings) has no filter = an empty one
+    $audPath = '{0}/extendedAuditingSettings/default?api-version={1}' -f $ServerId.TrimEnd('/'), $script:SIBaselineSqlApi
+    $props = ConvertTo-SISqlAuditRestoreProps -Before $Before
     $null = & $Arm 'PUT' $audPath @{ properties = $props }
     if (-not $DiagnosticExisted) {
         $diagPath = '{0}/databases/master/providers/Microsoft.Insights/diagnosticSettings/{1}?api-version={2}' -f $ServerId.TrimEnd('/'), $script:SIBaselineAuditDiagName, $script:SIBaselineDiagApi
         try { $null = & $Arm 'DELETE' $diagPath $null } catch { if ([string]$_.Exception.Message -notmatch '\b404\b') { throw } }
     }
     $back = & $Arm 'GET' $audPath $null
-    $want = [string](Get-SIBaselineProp @{ properties = $props } @('properties', 'state'))
+    $want = [string]$props['state']
     $now = [string](Get-SIBaselineProp $back @('properties', 'state'))
-    @{ Ok = ($now -eq $want); Line = ('SQL auditing of server {0}: {1} (read back; was {2})' -f ($ServerId -split '/')[-1], $now, $want) }
+    # the filter compared as text (spaces collapsed, case ignored): the rollback puts back EXACTLY what was there
+    $norm = { param($x) [regex]::Replace(([string]$x), '\s+', ' ').Trim().ToLowerInvariant() }
+    $wantF = & $norm $props['predicateExpression']; $nowF = & $norm (Get-SIBaselineProp $back @('properties', 'predicateExpression'))
+    $predOk = $wantF -eq $nowF
+    @{ Ok = ($now -eq $want -and $predOk); Line = ('SQL auditing of server {0}: {1}, filter {2} (read back; was {3}, filter {4})' -f ($ServerId -split '/')[-1], $now, $(if ($nowF) { 'set' } else { 'none' }), $want, $(if ($wantF) { 'set' } else { 'none' })) }
 }
-
+function ConvertTo-SISqlAuditRestoreProps {
+    <# PURE. #1559. The properties a rollback PUTs to the extended auditing setting from a recorded -Before (the setting's
+       properties as read; $null = it was off): EVERY recorded field sent back as read (a PUT resets what it omits --
+       framework SECURITY-BASELINE-1), the filter as recorded (none recorded = ''), state Disabled when none was recorded. #>
+    param($Before)
+    # (no filter = predicateExpression LEFT OUT: Azure refuses '' with HTTP 400 BlobAuditingPredicateExpressionEmpty)
+    if (-not $Before) { return [ordered]@{ state = 'Disabled' } }
+    $p = [ordered]@{}
+    if ($Before -is [System.Collections.IDictionary]) { foreach ($k in @($Before.Keys)) { $p[[string]$k] = $Before[$k] } }
+    else { foreach ($pp in @($Before.PSObject.Properties)) { $p[$pp.Name] = $pp.Value } }
+    if (-not [string]$p['state']) { $p['state'] = 'Disabled' }
+    if ($p.Contains('predicateExpression') -and -not ([string]$p['predicateExpression']).Trim()) { $p.Remove('predicateExpression') }
+    $p
+}
 # ============================================================================================================== 4. JOBS ROLE (report only)
 
 function Get-SIJobsRoleFinding {
@@ -596,8 +867,79 @@ function Get-SIPlainSecretFindings {
 
 function Set-SISqlServerAuditSetup {
     <# Setup's call (the guided install, behind the new-install switch): Set-SISqlServerAudit over setup's own ARM sign-in
-       (Invoke-SIArm). Returns @{ Ok; Lines }. #>
-    param([Parameter(Mandatory)][string]$ServerId, [Parameter(Mandatory)][string]$WorkspaceResourceId, [string]$SubscriptionId)
-    $arm = { param([string]$Method, [string]$Path, $Body) if ($Method -eq 'GET') { Invoke-SIArm -Path $Path -AllowNotFound } else { Invoke-SIArm -Method $Method -Path $Path -Body $Body } }
-    Set-SISqlServerAudit -Arm $arm -ServerId $ServerId -WorkspaceResourceId $WorkspaceResourceId
+       (Invoke-SIArm). Returns @{ Ok; Lines }. #1559: -IdentityResourceGroup (the install's resource group) + -TenantId: the
+       engine / web / MCP identities (their standard names; one not made yet stays audited until the first update, which
+       converges the filter) are left out of the audit. #>
+    param([Parameter(Mandatory)][string]$ServerId, [Parameter(Mandatory)][string]$WorkspaceResourceId, [string]$SubscriptionId,
+          [string]$IdentityResourceGroup = '', [string]$TenantId = '', [scriptblock]$Arm)
+    $arm = if ($Arm) { $Arm } else { { param([string]$Method, [string]$Path, $Body) if ($Method -eq 'GET') { Invoke-SIArm -Path $Path -AllowNotFound } else { Invoke-SIArm -Method $Method -Path $Path -Body $Body } } }
+    $ex = @(); $pre = @()
+    if ($IdentityResourceGroup) {
+        $sub = if ($SubscriptionId) { $SubscriptionId } else { ($ServerId -split '/')[2] }
+        $res = Get-SISqlAuditExcludedPrincipals -Arm $arm -SubscriptionId $sub -ResourceGroup $IdentityResourceGroup -TenantId $TenantId -IdentityNames $null
+        $ex = @($res.Principals); $pre = @($res.Lines)
+    }
+    $r = Set-SISqlServerAudit -Arm $arm -ServerId $ServerId -WorkspaceResourceId $WorkspaceResourceId -ExcludePrincipals $ex
+    @{ Ok = $r.Ok; Lines = @($pre) + @($r.Lines) }
+}
+
+function Invoke-SISqlAuditConverge {
+    <#
+        #1559. THE UPDATER'S CALL (every update run; owner 2026-12-04, framework SECURITY-BASELINE-1's one form; the same as
+        Key Vault purge protection and PIM's CONVERGE-DEFAULTS): the install's database server -ServerId (in the install's
+        resource group) to the wanted SQL audit -- on to -WorkspaceResourceId, the groups, the filter leaving out the
+        install's own engine / web / MCP identities (-IdentityNames, resolved to client ids now) -- read back.
+          * a server that already audits to a target that is not SI's: NOTHING changed, the reason said (skip);
+          * the identities not all read (a failed read, not a plain 'not there') and auditing already on: the filter is NOT
+            changed this time (an ARM hiccup never widens or narrows the audit), said; the next update tries again;
+            auditing OFF: it is not turned on this time (never with an empty or partial filter), said in one line;
+          * nothing to do: one quiet line.
+        Returns @{ Action; Ok; Lines; Decision }. Throws on an ARM error -- the caller says it and goes on.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$ServerId, [Parameter(Mandatory)][string]$WorkspaceResourceId,
+          [Parameter(Mandatory)][string]$ResourceGroup, [string]$TenantId = '', $IdentityNames, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
+          # the caller's read of the identity-names record FAILED: incomplete (the filter that is set is kept), never the standard names
+          [switch]$IdentityNamesUnreadable)
+    $sid = $ServerId.TrimEnd('/'); $sub = ($sid -split '/')[2]; $srv = ($sid -split '/')[-1]
+    $lines = New-Object System.Collections.Generic.List[string]
+    $aud = & $Arm 'GET' ('{0}/auditingSettings/default?api-version={1}' -f $sid, $script:SIBaselineSqlApi) $null
+    $ext = & $Arm 'GET' ('{0}/extendedAuditingSettings/default?api-version={1}' -f $sid, $script:SIBaselineSqlApi) $null
+    $diags = @(Get-SIBaselineArmList -Arm $Arm -Path ('{0}/databases/master/providers/Microsoft.Insights/diagnosticSettings?api-version={1}' -f $sid, $script:SIBaselineDiagApi))
+    $tbl = $null; try { $tbl = & $Arm 'GET' ('{0}/tables/{1}?api-version={2}' -f $WorkspaceResourceId.TrimEnd('/'), $script:SIBaselineAuditTable, $script:SIBaselineLawApi) $null } catch { $tbl = $null }
+    $res = Get-SISqlAuditExcludedPrincipals -Arm $Arm -SubscriptionId $sub -ResourceGroup $ResourceGroup -TenantId $TenantId -IdentityNames $IdentityNames -IdentityNamesUnreadable:$IdentityNamesUnreadable
+    $d = Get-SISqlAuditDecision -Auditing $aud -Extended $ext -DiagnosticSettings $diags -Table $tbl -WorkspaceResourceId $WorkspaceResourceId -ExcludePrincipals @($res.Principals)
+    if ($d.Action -eq 'none') { return @{ Action = 'none'; Ok = $true; Lines = @(('SQL auditing of server {0}: {1}' -f $srv, $d.Reason)); Decision = $d } }
+    if ($d.Action -eq 'skip') { return @{ Action = 'skip'; Ok = $true; Lines = @(('SQL auditing of server {0}: {1}' -f $srv, $d.Reason)); Decision = $d } }
+    foreach ($l in @($res.Lines)) { $lines.Add(('SQL audit filter: {0}' -f $l)) }
+    if ($d.Action -eq 'scope' -and -not $res.Complete) {
+        # the FILTER is not changed on a partial read (an ARM hiccup never widens or narrows it); the missing GROUPS are still
+        # added -- with the filter sent back exactly as it is -- and read back (review round 2)
+        $cur = if ($ext) { $ext } else { $aud }
+        $grpOk = (Test-SISqlAuditScopeMatch -Setting $cur -Principals @()).Groups
+        $ok = $false
+        if (-not $grpOk) {
+            $keep = [string](Get-SIBaselineProp $cur @('properties', 'predicateExpression'))
+            $audPath = '{0}/extendedAuditingSettings/default?api-version={1}' -f $sid, $script:SIBaselineSqlApi
+            $null = & $Arm 'PUT' $audPath (Get-SISqlAuditSettingBody -Current $cur -KeepPredicate)
+            $back = Read-SIBaselineBack -Arm $Arm -Path $audPath -Sleep $Sleep -Test { param($o) (Test-SISqlAuditScopeMatch -Setting $o -Principals @()).Groups -and ([string](Get-SIBaselineProp $o @('properties', 'predicateExpression'))) -ceq $keep }
+            $ok = (Test-SISqlAuditScopeMatch -Setting $back -Principals @()).Groups -and ([string](Get-SIBaselineProp $back @('properties', 'predicateExpression'))) -ceq $keep
+            $lines.Add($(if ($ok) { 'SQL auditing of server {0}: the missing audit groups were added (read back: {1} groups); the filter is kept as it is -- the identities to leave out were not all read, the next update sets it' -f $srv, @(Get-SIBaselineProp $back @('properties', 'auditActionsAndGroups')).Count }
+                         else { 'SQL auditing of server {0}: the missing audit groups do NOT read back as added; the filter is kept as it is -- the next update tries again' -f $srv }))
+        } else {
+            $lines.Add(('SQL auditing of server {0}: the filter is not changed this time -- {1}; the identities to leave out were not all read, the next update tries again' -f $srv, $d.Reason))
+        }
+        if ($d.NeedsRetention) { $x = Set-SILaTableRetention -Arm $Arm -WorkspaceResourceId $WorkspaceResourceId; $lines.Add($x.Line) }
+        return @{ Action = 'held'; Ok = $false; Lines = $lines.ToArray(); Decision = $d; GroupsAdded = [bool]$ok }
+    }
+    if ($d.Action -eq 'on' -and -not $res.Complete) {
+        # auditing is OFF and the identities to leave out were not all read: auditing is never turned on with an empty or
+        # partial filter -- nothing is written, said in one line; the next update tries again (release review 3.1.82)
+        $lines.Add(('SQL auditing of server {0}: not turned on this time -- the identities to leave out were not all read, the next update tries again; if this repeats, the identity record needs repair -- tell your support partner' -f $srv))
+        return @{ Action = 'held'; Ok = $false; Lines = $lines.ToArray(); Decision = $d; GroupsAdded = $false }
+    }
+    if ($d.Action -eq 'retention') { $x = Set-SILaTableRetention -Arm $Arm -WorkspaceResourceId $WorkspaceResourceId; $lines.Add($x.Line); return @{ Action = 'retention'; Ok = $x.Ok; Lines = $lines.ToArray(); Decision = $d } }
+    $lines.Add(('SQL auditing of server {0}: {1}' -f $srv, $d.Reason))
+    $r = Set-SISqlServerAudit -Arm $Arm -ServerId $sid -WorkspaceResourceId $WorkspaceResourceId -Sleep $Sleep -SkipDiagnostic:(-not $d.NeedsDiagnostic) -ExcludePrincipals @($res.Principals)
+    foreach ($l in @($r.Lines)) { $lines.Add($l) }
+    @{ Action = $d.Action; Ok = [bool]$r.Ok; Lines = $lines.ToArray(); Decision = $d }
 }

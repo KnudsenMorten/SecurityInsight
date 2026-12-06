@@ -58,6 +58,12 @@ public sealed class IndexModel : PageModel
     [BindProperty] public long? ReadVersion { get; set; }
     [BindProperty] public bool Enable { get; set; }
     [BindProperty] public string? Reason { get; set; }
+    /// The v2.2 import check: the open differences' words an admin confirmed (arming a close-loop connector only).
+    [BindProperty] public string? ParityConfirm { get; set; }
+    /// When switching on was refused for the v2.2 import check: the connector, its version and the words to confirm.
+    public string? ParityName { get; private set; }
+    public long? ParityVersion { get; private set; }
+    public string? ParityWords { get; private set; }
 
     public async Task OnGetAsync(CancellationToken ct) => await LoadAsync(ct);
 
@@ -155,6 +161,21 @@ public sealed class IndexModel : PageModel
             ? ChangeService.NewConnector(w, $"Switch on the ServiceNow data-out connector {cur.Name} and send both ServiceNow outputs", ServiceNowDataOut.Outputs)
             : ChangeService.NewConnector(w, $"{(Enable ? "Enable" : "Disable")} the connector {cur.Name}");
         if (c is null) { Errors.AddRange(why.Select(p => $"{cur.Name}: {p}")); await LoadAsync(ct); return Page(); }
+        // #1560 V1-PARITY-1: switching on a close-loop connector that is set to write (apply, create or close) is ARMING it --
+        // while the v2.2 import check is open and not confirmed the switch asks for the confirmation HERE, before anything is
+        // staged (the writer would refuse it at commit otherwise)
+        if (Enable && V1Parity.Armed(w.Kind, w.Direction, w.Enabled, w.Mode, w.AllowCreate, w.AllowClose) && !V1Parity.Armed(cur.Kind, cur.Direction, cur.Enabled, cur.Mode, cur.AllowCreate, cur.AllowClose)
+            && HttpContext.RequestServices.GetService(typeof(V1ParityReader)) is V1ParityReader pr && await pr.ReadAsync(ct) is { } ps && V1Parity.Held(ps))
+        {
+            if (V1Parity.Check(ps, true, ParityConfirm) is { } gate)
+            {
+                Errors.Add($"{cur.Name}: {gate}");
+                ParityName = cur.Name; ParityVersion = cur.Version; ParityWords = V1Parity.Words(ps);
+                await LoadAsync(ct); return Page();
+            }
+            (c, why) = ChangeService.NewConnector(w with { ParityConfirm = ParityConfirm!.Trim() }, $"Enable the connector {cur.Name} (the v2.2 import check confirmed)");
+            if (c is null) { Errors.AddRange(why.Select(p => $"{cur.Name}: {p}")); await LoadAsync(ct); return Page(); }
+        }
         await _changes.StageAsync(User, c, ct);
         TempData["toast"] = "Staged: " + c.Title + ". Nothing is written until you review and commit.";
         return Redirect("/Changes");

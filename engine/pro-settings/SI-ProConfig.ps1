@@ -1819,7 +1819,7 @@ function Get-SIProAssetTaggingSources {
     #>
     param([Parameter(Mandatory)][string]$SIRoot, [string]$SettingsPath, [string]$Flavour)
     $review = New-Object System.Collections.Generic.List[object]; $info = New-Object System.Collections.Generic.List[object]
-    $rel = { param([string]$p) if ($p.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $p.Substring($SIRoot.Length).TrimStart('\', '/') } else { $p } }
+    $rel = { param([string]$p) if ($p.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $p.Substring($SIRoot.Length).TrimStart('\', '/').Replace('/', '\') } else { $p } }   # the v2.2 notation on every OS (one report, one separator)
     if (-not $Flavour) { $Flavour = if ((Split-Path -Leaf (Split-Path -Parent $SIRoot)) -eq 'SOLUTIONS') { 'internal' } else { 'community' } }
     $layers = @((Join-SIProPath $SIRoot 'config' 'SecurityInsight.custom.ps1'), (Join-SIProPath $SIRoot 'launcher' 'asset-tagging' 'LauncherConfig.custom.ps1'))
     if ($Flavour -eq 'internal') { $layers += (Join-SIProPath $SIRoot 'launcher' 'asset-tagging' 'launcher.override.ps1') }   # only the internal launcher dot-sources it
@@ -1847,7 +1847,9 @@ function Get-SIProAssetTaggingSources {
     $sp = Resolve-SIAssetTaggingSettingsPath -Cli $SettingsPath -Configured $configured -SIRoot $SIRoot -Flavour $Flavour
     $out.SettingsPath = $sp
     $out.From = if ($SettingsPath) { '-AssetTaggingPath' } elseif ($configured) { $from['SettingsPath'] } else { ('the {0} launcher''s default' -f $Flavour) }
-    if (-not [System.IO.Path]::IsPathRooted($sp)) {
+    # a v2.2 folder is a WINDOWS path: a drive letter (Z:\...) or a share (\\server\...) is a full path wherever the import
+    # reads it -- on Linux too, where .NET does not call it rooted (it then does not exist on this machine, never "relative")
+    if (-not ([System.IO.Path]::IsPathRooted($sp) -or "$sp" -match '^[A-Za-z]:[\\/]|^\\\\[^\\]')) {
         & $tell 'assettagging' $sp $null ('the asset-tagging rules folder (SettingsPath, {0}) is a relative path -- it depends on the folder the run starts in; run the importer again with -AssetTaggingPath <the full path>' -f $out.From)
         return $out
     }
@@ -1915,7 +1917,7 @@ function Get-SIProConfigImportPlan {
     $tpl = @{}; foreach ($t in @($Templates)) { $tpl[('{0}/{1}' -f $t.Kind, $t.ItemKey)] = $t }
     $rows = New-Object System.Collections.Generic.List[object]; $skipped = New-Object System.Collections.Generic.List[object]
     $same = New-Object System.Collections.Generic.List[string]; $files = [ordered]@{}; $info = New-Object System.Collections.Generic.List[object]
-    $rel = { param([string]$p) if ($p.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $p.Substring($SIRoot.Length).TrimStart('\', '/') } else { $p } }
+    $rel = { param([string]$p) if ($p.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $p.Substring($SIRoot.Length).TrimStart('\', '/').Replace('/', '\') } else { $p } }   # the v2.2 notation on every OS (one report, one separator)
     $file = { param([string]$p, [string]$kind) $k = & $rel $p; if (-not $files.Contains($k)) { $files[$k] = [pscustomobject]@{ Path = $p; Rel = $k; Kind = $kind; Complete = $true; Imported = 0 } }; $files[$k] }
     # the customer's own reports count as reports for validation
     $ctx = [pscustomobject]@{ SIRoot = $Context.SIRoot; Reports = @($Context.Reports); Kinds = @($Context.Kinds); Catalog = @($Context.Catalog) }

@@ -53,7 +53,11 @@ $script:SISupportGrant = [ordered]@{
     # is neither this release's nor listed here (changed by hand) is never dropped; the sign step refuses it.
     Earlier      = [ordered]@{
         # the open procedure as released 2026-11-01..2026-11-05: a session of up to 24 hours
-        Open = @('0x7EDB463124FA33DA4FA52CB12B19D7BA1B66ED4CF10A18492740A685DAE18C85')
+        # ... and as released up to 3.1.81: the consent read BEFORE the lock (#1547, the race with a consent removal)
+        Open   = @('0x7EDB463124FA33DA4FA52CB12B19D7BA1B66ED4CF10A18492740A685DAE18C85', '0x364D1716AA143505A51DCE64AB82C3402B3F08C2C0365850EE1555B860FED942')
+        # the status procedure as released up to 3.1.81: the Support app found only through the consent row (#1547: at Read
+        # only it read the read-only user as not there)
+        Status = @('0xADA573CF1D1EE233A083BAE42D035D7E5D42C40AF2AE5FA9D0D28DC6723DE734')
     }
     SignerPrefix = 'si_support_signer'
     ReadRole     = 'si_support_read'
@@ -105,19 +109,20 @@ BEGIN
     IF @until IS NULL OR @until <= @now OR @until > DATEADD(MINUTE, $maxMinutes, @now) THROW 51802, N'maxUntil must be a UTC time in the next $hours hours', 1;
     IF LEN(LTRIM(RTRIM(ISNULL(@Reason, N'')))) = 0 OR LEN(@Reason) > 200 THROW 51802, N'a reason of at most 200 characters is required', 1;
     IF TRY_CONVERT(uniqueidentifier, @RequestId) IS NULL THROW 51802, N'the request id must be a GUID', 1;
-    DECLARE @app uniqueidentifier, @consent nvarchar(16);
-    SELECT @app = AppId, @consent = [Level] FROM cfg.SupportConsent WHERE Id = 1;
-    IF @app IS NULL THROW 51803, N'no consent: the customer has not granted the Invardia Support app access here (Grant-SISupportAccess)', 1;
-    DECLARE @sid varbinary(85) = CONVERT(varbinary(16), @app);
-    DECLARE @uid int, @user sysname;
-    SELECT TOP (1) @uid = principal_id, @user = name FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND $user;
-    IF @uid IS NULL THROW 51804, N'the Invardia Support app has no database user here -- Install-SISupportGrantProcedure makes it', 1;
-    DECLARE @granted nvarchar(16) = CASE WHEN @Level = N'setup' AND @consent = N'setup' THEN N'setup' ELSE N'troubleshoot' END;
-    DECLARE @role sysname = CASE @granted WHEN N'setup' THEN N'db_owner' ELSE N'db_datareader' END;
+    DECLARE @app uniqueidentifier, @consent nvarchar(16), @sid varbinary(85), @uid int, @user sysname, @granted nvarchar(16), @role sysname;
     DECLARE @grant uniqueidentifier = CONVERT(uniqueidentifier, @RequestId), @pre bit, @s nvarchar(400), @lk int;
     BEGIN TRANSACTION;
     EXEC @lk = sys.sp_getapplock @Resource = N'si-support-grant', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 60000;
     IF @lk < 0 THROW 51805, N'another support grant holds the lock -- try again', 1;
+    -- the consent is read UNDER the lock (#1547): a consent removal (Read only / None) takes the same lock, so it is either
+    -- seen here or waits until this grant is in -- never read before the lock and removed in between
+    SELECT @app = AppId, @consent = [Level] FROM cfg.SupportConsent WITH (UPDLOCK, HOLDLOCK) WHERE Id = 1;
+    IF @app IS NULL THROW 51803, N'no consent: the customer has not granted the Invardia Support app access here (Grant-SISupportAccess)', 1;
+    SET @sid = CONVERT(varbinary(16), @app);
+    SELECT TOP (1) @uid = principal_id, @user = name FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND $user;
+    IF @uid IS NULL THROW 51804, N'the Invardia Support app has no database user here -- Install-SISupportGrantProcedure makes it', 1;
+    SET @granted = CASE WHEN @Level = N'setup' AND @consent = N'setup' THEN N'setup' ELSE N'troubleshoot' END;
+    SET @role = CASE @granted WHEN N'setup' THEN N'db_owner' ELSE N'db_datareader' END;
     -- a new open extends what is open
     UPDATE cfg.SupportJitMarker SET ExpiresUtc = @until WHERE ClosedUtc IS NULL AND ExpiresUtc < @until;
     IF (NOT EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = @role AND Sid = @sid))
@@ -223,7 +228,14 @@ BEGIN
     SET NOCOUNT ON;
     DECLARE @now datetime2(0) = SYSUTCDATETIME(), @app uniqueidentifier, @consent nvarchar(16), @sid varbinary(85), @uid int;
     SELECT @app = AppId, @consent = [Level] FROM cfg.SupportConsent WHERE Id = 1;
+    -- #1547: at Read only / None there is no consent row -- the Support app is then the one the install RECORDED
+    -- (cfg.InstallState 'SupportApp', the Pro database), else the ONE member of the read-only role (the other databases)
+    IF @app IS NULL AND OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+        SELECT @app = TRY_CONVERT(uniqueidentifier, LTRIM(RTRIM(Value))) FROM cfg.InstallState WHERE Name = N'SupportApp';
     IF @app IS NOT NULL SET @sid = CONVERT(varbinary(16), @app);
+    ELSE
+        SELECT @sid = MIN(u.sid) FROM sys.database_role_members AS m JOIN sys.database_principals AS u ON u.principal_id = m.member_principal_id
+         WHERE m.role_principal_id = DATABASE_PRINCIPAL_ID(N'$rr') AND u.principal_id > 4 AND u.type NOT IN ('R', 'A', 'C', 'K') HAVING COUNT(*) = 1;
     SELECT TOP (1) @uid = principal_id FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND $user;
     SELECT DB_NAME() AS [Database],
            CASE WHEN EXISTS (SELECT 1 FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = @@PROCID AND c.name LIKE N'$px%') THEN 1 ELSE 0 END AS Signed,
@@ -615,6 +627,76 @@ function ConvertFrom-SISupportStandingOffRow {
     if ($st -eq 'kept' -and -not $why) { $why = 'no answer from the database' }
     if ($st -eq 'off' -and $roles -contains 'db_owner') { $st = 'kept'; $why = 'db_owner is still read back after the change' }
     [pscustomobject]@{ State = $st; Roles = $roles; Why = $why }
+}
+
+function Get-SISupportGrantVersionSql {
+    <#
+        PURE. READ ONLY (#1547): which release's text each of the four procedures carries in THIS database -- the hash exactly
+        as the sign step computes it (SHA-256 of the stored text, line endings removed; '' when the procedure is missing or
+        the reader may not see its text: VIEW DEFINITION), whether a support signer signs it, and the database's own list of
+        the other support grant databases (cfg.InstallState 'SupportGrantDatabases', Pro database only; '' elsewhere).
+        One row per procedure: Database, Name, Present, Sha, Signed, Databases.
+    #>
+    $px = $script:SISupportGrant.SignerPrefix
+    $vals = (@($script:SISupportGrant.Procedures) | ForEach-Object { "(N'$_')" }) -join ', '
+    @"
+SELECT DB_NAME() AS [Database], v.n AS Name,
+       CASE WHEN OBJECT_ID(v.n) IS NULL THEN 0 ELSE 1 END AS Present,
+       ISNULL(CONVERT(nvarchar(66), HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(v.n)), NCHAR(13), N'')), 1), N'') AS Sha,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint
+                         WHERE cp.major_id = OBJECT_ID(v.n) AND c.name LIKE N'$px%') THEN 1 ELSE 0 END AS Signed,
+       CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'SupportGrantDatabases'), N'') END AS Databases
+FROM (VALUES $vals) AS v(n)
+ORDER BY v.n;
+"@
+}
+
+function ConvertFrom-SISupportGrantVersion {
+    <#
+        PURE (#1547). The rows of Get-SISupportGrantVersionSql for ONE database -> @{ Database; Current[]; Earlier[]; Other[];
+        Missing[]; Unread[]; Databases[] }: Current = this release's text; Earlier = an earlier release's text (its hash in the
+        contract's Earlier list -- the admin re-sign replaces it); Other = a text no release made (changed by hand: the admin
+        steps never touch it); Missing = not there; Unread = there but its text could not be read (no VIEW DEFINITION).
+    #>
+    param([AllowNull()][string]$Database, $Rows)
+    $get = { param($r, $k) if ($null -eq $r) { '' } elseif ($r -is [System.Collections.IDictionary]) { [string]$r[$k] } elseif ($r -is [System.Data.DataRow]) { $v = $r[$k]; if ($v -is [System.DBNull]) { '' } else { [string]$v } } elseif ($r.PSObject.Properties[$k]) { [string]$r.$k } else { '' } }
+    $o = [ordered]@{ Database = "$Database"; Current = @(); Earlier = @(); Other = @(); Missing = @(); Unread = @(); Databases = @() }
+    $cur = [System.Collections.Generic.List[string]]::new(); $ear = [System.Collections.Generic.List[string]]::new()
+    $oth = [System.Collections.Generic.List[string]]::new(); $mis = [System.Collections.Generic.List[string]]::new(); $unr = [System.Collections.Generic.List[string]]::new()
+    foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
+        $name = (& $get $r 'Name').Trim(); if (-not $name) { continue }
+        if (-not $o.Database) { $o.Database = (& $get $r 'Database').Trim() }
+        if (-not @($o.Databases).Count) { $o.Databases = @((& $get $r 'Databases') -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.-]{1,128}$' } | Select-Object -Unique) }
+        $short = $name -replace '^cfg\.SupportGrant', ''
+        if ((& $get $r 'Present') -notin '1', 'True') { $mis.Add($name); continue }
+        $sha = (& $get $r 'Sha').Trim().ToUpperInvariant() -replace '^0X', '0x'
+        if (-not $sha) { $unr.Add($name); continue }
+        $now = if ($short -in 'Open', 'Close', 'Sweep', 'Status') { (Get-SISupportGrantProcedureSha256 -Name $short).ToUpperInvariant() -replace '^0X', '0x' } else { '' }
+        $old = @(if ($script:SISupportGrant.Earlier.Contains($short)) { @($script:SISupportGrant.Earlier[$short]) | ForEach-Object { ([string]$_).ToUpperInvariant() -replace '^0X', '0x' } })
+        if ($now -and $sha -eq $now) { $cur.Add($name) } elseif ($old -contains $sha) { $ear.Add($name) } else { $oth.Add($name) }
+    }
+    $o.Current = $cur.ToArray(); $o.Earlier = $ear.ToArray(); $o.Other = $oth.ToArray(); $o.Missing = $mis.ToArray(); $o.Unread = $unr.ToArray()
+    [pscustomobject]$o
+}
+
+function Get-SISupportGrantVersionLine {
+    <#
+        PURE (#1547). The updater's words for ONE database's version read: @{ Line; Support } -- Line '' when every procedure
+        is this release's (nothing said); Support = the Support-app step (Invardia re-signs through the Support app) when one
+        is an earlier release's text, else ''. Missing procedures are the database setup job's / the guided install's (said,
+        no step); a hand-changed text is said as such (the admin steps never drop it); an unread text is "not checked".
+    #>
+    param([Parameter(Mandatory)]$Version)
+    $db = if ("$($Version.Database)".Trim()) { "$($Version.Database)".Trim() } else { 'a product database' }
+    $parts = [System.Collections.Generic.List[string]]::new(); $support = ''
+    if (@($Version.Earlier).Count) {
+        $support = ('the support procedures {0} in {1} are an earlier release''s -- Invardia re-signs them through the Support app (the admin steps, no support session open)' -f (@($Version.Earlier) -join ', '), $db)
+        $parts.Add($support)
+    }
+    if (@($Version.Other).Count) { $parts.Add(('the support procedures {0} in {1} are no release''s text (changed by hand?) -- left as they are; the sign step refuses them' -f (@($Version.Other) -join ', '), $db)) }
+    if (@($Version.Missing).Count) { $parts.Add(('the support procedures {0} are not in {1} yet -- the database setup job makes them' -f (@($Version.Missing) -join ', '), $db)) }
+    if (@($Version.Unread).Count) { $parts.Add(('the support procedures {0} in {1}: not checked (their text cannot be read here)' -f (@($Version.Unread) -join ', '), $db)) }
+    [pscustomobject]@{ Line = $(if ($parts.Count) { 'support procedures: ' + ($parts.ToArray() -join '; ') } else { '' }); Support = $support }
 }
 
 function Get-SISupportGrantCallSql {

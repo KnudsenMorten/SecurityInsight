@@ -30,6 +30,10 @@ public sealed class EditModel : PageModel
     [BindProperty] public string? Reason { get; set; }
     /// "scope=version;..." -- the RowVersion of every row of this setting when the form was opened.
     [BindProperty] public string? ReadVersions { get; set; }
+    /// The v2.2 import check: the words of the open differences the admin confirmed (a tagging write switch only).
+    [BindProperty] public string? ParityConfirm { get; set; }
+    /// The open differences, when the save was refused for them (the page then shows the confirmation).
+    public string? ParityWords { get; private set; }
 
     public CatalogSetting? Setting { get; private set; }
     public IReadOnlyList<SettingRow> Rows { get; private set; } = Array.Empty<SettingRow>();
@@ -76,7 +80,7 @@ public sealed class EditModel : PageModel
         if (!await LoadAsync(ct)) return NotFound();
         // a secret's Key Vault reference and the hosts a secret is sent to: SuperAdmin
         if (Setting!.NeedsSuperAdmin && !User.IsSuperAdmin()) return AccessResults.Refused(Request, AccessDecision.No($"{Setting.Name} needs SuperAdmin to change"));
-        var change = BuildChange();
+        var change = BuildChange() with { ParityConfirm = ParityConfirm };
         var result = await _writer.WriteAsync(change, User.ChangeName(), ct);
         switch (result.Status)
         {
@@ -87,6 +91,8 @@ public sealed class EditModel : PageModel
                 return Page();
             default:
                 Error = result.Message;
+                // the v2.2 import check refused it: the page shows the confirmation that names the open differences
+                if (V1Parity.Gated(change.Name) && HttpContext.RequestServices.GetService(typeof(V1ParityReader)) is V1ParityReader pr && await pr.ReadAsync(ct) is { } ps && V1Parity.Held(ps)) ParityWords = V1Parity.Words(ps);
                 return Page();
         }
     }

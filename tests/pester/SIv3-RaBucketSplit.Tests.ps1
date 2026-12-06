@@ -355,7 +355,8 @@ Describe '#1216 the engine wiring' {
     }
     It 'the sub-bucket pass splits a slice in HALVES (K = 2) and judges them over two halvings' {
         $script:Engine | Should -Match ([regex]::Escape("K = `$(if (`$__gwR) { 2 } else { `$subFanOut }); G = `$__gwR })"))
-        $script:Engine | Should -Match ([regex]::Escape("K = `$(if (`$__subGw) { 2 } else { `$subFanOut }); G = [bool]`$__subGw })"))
+        # (3.1.82 #1557: the entry goes on to NS / FX on the next line -- the halving itself is pinned here, not where the entry closes)
+        $script:Engine | Should -Match ([regex]::Escape("K = `$(if (`$__subGw) { 2 } else { `$subFanOut }); G = [bool]`$__subGw"))
         $script:Engine | Should -Match ([regex]::Escape('$newT    = if ($pHow -eq ''row'' -or $pAgain) { $pT } else { $pT * $pFan }'))
         $script:Engine | Should -Match ([regex]::Escape('-SubBucketCount $pFan -SubBucketIndex $j'))
         $script:Engine | Should -Match ([regex]::Escape('-Depth $depth -Step $(if ($pGw) { 2 } else { 1 })'))

@@ -58,7 +58,11 @@ Describe 'a refused request that still shrinks with the split is not futile (Tes
         Test-RASplitCanStillFit -Err $er -InlineBytes 10 -OverheadBytes 10 | Should -BeTrue
     }
     It 'is wired: the sub-bucket pass asks it before a child counts towards the futile-prune, and says the split goes on' {
-        $script:CodeNC | Should -Match ([regex]::Escape('$__subCanFit = ($subAction -eq ''Split'') -and (Test-RASplitCanStillFit -Err $_ -InlineBytes ([long]$script:_LastHybridInlineBytes) -OverheadBytes ([long]$script:_LastHybridQueryBodyOverheadBytes))'))
+        # #1557: the bytes come from the request's shape, the key-cut lookups measured against the slice it was split from;
+        # the old measures are the fallback
+        # (review round 2: they move only after two splits in a row that did not shrink them; the run's request limit, never 1 MB)
+        $script:CodeNC | Should -Match ([regex]::Escape('$__fitB = Get-RASplitFitBytes -Shape $script:_RAHybridLastRequest -ParentCutBytes $(if ($item.ContainsKey(''PC'')) { [long]$item.PC } else { -1L }) -ParentNotShrunk ($item.ContainsKey(''NS'') -and [bool]$item.NS) -InlineBytes ([long]$script:_LastHybridInlineBytes) -OverheadBytes ([long]$script:_LastHybridQueryBodyOverheadBytes)'))
+        $script:CodeNC | Should -Match ([regex]::Escape('$__subCanFit = ($subAction -eq ''Split'') -and (Test-RASplitCanStillFit -Err $_ -InlineBytes ([long]$__fitB.Inline) -OverheadBytes ([long]$__fitB.Overhead) -LimitBytes ([long](Get-RAHuntingRequestCapBytes)))'))
         $script:CodeNC | Should -Match ([regex]::Escape('if ($subAction -eq ''Split'' -and -not $__subCanFit) {'))
         $script:CodeNC | Should -Match 'a finer split makes it smaller -- split again \(depth'
     }

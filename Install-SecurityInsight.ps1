@@ -322,7 +322,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.81'
+$__siLauncherVersion = '3.1.82'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -9467,7 +9467,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |    $st['Exchange'] = $null
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c9edf2a2960ab2114f233fc07b6f3a271a5268cd689b088239c53c14034488c8'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05436f4e428ed15189470d95c8cabce632ea7d74222f69fbc5391b442f6f'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- UPDATES FROM INVARDIA (#240). The client side of Invardia's frozen update contract v1 (owner
@@ -10684,6 +10684,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c9edf2
 |    if ($at -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$') { $bad.Add('at (ISO UTC)') }
 |    if ($bad.Count) { throw ('testGate malformed: {0}' -f ($bad -join ', ')) }
 |    $out = [ordered]@{ commit = $commit; run = $run; result = $result; at = $at }
+|    # RELEASE-FLOW-2: the change label a testGate carries stays in it (text | logic | data | image); another value THROWS
+|    $cl = "$(& $g 'changeLabel')".Trim().ToLowerInvariant()
+|    if ($cl) { if ($cl -notin (Get-SIRingChangeLabels)) { throw ('testGate malformed: changeLabel ''{0}'' (text | logic | data | image)' -f $cl) }; $out['changeLabel'] = $cl }
 |    # TWO-AGENT-CHECK-1 (#1404): reviewer verdicts + findings the testGate already carries (a stored proof, a given one) stay
 |    # in it -- checked again against its commit (ConvertTo-SIRingReviews; a malformed set THROWS, nothing is sent)
 |    $rs = Get-SIRingReviewsShape
@@ -10693,6 +10696,19 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c9edf2
 |        $out[$rs.Reviews] = $rv[$rs.Reviews]; $out[$rs.Findings] = $rv[$rs.Findings]
 |    }
 |    $out
+|}
+|
+|function Get-SIRingChangeLabels { <# PURE. RELEASE-FLOW-2: the labels a ring call's testGate.changeLabel takes. #> @('text', 'logic', 'data', 'image') }
+|
+|function Set-SIRingChangeLabel {
+|    <# PURE. RELEASE-FLOW-2 (framework; board task 08732024): -TestGate with testGate.changeLabel = -Label (text | logic | data |
+|       image: what the release's diff changes, the highest in it). THROWS on another label. #>
+|    param([Parameter(Mandatory)]$TestGate, [Parameter(Mandatory)][string]$Label)
+|    $l = "$Label".Trim().ToLowerInvariant()
+|    if ($l -notin (Get-SIRingChangeLabels)) { throw ("not a change label: '{0}' (text | logic | data | image)" -f $Label) }
+|    $tg = ConvertTo-SIRingTestGate -TestGate $TestGate
+|    $tg['changeLabel'] = $l
+|    $tg
 |}
 |
 |function Get-SIRingReviewsShape {
@@ -10876,7 +10892,14 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c9edf2
 |          [AllowNull()]$Reviews = $null, [AllowNull()]$Findings = $null,
 |          # #1404 review round 3 (H4): a roll-back to the version a ring ran before (its own stored proof as it was) -- the ONE
 |          # ring call that is sent (it carries -AccessToken) without reviewer verdicts, beside an image-only call
-|          [switch]$RollBack)
+|          [switch]$RollBack,
+|          # RELEASE-FLOW-2 (board task 08732024): testGate.changeLabel -- text | logic | data | image, what the release's diff
+|          # changes (setup\_shared\SI-ReleaseGateProof.ps1 Add-SIRingChangeLabel). '' = the label the testGate carries; an
+|          # image-only call without one is 'image'. A call that will be SENT without a label is REFUSED here.
+|          [ValidateSet('', 'text', 'logic', 'data', 'image')][string]$ChangeLabel = '',
+|          # the label the release's diff gives (Resolve-SIRingChangeLabel's Computed): the label sent (-ChangeLabel or the one the
+|          # testGate carries) LOWER than it is REFUSED here -- never under-label (text 0 < image 1 < logic 2 < data 3)
+|          [ValidateSet('', 'text', 'logic', 'data', 'image')][string]$ChangeLabelComputed = '')
 |    if ("$Version".Trim() -notmatch '^\d{1,12}(\.\d{1,12}){1,5}$') { throw "not a release version: '$Version'" }
 |    if ($null -ne $ProvenBy -and -not $ImageOnly) { throw 'provenBy goes with an image-only ring call only' }
 |    $hasReviews = -not ($null -eq $Reviews -or ($Reviews -is [string] -and -not "$Reviews".Trim()))
@@ -10895,6 +10918,20 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'c9edf2
 |    $rsh = Get-SIRingReviewsShape
 |    if ($AccessToken -and -not $ImageOnly -and -not $RollBack -and -not ($b['testGate'].Contains($rsh.Reviews) -and @($b['testGate'][$rsh.Reviews]).Count)) {
 |        throw ("refused: the ring {0} call carries no reviewer verdicts -- two fresh independent reviewers must PASS on exactly the release commit (TWO-AGENT-CHECK-1)" -f $Ring)
+|    }
+|    if ($null -ne $b['testGate']) {
+|        if ($ChangeLabel) { $b['testGate']['changeLabel'] = $ChangeLabel }
+|        elseif ($ImageOnly -and -not $b['testGate'].Contains('changeLabel')) { $b['testGate']['changeLabel'] = 'image' }
+|    }
+|    if ($ChangeLabelComputed -and $null -ne $b['testGate'] -and $b['testGate'].Contains('changeLabel')) {
+|        $rank = @{ text = 0; image = 1; logic = 2; data = 3 }
+|        $sent = ([string]$b['testGate']['changeLabel']).ToLowerInvariant()
+|        if ($rank[$sent] -lt $rank[$ChangeLabelComputed.ToLowerInvariant()]) {
+|            throw ("refused: the ring {0} call's change label '{1}' is lower than the one the release's diff gives ('{2}') -- never under-labelled (RELEASE-FLOW-2)" -f $Ring, $sent, $ChangeLabelComputed.ToLowerInvariant())
+|        }
+|    }
+|    if ($AccessToken -and -not ($b['testGate'] -and $b['testGate'].Contains('changeLabel'))) {
+|        throw ("refused: the ring {0} call carries no testGate.changeLabel -- every ring call says what the release changes (text | logic | data | image, RELEASE-FLOW-2)" -f $Ring)
 |    }
 |    if ($ImageOnly) {
 |        $b['imageOnly'] = $true
@@ -11375,16 +11412,17 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaInstallId.ps1'] = @{ Sha256 = '981
 |    return $Record
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = '2abc9ad2960d309fcedd126f05e46cc82e23d8ed7d7a191debfb7d5f8288b7e2'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = 'd9f5b07e2a2d4463809ebf85ffbede39de02b1ee11e619d0b0c0a9053be0d223'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- RETRY-AFTER ON INVARDIA'S UPDATE CALLS (framework rule agreed with Invardia 2026-12-04, for every product:
 |    while invardia.com deploys, /api/updates/* can answer 503 with Retry-After: 30).
 |
 |    THE ONE RULE, used by every invardia.com update call SecurityInsight makes:
-|      * 503 and 429 are asked again: wait the Retry-After header's seconds (up to 120 s); 30 s when the header is missing,
-|        0, or not a number of seconds (an HTTP date is not a number: 30 s); at most 3 attempts in all (a caller may ask for
-|        fewer: -MaxAttempts 1 = never asked again);
+|      * 503 and 429 are asked again: wait the Retry-After header's seconds (up to 120 s) -- BOTH RFC 9110 forms, delay-seconds
+|        and an HTTP-date (converted to the seconds from now; UPDATE-RETRY-AFTER-1, 3.1.82); 30 s when the header is missing
+|        or 0; a value that is neither is UNPARSABLE: the answer comes back at once (give up this check, never a guessed
+|        default); at most 3 attempts in all (a caller may ask for fewer: -MaxAttempts 1 = never asked again);
 |      * a Retry-After ABOVE 120 s is not waited for here: the answer comes back at once, so the caller's own "not before"
 |        (the update state's nextTryUtc, the next tick, the next check) applies;
 |      * every other answer -- 2xx (204 and 304 too), any other 4xx, 5xx other than 503, and no answer at all (status 0, or a
@@ -11409,32 +11447,59 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = '2abc9ad
 |    function (no $script: state): these functions are loaded by one script and called from another's scope. PS 5.1 and 7.
 |#>
 |
+|function ConvertFrom-SIInvardiaHttpDate {
+|    <# PURE. An RFC 9110 HTTP-date (section 5.6.7) -> its UTC [datetime], or $null when it is not one. All three forms a
+|       recipient must accept: the IMF-fixdate (Sun, 06 Nov 1994 08:49:37 GMT -- what senders send), the obsolete RFC 850 form
+|       (Sunday, 06-Nov-94 08:49:37 GMT) and asctime (Sun Nov  6 08:49:37 1994). #>
+|    param([AllowNull()][AllowEmptyString()][string]$Text)
+|    $t = ("$Text".Trim()) -replace '\s+', ' '
+|    if (-not $t) { return $null }
+|    $inv = [Globalization.CultureInfo]::InvariantCulture
+|    $st = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
+|    $d = [datetime]::MinValue
+|    foreach ($f in @("ddd, dd MMM yyyy HH:mm:ss 'GMT'", "dddd, dd-MMM-yy HH:mm:ss 'GMT'", 'ddd MMM d HH:mm:ss yyyy')) {
+|        if ([datetime]::TryParseExact($t, $f, $inv, $st, [ref]$d)) { return [datetime]::SpecifyKind($d, [DateTimeKind]::Utc) }
+|    }
+|    $null
+|}
+|
 |function Get-SIInvardiaRetryAfterSeconds {
 |    <# PURE. A Retry-After value (the header text, a number, a TimeSpan, .NET's RetryConditionHeaderValue, or nothing) -> its
-|       whole seconds (a number of any length; never more than [int]::MaxValue), or -1 when it is missing, 0 or less, or not
-|       a number of seconds (an HTTP date included). #>
-|    param([AllowNull()]$RetryAfter)
+|       whole seconds (a number of any length; never more than [int]::MaxValue), or -1 when it is missing or 0 or less.
+|       UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04 from PIM's review): BOTH RFC 9110 forms are read -- delay-seconds,
+|       and an HTTP-date, converted to the seconds from -NowUtc (a date now or past = -1: the 30-second default, as PIM). A value that is NEITHER (garbage)
+|       is -2 = UNPARSABLE: the caller gives up this check (Get-SIInvardiaRetryStep), never a guessed default. #>
+|    param([AllowNull()]$RetryAfter, [datetime]$NowUtc = [datetime]::UtcNow)
 |    $v = $RetryAfter
 |    if ($null -eq $v) { return -1 }
 |    if ($v -is [System.Array]) { if ($v.Count -lt 1) { return -1 }; $v = $v[0]; if ($null -eq $v) { return -1 } }
+|    $now = $NowUtc.ToUniversalTime()
 |    $sec = -1.0
 |    if ($v -is [TimeSpan]) { $sec = $v.TotalSeconds }
+|    elseif ($v -is [DateTime] -or $v -is [DateTimeOffset]) { $sec = ($(if ($v -is [DateTimeOffset]) { $v.UtcDateTime } else { $v.ToUniversalTime() }) - $now).TotalSeconds }
 |    elseif ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal] -or $v -is [single] -or $v -is [int16] -or $v -is [byte]) { $sec = [double]$v }
 |    elseif ($v.GetType().FullName -eq 'System.Net.Http.Headers.RetryConditionHeaderValue') {
-|        if ($null -ne $v.Delta) { $sec = $v.Delta.TotalSeconds } else { return -1 }
+|        if ($null -ne $v.Delta) { $sec = $v.Delta.TotalSeconds }
+|        elseif ($null -ne $v.Date) { $sec = ($v.Date.UtcDateTime - $now).TotalSeconds }
+|        else { return -2 }
 |    } else {
 |        $t = "$v".Trim()
-|        if ($t -notmatch '^\d+$') { return -1 }
-|        $sec = [double]$t
+|        if (-not $t) { return -1 }
+|        if ($t -match '^\d+$') { $sec = [double]$t }
+|        else {
+|            $d = ConvertFrom-SIInvardiaHttpDate -Text $t
+|            if ($null -eq $d) { return -2 }
+|            $sec = ($d - $now).TotalSeconds
+|        }
 |    }
 |    if ($sec -le 0) { return -1 }
 |    [int][Math]::Min([double][int]::MaxValue, [Math]::Ceiling($sec))
 |}
 |
 |function ConvertTo-SIInvardiaRetryWait {
-|    <# PURE. A Retry-After value -> the seconds one wait of the rule lasts: its whole seconds clamped to 120; 30 when it is
-|       missing, 0 (0 waits 30 s, never a tight loop), less, or not a number of seconds (an HTTP date included). Whether a
-|       value above 120 is waited for at all is Get-SIInvardiaRetryStep's: it is not. #>
+|    <# PURE. A Retry-After value -> the seconds one wait of the rule lasts: its whole seconds (an HTTP-date: from now)
+|       clamped to 120; 30 when it is missing or 0 (0 waits 30 s, never a tight loop). Whether a value above 120, or an
+|       unparsable one, is waited for at all is Get-SIInvardiaRetryStep's: it is not. #>
 |    param([AllowNull()]$RetryAfter)
 |    $s = Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter
 |    if ($s -lt 1) { return 30 }
@@ -11466,7 +11531,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = '2abc9ad
 |    param([int]$Status, [AllowNull()]$RetryAfter, [int]$Attempt = 1, [ValidateRange(1, 3)][int]$MaxAttempts = 3)
 |    if ($Status -ne 503 -and $Status -ne 429) { return -1 }
 |    if ($Attempt -ge $MaxAttempts) { return -1 }
-|    if ((Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter) -gt 120) { return -1 }
+|    # UPDATE-RETRY-AFTER-1: above 120 s, or a value that is neither delay-seconds nor an HTTP-date = give up this check
+|    $ra = Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter
+|    if ($ra -gt 120 -or $ra -eq -2) { return -1 }
 |    ConvertTo-SIInvardiaRetryWait -RetryAfter $RetryAfter
 |}
 |

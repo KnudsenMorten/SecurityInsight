@@ -1214,6 +1214,9 @@ function ConvertTo-SIRingTestGate {
     if ($at -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$') { $bad.Add('at (ISO UTC)') }
     if ($bad.Count) { throw ('testGate malformed: {0}' -f ($bad -join ', ')) }
     $out = [ordered]@{ commit = $commit; run = $run; result = $result; at = $at }
+    # RELEASE-FLOW-2: the change label a testGate carries stays in it (text | logic | data | image); another value THROWS
+    $cl = "$(& $g 'changeLabel')".Trim().ToLowerInvariant()
+    if ($cl) { if ($cl -notin (Get-SIRingChangeLabels)) { throw ('testGate malformed: changeLabel ''{0}'' (text | logic | data | image)' -f $cl) }; $out['changeLabel'] = $cl }
     # TWO-AGENT-CHECK-1 (#1404): reviewer verdicts + findings the testGate already carries (a stored proof, a given one) stay
     # in it -- checked again against its commit (ConvertTo-SIRingReviews; a malformed set THROWS, nothing is sent)
     $rs = Get-SIRingReviewsShape
@@ -1223,6 +1226,19 @@ function ConvertTo-SIRingTestGate {
         $out[$rs.Reviews] = $rv[$rs.Reviews]; $out[$rs.Findings] = $rv[$rs.Findings]
     }
     $out
+}
+
+function Get-SIRingChangeLabels { <# PURE. RELEASE-FLOW-2: the labels a ring call's testGate.changeLabel takes. #> @('text', 'logic', 'data', 'image') }
+
+function Set-SIRingChangeLabel {
+    <# PURE. RELEASE-FLOW-2 (framework; board task 08732024): -TestGate with testGate.changeLabel = -Label (text | logic | data |
+       image: what the release's diff changes, the highest in it). THROWS on another label. #>
+    param([Parameter(Mandatory)]$TestGate, [Parameter(Mandatory)][string]$Label)
+    $l = "$Label".Trim().ToLowerInvariant()
+    if ($l -notin (Get-SIRingChangeLabels)) { throw ("not a change label: '{0}' (text | logic | data | image)" -f $Label) }
+    $tg = ConvertTo-SIRingTestGate -TestGate $TestGate
+    $tg['changeLabel'] = $l
+    $tg
 }
 
 function Get-SIRingReviewsShape {
@@ -1406,7 +1422,14 @@ function New-SIInvardiaRingReleaseRequest {
           [AllowNull()]$Reviews = $null, [AllowNull()]$Findings = $null,
           # #1404 review round 3 (H4): a roll-back to the version a ring ran before (its own stored proof as it was) -- the ONE
           # ring call that is sent (it carries -AccessToken) without reviewer verdicts, beside an image-only call
-          [switch]$RollBack)
+          [switch]$RollBack,
+          # RELEASE-FLOW-2 (board task 08732024): testGate.changeLabel -- text | logic | data | image, what the release's diff
+          # changes (setup\_shared\SI-ReleaseGateProof.ps1 Add-SIRingChangeLabel). '' = the label the testGate carries; an
+          # image-only call without one is 'image'. A call that will be SENT without a label is REFUSED here.
+          [ValidateSet('', 'text', 'logic', 'data', 'image')][string]$ChangeLabel = '',
+          # the label the release's diff gives (Resolve-SIRingChangeLabel's Computed): the label sent (-ChangeLabel or the one the
+          # testGate carries) LOWER than it is REFUSED here -- never under-label (text 0 < image 1 < logic 2 < data 3)
+          [ValidateSet('', 'text', 'logic', 'data', 'image')][string]$ChangeLabelComputed = '')
     if ("$Version".Trim() -notmatch '^\d{1,12}(\.\d{1,12}){1,5}$') { throw "not a release version: '$Version'" }
     if ($null -ne $ProvenBy -and -not $ImageOnly) { throw 'provenBy goes with an image-only ring call only' }
     $hasReviews = -not ($null -eq $Reviews -or ($Reviews -is [string] -and -not "$Reviews".Trim()))
@@ -1425,6 +1448,20 @@ function New-SIInvardiaRingReleaseRequest {
     $rsh = Get-SIRingReviewsShape
     if ($AccessToken -and -not $ImageOnly -and -not $RollBack -and -not ($b['testGate'].Contains($rsh.Reviews) -and @($b['testGate'][$rsh.Reviews]).Count)) {
         throw ("refused: the ring {0} call carries no reviewer verdicts -- two fresh independent reviewers must PASS on exactly the release commit (TWO-AGENT-CHECK-1)" -f $Ring)
+    }
+    if ($null -ne $b['testGate']) {
+        if ($ChangeLabel) { $b['testGate']['changeLabel'] = $ChangeLabel }
+        elseif ($ImageOnly -and -not $b['testGate'].Contains('changeLabel')) { $b['testGate']['changeLabel'] = 'image' }
+    }
+    if ($ChangeLabelComputed -and $null -ne $b['testGate'] -and $b['testGate'].Contains('changeLabel')) {
+        $rank = @{ text = 0; image = 1; logic = 2; data = 3 }
+        $sent = ([string]$b['testGate']['changeLabel']).ToLowerInvariant()
+        if ($rank[$sent] -lt $rank[$ChangeLabelComputed.ToLowerInvariant()]) {
+            throw ("refused: the ring {0} call's change label '{1}' is lower than the one the release's diff gives ('{2}') -- never under-labelled (RELEASE-FLOW-2)" -f $Ring, $sent, $ChangeLabelComputed.ToLowerInvariant())
+        }
+    }
+    if ($AccessToken -and -not ($b['testGate'] -and $b['testGate'].Contains('changeLabel'))) {
+        throw ("refused: the ring {0} call carries no testGate.changeLabel -- every ring call says what the release changes (text | logic | data | image, RELEASE-FLOW-2)" -f $Ring)
     }
     if ($ImageOnly) {
         $b['imageOnly'] = $true

@@ -41,7 +41,11 @@ public sealed class AccessModel : PageModel
     /// The people picker searches (the directory, or SecurityInsight's own names from its last run).
     public bool NameLookup => _names.CanSearch;
     /// The web app's own directory lookup (group members from the directory, Entra role holders).
-    public bool LiveDirectory => _names.Enabled;
+    /// PEOPLE-SEARCH-1 2(a): a token that cannot list a person's groups is answered from SecurityInsight's own tables (the engine reads the members of the groups named here), so a group's members always get its role.
+    public bool LiveDirectory => true;
+    /// The "read within about 15 minutes" note: true only where it is true -- the engine's scoped read is the only source of a
+    /// new group's members (no Graph fallback answering it live, ScopedFirstDirectory.HasFallback).
+    public bool GroupReadDelay => _names is not ScopedFirstDirectory { HasFallback: true };
     /// "Search the tenant" is offered (SecurityInsight's own names: the engine looks a name up).
     public bool TenantAsk => _names.CanAskTenant;
     /// When SecurityInsight's engine read the picker's names (null = a live directory, or not known).
@@ -77,13 +81,20 @@ public sealed class AccessModel : PageModel
         await LoadAsync(ct);
     }
 
-    /// #446 / #765: the people picker -- users (members AND guests) and groups whose name, mail or sign-in name starts with
-    /// what was typed (JSON: id, type, name, mail, guest). SuperAdmin, like the page. Empty when the lookup is off or fails.
+    /// #446 / #765: the people picker -- users (members AND guests) and groups whose name, mail or sign-in name holds what was
+    /// typed (JSON: id, type, name, mail, guest). SuperAdmin, like the page. PEOPLE-SEARCH-1 point 3: SecurityInsight's names
+    /// not there or not readable = HTTP 503 { error, code "directory-unavailable" } -- never an empty "nobody found".
     public async Task<IActionResult> OnGetSearchAsync(string? q, CancellationToken ct)
     {
         if (!User.IsSuperAdmin()) return Forbid();
-        return new JsonResult(PickerJson(_names.CanSearch ? await _names.SearchAsync(q ?? "", ct) : Array.Empty<DirectoryPerson>()));
+        if (!_names.CanSearch) return DirectoryUnavailable("SecurityInsight's names are not available");
+        var a = await _names.PeopleSearchAsync(q ?? "", ct);
+        return a.Unavailable is { } why ? DirectoryUnavailable(why) : new JsonResult(PickerJson(a.Found));
     }
+
+    /// PEOPLE-SEARCH-1 point 3: the picker's answer when the directory could not be searched (HTTP 503).
+    public static JsonResult DirectoryUnavailable(string why) =>
+        new(new { error = why, code = "directory-unavailable", hint = "This is NOT \"nobody found\" -- the search did not run." }) { StatusCode = StatusCodes.Status503ServiceUnavailable };
 
     /// The picker's answer: id, type, name, mail, guest, disabled -- nothing else of a person.
     public static IEnumerable<object> PickerJson(IEnumerable<DirectoryPerson> found) => found.Select(p => (object)new

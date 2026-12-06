@@ -184,20 +184,28 @@ function Update-SIAuthMethodConcurrency {
         asks to slow down) a clean wave DOUBLES it instead; the first throttled wave turns doubling off for good (then +1 /
         half). -Hold: Microsoft said the tenant is near its limit (x-ms-throttle-limit-percentage above 0.8) -- the number
         stays as it is (counted in -State.HeldWaves). No fixed ceiling: Microsoft's answers decide.
+        -Sent: how many requests the wave just answered really sent. A wave that sent FEWER than the pace allowed (there was
+        no more work) does not raise the pace: the pace grows only when it was used, so it stays within twice the widest wave
+        sent. Before, every clean wave doubled it whatever was sent, and across one collection's batched reads it reached
+        2,147,483,648 -- past a whole number's limit -- and the whole service-principal read stopped. 0 = not said (as before).
     #>
-    param([Parameter(Mandatory)]$State, [bool]$Throttled, [bool]$Hold = $false)
-    $c = [Math]::Max(1, [int]$State.Concurrency)
+    param([Parameter(Mandatory)]$State, [bool]$Throttled, [bool]$Hold = $false, [long]$Sent = 0)
+    $c = [Math]::Max(1L, [long][Math]::Min([double][int]::MaxValue, [double]$State.Concurrency))
     $dbl = [bool]($State.PSObject.Properties['Doubling'] -and $State.Doubling)
     if ($Throttled) {
-        $c = [Math]::Max(1, [int][Math]::Floor($c / 2))
+        $c = [Math]::Max(1L, [long][Math]::Floor($c / 2))
         if ($State.PSObject.Properties['ThrottledWaves']) { $State.ThrottledWaves = [int]$State.ThrottledWaves + 1 }
         if ($State.PSObject.Properties['Doubling']) { $State.Doubling = $false }
     } elseif ($Hold) {
         if ($State.PSObject.Properties['HeldWaves']) { $State.HeldWaves = [int]$State.HeldWaves + 1 }
+    } elseif ($Sent -gt 0 -and $Sent -lt $c) {
+        # the pace was not used up: nothing measured says Microsoft takes more -- it stays
     } elseif ($dbl) { $c = $c * 2 }
     else { $c = $c + 1 }
-    $State.Concurrency = $c
-    $c
+    # a whole number (Int32) is what every reader of the pace takes; never past it
+    if ($c -gt [int]::MaxValue) { $c = [long][int]::MaxValue }
+    $State.Concurrency = [int]$c
+    [int]$c
 }
 
 function Invoke-SIAuthMethodBatchRequests {
@@ -395,7 +403,7 @@ function Invoke-SIGraphBatchGet {
             }
             if ($waveWait -gt $wait) { $wait = $waveWait }
             if ($res.Stopped) { break }
-            $null = Update-SIAuthMethodConcurrency -State $res -Throttled $waveThrottled -Hold (Test-SIAuthMethodWaveNearLimit -Outcomes $outcomes)
+            $null = Update-SIAuthMethodConcurrency -State $res -Throttled $waveThrottled -Hold (Test-SIAuthMethodWaveNearLimit -Outcomes $outcomes) -Sent $width
             $lastWaveThrottled = $waveThrottled
             if ($waveThrottled -and $next -lt $chunks.Count) {
                 $d = if ($waveWait -gt 0) { $waveWait } else { 1 }
@@ -642,7 +650,7 @@ function Get-SIEntraPasswordlessByUser {
             # measure -> adapt: a wave Microsoft throttled halves the next one and its Retry-After is waited ONCE before the
             # next wave of this round (the round's own end waits for the last one); a clean wave lets the next send one more
             # #1144 P3: Microsoft said the tenant is above 0.8 of its limit -> the pace holds (no more requests next wave)
-            $null = Update-SIAuthMethodConcurrency -State $state -Throttled $waveThrottled -Hold (Test-SIAuthMethodWaveNearLimit -Outcomes $outcomes)
+            $null = Update-SIAuthMethodConcurrency -State $state -Throttled $waveThrottled -Hold (Test-SIAuthMethodWaveNearLimit -Outcomes $outcomes) -Sent $width
             $lastWaveThrottled = $waveThrottled
             if ($waveThrottled -and $next -lt $chunks.Count) {
                 $d = if ($waveWait -gt 0) { $waveWait } else { 1 }
@@ -886,7 +894,7 @@ function Add-SIAuthMethodDevices {
             for ($x = 0; $x -lt $width; $x++) { if ($x -lt $wave.Count) { $outcomes.Add($wave[$x]) } else { $outcomes.Add($null) } }
             $next += $width
             $thr = @($wave | Where-Object { $null -ne $_ -and ([int]$_.Status -eq 429 -or ($null -ne $_.Response -and @($_.Response.responses | Where-Object { $null -ne $_ -and [int]$_.status -eq 429 }).Count -gt 0)) }).Count -gt 0
-            if ($State -and $State.PSObject.Properties['Concurrency']) { $null = Update-SIAuthMethodConcurrency -State $State -Throttled $thr -Hold (Test-SIAuthMethodWaveNearLimit -Outcomes $wave) }
+            if ($State -and $State.PSObject.Properties['Concurrency']) { $null = Update-SIAuthMethodConcurrency -State $State -Throttled $thr -Hold (Test-SIAuthMethodWaveNearLimit -Outcomes $wave) -Sent $width }
             if ($thr -and $next -lt $bodies.Count) { $d = [Math]::Max(1, [Math]::Min($MaxDelaySeconds, $wait)); & $Sleep $d }
         }
         $sent += $bodies.Count

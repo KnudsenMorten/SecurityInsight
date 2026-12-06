@@ -466,13 +466,6 @@
       "reason": "checked by its count: a load chunk of the data sync (SI-DataSql / RA stream) -- a collection is complete only when its rows equal the source's count, so a chunk written twice fails the count and the collection is loaded again; never published half or doubled"
     },
     {
-      "file": "engine/pro-data/_shared/SI-DataFindingFold.ps1",
-      "kind": "insert",
-      "target": "sidata.findingevidence",
-      "count": 1,
-      "reason": "review (follow-up): new rows by a plain INSERT (a staged chunk / range, or rows keyed by a generated id) -- a redo after a COMMIT would write them twice; most stages are cleared per run or per range before they are read, but that was NOT proven statement by statement here -- listed in backlog #1551 for 3.1.82"
-    },
-    {
       "file": "engine/pro-data/_shared/SI-DataFindingNarrow.ps1",
       "kind": "insert",
       "target": "sidata.findingnarrow",

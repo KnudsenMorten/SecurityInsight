@@ -83,6 +83,8 @@ if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure }
 # #1092: a member added right after its group was made waits out Entra replication, then is read back;
 # #1093: the support grant's statements compile in a database without the consent table (both free files)
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-GroupMemberAdd.ps1'))
+# SUPPORT-SQL-JIT-1 (3.1.82): the Support app's hold on the SQL admin group beyond a membership (owner / PIM for Groups)
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportGroupStanding.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportConsentSql.ps1'))
 # #1151 SEC-01: the support grant's admin steps and read-back -- the ONE source the database setup job, the guided install and
 # Install-SISupportGrantProcedure run (engine\pro-settings ships in both editions)
@@ -227,6 +229,27 @@ if ($sqlServer -and $dbs.Count) {
                     catch { $failed++; Show 'FAILED' "remove from $($grp.displayName)"; $tasks.Add(("# Entra admin center: Groups -> {0} -> Members -> remove '{1}'" -f $grp.displayName, $sp.displayName)) }
                 } else { Show 'plan' "remove from the SQL admin group $($grp.displayName)" }
             } elseif ($member) { Show $(if ($should) { 'present' } else { 'kept' }) "member of the SQL admin group $($grp.displayName)" }
+            # SUPPORT-SQL-JIT-1 (3.1.82, PIM's security review): the APPLICATION owners are checked below -- the SQL admin GROUP's
+            # owners and the Support app's PIM-for-Groups assignments / eligibilities on it are checked HERE: a Support app that
+            # owns the group, or may activate itself into it, could add itself back. Read always; taken off (read back) with
+            # -Remove; otherwise named with who removes it. Unreadable = NOT KNOWN, never "none".
+            $siGsGraph = { param([string]$m, [string]$u, $b) Invoke-Graph $m $u $b }
+            $gs = Get-SISupportGroupStanding -Graph $siGsGraph -GroupId ([string]$grp.id) -SpId ([string]$sp.id)
+            if (-not $gs.Known) { Show 'unknown' ("the Support app's owner / PIM-for-Groups hold on {0} could not be read ({1}) -- NOT known, not 'none'" -f $grp.displayName, (@($gs.Unread) -join '; ')) }
+            if (@($gs.Standing).Count) {
+                $names = (@($gs.Standing | ForEach-Object { if ($_.Kind -eq 'owner') { 'direct owner' } elseif ($_.Kind -eq 'eligibility') { 'PIM eligibility (' + $_.AccessId + ')' } elseif ($_.Kind -like 'pending-*') { 'pending PIM request (' + $_.AccessId + ')' } else { 'PIM assignment without end or over 8 hours (' + $_.AccessId + ')' } }) -join ', ')
+                if ($Remove) {
+                    if ($PSCmdlet.ShouldProcess("group $($grp.displayName)", "remove the Support app's standing hold ($names)")) {
+                        $gr = Remove-SISupportGroupStanding -Graph $siGsGraph -GroupId ([string]$grp.id) -SpId ([string]$sp.id) -State $gs -GroupName ([string]$grp.displayName) -Sleep { param($s) Start-Sleep -Seconds $s }
+                        if ($gr.Ok) { Show 'removed' ("the Support app's hold on {0}: {1} (read back)" -f $grp.displayName, $names) }
+                        else {
+                            $failed++; Show 'FAILED' ("the Support app's hold on {0} is not proven gone ({1})" -f $grp.displayName, $gr.State)
+                            foreach ($s in @($gr.Support)) { $tasks.Add(('# {0}' -f $s)) }
+                            if (-not @($gr.Support).Count) { $tasks.Add(("# Entra admin center: Groups -> {0} -> Owners / Privileged Identity Management -> remove '{1}'" -f $grp.displayName, $sp.displayName)) }
+                        }
+                    } else { Show 'plan' ("remove the Support app's hold on {0}: {1}" -f $grp.displayName, $names) }
+                } else { Show 'standing' ("the Support app holds {0} on the SQL admin group {1} -- it could add itself back; run this with -Remove, or Invardia support removes it (Remove-SISupportStandingAccess)" -f $names, $grp.displayName) }
+            } elseif ($gs.Known) { Show 'ok' ("no owner, no PIM-for-Groups assignment or eligibility of the Support app on {0}" -f $grp.displayName) }
         }
     } elseif ($LegacyStandingAccess -and $Level -eq 'setup' -and -not $Remove) { $failed++; Show 'WARN' "could not read the Entra admin of $sqlServer" }
 } else { Show 'skipped' 'no Pro database in this install' }

@@ -4,9 +4,10 @@
     while invardia.com deploys, /api/updates/* can answer 503 with Retry-After: 30).
 
     THE ONE RULE, used by every invardia.com update call SecurityInsight makes:
-      * 503 and 429 are asked again: wait the Retry-After header's seconds (up to 120 s); 30 s when the header is missing,
-        0, or not a number of seconds (an HTTP date is not a number: 30 s); at most 3 attempts in all (a caller may ask for
-        fewer: -MaxAttempts 1 = never asked again);
+      * 503 and 429 are asked again: wait the Retry-After header's seconds (up to 120 s) -- BOTH RFC 9110 forms, delay-seconds
+        and an HTTP-date (converted to the seconds from now; UPDATE-RETRY-AFTER-1, 3.1.82); 30 s when the header is missing
+        or 0; a value that is neither is UNPARSABLE: the answer comes back at once (give up this check, never a guessed
+        default); at most 3 attempts in all (a caller may ask for fewer: -MaxAttempts 1 = never asked again);
       * a Retry-After ABOVE 120 s is not waited for here: the answer comes back at once, so the caller's own "not before"
         (the update state's nextTryUtc, the next tick, the next check) applies;
       * every other answer -- 2xx (204 and 304 too), any other 4xx, 5xx other than 503, and no answer at all (status 0, or a
@@ -31,32 +32,59 @@
     function (no $script: state): these functions are loaded by one script and called from another's scope. PS 5.1 and 7.
 #>
 
+function ConvertFrom-SIInvardiaHttpDate {
+    <# PURE. An RFC 9110 HTTP-date (section 5.6.7) -> its UTC [datetime], or $null when it is not one. All three forms a
+       recipient must accept: the IMF-fixdate (Sun, 06 Nov 1994 08:49:37 GMT -- what senders send), the obsolete RFC 850 form
+       (Sunday, 06-Nov-94 08:49:37 GMT) and asctime (Sun Nov  6 08:49:37 1994). #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $t = ("$Text".Trim()) -replace '\s+', ' '
+    if (-not $t) { return $null }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $st = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
+    $d = [datetime]::MinValue
+    foreach ($f in @("ddd, dd MMM yyyy HH:mm:ss 'GMT'", "dddd, dd-MMM-yy HH:mm:ss 'GMT'", 'ddd MMM d HH:mm:ss yyyy')) {
+        if ([datetime]::TryParseExact($t, $f, $inv, $st, [ref]$d)) { return [datetime]::SpecifyKind($d, [DateTimeKind]::Utc) }
+    }
+    $null
+}
+
 function Get-SIInvardiaRetryAfterSeconds {
     <# PURE. A Retry-After value (the header text, a number, a TimeSpan, .NET's RetryConditionHeaderValue, or nothing) -> its
-       whole seconds (a number of any length; never more than [int]::MaxValue), or -1 when it is missing, 0 or less, or not
-       a number of seconds (an HTTP date included). #>
-    param([AllowNull()]$RetryAfter)
+       whole seconds (a number of any length; never more than [int]::MaxValue), or -1 when it is missing or 0 or less.
+       UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04 from PIM's review): BOTH RFC 9110 forms are read -- delay-seconds,
+       and an HTTP-date, converted to the seconds from -NowUtc (a date now or past = -1: the 30-second default, as PIM). A value that is NEITHER (garbage)
+       is -2 = UNPARSABLE: the caller gives up this check (Get-SIInvardiaRetryStep), never a guessed default. #>
+    param([AllowNull()]$RetryAfter, [datetime]$NowUtc = [datetime]::UtcNow)
     $v = $RetryAfter
     if ($null -eq $v) { return -1 }
     if ($v -is [System.Array]) { if ($v.Count -lt 1) { return -1 }; $v = $v[0]; if ($null -eq $v) { return -1 } }
+    $now = $NowUtc.ToUniversalTime()
     $sec = -1.0
     if ($v -is [TimeSpan]) { $sec = $v.TotalSeconds }
+    elseif ($v -is [DateTime] -or $v -is [DateTimeOffset]) { $sec = ($(if ($v -is [DateTimeOffset]) { $v.UtcDateTime } else { $v.ToUniversalTime() }) - $now).TotalSeconds }
     elseif ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal] -or $v -is [single] -or $v -is [int16] -or $v -is [byte]) { $sec = [double]$v }
     elseif ($v.GetType().FullName -eq 'System.Net.Http.Headers.RetryConditionHeaderValue') {
-        if ($null -ne $v.Delta) { $sec = $v.Delta.TotalSeconds } else { return -1 }
+        if ($null -ne $v.Delta) { $sec = $v.Delta.TotalSeconds }
+        elseif ($null -ne $v.Date) { $sec = ($v.Date.UtcDateTime - $now).TotalSeconds }
+        else { return -2 }
     } else {
         $t = "$v".Trim()
-        if ($t -notmatch '^\d+$') { return -1 }
-        $sec = [double]$t
+        if (-not $t) { return -1 }
+        if ($t -match '^\d+$') { $sec = [double]$t }
+        else {
+            $d = ConvertFrom-SIInvardiaHttpDate -Text $t
+            if ($null -eq $d) { return -2 }
+            $sec = ($d - $now).TotalSeconds
+        }
     }
     if ($sec -le 0) { return -1 }
     [int][Math]::Min([double][int]::MaxValue, [Math]::Ceiling($sec))
 }
 
 function ConvertTo-SIInvardiaRetryWait {
-    <# PURE. A Retry-After value -> the seconds one wait of the rule lasts: its whole seconds clamped to 120; 30 when it is
-       missing, 0 (0 waits 30 s, never a tight loop), less, or not a number of seconds (an HTTP date included). Whether a
-       value above 120 is waited for at all is Get-SIInvardiaRetryStep's: it is not. #>
+    <# PURE. A Retry-After value -> the seconds one wait of the rule lasts: its whole seconds (an HTTP-date: from now)
+       clamped to 120; 30 when it is missing or 0 (0 waits 30 s, never a tight loop). Whether a value above 120, or an
+       unparsable one, is waited for at all is Get-SIInvardiaRetryStep's: it is not. #>
     param([AllowNull()]$RetryAfter)
     $s = Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter
     if ($s -lt 1) { return 30 }
@@ -88,7 +116,9 @@ function Get-SIInvardiaRetryStep {
     param([int]$Status, [AllowNull()]$RetryAfter, [int]$Attempt = 1, [ValidateRange(1, 3)][int]$MaxAttempts = 3)
     if ($Status -ne 503 -and $Status -ne 429) { return -1 }
     if ($Attempt -ge $MaxAttempts) { return -1 }
-    if ((Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter) -gt 120) { return -1 }
+    # UPDATE-RETRY-AFTER-1: above 120 s, or a value that is neither delay-seconds nor an HTTP-date = give up this check
+    $ra = Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter
+    if ($ra -gt 120 -or $ra -eq -2) { return -1 }
     ConvertTo-SIInvardiaRetryWait -RetryAfter $RetryAfter
 }
 

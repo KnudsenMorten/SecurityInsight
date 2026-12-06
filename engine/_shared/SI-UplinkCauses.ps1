@@ -242,6 +242,9 @@ function Get-SIReportCause {
     if ($t -match '(?i)is more than Log Analytics can answer') { return (& $r 'too-large' 'log-analytics-answer') }
     # ---- #711: the process ran out of memory (before the other rules: its text can carry any other words) ------------------
     if ($t -match '(?i)OutOfMemoryException|\bOOMKilled\b|\bout of memory\b|\bsi-ra-0303\b') { return (& $r 'out-of-memory' '') }
+    # ---- #1557: a query slice refused as too large whose lookups did not get smaller over two splits (Format-RAFixedLookupLoss
+    # names si-ra-0302): before the count rules, its text sits inside the lost-slice reason ("... could not be read (...)") ------
+    if ($t -match '(?i)\bsi-ra-0302\b') { return (& $r 'too-large' 'query-body') }
     # ---- a data source / licence this tenant does not have ---------------------------------------------------------------
     if ($t -match "(?i)Failed to resolve (?:table or column )?expression named '(DeviceTvm[A-Za-z]+)'") { return (& $r 'missing-licence' $Matches[1]) }
     if ($t -match '(?i)Account is not provisioned|advanced hunting is not provisioned') { return (& $r 'no-data-source' 'defender-xdr') }

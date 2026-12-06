@@ -971,6 +971,53 @@ function Assert-SIInstallScriptOk {
     }
 }
 
+function Invoke-SIInstallBuiltInAuth {
+    <#
+        SECURE-WEB-1 (3.1.82, owner + Invardia: ON BY DEFAULT for every new install, NO OPT-OUT -- as PIM and EPS): Microsoft's
+        built-in sign-in in front of the web app from the START, with the installer's own rights. The SAME converge the
+        updater runs on every update (setup\_shared\SI-BuiltInAuth.ps1 Invoke-SIBuiltInAuthConverge), in mode apply: the
+        platform's callback on the sign-in app registration, the token store, the authConfig (read back), an anonymous
+        request refused, then the switch -- or everything put back as it was. NEVER THROWS: returns @{ Ok; State; Lines;
+        Support } (the step says a refusal at its end as a warning; the updater applies it again on every update).
+        -Converge / -Probe: test seams (default: the converge with the install's ARM and Graph seams, a real anonymous probe).
+    #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [Parameter(Mandatory)][string]$AppName, [string]$IdentityName = 'id-si-web', [scriptblock]$Converge, [scriptblock]$Probe)
+    try {
+        if (-not $Converge) {
+            if (-not (Get-Command -Name Invoke-SIBuiltInAuthConverge -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-BuiltInAuth.ps1')) }
+            $Converge = { param($a) Invoke-SIBuiltInAuthConverge @a }
+        }
+        $__biaCtx = $Ctx
+        $arm = { param([string]$Method, [string]$Path, $Body)
+            if ($Method -eq 'GET') { Invoke-SIInstallAz -Ctx $__biaCtx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Method = 'GET'; Path = $Path; AllowNotFound = $true }) }
+            else { Invoke-SIInstallAz -Ctx $__biaCtx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Method = $Method; Path = $Path; Body = $Body }) } }.GetNewClosure()
+        $graph = { param([string]$Method, [string]$Uri, $Body) Invoke-SIInstallGraph -Ctx $__biaCtx -Method $Method -Uri $Uri -Body $Body }.GetNewClosure()
+        if (-not $Probe) {
+            $seamProbe = $null; try { $seamProbe = $Ctx.Seams.Probe } catch { $seamProbe = $null }
+            $Probe = if ($seamProbe -is [scriptblock]) { $seamProbe } else {
+                { param([string]$Url)
+                    # ONE request without a sign-in, no redirect followed (the platform answers 302 to Entra / 401)
+                    # (review round 2: Windows PowerShell 5.1 does not load System.Net.Http by itself)
+                    try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch { }
+                    $h = [System.Net.Http.HttpClientHandler]::new(); $h.AllowAutoRedirect = $false
+                    $c = [System.Net.Http.HttpClient]::new($h); $c.Timeout = [TimeSpan]::FromSeconds(30)
+                    try {
+                        $m = [System.Net.Http.HttpRequestMessage]::new('GET', $Url); [void]$m.Headers.TryAddWithoutValidation('Accept', 'text/html')
+                        $r = $c.SendAsync($m).GetAwaiter().GetResult()
+                        [pscustomobject]@{ Status = [int]$r.StatusCode; Location = "$($r.Headers.Location)" }
+                    } finally { $c.Dispose() } } }
+        }
+        $appId = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/containerApps/{2}' -f $SubscriptionId, $ResourceGroup, $AppName
+        $a = @{ Arm = $arm; Graph = $graph; Mode = 'apply'; AppId = $appId; IdentityName = $IdentityName; MagicLinksOn = $false; Probe = $Probe }
+        $r = & $Converge $a
+        if (-not $r) { return [pscustomobject]@{ Ok = $false; State = 'failed'; Lines = @('Microsoft''s sign-in: the check gave no answer -- the updater applies it on its next run'); Support = @() } }
+        $r
+    } catch {
+        [pscustomobject]@{ Ok = $false; State = 'failed'; Lines = @(('Microsoft''s sign-in could not be applied ({0}) -- the updater applies it on its next run' -f ($_.Exception.Message -replace '\s+', ' '))); Support = @() }
+    }
+}
+
 function Get-SIInstallArmError {
     <# PURE. "<code>: <message>" from an ARM error response (Invoke-SIAzRestMethod shape), or '' when it carries none. #>
     param($Response)
@@ -1277,7 +1324,7 @@ function Get-SIInstallDataStepTable {
         if (Test-SISecurityBaselineAppliesTo -CreatedByThisInstall ([bool][string]$ctx.Facts['sqlServerCreatedAt'])) {
             $wsId = [string]$ctx.Facts['workspaceResourceId']
             if (-not $wsId) { $wsId = [string](Get-SIInstallInfra -Ctx $ctx)['WorkspaceResourceId'] }
-            $au = Invoke-SIInstallArmTry -Ctx $ctx -Command 'Set-SISqlServerAuditSetup' -Arguments ([ordered]@{ ServerId = [string]$ctx.Facts['sqlServerId']; WorkspaceResourceId = $wsId })
+            $au = Invoke-SIInstallArmTry -Ctx $ctx -Command 'Set-SISqlServerAuditSetup' -Arguments ([ordered]@{ ServerId = [string]$ctx.Facts['sqlServerId']; WorkspaceResourceId = $wsId; IdentityResourceGroup = [string]$n.ResourceGroup; TenantId = [string]$ctx.Values['tenantId'] })
             $msg += $(if ($au.Ok -and $au.Value -and $au.Value.Ok) { ' SQL auditing is on to the install''s workspace.' } else { (' SQL auditing is NOT on yet ({0}).' -f $(if ($au.Ok -and $au.Value) { @($au.Value.Lines) -join '; ' } else { $au.Error })) })
         }
         if ($r.Error) {
@@ -1591,19 +1638,16 @@ function Get-SIInstallDataStepTable {
                 $notes.Add('The Set up mail button is off (the mail page hands over setup\Set-SIMail.ps1 instead).')
             }
         }
-        # #446: the web app reads people's names, finds a person by name and lists who holds a role in Entra -- read-only
-        # Microsoft Graph on its own identity. The lookup is switched on only once every grant is in place.
-        $grant = Invoke-SIInstallScript -Ctx $ctx -RelativePath 'setup/Grant-SIIdentity.ps1' -Arguments ([ordered]@{
-            IdentityName = (Get-SISetupComponentName -Names $n -Key WebIdentity); IdentityResourceGroup = $n.ResourceGroup; SubscriptionId = [string]$v['subscriptionId']; WebApp = $true; Apply = $true })
-        # (the setting's result below is kept: one that could not be written is said, not dropped)
-        if (-not $grant.ExitCode) {
-            $look = Invoke-SIInstallArmTry -Ctx $ctx -Command 'Set-SIContainerAppEnvVar' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; Name = (Get-SISetupComponentName -Names $n -Key WebApp); SetEnv = @('Access__GraphLookup=true') })
-            if (-not $look.Ok) {
-                Write-SIInstallConsole -Ctx $ctx -Text ('Finding people by name could not be switched on in the web app ({0}); run the install command again to switch it on.' -f $look.Error) -Color Yellow
-                $notes.Add('Finding people by name is off (the setting could not be written to the web app).')
-            }
-        }
-        else { Write-SIInstallConsole -Ctx $ctx -Text 'Finding people by name stays off until the web app may read names in Entra (setup\Grant-SIIdentity.ps1 -WebApp, by an Entra admin).' -Color Yellow }
+        # PEOPLE-SEARCH-1 (3.1.82): a NEW install grants the web identity NO Microsoft Graph permission and switches no Graph lookup
+        # on -- names, the people picker, group membership and the sign-in app's role holders come from SecurityInsight's own
+        # tables, filled by the engine.
+        # SECURE-WEB-1 (3.1.82): Microsoft's built-in sign-in in front of the web app from the start (no opt-out); the updater
+        # applies it again on every update. A refusal is a warning at the end of this step, never a stop.
+        $bia = Invoke-SIInstallBuiltInAuth -Ctx $ctx -SubscriptionId ([string]$v['subscriptionId']) -ResourceGroup $n.ResourceGroup `
+                   -AppName (Get-SISetupComponentName -Names $n -Key WebApp) -IdentityName (Get-SISetupComponentName -Names $n -Key WebIdentity)
+        foreach ($l in @($bia.Lines)) { if ("$l".Trim()) { Write-SIInstallConsole -Ctx $ctx -Text ('      ' + "$l") -Color $(if ($bia.Ok) { 'Gray' } else { 'Yellow' }) } }
+        $biaSupport = @(@($bia.Support) | Where-Object { "$_".Trim() })
+        if (-not $bia.Ok) { $notes.Add('Microsoft''s sign-in is not in front of the web app yet -- the updater applies it on its next run.') }
         Update-SIInstallConfigFile -Ctx $ctx -BlockOnly
         $msg = 'The web app runs at https://{0}/ ({1}, Entra sign-in).' -f $fqdn, $(if ([bool]$v['privateNetwork']) { 'from your network only' } else { $dep.Ingress.ToLowerInvariant() })
         if ($dep.Ingress -eq 'External' -and -not [bool]$v['privateNetwork']) { $msg += ' Add a Conditional Access policy for it.' }
@@ -1617,6 +1661,11 @@ function Get-SIInstallDataStepTable {
         if ($keyRingTasks.Count) {
             return (New-SIInstallResult -State 'warning' -Message ($msg + ' The web app''s sign-in keys are not protected with its Key Vault key yet: you may not give the web app its role on the key.') `
                 -Action ([ordered]@{ text = ($keyRingTasks -join "`n"); command = $ctx.ResumeCommand }))
+        }
+        if (@($biaSupport).Count) {
+            # SECURE-WEB-1: what Microsoft's sign-in still needs that the installer may not do here (a Support-app step)
+            return (New-SIInstallResult -State 'warning' -Message ($msg + ' Microsoft''s sign-in could not be put in front of the web app yet: the steps below are needed (your support partner can do them); the updater then applies it.') `
+                -Action ([ordered]@{ text = (@($biaSupport) -join "`n"); command = $ctx.ResumeCommand }))
         }
         if (@($oaiSupport).Count) {
             # #1257: AI answers once this role is given (a legacy key, when one is set, is used meanwhile); the updater checks on every update

@@ -51,6 +51,9 @@ param(
     # 'solution' (every engine, the default) or 'engine:<name>' (the web app's own settings: 'engine:management-web').
     [string]$Scope = '',
     [Parameter(Mandatory)][string]$Reason,
+    # After a v2.2 import: switching a tagging write switch ON while the v2.2 import check is open needs its open differences'
+    # exact words here (the refusal names them); the confirmation is recorded. Nothing else uses it.
+    [string]$ParityConfirm = '',
     [switch]$Apply,
     [string]$SqlServer = [string]$global:SI_ProSqlServer,
     [string]$Database = [string]$global:SI_ProSqlDatabase,
@@ -126,7 +129,7 @@ if (-not $Store) {
         $Store = New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
     }
 }
-$write = { Set-SIProSetting -Store $Store -Catalog $catalog -Name $Name -Scope $Scope -Action $action -Value $typed -KeyVaultSecretName $KeyVaultSecretName -ChangedBy $by -Reason $why }
+$write = { Set-SIProSetting -Store $Store -Catalog $catalog -Name $Name -Scope $Scope -Action $action -Value $typed -KeyVaultSecretName $KeyVaultSecretName -ChangedBy $by -Reason $why -ParityConfirm $ParityConfirm }
 if ($SupportSql -and -not $SupportGrant) { $SupportGrant = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroupName }
 if ($SupportGrant) {
     # the Support session: where the Support app is read-only in the database, the support grant is opened for this write

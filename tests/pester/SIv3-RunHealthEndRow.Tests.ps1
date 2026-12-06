@@ -109,11 +109,13 @@ function Invoke-SIAuditRetention { param($Invoke, $Months, [switch]$DryRun, $Act
         # dot-source its own file: the Summary rows, the data-out outputs, the exec view, data quality. Each one is
         # stood in here as a step that ran clean, so the run's verdict is decided by the load and the refused summary
         # this suite drives -- a missing file would be a caught FAILED / WARNING issue and change every verdict.
-        $null = New-Item -ItemType Directory -Force -Path (Join-Path $script:FakeRoot 'engine\_shared'), (Join-Path $script:FakeRoot 'engine\pro-data\_shared'), (Join-Path $script:FakeRoot 'engine\_shared\data-sql'), (Join-Path $script:FakeRoot 'engine\data-out'), (Join-Path $script:FakeRoot 'engine\risk-analysis\_shared')
+        $null = New-Item -ItemType Directory -Force -Path (Join-Path $script:FakeRoot 'engine\_shared'), (Join-Path $script:FakeRoot 'engine\pro-data\_shared'), (Join-Path $script:FakeRoot 'engine\_shared\data-sql'), (Join-Path $script:FakeRoot 'engine\data-out'), (Join-Path $script:FakeRoot 'engine\risk-analysis\_shared'), (Join-Path $script:FakeRoot 'engine\pro-settings')
         Copy-Item -LiteralPath (Join-Path $script:SIRoot 'engine\_shared\SI-RunOutcome.ps1') -Destination (Join-Path $script:FakeRoot 'engine\_shared\SI-RunOutcome.ps1')
         $stubs = [ordered]@{
             'engine\_shared\data-sql\SI-DataSummary.ps1'     = 'function Invoke-SIDataSummarySync { param($Query, $Invoke, $EditionMajor, $Settings, [switch]$DryRun, $Log) [pscustomobject]@{ Problem = ''''; Failed = @() } }'
             'engine\data-out\SI-DataOut.ps1'                 = "function New-SIConnectorRegistryStore { `$null }`nfunction Invoke-SIDataOut { param(`$Invoke, `$Store, `$Edition, `$Log) @() }`nfunction Get-SIDataOutIssues { param(`$Results) @() }"
+            # 3.1.82 V1-PARITY-1: the data-out hold check of the v2.2 import (no v2.2 import here: the hold passes through)
+            'engine\pro-settings\SI-V1Parity.ps1'            = "function New-SIV1ParityDataOutHoldCheck { param(`$Invoke, `$Inner, `$FailClosedWhy) `$Inner }"
             'engine\risk-analysis\_shared\RA-AISummaryMode.ps1' = '# stand-in'
             'engine\risk-analysis\_shared\RA-ExecView.ps1'      = '# stand-in'
             'engine\_shared\data-sql\SI-DataExecView.ps1'    = 'function Invoke-SIDataExecViewSync { param($ReadView, $Invoke, $Top50BlobName, [switch]$DryRun, $Log) [pscustomobject]@{ Problem = '''' } }'

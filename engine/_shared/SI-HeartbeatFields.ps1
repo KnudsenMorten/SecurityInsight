@@ -99,6 +99,13 @@
                 out as "empty". Invardia judges "more than one cycle behind" from oldestUtc. Only an install with the Pro
                 database sends it. DEPLOYED by Invardia 2026-11-05 (f0f2403b; its wire contract is closed): ON on every
                 ring; its own switch SI_Uplink_SendUplinkBacklog 'off' turns it off.
+      ScopedDirectory { complete, groupsNamed, groupsFresh, appState, oldestCompleteUtc, graphLookup, checkedUtc } (Invardia
+                2026-12-05: a soft top-level key for every product) -- whether the product's scoped directory read is complete
+                and fresh: complete = every group the product names and its own sign-in application read completely within
+                the freshness window; groupsNamed / groupsFresh whole numbers 0..10000; appState fresh | stale | unknown;
+                oldestCompleteUtc the oldest complete group read (null: none); graphLookup = the web app's own directory
+                lookup on / off / not recorded (null); checkedUtc when this was read (required). EXACTLY these keys in this
+                order; not known = left out. OFF on every ring until Invardia's contract carries it (ConfirmedRings, ONE line).
       Sizing    { countedUtc, webAppAlwaysOn (WEBAPP-ONDEMAND-1 point 4: the install's choice, reported here only), items[<= 20] { name, kind app | job | sql, reservedCpu, reservedMemGi, sku, peakCpu7d, peakMemGi7d,
                 dtuP95Pct7d, dtuMaxPct7d [, dtuAvgPct7d, cpuAvgPct7d, cpuMaxPct7d: sql only], autoRaises[<= 3, newest first; sql
                 none] { atUtc, from, to, reason oom-restart | cpu-sustained | other }, minReplicas, overridePinned } } (#1509
@@ -138,7 +145,7 @@ if (-not (Get-Command -Name Get-SIDatabaseTierAdvice -ErrorAction SilentlyContin
 
 $script:SIHeartbeatFields = @{
     # the fields in the order they go on the record (Published: 2026-10-26, agreed with Invardia -- what customers see)
-    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing')
+    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory')
     # REMOVE-ME (#719): the rings whose heartbeat carries each field while its switch is 'auto' -- EVERY ring since 2026-10-17
     # (Invardia's validator has taken the eight fields since its migration 118; owner: "i want data" / "i need to see it in my
     # backend via telemetry"). SI_Uplink_Send<Field> 'off' still turns a field off per install; then drop the switches.
@@ -164,14 +171,18 @@ $script:SIHeartbeatFields = @{
                          # #1548 (3.1.81, framework WEBAPP-ONDEMAND-1 point 4; owner 2026-12-04 "make sure all solutions report
                          # it daily"; Invardia confirmed the SIZING block live, heartbeatstate.ts SIZING): Sizing on EVERY ring --
                          # and it is in AlwaysSentFields below, so SI_Uplink_SendSizing no longer turns it off (an unknown ring too).
-                         Sizing = @(0, 1, 2, 3) }
+                         Sizing = @(0, 1, 2, 3)
+                         # ScopedDirectory (Invardia 2026-12-05: a soft top-level key for every product; PEOPLE-SEARCH-1 expand-then-
+                         # contract): OFF on every ring until Invardia's contract carries it live -- then this ONE line becomes
+                         # @(0, 1, 2, 3). The contract is closed: an unknown key drops the heartbeat's section.
+                         ScopedDirectory = @() }
     # #1548: the fields EVERY install sends on every heartbeat, whatever their SI_Uplink_Send<Field> says (the owner wants them
     # daily from every install; a test's -Switch still overrides)
     AlwaysSentFields = @('Sizing')
     # over the size limit the fields go in THIS order (the least needed first); Collections (#718) is in the list too.
     # #1540: SupportSessions (up to 20 sessions, Invardia keeps its own record of them too) goes early
     # #1548: Sizing (at most 12 000 bytes, Invardia's SIZING_MAX_BYTES) goes after Database -- never the first field dropped
-    DropOrder        = @('Jobs', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'Warnings', 'Pipeline')
+    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
@@ -309,6 +320,8 @@ $script:SIHeartbeatFields = @{
                      'lastEndedUtc', 'lastResult', 'lastErrorCode', 'heldReason')
         BuildPool = @('tier', 'count', 'building', 'checkedUtc')
         UplinkBacklog = @('pending', 'oldestUtc', 'checkedUtc')
+        # Invardia 2026-12-05 (ScopedDirectory, every product): EXACTLY these keys in this order
+        ScopedDirectory = @('complete', 'groupsNamed', 'groupsFresh', 'appState', 'oldestCompleteUtc', 'graphLookup', 'checkedUtc')
         # #1509 SIZING-1 (agreed 2026-11-29): every key soft, each only when known
         # webAppAlwaysOn: WEBAPP-ONDEMAND-1 point 4 -- the install's choice, the ONE place it is reported
         Sizing   = @('countedUtc', 'webAppAlwaysOn', 'items')
@@ -514,6 +527,25 @@ $script:SIHeartbeatFields = @{
 }
 
 function Get-SIHeartbeatFieldsContract { $script:SIHeartbeatFields }
+
+function ConvertTo-SIHeartbeatScopedDirectory {
+    <# PURE. ScopedDirectory (Invardia 2026-12-05) in EXACTLY the agreed shape and order from the completeness record
+       (Get-SIDirectoryScopedCompleteness: complete, groupsNamed, groupsFresh, appState, oldestCompleteUtc, graphLookup) plus
+       checkedUtc = -NowUtc. $null when there is no record (the field is left out). #>
+    param([AllowNull()]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $Value) { return $null }
+    $g = { param($k) if ($Value -is [System.Collections.IDictionary]) { if ($Value.Contains($k)) { $Value[$k] } else { $null } } elseif ($Value.PSObject.Properties[$k]) { $Value.$k } else { $null } }
+    $lk = & $g 'graphLookup'
+    [pscustomobject][ordered]@{
+        complete = [bool](& $g 'complete')
+        groupsNamed = [long](& $g 'groupsNamed')
+        groupsFresh = [long](& $g 'groupsFresh')
+        appState = [string](& $g 'appState')
+        oldestCompleteUtc = $(if ("$(& $g 'oldestCompleteUtc')".Trim()) { [string](& $g 'oldestCompleteUtc') } else { $null })
+        graphLookup = $(if ($null -eq $lk) { $null } else { [bool]$lk })
+        checkedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    }
+}
 function Get-SIHeartbeatFieldDropOrder { @($script:SIHeartbeatFields.DropOrder) }
 
 # =====================================================================================================================
@@ -1045,6 +1077,24 @@ function Test-SIHeartbeatField {
             if ($Value.pending -eq 0 -and $null -ne $Value.oldestUtc) { return 'UplinkBacklog.oldestUtc is set while nothing is pending' }
             if ($Value.pending -gt 0 -and $null -eq $Value.oldestUtc) { return 'UplinkBacklog.oldestUtc is missing while records are pending' }
             if ($null -eq $Value.checkedUtc -or -not (& $isTime $Value.checkedUtc)) { return 'UplinkBacklog.checkedUtc is not ISO-8601 UTC (required)' }
+            return ''
+        }
+        'ScopedDirectory' {
+            # Invardia 2026-12-05: EXACTLY { complete, groupsNamed, groupsFresh, appState, oldestCompleteUtc, graphLookup, checkedUtc } --
+            # whether the product's scoped directory read is complete and fresh for every group it names and its own sign-in
+            # application. complete true / false; the two counts whole numbers 0..10000 with groupsFresh <= groupsNamed; appState
+            # fresh | stale | unknown; oldestCompleteUtc ISO-8601 UTC or null; graphLookup true / false / null (the web app's own
+            # lookup is on / off / not recorded); checkedUtc ISO-8601 UTC (required). Not known = the field is left out.
+            if ($null -eq $Value) { return 'ScopedDirectory is null (leave the field out when it cannot be read)' }
+            $w = & $exact $Value $c.Fields.ScopedDirectory 'ScopedDirectory'; if ($w) { return $w }
+            if (-not ($Value.complete -is [bool])) { return 'ScopedDirectory.complete is not true / false' }
+            foreach ($k in 'groupsNamed', 'groupsFresh') { $x = $Value.$k; if ($null -eq $x -or -not (& $isInt $x) -or $x -gt 10000) { return ("ScopedDirectory.{0} is not a whole number 0..10000" -f $k) } }
+            if ($Value.groupsFresh -gt $Value.groupsNamed) { return 'ScopedDirectory.groupsFresh is more than groupsNamed' }
+            if (-not (& $inList $Value.appState @('fresh', 'stale', 'unknown') $false)) { return ("ScopedDirectory.appState '{0}' is not fresh / stale / unknown" -f $Value.appState) }
+            if (-not (& $isTime $Value.oldestCompleteUtc)) { return 'ScopedDirectory.oldestCompleteUtc is not ISO-8601 UTC or null' }
+            if ($null -ne $Value.graphLookup -and -not ($Value.graphLookup -is [bool])) { return 'ScopedDirectory.graphLookup is not true / false / null' }
+            if ($null -eq $Value.checkedUtc -or -not (& $isTime $Value.checkedUtc)) { return 'ScopedDirectory.checkedUtc is not ISO-8601 UTC (required)' }
+            if ($Value.complete -and ($Value.groupsFresh -ne $Value.groupsNamed -or $Value.appState -ne 'fresh')) { return 'ScopedDirectory.complete is true while a group or the application is not fresh' }
             return ''
         }
         default { return "not a heartbeat field: $Name" }
@@ -3806,7 +3856,10 @@ function New-SIHeartbeatFields {
           $SizingWebApp,
           # #1548 review 2 (tests only): Update.revisions read through the given -Arm in a test session too -- proves the
           # Sizing block reuses the containerApps page that read takes (one list per tick)
-          [switch]$ReadRevisionsInTest)
+          [switch]$ReadRevisionsInTest,
+          # ScopedDirectory (Invardia 2026-12-05): the scoped directory read's completeness (the test seam -- default:
+          # Get-SIDirectoryScopedCompleteness through -CfgInvoke and -DataInvoke, read only; never in a test session)
+          $ScopedDirectory)
     $out = [ordered]@{}
     $problems = New-Object System.Collections.Generic.List[string]
     try {
@@ -4188,6 +4241,18 @@ function New-SIHeartbeatFields {
             }
             # framework 8.4: the run reports kept unsent (cfg.UplinkOutbox) -- ONE small read of the Pro database; no database /
             # no table yet / not readable = the field is left out. Caught up = pending 0, oldestUtc null (sent, never dropped).
+            # ScopedDirectory (Invardia 2026-12-05, every product; OFF until Invardia's contract carries it): whether the scoped
+            # directory read is complete and fresh -- read only, through the Pro database (the groups named) and the data database
+            # (the reads). Not known = left out.
+            ScopedDirectory = {
+                $sd = $ScopedDirectory
+                if ($null -eq $sd) {
+                    if (-not $CfgInvoke -or -not $DataInvoke -or $testSession) { return }
+                    if (-not (Get-Command -Name Get-SIDirectoryScopedCompleteness -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', 'asset-profiling', 'shared', 'SI-DirectoryScoped.ps1')) }
+                    $sd = Get-SIDirectoryScopedCompleteness -ProInvoke $CfgInvoke -DataInvoke $DataInvoke -ProMode 'reader' -DataMode 'rows'
+                }
+                ConvertTo-SIHeartbeatScopedDirectory -Value $sd -NowUtc $NowUtc
+            }
             UplinkBacklog = {
                 $br = $UplinkBacklogRows
                 if ($null -eq $br) {

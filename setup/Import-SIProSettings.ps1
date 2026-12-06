@@ -102,6 +102,7 @@ if ($InstallPath) {
 }
 if ($RetireFiles -and -not $Apply) { throw '-RetireFiles needs -Apply: files are retired only after their content is in the database' }
 . (Join-Path $siRoot 'engine\pro-settings\SI-ProSettings.ps1')
+. (Join-Path $siRoot 'engine\pro-settings\SI-V1Parity.ps1')
 
 $catalog = @(Get-SISettingsCatalog -SIRoot $siRoot)
 $plan = Get-SIProImportPlan -SIRoot $siRoot -Catalog $catalog
@@ -184,6 +185,10 @@ if (Test-Path -LiteralPath $connScript) {
         catch { Write-Host ("[WARN] the connectors in the database could not be read ({0}) -- planning as if there were none" -f $_.Exception.Message) -ForegroundColor Yellow }
     }
     $connPlan = Get-SIConnectorImportPlan -SIRoot $siRoot -Existing $existingConnectors
+    # #1560 V1-PARITY-1: a ServiceNow connector is imported DISARMED (whatif, create off, close off) -- written even when the
+    # database already holds the armed one the files describe
+    $v1Conns = @(foreach ($r in @($connPlan.Rows)) { $x = Get-SIV1ParityConnector -Definition $r.Definition; $x.Action = $(if ($x.Disarmed -and $r.Action -eq 'same') { 'update' } else { $r.Action }); $x })
+    $connPlan = [pscustomobject]@{ Rows = @($v1Conns | ForEach-Object { [pscustomobject]@{ Action = $_.Action; Definition = $_.Definition } }); Skipped = @($connPlan.Skipped) }
     $connWrite = @($connPlan.Rows | Where-Object { $_.Action -ne 'same' })
     Write-Host ("[INFO] {0} connector(s) to import from the close-loop settings, {1} already the same in the database" -f $connWrite.Count, @($connPlan.Rows | Where-Object { $_.Action -eq 'same' }).Count)
     foreach ($r in $connWrite) {
@@ -201,7 +206,7 @@ if ($RetireFiles) {
     $skippedText = (@($plan.Skipped) + @($docPlan.Skipped) + @($cfgPlan.Skipped) | ForEach-Object { [string]$_.Reason }) -join "`n"
     $docFiles = @($docPlan.Rows | ForEach-Object { $_.Source } | Select-Object -Unique)
     $cands = @(
-        @($docFiles | ForEach-Object { [pscustomobject]@{ Rel = $_; Path = $(if ([System.IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $siRoot $_ }); Kind = 'document' } })
+        @($docFiles | ForEach-Object { [pscustomobject]@{ Rel = $_; Path = $(if ([System.IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $siRoot (([string]$_) -replace '[\\/]', [string][System.IO.Path]::DirectorySeparatorChar) }); Kind = 'document' } })
         @($cfgPlan.Files | Where-Object { $_.Complete -and $_.Imported -gt 0 } | ForEach-Object { [pscustomobject]@{ Rel = $_.Rel; Path = $_.Path; Kind = $_.Kind } })
     )
     foreach ($c in $cands) {
@@ -240,6 +245,24 @@ $finish = {
     Write-Host ("[INFO] exit code {0} -- {1}" -f $rv.ExitCode, $(if ($rv.ExitCode -eq 0) { 'everything was imported' } else { 'items need review (listed above)' }))
     $rv.ExitCode
 }
+$v1ConnsSeen = if (Get-Variable -Name v1Conns -Scope 0 -ErrorAction SilentlyContinue) { @($v1Conns) } else { @() }
+# #1560 V1-PARITY-1 (framework 12.4b): when the import carries tenant-WRITING configuration from v2.2 (a tagging write switch,
+# asset-tagging rules / config, a ServiceNow close-loop connector), the tagging write switches are imported OFF whatever the
+# files said, and the parity record says "not checked yet". An import without any (a fresh install) is as before.
+$v1Applies = Test-SIV1ParityApplies -SettingRows @($plan.Rows) -ItemRows @($cfgPlan.Rows) -Connectors $v1ConnsSeen
+# the switches ALREADY in the database are forced off too, at every scope where they are on (an engine:<x> row included);
+# with -Apply a database that cannot be read stops the import (the switches could stay on)
+$v1Existing = @()
+if ($v1Applies -and $store -and $store.Invoke) {
+    try { $v1Existing = @(& $store.Invoke (Get-SIV1ParityExistingSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
+    catch {
+        if ($Apply) { throw ('nothing written: the tagging write switches already in the database could not be read ({0}) -- the v2.2 import check needs them off at every scope' -f $_.Exception.Message) }
+        Write-Host ('[WARN] the tagging write switches already in the database could not be read ({0}) -- the plan lists only the imported ones' -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+$v1Parity = if ($v1Applies) { Get-SIV1ParitySettingRows -Rows @($plan.Rows) -Existing $v1Existing } else { @{ Rows = @($plan.Rows); Forced = @() } }
+$plan.Rows = $v1Parity.Rows
+if (-not $Apply -and $v1Applies) { foreach ($l in (Get-SIV1ParityLines -Forced @($v1Parity.Forced) -Connectors $v1ConnsSeen -Applied $false)) { Write-Host ('[INFO] ' + $l) -ForegroundColor Yellow } }
 if (-not $Apply) { Write-Host '[INFO] nothing written -- run with -Apply to write the import.'; $code = & $finish $false; exit $code }
 
 if (-not $store) { throw 'nothing written: -Apply needs the Pro database (SI_ProSqlServer / SI_ProSqlDatabase, or -Server / -Database)' }
@@ -258,8 +281,10 @@ trap {
 }
 foreach ($r in $plan.Rows) {
     $srcText = if ($r.PSObject.Properties['Source'] -and $r.Source) { [string]$r.Source } else { 'the custom file' }
-    if ($r.KeyVaultSecretName) { Set-SIProSetting -Store $store -Catalog $catalog -Name $r.Name -Scope $r.Scope -Action Set -KeyVaultSecretName $r.KeyVaultSecretName -ChangedBy $by -Reason ('imported from {0}, line {1} (Key Vault reference)' -f $srcText, $r.Line) }
-    else { Set-SIProSetting -Store $store -Catalog $catalog -Name $r.Name -Scope $r.Scope -Action Set -Value $r.Value -ChangedBy $by -Reason ('imported from {0}, line {1}' -f $srcText, $r.Line) }
+    # a row the import made itself (the v2.2 import check) has no line: the reason names no line
+    if ($null -ne $r.Line -and "$($r.Line)" -ne '' -and "$($r.Line)" -ne '0') { $srcText = '{0}, line {1}' -f $srcText, $r.Line }
+    if ($r.KeyVaultSecretName) { Set-SIProSetting -Store $store -Catalog $catalog -Name $r.Name -Scope $r.Scope -Action Set -KeyVaultSecretName $r.KeyVaultSecretName -ChangedBy $by -Reason ('imported from {0} (Key Vault reference)' -f $srcText) }
+    else { Set-SIProSetting -Store $store -Catalog $catalog -Name $r.Name -Scope $r.Scope -Action Set -Value $r.Value -ChangedBy $by -Reason ('imported from {0}' -f $srcText) }
 }
 Write-Host ("[OK]   {0} setting(s) imported into {1}" -f @($plan.Rows).Count, $store.Name)
 foreach ($r in $docPlan.Rows) {
@@ -278,6 +303,15 @@ foreach ($r in @($connPlan.Rows | Where-Object { $_.Action -ne 'same' })) {
     $connDone++
 }
 Write-Host ("[OK]   {0} connector(s) imported into {1}" -f $connDone, $store.Name)
+# #1560 V1-PARITY-1: the parity record -- NOT CHECKED YET (open, never 0) -- written and read back; the web app gates every
+# write switch on it. Without it the gate cannot hold, so a record that does not read back fails the import.
+if ($v1Applies) {
+$v1Record = New-SIV1ParityRecord -Forced @($v1Parity.Forced) -Disarmed @($v1ConnsSeen | Where-Object { $_.Disarmed } | ForEach-Object { [string]$_.Definition.Name }) -ImportedBy $by
+[void](& $store.Invoke (Get-SIV1ParityRecordSql) ([ordered]@{ Value = $v1Record; By = $by }) 'nonquery')
+$v1Back = [string](@(& $auditStore.Invoke "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'V1Parity';" @{} 'reader' | ForEach-Object { $_ }) | Select-Object -First 1 | ForEach-Object { $_.Value })
+if ($v1Back -notmatch '"state":"not-checked"') { throw ('the V1 parity record did not read back (cfg.InstallState V1Parity): "{0}" -- the write switches are off, but switching them on would not ask for the confirmation; import again' -f $v1Back) }
+foreach ($l in (Get-SIV1ParityLines -Forced @($v1Parity.Forced) -Connectors $v1ConnsSeen -Applied $true)) { Write-Host ('[OK]   ' + $l) -ForegroundColor Yellow }
+}
 # #275 R2: a v2.2 CMDB.csv into the Pro CMDB, once (AlreadyImported when the guided install's pro-cmdb step did it).
 # Never stops the import: a migration problem is reported and the review section below still prints.
 $cmdbMigration = $null

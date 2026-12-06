@@ -440,6 +440,94 @@ function Get-SISha256Bucket {
     return [int]($u % [uint32]$BucketCount)
 }
 
+function Get-SISha256UInt32 {
+    <# #1557 PURE. The number Get-SISha256Bucket takes the modulo of: the first 4 bytes of SHA256(utf8(key)), big-endian,
+       unsigned. An empty key is 0 (Get-SISha256Bucket puts it in slice 0 at every count, and 0 mod N is 0). Kept once per
+       row, so the rows of ANY slice count can be picked out without hashing again. #>
+    param([AllowEmptyString()][AllowNull()][string]$Key)
+    if ([string]::IsNullOrEmpty($Key)) { return [uint32]0 }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Key)) } finally { $sha.Dispose() }
+    $bytes = [byte[]]($hash[0..3])
+    [Array]::Reverse($bytes)
+    return [System.BitConverter]::ToUInt32($bytes, 0)
+}
+
+function Test-RAHybridBucketGroupsDense {
+    <# #1557 PURE. Is a lookup grouped into one list per slice (every slice of the count read from one pass), or are only the
+       rows of the slice being sent picked out? One list per slice costs as much memory as there are slices, so it is used
+       only while that is no more than the rows themselves (or 65,536 lists, a few MB, for a small lookup). Live 2026-12-04:
+       33,554,432 slices for 535,341 rows -- 33.5 M lists -- ran the worker out of memory before any query was built, and
+       that was then read as "the answer is too large" and split again, without end. #>
+    param([long]$BucketCount, [long]$RowCount)
+    return ([long]$BucketCount -le [Math]::Max([long]$RowCount, 65536L))
+}
+
+function Remove-RAHybridBucketGroupsOtherCounts {
+    <# #1557. Lets go of the per-slice groups of ONE lookup at every slice count not in -Keep (empty: all of them; the rows'
+       hash numbers '::h32' always stay): each count's groups hold a reference to every row (seven depths held seven copies of
+       the lists live 2026-12-03). The pass keeps the two newest counts; the one-slice path keeps none. #>
+    param([Parameter(Mandatory)][string]$CacheKey, [AllowEmptyCollection()][string[]]$Keep = @())
+    if (-not $script:_HybridBucketGroupsCache) { return }
+    $keepSet = @(@($Keep) | Where-Object { $_ })
+    foreach ($k in @($script:_HybridBucketGroupsCache.Keys)) {
+        $s = [string]$k
+        if ($keepSet -contains $s -or -not $s.StartsWith($CacheKey + '::', [StringComparison]::Ordinal) -or $s.EndsWith('::h32', [StringComparison]::Ordinal)) { continue }
+        $script:_HybridBucketGroupsCache.Remove($k)
+        if ($script:_HybridBucketGroupsWhole) { $script:_HybridBucketGroupsWhole.Remove($k) }
+    }
+    if ($keepSet.Count -eq 0 -and $script:_HybridBucketGroupsLast) { $script:_HybridBucketGroupsLast.Remove($CacheKey) }
+}
+
+function Get-RAHybridRowHashesIfKept {
+    <# #1557. The kept hash numbers of a lookup's rows ('<lookup>::h32': @{ Hash; Unkeyed }) when they are there AND are one per
+       row of the lookup as it is now (-RowCount) -- else $null (a lookup read again is hashed again, never used stale). #>
+    param([Parameter(Mandatory)][string]$CacheKey, [long]$RowCount)
+    if (-not $script:_HybridBucketGroupsCache) { return $null }
+    $hk = '{0}::h32' -f $CacheKey
+    if (-not $script:_HybridBucketGroupsCache.ContainsKey($hk)) { return $null }
+    $e = $script:_HybridBucketGroupsCache[$hk]
+    if ($null -eq $e -or $null -eq $e.Hash -or ([uint32[]]$e.Hash).Length -ne $RowCount) { return $null }
+    return $e
+}
+
+function Get-RAHybridSliceRowsSparse {
+    <# #1557. The rows of ONE slice of a lookup at a slice count larger than its rows (Test-RAHybridBucketGroupsDense): the rows'
+       hash numbers are kept once per lookup ('<lookup>::h32', let go with the lookup's other caches), and the slice's rows are
+       the ones whose number mod the count is the slice -- the same rows Get-SISha256Bucket puts there. No list is made for a
+       slice that is never sent. A lookup none of whose rows has a key is copied whole (as the dense path does: every slice
+       sees every row). Returns @{ Rows; Whole }. #>
+    param([Parameter(Mandatory)][string]$CacheKey, [string]$VarName = '', [AllowEmptyCollection()][object[]]$AllRows = @(), [int]$BucketCount, [int]$BucketIndex)
+    if (-not $script:_HybridBucketGroupsCache) { $script:_HybridBucketGroupsCache = @{} }
+    if (-not $script:_HybridBucketGroupsWhole) { $script:_HybridBucketGroupsWhole = @{} }
+    $n = @($AllRows).Count
+    $hk = '{0}::h32' -f $CacheKey
+    # #1557: one hash number per row of the lookup as it is now -- a kept array of another length is made again
+    if ($null -eq (Get-RAHybridRowHashesIfKept -CacheKey $CacheKey -RowCount $n)) {
+        $t0 = [datetime]::UtcNow
+        $h = New-Object 'uint32[]' $n
+        $unkeyed = 0
+        for ($i = 0; $i -lt $n; $i++) {
+            $k = Get-SICLBucketKey -Row $AllRows[$i]
+            if ([string]::IsNullOrWhiteSpace($k)) { $unkeyed++ }
+            $h[$i] = Get-SISha256UInt32 -Key $k
+        }
+        $script:_HybridBucketGroupsCache[$hk] = @{ Hash = $h; Unkeyed = $unkeyed }
+        if (Get-Command -Name Write-Info -ErrorAction SilentlyContinue) { Write-Info ("[hybrid] '{0}': {1} row(s) keyed once in {2:N1}s -- each smaller slice takes only its own rows" -f $VarName, $n, ([datetime]::UtcNow - $t0).TotalSeconds) }
+    }
+    $e = $script:_HybridBucketGroupsCache[$hk]
+    $g = '{0}::{1}' -f $CacheKey, $BucketCount
+    if ($n -gt 0 -and [int]$e.Unkeyed -eq $n -and $BucketCount -gt 1) {
+        $script:_HybridBucketGroupsWhole[$g] = $true
+        return @{ Rows = [object[]]@($AllRows); Whole = $true }
+    }
+    $out = New-Object 'System.Collections.Generic.List[object]'
+    $hs = [uint32[]]$e.Hash
+    $bc = [uint32][Math]::Max(1, $BucketCount); $bi = [uint32][Math]::Max(0, $BucketIndex)
+    for ($i = 0; $i -lt $n; $i++) { if (($hs[$i] % $bc) -eq $bi) { $out.Add($AllRows[$i]) } }
+    return @{ Rows = [object[]]$out.ToArray(); Whole = $false }
+}
+
 function Get-SICLBucketKey {
     <# v2.2.323 -- mirror New-BucketFilterKql's column-coalesce on a CL row.
        First non-empty wins. Extended beyond device keys to cover Identity
@@ -934,6 +1022,34 @@ function New-RALookupOutOfMemoryError {
     return $ex
 }
 
+function New-RASliceGroupOutOfMemoryError {
+    <# #1557. Running out of memory while the rows of ONE query slice of a lookup are picked out / grouped (the local build
+       step of Resolve-ProfileCLLetBlocks) -- what it becomes:
+         * at a slice count the one-list-per-slice grouping is used for (-Dense: Test-RAHybridBucketGroupsDense): the
+           out-of-memory itself, marked SIRAMemorySplit, so the read's own conversion (#711) passes it on and the bucket loop
+           splits the slice as for any memory failure -- the #887 measure ends that split;
+         * past it (only the asked slice's rows are picked out, a few MB): the slice cannot be built in memory at all --
+           a "could not be built in memory" error (si-ra-0303; the lookups held in memory are let go). It is the slice's
+           failure: a named loss in the sub-slice pass, the report's in the main pass -- NOT COMPLETE, never "no findings".
+       Key discovery is not here: it is a query, and its out-of-memory is the answer's (split, as before). #>
+    param([Parameter(Mandatory)][object]$Err, [switch]$Dense, [long]$BucketCount = 0)
+    $inner = if ($Err -is [System.Management.Automation.ErrorRecord]) { $Err.Exception } elseif ($Err -is [System.Exception]) { $Err } else { $null }
+    if ($Dense) {
+        $ex = New-Object System.OutOfMemoryException('Risk Analysis ran out of memory preparing the lookups of one query slice', $inner)
+        $ex.Data['SIRAMemorySplit'] = $true
+        return $ex
+    }
+    $freed = 0
+    try { $freed = Clear-RALookupCaches } catch { }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $msg = [string]::Format($inv, "could not be built in memory (si-ra-0303) -- Risk Analysis ran out of memory preparing the report's lookups for {0:N0} query slices; this slice's findings are unknown for this run, not resolved; the lookups held in memory were let go ({1})", $BucketCount, $freed)
+    $ex = New-Object System.InvalidOperationException($msg, $inner)
+    $ex.Data['SIRALookupUnavailable'] = $true
+    $ex.Data['SIRAOutOfMemory'] = $true
+    $ex.Data['SIRACode'] = 'si-ra-0303'
+    return $ex
+}
+
 function ConvertTo-RALookupUnavailableError {
     <# What a failed read of a report's lookup becomes: the original error when the table simply does not exist in Log
        Analytics (no data source here -- unchanged behaviour), else the "lookup unavailable" error naming the lookup. #>
@@ -942,6 +1058,11 @@ function ConvertTo-RALookupUnavailableError {
     $line = ($msg -split "`n" | Select-Object -First 1)
     if ((Get-Command -Name Test-RANoDataSource -ErrorAction SilentlyContinue) -and (Test-RANoDataSource -Message $msg)) { return $null }
     if (Test-RALookupUnavailableError -Err $Err) { return $null }
+    # #1557: a slice's grouping that ran out of memory at a slice count that still groups one list per slice is passed on as
+    # it is -- the bucket loop splits that slice as for any memory failure (New-RASliceGroupOutOfMemoryError)
+    $__ms = $null
+    if ($Err -is [System.Management.Automation.ErrorRecord]) { $__ms = $Err.Exception } elseif ($Err -is [System.Exception]) { $__ms = $Err }
+    for (; $null -ne $__ms; $__ms = $__ms.InnerException) { if ($__ms.Data -and $__ms.Data.Contains('SIRAMemorySplit')) { return $null } }
     # #690 (37): a read no number of parts makes fit (si-ra-0302) is passed on as it is -- it already ends the report
     if (Test-RALookupTooLargeError -Err $Err) { return $null }
     # #711: out of memory is its own cause (si-ra-0303), never "the lookup could not be read" alone. Every cached lookup is
@@ -1068,10 +1189,91 @@ function Get-RAHybridRequestShape {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Query, [int]$BucketCount = 0)
     $lookups = @(@($script:_RAHybridLookups) | Where-Object { $null -ne $_ })
     $shrinks = [long]0
-    foreach ($l in $lookups) { if (-not [bool]$l.Whole) { $shrinks += [long]$l.WireBytes } }
+    $cut = [long]0
+    foreach ($l in $lookups) {
+        if ([bool]$l.Whole) { continue }
+        $shrinks += [long]$l.WireBytes
+        # #1557: a lookup cut to the slice's KEYS (Cut) is in $shrinks (it may shrink) but is counted apart: a finer slice hash
+        # does not make it smaller when the slice's graph rows keep the same keys
+        if ($l -is [System.Collections.IDictionary] -and $l.Contains('Cut') -and [bool]$l['Cut']) { $cut += [long]$l.WireBytes }
+    }
     $body  = [long](Get-RARequestWireBytes -Text $Query)
     $fixed = [long][Math]::Max(0, $body - $shrinks)
-    return @{ BodyBytes = $body; FixedBytes = $fixed; BucketCount = [int]$BucketCount; Lookups = $lookups }
+    return @{ BodyBytes = $body; FixedBytes = $fixed; CutBytes = $cut; HashBytes = [long][Math]::Max(0, $shrinks - $cut); BucketCount = [int]$BucketCount; Lookups = $lookups }
+}
+
+function Test-RAKeyCutNotShrunk {
+    <# #1557 PURE. Did the lookups cut to a slice's KEYS fail to shrink -- measured against the slice it was split from? Not
+       smaller (-Cut >= -ParentCut), OR smaller so slowly that, at the rate this split measured (Cut / ParentCut per split),
+       -Levels more splits would still leave the part a finer slice hash does not shrink (-Fixed + the key-cut bytes) at or over
+       what one request can carry (-Cap). A drop of a few rows per split is not "shrinking" (review round 2: a lookup losing a
+       few rows a level kept resetting the stop while the slices grew 4x a level). No parent measure: $false (never a verdict). #>
+    param([long]$Fixed, [long]$Cut, [long]$ParentCut = -1, [long]$Cap, [int]$Levels = 4)
+    if ($Cut -le 0 -or $ParentCut -lt 0) { return $false }
+    if ($Cut -ge $ParentCut) { return $true }
+    if ($ParentCut -le 0) { return $false }
+    $rate = [double]$Cut / [double]$ParentCut
+    return (([double]$Fixed + [double]$Cut * [Math]::Pow($rate, [Math]::Max(1, $Levels))) -ge [double]$Cap)
+}
+
+function Get-RASplitFitBytes {
+    <# #1557 PURE. What a finer slice hash shrinks (Inline) and what it does not (Overhead), for Test-RASplitCanStillFit, from
+       the shape of the request just built (-Shape, $script:_RAHybridLastRequest). The lookups split by the slice hash always
+       shrink. The lookups cut to the slice's KEYS shrink when the smaller slice carries fewer keys -- so they count as
+       shrinking, as in 3.1.81, UNLESS they were measured not to over TWO splits in a row: this slice against its parent
+       (-ParentCutBytes, Test-RAKeyCutNotShrunk) AND the parent against its own (-ParentNotShrunk). One split that did not
+       shrink them changes nothing (review round 2). Without a shape, the old measures (-InlineBytes / -OverheadBytes). #>
+    param($Shape, [long]$ParentCutBytes = -1, [bool]$ParentNotShrunk = $false, [long]$CapBytes = 0, [long]$InlineBytes = 0, [long]$OverheadBytes = 0)
+    if ($null -ne $Shape -and $Shape -is [System.Collections.IDictionary] -and $Shape.Contains('HashBytes') -and [long]$Shape['BodyBytes'] -gt 0) {
+        $cut = [long]$Shape['CutBytes']
+        if ($CapBytes -le 0) { $CapBytes = [long](Get-RAHuntingRequestCapBytes) }
+        if ($ParentNotShrunk -and (Test-RAKeyCutNotShrunk -Fixed ([long]$Shape['FixedBytes']) -Cut $cut -ParentCut $ParentCutBytes -Cap $CapBytes)) {
+            return @{ Inline = [long]$Shape['HashBytes']; Overhead = [long]$Shape['FixedBytes'] + $cut }
+        }
+        return @{ Inline = [long]$Shape['HashBytes'] + $cut; Overhead = [long]$Shape['FixedBytes'] }
+    }
+    return @{ Inline = [long]$InlineBytes; Overhead = [long]$OverheadBytes }
+}
+
+function Format-RAFixedLookupLoss {
+    <# #1557 PURE. The plain reason a query slice is left out because lookups the slice hash does not cut are over the request
+       limit and did not get small enough over two splits (si-ra-0302). No internal lookup names: the customer reads this. #>
+    param([int]$Lookups, [long]$Bytes, [long]$CapBytes)
+    $n = switch ($Lookups) { 1 { 'one of the report''s lookups' } 2 { 'two of the report''s lookups' } 3 { 'three of the report''s lookups' } default { $(if ($Lookups -gt 3) { ('{0} of the report''s lookups' -f $Lookups) } else { 'the report''s lookups' }) } }
+    # the code first: the report's NOT COMPLETE reason keeps the first 300 characters of its first lost slice (Get-RALostSliceVerdict)
+    return ("refused as too large (si-ra-0302) -- {0} did not get small enough over the last two splits of this query slice to fit within four more; with the query text they are {1}, more than the {2} a query to Microsoft Defender can carry; this slice's findings are unknown for this run, not resolved" -f `
+        $n, (Format-RAByteSize -Bytes $Bytes), (Format-RAByteSize -Bytes $CapBytes))
+}
+
+function Get-RAFixedLookupMeasure {
+    <#
+        #1557 PURE. A smaller slice was refused. Its measure of the lookups cut to its KEYS, against the slice it was split from:
+          CutBytes  their bytes in this slice's request (-1: no request shape);
+          NotShrunk Test-RAKeyCutNotShrunk against -ParentCutBytes (the parent's measure when IT was refused): not smaller, or too
+                    slowly to fit within four more splits; no parent measure = $false -- one level is never a verdict;
+          OverLimit the refusal was for SIZE (413) and the part a finer slice hash does not shrink (query text + whole lookups +
+                    these) is at or over what one request can carry (-CapBytes);
+          Reason    the plain loss reason (Format-RAFixedLookupLoss), set when NotShrunk and OverLimit.
+        The pass makes the slice a named loss (or lets #880 stop it with this reason) only when this slice AND its parent were
+        both NotShrunk and OverLimit -- two splits in a row (as #880 / #1216 judge over two levels); its siblings go on. Live
+        2026-12-03 (the largest install): two lookups, 996 KB + 848 KB, in 29 slices at every depth from 6 to 12.
+    #>
+    param([AllowNull()][object]$Err, $Shape, [long]$ParentCutBytes = -1, [long]$CapBytes = 0)
+    $out = @{ CutBytes = -1L; NotShrunk = $false; OverLimit = $false; Reason = '' }
+    if ($null -eq $Shape -or -not ($Shape -is [System.Collections.IDictionary]) -or -not $Shape.Contains('CutBytes')) { return $out }
+    if ($CapBytes -le 0) { $CapBytes = [long](Get-RAHuntingRequestCapBytes) }
+    $cut = [long]$Shape['CutBytes']; $fixed = [long]$Shape['FixedBytes']
+    $out.CutBytes = $cut
+    $out.NotShrunk = [bool](Test-RAKeyCutNotShrunk -Fixed $fixed -Cut $cut -ParentCut $ParentCutBytes -Cap $CapBytes)
+    if ($null -eq $Err) { return $out }
+    $msg = if ($Err -is [System.Management.Automation.ErrorRecord]) { [string]$Err.Exception.Message + ' ' + [string]$Err.ErrorDetails } else { [string]$Err }
+    if ($msg -notmatch '(?i)\b413\b|request entity too large|RequestEntityTooLarge') { return $out }
+    $out.OverLimit = (($fixed + $cut) -ge $CapBytes)
+    if ($out.NotShrunk -and $out.OverLimit) {
+        $n = @(@($Shape['Lookups']) | Where-Object { $null -ne $_ -and ([bool]$_['Whole'] -or ($_.Contains('Cut') -and [bool]$_['Cut'])) }).Count
+        $out.Reason = Format-RAFixedLookupLoss -Lookups $n -Bytes ($fixed + $cut) -CapBytes $CapBytes
+    }
+    return $out
 }
 
 function Assert-RAHybridQueryFits {
@@ -1477,6 +1679,9 @@ function Resolve-ProfileCLLetBlocks {
         $colTypes = $_letRows.ColumnTypes
         # Copied whole unless the branch below splits it per slice on a key.
         $_lookupWhole = $true
+        # #1557: cut to this slice's keys (below) -- such a lookup shrinks only when the slice's graph rows carry fewer keys,
+        # never because the slice hash is finer (live 2026-12-03: 7,042 rows / 996 KB at every depth from 6 to 12)
+        $_lookupCut   = $false
         $_lookupRows  = @($allRows).Count
         $_ph = @{ On = $false }
         # the declared lookup, whole: built only when it is within the planning budget, else a typed empty placeholder
@@ -1501,6 +1706,7 @@ function Resolve-ProfileCLLetBlocks {
             if ($null -eq $bucketRows) { [object[]]$bucketRows = @() }
             $datatableLet = Convert-RowsToKqlDatatable -LetVarName $varName -Rows $bucketRows -BodyKqlForSchemaHint $bodyKql -TypeReferenceRows @($allRows) -ColumnTypes $colTypes
             $_lookupWhole = $false
+            $_lookupCut   = $true
             $_lookupRows  = $bucketRows.Count
             # (not while the key query is built: the lookup is empty there on purpose -- Invoke-RALookupKeyDiscovery)
             if (-not [bool]$script:_RALookupKeyQueryBuilding) {
@@ -1517,7 +1723,27 @@ function Resolve-ProfileCLLetBlocks {
             # the first bucket pays one O(N) hash pass and all subsequent buckets
             # do an O(1) dictionary lookup.
             $groupCacheKey = '{0}::{1}' -f $cacheKey, $BucketCount
-            if (-not $script:_HybridBucketGroupsCache.ContainsKey($groupCacheKey)) {
+            # #1557: one list per slice only while the slices do not outnumber the rows (Test-RAHybridBucketGroupsDense); past
+            # that, only the rows of the ONE slice being sent are picked out (Get-RAHybridSliceRowsSparse) -- live 2026-12-04 the
+            # pre-group made 33,554,432 lists for 535,341 rows and ran the worker out of memory before any query was built.
+            # Out of memory in this local step: a memory split below the dense limit, the slice's "could not be built in
+            # memory" past it (New-RASliceGroupOutOfMemoryError).
+            $_dense = Test-RAHybridBucketGroupsDense -BucketCount $BucketCount -RowCount @($allRows).Count
+            try {
+            if (-not $_dense) {
+                # the per-slice groups of this lookup are let go: from here on only the asked slice's rows are picked out
+                Remove-RAHybridBucketGroupsOtherCounts -CacheKey $cacheKey -Keep @()
+                $_sp = Get-RAHybridSliceRowsSparse -CacheKey $cacheKey -VarName $varName -AllRows @($allRows) -BucketCount $BucketCount -BucketIndex $BucketIndex
+                [object[]]$bucketRows = $_sp.Rows
+                if ($null -eq $bucketRows) { [object[]]$bucketRows = @() }
+            }
+            elseif (-not $script:_HybridBucketGroupsCache.ContainsKey($groupCacheKey)) {
+                # #1557: the groups of this lookup at the two newest slice counts are kept (a pass that goes back and forth
+                # between two counts does not group again); older counts are let go -- each holds a reference to every row
+                if ($null -eq $script:_HybridBucketGroupsLast) { $script:_HybridBucketGroupsLast = @{} }
+                $_prevCount = [string]$script:_HybridBucketGroupsLast[$cacheKey]
+                Remove-RAHybridBucketGroupsOtherCounts -CacheKey $cacheKey -Keep @($groupCacheKey, $_prevCount)
+                $script:_HybridBucketGroupsLast[$cacheKey] = $groupCacheKey
                 $_groups = New-Object 'System.Collections.Generic.Dictionary[int, System.Collections.Generic.List[object]]'
                 for ($_b = 0; $_b -lt $BucketCount; $_b++) {
                     $_groups[$_b] = New-Object 'System.Collections.Generic.List[object]'
@@ -1532,11 +1758,20 @@ function Resolve-ProfileCLLetBlocks {
                 # 0/429 in bucket 2, and four Key Vaults that ARE in SI_Azure_Profile_CL came back with
                 # no id purely because their EG rows were processed in bucket 2.
                 $_unkeyed = 0
-                foreach ($_row in $allRows) {
-                    $_k = Get-SICLBucketKey -Row $_row
-                    if ([string]::IsNullOrWhiteSpace($_k)) { $_unkeyed++ }
-                    $_idx = Get-SISha256Bucket -Key $_k -BucketCount $BucketCount
-                    $_groups[$_idx].Add($_row)
+                # #1557: the rows' hash numbers kept by the one-slice path ('<lookup>::h32', the same rows in the same order)
+                # group them without hashing again -- the same slice as Get-SISha256Bucket gives
+                $_h32 = Get-RAHybridRowHashesIfKept -CacheKey $cacheKey -RowCount @($allRows).Count
+                if ($null -ne $_h32) {
+                    $_hs = [uint32[]]$_h32.Hash; $_bc = [uint32]$BucketCount; $_i = 0
+                    foreach ($_row in $allRows) { $_groups[[int]($_hs[$_i] % $_bc)].Add($_row); $_i++ }
+                    $_unkeyed = [int]$_h32.Unkeyed
+                } else {
+                    foreach ($_row in $allRows) {
+                        $_k = Get-SICLBucketKey -Row $_row
+                        if ([string]::IsNullOrWhiteSpace($_k)) { $_unkeyed++ }
+                        $_idx = Get-SISha256Bucket -Key $_k -BucketCount $BucketCount
+                        $_groups[$_idx].Add($_row)
+                    }
                 }
                 # 🔑 UNKEYABLE => REPLICATE, don't partition. If no row can be keyed, partitioning is
                 # not merely useless, it is lossy. Give every bucket the FULL snapshot instead: the
@@ -1560,7 +1795,11 @@ function Resolve-ProfileCLLetBlocks {
                 $script:_HybridBucketGroupsCache[$groupCacheKey] = $_groups
                 Write-Info ("[hybrid] '{0}' pre-grouped {1} rows into {2} buckets in {3:N1}s (one-time O(N) hash pass; subsequent buckets are O(1) lookups)" -f $varName, @($allRows).Count, $BucketCount, ([datetime]::UtcNow - $_t0).TotalSeconds)
             }
-            $bucketRows = @($script:_HybridBucketGroupsCache[$groupCacheKey][$BucketIndex])
+            if ($script:_HybridBucketGroupsCache.ContainsKey($groupCacheKey)) { $bucketRows = @($script:_HybridBucketGroupsCache[$groupCacheKey][$BucketIndex]) }
+            } catch {
+                if (-not (Test-RAOutOfMemoryError -Err $_)) { throw }
+                throw (New-RASliceGroupOutOfMemoryError -Err $_ -Dense:$_dense -BucketCount $BucketCount)
+            }
             $_lookupWhole = [bool]($script:_HybridBucketGroupsWhole -and $script:_HybridBucketGroupsWhole.ContainsKey($groupCacheKey))
             $_lookupRows  = $bucketRows.Count
             if ($_lookupWhole -and $_declared.ContainsKey($varName)) { $datatableLet = & $_buildDeclaredWhole $bucketRows }
@@ -1604,7 +1843,7 @@ function Resolve-ProfileCLLetBlocks {
         }
         $modified = $modified.Replace($fullBlock, $datatableLet)
         $_thisCallInlineBytes += [int]$datatableLet.Length
-        $script:_RAHybridLookups += , @{ Name = $varName; Rows = [int]$_lookupRows; WireBytes = [long](Get-RARequestWireBytes -Text $datatableLet); Whole = [bool]$_lookupWhole; TotalRows = [int]@($allRows).Count; Placeholder = [bool]$_ph.On }
+        $script:_RAHybridLookups += , @{ Name = $varName; Rows = [int]$_lookupRows; WireBytes = [long](Get-RARequestWireBytes -Text $datatableLet); Whole = [bool]$_lookupWhole; Cut = [bool]$_lookupCut; TotalRows = [int]@($allRows).Count; Placeholder = [bool]$_ph.On }
     }
     # v2.2.364 -- record the SURROUNDING-KQL body overhead seen by this call so
     # the AutoBucket escalation formula can budget the FULL request body under

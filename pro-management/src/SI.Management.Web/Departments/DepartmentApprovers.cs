@@ -21,7 +21,7 @@ public sealed record PersonSuggestion(string Value, string Label, string Type);
 
 /// <summary>
 /// The people table of a department (#335) turned into department members: each person picked or typed (a mail address or an Entra
-/// object id) is looked up in the directory when Access:GraphLookup is on -- a user found by mail or sign-in name, or a
+/// object id) is looked up in SecurityInsight's names (PEOPLE-SEARCH-1: no Graph from the web app) -- a user found by mail or sign-in name, or a
 /// user / group by object id, is stored with its object id, name and mail -- else a mail address is kept as a mail-only
 /// person and an object id as a user with that id. Nothing is invented: a lookup that fails keeps what was typed.
 /// </summary>
@@ -67,7 +67,7 @@ public sealed class DepartmentPeopleResolver(IDirectoryNames directory, Departme
             if (m.PrincipalType == "mail")
             {
                 var name = (r.Name ?? "").Trim();
-                m = m with { DisplayName = name.Length > 0 ? name : m.DisplayName, Company = string.IsNullOrWhiteSpace(r.Company) ? null : r.Company.Trim(), IsExternal = directory.Enabled };
+                m = m with { DisplayName = name.Length > 0 ? name : m.DisplayName, Company = string.IsNullOrWhiteSpace(r.Company) ? null : r.Company.Trim(), IsExternal = directory.LiveLookup };
             }
             people.Add(m);
         }
@@ -75,22 +75,29 @@ public sealed class DepartmentPeopleResolver(IDirectoryNames directory, Departme
     }
 
     /// <summary>
-    /// The people picker's suggestions for what was typed: the directory's users and groups (Access:GraphLookup on), then
+    /// The people picker's suggestions for what was typed: SecurityInsight's names of users and groups, then
     /// people already on any department. Value = what a row stores (a mail address, else an object id); Label = name + mail.
     /// </summary>
-    public async Task<IReadOnlyList<PersonSuggestion>> SearchAsync(string? text, CancellationToken ct)
+    public async Task<IReadOnlyList<PersonSuggestion>> SearchAsync(string? text, CancellationToken ct) => (await SearchWithStateAsync(text, ct)).Found;
+
+    /// The suggestions, and why SecurityInsight's names could not be searched (null = they were; PEOPLE-SEARCH-1 point 3:
+    /// the picker then answers 503 "directory-unavailable").
+    public async Task<(IReadOnlyList<PersonSuggestion> Found, string? Unavailable)> SearchWithStateAsync(string? text, CancellationToken ct)
     {
         var t = (text ?? "").Trim();
-        if (t.Length < 2) return Array.Empty<PersonSuggestion>();
+        if (t.Length < 2) return (Array.Empty<PersonSuggestion>(), null);
         var list = new List<PersonSuggestion>();
+        string? unavailable = directory.CanSearch ? null : "SecurityInsight's names are not available";
         if (directory.CanSearch)
         {
             try
             {
-                foreach (var p in await directory.SearchAsync(t, ct))
+                var a = await directory.PeopleSearchAsync(t, ct);
+                unavailable = a.Unavailable;
+                foreach (var p in a.Found)
                     list.Add(new PersonSuggestion(p.Mail ?? p.ObjectId, p.Mail is null ? $"{p.Name} ({p.Type})" : $"{p.Name} <{p.Mail}>", p.Type));
             }
-            catch (Exception ex) when (ex is not OperationCanceledException) { /* the known people below still answer */ }
+            catch (Exception ex) when (ex is not OperationCanceledException) { unavailable = "SecurityInsight's names could not be read"; }
         }
         try
         {
@@ -103,7 +110,7 @@ public sealed class DepartmentPeopleResolver(IDirectoryNames directory, Departme
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { /* the directory's answer stands */ }
-        return list.GroupBy(s => s.Value, StringComparer.OrdinalIgnoreCase).Select(g => g.First()).Take(15).ToList();
+        return (list.GroupBy(s => s.Value, StringComparer.OrdinalIgnoreCase).Select(g => g.First()).Take(15).ToList(), unavailable);
     }
 
     public async Task<MemberInput> ResolveOneAsync(int departmentId, string role, string entry, CancellationToken ct)

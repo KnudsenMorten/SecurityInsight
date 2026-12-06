@@ -106,6 +106,8 @@ $siRoot = Split-Path -Parent $PSScriptRoot
 if (-not (Get-Command -Name Get-SISupportAppServicePrincipal -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-SupportSqlAccess.ps1')) }
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportWrite.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportStandingUpdate.ps1'))
+# SUPPORT-SQL-JIT-1 (3.1.82): the Support app's owner / PIM-for-Groups hold on the SQL admin group
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportGroupStanding.ps1'))
 
 $scriptName = 'Remove-SISupportStandingAccess'
 $stateName = 'SupportStandingAccess'
@@ -240,9 +242,9 @@ function Get-Roles([string]$Database, [string]$AppId) {
     @((Get-Val $r 'Roles') -split ',' | Where-Object { $_ })
 }
 function Test-Member([string]$SpId, [string]$GroupId) {
-    # from the MEMBER's side: a group's member list can hide service principals
-    $mo = & $G 'GET' ('https://graph.microsoft.com/v1.0/servicePrincipals/{0}/memberOf?$select=id,displayName&$top=999' -f $SpId) $null
-    [bool]@(@(Get-SICutoverProp $mo @('value')) | Where-Object { $_ -and [string](Get-SICutoverProp $_ @('id')) -eq $GroupId }).Count
+    # from the MEMBER's side (framework SUPPORT-SQL-JIT-1): POST /directoryObjects/{id}/checkMemberGroups -- a role-assignable
+    # group's own member list can read 0 entries although the member is there. THROWS when it cannot be read (unknown).
+    Test-SICutoverMember -Graph $G -PrincipalId $SpId -GroupId $GroupId
 }
 function Wait-Member([string]$SpId, [string]$GroupId, [bool]$Want) {
     for ($i = 1; $i -le $ReadBackTries; $i++) {
@@ -294,7 +296,7 @@ if ($Rollback) {
             $back = Wait-Member -SpId $spId -GroupId $gid -Want $true
             $result.MemberAfter = $back
             $record.applied = @($record.applied) + @('rollback-admin-group')
-            if ($back) { $lines.Add('admin-group: the Support app is a member again (read back from its memberOf)') } else { $ok = $false; $lines.Add('admin-group: sent, but not read back as a member yet -- run the rollback again in a few minutes') }
+            if ($back) { $lines.Add('admin-group: the Support app is a member again (read back from its side, checkMemberGroups)') } else { $ok = $false; $lines.Add('admin-group: sent, but not read back as a member yet -- run the rollback again in a few minutes') }
         } catch { $ok = $false; $lines.Add(('admin-group: NOT put back ({0})' -f $_.Exception.Message)) }
     }
     foreach ($d in $dbsBefore) {
@@ -448,14 +450,21 @@ else {
 & $need 'the support request queue' $queueOk $(if ($queueOk) { ('si-support-requests in {0}, the job caj-si-support-grant' -f $StorageAccount) } else { $queueWhy })
 
 # NEVER LOSE SQL ACCESS: the server's Entra admin is the group, and the group keeps another member
-$gid = ''; $member = $false; $memberKnown = $false; $others = @()
+$gid = ''; $member = $false; $memberKnown = $false; $others = @(); $groupStanding = $null
 $adminIsGroup = $shape.EntraAdmin -and $shape.EntraAdmin.Type -eq 'Group' -and $shape.EntraAdmin.Sid -and $shape.AdminGroup
 & $need 'the server''s Entra admin is the SQL admin group' ([bool]$adminIsGroup) $(if ($adminIsGroup) { ('{0} ({1})' -f [string]$shape.AdminGroup.displayName, $shape.EntraAdmin.Sid) } elseif ($shape.EntraAdmin) { ('it is {0} ({1}), not a group that could be read' -f $shape.EntraAdmin.Login, $shape.EntraAdmin.Type) } else { 'the server names no Entra admin' })
 if ($adminIsGroup) {
     $gid = [string]$shape.EntraAdmin.Sid
     if ($sp) { try { $member = Test-Member -SpId $sp.Id -GroupId $gid; $memberKnown = $true } catch { & $need 'the Support app''s membership' $false ('could not be read: {0}' -f $_.Exception.Message) } }
-    $others = @(@(@($shape.AdminGroupMembers) | Where-Object { $_ -and (-not $sp -or [string]$_.Id -ne [string]$sp.Id) } | ForEach-Object { [string]$_.Name }) + @($shape.AdminGroupMemberOf) | Where-Object { $_ } | Select-Object -Unique)
-    & $need 'another member stays in the SQL admin group' ($others.Count -gt 0) $(if ($others.Count) { 'it keeps: ' + ($others -join ', ') } else { 'no other member could be read (not from the group, not from the install''s identities) -- the Support app would be the last one: refused' })
+    # SUPPORT-SQL-JIT-1 (3.1.82, PIM's security review): beyond the membership -- the Support app as a direct OWNER of the group,
+    # or a PIM-for-Groups assignment (no end) / eligibility on it, could add itself back (setup\_shared\SI-SupportGroupStanding.ps1)
+    if ($sp) { $groupStanding = Get-SISupportGroupStanding -Graph $G -GroupId $gid -SpId ([string]$sp.Id) }
+    # WHO ELSE STAYS (framework SUPPORT-SQL-JIT-1): the install identities asked from THEIR side (checkMemberGroups, in
+    # Add-SIInstallSqlShape) -- a role-assignable group's own list can read 0 -- plus anyone the group's own list names; never
+    # the Support app itself. An identity whose side could not be read is UNKNOWN and never counted either way.
+    $others = @(@(@($shape.AdminGroupMembers) | Where-Object { $_ -and (-not $sp -or [string]$_.Id -ne [string]$sp.Id) } | ForEach-Object { [string]$_.Name }) | Where-Object { $_ } | Select-Object -Unique)
+    $unknownOthers = @($(if ($shape.PSObject.Properties['AdminGroupUnknown']) { @($shape.AdminGroupUnknown) }) | Where-Object { $_ })
+    & $need 'another member stays in the SQL admin group' ($others.Count -gt 0) $(if ($others.Count) { 'it keeps: ' + ($others -join ', ') } else { 'no other member could be read (not from the install''s identities asked from their side, not from the group''s own list)' + $(if ($unknownOthers.Count) { ' -- NOT KNOWN for: ' + ($unknownOthers -join ', ') } else { '' }) + ' -- the Support app would be the last one: refused' })
 }
 $result.Preconditions = $pre.ToArray()
 $ready = -not @($pre | Where-Object { -not $_.Ok }).Count
@@ -463,13 +472,17 @@ $result.Ready = $ready
 
 # THE END STATE, from THIS run's reads only ('' = proven; else why not): no db_owner in ANY product database (read after the
 # change where one was made, else read above) AND not a member of the SQL admin group (read back after the removal, else
-# read above from the Support app's memberOf). Anything not read is NOT proven -- the 'ok' row is then never written.
+# read above from the Support app's side, checkMemberGroups). Anything not read is NOT proven -- the 'ok' row is then never written.
 function Test-StandingEndState {
     foreach ($db in $dbs) {
         $roles = if ($result.RolesAfter.Contains($db)) { @($result.RolesAfter[$db]) } elseif ($dbRead.Contains($db)) { @($dbRead[$db].Roles) } else { return ('{0}: the Support app''s roles were not read' -f $db) }
         if ($roles -contains 'db_owner') { return ('{0}: db_owner is still read back' -f $db) }
     }
     if (-not $sp -or -not $gid) { return 'the SQL admin group membership is not known (see the preconditions)' }
+    # SUPPORT-SQL-JIT-1 (3.1.82): an owner / a PIM assignment or eligibility is standing too; not read = NOT proven (never "clean")
+    $gsNow = if ($result.Contains('GroupStandingAfter') -and $result.GroupStandingAfter) { $result.GroupStandingAfter } else { $groupStanding }
+    if (-not $gsNow -or -not $gsNow.Known) { return ('the Support app''s owner / PIM-for-Groups hold on the SQL admin group is not known{0}' -f $(if ($gsNow) { ' (' + (@($gsNow.Unread) -join '; ') + ')' } else { '' })) }
+    if (@($gsNow.Standing).Count) { return ('the Support app still holds on the SQL admin group: {0}' -f (@($gsNow.Standing | ForEach-Object { if ($_.Kind -eq 'owner') { 'direct owner' } else { '{0} ({1})' -f $_.Kind, $_.AccessId } }) -join ', ')) }
     if ($null -ne $result.MemberAfter) { if ([bool]$result.MemberAfter) { return 'still read back as a member of the SQL admin group' } else { return '' } }
     if (-not $memberKnown) { return 'the SQL admin group membership could not be read' }
     if ($member) { return 'a member of the SQL admin group' }
@@ -485,8 +498,11 @@ $groupBlocked = ($want -contains 'admin-group') -and ($want -notcontains 'db-own
 if ($groupBlocked) { & $need 'the order' $false ('the admin group membership goes last: db_owner is still held in {0} -- run with -Steps db-owner first (or both)' -f ($ownerIn -join ', ')); $result.Preconditions = $pre.ToArray(); $ready = $false; $result.Ready = $false }
 $planLines = [ordered]@{
     'db-owner'    = $(if ($ownerIn.Count) { ('take the Support app''s user out of db_owner in {0} (its user and {1} stay)' -f ($ownerIn -join ', '), $readRole) } else { 'nothing to do: the Support app''s user is in db_owner in no product database' })
-    'admin-group' = $(if ($groupBlocked) { 'BLOCKED: db_owner first' } elseif (-not $sp -or -not $gid) { 'not known (see the preconditions)' } elseif ($member) { ('take the Support app out of {0} (the group stays the server''s Entra admin; {1} stay)' -f [string]$shape.AdminGroup.displayName, ($others -join ', ')) } else { 'nothing to do: the Support app is not a member' })
+    'admin-group' = $(if ($groupBlocked) { 'BLOCKED: db_owner first' } elseif (-not $sp -or -not $gid) { 'not known (see the preconditions)' } elseif ($member) { ('take the Support app out of {0} (the group stays the server''s Entra admin; {1} stay)' -f [string]$shape.AdminGroup.displayName, ($others -join ', ')) } else { 'nothing to do: the Support app is not a member' }) +
+                     $(if ($groupStanding -and @($groupStanding.Standing).Count) { ('; and take off its standing hold on the group: {0} (read back)' -f (@($groupStanding.Standing | ForEach-Object { if ($_.Kind -eq 'owner') { 'direct owner (owners/$ref)' } elseif ($_.Kind -eq 'eligibility') { 'PIM eligibility ' + $_.AccessId + ' (adminRemove)' } elseif ($_.Kind -like 'pending-*') { 'pending PIM request ' + $_.AccessId + ' (cancel)' } else { 'PIM assignment ' + $_.AccessId + ' (adminRemove, else selfDeactivate)' } }) -join ', ')) }
+                       elseif ($groupStanding -and -not $groupStanding.Known) { ('; its owner / PIM-for-Groups hold could NOT be read ({0}) -- not proven' -f (@($groupStanding.Unread) -join '; ')) } else { '' })
 }
+foreach ($l in @($(if ($groupStanding) { $groupStanding.Lines }))) { Write-Line ('admin group hold : {0}' -f $l) $(if ($l -match 'NOT KNOWN|OWNER|ELIGIBLE|STANDING') { 'Yellow' } else { 'Gray' }) }
 Write-Line ('Support app      : {0}' -f $(if ($sp) { '{0} (client {1}, service principal {2})' -f $sp.DisplayName, $SupportAppId, $sp.Id } else { $SupportAppId }))
 foreach ($db in $dbRead.Keys) { Write-Line ('{0,-17}: user {1}, roles {2}' -f $db, $(if ($dbRead[$db].User) { $dbRead[$db].User } else { '(none)' }), $(if (@($dbRead[$db].Roles).Count) { @($dbRead[$db].Roles) -join ', ' } else { '(none)' })) }
 if ($gid) { Write-Line ('admin group      : {0} -- the Support app is {1}a member' -f [string]$shape.AdminGroup.displayName, $(if ($member) { '' } else { 'NOT ' })) }
@@ -507,7 +523,7 @@ if (-not $Apply) {
 if (-not $endBefore) {
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add('db-owner: nothing to do -- the Support app''s user is in db_owner in no product database (read in this run)')
-    $lines.Add('admin-group: nothing to do -- the Support app is not a member (read in this run from its memberOf)')
+    $lines.Add('admin-group: nothing to do -- the Support app is not a member (read in this run from its side, checkMemberGroups)')
     $lines.Add((Save-StandingRow))
     $result.MemberAfter = $false
     $result.Lines = $lines.ToArray(); $result.Ok = $true
@@ -548,14 +564,36 @@ foreach ($k in $want) {
             }
         }
         'admin-group' {
-            if (-not $member) { $lines.Add('admin-group: nothing to do -- the Support app is not a member'); $result.MemberAfter = $false; break }
-            try {
-                $null = & $G 'DELETE' ('https://graph.microsoft.com/v1.0/groups/{0}/members/{1}/$ref' -f $gid, $sp.Id) $null
-                $gone = Wait-Member -SpId $sp.Id -GroupId $gid -Want $false
-                $result.MemberAfter = -not $gone
-                if ($gone) { $lines.Add(('admin-group: the Support app is no longer a member of {0} (read back from its memberOf)' -f [string]$shape.AdminGroup.displayName)) }
-                else { $ok = $false; $lines.Add('admin-group: removed, but still read back as a member -- run the plan again in a few minutes; -Rollback puts it back') }
-            } catch { $ok = $false; $result.MemberAfter = $true; $lines.Add(('admin-group: NOT removed ({0})' -f $_.Exception.Message)) }
+            # 3.1.82 review: the MEMBERSHIP goes first (while an ownership still lets the Support app change the group), THEN its
+            # standing hold (SUPPORT-SQL-JIT-1): pending PIM requests cancelled, PIM member / owner assignments (adminRemove,
+            # refused -> selfDeactivate: this run IS the Support app) and eligibilities (adminRemove), the direct ownership
+            # (owners/$ref) last -- each READ BACK; what this caller may not remove is a Support-app step for a person with the
+            # right (named, never a silent failure)
+            if (-not $member) { $lines.Add('admin-group: nothing to do -- the Support app is not a member'); $result.MemberAfter = $false }
+            else {
+                try {
+                    $null = & $G 'DELETE' ('https://graph.microsoft.com/v1.0/groups/{0}/members/{1}/$ref' -f $gid, $sp.Id) $null
+                    $gone = Wait-Member -SpId $sp.Id -GroupId $gid -Want $false
+                    $result.MemberAfter = -not $gone
+                    if ($gone) { $lines.Add(('admin-group: the Support app is no longer a member of {0} (read back from its side, checkMemberGroups)' -f [string]$shape.AdminGroup.displayName)) }
+                    else { $ok = $false; $lines.Add('admin-group: removed, but still read back as a member -- run the plan again in a few minutes; -Rollback puts it back') }
+                } catch { $ok = $false; $result.MemberAfter = $true; $lines.Add(('admin-group: NOT removed ({0})' -f $_.Exception.Message)) }
+            }
+            if ($groupStanding -and @($groupStanding.Standing).Count) {
+                $gr = Remove-SISupportGroupStanding -Graph $G -GroupId $gid -SpId ([string]$sp.Id) -State $groupStanding -SelfCaller -GroupName ([string]$shape.AdminGroup.displayName) -Sleep $Sleep
+                $result['GroupStandingAfter'] = $gr.After
+                foreach ($l in @($gr.Lines)) { $lines.Add(('admin-group hold: {0}' -f $l)) }
+                foreach ($s in @($gr.Support)) { $lines.Add(('Support-app step (a person with the right on the group): {0}' -f $s)) }
+                if (-not $gr.Ok) { $ok = $false }
+                # review round 2: a PIM member assignment taken off ends a membership too -- the membership is READ AGAIN (from
+                # the member's side) before anything is reported, never taken from the earlier read
+                if (@($groupStanding.Standing | Where-Object { $_.Kind -ne 'owner' -and $_.AccessId -eq 'member' }).Count) {
+                    $goneNow = Wait-Member -SpId $sp.Id -GroupId $gid -Want $false
+                    $result.MemberAfter = -not $goneNow
+                    if ($goneNow) { $lines.Add('admin-group: read again after the PIM hold was taken off -- the Support app is no member (checkMemberGroups)') }
+                    else { $ok = $false; $lines.Add('admin-group: read again after the PIM hold was taken off -- the Support app is STILL a member (its PIM membership may take a few minutes to end); run the plan again') }
+                }
+            }
         }
     }
     if (-not $ok -and $k -eq 'admin-group' -and $result.MemberAfter) {

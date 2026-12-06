@@ -2,6 +2,9 @@ using SI.Management.Web.Data;
 
 namespace SI.Management.Web.Auth;
 
+/// How a person lookup in SecurityInsight's names answered (the scoped review).
+public static class FindState { public const string Found = "found", NotFound = "not-found", NotRead = "not-read", Failed = "failed"; }
+
 /// When the people picker's names were read: the newest read of the users and of the groups by SecurityInsight's engine
 /// (sidata.DirectoryNameLoad), and whether each read was complete. Null times = no run has saved names yet.
 public sealed record DirectoryFreshness(DateTime? UsersAt, bool UsersComplete, DateTime? GroupsAt, bool GroupsComplete)
@@ -14,13 +17,17 @@ public sealed record DirectoryFreshness(DateTime? UsersAt, bool UsersComplete, D
 
 /// <summary>
 /// THE PEOPLE PICKER FROM SECURITYINSIGHT'S OWN DATA (owner 2026-11-16: "can engine provide the data"; framework GRAPH-PICKER
-/// under SECURE-WEB-1: the internet-facing web identity never holds or uses a directory-read Graph permission). Used when
-/// Access:GraphLookup is OFF: users and groups are searched in sidata.DirectoryName -- filled by the ENGINE (the identity
+/// under SECURE-WEB-1; PEOPLE-SEARCH-1, 3.1.82: no Graph permission is granted to the web app any more; its own lookup stays only as the fallback where it is on today, until 3.1.83 (ScopedFirstDirectory) -- the first
+/// directory of the web app). Users and groups are searched in sidata.DirectoryName -- filled by the ENGINE (the identity
 /// collection's user pages and one light group read; an Admin's "Search the tenant", engine\asset-profiling\shared\
-/// SI-DirectoryNames.ps1) -- with the web app's database reader right. NO Microsoft Graph call; the web identity holds no
-/// directory right. A database without the tables (one schema behind), or any failure: nothing found / unknown, never an
-/// error page. Who holds a role on the sign-in application (AppRoleHoldersAsync) needs Graph and stays unknown here: the
-/// Access page then shows SecurityInsight's own table only, Get started shows the people added here.
+/// SI-DirectoryNames.ps1) -- with the web app's database reader right: a CONTAINS match on the name, the sign-in name and
+/// the mail (PEOPLE-SEARCH-1 point 1). A database without the tables (one schema behind), or a failed read: the picker says
+/// "directory-unavailable" (HTTP 503, <see cref="PeopleSearchAsync"/>) -- never an empty "nobody found" (point 3).
+/// Who holds a role on the sign-in application (AppRoleHoldersAsync) and the web addresses it sends people back to
+/// (SignInHostsAsync) come from the engine's SCOPED collect of that one application (PEOPLE-SEARCH-1 2(a),
+/// engine\asset-profiling\shared\SI-DirectoryScoped.ps1: sidata.SignInAppRoleHolder / SignInAppHost), which the web app asks
+/// for by writing its OWN client id through sidata.SignInAppAsk (<see cref="AskSignInAppAsync"/>). Not read yet = null
+/// (unknown), as before.
 /// </summary>
 public sealed class SqlDirectoryNames(ISqlExecutor sql, ILogger<SqlDirectoryNames> log) : IDirectoryNames
 {
@@ -32,16 +39,17 @@ public sealed class SqlDirectoryNames(ISqlExecutor sql, ILogger<SqlDirectoryName
     /// The longest text the search takes (<see cref="Clean"/>).
     public const int TextMax = 100;
 
-    /// Prefix search: the name, the sign-in name or the mail starting with the text (each its own index seek); a mail address
-    /// also finds a guest by the sign-in name Entra made of it (anna@contoso.com -> anna_contoso.com#EXT#...). Enabled
-    /// people and groups first, then by name. Only the picker's columns.
+    /// CONTAINS search (PEOPLE-SEARCH-1 point 1, as PIM and EPS): the name, the sign-in name or the mail holding the text; a
+    /// mail address also finds a guest by the start of the sign-in name Entra made of it (anna@contoso.com ->
+    /// anna_contoso.com#EXT#...). Enabled people and groups first, then by name. Only the picker's columns. No table = ONE
+    /// row NoTable = 1 (directory-unavailable, never "nobody found").
     /// The LIKE patterns hold the ESCAPED text: every character may become three ('[' -> '[[]', '%' -> '[%]', '_' -> '[_]'),
-    /// plus the trailing '%'. <see cref="PatternMax"/> fits the longest text the search takes (<see cref="Clean"/>: 100, a
+    /// plus the leading and trailing '%'. <see cref="PatternMax"/> fits the longest text the search takes (<see cref="Clean"/>: 100, a
     /// guest's sign-in name start: 105) escaped in full -- a pattern is never cut short.
     public const string SearchSql = """
 SET NOCOUNT ON;
-IF OBJECT_ID(N'sidata.DirectoryName') IS NULL BEGIN SELECT CAST(NULL AS nvarchar(64)) AS ObjectId WHERE 1 = 0; RETURN; END
-DECLARE @p nvarchar(400) = REPLACE(REPLACE(REPLACE(@q, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') + N'%';
+IF OBJECT_ID(N'sidata.DirectoryName') IS NULL BEGIN SELECT CAST(1 AS int) AS NoTable; RETURN; END
+DECLARE @p nvarchar(400) = N'%' + REPLACE(REPLACE(REPLACE(@q, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') + N'%';
 DECLARE @g nvarchar(400) = CASE WHEN @guest IS NULL THEN NULL ELSE REPLACE(REPLACE(REPLACE(@guest, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') + N'%' END;
 SELECT TOP (@n) ObjectId, Kind, DisplayName, Upn, Mail, AccountEnabled, Guest
 FROM (
@@ -115,58 +123,148 @@ SELECT Kind, ReadAt, CAST(Complete AS int) AS Complete FROM sidata.DirectoryName
         return new DirectoryPerson(group ? "group" : "user", id.ToLowerInvariant(), name, mail, guest) { Disabled = enabled == false };
     }
 
-    public async Task<IReadOnlyList<DirectoryPerson>> SearchAsync(string text, CancellationToken ct)
+    public async Task<IReadOnlyList<DirectoryPerson>> SearchAsync(string text, CancellationToken ct) => (await PeopleSearchAsync(text, ct)).Found;
+
+    /// The words of a 503 "directory-unavailable" answer (PEOPLE-SEARCH-1 point 3).
+    public const string NoTableWords = "SecurityInsight's names are not in the database yet (the next update adds them)";
+
+    /// PEOPLE-SEARCH-1 point 3: what was found, or WHY the directory could not be searched (no table, a failed read) -- the
+    /// picker then answers 503 "directory-unavailable", never an empty "nobody found".
+    public async Task<DirectorySearchAnswer> PeopleSearchAsync(string text, CancellationToken ct)
     {
-        if (Clean(text) is not { } t) return Array.Empty<DirectoryPerson>();
+        if (Clean(text) is not { } t) return new DirectorySearchAnswer(Array.Empty<DirectoryPerson>(), null);
         try
         {
             var rows = await sql.QueryAsync(SearchSql, new Dictionary<string, object?> { ["q"] = t, ["guest"] = GuestUpnStart(t), ["n"] = Top }, ct);
-            return rows.Select(Person).Where(p => p is not null).Select(p => p!).ToList();
+            if (rows.Count == 1 && rows[0].Long("NoTable") == 1) return new DirectorySearchAnswer(Array.Empty<DirectoryPerson>(), NoTableWords);
+            return new DirectorySearchAnswer(rows.Select(Person).Where(p => p is not null).Select(p => p!).ToList(), null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             log.LogWarning(ex, "the people picker could not read SecurityInsight's names");
-            return Array.Empty<DirectoryPerson>();
+            return new DirectorySearchAnswer(Array.Empty<DirectoryPerson>(), "SecurityInsight's names could not be read: " + ViewerError.Text(ex));
         }
     }
 
-    public async Task<(string Type, string Name)?> NameOfAsync(string objectId, CancellationToken ct)
+    // ---- PEOPLE-SEARCH-1 2(a): the sign-in application's role holders and web addresses, from the engine's scoped collect ----
+
+    /// The web app asks for its OWN sign-in application (its client id, a GUID) to be read by the engine: ONE row through
+    /// sidata.SignInAppAsk (the procedure checks the caller and the id; an id already asked for is left as it is).
+    public const string SignInAppAskSql = "EXEC sidata.SignInAppAsk @ClientId = @ClientId;";
+
+    /// The role holders of the sign-in application as the engine read them; NotRead = 1 when no complete read at most @maxAge minutes
+    /// old is stored (fail closed, as the group overage; ScopedFirstDirectory then asks its Graph fallback where there is one).
+    public const string AppRoleHoldersSql = """
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.SignInAppLoad') IS NULL OR OBJECT_ID(N'sidata.SignInAppRoleHolder') IS NULL BEGIN SELECT CAST(1 AS int) AS NotRead; RETURN; END
+IF NOT EXISTS (SELECT 1 FROM sidata.SignInAppLoad WHERE ClientId = @c AND CompleteAt >= DATEADD(MINUTE, -@maxAge, SYSUTCDATETIME())) BEGIN SELECT CAST(1 AS int) AS NotRead; RETURN; END
+SELECT ObjectId, PrincipalType, DisplayName, [Role] FROM sidata.SignInAppRoleHolder WHERE ClientId = @c ORDER BY DisplayName, ObjectId;
+""";
+
+    /// The web hosts the sign-in application sends people back to, as the engine read them; NotRead = 1 when not read (fresh) yet.
+    public const string SignInHostsSql = """
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.SignInAppLoad') IS NULL OR OBJECT_ID(N'sidata.SignInAppHost') IS NULL BEGIN SELECT CAST(1 AS int) AS NotRead; RETURN; END
+IF NOT EXISTS (SELECT 1 FROM sidata.SignInAppLoad WHERE ClientId = @c AND CompleteAt >= DATEADD(MINUTE, -@maxAge, SYSUTCDATETIME())) BEGIN SELECT CAST(1 AS int) AS NotRead; RETURN; END
+SELECT Host FROM sidata.SignInAppHost WHERE ClientId = @c ORDER BY Host;
+""";
+
+    private static string? ClientIdOf(string? clientId) => Guid.TryParse(clientId ?? "", out var g) ? g.ToString("D") : null;
+
+    public async Task AskSignInAppAsync(string clientId, CancellationToken ct)
     {
-        if (!SqlAccessStore.ObjectId().IsMatch(objectId ?? "")) return null;
+        if (ClientIdOf(clientId) is not { } c) return;
+        try { await sql.QueryAsync(SignInAppAskSql, new Dictionary<string, object?> { ["ClientId"] = c }, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogInformation(ex, "the sign-in application could not be named to SecurityInsight's engine (the database may be one update behind)"); }
+    }
+
+    public async Task<IReadOnlyList<AppRoleHolder>?> AppRoleHoldersAsync(string clientId, CancellationToken ct)
+    {
+        if (ClientIdOf(clientId) is not { } c) return null;
         try
         {
-            var rows = await sql.QueryAsync(NameSql, new Dictionary<string, object?> { ["id"] = objectId!.Trim().ToLowerInvariant() }, ct);
-            if (rows.Count != 1 || Person(rows[0]) is not { } p) return null;
-            return (p.Type == "group" ? AccessAssignment.Group : AccessAssignment.User, p.Name);
+            var rows = await sql.QueryAsync(AppRoleHoldersSql, new Dictionary<string, object?> { ["c"] = c, ["maxAge"] = SqlGroupMembership.MaxAgeMinutes }, ct);
+            if (rows.Count == 1 && rows[0].Long("NotRead") == 1) return null;
+            return rows.Where(r => r.Str("ObjectId") is { Length: > 0 } && r.Str("Role") is { Length: > 0 })
+                       .Select(r => new AppRoleHolder(r.Str("ObjectId")!.ToLowerInvariant(), r.Str("PrincipalType") ?? "User", r.Str("DisplayName") ?? r.Str("ObjectId")!, r.Str("Role")!))
+                       .ToList();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            log.LogWarning(ex, "a name could not be read from SecurityInsight's names");
+            log.LogWarning(ex, "the sign-in application's role holders could not be read from SecurityInsight's tables");
             return null;
         }
     }
 
-    public async Task<DirectoryPerson?> FindAsync(string mailOrObjectId, CancellationToken ct)
+    public async Task<IReadOnlyList<string>?> SignInHostsAsync(string clientId, CancellationToken ct)
+    {
+        if (ClientIdOf(clientId) is not { } c) return null;
+        try
+        {
+            var rows = await sql.QueryAsync(SignInHostsSql, new Dictionary<string, object?> { ["c"] = c, ["maxAge"] = SqlGroupMembership.MaxAgeMinutes }, ct);
+            if (rows.Count == 1 && rows[0].Long("NotRead") == 1) return null;
+            return SignInHosts.Of(rows.Select(r => r.Str("Host") is { } h ? "https://" + h + "/" : null));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex, "the sign-in application's web addresses could not be read from SecurityInsight's tables");
+            return null;
+        }
+    }
+
+    public async Task<(string Type, string Name)?> NameOfAsync(string objectId, CancellationToken ct) => (await NameOfStateAsync(objectId, ct)).Value;
+
+    /// 3.1.82 review round 2: the name, and whether SecurityInsight's names could NOT answer (no table, a failed read, or no
+    /// read of the users yet) -- only then may a fallback ask elsewhere; a plain "not found" is an answer.
+    public async Task<((string Type, string Name)? Value, bool Unavailable)> NameOfStateAsync(string objectId, CancellationToken ct)
+    {
+        if (!SqlAccessStore.ObjectId().IsMatch(objectId ?? "")) return (null, false);
+        try
+        {
+            var rows = await sql.QueryAsync(NameSql, new Dictionary<string, object?> { ["id"] = objectId!.Trim().ToLowerInvariant() }, ct);
+            if (rows.Count == 1 && Person(rows[0]) is { } p) return ((p.Type == "group" ? AccessAssignment.Group : AccessAssignment.User, p.Name), false);
+            return (null, !await NamesReadAsync(ct));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex, "a name could not be read from SecurityInsight's names");
+            return (null, true);
+        }
+    }
+
+    public async Task<DirectoryPerson?> FindAsync(string mailOrObjectId, CancellationToken ct) => (await FindStateAsync(mailOrObjectId, ct)).Value;
+
+    /// The person, and how SecurityInsight's names answered (the scoped review): <see cref="FindState"/> found | not-found (the
+    /// names were read and do not hold it) | not-read (no read of the users yet) | failed (the read failed, or no table).
+    public async Task<(DirectoryPerson? Value, string State)> FindStateAsync(string mailOrObjectId, CancellationToken ct)
     {
         var q = (mailOrObjectId ?? "").Trim();
         string query; Dictionary<string, object?> args;
         if (SqlAccessStore.ObjectId().IsMatch(q)) { query = NameSql; args = new() { ["id"] = q.ToLowerInvariant() }; }
         else if (SI.Management.Web.Departments.DepartmentPeople.IsMail(q)) { query = FindByMailSql; args = new() { ["m"] = q }; }
-        else return null;
+        else return (null, FindState.NotFound);
         try
         {
             var rows = await sql.QueryAsync(query, args, ct);
-            return rows.Count == 1 ? Person(rows[0]) : null;
+            if (rows.Count == 1 && Person(rows[0]) is { } p) return (p, FindState.Found);
+            if (rows.Count > 1) return (null, FindState.NotFound);
+            var fresh = await FreshnessAsync(ct);
+            // an INCOMPLETE users read is "not read yet" too -- never "not found in Entra ID" (the scoped review)
+            return (null, fresh is null ? FindState.Failed : fresh.UsersAt is null || !fresh.UsersComplete ? FindState.NotRead : FindState.NotFound);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             log.LogWarning(ex, "a person could not be looked up in SecurityInsight's names");
-            return null;
+            return (null, FindState.Failed);
         }
     }
 
+    /// Whether SecurityInsight's engine has read the users at least once (sidata.DirectoryNameLoad): no read = "not read yet",
+    /// never "not found". A freshness that cannot be read counts as not read.
+    public async Task<bool> NamesReadAsync(CancellationToken ct) => await FreshnessAsync(ct) is { UsersAt: not null };
+
     /// #995b: the names SecurityInsight's engine read from Microsoft Graph (the identity collection, User.Read.All -- a
-    /// right it already holds); the web app reads them with its database reader right. No Graph call here.
+    /// right it already holds); the web app reads them with its database reader right. No Graph call in this class.
     public async Task<MailMatch> MatchMailAsync(string mail, CancellationToken ct)
     {
         var q = (mail ?? "").Trim();
@@ -206,27 +304,89 @@ SELECT Kind, ReadAt, CAST(Complete AS int) AS Complete FROM sidata.DirectoryName
     }
 }
 
+/// <summary>
+/// THE GROUP OVERAGE WITHOUT GRAPH (PEOPLE-SEARCH-1 2(a), 3.1.82). When a sign-in token says "too many groups to list", the
+/// person's groups that MATTER here -- the groups SecurityInsight's own rows name (cfg.AccessAssignment, cfg.DepartmentMember)
+/// -- are read from sidata.DirectoryGroupMember: their TRANSITIVE user members, read by the ENGINE (its own app-only identity,
+/// Group.Read.All -- a right it holds; engine\asset-profiling\shared\SI-DirectoryScoped.ps1) for exactly those groups, never
+/// a whole-directory crawl. The web app reads them with its database reader right (no Graph call in this class). Where the web app's own lookup is ON today, the live lookup stays the PRIMARY overage answer in 3.1.82 (ScopedFirstDirectory); this read then feeds only the heartbeat's completeness field.
+/// A group counts only while its newest COMPLETE read is at most <see cref="MaxAgeMinutes"/> old -- that read's CompleteAt is
+/// the time the read BEGAN (a read spread over several runs counts from its first run), so a member removed during a long read
+/// is never counted as fresh for longer than the age above. When EVERY named group is fresh, the answer is the groups the
+/// person IS in (possibly none). When ANY named group is not fresh (older, never read -- a group added to Access a moment
+/// ago -- or no table), the answer is null: INCOMPLETE -- the sign-in then marks the access incomplete and says so, never a
+/// partial list (a stale group may be the one that gives the higher role; review round 2).
+/// </summary>
+public sealed class SqlGroupMembership(ISqlExecutor sql, ILogger<SqlGroupMembership> log) : IGroupMembershipSource
+{
+    /// The newest complete read of a group older than this is not used (8 missed reads of the engine's 15-minute job).
+    public const int MaxAgeMinutes = 120;
+
+    /// One row per group SecurityInsight's rows name: whether its newest complete read is fresh, and whether @oid is in it.
+    public const string GroupsOfSql = """
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.DirectoryGroupMember') IS NULL OR OBJECT_ID(N'sidata.DirectoryGroupLoad') IS NULL BEGIN SELECT CAST(1 AS int) AS NoTable; RETURN; END
+DECLARE @named TABLE (GroupId nvarchar(64) NOT NULL PRIMARY KEY);
+IF OBJECT_ID(N'cfg.AccessAssignment') IS NOT NULL
+    INSERT @named (GroupId) SELECT DISTINCT LOWER(PrincipalId) FROM cfg.AccessAssignment WHERE PrincipalType = N'Group' AND TRY_CONVERT(uniqueidentifier, PrincipalId) IS NOT NULL;
+IF OBJECT_ID(N'cfg.DepartmentMember') IS NOT NULL
+    INSERT @named (GroupId) SELECT DISTINCT LOWER(m.ObjectId) FROM cfg.DepartmentMember AS m
+    WHERE LOWER(m.PrincipalType) = N'group' AND TRY_CONVERT(uniqueidentifier, m.ObjectId) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM @named AS x WHERE x.GroupId = LOWER(m.ObjectId));
+SELECT n.GroupId,
+       CASE WHEN l.CompleteAt IS NOT NULL AND l.CompleteAt >= DATEADD(MINUTE, -@maxAge, SYSUTCDATETIME()) THEN 1 ELSE 0 END AS Fresh,
+       CASE WHEN EXISTS (SELECT 1 FROM sidata.DirectoryGroupMember AS g WHERE g.GroupId = n.GroupId AND g.MemberId = @oid) THEN 1 ELSE 0 END AS Member
+FROM @named AS n LEFT JOIN sidata.DirectoryGroupLoad AS l ON l.GroupId = n.GroupId;
+""";
+
+    /// PURE. The rows of <see cref="GroupsOfSql"/> judged: the groups the person is in when EVERY named group's read is fresh;
+    /// null (INCOMPLETE -- the sign-in marks its access incomplete and says so) when ANY named group is not fresh (stale,
+    /// never read), or the tables are not there. 3.1.82 review round 2: never a partial list -- a stale group may be the one
+    /// that gives the higher role.
+    public static IReadOnlyList<string>? Judge(IReadOnlyList<SqlRow> rows)
+    {
+        if (rows.Count == 1 && rows[0].Long("NoTable") == 1) return null;
+        if (rows.Any(r => r.Long("Fresh") != 1)) return null;
+        return rows.Where(r => r.Long("Member") == 1 && r.Str("GroupId") is { Length: > 0 }).Select(r => r.Str("GroupId")!).ToList();
+    }
+
+    public async Task<IReadOnlyList<string>?> GroupsOfAsync(string userObjectId, CancellationToken ct)
+    {
+        if (!SqlAccessStore.ObjectId().IsMatch(userObjectId ?? "")) return null;
+        try { return Judge(await sql.QueryAsync(GroupsOfSql, new Dictionary<string, object?> { ["oid"] = userObjectId!.Trim().ToLowerInvariant(), ["maxAge"] = MaxAgeMinutes }, ct)); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex, "the group membership could not be read from SecurityInsight's tables");
+            return null;
+        }
+    }
+}
+
 /// One "Search the tenant" request as the person who asked sees it.
 public sealed record DirectorySearchStatus(long RequestId, string State, int? Found, string? Detail);
 
 /// <summary>
 /// "SEARCH THE TENANT" (framework GRAPH-PICKER): a name the picker did not find is looked up by SecurityInsight's ENGINE, not
 /// by the web app. An Admin's request (the text, a reason) becomes ONE row through sidata.DirectorySearchAsk (the procedure
-/// checks it: 2..100 characters, a reason; no limit on how many, owner 2026-11-17); the engine's background job
+/// checks it: 2..100 characters, a reason; a pending one for the same text reused, 2-minute and per-minute limits --
+/// PEOPLE-SEARCH-1 point 4); the engine's background job
 /// (caj-si-signin-methods, every 15 minutes, and between its batches while it runs) reads Microsoft Graph as the engine
 /// identity -- names starting with the text, reads only -- and stores what it finds as names the picker then finds in SQL.
 /// The web app holds no Graph right and starts no job.
 /// </summary>
 public sealed class DirectorySearchRequests(ISqlExecutor sql, ILogger<DirectorySearchRequests> log)
 {
-    /// No limit on how many (owner 2026-11-17): the procedure checks the text and the reason and writes the request.
+    /// PEOPLE-SEARCH-1 point 4 (3.1.82; replaces "no limit", owner 2026-11-17): the procedure checks the text and the reason,
+    /// REUSES a pending request for the same text, does not ask again a text answered in the last 2 minutes, and refuses past
+    /// 10 asks a minute per person / 30 new requests a minute in all; every ask is recorded as an asker row.
     public const string AskSql = "EXEC sidata.DirectorySearchAsk @Text = @Text, @Reason = @Reason, @By = @By;";
 
-    /// Only the asker's own request is answered.
+    /// Only a request this person asked for (their own, or one their ask reused) is answered.
     public const string StatusSql = """
 SET NOCOUNT ON;
 IF OBJECT_ID(N'sidata.DirectorySearchRequest') IS NULL BEGIN SELECT CAST(NULL AS bigint) AS RequestId WHERE 1 = 0; RETURN; END
-SELECT RequestId, Outcome, Found, Detail FROM sidata.DirectorySearchRequest WHERE RequestId = @id AND RequestedBy = @by;
+SELECT r.RequestId, r.Outcome, r.Found, r.Detail FROM sidata.DirectorySearchRequest AS r
+WHERE r.RequestId = @id AND (r.RequestedBy = @by
+      OR (OBJECT_ID(N'sidata.DirectorySearchAsker') IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.DirectorySearchAsker AS a WHERE a.RequestId = r.RequestId AND a.RequestedBy = @by)));
 """;
 
     /// The words the picker shows after asking.

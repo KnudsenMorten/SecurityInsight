@@ -407,6 +407,61 @@ Describe '2+3. the identity reads on the fixture of internal''s shape: the calls
     }
 }
 
+Describe 'the batched reads'' pace stays a whole number: the service principals'' read is never lost to it' {
+    # Live (3.1.81): "discovery source 'EntraServicePrincipals' did not complete (Cannot convert value "2147483648" to type
+    # "System.Int32" ...)" -- every service principal lost. The pace of the batched reads (Invoke-SIGraphBatchGet, carried from
+    # read to read in the run) DOUBLED after every clean wave whatever the wave sent; one run's many batched reads (groups,
+    # PIM for Groups, every page of service principals) took it 1, 2, 4 ... 2^30, then 2^30 x 2 = 2,147,483,648 -- past a
+    # whole number -- and [int]$res.Concurrency threw out of Get-SISPAppRoleAssignmentsMany and the page's read.
+    BeforeEach {
+        $script:_SICache = @{}; Reset-G; Reset-SIPermissionFetchFailures
+        $script:G.Handler = { param($u) if ($u -match '^/servicePrincipals/(s\d+)/appRoleAssignments') { return (Ok @([pscustomobject]@{ resourceId = 'graph'; appRoleId = 'r1' })) }; Err 400 }
+        $script:Resolver = @{ 'graph|r1' = 'User.Read.All' }
+    }
+    It 'the pace a long run reached (2^30) and one page of 999 service principals: every principal read, none lost' {
+        $script:_SICache['GraphBatchPace'] = [pscustomobject]@{ Concurrency = 1073741824; Doubling = $true }
+        $ids = @(foreach ($i in 1..999) { 's{0:0000}' -f $i })
+        { $script:Perms = Get-SISPAppRoleAssignmentsMany -Token 't' -ObjectIds $ids -AppRoleResolver $script:Resolver -PostMany $script:FakePost -Sleep $script:NoSleep } |
+            Should -Not -Throw -Because 'red on 3.1.82: Cannot convert value "2147483648" to type "System.Int32"'
+        $script:Perms.Count | Should -Be 999
+        @($script:Perms['s0999']) | Should -Be @('User.Read.All')
+        @($global:SI_PermissionFetchFailures).Count | Should -Be 0 -Because 'every principal was read -- not published as unknown'
+        $p = $script:_SICache['GraphBatchPace'].Concurrency
+        $p | Should -BeOfType [int]
+        $p | Should -Be 1073741824 -Because 'a wave of 50 requests did not use a pace of 2^30: it does not grow'
+    }
+    It 'forty batched reads in one run from one request at once: the pace stays within twice the widest wave sent' {
+        $paces = New-Object System.Collections.Generic.List[long]
+        foreach ($call in 1..40) {
+            $ids = @(foreach ($i in 1..25) { 's{0:00}{1:00}' -f $call, $i })
+            $m = Get-SISPAppRoleAssignmentsMany -Token 't' -ObjectIds $ids -AppRoleResolver $script:Resolver -PostMany $script:FakePost -Sleep $script:NoSleep
+            $m.Count | Should -Be 25
+            $paces.Add([long]$script:_SICache['GraphBatchPace'].Concurrency)
+        }
+        ($paces | Measure-Object -Maximum).Maximum | Should -Be 4 -Because '25 reads = 2 requests a wave: 1, 2, then 4 and no further (was 2^31 at the 31st read)'
+        @($global:SI_PermissionFetchFailures).Count | Should -Be 0
+    }
+    It 'Update-SIAuthMethodConcurrency: a doubled pace never passes a whole number; a pace the wave did not use does not grow' {
+        $st = [pscustomobject]@{ Concurrency = 1073741824; Doubling = $true }
+        (Update-SIAuthMethodConcurrency -State $st -Throttled $false) | Should -Be ([int]::MaxValue)
+        $st.Concurrency | Should -BeOfType [int]
+        (Update-SIAuthMethodConcurrency -State $st -Throttled $false) | Should -Be ([int]::MaxValue)
+        $s2 = [pscustomobject]@{ Concurrency = 8; Doubling = $true }
+        (Update-SIAuthMethodConcurrency -State $s2 -Throttled $false -Sent 3) | Should -Be 8 -Because 'only 3 of 8 were sent'
+        (Update-SIAuthMethodConcurrency -State $s2 -Throttled $false -Sent 8) | Should -Be 16 -Because 'the pace was used: it doubles, as before'
+        (Update-SIAuthMethodConcurrency -State $s2 -Throttled $true -Sent 2) | Should -Be 8 -Because 'a throttled wave halves it whatever was sent'
+    }
+    It 'the Exposure Graph read''s memory cap: very small answers and much free memory give a whole number' {
+        (Get-SIEgIdentityMemoryCap -FreeBytes 8589934592L -PerAnswerBytes 1L) | Should -Be ([int]::MaxValue)
+        (Get-SIEgIdentityMemoryCap -FreeBytes 1000L -PerAnswerBytes 100L) | Should -Be 5
+    }
+    It 'a batched read that stops with an error is NOT swallowed: the source ends not complete (never empty permissions published as removed)' {
+        Mock Invoke-SIGraphBatchGet { throw 'the grouped read stopped' }
+        $ids = @('s0001', 's0002', 's0003')
+        { Get-SISPAppRoleAssignmentsMany -Token 't' -ObjectIds $ids -AppRoleResolver $script:Resolver 3>$null } | Should -Throw -ExpectedMessage '*the grouped read stopped*' -Because 'caught, its principals would be published with EMPTY permissions; thrown, the discovery marks the source not complete and keeps the last good collection'
+    }
+}
+
 Describe 'wiring: both discoveries use the batched reads and take the gone groups out' {
     It 'the users and the service principals take the deleted groups out before reading them' {
         foreach ($f in 'Get-DiscoveryFromEntraUsers.ps1', 'Get-DiscoveryFromEntraServicePrincipals.ps1') {

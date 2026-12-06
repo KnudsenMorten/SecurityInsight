@@ -65,7 +65,7 @@ COPY config/job-flow.locked.json /si/config/
 COPY pro-management/deploy/SI-ManagementSignInCredential.ps1 /si/pro-management/deploy/
 # #1270 the control-plane values (setup/_shared/SI-ControlPlaneValues.ps1): SI_UPDATER_SETTINGS is written with SI's ONE
 # setting writer and checked by the settings catalog -- those two files and the catalog, not the whole settings layer
-COPY engine/pro-settings/SI-Settings.ps1 engine/pro-settings/SI-ProSettingWrite.ps1 /si/engine/pro-settings/
+COPY engine/pro-settings/SI-Settings.ps1 engine/pro-settings/SI-ProSettingWrite.ps1 engine/pro-settings/SI-V1Parity.ps1 /si/engine/pro-settings/
 # a forced update cancels the running run from inside the install (setup\_shared\SI-StopRunAndUpdate.ps1): its audit rows
 COPY engine/pro-settings/SI-Audit.ps1 /si/engine/pro-settings/
 COPY config/audit-actions.locked.json /si/config/

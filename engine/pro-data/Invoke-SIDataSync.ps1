@@ -523,6 +523,12 @@ if (-not $dataOutHanded) {
             . (Join-Path $siRoot 'engine\_shared\SI-DataHealthHold.ps1')
             $doHold = { param([string]$Connector) Resolve-SIDataHealthHold -Channel $Connector }
         } catch { Write-DataWarn ("data out  : the data health hold could not be checked ({0}) -- the outputs run as configured" -f $_.Exception.Message) }
+        # #1560 V1-PARITY-1, THE RUN-TIME CHECK: while the v2.2 import check is open and not confirmed the ServiceNow outputs
+        # write nothing (held, one line); every other output as before. No parity record = the hold above unchanged.
+        try {
+            if (-not (Get-Command -Name New-SIV1ParityDataOutHoldCheck -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\pro-settings\SI-V1Parity.ps1') }
+            $doHold = New-SIV1ParityDataOutHoldCheck -Invoke $(if ($doStore) { $doStore.Invoke } else { $null }) -Inner $doHold
+        } catch { $doHold = New-SIV1ParityDataOutHoldCheck -Inner $doHold -FailClosedWhy (("$($_.Exception.Message)") -split "`n")[0] }
         # #1485 the one model ON (SI_Data_OneModel): data out sent from here reads the findings as the data-out job does -- each
         # collection from its history once it serves, else its rows (the working set); OFF: the tables directly, as before
         $doInvoke = $invoke

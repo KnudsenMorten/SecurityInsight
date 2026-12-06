@@ -680,24 +680,22 @@ Describe 'the managed identity''s grant plan' {
     }
 }
 
-Describe '#446: the Pro web app''s own identity reads names in Entra -- read only, and the lookup is switched on only once granted' {
-    It 'the plan is exactly three Microsoft Graph READ permissions -- nothing that writes, nothing broader' {
-        $p = @(Get-SIWebAppIdentityGrantPlan)
-        @($p | ForEach-Object Role) | Should -Be @('User.ReadBasic.All', 'GroupMember.Read.All', 'Application.Read.All')
-        @($p | Where-Object { $_.Kind -ne 'AppRole' -or $_.ResourceAppId -ne '00000003-0000-0000-c000-000000000000' }) | Should -BeNullOrEmpty
-        @($p | Where-Object { $_.Role -match 'Write|\.All$' -and $_.Role -notmatch 'Read' }) | Should -BeNullOrEmpty
-        @($p | ForEach-Object Why) | Should -Not -Contain $null
+Describe 'PEOPLE-SEARCH-1 (3.1.82): the Pro web app''s own identity holds NO Microsoft Graph permission -- setup grants none' {
+    It 'no grant plan for the web identity is left in setup (the #446 plan is retired)' {
+        # red on 3.1.81: Get-SIWebAppIdentityGrantPlan named User.ReadBasic.All, GroupMember.Read.All, Application.Read.All
+        (Get-Command -Name Get-SIWebAppIdentityGrantPlan -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
+        $c = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1'))
+        $c | Should -Not -Match '\$script:SIWebAppIdentityAppRoles'
     }
-    It 'Grant-SIIdentity -WebApp uses that plan and needs no install config' {
+    It 'Grant-SIIdentity -WebApp grants nothing and says so (an older command line does not fail)' {
         $g = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Grant-SIIdentity.ps1'))
         $g | Should -Match '\[switch\]\$WebApp'
-        $g | Should -Match '(?s)\$plan = if \(\$WebApp\) \{.{0,300}Get-SIWebAppIdentityGrantPlan'
-        $g | Should -Match 'if \(\$WebApp\) \{ \$sub = '
+        $g | Should -Match '(?s)if \(\$WebApp\) \{\s*Write-Host .{0,200}is granted no Microsoft Graph permission.{0,300}\s*return\s*\}'
+        $g | Should -Not -Match 'Get-SIWebAppIdentityGrantPlan'
     }
-    It 'the guided install grants it to uami-si-management and sets Access__GraphLookup=true only when every grant is present (exit 0)' {
-        # the web app step is in the database and web app steps' file (both versions, 2026-10-18)
+    It 'the guided install grants the web identity no Graph permission and switches no Graph lookup on' {
         $i = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallData.ps1'))
-        $i | Should -Match "(?s)setup/Grant-SIIdentity\.ps1'.{0,300}IdentityName = (?:'uami-si-management'|\(Get-SISetupComponentName -Names \`$n -Key WebIdentity\)).{0,200}WebApp = \`$true; Apply = \`$true"
-        $i | Should -Match "(?s)if \(-not \`$grant\.ExitCode\) \{.{0,400}'Access__GraphLookup=true'"
+        $i | Should -Not -Match 'WebApp = \$true'
+        $i | Should -Not -Match 'Access__GraphLookup'
     }
 }

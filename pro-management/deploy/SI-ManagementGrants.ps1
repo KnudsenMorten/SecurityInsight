@@ -74,6 +74,8 @@ $script:WebWriteGrants = @(
     @{ Object = 'cfg.ViewPin';                 Verbs = 'INSERT, UPDATE, DELETE' }   # a named layout pinned to the menu (My views, or by an Admin for everyone); unpin removes one   # a person's last sort / filters and column widths per data view
     # MAIL-1: the guided mail setup records the Exchange administrator's confirmation (one row, never the table)
     @{ Object = 'cfg.MailRestrictionAttestationSet'; Verbs = 'EXECUTE' }
+    # #1560 V1-PARITY-1: an admin's confirmation of the v2.2 import check (one row of cfg.InstallState, only through the procedure)
+    @{ Object = 'cfg.V1ParityConfirm';         Verbs = 'EXECUTE' }
     @{ Object = 'cfg.SupportGrantSweep';       Verbs = 'EXECUTE' }      # #1021: the web app revokes an EXPIRED Support app grant (the signed procedure; never the tables)
     @{ Object = 'cfg.WebKeyRing';              Verbs = 'INSERT' }
     @{ Object = 'sidata.Collection';           Verbs = 'UPDATE' }
@@ -82,13 +84,14 @@ $script:WebWriteGrants = @(
     @{ Object = 'sidata.CiSuspectDecision';    Verbs = 'INSERT, UPDATE' }   # a person's merge / split decision on a correlation suspect (a removal is soft: an UPDATE)
     @{ Object = 'sidata.CiSuspectDecisionRecord'; Verbs = 'INSERT' }        # the CIs and records a decision covers
     @{ Object = 'sidata.DirectorySearchAsk';   Verbs = 'EXECUTE' }          # the people picker's "Search the tenant": one request row the engine runs (checked and limited inside; never the table) -- NEW web grant, the FIRST EXECUTE on a sidata object, approval pending Invardia review (least-privilege SQL rights list)
+    @{ Object = 'sidata.SignInAppAsk';         Verbs = 'EXECUTE' }          # the sign-in app's role holders: the web app asks the engine to read them (one request row per client id, checked inside; never the tables) -- the twin of DirectorySearchAsk; the schema already grants it TO public, listed here so the web identity's rights are explicit -- approval pending Invardia review (least-privilege SQL rights list)
     @{ Object = 'cmdbsync.AssetLifecycle';      Verbs = 'UPDATE' }   # #406: an Admin retires an asset in its grace period early (Not seen anymore)
     @{ Object = 'cmdbsync.AssetLifecycleEvent'; Verbs = 'INSERT' }   # #406: ... with who and why
 )
 
 # Writes an earlier release granted the web app and this one no longer needs -- REVOKED from the web identity by the
 # install and by every update, so an install upgraded from that release loses them too (a GRANT list alone never takes
-# a right away). cfg.InstallState: the web app writes its two rows only through procedures (MAIL-1 confirmation, the
+# a right away). cfg.InstallState: the web app writes its rows only through procedures (MAIL-1 confirmation, the v2.2 import check's confirmation (cfg.V1ParityConfirm), the
 # install-key claim); the licence, the ring, the update state and the proven mail restriction are not the web app's.
 $script:WebRevokedWrites = @(
     'INSERT, UPDATE ON OBJECT::cfg.InstallState'

@@ -224,6 +224,10 @@ $script:SIEngineNeverGranted = @(
 # named here and called from an engine job would make the static test's real-rights run fail, not pass quietly.
 $script:SIEngineNotEngine = @(
     @{ File = 'engine/pro-settings/SI-ProSchema.ps1';           Function = '*';  Why = 'the schema + updater access: the updater and setup' }
+    # 3.1.82 V1-PARITY-1: the guard the setting / connector writers add records a v2.2 confirmation (EXEC cfg.V1ParityConfirm)
+    # ONLY when a person's confirmation is passed in (the web app or an admin tool, under their own identity) -- an engine run
+    # never passes one, and the procedure refuses si_engine on purpose: no identity confirms for itself
+    @{ File = 'engine/pro-settings/SI-V1Parity.ps1';            Function = 'Get-SIV1ParityGuardSql'; Why = 'the v2.2 confirmation is recorded only for a person (web app / admin tool); cfg.V1ParityConfirm keeps si_engine out by design' }
     # #1050 / #1111: the rows of the indexes that wait for an idle window and the measured build rate are written by the
     # updater's schema step and by the index build job caj-si-index-build -- which runs as the UPDATER's identity (its rights:
     # no new grant); the engine's wake-up only READS cfg.IndexBuild (granted below) and starts that job
@@ -311,6 +315,9 @@ $script:SIEngineNotSqlText = @(
 # let si_engine in too. Without that the engine's retention / backup steps are refused once the broad roles are gone, so
 # the cut-over's check reads each definition and refuses to remove the broad roles while one is still the old text.
 $script:SIEngineGatedProcedures = @('cfg.AuditRetentionApply', 'cfg.ConfigBackupPrune', 'cfg.ConfigBackupTake', 'cfg.ConfigJournalRetentionApply', 'cfg.ConnectorChangeRetentionApply', 'cfg.JobFlowSetMode', 'cfg.PerfSampleSave')
+# ...and the gated procedures that keep si_engine OUT on purpose (3.1.82 V1-PARITY-1: a v2.2 confirmation is a person's --
+# no job identity under least privilege records one). The cut-over never waits for them to let the engine in.
+$script:SIEngineKeptOutProcedures = @('cfg.V1ParityConfirm')
 
 $script:SIEngineProductSchemas = @('sidata', 'cfg', 'cmdbsync', 'vuln', 'snowstage')
 

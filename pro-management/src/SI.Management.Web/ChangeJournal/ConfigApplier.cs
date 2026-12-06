@@ -142,6 +142,40 @@ public sealed class ConfigApplier
     /// The other settings whose stored rows name the same Key Vault secret.
     public const string OtherNamersSql = "IF OBJECT_ID(N'cfg.Setting') IS NOT NULL SELECT DISTINCT Name FROM cfg.Setting WHERE KeyVaultSecretName = @Kv AND Name <> @Name;";
 
+    private static bool On(JsonNode? n) => n is JsonValue v && ((v.TryGetValue<bool>(out var b) && b) || (v.TryGetValue<long>(out var l) && l != 0)
+        || (v.TryGetValue<string>(out var s) && (s.Trim().Equals("true", StringComparison.OrdinalIgnoreCase) || s.Trim() == "1")));
+
+    /// PURE. Does this record switch a tenant write ON: a tagging write switch set to a real true, or an ARMED close-loop
+    /// connector (V1Parity.Gated / V1Parity.Armed)?
+    public static bool TurnsTenantWriteOn(ConfigEntities.Entity e, JsonObject? record)
+    {
+        if (record is null) return false;
+        if (e.Name == "setting") return V1Parity.Gated(ConfigEntities.Text(record["Name"])) && V1Parity.IsOn(ConfigEntities.Text(record["ValueJson"]));
+        if (string.Equals(e.Table, "cfg.Connector", StringComparison.OrdinalIgnoreCase))
+            return V1Parity.Armed(ConfigEntities.Text(record["Kind"]), ConfigEntities.Text(record["Direction"]), On(record["Enabled"]), ConfigEntities.Text(record["Mode"]), On(record["AllowCreate"]), On(record["AllowClose"]));
+        return false;
+    }
+
+    /// Why this undo / restore is refused for the v2.2 import check, or null: it switches a tenant write on (from not on)
+    /// while the check is open and not confirmed.
+    public async Task<string?> ParityRefusalAsync(ConfigEntities.Entity e, ConfigWrite w, CancellationToken ct)
+    {
+        if (!TurnsTenantWriteOn(e, w.Record)) return null;
+        if (w.ExpectedContent is { } now && TurnsTenantWriteOn(e, ConfigEntities.Parse(now) is { } cur ? Merge(w.Record, cur) : null)) return null;   // already on
+        var parity = await new V1ParityReader(_sql).ReadAsync(ct);
+        if (!V1Parity.Held(parity)) return null;
+        return $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} is not written back -- {V1Parity.Refusal(parity!)} An undo or a restore cannot confirm them.";
+    }
+
+    /// The live content (content columns only) over the record's key columns, so the "now" record has its name / kind.
+    private static JsonObject Merge(JsonObject keys, JsonObject content)
+    {
+        var o = new JsonObject();
+        foreach (var kv in keys) o[kv.Key] = kv.Value?.DeepClone();
+        foreach (var kv in content) o[kv.Key] = kv.Value?.DeepClone();
+        return o;
+    }
+
     /// Writes one record back. Saved, or Stale ("changed since"), or Refused with the database's reason.
     public async Task<WriteResult> ApplyAsync(ConfigWrite w, string actor, CancellationToken ct)
     {
@@ -167,6 +201,9 @@ public sealed class ConfigApplier
                 return new WriteResult(WriteStatus.Refused, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} is not written back -- {shared}");
             }
         }
+        // #1560 V1-PARITY-1: an undo, a restore or an imported backup never switches a tenant write on while the v2.2 import
+        // check is open and not confirmed -- it carries no confirmation (that is given where the write is switched on)
+        if (w.Op != "Remove" && await ParityRefusalAsync(e, w, ct) is { } parity) return new WriteResult(WriteStatus.Refused, parity);
         var rows = await _sql.QueryAsync(WriteSql(e, w.Op), ParamsFor(e, w, actor), ct);
         var outcome = rows.FirstOrDefault()?.Str("Outcome");
         return outcome switch

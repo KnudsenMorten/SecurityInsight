@@ -157,7 +157,7 @@ public sealed class ChangeService
     public static ConnectorWrite ConnectorOf(StagedChange c) => new(
         c.Get("name") ?? "", c.Get("action") ?? "Set", c.Get("kind") ?? "", c.Get("direction") ?? "vulnerability", c.Get("enabled") == "true", c.Get("mode") ?? "whatif",
         c.Get("allowCreate") == "true", c.Get("allowClose") == "true", N(c.Get("settingsJson")), N(c.Get("secretRefsJson")), N(c.Get("mappingJson")),
-        long.TryParse(c.Get("expectedVersion"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : null, c.Get("reason"));
+        long.TryParse(c.Get("expectedVersion"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : null, c.Get("reason")) { ParityConfirm = N(c.Get("parityConfirm")) };
 
     /// Stage a connector change (validated first -- a refused one is never staged). Nothing is written.
     public static (StagedChange? Change, IReadOnlyList<string> Problems) NewConnector(ConnectorWrite w, string? title = null, IReadOnlyCollection<string>? outputsOn = null)
@@ -179,6 +179,7 @@ public sealed class ChangeService
                 ["allowCreate"] = B(w.AllowCreate), ["allowClose"] = B(w.AllowClose), ["settingsJson"] = w.SettingsJson, ["secretRefsJson"] = w.SecretRefsJson,
                 ["mappingJson"] = w.MappingJson, ["reason"] = N(w.Reason), ["expectedVersion"] = w.ExpectedVersion?.ToString(CultureInfo.InvariantCulture),
                 ["outputsOn"] = outs.Count > 0 ? string.Join(";", outs) : null,
+                ["parityConfirm"] = N(w.ParityConfirm),
             },
         }, why);
     }

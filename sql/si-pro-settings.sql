@@ -2711,6 +2711,36 @@ END');
 IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
 GRANT EXECUTE ON OBJECT::cfg.MailRestrictionAttestationSet TO public;
 
+-- #1560 V1-PARITY-1, THE v2.2 IMPORT CHECK'S CONFIRMATION: an admin switched a tenant write on with the confirmation that
+-- names the open differences -- the writers (the web app's SettingsWriter / ConnectorRepository, Set-SIProSetting,
+-- Set-SIConnector) record it through this procedure INSIDE their write's transaction. It records ONLY the row
+-- 'V1ParityConfirmed', and ONLY for the parity record the confirmation names (@Record = cfg.InstallState 'V1Parity' as it is
+-- now, read under lock): a record that changed meanwhile is refused. The web app holds no write right on cfg.InstallState.
+-- No result set (it runs inside the writer's batch, whose own outcome row is the one read).
+EXEC (N'CREATE OR ALTER PROCEDURE cfg.V1ParityConfirm @Record NVARCHAR(MAX), @Value NVARCHAR(MAX), @By NVARCHAR(256)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_audit_writer''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''db_datawriter''), 0) <> 1
+        THROW 51563, N''only the web app or an admin tool may record the v2.2 import check''''s confirmation'', 1;
+    IF @By IS NULL OR LTRIM(RTRIM(@By)) = N'''' THROW 51564, N''the confirmation must name who gave it'', 1;
+    IF @Value IS NULL OR ISJSON(@Value) <> 1 THROW 51565, N''the confirmation is not readable'', 1;
+    DECLARE @named NVARCHAR(MAX) = (SELECT [value] FROM OPENJSON(@Value) WHERE [key] = N''record'');
+    BEGIN TRAN;
+    DECLARE @now NVARCHAR(MAX) = (SELECT Value FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N''V1Parity'');
+    IF @now IS NULL OR @Record IS NULL OR @named IS NULL
+       OR @now COLLATE Latin1_General_BIN2 <> @Record COLLATE Latin1_General_BIN2 OR @named COLLATE Latin1_General_BIN2 <> @Record COLLATE Latin1_General_BIN2
+        THROW 51560, N''not switched on: the v2.2 import check changed while this was written -- nothing was written; try again'', 1;
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N''V1ParityConfirmed'')
+        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N''V1ParityConfirmed'';
+    ELSE
+        INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N''V1ParityConfirmed'', @Value, LEFT(@By, 256));
+    COMMIT;
+END');
+
+IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
+GRANT EXECUTE ON OBJECT::cfg.V1ParityConfirm TO public;
+
 -- #732 ONE METHOD EVERYWHERE: the update moves an install whose jobs run on their own timers to the pipeline, and the stored
 -- pipeline (cfg.JobFlow, FlowId 'daily') must then say 'flow' -- or, when a later step fails, say again what it said. The
 -- engine / updater code sets ONLY the mode, ONLY through this procedure (no write right on the table; the definition and its
@@ -3549,19 +3579,20 @@ BEGIN
     IF @until IS NULL OR @until <= @now OR @until > DATEADD(MINUTE, 482, @now) THROW 51802, N''maxUntil must be a UTC time in the next 8 hours'', 1;
     IF LEN(LTRIM(RTRIM(ISNULL(@Reason, N'''')))) = 0 OR LEN(@Reason) > 200 THROW 51802, N''a reason of at most 200 characters is required'', 1;
     IF TRY_CONVERT(uniqueidentifier, @RequestId) IS NULL THROW 51802, N''the request id must be a GUID'', 1;
-    DECLARE @app uniqueidentifier, @consent nvarchar(16);
-    SELECT @app = AppId, @consent = [Level] FROM cfg.SupportConsent WHERE Id = 1;
-    IF @app IS NULL THROW 51803, N''no consent: the customer has not granted the Invardia Support app access here (Grant-SISupportAccess)'', 1;
-    DECLARE @sid varbinary(85) = CONVERT(varbinary(16), @app);
-    DECLARE @uid int, @user sysname;
-    SELECT TOP (1) @uid = principal_id, @user = name FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND type NOT IN (''R'', ''A'', ''C'', ''K'');
-    IF @uid IS NULL THROW 51804, N''the Invardia Support app has no database user here -- Install-SISupportGrantProcedure makes it'', 1;
-    DECLARE @granted nvarchar(16) = CASE WHEN @Level = N''setup'' AND @consent = N''setup'' THEN N''setup'' ELSE N''troubleshoot'' END;
-    DECLARE @role sysname = CASE @granted WHEN N''setup'' THEN N''db_owner'' ELSE N''db_datareader'' END;
+    DECLARE @app uniqueidentifier, @consent nvarchar(16), @sid varbinary(85), @uid int, @user sysname, @granted nvarchar(16), @role sysname;
     DECLARE @grant uniqueidentifier = CONVERT(uniqueidentifier, @RequestId), @pre bit, @s nvarchar(400), @lk int;
     BEGIN TRANSACTION;
     EXEC @lk = sys.sp_getapplock @Resource = N''si-support-grant'', @LockMode = N''Exclusive'', @LockOwner = N''Transaction'', @LockTimeout = 60000;
     IF @lk < 0 THROW 51805, N''another support grant holds the lock -- try again'', 1;
+    -- the consent is read UNDER the lock (#1547): a consent removal (Read only / None) takes the same lock, so it is either
+    -- seen here or waits until this grant is in -- never read before the lock and removed in between
+    SELECT @app = AppId, @consent = [Level] FROM cfg.SupportConsent WITH (UPDLOCK, HOLDLOCK) WHERE Id = 1;
+    IF @app IS NULL THROW 51803, N''no consent: the customer has not granted the Invardia Support app access here (Grant-SISupportAccess)'', 1;
+    SET @sid = CONVERT(varbinary(16), @app);
+    SELECT TOP (1) @uid = principal_id, @user = name FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND type NOT IN (''R'', ''A'', ''C'', ''K'');
+    IF @uid IS NULL THROW 51804, N''the Invardia Support app has no database user here -- Install-SISupportGrantProcedure makes it'', 1;
+    SET @granted = CASE WHEN @Level = N''setup'' AND @consent = N''setup'' THEN N''setup'' ELSE N''troubleshoot'' END;
+    SET @role = CASE @granted WHEN N''setup'' THEN N''db_owner'' ELSE N''db_datareader'' END;
     -- a new open extends what is open
     UPDATE cfg.SupportJitMarker SET ExpiresUtc = @until WHERE ClosedUtc IS NULL AND ExpiresUtc < @until;
     IF (NOT EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = @role AND Sid = @sid))
@@ -3721,7 +3752,14 @@ BEGIN
     SET NOCOUNT ON;
     DECLARE @now datetime2(0) = SYSUTCDATETIME(), @app uniqueidentifier, @consent nvarchar(16), @sid varbinary(85), @uid int;
     SELECT @app = AppId, @consent = [Level] FROM cfg.SupportConsent WHERE Id = 1;
+    -- #1547: at Read only / None there is no consent row -- the Support app is then the one the install RECORDED
+    -- (cfg.InstallState ''SupportApp'', the Pro database), else the ONE member of the read-only role (the other databases)
+    IF @app IS NULL AND OBJECT_ID(N''cfg.InstallState'') IS NOT NULL
+        SELECT @app = TRY_CONVERT(uniqueidentifier, LTRIM(RTRIM(Value))) FROM cfg.InstallState WHERE Name = N''SupportApp'';
     IF @app IS NOT NULL SET @sid = CONVERT(varbinary(16), @app);
+    ELSE
+        SELECT @sid = MIN(u.sid) FROM sys.database_role_members AS m JOIN sys.database_principals AS u ON u.principal_id = m.member_principal_id
+         WHERE m.role_principal_id = DATABASE_PRINCIPAL_ID(N''si_support_read'') AND u.principal_id > 4 AND u.type NOT IN (''R'', ''A'', ''C'', ''K'') HAVING COUNT(*) = 1;
     SELECT TOP (1) @uid = principal_id FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND type NOT IN (''R'', ''A'', ''C'', ''K'');
     SELECT DB_NAME() AS [Database],
            CASE WHEN EXISTS (SELECT 1 FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = @@PROCID AND c.name LIKE N''si_support_signer%'') THEN 1 ELSE 0 END AS Signed,

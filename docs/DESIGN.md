@@ -6893,7 +6893,7 @@ What setup and the updater give each identity. A right marked *(option)* exists 
 | Identity | Azure | Microsoft Graph and Defender (application permissions) | Database, Key Vault and mail |
 |---|---|---|---|
 | `id-si-engine` | Reader at the collection scope (a subscription by default, or the management group or tenant root you chose). Monitoring Metrics Publisher on the data collection rules' resource group; With the guided install also Monitoring Contributor there and Log Analytics Contributor on the workspace, so the first run can create its tables and rules. Log Analytics Reader on SecurityInsight's workspace and on the Defender workspace when that is another one. Storage Blob, Queue and Table Data Contributor on SecurityInsight's storage account. AcrPull on the registry. Container Apps Jobs Contributor on the install's resource group, to start and follow the jobs. | Graph, read only: `User.Read.All`, `Group.Read.All`, `Directory.Read.All`, `Device.Read.All`, `Application.Read.All`, `AuditLog.Read.All`, `Policy.Read.All`, `RoleManagement.Read.All`, `RoleManagement.Read.Directory`, `RoleManagementPolicy.Read.Directory`, `RoleEligibilitySchedule.Read.Directory`, `RoleAssignmentSchedule.Read.Directory`, `PrivilegedAccess.Read.AzureADGroup`, `IdentityRiskyUser.Read.All`, `IdentityRiskEvent.Read.All`, `IdentityRiskyServicePrincipal.Read.All`, `ThreatHunting.Read.All`, `UserAuthenticationMethod.Read.All`, `DeviceManagementManagedDevices.Read.All`, `DeviceManagementConfiguration.Read.All`, `DeviceManagementApps.Read.All` (Intune deletion proof, #1390), `AccessReview.Read.All`, `SecurityAlert.Read.All`, `SecurityEvents.Read.All`. Defender, read only: `Machine.Read.All`, `Vulnerability.Read.All`, `SecurityRecommendation.Read.All`, `Score.Read.All`; Microsoft Threat Protection `AdvancedHunting.Read.All`. | Pro database: role `si_engine` (object-level grants and denies), plus read and write on the identity ledger. May run the support grant procedures. Key Vault Secrets User on the vaults that hold its secrets. *(option)* `Application Mail.Send` limited to the sender mailbox, with shared-mailbox mail. |
-| `id-si-web` | AcrPull. Log Analytics Reader on the workspace. Container Apps Jobs Reader on the resource group. With Microsoft's built-in sign-in: Storage Blob Data Contributor on the one blob container of the sign-in token store. *(option)* Cognitive Services OpenAI User on your Azure OpenAI resource (the chat's questions to the model). | `User.ReadBasic.All`, `GroupMember.Read.All`, `Application.Read.All`. A federated credential on the web app's sign-in registration. | Pro database: read, the listed writes the web app needs, the audit trail, and the sign-in front's own schema. Key Vault Crypto Service Encryption User on two keys only (`SI-Web-KeyRing`, `signin-front-dp`). *(option)* Key Vault Secrets User for magic-link sign-in. No mail right. |
+| `id-si-web` | AcrPull. Log Analytics Reader on the workspace. Container Apps Jobs Reader on the resource group. With Microsoft's built-in sign-in: Storage Blob Data Contributor on the one blob container of the sign-in token store. *(option)* Cognitive Services OpenAI User on your Azure OpenAI resource (the chat's questions to the model). | None for a new installation. An installation that had the web app's own directory lookup keeps its earlier `User.ReadBasic.All`, `GroupMember.Read.All`, `Application.Read.All` for now, used only as a fallback for an answer the engine has not read yet; a later update removes them. A federated credential on the web app's sign-in registration. | Pro database: read, the listed writes the web app needs, the audit trail, and the sign-in front's own schema. Key Vault Crypto Service Encryption User on two keys only (`SI-Web-KeyRing`, `signin-front-dp`). *(option)* Key Vault Secrets User for magic-link sign-in. No mail right. |
 | `id-si-mcp` | AcrPull. Log Analytics Reader on the workspace. | None. | Pro database: read only, the sign-in key table refused. |
 | `id-si-updater` | Contributor on the install's resource group and the registry. AcrPull. | `Directory.Read.All`, `GroupMember.Read.All` and `Application.Read.All` -- read only; the last two let it check that the database setup job is still a member of the SQL admin group. It holds no PIM-for-Groups permission: an update takes off any it still has. | Key Vault Secrets Officer and Crypto Officer on the install's vault. Pro database: read, write, `db_ddladmin` and the signed grant procedure, or `db_securityadmin` where signed grants are not on. *(option)* `Application Mail.Send` limited to the sender mailbox, for the licence notice. |
 | `id-si-tagging` | AcrPull. Reader at the collection scope. Log Analytics Reader on the workspace. Monitoring Metrics Publisher and Storage Blob Data Contributor for its own activity rows and log. *(option)* Tag Contributor at the tagging scope. | `ThreatHunting.Read.All`, `User.Read.All`, `Application.Read.All`. *(option)* `Machine.ReadWrite.All`, `CustomSecAttributeAssignment.ReadWrite.All`. | Key Vault Secrets User for the licence. Pro database: read, and insert into the audit trail. |
@@ -7065,14 +7065,16 @@ protection stays on).
    reached with the web identity (Storage Blob Data Contributor on that container only -- never a SAS URL, a
    connection string or a storage key). **Session: at most 8 hours, fixed** (cookie `FixedTime`, 8 hours), HTTPS only.
    **Identity in the app:** the platform hands the app the signed-in person in `X-MS-CLIENT-PRINCIPAL`; the app takes
-   the person's object id, tenant and name from it, reads the person's groups itself over Microsoft Graph
-   (`GroupMember.Read.All`) and decides the role (item 2) -- so access given to a group works the same, and a role is
-   never taken from the browser. The no-access pages offer *Sign in with another account*
+   the person's object id, tenant and name from it, takes the person's groups from the signed token -- and, when the token
+   lists too many, from the members of the named groups the engine reads (an installation that has the web app's own
+   directory lookup on keeps asking Microsoft Graph for them, as before, until a later update removes that lookup) --
+   and decides the role (item 2), so access given to a group works the same, and a role is never taken from the browser. The no-access pages offer *Sign in with another account*
    (`/.auth/logout?post_logout_redirect_uri=/.auth/login/aad`). The platform's protection against forged requests needs
    the browser's referrer on a change, which is why the app sets `Referrer-Policy: same-origin` in this mode (A3).
-   **How an install is switched** (`setup\_shared\SI-BuiltInAuth.ps1`, from the updater's
-   `Invoke-SIUpdaterBuiltInAuthStep`, per installation by the support partner): *plan* reads and names every change;
-   *redirect* adds only the platform's redirect address to the app registration; *apply* writes the secret, the
+   **On by default, for every installation** (`setup\_shared\SI-BuiltInAuth.ps1`): a new installation gets it when its
+   web app is deployed, and every update applies it again and reads it back (`Invoke-SIUpdaterBuiltInAuthStep`) -- there
+   is no setting that keeps an installation without it. An installation already switched is only read back. The switch
+   itself (*plan* and *redirect* remain for diagnostics only): *apply* writes the secret, the
    authConfig with its token store and the token store's right, then switches the web app in one change -- the sign-in
    front container removed, the ingress on the web container's own port 8080, `SI_Web_BuiltInAuth=1` -- after waiting
    until no other change to the web app is in progress (and trying again while Azure answers that one is). Every step
@@ -8001,6 +8003,14 @@ are listed under *What changed or went away* below.
 Pro install) reads your 2.2 files and stores only what differs from the shipped defaults. It prints every item it
 imports and every item it does not import, with the reason. A Pro run reads its configuration from the database
 only, so **a file the importer does not carry over is not used by Pro**.
+
+**Nothing is written to your tenant after the import until it matches 2.2.** When the import carries configuration that
+writes to your tenant (asset tagging, or a ServiceNow close-loop connector), the tagging write switches ("Asset tagging",
+"Asset tagging writes tags", "Asset tagging on a server writes tags") are imported OFF, and a ServiceNow connector is
+imported in plan mode with create and close off -- whatever your 2.2 files said. The import records the parity with 2.2
+as **not compared yet** and prints it. The writes stay off until an admin confirms the open differences: switching a write on
+(in Settings, or arming the ServiceNow connector) asks you to confirm a sentence that names the open differences; until it counts as open, never as 0. The automatic comparison with 2.2 comes in a later version. SecurityInsight's own SQL record of the vulnerabilities is not a tenant
+write and is not affected. An import without such configuration (a new install) is unchanged.
 
 | 2.2 file (shipped default / your file) | What it controls | 3.0 Community | 3.0 Pro: stored as | 3.0 Pro: where you edit it |
 |---|---|---|---|---|
@@ -9780,14 +9790,23 @@ Entra. A mapping only ever raises someone who can already sign in. Every change 
 with the SuperAdmin's name and a reason in the change history, and applies at the person's next page load.
 
 **Groups.** The sign-in token carries the security groups a person is in, so a mapped group applies to its members.
-Someone in more groups than a token can list gets only their own mappings, unless the web app's identity may read group
-membership from Microsoft Graph (the setting `Access:GraphLookup`, with the application permissions GroupMember.Read.All
-and User.ReadBasic.All granted to the web app's identity by an administrator; setup does not grant them).
+Someone in more groups than a token can list still gets the role of a group SecurityInsight names: the engine reads the
+members of exactly those groups (the groups on the Access page and in the departments, and the groups holding a role on
+the sign-in application -- never the whole directory) every 15 minutes, with permissions it already has, and the web app
+reads them from the database. When ANY group named there has no complete read from the last two hours, the person's
+groups are not known: the sign-in says their access may be incomplete -- never a partial list that could give a lower
+role. Where the web app had its own directory lookup before, that live lookup stays the answer for everything it answered
+before -- a person's groups, names and addresses, the people picker and who holds a role on the application -- exactly as
+before (no lower role, no delayed removal); SecurityInsight's own read runs beside it, and a later update removes the lookup. A group added on the Access page is read at the engine's next
+directory read, usually within about 15 minutes. A very large group or application is read over several runs (each run
+goes on where the last stopped). Only the web app's own sign-in application is read: its client id as the updater records
+it from the web app's settings.
 
-**Finding people and groups by name -- from SecurityInsight's own data.** Without `Access:GraphLookup` the people picker
-(Access, Get started, a department's people) searches the names SecurityInsight's **engine** saves, never Microsoft Graph:
-the web app is reachable from the internet, so its identity holds no directory-read permission and makes no directory
-call; it reads the names from the Pro database with its ordinary read right.
+**Finding people and groups by name -- from SecurityInsight's own data.** The people picker (Access, Get started, a
+department's people) searches the names SecurityInsight's **engine** saves: the web app is reachable from the internet, so a
+new installation grants its identity no Microsoft Graph permission; it reads the names from the Pro database with its
+ordinary read right. Where an installation had the web app's own directory lookup before, that lookup still answers the
+picker, as before, until a later update removes it.
 - **The names.** One narrow row per Entra user and group: object id, name, sign-in name, mail, whether the account is
   enabled, guest, and for a group whether it is a security / mail-enabled group and its group types -- nothing else. The
   identity collection records each page of users as it reads them (no extra read; the user records themselves are not
@@ -9795,16 +9814,17 @@ call; it reads the names from the Pro database with its ordinary read right.
   permissions the engine already has (User.Read.All, Group.Read.All).
 - **Unknown is not gone.** A complete read replaces that kind's names, so someone removed from Entra leaves the list; a
   read that failed or stopped part-way removes nothing, and the picker says that the last read did not complete.
-- **The picker.** It shows the names whose name, sign-in name or mail starts with what was typed -- enabled accounts first,
+- **The picker.** It shows the names whose name, sign-in name or mail contains what was typed -- enabled accounts first,
   at most ten -- and a guest by their home address too. Under the box it says *Names from SecurityInsight's last run
-  (time)*. Pasting an object id always works.
+  (time)*. Pasting an object id always works. When the names cannot be read at all, the picker says so -- never "nobody found".
 - **Search the tenant.** Someone newer than the last run is not in the list yet. An Admin can then ask SecurityInsight to
-  search the tenant: the text and a reason go into the audit trail and become one request (no limit on how many, owner 2026-11-17; every request audited). The engine's small background job (every 15 minutes, and between its batches while it runs) looks the name up
+  search the tenant: the text and a reason go into the audit trail and become one request (every request audited). A request for the same text that is still waiting is shared, a text answered in the last two minutes is not asked again, and at most 10 searches a minute per person and 30 a minute in all are taken. The engine's small background job (every 15 minutes, and between its batches while it runs) looks the name up
   in Microsoft Entra -- names starting with the text, at most 20 people and 20 groups, reads only -- and saves what it
   finds; the picker then finds them. The web app starts no job for it.
-- **What needs the directory lookup.** Who holds a role on the sign-in application (shown on Access and Get started) and
-  the group membership of someone in more groups than a token lists still need `Access:GraphLookup`; without it Access
-  shows SecurityInsight's own table and Get started the people added there.
+- **The sign-in application.** Who holds a role on the sign-in application (shown on Access and Get started, used by the
+  automatic Reader and by the one-time move of Entra roles into SecurityInsight's table) and the web addresses it sends
+  people back to are read by the engine for that one application, named by the web app; until the first read they are
+  shown as not known.
 
 **The first SuperAdmin** is whoever holds the SuperAdmin app role. Setup assigns it to the person who runs it, and the
 administrators named in the install get Admin. From there, a SuperAdmin assigns everyone else. A SuperAdmin who holds
@@ -11056,13 +11076,30 @@ an install). No SQL statement is involved: each is an ARM setting.
   A deleted vault and its secrets then cannot be purged before their retention ends (90 days by default) -- and the vault's
   NAME stays taken for those days after a delete (a reinstall with the same names then needs another name or the vault
   recovered). ONE-WAY: Azure never turns purge protection off.
-- **SQL auditing ON** for the install's database server (every database on it), the same model as PIM: a diagnostic setting
+- **SQL auditing ON** for the install's database server (every database on it): a diagnostic setting
   `si-sql-audit` on the master database sends `SQLSecurityAuditEvents` (resource-specific table) to the install's
-  workspace (`SI_WorkspaceResourceId`), the server's auditing setting on with Azure Monitor as target (Azure's default
-  audited groups: successful and failed sign-ins and every batch), and the table's retention RAISED to 90 days (never
+  workspace (`SI_WorkspaceResourceId`), the server's EXTENDED auditing setting on with Azure Monitor as target. **Every
+  sign-in and change by people and other identities is recorded; SecurityInsight's own service traffic is left out.** The
+  audited groups are Azure's defaults (successful and failed sign-ins, every batch) plus the change groups (database role
+  members, database and schema object permissions, database principals, database and schema objects) and the changes to
+  the audit itself; a group the server already audits is kept. ONE filter (`predicateExpression`) leaves out only the
+  BATCH COMPLETED and RPC COMPLETED events of the install's own engine, web and MCP identities -- principal AND action,
+  never the principal alone, so their sign-ins and every rights or schema change they make (support access opened and
+  closed included) stay recorded: `(server_principal_name <> '<engine>' AND ... <web> AND ... <mcp>) OR (action_id <>
+  541934402 AND action_id <> 541934418)`. A managed identity shows in the audit as `<clientId>@<tenantId>`; `action_id`
+  is compared as an integer (the action code's ASCII bytes, little-endian: 'BCM ' and 'RCM '). A filter of another form
+  found on SecurityInsight's server is replaced, and the run says what it replaced. Every other field of the auditing
+  setting is sent back as it was read (a write resets what it leaves out). The names come from the install's identity
+  record and are resolved to client ids on every run (an identity move changes the client id); one that cannot be resolved
+  is simply audited. The identity that installs updates, the database setup identity, the tagging identity and Invardia
+  support are never left out: they make SecurityInsight's schema and permission changes. A server that already sends its
+  audit to another target (another workspace, a storage account, an event hub -- by its rule or by its name alone --, a
+  partner solution, or the auditing setting's own storage endpoint) is left exactly as it is, with the reason
+  said -- no second target, no change to the customer's own feed. The table's retention is RAISED to 90 days (never
   lowered; the table may only appear with the first events -- said, and set by a later check). The Microsoft.Insights
   provider is registered first; Azure's 409 "register Microsoft.Insights" is tried again for 5 minutes, then said plainly.
-  Reversible (the auditing setting put back, the diagnostic setting SI made removed; the retention stays).
+  Reversible (the auditing setting -- its groups and its filter -- put back, the diagnostic setting SI made removed; the
+  retention stays). The groups and the filter are read back after every change.
 
 Every change is READ BACK (tried again a few seconds apart while Azure finishes it).
 
@@ -11074,7 +11111,10 @@ setup: a refusal is one line.
 **Existing installs** -- `setup/Set-SISecurityBaseline.ps1` through the Support app (the pattern below), steps `proof`,
 `registry-admin-off`, `keyvault-purge-protection`, `sql-audit`. The proof also REPORTS (never changes) whether the web
 app holds "Container Apps Jobs Contributor" on the resource group.
-**The updater** changes none of it.
+**The updater** converges two of them on every update run: Key Vault purge protection, and SQL auditing (on where it is
+  off, the groups and the filter to the state above, read back; a foreign audit target left as it is; a failed read of the
+  identities changes no filter that is already set). Neither ever fails or holds the update. The registry's admin user
+  stays a Support-app step.
 
 #### The database setup job `caj-si-dbinit` -- no person needs database admin rights
 

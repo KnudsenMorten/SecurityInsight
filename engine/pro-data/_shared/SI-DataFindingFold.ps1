@@ -171,26 +171,59 @@ function Get-SIDataFoldCarrySql {
         judges it against @c's OWN findings: still evidence (its canonical named again), or back as its own finding when its
         canonical is not in @c. Copies nothing a second time (a fold that failed after it copies nothing again and judges the
         rows on its next run). A database without the carry record: nothing. Answers the rows copied.
+        (3.1.82 #1563) WRITTEN SO IT STARTS FROM THE CARRY. At a large install (620,000 findings) this copy took 3,861 s and 1.68
+        billion page reads with NO carried report for the collection: its plan (Query Store 91255) read every evidence row of every
+        collection (the ISJSON filter estimated at ONE row, 7,254 real) and, for each, looked for a finding of @c with that key --
+        a read of the collection's whole partition per evidence row (no index holds RaFindingKey) -- before it joined the carry
+        record that would have left nothing. Now: no carried report = nothing is read; else (1) the source evidence rows of the
+        carried reports are staged first (#cs, the carry record first), (2) the rows @c holds under their key are found in ONE
+        pass each (its evidence rows; its findings by one hash join over the collection's rows), (3) the same-finding probe
+        seeks by asset per staged row. The rule (Get-SIDataFoldCarryNotHeldSql) and the rows written are the same.
     #>
+    $same = "s.ReportName = c.ReportName AND s.CarriedFrom IS NULL AND ISNULL(s.ConfigurationId, N'') = ISNULL(c.ConfigurationId, N'')`n                  AND (c.ConfigurationId IS NOT NULL OR ISNULL(s.Title, N'') = ISNULL(c.Title, N''))"
     $sqlText = @'
 SET NOCOUNT ON;
 DECLARE @c INT = CONVERT(int, @CollectionId);
 DECLARE @n INT = 0;
+-- (the table's presence is asked first, on its own: a statement that names a table the database does not have is never
+-- compiled -- a database without the carry record answers 0, as before)
 IF OBJECT_ID(N'sidata.CollectionReportCarry') IS NOT NULL
+IF EXISTS (SELECT 1 FROM sidata.CollectionReportCarry AS k0 WHERE k0.CollectionId = @c AND k0.FromCollectionId IS NOT NULL AND k0.FromCollectionId <> @c)
 BEGIN
-    INSERT sidata.FindingEvidence (CollectionId, FindingId, OwnKey, CanonicalKey, RuleId, ReportName, ConfigurationId, Title, Severity, CarriedFrom, MovedAt, RowJson)
-    SELECT @c, e.FindingId, e.OwnKey, e.CanonicalKey, e.RuleId, e.ReportName, e.ConfigurationId, e.Title, e.Severity, ISNULL(e.CarriedFrom, src.CollectionTime), SYSUTCDATETIME(),
-           JSON_MODIFY(JSON_MODIFY(e.RowJson, '$.CollectionId', @c), '$.CarriedFrom', CONVERT(nvarchar(30), ISNULL(e.CarriedFrom, src.CollectionTime), 126))
+    -- (1) the source evidence rows of the reports @c carried -- the carry record first (FORCE ORDER: never the evidence first)
+    -- (the asset as the probe compares it, read once per row; only a row that is JSON is staged and read)
+    SELECT e.EvidenceId, e.FindingId, e.OwnKey, e.CanonicalKey, e.RuleId, e.ReportName, e.ConfigurationId, e.Title, e.Severity,
+           ISNULL(e.CarriedFrom, src.CollectionTime) AS CarriedFrom, e.RowJson,
+           CASE WHEN ISJSON(e.RowJson) = 1 THEN ISNULL(JSON_VALUE(e.RowJson, '$.AssetKey'), N'') END AS AssetKey
+    INTO #cs
     FROM sidata.CollectionReportCarry AS k
     JOIN sidata.Collection AS src ON src.CollectionId = k.FromCollectionId
     JOIN sidata.FindingEvidence AS e ON e.CollectionId = k.FromCollectionId AND e.ReportName = k.ReportName
     WHERE k.CollectionId = @c AND k.FromCollectionId IS NOT NULL AND k.FromCollectionId <> @c AND ISJSON(e.RowJson) = 1
-      {HELD};
+    OPTION (FORCE ORDER);
+    -- (2) the rows @c already holds under their key: its evidence rows, its findings (one hash join over the collection's rows)
+    CREATE TABLE #held (OwnKey NVARCHAR(900) COLLATE DATABASE_DEFAULT NOT NULL);
+    INSERT #held (OwnKey)
+    SELECT c.OwnKey FROM #cs AS c WHERE EXISTS (SELECT 1 FROM sidata.FindingEvidence AS x WHERE x.CollectionId = @c AND x.OwnKey = c.OwnKey);
+    INSERT #held (OwnKey)
+    SELECT DISTINCT c.OwnKey FROM #cs AS c INNER HASH JOIN sidata.Finding AS f ON f.RaFindingKey = c.OwnKey WHERE f.CollectionId = @c;
+    -- (3) the copy: what @c does not hold under its key, nor as the same finding (seeks by asset)
+    INSERT sidata.FindingEvidence (CollectionId, FindingId, OwnKey, CanonicalKey, RuleId, ReportName, ConfigurationId, Title, Severity, CarriedFrom, MovedAt, RowJson)
+    SELECT @c, c.FindingId, c.OwnKey, c.CanonicalKey, c.RuleId, c.ReportName, c.ConfigurationId, c.Title, c.Severity, c.CarriedFrom, SYSUTCDATETIME(),
+           JSON_MODIFY(JSON_MODIFY(c.RowJson, '$.CollectionId', @c), '$.CarriedFrom', CONVERT(nvarchar(30), c.CarriedFrom, 126))
+    FROM #cs AS c
+    WHERE NOT EXISTS (SELECT 1 FROM #held AS h WHERE h.OwnKey = c.OwnKey)
+      AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS s WHERE s.CollectionId = @c AND s.AssetKey = c.AssetKey
+                  AND {SAME})
+      AND NOT (c.AssetKey = N'' AND EXISTS (SELECT 1 FROM sidata.Finding AS s WHERE s.CollectionId = @c AND s.AssetKey IS NULL
+                  AND {SAME}))
+    ORDER BY c.EvidenceId;
     SET @n = @@ROWCOUNT;
+    DROP TABLE #cs, #held;
 END
 SELECT @n;
 '@
-    $sqlText.Replace('{HELD}', (Get-SIDataFoldCarryNotHeldSql -Target '@c'))
+    $sqlText.Replace('{SAME}', $same)
 }
 
 function Get-SIDataFoldCarryNotHeldSql {
@@ -205,6 +238,8 @@ function Get-SIDataFoldCarryNotHeldSql {
             come back as a second finding of the same asset and configuration).
         An exact carry has no row of this run's own (the carry's read-back refuses one), so the rule is the same for both.
         Evidence rows of a NULL report are never carried: the carry record is per report (none exists today).
+        (3.1.82 #1563) The copy (Get-SIDataFoldCarrySql) spells this same rule over its staged rows (#cs: the key probes as one
+        pass each, the asset read once per row); SIv3-DataSyncSlowStatements.Tests.ps1 proves it copies the same rows as this one.
     #>
     param([Parameter(Mandatory)][string]$Target)
     # (3.1.63) the same-finding probe written as the carry's own (SI-DataSync.ps1 Get-SIDataCarrySameFindingSql, 3.1.61) so the

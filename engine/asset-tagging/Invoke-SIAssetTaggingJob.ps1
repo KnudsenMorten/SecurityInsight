@@ -33,6 +33,22 @@ if ($Apply) {
         if ((Resolve-SIDataHealthHold -Channel 'asset-tagging' -Log { param($l, $m) Write-Host ('[asset-tagging] {0}' -f $m) }).Held) { $Apply = [switch]$false }
     } catch { Write-Host ('[asset-tagging] the data health hold could not be checked ({0}) -- tagging runs as configured' -f $_.Exception.Message) }
 }
+# #1560 V1-PARITY-1, THE RUN-TIME CHECK: after a v2.2 import nothing is written to the tenant while the v2.2 import check is
+# open and not confirmed -- whatever SI_Pro_AssetTagging_Apply (at any scope) says. The run goes on REPORT ONLY, said in one
+# line. No Pro database = no v2.2 import there: no check. A check that cannot be made holds (fail closed).
+$pvHeld = $false
+if ($Apply) {
+    $pv = [System.IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-V1Parity.ps1')
+    $pc = [System.IO.Path]::Combine($siRoot, 'engine', 'asset-cmdb', '_shared', 'SI-Connector.ps1')
+    if ((Test-Path -LiteralPath $pv) -and (Test-Path -LiteralPath $pc)) {
+        try {
+            . $pv; . $pc
+            $pvStore = New-SIConnectorRegistryStore
+            $pvHold = Resolve-SIV1ParityHold -Invoke $(if ($pvStore) { $pvStore.Invoke } else { $null }) -What 'asset tagging' -Log { param($l, $m) Write-Host ('[asset-tagging] {0}' -f $m) }
+            if ($pvHold.Held) { $Apply = [switch]$false; $pvHeld = $true }
+        } catch { Write-Host ('[asset-tagging] asset tagging: READ-ONLY this run -- the v2.2 import check could not be made ({0}); nothing is written until it can be' -f $_.Exception.Message); $Apply = [switch]$false; $pvHeld = $true }
+    }
+}
 
 # The run mode is decided HERE, from -Apply only -- a WhatIfMode value copied from a VM config can never turn a
 # container run into a writing one, and never turn a writing one back into a report.
@@ -48,6 +64,7 @@ if (-not $global:LockedYamlFile) { $global:LockedYamlFile = 'AssetTagging.locked
 if (-not $global:CustomYamlFile) { $global:CustomYamlFile = 'AssetTagging.custom.yaml' }
 
 Write-Host ('[asset-tagging] {0}' -f $(if ($Apply) { 'WRITES ON -- tags are set in Defender, Azure and Entra (SI_Pro_AssetTagging_Apply is on)' }
+                                       elseif ($pvHeld) { 'REPORT ONLY -- held: the v2.2 import check is open; nothing is changed, every tag the rules would set is logged' }
                                        else { 'REPORT ONLY -- nothing is changed; every tag the rules would set is logged (turn SI_Pro_AssetTagging_Apply on to write)' }))
 if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_ProAssetTaggingPath)) {
     Write-Host ('[asset-tagging] rules from the SecurityInsight Pro settings database: {0}' -f $global:SI_ProAssetTaggingPath)
@@ -68,7 +85,7 @@ finally {
         $tagStore = $null
         if (Test-Path -LiteralPath $cxHelper) { . $cxHelper; $tagStore = New-SIConnectorRegistryStore }
         if ($tagStore) {
-            $why = if ($Apply) { 'tags set in Defender, Azure and Entra -- each tag, per asset, is in SI_AssetTagActivity_CL' } else { 'report only -- nothing was written; the tags the rules would set are in SI_AssetTagActivity_CL' }
+            $why = if ($Apply) { 'tags set in Defender, Azure and Entra -- each tag, per asset, is in SI_AssetTagActivity_CL' } elseif ($pvHeld) { 'held: the v2.2 import check is open -- nothing was written; the tags the rules would set are in SI_AssetTagActivity_CL' } else { 'report only -- nothing was written; the tags the rules would set are in SI_AssetTagActivity_CL' }
             $row = New-SIConnectorJobRunRecord -Name 'asset-tagging' -Kind 'defender-azure-entra' -RunId $tagRunId -StartedAt $tagStarted -WhatIf (-not [bool]$Apply) `
                        -Outcome $(if ($tagError) { 'failed' } else { 'success' }) -Errors $(if ($tagError) { 1 } else { 0 }) -Why $why -ErrorText $tagError
             $w = Write-SIConnectorRun -Store $tagStore -Record $row

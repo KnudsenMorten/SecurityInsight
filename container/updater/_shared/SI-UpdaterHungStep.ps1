@@ -221,6 +221,14 @@ function Invoke-SIUpdaterHungStepCheck {
 }
 
 # ---- the real seams (the updater's own REST sign-in; nothing here runs in a test that passes its own) ----------------------
+function Stop-SIUpdaterHungExecution {
+    <# Stops ONE execution of caj-si-<Key>: POST .../executions/<name>/stop WITH a JSON body ({}, application/json -- Invoke-SIUpdaterArm
+       serialises it). A body-less POST is answered HTTP 415 and stops nothing (Invardia fleet check 2026-12-05, proven live at EPS
+       and PIM; framework ACA-STUCK-RUN-1). #>
+    param([Parameter(Mandatory)][string]$JobsPath, [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][string]$Execution)
+    Invoke-SIUpdaterArm -Method POST -Path ('{0}/caj-si-{1}/executions/{2}/stop' -f $JobsPath, $Key, $Execution) -ApiVersion '2024-03-01' -Body @{}
+}
+
 function Get-SIUpdaterWorkspaceResourceId {
     <# The install's Log Analytics workspace: SI_WORKSPACE_RESOURCEID of the pipeline runner's job (the updater job does not
        carry it). '' when it cannot be read. -Arm { param($Path) } is the test seam. Never throws. #>
@@ -268,7 +276,7 @@ function Invoke-SIUpdaterHungStepGate {
                         if (-not $rows.Count) { return $null }
                         $v = if ($rows[0] -is [System.Collections.IDictionary]) { $rows[0]['LastUtc'] } else { $rows[0].LastUtc }
                         if ($v -is [DBNull]) { $null } else { $v } } } else { $null }) `
-            -Stop { param($k, $x) Invoke-SIUpdaterArm -Method POST -Path ('{0}/caj-si-{1}/executions/{2}/stop' -f $hgJobs, $k, $x) -ApiVersion '2024-03-01' } `
+            -Stop { param($k, $x) Stop-SIUpdaterHungExecution -JobsPath $hgJobs -Key $k -Execution $x } `
             -ReadStatus { param($k, $x) $e = Invoke-SIUpdaterArm -Path ('{0}/caj-si-{1}/executions/{2}' -f $hgJobs, $k, $x) -ApiVersion '2024-03-01' -AllowNotFound; if ($e) { [string]$e.properties.status } else { 'Gone' } } `
             -Log { param($l, $m) Write-UpdLog $(if ($l -eq 'WARN') { 'WARNING: ' + $m } else { $m }) } `
             -Alert { param($ev) if (Get-Command -Name Send-SIExecutionStoppedAlert -ErrorAction SilentlyContinue) { $null = Send-SIExecutionStoppedAlert -Event $ev } }

@@ -94,24 +94,22 @@ E2EAuth.AddIfEnabled(builder.Services, builder.Configuration, builder.Environmen
 // ---- Roles (#253): Reader < Delegated < Admin < SuperAdmin, as in PIM Manager. The Entra app role gates sign-in; the
 // portal mapping (Admin > Access, cfg.AccessAssignment) raises a signed-in user on top. The effective role and scopes are
 // resolved on every request (the mapping is cached for seconds) and every page and handler checks them server-side.
-builder.Services.Configure<AccessOptions>(builder.Configuration.GetSection(AccessOptions.Section));
-var access = builder.Configuration.GetSection(AccessOptions.Section).Get<AccessOptions>() ?? new AccessOptions();
 builder.Services.AddSingleton<IAccessStore, SqlAccessStore>();
 builder.Services.AddSingleton<IAccessScope, AccessScopeService>();
-if (access.GraphLookup)
-{
-    builder.Services.AddHttpClient<GraphDirectory>();
-    builder.Services.AddSingleton<IGroupMembershipSource>(sp => sp.GetRequiredService<GraphDirectory>());
-    builder.Services.AddSingleton<IDirectoryNames>(sp => sp.GetRequiredService<GraphDirectory>());
-}
-else
-{
-    builder.Services.AddSingleton<NoDirectoryLookup>();
-    builder.Services.AddSingleton<IGroupMembershipSource>(sp => sp.GetRequiredService<NoDirectoryLookup>());
-    // framework GRAPH-PICKER (SECURE-WEB-1): without the web app's own Graph lookup the people picker searches SecurityInsight's
-    // OWN names (sidata.DirectoryName, filled by the engine) with the database reader right -- no Graph call, no directory right
-    builder.Services.AddSingleton<IDirectoryNames>(sp => new SqlDirectoryNames(sp.GetRequiredService<SI.Management.Web.Data.ISqlExecutor>(), sp.GetRequiredService<ILogger<SqlDirectoryNames>>()));
-}
+// PEOPLE-SEARCH-1 (3.1.82, expand-then-contract; framework GRAPH-PICKER under SECURE-WEB-1): the people picker, names, the
+// group overage, the sign-in application's role holders and web addresses come FIRST from SecurityInsight's OWN tables, filled
+// by the engine's scoped read, read with the database reader right. The web app's own Graph lookup stays ONLY as a fallback
+// where Access:GraphLookup is on TODAY, for an answer the scoped read has not completed yet (ScopedFirstDirectory) -- no new
+// right; nothing turns it on. Removed in 3.1.83, decided from the heartbeat's scoped-read field.
+var access = builder.Configuration.GetSection(AccessOptions.Section).Get<AccessOptions>() ?? new AccessOptions();
+if (access.GraphLookup) builder.Services.AddHttpClient<GraphDirectory>();
+builder.Services.AddSingleton(sp => new ScopedFirstDirectory(
+    new SqlGroupMembership(sp.GetRequiredService<SI.Management.Web.Data.ISqlExecutor>(), sp.GetRequiredService<ILogger<SqlGroupMembership>>()),
+    new SqlDirectoryNames(sp.GetRequiredService<SI.Management.Web.Data.ISqlExecutor>(), sp.GetRequiredService<ILogger<SqlDirectoryNames>>()),
+    access.GraphLookup ? sp.GetRequiredService<GraphDirectory>() : null,
+    sp.GetRequiredService<ILogger<ScopedFirstDirectory>>()));
+builder.Services.AddSingleton<IGroupMembershipSource>(sp => sp.GetRequiredService<ScopedFirstDirectory>());
+builder.Services.AddSingleton<IDirectoryNames>(sp => sp.GetRequiredService<ScopedFirstDirectory>());
 // "Search the tenant": an Admin's request the engine runs (Auth/SqlDirectory.cs) -- one row through sidata.DirectorySearchAsk
 builder.Services.AddSingleton(sp => new DirectorySearchRequests(sp.GetRequiredService<SI.Management.Web.Data.ISqlExecutor>(), sp.GetRequiredService<ILogger<DirectorySearchRequests>>()));
 // #999: the sign-in carry-over follows the carry-over at start's one-install rule (Auth/AccessCarryOver.cs)
@@ -517,6 +515,7 @@ builder.Services.AddSingleton(sp => new SI.Management.Web.Updating.OldWebAppRedi
 // CR4 (#654): the guard mode -- the stricter period after a release that changed engine code (header, Guards, halved limits)
 builder.Services.AddSingleton<SI.Management.Web.Guards.GuardModeReader>();
 builder.Services.AddSingleton<InstallRingReader>();
+builder.Services.AddSingleton<SI.Management.Web.Settings.V1ParityReader>();   // #1560 V1-PARITY-1: the import's parity record (the tagging / connector write gate)
 // owner 2026-10-19: the header shows the INSTALLED release (cfg.InstallState EngineFingerprint), not the image's build number
 builder.Services.AddSingleton<SI.Management.Web.Changes.InstalledRelease>();
 builder.Services.AddSingleton<InstallTenantReader>();   // the tenant's name as setup read it from Entra ID (header TENANT)

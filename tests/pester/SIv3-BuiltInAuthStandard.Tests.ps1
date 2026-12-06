@@ -514,7 +514,7 @@ Describe 'the update''s step' {
         }
         [int]$f.Calls.Count | Should -Be 0
     }
-    It 'the updater calls it after the converge with the MCP app''s id and the resource group as the role scope; never for redirect' {
+    It 'the updater calls it after the converge with the MCP app''s id and the resource group as the role scope; redirect is no longer read (apply)' {
         $body = (Get-Command Invoke-SIUpdaterBuiltInAuthStep).Definition
         $body.IndexOf('& $Converge $args1') | Should -BeLessThan $body.IndexOf('& $Standard $sa')
         $src = Get-Content -Raw (Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1')
@@ -529,7 +529,8 @@ Describe 'the update''s step' {
         $script:got.Mode | Should -Be 'apply'
         $script:got.WebResult.State | Should -Be 'applied'
         $null = Invoke-SIUpdaterBuiltInAuthStep -Env @{ SI_Updater_BuiltInAuth = 'redirect'; SI_UPDATER_WEB_APP = 'ca-si-management' } -SubscriptionId 'sub1' -ResourceGroup 'rg1' -Converge $conv -Standard $std -Arm { } -Graph { }
-        $script:n | Should -Be 1
+        $script:n | Should -Be 2
+        $script:got.Mode | Should -Be 'apply'
     }
 }
 

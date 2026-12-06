@@ -373,6 +373,34 @@ function Search-SITenantDirectory {
     [pscustomobject]@{ Users = @($users); Groups = @($groups) }
 }
 
+function Get-SIDirectorySearchRetentionSql {
+    <# Review round 2: "Search the tenant"'s own clean-up -- asker rows older than @days, and ANSWERED requests older than @days
+       with no asker row left; at most @n rows of each per call (bounded; a large backlog goes over several runs). Answers
+       Askers, Requests (rows removed). #>
+    @"
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.DirectorySearchRequest') IS NULL OR OBJECT_ID(N'sidata.DirectorySearchAsker') IS NULL BEGIN SELECT 0 AS Askers, 0 AS Requests; RETURN; END
+DECLARE @cut datetime2(0) = DATEADD(DAY, -CAST(@days AS int), SYSUTCDATETIME()), @a int = 0, @r int = 0;
+DELETE TOP (CAST(@n AS int)) FROM sidata.DirectorySearchAsker WHERE AskedUtc < @cut;
+SET @a = @@ROWCOUNT;
+DELETE TOP (CAST(@n AS int)) q FROM sidata.DirectorySearchRequest AS q
+WHERE q.RequestedUtc < @cut AND q.DoneUtc IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sidata.DirectorySearchAsker AS a WHERE a.RequestId = q.RequestId);
+SET @r = @@ROWCOUNT;
+SELECT @a AS Askers, @r AS Requests;
+"@
+}
+
+function Invoke-SIDirectorySearchRetention {
+    <# The 30-day retention of "Search the tenant"'s rows, once per run of the background job (bounded). Never throws. #>
+    param([scriptblock]$Invoke, [int]$Days = 30, [int]$Batch = 5000)
+    if (-not $Invoke) { return '' }
+    try {
+        $r = @(& $Invoke (Get-SIDirectorySearchRetentionSql) @{ days = [string]$Days; n = [string]$Batch } 'rows' | Where-Object { $_ }) | Select-Object -Last 1
+        $a = [int]"0$(Get-SIDirectoryNameValue $r 'Askers')"; $q = [int]"0$(Get-SIDirectoryNameValue $r 'Requests')"
+        if ($a -or $q) { return ('[directory] the tenant searches'' rows older than {0} days let go: {1} ask(s), {2} answered request(s)' -f $Days, $a, $q) }
+        ''
+    } catch { ('[directory] the tenant searches'' old rows could not be let go this run ({0})' -f (([string]$_.Exception.Message) -split "`n")[0]) }
+}
 function Invoke-SIDirectorySearchRequests {
     <#
         The waiting "Search the tenant" requests (sidata.DirectorySearchRequest), oldest first: each looked up in Graph

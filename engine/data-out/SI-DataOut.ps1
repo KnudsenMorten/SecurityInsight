@@ -1790,7 +1790,8 @@ function Write-SIDataOutCommits {
         if (-not (Get-Command -Name Write-SIConnectorChanges -ErrorAction SilentlyContinue)) { return }
         try {
             $Store = $W.Store
-            $e2 = Write-SIConnectorChanges -Store $Store -Rows (ConvertTo-SIConnectorChangeRows -Changes $rows -ConnectorName ([string]$W.Entry.connector) -RunId $W.RunId -TargetTable $W.Target)
+            $siChgLog = $W.Log
+            $e2 = Write-SIConnectorChanges -Store $Store -Rows (ConvertTo-SIConnectorChangeRows -Changes $rows -ConnectorName ([string]$W.Entry.connector) -RunId $W.RunId -TargetTable $W.Target) -Log { param($l, $m) & $siChgLog $l $m }
             if ($e2 -and -not $W.ChangeWarned) { $W.ChangeWarned = $true; & $W.Log 'WARN' ('{0}: the item change log could not be recorded -- {1}' -f $W.Label, $e2) }
         } catch { if (-not $W.ChangeWarned) { $W.ChangeWarned = $true; & $W.Log 'WARN' ('{0}: the item change log could not be recorded -- {1}' -f $W.Label, $_.Exception.Message) } }
     }

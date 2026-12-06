@@ -506,7 +506,8 @@ function New-SISqlPacingReader {
 
 function Invoke-SISqlPacingHousekeeping {
     <#
-        THE HOUSEKEEPING RULE -- the removal of retired collections ONLY (a support ticket "database at its limit", 2026-10-24:
+        THE HOUSEKEEPING RULE -- the removal of retired collections and (3.1.82 #1564) the connector change log's idle retention
+        ONLY (a support ticket "database at its limit", 2026-10-24:
         the writers' rule below keeps at least a fifth of the pace, and a delete's IO -- ghost cleanup, checkpoint, version
         store -- comes after the statement, so a fifth was still enough to hold data IO at 92-100 %). Housekeeping is
         background work: it GIVES WAY to the database instead of slowing a little.
@@ -630,7 +631,8 @@ function Invoke-SISqlPacing {
         pause, no shrink, State 'normal' (the writers' extra workers come back); 'active' or 'unknown' = the rule as before.
         That applies ONLY inside the data sync's work (Set-SISqlPacingUserAware) and never with -AlwaysPace (the deletes of
         retention) or -Housekeeping: everything else is paced as before, people or not.
-        -Housekeeping (the removal of retired collections ONLY): the housekeeping rule (Invoke-SISqlPacingHousekeeping) --
+        -Housekeeping (the removal of retired collections and, since 3.1.82 #1564, the connector change log's idle retention --
+        Invoke-SIDataIdleConnectorRetention -- ONLY): the housekeeping rule (Invoke-SISqlPacingHousekeeping) --
         wait until the database is calm, never past -DeadlineUtc. Every other writer keeps the rule above.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [long]$LastBatchMs = 0, [scriptblock]$Log, [switch]$Housekeeping, [datetime]$DeadlineUtc = [datetime]::MaxValue,

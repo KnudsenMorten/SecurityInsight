@@ -872,7 +872,8 @@ function Invoke-SIDataSyncCore {
         # ~6,000 s on its finding hashes per collection (the hashes were made even when the full fill was chosen) and carried
         # 4 % of the findings; ~86-96 % of the findings change every run. SI_Data_ChangedSet still drives the phases that do not
         # hash findings (the findings per CI's staging by changed CIs, What changed); the findings per CI's work rows are full too.
-        $result['ViewContext'] = Invoke-SIDataViewContext -Invoke $Invoke -DryRun:$DryRun -Log $Log -PhaseTime $vcPhase
+        # (3.1.82 #1563) the times are read back through the seam they are written with (the settings database)
+        $result['ViewContext'] = Invoke-SIDataViewContext -Invoke $Invoke -DryRun:$DryRun -Log $Log -PhaseTime $vcPhase -PhaseInvoke $vcInvoke
     }
     }
     . $siContextChain

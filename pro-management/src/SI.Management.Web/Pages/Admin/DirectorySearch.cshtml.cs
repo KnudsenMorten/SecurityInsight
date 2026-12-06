@@ -8,8 +8,8 @@ namespace SI.Management.Web.Pages.Admin;
 /// "SEARCH THE TENANT" for the people picker (framework GRAPH-PICKER under SECURE-WEB-1; owner 2026-11-16): a name the picker
 /// did not find in SecurityInsight's own names is looked up by the ENGINE. Admin and up (the /Admin folder, checked again
 /// here); a reason is required; the request is audited (access.directory.search) and written as ONE row through
-/// sidata.DirectorySearchAsk, which checks the text and the reason -- there is no limit on how many (owner 2026-11-17); every
-/// request is its own audit line, and a request the procedure refuses is audited as refused. The web app makes no Graph call and
+/// sidata.DirectorySearchAsk, which checks the text and the reason and applies PEOPLE-SEARCH-1's limits (a pending ask for the same text reused, a text answered in the last 2 minutes not asked again, 10 a minute per person / 30 in all); every
+/// request is its own audit line, and a request the procedure refuses is audited as refused. This request makes no Graph call from the web app and
 /// starts no job: the engine's background job takes the request within about 15 minutes and stores what it finds as names.
 /// JSON only -- the pickers (Access, Get started, a department's people) call it; Status answers the asker's own request only.
 /// </summary>

@@ -60,6 +60,20 @@
 {
     <div class="notice error" role="alert">@Model.Error</div>
 }
+@* the v2.2 import check refused the save: the same change again, with the confirmation that names the open differences *@
+@if (Model.ParityWords is { } pw)
+{
+    <form method="post" asp-page-handler="Save" class="actions" data-v1-parity>
+        <input type="hidden" name="Name" value="@s.Name" />
+        <input type="hidden" name="Scope" value="@Model.Scope" />
+        <input type="hidden" name="ChangeAction" value="@Model.ChangeAction" />
+        <input type="hidden" name="ValueText" value="@Model.ValueText" />
+        <input type="hidden" name="Reason" value="@Model.Reason" />
+        <input type="hidden" name="ReadVersions" value="@Model.ReadVersions" />
+        <label class="set-confirm"><input type="checkbox" name="ParityConfirm" value="@pw" required /> I have seen these differences and want this on anyway: @pw</label>
+        <button type="submit">Save with this confirmation</button>
+    </form>
+}
 
 @if (Model.Diff is { } d)
 {

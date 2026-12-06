@@ -42,6 +42,13 @@
     no module.
 #>
 
+# SUPPORT-SQL-JIT-1 (3.1.82, PIM's security review): the Support app as a direct OWNER of the SQL admin group is standing too
+# (it could add itself back) -- read by the update with its GroupMember.Read.All (setup\_shared\SI-SupportGroupStanding.ps1)
+if (-not (Get-Command -Name Get-SISupportGroupStanding -ErrorAction SilentlyContinue)) {
+    $script:_SISupportGroupStandingLib = [IO.Path]::Combine($PSScriptRoot, 'SI-SupportGroupStanding.ps1')
+    if ([IO.File]::Exists($script:_SISupportGroupStandingLib)) { . $script:_SISupportGroupStandingLib }
+}
+
 function Get-SISupportStandingNames {
     <# PURE. The rows and the one Support-app step this file names. #>
     @{
@@ -155,12 +162,25 @@ function Resolve-SISupportStandingState {
         Returns @{ State (ok | missing | unknown); DbOwner (off | kept | unknown); Group (member | not-member | unknown);
         Applied (the new applied list, or $null = nothing to write); Detail (the heartbeat's words, no command); Lines }.
     #>
-    param($Job, [AllowNull()][object]$Member, [AllowNull()][AllowEmptyString()][string]$Prior = '', [string]$GroupName = 'the SQL admin group', [string]$ResourceGroup = '<resource group>')
+    param($Job, [AllowNull()][object]$Member, [AllowNull()][AllowEmptyString()][string]$Prior = '', [string]$GroupName = 'the SQL admin group', [string]$ResourceGroup = '<resource group>',
+          # SUPPORT-SQL-JIT-1 (3.1.82): the Support app a direct OWNER of the group ($true | $false | $null = not known)
+          [AllowNull()][object]$Owner = $false,
+          # 3.1.82 review A4/B4: whether the Support app's PIM-for-Groups hold (assignments, eligibilities, pending requests) was
+          # READ. The update reads the owners only (it holds no PIM read) -- then the verdict is NEVER 'ok' / "No standing admin":
+          # it says the PIM part was not read (hold 'owners-ok, pim-unread'); the Support-app step reads it
+          [AllowNull()][object]$PimRead = $true)
     $n = Get-SISupportStandingNames
     $lines = New-Object System.Collections.Generic.List[string]
     $db = if ($Job) { [string]$Job.State } else { 'unknown' }
-    $grp = if ($Member -eq $true) { 'member' } elseif ($Member -eq $false) { 'not-member' } else { 'unknown' }
+    $grp = if ($Member -eq $true -or $Owner -eq $true) { 'member' } elseif ($Member -eq $false -and $Owner -eq $false) { 'not-member' } else { 'unknown' }
+    if ($Owner -eq $true) { $lines.Add(('support standing access: the Invardia Support app is a direct OWNER of {0} -- it could add itself back. The update may not change that group (least privilege) -- Invardia support removes the ownership in the install''s Support session: {1} -ResourceGroup {2} (plan first, then -Apply)' -f $GroupName, $n.Step, $ResourceGroup)) }
+    elseif ($null -eq $Owner) { $lines.Add('support standing access: the SQL admin group''s owners could not be read -- checked again at the next update (never read as "not an owner")') }
     $state = if ($db -eq 'off' -and $grp -eq 'not-member') { 'ok' } elseif ($db -eq 'kept' -or $grp -eq 'member') { 'missing' } else { 'unknown' }
+    $hold = ''
+    if ($state -eq 'ok' -and $PimRead -ne $true) {
+        $state = 'unknown'; $hold = 'owners-ok, pim-unread'
+        $lines.Add(('support standing access: no standing db_owner, no membership and no ownership of {0} -- but its PIM-for-Groups part (assignments, eligibilities) was NOT read by the update (it holds no PIM read); the Support-app step reads it: {1} -ResourceGroup {2}' -f $GroupName, $n.Step, $ResourceGroup))
+    }
     switch ($db) {
         'off'   { $lines.Add('support standing access: the Invardia Support app holds no standing db_owner in any product database (the just-in-time path read back first)') }
         'kept'  { $lines.Add(('support standing access: db_owner KEPT where the just-in-time path does not read back yet ({0}) -- it is put in place by the database setup job''s support run, or the support grant install step (Install-SISupportGrantProcedure) in a Support session; the next update takes db_owner off once it reads back' -f $(if ($Job.Why) { $Job.Why } else { 'no reason recorded' }))) }
@@ -176,7 +196,7 @@ function Resolve-SISupportStandingState {
             elseif ($grp -eq 'member') { 'Standing admin remains: db_owner and SQL admin group membership (the just-in-time grant must read back first).' }
             else { 'Standing db_owner remains where the just-in-time grant does not read back yet.' }
         }
-        default   { 'The standing access could not be read fully.' }
+        default   { if ($hold) { 'No standing db_owner, membership or ownership; the PIM-for-Groups part was not read by the update.' } else { 'The standing access could not be read fully.' } }
     }
     # the record ADDS only what is read back as gone; a rollback record is never overwritten
     $p = ConvertFrom-SISupportStandingCutoverText -Text $Prior
@@ -189,7 +209,7 @@ function Resolve-SISupportStandingState {
         $ordered = @(@('db-owner', 'admin-group') | Where-Object { $want.Contains($_) }) + @($want | Where-Object { $_ -notin 'db-owner', 'admin-group' })
         if ($want.Count -ne @($p.Applied).Count) { $applied = $ordered }
     }
-    [pscustomobject]@{ State = $state; DbOwner = $db; Group = $grp; Applied = $applied; Detail = $detail; Lines = $lines.ToArray() }
+    [pscustomobject]@{ State = $state; DbOwner = $db; Group = $grp; Applied = $applied; Detail = $detail; Lines = $lines.ToArray(); Hold = $hold }
 }
 
 function New-SISupportStandingStateValue {
@@ -197,6 +217,8 @@ function New-SISupportStandingStateValue {
     param([Parameter(Mandatory)]$Verdict, [datetime]$NowUtc = [datetime]::UtcNow)
     $o = [ordered]@{ state = [string]$Verdict.State; dbOwner = [string]$Verdict.DbOwner; group = [string]$Verdict.Group
                      checkedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); why = [string]$Verdict.Detail }
+    # 3.1.82 review: the update's partial read says so in the row (never 'ok')
+    if ($Verdict.PSObject.Properties['Hold'] -and "$($Verdict.Hold)".Trim()) { $o['hold'] = [string]$Verdict.Hold }
     $v = ConvertTo-Json -InputObject $o -Compress
     if ($v.Length -gt (Get-SISupportStandingNames).RecordMax) { $o.why = ''; $v = ConvertTo-Json -InputObject $o -Compress }
     $v
@@ -266,11 +288,40 @@ function Invoke-SISupportStandingCheck {
             if ($job -and $Run -and $job.Run -ne $Run) { $job = $null }   # a row of another run is never taken
         }
         $member = if ($Graph) { Test-SISupportStandingMember -Graph $Graph -ClientId $ClientId -GroupId $GroupId } else { $null }
-        $v = Resolve-SISupportStandingState -Job $job -Member $member -Prior (& $val $row 'Cutover') -GroupName $GroupName -ResourceGroup $ResourceGroup
+        # SUPPORT-SQL-JIT-1 (3.1.82): the group's direct owners (the update reads them; the PIM-for-Groups part needs a read the
+        # update does not hold -- the Support-app step reads and removes it)
+        $owner = $null
+        if ($Graph -and "$GroupId".Trim() -and (Get-Command -Name Get-SISupportGroupStanding -ErrorAction SilentlyContinue)) {
+            try {
+                $r = & $Graph 'GET' ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id" -f ([guid]$ClientId).ToString()) $null
+                $sp0 = @($(if ($r -is [System.Collections.IDictionary]) { $r['value'] } elseif ($r -and $r.PSObject.Properties['value']) { $r.value }) | Where-Object { $_ })[0]
+                if (-not $sp0) { $owner = $false }
+                else {
+                    $spId0 = if ($sp0 -is [System.Collections.IDictionary]) { [string]$sp0['id'] } else { [string]$sp0.id }
+                    $gs = Get-SISupportGroupStanding -Graph $Graph -GroupId $GroupId -SpId $spId0 -OwnersOnly
+                    $owner = if ($gs.Known) { [bool]$gs.Owner } else { $null }
+                }
+            } catch { $owner = $null }
+        } elseif (-not $Graph -or -not "$GroupId".Trim()) { $owner = $null }
+        $v = Resolve-SISupportStandingState -Job $job -Member $member -Owner $owner -PimRead $false -Prior (& $val $row 'Cutover') -GroupName $GroupName -ResourceGroup $ResourceGroup
         if ($pre.Count) { $v.Lines = @($pre.ToArray()) + @($v.Lines) }
         $written = New-Object System.Collections.Generic.List[string]
-        $keep = $Recheck -and $v.State -eq 'unknown' -and "$(& $val $row 'StateRow')".Trim()
-        if ($keep) { $v.Lines = @($v.Lines) + @('support standing access: the re-check could not read enough -- nothing is written, the state row keeps what it says') }
+        # 3.1.82 review: the update's partial read (owners + membership, no PIM read) never says ok. A row the Support-app step
+        # wrote from its FULL read (state ok, no hold) stays as it is when this partial read finds nothing standing either --
+        # its own time says when the PIM part was last read; anything else gets the partial verdict (unknown, 'owners-ok, pim-unread')
+        $priorRow = $null; try { $priorRow = ConvertFrom-Json -InputObject "$(& $val $row 'StateRow')" -ErrorAction Stop } catch { $priorRow = $null }
+        $fullOk = $priorRow -and $priorRow.PSObject.Properties['state'] -and "$($priorRow.state)" -eq 'ok' -and -not ($priorRow.PSObject.Properties['hold'] -and "$($priorRow.hold)".Trim())
+        # review round 2: a full read is kept for at most 24 hours -- past that the partial verdict (unknown, owners-ok,
+        # pim-unread) is written, so an old full read never stands for ever
+        $fullAt = [datetime]::MinValue
+        $fullFresh = ("$(& $val $row 'StateRow')" -match '"checkedUtc"\s*:\s*"([^"]+)"') -and [datetime]::TryParse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, ([Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal), [ref]$fullAt) -and (($NowUtc.ToUniversalTime() - $fullAt).TotalHours -le 24) -and (($NowUtc.ToUniversalTime() - $fullAt).TotalHours -ge -1)
+        $keepFull = [bool]("$($v.Hold)".Trim() -and $fullOk -and $fullFresh)
+        # the scoped review: the 24-hour limit holds on the failed-read path too -- a full-read ok row older than that is never
+        # kept by a re-check that could not read; the unknown verdict replaces it
+        $staleOk = $fullOk -and -not $fullFresh
+        $keep = ($Recheck -and $v.State -eq 'unknown' -and -not "$($v.Hold)".Trim() -and "$(& $val $row 'StateRow')".Trim() -and -not $staleOk) -or $keepFull
+        if ($keepFull) { $v.Lines = @($v.Lines) + @(('support standing access: the Support-app step''s full read ({0}) said no standing admin; this update''s read (owners, membership, db_owner) finds none either -- the state row keeps it' -f $(if ("$(& $val $row 'StateRow')" -match '"checkedUtc"\s*:\s*"([^"]+)"') { $Matches[1] } else { 'its time not recorded' }))) }
+        elseif ($keep) { $v.Lines = @($v.Lines) + @('support standing access: the re-check could not read enough -- nothing is written, the state row keeps what it says') }
         else { try { $null = & $Store.Invoke (Get-SISupportStandingWriteSql -Name $n.StateRow) @{ Value = (New-SISupportStandingStateValue -Verdict $v -NowUtc $NowUtc); By = 'caj-si-updater' } 'nonquery'; $written.Add($n.StateRow) } catch { } }
         if ($v.Applied -and -not $keep) {
             try { $null = & $Store.Invoke (Get-SISupportStandingWriteSql -Name $n.CutoverRow) @{ Value = (New-SISupportStandingCutoverValue -Applied @($v.Applied) -NowUtc $NowUtc); By = 'caj-si-updater' } 'nonquery'; $written.Add($n.CutoverRow) } catch { }

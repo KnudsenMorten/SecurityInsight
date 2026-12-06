@@ -22,8 +22,12 @@
                                     ONE-WAY: Azure never turns it off -- -Rollback cannot undo it, and a deleted vault keeps
                                     its name for its retention days (90 by default).
         sql-audit                   SQL auditing ON for the install's database server (every database on it) to the install's
-                                    workspace, table SQLSecurityAuditEvents kept at least 90 days. Reversible (the auditing
-                                    setting put back, the diagnostic setting this script made removed; the retention stays).
+                                    workspace, table SQLSecurityAuditEvents kept at least 90 days. Every sign-in and change by
+                                    people and other identities is recorded; SecurityInsight's own engine / web / MCP service
+                                    traffic is left out (one filter). A server that already audits to another target is left as
+                                    it is. Reversible (the auditing setting -- groups and filter -- put back, the diagnostic
+                                    setting this script made removed; the retention stays). The updater does the same on every
+                                    update.
         web-jobs-start-only         CR8 item 1: the web app gets START-ONLY rights -- "Container Apps Jobs Reader" on the
                                     resource group, "Container Apps Jobs Operator" on every caj-si-* job, and Jobs__ChangeMode=
                                     request (its trigger changes become requests the pipeline runner applies). Its Jobs
@@ -167,9 +171,17 @@ else {
     $aud = & $A 'GET' ('{0}/auditingSettings/default?api-version={1}' -f $sid, $script:SIBaselineSqlApi) $null
     $diags = @(Get-SIBaselineArmList -Arm $A -Path ('{0}/databases/master/providers/Microsoft.Insights/diagnosticSettings?api-version={1}' -f $sid, $script:SIBaselineDiagApi))
     $tbl = $null; try { $tbl = & $A 'GET' ('{0}/tables/{1}?api-version={2}' -f $ws.TrimEnd('/'), $script:SIBaselineAuditTable, $script:SIBaselineLawApi) $null } catch { $tbl = $null }
-    $plan['sql-audit'] = Get-SISqlAuditDecision -Auditing $aud -DiagnosticSettings $diags -Table $tbl -WorkspaceResourceId $ws
+    # #1559: the groups and the filter are read on the EXTENDED setting; the identities left out = the install's own engine /
+    # web / MCP identities, from its identity-names record (read through the Support session), resolved to client ids now
+    $ext = & $A 'GET' ('{0}/extendedAuditingSettings/default?api-version={1}' -f $sid, $script:SIBaselineSqlApi) $null
+    $idn = $null; $idnUnread = $true
+    if ($shape.SqlFqdn -and $shape.Database) { try { $idn = [string](Get-SIBaselineProp (@(& $seams.Sql $shape.SqlFqdn $shape.Database "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'IdentityNames';" ('{0}: read the identity names' -f $Reason) $true | ForEach-Object { $_ }) | Select-Object -First 1) @('Value')); $idnUnread = $false } catch { $idn = $null } }
+    $exr = Get-SISqlAuditExcludedPrincipals -Arm $A -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -IdentityNames $idn -IdentityNamesUnreadable:$idnUnread
+    foreach ($l in @($exr.Lines)) { Write-SIBaselineLine ('{0,-26} read-only: the audit filter -- {1}' -f 'proof', $l) 'DarkGray' }
+    $plan['sql-audit'] = Get-SISqlAuditDecision -Auditing $aud -Extended $ext -DiagnosticSettings $diags -Table $tbl -WorkspaceResourceId $ws -ExcludePrincipals @($exr.Principals)
+    if ($plan['sql-audit'].Action -eq 'scope' -and -not $exr.Complete) { $plan['sql-audit'] = @{ Action = 'keep'; Reason = ('{0} -- NOT changed: the identities to leave out were not all read; run the check again' -f $plan['sql-audit'].Reason) } }
     # "existed": a setting that already sends the audit to the workspace (ours or the customer's) is never removed by -Rollback
-    $ctx['sql'] = @{ ServerId = $sid; Auditing = $aud; Workspace = $ws
+    $ctx['sql'] = @{ ServerId = $sid; Auditing = $(if ($ext) { $ext } else { $aud }); Workspace = $ws; Exclude = @($exr.Principals)
                      DiagnosticExisted = [bool]@($diags | Where-Object { [string](Get-SIBaselineProp $_ @('name')) -eq $script:SIBaselineAuditDiagName -or (Test-SISqlAuditDiagnosticMatch -Setting $_ -WorkspaceResourceId $ws) }).Count }
 }
 # the web app's jobs role (CR8 item 1): start-only first, Jobs Contributor off in a second run
@@ -241,7 +253,7 @@ foreach ($k in $want) {
             'sql-audit' {
                 $s = $ctx['sql']
                 if ([string]$d.Action -eq 'retention') { $x = Set-SILaTableRetention -Arm $A -WorkspaceResourceId $s.Workspace; @{ Ok = $x.Ok; Lines = @($x.Line) } }
-                else { Set-SISqlServerAudit -Arm $A -ServerId $s.ServerId -WorkspaceResourceId $s.Workspace -Sleep $Sleep -SkipDiagnostic:(-not $d.NeedsDiagnostic) }
+                else { Set-SISqlServerAudit -Arm $A -ServerId $s.ServerId -WorkspaceResourceId $s.Workspace -Sleep $Sleep -SkipDiagnostic:(-not $d.NeedsDiagnostic) -ExcludePrincipals @($s.Exclude) }
             }
             'web-jobs-start-only' {
                 $jx = $ctx['jobs']; $dj = $jx.Decision; $lines = New-Object System.Collections.Generic.List[string]; $okAll = $true

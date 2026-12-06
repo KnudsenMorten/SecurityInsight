@@ -747,8 +747,12 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
         $u | Should -Not -Match 'Invoke-SIUpdaterFromCommunity' -Because 'one update client for both editions (PRO-COMMUNITY-SAME)'
         $u | Should -Match '(?s)\$rcInvardia = \(Invoke-SIUpdaterFromInvardia .*?Invoke-SIUpdaterWebAppStepsAfter -Rc \$rcInvardia .*?return \$rcInvardia'
-        $u | Should -Match "ValidateSet\([^)]*'SignInAppOwner', 'WebAppName'(, 'Sizing')?\)" -Because 'the sizing rule''s record (#1510) may follow them'
+        $u | Should -Match "ValidateSet\([^)]*'SignInAppOwner', 'WebAppName'(, 'Sizing')?(, 'WebSignInClientId', 'WebGraphLookup')?\)" -Because 'the sizing rule''s record (#1510) and the web app''s sign-in client id (3.1.82) may follow them'
         Mock Invoke-SIUpdaterWebAppSteps { $script:Calls.Add('STEPS') }
+        # 3.1.82: the built-in sign-in runs on every update (no opt-out) and the web identity's Graph roles are checked --
+        # both reach Azure, so they are stood in for here (their own suites test them)
+        Mock Invoke-SIUpdaterBuiltInAuthStep { $null }
+        Mock Invoke-SIUpdaterWebGraphRolesAfter { $null }
         Mock Write-UpdLog { $script:Logged.Add($m) }
         Invoke-SIUpdaterWebAppStepsAfter -Rc 1 -Env @{} -SubscriptionId 'sub' -ResourceGroup 'rg'
         @($script:Calls) | Should -Not -Contain 'STEPS'

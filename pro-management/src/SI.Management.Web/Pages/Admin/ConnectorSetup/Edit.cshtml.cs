@@ -47,6 +47,8 @@ public sealed class EditModel : PageModel
     public IReadOnlyList<ConnectorRunRow> Runs { get; private set; } = Array.Empty<ConnectorRunRow>();
     public IReadOnlyList<string> Problems { get; private set; } = Array.Empty<string>();
     public bool Checked { get; private set; }
+    /// #1560: the open V1 parity differences, when arming this ServiceNow connector was refused for them (the page then shows the confirmation).
+    public string? ParityWords { get; private set; }
     public string? NameProblem { get; private set; }
 
     public string VersionText => ReadVersion?.ToString(CultureInfo.InvariantCulture) ?? "";
@@ -642,6 +644,19 @@ public sealed class EditModel : PageModel
         var write = Write(action);
         // #903: only one ServiceNow data-out connector can be switched on -- refused when staged, in plain words
         if (await DataOutConflictAsync(write, ct) is { } conflict) { Problems = new[] { conflict }; Checked = true; return Page(); }
+        // #1560 V1-PARITY-1: after a v2.2 import a ServiceNow connector is ARMED (creates / closes for real) only at 0 differences
+        // with v2.2, or with the confirmation that names the open differences (the exact words)
+        if (action == "Set" && SI.Management.Web.Settings.V1Parity.Armed(write.Kind, write.Direction, write.Enabled, write.Mode, write.AllowCreate, write.AllowClose)
+            && !(Current is { } was && SI.Management.Web.Settings.V1Parity.Armed(was.Kind, was.Direction, was.Enabled, was.Mode, was.AllowCreate, was.AllowClose)))
+        {
+            SI.Management.Web.Settings.V1ParityState? parity;
+            try { parity = Svc<SI.Management.Web.Settings.V1ParityReader>() is { } pr ? await pr.ReadAsync(ct) : null; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the V1 parity record could not be read"); Problems = new[] { "Not staged: the V1 parity record could not be read -- try again." }; Checked = true; return Page(); }
+            var confirm = Request.HasFormContentType ? Request.Form[SI.Management.Web.Settings.V1Parity.ConfirmField].LastOrDefault() : null;
+            if (SI.Management.Web.Settings.V1Parity.Check(parity, true, confirm) is { } gate) { ParityWords = SI.Management.Web.Settings.V1Parity.Words(parity!); Problems = new[] { gate }; Checked = true; return Page(); }
+            // the confirmed words travel with the staged change: the connector writer checks them again at commit
+            write = write with { ParityConfirm = confirm };
+        }
         var (c, why) = ChangeService.NewConnector(write);
         if (c is null) { Problems = why; Checked = true; return Page(); }
         await _changes.StageAsync(User, c, ct);

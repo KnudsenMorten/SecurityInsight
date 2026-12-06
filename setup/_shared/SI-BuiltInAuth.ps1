@@ -5,7 +5,9 @@
     sign-in app registration, and the platform signs in with that identity's token as its client assertion (Microsoft's
     Azure-Samples/containerapps-builtinauth-bicep pattern). No client secret exists anywhere.
 
-    INERT BY DEFAULT: nothing here runs unless the updater job says SI_Updater_BuiltInAuth = plan | redirect | apply.
+    ON BY DEFAULT, NO OPT-OUT (3.1.82, SECURE-WEB-1): the updater runs the converge in mode apply on every update
+    (Get-SIBuiltInAuthUpdaterMode) and the guided install runs it right after the web app is deployed. The modes below stay
+    for the converge itself and its diagnostics (Test-SIBuiltInAuthStandard); the updater job's setting no longer picks one.
       plan          read everything, say what would change -- nothing is written
       redirect      the 'one release before the switch' step: the sign-in app registration gets the platform's callback
                     https://<address>/.auth/login/aad/callback (and one per custom host) -- existing redirect URIs are kept
@@ -85,6 +87,14 @@ function ConvertTo-SIBuiltInAuthHashtable {
     $h = [ordered]@{}
     foreach ($p in $Object.PSObject.Properties) { $h[[string]$p.Name] = ConvertTo-SIBuiltInAuthHashtable $p.Value }
     $h
+}
+
+function Get-SIBuiltInAuthUpdaterMode {
+    <# PURE. The mode the UPDATER runs the converge in: ALWAYS apply (3.1.82, framework SECURE-WEB-1: Microsoft's sign-in is on
+       by default for every install and every update, with NO opt-out -- as PIM and EPS). -Value (the job's old setting
+       SI_Updater_BuiltInAuth) is accepted and ignored: off / plan / redirect no longer keep an install without it. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    'apply'
 }
 
 function Get-SIBuiltInAuthMode {

@@ -5,14 +5,19 @@ using Azure.Core;
 
 namespace SI.Management.Web.Auth;
 
+// PEOPLE-SEARCH-1 (3.1.82, EXPAND-THEN-CONTRACT -- Invardia 2026-12-05): every answer below comes FIRST from SecurityInsight's
+// own tables, filled by the engine's scoped read (Auth/SqlDirectory.cs). The web app's own Microsoft Graph lookup
+// (Access:GraphLookup, GraphDirectory) stays ONLY as a FALLBACK where it is on today, for an answer whose scoped data is not
+// complete / fresh yet (ScopedFirstDirectory). It grants no new right: it uses only what the web identity holds today. The
+// lookup and its grants are removed in 3.1.83, decided from the heartbeat's scoped-read field.
+
 /// Settings section "Access".
 public sealed class AccessOptions
 {
     public const string Section = "Access";
-    /// Read group membership (when the token says "too many groups to list") and the names of users and groups from
-    /// Microsoft Graph, as the web app's own identity. Needs the APPLICATION permission GroupMember.Read.All and
-    /// User.ReadBasic.All on that identity -- granted by an administrator; setup does not grant it. Off by default: then
-    /// groups come from the sign-in token only and a name is the one typed on the Access page.
+    /// The web app's OWN Microsoft Graph lookup as a FALLBACK only (3.1.82): used where it is on today and the engine's scoped
+    /// read of that answer is not complete / fresh yet. Needs the APPLICATION permissions the web identity already holds where
+    /// it is on (GroupMember.Read.All, User.ReadBasic.All, Application.Read.All); nothing grants them any more. Removed in 3.1.83.
     public bool GraphLookup { get; set; }
 }
 
@@ -22,14 +27,16 @@ public interface IGroupMembershipSource
     Task<IReadOnlyList<string>?> GroupsOfAsync(string userObjectId, CancellationToken ct);
 }
 
-/// The display name of a user or group, for the Access page. Null = unknown (lookup off or failed).
+/// The display name of a user or group, for the Access page. Null = unknown (not read yet, or the read failed).
 public interface IDirectoryNames
 {
-    /// The web app's OWN Microsoft Graph lookup (Access:GraphLookup on). Group membership, the Entra role holders, the auto
-    /// Reader and the sign-in carry-over need it; the people picker does not (CanSearch).
+    /// A LIVE directory lookup (a test double only since 3.1.82: the product has none -- PEOPLE-SEARCH-1). Nothing in the
+    /// product gates on it any more; the people picker uses CanSearch, the rest checks for a null (unknown) answer.
     bool Enabled { get; }
-    /// The people picker can search: the live directory (Enabled), or SecurityInsight's own names from its last run
-    /// (SqlDirectoryNames, when the Graph lookup is off -- framework GRAPH-PICKER: no Graph call from the web app).
+    /// A person not found was looked for in a LIVE directory (a test double's Enabled, or the Graph fallback where
+    /// Access:GraphLookup is on today) -- a mail-only department person is then external (the meaning IsExternal always had).
+    bool LiveLookup => Enabled;
+    /// The people picker can search: SecurityInsight's own names from its last run (SqlDirectoryNames).
     bool CanSearch => Enabled;
     /// "Search the tenant" is offered: SecurityInsight's engine looks a name up that the picker did not find (SQL names only).
     bool CanAskTenant => false;
@@ -46,6 +53,12 @@ public interface IDirectoryNames
     /// #335: the people picker -- users and groups whose name, mail or sign-in name starts with the text typed (a few of
     /// each). Empty when the lookup is off or fails.
     Task<IReadOnlyList<DirectoryPerson>> SearchAsync(string text, CancellationToken ct) => Task.FromResult<IReadOnlyList<DirectoryPerson>>(Array.Empty<DirectoryPerson>());
+    /// PEOPLE-SEARCH-1 point 3: the picker's search with WHY it could not run -- Unavailable set = the picker answers 503
+    /// "directory-unavailable", never an empty "nobody found".
+    async Task<DirectorySearchAnswer> PeopleSearchAsync(string text, CancellationToken ct) => new(await SearchAsync(text, ct), null);
+    /// PEOPLE-SEARCH-1 2(a): the web app names its OWN sign-in application to the engine (which reads its role holders and
+    /// web addresses for AppRoleHoldersAsync / SignInHostsAsync). Never throws.
+    Task AskSignInAppAsync(string clientId, CancellationToken ct) => Task.CompletedTask;
     /// #446: who holds a role on the enterprise application of this web app (its client id) -- the app role assignments
     /// made in Entra (the installer, the named administrators). Null = unknown (lookup off or failed).
     Task<IReadOnlyList<AppRoleHolder>?> AppRoleHoldersAsync(string clientId, CancellationToken ct) => Task.FromResult<IReadOnlyList<AppRoleHolder>?>(null);
@@ -53,6 +66,9 @@ public interface IDirectoryNames
     /// out) -- one per install that shares the application. Null = unknown (lookup off or failed).
     Task<IReadOnlyList<string>?> SignInHostsAsync(string clientId, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>?>(null);
 }
+
+/// PEOPLE-SEARCH-1 point 3: what the people picker found, or why the directory could not be searched (null = it was searched).
+public sealed record DirectorySearchAnswer(IReadOnlyList<DirectoryPerson> Found, string? Unavailable);
 
 /// A user or group found in the directory: Type "user" | "group", its object id, name and mail (null when it has none);
 /// Guest = a B2B guest user (#765: guests are found and added like members).
@@ -97,6 +113,19 @@ public sealed class NoDirectoryLookup : IGroupMembershipSource, IDirectoryNames
     public bool Enabled => false;
     public Task<IReadOnlyList<string>?> GroupsOfAsync(string userObjectId, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>?>(null);
     public Task<(string Type, string Name)?> NameOfAsync(string objectId, CancellationToken ct) => Task.FromResult<(string, string)?>(null);
+}
+/// <summary>
+/// #999: the web hosts of a sign-in application's redirect addresses (PURE). Until 3.1.82 the web app read them from
+/// Microsoft Graph itself; since PEOPLE-SEARCH-1 the engine reads them (engine\asset-profiling\shared\SI-DirectoryScoped.ps1,
+/// the same rule: hosts only, localhost / loopback left out) and the web app reads sidata.SignInAppHost.
+/// </summary>
+public static class SignInHosts
+{
+    /// PURE. The distinct hosts of these addresses, localhost / loopback left out.
+    public static IReadOnlyList<string> Of(IEnumerable<string?> uris) =>
+        uris.Select(u => Uri.TryCreate(u ?? "", UriKind.Absolute, out var x) ? x.Host.ToLowerInvariant() : null)
+            .Where(h => h is { Length: > 0 } && h != "localhost" && h != "127.0.0.1" && h != "[::1]")
+            .Select(h => h!).Distinct(StringComparer.Ordinal).ToList();
 }
 
 /// <summary>
@@ -268,7 +297,7 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
             if (!res.IsSuccessStatusCode) { _log.LogWarning("the sign-in application could not be read ({Status})", (int)res.StatusCode); return null; }
             using var d = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
             if (!d.RootElement.TryGetProperty("web", out var web) || web.ValueKind != JsonValueKind.Object || !web.TryGetProperty("redirectUris", out var uris)) return Array.Empty<string>();
-            return Hosts(uris.EnumerateArray().Select(u => u.GetString()));
+            return SignInHosts.Of(uris.EnumerateArray().Select(u => u.GetString()));
         }
         catch (Exception ex) when (ex is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException or Azure.Identity.AuthenticationFailedException)
         {
@@ -277,11 +306,6 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
         }
     }
 
-    /// PURE. The distinct hosts of these addresses, localhost / loopback left out.
-    public static IReadOnlyList<string> Hosts(IEnumerable<string?> uris) =>
-        uris.Select(u => Uri.TryCreate(u ?? "", UriKind.Absolute, out var x) ? x.Host.ToLowerInvariant() : null)
-            .Where(h => h is { Length: > 0 } && h != "localhost" && h != "127.0.0.1" && h != "[::1]")
-            .Select(h => h!).Distinct(StringComparer.Ordinal).ToList();
 
     /// An object id: GET /directoryObjects/{id}; a mail address: the user whose mail or sign-in name it is (exactly one).
     public async Task<DirectoryPerson?> FindAsync(string mailOrObjectId, CancellationToken ct)
@@ -355,4 +379,68 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
             return MailMatch.Unavailable;
         }
     }
+}
+
+/// <summary>
+/// PEOPLE-SEARCH-1 EXPAND-THEN-CONTRACT (3.1.82, Invardia 2026-12-05; the scoped review's final form):
+///   * Access:GraphLookup ON at this install today -- EVERY answer comes from the web app's own Graph lookup
+///     (<see cref="GraphDirectory"/>) FIRST and ONLY, exactly as 3.1.81 answered (groups, names, a person, an address, the
+///     picker, the sign-in application's role holders and web addresses) -- no stale window from SecurityInsight's tables.
+///     The engine's scoped read still runs and feeds only the heartbeat's completeness key (ScopedDirectory) until 3.1.83
+///     removes the lookup.
+///   * Lookup OFF (the default, and every new install) -- SecurityInsight's OWN tables only (<see cref="SqlGroupMembership"/>,
+///     <see cref="SqlDirectoryNames"/>); an answer they cannot give stays unknown. No new right anywhere.
+/// </summary>
+public sealed class ScopedFirstDirectory(SqlGroupMembership groups, SqlDirectoryNames names, GraphDirectory? fallback, ILogger<ScopedFirstDirectory> log) : IGroupMembershipSource, IDirectoryNames
+{
+    /// Whether the web app's own Graph lookup is on at this install (Access:GraphLookup).
+    public bool HasFallback => fallback is not null;
+    /// A person not found was looked for in a LIVE directory (the lookup on) -- the meaning IsExternal always had.
+    public bool LiveLookup => fallback is not null;
+    /// As 3.1.81: the live directory with the lookup on; SecurityInsight's names (and "Search the tenant") with it off.
+    public bool Enabled => fallback is not null;
+    public bool CanSearch => true;
+    public bool CanAskTenant => fallback is null;
+    public Task<DirectoryFreshness?> FreshnessAsync(CancellationToken ct) => fallback is null ? names.FreshnessAsync(ct) : Task.FromResult<DirectoryFreshness?>(null);
+    /// The engine's scoped read is asked for in both cases (it feeds the completeness key while the lookup is on).
+    public Task AskSignInAppAsync(string clientId, CancellationToken ct) => names.AskSignInAppAsync(clientId, ct);
+
+    private GraphDirectory? Live(string what)
+    {
+        if (fallback is not null) log.LogDebug("{What}: answered by the web app's own Graph lookup (Access:GraphLookup, removed in 3.1.83)", what);
+        return fallback;
+    }
+
+    /// The group OVERAGE: lookup ON -- the live Graph answer (exactly today's behaviour: no lower role, no delayed removal);
+    /// lookup OFF -- SecurityInsight's tables, and ANY named group not fresh = incomplete (null), never a partial list.
+    public async Task<IReadOnlyList<string>?> GroupsOfAsync(string userObjectId, CancellationToken ct) =>
+        Live("group membership") is { } g ? await g.GroupsOfAsync(userObjectId, ct) : await groups.GroupsOfAsync(userObjectId, ct);
+
+    public async Task<IReadOnlyList<AppRoleHolder>?> AppRoleHoldersAsync(string clientId, CancellationToken ct) =>
+        Live("the sign-in application's role holders") is { } g ? await g.AppRoleHoldersAsync(clientId, ct) : await names.AppRoleHoldersAsync(clientId, ct);
+
+    public async Task<IReadOnlyList<string>?> SignInHostsAsync(string clientId, CancellationToken ct) =>
+        Live("the sign-in application's web addresses") is { } g ? await g.SignInHostsAsync(clientId, ct) : await names.SignInHostsAsync(clientId, ct);
+
+    public async Task<DirectorySearchAnswer> PeopleSearchAsync(string text, CancellationToken ct) =>
+        Live("the people picker") is { } g ? new DirectorySearchAnswer(await g.SearchAsync(text, ct), null) : await names.PeopleSearchAsync(text, ct);
+
+    public async Task<IReadOnlyList<DirectoryPerson>> SearchAsync(string text, CancellationToken ct) => (await PeopleSearchAsync(text, ct)).Found;
+
+    public async Task<(string Type, string Name)?> NameOfAsync(string objectId, CancellationToken ct) =>
+        Live("a name") is { } g ? await g.NameOfAsync(objectId, ct) : (await names.NameOfStateAsync(objectId, ct)).Value;
+
+    public async Task<DirectoryPerson?> FindAsync(string mailOrObjectId, CancellationToken ct) => (await FindWithStateAsync(mailOrObjectId, ct)).Person;
+
+    /// The person and how the answer came (<see cref="FindState"/>): lookup ON -- Graph (found, else not-found, as 3.1.81);
+    /// lookup OFF -- SecurityInsight's names' own state (found | not-found | not-read | failed): the automatic Reader says
+    /// "not checked" / "not read yet" / "not found" from it.
+    public async Task<(DirectoryPerson? Person, string State)> FindWithStateAsync(string mailOrObjectId, CancellationToken ct)
+    {
+        if (Live("a person") is { } g) { var p = await g.FindAsync(mailOrObjectId, ct); return (p, p is null ? FindState.NotFound : FindState.Found); }
+        return await names.FindStateAsync(mailOrObjectId, ct);
+    }
+
+    public async Task<MailMatch> MatchMailAsync(string mail, CancellationToken ct) =>
+        Live("the address lookup") is { } g ? await g.MatchMailAsync(mail, ct) : await names.MatchMailAsync(mail, ct);
 }

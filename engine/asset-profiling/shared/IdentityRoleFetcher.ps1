@@ -1096,6 +1096,9 @@ function Get-SISPAppRoleAssignmentsMany {
     $ids = @(@($ObjectIds) | Where-Object { $_ } | ForEach-Object { [string]$_ } | Select-Object -Unique)
     if ($ids.Count -eq 0) { return $out }
     $reqs = @(foreach ($id in $ids) { @{ Key = $id; Url = ('/servicePrincipals/{0}/appRoleAssignments' -f $id) } })
+    # 3.1.82 release review: a batched read that THROWS is deliberately not caught here. Caught, its principals would be
+    # published with EMPTY permissions (read downstream as removed); thrown, the service-principal source ends NOT
+    # complete (Invoke-Discover), the last good collection stays and the run ends success-partial -- the safe path.
     $read = Invoke-SIGraphBatchGet -Token $Token -Requests $reqs -PostMany $PostMany -Sleep $Sleep -Label 'service principals: application permissions'
     foreach ($id in $ids) {
         $o = $read.Items[$id]
@@ -2621,7 +2624,8 @@ function Get-SIEgIdentityMemoryCap {
        answer as large as the largest one measured in memory (-PerAnswerBytes). At least 1. #>
     param([long]$FreeBytes = -1, [long]$PerAnswerBytes = 0)
     if ($FreeBytes -lt 0 -or $PerAnswerBytes -le 0) { return 0 }
-    [int][Math]::Max(1, [Math]::Floor(($FreeBytes / 2.0) / $PerAnswerBytes))
+    # a very small measured answer and much free memory can say more than a whole number holds: never past it
+    [int][Math]::Min([double][int]::MaxValue, [Math]::Max(1.0, [Math]::Floor(($FreeBytes / 2.0) / $PerAnswerBytes)))
 }
 
 function Invoke-SIEgIdentityQueriesParallel {

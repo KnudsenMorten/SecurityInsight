@@ -12,6 +12,18 @@
     <p>With no connector at all, the close-loop runs the target set in the settings (SI_VulnSync_*), as before.</p>
 </details>
 @foreach (var e in Model.Errors) { <div class="notice error" role="alert">@e</div> }
+@* the v2.2 import check refused switching a close-loop connector on: the same switch again, with the confirmation that names the open differences *@
+@if (Model.ParityWords is { } pw)
+{
+    <form method="post" asp-page-handler="Toggle" class="actions" data-v1-parity>
+        <input type="hidden" name="Name" value="@Model.ParityName" />
+        <input type="hidden" name="ReadVersion" value="@Model.ParityVersion" />
+        <input type="hidden" name="Enable" value="true" />
+        <input type="hidden" name="Reason" value="@Model.Reason" />
+        <label class="set-confirm"><input type="checkbox" name="ParityConfirm" value="@pw" required /> I have seen these differences and want this connector to write anyway: @pw</label>
+        <button type="submit">Switch on with this confirmation</button>
+    </form>
+}
 <section class="card" aria-labelledby="h-snow-route" id="servicenow-one-route">
     <h2 id="h-snow-route">ServiceNow: one route</h2>
     <p>@SI.Management.Web.Pages.Admin.ConnectorSetup.IndexModel.OneRouteText</p>

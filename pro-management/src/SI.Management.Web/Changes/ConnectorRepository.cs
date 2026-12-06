@@ -16,7 +16,11 @@ public sealed record ConnectorRunRow(string ConnectorName, string Kind, string R
 /// One connector change: Set (create / replace by Name) or Reset (remove). ExpectedVersion = the row's RowVersion when it
 /// was read (null = it did not exist then); a write is refused when the row moved on since.
 public sealed record ConnectorWrite(string Name, string Action, string Kind, string Direction, bool Enabled, string Mode, bool AllowCreate, bool AllowClose,
-    string? SettingsJson, string? SecretRefsJson, string? MappingJson, long? ExpectedVersion, string? Reason);
+    string? SettingsJson, string? SecretRefsJson, string? MappingJson, long? ExpectedVersion, string? Reason)
+{
+    /// The v2.2 import check (V1Parity): the words of the open differences an admin confirmed for arming a close-loop connector.
+    public string? ParityConfirm { get; init; }
+}
 
 /// <summary>
 /// THE one class that reads and writes cfg.Connector / cfg.ConnectorRun (sql\si-pro-settings.sql, phase E) -- the C# twin of
@@ -100,6 +104,7 @@ BEGIN
     RETURN;
 END;
 BEGIN TRAN;
+""" + "\n" + SI.Management.Web.Settings.V1Parity.ConnectorGuardSql + "\n" + """
 DECLARE @cur bigint = NULL, @old nvarchar(max) = NULL;
 SELECT @cur = CONVERT(bigint, c.RowVersion),
        @old = (SELECT c.Name, c.Kind, c.Direction, c.Enabled, c.Mode, c.AllowCreate, c.AllowClose, c.SettingsJson, c.SecretRefsJson, c.MappingJson FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
@@ -495,16 +500,50 @@ SELECT N'Saved' AS Outcome;
             if (why.Count > 0) return new WriteResult(WriteStatus.Refused, $"connector {w.Name}: " + string.Join("; ", why));
         }
         if (string.IsNullOrWhiteSpace(by)) return new WriteResult(WriteStatus.Refused, "the signed-in user has no name to record");
+        // THE v2.2 IMPORT CHECK, IN THE ONE CONNECTOR WRITER every path uses (Review & commit of a staged change, Get Started,
+        // the Connectors page's switches): after a v2.2 import a ServiceNow close-loop connector is ARMED only with the
+        // confirmation that names the open differences
+        // The confirmation is RECORDED (the engines' run-time check reads it); the record is read again INSIDE the write's
+        // transaction (V1Parity.GuardSql): a change between this check and the write writes nothing.
+        SI.Management.Web.Settings.V1ParityState? paritySeen = null; string? parityConfirm = null; var parityWasOn = false;
+        if (w.Action != "Reset" && SI.Management.Web.Settings.V1Parity.Armed(w.Kind, w.Direction, w.Enabled, w.Mode, w.AllowCreate, w.AllowClose))
+        {
+            var parity = await new SI.Management.Web.Settings.V1ParityReader(_sql).ReadAsync(ct);
+            paritySeen = parity;
+            if (SI.Management.Web.Settings.V1Parity.Held(parity))
+            {
+                ConnectorRow? cur = null;
+                try { cur = await ReadAsync(w.Name, ct); } catch (Exception ex) when (ex is not OperationCanceledException) { cur = null; }   // not read = treated as not armed: the confirmation is asked
+                var wasArmed = cur is not null && SI.Management.Web.Settings.V1Parity.Armed(cur.Kind, cur.Direction, cur.Enabled, cur.Mode, cur.AllowCreate, cur.AllowClose);
+                if (!wasArmed)
+                {
+                    if (SI.Management.Web.Settings.V1Parity.Check(parity, true, w.ParityConfirm) is { } gate) return new WriteResult(WriteStatus.Refused, $"connector {w.Name}: {gate}");
+                    parityConfirm = SI.Management.Web.Settings.V1Parity.ConfirmationJson(parity!, by, DateTime.UtcNow);
+                }
+                else parityWasOn = true;   // checked again under lock, inside the write
+            }
+        }
         var reason = string.IsNullOrWhiteSpace(w.Reason) ? null : w.Reason.Trim();
         if (reason is { Length: > 400 }) reason = reason[..400];
         var reset = w.Action == "Reset";
-        var rows = await _sql.QueryAsync(WriteSql, new Dictionary<string, object?>
+        var prm = new Dictionary<string, object?>
         {
             ["Name"] = w.Name, ["Action"] = w.Action, ["Kind"] = w.Kind, ["Direction"] = w.Direction, ["Enabled"] = w.Enabled, ["Mode"] = w.Mode,
             ["AllowCreate"] = w.AllowCreate, ["AllowClose"] = w.AllowClose,
             ["SettingsJson"] = reset ? null : Compact(w.SettingsJson), ["SecretRefsJson"] = reset ? null : Compact(w.SecretRefsJson), ["MappingJson"] = reset ? null : Compact(w.MappingJson),
             ["Expected"] = w.ExpectedVersion, ["New"] = reset ? null : DefinitionJson(w), ["By"] = by.Length > 256 ? by[..256] : by, ["Reason"] = reason,
-        }, ct);
+        };
+        SI.Management.Web.Settings.V1Parity.AddGuardParams(prm, paritySeen, parityConfirm, by.Length > 256 ? by[..256] : by, parityWasOn);
+        IReadOnlyList<SqlRow> rows;
+        try { rows = await _sql.QueryAsync(WriteSql, prm, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException && ex.Message.Contains(SI.Management.Web.Settings.V1Parity.ChangedWhileWritten, StringComparison.Ordinal))
+        {
+            return new WriteResult(WriteStatus.Refused, $"connector {w.Name}: not armed -- {SI.Management.Web.Settings.V1Parity.ChangedWhileWritten}; nothing was written -- stage it again");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && paritySeen is not null)
+        {
+            return new WriteResult(WriteStatus.Refused, $"connector {w.Name}: not armed -- the v2.2 import check could not be recorded with it; nothing was written -- try again ({SI.Management.Web.Settings.V1Parity.Plain(ex.Message)})");
+        }
         return (rows.Count > 0 ? rows[0].Str("Outcome") : null) switch
         {
             "Saved" => new WriteResult(WriteStatus.Saved, $"connector {w.Name} " + (reset ? "removed" : "saved")),

@@ -18,7 +18,7 @@
         (Wait-SICutoverObservation) -- never "it looked fine".
       * The SQL server is found from the PRODUCT'S OWN JOBS in the install's resource group (SI_ProSqlServer /
         SI_ProSqlDatabase, the settings the engine uses) -- NEVER by a name pattern (that found a Community server).
-      * An admin group's member list can read back EMPTY from the group side: each identity's memberOf is read too.
+      * An admin group's member list can read back EMPTY from the group side (a ROLE-ASSIGNABLE group): membership is decided from each identity's own side (checkMemberGroups, framework SUPPORT-SQL-JIT-1); the group list is an extra source only.
       * SQL goes ONLY through Invardia's audited Invoke-InvardiaSupportSql; ARM through Invoke-InvardiaSupportArm; Graph
         through Invoke-InvardiaSupportGraph -- all recorded in the customer's audit log. Without a Support session the
         scripts refuse (tests pass their own seams).
@@ -229,7 +229,7 @@ function Get-SIInstallShape {
         EntraAdmin = $(if ($admin) { [pscustomobject]@{ Login = [string](Get-SICutoverProp $admin @('login')); Sid = [string](Get-SICutoverProp $admin @('sid')); Type = [string](Get-SICutoverProp $admin @('principalType')) } } else { $null })
         WorkspaceResourceId = Get-SICutoverEnv -Resources $all -Name 'SI_WorkspaceResourceId'
         KeyVaultName = Get-SICutoverEnv -Resources $all -Name 'SI_KeyVaultName'
-        DbUsers = @(); AdminGroup = $null; AdminGroupMembers = @(); AdminGroupMemberOf = @(); Problems = @()
+        DbUsers = @(); AdminGroup = $null; AdminGroupMembers = @(); AdminGroupMemberOf = @(); AdminGroupUnknown = @(); Problems = @()
     }
 }
 
@@ -244,10 +244,33 @@ FROM sys.database_principals AS p WHERE p.type IN ('E', 'X') ORDER BY p.name;
 '@
 }
 
+function Test-SICutoverMember {
+    <#
+        Is -PrincipalId (a service principal's object id) a member of -GroupId? Asked from the MEMBER's side:
+        POST /directoryObjects/{id}/checkMemberGroups (framework SUPPORT-SQL-JIT-1: on a ROLE-ASSIGNABLE group the group's own
+        /members list can read 0 entries although the member is there). Returns $true / $false; THROWS when the read fails --
+        the caller then says "unknown", never "not a member".
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$GroupId)
+    $r = & $Graph 'POST' ('https://graph.microsoft.com/v1.0/directoryObjects/{0}/checkMemberGroups' -f $PrincipalId) @{ groupIds = @([string]$GroupId) }
+    [bool]@(@(Get-SICutoverProp $r @('value')) | Where-Object { "$_".ToLowerInvariant() -eq "$GroupId".ToLowerInvariant() }).Count
+}
+
+# SUPPORT-SQL-JIT-1 (3.1.82): the Support app's owner / PIM-for-Groups hold on the SQL admin group
+if (-not (Get-Command -Name Get-SISupportGroupStanding -ErrorAction SilentlyContinue)) { $script:_SICutoverGroupStanding = [IO.Path]::Combine($PSScriptRoot, 'SI-SupportGroupStanding.ps1'); if ([IO.File]::Exists($script:_SICutoverGroupStanding)) { . $script:_SICutoverGroupStanding } }
+
 function Add-SIInstallSqlShape {
-    <# The database users + roles (through the audited SQL seam, read-only) and the admin group's members, read from BOTH
-       sides (the group's member list, and each identity's memberOf). Problems are noted on the shape, never thrown. #>
-    param([Parameter(Mandatory)]$Shape, [scriptblock]$Sql, [scriptblock]$Graph, [string]$Reason = 'read the install''s database users')
+    <# The database users + roles (through the audited SQL seam, read-only) and the admin group's members. Membership is
+       DECIDED from the member's side (Test-SICutoverMember, checkMemberGroups) for every install identity and every
+       -Principal (e.g. the Support app: @{ Id; Name }); the group's own member list is only an EXTRA source unioned in (it can
+       read 0 on a role-assignable group -- framework SUPPORT-SQL-JIT-1), never the one that says "not a member".
+         AdminGroupMembers   every member found: @{ Id; Name; Source = 'member side' | 'group list' }
+         AdminGroupMemberOf  the names of the install identities / principals the member side read as members
+         AdminGroupUnknown   the names whose member-side read failed (unknown -- never counted as "not a member")
+       Problems are noted on the shape, never thrown. #>
+    param([Parameter(Mandatory)]$Shape, [scriptblock]$Sql, [scriptblock]$Graph, [string]$Reason = 'read the install''s database users', [object[]]$Principal = @(),
+          # the moment the expiry of an install identity's PIM-for-Groups membership is judged against (Invardia 2026-12-04)
+          [datetime]$NowUtc = [datetime]::UtcNow)
     if ($Sql -and $Shape.SqlFqdn -and $Shape.Database) {
         try {
             $rows = @(& $Sql $Shape.SqlFqdn $Shape.Database (Get-SIDbUsersSql) $Reason $true | ForEach-Object { $_ })
@@ -259,17 +282,52 @@ function Add-SIInstallSqlShape {
         $gid = $Shape.EntraAdmin.Sid
         try {
             $Shape.AdminGroup = & $Graph 'GET' ('https://graph.microsoft.com/v1.0/groups/{0}?$select=id,displayName,isAssignableToRole' -f $gid) $null
-            $mem = & $Graph 'GET' ('https://graph.microsoft.com/v1.0/groups/{0}/members?$select=id,displayName' -f $gid) $null
-            $Shape.AdminGroupMembers = @(@(Get-SICutoverProp $mem @('value')) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Id = [string]$_.id; Name = [string]$_.displayName } })
         } catch { $Shape.Problems = @($Shape.Problems) + @(('the SQL admin group could not be read: {0}' -f $_.Exception.Message)) }
-        # the identity side: a member list can read back EMPTY when the reader may not list other apps' objects
-        $Shape.AdminGroupMemberOf = @(foreach ($i in @($Shape.Identities)) {
-            if (-not $i.PrincipalId) { continue }
+        $members = [System.Collections.Generic.List[object]]::new()
+        $seen = @{}
+        $add = { param($id, $name, $src) $k = "$id".ToLowerInvariant(); if ($k -and -not $seen.ContainsKey($k)) { $seen[$k] = $true; $members.Add([pscustomobject]@{ Id = [string]$id; Name = [string]$name; Source = $src }) } }
+        # DECIDING: the member's side, for every install identity and every -Principal (checkMemberGroups)
+        $yes = [System.Collections.Generic.List[string]]::new(); $unknown = [System.Collections.Generic.List[string]]::new()
+        $ask = @(@($Shape.Identities) | Where-Object { $_ -and $_.PrincipalId } | ForEach-Object { [pscustomobject]@{ Id = [string]$_.PrincipalId; Name = [string]$_.Name } }) +
+               @(@($Principal) | Where-Object { $_ -and (Get-SICutoverProp $_ @('Id')) } | ForEach-Object { [pscustomobject]@{ Id = [string](Get-SICutoverProp $_ @('Id')); Name = [string](Get-SICutoverProp $_ @('Name')) } })
+        foreach ($i in $ask) {
             try {
-                $mo = & $Graph 'GET' ('https://graph.microsoft.com/v1.0/servicePrincipals/{0}/memberOf?$select=id,displayName' -f $i.PrincipalId) $null
-                if (@(@(Get-SICutoverProp $mo @('value')) | Where-Object { $_ -and [string]$_.id -eq $gid }).Count) { $i.Name }
-            } catch { $Shape.Problems = @($Shape.Problems) + @(('memberOf of {0} could not be read: {1}' -f $i.Name, $_.Exception.Message)) }
-        })
+                if (Test-SICutoverMember -Graph $Graph -PrincipalId $i.Id -GroupId $gid) { $yes.Add($i.Name); & $add $i.Id $i.Name 'member side' }
+            } catch {
+                $unknown.Add($i.Name)
+                $Shape.Problems = @($Shape.Problems) + @(('the SQL admin group membership of {0} could not be read from its side (unknown, not "not a member"): {1}' -f $i.Name, $_.Exception.Message))
+            }
+        }
+        # EXTRA only: the group's own list (it can read 0 on a role-assignable group -- a member it names still counts)
+        try {
+            $mem = & $Graph 'GET' ('https://graph.microsoft.com/v1.0/groups/{0}/members?$select=id,displayName' -f $gid) $null
+            foreach ($m in @(@(Get-SICutoverProp $mem @('value')) | Where-Object { $_ })) { & $add ([string](Get-SICutoverProp $m @('id'))) ([string](Get-SICutoverProp $m @('displayName'))) 'group list' }
+        } catch { $Shape.Problems = @($Shape.Problems) + @(('the SQL admin group''s own member list could not be read (the member side decides): {0}' -f $_.Exception.Message)) }
+        $Shape.AdminGroupMembers = $members.ToArray()
+        $Shape.AdminGroupMemberOf = $yes.ToArray()
+        $Shape | Add-Member -NotePropertyName AdminGroupUnknown -NotePropertyValue $unknown.ToArray() -Force
+        # SUPPORT-SQL-JIT-1 (3.1.82, PIM's security review): every -Principal's (the Support app's) hold on the group BEYOND a
+        # membership -- a direct owner, a PIM-for-Groups assignment / eligibility (setup\_shared\SI-SupportGroupStanding.ps1);
+        # not readable = unknown, never clean
+        $hold = [ordered]@{}
+        if (Get-Command -Name Get-SISupportGroupStanding -ErrorAction SilentlyContinue) {
+            foreach ($pr in @(@($Principal) | Where-Object { $_ -and (Get-SICutoverProp $_ @('Id')) })) {
+                $hs = Get-SISupportGroupStanding -Graph $Graph -GroupId $gid -SpId ([string](Get-SICutoverProp $pr @('Id')))
+                $hold[[string](Get-SICutoverProp $pr @('Name'))] = $hs
+                if (-not $hs.Known) { $Shape.Problems = @($Shape.Problems) + @(('the owner / PIM-for-Groups hold of {0} on the SQL admin group could not be read (unknown): {1}' -f (Get-SICutoverProp $pr @('Name')), (@($hs.Unread) -join '; '))) }
+            }
+        }
+        $Shape | Add-Member -NotePropertyName AdminGroupHold -NotePropertyValue $hold -Force
+        # Invardia 2026-12-04 (seen live: a database setup job membership ending 2027-04-05): an INSTALL identity's PIM-for-Groups
+        # membership of the group that ends within 30 days -- ONE plain Support-app step line each (make it permanent)
+        $expiring = [System.Collections.Generic.List[string]]::new()
+        if (Get-Command -Name Get-SISupportGroupMembershipExpiry -ErrorAction SilentlyContinue) {
+            foreach ($i in @(@($Shape.Identities) | Where-Object { $_ -and $_.PrincipalId })) {
+                $x = Get-SISupportGroupMembershipExpiry -Graph $Graph -GroupId $gid -PrincipalId ([string]$i.PrincipalId) -Name ([string]$i.Name) -NowUtc $NowUtc -GroupName $(if ($Shape.AdminGroup) { [string]$Shape.AdminGroup.displayName } else { 'the SQL admin group' })
+                if ($x.Line) { $expiring.Add($x.Line) }
+            }
+        }
+        $Shape | Add-Member -NotePropertyName AdminGroupExpiring -NotePropertyValue $expiring.ToArray() -Force
     }
     $Shape
 }
@@ -287,9 +345,19 @@ function Format-SIInstallShape {
     if ($Shape.EntraAdmin) { $l.Add(('Entra admin    : {0} ({1}, {2})' -f $Shape.EntraAdmin.Login, $Shape.EntraAdmin.Type, $Shape.EntraAdmin.Sid)) }
     foreach ($u in @($Shape.DbUsers)) { $l.Add(('database user  : {0}  client {1}  roles {2}' -f $u.Name, $u.ClientId, $(if (@($u.Roles).Count) { @($u.Roles) -join ', ' } else { '(none)' }))) }
     if ($Shape.AdminGroup) {
-        $l.Add(('admin group    : {0} -- members (group side): {1}; identities that are members (their memberOf): {2}' -f [string]$Shape.AdminGroup.displayName,
-            $(if (@($Shape.AdminGroupMembers).Count) { (@($Shape.AdminGroupMembers) | ForEach-Object { $_.Name }) -join ', ' } else { '(none read)' }),
-            $(if (@($Shape.AdminGroupMemberOf).Count) { @($Shape.AdminGroupMemberOf) -join ', ' } else { '(none)' })))
+        $unk = if ($Shape.PSObject.Properties['AdminGroupUnknown']) { @($Shape.AdminGroupUnknown | Where-Object { $_ }) } else { @() }
+        $l.Add(('admin group    : {0} -- identities that are members (read from their side, checkMemberGroups): {1}; all members found: {2}{3}' -f [string]$Shape.AdminGroup.displayName,
+            $(if (@($Shape.AdminGroupMemberOf).Count) { @($Shape.AdminGroupMemberOf) -join ', ' } else { '(none)' }),
+            $(if (@($Shape.AdminGroupMembers).Count) { (@($Shape.AdminGroupMembers) | ForEach-Object { '{0} ({1})' -f $_.Name, $(if ($_.PSObject.Properties['Source']) { $_.Source } else { 'group list' }) }) -join ', ' } else { '(none read)' }),
+            $(if ($unk.Count) { '; NOT KNOWN (their side could not be read): ' + ($unk -join ', ') } else { '' })))
+        foreach ($x in @($(if ($Shape.PSObject.Properties['AdminGroupExpiring']) { $Shape.AdminGroupExpiring }) | Where-Object { $_ })) { $l.Add(('admin group    : {0}' -f $x)) }
+        # SUPPORT-SQL-JIT-1 (3.1.82): the Support app's hold on the group beyond a membership (owner / PIM assignment / eligibility)
+        if ($Shape.PSObject.Properties['AdminGroupHold'] -and $Shape.AdminGroupHold) {
+            foreach ($k in @($Shape.AdminGroupHold.Keys)) {
+                $hs = $Shape.AdminGroupHold[$k]
+                $l.Add(('admin group hold: {0} -- {1}' -f $k, $(if (-not $hs.Known) { 'NOT KNOWN (' + (@($hs.Unread) -join '; ') + ')' } elseif (@($hs.Standing).Count) { (@($hs.Standing | ForEach-Object { if ($_.Kind -eq 'owner') { 'DIRECT OWNER' } elseif ($_.Kind -eq 'eligibility') { 'PIM ELIGIBLE (' + $_.AccessId + ')' } elseif ($_.Kind -like 'pending-*') { 'PIM REQUEST PENDING (' + $_.AccessId + ')' } else { 'PIM ASSIGNMENT without end or over 8 hours (' + $_.AccessId + ')' } }) -join ', ') } else { 'no owner, no PIM-for-Groups assignment or eligibility (read)' })))
+            }
+        }
     }
     if ($Shape.WorkspaceResourceId) { $l.Add(('workspace      : {0}' -f ($Shape.WorkspaceResourceId -split '/')[-1])) }
     if ($Shape.KeyVaultName) { $l.Add(('key vault      : {0}' -f $Shape.KeyVaultName)) }

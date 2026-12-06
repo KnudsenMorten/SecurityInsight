@@ -196,7 +196,8 @@ Describe '(a) the risk analysis scale-out wait shows the query slices of the run
     }
     It 'the wiring: the producer passes the workers'' records and writes the step''s progress record' {
         $ra = [IO.File]::ReadAllText((Join-Path $script:Root 'engine\risk-analysis\Invoke-RiskAnalysis.ps1'))
-        $ra | Should -Match ([regex]::Escape('-SliceProgress { param($open) Get-RAScaleOutSliceProgress -Rows (Get-RAWorkerSliceRows -Stream $script:RAStream -SinceUtc $__soSince) -OpenReports $open }'))
+        # #1557: and the executions holding the open items (a dead attempt's record is not counted)
+        $ra | Should -Match ([regex]::Escape('-SliceProgress { param($open, $workers) Get-RAScaleOutSliceProgress -Rows (Get-RAWorkerSliceRows -Stream $script:RAStream -SinceUtc $__soSince) -OpenReports $open -Workers @($workers) }'))
         $ra | Should -Match ([regex]::Escape('-OnProgress { param($rd, $rn, $sd, $st) Write-RAStepProgressRow -Stream $script:RAStream -Phase'))
         $s = [IO.File]::ReadAllText((Join-Path $script:Root 'engine\risk-analysis\_shared\RA-SqlStream.ps1'))
         $s | Should -Match ([regex]::Escape("Get-SIStepProgressRows -Invoke `$Stream.Invoke -Job (Get-RAStepPhaseJob -Stream `$Stream) -SinceUtc `$SinceUtc -PhasePrefix 'report '"))

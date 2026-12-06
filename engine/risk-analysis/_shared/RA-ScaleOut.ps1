@@ -579,6 +579,24 @@ function Get-RAScaleOutStarted {
     $out
 }
 
+function Get-RAScaleOutOpenWorkers {
+    <# #1557 PURE. The executions holding the run's open items now: the worker of each started mark (-Started, item -> worker,
+       Get-RAScaleOutStarted) whose item has no marker yet. A started item whose worker is not known makes the answer EMPTY
+       (then no record is left out: Get-RAScaleOutSliceProgress counts every record, as before). #>
+    param([hashtable]$Started = @{}, [object[]]$Markers = @())
+    $marked = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($mk in @($Markers)) { if ($null -ne $mk -and $null -ne $mk.Part) { [void]$marked.Add([int]$mk.Part) } }
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in @($Started.Keys)) {
+        if ($marked.Contains([int]$k)) { continue }
+        $w = [string]$Started[$k]
+        if (-not $w) { return @() }
+        $out.Add($w)
+    }
+    # (PS-LIST-1: the names go out one by one, never as one array wrapped in another)
+    return $out.ToArray()
+}
+
 function Format-RAScaleOutProgress {
     <# PURE. One progress line: done / failed / started / waiting of the run's items. #1180: -SlicesDone / -SlicesTotal (the
        query slices of the reports still running, when known) are added to it: one large report no longer holds the line
@@ -619,16 +637,26 @@ function Get-RAScaleOutSliceProgress {
         #1274: and LastUtc -- the newest time a running report's record moved (its worker's beat: a report in a long recovery
         writes its record again while it asks advanced hunting, with the same done / total), $null when no row carries one.
         Done / Total are counted exactly as before; a record with a beat but no count gives Done / Total -1.
+        #1557: -Workers = the executions now holding the open items (their started marks; Get-RAScaleOutOpenWorkers). A record
+        written by any OTHER execution is an earlier attempt's whose worker died (out of memory, stopped): it is not counted --
+        live 2026-12-03/04 such a record (0 of 2) kept "232 of 236" from ever reaching 236. Not given / empty = every record
+        counts (as before); a record without an execution counts.
     #>
-    param([object[]]$Rows = @(), [string[]]$OpenReports = @())
+    param([object[]]$Rows = @(), [string[]]$OpenReports = @(), [string[]]$Workers = @())
     $open = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($r in @($OpenReports)) { if ("$r") { [void]$open.Add([string]$r) } }
+    $live = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($w in @($Workers)) { if ("$w") { [void]$live.Add([string]$w) } }
     $d = 0L; $t = 0L; $n = 0; $beat = $null
     foreach ($r in @($Rows)) {
         if ($null -eq $r) { continue }
         $ph = [string]$r.Phase
         if (-not $ph.StartsWith('report ', [StringComparison]::Ordinal)) { continue }
         if (-not $open.Contains($ph.Substring(7))) { continue }
+        if ($live.Count -gt 0) {
+            $ex = ''; try { $ex = if ($r -is [System.Collections.IDictionary]) { [string]$r['Execution'] } elseif ($r.PSObject.Properties['Execution']) { [string]$r.Execution } else { '' } } catch { $ex = '' }
+            if ($ex -and -not $live.Contains($ex)) { continue }
+        }
         # #1274: the worker's beat (a row without the field -- an older reader -- has none)
         $lu = $null; try { $lu = if ($r -is [System.Collections.IDictionary]) { $r['LastUtc'] } elseif ($r.PSObject.Properties['LastUtc']) { $r.LastUtc } else { $null } } catch { $lu = $null }
         if ($lu -is [datetime]) { $lu = ([datetime]$lu).ToUniversalTime(); if ($null -eq $beat -or $lu -gt $beat) { $beat = $lu } }
@@ -685,7 +713,8 @@ function Wait-RAScaleOutItems {
             $sd = -1L; $st = -1L; $beat = $null
             if ($SliceProgress) {
                 try {
-                    $sp = & $SliceProgress @(Get-RAScaleOutOpenReports -Manifest $Manifest -Markers $markers)
+                    # #1557: and the executions holding the open items, so a dead attempt's record is not counted
+                    $sp = & $SliceProgress @(Get-RAScaleOutOpenReports -Manifest $Manifest -Markers $markers) @(Get-RAScaleOutOpenWorkers -Started $started -Markers $markers)
                     if ($sp) {
                         $sd = [long]$sp.Done; $st = [long]$sp.Total
                         # #1274: when a running report's worker record last moved (none: $null)

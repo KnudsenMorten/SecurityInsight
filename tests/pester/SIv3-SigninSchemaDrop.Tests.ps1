@@ -228,13 +228,13 @@ Describe 'the updater''s side: only where the web app reads back switched' {
 Describe 'the built-in sign-in step calls it ONLY after a switch that read back, next to the key-ring move' {
     BeforeEach { $script:Lines.Clear(); $global:SI_UpdaterFailures = $null }
     AfterAll { $global:SI_UpdaterFailures = $null }
-    It 'off, plan, a failed or rolled-back apply: never called; apply applied / in-place: called with the web app''s id; its line is information -- no warning, no support step' {
+    It 'a failed or rolled-back apply (whatever the old job setting says): never called; apply applied / in-place: called with the web app''s id; its line is information -- no warning, no support step' {
         $script:sdCalls = New-Object System.Collections.Generic.List[object]
         # (a Support text from an older drop function is ignored too: the step never records one)
         $script:sdAnswer = [pscustomobject]@{ State = 'refused'; Line = 'the earlier sign-in''s database tables are still there (x) -- the update goes on; the next update tries again'; Support = 'an old support text' }
         $sd = { param($a) $script:sdCalls.Add($a); $script:sdAnswer }
         $e = @{ SI_UPDATER_WEB_APP = 'ca-si-management' }
-        foreach ($case in @(@{ Mode = 'plan'; State = 'in-place'; Ok = $true }, @{ Mode = 'apply'; State = 'failed'; Ok = $false }, @{ Mode = 'apply'; State = 'rolled-back'; Ok = $false })) {
+        foreach ($case in @(@{ Mode = 'plan'; State = 'failed'; Ok = $false }, @{ Mode = 'apply'; State = 'failed'; Ok = $false }, @{ Mode = 'apply'; State = 'rolled-back'; Ok = $false })) {
             $st = $case.State; $ok = $case.Ok
             $conv = { param($a) [pscustomobject]@{ Ok = $ok; State = $st; Lines = @() } }.GetNewClosure()
             $null = Invoke-SIUpdaterBuiltInAuthStep -Env ($e + @{ SI_Updater_BuiltInAuth = $case.Mode }) -SubscriptionId 's' -ResourceGroup 'rg' -Converge $conv -Arm { } -Graph { } -SigninDrop $sd -Standard { param($a) $null } -SIRoot $script:SIRoot

@@ -36,10 +36,19 @@ public sealed class AutoReader(IAccessStore access, IDirectoryNames directory, I
     private async Task<(RecipientAccess Access, DirectoryPerson? Person)> ResolveAsync(string address, CancellationToken ct)
     {
         address = (address ?? "").Trim();
-        if (!directory.Enabled) return (new RecipientAccess(address, "unknown", "not checked -- the directory lookup is off (Access:GraphLookup)"), null);
+        if (!directory.CanSearch) return (new RecipientAccess(address, "unknown", "not checked -- SecurityInsight's names are not available"), null);
         DirectoryPerson? p;
-        try { p = await directory.FindAsync(address, ct); }
+        var state = FindState.Found;
+        try
+        {
+            if (directory is ScopedFirstDirectory sf) (p, state) = await sf.FindWithStateAsync(address, ct);
+            else { p = await directory.FindAsync(address, ct); state = p is null ? FindState.NotFound : FindState.Found; }
+        }
         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogInformation(ex, "auto-Reader: lookup of a recipient failed"); return (new RecipientAccess(address, "unknown", "not checked -- the directory could not be read"), null); }
+        // the scoped review: "not found in Entra ID" ONLY when the names truly answered not found -- a failed read is "not
+        // checked", no read yet is "not read yet"
+        if (p is null && state == FindState.Failed) return (new RecipientAccess(address, "unknown", "not checked -- SecurityInsight's names could not be read"), null);
+        if (p is null && state == FindState.NotRead) return (new RecipientAccess(address, "unknown", "not read yet -- SecurityInsight's engine has not read the names yet"), null);
         if (p is null) return (new RecipientAccess(address, "not-found", "not found in Entra ID (an outside address cannot sign in)"), null);
         if (p.Type.Equals("group", StringComparison.OrdinalIgnoreCase)) return (new RecipientAccess(address, "group", "a group -- its members need their own role"), null);
         var mapped = (await access.ListAsync(ct)).FirstOrDefault(x => x.PrincipalType == AccessAssignment.User && x.PrincipalId.Equals(p.ObjectId, StringComparison.OrdinalIgnoreCase));

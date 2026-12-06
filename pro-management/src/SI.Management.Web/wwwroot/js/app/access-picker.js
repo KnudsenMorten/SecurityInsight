@@ -38,10 +38,17 @@ export function initAccessPicker(root) {
     close();
   }
 
-  function render(found) {
+  // PEOPLE-SEARCH-1 point 3: a 503 "directory-unavailable" is said as such -- never "nobody found"
+  function render(found, unavailable) {
     items = found;
     list.textContent = "";
-    if (!found.length) {
+    if (unavailable) {
+      var na = document.createElement("li");
+      na.className = "picker-none";
+      na.setAttribute("data-directory-unavailable", "");
+      na.textContent = "Directory unavailable -- " + unavailable + ". This is not \"nobody found\".";
+      list.appendChild(na);
+    } else if (!found.length) {
       var none = document.createElement("li");
       none.className = "picker-none";
       none.textContent = "No person or group found";
@@ -69,9 +76,13 @@ export function initAccessPicker(root) {
     timer = window.setTimeout(function () {
       var mine = ++seq;
       fetch(url + "&q=" + encodeURIComponent(q), { headers: { Accept: "application/json" }, credentials: "same-origin" })
-        .then(function (r) { return r.ok ? r.json() : []; })
-        .then(function (found) { if (mine === seq) { render(found || []); } })
-        .catch(function () { if (mine === seq) { render([]); } });
+        .then(function (r) {
+          if (r.status === 503) { return r.json().then(function (j) { return { unavailable: (j && j.error) || "the directory is not available" }; }, function () { return { unavailable: "the directory is not available" }; }); }
+          if (!r.ok) { return { unavailable: "the search did not run (" + r.status + ")" }; }
+          return r.json();
+        })
+        .then(function (found) { if (mine === seq) { if (found && found.unavailable) { render([], found.unavailable); } else { render(found || []); } } })
+        .catch(function () { if (mine === seq) { render([], "the directory is not available"); } });
     }, 250);
   });
 

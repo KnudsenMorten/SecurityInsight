@@ -1,5 +1,24 @@
 # What's new in SecurityInsight
 
+## 3.1.82 · 2026-12-05 · Feature update
+
+Microsoft's sign-in protects every web app, SQL auditing records who made what change, and a Risk Analysis report no longer splits without end: a slice refused as too large that cannot be made smaller is named, and the report says NOT COMPLETE.
+
+### New features
+
+- **Microsoft's sign-in on every installation** - Microsoft's built-in sign-in is turned on for every new installation and at every update, with no switch to keep it off. Installations that had turned it off will now see Microsoft's sign-in page.
+- **SQL auditing records who changed what** - Every update turns SQL auditing on for the installation's own database server, kept 90 days, and leaves an audit you send elsewhere as it is. Routine SecurityInsight traffic is left out only where each part has its own identity.
+- **Group roles without the web app's directory lookup** - For people in too many groups, the engine reads the members of the groups named on Access, usually within 15 minutes. New installations give the web app no Graph permission; an existing Graph lookup keeps working as before.
+- **Pro: v2.2 imports write nothing until confirmed** - After a v2.2 import, the tagging write switches stay off and a ServiceNow close-loop connector stays in what-if mode until an admin confirms the open differences with v2.2. The automatic comparison comes in a later version.
+
+### Fixes
+
+- **Risk Analysis reports no longer split without end** - A slice refused as too large whose lookups do not shrink over two splits is stopped and named: its findings are unknown for that run, the report says NOT COMPLETE, other slices keep their rows. Column-fill checks show progress.
+- **Faster data sync, same rows** - Two slow data sync statements are fixed. The copy of carried evidence reads nothing when no report was carried, and the issue rows keep their fast plan. The rows are the same.
+- **Connector change log keeps 90 days** - Old change log rows are removed in small batches that do not hold up a connector, and the rest in idle time, so the log no longer falls behind. A failure is reported instead of ignored.
+- **Support access reported correctly** - At Read only the installation reports its support access as read, and opening a support session cannot cross a consent removal. Both take effect after Invardia re-signs the installation's support procedures; until then the earlier ones keep working.
+- **Smaller fixes** - Settings answers a save with the stored value. The update stops a hung step. The guided install stops when it cannot read resources. Busy Invardia answers are waited for. An Entra ID device read stopping early never counts as complete.
+
 ## 3.1.81 · 2026-12-04 · Feature update
 
 Get Started now leads the menu with a count of open steps, a new Read only support level, a faster data sync, and correct asset counts after a dropped database connection.

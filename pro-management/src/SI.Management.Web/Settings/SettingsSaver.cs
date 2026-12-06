@@ -24,8 +24,9 @@ public sealed class SettingsSaver
     private readonly SettingsCatalog _catalog;
     private readonly ISettingsStoreReader _reader;
     private readonly SettingsWriter _writer;
+    private readonly V1ParityReader? _parity;
 
-    public SettingsSaver(SettingsCatalog catalog, ISettingsStoreReader reader, SettingsWriter writer) { _catalog = catalog; _reader = reader; _writer = writer; }
+    public SettingsSaver(SettingsCatalog catalog, ISettingsStoreReader reader, SettingsWriter writer, V1ParityReader? parity = null) { _catalog = catalog; _reader = reader; _writer = writer; _parity = parity; }
 
     public async Task<SettingsSaveResult> SaveAsync(IFormCollection form, IEnumerable<string> settingNames, ClaimsPrincipal user, string auditTarget, CancellationToken ct)
     {
@@ -33,6 +34,8 @@ public sealed class SettingsSaver
         var (rows, _) = await _reader.ReadSettingsAsync(ct);
         var errors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var plans = new List<(CatalogSetting S, SettingWrite W, SettingRow? Current)>();
+        // #1560 V1-PARITY-1: read once, only when a tagging write switch is posted ON
+        V1ParityState? parity = null; var parityRead = false;
         foreach (var name in names)
         {
             var s = _catalog.Find(name);
@@ -49,9 +52,16 @@ public sealed class SettingsSaver
             if (s.NeedsSuperAdmin && !user.IsSuperAdmin() && (error is not null || write is not null)) { errors[s.Name] = "SuperAdmin required to change it"; continue; }
             if (error is not null) { errors[s.Name] = error; continue; }
             if (write is null) continue;
+            // #1560 V1-PARITY-1: after a v2.2 import, a tagging write switch goes ON only at 0 differences with v2.2, or with the
+            // confirmation that names the open differences (the exact words; one given for other counts is refused)
+            if (V1Parity.Gated(s.Name) && write.Action != "Reset" && V1Parity.IsOnValue(write.Value) && !V1Parity.IsOn(current?.ValueJson))
+            {
+                if (!parityRead) { try { parity = _parity is null ? null : await _parity.ReadAsync(ct); parityRead = true; } catch (Exception ex) when (ex is not OperationCanceledException) { errors[s.Name] = "not switched on: the V1 parity record could not be read (" + ex.GetType().Name + ") -- try again"; continue; } }
+                if (V1Parity.Check(parity, true, form[V1Parity.ConfirmField + ":" + s.Name].LastOrDefault()) is { } gate) { errors[s.Name] = gate; continue; }
+            }
             var (_, refusal) = _writer.Prepare(write);
             if (refusal is not null) { errors[s.Name] = refusal; continue; }
-            plans.Add((s, write, current));
+            plans.Add((s, write with { ParityConfirm = form[V1Parity.ConfirmField + ":" + s.Name].LastOrDefault() }, current));
         }
 
         var audit = AuditScope.Current;
@@ -79,10 +89,12 @@ public sealed class SettingsSaver
             var (prepared, _) = _writer.Prepare(w);
             if (r.Status == WriteStatus.Saved && prepared is not null)
             {
+                // SETTINGS-PAGE-1: the answer is the row the save's own transaction READ BACK as stored, never the request
+                var stored = AsStored(prepared, r);
                 saved.Add(s.Title);
                 before[s.Name] = current is null ? "(default)" : SettingsForm.Display(current.ValueJson, current.KeyVaultSecretName);
-                after[s.Name] = w.Action == "Reset" ? "(default)" : SettingsForm.Display(prepared.ValueJson, prepared.KeyVaultSecretName);
-                results[s.Name] = new { text = SettingsForm.ShownAfter(s, prepared), version = w.Action == "Reset" ? "" : r.NewVersion?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "", set = w.Action != "Reset" };
+                after[s.Name] = r.StoredRow ? SettingsForm.Display(r.StoredValueJson, r.StoredKeyVaultSecretName) : "(default)";
+                results[s.Name] = new { text = SettingsForm.ShownAfter(s, stored), version = r.StoredRow ? r.NewVersion?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "" : "", set = r.StoredRow };
             }
             else
             {
@@ -100,6 +112,13 @@ public sealed class SettingsSaver
             + (problems.Count > 0 ? (saved.Count > 0 ? " " : "") + "Not saved: " + string.Join("; ", problems) : "");
         return new SettingsSaveResult(problems.Count == 0, message, errors, results, saved.Count);
     }
+
+    /// PURE (SETTINGS-PAGE-1). The change as the table holds it after the save: the values read back in the save's own
+    /// transaction; no row read back = the Reset's "default" (the field shows the shipped default).
+    internal static PreparedChange AsStored(PreparedChange prepared, WriteResult r) =>
+        r.StoredRow
+            ? prepared with { Change = prepared.Change with { Action = "Set" }, ValueJson = r.StoredValueJson, KeyVaultSecretName = r.StoredKeyVaultSecretName }
+            : prepared with { Change = prepared.Change with { Action = "Reset" }, ValueJson = null, KeyVaultSecretName = null };
 }
 
 /// One field for the shared editor partial (Pages/Shared/_SettingField.cshtml): the field, whether this person may

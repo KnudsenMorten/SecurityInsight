@@ -81,6 +81,12 @@ else
             <p class="hint">auth (none, bearer, basic, oauth-client-credentials, apikey-header -- secrets as <code>secretRef</code> / <code>passwordRef</code> / <code>clientSecretRef</code>), and per operation (listOpen, create, update, close, reopen): method, url, body, idPath, successCodes. Fields: @string.Join(", ", SI.Management.Web.Changes.ConnectorRepository.Tokens.Select(t => "{{" + t + "}}")).</p>
         </div>
         <div><label for="reason">Reason (audited)</label><input id="reason" type="text" name="Reason" value="@Model.Reason" maxlength="400" /></div>
+        @* #1560 V1-PARITY-1: arming this ServiceNow connector was refused for the open differences with v2.2 -- the confirmation
+           carries their exact words (the page model checks them) *@
+        @if (Model.ParityWords is { } pw)
+        {
+            <label class="set-confirm" data-v1-parity><input type="checkbox" name="@SI.Management.Web.Settings.V1Parity.ConfirmField" value="@pw" /> I have seen these differences and want this connector armed anyway: @pw</label>
+        }
         <div class="actions">
             <button type="submit" asp-page-handler="Check" class="secondary">Check</button>
             <button type="submit" asp-page-handler="Stage">Stage change</button>

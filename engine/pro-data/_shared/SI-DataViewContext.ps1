@@ -400,7 +400,11 @@ WITH d AS (
 -- items' aggregates again for every key (100,000 findings: 231 s on one core, against 4 s for the same rows at 300,000) -- the
 -- same expressions, the same groups; every value is fixed by its group (the items of a key and column are told apart by the
 -- collation and ordered by place, then item), so the rows are the same bytes whatever the plan
-SELECT p.* INTO #p FROM p;
+-- (3.1.82 #1563) EVERY GROUPING HERE IS A STREAM AGGREGATE (ORDER GROUP): at a large install (620,000 findings) the plan once
+-- made the pivot's grouping a HASH aggregate over its 36 nvarchar(max) MAX() columns (estimated 11,863 keys, 183,000 real): it
+-- spilled 233 GB of tempdb in 5,503 s and failed; the same statement with the stream aggregate (its plan on every night before
+-- and after) took 18-41 s. The hint names that plan's own shape; the groups and their values do not change
+SELECT p.* INTO #p FROM p OPTION (ORDER GROUP);
 CREATE UNIQUE CLUSTERED INDEX CX_p ON #p (K);
 INSERT #ic (CollectionId, IssueKey, Findings, Assets, AssetNamesShown, AssetNames, $names$typedCols)
 SELECT @CollectionId, a.K, a.Findings, a.Assets, ISNULL(nn.Shown, 0), nn.Names, $pnames$typedSel
@@ -515,6 +519,88 @@ function ConvertFrom-SIDataIssueContextTimed {
     }
     $out.Groups = $g.ToArray()
     [pscustomobject]$out
+}
+
+# (3.1.82 #1563) THE ISSUE ROWS' FIRST ATTEMPT IS BOUNDED BY THEIR OWN MEASURED TIME. A large install's issue rows took 18-41 s
+# on every night but one, when a new plan ran 5,503 s and failed on the tempdb quota before the statement ran again as it is.
+# The first attempt (the timed form, every data sync) now ends at a limit worked out from this install's own newest times of
+# the same block ('view context: issue rows (collection N)' in cfg.StepPhaseTime, read where the data sync writes it):
+# FACTOR x the SLOWEST of the newest five -- per finding, at this collection's findings, when every one of those collections
+# is still there to be counted (else the slowest in seconds) -- never under FLOOR seconds. The slowest, not the median: the
+# limit must never stop a run as slow as one this install already finished (review round 1: a median of five never moved
+# after one slow run, so the limit locked itself in). Every time the block took is recorded -- the plain run after a stopped
+# attempt too -- so a run that is really larger raises the next limit at once. The price, said plainly: ONE slow run (a slow
+# plain run after a stopped attempt too) loosens the limit for the next FIVE runs, until it leaves the newest five; scaling by
+# findings never lifts the limit above FACTOR x the slowest in seconds (review round 2). No times yet = no limit. A first
+# attempt that reaches the limit is stopped (one transaction, XACT_ABORT: nothing of it is kept), said in ONE line, and the
+# statement runs again as a new statement without a limit -- its rows are needed (rule 5: measured, never a fixed cap).
+# FACTOR and FLOOR are Invoke-SIDataViewContext's -IssueLimitFactor / -IssueLimitFloorSeconds (defaults below there).
+
+function Get-SIDataIssueRowsTimesSql {
+    <# READS ONLY. The newest five measured times of the issue rows block (Phase names its collection; Seconds), newest first;
+       none when there is no table. Read through the database the times are written to (the data sync's settings seam). #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.StepPhaseTime') IS NULL
+    SELECT CAST(NULL AS nvarchar(128)) AS Phase, CAST(NULL AS float) AS Seconds WHERE 1 = 0;
+ELSE
+    SELECT TOP (5) p.Phase, p.Seconds FROM cfg.StepPhaseTime AS p
+    WHERE p.Job = N'asset-datasync' AND p.Phase LIKE N'view context: issue rows (collection %' AND p.Seconds > 0
+    ORDER BY p.StepPhaseTimeId DESC;
+'@
+}
+
+function ConvertTo-SIDataIssueRowsTimes {
+    <# PURE. The times read (Phase, Seconds) -> @(@{ CollectionId (0 = not named); Seconds }), newest first. #>
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    $get = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($null -ne $r -and $r.PSObject.Properties[$n]) { $r.$n } else { $null } }
+    @(foreach ($r in @($Rows)) {
+        if ($null -eq $r) { continue }
+        $s = & $get $r 'Seconds'; if ($null -eq $s -or $s -is [System.DBNull]) { continue }
+        $m = [regex]::Match([string](& $get $r 'Phase'), '\(collection (\d+)\)\s*$')
+        [pscustomobject]@{ CollectionId = $(if ($m.Success) { [long]$m.Groups[1].Value } else { 0L }); Seconds = [double]$s; Findings = -1L }
+    })
+}
+
+function Get-SIDataIssueRowsLimit {
+    <#
+        PURE. The first attempt's limit. -Times: @(@{ Seconds; Findings (that collection's; <= 0 = not known) }), the newest
+        five; -Findings: this collection's (<= 0 = not known). Answers @{ Seconds (0 = no limit); Base (the slowest, scaled);
+        Runs; Scaled; Basis (the words of the warning) }.
+    #>
+    param([AllowEmptyCollection()][object[]]$Times = @(), [long]$Findings = -1, [double]$Factor = 5, [double]$FloorSeconds = 60)
+    $t = @(@($Times) | Where-Object { $null -ne $_ -and [double]$_.Seconds -gt 0 } | Select-Object -First 5)
+    if ($t.Count -eq 0) { return [pscustomobject]@{ Seconds = 0; Base = 0.0; Runs = 0; Scaled = $false; Basis = '' } }
+    $scaled = $Findings -gt 0 -and @($t | Where-Object { [long]$_.Findings -le 0 }).Count -eq 0
+    $slowest = (@($t | ForEach-Object { [double]$_.Seconds }) | Measure-Object -Maximum).Maximum
+    if ($scaled) {
+        # (review round 2) scaled by this collection's findings, but NEVER above the slowest in seconds: a small collection's
+        # time per finding times a very large collection must not lift the limit so high that it stops nothing -- scaling only
+        # ever lowers it (a smaller collection than the slowest)
+        $per = (@($t | ForEach-Object { [double]$_.Seconds / [double]$_.Findings }) | Measure-Object -Maximum).Maximum
+        $base = [Math]::Min($per * $Findings, $slowest)
+        $basis = ('{0} x the slowest of its newest {1} run(s) at this collection''s {2:N0} findings: {3:N1} s, never above their slowest {4:N1} s' -f $Factor, $t.Count, $Findings, $base, $slowest)
+    } else {
+        $base = $slowest
+        $basis = ('{0} x the slowest of its newest {1} run(s), {2:N1} s' -f $Factor, $t.Count, $base)
+    }
+    $lim = [int][Math]::Ceiling([Math]::Max($FloorSeconds, $Factor * $base))
+    [pscustomobject]@{ Seconds = $lim; Base = $base; Runs = $t.Count; Scaled = $scaled; Basis = $basis }
+}
+
+function Test-SIDataIssueLimitReached {
+    <# PURE. Did a statement run with a call limit end at that limit (a client 'execution timeout', SQL -2)? Never throws. #>
+    param($ErrorRecord)
+    try {
+        $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } elseif ($ErrorRecord -is [System.Exception]) { $ErrorRecord } else { $null }
+        if ($null -eq $ex) { return ([string]$ErrorRecord -match '(?i)execution timeout expired|timeout period elapsed') }
+        while ($ex) {
+            if ($ex -is [System.Data.SqlClient.SqlException] -and $ex.Number -eq -2) { return $true }
+            if ([string]$ex.Message -match '(?i)execution timeout expired|timeout period elapsed') { return $true }
+            $ex = $ex.InnerException
+        }
+    } catch { }
+    $false
 }
 
 function Get-SIDataFindingContextBoundsSql {
@@ -983,7 +1069,16 @@ function Invoke-SIDataViewContext {
         # #1467 MEASUREMENT ONLY: { param([string]$Name, [double]$Seconds, [long]$Rows) } gets each statement group's time per
         # collection ('field fill (collection 57)', 'issue rows: keys (collection 57)', ...); the issue rows then run with their
         # time marks (Get-SIDataIssueContextSql -Timed). Not given = exactly as before. A failing callback is ignored.
-        [scriptblock]$PhaseTime)
+        [scriptblock]$PhaseTime,
+        # (3.1.82 #1563) where -PhaseTime's rows are READ back (the seam of the database they are written to: the data sync's
+        # settings seam); not given = -Invoke
+        [scriptblock]$PhaseInvoke,
+        # (3.1.82 #1563) the issue rows' first attempt: its limit = this factor x the slowest of the newest five measured runs,
+        # never under the floor. limit-ok: 5 -- the slowest good night at a large install was 1.9 x its median (18-37 s), the failed
+        # plan 150 x; 5 lets every run as slow as one already seen through with room and stops a runaway plan in minutes
+        [double]$IssueLimitFactor = 5,
+        # limit-ok: 60 s -- a small install's block takes seconds; under a minute a moment of database noise would stop it
+        [double]$IssueLimitFloorSeconds = 60)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     $vcPt = { param([string]$Name, [long]$Cid, [double]$Seconds, [long]$Rows = -1) if ($PhaseTime) { try { $null = & $PhaseTime ('{0} (collection {1})' -f $Name, $Cid) $Seconds $Rows } catch { } } }
     $vcGw = [Diagnostics.Stopwatch]::new()
@@ -1020,13 +1115,33 @@ function Invoke-SIDataViewContext {
             try { $issueTimed = Get-SIDataIssueContextSql -List $List -Timed }
             catch { $issueTimed = $null; & $Log 'WARN' ("context     : the issue rows are prepared without their statement times this run ({0})" -f $_.Exception.Message) }
         }
+        # (3.1.82 #1563) this install's own newest times of the block (read where they are written), each with its collection's
+        # findings (counted in this database; a collection no longer kept = not known); kept in memory, newest first, so a time
+        # recorded by this run counts for its next collection at once. None = no limit.
+        $vcTimes = New-Object System.Collections.Generic.List[object]
+        if ($issueTimed) {
+            try {
+                $vcRead = $(if ($PhaseInvoke) { $PhaseInvoke } else { $Invoke })
+                foreach ($t in @(ConvertTo-SIDataIssueRowsTimes -Rows @(@(& $vcRead (Get-SIDataIssueRowsTimesSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }))) { $vcTimes.Add($t) }
+                $vcN = @{}
+                foreach ($t in $vcTimes) {
+                    if ([long]$t.CollectionId -le 0) { continue }
+                    if (-not $vcN.ContainsKey([long]$t.CollectionId)) {
+                        $vcN[[long]$t.CollectionId] = -1L
+                        try { $bb = @(@(& $Invoke (Get-SIDataFindingContextBoundsSql) @{ CollectionId = [int]$t.CollectionId } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]; if ($bb -and $null -ne $bb['N'] -and -not ($bb['N'] -is [System.DBNull])) { $vcN[[long]$t.CollectionId] = [long]$bb['N'] } } catch { }
+                    }
+                    $t.Findings = $vcN[[long]$t.CollectionId]
+                }
+            } catch { $vcTimes.Clear() }
+        }
+        $vcRecord = { param([long]$Cid, [double]$Seconds, [long]$Findings) $vcTimes.Insert(0, [pscustomobject]@{ CollectionId = $Cid; Seconds = $Seconds; Findings = $Findings }) }
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $size = [long]5000; $done = 0; $rows = [long]0; $issues = [long]0
         $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue); $lastMs = 0L
         foreach ($p in $pending) {
             if ($done -gt 0 -and $clock.Elapsed.TotalSeconds -gt $BudgetSeconds) { break }
             $cid = [int]$p['CollectionId']
-            $vcGw.Restart(); $vcFillSec = 0.0; $vcMine = -1L; $vcAll = [Diagnostics.Stopwatch]::StartNew()
+            $vcGw.Restart(); $vcFillSec = 0.0; $vcMine = -1L; $vcAll = [Diagnostics.Stopwatch]::StartNew(); $vcFindings = -1L
             $bRaw = & $Invoke (Get-SIDataFindingContextBoundsSql) @{ CollectionId = $cid } 'reader'
             $b = @($bRaw) | Select-Object -First 1
             $fill = $fillAll; $vcCsState = $null; $vcCsCheck = $null
@@ -1066,6 +1181,7 @@ function Invoke-SIDataViewContext {
                 # about how long is left (from the pace so far)
                 $total = $hi - $lo + 1
                 $nv = $b['N']; if ($null -ne $nv -and -not ($nv -is [System.DBNull])) { $total = [long]$nv }
+                $vcFindings = [long]$total
                 $mine = [long]0; $fillClock = [Diagnostics.Stopwatch]::StartNew(); $said = [double]0
                 # #1337 the reports Risk Analysis filled as each was complete (SI-DataReportEarly.ps1): only those that still
                 # match; shadow compares them with this fill first, on leaves their own rows out (not with a quick build of #1319)
@@ -1231,30 +1347,50 @@ function Invoke-SIDataViewContext {
                 & $vcPt 'field fill' $cid $vcFillSec $vcMine
             }
             $vcGw.Restart()
-            $vcIt = $null
+            $vcIt = $null; $vcRerun = $false
             if ($issueTimed) {
                 # #1467: the timed statement answers 'N|group=ms;...' first -- the same number of issue rows, and its groups' times. A
                 # timed run that fails is said and the statement as it is runs instead (one transaction, XACT_ABORT: nothing of the
                 # failed run is kept; the statement writes only what differs); a failure of that one fails the step as before
-                try { $vcIt = ConvertFrom-SIDataIssueContextTimed (& $Invoke $issueTimed @{ CollectionId = $cid; Set = $setId } 'scalar') }
+                $vcLimit = Get-SIDataIssueRowsLimit -Times $vcTimes.ToArray() -Findings $vcFindings -Factor $IssueLimitFactor -FloorSeconds $IssueLimitFloorSeconds
+                $vcP = @{ CollectionId = $cid; Set = $setId }
+                if ([int]$vcLimit.Seconds -gt 0) { $vcP['SICommandTimeoutSec'] = [int]$vcLimit.Seconds }
+                $vcTw = [Diagnostics.Stopwatch]::StartNew()
+                try { $vcIt = ConvertFrom-SIDataIssueContextTimed (& $Invoke $issueTimed $vcP 'scalar') }
                 catch {
                     # a platform answer (timeout, deadlock, throttling, failover: Test-SISqlStatementTransient) fails the step as before --
                     # no second full run on a database that just answered so; any other failure of the timed form: the statement as it
                     # is, said once for the step (below)
                     $vcTe = $_
-                    $vcTransient = $true
-                    if (Get-Command -Name Test-SISqlStatementTransient -ErrorAction SilentlyContinue) { $vcTransient = [bool](Test-SISqlStatementTransient -ErrorRecord $vcTe) }
-                    if ($vcTransient) { & $Log 'WARN' ("context     : collection {0} -- the timed statement of the issue rows met a temporary database answer ({1}); the step stops as before and is tried again on the next run" -f $cid, [string]$vcTe.Exception.Message); throw }
-                    $vcIt = $null; $vcTimedFailed.Add([string]$cid); if (-not $vcTimedWhy) { $vcTimedWhy = [string]$vcTe.Exception.Message }
+                    $vcRerun = $true
+                    # (3.1.82 #1563) the first attempt reached ITS OWN measured limit: not the database's answer -- ONE line, and the
+                    # statement runs again as a new statement (below), without a limit
+                    if ([int]$vcLimit.Seconds -gt 0 -and (Test-SIDataIssueLimitReached -ErrorRecord $vcTe)) {
+                        & $Log 'WARN' ("context     : collection {0} -- building its issue rows took longer than this install has ever needed ({1:N0} s limit = {2}{3}); that attempt was stopped after {4:N0} s and nothing of it was kept, and they are being built again now without a limit" -f $cid, [int]$vcLimit.Seconds, [string]$vcLimit.Basis, $(if ([double]$IssueLimitFactor * [double]$vcLimit.Base -lt $IssueLimitFloorSeconds) { (', never under {0:N0} s' -f $IssueLimitFloorSeconds) } else { '' }), $vcTw.Elapsed.TotalSeconds)
+                        $vcIt = $null
+                    } else {
+                        $vcTransient = $true
+                        if (Get-Command -Name Test-SISqlStatementTransient -ErrorAction SilentlyContinue) { $vcTransient = [bool](Test-SISqlStatementTransient -ErrorRecord $vcTe) }
+                        if ($vcTransient) { & $Log 'WARN' ("context     : collection {0} -- the timed statement of the issue rows met a temporary database answer ({1}); the step stops as before and is tried again on the next run" -f $cid, [string]$vcTe.Exception.Message); throw }
+                        $vcIt = $null; $vcTimedFailed.Add([string]$cid); if (-not $vcTimedWhy) { $vcTimedWhy = [string]$vcTe.Exception.Message }
+                    }
                 }
                 if ($vcIt -and -not $vcIt.Read) { & $Log 'WARN' ("context     : collection {0} -- the issue rows' answer was not a number; their count is not known this run (the rows are stored)" -f $cid) }
             }
             if ($vcIt) {
                 $issues += [long]$vcIt.Issues
-                & $vcPt 'issue rows' $cid $vcGw.Elapsed.TotalSeconds ([long]$vcIt.Issues)
+                $vcSec = $vcGw.Elapsed.TotalSeconds
+                & $vcPt 'issue rows' $cid $vcSec ([long]$vcIt.Issues)
+                & $vcRecord $cid $vcSec $vcFindings
                 foreach ($vg in @($vcIt.Groups)) { & $vcPt ('issue rows: ' + [string]$vg.Name) $cid ([double]$vg.Seconds) -1 }
             } else {
-                $issues += [long](& $Invoke $issue @{ CollectionId = $cid; Set = $setId } 'scalar')
+                $vcPw = [Diagnostics.Stopwatch]::StartNew()
+                $vcN1 = [long](& $Invoke $issue @{ CollectionId = $cid; Set = $setId } 'scalar')
+                $issues += $vcN1
+                # (3.1.82 #1563, review round 1) a run again after a timed attempt that did not finish (its limit, or another
+                # failure): THIS run's time is recorded as the block's time, so a collection that is really larger raises the next
+                # limit at once -- the limit never locks itself in
+                if ($vcRerun) { & $vcPt 'issue rows' $cid $vcPw.Elapsed.TotalSeconds $vcN1; & $vcRecord $cid $vcPw.Elapsed.TotalSeconds $vcFindings }
             }
             $vcGw.Restart()
             # the collection is prepared (its ContextAt is set): its resume mark is no longer needed

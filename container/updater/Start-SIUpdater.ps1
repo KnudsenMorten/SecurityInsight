@@ -89,6 +89,10 @@ if (Test-Path -LiteralPath $siImgChk) { . $siImgChk }
 # the web app + MCP server roll (both editions have the web app)
 $siWebRoll = Join-Path $PSScriptRoot '_shared/SI-UpdaterWebApp.ps1'
 if (Test-Path -LiteralPath $siWebRoll) { . $siWebRoll }
+# PEOPLE-SEARCH-1 (3.1.82): the web app's own sign-in client id recorded for the engine every update; the web identity's
+# Microsoft Graph permissions taken off from 3.1.83 (built, not run in 3.1.82 -- expand-then-contract)
+$siWebGraph = Join-Path $PSScriptRoot '_shared/SI-UpdaterWebGraphRoles.ps1'
+if (Test-Path -LiteralPath $siWebGraph) { . $siWebGraph }
 # the database step of an update -- the release's schema and grants BEFORE anything is rolled (#352, UPDATE-1.6 (j)); both
 # editions have the database
 $siDbStep = Join-Path $PSScriptRoot '_shared/SI-UpdaterDatabase.ps1'
@@ -108,7 +112,7 @@ $siAutoRoot = Find-SIUpdaterLicenceRoot
 # SI-NightlySchedule.ps1 (owner 2026-10-21): the update runs at 18:30 in its Azure region's zone -- the job's UTC ticks, the other one ends here
 # #911 (e): SI-UpdateWatch.ps1 -- a step with no log line for 20 minutes says "still working: <step>" (never mistaken for a hang)
 # SI-WebKeyRing.ps1: the web app's sign-in keys encrypted with its own Key Vault key (the key, its grant, the web app's setting)
-# SI-BuiltInAuth.ps1: Microsoft's built-in sign-in in front of the web app -- OFF unless the job says SI_Updater_BuiltInAuth
+# SI-BuiltInAuth.ps1: Microsoft's built-in sign-in in front of the web app -- applied on every update (3.1.82: no opt-out)
 foreach ($siUpdLib in 'SI-UpdateRest.ps1', 'SI-AcrBuild.ps1', 'SI-NightlySchedule.ps1', 'SI-UpdateWatch.ps1', 'SI-WebKeyRing.ps1', 'SI-BuiltInAuth.ps1') {
     if ($siAutoRoot -and (Test-Path -LiteralPath ([IO.Path]::Combine($siAutoRoot, 'setup', '_shared', $siUpdLib)))) { . ([IO.Path]::Combine($siAutoRoot, 'setup', '_shared', $siUpdLib)) }
 }
@@ -409,6 +413,53 @@ function Invoke-SIUpdaterKeyVaultPurgeStep {
         }
         $r
     } catch { Write-UpdLog ('WARNING: Key Vault purge protection: not checked ({0}) -- the next update tries again' -f $_.Exception.Message); $null }
+}
+
+function Invoke-SIUpdaterSqlAuditStep {
+    <#
+        #1559 SQL AUDITING AT EXISTING INSTALLS (owner 2026-12-04: "most important is that we can troubleshoot in full and can
+        show who made what change"; framework SECURITY-BASELINE-1's one form; the same converge as Key Vault purge protection
+        above and PIM's CONVERGE-DEFAULTS): on every update run (both editions; not in an apply-settings run) the install's
+        database server -- SI_UPDATER_PRO_SQL_SERVER, ONLY when it is in the install's resource group -- is brought to the
+        new-install state: auditing on to the install's workspace, Azure's default groups + the change groups, and ONE filter
+        that leaves out the install's own engine / web / MCP identities (their names from cfg.InstallState 'IdentityNames',
+        resolved to client ids on THIS run). The updater, dbinit, tagging and the Support app are never left out. A server that
+        already audits to a target that is not SI's is left as it is (one line, the reason). Read back
+        (setup\_shared\SI-SecurityBaseline.ps1 Invoke-SISqlAuditConverge). NEVER throws, never fails or holds the update.
+        The updater holds Contributor on the resource group (Install-SIUpdaterJob) -- no new right.
+        Seams (tests): -Arm { param($Method, $Path, $Body) }, -Lib (the library file), -Sleep, -IdentityNames (the record's JSON;
+        without it the record is read from -Store), -WorkspaceResourceId. Returns the converge result or $null.
+    #>
+    param([hashtable]$Env = @{}, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$TenantId = '',
+          $Store, [scriptblock]$Arm, [string]$Lib = '', [scriptblock]$Sleep, [AllowNull()][string]$IdentityNames, [string]$WorkspaceResourceId = '')
+    try {
+        $read = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])".Trim() } else { "$([Environment]::GetEnvironmentVariable($k))".Trim() } }
+        $srvName = ((& $read 'SI_UPDATER_PRO_SQL_SERVER') -split '\.')[0].Trim().ToLowerInvariant()
+        if (-not $srvName -or $srvName -notmatch '^[a-z0-9][a-z0-9-]{0,62}$') { Write-UpdLog 'SQL auditing: no database server is named for this install -- not checked here'; return $null }
+        $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-SecurityBaseline.ps1') } else { '' }
+        if (-not $file -or -not (Test-Path -LiteralPath $file)) { Write-UpdLog 'SQL auditing: the release''s security-baseline file is missing -- not checked; the next update tries again'; return $null }
+        # dot-sourced and called HERE, in this scope (never from a .GetNewClosure() block: see Invoke-SIUpdaterSupportQueue)
+        . $file
+        if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) Invoke-SIUpdaterArm -Method $Method -Path $Path -Body $Body -AllowNotFound:($Method -eq 'GET') } }
+        $sid = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.Sql/servers/{2}' -f $SubscriptionId, $ResourceGroup, $srvName
+        $srv = & $Arm 'GET' ('{0}?api-version={1}' -f $sid, $script:SIBaselineSqlApi) $null
+        if (-not $srv) { Write-UpdLog ('SQL auditing: the database server {0} is not in the install''s resource group -- not changed here' -f $srvName); return $null }
+        $ws = if ($WorkspaceResourceId) { $WorkspaceResourceId } elseif (Get-Command -Name Get-SIUpdaterWorkspaceResourceId -ErrorAction SilentlyContinue) { Get-SIUpdaterWorkspaceResourceId -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId } else { '' }
+        if (-not $ws) { Write-UpdLog 'SQL auditing: the install''s Log Analytics workspace is not known (the pipeline job names none) -- not changed this time'; return $null }
+        # the identity-names record: a FAILED read (or no database to read it from) is INCOMPLETE -- the filter that is set is
+        # kept and said; never 'no record = the standard names' (that is only for a read that found no record)
+        $idn = $IdentityNames; $idnUnread = $false
+        if (-not $PSBoundParameters.ContainsKey('IdentityNames')) {
+            if ($Store -and $Store.Invoke) {
+                try { $idn = [string](@(& $Store.Invoke "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'IdentityNames';" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1 | ForEach-Object { $_.Value }) }
+                catch { $idn = $null; $idnUnread = $true; Write-UpdLog ('WARNING: SQL auditing: the identity names could not be read ({0}) -- the audit filter that is set is kept' -f (("$($_.Exception.Message)") -split "`n")[0]) }
+            } else { $idnUnread = $true; Write-UpdLog 'SQL auditing: the install''s database is not reachable for the identity names -- the audit filter that is set is kept' }
+        }
+        $r = if ($Sleep) { Invoke-SISqlAuditConverge -Arm $Arm -ServerId $sid -WorkspaceResourceId $ws -ResourceGroup $ResourceGroup -TenantId $TenantId -IdentityNames $idn -IdentityNamesUnreadable:$idnUnread -Sleep $Sleep }
+             else { Invoke-SISqlAuditConverge -Arm $Arm -ServerId $sid -WorkspaceResourceId $ws -ResourceGroup $ResourceGroup -TenantId $TenantId -IdentityNames $idn -IdentityNamesUnreadable:$idnUnread }
+        foreach ($l in @($r.Lines)) { Write-UpdLog $(if (-not $r.Ok -and $l -match 'NOT|not changed') { 'WARNING: ' + $l } else { $l }) }
+        $r
+    } catch { Write-UpdLog ('WARNING: SQL auditing: not checked ({0}) -- the next update tries again' -f $_.Exception.Message); $null }
 }
 
 function Invoke-SIUpdaterJobRequestsStep {
@@ -1010,7 +1061,7 @@ function ConvertTo-SIUpdaterPipelineScheduleValue {
 
 function Save-SIUpdaterInstallStateValue {
     <# One cfg.InstallState row (-Name, -Value) written by the updater. Never throws: $true written, $false not. #>
-    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing')][string]$Name, [AllowEmptyString()][string]$Value)
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup')][string]$Name, [AllowEmptyString()][string]$Value)
     if (-not "$Value".Trim()) { return $false }
     $sql = @'
 IF OBJECT_ID('cfg.InstallState') IS NOT NULL
@@ -1661,6 +1712,13 @@ function Invoke-SIUpdaterCore {
             $global:SI_UpdaterStep = 'support-standing'
             $null = Invoke-SIUpdaterSupportStandingRecheck -SIRoot $siAutoRoot -Store $proStore -SubscriptionId $sub -ResourceGroup $rg -Server $proSql
         }
+        # #1547: the signed support procedures that are an EARLIER release's text, per product database -- read only; said as a
+        # Support-app step (Invardia re-signs them through the Support app); this release's text everywhere = nothing said
+        if (Get-Command -Name Invoke-SIUpdaterSupportProcedureCheck -ErrorAction SilentlyContinue) {
+            # (no step name of its own: it adds no failure; its Support-app step goes under 'post-roll', a name the uplink knows)
+            $__siSpcServer = $proSql; $__siSpcSub = $sub
+            $null = Invoke-SIUpdaterSupportProcedureCheck -SIRoot $siAutoRoot -Store $proStore -Open { param([string]$Database) (New-SIUpdaterProStore -Server $__siSpcServer -Database $Database -SubscriptionId $__siSpcSub).Invoke }
+        }
         # #1111: the index build job caj-si-index-build (the indexes that did not fit an update, built in idle windows -- the
         # updater itself never builds them outside its schema step) kept present, read back; never fails the run
         if (Get-Command -Name Invoke-SIUpdaterIndexBuildJob -ErrorAction SilentlyContinue) {
@@ -1696,6 +1754,10 @@ function Invoke-SIUpdaterCore {
     # #1151 (6) SEC-03: the install's Key Vault to purge protection ON (both editions; read, PATCH only when off, read back with
     # retries; one-way, said). Never fails or holds the update.
     $null = Invoke-SIUpdaterKeyVaultPurgeStep -Env $Env -SubscriptionId $sub -ResourceGroup $rg
+    # #1559: SQL auditing to the new-install state (on; the change groups; SI's own engine / web / MCP traffic left out by one
+    # filter; a foreign audit target left as it is), read back. Never fails or holds the update.
+    $global:SI_UpdaterStep = 'settings'
+    $null = Invoke-SIUpdaterSqlAuditStep -Env $Env -SubscriptionId $sub -ResourceGroup $rg -TenantId $tenant -Store $proStore
     # #1344: the image check job caj-si-image-check ('*/15 * * * *') kept present and on this updater's image, read back --
     # existing installs get it on their next update, no manual step. Never fails or holds the update; quiet when it is right.
     if (Get-Command -Name Invoke-SIUpdaterImageCheckJob -ErrorAction SilentlyContinue) { $global:SI_UpdaterStep = 'settings'; $null = Invoke-SIUpdaterImageCheckJob -SubscriptionId $sub -ResourceGroup $rg -UpdaterJob (Get-SIUpdaterInstallName -Role updater -Env $Env) -Quiet }
@@ -1829,18 +1891,67 @@ function Invoke-SIUpdaterWebAppStepsAfter {
     } catch { try { Write-UpdLog ('web app: its sign-in app owner and name could not be checked ({0}) -- the update goes on' -f $_.Exception.Message) } catch { } }
     # Microsoft's built-in sign-in (after the web app steps: the web app then runs this release under its standard name)
     $null = Invoke-SIUpdaterBuiltInAuthStep -Rc $Rc -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+    # PEOPLE-SEARCH-1 (3.1.82): the web app's OWN sign-in client id recorded for the engine (cfg.InstallState 'WebSignInClientId'
+    # -- the only sign-in application the engine's scoped read accepts); the web identity's Graph permissions are kept on this
+    # release (the web app's fallback) and taken off from 3.1.83 -- after a completed update only
+    $null = Invoke-SIUpdaterWebGraphRolesAfter -Rc $Rc -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
     # #1252: once more after the update (and in the post-roll run, in the release's own code): the missing-jobs step of this
     # update has just made caj-si-job-requests, so the queue switch can be set in this same update
     $null = Invoke-SIUpdaterJobRequestsStep -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
 }
 
+function Invoke-SIUpdaterWebGraphRolesAfter {
+    <#
+        PEOPLE-SEARCH-1 (3.1.82): after an update that did not fail, (1) the web app's OWN sign-in client id (its container's
+        AzureAd__ClientId) is recorded in cfg.InstallState 'WebSignInClientId' (-Store) -- the one sign-in application the
+        engine's scoped read accepts (review B3); (2) the web identity's Microsoft Graph application permissions
+        (_shared/SI-UpdaterWebGraphRoles.ps1 Invoke-SIUpdaterWebGraphRolesStep) -- built, NOT run in 3.1.82 (expand-then-
+        contract: the web app's fallback; 3.1.83 runs it). -Arm / -Graph / -Step / -Record: test seams. Never throws; never
+        fails the update. Returns the step's result, or $null.
+    #>
+    param($Rc = 0, [hashtable]$Env = @{}, $Store, [string]$SubscriptionId, [string]$ResourceGroup, [scriptblock]$Arm, [scriptblock]$Graph, [scriptblock]$Step, [scriptblock]$Record)
+    try {
+        $last = @($Rc)[-1]
+        if ($null -ne $last -and "$last".Trim() -ne '0') { return $null }
+        if (-not $Step) {
+            if (-not (Get-Command -Name Invoke-SIUpdaterWebGraphRolesStep -ErrorAction SilentlyContinue)) { return $null }
+            $Step = { param($a) Invoke-SIUpdaterWebGraphRolesStep @a }
+        }
+        $global:SI_UpdaterStep = 'post-roll'
+        if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) if ($Method -eq 'GET') { Invoke-SIUpdaterArm -Method GET -Path $Path -AllowNotFound } else { Invoke-SIUpdaterArm -Method $Method -Path $Path -Body $Body } } }
+        if (-not $Graph) {
+            $Graph = { param([string]$Method, [string]$Uri, $Body)
+                $b = if ($null -ne $Body -and -not ($Body -is [string])) { ConvertTo-Json -InputObject $Body -Depth 30 -Compress } else { $Body }
+                Invoke-SIRestJson -Rest (Get-SIUpdaterRest) -Method $Method -Uri $Uri -Body $b -Resource 'https://graph.microsoft.com/' -Headers @{ 'Content-Type' = 'application/json' } }
+        }
+        $webName = Get-SIUpdaterInstallName -Role web -Env $Env
+        $appId = Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/containerApps/' + $webName)
+        if (-not $Record -and $Store -and (Get-Command -Name Save-SIUpdaterWebSignInClientId -ErrorAction SilentlyContinue)) {
+            $st = $Store
+            $Record = { param($a) Save-SIUpdaterWebSignInClientId -Arm $a.Arm -WebAppId $a.WebAppId -Save { param($v) Save-SIUpdaterInstallStateValue -Store $st -Name 'WebSignInClientId' -Value $v }.GetNewClosure() -SaveLookup { param($v) Save-SIUpdaterInstallStateValue -Store $st -Name 'WebGraphLookup' -Value $v }.GetNewClosure() }.GetNewClosure()
+        }
+        if ($Record) { try { $rl = & $Record @{ Arm = $Arm; WebAppId = $appId }; if ($rl -and "$($rl.Line)".Trim()) { Write-UpdLog "$($rl.Line)" } } catch { } }
+        # the scoped review (PIM's -UpdaterObjectId): the updater's OWN principal, from its client id -- the web identity being
+        # it is a finding of the (3.1.83) Graph-role removal. Not resolved = '' (the jobs' identities are checked anyway)
+        $updOid = ''
+        $updCid = if ($Env -and $Env.ContainsKey('SI_UPDATER_CLIENT_ID')) { "$($Env['SI_UPDATER_CLIENT_ID'])".Trim() } else { "$([Environment]::GetEnvironmentVariable('SI_UPDATER_CLIENT_ID'))".Trim() }
+        if ($updCid -match '^[0-9a-fA-F-]{36}$' -and (Get-Command -Name Get-SIUpdaterWebGraphRemovalDue -ErrorAction SilentlyContinue) -and (Get-SIUpdaterWebGraphRemovalDue)) {
+            try {
+                $sp = & $Graph 'GET' ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id" -f $updCid.ToLowerInvariant()) $null
+                $v = @(if ($sp -is [System.Collections.IDictionary]) { $sp['value'] } elseif ($sp -and $sp.PSObject.Properties['value']) { $sp.value }) | Where-Object { $_ } | Select-Object -First 1
+                $updOid = if ($v -is [System.Collections.IDictionary]) { [string]$v['id'] } elseif ($v) { [string]$v.id } else { '' }
+            } catch { $updOid = '' }
+        }
+        & $Step @{ Arm = $Arm; Graph = $Graph; WebAppId = $appId; InstallName = ('{0} (subscription {1})' -f $ResourceGroup, $SubscriptionId); UpdaterObjectId = $updOid }
+    } catch { try { Write-UpdLog ('WARNING: the web identity''s Microsoft Graph permissions could not be checked ({0}) -- the update goes on' -f $_.Exception.Message) } catch { }; $null }
+}
+
 function Invoke-SIUpdaterBuiltInAuthStep {
     <#
         MICROSOFT'S BUILT-IN SIGN-IN IN FRONT OF THE WEB APP (framework SECURE-WEB-1 points 5-7; setup/_shared/SI-BuiltInAuth.ps1,
-        Invoke-SIBuiltInAuthConverge). On every update that did not fail, with the mode the updater job's SI_Updater_BuiltInAuth
-        names: off (unset -- the DEFAULT: nothing is read, nothing is called) | plan (say what would change) | redirect (the
-        sign-in app registration gets the platform's callback -- the release before the switch) | apply (switch it on, read
-        back, an anonymous request must be refused; anything else puts back what ran before). Magic links (the Settings page's
+        Invoke-SIBuiltInAuthConverge). On every update that did not fail, ALWAYS in mode apply (3.1.82, SECURE-WEB-1: on by
+        default, no opt-out; Get-SIBuiltInAuthUpdaterMode): switch it on, read back, an anonymous request must be refused;
+        anything else puts back what ran before. An install already switched is read back only. Magic links (the Settings page's
         SIWeb_MagicLinksEnabled) decide whether /MagicLink and /MagicLinkRequest open without a sign-in.
         Then, in plan and apply (setup/_shared/SI-BuiltInAuthStandard.ps1, Invoke-SIBuiltInAuthStandardStep): the MCP app
         behind Microsoft's authentication (bearer tokens only, Return401; apply only after the web app reads back switched),
@@ -1861,11 +1972,13 @@ function Invoke-SIUpdaterBuiltInAuthStep {
           # Vault data-plane seam and the vault's name
           [scriptblock]$FrontDataClean, [hashtable]$FrontRegistry, [scriptblock]$FrontKeyVault, [string]$FrontVaultName)
     try {
+        # SECURE-WEB-1 (3.1.82, owner + Invardia: ON BY DEFAULT, NO OPT-OUT -- as PIM and EPS): every update applies it and
+        # reads it back. The job setting SI_Updater_BuiltInAuth is no longer read as a switch: off / plan / redirect / any
+        # other word is said once and the sign-in is applied all the same.
         $v = if ($Env.ContainsKey('SI_Updater_BuiltInAuth')) { "$($Env['SI_Updater_BuiltInAuth'])" } else { "$([Environment]::GetEnvironmentVariable('SI_Updater_BuiltInAuth'))" }
-        if (-not "$v".Trim() -or "$v".Trim() -match '^(?i)off$') { return $null }
-        if (-not (Get-Command -Name Get-SIBuiltInAuthMode -ErrorAction SilentlyContinue)) { return $null }
-        $mode = Get-SIBuiltInAuthMode -Value $v
-        if ($mode -eq 'off') { Write-UpdLog ("built-in sign-in: SI_Updater_BuiltInAuth='{0}' is not off / plan / redirect / apply -- left off" -f "$v".Trim()); return $null }
+        $mode = Get-SIBuiltInAuthUpdaterMode -Value $v
+        if (-not $Converge -and -not (Get-Command -Name Invoke-SIBuiltInAuthConverge -ErrorAction SilentlyContinue)) { Write-UpdLog 'WARNING: built-in sign-in: not checked -- its library is not loaded; the next update tries again'; return $null }
+        if ("$v".Trim() -and "$v".Trim() -notmatch '^(?i)apply$') { Write-UpdLog ("built-in sign-in: the updater job's SI_Updater_BuiltInAuth='{0}' is no longer read -- Microsoft's sign-in is applied on every install" -f "$v".Trim()) }
         $last = @($Rc)[-1]
         if ($null -ne $last -and "$last".Trim() -ne '0') { Write-UpdLog 'built-in sign-in: not checked -- this update did not complete; the next update checks it'; return $null }
         $global:SI_UpdaterStep = 'post-roll'

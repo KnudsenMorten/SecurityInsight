@@ -1,6 +1,7 @@
 @model SI.Management.Web.Settings.SettingFieldView
 @using SI.Management.Web.Settings
 @inject SettingsCatalog DocsCatalog
+@inject V1ParityReader ParityReader
 @* ONE setting's editor -- the Settings page's cards AND a Get Started step (#446: "all fields must be in the get started,
    writing to the same setting"). Same names (v: / ver: / scope: / reset:), so both post to SettingsSaver. *@
 @{
@@ -88,6 +89,20 @@ var info = s.MoreInfo;
     {
         <input type="hidden" name="ver:@n" value="@f.Version" />
         <input type="hidden" name="scope:@n" value="@f.Scope" />
+    }
+    @* the v2.2 import check: after a v2.2 import, a tagging write switch that is off goes on only at 0 differences with v2.2, or
+       with this confirmation -- it carries the exact words of the open differences (SettingsSaver checks them) *@
+    @if (V1Parity.Gated(n) && editable && !V1Parity.IsOn(f.Row?.ValueJson))
+    {
+        V1ParityState? parity = null;
+        if (Context.Items.TryGetValue("v1parity", out var cached)) { parity = cached as V1ParityState; }
+        else { try { parity = await ParityReader.ReadAsync(Context.RequestAborted); } catch (Exception) { parity = null; } Context.Items["v1parity"] = parity; }
+        if (V1Parity.Held(parity))
+        {
+            var words = V1Parity.Words(parity!);
+            <p class="notice warning" data-v1-parity>The v2.2 import check is open (@words). Writes stay off after a v2.2 import until an admin confirms the open differences; the automatic comparison with v2.2 comes in a later version.</p>
+            <label class="set-confirm"><input type="checkbox" name="parity-confirm:@n" value="@words" disabled="@(!editable)" /> I have seen these differences and want this on anyway: @words</label>
+        }
     }
     @if (Model.Unavailable is { } unavailable) { <p class="set-hint set-unavailable" data-unavailable>@(DetailedWorkbookLimit.IsOn(f.Text) ? "On, but not applied. " : "")@unavailable</p> }
     @if (!string.IsNullOrWhiteSpace(s.Hint)) { <p class="set-hint">@s.Hint</p> }

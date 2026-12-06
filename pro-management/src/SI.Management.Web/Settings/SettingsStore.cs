@@ -54,13 +54,24 @@ public sealed class SqlSettingsReader : ISettingsStoreReader
 
 /// One change as the edit form posts it. ExpectedVersion is the row's RowVersion when the operator READ it (null = the
 /// row did not exist then); a write is refused when the row has moved on since.
-public sealed record SettingWrite(string Name, string Scope, string Action, JsonElement? Value, string? KeyVaultSecretName, long? ExpectedVersion, string? Reason);
+public sealed record SettingWrite(string Name, string Scope, string Action, JsonElement? Value, string? KeyVaultSecretName, long? ExpectedVersion, string? Reason)
+{
+    /// The v2.2 import check (V1Parity): the words of the open differences an admin confirmed for switching a tenant write on.
+    public string? ParityConfirm { get; init; }
+}
 
 /// A change that passed validation: exactly what the SQL will store.
 public sealed record PreparedChange(SettingWrite Change, CatalogSetting Setting, string? ValueJson, string? KeyVaultSecretName);
 
 public enum WriteStatus { Saved, Refused, Stale }
-public sealed record WriteResult(WriteStatus Status, string Message, long? NewVersion = null);
+public sealed record WriteResult(WriteStatus Status, string Message, long? NewVersion = null)
+{
+    /// SETTINGS-PAGE-1: the row as the save's own transaction READ IT BACK after the write (Saved only). StoredRow false =
+    /// no row is there (a Reset); the values are what the table holds -- the answer the page shows, never the request.
+    public bool StoredRow { get; init; }
+    public string? StoredValueJson { get; init; }
+    public string? StoredKeyVaultSecretName { get; init; }
+}
 
 /// <summary>
 /// The C# twin of Set-SIProSetting (engine\pro-settings\SI-ProSettings.ps1), plus the optimistic-concurrency check the
@@ -73,6 +84,7 @@ public sealed class SettingsWriter
     public const string WriteSql = """
 SET XACT_ABORT ON;
 BEGIN TRAN;
+""" + "\n" + V1Parity.SettingsGuardSql + "\n" + """
 DECLARE @cur bigint = NULL, @old nvarchar(max) = NULL;
 SELECT @cur = CONVERT(bigint, RowVersion), @old = COALESCE(ValueJson, N'keyvault:' + KeyVaultSecretName)
   FROM cfg.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name AND Scope = @Scope;
@@ -91,9 +103,13 @@ ELSE
     INSERT cfg.Setting (Name, Scope, ValueJson, KeyVaultSecretName, UpdatedBy) VALUES (@Name, @Scope, @ValueJson, @Kv, @By);
 INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason)
 VALUES (@Name, @Scope, @Action, @old, COALESCE(@ValueJson, N'keyvault:' + @Kv), @By, @Reason);
-DECLARE @new bigint = (SELECT CONVERT(bigint, RowVersion) FROM cfg.Setting WHERE Name = @Name AND Scope = @Scope);
+-- SETTINGS-PAGE-1 (NO-SILENT-ACTION-1): the row READ BACK as stored, in the same transaction after the write -- the answer
+-- is what the table holds, never the request echoed back (a Reset reads back no row)
+DECLARE @new bigint = NULL, @storedRow bit = 0, @storedValue nvarchar(max) = NULL, @storedKv nvarchar(256) = NULL;
+SELECT @new = CONVERT(bigint, RowVersion), @storedRow = 1, @storedValue = ValueJson, @storedKv = KeyVaultSecretName
+  FROM cfg.Setting WHERE Name = @Name AND Scope = @Scope;
 COMMIT;
-SELECT N'Saved' AS Outcome, @new AS Version;
+SELECT N'Saved' AS Outcome, @new AS Version, @storedRow AS StoredRow, @storedValue AS StoredValueJson, @storedKv AS StoredKeyVaultSecretName;
 """;
 
     /// Key Vault secret names: 1-127 of letters, digits and dashes.
@@ -173,10 +189,34 @@ SELECT N'Saved' AS Outcome, @new AS Version;
         return (new PreparedChange(c with { Name = s.Name }, s, json, null), null);
     }
 
+    /// The value a setting holds now at one scope (the v2.2 import check: a switch that is already on is not switched on).
+    public const string CurrentValueSql = "IF OBJECT_ID(N'cfg.Setting') IS NOT NULL SELECT ValueJson FROM cfg.Setting WHERE Name = @Name AND Scope = @Scope;";
+
     public async Task<WriteResult> WriteAsync(SettingWrite change, string changedBy, CancellationToken ct)
     {
         var (p, refusal) = Prepare(change);
         if (p is null) return new WriteResult(WriteStatus.Refused, refusal!);
+        // THE v2.2 IMPORT CHECK, IN THE ONE WRITER every path uses (the Settings cards, the one-setting editor, Get Started):
+        // after a v2.2 import a tagging write switch goes ON only with the confirmation that names the open differences, and
+        // that confirmation is RECORDED (the engines' run-time check reads it). The record is read again INSIDE the write's
+        // transaction (V1Parity.GuardSql): a change between this check and the write writes nothing.
+        V1ParityState? paritySeen = null; string? parityConfirm = null; var parityWasOn = false;
+        if (V1Parity.Gated(p.Change.Name) && p.Change.Action == "Set" && V1Parity.IsOn(p.ValueJson))
+        {
+            var parity = await new V1ParityReader(_sql).ReadAsync(ct);
+            paritySeen = parity;
+            if (V1Parity.Held(parity))
+            {
+                var cur = await _sql.QueryAsync(CurrentValueSql, new Dictionary<string, object?> { ["Name"] = p.Change.Name, ["Scope"] = p.Change.Scope }, ct);
+                var wasOn = cur.Count > 0 && cur[0].ContainsKey("ValueJson") && V1Parity.IsOn(cur[0].Str("ValueJson"));
+                if (!wasOn)
+                {
+                    if (V1Parity.Check(parity, true, change.ParityConfirm) is { } gate) return new WriteResult(WriteStatus.Refused, $"{p.Change.Name}: {gate}");
+                    parityConfirm = V1Parity.ConfirmationJson(parity!, changedBy ?? "", DateTime.UtcNow);
+                }
+                else parityWasOn = true;   // checked again under lock, inside the write
+            }
+        }
         if (string.IsNullOrWhiteSpace(changedBy)) return new WriteResult(WriteStatus.Refused, "the signed-in user has no name to record");
         var reason = string.IsNullOrWhiteSpace(change.Reason) ? null : change.Reason.Trim();
         if (reason is { Length: > 400 }) return new WriteResult(WriteStatus.Refused, "the reason is longer than 400 characters");
@@ -194,18 +234,41 @@ SELECT N'Saved' AS Outcome, @new AS Version;
             ["ValueJson"] = p.ValueJson, ["Kv"] = p.KeyVaultSecretName,
             ["Expected"] = p.Change.ExpectedVersion, ["By"] = changedBy.Length > 256 ? changedBy[..256] : changedBy, ["Reason"] = reason,
         };
-        var rows = await _sql.QueryAsync(WriteSql, parameters, ct);
+        V1Parity.AddGuardParams(parameters, paritySeen, parityConfirm, changedBy.Length > 256 ? changedBy[..256] : changedBy, parityWasOn);
+        IReadOnlyList<SqlRow> rows;
+        try { rows = await _sql.QueryAsync(WriteSql, parameters, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException && ex.Message.Contains(V1Parity.ChangedWhileWritten, StringComparison.Ordinal))
+        {
+            return new WriteResult(WriteStatus.Refused, $"{p.Change.Name}: not switched on -- {V1Parity.ChangedWhileWritten}; nothing was written -- review it again");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && paritySeen is not null)
+        {
+            // any other failure of a write that carries the v2.2 import check is a plain refusal, never a raw database error
+            return new WriteResult(WriteStatus.Refused, $"{p.Change.Name}: not switched on -- the v2.2 import check could not be recorded with it; nothing was written -- try again ({V1Parity.Plain(ex.Message)})");
+        }
         var outcome = rows.Count > 0 ? rows[0].Str("Outcome") : null;
         return outcome switch
         {
-            "Saved" => await SavedAsync(p, changedBy, rows[0].Long("Version"), ct),
+            "Saved" => await SavedAsync(p, changedBy, rows[0], ct),
             "Stale" => new WriteResult(WriteStatus.Stale, $"{p.Change.Name} ({p.Change.Scope}) changed since you read it -- nothing was written; reload and review again"),
             _ => throw new InvalidOperationException("the settings write returned no outcome"),
         };
     }
 
-    private async Task<WriteResult> SavedAsync(PreparedChange p, string changedBy, long? version, CancellationToken ct)
+    /// PURE. The stored row the write batch read back (SETTINGS-PAGE-1): whether a row is there, and its values.
+    internal static (bool Row, string? ValueJson, string? Kv) StoredOf(SqlRow r)
     {
+        var row = r.TryGetValue("StoredRow", out var v) && v is not null && Convert.ToBoolean(v, System.Globalization.CultureInfo.InvariantCulture);
+        return (row, row ? r.Str("StoredValueJson") : null, row ? r.Str("StoredKeyVaultSecretName") : null);
+    }
+
+    private async Task<WriteResult> SavedAsync(PreparedChange p, string changedBy, SqlRow answer, CancellationToken ct)
+    {
+        var version = answer.Long("Version");
+        var (storedRow, storedValue, storedKv) = StoredOf(answer);
+        // a Set that reads back NO row is never answered as saved: the page would show a value the table does not hold
+        if (p.Change.Action != "Reset" && !storedRow)
+            return new WriteResult(WriteStatus.Refused, $"{p.Change.Name} ({p.Change.Scope}): the value could not be read back after the save -- reload the page to see what is stored");
         // the header read its values up to a minute ago: after a save the next page reads them again (owner 2026-10-12:
         // a new environment name was saved, the header kept the old one, and a second Save answered "Nothing changed.")
         if (_cache is not null) SI.Management.Web.Pages.HeaderContext.Forget(_cache);
@@ -213,7 +276,8 @@ SELECT N'Saved' AS Outcome, @new AS Version;
             await _attribution.RecordAsync(SI.Management.Web.Audit.ChangeAttribution.CorrelationId(),
                 [new SI.Management.Web.Audit.AttributionEntry($"setting:{p.Change.Name}@{p.Change.Scope}", changedBy, SI.Management.Web.Audit.AttributionKinds.Change,
                     p.Change.Action == "Reset" ? SI.Management.Web.Audit.AttributionOps.Remove : SI.Management.Web.Audit.AttributionOps.Set) { Title = $"{p.Change.Name} ({p.Change.Scope}) {(p.Change.Action == "Reset" ? "reset" : "saved")}" }], ct);
-        return new WriteResult(WriteStatus.Saved, $"{p.Change.Name} ({p.Change.Scope}) saved", version);
+        return new WriteResult(WriteStatus.Saved, $"{p.Change.Name} ({p.Change.Scope}) saved", version)
+            { StoredRow = storedRow, StoredValueJson = storedValue, StoredKeyVaultSecretName = storedKv };
     }
 }
 

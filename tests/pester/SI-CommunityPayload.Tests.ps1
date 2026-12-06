@@ -494,6 +494,9 @@ Describe 'no free file loads a Pro file' {
         # ...and the shared install file's engine job list (Get-SIInstallProEngines, both editions) NAMES the paid jobs (asset-cmdb,
         # asset-cmdb-sql) -- job names, never a load; a package without a paid engine's code ends that job with one line
         $guarded += 'setup\_shared\SI-GuidedInstallData.ps1|asset-cmdb'
+        # 3.1.82 V1-PARITY-1: asset tagging's run-time v2.2 import check loads the Pro parity check and the connector store only
+        # where Test-Path finds BOTH (no Pro database = no v2.2 import = no check) -- a Community copy skips it
+        foreach ($e in 'asset-cmdb', 'SI-Connector.ps1') { $guarded += "engine\asset-tagging\AssetTagging.ps1|$e" }
         foreach ($e in 'Invoke-SIDepartmentReport.ps1', 'Invoke-SIGovernanceMail.ps1', 'Invoke-SITaskDigest.ps1', 'SI-Connector.ps1', 'SI-SnowVerify.ps1') { $guarded += "engine\asset-cmdb\Invoke-SICloseLoopMail.ps1|$e" }
         $offenders = New-Object System.Collections.Generic.List[string]
         # -Include is silently ignored next to -LiteralPath on PS 5.1, so filter on the extension.

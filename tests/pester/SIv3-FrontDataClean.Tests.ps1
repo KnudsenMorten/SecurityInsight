@@ -291,18 +291,16 @@ Describe 'ASSERT-WIRING: the real updater step reaches the real clean, before th
         @($global:SI_UpdaterFailures | Where-Object { $_.Kind -eq 'customer-action' -and $_.Text -match '^Support-app step: the support partner gives the updater back' }).Count | Should -Be 3
         @($global:SI_UpdaterFailures | Where-Object { $_.Kind -ne 'customer-action' }).Count | Should -Be 0 -Because 'a refusal never fails the update'
     }
-    It 'plan through the real step: says what would go, deletes nothing' {
+    It 'plan in the job setting is no longer read (3.1.82, no opt-out): the step runs as apply and the clean removes' {
         $w = New-FdWorld
         $conv = { param($a) [pscustomobject]@{ Ok = $true; State = 'in-place'; Lines = @() } }
         $r = Invoke-SIUpdaterBuiltInAuthStep -Env @{ SI_Updater_BuiltInAuth = 'plan'; SI_UPDATER_WEB_APP = 'ca-si-management' } -SubscriptionId 's' -ResourceGroup 'rg' `
-                 -Converge $conv -Arm $w.Arm -Graph { } -Standard { param($a) $null } `
+                 -Converge $conv -Arm $w.Arm -Graph { } -SigninDrop { param($a) $null } -Standard { param($a) $null } `
                  -FrontRegistry $w.Registry -FrontKeyVault $w.Kv -FrontVaultName 'kv-si' -VaultId $script:VaultId
-        $r.FrontData.Images | Should -Be 'planned'
-        @(Get-Deletes).Count | Should -Be 0
-        ($script:Log -join "`n") | Should -Match 'would delete 2 image\(s\)'
+        $r.FrontData.Images | Should -Be 'removed'
     }
-    It 'a failed or rolled-back apply never reaches it; off never reaches it' {
-        foreach ($case in @(@{ M = 'apply'; S = 'failed'; Ok = $false }, @{ M = 'apply'; S = 'rolled-back'; Ok = $false }, @{ M = 'off'; S = 'in-place'; Ok = $true })) {
+    It 'a failed or rolled-back apply never reaches it (whatever the old job setting says)' {
+        foreach ($case in @(@{ M = 'apply'; S = 'failed'; Ok = $false }, @{ M = 'apply'; S = 'rolled-back'; Ok = $false }, @{ M = 'off'; S = 'failed'; Ok = $false })) {
             $w = New-FdWorld
             $st = $case.S; $ok = $case.Ok
             $conv = { param($a) [pscustomobject]@{ Ok = $ok; State = $st; Lines = @() } }.GetNewClosure()

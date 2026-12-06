@@ -2072,26 +2072,11 @@ function Get-SIAssetTaggingIdentityGrantPlan {
     return $plan.ToArray()
 }
 
-# #446: what the Pro web app's OWN identity (uami-si-management) reads in Entra -- READ ONLY: the names on the Access page,
-# the people picker (users and groups by name), group membership when a sign-in token lists too many groups, and who
-# holds a role on the enterprise application "SecurityInsight Management" (shown on Access, counted by Get Started).
-$script:SIWebAppIdentityAppRoles = @(
-    [pscustomobject]@{ Resource = 'Microsoft Graph'; ResourceAppId = '00000003-0000-0000-c000-000000000000'
-        Roles = @('User.ReadBasic.All', 'GroupMember.Read.All', 'Application.Read.All') }
-)
-
-function Get-SIWebAppIdentityGrantPlan {
-    <# PURE (#446). The Pro web app identity's Microsoft Graph application permissions -- the same row shape as
-       Get-SIContainerIdentityGrantPlan; all read only. #>
-    $plan = New-Object System.Collections.Generic.List[object]
-    foreach ($res in $script:SIWebAppIdentityAppRoles) {
-        foreach ($role in $res.Roles) {
-            $why = switch ($role) { 'User.ReadBasic.All' { 'the web app: people''s names, and finding a person by name' } 'GroupMember.Read.All' { 'the web app: group names and members (sign-in, Access)' } default { 'the web app: who holds a role on the enterprise application' } }
-            $plan.Add([pscustomobject]@{ Kind = 'AppRole'; Role = $role; Resource = $res.Resource; ResourceAppId = $res.ResourceAppId; Why = $why })
-        }
-    }
-    return $plan.ToArray()
-}
+# #446 NOT GRANTED since 3.1.82 (framework PEOPLE-SEARCH-1 point 1, expand-then-contract): setup gives the Pro web app's OWN
+# identity NO Microsoft Graph permission. Names, the people picker, the group overage and the sign-in application's role
+# holders come from SecurityInsight's own tables, filled by the ENGINE identity. Where an install was granted
+# User.ReadBasic.All / GroupMember.Read.All / Application.Read.All before, they stay as the web app's fallback until 3.1.83
+# (container/updater/_shared/SI-UpdaterWebGraphRoles.ps1 takes them off then).
 
 # ==================================================================================================================
 #  #269 -- the ServiceNow jobs exist only where ServiceNow is configured; the daily job flow

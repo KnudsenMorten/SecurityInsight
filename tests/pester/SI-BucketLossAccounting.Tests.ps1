@@ -143,7 +143,7 @@ Describe '🔑 WIRING -- every loss path must actually report' {
         # remaining buckets after a 900s ceiling) keyed on a flag nothing ever set, so it could never run;
         # the branch was removed with its recording line (SIv3-NoUnwiredRiskAnalysisCode).
         $calls = [regex]::Matches($script:CodeNC, '(?m)^\s*Add-RABucketLoss ')
-        $calls.Count | Should -Be 17   # #1200 (2026-11-11): + the three slices a spent recovery time budget leaves unread (a late-retry bucket, a queued smaller slice, a smaller slice about to be asked); (merged 2026-10-22: - the futile-prune, one mechanism) #882 (2026-10-22): the late retry's slices still refused when a pass recovers nothing are named apart from its defect / unrecognised failure; #880 (2026-10-22): a sub-slice not split further because splitting did not reduce its bucket's failure; #641 (2026-10-13): a slice that stays SHORT against the source's count of it -- main loop and sub-buckets; #803 (2026-10-19): a sub-slice too large for memory even at the deepest split
+        $calls.Count | Should -Be 19   # #1557 (2026-12-05): + a smaller slice refused as too large whose key-cut lookups did not get smaller over two splits, and the #880 stop of such a slice named by that reason; #1200 (2026-11-11): + the three slices a spent recovery time budget leaves unread (a late-retry bucket, a queued smaller slice, a smaller slice about to be asked); (merged 2026-10-22: - the futile-prune, one mechanism) #882 (2026-10-22): the late retry's slices still refused when a pass recovers nothing are named apart from its defect / unrecognised failure; #880 (2026-10-22): a sub-slice not split further because splitting did not reduce its bucket's failure; #641 (2026-10-13): a slice that stays SHORT against the source's count of it -- main loop and sub-buckets; #803 (2026-10-19): a sub-slice too large for memory even at the deepest split
     }
 
     It 'LOSS PATH 2 -- a throttled/unavailable API survived BOTH the in-loop and the late retries' {
@@ -266,6 +266,8 @@ Describe '🔴 EXECUTION -- every recording line is RUN from the shipped source,
         $script:depth                  = 6
         $script:pN                     = 1
         $script:pT                     = 2
+        $script:subN                   = 5   # #1557: the smaller slice a fixed-lookup loss names (query slice subN+1 / newT)
+        $script:newT                   = 8
         $script:j                      = 3
         $script:subFanOut              = 4
         $script:subErr                 = 'timed out'
@@ -296,7 +298,7 @@ Describe '🔴 EXECUTION -- every recording line is RUN from the shipped source,
     }
 
     It 'every recording line was lifted out of the engine' {
-        $script:LossLines.Count | Should -Be 17   # #1200: + the three recovery-budget losses; (merged 2026-10-22: - the futile-prune, one mechanism) #882: + the late retry's slices still refused after a pass that recovered nothing; #880: + a sub-slice not split further (splitting did not reduce the failure); #803: + a sub-slice too large for memory at the deepest split; #641: + the two short-slice paths; loss path 1 was unreachable and is removed (see the call-site count)
+        $script:LossLines.Count | Should -Be 19   # #1557: + the two fixed-lookup losses (named "query slice N/M"); #1200: + the three recovery-budget losses; (merged 2026-10-22: - the futile-prune, one mechanism) #882: + the late retry's slices still refused after a pass that recovered nothing; #880: + a sub-slice not split further (splitting did not reduce the failure); #803: + a sub-slice too large for memory at the deepest split; #641: + the two short-slice paths; loss path 1 was unreachable and is removed (see the call-site count)
     }
 
     It '🔴 EVERY one of them, executed verbatim, records exactly one loss' {
@@ -304,7 +306,7 @@ Describe '🔴 EXECUTION -- every recording line is RUN from the shipped source,
             Reset-RABucketLoss
             $b = $script:b; $bucketNo = $script:bucketNo; $bucketCountToUse = $script:bucketCountToUse
             $errMsg = $script:errMsg; $bucketTransientRetries = $script:bucketTransientRetries
-            $depth = $script:depth; $pN = $script:pN; $pT = $script:pT
+            $depth = $script:depth; $pN = $script:pN; $pT = $script:pT; $subN = $script:subN; $newT = $script:newT
             $j = $script:j; $subFanOut = $script:subFanOut; $pFan = $script:subFanOut; $subErr = $script:subErr
             $whyLost = $script:whyLost; $lb = $script:lb; $capBucket = $script:capBucket
             $dbNo = $script:dbNo; $conv = $script:conv; $dbErr = $script:dbErr; $skippedIdx = $script:skippedIdx
@@ -328,14 +330,14 @@ Describe '🔴 EXECUTION -- every recording line is RUN from the shipped source,
             Reset-RABucketLoss
             $b = $script:b; $bucketNo = $script:bucketNo; $bucketCountToUse = $script:bucketCountToUse
             $errMsg = $script:errMsg; $bucketTransientRetries = $script:bucketTransientRetries
-            $depth = $script:depth; $pN = $script:pN; $pT = $script:pT
+            $depth = $script:depth; $pN = $script:pN; $pT = $script:pT; $subN = $script:subN; $newT = $script:newT
             $j = $script:j; $subFanOut = $script:subFanOut; $pFan = $script:subFanOut; $subErr = $script:subErr
             $whyLost = $script:whyLost; $lb = $script:lb; $capBucket = $script:capBucket
             $dbNo = $script:dbNo; $conv = $script:conv; $dbErr = $script:dbErr; $skippedIdx = $script:skippedIdx
             $subConv = $script:subConv; $subWhy = $script:subWhy; $q = $script:q; $thisParentKey = $script:thisParentKey
             $db = $script:db; $__lpErr = $script:__lpErr; $__lateWhy = $script:__lateWhy; $__lp = $script:__lp
             $null = & ([scriptblock]::Create($line))
-            $script:_RABucketLoss[0] | Should -Match '(bucket \d+/\d+|sub-bucket depth=\d+|sub-bucket index \d+/\d+)'
+            $script:_RABucketLoss[0] | Should -Match '(bucket \d+/\d+|sub-bucket depth=\d+|sub-bucket index \d+/\d+|query slice \d+/\d+)'   # #1557: the plain name of a smaller slice
         }
     }
 }

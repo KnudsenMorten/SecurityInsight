@@ -688,7 +688,10 @@ function Resolve-SIInstallExistingNames {
         For each globally unique name: the name an earlier run of THIS install recorded (state facts.names), else the
         resource of that kind already in the install's resource group (Select-SIInstallExistingName), else the new
         suffixed name. The result is recorded in facts.names, so a resume uses the same names even before the group exists.
-        A read that fails changes nothing: the new names stay and preflight checks them.
+        GLOBAL-NAME-TOKEN-1 (framework, Invardia 2026-12-04 from PIM's review): a read of the existing resources that FAILS
+        STOPS the install with the error -- it is never taken as "a new install" (that could make a second 12-hex set next to an
+        install of an earlier release with 6-hex names). Only a CONFIRMED not-found (the group does not exist: 404) or a group
+        that answered (empty or not) decides the names.
         CR5 (#655 step 2) -- the COMPONENT names (web app, MCP server, updater job, their identities, asset tagging's
         identity, the engine's identity) and the sign-in app's display name: the names an earlier run recorded (facts.names);
         else, when the resource group holds ANY of today's components (an existing install), TODAY's names for all of them
@@ -726,12 +729,15 @@ function Resolve-SIInstallExistingNames {
             $rgObj = $gs.Group
             if ($rgObj) {
                 $rgSeen = $true
-                $errBefore = $global:Error.Count
-                $inRg = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIArmResource' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; SubscriptionId = $sub; ErrorAction = 'SilentlyContinue' }) | Where-Object { $_ })
-                # a swallowed error on an EMPTY answer: the group's contents are unknown, not empty
-                if (-not $inRg.Count -and $global:Error.Count -gt $errBefore) { $readFailed = $true }
+                # GLOBAL-NAME-TOKEN-1 (3.1.82 review): the list call's OWN status -- any error STOPS it (ErrorAction Stop) and is
+                # caught below as a failed read; never inferred from $global:Error (another part's error, or one cleared)
+                $inRg = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIArmResource' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; SubscriptionId = $sub; ErrorAction = 'Stop' }) | Where-Object { $_ })
             }
-        } catch { $inRg = @(); if ($rgObj) { $readFailed = $true } }
+        } catch {
+            # GLOBAL-NAME-TOKEN-1: a read that THREW is unknown -- never "no group" (the stop below names the error)
+            $inRg = @()
+            if ($rgObj) { $readFailed = $true; $rgUnknownWhy = (((("$($_.Exception.Message)") -split "`n")[0]).Trim()) } else { $rgUnknown = $true; $rgUnknownWhy = ((("$($_.Exception.Message)") -split "`n")[0]).Trim() }
+        }
     }
     $kept = @()
     # framework 12.11d GLOBAL-NAME-TOKEN-1: the names with the 6-hex token an install made before 3.1.81 has ($null: no 12-hex token)
@@ -754,6 +760,16 @@ function Resolve-SIInstallExistingNames {
         }
         if ($pick) { if ($pick -ne $n[$k]) { $kept += $pick }; $n[$k] = $pick }
     }
+    # GLOBAL-NAME-TOKEN-1 (Invardia 2026-12-04): the resources could not be read (the group itself: 403 / 5xx / 429 / a throw;
+    # or it exists and its contents could not be listed) and this install recorded no global name -- STOP with the error, for
+    # every name set (not only when a 6-hex token is in play): new names are given only on a CONFIRMED not-found
+    $anyRecGlobal = @($script:SIInstallGlobalNameTypes.Keys | Where-Object { [string](Get-SIInstallProp $recorded $_) }).Count -gt 0
+    if (-not $anyRecGlobal -and ($rgUnknown -or ($rgSeen -and $readFailed))) {
+        $why = if ($rgUnknown) { 'it could not be read' + $(if ($rgUnknownWhy) { " ($rgUnknownWhy)" } else { '' }) } else { 'it exists, but what is in it could not be read' + $(if ($rgUnknownWhy) { " ($rgUnknownWhy)" } else { '' }) }
+        throw (New-SIInstallFailure -Message ('The resource group {0}: {1}, so setup cannot tell whether SecurityInsight is already installed there or which names it uses. Nothing was created.' -f [string]$n.ResourceGroup, $why) `
+            -ActionText ('Give the account that runs the install Reader (or Contributor) on the resource group {0} (Azure portal: the resource group > Access control (IAM) > Add role assignment), then run the install command again:' -f [string]$n.ResourceGroup) `
+            -Command $Ctx.ResumeCommand)
+    }
     # framework 12.11d item 2: an install that already uses a 6-hex token (its recorded token, or a name of its own kept above --
     # a half-made install of an earlier release) KEEPS it: every name of it not found yet gets that token too, never a
     # 12-hex name beside its 6-hex ones
@@ -769,7 +785,7 @@ function Resolve-SIInstallExistingNames {
         $anyRec = @($short.Keys | Where-Object { [string](Get-SIInstallProp $recorded $_) }).Count -gt 0
         if (-not $anyRec -and ($rgUnknown -or ($rgSeen -and $readFailed))) {
             # review round 2 (item 1): the group itself could not be read (403, 5xx / 429 after the retries) -- unknown, never "missing"
-            $why = if ($rgUnknown) { 'it could not be read' } else { 'it exists, but what is in it could not be read' }
+            $why = if ($rgUnknown) { 'it could not be read' } else { 'it exists, but what is in it could not be read' + $(if ($rgUnknownWhy) { " ($rgUnknownWhy)" } else { '' }) }
             throw (New-SIInstallFailure -Message ('The resource group {0}: {1}, so setup cannot tell whether SecurityInsight is already installed there or which names it uses. Nothing was created.' -f [string]$n.ResourceGroup, $why) `
                 -ActionText ('Give the account that runs the install Reader (or Contributor) on the resource group {0} (Azure portal: the resource group > Access control (IAM) > Add role assignment), then run the install command again:' -f [string]$n.ResourceGroup) `
                 -Command $Ctx.ResumeCommand)

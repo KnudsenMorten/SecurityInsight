@@ -112,8 +112,16 @@ public abstract class DepartmentPeopleModel(DepartmentRepository repo, Departmen
     public List<PeopleRow> Rows { get; protected set; } = new();
 
     /// The people picker: suggestions for what was typed (JSON). Admin, like the page (the folder's policy).
-    public async Task<IActionResult> OnGetPeopleAsync(string? q, CancellationToken ct) =>
-        new JsonResult((await resolver.SearchAsync(q, ct)).Select(s => new { value = s.Value, label = s.Label, type = s.Type }));
+    /// PEOPLE-SEARCH-1 point 3: SecurityInsight's names not there or not readable = HTTP 503 "directory-unavailable".
+    public async Task<IActionResult> OnGetPeopleAsync(string? q, CancellationToken ct)
+    {
+        var (found, unavailable) = await resolver.SearchWithStateAsync(q, ct);
+        var items = found.Select(s => new { value = s.Value, label = s.Label, type = s.Type }).ToList();
+        // the department picker KEEPS the known suggestions (people already on a department) alongside the 503
+        if (unavailable is { } why)
+            return new JsonResult(new { error = why, code = "directory-unavailable", hint = "This is NOT \"nobody found\" -- the search did not run.", known = items }) { StatusCode = StatusCodes.Status503ServiceUnavailable };
+        return new JsonResult(items);
+    }
 
     /// The existing people as rows, plus one blank row to add someone (more with "+ Add person").
     protected static List<PeopleRow> RowsOf(IEnumerable<DepartmentMemberRow> people) =>

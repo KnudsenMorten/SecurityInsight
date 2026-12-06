@@ -1,1 +1,1 @@
-SecurityInsight-v3.1.81
+SecurityInsight-v3.1.82

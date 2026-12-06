@@ -136,6 +136,7 @@ BeforeAll {
         # the post-roll steps themselves (Invoke-SIUpdaterWebAppStepsAfter is the REAL one): recorded, in order
         Mock Invoke-SIUpdaterWebAppSteps { $script:Seen.Add('web-app-steps'); $null }
         Mock Invoke-SIUpdaterBuiltInAuthStep { $script:Seen.Add('built-in-sign-in'); $script:Rc.Add("$Rc"); $null }
+        Mock Invoke-SIUpdaterWebGraphRolesAfter { $script:Seen.Add('web-graph-roles'); $null }
         foreach ($n in 'Invoke-SIUpdaterPruneSwitchClear', 'Register-SIUpdaterExecutionBeat', 'Invoke-SIUpdaterIdentityNamesStep') {
             if (Get-Command -Name $n -ErrorAction SilentlyContinue) { Mock $n { $null } }
         }

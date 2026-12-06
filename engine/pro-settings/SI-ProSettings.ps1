@@ -81,12 +81,16 @@ function New-SIProSettingsStore {
         fake; the default opens a connection per call with an Entra token for the engine SPN (certificate), the same way
         the vulnerability close-loop reaches the same database.
     #>
-    param([string]$Server, [string]$Database, [string]$AppId, [string]$TenantId, [string]$CertThumbprint, [scriptblock]$Invoke)
+    # -Connect (tests): { } answering a NEW, unopened SqlConnection -- the store's own seam then runs over it, every rule the same
+    # (no token: the connection signs in as it was made)
+    param([string]$Server, [string]$Database, [string]$AppId, [string]$TenantId, [string]$CertThumbprint, [scriptblock]$Invoke, [scriptblock]$Connect)
     if (-not $Invoke) {
         if ([string]::IsNullOrWhiteSpace($Server) -or [string]::IsNullOrWhiteSpace($Database)) { throw 'the Pro database is not configured (SI_ProSqlServer / SI_ProSqlDatabase)' }
         $srv = $Server; $db = $Database; $app = $AppId; $ten = $TenantId
         $tokenCache = @{ Token = $null; Until = [datetime]::MinValue }
-        if ($global:SI_UseManagedIdentity) {
+        if ($Connect) {
+            $getToken = { param([switch]$Fresh) '' }
+        } elseif ($global:SI_UseManagedIdentity) {
             # #211 (2): a container signed in as the job's managed identity (#209) -- Pro is container-only. The SQL
             # token comes from the identity endpoint; no certificate exists there.
             # The container entry point loads the identity helper; an engine never loads it itself.
@@ -116,6 +120,7 @@ function New-SIProSettingsStore {
         $openWaits = @(2, 5, 10, 20, 30)
         # the ONE place this store builds a connection (the first open, the retry after a broken open, the fresh-token open)
         $newCn = { param([string]$cs, [string]$tok) $c = New-Object System.Data.SqlClient.SqlConnection($cs); $c.AccessToken = $tok; $c }
+        if ($Connect) { $connectFn = $Connect; $newCn = { param([string]$cs, [string]$tok) & $connectFn }.GetNewClosure() }
         $Invoke = {
             param([string]$sql, $p, [string]$mode)
             if (-not $tokenCache.Token -or [datetime]::UtcNow -ge $tokenCache.Until) {
@@ -124,6 +129,8 @@ function New-SIProSettingsStore {
             }
             $cs = 'Server=tcp:{0},1433;Database={1};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;' -f $srv, $db
             $cn = & $newCn $cs $tokenCache.Token
+            # (3.1.82 #1564) the call's own limit -- set below from -p SICommandTimeoutSec; known to the catch whatever fails first
+            $callTimeout = 0
             try {
                 # customer G 2026-10-09: a token held for a fixed 45 minutes expired mid-run and every call answered "Login
                 # failed" (18456). A failed sign-in takes a FRESH token and opens once more; a second failure is the answer.
@@ -174,7 +181,12 @@ function New-SIProSettingsStore {
                     try { $r = & $p $txInvoke; $tx.Commit(); $tx = $null; return $r }
                     catch { if ($tx) { try { $tx.Rollback() } catch { } }; throw }
                 }
-                $cmd = $cn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = 0
+                # (3.1.82 #1564, review round 2) a caller with a TIME LIMIT names it in -p SICommandTimeoutSec -- exactly as the data
+                # seam (SI-DataSql.ps1): the command's limit, never sent as a parameter; 0 / not given = no limit, as before
+                if ($p -is [System.Collections.IDictionary] -and $p.Contains('SICommandTimeoutSec')) {
+                    $callTimeout = [int]$p['SICommandTimeoutSec']; $q = @{}; foreach ($k in @($p.Keys)) { if ($k -ne 'SICommandTimeoutSec') { $q[$k] = $p[$k] } }; $p = $q
+                }
+                $cmd = $cn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = $callTimeout
                 if ($p) { foreach ($k in $p.Keys) { [void]$cmd.Parameters.AddWithValue('@' + $k, $(if ($null -eq $p[$k]) { [System.DBNull]::Value } else { $p[$k] })) } }
                 switch ($mode) {
                     'reader' {
@@ -186,6 +198,9 @@ function New-SIProSettingsStore {
                     'scalar' { $cmd.ExecuteScalar() }
                     default  { [void]$cmd.ExecuteNonQuery() }
                 }
+            } catch {
+                if ($callTimeout -gt 0) { try { [System.Data.SqlClient.SqlConnection]::ClearPool($cn) } catch { } }
+                throw
             } finally { $cn.Dispose() }
         }.GetNewClosure()
         $own = $Invoke
@@ -994,7 +1009,7 @@ function Get-SIProDocumentImportPlan {
     $cands = New-Object System.Collections.Generic.List[object]
     $dir = Join-Path $SIRoot 'risk-analysis-detection'
     $info = New-Object System.Collections.Generic.List[object]
-    $relOf = { param([string]$p) if ($p.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $p.Substring($SIRoot.Length).TrimStart('\', '/') } else { $p } }
+    $relOf = { param([string]$p) if ($p.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $p.Substring($SIRoot.Length).TrimStart('\', '/').Replace('/', '\') } else { $p } }   # the v2.2 notation on every OS
     $g = Join-Path $dir 'RiskAnalysisGlobalExclusions.custom.json'
     if (Test-Path -LiteralPath $g) { $cands.Add([pscustomobject]@{ Kind = 'exclusions'; Key = 'global'; Path = $g }) }
     # #275 R1: per report, the file the 2.2 engine reads (RA-ExcludeLists.ps1 Get-ReportExcludeJson): <R>.exclude.custom.json,
@@ -1044,7 +1059,7 @@ function Get-SIProDocumentImportPlan {
     }
     foreach ($c in $cands) {
         $text = ([System.IO.File]::ReadAllText($c.Path)).TrimStart([char]0xFEFF)
-        $rel = if ($c.Path.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $c.Path.Substring($SIRoot.Length).TrimStart('\') } else { $c.Path }
+        $rel = if ($c.Path.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $c.Path.Substring($SIRoot.Length).TrimStart('\', '/').Replace('/', '\') } else { $c.Path }
         $name = '{0}/{1}' -f $c.Kind, $c.Key
         if ($c.Kind -eq 'rule' -and $text -match '(?m)^AssetTagging\s*:') { $skipped.Add([pscustomobject]@{ Name = $name; Scope = 'document'; Info = $true; Path = $rel; Reason = ('{0} is an asset-tagging file, not a tier rule -- it stays in the files' -f $rel) }); continue }
         if ($c.Kind -eq 'rule') {
@@ -1144,7 +1159,7 @@ function Get-SIProImportPlan {
     foreach ($key in $targets.Keys) {
         $scope = if ($key -eq 'solution') { 'solution' } else { $key }
         $p = $targets[$key]
-        $rel = if ($p.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $p.Substring($SIRoot.Length).TrimStart('\', '/') } else { $p }
+        $rel = if ($p.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $p.Substring($SIRoot.Length).TrimStart('\', '/').Replace('/', '\') } else { $p }
         $sources.Add([pscustomobject]@{ Path = $p; Rel = $rel; Scope = $scope; Override = $null })
     }
     $overrides = New-Object System.Collections.Generic.List[object]

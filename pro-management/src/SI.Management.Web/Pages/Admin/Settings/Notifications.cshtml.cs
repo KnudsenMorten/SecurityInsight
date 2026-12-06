@@ -153,7 +153,7 @@ public sealed class NotificationsModel(NotificationService notify, AutoReader au
             else if (acc.State == "unknown") notChecked++;
         }
         if (AuditScope.Current is { } a) { a.Target = "/Admin/Settings/Notifications/readers"; a.AfterJson = JsonSerializer.Serialize(new { added, notChecked }); }
-        if (notChecked > 0 && added.Count == 0) return Back("Nobody could be checked: the directory lookup is off or could not be read (Access:GraphLookup).", false, "recipients");
+        if (notChecked > 0 && added.Count == 0) return Back("Nobody could be checked: SecurityInsight's names could not be read.", false, "recipients");
         return Back(added.Count == 0 ? "Every recipient who can sign in is a user already." : "Added as Reader: " + string.Join(", ", added) + ".", true, "recipients");
     }
 }

@@ -135,6 +135,9 @@ function Get-SIDataIdleWorkSql {
     $pred = Get-SIDataIdlePendingPredicateSql
     @"
 SET NOCOUNT ON;
+-- #1564 (3.1.82) a connector's run asked for the rest of its change log retention (cfg.InstallState, the settings database)
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'ConnectorChangeRetention' AND Value = N'pending') BEGIN SELECT 1; RETURN; END
 IF OBJECT_ID(N'sidata.Collection') IS NULL OR COL_LENGTH('sidata.Collection', 'DerivedAt') IS NULL OR COL_LENGTH('sidata.Collection', 'ViewsReadyAt') IS NULL BEGIN SELECT 0; RETURN; END
 IF OBJECT_ID(N'sidata.ViewState') IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.ViewState WHERE Name LIKE N'merge-pending:%' OR (Name LIKE N'changes-span:%' AND Value LIKE N'pending:%') OR Name = N'idle:history' OR Name = N'idle:cleanup' OR Name LIKE N'daily-pending:%' OR Name = N'history:orphans')
 BEGIN SELECT 1; RETURN; END
@@ -265,6 +268,8 @@ function Get-SIDataIdleUnitNames {
       # 3.1.68 part 2 (RUN-WEIGHT-1): the earlier collections' backfills and clean-up the run no longer does
       'retention', 'summary retention', 'merge days', 'asset metadata retention',
       'summary risk parts', 'department backfills', 'old hashes', 'summary groups hashes', 'task retention', 'linked findings sweep',
+      # #1564 (3.1.82) the connector change log rows past their retention a connector's run left
+      'connector change log retention',
       'history states', 'finding history', 'marks')
 }
 
@@ -731,6 +736,30 @@ function Get-SIDataIdleCollectionsSql {
     "SET NOCOUNT ON; SELECT c.CollectionId, c.CollectionTime, c.Kind FROM sidata.Collection AS c WHERE c.Status = N'Complete'$live$build ORDER BY c.CollectionTime ASC, c.CollectionId ASC;"
 }
 
+function Invoke-SIDataIdleConnectorRetention {
+    <#
+        #1564 (3.1.82) the idle pass's share of the connector change log retention: the rows past their retention a connector's
+        run left, removed in the SETTINGS database (-SettingsInvoke; not given = -Invoke, a single-database install) batch after
+        batch (Invoke-SIConnectorChangeRetention), the load pacing between batches (Invoke-SISqlPacing -Housekeeping, as the
+        history's idle retire), the stop question before each; once none is left the run's request is answered ('done'). Its
+        answer is the retention's (Removed, Finished, ...); $null when the retention is not in this install. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$SettingsInvoke, [scriptblock]$StopNow, [scriptblock]$Log, $DeadlineUtc = $null)
+    if (-not (Get-Command -Name Invoke-SIConnectorChangeRetention -ErrorAction SilentlyContinue)) {
+        $crf = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-ConnectorRetention.ps1')
+        if (Test-Path -LiteralPath $crf) { . $crf }
+    }
+    if (-not (Get-Command -Name Invoke-SIConnectorChangeRetention -ErrorAction SilentlyContinue)) { return $null }
+    $ci = $(if ($SettingsInvoke) { $SettingsInvoke } else { $Invoke })
+    $dl = $(if ($null -ne $DeadlineUtc) { ([datetime]$DeadlineUtc).ToUniversalTime() } else { [datetime]::MaxValue })
+    $pace = $(if (Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue) { { param($ms) $null = Invoke-SISqlPacing -Invoke $ci -LastBatchMs ([long]$ms) -Housekeeping -DeadlineUtc $dl }.GetNewClosure() } else { $null })
+    $cr = Invoke-SIConnectorChangeRetention -Store ([pscustomobject]@{ Invoke = $ci }) -Log $Log -StopNow $StopNow -Pace $pace
+    if ($cr.Finished) {
+        try { $null = & $ci (Get-SIConnectorRetentionIdleDoneSql) @{} 'nonquery' }
+        catch { if ($Log) { $null = & $Log 'WARN' ('connector   : the item change log retention is done, but its request could not be marked done ({0}) -- the next idle pass looks again' -f $_.Exception.Message) } }
+    }
+    $cr
+}
 function Invoke-SIDataSyncIdle {
     <#
     .SYNOPSIS  THE DATA SYNC'S IDLE PASS (see the file's header). Never throws.
@@ -1111,6 +1140,15 @@ function Invoke-SIDataSyncIdle {
             if (-not (Get-Command -Name Invoke-SIDataFoldSweep -ErrorAction SilentlyContinue)) { return $null }
             [pscustomobject]@{ Rows = [long](Invoke-SIDataFoldSweep -Invoke $Invoke -Log $Log -StopNow $siIdleStopNow) }
         }
+        # #1564 (3.1.82) the connector change log rows past their retention that a connector's run left (it removes only as many
+        # as it wrote): in the SETTINGS database (review round 2), batch after batch, paced, until none is left or the pass is
+        # asked to stop; the run's request (cfg.InstallState 'ConnectorChangeRetention') is answered once none is left
+        $null = & $unit 'connector change log retention' {
+            $cr = Invoke-SIDataIdleConnectorRetention -Invoke $Invoke -SettingsInvoke $SettingsInvoke -StopNow $siIdleStopNow -Log $Log -DeadlineUtc $siIdleClock.Deadline
+            if ($null -eq $cr) { return $null }
+            if ([long]$cr.Removed -gt 0) { & $info ("connector   : {0:N0} item change row(s) past their retention removed in idle time{1}" -f [long]$cr.Removed, $(if ($cr.Finished) { '' } else { ' -- more follow in the next idle pass' })) }
+            [pscustomobject]@{ Rows = [long]$cr.Removed }
+        }
         # the run's request for this clean-up is done once every unit of it ran (a stop leaves the flag: the next pass goes on)
         if (-not (& $stop) -and $siIdleRet -and [bool]$siIdleRet.Done -and -not $res['Skipped'].Count) { $null = Set-SIDataIdleFlag -Invoke $Invoke -Name ([string]$script:SIDataIdle.CleanupFlag) -Clear }
         # review A LOW 7: the walk of the finding states no collection holds (flagged, or once in 24 h) -- its own unit BEFORE the
@@ -1159,6 +1197,8 @@ function Invoke-SIDataSyncIdle {
         if ($why) { $res.Status = 'stopped'; $res.Stopped = $why; & $info ("idle        : stopped -- {0}; the next idle pass goes on where this one stopped" -f $why) }
         else {
             $left = 0; try { $left = [int](& $Invoke (Get-SIDataIdleWorkSql) @{} 'scalar') } catch { $left = 1 }
+            # (3.1.82 #1564) a split install: the connector change log's request lives in the SETTINGS database -- asked there too
+            if ($left -ne 1 -and $SettingsInvoke) { try { $left = [int](& $SettingsInvoke (Get-SIDataIdleWorkSql) @{} 'scalar') } catch { $left = 1 } }
             $res.Status = $(if ($left -eq 1) { 'progress' } else { 'done' })
             & $info ("idle        : {0}" -f $(if ($left -eq 1) { 'work is still waiting -- the next idle pass goes on' } else { 'nothing waits any more' }))
         }

@@ -97,6 +97,18 @@ function Get-DiscoveryFromEntra {
         $onPage = { param($PageRows) $batch = New-Object System.Collections.Generic.List[object]; foreach ($d in $PageRows) { $x = & $buildDevice $d; if ($x) { $batch.Add($x) } }; $null = Add-SIDiscoverStreamAssets -Stream $stream -Assets $batch.ToArray() }
         $page = Invoke-SIPagedRest -Url $url -Token $token -SourceLabel 'Entra /devices' -OnPage $onPage
         if (-not $page.Complete) { Write-Warning ('Entra: {0} -- continuing with {1} row(s) from {2} page(s); the run is NOT blocked.' -f $page.Error, $page.Count, $page.Pages) }
+        # 3.1.82 (fix request 7e1408a4): a read that stopped early is NOT complete -- its devices are never read as gone and
+        # its count never becomes the new normal level of the asset-drop check (as MDE and Intune already say)
+        Set-SIFullSourcePull -SourceSystem 'entra-device' -Complete ([bool]$page.Complete) -ErrorText ([string]$page.Error)
+        # Entra's own device count beside the devices read: said when clearly fewer came (a warning only -- the read is not
+        # held). The count is a separate, eventually consistent read taken after the read, so devices enrolled meanwhile
+        # make it a little higher: a gap of at most 1 % or 10 devices is not said.
+        if ($page.Complete -and (Get-Command -Name Get-SIGraphObjectCount -ErrorAction SilentlyContinue)) {
+            $entraTotal = Get-SIGraphObjectCount -Collection 'devices' -Token $token
+            if ($null -ne $entraTotal -and ([long]$entraTotal - [long]$page.Count) -gt [Math]::Max(10L, [long]([long]$entraTotal * 0.01))) {
+                Write-Warning ('Entra ID devices: {0:N0} read, but Entra ID reports {1:N0} devices. If this repeats over several runs, tell your support partner.' -f [long]$page.Count, [long]$entraTotal)
+            }
+        }
         if ($global:SI_DiscoverStreamCounts) { $global:SI_DiscoverStreamCounts['Entra'] = [int]$page.Count }
         Write-SIInfo ('   Entra: {0} row(s) streamed into {1} part(s), page by page' -f $page.Count, $stream.Parts)
         return
@@ -108,6 +120,8 @@ function Get-DiscoveryFromEntra {
         $page = Invoke-SIFullAwareGraphPull -SourceSystem 'entra-device' -SecurityUrl $url -Label 'Entra /devices' -Fetch { param($u, $l) Invoke-SIPagedRest -Url $u -Token $token -SourceLabel $l }
     } else {
         $page = Invoke-SIPagedRest -Url $url -Token $token -SourceLabel 'Entra /devices'
+        # 3.1.82 (fix request 7e1408a4): the read's completeness, as the streaming path above (the full level's pull says it itself)
+        Set-SIFullSourcePull -SourceSystem 'entra-device' -Complete ([bool]$page.Complete) -ErrorText ([string]$page.Error)
     }
     foreach ($d in $page.Rows) { [void]$rows.Add($d) }
     if (-not $page.Complete) {

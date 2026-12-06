@@ -4032,7 +4032,7 @@ function Complete-RAReportInStream {
     # RUN-WEIGHT-1 (2026-12-01): the column-fill guard's counts, ONCE per report, in SQL over the stored rows (its own try:
     # the guard never costs a report -- a count that cannot be had leaves the report out of this run's comparison)
     if ($null -ne $global:RA_ColumnFillThisRun) {
-        try { $global:RA_ColumnFillThisRun[[string]$ReportName] = Get-RAStreamColumnFill -Stream $script:RAStream -Columns @($cur.Columns) }
+        try { $global:RA_ColumnFillThisRun[[string]$ReportName] = Get-RAStreamColumnFill -Stream $script:RAStream -Columns @($cur.Columns) -Total ([long]$fin.Stored) -Log { param($l, $t) Write-Info $t } -Beat (Get-Variable -Name __rpBeat -ValueOnly -ErrorAction SilentlyContinue) }   # #1558: it says how far it is; the report's beat moves
         catch { $global:RA_ColumnFillThisRun.Remove([string]$ReportName); Write-Warn2 ("[ColumnFillGuard] snapshot skipped for {0}: {1}" -f $ReportName, $_.Exception.Message) }
     }
     Write-Info (Format-RAPhaseLine -Times $cur.Times -What ("report '{0}'{1}" -f $cur.Name, $(if ($script:RAScaleSplit) { ' (the part put together here, and its own slices)' } else { '' })))   # #873 A
@@ -4406,7 +4406,7 @@ function Invoke-RAScaleOutProducerPass {
     # its line, and the step's progress record moves with them (progress only: nothing about the wait changes)
     $__soSince = [datetime]::UtcNow.AddMinutes(-5)
     $w = Wait-RAScaleOutItems -Store $store -Manifest $m -UseKeda $useKeda -ScaledWorkers $(if ($useKeda) { $__soWorkers } else { 0 }) -LocalWorker { Invoke-RAScaleOutLocalWorker } -Log { param($l, $t) if ($l -eq 'WARN') { Write-Warn2 $t } else { Write-Info $t } } `
-            -SliceProgress { param($open) Get-RAScaleOutSliceProgress -Rows (Get-RAWorkerSliceRows -Stream $script:RAStream -SinceUtc $__soSince) -OpenReports $open } `
+            -SliceProgress { param($open, $workers) Get-RAScaleOutSliceProgress -Rows (Get-RAWorkerSliceRows -Stream $script:RAStream -SinceUtc $__soSince) -OpenReports $open -Workers @($workers) } `
             -OnProgress { param($rd, $rn, $sd, $st) Write-RAStepProgressRow -Stream $script:RAStream -Phase $(if ($st -gt 0) { 'reports {0} of {1} done; the running reports: query slices {2} of {3} done' -f $rd, $rn, $sd, $st } else { 'reports {0} of {1} done' -f $rd, $rn }) -Done $rd -Total $rn }
     $handovers = Read-RAScaleOutHandovers -Store $store -Manifest $m
     $state = Get-RAScaleOutEngineState
@@ -6010,6 +6010,12 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
               -not (Test-RASplitReducesFailure -Tried $(if ($__subTried.ContainsKey($root)) { $__subTried[$root] } else { @{} }) -Failed $(if ($__subFailed.ContainsKey($root)) { $__subFailed[$root] } else { @{} }) -Depth $depth -Step $(if ($pGw) { 2 } else { 1 }))) {
               $prunedSubtreeCount++
               if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Lost = $true }   # #1216: its rows stay unknown
+              if ($item.ContainsKey('FX') -and [string]$item.FX) {
+                  # #1557: this slice was refused because of lookups that did not get smaller when it was split -- that is the reason
+                  Write-Warn2 ("query slice {0}/{1} of bucket {2}: {3}" -f ($pN + 1), $pT, ($root + 1), [string]$item.FX)
+                  Add-RABucketLoss ("query slice {0}/{1}: {2}" -f ($pN + 1), $pT, [string]$item.FX)
+                  continue
+              }
               Write-Warn2 ("[sub-bucket] slice {0}/{1} (depth {2}) of bucket {3}: not split further -- its smaller slices were refused for their size or time as often as their parents were, so a finer split does not reduce the failure; its rows are unknown, not resolved" -f $pN, $pT, $depth, ($root + 1))
               Add-RABucketLoss ("sub-bucket index {0}/{1} (depth {2}): not split further -- splitting did not reduce the failure of bucket {3}" -f $pN, $pT, $depth, ($root + 1))
               continue
@@ -6226,7 +6232,23 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                       }
                       # a child refused for its REQUEST size whose inlined CL rows shrink with every split is not futile:
                       # a finer split makes it fit (Test-RASplitCanStillFit) -- it never counts towards the futile-prune
-                      $__subCanFit = ($subAction -eq 'Split') -and (Test-RASplitCanStillFit -Err $_ -InlineBytes ([long]$script:_LastHybridInlineBytes) -OverheadBytes ([long]$script:_LastHybridQueryBodyOverheadBytes))
+                      # #1557: the lookups cut to the slice's KEYS shrink only when the smaller slice carries fewer keys -- measured
+                      # against the slice this one was split from (PC: its key-cut bytes when it was refused). Not smaller: they are
+                      # part of what a finer split does not shrink (Get-RASplitFitBytes), and when they are over the limit and did not
+                      # get smaller over TWO splits in a row (NS: the parent's own measure), this slice is a named loss (si-ra-0302);
+                      # its siblings go on. Live 2026-12-03: 29 slices, the same 1.8 MB at every depth 6..12.
+                      $__fx = Get-RAFixedLookupMeasure -Err $_ -Shape $script:_RAHybridLastRequest -ParentCutBytes $(if ($item.ContainsKey('PC')) { [long]$item.PC } else { -1L })
+                      if ($subAction -eq 'Split' -and $subRC -le 1 -and [bool]$__fx.NotShrunk -and [bool]$__fx.OverLimit -and $item.ContainsKey('NS') -and [bool]$item.NS) {
+                          if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Lost = $true; $__abSplitSlices[$root].SizeFails = [int]$__abSplitSlices[$root].SizeFails + 1 }
+                          Write-Warn2 ("query slice {0}/{1} of bucket {2}: {3}" -f ($subN + 1), $newT, ($root + 1), [string]$__fx.Reason)
+                          Add-RABucketLoss ("query slice {0}/{1}: {2}" -f ($subN + 1), $newT, [string]$__fx.Reason)
+                          continue
+                      }
+                      # #1557 (review 2): the key-cut lookups move to what a finer split does not shrink only after TWO splits in a row
+                      # that did not shrink them (this one AND the parent's, NS) -- one such split changes nothing; the limit is the
+                      # request limit this run uses (Get-RAHuntingRequestCapBytes), never a fixed 1 MB
+                      $__fitB = Get-RASplitFitBytes -Shape $script:_RAHybridLastRequest -ParentCutBytes $(if ($item.ContainsKey('PC')) { [long]$item.PC } else { -1L }) -ParentNotShrunk ($item.ContainsKey('NS') -and [bool]$item.NS) -InlineBytes ([long]$script:_LastHybridInlineBytes) -OverheadBytes ([long]$script:_LastHybridQueryBodyOverheadBytes)
+                      $__subCanFit = ($subAction -eq 'Split') -and (Test-RASplitCanStillFit -Err $_ -InlineBytes ([long]$__fitB.Inline) -OverheadBytes ([long]$__fitB.Overhead) -LimitBytes ([long](Get-RAHuntingRequestCapBytes)))
                       if ($subAction -eq 'Split' -and -not $__subCanFit) {
                           # #880: asked and refused for its size or time at this depth (Test-RASplitReducesFailure)
                           & $__subCount $__subTried $root $depth
@@ -6241,7 +6263,8 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                           if ($__subCanFit) { Write-Info ("[sub-bucket] depth={0} parent={1}/{2} sub={3}/{4}: the request is still over the service's size limit, and a finer split makes it smaller -- split again (depth {5})" -f $depth, $pN, $pT, ($j + 1), $pFan, ($depth + 1)) }
                           else { Write-Warn2 ("[sub-bucket] depth={0} parent={1}/{2} sub={3}/{4} still too large or too slow -- queueing for further split (depth {5})" -f $depth, $pN, $pT, ($j + 1), $pFan, ($depth + 1)) }
                           # a row part stays a row part (its children split its rows further, never the whole key slice again)
-                          $subQueue.Enqueue(@{ N = $subN; T = $newT; D = ($depth + 1); PK = $thisParentKey; R = $root; How = $(if ($subRC -gt 1) { 'row' } else { 'key' }); RC = $subRC; RI = $subRI; M = $false; F = [bool]$__subCanFit; K = $(if ($__subGw) { 2 } else { $subFanOut }); G = [bool]$__subGw })
+                          $subQueue.Enqueue(@{ N = $subN; T = $newT; D = ($depth + 1); PK = $thisParentKey; R = $root; How = $(if ($subRC -gt 1) { 'row' } else { 'key' }); RC = $subRC; RI = $subRI; M = $false; F = [bool]$__subCanFit; K = $(if ($__subGw) { 2 } else { $subFanOut }); G = [bool]$__subGw
+                                             PC = [long]$__fx.CutBytes; NS = [bool]$__fx.NotShrunk; FX = $(if ([bool]$__fx.NotShrunk -and [bool]$__fx.OverLimit -and $item.ContainsKey('NS') -and [bool]$item.NS) { [string]$__fx.Reason } else { '' }) })   # #1557: FX only after two splits in a row
                           # #737: a sub-slice that had to go deeper is itself evidence the bucket was large (or slow)
                           if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Seconds += [double]$__abSubSw.Elapsed.TotalSeconds }
                       } elseif ($subAction -eq 'Split') {
@@ -6255,7 +6278,8 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                           $subWhy = if ($subAction -eq 'Retry' -and $__subBusy) { ("Defender kept refusing it as busy through {0} retries and {1} later round(s)" -f $subTransientRetries, $pRounds) } elseif ($subAction -eq 'Retry') { ("API throttling/unavailable survived {0} retries and {1} later round(s)" -f $subTransientRetries, $pRounds) } elseif ($subAction -eq 'Defect') { 'query defect' } else { 'failed (non-timeout)' }
                           Write-Err2 ("[sub-bucket] depth={0} parent={1}/{2} sub={3}/{4} {5}: {6}" -f $depth, $pN, $pT, ($j + 1), $pFan, $subWhy, $subErr)
                           # #62 LOSS PATH 6.
-                          Add-RABucketLoss ("sub-bucket depth={0} parent={1}/{2} sub={3}/{4}: {5} -- {6}" -f $depth, $pN, $pT, ($j + 1), $pFan, $subWhy, $subErr)
+                          # #1557 (review 2): a slice that could not be built in memory (si-ra-0303) is named plainly, its code first
+                          Add-RABucketLoss ($(if ([string]$subErr -match '^could not be built in memory \(si-ra-0303\)') { "query slice {0}/{1}: {2}" -f ($subN + 1), $newT, $subErr } else { "sub-bucket depth={0} parent={1}/{2} sub={3}/{4}: {5} -- {6}" -f $depth, $pN, $pT, ($j + 1), $pFan, $subWhy, $subErr }))
                       }
                   }
               }

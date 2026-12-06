@@ -1248,6 +1248,53 @@ function Invoke-SIUpdaterSupportStandingRecheck {
     } catch { Write-UpdLog ('support standing access: not re-checked ({0}) -- checked again at the next update' -f $_.Exception.Message); $null }
 }
 
+function Invoke-SIUpdaterSupportProcedureCheck {
+    <#
+        #1547 (Invardia 2026-12-04): THE SUPPORT PROCEDURES OLDER THAN THIS RELEASE, reported on EVERY run. A changed signed
+        procedure reaches an install ONLY through the admin re-sign (the updater is DENIED ALTER on them and holds no
+        db_owner), so the updater READS, per product database (the Pro database and the list it records, cfg.InstallState
+        'SupportGrantDatabases'), which release's text each of the four procedures carries (engine\pro-settings\
+        SI-SupportGrantSql.ps1 Get-SISupportGrantVersionSql -- its catalog read needs VIEW DEFINITION, which si_updater holds;
+        a text it cannot read is "not checked"). An EARLIER release's text = one plain line + a Support-app step (Invardia
+        re-signs them through the Support app, no support session open: release\handover\3.1.82-support-resign.md). This
+        release's text everywhere = nothing said. READ ONLY; never throws, never fails or holds the update.
+        -Open { param([string]$Database) } -> the query seam of that database (the same server); -Store: the Pro database.
+        Returns @{ Lines; Support; Results } or $null when nothing could be read.
+    #>
+    param([Parameter(Mandatory)][string]$SIRoot, $Store, [scriptblock]$Open)
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return $null }
+        if (-not (Get-Command -Name Get-SISupportGrantVersionSql -ErrorAction SilentlyContinue)) {
+            $lib = [IO.Path]::Combine($SIRoot, 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1')
+            if (-not (Test-Path -LiteralPath $lib)) { return $null }
+            . $lib
+        }
+        $lines = [System.Collections.Generic.List[string]]::new(); $support = [System.Collections.Generic.List[string]]::new()
+        $results = [System.Collections.Generic.List[object]]::new()
+        $read = { param([scriptblock]$Sql, [string]$Name)
+            $rows = @(& $Sql (Get-SISupportGrantVersionSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+            ConvertFrom-SISupportGrantVersion -Database $Name -Rows $rows }
+        $pro = & $read $Store.Invoke ''
+        $results.Add($pro)
+        foreach ($d in @($pro.Databases)) {
+            if ($d -ieq $pro.Database) { continue }
+            if (-not $Open) { $lines.Add(('support procedures: {0} not checked (it could not be opened here)' -f $d)); continue }
+            try { $results.Add((& $read (& $Open $d) $d)) }
+            catch { $lines.Add(('support procedures: {0} not checked ({1}) -- checked again at the next update' -f $d, (($_.Exception.Message -split "`n")[0]))) }
+        }
+        foreach ($v in $results) {
+            $w = Get-SISupportGrantVersionLine -Version $v
+            if ($w.Line) { $lines.Add($w.Line) }
+            if ($w.Support) {
+                $support.Add($w.Support)
+                if (Get-Command -Name Add-SIUpdaterCustomerAction -ErrorAction SilentlyContinue) { Add-SIUpdaterCustomerAction -Step 'post-roll' -Text ('Support-app step: ' + $w.Support) -Class 'arm-403' }
+            }
+        }
+        foreach ($l in $lines) { Write-UpdLog $l }
+        [pscustomobject]@{ Lines = $lines.ToArray(); Support = $support.ToArray(); Results = $results.ToArray() }
+    } catch { try { Write-UpdLog ('support procedures: not checked ({0}) -- checked again at the next update' -f (($_.Exception.Message -split "`n")[0])) } catch { }; $null }
+}
+
 function Invoke-SIUpdaterSupportAppRecord {
     <#
         #1161 (agreed with Invardia 2026-11-10): on EVERY run of an install (Pro and Community alike -- support is never

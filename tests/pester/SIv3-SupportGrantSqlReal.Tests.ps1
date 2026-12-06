@@ -61,6 +61,8 @@ Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Ski
             $script:App = [guid]::NewGuid().ToString()
             $sid = ConvertTo-SISupportGrantSid -ClientId $script:App
             Master "CREATE DATABASE [$($script:DbName)]"
+            # #1547: read committed SNAPSHOT on, as every Azure SQL database has it -- the race of the consent read is real only so
+            Master "ALTER DATABASE [$($script:DbName)] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE"
             # #1540 (b): the password is kept so a test can hold a session open AS the Support app
             $script:LoginPwd = 'P' + [guid]::NewGuid().ToString('N') + '!a1'
             Master ("CREATE LOGIN [{0}] WITH PASSWORD = N'{1}', SID = {2}, CHECK_POLICY = OFF" -f $script:Login, $script:LoginPwd, $sid)
@@ -245,11 +247,11 @@ Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Ski
             [int](& $script:A 'SELECT COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL' @{} 'scalar') | Should -Be 0
             (& $script:Member 'si_support_read') | Should -Be 1 -Because 'read keeps the standing read-only access (framework point 5)'
             { & $script:As 'Invardia Support' 'CREATE TABLE dbo.PesterBySupportRead (Id int);' @{} 'nonquery' } | Should -Throw
-            # what the heartbeat sends (SupportAccess), read from this database as the engine: no admin, no grant open. (The signed
-            # status procedure finds the Support app's user only through the consent row, so with no row it reads level none /
-            # readUser false although the read-only user is there -- #1540 open point, a signed-procedure change.)
+            # what the heartbeat sends (SupportAccess), read from this database as the engine: no admin, no grant open -- and
+            # (#1547) level READ: the status procedure finds the Support app's read-only user without the consent row
             $st = ConvertTo-SISupportAccessState -Status (Get-SISupportGrantStatus -Databases ([ordered]@{ pester = $script:Eng }) -NowUtc ([datetime]::UtcNow))
-            $st.Wire.level | Should -BeIn @('none', 'read')
+            $st.Wire.level | Should -Be 'read'
+            $st.Wire.readUser | Should -BeTrue
             $st.Wire.Contains('adminUntil') | Should -BeFalse
             # the portal back to setup: the row is written again and a session opens
             (Invoke-SISupportPortalConsent -Get (& $answer 'setup') -Sql $upd -InstallKey 'k').Action | Should -Be 'applied'
@@ -263,6 +265,77 @@ Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Ski
         }
     }
 
+    It '#1547 at Read only (no consent row) the status still finds the Support app''s read-only user -- from cfg.InstallState SupportApp, else the ONE member of the read-only role; a record naming another app, or two members, is never guessed' {
+        & $script:A "IF OBJECT_ID(N'cfg.InstallState') IS NULL CREATE TABLE cfg.InstallState (Name nvarchar(64) NOT NULL CONSTRAINT PK_T_InstallState5 PRIMARY KEY, Value nvarchar(max) NOT NULL, [Version] nvarchar(32) NULL, UpdatedAt datetime2(0) NOT NULL CONSTRAINT DF_T_InstallState_At5 DEFAULT SYSUTCDATETIME(), UpdatedBy nvarchar(256) NOT NULL);" @{} 'nonquery'
+        $saved = @(& $script:A 'SELECT AppId, [Level], Source, ConsentedBy FROM cfg.SupportConsent' @{} 'rows')[0]
+        $status = { @(& $script:Eng (Get-SISupportGrantCallSql -Name Status) @{} 'rows')[0] }
+        $access = { ConvertTo-SISupportAccessState -Status (Get-SISupportGrantStatus -Databases ([ordered]@{ pester = $script:Eng }) -NowUtc ([datetime]::UtcNow)) }
+        $record = { param([string]$v) & $script:A "DELETE FROM cfg.InstallState WHERE Name = N'SupportApp';" @{} 'nonquery'; if ($v) { & $script:A "INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'SupportApp', @v, N'pester');" @{ v = $v } 'nonquery' } }
+        & $script:A 'DELETE FROM cfg.SupportConsent;' @{} 'nonquery'
+        try {
+            # (1) the Pro database: the Support app the install RECORDED
+            & $record $script:App
+            $r = & $status
+            [int]$r['UserPresent'] | Should -Be 1 -Because 'the read-only user is there (3.1.81 read it as not there: the consent row was its only source)'
+            [int]$r['ReadOnlyHeld'] | Should -Be 1
+            $r['Consent'] | Should -BeNullOrEmpty
+            $a = & $access
+            $a.Wire.level | Should -Be 'read'; $a.Wire.readUser | Should -BeTrue; $a.Wire.Contains('adminUntil') | Should -BeFalse
+            # (2) another product database (no record): the one member of the read-only role
+            & $record ''
+            [int](& $status)['UserPresent'] | Should -Be 1
+            (& $access).Wire.level | Should -Be 'read'
+            # (3) a record naming ANOTHER app wins (never a guess): its user is not here
+            & $record ([guid]::NewGuid().ToString())
+            [int](& $status)['UserPresent'] | Should -Be 0
+            (& $access).Wire.level | Should -Be 'none'
+            # (4) no record and TWO principals in the read-only role: no guess
+            & $record ''
+            & $script:A "CREATE USER si_t_other WITHOUT LOGIN; ALTER ROLE si_support_read ADD MEMBER si_t_other;" @{} 'nonquery'
+            [int](& $status)['UserPresent'] | Should -Be 0
+        } finally {
+            try { & $script:A "IF DATABASE_PRINCIPAL_ID(N'si_t_other') IS NOT NULL BEGIN ALTER ROLE si_support_read DROP MEMBER si_t_other; DROP USER si_t_other; END" @{} 'nonquery' } catch { }
+            & $script:A "DELETE FROM cfg.InstallState WHERE Name = N'SupportApp';" @{} 'nonquery'
+            & $script:A 'DELETE FROM cfg.SupportConsent;' @{} 'nonquery'
+            & $script:A "INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, @a, @l, @s, @b);" @{ a = [string]$saved['AppId']; l = [string]$saved['Level']; s = [string]$saved['Source']; b = [string]$saved['ConsentedBy'] } 'nonquery'
+        }
+        [int](& $status)['UserPresent'] | Should -Be 1
+    }
+
+    It '#1547 the RACE on real SQL (read committed snapshot on, as Azure SQL): a consent removal holding the support grant lock -> the open WAITS for it, then refuses (51803, no-consent); nothing is granted' {
+        $saved = @(& $script:A 'SELECT AppId, [Level], Source, ConsentedBy FROM cfg.SupportConsent' @{} 'rows')[0]
+        $cs = "Server=$($env:SI_TEST_LOCALSQL);Database=$($script:DbName);$($env:SI_TEST_SQL_AUTH);Connection Timeout=30;Pooling=false"
+        $ca = New-Object System.Data.SqlClient.SqlConnection $cs; $cb = New-Object System.Data.SqlClient.SqlConnection $cs
+        $ca.Open(); $cb.Open()
+        $tx = $null
+        try {
+            # session A: the removal (the updater's consent write to Read only / None takes this lock first), NOT committed yet
+            $tx = $ca.BeginTransaction()
+            $c1 = $ca.CreateCommand(); $c1.Transaction = $tx; $c1.CommandTimeout = 60
+            $c1.CommandText = "DECLARE @lk int; EXEC @lk = sys.sp_getapplock @Resource = N'si-support-grant', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 10000; IF @lk < 0 THROW 50000, N'pester: no lock', 1; DELETE FROM cfg.SupportConsent WHERE Id = 1;"
+            [void]$c1.ExecuteNonQuery()
+            # session B: the engine's open, at the same moment
+            $c2 = $cb.CreateCommand(); $c2.CommandTimeout = 120
+            $c2.CommandText = "EXECUTE AS USER = N'si_t_engine'; " + (Get-SISupportGrantCallSql -Name Open) + ' REVERT;'
+            $p = @{ RequestId = [guid]::NewGuid().ToString(); Level = 'setup'; MaxUntilUtc = [datetime]::UtcNow.AddMinutes(30).ToString('yyyy-MM-ddTHH:mm:ssZ'); Reason = 'pester race'; Ticket = 'T-R'; StartedBy = 'pester' }
+            foreach ($k in $p.Keys) { [void]$c2.Parameters.AddWithValue('@' + $k, [string]$p[$k]) }
+            $task = $c2.ExecuteNonQueryAsync()
+            Start-Sleep -Seconds 3
+            $task.IsCompleted | Should -BeFalse -Because 'the open waits for the removal''s lock'
+            $tx.Commit(); $tx = $null
+            $e = $null; try { [void]$task.GetAwaiter().GetResult() } catch { $e = $_ }
+            $e | Should -Not -BeNullOrEmpty -Because 'the consent was read before the lock (3.1.81): the open granted setup although the customer had just chosen Read only'
+            Get-SISupportGrantErrorResult $e | Should -Be 'no-consent'
+            (& $script:Member 'db_owner') | Should -Be 0
+            [int](& $script:A 'SELECT COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL' @{} 'scalar') | Should -Be 0
+        } finally {
+            if ($tx) { try { $tx.Rollback() } catch { } }
+            try { $ca.Dispose() } catch { }; try { $cb.Dispose() } catch { }
+            if ([int](& $script:A 'SELECT COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL' @{} 'scalar') -gt 0) { & $script:A 'DELETE FROM cfg.SupportConsent;' @{} 'nonquery'; & $script:A "INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, @a, @l, @s, @b);" @{ a = [string]$saved['AppId']; l = [string]$saved['Level']; s = [string]$saved['Source']; b = [string]$saved['ConsentedBy'] } 'nonquery'; $null = & $script:Close }
+            & $script:A 'DELETE FROM cfg.SupportConsent;' @{} 'nonquery'
+            & $script:A "INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, @a, @l, @s, @b);" @{ a = [string]$saved['AppId']; l = [string]$saved['Level']; s = [string]$saved['Source']; b = [string]$saved['ConsentedBy'] } 'nonquery'
+        }
+    }
     It '#1540 (b) support goes DOWN while a troubleshoot session is open -> closed AT ONCE (drop to read, drop to none, "support closed"): marker closed, the added role removed, user + read-only role kept, the Support app''s session found and ended where SQL lets it' {
         if (-not (Get-Command -Name Get-SISupportCloseReason -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\support-grant\SI-SupportGrant.ps1') }
         & $script:A "IF OBJECT_ID(N'cfg.InstallState') IS NULL CREATE TABLE cfg.InstallState (Name nvarchar(64) NOT NULL CONSTRAINT PK_T_InstallState2 PRIMARY KEY, Value nvarchar(max) NOT NULL, [Version] nvarchar(32) NULL, UpdatedAt datetime2(0) NOT NULL CONSTRAINT DF_T_InstallState_At2 DEFAULT SYSUTCDATETIME(), UpdatedBy nvarchar(256) NOT NULL);" @{} 'nonquery'

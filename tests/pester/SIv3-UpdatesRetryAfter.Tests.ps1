@@ -101,11 +101,36 @@ Describe 'the rule: 503 / 429 asked again after Retry-After, at most 3 attempts 
         (Invoke-SIInvardiaRetry -Call { & $g.Http } -Sleep $g.Sleep -MaxAttempts 2).Status | Should -Be 429
         $g.Calls.Count | Should -Be 2; @($g.Waits) | Should -Be @(5)
     }
-    It 'Retry-After as an HTTP date -> TREATED AS 30 s (not a number of seconds; never parsed)' {
-        $f = New-RtFake @((A 503 'Wed, 21 Oct 2026 07:28:00 GMT'), (A 200))
+    It 'UPDATE-RETRY-AFTER-1 (3.1.82): BOTH RFC 9110 forms -- seconds, an IMF-fixdate 60 s ahead waits ~60 s; 10 min ahead and garbage GIVE UP (never a guessed 30 s)' {
+        # red on 3.1.81: every HTTP-date was a guessed 30 s
+        $now = [datetime]::SpecifyKind([datetime]'2026-12-05T10:00:00', [DateTimeKind]::Utc)
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter '45' -NowUtc $now | Should -Be 45
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter 'Sat, 05 Dec 2026 10:01:00 GMT' -NowUtc $now | Should -Be 60
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter 'Saturday, 05-Dec-26 10:01:00 GMT' -NowUtc $now | Should -Be 60 -Because 'the obsolete RFC 850 form'
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter 'Sat Dec  5 10:01:00 2026' -NowUtc $now | Should -Be 60 -Because 'asctime'
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter 'Sat, 05 Dec 2026 09:00:00 GMT' -NowUtc $now | Should -Be -1 -Because 'a date already past (3.1.82 review, as PIM): the 30-second default, never a tight loop'
+        ConvertTo-SIInvardiaRetryWait -RetryAfter 'Sat, 05 Dec 2020 09:00:00 GMT' | Should -Be 30
+        Get-SIInvardiaRetryStep -Status 503 -RetryAfter 'Sat, 05 Dec 2020 09:00:00 GMT' -Attempt 1 | Should -Be 30
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter 'soon-ish' -NowUtc $now | Should -Be -2
+        # through the rule, against the real clock: 60 s ahead = one wait of about 60 s
+        $f = New-RtFake @((A 503 ([datetime]::UtcNow.AddSeconds(60).ToString('r'))), (A 200))
         $null = Invoke-SIInvardiaRetry -Call { & $f.Http } -Sleep $f.Sleep
-        @($f.Waits) | Should -Be @(30)
-        ConvertTo-SIInvardiaRetryWait -RetryAfter ([datetime]::UtcNow.AddSeconds(60).ToString('r')) | Should -Be 30
+        $f.Waits.Count | Should -Be 1
+        [int]$f.Waits[0] | Should -BeGreaterOrEqual 55
+        [int]$f.Waits[0] | Should -BeLessOrEqual 61
+        # 10 minutes ahead: above 120 s -- given up at once, never waited for
+        $first = A 503 ([datetime]::UtcNow.AddMinutes(10).ToString('r'))
+        $g = New-RtFake @($first, (A 200))
+        $r = Invoke-SIInvardiaRetry -Call { & $g.Http } -Sleep $g.Sleep
+        $g.Calls.Count | Should -Be 1; $g.Waits.Count | Should -Be 0
+        [object]::ReferenceEquals($r, $first) | Should -BeTrue
+        # garbage: unparsable -- given up at once (the answer back as it came), never a guessed default
+        $bad = A 429 'Wed, 99 Foo 2026 25:61:00 GMT'
+        $h = New-RtFake @($bad, (A 200))
+        $r = Invoke-SIInvardiaRetry -Call { & $h.Http } -Sleep $h.Sleep
+        $h.Calls.Count | Should -Be 1; $h.Waits.Count | Should -Be 0
+        [object]::ReferenceEquals($r, $bad) | Should -BeTrue
+        Get-SIInvardiaRetryStep -Status 503 -RetryAfter 'garbage' | Should -Be -1
     }
     It '429 -> the same as 503 (<Why>)' -ForEach @(
         @{ Why = 'Retry-After 7, then 200'; Seq = @(@(429, '7'), @(200, $null)); Calls = 2; Waits = @(7) }
@@ -138,18 +163,18 @@ Describe 'the rule: 503 / 429 asked again after Retry-After, at most 3 attempts 
         @{ Why = 'RetryAfter as a number'; Ans = [pscustomobject]@{ Status = 429; RetryAfter = 45 }; Want = 45 }
         @{ Why = 'RetryAfter 0 = none (the HTTP layer''s "absent")'; Ans = [pscustomobject]@{ Status = 503; RetryAfter = 0 }; Want = 30 }
         @{ Why = 'a TimeSpan'; Ans = [pscustomobject]@{ Status = 503; RetryAfter = [TimeSpan]::FromSeconds(61.2) }; Want = 62 }
-        @{ Why = 'not a number'; Ans = [pscustomobject]@{ Status = 503; RetryAfterHeader = 'soon' }; Want = 30 }
-        @{ Why = 'a negative number'; Ans = [pscustomobject]@{ Status = 503; RetryAfterHeader = '-5' }; Want = 30 }
+        @{ Why = 'not a number nor an HTTP-date: given up (UPDATE-RETRY-AFTER-1)'; Ans = [pscustomobject]@{ Status = 503; RetryAfterHeader = 'soon' }; Want = -1 }
+        @{ Why = 'a negative number: unparsable, given up'; Ans = [pscustomobject]@{ Status = 503; RetryAfterHeader = '-5' }; Want = -1 }
         @{ Why = 'StatusCode instead of Status'; Ans = [pscustomobject]@{ StatusCode = 503; RetryAfterHeader = '4' }; Want = 4 }
     ) {
         $f = New-RtFake @($Ans, (A 200))
         $null = Invoke-SIInvardiaRetry -Call { & $f.Http } -Sleep $f.Sleep
-        @($f.Waits) | Should -Be @($Want)
+        if ($Want -eq -1) { $f.Waits.Count | Should -Be 0; $f.Calls.Count | Should -Be 1 } else { @($f.Waits) | Should -Be @($Want) }
     }
-    It '.NET''s RetryConditionHeaderValue (HttpClient): seconds are used, a date is 30 s' {
+    It '.NET''s RetryConditionHeaderValue (HttpClient): seconds are used, a date is the seconds from now (UPDATE-RETRY-AFTER-1)' {
         Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
         ConvertTo-SIInvardiaRetryWait -RetryAfter ([System.Net.Http.Headers.RetryConditionHeaderValue]::new([TimeSpan]::FromSeconds(17))) | Should -Be 17
-        ConvertTo-SIInvardiaRetryWait -RetryAfter ([System.Net.Http.Headers.RetryConditionHeaderValue]::new([DateTimeOffset]::UtcNow.AddMinutes(1))) | Should -Be 30
+        ConvertTo-SIInvardiaRetryWait -RetryAfter ([System.Net.Http.Headers.RetryConditionHeaderValue]::new([DateTimeOffset]::UtcNow.AddMinutes(1))) | Should -BeIn (55..61)
         $m = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::ServiceUnavailable)
         $m.Headers.RetryAfter = [System.Net.Http.Headers.RetryConditionHeaderValue]::new([TimeSpan]::FromSeconds(30))
         Get-SIInvardiaRetryAfterHeader $m | Should -Be '30'

@@ -481,6 +481,8 @@ function Get-SITelemetryOptionalFields { @('wave', 'releaseMode', 'components', 
                                           'docsVersion',
                                           # #1266 TRANSIENT-RETRY-1 (Invardia 1.0.1093): a validator without it never costs the failure itself
                                           'Retry',
+                                          # ScopedDirectory (Invardia 2026-12-05, every product): behind its own switch, off until the contract carries it
+                                          'ScopedDirectory',
                                           # OPEN-04: the shared any-product SignedRequests (PIM's shape + SI's soft adoptedUtc / waitingSince) -- behind its own switch
                                           'SignedRequests') }
 # (EndedUtc -- RUN-MONITOR-STALE-1 -- is NOT on this list: it rides on EVERY run record and Invardia took it server-first, so
@@ -675,7 +677,7 @@ function Send-SITelemetryRecordWithFallback {
     foreach ($n in $opt) { $Record.PSObject.Properties.Remove($n) }
     $r2 = & $Transport $Record $Context.Endpoint $Context.AccessCode $TimeoutSec
     if ("$($r2.Status)" -ne 'ok') { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }
-    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'runProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests') }).Count) {
+    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'runProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests', 'ScopedDirectory') }).Count) {
         if (-not $global:SI_UplinkCausesWarned) { $global:SI_UplinkCausesWarned = $true; Write-SIUplinkDiag ("Invardia did not take the Invardia support link's report with the report causes / capability fields ({0}) -- it was sent without them" -f (ConvertTo-AitUplinkRedacted -Text $first)) }
     }
     if (-not $hadRelease) { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }

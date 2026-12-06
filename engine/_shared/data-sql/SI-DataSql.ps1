@@ -200,7 +200,11 @@ function New-SIDataSqlInvoke {
                 }
             } catch {
                 # 2026-12-01 (3.1.66) a timeout or the database's throttling: the pacing backs off (never fails the statement's own path)
-                if ($distressFn) { try { $null = & $distressFn -ErrorRecord $_ } catch { } }
+                # (3.1.82 #1563, review round 1) EXCEPT the caller's OWN call limit (-p SICommandTimeoutSec: the issue rows' measured
+                # limit, a retention batch's, the duplicate check's budget) -- the engine stopped its own statement, the database
+                # did not answer slowly: never a reason for the pacing to slow everything after it
+                $ownLimit = ($callTimeout -ne $timeout -and [string]$_.Exception.Message -match '(?i)timeout expired|timeout period elapsed')
+                if ($distressFn -and -not $ownLimit) { try { $null = & $distressFn -ErrorRecord $_ } catch { } }
                 # a broken connection is not handed out again by the pool
                 if ($cn -is [System.Data.SqlClient.SqlConnection]) { try { [System.Data.SqlClient.SqlConnection]::ClearPool($cn) } catch { } }
                 throw

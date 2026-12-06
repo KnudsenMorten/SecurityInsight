@@ -19,7 +19,8 @@
     </ul>
     <p>The role given here is the role the person has. Roles given earlier in Microsoft Entra (on the enterprise application <em>SecurityInsight</em>) were moved into this table once, marked "carried over from Entra" -- nobody gained or lost access by it. After that, changing or removing a person here is all it takes.</p>
     <p><strong>Send SecurityInsight mail to</strong>: an admin account often has no mailbox anyone reads. Give the person's normal mail address here and every SecurityInsight mail to that account -- reports, alerts, approvals -- goes there instead (never to both). Leave it empty to use the account's own mail. The table shows where each person's mail goes.</p>
-    <p>A change applies within a few seconds. A group's members get the group's role@(Model.LiveDirectory ? "" : " when their sign-in carries the group"). Every change is in the change history with your name and reason.</p>
+    <p>A change applies within a few seconds. A group's members get the group's role@(Model.LiveDirectory ? "" : " when their sign-in carries the group"). @if (Model.GroupReadDelay)
+    {<span data-access-group-delay>For a group added here, SecurityInsight reads its membership at its next directory read, usually within about 15 minutes -- until then, people whose sign-in lists too many groups do not get its role yet.</span>} Every change is in the change history with your name and reason.</p>
 </details>
 @if (Model.Error is not null) { <div class="notice error" role="alert" data-access-error>@Model.Error</div> }
 @if (!Model.TableExists)
@@ -47,7 +48,7 @@ else
             }
             else if (isNew)
             {
-                <p class="hint" data-access-nolookup>Searching people and groups by name is not switched on for this install: SecurityInsight needs read access to user and group names in Entra (the setup grants it). Until then, paste the person's or group's object id from the Entra admin center.</p>
+                <p class="hint" data-access-nolookup>Searching people and groups by name is not available on this install yet: SecurityInsight's engine reads the names on its next run. Until then, paste the person's or group's object id from the Entra admin center.</p>
             }
             <div class="filterbar">
                 <div class="wide">

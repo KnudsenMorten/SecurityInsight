@@ -188,6 +188,7 @@ function Get-SISetupSteps {
                     $ssState = if ($ss -and $ss.PSObject.Properties['state']) { "$($ss.state)".Trim().ToLowerInvariant() } else { '' }
                     $ssWhy = if ($ss -and $ss.PSObject.Properties['why']) { "$($ss.why)".Trim() } else { '' }
                     if ($ssState -eq 'missing') { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'missing' -CheckedAt $at -Detail ('Installed, but ' + $(if ($ssWhy) { $ssWhy.Substring(0, 1).ToLowerInvariant() + $ssWhy.Substring(1) } else { 'standing support admin remains.' }))) }
+                    elseif ($ssState -eq 'unknown' -and $ss.PSObject.Properties['hold'] -and "$($ss.hold)" -eq 'owners-ok, pim-unread') { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'unknown' -CheckedAt $at -Detail 'Installed; no standing db_owner, membership or ownership; the PIM-for-Groups part is read only by the Support-app step.') }
                     elseif ($ssState -eq 'unknown') { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'unknown' -CheckedAt $at -Detail 'Installed; whether standing support admin remains could not be read.') }
                     elseif ($ssState -eq 'ok') { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'ok' -CheckedAt $at -Detail 'Installed in every database; the read-only role is held; no standing admin.') }
                     else { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'ok' -CheckedAt $at -Detail 'Installed in every database; the read-only role is held.') }

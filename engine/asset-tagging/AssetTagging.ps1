@@ -116,6 +116,27 @@ if ($script:ATHostRunMode) {
   if ($script:ATRunMode.Apply) { Write-Host ('[WARN] ' + (Get-SIAssetTaggingRunModeLine -Mode $script:ATRunMode)) -ForegroundColor Yellow }
   else { Write-Host ('[INFO] ' + (Get-SIAssetTaggingRunModeLine -Mode $script:ATRunMode)) }
 }
+# #1560 V1-PARITY-1, THE RUN-TIME CHECK IN THE ENGINE'S OWN WRITE PATH (review round 3): after a v2.2 import nothing is
+# written while the v2.2 import check is open and not confirmed -- also when a host or a person runs this script directly
+# with -RunMode write / -Apply. One line; the run goes on report only. No Pro database (no v2.2 import there) = no check;
+# a check that cannot be made holds.
+if ($script:ATRunMode.Apply) {
+  $atPv = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'pro-settings', 'SI-V1Parity.ps1')
+  $atCx = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'asset-cmdb', '_shared', 'SI-Connector.ps1')
+  if ((Test-Path -LiteralPath $atPv) -and (Test-Path -LiteralPath $atCx)) {
+    $atHeld = $false
+    try {
+      if (-not (Get-Command -Name Resolve-SIV1ParityHold -ErrorAction SilentlyContinue)) { . $atPv }
+      if (-not (Get-Command -Name New-SIConnectorRegistryStore -ErrorAction SilentlyContinue)) { . $atCx }
+      $atStore = New-SIConnectorRegistryStore
+      $atHeld = (Resolve-SIV1ParityHold -Invoke $(if ($atStore) { $atStore.Invoke } else { $null }) -What 'asset tagging' -Log { param($l, $m) Write-Host ('[WARN] ' + $m) -ForegroundColor Yellow }).Held
+    } catch {
+      Write-Host ('[WARN] asset tagging: READ-ONLY this run -- the v2.2 import check could not be made ({0}); nothing is written until it can be' -f $_.Exception.Message) -ForegroundColor Yellow
+      $atHeld = $true
+    }
+    if ($atHeld) { $script:ATRunMode = [pscustomobject]@{ Apply = $false; WhatIfMode = $true; Source = 'held: the v2.2 import check is open' } }
+  }
+}
 $global:WhatIfMode = [bool]$script:ATRunMode.WhatIfMode
 $WhatIfMode = [bool]$global:WhatIfMode
 

@@ -3036,11 +3036,21 @@ function Get-RAStreamColumnFill {
     <# The current report's column-fill snapshot from its stored rows, -PageRows rows a statement (keyset on the row id).
        -Columns: the report's columns (default: the stream's own list for the report). Throws when the database cannot
        answer -- the caller then compares no fill for that report this run (it never fails a report). #>
-    param([Parameter(Mandatory)]$Stream, [string[]]$Columns = $null, [int]$PageRows = 50000)
+    # #1558: -Total (the report's stored rows, when known) and -Log: a progress line every few minutes while it counts (and the
+    # step's progress record) -- live 2026-12-04 the count of one report's 10.6 M stored rows ran ~10 h with no line at all
+    # The line is the report's ("report '<name>': column-fill check: ..."); the progress RECORD stays the report's own beat (-Beat,
+    # #1274: 'report <name>', its slice done / total, its time moving) -- a ticker record of its own would replace the worker's
+    # one record and the producer would stop counting the report (review round 2)
+    param([Parameter(Mandatory)]$Stream, [string[]]$Columns = $null, [int]$PageRows = 50000, [long]$Total = -1, [scriptblock]$Log, $Beat = $null)
     $r = $Stream.Current
     if ($null -eq $Columns) { $Columns = @($r.Columns) }
     $sql = Get-RAStreamColumnFillSql -Grain $Stream.Grain
     $rows = 0L; $filled = @{}; $after = ''
+    $tick = $null
+    if ($Log) { $tick = New-RAProgressTicker -Stream $null -What ("report '{0}': column-fill check" -f [string]$r.Name) -Unit 'stored rows counted' -Total $Total -Log $Log }
+    # only THIS report's beat moves: a beat left over from an earlier (sliced) report is never stepped -- it would rewrite that
+    # report's record with its old done / total (scoped review LOW, 2026-12-05)
+    if ($null -ne $Beat) { $bp = ''; try { $bp = [string]$Beat.Phase } catch { $bp = '' }; if ($bp -ne ('report {0}' -f [string]$r.Name)) { $Beat = $null } }
     while ($true) {
         $p = @{ CollectionTime = $Stream.TimeText; CollectionId = [string]$Stream.CollectionId; Report = [string]$r.Ordinal; Rows = [string]$PageRows; AfterId = $after }
         $n = 0L; $last = $null
@@ -3053,6 +3063,8 @@ function Get-RAStreamColumnFill {
             }
         }
         $rows += $n
+        if ($null -ne $tick) { $null = Step-SIStepProgressTicker -Ticker $tick -Done $rows }
+        if ($null -ne $Beat) { Step-RAReportProgressBeat -Beat $Beat }
         if ($n -lt $PageRows -or -not $last) { break }
         $after = $last
     }

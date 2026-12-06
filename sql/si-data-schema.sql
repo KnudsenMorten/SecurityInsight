@@ -5567,7 +5567,7 @@ GRANT EXECUTE ON OBJECT::sidata.StatisticsRefresh TO public;
 --   DirectoryNameLoad       one row per kind: when the newest read was, whether it was complete, how many rows -- the
 --                           picker's "names from SecurityInsight's last run (<time>)".
 --   DirectorySearchRequest  "Search the tenant": an Admin's request (the text, a reason, who, when), written by the web app
---                           ONLY through sidata.DirectorySearchAsk (checked there; no limit on how many, owner 2026-11-17); the
+--                           ONLY through sidata.DirectorySearchAsk (checked there; reused / 2-minute / rate limits, PEOPLE-SEARCH-1 point 4); the
 --                           engine's background job (caj-si-signin-methods, as the engine identity) looks the text up in
 --                           Microsoft Graph (names starting with it, at most 20 users and 20 groups, reads only), stores what
 --                           it finds as names (Source 'search') and records the outcome here. A request older than a day is
@@ -5619,13 +5619,36 @@ CREATE TABLE sidata.DirectorySearchRequest (
 );
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DirectorySearchRequest_Pending' AND object_id = OBJECT_ID('sidata.DirectorySearchRequest'))
 CREATE INDEX IX_DirectorySearchRequest_Pending ON sidata.DirectorySearchRequest (DoneUtc, RequestId);
+-- PEOPLE-SEARCH-1 point 4 (3.1.82; replaces "no limit", owner 2026-11-17): every ask is recorded as an ASKER row (who, which
+-- request, when) -- a pending request for the same text is REUSED (deduped), a text answered in the last 2 minutes is not
+-- asked again (answered), and at most 10 asks a minute per person and 30 new requests a minute in all (rate-limited; PIM's
+-- numbers). The asker row lets a person read the state of a request they share with another person (only that request).
+IF OBJECT_ID('sidata.DirectorySearchAsker') IS NULL
+CREATE TABLE sidata.DirectorySearchAsker (
+    AskId           BIGINT IDENTITY(1, 1) NOT NULL CONSTRAINT PK_DirectorySearchAsker PRIMARY KEY,
+    RequestId       BIGINT         NOT NULL,
+    RequestedBy     NVARCHAR(256)  NOT NULL,
+    AskedUtc        DATETIME2(0)   NOT NULL CONSTRAINT DF_DirectorySearchAsker_AskedUtc DEFAULT SYSUTCDATETIME(),
+    Outcome         NVARCHAR(16)   NOT NULL
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DirectorySearchAsker_By' AND object_id = OBJECT_ID('sidata.DirectorySearchAsker'))
+CREATE INDEX IX_DirectorySearchAsker_By ON sidata.DirectorySearchAsker (RequestedBy, AskedUtc) INCLUDE (RequestId);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DirectorySearchRequest_Text' AND object_id = OBJECT_ID('sidata.DirectorySearchRequest'))
+CREATE INDEX IX_DirectorySearchRequest_Text ON sidata.DirectorySearchRequest (SearchText, RequestId) INCLUDE (DoneUtc, Outcome, RequestedUtc);
+-- review round 2: a retention (30 days, the engine's search tick, SI-DirectoryNames.ps1 Invoke-SIDirectorySearchRetention) reads by time
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DirectorySearchRequest_RequestedUtc' AND object_id = OBJECT_ID('sidata.DirectorySearchRequest'))
+CREATE INDEX IX_DirectorySearchRequest_RequestedUtc ON sidata.DirectorySearchRequest (RequestedUtc) INCLUDE (DoneUtc);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DirectorySearchAsker_AskedUtc' AND object_id = OBJECT_ID('sidata.DirectorySearchAsker'))
+CREATE INDEX IX_DirectorySearchAsker_AskedUtc ON sidata.DirectorySearchAsker (AskedUtc);
 EXEC (N'CREATE OR ALTER PROCEDURE sidata.DirectorySearchAsk @Text nvarchar(200), @Reason nvarchar(800), @By nvarchar(256)
 AS
 BEGIN
     -- "Search the tenant" (the web app''s one write here): the text is the start of a name, sign-in name or mail (2 to 100
-    -- characters, no control character), a reason is required -- no limit on how many (owner 2026-11-17). Answers RequestId
-    -- (NULL when refused) and Refused (the reason, NULL when written).
-    SET NOCOUNT ON;
+    -- characters, no control character), a reason is required. PEOPLE-SEARCH-1 point 4 (3.1.82): a pending request for the
+    -- same text is reused, a text answered in the last 2 minutes is not asked again, at most 10 asks a minute per person and
+    -- 30 new requests a minute in all. Answers RequestId (NULL when refused), Refused (the reason, NULL when not refused) and
+    -- Outcome (queued | deduped | answered | refused | rate-limited).
+    SET NOCOUNT ON; SET XACT_ABORT ON;
     -- the web app only (its identity is a member of si_audit_writer), or the owner: never the read-only MCP server
     IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_audit_writer''), 0) <> 1
         THROW 51807, N''only the web app may ask for a search of the tenant'', 1;
@@ -5636,13 +5659,142 @@ BEGIN
         WHEN LEN(@r) < 3 THEN N''give a reason''
         WHEN LEN(@b) = 0 THEN N''the person asking is not known''
         END;
-    IF @why IS NOT NULL BEGIN SELECT CAST(NULL AS bigint) AS RequestId, @why AS Refused; RETURN; END
-    INSERT sidata.DirectorySearchRequest (SearchText, Reason, RequestedBy) VALUES (@t, LEFT(@r, 400), @b);
-    SELECT CAST(SCOPE_IDENTITY() AS bigint) AS RequestId, CAST(NULL AS nvarchar(200)) AS Refused;
+    IF @why IS NOT NULL BEGIN SELECT CAST(NULL AS bigint) AS RequestId, @why AS Refused, N''refused'' AS Outcome; RETURN; END
+    DECLARE @id bigint = NULL, @out nvarchar(16) = NULL, @now datetime2(0) = SYSUTCDATETIME();
+    BEGIN TRANSACTION;
+    -- one ask at a time decides (the reuse and the limits are never raced)
+    DECLARE @lk int;
+    EXEC @lk = sys.sp_getapplock @Resource = N''si-directory-search-ask'', @LockMode = N''Exclusive'', @LockOwner = N''Transaction'', @LockTimeout = 10000;
+    IF @lk < 0 BEGIN ROLLBACK TRANSACTION; SELECT CAST(NULL AS bigint) AS RequestId, N''busy -- ask again in a moment'' AS Refused, N''rate-limited'' AS Outcome; RETURN; END
+    IF (SELECT COUNT(*) FROM sidata.DirectorySearchAsker WHERE RequestedBy = @b AND AskedUtc > DATEADD(SECOND, -60, @now)) >= 10
+    BEGIN
+        COMMIT TRANSACTION;
+        SELECT CAST(NULL AS bigint) AS RequestId, N''too many searches from you in the last minute -- wait a minute and ask again'' AS Refused, N''rate-limited'' AS Outcome; RETURN;
+    END
+    SELECT TOP (1) @id = RequestId FROM sidata.DirectorySearchRequest WHERE DoneUtc IS NULL AND SearchText = @t ORDER BY RequestId;
+    IF @id IS NOT NULL SET @out = N''deduped'';
+    ELSE
+    BEGIN
+        SELECT TOP (1) @id = RequestId FROM sidata.DirectorySearchRequest
+         WHERE SearchText = @t AND Outcome = N''done'' AND DoneUtc > DATEADD(SECOND, -120, @now) ORDER BY RequestId DESC;
+        IF @id IS NOT NULL SET @out = N''answered'';
+    END
+    IF @id IS NULL
+    BEGIN
+        IF (SELECT COUNT(*) FROM sidata.DirectorySearchRequest WHERE RequestedUtc > DATEADD(SECOND, -60, @now)) >= 30
+        BEGIN
+            COMMIT TRANSACTION;
+            SELECT CAST(NULL AS bigint) AS RequestId, N''too many searches on this install in the last minute -- wait a minute and ask again'' AS Refused, N''rate-limited'' AS Outcome; RETURN;
+        END
+        INSERT sidata.DirectorySearchRequest (SearchText, Reason, RequestedBy) VALUES (@t, LEFT(@r, 400), @b);
+        SET @id = CAST(SCOPE_IDENTITY() AS bigint); SET @out = N''queued'';
+    END
+    INSERT sidata.DirectorySearchAsker (RequestId, RequestedBy, Outcome) VALUES (@id, @b, @out);
+    COMMIT TRANSACTION;
+    SELECT @id AS RequestId, CAST(NULL AS nvarchar(200)) AS Refused, @out AS Outcome;
 END');
--- the procedure checks its caller (the web app) and what it writes (one request row, never the table)
+-- the procedure checks its caller (the web app) and what it writes (one request row and one asker row, never the table)
 IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
 GRANT EXECUTE ON OBJECT::sidata.DirectorySearchAsk TO public;
+
+-- ---------------------------------------------------------------------------------------------
+-- PEOPLE-SEARCH-1 2(a) (ADDED 3.1.82): WHAT THE WEB APP READ FROM MICROSOFT GRAPH UNTIL 3.1.82, NOW READ BY THE ENGINE. The
+-- web app answers from these tables first (no Graph permission is granted to it any more; its own lookup stays only as a
+-- fallback where it is on today, until 3.1.83); the ENGINE (its own app-only identity, rights it already holds:
+-- Group.Read.All, Application.Read.All) reads -- SCOPED to what SecurityInsight's own rows name, never a whole-directory
+-- crawl -- in its background job (caj-si-signin-methods / the tick, every 15 minutes; engine\asset-profiling\shared\
+-- SI-DirectoryScoped.ps1):
+--   DirectoryGroupMember / DirectoryGroupLoad  the TRANSITIVE user members of each group cfg.AccessAssignment and
+--                           cfg.DepartmentMember name (and the groups holding a role on the sign-in application) -- the
+--                           group overage: a sign-in token that cannot list a person's groups is answered from here. A
+--                           COMPLETE read replaces the group's members; one that failed keeps the last complete read (and
+--                           its time: the web app uses a group only while its newest complete read is at most 2 hours old).
+--   SignInAppLoad / SignInAppRoleHolder / SignInAppHost  the ONE sign-in application the web app names (its own client id,
+--                           written ONLY through sidata.SignInAppAsk): who holds a role on it (Access, Get started, the
+--                           automatic Reader, the carry-over) and the web hosts it sends people back to (one install or
+--                           shared, #999). A complete read replaces them; a failed one keeps the last complete read.
+-- The web app reads them with its database reader right; the engine writes them with its sidata rights.
+-- ---------------------------------------------------------------------------------------------
+IF OBJECT_ID('sidata.DirectoryGroupMember') IS NULL
+CREATE TABLE sidata.DirectoryGroupMember (
+    GroupId         NVARCHAR(64)   NOT NULL,
+    MemberId        NVARCHAR(64)   NOT NULL,
+    CONSTRAINT PK_DirectoryGroupMember PRIMARY KEY (GroupId, MemberId)
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DirectoryGroupMember_Member' AND object_id = OBJECT_ID('sidata.DirectoryGroupMember'))
+CREATE INDEX IX_DirectoryGroupMember_Member ON sidata.DirectoryGroupMember (MemberId, GroupId);
+IF OBJECT_ID('sidata.DirectoryGroupLoad') IS NULL
+CREATE TABLE sidata.DirectoryGroupLoad (
+    GroupId         NVARCHAR(64)   NOT NULL CONSTRAINT PK_DirectoryGroupLoad PRIMARY KEY,
+    ReadAt          DATETIME2(3)   NOT NULL,
+    Complete        BIT            NOT NULL,
+    CompleteAt      DATETIME2(3)   NULL,
+    Members         INT            NOT NULL,
+    Detail          NVARCHAR(400)  NULL
+);
+IF OBJECT_ID('sidata.SignInAppLoad') IS NULL
+CREATE TABLE sidata.SignInAppLoad (
+    ClientId        NVARCHAR(64)   NOT NULL CONSTRAINT PK_SignInAppLoad PRIMARY KEY,
+    AskedUtc        DATETIME2(0)   NOT NULL CONSTRAINT DF_SignInAppLoad_AskedUtc DEFAULT SYSUTCDATETIME(),
+    ReadAt          DATETIME2(3)   NULL,
+    Complete        BIT            NULL,
+    CompleteAt      DATETIME2(3)   NULL,
+    Holders         INT            NULL,
+    Hosts           INT            NULL,
+    Detail          NVARCHAR(400)  NULL
+);
+IF OBJECT_ID('sidata.SignInAppRoleHolder') IS NULL
+CREATE TABLE sidata.SignInAppRoleHolder (
+    ClientId        NVARCHAR(64)   NOT NULL,
+    ObjectId        NVARCHAR(64)   NOT NULL,
+    PrincipalType   NVARCHAR(32)   NOT NULL,
+    DisplayName     NVARCHAR(256)  NULL,
+    [Role]          NVARCHAR(64)   NOT NULL,
+    CONSTRAINT PK_SignInAppRoleHolder PRIMARY KEY (ClientId, ObjectId, [Role])
+);
+IF OBJECT_ID('sidata.SignInAppHost') IS NULL
+CREATE TABLE sidata.SignInAppHost (
+    ClientId        NVARCHAR(64)   NOT NULL,
+    Host            NVARCHAR(256)  NOT NULL,
+    CONSTRAINT PK_SignInAppHost PRIMARY KEY (ClientId, Host)
+);
+-- review round 2 (3.1.82): a read too large for one run is RESUMED on the next (its Graph next page and what was read so far),
+-- never left incomplete for ever and never cut by a fixed cap (SI rule 5); a complete read is written as a DIFF.
+-- (scoped review: the next page is never cut -- NVARCHAR(MAX); the read's START is kept, a cursor older than the freshness
+-- window is dropped and the read starts again, and a complete read's CompleteAt is that start, never the finish)
+-- (3.1.82 release gate: the schema stays ADDITIVE -- no column is widened. NextLink is new in 3.1.82 and is created
+-- NVARCHAR(MAX) at every install; the narrower one existed only in an unreleased lane commit, so nothing has to be widened)
+IF COL_LENGTH('sidata.DirectoryGroupLoad', 'NextLink') IS NULL ALTER TABLE sidata.DirectoryGroupLoad ADD NextLink NVARCHAR(MAX) NULL;
+IF COL_LENGTH('sidata.DirectoryGroupLoad', 'PartialJson') IS NULL ALTER TABLE sidata.DirectoryGroupLoad ADD PartialJson NVARCHAR(MAX) NULL;
+IF COL_LENGTH('sidata.DirectoryGroupLoad', 'ReadStartedAt') IS NULL ALTER TABLE sidata.DirectoryGroupLoad ADD ReadStartedAt DATETIME2(3) NULL;
+IF COL_LENGTH('sidata.SignInAppLoad', 'NextLink') IS NULL ALTER TABLE sidata.SignInAppLoad ADD NextLink NVARCHAR(MAX) NULL;
+IF COL_LENGTH('sidata.SignInAppLoad', 'PartialJson') IS NULL ALTER TABLE sidata.SignInAppLoad ADD PartialJson NVARCHAR(MAX) NULL;
+IF COL_LENGTH('sidata.SignInAppLoad', 'ReadStartedAt') IS NULL ALTER TABLE sidata.SignInAppLoad ADD ReadStartedAt DATETIME2(3) NULL;
+EXEC (N'CREATE OR ALTER PROCEDURE sidata.SignInAppAsk @ClientId nvarchar(64)
+AS
+BEGIN
+    -- PEOPLE-SEARCH-1 2(a): the web app names its OWN sign-in application (a GUID) for the engine to read. ONE SLOT (3.1.82
+    -- review B3): naming another application REPLACES the one named before -- its row, role holders and web hosts go in the
+    -- same transaction. The ENGINE reads it only when it is the web app''s own AzureAd__ClientId as the updater recorded it
+    -- (cfg.InstallState ''WebSignInClientId''; engine\asset-profiling\shared\SI-DirectoryScoped.ps1) -- a foreign id is never read.
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_audit_writer''), 0) <> 1
+        THROW 51808, N''only the web app may name its sign-in application'', 1;
+    DECLARE @c uniqueidentifier = TRY_CONVERT(uniqueidentifier, @ClientId);
+    IF @c IS NULL THROW 51808, N''the sign-in application must be named by its client id (a GUID)'', 1;
+    DECLARE @k nvarchar(64) = LOWER(CONVERT(nvarchar(64), @c));
+    BEGIN TRANSACTION;
+    IF EXISTS (SELECT 1 FROM sidata.SignInAppLoad WITH (UPDLOCK, HOLDLOCK) WHERE ClientId = @k)
+       AND NOT EXISTS (SELECT 1 FROM sidata.SignInAppLoad WHERE ClientId <> @k)
+    BEGIN COMMIT TRANSACTION; RETURN; END
+    DELETE FROM sidata.SignInAppRoleHolder WHERE ClientId <> @k;
+    DELETE FROM sidata.SignInAppHost WHERE ClientId <> @k;
+    DELETE FROM sidata.SignInAppLoad WHERE ClientId <> @k;
+    IF NOT EXISTS (SELECT 1 FROM sidata.SignInAppLoad WHERE ClientId = @k) INSERT sidata.SignInAppLoad (ClientId) VALUES (@k);
+    COMMIT TRANSACTION;
+END');
+IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
+GRANT EXECUTE ON OBJECT::sidata.SignInAppAsk TO public;
 
 -- ---------------------------------------------------------------------------------------------
 -- REMEDIATION TASKS PER CI (ADDED 2026-11-16, REQUIREMENTS #1277; owner: "one vulnerability per CI per task to perform" -- the

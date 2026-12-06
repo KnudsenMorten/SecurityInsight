@@ -69,6 +69,12 @@ try {
         . (Join-Path $siRoot 'engine\_shared\SI-DataHealthHold.ps1')
         $doHold = { param([string]$Connector) Resolve-SIDataHealthHold -Channel $Connector }
     } catch { Write-DoWarn ("data out  : the data health hold could not be checked ({0}) -- the outputs run as configured" -f $_.Exception.Message) }
+    # #1560 V1-PARITY-1, THE RUN-TIME CHECK: while the v2.2 import check is open and not confirmed the ServiceNow outputs
+    # write nothing (held, one line); every other output as before. No parity record = the hold above unchanged.
+    try {
+        if (-not (Get-Command -Name New-SIV1ParityDataOutHoldCheck -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\pro-settings\SI-V1Parity.ps1') }
+        $doHold = New-SIV1ParityDataOutHoldCheck -Invoke $(if ($doStore) { $doStore.Invoke } else { $null }) -Inner $doHold
+    } catch { $doHold = New-SIV1ParityDataOutHoldCheck -Inner $doHold -FailClosedWhy (("$($_.Exception.Message)") -split "`n")[0] }
     $send = {
         param($Ready)
         # per report: the reports the marked run could not complete -- what they found is kept as last sent

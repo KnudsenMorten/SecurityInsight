@@ -168,6 +168,12 @@ ExposureGraphNodes
             $null = Add-SIDiscoverStreamAssets -Stream $stream -Assets $batch.ToArray(); $taken += $batch.Count; $bucketRows = $null; $batch = $null
         }
         Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete ($failed -eq 0)
+        # 3.1.82 (fix request 7e1408a4): fewer devices read than Exposure Management counted -- said with both numbers (a
+        # warning only: the read is not held)
+        # (devices that go away between the count and the buckets make a small gap: at most 1 % or 10 devices is not said)
+        if ($failed -eq 0 -and ([long]$total - [long]$taken) -gt [Math]::Max(10L, [long]([long]$total * 0.01))) {
+            Write-Warning ('Exposure Management devices: {0:N0} read, but Exposure Management reports {1:N0} devices. If this repeats over several runs, tell your support partner.' -f [long]$taken, [long]$total)
+        }
         if ($global:SI_DiscoverStreamCounts) { $global:SI_DiscoverStreamCounts['EndpointEG'] = $taken }
         Write-SIInfo ('   EndpointEG: {0} node(s) in {1} bucket(s) streamed into {2} part(s)' -f $taken, $buckets, $stream.Parts)
         return

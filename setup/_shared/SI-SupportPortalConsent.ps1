@@ -79,8 +79,13 @@ function Get-SISupportPortalConsentSql {
        PrevBy, PrevMark (the level the marker recorded before; '' = none recorded), Level, Consent (the row now:
        level|source|by; '' = none). #>
     @'
-DECLARE @pl nvarchar(16), @pb nvarchar(256), @pa uniqueidentifier, @app uniqueidentifier, @o nvarchar(16), @pm nvarchar(16) = N'';
-SELECT @pl = [Level], @pb = ConsentedBy, @pa = AppId FROM cfg.SupportConsent WHERE Id = 1;
+SET XACT_ABORT ON;
+DECLARE @pl nvarchar(16), @pb nvarchar(256), @pa uniqueidentifier, @app uniqueidentifier, @o nvarchar(16), @pm nvarchar(16) = N'', @lk int;
+-- #1547: the SAME lock the signed open takes before it reads the consent -- a removal and an open never cross
+BEGIN TRANSACTION;
+EXEC @lk = sys.sp_getapplock @Resource = N'si-support-grant', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 60000;
+IF @lk < 0 THROW 51805, N'the support grant lock was not free within 60 seconds -- nothing was changed', 1;
+SELECT @pl = [Level], @pb = ConsentedBy, @pa = AppId FROM cfg.SupportConsent WITH (UPDLOCK, HOLDLOCK) WHERE Id = 1;
 SELECT @pm = ISNULL(CASE WHEN ISJSON(Value) = 1 THEN LEFT(JSON_VALUE(Value, N'$.level'), 16) END, N'') FROM cfg.InstallState WHERE Name = N'SupportConsentPortal';
 SET @app = COALESCE(TRY_CONVERT(uniqueidentifier, NULLIF(@AppId, N'')), @pa);
 IF ISNULL(@Level, N'') = N''
@@ -107,6 +112,7 @@ BEGIN
     UPDATE cfg.InstallState SET Value = @mark, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'SupportConsentPortal';
     IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'SupportConsentPortal', @mark, LEFT(@By, 256));
 END
+COMMIT TRANSACTION;
 SELECT @o AS Outcome, ISNULL(@pl, N'') AS PrevLevel, ISNULL(@pb, N'') AS PrevBy, @pm AS PrevMark, ISNULL(@Level, N'') AS [Level],
        ISNULL((SELECT [Level] + N'|' + Source + N'|' + ConsentedBy FROM cfg.SupportConsent WHERE Id = 1), N'') AS Consent;
 '@
@@ -180,11 +186,16 @@ function Get-SISupportConsentMirrorSql {
        unchanged | no-table), Consent (the row now: level|source|by|appid; '' = none). No marker: cfg.InstallState may not be
        there. #>
 @'
-DECLARE @o nvarchar(16) = N'no-table';
+SET XACT_ABORT ON;
+DECLARE @o nvarchar(16) = N'no-table', @lk int;
 IF OBJECT_ID(N'cfg.SupportConsent') IS NOT NULL
 BEGIN
     DECLARE @pl nvarchar(16), @pb nvarchar(256), @pa uniqueidentifier, @ps nvarchar(16);
-    SELECT @pl = [Level], @pb = ConsentedBy, @pa = AppId, @ps = Source FROM cfg.SupportConsent WHERE Id = 1;
+    -- #1547: the SAME lock the signed open of THIS database takes before it reads the consent
+    BEGIN TRANSACTION;
+    EXEC @lk = sys.sp_getapplock @Resource = N'si-support-grant', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 60000;
+    IF @lk < 0 THROW 51805, N'the support grant lock was not free within 60 seconds -- nothing was changed', 1;
+    SELECT @pl = [Level], @pb = ConsentedBy, @pa = AppId, @ps = Source FROM cfg.SupportConsent WITH (UPDLOCK, HOLDLOCK) WHERE Id = 1;
     IF ISNULL(@Level, N'') = N''
     BEGIN
         IF @pl IS NULL SET @o = N'unchanged';
@@ -193,6 +204,7 @@ BEGIN
     ELSE IF @pl = @Level AND @pb = N'Invardia portal' AND @ps = N'customer' AND @pa = CONVERT(uniqueidentifier, @AppId) SET @o = N'unchanged';
     ELSE IF @pl IS NULL BEGIN INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, CONVERT(uniqueidentifier, @AppId), @Level, N'customer', N'Invardia portal'); SET @o = N'applied'; END
     ELSE BEGIN UPDATE cfg.SupportConsent SET AppId = CONVERT(uniqueidentifier, @AppId), [Level] = @Level, Source = N'customer', ConsentedBy = N'Invardia portal', ConsentedUtc = SYSUTCDATETIME() WHERE Id = 1; SET @o = N'applied'; END
+    COMMIT TRANSACTION;
 END
 SELECT @o AS Outcome,
        CASE WHEN OBJECT_ID(N'cfg.SupportConsent') IS NULL THEN N'' ELSE ISNULL((SELECT [Level] + N'|' + Source + N'|' + ConsentedBy + N'|' + LOWER(CONVERT(nvarchar(36), AppId)) FROM cfg.SupportConsent WHERE Id = 1), N'') END AS Consent;

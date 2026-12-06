@@ -76,8 +76,7 @@ param(
     [switch]$AllowSchemaCreate,
     # #236: the asset-tagging plan (writes) instead of the read-only collection plan -- for asset tagging's own identity
     [switch]$Tagging,
-    # #446: the Pro web app's own identity: read-only Microsoft Graph for names, the people picker and
-    # the enterprise application's role holders. Needs no config file; give -SubscriptionId with -IdentityName.
+    # RETIRED 3.1.82 (PEOPLE-SEARCH-1): the web app's identity holds no Microsoft Graph permission -- grants nothing, says so.
     [switch]$WebApp,
     [string[]]$TaggingScopes,
     # With -Tagging: only what the job needs to RUN and report (its licence -- give -KeyVaultName --, the rules' reads, its
@@ -134,9 +133,17 @@ function Get-SIGrantShortError {
     return $m.Trim()
 }
 
+# PEOPLE-SEARCH-1 (3.1.82, framework; owner + Invardia 2026-12-04/05, expand-then-contract): no Microsoft Graph permission is
+# GRANTED to the web app's identity any more -- the engine reads the answers into SecurityInsight's tables. -WebApp grants
+# nothing (kept so an older command line says so instead of failing); an earlier grant stays as the web app's fallback where
+# its lookup is on, and is removed in a later version.
+if ($WebApp) {
+    Write-Host 'SecurityInsight -- since 3.1.82 the web app''s identity is granted no Microsoft Graph permission: nothing to grant. (An earlier grant stays for now as the web app''s fallback where its own lookup is on; a later version removes it.)' -ForegroundColor Yellow
+    return
+}
+
 # ---- the install's settings (workspace, DCR resource group, storage) -- not for the web app's identity ----
-if ($WebApp) { $sub = if ($SubscriptionId) { $SubscriptionId } else { [string](Get-SISetupAzureContext).Subscription.Id } }
-elseif ($OnlyAppPermissions) {
+if ($OnlyAppPermissions) {
     # only application permissions: no install configuration is read, no Azure scope is needed
     $sub = if ($SubscriptionId) { $SubscriptionId } else { [string](Get-SISetupAzureContext).Subscription.Id }
     $ws = ''; $dcrRgId = ''; $stgId = ''; $kvId = ''
@@ -184,10 +191,7 @@ $principal = switch ($PSCmdlet.ParameterSetName) {
 if ([string]::IsNullOrWhiteSpace($principal)) { throw 'The identity''s object (principal) id could not be resolved.' }
 Write-Host ("SecurityInsight -- grants for the {2} {0} ({1})" -f $principal, $(if ($Apply) { 'applying' } else { 'checking only -- pass -Apply to grant' }), $(if ($PSCmdlet.ParameterSetName -eq 'AppId') { "app registration $AppId, service principal" } else { 'managed identity' }))
 
-$plan = if ($WebApp) {
-    Write-Host '  Plan: the PRO WEB APP (read-only Microsoft Graph: names, the people picker, the enterprise application''s role holders).'
-    @(Get-SIWebAppIdentityGrantPlan)
-} elseif ($Tagging) {
+$plan = if ($Tagging) {
     # #236: asset tagging's OWN identity -- the write plan. Never the collection identity's plan widened.
     $tp = @(Get-SIAssetTaggingIdentityGrantPlan -ReaderScopes $ReaderScopes -TaggingScopes @($TaggingScopes | Where-Object { $_ }) `
         -DcrResourceGroupId $dcrRgId -WorkspaceResourceId $ws -StorageAccountId $stgId -LicenceKeyVaultId $kvId -AcrRegistryId $AcrRegistryId)

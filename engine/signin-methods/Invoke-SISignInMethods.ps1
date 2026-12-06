@@ -19,6 +19,9 @@
     It also answers the web app's people picker: an Admin's "Search the tenant" request (sidata.DirectorySearchRequest) is
     looked up in Microsoft Graph as the engine identity (reads only) and the names found are stored in
     sidata.DirectoryName (engine\asset-profiling\shared\SI-DirectoryNames.ps1).
+    And (PEOPLE-SEARCH-1 2(a), 3.1.82) once per run the scoped read the web app answers from first (its own Graph lookup is only a fallback where it is on today, until 3.1.83): the
+    members of the groups SecurityInsight names and the sign-in application's role holders and web addresses
+    (engine\asset-profiling\shared\SI-DirectoryScoped.ps1).
 #>
 [CmdletBinding()]
 param()
@@ -67,6 +70,9 @@ try {
             foreach ($l in @($s.Lines)) { & $say 'INFO' $l }
         }
         & $searchTick
+        # review round 2: the tenant searches' rows older than 30 days go (bounded, once per run)
+        $retLine = Invoke-SIDirectorySearchRetention -Invoke $dataInvoke
+        if ($retLine) { & $say 'INFO' $retLine }
     }
 } catch { & $say 'INFO' ('the people picker''s tenant searches were not looked at this run ({0})' -f $_.Exception.Message); $searchTick = $null }
 
@@ -74,6 +80,26 @@ try {
 # minutes the tick has left ($global:SI_TickSignInBudgetMinutes) -- the tick ends before its run limit, so a slow part never keeps
 # the next tick (and its heartbeat) from starting. On its own (an install still on caj-si-signin-methods): its own slice.
 $budget = 0; try { $budget = [int]$global:SI_TickSignInBudgetMinutes } catch { $budget = 0 }
+
+# PEOPLE-SEARCH-1 2(a) (3.1.82): what the web app read from Microsoft Graph until 3.1.82 -- the members of the groups
+# SecurityInsight's rows name (the sign-in group overage) and the sign-in application's role holders and web addresses --
+# read here as the engine identity (Group.Read.All / Application.Read.All, held already; reads only), SCOPED to what
+# SecurityInsight names, once per run. INSIDE the tick's budget (3.1.82 review): it runs AFTER the budget is known, takes at
+# most a third of it (never more than its own 180 s), and the background slice below gets what is left. Never fails the run.
+$scopedStart = [datetime]::UtcNow
+try {
+    if ($proInvoke -and $dataInvoke) {
+        . (Join-Path $siRoot 'engine/asset-profiling/shared/SI-DirectoryScoped.ps1')
+        if (-not (Get-Command -Name Get-SIGraphToken -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'auth/Get-SIGraphToken.ps1') }
+        $scBudget = Get-SIDirectoryScopedBudgetSeconds -TickBudgetMinutes $budget
+        if ($scBudget -gt 0) {
+            $sc = Invoke-SIDirectoryScopedRead -ProInvoke $proInvoke -DataInvoke $dataInvoke -TokenProvider { Get-SIGraphToken -Resource Graph } -BudgetSeconds $scBudget -StrictBudget:($budget -gt 0)
+            foreach ($l in @($sc.Lines)) { & $say 'INFO' $l }
+        } else { & $say 'INFO' 'the scoped directory read for the web app waits for the next tick (no time left in this one)' }
+    }
+} catch { & $say 'INFO' ('the scoped directory read for the web app was not done this run ({0})' -f $_.Exception.Message) }
+if ($budget -gt 0) { $budget = [Math]::Max(1, $budget - [int][Math]::Ceiling(([datetime]::UtcNow - $scopedStart).TotalMinutes)) }
+
 $r = Invoke-SISignInMethodsFillTick -DataInvoke $dataInvoke -ProInvoke $proInvoke -SIRoot $siRoot -Between $searchTick -BudgetMinutes $budget
 if ($r -and "$($r.Line)".Trim()) { & $say $(if ($r.Status -eq 'error') { 'WARN' } else { 'INFO' }) $r.Line }
 # never a failed execution: what was not read is read by a later run

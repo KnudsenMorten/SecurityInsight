@@ -103,6 +103,8 @@ $siRoot = Split-Path -Parent (Split-Path -Parent $here)
 . (Join-Path $here '_shared\SI-DataPageLists.ps1')
 # 3.1.66 S0-6 / S0-7: the run builds the newest collection only -- the older collections and the backfills are the idle mode's
 . (Join-Path $here '_shared\SI-DataSyncIdle.ps1')
+# 3.1.83: an ORPHANED paused index build on its tables (a stopped job) is aborted by the index build job before the work runs
+. (Join-Path $here '_shared\SI-DataPausedBuild.ps1')
 
 Write-DataStep 'SecurityInsight -- Pro data backend sync'
 . (Join-Path $siRoot 'engine\SI-FeatureCatalog.ps1')
@@ -188,6 +190,8 @@ if ($siIdleReq.Idle -and -not $DryRun) {
                 -After ([ordered]@{ findings = [long]$R.Findings; collections = @(@($R.Collections) | ForEach-Object { [ordered]@{ collectionId = $_.CollectionId; day = $_.Day; findings = $_.Findings } }) }))
         }
     }
+    # 3.1.83: the idle work writes the same tables -- an orphaned paused build there is aborted first, as before the run's core
+    if (Get-Command -Name Invoke-SIDataPausedBuildGuard -ErrorAction SilentlyContinue) { $null = Invoke-SIDataPausedBuildGuard -Invoke $invoke -Log $log -For 'the data sync''s idle work' }
     $siIdleCode = Invoke-SIDataSyncIdleEntry -Invoke $invoke -SettingsInvoke $siIdleSettings -Settings $settings -Responsibility $responsibility -Minutes $siIdleReq.Minutes -Slice:$siIdleReq.Slice -Log $log -Audit $siIdleAudit
     exit $siIdleCode
 }
@@ -311,6 +315,14 @@ if (-not $DryRun -and (Get-Command -Name Wait-SIDataSyncInsideStep -ErrorAction 
         Write-DataWarn ("data sync : the vulnerability connector of this run did not end done ({0}) -- the data sync goes on with what is stored: the ticket states as the last complete load left them, and no absent finding is counted or closed this run" -f $wi.Why)
     } elseif ($wi.Outcome -eq 'ended' -and $wi.Seconds -ge 1) { Write-DataInfo ("data sync : the vulnerability connector of this run ended; waited {0:N0} s for it" -f $wi.Seconds) }
 }
+# 3.1.83 (a large install, 2026-12-01: a forced stop left a resumable index build of sidata.Finding PAUSED with its row
+# 'building', and SQL Server then refused the data sync's large writes on the table -- every later data sync failed): right
+# before the core, an ORPHANED paused build on a sidata table (its row 'building' with no index build running, or no row and
+# paused longer than the job's 7-day wait, or a row 'paused' the job would never resume and paused longer than 14 days; never one
+# the job's pick resumes between two windows, never the finding history's members) is aborted by
+# the index build job (the updater's identity; this job has no DDL right), on the audit trail -- one WARN line per index, at
+# most a few minutes' wait; never fails the data sync (_shared\SI-DataPausedBuild.ps1). A dry run writes nothing, asks nothing.
+if (-not $DryRun -and (Get-Command -Name Invoke-SIDataPausedBuildGuard -ErrorAction SilentlyContinue)) { $null = Invoke-SIDataPausedBuildGuard -Invoke $invoke -Log $log }
 # 2026-12-01 (3.1.66) owner "i want both": the data sync's load and build work gives way to a busy database only while people
 # use the web app (SI-SqlPacing.ps1, Set-SISqlPacingUserAware); its deletes, the housekeeping and every other job keep the
 # pacing as before. Off again when the data sync's work is done.
@@ -379,7 +391,10 @@ if ($refusedNote -and (Get-Command -Name Test-SIDataRefusalReportedBefore -Error
 # #428: an asset kind the findings imply that arrived as 0 CIs (or CIs with no kind) -- the count anomaly on run health
 $kindNote = Get-SIDataKindCoverageSummary -Result $res
 if ($kindNote) { $rhEnd.Exit = 'success-partial'; $rhEnd.Message = (@([string]$rhEnd.Message, ('asset kinds: ' + $kindNote)) | Where-Object { $_ }) -join ' | ' }
-Write-DataOk ("done      : loaded {0} (released, marked partial: {4}) | already loaded {1} | held (run not complete) {2} | refused (key columns missing) {3}" -f @($res.Loaded).Count, @($res.Skipped).Count, @($res.Held).Count, (@($res.Refused).Count + @($res.Untimed).Count), @($res.Released).Count)
+# 3.1.83 (scoped review): the loads that wait for the next data sync beside a paused index build are counted on the summary line
+# (and are a WARNING of the run: Get-SIDataSyncIssues)
+$__deferred = @(if ($res -is [System.Collections.IDictionary]) { if ($res.Contains('Deferred')) { $res['Deferred'] } } elseif ($res -and $res.PSObject.Properties['Deferred']) { $res.Deferred }) | Where-Object { $_ }
+Write-DataOk ("done      : loaded {0} (released, marked partial: {4}) | already loaded {1} | held (run not complete) {2} | refused (key columns missing) {3} | waiting beside a paused index build {5}" -f @($res.Loaded).Count, @($res.Skipped).Count, @($res.Held).Count, (@($res.Refused).Count + @($res.Untimed).Count), @($res.Released).Count, @($__deferred).Count)
 # every released collection this run loaded is on the audit trail (the Admin's approval is audited by the web app)
 if (@($res.Released).Count -and (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue) -and $guardCommon.Invoke) {
     foreach ($rl in @($res.Released)) {

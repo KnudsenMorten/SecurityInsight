@@ -293,7 +293,10 @@ Describe 'Risk Analysis mail in containers (#218)' {
         $c | Should -Match "Get-OptionalEnv 'SMTP_PASSWORD'"
         $c | Should -Match '\$global:SMTPPassword = \$smtpPassword'
         $c.IndexOf('Import-SIConfigFromEnv') | Should -BeLessThan $c.IndexOf("Get-OptionalEnv 'SMTP_PASSWORD'")
-        Get-Code 'engine\risk-analysis\Invoke-RiskAnalysis.ps1' | Should -Match 'IsNullOrWhiteSpace\(\[string\]\$global:SMTPPassword\)' -Because 'the pre-flight is what the password must satisfy'
+        # 3.1.83 (#1603): the pre-flight is Resolve-SIReportMailPreflight on Get-SIMailSettings, which reads the password global;
+        # a missing password skips the mail with one warning, it no longer stops the run
+        Get-Code 'engine\risk-analysis\Invoke-RiskAnalysis.ps1' | Should -Match 'Resolve-SIReportMailPreflight -SendMail \(\[bool\]\$global:Report_SendMail\) -Settings \$script:RAMailSettings' -Because 'the pre-flight is what the password must satisfy'
+        Get-Code 'engine\_shared\SI-MailTransport.ps1' | Should -Match '\$passRaw = & \$g ''SMTPPassword'''
     }
 }
 

@@ -162,7 +162,8 @@ Describe 'WIRING -- every recovery is reachable from the production loop' {
     It 'the split that does not reduce the failure records a loss for every slice it stops (it replaced the futile prune, #887)' {
         # owner 2026-10-22, one mechanism: the v2.2.357 futile-prune is gone; #880's measured stop is the only one
         $script:CodeNC | Should -Not -Match '\$purgedCount\+\+'
-        $script:CodeNC | Should -Match '(?s)-not \(Test-RASplitReducesFailure .{0,400}\$prunedSubtreeCount\+\+.{0,600}Add-RABucketLoss .{0,200}not split further.{0,200}\s+continue'
+        # (3.1.82, #1557) a slice refused for lookups that did not shrink records its own reason first -- also a loss, also not split
+        $script:CodeNC | Should -Match '(?s)-not \(Test-RASplitReducesFailure .{0,400}\$prunedSubtreeCount\+\+.{0,300}if \(\$item\.ContainsKey\(''FX''\).{0,400}Add-RABucketLoss .{0,200}\s+continue\s+\}\s+Write-Warn2 .{0,600}Add-RABucketLoss .{0,200}not split further.{0,200}\s+continue'
     }
     It 'a sub-bucket whose rows fail to convert is counted as lost' {
         $script:CodeNC | Should -Match '(?s)if \(-not \$subConv\.Ok\).{0,400}Add-RABucketLoss'

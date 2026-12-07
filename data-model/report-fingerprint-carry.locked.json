@@ -375,6 +375,23 @@
           ]
         }
       }
+    },
+    {
+      "id": "report-defender-comment-colon-2026-12-06",
+      "decided": "Invardia's nightly of 3.1.82 (SIv3-FallbackJoinCarriesTier: a colon in a // comment inside the YAML block breaks the parse)",
+      "description": "The two Defender recommendation reports' comment on the accepted-snapshot rule ended its reference with a colon; it is now ' -- '. A comment only: the same query, the same rows, so the fingerprint is carried and nothing closes as report changed.",
+      "reports": {
+        "Azure_DefenderRecommendations_Summary": {
+          "restoreText": [
+            { "now": "(engine\\_shared\\SI-AzureRecSnapshot.ps1 -- generated, never edited here) -- the newest // complete snapshot", "was": "(engine\\_shared\\SI-AzureRecSnapshot.ps1 -- generated, never edited here): the newest // complete snapshot" }
+          ]
+        },
+        "Azure_DefenderRecommendations_Detailed": {
+          "restoreText": [
+            { "now": "(engine\\_shared\\SI-AzureRecSnapshot.ps1 -- generated, never edited here) -- the newest // complete snapshot", "was": "(engine\\_shared\\SI-AzureRecSnapshot.ps1 -- generated, never edited here): the newest // complete snapshot" }
+          ]
+        }
+      }
     }
   ]
 }

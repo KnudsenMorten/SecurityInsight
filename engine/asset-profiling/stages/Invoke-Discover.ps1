@@ -279,6 +279,10 @@ function Invoke-SIDiscover {
     # stage's summary then says INCOMPLETE, so the run-health END is 'success-partial' and the CMDB / lifecycle never read
     # this snapshot as complete (absence is not remediation)
     $notComplete = New-Object System.Collections.Generic.List[string]
+    # 3.1.83 (R2): which sources threw part-way and which completed -- how many collections in a row a source did not
+    # complete is counted (SI-SourceStreak.ps1), so the run's code escalates si-col-0507 -> si-col-0508 at 3 in a row
+    $srcFailed = New-Object System.Collections.Generic.List[string]
+    $srcDone = New-Object System.Collections.Generic.List[string]
 
     # per-source progress lines. Without these the operator can't
     # tell which connector is slow / hung / 403'ing -- only the final summary
@@ -305,6 +309,7 @@ function Invoke-SIDiscover {
             if ($srcAbsent) {
                 Write-SIInfo ("discovery source '{0}': not in this tenant -- {1} is not part of this tenant's licences, so there is nothing to collect from it." -f $pair.Name, $srcAbsent)
                 $perSourceCounts[$pair.Name] = 0
+                $srcDone.Add([string]$pair.Name)
                 continue
             }
             if (Get-Command -Name Set-SIRecordPullsIncomplete -ErrorAction SilentlyContinue) {
@@ -322,8 +327,10 @@ function Invoke-SIDiscover {
             }
             Write-SIErr ("Discovery source '{0}' did not complete -- {1}. Its objects are NOT COMPLETE in this run: nothing from this source is read as removed." -f $pair.Name, $srcWhy)
             $notComplete.Add(("discovery source '{0}' did not complete ({1})" -f $pair.Name, $srcWhy))
+            $srcFailed.Add([string]$pair.Name)
             $sourceRows = @()
         }
+        if (-not $srcFailed.Contains([string]$pair.Name)) { $srcDone.Add([string]$pair.Name) }
         $cnt = ($sourceRows | Measure-Object).Count
         if ($global:SI_DiscoverStreamCounts -and $global:SI_DiscoverStreamCounts.ContainsKey($pair.Name)) { $cnt = [int]$global:SI_DiscoverStreamCounts[$pair.Name] }
         $perSourceCounts[$pair.Name] = $cnt
@@ -357,6 +364,12 @@ function Invoke-SIDiscover {
 
         foreach ($a in $sourceRows) { [void]$rawAssets.Add($a) }
     }
+    # 3.1.83 (R2): the sources' run counts -- a source that did not complete counts one more collection in a row, one that
+    # completed starts again ($global:SI_SourceHolds: what the run's uplink record reads). Never fails the collection.
+    try {
+        if (-not (Get-Command -Name Invoke-SISourceStreakUpdate -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared/SI-SourceStreak.ps1') }
+        $null = Invoke-SISourceStreakUpdate -Engine ([string]$RunContext.Engine) -Incomplete $srcFailed.ToArray() -Complete $srcDone.ToArray() -Log { param($m) Write-SIInfo $m }
+    } catch { Write-SIWarn ('discovery sources: their run count could not be kept -- {0}. The collection is unaffected.' -f $_.Exception.Message) }
 
     # Intune managed devices -> records of provider 'intune' (encryption, primary user, ownership, check-in, the compliance
     # policies a device does not meet, its update ring). Endpoint only; switched in data-model/collection-scope; a read the

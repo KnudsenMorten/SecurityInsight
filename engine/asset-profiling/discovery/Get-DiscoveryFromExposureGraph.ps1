@@ -139,6 +139,16 @@ ExposureGraphNodes
             $null = Add-SIDiscoverStreamAssets -Stream $stream -Assets $batch.ToArray(); $taken += $batch.Count; $bucketRows = $null; $batch = $null
         }
         if (Get-Command -Name Set-SIFullSourcePull -ErrorAction SilentlyContinue) { Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete ($failed -eq 0) }
+        # #1602 (fix request 7e1408a4): fewer nodes read than counted beyond the tolerance (Test-SISourceReadShort) is a SHORT
+        # READ -- not complete, never read as gone. (This source records no feed of its own: its count is not handed on.)
+        if ($failed -eq 0 -and (Get-Command -Name Test-SISourceReadShort -ErrorAction SilentlyContinue)) {
+            $chk = Test-SISourceReadShort -Read ([long]$taken) -Count ([long]$total)
+            if ($chk.Short) {
+                $why = 'Exposure Management device nodes: {0:N0} read, but Exposure Management reports {1:N0} -- a short read' -f [long]$taken, [long]$total
+                Write-Warning ('{0}: this read is NOT complete, so the devices it did not bring keep their last known data (unknown, not gone).' -f $why)
+                if (Get-Command -Name Set-SIFullSourcePull -ErrorAction SilentlyContinue) { Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete $false -ErrorText $why }
+            }
+        }
         if ($global:SI_DiscoverStreamCounts) { $global:SI_DiscoverStreamCounts['ExposureGraph'] = $taken }
         Write-SIInfo ('   ExposureGraph: {0} node(s) in {1} bucket(s) streamed into {2} part(s)' -f $taken, $buckets, $stream.Parts)
         return

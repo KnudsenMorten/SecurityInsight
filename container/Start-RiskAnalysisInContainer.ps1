@@ -213,7 +213,7 @@ $global:Detailed       = $__ra.Detailed
 $global:SendMail = Test-SITruthy $global:SendMail
 # #218: when the customer's config switches the mail ON (RiskAnalysis_*_SendMail, passed with the other settings),
 # the SMTP password arrives as a Key Vault-referenced secret -- it never travels as a plain setting. Without it the
-# engine's SMTP pre-flight refuses to start, and says which credential is missing.
+# engine builds its reports but does not mail them, and says which credential is missing (3.1.83: one warning + si-mail-1105).
 $smtpPassword = Get-OptionalEnv 'SMTP_PASSWORD' $null
 if ($smtpPassword) { $global:SMTPPassword = $smtpPassword }
 

@@ -90,6 +90,32 @@ function Get-DiscoveryFromEntra {
         }
     }
 
+    # #1602 (fix request 7e1408a4, the full fix): Entra's OWN device count beside the devices read. The count is a separate,
+    # eventually consistent read taken after the read, so devices enrolled meanwhile make it a little higher: a gap within
+    # the tolerance (the larger of 10 and 1 % of Entra's count, Test-SISourceReadShort) is churn. A gap beyond it is a SHORT
+    # READ: the read is NOT complete (its devices are never read as gone, and its count never becomes the level the
+    # asset-drop check compares with). The count is kept for the close (Set-SIFullSourceCount): the asset-drop check then
+    # names it, and the close reports a short read of it. No count = said once, judged as before -- never a guessed count.
+    $judgeCount = {
+        param($Page)
+        if (-not $Page.Complete -or -not (Get-Command -Name Test-SISourceReadShort -ErrorAction SilentlyContinue)) { return }
+        $entraTotal = $null
+        # a count read that fails (or throws) is an UNKNOWN count -- never a reason to fail the source or to guess one
+        if (Get-Command -Name Get-SIGraphObjectCount -ErrorAction SilentlyContinue) { try { $entraTotal = Get-SIGraphObjectCount -Collection 'devices' -Token $token } catch { $entraTotal = $null } }
+        $chk = Test-SISourceReadShort -Read ([long]$Page.Count) -Count $entraTotal
+        if (-not $chk.Known) {
+            $line = '   Entra: Entra ID''s own device count could not be read -- this read is judged by the asset-drop check as before.'
+            if (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue) { Write-SIInfo $line } else { Write-Verbose $line }
+            return
+        }
+        Set-SIFullSourceCount -Provider 'entra' -RecordType 'device' -Count $chk.Count -Read $chk.Read -Source 'Entra ID'
+        if ($chk.Short) {
+            $why = 'Entra ID devices: {0:N0} read, but Entra ID reports {1:N0} devices -- a short read' -f $chk.Read, $chk.Count
+            Write-Warning ('{0}: this read is NOT complete, so the devices it did not bring keep their last known data (unknown, not gone). If this repeats over several runs, tell your support partner.' -f $why)
+            Set-SIFullSourcePull -SourceSystem 'entra-device' -Complete $false -ErrorText $why
+        }
+    }
+
     # #475 STREAMING (the discover phase of a run collected in parts): each page becomes assets and goes straight into
     # the parts -- the source is never all held.
     $stream = $global:SI_DiscoverStream
@@ -100,15 +126,7 @@ function Get-DiscoveryFromEntra {
         # 3.1.82 (fix request 7e1408a4): a read that stopped early is NOT complete -- its devices are never read as gone and
         # its count never becomes the new normal level of the asset-drop check (as MDE and Intune already say)
         Set-SIFullSourcePull -SourceSystem 'entra-device' -Complete ([bool]$page.Complete) -ErrorText ([string]$page.Error)
-        # Entra's own device count beside the devices read: said when clearly fewer came (a warning only -- the read is not
-        # held). The count is a separate, eventually consistent read taken after the read, so devices enrolled meanwhile
-        # make it a little higher: a gap of at most 1 % or 10 devices is not said.
-        if ($page.Complete -and (Get-Command -Name Get-SIGraphObjectCount -ErrorAction SilentlyContinue)) {
-            $entraTotal = Get-SIGraphObjectCount -Collection 'devices' -Token $token
-            if ($null -ne $entraTotal -and ([long]$entraTotal - [long]$page.Count) -gt [Math]::Max(10L, [long]([long]$entraTotal * 0.01))) {
-                Write-Warning ('Entra ID devices: {0:N0} read, but Entra ID reports {1:N0} devices. If this repeats over several runs, tell your support partner.' -f [long]$page.Count, [long]$entraTotal)
-            }
-        }
+        & $judgeCount $page
         if ($global:SI_DiscoverStreamCounts) { $global:SI_DiscoverStreamCounts['Entra'] = [int]$page.Count }
         Write-SIInfo ('   Entra: {0} row(s) streamed into {1} part(s), page by page' -f $page.Count, $stream.Parts)
         return
@@ -124,6 +142,8 @@ function Get-DiscoveryFromEntra {
         Set-SIFullSourcePull -SourceSystem 'entra-device' -Complete ([bool]$page.Complete) -ErrorText ([string]$page.Error)
     }
     foreach ($d in $page.Rows) { [void]$rows.Add($d) }
+    # #1602: the same count check as the streaming path, on the rows this path holds
+    if ($page) { & $judgeCount ([pscustomobject]@{ Complete = [bool]$page.Complete; Count = [long]$rows.Count }) }
     if (-not $page.Complete) {
         Write-Warning ('Entra: {0} -- continuing with {1} device(s) from {2} page(s); the run is NOT blocked.' -f `
             $page.Error, $rows.Count, $page.Pages)

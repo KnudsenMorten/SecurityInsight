@@ -1,5 +1,24 @@
 # What's new in SecurityInsight
 
+## 3.1.83 · 2026-12-07 · Feature update
+
+Mail that is not set up never stops the reports, a report whose source your tenant does not have is not a failed report, a short read of devices is never taken as devices removed, and an installation keeps its update ring.
+
+### New features
+
+- **Missing mail setup never stops reports** - When mail is not set up, is incomplete or has no one to send to, the reports are built and stored as usual and only the mail is skipped, with a warning that names what is missing.
+- **A missing data source is not a failure** - A report whose data source your tenant lacks is marked not applicable; one that had findings stays not complete and keeps them open.
+- **A failed step names its own error** - A failed step of the daily run records its own error code and cause, so the run report names what went wrong.
+- **Mail setup asks only for what it needs** - The mail setup script uses the rights the signed-in account holds, names a missing right at once, and waits for Exchange only after it activated a role itself.
+- **Pro: environment name from Invardia** - When Invardia has a name for this environment, the web app's header shows it. The name on the Settings page is used only while Invardia has none.
+
+### Fixes
+
+- **A short read is never devices removed** - Where a source gives its own count, a device read that stops early is held, and the missed devices keep their last data.
+- **An installation keeps its update ring** - Running the install again keeps the ring on record. Pro: the updater pulls for the ring Invardia has on record; the Settings page ring is used only when Invardia has none or cannot be reached.
+- **Data sync beside a paused index build** - A delete that meets a paused index build waits within a time limit instead of failing the data sync; a build left paused is stopped and built again later.
+- **Smaller fixes** - A cancelled run reports its end. Steps always find their own helper functions. The job right message is plain. Current Azure API versions. Long stored values kept in full. A report comment corrected.
+
 ## 3.1.82 · 2026-12-05 · Feature update
 
 Microsoft's sign-in protects every web app, SQL auditing records who made what change, and a Risk Analysis report no longer splits without end: a slice refused as too large that cannot be made smaller is named, and the report says NOT COMPLETE.

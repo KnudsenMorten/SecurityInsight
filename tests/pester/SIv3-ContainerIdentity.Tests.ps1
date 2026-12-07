@@ -301,7 +301,7 @@ Describe 'the token works from a scope that never ran the file''s setup (live 20
     It 'the function alone, in a fresh module scope without the cache, still issues and caches a token' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'auth\SI-ManagedIdentity.ps1'), [ref]$null, [ref]$null)
         $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-SIManagedIdentityToken' }, $true)
-        $mod = New-Module -Name 'si-mi-scope-test' -ScriptBlock ([scriptblock]::Create($fn.Extent.Text + "`nExport-ModuleMember -Function Get-SIManagedIdentityToken"))
+        $mod = New-Module -Name 'si-mi-scope-test' -ScriptBlock ([scriptblock]::Create($fn.Extent.Text + "`nExport-ModuleMember -Function @()"))
         $env:IDENTITY_ENDPOINT = 'http://localhost:42356/msi/token'; $env:IDENTITY_HEADER = 'h'
         try {
             $script:calls = 0

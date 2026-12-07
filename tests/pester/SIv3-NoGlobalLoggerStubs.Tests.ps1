@@ -69,3 +69,46 @@ Describe 'no suite defines a global Write-SI* logger stub (#1415)' {
         @($found) -join '; ' | Should -BeExactly '' -Because 'a global logger stub outlives the suite in a shared Pester process -- use function:script:'
     }
 }
+
+Describe 'no suite leaves a dynamic module''s functions behind (the 2026-12-05 nightly)' {
+    # A New-Module EXPORTS every function by default, and its exports stay in the session after Remove-Module (a dynamic
+    # module is not in the module table). In the nightly's shared Pester process SIv3-ReleaseVersion left Invoke-SIInvardiaRetry,
+    # ConvertTo-SIUplinkReports and the telemetry scrub behind in its modules: the product's "load it unless it is there"
+    # guards then took those copies, and the Mocks of SIv3-UpdatesRetryAfter and SIv3-UplinkCauses never reached them.
+    # A suite calls into its module with & $module { ... } and exports nothing: Export-ModuleMember -Function @().
+    BeforeAll {
+        function script:Find-SIExportingNewModule {
+            param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null)
+            $hits = New-Object System.Collections.Generic.List[int]
+            foreach ($c in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'New-Module' }, $true))) {
+                # the module's script block when it is written out (one built at run time is not read here)
+                $sb = @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }) | Select-Object -First 1
+                if (-not $sb) { continue }
+                $exports = @($sb.ScriptBlock.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Export-ModuleMember' }, $true))
+                $leaks = (-not $exports.Count)   # no Export-ModuleMember = every function exported
+                foreach ($e in $exports) {
+                    $i = [Array]::IndexOf(@($e.CommandElements), @($e.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Function' })[0])
+                    if ($i -gt 0 -and ($i + 1) -lt $e.CommandElements.Count -and $e.CommandElements[$i + 1].Extent.Text -ne '@()') { $leaks = $true }
+                }
+                if ($leaks) { $hits.Add($c.Extent.StartLineNumber) }
+            }
+            $hits.ToArray()
+        }
+    }
+    It 'the check finds each shape it guards against (control)' {
+        @(Find-SIExportingNewModule -Text 'New-Module -ScriptBlock { param($p) . $p; Export-ModuleMember -Function * } -ArgumentList x').Count | Should -Be 1
+        @(Find-SIExportingNewModule -Text 'New-Module -ScriptBlock { function Get-X { } }').Count | Should -Be 1 -Because 'no Export-ModuleMember exports every function'
+        @(Find-SIExportingNewModule -Text 'New-Module -ScriptBlock { . $p; Export-ModuleMember -Function Get-X }').Count | Should -Be 1
+        @(Find-SIExportingNewModule -Text 'New-Module -ScriptBlock { param($p) . $p; Export-ModuleMember -Function @() } -ArgumentList x').Count | Should -Be 0
+        @(Find-SIExportingNewModule -Text 'New-Module -ScriptBlock { . $p; $v = 1; Export-ModuleMember -Variable v }').Count | Should -Be 0 -Because 'a variable only: no function leaves'
+    }
+    It 'no suite or helper under tests/pester exports a function from a dynamic module' {
+        $found = foreach ($f in Get-ChildItem -LiteralPath $script:PesterDir -Filter '*.ps1' -File) {
+            if ($f.Name -eq 'SIv3-NoGlobalLoggerStubs.Tests.ps1') { continue }
+            $h = @(Find-SIExportingNewModule -Text ([IO.File]::ReadAllText($f.FullName)))
+            if ($h.Count) { '{0}:{1}' -f $f.Name, ($h -join ',') }
+        }
+        @($found) -join '; ' | Should -BeExactly '' -Because 'a dynamic module''s exports outlive the suite (Remove-Module does not take them back) -- call into it with & $module { } and Export-ModuleMember -Function @()'
+    }
+}

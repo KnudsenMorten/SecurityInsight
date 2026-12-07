@@ -2025,6 +2025,9 @@ EXEC sp_executesql @sql, N'@t datetime2(3), @g nvarchar(16), @n nvarchar(max)', 
 '@
 }
 
+# 3.1.83 (#1604): the not-provisioned hold (Resolve-RANotProvisionedReport) relies on sidata.RaReportStatus KEEPING each report's last
+# Complete row with data -- a retention job on that table must keep it, else a long licence lapse reads as "never had findings"
+# and the report's findings close.
 function Read-RAStreamLastGood {
     <# #709: report -> @{ Rows; QueryHash } of its last complete run, for the reports named. @{} when none / not readable. #>
     param([Parameter(Mandatory)]$Stream, [string[]]$Reports = @())

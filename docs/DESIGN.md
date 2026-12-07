@@ -6730,6 +6730,28 @@ groups + service principals, endpoint = devices, the CI build (`asset-correlatio
     - `accept` -- the collection is taken as it comes; the check only reports it, once.
     One event per drop, never one per run; the check never stops or delays a run. Turning the check off takes every
     collection as it comes. A collection published by several processes at once is not judged.
+    - *A short read is never a drop of assets (3.1.83, REQUIREMENTS #1602).* Where the source can say how many it holds,
+      the reader reads that count beside its rows: Entra ID devices (Entra ID's own device count), the Exposure
+      Management endpoint nodes and device nodes (the node count) and the Exposure Management AD computer accounts (their
+      count). A read that brings fewer than the source's count by more than the larger of 10 and 1 % of that count (the
+      count is read separately, so a little churn is normal) is **not complete**: what it did not bring keeps its last
+      known data, the feed is not judged and not registered, so its count never becomes the level the check compares
+      with. Such a read is still **reported** as this check's event -- held, *"a short read of <source> (n of m), not a
+      drop of assets"* -- when it is also far below the last good collection (the drop limit or more -- the check's own rule,
+      so its words stay true; a read of zero rows included; a smaller short read is said in the run log only), once
+      per episode (the next run that is still short against the same last good collection is
+      not reported again; after a complete read a new short read is a new episode). A count that cannot be read, or
+      whose read fails, is unknown: the read is judged as before, never against a guessed count. Readers whose source
+      gives no count of its own (Defender for Endpoint's device list, Intune's managed devices, the one-query Exposure
+      Graph path) say so in the log.
+      The count **never changes what the check decides** for a feed it judges: `SI_Pro_SourceDropout_AssetDropAction`
+      keeps its meaning exactly (confirm holds one run, then confirms the level; accept takes the drop at once). A count
+      from the same query as the rows, or read after them, proves no asset gone. The count only names the source and its
+      numbers in the event's words ("Entra ID itself counts m"; when fewer records were written than rows read -- a row
+      without a device id, two rows of one device -- also "fewer assets recorded than read (n of m)"). A drop that was taken
+      as it came holds nothing, and its words never say that anything was kept.
+      The identified report to the support partner names the source and the counts in its existing action text; no new
+      field is sent.
   - *What still holds a run back.* Every collection of the run failed (there is nothing new to calculate); the tier
     classifier failed (it is a prerequisite of every collection, not a source -- it writes no records); or any other
     step of Collect failed. Then the Correlate stage does not start and Deliver never starts, as before.
@@ -10312,14 +10334,14 @@ Invardia, the Community release asset from the public release (framework section
    `setup/_shared/SI-SetupAzure.ps1`): Cloud Shell's token endpoint with no prompt, else the browser (authorization code +
    PKCE on localhost; never device code), or the Support session's tokens with `-ViaSupportApp`.
 2. `GET https://invardia.com/api/install/securityinsight/package?tenantId=<tid>[&ring=<-UpdateRing>]` with
-   `Authorization: Bearer <the admin's ARM token>` (no `ring` without `-UpdateRing`: Invardia's default, ring 3). Any
+   `Authorization: Bearer <the admin's ARM token>` (no `ring` without `-UpdateRing`: Invardia answers the installation's RECORDED ring, `ring` in its answer -- 3.1.83, INSTALL-1 point 4; an answer naming none is refused). Any
    refusal (`401 notSignedIn`, `403 wrongTenant`, `404 noEnvironment / nothingReleased / notFound`, `422`, `503`, no
    answer) stops with Invardia's message in plain words and exit 3 -- **no GitHub fallback**. The route has no version
    parameter, so `-Version` is not used by Pro (said in one line): Pro installs what the ring serves.
 3. Checks the answer with the UPDATER'S verifier (`engine/_shared/SI-InvardiaUpdate.ps1`, no second implementation):
    `Test-SIInvardiaManifestSignature` against the trusted keys that ship with it (`SI-InvardiaUpdateKeys.json` -- Invardia's
    `/api/updates/keys`, embedded; a key fetched at run time is never trusted alone), `Test-SIInvardiaManifestContent`
-   (product, kind `code`, the ring asked for -- 3 without `-UpdateRing` --, version, SHA-256, size); the answer's unsigned
+   (product, kind `code`, the ring asked for -- without `-UpdateRing` the ring Invardia answered on record --, version, SHA-256, size); the answer's unsigned
    `version` / `sha256` / `size` / `sequence` must equal the signed ones; then `Save-SIInvardiaUpdateFile` downloads
    `downloadUrl` into a NEW empty temp folder and refuses a size or SHA-256 that is not the signed manifest's.
 4. Checks the zip (`securityinsight-src-<version>/SOLUTIONS/SecurityInsight/...`: the installer is there, `VERSION` is the
@@ -10353,6 +10375,13 @@ never a parameter, never a secret.
 **Its parameters are the full installer's**, the same names, types, validations and defaults, plus `-Version` and
 `-KeepDownload`; `SIv3-InstallLauncher` fails when the two sets differ. It prints `Install-SecurityInsight launcher
 <version>` first and each stage in plain words.
+
+**The ring of an install run (framework INSTALL-1 point 4, changed 2026-12-06; #1574, 3.1.83).** The installer's
+`-UpdateRing` has no literal default: given = that ring; not given = the ring the install already has on record in its own
+database (the cfg.InstallState 'Ring' row, else the SI_UpdateRing setting -- `Read-SIInstallRecordedRing`, read once per run, never saved,
+in the settings step before the settings import, and in the updater step); ring 3 only when nothing is on record (a new
+install; a read that FAILS writes no ring at all and the updater job follows the ring on record). Rings 0-3, no literal default. A RE-RUN therefore never resets a ring 0 / 1 / 2 install to ring 3 -- not in the configuration, not in the ring
+record, not in the updater job. The Pro LAUNCHER without `-UpdateRing` asks the package route without a ring, takes the ring Invardia answers on record (an answer naming none is refused), checks the signed manifest against exactly that ring and hands it to the installer; Community keeps ring 3 without `-UpdateRing`.
 
 **Pro or Community is ONE line of the launcher**: `$script:SIInstallChannel = 'community'` in the repository and the
 GitHub copy; the copy handed to Invardia for `invardia.com/support/si/` says `'pro'` (`release/Build-SISupportScripts.ps1`
@@ -10523,11 +10552,24 @@ and WHICH Ring to release in updates, Invardia relays only").** Invardia's back 
 `Publish-SIRelease.ps1 -Ring <0-3>` publishes AND releases to that ring in one call (`&ring=<n>`); without `-Ring` the
 version is only registered; `-ReleaseOnly -Version <v> -Ring <n>` releases a version Invardia already holds to one more
 ring (`POST /api/releases/securityinsight/<kind>/rings/<n> {version}`). Ring 2 / 3 need `-OperatorApproval` with the
-operator's own words. On the install side every pull carries the environment's OWN ring (`{kind, licence, ring}`): the
-updater's `SI_UPDATER_RING`, else the ring recorded for the install (`cfg.InstallState 'Ring'`, set by the guided
-install, `setup/Set-SIInstallRing.ps1` or *Update ring* on the Settings page). With no ring known the updater asks for
-nothing and says so (the Updates panel and `Test-SIInstall` show the reason); a manifest signed for another ring, or for
-none, is refused. Invardia answers a pull without a ring with 422.
+operator's own words.
+
+**Which ring a Pro install pulls for (since 3.1.83): the ring Invardia records for it.** Before each update check the
+updater asks Invardia's update service which ring it holds for this installation, without naming one, and pulls for
+the ring the answer names -- the same rule as the other Invardia products. The installation's own ring setting (the
+updater's `SI_UPDATER_RING`, else the ring recorded for the install in `cfg.InstallState 'Ring'`, set by the guided
+install, `setup/Set-SIInstallRing.ps1` or *Update ring* on the Settings page) is used only when:
+
+- Invardia's update service cannot be reached (no answer in time, or a server error other than "busy");
+- the service has no ring recorded for the installation yet, or is an older version that asks the installation for its
+  ring -- then the updater asks again, naming its own ring.
+
+When the service is busy or asks the updater to wait, does not confirm the installation's ring, or does not name a
+valid ring, nothing is updated in that run and the own ring is not used instead; the Updates panel says so in plain
+words and the next scheduled check asks again. The heartbeat reports where the
+ring came from (Invardia's record or the installation's own setting). With no ring known at all the updater asks for
+nothing and says so (the Updates panel and `Test-SIInstall` show the reason); a manifest signed for another ring than
+the one pulled for, or for none, is refused. The anonymous Community route keeps its own ring.
 
 ### 12d. What Pro does with Invardia by itself -- two switches, both ON by default
 
@@ -10582,11 +10624,13 @@ when it is installed, so it is recorded then -- not only after the updater has r
 | `setup/Set-SIInstallRing.ps1` | run by an admin, or by the two below | `-Ring` when given; else the setting; else the resource-group name |
 | the guided install (step *Pro settings*) | after the settings import, as the person installing | the setting; else the resource-group name; channel `invardia` |
 | `Bootstrap-ContainerAppJob.ps1` | at the end of a Pro container install | the setting (Pro database, else `$global:SI_UpdateRing`); else the resource-group name |
-| the updater job | every run that resolves a ring | its own ring, `SI_UPDATER_RING` (UPDATE-1.7: SecurityInsight decides it; never the ring a manifest names) (channel `internal`) |
+| the updater job | every run that resolves a ring | its own ring setting, `SI_UPDATER_RING` (never the ring a manifest names) (channel `internal`) |
 
 - **The setting `SI_UpdateRing`** (0-3, Settings page, group *Sign-in & Azure resources*) is honoured by every writer
-  that is not given a ring itself. The ring an install pulls for is SecurityInsight's
-  decision (UPDATE-1.7): `SI_UPDATER_RING` on the job, else this record; with neither, the updater asks for nothing.
+  that is not given a ring itself. This record is the installation's OWN ring setting. A Pro install pulls for the ring
+  Invardia records for it (12c) and uses its own setting -- `SI_UPDATER_RING` on the job, else this record -- only when
+  Invardia's update service cannot be reached, has no ring recorded for it yet, or is an older version that asks the installation for its ring; with no ring known at all, the
+  updater asks for nothing. The Community route pulls for its own setting.
 - **The resource-group name** follows setup's pattern `rg-si-<r0|r1|r2|prod>-<edition>-<hosting>` (`prod` = 3). A ring
   taken from the name is DERIVED: it is recorded when nothing is there yet and never replaces a recorded ring.
 - **The header** (UPDATE RING) shows, in order: the ring the updater last updated by (its update state) > the recorded
@@ -10949,6 +10993,40 @@ is `Invoke-SIUpdaterDatabase` (`container/updater/_shared/SI-UpdaterDatabase.ps1
    The index step after the files finds the index missing and builds it again in its budget. A schema that changes
    nothing on that table never meets the refusal, so its paused build is left to finish over the next updates
    (`Clear-SIProSchemaResumableBlock`, `engine/pro-settings/SI-ProSchema.ps1`).
+   **A build left orphaned (3.1.83).** A build that does not fit one idle window is still paused at the window's end and
+   resumed in the next. A stopped execution of the index build job used to leave its build paused with its row still
+   'building' (PowerShell runs no `finally` on SIGTERM), and SQL Server then refused the data sync's large writes on the
+   table (error 10637, the purge's `DELETE TOP (@Batch)`). Now: (a) the job takes SIGTERM itself
+   (`Register-SIIndexBuildStopSignal`) and sees it within a second (`Invoke-SIIndexBuildCommand -StopNow`): it pauses its
+   build and records it paused -- the row first, before the pause, and a drain of at most 20 s -- so the next window resumes
+   it; (b) before its core and before its idle work, the data sync reads the paused builds and the index rows
+   (`Invoke-SIDataPausedBuildGuard`, `engine/pro-data/_shared/SI-DataPausedBuild.ps1`). An ORPHAN is a paused build on a
+   sidata table while no index build and no update runs (an execution in any state but an end counts as running, and so does
+   the install's lock held by the index build job with a fresh heartbeat), whose row says 'building', or which has no row
+   and has been paused longer than the job's wait of 7 days (`Get-SIResumableOrphanPlan`, `engine/_shared/SI-IndexBuild.ps1`).
+   A row that says 'paused' is not an orphan while the job's own pick still takes it (`Test-SIIndexBuildPickTakes`), however
+   long ago up to four times that wait (28 days, the ceiling -- past it any paused build is an orphan); one the pick would
+   never take (no statement to resume) is an orphan after twice that wait (14 days). Beside such a build SQL Server may refuse a large delete on its table; the data sync's batched delete
+   (`Invoke-SIDataBatchedDelete`) then tries the same batch once at the table's lock-escalation bound and keeps every later
+   batch at most that, for at most 15 minutes in one PASS (one budget for every delete of a retention pass, a prune or the
+   metadata cleans); when even that is refused, or the time is up, the removal stops
+   there with one plain line, its rows left for the next pass. Every delete of the data sync on its tables takes that stop:
+   a load whose removal stops waits for the next data sync (not marked complete, nothing lost; a warning of the run and a count
+   on its summary line; its collection is marked and never removed as a stale or abandoned load while it waits, named once
+   it is older than the look-back), the facet counts keep what they were until the next pass builds them, the asset metadata
+   waits for the next pass -- a legit paused build never fails the data sync.
+   For an orphan the data sync starts the index build job to clear it (`SI_INDEXBUILD_CLEAR=1`,
+   `Invoke-SIIndexBuildClearRun`, the updater's identity) and waits at most 5 minutes. The build job holds one application
+   lock (`sp_getapplock`) from before it resumes or builds until it ends; the clear run takes that lock without waiting and
+   aborts nothing while it is held (two clear runs are kept apart by it, not by the executions list), and each abort waits at most
+   30 s for its own lock -- an ABORT that waits for its lock can make readers of that table wait up to those 30 s, once. The
+   lock is released with `sp_releaseapplock` before the connection closes (a failed release clears the connection's pool, so the
+   session ends). A stop that outlasts its 20 s drain keeps a resumable
+   build recorded 'paused' (it pauses as the job's session ends). The job aborts each orphan (every row
+   as it was), sets its row back to waiting and writes one audit event per abort (`indexbuild.paused.abort`: the index, how
+   long it was paused, why). Always kept: a running build, a build a running job or update owns, a build paused between two
+   windows, and every build of the finding history's members. (c) A build left paused on the table the job is about to build
+   on is resumed first, so it finishes before another index of that table starts.
 2. **Grants** the new code needs -- `pro-management/deploy/SI-ManagementGrants.ps1`, the one list `Deploy-SIManagement
    -GrantSql` uses (the web app: cfg.Setting / cfg.ChangeLog, `si_audit_writer`, every `WebWriteGrants` table; the MCP
    server: `DENY SELECT` on cfg.WebKeyRing). The principals are DISCOVERED: the user-assigned identity on `ca-si-management` /
@@ -11834,6 +11912,22 @@ message named no framework sections), and every fix moved the commit, so the gat
 - **0f names the exact fix**: amend nothing (that moves the commit); add an empty commit with the line
   `framework-checked: <sections>`, then run the pre-checks on it before any gate.
 - The owner's word to release without a test run (`-OwnerRedGateWords`) releases with no test run, and only after the pre-checks.
+
+**Release notes are a stop, not a warning (framework RELEASE-NOTES-BEFORE-ASK-1, owner 2026-12-06; #1572, 3.1.83).** Invardia
+never asks the owner about rings 2 / 3 without the version's notes, and 3.1.82's page said "SI sent no release notes" because one
+item was over the 1000-character limit and the refusal was only a warning. Now:
+- **0j** (both paths, after 0d, before 0f and any gate): the release commit's RELEASENOTES.md has the version's section (an image
+  patch `<base>.N` without its own counts its base's) and every item fits Invardia's notes route; each item over the limit is
+  named (sub-section, length, first words). A failure stops the release before anything is built or gated.
+- Notes that are not handed over at 3f / F6 (no section, an item over the limit, a refusal, no answer) end the release
+  **FAILED to hand over the release notes** (exit 1) with the command that publishes them -- never a warning. The setup-script
+  fast path hands them over before its ring 2 call (F3b), the normal path before a ring 2 / 3 call (2d); a 3f failure is written
+  to release-state.json.
+- `Publish-SIRelease` answers Invardia on a ring call: **409 `releaseNotesMissing`** = the notes are published (the released
+  commit's text, as the publisher) and the call is sent again ONCE (notes that cannot be published leave the 409 standing,
+  said); **503 `tryAgain`** = asked again after Invardia's `retryAfterSeconds` (else `retry`, else 5 s; up to 120 s -- a longer wait is given up at once), at
+  most 3 times -- the same rule for the fast path's parallel ring calls (`Invoke-SIReleaseRingsTryAgain`).
+- Release-SI's own temp folders are per run (`<name>-<guid>`, removed in `finally`; #1573).
 
 **Two cycles (2026-10-09).** Operator: *"it is simply taking too long whenever i want simple things fixed. customer is
 frustrated and i am loosing business"*, *"a simple fix in si and pim must take max 15 min before it is released, you must
@@ -12913,6 +13007,56 @@ Adding the next field is a mapping item and an output column; no table column, n
   reasons (an eligible PIM role not activated -- activate it, wait a few minutes, run again in a new PowerShell window; or
   the account lacks Exchange Administrator), prints the commands for the Exchange administrator (New-Mailbox only when the
   mailbox is to be created, "only if it does not exist yet") and ends NOT DONE (exit 2, handed over).
+- **An app sign-in (`-ActivateExchangeAdmin`, the Invardia Support app; REQUIREMENTS #1605).** The script changes ONE thing
+  for the app: it activates the app's eligible Exchange Administrator role through Entra PIM for `-ExchangeAdminHours` (it
+  ends by itself). It grants the app no app role and makes it no role assignment -- the product script has no rights model
+  of its own (review round 1, 3.1.83). The app's Exchange rights -- Exchange.ManageAsApp + the role group 'Invardia Support
+  Mail Setup' (Mail Recipient Creation + Role Management), time-boxed, removed with `-Action RemoveExchange` -- come from
+  Invardia's Support app setup step `New-InvardiaSupportApp -ExchangeMailbox`. (a) After the activation the Exchange token
+  is minted FRESH (`-ForceRefresh`: a token minted before it is cached without the role) and must carry Exchange.ManageAsApp;
+  without it ONE plain line names the `-ExchangeMailbox` step and the run stops (`Get-SIMailAppLacksExchangeText`). An
+  Exchange refusal on an app sign-in says the same. (b) Right after a role is granted or activated Exchange answers "You must
+  be assigned a delegating role assignment ..." for about 40-60 minutes (measured by PIM, INSTALL-HARDEN-1 item 4): the
+  create outcome is `notready` and the apply loop waits, saying what it waits for and why (`Get-SIMailExoNotReadyWait`;
+  at most 75 minutes, or the guided install's short `-TimeoutSeconds` -- an install is never held) -- never a grant made to
+  go faster. (c) The out-of-scope half of the check needs another mailbox: when an answered search finds none, the script
+  says so and the shared mailbox in scope is enough (`Get-SIMailVerifyVerdict`, state `in-scope-only`); a search that failed
+  is still "not verified".
+
+### Mail that is not set up never fails a run (REQUIREMENTS #1603)
+
+Live 2026-12-05/06: report mail on, `SI_Mail_Mode = sharedMailbox`, no shared mailbox chosen -- the Detailed Risk Analysis
+step threw "MAIL PRE-FLIGHT FAILED", exited 1 three times and the four steps after it were skipped. Now ONE pure decision,
+`Resolve-SIReportMailPreflight` (engine\_shared\SI-MailTransport.ps1, from `Get-SIMailSettings`' Problems): mail wanted but
+not set up (no shared mailbox, an SMTP relay without server / sender / password, no mode at all, or no recipient) builds
+every report as normal and SKIPS the mail with ONE plain warning -- what is missing, and where to set it (Settings > E-mail >
+Set up mail, or `setup\Set-SIMail.ps1`) -- and the run note **si-mail-1105** (`Add-SIMailNotSetUpNote`, SI_RunNoteCodes),
+which the run report carries as a Reports[] item, also on a run that ended ok. Mail switched off on purpose (`SI_Mail_Mode =
+none`) is information. The data sync (`Set-SIRaMailSender`) says the same one warning + code while a report mail is switched
+on (`Test-SIReportMailWanted`), information while none is. A send refused later by the transport is unchanged (printed,
+never a crashed run). Review round 1: the run's START check "SendMail is true, but no recipients are set" threw too, before any report --
+now it turns the mail off there (`$script:RAMailNoRecipientsAtStart`) and the same ONE warning + si-mail-1105 follow the
+pre-flight, once ("no one is set to receive it (Reports and alerts)").
+
+### A source the tenant does not have makes a report not applicable, also through a lookup (REQUIREMENTS #1604)
+
+A tenant without Microsoft Defender XDR answers advanced hunting 403 "Account is not provisioned". A report whose own query
+gets it was already NotApplicable; a report that could not run because a LOOKUP it needs is read there (the attack-path
+graph, `Sync-RAGraphStage`) is now the same: in the "report could not run" branch of Invoke-RiskAnalysis.ps1,
+`Test-RAReportSourceNotProvisioned` (only that explicit answer, `Test-RAHuntingNotProvisioned`) is decided first -- the
+report is NotApplicable, Complete with 0 rows, its cause no-data-source / defender-xdr (si-ra-0901, nobody acts), never a
+report failure: no `report-incomplete`, no "Failed:" subject. **Absence is not remediation (review round 1):** ONLY the graph
+stage's exact reason counts (`Get-RAGraphStageNotProvisionedReason`, compared whole -- a text that merely contains the words
+does not), and only a report with NO rows at its last complete run (`Read-RAStreamLastGood`; none at all, or a run without a
+database, counts as none) is not applicable (`Get-RASourceNotProvisionedVerdict`). A report that HAD rows -- a Defender XDR
+that was removed or whose licence ended -- stays NOT COMPLETE with a plain reason, so the close-loop holds its open findings
+(`New-SIVulnSyncPlan -FrozenReports`, Held / ReportIncomplete) instead of counting them absent and closing them as fixed; a
+failed read or an unreadable count is unknown, never "no rows". Coordinator 2026-12-06: the SAME rule for a report whose OWN query is answered "not provisioned" (the
+unbucketed query and the sliced one, `Resolve-RANotProvisionedReport` on every path). The kept reason is plain: "Microsoft
+Defender XDR advanced hunting is no longer available in this tenant ...; the findings of this report are kept as they were
+until it returns"; its code stays si-ra-0901 (a lost licence is the customer's matter, never a fix request). The mail gets ONE line naming the reports that do not apply
+because Defender XDR is not in the tenant (`Get-RASourceNotProvisionedMailHtml`). Any other reason a lookup could not be
+read (a timeout, a refusal, a permission, a producer that did not load it) stays NOT COMPLETE (si-ra-0918).
 
 ### The company names the shared mailbox -- in two steps (framework MAIL-1)
 

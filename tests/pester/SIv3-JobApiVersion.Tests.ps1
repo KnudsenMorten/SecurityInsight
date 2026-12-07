@@ -24,7 +24,8 @@ Describe 'Microsoft.App jobs and the API version' {
                 if ($line -match '^\s*#') { continue }
                 foreach ($v in $script:Old) {
                     # the version as a quoted value on a line that is about jobs / container apps (other providers have their own versions)
-                    if ($line -match ("'" + [regex]::Escape($v) + "'") -and $line -match '(?i)Microsoft\.App|AppArmApi|JobSizeArmApi|ArmApi\s*=|\$ApiVersion\s*=|\$existing\.id|/jobs|containerApps') {
+                    # (a job EXECUTION is a Microsoft.App resource too: its stop and its status read -- /executions, StopApi)
+                    if ($line -match ("'" + [regex]::Escape($v) + "'") -and $line -match '(?i)Microsoft\.App|AppArmApi|JobSizeArmApi|ArmApi\s*=|StopApi\s*=|\$ApiVersion\s*=|\$existing\.id|/jobs|/executions|containerApps') {
                         $bad.Add(('{0}:{1}: {2}' -f $f.FullName.Substring($script:SIRoot.Length + 1), $n, $line.Trim()))
                     }
                 }

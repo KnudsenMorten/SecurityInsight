@@ -428,14 +428,40 @@ function Get-SIRaMailSenderState {
     @{ Ready = $true; Value = 'ok' }
 }
 
+function Test-SIReportMailWanted {
+    <# PURE. Is any Risk Analysis report mail switched on (-Globals, else the job's $global: settings)? SendMail, or the
+       Detailed / Summary report's own switch. A switch that is not set does not count. #>
+    param([System.Collections.IDictionary]$Globals)
+    foreach ($n in 'SendMail', 'RiskAnalysis_Detailed_SendMail', 'RiskAnalysis_Summary_SendMail') {
+        $v = if ($null -ne $Globals) { $Globals[$n] } else { Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
+        if ($null -ne $v -and "$v".Trim() -and "$v" -notmatch '^(?i)(false|0|no|off)$' -and [bool]$v) { return $true }
+    }
+    $false
+}
+
 function Set-SIRaMailSender {
-    <# The data sync, every run: records whether it can send (Get-SIRaMailSenderState). Never throws; answers the state. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, $MailSettings, [scriptblock]$Log)
+    <# The data sync, every run: records whether it can send (Get-SIRaMailSenderState). Never throws; answers the state.
+       #1603: mail that is not set up while report mail is on is ONE plain warning (Get-SIMailNotSetUpText: what is missing,
+       where to set it) and the run's note si-mail-1105 -- never a failure; with report mail off it is information only.
+       Mail switched off on purpose (SI_Mail_Mode = none) is information. -ReportMailOn: $null = read the job's settings. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, $MailSettings, [scriptblock]$Log, [AllowNull()]$ReportMailOn = $null)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     $st = Get-SIRaMailSenderState -MailSettings $MailSettings
     try { [void](& $Invoke (Get-SIRaMailSenderSetSql) @{ Value = [string]$st.Value } 'scalar') }
     catch { & $Log 'WARN' ("risk analysis mail: whether this job can send could not be recorded ({0}) -- the Detailed runs send their mail at once" -f $_.Exception.Message) }
-    if (-not $st.Ready) { & $Log 'WARN' ("risk analysis mail: this job cannot send mail ({0}) -- the Detailed runs send their mail at once, without waiting for the stored Protection Score" -f $st.Value) }
+    if (-not $st.Ready) {
+        $problems = @(); if ($null -ne $MailSettings) { $problems = @(@($MailSettings.Problems) | Where-Object { "$_".Trim() }) }
+        $wanted = if ($null -eq $ReportMailOn) { Test-SIReportMailWanted } else { [bool]$ReportMailOn }
+        if ($null -ne $MailSettings -and [bool]$MailSettings.Off) { & $Log 'INFO' 'risk analysis mail: mail is switched off (SI_Mail_Mode = none) -- no report is mailed' }
+        elseif (($problems.Count -or $null -eq $MailSettings) -and (Get-Command -Name Get-SIMailNotSetUpText -ErrorAction SilentlyContinue)) {
+            $line = Get-SIMailNotSetUpText -Missing $problems -What 'the Risk Analysis mail'
+            if ($wanted) {
+                & $Log 'WARN' $line
+                if (Get-Command -Name Add-SIMailNotSetUpNote -ErrorAction SilentlyContinue) { Add-SIMailNotSetUpNote -Step 'data-sync-mail' -Text 'mail is not set up, so the Risk Analysis mail was not sent this run' }
+            } else { & $Log 'INFO' ('risk analysis mail: no report mail is switched on, and mail is not set up -- nothing to send') }
+        }
+        else { & $Log 'WARN' ("risk analysis mail: this job cannot send mail ({0}) -- the Detailed runs send their mail at once, without waiting for the stored Protection Score" -f $st.Value) }
+    }
     $st
 }
 

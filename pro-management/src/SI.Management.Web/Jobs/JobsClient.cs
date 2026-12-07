@@ -74,9 +74,10 @@ public static partial class JobRules
     /// The tag that remembers a disabled job's schedule, so enabling restores exactly what was there.
     public const string DisabledCronTag = "si-disabled-cron";
 
-    /// #1252 (Invardia decision 2026-11-25; never reworded): what a start or change says while the web app has no right on the
-    /// job request queue yet. The updater's log says the same line.
-    public const string NeedsQueueRight = "Run now / Stop / schedule changes / template release / mail send-now from the web app need one more right: ask your admin to re-run the Invardia Support app setup script, Setup level (it gives the web app 'Storage Queue Data Message Sender' on the queue si-job-requests only). Until then these buttons work as before.";
+    /// #1252 / 3.1.83 #1566: what a start or change says while the web app has no right on the job request queue yet -- the
+    /// request was NOT sent (the button did nothing). The update gives the right; the updater's log line
+    /// (SI-JobRequestsUpdate.ps1) starts with the same sentence and, when its own grant was refused, says the next update tries again.
+    public const string NeedsQueueRight = "The web app can't send job requests yet (Run now, Stop, schedule changes, template release, mail send-now): it is missing its right on the job request queue. The update gives it that right; if this message stays after the next update, ask your support partner.";
 
     [GeneratedRegex(@"^[a-z0-9][a-z0-9\-]{0,31}$", RegexOptions.CultureInvariant)] public static partial Regex JobName();
     [GeneratedRegex(@"^[0-9*/,\-]{1,40}( [0-9*/,\-]{1,40}){4}$", RegexOptions.CultureInvariant)] public static partial Regex Cron();

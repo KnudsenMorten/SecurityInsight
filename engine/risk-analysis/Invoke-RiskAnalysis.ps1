@@ -565,7 +565,10 @@ if ($global:SendMail -eq $true) {
   # #1172: once the install's list of people is confirmed (SIWeb_MailRecipientsConfirmed), "nobody ticked" is a choice --
   # the report is simply not mailed (said at the mail step), never a stopped run
   if (-not $__hasFlatMailTo -and -not $__hasPerTmplTo -and [string]::IsNullOrWhiteSpace([string]$global:SIWeb_MailRecipientsConfirmed)) {
-    throw "Global:SendMail is true, but no recipients are set. Populate Global:MailTo, or a per-template `$global:RiskAnalysis_(Detailed|Summary)_To / `$global:Mail_SecurityInsight_(Detailed|Summary)_To."
+    # #1603 (review round 1): no one to send to is mail that is not set up -- this threw here and the run stopped before any
+    # report. Now the mail is off for this run; the ONE warning + si-mail-1105 are said once the mail helpers are loaded.
+    $script:RAMailNoRecipientsAtStart = $true
+    $global:SendMail = $false
   }
 }
 
@@ -2150,7 +2153,10 @@ if ([bool]$global:AutomationFramework) {
             Write-Info "Mail: no one at your organisation is ticked for this report on Reports and alerts -- it is not mailed."
             $global:Report_SendMail = $false
         } else {
-            throw "SendMail was enabled, but no recipients were provided (MailTo empty and no matching per-template _To)."
+            # #1603: no one to send to is mail that is not set up -- the reports are built, the mail is skipped, ONE warning
+            Write-Warn2 (Get-SIMailNotSetUpText -Missing @('no one is set to receive it (Reports and alerts)')); $script:RAMailNotSetUpSaid = $true
+            Add-SIMailNotSetUpNote -Step 'risk-analysis-mail' -Text 'no recipient is set, so the report was not mailed this run'
+            $global:Report_SendMail = $false
         }
     }
 
@@ -2179,30 +2185,28 @@ if ([bool]$global:AutomationFramework) {
     if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_ProRaSettingsPath) -and (Test-Path -LiteralPath (Join-Path ([string]$global:SI_ProRaSettingsPath) "riskscore.index.custom.csv"))) { $global:RiskDefinitionsCsvPath = (Join-Path ([string]$global:SI_ProRaSettingsPath) "riskscore.index.custom.csv") }
 }
 
-# v2.2.365 -- SMTP pre-flight validation at startup. If mail will be sent
-# (Report_SendMail = true) AND anonymous mode is OFF (the default), require
-# all three credentials -- SMTPFrom, SMTPUser, SMTPPassword -- to be non-empty.
-# Throw early so the operator sees the misconfiguration at run start, not
-# after a multi-hour Risk Analysis completes and only the mail-dispatch step
-# at the very end discovers the missing credential.
-# MAIL-1: the mail mode decides what the pre-flight checks. sharedMailbox: the mailbox must be set (the restriction itself
-# is checked by the transport right before the send -- a refusal there is printed, never a crashed run). none: mail is off.
+# The mail pre-flight at startup (v2.2.365, MAIL-1): the mail mode decides what is checked -- sharedMailbox: the mailbox
+# must be set (the restriction itself is checked by the transport right before the send -- a refusal there is printed,
+# never a crashed run); smtp: server, sender and, for an authenticated relay, user + password (Get-SIMailSettings'
+# Problems); none: mail is off. Said at the run's START, so the operator does not learn it only at the end.
 $script:RAMailSettings = Get-SIMailSettings
-if ([bool]$global:Report_SendMail -and $script:RAMailSettings.Off) {
+# #1603 (3.1.83, live 2026-12-05/06): a mail setup that is missing or incomplete NEVER fails the run -- it threw here ("MAIL
+# PRE-FLIGHT FAILED"), the step exited 1 three times and the steps after it were skipped. Now every report is built as
+# normal, the mail is SKIPPED with ONE plain warning (what is missing, where to set it) and the run's note si-mail-1105.
+$__raMailPre = Resolve-SIReportMailPreflight -SendMail ([bool]$global:Report_SendMail) -Settings $script:RAMailSettings
+if ($__raMailPre.Off) {
     Write-Info 'mail: SI_Mail_Mode = none -- the report is not mailed (the xlsx and json are still written and ingested).'
     $global:Report_SendMail = $false
+} elseif ($__raMailPre.Skipped) {
+    Write-Warn2 ([string]$__raMailPre.Warning)
+    Add-SIMailNotSetUpNote -Step 'risk-analysis-mail' -Text 'mail is not set up, so the report was not mailed this run'
+    $global:Report_SendMail = $false; $script:RAMailNotSetUpSaid = $true
 }
-if ([bool]$global:Report_SendMail -and $script:RAMailSettings.Mode -eq 'sharedMailbox' -and @($script:RAMailSettings.Problems).Count) {
-    throw ("MAIL PRE-FLIGHT FAILED -- `$global:Report_SendMail is true and SI_Mail_Mode is sharedMailbox, but: {0}." -f (@($script:RAMailSettings.Problems) -join '; '))
-}
-if ([bool]$global:Report_SendMail -and $script:RAMailSettings.Mode -eq 'smtp' -and ($global:Mail_SendAnonymous -eq $false)) {
-    $_missing = @()
-    if ([string]::IsNullOrWhiteSpace([string]$global:SMTPFrom))     { $_missing += 'SMTPFrom' }
-    if ([string]::IsNullOrWhiteSpace([string]$global:SMTPUser))     { $_missing += 'SMTPUser' }
-    if ([string]::IsNullOrWhiteSpace([string]$global:SMTPPassword)) { $_missing += 'SMTPPassword' }
-    if ($_missing.Count -gt 0) {
-        throw ("SMTP PRE-FLIGHT FAILED -- `$global:Report_SendMail is true and `$global:Mail_SendAnonymous is `$false (authenticated SMTP), but the following credential(s) are empty: {0}. Set them in your custom.ps1 (Layer 3) or platform-defaults.ps1, OR set `$global:Mail_SendAnonymous = `$true if your relay actually accepts anonymous submission. SMTPFrom = visible from-address; SMTPUser = SMTP relay login id; SMTPPassword = SMTP relay password (NOT an API key or Graph token)." -f ($_missing -join ', '))
-    }
+# #1603: SendMail on with no recipient at all was found at the run's start (the mail turned off there) -- said here, ONCE
+if ($script:RAMailNoRecipientsAtStart -and -not $script:RAMailNotSetUpSaid -and -not ($script:RAMailSettings -and $script:RAMailSettings.Off)) {
+    Write-Warn2 (Get-SIMailNotSetUpText -Missing @('no one is set to receive it (Reports and alerts)'))
+    Add-SIMailNotSetUpNote -Step 'risk-analysis-mail' -Text 'no one is set to receive the report, so it was not mailed this run'
+    $global:Report_SendMail = $false; $script:RAMailNotSetUpSaid = $true
 }
 
 # Generic bucketing configuration (for large queries)
@@ -3974,6 +3978,13 @@ function Complete-RAReportCompleteness {
         $sv = Get-RAStoredVerdict -Retrieved $__svRetrieved -Stored ([long]$Stored) -Total (Get-RAStreamAccountTotal -Account $script:RAStream.Current.Account) -CrossSliceDuplicates $CrossSliceDuplicates -Handed $__svHanded
         if ($sv.State -eq 'NotComplete') { $v = @{ State = 'NotComplete'; Reason = (@([string]$sv.Reason, [string]$v.Reason) | Where-Object { $_ }) -join ' | ' } }
         elseif ($sv.Reason) { $v.Reason = (@([string]$v.Reason, [string]$sv.Reason) | Where-Object { $_ }) -join ' | ' }
+    }
+    # #1604 (coordinator 2026-12-06, the same rule for the report's OWN query): its slices answered "not provisioned" and it
+    # retrieved nothing -- not applicable ONLY when it had no findings at its last complete run (or none); otherwise NOT
+    # COMPLETE with the plain reason, so the close-loop holds its findings instead of closing them as fixed
+    if ($Retrieved -eq 0 -and $v.State -ne 'NotComplete' -and (Test-RAHuntingNotProvisioned -Message ([string]$script:RANotApplicableWhy))) {
+        $__npOwn = Resolve-RANotProvisionedReport -ReportName ([string]$ReportName) -StoreOn ([bool]$script:RAStreamOn) -ReadLastGood { param($n) Read-RAStreamLastGood -Stream $script:RAStream -Reports @($n) }
+        if (-not $__npOwn.NotApplicable) { $v = @{ State = 'NotComplete'; Reason = [string]$__npOwn.Why }; $script:RANotApplicableWhy = '' }
     }
     switch ($v.State) {
         'Complete'    { Write-Info ("completeness: the source holds {0} row(s) for this report, the run retrieved {0}" -f $Retrieved) }
@@ -6375,6 +6386,32 @@ if ($reportCannotFit) {
     $script:_CurrentBucketCount = 0
     $script:_CurrentBucketIndex = 0
     Reset-RABucketLoss
+    # #1604 (3.1.83, live 2026-12-05/06): a lookup this report needs is read through Microsoft Defender XDR advanced hunting,
+    # and the tenant answered that advanced hunting is NOT PROVISIONED (no Defender XDR). The report does not apply here --
+    # the same verdict its own query gets for that answer (below): NotApplicable, Complete with 0 rows, no report failure,
+    # so the run is not 'report-incomplete' and the mail does not say 'Failed:'. ONLY the graph stage's exact answer
+    # (Test-RAReportSourceNotProvisioned): a timeout, a refusal or any other lookup failure stays NOT COMPLETE.
+    # ABSENCE IS NOT REMEDIATION (review round 1): only a report with NO rows at its last complete run (or none) is not
+    # applicable; one that had rows stays NOT COMPLETE -- frozen in the close-loop, never closed as fixed (a licence lapse).
+    $__np = $null
+    if (Test-RAReportSourceNotProvisioned -Reason ([string]$reportCannotFit)) {
+        $__np = Resolve-RANotProvisionedReport -ReportName ([string]$ReportName) -StoreOn ([bool]$script:RAStreamOn) -ReadLastGood { param($n) Read-RAStreamLastGood -Stream $script:RAStream -Reports @($n) }
+        if (-not $__np.NotApplicable) {
+            # it HAD findings: NOT COMPLETE with the plain reason -- frozen in the close-loop, never closed as fixed
+            Write-Err2 ("report '{0}' is NOT COMPLETE in this run: {1}" -f $ReportName, [string]$__np.Why)
+            Add-RAReportFailure -ReportName $ReportName -Reason ("not complete: {0}" -f [string]$__np.Why)
+            continue
+        }
+    }
+    if ($null -ne $__np -and $__np.NotApplicable) {
+        $__npWhy = [string]$__np.Why
+        Write-Info ("report '{0}' does not apply in this tenant: {1}" -f $ReportName, $__npWhy)
+        if ($null -ne $global:RA_RowCountsThisRun) { $global:RA_RowCountsThisRun[[string]$ReportName] = 0 }
+        $script:RAReportStatusDone[[string]$ReportName] = 'Complete'
+        Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ EndedUtc = [datetime]::UtcNow; State = 'NotApplicable'; Why = $__npWhy; Rows = 0; QueryHash = [string]$script:RAReportQueryHash[[string]$ReportName] }
+        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason 'not applicable in this tenant (no data source)' -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { } }
+        continue
+    }
     Write-Err2 ("report '{0}' is NOT in this run: {1}. Its findings are unknown for this run, not resolved. The run continues with the next report." -f $ReportName, $reportCannotFit)
     # #674: a lookup it needs could not be read -- said as that, not as a query that could not be sent
     $__cannotWhy = if (Test-RALookupUnavailableError -Err $reportCannotFit) { 'it was not run: {0}' } else { 'its query could not be sent: {0}' }
@@ -6560,6 +6597,16 @@ if ($bucketRunSucceeded -and [bool]$global:AutoBucketCount) {
             Tick "hunting query"
             if (Test-RAReadCountAfterNeeded -ReadSoFar (Get-RARespRowCount -Resp $resp)) { Invoke-RAReadCount -When After -Query $Query -ReportName $ReportName }
         } catch {
+            # #1604 (coordinator 2026-12-06): "not provisioned" on the report's OWN query -- the same rule: not applicable only
+            # when it had no findings at its last complete run (or none); otherwise NOT COMPLETE with the plain reason (frozen)
+            if ((Get-Command Test-RAHuntingNotProvisioned -ErrorAction SilentlyContinue) -and (Test-RAHuntingNotProvisioned -Message $_.Exception.Message)) {
+                $__npOwn = Resolve-RANotProvisionedReport -ReportName ([string]$ReportName) -StoreOn ([bool]$script:RAStreamOn) -ReadLastGood { param($n) Read-RAStreamLastGood -Stream $script:RAStream -Reports @($n) }
+                if (-not $__npOwn.NotApplicable) {
+                    Write-Err2 ("report '{0}' is NOT COMPLETE in this run: {1}" -f $ReportName, [string]$__npOwn.Why)
+                    Add-RAReportFailure -ReportName $ReportName -Reason ("not complete: {0}" -f [string]$__npOwn.Why)
+                    continue
+                }
+            }
             if ((Get-Command Test-RANoDataSource -ErrorAction SilentlyContinue) -and (Test-RANoDataSource -Message $_.Exception.Message)) {
                 # No data source in this tenant (no Defender XDR, or an SI profile table with no row yet): not a failed report
                 # (live 2026-10-06, Community rehearsal; a tenant without Defender is a normal Community customer).
@@ -9845,6 +9892,8 @@ if ([bool]$global:Report_SendMail -eq $true) {
     # No workbook this run (switched off for this grain, larger than a workbook holds here, or it could not be written):
     # the mail says so, and that the results are in the web app (Invoke-RAWorkbookStep).
     if (-not [string]::IsNullOrWhiteSpace([string]$script:RAWorkbookMailNote)) { $_attachNotice = [string]$script:RAWorkbookMailNote + $_attachNotice }
+    # #1604: ONE line when Microsoft Defender XDR is not in this tenant -- which reports do not apply (information, never 'Failed:')
+    try { $_attachNotice += [string](Get-RASourceNotProvisionedMailHtml -Notes $script:RAReportNotes) } catch { }
 
     $aiEnabled = [bool]$global:BuildSummaryByAI -and -not $script:_RATopListsOnly   # #1304: not built this run = not in the mail
 

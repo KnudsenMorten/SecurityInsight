@@ -337,6 +337,56 @@
     "since": null
   },
   {
+    "code": "si-col-0507",
+    "title": "A source of a collection could not be read in full",
+    "causeClass": "held-last-good",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One source of a collection could not be read in full this run. Nothing that source holds is treated as removed: for its objects, SecurityInsight keeps what the last complete read found. The next run reads the source again.",
+    "internalNote": "3.1.83 (Invardia task; live text 'Discover: INCOMPLETE -- discovery source 'EntraServicePrincipals' did not complete (Cannot convert value \"2147483648\" to type \"System.Int32\". ...) -- 3964 assets in 1 part(s), streamed'). engine/asset-profiling/stages/Invoke-Discover.ps1: a discovery source that threw (not out of memory -- that stops the collection, si-col-0501; not a product the tenant lacks -- information) marks every pull of the run not complete (Set-SIRecordPullsIncomplete), so the run's records never count as a complete collection and nothing is read as removed; the run goes on and its summary says 'INCOMPLETE -- discovery source '<X>' did not complete (<reason>)'. The run-fault rule discovery-source-incomplete (SI-UplinkCauses.ps1 Get-SIRunFaultRules) gives this code -- LAST of the rules, so a specific code its reason carries (si-set-0401, si-data-1406 ...) stays the run's first code and this one is an item beside it. HOW OFTEN (Invardia ruling R2): the engine counts the collections in a row each source did not complete (engine/_shared/SI-SourceStreak.ps1, cfg.InstallState 'SourceStreak:<engine>'; a complete read starts it again); the item carries Held / KeptAgeHours (not known) / HeldRuns, and from 3 in a row (hold-kinds.locked.json escalateAfterDetailedRuns) the code is si-col-0508 (held-too-long, a fix request). Community has no Pro database: the count is not known (HeldRuns 1, never escalated). The live Int32 conversion is SecurityInsight's own defect: SI REQUIREMENTS.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Nothing to do for a single run. If the same source does not complete on several runs in a row, read its reason in the collection's run log: a refusal or a timeout is the service's, a value that does not fit or a query error is a SecurityInsight fix."
+      }
+    ],
+    "lesson": "A source that stops part-way is not a source with fewer objects: say which one, and keep the last complete collection.",
+    "since": "3.1.83"
+  },
+  {
+    "code": "si-col-0508",
+    "title": "A source of a collection could not be read in full for three or more runs in a row",
+    "causeClass": "held-too-long",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One source of a collection could not be read in full for three or more runs in a row. Nothing that source holds is treated as removed: for its objects, SecurityInsight keeps what the last complete read found. SecurityInsight support has been told and looks into it; nothing has to be done in your environment.",
+    "internalNote": "3.1.83 (Invardia ruling R2). The escalation of si-col-0507: the same discovery source of an engine did not complete hold-kinds.locked.json escalateAfterDetailedRuns (3) collections in a row (engine/_shared/SI-SourceStreak.ps1; Get-SISourceHoldCode). Class held-too-long: a normal failure at Invardia (run alert, fix request, ticket). The item carries Held / KeptAgeHours (not known) / HeldRuns. A complete read of the source starts the count again.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the source's reason in the collection's run logs of the last runs: a refusal or a timeout is the service's (check the identity's rights and the service), a value that does not fit or a query error is a SecurityInsight fix."
+      }
+    ],
+    "lesson": "A hold that lasts is a failure: count it, and raise it.",
+    "since": "3.1.83"
+  },
+  {
     "code": "si-upl-0601",
     "title": "The run record could not be built",
     "causeClass": "too-large",
@@ -1280,6 +1330,31 @@
     "since": "3.1.16"
   },
   {
+    "code": "si-mail-1105",
+    "title": "Mail is switched on but not set up",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Mail is switched on but not set up completely, or no one is set to receive it (Reports and alerts), so this run's report was not mailed. The reports were built as usual and are in SecurityInsight; the run's log names what is missing. Set up mail on Settings > E-mail > Set up mail or with the mail setup script; the next run then mails as usual.",
+    "internalNote": "3.1.83 (a ring-2 install 2026-12-05/06: Risk Analysis Detailed died at its mail pre-flight and the run report said class unknown with no code). engine/risk-analysis/Invoke-RiskAnalysis.ps1 checks mail at its start: Report_SendMail true and SI_Mail_Mode sharedMailbox with problems (Get-SIMailSettings: no shared mailbox, not a mail address, mail not set up) -> 'MAIL PRE-FLIGHT FAILED -- ...'; authenticated SMTP with an empty credential -> 'SMTP PRE-FLIGHT FAILED -- ...'; the run throws. Get-SIErrorClass: config-missing (FixKind customer-config); the run-fault rule mail-preflight gives this code -- on the engine's own run record and on the pipeline's record of the failed step (its run log's line), and in the heartbeat's LastRun.steps[] code / class. Class customer-config: Invardia's not-a-defect list (no fix request), action customer. Since 3.1.83 (mail lane, SI REQUIREMENTS #1603) the pre-flight no longer throws: the run builds every report, skips the mail with ONE warning and carries this code as a run note (SI_RunNoteCodes -> a Reports[] item on the run record, also on an ok run); the data sync does the same while a report mail is on. The mail-preflight run-fault rule stays for the logs of older versions.",
+    "whoActs": "customer",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "customer",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "customer",
+        "text": "Read the run's log for what the mail check found missing, then set up mail on Settings > E-mail + links > Set up mail or with the mail setup script. If you do not want report mail, switch it off on Reports and alerts. If mail is set up as it should be, contact SecurityInsight support with the run's log."
+      }
+    ],
+    "lesson": "A setting that is checked at the start of a run must name its own cause, or a run that never began reads as an unknown failure.",
+    "since": "3.1.83"
+  },
+  {
     "code": "si-flow-1201",
     "title": "The pipeline runner is not scheduled",
     "causeClass": "settings-unreachable",
@@ -1453,6 +1528,366 @@
     ],
     "lesson": "A run cancelled on the owner's order is information, not a failure: it must say so with its own class, or it reads as a broken run.",
     "since": "3.1.60"
+  },
+  {
+    "code": "si-flow-1208",
+    "title": "A step of the pipeline failed for a cause SecurityInsight does not recognise yet",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One step of the pipeline failed in this run for a reason SecurityInsight does not recognise yet. SecurityInsight support has been told and looks into it; nothing has to be done in your environment.",
+    "internalNote": "3.1.83 (framework 8.16: every product failure carries a stable code). The pipeline's report of its failed step (engine/_shared/SI-JobFlow.ps1 Get-SIJobFlowStepFailure): the step's ErrorClass is job-failed (its execution ended Failed / Degraded / Cancelled -- also the wake-up's 'the execution ended failed at ...; noticed by the pipeline's wake-up' record) and nothing classifies it: no run log of the step in its window, a log with no error line, or an error line no rule recognises (Get-SIErrorClass unknown). A step that ran until its job's own run limit is NOT this code: Get-SIErrorClass reads the pipeline's sentence ('it ran until its job's own run limit', 'was stopped at its run limit') as platform-timeout. The run record carries ErrorClass step-unclassified (FixKind product-defect) and this code as FailureCode: ONE Reports[] item (Report flow-<step>, CauseClass unclassified; Detail on an identified record only). Before 3.1.83 the same failure reached Invardia as ErrorClass unknown with no code.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Open the failed step's execution on Operations > Jobs (the item's Report names the step) and its run log: find why the job ended failed, then give that cause its own class or code."
+      }
+    ],
+    "lesson": "A step that fails without words is still SecurityInsight's to explain: it carries its own code, never 'unknown'.",
+    "since": "3.1.83"
+  },
+  {
+    "code": "si-flow-1209",
+    "title": "A step of the pipeline ran out of memory",
+    "causeClass": "out-of-memory",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One step of the pipeline ran out of memory and stopped before it finished. SecurityInsight support has been told and looks at the size of that step's job; nothing has to be done in your environment unless support asks you to change a size you set yourself.",
+    "internalNote": "3.1.83 (framework 8.16). Get-SIJobFlowStepFailure: the failed step's own run log (or its recorded error) classifies as out-of-memory (Get-SIErrorClass: OutOfMemoryException, 'out of memory'). The run record keeps ErrorClass out-of-memory and carries this code as FailureCode: ONE Reports[] item (Report flow-<step>). The text promises NO automatic raise, on purpose: the sizing rule (setup/_shared/SI-SizingRule.ps1, the update's step 8g and the image check's 15-minute guard) raises a job on an OOMKilled / exit 137 execution in the Container Apps system log or a memory peak of 85 % of its memory; a .NET OutOfMemoryException under the GC heap limit can end below that peak, and the update-time signal (SI-JobSizing.ps1 Get-SIJobFailureSignal) covers only the sized jobs. A size the customer set (SI_Bootstrap_Cpu_ / _Memory_<Engine>) is never raised.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the step's run log for what it held when it ran out, and the job's size and memory peaks. Check that the job was raised (the update log or the image check says 'sizing: ... raised'); at 4 CPU / 8 GiB the step's work has to be made smaller, not the job bigger."
+      }
+    ],
+    "lesson": "Out of memory is SecurityInsight's own to fix -- it needs its own code, never the generic step failure.",
+    "since": "3.1.83"
+  },
+  {
+    "code": "si-flow-1210",
+    "title": "A step's container did not start, also not when it was started again",
+    "causeClass": "platform-5xx",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Azure did not start the container of one pipeline step, also not when SecurityInsight started it again. This is usually a short problem on Azure's side; the next run starts the step again, and nothing has to be done in your environment. If it happens run after run, SecurityInsight support looks into it.",
+    "internalNote": "3.1.83 (framework 8.16). The pipeline runner started the step again after Azure scheduled its container and never started it (Get-SIJobFlowFailureClass never-started: no ContainerStarted / no run log and no START row), and gave up after its retries (step ErrorClass never-started, Error 'the step's container did not start ..., also not when it was started again (<n> attempts)'). Get-SIJobFlowStepFailure: ErrorClass platform-5xx (was unknown) and this code as FailureCode: ONE Reports[] item (Report flow-<step>). The run record's ErrorClass is platform-5xx and the item's CauseClass is platform-5xx too (added to SI's CauseClasses in 3.1.83 because Invardia's fix-request rule reads the item's CauseClass and lists platform-5xx -- not platform-timeout -- as not a defect). Invardia keeps platform-5xx on its transient list: one failure opens no run ticket, 3 within 6 h on the same environment + job do, and it never opens a fix request -- so opensTicket is false. With SI_FLOW_START_RETRIES = 0 there is no second start: the step's record then says it was not started again (Get-SIJobFlowRetryText, one attempt), while this customer text still speaks of a start again. This RELIES on Invardia's platform-5xx change (its transient list and NOT_A_DEFECT_CLASSES, branch fix/fleet-key-unclassified) -- not on Invardia main yet.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Nothing to do for a single run. If the same step does not start on several runs in a row, open the job's executions on Operations > Jobs and the Container Apps system log for its replica (image pull, quota, a policy)."
+      }
+    ],
+    "lesson": "A container the platform never started is the platform's failure: it needs its own code, or it reads as an unknown fault of the product.",
+    "since": "3.1.83"
+  },
+  {
+    "code": "si-flow-1211",
+    "title": "A run was refused access",
+    "causeClass": "permission",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One run of SecurityInsight was refused access to data or a resource it reads or writes. The run's log names the call that was refused. Usually SecurityInsight's identity is missing a permission: Get Started > Permissions lists what it needs, and the setup script grants what is missing. If everything listed there is granted and the refusal stays, contact SecurityInsight support.",
+    "internalNote": "3.1.83 path g (framework 8.16: a failure with a known class and no code of its own gets the generic code of its CauseClass). The generic RUN code of the permission classes (SI-UplinkCauses.ps1 RunGenericCodes): graph-403, defender-403, arm-403, kv-403, storage-403, grant-missing -- a run (an engine's own record, or the pipeline's for a failed step) that did not end ok with one of them and carries no other code. graph-401 is left out (a token Graph did not take is no missing permission). FixKind customer-config. Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "customer",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "customer",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "customer",
+        "text": "Open Get Started > Permissions and grant what it lists with the setup script. The next run uses the permission. If nothing is missing there, contact SecurityInsight support with the run's log."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
+  },
+  {
+    "code": "si-flow-1212",
+    "title": "A run could not sign in to its own database",
+    "causeClass": "settings-unreachable",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One run of SecurityInsight could not sign in to its own database. SecurityInsight support has been told and looks into it; nothing has to be done in your environment.",
+    "internalNote": "3.1.83 path g (framework 8.16). The generic RUN code of sql-login (SI-UplinkCauses.ps1 RunGenericCodes) for a run that did not end ok and carries no other code; an expired SQL token keeps si-data-1406, the settings database that could not be read at all si-set-0401. settings-error and config-missing are the customer's configuration: si-flow-1219 (review round 2). Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the run's log for the sign-in that failed (the item's Detail on an identified install); check the database's sign-in for the run's identity with the Support app."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
+  },
+  {
+    "code": "si-flow-1213",
+    "title": "A run failed on a service it uses",
+    "causeClass": "platform-5xx",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "A service that one run of SecurityInsight uses failed or did not answer in time. This is usually a short problem on that service's side; the next run tries again, and nothing has to be done in your environment. If it happens run after run, SecurityInsight support looks into it.",
+    "internalNote": "3.1.83 path g (framework 8.16). The generic RUN code of platform-5xx, mi-unavailable and transient-sql (SI-UplinkCauses.ps1 RunGenericCodes) for a run that did not end ok and carries no other code. NOT platform-timeout (review round 2: a timeout stays a fix request, as the report's si-ra-0904; it has no generic run code). The item's CauseClass is platform-5xx: Invardia's fix-request rule reads the item's CauseClass and lists platform-5xx as not a defect, and its run tickets keep platform-5xx on the transient list (3 within 6 h open one) -- this RELIES on Invardia's platform-5xx change (branch fix/fleet-key-unclassified), not on Invardia main yet. throttled is left out (normal, never a failure). Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Nothing to do for a single run. If the same job fails this way on several runs in a row, read its run log for the service and the answer it gave."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
+  },
+  {
+    "code": "si-flow-1214",
+    "title": "A run read a Microsoft data table that does not exist in this tenant",
+    "causeClass": "no-data-source",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One run of SecurityInsight read a Microsoft data table that does not exist in this tenant (for example the table of a Microsoft product that is not in use), so that read had nothing to read. Nothing has to be done in your environment.",
+    "internalNote": "3.1.83 path g (framework 8.16). The generic RUN code of table-missing for a table that is NOT one of SecurityInsight's own (SI-UplinkCauses.ps1 RunGenericCodes; Get-SIRunGenericCode -Text): one of SecurityInsight's own tables (SI_*_CL) is si-flow-1221, a fix request (review round 2). no-data-source is information at Invardia (never an alert). Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "nobody",
+    "priority": "P4",
+    "opensTicket": false,
+    "action": "none",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "nobody",
+        "text": "Nothing to do. When the table exists, the next run reads it."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
+  },
+  {
+    "code": "si-flow-1215",
+    "title": "A service did not accept one of a run's queries",
+    "causeClass": "query-defect",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One run of SecurityInsight could not finish a read because the service did not accept one of SecurityInsight's queries. SecurityInsight support has been told and looks into it; nothing has to be done in your environment.",
+    "internalNote": "3.1.83 path g (framework 8.16). The generic RUN code of kql-query-defect (SI-UplinkCauses.ps1 RunGenericCodes) for a run that did not end ok and carries no other code (a Risk Analysis report keeps its own si-ra code). Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the item's Detail and the run's log for the query and the service's answer; fix the query and release the fix."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
+  },
+  {
+    "code": "si-flow-1216",
+    "title": "A run could not store all of its rows",
+    "causeClass": "count-less",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One run of SecurityInsight could not store all of its rows in the installation's Log Analytics workspace: the workspace's data intake refused or did not keep some of them. SecurityInsight support has been told and looks into it; nothing has to be done in your environment.",
+    "internalNote": "3.1.83 path g (framework 8.16). The generic RUN code of ingest-4xx and ingest-short-count (SI-UplinkCauses.ps1 RunGenericCodes) for a run that did not end ok and carries no other code. Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the run's log for the intake's answer (the data collection rule, the endpoint, the table and the rows refused) and compare the rows sent with the rows stored."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
+  },
+  {
+    "code": "si-flow-1217",
+    "title": "A run ran out of memory",
+    "causeClass": "out-of-memory",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One run of SecurityInsight ran out of memory and stopped before it finished. SecurityInsight support has been told and looks at the size of its job; nothing has to be done in your environment unless support asks you to change a size you set yourself.",
+    "internalNote": "3.1.83 path g (framework 8.16). The generic RUN code of out-of-memory (SI-UplinkCauses.ps1 RunGenericCodes) for a run that did not end ok and carries no other code (a pipeline step's out-of-memory is si-flow-1209, a collection's si-col-0501, a Risk Analysis report's si-ra-0303). Like si-flow-1209 it promises no automatic raise (see there). Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the run's log for what it held when it ran out, and the job's size and memory peaks. Check that the job was raised (the update log or the image check says 'sizing: ... raised'); at 4 CPU / 8 GiB the run's work has to be made smaller, not the job bigger."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
+  },
+  {
+    "code": "si-flow-1218",
+    "title": "SecurityInsight's database ran out of space",
+    "causeClass": "too-large",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight's database ran out of space, so one run could not write all of its data. SecurityInsight support has been told and looks into it.",
+    "internalNote": "3.1.83 path g (framework 8.16). The generic RUN code of database-full (SI-UplinkCauses.ps1 RunGenericCodes) for a run that did not end ok and carries no other code: the database at its maximum size (1105, 40544, 1101), or tempdb full; the data sync's own part failure keeps si-data-1404 (the same cause). Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "support",
+    "priority": "P1",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the run's log for which space ran out: the database's own size (check its size and maximum with the Support app; raise the maximum or free space, as for si-data-1404) or its temporary space (tempdb: the statement that filled it has to use less)."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
+  },
+  {
+    "code": "si-flow-1219",
+    "title": "A setting a run needs is missing or not valid",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One run of SecurityInsight stopped because a setting it needs is missing or not valid. The run's log names the setting. Check that setting with the setup script; if it is set as it should be, contact SecurityInsight support with the run's log.",
+    "internalNote": "3.1.83 path g, review round 2 (framework 8.16). The generic RUN code of settings-error and config-missing (SI-UplinkCauses.ps1 RunGenericCodes) -- the customer's configuration (FixKind customer-config): class customer-config, which Invardia lists as not a defect (no fix request), action customer. The settings database that could not be read at all keeps si-set-0401. Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "customer",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "customer",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "customer",
+        "text": "Read the run's log for the setting it names and set it with the setup script. If it is set as it should be, contact SecurityInsight support with the run's log."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
+  },
+  {
+    "code": "si-flow-1220",
+    "title": "A step ran until its job's run limit",
+    "causeClass": "too-large",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One step of the pipeline ran until the longest time its job may run, and Azure stopped it before it finished. SecurityInsight support has been told and looks into it; nothing has to be done in your environment.",
+    "internalNote": "3.1.83 review round 2. Get-SIJobFlowStepFailure: the step's record says it ran until its job's own run limit (SI-JobFlow.ps1: '... it ran until its job's own run limit (N minutes)', or the self-healing's '... was stopped at its run limit again ...') -- the run record's ErrorClass is platform-timeout (Get-SIErrorClass), this code its FailureCode: ONE Reports[] item, class too-large (a fix request). THE LIMIT: every update sets every engine job's run limit to Get-SIJobRunLimit, 7 days (container/_shared/SI-ContainerConfig.ps1: the longest Azure is proven to take -- Microsoft documents no maximum), unless the customer set a shorter one (SI_Bootstrap_ReplicaTimeout_<Engine>) or Azure refused it (the update then sets 24 hours and says so); the self-healing raises a step's limit once per run.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the step's run log for how far it got and what took the time. Check the job's run limit first: every update sets it to 7 days, unless a shorter limit was set for the job (SI_Bootstrap_ReplicaTimeout_<Engine>) or Azure refused it; at 7 days the step's work has to be made smaller or split."
+      }
+    ],
+    "lesson": "A step that needs longer than its job may run is a step that does too much in one go.",
+    "since": "3.1.83"
+  },
+  {
+    "code": "si-flow-1221",
+    "title": "A run read one of SecurityInsight's own tables that does not exist",
+    "causeClass": "missing-column",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One run of SecurityInsight read one of its own data tables, and that table does not exist in this installation's Log Analytics workspace. SecurityInsight support has been told and looks into it; nothing has to be done in your environment.",
+    "internalNote": "3.1.83 path g, review round 2 (framework 8.16). The generic RUN code of table-missing when the table is one of SecurityInsight's own (SI_*_CL; SI-UplinkCauses.ps1 OwnTablePattern, Get-SIRunGenericCode -Text): setup or an update should have made it -- a fix request (class missing-column, as si-col-0506 for SecurityInsight's own tables), never \"the tenant has no such source\" (si-flow-1214). Marked \"generic\": true (Invardia ruling R1, 2026-12-05): Invardia splits a generic code's fix request and fleet item by job + step + normalised text. SENT ONLY while SI-UplinkCauses.ps1 SendRunGenericCodes is on -- off until Invardia confirms its generic splitting is live (SI REQUIREMENTS).",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the run's log for the table; check that the workspace has it and that its data collection rule is in place (the update makes both)."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.83",
+    "generic": true
   },
   {
     "code": "si-snow-1301",

@@ -93,9 +93,38 @@ $seams = @{
     OtherRunning = {
         if (-not $in.SubscriptionId -or -not $in.ResourceGroup) { return '' }
         $x = & $arm ('{0}/{1}/executions' -f $jobsBase, (Get-SIIndexBuildJobNames).Job)
+        # (3.1.83 review round 1: an empty answer is "not known", never "none runs")
+        if ($null -eq $x) { return $null }
         Get-SIIndexBuildOtherRunning -Executions @($x.value) -Self $in.Execution -NowUtc ([datetime]::UtcNow)
     }
+    # 3.1.83 the clear run (SI_INDEXBUILD_CLEAR), the STRICT reads (Test-SIIndexBuildExecutionLive: any state but an end, with no
+    # endTime, counts as running -- Unknown / Degraded too): another execution of this job, an execution of the updater
+    # ('' = none; $null = not known -- nothing is aborted then)
+    ClearOtherRunning = {
+        if (-not $in.SubscriptionId -or -not $in.ResourceGroup) { return $null }
+        $x = & $arm ('{0}/{1}/executions' -f $jobsBase, (Get-SIIndexBuildJobNames).Job)
+        if ($null -eq $x) { return $null }
+        $self = [string]$in.Execution
+        # (review round 2: another CLEAR run is left out -- two clear runs never block each other here; the index build's
+        # application lock keeps them apart, Test-SIIndexBuildClearExecution)
+        $others = @($x.value | Where-Object { $_ -and [string]$_.name -ne $self -and -not (Test-SIIndexBuildClearExecution -Execution $_) })
+        [string](Test-SIIndexBuildExecutionLive -Executions $others -NowUtc ([datetime]::UtcNow) -RunLimitSeconds (Get-SIIndexBuildJobNames).RunLimit)
+    }
+    UpdaterRunning = {
+        if (-not $in.SubscriptionId -or -not $in.ResourceGroup) { return $null }
+        $x = & $arm ('{0}/{1}/executions' -f $jobsBase, $in.UpdaterJob)
+        if ($null -eq $x) { return $null }
+        [string](Test-SIIndexBuildExecutionLive -Executions $x.value -NowUtc ([datetime]::UtcNow) -RunLimitSeconds 21600)
+    }
 }
+
+# 3.1.83 the audit trail (an orphaned paused build the clear run aborts is written to it: the index, how long it was paused,
+# why). Not loaded = each abort's WARN line says its row could not be written.
+try { . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-Audit.ps1')) } catch { & $log ('index build: the audit trail could not be loaded ({0}) -- an abort is said in its line only' -f $_.Exception.Message) }
+# 3.1.83 a stop of this execution (SIGTERM) is seen within a second and the job leaves through its own way out -- its build
+# paused and RECORDED paused, never left 'building' (Register-SIIndexBuildStopSignal: PowerShell runs no finally block on
+# SIGTERM by itself)
+if (-not (Register-SIIndexBuildStopSignal)) { & $log 'index build: the stop signal could not be taken -- a stop of this execution ends it at once (the data sync''s check then has a build it leaves paused aborted)' }
 
 $r = Invoke-SIIndexBuildJob -Store $store -Holder (Get-SIIndexBuildJobHolder -Execution $in.Execution) -Request $in.Request -Seams $seams -Log $log
 exit $r.ExitCode

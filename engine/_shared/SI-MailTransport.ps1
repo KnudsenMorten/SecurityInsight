@@ -357,6 +357,54 @@ function Get-SIMailSettings {    <#
     }
 }
 
+# =====================================================================================================================
+# #1603 MAIL THAT IS NOT SET UP NEVER FAILS A RUN (3.1.83, live 2026-12-05/06 at a customer's dev install: the Detailed
+# Risk Analysis step threw "MAIL PRE-FLIGHT FAILED ... no shared mailbox is configured", exited 1 three times, and four later
+# steps were skipped). A mail setup that is missing or incomplete builds every report as normal and only SKIPS the mail,
+# with ONE plain warning (what is missing, where to set it) and the catalogue code si-mail-1105 on the run's notes
+# (SI_RunNoteCodes -- the run report carries it as a Reports[] item). Mail switched off on purpose (SI_Mail_Mode = none) is
+# no warning. A send that is refused later (the transport) is unchanged: printed, never a crashed run.
+# =====================================================================================================================
+function Get-SIMailNotSetUpText {
+    <# PURE. The ONE plain warning for a mail that is not sent because mail is not set up. -Missing: what is missing (the
+       mail settings' Problems -- each is cut at its " -- " hint, the hint is said once here), -What: what is not mailed. #>
+    param([AllowEmptyCollection()][AllowNull()][string[]]$Missing = @(), [string]$What = 'this report')
+    $m = @(@($Missing) | Where-Object { "$_".Trim() } | ForEach-Object { ("$_" -split ' -- ', 2)[0].Trim().TrimEnd('.') } | Select-Object -Unique)
+    $why = if ($m.Count) { $m -join '; ' } else { 'mail is not set up' }
+    # the script's documentation link follows when the helper is loaded (Add-SIScriptDocLink, SIv3-ScriptDocs)
+    $t = ("Mail is not set up, so {0} is not mailed this run: {1}. The reports are built as normal and are in SecurityInsight. To mail them, set up mail on Settings > E-mail + links > Set up mail, or run setup\Set-SIMail.ps1. (si-mail-1105)" -f $What, $why); if (Get-Command -Name Add-SIScriptDocLink -ErrorAction SilentlyContinue) { $t = Add-SIScriptDocLink -Text $t }; $t
+}
+
+function Resolve-SIReportMailPreflight {
+    <#
+        PURE. Whether a report's mail goes out, decided at the run's start from the mail settings (Get-SIMailSettings):
+          -SendMail  the report's mail switch (Report_SendMail)
+          -Settings  Get-SIMailSettings' answer (Off, Problems)
+        Returns @{ Send; Skipped; Off; Warning }: Off = mail is switched off on purpose (said as information, no warning);
+        Skipped = mail is not set up -- Send $false and Warning is the ONE plain line (Get-SIMailNotSetUpText). Never throws.
+    #>
+    param([bool]$SendMail, $Settings, [string]$What = 'this report')
+    $r = [ordered]@{ Send = [bool]$SendMail; Skipped = $false; Off = $false; Warning = '' }
+    if (-not $SendMail) { return [pscustomobject]$r }
+    if ($null -eq $Settings) { $r.Send = $false; $r.Skipped = $true; $r.Warning = Get-SIMailNotSetUpText -What $What; return [pscustomobject]$r }
+    if ($Settings.PSObject.Properties['Off'] -and [bool]$Settings.Off) { $r.Send = $false; $r.Off = $true; return [pscustomobject]$r }
+    $p = @(@($Settings.Problems) | Where-Object { "$_".Trim() })
+    if ($p.Count) { $r.Send = $false; $r.Skipped = $true; $r.Warning = Get-SIMailNotSetUpText -Missing $p -What $What }
+    [pscustomobject]$r
+}
+
+function Add-SIMailNotSetUpNote {
+    <# The run's catalogue note si-mail-1105 (mail is not set up; the mail was skipped, the run whole) -- once per run, in
+       the run's notes (SI_RunNoteCodes), so the run report names it with its code. Never throws. #>
+    param([string]$Step = 'mail', [string]$Text = 'mail is not set up, so the mail was not sent this run')
+    try {
+        if (-not ($global:SI_RunNoteCodes -is [System.Collections.Generic.List[object]])) { $global:SI_RunNoteCodes = New-Object System.Collections.Generic.List[object] }
+        if (-not @($global:SI_RunNoteCodes | Where-Object { $_ -and [string]$_.Code -eq 'si-mail-1105' }).Count) {
+            $global:SI_RunNoteCodes.Add([pscustomobject]@{ Code = 'si-mail-1105'; Text = $Text; Step = $Step })
+        }
+    } catch { }
+}
+
 function Get-SIMailAttachmentPlan {
     <#
         PURE (reads file sizes). Which attachments go with the mail: the encoded size (base64, ~37% more) of ALL of them
@@ -581,10 +629,14 @@ WHEN NOT MATCHED THEN INSERT (Name, Value, UpdatedBy) VALUES (N'MailRestriction'
 #  the same way as 'MailRestriction' (Write-SIMailRestrictionState); the web app never writes these rows.
 # ---------------------------------------------------------------------------------------------------------------------
 function ConvertTo-SIMailSendRecordJson {
-    <# PURE. The cfg.InstallState 'MailLastSent' / 'MailLastFailed' value (<= 400 characters): { utc, mode[, error] }. #>
-    param([Parameter(Mandatory)][datetime]$Utc, [AllowEmptyString()][string]$Mode = '', [AllowNull()][AllowEmptyString()][string]$ErrorText)
+    <# PURE. The cfg.InstallState 'MailLastSent' / 'MailLastFailed' value (<= 400 characters): { utc, mode[, from][, error] }.
+       #1568 (framework ONE-SENDER-1 D): from = the sender address this send USED (a mail address only, else left out) -- the
+       heartbeat's Mail.drift compares it with the install's one sender. #>
+    param([Parameter(Mandatory)][datetime]$Utc, [AllowEmptyString()][string]$Mode = '', [AllowNull()][AllowEmptyString()][string]$ErrorText,
+          [AllowNull()][AllowEmptyString()][string]$From)
     $u = $Utc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    $mk = { param($e) $o = [ordered]@{ utc = $u; mode = [string]$Mode }; if ($null -ne $e) { $o.error = $e }; ConvertTo-Json -Compress -InputObject $o }
+    $fr = "$From".Trim(); if ($fr -notmatch '^[^\s@<>"]{1,64}@[A-Za-z0-9.-]{1,189}$') { $fr = '' }
+    $mk = { param($e) $o = [ordered]@{ utc = $u; mode = [string]$Mode }; if ($fr) { $o.from = $fr }; if ($null -ne $e) { $o.error = $e }; ConvertTo-Json -Compress -InputObject $o }
     if (-not "$ErrorText".Trim()) { return (& $mk $null) }
     $e = ("$ErrorText".Trim() -replace '\s+', ' ')
     if ($e.Length -gt 300) { $e = $e.Substring(0, 297) + '...' }
@@ -606,10 +658,11 @@ WHEN NOT MATCHED THEN INSERT (Name, Value, UpdatedBy) VALUES (@Name, @Value, @By
 function Write-SIMailSendRecord {
     <# The outcome of one send -> cfg.InstallState 'MailLastSent' (-Sent) or 'MailLastFailed'. Never throws; $true when written. #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [bool]$Sent, [AllowNull()][AllowEmptyString()][string]$ErrorText,
-          [AllowEmptyString()][string]$Mode = '', [datetime]$NowUtc = [datetime]::UtcNow, [string]$By = 'SecurityInsight mail')
+          [AllowEmptyString()][string]$Mode = '', [datetime]$NowUtc = [datetime]::UtcNow, [string]$By = 'SecurityInsight mail',
+          [AllowNull()][AllowEmptyString()][string]$From)
     $name = if ($Sent) { 'MailLastSent' } else { 'MailLastFailed' }
     $err = if ($Sent) { $null } elseif ("$ErrorText".Trim()) { $ErrorText } else { 'the mail was not sent' }
-    try { $null = & $Invoke (Get-SIMailSendRecordSql) @{ Name = $name; Value = (ConvertTo-SIMailSendRecordJson -Utc $NowUtc -Mode $Mode -ErrorText $err); By = $By } 'nonquery'; $true } catch { $false }
+    try { $null = & $Invoke (Get-SIMailSendRecordSql) @{ Name = $name; Value = (ConvertTo-SIMailSendRecordJson -Utc $NowUtc -Mode $Mode -ErrorText $err -From $From); By = $By } 'nonquery'; $true } catch { $false }
 }
 
 function Get-SIMailSendRecordInvoke {
@@ -902,6 +955,6 @@ function Send-SIMail {
         # #574: the PDF's temp copy goes once the mail is handed over (sent or not)
         if ($pdfPath) { Remove-Item -LiteralPath (Split-Path -Parent $pdfPath) -Recurse -Force -ErrorAction SilentlyContinue }
         # #719: every send leaves its outcome for the heartbeat (cfg.InstallState 'MailLastSent' / 'MailLastFailed'); never fails a mail
-        try { $recInv = Get-SIMailSendRecordInvoke; if ($recInv) { $null = Write-SIMailSendRecord -Invoke $recInv -Sent ([bool]$res.Sent) -ErrorText ([string]$res.Error) -Mode $mode } } catch { }
+        try { $recInv = Get-SIMailSendRecordInvoke; if ($recInv) { $null = Write-SIMailSendRecord -Invoke $recInv -Sent ([bool]$res.Sent) -ErrorText ([string]$res.Error) -Mode $mode -From $(if ($Settings) { [string]$Settings.From } else { '' }) } } catch { }
     }
 }

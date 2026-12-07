@@ -6,7 +6,7 @@
         on the normal path, as Defender for Endpoint and Intune already did. Its records then say "not complete", its feed
         is not registered at the close, and its count can never become the level the check compares with.
       * Fewer devices read than the source itself counts (Entra ID's device count, Exposure Management's node count) is
-        said with both numbers -- a warning only; the read is not held.
+        said with both numbers -- since 3.1.83 (#1602) beyond the tolerance the read is also NOT complete.
     On 1216a5992 every test that expects a pull record or a warning is red (the reader said nothing); the "no warning"
     checks pass there too. Offline; PowerShell 5.1 and 7.
 #>
@@ -101,14 +101,14 @@ Describe 'Entra ID devices: a read that stopped early is not complete' {
         @($script:Calls | Where-Object { $_.Params.ContainsKey('f') -and [string]$_.Params.f -match 'entra' }).Count | Should -Be 0 -Because 'a feed whose read was not complete is never registered as a good collection'
         $r.Feeds | Should -Be 0
     }
-    It 'streaming: fewer devices read than Entra ID counts is said with both numbers (a warning only)' {
+    It 'streaming: fewer devices read than Entra ID counts is said with both numbers -- and (3.1.83, #1602) the read is NOT complete' {
         script:StreamOn
         Mock Invoke-SIPagedRest { [pscustomobject]@{ Count = 2200; Rows = @(); Complete = $true; Pages = 3; Retries = 0; Error = $null } }
         Mock Get-SIGraphObjectCount { 3400L }
         $null = @(Get-DiscoveryFromEntra -WarningVariable w 3>$null)
         $t = (@($w) | ForEach-Object { [string]$_ }) -join "`n"
         $t | Should -Match 'Entra ID devices: 2\D?200 read, but Entra ID reports 3\D?400 devices'
-        $global:SIRecordCaptureState.Pulls['entra'].Complete | Should -BeTrue -Because 'a warning only: the read is not held'
+        $global:SIRecordCaptureState.Pulls['entra'].Complete | Should -BeFalse -Because '3.1.83 (#1602): a short read beyond the tolerance is not complete -- its devices are unknown, never gone'
     }
     It 'streaming: no warning when the read matches the count' {
         script:StreamOn
@@ -142,7 +142,7 @@ Describe 'Exposure Management devices: fewer read than counted is said with both
     }
     AfterEach { script:StreamOff; $global:SIRecordCaptureState = $null }
 
-    It 'warns with both numbers when the buckets bring fewer nodes than the count (a warning only)' {
+    It 'warns with both numbers when the buckets bring fewer nodes than the count -- and (3.1.83, #1602) the read is NOT complete' {
         Mock Invoke-SIHuntingGraphRequest {
             if ([string]$Query -match '\| count$') { return [pscustomobject]@{ Ok = $true; Rows = @([pscustomobject]@{ Count = 3000 }); Error = '' } }
             [pscustomobject]@{ Ok = $true; Error = ''; Rows = @(1..2200 | ForEach-Object { [pscustomobject]@{ NodeId = "n$_"; NodeName = "pc$_"; NodeLabel = 'device'; NodePropertiesJson = '' } }) }
@@ -151,7 +151,7 @@ Describe 'Exposure Management devices: fewer read than counted is said with both
         $t = (@($w) | ForEach-Object { [string]$_ }) -join "`n"
         $t | Should -Match 'Exposure Management devices: 2\D?200 read, but Exposure Management reports 3\D?000 devices'
         $global:SI_DiscoverStreamCounts['EndpointEG'] | Should -Be 2200
-        $global:SIRecordCaptureState.Pulls['eg'].Complete | Should -BeTrue -Because 'a warning only: the read is not held'
+        $global:SIRecordCaptureState.Pulls['eg'].Complete | Should -BeFalse -Because '3.1.83 (#1602): a short read beyond the tolerance is not complete'
     }
     It 'says nothing when the buckets bring every counted node' {
         Mock Invoke-SIHuntingGraphRequest {

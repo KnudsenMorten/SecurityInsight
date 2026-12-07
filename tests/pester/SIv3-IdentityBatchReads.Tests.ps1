@@ -460,6 +460,12 @@ Describe 'the batched reads'' pace stays a whole number: the service principals'
         $ids = @('s0001', 's0002', 's0003')
         { Get-SISPAppRoleAssignmentsMany -Token 't' -ObjectIds $ids -AppRoleResolver $script:Resolver 3>$null } | Should -Throw -ExpectedMessage '*the grouped read stopped*' -Because 'caught, its principals would be published with EMPTY permissions; thrown, the discovery marks the source not complete and keeps the last good collection'
     }
+    It 'its help says what it does: it throws when the batched read itself throws, a single item''s failure is recorded (never "Never throws")' {
+        $help = (Get-Command -Name Get-SISPAppRoleAssignmentsMany).ScriptBlock.ToString()
+        $help = $help.Substring(0, $help.IndexOf('#>'))
+        ($help -replace '\s+', ' ') | Should -Match ([regex]::Escape('Throws when the batched read itself throws (the source then ends incomplete); a single item''s failure is recorded, not thrown.'))
+        $help | Should -Not -Match 'Never throws'
+    }
 }
 
 Describe 'wiring: both discoveries use the batched reads and take the gone groups out' {

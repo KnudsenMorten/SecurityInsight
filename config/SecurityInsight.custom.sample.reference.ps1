@@ -3487,8 +3487,9 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Set accept when large clean-ups are normal for you and must show at once.
 #   Risk:             Accept: a source that answered only in part is taken as the truth at once -- the assets it no
 #                     longer lists are marked not seen, and their CIs retire after the usual days. Confirm (the
-#                     default) costs one run when a clean-up is real. Reversible at once; it applies from the next
-#                     collection.
+#                     default) costs one run when a clean-up is real. A read that falls short of the source's own
+#                     count (where the source gives one) is never taken, whatever is chosen here. Reversible at once;
+#                     it applies from the next collection.
 #   Recommended:      Keep the default. Change it when: Set accept when large clean-ups are normal for you and must
 #                     show at once.
 #   More info:        https://invardia.com/docs/si/settings/SI_Pro_SourceDropout_AssetDropAction/

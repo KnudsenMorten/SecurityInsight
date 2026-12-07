@@ -60,7 +60,7 @@ function Install-SecurityInsight {
         [string[]]$WebAppAdmins,
         [switch]$AssetTaggingWrites,
         [switch]$ConnectToInvardia,
-        [ValidateSet(1, 2, 3)][int]$UpdateRing,
+        [ValidateSet(0, 1, 2, 3)][int]$UpdateRing,
         [string]$ServiceNowUrl,
         [switch]$PrivateNetwork,
         [string]$VnetId,

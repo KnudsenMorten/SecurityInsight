@@ -43,6 +43,15 @@
       Sign-in: -UseSignedInAccount uses setup's own sign-in (Azure Cloud Shell, the browser, or the Invardia support
       session's tokens -- never the az CLI). Without it the script
       asks for nothing secret and stops at the plan, printing the commands for your Exchange administrator.
+      An app sign-in (the Invardia Support app) with -ActivateExchangeAdmin: the script activates the app's eligible
+      Exchange Administrator role through Entra PIM for -ExchangeAdminHours (it ends by itself; the script does not end it)
+      and changes NOTHING else for the app -- it grants it no app role and makes it no role assignment. The app's Exchange
+      rights (Exchange.ManageAsApp + the role group 'Invardia Support Mail Setup' = Mail Recipient Creation + Role
+      Management) come from Invardia's Support app setup step -ExchangeMailbox; without them the script stops and says so.
+      Right after a role is granted or activated, Exchange can answer "You must be assigned a delegating role assignment"
+      for about 40-60 minutes: when the script activated the role in this run it waits (at most 75 minutes, or -TimeoutSeconds
+      when that is shorter than 900) and says what it waits for; otherwise it stops at once and names the rights that are
+      missing (an app: Invardia's -ExchangeMailbox step; a person: Exchange Administrator or the 'Role Management' role).
 
 .EXAMPLE
     .\Set-SIMail.ps1 -SharedMailbox securityinsight@contoso.com -ResourceGroup rg-si-prod-pro-ca -SubscriptionId <sub> -UseSignedInAccount
@@ -99,7 +108,8 @@ param(
     [string[]]$TestTo = @(),
     # sign-in: setup's own REST sign-in (a person in Cloud Shell / the browser, or the Invardia support session) -- no az CLI
     [switch]$UseSignedInAccount,
-    # an app sign-in (the Invardia Support app): activate its own Exchange Administrator role through Entra PIM, time-bound
+    # an app sign-in (the Invardia Support app): activate its own eligible Exchange Administrator role through Entra PIM for
+    # -ExchangeAdminHours (ends by itself) -- the ONLY change made for the app; its Exchange rights come from Invardia's -ExchangeMailbox step
     [switch]$ActivateExchangeAdmin,
     [ValidateRange(1, 8)][int]$ExchangeAdminHours = 2,
     [switch]$Apply,
@@ -225,6 +235,8 @@ function Resolve-SIMailExoCreateOutcome {
     param([string]$Cmdlet, [AllowEmptyString()][AllowNull()][string]$ErrorText)
     if (Test-SIMailAlreadyExists -Text $ErrorText) { return 'exists' }
     if ("$ErrorText" -like '*InvalidOperationInDehydratedContextException*') { return 'dehydrated' }
+    # #1605: Exchange has not caught up with a just-granted / activated role -- a bounded wait (Get-SIMailExoNotReadyWait)
+    if (Test-SIMailExoNotReady -Text $ErrorText) { return 'notready' }
     if ($Cmdlet -eq 'New-ManagementRoleAssignment' -and (Test-SIMailExoNotFound -Text $ErrorText)) { return 'retry' }
     if (Test-SIMailExoDenied -Text $ErrorText) { return 'denied' }
     'fail'
@@ -533,6 +545,104 @@ function Invoke-SIMailExoHttp {
     [pscustomobject]@{ StatusCode = [int]$raw.StatusCode; Text = (ConvertFrom-SIMailExoBytes -Bytes $rb -ContentEncoding ([string]$raw.ContentEncoding)); Bytes = $n }
 }
 
+# ---------------------------------------------------------------------------------------------------------------------
+#  #1605 -ActivateExchangeAdmin (an app sign-in, the Invardia Support app). This script grants the app NOTHING but the
+#  time-bound Exchange Administrator activation through Entra PIM. The app's Exchange rights come from Invardia's own path
+#  (New-InvardiaSupportApp -ExchangeMailbox: Exchange.ManageAsApp + the role group 'Invardia Support Mail Setup' = Mail
+#  Recipient Creation + Role Management, time-boxed, removed with -Action RemoveExchange). Review round 1: no self-grant of
+#  Exchange.ManageAsApp, no invented delegating assignment.
+#   (a) the Exchange token is minted FRESH after the activation (a token minted before it is cached without the role) and
+#       must carry Exchange.ManageAsApp -- else ONE plain line names Invardia's -ExchangeMailbox step and the run stops;
+#   (b) "You must be assigned a delegating role assignment ..." on New-ManagementRoleAssignment is Exchange not having
+#       caught up with a just-granted role (measured ~40-60 min, PIM DESIGN 30.3 / INSTALL-HARDEN-1 item 4): a bounded
+#       wait that says what it waits for and why -- never a grant the script makes itself.
+# ---------------------------------------------------------------------------------------------------------------------
+$script:SIMailManageAsAppRole = 'Exchange.ManageAsApp'
+$script:SIMailActivatedThisRun = $false   # set when -ActivateExchangeAdmin activated the role in THIS run (round 2)
+$script:SIMailExchangeMailboxStep = 'Invardia''s Support app setup step -ExchangeMailbox (New-InvardiaSupportApp -ExchangeMailbox: Exchange.ManageAsApp + the role group ''Invardia Support Mail Setup'', time-boxed)'
+
+function Test-SIMailTokenHasAppRole {
+    <# PURE. Does the token (its claims) carry the application role -Role ('roles' claim)? #>
+    param($Claims, [string]$Role = 'Exchange.ManageAsApp')
+    if (-not $Claims -or -not $Claims.PSObject.Properties['roles']) { return $false }
+    [bool](@(@($Claims.roles) | Where-Object { "$_" -eq $Role }).Count)
+}
+
+function Get-SIMailAppLacksExchangeText {
+    <# PURE. The ONE line when the signed-in app's Exchange token has no Exchange.ManageAsApp. #>
+    'this app has no Exchange.ManageAsApp, so Exchange Online cannot be set up with it -- give it its mail setup rights with ' + $script:SIMailExchangeMailboxStep + ', then run this again. This script grants the app no Exchange right itself.'
+}
+
+function Test-SIMailExoNotReady {
+    <# PURE. Exchange's answer while a just-granted or just-activated role has not reached it yet (measured ~40-60 minutes):
+       "You must be assigned a delegating role assignment ..." / "You don't have access to create, change, or remove the
+       ... management role assignment". #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    "$Text" -match "(?i)must be assigned a delegating role assignment|don.t have access to create, change, or remove the .{0,200}management role assignment"
+}
+
+function Get-SIMailExoNotReadyWait {
+    <#
+        PURE. One decision of the bounded wait while Exchange has not caught up with a role (Test-SIMailExoNotReady).
+        Returns @{ Wait; SleepSeconds; Message }: Wait = $false once -ElapsedSeconds reaches -BoundSeconds; the message is the
+        plain progress line (what it waits for and why), or past the bound the one sentence the run stops with.
+    #>
+    param([int]$Attempt = 1, [double]$ElapsedSeconds = 0, [int]$BoundSeconds = 4500, [int]$IntervalSeconds = 150, [string]$What = 'the send right', [bool]$IsApp = $false)
+    if ($ElapsedSeconds -ge $BoundSeconds) {
+        return [pscustomobject]@{ Wait = $false; SleepSeconds = 0
+            Message = ("Exchange still answers that this sign-in has no delegating role assignment for {0} after {1} minute(s) -- a role that was just granted or activated can take about an hour to reach Exchange; run this again later (nothing was granted to make it go faster). If it stays: {2}" -f $What, [int]($ElapsedSeconds / 60), (Get-SIMailExoRightsNeededText -IsApp $IsApp)) }
+    }
+    $left = [Math]::Max(1, [int][Math]::Ceiling(($BoundSeconds - $ElapsedSeconds) / 60))
+    [pscustomobject]@{ Wait = $true; SleepSeconds = [int][Math]::Min($IntervalSeconds, [Math]::Max(1, $BoundSeconds - $ElapsedSeconds))
+        Message = ("waiting for Exchange ({0}, attempt {1}, {2} min waited, up to {3} min more): it answers that this sign-in has no delegating role assignment yet -- a role that was just granted or activated takes about 40-60 minutes to reach Exchange" -f $What, $Attempt, [int]($ElapsedSeconds / 60), $left) }
+}
+
+function Get-SIMailExoRightsNeededText {
+    <# PURE. The rights a sign-in needs to make the scoped assignments -- for an app: Invardia's -ExchangeMailbox step; for a
+       person: Exchange Administrator, or the 'Role Management' role (and 'Mail Recipient Creation' to create the mailbox). #>
+    param([bool]$IsApp = $false)
+    if ($IsApp) { return ('this app needs its Exchange mail setup rights from ' + $script:SIMailExchangeMailboxStep) }
+    'this account needs Exchange Administrator (activated, when it is eligible in Entra PIM), or an Exchange role group with the ''Role Management'' role (and ''Mail Recipient Creation'' to create the mailbox)'
+}
+
+function Get-SIMailExoNotReadyDecision {
+    <#
+        PURE (round 2). Exchange answered "You must be assigned a delegating role assignment": a bounded WAIT only when THIS run
+        activated a role (-ActivatedThisRun: -ActivateExchangeAdmin and the activation succeeded) -- that role has not reached
+        Exchange yet. Otherwise nothing is on its way: stop at once and name what is missing. Returns @{ Wait; StopLine }.
+    #>
+    param([bool]$ActivatedThisRun, [bool]$IsApp, [string]$What = 'the send right')
+    if ($ActivatedThisRun) { return [pscustomobject]@{ Wait = $true; StopLine = '' } }
+    [pscustomobject]@{ Wait = $false; StopLine = ('{0}: Exchange answers that this sign-in has no delegating role assignment, and no role was activated in this run, so waiting would not help -- {1}' -f $What, (Get-SIMailExoRightsNeededText -IsApp $IsApp)) }
+}
+
+function Get-SIMailExoNotReadyBound {
+    <# PURE. How long to wait for Exchange to catch up: the guided install's short -TimeoutSeconds (below the default 900)
+       is kept as it is (an install is never held); otherwise at least 75 minutes (the measured 40-60, with room). #>
+    param([int]$TimeoutSeconds = 900)
+    if ($TimeoutSeconds -lt 900) { return [Math]::Max(0, $TimeoutSeconds) }
+    [Math]::Max($TimeoutSeconds, 4500)
+}
+function Get-SIMailVerifyVerdict {
+    <#
+        PURE. One identity's restriction check: -InScope (the shared mailbox), -OutOfScope ($true / $false / $null = not
+        tested), -ProbeMailbox (the other mailbox; '' = the tenant has no other mailbox to test against). #1605 (d): with NO
+        other mailbox the out-of-scope half cannot be tested -- said as that (Good when the shared mailbox is in scope), never
+        reported as a failure. A probe that was given but could not be tested stays not good.
+        Returns @{ Good; State (verified | in-scope-only | not-verified); Text }.
+    #>
+    param([string]$Name, [string]$Address, [bool]$InScope, [AllowNull()]$OutOfScope, [string]$ProbeMailbox)
+    $hasProbe = [bool]"$ProbeMailbox".Trim()
+    $outText = if (-not $hasProbe) { 'no other mailbox in this tenant to test against -- the restriction to the shared mailbox is not proven by a test here; SecurityInsight checks it again before it sends' }
+               elseif ($null -eq $OutOfScope) { '{0} -> not tested' -f $ProbeMailbox }
+               elseif ([bool]$OutOfScope) { '{0} -> IN SCOPE (NOT RESTRICTED)' -f $ProbeMailbox }
+               else { '{0} -> not in scope (restricted)' -f $ProbeMailbox }
+    $text = '{0}: {1} -> {2}; {3}' -f $Name, $Address, $(if ($InScope) { 'IN scope' } else { 'NOT in scope' }), $outText
+    if (-not $hasProbe) { return [pscustomobject]@{ Good = $InScope; State = $(if ($InScope) { 'in-scope-only' } else { 'not-verified' }); Text = $text } }
+    $good = $InScope -and ($null -ne $OutOfScope) -and (-not [bool]$OutOfScope)
+    [pscustomobject]@{ Good = $good; State = $(if ($good) { 'verified' } else { 'not-verified' }); Text = $text }
+}
+
 if ($LoadFunctionsOnly) { return }
 
 #Requires -Version 7.0   # after the help and the param block: before the help, it hides the help from Get-Help
@@ -560,14 +670,14 @@ function Stop-SIMail([string]$reason) { $result.reason = $reason; Save-Result; W
 if (-not (Get-Command -Name Connect-SISetupAzure -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupAzure.ps1')) }
 if (-not (Get-Command -Name Get-SISetupAccessToken -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupArm.ps1')) }
 function Get-SIMailToken {
-    param([Parameter(Mandatory)][string]$Resource)
+    param([Parameter(Mandatory)][string]$Resource, [switch]$ForceRefresh)
     if (-not $UseSignedInAccount) { throw 'no sign-in: pass -UseSignedInAccount (setup''s own sign-in: Azure Cloud Shell, the browser, or the Invardia support session)' }
     if (-not $script:SIMailSignedIn) {
         $ca = @{}; if ($TenantId) { $ca.TenantId = $TenantId }; if ($SubscriptionId) { $ca.SubscriptionId = $SubscriptionId }
         $null = Connect-SISetupAzure @ca
         $script:SIMailSignedIn = $true
     }
-    $t = "$(Get-SISetupAccessToken -Resource $Resource)".Trim()
+    $t = "$(Get-SISetupAccessToken -Resource $Resource -ForceRefresh:$ForceRefresh)".Trim()
     if (-not $t) { throw ("the sign-in gave no token for {0}{1}" -f $Resource, $(if ($TenantId) { " in tenant $TenantId" } else { '' })) }
     $t
 }
@@ -688,7 +798,17 @@ if ($ActivateExchangeAdmin -and $isApp -and $Apply) {
         if (-not $active) { Stop-SIMail 'the Exchange Administrator request was accepted but the role is not active on read-back -- re-run in a few minutes' }
         Note ('Exchange Administrator active for {0} hour(s), ends by itself (verified by read-back)' -f $ExchangeAdminHours) 'Green'
         Add-Step 'exchange-admin' 'activated' ('PT{0}H' -f $ExchangeAdminHours)
+        $script:SIMailActivatedThisRun = $true   # round 2: only then is "no delegating role assignment" worth a wait
     }
+
+    # #1605 (a): the Exchange token is minted only now, FRESH (a token minted before the activation is cached without the
+    # role), and it must carry Exchange.ManageAsApp -- which Invardia's -ExchangeMailbox step gives the app. This script
+    # grants the app no Exchange right itself (review round 1).
+    $hasRole = $false
+    try { $hasRole = Test-SIMailTokenHasAppRole -Claims (ConvertFrom-SIMailJwt (Get-SIMailToken -Resource 'https://outlook.office365.com' -ForceRefresh)) -Role $script:SIMailManageAsAppRole }
+    catch { Stop-SIMail ('the sign-in for Exchange Online did not complete: {0}' -f $_.Exception.Message) }
+    if (-not $hasRole) { Add-Step 'exchange-manageasapp' 'missing' 'Invardia -ExchangeMailbox'; Stop-SIMail (Get-SIMailAppLacksExchangeText) }
+    Note 'the Exchange token carries Exchange.ManageAsApp (given by Invardia''s -ExchangeMailbox step)' 'Green'
 }
 
 Step '[0] Exchange Online plan'
@@ -805,6 +925,8 @@ $exoShort = $(if ($exoErr.Length -gt 300) { $exoErr.Substring(0, 300) } else { $
 if ($exoDenied) {
     # Exchange REFUSED this sign-in (recognised as a refusal): say so plainly, plan from nothing, hand the commands over.
     foreach ($l in @(Get-SIMailExoRefusalLines -Status (Get-SIMailHttpStatus -Text $exoErr) -Address $address -RoleText $exoRole.Text -HeldRoles $exoHeld)) { Note $l 'Yellow' }
+    # #1605: an app's Exchange rights come from Invardia's own step, never from this script
+    if ($isApp) { Note ('for an app sign-in: its Exchange rights (Exchange.ManageAsApp + the role group ''Invardia Support Mail Setup'') come from ' + $script:SIMailExchangeMailboxStep) 'Yellow' }
     Note ('Exchange answered: {0}' -f $exoShort) 'DarkGray'
 } elseif ($reads.Count -ne 3) {
     # NOT a recognised refusal (no answer, an answer that could not be read, a server error): say what Exchange
@@ -846,7 +968,7 @@ if ($reads.Count -ne 3) { Add-Step 'exchange' 'failed' ('Exchange did not answer
 if ($Apply -and $plan.Count) {
     Step '[6] Exchange: apply'
     foreach ($p in $plan) {
-        $stop = (Get-Date).AddSeconds($TimeoutSeconds); $done = $false
+        $stop = (Get-Date).AddSeconds($TimeoutSeconds); $done = $false; $nrStart = $null; $nrTry = 0
         while (-not $done) {
             try { $null = Invoke-SIMailExo -Cmdlet $p.Cmdlet -Parameters $p.Parameters; Note ('{0}: done' -f $p.What) 'Green'; Add-Step $p.Cmdlet 'created' $p.What; $done = $true }
             catch {
@@ -859,6 +981,18 @@ if ($Apply -and $plan.Count) {
                         Note 'the Exchange organization is not customizable yet -- waiting' 'DarkGray'; Start-Sleep -Seconds 60
                     }
                     'retry' { if ((Get-Date) -ge $stop) { Stop-SIMail ('{0}: Exchange never made the new service principal usable' -f $p.What) }; Note 'Exchange has not made the new registration usable yet -- waiting' 'DarkGray'; Start-Sleep -Seconds 30 }
+                    'notready' {
+                        # #1605 (b): Exchange has not caught up with a just-granted / activated role -- a bounded wait, said plainly;
+                        # never a grant made here to make it go faster
+                        # round 2: only a role THIS run activated can be on its way -- otherwise stop at once, naming what is missing
+                        $nd = Get-SIMailExoNotReadyDecision -ActivatedThisRun ([bool]$script:SIMailActivatedThisRun) -IsApp ([bool]$isApp) -What $p.What
+                        if (-not $nd.Wait) { Add-Step $p.Cmdlet 'missing-rights' $nd.StopLine; Stop-SIMail $nd.StopLine }
+                        if ($null -eq $nrStart) { $nrStart = Get-Date }
+                        $nrTry++
+                        $w = Get-SIMailExoNotReadyWait -Attempt $nrTry -ElapsedSeconds ((Get-Date) - $nrStart).TotalSeconds -BoundSeconds (Get-SIMailExoNotReadyBound -TimeoutSeconds $TimeoutSeconds) -What $p.What -IsApp ([bool]$isApp)
+                        if (-not $w.Wait) { Add-Step $p.Cmdlet 'not-ready' $w.Message; Stop-SIMail $w.Message }
+                        Note $w.Message 'Yellow'; Start-Sleep -Seconds $w.SleepSeconds
+                    }
                     'denied' { Stop-SIMail ('{0}: refused -- this needs the Exchange Administrator role, or the roles "Mail Recipient Creation" + "Role Management" ({1})' -f $p.What, $e) }
                     default { Stop-SIMail ('{0} failed: {1}' -f $p.What, $e) }
                 }
@@ -877,9 +1011,13 @@ $verified = $true
 if (-not $Apply -and $plan.Count) { Note 'not verified: the plan has not been applied' 'Yellow'; $verified = $false }
 else {
     if (-not "$ProbeMailbox".Trim() -and $signedInUpn) { $ProbeMailbox = $signedInUpn }
+    # #1605 (d): whether the tenant HAS another mailbox is known only from an answered search; a search that failed is not "none"
+    $probeSearched = $false
     if (-not "$ProbeMailbox".Trim()) {
-        try { $u = @((Invoke-SIMailRest -Uri "https://graph.microsoft.com/v1.0/users?`$filter=userType eq 'Member' and mail ne null&`$select=mail,userPrincipalName&`$top=5&`$count=true" -Token $script:GraphToken -Headers @{ ConsistencyLevel = 'eventual' }).value) | Where-Object { "$($_.mail)" -ne $address } | Select-Object -First 1; if ($u) { $ProbeMailbox = [string]$u.mail } } catch { }
+        try { $u = @((Invoke-SIMailRest -Uri "https://graph.microsoft.com/v1.0/users?`$filter=userType eq 'Member' and mail ne null&`$select=mail,userPrincipalName&`$top=5&`$count=true" -Token $script:GraphToken -Headers @{ ConsistencyLevel = 'eventual' }).value) | Where-Object { "$($_.mail)" -ne $address } | Select-Object -First 1; $probeSearched = $true; if ($u) { $ProbeMailbox = [string]$u.mail } } catch { }
     }
+    $noOtherMailbox = ($probeSearched -and -not "$ProbeMailbox".Trim())
+    if ($noOtherMailbox) { Note 'this tenant has no other mailbox, so the out-of-scope half of the check cannot be tested here -- that is not a failure' 'Yellow' }
     foreach ($i in $identities) {
         $inOk = $false; $outOk = $null; $until = (Get-Date).AddSeconds([Math]::Min($TimeoutSeconds, 600))
         while ($true) {
@@ -890,11 +1028,11 @@ else {
         if ("$ProbeMailbox".Trim()) {
             try { $outOk = (Get-SIMailAuthorizationVerdict -Rows @((Invoke-SIMailExo -Cmdlet 'Test-ServicePrincipalAuthorization' -Parameters @{ Identity = $i.AppId; Resource = $ProbeMailbox }).value)).InScope } catch { $outOk = $null }
         }
-        $line = '{0}: {1} -> {2}; {3} -> {4}' -f $i.DisplayName, $address, $(if ($inOk) { 'IN scope' } else { 'NOT in scope' }), $(if ($ProbeMailbox) { $ProbeMailbox } else { '(no other mailbox to test)' }), $(if ($null -eq $outOk) { 'not tested' } elseif ($outOk) { 'IN SCOPE (NOT RESTRICTED)' } else { 'not in scope (restricted)' })
-        $good = $inOk -and ($outOk -eq $false)
-        Note $line $(if ($good) { 'Green' } else { 'Red' })
-        Add-Step ('verify:' + $i.AppId) $(if ($good) { 'verified' } else { 'not-verified' }) $line
-        if (-not $good) { $verified = $false }
+        # no other mailbox (answered search) = the in-scope half only, said as that; a search that failed = not tested, not good
+        $vv = Get-SIMailVerifyVerdict -Name $i.DisplayName -Address $address -InScope ([bool]$inOk) -OutOfScope $outOk -ProbeMailbox $(if ($noOtherMailbox) { '' } elseif ("$ProbeMailbox".Trim()) { $ProbeMailbox } else { '(no mailbox found to test)' })
+        Note $vv.Text $(if ($vv.State -eq 'verified') { 'Green' } elseif ($vv.Good) { 'Yellow' } else { 'Red' })
+        Add-Step ('verify:' + $i.AppId) $vv.State $vv.Text
+        if (-not $vv.Good) { $verified = $false }
     }
 }
 
@@ -908,4 +1046,6 @@ Write-Host ''
 if ($Apply) { Write-Host $(if ($verified) { 'RESULT: shared mailbox ready -- Mail.Send scoped to ' + $address } else { 'RESULT: NOT verified -- see above' }) -ForegroundColor $(if ($verified) { 'Green' } else { 'Red' }) }
 else { Write-Host 'RESULT: plan only -- re-run with -Apply to make these changes' -ForegroundColor Yellow }
 if ($Apply -and -not $verified) { exit 1 }
-} finally { Stop-SIScriptRun -Run $siRun }
+} finally {
+    Stop-SIScriptRun -Run $siRun
+}

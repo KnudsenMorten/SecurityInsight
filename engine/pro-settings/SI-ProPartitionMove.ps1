@@ -1935,7 +1935,11 @@ OPEN c; FETCH NEXT FROM c INTO @n;
 WHILE @@FETCH_STATUS = 0
 BEGIN
     SET @s = N'ALTER INDEX ' + QUOTENAME(@n) + N' ON [sidata].[FindingStateMember] ABORT;';
+    -- 3.1.83 (review round 1): the ABORT waits at most 30 s for its lock -- never for ever; one it could not take stays and is
+    -- named in the answer below (still there), the next partition step tries again
+    SET LOCK_TIMEOUT 30000;
     BEGIN TRY EXEC (@s); END TRY BEGIN CATCH END CATCH;
+    SET LOCK_TIMEOUT -1;
     FETCH NEXT FROM c INTO @n;
 END
 CLOSE c; DEALLOCATE c;

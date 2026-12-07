@@ -34,7 +34,9 @@ BeforeAll {
     # Every id SecurityInsight has ever handed over. An id is NEVER removed (an older install may still send it): one that
     # is no longer used stays in the catalog with "retired": true. Add new ids here; never delete one.
     $script:KnownIds = @($script:InvardiaMinimum) + @('sql-reachable', 'job-layout', 'run-limits', 'last-pipeline-run', 'sources-returned-rows',
-                                                       'last-ci-build', 'la-ingestion', 'licence-edition', 'secret-handover')
+                                                       'last-ci-build', 'la-ingestion', 'licence-edition', 'secret-handover') +
+                       # #1569: the Get Started steps (the heartbeat's setup-step keys), handed over from 3.1.83
+                       @('updater-keyvault', 'updater-database', 'support-grant-jit', 'mail-send-right', 'identity-names', 'db-job', 'signin-app-owner', 'web-app-name', 'sql-least-privilege')
     # Invardia's validator (packages/core/src/uplink.ts SETUP_FIELDS): the only fields a setup report may carry.
     $script:SetupFields = @('Schema', 'Kind', 'Product', 'Version', 'Ring', 'Edition', 'LastSeenUtc', 'GetStarted', 'Findings', 'Permissions', 'MissingIds', 'Controls')
     $script:Catalog = Get-SISetupCatalog -SIRoot $script:SIRoot

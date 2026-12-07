@@ -103,8 +103,10 @@ Describe 'the shape is exactly the one Invardia accepted' {
         #     steps: arr max 40 of { step: str<=60 /^[A-Za-z0-9._-]{1,60}$/ req, startedUtc: iso, sec: int, result: oneOf(ok|failed|skipped|cancelled) } } })
         $c = Get-SIHeartbeatFieldsContract
         #   + version: soft(version) (FLEET-TELEMETRY-1, Invardia 9f8e838, live 2026-11-27)
-        $c.Fields.LastRun | Should -Be @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version')
-        $c.LastRunStepFields | Should -Be @('step', 'startedUtc', 'sec', 'result')
+        #   + firstOfModel: soft(bool) (RUN-HISTORY-1 / PERF-REGRESS-1 point 1, accepted before a product sends it; #1567)
+        $c.Fields.LastRun | Should -Be @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version', 'firstOfModel')
+        #   + steps[].code / class: soft (Invardia back office 1.0.1608, 2026-12-06: a bad value drops only that field)
+        $c.LastRunStepFields | Should -Be @('step', 'startedUtc', 'sec', 'result', 'code', 'class')
         $c.LastRunKinds | Should -Be @('full', 'manual', 'scheduled', 'resume')
         $c.LastRunResults | Should -Be @('complete', 'cancelled', 'failed', 'partial')
         $c.LastRunStepResults | Should -Be @('ok', 'failed', 'skipped', 'cancelled')
@@ -182,6 +184,55 @@ Describe 'how the run ended and how it was started' {
         $v.steps[1].sec | Should -Be 900
         $v.steps[2].result | Should -BeExactly 'skipped'
         Test-SIHeartbeatField -Name 'LastRun' -Value $v | Should -BeNullOrEmpty
+    }
+    It '3.1.83 (Invardia 1.0.1608): a FAILED step carries its code and cause class -- the run report''s own -- an ok / skipped / cancelled step neither' {
+        $t = $script:T0
+        $err = 'the execution ended failed: [ERROR] risk-analysis: MAIL PRE-FLIGHT FAILED -- $global:Report_SendMail is true and SI_Mail_Mode is sharedMailbox, but: no shared mailbox is configured (SI_Mail_From) -- run setup\Set-SIMail.ps1 or Settings > E-mail > Set up mail.'
+        $mk = { param($o, $job, $st, $cls, $e) $r = StepRow $o $job $st $t $t.AddMinutes(5) $cls; $r | Add-Member -NotePropertyName Err -NotePropertyValue $e -Force; $r }
+        $rows = @((RunRow -State 'Failed'), (& $mk 1 'identity' 'Success' $null $null),
+                  # the live case (a ring-2 install 2026-12-05/06): Risk Analysis Detailed died at its mail pre-flight
+                  (& $mk 2 'risk-analysis-detailed' 'Failed' 'config-missing' $err),
+                  # a failed job nothing names (no log, the plain record) -> si-flow-1208 / unclassified
+                  (& $mk 3 'asset-correlation' 'Failed' 'job-failed' 'the execution ended failed'),
+                  # a container that never started -> si-flow-1210 / platform-5xx
+                  (& $mk 4 'endpoint' 'Failed' 'never-started' "the step's container did not start (an Azure platform problem), also not when it was started again (2 attempts) -- see the job's executions in Operations > Jobs"),
+                  # a known class with no code of its own (path g, switch off): no field
+                  (& $mk 5 'asset-vulnerabilities' 'Failed' 'graph-403' 'Response status code does not indicate success: 403 (Forbidden). Authorization_RequestDenied https://graph.microsoft.com/v1.0/x'),
+                  (& $mk 6 'close-loop-mail' 'Skipped' 'needs-failed' $null),
+                  (& $mk 7 'data-out' 'Interrupted' 'cancelled' 'stopped: the run was cancelled by admin@contoso.com'))
+        $v = Get-SIHeartbeatLastRun -Rows $rows -PublishedRows @()
+        @($v.steps[0].PSObject.Properties.Name) | Should -Be @('step', 'startedUtc', 'sec', 'result') -Because 'an ok step carries neither'
+        $v.steps[1].result | Should -BeExactly 'failed'
+        $v.steps[1].code | Should -BeExactly 'si-mail-1105' -Because 'the mail pre-flight: its own code, never unknown'
+        $v.steps[1].class | Should -BeExactly 'customer-config' -Because 'the customer''s configuration (action customer)'
+        @($v.steps[1].PSObject.Properties.Name) | Should -Be @('step', 'startedUtc', 'sec', 'result', 'code', 'class')
+        $v.steps[2].code | Should -BeExactly 'si-flow-1208'; $v.steps[2].class | Should -BeExactly 'unclassified'
+        $v.steps[3].code | Should -BeExactly 'si-flow-1210'; $v.steps[3].class | Should -BeExactly 'platform-5xx'
+        foreach ($i in 4, 5, 6) { @($v.steps[$i].PSObject.Properties.Name) | Should -Not -Contain 'code' -Because "step $($v.steps[$i].step) has no code: none invented"; @($v.steps[$i].PSObject.Properties.Name) | Should -Not -Contain 'class' }
+        $v.steps[5].result | Should -BeExactly 'skipped'; $v.steps[6].result | Should -BeExactly 'cancelled'
+        Test-SIHeartbeatField -Name 'LastRun' -Value $v | Should -BeNullOrEmpty
+        # the validator: a code that is not si-*, a class that is not an id
+        $x = Get-SIHeartbeatLastRun -Rows $rows -PublishedRows @(); $x.steps[1].code = 'SI-MAIL-1105'
+        Test-SIHeartbeatField -Name 'LastRun' -Value $x | Should -Match 'steps.code'
+        $y = Get-SIHeartbeatLastRun -Rows $rows -PublishedRows @(); $y.steps[1].class = 'Customer Config'
+        Test-SIHeartbeatField -Name 'LastRun' -Value $y | Should -Match 'steps.class'
+        # the SQL reads the step's own words (cfg.FlowStepRun.Error) beside its class
+        Get-SIHeartbeatLastRunSql | Should -Match ([regex]::Escape("s.Job, s.ErrorClass, s.Error, NULL"))
+    }
+    It 'LASTRUN-STEP-CODE-1: a step code / class that does not fit is LEFT OUT -- the step and LastRun stay, the validator passes' {
+        $t = $script:T0
+        $rows = @((RunRow -State 'Failed'), (StepRow 1 'identity' 'Success' $t $t.AddMinutes(5)), (StepRow 2 'endpoint' 'Failed' $t $t.AddMinutes(5) 'job-failed'))
+        foreach ($bad in @(@{ Code = 'SI-FLOW-1208'; Class = 'unclassified' }, @{ Code = 'si-flow-1208'; Class = 'Not A Class' }, @{ Code = 'not-a-code'; Class = '' })) {
+            $global:SI_TestBadStepCode = $bad
+            Mock Get-SIJobFlowStepCode { [pscustomobject]@{ Code = $global:SI_TestBadStepCode.Code; Class = $global:SI_TestBadStepCode.Class; ErrorClass = 'job-failed'; Text = 'x' } }
+            $v = Get-SIHeartbeatLastRun -Rows $rows -PublishedRows @()
+            $v | Should -Not -BeNullOrEmpty
+            @($v.steps).Count | Should -Be 2
+            $v.steps[1].result | Should -BeExactly 'failed'
+            @($v.steps[1].PSObject.Properties.Name) | Should -Be @('step', 'startedUtc', 'sec', 'result') -Because "a bad code '$($bad.Code)' / class '$($bad.Class)' drops only those fields"
+            Test-SIHeartbeatField -Name 'LastRun' -Value $v | Should -BeNullOrEmpty
+        }
+        $global:SI_TestBadStepCode = $null
     }
     It 'a run the runner called succeeded while a step failed or was held back: partial' {
         $t = $script:T0

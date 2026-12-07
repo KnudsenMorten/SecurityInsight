@@ -16,7 +16,10 @@ param(
     [Parameter(Mandatory)][string]$ListFile,
     [Parameter(Mandatory)][string]$ResultFile,
     # a public (Community) copy leaves the private-repository checks out (tests\pester\_SITestScope.ps1)
-    [string]$ExcludeTag = ''
+    [string]$ExcludeTag = '',
+    # the nightly part (tests\Invoke-SINightlyPart.ps1): the suite's NUnit result too, for the test runner to count and keep;
+    # '' (the gate) = none
+    [string]$TestResultFile = ''
 )
 $ErrorActionPreference = 'Stop'
 # #918: a test run never reports to Invardia -- this process and every engine child process it starts (SI_TEST_GATE: the gate's marker; in a Pester session the suites test the sender with their own stub)
@@ -40,6 +43,7 @@ try {
     # (a hang), never on a clock; a silent runner would look hung while it works
     $cfg.Output.Verbosity = 'Detailed'
     $cfg.TestResult.Enabled = $false
+    if ($TestResultFile) { $cfg.TestResult.Enabled = $true; $cfg.TestResult.OutputFormat = 'NUnitXml'; $cfg.TestResult.OutputPath = $TestResultFile }
     if ($ExcludeTag) { $cfg.Filter.ExcludeTag = @($ExcludeTag -split ',' | Where-Object { $_ }) }
     $r = Invoke-Pester -Configuration $cfg
     $out.Passed = [int]$r.PassedCount; $out.Failed = [int]$r.FailedCount; $out.Skipped = [int]$r.SkippedCount; $out.Total = [int]$r.TotalCount

@@ -305,6 +305,28 @@ function Set-SIFullSourcePull {
     $global:SIFullAssetPropertiesState.Pulls[$k] = [pscustomobject]@{ SourceSystem = $k; Complete = [bool]$Complete; Error = [string]$ErrorText; Skipped = [string]$Skipped; Narrowed = [bool]$Narrowed }
 }
 
+function Test-SISourceReadShort {
+    <#
+        PURE. #1602 (fix request 7e1408a4): the rows a reader read against the source's OWN count of them. The count is a
+        separate read, eventually consistent and taken before or after the rows, so objects added or removed meanwhile make a
+        small gap: the tolerance is relative to the source -- the larger of 10 and 1 % of its count (measured in 3.1.82: a gap
+        of 34 of 3,424 is churn, 45 of 3,435 is not). -Count $null = the source gives no count: Known = $false, never a guess.
+        Returns @{ Known; Short; Gap; Tolerance; Read; Count }.
+    #>
+    param([long]$Read, [AllowNull()]$Count)
+    if ($null -eq $Count -or "$Count" -eq '') { return [pscustomobject]@{ Known = $false; Short = $false; Gap = $null; Tolerance = $null; Read = $Read; Count = $null } }
+    $c = [long]$Count
+    $tol = [Math]::Max(10L, [long]([long]$c * 0.01))
+    [pscustomobject]@{ Known = $true; Short = (($c - $Read) -gt $tol); Gap = ($c - $Read); Tolerance = $tol; Read = $Read; Count = $c }
+}
+
+function Set-SIFullSourceCount {
+    <# #1602: a reader's word on the source's own count of one feed -- forwarded to the record capture (Set-SIRecordSourceCount)
+       when it is loaded; nothing otherwise. Never throws. #>
+    param([Parameter(Mandatory)][string]$Provider, [Parameter(Mandatory)][string]$RecordType, [Parameter(Mandatory)][long]$Count, [long]$Read = -1, [string]$Source = '')
+    try { if (Get-Command -Name Set-SIRecordSourceCount -ErrorAction SilentlyContinue) { Set-SIRecordSourceCount -Provider $Provider -RecordType $RecordType -Count $Count -Read $Read -Source $Source } } catch { }
+}
+
 function Get-SIFullAssetPropertiesState {
     <# The run state (level, engine, reason, kept objects, pull records); $null before any run initialised it. #>
     $global:SIFullAssetPropertiesState

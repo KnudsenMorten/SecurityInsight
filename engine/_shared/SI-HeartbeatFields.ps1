@@ -57,7 +57,7 @@
       Published { collectionId, collectionUtc, publishedUtc, copiedUtc, newestCompleteUtc } (2026-10-26, Invardia 1.0.593): the
                 collection customers SEE (sidata.PublishedRun 'current') next to the newest complete one; left out when nothing is
                 published yet. Its own switch; auto = ring 0 first (ConfirmedRings).
-      LastRun   { runId, kind, startedUtc, endedUtc, totalSec, result, collectionUtc, steps[<= 40] { step, startedUtc, sec, result } [, version] }
+      LastRun   { runId, kind, startedUtc, endedUtc, totalSec, result, collectionUtc, steps[<= 40] { step, startedUtc, sec, result [, code, class -- a failed step's si-* code and cause class, 3.1.83] } [, version] }
                 (FLEET-STATUS-1: a KILLED run -- see Pipeline -- is the last run, result failed, endedUtc = its detection time;
                 result cancelled only for a run cancelled the product's way, a run ended Stopped is failed. version = the version
                 the run STARTED on, the LAST key, left out when not known -- Invardia FLEET-TELEMETRY-1, live 9f8e838)
@@ -145,7 +145,8 @@ if (-not (Get-Command -Name Get-SIDatabaseTierAdvice -ErrorAction SilentlyContin
 
 $script:SIHeartbeatFields = @{
     # the fields in the order they go on the record (Published: 2026-10-26, agreed with Invardia -- what customers see)
-    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory')
+    # #1567: SignIn (framework HEARTBEAT-FIELDS, Invardia's any-product SIGNIN_STATE_CONTRACT, soft) after Sizing
+    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn')
     # REMOVE-ME (#719): the rings whose heartbeat carries each field while its switch is 'auto' -- EVERY ring since 2026-10-17
     # (Invardia's validator has taken the eight fields since its migration 118; owner: "i want data" / "i need to see it in my
     # backend via telemetry"). SI_Uplink_Send<Field> 'off' still turns a field off per install; then drop the switches.
@@ -175,19 +176,24 @@ $script:SIHeartbeatFields = @{
                          # ScopedDirectory (Invardia 2026-12-05: a soft top-level key for every product; PEOPLE-SEARCH-1 expand-then-
                          # contract): OFF on every ring until Invardia's contract carries it live -- then this ONE line becomes
                          # @(0, 1, 2, 3). The contract is closed: an unknown key drops the heartbeat's section.
-                         ScopedDirectory = @() }
+                         ScopedDirectory = @()
+                         # #1567 (framework HEARTBEAT-FIELDS SignIn, agreed SI + PIM + Invardia 2026-10-20): Invardia's validator
+                         # takes it from every product (heartbeatstate.ts SIGNIN_STATE_CONTRACT, soft: a bad shape drops SignIn
+                         # alone) and PIM / EPS send it -- every ring; job variable SI_UPLINK_SENDSIGNIN 'off' turns it off
+                         SignIn = @(0, 1, 2, 3) }
     # #1548: the fields EVERY install sends on every heartbeat, whatever their SI_Uplink_Send<Field> says (the owner wants them
     # daily from every install; a test's -Switch still overrides)
     AlwaysSentFields = @('Sizing')
     # over the size limit the fields go in THIS order (the least needed first); Collections (#718) is in the list too.
     # #1540: SupportSessions (up to 20 sessions, Invardia keeps its own record of them too) goes early
     # #1548: Sizing (at most 12 000 bytes, Invardia's SIZING_MAX_BYTES) goes after Database -- never the first field dropped
-    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'Warnings', 'Pipeline')
+    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
     LastRunStepResults = @('ok', 'failed', 'skipped', 'cancelled')
-    LastRunStepFields  = @('step', 'startedUtc', 'sec', 'result')
+    # 3.1.83 (Invardia back office 1.0.1608, soft: a bad value drops only that field): a FAILED step's code (si-*) and cause class
+    LastRunStepFields  = @('step', 'startedUtc', 'sec', 'result', 'code', 'class')
     # #1423: Invardia's cap (heartbeatstate.ts LastRun.steps max 40)
     MaxLastRunSteps    = 40
     LastRunIdMax       = 80
@@ -230,6 +236,17 @@ $script:SIHeartbeatFields = @{
     UpdateResults    = @('succeeded', 'failed', 'nothing-to-do')
     MailJobStates    = @('present', 'missing')
     MailRestrictions = @('verified', 'not-verified', 'failed')
+    # #1568 (framework ONE-SENDER-1 D + A1, Invardia's SI_HEARTBEAT_CONTRACT.Mail: sender / drift / mode soft, live since
+    # 2026-11-25/26; PIM sends the same three, PIM-Uplink.ps1): after the agreed six, each only when known, in this order --
+    # sender = the install's ONE sender (SI_Mail_From), mode = how it sends (graph | smtp), drift = a send went out from
+    # another address, or the send right was checked on another mailbox than the sender
+    MailOneSenderFields = @('sender', 'mode', 'drift')
+    MailModes        = @('graph', 'smtp')
+    MailSenderPattern = '^[^\s@<>"]{1,64}@[A-Za-z0-9.-]{1,189}$'
+    # #1567 SignIn: the sign-in front's container name, the layers (heartbeatstate.ts SIGNIN_LAYERS), the authConfigs api
+    SignInFrontContainer = 'signin-front'
+    SignInLayers     = @('signin-front', 'easyauth', 'none')
+    ArmAuthConfigApi = '2024-03-01'
     Domains          = @('endpoint', 'identity', 'azure', 'publicip')
     MaxJobs = 30; MaxSources = 10; MaxWarnings = 20; MaxDomains = 4
     # #1043 DataOut (agreed with Invardia 2026-11-01): the closed lists, the caps, the stall rule
@@ -315,7 +332,8 @@ $script:SIHeartbeatFields = @{
         Published = @('collectionId', 'collectionUtc', 'publishedUtc', 'copiedUtc', 'newestCompleteUtc')
         # version (framework FLEET-STATUS-1; Invardia FLEET-TELEMETRY-1 LIVE, 9f8e838): the version the last finished run
         # STARTED on (cfg.FlowRun.Version), the LAST key, left out when not known
-        LastRun  = @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version')
+        # firstOfModel (#1567, RUN-HISTORY-1; Invardia soft bool, heartbeatstate.ts LastRun): after version, only when known
+        LastRun  = @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version', 'firstOfModel')
         DataOut  = @('output', 'phase', 'batchId', 'startedUtc', 'rowsPlanned', 'rowsSent', 'rowsHeld', 'rowsPerSec', 'lastProgressUtc', 'stalled',
                      'lastEndedUtc', 'lastResult', 'lastErrorCode', 'heldReason')
         BuildPool = @('tier', 'count', 'building', 'checkedUtc')
@@ -325,6 +343,8 @@ $script:SIHeartbeatFields = @{
         # #1509 SIZING-1 (agreed 2026-11-29): every key soft, each only when known
         # webAppAlwaysOn: WEBAPP-ONDEMAND-1 point 4 -- the install's choice, the ONE place it is reported
         Sizing   = @('countedUtc', 'webAppAlwaysOn', 'items')
+        # #1567 SignIn (heartbeatstate.ts SIGNIN_STATE_CONTRACT): layer always, version only for signin-front when known
+        SignIn   = @('layer', 'version')
         # #1548: EXACTLY Invardia's sizingItem fields (heartbeatstate.ts:106-114, the order SI sends them in) -- an item's
         # 'alwaysOn' is NOT one (an unknown key dropped the whole block; WEBAPP-ONDEMAND-1 point 4 reports the choice ONLY as
         # Sizing.webAppAlwaysOn). dtuAvgPct7d / cpuAvgPct7d / cpuMaxPct7d: an sql item only (SIZING_SQL_LOAD, :105)
@@ -511,6 +531,15 @@ $script:SIHeartbeatFields = @{
     # (result starting / started); otherwise left out. >>> THE SWITCH: UpdateSendSignal. $false = never sent.
     UpdateSignalField = 'signal'
     UpdateSendSignal  = $true
+    # framework RING-AUTHORITY-1 point 4(d) (Invardia's shared contract heartbeatstate.ts Update.ringSource =
+    # soft(oneOf(['record', 'own'])); PIM and EPS send it): where the ring the updater last used came from -- 'record' = the ring
+    # Invardia's update service named, 'own' = the install's own ring setting (Invardia not reached / an older service). Read
+    # from the compact update state (cfg.InstallState 'UpdateState' key ringSource); sent right after the agreed five, before
+    # signal, ONLY when it is one of the two (no value = left out: the updater has not run on 3.1.83 yet).
+    # >>> THE SWITCH: UpdateSendRingSource. $false = never sent.
+    UpdateRingSourceField  = 'ringSource'
+    UpdateRingSourceValues = @('record', 'own')
+    UpdateSendRingSource   = $true
     UpdateSignalHours = 24
     # 2026-10-23: an update that waits for a pipeline run longer than this is a warning (it never cancels and never blocks)
     UpdateWaitsWarnHours = 24
@@ -876,6 +905,7 @@ function Test-SIHeartbeatField {
             # the agreed five, then -- 8.18 -- signal when present, then -- SEC-LANE-1 -- runningImages when present (the last key)
             $upNames = @($c.Fields.Update)
             $isObj = [bool]($Value -and -not ($Value -is [string]) -and -not ($Value -is [System.Collections.IDictionary]))
+            if ($isObj -and $Value.PSObject.Properties[$c.UpdateRingSourceField]) { $upNames += $c.UpdateRingSourceField }
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateSignalField]) { $upNames += $c.UpdateSignalField }
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateRunningImagesField]) { $upNames += $c.UpdateRunningImagesField }
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateImagePruneField]) { $upNames += $c.UpdateImagePruneField }
@@ -915,13 +945,20 @@ function Test-SIHeartbeatField {
                 foreach ($t in 'raisedAt', 'startedUtc') { if ($null -eq $sg.$t -or -not (& $isTime $sg.$t)) { return "Update.signal.$t is not ISO-8601 UTC" } }
             }
             if ($Value.PSObject.Properties[$c.UpdateRunningImagesField]) { $w = Test-SIRunningImagesValue -Value $Value.($c.UpdateRunningImagesField); if ($w) { return ('Update.{0}' -f $w) } }
+            if ($Value.PSObject.Properties[$c.UpdateRingSourceField] -and -not ($Value.($c.UpdateRingSourceField) -is [string] -and @($c.UpdateRingSourceValues) -ccontains $Value.($c.UpdateRingSourceField))) { return ("Update.ringSource '{0}' is not record / own" -f $Value.($c.UpdateRingSourceField)) }
             foreach ($n in 'installed', 'available') { if ($null -ne $Value.$n -and -not ($Value.$n -is [string] -and $Value.$n -cmatch '^[0-9][0-9A-Za-z.+-]{0,63}$')) { return "Update.$n is not a version" } }
             if (-not (& $inList $Value.lastUpdaterResult $c.UpdateResults $true)) { return ("Update.lastUpdaterResult '{0}' is not in the list" -f $Value.lastUpdaterResult) }
             foreach ($t in 'lastUpdaterRunUtc', 'nextUpdateUtc') { if (-not (& $isTime $Value.$t)) { return "Update.$t is not ISO-8601 UTC" } }
             return ''
         }
         'Mail' {
-            $w = & $exact $Value $c.Fields.Mail 'Mail'; if ($w) { return $w }
+            # #1568: the agreed six, then sender / mode / drift -- each only when known, in that order
+            $mnames = @($c.Fields.Mail)
+            if ($Value -and -not ($Value -is [string]) -and -not ($Value -is [System.Collections.IDictionary])) { foreach ($on in @($c.MailOneSenderFields)) { if ($Value.PSObject.Properties[$on]) { $mnames += $on } } }
+            $w = & $exact $Value $mnames 'Mail'; if ($w) { return $w }
+            if ($Value.PSObject.Properties['sender'] -and -not ($Value.sender -is [string] -and $Value.sender -cmatch $c.MailSenderPattern)) { return 'Mail.sender is not a mail address (left out when not known)' }
+            if ($Value.PSObject.Properties['mode'] -and -not (& $inList $Value.mode $c.MailModes $false)) { return ("Mail.mode '{0}' is not in the list" -f $Value.mode) }
+            if ($Value.PSObject.Properties['drift'] -and -not ($Value.drift -is [bool])) { return 'Mail.drift is not true / false' }
             # mailJob and restriction are REQUIRED (Invardia drops the whole Mail field when either is null or missing)
             if (-not (& $inList $Value.mailJob $c.MailJobStates $false)) { return ("Mail.mailJob '{0}' is not in the list (required)" -f $Value.mailJob) }
             if (-not (& $inList $Value.restriction $c.MailRestrictions $false)) { return ("Mail.restriction '{0}' is not in the list (required)" -f $Value.restriction) }
@@ -967,12 +1004,21 @@ function Test-SIHeartbeatField {
             foreach ($n in 'copiedUtc', 'newestCompleteUtc') { if (-not (& $isTime $Value.$n)) { return "Published.$n is not ISO-8601 UTC or null" } }
             return ''
         }
+        'SignIn' {
+            # #1567: { layer[, version] } -- version only for signin-front
+            if ($null -eq $Value) { return 'SignIn is null (left out when the web app could not be read)' }
+            $w = & $known $Value $c.Fields.SignIn 'SignIn' @('layer'); if ($w) { return $w }
+            if (-not (& $inList $Value.layer $c.SignInLayers $false)) { return ("SignIn.layer '{0}' is not in the list" -f $Value.layer) }
+            if ($Value.PSObject.Properties['version'] -and ([string]$Value.layer -ne 'signin-front' -or -not ($Value.version -is [string] -and $Value.version -cmatch '^\d{1,4}(\.\d{1,6}){1,3}$'))) { return 'SignIn.version is only a version of the sign-in front' }
+            return ''
+        }
         'LastRun' {
             # #1395 LAST-RUN-1 (Invardia's accepted shape): no finished run = the field is LEFT OUT, never null
             if ($null -eq $Value) { return 'LastRun is null (leave the field out when no run has finished)' }
             # #1423: only the agreed keys, in order, each only when known (steps always: [] when the run has none)
             $w = & $known $Value $c.Fields.LastRun 'LastRun' @('steps'); if ($w) { return $w }
             if ($Value.PSObject.Properties['version'] -and -not (Test-SIHeartbeatVersionText $Value.version)) { return 'LastRun.version is not a version' }
+            if ($Value.PSObject.Properties['firstOfModel'] -and -not ($Value.firstOfModel -is [bool])) { return 'LastRun.firstOfModel is not true / false' }
             if ($null -ne $Value.runId -and -not ($Value.runId -is [string] -and $Value.runId -cmatch ('^[A-Za-z0-9._:-]{{1,{0}}}$' -f [int]$c.LastRunIdMax))) { return 'LastRun.runId is not an id' }
             if (-not (& $inList $Value.kind $c.LastRunKinds $true)) { return ("LastRun.kind '{0}' is not in the list" -f $Value.kind) }
             if (-not (& $inList $Value.result $c.LastRunResults $true)) { return ("LastRun.result '{0}' is not in the list" -f $Value.result) }
@@ -985,6 +1031,9 @@ function Test-SIHeartbeatField {
                 if (-not (& $isTime $s.startedUtc)) { return 'LastRun.steps.startedUtc is not ISO-8601 UTC' }
                 if (-not (& $isInt $s.sec)) { return 'LastRun.steps.sec is not a whole number >= 0' }
                 if (-not (& $inList $s.result $c.LastRunStepResults $true)) { return ("LastRun.steps.result '{0}' is not in the list" -f $s.result) }
+                # 3.1.83: a step's code is an si-* code, its class a cause class id (Invardia drops a bad one alone; SI sends none)
+                if ($s.PSObject.Properties['code'] -and -not ($s.code -is [string] -and $s.code -cmatch '^si-[a-z]{2,8}-\d{4}$')) { return ("LastRun.steps.code '{0}' is not an si-* code" -f $s.code) }
+                if ($s.PSObject.Properties['class'] -and -not ($s.class -is [string] -and $s.class -cmatch '^[a-z0-9-]{1,40}$')) { return ("LastRun.steps.class '{0}' is not a cause class" -f $s.class) }
             }
             return ''
         }
@@ -1360,8 +1409,11 @@ function Get-SIHeartbeatLastRunSql {
         no finished run yet, answers nothing. Scope is a column an older schema does not have (then every run is the pipeline).
         FLEET-STATUS-1 (Invardia 2026-11-27): a KILLED run counts as finished -- a run still Running / Starting whose runner has
         not beaten (HeartbeatUtc; none recorded = not judged) for KilledRunMinutes (Test-SIHeartbeatRunKilled decides again over the row,
-        so the clock is the heartbeat's). The run row also carries T3 = HeartbeatUtc and Ver = the version it STARTED on
+        so the clock is the heartbeat's). The run row also carries T3 = HeartbeatUtc and Ver = the version it STARTED on; every row Err = Error (the step's own words, cfg.FlowStepRun.Error -- 3.1.83, for its code and class)
         (cfg.FlowRun.Version; NULL on a schema without it).
+        #1567 (FLEET-STATUS-1 / RUN-HISTORY-1 firstOfModel): one more row K 'model' -- T1 = when the database schema was last
+        changed (cfg.InstallState 'SchemaVersion', its JSON 'at': written only when the schema's fingerprint changed), T2 = the
+        start of the newest finished whole-pipeline run BEFORE this one (NULL = none). Both by key / IX_FlowRun_Started.
     #>
     $km = [int]$script:SIHeartbeatFields.KilledRunMinutes
 @"
@@ -1375,19 +1427,27 @@ BEGIN
     EXEC sp_executesql @p, N'@id nvarchar(64) OUTPUT', @id = @id OUTPUT;
     IF @id IS NOT NULL
     BEGIN
+        DECLARE @at datetime2 = NULL, @prev datetime2 = NULL, @started datetime2 = NULL;
+        IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+            SELECT @at = TRY_CONVERT(datetime2, CASE WHEN ISJSON(Value) = 1 THEN JSON_VALUE(Value, N'`$.at') END, 127) FROM cfg.InstallState WHERE Name = N'SchemaVersion';
+        SELECT @started = StartedUtc FROM cfg.FlowRun WHERE FlowRunId = @id;
+        DECLARE @pp nvarchar(max) = N'SELECT TOP (1) @prev = StartedUtc FROM cfg.FlowRun WHERE ' + @w + N' AND StartedUtc < @started ORDER BY StartedUtc DESC;';
+        EXEC sp_executesql @pp, N'@prev datetime2 OUTPUT, @started datetime2', @prev = @prev OUTPUT, @started = @started;
         DECLARE @q nvarchar(max) = N'SELECT N''run'' AS K, r.FlowRunId AS Id, r.State AS S, r.Trg, r.FromStep, '
             + CASE WHEN COL_LENGTH(N'cfg.FlowRun', N'Scope') IS NOT NULL THEN N'r.Scope' ELSE N'CAST(NULL AS nvarchar(16))' END
-            + N' AS Scope, r.StartedUtc AS T1, r.EndedUtc AS T2, r.HeartbeatUtc AS T3, CAST(NULL AS int) AS N1, CAST(NULL AS int) AS N2, CAST(NULL AS nvarchar(64)) AS Job, CAST(NULL AS nvarchar(64)) AS Txt, '
+            + N' AS Scope, r.StartedUtc AS T1, r.EndedUtc AS T2, r.HeartbeatUtc AS T3, CAST(NULL AS int) AS N1, CAST(NULL AS int) AS N2, CAST(NULL AS nvarchar(64)) AS Job, CAST(NULL AS nvarchar(64)) AS Txt, CAST(NULL AS nvarchar(1000)) AS Err, '
             + CASE WHEN COL_LENGTH(N'cfg.FlowRun', N'Version') IS NOT NULL THEN N'r.Version' ELSE N'CAST(NULL AS nvarchar(32))' END + N' AS Ver
 FROM cfg.FlowRun AS r WHERE r.FlowRunId = @id';
         IF OBJECT_ID(N'cfg.FlowStepRun') IS NOT NULL
             SET @q = @q + N'
 UNION ALL
 SELECT N''step'', s.FlowRunId, s.State, NULL, NULL, NULL, s.StartedUtc, s.EndedUtc, NULL, s.StepOrder, '
-                + CASE WHEN COL_LENGTH(N'cfg.FlowStepRun', N'Attempts') IS NOT NULL THEN N's.Attempts' ELSE N'CAST(NULL AS int)' END + N', s.Job, s.ErrorClass, NULL
+                + CASE WHEN COL_LENGTH(N'cfg.FlowStepRun', N'Attempts') IS NOT NULL THEN N's.Attempts' ELSE N'CAST(NULL AS int)' END + N', s.Job, s.ErrorClass, s.Error, NULL
 FROM cfg.FlowStepRun AS s WHERE s.FlowRunId = @id';
-        SET @q = @q + N';';
-        EXEC sp_executesql @q, N'@id nvarchar(64)', @id = @id;
+        SET @q = @q + N'
+UNION ALL
+SELECT N''model'', @id, NULL, NULL, NULL, NULL, @at, @prev, NULL, NULL, NULL, NULL, NULL, NULL, NULL;';
+        EXEC sp_executesql @q, N'@id nvarchar(64), @at datetime2, @prev datetime2', @id = @id, @at = @at, @prev = @prev;
     END
 END
 "@
@@ -1506,6 +1566,25 @@ function ConvertTo-SIHeartbeatStepSlug {
     $k
 }
 
+function Get-SIHeartbeatLastRunFirstOfModel {
+    <#
+        PURE (#1567, framework RUN-HISTORY-1 / PERF-REGRESS-1 point 1: "firstOfModel: true on the first run on a new data
+        model"). -ModelRow = the K 'model' row of Get-SIHeartbeatLastRunSql: T1 = when the database schema last changed
+        (cfg.InstallState 'SchemaVersion' at), T2 = the start of the finished whole-pipeline run before this one. TRUE when this
+        run started at or after the schema change and the run before it (if any) started before it -- the first run on the new
+        model; FALSE when an earlier run already ran on it, or the run started before the change. $null (left out) when the
+        schema's time or the run's start is not known (no row, an older schema record without 'at').
+    #>
+    param($RunStartedUtc, $ModelRow)
+    if ($null -eq $ModelRow) { return $null }
+    $at = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $ModelRow 'T1')
+    $start = ConvertTo-SIHeartbeatTime $RunStartedUtc
+    if ($null -eq $at -or $null -eq $start) { return $null }
+    if ($start -lt $at) { return $false }
+    $prev = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $ModelRow 'T2')
+    ($null -eq $prev -or $prev -lt $at)
+}
+
 function Get-SIHeartbeatLastRun {
     <#
         PURE. LastRun from the rows of Get-SIHeartbeatLastRunSql (-Rows) and Get-SIHeartbeatLastRunPublishedSql
@@ -1550,17 +1629,32 @@ function Get-SIHeartbeatLastRun {
         result = (ConvertTo-SIHeartbeatLastRunResult -State $state -StepRows $steps -Killed:($null -ne $killedAt))
         collectionUtc = $coll; steps = 'x'
         # FLEET-STATUS-1: the version the run STARTED on (its record), left out when not recorded
-        version = (ConvertTo-SIHeartbeatRunVersion (& $g $run 'Ver')) }
+        version = (ConvertTo-SIHeartbeatRunVersion (& $g $run 'Ver'))
+        # #1567 (RUN-HISTORY-1 / PERF-REGRESS-1 point 1): the first run on a new data model, left out when not known
+        firstOfModel = (Get-SIHeartbeatLastRunFirstOfModel -RunStartedUtc (& $g $run 'T1') -ModelRow @($all | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'K') -eq 'model' })[0]) }
     $all = New-Object System.Collections.Generic.List[object]
     foreach ($s in $steps) {
         $k = ConvertTo-SIHeartbeatStepSlug -Job ([string](& $g $s 'Job')) -Order ([long](ConvertTo-SIHeartbeatInt (& $g $s 'N1')))
         $att = ConvertTo-SIHeartbeatInt (& $g $s 'N2'); $retried = ($null -ne $att -and $att -gt 1)
+        $sr = ConvertTo-SIHeartbeatLastRunStepResult -State ([string](& $g $s 'S')) -ErrorClass ([string](& $g $s 'Txt')) -RunState $state -Killed:($null -ne $killedAt)
+        $sc = $null
+        if ($sr -eq 'failed' -and (Get-Command -Name Get-SIJobFlowStepCode -ErrorAction SilentlyContinue)) {
+            try {
+                $sc = Get-SIJobFlowStepCode -Step ([pscustomobject]@{ Job = [string](& $g $s 'Job'); State = [string](& $g $s 'S'); ErrorClass = [string](& $g $s 'Txt'); Error = [string](& $g $s 'Err') }) -LogLines $null
+                # LASTRUN-STEP-CODE-1: a bad value drops THAT field only, never the step or LastRun -- a code / class that does not
+                # fit Invardia's patterns is left out here (the validator stays the backstop)
+                if (-not $sc.Code -or "$($sc.Code)" -cnotmatch '^si-[a-z]{2,8}-\d{4}$' -or "$($sc.Class)" -cnotmatch '^[a-z0-9-]{1,40}$') { $sc = $null }
+            } catch { $sc = $null }
+        }
         $all.Add((New-SIHeartbeatKnown -Names $c.LastRunStepFields -Values @{
             step = $k
             # #1395 round 2: a step the runner started AGAIN (Attempts > 1) has its start restamped -- the time of its last attempt
             # only would leave hours out: unknown is honest (left out), a partial number is not. Attempts not recorded = kept.
             startedUtc = $(if ($retried) { $null } else { ConvertTo-SIHeartbeatUtc (& $g $s 'T1') }); sec = $(if ($retried) { $null } else { ConvertTo-SIHeartbeatSeconds (& $g $s 'T1') (& $g $s 'T2') })
-            result = (ConvertTo-SIHeartbeatLastRunStepResult -State ([string](& $g $s 'S')) -ErrorClass ([string](& $g $s 'Txt')) -RunState $state -Killed:($null -ne $killedAt)) }))
+            result = $sr
+            # 3.1.83 (Invardia 1.0.1608): a FAILED step's code and cause class -- the same code its run report gives it
+            # (Get-SIJobFlowStepCode over the step's record: its class, its words); no code = neither field (never invented)
+            code = $(if ($sc) { $sc.Code } else { $null }); class = $(if ($sc) { $sc.Class } else { $null }) }))
     }
     # #1423: Invardia's cap is 40 steps. Over it the MOST RELEVANT steps go -- a failed step first, then a cancelled one, then
     # the steps that ran (newest first), a skipped step last -- and they are sent in RUN ORDER; the names of the others go to
@@ -2588,13 +2682,14 @@ function Get-SIHeartbeatUpdate {
         nextUpdateUtc = the next tick of the updater's timer (-UpdaterCron).
     #>
     param([object[]]$Rows, [AllowEmptyString()][string]$Installed, [AllowEmptyString()][string]$UpdaterCron, [Parameter(Mandatory)][datetime]$NowUtc)
-    $v = @{}
+    $v = @{}; $rsrc = ''
     $vre = '^[0-9][0-9A-Za-z.+-]{0,63}$'
     if ("$Installed".Trim() -cmatch $vre) { $v.installed = "$Installed".Trim() }
     $row = @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'UpdateState' })[0]
     if ($row) {
         $o = $null; try { $o = [string](Get-SIHeartbeatRowValue $row 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { $o = $null }
         if ($o) {
+            if ($o.PSObject.Properties['ringSource'] -and @($script:SIHeartbeatFields.UpdateRingSourceValues) -ccontains "$($o.ringSource)") { $rsrc = "$($o.ringSource)" }
             if ($o.PSObject.Properties['lastCheckUtc']) { $v.lastUpdaterRunUtc = ConvertTo-SIHeartbeatUtc $o.lastCheckUtc }
             $code = if ($o.PSObject.Properties['code']) { $o.code } else { $null }
             $err = if ($o.PSObject.Properties['error']) { "$($o.error)".Trim() } else { '' }
@@ -2627,7 +2722,10 @@ function Get-SIHeartbeatUpdate {
     }
     if ("$UpdaterCron".Trim()) { $v.nextUpdateUtc = ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatCronNext -Cron $UpdaterCron -NowUtc $NowUtc) }
     if (-not $v.Count) { return $null }
-    New-SIHeartbeatOrdered -Names $script:SIHeartbeatFields.Fields.Update -Values $v
+    $out = New-SIHeartbeatOrdered -Names $script:SIHeartbeatFields.Fields.Update -Values $v
+    # RING-AUTHORITY-1 4(d): ringSource after the agreed five, only when the updater recorded 'record' or 'own'
+    if ($rsrc -and $script:SIHeartbeatFields.UpdateSendRingSource) { $out | Add-Member -NotePropertyName $script:SIHeartbeatFields.UpdateRingSourceField -NotePropertyValue $rsrc }
+    $out
 }
 
 function Get-SIHeartbeatUpdateSignal {
@@ -2659,6 +2757,7 @@ function Add-SIHeartbeatUpdateSignal {
     if ($null -eq $Signal) { return $Update }
     $o = [ordered]@{}
     foreach ($n in @($script:SIHeartbeatFields.Fields.Update)) { $o[$n] = $Update.$n }
+    if ($Update.PSObject.Properties[$script:SIHeartbeatFields.UpdateRingSourceField]) { $o[$script:SIHeartbeatFields.UpdateRingSourceField] = $Update.($script:SIHeartbeatFields.UpdateRingSourceField) }
     $o[$script:SIHeartbeatFields.UpdateSignalField] = $Signal
     [pscustomobject]$o
 }
@@ -2671,6 +2770,7 @@ function Add-SIHeartbeatUpdateRunningImages {
     if (-not $imgs.Count) { return $Update }
     $o = [ordered]@{}
     foreach ($n in @($script:SIHeartbeatFields.Fields.Update)) { $o[$n] = $Update.$n }
+    if ($Update.PSObject.Properties[$script:SIHeartbeatFields.UpdateRingSourceField]) { $o[$script:SIHeartbeatFields.UpdateRingSourceField] = $Update.($script:SIHeartbeatFields.UpdateRingSourceField) }
     if ($Update.PSObject.Properties[$script:SIHeartbeatFields.UpdateSignalField]) { $o[$script:SIHeartbeatFields.UpdateSignalField] = $Update.($script:SIHeartbeatFields.UpdateSignalField) }
     $o[$script:SIHeartbeatFields.UpdateRunningImagesField] = [object[]]$imgs
     [pscustomobject]$o
@@ -2861,8 +2961,9 @@ function Get-SIHeartbeatMail {
         lastErrorCode = the class of the newest failure (that failed send, or the newest unsent outbox mail's error);
         restriction from cfg.InstallState 'MailRestriction' (+ an Exchange administrator's attestation); queued = mails
         waiting to go out (sign-in mails only for a day -- older ones are never sent). $null when nothing is known.
+        #1568: + sender / mode / drift (Get-SIHeartbeatMailOneSender) from -Sender (the one sender) and -ModeSetting (SI_Mail_Mode).
     #>
-    param([object[]]$Rows, [AllowNull()][object[]]$ArmJobs)
+    param([object[]]$Rows, [AllowNull()][object[]]$ArmJobs, [AllowNull()][AllowEmptyString()][string]$Sender, [AllowNull()][AllowEmptyString()][string]$ModeSetting)
     $c = $script:SIHeartbeatFields
     $v = @{}
     if ($null -ne $ArmJobs) { $v.mailJob = $(if (@($ArmJobs | Where-Object { $_ -and $_.Name -eq $c.MailJob }).Count) { 'present' } else { 'missing' }) }
@@ -2909,7 +3010,63 @@ function Get-SIHeartbeatMail {
     # restriction is REQUIRED by Invardia's validator (verified | not-verified | failed): a null / missing one drops the whole
     # Mail field there (live 2026-10-17: Detail.Dropped = Mail.restriction). Unknown = not verified.
     if (-not $v.ContainsKey('restriction') -or -not "$($v.restriction)".Trim()) { $v.restriction = 'not-verified' }
-    New-SIHeartbeatOrdered -Names $c.Fields.Mail -Values $v
+    $o = New-SIHeartbeatOrdered -Names $c.Fields.Mail -Values $v
+    # #1568 (framework ONE-SENDER-1 D): sender / mode / drift after the six, each only when known
+    $one = Get-SIHeartbeatMailOneSender -Sender $Sender -ModeSetting $ModeSetting -LastSentJson $(if (& $stateRow 'MailLastSent') { & $state 'MailLastSent' } else { '' }) -RestrictionJson (& $state 'MailRestriction')
+    foreach ($k in @($c.MailOneSenderFields)) { if ($one.Contains($k)) { $o | Add-Member -NotePropertyName $k -NotePropertyValue $one[$k] } }
+    $o
+}
+
+function Get-SIHeartbeatMailOneSender {
+    <#
+        PURE (#1568, framework ONE-SENDER-1 D + A1; the same three keys PIM sends, PIM-Uplink.ps1). Returns an ordered
+        dictionary with the KNOWN ones of:
+          sender  the install's ONE sender -- -Sender (SI_Mail_From, the one key; Resolve-SIHeartbeatMailSender), when it is a
+                  mail address
+          mode    graph (SI_Mail_Mode sharedMailbox) | smtp -- the setting, else the mode the newest send recorded
+          drift   true = the newest send (cfg.InstallState 'MailLastSent' .from, recorded by the one transport since 3.1.83) went
+                  out from ANOTHER address than the sender, or the send right was last checked on another mailbox
+                  (cfg.InstallState 'MailRestriction' .mailbox, graph only); false = what could be compared is the sender;
+                  left out when nothing could be compared (no sender, or no record names an address)
+        Addresses are compared case-insensitively. Never a recipient, never a user name.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Sender, [AllowNull()][AllowEmptyString()][string]$ModeSetting,
+          [AllowNull()][AllowEmptyString()][string]$LastSentJson, [AllowNull()][AllowEmptyString()][string]$RestrictionJson)
+    $c = $script:SIHeartbeatFields
+    $o = [ordered]@{}
+    $s = "$Sender".Trim()
+    if ($s -cmatch $c.MailSenderPattern) { $o.sender = $s } else { $s = '' }
+    $rec = $null; if ("$LastSentJson".Trim()) { try { $rec = $LastSentJson | ConvertFrom-Json -ErrorAction Stop } catch { $rec = $null } }
+    $toMode = { param($m) switch -Regex ("$m".Trim()) { '^(?i)sharedMailbox$|^(?i)graph$' { 'graph' } '^(?i)smtp$' { 'smtp' } default { '' } } }
+    $mode = & $toMode $ModeSetting
+    if (-not $mode -and $rec -and $rec.PSObject.Properties['mode']) { $mode = & $toMode $rec.mode }
+    if ($mode) { $o.mode = $mode }
+    if ($s) {
+        $seen = New-Object System.Collections.Generic.List[string]
+        if ($rec -and $rec.PSObject.Properties['from'] -and "$($rec.from)".Trim()) { $seen.Add("$($rec.from)".Trim()) }
+        if ($mode -ne 'smtp' -and "$RestrictionJson".Trim()) {
+            try { $r = $RestrictionJson | ConvertFrom-Json -ErrorAction Stop; if ($r.PSObject.Properties['mailbox'] -and "$($r.mailbox)".Trim()) { $seen.Add("$($r.mailbox)".Trim()) } } catch { }
+        }
+        if ($seen.Count) { $o.drift = [bool](@($seen | Where-Object { $_ -ine $s }).Count) }
+    }
+    $o
+}
+
+function Resolve-SIHeartbeatMailSender {
+    <#
+        PURE (#1568). The install's one sender as the mail transport resolves it (Get-SIMailSettings, SI-MailTransport.ps1):
+        SI_Mail_From, else -- SMTP only -- the legacy SMTPFrom / MailFrom, until the one-time move (ONE-SENDER-1 A) has filled
+        SI_Mail_From. 3.1.83 review: never SMTPUser (a sign-in name, often a person's: personal data, not a sender), and
+        with -Mode sharedMailbox / graph ONLY SI_Mail_From (the Graph sender is that mailbox; a legacy SMTP From is not it).
+        -Globals (tests) else the job's $global: values. '' = none.
+    #>
+    param([System.Collections.IDictionary]$Globals, [AllowNull()][AllowEmptyString()][string]$Mode = '')
+    $names = if ("$Mode".Trim() -match '^(?i)(sharedMailbox|graph)$') { @('SI_Mail_From') } else { @('SI_Mail_From', 'SMTPFrom', 'MailFrom') }
+    foreach ($n in $names) {
+        $v = if ($Globals) { $Globals[$n] } else { Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
+        if ("$v".Trim()) { return "$v".Trim() }
+    }
+    ''
 }
 
 function Get-SIHeartbeatLinkedFindingsHours {
@@ -3590,6 +3747,38 @@ function Get-SIHeartbeatWebAppNames {
     $out.ToArray()
 }
 
+function Get-SIHeartbeatSignIn {
+    <#
+        PURE (#1567, framework HEARTBEAT-FIELDS SignIn, 12.11g CR7 -- the SAME rule PIM (PIM-BuiltinAuth.ps1 Get-PimSignInLayer)
+        and EPS (EPS-Uplink.ps1 Get-EpsUplinkSignInLayer) use): the web app's sign-in layer, read from the RUNNING app, never a
+        config file. -WebApp = its ARM record (a containerApps list item); -AuthConfig = its authConfigs/current answer ($null =
+        none); -AuthRead = that read was answered (200, or 404 = never configured).
+          a container named signin-front                 -> { layer signin-front, version = its image tag up to the first '-'
+                                                             (signin-front:1.2.1-src-<hash> -> 1.2.1; not a version = left out) }
+          else authConfigs/current platform.enabled true -> { layer easyauth }
+          else, the auth read answered                   -> { layer none }   (an OPEN web app is reported, never left out)
+        $null (the field is LEFT OUT) = no web app record, or the auth read did not answer.
+    #>
+    param($WebApp, $AuthConfig, [bool]$AuthRead)
+    if ($null -eq $WebApp -or $WebApp -is [string]) { return $null }
+    $cs = @()
+    try { $cs = @($WebApp.properties.template.containers | Where-Object { $_ }) } catch { $cs = @() }
+    $front = @($cs | Where-Object { [string]$_.name -ieq [string]$script:SIHeartbeatFields.SignInFrontContainer })[0]
+    if ($front) {
+        $o = [ordered]@{ layer = 'signin-front' }
+        $img = [string]$front.image
+        $tag = if ($img -match ':([^:/@]+)$') { $Matches[1] } else { '' }
+        $ver = ($tag -split '-', 2)[0]
+        if ($ver -cmatch '^\d{1,4}(\.\d{1,6}){1,3}$') { $o.version = $ver }
+        return [pscustomobject]$o
+    }
+    $en = $false
+    try { if ($AuthConfig -and $AuthConfig.properties -and $AuthConfig.properties.platform) { $en = ($AuthConfig.properties.platform.enabled -eq $true) } } catch { $en = $false }
+    if ($en) { return [pscustomobject][ordered]@{ layer = 'easyauth' } }
+    if ($AuthRead) { return [pscustomobject][ordered]@{ layer = 'none' } }
+    $null
+}
+
 function Find-SIHeartbeatWebApp {
     <# PURE (#1548). The web app among -Apps (a containerApps list): the first of -Names (in order) that an app carries; $null = none. #>
     param([object[]]$Apps = @(), [string[]]$Names = @())
@@ -3618,14 +3807,34 @@ function Resolve-SIHeartbeatSizingLiveRead {
     $true
 }
 
+function Test-SIHeartbeatHttpNotFound {
+    <# PURE (3.1.83 review). $true only for an HTTP 404 of the resource itself (Invoke-SIAzRestRequest's "HTTP Status: 404"),
+       never a 404 whose code names a missing subscription / resource group / parent, never a "not found" word alone. #>
+    param([AllowEmptyString()][string]$Message)
+    [bool]("$Message" -match '(?i)\bHTTP Status: 404\b' -and "$Message" -notmatch '(?i)\b(Subscription|ResourceGroup|ParentResource)NotFound\b')
+}
+
 function New-SIHeartbeatSizingReader {
     <#
         #1548 review 1/2. The Sizing block's ARM reader: { param($Path) } -> the parsed page, through ONE short call --
         Invoke-SIAzRestRequest -MaxAttempts 1 (a transient answer throws at once: no Retry-After wait, no retry)
         -TimeoutSec SizingArmTimeoutSec. $null when Invoke-SIAzRestRequest is not loaded: the caller then SKIPS the live read
         (review 3: never the long default reader) and says so.
+        3.1.83 review: the SignIn reads use it too (the same list page); -AllowNotFound = the reader of the web app's
+        authConfigs/current, where a 404 = $null (a sign-in setting the web app never had). No GetNewClosure (a closure's
+        module cannot see the functions the job dot-sourced).
     #>
+    param([switch]$AllowNotFound)
     if (-not (Get-Command -Name Invoke-SIAzRestRequest -ErrorAction SilentlyContinue)) { return $null }
+    if ($AllowNotFound) {
+        return {
+            param($P)
+            $u = if ("$P" -match '^https://') { [string]$P } else { 'https://management.azure.com' + $P }
+            $r = Invoke-SIAzRestRequest -Method GET -Uri $u -AllowNotFound -MaxAttempts 1 -TimeoutSec ([int]$script:SIHeartbeatFields.SizingArmTimeoutSec) -What 'the web app''s sign-in setting (SignIn)'
+            if (-not $r -or [string]::IsNullOrWhiteSpace([string]$r.Content)) { return $null }
+            $r.Content | ConvertFrom-Json
+        }
+    }
     {
         param($P)
         $u = if ("$P" -match '^https://') { [string]$P } else { 'https://management.azure.com' + $P }
@@ -3859,7 +4068,12 @@ function New-SIHeartbeatFields {
           [switch]$ReadRevisionsInTest,
           # ScopedDirectory (Invardia 2026-12-05): the scoped directory read's completeness (the test seam -- default:
           # Get-SIDirectoryScopedCompleteness through -CfgInvoke and -DataInvoke, read only; never in a test session)
-          $ScopedDirectory)
+          $ScopedDirectory,
+          # #1568 (ONE-SENDER-1 D): the install's one sender and SI_Mail_Mode (the test seams -- default: the job's settings)
+          [AllowNull()][AllowEmptyString()][string]$MailSender = '__read__', [AllowNull()][AllowEmptyString()][string]$MailMode = '__read__',
+          # #1567 SignIn: the web app's ARM record, its authConfigs/current answer and whether that read answered (the test
+          # seams -- default: the containerApps page this tick read + ONE authConfigs GET through -Arm; never in a test session)
+          $SignInWebApp, $SignInAuth, [bool]$SignInAuthRead)
     $out = [ordered]@{}
     $problems = New-Object System.Collections.Generic.List[string]
     try {
@@ -3926,6 +4140,8 @@ function New-SIHeartbeatFields {
         $hasRunningImages = $PSBoundParameters.ContainsKey('RunningImages')
         $hasRevisions = $PSBoundParameters.ContainsKey('Revisions')
         $hasSizingWebApp = $PSBoundParameters.ContainsKey('SizingWebApp')
+        # #1567: the SignIn seam, read here (a builder's own $PSBoundParameters is the scriptblock's, never this function's)
+        $hasSignInWebApp = $PSBoundParameters.ContainsKey('SignInWebApp')
         # the security scores' permission state, as the Counts read left it (si-perm-1004)
         if (-not $PSBoundParameters.ContainsKey('ScoreState') -and (Get-Command -Name Get-SISecurityScoreState -ErrorAction SilentlyContinue)) {
             try { $ScoreState = Get-SISecurityScoreState } catch { $ScoreState = $null }
@@ -4159,7 +4375,11 @@ function New-SIHeartbeatFields {
                     } catch { $problems.Add(('the revisions could not be read ({0}) -- Update goes without them' -f $_.Exception.Message)) }
                 }
                 $uv }
-            Mail     = { if ($null -ne $CfgRows -or $null -ne $armJobs) { Get-SIHeartbeatMail -Rows @($CfgRows) -ArmJobs $armJobs } }
+            Mail     = {
+                if ($null -eq $CfgRows -and $null -eq $armJobs) { return }
+                $mm = if ("$MailMode" -ne '__read__') { $MailMode } else { [string](Get-Variable -Name 'SI_Mail_Mode' -Scope Global -ValueOnly -ErrorAction SilentlyContinue) }
+                $ms = if ("$MailSender" -ne '__read__') { $MailSender } else { Resolve-SIHeartbeatMailSender -Mode $mm }
+                Get-SIHeartbeatMail -Rows @($CfgRows) -ArmJobs $armJobs -Sender $ms -ModeSetting $mm }
             Warnings = {
                 # the shown run's copies (the data database, one key read); a read that fails says nothing
                 $CopyRows = & $readCopy
@@ -4307,6 +4527,39 @@ function New-SIHeartbeatFields {
                 $sz = Get-SIHeartbeatSizing -Rows @($CfgRows) -WebApp $wa -WebAppNames $names -ConfigSetting $cfgSet -EnvSetting $envSet -NowUtc $NowUtc -LeftOut $szLeft
                 if ($szLeft.Count) { $problems.Add(('Sizing has room for {0} items within {1} bytes -- {2} item(s) not in it, the jobs last in the order first (the web app, the databases and the other apps go before any job)' -f [int]$c.MaxSizingItems, [int]$c.SizingSendBytes, $szLeft[0])) }
                 $sz }
+            # #1567 SignIn (framework HEARTBEAT-FIELDS, 12.11g CR7): the web app's sign-in layer from the RUNNING app -- the
+            # containerApps page this tick already read (Update / Sizing; else ONE list), the web app by its names; only without
+            # a signin-front container ONE authConfigs/current GET (404 = never configured = read). Not read = left out.
+            SignIn = {
+                $wa = $null; $auth = $null; $authRead = $false
+                # 3.1.83 review: the SHORT reader (New-SIHeartbeatSizingReader: one attempt, 20 s), never the long default
+                # $Arm; the authConfigs read with -AllowNotFound (404 = $null = never configured). A caller's own -Arm
+                # (a test, a seam) is used as it is: there only an HTTP 404 (never "SubscriptionNotFound" and the like) counts.
+                $siReader = if ($armBound) { $Arm } else { New-SIHeartbeatSizingReader }
+                $siAuthReader = if ($armBound) { $Arm } else { New-SIHeartbeatSizingReader -AllowNotFound }
+                if ($hasSignInWebApp) { $wa = $SignInWebApp; $auth = $SignInAuth; $authRead = $SignInAuthRead }
+                elseif (-not ($siReader -and $siAuthReader) -and $scope.Sub -and $scope.Rg -and ($armBound -or -not $testSession)) {
+                    # round 2: no short reader (the REST client is not loaded) = no read, SAID -- never the long default reader
+                    $problems.Add('the short reader for the web app is not loaded -- SignIn is left out')
+                }
+                elseif ($siReader -and $siAuthReader -and $scope.Sub -and $scope.Rg -and ($armBound -or -not $testSession)) {
+                    $path = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/containerApps?api-version={2}' -f $scope.Sub, $scope.Rg, $c.ArmJobsApi
+                    $apps = New-Object System.Collections.Generic.List[object]
+                    $next = $path; $pg = 0
+                    while ($next -and $pg -lt [int]$c.SizingArmPages) {
+                        $pg++
+                        $page = if ($hbArmCache.ContainsKey($next)) { $hbArmCache[$next] } else { $v = & $siReader $next; $hbArmCache[$next] = $v; $v }
+                        if ($null -eq $page) { break }
+                        foreach ($a in @($page.value)) { if ($null -ne $a) { $apps.Add($a) } }
+                        $next = if ($page.PSObject.Properties['nextLink'] -and "$($page.nextLink)".Trim()) { [string]$page.nextLink } else { '' }
+                    }
+                    $wa = Find-SIHeartbeatWebApp -Apps $apps.ToArray() -Names @(Get-SIHeartbeatWebAppNames)
+                    if ($wa -and -not @(@($wa.properties.template.containers) | Where-Object { $_ -and [string]$_.name -ieq [string]$c.SignInFrontContainer }).Count) {
+                        try { $auth = & $siAuthReader ('{0}/authConfigs/current?api-version={1}' -f [string]$wa.id, $c.ArmAuthConfigApi); $authRead = $true }
+                        catch { if (Test-SIHeartbeatHttpNotFound -Message "$($_.Exception.Message)") { $authRead = $true } else { $problems.Add(('the web app''s sign-in setting could not be read ({0}) -- SignIn is left out' -f $_.Exception.Message)) } }
+                    }
+                }
+                Get-SIHeartbeatSignIn -WebApp $wa -AuthConfig $auth -AuthRead $authRead }
         }
         foreach ($n in $c.Names) {
             if (-not $on[$n]) { continue }

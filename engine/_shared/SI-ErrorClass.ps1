@@ -72,6 +72,10 @@ function Get-SIErrorClassesState {
     # framework UPDATE-NOW point 7 + 8.16 (Invardia 2026-11-30): the pipeline run a FORCED update cancelled (Outcome warning,
     # never failed; Invardia believes it while a force order for the install is live). Set by the cancel, never from a text.
     'force-cancelled',
+    # 3.1.83: a pipeline step whose own job failed (its execution ended failed) and nothing names why -- no run log, a log
+    # with no error line, or one whose error no rule recognises. SecurityInsight's own to find (product-defect, a ticket,
+    # catalogue code si-flow-1208). Set by the pipeline's step report (Get-SIJobFlowStepFailure), never derived from a text.
+    'step-unclassified',
     'unknown'
 ) }
     , $script:SIErrorClasses
@@ -349,6 +353,10 @@ function Get-SIErrorClass {
     if (-not $svc -and $Service) { $svc = $Service.ToLowerInvariant() }
 
     # ---- the run's own configuration ----------------------------------------------------------------------------------
+    # 3.1.83 (a ring-2 install 2026-12-05/06: Risk Analysis Detailed died at its mail pre-flight and the run report said
+    # 'unknown'): mail switched on but not set up -- Invoke-RiskAnalysis.ps1's "MAIL PRE-FLIGHT FAILED" / "SMTP PRE-FLIGHT
+    # FAILED". The install's configuration (its words name a mailbox / server that may read like anything else): first here
+    if ($t -match '(?i)\b(MAIL|SMTP) PRE-FLIGHT FAILED\b') { return 'config-missing' }
     if ($t -match '(?i)SecurityInsight Pro: .*settings database|in the settings database are not valid|settings documents could not be prepared') { return 'settings-error' }
     if ($t -match '(?i)\blicen[cs]e\b.*\b(invalid|not valid|expired|signature verification FAILED|tampered|no entitlement|not readable|could not be read|does not include feature|names no SecurityInsight Pro edition|does not list it)\b|no \.(pimlicense|silicense|aitlicense)|not an AutomateIT licence|signature verification FAILED.*licensing key') { return 'licence-invalid' }
 
@@ -421,6 +429,10 @@ function Get-SIErrorClass {
     # on the server", "ExecuteRemoteSubQuery failure ... Unavailable") -- the platform's, never a query defect. Only here,
     # never in Get-SITransientKind: what is retried in-run stays exactly what it was.
     if ($t -match (Get-SIOwnWarningPatternsState).LogAnalyticsServerSide) { return 'platform-5xx' }
+    # 3.1.83: a step's job that Azure stopped at the job's OWN run limit -- the pipeline's own sentence on the step record
+    # ("... it ran until its job's own run limit (N minutes)", "... was stopped at its run limit ...", SI-JobFlow.ps1): the
+    # platform's time limit, never an unrecognised failure (it was reported as one, si-flow-1208)
+    if ($t -match "(?i)\bran until its job's own run limit\b|\bwas stopped at its run limit\b") { return 'platform-timeout' }
 
     # ---- SecurityInsight's OWN warning sentences: they classify only a text nothing above recognised (a real failure named
     # in the same text always wins -- first match wins) -------------------------------------------------------------------

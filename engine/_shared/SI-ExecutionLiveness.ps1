@@ -50,7 +50,7 @@ function Get-SIExecutionLivenessContract {
         # #1406: the release script's run beat (setup\_shared\SI-UpdateSqlBeat.ps1) -- the update is changing the install
         UpdaterRunLock        = 'updater-run'
         EndedGraceMinutes     = 10
-        StopApi               = '2024-03-01'
+        StopApi               = '2025-07-01'
         UpdaterHolderPrefix   = 'caj-si-updater:'
         ActionTextMax         = 500
     }

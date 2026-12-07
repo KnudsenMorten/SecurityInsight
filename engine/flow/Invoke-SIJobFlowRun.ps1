@@ -573,14 +573,49 @@ if ($Cancel) {
             & $say 'INFO' ('the run record of the run the forced update cancelled: {0}{1}' -f $fc.Status, $(if ($fc.PSObject.Properties['Reason'] -and "$($fc.Reason)".Trim()) { ' -- ' + $fc.Reason } else { '' }))
         } catch { & $say 'WARN' ('the run record of the run the forced update cancelled was not sent ({0})' -f $_.Exception.Message) }
     }
+    # #1567 HB-EDGE-1 (3.1.83 review round 2): a CANCELLED run (a person's cancel or a forced update's) ends here, before the
+    # edge block below -- its run-end heartbeat goes from here, so Invardia's Pipeline shows the cancel at once. Container only,
+    # the short seam (Start-SIHeartbeatEdge without -Arm: one attempt, 20 s, no busy-retry); never fails the cancel.
+    if ($cx.Outcome -eq 'Cancelled' -and $HostKind -eq 'Container' -and $armSeams -and "$($armSeams.Base)".Trim()) {
+        try {
+            if (-not (Get-Command -Name Start-SIHeartbeatEdge -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
+            $cxEdge = Start-SIHeartbeatEdge -Base ([string]$armSeams.Base) -Edge 'run-end' -FlowRunId ([string]$cx.FlowRunId)
+            if ($cxEdge.Started) { & $say 'INFO' ('Invardia support link: the heartbeat at the cancelled run''s end was started ({0})' -f $cxEdge.Execution) }
+            elseif ($cxEdge.Why) { & $say 'WARN' ('Invardia support link: the heartbeat at the cancelled run''s end could not be started ({0}) -- the half-hourly heartbeat goes on' -f $cxEdge.Why) }
+        } catch { & $say 'WARN' ('Invardia support link: the heartbeat at the cancelled run''s end could not be started ({0}) -- the half-hourly heartbeat goes on' -f $_.Exception.Message) }
+    }
     exit $(if (@($cx.StopFailed).Count) { 1 } else { 0 })
 }
 
 # ---- run health (every edition): one row per step and one per run ----
 $rh = Join-Path $siRoot 'engine/asset-profiling/shared/Send-SIRunHealthRow.ps1'
 if (-not (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $rh)) { try { . $rh } catch { & $say 'WARN' ('run health is not recorded: {0}' -f $_.Exception.Message) } }
+# ---- #1567 HB-EDGE-1 (framework HEARTBEAT-FIELDS): a heartbeat when a run STARTS and one when it ENDS -- the runner starts ONE
+# extra execution of caj-si-heartbeat (SI_HEARTBEAT_EXTRA = run-start | run-end; Start-SIHeartbeatEdge), so Invardia's Pipeline
+# is never half an hour old around a run's edge. Container only (the VM has no heartbeat job); at most one per run and edge in
+# this process; a start that fails is said once and never touches the run. The names are prefixed: this block is called from
+# inside Invoke-SIJobFlow / Invoke-SIPipelineDrain, whose own variables it would see first.
+# 3.1.83 review: the two ARM calls are SHORT (Start-SIHeartbeatEdge without -Arm = Invoke-SIHeartbeatEdgeArm: one attempt,
+# 20 seconds, no busy-retry) -- never the runner's long ARM seam inside a customer's run. A CANCELLED run ($Cancel, above: a
+# person's cancel or a forced update's) ends before this block and sends its run-end heartbeat from the cancel branch.
+$siEdgeOn = $false; $siEdgeBase = ''; $siEdgeSent = @{}; $siEdgeSay = $say
+if ($HostKind -eq 'Container' -and $armSeams -and "$($armSeams.Base)".Trim()) {
+    try {
+        if (-not (Get-Command -Name Start-SIHeartbeatEdge -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
+        $siEdgeBase = [string]$armSeams.Base; $siEdgeOn = $true
+    } catch { & $say 'WARN' ('the heartbeat at a run''s start and end is not sent from this runner ({0}) -- the half-hourly heartbeat goes on' -f $_.Exception.Message) }
+}
+$siRunEdge = {
+    param([string]$SiEdge, [string]$SiEdgeRunId)
+    if (-not $siEdgeOn -or -not (Get-Command -Name Start-SIHeartbeatEdge -ErrorAction SilentlyContinue)) { return }
+    $siEdgeR = Start-SIHeartbeatEdge -Base $siEdgeBase -Edge $SiEdge -FlowRunId $SiEdgeRunId -Sent $siEdgeSent
+    if ($siEdgeR.Started) { & $siEdgeSay 'INFO' ('Invardia support link: the heartbeat at the run''s {0} was started ({1})' -f $(if ($SiEdge -eq 'run-start') { 'start' } else { 'end' }), $siEdgeR.Execution) }
+    elseif ($siEdgeR.Why -and $siEdgeR.Why -ne 'sent already for this run' -and -not $siEdgeSent.Contains('said')) { $siEdgeSent['said'] = $true; & $siEdgeSay 'WARN' ('Invardia support link: the heartbeat at the run''s edge could not be started ({0}) -- the half-hourly heartbeat goes on' -f $siEdgeR.Why) }
+}
 $onStep = {
     param($State, $StepRec, $Phase)
+    # #1567 HB-EDGE-1: the run's FIRST step starting = the run started (a resumed run: its first step in this process)
+    if ($Phase -eq 'Start' -and $State -and "$($State.FlowRunId)".Trim()) { try { & $siRunEdge 'run-start' ([string]$State.FlowRunId) } catch { } }
     if (-not (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue)) { return }
     $ctx = [pscustomobject]@{ RunId = $State.FlowRunId; Engine = ('flow:{0}' -f $StepRec.Job); ShardIndex = [int]$StepRec.Order; ShardCount = @($State.Steps).Count
                               CollectionTime = $State.StartedUtc; StartedAt = $(if ($StepRec.StartedUtc) { $StepRec.StartedUtc } else { [datetime]::UtcNow }) }
@@ -706,6 +741,9 @@ $pipeRunOne = {
     $pipeBeat = New-SIPipelineLockBeat -Control $control -Holder $lockHolder -FlowRunId ([string]$pipeResult.FlowRunId) -What ('publishing run {0}' -f $pipeResult.FlowRunId) -Log $say
     $null = & $pipeBeat
     if ($publishSql) { $null = Invoke-SIDataPublishRun -Invoke $publishSql -State $pipeResult -Map (Get-SIJobFlowMap) -Previous $PipePrev -SolutionVersion $siVersion -Log $say -Beat $pipeBeat -SkipCopyCatchUp }
+    # #1567 HB-EDGE-1: the run record is closed, the lock beaten and the run published -- the heartbeat at the run's END goes
+    # now (3.1.83 review: after the beat and the publish, so Invardia hears the published run; two short calls, <= 40 s)
+    try { & $siRunEdge 'run-end' ([string]$pipeResult.FlowRunId) } catch { }
     # 2026-11-05 STATISTICS KEPT FRESH: ONE refresh after the run, ONLY AFTER the publish and its copies (Invardia, framework owner)
     # -- in the wake-up's upkeep now. An update that waits for THIS run goes first (#1129): the updater is started and the upkeep
     # is left to the next wake-up.
@@ -737,6 +775,9 @@ $pipeRunOne = {
             $pipeFail = Get-SIJobFlowStepFailure -Step $pipeBad[0] -LogLines $(if ($pipeLog) { @($pipeLog.Lines) } else { $null })
             $pipeCtx | Add-Member -NotePropertyName FailedStepError -NotePropertyValue ([string]$pipeFail.Text) -Force
             $pipeCtx | Add-Member -NotePropertyName FailedStepErrorClass -NotePropertyValue ([string]$pipeFail.ErrorClass) -Force
+            # 3.1.83: a step failure with its own catalogue code (si-flow-1208 / 1209 / 1210) -- the run record carries it as ONE
+            # Reports[] item (Send-SITelemetryRunEnd, FailureCode -- as the forced cancel's si-flow-1207)
+            if ($pipeFail.PSObject.Properties['Code'] -and "$($pipeFail.Code)".Trim()) { $pipeCtx | Add-Member -NotePropertyName FailureCode -NotePropertyValue ([string]$pipeFail.Code) -Force }
             $pipeStepLine = 'step {0} failed ({1}): {2}; ' -f $pipeFail.Step, $pipeFail.ErrorClass, (($pipeFail.Text -split "`n")[0])
             # #850: the step's own cause (an out-of-memory, a timeout ...) goes on the STEP's run record too, so run health and
             # Operations > Jobs say why -- not only "the execution ended failed". Never fails the run.

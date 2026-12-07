@@ -526,7 +526,9 @@ function Get-SIInstallProConfigSettings {
     }
     if ($Ctx.Facts['webAppId']) { $s['SI_Management_AppId'] = [string]$Ctx.Facts['webAppId'] }
     # #417: the update ring the install follows (the wizard's updateRing; none = 3), and the updater job once it exists
-    $s['SI_UpdateRing'] = Get-SIInstallUpdateRing -Values $Ctx.Values
+    # INSTALL-1 point 4: only a KNOWN ring is written (given, on record, or read and none = 3); not read yet / not readable = none
+    $ringNow = Get-SIInstallUpdateRing -Ctx $Ctx
+    if ($null -ne $ringNow) { $s['SI_UpdateRing'] = $ringNow }
     if ($Ctx.Facts['updaterJob']) { $s['SI_Bootstrap_UpdaterJob'] = [string]$Ctx.Facts['updaterJob'] }
     # framework PRO-COMMUNITY-SAME (opt-in, owner 2026-11-11): "Connect this install to Invardia: health reports + updates on
     # request" -- ON for a Pro install (its licence is the agreement), for a Community install only when the answers say yes
@@ -539,22 +541,105 @@ function Get-SIInstallProConfigSettings {
 }
 
 function Get-SIInstallUpdateRing {
-    <# PURE. #417: the release ring this install follows -- the wizard's updateRing (1, 2 or 3); no answer = 3 (broad). #>
-    param([Parameter(Mandatory)][System.Collections.IDictionary]$Values)
+    <#
+        PURE apart from reading -Ctx. #417 + framework INSTALL-1 point 4 (changed 2026-12-06: "-UpdateRing has no literal
+        default"): the release ring this install run records --
+          1. the updateRing GIVEN for this run (-UpdateRing / config.json; the Pro launcher passes the ring Invardia has on
+             record for the installation), else
+          2. the ring the install already has ON RECORD in its own database (Read-SIInstallRecordedRing, kept for THIS run
+             only in Ctx.Cache['recordedRing']) -- a RE-RUN never resets an existing ring, else
+          3. ring 3 (broad) -- ONLY when that read SUCCEEDED and found nothing (a new install).
+        $null = NOT KNOWN: the read was not done yet, or it FAILED -- then NO ring is written anywhere (the caller skips the
+        ring record and the configuration's ring; the updater job gets none and uses the ring on record).
+        -Values alone (no -Ctx): the answer in -Values, else 3 (the older call shape).
+    #>
+    param([System.Collections.IDictionary]$Values, $Ctx)
+    if ($Ctx) {
+        $Values = $Ctx.Values
+        $given = @($Ctx.Explicit) -contains 'updateRing' -and $Values -and "$($Values['updateRing'])".Trim()
+        if ($given) { return [int]$Values['updateRing'] }
+        $c = $null; if ($Ctx.Cache -and $Ctx.Cache.Contains('recordedRing')) { $c = "$($Ctx.Cache['recordedRing'])".Trim() }
+        if ($null -eq $c -or $c -eq 'failed') { return $null }
+        if ($c -match '^[0-3]$') { return [int]$c }
+        return 3
+    }
+    if (-not $Values) { return 3 }
     $r = $Values['updateRing']
     if ($null -eq $r -or "$r".Trim() -eq '') { return 3 }
     [int]$r
+}
+
+function ConvertFrom-SIInstallRecordedRingText {
+    <# PURE. The database's answer of Get-SIInstallRecordedRingSql -> 0..3, or $null: 'R|<cfg.InstallState Ring JSON>' (the
+       ring on record, { "ring": n, ... }) or 'S|<SI_UpdateRing ValueJson>' (the admin's setting). #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $t = "$Text".Trim()
+    if ($t -notmatch '^(?<k>[RS])\|(?<v>.*)$') { return $null }
+    $v = $Matches['v']; $o = $null
+    try { $o = $v | ConvertFrom-Json -ErrorAction Stop } catch { $o = $v }
+    if ($Matches['k'] -eq 'R') { if ($o -and $o.PSObject.Properties['ring']) { $o = $o.ring } else { return $null } }
+    $s = "$o".Trim().ToLowerInvariant() -replace '^(ring\s*|r)', ''
+    if ($s -match '^[0-3]$') { return [int]$s }
+    $null
+}
+
+function Get-SIInstallRecordedRingSql {
+    <# The install's ring on record, in ONE scalar: the cfg.InstallState 'Ring' row first (what the install / its updater
+       recorded), else the admin's SI_UpdateRing setting; NULL when neither (a new database). Reads only. #>
+    @'
+SET NOCOUNT ON;
+DECLARE @r nvarchar(max) = NULL;
+IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT TOP (1) @r = N'R|' + Value FROM cfg.InstallState WHERE Name = N'Ring';
+IF @r IS NULL AND OBJECT_ID('cfg.Setting') IS NOT NULL SELECT TOP (1) @r = N'S|' + ValueJson FROM cfg.Setting WHERE Name = N'SI_UpdateRing' AND Scope = N'solution';
+SELECT @r;
+'@
+}
+
+function Read-SIInstallRecordedRing {
+    <#
+        Framework INSTALL-1 point 4 (2026-12-06): the ring this install already has on record, read from its own Pro database
+        (Get-SIInstallRecordedRingSql) as the person installing (inside Use-SIInstallUserSqlToken -- also for an install
+        that runs as an application) and kept for THIS RUN ONLY in Ctx.Cache['recordedRing'] (never in the saved state: a
+        -Resume reads it again, so a ring changed in between is followed): '0'-'3' = on record, '' = read and nothing on
+        record (ring 3), 'failed' = NOT read -- then no ring is written in this run (Get-SIInstallUpdateRing answers $null),
+        said once -- except on a database THIS run created (a first install: nothing can be on record, ring 3). Not read when -UpdateRing was given. -Query { param($Sql) } -> the scalar (tests). Never throws. Returns
+        the ring on record or $null.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [scriptblock]$Query)
+    if (@($Ctx.Explicit) -contains 'updateRing' -and $Ctx.Values -and "$($Ctx.Values['updateRing'])".Trim()) { return $null }
+    if (-not $Ctx.Cache) { $Ctx.Cache = [ordered]@{} }
+    if ($Ctx.Cache.Contains('recordedRing')) { $k = "$($Ctx.Cache['recordedRing'])".Trim(); if ($k -match '^[0-3]$') { return [int]$k } else { return $null } }
+    $ring = $null
+    try {
+        if (-not $Query) { $Query = { param($Sql) Use-SIInstallUserSqlToken -Ctx $Ctx -Action { Invoke-SIInstallSql -Ctx $Ctx -Server (Get-SIInstallSqlFqdn -Ctx $Ctx) -Database $script:SIInstallProDatabase -Mode 'scalar' -Query $Sql } } }
+        $ring = ConvertFrom-SIInstallRecordedRingText -Text ([string](@(& $Query (Get-SIInstallRecordedRingSql)) | Select-Object -Last 1))
+        $Ctx.Cache['recordedRing'] = $(if ($null -ne $ring) { [string]$ring } else { '' })
+    } catch {
+        $ring = $null
+        if ($Ctx.Cache['sqlServerCreatedThisRun']) {
+            # a database this very run created cannot hold another ring: nothing on record (ring 3), as a read that found none
+            $Ctx.Cache['recordedRing'] = ''
+        } else {
+            $Ctx.Cache['recordedRing'] = 'failed'
+            Write-SIInstallConsole -Ctx $Ctx -Text ('The update ring on record could not be read ({0}) -- this run writes NO update ring: the install keeps the ring it has. To set one: setup\Set-SIInstallRing.ps1 -Ring <1-3>, or run the install again with -UpdateRing <1-3>.' -f $_.Exception.Message) -Color Yellow
+        }
+    }
+    $ring
 }
 
 function Get-SIInstallUpdateRingNote {
     <#
         PURE apart from reading $Ctx. #564 (PIM's install at customer I: a managed install silently fell to ring 3): the update ring
         comes from the CLAIMED install's configuration (config.json from Invardia: the installation page's answer). When it
-        carried none, ring 3 is used and every step that records it SAYS so -- never a silent default. '' when it was given.
+        carried none, the ring on record is kept (INSTALL-1 point 4, 2026-12-06) and SAID; with none on record ring 3 is used
+        and SAID; a ring that could not be read is SAID -- never a silent default. '' when it was given.
     #>
     param([Parameter(Mandatory)]$Ctx)
     $given = @($Ctx.Explicit) -contains 'updateRing' -and "$($Ctx.Values['updateRing'])".Trim()
     if ($given) { return '' }
+    $rec = $null; if ($Ctx.Cache -and $Ctx.Cache.Contains('recordedRing')) { $rec = "$($Ctx.Cache['recordedRing'])".Trim() }
+    if ($rec -match '^[0-3]$') { return (' No update ring was given, so the install keeps update ring {0} it has on record -- -UpdateRing changes it.' -f $rec) }
+    if ($rec -eq 'failed') { return ' The update ring on record could not be read, so no update ring was written in this run -- the install keeps the ring it has (setup\Set-SIInstallRing.ps1 -Ring <1-3> sets one).' }
     ' The installation''s configuration carried no update ring, so ring 3 (broad) is used -- change it on the Settings page (Update ring) if this install should get releases earlier.'
 }
 
@@ -989,10 +1074,12 @@ function Invoke-SIInstallBuiltInAuth {
             $Converge = { param($a) Invoke-SIBuiltInAuthConverge @a }
         }
         $__biaCtx = $Ctx
+        # NOT closures: a GetNewClosure() block cannot see the functions of a dot-sourced file; these run inside the converge
+        # call below and find the variable above in this function's scope
         $arm = { param([string]$Method, [string]$Path, $Body)
             if ($Method -eq 'GET') { Invoke-SIInstallAz -Ctx $__biaCtx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Method = 'GET'; Path = $Path; AllowNotFound = $true }) }
-            else { Invoke-SIInstallAz -Ctx $__biaCtx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Method = $Method; Path = $Path; Body = $Body }) } }.GetNewClosure()
-        $graph = { param([string]$Method, [string]$Uri, $Body) Invoke-SIInstallGraph -Ctx $__biaCtx -Method $Method -Uri $Uri -Body $Body }.GetNewClosure()
+            else { Invoke-SIInstallAz -Ctx $__biaCtx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Method = $Method; Path = $Path; Body = $Body }) } }
+        $graph = { param([string]$Method, [string]$Uri, $Body) Invoke-SIInstallGraph -Ctx $__biaCtx -Method $Method -Uri $Uri -Body $Body }
         if (-not $Probe) {
             $seamProbe = $null; try { $seamProbe = $Ctx.Seams.Probe } catch { $seamProbe = $null }
             $Probe = if ($seamProbe -is [scriptblock]) { $seamProbe } else {
@@ -1246,6 +1333,8 @@ function Get-SIInstallDataStepTable {
                 $created += 'server'
                 # recorded (and kept for a resume): the security baseline below touches only a server THIS install created
                 $ctx.Facts['sqlServerCreatedAt'] = (& $ctx.Seams.Now).ToString('o')
+                # 3.1.83 INSTALL-1 point 4: a database created in THIS run holds no ring (Read-SIInstallRecordedRing)
+                if ($ctx.Cache) { $ctx.Cache['sqlServerCreatedThisRun'] = $true }
             }
         }
         # Azure services (Cloud Shell, the jobs, the web app) reach it; there is no public rule for anything else.
@@ -1433,6 +1522,12 @@ function Get-SIInstallDataStepTable {
 
     $t['pro-settings'] = {
         param($ctx)
+        # framework INSTALL-1 point 4 (2026-12-06): a RE-RUN keeps the install's update ring -- the ring on record is read
+        # BEFORE the settings import writes the configuration's ring; one on record goes into the configuration first, so the
+        # import and the ring recorded below carry it (never ring 3 over it). A new database has none: ring 3, as before. A
+        # read that FAILED writes no ring at all (the configuration's ring is left out, the ring record is not written).
+        $null = Read-SIInstallRecordedRing -Ctx $ctx
+        Update-SIInstallConfigFile -Ctx $ctx -BlockOnly
         Use-SIInstallUserSqlToken -Ctx $ctx -Action {
             $a = Get-SIInstallSqlArgs -Ctx $ctx; $a.Apply = $true; $a.CreateSchema = $true
             Assert-SIInstallScriptOk -Ctx $ctx -What 'Importing the settings' -Result (Invoke-SIInstallScript -Ctx $ctx -RelativePath 'setup/Import-SIProSettings.ps1' -Arguments $a)
@@ -1471,8 +1566,10 @@ function Get-SIInstallDataStepTable {
         # #308 / #417: the install's update ring, recorded now (cfg.InstallState 'Ring') so the web app shows it before the
         # first update: the wizard's updateRing (no answer = 3), given as -Ring so it always writes. Never fails the install.
         $script:SIInstallRingResult = $null
-        Use-SIInstallUserSqlToken -Ctx $ctx -Action {
-            $a = Get-SIInstallSqlArgs -Ctx $ctx; $a.Ring = [string](Get-SIInstallUpdateRing -Values $ctx.Values)
+        # INSTALL-1 point 4: the ring of this run ($null = the ring on record could not be read: NO ring is written)
+        $runRing = Get-SIInstallUpdateRing -Ctx $ctx
+        if ($null -ne $runRing) { Use-SIInstallUserSqlToken -Ctx $ctx -Action {
+            $a = Get-SIInstallSqlArgs -Ctx $ctx; $a.Ring = [string]$runRing
             # rings 0-3 for both editions (framework PRO-COMMUNITY-SAME, SI #1207): the ring answered is recorded as given;
             # the channel recorded is the install's edition (the one update client reads the Community route for a Community
             # install without a licence, the install route otherwise)
@@ -1480,7 +1577,7 @@ function Get-SIInstallDataStepTable {
             $a.ResourceGroupName = [string]$ctx.Names.ResourceGroup; $a.Channel = $(if ($viaInvardia) { 'invardia' } else { 'community' }); $a.SetBy = 'guided install'; $a.PassThru = $true
             $r = Invoke-SIInstallScript -Ctx $ctx -RelativePath 'setup/Set-SIInstallRing.ps1' -Arguments $a
             $script:SIInstallRingResult = @($r.Objects | Where-Object { $_ -and $_.PSObject.Properties['Ring'] }) | Select-Object -Last 1
-        }
+        } }
         $ring = $script:SIInstallRingResult; $script:SIInstallRingResult = $null
         # the tenant's own name (Entra organization through Microsoft Graph, as the person installing), recorded so the web
         # app's header shows TENANT by name -- never typed by hand. Never fails the install: the header then shows the
@@ -1498,6 +1595,7 @@ function Get-SIInstallDataStepTable {
             $lr = Save-SIInstallLicenceRecord -Ctx $ctx
             Write-SIInstallConsole -Ctx $ctx -Text $lr.Text -Color $(if ($lr.Ok) { 'Gray' } else { 'Yellow' })
         }
+        if ($null -eq $runRing) { return (New-SIInstallResult -State 'warning' -Message ('The settings are in the database; change them in the web app.' + (Get-SIInstallUpdateRingNote -Ctx $ctx))) }
         if (-not $ring -or $null -eq $ring.Ring) {
             # UPDATE-1.7: SI decides the ring -- the updater asks Invardia for nothing until one is set (it no longer learns it from Invardia)
             return (New-SIInstallResult -Message 'The settings are in the database; change them in the web app. No update ring is set yet: set "Update ring" on the Settings page (or run setup\Set-SIInstallRing.ps1 -Ring <0-3>) -- until then the updater asks Invardia for no update.')
@@ -1696,7 +1794,11 @@ function Get-SIInstallDataStepTable {
                     -ActionText 'Wait a minute for your Key Vault access to take effect, then run the install command again: it continues from this step.' -Command $ctx.ResumeCommand)
             }
         }
-        $ring = Get-SIInstallUpdateRing -Values $v
+        $null = Read-SIInstallRecordedRing -Ctx $ctx   # INSTALL-1 point 4: a re-run keeps the ring on record (read once per run)
+        $ring = Get-SIInstallUpdateRing -Ctx $ctx
+        # $null = the ring on record could not be read: the job gets NO ring (-UpdateRing -1) and its updater follows the ring on record
+        $ringArg = $(if ($null -ne $ring) { [int]$ring } else { -1 })
+        $ringText = $(if ($null -ne $ring) { [string]$ring } else { 'on record (not changed)' })
         # framework PRO-COMMUNITY-SAME: a Community install that said yes to "Connect this install to Invardia" gets its own install
         # key now (the same claim as Pro, without a licence) -- BEFORE the updater, which then uses it; no yes = no call at all
         $connectText = ''
@@ -1706,7 +1808,7 @@ function Get-SIInstallDataStepTable {
         $job = Get-SISetupComponentName -Names $n -Key UpdaterJob
         $a = [ordered]@{
             SubscriptionId = [string]$v['subscriptionId']; ResourceGroupName = $n.ResourceGroup; AcrName = $n.Acr; EnvName = $n.ContainerEnv
-            KeyVaultName = $n.KeyVault; TenantId = [string]$v['tenantId']; Source = $src; UpdateRing = $ring
+            KeyVaultName = $n.KeyVault; TenantId = [string]$v['tenantId']; Source = $src; UpdateRing = $ringArg
             ProSqlServer = (Get-SIInstallSqlFqdn -Ctx $ctx); ProSqlDatabase = $script:SIInstallProDatabase; JobName = $job
             UseManagedIdentity = $true; GrantSpnRoles = $true; GrantSql = $true; Apply = $true
             # CR5 step 1 (#655): the names the job records for the install (SI_UPDATER_WEB_APP / _MCP_APP / _JOB_NAME)
@@ -1722,7 +1824,7 @@ function Get-SIInstallDataStepTable {
             throw (New-SIInstallFailure -Message ('The updater job was not installed: {0}' -f $why) `
                 -ActionText 'Fix the cause, then run the install command again: it continues from this step (the updater setup is safe to repeat).' -Command $ctx.ResumeCommand -Detail @{ log = (Get-SIInstallTail $r.Text) })
         }
-        $ctx.Facts['updaterJob'] = $job; $ctx.Facts['updateRing'] = $ring
+        $ctx.Facts['updaterJob'] = $job; if ($null -ne $ring) { $ctx.Facts['updateRing'] = $ring }
         # recorded in the install's own block, so Update-SecurityInsight / Invoke-SIContainerUpdate leave the containers to the job
         Update-SIInstallConfigFile -Ctx $ctx -BlockOnly
         $key = if ([bool]$ctx.Facts['installKeyStored']) { 'the install key from your installation page' }
@@ -1730,9 +1832,9 @@ function Get-SIInstallDataStepTable {
                else { 'an install key it claims on its first run' }
         $nz = Get-SINightlyNewInstallSchedule -Region ([string]$v['location'])
         $done = if ($src -eq 'community') {
-            ('{0} keeps SecurityInsight up to date from Invardia''s signed release of update ring {1} (the same updater as every install), daily at {2}, as its own managed identity (no licence).' -f $job, $ring, (Get-SINightlyScheduleText -Zone $nz.Zone -Known $nz.Known -At $nz.UpdaterAt)) + $ringNote + (Get-SIInstallUpdateRingNote -Ctx $ctx)
+            ('{0} keeps SecurityInsight up to date from Invardia''s signed release of update ring {1} (the same updater as every install), daily at {2}, as its own managed identity (no licence).' -f $job, $ringText, (Get-SINightlyScheduleText -Zone $nz.Zone -Known $nz.Known -At $nz.UpdaterAt)) + $ringNote + (Get-SIInstallUpdateRingNote -Ctx $ctx)
         } else {
-            ('{0} keeps SecurityInsight up to date from Invardia on update ring {1}, daily at {3}, as its own managed identity, with {2}.' -f $job, $ring, $key, (Get-SINightlyScheduleText -Zone $nz.Zone -Known $nz.Known -At $nz.UpdaterAt)) + (Get-SIInstallUpdateRingNote -Ctx $ctx)
+            ('{0} keeps SecurityInsight up to date from Invardia on update ring {1}, daily at {3}, as its own managed identity, with {2}.' -f $job, $ringText, $key, (Get-SINightlyScheduleText -Zone $nz.Zone -Known $nz.Known -At $nz.UpdaterAt)) + (Get-SIInstallUpdateRingNote -Ctx $ctx)
         }        $done += $connectText
 
         # The database server's administration goes back to the admin group at the END OF THE RUN (Complete-SIInstallSqlAdmin,

@@ -206,6 +206,8 @@ function Invoke-SIIntuneCapture {
         Set-SIRecordPull -Provider 'intune' -Complete $complete -ErrorText $err
         if ($full -and (Get-Command -Name Set-SIFullSourcePull -ErrorAction SilentlyContinue)) { Set-SIFullSourcePull -SourceSystem 'intune-device' -Complete $complete -ErrorText $err }
         if (-not $complete) { & $Log 'WARN' ('Intune: the device read is partial ({0}) -- devices not read keep an unknown value this run.' -f $err) }
+        # #1602: Intune's device list gives no count of its own -- said, and judged by the asset-drop check as before (never guessed)
+        if ($complete -and $siSeen.n -gt 0) { & $Log 'INFO' 'Intune: Intune gives no device count of its own -- this read is judged by the asset-drop check as before.' }
         $global:SIIntuneCapture = [pscustomobject]@{ Read = $true; Devices = $siSeen.n; Skipped = '' }
 
         # ---- compliance policies and update rings: one paged read per policy / ring --------------------------------------

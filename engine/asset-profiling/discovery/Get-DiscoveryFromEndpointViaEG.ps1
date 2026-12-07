@@ -160,19 +160,28 @@ ExposureGraphNodes
             throw $egIncomplete
         }
         $buckets = [int][Math]::Max(1, [Math]::Ceiling($total / 20000.0))
-        $taken = 0; $failed = 0
+        $taken = 0; $failed = 0; $otherNodes = 0L
         for ($bk = 0; $bk -lt $buckets; $bk++) {
             $q = $kql; if ($buckets -gt 1) { $q = $kql.TrimEnd() + ("`n| where hash(NodeId, {0}) == {1}" -f $buckets, $bk) }
             try { $bucketRows = @(& $hunt $q) } catch { $failed++; Write-Warning ('EndpointEG: bucket {0} of {1} failed -- {2}. Its nodes are UNKNOWN this run, not removed.' -f ($bk + 1), $buckets, $_.Exception.Message); continue }
-            $batch = New-Object System.Collections.Generic.List[object]; foreach ($r in $bucketRows) { $x = & $buildEgDevice $r; if ($x) { $batch.Add($x) } }
+            $batch = New-Object System.Collections.Generic.List[object]
+            foreach ($r in $bucketRows) { if ([string]$r.NodeLabel -ne 'device') { $otherNodes++ }; $x = & $buildEgDevice $r; if ($x) { $batch.Add($x) } }
             $null = Add-SIDiscoverStreamAssets -Stream $stream -Assets $batch.ToArray(); $taken += $batch.Count; $bucketRows = $null; $batch = $null
         }
         Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete ($failed -eq 0)
-        # 3.1.82 (fix request 7e1408a4): fewer devices read than Exposure Management counted -- said with both numbers (a
-        # warning only: the read is not held)
-        # (devices that go away between the count and the buckets make a small gap: at most 1 % or 10 devices is not said)
-        if ($failed -eq 0 -and ([long]$total - [long]$taken) -gt [Math]::Max(10L, [long]([long]$total * 0.01))) {
-            Write-Warning ('Exposure Management devices: {0:N0} read, but Exposure Management reports {1:N0} devices. If this repeats over several runs, tell your support partner.' -f [long]$taken, [long]$total)
+        # #1602 (fix request 7e1408a4, the full fix): fewer nodes read than Exposure Management counted, beyond the tolerance
+        # (the larger of 10 and 1 % of its count -- nodes that come and go between the count and the buckets), is a SHORT
+        # READ: the read is NOT complete, so its devices are never read as gone and its count never becomes the asset-drop
+        # level. The device feed's own count goes to the close: the node count minus the nodes read that are not 'device'
+        # (the virtual machines and Arc machines go to other feeds) -- the close reports a short read by it, and the asset-drop check names it.
+        if ($failed -eq 0 -and (Get-Command -Name Test-SISourceReadShort -ErrorAction SilentlyContinue)) {
+            $chk = Test-SISourceReadShort -Read ([long]$taken) -Count ([long]$total)
+            Set-SIFullSourceCount -Provider 'eg' -RecordType 'device' -Count ([Math]::Max(0L, [long]$total - $otherNodes)) -Read ([long]$taken - $otherNodes) -Source 'Exposure Management'
+            if ($chk.Short) {
+                $why = 'Exposure Management devices: {0:N0} read, but Exposure Management reports {1:N0} devices -- a short read' -f [long]$taken, [long]$total
+                Write-Warning ('{0}: this read is NOT complete, so the devices it did not bring keep their last known data (unknown, not gone). If this repeats over several runs, tell your support partner.' -f $why)
+                Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete $false -ErrorText $why
+            }
         }
         if ($global:SI_DiscoverStreamCounts) { $global:SI_DiscoverStreamCounts['EndpointEG'] = $taken }
         Write-SIInfo ('   EndpointEG: {0} node(s) in {1} bucket(s) streamed into {2} part(s)' -f $taken, $buckets, $stream.Parts)
@@ -192,6 +201,8 @@ ExposureGraphNodes
     $rows = @($a.Rows)
     Write-SIInfo ("   EG endpoint discovery: {0} device nodes" -f $rows.Count)
     Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete $true
+    # #1602: this one-query path reads no node count -- it is judged by the asset-drop check as before (never a guessed count)
+    Write-SIInfo '   EG endpoint discovery: Exposure Management''s own node count is not read on this path -- this read is judged by the asset-drop check as before.'
 
     $_total = $rows.Count; $_i = 0
     Reset-SIProgress -Label 'EgEndpointNodes' -ErrorAction SilentlyContinue

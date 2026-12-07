@@ -516,7 +516,13 @@ function Invoke-SIDataSyncCore {
                 $one = Invoke-SIDataLoadCollection -Item $item -Query $Query -Invoke $Invoke -EditionMajor $EditionMajor -LookbackDays $listDays `
                     -Profiles $profileRows -Index $index -Owners $owners -Properties $props -AssetOfId $assetOfId -ChunkChars ([ref]$chunk) -BatchSize ([ref]$batch) -Log $Log `
                     -EvidenceReady:$evidenceReady -EvidenceProfiles $evidenceProfiles
+                # 3.1.83 review round 2: a load that waits for the next data sync (a removal it needs stopped beside an index build
+                # paused between two idle windows) is not loaded -- recorded under Deferred, said by the load, the run goes on
+                # (scoped review) its collection carries a DEFERRAL MARK until it is loaded: never removed as a stale load meanwhile
+                if ($one -and $one.PSObject.Properties['Deferred'] -and $one.Deferred) { $result['Deferred'] = @(@($result['Deferred']) + @($one) | Where-Object { $_ }); $null = Set-SIDataDeferredMark -Invoke $Invoke -CollectionIds @([int]$one.CollectionId); Clear-SIDataMemory; continue }
                 $result.Loaded += $one
+                # (scoped review) loaded: the deferral mark of the earlier load it replaced goes (its collection was removed with it)
+                if ($null -ne $item.ExistingId) { $null = Set-SIDataDeferredMark -Invoke $Invoke -CollectionIds @([int]$item.ExistingId) -Clear }
                 # a RELEASED collection: loaded once, MARKED PARTIAL (the web app badges it wherever it is used), the release applied
                 if ($item.Partial) { $result.Released += (Complete-SIDataReleasedLoad -Item $item -Loaded $one -Invoke $Invoke -Store $ReleaseStore -Log $Log) }
                 Clear-SIDataMemory
@@ -524,7 +530,9 @@ function Invoke-SIDataSyncCore {
             foreach ($item in $adopt) {
                 $one = Invoke-SIDataAdoptRaCollection -Item $item -Query $Query -Invoke $Invoke -Profiles $profileRows -Index $index -Owners $owners -Properties $props -AssetOfId $assetOfId `
                     -ChunkChars ([ref]$chunk) -Log $Log -EvidenceReady:$evidenceReady -EvidenceProfiles $evidenceProfiles
+                if ($one -and $one.PSObject.Properties['Deferred'] -and $one.Deferred) { $result['Deferred'] = @(@($result['Deferred']) + @($one) | Where-Object { $_ }); $null = Set-SIDataDeferredMark -Invoke $Invoke -CollectionIds @([int]$one.CollectionId); Clear-SIDataMemory; continue }
                 $result.Loaded += $one
+                if ($one -and $one.PSObject.Properties['CollectionId'] -and $null -ne $one.CollectionId) { $null = Set-SIDataDeferredMark -Invoke $Invoke -CollectionIds @([int]$one.CollectionId) -Clear }
                 $result['Adopted'] += $one
                 Clear-SIDataMemory
             }
@@ -1164,6 +1172,10 @@ function Invoke-SIDataSyncCore {
             $result.Retention = $ret
             & $ok ("retention   : {0} day(s) -- removed {1} collection(s) ({2} finding row(s), {3} recommendation row(s)), {4} run(s), {5} asset(s) not seen since {6:yyyy-MM-dd}" -f `
                 $Settings.RetentionDays, $ret.Collections, $ret.Findings, $ret.Recommendations, $ret.Runs, $ret.Assets, $ret.Cutoff)
+            # 3.1.83: SQL Server refused a delete beside an index build paused between two idle windows -- the rows stay
+            if ($ret.PSObject.Properties['Paused'] -and $ret.Paused) { & $info ("retention   : the removal stopped beside {0} -- the rows past retention stay and the next data sync goes on with them" -f $ret.Paused) }
+            # (scoped review) a load that waits beside a paused index build is never removed as a stale load -- named once it is older than the look-back
+            foreach ($dk in @(@(if ($ret.PSObject.Properties['DeferredKept']) { $ret.DeferredKept }) | Where-Object { $_ })) { & $warn ([string]::Format([Globalization.CultureInfo]::InvariantCulture, "retention   : the collection of {0:yyyy-MM-dd HH:mm} UTC has waited since {1} for a removal beside a paused index build -- older than the look-back, it is KEPT until it is loaded or removed by hand", $dk.CollectionTime, $dk.Since)) }
         }
 
         & $phase 'retention'
@@ -1206,6 +1218,8 @@ function Invoke-SIDataSyncCore {
             $apr = Invoke-SIDataAssetPropertiesPrune -Invoke $Invoke -RetentionDays $apDays -Now $Now
             $result['AssetPropertiesPrune'] = $apr
             & $ok ("asset data  : full asset metadata older than {0} day(s) removed -- {1} stored object(s), {2} older asset bag(s) (collected before {3:yyyy-MM-dd HH:mm} UTC)" -f $apr.RetentionDays, $apr.MetadataRows, $apr.Assets, $apr.Cutoff)
+            # 3.1.83 review round 2: SQL Server refused a removal beside an index build paused between two idle windows -- the rows stay
+            if ($apr.PSObject.Properties['Paused'] -and $apr.Paused) { & $info ("asset data  : the removal stopped beside {0} -- the metadata past retention stays and the next data sync goes on with it" -f $apr.Paused) }
         }
 
         & $phase 'asset metadata retention'
@@ -2196,8 +2210,19 @@ function Invoke-SIDataCarryRanged {
           [scriptblock]$Log, [long]$RangeRows = 20000, [long]$TargetMs = 5000,
           # progress inside the load: a line (and the step's progress record through -ProgressInvoke) at most every
           # -ProgressSeconds while a report is carried
-          [int]$ProgressSeconds = 180, [scriptblock]$ProgressInvoke)
+          [int]$ProgressSeconds = 180, [scriptblock]$ProgressInvoke,
+          # 3.1.83 review round 2: a delete of the carry SQL Server refuses beside an index build paused between two idle windows
+          # (Invoke-SIDataBatchedDelete stops) DEFERS the carry: -Deferred gets the build's words and nothing more is done -- the
+          # intent marks stay, the collection is not marked complete and the next data sync finishes the carry (no row lost). A
+          # caller that takes no deferral gets an error, as before.
+          [ref]$Deferred)
     $inv = [Globalization.CultureInfo]::InvariantCulture
+    $defer = {
+        param([string]$why)
+        $w = if ($why) { $why } else { 'a paused index build' }
+        if (-not $Deferred) { throw ('the carry could not remove rows beside {0} -- the collection is not marked complete; the next data sync finishes the carry' -f $w) }
+        $Deferred.Value = $w
+    }
     $ProgressClock = [Diagnostics.Stopwatch]::StartNew()
     $max = [string](Get-SIDataCarryMaxDays)
     $plan = @(@(& $Invoke (Get-SIDataCarrySql) @{ CollectionId = [string]$CollectionId; MaxDays = $max } 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] -and $_['ReportName'] })
@@ -2214,7 +2239,10 @@ function Invoke-SIDataCarryRanged {
         }
         foreach ($r in $lost) {
             $b = [long]5000
-            $gone = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataCarryDropCarriedSql) -Params @{ CollectionId = [string]$CollectionId; ReportName = [string]$r['ReportName'] } -BatchSize ([ref]$b)
+            $cst = $false; $csw = ''
+            $gone = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataCarryDropCarriedSql) -Params @{ CollectionId = [string]$CollectionId; ReportName = [string]$r['ReportName'] } -BatchSize ([ref]$b) -Stopped ([ref]$cst) -StopWhy ([ref]$csw)
+            # (deferred: its mark stays -- the next data sync finds the pin lost again and removes the rest first)
+            if ($cst) { & $defer $csw; return @() }
             $null = & $Invoke 'SET NOCOUNT ON; DELETE FROM sidata.ViewState WHERE Name = @Mark; SELECT @@ROWCOUNT;' @{ Mark = [string]$r['Mark'] } 'scalar'
             if ($Log) { & $Log 'WARN' ("  per report  : {0}: the collection its carry was begun from is no longer kept -- {1} row(s) carried from it removed; carried again from its last complete result that is kept" -f [string]$r['ReportName'], $gone) }
         }
@@ -2230,7 +2258,10 @@ function Invoke-SIDataCarryRanged {
             $exact = [int](& $v $r 'Exact') -eq 1
             if ($exact) {
                 $b = [long]5000
-                $gone = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataCarryClearSql) -Params @{ CollectionId = [string]$CollectionId; ReportName = $name } -BatchSize ([ref]$b)
+                $cst = $false; $csw = ''
+                $gone = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataCarryClearSql) -Params @{ CollectionId = [string]$CollectionId; ReportName = $name } -BatchSize ([ref]$b) -Stopped ([ref]$cst) -StopWhy ([ref]$csw)
+                # (deferred: the intent mark stays; the next data sync clears the rest and carries the report)
+                if ($cst) { & $defer $csw; return @() }
                 if ($gone -gt 0 -and $Log) { & $Log 'INFO' ("  per report  : {0}: {1} row(s) of this run removed -- it shows exactly its last complete result" -f $name, $gone) }
             }
             $last = [long](& $v $r 'Last'); $srcMax = [long](& $v $r 'SrcMax'); $srcMin = [long](& $v $r 'SrcMin')
@@ -2295,12 +2326,15 @@ function Invoke-SIDataCarryReports {
         return [pscustomobject]@{ Ready = $false; Reports = @(); Text = ''; Scope = '' }
     }
     $cols = @(@(& $Invoke (Get-SIDataCarryColumnsSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { [string]$_['name'] } | Where-Object { $_ })
-    $rows = @(Invoke-SIDataCarryRanged -CollectionId $CollectionId -Invoke $Invoke -Columns $cols -Log $Log -ProgressInvoke $Invoke)
+    # 3.1.83 review round 2: deferred beside a paused index build -- Deferred names it; the caller leaves the collection unmarked
+    $dfr = ''
+    $rows = @(Invoke-SIDataCarryRanged -CollectionId $CollectionId -Invoke $Invoke -Columns $cols -Log $Log -ProgressInvoke $Invoke -Deferred ([ref]$dfr))
+    if ($dfr) { return [pscustomobject]@{ Ready = $true; Reports = @(); Text = ''; Scope = ''; Deferred = $dfr } }
     $scope = ''
     try { $scope = ([string](& $Invoke (Get-SIDataScopeSql) @{ CollectionId = [string]$CollectionId } 'scalar')).Trim().ToLowerInvariant() } catch { $scope = '' }
     $fmt = Format-SIDataCarryText -Rows $rows
     foreach ($l in $fmt.Lines) { & $Log 'WARN' ('  per report  : ' + $l) }
-    [pscustomobject]@{ Ready = $true; Reports = $rows; Text = $fmt.Text; Scope = $scope }
+    [pscustomobject]@{ Ready = $true; Reports = $rows; Text = $fmt.Text; Scope = $scope; Deferred = '' }
 }
 
 # =====================================================================================================================
@@ -2484,6 +2518,15 @@ function Remove-SIDataHeldReportRows {
     [pscustomobject]@{ Reports = @($held | ForEach-Object { [string]$_['ReportName'] }); Removed = $total }
 }
 
+function New-SIDataDeferredLoad {
+    <# PURE. 3.1.83 review round 2: the answer of a load that WAITS for the next data sync -- a removal it needs stopped beside an
+       index build paused between two idle windows (Deferred = the build's words). Nothing of it is marked complete; the caller
+       leaves it out of what was loaded and goes on (Invoke-SIDataSyncCore: Deferred). #>
+    param($Item, [int]$CollectionId, [string]$Why)
+    [pscustomobject]@{ CollectionId = $CollectionId; CollectionTime = $(if ($Item) { $Item.CollectionTime } else { $null }); Findings = 0L; Assets = 0; Recommendations = 0; Pages = 0; Seconds = 0L
+                       Deferred = $(if ($Why) { $Why } else { 'a paused index build' }) }
+}
+
 function Invoke-SIDataAdoptRaCollection {
     <# One collection Risk Analysis wrote: the rest of its load (see above), then 'Complete'. Returns the shape Invoke-SIDataLoadCollection returns. #>
     param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)][scriptblock]$Query, [Parameter(Mandatory)][scriptblock]$Invoke,
@@ -2551,6 +2594,12 @@ function Invoke-SIDataAdoptRaCollection {
     $carry = $null
     & $part 'the reports this run could not complete'
     if (Get-Command -Name Invoke-SIDataCarryReports -ErrorAction SilentlyContinue) { $carry = Invoke-SIDataCarryReports -CollectionId $cid -Invoke $Invoke -Log $Log }
+    # 3.1.83 review round 2: the carry was DEFERRED beside an index build paused between two idle windows -- the collection is NOT
+    # marked complete (its rows and marks stay; the next data sync finishes it), one INFO line, and this data sync goes on
+    if ($carry -and $carry.PSObject.Properties['Deferred'] -and $carry.Deferred) {
+        & $Log 'INFO' ("  the collection of {0} UTC waits for the next data sync -- a removal of its carried rows stopped beside {1}; nothing of it is lost and it is not marked complete yet" -f $tText, $carry.Deferred)
+        return (New-SIDataDeferredLoad -Item $Item -CollectionId $cid -Why ([string]$carry.Deferred))
+    }
     # ---- #855 W10: each finding's CI lifecycle, BEFORE the collection is marked complete and any aggregate is built from it.
     # A failure leaves the collection unstamped (its findings count as active, as before) and never stops the load.
     & $part 'the CI lifecycle of each finding'
@@ -2606,6 +2655,12 @@ function Invoke-SIDataLoadCollection {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     if ($Item.Action -eq 'Reload' -and $null -ne $Item.ExistingId) {
         $rm = Remove-SIDataCollection -Invoke $Invoke -CollectionId ([int]$Item.ExistingId) -BatchSize $BatchSize
+        # 3.1.83 review round 2: the removal stopped beside an index build paused between two idle windows -- the earlier load stays
+        # (its row too) and this collection waits for the next data sync, which removes the rest first; one INFO line
+        if ($rm.PSObject.Properties['Paused'] -and $rm.Paused) {
+            & $Log 'INFO' ("  the collection of {0} UTC waits for the next data sync -- the removal of its unfinished earlier load stopped beside {1} ({2} row(s) removed so far); nothing is lost" -f $tText, $rm.Paused, $rm.Findings)
+            return (New-SIDataDeferredLoad -Item $Item -CollectionId ([int]$Item.ExistingId) -Why ([string]$rm.Paused))
+        }
         & $Log 'INFO' ("  removed the unfinished earlier load of {0} ({1} row(s))" -f $tText, $rm.Findings)
     }
     $runId = ''
@@ -2813,6 +2868,13 @@ function Get-SIDataSyncIssues {
     if ($rtk -and (Get-Command -Name Get-SIRemediationTaskWarningText -ErrorAction SilentlyContinue)) {
         $w = Get-SIRemediationTaskWarningText -Result $rtk
         if ($w) { $out.Add([pscustomobject]@{ Level = 'WARNING'; Text = $w }) }
+    }
+    # 3.1.83 (scoped review): loads that WAIT for the next data sync beside a paused index build -- a WARNING of the run, so the
+    # fleet telemetry shows it (each collection named; nothing of it is lost, it is kept until it is loaded)
+    $dfl = @(& $get $Result 'Deferred' | Where-Object { $_ })
+    if ($dfl.Count) {
+        $names = @($dfl | ForEach-Object { $t0 = & $get $_ 'CollectionTime'; if ($t0 -is [datetime]) { $t0.ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { [string]$t0 } })
+        $out.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('{0} collection(s) wait for the next data sync -- a removal they need stopped beside {1} ({2}); nothing of them is lost and they are kept until they are loaded' -f $dfl.Count, [string](& $get $dfl[0] 'Deferred'), ($names -join ', ')) })
     }
     $am = & $get $Result 'AssetMetadata'
     if ($am -and [string](& $get $am 'Status') -eq 'failed') {

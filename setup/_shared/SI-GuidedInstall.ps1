@@ -2014,7 +2014,10 @@ function Send-SIInstallFailureTelemetry {
         $key = [string]$Ctx.InstallKey
         $tid = ''; if ($Ctx.Values -and $Ctx.Values.Contains('tenantId')) { $tid = [string]$Ctx.Values['tenantId'] }
         # the ring the install follows (the wizard's answer, framework §8.4 / §8.7); no answer = the configuration's SI_UpdateRing
-        $ringArg = @{}; if ($Ctx.Values -and $Ctx.Values.Contains('updateRing') -and "$($Ctx.Values['updateRing'])".Trim()) { $ringArg.UpdaterRing = $Ctx.Values['updateRing'] }
+        # 3.1.83 (INSTALL-1 point 4): the ring of THIS run (given, else on record, else 3; not known = none said)
+        $ringArg = @{}
+        if (Get-Command -Name Get-SIInstallUpdateRing -ErrorAction SilentlyContinue) { $rn = Get-SIInstallUpdateRing -Ctx $Ctx; if ($null -ne $rn) { $ringArg.UpdaterRing = $rn } }
+        elseif ($Ctx.Values -and $Ctx.Values.Contains('updateRing') -and "$($Ctx.Values['updateRing'])".Trim()) { $ringArg.UpdaterRing = $Ctx.Values['updateRing'] }
         $context = Get-SITelemetryContext -License $null -InstallKey $key -TenantId $tid -Edition $(if ([string]$Ctx.Edition -eq 'pro') { 'pro' } else { 'community' }) @ringArg
         Send-SITelemetryFailure -Job install -Step $StepId -ErrorMessage $Message -Context $context
     } catch { $null }
@@ -3949,7 +3952,7 @@ function Get-SIInstallRegionProbeResources {
                 if ($PrivateNetwork) { [ordered]@{ type = $t; apiVersion = '2023-07-01'; name = [string]$Names.Acr; location = $Region; sku = [ordered]@{ name = 'Premium' }; properties = [ordered]@{ adminUserEnabled = $false; publicNetworkAccess = 'Disabled'; networkRuleBypassOptions = 'AzureServices' } } }
                 else { [ordered]@{ type = $t; apiVersion = '2023-07-01'; name = [string]$Names.Acr; location = $Region; sku = [ordered]@{ name = 'Basic' }; properties = [ordered]@{ adminUserEnabled = $false } } }
             }
-            'Microsoft.App/managedEnvironments' { [ordered]@{ type = $t; apiVersion = '2024-03-01'; name = [string]$Names.ContainerEnv; location = $Region; properties = [ordered]@{} } }
+            'Microsoft.App/managedEnvironments' { [ordered]@{ type = $t; apiVersion = '2025-07-01'; name = [string]$Names.ContainerEnv; location = $Region; properties = [ordered]@{} } }
             'Microsoft.ManagedIdentity/userAssignedIdentities' { [ordered]@{ type = $t; apiVersion = '2023-01-31'; name = [string]$Names.ManagedIdentity; location = $Region } }
             'Microsoft.Sql/servers' {
                 if (-not $AdminObjectId -or -not $TenantId) { $null } else {

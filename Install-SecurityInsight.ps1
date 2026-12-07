@@ -15,7 +15,9 @@
       1. Signs you in to Azure for -TenantId: in Azure Cloud Shell with no prompt, on a workstation in your browser (the
          same sign-in the installer uses; no device code). The installer started in step 5 takes this sign-in over, so you
          sign in ONCE.
-      2. Asks Invardia for the release of your update ring (-UpdateRing; without it ring 3). Pro: the SecurityInsight Pro
+      2. Asks Invardia for the release of your update ring (-UpdateRing given = that ring; without it, Pro: the ring
+         Invardia has ON RECORD for your installation -- a re-run keeps its ring; Community: ring 3, the broad Community
+         release). Pro: the SecurityInsight Pro
          package, with that sign-in (Invardia hands it out only to a signed-in admin of a tenant that has an Invardia
          environment with SecurityInsight; no licence is needed: the install deploys with every job parked until the licence
          is assigned). Community: the signed Community release of the ring (no account needed). A refusal stops here with
@@ -116,8 +118,10 @@
 .PARAMETER AssetTaggingWrites
     Switch: grant asset tagging the rights to write tags (writing is still switched on in the web app).
 .PARAMETER UpdateRing
-    The release ring this install follows: 1, 2 or 3 (default 3, broad). Recorded at install, also without a licence.
-    The launcher installs the release Invardia serves to this ring (Pro and Community alike).
+    The release ring this install follows: 1, 2 or 3 (1 = first, 2 = second, 3 = last; ring 0 is reserved for SecurityInsight's own test installations). Given = that ring. Not given: Pro takes the ring Invardia has on
+    record for the installation (a re-run never moves it), Community ring 3 (the
+    broad Community release). Recorded at install, also without a licence. The launcher installs the release Invardia
+    serves to this ring (Pro and Community alike); the signed manifest must name exactly that ring.
 .PARAMETER ServiceNowUrl
     https://<instance>.service-now.com (optional).
 .PARAMETER PrivateNetwork
@@ -272,7 +276,7 @@ param(
     [string[]]$WebAppAdmins,
     [switch]$AssetTaggingWrites,
     [switch]$ConnectToInvardia,
-    [ValidateSet(1, 2, 3)][int]$UpdateRing,
+    [ValidateSet(0, 1, 2, 3)][int]$UpdateRing,
     [string]$ServiceNowUrl,
     [switch]$PrivateNetwork,
     [string]$VnetId,
@@ -322,7 +326,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.82'
+$__siLauncherVersion = '3.1.83'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -7774,7 +7778,7 @@ $__siLauncherFiles['auth/Find-SICertificate.ps1'] = @{ Sha256 = '3778fc328c239b4
 |    return [pscustomobject]@{ Thumbprint = [string]$cert.Thumbprint; PfxPath = $pfxPath }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '6c6d92bfedc4d232d554b1e9bd7c19fa16277c04f3657280f6285bbe404fcce0'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '30cfa348168ab54e7c43992d9a584d5c6168f64bb1203bad8840edcc52e19900'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- WHAT KIND OF FAILURE WAS IT: one error class per failed run, for the telemetry `run` record.
@@ -7849,6 +7853,10 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '6c6d92bfed
 |    # framework UPDATE-NOW point 7 + 8.16 (Invardia 2026-11-30): the pipeline run a FORCED update cancelled (Outcome warning,
 |    # never failed; Invardia believes it while a force order for the install is live). Set by the cancel, never from a text.
 |    'force-cancelled',
+|    # 3.1.83: a pipeline step whose own job failed (its execution ended failed) and nothing names why -- no run log, a log
+|    # with no error line, or one whose error no rule recognises. SecurityInsight's own to find (product-defect, a ticket,
+|    # catalogue code si-flow-1208). Set by the pipeline's step report (Get-SIJobFlowStepFailure), never derived from a text.
+|    'step-unclassified',
 |    'unknown'
 |) }
 |    , $script:SIErrorClasses
@@ -8126,6 +8134,10 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '6c6d92bfed
 |    if (-not $svc -and $Service) { $svc = $Service.ToLowerInvariant() }
 |
 |    # ---- the run's own configuration ----------------------------------------------------------------------------------
+|    # 3.1.83 (a ring-2 install 2026-12-05/06: Risk Analysis Detailed died at its mail pre-flight and the run report said
+|    # 'unknown'): mail switched on but not set up -- Invoke-RiskAnalysis.ps1's "MAIL PRE-FLIGHT FAILED" / "SMTP PRE-FLIGHT
+|    # FAILED". The install's configuration (its words name a mailbox / server that may read like anything else): first here
+|    if ($t -match '(?i)\b(MAIL|SMTP) PRE-FLIGHT FAILED\b') { return 'config-missing' }
 |    if ($t -match '(?i)SecurityInsight Pro: .*settings database|in the settings database are not valid|settings documents could not be prepared') { return 'settings-error' }
 |    if ($t -match '(?i)\blicen[cs]e\b.*\b(invalid|not valid|expired|signature verification FAILED|tampered|no entitlement|not readable|could not be read|does not include feature|names no SecurityInsight Pro edition|does not list it)\b|no \.(pimlicense|silicense|aitlicense)|not an AutomateIT licence|signature verification FAILED.*licensing key') { return 'licence-invalid' }
 |
@@ -8198,6 +8210,10 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '6c6d92bfed
 |    # on the server", "ExecuteRemoteSubQuery failure ... Unavailable") -- the platform's, never a query defect. Only here,
 |    # never in Get-SITransientKind: what is retried in-run stays exactly what it was.
 |    if ($t -match (Get-SIOwnWarningPatternsState).LogAnalyticsServerSide) { return 'platform-5xx' }
+|    # 3.1.83: a step's job that Azure stopped at the job's OWN run limit -- the pipeline's own sentence on the step record
+|    # ("... it ran until its job's own run limit (N minutes)", "... was stopped at its run limit ...", SI-JobFlow.ps1): the
+|    # platform's time limit, never an unrecognised failure (it was reported as one, si-flow-1208)
+|    if ($t -match "(?i)\bran until its job's own run limit\b|\bwas stopped at its run limit\b") { return 'platform-timeout' }
 |
 |    # ---- SecurityInsight's OWN warning sentences: they classify only a text nothing above recognised (a real failure named
 |    # in the same text always wins -- first match wins) -------------------------------------------------------------------
@@ -9467,7 +9483,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |    $st['Exchange'] = $null
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05436f4e428ed15189470d95c8cabce632ea7d74222f69fbc5391b442f6f'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd73ab0b76253a32ff0aff27a62ef8045fbad6051e2c775e488352c72e7d007b8'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- UPDATES FROM INVARDIA (#240). The client side of Invardia's frozen update contract v1 (owner
@@ -9493,7 +9509,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05
 |        404 product   422 invalid request (fields; 'ring' when the pull carries none)   429 slow down (Retry-After)
 |        503 + 429 are asked again in the same run after Retry-After (up to 120 s; 30 s without one), at most 3 attempts in
 |        all (SI-InvardiaRetry.ps1, framework rule 2026-12-04: invardia.com answers 503 while it deploys); then as above. A
-|        Retry-After above 120 s is not waited for: the answer decides at once (429 -> nextTryUtc)
+|        Retry-After above 120 s, or unreadable, is not waited for: the answer decides at once (429 -> waiting; the next scheduled check asks)
 |    THE RING IS SECURITYINSIGHT'S (framework UPDATE-1.7, operator 2026-10-06: "Solution (si, pim) decides WHAT version and
 |      WHICH Ring to release in updates, Invardia relays only"): the pull carries this environment's OWN ring -- the updater's
 |      SI_UPDATER_RING, else the ring recorded for the install (cfg.InstallState 'Ring', #308). With no ring known, NO pull is
@@ -9882,8 +9898,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05
 |            $h = [string]$Response.Headers['Retry-After']
 |            if (-not [int]::TryParse($h, [ref]$ra)) { $d = [datetime]::MinValue; if ([datetime]::TryParse($h, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$d)) { $ra = [int][Math]::Max(0, ($d - [datetime]::UtcNow).TotalSeconds) } }
 |        } elseif ($Response.Headers.RetryAfter) {
-|            if ($Response.Headers.RetryAfter.Delta) { $ra = [int]$Response.Headers.RetryAfter.Delta.Value.TotalSeconds }
-|            elseif ($Response.Headers.RetryAfter.Date) { $ra = [int][Math]::Max(0, ($Response.Headers.RetryAfter.Date.Value.UtcDateTime - [datetime]::UtcNow).TotalSeconds) }
+|            # (PowerShell unwraps the Nullables: .Delta IS the TimeSpan and .Date the DateTimeOffset -- never .Value)
+|            if ($null -ne $Response.Headers.RetryAfter.Delta) { $ra = [int]([TimeSpan]$Response.Headers.RetryAfter.Delta).TotalSeconds }
+|            elseif ($null -ne $Response.Headers.RetryAfter.Date) { $ra = [int][Math]::Max(0, (([DateTimeOffset]$Response.Headers.RetryAfter.Date).UtcDateTime - [datetime]::UtcNow).TotalSeconds) }
 |        }
 |    } catch { }
 |    $ra
@@ -10032,7 +10049,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05
 |        # Invardia S16: the lasting id, READ ONLY (never created by the pull); '' = no header
 |        $iid = if ($PSBoundParameters.ContainsKey('InstallId')) { ConvertTo-SIInvardiaInstallId $InstallId } elseif ($Seams['ReadSecret'] -or $Seams['ReadVersions']) { Get-SIInvardiaInstallId -ReadSecret $Seams['ReadSecret'] -ReadVersions $Seams['ReadVersions'] } else { '' }
 |        $http = if ($Seams['Http']) { $Seams['Http'] } else { { param($u, $b, $k, $hn, $id) Invoke-SIInvardiaUpdateHttp -Uri $u -Body $b -InstallKey $k -KeyHeader $hn -InstallId $id -TimeoutSec $TimeoutSec } }
-|        # 503 / 429: asked again after Retry-After (up to 120 s, 30 s without one; above 120 s not waited for -- nextTryUtc
+|        # 503 / 429: asked again after Retry-After (up to 120 s, 30 s without one; above 120 s or unreadable: given up -- the next scheduled check
 |        # applies), at most -MaxAttempts; then the last answer decides below exactly as before. The pull is a READ -- Invardia
 |        # changes nothing for it -- so asking again doubles nothing.
 |        $body0 = New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN
@@ -10056,8 +10073,11 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05
 |                return (New-SIInvardiaManifestResult -Kind $Kind -Action 'invalid' -StatusCode 422 -Fields $fields -Reason ("Invardia refused the request as invalid; fields: {0}{1}" -f $(if ($fields.Count) { $fields -join ', ' } else { 'none named' }), $ringHint))
 |            }
 |            429 {
-|                $ra = [int]$r.RetryAfter; if ($ra -le 0) { $ra = 3600 }
-|                return (New-SIInvardiaManifestResult -Kind $Kind -Action 'waiting' -StatusCode 429 -RetryAfter $ra -Reason ("Invardia asked to slow down -- not asked again for {0} s" -f $ra))
+|                # UPDATE-RETRY-AFTER-1 (round 2 of 3.1.83): no stored wait and never a guessed default -- the check is given up
+|                # and the next SCHEDULED check asks again; the Retry-After Invardia sent (0 = none) is only said
+|                $ra = 0; try { $ra = [int]$r.RetryAfter } catch { $ra = 0 }
+|                if ($ra -le 0) { $x = Get-SIInvardiaRetryAfterSeconds -RetryAfter (Get-SIInvardiaRetryAfterValue -Answer $r); $ra = $(if ($x -gt 0) { $x } else { 0 }) }
+|                return (New-SIInvardiaManifestResult -Kind $Kind -Action 'waiting' -StatusCode 429 -RetryAfter $ra -Reason ("Invardia asked to slow down -- asked again at the next scheduled check{0}" -f $(if ($ra -gt 0) { " (Invardia asked to wait $ra seconds)" } else { '' })))
 |            }
 |            0   { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'network' -Reason ("Invardia could not be reached: {0}" -f (Hide-SIInvardiaSecret ([string]$r.Error) -Secret $key))) }
 |            default {
@@ -10080,6 +10100,170 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05
 |            -ManifestB64 (& $prop 'manifestB64') -Signature (& $prop 'signature')
 |    } catch {
 |        New-SIInvardiaManifestResult -Kind $Kind -Action 'error' -Reason (Hide-SIInvardiaSecret ("the update check did not complete: {0}" -f $_.Exception.Message) -Secret $key)
+|    } finally { $key = $null }
+|}
+|
+|# ---- RING-AUTHORITY-1 (framework; owner decision 2026-11-30 "Invardia's record (Recommended)") ----------------------------
+|# The ring a PRO install runs is Invardia's RECORD of it -- the same rule as PIM (Resolve-PimInvardiaRingAuthority) and EPS
+|# (Resolve-EpsUpdateRing). The updater asks POST /head WITHOUT a ring; Invardia answers for the recorded ring and names it.
+|# The install's own ring (SI_UPDATER_RING / cfg 'Ring' / the Update ring setting) is used ONLY when: Invardia cannot be
+|# reached (no answer / a timeout, 408, a 5xx other than 503), /head answers 409 noRingOnRecord, or an OLDER Invardia answers
+|# 422 { fields: ['ring'] } -- then the call is made again WITH the own ring and that ring is kept for the run. A 503 or 429
+|# that UPDATE-RETRY-AFTER-1 gave up on is BUSY: this check is given up -- no repeat, no manifest pull, no further Invardia call
+|# (the same EFFECT as PIM-InvardiaUpdate.ps1, "a check already met a 503 / 429 makes no further Invardia call"; but where PIM
+|# labels a busy 503 'own', SI reports NO ring for the run and keeps the last ringSource, and SI records the check as
+|# 'waiting' where PIM records it as failed). Only a Retry-After Invardia SENT is said (RetryAfter; none = 0, never a guessed
+|# default) and no wait is stored: the next scheduled check asks again (UPDATE-RETRY-AFTER-1). 401 / 403 /
+|# 404 / any other refusal: nothing is pulled, never the own ring. A 200 without a usable ring (ring missing, not a JSON whole number
+|# 0-3) is MALFORMED: nothing ring-dependent changes this run, no fallback, no second call; said, asked again next run. The
+|# repeat with the own ring counts refusals exactly as the first call. The anonymous Community route is out of scope.
+|function Get-SIInvardiaHeadUri {
+|    <# PURE. The head call's address beside the manifest address the install uses: <...>/securityinsight/head. #>
+|    param([Parameter(Mandatory)][string]$ManifestUri)
+|    if ($ManifestUri -match '/manifest$') { return ($ManifestUri -replace '/manifest$', '/head') }
+|    '{0}/head' -f $ManifestUri.TrimEnd('/')
+|}
+|
+|function ConvertFrom-SIInvardiaHeadRing {
+|    <# PURE. The ring a /head 200 answer names: only a JSON WHOLE NUMBER 0-3 ([int] on PS 5.1, [long] on PS 7) is a ring;
+|       '1' (text), 1.5, 2.0, 4, -1, null, a missing ring and a body that is not JSON are all -1 (malformed). Returns
+|       @{ Ring (-1 = none); Kind (what it was, never the raw value) }. #>
+|    param([AllowNull()][AllowEmptyString()][string]$Body)
+|    $j = $null
+|    if ("$Body".Trim()) { try { $j = "$Body".TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
+|    if ($null -eq $j -or $j -is [string] -or $j -is [ValueType] -or $j -is [array]) { return [pscustomobject]@{ Ring = -1; Kind = 'an answer that is not a JSON object' } }
+|    if (-not $j.PSObject.Properties['ring']) { return [pscustomobject]@{ Ring = -1; Kind = 'no ring' } }
+|    $rv = $j.ring
+|    if (($rv -is [int] -or $rv -is [long]) -and $rv -ge 0 -and $rv -le 3) { return [pscustomobject]@{ Ring = [int]$rv; Kind = 'a ring' } }
+|    $kind = if ($null -eq $rv) { 'no ring' } elseif ($rv -is [string]) { 'a text value' } elseif ($rv -is [int] -or $rv -is [long]) { 'a number outside 0-3' }
+|            elseif ($rv -is [double] -or $rv -is [decimal] -or $rv -is [single]) { 'a fractional number' } else { 'a value of another type' }
+|    [pscustomobject]@{ Ring = -1; Kind = $kind }
+|}
+|
+|function Resolve-SIInvardiaRingAuthority {
+|    <#
+|        RING-AUTHORITY-1: the ring THIS run pulls for. NEVER throws. -OwnRing: the install's own ring (0-3, or $null / not a ring
+|        = none). -Seams.HeadHttp { param($Uri, $Body, $InstallKey, $KeyHeader, $InstallId) } -> @{ Status; Body; RetryAfter;
+|        RetryAfterHeader; Error } (default Invoke-SIInvardiaUpdateHttp), through Invoke-SIInvardiaRetry (-Seams.RetrySleep).
+|        Returns @{ Ring (0-3 or $null = no usable ring); RingSource ('record' | 'own' | ''); Refused; Malformed; Busy;
+|        RetryAfter (the seconds Invardia's Retry-After asked to wait on a busy answer; 0 = none was sent); Calls; Asked; Line }. Refused / Malformed /
+|        Busy: nothing is pulled this run and the own ring is NOT used (Ring $null, source ''). No install key / no licence /
+|        not asked = the own ring, as when Invardia cannot be reached (Asked $false). Line: plain words -- it reaches the
+|        Updates panel and the run record (no "head check", no "own ring" jargon).
+|    #>
+|    param([System.Collections.IDictionary]$Seams = @{}, [Parameter(Mandatory)][string]$HeadUri, [string]$KeyHeader,
+|          [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$Licence = '',
+|          [AllowNull()][AllowEmptyString()][string]$InstallId = '', [AllowNull()]$OwnRing = $null, [int]$TimeoutSec = 30,
+|          [ValidateRange(1, 3)][int]$MaxAttempts = 3)
+|    $own = ConvertTo-SIInvardiaPullRing $OwnRing
+|    $ownTxt = if ($own -ge 0) { "this installation's own update ring setting ($own)" } else { "this installation's own update ring setting (none is set)" }
+|    $res = [ordered]@{ Ring = $null; RingSource = ''; Refused = $false; Malformed = $false; Busy = $false; RetryAfter = 0; Calls = 0; Asked = $false; Line = '' }
+|    $useOwn = { param($why) $res.RingSource = 'own'; $res.Ring = $(if ($own -ge 0) { $own } else { $null }); $res.Line = "update ring: $why -- this run uses $ownTxt" }
+|    $noUpd = 'no update this run; it is checked again on the next run'
+|    # the Retry-After Invardia SENT with the answer given up on, in seconds; 0 = none sent -- never a guessed default
+|    # (UPDATE-RETRY-AFTER-1): no Retry-After = this check is given up and the next run asks again
+|    $waitOf = { param($a)
+|        $n = 0; try { $n = [int]$a.RetryAfter } catch { $n = 0 }
+|        if ($n -le 0) { $x = Get-SIInvardiaRetryAfterSeconds -RetryAfter (Get-SIInvardiaRetryAfterValue -Answer $a); if ($x -gt 0) { $n = $x } }
+|        [Math]::Max(0, $n) }
+|    # plain words, never "HTTP 0": a 503 / 429 the retry gave up on, or a busy check whose next answer was none / another error
+|    $busyLine = { param([int]$stc, [string]$extra)
+|        $ex = if ($extra) { " ($extra)" } else { '' }
+|        $what = if ($stc -eq 429) { "asked to slow down (HTTP 429$(if ($extra) { ", $extra" }))" }
+|                elseif ($stc -eq 503) { "is busy (HTTP 503$(if ($extra) { ", $extra" }))" }
+|                elseif ($stc -eq 0) { "was busy and then did not answer$ex" }
+|                else { "was busy and then answered HTTP $stc$ex" }
+|        $wait = if ($res.RetryAfter -gt 0) { "; Invardia asked to wait $($res.RetryAfter) seconds" } else { '' }
+|        "update ring: Invardia's update service $($what): no update this run; it is checked again on a later run$wait" }
+|    $key = "$InstallKey".Trim()
+|    try {
+|        if (-not "$KeyHeader".Trim()) { $KeyHeader = $script:SIInvardiaUpdateKeyHeader }
+|        if (-not $key -and $Seams['ReadSecret']) { try { $key = "$(& $Seams.ReadSecret $script:SIInvardiaUpdateSecretKey)".Trim() } catch { $key = '' } }
+|        $lic = $Licence
+|        if (-not "$lic".Trim() -and $Seams['ReadSecret']) { try { $lic = [string](& $Seams.ReadSecret $script:SIInvardiaUpdateSecretLicence) } catch { $lic = '' } }
+|        if (-not (Test-SIInvardiaInstallKeyFormat $key)) { & $useOwn "Invardia was not asked for this installation's update ring (no install key)"; return [pscustomobject]$res }
+|        if (-not "$lic".Trim()) { & $useOwn "Invardia was not asked for this installation's update ring (no licence)"; return [pscustomobject]$res }
+|        if ($HeadUri -notmatch '^https://[^/\s]+/') { & $useOwn "Invardia was not asked for this installation's update ring (the update address is not https)"; return [pscustomobject]$res }
+|        $http = if ($Seams['HeadHttp']) { $Seams['HeadHttp'] } else { { param($u, $b, $k, $hn, $id) Invoke-SIInvardiaUpdateHttp -Uri $u -Body $b -InstallKey $k -KeyHeader $hn -InstallId $id -TimeoutSec $TimeoutSec } }
+|        $iid = ConvertTo-SIInvardiaInstallId $InstallId
+|        # one head call (asked again on 503 / 429 by UPDATE-RETRY-AFTER-1); $siHeadCount counts every attempt and remembers
+|        # whether a 503 / 429 was met (Busy: once met, a later answer that is not a success makes no further call)
+|        $siHeadCount = @{ N = 0; Busy = $false }
+|        $call = { param($headBody) Invoke-SIInvardiaRetry -Call {
+|                      $siHeadCount.N++
+|                      $a = & $http $HeadUri $headBody $key $KeyHeader $iid
+|                      if ((Get-SIInvardiaAnswerStatus -Answer $a) -in @(429, 503)) { $siHeadCount.Busy = $true }
+|                      $a } -Sleep $Seams['RetrySleep'] -MaxAttempts $MaxAttempts }
+|        # the reason text Invardia sent, scrubbed and at most 300 characters (as Request-SIInvardiaManifest)
+|        $errOf = { param($jj) $t = ''; if ($jj -and -not ($jj -is [string]) -and -not ($jj -is [ValueType]) -and $jj.PSObject.Properties['error']) { $t = "$($jj.error)".Trim() }; $t = Hide-SIInvardiaSecret $t -Secret $key; if ($t.Length -gt 300) { $t = $t.Substring(0, 297) + '...' }; $t }
+|        $res.Asked = $true
+|        $h = & $call (([ordered]@{ kind = 'code'; licence = [string]$lic }) | ConvertTo-Json -Compress)
+|        $res.Calls = $siHeadCount.N
+|        $st = [int]$h.Status
+|        $j = $null; if ("$($h.Body)".Trim()) { try { $j = "$($h.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
+|        $bErr = & $errOf $j
+|        $bFields = @(); try { if ($j -and $j.PSObject.Properties['fields']) { $bFields = @($j.fields | ForEach-Object { if ($_ -is [string]) { $_ } elseif ($_.PSObject.Properties['field']) { "$($_.field)" } elseif ($_.PSObject.Properties['name']) { "$($_.name)" } }) } } catch { $bFields = @() }
+|        $repeat = $false; $why = ''
+|        # UPDATE-RETRY-AFTER-1: a 503 / 429 the retry gave up on -- or any later answer in this check that is not a success --
+|        # is BUSY: no further Invardia call (no repeat, no manifest pull; the same effect as PIM). Unlike PIM, which labels a
+|        # busy 503 'own', SI reports no ring and keeps the last ringSource; the check is recorded 'waiting', never failed. A
+|        # Retry-After Invardia sent is only said in the line; no wait is stored -- the next scheduled check asks.
+|        if ($siHeadCount.Busy -and -not ($st -ge 200 -and $st -lt 300)) {
+|            $res.Busy = $true; $res.RetryAfter = & $waitOf $h
+|            $res.Line = & $busyLine $st ''
+|            return [pscustomobject]$res
+|        }
+|        if ($st -eq 200) {
+|            $p = ConvertFrom-SIInvardiaHeadRing -Body ([string]$h.Body)
+|            if ($p.Ring -ge 0) {
+|                $res.Ring = $p.Ring; $res.RingSource = 'record'
+|                $res.Line = "update ring: $($p.Ring), as Invardia records it for this installation$(if ($own -ge 0 -and $own -ne $p.Ring) { " (this installation's own setting says $own; Invardia's record is used)" })"
+|                return [pscustomobject]$res
+|            }
+|            $res.Malformed = $true
+|            $res.Line = "update ring: Invardia's update service did not name a valid update ring for this installation ($($p.Kind)): $noUpd"
+|            return [pscustomobject]$res
+|        }
+|        elseif ($st -eq 409 -and $bErr -eq 'noRingOnRecord') { $why = 'Invardia has no update ring recorded for this installation yet (HTTP 409)'; $repeat = $true }
+|        elseif ($st -eq 422 -and ($bFields -contains 'ring')) { $why = "this version of Invardia's update service asks the installation for its update ring (HTTP 422)"; $repeat = $true }
+|        elseif ($st -eq 0 -or $st -eq 408 -or $st -ge 500) {
+|            # no answer (a timeout, a network error), 408 or a 5xx other than a 503 the retry gave up on: Invardia not reached --
+|            # RING-AUTHORITY-1 4(c), the same split as PIM
+|            $why = if ($st -eq 0) { 'Invardia could not be reached' } else { "Invardia's update service answered HTTP $st" }
+|            & $useOwn $why
+|            return [pscustomobject]$res
+|        }
+|        else {
+|            $res.Refused = $true
+|            $res.Line = "update ring: Invardia's update service did not confirm this installation's update ring (HTTP $st$(if ($bErr) { ": $bErr" })): $noUpd"
+|            return [pscustomobject]$res
+|        }
+|        # 409 noRingOnRecord / 422 [ring]: asked again WITH the own ring (the older contract) -- none set = nothing to ask with
+|        if ($own -lt 0) { & $useOwn $why; return [pscustomobject]$res }
+|        $h2 = & $call (([ordered]@{ kind = 'code'; licence = [string]$lic; ring = $own }) | ConvertTo-Json -Compress)
+|        $res.Calls = $siHeadCount.N
+|        $st2 = [int]$h2.Status
+|        if ($siHeadCount.Busy -and -not ($st2 -ge 200 -and $st2 -lt 300)) {
+|            # a 503 / 429 on the repeat is busy too: given up, never the own ring
+|            $res.Busy = $true; $res.RetryAfter = & $waitOf $h2
+|            $res.Line = & $busyLine $st2 'asked again with this installation''s own update ring setting'
+|            return [pscustomobject]$res
+|        }
+|        # the repeat counts refusals exactly as the first call: anything that is not 2xx and not "Invardia not reached" (0, 408,
+|        # 5xx) is a refusal -- 404 and a second 409 / 422 included; nothing is pulled
+|        if (-not (($st2 -ge 200 -and $st2 -lt 300) -or $st2 -eq 0 -or $st2 -eq 408 -or $st2 -ge 500)) {
+|            $res.Refused = $true
+|            $res.Line = "update ring: Invardia's update service did not confirm this installation's update ring (HTTP $st2, asked again with this installation's own update ring setting): $noUpd"
+|            return [pscustomobject]$res
+|        }
+|        & $useOwn $why
+|        [pscustomobject]$res
+|    } catch {
+|        # a fault inside this check is doubt: nothing ring-dependent changes this run (never the own ring)
+|        $res.Ring = $null; $res.RingSource = ''; $res.Refused = $true
+|        $em = Hide-SIInvardiaSecret "$($_.Exception.Message)" -Secret $key; if ($em.Length -gt 300) { $em = $em.Substring(0, 297) + '...' }
+|        $res.Line = "update ring: the check with Invardia's update service did not complete ($em): $noUpd"
+|        [pscustomobject]$res
 |    } finally { $key = $null }
 |}
 |
@@ -10188,10 +10372,12 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05
 |                     claimAgainResult = ''; claimAgainBy = ''; claimAgainUtc = $null
 |                     # 2026-10-23: the update waits for a pipeline run (the run gate) -- since when, why, run | store
 |                     waitsSinceUtc = $null; waitsReason = ''; waitsKind = ''
+|                     # RING-AUTHORITY-1 4(d): where the last run's ring came from -- 'record' (Invardia's /head), 'own', '' (none)
+|                     ringSource = ''
 |                     code = (New-SIInvardiaKindState); templates = (New-SIInvardiaKindState) }
 |    if ([string]::IsNullOrWhiteSpace($Json)) { return $s }
 |    try { $o = $Json | ConvertFrom-Json -ErrorAction Stop } catch { return $s }
-|    foreach ($k in 'source', 'channel', 'lastError', 'updatesEndpoint', 'updatesHeader', 'claimResult', 'claimReason', 'claimAgainResult', 'claimAgainBy', 'waitsReason', 'waitsKind') { if ($o.PSObject.Properties[$k] -and $null -ne $o.$k) { $s[$k] = "$($o.$k)" } }
+|    foreach ($k in 'source', 'channel', 'lastError', 'updatesEndpoint', 'updatesHeader', 'claimResult', 'claimReason', 'claimAgainResult', 'claimAgainBy', 'waitsReason', 'waitsKind', 'ringSource') { if ($o.PSObject.Properties[$k] -and $null -ne $o.$k) { $s[$k] = "$($o.$k)" } }
 |    foreach ($k in 'lastCheckUtc', 'claimUtc', 'claimAgainUtc', 'waitsSinceUtc') { if ($o.PSObject.Properties[$k]) { $s[$k] = ConvertTo-SIInvardiaUtc $o.$k } }
 |    foreach ($kind in $script:SIInvardiaUpdateKinds) {
 |        if (-not $o.PSObject.Properties[$kind] -or $null -eq $o.$kind) { continue }
@@ -10221,6 +10407,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05
 |                         claimResult = $State.claimResult; claimReason = $State.claimReason; claimUtc = (& $iso $State.claimUtc)
 |                         claimAgainResult = $State.claimAgainResult; claimAgainBy = $State.claimAgainBy; claimAgainUtc = (& $iso $State.claimAgainUtc) }
 |        if ($State.Contains('waitsSinceUtc') -and $State.waitsSinceUtc) { $o['waitsSinceUtc'] = (& $iso $State.waitsSinceUtc); $o['waitsReason'] = $State.waitsReason; $o['waitsKind'] = $State.waitsKind }
+|        if ($State.Contains('ringSource') -and "$($State.ringSource)".Trim()) { $o['ringSource'] = [string]$State.ringSource }
 |        foreach ($kind in $script:SIInvardiaUpdateKinds) {
 |            $k = [ordered]@{}
 |            foreach ($f in $State[$kind].Keys) { $v = $State[$kind][$f]; if ($f -like '*Utc') { $v = & $iso $v }; $k[$f] = $v }
@@ -10231,6 +10418,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05
 |    foreach ($max in 90, 50, 20, 0) {
 |        $short = { param($t) $t = "$t"; if ($t.Length -gt $max) { if ($max -le 3) { '' } else { $t.Substring(0, $max - 3) + '...' } } else { $t } }
 |        $c = [ordered]@{ source = $State.source; lastCheckUtc = (& $iso $State.lastCheckUtc) }
+|        # RING-AUTHORITY-1 4(d): where the last run's ring came from -- the heartbeat sends it as Update.ringSource (only these
+|        # two values; 24 characters, never dropped below)
+|        if ($State.Contains('ringSource') -and @('record', 'own') -ccontains "$($State.ringSource)") { $c['ringSource'] = "$($State.ringSource)" }
 |        foreach ($kind in $script:SIInvardiaUpdateKinds) {
 |            $k = $State[$kind]
 |            if (-not $k.lastAction -and $k.appliedSequence -lt 0) { continue }
@@ -10290,7 +10480,10 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '3bde05
 |    $k.lastAction = [string]$Result.Action; $k.lastReason = [string]$Result.Reason
 |    if ($Result.Manifest) { $k.lastVersion = [string]$Result.Version; $k.lastSequence = [long]$Result.Sequence; $k.lastRing = $(if ($null -ne $Result.Ring) { [int]$Result.Ring } else { $null }); $k.lastWave = $(if ($Result.PSObject.Properties['Wave']) { [string]$Result.Wave } else { '' }) }
 |    $k.hold = $(if ($Hold) { $Hold } elseif ($Result.Action -eq 'hold') { [string]$Result.Reason } else { '' })
-|    $k.nextTryUtc = $(if ($Result.Action -eq 'waiting' -and $Result.RetryAfter -gt 0) { $NowUtc.AddSeconds([int]$Result.RetryAfter) } else { $null })
+|    # UPDATE-RETRY-AFTER-1 (Invardia, round 2 of 3.1.83): there is NO stored wait -- a Retry-After above 120 s gives the check
+|    # up and the next SCHEDULED check (the nightly run, the wake-up after a pipeline run, an Update now) asks again; nothing may
+|    # skip or delay it. nextTryUtc stays in the state's shape (older states) and is always cleared.
+|    $k.nextTryUtc = $null
 |    # #1493 (Invardia's closed contract, 2026-11-28): an Invardia 5xx or a network error ('network') changed nothing at the
 |    # install and is asked again on the next run -- a RETRY, never the update's error (the heartbeat would read it as
 |    # "failed"). Its reason stays in this kind's lastAction / lastReason and in the log; only a real failure is the error.
@@ -11412,19 +11605,19 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaInstallId.ps1'] = @{ Sha256 = '981
 |    return $Record
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = 'd9f5b07e2a2d4463809ebf85ffbede39de02b1ee11e619d0b0c0a9053be0d223'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = 'b4b857274766ec8206667c5861eb2c78930523115ab20f15222aa92be0045b2f'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- RETRY-AFTER ON INVARDIA'S UPDATE CALLS (framework rule agreed with Invardia 2026-12-04, for every product:
 |    while invardia.com deploys, /api/updates/* can answer 503 with Retry-After: 30).
 |
 |    THE ONE RULE, used by every invardia.com update call SecurityInsight makes:
-|      * 503 and 429 are asked again: wait the Retry-After header's seconds (up to 120 s) -- BOTH RFC 9110 forms, delay-seconds
-|        and an HTTP-date (converted to the seconds from now; UPDATE-RETRY-AFTER-1, 3.1.82); 30 s when the header is missing
-|        or 0; a value that is neither is UNPARSABLE: the answer comes back at once (give up this check, never a guessed
-|        default); at most 3 attempts in all (a caller may ask for fewer: -MaxAttempts 1 = never asked again);
-|      * a Retry-After ABOVE 120 s is not waited for here: the answer comes back at once, so the caller's own "not before"
-|        (the update state's nextTryUtc, the next tick, the next check) applies;
+|      * 503 and 429 are asked again: wait the Retry-After header's seconds (up to 120 s) -- delay-seconds, or an HTTP-date
+|        read as the seconds from now (both RFC 9110 forms, precise 2026-12-04); 30 s when the header is missing, 0, or a date
+|        now or past; at most 3 attempts in all (a caller may ask for fewer: -MaxAttempts 1 = never asked again);
+|      * a Retry-After ABOVE 120 s, or one that cannot be read (not digits, not an HTTP-date), is not waited for: the answer
+|        comes back at once and the check is given up -- never a guessed default; the next SCHEDULED check asks again (no
+|        wait is stored that could skip or delay it: round 2 of 3.1.83);
 |      * every other answer -- 2xx (204 and 304 too), any other 4xx, 5xx other than 503, and no answer at all (status 0, or a
 |        call that throws) -- comes back from the FIRST attempt, exactly as before;
 |      * after the last attempt the LAST answer comes back unchanged, so each caller gives up exactly as it did before
@@ -11464,11 +11657,12 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = 'd9f5b07
 |}
 |
 |function Get-SIInvardiaRetryAfterSeconds {
-|    <# PURE. A Retry-After value (the header text, a number, a TimeSpan, .NET's RetryConditionHeaderValue, or nothing) -> its
-|       whole seconds (a number of any length; never more than [int]::MaxValue), or -1 when it is missing or 0 or less.
-|       UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04 from PIM's review): BOTH RFC 9110 forms are read -- delay-seconds,
-|       and an HTTP-date, converted to the seconds from -NowUtc (a date now or past = -1: the 30-second default, as PIM). A value that is NEITHER (garbage)
-|       is -2 = UNPARSABLE: the caller gives up this check (Get-SIInvardiaRetryStep), never a guessed default. #>
+|    <# PURE. A Retry-After value (the header text, a number, a TimeSpan, a date, .NET's RetryConditionHeaderValue, or nothing)
+|       -> its whole seconds (a number of any length; never more than [int]::MaxValue). Both RFC 9110 forms are read
+|       (UPDATE-RETRY-AFTER-1, precise 2026-12-04): delay-seconds, or an HTTP-date (IMF-fixdate, also RFC 850 / asctime)
+|       converted to the seconds from -NowUtc. -1 = no usable wait: missing / empty, 0, or a date now or in the past (the
+|       30 s floor applies). -2 = UNPARSABLE (not digits and not an HTTP-date, a negative number included): the check is
+|       given up at once -- never a guessed default. #>
 |    param([AllowNull()]$RetryAfter, [datetime]$NowUtc = [datetime]::UtcNow)
 |    $v = $RetryAfter
 |    if ($null -eq $v) { return -1 }
@@ -11478,9 +11672,12 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = 'd9f5b07
 |    if ($v -is [TimeSpan]) { $sec = $v.TotalSeconds }
 |    elseif ($v -is [DateTime] -or $v -is [DateTimeOffset]) { $sec = ($(if ($v -is [DateTimeOffset]) { $v.UtcDateTime } else { $v.ToUniversalTime() }) - $now).TotalSeconds }
 |    elseif ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal] -or $v -is [single] -or $v -is [int16] -or $v -is [byte]) { $sec = [double]$v }
+|    elseif ($v -is [datetime]) { $sec = ($v.ToUniversalTime() - $now).TotalSeconds }
+|    elseif ($v -is [DateTimeOffset]) { $sec = ($v.UtcDateTime - $now).TotalSeconds }
 |    elseif ($v.GetType().FullName -eq 'System.Net.Http.Headers.RetryConditionHeaderValue') {
 |        if ($null -ne $v.Delta) { $sec = $v.Delta.TotalSeconds }
-|        elseif ($null -ne $v.Date) { $sec = ($v.Date.UtcDateTime - $now).TotalSeconds }
+|        # (PowerShell unwraps the Nullable: .Date IS the DateTimeOffset -- never .Date.Value)
+|        elseif ($null -ne $v.Date) { $sec = (([DateTimeOffset]$v.Date).UtcDateTime - $now).TotalSeconds }
 |        else { return -2 }
 |    } else {
 |        $t = "$v".Trim()
@@ -11497,9 +11694,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = 'd9f5b07
 |}
 |
 |function ConvertTo-SIInvardiaRetryWait {
-|    <# PURE. A Retry-After value -> the seconds one wait of the rule lasts: its whole seconds (an HTTP-date: from now)
-|       clamped to 120; 30 when it is missing or 0 (0 waits 30 s, never a tight loop). Whether a value above 120, or an
-|       unparsable one, is waited for at all is Get-SIInvardiaRetryStep's: it is not. #>
+|    <# PURE. A Retry-After value -> the seconds one wait of the rule lasts: its whole seconds clamped to 120; 30 when it is
+|       missing, 0 (0 waits 30 s, never a tight loop) or a date now / past. Whether a value above 120, or an unreadable one,
+|       is waited for at all is Get-SIInvardiaRetryStep's: it is not (the check is given up). #>
 |    param([AllowNull()]$RetryAfter)
 |    $s = Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter
 |    if ($s -lt 1) { return 30 }
@@ -11531,9 +11728,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaRetry.ps1'] = @{ Sha256 = 'd9f5b07
 |    param([int]$Status, [AllowNull()]$RetryAfter, [int]$Attempt = 1, [ValidateRange(1, 3)][int]$MaxAttempts = 3)
 |    if ($Status -ne 503 -and $Status -ne 429) { return -1 }
 |    if ($Attempt -ge $MaxAttempts) { return -1 }
-|    # UPDATE-RETRY-AFTER-1: above 120 s, or a value that is neither delay-seconds nor an HTTP-date = give up this check
-|    $ra = Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter
-|    if ($ra -gt 120 -or $ra -eq -2) { return -1 }
+|    $raSec = Get-SIInvardiaRetryAfterSeconds -RetryAfter $RetryAfter
+|    # above 120 s, or a Retry-After that cannot be read: this check is given up at once (never a guessed default)
+|    if ($raSec -gt 120 -or $raSec -eq -2) { return -1 }
 |    ConvertTo-SIInvardiaRetryWait -RetryAfter $RetryAfter
 |}
 |
@@ -11779,7 +11976,8 @@ function Get-SILauncherPassThrough {
 function Get-SILauncherPackageUrl {
     <#
         PURE. Where the launcher asks Invardia for the release of the ring -- the address is the ONE difference between the
-        editions. Pro: the Pro package route (tenantId always, ring only when one is asked for: Invardia's default is ring 3).
+        editions. Pro: the Pro package route (tenantId always, ring only when one is asked for: without it Invardia answers
+        the installation's RECORDED ring, framework INSTALL-1 point 4).
         Community: the Community release of the ring (<base>/api/updates/securityinsight/community/<ring>; ring 3 when none
         is asked for).
     #>
@@ -11789,6 +11987,31 @@ function Get-SILauncherPackageUrl {
     $u = '{0}/api/install/securityinsight/package?tenantId={1}' -f "$BaseUrl".Trim().TrimEnd('/'), [uri]::EscapeDataString("$TenantId".Trim())
     if ($Ring -ge 0) { $u += ('&ring={0}' -f $Ring) }
     $u
+}
+
+function Get-SILauncherAnsweredRing {
+    <#
+        PURE. 3.1.83 (framework INSTALL-1 point 4 + RING-AUTHORITY-1): the ring Invardia's Pro package route answered for a
+        call WITHOUT a ring -- the installation's recorded ring, `ring` of the answer (0-3, a whole number). $null when the
+        answer names none or not a ring: the launcher then refuses (fail closed) -- it never assumes a ring. The signed
+        manifest must then name exactly this ring (Test-SILauncherPackage -Ring).
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Body)
+    $j = $null
+    if ("$Body".Trim()) { try { $j = "$Body" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
+    if (-not $j -or -not $j.PSObject.Properties['ring'] -or $null -eq $j.ring) { return $null }
+    $t = "$($j.ring)".Trim()
+    if ($t -notmatch '^[0-3]$') { return $null }
+    [int]$t
+}
+
+function Get-SILauncherAnsweredRingSource {
+    <# PURE. 3.1.83: `ringSource` of Invardia's Pro package answer ('record' | 'new' | 'asked'), '' when none. #>
+    param([AllowEmptyString()][AllowNull()][string]$Body)
+    $j = $null
+    if ("$Body".Trim()) { try { $j = "$Body" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
+    if (-not $j -or -not $j.PSObject.Properties['ringSource'] -or $null -eq $j.ringSource) { return '' }
+    "$($j.ringSource)".Trim()
 }
 
 function Get-SILauncherRouteRefusal {
@@ -11933,6 +12156,7 @@ function Test-SILauncherPackage {
 $code = 0
 $dir = ''
 $codeDir = ''
+$script:SILauncherRecordedRing = $null   # 3.1.83: the ring Invardia answered on record (Pro, no -UpdateRing)
 do {
     # ---- -ViaSupportApp needs the support session for THIS tenant: refused before anything is downloaded ----
     if ($ViaSupportApp) {
@@ -12022,9 +12246,11 @@ do {
 
         # ---- 2. ask Invardia for the release of the ring ----
         $ringAsked = if ($PSBoundParameters.ContainsKey('UpdateRing')) { [int]$UpdateRing } else { -1 }
-        $ringSigned = if ($ringAsked -ge 0) { $ringAsked } else { 3 }   # the default ring: a new install never starts ahead of its ring
+        # 3.1.83 (framework INSTALL-1 point 4 + RING-AUTHORITY-1): Pro without -UpdateRing asks WITHOUT a ring and takes the
+        # ring Invardia has on record (read from its answer below; -1 until then); Community without it: ring 3, as before
+        $ringSigned = if ($ringAsked -ge 0) { $ringAsked } elseif ($isPro) { -1 } else { 3 }
         $url = Get-SILauncherPackageUrl -TenantId $tid -Ring $ringAsked -Edition $edition
-        Write-Host ('Step 2 of {0}: asking Invardia for the {1} release of ring {2}{3}' -f $steps, $editionName, $ringSigned, $(if ($ringAsked -lt 0) { ' (the default)' } else { '' }))
+        Write-Host ('Step 2 of {0}: asking Invardia for the {1} release of {2}' -f $steps, $editionName, $(if ($ringSigned -ge 0) { 'ring {0}{1}' -f $ringSigned, $(if ($ringAsked -lt 0) { ' (the default)' } else { '' }) } else { 'the ring Invardia has on record for this installation' }))
         $getPackage = $seam['GetPackage']
         if (-not $getPackage) { $getPackage = { param([string]$Url, [string]$Token) Invoke-SILauncherPackageGet -Url $Url -Token $Token } }
         # Pro: the admin's ARM token (Invardia hands the Pro package only to a signed-in admin of the tenant); Community: anonymous
@@ -12040,6 +12266,19 @@ do {
             Write-Host ('Invardia did not hand out the {0} release: {1}' -f $editionName, $why) -ForegroundColor Red
             Write-Host ('Nothing was downloaded or installed. {0} installs only from Invardia''s signed release of its ring.' -f $editionName) -ForegroundColor Red
             $code = 3; break
+        }
+        if ($ringSigned -lt 0) {
+            # the ring on record, as Invardia answered it -- none = refused (never an assumed ring); the signed manifest is then
+            # checked against exactly this ring (fail closed, UPDATE-1.7)
+            $ringRec = Get-SILauncherAnsweredRing -Body ([string]$ans.Body)
+            if ($null -eq $ringRec) { Write-Host ('Invardia''s answer names no ring on record for this installation. Nothing was downloaded or installed. Run again with -UpdateRing 1, 2 or 3, or ask Invardia support.') -ForegroundColor Red; $code = 3; break }
+            # the route documents ringSource 'record' (the installation's recorded ring) or 'new' (ring 3 for a new one): any
+            # other or none = not a ring Invardia vouches for -- refused (fail closed)
+            $ringSrc = Get-SILauncherAnsweredRingSource -Body ([string]$ans.Body)
+            if ($ringSrc -notin 'record', 'new') { Write-Host ('Invardia''s answer does not confirm the ring on record for this installation. Nothing was downloaded or installed. Run again with -UpdateRing 1, 2 or 3, or ask Invardia support.' -f $ringSrc) -ForegroundColor Red; $code = 3; break }
+            $ringSigned = [int]$ringRec
+            $script:SILauncherRecordedRing = $ringSigned
+            Write-Host ('  Invardia has ring {0} on record for this installation: its release is installed, and the install keeps ring {0}' -f $ringSigned)
         }
         $trusted = if ($seam['TrustedKeys']) { @(& $seam['TrustedKeys']) } else { @((Get-SIInvardiaTrustedKeys).Keys) }
         $chk = Test-SILauncherPackage -Body ([string]$ans.Body) -Ring $ringSigned -TrustedKeys $trusted -Kind $(if ($isPro) { 'code' } else { 'community' })
@@ -12109,6 +12348,9 @@ do {
     # ---- run the full installer from the release, with exactly the parameters given ----
     $installer = [IO.Path]::Combine($tree, 'setup', 'Install-SecurityInsight.ps1')
     $pass = Get-SILauncherPassThrough -Bound $PSBoundParameters -Own $siOwn
+    # 3.1.83: the ring Invardia has on record (Pro, no -UpdateRing) goes to the installer, so it records THAT ring (0-3,
+    # ring 0 included)
+    if ($null -ne $script:SILauncherRecordedRing -and -not $pass.Contains('UpdateRing')) { $pass['UpdateRing'] = [int]$script:SILauncherRecordedRing }
     Write-Host ('Step {0} of {0}: running the installer of SecurityInsight {1} ({2}) with {3} parameter(s) as given: {4}' -f $steps, $treeVersion, $editionName, $pass.Count, $installer)
     $code = [int](@(& $runInstaller $installer $pass) | Select-Object -Last 1)
 

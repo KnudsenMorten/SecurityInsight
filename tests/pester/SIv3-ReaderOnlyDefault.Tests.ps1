@@ -29,7 +29,7 @@ Describe 'the default Azure role set is Reader only' {
             Should -Match "(?s)if \(\`$IncludeTagContributor\) \{\s*\`$tenantRolePairs \+= @\{Name='Tag Contributor'"
     }
     It 'no shipped script hard-codes Reader + Tag Contributor as a default any more' {
-        $hits = Get-ChildItem $script:SIRoot -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch '\\tests\\' } |
+        $hits = Get-ChildItem $script:SIRoot -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch '[\\/]tests[\\/]' } |
                 Select-String -Pattern "@\('Reader',\s*'Tag Contributor'\)" | ForEach-Object { '{0}:{1}' -f $_.Filename, $_.LineNumber }
         @($hits).Count | Should -Be 0 -Because ($hits -join ', ')
     }

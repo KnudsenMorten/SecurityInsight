@@ -710,6 +710,8 @@ function Send-SIHeartbeatTick {
           [AllowNull()][AllowEmptyString()][string]$DocsVersion,
           # Invardia 2026-11-20: the extra heartbeat after a support grant changed -- no half-hour claim (see above)
           [switch]$Extra,
+          # #1567 HB-EDGE-1: why this extra heartbeat goes -- support-access (default) | run-start | run-end (the tick's line)
+          [AllowEmptyString()][string]$ExtraReason = '',
           # OPEN-04: forces the signedRequests field's switch (tests)
           [AllowNull()]$SignedRequestsField,
           # #1395 LAST-RUN-1: the rows LastRun is built from (tests; default: read through -ClaimInvoke / -DataInvoke)
@@ -919,7 +921,7 @@ function Send-SIHeartbeatTick {
         $sentFields = @($had | Where-Object { $s.Record.PSObject.Properties[$_] })
         $dropped = @($had | Where-Object { -not $s.Record.PSObject.Properties[$_] })
         $etaNote = if ($etaState.Dropped -and $s.Record.PSObject.Properties['Pipeline']) { 'Invardia did not take the pipeline estimate -- sent again without it' } else { '' }
-        $note = @($sizeNote, $etaNote, $(if ($dropped.Count) { 'Invardia did not take ' + ($dropped -join ', ') + ' -- sent again without them' } else { '' }), $(if ($progress -and $s.Record.PSObject.Properties['runProgress']) { 'pipeline ' + $progress.state } else { '' }), $(if ($ssa) { [string]$ssa.Text } else { '' }), $(if ($sgs) { [string]$sgs.Text } else { '' }), $saLine, $(if ($Extra) { 'the extra heartbeat after a support access change' } else { '' })) | Where-Object { $_ }
+        $note = @($sizeNote, $etaNote, $(if ($dropped.Count) { 'Invardia did not take ' + ($dropped -join ', ') + ' -- sent again without them' } else { '' }), $(if ($progress -and $s.Record.PSObject.Properties['runProgress']) { 'pipeline ' + $progress.state } else { '' }), $(if ($ssa) { [string]$ssa.Text } else { '' }), $(if ($sgs) { [string]$sgs.Text } else { '' }), $saLine, $(if ($Extra) { switch ("$ExtraReason") { 'run-start' { 'the extra heartbeat at the run''s start' } 'run-end' { 'the extra heartbeat at the run''s end' } default { 'the extra heartbeat after a support access change' } } } else { '' })) | Where-Object { $_ }
         $sentRes = & $out 'sent' (Get-SIHeartbeatTickLine -Status 'sent' -Context $Context -Answer $answer -Fields $sentFields -Note ($note -join '; ')) $s.Record $true
         # #1540: what Invardia's answer said about support (support.state, supportConsent.level) -- the heartbeat script closes
         # an open support grant at once when it went down; '' = not said

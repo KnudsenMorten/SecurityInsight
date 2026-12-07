@@ -141,12 +141,15 @@ function Get-DiscoveryFromMDE {
 
     # #475 STREAMING (the discover phase of a run collected in parts): each page becomes assets and goes straight into
     # the parts -- the source is never all held.
+    # #1602: /api/machines gives no count of its own -- said, and this read is judged by the asset-drop check as before (never a guessed count)
+    $noCount = '   MDE: Defender for Endpoint gives no device count of its own -- this read is judged by the asset-drop check as before.'
     $stream = $global:SI_DiscoverStream
     if ($stream) {
         $onPage = { param($PageRows) $batch = New-Object System.Collections.Generic.List[object]; foreach ($m in $PageRows) { $x = & $buildMachine $m; if ($x) { $batch.Add($x) } }; $null = Add-SIDiscoverStreamAssets -Stream $stream -Assets $batch.ToArray() }
         $page = Invoke-SIPagedRest -Url $url -Token $token -SourceLabel 'MDE /api/machines' -OnPage $onPage
         if (-not $page.Complete) { Write-Warning ('MDE: {0} -- continuing with {1} row(s) from {2} page(s); the run is NOT blocked.' -f $page.Error, $page.Count, $page.Pages) }
         Set-SIFullSourcePull -SourceSystem 'mde' -Complete ([bool]$page.Complete) -ErrorText ([string]$page.Error)
+        if (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue) { Write-SIInfo $noCount }
         if ($global:SI_DiscoverStreamCounts) { $global:SI_DiscoverStreamCounts['MDE'] = [int]$page.Count }
         Write-SIInfo ('   MDE: {0} row(s) streamed into {1} part(s), page by page' -f $page.Count, $stream.Parts)
         return
@@ -159,6 +162,7 @@ function Get-DiscoveryFromMDE {
             $page.Error, $rows.Count, $page.Pages)
     }
     Set-SIFullSourcePull -SourceSystem 'mde' -Complete ([bool]$page.Complete) -ErrorText ([string]$page.Error)
+    if (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue) { Write-SIInfo $noCount }
 
     $_total = $rows.Count; $_i = 0
     Reset-SIProgress -Label 'MdeDevices' -ErrorAction SilentlyContinue

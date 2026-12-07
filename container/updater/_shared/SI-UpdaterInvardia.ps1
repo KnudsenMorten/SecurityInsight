@@ -23,12 +23,15 @@
       5. the state (source, last manifest per kind, applied sequence, holds, last check) into the Key Vault
          (SI-Update-State) and, on Pro, cfg.InstallState 'UpdateState' for the web app and the health check.
 
-    THE RING (framework UPDATE-1.7, operator 2026-10-06: "Solution (si, pim) decides WHAT version and WHICH Ring to release
-    in updates, Invardia relays only"): every pull carries THIS environment's own ring -- SI_UPDATER_RING on the job, else
-    the ring recorded for the install (cfg.InstallState 'Ring': Set-SIInstallRing.ps1 / 'Update ring' on the Settings page /
-    the guided install), else the admin's 'Update ring' setting. The signed manifest must name that ring. No ring known = NO
-    pull on the install route (the run says why and ends); a Community install that never recorded one takes ring 3 (broad).
-    Rings 0-3 for both editions.
+    THE RING (framework RING-AUTHORITY-1, owner 2026-11-30 "Invardia's record (Recommended)"; replaces the ring part of
+    UPDATE-1.7): on the INSTALL route (Pro) the ring is Invardia's RECORD of this install -- the updater asks POST /head
+    WITHOUT a ring and pulls for the ring it names (Resolve-SIInvardiaRingAuthority, the same rule as PIM and EPS). The
+    install's OWN ring -- SI_UPDATER_RING on the job, else the ring recorded for the install (cfg.InstallState 'Ring'), else
+    the admin's 'Update ring' setting -- is used only when Invardia cannot be reached (no answer / 408 / 5xx), answers 409
+    noRingOnRecord, or an older Invardia answers 422 [ring]. A 429, a refusal (401 / 403 / 404 / another 4xx, also on the
+    repeat with the own ring) or a 200 without a usable ring = NO pull this run and never the own ring (said, asked again next
+    run). The signed manifest must name the ring pulled for. The anonymous Community route is out of scope: it keeps its own
+    ring, and one that never recorded one takes ring 3 (broad). Rings 0-3 for both editions.
 
     Configuration (environment on the updater job): SI_UPDATER_KEY_VAULT (required), [SI_UPDATER_RING = 0..3],
     [SI_UPDATER_INVARDIA_BASE_URL],
@@ -199,7 +202,8 @@ function Get-SIUpdaterInvardiaCodeDecision {
 
 function Resolve-SIUpdaterInvardiaRing {
     <#
-        UPDATE-1.7: the ring THIS environment pulls for -- SecurityInsight decides it, Invardia only relays. Returns
+        The install's OWN ring (UPDATE-1.7). On the install route it is only the FALLBACK of RING-AUTHORITY-1 (Invardia's
+        record decides: Resolve-SIInvardiaRingAuthority); on the anonymous Community route it is the ring. Returns
         @{ Ring (0..3 or $null); Source; Reason }:
           1. SI_UPDATER_RING on the updater job (-EnvRing) -- also recorded as the install's ring (cfg.InstallState 'Ring');
           2. else the ring recorded for the install (cfg.InstallState 'Ring'; the admin's 'Update ring' setting is recorded
@@ -533,13 +537,54 @@ function Invoke-SIUpdaterFromInvardia {
         $installId = if ((Get-Command -Name Resolve-SIInvardiaInstallId -ErrorAction SilentlyContinue) -and $s['ReadSecret'] -and $s['WriteSecret']) { Resolve-SIInvardiaInstallId -ReadSecret $s['ReadSecret'] -WriteSecret $s['WriteSecret'] -ReadVersions $s['ReadVersions'] }
                       elseif ((Get-Command -Name Get-SIInvardiaInstallId -ErrorAction SilentlyContinue) -and $s['ReadSecret']) { Get-SIInvardiaInstallId -ReadSecret $s['ReadSecret'] -ReadVersions $s['ReadVersions'] } else { '' }
         Write-UpdLog ("install id: {0}" -f $(if ($installId) { 'present (sent to Invardia with the update check)' } else { 'none -- the vault could not be read or written; sent without it this time' }))
+        # ---- RING-AUTHORITY-1: on the install route the ring is Invardia's record (POST /head WITHOUT a ring); the own ring
+        # resolved above only on the fallbacks. A refused / malformed / 429 answer: nothing ring-dependent this run. The head is
+        # asked with the real HTTP client, or a test's HeadHttp seam -- a test that stubs only the manifest (Http) is not asked. ----
+        $ringStop = $null
+        # the anonymous Community route never asks Invardia's record: no source is reported ('' -- as PIM records for a run
+        # that never asked; Update.ringSource is then left out of the heartbeat)
+        $global:SI_UpdaterRingSource = ''
+        if ($route -ne 'community') {
+            $headSeams = $s
+            if (-not $s['HeadHttp'] -and $s['Http']) { $headSeams = $null }
+            if ($headSeams) {
+                # every scheduled check asks /head (UPDATE-RETRY-AFTER-1: no stored wait may skip or delay the nightly run, the
+                # wake-up after a pipeline run or an Update now)
+                $ra = Resolve-SIInvardiaRingAuthority -Seams $headSeams -HeadUri (Get-SIInvardiaHeadUri -ManifestUri $ep.ManifestUri) -KeyHeader $ep.KeyHeader -InstallId $installId -OwnRing $ringPick.Ring
+                Write-UpdLog $ra.Line
+                if ($ra.Refused -or $ra.Malformed -or $ra.Busy) {
+                    $ringStop = $ra
+                    $ringPick = [pscustomobject]@{ Ring = $null; Source = ''; Reason = $ra.Line }
+                    # a stopped check used no ring: the state and the reports keep the LAST run's source and ring (as PIM's
+                    # Get-PimUpdaterRunRing) -- never '' written over them, never the own ring reported as the effective one
+                    $global:SI_UpdaterRingSource = [string]$state['ringSource']
+                    $global:SI_UpdaterResolvedRing = $null
+                    try { if ($null -ne $state.code.lastRing -and "$($state.code.lastRing)".Trim() -match '^[0-3]$') { $global:SI_UpdaterResolvedRing = [int]"$($state.code.lastRing)".Trim() } } catch { $global:SI_UpdaterResolvedRing = $null }
+                    # said ONCE in the run record, as the manifest step (the agreed FailedStep list); a 429 / 503 is a retry --
+                    # never the update's error; the 15-minute image check says nothing (the nightly run reports it)
+                    if (-not $ra.Busy -and -not $imgCheck) { & $fail 'manifest' ([string]$ra.Line) }
+                } else {
+                    $ringPick = [pscustomobject]@{ Ring = $ra.Ring; Source = $(if ($ra.RingSource -eq 'record') { 'record' } else { $ringPick.Source }); Reason = $ra.Line }
+                    $global:SI_UpdaterRingSource = [string]$ra.RingSource
+                    $global:SI_UpdaterResolvedRing = $ringPick.Ring
+                }
+            } else { $global:SI_UpdaterRingSource = 'own' }
+        }
+        if (-not $ringStop) { $state['ringSource'] = [string]$global:SI_UpdaterRingSource }
         $ask = {
             param($kind)
             $k = $state[$kind]
-            if ($k.nextTryUtc -and $now -lt [datetime]$k.nextTryUtc) {
-                Write-UpdLog ("{0}: Invardia asked to wait until {1:yyyy-MM-dd HH:mm}Z -- not asked this run" -f $kind, [datetime]$k.nextTryUtc)
-                return $null
+            if ($ringStop) {
+                # RING-AUTHORITY-1 4(c): no update, no install, no fallback to the own ring, no second call this run -- recorded in
+                # the state like any check (a 429 / 503 = 'waiting', a retry -- no wait is stored, the next scheduled check asks; a
+                # refusal / malformed = 'refused', the update's error)
+                $rs = New-SIInvardiaManifestResult -Kind $kind -Action $(if ($ringStop.Busy) { 'waiting' } else { 'refused' }) -StatusCode 0 -Reason ([string]$ringStop.Line -replace '^update ring: ', '')
+                Set-SIInvardiaUpdateCheck -State $state -Result $rs -NowUtc $now
+                Write-UpdLog ("{0} manifest: not asked -- {1}" -f $kind, $rs.Reason)
+                return $rs
             }
+            # (round 2 of 3.1.83, UPDATE-RETRY-AFTER-1: no stored wait -- a nextTryUtc an older updater left is ignored and cleared;
+            # every scheduled check asks)
             $r = if ($route -eq 'community') {
                      # the Community route (anonymous, per ring): the same signed-manifest checks, answered in the same shape
                      if ($null -eq $ringPick.Ring) { New-SIInvardiaManifestResult -Kind $kind -Action 'off' -Reason $ringPick.Reason }
@@ -555,6 +600,8 @@ function Invoke-SIUpdaterFromInvardia {
                          -AppliedWave $(if ($k.Contains('appliedWave')) { [string]$k.appliedWave } else { '' }) -AppliedVersion ([string]$k.appliedVersion) -InstallId $installId
                  }
             Set-SIInvardiaUpdateCheck -State $state -Result $r -NowUtc $now
+            # a 204 (nothing released for the ring) carries no manifest: the ring asked for is still the ring this install is on
+            if ($r -and "$($r.Action)" -eq 'none' -and $null -ne $ringPick.Ring) { try { $k.lastRing = [int]$ringPick.Ring } catch { } }
             Write-UpdLog ("{0} manifest: {1} -- {2}" -f $kind, $r.Action, $r.Reason)
             # CR3 (#657): a manifest Invardia served for a pre-release wave -- said once in the log
             if ($r.PSObject.Properties['Wave'] -and "$($r.Wave)".Trim()) { Write-UpdLog ("{0}: Invardia serves {1} to this install early, in the pre-release wave '{2}' (no ring move; the header shows it)" -f $kind, $r.Version, $r.Wave) }
@@ -595,7 +642,10 @@ function Invoke-SIUpdaterFromInvardia {
         # manifest that was not read, or that serves another version, installs nothing (said; the forced run reports it)
         if (-not $imgCheck -and $global:SI_UpdaterForce -and "$($global:SI_UpdaterForce.Version)".Trim()) {
             $fv = "$($global:SI_UpdaterForce.Version)".Trim()
-            $fWhy = if (-not $code) { 'the ring''s signed manifest was not read this run, so {0} was not installed' -f $fv }
+            # (a check stopped before the manifest -- the ring not confirmed, Invardia busy -- returns a result WITHOUT a manifest:
+            # the same as not read)
+            $fNot = if ($ringStop) { ([string]$ringStop.Line -replace '^update ring: ', '').Trim() } elseif ($code -and "$($code.Reason)".Trim()) { "$($code.Reason)".Trim() } else { '' }
+            $fWhy = if (-not $code -or -not $code.Manifest) { 'the ring''s signed manifest was not read this run{1}, so {0} was not installed' -f $fv, $(if ($fNot) { " ($fNot)" } else { '' }) }
                     elseif ((Compare-SIInvardiaVersion "$($code.Version)" $fv) -ne 0) { 'the ring''s signed manifest serves {0}, not the {1} the force names -- nothing was installed' -f $code.Version, $fv }
                     else { '' }
             if ($fWhy) { $global:SI_UpdaterForce.Refused = $fWhy; Write-UpdLog ('code: forced update -- {0}' -f $fWhy); & $save; return 0 }

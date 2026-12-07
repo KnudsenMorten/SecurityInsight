@@ -4,6 +4,7 @@
       * Test-SIUpdateNowUpdaterRunning: is an execution of the updater running now (ARM executions shape);
       * New-SIUpdateNowStartTemplate:   the start body for the updater job with SI_UPDATER_MODE set;
       * New-SIJobStartTemplate:         the same body for any job, with any values (the one builder both use).
+      * Start-SIHeartbeatEdge:          #1567 HB-EDGE-1 -- the heartbeat job started at a pipeline run's start and end.
     Used by the heartbeat's "update now" (SI-UpdateNowSignal.ps1, Pro), by the pipeline runner when an update waits for a
     run (Invoke-SIJobFlowRun.ps1, #897) and by the updater's second update (Start-SIUpdater.ps1, #897). They live here, not
     in SI-UpdateNowSignal.ps1, because the runner and the updater are in every edition and must not load a Pro file.
@@ -49,6 +50,56 @@ function New-SIJobStartTemplate {
     $out = [ordered]@{ name = [string]$c.name; image = [string]$c.image; env = $vars.ToArray() }
     foreach ($k in 'resources', 'command', 'args') { if ($c.PSObject.Properties[$k] -and $null -ne $c.$k) { $out[$k] = $c.$k } }
     [ordered]@{ containers = @([pscustomobject]$out) }
+}
+
+function Invoke-SIHeartbeatEdgeArm {
+    <#
+        3.1.83 review: the run-edge heartbeat's ONE short ARM call (GET or POST) -- Invoke-SIAzRestRequest -MaxAttempts 1
+        -TimeoutSec 20 (no retry, no Retry-After wait, no busy-retry), a 404 = $null. Returns the parsed body ($null when empty).
+        Throws on any other failure (Start-SIHeartbeatEdge turns it into its Why).
+    #>
+    param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Path, $Body, [string]$ApiVersion = '2025-07-01',
+          [int]$TimeoutSec = 20)
+    if (-not (Get-Command -Name Invoke-SIAzRestRequest -ErrorAction SilentlyContinue)) { throw 'the Azure REST client is not loaded' }
+    $uri = if ($Path -match '^https://') { $Path } else { 'https://management.azure.com' + $Path }
+    if ($ApiVersion -and $uri -notmatch '[?&]api-version=') { $uri += $(if ($uri -match '\?') { '&' } else { '?' }) + 'api-version=' + $ApiVersion }
+    $json = if ($null -ne $Body -and -not ($Body -is [string])) { $Body | ConvertTo-Json -Depth 50 -Compress } else { $Body }
+    if ($Method.ToUpperInvariant() -eq 'POST' -and ($null -eq $json -or ([string]$json) -eq '')) { $json = '{}' }
+    $r = Invoke-SIAzRestRequest -Method $Method -Uri $uri -Body $json -AllowNotFound -MaxAttempts 1 -TimeoutSec $TimeoutSec -What ('the heartbeat at the run''s edge ({0})' -f $Method)
+    if (-not $r -or [string]::IsNullOrWhiteSpace([string]$r.Content)) { return $null }
+    $r.Content | ConvertFrom-Json
+}
+
+function Start-SIHeartbeatEdge {
+    <#
+        #1567 (framework HEARTBEAT-FIELDS HB-EDGE-1, Invardia 2026-11-22, SI SUP-2026-00669): a heartbeat when a pipeline run
+        STARTS and one when it ENDS, so Pipeline at Invardia is never a half hour old around a run's edge. The runner starts ONE
+        extra execution of the heartbeat job (caj-si-heartbeat) with SI_HEARTBEAT_EXTRA = run-start | run-end -- the same way the
+        support grant starts its SupportAccess heartbeat (New-SIJobStartTemplate: its own container, every variable kept). That
+        execution sends the FULL heartbeat at once, outside the half hour's claim, through the same uplink, with the same
+        2xx-only rule and fields (engine\heartbeat\Invoke-SIHeartbeat.ps1). Rate: at most ONE per run and edge per process
+        (-Sent, a hashtable the caller keeps): a resumed run sends its start again, never more.
+        THE CALLS ARE SHORT (3.1.83 review): this runs INSIDE a customer's pipeline run, so the GET and the POST go through
+        Invoke-SIHeartbeatEdgeArm -- ONE attempt each, 20 seconds at most, no retry and no busy-retry (the long ARM reader,
+        Invoke-SIArm, waits up to 300 s x 6 + its busy retry). -Arm { param($Method, $Path, $Body) } is a seam for tests only;
+        -Base = '.../providers/Microsoft.App/jobs'. Returns @{ Started; Execution; Why }. NEVER throws: a heartbeat that could
+        not be started never touches the run.
+    #>
+    param([scriptblock]$Arm, [Parameter(Mandatory)][string]$Base, [Parameter(Mandatory)][ValidateSet('run-start', 'run-end')][string]$Edge,
+          [AllowEmptyString()][string]$FlowRunId = '', [System.Collections.IDictionary]$Sent, [string]$Job = 'caj-si-heartbeat',
+          [string]$ApiVersion = '2025-07-01')
+    $res = { param($ok, $ex, $why) [pscustomobject]@{ Started = [bool]$ok; Execution = [string]$ex; Why = [string]$why } }
+    try {
+        $key = '{0}|{1}' -f $Edge, $FlowRunId
+        if ($null -ne $Sent) { if ($Sent.Contains($key)) { return (& $res $false '' 'sent already for this run') }; $Sent[$key] = [datetime]::UtcNow }
+        $path = '{0}/{1}' -f $Base.TrimEnd('/'), $Job
+        $call = { param($m, $p, $b) if ($Arm) { & $Arm $m $p $b } else { Invoke-SIHeartbeatEdgeArm -Method $m -Path $p -Body $b -ApiVersion $ApiVersion } }
+        $j = & $call 'GET' $path $null
+        if ($null -eq $j) { return (& $res $false '' ('{0} is not a job of this install' -f $Job)) }
+        $r = & $call 'POST' ($path + '/start') (New-SIJobStartTemplate -Job $j -Env ([ordered]@{ SI_HEARTBEAT_EXTRA = $Edge }) -What $Job)
+        $n = ''; if ($r) { if ($r.PSObject.Properties['name']) { $n = [string]$r.name }; if (-not $n -and $r.PSObject.Properties['id'] -and $r.id) { $n = ([string]$r.id -split '/')[-1] } }
+        & $res $true $n ''
+    } catch { & $res $false '' ([string]$_.Exception.Message) }
 }
 
 function New-SIUpdateNowStartTemplate {

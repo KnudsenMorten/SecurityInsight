@@ -94,8 +94,8 @@
       "help": "People (UPNs). You, the person running the install, become the web app's first SuperAdmin and these become Admins. When the install runs as an application (the Invardia Support app), the application cannot sign in to the web app: these people become the SuperAdmins instead, and at least one is required." },
     { "key": "assetTaggingWrites", "page": "features", "label": "Let asset tagging write tags (Defender, Azure, Entra)", "type": "bool", "default": false,
       "help": "Asset tagging runs as its own identity and only REPORTS what it would tag. On = that identity is granted the write permissions (Defender machine tags, Tag Contributor, custom security attributes); the tags are written only once you also switch writing on in the web app." },
-    { "key": "updateRing",     "page": "database", "label": "Update ring", "type": "int", "choices": [ 1, 2, 3 ], "min": 1, "max": 3, "default": 3,
-      "help": "Which release ring this install follows. 3 = broad (default), 2 = early / design partners, 1 = internal test." },
+    { "key": "updateRing",     "page": "database", "label": "Update ring", "type": "int", "choices": [ 0, 1, 2, 3 ], "min": 0, "max": 3,
+      "help": "Which release ring this install follows: 1 = first, 2 = second, 3 = last (ring 0 is reserved for SecurityInsight's own test installations). Not given: the ring the installation has on record (a re-run keeps it); 3 for a new installation." },
     { "key": "serviceNowUrl",  "page": "pro", "label": "ServiceNow instance URL (optional)", "type": "string", "pattern": "^https://[^/]+\\.service-now\\.com/?$",
       "help": "Optional CMDB / vulnerability connector. Its credentials are added afterwards in the web app." },
 

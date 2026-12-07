@@ -23,7 +23,7 @@
         404 product   422 invalid request (fields; 'ring' when the pull carries none)   429 slow down (Retry-After)
         503 + 429 are asked again in the same run after Retry-After (up to 120 s; 30 s without one), at most 3 attempts in
         all (SI-InvardiaRetry.ps1, framework rule 2026-12-04: invardia.com answers 503 while it deploys); then as above. A
-        Retry-After above 120 s is not waited for: the answer decides at once (429 -> nextTryUtc)
+        Retry-After above 120 s, or unreadable, is not waited for: the answer decides at once (429 -> waiting; the next scheduled check asks)
     THE RING IS SECURITYINSIGHT'S (framework UPDATE-1.7, operator 2026-10-06: "Solution (si, pim) decides WHAT version and
       WHICH Ring to release in updates, Invardia relays only"): the pull carries this environment's OWN ring -- the updater's
       SI_UPDATER_RING, else the ring recorded for the install (cfg.InstallState 'Ring', #308). With no ring known, NO pull is
@@ -412,8 +412,9 @@ function Get-SIInvardiaRetryAfter {
             $h = [string]$Response.Headers['Retry-After']
             if (-not [int]::TryParse($h, [ref]$ra)) { $d = [datetime]::MinValue; if ([datetime]::TryParse($h, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$d)) { $ra = [int][Math]::Max(0, ($d - [datetime]::UtcNow).TotalSeconds) } }
         } elseif ($Response.Headers.RetryAfter) {
-            if ($Response.Headers.RetryAfter.Delta) { $ra = [int]$Response.Headers.RetryAfter.Delta.Value.TotalSeconds }
-            elseif ($Response.Headers.RetryAfter.Date) { $ra = [int][Math]::Max(0, ($Response.Headers.RetryAfter.Date.Value.UtcDateTime - [datetime]::UtcNow).TotalSeconds) }
+            # (PowerShell unwraps the Nullables: .Delta IS the TimeSpan and .Date the DateTimeOffset -- never .Value)
+            if ($null -ne $Response.Headers.RetryAfter.Delta) { $ra = [int]([TimeSpan]$Response.Headers.RetryAfter.Delta).TotalSeconds }
+            elseif ($null -ne $Response.Headers.RetryAfter.Date) { $ra = [int][Math]::Max(0, (([DateTimeOffset]$Response.Headers.RetryAfter.Date).UtcDateTime - [datetime]::UtcNow).TotalSeconds) }
         }
     } catch { }
     $ra
@@ -562,7 +563,7 @@ function Request-SIInvardiaManifest {
         # Invardia S16: the lasting id, READ ONLY (never created by the pull); '' = no header
         $iid = if ($PSBoundParameters.ContainsKey('InstallId')) { ConvertTo-SIInvardiaInstallId $InstallId } elseif ($Seams['ReadSecret'] -or $Seams['ReadVersions']) { Get-SIInvardiaInstallId -ReadSecret $Seams['ReadSecret'] -ReadVersions $Seams['ReadVersions'] } else { '' }
         $http = if ($Seams['Http']) { $Seams['Http'] } else { { param($u, $b, $k, $hn, $id) Invoke-SIInvardiaUpdateHttp -Uri $u -Body $b -InstallKey $k -KeyHeader $hn -InstallId $id -TimeoutSec $TimeoutSec } }
-        # 503 / 429: asked again after Retry-After (up to 120 s, 30 s without one; above 120 s not waited for -- nextTryUtc
+        # 503 / 429: asked again after Retry-After (up to 120 s, 30 s without one; above 120 s or unreadable: given up -- the next scheduled check
         # applies), at most -MaxAttempts; then the last answer decides below exactly as before. The pull is a READ -- Invardia
         # changes nothing for it -- so asking again doubles nothing.
         $body0 = New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN
@@ -586,8 +587,11 @@ function Request-SIInvardiaManifest {
                 return (New-SIInvardiaManifestResult -Kind $Kind -Action 'invalid' -StatusCode 422 -Fields $fields -Reason ("Invardia refused the request as invalid; fields: {0}{1}" -f $(if ($fields.Count) { $fields -join ', ' } else { 'none named' }), $ringHint))
             }
             429 {
-                $ra = [int]$r.RetryAfter; if ($ra -le 0) { $ra = 3600 }
-                return (New-SIInvardiaManifestResult -Kind $Kind -Action 'waiting' -StatusCode 429 -RetryAfter $ra -Reason ("Invardia asked to slow down -- not asked again for {0} s" -f $ra))
+                # UPDATE-RETRY-AFTER-1 (round 2 of 3.1.83): no stored wait and never a guessed default -- the check is given up
+                # and the next SCHEDULED check asks again; the Retry-After Invardia sent (0 = none) is only said
+                $ra = 0; try { $ra = [int]$r.RetryAfter } catch { $ra = 0 }
+                if ($ra -le 0) { $x = Get-SIInvardiaRetryAfterSeconds -RetryAfter (Get-SIInvardiaRetryAfterValue -Answer $r); $ra = $(if ($x -gt 0) { $x } else { 0 }) }
+                return (New-SIInvardiaManifestResult -Kind $Kind -Action 'waiting' -StatusCode 429 -RetryAfter $ra -Reason ("Invardia asked to slow down -- asked again at the next scheduled check{0}" -f $(if ($ra -gt 0) { " (Invardia asked to wait $ra seconds)" } else { '' })))
             }
             0   { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'network' -Reason ("Invardia could not be reached: {0}" -f (Hide-SIInvardiaSecret ([string]$r.Error) -Secret $key))) }
             default {
@@ -610,6 +614,170 @@ function Request-SIInvardiaManifest {
             -ManifestB64 (& $prop 'manifestB64') -Signature (& $prop 'signature')
     } catch {
         New-SIInvardiaManifestResult -Kind $Kind -Action 'error' -Reason (Hide-SIInvardiaSecret ("the update check did not complete: {0}" -f $_.Exception.Message) -Secret $key)
+    } finally { $key = $null }
+}
+
+# ---- RING-AUTHORITY-1 (framework; owner decision 2026-11-30 "Invardia's record (Recommended)") ----------------------------
+# The ring a PRO install runs is Invardia's RECORD of it -- the same rule as PIM (Resolve-PimInvardiaRingAuthority) and EPS
+# (Resolve-EpsUpdateRing). The updater asks POST /head WITHOUT a ring; Invardia answers for the recorded ring and names it.
+# The install's own ring (SI_UPDATER_RING / cfg 'Ring' / the Update ring setting) is used ONLY when: Invardia cannot be
+# reached (no answer / a timeout, 408, a 5xx other than 503), /head answers 409 noRingOnRecord, or an OLDER Invardia answers
+# 422 { fields: ['ring'] } -- then the call is made again WITH the own ring and that ring is kept for the run. A 503 or 429
+# that UPDATE-RETRY-AFTER-1 gave up on is BUSY: this check is given up -- no repeat, no manifest pull, no further Invardia call
+# (the same EFFECT as PIM-InvardiaUpdate.ps1, "a check already met a 503 / 429 makes no further Invardia call"; but where PIM
+# labels a busy 503 'own', SI reports NO ring for the run and keeps the last ringSource, and SI records the check as
+# 'waiting' where PIM records it as failed). Only a Retry-After Invardia SENT is said (RetryAfter; none = 0, never a guessed
+# default) and no wait is stored: the next scheduled check asks again (UPDATE-RETRY-AFTER-1). 401 / 403 /
+# 404 / any other refusal: nothing is pulled, never the own ring. A 200 without a usable ring (ring missing, not a JSON whole number
+# 0-3) is MALFORMED: nothing ring-dependent changes this run, no fallback, no second call; said, asked again next run. The
+# repeat with the own ring counts refusals exactly as the first call. The anonymous Community route is out of scope.
+function Get-SIInvardiaHeadUri {
+    <# PURE. The head call's address beside the manifest address the install uses: <...>/securityinsight/head. #>
+    param([Parameter(Mandatory)][string]$ManifestUri)
+    if ($ManifestUri -match '/manifest$') { return ($ManifestUri -replace '/manifest$', '/head') }
+    '{0}/head' -f $ManifestUri.TrimEnd('/')
+}
+
+function ConvertFrom-SIInvardiaHeadRing {
+    <# PURE. The ring a /head 200 answer names: only a JSON WHOLE NUMBER 0-3 ([int] on PS 5.1, [long] on PS 7) is a ring;
+       '1' (text), 1.5, 2.0, 4, -1, null, a missing ring and a body that is not JSON are all -1 (malformed). Returns
+       @{ Ring (-1 = none); Kind (what it was, never the raw value) }. #>
+    param([AllowNull()][AllowEmptyString()][string]$Body)
+    $j = $null
+    if ("$Body".Trim()) { try { $j = "$Body".TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
+    if ($null -eq $j -or $j -is [string] -or $j -is [ValueType] -or $j -is [array]) { return [pscustomobject]@{ Ring = -1; Kind = 'an answer that is not a JSON object' } }
+    if (-not $j.PSObject.Properties['ring']) { return [pscustomobject]@{ Ring = -1; Kind = 'no ring' } }
+    $rv = $j.ring
+    if (($rv -is [int] -or $rv -is [long]) -and $rv -ge 0 -and $rv -le 3) { return [pscustomobject]@{ Ring = [int]$rv; Kind = 'a ring' } }
+    $kind = if ($null -eq $rv) { 'no ring' } elseif ($rv -is [string]) { 'a text value' } elseif ($rv -is [int] -or $rv -is [long]) { 'a number outside 0-3' }
+            elseif ($rv -is [double] -or $rv -is [decimal] -or $rv -is [single]) { 'a fractional number' } else { 'a value of another type' }
+    [pscustomobject]@{ Ring = -1; Kind = $kind }
+}
+
+function Resolve-SIInvardiaRingAuthority {
+    <#
+        RING-AUTHORITY-1: the ring THIS run pulls for. NEVER throws. -OwnRing: the install's own ring (0-3, or $null / not a ring
+        = none). -Seams.HeadHttp { param($Uri, $Body, $InstallKey, $KeyHeader, $InstallId) } -> @{ Status; Body; RetryAfter;
+        RetryAfterHeader; Error } (default Invoke-SIInvardiaUpdateHttp), through Invoke-SIInvardiaRetry (-Seams.RetrySleep).
+        Returns @{ Ring (0-3 or $null = no usable ring); RingSource ('record' | 'own' | ''); Refused; Malformed; Busy;
+        RetryAfter (the seconds Invardia's Retry-After asked to wait on a busy answer; 0 = none was sent); Calls; Asked; Line }. Refused / Malformed /
+        Busy: nothing is pulled this run and the own ring is NOT used (Ring $null, source ''). No install key / no licence /
+        not asked = the own ring, as when Invardia cannot be reached (Asked $false). Line: plain words -- it reaches the
+        Updates panel and the run record (no "head check", no "own ring" jargon).
+    #>
+    param([System.Collections.IDictionary]$Seams = @{}, [Parameter(Mandatory)][string]$HeadUri, [string]$KeyHeader,
+          [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$Licence = '',
+          [AllowNull()][AllowEmptyString()][string]$InstallId = '', [AllowNull()]$OwnRing = $null, [int]$TimeoutSec = 30,
+          [ValidateRange(1, 3)][int]$MaxAttempts = 3)
+    $own = ConvertTo-SIInvardiaPullRing $OwnRing
+    $ownTxt = if ($own -ge 0) { "this installation's own update ring setting ($own)" } else { "this installation's own update ring setting (none is set)" }
+    $res = [ordered]@{ Ring = $null; RingSource = ''; Refused = $false; Malformed = $false; Busy = $false; RetryAfter = 0; Calls = 0; Asked = $false; Line = '' }
+    $useOwn = { param($why) $res.RingSource = 'own'; $res.Ring = $(if ($own -ge 0) { $own } else { $null }); $res.Line = "update ring: $why -- this run uses $ownTxt" }
+    $noUpd = 'no update this run; it is checked again on the next run'
+    # the Retry-After Invardia SENT with the answer given up on, in seconds; 0 = none sent -- never a guessed default
+    # (UPDATE-RETRY-AFTER-1): no Retry-After = this check is given up and the next run asks again
+    $waitOf = { param($a)
+        $n = 0; try { $n = [int]$a.RetryAfter } catch { $n = 0 }
+        if ($n -le 0) { $x = Get-SIInvardiaRetryAfterSeconds -RetryAfter (Get-SIInvardiaRetryAfterValue -Answer $a); if ($x -gt 0) { $n = $x } }
+        [Math]::Max(0, $n) }
+    # plain words, never "HTTP 0": a 503 / 429 the retry gave up on, or a busy check whose next answer was none / another error
+    $busyLine = { param([int]$stc, [string]$extra)
+        $ex = if ($extra) { " ($extra)" } else { '' }
+        $what = if ($stc -eq 429) { "asked to slow down (HTTP 429$(if ($extra) { ", $extra" }))" }
+                elseif ($stc -eq 503) { "is busy (HTTP 503$(if ($extra) { ", $extra" }))" }
+                elseif ($stc -eq 0) { "was busy and then did not answer$ex" }
+                else { "was busy and then answered HTTP $stc$ex" }
+        $wait = if ($res.RetryAfter -gt 0) { "; Invardia asked to wait $($res.RetryAfter) seconds" } else { '' }
+        "update ring: Invardia's update service $($what): no update this run; it is checked again on a later run$wait" }
+    $key = "$InstallKey".Trim()
+    try {
+        if (-not "$KeyHeader".Trim()) { $KeyHeader = $script:SIInvardiaUpdateKeyHeader }
+        if (-not $key -and $Seams['ReadSecret']) { try { $key = "$(& $Seams.ReadSecret $script:SIInvardiaUpdateSecretKey)".Trim() } catch { $key = '' } }
+        $lic = $Licence
+        if (-not "$lic".Trim() -and $Seams['ReadSecret']) { try { $lic = [string](& $Seams.ReadSecret $script:SIInvardiaUpdateSecretLicence) } catch { $lic = '' } }
+        if (-not (Test-SIInvardiaInstallKeyFormat $key)) { & $useOwn "Invardia was not asked for this installation's update ring (no install key)"; return [pscustomobject]$res }
+        if (-not "$lic".Trim()) { & $useOwn "Invardia was not asked for this installation's update ring (no licence)"; return [pscustomobject]$res }
+        if ($HeadUri -notmatch '^https://[^/\s]+/') { & $useOwn "Invardia was not asked for this installation's update ring (the update address is not https)"; return [pscustomobject]$res }
+        $http = if ($Seams['HeadHttp']) { $Seams['HeadHttp'] } else { { param($u, $b, $k, $hn, $id) Invoke-SIInvardiaUpdateHttp -Uri $u -Body $b -InstallKey $k -KeyHeader $hn -InstallId $id -TimeoutSec $TimeoutSec } }
+        $iid = ConvertTo-SIInvardiaInstallId $InstallId
+        # one head call (asked again on 503 / 429 by UPDATE-RETRY-AFTER-1); $siHeadCount counts every attempt and remembers
+        # whether a 503 / 429 was met (Busy: once met, a later answer that is not a success makes no further call)
+        $siHeadCount = @{ N = 0; Busy = $false }
+        $call = { param($headBody) Invoke-SIInvardiaRetry -Call {
+                      $siHeadCount.N++
+                      $a = & $http $HeadUri $headBody $key $KeyHeader $iid
+                      if ((Get-SIInvardiaAnswerStatus -Answer $a) -in @(429, 503)) { $siHeadCount.Busy = $true }
+                      $a } -Sleep $Seams['RetrySleep'] -MaxAttempts $MaxAttempts }
+        # the reason text Invardia sent, scrubbed and at most 300 characters (as Request-SIInvardiaManifest)
+        $errOf = { param($jj) $t = ''; if ($jj -and -not ($jj -is [string]) -and -not ($jj -is [ValueType]) -and $jj.PSObject.Properties['error']) { $t = "$($jj.error)".Trim() }; $t = Hide-SIInvardiaSecret $t -Secret $key; if ($t.Length -gt 300) { $t = $t.Substring(0, 297) + '...' }; $t }
+        $res.Asked = $true
+        $h = & $call (([ordered]@{ kind = 'code'; licence = [string]$lic }) | ConvertTo-Json -Compress)
+        $res.Calls = $siHeadCount.N
+        $st = [int]$h.Status
+        $j = $null; if ("$($h.Body)".Trim()) { try { $j = "$($h.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
+        $bErr = & $errOf $j
+        $bFields = @(); try { if ($j -and $j.PSObject.Properties['fields']) { $bFields = @($j.fields | ForEach-Object { if ($_ -is [string]) { $_ } elseif ($_.PSObject.Properties['field']) { "$($_.field)" } elseif ($_.PSObject.Properties['name']) { "$($_.name)" } }) } } catch { $bFields = @() }
+        $repeat = $false; $why = ''
+        # UPDATE-RETRY-AFTER-1: a 503 / 429 the retry gave up on -- or any later answer in this check that is not a success --
+        # is BUSY: no further Invardia call (no repeat, no manifest pull; the same effect as PIM). Unlike PIM, which labels a
+        # busy 503 'own', SI reports no ring and keeps the last ringSource; the check is recorded 'waiting', never failed. A
+        # Retry-After Invardia sent is only said in the line; no wait is stored -- the next scheduled check asks.
+        if ($siHeadCount.Busy -and -not ($st -ge 200 -and $st -lt 300)) {
+            $res.Busy = $true; $res.RetryAfter = & $waitOf $h
+            $res.Line = & $busyLine $st ''
+            return [pscustomobject]$res
+        }
+        if ($st -eq 200) {
+            $p = ConvertFrom-SIInvardiaHeadRing -Body ([string]$h.Body)
+            if ($p.Ring -ge 0) {
+                $res.Ring = $p.Ring; $res.RingSource = 'record'
+                $res.Line = "update ring: $($p.Ring), as Invardia records it for this installation$(if ($own -ge 0 -and $own -ne $p.Ring) { " (this installation's own setting says $own; Invardia's record is used)" })"
+                return [pscustomobject]$res
+            }
+            $res.Malformed = $true
+            $res.Line = "update ring: Invardia's update service did not name a valid update ring for this installation ($($p.Kind)): $noUpd"
+            return [pscustomobject]$res
+        }
+        elseif ($st -eq 409 -and $bErr -eq 'noRingOnRecord') { $why = 'Invardia has no update ring recorded for this installation yet (HTTP 409)'; $repeat = $true }
+        elseif ($st -eq 422 -and ($bFields -contains 'ring')) { $why = "this version of Invardia's update service asks the installation for its update ring (HTTP 422)"; $repeat = $true }
+        elseif ($st -eq 0 -or $st -eq 408 -or $st -ge 500) {
+            # no answer (a timeout, a network error), 408 or a 5xx other than a 503 the retry gave up on: Invardia not reached --
+            # RING-AUTHORITY-1 4(c), the same split as PIM
+            $why = if ($st -eq 0) { 'Invardia could not be reached' } else { "Invardia's update service answered HTTP $st" }
+            & $useOwn $why
+            return [pscustomobject]$res
+        }
+        else {
+            $res.Refused = $true
+            $res.Line = "update ring: Invardia's update service did not confirm this installation's update ring (HTTP $st$(if ($bErr) { ": $bErr" })): $noUpd"
+            return [pscustomobject]$res
+        }
+        # 409 noRingOnRecord / 422 [ring]: asked again WITH the own ring (the older contract) -- none set = nothing to ask with
+        if ($own -lt 0) { & $useOwn $why; return [pscustomobject]$res }
+        $h2 = & $call (([ordered]@{ kind = 'code'; licence = [string]$lic; ring = $own }) | ConvertTo-Json -Compress)
+        $res.Calls = $siHeadCount.N
+        $st2 = [int]$h2.Status
+        if ($siHeadCount.Busy -and -not ($st2 -ge 200 -and $st2 -lt 300)) {
+            # a 503 / 429 on the repeat is busy too: given up, never the own ring
+            $res.Busy = $true; $res.RetryAfter = & $waitOf $h2
+            $res.Line = & $busyLine $st2 'asked again with this installation''s own update ring setting'
+            return [pscustomobject]$res
+        }
+        # the repeat counts refusals exactly as the first call: anything that is not 2xx and not "Invardia not reached" (0, 408,
+        # 5xx) is a refusal -- 404 and a second 409 / 422 included; nothing is pulled
+        if (-not (($st2 -ge 200 -and $st2 -lt 300) -or $st2 -eq 0 -or $st2 -eq 408 -or $st2 -ge 500)) {
+            $res.Refused = $true
+            $res.Line = "update ring: Invardia's update service did not confirm this installation's update ring (HTTP $st2, asked again with this installation's own update ring setting): $noUpd"
+            return [pscustomobject]$res
+        }
+        & $useOwn $why
+        [pscustomobject]$res
+    } catch {
+        # a fault inside this check is doubt: nothing ring-dependent changes this run (never the own ring)
+        $res.Ring = $null; $res.RingSource = ''; $res.Refused = $true
+        $em = Hide-SIInvardiaSecret "$($_.Exception.Message)" -Secret $key; if ($em.Length -gt 300) { $em = $em.Substring(0, 297) + '...' }
+        $res.Line = "update ring: the check with Invardia's update service did not complete ($em): $noUpd"
+        [pscustomobject]$res
     } finally { $key = $null }
 }
 
@@ -718,10 +886,12 @@ function ConvertFrom-SIInvardiaUpdateState {
                      claimAgainResult = ''; claimAgainBy = ''; claimAgainUtc = $null
                      # 2026-10-23: the update waits for a pipeline run (the run gate) -- since when, why, run | store
                      waitsSinceUtc = $null; waitsReason = ''; waitsKind = ''
+                     # RING-AUTHORITY-1 4(d): where the last run's ring came from -- 'record' (Invardia's /head), 'own', '' (none)
+                     ringSource = ''
                      code = (New-SIInvardiaKindState); templates = (New-SIInvardiaKindState) }
     if ([string]::IsNullOrWhiteSpace($Json)) { return $s }
     try { $o = $Json | ConvertFrom-Json -ErrorAction Stop } catch { return $s }
-    foreach ($k in 'source', 'channel', 'lastError', 'updatesEndpoint', 'updatesHeader', 'claimResult', 'claimReason', 'claimAgainResult', 'claimAgainBy', 'waitsReason', 'waitsKind') { if ($o.PSObject.Properties[$k] -and $null -ne $o.$k) { $s[$k] = "$($o.$k)" } }
+    foreach ($k in 'source', 'channel', 'lastError', 'updatesEndpoint', 'updatesHeader', 'claimResult', 'claimReason', 'claimAgainResult', 'claimAgainBy', 'waitsReason', 'waitsKind', 'ringSource') { if ($o.PSObject.Properties[$k] -and $null -ne $o.$k) { $s[$k] = "$($o.$k)" } }
     foreach ($k in 'lastCheckUtc', 'claimUtc', 'claimAgainUtc', 'waitsSinceUtc') { if ($o.PSObject.Properties[$k]) { $s[$k] = ConvertTo-SIInvardiaUtc $o.$k } }
     foreach ($kind in $script:SIInvardiaUpdateKinds) {
         if (-not $o.PSObject.Properties[$kind] -or $null -eq $o.$kind) { continue }
@@ -751,6 +921,7 @@ function ConvertTo-SIInvardiaUpdateStateJson {
                          claimResult = $State.claimResult; claimReason = $State.claimReason; claimUtc = (& $iso $State.claimUtc)
                          claimAgainResult = $State.claimAgainResult; claimAgainBy = $State.claimAgainBy; claimAgainUtc = (& $iso $State.claimAgainUtc) }
         if ($State.Contains('waitsSinceUtc') -and $State.waitsSinceUtc) { $o['waitsSinceUtc'] = (& $iso $State.waitsSinceUtc); $o['waitsReason'] = $State.waitsReason; $o['waitsKind'] = $State.waitsKind }
+        if ($State.Contains('ringSource') -and "$($State.ringSource)".Trim()) { $o['ringSource'] = [string]$State.ringSource }
         foreach ($kind in $script:SIInvardiaUpdateKinds) {
             $k = [ordered]@{}
             foreach ($f in $State[$kind].Keys) { $v = $State[$kind][$f]; if ($f -like '*Utc') { $v = & $iso $v }; $k[$f] = $v }
@@ -761,6 +932,9 @@ function ConvertTo-SIInvardiaUpdateStateJson {
     foreach ($max in 90, 50, 20, 0) {
         $short = { param($t) $t = "$t"; if ($t.Length -gt $max) { if ($max -le 3) { '' } else { $t.Substring(0, $max - 3) + '...' } } else { $t } }
         $c = [ordered]@{ source = $State.source; lastCheckUtc = (& $iso $State.lastCheckUtc) }
+        # RING-AUTHORITY-1 4(d): where the last run's ring came from -- the heartbeat sends it as Update.ringSource (only these
+        # two values; 24 characters, never dropped below)
+        if ($State.Contains('ringSource') -and @('record', 'own') -ccontains "$($State.ringSource)") { $c['ringSource'] = "$($State.ringSource)" }
         foreach ($kind in $script:SIInvardiaUpdateKinds) {
             $k = $State[$kind]
             if (-not $k.lastAction -and $k.appliedSequence -lt 0) { continue }
@@ -820,7 +994,10 @@ function Set-SIInvardiaUpdateCheck {
     $k.lastAction = [string]$Result.Action; $k.lastReason = [string]$Result.Reason
     if ($Result.Manifest) { $k.lastVersion = [string]$Result.Version; $k.lastSequence = [long]$Result.Sequence; $k.lastRing = $(if ($null -ne $Result.Ring) { [int]$Result.Ring } else { $null }); $k.lastWave = $(if ($Result.PSObject.Properties['Wave']) { [string]$Result.Wave } else { '' }) }
     $k.hold = $(if ($Hold) { $Hold } elseif ($Result.Action -eq 'hold') { [string]$Result.Reason } else { '' })
-    $k.nextTryUtc = $(if ($Result.Action -eq 'waiting' -and $Result.RetryAfter -gt 0) { $NowUtc.AddSeconds([int]$Result.RetryAfter) } else { $null })
+    # UPDATE-RETRY-AFTER-1 (Invardia, round 2 of 3.1.83): there is NO stored wait -- a Retry-After above 120 s gives the check
+    # up and the next SCHEDULED check (the nightly run, the wake-up after a pipeline run, an Update now) asks again; nothing may
+    # skip or delay it. nextTryUtc stays in the state's shape (older states) and is always cleared.
+    $k.nextTryUtc = $null
     # #1493 (Invardia's closed contract, 2026-11-28): an Invardia 5xx or a network error ('network') changed nothing at the
     # install and is asked again on the next run -- a RETRY, never the update's error (the heartbeat would read it as
     # "failed"). Its reason stays in this kind's lastAction / lastReason and in the log; only a real failure is the error.

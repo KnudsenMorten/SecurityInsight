@@ -52,7 +52,9 @@ Describe 'the catalogue (data-model/errors.locked.json)' {
         $keys = @('code', 'title', 'causeClass', 'appliesTo', 'customerText', 'internalNote', 'whoActs', 'priority', 'opensTicket', 'action', 'fixedIn', 'waitForFix', 'steps', 'lesson', 'since')
         $c = Get-SIUplinkCausesContract
         foreach ($e in $script:Catalogue) {
-            @($e.PSObject.Properties.Name) | Should -Be $keys -Because $e.code
+            # 3.1.83 (Invardia ruling R1): a generic run code carries one more field, last, "generic": true -- nothing else may differ
+            if ($e.PSObject.Properties['generic']) { @($e.PSObject.Properties.Name) | Should -Be (@($keys) + 'generic') -Because $e.code; $e.generic | Should -BeTrue -Because $e.code }
+            else { @($e.PSObject.Properties.Name) | Should -Be $keys -Because $e.code }
             $e.code | Should -MatchExactly $c.CodePattern
             $c.CauseClasses | Should -Contain $e.causeClass
             $c.Actions | Should -Contain $e.action
@@ -445,7 +447,9 @@ Describe 'the heartbeat''s capability probe' {
         @($p.Licences).Count | Should -Be 0
         $p.Capabilities.Contains('intune') | Should -BeFalse
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-UplinkCauses.ps1'))
-        $src | Should -Not -Match 'appRoleAssignments|New-SIAppRoleGrant|Grant-' -Because 'no permission is ever added for the licences'
+        # 3.1.83: case-sensitive -- a Grant-* cmdlet, never the error class 'grant-missing' the run-generic map names
+        $src | Should -Not -CMatch 'appRoleAssignments|New-SIAppRoleGrant|\bGrant-[A-Z]' -Because 'no permission is ever added for the licences'
+        $src | Should -CMatch "'grant-missing'" -Because 'control: the class name is there, and the guard above does not trip on it'
     }
     It 'the heartbeat carries Capabilities and CiColumns; Licences only when identified' {
         $script:TestProbe = [pscustomobject]@{ Capabilities = [ordered]@{ defenderXdr = $true; cmdb = $false }; CiColumns = @('si-cmdb-id'); Licences = @('spe-e5') }

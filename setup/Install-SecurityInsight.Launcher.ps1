@@ -15,7 +15,9 @@
       1. Signs you in to Azure for -TenantId: in Azure Cloud Shell with no prompt, on a workstation in your browser (the
          same sign-in the installer uses; no device code). The installer started in step 5 takes this sign-in over, so you
          sign in ONCE.
-      2. Asks Invardia for the release of your update ring (-UpdateRing; without it ring 3). Pro: the SecurityInsight Pro
+      2. Asks Invardia for the release of your update ring (-UpdateRing given = that ring; without it, Pro: the ring
+         Invardia has ON RECORD for your installation -- a re-run keeps its ring; Community: ring 3, the broad Community
+         release). Pro: the SecurityInsight Pro
          package, with that sign-in (Invardia hands it out only to a signed-in admin of a tenant that has an Invardia
          environment with SecurityInsight; no licence is needed: the install deploys with every job parked until the licence
          is assigned). Community: the signed Community release of the ring (no account needed). A refusal stops here with
@@ -116,8 +118,10 @@
 .PARAMETER AssetTaggingWrites
     Switch: grant asset tagging the rights to write tags (writing is still switched on in the web app).
 .PARAMETER UpdateRing
-    The release ring this install follows: 1, 2 or 3 (default 3, broad). Recorded at install, also without a licence.
-    The launcher installs the release Invardia serves to this ring (Pro and Community alike).
+    The release ring this install follows: 1, 2 or 3 (1 = first, 2 = second, 3 = last; ring 0 is reserved for SecurityInsight's own test installations). Given = that ring. Not given: Pro takes the ring Invardia has on
+    record for the installation (a re-run never moves it), Community ring 3 (the
+    broad Community release). Recorded at install, also without a licence. The launcher installs the release Invardia
+    serves to this ring (Pro and Community alike); the signed manifest must name exactly that ring.
 .PARAMETER ServiceNowUrl
     https://<instance>.service-now.com (optional).
 .PARAMETER PrivateNetwork
@@ -272,7 +276,7 @@ param(
     [string[]]$WebAppAdmins,
     [switch]$AssetTaggingWrites,
     [switch]$ConnectToInvardia,
-    [ValidateSet(1, 2, 3)][int]$UpdateRing,
+    [ValidateSet(0, 1, 2, 3)][int]$UpdateRing,
     [string]$ServiceNowUrl,
     [switch]$PrivateNetwork,
     [string]$VnetId,
@@ -503,7 +507,8 @@ function Get-SILauncherPassThrough {
 function Get-SILauncherPackageUrl {
     <#
         PURE. Where the launcher asks Invardia for the release of the ring -- the address is the ONE difference between the
-        editions. Pro: the Pro package route (tenantId always, ring only when one is asked for: Invardia's default is ring 3).
+        editions. Pro: the Pro package route (tenantId always, ring only when one is asked for: without it Invardia answers
+        the installation's RECORDED ring, framework INSTALL-1 point 4).
         Community: the Community release of the ring (<base>/api/updates/securityinsight/community/<ring>; ring 3 when none
         is asked for).
     #>
@@ -513,6 +518,31 @@ function Get-SILauncherPackageUrl {
     $u = '{0}/api/install/securityinsight/package?tenantId={1}' -f "$BaseUrl".Trim().TrimEnd('/'), [uri]::EscapeDataString("$TenantId".Trim())
     if ($Ring -ge 0) { $u += ('&ring={0}' -f $Ring) }
     $u
+}
+
+function Get-SILauncherAnsweredRing {
+    <#
+        PURE. 3.1.83 (framework INSTALL-1 point 4 + RING-AUTHORITY-1): the ring Invardia's Pro package route answered for a
+        call WITHOUT a ring -- the installation's recorded ring, `ring` of the answer (0-3, a whole number). $null when the
+        answer names none or not a ring: the launcher then refuses (fail closed) -- it never assumes a ring. The signed
+        manifest must then name exactly this ring (Test-SILauncherPackage -Ring).
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Body)
+    $j = $null
+    if ("$Body".Trim()) { try { $j = "$Body" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
+    if (-not $j -or -not $j.PSObject.Properties['ring'] -or $null -eq $j.ring) { return $null }
+    $t = "$($j.ring)".Trim()
+    if ($t -notmatch '^[0-3]$') { return $null }
+    [int]$t
+}
+
+function Get-SILauncherAnsweredRingSource {
+    <# PURE. 3.1.83: `ringSource` of Invardia's Pro package answer ('record' | 'new' | 'asked'), '' when none. #>
+    param([AllowEmptyString()][AllowNull()][string]$Body)
+    $j = $null
+    if ("$Body".Trim()) { try { $j = "$Body" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
+    if (-not $j -or -not $j.PSObject.Properties['ringSource'] -or $null -eq $j.ringSource) { return '' }
+    "$($j.ringSource)".Trim()
 }
 
 function Get-SILauncherRouteRefusal {
@@ -657,6 +687,7 @@ function Test-SILauncherPackage {
 $code = 0
 $dir = ''
 $codeDir = ''
+$script:SILauncherRecordedRing = $null   # 3.1.83: the ring Invardia answered on record (Pro, no -UpdateRing)
 do {
     # ---- -ViaSupportApp needs the support session for THIS tenant: refused before anything is downloaded ----
     if ($ViaSupportApp) {
@@ -746,9 +777,11 @@ do {
 
         # ---- 2. ask Invardia for the release of the ring ----
         $ringAsked = if ($PSBoundParameters.ContainsKey('UpdateRing')) { [int]$UpdateRing } else { -1 }
-        $ringSigned = if ($ringAsked -ge 0) { $ringAsked } else { 3 }   # the default ring: a new install never starts ahead of its ring
+        # 3.1.83 (framework INSTALL-1 point 4 + RING-AUTHORITY-1): Pro without -UpdateRing asks WITHOUT a ring and takes the
+        # ring Invardia has on record (read from its answer below; -1 until then); Community without it: ring 3, as before
+        $ringSigned = if ($ringAsked -ge 0) { $ringAsked } elseif ($isPro) { -1 } else { 3 }
         $url = Get-SILauncherPackageUrl -TenantId $tid -Ring $ringAsked -Edition $edition
-        Write-Host ('Step 2 of {0}: asking Invardia for the {1} release of ring {2}{3}' -f $steps, $editionName, $ringSigned, $(if ($ringAsked -lt 0) { ' (the default)' } else { '' }))
+        Write-Host ('Step 2 of {0}: asking Invardia for the {1} release of {2}' -f $steps, $editionName, $(if ($ringSigned -ge 0) { 'ring {0}{1}' -f $ringSigned, $(if ($ringAsked -lt 0) { ' (the default)' } else { '' }) } else { 'the ring Invardia has on record for this installation' }))
         $getPackage = $seam['GetPackage']
         if (-not $getPackage) { $getPackage = { param([string]$Url, [string]$Token) Invoke-SILauncherPackageGet -Url $Url -Token $Token } }
         # Pro: the admin's ARM token (Invardia hands the Pro package only to a signed-in admin of the tenant); Community: anonymous
@@ -764,6 +797,19 @@ do {
             Write-Host ('Invardia did not hand out the {0} release: {1}' -f $editionName, $why) -ForegroundColor Red
             Write-Host ('Nothing was downloaded or installed. {0} installs only from Invardia''s signed release of its ring.' -f $editionName) -ForegroundColor Red
             $code = 3; break
+        }
+        if ($ringSigned -lt 0) {
+            # the ring on record, as Invardia answered it -- none = refused (never an assumed ring); the signed manifest is then
+            # checked against exactly this ring (fail closed, UPDATE-1.7)
+            $ringRec = Get-SILauncherAnsweredRing -Body ([string]$ans.Body)
+            if ($null -eq $ringRec) { Write-Host ('Invardia''s answer names no ring on record for this installation. Nothing was downloaded or installed. Run again with -UpdateRing 1, 2 or 3, or ask Invardia support.') -ForegroundColor Red; $code = 3; break }
+            # the route documents ringSource 'record' (the installation's recorded ring) or 'new' (ring 3 for a new one): any
+            # other or none = not a ring Invardia vouches for -- refused (fail closed)
+            $ringSrc = Get-SILauncherAnsweredRingSource -Body ([string]$ans.Body)
+            if ($ringSrc -notin 'record', 'new') { Write-Host ('Invardia''s answer does not confirm the ring on record for this installation. Nothing was downloaded or installed. Run again with -UpdateRing 1, 2 or 3, or ask Invardia support.' -f $ringSrc) -ForegroundColor Red; $code = 3; break }
+            $ringSigned = [int]$ringRec
+            $script:SILauncherRecordedRing = $ringSigned
+            Write-Host ('  Invardia has ring {0} on record for this installation: its release is installed, and the install keeps ring {0}' -f $ringSigned)
         }
         $trusted = if ($seam['TrustedKeys']) { @(& $seam['TrustedKeys']) } else { @((Get-SIInvardiaTrustedKeys).Keys) }
         $chk = Test-SILauncherPackage -Body ([string]$ans.Body) -Ring $ringSigned -TrustedKeys $trusted -Kind $(if ($isPro) { 'code' } else { 'community' })
@@ -833,6 +879,9 @@ do {
     # ---- run the full installer from the release, with exactly the parameters given ----
     $installer = [IO.Path]::Combine($tree, 'setup', 'Install-SecurityInsight.ps1')
     $pass = Get-SILauncherPassThrough -Bound $PSBoundParameters -Own $siOwn
+    # 3.1.83: the ring Invardia has on record (Pro, no -UpdateRing) goes to the installer, so it records THAT ring (0-3,
+    # ring 0 included)
+    if ($null -ne $script:SILauncherRecordedRing -and -not $pass.Contains('UpdateRing')) { $pass['UpdateRing'] = [int]$script:SILauncherRecordedRing }
     Write-Host ('Step {0} of {0}: running the installer of SecurityInsight {1} ({2}) with {3} parameter(s) as given: {4}' -f $steps, $treeVersion, $editionName, $pass.Count, $installer)
     $code = [int](@(& $runInstaller $installer $pass) | Select-Object -Last 1)
 

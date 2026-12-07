@@ -157,7 +157,7 @@ Describe 'Bootstrap-Storage end to end on a fake Azure Resource Manager (no modu
 
 Describe 'no message formats only the last piece of a concatenation' {
     It 'no a + b -f x where a carries a placeholder, anywhere in the shipped code' {
-        $bad = foreach ($f in Get-ChildItem $script:SIRoot -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch '\\tests\\' }) {
+        $bad = foreach ($f in Get-ChildItem $script:SIRoot -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch '[\\/]tests[\\/]' }) {
             $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$null)
             $ast.FindAll({ param($n)
                 $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and $n.Operator -eq 'Plus' -and

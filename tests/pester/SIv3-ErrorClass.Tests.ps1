@@ -29,7 +29,7 @@ Describe 'the closed list' {
     It 'is exactly the agreed list, in order, with unknown as the fallback' {
         @(Get-SIErrorClasses) | Should -Be @('graph-401', 'graph-403', 'defender-403', 'arm-403', 'kv-403', 'storage-403', 'sql-login', 'mi-unavailable',
             'throttled', 'platform-timeout', 'platform-5xx', 'kql-query-defect', 'table-missing', 'ingest-4xx', 'ingest-short-count', 'settings-error',
-            'config-missing', 'licence-invalid', 'ai-error', 'guard-refused', 'report-incomplete', 'out-of-memory', 'database-full', 'transient-sql', 'grant-missing', 'upstream-partial', 'column-not-ready', 'force-cancelled', 'unknown')
+            'config-missing', 'licence-invalid', 'ai-error', 'guard-refused', 'report-incomplete', 'out-of-memory', 'database-full', 'transient-sql', 'grant-missing', 'upstream-partial', 'column-not-ready', 'force-cancelled', 'step-unclassified', 'unknown')
         Get-SIErrorClass -Message 'something nobody has seen before' | Should -Be 'unknown'
         Get-SIErrorClass -Message '' | Should -Be 'unknown'
         Get-SIErrorClass | Should -Be 'unknown'
@@ -118,6 +118,25 @@ Describe 'real failure texts -> their class' {
         Test-SIOutOfMemoryText $null | Should -BeFalse
         Get-SIErrorClass -Message 'The operation has timed out.' | Should -Be 'platform-timeout' -Because 'control: a plain timeout stays a timeout'
         Get-SIErrorFixKind -ErrorClass 'out-of-memory' | Should -Be 'product-defect' -Because 'the job size is SecurityInsight''s to fix, not the customer''s configuration'
+    }
+    It '3.1.83: step-unclassified is on the list, product-defect (a ticket), and never derived from a text' {
+        @(Get-SIErrorClasses) | Should -Contain 'step-unclassified'
+        Get-SIErrorFixKind -ErrorClass 'step-unclassified' | Should -Be 'product-defect' -Because 'a step that failed without words is SecurityInsight''s to explain'
+        foreach ($t in @('the execution ended failed at 2026-12-05 06:10Z; noticed by the pipeline''s wake-up at 2026-12-05 06:40Z (its runner had not closed the step)',
+                         'the execution ended failed', 'step-unclassified', 'something nobody has seen before')) {
+            Get-SIErrorClass -Message $t | Should -Not -Be 'step-unclassified' -Because "the caller sets it, never a text ('$t')"
+        }
+    }
+    It '3.1.83: a step''s job stopped at its OWN run limit (the pipeline''s own sentences) is platform-timeout' {
+        Get-SIErrorClass -Message 'the execution ended failed after 239 minutes -- it ran until its job''s own run limit (240 minutes). Every update gives every step''s job the longest run limit Azure takes' | Should -Be 'platform-timeout'
+        Get-SIErrorClass -Message 'caj-si-identity was stopped at its run limit again (4 hours), after the limit was raised and the step was started again once in this run -- it is not started a third time' | Should -Be 'platform-timeout'
+        Get-SIErrorClass -Message 'the execution ended failed' | Should -Be 'unknown' -Because 'control: a failed execution alone says no cause'
+        Get-SIErrorClass -Message "Exception of type 'System.OutOfMemoryException' was thrown -- it ran until its job's own run limit" | Should -Be 'out-of-memory' -Because 'out of memory anywhere still wins'
+    }
+    It '3.1.83: the mail / SMTP pre-flight of Risk Analysis is config-missing (the customer''s configuration), never unknown' {
+        Get-SIErrorClass -Message 'MAIL PRE-FLIGHT FAILED -- $global:Report_SendMail is true and SI_Mail_Mode is sharedMailbox, but: SI_Mail_From ''x'' is not a mail address.' | Should -Be 'config-missing'
+        Get-SIErrorClass -Message 'SMTP PRE-FLIGHT FAILED -- $global:Report_SendMail is true and $global:Mail_SendAnonymous is $false (authenticated SMTP), but the following credential(s) are empty: SMTPUser.' | Should -Be 'config-missing'
+        Get-SIErrorFixKind -ErrorClass 'config-missing' | Should -Be 'customer-config'
     }
     It 'a real ErrorRecord (with an inner exception) is read through SI-KqlError' {
         $er = $null

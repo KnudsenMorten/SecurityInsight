@@ -1,7 +1,17 @@
 {
   "_note": "SecurityInsight's closed setup lists for the status report Kind=setup (framework 8.7). Ids are stable and lower-case and are never removed: one that is no longer used is marked retired. The release hands this file over to Invardia as setup-catalog.json with the released version.",
   "product": "securityinsight",
-  "steps": [],
+  "steps": [
+    { "id": "updater-keyvault", "title": "Updater may use its Key Vault hand-over key", "why": "The updater reads its hand-over key from the install's Key Vault; without the right it cannot finish an update.", "fix": "Run the updater setup again with its role grants (the guided install's updater step).", "required": true },
+    { "id": "updater-database", "title": "Updater may change the SecurityInsight database", "why": "Updates that change the database stop when the updater lacks its database rights.", "fix": "Run setup\\Grant-SIUpdaterDatabase.ps1 for this install, then let the updater run again.", "required": true },
+    { "id": "support-grant-jit", "title": "Invardia support access: read-only role and just-in-time grant", "why": "Support can read only what it needs, and admin access is granted for a limited time only.", "fix": "Open one Invardia support session at the Setup level; the updater installs the grant on its next run.", "required": false },
+    { "id": "mail-send-right", "title": "Mail sending restricted to the shared mailbox", "why": "SecurityInsight must be able to send only as its own shared mailbox, never as another mailbox.", "fix": "Run setup\\Set-SIMail.ps1 (or Settings > E-mail > Set up mail); it scopes the send right to the shared mailbox.", "required": true },
+    { "id": "identity-names", "title": "Every identity has its standard name", "why": "Standard identity names let support and the updater find each identity without guessing.", "fix": "Let the updater run; it moves an identity to its standard name with an Invardia support session at the Setup level.", "required": false },
+    { "id": "db-job", "title": "Database setup job runs as its own identity", "why": "Database changes run in their own job and identity, so the web app and the engines never need admin rights.", "fix": "Let the updater run; it sets up the database job and its membership of the SQL admin group.", "required": true },
+    { "id": "signin-app-owner", "title": "Web sign-in app owned by the updater", "why": "The updater keeps the web sign-in app current; it must own the app to do so.", "fix": "Open one Invardia support session at the Setup level; the updater sets the owner on its next run.", "required": false },
+    { "id": "web-app-name", "title": "Web app under its standard name", "why": "A web app under its standard name is found by the updater, the heartbeat and support without guessing.", "fix": "Let the updater run; it moves the web app back to its standard name.", "required": false },
+    { "id": "sql-least-privilege", "title": "SQL least privilege", "why": "Each job identity holds only its own database roles, not the broad ones.", "fix": "Let the updater run; the database setup job applies the least-privilege roles.", "required": false }
+  ],
   "findings": [],
   "controls": [
     { "id": "updater-deployed", "title": "Updater deployed", "why": "Without the updater the install never receives the fixes and security updates approved for its ring.", "fix": "Run the guided install again for this environment; it deploys the updater job." },

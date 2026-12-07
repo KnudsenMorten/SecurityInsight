@@ -251,12 +251,19 @@ function Invoke-SIDataAssetMetadataPrune {
     <#
         Removes the stored full metadata collected before -Cutoff, in batches (rows, then the load records). Runs at
         every level: metadata stored while 'full' was on ages out after the level is switched back. Returns the rows removed.
+        3.1.83 review round 2: a removal SQL Server refuses beside a paused index build stops there -- -Paused gets the build's
+        words, the rows (and their load records) stay and the next pass goes on; never an error.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$Cutoff)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$Cutoff, [ref]$Paused, [ref]$PinUntil)
+    # (scoped review) the caller's one pin budget for its pass (Invoke-SIDataBatchedDelete -PinUntil), else this prune's own
+    if (-not $PinUntil) { $PinUntil = [ref]$null }
     $batch = [long]5000
     $p = @{ Cutoff = (Format-SIDataSqlTime -Time $Cutoff) }
-    $n = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataAssetMetadataPruneSql -What Rows) -Params $p -BatchSize ([ref]$batch)
-    [void](Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataAssetMetadataPruneSql -What Loads) -Params $p -BatchSize ([ref]$batch))
+    $st = $false; $sw = ''
+    $n = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataAssetMetadataPruneSql -What Rows) -Params $p -BatchSize ([ref]$batch) -Stopped ([ref]$st) -StopWhy ([ref]$sw) -PinUntil $PinUntil
+    # (the load records go only after their rows -- a stop leaves both for the next pass)
+    if (-not $st) { [void](Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataAssetMetadataPruneSql -What Loads) -Params $p -BatchSize ([ref]$batch) -Stopped ([ref]$st) -StopWhy ([ref]$sw) -PinUntil $PinUntil) }
+    if ($st -and $Paused) { $Paused.Value = $(if ($sw) { $sw } else { 'a paused index build' }) }
     [long]$n
 }
 
@@ -267,7 +274,8 @@ function Invoke-SIDataAssetMetadataSync {
         first, inside the retention window (-RetentionDays before -Now; older ones would be pruned at once). -ReadIndex is
         called only when a snapshot is loaded and no correlation index was read by this run yet. Returns @{ Mode; Status;
         CollectionTime (the newest snapshot stored, else the newest seen); Rows; Assets; Sources; Unmatched; Partitions;
-        Snapshots (stored this run) }. Status: off | no-schema | no-table | empty | already | dry-run | loaded.
+        Snapshots (stored this run); Paused }. Status: off | no-schema | no-table | empty | already | dry-run | loaded | deferred (a
+        snapshot waits beside a paused index build -- those before it are stored, it and the rest wait for the next data sync).
     #>
     param(
         [Parameter(Mandatory)][scriptblock]$Query,
@@ -330,14 +338,26 @@ function Invoke-SIDataAssetMetadataSync {
     $batch = [long]5000
     $allKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $allSrcs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $mdPaused = ''
+    # (scoped review) ONE pin budget for every snapshot's clean of this pass
+    $mdPin = [ref]$null
     foreach ($s in $todo) {
+        if ($mdPaused) { break }
         $at = $s.At
         $p = @{ CollectionTime = (Format-SIDataSqlTime -Time $at) }
         $partitions = Get-SIDataPartitionCount -Rows $s.Rows -Bytes $s.Bytes -Expansion 1.5
         while ($true) {
             # a load that died part way (or the previous, too-large attempt, or a snapshot that has grown) leaves rows of
             # this snapshot: removed first
-            [void](Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataAssetMetadataCleanSql) -Params $p -BatchSize ([ref]$batch))
+            # 3.1.83 review round 2: a clear SQL Server refuses beside a paused index build -- writing now would store the
+            # snapshot twice, so it (and every later one) waits for the next data sync, unrecorded: nothing is lost, one INFO line
+            $cst = $false; $csw = ''
+            [void](Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataAssetMetadataCleanSql) -Params $p -BatchSize ([ref]$batch) -Stopped ([ref]$cst) -StopWhy ([ref]$csw) -PinUntil $mdPin)
+            if ($cst) {
+                $mdPaused = if ($csw) { $csw } else { 'a paused index build' }
+                & $Log 'INFO' ("metadata    : the full asset metadata collected {0:yyyy-MM-dd HH:mm} UTC waits for the next data sync -- its earlier rows could not be removed beside {1}" -f $at, $mdPaused)
+                break
+            }
             $written = 0L; $unmatched = 0
             $keys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
             $srcs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -364,6 +384,7 @@ function Invoke-SIDataAssetMetadataSync {
             & $Log 'WARN' ("metadata    : a partition's answer was too large -- reading again in {0} partitions." -f $partitions)
             if ($partitions -gt 4096) { throw 'full asset metadata: the snapshot cannot be read in partitions small enough for Log Analytics.' }
         }
+        if ($mdPaused) { break }   # (nothing of this snapshot written or recorded)
         $sources = @($srcs | Sort-Object)
         [void](& $Invoke (Get-SIDataAssetMetadataRecordSql) @{ CollectionTime = $p.CollectionTime; Rows = [int]$written; Assets = [int]$keys.Count; Sources = ($sources -join ', '); Unmatched = [int]$unmatched
                                                               SourceRows = [int][Math]::Min([long][int]::MaxValue, $s.Rows) } 'scalar')
@@ -375,6 +396,8 @@ function Invoke-SIDataAssetMetadataSync {
             $(if ($sources.Count) { $sources -join ', ' } else { '(no source)' }), $(if ($unmatched) { ('; {0} row(s) without an asset id were not stored' -f $unmatched) } else { '' }))
     }
     if ($ChunkChars) { $ChunkChars.Value = $chunk }
-    $res.Status = 'loaded'; $res.Assets = $allKeys.Count; $res.Sources = @($allSrcs | Sort-Object)
+    # (scoped review) a snapshot that waits beside a paused index build: Status deferred, never loaded (the next data sync stores it)
+    $res.Status = $(if ($mdPaused) { 'deferred' } else { 'loaded' }); $res.Assets = $allKeys.Count; $res.Sources = @($allSrcs | Sort-Object)
+    $res['Paused'] = $mdPaused
     [pscustomobject]$res
 }

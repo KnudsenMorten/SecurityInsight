@@ -406,8 +406,35 @@ function Write-SIRecordsToSql {
 function New-SIRecordFeedClose {
     <# The close of ONE collection (one engine run): the pins written so far, the feeds seen, the batches that failed. #>
     param([string]$Engine = '')
+    # Expected (#1602): the SOURCE'S OWN COUNT per feed ('provider|recordtype' -> @{ Count; Read; Source }), as the readers
+    # read it beside their rows (Set-SIRecordSourceCount). It never changes what the asset-drop check decides: it names the
+    # source and its numbers in the check's words, and a read the reader found short is reported at the close (held,
+    # Get-SIRecordShortReads). Kept in memory and in the hand-over of a close published by several processes; nothing of it
+    # is written to the database.
     [pscustomobject]@{ Engine = ([string]$Engine).Trim().ToLowerInvariant(); Pins = (New-Object System.Collections.Generic.List[string])
-                       Feeds = @{}; Incomplete = @{}; Failed = 0; PinFeed = @{} }
+                       Feeds = @{}; Incomplete = @{}; Failed = 0; PinFeed = @{}; Expected = @{} }
+}
+
+function Add-SIRecordFeedCloseExpected {
+    <#
+        #1602: the sources' own counts this process's readers recorded (-Counts: the capture state's SourceCounts,
+        'provider|recordtype' -> @{ Count; Read; Source }) onto the close's Expected. A feed counted again replaces the
+        earlier value: a later add wins (the publish adds its process's counts after every reader of the process has run; a
+        merged hand-over's counts are already discovery's, then the parts' in name order). A
+        close from before #1602 gets the table. Never throws.
+    #>
+    param([Parameter(Mandatory)]$Close, $Counts)
+    try {
+        if ($null -eq $Counts) { return }
+        if (-not $Close.PSObject.Properties['Expected'] -or $null -eq $Close.Expected) { $Close | Add-Member -NotePropertyName Expected -NotePropertyValue @{} -Force }
+        $names = New-Object System.Collections.Generic.List[string]; $vals = New-Object System.Collections.Generic.List[object]
+        if ($Counts -is [System.Collections.IDictionary]) { foreach ($k in @($Counts.Keys)) { $names.Add([string]$k); $vals.Add($Counts[$k]) } }
+        else { foreach ($pp in @($Counts.PSObject.Properties)) { $names.Add([string]$pp.Name); $vals.Add($pp.Value) } }
+        for ($i = 0; $i -lt $names.Count; $i++) {
+            $v = $vals[$i]; if ($null -eq $v -or $null -eq $v.Count) { continue }
+            $Close.Expected[$names[$i].Trim().ToLowerInvariant()] = [pscustomobject]@{ Count = [long]$v.Count; Read = $(if ($null -ne $v.Read) { [long]$v.Read } else { -1L }); Source = [string]$v.Source }
+        }
+    } catch { Write-Warning ('records: the sources'' own counts could not be added to the close -- {0}. The asset-drop check judges as before.' -f $_.Exception.Message) }
 }
 
 function Set-SIRecordFeedPins {
@@ -493,6 +520,13 @@ SELECT @n AS Closed, @feeds AS Feeds;
 #                      limit of the dropped level) the drop is accepted by itself -- a real mass deletion needs no person
 #                      and costs one run. Back to normal instead = the drop never took effect.
 #   accept             the records are taken as they came; the guard only reports.
+# THE SOURCE'S OWN COUNT (#1602, fix request 7e1408a4: one install's device feed was held 10 times, 4,868 -> 2,200, because
+# a device READ stopped early). Where a reader can read the source's count beside its rows (Entra ID's /devices/$count, the
+# Exposure Management node counts), a read short of it -- beyond the larger of 10 and 1 % of the count -- is NOT complete:
+# its feed is never judged here (it is not registered), and the close reports it as a short read of that source, HELD, once
+# per episode (Get-SIRecordShortReads). The count never changes what this check decides for a feed it judges -- the
+# customer's choice above keeps its meaning (a count from the same query as the rows, or read after them, proves no asset
+# gone); it only names the source and its numbers in the check's words.
 # One event per drop: the first collection that drops raises it; the collections that follow while it is unconfirmed do not.
 # A collection published by several processes at once (scheduled shards) is not judged: each sees only its own part.
 $script:SIRecordDropMinRecords = 20
@@ -559,7 +593,8 @@ function Get-SIRecordFeedDropVerdict {
 $script:SIRecordFeedProviderNames = @{ mde = 'Defender for Endpoint'; intune = 'Intune'; entra = 'Entra ID'; ad = 'Active Directory'; mdi = 'Defender for Identity'
                                        azure = 'Azure'; mdc = 'Defender for Cloud'; shodan = 'Shodan'; eg = 'Exposure Management'; cmdb = 'the CMDB'; servicenow = 'ServiceNow' }
 $script:SIRecordFeedTypeNames = @{ device = 'devices'; user = 'users'; group = 'groups'; azure_resource = 'Azure resources'; public_ip = 'public IP addresses'
-                                   service_principal = 'apps (service principals)'; subscription = 'subscriptions'; application = 'apps' }
+                                   service_principal = 'apps (service principals)'; subscription = 'subscriptions'; application = 'apps'
+                                   computer_account = 'AD computer accounts' }
 
 function Get-SIRecordFeedPlainName {
     <# PURE. A feed as a customer reads it: "Defender for Endpoint devices", "Exposure Management Azure resources". An
@@ -612,7 +647,9 @@ function Get-SIRecordFeedDrops {
           # (@{ GuardId; Subject; Values; Detail }) -- the close hands them to the guard, which clears an earlier drop's episode
           [System.Collections.Generic.List[object]]$Checks,
           # #1056 the install's identity choice (Get-SIIdentityScopeChoice); not given = the install's settings
-          $IdentityChoice)
+          $IdentityChoice,
+          # #1602: the sources' own count per feed (the close's Expected) -- named in the words, never part of the decision
+          [System.Collections.IDictionary]$Expected)
     try {
         if (-not @($Feeds).Count) { return }
         if ($ShardCount -lt 0) { $sc = 0; if (-not [int]::TryParse([string][Environment]::GetEnvironmentVariable('SI_SHARD_COUNT'), [ref]$sc)) { $sc = 1 }; $ShardCount = $sc }
@@ -662,15 +699,158 @@ function Get-SIRecordFeedDrops {
             # owner 2026-11-16 ("Customers dont understand this mail"): plain words, the real numbers first --
             # "Defender for Endpoint devices: 697 now, 990 last time (-29.6 %). SecurityInsight keeps the last good data ..."
             $what = '{0}: {1} now, {2} last time ({3} %)' -f (Get-SIRecordFeedPlainName -Provider $f.Provider -RecordType $f.RecordType), $f.Now, $v.Baseline, $v.ChangePercent
+            # #1602: the source's own count, when its reader read one -- said with the numbers, never part of the decision. The
+            # read itself was within the tolerance of it (a short read is not complete and never reaches this check), so a feed
+            # holding fewer RECORDS than the rows read lost them after the read (no device id, two rows of one device merged):
+            # said as "fewer assets recorded than read (n of m)".
+            $src = Get-SIRecordFeedSourceCount -Expected $Expected -Feed $k
+            if ($null -ne $src) {
+                $what += ('; {0} itself counts {1}' -f $src.Source, $src.Count)
+                if ($src.Read -ge 0 -and $f.Now -lt $src.Read) { $what += (' -- fewer assets recorded than read ({0} of {1})' -f $f.Now, $src.Read) }
+            }
             $text = switch ($v.Action) {
                 'hold' { $what + '. SecurityInsight keeps the last good data for the missing ones until the next complete read shows the same level' }
                 default { if ($v.Confirmed) { $what + '. The same level as the read before, so the new level is accepted' } else { $what + '. Taken as it came, because drops are set to be accepted at once (SI_Pro_SourceDropout_AssetDropAction = accept)' } }
             }
             Write-Host ('[{0}] records: {1}' -f $(if ($v.Action -eq 'hold') { 'WARN' } else { 'INFO' }), $text)
             [pscustomobject]@{ Feed = $k; Provider = $f.Provider; RecordType = $f.RecordType; Now = $f.Now; Baseline = $v.Baseline; ChangePercent = $v.ChangePercent
-                               Action = $v.Action; Event = [bool]$v.Event; Confirmed = [bool]$v.Confirmed; Text = $text; Percent = $Settings.Percent }
+                               Action = $v.Action; Event = [bool]$v.Event; Confirmed = [bool]$v.Confirmed; Text = $text; Percent = $Settings.Percent
+                               SourceCount = $(if ($null -ne $src) { $src.Count } else { $null }); SourceRead = $(if ($null -ne $src) { $src.Read } else { $null }); Source = $(if ($null -ne $src) { $src.Source } else { '' }) }
         }
     } catch { Write-Warning ('records: the asset-drop check could not be made -- {0}. The collection is taken as it came.' -f $_.Exception.Message) }
+}
+
+function Get-SIRecordFeedSourceCount {
+    <# PURE. #1602: the source's own count of one feed ('provider|recordtype') from the close's Expected, or $null.
+       Returns @{ Count; Read (-1 = not said); Source (the source's name; the provider's when the reader gave none) }. #>
+    param([System.Collections.IDictionary]$Expected, [string]$Feed)
+    if ($null -eq $Expected -or -not $Feed) { return $null }
+    $want = $Feed.Trim().ToLowerInvariant(); $v = $null
+    foreach ($ek in @($Expected.Keys)) { if (([string]$ek).Trim().ToLowerInvariant() -eq $want) { $v = $Expected[$ek]; break } }
+    if ($null -eq $v -or $null -eq $v.Count -or [long]$v.Count -lt 0) { return $null }
+    $name = [string]$v.Source
+    if (-not $name) { $i = $want.IndexOf('|'); $name = (Get-SIRecordFeedPlainName -Provider $want.Substring(0, [Math]::Max(0, $i)) -RecordType '') -replace '\s+assets$', '' }
+    [pscustomobject]@{ Count = [long]$v.Count; Read = $(if ($null -ne $v.Read) { [long]$v.Read } else { -1L }); Source = $name }
+}
+
+function Get-SIRecordShortReads {
+    <#
+        PURE. #1602 (fix request 7e1408a4; Invardia: the trips must stay visible): the feeds of this close whose READ fell
+        short of the source's own count beyond the tolerance (the larger of 10 and 1 % of the count -- the same rule the
+        readers use, Test-SISourceReadShort). Their pull is not complete, so the asset-drop check never judges them and they
+        are not registered; they are reported here instead: @(@{ Feed; Provider; RecordType; Read; Count; Source; Text }).
+        Every feed with a count is looked at (-Close.Expected), by the readers' own rule -- NOT only the feeds the close saw
+        a record of: a read that brought ZERO rows wrote no record, so its feed is in neither Feeds nor Incomplete, and it is
+        the most severe short read (review round 2). A read the reader found whole is never listed.
+    #>
+    param([Parameter(Mandatory)]$Close)
+    if (-not $Close.PSObject.Properties['Expected'] -or $null -eq $Close.Expected) { return }
+    foreach ($fk in @($Close.Expected.Keys | Sort-Object)) {
+        $src = Get-SIRecordFeedSourceCount -Expected $Close.Expected -Feed ([string]$fk)
+        if ($null -eq $src -or $src.Read -lt 0) { continue }
+        $tol = [Math]::Max(10L, [long]([long]$src.Count * 0.01))
+        if (($src.Count - $src.Read) -le $tol) { continue }
+        $f = ([string]$fk).ToLowerInvariant(); $i = $f.IndexOf('|')
+        $pv = $f.Substring(0, $i); $rt = $f.Substring($i + 1)
+        $text = '{0}: a short read of {1} ({2} of {3}), not a drop of assets. SecurityInsight keeps the last good data for the ones this read did not bring until a complete read comes in' -f (Get-SIRecordFeedPlainName -Provider $pv -RecordType $rt), $src.Source, $src.Read, $src.Count
+        [pscustomobject]@{ Feed = $f; Provider = $pv; RecordType = $rt; Read = $src.Read; Count = $src.Count; Source = $src.Source; Text = $text }
+    }
+}
+
+function Get-SIGuardCallsForShortRead {
+    <#
+        PURE. #1602: the asset-drop check's event of each short read (Send-SIGuardEvent arguments) -- raised only when the
+        short read is ALSO a drop by the check's own rule (review round 2: the check's words "far fewer assets than last
+        time" must be true): its last good collection (-LastGood: 'provider|recordtype' -> @{ Time; Records }) had at least
+        -MinRecords records and the rows read are -Percent or more below it. A smaller short read raises nothing here: it is
+        not complete and said in the run log by its reader and by the close (as 3.1.82). No last good collection = nothing
+        is kept, nothing to report as held.
+        The event: HELD, the held count = the source's count minus the rows read, the drop's own values (previousAssets =
+        the last good collection, currentAssets = the rows read, changePercent against the limit -- no new key), the plain
+        sentence as Detail and as the identified report's note (-ReportNote: its existing ActionText). ONCE PER EPISODE: the
+        cause key is the feed and the time of its last good collection -- still short against the same last good collection
+        = not reported again; after a complete read, a new short read is a new episode.
+    #>
+    param([AllowEmptyCollection()][object[]]$Short = @(), [string]$Engine = '', [hashtable]$LastGood = @{}, [int]$Percent = 30, [int]$MinRecords = 20)
+    foreach ($s in @($Short | Where-Object { $_ })) {
+        $lg = $null; if ($null -ne $LastGood -and $LastGood.ContainsKey([string]$s.Feed)) { $lg = $LastGood[[string]$s.Feed] }
+        if ($null -eq $lg -or $null -eq $lg.Records -or [long]$lg.Records -lt $MinRecords -or -not [string]$lg.Time) { continue }
+        $base = [long]$lg.Records
+        $pct = [math]::Round(100.0 * ([long]$s.Read - $base) / $base, 1)
+        if ($pct -gt (0 - $Percent)) { continue }
+        $c = @{ GuardId = $script:SIRecordDropGuardId; Outcome = 'held'; Subject = ('{0} {1}' -f $s.Provider, $s.RecordType)
+                HeldCount = [long]([Math]::Max(0L, [long]$s.Count - [long]$s.Read)); Detail = ([string]$s.Text + '.')
+                Values = @(@{ Name = 'previousAssets'; Label = 'Assets in the last good collection'; Measured = $base },
+                           @{ Name = 'currentAssets'; Label = 'Assets in this read'; Measured = [long]$s.Read },
+                           @{ Name = 'changePercent'; Label = 'Change'; Measured = $pct; Limit = (-1 * $Percent); Unit = '%' })
+                ReportNote = ('{0}: a short read of {1} ({2} of {3}), not a drop of assets; the last good data is kept.' -f (Get-SIRecordFeedPlainName -Provider $s.Provider -RecordType $s.RecordType), $s.Source, [long]$s.Read, [long]$s.Count)
+                CauseKeys = @(('short-read|{0}|{1}' -f $s.Feed, [string]$lg.Time)) }
+        if ($Engine) { $c['Job'] = 'si-' + $Engine.Trim().ToLowerInvariant() }
+        $c
+    }
+}
+
+function Get-SIRecordFeedLastGood {
+    <# #1602: each feed's last good collection of this collection step, from the same history read the asset-drop check
+       uses (Get-SIRecordFeedDropSql) -- 'provider|recordtype' -> @{ Time (ISO); Records }. Empty when it cannot be read.
+       Never throws. #>
+    param([AllowEmptyCollection()][object[]]$Feeds = @(), [Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$CollectionTimeText, [string]$Engine = '')
+    $out = @{}
+    try {
+        if (-not @($Feeds).Count) { return $out }
+        $rows = @(& $Invoke (Get-SIRecordFeedDropSql) @{ h = (ConvertTo-SIJsonArray @($Feeds)); ctText = $CollectionTimeText; engine = ([string]$Engine).Trim().ToLowerInvariant() } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        foreach ($r in $rows) {
+            if ([string](Get-SIItemValue $r 'State') -ne 'good') { continue }
+            $k = ('{0}|{1}' -f [string](Get-SIItemValue $r 'Provider'), [string](Get-SIItemValue $r 'RecordType')).ToLowerInvariant()
+            if ($out.ContainsKey($k)) { continue }        # newest first
+            $ct = Get-SIItemValue $r 'CollectionTime'
+            if ($null -eq $ct -or $ct -is [DBNull]) { continue }
+            $rc = Get-SIItemValue $r 'Records'; if ($null -eq $rc -or $rc -is [DBNull]) { $rc = 0 }
+            $out[$k] = [pscustomobject]@{ Time = $(if ($ct -is [datetime]) { $ct.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) } else { [string]$ct }); Records = [long]$rc }
+        }
+    } catch { Write-Warning ('records: the last good collections could not be read for the short-read report -- {0}' -f $_.Exception.Message) }
+    $out
+}
+
+function Send-SIRecordShortReadEvents {
+    <# #1602: the close's short reads (Get-SIRecordShortReads) raised as the asset-drop check's events, held, once per
+       episode -- the Guards page, run health and the identified report to Invardia see them. Never throws; the run goes on.
+       Not on a close that is one of several processes publishing the same collection (its starter's close reports it). #>
+    param([Parameter(Mandatory)]$Close, [Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$CollectionTime,
+          # the check's limit and minimum (Get-SIRecordDropSettings, halved in the stricter period after a release); tests hand one in
+          $Settings)
+    try {
+        if ($Close.PSObject.Properties['Judge'] -and -not $Close.Judge) { return }
+        $sc = 0; if (-not [int]::TryParse([string][Environment]::GetEnvironmentVariable('SI_SHARD_COUNT'), [ref]$sc)) { $sc = 1 }
+        if ($sc -gt 1) { return }
+        $short = @(Get-SIRecordShortReads -Close $Close)
+        if (-not $short.Count) { return }
+        foreach ($s in $short) { Write-Host ('[WARN] records: ' + $s.Text) }
+        $ctText = $CollectionTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+        $feeds = @($short | ForEach-Object { [ordered]@{ Provider = $_.Provider; RecordType = $_.RecordType } })
+        $lg = Get-SIRecordFeedLastGood -Feeds $feeds -Invoke $Invoke -CollectionTimeText $ctText -Engine ([string]$Close.Engine)
+        if (-not $Settings) {
+            $Settings = Get-SIRecordDropSettings
+            if (-not (Get-Command -Name Resolve-SIGuardLimit -ErrorAction SilentlyContinue)) {
+                $sgs = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-GuardStrict.ps1')
+                if ([IO.File]::Exists($sgs)) { . $sgs }
+            }
+            if (Get-Command -Name Resolve-SIGuardLimit -ErrorAction SilentlyContinue) {
+                $Settings.Percent = [int](Resolve-SIGuardLimit -GuardId $script:SIRecordDropGuardId -Name 'changePercent' -Label 'Asset drop at most (% of a source''s records)' -Configured $Settings.Percent -Unit '%').Effective
+            }
+        }
+        $calls = @(Get-SIGuardCallsForShortRead -Short $short -Engine ([string]$Close.Engine) -LastGood $lg -Percent $Settings.Percent -MinRecords $Settings.MinRecords)
+        if (-not $calls.Count) { return }
+        if (-not (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue)) {
+            $g = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-Guard.ps1')
+            if ([IO.File]::Exists($g)) { . $g }
+        }
+        if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) {
+            $common = @{ Engine = [string]$Close.Engine }
+            if ($Close.Engine) { $common['Job'] = 'si-' + ([string]$Close.Engine).Trim().ToLowerInvariant() }
+            $null = Invoke-SIGuardCalls -Calls $calls -Common $common
+        }
+    } catch { Write-Warning ('records: the short-read report could not be raised -- {0}' -f $_.Exception.Message) }
 }
 
 function Get-SIRecordFeedDropCheck {
@@ -709,13 +889,32 @@ function Get-SIGuardCallsForRecordDrop {
     param([AllowEmptyCollection()][object[]]$Drops = @(), [string]$Engine = '')
     foreach ($d in @($Drops | Where-Object { $_ -and $_.Event })) {
         $c = @{ GuardId = $script:SIRecordDropGuardId; Outcome = $(if ($d.Action -eq 'hold') { 'held' } else { 'warning' }); Subject = ('{0} {1}' -f $d.Provider, $d.RecordType)
-                HeldCount = [long]([math]::Max(0, [int]$d.Baseline - [int]$d.Now)); Detail = ([string]$d.Text + '.')
+                # #1602 (review): a drop taken as it came holds nothing -- the guard's words then leave "keeps the last good
+                # data" out (the catalog's [{held}] parts)
+                HeldCount = $(if ($d.Action -eq 'hold') { [long]([math]::Max(0, [int]$d.Baseline - [int]$d.Now)) } else { 0L }); Detail = ([string]$d.Text + '.')
                 Values = @(@{ Name = 'previousAssets'; Label = 'Assets in the last good collection'; Measured = [long]$d.Baseline },
                            @{ Name = 'currentAssets'; Label = 'Assets in this collection'; Measured = [long]$d.Now },
-                           @{ Name = 'changePercent'; Label = 'Change'; Measured = $d.ChangePercent; Limit = (-1 * [int]$d.Percent); Unit = '%' }) }
+                           @{ Name = 'changePercent'; Label = 'Change'; Measured = $d.ChangePercent; Limit = (-1 * [int]$d.Percent); Unit = '%' })
+                # #1602 (Invardia): WHICH source dropped, and its numbers, on the identified guard report -- inside its existing
+                # ActionText (Send-SIGuardEvent -ReportNote), never a new key: the Measured values above stay as they were
+                ReportNote = (Get-SIRecordDropReportNote -Drop $d) }
         if ($Engine) { $c['Job'] = 'si-' + $Engine.Trim().ToLowerInvariant() }
         $c
     }
+}
+
+function Get-SIRecordDropReportNote {
+    <# PURE. #1602: one short sentence for the identified guard report -- the feed (which source), the counts before and
+       after, and the source's own count when it was read: "Entra ID devices: 2200 now, 4868 last time; Entra ID itself
+       counts 2205." / "... (the source gives no count of its own)." #>
+    param([Parameter(Mandatory)]$Drop)
+    $plain = Get-SIRecordFeedPlainName -Provider ([string]$Drop.Provider) -RecordType ([string]$Drop.RecordType)
+    $s = '{0}: {1} now, {2} last time' -f $plain, [long]$Drop.Now, [long]$Drop.Baseline
+    if ($Drop.PSObject.Properties['SourceCount'] -and $null -ne $Drop.SourceCount) {
+        $s += ('; {0} itself counts {1}' -f [string]$Drop.Source, [long]$Drop.SourceCount)
+        if ($Drop.PSObject.Properties['SourceRead'] -and $null -ne $Drop.SourceRead -and [long]$Drop.SourceRead -ge 0 -and [long]$Drop.Now -lt [long]$Drop.SourceRead) { $s += (' -- fewer assets recorded than read ({0} of {1})' -f [long]$Drop.Now, [long]$Drop.SourceRead) }
+    } else { $s += ' (the source gives no count of its own)' }
+    $s + '.'
 }
 
 function Send-SIRecordFeedDropEvents {
@@ -751,6 +950,9 @@ function Complete-SIRecordFeeds {
     #>
     param([Parameter(Mandatory)]$Close, [Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$CollectionTime)
     try {
+        # #1602: a read its reader found short of the source's own count is not complete (never judged, never registered)
+        # -- it is REPORTED here, held, once per episode, whatever else this close does (Invardia must see every such trip)
+        Send-SIRecordShortReadEvents -Close $Close -Invoke $Invoke -CollectionTime $CollectionTime
         if ([int]$Close.Failed -gt 0) {
             Write-Warning ('records: this collection is NOT complete -- {0} record(s) could not be written. The records it did not reach keep their last good state (nothing is shown as gone); the next collection that completes sets it right.' -f [int]$Close.Failed)
             return [pscustomobject]@{ Closed = 0; Feeds = 0; Held = $true }
@@ -767,7 +969,8 @@ function Complete-SIRecordFeeds {
         # before it is whole: not judged, as a sharded collection is not)
         $drops = @()
         if (-not ($Close.PSObject.Properties['Judge'] -and -not $Close.Judge)) {
-            $drops = @(Get-SIRecordFeedDrops -Feeds $feeds -Invoke $Invoke -CollectionTimeText $ctText -Engine ([string]$Close.Engine) -Checks $dropChecks)
+            $exp = $null; if ($Close.PSObject.Properties['Expected']) { $exp = $Close.Expected }
+            $drops = @(Get-SIRecordFeedDrops -Feeds $feeds -Invoke $Invoke -CollectionTimeText $ctText -Engine ([string]$Close.Engine) -Checks $dropChecks -Expected $exp)
         }
         $pins = New-Object System.Collections.Generic.List[string]
         $kept = @{}

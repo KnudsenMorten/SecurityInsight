@@ -1510,7 +1510,8 @@ function Test-SIJobFlowStepFailed {
 function Get-SIJobFlowStepFailure {
     <#
         PURE. What the pipeline reports for its failed step (owner 2026-10-10: "the report names the failed step and carries
-        THAT step's error class + lines, not the pipeline summary"): @{ Step (the step key); Text; ErrorClass }.
+        THAT step's error class + lines, not the pipeline summary"): @{ Step (the step key); Text; ErrorClass; Code (the
+        catalogue code of the step failure, '' = none: si-flow-1208 / 1209 / 1210, see below) }.
         Text = the first error lines of the step's own run log (-LogLines, Get-SIErrorLines), else the step's recorded error
         (a parts failure, the start ARM refused, a timeout ...). ErrorClass = Get-SIErrorClass of that text (the step's
         recorded error too); a step Microsoft throttled is 'throttled', a step timeout with no better class platform-timeout.
@@ -1532,8 +1533,52 @@ function Get-SIJobFlowStepFailure {
             if ($cls -eq 'unknown' -and [string]$Step.ErrorClass -and [string]$Step.ErrorClass -ne 'unknown' -and @(Get-SIErrorClasses) -contains [string]$Step.ErrorClass) { $cls = [string]$Step.ErrorClass }
         }
     }
+    # 3.1.83 STEP-FAILURE CODES (framework 8.16: every product failure carries a stable code): the three step failures that
+    # reached Invardia as 'unknown' with no code get their own catalogue code (Code, carried by the runner as FailureCode):
+    #   the container never started, also not after the retries  -> platform-5xx, si-flow-1210 (Azure's, no ticket)
+    #   the step ran out of memory                                -> out-of-memory (kept), si-flow-1209
+    #   the step's job failed and nothing names why               -> step-unclassified, si-flow-1208 (a ticket)
+    #   the step ran until its job's own run limit                -> platform-timeout (kept), si-flow-1220 (a ticket)
+    # A step a cancel closed, and every other class, stay as they were (no code here).
+    $code = ''
+    if (-not $byCancel) {
+        if ([string]$Step.ErrorClass -eq 'never-started') { $cls = 'platform-5xx'; $code = 'si-flow-1210' }
+        elseif ($cls -eq 'out-of-memory') { $code = 'si-flow-1209' }
+        # review round 2: a step that ran until its job's OWN run limit (the pipeline's own sentence on the step record, or
+        # the self-healing's "was stopped at its run limit again") has its own code -- class platform-timeout (Get-SIErrorClass)
+        elseif ("$rec`n$text" -match "(?i)\bran until its job's own run limit\b|\bwas stopped at its run limit\b") { $code = 'si-flow-1220' }
+        elseif ($cls -eq 'unknown' -and [string]$Step.ErrorClass -eq 'job-failed') { $cls = 'step-unclassified'; $code = 'si-flow-1208' }
+    }
     if (-not $text) { $text = ('the step {0} ended {1}' -f (Get-SIJobFlowKey ([string]$Step.Job)), ([string]$Step.State).ToLowerInvariant()) }
-    [pscustomobject]@{ Step = (Get-SIJobFlowKey ([string]$Step.Job)); Text = $text; ErrorClass = $cls }
+    [pscustomobject]@{ Step = (Get-SIJobFlowKey ([string]$Step.Job)); Text = $text; ErrorClass = $cls; Code = $code }
+}
+
+function Get-SIJobFlowStepCode {
+    <#
+        PURE. 3.1.83 (Invardia back office 1.0.1608: LastRun.steps[] takes a soft per-step `code` and `class`): THE code and
+        cause class of a failed step -- the same code the run report gives it, in the same order: the step failure's own code
+        (Get-SIJobFlowStepFailure Code: 1208 / 1209 / 1210 / 1220), else the first code the run-fault rules give its words
+        (Get-SIRunFaultCodes: si-mail-1105, si-set-0401 ...), else -- only while the switch is on (Test-SIRunGenericCodesOn) --
+        the generic run code of its class. Class = the catalogue entry's causeClass of that code. A code the catalogue does not
+        have, or no code at all = @{ Code = ''; Class = '' } -- never invented. Returns @{ Code; Class; ErrorClass; Text }.
+    #>
+    param([Parameter(Mandatory)]$Step, [AllowNull()][AllowEmptyCollection()][string[]]$LogLines, [AllowNull()][object[]]$Catalogue)
+    $f = Get-SIJobFlowStepFailure -Step $Step -LogLines $LogLines
+    $code = [string]$f.Code
+    try {
+        if (-not $code -and (Get-Command -Name Get-SIRunFaultCodes -ErrorAction SilentlyContinue)) { $code = [string](@(Get-SIRunFaultCodes -Text ([string]$f.Text)) | Select-Object -First 1) }
+        if (-not $code -and (Get-Command -Name Test-SIRunGenericCodesOn -ErrorAction SilentlyContinue) -and (Test-SIRunGenericCodesOn)) { $code = [string](Get-SIRunGenericCode -ErrorClass ([string]$f.ErrorClass) -Text ([string]$f.Text)) }
+    } catch { $code = [string]$f.Code }
+    $cls = ''
+    if ($code) {
+        try {
+            $cat = if ($PSBoundParameters.ContainsKey('Catalogue')) { @($Catalogue) } else { @(Get-SIErrorCatalogue) }
+            $e = @($cat | Where-Object { $_ -and "$($_.code)".Trim().ToLowerInvariant() -eq $code })[0]
+            if ($e) { $cls = [string]$e.causeClass } else { $code = '' }
+        } catch { $code = ''; $cls = '' }
+    }
+    # never $null: no code / no class = '' (a cast of an empty pipeline gives $null, not '')
+    [pscustomobject]@{ Code = "$code"; Class = "$cls"; ErrorClass = [string]$f.ErrorClass; Text = [string]$f.Text }
 }
 
 function Get-SIJobFlowLogErrorClass {
@@ -1582,6 +1627,8 @@ function Get-SIJobFlowRetryText {
     <# PURE. The customer words for a step that was started again / that did not start (the log, the step record, the mail). #>
     param([Parameter(Mandatory)][ValidateSet('retried', 'gave-up')][string]$Kind, [string]$Execution, [int]$Attempts = 1)
     if ($Kind -eq 'retried') { return ("the step's container did not start (an Azure platform problem); it was started again{0}" -f $(if ($Execution) { " (the failed execution: $Execution)" } else { '' })) }
+    # 3.1.83: with no start again (SI_FLOW_START_RETRIES = 0: one attempt) the sentence never claims one
+    if ($Attempts -le 1) { return "the step's container did not start (an Azure platform problem); it is not started again in this run (no retries are set) -- see the job's executions in Operations > Jobs" }
     "the step's container did not start (an Azure platform problem), also not when it was started again ($Attempts attempts) -- see the job's executions in Operations > Jobs"
 }
 

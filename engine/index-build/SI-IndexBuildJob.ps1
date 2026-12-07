@@ -86,6 +86,11 @@ function Read-SIIndexBuildJobInput {
     if (($tab -or $ix) -and -not (Test-SIIndexBuildName -Table $tab -Index $ix)) { $tab = ''; $ix = '' }
     $exec = (& $e 'CONTAINER_APP_JOB_EXECUTION_NAME').Trim()
     $keepN = 0; if (-not [int]::TryParse((& $e 'SI_INDEXBUILD_KEEP').Trim(), [ref]$keepN) -or $keepN -lt 2) { $keepN = 2 }
+    # 3.1.83: a start that only CLEARS orphaned paused builds (the data sync's ask): the tables ('schema.table' / 'schema.*', ';'
+    # between; anything else is dropped -- default every sidata table) and who asked (said in the lines and on the audit trail)
+    $clearTables = @((& $e 'SI_INDEXBUILD_CLEARTABLES').Split(';') | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z_]\w{0,127}\.(\*|[A-Za-z_]\w{0,127})$' })
+    if (-not $clearTables.Count) { $clearTables = @('sidata.*') }
+    $clearFor = (& $e 'SI_INDEXBUILD_CLEARFOR').Trim(); if ($clearFor -notmatch '^[A-Za-z0-9 ''._-]{1,60}$') { $clearFor = 'the data sync' }
     [pscustomobject]@{ Ok = $true; Reason = ''; Server = $server; Database = $db; MiClientId = $mi
                        SubscriptionId = (& $e 'SI_INDEXBUILD_SUBSCRIPTION_ID').Trim(); ResourceGroup = (& $e 'SI_INDEXBUILD_RESOURCE_GROUP').Trim()
                        UpdaterJob = $(if ((& $e 'SI_INDEXBUILD_UPDATER_JOB').Trim()) { (& $e 'SI_INDEXBUILD_UPDATER_JOB').Trim() } else { 'caj-si-updater' })
@@ -97,7 +102,231 @@ function Read-SIIndexBuildJobInput {
                                                     Cap = ((& $e 'SI_INDEXBUILD_CAP').Trim() -match '^(?i)(1|true|yes|on)$')
                                                     Keep = $keepN
                                                     # #1316 x #1317: the runner's SI_Data_RetireByPartition (not set = ON, the default)
-                                                    PartitionSwitch = (Test-SIIndexBuildPartitionSwitch -Value $(if ((& $e 'SI_INDEXBUILD_PARTITIONSWITCH').Trim()) { (& $e 'SI_INDEXBUILD_PARTITIONSWITCH').Trim() } else { $null })) } }
+                                                    PartitionSwitch = (Test-SIIndexBuildPartitionSwitch -Value $(if ((& $e 'SI_INDEXBUILD_PARTITIONSWITCH').Trim()) { (& $e 'SI_INDEXBUILD_PARTITIONSWITCH').Trim() } else { $null }))
+                                                    # 3.1.83: clear the orphaned paused builds only (SI_INDEXBUILD_CLEAR=1) -- nothing is built
+                                                    Clear = ((& $e 'SI_INDEXBUILD_CLEAR').Trim() -match '^(?i)(1|true|yes|on)$'); ClearTables = $clearTables; ClearFor = $clearFor } }
+}
+
+# =====================================================================================================================
+#  3.1.83 A STOP NEVER LEAVES THE JOB'S BUILD ORPHANED (engine\_shared\SI-IndexBuild.ps1 "A RESUMABLE BUILD LEFT ORPHANED")
+# =====================================================================================================================
+function Register-SIIndexBuildStopSignal {
+    <#
+        THE RUNNER'S FACT (2026-12-01, tests\pester\SIv3-PausedRebuildFacts.Tests.ps1): PowerShell on Linux runs NO finally block
+        when its process gets SIGTERM -- what a Container Apps execution stop sends -- so the job's way out never ran, its session
+        simply ended, SQL Server left the build PAUSED and its row stayed 'building'. Now SIGTERM is taken by a handler that keeps
+        the process and raises a flag (the platform still ends it after its grace period); the job sees the flag within a second
+        while a build runs (Invoke-SIIndexBuildCommand -StopNow), before a build starts and at every partition range, and leaves
+        through its own way: a resumable build PAUSED and RECORDED paused (the next idle window resumes it), anything else set back
+        to waiting, the lease and the install's lock released, one outcome line. Returns $true when registered. Never throws (not
+        registered = the old behaviour; the data sync's check then finds the row 'building' and has the build aborted).
+    #>
+    try {
+        if (-not ('SecurityInsight.IndexBuild.StopSignal' -as [type])) {
+            Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @'
+namespace SecurityInsight.IndexBuild {
+    public static class StopSignal {
+        public static volatile bool Requested;
+        static System.Runtime.InteropServices.PosixSignalRegistration term;
+        public static bool Register() {
+            if (term == null) {
+                term = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM,
+                    ctx => { ctx.Cancel = true; Requested = true; });
+            }
+            return true;
+        }
+    }
+}
+'@
+        }
+        [bool](('SecurityInsight.IndexBuild.StopSignal' -as [type])::Register())
+    } catch { $false }
+}
+
+function Test-SIIndexBuildClearExecution {
+    <# PURE. Review round 2: was -Execution (an ARM execution of the index build job) started ONLY TO CLEAR (its container's
+       SI_INDEXBUILD_CLEAR is 1 / true / yes / on)? Two clear runs never block each other through the executions list -- the
+       index build's application lock keeps them apart (the second one finds it held: not now). Not readable = $false (it then
+       counts as a build, as before). #>
+    param($Execution)
+    try {
+        $p = if ($Execution -and $Execution.PSObject.Properties['properties']) { $Execution.properties } else { $Execution }
+        if (-not $p -or -not $p.PSObject.Properties['template'] -or -not $p.template) { return $false }
+        foreach ($c in @($p.template.containers)) {
+            if (-not $c -or -not $c.PSObject.Properties['env']) { continue }
+            foreach ($v in @($c.env)) { if ($v -and [string]$v.name -eq 'SI_INDEXBUILD_CLEAR' -and "$($v.value)".Trim() -match '^(?i)(1|true|yes|on)$') { return $true } }
+        }
+        $false
+    } catch { $false }
+}
+
+function Get-SIIndexBuildStopReason {
+    <# '' or why the job's execution is being stopped (Register-SIIndexBuildStopSignal's flag). Never throws. #>
+    try { $t = 'SecurityInsight.IndexBuild.StopSignal' -as [type]; if ($t -and $t::Requested) { return 'the index build job''s execution was stopped' } } catch { }
+    ''
+}
+
+function Get-SIResumableAbortSql {
+    <# PURE. ONE orphaned build aborted -- only while it is still PAUSED (@T 'schema.table', @I the index; every name quoted
+       inside) -- and its partition step count ('(paused-build):<index>') cleared once it is gone. Answers Aborted (1 = this
+       statement aborted it), Gone (1 = no resumable operation of it is left), Error (the abort's own message). The ABORT waits
+       at most 30 s for its lock (review round 1: a statement time limit of none would wait for ever): error 1222 is its Error,
+       the clear run's outcome is then 'failed' and the next ask tries again. #>
+    @'
+SET NOCOUNT ON;
+SET LOCK_TIMEOUT 30000;
+DECLARE @a int = 0, @g int = 0, @e nvarchar(2000) = NULL, @s nvarchar(1000);
+IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(@T) AND name = @I AND state_desc = N'PAUSED')
+BEGIN
+    SET @s = N'ALTER INDEX ' + QUOTENAME(@I) + N' ON ' + QUOTENAME(PARSENAME(@T, 2)) + N'.' + QUOTENAME(PARSENAME(@T, 1)) + N' ABORT;';
+    BEGIN TRY EXEC (@s); SET @a = 1; END TRY BEGIN CATCH SET @e = CONCAT(N'error ', ERROR_NUMBER(), N': ', ERROR_MESSAGE()); END CATCH
+END
+SET LOCK_TIMEOUT -1;
+IF OBJECT_ID(N'sys.index_resumable_operations') IS NULL OR NOT EXISTS (SELECT 1 FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(@T) AND name = @I) SET @g = 1;
+IF @a = 1 AND @g = 1 AND OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL DELETE FROM sidata.PartitionMove WHERE TableName = LEFT(N'(paused-build):' + @I, 128);
+SELECT @a AS Aborted, @g AS Gone, @e AS Error;
+'@
+}
+
+function Get-SIResumableRowResetSql {
+    <# PURE. The aborted build's cfg.IndexBuild row back to waiting (only a row the job owned: paused / building), with why --
+       the next idle window builds it again. Answers N (rows set back). #>
+    "SET NOCOUNT ON; DECLARE @n int = 0; IF OBJECT_ID(N'cfg.IndexBuild') IS NOT NULL BEGIN UPDATE cfg.IndexBuild SET State = N'waiting', Why = LEFT(@Why, 1000), LastEndUtc = SYSUTCDATETIME(), UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @By WHERE TableName = @T AND IndexName = @I AND State IN (N'paused', N'building'); SET @n = @@ROWCOUNT; END; SELECT @n AS N;"
+}
+
+function Get-SIIndexBuildClearMarkSql {
+    <# PURE. The clear run's answer for whoever asked it (the data sync reads it): cfg.InstallState 'SI_IndexBuild.Clear' =
+       {"at": UTC, "o": outcome, "n": aborted, "w": why} (at most 400 characters). @O, @N, @W. #>
+    "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.InstallState') IS NULL RETURN; DECLARE @v nvarchar(400) = (SELECT CONVERT(nvarchar(33), SYSUTCDATETIME(), 126) AS [at], LEFT(@O, 20) AS o, TRY_CONVERT(int, @N) AS n, LEFT(@W, 180) AS w FOR JSON PATH, WITHOUT_ARRAY_WRAPPER); UPDATE cfg.InstallState SET Value = @v, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-index-build' WHERE Name = N'SI_IndexBuild.Clear'; IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'SI_IndexBuild.Clear', @v, NULL, N'caj-si-index-build');"
+}
+
+function Write-SIResumableAbortAudit {
+    <# ONE audit row for one abort (or a failed one): action indexbuild.paused.abort, the index, its table, its percent, how
+       long it was paused, its row's state and the reason (Write-SIAuditEvent, engine\pro-settings\SI-Audit.ps1). $true when
+       written; never throws (the caller says a failed write in a WARN line). #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$Op, [string]$For = 'the data sync', [string]$Outcome = 'ok', [string]$ErrorText = '')
+    try {
+        if (-not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) { return $false }
+        $actor = if (Get-Command -Name Get-SIAuditActor -ErrorAction SilentlyContinue) { Get-SIAuditActor -Job 'index build' } else { 'index build' }
+        [bool](Write-SIAuditEvent -Invoke $Invoke -Action 'indexbuild.paused.abort' -Actor $actor -ActorSource 'job' -Target ('{0}/{1}' -f $Op.Table, $Op.Index) `
+            -Reason ([string]$Op.Reason) -Outcome $Outcome -OutcomeText $ErrorText -Log { param($l, $m) } `
+            -After ([ordered]@{ index = [string]$Op.Index; table = [string]$Op.Table; percent = [double]$Op.Percent; pausedMinutes = $Op.AgeMinutes; rowState = [string]$Op.RowState; reason = [string]$Op.Reason; for = $For }))
+    } catch { $false }
+}
+
+function Invoke-SIResumableOrphanClear {
+    <#
+        THE ABORT of the orphaned paused builds (SI-IndexBuild.ps1 Get-SIResumableOrphanPlan), as an identity that may (the
+        updater's: the index build job). -Tables, -LiveOwner ('' / a reason / $null) as the plan's; -For (who runs once they are
+        gone, said in the line and on the audit trail). Each one: aborted only while it is still PAUSED, its row set back to
+        waiting, ONE WARN line naming it, and ONE audit row (index, its age, the reason) -- a failed abort too (outcome error).
+        Seams: -Ops (Read-SIResumableOps' answer), -ReadRows { } (cfg.IndexBuild; default Read-SIIndexBuildRows), -Audit { param($Op, $Outcome, $Error) } -> $true.
+        Returns @{ Known; Aborted (ops); Kept; Failed (@{ Op; Why }); Lines (@{ Level; Text }) }. NEVER throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [string[]]$Tables = @('sidata.*'), [AllowNull()]$LiveOwner = '', [string]$For = 'the data sync',
+          [string]$By = 'caj-si-index-build', $Ops, [scriptblock]$ReadRows, [scriptblock]$Audit)
+    $res = [pscustomobject]@{ Known = $false; Aborted = @(); Kept = @(); Failed = @(); Lines = @() }
+    $lines = New-Object System.Collections.Generic.List[object]; $ab = New-Object System.Collections.Generic.List[object]; $fl = New-Object System.Collections.Generic.List[object]
+    $add = { param($l, $t) $lines.Add([pscustomobject]@{ Level = $l; Text = $t }) }
+    # (named apart from -Audit: PowerShell names ignore case, so $audit would REPLACE the parameter and call itself)
+    $auditOne = {
+        param($o, $outcome, $err)
+        $ok = $false
+        try { $ok = if ($Audit) { [bool](& $Audit $o $outcome $err) } else { Write-SIResumableAbortAudit -Invoke $Invoke -Op $o -For $For -Outcome $outcome -ErrorText $err } } catch { $ok = $false }
+        if (-not $ok) { & $add 'WARN' ('the abort of {0} on {1} could not be written to the audit trail -- this line is its record' -f $o.Index, $o.Table) }
+    }
+    try {
+        $read = if ($null -ne $Ops) { $Ops } else { Read-SIResumableOps -Invoke $Invoke }
+        if (-not $read.Known) { & $add 'WARN' ('whether an index build is left paused could not be read ({0}) -- nothing aborted' -f $read.Why); $res.Lines = $lines.ToArray(); return $res }
+        $rws = if ($ReadRows) { & $ReadRows } else { Read-SIIndexBuildRows -Invoke $Invoke }
+        $res.Known = $true
+        $plan = Get-SIResumableOrphanPlan -Ops $read.Ops -Rows $rws -Tables $Tables -LiveOwner $LiveOwner
+        $res.Kept = @($plan.Keep)
+        foreach ($o in @($plan.Abort)) {
+            $err = ''
+            try {
+                $r = @(Get-SIIndexReaderRows (& $Invoke (Get-SIResumableAbortSql) ([ordered]@{ T = [string]$o.Table; I = [string]$o.Index }) 'reader'))[0]
+                $gone = [int](Get-SIIndexRowValue $r 'Gone') -eq 1
+                $e = Get-SIIndexRowValue $r 'Error'; $err = if ($null -eq $e -or $e -is [DBNull]) { '' } else { [string]$e }
+                if (-not $gone -and -not $err) { $err = 'it is still there' }
+            } catch { $err = $_.Exception.Message }
+            if ($err) {
+                $fl.Add([pscustomobject]@{ Op = $o; Why = $err })
+                & $add 'WARN' ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'the index build of {0} on {1} was left paused ({2:0.##} %) and could not be aborted ({3}) -- the next ask tries again', $o.Index, $o.Table, [double]$o.Percent, $err))
+                & $auditOne $o 'error' $err
+                continue
+            }
+            $line = Format-SIResumableAbortLine -Op $o -For $For
+            try { $null = & $Invoke (Get-SIResumableRowResetSql) ([ordered]@{ T = [string]$o.Table; I = [string]$o.Index; Why = $line; By = $By }) 'reader' } catch { }
+            $ab.Add($o); & $add 'WARN' $line
+            & $auditOne $o 'ok' ''
+        }
+    } catch { & $add 'WARN' ('the paused index builds could not be cleared ({0})' -f $_.Exception.Message) }
+    $res.Aborted = $ab.ToArray(); $res.Failed = $fl.ToArray(); $res.Lines = $lines.ToArray()
+    $res
+}
+
+function Invoke-SIIndexBuildClearRun {
+    <#
+        3.1.83 ONE run of the job that only CLEARS (SI_INDEXBUILD_CLEAR=1: the data sync found a build that looks orphaned).
+        Nothing is built and the install's lock is NOT taken (a pipeline run may hold it -- this is what it waits for). Not now
+        when another execution of this job runs (it owns its builds) or the UPDATER runs (its index step resumes paused builds),
+        or when that cannot be read. Otherwise the rule is read again here (Invoke-SIResumableOrphanClear) and every ORPHANED
+        build on -Request.ClearTables is aborted, each said in one WARN line and written to the audit trail, and the answer
+        written for the data sync (cfg.InstallState 'SI_IndexBuild.Clear'). One outcome line:
+            INDEX-BUILD outcome=<cleared|nothing|not-now|failed|stopped> index=<the aborted ones | none>
+        -Seams: OtherRunning { }, UpdaterRunning { } ('' = none, text = it runs, $null = not known), Ops { }, Rows { },
+        Audit { param($Op, $Outcome, $Error) }, Answer { param($Outcome, $N, $Why) }. Returns @{ ExitCode; Outcome; Line; Index }.
+    #>
+    param([Parameter(Mandatory)]$Store, $Request, [hashtable]$Seams = @{}, [scriptblock]$Log = { param($m) Write-Host $m })
+    $siClCtx = [pscustomobject]@{ Outcome = ''; Line = ''; Names = 'none'; N = 0; Cn = $null }
+    $say = { param([string]$m) try { $null = & $Log ('index build: ' + $m) } catch { } }
+    $seam = { param([string]$n) if ($Seams.ContainsKey($n) -and $Seams[$n]) { $Seams[$n] } else { $null } }
+    $end = { param([string]$o, [string]$l) $siClCtx.Outcome = $o; $siClCtx.Line = $l; & $say $l }
+    $tables = @(if ($Request -and $Request.PSObject.Properties['ClearTables'] -and @($Request.ClearTables).Count) { @($Request.ClearTables) } else { @('sidata.*') })
+    # (review round 2, defence in depth: only tables inside the rule's own -- (Get-SIResumableOrphanContract).Tables; a 'schema.*'
+    # entry only when that schema is one of the rule's; nothing left = nothing is aborted)
+    $allowed = @((Get-SIResumableOrphanContract).Tables)
+    $tables = @($tables | Where-Object {
+        $e = "$_".Trim()
+        if ($e.EndsWith('.*')) { @($allowed | Where-Object { "$_".Trim() -ieq $e }).Count -gt 0 } else { Test-SIResumableTableIn -Table $e -Tables $allowed }
+    })
+    $for = if ($Request -and $Request.PSObject.Properties['ClearFor'] -and "$($Request.ClearFor)".Trim()) { "$($Request.ClearFor)".Trim() } else { 'the data sync' }
+    try { $null = & {
+        # (round 1 review: the STRICT reads -- ClearOtherRunning when the entry gives it: an execution in any state but an end counts)
+        $other = $null; try { $o = & $seam 'ClearOtherRunning'; if (-not $o) { $o = & $seam 'OtherRunning' }; $other = if ($o) { $x = & $o; if ($null -eq $x) { $null } else { [string]$x } } else { $null } } catch { $other = $null }
+        if ($null -eq $other) { & $end 'not-now' 'not now -- whether another index build runs could not be read; nothing is aborted on a guess'; return }
+        if ("$other".Trim()) { & $end 'not-now' ('not now -- another index build runs ({0}); it owns its builds, nothing is aborted' -f $other); return }
+        $upd = $null; try { $u = & $seam 'UpdaterRunning'; $upd = if ($u) { & $u } else { $null } } catch { $upd = $null }
+        if ($null -eq $upd) { & $end 'not-now' 'not now -- whether the updater runs could not be read; nothing is aborted on a guess'; return }
+        if ("$upd".Trim()) { & $end 'not-now' ('not now -- the updater runs ({0}); its index step owns the paused builds, nothing is aborted under it' -f $upd); return }
+        # the install's lock held by the index build job with a fresh heartbeat: a build runs (ARM may not list it yet)
+        $il = $null; try { $ils = & $seam 'InstallLock'; $il = if ($ils) { & $ils } else { Read-SIIndexBuildLockOwner -Invoke $Store.Invoke } } catch { $il = $null }
+        if ($null -eq $il) { & $end 'not-now' 'not now -- the install''s lock could not be read; nothing is aborted on a guess'; return }
+        if ("$il".Trim()) { & $end 'not-now' ('not now -- {0}; it owns its builds, nothing is aborted' -f $il); return }
+        # the index build's application lock, taken with no wait and held through the aborts: a build that starts now waits for it
+        $al = & $seam 'AppLock'
+        $got = $false
+        if ($al) { $got = [bool](& $al 0) } elseif ($Store.PSObject.Properties['Open'] -and $Store.Open) { $siClCtx.Cn = Enter-SIIndexBuildAppLock -Open $Store.Open -WaitMs 0; $got = [bool]$siClCtx.Cn }
+        if (-not $got) { & $end 'not-now' 'not now -- an index build holds the index build''s lock; nothing is aborted under it'; return }
+        $os = & $seam 'Ops'; $opsIn = $null; if ($os) { $opsIn = & $os }
+        $c = Invoke-SIResumableOrphanClear -Invoke $Store.Invoke -Tables $tables -LiveOwner '' -For $for -Ops $opsIn -ReadRows (& $seam 'Rows') -Audit (& $seam 'Audit')
+        foreach ($l in @($c.Lines)) { & $say ('{0}{1}' -f $(if ($l.Level -eq 'WARN') { 'WARNING: ' } else { '' }), $l.Text) }
+        $siClCtx.N = @($c.Aborted).Count
+        if (@($c.Aborted).Count) { $siClCtx.Names = (@($c.Aborted | ForEach-Object { '{0}/{1}' -f $_.Table, $_.Index }) -join ',') }
+        if (-not $c.Known) { & $end 'failed' 'WARNING: the paused index builds could not be read -- nothing aborted'; return }
+        if (@($c.Failed).Count) { & $end 'failed' ('WARNING: {0} paused index build(s) could not be aborted ({1})' -f @($c.Failed).Count, [string]$c.Failed[0].Why); return }
+        if (@($c.Aborted).Count) { & $end 'cleared' ('{0} orphaned index build(s) aborted so {1} can run; the next idle window builds them again' -f @($c.Aborted).Count, $for); return }
+        & $end 'nothing' 'no orphaned index build is left paused -- nothing aborted (a build paused between two windows is kept)'
+    } } catch { $null = & $end 'failed' ('WARNING: the paused index builds could not be cleared ({0})' -f $_.Exception.Message) }
+    finally {
+        # (review round 2: released by sp_releaseapplock before the connection closes -- Exit-SIIndexBuildAppLock)
+        if ($siClCtx.Cn) { Exit-SIIndexBuildAppLock -Connection $siClCtx.Cn; $siClCtx.Cn = $null }
+        if (-not $siClCtx.Outcome) { $siClCtx.Outcome = 'stopped'; $siClCtx.Line = 'WARNING: the clear ended without an outcome (the job was stopped)'; & $say $siClCtx.Line }
+        try { $an = & $seam 'Answer'; if ($an) { $null = & $an $siClCtx.Outcome $siClCtx.N $siClCtx.Line } else { $null = & $Store.Invoke (Get-SIIndexBuildClearMarkSql) ([ordered]@{ O = $siClCtx.Outcome; N = [string]$siClCtx.N; W = $siClCtx.Line }) 'nonquery' } } catch { }
+        try { $null = & $Log ('INDEX-BUILD outcome={0} index={1}' -f $siClCtx.Outcome, $siClCtx.Names) } catch { }
+    }
+    [pscustomobject]@{ ExitCode = $(if ($siClCtx.Outcome -in @('failed', 'stopped')) { 1 } else { 0 }); Outcome = $siClCtx.Outcome; Line = $siClCtx.Line; Index = $siClCtx.Names }
 }
 
 function Get-SIIndexBuildJobHolder {
@@ -175,6 +404,10 @@ function Invoke-SIIndexBuildJob {
     #>
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string]$Holder, $Request, [hashtable]$Seams = @{}, [scriptblock]$Log = { param($m) Write-Host $m },
           [datetime]$NowUtc = [datetime]::UtcNow)
+    # 3.1.83: a start that only clears the orphaned paused builds (the data sync's ask, SI_INDEXBUILD_CLEAR) -- nothing is built
+    if ($Request -and $Request.PSObject.Properties['Clear'] -and [bool]$Request.Clear) {
+        return (Invoke-SIIndexBuildClearRun -Store $Store -Request $Request -Seams $Seams -Log $Log)
+    }
     # #1317: a start for the collection partitions (the runner's SI_INDEXBUILD_PARTITIONS) is its own run -- no index is built
     if ($Request -and $Request.PSObject.Properties['Partitions'] -and [bool]$Request.Partitions) {
         return (Invoke-SIIndexBuildPartitionRun -Store $Store -Holder $Holder -Request $Request -Seams $Seams -Log $Log -NowUtc $NowUtc)
@@ -183,7 +416,24 @@ function Invoke-SIIndexBuildJob {
     # does not see the functions dot-sourced into the caller); a distinct name, so no callee's variable hides it
     $siIxJobCtx = [pscustomobject]@{ Store = $Store; Holder = $Holder; Seams = $Seams; C = (Get-SIIndexBuildContract); Log = $Log
                                      Outcome = ''; Line = ''; Step = 'start'; Row = $null; LockTaken = $false; Started = $false; Resumable = $false; Forced = $false; Aligned = $false
-                                     Member = $false; LeaseHolder = ''; LeaseTaken = $false; MarkSet = $false; KeepMark = $false }
+                                     Member = $false; LeaseHolder = ''; LeaseTaken = $false; MarkSet = $false; KeepMark = $false; StopWhy = ''; AppLockCn = $null }
+    # 3.1.83 THE STOP FLAG (Register-SIIndexBuildStopSignal: the execution is being stopped -- SIGTERM): '' or why; remembered once
+    # seen, so the way out knows the build ended for a stop (a resumable one is then recorded paused). Seam 'Stopped'.
+    # Review round 1: once a build has started, the stop RECORDS its row first -- 'paused' for a resumable build, 'waiting' for one
+    # that cannot pause -- BEFORE the pause and the drain: the platform ends the process after its grace period (about 30 s), and
+    # a row left 'building' is what the data sync's check reads as an orphan.
+    $stopNow = {
+        if ($siIxJobCtx.StopWhy) { return $siIxJobCtx.StopWhy }
+        $w = ''
+        try { $st = & $seam 'Stopped'; $w = if ($st) { [string](& $st) } else { Get-SIIndexBuildStopReason } } catch { $w = '' }
+        if ("$w".Trim()) {
+            $siIxJobCtx.StopWhy = "$w".Trim()
+            if ($siIxJobCtx.Started) {
+                $null = & $save $(if ($siIxJobCtx.Resumable) { 'paused' } else { 'waiting' }) ('stopped from outside ({0}) -- recorded before its pause; it resumes in the next idle window' -f $siIxJobCtx.StopWhy)
+            }
+        }
+        $siIxJobCtx.StopWhy
+    }
     # #1485 x #1497 (coordinator 2026-11-28): an index of the finding history's members is built ONLINE in one go -- never left
     # paused across windows (a paused resumable operation blocks the members' partition DDL and the schema apply, 10637, and
     # #1497 aborts every one it finds). While it builds, this job holds the MOVER LEASE (SI-ProPartitionMove.ps1
@@ -238,6 +488,22 @@ function Invoke-SIIndexBuildJob {
             $rm = & $seam 'RemoveRow'
             try { if ($rm) { $null = & $rm $row.Table $row.Name } else { $null = & $Store.Invoke (Get-SIColumnstoreRemoveRowSql) ([ordered]@{ T = [string]$row.Table; I = [string]$row.Name }) 'nonquery' } } catch { }
             & $end 'nothing' ('{0} on {1} is no longer an index of the finding history (its write cost was not worth it) -- its waiting row is removed, nothing built' -f $row.Name, $row.Table); return
+        }
+        # ---- 1a. 3.1.83 a build left PAUSED on the same table blocks a new one there (SQL Server refuses another index build
+        # beside it, 10637): this window RESUMES that one first when a row records it -- so a build paused between windows always
+        # finishes before another index of its table starts (never on the finding history's members: their own steps own them) ----
+        $siIxJobCtx.Step = 'look for a build left paused'
+        if (-not (Test-SIResumableTableIn -Table ([string]$row.Table) -Tables (Get-SIResumableOrphanContract).KeepTables)) {
+            $rso = & $seam 'ResumableOps'
+            $allOps = $null; try { $allOps = if ($rso) { & $rso } else { Read-SIResumableOps -Invoke $Store.Invoke } } catch { $allOps = $null }
+            $pausedHere = @(if ($allOps -and $allOps.Known) { $allOps.Ops | Where-Object { $_ -and [string]$_.State -eq 'PAUSED' -and [string]$_.Table -ieq [string]$row.Table -and [string]$_.Index -ine [string]$row.Name } })
+            foreach ($p in $pausedHere) {
+                $pr = @($rows | Where-Object { $_ -and [string]$_.Table -ieq [string]$p.Table -and [string]$_.Name -ieq [string]$p.Index -and [string]$_.State -in @('waiting', 'paused', 'building') -and "$($_.Statement)".Trim() })[0]
+                if ($pr) {
+                    & $say ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} on {1} is left paused ({2:0.##} %) -- it is resumed first: {3} cannot be built beside it', $p.Index, $p.Table, [double]$p.Percent, $row.Name))
+                    $row = $pr; $siIxJobCtx.Row = $row; break
+                }
+            }
         }
         # ---- 1b. #1316 a COLUMNSTORE index is built only while its setting (SI_Data_ColumnstoreIndexes) is on, and only one
         # of SI's own list -- off = its waiting row is removed and nothing is built (the updater drops a built one) ----
@@ -401,6 +667,15 @@ function Invoke-SIIndexBuildJob {
             $siIxJobCtx.MarkSet = $true
         }
         # ---- 5. the build ----
+        # 3.1.83: the execution is being stopped -- nothing is started (the row is as it was)
+        $sx0 = & $stopNow
+        if ("$sx0".Trim()) { & $end 'stopped' ('WARNING: {0} on {1}: not started -- {2}; the next idle window builds it' -f $row.Name, $row.Table, $sx0); return }
+        # 3.1.83 (review round 1): the index build's application lock, held until this run ends, BEFORE it resumes or builds -- the
+        # clear run never aborts beside it (Enter-SIIndexBuildAppLock; seam 'AppLock' { param($WaitMs) } -> $true when held)
+        $siIxJobCtx.Step = 'take the index build''s lock'
+        $al = & $seam 'AppLock'
+        $held = if ($al) { [bool](& $al 60000) } elseif ($Store.PSObject.Properties['Open'] -and $Store.Open) { $siIxJobCtx.AppLockCn = Enter-SIIndexBuildAppLock -Open $Store.Open -WaitMs 60000; [bool]$siIxJobCtx.AppLockCn } else { $true }
+        if (-not $held) { & $end 'not-now' ('not now -- the paused index builds are being cleared now; {0} waits for the next idle window' -f $row.Name); return }
         $siIxJobCtx.Step = 'build'
         $null = & $save 'building' $(if ($siIxJobCtx.Forced) { 'built after 7 days of waiting (once)' } elseif ($run.Resumable) { 'built in an idle window (resumable)' } else { 'built in an idle window' }) $siIxJobCtx.Forced
         $siIxJobCtx.Started = $true
@@ -410,6 +685,8 @@ function Invoke-SIIndexBuildJob {
         $interrupt = {
             param($Minutes)
             $why = ''
+            # 3.1.83: the execution is being stopped -- first, before anything else is asked
+            $sx = & $stopNow; if ("$sx".Trim()) { return $sx }
             # #1485 an index of the history's members (resumable) PAUSES -- for a lease renewal that fails (review 2026-11-29: the
             # build is then no longer treated as holding it -- nothing may run beside an unleased build), for the update's ask,
             # and for the checks every resumable build has (below: the gap's limit, an update that waits, the install's lock);
@@ -454,7 +731,7 @@ function Invoke-SIIndexBuildJob {
             if ($bs) { $secs = [double](& $bs $run.Sql $interrupt $onInterrupt) }
             else {
                 $cn = & $Store.Open
-                try { $secs = [double](Invoke-SIIndexBuildCommand -Connection $cn -Sql $run.Sql -BeatSeconds $siIxJobCtx.C.CheckSeconds -Interrupt $interrupt -OnInterrupt $onInterrupt) } finally { try { $cn.Dispose() } catch { } }
+                try { $secs = [double](Invoke-SIIndexBuildCommand -Connection $cn -Sql $run.Sql -BeatSeconds $siIxJobCtx.C.CheckSeconds -Interrupt $interrupt -OnInterrupt $onInterrupt -StopNow $stopNow) } finally { try { $cn.Dispose() } catch { } }
             }
         } catch {
             if ($_.Exception.Data -and $_.Exception.Data.Contains('SIInterrupted')) { $stopWhy = [string]$_.Exception.Data['SIInterrupted'] } else { $err = $_.Exception.Message }
@@ -470,6 +747,14 @@ function Invoke-SIIndexBuildJob {
             & $end 'built' ('{0} on {1} built in {2} (estimated {3})' -f $row.Name, $row.Table, $took, $est); return
         }
         $after = & $op $row.Table $row.Name
+        if ($after -and [string]$after.State -eq 'PAUSED' -and $siIxJobCtx.StopWhy) {
+            # 3.1.83 THE EXECUTION WAS STOPPED (SIGTERM): the interrupt paused the build -- it is RECORDED paused (never left
+            # 'building'), so the next idle window resumes it where it stopped; a member build keeps its mark (its percent in it)
+            $why = 'paused at {0}% -- stopped from outside ({1}); it resumes in the next idle window' -f $after.Percent, $siIxJobCtx.StopWhy
+            $null = & $save 'paused' $why
+            if ($siIxJobCtx.Member) { $siIxJobCtx.KeepMark = $true; $pr = & $seam 'Mark'; try { if ($pr) { $null = & $pr 'Progress' $row.Name $after.Percent 1 } else { $null = & $Store.Invoke (Get-SIIndexMemberMarkSql -Mode Progress) ([ordered]@{ I = [string]$row.Name; P = [string]$after.Percent }) 'nonquery' } } catch { } }
+            & $end 'stopped' ('WARNING: {0} on {1}: {2}' -f $row.Name, $row.Table, $why); return
+        }
         if ($after -and [string]$after.State -eq 'PAUSED') {
             # #1321 review (reviewers A + B): A STALLED BUILD on sidata.Finding is judged only HERE -- this window RESUMED it
             # (it was paused before) and ran to the window's end (no update stopped it): its percent not moved = one more window
@@ -503,15 +788,29 @@ function Invoke-SIIndexBuildJob {
             if ($siIxJobCtx.Member) { $siIxJobCtx.KeepMark = $true; $pr = & $seam 'Mark'; try { if ($pr) { $null = & $pr 'Window' $row.Name $after.Percent 1 } else { $null = & $Store.Invoke (Get-SIIndexMemberMarkSql -Mode Window) ([ordered]@{ I = [string]$row.Name; P = [string]$after.Percent }) 'nonquery' } } catch { } }
             & $end 'paused' ('{0} on {1}: {2} -- it resumes in the next idle window' -f $row.Name, $row.Table, $why); return
         }
+        if ($stopWhy -and $siIxJobCtx.Resumable -and $after -and [string]$after.State -eq 'RUNNING') {
+            # 3.1.83 review round 2: THE STOP OUTLASTED THE DRAIN -- the pause was asked, but SQL Server had not paused the build
+            # within the 20 s a stop allows; it is paused as this execution's session ends (a resumable build is never lost with its
+            # session). The row stays 'paused' -- never 'waiting' and never "cannot pause" -- so the next idle window resumes it; a
+            # member build keeps its mark
+            $why = if ($siIxJobCtx.StopWhy) { 'paused at {0}% or later -- stopped from outside ({1}); the pause was asked and had not taken effect within the 20 s a stop allows, so it pauses as the job ends; it resumes in the next idle window' -f $after.Percent, $siIxJobCtx.StopWhy }
+                   else { 'paused at {0}% or later -- {1}; the pause was asked and had not taken effect while the job waited, so it pauses as the job ends; it resumes in the next idle window' -f $after.Percent, $stopWhy }
+            $null = & $save 'paused' $why
+            if ($siIxJobCtx.Member) { $siIxJobCtx.KeepMark = $true; $pr = & $seam 'Mark'; try { if ($pr) { $null = & $pr 'Progress' $row.Name $after.Percent 1 } else { $null = & $Store.Invoke (Get-SIIndexMemberMarkSql -Mode Progress) ([ordered]@{ I = [string]$row.Name; P = [string]$after.Percent }) 'nonquery' } } catch { } }
+            & $end $(if ($siIxJobCtx.StopWhy) { 'stopped' } else { 'paused' }) ('WARNING: {0} on {1}: {2}' -f $row.Name, $row.Table, $why); return
+        }
         if ($stopWhy -and $siIxJobCtx.Member) {
             $why = 'cancelled -- {0}; an index of the finding history''s members is never left half built, so every row is as it was -- it is built again in the next idle window' -f $stopWhy
             $null = & $save 'waiting' $why
-            & $end 'waiting' ('{0} on {1}: {2}' -f $row.Name, $row.Table, $why); return
+            & $end $(if ($siIxJobCtx.StopWhy) { 'stopped' } else { 'waiting' }) ('{0} on {1}: {2}' -f $row.Name, $row.Table, $why); return
         }
         if ($stopWhy) {
-            $why ='stopped for an update ({0}): {1} cannot pause, so it was cancelled -- it is built again in the next idle window' -f $stopWhy, $(if (Test-SIIndexBuildColumnstore -Statement ([string]$row.Statement)) { 'a columnstore index' } else { 'a filtered index' })
+            # (review round 2: a stop from outside is said as one -- never "for an update")
+            # (a resumable build that left nothing paused -- the index is not there and no build of it is left: nothing was kept)
+            $why = if ($siIxJobCtx.Resumable) { '{0} ({1}): no part of its build was left to resume -- it is built again in the next idle window' -f $(if ($siIxJobCtx.StopWhy) { 'stopped from outside' } else { 'stopped for an update' }), $stopWhy }
+                   else { '{0} ({1}): {2} cannot pause, so it was cancelled -- it is built again in the next idle window' -f $(if ($siIxJobCtx.StopWhy) { 'stopped from outside' } else { 'stopped for an update' }), $stopWhy, $(if (Test-SIIndexBuildColumnstore -Statement ([string]$row.Statement)) { 'a columnstore index' } else { 'a filtered index' }) }
             $null = & $save 'waiting' $why
-            & $end 'waiting' ('{0} on {1}: {2}' -f $row.Name, $row.Table, $why); return
+            & $end $(if ($siIxJobCtx.StopWhy) { 'stopped' } else { 'waiting' }) ('{0} on {1}: {2}' -f $row.Name, $row.Table, $why); return
         }
         $why = 'the build in an idle window failed ({0}) -- it waits for the next window; the release works without it' -f $(if ($err) { $err } else { 'the statement ended, the index is not there' })
         $null = & $save 'waiting' $why
@@ -541,6 +840,8 @@ function Invoke-SIIndexBuildJob {
             $null = & $lease 'Exit'
             $null = & $say 'the mover lease is released'
         }
+        # (review round 2: released by sp_releaseapplock before the connection closes -- Exit-SIIndexBuildAppLock)
+        if ($siIxJobCtx.AppLockCn) { Exit-SIIndexBuildAppLock -Connection $siIxJobCtx.AppLockCn; $siIxJobCtx.AppLockCn = $null }
         if ($siIxJobCtx.LockTaken) {
             try { $x = & $seam 'ExitGate'; if ($x) { $null = & $x $Holder } else { $null = Exit-SIUpdaterRunGate -Store $Store -Holder $Holder } } catch { }
             $null = & $say 'the install''s lock is released'
@@ -592,6 +893,9 @@ function Invoke-SIIndexBuildPartitionRun {
         $deadline = $NowUtc.ToUniversalTime().AddMinutes($minutes)
         # asked before every range; the update / the lock read at most every CheckSeconds (the answer kept in between)
         $shouldStop = {
+            # 3.1.83: the execution is being stopped (SIGTERM) -- at once, at the next range, never after the ask's interval
+            $sx = ''; try { $st = & $seam 'Stopped'; $sx = if ($st) { [string](& $st) } else { Get-SIIndexBuildStopReason } } catch { $sx = '' }
+            if ("$sx".Trim()) { $siPtCtx.LastWhy = "$sx".Trim(); return $siPtCtx.LastWhy }
             if (([datetime]::UtcNow - $siPtCtx.LastAsk).TotalSeconds -lt $siPtCtx.AskEvery) { return $siPtCtx.LastWhy }
             $siPtCtx.LastAsk = [datetime]::UtcNow
             $why = ''

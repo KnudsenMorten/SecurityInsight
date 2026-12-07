@@ -262,17 +262,18 @@ A data-quality mail goes out only when the key numbers outside their expected ra
 **Guards page (what happened / why / what it means for you / what to do):**
 
 ```text
-What happened: A data source sent far fewer assets than last time (697 now, 990 last time). SecurityInsight keeps the last good data for the missing assets.
+What happened: A data source sent far fewer assets than last time (697 now, 990 last time). SecurityInsight keeps the last good data for the 293 missing assets.
 Why: This protects you when a data source answers only in part: healthy assets must not look gone. Defender for Endpoint devices: 697 now, 990 last time (-29.6 %). SecurityInsight keeps the last good data for the missing ones until the next complete read shows the same level.
-What it means for you: Nothing is lost. The run went on. The missing assets stay active with their last known data. No asset is retired and no finding is closed because of the drop. A real clean-up shows one run later.
+What it means for you: The run went on. Nothing is lost: the 293 missing assets stay active with their last known data, no asset is retired and no finding is closed because of the drop, and a real clean-up shows one run later.
 1. You do not need to do anything if you removed these assets on purpose. The next complete read at the same level is accepted by itself.
-2. If you did not expect the drop, check the data source (for example a lost permission, a changed scope or a failed sign-in).
-3. To accept such drops at once from now on, choose accept for this check under Control on the Guards page.
+2. If the event says a short read of a data source, nothing was removed: the source itself counts more than this read brought, and the next complete read sets it right. If it repeats over several runs, tell your support partner.
+3. If you did not expect the drop, check the data source (for example a lost permission, a changed scope or a failed sign-in).
+4. To accept such drops at once from now on, choose accept for this check under Control on the Guards page.
 ```
 
 **The line in the run report and the run log:**
 
-> A data source sent far fewer assets than last time (697 now, 990 last time). SecurityInsight keeps the last good data for the missing assets. Cause: Defender for Endpoint devices: 697 now, 990 last time (-29.6 %). SecurityInsight keeps the last good data for the missing ones until the next complete read shows the same level. Where: job si-endpoint, mde device. Numbers: Assets in the last good collection: 990; Assets in this collection: 697; Change: -29.6 % (limit -15 %); 293 held. What to do: 1. You do not need to do anything if you removed these assets on purpose. The next complete read at the same level is accepted by itself. 2. If you did not expect the drop, check the data source (for example a lost permission, a changed scope or a failed sign-in). 3. To accept such drops at once from now on, choose accept for this check under Control on the Guards page.
+> A data source sent far fewer assets than last time (697 now, 990 last time). SecurityInsight keeps the last good data for the 293 missing assets. Cause: Defender for Endpoint devices: 697 now, 990 last time (-29.6 %). SecurityInsight keeps the last good data for the missing ones until the next complete read shows the same level. Where: job si-endpoint, mde device. Numbers: Assets in the last good collection: 990; Assets in this collection: 697; Change: -29.6 % (limit -15 %); 293 held. What to do: 1. You do not need to do anything if you removed these assets on purpose. The next complete read at the same level is accepted by itself. 2. If the event says a short read of a data source, nothing was removed: the source itself counts more than this read brought, and the next complete read sets it right. If it repeats over several runs, tell your support partner. 3. If you did not expect the drop, check the data source (for example a lost permission, a changed scope or a failed sign-in). 4. To accept such drops at once from now on, choose accept for this check under Control on the Guards page.
 
 (This check sends no mail of its own -- catalog "mail": "never".)
 

@@ -1636,7 +1636,10 @@ function Invoke-SIDataFacet {
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$CollectionId, [switch]$Counted, [switch]$FixColumn,
           [ref]$BatchSize, [long]$TargetMs = 5000, [scriptblock]$Log,
           # #1273 the collection carries the typed facet columns (Test-SIDataCollectionTyped): DetailJson is not read
-          [switch]$Typed)
+          [switch]$Typed,
+          # 3.1.83 (confirmation review): set to why when the build was DEFERRED beside a paused index build -- nothing built, the
+          # old aggregate kept; the caller must not stamp it (an empty result answers 0 and leaves this unset)
+          [ref]$Deferred)
     $ready = $false
     try { $ready = ([int](& $Invoke (Get-SIDataFacetStageReadySql) @{} 'scalar')) -eq 1 } catch { $ready = $false }
     if (-not $ready) {
@@ -1648,7 +1651,18 @@ function Invoke-SIDataFacet {
     }
     $cv = $(if ($Counted) { 1 } else { 0 })
     $del = [long]0
-    [void](Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataFacetStageClearSql) -Params @{ CollectionId = $CollectionId; Counted = $cv } -BatchSize ([ref]$del))
+    # 3.1.83 (scoped review): a clear SQL Server refuses beside a paused index build (Invoke-SIDataBatchedDelete stops) -- the rows
+    # an earlier run left staged would be counted twice, and one statement over a large collection is what ran past the SQL limit:
+    # NOTHING is built now. The collection keeps the facet counts it had (its finish is not run, so its derive is not stamped and
+    # the next pass builds them again), one INFO line; the staged rows go with the next clear or with the collection's removal
+    # (Get-SIDataPurgeCollectionSql). Answers 0 and sets -Deferred (an empty aggregate answers 0 with -Deferred unset).
+    $fst = $false; $fsw = ''
+    [void](Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataFacetStageClearSql) -Params @{ CollectionId = $CollectionId; Counted = $cv } -BatchSize ([ref]$del) -Stopped ([ref]$fst) -StopWhy ([ref]$fsw))
+    if ($fst) {
+        if ($Log) { & $Log 'INFO' ("facets      : the facet counts' staging rows could not be cleared beside {0} -- the collection keeps the facet counts it had; the next pass builds them again" -f $(if ($fsw) { $fsw } else { 'a paused index build' })) }
+        if ($Deferred) { $Deferred.Value = $(if ($fsw) { $fsw } else { 'a paused index build' }) }
+        return 0
+    }
     $bRaw = & $Invoke (Get-SIDataFindingBoundsSql) @{ CollectionId = $CollectionId } 'reader'
     $b = @($bRaw) | Select-Object -First 1
     if ($b -and $null -ne $b['Lo'] -and -not ($b['Lo'] -is [System.DBNull])) {
@@ -1676,7 +1690,11 @@ function Invoke-SIDataFacet {
     }
     $n = [int](& $Invoke (Get-SIDataFacetFinishSql -Counted:$Counted) @{ CollectionId = $CollectionId } 'scalar')
     $del = [long]0
-    [void](Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataFacetStageClearSql) -Params @{ CollectionId = $CollectionId; Counted = $cv } -BatchSize ([ref]$del))
+    # (3.1.83 review round 2: the aggregate is already replaced -- staging rows a paused index build kept from being removed stay,
+    # and the next build of this collection in parts removes them first; one INFO line)
+    $fst = $false; $fsw = ''
+    [void](Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataFacetStageClearSql) -Params @{ CollectionId = $CollectionId; Counted = $cv } -BatchSize ([ref]$del) -Stopped ([ref]$fst) -StopWhy ([ref]$fsw))
+    if ($fst -and $Log) { & $Log 'INFO' ("facets      : the facet counts are built; their staging rows stay beside {0} -- the next build of this collection removes them first" -f $(if ($fsw) { $fsw } else { 'a paused index build' })) }
     $n
 }
 
@@ -2602,21 +2620,26 @@ function Invoke-SIDataExemptedVariants {
         ExemptedDerivedAt. A twin whose base is not computed yet (no departments resolved, no services derived) is skipped:
         its base is empty for the collection too, and computing the base later stamps a time newer than ExemptedDerivedAt,
         so the twin follows on the next sync. A collection whose views' data is not derived yet stays pending.
-        Returns @{ CollectionId; Daily; Facets; Departments; Services; Stamped }.
+        Returns @{ CollectionId; Daily; Facets; Departments; Services; Stamped; Deferred }. 3.1.83: Deferred = why the counted
+        facets waited beside a paused index build -- then nothing is stamped (the next pass builds the twins again).
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$Collection, [switch]$Services, [switch]$Departments, [scriptblock]$Log)
     $cid = [int]$Collection.CollectionId
     $t = ConvertTo-SIDataUtc $Collection.CollectionTime
-    $out = [ordered]@{ CollectionId = $cid; Daily = $null; Facets = $null; Departments = $null; Services = $null; Stamped = $false }
+    $out = [ordered]@{ CollectionId = $cid; Daily = $null; Facets = $null; Departments = $null; Services = $null; Stamped = $false; Deferred = '' }
     $out.Daily = [int](Invoke-SIDataFindingDaily -Invoke $Invoke -Counted -Day $t.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) -Log $Log)
     if ([int]$Collection.Derived -ne 1) { return [pscustomobject]$out }
     $fsz = [long]0
     # #1273 a collection the one-parse derive wrote (TypedAt): the counted facets read typed columns only, never DetailJson;
     # any other: as before
     $typedFacets = Test-SIDataCollectionTyped -Invoke $Invoke -CollectionId $cid
-    $out.Facets = Invoke-SIDataFacet -Invoke $Invoke -CollectionId $cid -Counted -Typed:$typedFacets -BatchSize ([ref]$fsz) -Log $Log
+    $fdef = ''
+    $out.Facets = Invoke-SIDataFacet -Invoke $Invoke -CollectionId $cid -Counted -Typed:$typedFacets -BatchSize ([ref]$fsz) -Log $Log -Deferred ([ref]$fdef)
     if ($Departments -and [int]$Collection.Resolved -eq 1) { $out.Departments = [int](Invoke-SIDataDepartmentFacet -Invoke $Invoke -CollectionId $cid -Counted -Log $Log) }
     if ($Services -and [int]$Collection.ServicesDerived -eq 1) { $out.Services = [int](Invoke-SIDataServices -Invoke $Invoke -CollectionId $cid -Counted -Log $Log) }
+    # 3.1.83 (confirmation review): the counted facets DEFERRED beside a paused index build -- ExemptedDerivedAt is NOT stamped, so
+    # the collection stays pending (Get-SIDataUnexemptedSql) and the next pass builds its twins again; an empty result stamps as before
+    if ($fdef) { $out.Deferred = $fdef; return [pscustomobject]$out }
     $out.Stamped = ([int](& $Invoke (Get-SIDataExemptedStampSql) @{ CollectionId = $cid } 'scalar')) -eq 1
     [pscustomobject]$out
 }
@@ -3142,10 +3165,59 @@ IF OBJECT_ID('sidata.PublishedRun') IS NOT NULL
     EXEC sp_executesql N'SELECT @p = DetailedCollectionId FROM sidata.PublishedRun WHERE Name = N''current''', N'@p int OUTPUT', @p = @pub OUTPUT;
 SELECT CollectionId, CollectionTime, Status FROM sidata.Collection
 WHERE (CollectionTime < CONVERT(datetime2(3), @Cutoff, 126)
-   OR (Status = 'Loading' AND CollectionTime < CONVERT(datetime2(3), @StaleLoading, 126)))
+   OR (Status = 'Loading' AND CollectionTime < CONVERT(datetime2(3), @StaleLoading, 126)
+       -- 3.1.83 scoped review: a load that WAITS beside a paused index build (its deferral mark) is never removed as a stale load
+       AND NOT EXISTS (SELECT 1 FROM sidata.ViewState AS v WHERE v.Name = N'datasync:deferred:' + CAST(sidata.Collection.CollectionId AS nvarchar(12)))))
   AND CollectionId <> ISNULL(@pub, -1)
 ORDER BY CollectionTime ASC
 '@
+}
+
+# ------------------------------------------------------------------------------------------------------------------
+#  3.1.83 (scoped review) A LOAD THAT WAITS beside a paused index build (a removal it needs stopped there): its collection
+#  carries a DEFERRAL MARK in sidata.ViewState ('datasync:deferred:<CollectionId>' = when it first waited, UTC) from the run
+#  that deferred it until it is loaded (the mark is cleared) or removed (by hand, or past retention -- the collection's removal
+#  takes the mark with it). While it is marked it is never removed as a stale load (Get-SIDataPurgeTargetsSql) nor as an
+#  abandoned / stopped run (Get-SIDataCollectionRetentionPlan); once older than the look-back it is named in a WARN line.
+# ------------------------------------------------------------------------------------------------------------------
+function Get-SIDataDeferredMarkName {
+    <# PURE. The deferral mark of -CollectionId (at most 64 characters). #>
+    param([Parameter(Mandatory)][int]$CollectionId)
+    'datasync:deferred:{0}' -f $CollectionId
+}
+
+function Get-SIDataDeferredMarkSetSql {
+    <# PURE. The mark written once (the time it FIRST waited is kept): @Name. Answers 1. #>
+    "SET NOCOUNT ON; IF OBJECT_ID('sidata.ViewState') IS NULL BEGIN SELECT 0; RETURN; END; IF NOT EXISTS (SELECT 1 FROM sidata.ViewState WHERE Name = @Name) INSERT sidata.ViewState (Name, Value) VALUES (@Name, CONVERT(nvarchar(64), SYSUTCDATETIME(), 126)); SELECT 1;"
+}
+
+function Get-SIDataDeferredMarkClearSql {
+    <# PURE. The mark removed (the load went through): @Name. Answers the rows removed. #>
+    "SET NOCOUNT ON; IF OBJECT_ID('sidata.ViewState') IS NULL BEGIN SELECT 0; RETURN; END; DELETE FROM sidata.ViewState WHERE Name = @Name; SELECT @@ROWCOUNT;"
+}
+
+function Get-SIDataDeferredStaleSql {
+    <# PURE. The marked collections still not complete that are older than the stale-load bound: CollectionId, CollectionTime,
+       Since (when they first waited) -- @OlderThan: the stale-load bound (ISO). SELECT only. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.ViewState') IS NULL BEGIN SELECT CAST(NULL AS int) AS CollectionId, CAST(NULL AS datetime2(3)) AS CollectionTime, CAST(NULL AS nvarchar(64)) AS Since WHERE 1 = 0; RETURN; END;
+SELECT c.CollectionId, c.CollectionTime, v.Value AS Since
+FROM sidata.Collection AS c
+JOIN sidata.ViewState AS v ON v.Name = N'datasync:deferred:' + CAST(c.CollectionId AS nvarchar(12))
+WHERE c.Status <> N'Complete' AND c.CollectionTime < CONVERT(datetime2(3), @OlderThan, 126)
+ORDER BY c.CollectionTime ASC;
+'@
+}
+
+function Set-SIDataDeferredMark {
+    <# The deferral mark of each -CollectionIds set (-Clear: removed). Never throws; $false when one could not be written. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [int[]]$CollectionIds = @(), [switch]$Clear)
+    $ok = $true
+    foreach ($id in @($CollectionIds | Where-Object { $_ -gt 0 } | Select-Object -Unique)) {
+        try { $null = & $Invoke $(if ($Clear) { Get-SIDataDeferredMarkClearSql } else { Get-SIDataDeferredMarkSetSql }) @{ Name = (Get-SIDataDeferredMarkName -CollectionId $id) } 'scalar' } catch { $ok = $false }
+    }
+    $ok
 }
 
 function Get-SIDataPurgeBatchSql {
@@ -3167,6 +3239,9 @@ IF OBJECT_ID('sidata.DepartmentFacetCounted') IS NOT NULL DELETE FROM sidata.Dep
 IF OBJECT_ID('sidata.ServiceRiskCounted') IS NOT NULL DELETE FROM sidata.ServiceRiskCounted WHERE CollectionId = @CollectionId;
 IF OBJECT_ID('sidata.ServiceAssetCounted') IS NOT NULL DELETE FROM sidata.ServiceAssetCounted WHERE CollectionId = @CollectionId;
 IF OBJECT_ID('sidata.FindingFacet') IS NOT NULL DELETE FROM sidata.FindingFacet WHERE CollectionId = @CollectionId;
+-- 3.1.83 scoped review: the facet stage's rows and a load's deferral mark never stay behind a removed collection
+IF OBJECT_ID('sidata.FindingFacetStage') IS NOT NULL DELETE FROM sidata.FindingFacetStage WHERE CollectionId = @CollectionId;
+IF OBJECT_ID('sidata.ViewState') IS NOT NULL DELETE FROM sidata.ViewState WHERE Name = N'datasync:deferred:' + CAST(@CollectionId AS nvarchar(12));
 IF OBJECT_ID('sidata.DepartmentFacet') IS NOT NULL DELETE FROM sidata.DepartmentFacet WHERE CollectionId = @CollectionId;
 IF OBJECT_ID('sidata.ServiceRisk') IS NOT NULL DELETE FROM sidata.ServiceRisk WHERE CollectionId = @CollectionId;
 IF OBJECT_ID('sidata.ServiceAsset') IS NOT NULL DELETE FROM sidata.ServiceAsset WHERE CollectionId = @CollectionId;
@@ -3252,10 +3327,20 @@ function Invoke-SIDataBatchedDelete {
         -Stopped: set to $true when the housekeeping wait reached the deadline with rows possibly left.
         -ShouldStop (the clean-up as housekeeping): asked before EVERY batch; a non-empty answer (why) stops the removal there
         -- -Stopped is set and -StopWhy gets the answer; the next wake-up goes on. None given = as before.
+        3.1.83 review round 2: once SQL Server's refusal beside a paused index build PINS the removal to the lock bound (see the
+        catch below), it has -PinnedMinutes more (default $script:SIDataPinnedDeleteMinutes) -- no new batch after that: -Stopped
+        is set and -StopWhy names the build (the rows stay; the next pass goes on). A caller that takes no stop gets an error.
+        Scoped review (one budget per PASS): -PinUntil [ref] -- the pass's one deadline, shared by every delete of the pass.
+        $null = none yet: the first pin of the pass sets it (now + -PinnedMinutes); set = this delete counts against it from
+        its first batch (no new batch once it has passed, refused or not). Not given = the call's own deadline, as before.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Sql, [hashtable]$Params = @{},
           [ref]$BatchSize, [long]$TargetMs = 5000, [datetime]$DeadlineUtc = [datetime]::MaxValue,
-          [switch]$Housekeeping, [long]$LockBound = 0, [ref]$Stopped, [scriptblock]$ShouldStop, [ref]$StopWhy)
+          [switch]$Housekeeping, [long]$LockBound = 0, [ref]$Stopped, [scriptblock]$ShouldStop, [ref]$StopWhy,
+          [double]$PinnedMinutes = -1, [ref]$PinUntil)
+    $pinMin = if ($PinnedMinutes -ge 0) { $PinnedMinutes } elseif ($script:SIDataPinnedDeleteMinutes -gt 0) { [double]$script:SIDataPinnedDeleteMinutes } else { 15.0 }
+    $pinAt = $null
+    if ($PinUntil -and $null -ne $PinUntil.Value) { $pinAt = [datetime]$PinUntil.Value }
     $total = 0L
     $size = [long]5000; if ($BatchSize -and $BatchSize.Value -gt 0) { $size = [long]$BatchSize.Value }
     if ($LockBound -gt 0 -and $size -gt $LockBound) { $size = $LockBound }
@@ -3263,7 +3348,16 @@ function Invoke-SIDataBatchedDelete {
     $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue); $lastMs = 0L
     # 2026-12-01 (3.1.66) a delete of retention: paced as before, whether people use the web app or not (-AlwaysPace)
     $always = @{}; if ($paced -and (Get-Command -Name Invoke-SISqlPacing).Parameters.ContainsKey('AlwaysPace')) { $always['AlwaysPace'] = $true }
+    $resumableRetried = $false; $pinBlk = $null; $justPinned = $false
+    # (the pass's budget is spent: stop before a batch -- the rows stay, the next pass goes on)
+    $pinStop = {
+        if (-not $Stopped -and -not $StopWhy) { throw ('the removal beside a paused index build did not end within {0} min (it is pinned to the lock bound) -- the rows stay' -f $pinMin) }
+        if ($Stopped) { $Stopped.Value = $true }
+        if ($StopWhy) { $StopWhy.Value = (Get-SIDataPausedBuildWhy -Invoke $Invoke -ObjectId $(if ($pinBlk) { $pinBlk.ObjectId } else { 0 }) -Sql $Sql) }
+    }
     while ($true) {
+        # (a pin set by THIS call's refusal always gets its one batch at the bound; the check is for every batch after it)
+        if ($justPinned) { $justPinned = $false } elseif ($pinAt -and [datetime]::UtcNow -ge $pinAt) { & $pinStop; break }
         if ($paced) {
             $pace = if ($Housekeeping) { Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Housekeeping -DeadlineUtc $DeadlineUtc } else { Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs @always }
             if ($pace.Shrink) { $size = [Math]::Max(100L, [long][Math]::Floor($size / 2)) }
@@ -3279,16 +3373,100 @@ function Invoke-SIDataBatchedDelete {
         }
         $p = @{}; foreach ($k in $Params.Keys) { $p[$k] = $Params[$k] }; $p['Batch'] = $size
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $n = [long](& $Invoke $Sql $p 'scalar')
+        try { $n = [long](& $Invoke $Sql $p 'scalar') }
+        catch {
+            # 3.1.83: SQL Server refuses a LARGE delete on a table whose resumable index build is paused between two idle windows
+            # (10637 -- a batch big enough to escalate its locks). ONCE: the same batch again at the table's lock-escalation
+            # bound (and every later batch at most that). Refused again: the removal stops here (-Stopped, -StopWhy names the
+            # build), the rows stay and the next pass goes on; a caller that takes no stop gets the error as before.
+            $blk = Get-SIDataResumableBlock -Exception $_.Exception
+            if (-not $blk) { throw }
+            $bound = if ($LockBound -gt 0) { $LockBound } else { Get-SIDataDeleteLockBound -Invoke $Invoke -Sql $Sql }
+            if (-not $resumableRetried -and $size -gt $bound) {
+                $resumableRetried = $true; $LockBound = $bound; $size = $bound; $pinBlk = $blk; $justPinned = $true
+                # (scoped review) the pass's one budget: set by its first pin, else kept as it is
+                if (-not $pinAt) { $pinAt = [datetime]::UtcNow.AddMinutes($pinMin) }
+                if ($PinUntil -and $null -eq $PinUntil.Value) { $PinUntil.Value = $pinAt }
+                continue
+            }
+            if (-not $Stopped -and -not $StopWhy) { throw }
+            if ($Stopped) { $Stopped.Value = $true }
+            if ($StopWhy) { $StopWhy.Value = (Get-SIDataPausedBuildWhy -Invoke $Invoke -ObjectId $blk.ObjectId -Sql $Sql) }
+            break
+        }
         $sw.Stop(); $lastMs = $sw.ElapsedMilliseconds
         $total += $n
         if ($n -lt $size) { break }
         $size = Get-SIDataNextSize -Current $size -ElapsedMs $sw.ElapsedMilliseconds -TargetMs $TargetMs -Minimum 100
         if ($LockBound -gt 0 -and $size -gt $LockBound) { $size = $LockBound }
         if ([datetime]::UtcNow -ge $DeadlineUtc) { break }
+        # review round 2: pinned to the lock bound beside a paused build -- bounded in time; then it stops (the rows stay)
+        if ($pinAt -and [datetime]::UtcNow -ge $pinAt) { & $pinStop; break }
     }
     if ($BatchSize) { $BatchSize.Value = $size }
     $total
+}
+
+# 3.1.83 review round 2: the time a removal pinned to the lock bound beside a paused index build may take in one pass (minutes)
+$script:SIDataPinnedDeleteMinutes = 15
+
+function Get-SIDataResumableBlock {
+    <#
+        PURE. Is -Exception (any depth of InnerException) SQL Server's refusal beside a resumable index build (error 10637)?
+        By the SqlException's number, else by its text (an invoke seam may hand the message only). $null (another error) or
+        @{ ObjectId (the id the message names, 0 when none); Message }. The SAME rule as engine\pro-settings\SI-ProSchema.ps1
+        Get-SIProSchemaResumableBlock (the data sync does not load that file; tests\pester\SIv3-PausedRebuildGuard holds the
+        two together).
+    #>
+    param($Exception)
+    $e = $Exception
+    while ($null -ne $e) {
+        $hit = $false
+        $num = $null; try { if ($e.PSObject.Properties['Number']) { $num = [int]$e.Number } } catch { }
+        if ($num -eq 10637) { $hit = $true }
+        if (-not $hit) { try { foreach ($x in @($e.Errors)) { if ($x -and $x.PSObject.Properties['Number'] -and [int]$x.Number -eq 10637) { $hit = $true } } } catch { } }
+        $msg = [string]$e.Message
+        if ($hit -or $msg -match '(?i)as one or more indexes are currently in resumable index rebuild state') {
+            $id = 0L; if ($msg -match '(?i)with ID (-?\d+)') { $id = [long]$Matches[1] }
+            return [pscustomobject]@{ ObjectId = $id; Message = $msg }
+        }
+        $e = $e.InnerException
+    }
+    $null
+}
+
+function Get-SIDataDeleteTable {
+    <# PURE. The 'schema.table' a batched DELETE statement removes from (its first FROM after DELETE), or '' when none is named. #>
+    param([string]$Sql)
+    $m = [regex]::Match("$Sql", '(?is)\bDELETE\b.*?\bFROM\s+\[?(\w+)\]?\.\[?(\w+)\]?')
+    if ($m.Success) { '{0}.{1}' -f $m.Groups[1].Value, $m.Groups[2].Value } else { '' }
+}
+
+function Get-SIDataDeleteLockBound {
+    <# The lock-escalation bound of the table -Sql deletes from: 4000 / its live indexes, at least 1 (the rule of
+       Get-SIDataRetireBatchBound, for any table). Not countable / no table named = the bound of a table with one index (4000). #>
+    param([scriptblock]$Invoke, [string]$Sql)
+    $t = Get-SIDataDeleteTable -Sql $Sql
+    $n = 0
+    if ($t -and $Invoke) { try { $ix = & $Invoke (Get-SIDataIndexCountSql) @{ Table = $t } 'scalar'; if ($null -ne $ix -and -not ($ix -is [System.DBNull])) { $n = [int]$ix } } catch { $n = 0 } }
+    if ($n -lt 1 -or $n -gt 1000) { $n = 1 }
+    [long][Math]::Max(1, [Math]::Floor(4000 / $n))
+}
+
+function Get-SIDataPausedBuildWhy {
+    <# Why a removal stopped beside a paused build: 'a paused index build of <index> on <table> (<n> %)' -- read from the
+       catalog by the object id SQL named (else by the table -Sql deletes from); what cannot be read is left out. Never throws. #>
+    param([scriptblock]$Invoke, [long]$ObjectId = 0, [string]$Sql = '')
+    $t = Get-SIDataDeleteTable -Sql $Sql
+    try {
+        $q = "SET NOCOUNT ON; DECLARE @b TABLE (T nvarchar(300) NULL, I nvarchar(300) NULL, P float NULL); IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL INSERT @b (T, I, P) EXEC sp_executesql N'SELECT TOP (1) OBJECT_SCHEMA_NAME(r.object_id) + N''.'' + OBJECT_NAME(r.object_id), r.name, CONVERT(float, r.percent_complete) FROM sys.index_resumable_operations AS r WHERE r.object_id = CASE WHEN @O <> 0 THEN @O ELSE OBJECT_ID(@T) END ORDER BY CASE WHEN r.state_desc = N''PAUSED'' THEN 0 ELSE 1 END', N'@O bigint, @T nvarchar(300)', @O = @O, @T = @T; SELECT T, I, P FROM @b;"
+        $r = @(& $Invoke $q @{ O = $ObjectId; T = $t } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        if ($r.Count) {
+            $v = { param($n) $x = $r[0][$n]; if ($x -is [System.DBNull]) { $null } else { $x } }
+            if (& $v 'I') { return [string]::Format([Globalization.CultureInfo]::InvariantCulture, 'a paused index build of {0} on {1} ({2:0.##} %)', (& $v 'I'), (& $v 'T'), [double](& $v 'P')) }
+        }
+    } catch { }
+    if ($t) { 'a paused index build on {0}' -f $t } else { 'a paused index build' }
 }
 
 function Get-SIDataIndexCountSql {
@@ -3404,19 +3582,35 @@ function Remove-SIDataCollection {
        go as before -- the last statement is the purge as it was. #>
     # -StopNow (3.1.68 part 2, the idle mode): asked between the tables; a stop leaves the collection part way (Stopped set) -- its
     # row stays, so it is a target of the next pass, which goes on with what is left
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$CollectionId, [ref]$BatchSize, [scriptblock]$StopNow)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$CollectionId, [ref]$BatchSize, [scriptblock]$StopNow, [double]$PinnedMinutes = -1, [ref]$PinUntil)
     $ask = { if (-not $StopNow) { return '' }; $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'stop' }; $w }
-    $f = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeBatchSql -Table Finding) -Params @{ CollectionId = $CollectionId } -BatchSize $BatchSize
-    $w = & $ask; if ($w) { return [pscustomobject]@{ CollectionId = $CollectionId; Findings = $f; Recommendations = 0L; Stopped = $w } }
-    $r = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeBatchSql -Table Recommendation) -Params @{ CollectionId = $CollectionId } -BatchSize $BatchSize
+    # 3.1.83: a delete SQL Server refuses beside a paused index build (Invoke-SIDataBatchedDelete: once more at the lock bound, then
+    # it stops) leaves the collection part way -- Paused says which build; its row stays, the next pass goes on with what is left
+    $pz = [pscustomobject]@{ Why = '' }
+    # (scoped review) the pass's one pin budget, when the caller gives it
+    $pu = @{}; if ($PinUntil) { $pu['PinUntil'] = $PinUntil }
+    $del = {
+        param([string]$s, [hashtable]$prm)
+        $st = $false; $sw = ''
+        $n = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql $s -Params $prm -BatchSize $BatchSize -Stopped ([ref]$st) -StopWhy ([ref]$sw) -PinnedMinutes $PinnedMinutes @pu
+        if ($st) { $pz.Why = $(if ($sw) { $sw } else { 'a paused index build' }) }
+        $n
+    }
+    $out = { param($f, $r, $w) [pscustomobject]@{ CollectionId = $CollectionId; Findings = $f; Recommendations = $r; Stopped = $w; Paused = $pz.Why } }
+    $f = & $del (Get-SIDataPurgeBatchSql -Table Finding) @{ CollectionId = $CollectionId }
+    if ($pz.Why) { return (& $out $f 0L '') }
+    $w = & $ask; if ($w) { return (& $out $f 0L $w) }
+    $r = & $del (Get-SIDataPurgeBatchSql -Table Recommendation) @{ CollectionId = $CollectionId }
+    if ($pz.Why) { return (& $out $f $r '') }
     foreach ($d in (Get-SIDataPurgeDerivedTables)) {
-        $w = & $ask; if ($w) { return [pscustomobject]@{ CollectionId = $CollectionId; Findings = $f; Recommendations = $r; Stopped = $w } }
-        $null = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeDerivedBatchSql -Table $d.Table) -Params @{ CollectionId = $CollectionId } -BatchSize $BatchSize
-        if ($d.Prev) { $null = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeDerivedBatchSql -Table $d.Table -Column PrevCollectionId) -Params @{ CollectionId = $CollectionId } -BatchSize $BatchSize }
+        $w = & $ask; if ($w) { return (& $out $f $r $w) }
+        $null = & $del (Get-SIDataPurgeDerivedBatchSql -Table $d.Table) @{ CollectionId = $CollectionId }
+        if (-not $pz.Why -and $d.Prev) { $null = & $del (Get-SIDataPurgeDerivedBatchSql -Table $d.Table -Column PrevCollectionId) @{ CollectionId = $CollectionId } }
+        if ($pz.Why) { return (& $out $f $r '') }
     }
     $c = [int](& $Invoke (Get-SIDataPurgeCollectionSql) @{ CollectionId = $CollectionId } 'scalar')
     if ($c -ne 1) { throw ("collection {0} could not be removed (rows still refer to it)" -f $CollectionId) }
-    [pscustomobject]@{ CollectionId = $CollectionId; Findings = $f; Recommendations = $r; Stopped = '' }
+    & $out $f $r ''
 }
 
 function Invoke-SIDataRetention {
@@ -3428,31 +3622,44 @@ function Invoke-SIDataRetention {
     # -StopNow (3.1.68 part 2, the data sync's idle mode): asked before every collection and between its tables; a stop leaves the
     # rest (a collection part way stays a target: the next pass goes on) -- '' = go on
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$RetentionDays, [int]$LookbackDays = 3,
-          [datetime]$Now = [datetime]::UtcNow, [scriptblock]$StopNow)
+          [datetime]$Now = [datetime]::UtcNow, [scriptblock]$StopNow,
+          # (3.1.83 review round 2) the time a removal pinned beside a paused index build may take per delete; -1 = the default
+          [double]$PinnedMinutes = -1)
     $cutoff = Get-SIDataRetentionCutoff -RetentionDays $RetentionDays -Now $Now
     $stale = $Now.ToUniversalTime().AddDays(-($LookbackDays + 1))
+    # (scoped review) ONE pin budget for the whole pass: the first delete SQL Server refuses beside a paused index build sets it,
+    # every later delete of this pass counts against it (Invoke-SIDataBatchedDelete -PinUntil)
+    $pinRef = [ref]$null
+    # (scoped review) a load that WAITS beside a paused build (its deferral mark, Get-SIDataDeferredMarkName) is never removed as a
+    # stale load (Get-SIDataPurgeTargetsSql leaves it out) -- named here once it is older than the look-back, kept until it is
+    # loaded or removed by hand
+    $deferredKept = @()
+    try { $deferredKept = @(@(& $Invoke (Get-SIDataDeferredStaleSql) @{ OlderThan = (Format-SIDataSqlTime -Time $stale) } 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] -and $null -ne $_['CollectionId'] } |
+                            ForEach-Object { [pscustomobject]@{ CollectionId = [int]$_['CollectionId']; CollectionTime = $_['CollectionTime']; Since = [string]$_['Since'] } }) } catch { $deferredKept = @() }
     $targetsRaw = (& $Invoke (Get-SIDataPurgeTargetsSql) @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff); StaleLoading = (Format-SIDataSqlTime -Time $stale) } 'reader')
     $targets = @($targetsRaw)
     $batch = [long]5000
-    $sum = [ordered]@{ Cutoff = $cutoff; Collections = 0; Findings = 0L; Recommendations = 0L; Runs = 0L; Assets = 0L; Identifiers = 0L; Tags = 0L; Evidence = 0L; Stopped = '' }
+    # Paused (3.1.83): a delete SQL Server refused beside a paused index build -- the removal stopped there, the rows stay
+    $sum = [ordered]@{ Cutoff = $cutoff; Collections = 0; Findings = 0L; Recommendations = 0L; Runs = 0L; Assets = 0L; Identifiers = 0L; Tags = 0L; Evidence = 0L; Stopped = ''; Paused = ''; DeferredKept = $deferredKept }
     $ask = { if (-not $StopNow) { return '' }; $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'stop' }; $w }
     foreach ($t in $targets) {
         if ($null -eq $t) { continue }
         $w = & $ask; if ($w) { $sum.Stopped = $w; return [pscustomobject]$sum }
-        $r = Remove-SIDataCollection -Invoke $Invoke -CollectionId ([int]$t['CollectionId']) -BatchSize ([ref]$batch) -StopNow $StopNow
+        $r = Remove-SIDataCollection -Invoke $Invoke -CollectionId ([int]$t['CollectionId']) -BatchSize ([ref]$batch) -StopNow $StopNow -PinnedMinutes $PinnedMinutes -PinUntil $pinRef
         if ($r.Stopped) { $sum.Stopped = $r.Stopped; $sum.Findings += $r.Findings; $sum.Recommendations += $r.Recommendations; return [pscustomobject]$sum }
+        if ($r.PSObject.Properties['Paused'] -and $r.Paused) { $sum.Paused = $r.Paused; $sum.Findings += $r.Findings; $sum.Recommendations += $r.Recommendations; return [pscustomobject]$sum }
         $sum.Collections++; $sum.Findings += $r.Findings; $sum.Recommendations += $r.Recommendations
     }
     $w = & $ask; if ($w) { $sum.Stopped = $w; return [pscustomobject]$sum }
     $cp = @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff) }
-    $sum.Runs = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What Run) -Params $cp -BatchSize ([ref]$batch)
-    $sum.Identifiers = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What AssetIdentifier) -Params $cp -BatchSize ([ref]$batch)
-    $sum.Tags = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What AssetTag) -Params $cp -BatchSize ([ref]$batch)
-    $sum.Assets = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What Asset) -Params $cp -BatchSize ([ref]$batch)
-    # #299: the correlation evidence past retention, then the id history of the CIs just purged
-    $sum.Evidence = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What AssetEvidence) -Params $cp -BatchSize ([ref]$batch)
-    $sum.Evidence += Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What AssetConflict) -Params $cp -BatchSize ([ref]$batch)
-    $sum.Evidence += Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What AssetIdHistory) -Params $cp -BatchSize ([ref]$batch)
+    # (each its own removal; one SQL Server refuses beside a paused index build stops the rest -- Paused; the next pass goes on)
+    foreach ($o in @(@('Runs', 'Run'), @('Identifiers', 'AssetIdentifier'), @('Tags', 'AssetTag'), @('Assets', 'Asset'),
+                      # #299: the correlation evidence past retention, then the id history of the CIs just purged
+                      @('Evidence', 'AssetEvidence'), @('Evidence', 'AssetConflict'), @('Evidence', 'AssetIdHistory'))) {
+        $st = $false; $sw = ''
+        $sum[$o[0]] += Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataPurgeOrphansSql -What $o[1]) -Params $cp -BatchSize ([ref]$batch) -Stopped ([ref]$st) -StopWhy ([ref]$sw) -PinnedMinutes $PinnedMinutes -PinUntil $pinRef
+        if ($st) { $sum.Paused = $(if ($sw) { $sw } else { 'a paused index build' }); return [pscustomobject]$sum }
+    }
     [pscustomobject]$sum
 }
 
@@ -3508,12 +3715,22 @@ function Invoke-SIDataAssetPropertiesPrune {
     if ($RetentionDays -lt 1) { $RetentionDays = 1 }
     $cutoff = $Now.ToUniversalTime().AddDays(-$RetentionDays)
     $batch = [long]5000
-    $n = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataAssetPropertiesPruneSql) -Params @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff) } -BatchSize ([ref]$batch)
+    # 3.1.83 review round 2: a removal SQL Server refuses beside a paused index build stops there (Paused names the build): the
+    # rows past the retention stay and the next pass goes on -- never an error of the data sync
+    $st = $false; $sw = ''
+    # (scoped review) ONE pin budget for the whole prune -- the bags and the generic store together
+    $pinRef = [ref]$null
+    $n = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataAssetPropertiesPruneSql) -Params @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff) } -BatchSize ([ref]$batch) -Stopped ([ref]$st) -StopWhy ([ref]$sw) -PinUntil $pinRef
+    $paused = if ($st) { if ($sw) { $sw } else { 'a paused index build' } } else { '' }
     # #408: the generic store (sidata.AssetMetadata) by the same cutoff -- at every level, so metadata stored while 'full'
     # was on ages out after it is switched back
     $m = 0L
-    if (Get-Command -Name Invoke-SIDataAssetMetadataPrune -ErrorAction SilentlyContinue) { $m = Invoke-SIDataAssetMetadataPrune -Invoke $Invoke -Cutoff $cutoff }
-    [pscustomobject]@{ Cutoff = $cutoff; RetentionDays = $RetentionDays; Assets = [long]$n; MetadataRows = [long]$m }
+    if (Get-Command -Name Invoke-SIDataAssetMetadataPrune -ErrorAction SilentlyContinue) {
+        $mp = ''
+        $m = Invoke-SIDataAssetMetadataPrune -Invoke $Invoke -Cutoff $cutoff -Paused ([ref]$mp) -PinUntil $pinRef
+        if ($mp -and -not $paused) { $paused = $mp }
+    }
+    [pscustomobject]@{ Cutoff = $cutoff; RetentionDays = $RetentionDays; Assets = [long]$n; MetadataRows = [long]$m; Paused = $paused }
 }
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -3601,7 +3818,7 @@ SET NOCOUNT ON;
 IF COL_LENGTH('sidata.Collection', 'RetiredAt') IS NULL
 BEGIN
     SELECT CAST(NULL AS nvarchar(16)) AS Grain, CAST(NULL AS int) AS CollectionId, CAST(NULL AS datetime2(3)) AS CollectionTime, CAST(NULL AS nvarchar(16)) AS Status,
-           CAST(NULL AS datetime2(0)) AS RetiredAt, CAST(0 AS int) AS HasRows, CAST(0 AS int) AS Pending, CAST(0 AS int) AS Published, CAST(NULL AS nvarchar(32)) AS RetiredWhy, CAST(0 AS int) AS Untrusted, CAST(NULL AS nvarchar(2000)) AS UntrustedWhy WHERE 1 = 0;
+           CAST(NULL AS datetime2(0)) AS RetiredAt, CAST(0 AS int) AS HasRows, CAST(0 AS int) AS Pending, CAST(0 AS int) AS Published, CAST(NULL AS nvarchar(32)) AS RetiredWhy, CAST(0 AS int) AS Untrusted, CAST(NULL AS nvarchar(2000)) AS UntrustedWhy, CAST(0 AS int) AS Deferred WHERE 1 = 0;
     RETURN;
 END
 DECLARE @pend nvarchar(200) = CASE WHEN COL_LENGTH('sidata.Collection', 'RaCompletedAt') IS NOT NULL THEN N'CASE WHEN c.RaCompletedAt IS NOT NULL THEN 1 ELSE 0 END' ELSE N'0' END;
@@ -3615,14 +3832,16 @@ DECLARE @uwS nvarchar(300) = CASE WHEN OBJECT_ID('sidata.CollectionTrust') IS NO
 -- ONE TRUSTED RUN: Published = 1 on the collection of each grain the web app shows (sidata.PublishedRun 'current')
 DECLARE @pubD nvarchar(300) = CASE WHEN OBJECT_ID('sidata.PublishedRun') IS NOT NULL THEN N'CASE WHEN EXISTS (SELECT 1 FROM sidata.PublishedRun AS p WHERE p.Name = N''current'' AND p.DetailedCollectionId = c.CollectionId) THEN 1 ELSE 0 END' ELSE N'0' END;
 DECLARE @pubS nvarchar(300) = CASE WHEN OBJECT_ID('sidata.PublishedRun') IS NOT NULL THEN N'CASE WHEN EXISTS (SELECT 1 FROM sidata.PublishedRun AS p WHERE p.Name = N''current'' AND p.SummaryCollectionTime = l.CollectionTime) THEN 1 ELSE 0 END' ELSE N'0' END;
+-- 3.1.83 scoped review: Deferred = 1 while the collection's load waits beside a paused index build (its deferral mark)
+DECLARE @defD nvarchar(300) = CASE WHEN OBJECT_ID('sidata.ViewState') IS NOT NULL THEN N'CASE WHEN EXISTS (SELECT 1 FROM sidata.ViewState AS v WHERE v.Name = N''datasync:deferred:'' + CAST(c.CollectionId AS nvarchar(12))) THEN 1 ELSE 0 END' ELSE N'0' END;
 DECLARE @q nvarchar(max) = N'SELECT N''Detailed'' AS Grain, c.CollectionId, c.CollectionTime, c.Status, c.RetiredAt,
-       CASE WHEN c.RetiredAt IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) THEN 1 ELSE 0 END AS HasRows, ' + @pend + N' AS Pending, ' + @pubD + N' AS Published, c.RetiredWhy, ' + @utD + N' AS Untrusted, ' + @uwD + N' AS UntrustedWhy
+       CASE WHEN c.RetiredAt IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId) THEN 1 ELSE 0 END AS HasRows, ' + @pend + N' AS Pending, ' + @pubD + N' AS Published, c.RetiredWhy, ' + @utD + N' AS Untrusted, ' + @uwD + N' AS UntrustedWhy, ' + @defD + N' AS Deferred
 FROM sidata.Collection AS c WHERE c.Kind = N''Detailed''';
 IF OBJECT_ID('sidata.SummaryLoad') IS NOT NULL AND COL_LENGTH('sidata.SummaryLoad', 'RetiredAt') IS NOT NULL AND OBJECT_ID('sidata.SummaryRow') IS NOT NULL
     SET @q += N'
 UNION ALL
 SELECT N''Summary'', CAST(NULL AS int), l.CollectionTime, l.Status, l.RetiredAt,
-       CASE WHEN l.RetiredAt IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.SummaryRow AS s WHERE s.CollectionTime = l.CollectionTime) THEN 1 ELSE 0 END, 0, ' + @pubS + N', l.RetiredWhy, ' + @utS + N', ' + @uwS + N'
+       CASE WHEN l.RetiredAt IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.SummaryRow AS s WHERE s.CollectionTime = l.CollectionTime) THEN 1 ELSE 0 END, 0, ' + @pubS + N', l.RetiredWhy, ' + @utS + N', ' + @uwS + N', 0
 FROM sidata.SummaryLoad AS l';
 SET @q += N' ORDER BY 1, 3 DESC';
 EXEC sp_executesql @q;
@@ -3678,7 +3897,9 @@ function Get-SIDataCollectionRetentionPlan {
                                      # #1226: its own verdict says it was built on incomplete source data (no verdict = trusted)
                                      Untrusted = ([int](& $g $r 'Untrusted') -eq 1); UntrustedWhy = [string](& $g $r 'UntrustedWhy')
                                      # #892 B1: when and why it was marked (only a marked one has them)
-                                     RetiredAt = (ConvertTo-SIDataUtc (& $g $r 'RetiredAt')); RetiredWhy = [string](& $g $r 'RetiredWhy') })
+                                     RetiredAt = (ConvertTo-SIDataUtc (& $g $r 'RetiredAt')); RetiredWhy = [string](& $g $r 'RetiredWhy')
+                                     # 3.1.83 scoped review: its load waits beside a paused index build (its deferral mark)
+                                     Deferred = ([int](& $g $r 'Deferred') -eq 1) })
     }
     $staleBefore = $null
     if ($StaleDays -gt 0) { $staleBefore = $NowUtc.ToUniversalTime().AddDays(-$StaleDays) }
@@ -3725,6 +3946,11 @@ function Get-SIDataCollectionRetentionPlan {
         $idleBefore = if ($null -ne $IdleBeforeUtc -and $grain -eq 'Detailed') { ([datetime]$IdleBeforeUtc).ToUniversalTime() } elseif ($IdleStaleHours -gt 0 -and $grain -eq 'Detailed') { $NowUtc.ToUniversalTime().AddHours(-$IdleStaleHours) } else { $null }
         $stopped = { param($x) $null -ne $idleBefore -and $x.Status -ne 'Complete' -and -not $x.Pending -and -not $x.Published -and $x.CollectionTime -lt $idleBefore }
         $stoppedReason = if ($null -ne $IdleBeforeUtc -and $IdleReason) { $IdleReason } else { [string]::Format($inv, 'its run stopped before it was complete: it is still loading after {0:0.#} hours and no pipeline run is running', $IdleStaleHours) }
+        # 3.1.83 scoped review: a collection whose load WAITS beside a paused index build is never removed here -- kept until it is
+        # loaded or removed by hand (the data sync names it once it is older than the look-back)
+        $deferredWhy = 'its load waits for the next data sync (deferred beside a paused index build) -- kept until it is loaded or removed by hand'
+        foreach ($x in @($live | Where-Object { $_.Deferred -and $_.Status -ne 'Complete' })) { $out.Add((& $item $x 'Keep' '' $deferredWhy)) }
+        $live = @($live | Where-Object { -not ($_.Deferred -and $_.Status -ne 'Complete') })
         if (-not $complete.Count) {
             foreach ($x in $live) {
                 if (& $stale $x) { $out.Add((& $item $x 'Retire' 'abandoned' $staleReason)); continue }

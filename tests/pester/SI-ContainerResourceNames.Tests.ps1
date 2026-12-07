@@ -33,13 +33,13 @@ BeforeAll {
     # The names that never existed. Kept as one list so a future phantom can be added in one place.
     $script:PhantomNames = @('acrsicont', 'rg-sicontainertest', 'stsicont', 'cae-sicont')
 
-    # Executable + config surface only -- see the docs exemption above.
+    # Executable + config surface only -- see the docs exemption above. Either separator: '\' on Windows, '/' on Linux.
     $script:CodeFiles = @(
         Get-ChildItem -Path $script:SIRootDir -Recurse -Include *.ps1, *.psm1, *.psd1, *.json |
             Where-Object {
-                $_.FullName -notmatch '\\docs\\' -and
-                $_.FullName -notmatch '\\internal\\' -and
-                $_.FullName -notmatch '\\\.git\\'
+                $_.FullName -notmatch '[\\/]docs[\\/]' -and
+                $_.FullName -notmatch '[\\/]internal[\\/]' -and
+                $_.FullName -notmatch '[\\/]\.git[\\/]'
             } |
             ForEach-Object { $_.FullName }
     )
@@ -56,7 +56,7 @@ Describe 'shipped code names only resources that really exist (#110)' {
         $leaves = @($script:CodeFiles | ForEach-Object { Split-Path $_ -Leaf })
         $leaves | Should -Contain 'Bootstrap-ContainerAppJob.ps1'
         $leaves | Should -Contain 'Start-SIInContainer.ps1'
-        @($script:CodeFiles | Where-Object { $_ -match '\\engine\\' }).Count |
+        @($script:CodeFiles | Where-Object { $_ -match '[\\/]engine[\\/]' }).Count |
             Should -BeGreaterThan 0 -Because 'the engine tree must be in scope, not only tests'
     }
 

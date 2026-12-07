@@ -348,6 +348,28 @@ function Set-SIRecordPull {
     $global:SIRecordCaptureState.Pulls[$p] = [pscustomobject]@{ Provider = $p; Complete = [bool]$Complete; Error = [string]$ErrorText; Code = [string]$Code }
 }
 
+function Set-SIRecordSourceCount {
+    <#
+        #1602 (fix request 7e1408a4): the SOURCE'S OWN COUNT of one feed (provider + record type), as the reader read it beside
+        its rows -- Entra ID's /devices/$count, Exposure Management's node count. Kept in the capture's own table
+        (SourceCounts, 'provider|recordtype'), NEVER on the pull: it says nothing about whether the read was complete (the
+        reader says that with Set-SIRecordPull). It travels through a run's hand-over beside the pulls, the collection's close
+        carries it (Close.Expected), and the close reports a read short of it (Get-SIRecordShortReads); the asset-drop check
+        names it in its words. A feed counted again in the same process: the NEWEST count wins (a re-read replaces the
+        earlier). -Read: the rows the reader got (-1 = not said); -Source: the source as a customer reads it ("Entra ID"). A
+        reader with no count of its own never calls this -- an unknown count is never guessed. Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$Provider, [Parameter(Mandatory)][string]$RecordType, [Parameter(Mandatory)][long]$Count,
+          [long]$Read = -1, [string]$Source = '')
+    try {
+        if ($Count -lt 0) { return }
+        if ($null -eq $global:SIRecordCaptureState) { $null = Reset-SIRecordCapture }
+        $st = $global:SIRecordCaptureState
+        if (-not $st.PSObject.Properties['SourceCounts'] -or $null -eq $st.SourceCounts) { $st | Add-Member -NotePropertyName SourceCounts -NotePropertyValue @{} -Force }
+        $st.SourceCounts[('{0}|{1}' -f $Provider.Trim(), $RecordType.Trim()).ToLowerInvariant()] = [pscustomobject]@{ Count = [long]$Count; Read = [long]$Read; Source = [string]$Source }
+    } catch { Write-Warning ('record capture: the source''s own count of {0} {1} could not be kept -- {2}' -f $Provider, $RecordType, $_.Exception.Message) }
+}
+
 function Set-SIRecordPullsIncomplete {
     <#
         A discovery source of this run FAILED part-way (it threw): every provider pull registered so far is marked NOT
@@ -1073,6 +1095,11 @@ function Publish-SIRecords {
             if ($batch.Count -ge $script:SIRecordBatchSize) { . $flush }
         }
         . $flush
+        # #1602: the sources' own counts the readers recorded (SourceCounts) go onto the close (Close.Expected): it reports a
+        # read short of them, and the asset-drop check names them (a close published by several processes carries them in its
+        # hand-over)
+        $cst = $global:SIRecordCaptureState
+        if ($recClose -and $null -ne $cst -and $cst.PSObject.Properties['SourceCounts'] -and (Get-Command -Name Add-SIRecordFeedCloseExpected -ErrorAction SilentlyContinue)) { Add-SIRecordFeedCloseExpected -Close $recClose -Counts $cst.SourceCounts }
         # the close says "every record of this collection is in the database" -- it reads the database writes only
         $closed = $null
         if ($ownClose) { $closeRes = Complete-SIRecordFeeds -Close $recClose -Invoke $SqlInvoke -CollectionTime $ct; $closed = -not [bool]$closeRes.Held }

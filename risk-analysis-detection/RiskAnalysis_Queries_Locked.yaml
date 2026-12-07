@@ -3946,7 +3946,7 @@ Reports:
               // created the table (int on one install, long on another), and a typed stub that disagrees splits the column.
               // Read whatever type the table has, or null when there is no table yet.
               | extend AffectedEntityCount = toint(column_ifexists("AffectedEntityCount", int(null))), SubFindingCount = toint(column_ifexists("SubFindingCount", int(null)));
-          // #1399 the ONE accepted-snapshot rule (engine\_shared\SI-AzureRecSnapshot.ps1 -- generated, never edited here): the newest
+          // #1399 the ONE accepted-snapshot rule (engine\_shared\SI-AzureRecSnapshot.ps1 -- generated, never edited here) -- the newest
           // complete snapshot, one row per key -- never no snapshot while one is there
           //__SI_REC_SNAPSHOT_BEGIN__
           let _recLatest = toscalar((_recAll | where tostring(column_ifexists("RowKind", "")) == "SnapshotComplete" | where isnotempty(CollectionTime) | summarize _siExp = max(toint(column_ifexists("AffectedEntityCount", int(null)))) by CollectionTime
@@ -4265,7 +4265,7 @@ Reports:
               // created the table (int on one install, long on another), and a typed stub that disagrees splits the column.
               // Read whatever type the table has, or null when there is no table yet.
               | extend AffectedEntityCount = toint(column_ifexists("AffectedEntityCount", int(null))), SubFindingCount = toint(column_ifexists("SubFindingCount", int(null)));
-          // #1399 the ONE accepted-snapshot rule (engine\_shared\SI-AzureRecSnapshot.ps1 -- generated, never edited here): the newest
+          // #1399 the ONE accepted-snapshot rule (engine\_shared\SI-AzureRecSnapshot.ps1 -- generated, never edited here) -- the newest
           // complete snapshot, one row per key -- never no snapshot while one is there
           //__SI_REC_SNAPSHOT_BEGIN__
           let _recLatest = toscalar((_recAll | where tostring(column_ifexists("RowKind", "")) == "SnapshotComplete" | where isnotempty(CollectionTime) | summarize _siExp = max(toint(column_ifexists("AffectedEntityCount", int(null)))) by CollectionTime

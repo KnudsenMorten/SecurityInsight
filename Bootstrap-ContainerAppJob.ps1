@@ -1276,7 +1276,7 @@ foreach ($engine in $Engines) {
         }
     }
     # #218: the SMTP password reaches the Risk Analysis jobs as a secret when the config switches their mail on. Without
-    # it the engine refuses to start ("SMTP PRE-FLIGHT FAILED") -- so say so here, at setup, not at 06:00 on day one.
+    # it the reports are built but not mailed (3.1.83: one warning + si-mail-1105, never a failed step) -- so say so here, at setup, not at 06:00 on day one.
     if ($isRiskAnalysis -and $raMail.NeedsPassword) {
         $smtpSecret = (Resolve-SIJobKeyVaultSecret -Alias 'smtp-password' -VaultName $SmtpKeyVaultName -VaultUri $(if ($smtpVault) { [string]$smtpVault.properties.vaultUri }) `
             -SecretName $SmtpPasswordSecretName -IdentityResourceId $(if ($jobIdentity) { [string]$jobIdentity.id }) -Value ([string]$global:SMTPPassword) `
@@ -1285,7 +1285,7 @@ foreach ($engine in $Engines) {
             $secretArgs += @($smtpSecret)
             $envArgs    += @('SMTP_PASSWORD=secretref:smtp-password')
         } else {
-            Write-Warning ("[mail] Risk Analysis mail is ON in the config, but no SMTP password reaches {0}: store it in Key Vault secret '{1}' (vault '{2}', -SmtpKeyVaultName) and re-run, or switch the mail off. Until then the run refuses to start." -f $engine, $SmtpPasswordSecretName, $SmtpKeyVaultName)
+            Write-Warning ("[mail] Risk Analysis mail is ON in the config, but no SMTP password reaches {0}: store it in Key Vault secret '{1}' (vault '{2}', -SmtpKeyVaultName) and re-run, or switch the mail off. Until then the reports are built but not mailed." -f $engine, $SmtpPasswordSecretName, $SmtpKeyVaultName)
         }
     }
     # The close-loop daily mail job gets the SMTP password the same way when its relay is authenticated. Setup does not

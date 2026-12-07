@@ -86,7 +86,7 @@ Describe '(a) the pipeline and the updater: a dead update no longer holds the da
         $st = Invoke-SIExecutionDeadStop -Dead @($u.Dead) -OthersLive ([bool]$u.Running) -Stopped $mem -NowUtc $script:Now `
                   -Stop { param($n) $stops.Add((Get-SIExecutionStopPath -Base '/subscriptions/s/resourceGroups/r/providers/Microsoft.App/jobs' -Job 'caj-si-updater' -Execution $n)) } `
                   -Log { param($l, $m) $lines.Add([pscustomobject]@{ L = $l; M = $m }) } -Alert { param($ev) $alerts.Add($ev) }
-        $stops[0] | Should -Be '/subscriptions/s/resourceGroups/r/providers/Microsoft.App/jobs/caj-si-updater/executions/caj-si-updater-29899710/stop?api-version=2024-03-01'
+        $stops[0] | Should -Be '/subscriptions/s/resourceGroups/r/providers/Microsoft.App/jobs/caj-si-updater/executions/caj-si-updater-29899710/stop?api-version=2025-07-01'
         @($st.Blocking).Count | Should -Be 0
         $lines[0].L | Should -Be 'WARN'
         $lines[0].M | Should -Match '^an update of SecurityInsight showed no sign of life and was stopped: caj-si-updater-29899710 \(started 2026-11-06 15:29Z\) never reported that it was working, 271 minutes after it started -- the waiting work goes on now$'
@@ -237,7 +237,7 @@ Describe '(b) (c) the flow job''s execution guard' {
             $text = ($out | ForEach-Object { "$_" }) -join "`n"
             $out -contains 'exited-0' | Should -BeFalse
             [Environment]::GetEnvironmentVariable('SI_FLOW_HOUSEKEEPING_ONLY') | Should -BeNullOrEmpty -Because 'the dead runner was stopped: this wake-up runs the queue'
-            @($arm | Where-Object { $_ -like 'POST *' }) | Should -Be @('POST /subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-flow/executions/caj-si-flow-old/stop?api-version=2024-03-01')
+            @($arm | Where-Object { $_ -like 'POST *' }) | Should -Be @('POST /subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-flow/executions/caj-si-flow-old/stop?api-version=2025-07-01')
             $text | Should -Match '\[flow\] a pipeline runner showed no sign of life and was stopped: caj-si-flow-old .* -- the waiting work goes on now'
             $alerts.Count | Should -Be 1; $alerts[0].Kind | Should -Be 'flow'; $alerts[0].QueuedRunStarted | Should -BeTrue
             # a LIVE runner: FlowBusy, a clean-up pass, which takes the housekeeping lock as its first act

@@ -1089,7 +1089,8 @@ function Get-SISPAppRoleAssignmentsMany {
         through Graph $batch (Invoke-SIGraphBatchGet: 20 per request, several at once, Retry-After honoured). Returns
         @{ <object id> = @(<permission values>) } for EVERY id asked. A principal whose read failed (after every retry) is
         counted exactly as the single read counted it (Add-SIPermissionFetchFailure: its permissions are unknown, published
-        empty, said once by Write-SIPermissionFetchSummary). Never throws. -PostMany / -Sleep: Invoke-SIGraphBatchGet's seams.
+        empty, said once by Write-SIPermissionFetchSummary). Throws when the batched read itself throws (the source then
+        ends incomplete); a single item's failure is recorded, not thrown. -PostMany / -Sleep: Invoke-SIGraphBatchGet's seams.
     #>
     param([string]$Token, [AllowNull()][string[]]$ObjectIds = @(), [hashtable]$AppRoleResolver = @{}, [scriptblock]$PostMany, [scriptblock]$Sleep)
     $out = @{}

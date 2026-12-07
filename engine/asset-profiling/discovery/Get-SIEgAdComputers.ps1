@@ -393,10 +393,22 @@ function Invoke-SIEgAdComputerCapture {
             }
             $r = $null
         }
+        # #1602 (fix request 7e1408a4): the accounts read against the graph's own count of them. Beyond the tolerance (the
+        # larger of 10 and 1 % of the count, Test-SISourceReadShort) the read is SHORT: not complete, never read as gone. The
+        # count goes to the close, which reports a short read of it. No count: judged as before.
+        $shortWhy = ''
+        if ($out.Failed -eq 0 -and $null -ne $total -and (Get-Command -Name Test-SISourceReadShort -ErrorAction SilentlyContinue)) {
+            $chk = Test-SISourceReadShort -Read ([long]$out.Nodes) -Count ([long]$total)
+            if (Get-Command -Name Set-SIFullSourceCount -ErrorAction SilentlyContinue) { Set-SIFullSourceCount -Provider 'eg' -RecordType 'computer_account' -Count $chk.Count -Read $chk.Read -Source 'Exposure Management' }
+            if ($chk.Short) { $shortWhy = '{0:N0} read, but Exposure Management reports {1:N0} -- a short read' -f $chk.Read, $chk.Count }
+        }
         $tally = ('{0} enrich their Defender device (a safe name + domain match); {1} ambiguous (two or more devices with the name), {2} without a Defender device, {3} not proven (not onboarded / not domain-joined / another or unproven domain) -- none of them is a device CI of its own' -f $out.Matched, $out.Ambiguous, $out.NoDevice, $out.Refused)
         if ($out.Failed -gt 0) {
             & $notComplete $err
             $out.Text = ('AD computers from the Exposure Graph: {0} node(s); {1} of {2} page(s) could not be read ({3}) -- their computers are UNKNOWN this run, not removed. Of those read: {4}.' -f $out.Nodes, $out.Failed, $buckets, $err, $tally)
+        } elseif ($shortWhy) {
+            & $notComplete $shortWhy
+            $out.Text = ('AD computers from the Exposure Graph: {0} -- this read is NOT complete: the accounts it did not bring are UNKNOWN this run, not removed. Of those read: {1}.' -f $shortWhy, $tally)
         } else {
             if (Get-Command -Name Set-SIRecordPull -ErrorAction SilentlyContinue) { Set-SIRecordPull -Provider 'eg' -Complete $true }
             $out.Text = ('AD computers from the Exposure Graph: {0} computer account(s) in {1} page(s): {2}.' -f $out.Nodes, $buckets, $tally)

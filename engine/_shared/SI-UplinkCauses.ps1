@@ -40,8 +40,15 @@ function Get-SIUplinkCausesState {
                        # and text (reportCauseSignature, as PIM's pim-gen-0001), so one unknown failure never reopens another's
                        'unclassified',
                        # framework UPDATE-NOW point 7 + 8.16 (Invardia 2026-11-30): the run a forced update cancelled (si-flow-1207)
-                       'force-cancelled')
-    Actions       = @('none', 'fixed-in', 'support', 'customer')
+                       'force-cancelled',
+                       # 3.1.83 (Invardia 2026-12-05): Azure's platform failed or did not answer (a step's container never
+                       # started after the retries, si-flow-1210; a run's platform failure, si-flow-1213) -- Invardia's
+                       # NOT_A_DEFECT_CLASSES lists it: never a fix request (an item of class platform-timeout would be one)
+                       'platform-5xx',
+                       # 3.1.83 review round 2: a setting of the install that is missing or not valid (si-flow-1219) -- the
+                       # customer's configuration; Invardia's NOT_A_DEFECT_CLASSES lists it: never a fix request
+                       'customer-config')
+    Actions    = @('none', 'fixed-in', 'support', 'customer')
     # most severe first: a run that could not read its settings, rows that are missing, SecurityInsight's own defects, a
     # permission, the platform; then what does not apply (licence, data source) and last a count that was only higher
     # #711: out of memory is SecurityInsight's own defect (the run held more than it needed) -- ranked with the query defects
@@ -49,7 +56,11 @@ function Get-SIUplinkCausesState {
     Severity       = @{ 'settings-unreachable' = 1; 'count-less' = 2; 'held-too-long' = 2; 'out-of-memory' = 3; 'query-defect' = 4; 'unclassified' = 4; 'permission' = 5; 'platform-timeout' = 6
                         'too-large' = 7; 'missing-column' = 8; 'missing-licence' = 9; 'no-data-source' = 10; 'count-more' = 11; 'held-last-good' = 12
                         # UPDATE-NOW point 7: a run a forced update cancelled -- information (the owner's order), ranked last
-                        'force-cancelled' = 13 }
+                        'force-cancelled' = 13
+                        # 3.1.83: Azure's platform, ranked with the platform's timeouts
+                        'platform-5xx' = 6
+                        # 3.1.83: the customer's configuration, ranked with a missing permission
+                        'customer-config' = 5 }
     MaxReports     = 20
     DetailMax      = 500
     IdMax          = 60
@@ -74,9 +85,58 @@ function Get-SIUplinkCausesState {
                         # #1462: a failure nothing recognises -- its only code is the catch-all
                         'unclassified' = 'si-ra-0900'
                         # UPDATE-NOW point 7: the run a forced update cancelled
-                        'force-cancelled' = 'si-flow-1207' }
+                        'force-cancelled' = 'si-flow-1207'
+                        # 3.1.83: a step's container Azure never started (the class's first code)
+                        'platform-5xx' = 'si-flow-1210'
+                        # 3.1.83: a setting of the install missing or not valid
+                        'customer-config' = 'si-flow-1219' }
     # a failure whose cause is not recognised at all (the support worker escalates these for a human)
     UnknownCode    = 'si-ra-0900'
+    # =================================================================================================================
+    # 3.1.83 (framework 8.16, Invardia confirmed 2026-12-05: "an unknown failure gets the generic code of its CauseClass until
+    # it is given its own") -- PATH G: a failed or partial RUN (an engine's own, or the pipeline's for a failed step) whose
+    # ErrorClass is KNOWN but which carries no code (no FailureCode, no run-fault code, no report item) gets the generic RUN
+    # code of the class's CauseClass. The report generics (GenericCodes, si-ra-09xx) speak of "one report", so a run has
+    # its own. ErrorClass -> @{ CauseClass; Code }. Left out on purpose (no item, as before): throttled (normal, never a
+    # failure -- Invardia's NEVER_ALERT), guard-refused (a refusal by design), licence-invalid (SecurityInsight's own
+    # licence: the heartbeat's LicenceState carries it), ai-error (its causes differ: a setting, a filter, the service),
+    # graph-401 (a token Graph did not take -- not a missing permission, and not the customer's to fix), platform-timeout
+    # (review round 2: a timeout stays a fix request, as the report's si-ra-0904 -- the platform-5xx code 1213 would make it
+    # none; a step stopped at its job's own run limit has its own code, si-flow-1220), report-incomplete / upstream-partial /
+    # column-not-ready / force-cancelled / step-unclassified (they carry their own codes), unknown (not path g).
+    # table-missing is split by the table: one of SecurityInsight's OWN tables (SI_*_CL, OwnTablePattern) is si-flow-1221
+    # (missing-column, a fix request); any other (a Microsoft source table) si-flow-1214 (no-data-source).
+    # Every code here is marked "generic": true in the catalogue (Invardia splits a generic code's fix request and fleet
+    # item by job + step + normalised text).
+    RunGenericCodes = @{
+        'graph-403' = @{ CauseClass = 'permission'; Code = 'si-flow-1211' }
+        'defender-403' = @{ CauseClass = 'permission'; Code = 'si-flow-1211' }; 'arm-403' = @{ CauseClass = 'permission'; Code = 'si-flow-1211' }
+        'kv-403' = @{ CauseClass = 'permission'; Code = 'si-flow-1211' }; 'storage-403' = @{ CauseClass = 'permission'; Code = 'si-flow-1211' }
+        'grant-missing' = @{ CauseClass = 'permission'; Code = 'si-flow-1211' }
+        'sql-login' = @{ CauseClass = 'settings-unreachable'; Code = 'si-flow-1212' }
+        # review round 2: the customer's configuration (FixKind customer-config), never support's settings code
+        'settings-error' = @{ CauseClass = 'customer-config'; Code = 'si-flow-1219' }; 'config-missing' = @{ CauseClass = 'customer-config'; Code = 'si-flow-1219' }
+        # the platform's family: class platform-5xx on the item (never a fix request at Invardia)
+        'platform-5xx' = @{ CauseClass = 'platform-5xx'; Code = 'si-flow-1213' }
+        'mi-unavailable' = @{ CauseClass = 'platform-5xx'; Code = 'si-flow-1213' }; 'transient-sql' = @{ CauseClass = 'platform-5xx'; Code = 'si-flow-1213' }
+        'table-missing' = @{ CauseClass = 'no-data-source'; Code = 'si-flow-1214' }
+        'kql-query-defect' = @{ CauseClass = 'query-defect'; Code = 'si-flow-1215' }
+        'ingest-4xx' = @{ CauseClass = 'count-less'; Code = 'si-flow-1216' }; 'ingest-short-count' = @{ CauseClass = 'count-less'; Code = 'si-flow-1216' }
+        'out-of-memory' = @{ CauseClass = 'out-of-memory'; Code = 'si-flow-1217' }
+        'database-full' = @{ CauseClass = 'too-large'; Code = 'si-flow-1218' }
+    }
+    # table-missing for one of SecurityInsight's OWN tables: a fix request, never "the tenant has no such source"
+    OwnTableGeneric = @{ CauseClass = 'missing-column'; Code = 'si-flow-1221' }
+    OwnTablePattern = '\bSI_[A-Za-z0-9_]+_CL\b'
+    # R1 (Invardia ruling 2026-12-05): the generic RUN codes must not reach Invardia before its splitting of generic codes
+    # (job + step + normalised text, branch fix/fleet-key-unclassified) is live. ONE switch, OFF: switch on after Invardia
+    # confirms (SI REQUIREMENTS). Off = no generic item is sent; nothing else changes.
+    SendRunGenericCodes = $false
+    # R2: a discovery source that did not complete (si-col-0507, held-last-good) escalates to si-col-0508 (held-too-long,
+    # a fix request) once it has not completed this many collections of the engine in a row -- the report holds' number
+    # (hold-kinds.locked.json escalateAfterDetailedRuns, read through Get-SIHoldKinds; this is the fallback)
+    SourceHoldCode          = 'si-col-0507'
+    SourceHoldEscalatedCode = 'si-col-0508'
     # =================================================================================================================
     # #902 THE HOLD CONTRACT WITH INVARDIA (framework 8.16 on main) -- every name of it is HERE, so a rename is one edit.
     #   a report held ON PURPOSE (it keeps its last complete result, nothing of it closes) is an item of class
@@ -333,6 +393,8 @@ function Get-SIRunFaultRules {
     $p = $null
     if (Get-Command -Name Get-SIOwnWarningPatternsState -ErrorAction SilentlyContinue) { $p = Get-SIOwnWarningPatternsState }
     $rules = New-Object System.Collections.Generic.List[object]
+    # 3.1.83: mail switched on but not set up -- the run stopped at its mail pre-flight (Invoke-RiskAnalysis.ps1)
+    $rules.Add([pscustomobject]@{ Key = 'mail-preflight'; Code = 'si-mail-1105'; Pattern = '(?i)\b(MAIL|SMTP) PRE-FLIGHT FAILED\b' })
     # the settings database could not be read (the Pro settings layer stops the run) -- the catalogue's si-set-0401
     $rules.Add([pscustomobject]@{ Key = 'settings-unreadable'; Code = 'si-set-0401'; Pattern = '(?i)SecurityInsight Pro: the settings database .*could not be read' })
     # Azure SQL refused the run's sign-in because its access token had expired during the run
@@ -346,7 +408,26 @@ function Get-SIRunFaultRules {
         $rules.Add([pscustomobject]@{ Key = 'upstream-profile-partial'; Code = 'si-ra-0915'; Pattern = [string]$p.UpstreamProfile })
         $rules.Add([pscustomobject]@{ Key = 'upstream-snapshot-partial'; Code = 'si-cmdb-0703'; Pattern = [string]$p.UpstreamSnapshot })
     }
+    # 3.1.83 (Invardia task, live text): a discovery source of a collection did not complete -- the engine's Discover line
+    # "INCOMPLETE -- discovery source '<X>' did not complete (<reason>)" (Invoke-Discover.ps1). LAST (review round 2): a
+    # specific code its reason carries (si-set-0401, si-data-1406 ...) stays the run's first code; this one is an item
+    # beside it (Get-SIRunFaultCodes). Not the out-of-memory stop, which names its own code (si-col-0501) in the same words.
+    $rules.Add([pscustomobject]@{ Key = 'discovery-source-incomplete'; Code = 'si-col-0507'; Pattern = "(?i)\bdiscovery source '[^']+' did not complete \((?!si-col-0501\b)" })
     $rules.ToArray()
+}
+
+function Get-SIRunFaultCodes {
+    <# PURE. 3.1.83 review round 2: EVERY catalogue code the run-fault rules give a run's text, in rule order (the first is
+       the run's code, Resolve-SIRunFaultCode), each once. @() when no rule knows it. Never throws. #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $out = New-Object System.Collections.Generic.List[string]
+    try {
+        $t = [string]$Text
+        if (-not $t.Trim()) { return @() }
+        foreach ($r in @(Get-SIRunFaultRules)) { if ($r.Pattern -and $t -match $r.Pattern -and -not $out.Contains([string]$r.Code)) { $out.Add([string]$r.Code) } }
+    } catch { }
+    # unrolled: a caller wraps the answer in @( ) (one code stays an array there)
+    $out.ToArray()
 }
 
 function Resolve-SIRunFaultCode {
@@ -359,6 +440,41 @@ function Resolve-SIRunFaultCode {
         foreach ($r in @(Get-SIRunFaultRules)) { if ($r.Pattern -and $t -match $r.Pattern) { return [string]$r.Code } }
     } catch { }
     ''
+}
+
+function Get-SIRunGenericCode {
+    <# PURE. 3.1.83 path g (framework 8.16): the generic RUN code of a known ErrorClass (RunGenericCodes), '' for a class
+       that has none (left out on purpose, see RunGenericCodes) or no class. table-missing naming one of SecurityInsight's
+       own tables (-Text, OwnTablePattern) is si-flow-1221, any other si-flow-1214. Never throws. The SENDING is behind
+       Test-SIRunGenericCodesOn. #>
+    param([AllowNull()][AllowEmptyString()][string]$ErrorClass, [AllowNull()][AllowEmptyString()][string]$Text = '')
+    try {
+        $c = "$ErrorClass".Trim().ToLowerInvariant()
+        $st = Get-SIUplinkCausesState
+        if ($c -eq 'table-missing' -and "$Text" -match [string]$st.OwnTablePattern) { return [string]$st.OwnTableGeneric.Code }
+        if ($c -and $st.RunGenericCodes.ContainsKey($c)) { return [string]$st.RunGenericCodes[$c].Code }
+    } catch { }
+    ''
+}
+
+function Test-SIRunGenericCodesOn {
+    <# R1 (Invardia 2026-12-05): are the generic run codes sent? The ONE switch, SendRunGenericCodes -- off until Invardia
+       confirms its splitting of generic codes is live. #>
+    try { return [bool](Get-SIUplinkCausesState).SendRunGenericCodes } catch { return $false }
+}
+
+function Get-SISourceHoldCode {
+    <# PURE. R2: the code of a discovery source that did not complete, by how many collections in a row it did not
+       (-HeldRuns; this one included): si-col-0507 (held-last-good) while it is occasional, si-col-0508 (held-too-long, a fix
+       request) from the hold list's escalateAfterDetailedRuns (3) runs on. A count not known = 1. #>
+    param([AllowNull()]$HeldRuns)
+    $st = Get-SIUplinkCausesState
+    $n = 0; if ($null -eq $HeldRuns -or -not [int]::TryParse("$HeldRuns", [ref]$n) -or $n -lt 1) { $n = 1 }
+    $limit = 3
+    try { if (Get-Command -Name Get-SIHoldKinds -ErrorAction SilentlyContinue) { $limit = [int](Get-SIHoldKinds).EscalateAfterDetailedRuns } } catch { $limit = 3 }
+    if ($limit -lt 1) { $limit = 3 }
+    if ($n -ge $limit) { return [string]$st.SourceHoldEscalatedCode }
+    [string]$st.SourceHoldCode
 }
 
 function ConvertTo-SIUplinkDetail {

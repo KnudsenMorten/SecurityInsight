@@ -218,7 +218,7 @@ function Get-SIIndexMemberMarkSql {
     switch ($Mode) {
         'Start' {
             $head + @"
-DECLARE @old nvarchar(400) = (SELECT Value FROM cfg.InstallState WHERE Name = N'SI_IndexBuild.Member');
+DECLARE @old nvarchar(max) = (SELECT Value FROM cfg.InstallState WHERE Name = N'SI_IndexBuild.Member');
 -- (a NEW build -- @N = 1 -- starts every count from nought; a resumed one keeps its percent, its skips and its stall count)
 DECLARE @same bit = CASE WHEN ISJSON(@old) = 1 AND JSON_VALUE(@old, '$.i') = @I AND ISNULL(TRY_CONVERT(int, @N), 1) = 0 THEN 1 ELSE 0 END;
 DECLARE @p decimal(5, 1) = CASE WHEN @same = 1 THEN ISNULL(TRY_CONVERT(decimal(5, 1), JSON_VALUE(@old, '$.p')), 0) ELSE 0 END;
@@ -811,6 +811,234 @@ function Test-SIIndexExists {
 }
 
 # =====================================================================================================================
+#  3.1.83 A RESUMABLE BUILD LEFT ORPHANED (a large install, 2026-12-01: a forced stop of the index build job ended the session
+#  of its resumable build of IX_Finding_RaAsset on sidata.Finding; SQL Server PAUSED it, its row stayed 'building', nothing
+#  resumed it, and SQL Server refused the data sync's large writes on the table -- the purge's DELETE TOP (@Batch), 10637 --
+#  so every later data sync failed). The design keeps PAUSING between windows (a build longer than one idle window is paused
+#  at the window's end and resumed in the next -- unchanged). Only an ORPHAN is aborted, and only by the index build job (the
+#  updater's identity; the engine's identity has no DDL right and gets none), always on the audit trail:
+#    * ORPHAN = PAUSED on a sidata table, no index build job execution and no updater execution runs and the install's lock is
+#      not held by the index build job (one that runs owns its builds; not known = nothing aborted on a guess), and EITHER its
+#      cfg.IndexBuild row says 'building' (the job that built it ended without recording a pause -- the job records every pause
+#      'paused', a stop too, BEFORE it pauses) OR it has NO row / a row in another state and has been paused longer than the
+#      job's WaitDays (7 days) OR (round 2 review) its row says 'paused', it has been paused longer than twice WaitDays (14
+#      days) AND the job's own pick would no longer take it (its row carries no statement to resume -- Test-SIIndexBuildPickTakes:
+#      nothing would ever resume it, so the data sync's deletes beside it would wait for ever);
+#    * KEPT always: a RUNNING build, a build a live job / update owns, a build whose row says 'paused' that the job's pick
+#      still takes, up to four times WaitDays (28 days; past that ceiling it is an orphan whatever the pick says) (the window logic owns it -- on a large install windows come every one or two days or less
+#      often; the data sync's deletes beside it go on at the lock bound for a bounded time, Invoke-SIDataBatchedDelete), and
+#      every build on sidata.FindingStateMember (the finding history's members: their marked build is built a window at a time
+#      and their own clean-up owns the rest);
+#    * the job itself, when its execution is STOPPED (SIGTERM -- PowerShell runs no finally on it), pauses its build and
+#      RECORDS it paused (Register-SIIndexBuildStopSignal, engine\index-build\SI-IndexBuildJob.ps1): the next window resumes it.
+#  The engine side: engine\pro-data\_shared\SI-DataPausedBuild.ps1. The job side: Invoke-SIIndexBuildClearRun.
+# =====================================================================================================================
+# (round 1 review: the age bound is the job's WaitDays -- never one window and a margin: large installs see a window every 24-48 h)
+$script:SIResumableOrphan = @{ AgeMinutes = ([int]$script:SIIndexBuild.WaitDays * 1440); Tables = @('sidata.*'); KeepTables = @('sidata.FindingStateMember')
+                                # (round 2 review) a row 'paused' the job's pick no longer takes: an orphan after twice WaitDays
+                                PausedRowAgeMinutes = (2 * [int]$script:SIIndexBuild.WaitDays * 1440)
+                                # (scoped review) the CEILING: a row 'paused' past four times WaitDays is an orphan whether or not
+                                # the pick would take it -- no window resumed it in 28 days, so none is resuming it
+                                PausedRowCeilingMinutes = (4 * [int]$script:SIIndexBuild.WaitDays * 1440) }
+
+function Get-SIResumableOrphanContract { $script:SIResumableOrphan }
+
+function Test-SIIndexBuildPickTakes {
+    <# PURE. Round 2 review: would the index build job's own pick (Get-SIIndexBuildWindowDecision: a row waiting / paused /
+       building WITH a statement) still take -Row -- so a window resumes it? A row without a statement is never picked: its
+       paused build would never be resumed by anyone. #>
+    param($Row)
+    [bool]($Row -and [string]$Row.State -in @('waiting', 'paused', 'building') -and $Row.PSObject.Properties['Statement'] -and "$($Row.Statement)".Trim())
+}
+
+function Get-SIResumableOpsSql {
+    <# PURE. Every resumable index operation of a user table, ONE result set (through a table variable: the view is read only
+       where it exists; every name in the database's collation). T = 'schema.table', I = the index, S = PAUSED / RUNNING,
+       P = percent done, AgeMin = minutes since its last pause (the view's last_pause_time against the server's own clock --
+       the same clock; NULL = never paused). Catalog only: an identity sees the operations of the tables it may read. #>
+    @'
+SET NOCOUNT ON;
+DECLARE @b TABLE (T nvarchar(300) NOT NULL, I nvarchar(300) NOT NULL, S nvarchar(60) NOT NULL, P float NOT NULL, A int NULL);
+IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
+  INSERT @b (T, I, S, P, A) EXEC (N'SELECT OBJECT_SCHEMA_NAME(r.object_id) COLLATE DATABASE_DEFAULT + N''.'' + OBJECT_NAME(r.object_id) COLLATE DATABASE_DEFAULT, r.name COLLATE DATABASE_DEFAULT, r.state_desc COLLATE DATABASE_DEFAULT, CONVERT(float, ISNULL(r.percent_complete, 0)), CASE WHEN r.last_pause_time IS NULL THEN NULL ELSE DATEDIFF(MINUTE, r.last_pause_time, SYSDATETIME()) END FROM sys.index_resumable_operations AS r WHERE OBJECT_SCHEMA_NAME(r.object_id) IS NOT NULL');
+SELECT T, I, S, P, A AS AgeMin FROM @b;
+'@
+}
+
+function Read-SIResumableOps {
+    <# The resumable index operations (Get-SIResumableOpsSql): @{ Known; Ops (@{ Table; Index; State; Percent; AgeMinutes });
+       Why }. Never throws -- unreadable = Known $false, and nothing is done on a guess. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try {
+        $ops = @(Get-SIIndexReaderRows (& $Invoke (Get-SIResumableOpsSql) @{} 'reader') | ForEach-Object {
+            $r = $_
+            $t = [string](Get-SIIndexRowValue $r 'T'); $i = [string](Get-SIIndexRowValue $r 'I')
+            if (-not $t.Trim() -or -not $i.Trim()) { return }
+            $a = Get-SIIndexRowValue $r 'AgeMin'
+            [pscustomobject]@{ Table = $t.Trim(); Index = $i.Trim(); State = ([string](Get-SIIndexRowValue $r 'S')).Trim().ToUpperInvariant()
+                               Percent = [Math]::Round([double](Get-SIIndexRowValue $r 'P'), 2); AgeMinutes = $(if ($null -eq $a -or $a -is [DBNull]) { $null } else { [int]$a }) }
+        })
+        [pscustomobject]@{ Known = $true; Ops = $ops; Why = '' }
+    } catch { [pscustomobject]@{ Known = $false; Ops = @(); Why = [string]$_.Exception.Message } }
+}
+
+function Test-SIResumableTableIn {
+    <# PURE. Is -Table ('schema.table') one of -Tables -- each 'schema.table' or 'schema.*' (case does not matter)? #>
+    param([string]$Table, [string[]]$Tables = @())
+    $t = "$Table".Trim().ToLowerInvariant()
+    foreach ($x in @($Tables | Where-Object { $_ })) {
+        $p = "$x".Trim().ToLowerInvariant()
+        if ($p.EndsWith('.*')) { if ($t.StartsWith($p.Substring(0, $p.Length - 1))) { return $true } }
+        elseif ($t -eq $p) { return $true }
+    }
+    $false
+}
+
+function Get-SIResumableOrphanPlan {
+    <#
+        PURE. Of -Ops (Read-SIResumableOps), the ORPHANED paused builds (the rule above) and why each other one is kept.
+        -Rows: cfg.IndexBuild (Read-SIIndexBuildRows: Table, Name, State). -LiveOwner: '' = no index build job and no updater
+        execution runs; any text = one runs; $null = not known. -OrphanMinutes: the age past which a build with NO row (or a
+        row neither 'building' nor 'paused') is an orphan -- the job's WaitDays. A row 'paused' is never aborted on age while
+        the job's pick still takes it (Test-SIIndexBuildPickTakes); one it no longer takes is an orphan past -PausedRowMinutes
+        (twice WaitDays). Returns @{ Abort (@{ Table; Index; Percent; AgeMinutes; RowState; Reason }); Keep (@{ Op; Why }) }.
+    #>
+    # (-LiveOwner untyped: a [string] parameter would turn $null -- "not known" -- into '' -- "none runs")
+    param([object[]]$Ops = @(), [object[]]$Rows = @(), [string[]]$Tables = $script:SIResumableOrphan.Tables, [string[]]$KeepTables = $script:SIResumableOrphan.KeepTables,
+          [AllowNull()]$LiveOwner = '', [int]$OrphanMinutes = $script:SIResumableOrphan.AgeMinutes, [int]$PausedRowMinutes = $script:SIResumableOrphan.PausedRowAgeMinutes, [int]$PausedRowCeilingMinutes = $script:SIResumableOrphan.PausedRowCeilingMinutes)
+    $abort = New-Object System.Collections.Generic.List[object]; $keep = New-Object System.Collections.Generic.List[object]
+    $k = { param($o, $w) $keep.Add([pscustomobject]@{ Op = $o; Why = $w }) }
+    foreach ($o in @($Ops | Where-Object { $_ -and $_.Table -and $_.Index })) {
+        if (-not (Test-SIResumableTableIn -Table $o.Table -Tables $Tables)) { & $k $o 'its table is not one the data sync writes'; continue }
+        if (Test-SIResumableTableIn -Table $o.Table -Tables $KeepTables) { & $k $o 'a build of the finding history''s members -- built a window at a time and cleaned up by its own steps, always kept'; continue }
+        if ([string]$o.State -ne 'PAUSED') { & $k $o 'it is being built now'; continue }
+        if ($null -eq $LiveOwner) { & $k $o 'whether an index build or an update runs now could not be read -- nothing is aborted on a guess'; continue }
+        if ("$LiveOwner".Trim()) { & $k $o ('{0} -- it owns the build; nothing is aborted under it' -f "$LiveOwner".Trim()); continue }
+        $row = @($Rows | Where-Object { $_ -and [string]$_.Table -ieq [string]$o.Table -and [string]$_.Name -ieq [string]$o.Index })[0]
+        $rs = if ($row) { [string]$row.State } else { '' }
+        $age = $o.AgeMinutes
+        # (round 2 review) a row 'paused' that nothing would ever resume -- the job's pick no longer takes it -- paused longer
+        # than twice WaitDays: an orphan (else the data sync's deletes beside it would wait for ever)
+        if ($rs -eq 'paused' -and $null -ne $age -and [int]$age -gt $PausedRowMinutes -and -not (Test-SIIndexBuildPickTakes -Row $row)) {
+            $abort.Add([pscustomobject]@{ Table = [string]$o.Table; Index = [string]$o.Index; Percent = [double]$o.Percent; AgeMinutes = $age; RowState = $rs
+                                          Reason = ('its row records it paused, but the index build job would never resume it (the row has no statement to build) and it has been paused for {0} -- longer than {1}' -f (Format-SIIndexDuration ([int]$age)), (Format-SIIndexDuration ([int]$PausedRowMinutes))) })
+            continue
+        }
+        # (scoped review) THE CEILING: paused longer than four times WaitDays (28 days) -- an orphan even when the pick would still
+        # take it (no window resumed it in all that time); aborted on the audit trail like any orphan
+        if ($rs -eq 'paused' -and $null -ne $age -and [int]$age -gt $PausedRowCeilingMinutes) {
+            $abort.Add([pscustomobject]@{ Table = [string]$o.Table; Index = [string]$o.Index; Percent = [double]$o.Percent; AgeMinutes = $age; RowState = $rs
+                                          Reason = ('its row records it paused, but no idle window has resumed it for {0} -- longer than {1}, the most a build may stay paused' -f (Format-SIIndexDuration ([int]$age)), (Format-SIIndexDuration ([int]$PausedRowCeilingMinutes))) })
+            continue
+        }
+        if ($rs -eq 'paused') { & $k $o $(if ($null -eq $age) { 'recorded paused between two windows -- the next idle window resumes it' } else { 'recorded paused between two windows ({0} ago) -- the next idle window resumes it' -f (Format-SIIndexDuration ([int]$age)) }); continue }
+        $why = ''
+        if ($rs -eq 'building') { $why = 'its build was recorded as running, but no index build runs -- the job that built it ended without recording a pause' }
+        elseif ($null -ne $age -and [int]$age -gt $OrphanMinutes) {
+            $why = 'it has been paused for {0} and no index build records it as paused -- longer than {1}, when a waiting index is built at the next idle moment' -f (Format-SIIndexDuration ([int]$age)), (Format-SIIndexDuration ([int]$OrphanMinutes))
+        }
+        if (-not $why) { & $k $o $(if ($null -eq $age) { 'paused (how long is not known) -- kept on no guess' } else { 'paused {0} ago -- not yet past {1}' -f (Format-SIIndexDuration ([int]$age)), (Format-SIIndexDuration ([int]$OrphanMinutes)) }); continue }
+        $abort.Add([pscustomobject]@{ Table = [string]$o.Table; Index = [string]$o.Index; Percent = [double]$o.Percent; AgeMinutes = $age; RowState = $rs; Reason = $why })
+    }
+    [pscustomobject]@{ Abort = $abort.ToArray(); Keep = $keep.ToArray() }
+}
+
+function Format-SIResumableAbortLine {
+    <# PURE. The one plain line of an orphaned build that was aborted (-Op from Get-SIResumableOrphanPlan's Abort), for -For. #>
+    param([Parameter(Mandatory)]$Op, [string]$For = 'the data sync')
+    $age = if ($null -eq $Op.AgeMinutes) { 'for a time not known' } else { 'for ' + (Format-SIIndexDuration ([int]$Op.AgeMinutes)) }
+    [string]::Format([Globalization.CultureInfo]::InvariantCulture, 'the index build of {0} on {1} was left paused ({2:0.##} % done, {3}) -- it was aborted so {4} can run, because {5}; every row and the table are as they were, and the next idle window builds the index again',
+                     [string]$Op.Index, [string]$Op.Table, [double]$Op.Percent, $age, $For, [string]$Op.Reason)
+}
+
+function Test-SIIndexBuildExecutionLive {
+    <#
+        PURE. Round 1 review: the STRICT question before anything is aborted -- the name of an execution that may still run, or ''.
+        Every status that is not an end (Succeeded, Failed, Stopped, Canceled / Cancelled) and has no endTime counts as running --
+        Running, Processing, and also Unknown, Degraded or a status not known here -- unless it started longer than the run limit
+        (+15 min) ago (a leftover). Reads that fail are the caller's: none is ever read as "none runs".
+    #>
+    param([object[]]$Executions = @(), [Parameter(Mandatory)][datetime]$NowUtc, [int]$RunLimitSeconds = 86400)
+    $limit = [Math]::Max(1, $RunLimitSeconds) + 900
+    foreach ($e in $Executions) {
+        if ($null -eq $e) { continue }
+        $p = if ($e.PSObject.Properties['properties']) { $e.properties } else { $e }
+        $st = [string]$p.status
+        if ($st -in @('Succeeded', 'Failed', 'Stopped', 'Canceled', 'Cancelled')) { continue }
+        if ($p.PSObject.Properties['endTime'] -and "$($p.endTime)".Trim()) { continue }
+        $start = $null; try { if ($p.PSObject.Properties['startTime'] -and "$($p.startTime)".Trim()) { $start = [datetime]::Parse([string]$p.startTime, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } } catch { $start = $null }
+        if ($start -and ($NowUtc.ToUniversalTime() - $start).TotalSeconds -gt $limit) { continue }
+        return $(if ($e.PSObject.Properties['name'] -and $e.name) { [string]$e.name } else { 'an execution' })
+    }
+    ''
+}
+
+function Get-SIIndexBuildLockOwnerSql {
+    <# PURE. The install's lock while the INDEX BUILD JOB holds it with a fresh heartbeat (H = its holder; none = no row). #>
+    "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.PipelineLock') IS NULL RETURN; SELECT TOP (1) Holder AS H FROM cfg.PipelineLock WHERE LockId = N'install' AND Holder LIKE N'caj-si-index-build:%' AND HeartbeatUtc >= DATEADD(MINUTE, -@M, SYSUTCDATETIME());"
+}
+
+function Read-SIIndexBuildLockOwner {
+    <# Round 1 review: the install's lock held by the index build job with a heartbeat within -FreshMinutes (it beats every
+       CheckSeconds while it builds) = a live owner: 'the index build job holds the install''s lock (<holder>)'; '' = not
+       held by it; $null = not readable (nothing is aborted then). Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [int]$FreshMinutes = 10)
+    try {
+        $r = @(Get-SIIndexReaderRows (& $Invoke (Get-SIIndexBuildLockOwnerSql) ([ordered]@{ M = [Math]::Max(1, $FreshMinutes) }) 'reader'))
+        if (-not $r.Count) { return '' }
+        $h = [string](Get-SIIndexRowValue $r[0] 'H')
+        if ($h.Trim()) { 'the index build job holds the install''s lock ({0})' -f $h.Trim() } else { '' }
+    } catch { $null }
+}
+
+# Round 1 review: ONE named application lock between a build and the clear run -- the build job holds it (its own connection) from
+# before it resumes or builds until it ends; the clear run takes it with no wait and does nothing when it is held. A build that
+# starts between the clear run's check and its ABORT therefore can not be aborted under it.
+$script:SIIndexBuildAppLock = 'SecurityInsight.IndexBuild'
+function Get-SIIndexBuildAppLockSql {
+    <# PURE. sp_getapplock on the session (released when the connection closes). @T = wait (ms). Answers R (>= 0 = held). #>
+    "SET NOCOUNT ON; DECLARE @r int; EXEC @r = sp_getapplock @Resource = N'$($script:SIIndexBuildAppLock)', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = @T, @DbPrincipal = N'public'; SELECT @r AS R;"
+}
+
+function Enter-SIIndexBuildAppLock {
+    <# Opens -Open's connection and takes the lock (waiting at most -WaitMs). Returns the open connection (keep it open to keep the
+       lock; Exit-SIIndexBuildAppLock releases it and closes the connection), or $null when it is held elsewhere or cannot be
+       taken. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Open, [int]$WaitMs = 0)
+    $cn = $null
+    try {
+        $cn = & $Open
+        $cmd = $cn.CreateCommand(); $cmd.CommandText = (Get-SIIndexBuildAppLockSql); $cmd.CommandTimeout = [Math]::Max(30, [int][Math]::Ceiling($WaitMs / 1000) + 30)
+        [void]$cmd.Parameters.AddWithValue('@T', [Math]::Max(0, $WaitMs))
+        $r = $cmd.ExecuteScalar()
+        if ($null -ne $r -and -not ($r -is [DBNull]) -and [int]$r -ge 0) { return $cn }
+    } catch { }
+    if ($cn) { try { $cn.Dispose() } catch { } }
+    $null
+}
+
+function Get-SIIndexBuildAppUnlockSql {
+    <# PURE. Round 2 review: sp_releaseapplock of the session's lock (Enter-SIIndexBuildAppLock) -- released at once, not left to
+       the connection's close (a pooled connection keeps its session, and with it the lock, until it is reused or dropped). #>
+    "SET NOCOUNT ON; IF APPLOCK_MODE(N'public', N'$($script:SIIndexBuildAppLock)', N'Session') <> N'NoLock' EXEC sp_releaseapplock @Resource = N'$($script:SIIndexBuildAppLock)', @LockOwner = N'Session', @DbPrincipal = N'public';"
+}
+
+function Exit-SIIndexBuildAppLock {
+    <# Releases the lock held on -Connection (Get-SIIndexBuildAppUnlockSql), then disposes it; a release that fails clears the
+       connection's pool first, so the session (and the lock) ends with it. Never throws. #>
+    param($Connection)
+    if (-not $Connection) { return }
+    $released = $false
+    try { $cmd = $Connection.CreateCommand(); $cmd.CommandText = (Get-SIIndexBuildAppUnlockSql); $cmd.CommandTimeout = 30; $null = $cmd.ExecuteNonQuery(); $released = $true } catch { }   # limit-ok: the release of the session's own lock -- a failed one ends the session below
+    # (scoped review) a release that failed: the connection's POOL is cleared, so its session -- and the lock with it -- ends on the
+    # close instead of staying in the pool (the connection's own type's static ClearPool: System.Data or Microsoft.Data SqlClient)
+    if (-not $released) {
+        try { $ty = $Connection.GetType(); $cp = $ty.GetMethod('ClearPool', [Reflection.BindingFlags]'Public, Static', $null, [type[]]@($ty), $null); if ($cp) { $null = $cp.Invoke($null, @($Connection)) } } catch { }
+    }
+    try { $Connection.Dispose() } catch { }
+}
+
+# =====================================================================================================================
 #  One build -- its own connection, the lock beaten while it runs
 # =====================================================================================================================
 function Invoke-SIIndexBuildCommand {
@@ -823,22 +1051,36 @@ function Invoke-SIIndexBuildCommand {
         runs, or the install's lock was taken). A reason = -OnInterrupt { param($Command, $Reason) } (a resumable build:
         ALTER INDEX ... PAUSE on a second connection; a filtered one: the command cancelled), then the statement is waited for
         (up to -DrainSeconds) and an OperationCanceledException is thrown whose Data['SIInterrupted'] is the reason.
+        3.1.83: -StopNow { } -> '' or a reason, asked about once a SECOND while the statement runs (a flag only: the job's
+        execution was stopped, SIGTERM) -- the same interrupt at once, never after a whole beat; the exception then also
+        carries Data['SIStopped'] = $true. Without -StopNow every wake-up is a beat, as before.
     #>
     param([Parameter(Mandatory)]$Connection, [Parameter(Mandatory)][string]$Sql, [scriptblock]$Beat, [double]$BeatSeconds = $script:SIIndexBuild.BeatSeconds,
-          [scriptblock]$Interrupt, [scriptblock]$OnInterrupt, [int]$DrainSeconds = 300)
+          [scriptblock]$Interrupt, [scriptblock]$OnInterrupt, [int]$DrainSeconds = 300, [scriptblock]$StopNow)
     $cmd = $Connection.CreateCommand(); $cmd.CommandText = $Sql; $cmd.CommandTimeout = 0
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $useStop = [bool]$StopNow
+    $beatEvery = [Math]::Max(0.1, $BeatSeconds)   # (seconds; a test may look more often than once a second)
+    $slice = if ($useStop) { [Math]::Min($beatEvery, 1.0) } else { $beatEvery }
+    $beatDue = $beatEvery
     $task = $cmd.ExecuteNonQueryAsync()
     try {
-        while (-not $task.Wait([int]([Math]::Max(0.1, $BeatSeconds) * 1000))) {   # (seconds; a test may look more often than once a second)
-            if ($Beat) { try { $null = & $Beat ([int][Math]::Floor($sw.Elapsed.TotalMinutes)) } catch { } }
-            $why = ''
-            if ($Interrupt) { try { $why = [string](& $Interrupt ([int][Math]::Floor($sw.Elapsed.TotalMinutes))) } catch { $why = '' } }
+        while (-not $task.Wait([int]($slice * 1000))) {
+            $why = ''; $stopped = $false
+            if ($useStop) { try { $why = [string](& $StopNow) } catch { $why = '' }; $stopped = [bool]"$why".Trim() }
+            if (-not $stopped -and (-not $useStop -or $sw.Elapsed.TotalSeconds -ge $beatDue - 0.05)) {
+                if ($useStop) { $beatDue = $sw.Elapsed.TotalSeconds + $beatEvery }
+                if ($Beat) { try { $null = & $Beat ([int][Math]::Floor($sw.Elapsed.TotalMinutes)) } catch { } }
+                if ($Interrupt) { try { $why = [string](& $Interrupt ([int][Math]::Floor($sw.Elapsed.TotalMinutes))) } catch { $why = '' } }
+            }
             if ("$why".Trim()) {
                 if ($OnInterrupt) { try { $null = & $OnInterrupt $cmd $why } catch { } } else { try { $cmd.Cancel() } catch { } }
-                try { $null = $task.Wait([Math]::Max(1, $DrainSeconds) * 1000) } catch { }
+                # (a stop: the drain at most 20 s -- the platform ends the process after its grace period; the row is recorded first)
+                $drain = if ($stopped) { [Math]::Min([Math]::Max(1, $DrainSeconds), 20) } else { [Math]::Max(1, $DrainSeconds) }
+                try { $null = $task.Wait($drain * 1000) } catch { }
                 $x = New-Object System.OperationCanceledException ('the index build was interrupted: {0}' -f $why)
                 $x.Data['SIInterrupted'] = "$why"
+                if ($stopped) { $x.Data['SIStopped'] = $true }
                 throw $x
             }
         }

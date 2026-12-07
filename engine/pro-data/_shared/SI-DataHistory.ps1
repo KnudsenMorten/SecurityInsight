@@ -1030,7 +1030,9 @@ function Invoke-SIDataHistoryIdleRetire {
     # busy, never past the window's end)
     $dlP = $(if ($null -ne $DeadlineUtc) { ([datetime]$DeadlineUtc).ToUniversalTime() } else { [datetime]::MaxValue })
     $siRetireInvoke = $Invoke
-    $pace = $(if (Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue) { { param($ms) $null = Invoke-SISqlPacing -Invoke $siRetireInvoke -LastBatchMs ([long]$ms) -Housekeeping -DeadlineUtc $dlP }.GetNewClosure() } else { $null })
+    # (the closure cannot see a dot-sourced function: the function is captured first and called through the variable)
+    $siPaceFn = ${function:Invoke-SISqlPacing}
+    $pace = $(if ($siPaceFn) { { param($ms) $null = & $siPaceFn -Invoke $siRetireInvoke -LastBatchMs ([long]$ms) -Housekeeping -DeadlineUtc $dlP }.GetNewClosure() } else { $null })
     foreach ($x in $work) {
         $why = & $ask; if ($why) { $out.Stopped = $why; break }
         $cid = [string](Get-SIDataChangedSetRowValue $x 'CollectionId'); $kept = ([int](Get-SIDataChangedSetRowValue $x 'Kept') -eq 1)

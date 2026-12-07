@@ -519,6 +519,7 @@ builder.Services.AddSingleton<SI.Management.Web.Settings.V1ParityReader>();   //
 // owner 2026-10-19: the header shows the INSTALLED release (cfg.InstallState EngineFingerprint), not the image's build number
 builder.Services.AddSingleton<SI.Management.Web.Changes.InstalledRelease>();
 builder.Services.AddSingleton<InstallTenantReader>();   // the tenant's name as setup read it from Entra ID (header TENANT)
+builder.Services.AddSingleton<InvardiaEnvironmentReader>();   // #1569 ENV-NAME-MASTER: Invardia's name for this environment (header ENVIRONMENT)
 builder.Services.AddSingleton<IStagingStore, CacheStagingStore>();
 // The CMDB (#256): its store and the service map's staged links. Services per collection are read through the data
 // sync's one resolver (sidata.ServiceMember), which the CMDB plugs into as its authoritative source.

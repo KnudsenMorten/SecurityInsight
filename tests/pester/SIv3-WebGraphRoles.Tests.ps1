@@ -181,7 +181,10 @@ Describe 'review B3: the web app''s OWN sign-in client id is recorded for the en
         $script:recArgs.WebAppId | Should -BeLike '/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/containerApps/*'
         (Get-Command Save-SIUpdaterInstallStateValue).Parameters['Name'].Attributes.ValidValues | Should -Contain 'WebSignInClientId'
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
-        $u | Should -Match "Save-SIUpdaterInstallStateValue -Store \`$st -Name 'WebSignInClientId'"
+        # (the writer is captured first and called through the variable: the record's block is a closure, which cannot see a
+        # dot-sourced function by its name -- SIv3-RaSnapshotReaderScope)
+        $u | Should -Match '\$saveVal = \$\{function:Save-SIUpdaterInstallStateValue\}'
+        $u | Should -Match "& \`$saveVal -Store \`$st -Name 'WebSignInClientId'"
         $u | Should -Not -Match 'SI-UpdaterScopedPreRoll' -Because 'expand-then-contract: no pre-roll hold (Invardia 2026-12-05)'
     }
 }

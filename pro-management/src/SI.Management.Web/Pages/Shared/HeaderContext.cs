@@ -24,7 +24,7 @@ public sealed record HeaderInfo(string Environment, string EnvironmentDetail, bo
 }
 
 public sealed class HeaderContext(ISettingsStoreReader settings, UpdateStateReader updates, InstallRingReader installRing, InstallTenantReader installTenant,
-    IConfiguration config, IOptions<EstateOptions> estate, IMemoryCache cache, ILogger<HeaderContext> log)
+    IConfiguration config, IOptions<EstateOptions> estate, IMemoryCache cache, ILogger<HeaderContext> log, InvardiaEnvironmentReader? invardiaEnvironment = null)
 {
     public const string EnvironmentNameSetting = "SIWeb_EnvironmentName";
     public const string TenantNameSetting = "SIWeb_TenantName";
@@ -65,11 +65,13 @@ public sealed class HeaderContext(ISettingsStoreReader settings, UpdateStateRead
     /// The tooltip when no tenant name is known -- it says how it gets filled.
     public const string NoTenantDetail = "The tenant's name is not recorded for this install yet. Setup reads it from Entra ID when SecurityInsight is installed (the Set-SIInstallTenant script reads it again), or an admin sets \"Tenant name (override)\" on the Settings page (Environment).";
 
-    /// ENVIRONMENT: the admin's name for it > the install's resource group (the web app's own configuration, else the
-    /// install setting) > the container app it runs in. Named = false for every fallback (the header then offers admins a
-    /// link to name it). Never empty: with nothing known it says "not named".
-    public static (string Value, string Detail, bool Named) EnvironmentOf(string? setting, string? resourceGroup, string? settingResourceGroup, string? containerApp)
+    /// ENVIRONMENT: #1569 (framework ENV-NAME-MASTER) Invardia's name for it (kept by the heartbeat from Invardia with the
+    /// install key; an install without one never has it) > the admin's name for it > the install's resource group (the web
+    /// app's own configuration, else the install setting) > the container app it runs in. Named = false for every fallback
+    /// (the header then offers admins a link to name it). Never empty: with nothing known it says "not named".
+    public static (string Value, string Detail, bool Named) EnvironmentOf(string? setting, string? resourceGroup, string? settingResourceGroup, string? containerApp, string? invardia = null)
     {
+        if (Clean(invardia) is { } inv) return (inv, InvardiaNameDetail, true);
         if (Clean(setting) is { } s) return (s, "This environment's name (Settings: Environment, \"Environment name\")", true);
         const string how = " An admin names it on the Settings page (Environment, \"Environment name\").";
         if ((Clean(resourceGroup) ?? Clean(settingResourceGroup)) is { } rg) return (rg, "Not named yet: this is the install's resource group." + how, false);
@@ -91,6 +93,9 @@ public sealed class HeaderContext(ISettingsStoreReader settings, UpdateStateRead
             return (dom, "Connected tenant: its onmicrosoft.com domain (the tenant's name could not be read" + when + "). " + NoTenantDetail, true);
         return (NotRecorded, NoTenantDetail, false);
     }
+
+    /// #1569: the tooltip when the name comes from Invardia -- where it is changed.
+    public const string InvardiaNameDetail = "This environment's name in Invardia. It is renamed in the Invardia customer portal; the name set on the Settings page (Environment, \"Environment name\") is used only while Invardia has none.";
 
     private static string? Clean(string? v) => string.IsNullOrWhiteSpace(v) ? null : v.Trim();
 
@@ -195,10 +200,16 @@ public sealed class HeaderContext(ISettingsStoreReader settings, UpdateStateRead
         catch (OperationCanceledException) { throw; }
         catch (Exception ex) { log.LogDebug(ex, "the recorded tenant could not be read for the header"); }
 
+        // #1569 ENV-NAME-MASTER: Invardia's name for this environment, when the heartbeat has kept one
+        InvardiaEnvironment? invardia = null;
+        try { if (invardiaEnvironment is not null) invardia = await invardiaEnvironment.ReadAsync(ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) { log.LogDebug(ex, "Invardia's environment name could not be read for the header"); }
+
         var containerApp = System.Environment.GetEnvironmentVariable("CONTAINER_APP_NAME");
         var (mode, modeDetail) = ModeOf(containerApp);
         var (ring, ringDetail) = RingOf(state, recorded, ringSetting);
-        var (envValue, envDetail, envNamed) = EnvironmentOf(env, config["Jobs:ResourceGroup"], settingRg, containerApp);
+        var (envValue, envDetail, envNamed) = EnvironmentOf(env, config["Jobs:ResourceGroup"], settingRg, containerApp, invardia?.Name);
         var tenantId = TenantIdOf(config["AzureAd:TenantId"]);
         var (tenant, tenantDetail, tenantKnown) = TenantOf(tenantName, tenantRecord, tenantId);
         var db = estate.Value.SqlDatabase;

@@ -1449,14 +1449,27 @@ function Send-SITelemetryRunEnd {
         # and, identified, in front of the text (Invardia takes the first code in the text before the items' codes, so a run
         # whose items carry other codes still has ONE stable code). Not for a run whose code is already known (FailureCode)
         # nor for a Risk Analysis run with reports not complete (its reports' items are its codes). Never fatal.
+        # 3.1.83: a run whose code is already known (FailureCode) is still read by the rules -- a fault they know is a SECOND
+        # item after the known one (deduplicated below), but never put in front of the text: the known code stays the run's
+        # one stable code (Invardia takes the first code in the text).
         $runFaultCode = ''
+        $runFaultCodes = @()
+        $hasFailureCode = [bool]($RunContext.PSObject.Properties['FailureCode'] -and "$($RunContext.FailureCode)".Trim())
+        # 3.1.83 R2: a discovery source that did not complete (si-col-0507) -- how many collections in a row (the engine counted
+        # it, SI-SourceStreak.ps1 -> $global:SI_SourceHolds; not known = 1): from 3 in a row its code is si-col-0508
+        # (held-too-long, a fix request), and the item carries HeldRuns
+        $srcHeldRuns = 1
+        try { $hr = @(@($global:SI_SourceHolds) | Where-Object { $_ } | ForEach-Object { [int]$_.HeldRuns }); if ($hr.Count) { $srcHeldRuns = [int]($hr | Measure-Object -Maximum).Maximum } } catch { $srcHeldRuns = 1 }
         if ($exit -ne 'success' -and $null -eq $incN) {
             try {
-                if (-not ($RunContext.PSObject.Properties['FailureCode'] -and "$($RunContext.FailureCode)".Trim())) { $runFaultCode = Resolve-SIRunFaultCode -Text $msg }
-                if ($runFaultCode -and $runArgs.ContainsKey('ErrorMessage') -and [string]$runArgs.ErrorMessage -notmatch '\bsi-[a-z]{2,8}-\d{4}\b') {
+                # review round 2: EVERY code the rules know (Get-SIRunFaultCodes, rule order -- the discovery source's code
+                # last, so a specific code its reason carries stays first); the first is the run's code
+                $runFaultCodes = @(Get-SIRunFaultCodes -Text $msg | ForEach-Object { if ($_ -eq [string](Get-SIUplinkCausesState).SourceHoldCode) { Get-SISourceHoldCode -HeldRuns $srcHeldRuns } else { $_ } })
+                if ($runFaultCodes.Count) { $runFaultCode = [string]$runFaultCodes[0] }
+                if ($runFaultCode -and -not $hasFailureCode -and $runArgs.ContainsKey('ErrorMessage') -and [string]$runArgs.ErrorMessage -notmatch '\bsi-[a-z]{2,8}-\d{4}\b') {
                     $runArgs.ErrorMessage = '{0}: {1}' -f $runFaultCode, [string]$runArgs.ErrorMessage
                 }
-            } catch { $runFaultCode = '' }
+            } catch { $runFaultCode = ''; $runFaultCodes = @() }
         }
         # the steps this run finished well (StepsOk): a later ok report closes the tickets of the steps it lists
         $sok = @(Get-SITelemetryStepsOk -RunContext $RunContext -ExitReason $exit -FailedStep $(if ($runArgs.ContainsKey('FailedStep')) { [string]$runArgs.FailedStep } else { '' }))
@@ -1479,16 +1492,49 @@ function Send-SITelemetryRunEnd {
         # SUP-2026-00198: a failure outside a report whose catalogue code is known (Send-SITelemetryFailure -Code: the
         # updater's roll / restore) is its own item, so the record names the code
         try {
-            if ($RunContext.PSObject.Properties['FailureCode'] -and "$($RunContext.FailureCode)".Trim()) {
+            if ($hasFailureCode) {
+                # 3.1.83: the item's Detail is the FAILED STEP's own words when the context carries them (Invardia splits the
+                # unclassified fix requests by Detail -- the pipeline's summary line would make every step's one request)
+                $fcText = if ($RunContext.PSObject.Properties['FailedStepError'] -and "$($RunContext.FailedStepError)".Trim()) { [string]$RunContext.FailedStepError } else { $ErrorMessage }
                 $causeItems = @($causeItems) + @(ConvertTo-SIUplinkFailureItem -Code ([string]$RunContext.FailureCode) -Job ([string]$RunContext.Engine) -Step ([string]$RunContext.FailedStep) `
-                                                   -Text $ErrorMessage -Identified:(-not $anon) -Version (Get-SITelemetryReleaseVersion) -Region (Get-SIUplinkRegion))
+                                                   -Text $fcText -Identified:(-not $anon) -Version (Get-SITelemetryReleaseVersion) -Region (Get-SIUplinkRegion))
             }
         } catch { }
-        # 2026-11-20: the run's own fault code (Resolve-SIRunFaultCode above) is its own item, once
+        # 2026-11-20: the run's own fault codes (Get-SIRunFaultCodes above) are items, each once, after a known FailureCode's
         try {
-            if ($runFaultCode -and -not @(@($causeItems) | Where-Object { $_ -and [string]$_.Code -eq $runFaultCode }).Count) {
-                $causeItems = @($causeItems) + @(ConvertTo-SIUplinkFailureItem -Code $runFaultCode -Job ([string]$RunContext.Engine) -Step ([string]$step) `
-                                                   -Text $msg -Identified:(-not $anon) -Version (Get-SITelemetryReleaseVersion) -Region (Get-SIUplinkRegion))
+            $srcCodes = @([string](Get-SIUplinkCausesState).SourceHoldCode, [string](Get-SIUplinkCausesState).SourceHoldEscalatedCode)
+            $holdOn2 = $false
+            try { $holdOn2 = [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null })).On } catch { $holdOn2 = $false }
+            foreach ($fc in @($runFaultCodes)) {
+                if (-not $fc -or @(@($causeItems) | Where-Object { $_ -and [string]$_.Code -eq $fc }).Count) { continue }
+                $fi = @(ConvertTo-SIUplinkFailureItem -Code $fc -Job ([string]$RunContext.Engine) -Step ([string]$step) `
+                                                    -Text $msg -Identified:(-not $anon) -Version (Get-SITelemetryReleaseVersion) -Region (Get-SIUplinkRegion))
+                # R2: a discovery source's item carries the hold fields (#902 contract: Held, KeptAgeHours not known, HeldRuns)
+                if ($fi.Count -and $srcCodes -contains $fc -and $holdOn2) {
+                    $c0 = Get-SIUplinkCausesState
+                    $fi[0] | Add-Member -NotePropertyName ([string]$c0.HoldFieldHeld) -NotePropertyValue $true -Force
+                    $fi[0] | Add-Member -NotePropertyName ([string]$c0.HoldFieldAge) -NotePropertyValue $null -Force
+                    $fi[0] | Add-Member -NotePropertyName ([string]$c0.HoldFieldRuns) -NotePropertyValue ([long]$srcHeldRuns) -Force
+                }
+                $causeItems = @($causeItems) + $fi
+            }
+        } catch { }
+        # 3.1.83 PATH G (framework 8.16: "an unknown failure gets the generic code of its CauseClass until it is given its own"):
+        # a run that did not end ok with a KNOWN class and no code of its own carries the generic RUN code of its class
+        # (Get-SIRunGenericCode; '' = a class left out on purpose). "No code of its own": no item from a report, a FailureCode
+        # or a run-fault rule -- a discovery source's code (si-col-0507 / 0508) does not count (review round 2: the reason's
+        # own class still gets its code beside it). The scoped notes (SI_RunNoteCodes, below) are added AFTER and never count:
+        # a note is not the failure's code. A Risk Analysis run with reports not complete has its reports' items.
+        # R1: SENT ONLY when Test-SIRunGenericCodesOn (one switch, off until Invardia's generic splitting is live). Never fatal.
+        try {
+            $srcCodes2 = @([string](Get-SIUplinkCausesState).SourceHoldCode, [string](Get-SIUplinkCausesState).SourceHoldEscalatedCode)
+            $ownCodes = @(@($causeItems) | Where-Object { $_ -and "$($_.Code)".Trim() -and $srcCodes2 -notcontains [string]$_.Code })
+            if ((Test-SIRunGenericCodesOn) -and $exit -ne 'success' -and $null -eq $incN -and -not $ownCodes.Count -and $runArgs.ContainsKey('ErrorClass')) {
+                $gen = Get-SIRunGenericCode -ErrorClass ([string]$runArgs.ErrorClass) -Text $msg
+                if ($gen) {
+                    $causeItems = @($causeItems) + @(ConvertTo-SIUplinkFailureItem -Code $gen -Job ([string]$RunContext.Engine) -Step ([string]$step) `
+                                                       -Text $msg -Identified:(-not $anon) -Version (Get-SITelemetryReleaseVersion) -Region (Get-SIUplinkRegion))
+                }
             }
         } catch { }
         # #1227 (owner 2026-11-12): a SCOPED NOTE of a rule / tier source (the run stayed whole, so it is not a failure of the
@@ -1573,7 +1619,26 @@ function Send-SITelemetryRunEnd {
                     $us = ''; if ($global:SI_InstallRingFacts -and $global:SI_InstallRingFacts.PSObject.Properties['UpdateState']) { $us = [string]$global:SI_InstallRingFacts.UpdateState }
                     $ps = ''; if ($global:SI_InstallRingFacts -and $global:SI_InstallRingFacts.PSObject.Properties['PipelineSchedule']) { $ps = [string]$global:SI_InstallRingFacts.PipelineSchedule }
                     $states = Get-SISetupControlStates -Context $Context -ExitReason $exit -UpdateStateJson $us -NowUtc $nowUtc -PipelineScheduleJson $ps -SecretHandoverJson $(if ($global:SI_InstallRingFacts -and $global:SI_InstallRingFacts.PSObject.Properties['SecretHandover']) { [string]$global:SI_InstallRingFacts.SecretHandover } else { '' })
-                    $setup = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $nowUtc
+                    # #1569 (UPLINK-SETUP): this engine's own permission check as it stands at the run's end -> Permissions +
+                    # MissingIds only while SendPermissions is on (HELD in 3.1.83: one engine's check is not the install's);
+                    # the Get Started steps only while SendGetStarted is on. Each in its own try: never the report.
+                    $permSet = $null
+                    try {
+                        $pchk = Get-Variable -Scope Global -Name SI_PermissionCheck -ValueOnly -ErrorAction SilentlyContinue
+                        if ((Get-SISetupUplinkState).SendPermissions -and $pchk -and (Get-Command -Name Complete-SIPermissionCheck -ErrorAction SilentlyContinue)) {
+                            # the globals inline (not Get-SIPermissionGlobals: SI-PermissionCheck.ps1 is not in every job's load chain)
+                            $permGlobals = @{}; foreach ($gv in (Get-Variable -Scope Global -ErrorAction SilentlyContinue)) { $permGlobals[$gv.Name] = $gv.Value }
+                            $permSet = ConvertTo-SISetupPermissions -Check (Complete-SIPermissionCheck -Check $pchk -Globals $permGlobals -DatabaseAccess (Get-Variable -Scope Global -Name SI_ProDatabaseAccess -ValueOnly -ErrorAction SilentlyContinue))
+                        }
+                    } catch { $permSet = $null }
+                    $gsSteps = $null
+                    if ((Get-SISetupUplinkState).SendGetStarted -and $obInvoke) {
+                        try {
+                            if (-not (Get-Command -Name Get-SISetupSteps -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-SetupSteps.ps1')) }
+                            $gsSteps = ConvertTo-SISetupGetStarted -Steps @(Get-SISetupSteps -StateRows @(Read-SISetupStepRows -Invoke $obInvoke) -NowUtc $nowUtc) -Catalog $cat
+                        } catch { $gsSteps = $null }
+                    }
+                    $setup = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $nowUtc -Permissions $permSet -GetStarted $gsSteps
                     if ($setup) { $queue.Add($setup) }
                     # 'all' (the default) refused by Invardia goes again ONCE with only the minimum list (below)
                     if ($setup -and $scope -eq 'all') { $setupMinimum = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope 'minimum' -Now $nowUtc }

@@ -6,10 +6,14 @@
 .DESCRIPTION
     Runs in Azure Cloud Shell (PowerShell 7) as the person signed in there, and on Windows PowerShell 7 / 5.1.
 
-    Every setting of the install is a parameter of this command (one per question of the guided install; what you leave
-    out keeps its default), so a whole install is one command line with your values. No licence is needed to install:
-    the whole environment is deployed -- engine jobs, database, web app and updater -- with the paid features off. You
-    then sign in to the web app and add the SecurityInsight Pro licence there; nothing else is run again.
+    The install is two lines, the same for both editions: line 1 downloads the one installer file
+    (SecurityInsight Pro and the trial from https://invardia.com/support/si/, the Community edition from SecurityInsight's
+    GitHub release), line 2 runs it with -TenantId and -SubscriptionId. Every other setting of the install is a parameter
+    of this command (one per question of the guided install; what you leave out keeps its default) -- no answer file, no
+    key or code on the line. No licence is needed to install: the whole environment is deployed -- engine jobs, database,
+    web app and updater -- with the paid features off. For SecurityInsight Pro the licence is then assigned to the
+    installation at Invardia, and the installation takes its licence and install key ITSELF; nothing is pasted and nothing
+    else is run again. Run again, the same command continues or repairs the same install and keeps its update ring.
 
       1. Checks first, changes nothing: the sign-in, the tenant and subscription, your permissions, the resource
          providers, that the names are free and that the region accepts the database.
@@ -108,7 +112,9 @@
 .PARAMETER AssetTaggingWrites
     Switch: grant asset tagging the rights to write tags (writing is still switched on in the web app).
 .PARAMETER UpdateRing
-    The release ring this install follows: 1, 2 or 3 (default 3, broad). Recorded at install, also without a licence.
+    The release ring this install follows: 1, 2 or 3 (1 = first, 2 = second, 3 = last; ring 0 is reserved for SecurityInsight's own test installations). Given = that ring. Not given = the ring the install already has on
+    record (a re-run never resets it); ring 3 (broad) only when nothing is on record, i.e. a new install. Recorded at
+    install, also without a licence.
 .PARAMETER ServiceNowUrl
     https://<instance>.service-now.com (optional).
 .PARAMETER PrivateNetwork
@@ -163,8 +169,8 @@
     Kept for compatibility only: a file with the answers, keyed as in setup\install-parameters.json. A parameter given
     wins over it. Not needed: every setting is a parameter.
 .PARAMETER LicencePath
-    Optional, not needed: without it the whole environment is installed with the paid features off; add the licence in
-    the web app afterwards.
+    Optional, not needed: without it the whole environment is installed with the paid features off; the licence is
+    assigned to the installation at Invardia afterwards and the installation takes it itself.
 .PARAMETER Reporter
     { param($event) ... } -- called at the start and end of every step. The event: installId, seq, step {id, title},
     state (started | ok | warning | failed | skipped | completed), at, durationMs, message, action {text, command},
@@ -251,7 +257,7 @@ param(
     [string[]]$WebAppAdmins,
     [switch]$AssetTaggingWrites,
     [switch]$ConnectToInvardia,
-    [ValidateSet(1, 2, 3)][int]$UpdateRing,
+    [ValidateSet(0, 1, 2, 3)][int]$UpdateRing,
     [string]$ServiceNowUrl,
     [switch]$PrivateNetwork,
     [string]$VnetId,

@@ -25,7 +25,7 @@ function Get-SIUpdaterEnvFactsApiVersion {
     <# PURE. The api-version to GET a resource type with -- only the types whose network facts the report shows ('' = none). #>
     param([string]$Type)
     switch ("$Type".ToLowerInvariant()) {
-        { $_ -in 'microsoft.app/containerapps', 'microsoft.app/jobs' } { return '2024-03-01' }
+        { $_ -in 'microsoft.app/containerapps', 'microsoft.app/jobs' } { return '2025-07-01' }
         'microsoft.sql/servers' { return '2023-08-01-preview' }
         'microsoft.keyvault/vaults' { return '2023-07-01' }
         'microsoft.containerregistry/registries' { return '2023-07-01' }

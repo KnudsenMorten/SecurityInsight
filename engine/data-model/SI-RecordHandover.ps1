@@ -31,7 +31,7 @@ function ConvertTo-SIRecordHandover {
         if (-not $out.ContainsKey($b)) { $out[$b] = New-Object System.Collections.Generic.List[object] }
         $out[$b].Add((ConvertTo-SIRecordHandoverItem -Id ([string]$e.Key) -Record $e.Value))
     }
-    [pscustomobject]@{ Pulls = @(Get-SIRecordHandoverPulls -State $State); Buckets = $out }
+    [pscustomobject]@{ Pulls = @(Get-SIRecordHandoverPulls -State $State); SourceCounts = (Get-SIRecordHandoverCounts -State $State); Buckets = $out }
 }
 
 function ConvertTo-SIRecordHandoverItem {
@@ -50,6 +50,43 @@ function Get-SIRecordHandoverPulls {
     param($State)
     if ($null -eq $State) { return }
     foreach ($p in @($State.Pulls.Values)) { [pscustomobject]@{ Provider = [string]$p.Provider; Complete = [bool]$p.Complete; Error = [string]$p.Error } }
+}
+
+function Get-SIRecordHandoverCounts {
+    <# PURE. #1602: the capture's SourceCounts (Set-SIRecordSourceCount) as plain data that survives JSON
+       ('provider|recordtype' -> @{ Count; Read; Source }); an empty table when there are none. #>
+    param($State)
+    $o = [ordered]@{}
+    if ($null -eq $State -or -not $State.PSObject.Properties['SourceCounts'] -or $null -eq $State.SourceCounts) { return $o }
+    ConvertTo-SIRecordExpectedData -Expected $State.SourceCounts
+}
+
+function ConvertTo-SIRecordExpectedData {
+    <# PURE. #1602: a table of source counts (key -> @{ Count; Read; Source }) as plain data that survives JSON. #>
+    param($Expected)
+    $o = [ordered]@{}
+    if ($null -eq $Expected) { return $o }
+    $names = New-Object System.Collections.Generic.List[string]; $vals = New-Object System.Collections.Generic.List[object]
+    if ($Expected -is [System.Collections.IDictionary]) { foreach ($k in @($Expected.Keys)) { $names.Add([string]$k); $vals.Add($Expected[$k]) } }
+    else { foreach ($pp in @($Expected.PSObject.Properties)) { $names.Add([string]$pp.Name); $vals.Add($pp.Value) } }
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        $v = $vals[$i]; if ($null -eq $v -or $null -eq $v.Count) { continue }
+        $o[$names[$i].ToLowerInvariant()] = [ordered]@{ Count = [long]$v.Count; Read = $(if ($null -ne $v.Read) { [long]$v.Read } else { -1L }); Source = [string]$v.Source }
+    }
+    $o
+}
+
+function Add-SIRecordExpectedData {
+    <# #1602: source counts (any shape ConvertTo-SIRecordExpectedData reads) added INTO -Into (a hashtable). A key already
+       there is REPLACED by the later document: Merge-SIRecordHandover adds discovery's documents first, then the parts'
+       documents in the order of their names (part-00001, part-00002 ...) -- so ACROSS processes the last document in that
+       order wins, not the newest in time. Within one process the newest read wins (Set-SIRecordSourceCount). In practice only
+       the readers of the discover phase write counts, so every document carries the same values; a document without counts
+       never removes one. Returns -Into. #>
+    param([Parameter(Mandatory)][hashtable]$Into, $From)
+    $d = ConvertTo-SIRecordExpectedData -Expected $From
+    foreach ($k in @($d.Keys)) { $v = $d[$k]; $Into[$k] = [pscustomobject]@{ Count = [long]$v.Count; Read = [long]$v.Read; Source = [string]$v.Source } }
+    $Into
 }
 
 function Get-SIRecordHandoverPath {
@@ -80,6 +117,7 @@ function Save-SIRecordHandover {
         return (Save-SIRecordHandoverStream -Store $Store -Engine $Engine -RunId $RunId -Who $Who -Buckets $Buckets -State $State -ChunkSize $ChunkSize)
     }
     $pulls = @(Get-SIRecordHandoverPulls -State $State)
+    $counts = Get-SIRecordHandoverCounts -State $State          # #1602: the sources' own counts, beside the pulls
     $open = @{}; $next = @{}
     $n = 0
     $flush = {
@@ -87,7 +125,7 @@ function Save-SIRecordHandover {
         $list = $open[$B]
         if ($null -eq $list -or $list.Count -eq 0) { return }
         $c = 0; if ($next.ContainsKey($B)) { $c = [int]$next[$B] }
-        $doc = [ordered]@{ Schema = 1; Who = $Who; Pulls = $pulls; Records = $list.ToArray() }
+        $doc = [ordered]@{ Schema = 1; Who = $Who; Pulls = $pulls; SourceCounts = $counts; Records = $list.ToArray() }
         & $Store.Write (Get-SIRecordHandoverPath -Engine $Engine -RunId $RunId -Who $Who -Bucket $B -Chunk $c) (ConvertTo-Json -InputObject $doc -Compress -Depth 8)
         $next[$B] = $c + 1
         $list.Clear()
@@ -130,7 +168,9 @@ function Save-SIRecordHandoverStream {
           [Parameter(Mandatory)][string]$Who, [Parameter(Mandatory)][int]$Buckets, [Parameter(Mandatory)]$State, [int]$ChunkSize = 2000)
     $s = $State.Stream
     $pulls = @(Get-SIRecordHandoverPulls -State $State)
-    $head = '{"Schema":1,"Who":' + (ConvertTo-Json -InputObject $Who -Compress) + ',"Pulls":' + (ConvertTo-Json -InputObject @($pulls) -Compress -Depth 4) + ',"Records":['
+    # #1602: the sources' own counts travel beside the pulls (an empty object when there are none)
+    $head = '{"Schema":1,"Who":' + (ConvertTo-Json -InputObject $Who -Compress) + ',"Pulls":' + (ConvertTo-Json -InputObject @($pulls) -Compress -Depth 4) +
+            ',"SourceCounts":' + (ConvertTo-Json -InputObject (Get-SIRecordHandoverCounts -State $State) -Compress -Depth 4) + ',"Records":['
     $enc = New-Object System.Text.UTF8Encoding($false)
     $dir = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('si-handover-{0}' -f [guid]::NewGuid().ToString('N')))
     $null = [IO.Directory]::CreateDirectory($dir)
@@ -257,6 +297,7 @@ function Merge-SIRecordHandover {
             Pulls   = @{}
         }
     }
+    if (-not $state.PSObject.Properties['SourceCounts'] -or $null -eq $state.SourceCounts) { $state | Add-Member -NotePropertyName SourceCounts -NotePropertyValue @{} -Force }
     $ordered = @($Documents | Where-Object { $_ } | Sort-Object @{ Expression = { if ([string]$_.Who -eq 'discover') { '0' } else { '1' + [string]$_.Who } } })
     foreach ($d in $ordered) {
         foreach ($p in @($d.Pulls)) {
@@ -267,6 +308,9 @@ function Merge-SIRecordHandover {
             if ($prev) { $complete = $complete -and [bool]$prev.Complete; if (-not $err) { $err = [string]$prev.Error } }
             $state.Pulls[$k] = [pscustomobject]@{ Provider = $k; Complete = $complete; Error = $err }
         }
+        # #1602: the sources' own counts (discovery's document first, then the parts' in name order -- a later document replaces)
+        $dc = if ($d -is [System.Collections.IDictionary]) { $d['SourceCounts'] } elseif ($d.PSObject.Properties['SourceCounts']) { $d.SourceCounts } else { $null }
+        if ($null -ne $dc) { $null = Add-SIRecordExpectedData -Into $state.SourceCounts -From $dc }
         foreach ($r in @($d.Records)) {
             if ($null -eq $r) { continue }
             $id = [string]$r.Id
@@ -446,7 +490,10 @@ function Publish-SIRecordHandover {
         return [pscustomobject]@{ Buckets = $byBucket.Count; Records = $total; Failed = $failed; SqlFailed = $sqlFailed; ExportFailed = $exportFailed; Closed = $null
                                   Close = (ConvertTo-SIRecordFeedCloseData -Close $runClose) }
     }
-    if ($runClose -and ($runClose.Pins.Count -gt 0 -or [int]$runClose.Failed -gt 0)) {
+    # #1602: a close whose feeds were all read short (no pin at all) still runs -- it reports the short reads
+    $shortOnly = $false
+    if ($runClose -and (Get-Command -Name Get-SIRecordShortReads -ErrorAction SilentlyContinue)) { $shortOnly = (@(Get-SIRecordShortReads -Close $runClose).Count -gt 0) }
+    if ($runClose -and ($runClose.Pins.Count -gt 0 -or [int]$runClose.Failed -gt 0 -or $shortOnly)) {
         $closeSql = $SqlInvoke
         if (-not $closeSql -and (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { $closeSql = New-SIRecordSqlInvoke }
         $ct = [datetime]::UtcNow; if ($RunContext -and $RunContext.CollectionTime) { $ct = [datetime]$RunContext.CollectionTime }
@@ -480,8 +527,10 @@ function ConvertTo-SIRecordFeedCloseData {
     if ($null -eq $Close) { return $null }
     $pf = [ordered]@{}
     if ($Close.PSObject.Properties['PinFeed'] -and $Close.PinFeed) { foreach ($k in @($Close.PinFeed.Keys)) { $pf[[string]$k] = [string]$Close.PinFeed[$k] } }
+    $ex = [ordered]@{}
+    if ($Close.PSObject.Properties['Expected'] -and $null -ne $Close.Expected) { $ex = ConvertTo-SIRecordExpectedData -Expected $Close.Expected }
     [ordered]@{ Engine = [string]$Close.Engine; Pins = @($Close.Pins | ForEach-Object { [string]$_ }); Feeds = @(@($Close.Feeds.Keys) | ForEach-Object { [string]$_ })
-                Incomplete = @(@($Close.Incomplete.Keys) | ForEach-Object { [string]$_ }); Failed = [int]$Close.Failed; PinFeed = $pf }
+                Incomplete = @(@($Close.Incomplete.Keys) | ForEach-Object { [string]$_ }); Failed = [int]$Close.Failed; PinFeed = $pf; Expected = $ex }
 }
 
 function Merge-SIRecordFeedCloses {
@@ -492,13 +541,16 @@ function Merge-SIRecordFeedCloses {
     #>
     param([string]$Engine = '', [AllowEmptyCollection()][object[]]$Closes = @(), [int]$Missing = 0)
     $c = [pscustomobject]@{ Engine = ([string]$Engine).Trim().ToLowerInvariant(); Pins = (New-Object System.Collections.Generic.List[string])
-                            Feeds = @{}; Incomplete = @{}; Failed = [Math]::Max(0, $Missing); PinFeed = @{} }
+                            Feeds = @{}; Incomplete = @{}; Failed = [Math]::Max(0, $Missing); PinFeed = @{}; Expected = @{} }
     foreach ($x in @($Closes)) {
         if ($null -eq $x) { continue }
         foreach ($p in @($x.Pins)) { if ($p) { $c.Pins.Add([string]$p) } }
         foreach ($f in @($x.Feeds)) { if ($f) { $c.Feeds[[string]$f] = $true } }
         foreach ($f in @($x.Incomplete)) { if ($f) { $c.Incomplete[[string]$f] = $true } }
         $c.Failed = [int]$c.Failed + [int]$x.Failed
+        # #1602: the sources' own count per feed (every process carries the same discovery's counts)
+        $xe = if ($x -is [System.Collections.IDictionary]) { $x['Expected'] } elseif ($x.PSObject.Properties['Expected']) { $x.Expected } else { $null }
+        if ($null -ne $xe) { $null = Add-SIRecordExpectedData -Into $c.Expected -From $xe }
         if ($x.PinFeed) {
             if ($x.PinFeed -is [System.Collections.IDictionary]) { foreach ($k in @($x.PinFeed.Keys)) { $c.PinFeed[[string]$k] = [string]$x.PinFeed[$k] } }
             else { foreach ($pp in $x.PinFeed.PSObject.Properties) { $c.PinFeed[[string]$pp.Name] = [string]$pp.Value } }
@@ -598,7 +650,9 @@ function Invoke-SIRecordsInProcesses {
     $close = Merge-SIRecordFeedCloses -Engine $Engine -Closes $closes.ToArray() -Missing $missing
     $closed = $null
     try {
-        if ($close.Pins.Count -gt 0 -or [int]$close.Failed -gt 0) {
+        if (-not (Get-Command -Name Get-SIRecordShortReads -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-RecordSql.ps1') }
+        # #1602: a close whose feeds were all read short (no pin at all) still runs -- it reports the short reads
+        if ($close.Pins.Count -gt 0 -or [int]$close.Failed -gt 0 -or @(Get-SIRecordShortReads -Close $close).Count -gt 0) {
             $cr = $null
             if ($Complete) { $cr = & $Complete $close $CollectionTime }
             else {

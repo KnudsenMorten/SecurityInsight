@@ -2,8 +2,9 @@
 <#
     RETRY-AFTER ON INVARDIA'S UPDATE CALLS (framework rule agreed with Invardia 2026-12-04, every product: while invardia.com
     deploys, /api/updates/* can answer 503 with Retry-After: 30). engine/_shared/SI-InvardiaRetry.ps1 holds the ONE rule:
-      * 503 and 429 are asked again after the Retry-After seconds (up to 120 s), 30 s when the header is missing, 0 or not a
-        number (an HTTP date is NOT a number: 30 s -- treated, not parsed); at most 3 attempts in all (-MaxAttempts: fewer);
+      * 503 and 429 are asked again after the Retry-After seconds (up to 120 s) -- delay-seconds or an HTTP-date read as the
+        seconds from now (both RFC 9110 forms); 30 s when the header is missing, 0 or a date now / past; at most 3 attempts
+        in all (-MaxAttempts: fewer); an UNREADABLE Retry-After gives the check up at once (never a guessed default);
         then the LAST answer goes back unchanged, so every caller gives up exactly as before (the same reason text and status);
       * a Retry-After ABOVE 120 s is not waited for: the answer goes back at once (the caller's nextTryUtc / next check);
       * 2xx (204 too), any other 4xx, 500 and no answer (status 0, or a throw) are never asked again.
@@ -132,6 +133,41 @@ Describe 'the rule: 503 / 429 asked again after Retry-After, at most 3 attempts 
         [object]::ReferenceEquals($r, $bad) | Should -BeTrue
         Get-SIInvardiaRetryStep -Status 503 -RetryAfter 'garbage' | Should -Be -1
     }
+    It 'Retry-After as an HTTP-date (UPDATE-RETRY-AFTER-1 precise: both RFC 9110 forms) -> the seconds from now; past = 30 s; over 120 s = given up at once' {
+        $n = [datetime]::SpecifyKind([datetime]'2026-12-06T10:00:00', 'Utc')
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter 'Sun, 06 Dec 2026 10:01:00 GMT' -NowUtc $n | Should -Be 60
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter 'Sunday, 06-Dec-26 10:00:45 GMT' -NowUtc $n | Should -Be 45 -Because 'RFC 850 is read too'
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter 'Sun Dec  6 10:00:20 2026' -NowUtc $n | Should -Be 20 -Because 'asctime is read too'
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter 'Wed, 21 Oct 2026 07:28:00 GMT' -NowUtc $n | Should -Be -1 -Because 'a past date: no usable wait (30 s)'
+        # through the loop with the real clock: a date ~60 s ahead waits ~60 s; one past waits 30 s; one 2 hours ahead is not waited for
+        $f = New-RtFake @((A 503 ([datetime]::UtcNow.AddSeconds(61).ToString('r'))), (A 200))
+        $null = Invoke-SIInvardiaRetry -Call { & $f.Http } -Sleep $f.Sleep
+        $f.Waits.Count | Should -Be 1; $f.Waits[0] | Should -BeIn (55..61)
+        $g = New-RtFake @((A 503 'Wed, 21 Oct 2026 07:28:00 GMT'), (A 200))
+        $null = Invoke-SIInvardiaRetry -Call { & $g.Http } -Sleep $g.Sleep
+        @($g.Waits) | Should -Be @(30)
+        $h = New-RtFake @((A 429 ([datetime]::UtcNow.AddHours(2).ToString('r'))), (A 200))
+        (Invoke-SIInvardiaRetry -Call { & $h.Http } -Sleep $h.Sleep).Status | Should -Be 429
+        $h.Calls.Count | Should -Be 1; $h.Waits.Count | Should -Be 0
+    }
+    It 'an UNREADABLE Retry-After (<Hdr>) on a <Status> -> given up AT ONCE: one call, no wait, never a guessed 30 s' -ForEach @(
+        @{ Status = 503; Hdr = 'soon' }; @{ Status = 429; Hdr = '-5' }; @{ Status = 503; Hdr = '1.5' }; @{ Status = 429; Hdr = 'Sun, 32 Dec 2026 10:00:00 GMT' }
+    ) {
+        $first = A $Status $Hdr
+        $f = New-RtFake @($first, (A 200))
+        $r = Invoke-SIInvardiaRetry -Call { & $f.Http } -Sleep $f.Sleep
+        $f.Calls.Count | Should -Be 1; $f.Waits.Count | Should -Be 0
+        [object]::ReferenceEquals($r, $first) | Should -BeTrue
+        Get-SIInvardiaRetryAfterSeconds -RetryAfter $Hdr | Should -Be -2
+        Get-SIInvardiaRetryStep -Status $Status -RetryAfter $Hdr -Attempt 1 | Should -Be -1
+    }
+    It 'NO Retry-After header on a <Status> -> 30 s and 3 attempts in all (the header is missing, not unreadable)' -ForEach @(@{ Status = 503 }, @{ Status = 429 }) {
+        $f = New-RtFake @((A $Status), (A $Status), (A $Status), (A 200))
+        $r = Invoke-SIInvardiaRetry -Call { & $f.Http } -Sleep $f.Sleep
+        $f.Calls.Count | Should -Be 3; @($f.Waits) | Should -Be @(30, 30)
+        $r.Status | Should -Be $Status
+        foreach ($none in @($null, '', '   ', 0)) { Get-SIInvardiaRetryAfterSeconds -RetryAfter $none | Should -Be -1 }
+    }
     It '429 -> the same as 503 (<Why>)' -ForEach @(
         @{ Why = 'Retry-After 7, then 200'; Seq = @(@(429, '7'), @(200, $null)); Calls = 2; Waits = @(7) }
         @{ Why = 'three times, no header'; Seq = @(@(429, $null), @(429, $null), @(429, $null)); Calls = 3; Waits = @(30, 30) }
@@ -171,7 +207,7 @@ Describe 'the rule: 503 / 429 asked again after Retry-After, at most 3 attempts 
         $null = Invoke-SIInvardiaRetry -Call { & $f.Http } -Sleep $f.Sleep
         if ($Want -eq -1) { $f.Waits.Count | Should -Be 0; $f.Calls.Count | Should -Be 1 } else { @($f.Waits) | Should -Be @($Want) }
     }
-    It '.NET''s RetryConditionHeaderValue (HttpClient): seconds are used, a date is the seconds from now (UPDATE-RETRY-AFTER-1)' {
+    It '.NET''s RetryConditionHeaderValue (HttpClient): seconds are used, a date is read as the seconds from now' {
         Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
         ConvertTo-SIInvardiaRetryWait -RetryAfter ([System.Net.Http.Headers.RetryConditionHeaderValue]::new([TimeSpan]::FromSeconds(17))) | Should -Be 17
         ConvertTo-SIInvardiaRetryWait -RetryAfter ([System.Net.Http.Headers.RetryConditionHeaderValue]::new([DateTimeOffset]::UtcNow.AddMinutes(1))) | Should -BeIn (55..61)

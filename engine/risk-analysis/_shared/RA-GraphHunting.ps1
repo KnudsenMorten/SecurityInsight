@@ -162,6 +162,101 @@ function Get-RAHuntingNotProvisionedMessage {
     'SI-RA: advanced hunting is not provisioned in this tenant (no Microsoft Defender XDR) -- this query has no data source here'
 }
 
+# ---------------------------------------------------------------------------------------------------------------------
+# #1604 (3.1.83, live 2026-12-05/06): a report that could not run because a LOOKUP it needs is read through advanced
+# hunting, and the tenant answered "not provisioned", does not apply here -- it is NOT APPLICABLE, never NOT COMPLETE (the
+# run was 'report-incomplete' and the mail said "Failed: Risk Analysis not complete" on every run). ONLY the attack-path
+# graph stage's own answer for it counts (Sync-RAGraphStage: "a lookup this report needs could not be read -- " + the
+# hunting layer's not-provisioned message, word for word); any other reason a report could not run stays NOT COMPLETE.
+# ABSENCE IS NOT REMEDIATION (review round 1): a report that HAD rows at its last complete run is never made not applicable
+# -- its open findings would count as absent and close as fixed (a Defender XDR licence that lapsed). It stays NOT
+# COMPLETE (frozen in the close-loop) with a plain reason. Only a report with no rows at its last complete run, or none at
+# all, or a run that stores nothing (no database: nothing can close), is not applicable.
+# ---------------------------------------------------------------------------------------------------------------------
+function Get-RAGraphStageNotProvisionedReason {
+    <# PURE. The exact reason the attack-path graph stage gives every report that needs it when advanced hunting is not
+       provisioned (Sync-RAGraphStage's prefix + Get-RAHuntingNotProvisionedMessage). #>
+    'a lookup this report needs could not be read -- ' + (Get-RAHuntingNotProvisionedMessage)
+}
+
+function Test-RAReportSourceNotProvisioned {
+    <# PURE. Is the reason a report could not run EXACTLY the graph stage's not-provisioned answer? Nothing else counts --
+       not a text that merely contains the words. #>
+    param([AllowNull()][AllowEmptyString()][string]$Reason)
+    if ([string]::IsNullOrWhiteSpace($Reason)) { return $false }
+    return ("$Reason".Trim() -ceq (Get-RAGraphStageNotProvisionedReason))
+}
+
+function Get-RASourceNotProvisionedVerdict {
+    <#
+        PURE. The verdict of a report whose reason is the graph stage's not-provisioned answer (Test-RAReportSourceNotProvisioned):
+          -StoreOn       the run stores its result in the database (the close-loop reads it); $false = nothing can close
+          -LastGood      Read-RAStreamLastGood's answer for this report (report -> @{ Rows; QueryHash }); no entry = never complete
+          -LastGoodRead  $false = that read failed (unknown is never "no rows")
+        Returns @{ NotApplicable; Why }: NotApplicable only with no rows at the last complete run (or none, or no store);
+        otherwise Why is the plain NOT COMPLETE reason (the report is frozen, nothing of it is closed).
+    #>
+    param([string]$ReportName, [bool]$StoreOn, [AllowNull()][System.Collections.IDictionary]$LastGood, [bool]$LastGoodRead = $true)
+    $na = [pscustomobject]@{ NotApplicable = $true; Why = (Get-RASourceNotProvisionedWhy) }
+    if (-not $StoreOn) { return $na }
+    # the plain reason a customer reads (coordinator 2026-12-06): what changed, and that the findings are kept -- no internal words.
+    # Microsoft's own words "not provisioned" stay in it: the cause rules read them as no data source (si-ra-0901, nobody acts --
+    # a lost Defender licence is the customer's matter, never a fix request)
+    $lead = 'Microsoft Defender XDR advanced hunting is no longer available in this tenant (Microsoft answers that advanced hunting is not provisioned)'
+    $keep = 'the findings of this report are kept as they were until it returns'
+    if (-not $LastGoodRead) { return [pscustomobject]@{ NotApplicable = $false; Why = ('{0}, and whether this report found anything before could not be read -- {1}' -f $lead, $keep) } }
+    if ($null -eq $LastGood -or -not $LastGood.Contains($ReportName)) { return $na }
+    $e = $LastGood[$ReportName]
+    $raw = if ($e -is [System.Collections.IDictionary]) { [string]$e['Rows'] } elseif ($null -ne $e -and $e.PSObject.Properties['Rows']) { [string]$e.Rows } else { '' }
+    $n = 0L
+    if (-not [long]::TryParse("$raw".Trim(), [ref]$n)) { return [pscustomobject]@{ NotApplicable = $false; Why = ('{0}, and how much this report found before is not known -- {1}' -f $lead, $keep) } }
+    if ($n -le 0) { return $na }
+    [pscustomobject]@{ NotApplicable = $false; Why = ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}; this report found {1:N0} finding(s) in its last complete run -- {2}', $lead, $n, $keep)) }
+}
+
+function Resolve-RANotProvisionedReport {
+    <# The verdict of ONE report hit by "not provisioned" (its own query, or the graph stage's lookup): reads the report's last
+       complete run (-ReadLastGood { param($ReportName) } -> report -> @{ Rows; QueryHash }; only when -StoreOn), then
+       Get-RASourceNotProvisionedVerdict. A read that throws is unknown (never "no rows"). Never throws. #>
+    param([Parameter(Mandatory)][string]$ReportName, [bool]$StoreOn, [scriptblock]$ReadLastGood)
+    $lg = $null; $ok = $true
+    if ($StoreOn) {
+        if (-not $ReadLastGood) { $ok = $false }
+        else { try { $lg = & $ReadLastGood $ReportName } catch { $ok = $false } }
+    }
+    Get-RASourceNotProvisionedVerdict -ReportName $ReportName -StoreOn $StoreOn -LastGood $lg -LastGoodRead $ok
+}
+
+function Get-RASourceNotProvisionedWhy {
+    <# PURE. The report's reason when it does not apply because advanced hunting is not provisioned (the cause rules read it
+       as no-data-source / defender-xdr, the generic si-ra-0901: "a report has no data source in this tenant"). #>
+    'Microsoft Defender XDR advanced hunting is not provisioned in this tenant (no Microsoft Defender XDR) -- a lookup this report reads there has no data source here, so the report does not apply'
+}
+
+function Get-RASourceNotProvisionedReports {
+    <# PURE. The reports of this run that did not apply because advanced hunting is not provisioned (-Notes: the run's
+       report notes, name -> @{ State; Why }), sorted. #>
+    param([AllowNull()][System.Collections.IDictionary]$Notes)
+    if ($null -eq $Notes) { return @() }
+    @(@($Notes.Keys) | Where-Object {
+            $n = $Notes[$_]
+            # the report's own query (the service's answer / SI's message) or a lookup (Get-RASourceNotProvisionedWhy)
+            $n -is [System.Collections.IDictionary] -and [string]$n['State'] -eq 'NotApplicable' -and ([string]$n['Why'] -match '(?i)Account is not provisioned|advanced hunting is not provisioned')
+        } | ForEach-Object { [string]$_ } | Sort-Object)
+}
+
+function Get-RASourceNotProvisionedMailHtml {
+    <# PURE. The ONE line of the report mail that says Microsoft Defender XDR is not available in this tenant and which
+       reports therefore do not apply ('' when none). Information, never a failure; the text is encoded here. #>
+    param([AllowNull()][System.Collections.IDictionary]$Notes, [int]$MaxNames = 10)
+    $r = @(Get-RASourceNotProvisionedReports -Notes $Notes)
+    if (-not $r.Count) { return '' }
+    $names = @($r | Select-Object -First $MaxNames)
+    $more = if ($r.Count -gt $names.Count) { (' and {0} more' -f ($r.Count - $names.Count)) } else { '' }
+    $t = 'Not available in this tenant: Microsoft Defender XDR (advanced hunting) is not in use here, so {0} report(s) that need it do not apply: {1}{2}. Nothing is wrong and nothing is missing.' -f $r.Count, ($names -join ', '), $more
+    '<p data-si-source-na="1" style="font-family:Segoe UI,Arial,sans-serif;font-size:13px;line-height:1.5;color:#3a4a5a;background:#f3f6f9;border-left:4px solid #8a9bb0;padding:8px 12px;margin:0 0 14px 0;">' + [System.Net.WebUtility]::HtmlEncode($t) + '</p>'
+}
+
 function Test-RAQueryNeedsAdvancedHunting {
     <# PURE. True when the query reads a Defender table at a TABLE position (start of a statement, after a pipe, '(',
        ',', '=', union / join) that advanced hunting always has and a Log Analytics workspace only has when Defender

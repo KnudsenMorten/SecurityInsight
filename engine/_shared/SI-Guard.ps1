@@ -339,7 +339,10 @@ function New-SIGuardEvent {
         [Parameter(Mandatory)][string]$Outcome,
         [string]$Engine, [string]$Job, [string]$Subject, [string]$Detail,
         [object[]]$Values = @(), [long]$HeldCount = 0, [string]$Action, [string]$Link,
-        [string]$RunId, [datetime]$NowUtc = [datetime]::UtcNow, [string]$Source = 'job'
+        [string]$RunId, [datetime]$NowUtc = [datetime]::UtcNow, [string]$Source = 'job',
+        # #1602: one short plain sentence that MAY travel on the identified report to Invardia, first in its ActionText (e.g.
+        # the asset-drop check's source and counts) -- never on an anonymous report, never a field of its own
+        [string]$ReportNote
     )
     if ($GuardId -notmatch (Get-SIGuardState).IdPattern) { throw ("'{0}' is not a guard id (area.object.what, lower-case)" -f $GuardId) }
     $def = Get-SIGuardDefinition -Id $GuardId
@@ -380,6 +383,7 @@ function New-SIGuardEvent {
         RunId     = $(if ($RunId) { $RunId } else { [string]$global:SI_GuardRunId })
         Source    = $Source
         TimeUtc   = $NowUtc.ToUniversalTime()
+        ReportNote = $(if ("$ReportNote".Trim().Length -gt 300) { "$ReportNote".Trim().Substring(0, 297) + '...' } else { "$ReportNote".Trim() })
     }
 }
 
@@ -1035,6 +1039,8 @@ function New-SIGuardTelemetryRecord {
                 if ($pp.What) { $atText = (@($pp.What, $pp.Consequence, $(if (@($pp.Steps).Count) { 'What to do: ' + (Format-SIGuardSteps -Steps $pp.Steps) })) | Where-Object { "$_".Trim() }) -join ' ' }
             }
         } catch { }
+        # #1602: the caller's report note (which source, its numbers) goes FIRST, so the 500-character cut never takes it
+        if ($Event.PSObject.Properties['ReportNote'] -and "$($Event.ReportNote)".Trim()) { $atText = ("$($Event.ReportNote)".Trim() + ' ' + $atText).Trim() }
         $at = (& $red $atText).Trim()
         if ($at.Length -gt $w.ActionTextMax) { $at = $at.Substring(0, $w.ActionTextMax - 3) + '...' }
         if ($at) { $r.ActionText = $at }
@@ -1113,7 +1119,9 @@ function Send-SIGuardEvent {
         # many runs still see it (ring 1, 2026-10-06: 14,624 rows of one broken run re-fired on every data sync).
         [string[]]$CauseKeys,
         # the SecurityInsight version this run is on (default: Get-SIGuardRunVersion) -- tests hand one in
-        [string]$Version
+        [string]$Version,
+        # #1602: a short sentence for the identified report's ActionText (New-SIGuardEvent -ReportNote)
+        [string]$ReportNote
     )
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) if ($level -eq 'WARN') { Write-Warning $msg } else { Write-Host (' [{0}] {1}' -f $level, $msg) } } }
     $res = [ordered]@{ Status = 'error'; Event = $null; Trip = $null; Mail = [pscustomobject]@{ State = 'not-tried'; To = @(); Subject = '' }
@@ -1130,7 +1138,7 @@ function Send-SIGuardEvent {
         if (-not $global:SI_GuardRunId) { $global:SI_GuardRunId = [guid]::NewGuid().ToString() }
         if (-not $Engine) { $Engine = Get-SIGuardCallerEngine }
         $ev = New-SIGuardEvent -GuardId $GuardId -Outcome $Outcome -Engine $Engine -Job $Job -Subject $Subject -Detail $Detail -Values $Values `
-                -HeldCount $HeldCount -Action $Action -Link $Link -RunId $RunId -NowUtc $nowUtc -Source $Source
+                -HeldCount $HeldCount -Action $Action -Link $Link -RunId $RunId -NowUtc $nowUtc -Source $Source -ReportNote $ReportNote
         # CR4 (#654): a limit halved in the stricter period after a release (Resolve-SIGuardLimit) rides on the event
         if (Get-Command -Name Add-SIGuardStrictToEvent -ErrorAction SilentlyContinue) { try { $ev = Add-SIGuardStrictToEvent -Event $ev } catch { } }
         if (-not $ev.Link) {

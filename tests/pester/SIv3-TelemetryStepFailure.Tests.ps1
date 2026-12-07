@@ -73,6 +73,189 @@ Describe 'the failed step of the pipeline' {
     }
 }
 
+Describe '3.1.83: a step failure with its own code (si-flow-1208 / 1209 / 1210), never unknown without a code' {
+    BeforeAll {
+        $script:Wake = 'the execution ended failed at 2026-12-05 06:10Z; noticed by the pipeline''s wake-up at 2026-12-05 06:40Z (its runner had not closed the step)'
+        function script:New-FailedStep([string]$Job = 'caj-si-asset-correlation', [string]$State = 'Failed', [string]$Class = 'job-failed', [string]$Err = 'the execution ended failed') {
+            [pscustomobject]@{ Job = $Job; State = $State; ErrorClass = $Class; Error = $Err }
+        }
+        # the runner's own wiring (Invoke-SIJobFlowRun.ps1, after Get-SIJobFlowStepFailure), applied to a run context
+        function script:New-StepRunContext($Fail) {
+            $rc = [pscustomobject]@{ Engine = 'flow'; ShardIndex = 0; StartedAt = $script:Now.AddMinutes(-20); FailedStep = $Fail.Step }
+            $rc | Add-Member -NotePropertyName FailedStepError -NotePropertyValue ([string]$Fail.Text) -Force
+            $rc | Add-Member -NotePropertyName FailedStepErrorClass -NotePropertyValue ([string]$Fail.ErrorClass) -Force
+            if ($Fail.PSObject.Properties['Code'] -and "$($Fail.Code)".Trim()) { $rc | Add-Member -NotePropertyName FailureCode -NotePropertyValue ([string]$Fail.Code) -Force }
+            $rc
+        }
+        function script:Send-StepRun($Fail, [string]$Mode = 'identified') {
+            $global:SI_TelemetryHalted = $false; $global:SI_TelemetryWarned = $false; $global:SI_Telemetry_Enabled = $null; $global:SI_RunNoteCodes = $null
+            $ctx = $script:Id
+            if ($Mode -eq 'anonymous') {
+                $ctx = [pscustomobject]@{ Mode = 'anonymous'; Endpoint = 'https://uplink.test'; AccessCode = 'invardia-community-telemetry-v1'; Edition = 'community'; LicenceState = 'none'
+                                          Version = '3.0.0'; Hosting = 'container'; RuntimeIdentity = 'mi-container'; InstallId = '0f3c9a2e-5b7d-4c1a-9e8f-1a2b3c4d5e6f'; TenantId = ''; StateDirectory = $TestDrive; Endpoints = @() }
+            }
+            $c = New-Capture
+            $null = Send-SITelemetryRunEnd -RunContext (New-StepRunContext $Fail) -ExitReason 'error' -ErrorMessage 'Daily pipeline · failed; 1 failed, 7 skipped, 4 success' -Context $ctx -Transport $c.Transport -Now $script:Now -NoHeartbeat
+            @($c.List | Where-Object { $_.Kind -eq 'run' })[0]
+        }
+    }
+    It 'no run log -> step-unclassified, si-flow-1208' {
+        $f = Get-SIJobFlowStepFailure -Step (New-FailedStep) -LogLines $null
+        $f.ErrorClass | Should -Be 'step-unclassified'
+        $f.Code | Should -Be 'si-flow-1208'
+        $f.Step | Should -Be 'asset-correlation'
+    }
+    It 'a run log with no error line -> step-unclassified, si-flow-1208' {
+        $log = @('**********************', 'PowerShell transcript start', '[INFO] asset-correlation: reading 1.234 devices', '[INFO] asset-correlation: building the CI rows', '**********************')
+        $f = Get-SIJobFlowStepFailure -Step (New-FailedStep) -LogLines $log
+        $f.ErrorClass | Should -Be 'step-unclassified'
+        $f.Code | Should -Be 'si-flow-1208'
+    }
+    It 'the wake-up''s "ended failed at ... noticed by" record -> step-unclassified, si-flow-1208' {
+        $f = Get-SIJobFlowStepFailure -Step (New-FailedStep -Err $script:Wake) -LogLines $null
+        $f.ErrorClass | Should -Be 'step-unclassified'
+        $f.Code | Should -Be 'si-flow-1208'
+        $f.Text | Should -Match 'noticed by the pipeline''s wake-up'
+    }
+    It 'an OutOfMemoryException in the step''s log -> out-of-memory, si-flow-1209' {
+        $log = @('[INFO] asset-correlation: building the CI rows', '[ERROR] asset-correlation: Exception of type ''System.OutOfMemoryException'' was thrown.', 'at Build-SICiRows, /app/engine/asset-correlation/x.ps1: line 88')
+        $f = Get-SIJobFlowStepFailure -Step (New-FailedStep) -LogLines $log
+        $f.ErrorClass | Should -Be 'out-of-memory'
+        $f.Code | Should -Be 'si-flow-1209'
+    }
+    It 'a container that never started, also not after the retries -> platform-5xx, si-flow-1210' {
+        $st = New-FailedStep -Class 'never-started' -Err (Get-SIJobFlowRetryText -Kind gave-up -Attempts 3)
+        $f = Get-SIJobFlowStepFailure -Step $st -LogLines $null
+        $f.ErrorClass | Should -Be 'platform-5xx'
+        $f.Code | Should -Be 'si-flow-1210'
+    }
+    It 'unchanged: a step whose log names a known class (graph-403), a cancelled step, a timeout, a throttled step -- no code' {
+        $g = Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'identity') -LogLines $script:IdentityLog
+        $g.ErrorClass | Should -Be 'graph-403'; $g.Code | Should -Be ''
+        $x = Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'caj-si-ptc' -State 'Interrupted' -Class 'cancelled' -Err 'stopped: the run was cancelled by admin@contoso.com: test') -LogLines @('[ERROR] something in the log')
+        $x.Code | Should -Be ''; $x.ErrorClass | Should -Not -Be 'step-unclassified'
+        $x.Text | Should -Be 'stopped: the run was cancelled by admin@contoso.com: test'
+        $t = Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'ptc' -State 'TimedOut' -Class 'timeout' -Err 'still running after 180 minutes (the step''s timeout)') -LogLines $null
+        $t.ErrorClass | Should -Be 'platform-timeout'; $t.Code | Should -Be ''
+        $h = Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'endpoint' -Class 'throttled' -Err 'x') -LogLines $null
+        $h.ErrorClass | Should -Be 'throttled'; $h.Code | Should -Be ''
+        # a step with no recorded class and no words stays unknown here: only a failed JOB is step-unclassified (path g open)
+        (Get-SIJobFlowStepFailure -Step (New-FailedStep -Class '' -Err '') -LogLines $null).Code | Should -Be ''
+    }
+    It 'end to end: the run record carries ErrorClass step-unclassified (product-defect) and exactly ONE item si-flow-1208' {
+        $run = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep -Err $script:Wake) -LogLines $null)
+        $run.Job | Should -Be 'si-flow'
+        $run.FailedStep | Should -Be 'asset-correlation'
+        $run.ErrorClass | Should -Be 'step-unclassified' -Because 'never dropped back to unknown on the way out'
+        $run.FixKind | Should -Be 'product-defect'
+        @($run.Reports | Where-Object { $_ }).Count | Should -Be 1
+        @($run.Reports)[0].Code | Should -Be 'si-flow-1208'
+        @($run.Reports)[0].CauseClass | Should -Be 'unclassified'
+        @($run.Reports)[0].Report | Should -Be 'flow-asset-correlation'
+    }
+    It 'end to end, anonymous (Community): the same class and ONE item si-flow-1208 -- no text, no Detail' {
+        $run = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep) -LogLines $null) -Mode 'anonymous'
+        $run.ErrorClass | Should -Be 'step-unclassified'
+        $run.PSObject.Properties['ErrorText'] | Should -BeNullOrEmpty
+        @($run.Reports | Where-Object { $_ }).Count | Should -Be 1
+        @($run.Reports)[0].Code | Should -Be 'si-flow-1208'
+        @($run.Reports)[0].PSObject.Properties['Detail'] | Should -BeNullOrEmpty
+    }
+    It 'end to end: out of memory -> out-of-memory + ONE item si-flow-1209; never started -> platform-5xx + ONE item si-flow-1210' {
+        $oom = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep) -LogLines @('[ERROR] asset-correlation: Exception of type ''System.OutOfMemoryException'' was thrown.'))
+        $oom.ErrorClass | Should -Be 'out-of-memory'
+        @($oom.Reports | ForEach-Object Code) | Should -Be @('si-flow-1209')
+        $ns = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep -Class 'never-started' -Err (Get-SIJobFlowRetryText -Kind gave-up -Attempts 3)) -LogLines $null)
+        $ns.ErrorClass | Should -Be 'platform-5xx'
+        @($ns.Reports | ForEach-Object Code) | Should -Be @('si-flow-1210')
+        @($ns.Reports)[0].CauseClass | Should -Be 'platform-5xx' -Because 'Invardia reads the item''s class for a fix request and lists platform-5xx as not a defect'
+        @($ns.Reports)[0].Action | Should -Be 'support'
+    }
+    It 'review round 1: the step''s item carries the STEP''s own words as Detail, never the pipeline''s summary line' {
+        $run = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep -Err $script:Wake) -LogLines $null)
+        @($run.Reports)[0].Detail | Should -Match 'noticed by the pipeline''s wake-up'
+        @($run.Reports)[0].Detail | Should -Not -Match 'Daily pipeline' -Because 'Invardia splits the unclassified fix requests by Detail'
+        $oom = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep) -LogLines @('[ERROR] asset-correlation: Exception of type ''System.OutOfMemoryException'' was thrown.'))
+        @($oom.Reports)[0].Detail | Should -Match '^\[ERROR\] asset-correlation: Exception of type'
+    }
+    It 'review round 2: a step that ran until its job''s own run limit is platform-timeout with its OWN code si-flow-1220 (too-large, a fix request), never si-flow-1208' {
+        $err = 'the execution ended failed after 239 minutes -- it ran until its job''s own run limit (240 minutes). Every update gives every step''s job the longest run limit Azure takes'
+        $f = Get-SIJobFlowStepFailure -Step (New-FailedStep -Err $err) -LogLines $null
+        $f.ErrorClass | Should -Be 'platform-timeout'
+        $f.Code | Should -Be 'si-flow-1220'
+        $f2 = Get-SIJobFlowStepFailure -Step (New-FailedStep -Err $err) -LogLines @('[INFO] asset-correlation: building the CI rows')
+        $f2.ErrorClass | Should -Be 'platform-timeout' -Because 'a log with no error line leaves the record''s words to decide'
+        $f2.Code | Should -Be 'si-flow-1220'
+        # the self-healing's second stop (step class timeout) is the same code
+        $again = Get-SIJobFlowStepFailure -Step (New-FailedStep -State 'Failed' -Class 'timeout' -Err 'caj-si-identity was stopped at its run limit again (7 days), after the limit was raised and the step was started again once in this run -- it is not started a third time') -LogLines $null
+        $again.ErrorClass | Should -Be 'platform-timeout'; $again.Code | Should -Be 'si-flow-1220'
+        $run = Send-StepRun $f
+        $run.ErrorClass | Should -Be 'platform-timeout'
+        @($run.Reports | ForEach-Object Code) | Should -Be @('si-flow-1220')
+        @($run.Reports)[0].CauseClass | Should -Be 'too-large'
+    }
+    It 'path g for a step (switch ON): a step whose log names graph-403 carries the generic permission code si-flow-1211 (one item); switch OFF: none' {
+        @((Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'identity') -LogLines $script:IdentityLog)).Reports | Where-Object { $_ }).Count | Should -Be 0 -Because 'R1: off by default'
+        $c = Get-SIUplinkCausesContract; $was = $c.SendRunGenericCodes; $c.SendRunGenericCodes = $true
+        try {
+            $run = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'identity') -LogLines $script:IdentityLog)
+            $run.ErrorClass | Should -Be 'graph-403'
+            @($run.Reports | ForEach-Object Code) | Should -Be @('si-flow-1211')
+            @($run.Reports)[0].Detail | Should -Match 'Graph refused'
+        } finally { $c.SendRunGenericCodes = $was }
+    }
+    It '3.1.83 live case: Risk Analysis Detailed died at its mail pre-flight -> the run report carries class config-missing and code si-mail-1105 (customer), never unknown' {
+        $log = @('[INFO] risk-analysis: starting (Detailed)',
+                 '[ERROR] risk-analysis: MAIL PRE-FLIGHT FAILED -- $global:Report_SendMail is true and SI_Mail_Mode is sharedMailbox, but: no shared mailbox is configured (SI_Mail_From) -- run setup\Set-SIMail.ps1 or Settings > E-mail > Set up mail.')
+        $f = Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'caj-si-risk-analysis-detailed') -LogLines $log
+        $f.ErrorClass | Should -Be 'config-missing'
+        $sc = Get-SIJobFlowStepCode -Step (New-FailedStep -Job 'caj-si-risk-analysis-detailed') -LogLines $log
+        $sc.Code | Should -Be 'si-mail-1105'; $sc.Class | Should -Be 'customer-config'
+        $run = Send-StepRun $f
+        $run.FailedStep | Should -Be 'risk-analysis-detailed'
+        $run.ErrorClass | Should -Be 'config-missing'
+        $run.FixKind | Should -Be 'customer-config'
+        $run.ErrorText | Should -Match '^si-mail-1105: ' -Because 'the code reaches the fix request too: first in the text'
+        @($run.Reports | ForEach-Object Code) | Should -Be @('si-mail-1105')
+        @($run.Reports)[0].CauseClass | Should -Be 'customer-config'
+        @($run.Reports)[0].Action | Should -Be 'customer'
+        # the step code is the run report's: the same for the other step failures
+        (Get-SIJobFlowStepCode -Step (New-FailedStep) -LogLines $null).Code | Should -Be 'si-flow-1208'
+        (Get-SIJobFlowStepCode -Step (New-FailedStep -Job 'identity') -LogLines $script:IdentityLog).Code | Should -Be '' -Because 'graph-403 has no code of its own while the generic codes are off'
+    }
+    It 'the heartbeat''s step code is the run report''s: the SAME failed step through both paths -> <Want>' -ForEach @(
+        @{ Want = 'si-flow-1208'; Job = 'caj-si-asset-correlation'; Cls = 'job-failed'; Err = 'the execution ended failed'; Log = $null }
+        @{ Want = 'si-flow-1209'; Job = 'caj-si-asset-correlation'; Cls = 'job-failed'; Err = 'the execution ended failed'; Log = @('[ERROR] asset-correlation: Exception of type ''System.OutOfMemoryException'' was thrown.') }
+        @{ Want = 'si-flow-1210'; Job = 'caj-si-endpoint'; Cls = 'never-started'; Err = 'the step''s container did not start (an Azure platform problem), also not when it was started again (2 attempts) -- see the job''s executions in Operations > Jobs'; Log = $null }
+        @{ Want = 'si-flow-1220'; Job = 'caj-si-identity'; Cls = 'job-failed'; Err = 'the execution ended failed after 239 minutes -- it ran until its job''s own run limit (240 minutes). Every update gives every step''s job the longest run limit Azure takes'; Log = $null }
+        @{ Want = 'si-mail-1105'; Job = 'caj-si-risk-analysis-detailed'; Cls = 'job-failed'; Err = 'the execution ended failed'; Log = @('[ERROR] risk-analysis: MAIL PRE-FLIGHT FAILED -- $global:Report_SendMail is true and SI_Mail_Mode is sharedMailbox, but: no shared mailbox is configured (SI_Mail_From).') }
+    ) {
+        $st = New-FailedStep -Job $Job -Class $Cls -Err $Err
+        # the run report's path: the runner's step failure (Invoke-SIJobFlowRun.ps1 wiring) -> Send-SITelemetryRunEnd's code order
+        $run = Send-StepRun (Get-SIJobFlowStepFailure -Step $st -LogLines $Log)
+        $reportCode = [string](@($run.Reports | Where-Object { $_ })[0].Code)
+        # the heartbeat's path
+        $sc = Get-SIJobFlowStepCode -Step $st -LogLines $Log
+        $sc.Code | Should -BeExactly $Want
+        $reportCode | Should -BeExactly $sc.Code -Because 'the heartbeat step carries the run report''s own code'
+        @($run.Reports)[0].CauseClass | Should -BeExactly $sc.Class
+    }
+    It 'with no start again (SI_FLOW_START_RETRIES = 0, one attempt) the gave-up text claims no second start; it is still si-flow-1210' {
+        $t1 = Get-SIJobFlowRetryText -Kind gave-up -Attempts 1
+        $t1 | Should -Not -Match 'started again \('
+        $t1 | Should -Match 'not started again in this run'
+        Get-SIJobFlowRetryText -Kind gave-up -Attempts 2 | Should -Match 'also not when it was started again \(2 attempts\)'
+        (Get-SIJobFlowStepFailure -Step (New-FailedStep -Class 'never-started' -Err $t1) -LogLines $null).Code | Should -Be 'si-flow-1210'
+    }
+    It 'the runner wires the code: FailureCode goes on the run context from the step''s Code (Invoke-SIJobFlowRun.ps1)' {
+        $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
+        $m = [regex]::Match($src, '(?s)\$pipeFail = Get-SIJobFlowStepFailure -Step \$pipeBad\[0\].*?\$pipeStepLine = ')
+        $m.Success | Should -BeTrue
+        $m.Value | Should -Match ([regex]::Escape('$pipeFail.PSObject.Properties[''Code'']'))
+        $m.Value | Should -Match ([regex]::Escape('$pipeCtx | Add-Member -NotePropertyName FailureCode -NotePropertyValue ([string]$pipeFail.Code) -Force'))
+    }
+}
+
 Describe 'never an empty text' {
     BeforeEach { $global:SI_TelemetryHalted = $false; $global:SI_TelemetryWarned = $false; $global:SI_Telemetry_Enabled = $null }
     It 'an empty error text falls back to the run''s last log lines (its first error lines)' {

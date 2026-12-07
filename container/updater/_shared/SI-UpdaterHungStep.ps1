@@ -226,7 +226,7 @@ function Stop-SIUpdaterHungExecution {
        serialises it). A body-less POST is answered HTTP 415 and stops nothing (Invardia fleet check 2026-12-05, proven live at EPS
        and PIM; framework ACA-STUCK-RUN-1). #>
     param([Parameter(Mandatory)][string]$JobsPath, [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][string]$Execution)
-    Invoke-SIUpdaterArm -Method POST -Path ('{0}/caj-si-{1}/executions/{2}/stop' -f $JobsPath, $Key, $Execution) -ApiVersion '2024-03-01' -Body @{}
+    Invoke-SIUpdaterArm -Method POST -Path ('{0}/caj-si-{1}/executions/{2}/stop' -f $JobsPath, $Key, $Execution) -ApiVersion '2025-07-01' -Body @{}
 }
 
 function Get-SIUpdaterWorkspaceResourceId {
@@ -277,7 +277,7 @@ function Invoke-SIUpdaterHungStepGate {
                         $v = if ($rows[0] -is [System.Collections.IDictionary]) { $rows[0]['LastUtc'] } else { $rows[0].LastUtc }
                         if ($v -is [DBNull]) { $null } else { $v } } } else { $null }) `
             -Stop { param($k, $x) Stop-SIUpdaterHungExecution -JobsPath $hgJobs -Key $k -Execution $x } `
-            -ReadStatus { param($k, $x) $e = Invoke-SIUpdaterArm -Path ('{0}/caj-si-{1}/executions/{2}' -f $hgJobs, $k, $x) -ApiVersion '2024-03-01' -AllowNotFound; if ($e) { [string]$e.properties.status } else { 'Gone' } } `
+            -ReadStatus { param($k, $x) $e = Invoke-SIUpdaterArm -Path ('{0}/caj-si-{1}/executions/{2}' -f $hgJobs, $k, $x) -ApiVersion '2025-07-01' -AllowNotFound; if ($e) { [string]$e.properties.status } else { 'Gone' } } `
             -Log { param($l, $m) Write-UpdLog $(if ($l -eq 'WARN') { 'WARNING: ' + $m } else { $m }) } `
             -Alert { param($ev) if (Get-Command -Name Send-SIExecutionStoppedAlert -ErrorAction SilentlyContinue) { $null = Send-SIExecutionStoppedAlert -Event $ev } }
     } catch { Write-UpdLog ('whether a step of the run is hung could not be read ({0}) -- the update waits, as before' -f $_.Exception.Message); $null }

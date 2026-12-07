@@ -36,8 +36,10 @@ $script:SIJobRequestsUpdate = [ordered]@{
     AuthApi    = '2022-04-01'
 }
 
-# THE one line said when the web app's right is missing and could not be given here (Invardia decision 2026-11-25; never reworded)
-$script:SIJobRequestsNeedRightLine = "Run now / Stop / schedule changes / template release / mail send-now from the web app need one more right: ask your admin to re-run the Invardia Support app setup script, Setup level (it gives the web app 'Storage Queue Data Message Sender' on the queue si-job-requests only). Until then these buttons work as before."
+# THE one line said when the web app's right is missing and THIS update's own grant was refused (3.1.83 #1566: plain and
+# true -- no Support-app step that does not exist, no "work as before"). Its first sentence is the web app's
+# (JobRules.NeedsQueueRight); the second says what is true here: this update tried and could not, the next one tries again.
+$script:SIJobRequestsNeedRightLine = "The web app can't send job requests yet (Run now, Stop, schedule changes, template release, mail send-now): it is missing its right on the job request queue. The next update tries again to give it that right; if this message stays, ask your support partner."
 
 function Get-SIJobRequestsUpdateContract { $script:SIJobRequestsUpdate }
 
@@ -178,8 +180,9 @@ function Invoke-SIJobRequestsConverge {
             try { $null = & $Arm 'PUT' $aPath ([ordered]@{ properties = [ordered]@{ roleDefinitionId = $roleDef; principalId = $p; principalType = 'ServicePrincipal' } }) }
             catch {
                 $res.Role = 'refused'
-                # Invardia 2026-11-25: at a customer the updater's condition does not cover this role -- the Invardia Support app gives it
-                # (the customer's admin re-runs its setup script at the Setup level); every run checks again and turns the switch on once it is there
+                # Invardia 2026-11-25: at a customer the updater's condition may not cover this role -- then the support partner
+                # gives it; every run checks again and turns the switch on once it is there (3.1.83 #1566: the line names no
+                # Support-app step that does not exist)
                 & $say 'note' $script:SIJobRequestsNeedRightLine
                 & $setRow ''; $res.State = 'off'; return (& $done)
             }

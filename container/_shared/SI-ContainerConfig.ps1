@@ -321,7 +321,7 @@ function Get-SIContainerEngineDefaultsPath {
 # ---------------------------------------------------------------------------------------------------------------------
 $script:SICatalogDefaultNotApplied = [ordered]@{
     # not set = inferred from the SMTP credentials (anonymous relay when there are none); a stored false = authenticated.
-    # The catalog's false would turn a mail without credentials into a refused SMTP pre-flight -- so it stays unset.
+    # The catalog's false would turn a mail without credentials into a mail that is not sent (mail not set up) -- so it stays unset.
     'Mail_SendAnonymous' = 'not set means: inferred from the SMTP credentials'
 }
 
@@ -1805,7 +1805,7 @@ function Get-SIContainerRaMailPlan {
         Mail is wanted when any send switch is true -- the per-mode ones (RiskAnalysis_Summary_SendMail /
         RiskAnalysis_Detailed_SendMail, and their legacy Mail_SecurityInsight_* names) or the global SendMail.
         Authenticated SMTP (Mail_SendAnonymous not true) needs the password, which never travels as a plain setting:
-        without it the Risk Analysis engine refuses to start ("SMTP PRE-FLIGHT FAILED").
+        without it Risk Analysis builds its reports but does not mail them (3.1.83: one warning + si-mail-1105, never a failed step).
         Returns @{ Wanted; NeedsPassword }.
     #>
     param([hashtable]$Globals = @{})

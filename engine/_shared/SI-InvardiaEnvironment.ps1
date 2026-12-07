@@ -78,15 +78,17 @@ function ConvertFrom-SIInvardiaEnvironment {
 }
 
 function New-SIInvardiaEnvironmentStateValue {
-    <# PURE. The cfg.InstallState 'InvardiaEnvironment' value: { name, id, kind, readUtc } -- at most 400 characters (kind, then
-       id are dropped first, then the name is shortened). #>
+    <# PURE. The cfg.InstallState 'InvardiaEnvironment' value: { name, id, kind, readUtc } -- at most 400 characters (displayName,
+       tenantId, kind, then id are dropped first, then the name is shortened). #>
     param([Parameter(Mandatory)]$Environment, [Parameter(Mandatory)][datetime]$ReadUtc)
     $opt = { param($n) if ($Environment.PSObject.Properties[$n] -and "$($Environment.$n)") { [string]$Environment.$n } else { $null } }
     $o = [ordered]@{ name = [string]$Environment.Name; id = (& $opt 'Id'); kind = (& $opt 'Kind')
                      handle = (& $opt 'Handle'); tenantId = (& $opt 'TenantId'); displayName = (& $opt 'DisplayName')
                      readUtc = $ReadUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
-    # what a mail needs most stays longest: the handle, then the kind (#1211 MAIL-ENV)
-    foreach ($drop in @('', 'displayName', 'id', 'tenantId', 'kind')) {
+    # what a mail needs most stays longest: the handle, then the kind (#1211 MAIL-ENV) -- and the id longest of all after the
+    # name (3.1.83 review: the id is the portal link's and the run end's "known id"; a row without it is written over by the
+    # run end's mark, Get-SIInvardiaEnvironmentIdFromValue), so it is dropped AFTER the kind
+    foreach ($drop in @('', 'displayName', 'tenantId', 'kind', 'id')) {
         if ($drop) { $o[$drop] = $null }
         $v = $o | ConvertTo-Json -Compress
         if ($v.Length -le 400) { return $v }

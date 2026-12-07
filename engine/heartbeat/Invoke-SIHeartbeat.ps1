@@ -86,8 +86,11 @@ try {
 # Invardia 2026-11-20 (OPEN-01): THE EXTRA HEARTBEAT -- the support grant job started this execution right after a grant opened
 # or closed (SI_HEARTBEAT_EXTRA = support-access): the heartbeat goes at once, outside the half hour's claim, so the change of
 # SupportAccess lands within a minute. Nothing else of the tick runs in it (the regular ticks keep their own schedule).
-$extra = ("$([Environment]::GetEnvironmentVariable('SI_HEARTBEAT_EXTRA'))".Trim().ToLowerInvariant() -eq 'support-access')
-$r = Send-SIHeartbeatTick -RunStore $runStore -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra:$extra
+# #1567 HB-EDGE-1 (framework HEARTBEAT-FIELDS): the pipeline runner starts this execution the same way when a run STARTS
+# (SI_HEARTBEAT_EXTRA = run-start) and when it ENDS (run-end) -- the same full heartbeat, at once, outside the half hour's claim.
+$extraWhy = "$([Environment]::GetEnvironmentVariable('SI_HEARTBEAT_EXTRA'))".Trim().ToLowerInvariant()
+$extra = ($extraWhy -in @('support-access', 'run-start', 'run-end'))
+$r = Send-SIHeartbeatTick -RunStore $runStore -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra:$extra -ExtraReason $(if ($extra) { $extraWhy } else { '' })
 # ONE plain line per tick (live 2026-10-16: a tick that sent nothing must never be silent): what happened, the endpoint's
 # host, the mode, Invardia's answer or the error, and which optional fields rode along (Get-SIHeartbeatTickLine)
 & $say $(if ($r.Status -in @('failed', 'error')) { 'WARN' } else { 'INFO' }) ('Invardia support link: {0}' -f $(if ("$($r.Reason)".StartsWith("$($r.Status)")) { $r.Reason } else { '{0} -- {1}' -f $r.Status, $r.Reason }))

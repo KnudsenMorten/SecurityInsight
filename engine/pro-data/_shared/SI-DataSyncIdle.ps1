@@ -463,8 +463,8 @@ DECLARE @passAt datetime2(0) = TRY_CONVERT(datetime2(0), REPLACE(NULLIF(@Since, 
 DECLARE @at datetime2(0) = (SELECT TOP (1) UpdatedAt FROM cfg.InstallState WHERE Name = N'$($script:SIDataIdle.StopName)');
 IF @at IS NULL OR @passAt IS NULL OR @at < @passAt
 BEGIN
-    UPDATE cfg.InstallState SET Value = LEFT(@Why, 400), UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'$($script:SIDataIdle.StopName)';
-    IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'$($script:SIDataIdle.StopName)', LEFT(@Why, 400), LEFT(@By, 256));
+    UPDATE cfg.InstallState SET Value = @Why, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'$($script:SIDataIdle.StopName)';
+    IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'$($script:SIDataIdle.StopName)', @Why, LEFT(@By, 256));
     SET @at = (SELECT TOP (1) UpdatedAt FROM cfg.InstallState WHERE Name = N'$($script:SIDataIdle.StopName)');
 END
 SELECT @at;
@@ -752,7 +752,9 @@ function Invoke-SIDataIdleConnectorRetention {
     if (-not (Get-Command -Name Invoke-SIConnectorChangeRetention -ErrorAction SilentlyContinue)) { return $null }
     $ci = $(if ($SettingsInvoke) { $SettingsInvoke } else { $Invoke })
     $dl = $(if ($null -ne $DeadlineUtc) { ([datetime]$DeadlineUtc).ToUniversalTime() } else { [datetime]::MaxValue })
-    $pace = $(if (Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue) { { param($ms) $null = Invoke-SISqlPacing -Invoke $ci -LastBatchMs ([long]$ms) -Housekeeping -DeadlineUtc $dl }.GetNewClosure() } else { $null })
+    # (the closure cannot see a dot-sourced function: the function is captured first and called through the variable)
+    $paceFn = ${function:Invoke-SISqlPacing}
+    $pace = $(if ($paceFn) { { param($ms) $null = & $paceFn -Invoke $ci -LastBatchMs ([long]$ms) -Housekeeping -DeadlineUtc $dl }.GetNewClosure() } else { $null })
     $cr = Invoke-SIConnectorChangeRetention -Store ([pscustomobject]@{ Invoke = $ci }) -Log $Log -StopNow $StopNow -Pace $pace
     if ($cr.Finished) {
         try { $null = & $ci (Get-SIConnectorRetentionIdleDoneSql) @{} 'nonquery' }
@@ -1069,6 +1071,10 @@ function Invoke-SIDataSyncIdle {
             if (-not ($Settings -and $Settings.PSObject.Properties['RetentionDays'] -and $Settings.PSObject.Properties['LookbackDays']) -or -not (Get-Command -Name Invoke-SIDataRetention -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Rows = 0L; Done = $true } }
             $x = Invoke-SIDataRetention -Invoke $Invoke -RetentionDays ([int]$Settings.RetentionDays) -LookbackDays ([int]$Settings.LookbackDays) -StopNow $siIdleStopNow
             if ([int]$x.Collections -gt 0) { $res.Changed = $true; & $info ("retention   : {0} collection(s) past {1} day(s) removed in idle time ({2:N0} finding row(s))" -f $x.Collections, $Settings.RetentionDays, $x.Findings) }
+            # 3.1.83: SQL Server refused a delete beside an index build paused between two idle windows -- the rows stay
+            if ($x.PSObject.Properties['Paused'] -and $x.Paused) { & $info ("retention   : the removal stopped beside {0} -- the rows past retention stay and the next pass goes on with them" -f $x.Paused) }
+            # (scoped review) a load that waits beside a paused index build is never removed as a stale load -- named once it is older than the look-back
+            foreach ($dk in @(@(if ($x.PSObject.Properties['DeferredKept']) { $x.DeferredKept }) | Where-Object { $_ })) { & $warn ([string]::Format([Globalization.CultureInfo]::InvariantCulture, "retention   : the collection of {0:yyyy-MM-dd HH:mm} UTC has waited since {1} for a removal beside a paused index build -- older than the look-back, it is KEPT until it is loaded or removed by hand", $dk.CollectionTime, $dk.Since)) }
             [pscustomobject]@{ Rows = [long]$x.Findings; Done = (-not (& $stop)) }
         }
         $null = & $unit 'summary retention' {
@@ -1104,6 +1110,8 @@ function Invoke-SIDataSyncIdle {
             if (-not $Settings -or -not (Get-Command -Name Invoke-SIDataAssetPropertiesPrune -ErrorAction SilentlyContinue)) { return $null }
             $apDays = 3; if ($Settings -and $Settings.PSObject.Properties['AssetPropertiesRetentionDays'] -and [int]$Settings.AssetPropertiesRetentionDays -ge 1) { $apDays = [int]$Settings.AssetPropertiesRetentionDays }
             $x = Invoke-SIDataAssetPropertiesPrune -Invoke $Invoke -RetentionDays $apDays
+            # 3.1.83 review round 2: SQL Server refused a removal beside an index build paused between two idle windows -- the rows stay
+            if ($x.PSObject.Properties['Paused'] -and $x.Paused) { & $info ("asset data  : the removal stopped beside {0} -- the metadata past retention stays and the next pass goes on with it" -f $x.Paused) }
             [pscustomobject]@{ Rows = [long]$x.MetadataRows }
         }
         $null = & $unit 'summary risk parts' {

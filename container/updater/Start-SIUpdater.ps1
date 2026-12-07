@@ -1928,7 +1928,12 @@ function Invoke-SIUpdaterWebGraphRolesAfter {
         $appId = Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/containerApps/' + $webName)
         if (-not $Record -and $Store -and (Get-Command -Name Save-SIUpdaterWebSignInClientId -ErrorAction SilentlyContinue)) {
             $st = $Store
-            $Record = { param($a) Save-SIUpdaterWebSignInClientId -Arm $a.Arm -WebAppId $a.WebAppId -Save { param($v) Save-SIUpdaterInstallStateValue -Store $st -Name 'WebSignInClientId' -Value $v }.GetNewClosure() -SaveLookup { param($v) Save-SIUpdaterInstallStateValue -Store $st -Name 'WebGraphLookup' -Value $v }.GetNewClosure() }.GetNewClosure()
+            # (the closures cannot see dot-sourced functions: both are captured first and called through the variables; the two
+            # save blocks are made here, not inside the record's closure, so they close over $saveVal and $st of this scope)
+            $saveCid = ${function:Save-SIUpdaterWebSignInClientId}; $saveVal = ${function:Save-SIUpdaterInstallStateValue}
+            $saveId = { param($v) & $saveVal -Store $st -Name 'WebSignInClientId' -Value $v }.GetNewClosure()
+            $saveLookup = { param($v) & $saveVal -Store $st -Name 'WebGraphLookup' -Value $v }.GetNewClosure()
+            $Record = { param($a) & $saveCid -Arm $a.Arm -WebAppId $a.WebAppId -Save $saveId -SaveLookup $saveLookup }.GetNewClosure()
         }
         if ($Record) { try { $rl = & $Record @{ Arm = $Arm; WebAppId = $appId }; if ($rl -and "$($rl.Line)".Trim()) { Write-UpdLog "$($rl.Line)" } } catch { } }
         # the scoped review (PIM's -UpdaterObjectId): the updater's OWN principal, from its client id -- the web identity being

@@ -27,7 +27,7 @@
     A force NEVER overrides the customer's updates-off switch. A hold is released on every way out. PS 5.1 and 7. No module.
 #>
 
-$script:SIUpdaterForce = @{ ArmApi = '2025-07-01'; StopApi = '2024-03-01'; PollSeconds = 30; StartedBy = 'caj-si-image-check'
+$script:SIUpdaterForce = @{ ArmApi = '2025-07-01'; StopApi = '2025-07-01'; PollSeconds = 30; StartedBy = 'caj-si-image-check'
     # the heartbeat's update-now signal reader: the image's copy under /si, else this checkout's
     SignalFiles = @('/si/engine/_shared/SI-UpdateNowSignal.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', '_shared', 'SI-UpdateNowSignal.ps1')) }
 

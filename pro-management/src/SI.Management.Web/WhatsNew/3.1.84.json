@@ -1,0 +1,21 @@
+{
+  "version": "3.1.84",
+  "date": "2026-12-07",
+  "type": "fix-only",
+  "summary": "Inactive accounts lists only accounts proven inactive, a deleted asset is retired at once, and the daily data check reads Defender for Cloud the way the collection does.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Only provably inactive users and guests are listed",
+      "text": "A recent sign-in from any source proves an account active: Entra ID, or Defender for Identity's on-premises logons (30 days), also for on-premises-only accounts unless excluded. Accounts no source can decide are counted in the run log, not listed."
+    },
+    {
+      "title": "A deleted asset is retired at once",
+      "text": "When Azure proves a resource deleted, Defender for Cloud still listing it no longer keeps it active. When Azure, Entra ID or Intune proves an asset deleted, a device sighting from before the deletion no longer keeps it active."
+    },
+    {
+      "title": "Data health and Defender for Cloud",
+      "text": "The daily data check reads Defender for Cloud the way the collection does, so it no longer reports the source empty when one of Microsoft's read paths returns nothing."
+    }
+  ]
+}

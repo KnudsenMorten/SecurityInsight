@@ -2,7 +2,7 @@
   "$comment": "Field mapping for provider 'eg': SI field <- provider source path(s) + normalisation. Template kind: field-mapping. Source paths are dot paths into the provider object the collector builds (objects below); [*] walks an array; several sources = the first non-empty one unless combine says otherwise. Customer overrides: mappings/eg.custom.json, per (field, recordTypes).",
   "kind": "field-mapping",
   "provider": "eg",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Exposure Graph (advanced hunting ExposureGraphNodes): one record per node; the node's EntityIds carry the other providers' ids. Identity nodes follow the v2.2 rule, extended for on-prem AD (operator 2026-10-09): a node with an Entra object id is a record that enriches its Entra object; a node with no Entra id but an on-prem AD identity (a domain SID, an AD account name, AD critical groups or an admin count) is kept as an AD identity record linked by SID; any other node is dropped. SIEntityIds holds the ids the identity fetch resolved.",
   "objects": [
     {
@@ -44,7 +44,8 @@
         ]
       },
       "parts": {
-        "node": "ExposureGraphNodes row"
+        "node": "ExposureGraphNodes row",
+        "logon": "an on-premises AD user with no Entra object id: Defender for Identity's last AD logon in 30 days, summarised per AccountSid in the logon hunting query and matched by SID (discovery/Get-SIEntraContext.ps1): OnPremLastLogon. Only while SI_Identity_SkipNeverSyncedAd is off."
       },
       "key": "node.NodeId",
       "timestamp": "node.NodeProperties.rawData.lastSeen"
@@ -292,6 +293,19 @@
         "select:type=SecurityIdentifier:id",
         "upper"
       ]
+    },
+    {
+      "field": "si_onprem_last_logon",
+      "recordTypes": [
+        "user"
+      ],
+      "sources": [
+        "logon.OnPremLastLogon"
+      ],
+      "normalize": [
+        "datetime_utc"
+      ],
+      "verify": true
     },
     {
       "field": "ad_object_guid",

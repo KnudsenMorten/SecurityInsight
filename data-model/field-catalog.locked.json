@@ -9401,13 +9401,14 @@
       "resolution": {
         "policy": "authority",
         "authority": [
-          "mdi"
+          "mdi",
+          "eg"
         ],
         "staleDays": 30
       },
       "defaultVisible": false,
       "pii": false,
-      "description": "The last successful Active Directory logon Defender for Identity saw in the last 30 days."
+      "description": "The last successful Active Directory logon Defender for Identity saw in the last 30 days. An account with no Entra object id (an on-premises AD account the Exposure Graph lists) gets it on its Exposure Graph record, matched by SID -- only while SI_Identity_SkipNeverSyncedAd is off."
     },
     {
       "name": "si_cleartext_ldap",

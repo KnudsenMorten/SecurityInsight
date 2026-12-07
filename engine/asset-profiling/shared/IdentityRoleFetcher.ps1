@@ -2884,6 +2884,11 @@ function Get-SIExposureGraphIdentities {
     $userSkipKql = ''
     if ($scopeOn -and $scopeNeverSynced -eq 'SI_Identity_SkipNeverSyncedAd') { $userSkipKql = Get-SIEgNeverSyncedSkipKql -CriticalGroups $scopeCritical -AnyEnabledState }
     elseif ($scopeOn -and $scopeNeverSynced -eq 'SI_Identity_SkipNeverSyncedDisabledAd') { $userSkipKql = Get-SIEgNeverSyncedSkipKql -CriticalGroups $scopeCritical }
+    # THE AD-ONLY USERS BY SID (owner 2026-12-07): SID -> NodeId of each kept user node with no Entra object id, so the
+    # AD-only Defender for Identity logon read (Get-SIEntraContext.ps1, its own call) can carry their last AD logon to their
+    # record. Built ONLY while SI_Identity_SkipNeverSyncedAd is off: on, nothing here is built and that read is not made.
+    $global:SIEgAdOnlyUserBySid = $null
+    if ($egCaptureRecords -and $scopeNeverSynced -ne 'SI_Identity_SkipNeverSyncedAd') { $global:SIEgAdOnlyUserBySid = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase) }
     $notFetchedTotal = 0L
     $skipNoProps = 0; $skipNoOid = 0; $kept = 0; $adKept = 0; $dropped = 0; $rowsTotal = 0; $sampleRowKeys = ''
     $perLabelTotal = @{}; $perLabelKept = @{}; $perLabelSkipNoOid = @{}; $perLabelAdKept = @{}
@@ -2975,6 +2980,7 @@ function Get-SIExposureGraphIdentities {
                         $egNode | Add-Member -NotePropertyName 'SIEntityIds' -NotePropertyValue (ConvertTo-SIEgResolvedIds -EntityIds $entityIds -AadObjectId $null -Sid $sid) -Force
                         $egNode | Add-Member -NotePropertyName 'SIIdentitySource' -NotePropertyValue 'ad' -Force
                         Add-SIRecordPartFromSource -SourceSystem 'exposure-graph' -Object $egNode
+                        if ($null -ne $global:SIEgAdOnlyUserBySid -and $nodeLabel -eq 'user' -and $sid -and $row.NodeId) { $global:SIEgAdOnlyUserBySid[[string]$sid] = [string]$row.NodeId }
                     }
                     continue
                 }

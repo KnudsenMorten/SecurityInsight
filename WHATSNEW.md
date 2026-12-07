@@ -1,5 +1,19 @@
 # What's new in SecurityInsight
 
+## 3.1.84 · 2026-12-07 · Fix-only
+
+Inactive accounts lists only accounts proven inactive, a deleted asset is retired at once, and the daily data check reads Defender for Cloud the way the collection does.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Only provably inactive users and guests are listed** - A recent sign-in from any source proves an account active: Entra ID, or Defender for Identity's on-premises logons (30 days), also for on-premises-only accounts unless excluded. Accounts no source can decide are counted in the run log, not listed.
+- **A deleted asset is retired at once** - When Azure proves a resource deleted, Defender for Cloud still listing it no longer keeps it active. When Azure, Entra ID or Intune proves an asset deleted, a device sighting from before the deletion no longer keeps it active.
+- **Data health and Defender for Cloud** - The daily data check reads Defender for Cloud the way the collection does, so it no longer reports the source empty when one of Microsoft's read paths returns nothing.
+
 ## 3.1.83 · 2026-12-07 · Feature update
 
 Mail that is not set up never stops the reports, a report whose source your tenant does not have is not a failed report, a short read of devices is never taken as devices removed, and an installation keeps its update ring.

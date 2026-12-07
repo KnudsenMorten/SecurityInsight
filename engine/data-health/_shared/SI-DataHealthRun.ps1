@@ -12,7 +12,11 @@
                 lower-case); Name; Created; Modified; Values = @{ <source field> = value } } -- or @{ Rows; Failed = the keys
                 whose read failed }. A key the source does not answer for (deleted since) is simply not in the rows.
         AdjustProducer (optional) = { param([long]$Count) } -> the producer's count in the collection's scope (Entra apps:
-                Microsoft's own service principals off unless SI_IncludeFirstPartySpns). }
+                Microsoft's own service principals off unless SI_IncludeFirstPartySpns).
+        SampleWhenCountEmpty (optional, 3.1.84) = $true -> the source's own count can answer short (Defender for Cloud:
+                Resource Graph no longer answers for some subscriptions); a 0 from it while the collection holds records
+                is checked by the by-id read of the sample -- records found there = the count is not used, the fields are
+                judged (Get-SIDataHealthSourceJudgement -CountShort); none found = the source is empty (anomalous, as before). }
     A source whose count or sample cannot be read (a throw), or one left out, is NOT CHECKED with the reason -- never "ok".
     -SampleSize: how many stored records per source are read by id (default 50, Get-SIDataHealthSampleSize); also the
     devices of check (b).
@@ -96,8 +100,13 @@ function Invoke-SIDataHealthCycle {
                 continue
             }
             # THE SAMPLE: a fixed number of the newest collection's records, read by id from the source
-            $cmp = $null; $whole = $false; $failedN = 0; $goneN = 0; $keys = @()
-            if ($count -gt 0) {
+            $cmp = $null; $whole = $false; $failedN = 0; $goneN = 0; $keys = @(); $present = @()
+            # 3.1.84: a source whose own count can answer short (-Sources.<id>.SampleWhenCountEmpty -- Defender for Cloud: Resource
+            # Graph no longer answers for some subscriptions, the collection read them from the assessments API) is still read by
+            # id when that count says 0 while the collection holds records: the by-id read asks both paths, and only when it too
+            # finds none of the sampled records is the source empty (the rule before)
+            $sampleOnEmpty = [bool]((Get-SIDataHealthItem $seam 'SampleWhenCountEmpty') -and $countFrom -ne 'the collection''s own count' -and $storedCount -gt 0)
+            if ($count -gt 0 -or ($count -eq 0 -and $sampleOnEmpty)) {
                 $script:dhSeedN++
                 $sd = & $nextSeed; if ($null -eq $sd) { $sd = (New-Object System.Random).Next() }
                 $size = Get-SIDataHealthSampleSize -Count ([Math]::Max($storedCount, 1L)) -Size $SampleSize
@@ -118,9 +127,12 @@ function Invoke-SIDataHealthCycle {
                 # every stored record read, none failed: the rule before applies whole (one sum)
                 $whole = [bool]($keys.Count -ge $storedCount -and $failedN -eq 0)
             }
+            # the count said empty, the by-id read found sampled records there: that count answered short -- not used
+            $countShort = [bool]($count -eq 0 -and $sampleOnEmpty -and @($present).Count -gt 0)
             $j = Get-SIDataHealthSourceJudgement -SourceCount $count -StoredCount $storedCount -Compare $cmp -Whole:$whole -Margin $m `
                      -Gone $goneN -Asked ([Math]::Max(0, $keys.Count - $failedN)) -CountIsNow:($countFrom -ne 'the collection''s own count') `
-                     -MissingWarnOnly:([bool]($s.PSObject.Properties['CountMissingWarnOnly'] -and $s.CountMissingWarnOnly) -and $countFrom -ne 'the collection''s own count')
+                     -MissingWarnOnly:([bool]($s.PSObject.Properties['CountMissingWarnOnly'] -and $s.CountMissingWarnOnly) -and $countFrom -ne 'the collection''s own count') `
+                     -CountShort:$countShort
             $why = $j.Why
             if ($count -gt 0 -and $countFrom) { $why = & $joinWhy $why ('counted by {0}' -f $countFrom) }
             if ($failedN -gt 0) { $why = & $joinWhy $why ('{0} of {1} sampled record(s) could not be read from the source and were left out' -f $failedN, $keys.Count) }

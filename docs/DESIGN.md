@@ -2448,6 +2448,13 @@ The correlation decisions in `correlation-decisions.custom.yaml` (never-merge, f
 
 A user that Entra ID lists as deleted (in its deleted items) is not an active identity. Its asset is retired at once and its findings close as "asset deleted in Entra ID", never as fixed; this does not depend on any setting. The asset stays active when another source still sees the identity, or when its Active Directory account is still active. A finding that only the deleted Entra user carried then closes as "report changed". A user restored in Entra ID is listed again and its asset is active again. The run log says how many identities were retired for this reason.
 
+The same holds for an asset a source proves deleted: a device in Entra ID's deleted items, a Delete in Azure Resource Graph's resource changes (a resource moved to another resource group or subscription is not a deletion), or a removal in Intune's audit events (each switched on by its `SI_DeletionProof_*` setting). Its asset is retired at once, its findings close as "asset deleted in <source>", and the reason says which source deleted it. Two kinds of link cannot hold such an asset active:
+
+- a Defender for Cloud link to an Azure resource that Azure proved deleted -- Defender for Cloud mirrors Azure and can keep listing a deleted resource for days, so it is left out of the decision, the way Exposure Graph is left out when another source links the asset;
+- a device link (Defender for Endpoint, Intune, Entra ID, Active Directory) whose source last saw the device before the deletion. The deletion time is the source's own; when it is not known, the last time the deleted record was listed is used instead, the earliest the deletion can have been. A device link whose source saw the device after the deletion keeps the asset active, as does any link with no last-seen time, so a recreated or restored machine is never retired.
+
+The reason names each link that was set aside and why, with dates only. Without a proof of deletion nothing of this applies: an asset that is merely missing waits the not-seen window and its category's grace period as before. The first run after the update re-decides only the assets that already have a proof of deletion (once per installation); no other asset is rebuilt for this rule.
+
 - **The stamp (W10, the root).** The data sync stamps `sidata.Finding.CiLifecycle` from the finding's CI -- the CI id =
   AssetKey, else the CI that carries it as a linked object (`CiLink.NativeId`, primary and newest first; the key figures'
   resolution) -- in FindingId ranges sized from their measured time, BEFORE the collection is marked complete and before any
@@ -3737,6 +3744,40 @@ authority order, V3-DATA-MODEL 2.6) -- so "internet exposed" holds when ANY fres
 | `identity_high_blast_radius` (HighBlastRadius) | Defender for Identity only today |
 
 A provider is added to a factor by mapping its field to the SI field -- never in the factor.
+
+**Last sign-in: evidence of activity wins, unknown is not a finding (owner 2026-12-07).** A synchronised account's last
+sign-in is decided only by Active Directory (#546, field catalog `byOrigin.synced.decidedBy`), and an account with only an
+Exposure Graph record has no origin -- so where no Active Directory source is connected the last sign-in is UNKNOWN
+(`si_unknown_fields`) for those accounts, and the inactivity reports listed them, people who sign in every day among them
+(#690 (27)). Now: (1) a sign-in ANY connected source saw -- the CI's `si_last_sign_in` (Entra, Defender for Identity,
+Active Directory) or Defender for Identity's on-premises logon `si_onprem_last_logon` (now in the reports' asset block) --
+inside the report's window proves the account active, decided or not; (2) an undecided last sign-in with no such sign-in
+is null in `LastSignInDays` and is NOT listed by `Identity_StaleUser_NoLogin180Days` (180 days) or
+`Identity_StaleGuest_NoLogin90Days` (90 days); the CI build counts those accounts and says it once in its run log
+("last sign-in unknown for N account(s) ..." -- `Add-SICiUnknownSignInCount` / `Format-SICiUnknownSignInLine`, next to the
+undecided-factor line); (3) #546 holds: an OLD date on an undecided account is no proof of staleness; a decided cloud-only
+account past the window is listed. `Identity_BreakGlass_Anomaly` keeps its own rule (break-glass must be tested): recent
+evidence counts as a sign-in (`RecentUnexpectedUsage` within 30 days), and an undecided account with no sign-in in 180
+days stays the anomaly `NoSignInDataSource`. Nothing new is collected or queried; the CI and its build version are
+unchanged. The asset block's new column changes every CI-reading report's fingerprint: declared in
+`report-fingerprint-carry.locked.json` (`report-asset-onprem-logon-2026-12-07`, a change-level `restoreText` the carry
+applies to every report), so those reports carry the fingerprint they had and nothing closes as "report changed"; the six
+inactivity reports changed what they list, so their absent findings close as "report changed" once, by design. Tests:
+`SIv3-SignInEvidence`, `SIv3-ReportFingerprintCarry`.
+
+**AD-only accounts' on-premises logon, by SID (owner 2026-12-07).** An on-premises AD account with no Entra object id has
+only an Exposure Graph user record, and the Defender for Identity logon summary (`Get-SIMdiLogonSummaryKql`) was keyed by
+the Entra object id, so its logons were dropped. While `SI_Identity_SkipNeverSyncedAd` is OFF (the default), the Exposure
+Graph identity fetch remembers each AD-only user node it KEEPS by SID (`$global:SIEgAdOnlyUserBySid`, one dictionary insert
+per kept node), and ONE more hunting call, separate from the Entra logon query (which stays exactly as before, with its
+own 100,000-row cap): the last successful AD logon in 30 days of the accounts with an empty AccountObjectId (computer
+accounts, a name ending in $, left out), summarised per AccountSid server-side (one row per such account that logged on),
+with its OWN row cap -- a failure or a cut answer is said in one line and leaves those accounts unknown (not listed,
+counted); it never marks the Entra read complete or incomplete. Each row
+lands as part `logon` on that Exposure Graph user record (`mappings/eg` -> `si_onprem_last_logon`; the field's authority is
+Defender for Identity, then Exposure Graph), so a recent on-premises logon proves the account active as above. An account
+with no logon stays unknown, not listed, counted. While the switch is ON no map is built, the AD-only call is not made,
+and the Entra query and its work are exactly as before (those accounts are left out in the Exposure Graph query itself). Tests: `SIv3-EntraContext`.
 
 **Network ranges.** `internet_exposed` also holds for an address in `internet_exposed_ranges` (DMZ, online landing zones).
 The shipped list is empty; the customer fills it -- Pro: the database setting `SI_InternetExposedRanges` (Settings page);
@@ -13792,7 +13833,13 @@ collection's own count when it recorded one, else the source's cheap count -- Gr
 advanced hunting count of the devices seen in the 30 days before the collection) and a **fixed sample** of the newest
 collection's records read **by id** for the key fields (`-SampleSize`, default 50, all when fewer). Missing = what the
 source's count holds beyond the newest collection; the sample's differing fields are judged against the margin of the sample
-(`Get-SIDataHealthSourceJudgement`). A count or a sample that cannot be read = the source is not checked. The table's
+(`Get-SIDataHealthSourceJudgement`). A count or a sample that cannot be read = the source is not checked. **Since 3.1.84** a
+cheap count that can answer short is not taken as "empty": Defender for Cloud's count is Resource Graph's, and where Microsoft's
+Resource Graph no longer answers for a subscription the collection reads it from the assessments API (and records no count of
+its own). When that count says 0 while the newest collection holds records, the fixed sample is still read by id (Resource
+Graph and the assessments API per sampled resource -- at most the sample size of reads, never a listing); records found there
+= the count is not used and the sampled fields are judged; none found by either path = the source is empty, anomalous as
+before; reads that fail = not checked. The table's
 "Read from the source" column below names what is counted and what the sampled ids are read from.
 
 **It never depends on a finished run.** The verification job is the pipeline's last step, so an install whose runs end earlier

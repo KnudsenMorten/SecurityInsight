@@ -265,11 +265,15 @@ function Get-SIRecordLink {
     if (Test-SIRecordAdAccountAsDevice $Record) { return [pscustomobject]@{ State = 'gone'; Reason = 'an Active Directory computer account, not a device of its own (#1052) -- its facts go to its Defender device when the match is safe' } }
     # the source itself lists this object as deleted (a user in Entra ID's deleted items): positive evidence, not an absence.
     # Not a setting: only whether deleted users are read at all is the customer's choice. A restored user is listed again without it.
+    # DeletedAt (a gone link proven deleted): the source's deletion time; unknown -> the record's last collection time (it was
+    # listed then, gone after) -- the earliest the deletion can be, so a source that saw the asset after it is never set aside
+    # by a guess (Get-SICiLifecycle)
     if (Test-SIRecordDeletedInSource $Record) {
         $delLabel = $p; if ($p -eq 'entra') { $delLabel = 'Entra ID' }
         $delAt = ConvertTo-SIUtcOrNull (Get-SIItemValue $Record 'si_source_deleted_at')
         $delOn = ''; if ($null -ne $delAt) { $delOn = ' on ' + ([datetime]$delAt).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
-        return [pscustomobject]@{ State = 'gone'; Reason = ('deleted in {0}{1} (in its deleted items)' -f $delLabel, $delOn); Deleted = [string]$delLabel }
+        if ($null -eq $delAt) { $delAt = ConvertTo-SIUtcOrNull (Get-SIItemValue $Record 'si_collection_time') }
+        return [pscustomobject]@{ State = 'gone'; Reason = ('deleted in {0}{1} (in its deleted items)' -f $delLabel, $delOn); Deleted = [string]$delLabel; DeletedAt = $delAt }
     }
     $t = ConvertTo-SIUtcOrNull (Get-SIItemValue $Record 'si_collection_time')
     $fl = $null; if ($FeedLatest) { $fl = $FeedLatest[(Get-SIRecordFeed $Record)] }
@@ -295,7 +299,8 @@ function Get-SIRecordLink {
         if ($pk -and $DeletionProof.ContainsKey($pk)) {
             $pr = $DeletionProof[$pk]
             $on = ''; if ($pr.DeletedAt -is [datetime]) { $on = ' on ' + (& $fmt $pr.DeletedAt) }
-            return [pscustomobject]@{ State = 'gone'; Reason = ('deleted in {0}{1} ({2})' -f $pr.Label, $on, $pr.Evidence); Deleted = [string]$pr.Label }
+            $delAt = $t; if ($pr.DeletedAt -is [datetime]) { $delAt = ([datetime]$pr.DeletedAt).ToUniversalTime() }
+            return [pscustomobject]@{ State = 'gone'; Reason = ('deleted in {0}{1} ({2})' -f $pr.Label, $on, $pr.Evidence); Deleted = [string]$pr.Label; DeletedAt = $delAt }
         }
     }
     # a device whose source -- when it last listed it -- had not seen it within the seen window is not seen, whatever the
@@ -545,6 +550,7 @@ function New-SICiDocument {
     $cands = New-Object System.Collections.Generic.List[object]
     $links = New-Object System.Collections.Generic.List[object]
     $adAccounts = New-Object System.Collections.Generic.List[object]
+    $sightings = New-Object System.Collections.Generic.List[object]
     foreach ($r in $Records) {
         $rc = [string](Get-SIItemValue $r 'si_class')
         $rk = Get-SICiClassRank $rc
@@ -561,7 +567,12 @@ function New-SICiDocument {
         # the evidence of a link that is not active (dates only: it changes with the state, never by itself)
         if ($ls.Reason) { $lo | Add-Member -NotePropertyName 'reason' -NotePropertyValue ([string]$ls.Reason) }
         # #1057 the source the object was proven deleted in (Get-SICiLifecycle: retired at once)
-        if ($ls.PSObject.Properties['Deleted'] -and $ls.Deleted) { $lo | Add-Member -NotePropertyName 'deleted' -NotePropertyValue ([string]$ls.Deleted) }
+        if ($ls.PSObject.Properties['Deleted'] -and $ls.Deleted) {
+            $lo | Add-Member -NotePropertyName 'deleted' -NotePropertyValue ([string]$ls.Deleted)
+            # and when (Get-SIRecordLink's DeletedAt): a link whose source last saw the asset before it cannot hold the CI active
+            if ($ls.PSObject.Properties['DeletedAt'] -and $null -ne $ls.DeletedAt) { $lo | Add-Member -NotePropertyName 'deleted_at' -NotePropertyValue ([datetime]$ls.DeletedAt) }
+        }
+        if ($state -eq 'active') { $sightings.Add([pscustomobject]@{ Link = $lo; Record = $r }) }
         $links.Add($lo)
         $cands.Add([pscustomobject]@{ Record = $r; Provider = $p; Key = $key; State = $state })
         if ($p -eq 'eg' -and $state -eq 'active' -and [string](Get-SIItemValue $r 'si_primary_provider') -ieq 'ActiveDirectory') { $adAccounts.Add($lo) }
@@ -571,6 +582,17 @@ function New-SICiDocument {
     # live account never close. Marked only then, so no other CI changes (Get-SICiLifecycle).
     if ($adAccounts.Count -gt 0 -and @($links | Where-Object { $_.PSObject.Properties['deleted'] }).Count -gt 0) {
         foreach ($al in $adAccounts) { $al | Add-Member -NotePropertyName 'ad_account' -NotePropertyValue $true }
+    }
+    # A DELETED ASSET IS NOT HELD ACTIVE BY A SOURCE THAT LAST SAW IT BEFORE THE DELETION (owner 2026-12-07): when a source
+    # proved the asset deleted, an active link whose last seen is its source's own sighting of the asset (a device record,
+    # Get-SIRecordSeenWindowDays -- not an identity or a cloud resource, which their source's listing proves) is marked
+    # 'heartbeat': Get-SICiLifecycle sets it aside unless its source saw the asset after the deletion. Marked only then, so no
+    # other CI changes.
+    if ($sightings.Count -gt 0 -and @($links | Where-Object { $_.PSObject.Properties['deleted'] }).Count -gt 0) {
+        foreach ($sl in $sightings) {
+            if ($sl.Link.PSObject.Properties['ad_account']) { continue }
+            if ((Get-SIRecordSeenWindowDays -Record $sl.Record -SeenWithinDays ([int]$Lifecycle.SeenWithinDays)) -gt 0) { $sl.Link | Add-Member -NotePropertyName 'heartbeat' -NotePropertyValue $true }
+        }
     }
     # primary link per provider: active first, then the newest -- #1052 an AD computer account's link is never the primary
     # one while the provider has another (si_link_eg names the device's own graph node, which the reports join by)

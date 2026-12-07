@@ -47,12 +47,16 @@ Describe 'each reworded state names its cause' {
         $q | Should -Match ([regex]::Escape('iff(_mfaUnknown, "User MFA registration not readable from Entra", "User missing MFA registration")'))
         $q | Should -Match ([regex]::Escape('| where si_mfa_registered == false or _mfaUnknown')) -Because 'the same rows are listed'
     }
-    It '<N> -- no data source for the last sign-in' -ForEach @(
+    # (owner 2026-12-07) the inactivity reports no longer LIST an undecided last sign-in -- unknown is not a finding, the CI
+    # build counts it (SIv3-SignInEvidence) -- so they carry one label and no "no data source" state
+    It '<N> -- one label; an undecided last sign-in is not a row' -ForEach @(
         @{ N = 'Identity_StaleUser_NoLogin180Days_Summary'; T = 'User account inactive for 180+ days' },
         @{ N = 'Identity_StaleUser_NoLogin180Days_Detailed'; T = 'User account inactive for 180+ days' },
         @{ N = 'Identity_StaleGuest_NoLogin90Days_Summary'; T = 'Guest account inactive for 90+ days' },
         @{ N = 'Identity_StaleGuest_NoLogin90Days_Detailed'; T = 'Guest account inactive for 90+ days' }) {
-        (QueryOf $N) | Should -Match ([regex]::Escape(('iff(isnull(LastSignInDays), "{0} - no data source for the last sign-in", "{0}")' -f $T)))
+        $q = QueryOf $N
+        $q | Should -Match ([regex]::Escape(('= "{0}"' -f $T)))
+        $q | Should -Not -Match 'no data source for the last sign-in'
     }
     It '<N> -- the break-glass anomaly NoSignInDataSource, set and compared the same way' -ForEach @(@{ N = 'Identity_BreakGlass_Anomaly_Summary' }, @{ N = 'Identity_BreakGlass_Anomaly_Detailed' }) {
         $q = QueryOf $N

@@ -28,6 +28,9 @@
                      deleted one is RETIRED AT ONCE -- the proof wins over the not-seen / grace-period window
       5. FINDINGS    close as "asset deleted in <source>" (SI-DataCiLifecycle.ps1 and the vulnerability close-loop), never as
                      fixed / remediated
+      6. RE-DECIDE   (2026-12-07) once per install, every proven record is made due, so the CIs built before the rule that a
+                     Defender for Cloud mirror / a sighting from before the deletion no longer holds a deleted asset are
+                     re-decided without a full CI rebuild (Invoke-SIDeletionProofRedecide)
     UNDONE: an object restored (Entra ID keeps deleted items 30 days) is listed again -> its record is active -> the CI is
     reactivated (the lifecycle's own rule) and its proof row is removed.
     PowerShell 5.1: no ?. / ??, no ternary. No Set-StrictMode.
@@ -573,6 +576,52 @@ function Remove-SIDeletionProofAzureMoves {
     $out.ToArray()
 }
 
+function Get-SIDeletionProofRedecideSql {
+    <#
+        THE ONE-TIME RE-DECIDE (2026-12-07): the CI lifecycle rule for a proven deletion changed (a Defender for Cloud mirror
+        or a sighting from before the deletion no longer holds the CI active), and only a CI with a recorded proof can come out
+        different -- so instead of a full rebuild, every record with a proof row (sidata.CiDeletionProof) is made due ONCE per
+        install (NextDueAt = now: its group is rebuilt by the next CI build under the new rule). The marker
+        'DeletionProofRedecideMirrors' in sidata.CiBuildState is written in the same transaction, so a failure marks nothing
+        and the next run tries again. A proof recorded later makes its own record due (Get-SIDeletionProofWriteSql). Answers
+        Marked (records made due; 0 once the marker exists).
+    #>
+    @'
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+IF OBJECT_ID(N'sidata.CiDeletionProof') IS NULL OR OBJECT_ID(N'sidata.CiRecord') IS NULL OR OBJECT_ID(N'sidata.CiBuildState') IS NULL
+   OR COL_LENGTH('sidata.CiRecord', 'NextDueAt') IS NULL
+BEGIN SELECT 0 AS Marked; RETURN; END
+IF EXISTS (SELECT 1 FROM sidata.CiBuildState WHERE Name = N'DeletionProofRedecideMirrors') BEGIN SELECT 0 AS Marked; RETURN; END
+DECLARE @now DATETIME2(3) = SYSUTCDATETIME();
+DECLARE @n INT = 0;
+BEGIN TRAN;
+    INSERT sidata.CiBuildState (Name, Value) SELECT N'DeletionProofRedecideMirrors', CONVERT(NVARCHAR(400), @now, 127)
+    WHERE NOT EXISTS (SELECT 1 FROM sidata.CiBuildState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'DeletionProofRedecideMirrors');
+    IF @@ROWCOUNT = 1
+    BEGIN
+        EXEC sp_executesql N'UPDATE r SET NextDueAt = @t FROM sidata.CiRecord r WHERE r.RecordKey IN (SELECT p.RecordKey FROM sidata.CiDeletionProof p) AND (r.NextDueAt IS NULL OR r.NextDueAt > @t) /* one-statement-ok: only the proven records, a handful per install, once */; SET @c = @@ROWCOUNT;', N'@t DATETIME2(3), @c INT OUTPUT', @t = @now, @c = @n OUTPUT;
+    END
+COMMIT;
+SELECT @n AS Marked;
+'@
+}
+
+function Invoke-SIDeletionProofRedecide {
+    <# The one-time re-decide (Get-SIDeletionProofRedecideSql). Returns the number of records made due; never throws (a failure
+       marks nothing and is tried again next run). #>
+    param([Parameter(Mandatory)][scriptblock]$Sql, [scriptblock]$Log)
+    try {
+        $w = @(& $Sql (Get-SIDeletionProofRedecideSql) @{} 'rows') | Select-Object -First 1
+        $n = [int](Get-SIDeletionProofValue $w 'Marked')
+        if ($n -gt 0 -and $Log) { & $Log 'INFO' ('CIs: deletion proof -- {0} proven record(s) are re-decided once in this build (a Defender for Cloud mirror or a sighting from before the deletion no longer keeps a deleted asset active)' -f $n) }
+        return $n
+    } catch {
+        if ($Log) { & $Log 'WARN' ('CIs: deletion proof -- the one-time re-decide of the proven records could not run ({0}); it is tried again next run' -f $_.Exception.Message) }
+        return 0
+    }
+}
+
 function Invoke-SIDeletionProofAzureRecheck {
     <#
         #1403 THE ONE-TIME HEAL: the Azure proofs recorded before this release (Get-SIDeletionProofAzureRecordedSql -- none while
@@ -621,7 +670,7 @@ function Invoke-SIDeletionProof {
     param([Parameter(Mandatory)][scriptblock]$Sql, $Choice, [int]$LookbackDays = 30, [hashtable]$Readers, [scriptblock]$Log, [switch]$DryRun)
     if (-not $Log) { $Log = { param($l, $m) if ($l -eq 'WARN') { Write-Warning $m } else { Write-Host ('[' + $l + '] ' + $m) } } }
     if ($null -eq $Choice) { $Choice = Get-SIDeletionProofChoice }
-    $res = [ordered]@{ Index = @{}; Added = 0; Removed = 0; Proven = [ordered]@{}; Issues = New-Object System.Collections.Generic.List[string]; NotPermitted = New-Object System.Collections.Generic.List[string] }
+    $res = [ordered]@{ Index = @{}; Added = 0; Removed = 0; Redecided = 0; Proven = [ordered]@{}; Issues = New-Object System.Collections.Generic.List[string]; NotPermitted = New-Object System.Collections.Generic.List[string] }
     $onJson = ConvertTo-Json -InputObject @([string[]]@($Choice.On)) -Compress
     if (-not $onJson.TrimStart().StartsWith('[')) { $onJson = '[' + $onJson + ']' }
     $rows = @()
@@ -690,6 +739,8 @@ function Invoke-SIDeletionProof {
             if ($res.Added -gt 0 -or $res.Removed -gt 0) { & $Log 'INFO' ('CIs: deletion proof -- {0} record(s) newly proven deleted, {1} proof(s) no longer apply (listed again, or the source switched off); their CIs are rebuilt in this build' -f $res.Added, $res.Removed) }
             # #1403 the recorded Azure proofs re-checked with the move rule (a wrong 3.1.51 "deleted in Azure" heals by itself)
             if (@($Choice.On) -contains 'azure') { $res.Removed += (Invoke-SIDeletionProofAzureRecheck -Sql $Sql -Moved $azMoved -Res $res -Log $Log) }
+            # 2026-12-07 the proven records re-decided ONCE under the changed lifecycle rule (no full CI rebuild)
+            if ($Choice.Any) { $res['Redecided'] = (Invoke-SIDeletionProofRedecide -Sql $Sql -Log $Log) }
         } catch {
             # every switch off: only the clean-up of a switched-off source ran -- nothing to say (a database without the table)
             if (-not $Choice.Any) { return [pscustomobject]$res }

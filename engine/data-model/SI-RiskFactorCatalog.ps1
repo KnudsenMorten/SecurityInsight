@@ -275,6 +275,80 @@ function Format-SICiUnknownFactorLine {
     return ('CIs: risk factors that could not be decided -- the value is unknown, so they are NOT findings (CIs per factor): {0}' -f ($parts -join ', '))
 }
 
+# ================================================================================================================
+# EVIDENCE OF ACTIVITY WINS; UNKNOWN IS NOT A FINDING (owner 2026-12-07). The inactivity reports
+# (Identity_StaleUser_NoLogin180Days 180 days, Identity_StaleGuest_NoLogin90Days 90 days, Identity_BreakGlass_Anomaly 180
+# days) apply this rule in their KQL; these functions are the same rule in PowerShell, used to COUNT the accounts the
+# reports leave out because their last sign-in is unknown (one run-log line) -- never to list them.
+#   * a sign-in ANY connected source saw (the CI's si_last_sign_in -- Entra, Defender for Identity, Active Directory --
+#     or Defender for Identity's on-premises logon si_onprem_last_logon) inside the window proves the account active,
+#     whether or not the CI could decide the last sign-in (si_unknown_fields)
+#   * an account whose last sign-in the CI could not decide and with no sign-in inside the window is UNKNOWN: not listed,
+#     counted. An old date on it is no proof of staleness (#546: on-premises logons may be newer).
+# ================================================================================================================
+$script:SICiSignInWindowDays = @{ user = 180; guest = 90 }
+
+function Get-SICiSignInEvidence {
+    <# PURE. One identity CI -> @{ Seen = the newest sign-in any connected source saw (UTC [datetime] or $null);
+       Unknown = the CI could not decide the last sign-in (si_last_sign_in in si_unknown_fields) }. #>
+    param([Parameter(Mandatory)]$Ci)
+    $seen = ConvertTo-SIUtcOrNull (Get-SIItemValue $Ci 'si_last_sign_in')
+    $onPrem = ConvertTo-SIUtcOrNull (Get-SIItemValue $Ci 'si_onprem_last_logon')
+    if ($null -ne $onPrem -and ($null -eq $seen -or $onPrem -gt $seen)) { $seen = $onPrem }
+    $unknown = $false
+    foreach ($u in @(Get-SIItemValue $Ci 'si_unknown_fields')) { if ([string]$u -eq 'si_last_sign_in') { $unknown = $true; break } }
+    return @{ Seen = $seen; Unknown = $unknown }
+}
+
+function Get-SICiSignInDays {
+    <# PURE. The reports' LastSignInDays for one identity CI and window: the days since the newest sign-in when the CI
+       decided the last sign-in, or when it could not but the sign-in is inside -WindowDays; -1 when it decided there was
+       none; $null = UNKNOWN (undecided, and no sign-in inside the window) -- never listed as inactive. #>
+    param([Parameter(Mandatory)]$Ci, [Parameter(Mandatory)][int]$WindowDays, [datetime]$Now = [datetime]::UtcNow)
+    $e = Get-SICiSignInEvidence -Ci $Ci
+    if ($null -ne $e.Seen) {
+        $days = [long](($Now.ToUniversalTime().Date - $e.Seen.Date).TotalDays)
+        if (-not $e.Unknown -or $days -le $WindowDays) { return $days }
+        return $null
+    }
+    if ($e.Unknown) { return $null }
+    return [long]-1
+}
+
+function Add-SICiUnknownSignInCount {
+    <# PURE. Adds to -Counts (user / guest -> accounts) each enabled user / guest CI the inactivity report of its kind
+       leaves out because its last sign-in is unknown (Get-SICiSignInDays $null) and that the report would otherwise
+       consider (created before the window, or no creation date). Guest = external (si_is_external, or an accepted /
+       pending invitation), as the reports split them. Returns -Counts. #>
+    param([Parameter(Mandatory)][hashtable]$Counts, [AllowEmptyCollection()][object[]]$Cis = @(), [datetime]$Now = [datetime]::UtcNow)
+    foreach ($c in $Cis) {
+        if ($null -eq $c) { continue }
+        if ([string](Get-SIItemValue $c 'si_class') -ne 'identity') { continue }
+        if (@('user', 'guest') -notcontains [string](Get-SIItemValue $c 'si_identity_type')) { continue }
+        if ((ConvertTo-SIBoolOrNull (Get-SIItemValue $c 'si_account_enabled')) -eq $false) { continue }
+        $ext = ((ConvertTo-SIBoolOrNull (Get-SIItemValue $c 'si_is_external')) -eq $true) -or (@('Accepted', 'PendingAcceptance') -contains [string](Get-SIItemValue $c 'si_external_user_state'))
+        $kind = 'user'; if ($ext) { $kind = 'guest' }
+        $win = [int]$script:SICiSignInWindowDays[$kind]
+        if ($null -ne (Get-SICiSignInDays -Ci $c -WindowDays $win -Now $Now)) { continue }
+        $created = ConvertTo-SIUtcOrNull (Get-SIItemValue $c 'si_created')
+        if ($null -ne $created -and ($Now.ToUniversalTime().Date - $created.Date).TotalDays -le $win) { continue }
+        if ($Counts.ContainsKey($kind)) { $Counts[$kind]++ } else { $Counts[$kind] = 1 }
+    }
+    return $Counts
+}
+
+function Format-SICiUnknownSignInLine {
+    <# PURE. One plain run-log line: the accounts whose last sign-in is unknown (Add-SICiUnknownSignInCount) -- said once,
+       never listed as inactive. '' when none. #>
+    param([hashtable]$Counts = @{})
+    if ($null -eq $Counts) { return '' }
+    $u = 0; $g = 0
+    if ($Counts.ContainsKey('user')) { $u = [int]$Counts['user'] }
+    if ($Counts.ContainsKey('guest')) { $g = [int]$Counts['guest'] }
+    if ($u + $g -eq 0) { return '' }
+    return ('CIs: last sign-in unknown for {0} account(s) in this build ({1} user(s) with no sign-in seen in {2} days, {3} guest(s) with none in {4} days) -- no source that sees their on-premises sign-ins (Active Directory) is connected, so they are NOT listed as inactive; a sign-in Entra or Defender for Identity sees shows them as active.' -f ($u + $g), $u, $script:SICiSignInWindowDays['user'], $g, $script:SICiSignInWindowDays['guest'])
+}
+
 function Test-SIRiskFactorRules {
     <#
     .SYNOPSIS  PURE. #527 (5)-(7): the rules every risk factor (shipped or a customer's) must keep. Returns problems; empty = valid.

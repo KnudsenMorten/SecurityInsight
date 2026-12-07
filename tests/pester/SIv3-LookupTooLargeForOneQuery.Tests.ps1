@@ -366,7 +366,9 @@ Describe 'WIRING -- the engine fails the report once, says it, and goes on with 
         $x | Should -BeLessThan $script:Span.IndexOf('ADAPTIVE SUB-BUCKETING PASS')
     }
     It 'the report is recorded as FAILED (findings unknown), nothing of it is kept, and the next report runs' {
-        $script:Span | Should -Match '(?s)if \(\$reportCannotFit\) \{\s*\$script:_CurrentBucketCount = 0\s*\$script:_CurrentBucketIndex = 0\s*Reset-RABucketLoss\s*Write-Err2 \(.{0,400}?\)\s*(?:#[^\r\n]*\s*)?(?:\$__cannotWhy = [^\r\n]*\s*)?Add-RAReportFailure -ReportName \$ReportName -Reason \(.{0,200}?\)\s*continue\s*\}'
+        # #1604 (3.1.83): between the reset and the failure sits ONE branch -- advanced hunting not provisioned (the report does
+        # not apply, or stays NOT COMPLETE when it had rows); every other cannot-fit answer still ends in the failure below
+        $script:Span | Should -Match '(?s)if \(\$reportCannotFit\) \{\s*\$script:_CurrentBucketCount = 0\s*\$script:_CurrentBucketIndex = 0\s*Reset-RABucketLoss\s*(?:#[^\r\n]*\s*)*\$__np = \$null\s*if \(Test-RAReportSourceNotProvisioned .{0,3500}?\}\s*Write-Err2 \("report ''\{0\}'' is NOT in this run.{0,400}?\)\s*(?:#[^\r\n]*\s*)?(?:\$__cannotWhy = [^\r\n]*\s*)?Add-RAReportFailure -ReportName \$ReportName -Reason \(.{0,200}?\)\s*continue\s*\}'
     }
     It 'the log line names the report and says the findings are unknown, not resolved -- in plain words' {
         $m = [regex]::Match($script:Span, 'Write-Err2 \("report ''\{0\}'' is NOT in this run: \{1\}\. ([^"]*)" -f \$ReportName, \$reportCannotFit\)')

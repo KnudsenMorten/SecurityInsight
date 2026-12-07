@@ -55,8 +55,11 @@ Describe 'WIRING: the jobs see the confirmation and the Risk Analysis honours it
     }
     It 'nobody ticked never stops the run once confirmed: the start check and the routing check both let it through' {
         $script:Ra | Should -Match '-not \$__hasPerTmplTo -and \[string\]::IsNullOrWhiteSpace\(\[string\]\$global:SIWeb_MailRecipientsConfirmed\)\)'
-        $m = [regex]::Match($script:Ra, '(?s)if \(\$__exactTo\) \{\s+Write-Info "Mail: no one at your organisation is ticked for this report[^"]*"\s+\$global:Report_SendMail = \$false\s+\} else \{\s+throw "SendMail was enabled')
-        $m.Success | Should -BeTrue -Because 'with the list confirmed, an empty list turns the mail off instead of throwing'
+        # #1603 (3.1.83): before the list is confirmed, no one to send to is mail that is not set up -- ONE warning, the mail
+        # skipped, never a throw; once confirmed it is a choice (an info line)
+        $m = [regex]::Match($script:Ra, '(?s)if \(\$__exactTo\) \{\s+Write-Info "Mail: no one at your organisation is ticked for this report[^"]*"\s+\$global:Report_SendMail = \$false\s+\} else \{\s+(?:#[^\r\n]*\s+)*Write-Warn2 \(Get-SIMailNotSetUpText [^\r\n]*\s+Add-SIMailNotSetUpNote [^\r\n]*\s+\$global:Report_SendMail = \$false')
+        $m.Success | Should -BeTrue -Because 'with the list confirmed, an empty list turns the mail off instead of throwing; before, it is one not-set-up warning'
+        $script:Ra | Should -Not -Match 'throw "SendMail was enabled' -Because '#1603: a missing recipient never stops the run'
     }
 }
 

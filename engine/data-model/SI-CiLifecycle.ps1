@@ -25,6 +25,9 @@
         retired   beyond the grace period, or at once when EVERY link is gone; stays retired until a link is active again
         reactivated (a transition, not a state): active again after not_seen / retired -- the reason says so
         a CI whose only current links are frozen is active (absence proves nothing); one already retired stays retired
+        deleted   (#1057) a source PROVED the asset deleted: retired at once unless a link still holds it -- a Defender for
+                  Cloud mirror of a deleted Azure resource never holds it, an active device link only when its source saw the
+                  asset after the deletion (2026-12-07)
     PowerShell 5.1: no ?. / ??, no ternary. No Set-StrictMode.
 #>
 
@@ -312,11 +315,43 @@ function Get-SICiLifecycle {
     # (another source = one that observes the asset itself: a CMDB record says what the CMDB holds, not that the asset exists)
     $hasOther = $false
     foreach ($l in @($Links)) { if ($null -ne $l -and [string](Get-SILifecycleValue $l 'provider') -notin 'eg', 'cmdb', 'servicenow') { $hasOther = $true; break } }
+    $toUtc = {
+        param($v)
+        if ($v -is [datetime]) { return ([datetime]$v).ToUniversalTime() }
+        if ($v) { $d = [datetime]::MinValue; if ([datetime]::TryParse([string]$v, [Globalization.CultureInfo]::InvariantCulture, ([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$d)) { return $d } }
+        $null
+    }
+    # A DELETED ASSET IS NOT HELD ACTIVE BY A MIRROR OR AN OLD SIGHTING (owner 2026-12-07): a VM deleted in Azure stayed an
+    # active CI for days -- Defender for Cloud kept listing the deleted resource and Defender for Endpoint's last sighting (from
+    # before the deletion) was still inside the seen window. When a source PROVED the asset deleted (a gone link with 'deleted'):
+    #   - a Defender for Cloud link to an Azure resource (an ARM id) mirrors Azure: when Azure proved the deletion it is left
+    #     out of the decision, as Exposure Graph is above
+    #   - a link marked 'heartbeat' (an active device link, New-SICiDocument) holds the CI active only when its source saw the
+    #     asset AFTER the deletion (its last seen later than the earliest 'deleted_at') -- a recreated or restored machine stays
+    #     active, exactly as before; a link with no last seen, or a deletion with no time, sets nothing aside
+    # Both are named in the retire reason. A CI with no deletion proof is decided exactly as before (absence is never proof).
+    $azureDeleted = $false; $delBound = $null
+    foreach ($l in @($Links)) {
+        if ($null -eq $l -or [string](Get-SILifecycleValue $l 'state') -ne 'gone' -or -not [string](Get-SILifecycleValue $l 'deleted')) { continue }
+        if ([string](Get-SILifecycleValue $l 'provider') -eq 'azure') { $azureDeleted = $true }
+        $da = & $toUtc (Get-SILifecycleValue $l 'deleted_at')
+        if ($null -ne $da -and ($null -eq $delBound -or $da -lt $delBound)) { $delBound = $da }
+    }
+    $setAside = New-Object System.Collections.Generic.List[object]
     foreach ($l in @($Links)) {
         if ($null -eq $l) { continue }
         # (a link marked ad_account -- a live Active Directory account of a user Entra ID lists as deleted, New-SICiDocument -- is that account's own evidence, not a mirror of Entra ID)
         if ($hasOther -and [string](Get-SILifecycleValue $l 'provider') -eq 'eg' -and -not (Get-SILifecycleValue $l 'ad_account')) { continue }
-        switch ([string](Get-SILifecycleValue $l 'state')) { 'active' { $active.Add($l) } 'frozen' { $frozen.Add($l) } 'gone' { $gone.Add($l) } default { $notSeen.Add($l) } }
+        $st = [string](Get-SILifecycleValue $l 'state')
+        if ($azureDeleted -and [string](Get-SILifecycleValue $l 'provider') -eq 'mdc' -and [string](Get-SILifecycleValue $l 'id') -match '^/subscriptions/') {
+            if ($st -in 'active', 'frozen') { $setAside.Add([pscustomobject]@{ Link = $l; Why = 'mirror' }) }
+            continue
+        }
+        if ($null -ne $delBound -and $st -eq 'active' -and (Get-SILifecycleValue $l 'heartbeat')) {
+            $sl = & $toUtc (Get-SILifecycleValue $l 'last_seen')
+            if ($null -ne $sl -and $sl -le $delBound) { $setAside.Add([pscustomobject]@{ Link = $l; Why = 'before'; Seen = $sl }); continue }
+        }
+        switch ($st) { 'active' { $active.Add($l) } 'frozen' { $frozen.Add($l) } 'gone' { $gone.Add($l) } default { $notSeen.Add($l) } }
     }
     $newest = {
         param($xs)
@@ -361,10 +396,22 @@ function Get-SICiLifecycle {
     # source proved its object deleted (a gone link with 'deleted') -- retired at once, "deleted in <source>"
     $deleted = @($gone | Where-Object { [string](Get-SILifecycleValue $_ 'deleted') })
     if ($deleted.Count -gt 0) {
-        $res.Lifecycle = 'retired'; $res.LastSeen = & $newest ($gone.ToArray() + $notSeen.ToArray())
+        $res.Lifecycle = 'retired'
+        # (a link set aside because its source last saw the asset before the deletion still says when it was last seen)
+        $res.LastSeen = & $newest ($gone.ToArray() + $notSeen.ToArray() + @(foreach ($a in $setAside) { if ($a.Why -eq 'before') { $a.Link } }))
         $res.Since = $(if ($prevState -eq 'retired' -and $prevSince) { $prevSince } else { $now })
         $srcs = (@(foreach ($x in $deleted) { [string](Get-SILifecycleValue $x 'deleted') }) | Select-Object -Unique) -join ', '
         $res.Reason = ('retired at once: deleted in {0} ({1} -- {2})' -f $srcs, (& $names $deleted), [string](Get-SILifecycleValue $deleted[0] 'reason'))
+        if ($setAside.Count -gt 0) {
+            $why = @(foreach ($a in $setAside) {
+                    $pv = [string](Get-SILifecycleValue $a.Link 'provider')
+                    # the source's name in words (a customer reads this reason on the CI page), never its provider code
+                    $pvName = switch ($pv) { 'mdc' { 'Defender for Cloud' } 'mde' { 'Defender for Endpoint' } 'intune' { 'Intune' } 'entra' { 'Entra ID' } 'azure' { 'Azure' } 'eg' { 'Exposure Graph' } 'mdi' { 'Defender for Identity' } 'ad' { 'Active Directory' } default { $pv } }
+                    if ($a.Why -eq 'mirror') { 'Defender for Cloud still lists it, but it mirrors the deleted Azure resource' }
+                    else { '{0} last saw it on {1}, not after the deletion on {2}' -f $pvName, (& $fmt $a.Seen), (& $fmt $delBound) }
+                }) | Select-Object -Unique
+            $res.Reason = $res.Reason + '; set aside: ' + (@($why) -join '; ')
+        }
         if ($prevState -ne 'retired') { $res.Change = 'retired' } elseif ($prevReason) { $res.Reason = $prevReason }
         if ($res.LastSeen) { $res.NotSeenDays = [int][Math]::Floor(($now - $res.LastSeen).TotalDays) }
         return [pscustomobject]$res

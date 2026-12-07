@@ -819,6 +819,8 @@ function Get-RAReportQueryFingerprintCarry {
     foreach ($c in @($Carry.changes | Where-Object { $_ })) {
         $blocks = New-Object System.Collections.Generic.List[string]; $restore = New-Object System.Collections.Generic.List[object]
         if ($c.PSObject.Properties['removeBlocks']) { foreach ($b in @($c.removeBlocks)) { if ("$b") { $blocks.Add([string]$b) } } }
+        # a text the change wrote into EVERY report (e.g. one more column in the generated CI asset block)
+        if ($c.PSObject.Properties['restoreText']) { foreach ($t in @($c.restoreText)) { if ($null -ne $t) { $restore.Add($t) } } }
         if ($ReportName -and $c.PSObject.Properties['reports'] -and $c.reports -and $c.reports.PSObject.Properties[$ReportName]) {
             $r = $c.reports.PSObject.Properties[$ReportName].Value
             if ($r.PSObject.Properties['removeBlocks']) { foreach ($b in @($r.removeBlocks)) { if ("$b") { $blocks.Add([string]$b) } } }

@@ -9,7 +9,11 @@
                          * THE COUNT -- how many records the source holds against how many the newest collection holds:
                            the count the collection itself recorded when it read the source (the producer's count), else
                            the source's own cheap count (Graph $count, a Resource Graph count, an advanced hunting count).
-                           What the source holds and SecurityInsight does not is MISSING;
+                           What the source holds and SecurityInsight does not is MISSING. A cheap count that can answer
+                           short (Defender for Cloud: Resource Graph no longer answers for some subscriptions; the
+                           collection reads those from the assessments API and records no count) and says 0 while the
+                           collection holds records is checked by the sample read by id: records there = that count is not
+                           used (3.1.84); none there either = the source is empty -- absence by BOTH paths stays anomalous;
                          * THE FIELDS -- a small fixed sample of the newest collection's records (SampleSize, default 50; a
                            parameter), each read by id from the source: key fields equal?
       (b) RISK ANALYSIS the same fixed sample of the in-scope devices re-asked from Defender for Endpoint and compared with
@@ -193,12 +197,27 @@ function Get-SIDataHealthSourceJudgement {
             when every record was read;
           * else per part: the missing against the margin of the source's count; the differing (less the drift) against
             the margin of the sample -- each with the source's own percent and minimum.
-        Returns @{ Sampled (= SourceCount); Found; Missing; FieldMismatches; Drift; Allowed; FieldsRead; FieldsAllowed; Verdict; Why }.
+          * -CountShort (3.1.84): the source's own count answered NO records while the sample read by id found records in
+            the source (Defender for Cloud: Resource Graph no longer answers for some subscriptions the assessments API
+            answers for -- the collection read them there). That count proves nothing: MISSING is not judged from it
+            (absence is never proof), the sampled fields are judged against the margin of the sample. The source is never
+            called empty because one of its read paths is; when the by-id read finds nothing either, the caller does not
+            set it and the empty-source rule stands.
+        Returns @{ Sampled (= SourceCount; with -CountShort the sampled records the source answered for); Found; Missing;
+        FieldMismatches; Drift; Allowed; FieldsRead; FieldsAllowed; Verdict; Why }.
     #>
     param([long]$SourceCount, [long]$StoredCount, [AllowNull()]$Compare, [switch]$Whole, [Parameter(Mandatory)]$Margin,
-          [long]$Gone = 0, [long]$Asked = 0, [switch]$CountIsNow, [switch]$MissingWarnOnly)
+          [long]$Gone = 0, [long]$Asked = 0, [switch]$CountIsNow, [switch]$MissingWarnOnly, [switch]$CountShort)
     $read = 0L; $mism = 0L; $drift = 0L
     if ($Compare) { $read = [long]$Compare.Sampled; $mism = [long]$Compare.FieldMismatches; $drift = [long]$Compare.Drift }
+    if ($CountShort -and $read -gt 0) {
+        $fAllowed = Get-SIDataHealthAllowed -Sampled $read -Margin $Margin
+        $found = $read; if ($Compare.PSObject.Properties['Found'] -and $null -ne $Compare.Found) { $found = [long]$Compare.Found }
+        $d = Get-SIDataHealthDiffer -Missing 0 -Mismatches $mism -Drift $drift
+        $v = $(if ($d -gt $fAllowed) { 'anomalous' } else { 'ok' })
+        $why = ('the source''s own count answered no records while {0} sampled record(s) were read from it by id -- that count is not used (one of the source''s read paths answers short, as the collection saw); fields: {0} sampled record(s) read from the source, {1} differing (allowed {2})' -f $read, $d, $fAllowed)
+        return [pscustomobject]@{ Sampled = $read; Found = $found; Missing = 0L; FieldMismatches = $mism; Drift = $drift; Allowed = $fAllowed; FieldsRead = $read; FieldsAllowed = $fAllowed; Verdict = $v; Why = $why; WarnMissing = $false }
+    }
     $src = [long][Math]::Max(0L, $SourceCount); $st = [long][Math]::Max(0L, $StoredCount)
     $held = $st
     if ($CountIsNow -and $Gone -gt 0 -and $Asked -gt 0) {

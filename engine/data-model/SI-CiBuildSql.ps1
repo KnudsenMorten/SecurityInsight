@@ -189,7 +189,14 @@ $script:SICiBuildVersion = 15
 # 2026-11-28 (#1489): the build's phases are also written as rows of cfg.StepPhaseTime ('finish' split, the mark pass on its
 # own) -- measurement only, the same statements and CIs (SIv3-PhaseTimers): re-baselined, version unchanged. The review
 # follow-up hands the build's log to the peak writer (its one line when the Azure metrics cannot be read): re-baselined again.
-$script:SICiBuildLogicHash = 'e23aa030bb06ca73f43c811a8fa294accfe21028b7b57828f7412f6e9a90589e'
+# 2026-12-07 (owner: no extra run time at the large installs): an asset proven deleted is not held active by a Defender for
+# Cloud mirror or a sighting from before the deletion. Only a CI with a deletion proof can come out different, and exactly
+# those are re-decided: the deletion-proof step makes every proven record due ONCE per install (Invoke-SIDeletionProofRedecide,
+# marker 'DeletionProofRedecideMirrors' in sidata.CiBuildState), and a proof recorded later makes its record due itself. Every
+# other CI is the same, so no full rebuild -- re-baselined, version 15 (as the 2026-11-12 logon-tier change).
+# 2026-12-07: the build counts the accounts whose last sign-in is unknown and logs one line (Add-SICiUnknownSignInCount) --
+# no CI changes: re-baselined, version unchanged. Both 2026-12-07 changes together: re-baselined at the 3.1.84 release merge.
+$script:SICiBuildLogicHash = '4441444e96434e5aa63d649e895ee95af4e310ba15cbead1033fb1170ce108bd'
 # a CI's fields that change without the CI changing (left out of its content hash)
 # (#406 si_not_seen_days: the days since a not seen / retired CI was last seen -- it grows every day by itself)
 $script:SICiVolatileFields = @('si_collection_time', 'si_run_id', 'si_days_inactive', 'si_ci_action', 'si_last_seen', 'si_field_sources', 'si_not_seen_days')

@@ -14983,6 +14983,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         //__SI_CI_PEER_BEGIN__
@@ -15305,6 +15306,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         //__SI_CI_PEER_BEGIN__
@@ -15605,6 +15607,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -15857,16 +15860,20 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
         | where si_identity_type in ("user", "guest")
         | where coalesce(si_is_external, false) == false
         | where not(si_external_user_state in ("Accepted", "PendingAcceptance"))
-        | extend LastSignInDays = iff(set_has_element(si_unknown_fields, "si_last_sign_in"), long(null), iff(isnull(si_last_sign_in), -1, datetime_diff('day', now(), si_last_sign_in)))
+        // evidence of activity wins: the newest sign-in any source saw -- si_last_sign_in (Entra, Defender for Identity, Active Directory) or the on-premises logon Defender for Identity saw
+        | extend _signInSeen = iff(isnull(si_last_sign_in) or (isnotnull(si_onprem_last_logon) and si_onprem_last_logon > si_last_sign_in), si_onprem_last_logon, si_last_sign_in)
+        | extend _signInDays = datetime_diff('day', now(), _signInSeen), _signInUnknown = coalesce(set_has_element(si_unknown_fields, "si_last_sign_in"), false)
+        // a sign-in inside the 180 days proves the account active even where the CI could not decide the last sign-in; an undecided one without it is null = unknown (an old date is no proof, #546) -- unknown is not a finding: not listed, the CI build counts it
+        | extend LastSignInDays = case(isnull(_signInDays), iff(_signInUnknown, long(null), long(-1)), _signInUnknown and _signInDays > 180, long(null), _signInDays)
         | extend CreatedDays = datetime_diff('day', now(), si_created)
-        // #690 (27) -- an account whose last sign-in the CI could not decide is LISTED and labelled by its cause, no data source (ConfigurationName)
-        | where LastSignInDays > 180 or (LastSignInDays == -1 and CreatedDays > 180) or (isnull(LastSignInDays) and (isnull(CreatedDays) or CreatedDays > 180))
+        | where LastSignInDays > 180 or (LastSignInDays == -1 and CreatedDays > 180)
         | extend CriticalityTier = toint(si_tier)
         | extend CriticalityTierLevel =
             case(CriticalityTier == 0, "Critical - tier 0", CriticalityTier == 1, "High - tier 1",
@@ -15884,7 +15891,7 @@ Reports:
         | extend SecurityDomain    = "Identity"
         | extend Category          = "Account Lifecycle"
         | extend Subcategory       = "Stale Accounts"
-        | extend ConfigurationName = iff(isnull(LastSignInDays), "User account inactive for 180+ days - no data source for the last sign-in", "User account inactive for 180+ days")
+        | extend ConfigurationName = "User account inactive for 180+ days"
         | extend ConfigurationId   = "IDENTITY-STALE-001"
         | extend DeviceKey = si_ci_id
         //__BUCKET_FILTER_BEGIN__
@@ -16109,17 +16116,21 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
         | where si_identity_type in ("user", "guest")
         | where coalesce(si_is_external, false) == false
         | where not(si_external_user_state in ("Accepted", "PendingAcceptance"))
-        | extend LastSignInDays = iff(set_has_element(si_unknown_fields, "si_last_sign_in"), long(null), iff(isnull(si_last_sign_in), -1, datetime_diff('day', now(), si_last_sign_in)))
+        // evidence of activity wins: the newest sign-in any source saw -- si_last_sign_in (Entra, Defender for Identity, Active Directory) or the on-premises logon Defender for Identity saw
+        | extend _signInSeen = iff(isnull(si_last_sign_in) or (isnotnull(si_onprem_last_logon) and si_onprem_last_logon > si_last_sign_in), si_onprem_last_logon, si_last_sign_in)
+        | extend _signInDays = datetime_diff('day', now(), _signInSeen), _signInUnknown = coalesce(set_has_element(si_unknown_fields, "si_last_sign_in"), false)
+        // a sign-in inside the 180 days proves the account active even where the CI could not decide the last sign-in; an undecided one without it is null = unknown (an old date is no proof, #546) -- unknown is not a finding: not listed, the CI build counts it
+        | extend LastSignInDays = case(isnull(_signInDays), iff(_signInUnknown, long(null), long(-1)), _signInUnknown and _signInDays > 180, long(null), _signInDays)
         | extend CreatedDays = datetime_diff('day', now(), si_created)
-        // #690 (27) -- an account whose last sign-in the CI could not decide is LISTED and labelled by its cause, no data source (ConfigurationName)
-        | where LastSignInDays > 180 or (LastSignInDays == -1 and CreatedDays > 180) or (isnull(LastSignInDays) and (isnull(CreatedDays) or CreatedDays > 180))
-        | extend IsPrivileged = (coalesce(si_privilege_tier_permanent, 99) <= 1 or coalesce(si_privilege_tier_eligible, 99) <= 1)
+        | where LastSignInDays > 180 or (LastSignInDays == -1 and CreatedDays > 180)
+        | extend IsPrivileged =(coalesce(si_privilege_tier_permanent, 99) <= 1 or coalesce(si_privilege_tier_eligible, 99) <= 1)
         | extend CriticalityTier = toint(si_tier)
         | extend CriticalityTierLevel =
             case(CriticalityTier == 0, "Critical - tier 0", CriticalityTier == 1, "High - tier 1",
@@ -16128,7 +16139,7 @@ Reports:
         | extend SecurityDomain     = "Identity"
         | extend Category           = "Account Lifecycle"
         | extend Subcategory        = "Stale Accounts"
-        | extend ConfigurationName  = iff(isnull(LastSignInDays), "User account inactive for 180+ days - no data source for the last sign-in", "User account inactive for 180+ days")
+        | extend ConfigurationName  = "User account inactive for 180+ days"
         | extend ConfigurationId    = "IDENTITY-STALE-001"
         | extend RiskFactor_Consequence = case(CriticalityTier == 0, 3, CriticalityTier == 1, 2, 1)
         // asset risk factors -- the CI's evaluation (data-model/risk-factors.locked.json), never this report's own
@@ -16354,15 +16365,19 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
         | where si_identity_type in ("user", "guest")
         | where si_is_external == true or si_external_user_state in ("Accepted", "PendingAcceptance")
-        | extend LastSignInDays = iff(set_has_element(si_unknown_fields, "si_last_sign_in"), long(null), iff(isnull(si_last_sign_in), -1, datetime_diff('day', now(), si_last_sign_in)))
+        // evidence of activity wins: the newest sign-in any source saw -- si_last_sign_in (Entra, Defender for Identity, Active Directory) or the on-premises logon Defender for Identity saw
+        | extend _signInSeen = iff(isnull(si_last_sign_in) or (isnotnull(si_onprem_last_logon) and si_onprem_last_logon > si_last_sign_in), si_onprem_last_logon, si_last_sign_in)
+        | extend _signInDays = datetime_diff('day', now(), _signInSeen), _signInUnknown = coalesce(set_has_element(si_unknown_fields, "si_last_sign_in"), false)
+        // a sign-in inside the 90 days proves the account active even where the CI could not decide the last sign-in; an undecided one without it is null = unknown (an old date is no proof, #546) -- unknown is not a finding: not listed, the CI build counts it
+        | extend LastSignInDays = case(isnull(_signInDays), iff(_signInUnknown, long(null), long(-1)), _signInUnknown and _signInDays > 90, long(null), _signInDays)
         | extend CreatedDays = datetime_diff('day', now(), si_created)
-        // #690 (27) -- a guest whose last sign-in the CI could not decide is LISTED and labelled by its cause, no data source (ConfigurationName)
-        | where LastSignInDays > 90 or (LastSignInDays == -1 and CreatedDays > 90) or (isnull(LastSignInDays) and (isnull(CreatedDays) or CreatedDays > 90))
+        | where LastSignInDays > 90 or (LastSignInDays == -1 and CreatedDays > 90)
         | extend IsPrivileged = (coalesce(si_privilege_tier_permanent, 99) <= 1 or coalesce(si_privilege_tier_eligible, 99) <= 1)
         | extend CriticalityTier = toint(si_tier)
         | extend CriticalityTierLevel =
@@ -16381,7 +16396,7 @@ Reports:
         | extend SecurityDomain    = "Identity"
         | extend Category          = "Account Lifecycle"
         | extend Subcategory       = "Guest / External Access"
-        | extend ConfigurationName = iff(isnull(LastSignInDays), "Guest account inactive for 90+ days - no data source for the last sign-in", "Guest account inactive for 90+ days")
+        | extend ConfigurationName = "Guest account inactive for 90+ days"
         | extend ConfigurationId   = "IDENTITY-GUEST-001"
         | extend DeviceKey = si_ci_id
         //__BUCKET_FILTER_BEGIN__
@@ -16607,6 +16622,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -16868,6 +16884,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -17131,6 +17148,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -17378,6 +17396,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -17627,6 +17646,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -17872,6 +17892,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -18131,6 +18152,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -18395,6 +18417,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -18658,6 +18681,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -18903,6 +18927,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -19168,6 +19193,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -19422,6 +19448,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -20099,6 +20126,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         let ServiceAccounts =
@@ -20372,6 +20400,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         // #690 (23) -- the sign-ins themselves (interactive and non-interactive, successful, 30 days) where the tenant sends them to
@@ -20642,6 +20671,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -20901,6 +20931,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -21159,6 +21190,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -21417,6 +21449,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -21676,6 +21709,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -21928,6 +21962,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -22179,6 +22214,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         let ServiceAccounts =
@@ -22449,6 +22485,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -22708,6 +22745,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -22959,6 +22997,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -23216,6 +23255,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         let GlobalAdmins =
@@ -23448,14 +23488,19 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
         | where si_identity_type in ("user", "guest")
         | where si_is_break_glass == true
-        | extend LastSignInDays = iff(set_has_element(si_unknown_fields, "si_last_sign_in"), long(null), iff(isnull(si_last_sign_in), -1, datetime_diff('day', now(), si_last_sign_in)))
+        // evidence of activity wins: the newest sign-in any source saw -- si_last_sign_in (Entra, Defender for Identity, Active Directory) or the on-premises logon Defender for Identity saw
+        | extend _signInSeen = iff(isnull(si_last_sign_in) or (isnotnull(si_onprem_last_logon) and si_onprem_last_logon > si_last_sign_in), si_onprem_last_logon, si_last_sign_in)
+        | extend _signInDays = datetime_diff('day', now(), _signInSeen), _signInUnknown = coalesce(set_has_element(si_unknown_fields, "si_last_sign_in"), false)
+        // a sign-in inside the 180 days counts even where the CI could not decide the last sign-in (a recent one is RecentUnexpectedUsage); an undecided one without it is null = unknown (an old date is no proof, #546)
+        | extend LastSignInDays = case(isnull(_signInDays), iff(_signInUnknown, long(null), long(-1)), _signInUnknown and _signInDays > 180, long(null), _signInDays)
         | extend CreatedDays = datetime_diff('day', now(), si_created)
-        // #690 (27) -- a break-glass account whose last sign-in the CI could not decide is LISTED as anomaly NoSignInDataSource (the cause), never dropped
+        // #690 (27) -- break-glass keeps its own rule: an account whose last sign-in is unknown (no sign-in seen in 180 days) is LISTED as anomaly NoSignInDataSource -- SI cannot tell the account was tested
         | where LastSignInDays <= 30 or LastSignInDays > 180 or LastSignInDays == -1 or isnull(LastSignInDays)
         | extend CriticalityTier      = 0
         | extend CriticalityTierLevel = "Critical - tier 0"
@@ -23709,6 +23754,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -23963,6 +24009,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -24221,6 +24268,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -25931,6 +25979,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -26179,6 +26228,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -27008,6 +27058,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -27254,17 +27305,22 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
         | extend CreatedDays    = datetime_diff('day', now(), si_created)
-        | extend LastSignInDays = iff(set_has_element(si_unknown_fields, "si_last_sign_in"), long(null), iff(isnull(si_last_sign_in), -1, datetime_diff('day', now(), si_last_sign_in)))
+        // evidence of activity wins: the newest sign-in any source saw -- si_last_sign_in (Entra, Defender for Identity, Active Directory) or the on-premises logon Defender for Identity saw
+        | extend _signInSeen = iff(isnull(si_last_sign_in) or (isnotnull(si_onprem_last_logon) and si_onprem_last_logon > si_last_sign_in), si_onprem_last_logon, si_last_sign_in)
+        | extend _signInDays = datetime_diff('day', now(), _signInSeen), _signInUnknown = coalesce(set_has_element(si_unknown_fields, "si_last_sign_in"), false)
+        // a sign-in inside the 180 days counts even where the CI could not decide the last sign-in (a recent one is RecentUnexpectedUsage); an undecided one without it is null = unknown (an old date is no proof, #546)
+        | extend LastSignInDays = case(isnull(_signInDays), iff(_signInUnknown, long(null), long(-1)), _signInUnknown and _signInDays > 180, long(null), _signInDays)
         | extend HasPermanentPrivilegedRole = (coalesce(si_privilege_tier_permanent, 99) <= 1)
         | extend IsPrivileged         = (coalesce(si_privilege_tier_permanent, 99) <= 1 or coalesce(si_privilege_tier_eligible, 99) <= 1)
         | extend IsPrivilegedEligible = (coalesce(si_privilege_tier_eligible, 99) <= 1)
         | where si_identity_type in ("user", "guest")
         | where si_is_break_glass == true
-        // #690 (27) -- a break-glass account whose last sign-in the CI could not decide is LISTED as anomaly NoSignInDataSource (the cause), never dropped
+        // #690 (27) -- break-glass keeps its own rule: an account whose last sign-in is unknown (no sign-in seen in 180 days) is LISTED as anomaly NoSignInDataSource -- SI cannot tell the account was tested
         | where LastSignInDays <= 30 or LastSignInDays > 180 or LastSignInDays == -1 or isnull(LastSignInDays)
         | extend CriticalityTier      = 0
         | extend CriticalityTierLevel = "Critical - tier 0"
@@ -27510,6 +27566,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         // #690 (23) -- the sign-ins themselves (interactive and non-interactive, successful, 30 days) where the tenant sends them to
@@ -27774,6 +27831,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -28309,6 +28367,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -28552,6 +28611,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -28832,6 +28892,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -29078,6 +29139,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -29344,6 +29406,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -29592,6 +29655,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -29841,6 +29905,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -30084,6 +30149,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -30365,6 +30431,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -30604,6 +30671,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -30890,6 +30958,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -31145,6 +31214,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -31394,6 +31464,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -31644,6 +31715,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -31890,6 +31962,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -32144,6 +32217,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -32397,6 +32471,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -32653,6 +32728,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -32932,6 +33008,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -33175,6 +33252,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -33419,6 +33497,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -33700,19 +33779,23 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
         | where si_identity_type in ("user", "guest")
         | extend CreatedDays = datetime_diff('day', now(), si_created)
-        | extend LastSignInDays = iff(set_has_element(si_unknown_fields, "si_last_sign_in"), long(null), iff(isnull(si_last_sign_in), -1, datetime_diff('day', now(), si_last_sign_in)))
+        // evidence of activity wins: the newest sign-in any source saw -- si_last_sign_in (Entra, Defender for Identity, Active Directory) or the on-premises logon Defender for Identity saw
+        | extend _signInSeen = iff(isnull(si_last_sign_in) or (isnotnull(si_onprem_last_logon) and si_onprem_last_logon > si_last_sign_in), si_onprem_last_logon, si_last_sign_in)
+        | extend _signInDays = datetime_diff('day', now(), _signInSeen), _signInUnknown = coalesce(set_has_element(si_unknown_fields, "si_last_sign_in"), false)
+        // a sign-in inside the 90 days proves the account active even where the CI could not decide the last sign-in; an undecided one without it is null = unknown (an old date is no proof, #546) -- unknown is not a finding: not listed, the CI build counts it
+        | extend LastSignInDays = case(isnull(_signInDays), iff(_signInUnknown, long(null), long(-1)), _signInUnknown and _signInDays > 90, long(null), _signInDays)
         | extend HasPermanentPrivilegedRole = (coalesce(si_privilege_tier_permanent, 99) <= 1)
         | extend IsPrivileged = (coalesce(si_privilege_tier_permanent, 99) <= 1 or coalesce(si_privilege_tier_eligible, 99) <= 1)
         | extend IsPrivilegedEligible = (coalesce(si_privilege_tier_eligible, 99) <= 1)
         | extend IsB2BCollaborator = (si_external_user_state in~ ("Accepted", "PendingAcceptance"))
         | where si_is_external == true or IsB2BCollaborator == true
-        // #690 (27) -- a guest whose last sign-in the CI could not decide is LISTED and labelled by its cause, no data source (ConfigurationName)
-        | where LastSignInDays > 90 or (LastSignInDays == -1 and CreatedDays > 90) or (isnull(LastSignInDays) and (isnull(CreatedDays) or CreatedDays > 90))
+        | where LastSignInDays > 90 or (LastSignInDays == -1 and CreatedDays > 90)
         | extend CriticalityTier = toint(si_tier)
         | extend CriticalityTierLevel =
             case(CriticalityTier == 0, "Critical - tier 0", CriticalityTier == 1, "High - tier 1",
@@ -33731,7 +33814,7 @@ Reports:
         | extend SecurityDomain    = "Identity"
         | extend Category          = "Account Lifecycle"
         | extend Subcategory       = "Guest / External Access"
-        | extend ConfigurationName = iff(isnull(LastSignInDays), "Guest account inactive for 90+ days - no data source for the last sign-in", "Guest account inactive for 90+ days")
+        | extend ConfigurationName = "Guest account inactive for 90+ days"
         | extend ConfigurationId   = "IDENTITY-GUEST-001"
         | extend DeviceKey = si_ci_id
         //__BUCKET_FILTER_BEGIN__
@@ -33972,6 +34055,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         // #690 (23) -- every identity that holds Global Administrator -- active (permanent or time-bound) or eligible, directly or
@@ -34221,6 +34305,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         // #690 (35) every CI Shodan scans, whatever its class -- an Azure public IP resource is a cloud_resource CI with a Shodan link, so the block has no class filter
@@ -34480,6 +34565,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         // #690 (35) every CI Shodan scans, whatever its class -- an Azure public IP resource is a cloud_resource CI with a Shodan link, so the block has no class filter
@@ -34726,6 +34812,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         // #690 (35) every CI Shodan scans, whatever its class -- an Azure public IP resource is a cloud_resource CI with a Shodan link, so the block has no class filter
@@ -34988,6 +35075,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         // #690 (35) every CI Shodan scans, whatever its class -- an Azure public IP resource is a cloud_resource CI with a Shodan link, so the block has no class filter
@@ -35241,6 +35329,7 @@ Reports:
                             si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                             si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                             si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                            si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                             si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
           //__SI_CI_ASSET_END__
           _ciAsset
@@ -35475,6 +35564,7 @@ Reports:
                             si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                             si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                             si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                            si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                             si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
           //__SI_CI_ASSET_END__
           _ciAsset
@@ -35704,6 +35794,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -35933,6 +36024,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -36161,6 +36253,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -36385,6 +36478,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -36613,6 +36707,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -37029,6 +37124,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -37257,6 +37353,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -37507,6 +37604,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         let _publicResources =
@@ -37772,6 +37870,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -37997,6 +38096,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -38227,6 +38327,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -38471,6 +38572,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -38714,6 +38816,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -38958,6 +39061,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -39201,6 +39305,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -39650,6 +39755,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -39898,6 +40004,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -40153,6 +40260,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         let _publicResources =
@@ -40423,6 +40531,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -40667,6 +40776,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -40921,6 +41031,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -41160,6 +41271,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -41409,6 +41521,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset
@@ -41666,6 +41779,7 @@ Reports:
                           si_privilege_tier_level = toint(column_ifexists("si_privilege_tier_level", int(null))),
                           si_privilege_tier_level_text = tostring(column_ifexists("si_privilege_tier_level_text", "")),
                           si_break_glass_reason = tostring(column_ifexists("si_break_glass_reason", "")),
+                          si_onprem_last_logon = todatetime(column_ifexists("si_onprem_last_logon", datetime(null))),
                           si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;
         //__SI_CI_ASSET_END__
         _ciAsset

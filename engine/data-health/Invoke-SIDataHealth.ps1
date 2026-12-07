@@ -224,7 +224,12 @@ $sources = @{
     'mdc' = @{
         # the resources Resource Graph holds assessments for, counted per type (summed over the types that become CIs).
         # Resource Graph answering for fewer subscriptions than the API (the 2026-11 source-read gap) counts low -- it can
-        # hide a loss there, never invent one.
+        # hide a loss there, never invent one. The collection records no count of this source (catalog ProducerCount ''), so
+        # this count is the check's; when the gap covers EVERY subscription it says 0 while the collection read the records
+        # from the assessments API (3.1.84) -- SampleWhenCountEmpty: the sample is then still read by id (below: Resource
+        # Graph AND the assessments API per sampled resource, at most the sample size of reads), and the source is called
+        # empty only when that read finds none of the sampled resources either (SI-DataHealthRun.ps1, -CountShort).
+        SampleWhenCountEmpty = $true
         Count = { param($nc)
             & $recordTypesOf @(Search-SIResourceGraph -Query (@'
 securityresources

@@ -1,5 +1,5 @@
 {
-  "$comment": "#692 STRUCTURE-ONLY CHANGES OF THE REPORT QUERIES, DECLARED (owner 2026-10-19: \"let every report carry the generated output block (one-time fingerprint change), plus the bucket filter on the two Defender recommendation reports (also a one-time fingerprint change)\" -> \"Yes, both, in one release\"). A report's fingerprint (Get-RAReportQueryFingerprint) hashes its query as authored, so such a change gives every report a new one -- and a finding that leaves a report whose fingerprint changed closes as 'report changed'. Per change: what it wrote, so Risk Analysis can compute the fingerprint the report had BEFORE it (Get-RAReportQueryFingerprintCarry) and store it with the verdict (sidata.RaReportStatus QueryHashCarry). The finding lifecycle and the close loop read a fingerprint that carries the one at a finding's last sighting as UNCHANGED: FirstDetected and history stay, nothing closes as 'report changed' or 'remediated' because of the change. removeBlocks (every report): generated blocks the change added (//__<name>_BEGIN__ ... //__<name>_END__). reports.<name>.restoreText: { now (the text the change wrote), was (what it replaced) }, white space made one. A change is never edited after it shipped: a later change is a new item. tests/pester/SIv3-ReportFingerprintCarry.Tests.ps1 proves, for every report, that the carry of the query today is the fingerprint the query had before the change (tests/pester/fixtures/report-fingerprints-before-692.json).",
+  "$comment": "#692 STRUCTURE-ONLY CHANGES OF THE REPORT QUERIES, DECLARED (owner 2026-10-19: \"let every report carry the generated output block (one-time fingerprint change), plus the bucket filter on the two Defender recommendation reports (also a one-time fingerprint change)\" -> \"Yes, both, in one release\"). A report's fingerprint (Get-RAReportQueryFingerprint) hashes its query as authored, so such a change gives every report a new one -- and a finding that leaves a report whose fingerprint changed closes as 'report changed'. Per change: what it wrote, so Risk Analysis can compute the fingerprint the report had BEFORE it (Get-RAReportQueryFingerprintCarry) and store it with the verdict (sidata.RaReportStatus QueryHashCarry). The finding lifecycle and the close loop read a fingerprint that carries the one at a finding's last sighting as UNCHANGED: FirstDetected and history stay, nothing closes as 'report changed' or 'remediated' because of the change. removeBlocks (every report): generated blocks the change added (//__<name>_BEGIN__ ... //__<name>_END__). reports.<name>.restoreText: { now (the text the change wrote), was (what it replaced) }, white space made one; restoreText on the change itself: the same, for every report. A change is never edited after it shipped: a later change is a new item. tests/pester/SIv3-ReportFingerprintCarry.Tests.ps1 proves, for every report, that the carry of the query today is the fingerprint the query had before the change (tests/pester/fixtures/report-fingerprints-before-692.json).",
   "kind": "report-fingerprint-carry",
   "version": "1.0.0",
   "changes": [
@@ -392,6 +392,18 @@
           ]
         }
       }
+    },
+    {
+      "id": "report-asset-onprem-logon-2026-12-07",
+      "decided": "owner 2026-12-07 (\"go, build both fixes as a quick release\": a recent sign-in from any source proves an account active)",
+      "description": "Every report's generated CI asset block reads one more column, si_onprem_last_logon (Defender for Identity's last on-premises logon). A report that does not use it asks for the same rows, so the fingerprint is carried and nothing closes as report changed. The user, guest and break-glass inactivity reports ALSO changed what they list (an account whose last sign-in is unknown is no longer listed; a recent sign-in from any source proves activity): that is a genuine change -- their carry is not their old fingerprint, so a finding that leaves them closes as report changed, by design. restoreText at the change level applies to every report.",
+      "restoreText": [
+        {
+          "now": "si_onprem_last_logon = todatetime(column_ifexists(\"si_onprem_last_logon\", datetime(null))), si_rf_p, si_rf_c, si_rf_names_",
+          "was": "si_rf_p, si_rf_c, si_rf_names_"
+        }
+      ],
+      "reports": {}
     }
   ]
 }

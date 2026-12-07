@@ -13,6 +13,13 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.84 — Only provably inactive accounts are listed, a deleted asset is retired at once, and the daily data check reads Defender for Cloud correctly
+
+### Fixes
+- **Inactive accounts: only provably inactive accounts are listed.** A sign-in that any connected source has seen proves an account active: Entra ID, or Defender for Identity's on-premises logons of the last 30 days -- also for accounts that exist only in on-premises Active Directory, while the setting that leaves those accounts out is off (the default). An account whose last sign-in no source can decide is not listed as inactive; the run log counts those accounts in one line. The same holds for the 90-day guest report. The break-glass report also counts a recent on-premises logon as a sign-in. Findings these reports no longer list close once as "report changed"; there is nothing to do.
+- **A deleted asset is retired at once.** When Azure proves a resource deleted, Defender for Cloud still listing it no longer keeps it active. When Azure, Entra ID or Intune proves an asset deleted, a device sighting from before the deletion no longer keeps it active.
+- **Data health and Defender for Cloud.** The daily data check reads Defender for Cloud the way the collection does, so it no longer reports the source empty when one of Microsoft's read paths returns nothing.
+
 ## v3.1.83 — Mail that is not set up never stops the reports, a short read of devices is never taken as devices removed, and an installation keeps its update ring
 
 ### New

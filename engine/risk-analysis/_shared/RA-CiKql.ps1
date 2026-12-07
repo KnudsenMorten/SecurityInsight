@@ -158,6 +158,10 @@ $script:RACiAssetFields = [ordered]@{
     si_privilege_tier_level = 'int'
     si_privilege_tier_level_text = 'string'
     si_break_glass_reason = 'string'
+    # the last on-premises logon Defender for Identity saw (30 days): evidence of activity the inactivity reports take with
+    # si_last_sign_in -- a sign-in any source saw proves the account active, even where the CI could not decide the last
+    # sign-in (si_unknown_fields)
+    si_onprem_last_logon = 'datetime'
 }
 
 function Get-RACiKqlCast {

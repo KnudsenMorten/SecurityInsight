@@ -1348,6 +1348,7 @@ function Invoke-SICiBuild {
         $heldRecords = New-Object System.Collections.Generic.List[string]
         $heldNames = New-Object System.Collections.Generic.List[string]
         $unknownFactorCounts = @{}
+        $unknownSignInCounts = @{}
         # #515 the CIs a batch posted in full, marked (PostedHash) by the next batch's write statement
         $pendingMarks = New-Object System.Collections.Generic.List[object]
         $times = [ordered]@{ read = 0.0; core = 0.0; write = 0.0; ledger = 0.0; post = 0.0 }
@@ -1435,6 +1436,9 @@ function Invoke-SICiBuild {
             foreach ($rk in @($held.RecordKeys)) { $heldRecords.Add([string]$rk) }
             # #546 the factors these CIs could not decide (unknown is never a finding -- it is counted)
             try { $null = Add-SICiUnknownFactorCounts -Counts $unknownFactorCounts -Cis $docs } catch { }
+            # the accounts the inactivity reports leave out because their last sign-in is unknown (evidence of activity
+            # wins; unknown is not a finding -- it is counted and said once at the end of the build)
+            try { $null = Add-SICiUnknownSignInCount -Counts $unknownSignInCounts -Cis $docs -Now $now } catch { }
             # IDENTITIES BEFORE DEVICES: the identity batches come first (the grouping numbers them so) and are written before
             # this point; a device / resource CI links to the identity CIs its owner and users name, in this run
             $idLinks = $null
@@ -1970,6 +1974,8 @@ function Invoke-SICiBuild {
         # #546 (counted over the CIs this build evaluated -- an incremental build evaluates only the CIs whose records changed)
         $unkLine = ''; try { $unkLine = Format-SICiUnknownFactorLine -Counts $unknownFactorCounts } catch { }
         if ($unkLine) { & $Log 'INFO' $unkLine }
+        $unkSignIn = ''; try { $unkSignIn = Format-SICiUnknownSignInLine -Counts $unknownSignInCounts } catch { }
+        if ($unkSignIn) { & $Log 'INFO' $unkSignIn }
         return [pscustomobject]@{ Failed = $false; Records = $nRec; CiCount = $t.Cis; Cis = $raCis.ToArray(); Changed = $t.Changed; Minted = $t.Minted; Merged = $t.Merged; Unkeyable = $unkeyable; Slim = $t.Slim; Resent = $t.Resent
             PostedSeen = $t.PostedSeen; PostedFull = $t.PostedFull; Bytes = $t.Bytes; SqlRows = ($t.Changed + $t.LastSeenOnly + $t.Links + $t.RecordCi + $t.Daily + $t.Anchors); Full = [bool]$full; Phases = $phase
             # #534 the build's mode and what it did

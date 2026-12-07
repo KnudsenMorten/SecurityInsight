@@ -201,7 +201,8 @@ Describe 'a discovery source that fails part-way never leaves a complete collect
         # is counted 0 and skipped BEFORE the mark; every other failed source marks its pulls not complete first
         $between = $src.Substring($c, [Math]::Max(0, $j - $c))
         ($j -gt $c -and ($j - $c) -lt 1400) | Should -BeTrue -Because 'every failed source marks its pulls not complete first'
-        $between | Should -Match '(?s)if \(\$srcAbsent\) \{.{0,300}\$perSourceCounts\[\$pair\.Name\] = 0\s+continue\s+\}'
+        # 3.1.83: the source is also marked done (the run's resume list) before it is skipped -- nothing else in between
+        $between | Should -Match '(?s)if \(\$srcAbsent\) \{.{0,300}\$perSourceCounts\[\$pair\.Name\] = 0\s+(?:\$srcDone\.Add\(\[string\]\$pair\.Name\)\s+)?continue\s+\}'
         ([regex]::Replace($between, '(?s)if \(\$srcAbsent\) \{.*?continue\s+\}', '')) | Should -Not -Match '\bcontinue\b|\breturn\b|\bthrow\b' -Because 'nothing else leaves before the mark'
         ($o -gt $j -and $k -gt $o -and ($k - $o) -lt 800) | Should -BeTrue -Because 'out of memory stops the collection (a throw): the process cannot be trusted'
         ($n -gt $k) | Should -BeTrue -Because 'any other failed source keeps the run going (owner: a field problem never blocks)'

@@ -1247,6 +1247,7 @@ function Invoke-SIEntraContextCapture {
         # ---- 7. Defender for Identity: 30 days of logons, summarised in the query ---------------------------------
         $cxMdi = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($cxId in @(Get-SIEntraCapturedIds -RecordType 'user' -Provider 'mdi')) { [void]$cxMdi.Add($cxId) }
+        $cxMdiNotLicensed = $false
         if ($cxMdi.Count -gt 0) {
             $kql = Get-SIMdiLogonSummaryKql
             $rowsMdi = $null; $mdiErr = ''
@@ -1263,6 +1264,7 @@ function Invoke-SIEntraContextCapture {
             if ($null -eq $rowsMdi) {
                 if ($mdiErr -match '(?i)IdentityLogonEvents' -and $mdiErr -match '(?i)resolve|not found|does not exist|unknown table|Failed to resolve') {
                     Add-SIEntraNotLicensed -Licence 'Defender for Identity' -Fields $mdiFields -AppliesTo 'user'
+                    $cxMdiNotLicensed = $true
                     Write-SIEntraContextLine 'Defender for Identity logons: not licensed (Defender for Identity) -- shown as such on each user, never as "no logon".'
                 } else { Write-SIEntraContextLine -Warn ('Defender for Identity logons: not read ({0}). On-premises logon, cleartext LDAP and NTLM stay unknown this run.' -f $mdiErr) }
                 (Get-SIEntraContextState).Reads['mdiLogons'] = [pscustomobject]@{ Name = 'mdiLogons'; What = 'Defender for Identity logons'; Complete = $false; Rows = 0; Error = $mdiErr; Kind = '' }
@@ -1281,6 +1283,43 @@ function Invoke-SIEntraContextCapture {
                 $rowsMdi = $null
                 (Get-SIEntraContextState).Reads['mdiLogons'] = [pscustomobject]@{ Name = 'mdiLogons'; What = 'Defender for Identity logons'; Complete = $true; Rows = $mdiCount; Error = ''; Kind = '' }
                 if ($mdiCount -ge 100000) { Write-SIEntraContextLine -Warn 'Defender for Identity logons: Microsoft returns at most 100,000 summary rows per query -- users beyond that keep these three values unknown.' }
+            }
+        }
+
+        # ---- 7b. the AD-only accounts' last AD logon, by SID: its OWN hunting call (owner 2026-12-07) ------------------
+        # Only while SI_Identity_SkipNeverSyncedAd is off AND the Exposure Graph kept AD-only users (the SID map has entries);
+        # on, there is no map and no call. Its own row cap; a failure or a cut answer leaves those accounts unknown (not listed
+        # as inactive, counted) and is said in one line -- it never decides whether the Entra logon read above is complete.
+        $cxAdOnly = Get-SIMdiAdOnlyLogonTargets
+        if ($null -ne $cxAdOnly -and -not $cxMdiNotLicensed) {
+            $aoKql = Get-SIMdiAdOnlyLogonKql
+            $aoRows = $null; $aoErr = ''
+            try {
+                if ($Hunt) { $aoRows = @(& $Hunt $aoKql) }
+                else {
+                    if (-not (Get-Command -Name Invoke-SIHuntingQuery -ErrorAction SilentlyContinue)) { . (Join-Path $shared 'HuntingQuery.ps1') }
+                    $aw = $null
+                    $aoRows = @(Invoke-SIHuntingQuery -Query $aoKql -QueryEngine 'DefenderGraph' -WarningVariable aw -WarningAction SilentlyContinue)
+                    if ($aw -and @($aw).Count -gt 0) { $aoErr = (@($aw) -join ' | '); $aoRows = $null }
+                }
+            } catch { $aoErr = [string]$_.Exception.Message; $aoRows = $null }
+            if ($null -eq $aoRows) {
+                Write-SIEntraContextLine -Warn ('Defender for Identity logons of accounts with no Entra object id: not read ({0}). Their last sign-in stays unknown this run -- they are not listed as inactive.' -f $aoErr)
+            } else {
+                $aoCount = @($aoRows).Count; $aoAdded = 0
+                for ($cxI = 0; $cxI -lt $aoCount; $cxI++) {
+                    $cxR = $aoRows[$cxI]; $aoRows[$cxI] = $null
+                    $cxSid = ([string](Get-SIContextValue $cxR 'AccountSid')).Trim()
+                    $cxT = Get-SIContextValue $cxR 'OnPremLastLogon'
+                    if (-not $cxSid -or -not $cxT -or -not $cxAdOnly.ContainsKey($cxSid)) { continue }
+                    if (Add-SIEntraContextPart -Provider 'eg' -RecordType 'user' -Id ([string]$cxAdOnly[$cxSid]) -Part 'logon' -Object ([pscustomobject]@{ OnPremLastLogon = $cxT })) { $aoAdded++; $cxCount.Parts++ }
+                }
+                $aoRows = $null
+                if ($aoCount -ge [int]$script:SIMdiAdOnlyLogonRowCap) {
+                    Write-SIEntraContextLine -Warn ('Defender for Identity logons of accounts with no Entra object id: the answer reached its limit ({0:N0} rows) -- NOT complete; {1:N0} matched by SID to an Exposure Graph user record, the others stay unknown (not listed as inactive).' -f $aoCount, $aoAdded)
+                } else {
+                    Write-SIEntraContextLine ('Defender for Identity logons of accounts with no Entra object id: {0:N0} logged on to AD in 30 days; {1:N0} matched by SID to an Exposure Graph user record ({2:N0} such records).' -f $aoCount, $aoAdded, $cxAdOnly.Count)
+                }
             }
         }
 
@@ -1319,6 +1358,33 @@ IdentityLogonEvents
             by AccountObjectId
 | where isnotnull(OnPremLastLogon) or CleartextLdap > 0 or NtlmLogons > 0
 "@
+}
+
+# the AD-only logon read's own row cap (Microsoft returns at most 100,000 rows per hunting query); tests lower it
+$script:SIMdiAdOnlyLogonRowCap = 100000
+
+function Get-SIMdiAdOnlyLogonKql {
+    <# PURE. Owner 2026-12-07: the last successful AD logon in 30 days of the accounts with NO Entra object id (an on-premises
+       AD account the Exposure Graph keeps), summarised per AccountSid INSIDE the query -- one row per such account that logged
+       on. Computer accounts (a name ending in $) are left out. Its OWN hunting call, made only while SI_Identity_SkipNeverSyncedAd
+       is off and the Exposure Graph kept AD-only users (Get-SIMdiAdOnlyLogonTargets); the Entra-keyed query is untouched. #>
+    @"
+IdentityLogonEvents
+| where Timestamp > ago(30d)
+| where isempty(AccountObjectId) and isnotempty(AccountSid) and not(AccountName endswith "`$")
+| where Application =~ "Active Directory" and ActionType =~ "LogonSuccess"
+| summarize OnPremLastLogon = max(Timestamp) by AccountSid
+"@
+}
+
+function Get-SIMdiAdOnlyLogonTargets {
+    <# PURE. The AD-only user records the logon query may decorate by SID: the map the Exposure Graph identity fetch built
+       (IdentityRoleFetcher.ps1, $global:SIEgAdOnlyUserBySid: SID -> NodeId of a kept user node with no Entra object id). It
+       is built ONLY while SI_Identity_SkipNeverSyncedAd is off; $null / empty = the query is the Entra-only one. #>
+    param($Map = $global:SIEgAdOnlyUserBySid)
+    if ($null -eq $Map -or -not ($Map -is [System.Collections.IDictionary]) -or $Map.Count -eq 0) { return $null }
+    # (the comma: a generic dictionary is enumerated on output -- it must come back whole)
+    return , $Map
 }
 
 # =====================================================================================================================

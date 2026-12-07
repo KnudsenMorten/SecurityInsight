@@ -10,6 +10,7 @@
            Administrators and its Detailed report had no "more than 5" threshold.
       (25) Identity_PrivilegedUser_NoConditionalAccess read interactive sign-ins only (SigninLogs).
       (27) NoMFA, StaleUser, StaleGuest, BreakGlass_Anomaly DROPPED an unknown value -- now listed and labelled Unknown.
+           (StaleUser / StaleGuest superseded 2026-12-07: an undecided last sign-in is not listed -- SIv3-SignInEvidence.)
       (28) Device_Missing_CVEs took the Exposure Graph's severity where Defender vulnerability management (what the MDE portal
            shows) holds the same pair with another severity (42 of 11,556 graph pairs on internal).
       (29) Identity_ShadowAdmin was a false zero (the profile flag is never set for an AD-only account; the graph's
@@ -131,18 +132,22 @@ Describe '(27) an unknown value is LISTED and labelled by its cause, never dropp
         $c | Should -Not -Match '(?m)\| where si_mfa_registered == false\s*$'
         $c | Should -Match ([regex]::Escape('| where isnull(CreatedDays) or CreatedDays > 7'))
     }
-    It '<_> keeps an undecided last sign-in (180 days) and labels it' -ForEach (Twins 'Identity_StaleUser_NoLogin180Days') {
+    # superseded for the inactivity reports (owner 2026-12-07, SIv3-SignInEvidence): evidence of activity wins, and an
+    # undecided last sign-in with no recent sign-in is NOT listed (counted by the CI build instead)
+    It '<_> does not list an undecided last sign-in (180 days) and has one label' -ForEach (Twins 'Identity_StaleUser_NoLogin180Days') {
         $c = CodeOf $_
-        $c | Should -Match ([regex]::Escape('or (isnull(LastSignInDays) and (isnull(CreatedDays) or CreatedDays > 180))'))
-        $c | Should -Match ([regex]::Escape('iff(isnull(LastSignInDays), "User account inactive for 180+ days - no data source for the last sign-in", "User account inactive for 180+ days")'))
+        $c | Should -Match ([regex]::Escape('| where LastSignInDays > 180 or (LastSignInDays == -1 and CreatedDays > 180)'))
+        $c | Should -Not -Match 'isnull\(LastSignInDays\) and'
+        $c | Should -Match ('ConfigurationName\s+= ' + [regex]::Escape('"User account inactive for 180+ days"'))
         $c | Should -Match ([regex]::Escape('| where coalesce(si_is_external, false) == false')) -Because 'an undecided external flag does not drop the account either'
     }
-    It '<_> keeps an undecided last sign-in (90 days) and labels it' -ForEach (Twins 'Identity_StaleGuest_NoLogin90Days') {
+    It '<_> does not list an undecided last sign-in (90 days) and has one label' -ForEach (Twins 'Identity_StaleGuest_NoLogin90Days') {
         $c = CodeOf $_
-        $c | Should -Match ([regex]::Escape('or (isnull(LastSignInDays) and (isnull(CreatedDays) or CreatedDays > 90))'))
-        $c | Should -Match ([regex]::Escape('iff(isnull(LastSignInDays), "Guest account inactive for 90+ days - no data source for the last sign-in", "Guest account inactive for 90+ days")'))
+        $c | Should -Match ([regex]::Escape('| where LastSignInDays > 90 or (LastSignInDays == -1 and CreatedDays > 90)'))
+        $c | Should -Not -Match 'isnull\(LastSignInDays\) and'
+        $c | Should -Match ('ConfigurationName\s+= ' + [regex]::Escape('"Guest account inactive for 90+ days"'))
     }
-    It '<_> lists a break-glass account with an undecided sign-in as anomaly NoSignInDataSource (the cause)' -ForEach (Twins 'Identity_BreakGlass_Anomaly') {
+    It '<_> lists a break-glass account with an undecided sign-in and no recent sign-in as anomaly NoSignInDataSource (the cause)' -ForEach (Twins 'Identity_BreakGlass_Anomaly') {
         $c = CodeOf $_
         $c | Should -Match ([regex]::Escape('| where LastSignInDays <= 30 or LastSignInDays > 180 or LastSignInDays == -1 or isnull(LastSignInDays)'))
         $c | Should -Match 'case\(isnull\(LastSignInDays\),\s+"NoSignInDataSource",'

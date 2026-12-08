@@ -7703,6 +7703,18 @@ try {
             }
             Write-Warn2 ("The Entra role read of the newest identity run was not complete: {0} report(s) that read role lists are NOT COMPLETE in this run and nothing of them is closed ({1}); every other report is complete" -f @($__rr.Reports).Count, (@($__rr.Reports) -join ', '))
         }
+        # owner 2026-12-07: columns a profile run could not store yet (column-lag) -- the collection stays trusted; only the
+        # reports that read those columns are NOT COMPLETE (their values are not known for this run: nothing of them closes)
+        if (Get-Command -Name Resolve-RAColumnLagUpstream -ErrorAction SilentlyContinue) {
+            $__cl = Resolve-RAColumnLagUpstream -Outcome $script:_RAUpstreamOutcome -Reports @($global:Exposure_Reports) -Names @($global:RA_TemplateReportNames)
+            foreach ($__rn in @($__cl.Reports)) {
+                # no hold kind of the locked list (data-model\hold-kinds.locked.json) is given: the report stays a plain
+                # NOT COMPLETE report -- the per-report freeze keeps its last result and closes nothing (the safe direction)
+                Add-RAReportFailure -ReportName ([string]$__rn) -Reason ('not complete: ' + [string]$__cl.Why)
+                $script:_RAIncompleteReports = @(@($script:_RAIncompleteReports) + @([pscustomobject]@{ Report = [string]$__rn; Why = [string]$__cl.Why }))
+            }
+            if (@($__cl.Columns).Count) { Write-Host ("[INFO] Not known for this run: {0} (Azure was still applying a new column when the profile run posted). {1} report(s) that read them keep what they found and close nothing{2}; the collection is complete." -f (@($__cl.Columns) -join ', '), @($__cl.Reports).Count, $(if (@($__cl.Reports).Count) { ' (' + (@($__cl.Reports) -join ', ') + ')' } else { '' })) }
+        }
         if ($script:_RAUpstreamOutcome.ExitReason -ne 'success') { Write-Warn2 ("This run is partial: {0}" -f $script:_RAUpstreamOutcome.Message) }
     }
 } catch { Write-Diag ("profile run-health check skipped: {0}" -f $_.Exception.Message) }

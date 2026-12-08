@@ -589,8 +589,12 @@ function Get-SIIndexBuildWindowDecision {
     # 2026-12-04 (reviewers A and B): on a tie of the wait (SinceUtc is kept to the second -- rows recorded in one updater step
     # tie), a published copy's index (sidata.<Table>Pub) goes before any other: built after its source, the next schema
     # apply's copy pass would build it inline and offline
+    # 3.1.85 (a large install, 2026-12-06: a NEW index of sidata.Finding was picked beside a build paused there, and SQL Server
+    # refused it): a row recorded PAUSED goes before every other -- a paused build is finished before any new one starts
+    # (Get-SIIndexBuildPausedFirst, the job's own rule)
     $cand = @($Rows | Where-Object { $_ -and $_.State -in $states -and "$($_.Statement)".Trim() } |
-              Sort-Object @{ Expression = { if ($_.SinceUtc) { ([datetime]$_.SinceUtc).ToUniversalTime() } else { [datetime]::MaxValue } } },
+              Sort-Object @{ Expression = { if ([string]$_.State -eq 'paused') { 0 } else { 1 } } },
+                          @{ Expression = { if ($_.SinceUtc) { ([datetime]$_.SinceUtc).ToUniversalTime() } else { [datetime]::MaxValue } } },
                           @{ Expression = { if ("$($_.Table)" -match '^sidata\.\w+Pub$') { 0 } else { 1 } } })
     if (-not $cand.Count) { return (& $no '' $null) }
     $row = $cand[0]
@@ -1846,4 +1850,150 @@ function Invoke-SIReadIndexStep {
                  $(if ($waitCopy) { ('; {0} wait(s) for its published copy''s index first' -f $waitCopy) } else { '' }))
     } catch { & $say ('WARNING: read indexes: not checked ({0}) -- the next update looks again' -f $_.Exception.Message) }
     [pscustomobject]@{ Queued = $queued.ToArray(); Lines = $lines.ToArray() }
+}
+
+# =====================================================================================================================
+#  3.1.85 A PAUSED BUILD IS FINISHED FIRST (a large install, 2026-12-05..07: the update built IX_Finding_RaAsset on
+#  sidata.Finding online + resumable inside each update window and left it PAUSED -- at 100 % since 12-07 15:41; the index
+#  build job's one start since (12-06 00:16Z) chose a NEW index of the same table, IX_Finding_RaOrderKey, whose CREATE SQL
+#  Server refused at once (10637: no other index operation on a table while a resumable one there is paused), and the line
+#  that said why came out empty. Meanwhile the data sync's statistics refresh of the table failed with the same refusal.)
+#  THE RULE, for the index build job AND the update's large-index step:
+#    * a resumable build left PAUSED is FINISHED (ALTER INDEX ... RESUME -- at >= 99 % only the short final phase is left)
+#      BEFORE any new index is started -- the highest percent first;
+#    * a NEW index is never started on a table that has a paused or running build of another index;
+#    * a paused build of an index SecurityInsight no longer ships (not in cfg.IndexBuild with a statement, not in the code's
+#      lists, not in the schema files) is an ORPHAN: it is ABORTED -- the same statement, row reset and audit row as the
+#      clear run (SI_INDEXBUILD_CLEAR) -- and said in one line;
+#    * the SQL error of a failed build is logged in full, on ONE line, with its number (Format-SIIndexBuildError).
+#  The finding history's members (KeepTables) keep their own steps.
+# =====================================================================================================================
+function Get-SIIndexSchemaStatements {
+    <# PURE. Every CREATE [UNIQUE] [NONCLUSTERED] [COLUMNSTORE] INDEX <name> ON <schema>.<table> (...) in -Text (a schema
+       file): @{ Table; Name; Statement } -- the statement only when it is plain (ends before a quote or ';', balanced
+       brackets, no WITH, no GO), else ''. Comments are not left out: a name found anywhere counts as shipped (an index is
+       never aborted on a guess). #>
+    param([AllowEmptyString()][string]$Text = '')
+    $rx = '(?is)CREATE\s+(?:UNIQUE\s+)?(?:NONCLUSTERED\s+)?(?:COLUMNSTORE\s+)?INDEX\s+\[?(\w+)\]?\s+ON\s+\[?(\w+)\]?\.\[?(\w+)\]?\s*\([^;'']*'
+    @(foreach ($m in [regex]::Matches("$Text", $rx)) {
+        $st = $m.Value.Trim()
+        $open = ($st.ToCharArray() | Where-Object { $_ -eq '(' }).Count; $close = ($st.ToCharArray() | Where-Object { $_ -eq ')' }).Count
+        if ($open -ne $close -or $st -match '(?im)^\s*GO\s*$' -or $st -match '(?i)\bWITH\s*\(' -or $st -notmatch '\)\s*$') { $st = '' }
+        [pscustomobject]@{ Table = ('{0}.{1}' -f $m.Groups[2].Value, $m.Groups[3].Value); Name = $m.Groups[1].Value; Statement = ($st -replace '\s+', ' ') }
+    })
+}
+
+function Get-SIIndexShippedList {
+    <# The indexes SecurityInsight ships: the code's lists (the order index, the read indexes, the columnstore indexes, the
+       history's members) and every index the schema files create (-SchemaText: the files' texts; default the solution's
+       sql\*.sql). @{ Known (the files could be read); Keys (hashtable 'schema.table|name' lower case -> statement or '') }.
+       Never throws -- a file not read = Known $false, and nothing is then aborted. #>
+    param([string[]]$SchemaText)
+    $keys = @{}
+    $add = { param($t, $n, $s) $k = ('{0}|{1}' -f $t, $n).ToLowerInvariant(); if (-not $keys.ContainsKey($k) -or (-not $keys[$k] -and $s)) { $keys[$k] = [string]$s } }
+    $known = $true
+    try {
+        if ($script:SIRaOrderIndex) { & $add $script:SIRaOrderIndex.Table $script:SIRaOrderIndex.Name $script:SIRaOrderIndex.Statement }
+        foreach ($x in @($script:SIReadIndexes)) { if ($x) { & $add $x.Table $x.Name $x.Statement } }
+        foreach ($x in @($script:SIHistoryIndexes)) { if ($x) { & $add $x.Table $x.Name $x.Statement } }
+        foreach ($x in @($script:SIColumnstore.Indexes)) { if ($x) { & $add $x.Table $x.Name (Get-SIColumnstoreStatement -Index $x) } }
+        if ($null -eq $SchemaText) {
+            $dir = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'sql')
+            $files = @(foreach ($f in 'si-vulnerability-target.sql', 'si-data-schema.sql', 'si-cmdbsync-schema.sql', 'si-pro-settings.sql') { [IO.Path]::Combine($dir, $f) })
+            $SchemaText = @(foreach ($f in $files) { if (Test-Path -LiteralPath $f) { [IO.File]::ReadAllText($f) } else { $known = $false } })
+        }
+        foreach ($t in @($SchemaText)) { foreach ($s in @(Get-SIIndexSchemaStatements -Text $t)) { & $add $s.Table $s.Name $s.Statement } }
+        if (-not @($SchemaText).Count) { $known = $false }
+    } catch { $known = $false }
+    [pscustomobject]@{ Known = $known; Keys = $keys }
+}
+
+function Get-SIIndexBuildPausedFirst {
+    <#
+        PURE. THE ORDER RULE (above) for one start of the index build job: -Row = the row it picked, -Ops = Read-SIResumableOps'
+        Ops (-OpsKnown $false = not readable), -Rows = cfg.IndexBuild, -Shipped = Get-SIIndexShippedList's answer ($null or
+        Known $false = not known: nothing is aborted). Returns @{ Action; Row; Aborts; Why }:
+          build  -- nothing paused stands in the way: build -Row (its OWN paused build is resumed by the build itself)
+          resume -- a paused build is finished first: Row = its row (cfg.IndexBuild's, or one made from the shipped list)
+          wait   -- not now: one is RUNNING on -Row's table, or one is paused that is neither shipped nor known to be an orphan
+        (-OpsKnown $false = build as asked: SQL Server refuses a new index beside a paused one, and the job logs why)
+        Aborts = the ORPHANS (@{ Table; Index; Percent; AgeMinutes; RowState; Reason }), aborted before anything else runs.
+    #>
+    param($Row, [object[]]$Ops = @(), [bool]$OpsKnown = $true, [object[]]$Rows = @(), $Shipped, [string[]]$KeepTables = $script:SIResumableOrphan.KeepTables)
+    $out = { param($a, $r, $ab, $w) [pscustomobject]@{ Action = $a; Row = $r; Aborts = @($ab); Why = $w } }
+    if (-not $Row) { return (& $out 'build' $Row @() '') }
+    if (Test-SIResumableTableIn -Table ([string]$Row.Table) -Tables $KeepTables) { return (& $out 'build' $Row @() 'an index of the finding history''s members -- its own steps own its builds') }
+    # not readable (the view, or a database that has none): the build goes on as asked -- SQL Server itself refuses a new index
+    # beside a paused one (10637), and that refusal is logged in full (Format-SIIndexBuildError); nothing is ever aborted then
+    if (-not $OpsKnown) { return (& $out 'build' $Row @() ('whether an index build is left paused could not be read -- {0} is built as asked' -f $Row.Name)) }
+    $others = @($Ops | Where-Object { $_ -and $_.Table -and $_.Index -and -not (Test-SIResumableTableIn -Table ([string]$_.Table) -Tables $KeepTables) -and
+                                     -not ([string]$_.Table -ieq [string]$Row.Table -and [string]$_.Index -ieq [string]$Row.Name) })
+    $run = @($others | Where-Object { [string]$_.State -eq 'RUNNING' -and [string]$_.Table -ieq [string]$Row.Table })[0]
+    if ($run) { return (& $out 'wait' $Row @() ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} on {1} is being built now ({2:0.##} %) -- {3} is never started beside it', $run.Index, $run.Table, [double]$run.Percent, $Row.Name))) }
+    $shipKnown = [bool]($Shipped -and $Shipped.Known)
+    $resume = $null; $aborts = New-Object System.Collections.Generic.List[object]; $unknown = $null
+    $paused = @($others | Where-Object { [string]$_.State -eq 'PAUSED' } | Sort-Object @{ Expression = { [double]$_.Percent }; Descending = $true }, @{ Expression = { if ($null -eq $_.AgeMinutes) { 0 } else { [int]$_.AgeMinutes } }; Descending = $true })
+    foreach ($p in $paused) {
+        $r = @($Rows | Where-Object { $_ -and [string]$_.Table -ieq [string]$p.Table -and [string]$_.Name -ieq [string]$p.Index })[0]
+        $k = ('{0}|{1}' -f $p.Table, $p.Index).ToLowerInvariant()
+        $ship = if ($Shipped -and $Shipped.Keys -and $Shipped.Keys.ContainsKey($k)) { [string]$Shipped.Keys[$k] } else { $null }
+        if ($r -and (Test-SIIndexBuildPickTakes -Row $r)) { if (-not $resume) { $resume = [pscustomobject]@{ Op = $p; Row = $r } }; continue }
+        if ($null -ne $ship) {
+            if (-not $resume) {
+                $st = if ($r -and "$($r.Statement)".Trim()) { [string]$r.Statement } else { $ship }
+                $resume = [pscustomobject]@{ Op = $p; Row = [pscustomobject]@{ Table = [string]$p.Table; Name = [string]$p.Index; Statement = $st; State = 'paused'; SinceUtc = $(if ($r) { $r.SinceUtc } else { $null })
+                                                                         EstMinutes = $(if ($r) { $r.EstMinutes } else { $null }); ForcedUtc = $(if ($r) { $r.ForcedUtc } else { $null }); Made = $true } }
+            }
+            continue
+        }
+        if ($shipKnown) {
+            $aborts.Add([pscustomobject]@{ Table = [string]$p.Table; Index = [string]$p.Index; Percent = [double]$p.Percent; AgeMinutes = $p.AgeMinutes; RowState = $(if ($r) { [string]$r.State } else { '' })
+                                           Reason = 'it is not an index SecurityInsight ships (no waiting row, not in the code''s lists or the schema files), so nothing would ever finish it' })
+            continue
+        }
+        if (-not $unknown) { $unknown = $p }
+    }
+    # -Row's OWN build is paused: resuming it IS finishing a paused build -- it goes first (the orphans are still aborted)
+    $own = @($Ops | Where-Object { $_ -and [string]$_.State -eq 'PAUSED' -and [string]$_.Table -ieq [string]$Row.Table -and [string]$_.Index -ieq [string]$Row.Name })[0]
+    if ($own) { return (& $out 'build' $Row $aborts.ToArray() '') }
+    if ($resume) {
+        return (& $out 'resume' $resume.Row $aborts.ToArray() ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} on {1} is left paused ({2:0.##} %) -- it is resumed first: {3}', $resume.Op.Index, $resume.Op.Table, [double]$resume.Op.Percent,
+                                                                $(if ([string]$resume.Op.Table -ieq [string]$Row.Table) { '{0} cannot be built beside it' -f $Row.Name } else { 'no new index ({0}) starts while a build is left paused' -f $Row.Name }))))
+    }
+    if ($unknown) { return (& $out 'wait' $Row $aborts.ToArray() ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} on {1} is left paused ({2:0.##} %) and whether SecurityInsight ships it could not be read -- nothing is aborted on a guess and {3} is not started', $unknown.Index, $unknown.Table, [double]$unknown.Percent, $Row.Name))) }
+    & $out 'build' $Row $aborts.ToArray() ''
+}
+
+function Format-SIIndexBuildError {
+    <# PURE. The SQL error of a failed build, in full and on ONE line: every error SQL Server sent ('error <number>: <text>'),
+       found through PowerShell's and the task's wrappers; line breaks become spaces (a log line is one line -- a break
+       split it and left an empty line behind). Never empty: no text = the exception's type. 10637 says what it means. #>
+    param($Exception)
+    $e = $Exception
+    if ($e -is [System.Management.Automation.ErrorRecord]) { $e = $e.Exception }
+    $deep = $e
+    while ($deep -and ($deep -is [System.Management.Automation.MethodInvocationException] -or $deep -is [System.AggregateException] -or $deep -is [System.Management.Automation.RuntimeException]) -and $deep.InnerException) { $deep = $deep.InnerException }
+    $parts = New-Object System.Collections.Generic.List[string]; $nums = New-Object System.Collections.Generic.List[int]
+    try {
+        if ($deep -and $deep.PSObject.Properties['Errors'] -and $deep.Errors) {
+            foreach ($x in @($deep.Errors)) {
+                if (-not $x) { continue }
+                $n = $null; try { $n = [int]$x.Number } catch { }
+                $t = ("$($x.Message)" -replace '\s+', ' ').Trim()
+                if ($null -ne $n) { $nums.Add($n) }
+                if ($t -or $null -ne $n) { $parts.Add($(if ($null -ne $n) { 'error {0}: {1}' -f $n, $t } else { $t })) }
+            }
+        }
+    } catch { }
+    if (-not $parts.Count) {
+        $n = $null; try { if ($deep -and $deep.PSObject.Properties['Number'] -and [int]$deep.Number -ne 0) { $n = [int]$deep.Number } } catch { }
+        if ($null -ne $n) { $nums.Add($n) }
+        $t = if ($deep) { ("$($deep.Message)" -replace '\s+', ' ').Trim() } else { '' }
+        if (-not $t -and $e) { $t = ("$($e.Message)" -replace '\s+', ' ').Trim() }
+        if ($t -or $null -ne $n) { $parts.Add($(if ($null -ne $n) { 'error {0}: {1}' -f $n, $t } else { $t })) }
+    }
+    $s = ($parts -join ' | ').Trim()
+    if (-not $s) { $s = 'no error text ({0})' -f $(if ($deep) { $deep.GetType().FullName } elseif ($null -ne $Exception) { $Exception.GetType().FullName } else { 'no exception' }) }
+    if ($nums -contains 10637 -or $s -match '(?i)resumable index rebuild state') { $s += ' -- SQL Server refuses another index operation on a table while a resumable index build there is paused' }
+    $s
 }

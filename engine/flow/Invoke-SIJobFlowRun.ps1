@@ -609,13 +609,20 @@ $siRunEdge = {
     param([string]$SiEdge, [string]$SiEdgeRunId)
     if (-not $siEdgeOn -or -not (Get-Command -Name Start-SIHeartbeatEdge -ErrorAction SilentlyContinue)) { return }
     $siEdgeR = Start-SIHeartbeatEdge -Base $siEdgeBase -Edge $SiEdge -FlowRunId $SiEdgeRunId -Sent $siEdgeSent
-    if ($siEdgeR.Started) { & $siEdgeSay 'INFO' ('Invardia support link: the heartbeat at the run''s {0} was started ({1})' -f $(if ($SiEdge -eq 'run-start') { 'start' } else { 'end' }), $siEdgeR.Execution) }
+    if ($siEdgeR.Started) { & $siEdgeSay 'INFO' ('Invardia support link: the heartbeat at the run''s {0} was started ({1})' -f $(switch ($SiEdge) { 'run-start' { 'start' } 'findings-stored' { 'stored findings (Risk Analysis Detailed)' } default { 'end' } }), $siEdgeR.Execution) }
     elseif ($siEdgeR.Why -and $siEdgeR.Why -ne 'sent already for this run' -and -not $siEdgeSent.Contains('said')) { $siEdgeSent['said'] = $true; & $siEdgeSay 'WARN' ('Invardia support link: the heartbeat at the run''s edge could not be started ({0}) -- the half-hourly heartbeat goes on' -f $siEdgeR.Why) }
 }
 $onStep = {
     param($State, $StepRec, $Phase)
     # #1567 HB-EDGE-1: the run's FIRST step starting = the run started (a resumed run: its first step in this process)
     if ($Phase -eq 'Start' -and $State -and "$($State.FlowRunId)".Trim()) { try { & $siRunEdge 'run-start' ([string]$State.FlowRunId) } catch { } }
+    # 3.1.85 HB-EDGE-1 (Invardia's release gate RELEASE-KPI-GATE-1 reads "Findings intact" from the heartbeat): the Detailed
+    # Risk Analysis step ENDED with Success = its findings are stored -- one heartbeat now, so Security.domains[] is current
+    # within minutes, not up to the next scheduled heartbeat. Once per run (Start-SIHeartbeatEdge -Sent); a failed step sends
+    # none (nothing new is stored -- the run's end sends its own).
+    if ($Phase -eq 'End' -and $siEdgeOn -and $State -and "$($State.FlowRunId)".Trim()) {
+        try { if (Test-SIHeartbeatFindingsEdge -Step $StepRec) { & $siRunEdge 'findings-stored' ([string]$State.FlowRunId) } } catch { }
+    }
     if (-not (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue)) { return }
     $ctx = [pscustomobject]@{ RunId = $State.FlowRunId; Engine = ('flow:{0}' -f $StepRec.Job); ShardIndex = [int]$StepRec.Order; ShardCount = @($State.Steps).Count
                               CollectionTime = $State.StartedUtc; StartedAt = $(if ($StepRec.StartedUtc) { $StepRec.StartedUtc } else { [datetime]::UtcNow }) }

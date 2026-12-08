@@ -118,7 +118,11 @@ function Get-SIDataFindingStateSql {
     # and the last owner key done, sidata.CiBuildState) in it; only the LAST range moves FindingStateSnapshot. A range run
     # again for the same snapshot (a statement retried after its commit) writes nothing; an absence is counted only on a
     # row this snapshot has not touched yet (LastSnapshot < @t) -- a finding closes one run later at worst, never earlier.
-    param([switch]$WithDisabledOwners, [switch]$WithEquivalence, [switch]$FromStage, [switch]$WithFrozenReports, [switch]$Ranged)
+    # -WithMdcNotUsed (3.1.85, framework TRUST-1 point 9): the statement also takes @mdcNotUsed, a JSON array of subscription ids
+    # the newest collection found "Defender for Cloud not used" (Read-SIMdcNotUsedState). An absent open finding a Defender for
+    # Cloud recommendations report found on an asset in one of them (an 'asset:/subscriptions/<id>/...' owner, or a CI with an
+    # Azure link there) is FROZEN -- PER FINDING: every other finding of the same asset is counted and closes as usual.
+    param([switch]$WithDisabledOwners, [switch]$WithEquivalence, [switch]$FromStage, [switch]$WithFrozenReports, [switch]$Ranged, [switch]$WithMdcNotUsed)
     $sql = @'
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
@@ -311,7 +315,7 @@ BEGIN
     FROM sidata.CiFindingState s LEFT JOIN sidata.Ci c ON c.CiId = s.CiId
     WHERE s.State <> N'closed'/*R:s.OwnerKey*//*ABS*/ AND NOT EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey)
       AND NOT EXISTS (SELECT 1 FROM @fr r WHERE s.DetectedBy IS NULL OR s.DetectedBy = N'' OR CHARINDEX(N';' + REPLACE(r.Name, N' ', N'') + N';', N';' + REPLACE(s.DetectedBy, N' ', N'') + N';') > 0)
-      AND NOT EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = s.OwnerKey);
+      AND NOT EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = s.OwnerKey)/*SI_MDC_HOLD*/;
     SET @absent = @@ROWCOUNT;
     -- #533: absent findings of a disabled, left-out asset are FROZEN -- untouched above (no count, no close)
     SELECT @frozen = COUNT(*) FROM sidata.CiFindingState s
@@ -322,6 +326,7 @@ BEGIN
         WHERE s.State <> N'closed'/*R:s.OwnerKey*/ AND NOT EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey)
           AND NOT EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = s.OwnerKey)
           AND EXISTS (SELECT 1 FROM @fr r WHERE s.DetectedBy IS NULL OR s.DetectedBy = N'' OR CHARINDEX(N';' + REPLACE(r.Name, N' ', N'') + N';', N';' + REPLACE(s.DetectedBy, N' ', N'') + N';') > 0));
+/*SI_MDC_COUNT*/
     -- (2026-12-03) the closes of this collection and how many of them were a change of key, in ONE read (IX_CiFindingState_Closed:
     -- a seek on the closed state and this time, the reason carried) -- the same two numbers as the two counts before
     SELECT @closed = COUNT(*), @rekeyed = COUNT(CASE WHEN CloseReason = N'rekeyed' THEN 1 END) FROM sidata.CiFindingState WHERE State = N'closed' AND ClosedAt = @t/*R:OwnerKey*/;
@@ -417,6 +422,20 @@ END
     $rcSeg = "    INSERT #rcs (ReportName, FromTime, LastTime, NextFrom, QueryHash)`n" + (Get-SIDataReportChangeSegmentSql) + ';'
     if ($Ranged) { $rcSeg = '/*RCJ{*/' + $rcSeg + '/*}RCJ*/' }
     $out = $sql.Replace('/*SI_RC_SEGMENTS*/', $rcSeg)
+    $mdcHold = ''; $mdcCount = ''
+    if ($WithMdcNotUsed) {
+        $frFill += "`n" + (Get-SIDataMdcNotUsedDeclSql)
+        $mdcHold = "`n      AND NOT " + (Get-SIDataMdcHeldSql)
+        $mdcCount = @"
+    -- 3.1.85 (TRUST-1 point 9): so are the absent Defender for Cloud findings of a subscription where it is not used (counted once)
+    SET @frozen = @frozen + (SELECT COUNT(*) FROM sidata.CiFindingState s
+        WHERE s.State <> N'closed'/*R:s.OwnerKey*/ AND NOT EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey)
+          AND NOT EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = s.OwnerKey)
+          AND NOT EXISTS (SELECT 1 FROM @fr r WHERE s.DetectedBy IS NULL OR s.DetectedBy = N'' OR CHARINDEX(N';' + REPLACE(r.Name, N' ', N'') + N';', N';' + REPLACE(s.DetectedBy, N' ', N'') + N';') > 0)
+          AND $(Get-SIDataMdcHeldSql));
+"@
+    }
+    $out = $out.Replace('/*SI_MDC_HOLD*/', $mdcHold).Replace('/*SI_MDC_COUNT*/', $mdcCount.TrimEnd())
     $out = $out.Replace('/*SI_DISABLED_OWNERS*/', $fill).Replace('/*SI_FROZEN_REPORTS*/', $frFill).Replace('/*SI_EQUIVALENCE_DECL*/', $eqDecl).Replace('/*SI_EQUIVALENCE*/', $eqStep)
     $out = Convert-SIDataFindingStateRangeText -Sql $out -Ranged:$Ranged
     if ($FromStage) {
@@ -538,6 +557,27 @@ ELSE
 $(Get-SIDataReportChangeSegmentSql -Json)
     FOR JSON PATH), N'[]');
 "@
+}
+
+function Get-SIDataMdcNotUsedDeclSql {
+    <# PURE. 3.1.85 (TRUST-1 point 9): @fm, the subscriptions in @mdcNotUsed (Get-SIDataFindingStateSql -WithMdcNotUsed). #>
+    @'
+DECLARE @fm TABLE (Sub NVARCHAR(36) NOT NULL PRIMARY KEY);
+INSERT @fm SELECT DISTINCT LOWER(LEFT(z.k, 36)) FROM OPENJSON(ISNULL(@mdcNotUsed, N'[]')) WITH (k NVARCHAR(64) '$') z WHERE z.k IS NOT NULL AND z.k <> N'';
+'@
+}
+
+function Get-SIDataMdcHeldSql {
+    <#
+        PURE. 3.1.85 (TRUST-1 point 9): the condition "this lifecycle row (s) is a Defender for Cloud finding of a subscription
+        in @fm". Evaluated only on the rows the absence step already reads (open, absent from this collection) -- no read of
+        its own: the CI's Azure link is a seek on sidata.CiLink's clustered key (CiId, ...), the 'asset:' owner key is read
+        as it is. A finding another report also found is held with it (its absence is not known either).
+    #>
+    # ONE parenthesised condition: it is used as 'AND NOT <this>' (NOT must cover all of it)
+    "((ISNULL(s.DetectedBy, N'') LIKE N'%Azure[_]Recommendations[_]%' OR ISNULL(s.DetectedBy, N'') LIKE N'%Azure[_]DefenderRecommendations[_]%')" +
+    " AND EXISTS (SELECT 1 FROM @fm m WHERE s.OwnerKey LIKE N'asset:/subscriptions/' + m.Sub + N'/%'" +
+    " OR EXISTS (SELECT 1 FROM sidata.CiLink l WHERE l.CiId = s.CiId AND l.NativeId LIKE N'/subscriptions/' + m.Sub + N'/%')))"
 }
 
 function Get-SIDataCiStagedFrozenOwnersSql {
@@ -1317,6 +1357,9 @@ function Invoke-SIDataCiLifecycle {
           # per report: the reports this run could not complete (Test-SIDataFindingCollectionComplete's FrozenReports) -- the
           # absent findings they found freeze this run; everything else closes as usual
           [AllowEmptyCollection()][string[]]$FrozenReports = @(),
+          # 3.1.85 (TRUST-1 point 9): the subscriptions the newest collection found "Defender for Cloud not used"
+          # (Read-SIMdcNotUsedState) -- the absent Defender for Cloud findings there freeze, PER FINDING (-WithMdcNotUsed)
+          [AllowEmptyCollection()][string[]]$MdcNotUsed = @(),
           # #639: this collection's input is already in sidata.CiFindingLifecycleStage (staged page by page by the data sync):
           # nothing is read from -Items. Without it, -Items are staged here in chunks when the database has the staging table
           # (a database without it -- not updated yet -- is sent the input as before)
@@ -1377,12 +1420,14 @@ function Invoke-SIDataCiLifecycle {
             }
             $frz = @($FrozenReports | Where-Object { "$_".Trim() })
             if ($frz.Count) { $lp['frozenReports'] = ConvertTo-Json -InputObject @($frz) -Compress }
+            $mnu = @($MdcNotUsed | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Select-Object -Unique)
+            if ($mnu.Count) { $lp['mdcNotUsed'] = ConvertTo-Json -InputObject @($mnu) -Compress }
             if ($useStage -and (Test-SIDataLifecycleRanged $Invoke)) {
                 # 2026-10-29 a real database: one OwnerKey range at a time, each its own transaction (one transaction over every
                 # lifecycle row ran past the platform's limit at the largest installs)
-                $rows = @(Invoke-SIDataFindingStateRanged -Invoke $Invoke -Sql (Get-SIDataFindingStateSql -WithDisabledOwners -WithEquivalence -FromStage -WithFrozenReports:($frz.Count -gt 0) -Ranged) -Params $lp -Snap $snapIso -Log $Log)
+                $rows = @(Invoke-SIDataFindingStateRanged -Invoke $Invoke -Sql (Get-SIDataFindingStateSql -WithDisabledOwners -WithEquivalence -FromStage -WithFrozenReports:($frz.Count -gt 0) -WithMdcNotUsed:($mnu.Count -gt 0) -Ranged) -Params $lp -Snap $snapIso -Log $Log)
             } else {
-                $rows = @(Get-SIDataSeamRows -Invoke $Invoke -Sql (Get-SIDataFindingStateSql -WithDisabledOwners -WithEquivalence -FromStage:$useStage -WithFrozenReports:($frz.Count -gt 0)) -Params $lp)
+                $rows = @(Get-SIDataSeamRows -Invoke $Invoke -Sql (Get-SIDataFindingStateSql -WithDisabledOwners -WithEquivalence -FromStage:$useStage -WithFrozenReports:($frz.Count -gt 0) -WithMdcNotUsed:($mnu.Count -gt 0)) -Params $lp)
             }
             if ($useStage) { try { Clear-SIDataCiStage -Invoke $Invoke -Table 'sidata.CiFindingLifecycleStage' } catch { } }
             # the answer is the row that carries the counts -- anything else (no row, a row without them) is NOT "0 new": it

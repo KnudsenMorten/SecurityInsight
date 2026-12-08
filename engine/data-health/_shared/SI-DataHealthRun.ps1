@@ -81,6 +81,13 @@ function Invoke-SIDataHealthCycle {
             $feed = @(Read-SIDataHealthRows -Invoke $Invoke -Sql (Get-SIDataHealthFeedCountSql) -Params @{ Provider = $s.Provider; RecordTypes = $types; ActiveDays = [int]$s.ActiveDays }) | Select-Object -First 1
             $newest = Get-SIDataHealthItem $feed 'CollectionTime'
             $storedCount = 0L; $sc = Get-SIDataHealthItem $feed 'Records'; if ($null -ne $sc -and "$sc" -match '^\d+$') { $storedCount = [long]"$sc" }
+            # 3.1.85: the newest COMPLETE collection is older than the newest records of the source (the newer collections were
+            # not complete) -- its records and count are not today's: NOT CHECKED, never compared with today's source count
+            $stale = Test-SIDataHealthStaleCollection -NewestGood $newest -NewestStored (Get-SIDataHealthItem $feed 'NewestStored')
+            if ($stale) {
+                & $addResult 'source' $s.Id $s.Label 0 0 0 0 $m 'not-checked' ('the newest complete {0} collection is from {1:yyyy-MM-dd HH:mm} UTC; the newer ones were incomplete -- see the collection log' -f $s.Label, (ConvertTo-SIDataHealthUtc $newest))
+                continue
+            }
             # THE COUNT: the producer's (the collection's own, same collection), else the source's own cheap count
             $count = Get-SIDataHealthProducerCount -Source $s -Mark $mark -NewestCollection $newest
             $countFrom = 'the collection''s own count'
@@ -100,7 +107,7 @@ function Invoke-SIDataHealthCycle {
                 continue
             }
             # THE SAMPLE: a fixed number of the newest collection's records, read by id from the source
-            $cmp = $null; $whole = $false; $failedN = 0; $goneN = 0; $keys = @(); $present = @()
+            $cmp = $null; $whole = $false; $failedN = 0; $goneN = 0; $keys = @(); $present = @(); $notUsedN = 0; $notUsedSubs = 0
             # 3.1.84: a source whose own count can answer short (-Sources.<id>.SampleWhenCountEmpty -- Defender for Cloud: Resource
             # Graph no longer answers for some subscriptions, the collection read them from the assessments API) is still read by
             # id when that count says 0 while the collection holds records: the by-id read asks both paths, and only when it too
@@ -123,6 +130,13 @@ function Invoke-SIDataHealthCycle {
                 $present = @($got.Rows | Where-Object { $null -ne $_ -and $want.Contains([string](Get-SIDataHealthItem $_ 'Key')) -and -not $failed.Contains([string](Get-SIDataHealthItem $_ 'Key')) })
                 # a sampled record the source no longer holds was deleted there since the collection: not SI's miss, said
                 $goneN = [Math]::Max(0, $keys.Count - $failedN - $present.Count)
+                # 3.1.85 (owner 2026-12-07: "defender for cloud is optional and controlled individually by customers"): of the
+                # gone ones, those in a subscription where the source is no longer used on purpose (NotUsed) -- taken off the
+                # stored side the same way (the source's count no longer has them either), said as what they are
+                $nuSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                foreach ($k in @($got.NotUsed)) { if ($k -and $want.Contains([string]$k) -and -not $failed.Contains([string]$k)) { [void]$nuSet.Add([string]$k) } }
+                $notUsedN = [Math]::Min($goneN, $nuSet.Count)
+                $notUsedSubs = @(@($nuSet) | ForEach-Object { if ([string]$_ -match '(?i)/subscriptions/([^/]+)') { $Matches[1].ToLowerInvariant() } } | Select-Object -Unique).Count
                 $cmp = Compare-SIDataHealthSource -Source $s -Sampled $present -Stored $stored -NewestCollection $newest
                 # every stored record read, none failed: the rule before applies whole (one sum)
                 $whole = [bool]($keys.Count -ge $storedCount -and $failedN -eq 0)
@@ -133,10 +147,23 @@ function Invoke-SIDataHealthCycle {
                      -Gone $goneN -Asked ([Math]::Max(0, $keys.Count - $failedN)) -CountIsNow:($countFrom -ne 'the collection''s own count') `
                      -MissingWarnOnly:([bool]($s.PSObject.Properties['CountMissingWarnOnly'] -and $s.CountMissingWarnOnly) -and $countFrom -ne 'the collection''s own count') `
                      -CountShort:$countShort
+            # 3.1.85: the source is no longer used AT ALL where SecurityInsight held its records (its count says 0, every sampled
+            # record that was read is in a subscription where it is turned off, none failed) -- an expected drop, never an
+            # anomaly: ok, nothing missing. A failed read beside it keeps the rule before (a real fault still counts).
+            $allNotUsed = [bool]($count -eq 0 -and $notUsedN -gt 0 -and $failedN -eq 0 -and @($present).Count -eq 0 -and $notUsedN -ge $goneN)
+            if ($allNotUsed) {
+                $j = [pscustomobject]@{ Sampled = 0L; Found = 0L; Missing = 0L; FieldMismatches = 0L; Drift = 0L; Allowed = [long](Get-SIDataHealthAllowed -Sampled 0 -Margin $m)
+                                        FieldsRead = 0L; FieldsAllowed = 0L; Verdict = 'ok'; Why = ''; WarnMissing = $false }
+            }
             $why = $j.Why
             if ($count -gt 0 -and $countFrom) { $why = & $joinWhy $why ('counted by {0}' -f $countFrom) }
             if ($failedN -gt 0) { $why = & $joinWhy $why ('{0} of {1} sampled record(s) could not be read from the source and were left out' -f $failedN, $keys.Count) }
-            if ($goneN -gt 0) { $why = & $joinWhy $why ('{0} sampled record(s) were deleted in the source after the collection' -f $goneN) }
+            if ($notUsedN -gt 0) {
+                $nuLine = ('{0} is no longer used on {1} subscription(s) -- {2} sampled record(s) are there; an expected drop, not missing data' -f $(if ($s.Id -eq 'mdc') { 'Defender for Cloud' } else { $s.Label }), [Math]::Max(1, $notUsedSubs), $notUsedN)
+                $why = & $joinWhy $why $nuLine
+                & $Log 'INFO' ('source {0}: {1}' -f $s.Label, $nuLine)
+            }
+            if ($goneN - $notUsedN -gt 0) { $why = & $joinWhy $why ('{0} sampled record(s) were deleted in the source after the collection' -f ($goneN - $notUsedN)) }
             $why = & $joinWhy $why (Format-SIDataHealthDriftText -Drift $j.Drift -Kind 'source')
             & $addResult 'source' $s.Id $s.Label $j.Sampled $j.Found $j.Missing $j.FieldMismatches $m $j.Verdict $why $j.Drift $j.Allowed
             if ($j.PSObject.Properties['WarnMissing'] -and $j.WarnMissing) { & $Log 'WARN' ('source {0}: {1} record(s) the source''s count has beyond the newest collection -- said only, never a hold (3.1.66: the count covers another set until both are compared)' -f $s.Label, $j.Missing) }
@@ -277,6 +304,17 @@ function Invoke-SIDataHealthCycle {
     [pscustomobject]$out
 }
 
+function Test-SIDataHealthStaleCollection {
+    <# PURE (3.1.85). Is the newest COMPLETE collection of a source (-NewestGood) older than its newest stored records
+       (-NewestStored, complete or not) by more than the newest-collection tolerance (6 h, the window every stored read of
+       the check uses)? Then the newer collections were not complete and the check has nothing current to compare. Either
+       time unknown = $false (as before). #>
+    param([AllowNull()]$NewestGood, [AllowNull()]$NewestStored, [int]$ToleranceHours = 6)
+    $g = ConvertTo-SIDataHealthUtc $NewestGood; $s = ConvertTo-SIDataHealthUtc $NewestStored
+    if ($null -eq $g -or $null -eq $s) { return $false }
+    [bool]($s -gt $g.AddHours($ToleranceHours))
+}
+
 function ConvertTo-SIDataHealthByIdResult {
     <# PURE (RUN-WEIGHT-1). A source's by-id answer as @{ Rows; Failed }: the rows as they came, or an answer that already
        carries Rows (and Failed: the keys whose read failed). Nothing = no rows, nothing failed. #>
@@ -287,10 +325,13 @@ function ConvertTo-SIDataHealthByIdResult {
         $hasRows = $false
         if ($x -is [System.Collections.IDictionary]) { $hasRows = $x.Contains('Rows') } elseif ($x.PSObject.Properties['Rows']) { $hasRows = $true }
         if ($hasRows) {
-            return [pscustomobject]@{ Rows = @(@(Get-SIDataHealthItem $x 'Rows') | Where-Object { $null -ne $_ }); Failed = @(@(Get-SIDataHealthItem $x 'Failed') | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+            # 3.1.85 NotUsed: keys the source answered for as "not used here on purpose" (Defender for Cloud turned off on the
+            # resource's subscription) -- neither rows nor failed reads
+            return [pscustomobject]@{ Rows = @(@(Get-SIDataHealthItem $x 'Rows') | Where-Object { $null -ne $_ }); Failed = @(@(Get-SIDataHealthItem $x 'Failed') | Where-Object { $_ } | ForEach-Object { [string]$_ })
+                                      NotUsed = @(@(Get-SIDataHealthItem $x 'NotUsed') | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
         }
     }
-    [pscustomobject]@{ Rows = $a; Failed = @() }
+    [pscustomobject]@{ Rows = $a; Failed = @(); NotUsed = @() }
 }
 
 function Get-SIDataHealthOutcome {

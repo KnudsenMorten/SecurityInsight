@@ -2610,6 +2610,40 @@ function Resolve-RARoleReadUpstream {
     [pscustomobject]@{ Outcome = [pscustomobject]@{ ExitReason = 'success'; Message = ''; RolesOnly = $false }; Reports = $names; Why = $why }
 }
 
+# owner 2026-12-07: the columns a collection stamps with the machine that ran it (Invoke-Output's host identity columns) --
+# not a fact about any asset, so a report that names them is not holding on an asset's value
+$script:RAColumnLagHostColumns = @('Computer', 'ComputerFqdn', 'UserLoggedOn')
+
+function Resolve-RAColumnLagUpstream {
+    <#
+        PURE. Owner 2026-12-07 ("the first run after a release that adds a column must never leave customers on old data"):
+        a profile run whose values for some NON-KEY columns were not stored (Azure had not applied the rule change yet --
+        Get-SIUpstreamOutcome LagColumns, 'Engine|Table|Column') is COMPLETE: the collection stays trusted. But those values
+        are NOT KNOWN for this run, and absence is never remediation: every report whose query names one of those columns
+        (a whole word; the host columns left out) is NOT COMPLETE -- a named report, so the per-report freeze keeps what it
+        found and closes nothing of it. Reports that do not read them are untouched. Returns @{ Reports; Columns; Why }.
+    #>
+    param($Outcome, [AllowEmptyCollection()][object[]]$Reports = @(), [AllowEmptyCollection()][string[]]$Names = @())
+    $none = [pscustomobject]@{ Reports = [string[]]@(); Columns = [string[]]@(); Why = '' }
+    if ($null -eq $Outcome) { return $none }
+    $lp = $Outcome.PSObject.Properties['LagColumns']
+    if (-not $lp -or -not @($lp.Value).Count) { return $none }
+    $cols = @(@($lp.Value) | ForEach-Object { @(([string]$_) -split '\|')[-1].Trim() } | Where-Object { $_ -and $script:RAColumnLagHostColumns -notcontains $_ } | Sort-Object -Unique)
+    if (-not $cols.Count) { return $none }
+    $want = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @($Names)) { if ($n) { [void]$want.Add([string]$n) } }
+    $rx = '(?i)(?<![A-Za-z0-9_])(' + (($cols | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(?![A-Za-z0-9_])'
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @($Reports)) {
+        if ($null -eq $r) { continue }
+        $name = [string]$r.ReportName; if (-not $name -or ($want.Count -gt 0 -and -not $want.Contains($name))) { continue }
+        if ([regex]::IsMatch([string]$r.ReportQuery, $rx)) { $out.Add($name) }
+    }
+    $names = [string[]]@($out | Sort-Object -Unique)
+    $why = ('the newest profile run could not store its values for {0} yet (Azure was still applying a new column) -- they are not known for this run, so what this report found is kept and nothing of it is closed' -f ($cols -join ', '))
+    [pscustomobject]@{ Reports = $names; Columns = [string[]]$cols; Why = $(if ($names.Count) { $why } else { '' }) }
+}
+
 function Get-RALaCopySql {
     <#
         #743 (1) THE LOG ANALYTICS COPY IS COMPLETE: the mark on the collection (sidata.Collection / sidata.SummaryLoad

@@ -1592,8 +1592,17 @@ function Get-SIDbInitUpdaterGraphRoleNames {
 }
 
 function Get-SIDbInitRefusedGraphRoleNames {
-    <# PURE. G5 (decided, least privilege): application permissions the updater identity is NEVER given by SecurityInsight. #>
-    @('RoleManagement.ReadWrite.Directory')
+    <# PURE. G5 (decided, least privilege): application permissions the updater identity is NEVER given by SecurityInsight --
+       no setup grant, no update, no identity move copy. THE ONE LIST (the identity move reads this function's body from
+       this file). -JustInTime: only the ones that are never held STANDING but that the Support app grants just in time
+       when a support step needs them (framework SI-UPDATER-BROAD-1, owner 2026-12-07 "Yes - do all four" item 3; owner
+       2026-11-15 "never standing"); the rest are refused outright (owner decision dfb35a6a). Nothing here is ever
+       REMOVED by SecurityInsight -- taking a standing one off is Invardia's step (Get-SIDbInitRetiredGraphRoleNames is
+       the only list the product removes). #>
+    param([switch]$JustInTime)
+    $jit = @('AppRoleAssignment.ReadWrite.All', 'Group.ReadWrite.All', 'DelegatedPermissionGrant.ReadWrite.All')
+    if ($JustInTime) { return $jit }
+    @('RoleManagement.ReadWrite.Directory') + $jit
 }
 
 function Resolve-SIDbInitUpdaterGraphRoles {
@@ -1791,11 +1800,16 @@ function Test-SIDbInitUpdaterGraphRoles {
     $h = @($Held | Where-Object { $_ })
     $missing = @(Get-SIDbInitUpdaterGraphRoleNames | Where-Object { $_.Required -and $h -notcontains $_.Value } | ForEach-Object Value)
     $extra = @(Get-SIDbInitRefusedGraphRoleNames | Where-Object { $h -contains $_ })
+    # SI-UPDATER-BROAD-1: the broad rights the Support app grants just in time -- held standing they are said, never removed
+    # here (Invardia takes them off)
+    $jit = @(Get-SIDbInitRefusedGraphRoleNames -JustInTime)
+    $extraJit = @($extra | Where-Object { $jit -contains $_ }); $extraNever = @($extra | Where-Object { $jit -notcontains $_ })
     # G5a: the retired PIM-for-Groups permissions it still holds (the caller takes them off, Remove-SIDbInitRetiredGraphRoles)
     $retired = @(Get-SIDbInitRetiredGraphRoleNames | Where-Object { $h -contains $_ })
     $lines = New-Object System.Collections.Generic.List[string]
     if ($missing.Count) { $lines.Add(('WARNING: the updater identity does not hold the Microsoft Graph application permission(s) {0}, so it cannot read the database setup job''s membership of the SQL admin group -- setup grants them (the guided install, or setup\Start-SIDbInitJob.ps1 through the Support app); the update goes on' -f ($missing -join ', '))) }
-    if ($extra.Count) { $lines.Add(('WARNING: the updater identity holds {0}, more than it needs -- an Entra administrator removes it' -f ($extra -join ', '))) }
+    if ($extraNever.Count) { $lines.Add(('WARNING: the updater identity holds {0}, more than it needs -- an Entra administrator removes it' -f ($extraNever -join ', '))) }
+    if ($extraJit.Count) { $lines.Add(('WARNING: the updater identity holds {0} standing, more than it needs -- never held standing, granted just in time by the Support app when a step needs it; the support partner removes it' -f ($extraJit -join ', '))) }
     if ($retired.Count) { $lines.Add(('the updater identity still holds {0}, which it no longer needs (it only reads the membership) -- taken off now' -f ($retired -join ', '))) }
     [pscustomobject]@{ Ok = ($missing.Count -eq 0); Missing = $missing; Extra = $extra; Retired = $retired; Lines = $lines.ToArray() }
 }

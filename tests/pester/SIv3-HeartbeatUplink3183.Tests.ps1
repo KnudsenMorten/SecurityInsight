@@ -262,8 +262,51 @@ Describe '#1567 HB-EDGE-1: a heartbeat at each run''s start and end' {
         $cb | Should -Match "\`$cxEdge = Start-SIHeartbeatEdge -Base \(\[string\]\`$armSeams\.Base\) -Edge 'run-end' -FlowRunId \(\[string\]\`$cx\.FlowRunId\)"
         $cb.IndexOf('Start-SIHeartbeatEdge') | Should -BeGreaterThan $cb.IndexOf('Send-SIForceCancelledRunRecord') -Because 'the forced cancel''s run record goes first'
         $hb = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\heartbeat\Invoke-SIHeartbeat.ps1'))
-        $hb | Should -Match "\`$extraWhy -in @\('support-access', 'run-start', 'run-end'\)"
+        $hb | Should -Match "\`$extraWhy -in @\('support-access', 'run-start', 'run-end', 'findings-stored'\)"
         $hb | Should -Match '-Extra:\$extra -ExtraReason'
+    }
+    It '3.1.85: the findings edge is the Detailed Risk Analysis step ending with Success -- nothing else' {
+        Test-SIHeartbeatFindingsEdge -Step ([pscustomobject]@{ Job = 'risk-analysis-detailed'; State = 'Success' }) | Should -BeTrue
+        foreach ($st in 'Failed', 'TimedOut', 'Skipped', 'Interrupted', 'Running', 'Starting', 'Waiting', '') {
+            Test-SIHeartbeatFindingsEdge -Step ([pscustomobject]@{ Job = 'risk-analysis-detailed'; State = $st }) | Should -BeFalse -Because "state $st stored nothing new"
+        }
+        foreach ($j in 'risk-analysis', 'asset-datasync', 'asset-correlation', 'verification') {
+            Test-SIHeartbeatFindingsEdge -Step ([pscustomobject]@{ Job = $j; State = 'Success' }) | Should -BeFalse -Because "$j is not the step that stores the findings"
+        }
+        Test-SIHeartbeatFindingsEdge -Step $null | Should -BeFalse
+        # the job key is the pipeline's (config\job-flow.locked.json)
+        $map = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'config\job-flow.locked.json')) | ConvertFrom-Json
+        @($map.jobs | Where-Object { $_.key -eq 'risk-analysis-detailed' }).Count | Should -Be 1
+    }
+    It '3.1.85: findings-stored starts the SAME heartbeat job (SI_HEARTBEAT_EXTRA = findings-stored), once per run, beside run-start / run-end' {
+        $script:Posts = New-Object System.Collections.Generic.List[object]
+        $arm = { param($Method, $Path, $Body) if ($Method -eq 'GET') { return $script:Job }; $script:Posts.Add([pscustomobject]@{ Path = $Path; Body = $Body }); [pscustomobject]@{ name = 'caj-si-heartbeat-f1' } }
+        $sent = @{}
+        foreach ($e in 'run-start', 'findings-stored', 'run-end') { (Start-SIHeartbeatEdge -Arm $arm -Base '/x/jobs' -Edge $e -FlowRunId 'flow-7' -Sent $sent).Started | Should -BeTrue }
+        (Start-SIHeartbeatEdge -Arm $arm -Base '/x/jobs' -Edge 'findings-stored' -FlowRunId 'flow-7' -Sent $sent).Why | Should -Be 'sent already for this run'
+        $script:Posts.Count | Should -Be 3 -Because 'never more than the edges: one start, one after the findings, one end per run'
+        $script:Posts[1].Path | Should -BeExactly '/x/jobs/caj-si-heartbeat/start'
+        @(@($script:Posts[1].Body.containers[0].env) | Where-Object { $_.name -eq 'SI_HEARTBEAT_EXTRA' })[0].value | Should -BeExactly 'findings-stored'
+        # a start Azure refuses is one answer, never a failed step
+        $r = Start-SIHeartbeatEdge -Arm { param($m, $p, $b) throw 'HTTP 403' } -Base '/x/jobs' -Edge 'findings-stored' -FlowRunId 'f'
+        $r.Started | Should -BeFalse; $r.Why | Should -Match '403'
+    }
+    It '3.1.85 WIRING: the runner sends findings-stored at a step''s END only when the findings edge holds, inside try, container only' {
+        $runner = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
+        $runner | Should -Match "if \(\`$Phase -eq 'End' -and \`$siEdgeOn -and \`$State -and [^\r\n]*\) \{\s*\r?\n\s*try \{ if \(Test-SIHeartbeatFindingsEdge -Step \`$StepRec\) \{ & \`$siRunEdge 'findings-stored' \(\[string\]\`$State\.FlowRunId\) \} \} catch \{ \}"
+        $runner | Should -Match "'findings-stored' \{ 'stored findings \(Risk Analysis Detailed\)' \}"
+        # the runner's edge block is the only caller; it goes through the short seam (no -Arm)
+        $runner | Should -Not -Match 'Start-SIHeartbeatEdge -Arm'
+    }
+    It '3.1.85: the extra heartbeat after the stored findings says why' {
+        $ctx = [pscustomobject]@{ Mode = 'identified'; Endpoint = 'https://stub.example.test/report'; AccessCode = 'inv-TESTKEYabcdefghijklmnopqrstuvwxyz'
+            Edition = 'pro'; LicenceState = 'valid'; Version = '3.1.85'; Hosting = 'container'; RuntimeIdentity = 'mi-container'; Ring = 2
+            InstallId = ''; TenantId = '7f3e2a10-4b5c-4d6e-8f90-a1b2c3d4e5f6'; StateDirectory = ''; EnvironmentName = 'Contoso'; LicenceId = ''; Endpoints = @(); AnonymousReason = '' }
+        $claim = { param($sql, $p, $mode) if ($sql -match 'HeartbeatJob') { @{ Claimed = 1 } } }
+        $tx = { param($Record, $Endpoint, $AccessCode, $TimeoutSec) [pscustomobject]@{ Status = 'ok'; Reason = 'ok'; SupersededBy = '' } }
+        $r = Send-SIHeartbeatTick -Context $ctx -Transport $tx -Now $script:Now -ClaimInvoke $claim -HeartbeatCounts { @{} } `
+                -SetupStepRows @() -SupportGrantStatus { param($n) $null } -SupportSqlAccess { param($n) $null } -FieldSwitch @{} -Extra -ExtraReason 'findings-stored'
+        ('{0}: {1}' -f $r.Status, $r.Reason) | Should -Match '^sent: .*the extra heartbeat after Risk Analysis Detailed stored its findings'
     }
     It 'the extra heartbeat goes outside the half hour''s claim and says why' {
         # the same stubs as SIv3-SupportAccessState (the support-access extra heartbeat)

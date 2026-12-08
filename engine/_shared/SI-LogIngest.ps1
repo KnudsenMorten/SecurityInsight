@@ -634,8 +634,19 @@ function Send-SILogData {
           [string]$BatchAmount, [bool]$EnableUploadViaLogHub, [string]$LogHubPath,
           [string]$AzAppId, [string]$AzAppSecret, [string]$AzAppCertificateThumbprint, [string]$AzAppCertificateStoreLocation, [string]$TenantId,
           [Nullable[bool]]$EnableCompression, [Nullable[bool]]$UseManagedIdentity, [string]$ManagedIdentityClientId)
-    $out = Send-SILogDataRest @PSBoundParameters
-    # Columns added to this rule earlier in the run: check that Log Analytics really stores their values.
+    # Columns added to this rule earlier in the run (owner 2026-12-07): the rule was changed FIRST; before the rows go, a few
+    # of them are posted one at a time until Azure is seen storing every column (Invoke-SILogNewColumnProbe), THEN the rest.
+    # Not confirmed within its bound -> the rest is posted anyway and the check after the post decides (column-lag).
+    $bound = @{}; foreach ($k in $PSBoundParameters.Keys) { $bound[$k] = $PSBoundParameters[$k] }
+    # the probe calls it with the rows and the call's own arguments (without Data)
+    $post = { param($rows, $callArgs) $p = @{}; foreach ($k in @($callArgs.Keys)) { $p[$k] = $callArgs[$k] }; $p['Data'] = @($rows); Send-SILogDataRest @p }
+    $probe = Invoke-SILogNewColumnProbe -DcrName $DcrName -TableName $TableName -Data $Data -Bound $bound -Post $post
+    # the rows the probe did not post (all of them when it did not run), forwarded as every wrapper forwards: @PSBoundParameters
+    $out = $null
+    if ($probe.Probed) { $PSBoundParameters['Data'] = @($probe.Rest) }
+    if (-not $probe.Probed -or @($probe.Rest).Count -gt 0) { $out = Send-SILogDataRest @PSBoundParameters }
+    if ($probe.Probed) { $PSBoundParameters['Data'] = $Data }
+    # Columns added to this rule earlier in the run, not confirmed by the probe: check that Log Analytics really stores their values.
     Confirm-SILogNewColumns -DcrName $DcrName -TableName $TableName -Data $Data -Bound $PSBoundParameters
     $out
 }
@@ -916,8 +927,14 @@ function Get-SILogRowsCollectionTime {
 
 function Get-SILogColumnCheckKql {
     <# PURE. Rows of this run in the table, and how many carry a value in each new column (C0, C1, ... in -Columns order). #>
-    param([Parameter(Mandatory)][string]$TableName, [Parameter(Mandatory)][string[]]$Columns, [AllowNull()]$CollectionTime, [AllowNull()]$PostedSince)
+    # -RowKeyColumn / -RowKeyValue: only the row(s) of that key (the probe before a post, Invoke-SILogNewColumnProbe)
+    param([Parameter(Mandatory)][string]$TableName, [Parameter(Mandatory)][string[]]$Columns, [AllowNull()]$CollectionTime, [AllowNull()]$PostedSince,
+          [string]$RowKeyColumn = '', [string]$RowKeyValue = '')
     $t = ($TableName -replace '_CL$', '') -replace '[^A-Za-z0-9_]', ''
+    $rowFilter = ''
+    if ($RowKeyColumn -and $RowKeyValue) {
+        $rowFilter = "`n| where tostring(column_ifexists(""{0}"", """")) == ""{1}""" -f ($RowKeyColumn -replace '[^A-Za-z0-9_]', ''), ($RowKeyValue -replace '\\', '\\' -replace '"', '\"')
+    }
     $agg = for ($i = 0; $i -lt $Columns.Count; $i++) {
         'C{0} = countif(isnotempty(tostring(column_ifexists("{1}", ""))))' -f $i, ($Columns[$i] -replace '[^A-Za-z0-9_]', '')
     }
@@ -928,7 +945,7 @@ function Get-SILogColumnCheckKql {
         $since = ([datetime]$PostedSince).ToUniversalTime().AddMinutes(-1).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
         "| where TimeGenerated >= datetime($since)"
     }
-    "{0}_CL`n{1}`n| summarize Rows = count(), {2}" -f $t, $filter, ($agg -join ', ')
+    "{0}_CL`n{1}{3}`n| summarize Rows = count(), {2}" -f $t, $filter, ($agg -join ', '), $rowFilter
 }
 
 function Get-SILogColumnCheckVerdict {
@@ -976,9 +993,10 @@ function Wait-SILogColumnsStored {
         that are still missing after 15 minutes are reported, not waited for). A query that fails ends the check.
     #>
     param([Parameter(Mandatory)][string]$WorkspaceResourceId, [Parameter(Mandatory)][string]$TableName, [Parameter(Mandatory)][string[]]$Columns,
-          [AllowNull()]$CollectionTime, [AllowNull()]$PostedSince, [int]$ExpectedRows = 1, $Bound, [int]$WindowSec = 0)
+          [AllowNull()]$CollectionTime, [AllowNull()]$PostedSince, [int]$ExpectedRows = 1, $Bound, [int]$WindowSec = 0,
+          [string]$RowKeyColumn = '', [string]$RowKeyValue = '')
     if ($WindowSec -le 0) { $WindowSec = 900; $o = 0; if ([int]::TryParse([string]$global:SI_LogIngest_NewColumnCheckSec, [ref]$o) -and $o -gt 0) { $WindowSec = $o } }
-    $kql = Get-SILogColumnCheckKql -TableName $TableName -Columns $Columns -CollectionTime $CollectionTime -PostedSince $PostedSince
+    $kql = Get-SILogColumnCheckKql -TableName $TableName -Columns $Columns -CollectionTime $CollectionTime -PostedSince $PostedSince -RowKeyColumn $RowKeyColumn -RowKeyValue $RowKeyValue
     $waited = 0; $step = 30
     $last = [pscustomobject]@{ Verdict = 'not-landed'; Rows = 0; Missing = @($Columns) }
     while ($true) {
@@ -1004,9 +1022,41 @@ function Add-SILogIngestNote {
     <# Something a publish could not deliver in full, for the run's outcome (Get-SIRunOutcome). #>
     # -Kind 'column-lag' (#414): only NEW, non-key columns were not stored yet (Azure's propagation delay) -- the rows and
     # their key columns are there, so a Risk Analysis run says it as a warning and is NOT partial for it.
-    param([Parameter(Mandatory)][string]$Table, [string[]]$Columns = @(), [Parameter(Mandatory)][string]$Message, [string]$Kind = 'incomplete')
+    # -Missing: the columns whose values were NOT stored (column-lag: not known for this run -- Get-SIRunOutcome says them)
+    param([Parameter(Mandatory)][string]$Table, [string[]]$Columns = @(), [Parameter(Mandatory)][string]$Message, [string]$Kind = 'incomplete',
+          [string[]]$Missing = @())
     if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = New-Object System.Collections.Generic.List[object] }
-    [void]$global:SI_LogIngestNotes.Add([pscustomobject]@{ Table = $Table; Columns = @($Columns); Message = $Message; Kind = $Kind })
+    [void]$global:SI_LogIngestNotes.Add([pscustomobject]@{ Table = $Table; Columns = @($Columns); Message = $Message; Kind = $Kind; Missing = @($Missing | Where-Object { $_ }) })
+}
+
+function Get-SILogProfileKeyColumns {
+    <#
+        PURE. The columns of a PROFILE table (SI_<x>_Profile_CL) that something DOWNSTREAM identifies, links or tracks an
+        asset by -- a value of one of them not stored is a real loss, never column-lag: the run stays partial and the
+        collection is held, as before (owner 2026-12-07 review: "the old hold also protected everything downstream").
+        Each group is the list its reader reads from the profile tables in Log Analytics:
+          correlation       SI_AssetId + Get-SIJoinableIdTypes + EgNodeId + EntityIds (asset-correlation\_shared\
+                            SI-CorrelationIngest.ps1 Get-SICorrelationProjection / Get-SICorrelationSnapshotKql;
+                            the id list is _shared\SI-AssetIdentity.ps1 $script:SIJoinableIdTypes)
+          CI lifecycle      Tier, SI_TierSetBy / SI_TierReason / SI_TierClaims, AccountEnabled (pro-data\_shared\
+                            SI-DataKql.ps1 Get-SIDataProfileKql, read by asset-cmdb\_shared\SI-AssetLifecycle.ps1)
+          CMDB handoff      asset-cmdb\_shared\SI-CmdbHandoff.ps1 $script:SIHandoffColumns
+        NOT here, on purpose: Computer / ComputerFqdn / UserLoggedOn -- every output stamps them with the machine that ran
+        the collection (asset-profiling\stages\Invoke-Output.ps1 step 5b), no reader above reads them, and they say
+        nothing about an asset. The CI build and its change log read the SQL records, which a rule change does not touch.
+        Keep in step with those lists (tests\pester\SIv3-ColumnLagKeys.Tests.ps1 reads each and fails on a column missing here).
+    #>
+    @(
+        # correlation
+        'SI_AssetId', 'EntityIds', 'EgNodeId', 'ExposureGraphNodeId', 'AadDeviceId', 'MdeDeviceId', 'AzureResourceId', 'AadObjectId',
+        'ActiveDirectoryObjectGuid', 'SecurityIdentifier', 'OnPremObjectGuid', 'AzureVmId',
+        # CI lifecycle
+        'SI_AssetName', 'Tier', 'SI_TierSetBy', 'SI_TierReason', 'SI_TierClaims', 'AccountEnabled',
+        # CMDB handoff
+        'ExposedToInternet', 'Criticality', 'VmId', 'ComputerDnsName', 'Fqdn', 'OsPlatform', 'ResourceType', 'PrincipalType', 'ObjectType',
+        'IdentityType', 'SerialNumber', 'MacAddress', 'IsCmdbOrphan', 'CmdbCiSysId', 'Tags', 'AssetTags', 'Properties', 'CollectionTime', 'RunId',
+        'cmdbDataSensitivity', 'cmdbCriticality', 'AssetType', 'AssetSubtype'
+    )
 }
 
 function Get-SILogIngestNoteKind {
@@ -1015,8 +1065,14 @@ function Get-SILogIngestNoteKind {
         #414 / #294: the KEY columns are the ones a row cannot be placed or read without. A new key column that was not
         stored is a real loss (the data sync refuses such rows); any other new column not stored yet is propagation lag.
     #>
-    param([string]$Verdict, [string[]]$Missing = @())
-    $keys = @('CollectionTime', 'ConfigurationId', 'AssetId', 'AssetName', 'ReportName', 'SecuritySeverity', 'CriticalityTier', 'RiskScoreTotal', 'SolutionVersion')
+    # -Table: the table the columns belong to. A profile table (SI_<x>_Profile) also has Get-SILogProfileKeyColumns as keys;
+    # no table given = every key of both lists (the safe direction).
+    param([string]$Verdict, [string[]]$Missing = @(), [string]$Table = '')
+    # the profile tables' keys too (SI_AssetId / SI_AssetName / PrimaryEntityId): a profile row without them cannot be placed
+    $keys = @('CollectionTime', 'ConfigurationId', 'AssetId', 'AssetName', 'ReportName', 'SecuritySeverity', 'CriticalityTier', 'RiskScoreTotal', 'SolutionVersion',
+              'SI_AssetId', 'SI_AssetName', 'PrimaryEntityId')
+    $t = ([string]$Table -replace '_CL$', '').Trim()
+    if (-not $t -or $t -match '^SI_[A-Za-z0-9]+_Profile$') { $keys = @($keys) + @(Get-SILogProfileKeyColumns) }
     if ($Verdict -ne 'not-stored' -or -not @($Missing).Count) { return 'incomplete' }
     foreach ($m in @($Missing)) { if ($keys -contains ([string]$m).Trim()) { return 'incomplete' } }
     'column-lag'
@@ -1046,6 +1102,14 @@ function Confirm-SILogNewColumns {
     $chg = $global:SI_LogIngestNewColumns[$key]
     $global:SI_LogIngestNewColumns.Remove($key)
     $table = if ($TableName) { $TableName -replace '_CL$', '' } else { [string]$chg.Table }
+    $tk = $table.ToLowerInvariant()
+    $rcache = Get-SILogIngestRunCache
+    # the probe before the post (Invoke-SILogNewColumnProbe): did a probe row confirm the table, and which columns did the
+    # probe rows that were NOT stored lose? Both are taken here, ONCE, so every verdict below judges the union of the
+    # probe rows' losses and the check's own (a key column lost on a probe row is a real loss whatever the check says).
+    $probeOk = ($rcache.ProbeConfirmed -is [hashtable]) -and $rcache.ProbeConfirmed.ContainsKey($tk)
+    if ($probeOk) { $rcache.ProbeConfirmed.Remove($tk) }
+    $probeLost = Get-SILogProbeLost -Table $table
     try {
         $rows = @($Data)
         $newCols = @(Get-SILogColumnsWithValues -Rows $rows -Columns @($chg.Columns))
@@ -1053,43 +1117,190 @@ function Confirm-SILogNewColumns {
         # earlier run or job inside Azure's propagation window), not only of the columns this run added. So once this run
         # changed the rule, EVERY column that carries a value in the posted rows is checked; the new ones first.
         $cols = @(Get-SILogColumnsWithValues -Rows $rows -Columns @(@($newCols) + @(Get-SILogRowColumnNames -Rows $rows) | Select-Object -Unique))
-        if ($newCols.Count -eq 0 -or $cols.Count -eq 0) { return }
+        if ($newCols.Count -eq 0 -or $cols.Count -eq 0) { Add-SILogProbeLostNote -Table $table -Lost $probeLost; return }
         # #475: the wait (half a minute or more) is spent ONCE per table per process -- a run that posts its records in
         # dozens of batches gained new columns batch after batch and waited every time (customer H 2026-10-09)
-        $rcache = Get-SILogIngestRunCache
         if (-not ($rcache.ConfirmedTables -is [hashtable])) { $rcache.ConfirmedTables = @{} }
-        $tk = $table.ToLowerInvariant()
         if ($rcache.ConfirmedTables.ContainsKey($tk)) {
             Write-Host (" [INFO] {0}_CL gained {1} more new column(s) ({2}); this run checked the table's new columns once already, so these are not waited for -- the next run stores them in any case." -f $table, $newCols.Count, ($newCols -join ', '))
+            Add-SILogProbeLostNote -Table $table -Lost $probeLost
             return
         }
         $rcache.ConfirmedTables[$tk] = $true
         $b = @{}; if ($Bound) { foreach ($k in @($Bound.Keys)) { if ($k -ne 'Data') { $b[$k] = $Bound[$k] } } }
-        Write-Host (" [INFO] {0}_CL gained {1} new column(s) in this run ({2}). Azure takes a while to start storing a new column, so this run checks that the values of every column it posted ({3}) arrived ..." -f $table, $newCols.Count, ($newCols -join ', '), $cols.Count)
-        $res = Wait-SILogColumnsStored -WorkspaceResourceId ([string]$chg.WorkspaceResourceId) -TableName $table -Columns $cols `
-                   -CollectionTime (Get-SILogRowsCollectionTime -Rows $rows) -PostedSince ([datetime]::UtcNow.AddSeconds(-60)) -ExpectedRows $rows.Count -Bound $b
-        if ($res.Verdict -eq 'stored') {
-            Write-Host (" [OK]   {0}_CL: the new column(s) hold this run's values." -f $table)
-            return
+        $ct = Get-SILogRowsCollectionTime -Rows $rows
+        if ($probeOk) {
+            # a probe row confirmed the table before the post; propagation is not certain to be the same on every ingestion
+            # node, so ONE cheap read-back of the posted rows (one query, no wait loop). Only a clear 'not-stored' counts;
+            # rows not queryable yet say nothing more than the probe row already did.
+            Write-Host (" [INFO] {0}_CL: a test row confirmed the new column(s) before the post; one read-back of the posted rows checks them once more ..." -f $table)
+            $res = Wait-SILogColumnsStored -WorkspaceResourceId ([string]$chg.WorkspaceResourceId) -TableName $table -Columns $cols `
+                       -CollectionTime $ct -PostedSince ([datetime]::UtcNow.AddSeconds(-60)) -ExpectedRows $rows.Count -Bound $b -WindowSec 30
+            if ([string]$res.Verdict -ne 'not-stored') {
+                if ([string]$res.Verdict -eq 'stored') { Write-Host (" [OK]   {0}_CL: the new column(s) hold this run's values." -f $table) }
+                else { Write-Host (" [INFO] {0}_CL: the posted rows were not queryable yet at the read-back; the test row had confirmed every column." -f $table) }
+                Add-SILogProbeLostNote -Table $table -Lost $probeLost
+                return
+            }
+        } else {
+            Write-Host (" [INFO] {0}_CL gained {1} new column(s) in this run ({2}). Azure takes a while to start storing a new column, so this run checks that the values of every column it posted ({3}) arrived ..." -f $table, $newCols.Count, ($newCols -join ', '), $cols.Count)
+            $res = Wait-SILogColumnsStored -WorkspaceResourceId ([string]$chg.WorkspaceResourceId) -TableName $table -Columns $cols `
+                       -CollectionTime $ct -PostedSince ([datetime]::UtcNow.AddSeconds(-60)) -ExpectedRows $rows.Count -Bound $b
+            if ($res.Verdict -eq 'stored') {
+                Write-Host (" [OK]   {0}_CL: the new column(s) hold this run's values." -f $table)
+                # rows the probe before the post sent while Azure was not storing every column yet: their values stay unknown
+                Add-SILogProbeLostNote -Table $table -Lost $probeLost
+                return
+            }
         }
         $msg = switch ($res.Verdict) {
-            'not-stored' { "{0}_CL: the data collection rule was changed in this run and Azure was not yet storing every column when the rows arrived: this run's values for {1} are missing. The rows are there; the next run stores these columns." -f $table, (@($res.Missing) -join ', ') }
+            'not-stored' { "{0}_CL: the data collection rule was changed in this run and Azure was not yet storing every column when the rows arrived: this run's values for {1} are missing -- not known for this run, never read as removed. The rows are there; the next run stores these columns." -f $table, (@($res.Missing) -join ', ') }
             'not-landed' { "{0}_CL gained new column(s) in this run ({1}) and this run's rows were not queryable within {2} minutes, so it is not known whether those columns were stored." -f $table, ($cols -join ', '), [int]($res.WaitedSec / 60) }
             default      { "{0}_CL gained new column(s) in this run ({1}) and it could not be checked whether this run's values were stored ({2})." -f $table, ($cols -join ', '), $res.Detail }
         }
+        # the probe rows' own losses join the note (every verdict): their columns are named, and the kind is judged on the union
+        $lostMiss = @(); if ($probeLost) { $lostMiss = @($probeLost.Missing) }
+        $missing = @(@(if ([string]$res.Verdict -eq 'not-stored') { @($res.Missing) }) + $lostMiss | Where-Object { $_ } | Select-Object -Unique)
+        if ($probeLost) { $msg = $msg + (" Also {0} test row(s) sent first lost {1} -- not known for this run, never read as removed." -f [int]$probeLost.Rows, ($lostMiss -join ', ')) }
         Write-Warning $msg
-        # the run's outcome is judged on the columns this run ADDED (as before); a column the rule already had that read
-        # back empty is said (the warning above) but only ever counts as propagation lag
-        $missNew = @(@($res.Missing) | Where-Object { $newCols -contains $_ })
-        $kind = 'column-lag'
-        if ([string]$res.Verdict -ne 'not-stored') { $kind = 'incomplete' }
-        elseif ($missNew.Count -gt 0) { $kind = Get-SILogIngestNoteKind -Verdict 'not-stored' -Missing $missNew }
-        Add-SILogIngestNote -Table $table -Columns $cols -Message $msg -Kind $kind
+        # owner 2026-12-07: a column-lag note no longer makes the run partial (Get-SIRunOutcome), so EVERY column not stored
+        # is judged -- a KEY column the rule already had that read back empty is a real loss ('incomplete'), whether this
+        # run added it or not, and whether the check or a probe row lost it; any other column is propagation lag
+        $kind = 'incomplete'
+        if ([string]$res.Verdict -eq 'not-stored') { $kind = Get-SILogIngestNoteKind -Verdict 'not-stored' -Missing $missing -Table $table }
+        Add-SILogIngestNote -Table $table -Columns @(@($cols) + $lostMiss | Select-Object -Unique) -Message $msg -Kind $kind -Missing $missing
     } catch {
         $msg = ("{0}_CL gained new column(s) in this run and it could not be checked whether this run's values were stored ({1})." -f $table, $_.Exception.Message)
         Write-Warning $msg
-        Add-SILogIngestNote -Table $table -Message $msg
+        $lm = @(); if ($probeLost) { $lm = @($probeLost.Missing) }
+        Add-SILogIngestNote -Table $table -Message $msg -Missing $lm
     }
+}
+
+# =====================================================================================================================
+#  THE RULE FIRST, THEN THE ROWS (owner 2026-12-07: "ok, this is bad" / "i assume you will fix")
+#
+#  The first run after a release that adds a column changes the table and its rule in the run (the columns come from the
+#  run's own rows -- Update-SILogTableSchema -- so they cannot be made ahead of the run). Azure answers the change at
+#  once and the rule shows the column at once, but its ingestion keeps dropping values -- of the new column and of
+#  columns the table already had -- for minutes (measured 4 to 18 minutes, sometimes longer). The rule read back is
+#  therefore no signal; only a row read back from Log Analytics is. So before the rows go, ONE real row of this run is
+#  posted and read back (its own key, this run's CollectionTime). Every column it carries stored -> Azure has applied
+#  the change, the rest of the rows go, and the check after the post is ONE read-back (no wait loop). Not yet -> the NEXT row is posted as the next probe (a row
+#  is never posted twice: nothing is duplicated), until the bound (default 600 s, $global:SI_LogIngest_NewColumnProbeSec;
+#  at most 10 rows). Not confirmed by then -> the rest is posted anyway and the check after the post decides
+#  (Confirm-SILogNewColumns: column-lag, the collection stays trusted). Once per table per process (#475). A post with no
+#  new column (every normal run) is not touched: one lookup, no wait.
+# =====================================================================================================================
+
+function Get-SILogProbeRowKey {
+    <# PURE. The column + value a probe row is found by when read back: the first of SI_AssetId / PrimaryEntityId / AssetId /
+       ConfigurationId the row carries a value in; $null when none. #>
+    param([AllowNull()]$Row)
+    if ($null -eq $Row) { return $null }
+    foreach ($c in 'SI_AssetId', 'PrimaryEntityId', 'AssetId', 'ConfigurationId') {
+        $v = if ($Row -is [System.Collections.IDictionary]) { $Row[$c] } elseif ($Row.PSObject.Properties[$c]) { $Row.$c } else { $null }
+        if ($null -ne $v -and -not [string]::IsNullOrWhiteSpace([string]$v)) { return [pscustomobject]@{ Column = $c; Value = [string]$v } }
+    }
+    $null
+}
+
+function Get-SILogProbeLost {
+    <# The probe rows of -Table that Azure did not store every column of (Invoke-SILogNewColumnProbe): @{ Rows; Missing },
+       TAKEN from the run cache (a second call returns $null); $null when there were none. #>
+    param([Parameter(Mandatory)][string]$Table)
+    $rc = Get-SILogIngestRunCache
+    if (-not ($rc.ProbeLost -is [hashtable])) { return $null }
+    $tk = ($Table -replace '_CL$', '').ToLowerInvariant()
+    if (-not $rc.ProbeLost.ContainsKey($tk)) { return $null }
+    $l = $rc.ProbeLost[$tk]; $rc.ProbeLost.Remove($tk)
+    if ($null -eq $l -or [int]$l.Rows -le 0) { return $null }
+    $l
+}
+
+function Add-SILogProbeLostNote {
+    <# The rows a probe posted before Azure stored every column (Invoke-SILogNewColumnProbe), when the check after the post
+       found nothing more: ONE note -- column-lag when only non-key columns were not stored, else incomplete -- and one
+       warning. Nothing when there were none. -Lost: Get-SILogProbeLost's answer (else it is taken here). #>
+    param([Parameter(Mandatory)][string]$Table, $Lost)
+    $l = if ($PSBoundParameters.ContainsKey('Lost')) { $Lost } else { Get-SILogProbeLost -Table $Table }
+    if ($null -eq $l -or [int]$l.Rows -le 0) { return }
+    $miss = @($l.Missing | Select-Object -Unique)
+    $msg = ("{0}_CL: {1} row(s) of this run were posted while Azure was not yet storing {2}: their values for these columns are not known for this run, never read as removed. The rows are there; the next run stores them." -f $Table, [int]$l.Rows, ($miss -join ', '))
+    Write-Warning $msg
+    Add-SILogIngestNote -Table $Table -Columns $miss -Message $msg -Kind (Get-SILogIngestNoteKind -Verdict 'not-stored' -Missing $miss -Table $Table) -Missing $miss
+}
+
+function Invoke-SILogNewColumnProbe {
+    <#
+        Before a post through a rule that gained columns earlier in this run: post a few rows ONE AT A TIME (-Post, a
+        scriptblock { param($rows) }) and read each back until Azure stores every column it carries, or the bound passes.
+        -Post is called as & $Post <rows> <the call's arguments without Data>.
+        Returns @{ Probed; Verdict ('stored' | 'timeout' | 'unverified' | 'skipped'); Rest (the rows still to post, in their
+        order); Posted (the probe rows); WaitedSec }. 'stored' leaves Confirm-SILogNewColumns ONE read-back after the post
+        (no wait loop); anything else leaves it the full check. Either way it names the probe rows' losses (ProbeLost). Never throws for the check itself (a failed probe POST throws,
+        as the post would have). -WindowSec / -MaxRows / -MinRows: seams.
+    #>
+    param([string]$DcrName, [string]$TableName, [AllowNull()][array]$Data, $Bound, [Parameter(Mandatory)][scriptblock]$Post,
+          [int]$WindowSec = 0, [int]$MaxRows = 10, [int]$MinRows = 3)
+    $skip = [pscustomobject]@{ Probed = $false; Verdict = 'skipped'; Rest = $Data; Posted = @(); WaitedSec = 0 }
+    if (-not $DcrName -or -not ($global:SI_LogIngestNewColumns -is [hashtable])) { return $skip }
+    $key = $DcrName.ToLowerInvariant()
+    if (-not $global:SI_LogIngestNewColumns.ContainsKey($key)) { return $skip }
+    if ($global:SI_LogIngest_NewColumnProbe -is [bool] -and -not $global:SI_LogIngest_NewColumnProbe) { return $skip }
+    if ($Bound -and $Bound.ContainsKey('EnableUploadViaLogHub') -and [bool]$Bound['EnableUploadViaLogHub']) { return $skip }
+    $rows = @($Data)
+    if ($rows.Count -lt $MinRows) { return $skip }
+    $chg = $global:SI_LogIngestNewColumns[$key]
+    $table = if ($TableName) { $TableName -replace '_CL$', '' } else { [string]$chg.Table }
+    $tk = $table.ToLowerInvariant()
+    $rc = Get-SILogIngestRunCache
+    if (-not ($rc.ConfirmedTables -is [hashtable])) { $rc.ConfirmedTables = @{} }
+    if (-not ($rc.ProbedTables -is [hashtable])) { $rc.ProbedTables = @{} }
+    if ($rc.ConfirmedTables.ContainsKey($tk) -or $rc.ProbedTables.ContainsKey($tk)) { return $skip }
+    if (@(Get-SILogColumnsWithValues -Rows $rows -Columns @($chg.Columns)).Count -eq 0) { return $skip }
+    if ($WindowSec -le 0) { $WindowSec = 600; $o = 0; if ([int]::TryParse([string]$global:SI_LogIngest_NewColumnProbeSec, [ref]$o) -and $o -gt 0) { $WindowSec = $o } }
+    $rc.ProbedTables[$tk] = $true
+    $b = @{}; if ($Bound) { foreach ($k in @($Bound.Keys)) { if ($k -ne 'Data') { $b[$k] = $Bound[$k] } } }
+    $ct = Get-SILogRowsCollectionTime -Rows $rows
+    $used = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $posted = New-Object System.Collections.Generic.List[object]
+    $postedIdx = New-Object 'System.Collections.Generic.HashSet[int]'
+    $lostRows = 0; $lostCols = New-Object System.Collections.Generic.List[string]
+    $waited = 0; $verdict = 'timeout'
+    Write-Host (" [INFO] {0}_CL gained new column(s) in this run ({1}). Before the {2} rows go, one row is posted and read back until Azure stores every column (at most {3} s) ..." -f $table, (@($chg.Columns) -join ', '), $rows.Count, $WindowSec)
+    for ($i = 0; $i -lt $rows.Count -and $posted.Count -lt $MaxRows -and $postedIdx.Count -lt ($rows.Count - 1); $i++) {
+        if ($waited -ge $WindowSec) { break }
+        $rk = Get-SILogProbeRowKey -Row $rows[$i]
+        if ($null -eq $rk -or -not $used.Add(('{0}={1}' -f $rk.Column, $rk.Value))) { continue }
+        $cols = @(Get-SILogColumnsWithValues -Rows @($rows[$i]) -Columns @(@($chg.Columns) + @(Get-SILogRowColumnNames -Rows @($rows[$i])) | Select-Object -Unique))
+        if ($cols.Count -eq 0) { continue }
+        $null = & $Post @($rows[$i]) $b
+        $posted.Add($rows[$i]); [void]$postedIdx.Add($i)
+        $res = $null
+        try {
+            $res = Wait-SILogColumnsStored -WorkspaceResourceId ([string]$chg.WorkspaceResourceId) -TableName $table -Columns $cols -CollectionTime $ct `
+                       -PostedSince ([datetime]::UtcNow.AddSeconds(-60)) -ExpectedRows 1 -Bound $b -WindowSec ([Math]::Max(30, $WindowSec - $waited)) `
+                       -RowKeyColumn $rk.Column -RowKeyValue $rk.Value
+        } catch { $res = [pscustomobject]@{ Verdict = 'unverified'; Rows = 0; Missing = @($cols); WaitedSec = 0; Detail = $_.Exception.Message } }
+        $waited += [int]$res.WaitedSec
+        if ([string]$res.Verdict -eq 'stored') { $verdict = 'stored'; break }
+        if ([string]$res.Verdict -eq 'not-stored') { $lostRows++; foreach ($m in @($res.Missing)) { $lostCols.Add([string]$m) }; continue }
+        if ([string]$res.Verdict -eq 'unverified') { $verdict = 'unverified' }
+        break   # not-landed within the bound, or the read failed: the rest goes now
+    }
+    if ($lostRows -gt 0) { if (-not ($rc.ProbeLost -is [hashtable])) { $rc.ProbeLost = @{} }; $rc.ProbeLost[$tk] = [pscustomobject]@{ Rows = $lostRows; Missing = @($lostCols.ToArray()) } }
+    $rest = @(for ($i = 0; $i -lt $rows.Count; $i++) { if (-not $postedIdx.Contains($i)) { $rows[$i] } })
+    if ($verdict -eq 'stored') {
+        # confirmed BEFORE the rows go: the check after the post (Confirm-SILogNewColumns) is ONE read-back, no wait loop,
+        # and it names the probe rows' losses together with its own (one note, the kind judged on both)
+        if (-not ($rc.ProbeConfirmed -is [hashtable])) { $rc.ProbeConfirmed = @{} }
+        $rc.ProbeConfirmed[$tk] = $true
+        Write-Host (" [OK]   {0}_CL: Azure stores every column (confirmed after {1} s, {2} test row(s)); the other {3} rows are posted now." -f $table, $waited, $posted.Count, $rest.Count)
+    } else {
+        Write-Host (" [INFO] {0}_CL: Azure was not seen storing every column within {1} s ({2} test row(s)); the other {3} rows are posted now and checked after the post." -f $table, $waited, $posted.Count, $rest.Count)
+    }
+    [pscustomobject]@{ Probed = ($posted.Count -gt 0); Verdict = $(if ($posted.Count -gt 0) { $verdict } else { 'skipped' }); Rest = $(if ($posted.Count -gt 0) { $rest } else { $Data }); Posted = $posted.ToArray(); WaitedSec = $waited }
 }
 
 # =====================================================================================================================

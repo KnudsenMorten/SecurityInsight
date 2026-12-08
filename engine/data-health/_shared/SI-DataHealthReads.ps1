@@ -166,7 +166,14 @@ function Get-SIDataHealthArmPagesWorker {
                         try { $d = [int]$_.Exception.Response.Headers.RetryAfter.Delta.TotalSeconds; if ($d -gt 0) { $w = [Math]::Min(60, $d) } } catch { }
                         Start-Sleep -Seconds $w; continue
                     }
-                    return @{ Status = 'failed'; Body = $null; Error = (([string]$_.Exception.Message) -split "`n")[0].Trim() }
+                    $em = (([string]$_.Exception.Message) -split "`n")[0].Trim()
+                    # 3.1.85: a 400 / 409 carries Azure's own answer (its error code) -- the caller tells "Defender for Cloud is
+                    # not used on that subscription" (Test-SIMdcNotUsed) from a real fault by it
+                    if ($code -eq 400 -or $code -eq 409) {
+                        $ed = ''; try { if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $ed = ([string]$_.ErrorDetails.Message -replace '\s+', ' ').Trim() } } catch { $ed = '' }
+                        $em = '{0} HTTP Status: {1} Response: {2}' -f $em, $code, $ed
+                    }
+                    return @{ Status = 'failed'; Body = $null; Error = $em }
                 }
             }
             if ($null -eq $page) { return @{ Status = 'failed'; Body = $null; Error = 'no answer' } }

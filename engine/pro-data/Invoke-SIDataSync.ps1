@@ -45,6 +45,8 @@ param(
 
 # Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../_shared/SI-AzRest.ps1') }
+# 3.1.85 (framework TRUST-1 point 9): Defender for Cloud "not used" on a subscription -- the finding lifecycle holds its findings there
+try { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'asset-profiling', 'discovery', 'Get-SIMdcAssessmentSources.ps1')) } catch { Write-Warning ("the Defender for Cloud subscription check is not loaded ({0})" -f $_.Exception.Message) }
 $ErrorActionPreference = 'Stop'
 try { Set-StrictMode -Off } catch { }
 

@@ -1,5 +1,21 @@
 # What's new in SecurityInsight
 
+## 3.1.85 · 2026-12-07 · Fix-only
+
+Defender for Cloud is optional per subscription, a release that adds a column no longer holds back data, a paused index build is finished first, and the identity move leaves broad Graph rights out.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Defender for Cloud is optional per subscription** - A subscription without Defender for Cloud gives a complete, empty answer, never a data health alarm. Its earlier findings are held as not known, never read as fixed. Data health no longer compares today's data with an old collection.
+- **A new column no longer holds back data** - After a release that adds a column, a run first checks with one row that Azure stores it, for up to ten minutes. A late column that does not link assets no longer holds back the collection.
+- **A paused index build is finished first** - A database index build that was paused is finished before a new one starts, and a failed build logs the database's own error message.
+- **Identity move leaves broad Graph rights out** - Moving a role to its standard identity never copies the three broad Microsoft Graph rights that are only granted just in time for support. Each right left out is named once.
+- **Invardia sees paused builds and refresh failures** - The installation's status report to Invardia now names a paused index build and a failed statistics refresh, and is also sent right after Risk Analysis has stored its findings.
+
 ## 3.1.84 · 2026-12-07 · Fix-only
 
 Inactive accounts lists only accounts proven inactive, a deleted asset is retired at once, and the daily data check reads Defender for Cloud the way the collection does.

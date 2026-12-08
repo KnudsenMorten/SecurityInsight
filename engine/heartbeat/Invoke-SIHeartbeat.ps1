@@ -88,8 +88,10 @@ try {
 # SupportAccess lands within a minute. Nothing else of the tick runs in it (the regular ticks keep their own schedule).
 # #1567 HB-EDGE-1 (framework HEARTBEAT-FIELDS): the pipeline runner starts this execution the same way when a run STARTS
 # (SI_HEARTBEAT_EXTRA = run-start) and when it ENDS (run-end) -- the same full heartbeat, at once, outside the half hour's claim.
+# 3.1.85: and when the Detailed Risk Analysis step has stored its findings (findings-stored) -- Invardia's release gate
+# (RELEASE-KPI-GATE-1) reads "Findings intact" from Security.domains[] right after it.
 $extraWhy = "$([Environment]::GetEnvironmentVariable('SI_HEARTBEAT_EXTRA'))".Trim().ToLowerInvariant()
-$extra = ($extraWhy -in @('support-access', 'run-start', 'run-end'))
+$extra = ($extraWhy -in @('support-access', 'run-start', 'run-end', 'findings-stored'))
 $r = Send-SIHeartbeatTick -RunStore $runStore -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra:$extra -ExtraReason $(if ($extra) { $extraWhy } else { '' })
 # ONE plain line per tick (live 2026-10-16: a tick that sent nothing must never be silent): what happened, the endpoint's
 # host, the mode, Invardia's answer or the error, and which optional fields rode along (Get-SIHeartbeatTickLine)

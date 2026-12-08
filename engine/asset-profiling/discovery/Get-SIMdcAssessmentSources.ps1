@@ -246,6 +246,152 @@ function Get-SIMdcSubscriptionIds {
     return , @($ids | Select-Object -Unique)
 }
 
+function Test-SIMdcNotUsed {
+    <#
+    .SYNOPSIS  PURE (3.1.85). Does a failed assessments API read say Defender for Cloud is simply not there on the
+               subscription? (owner 2026-12-07: "defender for cloud is optional and controlled individually by customers. some
+               enable only for prod subs others for all - others dont use it".) Such a subscription holds no assessment: its
+               answer is complete, with none. It is one of Azure's answers for a provider a subscription does not use:
+                 HTTP 400 / 409 with error code DisallowedProvider (the provider is not allowed there),
+                 MissingSubscriptionRegistration or SubscriptionNotRegistered (the provider is not registered there -- the
+                 refusal #1516 already recognises, Test-SIArmMissingRegistration),
+               for Microsoft.Security (named in the answer, or -- when the answer names no provider -- the request's own).
+               Anything else is $false and the read stays failed (absence is never proof): a 5xx after the retries, 429, a
+               time-out, 401 / 403, another 4xx or error code, the same codes for ANOTHER provider.
+    .PARAMETER Message  the whole exception text (Invoke-SIAzRestRequest: "... HTTP Status: 409 (Conflict)[ <x-ms-error-code>] Response: <body>").
+    .PARAMETER Response the exception's Response (StatusCode / Content / Headers), when it carries one.
+    .PARAMETER Uri      the request (its provider answers for a refusal that names none).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Message, $Response, [AllowNull()][AllowEmptyString()][string]$Uri)
+    $code = 0; $text = [string]$Message
+    if ($null -ne $Response) {
+        try { $code = [int](Get-SIMdcItemValue $Response 'StatusCode') } catch { $code = 0 }
+        $c = [string](Get-SIMdcItemValue $Response 'Content'); if ($c) { $text = $text + ' ' + $c }
+        try { $h = Get-SIMdcItemValue $Response 'Headers'; if ($h -and $h['x-ms-error-code']) { $text = $text + ' "code":"' + [string]$h['x-ms-error-code'] + '"' } } catch { }
+    }
+    if ($code -eq 0 -and $text -match 'HTTP Status:\s*(\d{3})') { $code = [int]$Matches[1] }
+    if ($code -notin 400, 409) { return $false }
+    if ($text -notmatch '(?i)\b(DisallowedProvider|MissingSubscriptionRegistration|SubscriptionNotRegistered)\b') { return $false }
+    # the provider the refusal is about ("... for namespace 'Microsoft.Security'. List of permitted provider namespaces ...")
+    if ($text -match "(?i)namespace\s+'([A-Za-z0-9]+\.[A-Za-z0-9.]+)'") { return [bool]($Matches[1] -ieq 'Microsoft.Security') }
+    if ($text -match '(?i)\bMicrosoft\.Security\b') { return $true }
+    # a refusal that names ANOTHER provider proves nothing about assessments; one that names none is the request's own
+    if ($text -match '(?i)\bMicrosoft\.[A-Za-z]+\b') { return $false }
+    [bool]("$Uri" -match '(?i)/providers/Microsoft\.Security/')
+}
+
+# =====================================================================================================================
+#  DEFENDER FOR CLOUD SWITCHED OFF LATER: ITS FINDINGS ARE HELD, NEVER FIXED (framework TRUST-1 point 9, 3.1.85 review)
+#
+#  A subscription whose Defender for Cloud answers "not used" (Test-SIMdcNotUsed) is a complete, empty answer for the
+#  COLLECTION and for data health (owner 2026-12-07). But the Defender for Cloud findings SecurityInsight already holds
+#  from that subscription are not known any more -- their absence is no fix. The collection keeps its answer per
+#  subscription (Save-SIMdcNotUsedState, sidata.CiBuildState) and both close paths read it -- no Azure call there -- and
+#  HOLD only those Defender for Cloud findings: the close-loop per record (New-SIVulnSyncPlan -MdcNotUsed, state
+#  'SourceOff') and the finding lifecycle per finding (Get-SIDataFindingStateSql -WithMdcNotUsed). Every other finding of
+#  the same asset closes by the usual rules. Held = never closed, never counted absent, never mailed as fixed; it retires
+#  with its asset (CI lifecycle) and carries on when Defender for Cloud answers again.
+# =====================================================================================================================
+
+function Test-SIMdcFindingReport {
+    <# PURE. Is -Report (one name, or a ';' / ',' list a record carries) one of the reports that list Defender for Cloud's
+       recommendations? #>
+    param([AllowNull()][AllowEmptyString()][string]$Report)
+    foreach ($r in @(([string]$Report) -split '[;,]')) { if ($r.Trim() -match '^(?i)Azure_(Defender)?Recommendations_(Summary|Detailed)$') { return $true } }
+    $false
+}
+
+function Get-SIMdcSubscriptionOfId {
+    <# PURE. The subscription id (lower case) an Azure resource id (or 'asset:<id>' owner key) names; '' when none. #>
+    param([AllowNull()][AllowEmptyString()][string]$Id)
+    if ([string]$Id -match '(?i)/subscriptions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(/|$)') { return $Matches[1].ToLowerInvariant() }
+    ''
+}
+
+function Get-SIMdcNotUsedHoldText {
+    <# PURE. What a held finding says. -Since: the last complete Defender for Cloud answer for its subscription. #>
+    param($Since)
+    $d = 'an earlier run'
+    if ($Since -is [datetime]) { $d = $Since.ToUniversalTime().ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+    elseif ($Since) {
+        $p = [datetime]::MinValue
+        if ([datetime]::TryParse([string]$Since, [Globalization.CultureInfo]::InvariantCulture, ([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$p)) { $d = $p.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+    }
+    ('Defender for Cloud is no longer used on this subscription -- its earlier recommendations are not known, never read as fixed (not known - not checked since {0})' -f $d)
+}
+
+function Get-SIMdcNotUsedStateWriteSql {
+    <#
+        PURE. The collection's own answer, kept for the close paths (no Azure call there): ONE row per subscription whose
+        Defender for Cloud answers "not used" -- sidata.CiBuildState 'MdcNotUsed:<subscription>', its Value = the last
+        complete Defender for Cloud answer before it (the previous read's time, 'MdcStateAt'), kept while it stays "not
+        used" -- and a subscription that answered this run loses its row. @notUsed / @answered: JSON arrays; @now: ISO time.
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.CiBuildState') IS NOT NULL
+BEGIN
+    DECLARE @prev NVARCHAR(400) = (SELECT Value FROM sidata.CiBuildState WHERE Name = N'MdcStateAt');
+    DELETE b FROM sidata.CiBuildState AS b
+    JOIN (SELECT DISTINCT N'MdcNotUsed:' + LOWER(a.s) AS Name FROM OPENJSON(ISNULL(@answered, N'[]')) WITH (s NVARCHAR(36) '$') AS a WHERE a.s IS NOT NULL) AS x ON x.Name = b.Name;
+    INSERT sidata.CiBuildState (Name, Value)
+    SELECT x.Name, ISNULL(@prev, @now)
+    FROM (SELECT DISTINCT N'MdcNotUsed:' + LOWER(n.s) AS Name FROM OPENJSON(ISNULL(@notUsed, N'[]')) WITH (s NVARCHAR(36) '$') AS n WHERE n.s IS NOT NULL) AS x
+    WHERE NOT EXISTS (SELECT 1 FROM sidata.CiBuildState AS t WHERE t.Name = x.Name);
+    IF EXISTS (SELECT 1 FROM sidata.CiBuildState WHERE Name = N'MdcStateAt')
+        UPDATE sidata.CiBuildState SET Value = @now, UpdatedAt = SYSUTCDATETIME() WHERE Name = N'MdcStateAt';
+    ELSE
+        INSERT sidata.CiBuildState (Name, Value) VALUES (N'MdcStateAt', @now);
+END
+'@
+}
+
+function Get-SIMdcNotUsedStateReadSql {
+    <# PURE. The subscriptions kept as "not used" -- a seek on sidata.CiBuildState's key (a prefix, no leading wildcard). #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.CiBuildState') IS NULL
+    SELECT CAST(NULL AS NVARCHAR(64)) AS Name, CAST(NULL AS NVARCHAR(400)) AS Value WHERE 1 = 0;
+ELSE
+    SELECT Name, Value FROM sidata.CiBuildState WHERE Name LIKE N'MdcNotUsed:%';
+'@
+}
+
+function Save-SIMdcNotUsedState {
+    <# The collection keeps its answer (Get-SIMdcAssessmentSummary, after the read): -NotUsed (Azure refused the provider
+       there, Test-SIMdcNotUsed) and -Answered (the API answered). -Invoke: the install database's seam ($Sql, $Params,
+       $Mode). Nothing when neither list has a subscription. Never throws: $true = kept. #>
+    param([scriptblock]$Invoke, [AllowEmptyCollection()][string[]]$NotUsed = @(), [AllowEmptyCollection()][string[]]$Answered = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Invoke) { return $false }
+    $nu = @(@($NotUsed) | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Select-Object -Unique)
+    $an = @(@($Answered) | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $nu -notcontains $_ } | Select-Object -Unique)
+    if ($nu.Count -eq 0 -and $an.Count -eq 0) { return $false }
+    try {
+        $p = @{ notUsed = (ConvertTo-Json -InputObject @($nu) -Compress); answered = (ConvertTo-Json -InputObject @($an) -Compress)
+                now = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) }
+        $null = & $Invoke (Get-SIMdcNotUsedStateWriteSql) $p 'nonquery'
+        $true
+    } catch { Write-Warning ('Defender for Cloud: which subscriptions do not use it could not be kept ({0}) -- its earlier findings there close by the usual rules until it is kept' -f $_.Exception.Message); $false }
+}
+
+function Read-SIMdcNotUsedState {
+    <# The subscriptions the newest collection found "not used" -> @{ <subscription> = <the last complete answer before,
+       datetime or $null> }. One read of the install database (no Azure call). Never throws: a read that fails = @{}. #>
+    param([scriptblock]$Invoke)
+    $out = @{}
+    if (-not $Invoke) { return $out }
+    try {
+        foreach ($r in @(& $Invoke (Get-SIMdcNotUsedStateReadSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+            $n = [string](Get-SIMdcItemValue $r 'Name'); $v = [string](Get-SIMdcItemValue $r 'Value')
+            if ($n -notmatch '^(?i)MdcNotUsed:([0-9a-f-]{36})$') { continue }
+            $since = $null; $d = [datetime]::MinValue
+            if ($v -and [datetime]::TryParse($v, [Globalization.CultureInfo]::InvariantCulture, ([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$d)) { $since = $d }
+            $out[$Matches[1].ToLowerInvariant()] = $since
+        }
+    } catch { $out = @{} }
+    $out
+}
+
 function Read-SIMdcArmAssessments {
     <#
     .SYNOPSIS  The ARM assessments API, per subscription, every page. Returns @{ Rows; Complete; Failed (subscription ->
@@ -257,11 +403,12 @@ function Read-SIMdcArmAssessments {
     if (-not $Get) { $Get = Get-SIMdcArmGetDefault }
     $rows = New-Object System.Collections.Generic.List[object]
     $failed = [ordered]@{}; $per = @{}
+    $notUsed = New-Object System.Collections.Generic.List[string]
     $subs = @()
     try { $subs = Get-SIMdcSubscriptionIds -SubscriptionIds $SubscriptionIds -Get $Get; $subs = @($subs | Where-Object { $_ }) }
     catch {
         $e = ('the subscriptions could not be listed: {0}' -f (([string]$_.Exception.Message) -split "`n")[0].Trim())
-        return [pscustomobject]@{ Rows = @(); Complete = $false; Failed = [ordered]@{ '*' = $e }; PerSubscription = @{}; Subscriptions = @(); Error = $e }
+        return [pscustomobject]@{ Rows = @(); Complete = $false; Failed = [ordered]@{ '*' = $e }; PerSubscription = @{}; Subscriptions = @(); Error = $e; NotUsed = @() }
     }
     # AZHANG-1: a progress line at least every -ProgressSeconds (and at the start of a read of many subscriptions), and a
     # time-out per subscription (Get-SIMdcReadTimeoutMinutes) -- a subscription that runs out is a failed read (below)
@@ -286,12 +433,16 @@ function Read-SIMdcArmAssessments {
             foreach ($it in @($r.Items)) { $row = ConvertFrom-SIMdcArmAssessment -Item $it -SubscriptionId $s; if ($row) { $rows.Add($row); $n++ } }
             $per[$s] = $n
         } catch {
+            $exr = $null; if ($_.Exception.PSObject.Properties['Response']) { $exr = $_.Exception.Response }
+            # 3.1.85: Defender for Cloud is not there on this subscription (the provider not allowed / not registered) -- it
+            # holds no assessment: a complete answer with none (counted once by the caller), never a failed read
+            if (Test-SIMdcNotUsed -Message ([string]$_.Exception.Message) -Response $exr -Uri $uri) { $per[$s] = 0; $notUsed.Add([string]$s); continue }
             $failed[$s] = (([string]$_.Exception.Message) -split "`n")[0].Trim()
         }
     }
     $err = ''
     if ($failed.Count -gt 0) { $err = ('the assessments API did not answer for {0} of {1} subscription(s): {2}' -f $failed.Count, $subs.Count, ((@($failed.Keys) | ForEach-Object { '{0} ({1})' -f $_, $failed[$_] }) -join '; ')) }
-    [pscustomobject]@{ Rows = $rows.ToArray(); Complete = ($failed.Count -eq 0); Failed = $failed; PerSubscription = $per; Subscriptions = $subs; Error = $err }
+    [pscustomobject]@{ Rows = $rows.ToArray(); Complete = ($failed.Count -eq 0); Failed = $failed; PerSubscription = $per; Subscriptions = $subs; Error = $err; NotUsed = $notUsed.ToArray() }
 }
 
 function Read-SIMdcGraphAssessments {
@@ -390,11 +541,21 @@ function Get-SIMdcAssessmentRows {
             else { $apiErrs.Add(('the assessments API did not answer for subscription {0} and Resource Graph has no rows for it -- unknown, not "nothing there" ({1})' -f $s, $why)) }
         }
     }
+    # 3.1.85 (owner 2026-12-07: Defender for Cloud is optional, per subscription): the subscriptions that do not use it -- the
+    # provider not allowed / not registered there (Test-SIMdcNotUsed), or an empty answer with no Resource Graph rows either
+    # (a free-plan subscription) -- answered completely with none: ONE plain info line, never a warning. Resource Graph is one
+    # tenant-wide query: it has no per-subscription refusal, it simply holds no assessments there.
+    $nNotUsed = 0
+    foreach ($s in @($a.PerSubscription.Keys)) { if ([int]$a.PerSubscription[$s] -eq 0 -and -not $gSubs.ContainsKey(([string]$s).ToLowerInvariant())) { $nNotUsed++ } }
+    $info = ''
+    if ($nNotUsed -gt 0) { $info = ('Defender for Cloud is not used on {0} subscription(s) -- nothing to collect there' -f $nNotUsed) }
     $errs = @(@([string]$g.Error) + @($apiErrs) | Where-Object { $_ })
     $res = [pscustomobject]@{
         Rows = $rows; Complete = ([bool]$g.Complete -and $apiComplete); Error = ($errs -join '; ')
         GraphCount = @($g.Rows).Count; ApiCount = @($a.Rows).Count; GraphEmptySubscriptions = @($gapSubs | Sort-Object); Note = $note
-        Warnings = $warnings.ToArray()
+        Warnings = $warnings.ToArray(); Info = $info; NotUsed = @($(if ($a.PSObject.Properties['NotUsed']) { $a.NotUsed }) | Where-Object { $_ })
+        # the subscriptions the API answered for (Save-SIMdcNotUsedState: their "not used" mark ends)
+        Answered = @(@($(if ($a.PerSubscription) { $a.PerSubscription.Keys })) | Where-Object { $_ -and @($a.NotUsed) -notcontains $_ })
     }
     if (-not $seamed) { $script:SIMdcAssessmentReadCache = [pscustomobject]@{ Key = $ck; At = [datetime]::UtcNow; Result = $res } }
     $res

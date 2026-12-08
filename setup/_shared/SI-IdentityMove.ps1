@@ -80,6 +80,7 @@ $script:SIMove = @{
 }
 # the refused Graph permissions, read once from setup\_shared\SI-DbInitJob.ps1 (Get-SIIdentityMoveRefusedGraphRoleNames)
 $script:SIMoveRefusedGraph = $null
+$script:SIMoveJitGraph = $null
 
 # =====================================================================================================================
 #  ROLES -- the standard names come from SI's naming code, never a second list
@@ -496,19 +497,36 @@ function Get-SIIdentityMoveAzureAssignmentPath {
 function Get-SIIdentityMoveRefusedGraphRoleNames {
     <# The Graph application permissions SecurityInsight NEVER grants (framework G5) -- the ONE list is
        setup\_shared\SI-DbInitJob.ps1 Get-SIDbInitRefusedGraphRoleNames. Loaded or not, it is read from that file (only that
-       function's body, nothing else of the file is loaded). A copy without the file: none known (today's behaviour). #>
-    if (Get-Command -Name Get-SIDbInitRefusedGraphRoleNames -CommandType Function -ErrorAction SilentlyContinue) { return @(Get-SIDbInitRefusedGraphRoleNames) }
+       function's body, nothing else of the file is loaded). A copy without the file: none known (today's behaviour).
+       -JustInTime: only the broad ones the Support app grants just in time, never standing (SI-UPDATER-BROAD-1). #>
+    param([switch]$JustInTime)
+    if (Get-Command -Name Get-SIDbInitRefusedGraphRoleNames -CommandType Function -ErrorAction SilentlyContinue) { return @(Get-SIDbInitRefusedGraphRoleNames -JustInTime:$JustInTime) }
     if ($null -eq $script:SIMoveRefusedGraph) {
-        $script:SIMoveRefusedGraph = @()
+        $script:SIMoveRefusedGraph = @(); $script:SIMoveJitGraph = @()
         $f = [IO.Path]::Combine($script:SIMoveRoot, 'setup', '_shared', 'SI-DbInitJob.ps1')
         if (Test-Path -LiteralPath $f) {
             $tok = $null; $err = $null
             $ast = [System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$tok, [ref]$err)
             $fd = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-SIDbInitRefusedGraphRoleNames' }, $true)
-            if ($fd) { $script:SIMoveRefusedGraph = @(& ($fd.Body.GetScriptBlock()) | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
+            if ($fd) {
+                $sb = $fd.Body.GetScriptBlock()
+                $script:SIMoveRefusedGraph = @(& $sb | ForEach-Object { [string]$_ } | Where-Object { $_ })
+                $script:SIMoveJitGraph = @(& $sb -JustInTime | ForEach-Object { [string]$_ } | Where-Object { $_ })
+            }
         }
     }
+    if ($JustInTime) { return @($script:SIMoveJitGraph) }
     @($script:SIMoveRefusedGraph)
+}
+
+function Get-SIIdentityMoveRefusedAppRoleLine {
+    <# PURE. The ONE line the move says for a refused Graph app role the old identity holds (never copied). A broad right the
+       Support app grants just in time (-JustInTime list) is said as exactly that; any other refused one as refused. #>
+    param([Parameter(Mandatory)]$Assignment, [AllowEmptyString()][string]$OldName = '', [string[]]$JustInTime = @(Get-SIIdentityMoveRefusedGraphRoleNames -JustInTime))
+    $v = "$($Assignment.appRoleValue)".Trim()
+    $where = '(Graph app role {0} on {1}, held by {2})' -f $Assignment.appRoleId, $(if ($Assignment.resourceDisplayName) { $Assignment.resourceDisplayName } else { $Assignment.resourceId }), $OldName
+    if (@($JustInTime | Where-Object { "$_" -ieq $v }).Count) { return ('not copied: {0} -- never held standing, granted just in time by the Support app when a step needs it {1}' -f $v, $where) }
+    'not copied: {0} is refused for SecurityInsight {1}' -f $v, $where
 }
 
 function Test-SIIdentityMoveAppRoleRefused {
@@ -1412,7 +1430,7 @@ function Invoke-SIMoveCopyRights {
     $missingGraph = New-Object System.Collections.Generic.List[string]
     # #1183: a REFUSED permission the old identity holds is never copied -- and the move says so (the plan leaves it out)
     foreach ($a in @(Get-SIIdentityMoveRefusedAppRoles -Old @(Get-SIMoveProp $Inventory @('OldRights', 'AppRoles')))) {
-        $lines.Add(('not copied: {0} is refused for SecurityInsight (Graph app role {1} on {2}, held by {3})' -f $a.appRoleValue, $a.appRoleId, $(if ($a.resourceDisplayName) { $a.resourceDisplayName } else { $a.resourceId }), $sel.Old.Name))
+        $lines.Add((Get-SIIdentityMoveRefusedAppRoleLine -Assignment $a -OldName ([string]$sel.Old.Name)))
     }
     foreach ($a in $plans.AppRoles) {
         $line = 'Graph app role {0} on {1}' -f $a.appRoleId, $(if ($a.resourceDisplayName) { $a.resourceDisplayName } else { $a.resourceId })

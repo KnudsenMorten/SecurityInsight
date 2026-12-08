@@ -239,14 +239,21 @@ Describe '7. after a rule change every posted column with values is checked' {
         $script:Checked | Should -Contain 'CollectionTime'
         $script:Checked | Should -Not -Contain 'Empty'
     }
-    It 'an OLD column read back empty is said (the next run stores it) but is only propagation lag' {
-        Mock Wait-SILogColumnsStored { [pscustomobject]@{ Verdict = 'not-stored'; Rows = 1; Missing = @('CriticalityTier'); WaitedSec = 30; Detail = '' } }
-        $global:SI_LogIngestNewColumns = @{ 'dcr-x' = [pscustomobject]@{ Table = 'SI_X'; Columns = @('NewCol'); WorkspaceResourceId = '/w' } }
-        $rows = @([pscustomobject]@{ CriticalityTier = 1; NewCol = 'n' })
+    It 'an OLD non-key column read back empty is said (the next run stores it) and is only propagation lag' {
+        Mock Wait-SILogColumnsStored { [pscustomobject]@{ Verdict = 'not-stored'; Rows = 1; Missing = @('OwnerTag', 'Computer', 'ComputerFqdn', 'UserLoggedOn'); WaitedSec = 30; Detail = '' } }
+        $global:SI_LogIngestNewColumns = @{ 'dcr-x' = [pscustomobject]@{ Table = 'SI_X'; Columns = @('OwnerTag'); WorkspaceResourceId = '/w' } }
+        $rows = @([pscustomobject]@{ Computer = 'c'; ComputerFqdn = 'c.x'; UserLoggedOn = 'u'; OwnerTag = 'n'; SI_AssetId = 'a1' })
         $w = @(Confirm-SILogNewColumns -DcrName 'dcr-x' -TableName 'SI_X_CL' -Data $rows -Bound @{} 3>&1 6>$null | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
         $w.Count | Should -Be 1
-        [string]$w[0] | Should -Match 'CriticalityTier are missing.*next run stores'
+        [string]$w[0] | Should -Match 'Computer.*are missing -- not known for this run.*next run stores'
         @(Get-SILogIngestNotes)[0].Kind | Should -Be 'column-lag'
+    }
+    It 'an OLD KEY column read back empty is a real loss (incomplete), not lag -- also when this run did not add it' {
+        Mock Wait-SILogColumnsStored { [pscustomobject]@{ Verdict = 'not-stored'; Rows = 1; Missing = @('SI_AssetId'); WaitedSec = 30; Detail = '' } }
+        $global:SI_LogIngestNewColumns = @{ 'dcr-x' = [pscustomobject]@{ Table = 'SI_X'; Columns = @('NewCol'); WorkspaceResourceId = '/w' } }
+        $rows = @([pscustomobject]@{ SI_AssetId = 'a1'; NewCol = 'n' })
+        $null = Confirm-SILogNewColumns -DcrName 'dcr-x' -TableName 'SI_X_CL' -Data $rows -Bound @{} 3>$null 6>$null
+        @(Get-SILogIngestNotes)[0].Kind | Should -Be 'incomplete'
     }
     It 'no column added in this run: nothing is checked (no wait on every post)' {
         Mock Wait-SILogColumnsStored { throw 'must not be called' }

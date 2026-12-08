@@ -126,7 +126,8 @@ function Invoke-SIDataStatisticsRefreshRewritten {
         (the tests' clock). Returns @{ Ready; Tables; Names; Refreshed; Failed; FailedError; Left; LeftNames; Budget; Seconds;
         Error; Lines }.
     #>
-    param([scriptblock]$Invoke, [double]$SyncSeconds = 0, [double]$BudgetSeconds = 0, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Clock)
+    # -RecordInvoke (3.1.85): the SETTINGS database seam -- a failure this refresh warns of is recorded there (Save-SIDataStatisticsFailure)
+    param([scriptblock]$Invoke, [double]$SyncSeconds = 0, [double]$BudgetSeconds = 0, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Clock, [scriptblock]$RecordInvoke)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $budget = if ($BudgetSeconds -gt 0) { $BudgetSeconds } else { Get-SIDataStatisticsRewrittenBudget -SyncSeconds $SyncSeconds }
     $res = [pscustomobject]@{ Ready = $false; Tables = 0; Names = @(); Refreshed = 0; Failed = 0; Deferred = 0; FailedError = ''; Left = 0; LeftNames = @(); Budget = $budget; Seconds = 0.0; Error = ''; Lines = @() }
@@ -171,6 +172,8 @@ function Invoke-SIDataStatisticsRefreshRewritten {
     }
     $res.Lines = $lines.ToArray()
     foreach ($l in $res.Lines) { try { & $Log $l.Level $l.Text } catch { } }
+    # 3.1.85: a failure it warns of is recorded (the heartbeat's Database.statsRefreshFailed); never fails the data sync
+    if ($RecordInvoke) { $null = Save-SIDataStatisticsFailure -Invoke $RecordInvoke -Result $res -By 'caj-si-asset-datasync' }
     $res
 }
 
@@ -204,6 +207,81 @@ function Save-SIDataStatisticsRefreshRecord {
     try {
         $v = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{{"tables":{0},"refreshed":{1},"failed":{2},"seconds":{3:0}}}', [int]$Result.Tables, [int]$Result.Refreshed, [int]$Result.Failed, [double]$Result.Seconds)
         $null = & $Invoke (Get-SIDataStatisticsRecordSql) ([ordered]@{ Value = $v; By = $By }) 'nonquery'
+        $true
+    } catch { $false }
+}
+
+# ---- 3.1.85 A FAILED REFRESH IS RECORDED (Invardia's stability control reads it from the heartbeat, Database.statsRefreshFailed) --
+# A large install, 2026-12-05..07: the data sync's refresh of sidata.Finding failed for 2 days ("... in resumable index rebuild
+# state") and only its own log said so. Every refresh that warns of a failure -- a statistic that could not be refreshed, or a
+# pass that stopped on an error -- now also records WHEN in the settings database: cfg.InstallState 'StatisticsRefreshFailed' =
+# {"at":[<ISO UTC>, ... the last 24 hours, at most 48],"last":<ISO UTC>}. The engine's identity writes it (it has INSERT / UPDATE
+# on cfg.InstallState, the same as 'StatisticsRefresh'); no new right. NEVER fails the refresh or the run.
+$script:SIDataStatsFailState = 'StatisticsRefreshFailed'
+$script:SIDataStatsFailKeep = 48
+
+function Test-SIDataStatisticsFailed {
+    <# PURE. Did -Result (Invoke-SIDataStatisticsRefresh / -RefreshRewritten) FAIL in a way its lines warn of: a statistic not
+       refreshed, or the pass stopped on an error? Only the setting check (-AsyncOnly) never counts. #>
+    param($Result)
+    if (-not $Result) { return $false }
+    if ($Result.PSObject.Properties['AsyncOnly'] -and $Result.AsyncOnly) { return $false }
+    [bool](([int]$Result.Failed -gt 0) -or "$($Result.Error)".Trim())
+}
+
+function Get-SIDataStatisticsFailNext {
+    <# PURE. The record after one more failure at -NowUtc: -Old (the stored value, '' / not JSON = none) with the times of the
+       last 24 hours kept (at most SIDataStatsFailKeep, the newest), the new one added, "last" = it. #>
+    param([AllowEmptyString()][string]$Old = '', [Parameter(Mandatory)][datetime]$NowUtc)
+    $inv = [Globalization.CultureInfo]::InvariantCulture; $sty = [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal'
+    $now = $NowUtc.ToUniversalTime(); $from = $now.AddHours(-24)
+    $kept = New-Object System.Collections.Generic.List[datetime]
+    $j = $null; if ("$Old".Trim()) { try { $j = ConvertFrom-Json $Old } catch { $j = $null } }
+    if ($j -and $j.PSObject.Properties['at']) {
+        foreach ($a in @($j.at)) {
+            $t = [datetime]::MinValue
+            if ($a -is [datetime]) { $t = ([datetime]$a).ToUniversalTime() } elseif (-not [datetime]::TryParse([string]$a, $inv, $sty, [ref]$t)) { continue }
+            if ($t -ge $from -and $t -le $now) { $kept.Add($t) }
+        }
+    }
+    $kept.Add($now)
+    $keep = [Math]::Max(1, [int]$script:SIDataStatsFailKeep)
+    $times = @($kept | Sort-Object -Descending | Select-Object -First $keep | Sort-Object)
+    $q = { param($d) '"' + $d.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) + '"' }
+    '{"at":[' + (@($times | ForEach-Object { & $q $_ }) -join ',') + '],"last":' + (& $q $now) + '}'
+}
+
+function Get-SIDataStatisticsFailReadSql {
+    <# PURE. The stored record (Value); none on a database without the table. #>
+    "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'$($script:SIDataStatsFailState)';"
+}
+
+function Get-SIDataStatisticsFailWriteSql {
+    <# PURE. Replace the record (@Value, @By) -- one row, the way 'StatisticsRefresh' is written. No table yet: nothing. #>
+    $n = $script:SIDataStatsFailState
+@"
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'$n')
+        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'$n';
+    ELSE
+        INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'$n', @Value, NULL, LEFT(@By, 256));
+END
+"@
+}
+
+function Save-SIDataStatisticsFailure {
+    <# 3.1.85 records ONE failed refresh (Test-SIDataStatisticsFailed) through -Invoke (the SETTINGS database seam: sql, params,
+       mode). NEVER throws: $true = recorded, $false = nothing failed / no seam / the write failed. #>
+    param([scriptblock]$Invoke, $Result, [datetime]$NowUtc = [datetime]::UtcNow, [string]$By = 'caj-si-flow')
+    if (-not $Invoke -or -not (Test-SIDataStatisticsFailed $Result)) { return $false }
+    try {
+        $old = ''
+        try {
+            $rows = @(& $Invoke (Get-SIDataStatisticsFailReadSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+            if ($rows.Count) { $r = $rows[0]; $v = if ($r -is [System.Collections.IDictionary]) { $r['Value'] } elseif ($r.PSObject.Properties['Value']) { $r.Value } else { $null }; if ($null -ne $v -and -not ($v -is [DBNull])) { $old = [string]$v } }
+        } catch { $old = '' }
+        $null = & $Invoke (Get-SIDataStatisticsFailWriteSql) ([ordered]@{ Value = (Get-SIDataStatisticsFailNext -Old $old -NowUtc $NowUtc); By = $By }) 'nonquery'
         $true
     } catch { $false }
 }
@@ -305,5 +383,7 @@ function Invoke-SIDataStatisticsRefresh {
     foreach ($l in @($res.Lines | Where-Object { $null -ne $_ })) { try { & $Log $l.Level $l.Text } catch { } }
     # #1210: a pass through every table is recorded (the heartbeat's Database.statsRefreshedUtc); never fails the run
     if ($RecordInvoke) { $null = Save-SIDataStatisticsRefreshRecord -Invoke $RecordInvoke -Result $res }
+    # 3.1.85: a refresh that warns of a failure is recorded too (the heartbeat's Database.statsRefreshFailed)
+    if ($RecordInvoke) { $null = Save-SIDataStatisticsFailure -Invoke $RecordInvoke -Result $res }
     $res
 }

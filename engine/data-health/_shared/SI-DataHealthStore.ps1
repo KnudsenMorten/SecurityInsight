@@ -99,6 +99,8 @@ function Get-SIDataHealthFeedCountSql {
         @ActiveDays > 0: only the records the source saw in the @ActiveDays before the collection (SourceLastSeen; none
         known = counted) -- the same window as the source's own count (Defender devices: advanced hunting). For ONE record
         type and @ActiveDays 0 this is exactly Get-SIDataHealthNewestFeedSql.
+          NewestStored    (3.1.85) the newest record of those types, complete collection or not -- newer than CollectionTime
+                          = the newer collections were not complete (Test-SIDataHealthStaleCollection).
     #>
     @'
 SET NOCOUNT ON;
@@ -120,7 +122,10 @@ IF @n IS NULL AND @t IS NOT NULL AND OBJECT_ID('sidata.CiRecord') IS NOT NULL
     SELECT @n = COUNT_BIG(*) FROM sidata.CiRecord AS r JOIN @types AS y ON y.RecordType = r.RecordType
     WHERE r.Provider = @Provider AND r.CollectionTime >= DATEADD(HOUR, -6, @t)
       AND (@d = 0 OR r.SourceLastSeen IS NULL OR r.SourceLastSeen >= DATEADD(DAY, -@d, @t));
-SELECT @t AS CollectionTime, ISNULL(@n, 0) AS Records;
+DECLARE @s DATETIME2(3) = NULL;
+IF @t IS NOT NULL AND OBJECT_ID('sidata.CiRecord') IS NOT NULL
+    SELECT @s = MAX(r.CollectionTime) FROM sidata.CiRecord AS r JOIN @types AS y ON y.RecordType = r.RecordType WHERE r.Provider = @Provider;
+SELECT @t AS CollectionTime, ISNULL(@n, 0) AS Records, @s AS NewestStored;
 '@
 }
 

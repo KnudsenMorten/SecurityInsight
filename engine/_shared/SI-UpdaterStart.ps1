@@ -70,6 +70,18 @@ function Invoke-SIHeartbeatEdgeArm {
     $r.Content | ConvertFrom-Json
 }
 
+function Test-SIHeartbeatFindingsEdge {
+    <# PURE (3.1.85). Is this step's end the moment the run's findings are stored -- the Detailed Risk Analysis step
+       (job 'risk-analysis-detailed', config\job-flow.locked.json) ended with step state 'Success' (SI-JobFlow's step
+       states)? Any other step, or that step failed, timed out, was skipped or interrupted = $false (nothing new stored: no
+       extra heartbeat). #>
+    param([AllowNull()]$Step)
+    if ($null -eq $Step) { return $false }
+    $job = ''; $st = ''
+    try { $job = [string]$Step.Job; $st = [string]$Step.State } catch { return $false }
+    [bool]($job -eq 'risk-analysis-detailed' -and $st -eq 'Success')
+}
+
 function Start-SIHeartbeatEdge {
     <#
         #1567 (framework HEARTBEAT-FIELDS HB-EDGE-1, Invardia 2026-11-22, SI SUP-2026-00669): a heartbeat when a pipeline run
@@ -85,7 +97,9 @@ function Start-SIHeartbeatEdge {
         -Base = '.../providers/Microsoft.App/jobs'. Returns @{ Started; Execution; Why }. NEVER throws: a heartbeat that could
         not be started never touches the run.
     #>
-    param([scriptblock]$Arm, [Parameter(Mandatory)][string]$Base, [Parameter(Mandatory)][ValidateSet('run-start', 'run-end')][string]$Edge,
+    # 3.1.85: a third edge, findings-stored -- the Detailed Risk Analysis step ended with Success (Test-SIHeartbeatFindingsEdge),
+    # for Invardia's release gate (RELEASE-KPI-GATE-1 reads "Findings intact" from Security.domains[]); the same rate rule
+    param([scriptblock]$Arm, [Parameter(Mandatory)][string]$Base, [Parameter(Mandatory)][ValidateSet('run-start', 'run-end', 'findings-stored')][string]$Edge,
           [AllowEmptyString()][string]$FlowRunId = '', [System.Collections.IDictionary]$Sent, [string]$Job = 'caj-si-heartbeat',
           [string]$ApiVersion = '2025-07-01')
     $res = { param($ok, $ex, $why) [pscustomobject]@{ Started = [bool]$ok; Execution = [string]$ex; Why = [string]$why } }

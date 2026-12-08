@@ -2640,13 +2640,26 @@ function Invoke-SIDataCiSync {
             if (@($srcFreeze.Dropouts).Count) { $null = Invoke-SISourceCollectionMark -Invoke $Invoke -Log $Log }
             & $Log 'INFO' ("v3 model    : a source is on its last good collection and {0} -- no finding is closed or counted absent this run" -f $srcFreeze.Why)
         }
+        # 3.1.85 (framework TRUST-1 point 9): Defender for Cloud switched off on a subscription later -- its findings there are
+        # not known, never fixed: ONLY those Defender for Cloud findings are kept as they are (per finding, the lifecycle's
+        # -MdcNotUsed); every other finding of the same asset closes as usual. The collection's own answer, one key seek
+        # (Read-SIMdcNotUsedState) -- no Azure call and no extra read of the open findings here.
+        $mdcOff = @{}
+        if (Get-Command -Name Read-SIMdcNotUsedState -ErrorAction SilentlyContinue) { $mdcOff = Read-SIMdcNotUsedState -Invoke $Invoke }
+        if ($mdcOff.Count) {
+            # (the hold's words come from the same file as Read-SIMdcNotUsedState -- the job that loads this file loads it, or
+            # the hold is off; a job that loads this file only for its other steps -- the correlation -- never reaches here)
+            $dates = @('not known')
+            if (Get-Command -Name Get-SIMdcNotUsedHoldText -ErrorAction SilentlyContinue) { $dates = @($mdcOff.Keys | Sort-Object | ForEach-Object { (Get-SIMdcNotUsedHoldText -Since $mdcOff[$_]) -replace '^.*\((not known - not checked since [^)]*)\)$', '$1' } | Select-Object -Unique) }
+            & $Log 'INFO' ('v3 model    : Defender for Cloud is no longer used on {0} subscription(s) -- its earlier findings there are not known, never read as fixed ({1}); they are kept as they are until Defender for Cloud answers again or the asset retires; every other finding closes as usual' -f $mdcOff.Count, ($dates -join '; '))
+        }
         $lc = $null
         if ($state.Read -gt 0 -and -not $state.LcStage) {
             # never one JSON string in one parameter: without its staging table the lifecycle waits for the updater
             & $Log 'WARN' 'v3 model    : the finding lifecycle was not updated this run -- the database does not have the staging table of its input yet (the updater adds it). The findings are stored; nothing was closed.'
             & $say 'WARNING' 'the finding lifecycle was not updated this run (the database is not updated yet) -- the findings are stored; nothing was closed'
         } else {
-            $lc = Invoke-SIDataCiLifecycle -Invoke $Invoke -Staged:($state.LcStaged -gt 0) -SnapshotTime $snap -Complete ([bool]$cmp.Complete -and [bool]$dis.Known -and [bool]$oos.Known -and [bool]$srcFreeze.Known -and -not [bool]$global:SI_DataSync_VulnStepFailed -and -not $noClose) -Log $Log -DisabledOwners $frozenOwners -OwnersKnown ([bool]$dis.Known -and [bool]$oos.Known) -SourceOwners @($srcFreeze.Owners) -FrozenReports $frozenReports
+            $lc = Invoke-SIDataCiLifecycle -Invoke $Invoke -Staged:($state.LcStaged -gt 0) -SnapshotTime $snap -Complete ([bool]$cmp.Complete -and [bool]$dis.Known -and [bool]$oos.Known -and [bool]$srcFreeze.Known -and -not [bool]$global:SI_DataSync_VulnStepFailed -and -not $noClose) -Log $Log -DisabledOwners $frozenOwners -OwnersKnown ([bool]$dis.Known -and [bool]$oos.Known) -SourceOwners @($srcFreeze.Owners) -FrozenReports $frozenReports -MdcNotUsed @($mdcOff.Keys)
             if ($lc -and $lc.PSObject.Properties['Problem'] -and [string]$lc.Problem) { & $say 'WARNING' ('the finding lifecycle was not updated this run ({0}) -- the findings are stored; nothing was closed' -f [string]$lc.Problem) }
         }
         & $ph 'findings per CI: lifecycle' ([long]$(if ($lc) { [long]$lc.Seen + [long]$lc.Opened } else { -1 }))

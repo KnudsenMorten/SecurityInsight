@@ -372,7 +372,7 @@ SELECT N'index', s.name COLLATE DATABASE_DEFAULT + N'.' + t.name COLLATE DATABAS
             'lowpriority' { $st.LowPriority = ($a -eq '1') }
             'large'   { $st.Large[$a.ToLowerInvariant()] = $true }
             'index'   { $st.Indexes[('{0}|{1}' -f $a, $b).ToLowerInvariant()] = $true }
-            'build'   { $nm, $state = $b -split '\|', 2; $st.Builds[('{0}|{1}' -f $a, $nm).ToLowerInvariant()] = [pscustomobject]@{ State = $state; Percent = [int](& $get 'N') } }
+            'build'   { $nm, $state = $b -split '\|', 2; $st.Builds[('{0}|{1}' -f $a, $nm).ToLowerInvariant()] = [pscustomobject]@{ State = $state; Percent = [int](& $get 'N'); Name = $nm } }
         }
     }
     $st
@@ -440,6 +440,29 @@ function Test-SIProSchemaIndexFiltered {
     [bool]([string]$Index.Statement -match '(?is)^\s*CREATE\b.*?\bON\b.*?\)\s*(INCLUDE\s*\([^)]*\)\s*)?WHERE\b')
 }
 
+function Get-SIProSchemaPausedFirstOrder {
+    <# PURE. 3.1.85: -Deferred with the ones whose build is PAUSED (-State.Builds) first -- the highest percent first -- and
+       the rest in file order after them: a paused build is finished before any new index starts. #>
+    param([object[]]$Deferred = @(), [Parameter(Mandatory)]$State)
+    $all = @($Deferred | Where-Object { $null -ne $_ })
+    $isPaused = { param($d) $b = $State.Builds[('{0}|{1}' -f $d.Table, $d.Name).ToLowerInvariant()]; [bool]($b -and $b.State -eq 'PAUSED') }
+    $p = @($all | Where-Object { & $isPaused $_ } | Sort-Object @{ Expression = { [int]$State.Builds[('{0}|{1}' -f $_.Table, $_.Name).ToLowerInvariant()].Percent }; Descending = $true })
+    @($p) + @($all | Where-Object { -not (& $isPaused $_) })
+}
+
+function Get-SIProSchemaBlockingBuild {
+    <# PURE. 3.1.85: a build of ANOTHER index on -Index's table that is PAUSED or RUNNING (-State.Builds) -- SQL Server refuses a
+       new index operation on the table beside it (10637) -- as @{ Name; State; Percent }, or $null (paused first). #>
+    param([Parameter(Mandatory)]$Index, [Parameter(Mandatory)]$State)
+    $t = ('{0}|' -f $Index.Table).ToLowerInvariant(); $own = ('{0}|{1}' -f $Index.Table, $Index.Name).ToLowerInvariant()
+    $hits = @(foreach ($k in @($State.Builds.Keys)) {
+        if ("$k".StartsWith($t) -and "$k" -ne $own -and $State.Builds[$k] -and $State.Builds[$k].State -in @('PAUSED', 'RUNNING')) {
+            [pscustomobject]@{ Name = $(if ($State.Builds[$k].PSObject.Properties['Name'] -and $State.Builds[$k].Name) { [string]$State.Builds[$k].Name } else { "$k".Substring($t.Length) }); State = [string]$State.Builds[$k].State; Percent = $State.Builds[$k].Percent }
+        }
+    })
+    @($hits | Sort-Object @{ Expression = { if ($_.State -eq 'PAUSED') { 0 } else { 1 } } }, Name)[0]
+}
+
 function Invoke-SIProSchemaIndexStep {
     <#
         Builds the deferred indexes, in file order, inside -BudgetMinutes. -Run (statement, beat): runs ONE statement outside
@@ -460,13 +483,30 @@ function Invoke-SIProSchemaIndexStep {
     $built = New-Object System.Collections.Generic.List[string]; $pending = New-Object System.Collections.Generic.List[string]; $warn = New-Object System.Collections.Generic.List[string]
     $waiting = New-Object System.Collections.Generic.List[string]; $lines = New-Object System.Collections.Generic.List[string]
     $rec = { param($w, $i, $x) try { $null = & $Record $w $i $x } catch { } }
+    # 3.1.85 (a large install, 2026-12-05..07: IX_Finding_RaAsset left paused by the update; a NEW index of the same table was then
+    # refused by SQL Server, 10637): A PAUSED BUILD IS FINISHED FIRST -- the deferred indexes whose build is paused go before the
+    # rest (the highest percent first; file order otherwise), and a NEW index is never started on a table that has a paused or
+    # running build of another index (Get-SIProSchemaPausedFirstOrder / Get-SIProSchemaBlockingBuild)
+    # (the first index's own read is the one that orders the list -- no extra read)
+    $st0 = $null; $err0 = $null
+    if (@($Deferred | Where-Object { $null -ne $_ }).Count) {
+        try { $st0 = Get-SIProSchemaIndexState -Invoke $Invoke -LargeTableRows ([long]::MaxValue) } catch { $st0 = $null; $err0 = $_.Exception.Message }
+        if ($st0) { $Deferred = @(Get-SIProSchemaPausedFirstOrder -Deferred @($Deferred) -State $st0) }
+    }
     foreach ($d in @($Deferred | Where-Object { $null -ne $_ })) {
         $key = ('{0}|{1}' -f $d.Table, $d.Name).ToLowerInvariant()
-        $st = $null; try { $st = Get-SIProSchemaIndexState -Invoke $Invoke -LargeTableRows ([long]::MaxValue) } catch { $warn.Add(('{0}: the database could not be read ({1})' -f $d.Name, $_.Exception.Message)); $pending.Add($d.Name); continue }
+        $st = $null
+        if ($st0) { $st = $st0; $st0 = $null }
+        elseif ($null -ne $err0) { $warn.Add(('{0}: the database could not be read ({1})' -f $d.Name, $err0)); $err0 = $null; $pending.Add($d.Name); continue }
+        else { try { $st = Get-SIProSchemaIndexState -Invoke $Invoke -LargeTableRows ([long]::MaxValue) } catch { $warn.Add(('{0}: the database could not be read ({1})' -f $d.Name, $_.Exception.Message)); $pending.Add($d.Name); continue } }
         $filtered = Test-SIProSchemaIndexFiltered -Index $d
         if ($st.Indexes.ContainsKey($key)) { $built.Add($d.Name); if ($filtered) { & $rec 'built' $d $null }; continue }
         $b = $st.Builds[$key]
         if ($b -and $b.State -eq 'RUNNING') { & $Log ('  index {0} on {1}: being built elsewhere ({2}%) -- pending' -f $d.Name, $d.Table, $b.Percent); $pending.Add($d.Name); continue }
+        if (-not $b) {
+            $blk = Get-SIProSchemaBlockingBuild -Index $d -State $st
+            if ($blk) { & $Log ('  index {0} on {1}: not started -- {2} on {1} is {3} at {4}% (resumable); it is finished first, a new index is never started beside it -- pending' -f $d.Name, $d.Table, $blk.Name, $(if ($blk.State -eq 'RUNNING') { 'being built' } else { 'paused' }), $blk.Percent); $pending.Add($d.Name); continue }
+        }
         $rem = $BudgetMinutes - ((& $Now) - $StartUtc).TotalMinutes
         if ($rem -lt 1 -and -not $Force) { $pending.Add($d.Name); continue }
         $left = [int][Math]::Max(1, [Math]::Floor($rem + 0.05))  # whole minutes (a few seconds of reading do not cost one)

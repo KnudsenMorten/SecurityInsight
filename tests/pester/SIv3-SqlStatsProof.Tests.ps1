@@ -218,7 +218,8 @@ Describe '#1210 (d) the refresh time is recorded by the pipeline''s refresh and 
         $null = Invoke-SIDataStatisticsRefresh -Invoke { param($s, $p, $m) , @(@{ Ready = $true; TableName = $null; Async = $true }) } -AsyncOnly -RecordInvoke $rec
         $null = Invoke-SIDataStatisticsRefresh -Invoke { param($s, $p, $m) throw 'lost' } -RecordInvoke $rec
         $null = Invoke-SIDataStatisticsRefresh -Invoke { param($s, $p, $m) , @(@{ Ready = $false }) } -RecordInvoke $rec
-        $calls.Count | Should -Be 0
+        # (3.1.85: the stopped pass IS recorded as a failure -- 'StatisticsRefreshFailed', SIv3-IndexBuildPausedFirst.Tests.ps1 -- never as a pass)
+        @($calls | Where-Object { $_ -match "N'StatisticsRefresh'" }).Count | Should -Be 0
     }
     It 'a record that cannot be written never fails the refresh' {
         $r = Invoke-SIDataStatisticsRefresh -Invoke { param($s, $p, $m) , @(@{ Ready = $true; TableName = $null; Async = $true }) } -RecordInvoke { param($s, $p, $m) throw 'denied' }

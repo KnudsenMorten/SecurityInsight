@@ -114,8 +114,10 @@ function Invoke-SIMdcAssessmentSummaryCapture {
     .PARAMETER Query       test seam: { param($Kql) } -> the SUMMARISED rows (the whole answer); both reads are bypassed.
     .PARAMETER GraphQuery  test seam of the Resource Graph read (one row per assessment) -- Get-SIMdcAssessmentRows.
     .PARAMETER ArmGet      test seam of the ARM assessments API page read -- Get-SIMdcAssessmentRows.
+    .PARAMETER StateInvoke the install database's seam the "not used" subscriptions are kept through (Save-SIMdcNotUsedState);
+                           default New-SIRecordSqlInvoke.
     #>
-    param([string[]]$SubscriptionIds = @(), [scriptblock]$Query, [scriptblock]$GraphQuery, [scriptblock]$ArmGet)
+    param([string[]]$SubscriptionIds = @(), [scriptblock]$Query, [scriptblock]$GraphQuery, [scriptblock]$ArmGet, [scriptblock]$StateInvoke)
     if (-not (Get-Command -Name Add-SIRecordPart -ErrorAction SilentlyContinue)) { return 0 }
     $err = ''; $complete = $true
     # Defender for Cloud assesses far more than the resource types that become CIs (subnets, disks, subscriptions ...). The
@@ -151,6 +153,17 @@ function Invoke-SIMdcAssessmentSummaryCapture {
             if (-not $complete) { $err = [string]$read.Error }
             $gap = Format-SIMdcSourceGapText -Subscriptions @($read.GraphEmptySubscriptions)
             if ($gap -and (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue)) { Write-SIInfo ('   ' + $gap) }
+            # 3.1.85: the subscriptions that do not use Defender for Cloud -- one plain info line, never a warning
+            if ($read.PSObject.Properties['Info'] -and $read.Info) {
+                if (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue) { Write-SIInfo ('   ' + [string]$read.Info) } else { Write-Information ([string]$read.Info) }
+            }
+            # 3.1.85 (TRUST-1 point 9): the answer per subscription is kept for the close paths, which hold the earlier Defender
+            # for Cloud findings of a "not used" subscription (they read it -- no Azure call of their own)
+            if ((@($read.NotUsed).Count -or ($read.PSObject.Properties['Answered'] -and @($read.Answered).Count)) -and (Get-Command -Name Save-SIMdcNotUsedState -ErrorAction SilentlyContinue)) {
+                $stInv = $StateInvoke
+                if (-not $stInv -and (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { try { $stInv = New-SIRecordSqlInvoke } catch { $stInv = $null } }
+                $null = Save-SIMdcNotUsedState -Invoke $stInv -NotUsed @($read.NotUsed) -Answered @($(if ($read.PSObject.Properties['Answered']) { $read.Answered }))
+            }
             if ($read.Note) { Write-Warning ('Defender for Cloud assessments per resource: ' + [string]$read.Note) }
             # a subscription the API failed for but Resource Graph answered: complete, said once here (the exposure read shares the read)
             foreach ($w in @($read.Warnings)) { if ($w) { Write-Warning ([string]$w) } }

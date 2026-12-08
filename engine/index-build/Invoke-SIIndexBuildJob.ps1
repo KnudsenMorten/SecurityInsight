@@ -17,7 +17,9 @@ param()
 $ErrorActionPreference = 'Stop'
 try { Set-StrictMode -Off } catch { }
 $siRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$log = { param([string]$m) Write-Host ('[{0:u}] {1}' -f [datetime]::UtcNow, $m) }
+# (3.1.85: every line ONE line -- a line break inside a message (an SQL error of several parts) split it in the console log and
+# left an empty line where the error should have been)
+$log = { param([string]$m) Write-Host ('[{0:u}] {1}' -f [datetime]::UtcNow, (("$m" -replace '[\r\n]+', ' ').TrimEnd())) }
 
 try {
     # SI's shared seams (no direct network call in this file): the managed-identity token (auth\SI-ManagedIdentity.ps1, which

@@ -13,6 +13,15 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.85 — Defender for Cloud optional per subscription, a new column no longer holds back data, paused index builds finish first, identity move skips broad Graph rights
+
+### Fixes
+- **Defender for Cloud is optional per subscription.** A subscription that does not use Defender for Cloud now gives a complete answer with no findings, counted in one line of the run log, instead of a failed read. The daily data check treats it the same way: it never raises an alarm for it. When Defender for Cloud is later no longer allowed or registered on a subscription, the data check still raises no alarm, and the findings it reported there are held as not known, not checked since its last answer, and are never closed or mailed as fixed: they close only when the asset is retired or excluded, and carry on when Defender for Cloud answers again. When a source's newest complete collection is much older than its newest data, the data check says the source was not checked, instead of comparing today's count with that old collection.
+- **A release that adds a column no longer holds back data.** After a release that adds a column, a run first sends one row at a time and waits, for up to ten minutes, until Azure stores every column, then sends the rest; no row is sent twice. A value Azure did not store yet is named in the run log and is not known for that run, never read as removed. A column that Azure starts storing late no longer holds back the whole collection: Risk Analysis keeps what the reports that read it found and closes nothing of them, and the collection stays trusted. Only a column that links or tracks an asset still holds the collection back, as before.
+- **A paused index build is finished first.** A database index build that was paused is finished before a new one starts, a paused build of an index SecurityInsight does not ship is stopped with one warning line, and a build that fails logs the database's own error message in full.
+- **The identity move leaves broad Graph rights out.** Moving a role to its standard identity never copies the three broad Microsoft Graph rights that are only granted just in time for support; each right left out is named once. Nothing that is in place is removed.
+- **Invardia sees paused builds and failed statistics refreshes.** The installation's status report to Invardia now names a paused index build and a failed statistics refresh, and one more report is sent right after Risk Analysis has stored its findings.
+
 ## v3.1.84 — Only provably inactive accounts are listed, a deleted asset is retired at once, and the daily data check reads Defender for Cloud correctly
 
 ### Fixes

@@ -1233,7 +1233,8 @@ function Invoke-SIDataSyncCore {
                 if (Test-Path -LiteralPath $stf) { . $stf }
             }
             if (Get-Command -Name Invoke-SIDataStatisticsRefreshRewritten -ErrorAction SilentlyContinue) {
-                $result['Statistics'] = Invoke-SIDataStatisticsRefreshRewritten -Invoke $Invoke -SyncSeconds $syncClock.Elapsed.TotalSeconds -Log $Log
+                # (3.1.85: -RecordInvoke -- a failure it warns of is recorded for the heartbeat's Database.statsRefreshFailed)
+                $result['Statistics'] = Invoke-SIDataStatisticsRefreshRewritten -Invoke $Invoke -SyncSeconds $syncClock.Elapsed.TotalSeconds -Log $Log -RecordInvoke $SettingsInvoke
             }
         } catch { & $Log 'WARN' ('statistics   : the tables this data sync rewrote were not refreshed ({0}) -- the refresh after the run does it; the data is not affected' -f $_.Exception.Message) }
         & $phase 'statistics (rewritten tables)' ([long]$(if ($result['Statistics']) { $result['Statistics'].Refreshed } else { -1 }))

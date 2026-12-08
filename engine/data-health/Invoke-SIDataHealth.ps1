@@ -154,7 +154,12 @@ $mdcArmRead = {
         $one = New-Object System.Collections.Generic.List[object]
         foreach ($u in $urls) {
             try { $one.Add(@{ Status = 'ok'; Body = (Read-SIMdcArmPages -Uri $u -Get $armGet -TimeoutMinutes 2).Items; Error = '' }) }
-            catch { $one.Add(@{ Status = 'failed'; Body = $null; Error = (([string]$_.Exception.Message) -split "`n")[0].Trim() }) }
+            catch {
+                # 3.1.85: Defender for Cloud not used on the resource's subscription (Test-SIMdcNotUsed) is said as that, not a fault
+                $exr = $null; if ($_.Exception.PSObject.Properties['Response']) { $exr = $_.Exception.Response }
+                $nu = $false; try { $nu = [bool](Test-SIMdcNotUsed -Message ([string]$_.Exception.Message) -Response $exr -Uri $u) } catch { $nu = $false }
+                $one.Add(@{ Status = 'failed'; Body = $null; Error = (([string]$_.Exception.Message) -split "`n")[0].Trim(); NotUsed = $nu })
+            }
         }
         return , $one.ToArray()
     }
@@ -256,6 +261,7 @@ securityresources
             $g = @(foreach ($x in @(Search-SIResourceGraph -Query ((Get-SIMdcAssessmentRowsKql) -replace '\| where isnotempty\(ResourceId\)', ('| where ResourceId in (dynamic({0}))' -f (& $argIn $ids))))) { ConvertFrom-SIMdcGraphAssessment -Row $x })
             $gHas = @{}; foreach ($x in $g) { if ($x) { $gHas[[string]$x.ResourceId] = $true } }
             $api = New-Object System.Collections.Generic.List[object]; $failed = New-Object System.Collections.Generic.List[string]
+            $notUsed = New-Object System.Collections.Generic.List[string]
             $answers = & $mdcArmRead $ids
             if ($null -ne $answers -and $answers -isnot [array]) { $answers = , $answers }
             for ($n = 0; $n -lt $ids.Count; $n++) {
@@ -266,6 +272,16 @@ securityresources
                     continue
                 }
                 $why = 'no answer'; if ($null -ne $a -and [string]$a.Error) { $why = [string]$a.Error }
+                # 3.1.85 (owner 2026-12-07: Defender for Cloud is optional per subscription): the API says it is NOT USED on the
+                # resource's subscription (not allowed / not registered there) and Resource Graph holds nothing for it = the
+                # resource is no longer in the source on purpose (NotUsed: taken off the stored side, never missing, never a
+                # failed read). Any other failure is as before.
+                if ($null -ne $a -and -not $gHas.ContainsKey($rid)) {
+                    $isNu = $false
+                    if ($a -is [System.Collections.IDictionary] -and $a.Contains('NotUsed')) { $isNu = [bool]$a['NotUsed'] }
+                    if (-not $isNu) { try { $isNu = [bool](Test-SIMdcNotUsed -Message $why -Uri ('https://management.azure.com{0}/providers/Microsoft.Security/assessments' -f $rid)) } catch { $isNu = $false } }
+                    if ($isNu) { $notUsed.Add('mdc:' + $rid); continue }
+                }
                 if ($gHas.ContainsKey($rid)) { & $log 'WARN' ('Defender for Cloud assessments API did not answer for a sampled resource ({0}) -- Resource Graph''s rows are its answer, as in the collection' -f $why) }
                 else { $failed.Add('mdc:' + $rid) }   # neither source answered for it: not read, never "nothing there"
             }
@@ -273,7 +289,9 @@ securityresources
             # list and every sampled resource became one row (3.1.66) -- assigned first, passed as it is
             $merged = Merge-SIMdcAssessmentRows -Graph @($g | Where-Object { $_ }) -Api $api.ToArray()
             $hr = ConvertTo-SIMdcHealthRows -Rows $merged
-            @{ Rows = @(foreach ($r in $hr) { [pscustomobject]@{ Key = 'mdc:' + [string]$r.ResourceId; Name = ([string]$r.ResourceId -split '/')[-1]; Created = $null; Modified = $r.Changed; Values = @{ unhealthy = $r.Unhealthy } } }); Failed = $failed.ToArray() } }
+            $ans = @{ Rows = @(foreach ($r in $hr) { [pscustomobject]@{ Key = 'mdc:' + [string]$r.ResourceId; Name = ([string]$r.ResourceId -split '/')[-1]; Created = $null; Modified = $r.Changed; Values = @{ unhealthy = $r.Unhealthy } } }); Failed = $failed.ToArray() }
+            if ($notUsed.Count -gt 0) { $ans['NotUsed'] = $notUsed.ToArray() }
+            $ans }
     }
 }
 # (b): one read per sampled device -- its vulnerabilities as Defender reports them now ($null = the read failed: left out)

@@ -228,13 +228,6 @@ function Invoke-SIResumableOrphanClear {
     $res = [pscustomobject]@{ Known = $false; Aborted = @(); Kept = @(); Failed = @(); Lines = @() }
     $lines = New-Object System.Collections.Generic.List[object]; $ab = New-Object System.Collections.Generic.List[object]; $fl = New-Object System.Collections.Generic.List[object]
     $add = { param($l, $t) $lines.Add([pscustomobject]@{ Level = $l; Text = $t }) }
-    # (named apart from -Audit: PowerShell names ignore case, so $audit would REPLACE the parameter and call itself)
-    $auditOne = {
-        param($o, $outcome, $err)
-        $ok = $false
-        try { $ok = if ($Audit) { [bool](& $Audit $o $outcome $err) } else { Write-SIResumableAbortAudit -Invoke $Invoke -Op $o -For $For -Outcome $outcome -ErrorText $err } } catch { $ok = $false }
-        if (-not $ok) { & $add 'WARN' ('the abort of {0} on {1} could not be written to the audit trail -- this line is its record' -f $o.Index, $o.Table) }
-    }
     try {
         $read = if ($null -ne $Ops) { $Ops } else { Read-SIResumableOps -Invoke $Invoke }
         if (-not $read.Known) { & $add 'WARN' ('whether an index build is left paused could not be read ({0}) -- nothing aborted' -f $read.Why); $res.Lines = $lines.ToArray(); return $res }
@@ -242,28 +235,53 @@ function Invoke-SIResumableOrphanClear {
         $res.Known = $true
         $plan = Get-SIResumableOrphanPlan -Ops $read.Ops -Rows $rws -Tables $Tables -LiveOwner $LiveOwner
         $res.Kept = @($plan.Keep)
-        foreach ($o in @($plan.Abort)) {
-            $err = ''
-            try {
-                $r = @(Get-SIIndexReaderRows (& $Invoke (Get-SIResumableAbortSql) ([ordered]@{ T = [string]$o.Table; I = [string]$o.Index }) 'reader'))[0]
-                $gone = [int](Get-SIIndexRowValue $r 'Gone') -eq 1
-                $e = Get-SIIndexRowValue $r 'Error'; $err = if ($null -eq $e -or $e -is [DBNull]) { '' } else { [string]$e }
-                if (-not $gone -and -not $err) { $err = 'it is still there' }
-            } catch { $err = $_.Exception.Message }
-            if ($err) {
-                $fl.Add([pscustomobject]@{ Op = $o; Why = $err })
-                & $add 'WARN' ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'the index build of {0} on {1} was left paused ({2:0.##} %) and could not be aborted ({3}) -- the next ask tries again', $o.Index, $o.Table, [double]$o.Percent, $err))
-                & $auditOne $o 'error' $err
-                continue
-            }
-            $line = Format-SIResumableAbortLine -Op $o -For $For
-            try { $null = & $Invoke (Get-SIResumableRowResetSql) ([ordered]@{ T = [string]$o.Table; I = [string]$o.Index; Why = $line; By = $By }) 'reader' } catch { }
-            $ab.Add($o); & $add 'WARN' $line
-            & $auditOne $o 'ok' ''
-        }
+        # (3.1.85: the per-build abort is Invoke-SIIndexBuildOrphanAbort -- the index build job's own start aborts its orphans
+        # through the same statement, row reset and audit row)
+        $one = Invoke-SIIndexBuildOrphanAbort -Invoke $Invoke -Orphans @($plan.Abort) -For $For -By $By -Audit $Audit
+        foreach ($x in @($one.Aborted)) { $ab.Add($x) }; foreach ($x in @($one.Failed)) { $fl.Add($x) }; foreach ($x in @($one.Lines)) { $lines.Add($x) }
     } catch { & $add 'WARN' ('the paused index builds could not be cleared ({0})' -f $_.Exception.Message) }
     $res.Aborted = $ab.ToArray(); $res.Failed = $fl.ToArray(); $res.Lines = $lines.ToArray()
     $res
+}
+
+function Invoke-SIIndexBuildOrphanAbort {
+    <#
+        THE ABORT of given paused builds (-Orphans: @{ Table; Index; Percent; AgeMinutes; RowState; Reason }) -- the clear run's
+        (Invoke-SIResumableOrphanClear) and, 3.1.85, the index build job's own start (a paused build that SecurityInsight does
+        not ship, Get-SIIndexBuildPausedFirst). Each: aborted only while it is still PAUSED (Get-SIResumableAbortSql), its row
+        set back to waiting, ONE WARN line naming it, and ONE audit row -- a failed abort too (outcome error). -Audit seam as
+        Invoke-SIResumableOrphanClear's. Returns @{ Aborted; Failed (@{ Op; Why }); Lines (@{ Level; Text }) }. NEVER throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [object[]]$Orphans = @(), [string]$For = 'the data sync', [string]$By = 'caj-si-index-build', [scriptblock]$Audit)
+    $lines = New-Object System.Collections.Generic.List[object]; $ab = New-Object System.Collections.Generic.List[object]; $fl = New-Object System.Collections.Generic.List[object]
+    $add = { param($l, $t) $lines.Add([pscustomobject]@{ Level = $l; Text = $t }) }
+    # (named apart from -Audit: PowerShell names ignore case, so $audit would REPLACE the parameter and call itself)
+    $auditOne = {
+        param($o, $outcome, $err)
+        $ok = $false
+        try { $ok = if ($Audit) { [bool](& $Audit $o $outcome $err) } else { Write-SIResumableAbortAudit -Invoke $Invoke -Op $o -For $For -Outcome $outcome -ErrorText $err } } catch { $ok = $false }
+        if (-not $ok) { & $add 'WARN' ('the abort of {0} on {1} could not be written to the audit trail -- this line is its record' -f $o.Index, $o.Table) }
+    }
+    foreach ($o in @($Orphans | Where-Object { $_ })) {
+        $err = ''
+        try {
+            $r = @(Get-SIIndexReaderRows (& $Invoke (Get-SIResumableAbortSql) ([ordered]@{ T = [string]$o.Table; I = [string]$o.Index }) 'reader'))[0]
+            $gone = [int](Get-SIIndexRowValue $r 'Gone') -eq 1
+            $e = Get-SIIndexRowValue $r 'Error'; $err = if ($null -eq $e -or $e -is [DBNull]) { '' } else { [string]$e }
+            if (-not $gone -and -not $err) { $err = 'it is still there' }
+        } catch { $err = Format-SIIndexBuildError -Exception $_.Exception }
+        if ($err) {
+            $fl.Add([pscustomobject]@{ Op = $o; Why = $err })
+            & $add 'WARN' ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'the index build of {0} on {1} was left paused ({2:0.##} %) and could not be aborted ({3}) -- the next ask tries again', $o.Index, $o.Table, [double]$o.Percent, $err))
+            & $auditOne $o 'error' $err
+            continue
+        }
+        $line = Format-SIResumableAbortLine -Op $o -For $For
+        try { $null = & $Invoke (Get-SIResumableRowResetSql) ([ordered]@{ T = [string]$o.Table; I = [string]$o.Index; Why = $line; By = $By }) 'reader' } catch { }
+        $ab.Add($o); & $add 'WARN' $line
+        & $auditOne $o 'ok' ''
+    }
+    [pscustomobject]@{ Aborted = $ab.ToArray(); Failed = $fl.ToArray(); Lines = $lines.ToArray() }
 }
 
 function Invoke-SIIndexBuildClearRun {
@@ -375,7 +393,8 @@ function Select-SIIndexBuildJobRow {
     param([object[]]$Rows = @(), [string]$Table = '', [string]$Index = '')
     $ok = @($Rows | Where-Object { $_ -and $_.State -in @('waiting', 'paused', 'building') -and "$($_.Statement)".Trim() })
     if ($Table -and $Index) { $hit = @($ok | Where-Object { [string]$_.Table -ieq $Table -and [string]$_.Name -ieq $Index })[0]; if ($hit) { return $hit } }
-    @($ok | Sort-Object { if ($_.SinceUtc) { ([datetime]$_.SinceUtc).ToUniversalTime() } else { [datetime]::MaxValue } })[0]
+    # (3.1.85: a row recorded paused first -- a paused build is finished before any new one starts)
+    @($ok | Sort-Object @{ Expression = { if ([string]$_.State -eq 'paused') { 0 } else { 1 } } }, @{ Expression = { if ($_.SinceUtc) { ([datetime]$_.SinceUtc).ToUniversalTime() } else { [datetime]::MaxValue } } })[0]
 }
 
 function Invoke-SIIndexBuildJob {
@@ -416,7 +435,7 @@ function Invoke-SIIndexBuildJob {
     # does not see the functions dot-sourced into the caller); a distinct name, so no callee's variable hides it
     $siIxJobCtx = [pscustomobject]@{ Store = $Store; Holder = $Holder; Seams = $Seams; C = (Get-SIIndexBuildContract); Log = $Log
                                      Outcome = ''; Line = ''; Step = 'start'; Row = $null; LockTaken = $false; Started = $false; Resumable = $false; Forced = $false; Aligned = $false
-                                     Member = $false; LeaseHolder = ''; LeaseTaken = $false; MarkSet = $false; KeepMark = $false; StopWhy = ''; AppLockCn = $null }
+                                     Member = $false; LeaseHolder = ''; LeaseTaken = $false; MarkSet = $false; KeepMark = $false; StopWhy = ''; AppLockCn = $null; Aborts = @() }
     # 3.1.83 THE STOP FLAG (Register-SIIndexBuildStopSignal: the execution is being stopped -- SIGTERM): '' or why; remembered once
     # seen, so the way out knows the build ended for a stop (a resumable one is then recorded paused). Seam 'Stopped'.
     # Review round 1: once a build has started, the stop RECORDS its row first -- 'paused' for a resumable build, 'waiting' for one
@@ -492,17 +511,28 @@ function Invoke-SIIndexBuildJob {
         # ---- 1a. 3.1.83 a build left PAUSED on the same table blocks a new one there (SQL Server refuses another index build
         # beside it, 10637): this window RESUMES that one first when a row records it -- so a build paused between windows always
         # finishes before another index of its table starts (never on the finding history's members: their own steps own them) ----
+        # 3.1.85 (a large install, 2026-12-06: the one start chose a NEW index of sidata.Finding beside the update's build paused
+        # there at 100 %; SQL Server refused it, 10637, and the data sync's statistics refresh of the table failed for 2 days):
+        # EVERY build left paused goes first, not only one with a row on the picked table -- Get-SIIndexBuildPausedFirst (SI-
+        # IndexBuild.ps1): a paused build that is shipped is resumed first (highest percent first), a new index is never started
+        # beside a paused or running one, an ORPHAN (not shipped) is aborted below once the install's lock is held, and when it
+        # cannot be read nothing new starts. Seams: ResumableOps { } -> Read-SIResumableOps, Shipped { } -> Get-SIIndexShippedList.
         $siIxJobCtx.Step = 'look for a build left paused'
-        if (-not (Test-SIResumableTableIn -Table ([string]$row.Table) -Tables (Get-SIResumableOrphanContract).KeepTables)) {
-            $rso = & $seam 'ResumableOps'
-            $allOps = $null; try { $allOps = if ($rso) { & $rso } else { Read-SIResumableOps -Invoke $Store.Invoke } } catch { $allOps = $null }
-            $pausedHere = @(if ($allOps -and $allOps.Known) { $allOps.Ops | Where-Object { $_ -and [string]$_.State -eq 'PAUSED' -and [string]$_.Table -ieq [string]$row.Table -and [string]$_.Index -ine [string]$row.Name } })
-            foreach ($p in $pausedHere) {
-                $pr = @($rows | Where-Object { $_ -and [string]$_.Table -ieq [string]$p.Table -and [string]$_.Name -ieq [string]$p.Index -and [string]$_.State -in @('waiting', 'paused', 'building') -and "$($_.Statement)".Trim() })[0]
-                if ($pr) {
-                    & $say ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} on {1} is left paused ({2:0.##} %) -- it is resumed first: {3} cannot be built beside it', $p.Index, $p.Table, [double]$p.Percent, $row.Name))
-                    $row = $pr; $siIxJobCtx.Row = $row; break
-                }
+        $rso = & $seam 'ResumableOps'
+        $allOps = $null; try { $allOps = if ($rso) { & $rso } else { Read-SIResumableOps -Invoke $Store.Invoke } } catch { $allOps = $null }
+        $shs = & $seam 'Shipped'
+        $shipped = $null; try { $shipped = if ($shs) { & $shs } else { Get-SIIndexShippedList } } catch { $shipped = $null }
+        $pf = Get-SIIndexBuildPausedFirst -Row $row -Ops @(if ($allOps) { $allOps.Ops }) -OpsKnown ([bool]($allOps -and $allOps.Known)) -Rows $rows -Shipped $shipped
+        $siIxJobCtx.Aborts = @($pf.Aborts)
+        if ($pf.Action -eq 'wait') { & $end 'not-now' ('not now -- {0}; the next idle window looks again' -f $pf.Why); return }
+        if ($pf.Action -eq 'resume') {
+            & $say $pf.Why
+            $row = $pf.Row; $siIxJobCtx.Row = $row
+            # a paused build with no row of its own (the shipped list's): its row is written now WITH its statement, so a
+            # window that pauses it again resumes it next time
+            if ($row.PSObject.Properties['Made'] -and $row.Made) {
+                $s0 = & $seam 'Save'
+                try { if ($s0) { $null = & $s0 $row.Table $row.Name 'paused' 'found paused with no row of its own -- finished first' $false } else { $null = Save-SIIndexBuildRow -Invoke $Store.Invoke -Table $row.Table -Index $row.Name -State 'paused' -Statement ([string]$row.Statement) -Why 'found paused with no row of its own -- finished first' -By $siIxJobCtx.C.Job } } catch { }
             }
         }
         # ---- 1b. #1316 a COLUMNSTORE index is built only while its setting (SI_Data_ColumnstoreIndexes) is on, and only one
@@ -550,6 +580,16 @@ function Invoke-SIIndexBuildJob {
         $siIxJobCtx.LockTaken = [bool]$g.LockTaken
         $u = ''; try { $u = & $updateFirst } catch { $u = ('whether an update waits could not be read ({0})' -f $_.Exception.Message) }
         if ("$u".Trim()) { & $end 'not-now' ('not now -- {0}; the update goes first, {1} waits for the next idle window' -f $u, $row.Name); return }
+        # ---- 3a. 3.1.85 the ORPHANED paused builds (Get-SIIndexBuildPausedFirst: not an index SecurityInsight ships) are ABORTED
+        # first -- the clear run's own statement, row reset and audit row (Invoke-SIResumableOrphanClear), one WARN line each.
+        # One that cannot be aborted: nothing new is started beside it ----
+        if (@($siIxJobCtx.Aborts).Count) {
+            $siIxJobCtx.Step = 'abort the orphaned paused builds'
+            $abx = & $seam 'AbortOrphans'
+            $c = if ($abx) { & $abx $siIxJobCtx.Aborts } else { Invoke-SIIndexBuildOrphanAbort -Invoke $Store.Invoke -Orphans $siIxJobCtx.Aborts -For 'the index build job' -Audit (& $seam 'Audit') }
+            foreach ($l in @($c.Lines)) { & $say ('{0}{1}' -f $(if ($l.Level -eq 'WARN') { 'WARNING: ' } else { '' }), $l.Text) }
+            if (@($c.Failed).Count) { & $end 'failed' ('WARNING: {0} orphaned paused index build(s) could not be aborted ({1}) -- nothing new is started beside them; the next idle window tries again' -f @($c.Failed).Count, [string]$c.Failed[0].Why); return }
+        }
         # ---- 4. what is there now ----
         $siIxJobCtx.Step = 'read the index'
         if ((& $exists $row.Table $row.Name) -eq $true) {
@@ -734,7 +774,8 @@ function Invoke-SIIndexBuildJob {
                 try { $secs = [double](Invoke-SIIndexBuildCommand -Connection $cn -Sql $run.Sql -BeatSeconds $siIxJobCtx.C.CheckSeconds -Interrupt $interrupt -OnInterrupt $onInterrupt -StopNow $stopNow) } finally { try { $cn.Dispose() } catch { } }
             }
         } catch {
-            if ($_.Exception.Data -and $_.Exception.Data.Contains('SIInterrupted')) { $stopWhy = [string]$_.Exception.Data['SIInterrupted'] } else { $err = $_.Exception.Message }
+            # 3.1.85: the SQL error in full, on one line, with its number (Format-SIIndexBuildError) -- the 12-06 line came out empty
+            if ($_.Exception.Data -and $_.Exception.Data.Contains('SIInterrupted')) { $stopWhy = [string]$_.Exception.Data['SIInterrupted'] } else { $err = Format-SIIndexBuildError -Exception $_.Exception }
         }
         # ---- 6. what it came to: read back from the database, never assumed ----
         $siIxJobCtx.Step = 'read back'
@@ -816,7 +857,7 @@ function Invoke-SIIndexBuildJob {
         $null = & $save 'waiting' $why
         & $end 'failed' ('WARNING: {0} on {1}: {2}' -f $row.Name, $row.Table, $why)
     } } catch {
-        $msg = $_.Exception.Message
+        $msg = Format-SIIndexBuildError -Exception $_.Exception
         if ($siIxJobCtx.Started) { $null = & $save 'waiting' ('the build stopped at "{0}" ({1}) -- it waits for the next window' -f $siIxJobCtx.Step, $msg) }
         $null = & $end 'failed' ('WARNING: the index build failed at "{0}" ({1})' -f $siIxJobCtx.Step, $msg)
     } finally {

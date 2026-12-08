@@ -136,6 +136,21 @@ function Get-SIRunOutcome {
     }
     foreach ($note in @($IngestNotes)) {
         if ($null -eq $note) { continue }
+        # COLUMN-LAG (owner 2026-12-07 "ok, this is bad"): a release that adds a column changes the table's rule in the run,
+        # and inside Azure's propagation window values of some NON-KEY columns are not stored. Every row arrived and every
+        # key column holds its value, so the collection is complete: the run is NOT partial for it (it used to be, and the
+        # data sync then held the whole collection -- customers stayed on the previous one). The columns are said on the
+        # END record ('column-lag: ...') so a reader knows their values are not known for this run. A KEY column not
+        # stored, rows not queryable, or a check that could not run stay 'incomplete' (Get-SILogIngestNoteKind).
+        $kp = $note.PSObject.Properties['Kind']
+        if ($kp -and [string]$kp.Value -eq 'column-lag') {
+            # 'column-lag: <table>_CL [<col>, ...]: <message>' -- Get-SIUpstreamOutcome reads the table + columns back (LagColumns)
+            $mp = $note.PSObject.Properties['Missing']
+            $miss = @(if ($mp -and @($mp.Value).Count) { @($mp.Value) } else { @($note.Columns) }) | Where-Object { $_ } | ForEach-Object { ([string]$_) -replace '[^A-Za-z0-9_]', '' }
+            $tbl = (([string]$note.Table) -replace '_CL$', '') -replace '[^A-Za-z0-9_]', ''
+            [void]$msgs.Add(('column-lag: {0}_CL [{1}]: {2}' -f $tbl, (@($miss) -join ', '), ([string]$note.Message -replace '^column-lag:\s*', '' -replace '\s+\|\s+', ' / ')))
+            continue
+        }
         $reason = Merge-SIExitReason $reason 'success-partial'
         [void]$msgs.Add([string]$note.Message)
     }
@@ -167,8 +182,12 @@ function Get-SIUpstreamOutcome {
         Rows are the result of Get-SIUpstreamRunHealthKql. No rows (no record yet, or it could not be read) changes nothing.
     #>
     param([AllowNull()][object[]]$Rows)
+    # COLUMN-LAG (owner 2026-12-07): columns whose values a profile run could not store this time (Azure had not applied a
+    # rule change yet) -- not a partial run, but their values are NOT KNOWN for it: Risk Analysis keeps what the reports
+    # that read them found and closes nothing of them (Resolve-RAColumnLagUpstream). LagColumns = 'Engine|Table|Column'.
+    $lag = @(Get-SIColumnLagColumns -Rows $Rows)
     $bad = @(@($Rows) | Where-Object { $_ -and [string]$_.ExitReason -eq 'success-partial' })
-    if ($bad.Count -eq 0) { return [pscustomobject]@{ ExitReason = 'success'; Message = ''; RolesOnly = $false } }
+    if ($bad.Count -eq 0) { return [pscustomobject]@{ ExitReason = 'success'; Message = ''; RolesOnly = $false; LagColumns = $lag } }
     $parts = @($bad | Sort-Object { [string]$_.Engine } | ForEach-Object { "the newest {0} profile run ended '{1}'" -f [string]$_.Engine, [string]$_.ExitReason })
     # #899 RolesOnly: the ONLY reason is that the identity run's Entra role read was not complete (its roles were kept from
     # the stored records) -- Risk Analysis then holds just the reports that read role lists, not the whole run
@@ -181,7 +200,25 @@ function Get-SIUpstreamOutcome {
         ExitReason = 'success-partial'
         Message    = ('built on incomplete profile data: {0} -- findings missing from this run are unknown, not resolved' -f ($parts -join ', '))
         RolesOnly  = $rolesOnly
+        LagColumns = $lag
     }
+}
+
+function Get-SIColumnLagColumns {
+    <# PURE. From END records (Engine + ErrorMessage), every 'column-lag: <table>_CL [<col>, ...]' part (Get-SIRunOutcome)
+       as 'Engine|Table|Column' (Table without _CL), sorted, once each. A record without such a part gives none. #>
+    param([AllowNull()][object[]]$Rows)
+    $out = New-Object 'System.Collections.Generic.SortedSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($r in @($Rows)) {
+        if ($null -eq $r) { continue }
+        $p = $r.PSObject.Properties['ErrorMessage']; if (-not $p) { continue }
+        foreach ($m in [regex]::Matches([string]$p.Value, 'column-lag: ([A-Za-z0-9_]+?)(?:_CL)? \[([^\]]*)\]')) {
+            foreach ($c in ($m.Groups[2].Value -split ',')) {
+                $c = $c.Trim(); if ($c) { [void]$out.Add(('{0}|{1}|{2}' -f [string]$r.Engine, $m.Groups[1].Value, $c)) }
+            }
+        }
+    }
+    [string[]]@($out)
 }
 
 # =====================================================================================================================

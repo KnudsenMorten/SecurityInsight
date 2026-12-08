@@ -6718,6 +6718,35 @@ groups + service principals, endpoint = devices, the CI build (`asset-correlatio
     step closed -- so "the step failed" and "its records are complete in the database" cannot both be true; a failed
     post therefore makes the run partial and leaves the database complete.
 
+    **A release that adds a column (3.1.85).** The columns of a profile table come from the
+    run's own rows, so a release that adds one changes the table and its data collection rule inside the first run
+    after it (`Update-SILogTableSchema`). Azure answers that change at once and the rule shows the column at once, but
+    for some minutes its ingestion drops values -- of the new column and of columns the table already had. The rule
+    read back is no signal; only a row read back from Log Analytics is. So:
+    1. **The rule first, then the rows** (`Send-SILogData` -> `Invoke-SILogNewColumnProbe`, `engine\_shared\SI-LogIngest.ps1`).
+       When the rule gained a column in this run, ONE row of the run is posted and read back by its own key and the
+       run's CollectionTime (`Wait-SILogColumnsStored -RowKeyColumn`). Every column it carries stored -> the other rows
+       go, and the check after the post is ONE read-back of the posted rows (one query, no wait loop; only a clear
+       'not stored' counts). Not yet -> the next row is the next probe (a row is never posted twice). The bound: 600 s
+       (`$global:SI_LogIngest_NewColumnProbeSec`), at most 10 rows, once per table per process. Not confirmed by then ->
+       the other rows go anyway, and the check after the post (`Confirm-SILogNewColumns`) decides. The columns a probe
+       row lost join that check's note in EVERY verdict (`Get-SILogProbeLost`), and the note's kind is judged on the
+       union of both: a key column lost on a probe row is `incomplete` whatever the check found, and a non-key one is
+       in the END record's column-lag list. A post with no new column (every normal run) is one lookup, no wait. A
+       post of fewer than 3 rows is not probed.
+    2. **Column-lag is not an incomplete collection.** A column whose values are still not stored is `column-lag`
+       (`Get-SILogIngestNoteKind`): the run stays `success` (`Get-SIRunOutcome`), so the collection stays trusted and
+       publish and data-out go on. The END record names the columns -- `column-lag: <table>_CL [<col>, ...]: ...` --
+       and `Get-SIUpstreamOutcome` reads them back as `LagColumns`. Their values are NOT KNOWN for this run: Risk
+       Analysis marks every report whose query names one of them NOT COMPLETE (`Resolve-RAColumnLagUpstream`,
+       `RA-SqlStream.ps1`), so the per-report freeze keeps what it found and closes nothing of it. The host columns
+       (Computer, ComputerFqdn, UserLoggedOn: the machine that ran the collection) hold no report.
+    3. **A key column is never column-lag.** The row keys (CollectionTime, SI_AssetId, SI_AssetName, ...) and, on the
+       profile tables, every column asset correlation, the CI lifecycle and the CMDB handoff read from Log Analytics
+       (`Get-SILogProfileKeyColumns`) -- a value of one of them not stored, rows that never became queryable, or a
+       check that could not run stay `incomplete`: the run is partial and the collection held, as before. The CI build
+       and its change log read the database records, which a rule change does not touch.
+
     One thing holds BOTH outputs: the audit before the post. Rows whose key columns are all empty are a verdict on the
     rows, not on Log Analytics -- they could not give the records their profile part either -- so neither is written.
     A dry run and a mock run write no records.
@@ -11068,6 +11097,28 @@ is `Invoke-SIUpdaterDatabase` (`container/updater/_shared/SI-UpdaterDatabase.ps1
    long it was paused, why). Always kept: a running build, a build a running job or update owns, a build paused between two
    windows, and every build of the finding history's members. (c) A build left paused on the table the job is about to build
    on is resumed first, so it finishes before another index of that table starts.
+   **A paused build is finished first (3.1.85).** At a large install the update left IX_Finding_RaAsset
+   paused at 100 % and the job's one start chose a NEW index of the same table (the row that had waited longest, recorded
+   before the paused one): SQL Server refused it at once (10637) and the data sync's statistics refresh of the table failed
+   for 2 days. The ORDER RULE, one pure function for the job (`Get-SIIndexBuildPausedFirst`, `engine/_shared/SI-IndexBuild.ps1`):
+   every resumable build left PAUSED (not the finding history's members -- their own steps) is RESUMED before any new index
+   starts, the highest percent first (at >= 99 % only the short final phase is left); it is resumed from its cfg.IndexBuild row,
+   or -- when it has none -- from a row made from the SHIPPED list (`Get-SIIndexShippedList`: the code's lists and every index
+   the schema files create; the row is written 'paused' with its statement). A new index is never started beside a build of
+   another index that is paused or running on its table. A paused build SecurityInsight does not ship is an ORPHAN: once the
+   install's lock is held it is ABORTED with the clear run's statement, row reset and audit row (`Invoke-SIIndexBuildOrphanAbort`,
+   shared with `Invoke-SIResumableOrphanClear`) and one WARN line; an abort that fails starts nothing new. A paused build that
+   cannot be classified (the schema files not read) = not now, nothing aborted on a guess. The resumable operations not readable
+   = the build goes on as asked (SQL Server itself refuses a new index beside a paused one, and that is logged). The runner's
+   pick (`Get-SIIndexBuildWindowDecision`) and the job's own pick (`Select-SIIndexBuildJobRow`) take a row recorded 'paused'
+   before any other -- so on an install whose runs go back to back, the one gap a day goes to the paused build. The update's
+   large-index step (`Invoke-SIProSchemaIndexStep`, `engine/pro-settings/SI-ProSchema.ps1`) resumes its own paused builds first
+   (`Get-SIProSchemaPausedFirstOrder`) and leaves a new index pending, with one line, while another build is paused or running
+   on its table (`Get-SIProSchemaBlockingBuild`). **The SQL error is logged:** a failed build's error goes through
+   `Format-SIIndexBuildError` -- every error SQL Server sent with its number, line breaks made spaces, 10637 explained, never
+   empty -- and the job's entry writes every line as ONE line (a line break inside a message split it in the console log; on
+   12-06 that left an empty line where the error belonged). **Telemetry:** the heartbeat's Database carries
+   `pausedIndexOps` and `statsRefreshFailed` as its last keys (heartbeat section, `SI-HeartbeatFields.ps1`).
 2. **Grants** the new code needs -- `pro-management/deploy/SI-ManagementGrants.ps1`, the one list `Deploy-SIManagement
    -GrantSql` uses (the web app: cfg.Setting / cfg.ChangeLog, `si_audit_writer`, every `WebWriteGrants` table; the MCP
    server: `DENY SELECT` on cfg.WebKeyRing). The principals are DISCOVERED: the user-assigned identity on `ca-si-management` /
@@ -11343,6 +11394,16 @@ Support app may do.
   detached and deleted) -> the report (`cfg.InstallState 'IdentityNames'`, the heartbeat's setup step `identity-names`).
   Each run carries every role as far as it can; a step that is not done ends that role for this run, and the old identity
   keeps every right until its clean-up.
+- **A refused Graph permission is never copied**: copy-rights leaves out every Graph app role whose value is
+  in the ONE refused list, `setup/_shared/SI-DbInitJob.ps1` `Get-SIDbInitRefusedGraphRoleNames` (read from that file by
+  `Get-SIIdentityMoveRefusedGraphRoleNames`, loaded or not). It holds RoleManagement.ReadWrite.Directory (refused outright)
+  and, since 3.1.85 (framework SI-UPDATER-BROAD-1), the three broad rights the
+  updater never holds standing -- AppRoleAssignment.ReadWrite.All, Group.ReadWrite.All, DelegatedPermissionGrant.ReadWrite.All
+  (`-JustInTime`) -- so neither the update nor a person-run `Move-SIIdentity -Step copy-rights -AllRoles` puts them back on
+  `id-si-updater` from an older identity. Each is said once (`Get-SIIdentityMoveRefusedAppRoleLine`): *"not copied: <value>
+  -- never held standing, granted just in time by the Support app when a step needs it"* (the outright refusal: *"... is
+  refused for SecurityInsight"*); it is no customer step and the role does not wait for it. The move never REMOVES one:
+  taking a standing grant off is Invardia's step (the product removes only `Get-SIDbInitRetiredGraphRoleNames`).
 - **The database side is the database setup job's** (it is the SQL admin; the updater's own identity may not make users): one
   grants-only run per role with `SI_DBINIT_MOVES` copies the old user's roles and explicit permissions to the new identity's
   user in EVERY product database (the Pro database, the identity ledger, every other) and reads them back; the job records
@@ -13422,6 +13483,10 @@ tick of the same half hour (or a manual start) sends nothing. A claim left by th
 hour's first half hour, and the update moves a job still on the old hourly timer to the 15-minute one. An
 anonymous install sends nothing from it (its one heartbeat a day stays with its engine runs). One attempt, the 5-second
 timeout; a failure is said once and the job still ends well.
+**Extra heartbeats at a run's edges (framework HB-EDGE-1):** the pipeline's runner starts one extra execution of the same job
+(outside the half hour's claim, the same record and send rule) when a run starts, when the Detailed Risk Analysis step has
+stored its findings (since 3.1.85 -- the figures Invardia's release gate reads arrive within minutes), and when the run ends;
+at most once per run and edge, and a start that fails is one line, never a failed step.
 
 **Its name for customers: the Invardia support link (framework SUPPORT-LINK-1).** Everywhere a customer reads it -- the Jobs
 page, the job's own log lines, the update's lines, the permission notes, the environment report and the documentation -- the
@@ -13839,7 +13904,26 @@ Resource Graph no longer answers for a subscription the collection reads it from
 its own). When that count says 0 while the newest collection holds records, the fixed sample is still read by id (Resource
 Graph and the assessments API per sampled resource -- at most the sample size of reads, never a listing); records found there
 = the count is not used and the sampled fields are judged; none found by either path = the source is empty, anomalous as
-before; reads that fail = not checked. The table's
+before; reads that fail = not checked. **Since 3.1.85** a source whose newest complete collection is older than its newest
+stored records (the newer collections were incomplete) is not checked, with the date of that collection -- an old count is
+never compared with today's source; and Defender for Cloud is optional per subscription: a subscription where it is not
+allowed or not registered, or that has no assessments, is a complete answer with none (one info line), while a real fault
+(5xx, throttling, a time-out, access refused) keeps the collection incomplete. The data health check judges the same way: a
+stored record in a subscription where Defender for Cloud is no longer used is an expected drop (taken off the stored side,
+"no longer used on N subscription(s)"), never missing data or an anomaly; a real fault still leaves the source not checked.
+The Defender for Cloud FINDINGS SecurityInsight already holds from such a subscription are not known any more, and their
+absence is never a fix (framework TRUST-1 point 9). The collection keeps its answer: one row per subscription Azure refused the
+provider on (`Save-SIMdcNotUsedState`, `sidata.CiBuildState` `MdcNotUsed:<subscription>`, the date = the previous read's time
+`MdcStateAt`), removed when the subscription answers again. Both close paths read it -- one seek on that key, no Azure call
+(`Read-SIMdcNotUsedState`) -- and hold ONLY the Defender for Cloud findings there: the close-loop per record
+(`New-SIVulnSyncPlan -MdcNotUsed`, state `SourceOff`, *"Defender for Cloud is no longer used on this subscription -- its
+earlier recommendations are not known, never read as fixed (not known - not checked since <date>)"*), and the finding
+lifecycle per finding (`Get-SIDataFindingStateSql -WithMdcNotUsed`: the absence step leaves a row a Defender for Cloud report
+found on an asset of such a subscription untouched -- `asset:/subscriptions/<id>/...` owners, or a CI with an Azure link
+there; evaluated on the rows that step already reads). Every other finding of the same asset closes by the usual rules. Held =
+never closed, never counted absent, so never mailed or reported as fixed. A retired or excluded asset still closes them as
+that; Defender for Cloud answering again ends the hold. (The 7-day stale step of TRUST-1 point 8 for a held finding is a
+3.1.86 item.) The table's
 "Read from the source" column below names what is counted and what the sampled ids are read from.
 
 **It never depends on a finished run.** The verification job is the pipeline's last step, so an install whose runs end earlier
@@ -14504,6 +14588,19 @@ heartbeat. The read runs as the heartbeat's own identity (the engine role, which
 #881) -- no new right. Invardia's wire contract is closed (an unknown key drops the whole `Database` section), so both keys sit
 behind the contract switch `DatabaseSendLoad` -- **on since Invardia accepted them (2026-11-23)**; the switch goes once every
 install carries the release that sends them (REMOVE-ME).
+
+**The install reports a paused index build and a failed statistics refresh (3.1.85).** Invardia's stability
+control reads telemetry, never SQL; after an index build stayed paused for 2 days at a large install while the statistics refresh
+of its table failed, `Database` carries two more keys, its LAST (after `tierAdvice`), in this order, each only when its own read
+answered:
+
+| key | shape | what it is |
+|---|---|---|
+| `pausedIndexOps` | `{ count, oldestPausedSinceUtc, table, index, percent }` | the resumable index builds that wait: every one PAUSED, and every one RUNNING that never paused and started more than 1,455 min ago (longer than the longest window a build is given -- the job's 24 h run limit -- and a margin). The OLDEST is named (paused since its last pause; running since its start), percent to one decimal; `count` 0 = the other four null. ONE catalog read of `sys.index_resumable_operations` (`Get-SIHeartbeatPausedIndexSql`, times in UTC) through the heartbeat's own identity -- no new right |
+| `statsRefreshFailed` | `{ count24h, lastUtc }` | the statistics refreshes that failed in the last 24 hours and the newest one kept: cfg.InstallState `StatisticsRefreshFailed` = `{"at":[<ISO UTC> ...],"last":<ISO UTC>}` (the last 24 h, at most 48), written where the refresh warns -- the data sync's refresh at its end and the pipeline's after the run (`Save-SIDataStatisticsFailure`, `engine/_shared/data-sql/SI-DataStatistics.ps1`; a statistic not refreshed or a pass stopped on an error; never the setting check) -- by the engine's existing INSERT / UPDATE on cfg.InstallState; read in the heartbeat's settings read; none recorded = `{ 0, null }` |
+
+A read that fails (or an answer that is not whole) leaves THAT key out with one line -- never the rest of `Database`, never a
+failed heartbeat. Exactly these names (Invardia adds them to SI's closed contract), behind the switch `DatabaseSendHealth`.
 
 **Columnstore indexes on the read-heavy tables (#1316, SCALE-2 -- one setting, ON by default).** The data sync's summary
 groups, key figures and changes phases scan a whole collection of `sidata.Finding` and group / total it (per CI, issue and

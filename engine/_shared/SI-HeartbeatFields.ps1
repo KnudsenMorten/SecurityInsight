@@ -497,6 +497,23 @@ $script:SIHeartbeatFields = @{
     # >>> THE SWITCH: DatabaseSendTierAdvice -- ON since Invardia accepted the key (ee2e9fab, 2026-11-23). $false = left out.
     DatabaseTierAdviceField = 'tierAdvice'
     DatabaseSendTierAdvice  = $true
+    # 3.1.85 (Invardia's stability control reads telemetry, never SQL -- coordinator 2026-12-07, after a large install's index build
+    # stayed paused for 2 days and its statistics refresh of sidata.Finding failed meanwhile): Database carries TWO more keys,
+    # the LAST, each only when its own read answered (a read that fails = that key left out + one line, never a failed heartbeat):
+    #   pausedIndexOps     { count, oldestPausedSinceUtc, table, index, percent } -- sys.index_resumable_operations: every build
+    #                      PAUSED, or RUNNING past DatabasePausedRunningMinutes since it started and never paused (longer than
+    #                      the longest window a build is given -- the job's run limit, 24 h, and a margin); the OLDEST is named;
+    #                      count 0 = the other four null. Catalog only, through -DataInvoke (the heartbeat's own identity).
+    #   statsRefreshFailed { count24h, lastUtc } -- the statistics refreshes that failed: cfg.InstallState DatabaseStatsFailState,
+    #                      written where the refresh warns (engine\_shared\data-sql\SI-DataStatistics.ps1 Save-SIDataStatisticsFailure),
+    #                      read in the settings read; none recorded = { 0, null }.
+    # Invardia adds them to SI's CLOSED contract (an unknown key is dropped): exactly these names. >>> THE SWITCH: DatabaseSendHealth.
+    DatabaseHealthFields        = @('pausedIndexOps', 'statsRefreshFailed')
+    DatabaseSendHealth          = $true
+    DatabasePausedFields        = @('count', 'oldestPausedSinceUtc', 'table', 'index', 'percent')
+    DatabaseStatsFailFields     = @('count24h', 'lastUtc')
+    DatabaseStatsFailState      = 'StatisticsRefreshFailed'
+    DatabasePausedRunningMinutes = 1455
     TierAdviceEveryHours    = 6
     # framework SEC-LANE-1 (Invardia's contract 2e20fb60, SOFT: a bad value drops this key alone): Update carries ONE more key
     # after its agreed five, runningImages -- one entry per SI component (each job, the web app, the MCP server, the sign-in
@@ -864,8 +881,26 @@ function Test-SIHeartbeatField {
         'Database' {
             # the agreed six, then -- #1210 -- the statistics keys present, in their agreed order
             $dbNames = @($c.Fields.Database)
-            if ($Value -and -not ($Value -is [string]) -and -not ($Value -is [System.Collections.IDictionary])) { foreach ($sn in @($c.DatabaseStatsFields) + @($c.DatabaseLoadFields) + @($c.DatabaseTierAdviceField)) { if ($Value.PSObject.Properties[$sn]) { $dbNames += $sn } } }
+            if ($Value -and -not ($Value -is [string]) -and -not ($Value -is [System.Collections.IDictionary])) { foreach ($sn in @($c.DatabaseStatsFields) + @($c.DatabaseLoadFields) + @($c.DatabaseTierAdviceField) + @($c.DatabaseHealthFields)) { if ($Value.PSObject.Properties[$sn]) { $dbNames += $sn } } }
             $w = & $exact $Value $dbNames 'Database'; if ($w) { return $w }
+            # 3.1.85: the paused index builds and the failed statistics refreshes -- exactly their agreed shapes
+            if ($Value.PSObject.Properties['pausedIndexOps']) {
+                $pz = $Value.pausedIndexOps
+                $w = & $exact $pz $c.DatabasePausedFields 'Database.pausedIndexOps'; if ($w) { return $w }
+                if ($null -eq $pz.count -or -not (& $isInt $pz.count)) { return 'Database.pausedIndexOps.count is not a whole number >= 0' }
+                if ([long]$pz.count -eq 0 -and ($null -ne $pz.oldestPausedSinceUtc -or $null -ne $pz.table -or $null -ne $pz.index -or $null -ne $pz.percent)) { return 'Database.pausedIndexOps names a build while its count is 0' }
+                if ([long]$pz.count -gt 0 -and ($null -eq $pz.table -or $null -eq $pz.index)) { return 'Database.pausedIndexOps counts a build it does not name' }
+                if (-not (& $isTime $pz.oldestPausedSinceUtc)) { return 'Database.pausedIndexOps.oldestPausedSinceUtc is not ISO-8601 UTC' }
+                if ($null -ne $pz.table -and -not ($pz.table -is [string] -and $pz.table -cmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\.[A-Za-z_][A-Za-z0-9_]{0,127}$')) { return 'Database.pausedIndexOps.table is not a table name' }
+                if ($null -ne $pz.index -and -not ($pz.index -is [string] -and $pz.index -cmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}$')) { return 'Database.pausedIndexOps.index is not an index name' }
+                if ($null -ne $pz.percent -and -not ((& $isNum $pz.percent) -and $pz.percent -le 100)) { return 'Database.pausedIndexOps.percent is not a number 0-100' }
+            }
+            if ($Value.PSObject.Properties['statsRefreshFailed']) {
+                $sz = $Value.statsRefreshFailed
+                $w = & $exact $sz $c.DatabaseStatsFailFields 'Database.statsRefreshFailed'; if ($w) { return $w }
+                if ($null -eq $sz.count24h -or -not (& $isInt $sz.count24h)) { return 'Database.statsRefreshFailed.count24h is not a whole number >= 0' }
+                if (-not (& $isTime $sz.lastUtc)) { return 'Database.statsRefreshFailed.lastUtc is not ISO-8601 UTC' }
+            }
             # #1306: the load keys -- each an array of exact entries, never a text
             if ($Value.PSObject.Properties['tables']) {
                 $w = & $array $Value.tables $c.DatabaseLoadTables 'Database.tables'; if ($w) { return $w }
@@ -1218,6 +1253,9 @@ IF OBJECT_ID(N'cfg.JobFlow') IS NOT NULL
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState
     WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing');
+-- 3.1.85: the failed statistics refreshes (Database.statsRefreshFailed; SI-DataStatistics.ps1 Save-SIDataStatisticsFailure)
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'StatisticsRefreshFailed';
 IF OBJECT_ID(N'cfg.ServiceNowCheck') IS NOT NULL
     INSERT @r (K, Name, T1, Txt, T2)
     SELECT N'snow', c.[Output], c.CheckedAt, c.Outcome,
@@ -2632,6 +2670,79 @@ function Add-SIHeartbeatDatabaseLoad {
     foreach ($p in @($Database.PSObject.Properties)) { if ($p.Name -notin @($script:SIHeartbeatFields.DatabaseLoadFields)) { $o[$p.Name] = $p.Value } }
     if ($null -ne $Load.Tables) { $o['tables'] = [object[]]@($Load.Tables) }
     if ($null -ne $Load.Queries) { $o['topQueries24h'] = [object[]]@($Load.Queries) }
+    [pscustomobject]$o
+}
+
+function Get-SIHeartbeatPausedIndexSql {
+    <# 3.1.85 ONE catalog read of the resumable index builds (ONE result set): T 'schema.table', I the index, S PAUSED / RUNNING,
+       P percent done, SinceUtc (UTC: a paused one since its last pause, a running one since it started), Over (1 = a RUNNING build
+       never paused, running longer than DatabasePausedRunningMinutes). Where the view does not exist: no rows. Read only. #>
+    $m = [int]$script:SIHeartbeatFields.DatabasePausedRunningMinutes
+@"
+SET NOCOUNT ON;
+DECLARE @b TABLE (T nvarchar(300) NOT NULL, I nvarchar(300) NOT NULL, S nvarchar(60) NOT NULL, P float NOT NULL, SinceUtc datetime2(0) NULL, Over int NOT NULL);
+IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
+  INSERT @b (T, I, S, P, SinceUtc, Over) EXEC (N'SELECT OBJECT_SCHEMA_NAME(r.object_id) COLLATE DATABASE_DEFAULT + N''.'' + OBJECT_NAME(r.object_id) COLLATE DATABASE_DEFAULT, r.name COLLATE DATABASE_DEFAULT, r.state_desc COLLATE DATABASE_DEFAULT, CONVERT(float, ISNULL(r.percent_complete, 0)), DATEADD(MINUTE, DATEDIFF(MINUTE, SYSDATETIME(), SYSUTCDATETIME()), CASE WHEN r.state_desc = N''PAUSED'' THEN ISNULL(r.last_pause_time, r.start_time) ELSE r.start_time END), CASE WHEN r.state_desc = N''RUNNING'' AND r.last_pause_time IS NULL AND DATEDIFF(MINUTE, r.start_time, SYSDATETIME()) > $m THEN 1 ELSE 0 END FROM sys.index_resumable_operations AS r WHERE OBJECT_SCHEMA_NAME(r.object_id) IS NOT NULL');
+SELECT T, I, S, P, SinceUtc, Over FROM @b;
+"@
+}
+
+function ConvertFrom-SIHeartbeatPausedIndex {
+    <# PURE. 3.1.85 the rows of Get-SIHeartbeatPausedIndexSql -> Database.pausedIndexOps { count, oldestPausedSinceUtc, table,
+       index, percent }: every PAUSED build and every RUNNING one marked Over; the OLDEST (SinceUtc; none known = last) named,
+       its percent to one decimal; count 0 = the other four null. #>
+    param([object[]]$Rows = @())
+    $hits = @(@($Rows) | Where-Object { $null -ne $_ } | Where-Object {
+        $s = ([string](Get-SIHeartbeatRowValue $_ 'S')).Trim().ToUpperInvariant()
+        $s -eq 'PAUSED' -or ($s -eq 'RUNNING' -and [string](Get-SIHeartbeatRowValue $_ 'Over') -in @('1', 'True', 'true'))
+    })
+    $o = [ordered]@{ count = [long]$hits.Count; oldestPausedSinceUtc = $null; table = $null; index = $null; percent = $null }
+    if ($hits.Count) {
+        $first = @($hits | Sort-Object @{ Expression = { $v = Get-SIHeartbeatRowValue $_ 'SinceUtc'; if ($null -eq $v -or $v -is [DBNull]) { [datetime]::MaxValue } else { [datetime]$v } } })[0]
+        $o.oldestPausedSinceUtc = ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatRowValue $first 'SinceUtc')
+        if (-not $o.oldestPausedSinceUtc) { $o.oldestPausedSinceUtc = $null }
+        $t = ([string](Get-SIHeartbeatRowValue $first 'T')).Trim(); $i = ([string](Get-SIHeartbeatRowValue $first 'I')).Trim()
+        $o.table = $(if ($t) { $t } else { $null }); $o.index = $(if ($i) { $i } else { $null })
+        $p = Get-SIHeartbeatRowValue $first 'P'
+        $o.percent = $(if ($null -eq $p -or $p -is [DBNull]) { $null } else { [double][Math]::Round([Math]::Min(100.0, [Math]::Max(0.0, [double]$p)), 1, [MidpointRounding]::AwayFromZero) })
+    }
+    [pscustomobject]$o
+}
+
+function Get-SIHeartbeatStatsFailed {
+    <# PURE. 3.1.85 Database.statsRefreshFailed { count24h, lastUtc } from the settings read's K 'state' row DatabaseStatsFailState
+       (Value = {"at":["<ISO UTC>", ...],"last":"<ISO UTC>"}, SI-DataStatistics.ps1): the failures of the last 24 hours before
+       -NowUtc and the newest one ever kept. No row = { 0, null }; a value that is not whole = $null (the key is left out). #>
+    param([object[]]$Rows, [Parameter(Mandatory)][datetime]$NowUtc)
+    $r = @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq [string]$script:SIHeartbeatFields.DatabaseStatsFailState })[0]
+    if ($null -eq $r) { return [pscustomobject][ordered]@{ count24h = [long]0; lastUtc = $null } }
+    try { $j = ConvertFrom-Json ([string](Get-SIHeartbeatRowValue $r 'Txt')) } catch { return $null }
+    if ($null -eq $j) { return $null }
+    $from = $NowUtc.ToUniversalTime().AddHours(-24)
+    $sty = [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal'; $inv = [Globalization.CultureInfo]::InvariantCulture
+    $n = 0L; $last = $null
+    foreach ($a in @($j.at)) {
+        $t = [datetime]::MinValue
+        if ($a -is [datetime]) { $t = ([datetime]$a).ToUniversalTime() } elseif (-not [datetime]::TryParse([string]$a, $inv, $sty, [ref]$t)) { continue }
+        if ($t -ge $from -and $t -le $NowUtc.ToUniversalTime().AddMinutes(5)) { $n++ }
+        if ($null -eq $last -or $t -gt $last) { $last = $t }
+    }
+    if ($j.PSObject.Properties['last'] -and $j.last) {
+        $t = [datetime]::MinValue
+        if ($j.last -is [datetime]) { $t = ([datetime]$j.last).ToUniversalTime() } elseif (-not [datetime]::TryParse([string]$j.last, $inv, $sty, [ref]$t)) { $t = $null }
+        if ($t -and ($null -eq $last -or $t -gt $last)) { $last = $t }
+    }
+    [pscustomobject][ordered]@{ count24h = [long]$n; lastUtc = $(if ($last) { $last.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) } else { $null }) }
+}
+
+function Add-SIHeartbeatDatabaseHealth {
+    <# PURE. 3.1.85 Database with pausedIndexOps / statsRefreshFailed as its LAST keys, each only when given (not $null). #>
+    param([Parameter(Mandatory)]$Database, $Paused, $StatsFailed)
+    if ($null -eq $Paused -and $null -eq $StatsFailed) { return $Database }
+    $o = [ordered]@{}
+    foreach ($p in @($Database.PSObject.Properties)) { if ($p.Name -notin @($script:SIHeartbeatFields.DatabaseHealthFields)) { $o[$p.Name] = $p.Value } }
+    if ($null -ne $Paused) { $o['pausedIndexOps'] = $Paused }
+    if ($null -ne $StatsFailed) { $o['statsRefreshFailed'] = $StatsFailed }
     [pscustomobject]$o
 }
 
@@ -4052,6 +4163,9 @@ function New-SIHeartbeatFields {
           # #1306: the rows of Get-SIHeartbeatDatabaseLoadSql (the test seam -- default: ONE read through -DataInvoke, only
           # while DatabaseSendLoad is on; never in a test session)
           [object[]]$DatabaseLoadRows,
+          # 3.1.85: the rows of Get-SIHeartbeatPausedIndexSql (the test seam -- default: ONE catalog read through -DataInvoke,
+          # only while DatabaseSendHealth is on; never in a test session)
+          [object[]]$DatabasePausedRows,
           # framework SEC-LANE-1: the Update.runningImages entries (the test seam -- default: Get-SIHeartbeatRunningImages,
           # never in a test session)
           [object[]]$RunningImages,
@@ -4224,6 +4338,38 @@ function New-SIHeartbeatFields {
                 return $dx
             } catch { $problems.Add(('the database tier recommendation could not be made ({0}) -- Database goes without it' -f $_.Exception.Message)); return $dbv }
         }
+        # 3.1.85 Database's two LAST keys (behind DatabaseSendHealth): pausedIndexOps -- ONE catalog read through -DataInvoke (the
+        # heartbeat's own identity, no new right) -- and statsRefreshFailed -- from the settings read. Each in its own try: a read
+        # that fails leaves THAT key out with one line; never the rest of Database, never a failed heartbeat
+        $dbHealth = {
+            param($dbv)
+            if ($null -eq $dbv -or -not $c.DatabaseSendHealth) { return $dbv }
+            $pz = $null; $sf = $null
+            try {
+                $pr = $DatabasePausedRows
+                if ($null -eq $pr -and -not $testSession -and $DataInvoke) { $pr = @(& $DataInvoke (Get-SIHeartbeatPausedIndexSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
+                if ($null -ne $pr) { $pz = ConvertFrom-SIHeartbeatPausedIndex -Rows @($pr) }
+            } catch { $pz = $null; $problems.Add(('the paused index builds could not be read ({0}) -- Database goes without pausedIndexOps' -f $_.Exception.Message)) }
+            try {
+                # (a test session sends it only when the settings rows handed in carry the record -- as every other read there)
+                $sfHas = $null -ne $CfgRows -and @(Get-SIHeartbeatRowsOf @($CfgRows) 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq [string]$c.DatabaseStatsFailState }).Count -gt 0
+                if ($null -ne $CfgRows -and (-not $testSession -or $sfHas)) {
+                    $sf = Get-SIHeartbeatStatsFailed -Rows @($CfgRows) -NowUtc $NowUtc
+                    if ($null -eq $sf) { $problems.Add('the failed statistics refreshes were not recorded whole -- Database goes without statsRefreshFailed') }
+                }
+            } catch { $sf = $null; $problems.Add(('the failed statistics refreshes could not be read ({0}) -- Database goes without statsRefreshFailed' -f $_.Exception.Message)) }
+            if ($null -eq $pz -and $null -eq $sf) { return $dbv }
+            $dx = Add-SIHeartbeatDatabaseHealth -Database $dbv -Paused $pz -StatsFailed $sf
+            $why = Test-SIHeartbeatField -Name 'Database' -Value $dx
+            if (-not $why) { return $dx }
+            # one of the two does not pass: the other alone, else Database as it was
+            foreach ($one in @(@{ P = $pz; S = $null }, @{ P = $null; S = $sf })) {
+                if ($null -eq $one.P -and $null -eq $one.S) { continue }
+                $d1 = Add-SIHeartbeatDatabaseHealth -Database $dbv -Paused $one.P -StatsFailed $one.S
+                if (-not (Test-SIHeartbeatField -Name 'Database' -Value $d1)) { $problems.Add(('a database health key was left out: {0}' -f $why)); return $d1 }
+            }
+            $problems.Add(('the database health keys were left out: {0}' -f $why)); return $dbv
+        }
         $build = [ordered]@{
             Pipeline = {
                 if ($null -eq $CfgRows) { return $null }
@@ -4297,7 +4443,8 @@ function New-SIHeartbeatFields {
                 $pv }
             Jobs     = { if ($null -ne $CfgRows -or $null -ne $armJobs) { Get-SIHeartbeatJobs -Rows @($CfgRows) -ArmJobs @($armJobs) -Executions $execs } }
             Sources  = { if ($null -ne $sources) { ConvertTo-SIHeartbeatSourcesWire -Sources @($sources) } }
-            Database = {
+            # 3.1.85: Database's two LAST keys (pausedIndexOps, statsRefreshFailed) after everything else ($dbHealth)
+            Database = { & $dbHealth (& {
                 $dbs = & $dbStats
                 $dbs0 = $dbs
                 # #1306: the load keys (tables, topQueries24h) after the others -- ONE read of the database, each part left
@@ -4315,7 +4462,7 @@ function New-SIHeartbeatFields {
                     if ($why) { $problems.Add(('the database''s load was left out: {0}' -f $why)); return (& $dbAdvice $dbs) }
                     return (& $dbAdvice $dx)
                 } catch { $problems.Add(('the database''s load could not be read ({0}) -- Database goes without it' -f $_.Exception.Message)); return (& $dbAdvice $dbs0) }
-            }
+            }) }
             Update   = {
                 $inst = if ($hasInstalled) { $Installed } elseif (Get-Command -Name Get-SITelemetryReleaseVersion -ErrorAction SilentlyContinue) { Get-SITelemetryReleaseVersion } else { '' }
                 $cron = ''; if ($null -ne $armJobs) { $u = @($armJobs | Where-Object { $_.Key -eq 'updater' })[0]; if ($u) { $cron = $u.Cron } }

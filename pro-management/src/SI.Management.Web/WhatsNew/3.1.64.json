@@ -7,7 +7,7 @@
   "fixes": [
     {
       "title": "Faster data sync",
-      "text": "Several steps of the data sync searched a whole working table for each row. They now look rows up directly. Every stored row is the same as before; only the time changed."
+      "text": "Several data sync steps now look rows up directly instead of searching a whole working table for each row. Every stored row is the same as before; only the time changed."
     }
   ]
 }

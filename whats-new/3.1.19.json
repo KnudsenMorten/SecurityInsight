@@ -6,7 +6,7 @@
   "new": [
     {
       "title": "Microsoft's built-in sign-in for the web app",
-      "text": "The web app can sit behind Microsoft's own sign-in. Visitors sign in with Microsoft Entra before anything else, your Conditional Access applies, and no password or secret is stored. Your support partner turns it on per installation."
+      "text": "The web app can sit behind Microsoft's own sign-in, so visitors sign in with Microsoft Entra first and your Conditional Access applies. No password or secret is stored, and your support partner turns it on."
     }
   ],
   "fixes": [

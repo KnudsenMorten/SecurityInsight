@@ -258,8 +258,10 @@ elseif ($Stage) { $pipeRequest = New-SIPipelineRequest -Scope stage -Target $Sta
 elseif ($FromStep) { $pipeRequest = New-SIPipelineRequest -Scope from-step -Target $FromStep -Trigger 'manual' -RequestedBy $who }
 elseif ($Force) { $pipeRequest = New-SIPipelineRequest -Scope pipeline -Trigger $(if ($Trigger -eq 'schedule') { 'manual' } else { $Trigger }) -RequestedBy $who }
 # ---- ONE TRUSTED RUN (owner 2026-10-19: "we need the views to use last know good run"): the web app shows ONE published
-# run, and it moves only here -- at the end of a run of the whole pipeline that is trusted (every step succeeded, the data
-# sync and the verification included; the database checks the run's own data: engine/_shared/data-sql/SI-DataPublishedRun.ps1).
+# run, and it moves only here -- since 3.1.88 (#1650, owner 2026-12-09 "a") as soon as the data sync step of a whole-pipeline
+# run succeeds and every earlier step succeeded (the step hook below; the daily mail and the verification no longer hold it
+# back), else at the end of a run of the whole pipeline that is trusted (every step succeeded, the data sync and the
+# verification included; the database checks the run's own data: engine/_shared/data-sql/SI-DataPublishedRun.ps1).
 # The seam is the database the web app reads (the data database when it is its own). Never stops the pipeline.
 $publishSql = $null
 if ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase -and -not $housekeepingOnly) {
@@ -352,7 +354,21 @@ $upkeepCatchUp = { param($Beat) if ($publishSql) { $null = Invoke-SIDataPublishR
 #     heartbeat sends its time as Database.statsRefreshedUtc (Invardia's check PERF-01).
 $statsRecord = if ($proStore) { $proStore.Invoke } else { $null }
 # (its result is the part's answer: the upkeep's phase row counts the statistics it refreshed -- #1489)
-$upkeepStats = { param($Beat) if ($publishSql -and $statsOn) { Invoke-SIDataStatisticsRefresh -Invoke $publishSql -When 'after the run, once the pages moved to it' -Log $say -Beat $Beat -RecordInvoke $statsRecord } }
+# 3.1.86 (framework SQL-STATS): -Resume -- the pass keeps its place after every table and a pass cut off goes on from it
+$upkeepStats = { param($Beat) if ($publishSql -and $statsOn) { Invoke-SIDataStatisticsRefresh -Invoke $publishSql -When 'after the run, once the pages moved to it' -Log $say -Beat $Beat -RecordInvoke $statsRecord -Resume } }
+# 3.1.86: is the full pass OWED (a data sync started after the last pass that went through every table -- a cancelled run's
+# included)? Read once, only by a wake-up that does the upkeep; a read that fails = not owed (the pass after a run, as before)
+$statsOwedRead = { if (-not ($publishSql -and $statsOn -and $statsRecord)) { return $false }; try { [bool](Test-SIDataStatisticsPassOwed -State (Read-SIDataStatisticsPassState -Invoke $statsRecord)) } catch { $false } }
+# #1640 (3.1.88, framework SQL-STATS): THE ASSET BUILD REWRITES THE MERGED ASSETS' TABLES (sidata.Ci, CiRecord, CiBuildStage ...)
+# -- only the data sync marked the full pass owed and refreshed what it rewrote, so a run that never reached its data sync left
+# those tables stale. The runner now (a) marks the pass owed when the asset build STARTS, and (b) when it has ENDED (succeeded or
+# failed after it started) refreshes the stale tables at once, before the next step starts: one table per call, a tenth of the
+# build's own time as its budget (at least a minute; the rest goes to the full pass), the run's lock beaten after every table.
+# Never fails a step (the step hook catches everything). The run block fills in the lock's control and holder (Control / Holder).
+$siStepStats = @{ Map = $null; Control = $null; Holder = '' }
+# #1650 (3.1.88): the runs this process has decided the early publish for (published, already shown, or never eligible)
+$siEarlyPub = @{ Done = @{} }
+try { $siStepStats.Map = Get-SIJobFlowMap } catch { $siStepStats.Map = $null }
 # (c) #816 (owner 2026-10-20): a run that failed or was cancelled leaves its Detailed collection 'Loading' with all its rows, and
 #     the collections' retention runs only at the end of a SUCCESSFUL data sync. So every wake-up removes stopped runs'
 #     collections (and the older ones retention would), inside a time budget -- the published run's collection and a result
@@ -454,6 +470,66 @@ $imageOnlyWake = {
 if ($housekeepingOnly) {
     # SEC-LANE-1: the one exception -- an image-only security release starts the updater (it never touches the running run)
     & $imageOnlyWake ''
+    # #1640 (3.1.88, framework SQL-STATS): THE FULL STATISTICS PASS WHILE THE RUN COLLECTS (engine/_shared/data-sql/SI-DataStatistics.ps1).
+    # An install whose runs always run (or never end) never had a wake-up without a run, so the pass never came. This wake-up
+    # runs it -- under its own 'housekeeping' row (exclusive: the container entry takes it before this script, and a second
+    # wake-up that finds it held does nothing), beaten between tables -- when the pass is owed or older than a day, and only
+    # while the running run is still collecting and no update waits. Before EVERY table both are asked again; either one =
+    # it pauses there, and the next chance goes on from that table. Never fails the wake-up.
+    $hkStPlan = @{ Do = $false; Part = $null }
+    if ($proStore -and $sqlFlow -and [string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase) {
+        try {
+            if (-not (Get-Command -Name Get-SIDataStatisticsInRunDecision -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/data-sql/SI-DataStatistics.ps1') }
+            $hkStCollect = @(@($pipeDefinition.Steps) | Where-Object { $_ -and [string]$_.Stage -eq 'collect' } | ForEach-Object { [string]$_.Job })
+            $hkStFlow = $sqlFlow
+            $hkStInCollect = { [bool](Test-SIDataStatisticsRunInCollect -Run ($hkStFlow.Load()) -CollectJobs $hkStCollect) }
+            # an update waits: the updater's wait mark on its job (a container), read at most once a minute; a read that fails
+            # counts as waiting (the pass pauses -- it never works beside an update it could not rule out). A VM: no mark.
+            $hkStWait = @{ At = [datetime]::MinValue; Waits = $false; Job = '' }
+            if ($HostKind -eq 'Container' -and $armSeams) {
+                if (-not (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallNames.ps1') }
+                $hkStWait.Job = [string](Get-SIInstallName -Role updater -Record (Read-SIInstallNamesRecord -Store $proStore))
+            }
+            $hkStWaits = {
+                if (-not $hkStWait.Job) { return $false }
+                if (([datetime]::UtcNow - $hkStWait.At).TotalSeconds -lt 60) { return [bool]$hkStWait.Waits }
+                $w = $true
+                try {
+                    $uj = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $hkStWait.Job) $null
+                    $w = [bool]($uj -and $uj.tags -and $uj.tags.PSObject.Properties['si-update-waits'] -and (ConvertFrom-SIPipelineUpdateWaitsTag -Value ([string]$uj.tags.'si-update-waits')))
+                } catch { $w = -not ("$($_.Exception.Message)" -match '404|ResourceNotFound|not found') }
+                $hkStWait.At = [datetime]::UtcNow; $hkStWait.Waits = $w
+                $w
+            }
+            # the cheap read first (the run record); the update's mark and the pass's state only while the run collects
+            $hkStIn = [bool](& $hkStInCollect)
+            $hkStUw = if ($hkStIn) { [bool](& $hkStWaits) } else { $false }
+            $hkStPass = if ($hkStIn -and -not $hkStUw) { Read-SIDataStatisticsPassState -Invoke $proStore.Invoke } else { $null }
+            $hkStDecision = Get-SIDataStatisticsInRunDecision -Pass $hkStPass -InCollect $hkStIn -UpdateWaits $hkStUw -NowUtc ([datetime]::UtcNow)
+            if ($hkStDecision.Do) {
+                if (-not (Get-Command -Name New-SIDataSqlInvoke -ErrorAction SilentlyContinue)) {
+                    . (Join-Path $siRoot 'engine/_shared/data-sql/SI-DataModel.ps1')
+                    . (Join-Path $siRoot 'engine/_shared/data-sql/SI-DataSql.ps1')
+                }
+                $hkStSrv = if ([string]$global:SI_Pro_DataSqlServer) { [string]$global:SI_Pro_DataSqlServer } else { [string]$global:SI_ProSqlServer }
+                $hkStDb = if ([string]$global:SI_Pro_DataSqlDatabase) { [string]$global:SI_Pro_DataSqlDatabase } else { [string]$global:SI_ProSqlDatabase }
+                $hkStSql = New-SIDataSqlInvoke -Server $hkStSrv -Database $hkStDb -AppId $global:SI_SPN_AppId -TenantId $global:SI_SPN_TenantId -CertThumbprint $global:SI_SPN_CertThumbprint
+                $hkStRecord = $proStore.Invoke
+                # (review of 3.1.88, B2) BOUNDED: at most $hkStBudget seconds per wake-up (the next one goes on -- the stale tables are
+                # read again, largest change first); the tables the asset build rewrites soon after Collect (sidata.Ci*) are left to
+                # its own refresh after it; the lock beaten while each table's call runs (B1); timed as its own phase
+                $hkStBudget = 600
+                $hkStPlan.Part = { param($Beat) Invoke-SIDataStatisticsRefreshRewritten -Invoke $hkStSql -BudgetSeconds $hkStBudget -Log $say -Beat $Beat -RecordInvoke $hkStRecord -By 'caj-si-flow' -Scope 'collect' -ExcludePrefix @('[sidata].[Ci') -MarkPassDone -Continue { Get-SIDataStatisticsInRunStop -InCollect (& $hkStInCollect) -UpdateWaits (& $hkStWaits) } }
+                $hkStPlan.Do = $true
+            }
+        } catch { & $say 'WARN' ('the database''s statistics are not refreshed by this wake-up ({0}) -- the next one looks again; the data is not affected' -f $_.Exception.Message) }
+    }
+    if ($hkStPlan.Do) {
+        $hkStClock = [Diagnostics.Stopwatch]::StartNew(); $hkStRows = -1L
+        try { $null = & $wkBeat; $hkStOut = & $hkStPlan.Part $wkBeat; if ($hkStOut -and $hkStOut.PSObject.Properties['Refreshed']) { $hkStRows = [long]$hkStOut.Refreshed } }
+        catch { & $say 'WARN' ('the database''s statistics were not refreshed by this wake-up ({0}) -- the next one goes on; the data is not affected' -f $_.Exception.Message) }
+        try { & $upkeepPhase 'during the run: statistics while the run collects' $hkStClock.Elapsed.TotalSeconds $hkStRows } catch { }
+    }
     $null = Invoke-SIPipelineUpkeep -Beat $wkBeat -Cleanup $upkeepCleanup -Log $say @upkeepPhaseArgs
     & $wkRelease
     & $say 'INFO' 'a wake-up during a run: the housekeeping is done for this wake-up; it starts nothing -- the running run goes on'
@@ -465,8 +541,9 @@ if ($pipeDefinition.Mode -eq 'schedules' -and -not $pipeRequest -and -not $Cance
     $schedPub = $null
     if ($publishSql) { $schedPub = Invoke-SIDataPublishRun -Invoke $publishSql -Source schedules -SolutionVersion $siVersion -Log $say -Beat $wkBeat }
     # the copies, then (a newer collection is shown) its statistics, then the clean-up -- never fails the wake-up
-    $null = Invoke-SIPipelineUpkeep -Beat $wkBeat -CatchUp $upkeepCatchUp -Statistics { param($Beat) Invoke-SIDataStatisticsRefresh -Invoke $publishSql -When 'after the newest collection was shown' -Log $say -Beat $Beat -RecordInvoke $statsRecord } `
-        -Stats ([bool]($publishSql -and $statsOn -and $schedPub -and $schedPub.Published)) -Cleanup $upkeepCleanup -Log $say @upkeepPhaseArgs
+    # (3.1.86: also when the full pass is OWED -- a data sync of a job on its own schedule started after the last full pass)
+    $null = Invoke-SIPipelineUpkeep -Beat $wkBeat -CatchUp $upkeepCatchUp -Statistics { param($Beat) Invoke-SIDataStatisticsRefresh -Invoke $publishSql -When 'after the newest collection was shown' -Log $say -Beat $Beat -RecordInvoke $statsRecord -Resume } `
+        -Stats ([bool]($publishSql -and $statsOn -and (($schedPub -and $schedPub.Published) -or (& $statsOwedRead)))) -Cleanup $upkeepCleanup -Log $say @upkeepPhaseArgs
     & $wkRelease
     exit 0
 }
@@ -623,6 +700,49 @@ $onStep = {
     if ($Phase -eq 'End' -and $siEdgeOn -and $State -and "$($State.FlowRunId)".Trim()) {
         try { if (Test-SIHeartbeatFindingsEdge -Step $StepRec) { & $siRunEdge 'findings-stored' ([string]$State.FlowRunId) } } catch { }
     }
+    # #1640 (a) + (b): the asset build marks the full statistics pass owed at its start, and its stale tables are refreshed at its end
+    if ($Phase -in @('Start', 'End') -and $StepRec -and $statsOn -and $statsRecord -and (Test-SIPipelineAssetBuild -Job ([string]$StepRec.Job) -Map $siStepStats.Map)) {
+        try {
+            $sbStarted = [string]$StepRec.State -notin @('Skipped', 'Disabled', 'Waiting') -and [string]$StepRec.ErrorClass -ne 'start-failed'
+            if ($Phase -eq 'Start' -and $sbStarted) { $null = Save-SIDataStatisticsOwed -Invoke $statsRecord -By 'caj-si-flow' }
+            elseif ($Phase -eq 'End' -and $sbStarted -and $publishSql -and [string]$StepRec.State -in @('Success', 'Failed') -and $StepRec.StartedUtc) {
+                $sbEnd = if ($StepRec.EndedUtc) { ([datetime]$StepRec.EndedUtc).ToUniversalTime() } else { [datetime]::UtcNow }
+                $sbSecs = [Math]::Max(0.0, ($sbEnd - ([datetime]$StepRec.StartedUtc).ToUniversalTime()).TotalSeconds)
+                $sbBeat = $null
+                if ($siStepStats.Control -and "$($siStepStats.Holder)".Trim()) { $sbBeat = New-SIPipelineLockBeat -Control $siStepStats.Control -Holder ([string]$siStepStats.Holder) -FlowRunId ([string]$State.FlowRunId) -What ('run {0}: the database''s statistics after the asset build' -f $State.FlowRunId) -Log $say }
+                # (review of 3.1.88, B3) a tenth of the build's time, at least a minute, AT MOST 10 minutes (the next step waits for it);
+                # timed as its own phase (cfg.StepPhaseTime, Job 'flow')
+                $sbBudget = [Math]::Min((Get-SIDataStatisticsRewrittenBudget -SyncSeconds $sbSecs), 600.0)
+                $sbClock = [Diagnostics.Stopwatch]::StartNew()
+                $sbOut = Invoke-SIDataStatisticsRefreshRewritten -Invoke $publishSql -SyncSeconds $sbSecs -BudgetSeconds $sbBudget -Log $say -RecordInvoke $statsRecord -Beat $sbBeat -By 'caj-si-flow' -Scope 'step' -Writer 'the asset build'
+                try { & $upkeepPhase 'between steps: statistics after the asset build' $sbClock.Elapsed.TotalSeconds $(if ($sbOut) { [long]$sbOut.Refreshed } else { -1L }) } catch { }
+            }
+        } catch { & $say 'WARN' ('statistics   : the tables the asset build rewrote were not refreshed ({0}) -- the full pass does it; the data is not affected' -f $_.Exception.Message) }
+    }
+    # #1650 (3.1.88, owner 2026-12-09 "a"): THE RUN IS SHOWN AS SOON AS ITS DATA SYNC STEP SUCCEEDS, when every earlier step of
+    # this whole-pipeline run succeeded (Get-SIDataPublishEarlyEligibility) -- the same publisher and checks as the run's end;
+    # the daily mail and the verification service no longer hold the pages back. Asked when a step ends (an earlier step that
+    # ends after the data sync is asked again), once per run; the pointer and then the copies the pages show (range by range),
+    # under the run's lock beat. A run already shown is not published again. Never fails a step.
+    if ($Phase -eq 'End' -and $publishSql -and $State -and "$($State.FlowRunId)".Trim() -and -not $siEarlyPub.Done.Contains([string]$State.FlowRunId)) {
+        try {
+            $epRun = [string]$State.FlowRunId
+            # (review of 3.1.88) the job map read again here when the read at the start failed, as the run's end does; still none =
+            # not eligible yet (the eligibility fails closed: the asset build's check is never left out)
+            if (-not $siStepStats.Map) { try { $siStepStats.Map = Get-SIJobFlowMap } catch { $siStepStats.Map = $null } }
+            $epEl = Get-SIDataPublishEarlyEligibility -State $State -Map $siStepStats.Map
+            if ($epEl.Eligible) {
+                $siEarlyPub.Done[$epRun] = $true
+                if (Test-SIDataPublishShowsRun -Invoke $publishSql -FlowRunId $epRun) { & $say 'INFO' ('the web app already shows run {0}' -f $epRun) }
+                else {
+                    $epBeat = $null
+                    if ($siStepStats.Control -and "$($siStepStats.Holder)".Trim()) { $epBeat = New-SIPipelineLockBeat -Control $siStepStats.Control -Holder ([string]$siStepStats.Holder) -FlowRunId $epRun -What ('run {0}: showing its data (its data sync has finished)' -f $epRun) -Log $say }
+                    if ($epBeat) { $null = & $epBeat }
+                    $null = Invoke-SIDataPublishRun -Invoke $publishSql -State $State -Map $siStepStats.Map -Early -SolutionVersion $siVersion -Log $say -Beat $epBeat @upkeepPhaseArgs
+                }
+            } elseif (-not $epEl.Later) { $siEarlyPub.Done[$epRun] = $true }
+        } catch { & $say 'WARN' ('the web app keeps showing the last complete run until this run ends ({0})' -f $_.Exception.Message) }
+    }
     if (-not (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue)) { return }
     $ctx = [pscustomobject]@{ RunId = $State.FlowRunId; Engine = ('flow:{0}' -f $StepRec.Job); ShardIndex = [int]$StepRec.Order; ShardCount = @($State.Steps).Count
                               CollectionTime = $State.StartedUtc; StartedAt = $(if ($StepRec.StartedUtc) { $StepRec.StartedUtc } else { [datetime]::UtcNow }) }
@@ -732,6 +852,8 @@ $pipeRunOne = {
             default { $pArgs.Force = $true; if ($PipeReq.SlotUtc) { $pArgs.SlotUtc = $PipeReq.SlotUtc } }
         }
     }
+    # #1640: the step hook beats this lock while it refreshes the statistics after the asset build (New-SIPipelineLockBeat)
+    $siStepStats.Control = $control; $siStepStats.Holder = [string]$lockHolder
     $pipeStart = [datetime]::UtcNow
     $pipeCtx = [pscustomobject]@{ RunId = ''; Engine = 'flow'; ShardIndex = 0; ShardCount = 1; CollectionTime = $pipeStart; StartedAt = $pipeStart; FailedStep = '' }
     $pipeResult = Invoke-SIJobFlow @pArgs
@@ -747,7 +869,13 @@ $pipeRunOne = {
     # #1129 (live 2026-11-05): the beat is built by New-SIPipelineLockBeat (a closure made here saw $null for $control / $lockHolder)
     $pipeBeat = New-SIPipelineLockBeat -Control $control -Holder $lockHolder -FlowRunId ([string]$pipeResult.FlowRunId) -What ('publishing run {0}' -f $pipeResult.FlowRunId) -Log $say
     $null = & $pipeBeat
-    if ($publishSql) { $null = Invoke-SIDataPublishRun -Invoke $publishSql -State $pipeResult -Map (Get-SIJobFlowMap) -Previous $PipePrev -SolutionVersion $siVersion -Log $say -Beat $pipeBeat -SkipCopyCatchUp }
+    # #1650 (3.1.88): a trusted run the web app already shows (published when its data sync succeeded) is not published again
+    # (that would make the copies the pages show stale and refill them); a run that did not end trusted still keeps its
+    # reason (the 'refused' row) -- the pointer stays where it is
+    if ($publishSql) {
+        if (Test-SIDataPublishEndAlreadyShown -Invoke $publishSql -State $pipeResult -Map (Get-SIJobFlowMap) -Previous $PipePrev) { & $say 'INFO' ('the web app already shows run {0} -- it was shown as soon as its data sync finished' -f $pipeResult.FlowRunId) }
+        else { $null = Invoke-SIDataPublishRun -Invoke $publishSql -State $pipeResult -Map (Get-SIJobFlowMap) -Previous $PipePrev -SolutionVersion $siVersion -Log $say -Beat $pipeBeat -SkipCopyCatchUp }
+    }
     # #1567 HB-EDGE-1: the run record is closed, the lock beaten and the run published -- the heartbeat at the run's END goes
     # now (3.1.83 review: after the beat and the publish, so Invardia hears the published run; two short calls, <= 40 s)
     try { & $siRunEdge 'run-end' ([string]$pipeResult.FlowRunId) } catch { }
@@ -1231,7 +1359,7 @@ try {
 # ---- THE UPKEEP, after the queue and the update hand-off (live 2026-11-09/10): the copies the pages show, the statistics after
 # a run, the clean-up of old data -- under the wake-up's own row 'wakeup' (taken again here: a long run lets it go stale). Held
 # by another live wake-up = that one does it. Never fails the wake-up.
-$upkeepDo = Get-SIPipelineUpkeepDecision -Drain $drain
+$upkeepDo = Get-SIPipelineUpkeepDecision -Drain $drain -Owed $(if ($drain -and -not ($drain.PSObject.Properties['UpdateStarted'] -and [string]$drain.UpdateStarted) -and [string]$drain.Outcome -notin @('Busy', 'Blocked')) { & $statsOwedRead } else { $false })
 if ($upkeepDo.Run) {
     $upkeepMine = $true
     if ($wkState.Store) {

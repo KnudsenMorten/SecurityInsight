@@ -49,27 +49,32 @@ public static class PublishedRun
     /// The banner's facts, ONE read: the published run (Name 'current') and the newest whole run that did not publish
     /// (Name 'refused'), each with the collection the views show (ShownTime) and whether a pipeline run is going now
     /// (Running, from the run records). A database the update has not given the pointer yet answers no row (no banner).
+    /// 3.1.88 (#1650): also each row's run (FlowRunId) and the run going now (RunningId) -- a run published as soon as its
+    /// data sync succeeded is still going, or ended refused, while the pages show its own data (the banner words it so).
     public const string State = """
-DECLARE @running bit = 0;
+DECLARE @running bit = 0, @runningId nvarchar(64) = NULL;
 IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL
-    SELECT TOP (1) @running = CASE WHEN r.State = N'Running' THEN 1 ELSE 0 END FROM cfg.FlowRun AS r WHERE r.FlowId = N'daily' ORDER BY r.StartedUtc DESC;
+    SELECT TOP (1) @running = CASE WHEN r.State = N'Running' THEN 1 ELSE 0 END,
+                   @runningId = CASE WHEN r.State = N'Running' THEN CONVERT(nvarchar(64), r.FlowRunId) END
+    FROM cfg.FlowRun AS r WHERE r.FlowId = N'daily' ORDER BY r.StartedUtc DESC;
 IF OBJECT_ID(N'sidata.PublishedRun') IS NULL OR OBJECT_ID(N'sidata.vPublishedCollection') IS NULL
     SELECT TOP (0) CAST(NULL AS nvarchar(16)) AS Name, CAST(NULL AS datetime2(3)) AS ShownTime, CAST(NULL AS datetime2(0)) AS At,
            CONVERT(bit, 0) AS [Partial], CAST(NULL AS nvarchar(400)) AS Note, CONVERT(bit, 0) AS Running, CAST(NULL AS datetime2(3)) AS CiFindingsTime,
-           CAST(NULL AS datetime2(0)) AS ShownCompletedTime;
+           CAST(NULL AS datetime2(0)) AS ShownCompletedTime, CAST(NULL AS nvarchar(64)) AS FlowRunId, CAST(NULL AS nvarchar(64)) AS RunningId;
 ELSE
     SELECT x.Name, (SELECT TOP (1) pc.CollectionTime FROM sidata.vPublishedCollection AS pc WHERE pc.Kind = N'Detailed') AS ShownTime,
            x.PublishedAt AS At, x.[Partial], x.Note, @running AS Running, x.CiFindingsTime,
            -- #1396: when the shown collection became Complete (its own LoadedAt -- a later republish of it never resets it)
-           (SELECT TOP (1) pc.LoadedAt FROM sidata.vPublishedCollection AS pc WHERE pc.Kind = N'Detailed') AS ShownCompletedTime
-    FROM (SELECT pr.Name, pr.PublishedAt, pr.[Partial], pr.Note, pr.CiFindingsTime
+           (SELECT TOP (1) pc.LoadedAt FROM sidata.vPublishedCollection AS pc WHERE pc.Kind = N'Detailed') AS ShownCompletedTime,
+           x.FlowRunId, @runningId AS RunningId
+    FROM (SELECT pr.Name, pr.PublishedAt, pr.[Partial], pr.Note, pr.CiFindingsTime, pr.FlowRunId
           -- review S2: as of when the findings per CI are, when they are NOT the published run's -- the STORED column
           -- sidata.PublishedRun.CiFindingTime. A database the update has not given the column yet answers NULL instead of
           -- failing: the unqualified CiFindingTime binds to the table's column when it exists, else to the outer NULL default.
           FROM (SELECT CAST(NULL AS datetime2(3)) AS CiFindingTime) AS dflt
-          CROSS APPLY (SELECT p.Name, p.PublishedAt, p.[Partial], p.Note, CiFindingTime AS CiFindingsTime FROM sidata.PublishedRun AS p) AS pr
+          CROSS APPLY (SELECT p.Name, p.PublishedAt, p.[Partial], p.Note, CONVERT(nvarchar(64), p.FlowRunId) AS FlowRunId, CiFindingTime AS CiFindingsTime FROM sidata.PublishedRun AS p) AS pr
           UNION ALL
-          SELECT N'none', NULL, CONVERT(bit, 0), NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p2 WHERE p2.Name = N'current')) AS x;
+          SELECT N'none', NULL, CONVERT(bit, 0), NULL, NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p2 WHERE p2.Name = N'current')) AS x;
 """;
 }
 
@@ -82,7 +87,9 @@ public sealed record PublishedRunState(
     string RefusedWhy,
     bool Partial,
     DateTime? CiFindingsTime = null,  // review S2: the findings per CI are NOT the shown run's -- they are as of this time (UTC)
-    DateTime? ShownCompletedTime = null)  // #1396: when the shown collection became Complete (UTC; null = not known: its collection time counts)
+    DateTime? ShownCompletedTime = null,  // #1396: when the shown collection became Complete (UTC; null = not known: its collection time counts)
+    bool ShownRunFinishing = false,       // #1650: the shown data is the run going now (shown when its data sync finished): its last steps still run
+    bool ShownRunIncomplete = false)      // #1650: the newest run that did not publish IS the shown one: its data is shown, its last steps did not complete
 {
     public static readonly PublishedRunState None = new(null, null, false, null, "", false);
 
@@ -100,9 +107,19 @@ public sealed record PublishedRunState(
         var refused = rows.FirstOrDefault(r => S(r, "Name") == "refused");
         var published = cur is null ? null : T(cur, "At");
         DateTime? refusedAt = null; var why = "";
+        // #1650: the run the shown data comes from (a database without the column answers "" -- the words of before)
+        var shownRun = cur is null ? "" : S(cur, "FlowRunId");
+        var running = B(rows[0], "Running");
+        var incomplete = false;
         // the newest whole run that did not publish counts only when it ended AFTER the run that is shown was published
-        if (refused is not null && T(refused, "At") is { } ra && (published is null || ra > published)) { refusedAt = ra; why = S(refused, "Note"); }
-        return new PublishedRunState(T(rows[0], "ShownTime"), published, B(rows[0], "Running"), refusedAt, why, cur is not null && B(cur, "Partial"),
-                                     cur is null ? null : T(cur, "CiFindingsTime"), T(rows[0], "ShownCompletedTime"));
+        if (refused is not null && T(refused, "At") is { } ra && (published is null || ra > published))
+        {
+            refusedAt = ra; why = S(refused, "Note");
+            // ... and it IS the shown run when it was published as soon as its data sync succeeded, then did not complete
+            incomplete = shownRun.Length > 0 && string.Equals(S(refused, "FlowRunId"), shownRun, StringComparison.Ordinal);
+        }
+        var finishing = running && shownRun.Length > 0 && string.Equals(S(rows[0], "RunningId"), shownRun, StringComparison.Ordinal);
+        return new PublishedRunState(T(rows[0], "ShownTime"), published, running, refusedAt, why, cur is not null && B(cur, "Partial"),
+                                     cur is null ? null : T(cur, "CiFindingsTime"), T(rows[0], "ShownCompletedTime"), finishing, incomplete);
     }
 }

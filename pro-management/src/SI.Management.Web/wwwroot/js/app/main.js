@@ -140,6 +140,11 @@ if (document.querySelector("[data-show-when]")) {
   load("./show-when.js").then(function (m) { m.initShowWhen(document); });
 }
 
+// WIZARD-1: a field with a known set of values is a searchable list -- Settings, Get Started and the Jobs page
+if (document.querySelector("select[data-searchable-list], [data-checks]")) {
+  load("./searchable-list.js").then(function (m) { m.initSearchableLists(document); });
+}
+
 // #446: Admin > Access -- find the person or group by name
 if (document.querySelector("[data-picker-ask]")) {
   load("./picker-ask.js").then(function (m) { document.querySelectorAll("[data-picker-ask]").forEach(m.initPickerAsk); });

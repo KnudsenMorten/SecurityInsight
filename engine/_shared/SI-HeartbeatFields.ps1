@@ -115,6 +115,12 @@
                 minReplicas from ARM; webAppAlwaysOn = the setting / the app's tag / the default, as Resolve-SIWebAppAlwaysOn
                 decides). ON on every ring and ALWAYS sent (#1548, owner 2026-12-04 "make sure all solutions report it daily"):
                 SI_Uplink_SendSizing no longer turns it off.
+      WebApp    { restarts1h, restarts24h, probeFailures1h, lastRestartUtc, lastRestartReason, readUtc } (3.1.86, framework
+                WEBAPP-HEALTH-SIGNAL-1 + HEARTBEAT-FIELDS; Invardia 1.0.1674) -- the web app's container restarts and failed
+                health probes, from ONE query of its Container Apps system log in the install's own workspace (the read
+                Sources already makes): ConvertFrom-SIHeartbeatWebAppRows. EXACTLY these six keys; ON on every ring (owner:
+                health telemetry on by default for identified installs; anonymous installs send no tick at all); no web app
+                or a read that fails = left out (said once), never zeros that are not known.
 
     THE RULES (the same as Collections, #718):
       * identified heartbeats only; each field behind ITS OWN switch (SI_Uplink_Send<Field>, job variable
@@ -146,7 +152,8 @@ if (-not (Get-Command -Name Get-SIDatabaseTierAdvice -ErrorAction SilentlyContin
 $script:SIHeartbeatFields = @{
     # the fields in the order they go on the record (Published: 2026-10-26, agreed with Invardia -- what customers see)
     # #1567: SignIn (framework HEARTBEAT-FIELDS, Invardia's any-product SIGNIN_STATE_CONTRACT, soft) after Sizing
-    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn')
+    # 3.1.86: WebApp (framework WEBAPP-HEALTH-SIGNAL-1 + HEARTBEAT-FIELDS, Invardia's any-product WEBAPP_STATE_CONTRACT) last
+    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp')
     # REMOVE-ME (#719): the rings whose heartbeat carries each field while its switch is 'auto' -- EVERY ring since 2026-10-17
     # (Invardia's validator has taken the eight fields since its migration 118; owner: "i want data" / "i need to see it in my
     # backend via telemetry"). SI_Uplink_Send<Field> 'off' still turns a field off per install; then drop the switches.
@@ -174,20 +181,27 @@ $script:SIHeartbeatFields = @{
                          # and it is in AlwaysSentFields below, so SI_Uplink_SendSizing no longer turns it off (an unknown ring too).
                          Sizing = @(0, 1, 2, 3)
                          # ScopedDirectory (Invardia 2026-12-05: a soft top-level key for every product; PEOPLE-SEARCH-1 expand-then-
-                         # contract): OFF on every ring until Invardia's contract carries it live -- then this ONE line becomes
-                         # @(0, 1, 2, 3). The contract is closed: an unknown key drops the heartbeat's section.
-                         ScopedDirectory = @()
+                         # contract): was OFF until Invardia's contract carried it live. #1624 (owner 2026-12-08 "health telemetry
+                         # must be on acrosss all solutions"): Invardia's heartbeatstate.ts SCOPED_DIRECTORY_STATE_CONTRACT carries
+                         # it (soft: a bad shape drops ScopedDirectory alone, never the heartbeat; the same seven keys in the same
+                         # order as Fields.ScopedDirectory) -- every ring. SI_Uplink_SendScopedDirectory 'off' still turns it off.
+                         ScopedDirectory = @(0, 1, 2, 3)
                          # #1567 (framework HEARTBEAT-FIELDS SignIn, agreed SI + PIM + Invardia 2026-10-20): Invardia's validator
                          # takes it from every product (heartbeatstate.ts SIGNIN_STATE_CONTRACT, soft: a bad shape drops SignIn
                          # alone) and PIM / EPS send it -- every ring; job variable SI_UPLINK_SENDSIGNIN 'off' turns it off
-                         SignIn = @(0, 1, 2, 3) }
+                         SignIn = @(0, 1, 2, 3)
+                         # 3.1.86 (framework WEBAPP-HEALTH-SIGNAL-1; owner 2026-12-08: health telemetry ON by default for
+                         # identified installs; Invardia back office 1.0.1674 takes the block, soft: a bad block drops alone):
+                         # every ring; job variable SI_UPLINK_SENDWEBAPP 'off' turns it off
+                         WebApp = @(0, 1, 2, 3) }
     # #1548: the fields EVERY install sends on every heartbeat, whatever their SI_Uplink_Send<Field> says (the owner wants them
     # daily from every install; a test's -Switch still overrides)
     AlwaysSentFields = @('Sizing')
     # over the size limit the fields go in THIS order (the least needed first); Collections (#718) is in the list too.
     # #1540: SupportSessions (up to 20 sessions, Invardia keeps its own record of them too) goes early
     # #1548: Sizing (at most 12 000 bytes, Invardia's SIZING_MAX_BYTES) goes after Database -- never the first field dropped
-    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'Warnings', 'Pipeline')
+    # 3.1.86: WebApp (six small keys) goes late -- the web app restart control reads "not known" without it
+    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
@@ -247,7 +261,19 @@ $script:SIHeartbeatFields = @{
     SignInFrontContainer = 'signin-front'
     SignInLayers     = @('signin-front', 'easyauth', 'none')
     ArmAuthConfigApi = '2024-03-01'
-    Domains          = @('endpoint', 'identity', 'azure', 'publicip')
+    # 3.1.86 WEBAPP-HEALTH-SIGNAL-1: the WebApp block's closed list and cap (Invardia's WEBAPP_COUNT_MAX), and the ONE read
+    # behind it -- the Container Apps system log of the install's environment, which reaches the install's own SI workspace
+    # (Get-SIEnvironmentLogSettingBody, #220) and is read with the Log Analytics read the heartbeat already makes for Sources
+    # (Invoke-SITelemetryLaQuery, the job's own identity): NO new right. The event reasons below are the platform's own.
+    WebAppRestartReasons = @('probe-failed', 'oom', 'crash', 'deploy', 'scale', 'unknown')
+    WebAppCountMax       = 10000
+    WebAppLogTable       = 'ContainerAppSystemLogs'
+    WebAppLookbackHours  = 48
+    WebAppMaxEvents      = 3000
+    WebAppNameRe         = '^[a-z0-9][a-z0-9-]{0,62}$'
+    # a failed probe of the same replica this long before a restart names it probe-failed
+    WebAppProbeNearMinutes = 15
+    Domains         = @('endpoint', 'identity', 'azure', 'publicip')
     MaxJobs = 30; MaxSources = 10; MaxWarnings = 20; MaxDomains = 4
     # #1043 DataOut (agreed with Invardia 2026-11-01): the closed lists, the caps, the stall rule
     DataOutPhases      = @('read', 'build', 'send', 'close', 'readback', 'idle', 'held', 'failed')
@@ -345,6 +371,9 @@ $script:SIHeartbeatFields = @{
         Sizing   = @('countedUtc', 'webAppAlwaysOn', 'items')
         # #1567 SignIn (heartbeatstate.ts SIGNIN_STATE_CONTRACT): layer always, version only for signin-front when known
         SignIn   = @('layer', 'version')
+        # 3.1.86 WEBAPP-HEALTH-SIGNAL-1 (framework HEARTBEAT-FIELDS WebApp; Invardia heartbeatstate.ts WEBAPP_STATE_CONTRACT):
+        # EXACTLY these six keys in this order, every one always there (the two last-restart keys null when there was none)
+        WebApp   = @('restarts1h', 'restarts24h', 'probeFailures1h', 'lastRestartUtc', 'lastRestartReason', 'readUtc')
         # #1548: EXACTLY Invardia's sizingItem fields (heartbeatstate.ts:106-114, the order SI sends them in) -- an item's
         # 'alwaysOn' is NOT one (an unknown key dropped the whole block; WEBAPP-ONDEMAND-1 point 4 reports the choice ONLY as
         # Sizing.webAppAlwaysOn). dtuAvgPct7d / cpuAvgPct7d / cpuMaxPct7d: an sql item only (SIZING_SQL_LOAD, :105)
@@ -400,6 +429,8 @@ $script:SIHeartbeatFields = @{
     ArmSqlApi        = '2021-11-01'
     ArmMetricsApi    = '2023-10-01'
     MailJob          = 'caj-si-close-loop-mail'
+    # #1618: the timer jobs (framework JOB-RUN-LIMIT timer exception; Get-SITimerJobNames) -- each reports its newest run in Jobs
+    TimerJobKeys     = @('heartbeat', 'signin-methods', 'image-check')
     # a metric minute at or above this is "at the limit"
     LimitPct         = 99
     # which collection engine reads which source (run health names the engine, not the source)
@@ -465,6 +496,24 @@ $script:SIHeartbeatFields = @{
     # refresh, so 2 reads an hour become a few a day. Same keys, same values' meaning.
     DatabaseStatsReadState      = 'StatisticsStaleRead'
     DatabaseStatsReadEveryHours = 6
+    # 3.1.86 (framework SQL-STATS-PROOF; Invardia agreed 2026-12-08, relayed by the coordinator): statsStalePct counts only the
+    # statistics SI's refresh CAN refresh -- it leaves out the statistic of a columnstore index (index type 5 / 6: it cannot be
+    # updated) and the auto-created statistic on a column wider than 900 bytes or of max length (the refresh skips it on purpose,
+    # si-data-schema.sql wide-skip) -- and Database carries ONE more key right after statsRefreshedUtc:
+    #   statsExcluded -- a WHOLE NUMBER 0..DatabaseStatsExcludedMax: how many computed statistics are left out of statsStalePct
+    #   (3.1.88, agreed with Invardia 2026-12-09, option a: the integer total its contract takes -- heartbeatstate.ts
+    #   STATS_EXCLUDED_MAX, a soft key; the split by reason (columnstore / wide) goes to the heartbeat's LOG only).
+    # WHAT CHANGES WITH THE SWITCH ON: statsStalePct's denominator AND numerator drop the two kinds (an install whose
+    # NCCI_Finding_Load statistic is stale reads lower, never higher); statsExcluded is added. OFF = today's numbers exactly and no
+    # statsExcluded key. A total over DatabaseStatsExcludedMax = the statistics keys are left out for that tick (said in the log):
+    # Invardia would null the value and read statsStalePct as of all statistics, which it is not.
+    # >>> THE SWITCH: SI_HB_STATS_COUNT_REFRESHABLE (job variable / setting; '0' / 'false' / 'off' / 'no' = off) -- DEFAULT ON
+    # since 3.1.88 (Invardia's side live; 3.1.87 shipped it off over the shape).
+    DatabaseStatsExcludedField   = 'statsExcluded'
+    DatabaseStatsExcludedMax     = 100000
+    DatabaseStatsRefreshableOn   = $true
+    # the records a statistics refresh leaves (cfg.InstallState): any of them newer than the kept read = the share is read again
+    DatabaseStatsRefreshStates   = @('StatisticsRefresh', 'StatisticsRefreshFailed')
     # #1306 / #1316 (SCALE-2; Invardia 2026-11-22, SUP-2026-00668: "which tables grow and which queries read is not visible
     # without a person in the database"): Database carries TWO more keys, after the six and the statistics keys, each only
     # when its part of ONE read of the database answered (Get-SIHeartbeatDatabaseLoadSql):
@@ -600,7 +649,7 @@ function Get-SIHeartbeatFieldDropOrder { @($script:SIHeartbeatFields.DropOrder) 
 function Resolve-SIUplinkHeartbeatFieldSwitch {
     <# PURE. Does the field -Field go out from this install? SI_Uplink_Send<Field> (setting) > SI_UPLINK_SEND<FIELD> (job
        variable) > auto (the field's ConfirmedRings). -Value / -EnvValue override the reads (tests). #>
-    param([Parameter(Mandatory)][string]$Field, [AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings)
+    param([Parameter(Mandatory)][string]$Field, [AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings, [switch]$RingUnknownOn)
     if ($script:SIHeartbeatFields.Names -cnotcontains $Field) { throw "not a heartbeat field: $Field" }
     $setting = 'SI_Uplink_Send' + $Field
     # #1548: a field every install sends (AlwaysSentFields -- Sizing, owner 2026-12-04 "make sure all solutions report it
@@ -611,26 +660,44 @@ function Resolve-SIUplinkHeartbeatFieldSwitch {
     if ("$Value" -eq '__read__') { $Value = Get-Variable -Name $setting -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
     if ("$EnvValue" -eq '__read__') { $EnvValue = [Environment]::GetEnvironmentVariable($setting.ToUpperInvariant()) }
     if (-not $PSBoundParameters.ContainsKey('ConfirmedRings')) { $ConfirmedRings = @($script:SIHeartbeatFields.ConfirmedRings[$Field]) }
-    Resolve-SIUplinkFieldSwitch -Name $setting -Value $Value -EnvValue ([string]$EnvValue) -Ring $Ring -ConfirmedRings $ConfirmedRings
+    Resolve-SIUplinkFieldSwitch -Name $setting -Value $Value -EnvValue ([string]$EnvValue) -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
 }
 
 function Resolve-SIUplinkPipelineEtaSwitch {
     <# PURE. Does Pipeline carry the progress and estimated end? SI_Uplink_SendPipelineEta (setting) > SI_UPLINK_SENDPIPELINEETA
        (job variable) > auto = on for every ring (owner 2026-10-17: on by default). Only where Pipeline itself goes out. #>
-    param([AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings = @($script:SIHeartbeatFields.PipelineEtaRings))
+    param([AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings = @($script:SIHeartbeatFields.PipelineEtaRings), [switch]$RingUnknownOn)
     if ("$Value" -eq '__read__') { $Value = Get-Variable -Name 'SI_Uplink_SendPipelineEta' -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
     if ("$EnvValue" -eq '__read__') { $EnvValue = [Environment]::GetEnvironmentVariable('SI_UPLINK_SENDPIPELINEETA') }
-    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendPipelineEta' -Value $Value -EnvValue ([string]$EnvValue) -Ring $Ring -ConfirmedRings $ConfirmedRings
+    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendPipelineEta' -Value $Value -EnvValue ([string]$EnvValue) -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
+}
+
+function Resolve-SIHeartbeatStatsRefreshableSwitch {
+    <# PURE. 3.1.86 does statsStalePct count only the refreshable statistics (and Database carry statsExcluded)?
+       SI_HB_STATS_COUNT_REFRESHABLE (setting) > SI_HB_STATS_COUNT_REFRESHABLE (job variable) > DatabaseStatsRefreshableOn
+       (default ON since 3.1.88). '1' / 'true' / 'on' / 'yes' = on; '0' / 'false' / 'off' / 'no' = off;
+       anything else = the default. -Value / -EnvValue override the reads (tests). #>
+    param($Value = '__read__', $EnvValue = '__read__')
+    if ("$Value" -eq '__read__') { $Value = Get-Variable -Name 'SI_HB_STATS_COUNT_REFRESHABLE' -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
+    if ("$EnvValue" -eq '__read__') { $EnvValue = [Environment]::GetEnvironmentVariable('SI_HB_STATS_COUNT_REFRESHABLE') }
+    foreach ($v in @($Value, $EnvValue)) {
+        if ($null -eq $v) { continue }
+        if ($v -is [bool]) { return $v }
+        $s = "$v".Trim().ToLowerInvariant()
+        if ($s -in @('1', 'true', 'on', 'yes')) { return $true }
+        if ($s -in @('0', 'false', 'off', 'no')) { return $false }
+    }
+    [bool]$script:SIHeartbeatFields.DatabaseStatsRefreshableOn
 }
 
 function Resolve-SIUplinkPipelineStoppedSwitch {
     <# PURE. #1035: does Pipeline say 'stopped' for a run stopped or cancelled before its end? SI_Uplink_SendPipelineStopped
        (setting) > SI_UPLINK_SENDPIPELINESTOPPED (job variable) > auto = the rings in PipelineStoppedRings -- NONE until
        Invardia agrees the value (then 'idle' is said). #>
-    param([AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings = @($script:SIHeartbeatFields.PipelineStoppedRings))
+    param([AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings = @($script:SIHeartbeatFields.PipelineStoppedRings), [switch]$RingUnknownOn)
     if ("$Value" -eq '__read__') { $Value = Get-Variable -Name 'SI_Uplink_SendPipelineStopped' -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
     if ("$EnvValue" -eq '__read__') { $EnvValue = [Environment]::GetEnvironmentVariable('SI_UPLINK_SENDPIPELINESTOPPED') }
-    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendPipelineStopped' -Value $Value -EnvValue ([string]$EnvValue) -Ring $Ring -ConfirmedRings $ConfirmedRings
+    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendPipelineStopped' -Value $Value -EnvValue ([string]$EnvValue) -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
 }
 
 # =====================================================================================================================
@@ -881,8 +948,15 @@ function Test-SIHeartbeatField {
         'Database' {
             # the agreed six, then -- #1210 -- the statistics keys present, in their agreed order
             $dbNames = @($c.Fields.Database)
-            if ($Value -and -not ($Value -is [string]) -and -not ($Value -is [System.Collections.IDictionary])) { foreach ($sn in @($c.DatabaseStatsFields) + @($c.DatabaseLoadFields) + @($c.DatabaseTierAdviceField) + @($c.DatabaseHealthFields)) { if ($Value.PSObject.Properties[$sn]) { $dbNames += $sn } } }
+            if ($Value -and -not ($Value -is [string]) -and -not ($Value -is [System.Collections.IDictionary])) { foreach ($sn in @($c.DatabaseStatsFields) + @($c.DatabaseStatsExcludedField) + @($c.DatabaseLoadFields) + @($c.DatabaseTierAdviceField) + @($c.DatabaseHealthFields)) { if ($Value.PSObject.Properties[$sn]) { $dbNames += $sn } } }
             $w = & $exact $Value $dbNames 'Database'; if ($w) { return $w }
+            # 3.1.88: statsExcluded = ONE whole number 0..DatabaseStatsExcludedMax (Invardia's contract) -- only with the statistics keys
+            if ($Value.PSObject.Properties[$c.DatabaseStatsExcludedField]) {
+                if (-not $Value.PSObject.Properties['statsStalePct']) { return 'Database.statsExcluded without statsStalePct' }
+                $xz = $Value.($c.DatabaseStatsExcludedField)
+                if ($null -eq $xz -or $xz -is [string] -or $xz -is [bool] -or -not (& $isInt $xz)) { return 'Database.statsExcluded is not a whole number >= 0' }
+                if ([long]$xz -gt [long]$c.DatabaseStatsExcludedMax) { return ('Database.statsExcluded is over {0}' -f $c.DatabaseStatsExcludedMax) }
+            }
             # 3.1.85: the paused index builds and the failed statistics refreshes -- exactly their agreed shapes
             if ($Value.PSObject.Properties['pausedIndexOps']) {
                 $pz = $Value.pausedIndexOps
@@ -1045,6 +1119,19 @@ function Test-SIHeartbeatField {
             $w = & $known $Value $c.Fields.SignIn 'SignIn' @('layer'); if ($w) { return $w }
             if (-not (& $inList $Value.layer $c.SignInLayers $false)) { return ("SignIn.layer '{0}' is not in the list" -f $Value.layer) }
             if ($Value.PSObject.Properties['version'] -and ([string]$Value.layer -ne 'signin-front' -or -not ($Value.version -is [string] -and $Value.version -cmatch '^\d{1,4}(\.\d{1,6}){1,3}$'))) { return 'SignIn.version is only a version of the sign-in front' }
+            return ''
+        }
+        'WebApp' {
+            # 3.1.86 WEBAPP-HEALTH-SIGNAL-1 (Invardia WEBAPP_STATE_CONTRACT, strict inside): the six keys in order; the three
+            # counts whole 0..10000 and required, restarts24h >= restarts1h; lastRestartUtc ISO UTC or null; lastRestartReason
+            # from the closed list or null; readUtc ISO UTC, required. Not read = the field is left out, never null.
+            if ($null -eq $Value) { return 'WebApp is null (left out when the web app could not be read)' }
+            $w = & $exact $Value $c.Fields.WebApp 'WebApp'; if ($w) { return $w }
+            foreach ($k in 'restarts1h', 'restarts24h', 'probeFailures1h') { $x = $Value.$k; if ($null -eq $x -or -not (& $isInt $x) -or $x -gt [int]$c.WebAppCountMax) { return ('WebApp.{0} is not a whole number 0..{1}' -f $k, [int]$c.WebAppCountMax) } }
+            if ($Value.restarts24h -lt $Value.restarts1h) { return 'WebApp.restarts24h is below restarts1h' }
+            if (-not (& $isTime $Value.lastRestartUtc)) { return 'WebApp.lastRestartUtc is not ISO-8601 UTC or null' }
+            if (-not (& $inList $Value.lastRestartReason $c.WebAppRestartReasons $true)) { return ("WebApp.lastRestartReason '{0}' is not in the list" -f $Value.lastRestartReason) }
+            if ($null -eq $Value.readUtc -or -not (& $isTime $Value.readUtc)) { return 'WebApp.readUtc is not ISO-8601 UTC (required)' }
             return ''
         }
         'LastRun' {
@@ -1236,6 +1323,15 @@ BEGIN
         IF OBJECT_ID(N'cfg.StepProgress') IS NOT NULL
             INSERT @r (K, Name, T1, N1, N2, Txt)
             SELECT N'sprog', p.Job, x.LastUtc, x.Done, x.Total, LEFT(x.Phase, 200) FROM #prog p JOIN cfg.StepProgress x ON x.Execution = p.Execution WHERE x.LastUtc >= p.StartedUtc;
+        -- 3.1.88: a step collected in parts -- the newest record of its queue workers (caj-si-<step>-worker) since the step
+        -- started, after the step's own; the newest row per step wins (Get-SIHeartbeatStepProgress), so a worker's count
+        -- that moved later than the step's own record gives both the time and the words (Invardia fix request 2026-12-09)
+        IF OBJECT_ID(N'cfg.StepProgress') IS NOT NULL
+            INSERT @r (K, Name, T1, N1, N2, Txt)
+            SELECT N'sprog', p.Job, w.LastUtc, w.Done, w.Total, LEFT(w.Phase, 200) FROM #prog p
+            CROSS APPLY (SELECT TOP (1) x.LastUtc, x.Done, x.Total, x.Phase FROM cfg.StepProgress x
+                         WHERE x.Job = N'caj-si-' + p.Job + N'-worker' AND x.Execution <> ISNULL(p.Execution, N'') AND x.LastUtc >= p.StartedUtc
+                         ORDER BY x.LastUtc DESC) AS w;
         DROP TABLE #prog;
     END
 END
@@ -2251,7 +2347,9 @@ function Remove-SIPipelineEta {
 }
 
 function ConvertFrom-SIHeartbeatArmJob {
-    <# PURE. One Container Apps job (ARM) -> @{ Name; Key; Cpu; MemoryGi; TimeoutHours; Cron; Trigger }. #>
+    <# PURE. One Container Apps job (ARM) -> @{ Name; Key; Cpu; MemoryGi; TimeoutHours; Cron; Trigger; ReplicaTimeoutSec }.
+       #1618: ReplicaTimeoutSec = the run limit in whole seconds as ARM answered it (the setup report's run-limits control,
+       framework JOB-RUN-LIMIT: 604 800 exactly -- TimeoutHours is rounded); never on the wire. #>
     param($Job)
     $p = if ($Job -and $Job.PSObject.Properties['properties']) { $Job.properties } else { $null }
     $cfg = if ($p -and $p.PSObject.Properties['configuration']) { $p.configuration } else { $null }
@@ -2259,13 +2357,14 @@ function ConvertFrom-SIHeartbeatArmJob {
     try { $res = @($p.template.containers)[0].resources } catch { $res = $null }
     $mem = $null
     if ($res -and $res.PSObject.Properties['memory']) { $m = [regex]::Match([string]$res.memory, '^\s*([0-9]+(\.[0-9]+)?)\s*Gi\s*$'); if ($m.Success) { $mem = ConvertTo-SIHeartbeatNumber $m.Groups[1].Value } }
-    $to = $null; if ($cfg -and $cfg.PSObject.Properties['replicaTimeout']) { $sec = ConvertTo-SIHeartbeatNumber $cfg.replicaTimeout; if ($null -ne $sec) { $to = [double][Math]::Round($sec / 3600, 2) } }
+    $to = $null; $toSec = $null
+    if ($cfg -and $cfg.PSObject.Properties['replicaTimeout']) { $sec = ConvertTo-SIHeartbeatNumber $cfg.replicaTimeout; if ($null -ne $sec) { $to = [double][Math]::Round($sec / 3600, 2); $toSec = ConvertTo-SIHeartbeatInt $cfg.replicaTimeout } }
     $cron = ''; try { if ($cfg.scheduleTriggerConfig.cronExpression) { $cron = [string]$cfg.scheduleTriggerConfig.cronExpression } } catch { }
     # #732: when the job was last changed (ARM systemData) -- since when a trigger it has now holds
     $mod = $null; try { if ($Job.PSObject.Properties['systemData'] -and $Job.systemData -and $Job.systemData.PSObject.Properties['lastModifiedAt']) { $mod = $Job.systemData.lastModifiedAt } } catch { }
     [pscustomobject]@{ Name = [string]$Job.name; Key = (ConvertTo-SIHeartbeatJobName $Job.name); Modified = $mod
         Cpu = $(if ($res -and $res.PSObject.Properties['cpu']) { ConvertTo-SIHeartbeatNumber $res.cpu } else { $null }); MemoryGi = $mem; TimeoutHours = $to
-        Cron = $cron; Trigger = $(if ($cfg -and $cfg.PSObject.Properties['triggerType']) { [string]$cfg.triggerType } else { '' }) }
+        Cron = $cron; Trigger = $(if ($cfg -and $cfg.PSObject.Properties['triggerType']) { [string]$cfg.triggerType } else { '' }); ReplicaTimeoutSec = $toSec }
 }
 
 function Get-SIHeartbeatExecutionSummary {
@@ -2437,10 +2536,38 @@ function Get-SIHeartbeatDatabaseStatsSql {
         hypothetical index) that HAS been computed (sys.dm_db_stats_properties answers with a time) -- of the tables this
         identity may read (the function answers only for a table whose columns the caller may SELECT; the engine's role reads
         every schema SI writes in bulk). A lock that does not come within 5 seconds = the read fails (the keys are left out).
+        3.1.86 -Refreshable (SI_HB_STATS_COUNT_REFRESHABLE, default ON since 3.1.88): Total and Stale count only what SI's refresh can
+        refresh -- not the statistic of a columnstore index (type 5 / 6), not an auto-created statistic on a column wider than
+        900 bytes or of max length (the procedure's own rules, si-data-schema.sql columnstore-skip / wide-skip) -- and two more
+        columns say how many were left out: ExColumnstore, ExWide. Without it: the statement of before, byte for byte.
     #>
+    param([switch]$Refreshable)
     $c = $script:SIHeartbeatFields
     $pct = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', [double]$c.DatabaseStatsStalePct / 100.0)
     $rows = [int]$c.DatabaseStatsStaleRows
+    if ($Refreshable) {
+@"
+SET NOCOUNT ON;
+SET LOCK_TIMEOUT 5000;
+SELECT CONVERT(bit, (SELECT d.is_auto_update_stats_async_on FROM sys.databases AS d WHERE d.database_id = DB_ID())) AS Async,
+       ISNULL(SUM(CASE WHEN x.Ex = 0 THEN CONVERT(bigint, 1) ELSE 0 END), 0) AS Total,
+       ISNULL(SUM(CASE WHEN x.Ex = 0 AND ISNULL(sp.modification_counter, 0) > $pct * ISNULL(sp.rows, 0) + $rows THEN CONVERT(bigint, 1) ELSE 0 END), 0) AS Stale,
+       ISNULL(SUM(CASE WHEN x.Ex = 1 THEN CONVERT(bigint, 1) ELSE 0 END), 0) AS ExColumnstore,
+       ISNULL(SUM(CASE WHEN x.Ex = 2 THEN CONVERT(bigint, 1) ELSE 0 END), 0) AS ExWide
+FROM sys.stats AS s
+JOIN sys.tables AS t ON t.object_id = s.object_id AND t.is_ms_shipped = 0
+LEFT JOIN sys.indexes AS i ON i.object_id = s.object_id AND i.index_id = s.stats_id AND s.auto_created = 0 AND s.user_created = 0
+CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS sp
+CROSS APPLY (SELECT CASE WHEN ISNULL(i.type, 0) IN (5, 6) THEN 1
+                         WHEN s.auto_created = 1 AND EXISTS (SELECT 1 FROM sys.stats_columns AS sc
+                                                             JOIN sys.columns AS c ON c.object_id = sc.object_id AND c.column_id = sc.column_id
+                                                             WHERE sc.object_id = s.object_id AND sc.stats_id = s.stats_id
+                                                               AND NOT (c.max_length BETWEEN 1 AND 900)) THEN 2
+                         ELSE 0 END AS Ex) AS x
+WHERE ISNULL(i.is_hypothetical, 0) = 0 AND sp.last_updated IS NOT NULL;
+"@
+        return
+    }
 @"
 SET NOCOUNT ON;
 SET LOCK_TIMEOUT 5000;
@@ -2466,9 +2593,21 @@ function Test-SIHeartbeatStatStale {
 function ConvertFrom-SIHeartbeatDatabaseStats {
     <# PURE. #1210 the row of Get-SIHeartbeatDatabaseStatsSql -> @{ statsAsync [bool]; statsStalePct [double] 0-100, one
        decimal }, or $null when it is not a whole answer (then the keys are left out). No statistic counted = 0 %. #>
-    param([object[]]$Rows)
+    # 3.1.86 -Refreshable: the row of Get-SIHeartbeatDatabaseStatsSql -Refreshable -- its ExColumnstore / ExWide make statsExcluded
+    # (a row without them = not a whole answer: $null). Without it: never statsExcluded.
+    # 3.1.88 (agreed with Invardia 2026-12-09, option a): statsExcluded = the WHOLE NUMBER ExColumnstore + ExWide; the split by
+    # reason is kept under statsExcludedReasons { columnstore, wide } for the heartbeat's LOG -- Add-SIHeartbeatDatabaseStats
+    # never puts that key on the wire.
+    param([object[]]$Rows, [switch]$Refreshable)
     $r = @(@($Rows) | Where-Object { $null -ne $_ })[0]
     if ($null -eq $r) { return $null }
+    $ex = $null; $exWhy = $null
+    if ($Refreshable) {
+        $xc = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $r 'ExColumnstore'); $xw = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $r 'ExWide')
+        if ($null -eq $xc -or $null -eq $xw) { return $null }
+        $ex = [long]($xc + $xw)
+        $exWhy = [ordered]@{ columnstore = [long]$xc; wide = [long]$xw }
+    }
     $async = Get-SIHeartbeatRowValue $r 'Async'
     if ($null -eq $async -or $async -is [DBNull]) { return $null }
     $a = $null
@@ -2477,7 +2616,20 @@ function ConvertFrom-SIHeartbeatDatabaseStats {
     $total = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $r 'Total'); $stale = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $r 'Stale')
     if ($null -eq $total -or $null -eq $stale -or $stale -gt $total) { return $null }
     $p = if ($total -eq 0) { 0.0 } else { [double][Math]::Round(100.0 * $stale / $total, 1, [MidpointRounding]::AwayFromZero) }
-    [ordered]@{ statsAsync = [bool]$a; statsStalePct = [double]$p }
+    $o = [ordered]@{ statsAsync = [bool]$a; statsStalePct = [double]$p }
+    if ($null -ne $ex) { $o['statsExcluded'] = $ex; $o['statsExcludedReasons'] = $exWhy }
+    $o
+}
+
+function Format-SIHeartbeatStatsExcludedLine {
+    <# PURE. 3.1.88: the ONE log line that says why statistics are left out of the stale share (the reasons never go on the
+       wire) -- '' when ConvertFrom-SIHeartbeatDatabaseStats made no statsExcluded. #>
+    param([System.Collections.IDictionary]$Stats)
+    if ($null -eq $Stats -or -not $Stats.Contains('statsExcluded') -or $null -eq $Stats['statsExcluded']) { return '' }
+    $why = if ($Stats.Contains('statsExcludedReasons')) { $Stats['statsExcludedReasons'] } else { $null }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    if ($null -eq $why) { return ('statistics left out of the stale share: {0}' -f ([long]$Stats['statsExcluded']).ToString('N0', $inv)) }
+    'statistics left out of the stale share: {0} (columnstore {1}, wide columns {2})' -f ([long]$Stats['statsExcluded']).ToString('N0', $inv), ([long]$why['columnstore']).ToString('N0', $inv), ([long]$why['wide']).ToString('N0', $inv)
 }
 
 function Get-SIHeartbeatStatsRefreshedUtc {
@@ -2495,19 +2647,31 @@ function Get-SIHeartbeatStoredStatsRows {
        {"async":0|1,"total":N,"stale":N}, T1 = when it was read) as the row Get-SIHeartbeatDatabaseStatsSql answers -- or $null
        when there is none, it is not whole, it is DatabaseStatsReadEveryHours old or more, or a statistics refresh was recorded
        after it (the share has moved): then the catalog is read again. #>
-    param([object[]]$Rows, [Parameter(Mandatory)][datetime]$NowUtc)
+    # 3.1.86: -Refreshable (SI_HB_STATS_COUNT_REFRESHABLE) -- only a kept answer read the same way is used (a switch that changed =
+    # read again); and the share is read again after ANY recorded refresh (DatabaseStatsRefreshStates: the full pass, the data
+    # sync's own refresh -- both record 'StatisticsRefresh' since 3.1.86 -- and a refresh that failed part-way)
+    param([object[]]$Rows, [Parameter(Mandatory)][datetime]$NowUtc, [switch]$Refreshable)
     $c = $script:SIHeartbeatFields
     $st = @(Get-SIHeartbeatRowsOf $Rows 'state')
     $kept = @($st | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq [string]$c.DatabaseStatsReadState })[0]
     if ($null -eq $kept) { return $null }
     $at = ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatRowValue $kept 'T1')
     if (-not $at) { return $null }
-    $atT = ([datetime]::Parse($at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal'))
+    $sty = [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal'
+    $atT = ([datetime]::Parse($at, [Globalization.CultureInfo]::InvariantCulture, $sty))
     if (($NowUtc.ToUniversalTime() - $atT).TotalHours -ge [double]$c.DatabaseStatsReadEveryHours) { return $null }
-    $ref = Get-SIHeartbeatStatsRefreshedUtc -Rows $Rows
-    if ($ref) { $refT = [datetime]::Parse($ref, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal'); if ($refT -ge $atT) { return $null } }
+    foreach ($rs in @($st | Where-Object { @($c.DatabaseStatsRefreshStates) -contains [string](Get-SIHeartbeatRowValue $_ 'Name') })) {
+        $ref = ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatRowValue $rs 'T1')
+        if ($ref) { $refT = [datetime]::Parse($ref, [Globalization.CultureInfo]::InvariantCulture, $sty); if ($refT -ge $atT) { return $null } }
+    }
     try { $j = ConvertFrom-Json ([string](Get-SIHeartbeatRowValue $kept 'Txt')) } catch { return $null }
     if ($null -eq $j -or $null -eq $j.async -or $null -eq $j.total -or $null -eq $j.stale) { return $null }
+    $keptRef = [bool]($j.PSObject.Properties['refreshable'] -and [int]$j.refreshable -eq 1)
+    if ($keptRef -ne [bool]$Refreshable) { return $null }
+    if ($Refreshable) {
+        if ($null -eq $j.excs -or $null -eq $j.exwide) { return $null }
+        return , @([pscustomobject]@{ Async = [bool]([int]$j.async -eq 1); Total = [long]$j.total; Stale = [long]$j.stale; ExColumnstore = [long]$j.excs; ExWide = [long]$j.exwide })
+    }
     , @([pscustomobject]@{ Async = [bool]([int]$j.async -eq 1); Total = [long]$j.total; Stale = [long]$j.stale })
 }
 
@@ -2533,6 +2697,12 @@ function ConvertTo-SIHeartbeatStatsKeepValue {
     $a = Get-SIHeartbeatRowValue $r 'Async'; $t = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $r 'Total'); $s = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $r 'Stale')
     if ($null -eq $a -or $a -is [DBNull] -or $null -eq $t -or $null -eq $s) { return '' }
     $ab = if ($a -is [bool]) { $a } else { "$a" -in @('1', 'True', 'true') }
+    # 3.1.86: a row read -Refreshable (ExColumnstore / ExWide) is kept with them and marked "refreshable":1
+    if ($null -ne (Get-SIHeartbeatRowValue $r 'ExColumnstore')) {
+        $xc = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $r 'ExColumnstore'); $xw = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $r 'ExWide')
+        if ($null -eq $xc -or $null -eq $xw) { return '' }
+        return [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{{"async":{0},"total":{1},"stale":{2},"refreshable":1,"excs":{3},"exwide":{4}}}', $(if ($ab) { 1 } else { 0 }), $t, $s, $xc, $xw)
+    }
     [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{{"async":{0},"total":{1},"stale":{2}}}', $(if ($ab) { 1 } else { 0 }), $t, $s)
 }
 
@@ -2546,6 +2716,9 @@ function Add-SIHeartbeatDatabaseStats {
     $o['statsAsync'] = [bool]$Stats['statsAsync']
     $o['statsStalePct'] = [double]$Stats['statsStalePct']
     $o['statsRefreshedUtc'] = $(if ($RefreshedUtc) { $RefreshedUtc } else { $null })
+    # 3.1.86: statsExcluded right after, only when the switch made it (SI_HB_STATS_COUNT_REFRESHABLE); 3.1.88: the whole
+    # number only -- statsExcludedReasons is for the log and never sent
+    if ($Stats.Contains('statsExcluded') -and $null -ne $Stats['statsExcluded']) { $o[[string]$script:SIHeartbeatFields.DatabaseStatsExcludedField] = [long]$Stats['statsExcluded'] }
     [pscustomobject]$o
 }
 
@@ -3900,6 +4073,106 @@ function Find-SIHeartbeatWebApp {
     $null
 }
 
+function Get-SIHeartbeatWebAppKql {
+    <#
+        PURE (3.1.86, WEBAPP-HEALTH-SIGNAL-1). The ONE Log Analytics query behind the WebApp block: the Container Apps system
+        log of the web app -App (its replicas are named '<app>--<revision>-...') over the last WebAppLookbackHours (48 h: a
+        replica's first start inside the 24 h counted is never taken for a restart -- its scheduling is in the lookback).
+        Rows (K, T, Replica, Reason, Log, N):
+          e   the replica / container events (AssigningReplica, ContainerStarted, ContainerTerminated, ContainerCrashing),
+              newest WebAppMaxEvents, the log text cut at 300
+          p   the failed health probes (ProbeFailed) of each replica per 5 minutes, the last 24 h (the reason of a restart)
+          p1  the failed health probes of the last hour (one row, 0 when none)
+          w   the events of the WHOLE environment in the last 24 h (one row): 0 = the system log does not reach the
+              workspace, so no event of the web app does not mean "no restart" -- the block is left out
+        $null for a name that is not an app name (never put into the query).
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$App, [Parameter(Mandatory)][datetime]$NowUtc)
+    $c = $script:SIHeartbeatFields
+    if ($App -cnotmatch $c.WebAppNameRe) { return $null }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $u = $NowUtc.ToUniversalTime()
+    $f = { param([datetime]$d) $d.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) }
+    $tbl = [string]$c.WebAppLogTable
+    ("let t1 = datetime({0}); let t24 = datetime({1}); let tL = datetime({2}); let h1 = datetime({3}); " -f (& $f $u), (& $f $u.AddHours(-24)), (& $f $u.AddHours(-[int]$c.WebAppLookbackHours)), (& $f $u.AddHours(-1))) +
+    ("let ev = {0} | where TimeGenerated between (tL .. t1) | where ReplicaName startswith '{1}--'; " -f $tbl, $App) +
+    "union " +
+    ("(ev | where Reason in ('AssigningReplica', 'ContainerStarted', 'ContainerTerminated', 'ContainerCrashing') | top {0} by TimeGenerated desc " -f [int]$c.WebAppMaxEvents) +
+    "| project K = 'e', T = TimeGenerated, Replica = ReplicaName, Reason, Log = substring(Log, 0, 300), N = long(null)), " +
+    "(ev | where Reason == 'ProbeFailed' and TimeGenerated >= t24 | summarize N = count() by Replica = ReplicaName, T = bin(TimeGenerated, 5m) | extend K = 'p', Reason = '', Log = ''), " +
+    "(ev | where Reason == 'ProbeFailed' and TimeGenerated >= h1 | summarize N = count() | extend K = 'p1', T = t1, Replica = '', Reason = '', Log = ''), " +
+    ("({0} | where TimeGenerated between (t24 .. t1) | summarize N = count() | extend K = 'w', T = t1, Replica = '', Reason = '', Log = '')" -f $tbl)
+}
+
+function ConvertFrom-SIHeartbeatWebAppRows {
+    <#
+        PURE (3.1.86, WEBAPP-HEALTH-SIGNAL-1). The WebApp block from the rows of Get-SIHeartbeatWebAppKql, read at -NowUtc:
+          a RESTART = a container that starts AGAIN inside its replica: a ContainerStarted of a replica that already started
+                      the same container (the same start text) in the lookback, or of a replica whose scheduling is older
+                      than the lookback. A replica's FIRST start (scale out, a new revision) is not a restart -- so SI never
+                      names a restart 'deploy' or 'scale'.
+          restarts1h / restarts24h  the restarts of the last hour / 24 h (at most WebAppCountMax)
+          probeFailures1h           the failed health probes of the last hour (the p1 row)
+          lastRestartUtc            the newest restart of the 24 h (null: none)
+          lastRestartReason         oom (its container ended OOMKilled) | probe-failed (it ended on a probe, or the replica
+                                    failed a probe within WebAppProbeNearMinutes before) | crash (it ended / crashed) | unknown
+          readUtc                   -NowUtc
+        THROWS when the answer is not whole -- no 'w' or 'p1' row, or no event of the environment at all in 24 h (its system
+        log does not reach the workspace): the caller leaves the block out and says so, never zeros that are not known.
+    #>
+    param([object[]]$Rows = @(), [Parameter(Mandatory)][datetime]$NowUtc)
+    $c = $script:SIHeartbeatFields
+    $now = $NowUtc.ToUniversalTime()
+    $rows = @(@($Rows) | Where-Object { $null -ne $_ })
+    $one = { param($k) @($rows | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'K') -ceq $k })[0] }
+    $w = & $one 'w'; $p1 = & $one 'p1'
+    if ($null -eq $w -or $null -eq $p1) { throw 'the system log answer is not whole' }
+    $wn = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $w 'N')
+    if ($null -eq $wn -or $wn -le 0) { throw ('the Container Apps system log has no event in 24 h ({0} does not reach the workspace)' -f $c.WebAppLogTable) }
+    $probes1h = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $p1 'N'); if ($null -eq $probes1h) { throw 'the failed probe count is not a number' }
+    $ev = @($rows | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'K') -ceq 'e' } | ForEach-Object {
+            $t = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $_ 'T')
+            if ($null -ne $t) { [pscustomobject]@{ T = $t; Replica = [string](Get-SIHeartbeatRowValue $_ 'Replica'); Reason = [string](Get-SIHeartbeatRowValue $_ 'Reason'); Log = [string](Get-SIHeartbeatRowValue $_ 'Log') } }
+          } | Sort-Object -Property T)
+    $pb = @($rows | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'K') -ceq 'p' } | ForEach-Object {
+            $t = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $_ 'T')
+            if ($null -ne $t) { [pscustomobject]@{ T = $t; Replica = [string](Get-SIHeartbeatRowValue $_ 'Replica') } } })
+    $assigned = @{}; $started = @{}
+    $restarts = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $ev) {
+        if (-not $e.Replica) { continue }
+        switch ($e.Reason) {
+            'AssigningReplica' { $assigned[$e.Replica] = $true }
+            'ContainerStarted' {
+                $key = $e.Replica + '|' + $e.Log
+                $prev = $(if ($started.ContainsKey($key)) { $started[$key] } else { $null })
+                if ($null -ne $prev -or -not $assigned.ContainsKey($e.Replica)) { $restarts.Add([pscustomobject]@{ T = $e.T; Replica = $e.Replica; Since = $prev }) }
+                $started[$key] = $e.T
+            }
+        }
+    }
+    $d24 = $now.AddHours(-24); $d1 = $now.AddHours(-1)
+    $in24 = @($restarts | Where-Object { $_.T -ge $d24 -and $_.T -le $now })
+    $n24 = @($in24).Count; $n1 = @($in24 | Where-Object { $_.T -ge $d1 }).Count
+    $max = [int]$c.WebAppCountMax
+    $lastUtc = $null; $reason = $null
+    if ($n24) {
+        $last = @($in24 | Sort-Object -Property T)[-1]
+        $lastUtc = ConvertTo-SIHeartbeatUtc $last.T
+        $from = if ($null -ne $last.Since) { $last.Since } else { $last.T.AddMinutes(-[int]$c.WebAppProbeNearMinutes) }
+        $before = @($ev | Where-Object { $_.Replica -eq $last.Replica -and $_.T -ge $from -and $_.T -le $last.T -and $_.Reason -in @('ContainerTerminated', 'ContainerCrashing') })
+        $near = $last.T.AddMinutes(-[int]$c.WebAppProbeNearMinutes - 5)
+        $probed = @($pb | Where-Object { $_.Replica -eq $last.Replica -and $_.T -ge $near -and $_.T -le $last.T }).Count -gt 0
+        $reason = if (@($before | Where-Object { $_.Log -match '(?i)OOMKilled|out of memory' }).Count) { 'oom' }
+                  elseif ($probed -or @($before | Where-Object { $_.Log -match '(?i)probe' }).Count) { 'probe-failed' }
+                  elseif ($before.Count) { 'crash' }
+                  else { 'unknown' }
+    }
+    New-SIHeartbeatOrdered -Names $c.Fields.WebApp -Values ([ordered]@{
+        restarts1h = [long][Math]::Min($n1, $max); restarts24h = [long][Math]::Min($n24, $max); probeFailures1h = [long][Math]::Min([long]$probes1h, $max)
+        lastRestartUtc = $lastUtc; lastRestartReason = $reason; readUtc = (ConvertTo-SIHeartbeatUtc $now) })
+}
+
 function Resolve-SIHeartbeatSizingLiveRead {
     <# PURE (#1548). Is the web app's live read on? Three routes: the config file's $global:SI_Uplink_SizingLiveRead, the job
        variable SI_CFG_SI_Uplink_SizingLiveRead and the job variable SI_UPLINK_SIZINGLIVEREAD. An 'off' (off / false / no / 0 /
@@ -4187,22 +4460,32 @@ function New-SIHeartbeatFields {
           [AllowNull()][AllowEmptyString()][string]$MailSender = '__read__', [AllowNull()][AllowEmptyString()][string]$MailMode = '__read__',
           # #1567 SignIn: the web app's ARM record, its authConfigs/current answer and whether that read answered (the test
           # seams -- default: the containerApps page this tick read + ONE authConfigs GET through -Arm; never in a test session)
-          $SignInWebApp, $SignInAuth, [bool]$SignInAuthRead)
+          $SignInWebApp, $SignInAuth, [bool]$SignInAuthRead,
+          # #1618 (3.1.86, the daily setup report): a dictionary the caller hands in; THIS function fills it with what it read
+          # anyway -- CfgRead ('ok' | 'failed' | '' = no Pro database tried), CfgRows, ArmJobs (ConvertFrom-SIHeartbeatArmJob of
+          # the ONE job list; $null = not read). Never a new read; never on the wire.
+          [System.Collections.IDictionary]$Facts,
+          # 3.1.86 WEBAPP-HEALTH-SIGNAL-1: the web app's ARM record ($null = no web app: the block is left out) and the system
+          # log query { param($Kql) } -> rows (the test seams -- default: the containerApps page this tick read + ONE query
+          # through Invoke-SITelemetryLaQuery; a test session reads only through them)
+          $WebAppHealthApp, [scriptblock]$WebAppHealthQuery)
     $out = [ordered]@{}
     $problems = New-Object System.Collections.Generic.List[string]
     try {
         $c = $script:SIHeartbeatFields
         $on = @{}
-        foreach ($n in $c.Names) { $on[$n] = $(if ($Switch.ContainsKey($n)) { [bool]$Switch[$n] } else { (Resolve-SIUplinkHeartbeatFieldSwitch -Field $n -Ring $Ring).On }) }
+        foreach ($n in $c.Names) { $on[$n] = $(if ($Switch.ContainsKey($n)) { [bool]$Switch[$n] } else { (Resolve-SIUplinkHeartbeatFieldSwitch -Field $n -Ring $Ring -RingUnknownOn).On }) }
         if (-not @($on.Values | Where-Object { $_ }).Count) { return $out }
         $testSession = [bool](Get-Module -Name Pester)
         $want = { param([string[]]$names) [bool](@($names | Where-Object { $on[$_] }).Count) }
 
         # the settings database: Pipeline, Jobs, Update, Mail, Warnings
+        $cfgRead = $(if ($null -ne $CfgRows) { 'ok' } else { '' })
         if ($null -eq $CfgRows -and $CfgInvoke -and (& $want @('Pipeline', 'Jobs', 'Update', 'Mail', 'Warnings', 'Sizing'))) {
-            try { $CfgRows = @(& $CfgInvoke (Get-SIHeartbeatFieldsCfgSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }) }
-            catch { $CfgRows = $null; $problems.Add(('the settings database could not be read ({0})' -f $_.Exception.Message)) }
+            try { $CfgRows = @(& $CfgInvoke (Get-SIHeartbeatFieldsCfgSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }); $cfgRead = 'ok' }
+            catch { $CfgRows = $null; $cfgRead = 'failed'; $problems.Add(('the settings database could not be read ({0})' -f $_.Exception.Message)) }
         }
+        if ($null -ne $Facts) { $Facts['CfgRead'] = $cfgRead; $Facts['CfgRows'] = $CfgRows }
         # ARM: ONE list of the install's jobs (+ the executions of the jobs that are never a step), the database + its metrics
         $armJobs = $null; $execs = @{}
         # #1548: a caller's own -Arm (a test, a seam) is used for the Sizing read too; without one the Sizing read is SHORT
@@ -4223,12 +4506,16 @@ function New-SIHeartbeatFields {
                     $map = $null; try { $map = Get-SIJobFlowMap } catch { $map = $null }
                     foreach ($j in @($armJobs)) {
                         # the runner itself (flow, every 5 minutes) is the Pipeline field -- its executions are never read
-                        if ($j.Key -eq 'flow' -or -not $map -or -not $map.Jobs.Contains($j.Key) -or -not $map.Jobs[$j.Key].NeverInFlow) { continue }
+                        # #1618 (framework JOB-RUN-LIMIT timer exception): a timer job keeps a short run limit and must still
+                        # report a stopped run -- caj-si-image-check is no job of the map, so its executions are read here too
+                        $timer = ($j.Key -in @($c.TimerJobKeys))
+                        if (-not $timer -and ($j.Key -eq 'flow' -or -not $map -or -not $map.Jobs.Contains($j.Key) -or -not $map.Jobs[$j.Key].NeverInFlow)) { continue }
                         try { $execs[$j.Key] = @(Invoke-SIHeartbeatArmList -Arm $Arm -Path ('{0}/{1}/executions?api-version={2}' -f $base, $j.Name, $c.ArmJobsApi) -Pages $c.ExecutionPages) } catch { $execs[$j.Key] = @() }
                     }
                 }
             } catch { $armJobs = $null; $problems.Add(('the job list could not be read ({0})' -f $_.Exception.Message)) }
         }
+        if ($null -ne $Facts) { $Facts['ArmJobs'] = $armJobs }
         # run health: ONE Log Analytics query (Sources, and the source refusals among the Warnings)
         $srcFailed = ''
         if ($null -eq $SourceRows -and (& $want @('Sources', 'Warnings'))) {
@@ -4256,6 +4543,8 @@ function New-SIHeartbeatFields {
         $hasSizingWebApp = $PSBoundParameters.ContainsKey('SizingWebApp')
         # #1567: the SignIn seam, read here (a builder's own $PSBoundParameters is the scriptblock's, never this function's)
         $hasSignInWebApp = $PSBoundParameters.ContainsKey('SignInWebApp')
+        # 3.1.86: the WebApp seams, read here for the same reason
+        $hasWebAppHealthApp = $PSBoundParameters.ContainsKey('WebAppHealthApp')
         # the security scores' permission state, as the Counts read left it (si-perm-1004)
         if (-not $PSBoundParameters.ContainsKey('ScoreState') -and (Get-Command -Name Get-SISecurityScoreState -ErrorAction SilentlyContinue)) {
             try { $ScoreState = Get-SISecurityScoreState } catch { $ScoreState = $null }
@@ -4296,11 +4585,15 @@ function New-SIHeartbeatFields {
                 # that fails (or a value that does not pass) leaves the three out and is said once, never the rest of Database
                 if ($null -eq $dbv -or -not $c.DatabaseSendStats) { return $dbv }
                 try {
-                    $sr = $DatabaseStatsRows
+                    # 3.1.86: SI_HB_STATS_COUNT_REFRESHABLE (default ON since 3.1.88) -- only the refreshable statistics counted + statsExcluded
+                    $refOn = $false
+                    try { $refOn = $(if ($Switch.ContainsKey('StatsCountRefreshable')) { [bool]$Switch['StatsCountRefreshable'] } else { [bool](Resolve-SIHeartbeatStatsRefreshableSwitch) }) } catch { $refOn = $false }
+                    $sr = $DatabaseStatsRows; $srFresh = ($null -ne $sr)
                     # #1372: the kept answer while no refresh came after it and it is younger than DatabaseStatsReadEveryHours
-                    if ($null -eq $sr -and $null -ne $CfgRows) { $sr = Get-SIHeartbeatStoredStatsRows -Rows @($CfgRows) -NowUtc $NowUtc }
+                    if ($null -eq $sr -and $null -ne $CfgRows) { $sr = Get-SIHeartbeatStoredStatsRows -Rows @($CfgRows) -NowUtc $NowUtc -Refreshable:$refOn }
                     if ($null -eq $sr -and -not $testSession -and $DataInvoke) {
-                        $sr = @(& $DataInvoke (Get-SIHeartbeatDatabaseStatsSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+                        $srFresh = $true
+                        $sr = @(& $DataInvoke (Get-SIHeartbeatDatabaseStatsSql -Refreshable:$refOn) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
                         # kept for the next heartbeats (best effort: a write that fails only means the next one reads again)
                         $kv = ConvertTo-SIHeartbeatStatsKeepValue -Rows @($sr)
                         if ($kv -and $CfgInvoke) { try { $null = & $CfgInvoke (Get-SIHeartbeatStatsKeepSql) ([ordered]@{ Value = $kv; By = 'caj-si-heartbeat' }) 'nonquery' } catch { } }
@@ -4309,8 +4602,14 @@ function New-SIHeartbeatFields {
                     # the refresh time comes from the settings read: not read = not known -- the three are left out (a null
                     # statsRefreshedUtc would read as "never refreshed")
                     if ($null -eq $CfgRows) { $problems.Add('the settings database was not read -- Database goes without the statistics'); return $dbv }
-                    $st = ConvertFrom-SIHeartbeatDatabaseStats -Rows @($sr)
+                    $st = ConvertFrom-SIHeartbeatDatabaseStats -Rows @($sr) -Refreshable:$refOn
                     if ($null -eq $st) { $problems.Add('the database''s statistics were not answered whole -- Database goes without them'); return $dbv }
+                    # 3.1.88: why statistics are left out of the stale share -- the LOG only, once per catalog read (never on the
+                    # wire; a kept read says nothing new)
+                    if ($srFresh) {
+                        $xl = Format-SIHeartbeatStatsExcludedLine -Stats $st
+                        if ($xl) { try { if ($Log) { & $Log (' [INFO] ' + $xl) } else { Write-Host (' [INFO] ' + $xl) } } catch { } }
+                    }
                     $dx = Add-SIHeartbeatDatabaseStats -Database $dbv -Stats $st -RefreshedUtc (Get-SIHeartbeatStatsRefreshedUtc -Rows @($CfgRows))
                     $why = Test-SIHeartbeatField -Name 'Database' -Value $dx
                     if ($why) { $problems.Add(('the database''s statistics were left out: {0}' -f $why)); return $dbv }
@@ -4375,10 +4674,10 @@ function New-SIHeartbeatFields {
                 if ($null -eq $CfgRows) { return $null }
                 # the progress and estimated end ride along only where their own switch says so (default: every ring);
                 # built in their own try -- a problem there never costs the agreed seven
-                $etaOn = $(if ($Switch.ContainsKey('PipelineEta')) { [bool]$Switch['PipelineEta'] } else { (Resolve-SIUplinkPipelineEtaSwitch -Ring $Ring).On })
+                $etaOn = $(if ($Switch.ContainsKey('PipelineEta')) { [bool]$Switch['PipelineEta'] } else { (Resolve-SIUplinkPipelineEtaSwitch -Ring $Ring -RingUnknownOn).On })
                 # #1035: 'stopped' for a run stopped / cancelled before its end -- its own switch, off until Invardia agrees
                 $stoppedOn = $false
-                try { $stoppedOn = $(if ($Switch.ContainsKey('PipelineStopped')) { [bool]$Switch['PipelineStopped'] } else { [bool](Resolve-SIUplinkPipelineStoppedSwitch -Ring $Ring).On }) } catch { $stoppedOn = $false }
+                try { $stoppedOn = $(if ($Switch.ContainsKey('PipelineStopped')) { [bool]$Switch['PipelineStopped'] } else { [bool](Resolve-SIUplinkPipelineStoppedSwitch -Ring $Ring -RingUnknownOn).On }) } catch { $stoppedOn = $false }
                 $pv = $null
                 if ($etaOn) {
                     try {
@@ -4536,7 +4835,7 @@ function New-SIHeartbeatFields {
                 # #902: the reports held on purpose -- only once the hold contract is live for this install (REMOVE-ME switch:
                 # Invardia takes a Warnings code only from the catalogue it has); a read that fails says nothing
                 $holdRows = $null
-                $holdOn = $(if ($Switch.ContainsKey('HoldFields')) { [bool]$Switch['HoldFields'] } else { try { [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $Ring).On } catch { $false } })
+                $holdOn = $(if ($Switch.ContainsKey('HoldFields')) { [bool]$Switch['HoldFields'] } else { try { [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $Ring -RingUnknownOn).On } catch { $false } })
                 if ($holdOn) {
                     if ($null -ne $HoldRows) { $holdRows = $HoldRows }
                     elseif ($DataInvoke) { try { $holdRows = @(& $DataInvoke (Get-SIHeartbeatHoldSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }) } catch { $holdRows = $null } }
@@ -4608,7 +4907,7 @@ function New-SIHeartbeatFields {
             }
             # framework 8.4: the run reports kept unsent (cfg.UplinkOutbox) -- ONE small read of the Pro database; no database /
             # no table yet / not readable = the field is left out. Caught up = pending 0, oldestUtc null (sent, never dropped).
-            # ScopedDirectory (Invardia 2026-12-05, every product; OFF until Invardia's contract carries it): whether the scoped
+            # ScopedDirectory (Invardia 2026-12-05, every product; ON on every ring since #1624): whether the scoped
             # directory read is complete and fresh -- read only, through the Pro database (the groups named) and the data database
             # (the reads). Not known = left out.
             ScopedDirectory = {
@@ -4707,6 +5006,45 @@ function New-SIHeartbeatFields {
                     }
                 }
                 Get-SIHeartbeatSignIn -WebApp $wa -AuthConfig $auth -AuthRead $authRead }
+            # 3.1.86 WEBAPP-HEALTH-SIGNAL-1 (framework HEARTBEAT-FIELDS WebApp): the web app's restarts and failed health probes
+            # -- the web app found on the containerApps page this tick already read (Update / Sizing / SignIn; else ONE short
+            # list), then ONE query of its Container Apps system log in the install's own workspace (the identity's existing
+            # Log Analytics read, as Sources): no new right. No web app (engine only) = left out; a read that fails = left
+            # out, said in the one "leaves out" line -- never a failed heartbeat, never zeros that are not known.
+            WebApp = {
+                $wa = $null; $listed = $false
+                if ($hasWebAppHealthApp) { $wa = $WebAppHealthApp; $listed = $true }
+                elseif ($testSession -and -not $WebAppHealthQuery) { return }
+                elseif ($scope.Sub -and $scope.Rg) {
+                    $waReader = if ($armBound) { $Arm } else { New-SIHeartbeatSizingReader }
+                    $path = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/containerApps?api-version={2}' -f $scope.Sub, $scope.Rg, $c.ArmJobsApi
+                    try {
+                        $apps = New-Object System.Collections.Generic.List[object]
+                        $next = $path; $pg = 0
+                        while ($next -and $pg -lt [int]$c.SizingArmPages) {
+                            $pg++
+                            $page = if ($hbArmCache.ContainsKey($next)) { $hbArmCache[$next] } elseif ($waReader) { $v = & $waReader $next; $hbArmCache[$next] = $v; $v } else { $null }
+                            if ($null -eq $page) { break }
+                            $listed = $true
+                            foreach ($a in @($page.value)) { if ($null -ne $a) { $apps.Add($a) } }
+                            $next = if ($page.PSObject.Properties['nextLink'] -and "$($page.nextLink)".Trim()) { [string]$page.nextLink } else { '' }
+                        }
+                        if ($listed) { $wa = Find-SIHeartbeatWebApp -Apps $apps.ToArray() -Names @(Get-SIHeartbeatWebAppNames) }
+                    } catch { $problems.Add(('the container apps list could not be read ({0}) -- WebApp is left out' -f $_.Exception.Message)); return }
+                }
+                if (-not $listed) { $problems.Add('the container apps list was not read -- WebApp is left out'); return }
+                # engine only (no web app at this install): no block
+                if ($null -eq $wa -or $wa -is [string]) { return }
+                $q = if ($WebAppHealthQuery) { $WebAppHealthQuery } elseif (-not $testSession -and (Get-Command -Name Invoke-SITelemetryLaQuery -ErrorAction SilentlyContinue)) { { param($Kql) Invoke-SITelemetryLaQuery -Query $Kql } } else { $null }
+                if (-not $q) { $problems.Add('the web app''s system log reader is not loaded -- WebApp is left out'); return }
+                try {
+                    $kql = Get-SIHeartbeatWebAppKql -App ([string]$wa.name) -NowUtc $NowUtc
+                    if (-not $kql) { $problems.Add(('the web app''s name {0} is not an app name -- WebApp is left out' -f [string]$wa.name)); return }
+                    $wr = & $q $kql
+                    if ($null -eq $wr) { $problems.Add('the web app''s system log was not answered (no workspace) -- WebApp is left out'); return }
+                    return (ConvertFrom-SIHeartbeatWebAppRows -Rows @($wr) -NowUtc $NowUtc)
+                } catch { $problems.Add(('the web app''s restarts could not be read ({0}) -- WebApp is left out' -f $_.Exception.Message)); return }
+            }
         }
         foreach ($n in $c.Names) {
             if (-not $on[$n]) { continue }

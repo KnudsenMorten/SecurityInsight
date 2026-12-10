@@ -113,7 +113,8 @@ function Get-SISupportSqlJobBody {
         properties = [ordered]@{
             environmentId = $EnvironmentId
             configuration = [ordered]@{
-                triggerType = 'Manual'; replicaTimeout = $TimeoutSeconds; replicaRetryLimit = 0
+                # #1618 JOB-RUN-LIMIT: the job carries 7 days; -TimeoutSeconds is how long the caller waits (it removes the job after)
+                triggerType = 'Manual'; replicaTimeout = 604800; replicaRetryLimit = 0
                 manualTriggerConfig = [ordered]@{ parallelism = 1; replicaCompletionCount = 1 }
                 registries = @([ordered]@{ server = $RegistryServer; identity = $PullIdentityId })
             }

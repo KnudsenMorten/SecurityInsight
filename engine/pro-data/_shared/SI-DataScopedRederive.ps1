@@ -157,7 +157,7 @@ function Test-SIDataScopedEligible {
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][int]$CollectionId, $Current)
     try {
-        $row = @(@(& $Invoke "SET NOCOUNT ON; IF COL_LENGTH('sidata.Collection', 'BuildInputsPrint') IS NOT NULL EXEC sp_executesql N'SELECT BuildInputsPrint AS P, BuildInputsParts AS Q FROM sidata.Collection WHERE CollectionId = @c', N'@c int', @c = @C;" @{ C = $CollectionId } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        $row = @(@(& $Invoke "SET NOCOUNT ON; IF COL_LENGTH('sidata.Collection', 'BuildInputsPrint') IS NOT NULL AND OBJECT_ID(N'sidata.CollectionBuildInputs') IS NOT NULL EXEC sp_executesql N'SELECT c.BuildInputsPrint AS P, b.Parts AS Q FROM sidata.Collection AS c LEFT JOIN sidata.CollectionBuildInputs AS b ON b.CollectionId = c.CollectionId WHERE c.CollectionId = @c', N'@c int', @c = @C;" @{ C = $CollectionId } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
         $then = $null; $thenParts = @()
         if ($row) { $then = $row['P']; if ($row['Q'] -isnot [System.DBNull] -and $null -ne $row['Q']) { $thenParts = @(([string]$row['Q']) -split "`n") } }
         if ($null -eq $then -or $then -is [System.DBNull] -or -not ([string]$then).Trim()) {
@@ -175,8 +175,21 @@ function Test-SIDataScopedEligible {
 }
 
 function Get-SIDataCollectionBuildInputsSql {
-    <# The build inputs (@P, @Q) recorded on every complete collection built since @Since (its DerivedAt): what it was built with. #>
-    "SET NOCOUNT ON; IF COL_LENGTH('sidata.Collection', 'BuildInputsPrint') IS NOT NULL EXEC sp_executesql N'UPDATE sidata.Collection SET BuildInputsPrint = @p, BuildInputsParts = @q WHERE Status = N''Complete'' AND DerivedAt IS NOT NULL AND DerivedAt >= CONVERT(datetime2(3), @s, 126)', N'@p char(64), @q nvarchar(max), @s nvarchar(40)', @p = @P, @q = @Q, @s = @Since; SELECT @@ROWCOUNT;"
+    <# The build inputs (@P, @Q) recorded on every complete collection built since @Since (its DerivedAt): what it was built with.
+       The print on sidata.Collection; the parts' text in sidata.CollectionBuildInputs (3.1.88: no document on sidata.Collection,
+       which every view reads). One transaction; answers the number of collections written. #>
+    @"
+SET NOCOUNT ON; DECLARE @n int = 0;
+IF COL_LENGTH('sidata.Collection', 'BuildInputsPrint') IS NOT NULL AND OBJECT_ID(N'sidata.CollectionBuildInputs') IS NOT NULL
+EXEC sp_executesql N'SET XACT_ABORT ON; BEGIN TRAN;
+DECLARE @ids TABLE (CollectionId int PRIMARY KEY);
+UPDATE sidata.Collection SET BuildInputsPrint = @p OUTPUT inserted.CollectionId INTO @ids WHERE Status = N''Complete'' AND DerivedAt IS NOT NULL AND DerivedAt >= CONVERT(datetime2(3), @s, 126);
+SET @n = @@ROWCOUNT;
+UPDATE b SET Parts = @q FROM sidata.CollectionBuildInputs AS b JOIN @ids AS i ON i.CollectionId = b.CollectionId;
+INSERT sidata.CollectionBuildInputs (CollectionId, Parts) SELECT i.CollectionId, @q FROM @ids AS i WHERE NOT EXISTS (SELECT 1 FROM sidata.CollectionBuildInputs AS b WHERE b.CollectionId = i.CollectionId);
+COMMIT;', N'@p char(64), @q nvarchar(max), @s nvarchar(40), @n int OUTPUT', @p = @P, @q = @Q, @s = @Since, @n = @n OUTPUT;
+SELECT @n;
+"@
 }
 
 function Set-SIDataCollectionBuildInputs {

@@ -206,6 +206,8 @@ $siRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $siRoot 'engine\asset-profiling\storage\StagingBlob.ps1')
 . (Join-Path $siRoot 'engine\asset-profiling\storage\WorkerQueue.ps1')
 . (Join-Path $siRoot 'Get-FingerprintEngine.ps1')
+# the long loops' counts as the step's progress record (the heartbeat's runningSteps[].lastProgressUtc / progress)
+. (Join-Path $siRoot 'engine\asset-profiling\shared\SI-EngineProgress.ps1')
 
 # ---- #61: OPERATOR DECISIONS -- load the file the rest of the feature was already waiting for ----
 # AFTER the customer config, because that is what sets $global:SI_AssetDecisionsPath and
@@ -468,6 +470,9 @@ $global:SI_CollectRunInfo = [pscustomobject]@{ RunId = $runId; Phase = $Phase; P
 $exitReason   = 'success'
 $exitErrorMsg = ''
 $assetCount   = -1
+# ONE progress ticker for this run: the discover / collect / enrich / classify loops count into it (SI-EngineProgress.ps1;
+# at most every 3 minutes, only when the count moved; never fails the run)
+if ($Engine -ne 'schema-discovery') { $null = Start-SIEngineProgress -Engine $Engine } else { $global:SI_EngineProgressTicker = $null }
 $global:SI_LicenceLimitNote = $null
 try {
     $stageIdx = 0

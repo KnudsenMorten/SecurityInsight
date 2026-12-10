@@ -497,6 +497,9 @@ Describe 'no free file loads a Pro file' {
         # 3.1.82 V1-PARITY-1: asset tagging's run-time v2.2 import check loads the Pro parity check and the connector store only
         # where Test-Path finds BOTH (no Pro database = no v2.2 import = no check) -- a Community copy skips it
         foreach ($e in 'asset-cmdb', 'SI-Connector.ps1') { $guarded += "engine\asset-tagging\AssetTagging.ps1|$e" }
+        # 3.1.86 COMMUNITY-IMAGE-PATCH-2: the Community publish dispatch (Get-SICommunityPublishDispatch) NAMES the vendor command a
+        # four-part Community patch is published with, as the text of its Command -- never loaded; the vendor runs it
+        $guarded += 'setup\_shared\SI-ReleaseVersion.ps1|Release-SIImagePatch.ps1'
         foreach ($e in 'Invoke-SIDepartmentReport.ps1', 'Invoke-SIGovernanceMail.ps1', 'Invoke-SITaskDigest.ps1', 'SI-Connector.ps1', 'SI-SnowVerify.ps1') { $guarded += "engine\asset-cmdb\Invoke-SICloseLoopMail.ps1|$e" }
         $offenders = New-Object System.Collections.Generic.List[string]
         # -Include is silently ignored next to -LiteralPath on PS 5.1, so filter on the extension.

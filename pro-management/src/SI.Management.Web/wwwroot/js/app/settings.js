@@ -306,14 +306,22 @@ function applySaved(form, name, r) {
   if (ver) { ver.value = r.version || ""; }
   var cb = f.querySelector('input[type="checkbox"][name="v:' + name + '"]');
   var chips = f.querySelector("[data-chips]");
+  // WIZARD-1 (searchable-list.js): several values from a known set
+  var checks = f.querySelector("[data-checks]");
   if (cb) {
     cb.checked = r.text === "true";
     var t = f.querySelector(".set-switch-text"); if (t) { t.textContent = cb.checked ? "On" : "Off"; }
   } else if (chips && chips.setChips) {
     chips.setChips((r.text || "").split(/\r?\n/).filter(Boolean));
+  } else if (checks && checks.setItems) {
+    checks.setItems((r.text || "").split(/\r?\n|,|;/).map(function (s) { return s.trim(); }).filter(Boolean));
   } else {
     var el = f.querySelector('[name="v:' + name + '"]:not([type="hidden"])');
-    if (el) { el.value = r.text || ""; }
+    if (el) {
+      el.value = r.text || "";
+      // a searchable list (searchable-list.js) shows the saved value in its text box too
+      if (el.hasAttribute("data-searchable-list")) { el.dispatchEvent(new Event("si-sync")); }
+    }
   }
   var label = f.querySelector(".set-label");
   var dot = label && label.querySelector(".set-dot");

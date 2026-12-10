@@ -2,7 +2,7 @@
   "version": "3.1.40",
   "date": "2026-11-20",
   "type": "security",
-  "summary": "Every change in the web app is checked against the signed sign-in of the person who made it; Access and History are in both editions.",
+  "summary": "Every web app change is checked against the signed sign-in of its author; Access and History are in both editions.",
   "new": [
     {
       "title": "Signed changes",

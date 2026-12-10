@@ -484,3 +484,59 @@ Describe 'the failure mail links each code''s page' {
         (ConvertTo-SIErrorCodeMailHtml -Codes $codes) | Should -Not -Match 'hunter2|SYN0002'
     }
 }
+
+Describe '3.1.88: the cause classes are exactly the framework''s closed list; out of memory is too-large (framework 8.16)' {
+    BeforeAll {
+        # framework 8.16 UPLINK-CAUSES: the table's list + unclassified, the PIM additions, the two hold classes, force-cancelled;
+        # platform-5xx is on Invardia's own not-a-defect list (2026-12-05) -- nothing else
+        $script:FrameworkClasses = @('no-data-source', 'missing-column', 'query-defect', 'platform-timeout', 'too-large', 'count-more', 'count-less',
+            'settings-unreachable', 'permission', 'missing-licence', 'unclassified', 'customer-config', 'target-missing', 'replication-delay',
+            'throttled', 'upstream-error', 'held-for-approval', 'not-converged', 'held-last-good', 'held-too-long', 'force-cancelled', 'platform-5xx')
+    }
+    It 'every class SecurityInsight can send is on the framework''s list; out-of-memory is not' {
+        $c = Get-SIUplinkCausesContract
+        foreach ($k in @($c.CauseClasses)) { $script:FrameworkClasses | Should -Contain $k -Because "$k must be on the closed list" }
+        $c.CauseClasses | Should -Not -Contain 'out-of-memory'
+        @($c.Severity.Keys) | Should -Not -Contain 'out-of-memory'
+        @($c.GenericCodes.Keys) | Should -Not -Contain 'out-of-memory'
+        foreach ($v in @($c.RunGenericCodes.Values)) { $script:FrameworkClasses | Should -Contain ([string]$v.CauseClass) }
+    }
+    It 'every catalogue entry''s class is on the framework''s list (both copies)' {
+        $pro = @(Get-Content -LiteralPath (Join-Path $script:SIRoot 'pro-management\src\SI.Management.Core\ProData\DataModel\errors.locked.json') -Raw | ConvertFrom-Json)
+        foreach ($e in @($script:Catalogue) + @($pro)) { $script:FrameworkClasses | Should -Contain ([string]$e.causeClass) -Because $e.code }
+    }
+    It 'a run out of memory (the CMDB sync''s step, any engine) is class too-large, its own code kept, the error line in Detail' {
+        (Get-SIUplinkCausesContract).RunGenericCodes['out-of-memory'].CauseClass | Should -Be 'too-large'
+        Get-SIRunGenericCode -ErrorClass 'out-of-memory' | Should -Be 'si-flow-1217'
+        foreach ($code in 'si-flow-1209', 'si-flow-1217', 'si-ra-0303') { @($script:Catalogue | Where-Object code -eq $code)[0].causeClass | Should -Be 'too-large' -Because $code }
+        $it = @(ConvertTo-SIUplinkFailureItem -Code 'si-flow-1209' -Job 'flow' -Step 'si-cmdb-sql' -Text "Exception of type 'System.OutOfMemoryException' was thrown." -Identified -Catalogue $script:Catalogue)
+        $it.Count | Should -Be 1
+        $it[0].CauseClass | Should -Be 'too-large'
+        $it[0].Code | Should -Be 'si-flow-1209'
+        $it[0].Detail | Should -Match 'OutOfMemoryException'
+    }
+    It 'a report out of memory: too-large + memory, si-ra-0303, the plain sentence says memory, ranked before a plain too-large' {
+        $c = Get-SIReportCause -State 'NotComplete' -Text "Exception of type 'System.OutOfMemoryException' was thrown."
+        $c.CauseClass | Should -Be 'too-large'; $c.MissingName | Should -Be 'memory'
+        Resolve-SIReportCauseCode -Cause $c | Should -Be 'si-ra-0303'
+        $f = New-Fact 'R_Mem' 'NotComplete' "Exception of type 'System.OutOfMemoryException' was thrown."
+        Get-SIReportCauseSentence -Fact $f | Should -Match 'holding its rows in memory: Risk Analysis ran out of memory'
+        $items = @(ConvertTo-SIUplinkReports -Facts @((New-Fact 'A_Big' 'Failed' 'it failed: Query execution has exceeded the allowed limits'), (New-Fact 'Z_Mem' 'Failed' "Exception of type 'System.OutOfMemoryException' was thrown.")) -Catalogue $script:Catalogue)
+        @($items | ForEach-Object Report) | Should -Be @('z-mem', 'a-big')
+        Get-SIUplinkCauseSeverity -CauseClass 'too-large' -MissingName 'memory' | Should -Be 3
+        Get-SIUplinkCauseSeverity -CauseClass 'too-large' -MissingName '' | Should -Be 7
+    }
+    It '(review of 3.1.88, B6) a RUN or step out of memory carries MissingName memory too: ranked 3, never 7; another too-large code does not' {
+        foreach ($code in 'si-flow-1209', 'si-flow-1217', 'si-ra-0303') {
+            $it = @(ConvertTo-SIUplinkFailureItem -Code $code -Job 'flow' -Step 'step' -Text 'x' -Catalogue $script:Catalogue)
+            $it[0].MissingName | Should -Be 'memory' -Because $code
+            Get-SIUplinkCauseSeverity -CauseClass $it[0].CauseClass -MissingName $it[0].MissingName | Should -Be 3 -Because $code
+        }
+        # the run-level path: the generic run code of out-of-memory -> an item with memory
+        $gen = Get-SIRunGenericCode -ErrorClass 'out-of-memory'
+        @(ConvertTo-SIUplinkFailureItem -Code $gen -Job 'flow' -Step 's' -Text 'x' -Catalogue $script:Catalogue)[0].MissingName | Should -Be 'memory'
+        # the control: a full database (too-large, si-flow-1218) is not memory
+        $db = @(ConvertTo-SIUplinkFailureItem -Code 'si-flow-1218' -Job 'flow' -Step 's' -Text 'x' -Catalogue $script:Catalogue)
+        $db[0].CauseClass | Should -Be 'too-large'; $db[0].MissingName | Should -BeNullOrEmpty
+    }
+}

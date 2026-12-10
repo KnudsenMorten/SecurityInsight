@@ -15,7 +15,7 @@
     },
     {
       "title": "Results unchanged",
-      "text": "The newest collection's results are the same as before. Older collections keep what is already stored. Vulnerabilities over time is updated from the days with new events."
+      "text": "The newest collection's results are unchanged, and older collections keep what is already stored. Vulnerabilities over time is updated from the days with new events."
     }
   ]
 }

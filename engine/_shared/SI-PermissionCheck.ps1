@@ -369,7 +369,8 @@ function ConvertTo-SIPermissionGapsJson {
         PURE. What the run-health record carries: the engine, its identity and ONLY the gaps and the not-checked items (an
         empty list = every permission is in place). Kept short: at most -MaxItems items, then 'more' says how many were left
         out (the missing ones first). 'apiChecked' = the fingerprint of the application permissions that WERE checked
-        (ok or missing; Get-SIPermissionListFingerprint) -- absent when none was.
+        (ok or missing; Get-SIPermissionListFingerprint) -- absent when none was. 'checked' (#1624) = how many permissions
+        the run could tell (ok + missing).
     #>
     param([Parameter(Mandatory)]$Check, [int]$MaxItems = 40)
     $gaps = @(@($Check.Checked) | Where-Object { $_ -and $_.State -eq 'missing' }) + @(@($Check.Checked) | Where-Object { $_ -and $_.State -eq 'not-checked' })
@@ -378,6 +379,9 @@ function ConvertTo-SIPermissionGapsJson {
     foreach ($i in $keep) { $list.Add([ordered]@{ area = [string]$i.Area; item = [string]$i.Item; state = [string]$i.State; fix = [string]$i.Fix }) }
     $o = [ordered]@{ v = 1; engine = [string]$Check.Engine; identity = [string]$Check.Identity; label = [string]$Check.Label
         missing = @($gaps | Where-Object { $_.State -eq 'missing' }).Count; notChecked = @($gaps | Where-Object { $_.State -eq 'not-checked' }).Count
+        # #1624: checked = the permissions this run could tell (ok + missing) -- the setup report's Permissions.expected,
+        # aggregated over every engine's newest record (ConvertTo-SISetupPermissionsFromRuns, SI-SetupUplink.ps1)
+        checked = @(@($Check.Checked) | Where-Object { $_ -and @('ok', 'missing') -contains [string]$_.State }).Count
         items = $list.ToArray(); more = ($gaps.Count - $keep.Count) }
     if ([string]$Check.Error) { $o['error'] = [string]$Check.Error }
     # the application permissions this run checked on its own token (every area but the Azure roles and the database)

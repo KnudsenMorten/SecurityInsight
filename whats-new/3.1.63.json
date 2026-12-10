@@ -7,7 +7,7 @@
   "fixes": [
     {
       "title": "Data sync finishes on small databases",
-      "text": "On a small database the check of the finding history could take hours and hold up the data sync. It now gets as long as the rest of the run, then goes on later. The stored rows are shown meanwhile."
+      "text": "On a small database the finding history check could hold up the data sync for hours; it now gets as long as the rest of the run, then goes on later. The stored rows are shown meanwhile."
     }
   ]
 }

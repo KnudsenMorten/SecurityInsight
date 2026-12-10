@@ -421,6 +421,8 @@ function Invoke-SIClassify {
             $elapsed = ([datetime]::UtcNow - $stageStart).TotalSeconds
             Write-SIInfo ('[{0,4}/{1}] elapsed={2,5:N1}s  AI={3} det={4} reused={5} err={6} cap={7}  ~${8:N2}' -f `
                 $progressIdx, $totalToClassify, $elapsed, $aiCalls, $deterministic, $reused, $errored, $capped, $aiSpent)
+            # the same count as the step's progress record (SI-EngineProgress.ps1: at most every 3 minutes)
+            if (Get-Command -Name Step-SIEngineProgress -ErrorAction SilentlyContinue) { $null = Step-SIEngineProgress -Unit 'classify objects' -Done $progressIdx -Total $totalToClassify }
         }
 
         $verdict = $null

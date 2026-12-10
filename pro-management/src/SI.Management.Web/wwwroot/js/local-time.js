@@ -1,7 +1,7 @@
 // ONE time formatter for the browser (BRAND-2.10, SI #313): every time a person reads is shown in THIS BROWSER's time
 // zone (Intl resolvedOptions().timeZone, daylight saving included), as yyyy-MM-dd HH:mm (BRAND-2.6) -- never UTC.
 // The server stores and writes UTC; it never converts, because it does not know the viewer's zone. Two shapes:
-//   <time datetime="2026-10-04T18:54:00Z" data-fmt="datetime|date|time|relative" [data-zone] [data-seconds]>fallback</time>
+//   <time datetime="2026-10-04T18:54:00Z" data-fmt="datetime|date|time|relative|short" [data-zone] [data-seconds]>fallback</time>
 //     -> the text becomes the local time. data-zone (audit / evidence views): a small zone label (CEST) and the UTC
 //        value in the tooltip.
 //   any element marked data-utc (an <option>, a <select>, a tooltip holder, a sentence built on the server)
@@ -31,7 +31,19 @@
     if (fmt === "date") { return day; }
     if (fmt === "time") { return time; }
     if (fmt === "relative") { return relative(d); }
+    if (fmt === "short") { return short(d); }
     return day + " " + time;
+  }
+
+  // "short": day, short month and time of day in the VIEWER's regional format -- the page's Number format locale
+  // (<html data-number-locale>, BRAND-2.6), never forced: "9 Dec 07:10" (en-GB), "9. dec. 07.10" (da-DK). For a compact
+  // second line, e.g. the header's guard mode end (owner 2026-12-08: "har to read, maybe put date under with smaller font").
+  function short(d) {
+    var l = document.documentElement.getAttribute("data-number-locale") || undefined;
+    try {
+      return new Intl.DateTimeFormat(l, { day: "numeric", month: "short" }).format(d) + " " +
+        new Intl.DateTimeFormat(l, { hour: "2-digit", minute: "2-digit" }).format(d);
+    } catch (e) { return format(d, "datetime"); }
   }
 
   var rtf = null;
@@ -83,6 +95,11 @@
     }
     t.textContent = format(d, fmt, seconds);
     if (fmt === "relative") { t.title = format(d, "datetime"); }
+    if (fmt === "short") {
+      // the time zone on hover: the short text names no zone and no year
+      var zl = zoneLabel(d), zn = zoneName();
+      t.title = format(d, "datetime") + (zl ? " " + zl : "") + (zn ? " (your time zone: " + zn + ")" : "") + " = " + utcText(d, false);
+    }
     if (t.hasAttribute("data-zone")) {
       var z = zoneLabel(d);
       if (z) { var small = document.createElement("small"); small.className = "tz"; small.textContent = " " + z; t.appendChild(small); }

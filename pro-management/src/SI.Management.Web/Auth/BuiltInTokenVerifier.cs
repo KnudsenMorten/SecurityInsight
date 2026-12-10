@@ -81,6 +81,10 @@ public sealed class BuiltInTokenVerifier
             if (string.Equals(Claim(jwt, "idtyp"), "app", StringComparison.OrdinalIgnoreCase)) return (null, "an application's token is not a signed-in person");
             if (accessToken && Claim(jwt, "scp") is null && (Claim(jwt, "azp") is not null || Claim(jwt, "appid") is not null))
                 return (null, "an application's token is not a signed-in person");
+            // SECURITY-BASELINE-1 v2 point 2: an ID token never counts as the access token -- a person's access token carries
+            // its delegated scope (scp); an ID token has none (one renewed through /.auth/refresh may carry no nonce either)
+            if (accessToken && (string.IsNullOrWhiteSpace(Claim(jwt, "scp")) || !string.IsNullOrWhiteSpace(Claim(jwt, "nonce"))))
+                return (null, "an ID token is not an access token");
             if (string.IsNullOrWhiteSpace(Claim(jwt, "oid"))) return (null, "the token carries no object id");
             return (new ClaimsIdentity(claims, BuiltInAuth.Scheme, "preferred_username", "roles"), "");
         }

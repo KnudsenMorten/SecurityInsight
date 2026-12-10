@@ -196,7 +196,7 @@ Describe 'how the run ended and how it was started' {
                   (& $mk 3 'asset-correlation' 'Failed' 'job-failed' 'the execution ended failed'),
                   # a container that never started -> si-flow-1210 / platform-5xx
                   (& $mk 4 'endpoint' 'Failed' 'never-started' "the step's container did not start (an Azure platform problem), also not when it was started again (2 attempts) -- see the job's executions in Operations > Jobs"),
-                  # a known class with no code of its own (path g, switch off): no field
+                  # a known class with no code of its own: path g (#1624: on by default) gives the generic code of its class
                   (& $mk 5 'asset-vulnerabilities' 'Failed' 'graph-403' 'Response status code does not indicate success: 403 (Forbidden). Authorization_RequestDenied https://graph.microsoft.com/v1.0/x'),
                   (& $mk 6 'close-loop-mail' 'Skipped' 'needs-failed' $null),
                   (& $mk 7 'data-out' 'Interrupted' 'cancelled' 'stopped: the run was cancelled by admin@contoso.com'))
@@ -208,7 +208,8 @@ Describe 'how the run ended and how it was started' {
         @($v.steps[1].PSObject.Properties.Name) | Should -Be @('step', 'startedUtc', 'sec', 'result', 'code', 'class')
         $v.steps[2].code | Should -BeExactly 'si-flow-1208'; $v.steps[2].class | Should -BeExactly 'unclassified'
         $v.steps[3].code | Should -BeExactly 'si-flow-1210'; $v.steps[3].class | Should -BeExactly 'platform-5xx'
-        foreach ($i in 4, 5, 6) { @($v.steps[$i].PSObject.Properties.Name) | Should -Not -Contain 'code' -Because "step $($v.steps[$i].step) has no code: none invented"; @($v.steps[$i].PSObject.Properties.Name) | Should -Not -Contain 'class' }
+        $v.steps[4].code | Should -BeExactly 'si-flow-1211' -Because '#1624: graph-403 carries the generic permission code'; $v.steps[4].class | Should -BeExactly 'permission'
+        foreach ($i in 5, 6) { @($v.steps[$i].PSObject.Properties.Name) | Should -Not -Contain 'code' -Because "step $($v.steps[$i].step) has no code: none invented"; @($v.steps[$i].PSObject.Properties.Name) | Should -Not -Contain 'class' }
         $v.steps[5].result | Should -BeExactly 'skipped'; $v.steps[6].result | Should -BeExactly 'cancelled'
         Test-SIHeartbeatField -Name 'LastRun' -Value $v | Should -BeNullOrEmpty
         # the validator: a code that is not si-*, a class that is not an id
@@ -269,7 +270,7 @@ Describe 'how the run ended and how it was started' {
         $v.steps[0].startedUtc | Should -BeExactly '2026-11-26T01:00:00Z'; $v.steps[0].sec | Should -Be 2400
         @($v.steps[1].PSObject.Properties.Name) | Should -Be @('step', 'result') -Because '#1423: not known = left out'
         $v.steps[1].result | Should -BeExactly 'ok'
-        @($v.steps[2].PSObject.Properties.Name) | Should -Be @('step', 'result')
+        @($v.steps[2].PSObject.Properties.Name) | Should -Be @('step', 'result', 'code', 'class') -Because '#1624: graph-403 carries the generic code (on by default)'
         $v.steps[2].result | Should -BeExactly 'failed'
         $v.steps[3].startedUtc | Should -BeExactly '2026-11-26T05:00:00Z' -Because 'Attempts not recorded: the times are kept'
         $v.steps[3].sec | Should -Be 3600

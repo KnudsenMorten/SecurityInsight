@@ -56,7 +56,10 @@ $script:SILicenceRequestRejectDays   = 7       # after a rejection, ask again on
 $script:SILicenceRequestTokenDays    = 30      # a pull token lives this long
 $script:SILicenceRequestPollSeconds  = 1800    # when Invardia sends no pollAfterSeconds (it sends 1800)
 $script:SILicenceRequestInvalidHours = 24      # after a 422, the request is not repeated for this long
-$script:SILicenceRequestStates       = @('none', 'requested', 'pending', 'approved', 'rejected')
+$script:SILicenceRequestCurrentHours = 24      # 3.1.88: after a 200 'current' answer, the held licence is not asked about again for this long
+# 'current' (framework LICENCE-REQUEST, LICENCE-REQ-CURRENT-1, 2026-12-07): Invardia answered a proven knock that the licence
+# this install holds IS the newest valid one -- nothing to fetch, no request, no pull
+$script:SILicenceRequestStates       = @('none', 'requested', 'pending', 'approved', 'rejected', 'current')
 
 # The licence verifier and the feature catalog (Get-SILicense, Test-SILicenseForInstall, Resolve-AitLicenseStatus).
 if (-not (Get-Command -Name Test-SILicenseForInstall -ErrorAction SilentlyContinue)) {
@@ -175,6 +178,31 @@ function Get-SILicenceRequestSha256 {
     try { return (($h.ComputeHash($Bytes) | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $h.Dispose() }
 }
 
+function Resolve-SILicenceCurrentAnswer {
+    <#
+        PURE. framework LICENCE-REQUEST, LICENCE-REQ-CURRENT-1 (Invardia, 2026-12-07): is the knock's answer "the licence you
+        hold is already the newest valid one" -- 200 { status: 'current', licenceId, validUntil?, pollAfterSeconds? } with NO
+        pullToken -- and may it be trusted? -Answer: the parsed answer; -HeldLicenceId: the id of the VERIFIED licence this
+        install holds (the knock's currentLicenceId; '' when it holds none).
+        Returns @{ Kind; LicenceId; Message }:
+          current   status 'current' (any case) and licenceId equals the held id (case and spaces ignored) -> licensed, no pull;
+          mismatch  status 'current' but another id, none, or no licence held here -> NOT trusted (one plain warning, handled
+                    as an answer without a pull token);
+          ''        not a 'current' answer (a request with its pull token, or another status) -> the usual path, unchanged.
+        An answer that also carries a pullToken is never 'current': a request was made, it is pulled as before.
+    #>
+    param([AllowNull()]$Answer, [AllowNull()][AllowEmptyString()][string]$HeldLicenceId)
+    $none = [pscustomobject]@{ Kind = ''; LicenceId = ''; Message = '' }
+    if ($null -eq $Answer -or -not $Answer.PSObject.Properties['status']) { return $none }
+    if ("$($Answer.status)".Trim() -ne 'current') { return $none }
+    if ($Answer.PSObject.Properties['pullToken'] -and "$($Answer.pullToken)".Trim()) { return $none }
+    $said = if ($Answer.PSObject.Properties['licenceId']) { "$($Answer.licenceId)".Trim().ToLowerInvariant() } else { '' }
+    $held = "$HeldLicenceId".Trim().ToLowerInvariant()
+    if ($held -and $said -eq $held) { return [pscustomobject]@{ Kind = 'current'; LicenceId = "$HeldLicenceId".Trim(); Message = '' } }
+    [pscustomobject]@{ Kind = 'mismatch'; LicenceId = $said
+        Message = ("Invardia answered that the licence is current, but named licence '{0}' while this install holds {1} -- the answer is not trusted and nothing was changed" -f $(if ($said) { $said } else { 'none' }), $(if ($held) { "'$held'" } else { 'no verified licence' })) }
+}
+
 function Test-SILicenceRequestFile {
     <#
         OFFLINE verification of the licence Invardia handed back, BEFORE anything is installed:
@@ -274,6 +302,9 @@ function ConvertTo-SILicenceRequestStateJson {
         $short = { param($t) $t = "$t"; if ($t.Length -gt 90) { $t.Substring(0, 87) + '...' } else { $t } }
         $c = [ordered]@{ status = $o.status; requestedUtc = $o.requestedUtc; nextPollUtc = $o.nextPollUtc; lastCheckUtc = $o.lastCheckUtc
                          validTo = $o.validTo; reason = (& $short $o.reason); lastError = (& $short $o.lastError) }
+        # 3.1.88: the licence on hand, for the heartbeat's LicenceId (Get-SIHeartbeatLicenceFields) -- only a GUID, and only on
+        # current / approved (their reason and error are empty, so the row stays inside its 400 characters)
+        if ("$($o.status)" -in @('current', 'approved') -and "$($o.licenceId)".Trim() -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { $c.licenceId = "$($o.licenceId)".Trim().ToLowerInvariant() }
         return ($c | ConvertTo-Json -Compress)
     }
     $o | ConvertTo-Json -Compress
@@ -292,6 +323,7 @@ function Get-SILicenceRequestStatus {
         'pending'   { "licence requested on {0}, waiting for Invardia (next check {1})" -f (& $when $s.requestedUtc), (& $when $s.nextPollUtc) }
         'approved'  { "licence installed{0}" -f $(if ($s.validTo) { ", valid until $($s.validTo)" } else { '' }) }
         'rejected'  { "the licence request was REJECTED on {0}{1}" -f (& $when $s.rejectedUtc), $(if ($s.reason) { ": $($s.reason)" } else { '' }) }
+        'current'   { "Invardia confirmed on {0} that the licence installed is the newest valid one{1} -- nothing to fetch" -f (& $when $s.lastCheckUtc), $(if ($s.validTo) { " (valid until $($s.validTo))" } else { '' }) }
         default     { if ($s.validTo) { "no request needed -- the licence is valid until $($s.validTo)" } else { 'no licence has been requested' } }
     }
     if ($s.lastError) { $summary += " (last problem: $($s.lastError))" }
@@ -403,7 +435,9 @@ function Invoke-SILicenceRequest {
           RetrySleep    { param($Seconds) }  the wait before a 503 / 429 knock or pull is asked again (framework
                         UPDATE-RETRY-AFTER-1, Invoke-SIInvardiaRetry; default Start-Sleep)          (optional)
         Returns @{ Status; Action; Message; Problems; State }.
-          Action: none | waiting | knocked | pending | installed | refused | rejected | invalid | network | error
+          Action: none | waiting | knocked | pending | installed | current | refused | rejected | invalid | network | error
+          current = Invardia answered the proven knock 200 { status: 'current', licenceId } naming the licence held here
+                    (framework LICENCE-REQUEST, LICENCE-REQ-CURRENT-1): licensed, nothing to fetch, no pull
     #>
     [CmdletBinding()]
     param(
@@ -441,6 +475,8 @@ function Invoke-SILicenceRequest {
         $now = ([datetime](& $nowF)).ToUniversalTime()
         $state = ConvertFrom-SILicenceRequestState -Json (& $Seams.ReadSecret $script:SILicenceRequestSecretState)
         $state.lastCheckUtc = $now
+        # 3.1.88: the licence a 'current' answer confirmed (read before this run's own licence read replaces state.licenceId)
+        $confirmedId = $(if ($state.status -eq 'current') { "$($state.licenceId)".Trim().ToLowerInvariant() } else { '' })
 
         # ---- the REAL tenant, from the identity's token. Unproven = nothing is sent. ----
         $tenant = $null
@@ -473,7 +509,7 @@ function Invoke-SILicenceRequest {
         $open = ($state.status -in @('requested', 'pending')) -and $state.requestId
 
         if (-not $need.Needed -and -not $open) {
-            if ($state.status -ne 'approved') { $state.status = 'none' }
+            if ($state.status -notin @('approved', 'current')) { $state.status = 'none' }
             $state.lastError = ''; $state.lastResult = $need.Reason
             & $save
             return (& $result 'none' ("no licence request needed: {0}" -f $need.Reason))
@@ -513,6 +549,31 @@ function Invoke-SILicenceRequest {
             $code = [int]$r.Status
             if ($code -in @(200, 201, 202)) {
                 $j = $null; try { $j = "$($r.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { }
+                # framework LICENCE-REQUEST, LICENCE-REQ-CURRENT-1 (2026-12-07): a proven knock whose licence is already the
+                # newest valid one is answered 200 { status: 'current', licenceId } with NO pull token -- licensed, nothing to
+                # do. Trusted ONLY when it names the licence held here; another id is one plain warning and handled as before.
+                $cur = Resolve-SILicenceCurrentAnswer -Answer $j -HeldLicenceId $cid
+                if ($cur.Kind -in @('current', 'mismatch')) {
+                    # 3.1.88 (framework LICENCE-REQUEST: "the product reads it as licensed, nothing to do: it keeps the licence it
+                    # holds and does not pull"): 200 current is NEVER an error and never a reason to knock again at once. The
+                    # licence on hand stays; nothing is pulled or installed (there is no pull token). An answer that names
+                    # another id (or none) changes nothing either -- it is said in one plain line, the held licence is kept.
+                    $pa = 0; [void][int]::TryParse("$($j.pollAfterSeconds)", [ref]$pa)
+                    $state.requestId = ''; $state.nextPollUtc = $null; $state.reason = ''; $state.rejectedUtc = $null; $state.lastError = ''
+                    # the next knock: not before Invardia's pollAfterSeconds and not within a day (CurrentHours) -- a held
+                    # licence that is current is not asked about on every run; a re-issue mark (supersededBy) still asks at once
+                    $state.nextKnockUtc = $now.AddSeconds([Math]::Max($(if ($pa -gt 0) { $pa } else { $script:SILicenceRequestPollSeconds }), $script:SILicenceRequestCurrentHours * 3600))
+                    if ("$cid".Trim()) {
+                        $state.status = 'current'; $state.licenceId = "$cid".Trim(); $state.lastResult = 'current'
+                        if ($cur.Kind -eq 'current') { & $log 'info' ("Invardia confirms the licence installed ({0}) is the newest valid one -- nothing to fetch" -f $cur.LicenceId) }
+                        else { & $log 'info' ("Invardia answered that the licence is current (it named '{0}'); the licence installed ({1}) is kept -- nothing to fetch" -f $(if ($cur.LicenceId) { $cur.LicenceId } else { 'none' }), "$cid".Trim()) }
+                        return 'current'
+                    }
+                    # nothing verified is held here: there is nothing to keep and nothing to pull -- said once, asked again later
+                    $state.status = 'none'; $state.lastResult = 'current answered, but no verified licence is held here'
+                    & $log 'info' ("Invardia answered that the licence is current, but this install holds no verified licence -- nothing to fetch; asked again after {0:yyyy-MM-dd HH:mm}Z" -f $state.nextKnockUtc)
+                    return 'none'
+                }
                 if (-not $j -or -not "$($j.pullToken)".Trim() -or -not "$($j.requestId)".Trim()) {
                     $state.lastError = 'Invardia accepted the request but sent no request id or pull token'
                     $state.nextKnockUtc = $now.AddSeconds($script:SILicenceRequestPollSeconds)
@@ -645,13 +706,23 @@ function Invoke-SILicenceRequest {
             & $save
             return (& $result 'rejected' ("the licence request was rejected{0}; not asked again before {1:yyyy-MM-dd} (setup/Request-SILicense.ps1 -Force asks now)" -f $(if ($state.reason) { ": $($state.reason)" } else { '' }), ([datetime]$state.rejectedUtc).AddDays($script:SILicenceRequestRejectDays)))
         }
-        if (-not $Force -and $action -ne 'reknock' -and $state.nextKnockUtc -and $now -lt [datetime]$state.nextKnockUtc) {
+        # 3.1.88 (framework LICENCE-REQUEST): Invardia confirmed the licence held here is current -- licensed, nothing to do until
+        # the wait ends. A re-issue mark (supersededBy) or another licence held here asks at once.
+        # review: the wait holds ONLY while the held licence is Valid -- Expired / Grace / NotYetValid (or anything else) asks at once
+        $heldId = if ($current -and [string]::Equals("$($current.Status)", 'Valid', [StringComparison]::Ordinal)) { "$($current.LicenseId)".Trim() } else { '' }
+        $confirmed = ($state.status -eq 'current' -and $heldId -and $confirmedId -and $heldId.ToLowerInvariant() -eq $confirmedId)
+        if (-not $Force -and $action -ne 'reknock' -and $confirmed -and -not $need.Superseded -and $state.nextKnockUtc -and $now -lt [datetime]$state.nextKnockUtc) {
+            $state.lastError = ''; $state.lastResult = 'current'
+            & $save
+            return (& $result 'current' ("Invardia confirmed the licence installed ({0}) is the newest valid one -- nothing to fetch; asked again after {1:yyyy-MM-dd HH:mm}Z" -f $heldId, $state.nextKnockUtc))
+        }
+        if (-not $Force -and $action -ne 'reknock' -and -not ($state.status -eq 'current' -and (-not $confirmed -or $need.Superseded)) -and $state.nextKnockUtc -and $now -lt [datetime]$state.nextKnockUtc) {
             & $save
             return (& $result 'waiting' ("not asking again before {0:yyyy-MM-dd HH:mm}Z{1}" -f $state.nextKnockUtc, $(if ($state.lastError) { " ($($state.lastError))" } else { '' })))
         }
         $why = if ($action -eq 'reknock') { 'the pull token expired or was not accepted' } else { $need.Reason }
         $k = & $knock $why
-        if ($need.Superseded -and $k -in @('knocked', 'approved-now')) { $state.supersededHandled = $sup }
+        if ($need.Superseded -and $k -in @('knocked', 'approved-now', 'current')) { $state.supersededHandled = $sup }
         if ($k -eq 'approved-now') { $k = & $pull; if ($k -eq 'reknock') { $k = 'error'; $state.lastError = 'the new pull token was not accepted' } }
         & $save
         return (& $result $k $(if ($state.lastError) { $state.lastError } else { (Get-SILicenceRequestStatus -Json (ConvertTo-SILicenceRequestStateJson -State $state)).Summary }))

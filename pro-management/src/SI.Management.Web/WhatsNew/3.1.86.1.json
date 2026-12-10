@@ -1,0 +1,13 @@
+{
+  "version": "3.1.86.1",
+  "date": "2026-12-08",
+  "type": "security",
+  "summary": "Microsoft .NET 10.0.16 for every installation.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Microsoft .NET 10.0.16 on every installation",
+      "text": "Every installation moved to Microsoft .NET 10.0.16 and SDK 10.0.405 (released 2026-12-08) on the code version it runs; nothing for you to do."
+    }
+  ]
+}

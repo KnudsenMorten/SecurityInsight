@@ -25,7 +25,7 @@
 #>
 
 $script:SIDataPausedBuild = @{ WaitSeconds = 300; PollSeconds = 10; Job = 'caj-si-index-build'; UpdaterJob = 'caj-si-updater'; ArmApi = '2025-07-01'
-                               Tables = @('sidata.*'); ClearMark = 'SI_IndexBuild.Clear'; IndexJobRunLimit = 86400
+                               Tables = @('sidata.*'); ClearMark = 'SI_IndexBuild.Clear'; IndexJobRunLimit = 604800
                                # (review round 2) the job's last answer 'failed' this recently = not asked again yet
                                FailedRetryMinutes = 30 }
 

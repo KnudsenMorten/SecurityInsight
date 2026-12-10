@@ -326,7 +326,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.85'
+$__siLauncherVersion = '3.1.89'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -9694,7 +9694,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |    $st['Exchange'] = $null
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd73ab0b76253a32ff0aff27a62ef8045fbad6051e2c775e488352c72e7d007b8'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a93415711e2a6ff22b46075c485125a1f3e7d8f7240f7d479005b0a0ed3fa6'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- UPDATES FROM INVARDIA (#240). The client side of Invardia's frozen update contract v1 (owner
@@ -9803,10 +9803,26 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd73ab0
 |
 |function New-SIInvardiaManifestBody {
 |    <# PURE. The pull's JSON body: { kind, licence, ring } -- the licence is the licence FILE TEXT, as installed; the ring is
-|       this environment's own (UPDATE-1.7: SI decides the ring; Invardia answers 422 without it). #>
+|       this environment's own (UPDATE-1.7: SI decides the ring; Invardia answers 422 without it).
+|       -RunningVersion (3.1.86, SEC-LANE-1 G8 for installs): the code version this install RUNS, sent as runningVersion -- only
+|       for kind code, only a release version (x.y.z or x.y.z.n), only when the caller passes it (Test-SIInvardiaSendRunningVersion:
+|       SI_UPDATER_SEND_RUNNING_VERSION, default ON since 3.1.87 -- framework IMAGE-PATCH-FOR-RUNNING-CODE-1 names the field
+|       and Invardia confirmed its manifest side serves it; 'off' turns it off). Not given = the body is exactly
+|       { kind, licence, ring } as before. #>
 |    param([Parameter(Mandatory)][ValidateSet('code', 'templates')][string]$Kind, [Parameter(Mandatory)][string]$Licence,
-|          [Parameter(Mandatory)][ValidateRange(0, 3)][int]$Ring)
-|    ([ordered]@{ kind = $Kind; licence = $Licence; ring = $Ring }) | ConvertTo-Json -Compress
+|          [Parameter(Mandatory)][ValidateRange(0, 3)][int]$Ring, [AllowEmptyString()][string]$RunningVersion = '')
+|    $b = [ordered]@{ kind = $Kind; licence = $Licence; ring = $Ring }
+|    $rv = "$RunningVersion".Trim()
+|    if ($Kind -eq 'code' -and $rv -match '^\d{1,12}(\.\d{1,12}){2,3}$') { $b['runningVersion'] = $rv }
+|    $b | ConvertTo-Json -Compress
+|}
+|
+|function Test-SIInvardiaSendRunningVersion {
+|    <# PURE. Does the manifest pull carry runningVersion? -Value: SI_UPDATER_SEND_RUNNING_VERSION; off / 0 / false / no = NO,
+|       anything else (absent included) = YES -- default ON since 3.1.87 (framework IMAGE-PATCH-FOR-RUNNING-CODE-1; Invardia
+|       confirmed its manifest side serves it). #>
+|    param([AllowNull()][AllowEmptyString()][string]$Value)
+|    -not ("$Value".Trim().ToLowerInvariant() -in @('off', '0', 'false', 'no'))
 |}
 |
 |function ConvertTo-SIInvardiaPullRing {
@@ -10263,7 +10279,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd73ab0
 |        # 503 / 429: asked again after Retry-After (up to 120 s, 30 s without one; above 120 s or unreadable: given up -- the next scheduled check
 |        # applies), at most -MaxAttempts; then the last answer decides below exactly as before. The pull is a READ -- Invardia
 |        # changes nothing for it -- so asking again doubles nothing.
-|        $body0 = New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN
+|        # the running code version goes unless SI_UPDATER_SEND_RUNNING_VERSION is off (default ON since 3.1.87; -Seams.SendRunningVersion: tests)
+|        $sendRv = if ($Seams.Contains('SendRunningVersion')) { [bool](& $Seams.SendRunningVersion) } else { Test-SIInvardiaSendRunningVersion -Value $env:SI_UPDATER_SEND_RUNNING_VERSION }
+|        $body0 = New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN -RunningVersion $(if ($sendRv) { $RunningVersion } else { '' })
 |        $onWait = { param($st, $s, $n) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog ("{0} manifest: Invardia answered {1} -- asked again in {2} s (attempt {3} of {4})" -f $Kind, $st, $s, ($n + 1), $MaxAttempts) } }
 |        $r = Invoke-SIInvardiaRetry -Call { & $http $ManifestUri $body0 $key $KeyHeader $iid } -Sleep $Seams['RetrySleep'] -OnWait $onWait -MaxAttempts $MaxAttempts
 |        $code = [int]$r.Status
@@ -11467,6 +11485,29 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd73ab0
 |    if ("$Sha256".Trim()) { $b['sha256'] = "$Sha256".Trim().ToLowerInvariant() }
 |    [pscustomobject]@{ Method = 'POST'; Uri = ('{0}/api/releases/{1}/community' -f $base, $script:SIInvardiaUpdateProduct)
 |                       ContentType = 'application/json'; Headers = $h; Body = ($b | ConvertTo-Json -Compress) }
+|}
+|
+|function Get-SIInvardiaCommunityPatchVerdict {
+|    <#
+|        PURE. COMMUNITY-IMAGE-PATCH-2 (the product dispatches and registers Community <base>.N; Invardia judges the patch): Invardia's
+|        verdict on what an image-only Pro patch <base>.N means for Community, from its state of that version (-State: the answer
+|        of GET /api/releases/securityinsight/state?kind=code&version=<base>.N, an object or its JSON text):
+|          version.imagePatch.community 'changed' / 'unchanged' (wins), else version.communityUnaffected true -> 'unchanged',
+|          false -> 'changed'; anything else (absent, null, another word, no state) -> '' = not judged yet.
+|        'unchanged' = Community stays level on <base> (point 6); 'changed' = Community must reach <base>.N (SI's step);
+|        '' = Community is held to <base>.
+|    #>
+|    param([AllowNull()]$State)
+|    $j = $State
+|    if ($j -is [string]) { $j = $null; if ("$State".Trim()) { try { $j = "$State" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } } }
+|    if (-not $j -or -not $j.PSObject.Properties['version'] -or -not $j.version) { return '' }
+|    $v = $j.version
+|    if ($v.PSObject.Properties['imagePatch'] -and $v.imagePatch -and $v.imagePatch.PSObject.Properties['community']) {
+|        $c = "$($v.imagePatch.community)".Trim().ToLowerInvariant()
+|        if ($c -in 'changed', 'unchanged') { return $c }
+|    }
+|    if ($v.PSObject.Properties['communityUnaffected'] -and $v.communityUnaffected -is [bool]) { if ($v.communityUnaffected) { return 'unchanged' } else { return 'changed' } }
+|    ''
 |}
 |
 |function Get-SIInvardiaNotApproved {

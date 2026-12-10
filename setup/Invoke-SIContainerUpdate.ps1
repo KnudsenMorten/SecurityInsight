@@ -663,6 +663,11 @@ function Invoke-SIUpdateUpdaterSize {
                     # the size below is worked out on the job as it is now
                     $g = & $rest 'GET' $uri $null 'https://management.azure.com' @{}
                     if ($g -and [int]$g.Status -eq 200) { $job = [string]$g.Body | ConvertFrom-Json; $first = @($job.properties.template.containers | Where-Object { $_ }) | Select-Object -First 1 }
+                    # #1618 (framework JOB-RUN-LIMIT): READ BACK -- the job as Azure has it now carries the limit written
+                    if ($rl.Ok) {
+                        $rtBack = 0; try { $rtBack = [int]"$($job.properties.configuration.replicaTimeout)" } catch { $rtBack = 0 }
+                        if ($rtBack -lt [int]$rl.ReplicaTimeout) { Warn ("updater run limit: {0} reads back {1} s after the raise to {2} s -- the next update tries again" -f $name, $rtBack, $rl.ReplicaTimeout) }
+                    }
                 }
             }
         }

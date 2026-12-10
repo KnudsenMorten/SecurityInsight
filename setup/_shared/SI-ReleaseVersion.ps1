@@ -18,7 +18,7 @@
       * every compare is numeric per part, 64-bit, a missing part = 0 -- the rule of every compare SI uses (the updater,
         the run gate, the Invardia manifest, the Community channel, the telemetry's fixedIn): 3.0.1 > 3.0.0.202610272235.
     PURE except Resolve-SIReleaseVersion (reads the state), Save-SIReleaseVersionRegistered (writes it) and
-    Invoke-SICommunityPublishDispatch (never dispatches: COMMUNITY-IMAGE-PATCH-1). PS 5.1 and 7.
+    Invoke-SICommunityPublishDispatch (never dispatches itself: COMMUNITY-IMAGE-PATCH-2 names the step). PS 5.1 and 7.
 #>
 
 function ConvertTo-SIReleaseVersionParts {
@@ -180,30 +180,31 @@ function Save-SIReleaseVersionRegistered {
 
 function Get-SICommunityPublishDispatch {
     <#
-        PURE. #1265 (a) made a four-part version's tag start the shared publish workflow by hand (its tag trigger is X.Y.Z
-        only). SUPERSEDED by COMMUNITY-IMAGE-PATCH-1 (Invardia, interim rule for all products, 2026-11-28): a four-part
-        version is an image-only patch, its commit carries its fromVersion's code VERSION, and the approval-gated publish
-        publishes exactly the approved commit -- so that publish would be refused. NO four-part version is ever dispatched,
-        nor named as a command to run; Community takes the new base image with the next code release. Returns @{ Needed
-        ($false, always); Tag; Args (@()); Command (''); Api ($null); Why }. A 3-part version: the tag push publishes it.
-        -TagTriggerFourPart is still taken (callers pass it) and changes nothing.
+        PURE. COMMUNITY-IMAGE-PATCH-2 (owner 2026-12-07, replaces the interim -1) + PUBLISH-DISPATCH-1 point 3: a four-part
+        version is an image-only patch, and it IS published to Community -- after the Pro ring 0/1 proof, ONE publish-release
+        dispatch with the four-part version, sent by the image-patch Community step (setup\Release-SIImagePatch.ps1
+        -CommunityPatch <v>, through the one shared client), followed by the zip check and the register. This helper never
+        dispatches itself: it names that step. Returns @{ Needed ($true for a four-part version); Tag; Args (@()); Command (the
+        step to run, '' when none); Api ($null -- never a direct API call); Why }. A three-part version: its Community
+        publish is the release's own dispatch (Needed $false here). -TagTriggerFourPart is still taken and changes nothing.
     #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Version, [string]$Repo = 'KnudsenMorten/AutomateIT', [string]$Solution = 'SecurityInsight', [switch]$TagTriggerFourPart)
     $v = "$Version".Trim()
     $tag = '{0}-v{1}' -f $Solution, $v
-    $why = if ($v -notmatch '^\d{1,6}(\.\d{1,12}){3}$') { '{0} is not a 4-part version -- the tag push starts the publish workflow' -f $v }
-           else { 'Community does not take image-only patch {0}; it gets the new base image with the next code release (COMMUNITY-IMAGE-PATCH-1)' -f $v }
-    [pscustomobject]@{ Needed = $false; Tag = $tag; Args = @(); Command = ''; Api = $null; Why = $why }
+    if ($v -notmatch '^\d{1,6}(\.\d{1,12}){3}$') { return [pscustomobject]@{ Needed = $false; Tag = $tag; Args = @(); Command = ''; Api = $null; Why = ('{0} is not a 4-part version -- its Community publish is the release''s own publish-release dispatch' -f $v) } }
+    $cmd = 'setup\Release-SIImagePatch.ps1 -CommunityPatch {0} -Apply' -f $v
+    [pscustomobject]@{ Needed = $true; Tag = $tag; Args = @(); Command = $cmd; Api = $null
+        Why = ('image-only patch {0} goes to Community after the Pro ring 0/1 proof: {1} sends its ONE publish-release dispatch, checks the zip and registers it (COMMUNITY-IMAGE-PATCH-2)' -f $v, $cmd) }
 }
 
 function Invoke-SICommunityPublishDispatch {
     <#
-        COMMUNITY-IMAGE-PATCH-1 (Invardia, interim rule for all products, 2026-11-28): NEVER dispatches. A four-part version
-        (an image-only patch) gets no Community publish -- Line names the rule; any other version needs none (Line ''). -Gh,
-        -Api, -Repo and -TagTriggerFourPart are still taken (callers pass them) and are never called. Returns @{ Needed
-        ($false); Dispatched ($false); Command (''); Line }. Never throws.
+        COMMUNITY-IMAGE-PATCH-2: never dispatches itself -- a four-part version's ONE publish-release dispatch is sent by the
+        image-patch Community step after the Pro ring 0/1 proof; Line names that step (Needed $true), any other version needs
+        nothing here (Line ''). -Gh, -Api, -Repo and -TagTriggerFourPart are still taken (callers pass them) and are never
+        called. Returns @{ Needed; Dispatched ($false); Command; Line }. Never throws.
     #>
     param([Parameter(Mandatory)][string]$Version, [scriptblock]$Gh, [string]$Repo = 'KnudsenMorten/AutomateIT', [scriptblock]$Api, [switch]$TagTriggerFourPart)
     $d = Get-SICommunityPublishDispatch -Version $Version -Repo $Repo
-    [pscustomobject]@{ Needed = $false; Dispatched = $false; Command = ''; Line = $(if ("$Version".Trim() -match '^\d{1,6}(\.\d{1,12}){3}$') { $d.Why } else { '' }) }
+    [pscustomobject]@{ Needed = [bool]$d.Needed; Dispatched = $false; Command = $d.Command; Line = $(if ($d.Needed) { $d.Why } else { '' }) }
 }

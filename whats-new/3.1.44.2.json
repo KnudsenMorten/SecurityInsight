@@ -2,7 +2,7 @@
   "version": "3.1.44.2",
   "date": "2026-11-24",
   "type": "fix-only",
-  "summary": "The finding history writes only what changed; bundled applications get their own tasks; disabled service principals are handled like disabled users.",
+  "summary": "The finding history writes only what changed, and bundled applications get their own tasks.",
   "new": [],
   "fixes": [
     {

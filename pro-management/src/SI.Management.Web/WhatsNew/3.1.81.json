@@ -2,7 +2,7 @@
   "version": "3.1.81",
   "date": "2026-12-04",
   "type": "feature",
-  "summary": "Get Started now leads the menu with a count of open steps, a new Read only support level, a faster data sync, and correct asset counts after a dropped database connection.",
+  "summary": "Get Started leads the menu, a new Read only support level, and a faster data sync.",
   "new": [
     {
       "title": "Get Started first in the menu",
@@ -20,7 +20,7 @@
   "fixes": [
     {
       "title": "Faster data sync, same rows",
-      "text": "The data sync pauses between batches mainly while people may be using the web app, builds summary groups in full and repeats less work. The rows are the same. The first data sync after the update takes longer once."
+      "text": "The data sync pauses between batches mainly while people may be using the web app, builds summary groups in full and repeats less work, with the same rows. The first data sync after the update takes longer once."
     },
     {
       "title": "Correct asset counts after a dropped connection",

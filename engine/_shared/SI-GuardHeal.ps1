@@ -498,7 +498,7 @@ function Send-SIGuardClear {
                 $ctx = if ($TelemetryContext) { $TelemetryContext } else { Get-SITelemetryContext }
                 # Invardia's receiver does not take 'cleared' yet (2026-10-17): with SI_Uplink_SendGuardHealOutcomes off (the
                 # default) the clear is recorded here and NOT reported -- TelemetryState 'off', never sent later in a burst
-                $healOn = (Get-Command -Name Resolve-SIGuardHealOutcomesSwitch -ErrorAction SilentlyContinue) -and (Resolve-SIGuardHealOutcomesSwitch -Ring $ctx.Ring -Globals $Globals).On
+                $healOn = (Get-Command -Name Resolve-SIGuardHealOutcomesSwitch -ErrorAction SilentlyContinue) -and (Resolve-SIGuardHealOutcomesSwitch -Ring $ctx.Ring -Globals $Globals -RingUnknownOn:([string]$ctx.Mode -eq 'identified')).On
                 if (-not $healOn) { $telState = 'off' }
                 else {
                 $rec = New-SIGuardClearTelemetryRecord -GuardId $GuardId -Context $ctx -How $How -NowUtc $nowUtc -Job $job -Area ([string]$def.area) -Text $text

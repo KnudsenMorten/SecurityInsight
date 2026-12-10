@@ -44,18 +44,59 @@ function Get-SISetupUplinkState {
     MaxMissingIds = 200; MaxSteps = 100
     # #1569: the Get Started steps (getStarted[]) -- the heartbeat's setup steps (SI-SetupSteps.ps1, the same checks) by the
     # catalog's step ids. Invardia refuses the WHOLE setup report for a step id its closed list does not hold yet, and its list
-    # is filled from the release hand-over (setup-catalog.json) only when it imports it. REMOVE-ME: $true once Invardia says
-    # its import holds SI's steps (its data/setup/securityinsight.json); until then the report goes without GetStarted. The
-    # ONLY place to change. A refused report is sent again with the minimum controls only (SI-TelemetrySend.ps1).
-    SendGetStarted = $false
+    # is filled from the release hand-over (setup-catalog.json) only when it imports it. ON since 3.1.87 (#1624): Invardia
+    # confirmed its import holds SI's steps (its data/setup/securityinsight.json). $false (the ONLY place) = the report goes
+    # without GetStarted. A refused report is sent again with the minimum controls only (SI-TelemetrySend.ps1).
+    SendGetStarted = $true
     # #1569 (3.1.83 review, auto-decision (b)): Permissions + MissingIds are HELD. Built from the run-end self-check of
     # WHICHEVER engine ends first, the numbers described one arbitrary identity, not the install. Decided: the setup report
     # moves into the heartbeat job (daily) and Permissions are aggregated there from every engine's recorded check, newest per
-    # identity -- not built in 3.1.83. REMOVE-ME when that aggregate is built: $true. The ONLY place to change.
-    SendPermissions = $false
+    # identity -- not built in 3.1.83. #1624 (owner 2026-12-08 "health telemetry must be on acrosss all solutions"): the
+    # aggregate is BUILT -- every engine's newest run-end check (SI_RunHealth_CL PermissionGaps, last PermissionDays days),
+    # newest per identity (ConvertTo-SISetupPermissionsFromRuns) -- so ON. $false (the ONLY place) = no Permissions /
+    # MissingIds. Invardia's setup.ts takes both (Permissions { expected, missing, extra? }, MissingIds PERMISSION_ID).
+    SendPermissions = $true
+    # #1624: how far back an engine's run-end check counts (framework UPLINK-SETUP 2026-12-08: never more than 8 days)
+    PermissionDays = 8
     # #1569 (8): the fixed MissingIds for the Pro database items that are not a role (setup.ts PERMISSION_ID)
     PermissionFixedIds = @{ connection = 'sql-connection'; 'sign-in' = 'sql-sign-in' }
     StepStates  = @{ ok = 'done'; missing = 'open'; 'n/a' = 'skipped' }
+    # #1618 (3.1.86, framework UPLINK-SETUP UNKNOWN-NOT-GREEN): the setup report is built from the HALF-HOURLY HEARTBEAT's own
+    # reads (Get-SISetupControlStatesFromHeartbeat) and sent by the heartbeat job once per UTC day; this cfg.InstallState row
+    # holds { day, sentUtc, by } of the last report taken, so the run-end path and the heartbeat never send two on one day.
+    DayRow      = 'SetupReport'
+    # framework UPLINK-SETUP: mail-sender may carry the value 'off' (no mail on purpose / not set up) for every product, whatever
+    # the closed list's enum says -- Invardia's validator takes exactly this one extra value (setup.ts MAIL_SENDER_OFF)
+    MailOffControl = 'mail-sender'; MailOffValue = 'off'
+    # identity-permissions: the heartbeat's Warnings codes that say SecurityInsight's identity is refused (SI-HeartbeatFields.ps1
+    # WarningCodes GraphPermission / DefenderPermission / AzurePermission / ScoresPermission)
+    PermissionWarnings = @('si-perm-1001', 'si-perm-1002', 'si-perm-1003', 'si-perm-1004')
+    # sources-returned-rows: the data sources every install reads (Sources; logAnalytics is la-ingestion), each must have
+    # answered within SourceMaxHours with no error class. Defender for Cloud is not one of them (optional per subscription:
+    # absent = complete, never wrong -- owner rule); a source of this list that is absent from Sources never answered in 8 days
+    ExpectedSources = @('defender', 'graph', 'azure', 'exposureGraph')
+    # identity-permissions (framework UPLINK-SETUP 2026-12-08): a job's last good run counts within 2x its schedule interval,
+    # never more than 8 days -- the collections run with the daily pipeline: 48 h
+    PermissionWindowHours = 48
+    SourceMaxHours  = 36
+    # run-limits (framework JOB-RUN-LIMIT 12.24, Invardia decision 2026-12-08): EVERY SecurityInsight Container Apps job carries
+    # Azure's 7-day run limit (the updater, the database init, the index build and the support SQL job included -- raised by the
+    # update, read back); a job below it = wrong, named. THE TIMER EXCEPTION: a job on a fixed short timer (<= 1 h) that does no
+    # customer-data processing keeps a limit under its interval and reports a stopped run -- they count as ok
+    # (TimerJobs = Get-SITimerJobNames, container/_shared/SI-ContainerConfig.ps1). Not an install's job at all: the image patch
+    # job (Invardia's resource group) and the sizing probe (a name, never a job) -- never judged.
+    RunLimitSec     = 604800
+    JobPrefix       = 'caj-si-'
+    TimerJobs       = @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check')
+    OwnLimitJobs    = @('caj-si-image-patch', 'caj-si-sizing-probe')
+    # #1618 reasonClass (Invardia 2026-12-08, closed list): why a control is 'unknown'. >>> THE SWITCH SendReasonClass: ON since
+    # 3.1.87 -- Invardia confirmed its schema takes the key. The ONLY place to change. $false = built and logged, never sent.
+    ReasonClasses   = @('no-access', 'not-applicable', 'not-run-yet', 'read-failed', 'not-measured')
+    SendReasonClass = $true
+    # backup-configured: the daily configuration backup job and how old its last good run may be
+    BackupJob       = 'caj-si-config-backup'
+    BackupMaxDays   = 2
+    LastRunResults  = @{ complete = 'ok'; failed = 'wrong'; partial = 'wrong'; cancelled = 'wrong' }
 } }    , $script:SISetupUplink
 }
 $script:SISetupUplink = $null; $null = Get-SISetupUplinkState
@@ -164,6 +205,270 @@ function Get-SISetupControlStates {
     $s
 }
 
+function Get-SISetupWireValue {
+    <# PURE. A key of a heartbeat block (a dictionary or an object), or $null. #>
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) { if ($Object.Contains($Name)) { return $Object[$Name] }; return $null }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($p) { $p.Value } else { $null }
+}
+
+function ConvertTo-SISetupUtc {
+    <# PURE. A time (a [datetime] or ISO text) as UTC [datetime], or $null. #>
+    param($Value)
+    if ($null -eq $Value -or $Value -is [DBNull]) { return $null }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$d)) { return $d }
+    $null
+}
+
+function Get-SISetupControlStatesFromHeartbeat {
+    <#
+        PURE (#1618, 3.1.86; framework UPLINK-SETUP, UNKNOWN-NOT-GREEN: "the fix for an unknown is a real check in the product,
+        never a guessed ok"). The ten critical onboarding controls from what THIS heartbeat already read -- no new right, no new
+        Azure call. -Wire: the heartbeat record with its fields (New-SIHeartbeatFields: Mail, Warnings, LastRun, Sources, Jobs,
+        Collections), taken BEFORE the size limit drops a field. -Facts (the tick's own reads, all optional):
+          ArmJobs        the install's Container Apps jobs (ConvertFrom-SIHeartbeatArmJob: Name, ReplicaTimeoutSec) -- $null = not read
+          CfgRead        'ok' | 'failed' -- the heartbeat's read of its Pro database (the settings database); '' = no database
+          MailMode / MailSender   SI_Mail_Mode and the one sender (Resolve-SIHeartbeatMailSender)
+          AlertRecipients the number of guard mail recipients (SI_GuardMail_To, MailTo, the Pro SuperAdmins' addresses); $null = not read
+          CiStatus       sidata.CiBuildState LastBuildStatus when Collections did not carry ciBuild ($null = not read)
+        Returns id -> @{ State; Value?; Note }. Note is the plain reason (for the job's log and the tests): 'cannot tell: <why>'
+        for every 'unknown'. Invardia's control item is CLOSED ({ id, state, value, sinceUtc }) -- the Note is never sent.
+          mail-sender           the newest send after the newest failure = ok; a failure as new or newer = wrong; no mode, no sender
+                                and never sent (or SI_Mail_Mode none) = unknown + value 'off' (framework: neutral)
+          alert-recipients      at least one guard mail recipient = ok; none = missing
+          identity-permissions  Warnings carries si-perm-1001..1004 = wrong; else every collection's last good run within 48 h
+                                (2x its daily interval) = ok; never ran / older = unknown (not-run-yet / not-measured)
+          sql-reachable         the heartbeat read its Pro database = ok; the read failed = wrong
+          last-pipeline-run     LastRun.result complete = ok; failed / partial / cancelled = wrong
+          last-ci-build         ciBuild complete (CiBuildState ok) = ok; failed / partial = wrong
+          la-ingestion          Sources logAnalytics answered with its lag = ok; an error class = wrong
+          sources-returned-rows every expected source answered within 36 h with no error class = ok; else wrong
+          run-limits            every SecurityInsight job carries 604 800 s (JOB-RUN-LIMIT) = ok; any below it = wrong (named)
+          backup-configured     caj-si-config-backup missing = missing; its last run succeeded within 2 days = ok; else wrong
+    #>
+    param([Parameter(Mandatory)]$Wire, [System.Collections.IDictionary]$Facts = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
+    $st = Get-SISetupUplinkState
+    $now = $NowUtc.ToUniversalTime()
+    $fact = { param($n) if ($Facts -and $Facts.Contains($n)) { $Facts[$n] } else { $null } }
+    $g = { param($o, $n) Get-SISetupWireValue -Object $o -Name $n }
+    $s = @{}
+    $set = { param($id, $state, $note, $value, $class) $h = @{ State = $state; Note = "$note" }; if ($null -ne $value) { $h.Value = $value }; if ($class) { $h.ReasonClass = $class }; $s[$id] = $h }
+    $cant = { param($id, $why, $class) & $set $id 'unknown' ('cannot tell: ' + $why) $null $class }
+
+    # mail-sender -- Mail (Get-SIHeartbeatMail) + SI_Mail_Mode / the one sender
+    $mail = & $g $Wire 'Mail'
+    $mode = "$(& $fact 'MailMode')".Trim(); $sender = "$(& $fact 'MailSender')".Trim()
+    $sent = ConvertTo-SISetupUtc (& $g $mail 'lastSentUtc'); $failed = ConvertTo-SISetupUtc (& $g $mail 'lastFailedUtc')
+    $wireMode = "$(& $g $mail 'mode')".Trim(); $wireSender = "$(& $g $mail 'sender')".Trim()
+    if ($mode -ieq 'none') { & $set 'mail-sender' 'unknown' 'mail is switched off on purpose (SI_Mail_Mode none) -- reported as off' $st.MailOffValue 'not-applicable' }
+    elseif ($sent -and (-not $failed -or $sent -gt $failed)) { & $set 'mail-sender' 'ok' 'the newest mail went out after the newest failure' $null }
+    elseif ($failed) { & $set 'mail-sender' 'wrong' 'the newest mail send failed and none went out since' $null }
+    elseif (-not $mode -and -not $sender -and -not $wireMode -and -not $wireSender) { & $set 'mail-sender' 'unknown' 'no mail mode, no sender and never sent -- mail is not set up, reported as off' $st.MailOffValue 'not-applicable' }
+    elseif ($null -eq $mail) { & $cant 'mail-sender' 'the heartbeat carried no Mail block (switched off or not readable)' 'read-failed' }
+    else { & $cant 'mail-sender' 'mail is set up but no mail has been sent or has failed yet' 'not-run-yet' }
+
+    # alert-recipients -- the guard mail recipients (Get-SIGuardMailRecipients' order: SI_GuardMail_To, MailTo, SuperAdmins)
+    $rc = & $fact 'AlertRecipients'
+    if ($null -eq $rc) { & $cant 'alert-recipients' 'the recipient settings could not be read' 'read-failed' }
+    elseif ([int]$rc -gt 0) { & $set 'alert-recipients' 'ok' ('{0} guard mail recipient(s)' -f [int]$rc) $null }
+    else { & $set 'alert-recipients' 'missing' 'no SI_GuardMail_To, no MailTo and no SuperAdmin with a mail address' $null }
+
+    # identity-permissions (framework UPLINK-SETUP, Invardia 1.0.1672): judged per job by its last good run within 2x that job's
+    # schedule interval (never more than 8 days); a job that never ran = unknown; a run refused on permissions = wrong. The
+    # refusals: this tick's Warnings (si-perm-1001..1004, read from run health NOW -- an EMPTY Warnings is a read); the last good
+    # run of each job: the collections' sources (Sources lastGoodUtc, the same tick's read) within PermissionWindowHours
+    $warnP = $Wire.PSObject.Properties['Warnings']
+    if (-not $warnP -or $null -eq $warnP.Value) { & $cant 'identity-permissions' 'the heartbeat carried no Warnings block (switched off or not readable)' 'read-failed' }
+    else {
+        $codes = @(@($warnP.Value) | Where-Object { $_ } | ForEach-Object { [string](& $g $_ 'code') })
+        $hit = @($codes | Where-Object { $st.PermissionWarnings -contains $_ })
+        if ($hit.Count) { & $set 'identity-permissions' 'wrong' ('refused: ' + (($hit | Sort-Object -Unique) -join ', ')) $null }
+        else {
+            $ps = @{}; foreach ($x in @(@(& $g $Wire 'Sources') | Where-Object { $_ })) { $ps[[string](& $g $x 'source')] = $x }
+            $never = New-Object System.Collections.Generic.List[string]; $old = New-Object System.Collections.Generic.List[string]
+            foreach ($n in $st.ExpectedSources) {
+                $t = ConvertTo-SISetupUtc (& $g $ps[$n] 'lastGoodUtc')
+                if (-not $t) { $never.Add($n) } elseif (($now - $t).TotalHours -gt [double]$st.PermissionWindowHours) { $old.Add($n) }
+            }
+            if (-not $ps.Count) { & $cant 'identity-permissions' 'no run-health read this tick to judge the jobs by (Sources not carried)' 'read-failed' }
+            elseif ($never.Count) { & $cant 'identity-permissions' ('no good run yet of: ' + ($never -join ', ')) 'not-run-yet' }
+            elseif ($old.Count) { & $cant 'identity-permissions' ('no good run within {0} h (2x the daily schedule) of: {1}' -f $st.PermissionWindowHours, ($old -join ', ')) 'not-measured' }
+            else { & $set 'identity-permissions' 'ok' ('no permission refusal; every collection ran well within {0} h' -f $st.PermissionWindowHours) $null }
+        }
+    }
+
+    # sql-reachable -- the heartbeat's own read of its Pro database
+    switch ("$(& $fact 'CfgRead')") {
+        'ok'     { & $set 'sql-reachable' 'ok' 'the heartbeat read its Pro database' $null }
+        'failed' { & $set 'sql-reachable' 'wrong' 'the heartbeat could not read its Pro database' $null }
+        default  { & $cant 'sql-reachable' 'the heartbeat has no Pro database connection to try' 'not-measured' }
+    }
+
+    # last-pipeline-run -- LastRun (the last FINISHED run)
+    $lr = & $g $Wire 'LastRun'
+    $res = "$(& $g $lr 'result')".Trim().ToLowerInvariant()
+    if ($null -eq $lr) { & $cant 'last-pipeline-run' 'no finished pipeline run is recorded yet (or LastRun is switched off)' 'not-run-yet' }
+    elseif ($st.LastRunResults.ContainsKey($res)) { & $set 'last-pipeline-run' $st.LastRunResults[$res] ('the last finished run: ' + $res) $null }
+    else { & $cant 'last-pipeline-run' 'the last run''s result is not one SecurityInsight knows' 'read-failed' }
+
+    # last-ci-build -- Collections ciBuild, else sidata.CiBuildState read directly
+    $ci = @(@(& $g $Wire 'Collections') | Where-Object { $_ -and [string](& $g $_ 'kind') -eq 'ciBuild' })[0]
+    $ciState = if ($ci) { "$(& $g $ci 'state')" } else { switch ("$(& $fact 'CiStatus')".Trim().ToLowerInvariant()) { 'ok' { 'complete' } 'failed' { 'failed' } 'partial' { 'partial' } 'running' { 'running' } '' { '' } default { 'never' } } }
+    switch ($ciState) {
+        'complete' { & $set 'last-ci-build' 'ok' 'the last CI build completed' $null }
+        'failed'   { & $set 'last-ci-build' 'wrong' 'the last CI build failed or was stopped' $null }
+        'partial'  { & $set 'last-ci-build' 'wrong' 'the last CI build did not reach every CI' $null }
+        'running'  { & $cant 'last-ci-build' 'a CI build runs now' 'not-run-yet' }
+        'never'    { & $cant 'last-ci-build' 'no CI build is recorded yet' 'not-run-yet' }
+        default    { & $cant 'last-ci-build' 'the CI build state could not be read' 'read-failed' }
+    }
+
+    # la-ingestion + sources-returned-rows -- Sources (run health, ONE Log Analytics query)
+    $srcs = @(@(& $g $Wire 'Sources') | Where-Object { $_ })
+    $bySrc = @{}; foreach ($x in $srcs) { $bySrc[[string](& $g $x 'source')] = $x }
+    $la = $bySrc['logAnalytics']
+    if (-not $srcs.Count -or -not $la) { & $cant 'la-ingestion' 'the run-health query did not run (Sources not carried)' 'read-failed'; & $cant 'sources-returned-rows' 'the run-health query did not run (Sources not carried)' 'read-failed' }
+    elseif ("$(& $g $la 'lastErrorCode')".Trim()) {
+        & $set 'la-ingestion' 'wrong' ('the run-health query failed: ' + (& $g $la 'lastErrorCode')) $null
+        & $cant 'sources-returned-rows' 'the run-health query failed, so no source can be judged' 'read-failed'
+    } else {
+        if ($null -ne (& $g $la 'lagMin')) { & $set 'la-ingestion' 'ok' ('ingestion lag {0} min' -f (& $g $la 'lagMin')) $null }
+        else { & $cant 'la-ingestion' 'no run-health row of the last 6 hours to measure the ingestion by' 'not-measured' }
+        $bad = New-Object System.Collections.Generic.List[string]
+        foreach ($n in $st.ExpectedSources) {
+            $x = $bySrc[$n]
+            if (-not $x) { $bad.Add("$n (no good read in 8 days)"); continue }
+            if ("$(& $g $x 'lastErrorCode')".Trim()) { $bad.Add(('{0} ({1})' -f $n, (& $g $x 'lastErrorCode'))); continue }
+            $t = ConvertTo-SISetupUtc (& $g $x 'lastGoodUtc')
+            if (-not $t -or ($now - $t).TotalHours -gt [double]$st.SourceMaxHours) { $bad.Add(('{0} (no good read in {1} h)' -f $n, $st.SourceMaxHours)) }
+        }
+        if ($bad.Count) { & $set 'sources-returned-rows' 'wrong' ('not answered: ' + ($bad -join ', ')) $null }
+        else { & $set 'sources-returned-rows' 'ok' ('every source answered within {0} h' -f $st.SourceMaxHours) $null }
+    }
+
+    # run-limits (JOB-RUN-LIMIT) + backup-configured -- the job list the heartbeat read (ONE ARM list, already made)
+    $arm = & $fact 'ArmJobs'
+    if ($null -eq $arm) {
+        & $cant 'run-limits' 'the job list could not be read' 'read-failed'
+        & $cant 'backup-configured' 'the job list could not be read' 'read-failed'
+    } else {
+        $mine = @(@($arm) | Where-Object { $_ -and ([string]$_.Name).ToLowerInvariant().StartsWith($st.JobPrefix) -and $st.OwnLimitJobs -notcontains ([string]$_.Name).ToLowerInvariant() -and $st.TimerJobs -notcontains ([string]$_.Name).ToLowerInvariant() })
+        if (-not $mine.Count) { & $cant 'run-limits' 'no SecurityInsight job was found in the install''s resource group' 'not-applicable' }
+        else {
+            $noRead = @($mine | Where-Object { $null -eq $_.PSObject.Properties['ReplicaTimeoutSec'] -or $null -eq $_.ReplicaTimeoutSec })
+            $short = @($mine | Where-Object { $_.PSObject.Properties['ReplicaTimeoutSec'] -and $null -ne $_.ReplicaTimeoutSec -and [double]$_.ReplicaTimeoutSec -lt [double]$st.RunLimitSec })
+            if ($short.Count) { & $set 'run-limits' 'wrong' ('below {0} s: {1}' -f $st.RunLimitSec, ((@($short | ForEach-Object { '{0} ({1} s)' -f $_.Name, $_.ReplicaTimeoutSec }) | Sort-Object) -join ', ')) $null }
+            elseif ($noRead.Count) { & $cant 'run-limits' ('the run limit of {0} could not be read' -f ((@($noRead | ForEach-Object { $_.Name }) | Sort-Object) -join ', ')) 'read-failed' }
+            else { & $set 'run-limits' 'ok' ('{0} job(s) carry {1} s; timer jobs (framework JOB-RUN-LIMIT timer exception) keep their own: {2}' -f $mine.Count, $st.RunLimitSec, ($st.TimerJobs -join ', ')) $null }
+        }
+        if (-not @(@($arm) | Where-Object { $_ -and ([string]$_.Name).ToLowerInvariant() -eq $st.BackupJob }).Count) { & $set 'backup-configured' 'missing' ('no {0} job' -f $st.BackupJob) $null }
+        else {
+            $jobsP = $Wire.PSObject.Properties['Jobs']
+            $key = $st.BackupJob.Substring($st.JobPrefix.Length)
+            $b = if ($jobsP -and $null -ne $jobsP.Value) { @(@($jobsP.Value) | Where-Object { $_ -and [string](& $g $_ 'name') -eq $key })[0] } else { $null }
+            if (-not $jobsP -or $null -eq $jobsP.Value) { & $cant 'backup-configured' 'the heartbeat carried no Jobs block (switched off or not readable)' 'read-failed' }
+            elseif (-not $b) { & $cant 'backup-configured' 'the backup job''s runs were not read' 'read-failed' }
+            else {
+                $end = ConvertTo-SISetupUtc (& $g $b 'lastEndUtc')
+                if ("$(& $g $b 'lastResult')" -eq 'succeeded' -and $end -and ($now - $end).TotalDays -le [double]$st.BackupMaxDays) { & $set 'backup-configured' 'ok' 'the last backup succeeded within 2 days' $null }
+                else { & $set 'backup-configured' 'wrong' ('the last backup: {0}' -f $(if ("$(& $g $b 'lastResult')") { "$(& $g $b 'lastResult')$(if ($end) { ' ' + $end.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) })" } else { 'never ran' })) $null }
+            }
+        }
+    }
+    $s
+}
+
+function Get-SISetupHeartbeatSql {
+    <#
+        #1618: ONE small read of the Pro database for the heartbeat's daily setup report (every table may be missing -- then no
+        rows of it). Rows K, Name, N, Txt: 'day' = cfg.InstallState 'SetupReport' (the last report taken); 'setting' = the guard
+        mail recipients' settings SI_GuardMail_To / MailTo (Scope solution); 'admins' = how many Pro SuperAdmins have a mail
+        address (a count -- never their names). Read only.
+    #>
+    @'
+SET NOCOUNT ON;
+DECLARE @r TABLE (K NVARCHAR(16) NOT NULL, Name NVARCHAR(128) NULL, N BIGINT NULL, Txt NVARCHAR(4000) NULL);
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, Name, Txt) SELECT N'day', Name, LEFT(Value, 4000) FROM cfg.InstallState WHERE Name = N'SetupReport';
+IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
+    INSERT @r (K, Name, Txt) SELECT N'setting', Name, LEFT(ValueJson, 4000) FROM cfg.Setting WHERE Name IN (N'SI_GuardMail_To', N'MailTo') AND Scope = N'solution';
+IF OBJECT_ID(N'cfg.AccessAssignment') IS NOT NULL
+    INSERT @r (K, N) SELECT N'admins', COUNT_BIG(*) FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin' AND PrincipalType = N'User' AND DisplayName LIKE N'%_@_%';
+SELECT K, Name, N, Txt FROM @r;
+'@
+}
+
+function Get-SISetupReportDoneSql {
+    <# #1618: records the setup report Invardia took (@Value = New-SISetupReportDayValue) in cfg.InstallState 'SetupReport'. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE Name = N'SetupReport';
+    IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'SetupReport', @Value, NULL, @By);
+END
+SELECT CAST(1 AS int) AS Done;
+'@
+}
+
+function Get-SISetupCiBuildSql {
+    <# #1618: the CI build's last state (sidata.CiBuildState, the data database) when Collections did not carry ciBuild. #>
+    "IF OBJECT_ID(N'sidata.CiBuildState') IS NOT NULL SELECT LEFT(Value, 40) AS Value FROM sidata.CiBuildState WHERE Name = N'LastBuildStatus';"
+}
+
+function New-SISetupReportDayValue {
+    <# PURE. The 'SetupReport' row's value: { day (UTC), sentUtc, by (heartbeat | run-end) }. #>
+    param([Parameter(Mandatory)][datetime]$NowUtc, [Parameter(Mandatory)][ValidateSet('heartbeat', 'run-end')][string]$By)
+    $u = $NowUtc.ToUniversalTime(); $inv = [Globalization.CultureInfo]::InvariantCulture
+    [ordered]@{ day = $u.ToString('yyyy-MM-dd', $inv); sentUtc = $u.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv); by = $By } | ConvertTo-Json -Compress
+}
+
+function Test-SISetupReportDue {
+    <#
+        PURE (#1618: never two setup reports on one UTC day). -DayJson: the 'SetupReport' row's value ('' = none). The heartbeat
+        (-By heartbeat): due unless a report was taken today. The run-end path (-By run-end): due only while the heartbeat has
+        never sent one (it owns the report from its first) and none was taken today.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$DayJson, [Parameter(Mandatory)][datetime]$NowUtc, [Parameter(Mandatory)][ValidateSet('heartbeat', 'run-end')][string]$By)
+    $o = $null; if ("$DayJson".Trim()) { try { $o = $DayJson | ConvertFrom-Json -ErrorAction Stop } catch { $o = $null } }
+    $today = $NowUtc.ToUniversalTime().ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    if ($o -and $o.PSObject.Properties['day'] -and "$($o.day)" -eq $today) { return $false }
+    if ($By -eq 'run-end' -and $o -and $o.PSObject.Properties['by'] -and "$($o.by)" -eq 'heartbeat') { return $false }
+    $true
+}
+
+function Get-SISetupAlertRecipientCount {
+    <# PURE. How many guard mail recipients: the addresses of SI_GuardMail_To / MailTo (-Globals first, then the 'setting' rows of
+       Get-SISetupHeartbeatSql) + the SuperAdmins with an address ('admins'). $null when nothing could be read. Never an address out. #>
+    param([object[]]$Rows, [System.Collections.IDictionary]$Globals = @{})
+    $re = '[^@\s",;\[\]]+@[^@\s",;\[\]]+\.[^@\s",;\[\]]+'
+    $n = 0; $read = $false
+    foreach ($k in 'SI_GuardMail_To', 'MailTo') { if ($Globals -and $Globals.Contains($k) -and "$($Globals[$k])".Trim()) { $n += @([regex]::Matches("$($Globals[$k])", $re)).Count } }
+    if ($null -ne $Rows) {
+        $read = $true
+        foreach ($r in @($Rows | Where-Object { $_ })) {
+            $k = [string](Get-SISetupWireValue $r 'K')
+            if ($k -eq 'setting') { $n += @([regex]::Matches([string](Get-SISetupWireValue $r 'Txt'), $re)).Count }
+            elseif ($k -eq 'admins') { $v = 0L; if ([long]::TryParse("$(Get-SISetupWireValue $r 'N')", [ref]$v)) { $n += [int]$v } }
+        }
+    }
+    if (-not $read -and $n -eq 0) { return $null }
+    $n
+}
+
+function ConvertTo-SISetupControlLine {
+    <# PURE. The job log's ONE line about the setup report: the controls left 'unknown' and why (Invardia's control item has no
+       field for the reason -- it is said here). #>
+    param([System.Collections.IDictionary]$States = @{})
+    $u = @(@($States.Keys) | Sort-Object | Where-Object { "$($States[$_].State)" -eq 'unknown' -and "$($States[$_].Value)" -ne 'off' } | ForEach-Object { '{0} ({1}{2})' -f $_, $States[$_].Note, $(if ($States[$_].ReasonClass) { ' [' + $States[$_].ReasonClass + ']' } else { '' }) })
+    if (-not $u.Count) { return 'setup report: every control known' }
+    'setup report: unknown -- ' + ($u -join '; ')
+}
+
 function ConvertTo-SISetupPermissions {
     <#
         PURE (#1569, framework UPLINK-SETUP: "permissions: { expected, missing, extra } (counts) + missingIds[]"). From the
@@ -209,6 +514,66 @@ function ConvertTo-SISetupPermissionId {
     ''
 }
 
+function Get-SISetupPermissionsKql {
+    <# PURE (#1624). The newest run-end record of each engine that carries its own permission check (PermissionGaps), within
+       PermissionDays days -- the engines' own checks, never the job flow's step records ('flow:<engine>'). #>
+    $d = [int](Get-SISetupUplinkState).PermissionDays
+    "SI_RunHealth_CL | where TimeGenerated > ago({0}d) | extend Eng = tolower(tostring(column_ifexists('Engine', ''))), Ph = tostring(column_ifexists('Phase', '')), Gaps = tostring(column_ifexists('PermissionGaps', '')) | where Ph == 'End' and isnotempty(Gaps) and Eng !startswith 'flow:' | summarize arg_max(TimeGenerated, Gaps) by Engine = Eng | project Engine, At = tostring(TimeGenerated), Gaps" -f $d
+}
+
+function ConvertTo-SISetupPermissionsFromRuns {
+    <#
+        PURE (#1624, the 3.1.83 decision (b): "Permissions aggregated from every engine's recorded check, newest per
+        identity"). -Rows = { Engine; At; Gaps } (Get-SISetupPermissionsKql; Gaps = ConvertTo-SIPermissionGapsJson). A record
+        counts only when its check ran (no 'error') and says how many it could tell ('checked', written since #1624 -- an
+        older record says nothing about 'expected' and is left out). Per identity (the record's identity, else its engine)
+        the NEWEST record; then expected = the sum of 'checked', missing = the sum of 'missing', MissingIds = the missing
+        items' catalog ids (ConvertTo-SISetupPermissionId), unique, at most MaxMissingIds. $null when no record counts.
+        The same shape as ConvertTo-SISetupPermissions.
+    #>
+    param([object[]]$Rows = @())
+    $st = Get-SISetupUplinkState
+    $prop = { param($o, $n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { $o[$n] } else { $null } } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $best = @{}
+    foreach ($row in @($Rows)) {
+        if ($null -eq $row) { continue }
+        $j = $null; try { $j = [string](& $prop $row 'Gaps') | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null }
+        if ($null -eq $j -or "$(& $prop $j 'error')".Trim()) { continue }
+        $chk = & $prop $j 'checked'; $mis = & $prop $j 'missing'
+        $c = 0; $m = 0
+        if ($null -eq $chk -or -not [int]::TryParse("$chk", [ref]$c) -or $c -lt 0) { continue }
+        if ($null -eq $mis -or -not [int]::TryParse("$mis", [ref]$m) -or $m -lt 0 -or $m -gt $c) { continue }
+        $who = "$(& $prop $j 'identity')".Trim().ToLowerInvariant()
+        if (-not $who) {
+            $eng = "$(& $prop $row 'Engine')".Trim(); if (-not $eng) { $eng = "$(& $prop $j 'engine')".Trim() }
+            $who = 'engine:' + $eng.ToLowerInvariant()
+        }
+        $at = [datetime]::MinValue; $v = & $prop $row 'At'
+        if ($v -is [datetime]) { $at = $v.ToUniversalTime() }
+        else { $p = [datetime]::MinValue; if ([datetime]::TryParse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$p)) { $at = $p } }
+        if (-not $best.ContainsKey($who) -or $at -gt $best[$who].At) { $best[$who] = [pscustomobject]@{ At = $at; Checked = $c; Missing = $m; Json = $j } }
+    }
+    if (-not $best.Count) { return $null }
+    $exp = 0; $miss = 0
+    $ids = New-Object System.Collections.Generic.List[string]
+    foreach ($k in @($best.Keys | Sort-Object)) {
+        $b = $best[$k]; $exp += $b.Checked; $miss += $b.Missing
+        foreach ($i in @(& $prop $b.Json 'items')) {
+            if ($null -eq $i -or "$(& $prop $i 'state')" -ne 'missing') { continue }
+            $id = ConvertTo-SISetupPermissionId -Area ([string](& $prop $i 'area')) -Item ([string](& $prop $i 'item'))
+            if ($id -and -not $ids.Contains($id) -and $ids.Count -lt [int]$st.MaxMissingIds) { $ids.Add($id) }
+        }
+    }
+    [pscustomobject]@{ Permissions = [pscustomobject][ordered]@{ expected = [int]$exp; missing = [int]$miss }; MissingIds = [string[]]$ids.ToArray() }
+}
+
+function Get-SISetupPermissionsFromRuns {
+    <# #1624. The install's Permissions for the setup report: ONE Log Analytics query (-RunQuery { param($Kql) } -> rows) and
+       the aggregate. NEVER throws: not readable / no record that counts = $null (Permissions left out, never guessed). #>
+    param([Parameter(Mandatory)][scriptblock]$RunQuery)
+    try { return (ConvertTo-SISetupPermissionsFromRuns -Rows @(& $RunQuery (Get-SISetupPermissionsKql))) } catch { return $null }
+}
+
 function ConvertTo-SISetupGetStarted {
     <#
         PURE (#1569, UPLINK-SETUP getStarted[]). The heartbeat's setup steps (Get-SISetupSteps: { key, title, state, since?,
@@ -244,8 +609,8 @@ function New-SISetupReport {
         Fields: Schema, Kind, Product, Version, Ring, Edition, LastSeenUtc, [GetStarted], [Permissions, MissingIds], Controls --
         nothing else (Invardia refuses any other field on a setup report).
         #1569: -Permissions (ConvertTo-SISetupPermissions) adds Permissions { expected, missing } + MissingIds only while
-        SendPermissions is on (held in 3.1.83: one engine's check is not the install's -- see the state); -GetStarted (ConvertTo-SISetupGetStarted) adds GetStarted only while
-        SendGetStarted is on (Invardia's closed list of SI's step ids is filled by its import of the hand-over first).
+        SendPermissions is on (ON since #1624: the aggregate of every engine's newest check, ConvertTo-SISetupPermissionsFromRuns); -GetStarted (ConvertTo-SISetupGetStarted) adds GetStarted only while
+        SendGetStarted is on (ON since 3.1.87: Invardia imported the hand-over's step ids).
     #>
     param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$Catalog, [System.Collections.IDictionary]$States = @{},
           [ValidateSet('minimum', 'all', 'off')][string]$Scope = 'minimum', $Now, $Permissions, [object[]]$GetStarted)
@@ -261,6 +626,10 @@ function New-SISetupReport {
         $item = [ordered]@{ id = $id; state = $state }
         $def = $defs[$id]
         if ($st -and $null -ne $st.Value -and "$($st.Value)" -ne '' -and $def -and $def.PSObject.Properties['enum'] -and (@($def.enum) -contains "$($st.Value)")) { $item['value'] = "$($st.Value)" }
+        # #1618: framework UPLINK-SETUP -- the mail sender's 'off' is taken for every product whatever its enum (setup.ts:182)
+        elseif ($st -and $id -eq (Get-SISetupUplinkState).MailOffControl -and "$($st.Value)" -ceq (Get-SISetupUplinkState).MailOffValue) { $item['value'] = "$($st.Value)" }
+        # #1618: why it is unknown -- only behind SendReasonClass, only on 'unknown', only a class of the closed list
+        if ((Get-SISetupUplinkState).SendReasonClass -and $state -eq 'unknown' -and $st -and (@((Get-SISetupUplinkState).ReasonClasses) -ccontains "$($st.ReasonClass)")) { $item['reasonClass'] = "$($st.ReasonClass)" }
         $controls.Add([pscustomobject]$item)
     }
     $o = [ordered]@{ Schema = 2; Kind = 'setup'; Product = (Get-SISetupUplinkState).Product }

@@ -356,7 +356,7 @@ if (-not $existing) {
     $cae = Get-SIManagedEnvironment -ResourceGroupName $ResourceGroupName -Name $EnvName -SubscriptionId $sub
     if (-not $cae) { throw ("the Container Apps environment '{0}' was not found in resource group '{1}'." -f $EnvName, $ResourceGroupName) }
     $createArgs = @('containerapp', 'job', 'create', '--name', $JobName, '--resource-group', $ResourceGroupName,
-        '--environment', [string]$cae.id, '--trigger-type', 'Schedule', '--cron-expression', $Schedule, '--replica-timeout', '86400',
+        '--environment', [string]$cae.id, '--trigger-type', 'Schedule', '--cron-expression', $Schedule, '--replica-timeout', '604800',
         '--replica-retry-limit', '0', '--parallelism', '1', '--replica-completion-count', '1',
         '--image', $image, '--registry-server', $acr.loginServer, '--registry-identity', [string]$uami.Id, '--mi-user-assigned', [string]$uami.Id,
     # the updater's size: 4 CPU / 8 GiB (owner 2026-10-10 -- the registry build ran out of memory on 0.5 CPU / 1 GiB)

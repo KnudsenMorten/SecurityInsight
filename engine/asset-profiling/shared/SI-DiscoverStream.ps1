@@ -170,6 +170,9 @@ function Add-SIDiscoverStreamAssets {
         $Stream.RawRows++
         $n++
     }
+    # the records discovered so far as the step's progress record (SI-EngineProgress.ps1: at most every 3 minutes; the total is
+    # not known while the pages are read)
+    if ($n -gt 0 -and (Get-Command -Name Step-SIEngineProgress -ErrorAction SilentlyContinue)) { $null = Step-SIEngineProgress -Unit 'discover records' -Done ([long]$Stream.RawRows) }
     $n
 }
 

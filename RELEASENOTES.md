@@ -13,6 +13,57 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.89 — Stricter sign-in checks
+
+### Security
+- **Stricter sign-in checks.** The web app and the MCP server accept a program's call only with an access token issued for them. Signing in with your browser and connecting your MCP client work as before.
+
+## v3.1.88 — New data is shown sooner, and settings are picked from a searchable list
+
+### New
+- **New data is shown sooner.** On the largest installations the newest data is shown as soon as it is collected. The daily mail and the checks then start a little later, because the new data is shown first.
+- **Settings are picked from a searchable list.** Time zone, region, update ring, sign-in method and the other settings with a known set of values are now a list you can search, in Settings and in Get Started. A value you set before is kept.
+- **The status report says more.** The status report to Invardia now says how far a running step has come, how many records each data source and report delivered, and when a run stopped because it ran out of memory. Community installations send none of it.
+
+### Fixes
+- **Pages stay fast on large installations.** The database statistics are kept fresh during long runs, not only when a run ends, so the pages stay fast while new data arrives.
+- **Only finished collections are shown.** On installations that run their jobs on their own schedules, a collection is shown only once its data sync has finished, never while it is still being written.
+- **Clearer status at the top of the pages.** The line at the top of the pages says when the data shown comes from a run that is still finishing its last steps, or whose last steps did not complete.
+- **Licence checks are quieter.** A licence Invardia confirms as current is kept without an error and is not asked for again on every update; a licence that is no longer valid is checked at once.
+
+## v3.1.87 — Built on Microsoft .NET 10.0.16, and the status report says more
+
+### Security
+- **Built on Microsoft .NET 10.0.16 and SDK 10.0.405 (released 2026-12-08).** Every SecurityInsight container in this release runs on Microsoft's newest base images: the .NET 10 SDK image (Ubuntu 24.04) and the ASP.NET Core 10 chiseled runtime image.
+- **The update check names the code version the installation runs.** This prepares base image updates for installations that run an older code version; those updates come in a later version.
+
+### New
+- **A more complete status report.** The status report to Invardia now gives the reason when a setup check cannot tell its state, and carries the Get Started steps. Community installations send none of it.
+
+## Security update 2026-12-08 — Microsoft .NET 10.0.16 for every installation
+
+### Security
+- **Every installation moved to Microsoft .NET 10.0.16 and SDK 10.0.405 (released 2026-12-08), on the code version it
+  runs.** Microsoft published security fixes for the .NET and Ubuntu base images SecurityInsight builds on: the .NET 10
+  SDK image (Ubuntu 24.04) and the ASP.NET Core 10 chiseled runtime image. Each installation's containers were rebuilt
+  on them without a code change, whichever SecurityInsight version it runs (3.1.83 to 3.1.86); nothing for you to do.
+
+## v3.1.86 — Security updates of the base images for every code version, a retired asset's tasks close, and task lists open on the open tasks
+
+### Security
+- **A security update of the base images for every code version the update rings run.** When the update rings run different SecurityInsight versions, each version gets its own image-only update with the new base images, proven first on the first ring and watched on its own rings. An update ring never receives newer code through a security update.
+- **A release is built only on Microsoft's newest base images.** A code release to the first update rings stops when a newer base image is out, so no release ships on an older base image.
+
+### New
+- **A complete status report.** Once a day the installation tells Invardia the state of every setup check and the permissions the installation is missing; with every status report it also says the licence it holds and how its web app is doing (restarts in the last hour and day, and failed health checks in the last hour). Community installations send none of it.
+
+### Fixes
+- **Long jobs get the full run time.** The updater, the database set-up, the index build and the support database job may run for up to seven days, as the collection jobs do; the short timed jobs keep their own limit and report a stopped run.
+- **A retired asset's tasks close.** Findings of a retired asset that still arrive under its asset key now close as asset retired, and no new task opens for them. The first data sync after the update builds every asset's tasks once in full, so it takes longer.
+- **Tasks per asset opens on the open tasks.** Remediations > Tasks per asset now shows only open tasks at first, like the other task lists, so a closed task is no longer taken for an open one.
+- **Database statistics stay fresh.** The statistics refresh runs whenever one is owed, also after a cancelled run or an update, and goes on where it stopped.
+- **Strict guard mode shows its end time.** The header shows when strict guard mode ends, in your local time and number format, on a second line.
+
 ## v3.1.85 — Defender for Cloud optional per subscription, a new column no longer holds back data, paused index builds finish first, identity move skips broad Graph rights
 
 ### Fixes

@@ -5,13 +5,20 @@
     "and not show some parts from recent run and some from last known good run").
 
     Every view of the web app reads ONE run per install: the PUBLISHED run (sidata.PublishedRun 'current',
-    sql/si-data-schema.sql "ONE TRUSTED RUN"). The pointer moves ONLY here, at the END of a pipeline run, and only when the
-    run is trusted:
-      * the run (Get-SIDataPublishEligibility, PURE): a run of the WHOLE pipeline (not one stage or one step) that ended
-        Succeeded, in which every step that was not switched off succeeded -- the data sync and the verification service
-        included. A re-run from a step counts as the whole run it finishes when every step it skipped succeeded in the run
-        before it (owner 2026-10-23); its collection is then looked for from that run's start. A run that failed, was stopped, was cancelled, or went on after a failed step
-        never publishes: the previous trusted run stays what every view shows.
+    sql/si-data-schema.sql "ONE TRUSTED RUN"). The pointer moves ONLY here, and only when the run is trusted:
+      * 3.1.88 (#1650, owner 2026-12-09, his choice "a": "Publish as soon as the data sync step succeeds, if every earlier
+        step of that run succeeded -- pages show the new data hours earlier; the mail and verification no longer hold it
+        back; if the run fails later, that failure is still recorded"): AS SOON AS THE DATA SYNC STEP SUCCEEDS in a run of
+        the WHOLE pipeline whose every earlier step succeeded or is switched off (Get-SIDataPublishEarlyEligibility, PURE),
+        the runner publishes it (Invoke-SIDataPublishRun -Early) -- the same database checks; the daily mail and the
+        verification service no longer hold it back. The run's END then does not publish it again; a run that fails, is
+        stopped or is cancelled after it keeps the pointer and its 'refused' row says why (the banner).
+      * at the END of a run (Get-SIDataPublishEligibility, PURE): a run of the WHOLE pipeline (not one stage or one step)
+        that ended Succeeded, in which every step that was not switched off succeeded -- the data sync and the verification
+        service included. A re-run from a step counts as the whole run it finishes when every step it skipped succeeded in
+        the run before it (owner 2026-10-23); its collection is then looked for from that run's start. A run that failed, was
+        stopped, was cancelled, or went on after a failed step never publishes at its end: the previous trusted run (or the
+        one this run published when its data sync succeeded) stays what every view shows.
       * the data (the database's own procedure sidata.PublishedRunSet, one transaction): the run's own Risk Analysis
         collection is complete and not empty, its view data and day totals are written, it is not partial, the run wrote
         the executive view of every Risk Analysis grain it ran, its summary is loaded whole, and it built the merged
@@ -108,6 +115,76 @@ function Get-SIDataPublishEligibility {
     # the build of the merged assets: the map's 'assetBuild' step, when it ran in this run (no map = not asked)
     if ($Map -and $Map.Jobs) { foreach ($k in $ok) { if ($Map.Jobs.Contains($k) -and [bool]$Map.Jobs[$k].AssetBuild) { $ci = $true } } }
     [pscustomobject]@{ Eligible = $true; Why = ''; Grains = ($grains -join ','); NeedCiBuild = $ci; StartedUtc = $from; ContinuesRunId = $contId }
+}
+
+function Get-SIDataPublishEarlyEligibility {
+    <#
+        PURE. 3.1.88 (#1650, owner 2026-12-09 "a"): may this run publish NOW, while it is still going -- its data sync step has
+        succeeded? -State: the run record as the runner holds it (Steps in their order, each State). -Map: Get-SIJobFlowMap.
+        Eligible only for a run of the WHOLE pipeline (Scope pipeline, not a re-run from a step) in which:
+          * the data sync step (asset-datasync) has ended Success, and Risk Analysis Detailed (risk-analysis-detailed) too;
+          * EVERY step placed before the data sync (by Order) has ended Success or is switched off (Disabled) -- one still
+            running is not yet (asked again when it ends), one that failed, was held, skipped or interrupted never.
+        Steps after the data sync (the daily mail, the verification service) are not asked. Returns the same shape as
+        Get-SIDataPublishEligibility: @{ Eligible; Why; Grains; NeedCiBuild; StartedUtc ($null); ContinuesRunId (''); Later }
+        -- Later = $true when it may become eligible later in this run (an earlier step still runs, the data sync not ended).
+    #>
+    param([Parameter(Mandatory)]$State, $Map)
+    $no = { param($why, $later) [pscustomobject]@{ Eligible = $false; Why = $why; Grains = ''; NeedCiBuild = $false; StartedUtc = $null; ContinuesRunId = ''; Later = [bool]$later } }
+    $scope = if ($State.PSObject.Properties['Scope'] -and $State.Scope) { [string]$State.Scope } else { 'pipeline' }
+    if ($scope -ne 'pipeline') { return (& $no 'not a run of the whole pipeline' $false) }
+    if ($State.PSObject.Properties['FromStep'] -and [string]$State.FromStep) { return (& $no 'a re-run from a step publishes at its end only' $false) }
+    # (review of 3.1.88) FAIL CLOSED: without the job map the asset build of this run cannot be named, so its check would be
+    # left out -- not yet (asked again at the next step's end; the run's end publishes as before)
+    if (-not $Map -or -not $Map.Jobs) { return (& $no 'the job map could not be read' $true) }
+    $steps = @($State.Steps | Where-Object { $_ } | Sort-Object { [int]$_.Order })
+    $ds = @($steps | Where-Object { (Get-SIJobFlowKey ([string]$_.Job)) -eq 'asset-datasync' } | Select-Object -First 1)
+    if (-not $ds.Count) { return (& $no 'the run has no data sync step' $false) }
+    if ([string]$ds[0].State -ne 'Success') { return (& $no 'the data sync step has not succeeded' ([string]$ds[0].State -in @('', 'Waiting', 'Pending', 'Starting', 'Running'))) }
+    $dsOrder = [int]$ds[0].Order
+    $before = @($steps | Where-Object { [int]$_.Order -lt $dsOrder })
+    $open = @($before | Where-Object { [string]$_.State -in @('', 'Waiting', 'Pending', 'Starting', 'Running') })
+    if ($open.Count) { return (& $no ('step {0} before the data sync has not ended' -f (Get-SIJobFlowKey ([string]$open[0].Job))) $true) }
+    $bad = @($before | Where-Object { [string]$_.State -notin @('Success', 'Disabled') })
+    if ($bad.Count) { return (& $no ('step {0} did not succeed ({1})' -f (Get-SIJobFlowKey ([string]$bad[0].Job)), ([string]$bad[0].State).ToLowerInvariant()) $false) }
+    $ok = @(@($before) + @($ds) | Where-Object { [string]$_.State -eq 'Success' } | ForEach-Object { Get-SIJobFlowKey ([string]$_.Job) })
+    if ($ok -notcontains 'risk-analysis-detailed') { return (& $no 'step risk-analysis-detailed did not run in this run' $false) }
+    $grains = @('Detailed')
+    if ($ok -contains 'risk-analysis') { $grains += 'Summary' }
+    $ci = $false
+    if ($Map -and $Map.Jobs) { foreach ($k in $ok) { if ($Map.Jobs.Contains($k) -and [bool]$Map.Jobs[$k].AssetBuild) { $ci = $true } } }
+    [pscustomobject]@{ Eligible = $true; Why = ''; Grains = ($grains -join ','); NeedCiBuild = $ci; StartedUtc = $null; ContinuesRunId = ''; Later = $false }
+}
+
+function Get-SIDataPublishShowsRunSql {
+    <# PURE. 3.1.88 (#1650): does the shown run ('current') name -FlowRunId (and which collection)? One row: Shows (0/1). #>
+    "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.PublishedRun') IS NULL BEGIN SELECT CONVERT(bit, 0) AS Shows; RETURN; END SELECT CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM sidata.PublishedRun WHERE Name = N'current' AND FlowRunId = @FlowRunId AND DetailedCollectionId IS NOT NULL) THEN 1 ELSE 0 END) AS Shows;"
+}
+
+function Test-SIDataPublishShowsRun {
+    <# 3.1.88 (#1650): does the shown run already come from run -FlowRunId (published when its data sync succeeded)? NEVER
+       throws: a read that fails = $false (the end of the run then publishes as before -- the database decides again). #>
+    param([scriptblock]$Invoke, [string]$FlowRunId)
+    if (-not $Invoke -or -not "$FlowRunId".Trim()) { return $false }
+    try {
+        $rows = @(& $Invoke (Get-SIDataPublishShowsRunSql) @{ FlowRunId = [string]$FlowRunId } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        if (-not $rows.Count) { return $false }
+        $v = if ($rows[0] -is [System.Collections.IDictionary]) { $rows[0]['Shows'] } else { $rows[0].Shows }
+        [bool](($v -eq $true) -or ([string]$v -in @('1', 'True', 'true')))
+    } catch { $false }
+}
+
+function Test-SIDataPublishEndAlreadyShown {
+    <# 3.1.88 (#1650): at a run's END -- is it a trusted run (Get-SIDataPublishEligibility) that the web app ALREADY shows
+       (Test-SIDataPublishShowsRun: published when its data sync succeeded)? Then the end does not publish it again. A run that
+       did not end trusted is never "already shown" here: its end keeps its reason (the 'refused' row) as before. NEVER throws. #>
+    param([scriptblock]$Invoke, $State, $Map, $Previous)
+    if (-not $Invoke -or -not $State) { return $false }
+    try {
+        $el = Get-SIDataPublishEligibility -State $State -Map $Map -Previous $Previous
+        if (-not $el.Eligible) { return $false }
+        [bool](Test-SIDataPublishShowsRun -Invoke $Invoke -FlowRunId ([string]$State.FlowRunId))
+    } catch { $false }
 }
 
 function Get-SIDataPublishSql {
@@ -651,6 +728,13 @@ function Write-SIDataPublishCopiesLine {
     } catch { }
 }
 
+function Test-SIDataPublishWaitsForSync {
+    <# PURE. 3.1.88 (#1641): is -Reason the publisher's answer "the newest data is still being prepared by the data sync" (jobs on
+       their own schedules: a newer collection its data sync has not finished -- shown at the next wake-up after it ends)? #>
+    param([AllowNull()][AllowEmptyString()][string]$Reason)
+    [bool]("$Reason" -like 'the newest data is still being prepared by the data sync*')
+}
+
 function Invoke-SIDataPublishRun {    <#
         Publish (or not) one ended run. NEVER throws. -Invoke: the data database seam (sql, params, mode 'rows'), $null = no
         database (nothing to publish). -State + -Map: a pipeline run (Source 'run'); -Source 'schedules': no run, the
@@ -667,6 +751,10 @@ function Invoke-SIDataPublishRun {    <#
     param([scriptblock]$Invoke, $State, $Map, $Previous, [ValidateSet('run', 'schedules', 'update')][string]$Source = 'run', [string]$SolutionVersion = '',
           [bool]$AllowPartial = (Test-SIPublishPartialRun), [int]$RetentionDays = 0, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Beat,
           [switch]$SkipCopyCatchUp,
+          # 3.1.88 (#1650): the run is still going and its data sync step has just succeeded -- Get-SIDataPublishEarlyEligibility
+          # decides instead of Get-SIDataPublishEligibility; its end time is now; a run not eligible (yet) is skipped quietly
+          # and keeps no 'refused' row (its end decides that)
+          [switch]$Early,
           # #1489 each copy's time and rows when the copies are caught up here (Invoke-SIPublishedCopyCatchUp -Phase)
           [scriptblock]$Phase)
     $res = [pscustomobject]@{ Published = $false; Skipped = $false; Reason = ''; CollectionId = $null; CollectionTime = $null; Partial = $false; Text = '' }
@@ -685,12 +773,18 @@ function Invoke-SIDataPublishRun {    <#
                   SnapshotKeepDays = $(if ($RetentionDays -gt 0) { $RetentionDays } elseif ([int]$global:SI_Pro_DataRetentionDays -gt 0) { [int]$global:SI_Pro_DataRetentionDays } else { 90 }) }
         if ($Source -eq 'run') {
             if (-not $State) { throw 'no run record' }
+            if ($Early) {
+                $el = Get-SIDataPublishEarlyEligibility -State $State -Map $Map
+                if (-not $el.Eligible) { $res.Skipped = $true; $res.Reason = $el.Why; $res.Text = ''; return $res }
+            } else {
             $el = Get-SIDataPublishEligibility -State $State -Map $Map -Previous $Previous
+            }
             $prm.FlowRunId = [string]$State.FlowRunId
             # a re-run that finishes the run before it: the run's own collection is looked for from THAT run's start
             $prm.RunStartedUtc = Format-SIDataPublishTime $(if ($el.StartedUtc) { $el.StartedUtc } else { $State.StartedUtc })
             if ($el.Eligible -and $el.ContinuesRunId) { & $Log 'INFO' ('this re-run finishes run {0} (every step before the re-run succeeded there): the two are published as one run' -f $el.ContinuesRunId) }
-            $prm.RunEndedUtc = Format-SIDataPublishTime $(if ($State.EndedUtc) { $State.EndedUtc } else { [datetime]::UtcNow })
+            # (early: the run has not ended -- its collection is looked for up to now)
+            $prm.RunEndedUtc = Format-SIDataPublishTime $(if ($State.EndedUtc -and -not $Early) { $State.EndedUtc } else { [datetime]::UtcNow })
             if (-not $el.Eligible) {
                 $res.Skipped = $true; $res.Reason = $el.Why; $res.Text = Get-SIDataPublishText -Result $res
                 & $Log 'INFO' $res.Text
@@ -723,8 +817,16 @@ function Invoke-SIDataPublishRun {    <#
         # attempt that did not publish catches up copies older than the shown run the same way
         if (-not $SkipCopyCatchUp) { $null = Invoke-SIPublishedCopyCatchUp -Invoke $Invoke -Log $Log -AfterPublish:$res.Published -Beat $Beat @cuPh }
         # 'schedules': nothing newer is the normal answer of most wake-ups -- not said ('update': nothing complete yet, the same)
+        # 3.1.88 (#1641): a newer collection its data sync has not finished yet is held -- said once per wake-up, as a wait
+        if ($Source -eq 'schedules' -and -not $res.Published -and (Test-SIDataPublishWaitsForSync -Reason $res.Reason)) {
+            $res.Skipped = $true; $res.Text = [string]$res.Reason
+            & $Log 'INFO' $res.Text
+            return $res
+        }
         if (($Source -in @('schedules', 'update')) -and -not $res.Published) { $res.Skipped = $true; $res.Text = ''; return $res }
         $res.Text = Get-SIDataPublishText -Result $res
+        # 3.1.88 (#1650): published while the run goes on -- said so
+        if ($Early -and $res.Published) { $res.Text += ' -- as soon as its data sync finished; the steps after it no longer hold the pages back' }
         # #901 published with reports held at their last complete result: said as a WARNING, by name (never a silent publish)
         & $Log $(if ($res.Published -and [string]$res.Reason -notmatch 'report\(s\) held at their last complete result') { 'INFO' } else { 'WARN' }) $res.Text
         if ($res.Published) {

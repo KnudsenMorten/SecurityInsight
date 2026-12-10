@@ -364,6 +364,17 @@ function Invoke-SIDataSyncCore {
     # "A data sync is running" (sidata.ViewState 'sync'), before the first row is stored: the web app keeps serving the
     # pages it has until this run's end mark (step 7), and says so in its header. Never fails the data sync.
     if (-not $DryRun -and (Get-Command -Name Set-SIDataSyncRunning -ErrorAction SilentlyContinue)) { $result['SyncRunning'] = Set-SIDataSyncRunning -Invoke $Invoke -Now $Now -Log $Log }
+    # 3.1.86 (SQL-STATS): from here the full statistics pass is OWED (cfg.InstallState 'StatisticsRefreshOwed') -- the next wake-up
+    # of the pipeline runs it even when this run is cancelled or an update is started after it. Never fails the data sync.
+    if (-not $DryRun -and $SettingsInvoke) {
+        try {
+            if (-not (Get-Command -Name Save-SIDataStatisticsOwed -ErrorAction SilentlyContinue)) {
+                $stfo = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'data-sql', 'SI-DataStatistics.ps1')
+                if (Test-Path -LiteralPath $stfo) { . $stfo }
+            }
+            if (Get-Command -Name Save-SIDataStatisticsOwed -ErrorAction SilentlyContinue) { $result['StatisticsOwed'] = Save-SIDataStatisticsOwed -Invoke $SettingsInvoke -NowUtc ([datetime]::UtcNow) }
+        } catch { }
+    }
 
     # ---- 2a. held collections an Admin RELEASED (Operations > Guards (safety checks), "Release: load this collection anyway") ------
     # Read first: a released collection older than the look-back window widens the listing just enough to reach it.

@@ -521,6 +521,139 @@ Describe 'rejected, 422, 429, other 4xx, network' {
     }
 }
 
+Describe 'framework LICENCE-REQUEST, LICENCE-REQ-CURRENT-1 (2026-12-07): 200 { status: current } = licensed, nothing to fetch' {
+    BeforeEach {
+        Reset-World
+        $script:HeldId = '3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f'
+        # a licence that ends within 30 days: the install knocks, proving it (currentLicenceId + currentLicenceSha256)
+        $script:Secrets['SI-License'] = New-LicText -ToDays 20 -LicenseId $script:HeldId
+    }
+    It 'current naming the licence held here -> state current: no pull, no pull token, no error; the next knock waits at least a day' {
+        $script:Knock = { Ok 200 @{ status = 'current'; licenceId = $script:HeldId.ToUpperInvariant(); validUntil = '2027-06-30'; pollAfterSeconds = 3600 } }
+        $r = Run
+        $r.Action | Should -BeExactly 'current'
+        $r.Status | Should -BeExactly 'current'
+        @(Knocks).Count | Should -Be 1
+        $k = (Knocks)[0].Body | ConvertFrom-Json
+        $k.currentLicenceId | Should -Be $script:HeldId
+        $k.currentLicenceSha256 | Should -Match '^[0-9a-f]{64}$' -Because 'the knock proves the licence it holds'
+        @(Pulls).Count | Should -Be 0 -Because 'there is no pull token -- nothing to pull'
+        $script:Secrets.ContainsKey('SI-LicenceRequest-PullToken') | Should -BeFalse
+        $s = State
+        $s.status | Should -BeExactly 'current'
+        $s.lastError | Should -BeExactly ''
+        $s.requestId | Should -BeExactly ''
+        $s.licenceId | Should -Be $script:HeldId
+        # 3.1.88: never sooner than pollAfterSeconds and never within a day -- a current licence is not asked about every run
+        ([datetime]$s.nextKnockUtc - $script:T0).TotalHours | Should -Be 24
+        @($script:LogLines | Where-Object { $_ -like 'warn *' }).Count | Should -Be 0 -Because 'current is not a problem'
+        $r.Message | Should -Match 'newest valid one'
+    }
+    It '3.1.88: the runs after a current answer say current, knock nothing, pull nothing and carry no error (no re-knock)' {
+        $script:Knock = { Ok 200 @{ status = 'current'; licenceId = $script:HeldId; validUntil = '2027-06-30'; pollAfterSeconds = 1800 } }
+        (Run).Action | Should -BeExactly 'current'
+        foreach ($m in 30, 60, 120, 600, 1380) {
+            $script:Clock = $script:T0.AddMinutes($m)
+            $r = Run
+            $r.Action | Should -BeExactly 'current' -Because "minute $m"
+            $r.Message | Should -Match 'newest valid one'
+            (State).lastError | Should -BeExactly ''
+        }
+        @(Knocks).Count | Should -Be 1 -Because 'one knock in the day, however many update runs'
+        @(Pulls).Count | Should -Be 0
+        @($script:LogLines | Where-Object { $_ -like 'warn *' }).Count | Should -Be 0
+        # after the day: asked once more (the licence still ends within 30 days by this install's clock)
+        $script:Clock = $script:T0.AddHours(25)
+        (Run).Action | Should -BeExactly 'current'
+        @(Knocks).Count | Should -Be 2
+    }
+    It '3.1.88 review: the day''s wait holds only while the held licence is Valid -- <Case> after a current answer <Want>' -ForEach @(
+        @{ Case = 'still Valid';           ToDays = 20;  Want = 'waits';         Knocks = 1 }
+        @{ Case = 'now Grace';             ToDays = -5;  Want = 'asks at once';  Knocks = 2 }
+        @{ Case = 'now Expired';           ToDays = -40; Want = 'asks at once';  Knocks = 2 }
+    ) {
+        $script:Knock = { Ok 200 @{ status = 'current'; licenceId = $script:HeldId; pollAfterSeconds = 1800 } }
+        (Run).Action | Should -BeExactly 'current'
+        (State).status | Should -BeExactly 'current'
+        # the SAME licence, read 30 minutes later with another status (its dates moved: the clock and the file)
+        $script:Secrets['SI-License'] = New-LicText -ToDays $ToDays -LicenseId $script:HeldId
+        $script:Clock = $script:T0.AddMinutes(30)
+        $null = Run
+        @(Knocks).Count | Should -Be $Knocks -Because "a held licence $Case $Want"
+    }
+    It '3.1.88: a re-issue mark (supersededBy) after a current answer asks at once' {
+        $script:Knock = { Ok 200 @{ status = 'current'; licenceId = $script:HeldId; pollAfterSeconds = 1800 } }
+        (Run).Action | Should -BeExactly 'current'
+        $script:Clock = $script:T0.AddMinutes(30)
+        $script:Knock = { $script:TokenN++; Ok 202 @{ requestId = 'req-9'; pullToken = 'PULLTOKEN-SECRET-9'; status = 'Pending'; pollAfterSeconds = 1800 } }
+        $sm = New-Seams; $sm.SupersededBy = { '7d7d7d7d-1111-4222-8333-444444444444' }
+        $r = Invoke-SILicenceRequest -Seams $sm -Version '3.0.1' -BaseUrl $script:TestBase -TrustedCertsB64 @($script:TestCertB64)
+        $r.Action | Should -BeExactly 'knocked'
+        @(Knocks).Count | Should -Be 2
+    }
+    It '3.1.88: current naming ANOTHER licence (or none) -> the licence held here is kept; no error, nothing pulled or installed, no re-knock' {
+        foreach ($ans in @(@{ status = 'current'; licenceId = '99999999-aaaa-4bbb-8ccc-dddddddddddd'; pollAfterSeconds = 1800 }, @{ status = 'current' })) {
+            Reset-World
+            $script:Secrets['SI-License'] = New-LicText -ToDays 20 -LicenseId $script:HeldId
+            $script:CurAns = $ans
+            $script:Knock = { Ok 200 $script:CurAns }
+            $r = Run
+            $r.Action | Should -BeExactly 'current'
+            (State).status | Should -BeExactly 'current'
+            (State).licenceId | Should -Be $script:HeldId
+            (State).lastError | Should -BeExactly ''
+            @($script:LogLines | Where-Object { $_ -like 'warn *' }).Count | Should -Be 0
+            @(Pulls).Count | Should -Be 0
+            $script:Installed.Count | Should -Be 0
+            $script:Secrets['SI-License'] | Should -Not -BeNullOrEmpty
+            $script:Clock = $script:T0.AddMinutes(40)
+            (Run).Action | Should -BeExactly 'current'
+            @(Knocks).Count | Should -Be 1
+        }
+    }
+    It '3.1.88: current while this install holds no verified licence -> nothing to keep or pull, no error; asked again after a day' {
+        Reset-World
+        $script:Knock = { Ok 200 @{ status = 'current'; licenceId = '3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f' } }
+        $r = Run
+        $r.Action | Should -BeExactly 'none'
+        (State).lastError | Should -BeExactly ''
+        @(Pulls).Count | Should -Be 0
+        ([datetime](State).nextKnockUtc - $script:T0).TotalHours | Should -Be 24
+        $script:Clock = $script:T0.AddHours(2)
+        (Run).Action | Should -BeExactly 'waiting'
+        @(Knocks).Count | Should -Be 1
+    }
+    It 'unchanged: an accepted answer without a pull token and another status is an error, as before' {
+        $script:Knock = { Ok 202 @{ status = 'Pending'; requestId = 'req-1' } }
+        $r = Run
+        $r.Action | Should -BeExactly 'error'
+        (State).lastError | Should -Match 'sent no request id or pull token'
+        @(Pulls).Count | Should -Be 0
+    }
+    It 'unchanged: a normal 202 with its pull token is a request, pulled as before' {
+        (Run).Action | Should -BeExactly 'knocked'
+        (State).status | Should -BeExactly 'requested'
+    }
+    It 'Resolve-SILicenceCurrentAnswer (pure): <Case>' -ForEach @(
+        @{ Case = 'current + same id (case ignored)'; A = '{"status":"current","licenceId":"AB000000-0000-4000-8000-000000000001"}'; Held = 'ab000000-0000-4000-8000-000000000001'; Want = 'current' }
+        @{ Case = 'Current (any case) + same id';     A = '{"status":"Current","licenceId":"ab000000-0000-4000-8000-000000000001"}'; Held = 'ab000000-0000-4000-8000-000000000001'; Want = 'current' }
+        @{ Case = 'current + another id';             A = '{"status":"current","licenceId":"ab000000-0000-4000-8000-000000000002"}'; Held = 'ab000000-0000-4000-8000-000000000001'; Want = 'mismatch' }
+        @{ Case = 'current + no id';                  A = '{"status":"current"}';                                                   Held = 'ab000000-0000-4000-8000-000000000001'; Want = 'mismatch' }
+        @{ Case = 'current, nothing held';            A = '{"status":"current","licenceId":"ab000000-0000-4000-8000-000000000001"}'; Held = '';                                     Want = 'mismatch' }
+        @{ Case = 'current WITH a pull token';        A = '{"status":"current","licenceId":"x","pullToken":"t","requestId":"r"}';    Held = 'x';                                    Want = '' }
+        @{ Case = 'Pending';                          A = '{"status":"Pending","requestId":"r","pullToken":"t"}';                     Held = 'x';                                    Want = '' }
+        @{ Case = 'no answer';                        A = '';                                                                       Held = 'x';                                    Want = '' }
+    ) {
+        $ans = if ($A) { $A | ConvertFrom-Json } else { $null }
+        (Resolve-SILicenceCurrentAnswer -Answer $ans -HeldLicenceId $Held).Kind | Should -BeExactly $Want
+    }
+    It 'the state reads as a sentence; the web app shows current as "no request needed" (its unknown status = none)' {
+        $j = ConvertTo-SILicenceRequestStateJson -State ([ordered]@{ status = 'current'; lastCheckUtc = $script:T0; validTo = '2026-10-24' })
+        (Get-SILicenceRequestStatus -Json $j).Summary | Should -Match 'newest valid one'
+        (ConvertFrom-SILicenceRequestState -Json $j).status | Should -BeExactly 'current' -Because 'current is a kept state, not reset to none'
+    }
+}
+
 Describe 'the pull token never reaches any output' {
     It 'knock, pending, 401 + re-knock, approved: no output stream, log line, result or state carries a token' {
         Reset-World

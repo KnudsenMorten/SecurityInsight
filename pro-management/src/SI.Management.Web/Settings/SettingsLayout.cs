@@ -23,6 +23,10 @@ public enum EditorKind
     Secret,
     /// a value this page cannot show in a field (JSON), or a setting changed on its own page: a link.
     Elsewhere,
+    /// WIZARD-1: ONE value from a known set (<see cref="SettingChoices"/>) -- a searchable list, never free text.
+    List,
+    /// WIZARD-1: SEVERAL values from a known set (<see cref="SettingChoices"/>) -- a searchable set of boxes.
+    Checks,
 }
 
 /// The on/off setting a field only works with, and whether it is in the state the field needs now.
@@ -140,7 +144,9 @@ public static class SettingsLayout
             ? string.Equals(s.Name, SI.Management.Web.Cmdb.CmdbSources.Setting, StringComparison.OrdinalIgnoreCase) ? "/Cmdb/Source" : "/Admin/Settings/Edit?name=" + Uri.EscapeDataString(s.Name)
             : null;
         var text = s.Secret ? row?.KeyVaultSecretName ?? "" : row is not null ? SettingJson.ToFormText(row.ValueJson) : DefaultText(s);
-        var items = editor == EditorKind.Chips ? Items(row is not null ? row.ValueJson : DefaultRaw(s)) : Array.Empty<string>();
+        var items = editor == EditorKind.Chips ? Items(row is not null ? row.ValueJson : DefaultRaw(s))
+            : editor == EditorKind.Checks ? SettingChoices.ItemsOf(s, row is not null ? row.ValueJson : DefaultRaw(s), text)
+            : Array.Empty<string>();
         var changed = row is not null && (s.Secret || !SameAsDefault(s, row.ValueJson));
         NeedState? needs = null;
         if (!string.IsNullOrWhiteSpace(s.Needs))
@@ -157,9 +163,13 @@ public static class SettingsLayout
         if (string.Equals(s.Name, SI.Management.Web.Cmdb.CmdbSources.Setting, StringComparison.OrdinalIgnoreCase)) return EditorKind.Elsewhere;
         if (s.Secret) return EditorKind.Secret;
         var kind = Kind(row?.ValueJson);
-        if (s.Type == "list") return kind is JsonValueKind.Object && !IsEmptyObject(row!.ValueJson) ? EditorKind.Elsewhere : EditorKind.Chips;
+        if (s.Type == "list") return kind is JsonValueKind.Object && !IsEmptyObject(row!.ValueJson) ? EditorKind.Elsewhere
+            : SettingChoices.MultiOf(s) is not null ? EditorKind.Checks : EditorKind.Chips;
         // a stored list or object on a scalar setting is not something a field can show -- the Edit page can
         if (kind is JsonValueKind.Array or JsonValueKind.Object) return EditorKind.Elsewhere;
+        // WIZARD-1: a value from a known set is picked from a searchable list, never typed
+        if (SettingChoices.SingleOf(s) is not null) return EditorKind.List;
+        if (SettingChoices.MultiOf(s) is not null) return EditorKind.Checks;
         return s.Type switch
         {
             "bool" => DefaultRaw(s) is not null ? EditorKind.Toggle : EditorKind.TriState,

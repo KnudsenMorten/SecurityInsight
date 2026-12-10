@@ -1,8 +1,8 @@
 # What's new in SecurityInsight
 
-## 3.1.85 · 2026-12-07 · Fix-only
+## 3.1.89 · 2026-12-10 · Security
 
-Defender for Cloud is optional per subscription, a release that adds a column no longer holds back data, a paused index build is finished first, and the identity move leaves broad Graph rights out.
+Stricter sign-in checks for programs that call the web app and the MCP server.
 
 ### New features
 
@@ -10,7 +10,77 @@ None in this version.
 
 ### Fixes
 
-- **Defender for Cloud is optional per subscription** - A subscription without Defender for Cloud gives a complete, empty answer, never a data health alarm. Its earlier findings are held as not known, never read as fixed. Data health no longer compares today's data with an old collection.
+- **Stricter sign-in checks** - The web app and the MCP server accept a program's call only with an access token issued for them. Signing in with your browser and connecting your MCP client work as before.
+
+## 3.1.88 · 2026-12-09 · Feature update
+
+New data is shown sooner on the largest installations, and settings are picked from a searchable list.
+
+### New features
+
+- **New data is shown sooner** - On the largest installations the newest data is shown as soon as it is collected. The daily mail and the checks then start a little later, because the new data is shown first.
+- **Settings are picked from a searchable list** - Time zone, region, update ring and the other settings with a known set of values are now a list you can search, in Settings and in Get Started.
+
+### Fixes
+
+- **Pages stay fast on large installations** - The database statistics are kept fresh during long runs, not only when a run ends, so the pages stay fast while new data arrives.
+- **Only finished collections are shown** - On installations that run their jobs on their own schedules, a collection is shown only once its data sync has finished, never while it is still being written.
+- **Clearer status at the top of the pages** - The line at the top of the pages says when the data shown comes from a run that is still finishing its last steps, or whose last steps did not complete.
+
+## 3.1.87 · 2026-12-09 · Security
+
+Built on Microsoft .NET 10.0.16, and the status report says more.
+
+### New features
+
+- **A more complete status report** - The status report to Invardia gives the reason when a setup check cannot tell its state, and carries the Get Started steps. Community installations send none.
+
+### Fixes
+
+- **Built on Microsoft .NET 10.0.16** - Every SecurityInsight container runs on Microsoft .NET 10.0.16 and SDK 10.0.405, released 2026-12-08.
+- **The update check names the running version** - The update check tells Invardia which code version the installation runs. This prepares base image updates for installations on an older code version; those updates come in a later version.
+
+## 3.1.86.1 · 2026-12-08 · Security
+
+Microsoft .NET 10.0.16 for every installation.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Microsoft .NET 10.0.16 on every installation** - Every installation moved to Microsoft .NET 10.0.16 and SDK 10.0.405 (released 2026-12-08) on the code version it runs; nothing for you to do.
+
+## 3.1.86 · 2026-12-08 · Feature update
+
+Security updates for every code version, retired assets' tasks close, and task lists open on open tasks.
+
+### New features
+
+- **A security update for every code version** - When the update rings run different SecurityInsight versions, each version gets its own image-only security update with Microsoft's newest base images. A security update never brings newer code.
+- **Releases only on the newest base images** - A code release to the first update rings stops when Microsoft has a newer base image out, so no release ships on an older base image.
+- **A complete status report** - Once a day the installation tells Invardia every setup check and the permissions it is missing; every status report also says its licence and how its web app is doing. Community installations send none.
+
+### Fixes
+
+- **A retired asset's tasks close** - Findings of a retired asset that still arrive under its asset key close as asset retired, and no new task opens for them. The first data sync after the update rebuilds every asset's tasks once, so it takes longer.
+- **Tasks per asset opens on the open tasks** - Remediations > Tasks per asset now shows only open tasks at first, like the other task lists. Closed tasks are one filter away.
+- **Long jobs get the full run time** - The updater, the database set-up, the index build and the support database job may now run for up to seven days, like the collection jobs. The short timed jobs keep their own limit.
+- **Database statistics stay fresh** - The statistics refresh runs whenever one is owed, also after a cancelled run or an update, and goes on where it stopped.
+- **Strict guard mode shows its end time** - The header shows when strict guard mode ends, in your local time and number format, on a second line.
+
+## 3.1.85 · 2026-12-07 · Fix-only
+
+Defender for Cloud is optional per subscription, and a release that adds a column never holds back data.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Defender for Cloud is optional per subscription** - A subscription without Defender for Cloud gives a complete, empty answer, never a data health alarm, and its earlier findings are held as not known, never read as fixed. Data health no longer compares today's data with an old collection.
 - **A new column no longer holds back data** - After a release that adds a column, a run first checks with one row that Azure stores it, for up to ten minutes. A late column that does not link assets no longer holds back the collection.
 - **A paused index build is finished first** - A database index build that was paused is finished before a new one starts, and a failed build logs the database's own error message.
 - **Identity move leaves broad Graph rights out** - Moving a role to its standard identity never copies the three broad Microsoft Graph rights that are only granted just in time for support. Each right left out is named once.
@@ -18,7 +88,7 @@ None in this version.
 
 ## 3.1.84 · 2026-12-07 · Fix-only
 
-Inactive accounts lists only accounts proven inactive, a deleted asset is retired at once, and the daily data check reads Defender for Cloud the way the collection does.
+Inactive accounts lists only accounts proven inactive, and a deleted asset is retired at once.
 
 ### New features
 
@@ -32,7 +102,7 @@ None in this version.
 
 ## 3.1.83 · 2026-12-07 · Feature update
 
-Mail that is not set up never stops the reports, a report whose source your tenant does not have is not a failed report, a short read of devices is never taken as devices removed, and an installation keeps its update ring.
+Missing mail or a missing source never fails the reports, short device reads are held, and update rings are kept.
 
 ### New features
 
@@ -47,11 +117,11 @@ Mail that is not set up never stops the reports, a report whose source your tena
 - **A short read is never devices removed** - Where a source gives its own count, a device read that stops early is held, and the missed devices keep their last data.
 - **An installation keeps its update ring** - Running the install again keeps the ring on record. Pro: the updater pulls for the ring Invardia has on record; the Settings page ring is used only when Invardia has none or cannot be reached.
 - **Data sync beside a paused index build** - A delete that meets a paused index build waits within a time limit instead of failing the data sync; a build left paused is stopped and built again later.
-- **Smaller fixes** - A cancelled run reports its end. Steps always find their own helper functions. The job right message is plain. Current Azure API versions. Long stored values kept in full. A report comment corrected.
+- **Smaller fixes** - A cancelled run reports its end, steps always find their helper functions and the job right message is plain. Current Azure API versions are used, long stored values are kept whole and a report comment is corrected.
 
 ## 3.1.82 · 2026-12-05 · Feature update
 
-Microsoft's sign-in protects every web app, SQL auditing records who made what change, and a Risk Analysis report no longer splits without end: a slice refused as too large that cannot be made smaller is named, and the report says NOT COMPLETE.
+Microsoft's sign-in protects every web app, SQL auditing records who changed what, and large reports always finish.
 
 ### New features
 
@@ -63,14 +133,14 @@ Microsoft's sign-in protects every web app, SQL auditing records who made what c
 ### Fixes
 
 - **Risk Analysis reports no longer split without end** - A slice refused as too large whose lookups do not shrink over two splits is stopped and named: its findings are unknown for that run, the report says NOT COMPLETE, other slices keep their rows. Column-fill checks show progress.
-- **Faster data sync, same rows** - Two slow data sync statements are fixed. The copy of carried evidence reads nothing when no report was carried, and the issue rows keep their fast plan. The rows are the same.
+- **Faster data sync, same rows** - Two slow data sync statements are fixed: the copy of carried evidence reads nothing when no report was carried, and the issue rows keep their fast plan. The rows are the same.
 - **Connector change log keeps 90 days** - Old change log rows are removed in small batches that do not hold up a connector, and the rest in idle time, so the log no longer falls behind. A failure is reported instead of ignored.
 - **Support access reported correctly** - At Read only the installation reports its support access as read, and opening a support session cannot cross a consent removal. Both take effect after Invardia re-signs the installation's support procedures; until then the earlier ones keep working.
-- **Smaller fixes** - Settings answers a save with the stored value. The update stops a hung step. The guided install stops when it cannot read resources. Busy Invardia answers are waited for. An Entra ID device read stopping early never counts as complete.
+- **Smaller fixes** - Settings shows a save as stored, the update stops a hung step, and the guided install stops when it cannot read resources. Busy Invardia answers are waited for, and an early-stopped Entra ID device read never counts as complete.
 
 ## 3.1.81 · 2026-12-04 · Feature update
 
-Get Started now leads the menu with a count of open steps, a new Read only support level, a faster data sync, and correct asset counts after a dropped database connection.
+Get Started leads the menu, a new Read only support level, and a faster data sync.
 
 ### New features
 
@@ -80,7 +150,7 @@ Get Started now leads the menu with a count of open steps, a new Read only suppo
 
 ### Fixes
 
-- **Faster data sync, same rows** - The data sync pauses between batches mainly while people may be using the web app, builds summary groups in full and repeats less work. The rows are the same. The first data sync after the update takes longer once.
+- **Faster data sync, same rows** - The data sync pauses between batches mainly while people may be using the web app, builds summary groups in full and repeats less work, with the same rows. The first data sync after the update takes longer once.
 - **Correct asset counts after a dropped connection** - When Azure SQL drops and recovers a connection just after a step finished, the asset counts stay correct, most queued mails and records are queued only once, and no false failure is reported for it.
 - **Duplicate vulnerability records reported clearly** - Vulnerability records the target already holds through an older duplicate are reported per record instead of counted as opened. Such runs show as partial, with a clear reason.
 - **Longer unique names for new installations** - A new installation's database server, key vault, storage account and container registry get a longer unique part in their names, so a name is less likely to be taken already. Existing installations keep their names.
@@ -88,7 +158,7 @@ Get Started now leads the menu with a count of open steps, a new Read only suppo
 
 ## 3.1.80 · 2026-12-04 · Fix-only
 
-A brief database connection drop no longer fails the daily run, slow pages are faster, and updates wait when the update service is busy.
+A brief database connection drop no longer fails the daily run, and slow pages are faster.
 
 ### New features
 
@@ -103,7 +173,7 @@ None in this version.
 
 ## 3.1.79 · 2026-12-03 · Fix-only
 
-Remediation tasks and links for assets that are not a CI get a stable correlation id, and a send is only stopped for a real ServiceNow problem.
+Remediation tasks and links get a stable id, and a send stops only for a real ServiceNow problem.
 
 ### New features
 
@@ -197,7 +267,7 @@ None in this version.
 
 ### Fixes
 
-- **'What changed' in minutes** - On very large installs the 'What changed' comparison with the previous collection could run for hours and hold back the remaining summaries of a data sync. It now reads each collection directly and finishes in minutes. Same results.
+- **'What changed' in minutes** - On very large installs the 'What changed' comparison could run for hours and hold back a data sync's other summaries. It now reads each collection directly and finishes in minutes, with the same results.
 
 ## 3.1.71 · 2026-12-02 · Fix-only
 
@@ -252,7 +322,7 @@ None in this version.
 
 - **Data sync works on the newest data only** - The data sync writes and builds the newest collection and reads the one before it to show what changed. A check of all stored finding history no longer runs during the data sync.
 - **Clean-up runs between runs** - Removing data past its retention, old tasks and old asset details, and filling in values on older rows now happen when no run is active, and stop as soon as a run starts.
-- **Results unchanged** - The newest collection's results are the same as before. Older collections keep what is already stored. Vulnerabilities over time is updated from the days with new events.
+- **Results unchanged** - The newest collection's results are unchanged, and older collections keep what is already stored. Vulnerabilities over time is updated from the days with new events.
 
 ## 3.1.67 · 2026-12-01 · Fix-only
 
@@ -291,7 +361,7 @@ None in this version.
 
 ### Fixes
 
-- **Faster data sync** - Several steps of the data sync searched a whole working table for each row. They now look rows up directly. Every stored row is the same as before; only the time changed.
+- **Faster data sync** - Several data sync steps now look rows up directly instead of searching a whole working table for each row. Every stored row is the same as before; only the time changed.
 
 ## 3.1.63 · 2026-12-01 · Fix-only
 
@@ -303,7 +373,7 @@ None in this version.
 
 ### Fixes
 
-- **Data sync finishes on small databases** - On a small database the check of the finding history could take hours and hold up the data sync. It now gets as long as the rest of the run, then goes on later. The stored rows are shown meanwhile.
+- **Data sync finishes on small databases** - On a small database the finding history check could hold up the data sync for hours; it now gets as long as the rest of the run, then goes on later. The stored rows are shown meanwhile.
 
 ## 3.1.62 · 2026-11-30 · Fix-only
 
@@ -315,7 +385,7 @@ None in this version.
 
 ### Fixes
 
-- **Data sync on large installations** - Updating the issue rows compared every stored row with every new one, which could take hours on a large installation. It now looks each row up directly. Every stored row is the same as before; only the time changed.
+- **Data sync on large installations** - Updating the issue rows could take hours on a large installation; it now looks each row up directly. Every stored row is the same as before; only the time changed.
 
 ## 3.1.61 · 2026-11-30 · Fix-only
 
@@ -332,12 +402,12 @@ None in this version.
 
 ## 3.1.60 · 2026-11-30 · Feature update
 
-An urgent update reaches every installation at once, and SecurityInsight sizes its jobs, web app and databases to what they use.
+An urgent update reaches every installation at once, and SecurityInsight sizes itself to what it uses.
 
 ### New features
 
 - **Urgent updates applied at once** - When an update is marked urgent for your installation, the running run is cancelled, the update is installed and a full run starts right after. If your updates are switched off, nothing changes and the installation says so.
-- **Sized to what it uses** - Jobs grow by themselves after a run that needed more memory. At a small installation, a database that stayed quiet for a full week is lowered one tier. A size you set yourself always stays.
+- **Sized to what it uses** - Jobs grow by themselves after a run that needed more memory, and at a small installation a database quiet for a full week is lowered one tier. A size you set yourself always stays.
 - **Easier asset exclusions** - An excluded asset now also matches by display name and by its id at each source, and an entry ending in * matches every name that starts with it.
 
 ### Fixes
@@ -369,7 +439,7 @@ None in this version.
 
 ### Fixes
 
-- **Detailed reports and data sync** - On 3.1.57 the Detailed risk reports ended incomplete and the data sync after them stopped. Both are fixed. The last complete reports stayed published meanwhile, and the first run on 3.1.58 writes every report again.
+- **Detailed reports and data sync** - On 3.1.57 the Detailed risk reports ended incomplete and the data sync after them stopped; both are fixed. The last complete reports stayed published, and the first run on 3.1.58 writes every report again.
 
 ## 3.1.57 · 2026-11-28 · Fix-only
 
@@ -450,7 +520,7 @@ None in this version.
 ### Fixes
 
 - **Large installations show their newest data** - The software update tasks step no longer takes hours at large installations, so the data sync finishes and the newest data is shown again. The tasks are the same as before.
-- **Faster data sync at large installations** - The finding history is checked about twice as fast, and the views' context is built faster. The repair of report names and the task reports no longer slow down faster than the data grows. Results are unchanged.
+- **Faster data sync at large installations** - The finding history is checked about twice as fast, and the views' context is built faster. Report name repair and the task reports keep pace with your data, with unchanged results.
 - **Database access** - The database's built-in guest account holds no role and cannot connect, and Invardia Support can read the query plan of a slow database step, never the data.
 
 ## 3.1.53 · 2026-11-26 · Fix-only
@@ -481,13 +551,13 @@ Large installations finish their runs, a warning shows when data is old, and the
 
 - **Large installations finish their runs** - The Detailed CVE report, profiling and reading recommendations no longer run out of memory at large installations; a failed recommendations refresh is reported. A yes/no property stored as "False" now reads as no, so some identity properties change once.
 - **Updates finish and clean up** - An update in a long database step is no longer stopped as having no sign of life. It removes references to deleted managed identities, so new jobs can be created again, and afterwards only the current web app version answers.
-- **Data corrections** - Azure resources moved between resource groups are no longer retired; any retired come back by themselves. Software update tasks update once. Scope rules also match long product lists, so some rules match more findings once.
+- **Data corrections** - Azure resources moved between resource groups are no longer retired, and any retired come back by themselves. Software update tasks update once, and scope rules also match long product lists, so some match more findings once.
 - **Exports include every row** - Exports include every row, with no 50,000-row limit. An export whose data changed while it ran is refused, never cut short.
 - **Smaller fixes** - The statistics refresh is no longer re-created on each update; the privileged-identity tier no longer says complete when Log Analytics was unreadable; export column titles name their field; capped software lists hold tasks open, with ServiceNow field u_si_software_lists_complete.
 
 ## 3.1.51 · 2026-11-25 · Feature update
 
-Job buttons work again, deleted assets retire at once, exploited findings are due in 14 days, and tiles and columns say what they show.
+Job buttons work again, deleted assets retire at once, and exploited findings are due in 14 days.
 
 ### New features
 
@@ -501,7 +571,7 @@ Job buttons work again, deleted assets retire at once, exploited findings are du
 - **Tiles and columns in plain words** - The executive tiles say what they count, with the formula and an (i). Column titles are in words, exports included: scripts reading old header names need updating.
 - **New days-to-fix defaults** - Medium findings 60 days, low findings 90 days, so some may show as overdue sooner. Your own values and Defender for Cloud due dates are kept.
 - **One task per product and version** - A vulnerability naming several products gives one task per product and version, each with its own paths.
-- **Smaller fixes** - Sign-in methods per user fill in again at every installation. Asset profiling builds its rows 5-7 times faster. Views are compact, with resizable columns and full text.
+- **Smaller fixes** - Sign-in methods per user fill in again, and asset profiling builds its rows 5-7 times faster. Views are compact, with resizable columns and full text.
 
 ## 3.1.50 · 2026-11-25 · Feature update
 
@@ -578,7 +648,7 @@ None in this version.
 
 ## 3.1.44.2 · 2026-11-24 · Fix-only
 
-The finding history writes only what changed; bundled applications get their own tasks; disabled service principals are handled like disabled users.
+The finding history writes only what changed, and bundled applications get their own tasks.
 
 ### New features
 
@@ -606,7 +676,7 @@ None in this version.
 
 ## 3.1.44 · 2026-11-24 · Feature update
 
-Large installations finish their runs much sooner: results are prepared as they arrive, only what changed is worked out again, and every run checks itself.
+Large installations finish their runs much sooner, and every run still checks its own results.
 
 ### New features
 
@@ -700,7 +770,7 @@ None in this version.
 
 ## 3.1.42 · 2026-11-21 · Feature update
 
-The attack-path reports to Azure complete at the largest installations: every part is answered from the graph stored once per run.
+The attack-path reports to Azure now complete at the largest installations.
 
 ### New features
 
@@ -713,7 +783,7 @@ The attack-path reports to Azure complete at the largest installations: every pa
 
 ## 3.1.41 · 2026-11-21 · Feature update
 
-AI is off unless you switch it on, asks only about what changed, and stops at a daily limit you set; a stuck pipeline step no longer holds an update.
+AI is off unless you switch it on, asks only about what changed, and stops at your daily limit.
 
 ### New features
 
@@ -729,7 +799,7 @@ AI is off unless you switch it on, asks only about what changed, and stops at a 
 
 ## 3.1.40 · 2026-11-20 · Security
 
-Every change in the web app is checked against the signed sign-in of the person who made it; Access and History are in both editions.
+Every web app change is checked against the signed sign-in of its author; Access and History are in both editions.
 
 ### New features
 
@@ -809,7 +879,7 @@ None in this version.
 
 ## 3.1.34 · 2026-11-19 · Fix-only
 
-Task views show where a product was detected and every task column; the standard filter; Verify on the ServiceNow connector works again.
+Task views show where a product was found, use the standard filter, and Verify on ServiceNow works again.
 
 ### New features
 
@@ -868,7 +938,7 @@ Remediation tasks per asset, ready for ServiceNow, and more reliable attack-path
 
 ### New features
 
-- **Remediation tasks per asset** - Findings are grouped into tasks on each asset: an update, a software upgrade per version, a bundled library (with all its paths), or a configuration change. See Remediations > Tasks per asset; a task opens its findings. Both export.
+- **Remediation tasks per asset** - Findings are grouped into tasks on each asset: an update, a software upgrade per version, a bundled library with its paths, or a configuration change. Remediations > Tasks per asset lists them; a task opens its findings, and both export.
 - **Tasks to ServiceNow** - Two new ServiceNow outputs send the tasks and their findings once their Import Set table names are entered on the ServiceNow data-out connector page.
 - **Verify table schema checks every table** - The ServiceNow connector page checks each table's columns: present, missing, too short or the wrong type, and which new columns can be switched on.
 - **More ServiceNow fields for vulnerable items** - 14 more fields, such as security domain, category, risk score, tier and the fix KB, can be switched on per column under Connectors > Fields sent.
@@ -983,7 +1053,7 @@ AI works without a key: SecurityInsight signs in to your Azure OpenAI resource w
 
 ### New features
 
-- **AI works without a key** - Turn AI on and set the Azure OpenAI endpoint and deployment. SecurityInsight signs in with its own identities, so no key is stored. Give them the role Cognitive Services OpenAI User on the resource, or ask your support partner.
+- **AI works without a key** - Turn AI on and set the Azure OpenAI endpoint and deployment; SecurityInsight signs in with its own identities, so no key is stored. Give them the role Cognitive Services OpenAI User on the resource, or ask your support partner.
 
 ### Fixes
 
@@ -1064,7 +1134,7 @@ Microsoft's own sign-in can now protect the web app, so every visitor signs in w
 
 ### New features
 
-- **Microsoft's built-in sign-in for the web app** - The web app can sit behind Microsoft's own sign-in. Visitors sign in with Microsoft Entra before anything else, your Conditional Access applies, and no password or secret is stored. Your support partner turns it on per installation.
+- **Microsoft's built-in sign-in for the web app** - The web app can sit behind Microsoft's own sign-in, so visitors sign in with Microsoft Entra first and your Conditional Access applies. No password or secret is stored, and your support partner turns it on.
 
 ### Fixes
 
@@ -1072,7 +1142,7 @@ Microsoft's own sign-in can now protect the web app, so every visitor signs in w
 
 ## 3.1.18 · 2026-11-14 · Security
 
-The parts of SecurityInsight that are reachable from the internet now hold only the rights they need, and a short network fault no longer stops a scheduled wake-up.
+The internet-facing parts hold only the rights they need, and a short network fault no longer stops a wake-up.
 
 ### New features
 

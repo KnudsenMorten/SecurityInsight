@@ -1751,6 +1751,8 @@ function Invoke-SIEnrich {
         if ($progressIdx -eq 1 -or $progressIdx % $progressEvery -eq 0 -or $progressIdx -eq $totalToEnrich) {
             $elapsed = ([datetime]::UtcNow - $stageStart).TotalSeconds
             Write-SIInfo ('[{0,4}/{1}] elapsed={2,5:N1}s  hits={3}' -f $progressIdx, $totalToEnrich, $elapsed, $hitAssets)
+            # the same count as the step's progress record (SI-EngineProgress.ps1: at most every 3 minutes)
+            if (Get-Command -Name Step-SIEngineProgress -ErrorAction SilentlyContinue) { $null = Step-SIEngineProgress -Unit 'enrich objects' -Done $progressIdx -Total $totalToEnrich }
         }
         $postureHits = New-Object System.Collections.ArrayList
 

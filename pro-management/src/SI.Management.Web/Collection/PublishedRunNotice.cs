@@ -20,9 +20,20 @@ public static class PublishedRunNoticeText
     /// so the CI pages never present that copy as current.
     public const string CiFindingsAsOf = " · findings per CI as of ";
 
+    /// 3.1.88 (#1650, owner 2026-12-09): a run is shown as soon as its data sync has finished. While its last steps still run
+    /// the line says so -- no newer data is on its way from it ...
+    public const string Finishing = " · this run is finishing its last steps (the daily mail and the checks)";
+    /// ... and when those last steps then did not complete, its data is still what the pages show: said plainly, not as a warning.
+    public const string LastStepsIncomplete = " · the last steps of this run (the daily mail and the checks) did not complete";
+
     /// PURE. What follows the time ("" = nothing): a run going now wins over a run that did not complete.
     public static string Tail(PublishedRunState s) =>
-        (s.Running ? Running : s.RefusedAt is not null ? NotComplete : "") + (s.Partial ? Partial : "");
+        (s.Running ? (s.ShownRunFinishing ? Finishing : Running)
+         : s.RefusedAt is not null ? (s.ShownRunIncomplete ? LastStepsIncomplete : NotComplete) : "") + (s.Partial ? Partial : "");
+
+    /// PURE. Whether the line is a warning: the newest run did not complete and the pages show an earlier one. Not when the
+    /// run that did not complete is the one shown (its data is complete; only its last steps did not finish).
+    public static bool Warn(PublishedRunState s) => !s.Running && s.RefusedAt is not null && !s.ShownRunIncomplete;
 
     /// PURE. Whether the line links to the pipeline (an admin, and the newest run did not complete).
     public static bool LinkToPipeline(PublishedRunState s, bool isAdmin) => isAdmin && !s.Running && s.RefusedAt is not null;

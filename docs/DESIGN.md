@@ -2405,6 +2405,13 @@ per CI, in this order: rules → manual overrides → the owning CMDB's record �
   **complete** Risk Analysis runs (`Test-SIVulnSnapshotComplete` over the run-health heartbeats; unknown is never
   complete); an incomplete run changes nothing; a collection is processed once (`sidata.CiBuildState`
   `FindingStateSnapshot`). One set-based statement.
+  **#1625 (3.1.86) an asset key a retired CI holds is that CI's.** Risk Analysis matches findings only to current CIs, so a
+  retired (deleted) CI's findings that the source still lists arrive under `asset:<id>` with no CI. An asset key whose id a
+  RETIRED CI holds or held (`Get-SIDataRetiredAssetApplySql`: the CI id or a linked object's id, `sidata.CiLink`, with and
+  without SI's id prefixes; every CI holding it retired) is given that CI: its findings of the collection are recorded closed
+  as the CI's retirement (`asset_retired` / `asset deleted in <source>`), its open rows close the same way with the CI named --
+  never seen, opened, reopened or closed as `remediated`. An asset key no CI ever held, or one a current CI holds too, is
+  unchanged. The remediation tasks read the same resolution (asset retired, none opens).
   **2026-10-25 an empty CI id is no CI id; a change of key is not a fix.** A finding no CI holds carries NO CI id (never
   `''`, which matched no CI and closed it as `no_longer_monitored`) -- in both staging paths and in the statement. An
   absent finding under an asset key that the collection reports under a CI instead (the CI's stored finding in
@@ -5791,6 +5798,20 @@ unless the execution started more than 6 hours ago. Where it is asked: the pipel
 updater's own step-aside (an earlier update that is dead is stopped and this one goes on), and the flow job's execution
 guard (a dead flow execution is stopped and the wake-up runs the queue instead of only the clean-up).
 
+**A long run is shown as soon as its data sync step succeeds (3.1.88, #1650; the owner's decision of 2026-12-09, which
+amends the one-trusted-run rule).** In a run of the WHOLE pipeline, when the data sync step has succeeded and every step
+placed before it succeeded (or is switched off), the runner publishes the run at once -- through the same publisher and
+the same checks as at a run's end (the run's own collection complete, not empty, its view data and day totals written,
+not partial, its executive view and, when it ran, its asset build of this run) -- and catches up the copies the pages show
+range by range, under the run's install-lock beat. The daily mail and the verification service, which run after the data
+sync, no longer hold the pages back. At the run's END a run that is already shown is not published again; a run that
+fails, is stopped or is cancelled after it keeps the pages on its collection and records why (the "refused" row). A run of
+one stage, one step or a re-run from a step publishes only at its end, as before. The header line of every page knows such a
+run (each published row names its run, and the run going now is read with it): while its last steps still run it says the
+run "is finishing its last steps (the daily mail and the checks)" -- not "a newer run is in progress"; when those steps then
+did not complete it says "the last steps of this run (the daily mail and the checks) did not complete", not as a warning --
+the data shown is that run's. The stale-data warning names the reason only when the data itself is old.
+
 **The order of a wake-up and of a run's end (live 2026-11-09/10).** A run's end moves only the published run's pointer
 (`Invoke-SIDataPublishRun -SkipCopyCatchUp`, the install lock beaten right before it), then sends the run's report. The
 drain then closes the request, hands a waiting update over (the install lock released right before the updater is started)
@@ -7005,7 +7026,10 @@ removes any of those roles and reads the result back (`setup\_shared\SI-WebJobRi
 `Invoke-SIUpdaterWebJobRightsStep`). A role granted above the resource group, which the updater may not change, is
 named as a support step; an identity that a job shares with the web app or the MCP server is named as a security
 support step. The web pages' Run now, stop, schedule and template-release actions therefore show a message instead of
-acting until they come back in a way that needs no such right.
+acting until they come back in a way that needs no such right. The rights list (`setup\_shared\si-identity-rights.json`)
+says it on EVERY identity (framework SECURITY-BASELINE-1 point 4, 3.1.86, #1617): `"internetFacing": true` on `web` and `mcp`,
+`"internetFacing": false` on `engine`, `updater`, `tagging`, `dbinit`, `sql`, `keys`, `image-patch` and `watch` -- the flag
+Invardia copies into its naming table, never fills in itself.
 
 ### A3. Network -- what is private and what is public
 
@@ -7805,7 +7829,31 @@ line it adds is one the first release added (the same image, tag, build stage an
 gate and is registered with the update platform, but is never installed on the internal environment or the first rings;
 its customer-ring release names the first-rings release that proved those base images. Each release is watched on its own
 rings and switched back on its own: a problem on the customer rings never moves the first rings, and the other way round.
-When every ring runs the same build, it stays one release.
+When every ring runs the same build, it stays one release. Since 3.1.86 there is no limit of two: every build a ring runs
+gets its own base image update, all proven by the first rings' release (framework SEC-LANE-1 G8).
+
+**The Community edition gets every base image update too (3.1.86, framework COMMUNITY-IMAGE-PATCH-2, owner 2026-12-07).**
+Once the Pro update is proven on the first rings, the release tooling publishes the same update for Community: one
+publish request for the four-part version through the one shared publishing client, then it reads the public package back
+and compares it with the Community package of the release it is built on. That package may differ only in base image
+digests, version stamps, release notes, its own What's new and package pins -- no file removed, no other file new, no code
+line changed -- or it is refused and nothing is registered (the vendor's task, never the owner's). Then the version is
+registered with the update platform, which releases it to the Community rings the Pro update is approved for; the
+tooling makes no Community ring call. When the platform does not yet hold the proof it needs, it answers that it waits
+(409 `imagePatchNotProven`, with what it still needs); the tooling says so and registers again on a later pass -- never a
+failure of the Pro update, and the publish request is never sent twice. The unattended image-patch job cannot publish (it
+has no GitHub access), so when its watch passes it opens one task per update for SecurityInsight's session, which runs the
+same step (`Release-SIImagePatch.ps1 -CommunityPatch <version>`). `SI_IMAGEPATCH_COMMUNITY=off` turns the step off. Until the one shared publishing client accepts a four-part version, the step waits and nothing is sent: no Community installation receives an image-only update yet. The release tooling around it follows the same rule: the launcher is attached to the patch's public release (it becomes the latest), the approval handling makes no Community ring call for a patch and never holds Pro back for it, and the Community check holds Community to the release the patch is built on until the patch is registered, then to the patch itself. (Settled with the update platform on 2026-12-08: SecurityInsight sends the one publish request and registers the Community update; the platform judges whether the update changes Community at all. The release tooling and the Community check read that judgement: an update the platform marks as leaving Community unchanged is done at once and Community stays level, a changed one must reach Community, and until it is judged Community is held to the release the update is built on.) An update whose new base images are used only by Pro components changes nothing in the Community package: then no Community release is made, Community stays level on the release it runs, and nothing is published or registered. An update whose image is in the Community package in any other form than pinned to the digest being replaced -- unpinned, on another digest, set through a build argument, or only as part of a longer image name -- would change Community only partly, so it is refused with that reason.
+
+**Installs on other code versions (3.1.86 prepared, ON since 3.1.87).** An install can run a code version no ring serves any
+more. The manifest request carries the code version the install runs (`SI_UPDATER_SEND_RUNNING_VERSION`, on by default
+since the update platform serves it), and the image-patch job lists such versions in its log on every watch pass
+(`SI_IMAGEPATCH_INSTALL_BUILDS`, on by default); 'off' turns either off. The job plans those updates only: building and
+publishing the base image update of such a version is a later step.
+
+**Version stamps in an image-only update.** A version file (`VERSION`, `VERSION.txt`, `version.txt`, `.version`,
+`<name>.version`) may change only its version, written plain (`3.1.86.1`, `v3.1.86.1`) or as the release tag
+(`SecurityInsight-v3.1.86.1`, as the Community package's `VERSION.txt` carries it); anything else in it is refused.
 
 **Every ring call is checked before it is sent (#1327).** Before the release tooling asks the update platform to release a
 version to a ring -- the first rings or the customer rings, Pro or Community, a normal release, a base image update or a
@@ -7816,6 +7864,21 @@ a code release to the customer rings goes to the owner's decision as it always h
 tooling does not know, no answer -- stops the tool before that call and prints the answer with the platform's reasons. A
 version is checked once it is registered (the check refuses a version the platform does not hold yet), so a publish checks its
 ring call right after the upload; a refused check leaves the version registered and released to no ring.
+
+**A code release to the first rings is built on Microsoft's newest base image (#1621, framework RELEASE-BASE-GATE-1).**
+The first time a code version goes to ring 0 or ring 1, every base image it pins must be the newest digest Microsoft
+publishes for that tag. The release tool checks this itself before any gate runs (pre-check 0i): it reads each tag's
+newest digest from Microsoft's registry and stops when a pin is behind, naming the image, the pinned and the newest
+digest and the fix (`release\Update-SIBaseImageDigests.ps1 -Refresh -Apply`, commit, release that commit). When the
+newest digest cannot be read, the release stops too -- it is never judged current. A base image update, a release to the
+customer rings and a second try of the version the ring already runs are not held to this, exactly as the update platform
+does not judge them; for those, 0i keeps its earlier rule (never older than what a ring runs). The update platform makes
+the same judgement on the ring call and its check. Its four answers are handled by their exact names: `baseImageOutdated`
+and `basePinsNotJudgeable` stop the release with the reason and the fix, and nothing is sent again; `baseNotYetSeen` (the
+platform's image watch has not seen the digest yet) and `checkUnavailable` (the platform cannot read the release archive
+right now) are asked again after the wait the platform names (15 minutes when it names none), at most twice, and then
+end as "try again later" -- never as a success. The check answers the same in its own form (a `base:` problem, or the
+outcome `unavailable`) and is handled the same way.
 
 **A switch-back is recorded where releases are recorded (#1326).** When a base image update is switched back, each ring it
 stepped down is also written into the release tooling's own record of what each ring runs (as the normal release's own
@@ -8700,7 +8763,12 @@ collection built before it (the base); the task rows of older collections are re
   base had it closed). A task of the base that is not worked out now is CLOSED as FIXED only on positive evidence: every one of
   its findings is gone and the finding lifecycle closed it as remediated (complete runs only); or -- a bundled task -- the finding
   is still there but the evidence of that copy on the CI was read this run WITH its paths on disk and none of the task's paths
-  holds that library version any more. A retired CI -> asset retired (never fixed); every finding still there exempted ->
+  holds that library version any more. A retired CI -> asset retired (never fixed) -- also its findings that arrive under the
+  bare asset key `asset:<id>` (#1625, 3.1.86: Risk Analysis matches only current CIs, so a deleted server's findings the source
+  still lists come with no CI): an asset key whose id a RETIRED CI holds or held -- its own id or a linked object's
+  (`sidata.CiLink`), with and without SI's id prefixes, the ids Risk Analysis matches by -- and no current CI holds is that CI's:
+  retired, its tasks close as asset retired and none opens (`Get-SIDataRetiredAssetApplySql`, SI-DataCiLifecycle.ps1, the ONE
+  resolution the finding lifecycle and the build-from-changes input read too; indexed seeks per asset key, never a scan); every finding still there exempted ->
   exempted (the exemption undone = the task reopens); a report that asks something else now -> report changed; a finding still
   there (in a complete report) whose task no longer comes out -- its version moved or went blank, the grouping rule now names
   another task or none, the name is now the asset's own, a bundled copy's paths still holding the library under another
@@ -8737,6 +8805,12 @@ collection built before it (the base); the task rows of older collections are re
   (`RemediationTaskSql.DetectedPaths`) -- every path, never the first ten. Both path columns are list columns
   (`GridColumn.Lines`, `Columns/CellLines.cs`): every path in full, one per line; more than three fold into "N paths" that
   opens -- never cut with "...".
+  *Opens on the open tasks (#1627, 3.1.86: closed tasks were listed next to the open
+  ones, for open tasks)*: Tasks per asset opens with State = open, as the other task lists do (`ViewState` task lists: show =
+  open). It is the shared grid's default filter (`GridPlan.DefaultFilters`, `TasksModel.OpenOnly`), on the plain grid and on
+  the grid a report row opens with dimensions chosen: an address that names a State filter wins (`f.State=closed`, or open
+  and closed), a remembered view with a State filter wins (one without keeps the default), "Show everything" (`f=all`) drops
+  it, the scope line says "this view's default filter is on (State)", and the exports carry the rows the screen shows.
   *Where tasks are reachable from (owner 2026-11-18: "why are tasks not shown on the asset ci view", "it isnt linked
   everywhere")*: the asset page (`/Collection/Asset`) and the CI page (`/Cis/Detail`) each have a "Remediation tasks"
   section -- the asset's tasks, open first, the highest risk first, the total said, paged in SQL (25 a page, every page
@@ -10521,6 +10595,7 @@ problem -- no token). A Pro install also mirrors the state into the Pro database
 
 | Answer | What the install does |
 |---|---|
+| `200 { status: 'current', licenceId }`, no `pullToken` (framework LICENCE-REQUEST, LICENCE-REQ-CURRENT-1, 3.1.86, #1615) | The knock proved the licence held here (`currentLicenceId` + `currentLicenceSha256`) and it is already the newest valid one. When `licenceId` is the id of the VERIFIED licence held here (case ignored): state `current` -- licensed, nothing to fetch, no pull, no error; the next knock no sooner than `pollAfterSeconds` (1800 when absent). Another id, no id, or no verified licence held: NOT trusted -- one plain warning, state `error` as for any answer without a pull token. An answer that carries a pull token is a request, pulled as before (`Resolve-SILicenceCurrentAnswer`). The web app reads the unknown status `current` as "no request needed". |
 | `Rejected` (`reason`?) | Stores it with its reason and shows it. Does **not** ask again by itself for 7 days; `Request-SILicense.ps1 -Force` asks at once. |
 | `401 { error: "token" }` | The token is unknown or expired: asks again in the same run (a token older than 30 days is not used at all). |
 | `422 { error: "invalid", fields }` | Reports the fields; the request is not repeated for a day. |
@@ -10769,6 +10844,18 @@ the environment's name and where it comes from (with the admin's *name it* link 
 values are kept. Nothing is lost: every value that left the band is one click away. `js/site.js` treats the card as one
 of the header's menus (one open at a time, Escape and a click outside close it); with a fine pointer it also opens on
 hover and closes 250 ms after the pointer leaves, unless it was clicked open.
+
+**Guard mode on two lines (#1623, owner 2026-12-08: *"har to read, maybe put date under with smaller font"*).** The
+GUARD MODE row keeps "Guard mode" / **Strict** (`hdr-warn`) and puts the end of the stricter period on a second, smaller
+line under it: *until 9 Dec 07:10* (`<small class="brand-sub" data-hdr-guard-until>`, the value stacked by
+`.brand-val-stack`). The end comes from `GuardModeRules.HeaderUntil` (the state's `Until`, only while strict with an end)
+and is written as `Fmt.Time(end, "short")` -- `<time datetime="..Z" data-fmt="short">` with the UTC time as the no-script
+fallback. The ONE browser formatter (`local-time.js`, BRAND-2.10) writes "short" as day + short month + time of day in
+the VIEWER's regional format -- the page's Number format locale (`<html data-number-locale>`, BRAND-2.6): *9 Dec 07:10*
+(en-GB), *9. dec. 07.10* (da-DK) -- and names the time zone in its tooltip; the server never converts. The same link
+(`/Admin/Guards#gstrict-h`); the full text (`GuardModeRules.HeaderText`, "Strict until <time> (release X)") stays in the
+link's `title` and `aria-label`, and `data-utc` on the link shows the title's time in the viewer's zone. Normal (also a
+period ended early, which still shows "Normal") and no end: no second line.
 
 **Widths.** < 1440 px: tighter gaps, shorter name. < 1280 px: the chips drop their words (icon + count + tooltip /
 `aria-label` stay), a smaller logo. < 1100 px: the search is an icon, the ring chip and the captions above the
@@ -13488,6 +13575,22 @@ timeout; a failure is said once and the job still ends well.
 stored its findings (since 3.1.85 -- the figures Invardia's release gate reads arrive within minutes), and when the run ends;
 at most once per run and edge, and a start that fails is one line, never a failed step.
 
+**The licence on the heartbeat (framework LICENCE-REQUEST + HEARTBEAT-FIELDS, 3.1.86, #1616).** `LicenceId`, `LicenceState`
+and `GraceUntil` come from `Get-SIHeartbeatLicenceFields` (pure): the job's OWN read of `SI-License` when it found a licence
+(any verifier word but Missing), else the held licence the updater verified and recorded -- `cfg.InstallState` `Licence`
+(`ConvertTo-SILicenceSummaryJson`), read with `LicenceRequest` in ONE select through the job's Pro database seam
+(`Read-SIHeartbeatLicenceRows`; si_engine reads `cfg.InstallState` already: no new right). Until 3.1.86 `LicenceId` was null
+at every install: the job's own read found no licence, and nothing else filled it. The words are the framework's closed list:
+Valid -> `valid`; Grace -> `grace` with `GraceUntil` (the last grace day, `yyyy-MM-dd`, only with grace); Expired -> `expired`;
+Invalid (a licence held but not readable / verifiable) -> `unreadable`; no licence held while the licence request is
+`requested` / `pending` -> `waiting`; NotYetValid or nothing held -> `none` (NotYetValid is not in the framework text, so it
+stays `none`). `LicenceId` only from a licence that verified (lower-case GUID; anything else is left out). The shared uplink
+client keeps only the older four words, so `Set-SIHeartbeatLicenceWire` sets the word beside it. Switch
+`SI_Uplink_SendLicenceWords` (job variable `SI_UPLINK_SENDLICENCEWORDS`): auto = every ring (live at Invardia 2026-12-07);
+off = `waiting` / `unreadable` said as `none`, no `GraceUntil`. A heartbeat refused with a new word or `GraceUntil` goes again
+ONCE with `none` and without it (`Send-SITelemetryRecordWithFallback`). The end-of-run heartbeat and the run reports keep the
+older four words.
+
 **Its name for customers: the Invardia support link (framework SUPPORT-LINK-1).** Everywhere a customer reads it -- the Jobs
 page, the job's own log lines, the update's lines, the permission notes, the environment report and the documentation -- the
 job is the **Invardia support link**: *"Sends SecurityInsight's health and run results to Invardia support, so support can see
@@ -13575,7 +13678,15 @@ has no line of its own, one plain log line). The loops and their words:
 | the risk analysis's long reads (query slices of the running reports, the AI summary and key figures) | `query slices 412 of 544 done`, `rows ...` |
 
 A loop whose total is not known says what it has done; a pass that does more than the total it was given says its count
-alone. The progress is measurement only: it never changes a row of product data, a decision or the order of the work, and
+alone.
+
+**The collections (identity, endpoint, Azure, public IP) say how far they are too (3.1.88).** One ticker per collection
+run counts the records discovered so far (`discover records 12,000`), then the objects collected, enriched and classified
+(`collect objects 1,200 of 5,000`, `enrich objects ...`, `classify objects ...`) -- the same counts the run's log lines
+already showed. A collection run in one piece writes its step's own record. A collection in parts writes each queue
+worker's own record, and the heartbeat reads, for a step in parts, the newest record of the step's own execution and its
+workers (`caj-si-<step>-worker`, since the step started): whichever moved last gives both `lastProgressUtc` and
+`progress`. The progress is measurement only: it never changes a row of product data, a decision or the order of the work, and
 a progress record that cannot be written is said once in the log and the step goes on.
 
 **A risk analysis report in a long recovery keeps its step moving (#1274).** A report whose query slices advanced hunting
@@ -13652,6 +13763,45 @@ built, no file is written and nothing is sent. `SI_Telemetry_Endpoint` changes t
 - **Never at the cost of the report.** Anything here that fails is left out; a report that Invardia does not take with these
   fields is sent again once without them; the report is kept under the uplink's size limit by shortening, then leaving out,
   the details and the least severe items.
+- **The web app's restarts (`WebApp`, 3.1.86, REQUIREMENTS #1626; framework WEBAPP-HEALTH-SIGNAL-1 + HEARTBEAT-FIELDS).**
+  Every identified heartbeat carries exactly `{ restarts1h, restarts24h, probeFailures1h, lastRestartUtc, lastRestartReason,
+  readUtc }`, so Invardia's web app restart control sees a restart loop (red at 3 restarts or 3 failed probes in an hour).
+  *Where it comes from:* the heartbeat finds the web app on the containerApps page it already reads (Update / Sizing /
+  SignIn), then makes ONE query of the web app's Container Apps system log (`ContainerAppSystemLogs`), which the environment
+  sends to the install's own workspace (#220) -- the same Log Analytics read the heartbeat's identity makes for `Sources`, so
+  no new right. *What counts:* a restart is a container that starts AGAIN inside its replica (a second `ContainerStarted` of
+  the same container, or one of a replica scheduled before the 48-hour look-back); a replica's first start (scale out, a new
+  revision) is not, so SI never names a restart `deploy` or `scale`. Failed probes are the `ProbeFailed` events of the last
+  hour. The last restart's reason: `oom` (its container ended OOMKilled), `probe-failed` (it ended on a probe, or the replica
+  failed a probe within 15 minutes before), `crash` (it ended / crashed), else `unknown`. *Left out, said once:* no web app
+  (engine only), the containerApps list or the query not read, or a system log with no event of the whole environment in
+  24 hours (the log does not reach the workspace -- never zeros that are not known). On every ring
+  (`SI_UPLINK_SENDWEBAPP` off turns it off); an anonymous install sends no heartbeat from the tick at all. Code:
+  `engine/_shared/SI-HeartbeatFields.ps1` (`Get-SIHeartbeatWebAppKql`, `ConvertFrom-SIHeartbeatWebAppRows`, the `WebApp`
+  builder in `New-SIHeartbeatFields`, the `WebApp` case of `Test-SIHeartbeatField`).
+
+**Health telemetry is on by default for every identified install (#1624, owner 2026-12-08: *"health telemetry must be on
+acrosss all solutions"*).** An install is IDENTIFIED when it has its install key (Pro / trial; `Get-SITelemetryContext`
+Mode); a Community install never reads a Key Vault and is always ANONYMOUS, and an anonymous install sends none of what
+follows. Three rules:
+- **A field Invardia takes from every ring is sent also when the ring is not known.** Every field switch (`SI_Uplink_Send<Field>`
+  and its job variable; on / off / a ring list / auto) answers 'auto' from the field's confirmed rings. A ring that could not
+  be read used to silence every one of them; now an identified caller passes `-RingUnknownOn` (`Resolve-SIUplinkFieldSwitch`,
+  and the hold-field, release-control and guard-heal switches), and a field confirmed on rings 0-3 is on. The callers that
+  pass it are the identified ones only: the half-hourly heartbeat job (it returns before anything for an anonymous install),
+  `New-SIHeartbeatFields`, the release fields after their anonymous return, the run report's hold fields when not anonymous,
+  the guard reports by the context's Mode. A field Invardia does not take on every ring yet stays off; 'off' stays the
+  per-install kill switch.
+- **A failed run with a known class and no code of its own carries the generic code of its class** (path g,
+  `SendRunGenericCodes`): on, since Invardia splits a generic code's fix request by job + step + text; identified only.
+- **The setup report carries the install's permissions** (`Permissions { expected, missing }` + `MissingIds`): every engine
+  writes its own permission check on its run-end record (`PermissionGaps`, with `checked` = what it could tell); the setup
+  report reads every engine's newest record of the last 8 days in one Log Analytics query and counts the newest per
+  identity (`Get-SISetupPermissionsFromRuns`). Nothing readable = the block is left out, never guessed.
+The Get Started steps (`GetStarted`, by the catalog's step ids) are sent too since 3.1.87, when the update platform
+imported SI's step ids (`SendGetStarted`, one line to switch off).
+What stays off is what Invardia's closed contract does not take yet (`normalRunMinutes`; `runProgress`) -- each one line
+to switch on when it does.
 
 ### Guard events — a tripped safety check mails a person and tells Invardia (#277)
 
@@ -14015,6 +14165,15 @@ customer gave), its reason only `given`; never a record key, name or person. Ide
 200 reports and 32 KB (reports cut first, `truncated` said). Sent at the end of every daily cycle -- the cycle that changes the
 state included. **Behind `SI_Telemetry_SendHealth`, OFF by default**: switched on per ring after Invardia has confirmed the kind
 through one ring 0 call (framework §12.22 item 3); it switches off without a release.
+
+**The counts of every source and report (3.1.88), behind `SI_Telemetry_SendHealthCounts`, OFF until Invardia says its
+intake takes them.** ON: the `cycle` object gains `checkedUtc` (when the cycle checked) and `collectionUtc` (the collection
+it compared; `null` when not known), and the record carries `results [ { kind 'source' | 'report', name (at most 64
+characters), sampled, found, missing, allowed, verdict 'ok' | 'anomalous' | 'not-checked' | 'not-used' } ]` right after
+`reports` -- every source and report of the cycle, the ones not checked or not used included, at most 40: the anomalous
+first, then not checked, ok, not used, sources before reports. The 32 KB limit counts `results`, and `results` is cut first
+(from its end, so an anomalous one stays longest), then reports, then sources; `truncated` says a list was cut. OFF = the
+record of before, byte for byte.
 
 **Existing installs.** The update applies `sql/si-pro-settings.sql` (five tables, one procedure, additive); until then the check
 prints its result and stores nothing, and nothing is held. The first cycle starts Healthy; an Unhealthy state needs three
@@ -14601,6 +14760,62 @@ answered:
 
 A read that fails (or an answer that is not whole) leaves THAT key out with one line -- never the rest of `Database`, never a
 failed heartbeat. Exactly these names (Invardia adds them to SI's closed contract), behind the switch `DatabaseSendHealth`.
+
+**The statistics stay fresh: the full pass runs when it is OWED, resumes where it stopped, and every refresh is recorded
+(3.1.86, #1622, framework SQL-STATS / SQL-STATS-PROOF).** Proven on 3.1.85: the data sync's own refresh at its end recorded only
+failures, so `statsRefreshedUtc` moved only with the full pass after the run -- and that pass ran only when THE SAME wake-up ran a
+run that ended Succeeded / Failed / Stopped: a cancelled run never got it, and a wake-up that started the updater skipped it for
+good. The procedure took a columnstore index's statistic, which cannot be updated, so it failed every pass and stayed stale; and
+the telemetry's stale share counted it, and the wide statistics the refresh skips on purpose, and was re-read only after a full
+pass. Now (`engine/_shared/data-sql/SI-DataStatistics.ps1`, no new right, no new job):
+
+1. **Columnstore left out.** `sidata.StatisticsRefreshTable` (marker `si-statistics-refresh columnstore-skip`, made again over an
+   older v2 by the schema apply) and the data sync's table list (`Get-SIDataStatisticsRewrittenSql`) never take the statistic of
+   an index of type 5 / 6; the database keeps it itself.
+2. **The data sync's refresh is a refresh.** When it left nothing undone (every stale table inside its budget, no statistic
+   failed, no error -- or nothing was stale) it records `StatisticsRefresh` with `"scope":"datasync"` (the full pass:
+   `"scope":"full"`), so `statsRefreshedUtc` moves. The heartbeat's kept stale read is read again after ANY recorded refresh
+   (`StatisticsRefresh` or `StatisticsRefreshFailed` newer than it).
+3. **Owed.** The data sync writes cfg.InstallState `StatisticsRefreshOwed` (when it started writing, ISO UTC) before its first
+   write -- a run cancelled later still leaves it. The full pass keeps its own row `StatisticsRefreshPass`
+   `{"after","started","done","said"}`. OWED = a data sync started after the last pass that went through every table
+   (`Test-SIDataStatisticsPassOwed`). The wake-up reads it (only when it may do the upkeep) and the decision
+   (`Get-SIPipelineUpkeepDecision -Owed`) runs the pass with or without a run of its own; a wake-up that starts the updater still
+   does no upkeep -- the next one finds the pass owed. The schedules mode does the same. Nothing recorded yet (an install before
+   3.1.86) = not owed: the pass after a run, as before.
+4. **Resumed.** With `-Resume` the pass writes its place after every table; a pass cut off part-way (the execution ended, a lost
+   connection) goes on after that table on the next wake-up -- from the first table when a newer data sync began since it
+   started. The cut-off is recorded ONCE as a failed refresh (`Database.statsRefreshFailed`): by the pass itself when it stopped
+   on an error (`said` 1), else by the pass that resumes it.
+
+**The refresh does not wait for a run to end (3.1.88, #1640, framework SQL-STATS).** At a large installation no run reached its
+end for three weeks, and the owed pass runs only on a wake-up that holds no run. Now:
+
+1. **The asset build** (the map's assetBuild step) marks the pass owed when it STARTS, and when it has ended (succeeded or failed
+   after it started) the runner refreshes the stale tables at once, before the next step starts -- the same refresh as the data
+   sync's (one table per call, a tenth of the build's time as its budget, at least a minute), the run's lock beaten after every
+   table, recorded with `"scope":"step"`.
+2. **While the run collects.** A wake-up during a run (under its own exclusive 'housekeeping' row) runs the resumable full pass
+   when it is owed or the last pass through every table is older than a day -- only while the running run is a whole-pipeline run
+   still in its Collect stage and no update waits. Before EVERY table it asks both again (`-Continue`); either one = it PAUSES
+   there (the place kept, `said` 1, not a failure, not done) and the next chance goes on after that table. The refresh after the
+   run still steps aside when an update waits.
+
+**The telemetry count, behind `SI_HB_STATS_COUNT_REFRESHABLE` (default OFF: the shape of statsExcluded still has to be agreed with Invardia, whose contract takes a whole number).** ON: `statsStalePct` counts only the statistics the refresh can
+**The telemetry count, behind `SI_HB_STATS_COUNT_REFRESHABLE` (default ON since 3.1.88; off / 0 / false turns it off).** ON: `statsStalePct` counts only the statistics the refresh can
+refresh -- not a columnstore index's (type 5 / 6), not an auto-created one on a column wider than 900 bytes or of max length --
+and `Database` carries one more key right after `statsRefreshedUtc`:
+
+| key | shape | what it is |
+|---|---|---|
+| `statsExcluded` | a whole number 0 - 100,000 | how many computed statistics are left out of `statsStalePct` (columnstore + wide) |
+
+The split by reason is written to the heartbeat's log only, once per catalog read: *"statistics left out of the stale share: N
+(columnstore X, wide columns Y)"*. A total over 100,000 leaves the statistics keys out for that heartbeat (said in the log):
+the receiver would otherwise read the share as covering every statistic, which it does not.
+What changes for the reader: the share's numerator AND denominator drop the two kinds, so an install whose columnstore or wide
+statistic is stale reads lower, never higher. OFF = the statement of before byte for byte, today's numbers, no `statsExcluded`
+key. The kept read carries its mode (`"refreshable":1`) and both reason counts; a switch that changed reads again.
 
 **Columnstore indexes on the read-heavy tables (#1316, SCALE-2 -- one setting, ON by default).** The data sync's summary
 groups, key figures and changes phases scan a whole collection of `sidata.Finding` and group / total it (per CI, issue and
@@ -15513,3 +15728,39 @@ which is stripped from every public publish.*
   said once per process. `minimum` and `off` stay the customer's choice. `SI_Telemetry_SendHealth` sends by default (as the
   code has since CR2); the texts now say so. No SI code ever wrote either value, so existing installs reach the new
   default without an updater step.
+- **The setup report comes from the heartbeat (#1618, 3.1.86; framework UPLINK-SETUP, UNKNOWN-NOT-GREEN, JOB-RUN-LIMIT).**
+  The half-hourly heartbeat job (`Send-SIHeartbeatTick`) builds the daily setup report from what IT already reads -- no new
+  right, no new Azure call: right after its fields are built (before the 48 KB limit may drop one),
+  `Get-SISetupControlStatesFromHeartbeat` (engine/_shared/SI-SetupUplink.ps1, PURE) maps the ten critical onboarding
+  controls; the context's controls (ring, uplink key, licence, updater, secret hand-over) come from `Get-SISetupControlStates`
+  as before, and the ten win. The report is sent AFTER the heartbeat was taken (a refused one never costs the heartbeat;
+  refused with every control it goes once more with the minimum list) and recorded as taken in cfg.InstallState
+  `SetupReport` `{ day, sentUtc, by }`: ONE report per UTC day (`Test-SISetupReportDue`). An extra heartbeat (support change,
+  run start / end, findings stored) never sends one. The run-end path (`Send-SITelemetryRunEnd`) reads the same row and
+  defers: no report once the heartbeat has sent one, none when one was taken today; without the Pro database it sends as
+  before (nothing can be recorded, and the heartbeat sends none).
+  | control | ok | missing / wrong | unknown ("cannot tell: why") |
+  |---|---|---|---|
+  | mail-sender | the newest send after the newest failure (Mail) | wrong: a failure as new or newer | set up, never sent; **value `off`** (state unknown, neutral at Invardia) when SI_Mail_Mode none, or no mode + no sender + never sent |
+  | alert-recipients | >= 1 address in SI_GuardMail_To / MailTo, or a SuperAdmin with an address (a count, ONE small read) | missing: none | settings not readable |
+  | identity-permissions | Warnings read (this tick), no si-perm-1001..1004, and every collection's last good run within 48 h (2x its daily interval; framework UPLINK-SETUP) | wrong: any of them (a run refused on permissions) | no Warnings / Sources (read-failed), a collection never ran (not-run-yet), older than 48 h (not-measured) |
+  | sql-reachable | the heartbeat's settings read of its Pro database answered | wrong: it failed | no database to try |
+  | last-pipeline-run | LastRun.result complete | wrong: failed / partial / cancelled | no finished run (or LastRun off) |
+  | last-ci-build | Collections ciBuild complete (else sidata.CiBuildState LastBuildStatus ok, one key read) | wrong: failed / partial | running now, never built, not read |
+  | la-ingestion | Sources logAnalytics answered with its lag | wrong: an error class | no run-health row in 6 h, no Sources |
+  | sources-returned-rows | defender, graph, azure, exposureGraph each answered within 36 h, no error class (Defender for Cloud never expected) | wrong: one stale / erroring / absent (named) | the run-health query failed or did not run |
+  | run-limits | every caj-si-* job carries replicaTimeout 604 800 s (read exactly from the ONE ARM job list, `ReplicaTimeoutSec`); the timer jobs keep their own | wrong: any other below (named) | job list not read, a limit not read, no SI job found |
+  | backup-configured | caj-si-config-backup's last run succeeded within 2 days (Jobs) | missing: no such job; wrong: failed / older / never ran | job list or Jobs not read |
+  run-limits follows JOB-RUN-LIMIT as Invardia decided it 2026-12-08: EVERY SI job carries 604 800 s -- caj-si-updater,
+  -dbinit, -index-build and -supportsql are defined so (new installs) and raised by the update (Invoke-SIJobFloor; the
+  updater by step 8b), each READ BACK, never lowered. THE TIMER EXCEPTION (Get-SITimerJobNames): caj-si-heartbeat (840 s),
+  caj-si-signin-methods (840 s) and caj-si-image-check (7 200 s: it BUILDS image-only security patches -- the framework's build-length clause -- and steps aside when an earlier run or an update runs, SI-UpdaterImageCheck.ps1) -- a fixed short timer, no customer-data processing -- keep
+  their own limit, count as ok and are named in the setup catalogue; each reports a stopped run in the heartbeat's Jobs block
+  (the heartbeat reads the image check's executions too). The image patch job (Invardia's resource group) and the sizing probe
+  (a name only) are never judged. Any other SI job below 604 800 s = wrong, named. reasonClass (closed: no-access |
+  not-applicable | not-run-yet | read-failed | not-measured) is set on every unknown control and SENT only while
+  `SendReasonClass` is on (ON since 3.1.87, when Invardia's schema took `reasonClass`). A run that ran long or was stopped is a capacity
+  signal (run reports), never this control. Invardia's control item is CLOSED (`{ id, state, value, sinceUtc, reasonClass }`, an unknown
+  key rejects the WHOLE report): the "cannot tell" detail beyond its class is said in the tick's one log line
+  (`ConvertTo-SISetupControlLine`). `New-SISetupReport` keeps the value `off` on mail-sender (Invardia setup.ts
+  MAIL_SENDER_OFF) and still drops any other value on a control without an enum.

@@ -7,7 +7,7 @@
   "fixes": [
     {
       "title": "'What changed' in minutes",
-      "text": "On very large installs the 'What changed' comparison with the previous collection could run for hours and hold back the remaining summaries of a data sync. It now reads each collection directly and finishes in minutes. Same results."
+      "text": "On very large installs the 'What changed' comparison could run for hours and hold back a data sync's other summaries. It now reads each collection directly and finishes in minutes, with the same results."
     }
   ]
 }

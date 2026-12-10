@@ -2,7 +2,7 @@
   "version": "3.1.80",
   "date": "2026-12-04",
   "type": "fix-only",
-  "summary": "A brief database connection drop no longer fails the daily run, slow pages are faster, and updates wait when the update service is busy.",
+  "summary": "A brief database connection drop no longer fails the daily run, and slow pages are faster.",
   "new": [],
   "fixes": [
     {

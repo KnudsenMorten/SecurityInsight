@@ -133,7 +133,7 @@
   {
     "code": "si-ra-0303",
     "title": "Risk Analysis ran out of memory on a report",
-    "causeClass": "out-of-memory",
+    "causeClass": "too-large",
     "appliesTo": {
       "capabilities": [],
       "licences": []
@@ -1557,7 +1557,7 @@
   {
     "code": "si-flow-1209",
     "title": "A step of the pipeline ran out of memory",
-    "causeClass": "out-of-memory",
+    "causeClass": "too-large",
     "appliesTo": {
       "capabilities": [],
       "licences": []
@@ -1763,7 +1763,7 @@
   {
     "code": "si-flow-1217",
     "title": "A run ran out of memory",
-    "causeClass": "out-of-memory",
+    "causeClass": "too-large",
     "appliesTo": {
       "capabilities": [],
       "licences": []

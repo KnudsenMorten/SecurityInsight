@@ -301,30 +301,35 @@ Describe 'an out-of-memory reading a lookup is its own cause (si-ra-0303) and fr
 }
 
 Describe 'the run record and the catalogue: out-of-memory is si-ra-0303 (support, a ticket)' {
-    It 'the large install''s own text maps to out-of-memory / si-ra-0303 (it was read as too-large before)' {
+    It 'the large install''s own text maps to too-large + memory / si-ra-0303 (3.1.88: the framework''s closed list has no class of its own for it)' {
         $c = Get-SIReportCause -State 'NotComplete' -Text $script:LmhText
-        $c.CauseClass | Should -Be 'out-of-memory'
+        $c.CauseClass | Should -Be 'too-large'
+        $c.MissingName | Should -Be 'memory'
         Resolve-SIReportCauseCode -Cause $c | Should -Be 'si-ra-0303'
     }
     It 'the new text maps to it too, and the item carries it' {
         $e = New-RALookupOutOfMemoryError -What 'its lookups' -Line 'Exception of type ''System.OutOfMemoryException'' was thrown.'
         $i = @(ConvertTo-SIUplinkReports -Facts @([pscustomobject]@{ Report = 'Identity_Admin_LogonTo_InternetExposedDevice_Summary'; State = 'NotComplete'; Why = $e.Message }) -Version '3.0.0.202610160900' -Catalogue $script:Catalogue)[0]
         $i.Code | Should -Be 'si-ra-0303'
-        $i.CauseClass | Should -Be 'out-of-memory'
+        $i.CauseClass | Should -Be 'too-large'
+        $i.MissingName | Should -Be 'memory'
         $i.Action | Should -Be 'support'
     }
-    It 'the catalogue entry: class out-of-memory, support acts, a ticket' {
+    It 'the catalogue entry: class too-large, support acts, a ticket; out-of-memory is NOT on the cause class list' {
         $e = $script:Catalogue | Where-Object code -eq 'si-ra-0303'
         $e | Should -Not -BeNullOrEmpty
-        $e.causeClass | Should -Be 'out-of-memory'
+        $e.causeClass | Should -Be 'too-large'
         $e.action | Should -Be 'support'
         $e.whoActs | Should -Be 'support'
         $e.opensTicket | Should -BeTrue
         $e.customerText | Should -Not -Match '#\d'
-        (Get-SIUplinkCausesContract).CauseClasses | Should -Contain 'out-of-memory'
+        (Get-SIUplinkCausesContract).CauseClasses | Should -Not -Contain 'out-of-memory'
     }
     It 'NEGATIVE: a result over the size limit is still too-large, not out of memory' {
-        (Get-SIReportCause -State 'Failed' -Text 'it failed: Query execution has exceeded the allowed limits').CauseClass | Should -Be 'too-large'
+        $n = Get-SIReportCause -State 'Failed' -Text 'it failed: Query execution has exceeded the allowed limits'
+        $n.CauseClass | Should -Be 'too-large'
+        $n.MissingName | Should -Not -Be 'memory'
+        Resolve-SIReportCauseCode -Cause $n | Should -Not -Be 'si-ra-0303'
     }
 }
 

@@ -6,7 +6,7 @@
   "new": [
     {
       "title": "AI works without a key",
-      "text": "Turn AI on and set the Azure OpenAI endpoint and deployment. SecurityInsight signs in with its own identities, so no key is stored. Give them the role Cognitive Services OpenAI User on the resource, or ask your support partner."
+      "text": "Turn AI on and set the Azure OpenAI endpoint and deployment; SecurityInsight signs in with its own identities, so no key is stored. Give them the role Cognitive Services OpenAI User on the resource, or ask your support partner."
     }
   ],
   "fixes": [

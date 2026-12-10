@@ -461,6 +461,11 @@ CREATE TABLE cfg.StepProgress (
     Beats           BIGINT          NOT NULL CONSTRAINT DF_StepProgress_Beats DEFAULT 0
 );
 
+-- (review of 3.1.88, B4) the reads by job (the heartbeat's newest mark of a job, the runner's "is this step moving" check) seek
+-- here instead of reading every execution's row; the rows older than 30 days are removed by cfg.PerfSampleSave (below)
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_StepProgress_Job' AND object_id = OBJECT_ID('cfg.StepProgress'))
+CREATE INDEX IX_StepProgress_Job ON cfg.StepProgress (Job, LastUtc DESC) INCLUDE (Done, Total, Phase);
+
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ConnectorRun_Name' AND object_id = OBJECT_ID('cfg.ConnectorRun'))
 CREATE INDEX IX_ConnectorRun_Name ON cfg.ConnectorRun (ConnectorName, StartedAt);
 
@@ -3364,6 +3369,10 @@ BEGIN
     DELETE FROM cfg.PerfSample WHERE TimeUtc < DATEADD(day, -30, SYSUTCDATETIME()) OR (Metric LIKE N''size.%'' AND TimeUtc < DATEADD(day, -2, SYSUTCDATETIME()));
     DECLARE @pruned INT = @@ROWCOUNT;
     COMMIT;
+    -- (review of 3.1.88, B4) the steps'' progress rows (one per job execution) older than 30 days go too -- a batch per tick,
+    -- outside the samples'' transaction (nothing reads a progress mark that old)
+    IF EXISTS (SELECT 1 FROM sys.tables WHERE object_id = OBJECT_ID(N''cfg.StepProgress''))
+        DELETE TOP (5000) FROM cfg.StepProgress WHERE LastUtc < DATEADD(day, -30, SYSUTCDATETIME());
     SELECT @added AS Added, @updated AS Updated, @pruned AS Pruned;
 END');
 

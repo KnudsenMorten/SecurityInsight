@@ -2,12 +2,12 @@
   "version": "3.1.85",
   "date": "2026-12-07",
   "type": "fix-only",
-  "summary": "Defender for Cloud is optional per subscription, a release that adds a column no longer holds back data, a paused index build is finished first, and the identity move leaves broad Graph rights out.",
+  "summary": "Defender for Cloud is optional per subscription, and a release that adds a column never holds back data.",
   "new": [],
   "fixes": [
     {
       "title": "Defender for Cloud is optional per subscription",
-      "text": "A subscription without Defender for Cloud gives a complete, empty answer, never a data health alarm. Its earlier findings are held as not known, never read as fixed. Data health no longer compares today's data with an old collection."
+      "text": "A subscription without Defender for Cloud gives a complete, empty answer, never a data health alarm, and its earlier findings are held as not known, never read as fixed. Data health no longer compares today's data with an old collection."
     },
     {
       "title": "A new column no longer holds back data",

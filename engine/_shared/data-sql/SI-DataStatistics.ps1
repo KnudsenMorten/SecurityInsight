@@ -45,6 +45,48 @@ SELECT CONVERT(bit, 1) AS Ready, @t AS TableName, @r AS Refreshed, @f AS Failed,
 '@
 }
 
+function Invoke-SIDataStatisticsCall {
+    <#
+        (review of 3.1.88, B1) ONE call of the refresh procedure (-Sql, -Params), its answer rows returned. One call refreshes
+        EVERY stale statistic of one table -- 50-60 s each at an S2 database, minutes for a wide table -- and the lock that says
+        the caller is alive (the run's install lock, the wake-up's 'housekeeping' row) is judged dead 15 minutes after its last
+        beat. With -Beat and a seam that carries its connection (SIConnectionInfo, New-SIDataSqlInvoke), the call runs on its
+        own connection in a background runspace and -Beat is called every -BeatSeconds WHILE it runs. Without either: the call
+        of before (& $Invoke). Throws what the call throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Sql, [hashtable]$Params = @{}, [scriptblock]$Beat, [double]$BeatSeconds = 30)
+    $ci = if ($Invoke.PSObject.Properties['SIConnectionInfo']) { $Invoke.SIConnectionInfo } else { $null }
+    if (-not $Beat -or -not $ci -or -not "$($ci.ConnectionString)".Trim()) {
+        return @(& $Invoke $Sql $Params 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+    }
+    $work = {
+        param([string]$Cs, [string]$Token, [string]$Text, [hashtable]$P)
+        $cn = New-Object System.Data.SqlClient.SqlConnection($Cs)
+        if ($Token) { $cn.AccessToken = $Token }
+        try {
+            $cn.Open()
+            $c = $cn.CreateCommand(); $c.CommandText = $Text; $c.CommandTimeout = 0
+            foreach ($k in @($P.Keys)) { $v = $P[$k]; if ($null -eq $v) { $v = [System.DBNull]::Value }; [void]$c.Parameters.AddWithValue('@' + $k, $v) }
+            $rd = $c.ExecuteReader(); $rows = New-Object System.Collections.Generic.List[object]
+            try { do { while ($rd.Read()) { $h = @{}; for ($i = 0; $i -lt $rd.FieldCount; $i++) { $h[$rd.GetName($i)] = $(if ($rd.IsDBNull($i)) { $null } else { $rd.GetValue($i) }) }; $rows.Add($h) } } while ($rd.NextResult()) }
+            finally { $rd.Close() }
+            $rows.ToArray()
+        } finally { $cn.Dispose() }
+    }
+    $ps = [powershell]::Create()
+    try {
+        $null = $ps.AddScript($work.ToString()).AddArgument([string]$ci.ConnectionString).AddArgument([string]$ci.AccessToken).AddArgument($Sql).AddArgument([hashtable]$Params)
+        $h = $ps.BeginInvoke()
+        $since = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $h.AsyncWaitHandle.WaitOne(500)) {
+            if ($since.Elapsed.TotalSeconds -ge $BeatSeconds) { try { $null = & $Beat } catch { }; $since.Restart() }
+        }
+        $out = @($ps.EndInvoke($h))
+        if ($ps.HadErrors -and $ps.Streams.Error.Count -gt 0) { throw $ps.Streams.Error[0].Exception }
+        @($out | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+    } finally { $ps.Dispose() }
+}
+
 # =====================================================================================================================
 #  #1372 THE TABLES THE DATA SYNC REWROTE, REFRESHED AT ITS END (owner 2026-11-25: "Refresh stats in the run"). Measured at
 #  internal (3.1.47, Azure SQL S2, 12:13-12:20Z): right after the data sync rewrote its big tables, the first page reads
@@ -77,6 +119,9 @@ LEFT JOIN sys.indexes AS i ON i.object_id = s.object_id AND i.index_id = s.stats
 OUTER APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS sp
 OUTER APPLY (SELECT SUM(p.rows) AS N FROM sys.partitions AS p WHERE p.object_id = s.object_id AND p.index_id IN (0, 1)) AS tr
 WHERE ISNULL(i.is_hypothetical, 0) = 0
+  -- 3.1.86 (the same rule as the procedure, columnstore-skip): the statistic of a columnstore index (type 5 / 6) cannot be
+  -- updated -- it never makes its table count as rewritten (it failed every pass: NCCI_Finding_Load)
+  AND ISNULL(i.type, 0) NOT IN (5, 6)
   -- the same rule as the procedure (2026-12-03): an auto-created statistic on a column wider than 900 bytes or of max length
   -- is never refreshed, so it never makes its table count as rewritten
   AND (s.auto_created = 0 OR NOT EXISTS (SELECT 1 FROM sys.stats_columns AS sc
@@ -127,10 +172,22 @@ function Invoke-SIDataStatisticsRefreshRewritten {
         Error; Lines }.
     #>
     # -RecordInvoke (3.1.85): the SETTINGS database seam -- a failure this refresh warns of is recorded there (Save-SIDataStatisticsFailure)
-    param([scriptblock]$Invoke, [double]$SyncSeconds = 0, [double]$BudgetSeconds = 0, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Clock, [scriptblock]$RecordInvoke)
+    # #1640 (3.1.88): the pipeline runner calls it too, right after the asset build ended -- -Beat (the run's lock, after every
+    # table), -By (who records), -Scope 'step' (the record's scope) and -Writer (the words: 'this data sync' = the lines of before)
+    param([scriptblock]$Invoke, [double]$SyncSeconds = 0, [double]$BudgetSeconds = 0, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Clock, [scriptblock]$RecordInvoke,
+          [scriptblock]$Beat, [string]$By = 'caj-si-asset-datasync', [ValidateSet('datasync', 'step', 'collect')][string]$Scope = 'datasync', [string]$Writer = 'this data sync',
+          # (review of 3.1.88, B1) the lock beaten every -BeatSeconds WHILE one table's call runs too (Invoke-SIDataStatisticsCall)
+          [double]$BeatSeconds = 30,
+          # (review of 3.1.88, B2) the refresh of a wake-up DURING a run (-Scope 'collect'): -ExcludePrefix -- tables left out (the
+          # asset build rewrites '[sidata].[Ci' soon after Collect: refreshing them now is wasted); -Continue { } -- asked before
+          # every table ('' = go on, any text = pause there); -MarkPassDone -- nothing stale left and nothing left out = the full
+          # pass is done (no longer owed)
+          [string[]]$ExcludePrefix = @(), [scriptblock]$Continue, [switch]$MarkPassDone, [scriptblock]$UtcNow = { [datetime]::UtcNow })
     $inv = [Globalization.CultureInfo]::InvariantCulture
+    $writerThe = $Writer -replace '^this ', 'the '
     $budget = if ($BudgetSeconds -gt 0) { $BudgetSeconds } else { Get-SIDataStatisticsRewrittenBudget -SyncSeconds $SyncSeconds }
-    $res = [pscustomobject]@{ Ready = $false; Tables = 0; Names = @(); Refreshed = 0; Failed = 0; Deferred = 0; FailedError = ''; Left = 0; LeftNames = @(); Budget = $budget; Seconds = 0.0; Error = ''; Lines = @() }
+    $res = [pscustomobject]@{ Ready = $false; Tables = 0; Names = @(); Refreshed = 0; Failed = 0; Deferred = 0; FailedError = ''; Left = 0; LeftNames = @(); Budget = $budget; Seconds = 0.0; Error = ''; Lines = @()
+                              Excluded = 0; Paused = $false; PausedWhy = '' }
     if (-not $Invoke) { return $res }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     if (-not $Clock) { $Clock = { $sw.Elapsed.TotalSeconds }.GetNewClosure() }
@@ -140,11 +197,21 @@ function Invoke-SIDataStatisticsRefreshRewritten {
     $lines = New-Object System.Collections.Generic.List[object]
     try {
         $todo = @(@(& $Invoke (Get-SIDataStatisticsRewrittenSql) @{} 'rows') | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { [string](& $val $_ 'TableName') } | Where-Object { $_ })
+        # (B2) the tables left out (largest change first stays the order: the catalog read sorts it)
+        if (@($ExcludePrefix).Count) {
+            $kept = @($todo | Where-Object { $tn = [string]$_; -not @(@($ExcludePrefix) | Where-Object { $_ -and $tn.StartsWith([string]$_, [StringComparison]::OrdinalIgnoreCase) }).Count })
+            $res.Excluded = $todo.Count - $kept.Count; $todo = $kept
+        }
         $res.Ready = $true
         for ($i = 0; $i -lt $todo.Count; $i++) {
             # no new table once the budget is spent: the rest waits for the refresh after the run
             if (([double](& $Clock) - $t0) -ge $budget) { $res.LeftNames = @($todo[$i..($todo.Count - 1)]); break }
-            $rows = @(& $Invoke (Get-SIDataStatisticsRefreshOneSql) @{ Only = $todo[$i] } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+            # (B2) paused between two tables: the run moved on, an update waits (a check that fails = pause)
+            if ($Continue) {
+                $why = ''; try { $why = [string](& $Continue) } catch { $why = ('whether to go on could not be read: {0}' -f $_.Exception.Message) }
+                if ("$why".Trim()) { $res.Paused = $true; $res.PausedWhy = "$why".Trim(); $res.LeftNames = @($todo[$i..($todo.Count - 1)]); break }
+            }
+            $rows = @(Invoke-SIDataStatisticsCall -Invoke $Invoke -Sql (Get-SIDataStatisticsRefreshOneSql) -Params @{ Only = $todo[$i] } -Beat $Beat -BeatSeconds $BeatSeconds)
             $r = if ($rows.Count) { $rows[0] } else { $null }
             if (-not (& $bit (& $val $r 'Ready'))) { $res.Ready = $false; $res.LeftNames = @($todo[$i..($todo.Count - 1)]); $res.Error = 'the database''s refresh procedure is not updated yet'; break }
             $res.Tables++; $res.Names += $todo[$i]
@@ -152,6 +219,7 @@ function Invoke-SIDataStatisticsRefreshRewritten {
             $res.Deferred += [int](& $val $r 'Deferred')
             $f = [int](& $val $r 'Failed')
             if ($f -gt 0) { $res.Failed += $f; if (-not $res.FailedError) { $res.FailedError = [string](& $val $r 'Error') } }
+            if ($Beat) { try { $null = & $Beat } catch { } }
         }
     } catch {
         $res.Error = [string]$_.Exception.Message
@@ -161,11 +229,17 @@ function Invoke-SIDataStatisticsRefreshRewritten {
     $res.Seconds = [Math]::Round([Math]::Max(0.0, [double](& $Clock) - $t0), 1)
     $add = { param($l, $t) $lines.Add([pscustomobject]@{ Level = $l; Text = $t }) }
     if ($res.Error -and $res.Tables -eq 0 -and $res.Left -eq 0) {
-        & $add 'WARN' ('the statistics of the tables this data sync rewrote were not refreshed ({0}) -- the refresh after the run does it; the data is not affected' -f $res.Error)
+        & $add 'WARN' ('the statistics of the tables {0} rewrote were not refreshed ({1}) -- the refresh after the run does it; the data is not affected' -f $Writer, $res.Error)
     } elseif ($res.Tables -gt 0 -or $res.Left -gt 0) {
         # nothing stale and nothing wrong: nothing said (the step's own timing line says its time)
-        $leftText = if ($res.Left -gt 0) { [string]::Format($inv, '; {0} table(s) left to the refresh after the run ({1})', $res.Left, $(if ($res.Error) { $res.Error } else { [string]::Format($inv, 'the {0:0} s budget, a tenth of the data sync, was spent', $budget) })) } else { '' }
-        & $add 'INFO' ([string]::Format($inv, 'statistics   : {0} statistic(s) of {1} table(s) this data sync rewrote refreshed in {2:0.0} s (budget {3:0} s){4}', $res.Refreshed, $res.Tables, $res.Seconds, $budget, $leftText))
+        if ($Scope -eq 'collect') {
+            # (B2) a wake-up during a run: what is left waits for the next one
+            $leftText = if ($res.Left -gt 0) { [string]::Format($inv, '; {0} table(s) left to the next wake-up ({1})', $res.Left, $(if ($res.Error) { $res.Error } elseif ($res.Paused) { $res.PausedWhy } else { [string]::Format($inv, 'the {0:0} s budget of this wake-up was spent', $budget) })) } else { '' }
+            & $add 'INFO' ([string]::Format($inv, 'the database''s statistics while the run collects: {0} statistic(s) of {1} table(s) refreshed in {2:0.0} s (budget {3:0} s){4}', $res.Refreshed, $res.Tables, $res.Seconds, $budget, $leftText))
+        } else {
+        $leftText = if ($res.Left -gt 0) { [string]::Format($inv, '; {0} table(s) left to the refresh after the run ({1})', $res.Left, $(if ($res.Error) { $res.Error } else { [string]::Format($inv, 'the {0:0} s budget, a tenth of {1}, was spent', $budget, $writerThe) })) } else { '' }
+        & $add 'INFO' ([string]::Format($inv, 'statistics   : {0} statistic(s) of {1} table(s) {5} rewrote refreshed in {2:0.0} s (budget {3:0} s){4}', $res.Refreshed, $res.Tables, $res.Seconds, $budget, $leftText, $Writer))
+        }
         if ($res.Failed -gt 0) { & $add 'WARN' ('{0} statistic(s) could not be refreshed ({1}) -- the refresh after the run tries again; the data is not affected' -f $res.Failed, $res.FailedError) }
         if ($res.Deferred -gt 0) { & $add 'INFO' (Get-SIDataStatisticsDeferredText -Deferred $res.Deferred) }
         if ($res.Error -and $res.Left -eq 0) { & $add 'WARN' ('the statistics refresh stopped part-way ({0}) -- the refresh after the run goes on; the data is not affected' -f $res.Error) }
@@ -173,8 +247,26 @@ function Invoke-SIDataStatisticsRefreshRewritten {
     $res.Lines = $lines.ToArray()
     foreach ($l in $res.Lines) { try { & $Log $l.Level $l.Text } catch { } }
     # 3.1.85: a failure it warns of is recorded (the heartbeat's Database.statsRefreshFailed); never fails the data sync
-    if ($RecordInvoke) { $null = Save-SIDataStatisticsFailure -Invoke $RecordInvoke -Result $res -By 'caj-si-asset-datasync' }
+    if ($RecordInvoke) { $null = Save-SIDataStatisticsFailure -Invoke $RecordInvoke -Result $res -By $By }
+    # 3.1.86 (SQL-STATS): a refresh that left NOTHING undone is recorded as a refresh (cfg.InstallState 'StatisticsRefresh' -> the
+    # heartbeat's Database.statsRefreshedUtc moves); before, only the full pass after the run recorded, and that pass never came
+    # after a cancelled run or a wake-up that started the updater
+    if ($RecordInvoke) { $null = Save-SIDataStatisticsRefreshRecord -Invoke $RecordInvoke -Result $res -By $By -Scope $Scope }
+    # (B2) nothing stale left in the data tables and nothing left out: the full pass is done (no longer owed)
+    if ($MarkPassDone -and $RecordInvoke -and (Test-SIDataStatisticsRewrittenDone $res) -and [int]$res.Excluded -eq 0 -and -not $res.Paused) {
+        $now = & $UtcNow
+        $null = Save-SIDataStatisticsPassState -Invoke $RecordInvoke -After '' -StartedUtc $now -DoneUtc $now
+    }
     $res
+}
+
+function Test-SIDataStatisticsRewrittenDone {
+    <# PURE. 3.1.86 did the data sync's refresh (Invoke-SIDataStatisticsRefreshRewritten) leave NOTHING undone: the procedure was
+       there, every stale table was refreshed inside the budget (none left), no statistic failed and nothing went wrong? Nothing
+       stale at all counts as done (the statistics are fresh). #>
+    param($Result)
+    if (-not $Result -or -not $Result.Ready) { return $false }
+    [bool](([int]$Result.Left -eq 0) -and ([int]$Result.Failed -eq 0) -and -not "$($Result.Error)".Trim())
 }
 
 function Get-SIDataStatisticsRecordSql {
@@ -196,19 +288,141 @@ function Test-SIDataStatisticsPassDone {
     <# PURE. #1210 is -Result a refresh pass that went through every table (not only the setting, not stopped part-way)? Only
        such a pass is recorded as the refresh after the writes; one statistic that failed does not undo the rest. #>
     param($Result)
-    [bool]($Result -and $Result.Ready -and -not $Result.AsyncOnly -and -not $Result.Stopped)
+    # #1640: a pass the caller paused between two tables (-Continue) did not go through every table either
+    [bool]($Result -and $Result.Ready -and -not $Result.AsyncOnly -and -not $Result.Stopped -and -not ($Result.PSObject.Properties['Paused'] -and $Result.Paused))
 }
 
 function Save-SIDataStatisticsRefreshRecord {
     <# #1210 records a finished pass (Test-SIDataStatisticsPassDone) through -Invoke (the SETTINGS database seam: sql, params,
-       mode 'nonquery'). NEVER throws: $true = recorded, $false = not a finished pass / no seam / the write failed. #>
-    param([scriptblock]$Invoke, $Result, [string]$By = 'caj-si-flow')
-    if (-not $Invoke -or -not (Test-SIDataStatisticsPassDone $Result)) { return $false }
+       mode 'nonquery'). NEVER throws: $true = recorded, $false = not a finished pass / no seam / the write failed.
+       3.1.86 -Scope 'datasync': the data sync's refresh of the tables it rewrote, recorded only when it left nothing undone
+       (Test-SIDataStatisticsRewrittenDone); the value then says "scope":"datasync" (the full pass: "scope":"full"). #>
+    # #1640 -Scope 'step': the pipeline runner's refresh of the tables a step rewrote (the asset build), the same rule as 'datasync'
+    param([scriptblock]$Invoke, $Result, [string]$By = 'caj-si-flow', [ValidateSet('full', 'datasync', 'step', 'collect')][string]$Scope = 'full')
+    $done = if ($Scope -in @('datasync', 'step', 'collect')) { Test-SIDataStatisticsRewrittenDone $Result } else { Test-SIDataStatisticsPassDone $Result }
+    if (-not $Invoke -or -not $done) { return $false }
     try {
-        $v = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{{"tables":{0},"refreshed":{1},"failed":{2},"seconds":{3:0}}}', [int]$Result.Tables, [int]$Result.Refreshed, [int]$Result.Failed, [double]$Result.Seconds)
+        $v = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{{"tables":{0},"refreshed":{1},"failed":{2},"seconds":{3:0},"scope":"{4}"}}', [int]$Result.Tables, [int]$Result.Refreshed, [int]$Result.Failed, [double]$Result.Seconds, $Scope)
         $null = & $Invoke (Get-SIDataStatisticsRecordSql) ([ordered]@{ Value = $v; By = $By }) 'nonquery'
         $true
     } catch { $false }
+}
+
+# ---- 3.1.86 THE FULL PASS RUNS WHEN IT IS OWED, AND RESUMES WHERE IT STOPPED (framework SQL-STATS; proven on 3.1.85 at a large
+# install: the full pass after the run ran only when THAT wake-up ran a run -- a cancelled run never got it, and a wake-up that
+# started the updater skipped it for good -- so statsRefreshedUtc stood still for days). Two rows of the settings database,
+# written by the engine's identity (INSERT / UPDATE on cfg.InstallState, as 'StatisticsRefresh'); no new right, no new job:
+#   'StatisticsRefreshOwed' -- Value = when the newest data sync STARTED writing (ISO UTC), written by the data sync before its
+#                              first write (a cancelled run's data sync too: what it wrote is stale all the same);
+#   'StatisticsRefreshPass' -- the full pass's own place: {"after":"<the last table done, '' = none>","started":"<ISO>",
+#                              "done":"<ISO of the last pass that went through every table, or null>","said":0|1}.
+# OWED = a data sync started after the last full pass that went through every table (Test-SIDataStatisticsPassOwed). The wake-up
+# then runs the pass whether or not it ran a run (Get-SIPipelineUpkeepDecision -Owed). A pass cut off part-way (the wake-up's
+# execution ended, a lost connection) goes on from the table after "after" on the next wake-up -- unless a newer data sync
+# started since it began (then from the first table: what it did is stale again) -- and the cut-off is recorded as a failed
+# refresh (Database.statsRefreshFailed), once.
+$script:SIDataStatsOwedState = 'StatisticsRefreshOwed'
+$script:SIDataStatsPassState = 'StatisticsRefreshPass'
+
+function Get-SIDataStatisticsStateWriteSql {
+    <# PURE. Replace ONE cfg.InstallState row -Name (@Value, @By) -- the way 'StatisticsRefresh' is written. No table: nothing. #>
+    param([Parameter(Mandatory)][ValidateSet('StatisticsRefreshOwed', 'StatisticsRefreshPass')][string]$Name)
+@"
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'$Name')
+        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'$Name';
+    ELSE
+        INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'$Name', @Value, NULL, LEFT(@By, 256));
+END
+"@
+}
+
+function Get-SIDataStatisticsPassReadSql {
+    <# PURE. The two rows (Name, Value); none on a database without the table. #>
+    "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Name, Value FROM cfg.InstallState WHERE Name IN (N'$($script:SIDataStatsOwedState)', N'$($script:SIDataStatsPassState)');"
+}
+
+function ConvertFrom-SIDataStatisticsTime {
+    <# PURE. An ISO time -> [datetime] UTC, or $null. #>
+    param($Value)
+    if ($null -eq $Value -or $Value -is [DBNull] -or -not "$Value".Trim()) { return $null }
+    if ($Value -is [datetime]) { return ([datetime]$Value).ToUniversalTime() }
+    $t = [datetime]::MinValue
+    if ([datetime]::TryParse("$Value".Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$t)) { return $t }
+    $null
+}
+
+function Format-SIDataStatisticsTime { param([datetime]$Value) $Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+
+function ConvertFrom-SIDataStatisticsPassRows {
+    <# PURE. The rows of Get-SIDataStatisticsPassReadSql -> @{ OwedUtc; After; StartedUtc; DoneUtc; Said } (each $null / '' / $false
+       when not recorded or not readable). #>
+    param([object[]]$Rows)
+    $st = [pscustomobject]@{ OwedUtc = $null; After = ''; StartedUtc = $null; DoneUtc = $null; Said = $false }
+    foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
+        $n = if ($r -is [System.Collections.IDictionary]) { [string]$r['Name'] } else { [string]$r.Name }
+        $v = if ($r -is [System.Collections.IDictionary]) { $r['Value'] } else { $r.Value }
+        if ($v -is [DBNull]) { $v = $null }
+        if ($n -eq $script:SIDataStatsOwedState) { $st.OwedUtc = ConvertFrom-SIDataStatisticsTime $v }
+        elseif ($n -eq $script:SIDataStatsPassState -and "$v".Trim()) {
+            $j = $null; try { $j = ConvertFrom-Json ([string]$v) } catch { $j = $null }
+            if ($j) {
+                if ($j.PSObject.Properties['after'] -and $null -ne $j.after) { $st.After = [string]$j.after }
+                if ($j.PSObject.Properties['started']) { $st.StartedUtc = ConvertFrom-SIDataStatisticsTime $j.started }
+                if ($j.PSObject.Properties['done']) { $st.DoneUtc = ConvertFrom-SIDataStatisticsTime $j.done }
+                if ($j.PSObject.Properties['said']) { $st.Said = ([string]$j.said -in @('1', 'True', 'true')) }
+            }
+        }
+    }
+    $st
+}
+
+function Read-SIDataStatisticsPassState {
+    <# 3.1.86 the two rows through -Invoke (the SETTINGS database seam: sql, params, 'reader'). NEVER throws: $null = not read. #>
+    param([scriptblock]$Invoke)
+    if (-not $Invoke) { return $null }
+    try { ConvertFrom-SIDataStatisticsPassRows -Rows @(& $Invoke (Get-SIDataStatisticsPassReadSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) } catch { $null }
+}
+
+function Test-SIDataStatisticsPassOwed {
+    <# PURE. 3.1.86 is the full pass OWED: a data sync started (-State.OwedUtc) and no full pass went through every table after it
+       (DoneUtc older, or none)? No data sync recorded yet (an install before 3.1.86) = not owed: the pass after the run, as before. #>
+    param($State)
+    if (-not $State -or $null -eq $State.OwedUtc) { return $false }
+    [bool]($null -eq $State.DoneUtc -or $State.DoneUtc -lt $State.OwedUtc)
+}
+
+function Get-SIDataStatisticsPassResume {
+    <# PURE. 3.1.86 where the next full pass begins: the table after -State.After when the last pass stopped part-way (a place, and
+       no pass went through every table since it started) AND no data sync started since it began; else '' (the first table). #>
+    param($State)
+    if (-not $State -or -not "$($State.After)".Trim() -or $null -eq $State.StartedUtc) { return '' }
+    if ($null -ne $State.DoneUtc -and $State.DoneUtc -ge $State.StartedUtc) { return '' }
+    if ($null -ne $State.OwedUtc -and $State.OwedUtc -gt $State.StartedUtc) { return '' }
+    [string]$State.After
+}
+
+function ConvertTo-SIDataStatisticsPassValue {
+    <# PURE. The 'StatisticsRefreshPass' value (<= 400: the table name is cut at 300, the procedure's own limit). #>
+    param([AllowEmptyString()][string]$After = '', $StartedUtc, $DoneUtc, [bool]$Said = $false)
+    $q = { param($s) if ($null -eq $s) { 'null' } else { '"' + ([string]$s).Replace('\', '\\').Replace('"', '\"') + '"' } }
+    $a = if ($After.Length -gt 300) { $After.Substring(0, 300) } else { $After }
+    '{"after":' + (& $q $a) + ',"started":' + (& $q $(if ($null -ne $StartedUtc) { Format-SIDataStatisticsTime $StartedUtc })) + ',"done":' + (& $q $(if ($null -ne $DoneUtc) { Format-SIDataStatisticsTime $DoneUtc })) + ',"said":' + $(if ($Said) { 1 } else { 0 }) + '}'
+}
+
+function Save-SIDataStatisticsPassState {
+    <# 3.1.86 writes 'StatisticsRefreshPass' through -Invoke (the SETTINGS seam). NEVER throws: $true = written. #>
+    param([scriptblock]$Invoke, [AllowEmptyString()][string]$After = '', $StartedUtc, $DoneUtc, [bool]$Said = $false, [string]$By = 'caj-si-flow')
+    if (-not $Invoke) { return $false }
+    try { $null = & $Invoke (Get-SIDataStatisticsStateWriteSql -Name $script:SIDataStatsPassState) ([ordered]@{ Value = (ConvertTo-SIDataStatisticsPassValue -After $After -StartedUtc $StartedUtc -DoneUtc $DoneUtc -Said $Said); By = $By }) 'nonquery'; $true } catch { $false }
+}
+
+function Save-SIDataStatisticsOwed {
+    <# 3.1.86 the data sync, before its first write: the full pass is owed from -NowUtc on ('StatisticsRefreshOwed'). NEVER throws. #>
+    param([scriptblock]$Invoke, [datetime]$NowUtc = [datetime]::UtcNow, [string]$By = 'caj-si-asset-datasync')
+    if (-not $Invoke) { return $false }
+    try { $null = & $Invoke (Get-SIDataStatisticsStateWriteSql -Name $script:SIDataStatsOwedState) ([ordered]@{ Value = (Format-SIDataStatisticsTime $NowUtc); By = $By }) 'nonquery'; $true } catch { $false }
 }
 
 # ---- 3.1.85 A FAILED REFRESH IS RECORDED (Invardia's stability control reads it from the heartbeat, Database.statsRefreshFailed) --
@@ -305,6 +519,7 @@ function Get-SIDataStatisticsRefreshText {
     $lines = New-Object System.Collections.Generic.List[object]
     $add = { param($l, $t) $lines.Add([pscustomobject]@{ Level = $l; Text = $t }) }
     if (-not $Result.Ready) {
+        if ($Result.PSObject.Properties['Paused'] -and $Result.Paused) { & $add 'INFO' ([string]::Format($inv, 'the database''s statistics{0}: paused before the first table ({1}) -- the next chance goes on; the data is not affected', $at, $Result.PausedWhy)) }
         if ($Result.Error) { & $add 'WARN' ('the database''s statistics were not refreshed{0} ({1}) -- the pages may be slower until the next run; the data is not affected' -f $at, $Result.Error) }
         return $lines.ToArray()
     }
@@ -312,6 +527,8 @@ function Get-SIDataStatisticsRefreshText {
     if ($Result.Failed -gt 0) { & $add 'WARN' ('{0} statistic(s) could not be refreshed{1} ({2}) -- the pages may be slower on that table until the next run; the data is not affected' -f $Result.Failed, $at, $Result.FailedError) }
     if ($Result.PSObject.Properties['Deferred'] -and [int]$Result.Deferred -gt 0) { & $add 'INFO' (Get-SIDataStatisticsDeferredText -Deferred ([int]$Result.Deferred)) }
     if ($Result.Stopped) { & $add 'WARN' ('the database''s statistics were refreshed only in part{0} ({1}) -- the next run goes on; the data is not affected' -f $at, $Result.Error) }
+    # #1640: paused between two tables on purpose (the run moved on, or an update waits) -- not a failure
+    if ($Result.PSObject.Properties['Paused'] -and $Result.Paused) { & $add 'INFO' ([string]::Format($inv, 'the database''s statistics{0}: paused after {1} table(s) ({2}) -- the next chance goes on from there; the data is not affected', $at, $Result.Tables, $Result.PausedWhy)) }
     $lines.ToArray()
 }
 
@@ -324,19 +541,50 @@ function Invoke-SIDataStatisticsRefresh {
         Lines }. AsyncOff = the database setting is (still) off after the call: kept for the caller, never said (only setup's
         admin may change the database; an install the updater keeps relies on the refresh after every run).
     #>
-    param([scriptblock]$Invoke, [switch]$AsyncOnly, [string]$When = '', [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Beat, [double]$ProgressSeconds = 60,
+    param([scriptblock]$Invoke, [switch]$AsyncOnly, [string]$When = '', [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Beat, [double]$ProgressSeconds = 60, [double]$BeatSeconds = 30,
           # #1210: the SETTINGS database seam (sql, params, 'nonquery') -- a pass through every table is recorded there
           # (cfg.InstallState 'StatisticsRefresh', Save-SIDataStatisticsRefreshRecord); $null = not recorded
-          [scriptblock]$RecordInvoke)
-    $res = [pscustomobject]@{ Ready = $false; AsyncOnly = [bool]$AsyncOnly; Tables = 0; Names = @(); Refreshed = 0; Failed = 0; Deferred = 0; FailedError = ''; Async = $null; AsyncOff = $false; AsyncError = ''; Error = ''; Stopped = $false; Seconds = 0.0; Lines = @() }
+          [scriptblock]$RecordInvoke,
+          # 3.1.86: -Resume -- the pass keeps its place in the settings database (through -RecordInvoke) after every table and
+          # goes on from it when the last pass was cut off (Get-SIDataStatisticsPassResume); -UtcNow: the clock (tests)
+          [switch]$Resume, [scriptblock]$UtcNow = { [datetime]::UtcNow },
+          # #1640 (3.1.88): -Continue { } asked BEFORE every table: '' / $null = go on; any other text = pause now, between two
+          # tables, for that reason (the place is kept, nothing is recorded as failed, the pass is not done). A -Continue that
+          # throws = pause (never a refresh beside what it could not check).
+          [scriptblock]$Continue)
+    $res = [pscustomobject]@{ Ready = $false; AsyncOnly = [bool]$AsyncOnly; Tables = 0; Names = @(); Refreshed = 0; Failed = 0; Deferred = 0; FailedError = ''; Async = $null; AsyncOff = $false; AsyncError = ''; Error = ''; Stopped = $false; Seconds = 0.0; Lines = @(); ResumedAfter = ''; Paused = $false; PausedWhy = '' }
     if (-not $Invoke) { return $res }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $after = ''
     $first = $true
     $saidAt = 0.0
+    # 3.1.86 the pass's place: read once; a pass cut off part-way goes on after its last table (and the cut-off is recorded as a
+    # failed refresh, once); a pass that begins from the first table records its start
+    $keep = [bool]($Resume -and $RecordInvoke -and -not $AsyncOnly)
+    $pass = $null; $started = $null
+    if ($keep) {
+        $pass = Read-SIDataStatisticsPassState -Invoke $RecordInvoke
+        if ($pass) {
+            $after = Get-SIDataStatisticsPassResume -State $pass
+            if ($after) {
+                $res.ResumedAfter = $after; $started = $pass.StartedUtc
+                try { & $Log 'INFO' ('the database''s statistics{0}: the last refresh stopped part-way -- it goes on after {1}' -f $(if ($When) { ' ' + $When } else { '' }), $after) } catch { }
+                if (-not $pass.Said) { $null = Save-SIDataStatisticsFailure -Invoke $RecordInvoke -Result ([pscustomobject]@{ Failed = 0; Error = ('the last statistics refresh stopped part-way after {0}' -f $after) }) -NowUtc (& $UtcNow) }
+            }
+        }
+        if ($null -eq $started) { $started = & $UtcNow }
+        $prevDone = if ($pass) { $pass.DoneUtc } else { $null }
+        # the place is written before the first table (said 0: a pass cut off from here is said by the next one)
+        $null = Save-SIDataStatisticsPassState -Invoke $RecordInvoke -After $after -StartedUtc $started -DoneUtc $prevDone
+    }
     try {
         while ($true) {
-            $rows = @(& $Invoke (Get-SIDataStatisticsRefreshSql) @{ After = $after; AsyncOnly = $(if ($AsyncOnly) { '1' } else { '0' }) } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+            if ($Continue -and -not $AsyncOnly) {
+                $why = ''
+                try { $why = [string](& $Continue) } catch { $why = ('whether to go on could not be read: {0}' -f $_.Exception.Message) }
+                if ("$why".Trim()) { $res.Paused = $true; $res.PausedWhy = "$why".Trim(); break }
+            }
+            $rows = @(Invoke-SIDataStatisticsCall -Invoke $Invoke -Sql (Get-SIDataStatisticsRefreshSql) -Params @{ After = $after; AsyncOnly = $(if ($AsyncOnly) { '1' } else { '0' }) } -Beat $Beat -BeatSeconds $BeatSeconds)
             if (-not $rows.Count) { throw 'the database answered no result' }
             $r = $rows[0]
             $val = { param($n) $v = $null; if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($n)) { $v = $r[$n] } } elseif ($r.PSObject.Properties[$n]) { $v = $r.$n }; if ($v -is [System.DBNull]) { $null } else { $v } }
@@ -359,6 +607,8 @@ function Invoke-SIDataStatisticsRefresh {
             $f = [int](& $val 'Failed')
             if ($f -gt 0) { $res.Failed += $f; if (-not $res.FailedError) { $res.FailedError = $err } }
             $after = $t
+            # 3.1.86 the place after every table: a pass cut off now goes on from the next table
+            if ($keep) { $null = Save-SIDataStatisticsPassState -Invoke $RecordInvoke -After $t -StartedUtc $started -DoneUtc $prevDone }
             if ($Beat) { try { $null = & $Beat } catch { } }
             # #1129 (live 2026-11-05: 10.5 minutes of refresh at the end of a run without one line): at most one line a minute
             # while it goes on, so the log shows where the runner is
@@ -385,5 +635,70 @@ function Invoke-SIDataStatisticsRefresh {
     if ($RecordInvoke) { $null = Save-SIDataStatisticsRefreshRecord -Invoke $RecordInvoke -Result $res }
     # 3.1.85: a refresh that warns of a failure is recorded too (the heartbeat's Database.statsRefreshFailed)
     if ($RecordInvoke) { $null = Save-SIDataStatisticsFailure -Invoke $RecordInvoke -Result $res }
+    # 3.1.86 the pass's place: through every table = done now (no longer owed); stopped on an error = the place kept (the next pass
+    # goes on from it) with said 1 (the failure was recorded just above -- the next pass does not record it again)
+    if ($keep -and $res.Ready) {
+        if (Test-SIDataStatisticsPassDone $res) { $null = Save-SIDataStatisticsPassState -Invoke $RecordInvoke -After '' -StartedUtc $started -DoneUtc (& $UtcNow) }
+        elseif ($res.Stopped) { $null = Save-SIDataStatisticsPassState -Invoke $RecordInvoke -After $after -StartedUtc $started -DoneUtc $prevDone -Said $true }
+    }
+    # #1640 paused on purpose (between two tables): the place kept, said 1 -- a pause is not a cut-off, the next pass goes on from
+    # it and records no failure for it
+    if ($keep -and $res.Paused) { $null = Save-SIDataStatisticsPassState -Invoke $RecordInvoke -After $after -StartedUtc $started -DoneUtc $prevDone -Said $true }
     $res
+}
+
+# =====================================================================================================================
+#  #1640 (3.1.88, framework SQL-STATS) THE FULL PASS DOES NOT WAIT FOR A RUN TO END. Live 2026-12-09 at a large install: no run
+#  reached its end for three weeks (stopped for updates and support, cancelled, out of memory), and the largest tables'
+#  statistics stood at 11-28/29 -- the full pass after the run (and, from 3.1.86, when it is OWED) runs only on a wake-up that
+#  holds no run, and an install that always runs has almost none. So a wake-up DURING a run (the housekeeping one) runs the same
+#  resumable pass while the run is still COLLECTING -- its steps then read the Microsoft sources, and the steps that rewrite the
+#  data database in bulk (the asset build, Risk Analysis, the data sync) have not started -- when the pass is owed, or the last
+#  pass through every table is older than a day. Before EVERY table it asks again (-Continue): the run moved on from Collect, or
+#  an update waits = it pauses there, between two tables, and the next chance goes on from that table. Changes no row.
+# =====================================================================================================================
+$script:SIDataStatsInRunMaxAgeHours = 24
+
+function Test-SIDataStatisticsRunInCollect {
+    <# PURE. Is -Run (the last run record: State, Scope, FromStep, Steps @{ Job; State }) a run of the whole pipeline that is
+       GOING and still in its Collect stage: every step that has left 'Waiting' (started, ended, held or skipped) is one of
+       -CollectJobs (keys or job names)? Ended, no run, a run of one stage / one step / from a step, or any other step that
+       left 'Waiting' = $false. A step switched off (Disabled) never counts. #>
+    param($Run, [string[]]$CollectJobs = @())
+    if (-not $Run -or [string]$Run.State -ne 'Running') { return $false }
+    if ($Run.PSObject.Properties['EndedUtc'] -and $null -ne $Run.EndedUtc -and "$($Run.EndedUtc)".Trim()) { return $false }
+    $scope = if ($Run.PSObject.Properties['Scope'] -and "$($Run.Scope)".Trim()) { [string]$Run.Scope } else { 'pipeline' }
+    if ($scope -ne 'pipeline') { return $false }
+    if ($Run.PSObject.Properties['FromStep'] -and "$($Run.FromStep)".Trim()) { return $false }
+    $key = { param($n) $k = ([string]$n).Trim().ToLowerInvariant(); if ($k.StartsWith('caj-si-')) { $k = $k.Substring(7) }; $k }
+    $collect = @(@($CollectJobs) | Where-Object { $_ } | ForEach-Object { & $key $_ })
+    if (-not $collect.Count) { return $false }
+    foreach ($s in @($Run.Steps | Where-Object { $_ })) {
+        if ([string]$s.State -in @('', 'Waiting', 'Pending', 'Disabled')) { continue }
+        if ($collect -notcontains (& $key $s.Job)) { return $false }
+    }
+    $true
+}
+
+function Get-SIDataStatisticsInRunStop {
+    <# PURE. Why the pass during a run must not go on now ('' = it may): an update waits, or the run is no longer collecting. #>
+    param([bool]$InCollect, [bool]$UpdateWaits)
+    if ($UpdateWaits) { return 'an update of SecurityInsight waits' }
+    if (-not $InCollect) { return 'the run has moved on from collecting' }
+    ''
+}
+
+function Get-SIDataStatisticsInRunDecision {
+    <# PURE. Does a wake-up during a run start the full pass now? -Pass: Read-SIDataStatisticsPassState ($null = not read: no).
+       Only while the run collects and no update waits (Get-SIDataStatisticsInRunStop), and only when the pass is OWED
+       (Test-SIDataStatisticsPassOwed) or the last pass through every table is older than -MaxAgeHours (none recorded = older).
+       Returns @{ Do; Why } -- Why says why it runs, or why not. #>
+    param($Pass, [bool]$InCollect, [bool]$UpdateWaits, [datetime]$NowUtc = [datetime]::UtcNow, [double]$MaxAgeHours = $script:SIDataStatsInRunMaxAgeHours)
+    $stop = Get-SIDataStatisticsInRunStop -InCollect $InCollect -UpdateWaits $UpdateWaits
+    if ($stop) { return [pscustomobject]@{ Do = $false; Why = $stop } }
+    if (-not $Pass) { return [pscustomobject]@{ Do = $false; Why = 'the state of the last refresh could not be read' } }
+    if (Test-SIDataStatisticsPassOwed $Pass) { return [pscustomobject]@{ Do = $true; Why = 'data was rewritten since the last refresh' } }
+    $now = $NowUtc.ToUniversalTime()
+    if ($null -eq $Pass.DoneUtc -or ($now - ([datetime]$Pass.DoneUtc).ToUniversalTime()).TotalHours -ge $MaxAgeHours) { return [pscustomobject]@{ Do = $true; Why = 'the last refresh is more than a day old' } }
+    [pscustomobject]@{ Do = $false; Why = 'the statistics were refreshed within the last day' }
 }

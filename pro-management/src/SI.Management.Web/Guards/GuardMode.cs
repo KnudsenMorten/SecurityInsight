@@ -90,6 +90,11 @@ public static class GuardModeRules
         return null;
     }
 
+    /// PURE. The end of the stricter period for the header's SECOND line (owner 2026-12-08: "har to read, maybe put date
+    /// under with smaller font" -- "until 9 Dec 07:10" in smaller text under "Strict", in the viewer's time and regional
+    /// format by local-time.js): only while strict with an end; null otherwise (normal, ended early, nothing recorded).
+    public static DateTime? HeaderUntil(GuardModeState? m) => m is { Recorded: true, IsStrict: true, Until: { } u } ? u : null;
+
     /// PURE. The calm sentence for the Guards page.
     public static string Sentence(GuardModeState m) =>
         "Stricter period" + (string.IsNullOrWhiteSpace(m.Version) ? " after a recent release" : " after release " + m.Version) + " until " + GuardReleaseText.When(m.Until)

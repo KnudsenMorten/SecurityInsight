@@ -2,7 +2,7 @@
   "version": "3.1.79",
   "date": "2026-12-03",
   "type": "fix-only",
-  "summary": "Remediation tasks and links for assets that are not a CI get a stable correlation id, and a send is only stopped for a real ServiceNow problem.",
+  "summary": "Remediation tasks and links get a stable id, and a send stops only for a real ServiceNow problem.",
   "new": [],
   "fixes": [
     {

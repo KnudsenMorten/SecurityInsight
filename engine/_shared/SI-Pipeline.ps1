@@ -1724,14 +1724,17 @@ function Get-SIPipelineUpkeepDecision {
           * the updater was started for a waiting update: no upkeep (it would work beside the update); the next wake-up does it;
           * the install is held (Busy / Blocked: an update runs, or a live run holds the lock): no upkeep, nothing said;
           * otherwise the upkeep runs; Stats when this wake-up ran (or finished) a run -- the statistics refresh after its publish.
+        3.1.86 (framework SQL-STATS): -Owed ($true = a data sync started after the last full statistics pass that went through
+        every table: Test-SIDataStatisticsPassOwed) -- Stats also then, whether or not this wake-up ran a run: a cancelled run's
+        pass, and the pass a wake-up that started the updater left, are done by the next wake-up that does the upkeep.
     #>
-    param($Drain)
+    param($Drain, [bool]$Owed = $false)
     if (-not $Drain) { return [pscustomobject]@{ Run = $false; Stats = $false; Why = '' } }
     $started = if ($Drain.PSObject.Properties['UpdateStarted']) { [string]$Drain.UpdateStarted } else { '' }
     if ($started) { return [pscustomobject]@{ Run = $false; Stats = $false; Why = 'the updater was started -- the copies the pages show and the clean-up of old data are brought up to date by the next wake-up, after the update' } }
     if ([string]$Drain.Outcome -in @('Busy', 'Blocked')) { return [pscustomobject]@{ Run = $false; Stats = $false; Why = '' } }
     $ran = @(@($Drain.Runs) | Where-Object { $_ -and $_.PSObject.Properties['State'] -and [string]$_.State -in @('Succeeded', 'Failed', 'Stopped') }).Count -gt 0
-    [pscustomobject]@{ Run = $true; Stats = [bool]$ran; Why = '' }
+    [pscustomobject]@{ Run = $true; Stats = [bool]($ran -or $Owed); Why = '' }
 }
 
 function Invoke-SIPipelineUpkeep {

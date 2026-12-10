@@ -11,7 +11,7 @@
     },
     {
       "title": "Faster data sync at large installations",
-      "text": "The finding history is checked about twice as fast, and the views' context is built faster. The repair of report names and the task reports no longer slow down faster than the data grows. Results are unchanged."
+      "text": "The finding history is checked about twice as fast, and the views' context is built faster. Report name repair and the task reports keep pace with your data, with unchanged results."
     },
     {
       "title": "Database access",

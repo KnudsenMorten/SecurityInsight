@@ -101,8 +101,12 @@
                     <div data-show="daily weekdays weekly"><label for="fstart">Start time</label>
                         <input id="fstart" type="time" name="FlowStartTime" value="@ed.StartTime" step="300" /></div>
                     <div data-show="daily weekdays weekly"><label for="ftz">Time zone</label>
-                        <input id="ftz" type="text" name="FlowTimeZone" value="@ed.TimeZone" list="tz-list" maxlength="64" required pattern="[A-Za-z0-9_/+\- ]{1,64}" />
-                        <datalist id="tz-list">@foreach (var z in new[] { "Europe/Copenhagen", "Europe/Oslo", "Europe/Stockholm", "Europe/Helsinki", "Europe/Berlin", "Europe/Amsterdam", "Europe/London", "Europe/Paris", "America/New_York", "America/Chicago", "America/Los_Angeles", "Asia/Singapore", "Australia/Sydney", "UTC" }) { <option value="@z"></option> }</datalist>
+                        @* WIZARD-1: the time zone is picked from a searchable list of every zone (searchable-list.js), never typed *@
+                        @{ var tzChoices = SI.Management.Web.Settings.SettingChoices.TimeZoneChoices; var tzKnown = SI.Management.Web.Settings.SettingChoices.Known(tzChoices, ed.TimeZone); }
+                        <select id="ftz" name="FlowTimeZone" required data-searchable-list data-list-label="Time zone">
+                            @if (!tzKnown && !string.IsNullOrWhiteSpace(ed.TimeZone)) { <option value="@ed.TimeZone" selected="selected">@ed.TimeZone (not one of the choices)</option> }
+                            @foreach (var z in tzChoices) { <option value="@z.Value" selected="@(tzKnown && string.Equals(z.Value, ed.TimeZone?.Trim(), StringComparison.OrdinalIgnoreCase))">@z.Label</option> }
+                        </select>
                         <span class="muted small">the start time stays the same local time all year (summer time included)</span></div>
                     <div data-show="weekly"><label for="fwd">On</label>
                         <select id="fwd" name="FlowWeekday">@foreach (var (v, n) in new[] { (1, "Monday"), (2, "Tuesday"), (3, "Wednesday"), (4, "Thursday"), (5, "Friday"), (6, "Saturday"), (0, "Sunday") }) { <option value="@v" selected="@(ed.Weekday == v)">@n</option> }</select></div>

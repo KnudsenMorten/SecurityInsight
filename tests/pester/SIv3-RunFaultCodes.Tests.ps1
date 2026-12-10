@@ -91,7 +91,7 @@ Describe '3.1.83: the step-failure, run-generic and discovery codes in the catal
             'si-col-0507'  = @{ Class = 'held-last-good'; Who = 'support'; Pri = 'P3'; Ticket = $false; Action = 'support'; Generic = $false }
             'si-col-0508'  = @{ Class = 'held-too-long'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $false }
             'si-flow-1208' = @{ Class = 'unclassified'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $false }
-            'si-flow-1209' = @{ Class = 'out-of-memory'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $false }
+            'si-flow-1209' = @{ Class = 'too-large'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $false }
             'si-flow-1210' = @{ Class = 'platform-5xx'; Who = 'support'; Pri = 'P3'; Ticket = $false; Action = 'support'; Generic = $false }
             'si-flow-1211' = @{ Class = 'permission'; Who = 'customer'; Pri = 'P2'; Ticket = $false; Action = 'customer'; Generic = $true }
             'si-flow-1212' = @{ Class = 'settings-unreachable'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $true }
@@ -99,7 +99,7 @@ Describe '3.1.83: the step-failure, run-generic and discovery codes in the catal
             'si-flow-1214' = @{ Class = 'no-data-source'; Who = 'nobody'; Pri = 'P4'; Ticket = $false; Action = 'none'; Generic = $true }
             'si-flow-1215' = @{ Class = 'query-defect'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $true }
             'si-flow-1216' = @{ Class = 'count-less'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $true }
-            'si-flow-1217' = @{ Class = 'out-of-memory'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $true }
+            'si-flow-1217' = @{ Class = 'too-large'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $true }
             'si-flow-1218' = @{ Class = 'too-large'; Who = 'support'; Pri = 'P1'; Ticket = $true; Action = 'support'; Generic = $true }
             'si-flow-1219' = @{ Class = 'customer-config'; Who = 'customer'; Pri = 'P2'; Ticket = $false; Action = 'customer'; Generic = $true }
             'si-flow-1220' = @{ Class = 'too-large'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $false }
@@ -225,11 +225,11 @@ Describe '3.1.83: the step-failure, run-generic and discovery codes in the catal
         Get-SIRunGenericCode -ErrorClass 'table-missing' -Text "'union' operator: Failed to resolve table expression named 'SI_Endpoint_Profile_CL'" | Should -Be 'si-flow-1221'
         Get-SIRunGenericCode -ErrorClass 'table-missing' -Text "Table 'DeviceTvmSoftwareInventory' not present in this tenant's advanced hunting schema." | Should -Be 'si-flow-1214'
     }
-    It 'R1: the generic run codes are behind ONE switch, OFF by default' {
-        (Get-SIUplinkCausesContract).SendRunGenericCodes | Should -BeFalse
-        Test-SIRunGenericCodesOn | Should -BeFalse
+    It 'R1 / #1624: the generic run codes are behind ONE switch, ON by default (Invardia''s generic splitting is live)' {
+        (Get-SIUplinkCausesContract).SendRunGenericCodes | Should -BeTrue
+        Test-SIRunGenericCodesOn | Should -BeTrue
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-TelemetrySend.ps1'))
-        $src | Should -Match ([regex]::Escape('if ((Test-SIRunGenericCodesOn) -and $exit -ne ''success'''))
+        $src | Should -Match ([regex]::Escape('if ((Test-SIRunGenericCodesOn) -and -not $anon -and $exit -ne ''success''')) -Because '#1624: identified only'
     }
 }
 
@@ -341,12 +341,12 @@ Describe '3.1.83 path g: a run with a KNOWN class and no code carries the generi
         @($r.Reports)[0].CauseClass | Should -Be 'permission'
         @($r.Reports)[0].Action | Should -Be 'customer'
     }
-    It 'a service unavailable -> platform-5xx and ONE item si-flow-1213 (also anonymous); a TIMEOUT gets no generic item (it stays a fix request)' {
+    It 'a service unavailable -> platform-5xx and ONE item si-flow-1213 (identified; #1624: an anonymous record carries none); a TIMEOUT gets no generic item (it stays a fix request)' {
         $r = Send-Fault -Engine 'endpoint' -Text 'The remote server returned an error: (503) Server Unavailable.'
         $r.ErrorClass | Should -Be 'platform-5xx'
         @($r.Reports | ForEach-Object Code) | Should -Be @('si-flow-1213')
         @($r.Reports)[0].CauseClass | Should -Be 'platform-5xx'
-        @((Send-Fault -Engine 'endpoint' -Text 'The remote server returned an error: (503) Server Unavailable.' -Mode 'anonymous').Reports | ForEach-Object Code) | Should -Be @('si-flow-1213')
+        @((Send-Fault -Engine 'endpoint' -Text 'The remote server returned an error: (503) Server Unavailable.' -Mode 'anonymous').Reports | Where-Object { $_ } | ForEach-Object Code) | Should -BeNullOrEmpty -Because '#1624: anonymous Community sends no generic item'
         $t = Send-Fault -Engine 'endpoint' -Text 'The operation has timed out.'
         $t.ErrorClass | Should -Be 'platform-timeout'
         @($t.Reports | Where-Object { $_ }).Count | Should -Be 0
@@ -392,7 +392,9 @@ Describe '3.1.83: the mail pre-flight has its own code (si-mail-1105, the custom
     }
 }
 
-Describe '3.1.83 R1: with the switch OFF (the default) no generic item leaves' {
+Describe '3.1.83 R1: with the switch OFF (the kill switch; ON by default since #1624) no generic item leaves' {
+    BeforeAll { $script:GenericOffSaved = (Get-SIUplinkCausesContract).SendRunGenericCodes; (Get-SIUplinkCausesContract).SendRunGenericCodes = $false }
+    AfterAll { (Get-SIUplinkCausesContract).SendRunGenericCodes = $script:GenericOffSaved }
     It 'a refused Graph call, a missing setting, a 503: the class as before, no item' {
         (Get-SIUplinkCausesContract).SendRunGenericCodes | Should -BeFalse
         foreach ($t in 'GET https://graph.microsoft.com/v1.0/users: The remote server returned an error: (403) Forbidden.', "Cannot bind argument to parameter 'WorkspaceId' because it is an empty string.", 'The remote server returned an error: (503) Server Unavailable.') {

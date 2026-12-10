@@ -90,6 +90,34 @@ function ConvertTo-SIDataFindingAliasItems {
     }
 }
 
+function Get-SIDataRetiredAssetApplySql {
+    <#
+        PURE. #1625 (3.1.86, SUP-2026-00964) THE RETIRED CI BEHIND AN ASSET KEY -- one OUTER APPLY, answering one column CiId (alias
+        -Alias): for an owner key 'asset:<id>' (-Owner, a SQL expression) the CI that holds or held that asset id, when EVERY CI
+        that does is RETIRED; NULL otherwise (a CI owner, an asset no CI ever held, or one a current CI holds). Risk Analysis
+        matches a finding only to a CURRENT CI (RA-CiContext.ps1 Get-RACiSqlKeyedSql), so a deleted server's findings the source
+        still lists arrive under the bare asset key; the finding lifecycle and the remediation tasks read this ONE resolution so
+        those findings close as the CI's retirement (never as fixed, never as new open tasks). The same ids Risk Analysis
+        matches by -- the id lower case, with and without SI's id prefixes, against the CI id (PK_Ci) and a linked object's id
+        (IX_CiLink_Native): indexed seeks per asset owner, never a scan; a CI owner reads nothing.
+    #>
+    param([Parameter(Mandatory)][string]$Owner, [string]$Alias = 'ra')
+    @"
+OUTER APPLY (SELECT CASE WHEN MAX(CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(m.Lifecycle, N'')))) = N'retired' THEN 0 ELSE 1 END) = 0 THEN MIN(m.CiId) END AS CiId
+             FROM (SELECT LOWER(SUBSTRING($Owner, 7, 450)) AS a WHERE $Owner LIKE N'asset:%') AS a0
+             CROSS APPLY (SELECT CASE WHEN a0.a LIKE N'eg:az:%' THEN SUBSTRING(a0.a, 7, 450) WHEN a0.a LIKE N'eg:dev:%' THEN SUBSTRING(a0.a, 8, 450)
+                                      WHEN a0.a LIKE N'eg:%' THEN SUBSTRING(a0.a, 4, 450) WHEN a0.a LIKE N'az:%' THEN SUBSTRING(a0.a, 4, 450)
+                                      WHEN a0.a LIKE N'mde:%' THEN SUBSTRING(a0.a, 5, 450) WHEN a0.a LIKE N'entra-user:%' THEN SUBSTRING(a0.a, 12, 450)
+                                      WHEN a0.a LIKE N'entra-sp:%' THEN SUBSTRING(a0.a, 10, 450) WHEN a0.a LIKE N'entra-device:%' THEN SUBSTRING(a0.a, 14, 450)
+                                      WHEN a0.a LIKE N'aad:%' THEN SUBSTRING(a0.a, 5, 450) ELSE a0.a END AS k) AS k0
+             CROSS APPLY (VALUES (N''), (N'az:'), (N'eg:az:'), (N'eg:dev:'), (N'eg:'), (N'mde:'), (N'entra-user:'), (N'entra-sp:'), (N'entra-device:'), (N'aad:')) AS px (p)
+             CROSS APPLY (SELECT c.CiId, c.Lifecycle FROM sidata.Ci AS c WHERE c.CiId = px.p + k0.k
+                          UNION ALL
+                          SELECT c.CiId, c.Lifecycle FROM sidata.CiLink AS l JOIN sidata.Ci AS c ON c.CiId = l.CiId WHERE l.NativeId = px.p + k0.k) AS m
+             WHERE k0.k <> N'') AS $Alias
+"@
+}
+
 function Get-SIDataFindingStateSql {
     <#
         The lifecycle step, ONE statement. @j = the newest collection's findings (ConvertTo-SIDataFindingStateItems), @snap = its
@@ -206,6 +234,20 @@ BEGIN
     INSERT @rc EXEC sp_executesql @rcSql, N'@t DATETIME2(3)/*RPL*/', @t = @t/*RPV*/;
 END
 /*SI_EQUIVALENCE_DECL*/
+-- #1625 (3.1.86) AN ASSET KEY WHOSE ASSET A RETIRED CI HOLDS (or held) IS THAT CI'S: Risk Analysis matches only current CIs, so a
+-- deleted server's findings the source still lists arrive under 'asset:<id>' (no CI). Such an owner (Get-SIDataRetiredAssetApplySql:
+-- every CI holding that id is retired) -- its findings of this collection, and its open lifecycle rows -- is given that CI below:
+-- its findings are closed as the CI's retirement (asset_retired / asset deleted in <source>), never seen, opened or reopened, and
+-- never closed as remediated (absence is never a fix). An asset key no CI ever held stays as it was.
+DECLARE @reta TABLE (OwnerKey NVARCHAR(450) NOT NULL PRIMARY KEY, CiId NVARCHAR(64) NOT NULL);
+IF OBJECT_ID('sidata.Ci') IS NOT NULL AND OBJECT_ID('sidata.CiLink') IS NOT NULL
+    INSERT @reta (OwnerKey, CiId)
+    SELECT o.OwnerKey, ra.CiId
+    FROM (SELECT f.OwnerKey FROM #lcf f WHERE f.OwnerKey LIKE N'asset:%' AND f.CiId IS NULL
+          UNION SELECT s.OwnerKey FROM sidata.CiFindingState s WHERE s.OwnerKey LIKE N'asset:%' AND s.State <> N'closed' AND NULLIF(s.CiId, N'') IS NULL/*R:s.OwnerKey*/) o
+    /*SI_RETIRED_ASSET_APPLY*/
+    WHERE ra.CiId IS NOT NULL;
+UPDATE f SET CiId = a.CiId FROM #lcf f JOIN @reta a ON a.OwnerKey = f.OwnerKey WHERE f.CiId IS NULL;
 -- #406 OWNER DECISION 2026-10-19 ("Close as asset retired"): the CIs SecurityInsight has RETIRED (sidata.Ci Lifecycle). A
 -- finding on such a CI is closed as 'asset_retired' -- also one this collection still reports -- and is neither seen nor
 -- reopened while the CI stays retired. A CI that is active again (reactivated) reopens its still-reported findings as usual,
@@ -295,6 +337,13 @@ UPDATE s SET State = N'closed', ClosedAt = @t, CloseReason = ISNULL(r.Why, N'ass
        LastSeen = CASE WHEN EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey) THEN @t ELSE s.LastSeen END
 FROM sidata.CiFindingState s JOIN @ret r ON r.CiId = s.CiId
 WHERE s.State <> N'closed'/*R:s.OwnerKey*/;
+SET @retiredClosed = @retiredClosed + @@ROWCOUNT;
+-- #1625 so does every open finding under an asset key whose asset a retired CI holds or held (@reta): closed as that CI's
+-- retirement, the CI named on the row
+UPDATE s SET State = N'closed', ClosedAt = @t, CloseReason = ISNULL(r.Why, N'asset_retired'), CiId = a.CiId, LastSnapshot = @t, AbsentRuns = 0,/*M{*/ ChangedAt = SYSUTCDATETIME(),/*}M*/
+       LastSeen = CASE WHEN EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey) THEN @t ELSE s.LastSeen END
+FROM sidata.CiFindingState s JOIN @reta a ON a.OwnerKey = s.OwnerKey LEFT JOIN @ret r ON r.CiId = a.CiId
+WHERE s.State <> N'closed' AND NULLIF(s.CiId, N'') IS NULL/*R:s.OwnerKey*/;
 SET @retiredClosed = @retiredClosed + @@ROWCOUNT;
 IF @complete = N'1'
 BEGIN
@@ -421,7 +470,7 @@ END
     # other caller of the ranged statement -- a range run again on its own -- computes them here, no parameter needed)
     $rcSeg = "    INSERT #rcs (ReportName, FromTime, LastTime, NextFrom, QueryHash)`n" + (Get-SIDataReportChangeSegmentSql) + ';'
     if ($Ranged) { $rcSeg = '/*RCJ{*/' + $rcSeg + '/*}RCJ*/' }
-    $out = $sql.Replace('/*SI_RC_SEGMENTS*/', $rcSeg)
+    $out = $sql.Replace('/*SI_RC_SEGMENTS*/', $rcSeg).Replace('/*SI_RETIRED_ASSET_APPLY*/', (Get-SIDataRetiredAssetApplySql -Owner 'o.OwnerKey' -Alias 'ra').Trim())
     $mdcHold = ''; $mdcCount = ''
     if ($WithMdcNotUsed) {
         $frFill += "`n" + (Get-SIDataMdcNotUsedDeclSql)
@@ -498,8 +547,11 @@ ELSE
     # range), so the CIs those rows name are the whole answer: a seek per CI instead of the whole table.
     $ret = "    FROM sidata.Ci c WHERE c.Lifecycle = N'retired';"
     if ($out.IndexOf($ret) -lt 0) { throw 'the lifecycle statement is not in the shape its ranges are cut from' }
+    # #1625 the retired CIs behind this range's asset keys (@reta) too -- only where the statement declares @reta: the cut never
+    # names a table variable the statement it cuts does not have (a statement of before #1625 is cut as it was)
+    $retA = ''; if ($out.Contains('DECLARE @reta TABLE')) { $retA = ' UNION SELECT a.CiId FROM @reta a' }
     $out = $out.Replace($ret, ("    FROM sidata.Ci c WHERE c.Lifecycle = N'retired'`n" +
-        "      AND c.CiId IN (SELECT s.CiId FROM sidata.CiFindingState s WHERE s.CiId IS NOT NULL/*R:s.OwnerKey*/ UNION SELECT f.CiId FROM #lcf f WHERE f.CiId IS NOT NULL);"))
+        "      AND c.CiId IN (SELECT s.CiId FROM sidata.CiFindingState s WHERE s.CiId IS NOT NULL/*R:s.OwnerKey*/ UNION SELECT f.CiId FROM #lcf f WHERE f.CiId IS NOT NULL$retA);"))
     $out.Replace('/*RSKIP*/', $skip).Replace('/*ABS*/', ' AND s.LastSnapshot < @t')
 }
 

@@ -2,7 +2,7 @@
   "version": "3.1.42",
   "date": "2026-11-21",
   "type": "feature",
-  "summary": "The attack-path reports to Azure complete at the largest installations: every part is answered from the graph stored once per run.",
+  "summary": "The attack-path reports to Azure now complete at the largest installations.",
   "new": [
     {
       "title": "Alert at the AI daily limit",

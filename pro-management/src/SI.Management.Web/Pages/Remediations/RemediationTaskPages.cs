@@ -102,6 +102,16 @@ public sealed class TasksModel(ICollectionViews views, ILogger<TasksModel> log) 
     public override string Heading => "Tasks per asset";
     public override string Lede => "One row per asset and task to perform: the update, the software upgrade (one per version; a library bundled in another product: one per application that bundles it), the configuration change -- with the findings and CVEs it resolves, its highest severity and risk, the asset's owner, and its state from run to run. A task closes as fixed only when its findings are gone on a complete run. Open an asset for everything known about it (its linked objects, its tasks and its findings), a task's name for everything known about the task (what to do, where, its dates and the findings it resolves), its findings count for the findings it resolves. Built for the newest collections; shown from the newest collection whose tasks are fully built, at or before the one picked.";
     public override string ExportName => "remediation-tasks";
+
+    /// <summary>
+    /// #1627 (SUP-2026-00966: a customer took two CLOSED .NET 8 tasks, listed next to the open ones, for open tasks): Tasks per
+    /// asset opens with State = open, as the other task lists do (Tasks: show = open). It is the shared grid's default filter
+    /// (<see cref="GridPlan.DefaultFilters"/>): an address or a remembered view that names a State filter wins (closed, or
+    /// open and closed), "Show everything" (f=all) drops it, and the page says the default filter is on. The exports read the
+    /// same request, so they carry the rows the screen shows.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> OpenOnly = new Dictionary<string, string> { ["State"] = "open" };
+
     protected override Task<GridPlan?> PrepareAsync(bool forExport, CancellationToken ct)
     {
         var options = new Dictionary<string, IReadOnlyList<string>>
@@ -113,11 +123,11 @@ public sealed class TasksModel(ICollectionViews views, ILogger<TasksModel> log) 
         // #1283 with task dimensions chosen (a report row opens its tasks with them): the same columns over the tasks they reach,
         // counted over the matching findings when a finding-level value is chosen
         CheckDims();
-        if (Dims.Count == 0) return Task.FromResult<GridPlan?>(TaskPlan(RemediationTaskSql.Tasks, "|remtasks", options));
+        if (Dims.Count == 0) return Task.FromResult<GridPlan?>(TaskPlan(RemediationTaskSql.Tasks, "|remtasks", options) with { DefaultFilters = OpenOnly });
         var s = Slice;
         var p = s.Parameters();
         p["CollectionId"] = Current!.CollectionId;
-        return Task.FromResult<GridPlan?>(new GridPlan(RemediationTaskReports.Tasks(s), p, Current.Version + "|remtasks|" + s.Key, options));
+        return Task.FromResult<GridPlan?>(new GridPlan(RemediationTaskReports.Tasks(s), p, Current.Version + "|remtasks|" + s.Key, options, DefaultFilters: OpenOnly));
     }
 
     public override string? CellTitle(GridColumn c, IReadOnlyDictionary<string, object?> row) =>

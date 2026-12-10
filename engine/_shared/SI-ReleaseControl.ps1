@@ -81,7 +81,10 @@ function Resolve-SIReleaseControlSwitch {
         Returns @{ On; Setting (on | off | auto); Reason }.
     #>
     param([AllowNull()]$Value = $global:SI_Telemetry_ReleaseControl, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_TELEMETRY_RELEASECONTROL,
-          [AllowNull()]$Ring, [int[]]$ConfirmedRings = @((Get-SIReleaseControlState).ConfirmedRings))
+          [AllowNull()]$Ring, [int[]]$ConfirmedRings = @((Get-SIReleaseControlState).ConfirmedRings),
+          # #1624 (owner 2026-12-08 "health telemetry must be on acrosss all solutions"): an IDENTIFIED caller -- every ring
+          # confirmed = on also when the ring is not known (a ring that could not be read never silences the release fields)
+          [switch]$RingUnknownOn)
     $set = ''
     foreach ($v in @($Value, $EnvValue)) {
         if ($null -eq $v) { continue }
@@ -96,6 +99,8 @@ function Resolve-SIReleaseControlSwitch {
     if ($set -eq 'off') { return [pscustomobject]@{ On = $false; Setting = 'off'; Reason = 'switched off (SI_Telemetry_ReleaseControl)' } }
     $rn = -1
     if ($null -ne $Ring -and "$Ring".Trim() -ne '') { if (-not [int]::TryParse("$Ring", [ref]$rn)) { $rn = -1 } }
+    $every = $true; foreach ($r0 in 0, 1, 2, 3) { if (@($ConfirmedRings) -notcontains $r0) { $every = $false } }
+    if ($rn -lt 0 -and $RingUnknownOn -and $every) { return [pscustomobject]@{ On = $true; Setting = 'auto'; Reason = 'every ring takes the release fields (the ring is not known)' } }
     $on = ($rn -ge 0 -and @($ConfirmedRings) -contains $rn)
     [pscustomobject]@{ On = $on; Setting = 'auto'
         Reason = $(if ($on) { "ring $rn takes the release fields" } elseif ($rn -lt 0) { 'the ring is not known -- the release fields wait' } else { "ring $rn takes the release fields once Invardia has confirmed them through ring 0" }) }

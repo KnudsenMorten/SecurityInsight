@@ -713,9 +713,11 @@ function Get-SIJobFloorChange {
         other name). Never lowers anything.
         Returns @{ Job; Action = raise | keep; Cpu; Memory; ReplicaTimeout; Was; Reasons; Line (the keep line) }.
     #>
-    param([Parameter(Mandatory)]$Job, [object[]]$AllJobs = @(), [hashtable]$Globals = @{}, [object[]]$Steps = @())
+    param([Parameter(Mandatory)]$Job, [object[]]$AllJobs = @(), [hashtable]$Globals = @{}, [object[]]$Steps = @(), [string]$UpdaterName = '')
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $name = [string]$Job.name
+    # the updater's size is its own (4 CPU / 8 GiB, Install-SIUpdaterJob.ps1) -- never floored here
+    $isUpdater = ($name -eq 'caj-si-updater') -or ($UpdaterName -and $name -eq $UpdaterName)
     $cur = Get-SIJobCurrentSize -Job $Job
     $was = '{0} CPU / {1}, {2}' -f $cur.Cpu.ToString('0.0#', $inv), $cur.Memory, (Format-SIJobTimeout -Seconds $cur.ReplicaTimeout)
     # #1510 (owner 2026-11-29, framework SIZING-1): THE FLOOR IS THE SIZING RULE'S MINIMUM (setup\_shared\SI-SizingRule.ps1) --
@@ -727,7 +729,7 @@ function Get-SIJobFloorChange {
     $klass = if (Get-Command -Name Get-SISizingJobClass -ErrorAction SilentlyContinue) { Get-SISizingJobClass -JobName $name } else { $null }
     if ($klass) { $mn = @((Get-SISizingConfig).Ladder)[(Get-SISizingJobLimits -Class $klass).Min]; $fCpu = [double]$mn.Cpu; $fMem = [double]$mn.MemGi }
     $ovr = if (Get-Command -Name ConvertFrom-SISizingOverride -ErrorAction SilentlyContinue) { ConvertFrom-SISizingOverride -Value (Get-SISizingTag -Resource $Job -Name (Get-SISizingConfig).OverrideTag) } else { $null }
-    if ($ovr -and $ovr.Ok) { $fCpu = 0.0; $fMem = 0.0 }
+    if (($ovr -and $ovr.Ok) -or $isUpdater) { $fCpu = 0.0; $fMem = 0.0 }
     if ($name -like '*-producer' -and -not ($ovr -and $ovr.Ok)) {
         $single = @(@($AllJobs) | Where-Object { $_ -and [string]$_.name -eq ($name -replace '-producer$', '') }) | Select-Object -First 1
         if ($single) { $s = Get-SIJobCurrentSize -Job $single; $fCpu = [Math]::Max($fCpu, [double]$s.Cpu); $fMem = [Math]::Max($fMem, [double]$s.MemoryGi) }
@@ -744,7 +746,10 @@ function Get-SIJobFloorChange {
     # #718: the hourly status report (caj-si-heartbeat) keeps its own short run limit (Get-SIHeartbeatJobRunLimit) -- a
     # 7-day limit would let one hung tick keep every later hour from reporting
     # (the users' sign-in methods read in the background, caj-si-signin-methods, keeps the same short limit: a run reads for its slice)
-    if ($name -notin @('caj-si-flow', 'caj-si-heartbeat', 'caj-si-signin-methods') -and $cur.ReplicaTimeout -lt $limit) {
+    # #1618 (framework JOB-RUN-LIMIT timer exception, Invardia 2026-12-08): the TIMER JOBS -- a fixed short timer (<= 1 h), no
+    # customer-data processing -- keep their own limit: caj-si-heartbeat, caj-si-signin-methods, caj-si-image-check
+    # (Get-SITimerJobNames); never raised, never lowered here
+    if ($name -ne 'caj-si-flow' -and $name -notin @(Get-SITimerJobNames) -and $cur.ReplicaTimeout -lt $limit) {
         $key = (($name -replace '^(?i)caj-si-', '') -replace '-(producer|worker)$', '').ToLowerInvariant()
         $names = @($key); $step = @(@($Steps) | Where-Object { $_ -and [string]$_.Key -eq $key }) | Select-Object -First 1
         if ($step -and $step.Engine -and [string]$step.Engine -ne $key) { $names += [string]$step.Engine }
@@ -775,12 +780,13 @@ function Invoke-SIJobFloor {
     $results = New-Object System.Collections.Generic.List[object]
     $lines = New-Object System.Collections.Generic.List[string]
     if (-not $PSBoundParameters.ContainsKey('Steps')) { $Steps = @(Get-SIJobSizingStepKeys) }
+    # the updater's run limit is raised by its own step (Invoke-SIContainerUpdate.ps1 step 8b, Get-SIJobRunLimit, read back)
     $mine = @(@($Jobs) | Where-Object { $_ -and [string]$_.name -like 'caj-si-*' -and [string]$_.name -ne 'caj-si-updater' -and (-not $UpdaterName -or [string]$_.name -ne $UpdaterName) })
     $add = { param($job, $action, $line) $results.Add([pscustomobject]@{ Job = $job; Action = $action; Line = $line }); $lines.Add($line) }
     foreach ($j in $mine) {
         $name = [string]$j.name
         try {
-            $ch = Get-SIJobFloorChange -Job $j -AllJobs $Jobs -Globals $Globals -Steps $Steps
+            $ch = Get-SIJobFloorChange -Job $j -AllJobs $Jobs -Globals $Globals -Steps $Steps -UpdaterName $UpdaterName
             $cur = Get-SIJobCurrentSize -Job $j
             $text = { param([int]$Seconds) 'job size: {0} raised {1} -> {2} CPU / {3}, {4} -- {5}' -f $name, $ch.Was, $ch.Cpu, $ch.Memory, (Format-SIJobTimeout -Seconds $Seconds), ($ch.Reasons -join '; ') }
             # the run limit as it is written: 24 hours instead of a longer one once Azure refused that in this run
@@ -792,6 +798,13 @@ function Invoke-SIJobFloor {
             foreach ($n in @($p.Lines)) { $lines.Add(('job size: {0}' -f $n)) }
             if (-not $p.Ok) { & $add $name 'failed' ('job size: {0} was NOT raised ({1}): {2} -- the next update tries again' -f $name, ($ch.Reasons -join '; '), $p.Why); continue }
             if (-not $ch.SizeUp -and $p.ReplicaTimeout -le $cur.ReplicaTimeout) { & $add $name 'keep' $ch.Line; continue }
+            # #1618: READ BACK -- what Azure has now; a run limit below the one written is a failed raise (the next update tries again)
+            if ($p.ReplicaTimeout -gt $cur.ReplicaTimeout) {
+                $back = Get-SIJobCurrentSize -Job (Invoke-SIRestJson -Rest $Rest -Uri $jobUri -What ('the job {0}' -f $name))
+                if ([int]$back.ReplicaTimeout -lt [int]$p.ReplicaTimeout) {
+                    & $add $name 'failed' ('job size: {0} was NOT raised: Azure accepted the change but the job reads back a run limit of {1} -- the next update tries again' -f $name, (Format-SIJobTimeout -Seconds ([int]$back.ReplicaTimeout))); continue
+                }
+            }
             & $add $name 'raised' (& $text ([Math]::Max([int]$p.ReplicaTimeout, $cur.ReplicaTimeout)))
         } catch {
             & $add $name 'failed' ('job size: {0} was not checked ({1}) -- the next update tries again' -f $name, $_.Exception.Message)

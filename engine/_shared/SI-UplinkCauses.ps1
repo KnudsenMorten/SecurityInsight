@@ -35,7 +35,11 @@ function Get-SIUplinkCausesState {
     <# The value of $script:SIUplinkCauses, made on first use in the scope that reads it: a function loaded by an outer script and called from an engine's script finds it set (the lists never depend on the caller's scope). #>
     if ($null -eq $script:SIUplinkCauses) { $script:SIUplinkCauses = @{
     CauseClasses   = @('no-data-source', 'missing-column', 'query-defect', 'platform-timeout', 'too-large', 'count-more', 'count-less',
-                       'settings-unreachable', 'permission', 'missing-licence', 'out-of-memory', 'held-last-good', 'held-too-long',
+                       'settings-unreachable', 'permission', 'missing-licence', 'held-last-good', 'held-too-long',
+                       # 3.1.88 (framework 8.16 UPLINK-CAUSES): the list is the rule's closed list -- out of memory is NOT a class
+                       # of its own there ("too-large (incl. out of memory)"): it is too-large with MissingName 'memory'
+                       # (MemoryMissingName), its own code kept (si-ra-0303 / si-flow-1209 / si-flow-1217), the engine's
+                       # own error line in the item's Detail
                        # #1462 (Invardia 2026-11-28): the catch-all si-ra-0900 -- Invardia splits a cause of this class by report
                        # and text (reportCauseSignature, as PIM's pim-gen-0001), so one unknown failure never reopens another's
                        'unclassified',
@@ -53,7 +57,8 @@ function Get-SIUplinkCausesState {
     # permission, the platform; then what does not apply (licence, data source) and last a count that was only higher
     # #711: out of memory is SecurityInsight's own defect (the run held more than it needed) -- ranked with the query defects
     # #902: a hold held too long ranks with the missing rows (count-less), a hold that is information only comes last
-    Severity       = @{ 'settings-unreachable' = 1; 'count-less' = 2; 'held-too-long' = 2; 'out-of-memory' = 3; 'query-defect' = 4; 'unclassified' = 4; 'permission' = 5; 'platform-timeout' = 6
+    # (3.1.88: out of memory is class too-large with MissingName 'memory' and keeps rank 3 -- MemorySeverity, Get-SIUplinkCauseSeverity)
+    Severity       = @{ 'settings-unreachable' = 1; 'count-less' = 2; 'held-too-long' = 2; 'query-defect' = 4; 'unclassified' = 4; 'permission' = 5; 'platform-timeout' = 6
                         'too-large' = 7; 'missing-column' = 8; 'missing-licence' = 9; 'no-data-source' = 10; 'count-more' = 11; 'held-last-good' = 12
                         # UPDATE-NOW point 7: a run a forced update cancelled -- information (the owner's order), ranked last
                         'force-cancelled' = 13
@@ -61,6 +66,12 @@ function Get-SIUplinkCausesState {
                         'platform-5xx' = 6
                         # 3.1.83: the customer's configuration, ranked with a missing permission
                         'customer-config' = 5 }
+    # 3.1.88: out of memory = class too-large + this MissingName (framework 8.16: "too-large (incl. out of memory)")
+    MemoryMissingName = 'memory'
+    MemorySeverity    = 3
+    # (review of 3.1.88, B6) the out-of-memory CODES: an item built from one of them (a run's or a step's, not only a report's)
+    # carries MissingName 'memory' too -- else a run out of memory ranked 7 (too-large) instead of 3
+    MemoryCodes       = @('si-ra-0303', 'si-flow-1209', 'si-flow-1217')
     MaxReports     = 20
     DetailMax      = 500
     IdMax          = 60
@@ -77,8 +88,6 @@ function Get-SIUplinkCausesState {
     GenericCodes   = @{ 'no-data-source' = 'si-ra-0901'; 'missing-column' = 'si-ra-0902'; 'query-defect' = 'si-ra-0903'; 'platform-timeout' = 'si-ra-0904'
                         'too-large' = 'si-ra-0905'; 'count-more' = 'si-ra-0906'; 'count-less' = 'si-ra-0907'; 'settings-unreachable' = 'si-ra-0908'
                         'permission' = 'si-ra-0909'; 'missing-licence' = 'si-ra-0910'
-                        # #711: a report that ran Risk Analysis out of memory has its own code from the start (support, a ticket)
-                        'out-of-memory' = 'si-ra-0303'
                         # #902: a hold's code always comes from the hold list (data-model/hold-kinds.locked.json); these are only
                         # the classes' generic codes for the catalogue's rule "every class has one"
                         'held-last-good' = 'si-ra-0911'; 'held-too-long' = 'si-ra-0913'
@@ -122,16 +131,19 @@ function Get-SIUplinkCausesState {
         'table-missing' = @{ CauseClass = 'no-data-source'; Code = 'si-flow-1214' }
         'kql-query-defect' = @{ CauseClass = 'query-defect'; Code = 'si-flow-1215' }
         'ingest-4xx' = @{ CauseClass = 'count-less'; Code = 'si-flow-1216' }; 'ingest-short-count' = @{ CauseClass = 'count-less'; Code = 'si-flow-1216' }
-        'out-of-memory' = @{ CauseClass = 'out-of-memory'; Code = 'si-flow-1217' }
+        # 3.1.88: out of memory is class too-large on the item (framework 8.16 has no class of its own for it); its code stays
+        'out-of-memory' = @{ CauseClass = 'too-large'; Code = 'si-flow-1217' }
         'database-full' = @{ CauseClass = 'too-large'; Code = 'si-flow-1218' }
     }
     # table-missing for one of SecurityInsight's OWN tables: a fix request, never "the tenant has no such source"
     OwnTableGeneric = @{ CauseClass = 'missing-column'; Code = 'si-flow-1221' }
     OwnTablePattern = '\bSI_[A-Za-z0-9_]+_CL\b'
     # R1 (Invardia ruling 2026-12-05): the generic RUN codes must not reach Invardia before its splitting of generic codes
-    # (job + step + normalised text, branch fix/fleet-key-unclassified) is live. ONE switch, OFF: switch on after Invardia
-    # confirms (SI REQUIREMENTS). Off = no generic item is sent; nothing else changes.
-    SendRunGenericCodes = $false
+    # (job + step + normalised text, branch fix/fleet-key-unclassified) is live. ONE switch. #1624 (owner 2026-12-08 "health
+    # telemetry must be on acrosss all solutions"): Invardia's splitting is on its main (b0e00461a: a code marked generic: true
+    # splits its fix request by report / job + step + normalised text) and its data/errors/securityinsight.json marks
+    # si-flow-1211..1219 and 1221 generic -- ON. $false (the ONE place) = no generic item is sent; nothing else changes.
+    SendRunGenericCodes = $true
     # R2: a discovery source that did not complete (si-col-0507, held-last-good) escalates to si-col-0508 (held-too-long,
     # a fix request) once it has not completed this many collections of the engine in a row -- the report holds' number
     # (hold-kinds.locked.json escalateAfterDetailedRuns, read through Get-SIHoldKinds; this is the fallback)
@@ -178,7 +190,9 @@ function Resolve-SIUplinkHoldFieldsSwitch {
         none yet). on / true / yes = on; off / false / no = off; a ring list ("0", "0,1") = on for those rings. -Ring not
         known = off unless 'on'. @{ On; Setting; Reason } (the same rule as Resolve-SIUplinkFieldSwitch).
     #>
-    param([AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings = @((Get-SIUplinkCausesState).HoldFieldsRings))
+    param([AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings = @((Get-SIUplinkCausesState).HoldFieldsRings),
+          # #1624: an IDENTIFIED caller -- every ring confirmed = on also when the ring is not known (Resolve-SIUplinkFieldSwitch)
+          [switch]$RingUnknownOn)
     $name = [string](Get-SIUplinkCausesState).HoldFieldsSwitch
     if ("$Value" -eq '__read__') { $Value = Get-Variable -Name $name -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
     if ("$EnvValue" -eq '__read__') { $EnvValue = [Environment]::GetEnvironmentVariable($name.ToUpperInvariant()) }
@@ -198,8 +212,19 @@ function Resolve-SIUplinkHoldFieldsSwitch {
         $rings = @([regex]::Matches($set, '[0-3]') | ForEach-Object { [int]$_.Value })
         return [pscustomobject]@{ On = ($rn -ge 0 -and $rings -contains $rn); Setting = 'rings'; Reason = ("$name is on for ring(s) {0}" -f ($rings -join ', ')) }
     }
+    $every = $true; foreach ($r0 in 0, 1, 2, 3) { if (@($ConfirmedRings) -notcontains $r0) { $every = $false } }
+    if ($rn -lt 0 -and $RingUnknownOn -and $every) { return [pscustomobject]@{ On = $true; Setting = 'auto'; Reason = 'every ring takes the hold fields (the ring is not known)' } }
     $on = ($rn -ge 0 -and @($ConfirmedRings) -contains $rn)
     [pscustomobject]@{ On = $on; Setting = 'auto'; Reason = $(if ($on) { "ring $rn takes the hold fields" } else { 'the hold fields wait until Invardia has confirmed them' }) }
+}
+
+function Get-SIUplinkCauseSeverity {
+    <# PURE. 3.1.88: the sort rank of a cause (1 = most severe). Out of memory (too-large + MissingName 'memory') keeps the
+       rank it had as a class of its own (with SecurityInsight's own defects); every other cause ranks by its class. #>
+    param([AllowNull()][AllowEmptyString()][string]$CauseClass, [AllowNull()][AllowEmptyString()][string]$MissingName)
+    $st = Get-SIUplinkCausesState
+    if ("$CauseClass" -eq 'too-large' -and "$MissingName" -eq [string]$st.MemoryMissingName) { return [int]$st.MemorySeverity }
+    [int]$st.Severity["$CauseClass"]
 }
 
 function Get-SIUplinkFactValue {
@@ -301,7 +326,8 @@ function Get-SIReportCause {
     # ---- a read no number of parts makes fit (RA-LaPartedRead.ps1): before the other rules, its text quotes the service's ----
     if ($t -match '(?i)is more than Log Analytics can answer') { return (& $r 'too-large' 'log-analytics-answer') }
     # ---- #711: the process ran out of memory (before the other rules: its text can carry any other words) ------------------
-    if ($t -match '(?i)OutOfMemoryException|\bOOMKilled\b|\bout of memory\b|\bsi-ra-0303\b') { return (& $r 'out-of-memory' '') }
+    # 3.1.88: class too-large with MissingName 'memory' (framework 8.16's closed list); its code stays si-ra-0303
+    if ($t -match '(?i)OutOfMemoryException|\bOOMKilled\b|\bout of memory\b|\bsi-ra-0303\b') { return (& $r 'too-large' ([string](Get-SIUplinkCausesState).MemoryMissingName)) }
     # ---- #1557: a query slice refused as too large whose lookups did not get smaller over two splits (Format-RAFixedLookupLoss
     # names si-ra-0302): before the count rules, its text sits inside the lost-slice reason ("... could not be read (...)") ------
     if ($t -match '(?i)\bsi-ra-0302\b') { return (& $r 'too-large' 'query-body') }
@@ -372,7 +398,9 @@ function Resolve-SIReportCauseCode {
             'missing-column'       { if ($mn -match ('^' + ((Get-SIUplinkCausesState).OptionalCiColumnPattern.Trim('^', '$') -replace '_', '-') + '$')) { return 'si-ra-0102' } }
             'query-defect'         { if ($mn -eq 'syn0002') { return 'si-ra-0103' }; if ($mn -eq 'lookup') { return 'si-ra-0918' } }
             'count-more'           { return 'si-ra-0201' }
-            'too-large'            { if ($mn -eq 'query-body' -or $mn -eq 'log-analytics-answer') { return 'si-ra-0302' }; if ($mn -eq 'database') { return 'si-data-1404' } }
+            'too-large'            { if ($mn -eq 'query-body' -or $mn -eq 'log-analytics-answer') { return 'si-ra-0302' }; if ($mn -eq 'database') { return 'si-data-1404' }
+                                     # #711 / 3.1.88: Risk Analysis out of memory keeps its own code
+                                     if ($mn -eq [string](Get-SIUplinkCausesState).MemoryMissingName) { return 'si-ra-0303' } }
             'settings-unreachable' { return 'si-set-0401' }
         }
         $g = (Get-SIUplinkCausesState).GenericCodes[$cc]
@@ -650,7 +678,7 @@ function ConvertTo-SIUplinkReports {
                 $seen[$rid] = $true
                 # #902: an information hold sorts after every real failure (it never pushes a real item out of the 20)
                 $failed = [int]($state -in @('Failed', 'NotComplete')); if ($hold -eq 'info') { $failed = 0 }
-                $items.Add([pscustomobject]@{ Sev = [int](Get-SIUplinkCausesState).Severity[[string]$cause.CauseClass]; Failed = $failed; Item = [pscustomobject]$it })
+                $items.Add([pscustomobject]@{ Sev = (Get-SIUplinkCauseSeverity -CauseClass ([string]$cause.CauseClass) -MissingName ([string]$cause.MissingName)); Failed = $failed; Item = [pscustomobject]$it })
             } catch { continue }
         }
         # most severe first (a failure before a not-applicable report), then the report id -- the same order every run
@@ -683,7 +711,10 @@ function ConvertTo-SIUplinkFailureItem {
         if (-not $rid) { $rid = 'updater' }
         $reg = ConvertTo-SIUplinkId $Region
         $it = [ordered]@{
-            Report = $rid; Code = $c; CauseClass = [string]$e.causeClass; MissingName = $null; MissingLicence = $null; Bucket = $null
+            # (B6) an out-of-memory code of class too-large: MissingName 'memory' (framework 8.16: "too-large (incl. out of memory)")
+            Report = $rid; Code = $c; CauseClass = [string]$e.causeClass
+            MissingName = $(if ([string]$e.causeClass -eq 'too-large' -and @((Get-SIUplinkCausesState).MemoryCodes) -contains $c) { [string](Get-SIUplinkCausesState).MemoryMissingName } else { $null })
+            MissingLicence = $null; Bucket = $null
             FixedIn = $act.FixedIn; Action = $act.Action; RunMs = $null; Rows = $null; LastGoodRunMs = $null; LastGoodRows = $null
             SourceCount = $null; Buckets = $null; Retries = [pscustomobject][ordered]@{ '429' = 0L; '502' = 0L; '504' = 0L }
             QueryHash = $null; QueryChanged = $null; Region = $(if ($reg) { $reg } else { $null }); StartedUtc = $null
@@ -758,10 +789,12 @@ function Get-SIReportCauseFacts {
 
 function Get-SIReportCauseStep {
     <# PURE. The step of the report the text is about, in plain words. #>
-    param([AllowEmptyString()][AllowNull()][string]$State, [AllowEmptyString()][AllowNull()][string]$Text, [AllowEmptyString()][AllowNull()][string]$CauseClass)
+    param([AllowEmptyString()][AllowNull()][string]$State, [AllowEmptyString()][AllowNull()][string]$Text, [AllowEmptyString()][AllowNull()][string]$CauseClass,
+          [AllowEmptyString()][AllowNull()][string]$MissingName = '')
     $t = [string]$Text
     if ($CauseClass -eq 'settings-unreachable') { return 'reading its settings' }
-    if ($CauseClass -eq 'out-of-memory') { return 'holding its rows in memory' }
+    # 3.1.88: out of memory is too-large + MissingName 'memory'
+    if ($CauseClass -eq 'too-large' -and $MissingName -eq [string](Get-SIUplinkCausesState).MemoryMissingName) { return 'holding its rows in memory' }
     if ($t -match '(?i)^\s*its query could not be sent') { return 'sending its query to Microsoft Defender' }
     if ($t -match '(?i)lookup (this report needs|it needs) could not be read|^\s*it was not run: a lookup') { return 'reading a lookup it needs' }
     if ($t -match '(?i)^\s*it was not run|it is not in this run|not in this worker''s template') { return 'starting the report' }
@@ -818,7 +851,6 @@ function Get-SIReportCauseWhy {
     if ($t -match '(?i)it is not in this run|not in this worker''s template') { return 'it is not in this run' }
     switch ($cc) {
         'settings-unreachable' { return 'the settings database could not be reached' }
-        'out-of-memory'        { return 'Risk Analysis ran out of memory' }
         'permission'           { return 'the run''s identity was refused access -- a permission is missing' }
         'missing-licence'      {
             if ($mn -like 'devicetvm*') { return ('the tenant has no Defender vulnerability management (the table {0} is not there)' -f $mn) }
@@ -839,6 +871,7 @@ function Get-SIReportCauseWhy {
             return 'the platform did not answer in time'
         }
         'too-large'            {
+            if ($mn -eq [string](Get-SIUplinkCausesState).MemoryMissingName) { return 'Risk Analysis ran out of memory' }
             if ($mn -eq 'query-body') { return 'the query is larger than Microsoft Defender accepts' }
             if ($rv['502'] -gt 0) { return ('the answer was too large for one Microsoft Defender query (refused {0})' -f (& $times $rv['502'])) }
             return 'the answer was too large for one query'
@@ -876,7 +909,7 @@ function Get-SIReportCauseSentence {
         $plain = ($text -replace '(?i)^\s*not complete:\s*', '')
         if ($null -eq $Cause) { try { $Cause = Get-SIReportCause -State $state -Text $text } catch { $Cause = $null } }
         $cc = if ($Cause) { [string]$Cause.CauseClass } else { '' }
-        $step = Get-SIReportCauseStep -State $state -Text $plain -CauseClass $cc
+        $step = Get-SIReportCauseStep -State $state -Text $plain -CauseClass $cc -MissingName $(if ($Cause) { [string]$Cause.MissingName } else { '' })
         $why = Get-SIReportCauseWhy -State $state -Text $plain -Cause $Cause -Retries (& $get 'Retries')
         $s = ('{0}, {1}: {2}.' -f $rep, $step, $why) -replace '\.\.$', '.'
         if ($s.Length -gt 300) { $s = $s.Substring(0, 297).TrimEnd() + '...' }

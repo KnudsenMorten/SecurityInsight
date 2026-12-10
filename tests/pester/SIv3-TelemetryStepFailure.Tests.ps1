@@ -195,8 +195,11 @@ Describe '3.1.83: a step failure with its own code (si-flow-1208 / 1209 / 1210),
         @($run.Reports)[0].CauseClass | Should -Be 'too-large'
     }
     It 'path g for a step (switch ON): a step whose log names graph-403 carries the generic permission code si-flow-1211 (one item); switch OFF: none' {
-        @((Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'identity') -LogLines $script:IdentityLog)).Reports | Where-Object { $_ }).Count | Should -Be 0 -Because 'R1: off by default'
-        $c = Get-SIUplinkCausesContract; $was = $c.SendRunGenericCodes; $c.SendRunGenericCodes = $true
+        $c = Get-SIUplinkCausesContract; $was = $c.SendRunGenericCodes
+        $c.SendRunGenericCodes = $false
+        try { @((Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'identity') -LogLines $script:IdentityLog)).Reports | Where-Object { $_ }).Count | Should -Be 0 -Because 'R1: the kill switch off' } finally { $c.SendRunGenericCodes = $was }
+        (Get-SIUplinkCausesContract).SendRunGenericCodes | Should -BeTrue -Because '#1624: ON by default'
+        $c.SendRunGenericCodes = $true
         try {
             $run = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep -Job 'identity') -LogLines $script:IdentityLog)
             $run.ErrorClass | Should -Be 'graph-403'
@@ -221,7 +224,7 @@ Describe '3.1.83: a step failure with its own code (si-flow-1208 / 1209 / 1210),
         @($run.Reports)[0].Action | Should -Be 'customer'
         # the step code is the run report's: the same for the other step failures
         (Get-SIJobFlowStepCode -Step (New-FailedStep) -LogLines $null).Code | Should -Be 'si-flow-1208'
-        (Get-SIJobFlowStepCode -Step (New-FailedStep -Job 'identity') -LogLines $script:IdentityLog).Code | Should -Be '' -Because 'graph-403 has no code of its own while the generic codes are off'
+        (Get-SIJobFlowStepCode -Step (New-FailedStep -Job 'identity') -LogLines $script:IdentityLog).Code | Should -Be 'si-flow-1211' -Because '#1624: graph-403 has no code of its own, so the generic code (on by default)'
     }
     It 'the heartbeat''s step code is the run report''s: the SAME failed step through both paths -> <Want>' -ForEach @(
         @{ Want = 'si-flow-1208'; Job = 'caj-si-asset-correlation'; Cls = 'job-failed'; Err = 'the execution ended failed'; Log = $null }

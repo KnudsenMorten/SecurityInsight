@@ -24,7 +24,10 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'setup\_shared\SI-DbInitJob.ps1')
     $script:Now = [datetime]'2026-11-12T10:00:00Z'
     $script:OnlyDb = @{ Database = $true; Pipeline = $false; Jobs = $false; Sources = $false; Update = $false; Mail = $false; Warnings = $false; Security = $false
-                        Published = $false; DataOut = $false; BuildPool = $false; UplinkBacklog = $false }
+                        Published = $false; DataOut = $false; BuildPool = $false; UplinkBacklog = $false
+                        # 3.1.88: the refreshable count is ON by default -- this suite pins the CLASSIC read (all statistics,
+                        # no statsExcluded), so it names the switch off; SIv3-StatsRefreshOwed covers the ON read
+                        StatsCountRefreshable = $false }
     $script:Six = @('tier', 'dtu', 'maxSizeMb', 'usedMb', 'peakLogWritePct1h', 'minutesAtLimit1h')
     $script:Nine = $script:Six + @('statsAsync', 'statsStalePct', 'statsRefreshedUtc')
     $script:Refreshed = [datetime]::SpecifyKind([datetime]'2026-11-12T03:41:07', 'Unspecified')
@@ -161,7 +164,7 @@ Describe '#1372 the statistics read is KEPT: read again only after a refresh or 
     }
     It 'the heartbeat keeps a fresh read through the settings seam (best effort: a write that fails costs nothing)' {
         $f = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatFields.ps1'))
-        $f | Should -Match ([regex]::Escape('if ($null -eq $sr -and $null -ne $CfgRows) { $sr = Get-SIHeartbeatStoredStatsRows -Rows @($CfgRows) -NowUtc $NowUtc }'))
+        $f | Should -Match ([regex]::Escape('if ($null -eq $sr -and $null -ne $CfgRows) { $sr = Get-SIHeartbeatStoredStatsRows -Rows @($CfgRows) -NowUtc $NowUtc -Refreshable:$refOn }'))
         $f | Should -Match ([regex]::Escape("if (`$kv -and `$CfgInvoke) { try { `$null = & `$CfgInvoke (Get-SIHeartbeatStatsKeepSql) ([ordered]@{ Value = `$kv; By = 'caj-si-heartbeat' }) 'nonquery' } catch { } }"))
     }
 }
@@ -206,7 +209,7 @@ Describe '#1210 (d) the refresh time is recorded by the pipeline''s refresh and 
         $calls[0].Mode | Should -Be 'nonquery'
         $calls[0].Sql | Should -Match "UPDATE cfg\.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME\(\)"
         $calls[0].Sql | Should -Match "N'StatisticsRefresh'"
-        $calls[0].Params.Value | Should -Be '{"tables":1,"refreshed":3,"failed":0,"seconds":0}'
+        $calls[0].Params.Value | Should -Be '{"tables":1,"refreshed":3,"failed":0,"seconds":0,"scope":"full"}'
     }
     It 'nothing stale is still a finished pass (recorded); the setting-only call, a stopped pass and an old database are not' {
         Test-SIDataStatisticsPassDone ([pscustomobject]@{ Ready = $true; AsyncOnly = $false; Stopped = $false; Tables = 0 }) | Should -BeTrue

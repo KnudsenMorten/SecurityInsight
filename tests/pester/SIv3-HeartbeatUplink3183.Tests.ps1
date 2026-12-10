@@ -251,7 +251,9 @@ Describe '#1567 HB-EDGE-1: a heartbeat at each run''s start and end' {
     It 'WIRING: the runner starts it at the first step''s start and after the run''s publish (short calls, never its long ARM seam); the job sends it at once' {
         $runner = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
         $runner | Should -Match "if \(\`$Phase -eq 'Start'[^\r\n]*& \`$siRunEdge 'run-start'"
-        $runner | Should -Match "-Beat \`$pipeBeat -SkipCopyCatchUp \}\s*\r?\n(\s+#[^\r\n]*\r?\n)+\s+try \{ & \`$siRunEdge 'run-end'"
+        # #1650 (3.1.88): the publish sits in an if / else (a run already shown is not published again) -- its closing brace
+        # may stand between the publish and the run-end heartbeat; the heartbeat still follows the publish
+        $runner | Should -Match "-Beat \`$pipeBeat -SkipCopyCatchUp \}\s*\r?\n(\s*\}\s*\r?\n)?(\s+#[^\r\n]*\r?\n)+\s+try \{ & \`$siRunEdge 'run-end'"
         $runner | Should -Match 'Start-SIHeartbeatEdge -Base \$siEdgeBase -Edge'
         $runner | Should -Not -Match 'Start-SIHeartbeatEdge -Arm'
         # round 2: a CANCELLED run (a person's or a forced update's) sends its run-end heartbeat from the cancel branch, before
@@ -357,33 +359,22 @@ Describe '#1569 UPLINK-SETUP: Permissions + MissingIds, and the Get Started step
         $p.Permissions.missing | Should -Be @($p.MissingIds).Count -Because 'every missing item has its id'
         ConvertTo-SISetupPermissionId -Area 'Azure' -Item '(/subscriptions/x)' | Should -BeExactly '' -Because 'never a scope'
     }
-    It '3.1.83 review: Permissions are HELD (SendPermissions off) -- one engine''s run-end check is not the install''s; with the switch on they ride, only fields Invardia knows' {
-        (Get-SISetupUplinkState).SendPermissions | Should -BeFalse -Because 'REMOVE-ME: on once the heartbeat job aggregates every engine''s recorded check'
-        $held = New-SISetupReport -Context $script:Ctx -Catalog $script:Catalog -Scope 'all' -Now $script:Now -Permissions (ConvertTo-SISetupPermissions -Check $script:Check)
-        $held.PSObject.Properties['Permissions'] | Should -BeNullOrEmpty
-        $held.PSObject.Properties['MissingIds'] | Should -BeNullOrEmpty
+    It '#1624: Permissions are ON -- the INSTALL''s (every engine''s newest run-end check, newest per identity), only fields Invardia knows; the kill switch still drops them' {
+        (Get-SISetupUplinkState).SendPermissions | Should -BeTrue -Because 'owner 2026-12-08: health telemetry on by default'
+        $r = New-SISetupReport -Context $script:Ctx -Catalog $script:Catalog -Scope 'all' -Now $script:Now -Permissions (ConvertTo-SISetupPermissions -Check $script:Check)
+        @($r.PSObject.Properties.Name | Where-Object { $script:SetupFields -cnotcontains $_ }) | Should -BeNullOrEmpty
+        $r.Permissions.missing | Should -Be 2
+        @($r.MissingIds) | Should -Be @('AuditLog.Read.All')
+        # the run end no longer reads ONE engine's own check (the 3.1.83 review's finding): it reads the aggregate
         $ts = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-TelemetrySend.ps1'))
-        $ts | Should -Match 'if \(\(Get-SISetupUplinkState\)\.SendPermissions -and \$pchk' -Because 'the run end does not even build them while held'
-        # round 2: the run end's globals are an INLINE copy of Get-SIPermissionGlobals (SIv3-EntryPointLoads went red on the call,
-        # run si-hb3183-20261205195203-8416: SI-PermissionCheck.ps1 is not in every job's load chain) -- the two bodies stay the same
-        $pc = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'engine\_shared\SI-PermissionCheck.ps1'), [ref]$null, [ref]$null)
-        $fn = $pc.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-SIPermissionGlobals' }, $true)
-        $fe = $fn.Body.Find({ param($a) $a -is [System.Management.Automation.Language.ForEachStatementAst] }, $true)
-        $norm = { param([string]$s, [string]$h, [string]$v) (($s -replace ('\$' + $h + '\b'), '$H') -replace ('\$' + $v + '\b'), '$V') -replace '\s+', '' }
-        $want = & $norm $fe.Extent.Text 'h' 'v'
-        $tsAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'engine\_shared\SI-TelemetrySend.ps1'), [ref]$null, [ref]$null)
-        $copy = @($tsAst.FindAll({ param($a) $a -is [System.Management.Automation.Language.ForEachStatementAst] -and $a.Variable.VariablePath.UserPath -eq 'gv' }, $true))
-        $copy.Count | Should -Be 1
-        (& $norm $copy[0].Extent.Text 'permGlobals' 'gv') | Should -BeExactly $want
-        $ts | Should -Match '\$permGlobals = @\{\}; foreach \(\$gv in'
-        $ts | Should -Not -Match 'Get-SIPermissionGlobals\)'
-        (Get-SISetupUplinkState).SendPermissions = $true
+        $ts | Should -Not -Match '\$pchk' -Because 'one engine''s run-end check is not the install''s'
+        $ts | Should -Match ([regex]::Escape('$permSet = Get-SISetupPermissionsFromRuns -RunQuery $permQ'))
+        (Get-SISetupUplinkState).SendPermissions = $false
         try {
-            $r = New-SISetupReport -Context $script:Ctx -Catalog $script:Catalog -Scope 'all' -Now $script:Now -Permissions (ConvertTo-SISetupPermissions -Check $script:Check)
-            @($r.PSObject.Properties.Name | Where-Object { $script:SetupFields -cnotcontains $_ }) | Should -BeNullOrEmpty
-            $r.Permissions.missing | Should -Be 2
-            @($r.MissingIds) | Should -Be @('AuditLog.Read.All')
-        } finally { (Get-SISetupUplinkState).SendPermissions = $false }
+            $held = New-SISetupReport -Context $script:Ctx -Catalog $script:Catalog -Scope 'all' -Now $script:Now -Permissions (ConvertTo-SISetupPermissions -Check $script:Check)
+            $held.PSObject.Properties['Permissions'] | Should -BeNullOrEmpty
+            $held.PSObject.Properties['MissingIds'] | Should -BeNullOrEmpty
+        } finally { (Get-SISetupUplinkState).SendPermissions = $true }
         $m = New-SISetupReport -Context $script:Ctx -Catalog $script:Catalog -Scope 'minimum' -Now $script:Now
         $m.PSObject.Properties['Permissions'] | Should -BeNullOrEmpty
     }
@@ -395,10 +386,16 @@ Describe '#1569 UPLINK-SETUP: Permissions + MissingIds, and the Get Started step
         @($gs | ForEach-Object state) | Should -Be @('done', 'open', 'skipped')
         $gs[1].sinceUtc | Should -BeExactly '2026-12-01T00:00:00Z'; $gs[1].required | Should -BeTrue
     }
-    It 'GetStarted is HELD until Invardia''s closed list holds SI''s steps (an unknown step id refuses the whole report)' {
-        (Get-SISetupUplinkState).SendGetStarted | Should -BeFalse -Because 'REMOVE-ME: on once Invardia imported the hand-over''s steps'
+    It 'GetStarted is SENT by default (3.1.87: Invardia''s closed list holds SI''s steps); off = held' {
+        (Get-SISetupUplinkState).SendGetStarted | Should -BeTrue -Because '3.1.87: Invardia imported the hand-over''s steps (#1624)'
         $gs = ConvertTo-SISetupGetStarted -Catalog $script:Catalog -Steps @([pscustomobject]@{ key = 'db-job'; state = 'ok' })
-        (New-SISetupReport -Context $script:Ctx -Catalog $script:Catalog -Scope 'all' -Now $script:Now -GetStarted $gs).PSObject.Properties['GetStarted'] | Should -BeNullOrEmpty
+        $on = New-SISetupReport -Context $script:Ctx -Catalog $script:Catalog -Scope 'all' -Now $script:Now -GetStarted $gs
+        @($on.GetStarted | ForEach-Object step) | Should -Be @('db-job')
+        $st = Get-SISetupUplinkState
+        try {
+            $st.SendGetStarted = $false
+            (New-SISetupReport -Context $script:Ctx -Catalog $script:Catalog -Scope 'all' -Now $script:Now -GetStarted $gs).PSObject.Properties['GetStarted'] | Should -BeNullOrEmpty
+        } finally { $st.SendGetStarted = $true }
     }
     It 'the catalog''s steps are the heartbeat''s setup-step keys, in the shape Invardia imports (title / why / fix <= 600, required)' {
         $keys = @((Get-SISetupStepsContract).Steps.Keys)

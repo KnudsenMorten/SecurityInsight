@@ -3289,6 +3289,8 @@ DELETE FROM sidata.Collection WHERE CollectionId = @CollectionId
   AND NOT EXISTS (SELECT 1 FROM sidata.Finding WHERE CollectionId = @CollectionId)
   AND NOT EXISTS (SELECT 1 FROM sidata.Recommendation WHERE CollectionId = @CollectionId);
 DECLARE @n int = @@ROWCOUNT;
+-- 3.1.88: the collection's build inputs (their own table) go with it
+IF @n > 0 AND OBJECT_ID('sidata.CollectionBuildInputs') IS NOT NULL DELETE FROM sidata.CollectionBuildInputs WHERE CollectionId = @CollectionId;
 COMMIT;
 SELECT @n;
 '@

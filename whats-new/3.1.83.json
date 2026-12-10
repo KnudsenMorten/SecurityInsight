@@ -2,7 +2,7 @@
   "version": "3.1.83",
   "date": "2026-12-07",
   "type": "feature",
-  "summary": "Mail that is not set up never stops the reports, a report whose source your tenant does not have is not a failed report, a short read of devices is never taken as devices removed, and an installation keeps its update ring.",
+  "summary": "Missing mail or a missing source never fails the reports, short device reads are held, and update rings are kept.",
   "new": [
     {
       "title": "Missing mail setup never stops reports",
@@ -40,7 +40,7 @@
     },
     {
       "title": "Smaller fixes",
-      "text": "A cancelled run reports its end. Steps always find their own helper functions. The job right message is plain. Current Azure API versions. Long stored values kept in full. A report comment corrected."
+      "text": "A cancelled run reports its end, steps always find their helper functions and the job right message is plain. Current Azure API versions are used, long stored values are kept whole and a report comment is corrected."
     }
   ]
 }

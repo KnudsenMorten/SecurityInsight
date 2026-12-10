@@ -180,9 +180,15 @@
                                 try { gmNow = await gmr.ReadAsync(Context.RequestAborted); } catch (Exception ex) when (ex is not OperationCanceledException) { gmNow = null; }
                                 if (SI.Management.Web.Guards.GuardModeRules.HeaderText(gmNow) is { } gmText)
                                 {
-                                    <a class="brand-group" href="/Admin/Guards#gstrict-h" title="@gmText" data-hdr-guard-mode="@gmNow!.Mode">
+                                    @* owner 2026-12-08 ("har to read, maybe put date under with smaller font"): "Strict" as before,
+                                       and the end on a second, smaller line -- "until 9 Dec 07:10" in the viewer's time and
+                                       regional format (local-time.js "short"; the zone on hover). The full text stays in the
+                                       title and aria-label; data-utc shows the title's time in the viewer's zone too. *@
+                                    var gmUntil = SI.Management.Web.Guards.GuardModeRules.HeaderUntil(gmNow);
+                                    <a class="brand-group" href="/Admin/Guards#gstrict-h" title="@gmText" aria-label="Guard mode: @gmText" data-utc data-hdr-guard-mode="@gmNow!.Mode">
                                         <span class="brand-cap">Guard mode</span>
-                                        <span class="brand-val"><b class="@(gmNow.IsStrict ? "hdr-warn" : null)">@(gmNow.IsStrict ? "Strict" : "Normal")</b></span>
+                                        <span class="brand-val@(gmUntil is null ? "" : " brand-val-stack")"><b class="@(gmNow.IsStrict ? "hdr-warn" : null)">@(gmNow.IsStrict ? "Strict" : "Normal")</b>@if (gmUntil is { } gmEnd)
+                                        {<small class="brand-sub" data-hdr-guard-until>until @Fmt.Time(gmEnd, "short")</small>}</span>
                                     </a>
                                 }
                             }
@@ -431,7 +437,7 @@
                 @if (User.Identity?.IsAuthenticated == true && !magic && await PublishedRunNotices.CurrentAsync(default) is { ShownTime: { } shownUtc } shownRun
                      && !SI.Management.Web.Pages.Collection.ViewHead.LayoutRunLineRedundant(shownRun, ViewContext.HttpContext.Items[SI.Management.Web.Pages.Collection.ViewHead.RunShownKey] is true))
                 {
-                    <div class="notice@(shownRun.RefusedAt is not null && !shownRun.Running ? " warn" : "")" role="status" data-utc data-published-run>@(SI.Management.Web.Collection.PublishedRunNoticeText.Lead)@Fmt.When(shownUtc)@(SI.Management.Web.Collection.PublishedRunNoticeText.Tail(shownRun))@if (shownRun.CiFindingsTime is { } ciFindingsUtc)
+                    <div class="notice@(SI.Management.Web.Collection.PublishedRunNoticeText.Warn(shownRun) ? " warn" : "")" role="status" data-utc data-published-run>@(SI.Management.Web.Collection.PublishedRunNoticeText.Lead)@Fmt.When(shownUtc)@(SI.Management.Web.Collection.PublishedRunNoticeText.Tail(shownRun))@if (shownRun.CiFindingsTime is { } ciFindingsUtc)
                         {
                             <span data-ci-findings-asof>@(SI.Management.Web.Collection.PublishedRunNoticeText.CiFindingsAsOf)@Fmt.When(ciFindingsUtc)</span>
                         }@if (SI.Management.Web.Collection.PublishedRunNoticeText.LinkToPipeline(shownRun, isAdmin))

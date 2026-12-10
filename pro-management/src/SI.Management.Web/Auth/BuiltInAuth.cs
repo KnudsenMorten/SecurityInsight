@@ -218,6 +218,11 @@ public static class BuiltInAuth
     /// </summary>
     public static async Task<(ClaimsPrincipal? Principal, string Why)> AuthenticateAsync(IHeaderDictionary headers, BuiltInTokenVerifier verifier, CancellationToken ct = default)
     {
+        // framework SECURITY-BASELINE-1 v2 point 2: the platform takes a bearer whose audience is this app's client id (an
+        // implicit allowed audience), so a person's ID token sent as a bearer may reach the app. A browser session never sends
+        // an Authorization header: one that carries an ID token (or is not a token) refuses the request, before any token
+        // header counts -- whatever the platform hands on next to it.
+        if (BearerRefusal(headers) is { } refused) return (null, refused);
         var id = SI.Management.Web.Audit.SqlSignedRequestWriter.TokenOf(headers[IdTokenHeader]);
         var at = SI.Management.Web.Audit.SqlSignedRequestWriter.TokenOf(headers[AccessTokenHeader]);
         if (id is null && at is null) return (null, NoToken);
@@ -242,6 +247,44 @@ public static class BuiltInAuth
                 return (null, "the platform's sign-in header names another person than the token");
         }
         return (p, "");
+    }
+
+    /// The why of a request whose Authorization bearer is a person's ID token (or no token at all).
+    public const string BearerIdTokenRefused = "an ID token is not accepted as a bearer";
+    public const string BearerNotAToken = "the bearer is not a token";
+
+    /// <summary>
+    /// PURE. Null when the request carries no Authorization bearer, or one shaped as an access token; else why it is refused:
+    /// a bearer that is not one JWT, or an ID token -- it carries a nonce (every sign-in ID token does), or it has no delegated
+    /// scope (scp) AND names no calling application (azp / appid), which is the shape of an ID token. The bearer's signature is
+    /// not needed for this: the refusal never grants anything. Never throws.
+    /// </summary>
+    public static string? BearerRefusal(IHeaderDictionary headers)
+    {
+        var values = headers.Authorization;
+        if (values.Count == 0) return null;
+        if (values.Count != 1) return BearerNotAToken;
+        var auth = values.ToString().Trim();
+        if (auth.Length == 0) return null;
+        // FAIL CLOSED: a browser never sends an Authorization header, so anything that is not exactly "Bearer", ONE space and
+        // one token (another scheme, a tab or another separator, a bare "Bearer") is refused -- the platform may read such a
+        // form as a bearer, SecurityInsight never lets it past
+        if (!auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return BearerNotAToken;
+        var token = auth["Bearer ".Length..];
+        if (token.Length == 0 || token.Length > MaxHeaderLength || token.Any(char.IsWhiteSpace)) return BearerNotAToken;
+        try
+        {
+            var jwt = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(token);
+            bool Has(string type) => jwt.Claims.Any(c => c.Type == type && !string.IsNullOrWhiteSpace(c.Value));
+            if (Has("nonce")) return BearerIdTokenRefused;
+            if (!Has("scp") && !Has("azp") && !Has("appid")) return BearerIdTokenRefused;
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // never throws: whatever the token library raises, the bearer is refused (a refusal grants nothing)
+            return BearerNotAToken;
+        }
     }
 
     /// An application's token: Entra's marker idtyp = app, or a token without a delegated scope that names a calling

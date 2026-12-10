@@ -1,0 +1,30 @@
+{
+  "version": "3.1.88",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "New data is shown sooner on the largest installations, and settings are picked from a searchable list.",
+  "new": [
+    {
+      "title": "New data is shown sooner",
+      "text": "On the largest installations the newest data is shown as soon as it is collected. The daily mail and the checks then start a little later, because the new data is shown first."
+    },
+    {
+      "title": "Settings are picked from a searchable list",
+      "text": "Time zone, region, update ring and the other settings with a known set of values are now a list you can search, in Settings and in Get Started."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Pages stay fast on large installations",
+      "text": "The database statistics are kept fresh during long runs, not only when a run ends, so the pages stay fast while new data arrives."
+    },
+    {
+      "title": "Only finished collections are shown",
+      "text": "On installations that run their jobs on their own schedules, a collection is shown only once its data sync has finished, never while it is still being written."
+    },
+    {
+      "title": "Clearer status at the top of the pages",
+      "text": "The line at the top of the pages says when the data shown comes from a run that is still finishing its last steps, or whose last steps did not complete."
+    }
+  ]
+}

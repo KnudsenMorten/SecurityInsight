@@ -1,0 +1,14 @@
+{
+  "schema": "invardia.release-kpis/1",
+  "product": "securityinsight",
+  "kpis": [
+    {
+      "id": "SI-1",
+      "name": "Findings intact",
+      "check": "domain-metrics",
+      "fields": ["Security.domains[].reports", "Security.domains[].reportsComplete", "Security.domains[].findings", "Security.domains[].findingsCritical", "Security.domains[].impactedAssets"],
+      "compare": "previous-version",
+      "go": { "metrics": ["findings", "findingsCritical", "impactedAssets"], "withinPct": 15 }
+    }
+  ]
+}

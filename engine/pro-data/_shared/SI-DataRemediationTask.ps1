@@ -56,6 +56,8 @@ if (-not (Get-Command -Name Get-SIDataModelTemplate -ErrorAction SilentlyContinu
 if (-not (Get-Command -Name Get-SISoftwareEvidence -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIRemTaskRoot, '_shared', 'SI-SoftwareEvidence.ps1')) }
 if (-not (Get-Command -Name Invoke-SIDataFindingFold -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-DataFindingFold.ps1') }
 if (-not (Get-Command -Name Get-SIDataFullListSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIRemTaskRoot, '_shared', 'data-sql', 'SI-FullListSql.ps1')) }
+# #1625 the retired CI behind an asset key: ONE resolution, the finding lifecycle's (Get-SIDataRetiredAssetApplySql)
+if (-not (Get-Command -Name Get-SIDataRetiredAssetApplySql -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-DataCiLifecycle.ps1') }
 
 # (lists are returned by functions, never read from a script variable: a file dot-sourced inside a function keeps its variables
 # in THAT scope -- the trap of #961)
@@ -757,11 +759,14 @@ WHERE f.RaFindingKey IS NOT NULL AND sp.P > 1;
     INSERT #o
 SELECT x.OwnerKey,
        CASE WHEN EXISTS (SELECT 1 FROM #hold AS h WHERE h.OwnerKey = x.OwnerKey) THEN N'hold'
-            WHEN x.OwnerKey LIKE N'asset:%' THEN N'active' WHEN c.CiId IS NULL THEN N'hold' WHEN LOWER(LTRIM(RTRIM(c.Lifecycle))) = N'retired' THEN N'retired'
+            -- #1625 an asset key whose asset a RETIRED CI holds or held is that CI's: retired (its tasks close as asset retired, none opens)
+            WHEN x.OwnerKey LIKE N'asset:%' THEN CASE WHEN ra.CiId IS NULL THEN N'active' ELSE N'retired' END
+            WHEN c.CiId IS NULL THEN N'hold' WHEN LOWER(LTRIM(RTRIM(c.Lifecycle))) = N'retired' THEN N'retired'
             WHEN c.Lifecycle IS NULL OR LOWER(LTRIM(RTRIM(c.Lifecycle))) = N'active' THEN N'active' ELSE N'hold' END,
        c.CiId, c.Owner, c.Department, c.CmdbId
 FROM (SELECT OwnerKey FROM #f UNION SELECT r.OwnerKey FROM sidata.RemediationTask AS r JOIN #wk AS wb ON wb.OwnerKey = r.OwnerKey WHERE r.CollectionId = @b) AS x
-LEFT JOIN sidata.Ci AS c ON x.OwnerKey NOT LIKE N'asset:%' AND c.CiId = LEFT(x.OwnerKey, 64);
+LEFT JOIN sidata.Ci AS c ON x.OwnerKey NOT LIKE N'asset:%' AND c.CiId = LEFT(x.OwnerKey, 64)
+{RETIRED_ASSET_X};
     INSERT #p SELECT r.* FROM sidata.RemediationTask AS r JOIN #wk AS wp ON wp.OwnerKey = r.OwnerKey WHERE r.CollectionId = @b;
     SET @msF = @msF + DATEDIFF(millisecond, @tp, SYSUTCDATETIME()); SET @tp = SYSUTCDATETIME();
 INSERT #l
@@ -1004,6 +1009,8 @@ SELECT @nTasks AS Tasks, @nOpen AS [Open], @nClosed AS Closed, @nNewlyClosed AS 
     # #1403 a finding's lists are NOT complete: the report says so (si_affected_software_complete false), or its product list fills its
     # column and NO document could be read to read it in full -- never merely because the list is long
     $text = $text.Replace('{LISTSCUT_F}', (Get-SIRemediationTaskListsCutSql))
+    # #1625 the retired CI behind an asset key (the finding lifecycle reads the same resolution)
+    $text = $text.Replace('{RETIRED_ASSET_X}', (Get-SIDataRetiredAssetApplySql -Owner 'x.OwnerKey' -Alias 'ra').Trim())
     $text = $text.Replace('{COMBO_F}', (& $combo 'f.OwnerKey' 's.Vendor' 's.Product' 's.Version'))
     $text.Replace('{COMBO_P}', (& $combo 'p.OwnerKey' 'p.Vendor' "ISNULL(p.Product, N'')" 'p.Version'))
 }
@@ -1660,8 +1667,10 @@ FROM (SELECT st.OwnerKey, HASHBYTES('SHA2_256', CONCAT({ST_FK}, NCHAR(31), {ST_S
 GROUP BY q.OwnerKey;
 SET @ph = @ph + CONCAT(N'lifecycle=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
 INSERT #pc (OwnerKey, Part, H)
-SELECT ow.OwnerKey, 'C', HASHBYTES('SHA2_256', CONCAT(N'', {CI_COLS}))
-FROM #ow AS ow LEFT JOIN sidata.Ci AS c ON ow.OwnerKey NOT LIKE N'asset:%' AND c.CiId = LEFT(ow.OwnerKey, 64);
+SELECT ow.OwnerKey, 'C', HASHBYTES('SHA2_256', CONCAT(N'', {CI_COLS}, CASE WHEN ra.CiId IS NULL THEN N'' ELSE CONCAT(NCHAR(31), N'retired-asset:', ra.CiId) END))
+FROM #ow AS ow LEFT JOIN sidata.Ci AS c ON ow.OwnerKey NOT LIKE N'asset:%' AND c.CiId = LEFT(ow.OwnerKey, 64)
+-- #1625 an asset key's part names the retired CI that holds its asset (the build reads it): a CI retired later builds that owner again
+{RETIRED_ASSET_OW};
 SET @ph = @ph + CONCAT(N'ci=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
 INSERT #pc (OwnerKey, Part, H)
 SELECT MAX(q.OwnerKey), 'A', HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), q.P, 2)), '') WITHIN GROUP (ORDER BY q.P))
@@ -1754,7 +1763,7 @@ IF OBJECT_ID('tempdb..#dd') IS NOT NULL DROP TABLE #dd;
     $ciCols = New-Object System.Collections.Generic.List[string]
     foreach ($c in 'CiId', 'Lifecycle', 'Owner', 'Department', 'CmdbId', 'AssetType', 'OsName', 'OsVersion', 'IpAddress', 'Environment', 'CmdbEnvironment', 'ServiceEnvironment') { $ciCols.Add((& $s ('c.' + $c))) }
     $ciCols.Add((Get-SIRemediationTaskValueSql -Expr 'c.InternetExposed' -Type 'i'))
-    $text = $text.Replace('{CI_COLS}', ($ciCols -join ', NCHAR(31), '))
+    $text = $text.Replace('{CI_COLS}', ($ciCols -join ', NCHAR(31), ')).Replace('{RETIRED_ASSET_OW}', (Get-SIDataRetiredAssetApplySql -Owner 'ow.OwnerKey' -Alias 'ra').Trim())
     $text = $text.Replace('{ST_FK}', (& $s 'st.FindingKey')).Replace('{ST_STATE}', (& $s 'st.State')).Replace('{ST_REASON}', (& $s 'st.CloseReason')).Replace('{ST_DUE}', (Get-SIRemediationTaskValueSql -Expr 'st.DueAt' -Type 'd'))
     $text = $text.Replace('{RS_ASSET}', (& $s 'd0.AssetKey')).Replace('{AD_DEPT}', (Get-SIRemediationTaskValueSql -Expr 'ad.DepartmentId' -Type 'i'))
     $text = $text.Replace('{FE_OWN}', (& $s 'e.OwnKey')).Replace('{FE_CAN}', (& $s 'e.CanonicalKey')).Replace('{FE_REP}', (& $s 'e.ReportName')).Replace('{FE_TITLE}', (& $s 'e.Title')).Replace('{FE_CONF}', (& $s 'e.ConfigurationId'))

@@ -484,7 +484,13 @@ function Get-SITelemetryOptionalFields { @('wave', 'releaseMode', 'components', 
                                           # ScopedDirectory (Invardia 2026-12-05, every product): behind its own switch, off until the contract carries it
                                           'ScopedDirectory',
                                           # OPEN-04: the shared any-product SignedRequests (PIM's shape + SI's soft adoptedUtc / waitingSince) -- behind its own switch
-                                          'SignedRequests') }
+                                          'SignedRequests',
+                                          # framework HEARTBEAT-FIELDS (2026-12-07): the last day of the grace period -- behind SI_Uplink_SendLicenceWords
+                                          'GraceUntil') }
+
+# framework HEARTBEAT-FIELDS (2026-12-07): the two LicenceState words added to the closed list. A validator without them
+# refuses the WHOLE record, so a record carrying one that is not taken goes again ONCE with 'none' (Send-SITelemetryRecordWithFallback)
+function Get-SITelemetryNewLicenceWords { @('waiting', 'unreadable') }
 # (EndedUtc -- RUN-MONITOR-STALE-1 -- is NOT on this list: it rides on EVERY run record and Invardia took it server-first, so
 #  a refused record is never sent a second time only to drop it, and a kept record goes again exactly as it was built)
 
@@ -577,7 +583,8 @@ function Get-SITelemetryReleaseFields {
     try {
         if (-not (Get-Command -Name Resolve-SIReleaseControlSwitch -ErrorAction SilentlyContinue)) { $out.Reason = 'this release does not carry release control'; return $out }
         if ($Context.Mode -eq 'anonymous') { $out.Reason = 'anonymous: never'; return $out }
-        $sw = Resolve-SIReleaseControlSwitch -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null })
+        # #1624: identified only (anonymous returned above) -- every ring confirmed = on also when the ring is not known
+        $sw = Resolve-SIReleaseControlSwitch -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null }) -RingUnknownOn
         if (-not $sw.On) { $out.Reason = $sw.Reason; return $out }
         if (-not $Rows -and $Context.PSObject.Properties['ReleaseRows']) { $Rows = $Context.ReleaseRows }
         if (-not $Rows) {
@@ -669,15 +676,18 @@ function Send-SITelemetryRecordWithFallback {
         }
     }
     $opt = @(Get-SITelemetryOptionalFields | Where-Object { $Record -and $Record.PSObject.Properties[$_] })
-    if ("$($r.Status)" -eq 'ok' -or -not $opt.Count) { return [pscustomobject]@{ Result = $r; Record = $Record; Held = $false } }
+    # framework HEARTBEAT-FIELDS (2026-12-07): a LicenceState word a validator may not know yet ('waiting' / 'unreadable')
+    $newWord = [bool]($Record -and $Record.PSObject.Properties['LicenceState'] -and (Get-SITelemetryNewLicenceWords) -contains "$($Record.LicenceState)")
+    if ("$($r.Status)" -eq 'ok' -or (-not $opt.Count -and -not $newWord)) { return [pscustomobject]@{ Result = $r; Record = $Record; Held = $false } }
     $first = "$($r.Reason)"
     $hadRelease = [bool](Test-SITelemetryHasReleaseFields $Record)
     # #709: a record with Reports[] / the capability probe that is NOT taken goes again without them -- the run record matters
     # more than its causes (framework 8.16: send without Reports rather than fail)
     foreach ($n in $opt) { $Record.PSObject.Properties.Remove($n) }
+    if ($newWord) { $Record.LicenceState = 'none' }
     $r2 = & $Transport $Record $Context.Endpoint $Context.AccessCode $TimeoutSec
     if ("$($r2.Status)" -ne 'ok') { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }
-    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'runProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests', 'ScopedDirectory') }).Count) {
+    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'runProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests', 'ScopedDirectory', 'GraceUntil') }).Count) {
         if (-not $global:SI_UplinkCausesWarned) { $global:SI_UplinkCausesWarned = $true; Write-SIUplinkDiag ("Invardia did not take the Invardia support link's report with the report causes / capability fields ({0}) -- it was sent without them" -f (ConvertTo-AitUplinkRedacted -Text $first)) }
     }
     if (-not $hadRelease) { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }
@@ -1094,6 +1104,11 @@ function Get-SITelemetryContext {
         AnonymousReason = $anonWhy
         # #517: the installed licence's id (identified only; '' when it has no GUID-shaped id)
         LicenceId = $(if ($sender.Mode -ne 'anonymous' -and $License -and (Get-Command -Name ConvertTo-SILicenceIdOrEmpty -ErrorAction SilentlyContinue)) { ConvertTo-SILicenceIdOrEmpty ([string]$License.LicenseId) } else { '' })
+        # framework HEARTBEAT-FIELDS (2026-12-07): the verifier's own word for the licence this run read (Valid / Grace /
+        # Expired / NotYetValid / Invalid / Missing; '' = none read) and the last day of its grace period (yyyy-MM-dd, '' =
+        # none) -- the heartbeat job turns them into LicenceState waiting / unreadable and GraceUntil (Get-SIHeartbeatLicenceFields)
+        LicenceStatus = $(if ($License) { [string]$License.Status } else { '' })
+        GraceUntil = $(if ($License -and $License.PSObject.Properties['GraceUntil'] -and $License.GraceUntil) { try { ([datetime]$License.GraceUntil).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } catch { '' } } else { '' })
         # framework §8.4: the install's own links -- identified only (an anonymous install never names its addresses)
         Endpoints = $(if ($sender.Mode -eq 'anonymous') { , @() }
                       elseif ($PSBoundParameters.ContainsKey('Endpoints')) { , @(ConvertTo-SITelemetryEndpointList -Items $Endpoints) }
@@ -1338,7 +1353,13 @@ function Send-SITelemetryRunEnd {
           [scriptblock]$OnEnvironment,
           # framework 8.4: the Pro database a run record that is NOT taken is kept in (cfg.UplinkOutbox; default: the Pro
           # settings store the run has open -- never in a test session) -- the test seam
-          [scriptblock]$OutboxInvoke)
+          [scriptblock]$OutboxInvoke,
+          # #1618: the Pro database the setup report's day is read from / recorded in (cfg.InstallState 'SetupReport'); default:
+          # the outbox's database outside a test session -- the test seam
+          [scriptblock]$SetupDayInvoke,
+          # #1624: { param($Kql) } -> the engines' newest run-end records { Engine; At; Gaps } for the setup report's
+          # Permissions (default: Invoke-SITelemetryLaQuery -- never in a test session) -- the test seam
+          [scriptblock]$PermissionRuns)
     $supSeen = ''
     $envSeen = $false
     $keptRun = $false
@@ -1482,7 +1503,7 @@ function Send-SITelemetryRunEnd {
             if ($RunContext.PSObject.Properties['ReportCauses'] -and $RunContext.ReportCauses) {
                 # #902: a report held on purpose goes with the hold contract only once Invardia takes it for this ring (REMOVE-ME switch)
                 $holdOn = $false
-                try { $holdOn = [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null })).On } catch { $holdOn = $false }
+                try { $holdOn = [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null }) -RingUnknownOn:(-not $anon)).On } catch { $holdOn = $false }
                 $causeItems = @(ConvertTo-SIUplinkReports -Facts @($RunContext.ReportCauses) -Identified:(-not $anon) -Version (Get-SITelemetryReleaseVersion) -Region (Get-SIUplinkRegion) -HoldFields:$holdOn)
                 # #902: the reports held on purpose (information only) -- a number on the run record, the names stay in the log
                 $nHeld = @(@($RunContext.ReportCauses) | Where-Object { (Test-SIUplinkFactHeld -Fact $_) -eq 'info' }).Count
@@ -1504,7 +1525,7 @@ function Send-SITelemetryRunEnd {
         try {
             $srcCodes = @([string](Get-SIUplinkCausesState).SourceHoldCode, [string](Get-SIUplinkCausesState).SourceHoldEscalatedCode)
             $holdOn2 = $false
-            try { $holdOn2 = [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null })).On } catch { $holdOn2 = $false }
+            try { $holdOn2 = [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null }) -RingUnknownOn:(-not $anon)).On } catch { $holdOn2 = $false }
             foreach ($fc in @($runFaultCodes)) {
                 if (-not $fc -or @(@($causeItems) | Where-Object { $_ -and [string]$_.Code -eq $fc }).Count) { continue }
                 $fi = @(ConvertTo-SIUplinkFailureItem -Code $fc -Job ([string]$RunContext.Engine) -Step ([string]$step) `
@@ -1529,7 +1550,8 @@ function Send-SITelemetryRunEnd {
         try {
             $srcCodes2 = @([string](Get-SIUplinkCausesState).SourceHoldCode, [string](Get-SIUplinkCausesState).SourceHoldEscalatedCode)
             $ownCodes = @(@($causeItems) | Where-Object { $_ -and "$($_.Code)".Trim() -and $srcCodes2 -notcontains [string]$_.Code })
-            if ((Test-SIRunGenericCodesOn) -and $exit -ne 'success' -and $null -eq $incN -and -not $ownCodes.Count -and $runArgs.ContainsKey('ErrorClass')) {
+            # #1624: identified installs only -- an anonymous (Community) record never carries a generic item
+            if ((Test-SIRunGenericCodesOn) -and -not $anon -and $exit -ne 'success' -and $null -eq $incN -and -not $ownCodes.Count -and $runArgs.ContainsKey('ErrorClass')) {
                 $gen = Get-SIRunGenericCode -ErrorClass ([string]$runArgs.ErrorClass) -Text $msg
                 if ($gen) {
                     $causeItems = @($causeItems) + @(ConvertTo-SIUplinkFailureItem -Code $gen -Job ([string]$RunContext.Engine) -Step ([string]$step) `
@@ -1611,7 +1633,21 @@ function Send-SITelemetryRunEnd {
         # all (default, owner 2026-10-18: "telemetry must be on") = every control in the catalog, and when Invardia refuses
         # that report it goes again once with only the minimum list; minimum = only the framework's minimum controls; off = none. Anything that fails here leaves the setup report out, nothing else.
         $setupMinimum = $null
-        if ($hbDue -and -not $NoHeartbeat -and -not $anon) {
+        # #1618 (3.1.86): the heartbeat job sends the setup report once per UTC day from its own reads (SI-HeartbeatJob.ps1,
+        # Get-SIHeartbeatSetupPlan) -- this path DEFERS to it: no report once the heartbeat has sent one (it owns it from then)
+        # or when one was taken today (cfg.InstallState 'SetupReport', Test-SISetupReportDue). Never two on one day. Without the
+        # Pro database (no outbox) nothing can be recorded and the heartbeat sends none: this path sends it as before.
+        $setupRunEnd = $true
+        $sdInvoke = if ($SetupDayInvoke) { $SetupDayInvoke } elseif (-not (Get-Module -Name Pester)) { $obInvoke } else { $null }
+        if ($sdInvoke -and $hbDue -and -not $NoHeartbeat -and -not $anon) {
+            try {
+                $sdRows = @(& $sdInvoke (Get-SISetupHeartbeatSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+                $sdRow = @($sdRows | Where-Object { [string]$(if ($_ -is [System.Collections.IDictionary]) { $_['K'] } else { $_.K }) -eq 'day' })[0]
+                $sdJson = if ($sdRow) { [string]$(if ($sdRow -is [System.Collections.IDictionary]) { $sdRow['Txt'] } else { $sdRow.Txt }) } else { '' }
+                $setupRunEnd = Test-SISetupReportDue -DayJson $sdJson -NowUtc $nowUtc -By 'run-end'
+            } catch { $setupRunEnd = $true }
+        }
+        if ($hbDue -and -not $NoHeartbeat -and -not $anon -and $setupRunEnd) {
             try {
                 $scope = Resolve-SISetupControlScope -Value $global:SI_Telemetry_SetupControls
                 if ($scope -ne 'off') {
@@ -1619,16 +1655,16 @@ function Send-SITelemetryRunEnd {
                     $us = ''; if ($global:SI_InstallRingFacts -and $global:SI_InstallRingFacts.PSObject.Properties['UpdateState']) { $us = [string]$global:SI_InstallRingFacts.UpdateState }
                     $ps = ''; if ($global:SI_InstallRingFacts -and $global:SI_InstallRingFacts.PSObject.Properties['PipelineSchedule']) { $ps = [string]$global:SI_InstallRingFacts.PipelineSchedule }
                     $states = Get-SISetupControlStates -Context $Context -ExitReason $exit -UpdateStateJson $us -NowUtc $nowUtc -PipelineScheduleJson $ps -SecretHandoverJson $(if ($global:SI_InstallRingFacts -and $global:SI_InstallRingFacts.PSObject.Properties['SecretHandover']) { [string]$global:SI_InstallRingFacts.SecretHandover } else { '' })
-                    # #1569 (UPLINK-SETUP): this engine's own permission check as it stands at the run's end -> Permissions +
-                    # MissingIds only while SendPermissions is on (HELD in 3.1.83: one engine's check is not the install's);
-                    # the Get Started steps only while SendGetStarted is on. Each in its own try: never the report.
+                    # #1569 / #1624 (UPLINK-SETUP): Permissions + MissingIds while SendPermissions is on (ON since #1624) --
+                    # the INSTALL's, never this one engine's: every engine's newest run-end check (SI_RunHealth_CL
+                    # PermissionGaps), newest per identity (Get-SISetupPermissionsFromRuns, ONE Log Analytics query; a test
+                    # session only through -PermissionRuns). The Get Started steps only while SendGetStarted is on. Each in
+                    # its own try: never the report.
                     $permSet = $null
                     try {
-                        $pchk = Get-Variable -Scope Global -Name SI_PermissionCheck -ValueOnly -ErrorAction SilentlyContinue
-                        if ((Get-SISetupUplinkState).SendPermissions -and $pchk -and (Get-Command -Name Complete-SIPermissionCheck -ErrorAction SilentlyContinue)) {
-                            # the globals inline (not Get-SIPermissionGlobals: SI-PermissionCheck.ps1 is not in every job's load chain)
-                            $permGlobals = @{}; foreach ($gv in (Get-Variable -Scope Global -ErrorAction SilentlyContinue)) { $permGlobals[$gv.Name] = $gv.Value }
-                            $permSet = ConvertTo-SISetupPermissions -Check (Complete-SIPermissionCheck -Check $pchk -Globals $permGlobals -DatabaseAccess (Get-Variable -Scope Global -Name SI_ProDatabaseAccess -ValueOnly -ErrorAction SilentlyContinue))
+                        if ((Get-SISetupUplinkState).SendPermissions) {
+                            $permQ = if ($PermissionRuns) { $PermissionRuns } elseif (-not (Get-Module -Name Pester)) { { param($Kql) Invoke-SITelemetryLaQuery -Query $Kql } } else { $null }
+                            if ($permQ) { $permSet = Get-SISetupPermissionsFromRuns -RunQuery $permQ }
                         }
                     } catch { $permSet = $null }
                     $gsSteps = $null
@@ -1677,6 +1713,8 @@ function Send-SITelemetryRunEnd {
             }
             if ([object]::ReferenceEquals($w, $runWire)) { $runTaken = $true }
             $sent.Add([string]$w.Kind)
+            # #1618: a setup report taken here is recorded for the day (the heartbeat then sends none today)
+            if ([string]$w.Kind -eq 'setup' -and $sdInvoke) { try { $null = & $sdInvoke (Get-SISetupReportDoneSql) ([ordered]@{ Value = (New-SISetupReportDayValue -NowUtc $nowUtc -By 'run-end'); By = 'run-end' }) 'reader' } catch { } }
             # #517: Invardia re-issued the installed licence -> recorded ONCE per process for the updater's licence step
             if (-not $supSeen -and $r.PSObject.Properties['SupersededBy']) {
                 $sup = ConvertTo-SILicenceIdOrEmpty ([string]$r.SupersededBy)

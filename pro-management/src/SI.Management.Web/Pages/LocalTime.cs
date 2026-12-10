@@ -21,9 +21,11 @@ public static class LocalTime
 {
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
-    /// The formats the browser formatter knows: a date and time (the default), a date, a time of day, or "relative"
-    /// ("5 min ago", the local date and time in its tooltip).
-    public static readonly IReadOnlyList<string> Formats = new[] { "datetime", "date", "time", "relative" };
+    /// The formats the browser formatter knows: a date and time (the default), a date, a time of day, "relative"
+    /// ("5 min ago", the local date and time in its tooltip), or "short" -- day, short month and time in the viewer's
+    /// regional format ("9 Dec 07:10"; Danish "9. dec. 07.10"), the time zone in its tooltip, for a compact second line
+    /// such as the header's guard mode end (owner 2026-12-08). Its no-script fallback is the UTC date and time.
+    public static readonly IReadOnlyList<string> Formats = new[] { "datetime", "date", "time", "relative", "short" };
 
     public static DateTime Utc(DateTime d) => d.Kind switch
     {
@@ -60,9 +62,9 @@ public static class LocalTime
     public static IHtmlContent Tag(DateTime? v, string fmt = "datetime", bool zone = false, bool seconds = false, string empty = "")
     {
         if (v is null) return new HtmlString(System.Net.WebUtility.HtmlEncode(empty));
-        if (!Formats.Contains(fmt)) throw new ArgumentOutOfRangeException(nameof(fmt), fmt, "datetime, date, time or relative");
+        if (!Formats.Contains(fmt)) throw new ArgumentOutOfRangeException(nameof(fmt), fmt, "datetime, date, time, relative or short");
         var attrs = $" datetime=\"{Iso(v)}\" data-fmt=\"{fmt}\"" + (zone ? " data-zone" : "") + (seconds ? " data-seconds" : "");
-        return new HtmlString($"<time{attrs}>{Text(v, fmt == "relative" ? "datetime" : fmt, seconds)}</time>");
+        return new HtmlString($"<time{attrs}>{Text(v, fmt is "relative" or "short" ? "datetime" : fmt, seconds)}</time>");
     }
     public static IHtmlContent Tag(DateTimeOffset? v, string fmt = "datetime", bool zone = false, bool seconds = false, string empty = "") =>
         Tag(v?.UtcDateTime, fmt, zone, seconds, empty);

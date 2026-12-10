@@ -259,7 +259,8 @@ Describe '(b) (c) the flow job''s execution guard' {
         $c | Should -Match "& \`$wkBeatFn -Store \`$wkState\.Store -Lock \`$wkLock -Holder \`$wkHolder -What \`$wkWhat"
         # (the image-only security wake, SEC-LANE-1, runs first in a wake-up during a run -- SIv3-ImageOnlyWake asserts that;
         # here only the clean-up and the release of its own lock count)
-        $c | Should -Match "(?s)if \(\`$housekeepingOnly\) \{\s+(?:& \`$imageOnlyWake ''\s+)?\`$null = Invoke-SIPipelineUpkeep -Beat \`$wkBeat -Cleanup \`$upkeepCleanup -Log \`$say(?: @upkeepPhaseArgs)?\s+& \`$wkRelease"
+        # (#1640, 3.1.88: the statistics pass while the run collects runs in the same upkeep, before the clean-up -- SIv3-StatsDuringRun)
+        $c | Should -Match "(?s)if \(\`$housekeepingOnly\) \{\s+(?:& \`$imageOnlyWake ''\s+)?(?:.*?)\`$null = Invoke-SIPipelineUpkeep -Beat \`$wkBeat (?:-Statistics \`$hkStPlan\.Part -Stats \(\[bool\]\`$hkStPlan\.Do\) )?-Cleanup \`$upkeepCleanup -Log \`$say(?: @upkeepPhaseArgs)?\s+& \`$wkRelease"
         $c | Should -Match "Exit-SIExecutionLock -Store \`$wkState\.Store -Lock \`$wkLock -Holder \`$wkHolder"
     }
 }

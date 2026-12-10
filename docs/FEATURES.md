@@ -2,7 +2,7 @@
 
 This is the delivered feature set of **SecurityInsight**, written in plain language for IT
 admins, security teams and decision-makers. Everything listed here is built and in production
-use. It is grouped by area and is safe to share publicly. (Status as of 2026-11-15, SecurityInsight 3.1.23.)
+use. It is grouped by area and is safe to share publicly. (Status as of 2026-12-09, SecurityInsight 3.1.87.)
 
 SecurityInsight turns your Microsoft security telemetry into a **risk-based, prioritized** view
 of what to fix first. It profiles every asset (endpoint, identity, Azure resource, public IP),
@@ -78,6 +78,9 @@ feature here working normally.
   are plain editable files — tune the scale (1–5 or 1–10), the multipliers, and the CMDB weighting
   to match your own risk appetite without touching code.
 
+- **Actual Risks or Within Accepted Lifecycle.** ✅ 2026-11-24 (3.1.45) -- Security recommendations Summary and Detailed, and the wall board, let you choose: Actual Risks shows every open finding, Within Accepted Lifecycle only the findings past their accepted time to fix. The choice follows into the drill-down and the exports.
+- **A protection score that gives credit for every fix.** ✅ 2026-11-25 (3.1.46) -- Each asset has a health from 0 to 100 that every open fix lowers by its severity, and each tier counts with a fixed share of the score (Tier 0 the most). The formula, with your own settings, is shown next to every protection score, and each executive tile says what it counts (3.1.51).
+
 ## 2. Asset profiling — four engines
 
 - **Endpoints.** Servers are classified dynamically from installed software, detected roles,
@@ -129,6 +132,10 @@ feature here working normally.
 
 - **A device name is a real name, never a raw machine id.** ✅ 2026-10-01 -- When Defender knows no host name for a device, SecurityInsight leaves its display name empty instead of filling it with the raw machine id, so a workbook never shows an identifier that reads like a hostname.
 - **Disabled accounts are profiled too.** ✅ 2026-10-27 -- Disabled users, guests and disabled service principals are part of the identity profile, so an account that is switched off but still holds rights shows up in the findings instead of being left out.
+- **Defender for Cloud read from two sources.** ✅ 2026-11-20 (3.1.39) -- SecurityInsight reads your Defender for Cloud findings per subscription both from Azure Resource Graph and from Defender for Cloud itself and combines them, so a finding one source stops returning is still read from the other. Each read has a time limit and shows its progress; a read that gives up is marked unknown for that subscription, never empty (3.1.43.5).
+- **Defender for Cloud is optional per subscription.** ✅ 2026-12-07 (3.1.85) -- Use Defender for Cloud on every subscription, on some, or on none: a subscription without it is a complete answer with no findings, counted in one line of the run log, never an incomplete read and never a data health alarm. Findings it reported there earlier are kept as not known, never closed as fixed, and carry on when Defender for Cloud answers again.
+- **A short read of devices is never taken as devices removed.** ✅ 2026-12-07 (3.1.83) -- Where a source gives its own device count, SecurityInsight compares what it read with that count; a read that stops early is held, the devices it missed keep their last known data, and the run says so. Such a read never becomes the level a sudden drop in devices is measured against (3.1.82).
+- **Excluding an asset is easier.** ✅ 2026-11-30 (3.1.60) -- An entry on the Exclusions page also matches an asset's display name, an application's id and the asset's id at each source, and an entry ending in `*` matches every name that starts with it.
 
 ## 3. Dynamic detection & classification
 
@@ -154,6 +161,8 @@ feature here working normally.
   propagates by instruction, so shipped samples are now validated in the build.
 - **Okta identity servers are tiered, and an SCCM console no longer reports as a site server.**
   ✅ 2026-08-13
+- **Profiling rules grouped by kind.** ✅ 2026-11-25 (3.1.50) -- Configuration > Profiling rules lists the rules in collapsible groups, one per kind of condition, so a rule is quick to find.
+- **AI is off until you switch it on, and stays within your daily limit.** ✅ 2026-11-21 (3.1.41) -- Every AI feature is off by default in both editions. Switched on, AI is asked only about assets whose deciding facts changed, never with raw device data, and stops for the day at the token limit you set under Configuration > Settings > AI, which also shows what it costs per day. AI switched off is off for every engine and summary, and a missing AI connection never fails a run (3.1.43).
 
 ## 4. Inputs — supported data providers
 
@@ -208,6 +217,10 @@ feature here working normally.
 - **Every value reaches Log Analytics, decimals included.** ✅ 2026-09-29 -- Log Analytics silently drops a value whose type does not match its column. SecurityInsight reads each table's column types before it uploads and converts every value to them; a decimal CVSS score in a whole-number column is also kept exactly in a companion column, and a value that still cannot land is reported.
 - **Mail from a shared mailbox that can send from nowhere else.** ✅ 2026-10-07 -- You choose how SecurityInsight sends every mail: a Microsoft 365 shared mailbox (recommended), your own SMTP relay, or no mail. With the shared mailbox, the setup script creates the mailbox and limits SecurityInsight to sending from that one mailbox, and SecurityInsight checks that limit before it sends.
 - **Copying report rows to Log Analytics is your choice, and off by default.** ✅ 2026-10-28 -- The Pro web app, the vulnerability connectors and the trends read the Risk Analysis results from the SecurityInsight database. Copying the report rows and the findings per asset into Log Analytics is an optional output you switch on in Settings; an update switches the copy off on an install that never chose it, so no data is written twice.
+- **Exports carry every row, consistently.** ✅ 2026-11-26 (3.1.52) -- Exports stream from the database with no row limit, read as of one moment, and continue on a second sheet when one sheet is full (3.1.53). An export whose data changed while it ran is refused, never handed out short or mixed.
+- **Column titles in words everywhere.** ✅ 2026-11-25 (3.1.51) -- Every column on the pages and in the CSV and Excel exports carries a title in words, never its raw field name.
+- **Mail that is not set up never stops the reports.** ✅ 2026-12-07 (3.1.83) -- When mail is not set up, incomplete or has no one to send to, the Risk Analysis reports are built and stored as usual; only the mail is skipped, with a warning that names what is missing.
+- **A release that adds a column never holds back your data.** ✅ 2026-12-07 (3.1.85) -- After a release that adds a column, a run first confirms that Azure stores the new columns and then sends the rest, with no row sent twice. A value Azure stores late is named in the run log as not known for that run, and the collection stays trusted.
 
 ## 7. Risk Analysis reports
 
@@ -263,6 +276,12 @@ feature here working normally.
 - **The mail subject names your tenant.** ✅ 2026-10-27 -- A Risk Analysis mail shows your tenant's primary domain next to its id in the subject and the header, on every kind of install.
 - **Every finding carries its fix.** ✅ 2026-10-27 -- Each finding says how to fix it; a vulnerability also names the affected software and the recommended security update, in the reports, the web app and the exports.
 - **Mails that read well on a phone.** ✅ 2026-10-27 -- Every SecurityInsight mail opens with a short summary, then one line per fact with the topic in bold and space between the parts -- no tables.
+- **Attack-path reports to Azure complete at the largest installations.** ✅ 2026-11-21 (3.1.42) -- The two reports on devices whose high-severity vulnerabilities allow lateral movement to Azure answer every part from the graph SecurityInsight stores once per run, and are built many times faster with the same rows in a fixed order (3.1.57).
+- **One finding per weakness, whichever provider reports it.** ✅ 2026-11-25 (3.1.49) -- When Defender for Cloud and the Exposure Graph report the same recommendation, or Defender for Cloud asks to update software whose CVEs are already on the asset, you get one finding with the others listed as "Also reported by". A merged recommendation is sent to your ticketing system as closed "Linked", never as fixed, and Operations > Data quality shows any duplicate that could not be merged.
+- **Deactivated applications and disabled service principals are treated like disabled users.** ✅ 2026-11-28 (3.1.57) -- An enterprise application that Entra shows as Deactivated, or a disabled service principal (3.1.44.2), no longer counts as an active, vulnerable asset in Risk Analysis, finding actions and connectors; its open findings are kept and carry on if it is activated again.
+- **Inactive-account reports list only accounts proven inactive.** ✅ 2026-12-07 (3.1.84) -- A sign-in seen by any connected source, Entra ID or Defender for Identity's on-premises logons, proves an account active; an account whose last sign-in no source can decide is not listed. The same holds for the guest and break-glass reports.
+- **A report whose data source your tenant does not have is not a failed report.** ✅ 2026-12-07 (3.1.83) -- When Microsoft answers that a source is not provisioned in your tenant, a report that never had findings is marked not applicable and the mail names the source in one line. A report that had findings before keeps them open: a missing source is never taken as everything fixed.
+- **Very large reports always finish.** ✅ 2026-11-28 (3.1.57) -- A large report's rows are processed a part at a time, so a worker never runs out of memory, and a part that cannot be made smaller is named and its findings kept as unknown, never resolved, while the rest of the report is kept (3.1.82).
 
 ## 8. Severity, criticality & the tier model
 
@@ -277,6 +296,7 @@ feature here working normally.
 - **Every finding carries its asset's tier.** ✅ 2026-09-28 -- However a report links a finding to its asset (by id, name, resource path or device name), the tier, CMDB values and exclusion tags come along, so a recommendation on a Tier 0 resource is scored as Tier 0, not as the lowest tier.
 - **Azure recommendations on virtual machines and subscriptions get a tier too.** ✅ 2026-10-01 -- A virtual machine that the Exposure Graph names by its full host name is matched to its Azure profile by short name, and a subscription-level recommendation takes the tier of the subscription's most critical resource, so these findings are scored by what they affect.
 - **No unclassified assets.** ✅ 2026-10-27 -- Every asset gets a tier. An asset that no rule decides gets the default tier from a rule you can see and change, so nothing appears as "Unclassified".
+- **Actively exploited findings are due within 14 days.** ✅ 2026-11-25 (3.1.51) -- A finding whose exploit is verified, or that is in an exploit kit, is due within 14 days whatever its severity. The default time to fix is 60 days for a medium and 90 days for a low finding; your own values and a due date set in Defender for Cloud governance are kept.
 
 ## 9. Configuration model
 
@@ -289,6 +309,9 @@ feature here working normally.
 - **No secrets in config.** Authentication uses an SPN with a certificate, a Key Vault pointer, or
   a managed identity; storage uses OAuth/RBAC by default (no shared key), and customer secrets
   never live in shipped files.
+
+- **Every change is checked against the signed sign-in of the person who made it.** ✅ 2026-11-20 (3.1.40) -- The engine checks the signed sign-in behind every web app change before it acts; once a SuperAdmin adopts this on Configuration > Signed requests, an unverified change is held and explained. Configuration > Access and Configuration > History are part of both editions.
+- **People in many groups get their group's role.** ✅ 2026-12-05 (3.1.82) -- When a person belongs to more groups than a sign-in can carry, SecurityInsight reads the members of the groups named on the Access page itself, so the person still gets the group's role; a read older than two hours is never used.
 
 ## 10. Setup & onboarding
 
@@ -308,6 +331,9 @@ feature here working normally.
   the first run explains once what changed (the upgrade itself, a retired Power BI setting, a configured dry run
   that is now ignored, the status reports and how to turn them off). Your 2.2 data stays queryable next to the new
   rows.
+- **Get Started leads the menu.** ✅ 2026-12-04 (3.1.81) -- For admins, Get Started is the first menu entry and shows how many required setup steps are still open.
+- **A first install sets up what Azure needs.** ✅ 2026-11-30 (3.1.60) -- When an Azure resource provider is not registered in your subscription yet, SecurityInsight registers it, waits until it is ready and goes on.
+- **An installation keeps its update ring.** ✅ 2026-12-07 (3.1.83) -- Running the install again keeps the update ring on record instead of a default, and a Pro installation takes the ring Invardia has on record for it.
 
 ## 11. Hosting & scheduling
 
@@ -377,6 +403,14 @@ feature here working normally.
   step. Setup makes that membership direct and permanent, so nothing has to be renewed.
 - **Security fixes of the .NET packages are applied.** ✅ 2026-11-12 (3.1.11) -- The web app and the MCP server build on
   the patched .NET package release, so a scanner finds none of the earlier package versions in the images.
+- **Security updates of the base images within 15 minutes.** ✅ 2026-11-24 (3.1.44.1) -- Every installation checks every 15 minutes for a newer security update of its images and applies it at once, without stopping a run. Each code version the update rings run gets its own image-only update, proven on the first ring first, and never brings newer code (3.1.86).
+- **Every release is built on Microsoft's newest base images.** ✅ 2026-12-02 (3.1.71) -- Before a release goes out, its base images are compared with the ones every installation already runs, and a release on an older base image stops before it reaches anyone (3.1.86).
+- **Microsoft .NET 10.0.16 on every installation.** ✅ 2026-12-08 (security update) -- Every installation moved to Microsoft .NET 10.0.16 and SDK 10.0.405 on the code version it runs, with no code change and nothing for you to do; 3.1.87 is built on them.
+- **Microsoft's sign-in in front of every web app.** ✅ 2026-12-05 (3.1.82) -- Microsoft's built-in sign-in for the web app is on for every new installation and is turned on at every update, so every visitor signs in with Microsoft Entra first.
+- **Updates are checked twice a day.** ✅ 2026-11-28 (3.1.57) -- SecurityInsight looks for its update at 18:30 and at 08:30 in the installation's Azure region, so an update released in the evening is installed the next morning. A running pipeline run is never stopped: the update is shown as waiting and installs between runs.
+- **An urgent update is applied at once.** ✅ 2026-11-30 (3.1.60) -- When an update is marked urgent for your installation, the next 15-minute check ends the running run, installs the update, reads the new version back and starts a full run; an installation whose updates are switched off is not updated and says so.
+- **A run you asked for starts first.** ✅ 2026-12-02 (3.1.70) -- While a run waits, no background clean-up starts, and clean-up that is going stops at the end of its current piece, so the waiting run starts at the next check.
+- **SecurityInsight sizes itself to what it uses.** ✅ 2026-11-30 (3.1.60) -- Jobs are sized to your tenant, grow one step by themselves after a run that came close to its memory limit and shrink only after seven quiet runs; at a small installation a database that stayed quiet for a full week is lowered one tier. A size you set yourself always stays.
 
 ## 12. Performance & scale
 
@@ -403,6 +437,10 @@ feature here working normally.
 - **The data sync writes only what changed.** ✅ 2026-10-27 -- The findings per asset are replaced row by row only where they changed, and collections about to be removed are not prepared first. On a live install with a small database this more than halved the data sync, from 99.6 to 46 minutes.
 - **Pages are fast by default.** ✅ 2026-11-05 -- Every view of the web app reads narrow indexes and stored columns instead of each row's full source record, also while a pipeline run is going; every rewritten view was checked to show exactly the same rows as before, and a built-in check refuses a new view that would scan a large table. While an update changes the database, the web app shows a short notice and comes back by itself instead of hanging.
 - **The database's statistics are kept fresh.** ✅ 2026-11-05 -- At the end of every run the pipeline brings the statistics of the tables the run rewrote up to date, and every install updates a stale statistic in the background, so a page never waits for the database to refresh one. It changes no data; if it cannot run, the run still completes and the log says so in one line.
+- **Large installations finish their runs much sooner.** ✅ 2026-11-24 (3.1.44) -- Risk Analysis stores each finding ready to show, the data sync works only on what changed since the last published run, and the largest tables get compact indexes built while the installation is idle. Every run still builds a rotating seventh of the assets and a sample in full and compares them, so every asset is checked in full at least once in seven runs.
+- **The data sync finishes reliably and in about half the time.** ✅ 2026-12-01 (3.1.66) -- Heavy self-checks moved out of the nightly run into SecurityInsight's own tests, rows are looked up directly instead of searched for, the finding history writes only what changed (3.1.44.2) and keeps no second copy of the findings (3.1.69), and clean-up of older data runs between runs. 'What changed' finishes in minutes on very large installations (3.1.72). Every stored row is the same as before.
+- **Asset profiling is five to seven times faster.** ✅ 2026-11-25 (3.1.51) -- Profiling builds its rows five to seven times faster with the same result and streams them instead of holding them all in memory (3.1.52), so large installations finish their collections sooner.
+- **Faster Remediations pages and reads.** ✅ 2026-11-25 (3.1.50) -- The task reports' values are kept ready, so the first click on a Remediations page answers quickly; closed vulnerabilities, CI names and lifecycle views read through their own indexes (3.1.80).
 
 ## 13. Operations & day-2
 
@@ -435,12 +473,21 @@ feature here working normally.
   database fails for a moment while it is being set up, also in its secure handshake, SecurityInsight tries again after
   a short wait instead of stopping the run.
 - **Patching after a run is not counted as a data problem.** ✅ 2026-10-18 -- When SecurityInsight checks its stored results against your live sources, a vulnerability you fixed after the collection is counted and shown as drift, not as a missing finding. Your install stays healthy while you patch, and a finding that existed at collection time but is missing still raises a warning.
+- **Every failed run names its cause.** ✅ 2026-11-20 (3.1.39) -- Each failed run reports a stable code that says what happened, and a failed step of the daily run records its own error and cause (3.1.83).
+- **A warning when your data is old.** ✅ 2026-11-26 (3.1.52) -- When the newest data is older than 36 hours (a setting), Admins see a warning on every page, and readers on Home and the wall board, with the last run's result.
+- **A brief database connection drop never fails the daily run.** ✅ 2026-12-04 (3.1.80) -- When Azure SQL drops and recovers a connection while assets are being correlated or their CIs built, those steps give the same result when they run again, and asset counts and queued mails are not doubled (3.1.81).
+- **Database maintenance never stops the data sync.** ✅ 2026-11-30 (3.1.59) -- An index build that runs in the background never stops the data sync or the Detailed reports; a paused build is finished before a new one starts (3.1.85) and a build left paused is stopped and built again at a quiet time (3.1.83).
+- **A stopped run is never shown as a collection.** ✅ 2026-11-28 (3.1.57) -- A collection whose run was cancelled, stopped or failed before it finished is never built, shown or sent, and a cancelled run reports its end (3.1.83).
+- **Job buttons that need no rights in the web app.** ✅ 2026-11-25 (3.1.51) -- Run now, Stop, schedule changes, template release and mail send-now reach the installation through a queue, so the web app itself holds no right to start jobs.
+- **The web app is always the current version after an update.** ✅ 2026-11-26 (3.1.52) -- After every update only the current web app version answers, and pages load their newest scripts or show "This page needs a reload" (3.1.51). While an update installs, the notice says whether it is a security update or a feature update (3.1.74).
+- **SQL auditing records who made what change.** ✅ 2026-12-05 (3.1.82) -- Every update makes sure SQL auditing is on for the installation's own database server, with 90 days of retention, recording every sign-in and change by people and other identities. An audit you already send elsewhere is left as it is.
 
 ## 14. Documentation
 
 - **A clear documentation set.** A single design document describes how the system works and this
   catalog describes what it does for you — plus a detailed README front door, curated release notes,
   and video walkthroughs.
+- **Refreshed product documentation.** ✅ 2026-12-04 (3.1.80) -- The documentation pages are refreshed, with new pages on the protection score and on AI.
 
 ## SecurityInsight Pro
 
@@ -560,6 +607,20 @@ These run only with a Pro licence ([invardia.com/pricing](https://invardia.com/p
 - **Containers on Microsoft's newest base images.** ✅ 2026-11-19 (3.1.33) -- The engine, the updater, the web app and the MCP server are built on Microsoft's newest .NET base images, with their security fixes; every installation signs in with Microsoft's built-in sign-in.
 - **Task views show where to fix.** ✅ 2026-11-19 (3.1.34) -- Tasks per asset and Task findings show where the product was found on each asset (the disk paths from Microsoft Defender), show every task column by default, and filter with the grid's own filter like every other view; they open with their paths from every task report (3.1.35).
 - **Support switches off a report your licence does not cover.** ✅ 2026-11-19 (3.1.38) -- When a report's data source is not part of your licence, support can switch that report off for you through the update, the same way an Admin does under Reports. Only a report the release ships, and one SecurityInsight does not require, can be switched; the change is in the change log with who asked and why.
+- **Support can load your licence edition.** ✅ 2026-11-20 (3.1.39) -- Support can request a licence edition for your installation, or switch back to the previous licence, through the nightly update; only a licence signed for your own tenant is ever installed.
+- **Narrower database rights, step by step.** ✅ 2026-11-20 (3.1.40) -- Support can narrow each component's database rights to exactly its job through the nightly update: first a plan that changes nothing, then the change, read back, with a way back.
+- **AI and mail set up through the update.** ✅ 2026-11-24 (3.1.44) -- Support can switch mail on and set its recipients and sender, or switch AI off (never on, 3.1.43), through your installation's own update; every change is in the change log and read back.
+- **A page for every remediation task.** ✅ 2026-11-25 (3.1.47) -- Each remediation task has its own page: what to do, the application, its version and every path, the asset, the dates and every finding behind the task, with export.
+- **The full task context to ServiceNow and the SQL hand-off.** ✅ 2026-11-25 (3.1.49) -- Every remediation task carries what to do first, detected paths, the recommended update, CVEs, risk, exploit, end of support, due date, lifecycle, the asset, "Also reported by" and a link to the task's page in SecurityInsight.
+- **One task per application, product and version.** ✅ 2026-11-25 (3.1.51) -- A vulnerability naming several products gives one task per product and version, a library bundled with several applications gives one task per application (3.1.44.2), and a Defender recommendation's task follows Defender's own remediation type (3.1.50).
+- **Task lists open on the open tasks, and a retired asset's tasks close.** ✅ 2026-12-08 (3.1.86) -- Remediations > Tasks per asset shows only open tasks at first, like the other task lists, and findings of a retired asset close as asset retired with no new task opened for them.
+- **Deleted assets retire at once.** ✅ 2026-11-25 (3.1.51) -- An asset that Entra ID, Azure or Intune proves deleted retires at once and its findings close as "asset deleted", never as fixed; a deletion that is undone reopens it. An older sighting or a Defender for Cloud listing no longer keeps a deleted asset active (3.1.84), and a resource moved to another resource group is never retired (3.1.52).
+- **ServiceNow sends that tell you when they are held.** ✅ 2026-12-03 (3.1.77) -- When ServiceNow cannot take a send, or starts storing rows empty part-way (3.1.78), an alert mail names the table, the cause and what was not sent, and a setting adds people who get only this alert. A task table that lacks a new column no longer holds the whole push (3.1.76), and every task and link carries its own stable id (3.1.79).
+- **Owners and guests named by e-mail address are recognised.** ✅ 2026-11-25 (3.1.49) -- Guests on a department or as advisor, and security domain and category owners (3.1.50), named by e-mail address are recognised at sign-in, with no object id to enter by hand.
+- **Compact views with full text.** ✅ 2026-11-25 (3.1.51) -- Views have a compact header and sensible column widths, long values wrap on two lines, every column can be resized and a "Full text" button shows every line; your choice is saved with your layout.
+- **The support level Read only.** ✅ 2026-12-04 (3.1.81) -- Read only opens no support session and gives no admin rights in the database. When you lower the support level or close support, an open support session is closed at the next half-hourly report and recorded.
+- **No tenant writes after a v2.2 import until an admin confirms.** ✅ 2026-12-05 (3.1.82) -- Settings imported from v2.2 bring asset tagging writes in switched off and a ServiceNow close-loop in what-if mode; an admin confirms the differences by name before they go live.
+- **The header shows your environment's name.** ✅ 2026-12-07 (3.1.83) -- When Invardia has a name for this environment, the web app's header shows it; you rename it in the Invardia customer portal.
 
 ---
 

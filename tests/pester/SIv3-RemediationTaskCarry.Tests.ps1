@@ -452,6 +452,15 @@ DELETE FROM sidata.Finding WHERE CollectionId = @c AND AssetKey = @a AND Affecte
         & pwsh -NoProfile -Command ". '$(Join-Path $script:BaseTree 'engine\pro-data\_shared\SI-DataRemediationTask.ps1')'; `$f = '$(($f -join ','))'.Split(','); @{ build = (Get-SIRemediationTaskBuildSql -Fields `$f); sig = (Get-SIRemediationTaskSigSql -Fields `$f); soft = (Get-SIRemediationTaskSoftwareSql); write = (Get-SISoftwareEvidenceWriteSql) } | ConvertTo-Json | Set-Content -LiteralPath '$o'" | Out-Null
         $was = Get-Content -LiteralPath $o -Raw | ConvertFrom-Json
         $norm = { param($t) ([regex]::Replace([string]$t, '\s+', ' ')).Trim() }
+        # #1625 (3.1.86) a DECLARED change of the full build, in both modes on purpose (a retired CI's asset key is retired): taken
+        # out here, exactly and only its own text, so the rest of the statement is still the base's word for word
+        $ra = & $norm (Get-SIDataRetiredAssetApplySql -Owner 'x.OwnerKey' -Alias 'ra')
+        $new1624 = & $norm "-- #1625 an asset key whose asset a RETIRED CI holds or held is that CI's: retired (its tasks close as asset retired, none opens) WHEN x.OwnerKey LIKE N'asset:%' THEN CASE WHEN ra.CiId IS NULL THEN N'active' ELSE N'retired' END WHEN c.CiId IS NULL"
+        $was1624 = "WHEN x.OwnerKey LIKE N'asset:%' THEN N'active' WHEN c.CiId IS NULL"
+        $b = & $norm $now['build']
+        $b.Contains($new1624) | Should -BeTrue -Because 'the #1625 change is where it is declared'
+        $b.Contains("LEFT(x.OwnerKey, 64) $ra;") | Should -BeTrue -Because 'the #1625 resolution is where it is declared'
+        $now['build'] = $b.Replace($new1624, $was1624).Replace("LEFT(x.OwnerKey, 64) $ra;", 'LEFT(x.OwnerKey, 64);')
         foreach ($k in $now.Keys) { (& $norm $now[$k]) | Should -Be (& $norm $was.$k) -Because "the $k statement with the switch off is the base's" }
     }
 }

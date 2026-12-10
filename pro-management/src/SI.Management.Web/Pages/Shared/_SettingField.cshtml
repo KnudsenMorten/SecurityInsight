@@ -14,7 +14,7 @@ var search = string.Join(" ", new[] { s.Title, s.Hint, s.Name, s.PurposeText, f.
 var info = s.MoreInfo;
 @* SETTING-INFO-1: a destructive or security-reducing value asks first -- the page's save reads data-confirm-when /
    data-confirm and compares data-current with the value about to be saved (wwwroot/js/app/settings.js) *@
-<div class="set-field@(f.Editor == EditorKind.Chips ? " wide" : "")" id="s-@n" data-show-when="@Model.ShowWhen" hidden="@Model.Hidden" data-setting="@n" data-search="@search" data-changed="@(f.Changed ? "true" : "false")"
+<div class="set-field@(f.Editor is EditorKind.Chips or EditorKind.Checks ? " wide" : "")" id="s-@n" data-show-when="@Model.ShowWhen" hidden="@Model.Hidden" data-setting="@n" data-search="@search" data-changed="@(f.Changed ? "true" : "false")"
      data-confirm-when="@(string.IsNullOrWhiteSpace(info.ConfirmWhen) ? null : info.ConfirmWhen)" data-confirm="@(string.IsNullOrWhiteSpace(info.ConfirmWhen) ? null : info.Confirm)" data-current="@(f.Text ?? "")" data-title="@(Model.Label ?? s.Title)">
     <label class="set-label" for="@id">@(Model.Label ?? s.Title)@if (f.Changed) {<span class="set-dot" title="Changed from the default"><span class="sr-only"> (changed from the default)</span></span>}</label>
     @switch (f.Editor)
@@ -62,6 +62,44 @@ var info = s.MoreInfo;
                     <option value="@v" selected="@(string.Equals(v, f.Text, StringComparison.OrdinalIgnoreCase))">@s.ChoiceLabel(v)</option>
                 }
             </select>
+            break;
+        case EditorKind.List:
+            @* WIZARD-1: one value from a known set -- a searchable list (js/app/searchable-list.js turns this select into a
+               combobox you can type in; without the script it is a plain dropdown). A stored value outside the set is kept. *@
+            var listChoices = SettingChoices.Of(s);
+            var listKnown = SettingChoices.Known(listChoices, f.Text);
+            <select id="@id" name="v:@n" disabled="@(!editable)" data-searchable-list data-list-label="@(Model.Label ?? s.Title)">
+                <option value="" selected="@(string.IsNullOrWhiteSpace(f.Text))">Default (@SettingsLayout.Placeholder(s))</option>
+                @if (!listKnown && !string.IsNullOrWhiteSpace(f.Text)) { <option value="@f.Text" selected="selected">@f.Text (not one of the choices)</option> }
+                @foreach (var c in listChoices)
+                {
+                    <option value="@c.Value" selected="@(listKnown && string.Equals(c.Value, f.Text?.Trim(), StringComparison.OrdinalIgnoreCase))">@c.Label</option>
+                }
+            </select>
+            break;
+        case EditorKind.Checks:
+            @* WIZARD-1: several values from a known set -- a set of boxes with a search over them. The hidden textarea is the
+               form value the save reads (one per line for a list, comma separated for a text setting); the script keeps it
+               in step with the boxes. A stored value outside the set stays ticked. *@
+            var checkChoices = SettingChoices.Of(s);
+            var held = f.Items.ToList();
+            var extra = held.Where(h => !SettingChoices.Known(checkChoices, h)).ToList();
+            var sep = SettingChoices.Separator(s);
+            <div class="set-checks" data-checks data-sep="@sep" role="group" aria-label="@(Model.Label ?? s.Title)">
+                @if (checkChoices.Count + extra.Count > 6) { <input type="search" class="set-checks-filter" placeholder="Search the choices" aria-label="Search the choices of @(Model.Label ?? s.Title)" data-checks-filter hidden disabled="@(!editable)" /> }
+                <ul class="set-checks-list">
+                    @foreach (var c in checkChoices)
+                    {
+                        var isOn = held.Any(h => string.Equals(h, c.Value, StringComparison.OrdinalIgnoreCase));
+                        <li data-choice-text="@((c.Value + " " + c.Label).ToLowerInvariant())"><label><input type="checkbox" value="@c.Value" checked="@isOn" disabled="@(!editable)" data-check-of="@n" /> @c.Label</label></li>
+                    }
+                    @foreach (var x in extra)
+                    {
+                        <li data-choice-text="@x.ToLowerInvariant()"><label><input type="checkbox" value="@x" checked="checked" disabled="@(!editable)" data-check-of="@n" /> @x (not one of the choices)</label></li>
+                    }
+                </ul>
+                <textarea id="@id" name="v:@n" rows="2" spellcheck="false" disabled="@(!editable)" data-checks-value>@string.Join(sep == "newline" ? "\n" : ", ", held)</textarea>
+            </div>
             break;
         case EditorKind.Chips:
             <div class="set-chips" data-chips data-mail="@(s.IsMailList ? "true" : "false")">

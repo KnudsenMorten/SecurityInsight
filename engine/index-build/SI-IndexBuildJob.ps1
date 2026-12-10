@@ -44,7 +44,7 @@ function Get-SIIndexBuildJobNames {
         TagValue  = 'index-build'
         SpecTag   = 'si-index-build-spec'
         AppApi    = '2025-07-01'
-        RunLimit  = 86400       # the job's run limit: a forced one-time build of a large filtered index runs for hours
+        RunLimit  = 604800      # #1618 JOB-RUN-LIMIT: 7 days (was 24 h) -- the job's run limit: a forced one-time build of a large filtered index runs for hours
     }
 }
 

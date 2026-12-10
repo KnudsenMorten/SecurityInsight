@@ -1,0 +1,22 @@
+{
+  "version": "3.1.87",
+  "date": "2026-12-09",
+  "type": "security",
+  "summary": "Built on Microsoft .NET 10.0.16, and the status report says more.",
+  "new": [
+    {
+      "title": "A more complete status report",
+      "text": "The status report to Invardia gives the reason when a setup check cannot tell its state, and carries the Get Started steps. Community installations send none."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Built on Microsoft .NET 10.0.16",
+      "text": "Every SecurityInsight container runs on Microsoft .NET 10.0.16 and SDK 10.0.405, released 2026-12-08."
+    },
+    {
+      "title": "The update check names the running version",
+      "text": "The update check tells Invardia which code version the installation runs. This prepares base image updates for installations on an older code version; those updates come in a later version."
+    }
+  ]
+}

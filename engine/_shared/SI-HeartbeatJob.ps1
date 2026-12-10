@@ -63,6 +63,8 @@ $siSgLib = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'suppor
 if (-not (Get-Command -Name Get-SISupportGrantStatus -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $siSgLib)) { . $siSgLib }
 # #1065 (3.0.30): the install's one-time steps with their state (setupSteps), each from a check that ran here
 if (-not (Get-Command -Name Get-SISetupSteps -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-SetupSteps.ps1')) }
+# #1618 (3.1.86): the daily setup report (framework UPLINK-SETUP) is built from this job's reads and sent from here
+if (-not (Get-Command -Name Get-SISetupControlStatesFromHeartbeat -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-SetupUplink.ps1')) }
 
 $script:SIHeartbeatJob = @{
     # the closed lists and caps agreed with Invardia (2026-10-16) -- Invardia's validator is built to EXACTLY these
@@ -83,6 +85,11 @@ $script:SIHeartbeatJob = @{
     SupportSqlAccessJitConfirmedRings = @(0, 1, 2, 3)
     # OPEN-04: SignedRequests -- the SHARED any-product field PIM sends ({ mode, checked, wouldRefuse, refused, sinceUtc }) plus SI's soft adoptedUtc / waitingSince; live at Invardia 1.0.1165 (2026-11-20): on for every ring, SI_Uplink_SendSignedRequests 'off' still turns it off
     SignedRequestsConfirmedRings = @(0, 1, 2, 3)
+    # framework HEARTBEAT-FIELDS (2026-12-07): LicenceState 'waiting' / 'unreadable' and the SOFT GraceUntil -- live at Invardia
+    # 2026-12-07 (the framework table's "live at Invardia" column): every ring; SI_Uplink_SendLicenceWords 'off' turns them off
+    # (the heartbeat then says 'none' and sends no GraceUntil, as before). A record refused with a new word goes again ONCE
+    # with 'none' (Send-SITelemetryRecordWithFallback)
+    LicenceWordsConfirmedRings = @(0, 1, 2, 3)
     # a run record whose runner has not beaten for this long is not "running" -- its runner stopped (the next wake-up resumes it)
     StaleRunMinutes = 30
     ClaimRow       = 'HeartbeatJob'
@@ -95,10 +102,14 @@ function Resolve-SIUplinkFieldSwitch {
     <#
         PURE. Does a new optional uplink field go out from this install? -Value (the setting) wins when set, then -EnvValue
         (the job variable), else 'auto'. on / true / 1 / yes = on; off / false / no = off; a ring list ("0", "0,1", "ring 1")
-        = on for those rings only; anything else = auto (on for a ring in -ConfirmedRings). -Ring not known = off unless 'on'.
-        Returns @{ On; Setting; Reason }.
+        = on for those rings only; anything else = auto (on for a ring in -ConfirmedRings). -Ring not known = off unless 'on'
+        -- EXCEPT with -RingUnknownOn (#1624, owner 2026-12-08 "health telemetry must be on acrosss all solutions"): an
+        IDENTIFIED caller's field that every ring takes (-ConfirmedRings holds 0, 1, 2 and 3) is on in 'auto' also when the
+        ring is not known (a ring that could not be read must not silence the health fields). Only identified callers pass
+        it; an anonymous install never does. Returns @{ On; Setting; Reason }.
     #>
-    param([Parameter(Mandatory)][string]$Name, [AllowNull()]$Value, [AllowNull()][AllowEmptyString()][string]$EnvValue, [AllowNull()]$Ring, [int[]]$ConfirmedRings = @())
+    param([Parameter(Mandatory)][string]$Name, [AllowNull()]$Value, [AllowNull()][AllowEmptyString()][string]$EnvValue, [AllowNull()]$Ring, [int[]]$ConfirmedRings = @(),
+          [switch]$RingUnknownOn)
     $rn = -1
     if ($null -ne $Ring -and "$Ring".Trim() -ne '') { if (-not [int]::TryParse("$Ring", [ref]$rn)) { $rn = -1 } }
     $set = ''
@@ -116,15 +127,25 @@ function Resolve-SIUplinkFieldSwitch {
         $on = ($rn -ge 0 -and $rings -contains $rn)
         return [pscustomobject]@{ On = $on; Setting = 'rings'; Reason = $(if ($on) { "$Name is on for ring $rn" } else { "$Name is on for ring(s) $($rings -join ', ') only" }) }
     }
+    if ($rn -lt 0 -and $RingUnknownOn -and (Test-SIUplinkEveryRing -Rings $ConfirmedRings)) {
+        return [pscustomobject]@{ On = $true; Setting = 'auto'; Reason = "every ring takes $Name (the ring is not known)" }
+    }
     $on = ($rn -ge 0 -and @($ConfirmedRings) -contains $rn)
     [pscustomobject]@{ On = $on; Setting = 'auto'
         Reason = $(if ($on) { "ring $rn takes $Name" } else { "$Name waits until Invardia has confirmed the field" }) }
 }
 
+function Test-SIUplinkEveryRing {
+    <# PURE (#1624). Does -Rings hold every ring (0, 1, 2 and 3)? -- a field Invardia takes from every ring. #>
+    param([AllowNull()][int[]]$Rings)
+    foreach ($r in 0, 1, 2, 3) { if (@($Rings) -notcontains $r) { return $false } }
+    $true
+}
+
 function Resolve-SIUplinkCollectionsSwitch {
     param([AllowNull()]$Value = $global:SI_Uplink_SendCollections, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPLINK_SENDCOLLECTIONS, [AllowNull()]$Ring,
-          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.CollectionsConfirmedRings))
-    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendCollections' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings
+          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.CollectionsConfirmedRings), [switch]$RingUnknownOn)
+    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendCollections' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
 }
 
 function Resolve-SIUplinkSupportSqlAccessJitSwitch {
@@ -132,21 +153,127 @@ function Resolve-SIUplinkSupportSqlAccessJitSwitch {
        checkedUtc, healedUtc, which it always keeps -- agreed with Invardia 2026-11-01)? SI_Uplink_SendSupportSqlAccessJit /
        SI_UPLINK_SENDSUPPORTSQLACCESSJIT; 'auto' = the confirmed rings (every ring since 2026-11-08: Invardia's side is live). #>
     param([AllowNull()]$Value = $global:SI_Uplink_SendSupportSqlAccessJit, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPLINK_SENDSUPPORTSQLACCESSJIT, [AllowNull()]$Ring,
-          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.SupportSqlAccessJitConfirmedRings))
-    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendSupportSqlAccessJit' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings
+          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.SupportSqlAccessJitConfirmedRings), [switch]$RingUnknownOn)
+    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendSupportSqlAccessJit' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
 }
 
 function Resolve-SIUplinkSignedRequestsSwitch {
     <# OPEN-04: does the heartbeat carry the shared SignedRequests { mode; checked; wouldRefuse; refused; sinceUtc; adoptedUtc; waitingSince }? SI_Uplink_SendSignedRequests /
        SI_UPLINK_SENDSIGNEDREQUESTS; 'auto' = the confirmed rings (every ring: Invardia 1.0.1165 takes it). #>
     param([AllowNull()]$Value = $global:SI_Uplink_SendSignedRequests, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPLINK_SENDSIGNEDREQUESTS, [AllowNull()]$Ring,
-          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.SignedRequestsConfirmedRings))
-    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendSignedRequests' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings
+          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.SignedRequestsConfirmedRings), [switch]$RingUnknownOn)
+    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendSignedRequests' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
 }
 function Resolve-SIUplinkRunProgressSwitch {
     param([AllowNull()]$Value = $global:SI_Uplink_SendRunProgress, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPLINK_SENDRUNPROGRESS, [AllowNull()]$Ring,
-          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.RunProgressConfirmedRings))
-    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendRunProgress' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings
+          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.RunProgressConfirmedRings), [switch]$RingUnknownOn)
+    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendRunProgress' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
+}
+
+function Resolve-SIUplinkLicenceWordsSwitch {
+    <# framework HEARTBEAT-FIELDS (2026-12-07): may the heartbeat say LicenceState 'waiting' / 'unreadable' and carry GraceUntil?
+       SI_Uplink_SendLicenceWords / SI_UPLINK_SENDLICENCEWORDS; 'auto' = the confirmed rings (every ring: live at Invardia 2026-12-07). #>
+    param([AllowNull()]$Value = $global:SI_Uplink_SendLicenceWords, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPLINK_SENDLICENCEWORDS, [AllowNull()]$Ring,
+          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.LicenceWordsConfirmedRings), [switch]$RingUnknownOn)
+    # -RingUnknownOn (3.1.86 review): an identified install whose ring is not known says its licence words too -- the install
+    # most likely to be waiting for its licence (as Collections / supportSqlAccess / SignedRequests)
+    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendLicenceWords' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
+}
+
+# =====================================================================================================================
+#  The licence on the heartbeat -- framework HEARTBEAT-FIELDS (LicenceState / GraceUntil) + LICENCE-REQUEST (LicenceId)
+# =====================================================================================================================
+function Get-SIHeartbeatLicenceSql {
+    <# PURE. ONE read of the two cfg.InstallState rows the updater keeps after its licence step: 'Licence' (the installed
+       licence as it verified it -- ConvertTo-SILicenceSummaryJson: status, licenceId, graceUntil ...) and 'LicenceRequest' (the
+       licence request's state). The engine identity reads cfg.InstallState already (si_engine SELECT): no new right. #>
+    "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Name, Value FROM cfg.InstallState WHERE Name IN (N'Licence', N'LicenceRequest')"
+}
+
+function Read-SIHeartbeatLicenceRows {
+    <# The rows of Get-SIHeartbeatLicenceSql through the job's Pro database seam ({ param($Sql, $Params, $Mode) }). Never
+       throws: no database or a failed read = no rows (the heartbeat then says what the job's own licence read found). #>
+    param([scriptblock]$Invoke)
+    if (-not $Invoke) { return @() }
+    try { return @(ConvertTo-SIHeartbeatSqlRows (& $Invoke (Get-SIHeartbeatLicenceSql) @{} 'reader')) } catch { return @() }
+}
+
+function Get-SIHeartbeatLicenceFields {
+    <#
+        PURE. The heartbeat's licence fields: @{ LicenceId; LicenceState; GraceUntil; Source }.
+          -Context  the telemetry context: LicenceStatus (the verifier's word for the licence THIS job read -- Valid / Grace /
+                    Expired / NotYetValid / Invalid / Missing), LicenceId, GraceUntil (yyyy-MM-dd), and LicenceState (the old
+                    four words, used only when a context carries no LicenceStatus)
+          -Rows     Read-SIHeartbeatLicenceRows: cfg.InstallState 'Licence' (the held licence the updater verified) and
+                    'LicenceRequest' (the request's state)
+          -SendNewWords  Resolve-SIUplinkLicenceWordsSwitch: off = 'waiting' / 'unreadable' are said as 'none', no GraceUntil
+        Which read counts: the job's OWN read of the licence when it found one (any word but Missing); else the held licence
+        the updater recorded (the job may not have read it: LicenceId was null at every install, 2026-12-07); else the old
+        context words. The words (the framework's CLOSED list, HEARTBEAT-FIELDS):
+          Valid -> valid; Grace -> grace (+ GraceUntil, the last grace day as yyyy-MM-dd); Expired -> expired;
+          Invalid -> unreadable (a licence is held but cannot be read or verified); NotYetValid / none held -> none;
+          none held while a licence request is open (requested / pending) -> waiting.
+        LicenceId: the held licence's id, lower-case GUID, only from a licence that verified (never from an unreadable one);
+        '' = left out (Invardia refuses the whole report for an id that is not a GUID).
+    #>
+    param($Context, [AllowNull()][object[]]$Rows, [switch]$SendNewWords)
+    $word = @{ Valid = 'valid'; Grace = 'grace'; Expired = 'expired'; NotYetValid = 'none'; Invalid = 'unreadable' }
+    $prop = { param($o, $n) if ($null -eq $o) { return '' } if ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { return "$($o[$n])" } else { return '' } } if ($o.PSObject.Properties[$n]) { "$($o.$n)" } else { '' } }
+    $idOf = { param($v) if (Get-Command -Name ConvertTo-SILicenceIdOrEmpty -ErrorAction SilentlyContinue) { ConvertTo-SILicenceIdOrEmpty $v } else { $s = "$v".Trim(); if ($s -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { $s.ToLowerInvariant() } else { '' } } }
+    $day = { param($v) $s = "$v".Trim(); $d = [datetime]::MinValue
+             if ($s -match '^\d{4}-\d{2}-\d{2}$' -and [datetime]::TryParseExact($s, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)) { $s } else { '' } }
+    # the two held rows
+    $summary = $null; $request = $null
+    foreach ($row in @($Rows)) {
+        if ($null -eq $row) { continue }
+        $n = & $prop $row 'Name'; $v = & $prop $row 'Value'
+        if (-not "$v".Trim()) { continue }
+        $o = $null; try { $o = $v | ConvertFrom-Json -ErrorAction Stop } catch { $o = $null }
+        if ($n -eq 'Licence') { $summary = $o } elseif ($n -eq 'LicenceRequest') { $request = $o }
+    }
+    $state = 'none'; $id = ''; $grace = ''; $src = 'none'
+    $live = & $prop $Context 'LicenceStatus'
+    $held = & $prop $summary 'status'
+    if ($word.ContainsKey($live)) {
+        $state = $word[$live]; $src = 'job'
+        if ($live -ne 'Invalid') { $id = & $idOf (& $prop $Context 'LicenceId') }
+        $grace = & $day (& $prop $Context 'GraceUntil')
+    } elseif ($word.ContainsKey($held)) {
+        $state = $word[$held]; $src = 'held'
+        if ($held -ne 'Invalid') { $id = & $idOf (& $prop $summary 'licenceId') }
+        $grace = & $day (& $prop $summary 'graceUntil')
+    } elseif (-not $live -and (& $prop $Context 'LicenceState') -in @('valid', 'grace', 'expired')) {
+        # an older context (no LicenceStatus): its four words, as before
+        $state = & $prop $Context 'LicenceState'; $src = 'context'
+        $id = & $idOf (& $prop $Context 'LicenceId')
+    }
+    # 3.1.88 (framework LICENCE-REQUEST: "every identified heartbeat carries LicenceId"): the licence on hand has an id even
+    # when the read that gave the words did not carry it (the job's own read without an id, an older context) -- the held
+    # licence the updater verified (same words, never an unreadable one), else the licence Invardia confirmed current or the
+    # one the request installed (LicenceRequest licenceId). Only a GUID; '' stays left out.
+    if (-not $id -and $state -in @('valid', 'grace', 'expired')) {
+        if ($held -ne 'Invalid' -and $word.ContainsKey($held) -and $word[$held] -eq $state) { $id = & $idOf (& $prop $summary 'licenceId') }
+        if (-not $id -and (& $prop $request 'status') -in @('current', 'approved')) { $id = & $idOf (& $prop $request 'licenceId') }
+    }
+    # no licence held at all (neither read found one) while the licence request is open = the install waits for its licence
+    if ($src -eq 'none' -and (& $prop $request 'status') -in @('requested', 'pending')) { $state = 'waiting'; $src = 'request' }
+    if ($state -ne 'grace') { $grace = '' }
+    if (-not $SendNewWords) {
+        if ($state -in @('waiting', 'unreadable')) { $state = 'none' }
+        $grace = ''
+    }
+    [pscustomobject]@{ LicenceId = $id; LicenceState = $state; GraceUntil = $grace; Source = $src }
+}
+
+function Set-SIHeartbeatLicenceWire {
+    <# PURE. The heartbeat's LicenceState (the framework's closed list -- the shared client keeps only its older four words,
+       so a new word is set here, beside it) and GraceUntil (yyyy-MM-dd, only with 'grace'). Returns the record. #>
+    param($Wire, $Fields)
+    if ($null -eq $Wire -or $null -eq $Fields) { return $Wire }
+    $st = "$($Fields.LicenceState)"
+    if ($st -cin @('valid', 'grace', 'expired', 'none', 'waiting', 'unreadable')) { $Wire | Add-Member -NotePropertyName 'LicenceState' -NotePropertyValue $st -Force }
+    if ($st -eq 'grace' -and "$($Fields.GraceUntil)" -match '^\d{4}-\d{2}-\d{2}$') { $Wire | Add-Member -NotePropertyName 'GraceUntil' -NotePropertyValue "$($Fields.GraceUntil)" -Force }
+    $Wire
 }
 
 # =====================================================================================================================
@@ -667,6 +794,112 @@ function Get-SIHeartbeatTickLine {
     ('{0} ({1})' -f $Status, ($parts -join '; '))
 }
 
+function Get-SIHeartbeatSetupPlan {
+    <#
+        #1618 (3.1.86, framework UPLINK-SETUP; the 3.1.83 review decision: "the setup report moves into the heartbeat job"). The
+        setup report this tick sends, or $null when none is due: identified only, SI_Telemetry_SetupControls not off, the Pro
+        database there to record the day (cfg.InstallState 'SetupReport' -- never two a day, Test-SISetupReportDue), and no
+        report taken yet today. The controls: the context's (Get-SISetupControlStates: ring, uplink key, licence, updater,
+        secret hand-over) + the ten from this heartbeat (Get-SISetupControlStatesFromHeartbeat), which win. Reads: ONE small read
+        of the Pro database (-Rows: the test seam) and -- only when Collections carried no ciBuild -- ONE key read of the data
+        database. Never throws to the tick (the caller wraps it). Returns @{ Report; Minimum; States; Line }.
+    #>
+    param([Parameter(Mandatory)]$Wire, [Parameter(Mandatory)]$Context, [System.Collections.IDictionary]$Facts = @{}, [scriptblock]$ClaimInvoke,
+          [scriptblock]$DataInvoke, [Parameter(Mandatory)][datetime]$NowUtc, [AllowNull()][object[]]$Rows, $Catalog, [AllowNull()]$CiStatus = '__read__',
+          [System.Collections.IDictionary]$Globals,
+          # #1624 + #1618 (3.1.86 assembly): { param($Kql) } -> the engines' run-end permission records, as on the run-end path
+          # (default: Invoke-SITelemetryLaQuery -- never in a test session) -- the test seam
+          [scriptblock]$PermissionRuns,
+          # 3.1.86 review: the licence this tick resolved (Get-SIHeartbeatLicenceFields: @{ LicenceState; ... }) -- the
+          # licence-valid control says the same as the heartbeat; $null = the context's licence state, as before
+          [AllowNull()]$Licence)
+    if ("$($Context.Mode)" -ne 'identified') { return $null }
+    $scope = Resolve-SISetupControlScope -Value $(if ($Globals -and $Globals.Contains('SI_Telemetry_SetupControls')) { $Globals['SI_Telemetry_SetupControls'] } else { $global:SI_Telemetry_SetupControls })
+    if ($scope -eq 'off') { return $null }
+    if ($null -eq $Rows) {
+        if (-not $ClaimInvoke) { return $null }
+        $Rows = @(ConvertTo-SIHeartbeatSqlRows (& $ClaimInvoke (Get-SISetupHeartbeatSql) @{} 'reader'))
+    }
+    $day = @($Rows | Where-Object { $_ -and [string](Get-SIHeartbeatRowValue $_ 'K') -eq 'day' })[0]
+    if (-not (Test-SISetupReportDue -DayJson $(if ($day) { [string](Get-SIHeartbeatRowValue $day 'Txt') } else { '' }) -NowUtc $NowUtc -By 'heartbeat')) { return $null }
+    $g = if ($Globals) { $Globals } else { $gg = @{}; foreach ($n in 'SI_GuardMail_To', 'MailTo', 'SI_Mail_Mode', 'SI_Mail_From', 'SMTPFrom', 'MailFrom') { $v = Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction SilentlyContinue; if ($null -ne $v) { $gg[$n] = $v } }; $gg }
+    $f = @{}; foreach ($k in @($Facts.Keys)) { $f[$k] = $Facts[$k] }
+    $f['AlertRecipients'] = Get-SISetupAlertRecipientCount -Rows @($Rows | Where-Object { $_ -and [string](Get-SIHeartbeatRowValue $_ 'K') -ne 'day' }) -Globals $g
+    $mode = if ($g.Contains('SI_Mail_Mode')) { [string]$g['SI_Mail_Mode'] } else { '' }
+    $f['MailMode'] = $mode
+    $f['MailSender'] = Resolve-SIHeartbeatMailSender -Globals $g -Mode $mode
+    $hasCi = @(@(Get-SISetupWireValue $Wire 'Collections') | Where-Object { $_ -and [string](Get-SISetupWireValue $_ 'kind') -eq 'ciBuild' }).Count -gt 0
+    if (-not $hasCi) {
+        if ("$CiStatus" -ne '__read__') { $f['CiStatus'] = $CiStatus }
+        elseif ($DataInvoke) { try { $cr = @(ConvertTo-SIHeartbeatSqlRows (& $DataInvoke (Get-SISetupCiBuildSql) @{} 'rows'))[0]; $f['CiStatus'] = $(if ($cr) { [string](Get-SIHeartbeatRowValue $cr 'Value') } else { 'none' }) } catch { $f['CiStatus'] = $null } }
+    }
+    # the context's controls: the updater's / hand-over's records from the settings read the fields already made
+    $stateOf = { param($n) $r = @(@($f['CfgRows']) | Where-Object { $_ -and [string](Get-SIHeartbeatRowValue $_ 'K') -eq 'state' -and [string](Get-SIHeartbeatRowValue $_ 'Name') -eq $n })[0]; if ($r) { [string](Get-SIHeartbeatRowValue $r 'Txt') } else { '' } }
+    $ps = ''; if ($global:SI_InstallRingFacts -and $global:SI_InstallRingFacts.PSObject.Properties['PipelineSchedule']) { $ps = [string]$global:SI_InstallRingFacts.PipelineSchedule }
+    $states = Get-SISetupControlStates -Context $Context -ExitReason '' -UpdateStateJson (& $stateOf 'UpdateState') -NowUtc $NowUtc -PipelineScheduleJson $ps -SecretHandoverJson (& $stateOf 'SecretHandover')
+    # last-run-24h (a health control): the last finished run completed within 24 hours = ok (else left as the context says)
+    $lr = Get-SISetupWireValue $Wire 'LastRun'
+    $lrEnd = ConvertTo-SISetupUtc (Get-SISetupWireValue $lr 'endedUtc')
+    if ("$(Get-SISetupWireValue $lr 'result')" -eq 'complete' -and $lrEnd -and ($NowUtc.ToUniversalTime() - $lrEnd).TotalHours -le 24) { $states['last-run-24h'] = @{ State = 'ok' } }
+    # licence-valid from the licence this tick resolved (the held licence row when the job's own read found none): valid = ok,
+    # grace / expired = wrong, none / waiting = missing; unreadable = left out (cannot tell -- never the context's guess)
+    if ($null -ne $Licence) {
+        $ls = if ($Licence -is [System.Collections.IDictionary]) { if ($Licence.Contains('LicenceState')) { "$($Licence['LicenceState'])" } else { '' } }
+              elseif ($Licence.PSObject.Properties['LicenceState']) { "$($Licence.LicenceState)" } else { '' }
+        switch ($ls) {
+            'valid'      { $states['licence-valid'] = @{ State = 'ok' } }
+            'grace'      { $states['licence-valid'] = @{ State = 'wrong' } }
+            'expired'    { $states['licence-valid'] = @{ State = 'wrong' } }
+            'none'       { $states['licence-valid'] = @{ State = 'missing' } }
+            'waiting'    { $states['licence-valid'] = @{ State = 'missing' } }
+            'unreadable' { $null = $states.Remove('licence-valid') }
+        }
+    }
+    $hb = Get-SISetupControlStatesFromHeartbeat -Wire $Wire -Facts $f -NowUtc $NowUtc
+    foreach ($k in @($hb.Keys)) { $states[$k] = $hb[$k] }
+    $cat = if ($Catalog) { $Catalog } else { Get-SISetupCatalog }
+    # #1624 (UPLINK-SETUP): the report the heartbeat owns carries the install's Permissions + MissingIds like the run-end one
+    # (Get-SISetupPermissionsFromRuns: ONE Log Analytics query, never throws; not readable = left out). In its own try.
+    $permSet = $null
+    try {
+        if ((Get-SISetupUplinkState).SendPermissions) {
+            $permQ = if ($PermissionRuns) { $PermissionRuns } elseif (-not (Get-Module -Name Pester)) { { param($Kql) Invoke-SITelemetryLaQuery -Query $Kql } } else { $null }
+            if ($permQ) { $permSet = Get-SISetupPermissionsFromRuns -RunQuery $permQ }
+        }
+    } catch { $permSet = $null }
+    # the Get Started steps, as the run-end path builds them, only while SendGetStarted is on (Invardia's import first): the
+    # heartbeat owns the daily report, so without this they could never be sent. In its own try: never the report.
+    $gsSteps = $null
+    if ((Get-SISetupUplinkState).SendGetStarted -and $ClaimInvoke) {
+        try {
+            if (-not (Get-Command -Name Get-SISetupSteps -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-SetupSteps.ps1')) }
+            $gsSteps = ConvertTo-SISetupGetStarted -Steps @(Get-SISetupSteps -StateRows @(Read-SISetupStepRows -Invoke $ClaimInvoke) -NowUtc $NowUtc) -Catalog $cat
+        } catch { $gsSteps = $null }
+    }
+    $rep = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $NowUtc -Permissions $permSet -GetStarted $gsSteps
+    if (-not $rep) { return $null }
+    [pscustomobject]@{ Report = $rep; Minimum = $(if ($scope -eq 'all') { New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope 'minimum' -Now $NowUtc } else { $null })
+                       States = $states; Line = (ConvertTo-SISetupControlLine -States $states) }
+}
+
+function Send-SIHeartbeatSetupPlan {
+    <#
+        #1618: sends the plan's setup report AFTER the heartbeat was taken; one Invardia refused with every control goes again
+        ONCE with the minimum list (as the run-end path did). Taken = the day is recorded (cfg.InstallState 'SetupReport', by
+        heartbeat). Never throws; returns the line for the tick ('' = nothing to say).
+    #>
+    param($Plan, [Parameter(Mandatory)][scriptblock]$Transport, [Parameter(Mandatory)]$Context, [scriptblock]$ClaimInvoke, [Parameter(Mandatory)][datetime]$NowUtc)
+    if (-not $Plan -or -not $Plan.Report) { return '' }
+    try {
+        $r = & $Transport $Plan.Report $Context.Endpoint $Context.AccessCode (Get-SITelemetrySendState).TimeoutSec
+        $how = 'every control'
+        if ("$($r.Status)" -ne 'ok' -and $Plan.Minimum) { $r = & $Transport $Plan.Minimum $Context.Endpoint $Context.AccessCode (Get-SITelemetrySendState).TimeoutSec; $how = 'the minimum control list (every control was not taken)' }
+        if ("$($r.Status)" -ne 'ok') { return ('setup report not taken ({0}) -- tried again next half hour' -f (ConvertTo-AitUplinkRedacted -Text "$($r.Reason)")) }
+        if ($ClaimInvoke) { try { $null = & $ClaimInvoke (Get-SISetupReportDoneSql) ([ordered]@{ Value = (New-SISetupReportDayValue -NowUtc $NowUtc -By 'heartbeat'); By = 'heartbeat' }) 'reader' } catch { } }
+        ('setup report sent with {0}; {1}' -f $how, $Plan.Line)
+    } catch { 'setup report not sent: ' + (ConvertTo-AitUplinkRedacted -Text $_.Exception.Message) }
+}
+
 # =====================================================================================================================
 #  THE TICK
 # =====================================================================================================================
@@ -718,7 +951,19 @@ function Send-SIHeartbeatTick {
           # #1395 LAST-RUN-1: the rows LastRun is built from (tests; default: read through -ClaimInvoke / -DataInvoke)
           [object[]]$LastRunRows, [object[]]$LastRunPublishedRows,
           # #1540: the session record's row (tests; default: read through -ClaimInvoke, the Pro database)
-          [AllowNull()][object[]]$SupportSessionRows)
+          [AllowNull()][object[]]$SupportSessionRows,
+          # framework HEARTBEAT-FIELDS / LICENCE-REQUEST (2026-12-07): the held licence rows (cfg.InstallState 'Licence' and
+          # 'LicenceRequest'; tests; default: ONE read through -ClaimInvoke) and the licence words' switch (tests)
+          [AllowNull()][object[]]$LicenceRows, [AllowNull()]$LicenceWords,
+          # #1618 (3.1.86): the daily setup report from this tick (Get-SIHeartbeatSetupPlan) -- -SetupReport forces it on / off
+          # (default: on, never in a test session); -SetupRows / -SetupCatalog / -SetupCiStatus / -SetupGlobals are its seams
+          [AllowNull()]$SetupReport, [AllowNull()][object[]]$SetupRows, $SetupCatalog, [AllowNull()]$SetupCiStatus = '__read__',
+          [System.Collections.IDictionary]$SetupGlobals,
+          # #1624 (3.1.86 assembly): the setup report's permission records (Get-SIHeartbeatSetupPlan -PermissionRuns) -- the test seam
+          [scriptblock]$SetupPermissionRuns,
+          # 3.1.86 WEBAPP-HEALTH-SIGNAL-1: the WebApp block's seams, handed to New-SIHeartbeatFields (tests; default: the
+          # containerApps page + ONE system log query)
+          $WebAppHealthApp, [scriptblock]$WebAppHealthQuery)
     $out ={ param($s, $why, $rec, $sent) [pscustomobject]@{ Status = $s; Reason = $why; Record = $rec; Sent = [bool]$sent } }
     # LIVE 2026-10-16 (#718): the hour is recorded SENT only after Invardia answered 2xx; every other end of a claimed tick
     # records it FAILED (with why), so the next execution takes the hour again -- never a claimed hour that sent nothing
@@ -762,6 +1007,16 @@ function Send-SIHeartbeatTick {
         $gmWire = Get-SITelemetryGuardModeWire -Context $Context -Invoke $ClaimInvoke -Rows $(if ($relF) { $relF.Rows } else { $null }) -NowUtc $nowUtc
         $eps = @(if ($Context.PSObject.Properties['Endpoints']) { @($Context.Endpoints) })
         $lid = if ($Context.PSObject.Properties['LicenceId']) { [string]$Context.LicenceId } else { '' }
+        # framework LICENCE-REQUEST + HEARTBEAT-FIELDS (2026-12-07): LicenceId, LicenceState and GraceUntil from the licence this
+        # job read, else from the held licence the updater recorded (LicenceId was null at every install: this job's own read
+        # found none) -- ONE small read of cfg.InstallState; a failed read changes nothing
+        $licF = $null
+        try {
+            $licRows = if ($PSBoundParameters.ContainsKey('LicenceRows')) { $LicenceRows } else { Read-SIHeartbeatLicenceRows -Invoke $ClaimInvoke }
+            $licWords = if ($null -ne $LicenceWords) { [bool]$LicenceWords } else { (Resolve-SIUplinkLicenceWordsSwitch -Ring $ring -RingUnknownOn).On }
+            $licF = Get-SIHeartbeatLicenceFields -Context $Context -Rows $licRows -SendNewWords:$licWords
+            if ($licF.LicenceId) { $lid = $licF.LicenceId }
+        } catch { $licF = $null }
         $envName = if ($Context.PSObject.Properties['EnvironmentName']) { [string]$Context.EnvironmentName } else { '' }
         # framework 4.1b (owner 2026-10-18): both parts of the Invardia Support app's database access, READ ONLY -- SI never
         # heals them (Invardia does). No Support app recorded / nothing readable = the field is left out. Never fails the tick.
@@ -777,7 +1032,7 @@ function Send-SIHeartbeatTick {
             if ($SupportGrantStatus) { $sgs = & $SupportGrantStatus $nowUtc }
             elseif (-not (Get-Module -Name Pester) -and (Get-Command -Name Get-SISupportGrantDatabases -ErrorAction SilentlyContinue)) { $sgDbs = Get-SISupportGrantDatabases; if ($sgDbs.Count) { $sgs = Get-SISupportGrantStatus -Databases $sgDbs -NowUtc $nowUtc } }
         } catch { $sgs = $null }
-        $sendJit = if ($null -ne $SupportSqlAccessJit) { [bool]$SupportSqlAccessJit } else { (Resolve-SIUplinkSupportSqlAccessJitSwitch -Ring $ring).On }
+        $sendJit = if ($null -ne $SupportSqlAccessJit) { [bool]$SupportSqlAccessJit } else { (Resolve-SIUplinkSupportSqlAccessJitSwitch -Ring $ring -RingUnknownOn).On }
         if ($sendJit -and $ssa -and $ssa.Wire -and $sgs -and $sgs.Wire) {
             foreach ($k in 'readOnly', 'jitOpen', 'jitUntil') {
                 $v = if ($sgs.Wire -is [System.Collections.IDictionary]) { $sgs.Wire[$k] } else { $sgs.Wire.$k }
@@ -789,6 +1044,7 @@ function Send-SIHeartbeatTick {
                 -GuardMode $gmWire -Wave $(if ($relF) { $relF.Wave } else { $null }) -ReleaseMode $(if ($relF) { $relF.ReleaseMode } else { $null }) `
                 -Components $(if ($relF) { $relF.Components } else { $null }) -Evidence $(if ($relF) { $relF.Evidence } else { $null }) -SupportSqlAccess $(if ($ssa) { $ssa.Wire } else { $null }) -Build $(if ($Context.PSObject.Properties['Build']) { [string]$Context.Build } else { '' })
         if ($null -eq $w) { $failWhy = 'the heartbeat could not be built'; return (& $out 'error' (Get-SIHeartbeatTickLine -Status 'error' -Context $Context -Note $failWhy) $null $false) }
+        if ($licF) { $w = Set-SIHeartbeatLicenceWire -Wire $w -Fields $licF }
 
         # Invardia 2026-11-20 (OPEN-01): SupportAccess -- what the Support app holds NOW, read from the install (the same read
         # as above). On every heartbeat, every ring, no switch; left out (and said) when it could not be read. Invardia takes
@@ -843,7 +1099,7 @@ function Send-SIHeartbeatTick {
         # OPEN-04: the install's signed-request state -- "waiting for adoption by a SuperAdmin" (observe) or enforced; only where
         # its switch says so (off until Invardia confirms the shape). Never costs the tick.
         try {
-            $sendSr = if ($PSBoundParameters.ContainsKey('SignedRequestsField')) { [bool]$SignedRequestsField } else { (Resolve-SIUplinkSignedRequestsSwitch -Ring $ring).On }
+            $sendSr = if ($PSBoundParameters.ContainsKey('SignedRequestsField')) { [bool]$SignedRequestsField } else { (Resolve-SIUplinkSignedRequestsSwitch -Ring $ring -RingUnknownOn).On }
             if ($sendSr -and $ClaimInvoke) {
                 if (-not (Get-Command -Name Get-SISignedRequestState -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-SignedRequests.ps1')) }
                 $srs = Get-SISignedRequestState -Invoke $ClaimInvoke
@@ -851,8 +1107,8 @@ function Send-SIHeartbeatTick {
             }
         } catch { if ($w.PSObject.Properties['SignedRequests']) { $w.PSObject.Properties.Remove('SignedRequests') } }
         # the two new optional fields -- each only where its switch says so (default: off until Invardia confirms them)
-        $sendProgress = if ($null -ne $RunProgress) { [bool]$RunProgress } else { (Resolve-SIUplinkRunProgressSwitch -Ring $ring).On }
-        $sendCollections = if ($null -ne $Collections) { [bool]$Collections } else { (Resolve-SIUplinkCollectionsSwitch -Ring $ring).On }
+        $sendProgress = if ($null -ne $RunProgress) { [bool]$RunProgress } else { (Resolve-SIUplinkRunProgressSwitch -Ring $ring -RingUnknownOn).On }
+        $sendCollections = if ($null -ne $Collections) { [bool]$Collections } else { (Resolve-SIUplinkCollectionsSwitch -Ring $ring -RingUnknownOn).On }
         $progress = $null
         if ($sendProgress -or $sendCollections) {
             try {
@@ -879,12 +1135,28 @@ function Send-SIHeartbeatTick {
         # #719: the eight further fields -- each behind its own switch, each read in its own try and checked against the agreed
         # schema (New-SIHeartbeatFields never throws; a field that cannot be read or does not pass is left out)
         $sizeNote = ''
+        $setupPlan = $null; $setupLine = ''
+        $wantSetup = if ($null -ne $SetupReport) { [bool]$SetupReport } else { -not (Get-Module -Name Pester) }
         try {
-            $fa = @{ Ring = $ring; NowUtc = $nowUtc; Switch = $FieldSwitch; CfgInvoke = $ClaimInvoke; DataInvoke = $DataInvoke
+            $hbFacts = @{}
+            $fa = @{ Ring = $ring; NowUtc = $nowUtc; Switch = $FieldSwitch; CfgInvoke = $ClaimInvoke; DataInvoke = $DataInvoke; Facts = $hbFacts
                      Counts = $(if ($hbCounts -is [System.Collections.IDictionary]) { $hbCounts } else { @{} }) }
-            foreach ($k in 'CfgRows', 'SecurityRows', 'SourceRows', 'Arm', 'RunQuery', 'Installed', 'LastRunRows', 'LastRunPublishedRows') { if ($PSBoundParameters.ContainsKey($k)) { $fa[$k] = $PSBoundParameters[$k] } }
+            foreach ($k in 'CfgRows', 'SecurityRows', 'SourceRows', 'Arm', 'RunQuery', 'Installed', 'LastRunRows', 'LastRunPublishedRows', 'WebAppHealthApp', 'WebAppHealthQuery') { if ($PSBoundParameters.ContainsKey($k)) { $fa[$k] = $PSBoundParameters[$k] } }
             $fields = New-SIHeartbeatFields @fa
             foreach ($k in @($fields.Keys)) { $w | Add-Member -NotePropertyName $k -NotePropertyValue $fields[$k] -Force }
+            # #1618 (framework UPLINK-SETUP): the daily setup report's controls from THIS heartbeat's reads -- taken here, before
+            # the size limit can drop a field; an extra heartbeat never sends it. In its own try: never the heartbeat.
+            if ($wantSetup -and -not $Extra) {
+                try {
+                    $spa = @{ Wire = $w; Context = $Context; Facts = $hbFacts; ClaimInvoke = $ClaimInvoke; DataInvoke = $DataInvoke; NowUtc = $nowUtc; CiStatus = $SetupCiStatus }
+                    if ($PSBoundParameters.ContainsKey('SetupRows')) { $spa['Rows'] = $SetupRows }
+                    if ($SetupCatalog) { $spa['Catalog'] = $SetupCatalog }
+                    if ($SetupGlobals) { $spa['Globals'] = $SetupGlobals }
+                    if ($SetupPermissionRuns) { $spa['PermissionRuns'] = $SetupPermissionRuns }
+                    if ($licF) { $spa['Licence'] = $licF }
+                    $setupPlan = Get-SIHeartbeatSetupPlan @spa
+                } catch { $setupPlan = $null; $setupLine = 'setup report not built: ' + (ConvertTo-AitUplinkRedacted -Text $_.Exception.Message) }
+            }
             # Invardia takes an identified heartbeat of at most 48 KB: over it, the optional fields go in a fixed order
             $lim = Limit-SIHeartbeatRecordSize -Record $w
             if (@($lim.Dropped).Count) { $sizeNote = ('over 48 KB: sent without {0}' -f (@($lim.Dropped) -join ', ')) }
@@ -919,10 +1191,12 @@ function Send-SIHeartbeatTick {
         }
         if ($claimed) { $null = Complete-SIHeartbeatClaim -Invoke $ClaimInvoke -NowUtc $nowUtc -Status 'sent' -Reason $answer }
         $completed = $true
+        # #1618: the setup report goes AFTER the heartbeat was taken (a refused one never costs the heartbeat)
+        if ($setupPlan) { $setupLine = Send-SIHeartbeatSetupPlan -Plan $setupPlan -Transport $Transport -Context $Context -ClaimInvoke $ClaimInvoke -NowUtc $nowUtc }
         $sentFields = @($had | Where-Object { $s.Record.PSObject.Properties[$_] })
         $dropped = @($had | Where-Object { -not $s.Record.PSObject.Properties[$_] })
         $etaNote = if ($etaState.Dropped -and $s.Record.PSObject.Properties['Pipeline']) { 'Invardia did not take the pipeline estimate -- sent again without it' } else { '' }
-        $note = @($sizeNote, $etaNote, $(if ($dropped.Count) { 'Invardia did not take ' + ($dropped -join ', ') + ' -- sent again without them' } else { '' }), $(if ($progress -and $s.Record.PSObject.Properties['runProgress']) { 'pipeline ' + $progress.state } else { '' }), $(if ($ssa) { [string]$ssa.Text } else { '' }), $(if ($sgs) { [string]$sgs.Text } else { '' }), $saLine, $(if ($Extra) { switch ("$ExtraReason") { 'run-start' { 'the extra heartbeat at the run''s start' } 'run-end' { 'the extra heartbeat at the run''s end' } 'findings-stored' { 'the extra heartbeat after Risk Analysis Detailed stored its findings' } default { 'the extra heartbeat after a support access change' } } } else { '' })) | Where-Object { $_ }
+        $note = @($sizeNote, $etaNote, $(if ($dropped.Count) { 'Invardia did not take ' + ($dropped -join ', ') + ' -- sent again without them' } else { '' }), $(if ($progress -and $s.Record.PSObject.Properties['runProgress']) { 'pipeline ' + $progress.state } else { '' }), $(if ($ssa) { [string]$ssa.Text } else { '' }), $(if ($sgs) { [string]$sgs.Text } else { '' }), $saLine, $(if ($Extra) { switch ("$ExtraReason") { 'run-start' { 'the extra heartbeat at the run''s start' } 'run-end' { 'the extra heartbeat at the run''s end' } 'findings-stored' { 'the extra heartbeat after Risk Analysis Detailed stored its findings' } default { 'the extra heartbeat after a support access change' } } } else { '' }), $setupLine) | Where-Object { $_ }
         $sentRes = & $out 'sent' (Get-SIHeartbeatTickLine -Status 'sent' -Context $Context -Answer $answer -Fields $sentFields -Note ($note -join '; ')) $s.Record $true
         # #1540: what Invardia's answer said about support (support.state, supportConsent.level) -- the heartbeat script closes
         # an open support grant at once when it went down; '' = not said

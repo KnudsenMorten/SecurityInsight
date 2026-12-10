@@ -30,7 +30,8 @@ BeforeAll {
     # a fake Azure behind the REST seam: Graph counts (or refused), the jobs, executions per job, Log Analytics answers per
     # query kind; every call recorded as '<METHOD> <url>', every PATCH body kept
     function script:New-World([hashtable]$Counts, [hashtable]$Execs = @{}, [hashtable]$La = @{}, [string]$UpdateError = '', [object[]]$Jobs = @()) {
-        $byName = @{}; foreach ($j in $Jobs) { $byName[[string]$j.name] = $j }
+        # #1618: Azure's OWN copy of each job (a write changes it for the read-back, never the list the caller holds)
+        $byName = @{}; foreach ($j in $Jobs) { $byName[[string]$j.name] = ($j | ConvertTo-Json -Depth 12 | ConvertFrom-Json) }
         [pscustomobject]@{ Counts = $Counts; Execs = $Execs; La = $La; UpdateError = $UpdateError; Jobs = $byName; Bodies = @{}; Calls = (New-Object System.Collections.Generic.List[string]) }
     }
     $script:Rest = {
@@ -68,6 +69,10 @@ BeforeAll {
                     if ($to -gt [int]$w.RefuseAbove) { return [pscustomobject]@{ Status = 400; Body = '{"error":{"code":"InvalidRequestParameterWithDetails","message":"ReplicaTimeout must be between 1 and 86400"}}' } }
                 }
                 $w.Bodies[$n] = [string]$Body
+                # #1618: Azure applies the run limit written (the floor reads it back); -NoApply: an Azure that accepts and keeps the old one
+                if (-not ($w.PSObject.Properties['NoApply'] -and $w.NoApply)) {
+                    try { $pc = ([string]$Body | ConvertFrom-Json).properties.PSObject.Properties['configuration']; if ($pc -and $w.Jobs.ContainsKey($n)) { $w.Jobs[$n].properties.configuration.replicaTimeout = [int]$pc.Value.replicaTimeout } } catch { }
+                }
                 return [pscustomobject]@{ Status = 202; Body = '' }
             }
         }
@@ -914,5 +919,53 @@ Describe 'THE WEB APP''S SIZE: every update SETS 1 CPU / 2 GiB (#1510, owner 202
     }
     It 'Install-SIUpdaterJob keeps the UPDATER job at 4 CPU / 8 GiB -- a job, not the web app' {
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Install-SIUpdaterJob.ps1')) | Should -Match "'--cpu', '4\.0', '--memory', '8Gi'"
+    }
+}
+Describe '#1618 framework JOB-RUN-LIMIT (Invardia 2026-12-08): every SI job at 7 days, the timer jobs excepted; raised by the update and read back' {
+    BeforeEach { Set-SIRunLimitRefused -Value $false }
+    It 'the converge plan raises the short jobs (database init 30 min, index build 24 h, support SQL 10 min) to 604 800 s and reads each back' {
+        $jobs = @((New-Job 'caj-si-dbinit' '2.0' '4.0Gi' 1800), (New-Job 'caj-si-index-build' '2.0' '4.0Gi' 86400), (New-Job 'caj-si-supportsql' '2.0' '4.0Gi' 600))
+        $script:World = New-World -Counts $null -Jobs $jobs
+        $r = Invoke-SIJobFloor -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Jobs $jobs -Steps @()
+        @($r.Results | ForEach-Object { '{0}={1}' -f $_.Job, $_.Action }) | Should -Be @('caj-si-dbinit=raised', 'caj-si-index-build=raised', 'caj-si-supportsql=raised')
+        foreach ($n in 'caj-si-dbinit', 'caj-si-index-build', 'caj-si-supportsql') { ($script:World.Bodies[$n] | ConvertFrom-Json).properties.configuration.replicaTimeout | Should -Be 604800 }
+        # read back: one GET of each job after its PATCH
+        foreach ($n in 'caj-si-dbinit', 'caj-si-index-build', 'caj-si-supportsql') {
+            $calls = @($script:World.Calls | Where-Object { $_ -like "* */jobs/$n`?*" })
+            $calls[-1] | Should -Match '^GET ' -Because "$n is read back after the write"
+        }
+    }
+    It 'a job at 604 800 s is left alone (no write); a raise that does not read back is a failed raise (the next update tries again)' {
+        $jobs = @((New-Job 'caj-si-dbinit' '2.0' '4.0Gi' 604800))
+        $script:World = New-World -Counts $null -Jobs $jobs
+        $r = Invoke-SIJobFloor -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Jobs $jobs -Steps @()
+        @($r.Results)[0].Action | Should -Be 'keep'
+        @($script:World.Calls) | Should -BeNullOrEmpty
+        $jobs2 = @((New-Job 'caj-si-index-build' '2.0' '4.0Gi' 86400))
+        $script:World = New-World -Counts $null -Jobs $jobs2
+        $script:World | Add-Member -NotePropertyName NoApply -NotePropertyValue $true
+        $r2 = Invoke-SIJobFloor -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Jobs $jobs2 -Steps @()
+        @($r2.Results)[0].Action | Should -Be 'failed'
+        @($r2.Results)[0].Line | Should -Match 'reads back a run limit of 24 h'
+    }
+    It 'NEVER LOWERS; the timer jobs keep their own run limit (heartbeat 840 s, image check 2 h, sign-in methods) -- the same three as the setup report''s run-limits' {
+        $jobs = @((New-Job 'caj-si-heartbeat' '0.5' '1.0Gi' 840), (New-Job 'caj-si-image-check' '0.5' '1.0Gi' 7200), (New-Job 'caj-si-signin-methods' '0.5' '1.0Gi' 840))
+        foreach ($j in $jobs) { $c = Get-SIJobFloorChange -Job $j; $c.ReplicaTimeout | Should -Be ([int]$j.properties.configuration.replicaTimeout) -Because "$($j.name) is a timer job" }
+        @(Get-SITimerJobNames) | Should -Be @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check')
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-SetupUplink.ps1')
+        @((Get-SISetupUplinkState).TimerJobs) | Should -Be @(Get-SITimerJobNames) -Because 'the update and the setup report name the same timer jobs'
+        # a job above the limit (never set by SI) is not touched
+        (Get-SIJobFloorChange -Job (New-Job 'caj-si-identity' '4.0' '8.0Gi' 700000)).ReplicaTimeout | Should -Be 700000
+    }
+    It 'new installs: the definitions carry 604 800 s -- the updater, the database init, the index build, the support SQL job; the updater step reads its raise back' {
+        $root = $script:SIRoot
+        [IO.File]::ReadAllText((Join-Path $root 'setup\Install-SIUpdaterJob.ps1')) | Should -Match "'--replica-timeout', '604800'"
+        [IO.File]::ReadAllText((Join-Path $root 'setup\_shared\SI-DbInitJob.ps1')) | Should -Match "triggerType = 'Manual'; replicaTimeout = 604800; replicaRetryLimit = 0"
+        [IO.File]::ReadAllText((Join-Path $root 'engine\index-build\SI-IndexBuildJob.ps1')) | Should -Match 'RunLimit  = 604800 '
+        [IO.File]::ReadAllText((Join-Path $root 'engine\pro-data\_shared\SI-DataPausedBuild.ps1')) | Should -Match 'IndexJobRunLimit = 604800'
+        [IO.File]::ReadAllText((Join-Path $root 'setup\_shared\SI-SupportSqlJob.ps1')) | Should -Match "triggerType = 'Manual'; replicaTimeout = 604800; replicaRetryLimit = 0"
+        $u = [IO.File]::ReadAllText((Join-Path $root 'setup\Invoke-SIContainerUpdate.ps1'))
+        $u | Should -Match 'reads back \{1\} s after the raise to \{2\} s'
+        $u | Should -Match '\$rtWant = \[int\]\(Get-SIJobRunLimit\)'
     }
 }

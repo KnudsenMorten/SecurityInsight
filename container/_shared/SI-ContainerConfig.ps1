@@ -795,6 +795,17 @@ function Get-SIHeartbeatJobRunLimit {
     840
 }
 
+function Get-SITimerJobNames {
+    <# PURE. #1618 (framework JOB-RUN-LIMIT timer exception, Invardia 2026-12-08): the TIMER JOBS -- each on a fixed short timer
+       (<= 1 h) and doing no customer-data processing -- keep a run limit of their own (under their interval) instead of 7 days,
+       and each reports a stopped run (the heartbeat's Jobs block: lastResult 'stopped'). Every other SecurityInsight job
+       carries Get-SIJobRunLimit. The setup report's run-limits control names the same three (SI-SetupUplink.ps1 TimerJobs).
+       caj-si-image-check BUILDS and applies image-only security patches: it keeps a build-length limit (7,200 s, SI-ImageCheckJob.ps1
+       RunLimit) and steps aside at once when an earlier run or an update still runs (SI-UpdaterImageCheck.ps1) -- the framework's
+       build-length clause (Invardia 1.0.1672). #>
+    @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check')
+}
+
 function Get-SITickPartBudget {
     <# PURE (#1510). The minutes the tick's LAST part (the sign-in methods) may still use: the tick's run limit less 2 minutes
        of margin less what the tick has used since -StartedUtc, at most 12 (the sign-in methods' backlog slice). @{ Minutes;

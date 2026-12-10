@@ -2,7 +2,7 @@
   "version": "3.1.82",
   "date": "2026-12-05",
   "type": "feature",
-  "summary": "Microsoft's sign-in protects every web app, SQL auditing records who made what change, and a Risk Analysis report no longer splits without end: a slice refused as too large that cannot be made smaller is named, and the report says NOT COMPLETE.",
+  "summary": "Microsoft's sign-in protects every web app, SQL auditing records who changed what, and large reports always finish.",
   "new": [
     {
       "title": "Microsoft's sign-in on every installation",
@@ -28,7 +28,7 @@
     },
     {
       "title": "Faster data sync, same rows",
-      "text": "Two slow data sync statements are fixed. The copy of carried evidence reads nothing when no report was carried, and the issue rows keep their fast plan. The rows are the same."
+      "text": "Two slow data sync statements are fixed: the copy of carried evidence reads nothing when no report was carried, and the issue rows keep their fast plan. The rows are the same."
     },
     {
       "title": "Connector change log keeps 90 days",
@@ -40,7 +40,7 @@
     },
     {
       "title": "Smaller fixes",
-      "text": "Settings answers a save with the stored value. The update stops a hung step. The guided install stops when it cannot read resources. Busy Invardia answers are waited for. An Entra ID device read stopping early never counts as complete."
+      "text": "Settings shows a save as stored, the update stops a hung step, and the guided install stops when it cannot read resources. Busy Invardia answers are waited for, and an early-stopped Entra ID device read never counts as complete."
     }
   ]
 }

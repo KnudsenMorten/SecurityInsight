@@ -2,7 +2,7 @@
   "version": "3.1.44",
   "date": "2026-11-24",
   "type": "feature",
-  "summary": "Large installations finish their runs much sooner: results are prepared as they arrive, only what changed is worked out again, and every run checks itself.",
+  "summary": "Large installations finish their runs much sooner, and every run still checks its own results.",
   "new": [
     {
       "title": "Only what changed is worked out again",

@@ -283,8 +283,13 @@ function Invoke-SIDataHealthCycle {
     # ---------------- the health record for Invardia (counts only; behind its switch) ----------------
     if ($TelemetryContext) {
         try {
+            # 3.1.88: the counts of every source and report, the check time and the compared collection -- behind
+            # SI_Telemetry_SendHealthCounts (OFF until Invardia says its intake takes them)
+            $withCounts = [bool](Test-SIDataHealthSendCountsEnabled)
+            $collUtc = $null; try { if ($Judged -and $Judged.CollectionTime) { $collUtc = ([datetime]$Judged.CollectionTime).ToUniversalTime() } } catch { $collUtc = $null }
             $wire = New-SIDataHealthWire -Context $TelemetryContext -State $state -Cycle ([pscustomobject]@{ Id = [string]$out.CycleId; StartedUtc = $started; FinishedUtc = $finished; Anomalous = $cycle.Anomalous; Complete = $cycle.Complete }) `
-                -Sources @($results | Where-Object { $_.Kind -eq 'source' }) -Reports @($results | Where-Object { $_.Kind -eq 'report' }) -Overrides $active -DataOutHeld ([bool]($state.State -eq 'Unhealthy')) -NowUtc $finished
+                -Sources @($results | Where-Object { $_.Kind -eq 'source' }) -Reports @($results | Where-Object { $_.Kind -eq 'report' }) -Overrides $active -DataOutHeld ([bool]($state.State -eq 'Unhealthy')) -NowUtc $finished `
+                -WithCounts:$withCounts -CheckedUtc $finished -CollectionUtc $collUtc
             $out.Wire = $wire
             if ($wire -and $SendTelemetry -and -not $DryRun) {
                 $tr = & $SendTelemetry $wire

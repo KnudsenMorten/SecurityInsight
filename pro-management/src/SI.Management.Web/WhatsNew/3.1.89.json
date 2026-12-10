@@ -1,0 +1,13 @@
+{
+  "version": "3.1.89",
+  "date": "2026-12-10",
+  "type": "security",
+  "summary": "Stricter sign-in checks for programs that call the web app and the MCP server.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Stricter sign-in checks",
+      "text": "The web app and the MCP server accept a program's call only with an access token issued for them. Signing in with your browser and connecting your MCP client work as before."
+    }
+  ]
+}

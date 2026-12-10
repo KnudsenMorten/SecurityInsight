@@ -87,8 +87,10 @@ public static class McpCallerRule
     /// #999: a person's ID token for the sign-in application (the web app and the MCP share it: its audience, its issuer
     /// and its app roles all match) -- no scope, and no calling application. It proves a sign-in to the web app, it is not an
     /// access token for this server: refused, whatever role it carries.
+    /// SECURITY-BASELINE-1 v2 point 2: a token that carries a nonce is an ID token too, whatever else it carries.
     public static bool IsIdTokenShaped(ClaimsPrincipal user) =>
-        !string.Equals(user.FindFirst("idtyp")?.Value, "app", StringComparison.OrdinalIgnoreCase) && !HasScope(user) && !NamesClientApp(user);
+        !string.IsNullOrWhiteSpace(user.FindFirst("nonce")?.Value)
+        || (!string.Equals(user.FindFirst("idtyp")?.Value, "app", StringComparison.OrdinalIgnoreCase) && !HasScope(user) && !NamesClientApp(user));
 
     public const string IdTokenRefused = "This is a sign-in (ID) token, not an access token for the SecurityInsight MCP server: sign in through your MCP client, which asks for an access token.";
 

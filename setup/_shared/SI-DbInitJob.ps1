@@ -1318,7 +1318,7 @@ function Get-SIDbInitJobBody {
         properties = [ordered]@{
             environmentId = $EnvironmentId
             configuration = [ordered]@{
-                triggerType = 'Manual'; replicaTimeout = 1800; replicaRetryLimit = 0
+                triggerType = 'Manual'; replicaTimeout = 604800; replicaRetryLimit = 0   # #1618 JOB-RUN-LIMIT: 7 days (was 30 min)
                 manualTriggerConfig = [ordered]@{ parallelism = 1; replicaCompletionCount = 1 }
                 registries = @([ordered]@{ server = $RegistryServer; identity = $PullIdentityId })
             }

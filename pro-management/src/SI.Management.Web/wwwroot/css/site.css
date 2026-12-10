@@ -234,6 +234,10 @@ p.lede { color: var(--text-secondary); margin: 0 0 1rem; }
 .hdr-details-panel .brand-val { color: var(--text-primary); font-size: 12.5px; white-space: normal; text-align: right; }
 .hdr-details-panel a.brand-group:hover .brand-val, .hdr-details-panel a.brand-group:focus-visible .brand-val { text-decoration: underline; }
 .hdr-details-panel .tenant-guid { overflow-wrap: anywhere; }
+/* owner 2026-12-08: the guard mode's end on a second, smaller line under "Strict" ("until 9 Dec 07:10") */
+.brand-val.brand-val-stack { flex-direction: column; align-items: flex-end; gap: 0; }
+.brand-sub { font-size: 10.5px; font-weight: 400; opacity: .85; white-space: nowrap; line-height: 1.2; }
+.hdr-details-panel .brand-sub { color: var(--text-muted); opacity: 1; }
 .hdr-details-env { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 .topbar .hdr-details-env .hdr-nameit { color: var(--link); font-size: 11.5px; }
 .hdr-details-hint { flex-basis: 100%; font-size: 11.5px; color: var(--text-muted); }
@@ -459,6 +463,14 @@ dl.setting-help dd { margin: 0; }
 .set-info .copy { font-size: .72rem; padding: .05rem .45rem; min-height: 0; }
 .set-links { font-size: .8rem; margin: .4rem 0 0; }
 .set-chips textarea { min-height: 4.5rem; font-family: inherit; }
+/* WIZARD-1: a known set of values -- one value = a searchable list (the access picker's combobox), several = boxes with a search */
+.set-list { margin-bottom: 0; }
+.set-list input[role=combobox] { width: 100%; }
+.set-checks { border: 1px solid var(--field-border); border-radius: var(--radius); padding: 4px 6px; background: var(--field-bg); }
+.set-checks-filter { width: 100%; margin: 0 0 4px; }
+.set-checks-list { list-style: none; margin: 0; padding: 0; max-height: 14rem; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); gap: 2px 12px; }
+.set-checks-list label { display: flex; align-items: center; gap: 6px; font-size: .88rem; }
+.set-checks textarea { width: 100%; min-height: 2.3rem; font-family: inherit; }
 .set-chipbox { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; border: 1px solid var(--field-border); border-radius: var(--radius); padding: 4px; background: var(--field-bg); min-height: 2.3rem; }
 .set-chipbox:focus-within { outline: var(--focus, 2px solid var(--accent)); outline-offset: 1px; }
 .set-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 1px 2px 1px 9px; font-size: .82rem; overflow-wrap: anywhere; }

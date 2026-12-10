@@ -2,7 +2,7 @@
   "version": "3.1.60",
   "date": "2026-11-30",
   "type": "feature",
-  "summary": "An urgent update reaches every installation at once, and SecurityInsight sizes its jobs, web app and databases to what they use.",
+  "summary": "An urgent update reaches every installation at once, and SecurityInsight sizes itself to what it uses.",
   "new": [
     {
       "title": "Urgent updates applied at once",
@@ -10,7 +10,7 @@
     },
     {
       "title": "Sized to what it uses",
-      "text": "Jobs grow by themselves after a run that needed more memory. At a small installation, a database that stayed quiet for a full week is lowered one tier. A size you set yourself always stays."
+      "text": "Jobs grow by themselves after a run that needed more memory, and at a small installation a database quiet for a full week is lowered one tier. A size you set yourself always stays."
     },
     {
       "title": "Easier asset exclusions",

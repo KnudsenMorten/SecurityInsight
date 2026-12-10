@@ -938,11 +938,13 @@ function Resolve-SIGuardHealOutcomesSwitch {
         REMOVE-ME: once Invardia's receiver takes 'cleared' (ClearedBy / ClearedUtc), confirm the rings, then drop the switch.
     #>
     param([AllowNull()]$Value = $global:SI_Uplink_SendGuardHealOutcomes, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPLINK_SENDGUARDHEALOUTCOMES,
-          [AllowNull()]$Ring, [int[]]$ConfirmedRings = @(0, 1, 2, 3), [System.Collections.IDictionary]$Globals)
+          [AllowNull()]$Ring, [int[]]$ConfirmedRings = @(0, 1, 2, 3), [System.Collections.IDictionary]$Globals,
+          # 3.1.86: an IDENTIFIED caller (by the context Mode) -- every ring confirmed = on also when the ring is not known
+          [switch]$RingUnknownOn)
     if ($Globals -and -not $PSBoundParameters.ContainsKey('Value')) { $Value = Get-SIGuardSetting -Name 'SI_Uplink_SendGuardHealOutcomes' -Globals $Globals }
     $name = 'SI_Uplink_SendGuardHealOutcomes'
     if (Get-Command -Name Resolve-SIUplinkFieldSwitch -ErrorAction SilentlyContinue) {
-        return (Resolve-SIUplinkFieldSwitch -Name $name -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings)
+        return (Resolve-SIUplinkFieldSwitch -Name $name -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn)
     }
     # the same rules as Resolve-SIUplinkFieldSwitch (SI-HeartbeatJob.ps1), for a process that has not loaded it
     $rn = -1
@@ -961,6 +963,8 @@ function Resolve-SIGuardHealOutcomesSwitch {
         $rings = @([regex]::Matches($set, '[0-3]') | ForEach-Object { [int]$_.Value })
         return [pscustomobject]@{ On = ($rn -ge 0 -and $rings -contains $rn); Setting = $set; Reason = "$name is on for ring(s) $($rings -join ', ')" }
     }
+    $every = $true; foreach ($r0 in 0, 1, 2, 3) { if (@($ConfirmedRings) -notcontains $r0) { $every = $false } }
+    if ($rn -lt 0 -and $RingUnknownOn -and $every) { return [pscustomobject]@{ On = $true; Setting = 'auto'; Reason = "every ring takes $name (the ring is not known)" } }
     [pscustomobject]@{ On = ($rn -ge 0 -and @($ConfirmedRings) -contains $rn); Setting = 'auto'; Reason = "$name is auto (confirmed rings: $(if (@($ConfirmedRings).Count) { @($ConfirmedRings) -join ', ' } else { 'none' }))" }
 }
 
@@ -1293,7 +1297,7 @@ function Send-SIGuardEvent {
                 $rec = New-SIGuardTelemetryRecord -Event $ev -Trip $trip -Context $ctx -Now $nowUtc
                 # a trip that held inside a range the owner accepted says so to Invardia (identified: its words) -- only with
                 # SI_Uplink_SendGuardHealOutcomes on (off: the report keeps its earlier shape)
-                if ($acceptedHold -and $rec.PSObject.Properties['ActionText'] -and (Resolve-SIGuardHealOutcomesSwitch -Ring $ctx.Ring -Globals $Globals).On) {
+                if ($acceptedHold -and $rec.PSObject.Properties['ActionText'] -and (Resolve-SIGuardHealOutcomesSwitch -Ring $ctx.Ring -Globals $Globals -RingUnknownOn:([string]$ctx.Mode -eq 'identified')).On) {
                     $tx2 = 'held (accepted range): ' + [string]$rec.ActionText; if ($tx2.Length -gt 500) { $tx2 = $tx2.Substring(0, 497) + '...' }
                     $rec.ActionText = $tx2
                 }
@@ -1425,7 +1429,7 @@ function Invoke-SIGuardOutbox {
                         elseif ($global:SI_TelemetryHalted -and -not $TelemetryTransport) { $telState = 'halted' }
                         # Invardia's receiver does not take 'cleared' yet: with SI_Uplink_SendGuardHealOutcomes off the clear is
                         # marked 'off' -- never sent, and never sent later in a burst when the switch goes on
-                        elseif (-not (Resolve-SIGuardHealOutcomesSwitch -Ring $ctx.Ring -Globals $Globals).On) { $telState = 'off' }
+                        elseif (-not (Resolve-SIGuardHealOutcomesSwitch -Ring $ctx.Ring -Globals $Globals -RingUnknownOn:([string]$ctx.Mode -eq 'identified')).On) { $telState = 'off' }
                         else {
                             $def = Get-SIGuardDefinition -Id ([string]$row.GuardId)
                             $nowC = if ($row.TsUtc -and -not ($row.TsUtc -is [System.DBNull])) { ([datetime]$row.TsUtc).ToUniversalTime() } else { [datetime]::UtcNow }

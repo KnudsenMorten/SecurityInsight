@@ -2,7 +2,7 @@
   "version": "3.1.34",
   "date": "2026-11-19",
   "type": "fix-only",
-  "summary": "Task views show where a product was detected and every task column; the standard filter; Verify on the ServiceNow connector works again.",
+  "summary": "Task views show where a product was found, use the standard filter, and Verify on ServiceNow works again.",
   "new": [],
   "fixes": [
     {

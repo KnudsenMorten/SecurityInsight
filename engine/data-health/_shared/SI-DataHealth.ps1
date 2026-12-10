@@ -49,6 +49,13 @@ $script:SIDataHealth = @{
     MaxReports      = 200
     MaxWireBytes    = 32768
     Product         = 'securityinsight'
+    # 3.1.88 the counts of every source and report of the cycle (results[]) -- the contract agreed with Invardia 2026-12-09
+    # (option a): at most MaxResults items, a name of at most ResultNameMax characters; behind SI_Telemetry_SendHealthCounts,
+    # ON by default since 3.1.88 (SendCountsOn): Invardia's intake (datahealth.ts) takes them -- live in back office 1.0.1728, 2026-12-09
+    MaxResults      = 40
+    ResultNameMax   = 64
+    ResultVerdicts  = @('anomalous', 'not-checked', 'ok', 'not-used')
+    SendCountsOn    = $true
 }
 
 function Get-SIDataHealthSourceCatalog {
@@ -669,10 +676,19 @@ function New-SIDataHealthWire {
           -Overrides           the active overrides (Get-SIDataHealthActiveOverrides)
         A source / report that could not be checked is not in the lists (the wire knows ok | anomalous only); the cycle
         carries 'complete' and 'notChecked' (extra fields; Invardia ignores what it does not know).
+        3.1.88 -WithCounts (SI_Telemetry_SendHealthCounts, OFF by default -- Test-SIDataHealthSendCountsEnabled): the counts of
+        EVERY source and report of the cycle, the contract agreed with Invardia 2026-12-09 (option a):
+          cycle.checkedUtc     when the cycle checked (-CheckedUtc, else the cycle's end) -- added to the existing cycle object
+          cycle.collectionUtc  the collection the cycle compared (-CollectionUtc), null when not known
+          results[]            top level, at most MaxResults: { kind 'source'|'report', name (<= ResultNameMax), sampled, found,
+                               missing, allowed (whole numbers >= 0), verdict 'ok'|'anomalous'|'not-checked'|'not-used' } --
+                               anomalous first, then not-checked, ok, not-used; sources before reports; 'truncated' when cut
+        Without it: the record of before, byte for byte.
     #>
     param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Cycle,
           [AllowEmptyCollection()][object[]]$Sources = @(), [AllowEmptyCollection()][object[]]$Reports = @(),
-          [AllowEmptyCollection()][object[]]$Overrides = @(), [bool]$DataOutHeld, $NowUtc = [datetime]::UtcNow)
+          [AllowEmptyCollection()][object[]]$Overrides = @(), [bool]$DataOutHeld, $NowUtc = [datetime]::UtcNow,
+          [switch]$WithCounts, $CheckedUtc = $null, $CollectionUtc = $null)
     if ([string]$Context.Mode -ne 'identified') { return $null }
     $w = $script:SIDataHealth
     $num = { param($v) $x = 0L; if ($null -ne $v -and [long]::TryParse([string]$v, [ref]$x) -and $x -ge 0) { $x } else { 0L } }
@@ -701,21 +717,82 @@ function New-SIDataHealthWire {
                            anomalous = [bool]$Cycle.Anomalous; consecutiveAnomalous = [int]$State.ConsecutiveAnomalous; complete = [bool]$Cycle.Complete; notChecked = [int]$nc }
     $r.sources = $src
     $r.reports = $rep
+    $cut = $false
+    if ($WithCounts) {
+        # 3.1.88 the counts contract: two keys in the existing cycle object, results[] at the top level
+        $chk = ConvertTo-SIDataHealthIso $(if ($null -ne $CheckedUtc) { $CheckedUtc } else { $Cycle.FinishedUtc })
+        $r.cycle['checkedUtc'] = $chk
+        $r.cycle['collectionUtc'] = $(if ($null -ne $CollectionUtc) { ConvertTo-SIDataHealthIso $CollectionUtc } else { $null })
+        $res = @(Get-SIDataHealthWireResults -Sources $Sources -Reports $Reports)
+        if ($res.Count -gt [int]$w.MaxResults) { $res = @($res | Select-Object -First ([int]$w.MaxResults)); $cut = $true }
+        $r.results = [object[]]$res
+    }
     $r.dataOut = [ordered]@{ held = [bool]$DataOutHeld
         overrides = @(@($Overrides) | Where-Object { $_ } | ForEach-Object {
             # the channel is SecurityInsight's connector name (the customer's name for a database connector is shortened
             # to its kind -- a name can say whose system it is)
             [ordered]@{ channel = (ConvertTo-SIDataHealthWireChannel ([string]$_.Channel)); byRole = $(if ("$($_.Role)".Trim()) { [string]$_.Role } else { 'SuperAdmin' })
                         sinceUtc = (ConvertTo-SIDataHealthIso $_.SinceUtc); reason = (ConvertTo-SIDataHealthWireReason ([string]$_.Reason)) } }) }
-    # the size limit: cut reports (then sources) until the record fits, and say so
+    if ($cut) { $r.truncated = $true }
+    # the size limit (32 KB, results[] counted in it): cut -- with the counts -- results[] FIRST, from its end (not-used, then
+    # ok, then not-checked go before an anomalous one; Invardia 2026-12-09), then reports, then sources, until the record fits,
+    # and say so ('truncated')
     $json = ConvertTo-Json -InputObject $r -Depth 8 -Compress
-    while ([Text.Encoding]::UTF8.GetByteCount($json) -gt $w.MaxWireBytes -and (@($r.reports).Count -gt 0 -or @($r.sources).Count -gt 0)) {
-        if (@($r.reports).Count -gt 0) { $r.reports = @($r.reports | Select-Object -First ([Math]::Max(0, @($r.reports).Count - 10))) }
+    while ([Text.Encoding]::UTF8.GetByteCount($json) -gt $w.MaxWireBytes -and (@($r.reports).Count -gt 0 -or @($r.sources).Count -gt 0 -or ($r.Contains('results') -and @($r.results).Count -gt 0))) {
+        if ($r.Contains('results') -and @($r.results).Count -gt 0) { $r.results = [object[]]@($r.results | Select-Object -First ([Math]::Max(0, @($r.results).Count - 5))) }
+        elseif (@($r.reports).Count -gt 0) { $r.reports = @($r.reports | Select-Object -First ([Math]::Max(0, @($r.reports).Count - 10))) }
         else { $r.sources = @($r.sources | Select-Object -First ([Math]::Max(0, @($r.sources).Count - 5))) }
         $r.truncated = $true
         $json = ConvertTo-Json -InputObject $r -Depth 8 -Compress
     }
     [pscustomobject]$r
+}
+
+function Get-SIDataHealthWireResults {
+    <#
+        PURE. 3.1.88 results[] of the health record: EVERY source and report of the cycle (ok, anomalous, not-checked,
+        not-used) as { kind, name, sampled, found, missing, allowed, verdict } -- counts only, whole numbers >= 0 (a missing
+        or bad count = 0), the name cut to ResultNameMax characters. Ordered: anomalous, not-checked, ok, not-used; sources
+        before reports; the cycle's own order within. A verdict outside the four is left out. Not capped here (the caller is).
+    #>
+    param([AllowEmptyCollection()][object[]]$Sources = @(), [AllowEmptyCollection()][object[]]$Reports = @())
+    $w = $script:SIDataHealth
+    $num = { param($v) $x = 0L; if ($null -ne $v -and [long]::TryParse([string]$v, [ref]$x) -and $x -ge 0) { $x } else { 0L } }
+    $rank = @{}; $i = 0; foreach ($v in @($w.ResultVerdicts)) { $rank[$v] = $i; $i++ }
+    $all = New-Object System.Collections.Generic.List[object]
+    $seq = 0
+    foreach ($pair in @(@('source', @($Sources)), @('report', @($Reports)))) {
+        foreach ($x in @($pair[1])) {
+            if ($null -eq $x) { continue }
+            $v = [string]$x.Verdict
+            if (-not $rank.ContainsKey($v)) { continue }
+            $nm = [string]$x.Name
+            if ($nm.Length -gt [int]$w.ResultNameMax) { $nm = $nm.Substring(0, [int]$w.ResultNameMax) }
+            $all.Add([pscustomobject]@{ V = [int]$rank[$v]; K = $(if ($pair[0] -eq 'source') { 0 } else { 1 }); S = $seq
+                Item = [ordered]@{ kind = [string]$pair[0]; name = $nm; sampled = (& $num $x.Sampled); found = (& $num $x.Found); missing = (& $num $x.Missing)
+                                   allowed = (& $num $(if ($x.PSObject.Properties['Allowed']) { $x.Allowed } else { $null })); verdict = $v } })
+            $seq++
+        }
+    }
+    @($all | Sort-Object V, K, S | ForEach-Object { $_.Item })
+}
+
+function Test-SIDataHealthSendCountsEnabled {
+    <#
+        PURE. 3.1.88: does the health record carry the counts (cycle.checkedUtc / collectionUtc, results[])? The setting
+        SI_Telemetry_SendHealthCounts, else the job variable SI_TELEMETRY_SENDHEALTHCOUNTS: 'true' / '1' / 'on' / 'yes' = on;
+        'false' / '0' / 'off' / 'no' = off; anything else = the default, ON (SendCountsOn) since Invardia's intake
+        takes them.
+    #>
+    param([AllowNull()]$Value = $global:SI_Telemetry_SendHealthCounts, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_TELEMETRY_SENDHEALTHCOUNTS)
+    foreach ($v in @($Value, $EnvValue)) {
+        if ($null -eq $v) { continue }
+        if ($v -is [bool]) { return $v }
+        $s = ([string]$v).Trim().Trim('$').ToLowerInvariant()
+        if ($s -in @('true', '1', 'on', 'yes')) { return $true }
+        if ($s -in @('false', '0', 'off', 'no')) { return $false }
+    }
+    [bool]$script:SIDataHealth.SendCountsOn
 }
 
 function ConvertTo-SIDataHealthWireChannel {

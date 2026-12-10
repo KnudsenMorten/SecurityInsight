@@ -1,14 +1,14 @@
 #Requires -Version 5.1
 <#
     THE HEARTBEAT KEY ScopedDirectory (Invardia 2026-12-05: a soft top-level key for every product; PEOPLE-SEARCH-1
-    expand-then-contract) -- engine\_shared\SI-HeartbeatFields.ps1. Invardia's contract is CLOSED (an unknown key drops the
-    section), so the key is built and OFF until the owner says the contract carries it (then ONE line: its ConfirmedRings).
+    expand-then-contract) -- engine\_shared\SI-HeartbeatFields.ps1. Invardia's contract carries it (SCOPED_DIRECTORY_STATE_CONTRACT,
+    soft), so #1624 (owner 2026-12-08: "health telemetry must be on acrosss all solutions") sends it on EVERY ring (ONE line: its ConfirmedRings).
       * THE SHAPE: EXACTLY { complete, groupsNamed, groupsFresh, appState, oldestCompleteUtc, graphLookup, checkedUtc } in that
         order -- a good block passes Test-SIHeartbeatField; every way off it (a key renamed -- 'app' -- missing, extra, out of
         order; a value outside its list or range; complete while a part is not fresh) is refused;
       * the block built from the read-only completeness record passes the shape;
-      * OFF: no ring sends it on 'auto'; with its switch on the tick carries it, checked; it is one of the optional fields a
-        refused heartbeat drops.
+      * ON (#1624): every ring sends it on 'auto' (an identified install with an unknown ring too); its switch 'off' turns it
+        off; the tick carries it, checked; it is one of the optional fields a refused heartbeat drops.
 #>
 
 BeforeAll {
@@ -70,10 +70,12 @@ Describe 'ScopedDirectory: the agreed shape (Invardia 2026-12-05)' {
     }
 }
 
-Describe 'ScopedDirectory: OFF until Invardia''s contract carries it' {
-    It 'no ring sends it on auto; the ONE switch is its ConfirmedRings' {
-        @((Get-SIHeartbeatFieldsContract).ConfirmedRings['ScopedDirectory']).Count | Should -Be 0
-        foreach ($ring in 0, 1, 2, 3) { (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'ScopedDirectory' -Ring $ring -Value $null -EnvValue '').On | Should -BeFalse -Because "ring $ring" }
+Describe 'ScopedDirectory: ON on every ring (#1624, Invardia''s contract carries it)' {
+    It 'every ring sends it on auto, an identified install with an unknown ring too; its switch off turns it off; the ONE place is its ConfirmedRings' {
+        @((Get-SIHeartbeatFieldsContract).ConfirmedRings['ScopedDirectory']) | Should -Be @(0, 1, 2, 3)
+        foreach ($ring in 0, 1, 2, 3) { (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'ScopedDirectory' -Ring $ring -Value $null -EnvValue '').On | Should -BeTrue -Because "ring $ring" }
+        (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'ScopedDirectory' -Ring $null -Value $null -EnvValue '' -RingUnknownOn).On | Should -BeTrue -Because 'identified, the ring not known'
+        (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'ScopedDirectory' -Ring 1 -Value 'off' -EnvValue '').On | Should -BeFalse -Because 'the per-install off stays'
         (Get-SIHeartbeatFieldsContract).AlwaysSentFields | Should -Not -Contain 'ScopedDirectory'
     }
     It 'with its switch on the tick carries it, checked; off it is not there; a block off the shape is left out' {

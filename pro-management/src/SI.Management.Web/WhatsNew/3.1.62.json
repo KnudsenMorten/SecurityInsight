@@ -7,7 +7,7 @@
   "fixes": [
     {
       "title": "Data sync on large installations",
-      "text": "Updating the issue rows compared every stored row with every new one, which could take hours on a large installation. It now looks each row up directly. Every stored row is the same as before; only the time changed."
+      "text": "Updating the issue rows could take hours on a large installation; it now looks each row up directly. Every stored row is the same as before; only the time changed."
     }
   ]
 }

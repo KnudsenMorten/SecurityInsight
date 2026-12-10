@@ -4256,6 +4256,22 @@ BEGIN
                AND NOT EXISTS (SELECT 1 FROM sidata.CollectionReportCarry AS rc WHERE rc.CollectionId = c.CollectionId)))
         ORDER BY c.CollectionTime DESC;
         IF @cid IS NULL SET @why = CASE WHEN @Source = N''update'' THEN N''no complete collection with its view data written yet'' ELSE N''no newer complete collection'' END;
+        -- si-publish-sched-finished (3.1.88, #1641): JOBS ON THEIR OWN SCHEDULES -- only a collection its data sync has FINISHED.
+        -- The data sync marks a collection ready (ViewsReadyAt) part-way and goes on writing the pages'' tables for it, and its
+        -- end mark (sidata.ViewState ''data'', set in the same transaction that takes ''sync'' away) comes last. So the collection
+        -- picked above is held while a data sync runs (a ''sync'' row: a stopped one leaves it until the next data sync ends) or
+        -- when it was marked ready after the last end mark (none ever written = the ''sync'' rule alone). Never for a pipeline
+        -- run or the update''s first publish. A collection held here is shown at the next wake-up after the data sync ends.
+        -- (review of 3.1.88): the end mark is ''sync-ended'' -- written ONLY by a data sync that FINISHED, in the same
+        -- transaction as ''data''. ''data'' alone is moved by the idle pass too, which would release a collection a failed data
+        -- sync left half-written; it is read only on a database where no data sync has finished since this release.
+        IF @cid IS NOT NULL AND @Source = N''schedules'' AND OBJECT_ID(N''sidata.ViewState'') IS NOT NULL
+           AND (EXISTS (SELECT 1 FROM sidata.ViewState WHERE Name = N''sync'')
+                OR EXISTS (SELECT 1 FROM sidata.Collection AS hc WHERE hc.CollectionId = @cid
+                           AND hc.ViewsReadyAt > COALESCE((SELECT e.UpdatedAt FROM sidata.ViewState AS e WHERE e.Name = N''sync-ended''),
+                                                          (SELECT v.UpdatedAt FROM sidata.ViewState AS v WHERE v.Name = N''data''))))
+            SELECT @cid = NULL, @ct = NULL, @loaded = NULL,
+                   @why = N''the newest data is still being prepared by the data sync. It is shown once the data sync has finished, and until then the pages keep showing the data they show now'';
     END
     -- a report that fell back to an earlier result: the run is partial (strict unless @AllowPartial) -- #901: unless EVERY
     -- such report was DELIBERATELY held at its last complete result (sidata.CollectionHeldOnly): then the run publishes, and
@@ -7093,6 +7109,10 @@ BEGIN
     -- statistic is turned off, once per statistic; made again over an older v2 by this marker)
     -- si-statistics-refresh wide-deferred (2026-12-04, round 2: a turn-off a reader''s lock held back is counted in @Deferred and
     -- said in one INFO line by the caller -- tried again by the next call; made again over an older v2 by this marker)
+    -- si-statistics-refresh columnstore-skip (3.1.86, SQL-STATS: the statistic of a COLUMNSTORE index -- clustered or
+    -- nonclustered, index type 5 / 6 -- is left out: UPDATE STATISTICS on it fails every pass ("cannot be updated on a
+    -- columnstore index"), so it was counted failed on every refresh and never moved; the database keeps it itself. Made
+    -- again over an older v2 by this marker)
     -- (it carries the first definition''s marker si-statistics-refresh v1 too, so the first definition above is not made
     -- again over this one on every apply)
     -- v2 (#1372): @Only = ONE table (its name; only matched against the catalog by OBJECT_ID, never run as text) -- the data
@@ -7182,6 +7202,8 @@ BEGIN
     OUTER APPLY (SELECT SUM(p.rows) AS N FROM sys.partitions AS p WHERE p.object_id = s.object_id AND p.index_id IN (0, 1)) AS tr
     WHERE ISNULL(i.is_hypothetical, 0) = 0
       AND (@Only IS NULL OR s.object_id = OBJECT_ID(@Only))
+      -- (3.1.86, columnstore-skip) never the statistic of a columnstore index (type 5 / 6): it cannot be updated
+      AND ISNULL(i.type, 0) NOT IN (5, 6)
       -- (2026-12-03) a statistic the DATABASE made by itself (auto-created) on a column wider than 900 bytes or of max length
       -- is left out: refreshing it read the whole wide column at the storage limit (Query Store: StatMan on a converted
       -- nvarchar column, 50 s a call) and no SI read seeks on it. A statistic of SI''s own index is always refreshed.
@@ -7223,6 +7245,7 @@ IF OBJECT_ID(N'sidata.StatisticsRefreshTable') IS NULL
    OR CHARINDEX(N'si-statistics-refresh wide-skip', ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'sidata.StatisticsRefreshTable')), N'')) = 0
    OR CHARINDEX(N'si-statistics-refresh wide-norecompute', ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'sidata.StatisticsRefreshTable')), N'')) = 0
    OR CHARINDEX(N'si-statistics-refresh wide-deferred', ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'sidata.StatisticsRefreshTable')), N'')) = 0
+   OR CHARINDEX(N'si-statistics-refresh columnstore-skip', ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'sidata.StatisticsRefreshTable')), N'')) = 0
    OR NOT EXISTS (SELECT 1 FROM sys.sql_modules AS m JOIN sys.database_principals AS p ON p.principal_id = m.execute_as_principal_id
                   WHERE m.object_id = OBJECT_ID(N'sidata.StatisticsRefreshTable'))
     EXEC (@SIStatsProc2);
@@ -7306,7 +7329,23 @@ CREATE TABLE sidata.MergeScopeStepDone (
 -- written at the end of the run that built it; a later merge into it rebuilds only what moved only when today's inputs print the
 -- same (else, or when not recorded, the collection is derived again in full). Additive.
 IF COL_LENGTH('sidata.Collection', 'BuildInputsPrint') IS NULL ALTER TABLE sidata.Collection ADD BuildInputsPrint CHAR(64) NULL;
-IF COL_LENGTH('sidata.Collection', 'BuildInputsParts') IS NULL ALTER TABLE sidata.Collection ADD BuildInputsParts NVARCHAR(MAX) NULL;
+-- 3.1.88: the parts' text (a document) lives in its OWN table, one row per collection -- sidata.Collection carries no document,
+-- so the many views that read it stay a narrow read (the views' plan guard, ViewPlanGuardLocalSqlTests). Additive: a database
+-- that has the 3.1.8x column sidata.Collection.BuildInputsParts keeps the COLUMN (never dropped; nothing writes or reads it any
+-- more): its values are copied here (so a merge still names the inputs that changed) and then emptied (NULL) for every row
+-- copied, so the collections' rows are narrow again at once and the copy finds nothing on a later apply. A row here whose
+-- collection is gone is swept, as the other per-collection bookkeeping is.
+IF OBJECT_ID('sidata.CollectionBuildInputs') IS NULL
+CREATE TABLE sidata.CollectionBuildInputs (
+    CollectionId INT           NOT NULL,
+    Parts        NVARCHAR(MAX) NULL,
+    CONSTRAINT PK_CollectionBuildInputs PRIMARY KEY CLUSTERED (CollectionId)
+);
+IF COL_LENGTH('sidata.Collection', 'BuildInputsParts') IS NOT NULL
+    EXEC sp_executesql N'INSERT sidata.CollectionBuildInputs (CollectionId, Parts) SELECT c.CollectionId, c.BuildInputsParts FROM sidata.Collection AS c WHERE c.BuildInputsParts IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sidata.CollectionBuildInputs AS b WHERE b.CollectionId = c.CollectionId);';
+IF COL_LENGTH('sidata.Collection', 'BuildInputsParts') IS NOT NULL
+    EXEC sp_executesql N'UPDATE c SET BuildInputsParts = NULL FROM sidata.Collection AS c WHERE c.BuildInputsParts IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.CollectionBuildInputs AS b WHERE b.CollectionId = c.CollectionId);';
+EXEC sp_executesql N'DELETE b FROM sidata.CollectionBuildInputs AS b WHERE NOT EXISTS (SELECT 1 FROM sidata.Collection AS c WHERE c.CollectionId = b.CollectionId);';
 -- #1484 (SI_Data_OneModel on): THE EVIDENCE IS WRITTEN FROM CHANGES -- a row that did not change is not written again, so a
 -- row's own CollectionTime is the run that last changed it; the view (as every reader) shows the DEVICE's run, exactly as the
 -- full write showed it. The device's state row carries the change signal: ContentHash (its rows' content, order-free; NULL =

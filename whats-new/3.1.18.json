@@ -2,7 +2,7 @@
   "version": "3.1.18",
   "date": "2026-11-14",
   "type": "security",
-  "summary": "The parts of SecurityInsight that are reachable from the internet now hold only the rights they need, and a short network fault no longer stops a scheduled wake-up.",
+  "summary": "The internet-facing parts hold only the rights they need, and a short network fault no longer stops a wake-up.",
   "new": [],
   "fixes": [
     {

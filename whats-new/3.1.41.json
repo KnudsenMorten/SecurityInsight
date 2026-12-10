@@ -2,7 +2,7 @@
   "version": "3.1.41",
   "date": "2026-11-21",
   "type": "feature",
-  "summary": "AI is off unless you switch it on, asks only about what changed, and stops at a daily limit you set; a stuck pipeline step no longer holds an update.",
+  "summary": "AI is off unless you switch it on, asks only about what changed, and stops at your daily limit.",
   "new": [
     {
       "title": "AI daily limit",

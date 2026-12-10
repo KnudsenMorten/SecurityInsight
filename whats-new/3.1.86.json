@@ -1,0 +1,42 @@
+{
+  "version": "3.1.86",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "Security updates for every code version, retired assets' tasks close, and task lists open on open tasks.",
+  "new": [
+    {
+      "title": "A security update for every code version",
+      "text": "When the update rings run different SecurityInsight versions, each version gets its own image-only security update with Microsoft's newest base images. A security update never brings newer code."
+    },
+    {
+      "title": "Releases only on the newest base images",
+      "text": "A code release to the first update rings stops when Microsoft has a newer base image out, so no release ships on an older base image."
+    },
+    {
+      "title": "A complete status report",
+      "text": "Once a day the installation tells Invardia every setup check and the permissions it is missing; every status report also says its licence and how its web app is doing. Community installations send none."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A retired asset's tasks close",
+      "text": "Findings of a retired asset that still arrive under its asset key close as asset retired, and no new task opens for them. The first data sync after the update rebuilds every asset's tasks once, so it takes longer."
+    },
+    {
+      "title": "Tasks per asset opens on the open tasks",
+      "text": "Remediations > Tasks per asset now shows only open tasks at first, like the other task lists. Closed tasks are one filter away."
+    },
+    {
+      "title": "Long jobs get the full run time",
+      "text": "The updater, the database set-up, the index build and the support database job may now run for up to seven days, like the collection jobs. The short timed jobs keep their own limit."
+    },
+    {
+      "title": "Database statistics stay fresh",
+      "text": "The statistics refresh runs whenever one is owed, also after a cancelled run or an update, and goes on where it stopped."
+    },
+    {
+      "title": "Strict guard mode shows its end time",
+      "text": "The header shows when strict guard mode ends, in your local time and number format, on a second line."
+    }
+  ]
+}

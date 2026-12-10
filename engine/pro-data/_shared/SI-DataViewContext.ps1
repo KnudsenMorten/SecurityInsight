@@ -1631,6 +1631,9 @@ function Get-SIDataViewVersionSql {
         Sets sidata.ViewState 'data' to @Value and takes the "a data sync is running" row away in the SAME transaction (the
         web app sees the end mark and the end of the run together, so its kept pages move once); answers 1, or 0 on a
         database without the table (nothing is written).
+        3.1.88 (review of #1641): in the same transaction 'sync-ended' -- the mark ONLY a data sync that FINISHED writes (the
+        idle pass moves 'data' too, never this one). A schedules-mode wake-up shows a collection only when it was marked ready
+        at or before it (sidata.PublishedRunSet, marker si-publish-sched-finished).
     #>
     @"
 SET NOCOUNT ON;
@@ -1642,6 +1645,8 @@ BEGIN
     BEGIN TRAN;
     UPDATE sidata.ViewState SET Value = @Value, UpdatedAt = SYSUTCDATETIME() WHERE Name = N'data';
     IF @@ROWCOUNT = 0 INSERT sidata.ViewState (Name, Value) VALUES (N'data', @Value);
+    UPDATE sidata.ViewState SET Value = @Value, UpdatedAt = SYSUTCDATETIME() WHERE Name = N'sync-ended';
+    IF @@ROWCOUNT = 0 INSERT sidata.ViewState (Name, Value) VALUES (N'sync-ended', @Value);
     DELETE FROM sidata.ViewState WHERE Name = N'sync';
     COMMIT;
     SELECT 1;

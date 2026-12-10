@@ -408,11 +408,14 @@ Describe 'HEALTH: a failed statistics refresh is recorded where it warns' {
         $w[0].P.Value | Should -Match '^\{"at":\[("\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",?)+\],"last":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"\}$'
         $w[0].P.By | Should -Be 'caj-si-asset-datasync'
     }
-    It 'a clean refresh records nothing; a write that fails never fails the refresh' {
+    It 'a clean refresh records no failure; a write that fails never fails the refresh' {
         $calls = New-Object System.Collections.Generic.List[object]
         $data = { param($s, $p, $m) if ($s -match 'TableName' -and -not $p.Only) { return , @(@{ TableName = '[sidata].[Ci]' }) }; , @(@{ Ready = $true; TableName = '[sidata].[Ci]'; Refreshed = 2; Failed = 0; Error = $null; Deferred = 0 }) }
         $null = Invoke-SIDataStatisticsRefreshRewritten -Invoke $data -BudgetSeconds 600 -RecordInvoke { param($s, $p, $m) $calls.Add($s) }.GetNewClosure()
-        $calls.Count | Should -Be 0
+        @($calls | Where-Object { $_ -match "N'StatisticsRefreshFailed'" }).Count | Should -Be 0
+        # 3.1.86: a refresh that left nothing undone is recorded as a refresh (SIv3-StatsRefreshOwed) -- that one write only
+        $calls.Count | Should -Be 1
+        $calls[0] | Should -Match "N'StatisticsRefresh'"
         Save-SIDataStatisticsFailure -Invoke { param($s, $p, $m) throw 'denied' } -Result ([pscustomobject]@{ Failed = 1; Error = '' }) | Should -BeFalse
     }
     It 'WIRING: the data sync hands its settings seam to the refresh at its end; the pipeline''s refresh records through its own' {

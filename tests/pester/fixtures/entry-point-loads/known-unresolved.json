@@ -60,12 +60,18 @@
     "Get-SISupportAppReadOnlyAccessSql",
     "Get-SISupportAppRecordSql",
     "Get-SISupportGrantAdminSteps",
+    "Get-SISupportReadNames",
     "Get-SITaggingDatabaseAccessSql",
     "Get-SIUpdaterDatabaseAccessSql",
     "Invoke-SIGroupMemberAddRetry",
     "Resolve-SIIdentityMoveSqlModules",
     "Test-SIGrantProcedureReady",
     "Test-SIIdentityMoveSqlCovered"
+  ],
+  "container/Start-SISupportQuery.ps1": [
+    "Get-SIKqlErrorSummary",
+    "Get-SILogIngestRetryDelay",
+    "Get-SILogIngestToken"
   ],
   "container/Start-SIInContainer.ps1": [
     "Add-SIDataRangeParams",

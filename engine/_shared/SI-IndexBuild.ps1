@@ -1773,9 +1773,14 @@ function Get-SIReadIndexDefinitions {
         @{ T = 'CiRecord';       N = 'IX_CiRecord_ScopeOut';     K = '(ScopeOut, CiId) INCLUDE (ScopeOutHash, ContentHash)' }
         @{ T = 'Ci';             N = 'IX_Ci_Name';               K = '(Name) INCLUDE (Lifecycle)' }
         @{ T = 'Ci';             N = 'IX_Ci_LifecycleTier';      K = '(Lifecycle, Tier) INCLUDE (Class, TierSetBy)' }
+        # #1637: the support read's CVE lookup (sisupportread.vuln_bycve / _export: one FindingKey across every CI) -- without
+        # it each lookup scans the whole published copy (its key is OwnerKey, FindingKey). ON THE PUBLISHED COPY ONLY (the views
+        # read nothing else; the copy keeps its own indexes through every refresh), narrow: the key + the CI it joins on
+        @{ T = 'CiFindingState'; N = 'IX_CiFindingState_FindingKey'; K = '(FindingKey) INCLUDE (CiId)'; PubOnly = $true }
     )
     @(foreach ($d in $defs) {
         foreach ($t in ($d.T + 'Pub'), $d.T) {
+            if ($d.PubOnly -and $t -eq $d.T) { continue }
             [pscustomobject]@{ Table = 'sidata.' + $t; Name = $d.N; Statement = ('CREATE INDEX {0} ON sidata.{1} {2}' -f $d.N, $t, $d.K); Source = 'sidata.' + $d.T }
         }
     })

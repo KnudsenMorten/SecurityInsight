@@ -44,7 +44,7 @@ else
                                 <td>
                                     @if (r.HoldTitle is { } title) { <strong data-hold-title>@title.</strong> }
                                     <span>@r.Reason</span>
-                                    <br /><span class="hint" data-kept>@(r.KeptResultAt is { } k ? "Kept result from " + Fmt.Time(DateTime.SpecifyKind(k, DateTimeKind.Utc)) + " (" + r.KeptAge(Model.NowUtc) + ")." : "No earlier complete result -- nothing of the report is shown.")</span>
+                                    <br /><span class="hint" data-kept>@if (r.KeptResultAt is { } k) {<text>Kept result from @Fmt.Time(DateTime.SpecifyKind(k, DateTimeKind.Utc)) (@r.KeptAge(Model.NowUtc)).</text>} else {<text>No earlier complete result -- nothing of the report is shown.</text>}</span>
                                     @if (r.Escalated) { <br /><span data-held-support>SecurityInsight support has been told and is looking into it. Nothing of the report was closed.</span> }
                                     @if (r.HoldCode is { } code) { <br /><a href="@HoldKindList.CodeUrl(code)" data-hold-code>@code</a> }
                                     @if (admin && r.MayAcceptEmpty)

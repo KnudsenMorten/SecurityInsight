@@ -2210,6 +2210,9 @@ function Invoke-SIDataRemediationTasks {
                 # finding hashes current); on demand (-CheckAll) and a full build hash every finding
                 $rowCarry = '0'
                 if (-not $full -and -not $CheckAll -and $null -ne $base) { $rowCarry = Test-SIRemediationTaskRowCarry -Invoke $Invoke -CollectionId $cid -BaseId ([long]$base) -Log $Log }
+                # #1670 (c): the step names what runs now -- ONE statement that can take an hour on a large install; its wait beat
+                # moves the step's time every 5 minutes while it runs
+                & $siRtTell ('the findings'' inputs are read and staged now ({0:N0} s so far; one statement -- it says it is still running every 5 min)' -f $clock.Elapsed.TotalSeconds)
                 $inp = @(@(& $Invoke (Get-SIRemediationTaskInputSql -Fields $fields) @{ CollectionId = [string]$cid; BaseId = $(if ($null -ne $base) { [string]$base } else { '' }); BuildId = $buildId
                                                                                          Fingerprint = $fp; Force = $(if ($full) { '1' } else { '0' }); CheckAll = $(if ($CheckAll) { '1' } else { '0' }); RowCarry = $rowCarry } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
                 $laps.Add(('inputs={0:N0} [ms: {1}]' -f $lap.Elapsed.TotalSeconds, $(if ($inp -and -not ($inp['Phases'] -is [System.DBNull])) { [string]$inp['Phases'] } else { '' }))); $lap.Restart()
@@ -2331,7 +2334,9 @@ function Invoke-SIDataRemediationTasks {
             finally { try { $null = & $Run (Get-SIRemediationTaskLockSql -Part 'release') 'scalar' } catch { } }
             return 0
         }
-        $null = & $Invoke $null $null 'session' $onSession
+        # #1670 (c): this session only HOLDS the build lock -- the work is the seam's own calls, each with its own wait beat -- so
+        # it is no wait and has no beat of its own (SIWaitBeat = 'off', never sent as a parameter)
+        $null = & $Invoke $null @{ SIWaitBeat = 'off' } 'session' $onSession
         return $box.R
     } catch {
         & $Log 'WARN' ('remediation tasks: not completed this run -- {0}. Tried again on the next run; the tasks per asset show the last complete set.' -f $_.Exception.Message)

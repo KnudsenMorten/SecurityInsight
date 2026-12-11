@@ -1022,6 +1022,20 @@ function New-RALookupOutOfMemoryError {
     return $ex
 }
 
+function New-RARequestTooLargeNotBuiltError {
+    <# cfcd4a92 (3.1.90). A lookup that alone is more than one advanced-hunting request can carry, measured while its text is
+       built (Convert-RowsToKqlDatatable -MaxChars) -- the text is NOT built. Worded with the service's own refusal ("413
+       Request Entity Too Large", which the request would certainly get: its body holds the whole text, at least one byte a
+       character), so every reader of a size refusal -- the bucket loop's escalation (Test-IsBucketOverflowError), the count's
+       slice-by-slice fallback -- acts exactly as after the service's 413. Marked SIRARequestTooLarge so the lookups' own
+       conversion (ConvertTo-RALookupUnavailableError) passes it on instead of ending the report. #>
+    param([Parameter(Mandatory)][string]$Lookup, [long]$Rows = 0, [long]$CapBytes = 0)
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $ex = New-Object System.InvalidOperationException([string]::Format($inv, "the lookup {0} ({1:N0} rows) is more than one query to Microsoft Defender can carry ({2}), so its text is not built -- 413 Request Entity Too Large: the query is asked in more parts", $Lookup, $Rows, (Format-RAByteSize -Bytes $CapBytes)))
+    $ex.Data['SIRARequestTooLarge'] = $true
+    return $ex
+}
+
 function New-RASliceGroupOutOfMemoryError {
     <# #1557. Running out of memory while the rows of ONE query slice of a lookup are picked out / grouped (the local build
        step of Resolve-ProfileCLLetBlocks) -- what it becomes:
@@ -1062,7 +1076,7 @@ function ConvertTo-RALookupUnavailableError {
     # it is -- the bucket loop splits that slice as for any memory failure (New-RASliceGroupOutOfMemoryError)
     $__ms = $null
     if ($Err -is [System.Management.Automation.ErrorRecord]) { $__ms = $Err.Exception } elseif ($Err -is [System.Exception]) { $__ms = $Err }
-    for (; $null -ne $__ms; $__ms = $__ms.InnerException) { if ($__ms.Data -and $__ms.Data.Contains('SIRAMemorySplit')) { return $null } }
+    for (; $null -ne $__ms; $__ms = $__ms.InnerException) { if ($__ms.Data -and ($__ms.Data.Contains('SIRAMemorySplit') -or $__ms.Data.Contains('SIRARequestTooLarge'))) { return $null } }
     # #690 (37): a read no number of parts makes fit (si-ra-0302) is passed on as it is -- it already ends the report
     if (Test-RALookupTooLargeError -Err $Err) { return $null }
     # #711: out of memory is its own cause (si-ra-0303), never "the lookup could not be read" alone. Every cached lookup is
@@ -1837,7 +1851,14 @@ function Resolve-ProfileCLLetBlocks {
             }
         }
         else {
-            $datatableLet = Convert-RowsToKqlDatatable -LetVarName $varName -Rows @($allRows) -BodyKqlForSchemaHint $bodyKql -ColumnTypes $colTypes
+            # cfcd4a92 (3.1.90, a large install: a 1-slice probe built the 289,492-row _ciLink lookup as ONE 63 MB text, and the
+            # steps after it ran Risk Analysis out of memory -- the report not run): the whole lookup is built BOUNDED by what one
+            # request can carry. Over it, the text is never built: a request holding it would be refused by the service for its
+            # size (413) anyway, so the same refusal is raised here -- the bucket loop asks the query in more parts exactly as
+            # after the service's 413; nothing else changes (the same text is built whenever it fits).
+            $__cap = [long](Get-RAHuntingRequestCapBytes)
+            $datatableLet = Convert-RowsToKqlDatatable -LetVarName $varName -Rows @($allRows) -BodyKqlForSchemaHint $bodyKql -ColumnTypes $colTypes -MaxChars $__cap
+            if ($null -eq $datatableLet) { throw (New-RARequestTooLargeNotBuiltError -Lookup $varName -Rows @($allRows).Count -CapBytes $__cap) }
             Write-Info ("[hybrid] '{0}' snapshot: {1} row(s) inlined as datatable ({2} bytes)" -f $varName, @($allRows).Count, $datatableLet.Length)
             $script:_HybridSnapshotCache[$cacheKey] = $datatableLet
         }

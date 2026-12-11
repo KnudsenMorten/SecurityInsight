@@ -385,6 +385,11 @@ function ConvertTo-SITelemetryWire {
     if ($w -and $Record.Kind -eq 'run' -and $Record.PSObject.Properties['StepsOk'] -and @($Record.StepsOk | Where-Object { $_ }).Count) {
         $w | Add-Member -NotePropertyName 'StepsOk' -NotePropertyValue ([string[]]@($Record.StepsOk | Where-Object { $_ } | Select-Object -First 50)) -Force
     }
+    # #1664 / review B S2: the run's own stable Code (Invardia's faultCodeOf reads "a Code the record sent" first) -- a catalogue
+    # code only, never text; identified and anonymous alike (a code identifies nobody)
+    if ($w -and $Record.Kind -eq 'run' -and $Record.PSObject.Properties['Code'] -and "$($Record.Code)" -cmatch '^si-[a-z]{2,8}-\d{4}$') {
+        $w | Add-Member -NotePropertyName 'Code' -NotePropertyValue ([string]$Record.Code) -Force
+    }
     # #1266 / framework TRANSIENT-RETRY-1: a failed step that changed nothing (the install stays on the version it ran) and that
     # SI's own code tries again carries Retry -- Invardia then tickets only a real failure or the third attempt. A failed run
     # report only; identified and anonymous alike (a version and an enum identify nobody). Anything outside the closed shape
@@ -1448,6 +1453,7 @@ function Send-SITelemetryRunEnd {
         # #641: a Risk Analysis run with a report that is NOT COMPLETE (Risk Analysis sets the numbers on its run context):
         # FailedStep ra-report, ErrorClass report-incomplete, the three report counts (numbers only -- the report NAMES stay
         # in the run's log and the database, never in the record) and, identified, the link to the web app's page of the run
+        $headCode = ''
         $incN = Get-SITelemetryIncompleteReports -RunContext $RunContext
         if ($null -ne $incN -and $exit -ne 'success') {
             $c2 = @{}; foreach ($k in @($counts.Keys)) { $c2[$k] = $counts[$k] }
@@ -1456,20 +1462,30 @@ function Send-SITelemetryRunEnd {
             $runArgs.FailedStep = (Get-SITelemetryState).ReportIncompleteStep
             $runArgs.ErrorClass = (Get-SITelemetryState).ReportIncompleteClass
             if ($incN.Link) { $runLink = $incN.Link }
+            # #1664 (Invardia run monitor 2d3ec30d, framework 8.16 "every product warning needs a stable code"): the run's ONE
+            # stable code -- EXACTLY the code of the record's Reports[0] item (Get-SIReportCauseHeadCode over the same facts and
+            # the same hold switch the record's Reports[] are built with below; review B S1). Identified: in front of the text
+            # (Invardia takes the first code in the text) and the "First cause" names the same report. Both modes: the run's
+            # own Code field (code only, never text -- review B S2).
+            $headHold = $false
+            try { $headHold = [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null }) -RingUnknownOn:(-not $anon)).On } catch { $headHold = $false }
+            $headCode = ''
+            try { if ($RunContext.PSObject.Properties['ReportCauses'] -and $RunContext.ReportCauses -and (Get-Command -Name Get-SIReportCauseHeadCode -ErrorAction SilentlyContinue)) { $headCode = [string](Get-SIReportCauseHeadCode -Facts @($RunContext.ReportCauses) -HoldFields:$headHold) } } catch { $headCode = '' }
             # the text says how many, the names are on the page and in the run's log; #709 (identified only): the most severe
             # one's cause in plain words follows -- the report's id already travels in Reports[] (framework 8.16)
             if (-not $anon) {
                 $runArgs.ErrorMessage = ('{0} of {1} Risk Analysis report(s) are not complete in this run -- the run''s page lists them' -f $incN.Incomplete, $incN.Expected)
                 $head = ''
-                try { if ($RunContext.PSObject.Properties['ReportCauses'] -and $RunContext.ReportCauses -and (Get-Command -Name Get-SIReportCauseHeadline -ErrorAction SilentlyContinue)) { $head = Get-SIReportCauseHeadline -Facts @($RunContext.ReportCauses) } } catch { $head = '' }
+                try { if ($RunContext.PSObject.Properties['ReportCauses'] -and $RunContext.ReportCauses -and (Get-Command -Name Get-SIReportCauseHeadline -ErrorAction SilentlyContinue)) { $head = Get-SIReportCauseHeadline -Facts @($RunContext.ReportCauses) -HoldFields:$headHold } } catch { $head = '' }
                 if ($head) { $runArgs.ErrorMessage += ('. First cause: {0}' -f $head) }
+                if ($headCode) { $runArgs.ErrorMessage = '{0}: {1}' -f $headCode, [string]$runArgs.ErrorMessage }
             }
         }
         # 2026-11-20 (Invardia run-monitor alignment gaps, framework 8.16: "every product warning needs a stable code"): a run
         # fault SecurityInsight words itself (Get-SIRunFaultRules) carries its catalogue code -- as a Reports[] item (below)
         # and, identified, in front of the text (Invardia takes the first code in the text before the items' codes, so a run
         # whose items carry other codes still has ONE stable code). Not for a run whose code is already known (FailureCode)
-        # nor for a Risk Analysis run with reports not complete (its reports' items are its codes). Never fatal.
+        # nor for a Risk Analysis run with reports not complete (#1664: its first cause report's code is in front, above). Never fatal.
         # 3.1.83: a run whose code is already known (FailureCode) is still read by the rules -- a fault they know is a SECOND
         # item after the known one (deduplicated below), but never put in front of the text: the known code stays the run's
         # one stable code (Invardia takes the first code in the text).
@@ -1496,6 +1512,8 @@ function Send-SITelemetryRunEnd {
         $sok = @(Get-SITelemetryStepsOk -RunContext $RunContext -ExitReason $exit -FailedStep $(if ($runArgs.ContainsKey('FailedStep')) { [string]$runArgs.FailedStep } else { '' }))
         if ($sok.Count) { $runArgs.StepsOk = [string[]]$sok }
         $runRec = New-SITelemetryRunRecord @runArgs
+        # #1664 / review B S2: the run's own Code (Invardia's noCodeGap reads it) -- the code only, never text, in both modes
+        if ($headCode) { $runRec | Add-Member -NotePropertyName 'Code' -NotePropertyValue $headCode -Force }
         # #709 / framework 8.16: every report that failed, did not apply or deviated, with its code and cause (Risk Analysis
         # puts the facts on its run context as ReportCauses). Built here, never fatal: nothing = no Reports.
         $causeItems = @()

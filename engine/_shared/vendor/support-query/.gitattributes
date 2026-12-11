@@ -1,0 +1,2 @@
+# PRIVATE-SUPPORT-READ-1: Invardia's shared helper, vendored BYTE FOR BYTE (SHA256SUMS.txt is checked by tests/pester/SIv3-SupportQueryVendor.Tests.ps1) -- never convert line ends
+* -text

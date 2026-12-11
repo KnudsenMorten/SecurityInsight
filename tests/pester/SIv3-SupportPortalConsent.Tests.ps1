@@ -42,8 +42,40 @@ Describe 'the call to Invardia' {
         $null = Invoke-SISupportPortalConsent -Get $get -Sql $db.Invoke -InstallKey ' key-1 '
         $seen.Uri | Should -Be 'https://invardia.com/api/support/consent'
         $seen.H['X-Invardia-Install-Key'] | Should -Be 'key-1'
+        # #1637: the SHIPPED list names Invardia only; a test host is put on it HERE, in the test, never in shipped code
+        @($script:SISupportPortalConsent.AllowedBases) | Should -Be @('https://invardia.com')
         $null = Invoke-SISupportPortalConsent -Get $get -Sql $db.Invoke -InstallKey 'k' -BaseUrl 'https://test.example/'
-        $seen.Uri | Should -Be 'https://test.example/api/support/consent'
+        $seen.Uri | Should -Be 'https://invardia.com/api/support/consent' -Because 'not on the shipped list'
+        $shipped = $script:SISupportPortalConsent.AllowedBases
+        $script:SISupportPortalConsent.AllowedBases = @('https://invardia.com', 'https://test.example')
+        try {
+            $null = Invoke-SISupportPortalConsent -Get $get -Sql $db.Invoke -InstallKey 'k' -BaseUrl 'https://test.example/'
+            $seen.Uri | Should -Be 'https://test.example/api/support/consent'
+            # ONLY a base on the list (exact match); anything else is ignored and Invardia's own is used
+            foreach ($bad in 'https://evil.example', 'http://invardia.com', 'https://invardia.com.evil.io', 'https://test.example/x', 'https://TEST.example') {
+                $null = Invoke-SISupportPortalConsent -Get $get -Sql $db.Invoke -InstallKey 'k' -BaseUrl $bad
+                $seen.Uri | Should -Be 'https://invardia.com/api/support/consent' -Because $bad
+            }
+        } finally { $script:SISupportPortalConsent.AllowedBases = $shipped }
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-SupportPortalConsent.ps1')) | Should -Not -Match 'test\.example'
+    }
+    It '#1637: the answer''s environment id, Support app and level are handed on (the support query pins them)' {
+        $db = New-FakePro
+        $get = { [pscustomobject]@{ environmentId = 'DDDDDDDD-0000-0000-0000-00000000000D'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = 'troubleshoot'; appId = '3f2504e0-4f89-41d3-9a0c-0305e82c3301' } } }
+        $r = Invoke-SISupportPortalConsent -Get $get -Sql $db.Invoke -InstallKey 'k'
+        $r.EnvironmentId | Should -Be 'dddddddd-0000-0000-0000-00000000000d'
+        $r.AppId | Should -Be $script:App
+        $r.AnswerLevel | Should -Be 'troubleshoot'
+        $n = Invoke-SISupportPortalConsent -Get (Answer 'none') -Sql $db.Invoke -InstallKey 'k'
+        $n.EnvironmentId | Should -Be '' -Because 'e is not an environment id'
+        $n.AnswerLevel | Should -Be 'none'
+        (Invoke-SISupportPortalConsent -Get { throw '401' } -Sql $db.Invoke -InstallKey 'k').AnswerLevel | Should -Be '' -Because 'not read = no level from Invardia'
+        # N1: a key sent EXPLICITLY empty is a clear; a key not sent is not
+        $r.AppIdCleared | Should -BeFalse; $r.EnvironmentIdCleared | Should -BeFalse
+        $e = Invoke-SISupportPortalConsent -Get { [pscustomobject]@{ environmentId = ''; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = 'troubleshoot'; appId = $null } } } -Sql $db.Invoke -InstallKey 'k'
+        $e.AppIdCleared | Should -BeTrue; $e.EnvironmentIdCleared | Should -BeTrue; $e.AppId | Should -Be ''
+        $k = Invoke-SISupportPortalConsent -Get { [pscustomobject]@{ product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = 'troubleshoot' } } } -Sql $db.Invoke -InstallKey 'k'
+        $k.AppIdCleared | Should -BeFalse; $k.EnvironmentIdCleared | Should -BeFalse
     }
     It 'no install key, Invardia unreachable, or an answer without supportConsent: NOTHING is changed (the last level stays)' {
         $db = New-FakePro -Level 'setup' -By 'Invardia portal' -AppId $script:App

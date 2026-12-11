@@ -40,6 +40,8 @@ function Get-SIJobTriggerDecision {
     if ($age -gt ($MaxAgeHours * 60)) { return @{ Ok = $false; Outcome = 'expired'; Why = ('asked {0} h ago -- older than {1} h, not applied late; ask again on Operations > Jobs' -f [Math]::Floor($age / 60), $MaxAgeHours) } }
     if ($job -notmatch '^caj-si-[a-z0-9\-]{1,56}$') { return @{ Ok = $false; Outcome = 'refused'; Why = ('{0} is not a SecurityInsight job name' -f $job) } }
     if (@($Installed) -notcontains $job) { return @{ Ok = $false; Outcome = 'refused'; Why = ('{0} is not one of this install''s jobs' -f $job) } }
+    # #1637: caj-si-support-query is started by its own queue only -- no trigger change ever applies to it
+    if ($job -eq 'caj-si-support-query') { return @{ Ok = $false; Outcome = 'refused'; Why = 'caj-si-support-query is started by its own queue only -- its trigger is never changed' } }
     if ($act -notin 'to-manual', 'to-schedule') { return @{ Ok = $false; Outcome = 'refused'; Why = ('{0} is not a trigger change' -f $act) } }
     if ($cron -and $cron -notmatch '^[0-9*/,\-]{1,40}( [0-9*/,\-]{1,40}){4}$') { return @{ Ok = $false; Outcome = 'refused'; Why = ('''{0}'' is not a 5-field cron expression' -f $cron) } }
     @{ Ok = $true; Outcome = ''; Why = '' }

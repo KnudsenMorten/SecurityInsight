@@ -22,8 +22,13 @@ export const WHATS_NEW_TYPES = Object.freeze({ feature: 'Feature update', 'fix-o
 export const WHATS_NEW_NONE = 'None in this version.';
 export const WHATS_NEW_EMPTY = 'Nothing is published yet.';
 export const WHATS_NEW_VERSION = /^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]{1,30})?$/;
+/** WHATSNEW-IMAGE-LABEL-1 (CODE-VERSION-THREE-PART-1 / IMAGE-LABEL-1: a person never reads a four-part version): an image-only
+ *  release's file may carry `imageLabel` - Microsoft's name of the image update, e.g. "Microsoft .NET 10.0.16 base images
+ *  (2026-12-10)" - at most this many characters after cleaning. Every heading / label shows it INSTEAD of the version. */
+export const WHATS_NEW_IMAGE_LABEL_MAX = 120;
+const FOUR_PART = /^\d+\.\d+\.\d+\.\d+$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const TOP_KEYS = ['$schema', 'version', 'date', 'type', 'summary', 'new', 'fixes'];
+const TOP_KEYS = ['$schema', 'version', 'date', 'type', 'summary', 'new', 'fixes', 'imageLabel'];
 const ITEM_KEYS = ['title', 'text', 'action'];
 // point 3 / point 5: no commit hash, no ticket number (a hash = 7-40 hex with at least one digit and one letter, so a plain
 // word like "defaced" or a date like 20261113 is not one)
@@ -34,6 +39,15 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const filled = (v) => typeof v === 'string' && v.trim().length > 0;
 const words = (s) => s.trim().split(/\s+/).filter(Boolean).length;
 const oneLine = (s) => String(s).replace(/\s+/g, ' ').trim();
+// the same cleaning as core imageonly.ts parseImageLabel: format / bidi characters out, control characters to a space, folded
+const cleanLabel = (s) => String(s).replace(/\p{Cf}+/gu, '').replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+/** The file's imageLabel as a person reads it (cleaned, capped at WHATS_NEW_IMAGE_LABEL_MAX), or null when it has none. */
+export function whatsNewImageLabel(f) {
+  if (!isObj(f) || typeof f.imageLabel !== 'string') return null;
+  const s = cleanLabel(f.imageLabel).slice(0, WHATS_NEW_IMAGE_LABEL_MAX).trim();
+  return s || null;
+}
 
 /** Release versions compared part by part (digits as numbers, any length; other parts as text). -1 / 0 / 1. The same
  *  order as tools/ops/InvardiaHandover.psm1 Compare-HandoverVersion and the PowerShell renderer. */
@@ -64,6 +78,12 @@ export function checkWhatsNewFile(raw) {
   if (!filled(raw.type)) p.push("'type' is missing");
   else if (!Object.hasOwn(WHATS_NEW_TYPES, raw.type)) p.push(`'type' '${raw.type}' is not fix-only, feature or security`);
   if (!filled(raw.summary)) p.push("'summary' is missing");
+  if (raw.imageLabel !== undefined) {
+    if (typeof raw.imageLabel !== 'string') p.push("'imageLabel' is not a text");
+    else if (cleanLabel(raw.imageLabel).length > WHATS_NEW_IMAGE_LABEL_MAX) p.push(`'imageLabel' is longer than ${WHATS_NEW_IMAGE_LABEL_MAX} characters`);
+    // only an image-only patch (four-part version) may carry it: a three-part release never hides its version behind a label
+    if (!(typeof raw.version === 'string' && FOUR_PART.test(raw.version))) p.push("'imageLabel' is only for an image-only release (a four-part version like 3.1.88.1)");
+  }
   for (const sec of ['new', 'fixes']) {
     const list = raw[sec];
     if (!Array.isArray(list)) { p.push(`'${sec}' is missing or not a list`); continue; }
@@ -91,6 +111,7 @@ export function whatsNewStyleProblems(raw) {
     if (TICKET.test(s)) p.push(`${where}: names a ticket number ('${s.match(TICKET)[0]}')`);
   };
   scan('summary', raw.summary);
+  scan('imageLabel', raw.imageLabel);
   for (const sec of ['new', 'fixes']) {
     const list = Array.isArray(raw[sec]) ? raw[sec] : [];
     if (list.length > L.itemsPerSection) p.push(`'${sec}' has ${list.length} items - at most ${L.itemsPerSection}; group the smaller ones ("Smaller fixes: ...")`);
@@ -122,7 +143,9 @@ export function whatsNewCard(f) {
   const items = (l) => (Array.isArray(l) ? l : []).filter(isObj).map((it) => ({ title: oneLine(it.title ?? ''), text: oneLine(it.text ?? ''), ...(filled(it.action) ? { action: oneLine(it.action) } : {}) }));
   const added = items(f.new), fixes = items(f.fixes);
   return {
-    version: String(f.version), date: String(f.date), type: String(f.type), typeLabel: WHATS_NEW_TYPES[f.type] ?? String(f.type),
+    // label: what a person reads as the card's version - the imageLabel of an image-only release, else the version
+    // (only a four-part version takes a label, also for a file that never passed checkWhatsNewFile)
+    version: String(f.version), label: (FOUR_PART.test(String(f.version)) ? whatsNewImageLabel(f) : null) ?? String(f.version), date: String(f.date), type: String(f.type), typeLabel: WHATS_NEW_TYPES[f.type] ?? String(f.type),
     summary: oneLine(f.summary ?? ''),
     actions: [...added, ...fixes].filter((it) => it.action).map((it) => it.action),
     new: added, fixes,
@@ -143,7 +166,7 @@ export function whatsNewHtml(files, opts = {}) {
   const cards = sorted.map((f, i) => {
     const c = whatsNewCard(f);
     return `<details class="wn-card"${i === 0 ? ' open' : ''}>`
-      + `<summary class="wn-head"><span class="wn-line"><span class="wn-version">${esc(c.version)}</span> · <span class="wn-date">${esc(c.date)}</span> · <span class="wn-type wn-type-${esc(c.type)}">${esc(c.typeLabel)}</span></span>`
+      + `<summary class="wn-head"><span class="wn-line"><span class="wn-version">${esc(c.label)}</span> · <span class="wn-date">${esc(c.date)}</span> · <span class="wn-type wn-type-${esc(c.type)}">${esc(c.typeLabel)}</span></span>`
       + `<span class="wn-summary">${esc(c.summary)}</span></summary>`
       + `<div class="wn-body">${c.actions.map((a) => `<p class="wn-action"><strong>Action needed:</strong> ${esc(a)}</p>`).join('')}`
       + `${section('New features', c.new)}${section('Fixes', c.fixes)}</div></details>`;

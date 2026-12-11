@@ -83,11 +83,16 @@ public static class LicenceDimension
         var how = " Ask Invardia for a higher limit or Pro Enterprise." + InstalledLicence.LicenceRoute;
         if (n > c)
             return new(dim, text, c, n, pct, pct > AlarmAbove ? LicenceUsage.Alarm : LicenceUsage.Over,
-                covers + "; SecurityInsight sees " + Fmt.Int(n) + " -- " + Fmt.Int(n - c) + " above the limit." + goesOn + how);
+                covers + "; " + Managed(n) + " were seen in the last 30 days -- " + Fmt.Int(n - c) + " above the limit." + goesOn + how);
         if (pct >= WarnFrom)
-            return new(dim, text, c, n, pct, LicenceUsage.Near, covers + "; " + Fmt.Int(n) + " are in use (" + Percent(pct) + ")." + goesOn + how);
-        return new(dim, text, c, n, pct, LicenceUsage.Ok, covers + "; " + Fmt.Int(n) + " are in use (" + Percent(pct) + ").");
+            return new(dim, text, c, n, pct, LicenceUsage.Near, covers + "; " + Managed(n) + " " + (n == 1 ? "is" : "are") + " in use (" + Percent(pct) + ")." + goesOn + how);
+        return new(dim, text, c, n, pct, LicenceUsage.Ok, covers + "; " + Managed(n) + " " + (n == 1 ? "is" : "are") + " in use (" + Percent(pct) + ").");
     }
+
+    /// #1652: which devices a licence counts, in plain words (the Licence card says it under the device use).
+    public const string WhatCounts = "A device counts when Defender for Endpoint, Intune or Microsoft Entra (joined or hybrid joined) manages it and it was seen in the last 30 days. Devices Defender only discovered on the network, IoT and network devices, and printers never count.";
+
+    private static string Managed(long n) => Fmt.Int(n) + " managed device" + (n == 1 ? "" : "s");
 
     private static string Percent(double p) => Fmt.Num(Math.Floor(p * 100), 0) + " %";
 }
@@ -103,9 +108,13 @@ public sealed record LicenceUsage(string Dimension, string DimensionText, int? C
 
 /// <summary>
 /// The licence's dimension and the devices SecurityInsight sees, for the header, the banner, Get Started and the Licence
-/// card. The devices are the CIs of class device that are not retired (sidata.Ci) -- counted only for a Business licence
-/// with a device limit. Kept for five minutes (the licence is verified nightly, the CIs change with a data sync). Never
-/// fails a page: what cannot be read is no usage.
+/// card. #1652 (owner 2026-12-09: "Only managed devices: onboarded to Defender or managed by Intune/Entra, seen in the last 30
+/// days"): the devices are the rows of sidata.vLicensedDevice -- THE ONE RULE, made by sql/si-data-schema.sql and counted the
+/// same way by the heartbeat's devices key and the endpoint run's licence line (Get-SIDeviceCountSql, a test holds the two
+/// texts equal). Counted only for a Business licence with a device limit; no view (before the update's schema) = no count,
+/// never another rule. The view reads the published copy itself, so the statement names no table the published-copy rewrite
+/// changes. Kept for five minutes (the licence is verified nightly, the CIs change with a data sync). Never fails a page:
+/// what cannot be read is no usage.
 /// </summary>
 public interface ILicenceUsageSource
 {
@@ -116,7 +125,7 @@ public interface ILicenceUsageSource
 public sealed class LicenceUsageReader(InstalledLicenceReader licence, ISqlExecutor sql, IMemoryCache cache, ILogger<LicenceUsageReader> log) : ILicenceUsageSource
 {
     public const string DevicesSql = """
-IF OBJECT_ID(N'sidata.Ci') IS NOT NULL SELECT COUNT_BIG(*) AS Devices FROM sidata.Ci WHERE Class = N'device' AND (Lifecycle IS NULL OR Lifecycle <> N'retired');
+IF OBJECT_ID(N'sidata.vLicensedDevice') IS NOT NULL SELECT COUNT_BIG(*) AS Devices FROM sidata.vLicensedDevice;
 """;
     private const string Key = "si-licence-usage";
 

@@ -19,6 +19,8 @@
          Moved to the .NET 10 servicing line with the move to net10.0. -->
     <PackageReference Include="System.Security.Cryptography.Xml" Version="10.0.15" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.15" />
+    <!-- CVE-2026-128145: Microsoft.IdentityModel.Tokens 8.23.0 brings Microsoft.Bcl.Cryptography 10.0.2; pinned to the fixed 10.0.16 -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>

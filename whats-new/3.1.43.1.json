@@ -2,6 +2,7 @@
   "version": "3.1.43.1",
   "date": "2026-11-23",
   "type": "security",
+  "imageLabel": "Microsoft .NET 10.0.15 base images (2026-11-23)",
   "summary": "Security update of the base images.",
   "new": [],
   "fixes": [

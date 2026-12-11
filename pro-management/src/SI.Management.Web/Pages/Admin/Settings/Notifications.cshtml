@@ -20,7 +20,7 @@
         <form method="post" asp-page-handler="Add" class="inline-form" data-add-form>
             <input type="hidden" name="Version" value="@st.Version" />
             <label for="add-address">Mail address</label>
-            <input id="add-address" name="Address" type="email" required maxlength="254" autocomplete="off" />
+            <input id="add-address" name="Address" type="email" required maxlength="254" autocomplete="off" data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" />
             <label for="add-audience">Audience</label>
             <select id="add-audience" name="Audience">
                 @foreach (var a in MailAudience.All) { <option value="@a">@MailAudience.Label(a)</option> }

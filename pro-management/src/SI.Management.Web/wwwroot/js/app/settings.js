@@ -3,6 +3,7 @@
 // chips for lists, and a Save per card that answers in place -- green when saved, red with the reason when not.
 // Without this script every category is shown, a list is one item per line and Save reloads the page.
 import { toast, confirmDialog, refusalOf } from "./ui.js";
+import { initPersonPick } from "./access-picker.js";
 
 var KEY = "siSettingsCat";
 var MAIL = /^[^@\s<>,;"]+@[^@\s<>,;"]+\.[^@\s<>,;"]+$/;
@@ -122,7 +123,8 @@ export function initChips(host) {
         x.addEventListener("click", function () { items.splice(i, 1); sync(); render(); input.focus(); });
         chip.appendChild(x);
       }
-      box.insertBefore(chip, disabled ? null : input);
+      // the chips go before the typing box (#1658: or before the person picker that holds it)
+      box.insertBefore(chip, disabled ? null : (input.parentNode === box ? input : input.parentNode));
     });
   }
   function add(text) {
@@ -134,6 +136,8 @@ export function initChips(host) {
   }
   if (!disabled) {
     input.addEventListener("keydown", function (e) {
+      // #1658: Enter on a person highlighted in the picker's list picks that person (the picker adds the chip)
+      if (e.key === "Enter" && input.getAttribute("aria-expanded") === "true" && input.hasAttribute("aria-activedescendant")) { return; }
       if (e.key === "Enter" || e.key === "," || e.key === ";" || (e.key === "Tab" && input.value.trim())) {
         if (input.value.trim()) { e.preventDefault(); add(input.value); input.value = ""; }
         else if (e.key === "Enter") { e.preventDefault(); }
@@ -149,6 +153,14 @@ export function initChips(host) {
     input.addEventListener("blur", function () { if (input.value.trim()) { add(input.value); input.value = ""; } });
     box.appendChild(input);
     box.addEventListener("click", function (e) { if (e.target === box) { input.focus(); } });
+    // #1658 (WIZARD-1): a mail list finds people and groups by name -- the person picker; picking adds the address
+    var searchUrl = host.getAttribute("data-search-url");
+    if (mail && searchUrl) {
+      input.setAttribute("data-person-pick", "mail");
+      input.setAttribute("data-search-url", searchUrl);
+      input.placeholder = "Type a name or an address";
+      initPersonPick(input, { onPick: function (p) { add(p.mail); input.value = ""; input.focus(); } });
+    }
   }
   area.hidden = true;
   host.appendChild(box);

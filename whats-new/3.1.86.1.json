@@ -2,6 +2,7 @@
   "version": "3.1.86.1",
   "date": "2026-12-08",
   "type": "security",
+  "imageLabel": "Microsoft .NET 10.0.16 base images (2026-12-08)",
   "summary": "Microsoft .NET 10.0.16 for every installation.",
   "new": [],
   "fixes": [

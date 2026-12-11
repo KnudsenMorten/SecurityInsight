@@ -1124,6 +1124,56 @@
     "since": null
   },
   {
+    "code": "si-upd-0807",
+    "title": "The installation's resource group has no owner tag, and no owner is recorded",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "The resource group of this SecurityInsight installation has no owner tag, and no other resource of the installation names an owner. SecurityInsight never guesses a person, so the tag stays empty. Add the owner tag to the resource group yourself if you want it filled; SecurityInsight keeps the value you set.",
+    "internalNote": "#1296 (Invardia NAM-01 rg-tags-missing, ruling 2026-12-09, task ab638ef4): the updater (setup/_shared/SI-RgTags.ps1 Invoke-SIRgTagConverge, every update run) sets every missing resource-group tag with the guided installer's value and reads it back. The owner comes only from the owner tag of the install's OWN other resources (tagged product si / purpose SecurityInsight; exactly one distinct value); none or several = left missing, a WARNING line in the update's log, and cfg.InstallState 'RgOwnerTag' (state missing) -- the hourly heartbeat's Warnings carry this code while that state holds (the update's own run result stays success). Never the Activity Log, never a person's name from anywhere else. Warning only: nothing is held.",
+    "whoActs": "nobody",
+    "priority": "P4",
+    "opensTicket": false,
+    "action": "none",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Nothing to fix in SecurityInsight. The owner of the installation may add the owner tag to its resource group; the updater never changes a tag that has a value."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0808",
+    "title": "The support query job was changed outside SecurityInsight",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "The job that answers your support partner's read requests (caj-si-support-query) was changed, or started with other settings, by someone other than SecurityInsight. SecurityInsight has set it back. If you did not make the change, check who may change the jobs in your SecurityInsight resource group.",
+    "internalNote": "cfg.SupportQueryInstall DriftJson state 'changed' (a table the engine may not write) (checked by the updater within 3 days): the updater's compare of caj-si-support-query with what it writes (image repository, command, env, containers, init containers, volumes, trigger, identity, registry, secrets) or of its recent executions with the job (a start override) found a difference; the updater wrote the job back. Framework PRIVATE-SUPPORT-READ-1, SI #1637. A principal with jobs/write on the resource group (the engine identity holds Container Apps Jobs Contributor) can make such a change; the read identity's SQL rights stay the real limit.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the updater's log line 'support query: ... differs from what SecurityInsight wrote' and the job's Activity log in the customer's resource group: who changed caj-si-support-query, or started it with an override. Ask the customer whether the change was theirs."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
     "code": "si-perm-1001",
     "title": "SecurityInsight's identity is missing a Microsoft Graph permission",
     "causeClass": "permission",

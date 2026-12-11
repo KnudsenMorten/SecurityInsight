@@ -506,11 +506,13 @@ try {
         # Capture asset count from Discover stage for the End heartbeat.
         if ($s -eq 'Discover' -and $result.PSObject.Properties['AssetCount']) {
             $assetCount = [int]$result.AssetCount
-            # #474: a Pro Business licence's device limit, counted where the devices are discovered. A warning, never a
+            # #474: a Pro Business licence's device limit, checked where the devices are discovered. A warning, never a
             # stop: every device is collected (SI-LicenceLimit.ps1). The END record carries the message when the limit is reached.
+            # #1652: the devices checked are THE ONE RULE's (sidata.vLicensedDevice: managed, seen in the last 30 days) -- the
+            # licence banner's and the heartbeat's number -- never the run's own discovered assets.
             if ($Engine -eq 'endpoint') {
                 if (-not (Get-Command -Name Invoke-SILicenceLimitCheck -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../_shared/SI-LicenceLimit.ps1') }
-                $__lic = Invoke-SILicenceLimitCheck -Engine $Engine -DeviceCount $assetCount
+                $__lic = Invoke-SILicenceLimitCheck -Engine $Engine
                 if ($__lic -and $__lic.State -in 'near', 'over', 'alarm') { $global:SI_LicenceLimitNote = [string]$__lic.Message } else { $global:SI_LicenceLimitNote = $null }
             }
         }

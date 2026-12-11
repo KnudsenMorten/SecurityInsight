@@ -115,7 +115,7 @@
                         {
                             <div class="gs-inline" data-gs-testmail>
                                 <label for="gs-testto">Send a test mail to</label>
-                                <input id="gs-testto" type="email" name="TestTo" value="@Model.TestTo" autocomplete="off" />
+                                <input id="gs-testto" type="email" name="TestTo" value="@Model.TestTo" autocomplete="off" data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" />
                                 <button type="submit" class="secondary" name="__action" value="testmail" data-gs-test>Save and send a test mail</button>
                             </div>
                         }

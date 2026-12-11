@@ -34,6 +34,32 @@ if (-not (Get-Command -Name 'Write-SIDataLoadRows' -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $__bulk) { . $__bulk }
 }
 
+# #1670 what the seam's closure takes as VALUES, loaded at this file's own scope (a load inside New-SIDataSqlInvoke lived only
+# in that function's scope: the beat's own calls by name found nothing once it had returned, and no beat was ever made in a
+# job) -- the named wait beat (#1310), the step progress mark's SQL, and the SQL pacing's distress note (a job that loads only
+# this file noted no statement timeout)
+if (-not (Get-Command -Name 'Start-SIWaitBeat' -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'SI-WaitBeat.ps1') }
+if (-not (Get-Command -Name 'Get-SIStepProgressMarkSql' -ErrorAction SilentlyContinue)) { $__sisp = Join-Path (Split-Path -Parent $PSScriptRoot) 'SI-StepPhase.ps1'; if (Test-Path -LiteralPath $__sisp) { . $__sisp } }
+if (-not (Get-Command -Name 'Write-SISqlPacingDistress' -ErrorAction SilentlyContinue)) { $__sipc = Join-Path $PSScriptRoot 'SI-SqlPacing.ps1'; if (Test-Path -LiteralPath $__sipc) { . $__sipc } }
+
+function Get-SIDataSqlBeatMarkTarget {
+    <#
+        #1670 (b): where a long call's wait beat moves this execution's progress mark (cfg.StepProgress, on the SETTINGS
+        database) -- for EVERY real seam, whichever database it opens (the data sync's data database included). The
+        connection string of the settings database (-SettingsServer / -SettingsDatabase, default the run's
+        SI_ProSqlServer / SI_ProSqlDatabase), or '' when there is none, its host is not Azure SQL, its name is not a name, or
+        the seam is a test's own connection (-TestConnection). PURE over its inputs. Never throws.
+    #>
+    param([string]$SettingsServer = [string]$global:SI_ProSqlServer, [string]$SettingsDatabase = [string]$global:SI_ProSqlDatabase, [switch]$TestConnection)
+    try {
+        if ($TestConnection -or -not "$SettingsServer".Trim() -or -not "$SettingsDatabase".Trim()) { return '' }
+        if (-not (Get-Command -Name New-SISqlConnectionString -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'SI-OutboundTrust.ps1')) }
+        if (Test-SIAzureSqlHost -Server $SettingsServer) { return '' }
+        if (Test-SISqlDatabaseName -Database $SettingsDatabase) { return '' }
+        [string](New-SISqlConnectionString -Server $SettingsServer -Database $SettingsDatabase)
+    } catch { '' }
+}
+
 function New-SIDataSqlInvoke {
     <# The default -Invoke: a connection per call, Entra token (managed identity in a container, else certificate). #>
     param(
@@ -94,11 +120,15 @@ function New-SIDataSqlInvoke {
     $sleepFn = if ($Sleep) { $Sleep } else { { param($s) Start-Sleep -Seconds $s } }
     $connectFn = $Connect
     # #1310 (framework 8.18): one call that runs long says what it waits on (SI-WaitBeat.ps1), as values for the closure.
-    # The beat moves this execution's progress mark only on the settings database (where cfg.StepProgress lives), and only
-    # on a real connection (a test's own -Connect has none to give it).
+    # #1670: EVERYTHING the beat needs is resolved HERE, as values -- the compiled beat type and the mark's SQL -- so the beat
+    # never looks a function up by name when the call runs (it found none in a job: SI-WaitBeat.ps1 was loaded in this
+    # function's scope only, and no [wait] line was ever written). The mark goes to the SETTINGS database (cfg.StepProgress)
+    # for every real seam, the data database's included (Get-SIDataSqlBeatMarkTarget); a test's own -Connect has none.
     if (-not (Get-Command -Name 'Start-SIWaitBeat' -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'SI-WaitBeat.ps1') }
     $beatStart = ${function:Start-SIWaitBeat}; $beatStop = ${function:Stop-SIWaitBeat}; $beatWhat = ${function:Get-SIWaitBeatWhat}
-    $beatMarks = (-not $Connect) -and [string]$global:SI_ProSqlServer -eq $Server -and [string]$global:SI_ProSqlDatabase -eq $Database
+    $beatType = $null; try { $beatType = Get-SIWaitBeatType } catch { $beatType = $null }
+    $beatMarkSql = ''; if (Get-Command -Name 'Get-SIStepProgressMarkSql' -ErrorAction SilentlyContinue) { $beatMarkSql = [string](Get-SIStepProgressMarkSql) }
+    $beatMarkCs = Get-SIDataSqlBeatMarkTarget -TestConnection:([bool]$Connect)
     # #738: what a reader on ANOTHER thread needs to make the same connection (Risk Analysis reads its next page while it
     # posts the current one): the connection string and a current token -- values, never this script block
     $connInfo = {
@@ -117,6 +147,12 @@ function New-SIDataSqlInvoke {
         $callTimeout = $timeout
         if ($p -is [System.Collections.IDictionary] -and $p.Contains('SICommandTimeoutSec')) {
             $callTimeout = [int]$p['SICommandTimeoutSec']; $q = @{}; foreach ($k in @($p.Keys)) { if ($k -ne 'SICommandTimeoutSec') { $q[$k] = $p[$k] } }; $p = $q
+        }
+        # #1670 (c) a call that is no wait (a session that only HOLDS a lock while other calls of the seam do the work, each with
+        # its own beat) says so in -p SIWaitBeat = 'off' (never sent as a parameter): no beat of its own
+        $beatOff = $false
+        if ($p -is [System.Collections.IDictionary] -and $p.Contains('SIWaitBeat')) {
+            $beatOff = ([string]$p['SIWaitBeat'] -eq 'off'); $q = @{}; foreach ($k in @($p.Keys)) { if ($k -ne 'SIWaitBeat') { $q[$k] = $p[$k] } }; $p = $q
         }
         # THE OPEN is retried (the shared Open-SISqlConnectionRetry, SI-SqlRetry.ps1): a failover, a serverless resume, a busy
         # database or a client timeout -- with a fresh token each time (the sweep of 2026-10-22: one 40613 here failed the
@@ -213,12 +249,15 @@ function New-SIDataSqlInvoke {
         $try = 0
         # #1310: the named wait beat of THIS call -- made now, ended in the finally below (it never outlives the call)
         $__wb = $null
-        try {
-            $__wbArgs = @{ What = (& $beatWhat -Database $db -Mode $mode -Sql $sql) }
-            if ($global:SI_WaitBeatEveryMs -is [int] -and [int]$global:SI_WaitBeatEveryMs -gt 0) { $__wbArgs['FirstMs'] = [int]$global:SI_WaitBeatEveryMs; $__wbArgs['EveryMs'] = [int]$global:SI_WaitBeatEveryMs }   # tests only
-            if ($beatMarks -and $tokenCache.Token) { $__wbArgs['ConnectionString'] = $csText; $__wbArgs['AccessToken'] = [string]$tokenCache.Token }
-            $__wb = & $beatStart @__wbArgs
-        } catch { $__wb = $null }
+        if (-not $beatOff -and $null -ne $beatType) {
+            try {
+                $__wbArgs = @{ What = (& $beatWhat -Database $db -Mode $mode -Sql $sql); BeatType = $beatType; MarkSql = $beatMarkSql }
+                if ($global:SI_WaitBeatEveryMs -is [int] -and [int]$global:SI_WaitBeatEveryMs -gt 0) { $__wbArgs['FirstMs'] = [int]$global:SI_WaitBeatEveryMs; $__wbArgs['EveryMs'] = [int]$global:SI_WaitBeatEveryMs }   # tests only
+                # the mark: the settings database, with this seam's token (taken now, so the first call of a seam marks too)
+                if ($beatMarkCs) { $__mt = ''; try { $__mt = [string](& $tok $false) } catch { $__mt = '' }; if ($__mt) { $__wbArgs['ConnectionString'] = $beatMarkCs; $__wbArgs['AccessToken'] = $__mt } }
+                $__wb = & $beatStart @__wbArgs
+            } catch { $__wb = $null }
+        }
         try {
         while ($true) {
             try { & $attemptOnce; break }
@@ -4430,11 +4469,14 @@ function Invoke-SIDataRetireRangesWide {
            elseif ($null -ne $r -and $r.PSObject.Properties[$n]) { $v = $r.$n }
            if ($v -is [System.DBNull]) { $null } else { $v } }
     while ($true) {
-        $shrink = $false; $st = ''; $calm = -not $paced
+        # #1666 -Pace.CalmOnlyRead (the clean-up while a run goes): widen ONLY on a calm verdict from a load that was READ --
+        # pacing off or a load that cannot be read never widens (the wave stays at one range)
+        $needRead = [bool]$Pace['CalmOnlyRead']
+        $shrink = $false; $st = ''; $calm = (-not $paced) -and -not $needRead
         if ($paced) {
             $pc = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Housekeeping -DeadlineUtc $DeadlineUtc
             $st = [string]$pc.State
-            $calm = ($st -eq 'off') -or ($pc.PSObject.Properties['Calm'] -and [bool]$pc.Calm)
+            $calm = (($st -eq 'off') -and -not $needRead) -or ($pc.PSObject.Properties['Calm'] -and [bool]$pc.Calm)
             if ($pc.Shrink) { $shrink = $true; $size = [Math]::Max(1L, [long][Math]::Floor($size / 2)); $Pace['Width'] = [Math]::Max(1, [int]$Pace['Width'] - 1); $Pace['HeldBack'] = $true }
             if ($pc.PSObject.Properties['Deadline'] -and $pc.Deadline) { break }
         }
@@ -4465,7 +4507,12 @@ function Invoke-SIDataRetireRangesWide {
                 # a range held up on a lock is cancelled before the wake-up's end (half of what is left, at least the watch's
                 # own minute), filled again once, then the wave fails and the rest goes one range at a time
                 $leftS = if ($DeadlineUtc -eq [datetime]::MaxValue) { 900.0 } else { ($DeadlineUtc - [datetime]::UtcNow).TotalSeconds }
-                $res = Invoke-SIDataParallelRanges -ConnectionInfo $ci -Sql $ssql -CollectionId ([long]$CollectionId) -Ranges $wave.ToArray() -Params @{ MarkedBefore = $mbText } -Log $log -StallSeconds ([int][Math]::Max(60, $leftS / 2)) -What 'the clean-up of old data' -Watch 'clean-up watch'
+                # #1666 -Pace.StallSeconds (the clean-up while a run goes: 60): the watchdog cancels a range that makes no progress
+                # (held up on a lock) after it. It does NOT bound a range that is working: a range's size follows its measured time
+                # (aim SIDataRetireAimMs, 5 s) -- a wave normally ends in seconds, but one range can run longer when the database
+                # slows. A data sync that starts during a wave waits for that wave to end (no new wave starts once it runs).
+                $stallS = if ($Pace.ContainsKey('StallSeconds') -and [int]$Pace['StallSeconds'] -gt 0) { [int]$Pace['StallSeconds'] } else { [int][Math]::Max(60, $leftS / 2) }
+                $res = Invoke-SIDataParallelRanges -ConnectionInfo $ci -Sql $ssql -CollectionId ([long]$CollectionId) -Ranges $wave.ToArray() -Params @{ MarkedBefore = $mbText } -Log $log -StallSeconds $stallS -What 'the clean-up of old data' -Watch 'clean-up watch'
                 foreach ($x in @($res)) { if ($null -eq $x) { continue }; if ([long]$x.N -lt 0) { $bad = $true } else { $n += [long]$x.N }; if ([long]$x.Ms -gt $ms) { $ms = [long]$x.Ms } }
             } catch {
                 if ($log) { & $log 'WARN' ('housekeeping: several key ranges at once did not work ({0}) -- this wake-up goes on one range at a time' -f $_.Exception.Message) }
@@ -5121,7 +5168,11 @@ function Get-SIDataHousekeepingValue {
     #>
     param([ValidateSet('removing', 'paused', 'done', 'failed')][string]$State = 'done', $CollectionsLeft = $null, $RowsLeft = $null, [long]$RemovedRows = 0,
           $LastRemovedAtUtc = $null, [string]$Why = '', [datetime]$AtUtc = [datetime]::UtcNow,
-          $Ranges = $null, $RatePerMin = $null, $NeedPerMin = $null, $BehindSinceUtc = $null, $TailSeconds = $null)
+          $Ranges = $null, $RatePerMin = $null, $NeedPerMin = $null, $BehindSinceUtc = $null, $TailSeconds = $null,
+          # #1666 (3.1.90): the run the in-run verdict last judged (its start) and the rows left when it began
+          $RunStartUtc = $null, $RunLeft = $null,
+          # review P8: the runs in a row whose rows left grew (behind from two)
+          $RunGrew = $null)
     $iso = { param($t) if ($null -eq $t) { $null } else { ([datetime]$t).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } }
     $w = if ($Why.Length -gt 160) { $Why.Substring(0, 157) + '...' } else { $Why }
     $o = [ordered]@{ state = $State; collectionsLeft = $(if ($null -ne $CollectionsLeft) { [int]$CollectionsLeft } else { $null }); rowsLeft = $(if ($null -ne $RowsLeft) { [long]$RowsLeft } else { $null })
@@ -5131,6 +5182,9 @@ function Get-SIDataHousekeepingValue {
     if ($null -ne $NeedPerMin) { $o['need'] = [long][Math]::Ceiling([double]$NeedPerMin) }
     if ($null -ne $BehindSinceUtc) { $o['behind'] = (& $iso $BehindSinceUtc) }
     if ($null -ne $TailSeconds) { $o['tail'] = [int][Math]::Ceiling([double]$TailSeconds) }
+    if ($null -ne $RunStartUtc) { $o['runStart'] = (& $iso $RunStartUtc) }
+    if ($null -ne $RunLeft) { $o['runLeft'] = [long]$RunLeft }
+    if ($null -ne $RunGrew) { $o['runGrew'] = [int]$RunGrew }
     $j = $o | ConvertTo-Json -Compress
     while ($j.Length -ge 400 -and ([string]$o['why']).Length -gt 3) {
         $cut = [string]$o['why']; $o['why'] = $cut.Substring(0, [Math]::Max(0, $cut.Length - 23)) + '...'
@@ -5173,6 +5227,10 @@ function Write-SIDataHousekeepingProgress {
     $rate = if ((& $pk 'Rate') -and $null -ne $Pace['Rate']) { $Pace['Rate'] } else { & $pv 'rate' }
     $need = if (& $pk 'Need') { $Pace['Need'] } else { & $pv 'need' }
     $tail = if ((& $pk 'Tail') -and $null -ne $Pace['Tail']) { $Pace['Tail'] } else { & $pv 'tail' }
+    # #1666: the run the in-run verdict judged and its rows left at that run's start (kept from the record before)
+    $runStart = if ((& $pk 'RunStart') -and $null -ne $Pace['RunStart']) { $Pace['RunStart'] } else { & $asTime (& $pv 'runStart') }
+    $runLeft = if ((& $pk 'RunLeft') -and $null -ne $Pace['RunLeft']) { $Pace['RunLeft'] } else { & $pv 'runLeft' }
+    $runGrew = if ((& $pk 'RunGrew') -and $null -ne $Pace['RunGrew']) { $Pace['RunGrew'] } else { & $pv 'runGrew' }
     $behind = & $asTime (& $pv 'behind')
     if ((& $pk 'Behind') -and $null -ne $Pace['Behind']) { if ([bool]$Pace['Behind']) { if ($null -eq $behind) { $behind = $NowUtc } } else { $behind = $null } }
     $cl = & $pv 'collectionsLeft'; $rl = & $pv 'rowsLeft'
@@ -5191,7 +5249,7 @@ function Write-SIDataHousekeepingProgress {
     # nothing left: never behind
     if ($State -eq 'done') { $behind = $null }
     $v = Get-SIDataHousekeepingValue -State $State -CollectionsLeft $cl -RowsLeft $rl -RemovedRows $RemovedRows -LastRemovedAtUtc $last -Why $Why -AtUtc $NowUtc `
-            -Ranges $ranges -RatePerMin $rate -NeedPerMin $need -BehindSinceUtc $behind -TailSeconds $tail
+            -Ranges $ranges -RatePerMin $rate -NeedPerMin $need -BehindSinceUtc $behind -TailSeconds $tail -RunStartUtc $runStart -RunLeft $runLeft -RunGrew $runGrew
     if ($SettingsInvoke) { try { $null = & $SettingsInvoke (Get-SIDataHousekeepingRecordSql) @{ Value = $v; By = $By } 'nonquery' } catch { if ($Log) { & $Log 'INFO' ('housekeeping: its progress could not be recorded ({0})' -f $_.Exception.Message) } } }
     if ($Log -and ($RemovedRows -gt 0 -or ($NowUtc.ToUniversalTime().Minute -lt 5 -and $null -ne $cl -and [int]$cl -gt 0))) {
         $leftText = if ($null -ne $cl) { [string]::Format($inv, '{0} collection(s){1} left', [int]$cl, $(if ($null -ne $rl) { [string]::Format($inv, ', about {0:N0} row(s)', [long]$rl) } else { '' })) } else { 'what is left is not known yet' }
@@ -5384,6 +5442,53 @@ function Get-SIDataHousekeepingVerdict {
     & $o $rate $need $false $false $(if ($r -gt 0) { [int][Math]::Ceiling($w * $need / $r) } else { $w })
 }
 
+function Get-SIDataHousekeepingRunVerdict {
+    <#
+        PURE. #1666 (3.1.90, measured at a large install whose runs follow each other: the rows of retired collections grew
+        5.90 M -> 7.90 M in five days while every wake-up ran during a run, and no "behind" was ever said -- the verdict ran only
+        on a wake-up with nothing going, which never came). THE VERDICT WHILE A RUN GOES, once per run: at the first in-run
+        wake-up of a NEW run (-RunStartUtc differs from the record's -PrevRunStartUtc), the rows left now (-RowsLeft) against
+        the rows left when the run before began (-PrevRunLeft). More now = the clean-up removed less over that run than it
+        added (Grew). Review P8: BEHIND only when that happened over TWO runs in a row (-PrevGrewRuns: the runs in a row before
+        this one that grew) -- one run's growth (a large collection, Patch Tuesday) is said, never a ticket, and not judged (Behind $null: an existing "behind" stays). Behind $true (the
+        heartbeat raises si-data-1405); judged and not behind: $false. Not a new run, or a count not known: not judged (Behind
+        $null). Returns @{ NewRun; Grew; GrewRuns; Behind; RunStart; RunLeft } (GrewRuns, RunStart, RunLeft: what the record keeps).
+    #>
+    param($RunStartUtc = $null, $RowsLeft = $null, $PrevRunStartUtc = $null, $PrevRunLeft = $null, [int]$PrevGrewRuns = 0)
+    $o = { param($n, $g, $gr, $b, $s, $l) [pscustomobject]@{ NewRun = [bool]$n; Grew = $g; GrewRuns = $gr; Behind = $b; RunStart = $s; RunLeft = $l } }
+    if ($null -eq $RunStartUtc) { return (& $o $false $null $null $null $null $null) }
+    $rs = ([datetime]$RunStartUtc).ToUniversalTime()
+    $prev = $null; if ($null -ne $PrevRunStartUtc) { try { $prev = ([datetime]$PrevRunStartUtc).ToUniversalTime() } catch { $prev = $null } }
+    if ($null -ne $prev -and [Math]::Abs(($prev - $rs).TotalSeconds) -lt 1) { return (& $o $false $null $null $null $null $null) }
+    if ($null -eq $RowsLeft) { return (& $o $true $null $null $null $null $null) }
+    $left = [long]$RowsLeft
+    if ($null -eq $prev -or $null -eq $PrevRunLeft) { return (& $o $true $null 0 $null $rs $left) }
+    $grew = ($left -gt [long]$PrevRunLeft)
+    $runs = if ($grew) { [Math]::Max(0, $PrevGrewRuns) + 1 } else { 0 }
+    # review S1: one growing run is not judged (Behind $null) -- an existing "behind" stays; $false only when it did not grow
+    $bh = if (-not $grew) { $false } elseif ($runs -ge 2) { $true } else { $null }
+    & $o $true $grew $runs $bh $rs $left
+}
+
+function Get-SIDataHousekeepingWidthMax {
+    <#
+        How many key ranges the clean-up may remove at once on this seam: the database's cores (Get-SIDataFillWorkers) when the
+        seam hands out connections and the helper that runs several ranges at once on their own connections is there (the data
+        sync's field fill: SI-DataViewContext.ps1, in both editions -- the CALLER loads it, in its own scope, so the removal
+        after this finds it); a seam without connections: one at a time. Returns @{ Max; ConnectionInfo ($null = one at a
+        time) }. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    $max = 1; $ci = $null
+    try {
+        if ($Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo) { $ci = $Invoke.SIConnectionInfo }
+        if ($ci -and (Get-Command -Name Invoke-SIDataParallelRanges -ErrorAction SilentlyContinue) -and (Get-Command -Name Get-SIDataFillWorkers -ErrorAction SilentlyContinue)) {
+            try { $max = [int](Get-SIDataFillWorkers -Invoke $Invoke) } catch { $max = 1 }
+        } else { $ci = $null }
+    } catch { $max = 1; $ci = $null }
+    [pscustomobject]@{ Max = [Math]::Max(1, $max); ConnectionInfo = $ci }
+}
+
 function Invoke-SIDataStoppedRunCleanup {
     <#
         THE PIPELINE RUNNER'S CALL (#816). -Invoke: the data database (sql, params, mode 'reader' | 'nonquery' | 'scalar');
@@ -5416,7 +5521,8 @@ function Invoke-SIDataStoppedRunCleanup {
         when the seam hands out connections) and THE DEADLINE (-NextRunUtc { } -> the next scheduled run, or $null when none
         is known): the pace needed against the pace reached (Get-SIDataHousekeepingVerdict), recorded in the progress
         (ranges, rate, need, behind) and said; falling short at the widest the load allows = a WARN line and 'behind', which the
-        heartbeat raises as si-data-1405. While a run goes it removes one range at a time, as before, and judges nothing.
+        heartbeat raises as si-data-1405. #1666 (3.1.90) while a run goes: the same load-paced width (one range, wider one a wave on a
+        calm database), and once per run the verdict -- rows left now against when the run before began (Get-SIDataHousekeepingRunVerdict).
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$SettingsInvoke, [double]$IdleStaleHours = 24,
           [int]$TimeBudgetSeconds = 120, [scriptblock]$Log, [datetime]$NowUtc = [datetime]::UtcNow, [string]$By = 'caj-si-flow',
@@ -5520,24 +5626,63 @@ function Invoke-SIDataStoppedRunCleanup {
             }
             $first = if ($left -gt 0 -and $null -ne $runStart) { [string](& $doStop) } else { '' }
             if ($first) { $out['FinishWaits'] = $first }
+            $runPace = $null
             if ($left -gt 0 -and $null -ne $runStart -and -not $first) {
-                $fin = Invoke-SIDataCollectionRetention -Invoke $Invoke -Log $Log -NowUtc $NowUtc -FinishOnly -FinishFloorUtc $own.Before -FinishMarkedBeforeUtc $runStart -TimeBudgetSeconds $left -ShouldStop $doStop
+                # #1666 (3.1.90): THE PACE WHILE A RUN GOES follows the database's load, as with nothing going -- it starts at ONE
+                # key range and widens one a wave only while the database is calm (never past its cores), narrows the moment
+                # the load rises (Invoke-SIDataRetireRangesWide). Measured at a large install: one range at a time removed
+                # ~2.5 k rows a minute in the hours no data sync runs, against ~1.5 M rows each run adds. Which collections are
+                # removed is unchanged (-FinishOnly and its guards); the data sync and a data out still go first ($doStop).
+                if ($Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo -and -not (Get-Command -Name Invoke-SIDataParallelRanges -ErrorAction SilentlyContinue)) {
+                    try { $vc = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'pro-data', '_shared', 'SI-DataViewContext.ps1'); if (Test-Path -LiteralPath $vc) { . $vc } } catch { }
+                }
+                $wm = Get-SIDataHousekeepingWidthMax -Invoke $Invoke
+                # widened only on a calm verdict from a load that was READ (CalmOnlyRead): pacing off or a load that cannot be
+                # read keeps it at one range
+                if ($wm.Max -gt 1 -and $wm.ConnectionInfo) { $runPace = @{ Width = 1; Target = [int]$wm.Max; Max = [int]$wm.Max; ConnectionInfo = $wm.ConnectionInfo; HeldBack = $false; WidthUsed = 0; Log = $Log; CalmOnlyRead = $true; StallSeconds = 60 } }
+                $fin = Invoke-SIDataCollectionRetention -Invoke $Invoke -Log $Log -NowUtc $NowUtc -FinishOnly -FinishFloorUtc $own.Before -FinishMarkedBeforeUtc $runStart -TimeBudgetSeconds $left -ShouldStop $doStop -Pace $runPace
             }
             $out['Finished'] = $fin
             $out.Status = if ($ret.Status -eq 'failed' -or ($fin -and $fin.Status -eq 'failed')) { 'failed' } else { 'ok' }
             $finRows = 0L; if ($fin -and $fin.Rows) { foreach ($k in @($fin.Rows.Keys)) { $finRows += [long]$fin.Rows[$k] } }
             $hkLeft = $null
-            if ($finRows -gt 0 -or $NowUtc.ToUniversalTime().Minute -lt 5) {
+            # #1666: the record says which run the in-run verdict judged last; the first wake-up of a NEW run reads what is left
+            # the record read at the start of this wake-up (with the runner's schedule), else read now -- once
+            $runRec = if ($null -ne $prevRec) { $prevRec } else { Read-SIDataHousekeepingRecord -SettingsInvoke $SettingsInvoke }
+            $rrv = { param($n) if ($runRec -and $runRec.PSObject.Properties[$n]) { $runRec.$n } else { $null } }
+            # a date read back as a date (ConvertFrom-Json makes one of an ISO text) is taken as it is, a text parsed invariant UTC --
+            # Write-SIDataHousekeepingProgress's own way ($asTime)
+            $prevRunStart = $null; $prs = & $rrv 'runStart'
+            if ($prs -is [datetime]) { $prevRunStart = ([datetime]$prs).ToUniversalTime() }
+            elseif ($prs) { try { $prevRunStart = [datetime]::Parse([string]$prs, $inv, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $prevRunStart = $null } }
+            $newRun = ($null -ne $runStart -and ($null -eq $prevRunStart -or [Math]::Abs(($prevRunStart - $runStart).TotalSeconds) -ge 1))
+            if ($finRows -gt 0 -or $NowUtc.ToUniversalTime().Minute -lt 5 -or $newRun) {
                 try { $hkLeft = @(@(& $Invoke (Get-SIDataHousekeepingLeftSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1 } catch { $hkLeft = $null }
+            }
+            $runPaceRec = $null
+            if ($newRun) {
+                $rl = $null; if ($hkLeft) { $x = if ($hkLeft -is [System.Collections.IDictionary]) { $hkLeft['Rows'] } else { $hkLeft.Rows }; if ($null -ne $x -and -not ($x -is [System.DBNull])) { $rl = [long]$x } }
+                $pgr = 0; $pgv = & $rrv 'runGrew'; if ($null -ne $pgv) { try { $pgr = [int]$pgv } catch { $pgr = 0 } }
+                $rv = Get-SIDataHousekeepingRunVerdict -RunStartUtc $runStart -RowsLeft $rl -PrevRunStartUtc $prevRunStart -PrevRunLeft (& $rrv 'runLeft') -PrevGrewRuns $pgr
+                $out['RunVerdict'] = $rv
+                if ($null -ne $rv.RunStart) {
+                    $runPaceRec = @{ RunStart = $rv.RunStart; RunLeft = $rv.RunLeft; RunGrew = $rv.GrewRuns }
+                    if ($null -ne $rv.Behind) { $runPaceRec['Behind'] = [bool]$rv.Behind }
+                    if ($rv.Behind -eq $true) {
+                        & $Log 'WARN' ([string]::Format($inv, 'housekeeping: the clean-up of old data falls behind while the runs follow each other -- about {0:N0} row(s) wait for removal now, {1:N0} when the run before began, and more after each of the last {2} runs; it removes them only while no data sync runs. Support is told.', $rl, [long](& $rrv 'runLeft'), [int]$rv.GrewRuns))
+                    } elseif ($rv.Grew -eq $true) {
+                        & $Log 'INFO' ([string]::Format($inv, 'housekeeping: about {0:N0} row(s) wait for removal now, {1:N0} when the run before began -- that run added more than was removed; a second such run in a row is reported', $rl, [long](& $rrv 'runLeft')))
+                    }
+                }
             }
             if ($null -eq $fin) {
                 $out.Why = 'a pipeline run is running -- collections no live run owns were marked; ' + $(if ($out['FinishWaits']) { 'no row is removed now: ' + $out['FinishWaits'] } elseif ($null -eq $runStart) { 'when the run started could not be read, so no row is removed this time' } else { 'no time is left in this wake-up for removing rows' })
-                $out.Housekeeping = Write-SIDataHousekeepingProgress -SettingsInvoke $SettingsInvoke -State 'paused' -Left $hkLeft -Why $(if ($out['FinishWaits']) { [string]$out['FinishWaits'] } else { $busy.Why }) -Log $Log -NowUtc $NowUtc -By $By
+                $out.Housekeeping = Write-SIDataHousekeepingProgress -SettingsInvoke $SettingsInvoke -State 'paused' -Left $hkLeft -Why $(if ($out['FinishWaits']) { [string]$out['FinishWaits'] } else { $busy.Why }) -Log $Log -NowUtc $NowUtc -By $By -Pace $runPaceRec
             } else {
                 $fState = if ($fin.Status -eq 'failed') { 'failed' } elseif ($fin.Paused) { 'paused' } else { 'removing' }
                 $fWhy = if ($fState -eq 'failed') { [string]$fin.Error } elseif ($fState -eq 'paused') { [string]$fin.Paused } else { 'a pipeline run is going: the rows of collections marked before it began are removed, paced by the database''s load' }
                 $out.Why = 'a pipeline run is running -- collections no live run owns were marked; the rows of collections marked before this run began are removed in key ranges, paced by the database''s load, inside this wake-up''s time budget'
-                $out.Housekeeping = Write-SIDataHousekeepingProgress -SettingsInvoke $SettingsInvoke -State $fState -Left $hkLeft -RemovedRows $finRows -Why $fWhy -Log $Log -NowUtc $NowUtc -By $By
+                $out.Housekeeping = Write-SIDataHousekeepingProgress -SettingsInvoke $SettingsInvoke -State $fState -Left $hkLeft -RemovedRows $finRows -Why $fWhy -Log $Log -NowUtc $NowUtc -By $By -Pace $runPaceRec
             }
             return [pscustomobject]$out
         }
@@ -5650,12 +5795,35 @@ function Get-SIDataFillSql {
     "SET NOCOUNT ON; SELECT CONCAT((SELECT SUM(CAST(FILEPROPERTY(name, 'SpaceUsed') AS bigint)) * 8 / 1024 FROM sys.database_files WHERE type_desc = 'ROWS'), '|', CAST(DATABASEPROPERTYEX(DB_NAME(), 'MaxSizeInBytes') AS bigint) / 1048576);"
 }
 
+function Get-SIDataWaitingRowsText {
+    <# PURE. #1666 (3.1.90): the fill warning names the rows still waiting for removal, so a full database is not read as too
+       many kept collections. -WaitingRows: Get-SIDataHousekeepingLeftSql's Rows ($null / 0 = nothing said). #>
+    param($WaitingRows = $null)
+    if ($null -eq $WaitingRows -or $WaitingRows -is [System.DBNull] -or [long]$WaitingRows -le 0) { return '' }
+    [string]::Format([Globalization.CultureInfo]::InvariantCulture, ' About {0:N0} row(s) of collections SecurityInsight no longer keeps are still waiting to be removed; the space comes back as they are removed.', [long]$WaitingRows)
+}
+
+function Read-SIDataWaitingRows {
+    <# #1666: the rows of retired collections still waiting for removal (Get-SIDataHousekeepingLeftSql, index reads only), or
+       $null. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try {
+        $l = @(@(& $Invoke (Get-SIDataHousekeepingLeftSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        if ($null -eq $l) { return $null }
+        $r = if ($l -is [System.Collections.IDictionary]) { $l['Rows'] } else { $l.Rows }
+        if ($null -eq $r -or $r -is [System.DBNull]) { return $null }
+        return [long]$r
+    } catch { return $null }
+}
+
 function Get-SIDataFillVerdict {
     <#
         PURE. 'used|max' (MB) -> @{ UsedMb; MaxMb; Percent; Warn; Text }. Percent is $null when either is unknown (a database
         without a maximum, an unreadable value) -- never guessed. Warn = Percent above -WarnPercent.
     #>
-    param($Value, [int]$WarnPercent = 70)
+    param($Value, [int]$WarnPercent = 70,
+          # #1666: the rows of retired collections still waiting for removal -- named in the warning (Get-SIDataWaitingRowsText)
+          $WaitingRows = $null)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $o = [ordered]@{ UsedMb = $null; MaxMb = $null; Percent = $null; Warn = $false; Text = '' }
     if ($null -ne $Value -and $Value -isnot [System.DBNull]) {
@@ -5667,7 +5835,7 @@ function Get-SIDataFillVerdict {
         $o.Percent = [Math]::Round(100.0 * $o.UsedMb / $o.MaxMb, 1)
         $o.Warn = $o.Percent -gt $WarnPercent
         $o.Text = if ($o.Warn) {
-            [string]::Format($inv, 'the Pro database is {0:0.#} % full ({1:0.#} of {2:0.#} GB). SecurityInsight removes old collections by itself; if it keeps filling up, raise the database''s maximum size -- when it is full, nothing new can be stored.', $o.Percent, ($o.UsedMb / 1024.0), ($o.MaxMb / 1024.0))
+            [string]::Format($inv, 'the Pro database is {0:0.#} % full ({1:0.#} of {2:0.#} GB). SecurityInsight removes old collections by itself; if it keeps filling up, raise the database''s maximum size -- when it is full, nothing new can be stored.', $o.Percent, ($o.UsedMb / 1024.0), ($o.MaxMb / 1024.0)) + (Get-SIDataWaitingRowsText -WaitingRows $WaitingRows)
         } else {
             [string]::Format($inv, 'the Pro database is {0:0.#} % full ({1:0.#} of {2:0.#} GB)', $o.Percent, ($o.UsedMb / 1024.0), ($o.MaxMb / 1024.0))
         }
@@ -5682,6 +5850,8 @@ function Get-SIDataFill {
     $v = $null
     try { $v = & $Invoke (Get-SIDataFillSql) @{} 'scalar' } catch { & $Log 'INFO' ('database    : how full the database is could not be read ({0})' -f $_.Exception.Message) }
     $f = Get-SIDataFillVerdict -Value $v -WarnPercent $WarnPercent
+    # #1666: over the warning line, the rows still waiting for removal are named (index reads only, only then)
+    if ($f.Warn) { $f = Get-SIDataFillVerdict -Value $v -WarnPercent $WarnPercent -WaitingRows (Read-SIDataWaitingRows -Invoke $Invoke) }
     if ($f.Warn) { & $Log 'WARN' ('database    : ' + $f.Text) }
     elseif ($null -ne $f.Percent) { & $Log 'INFO' ('database    : ' + $f.Text) }
     $f
@@ -5744,7 +5914,9 @@ function Get-SIDataKeepCollectionsDecision {
         Text = the one warning line while Full, else ''.
     #>
     param([int]$Setting = $script:SIDataKeepCollectionsDefault, $FillPercent = $null, $Stored = $null, [string]$NewestMark = '', [int]$LiveComplete = 0,
-          [double]$FullPercent = 70, $UsedMb = $null, $MaxMb = $null)
+          [double]$FullPercent = 70, $UsedMb = $null, $MaxMb = $null,
+          # #1666: the rows of retired collections still waiting for removal -- named in the warning line
+          $WaitingRows = $null)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $set = [Math]::Max(2, $Setting)
     $full = ($null -ne $FillPercent -and -not ($FillPercent -is [System.DBNull]) -and [double]$FillPercent -ge $FullPercent)
@@ -5770,6 +5942,7 @@ function Get-SIDataKeepCollectionsDecision {
         } else {
             [string]::Format($inv, 'the Pro database is {0:0.#} % full{1}: SecurityInsight keeps the findings of the newest {2} complete collections, the fewest it keeps. Choose a larger database tier before it is full -- when it is full, nothing new can be stored.', [double]$FillPercent, $size, $keep)
         }
+        $text += (Get-SIDataWaitingRowsText -WaitingRows $WaitingRows)
     }
     [pscustomobject]@{ Keep = [int]$keep; Setting = [int]$set; Full = [bool]$full; Percent = $FillPercent; Reduced = ($keep -lt $set); Mark = $NewestMark; Text = $text }
 }
@@ -5805,8 +5978,11 @@ function Resolve-SIDataKeepCollections {
     try { $fill = Get-SIDataFillVerdict -Value (& $Invoke (Get-SIDataFillSql) @{} 'scalar') } catch { $fill = $null }
     try { $stored = ConvertFrom-SIDataKeepState -Value (& $Invoke (Get-SIDataKeepStateReadSql) @{} 'scalar') } catch { $stored = $null }
     try { $now = Get-SIDataKeepCollectionsNow -Collections @(@(& $Invoke (Get-SIDataRetentionStateSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) } catch { }
+    # #1666: while the database is full, the warning names the rows still waiting for removal (index reads only, only then)
+    $waiting = $null
+    if ($fill -and $null -ne $fill.Percent -and [double]$fill.Percent -ge $script:SIDataKeepCollectionsFullPercent) { $waiting = Read-SIDataWaitingRows -Invoke $Invoke }
     $d = Get-SIDataKeepCollectionsDecision -Setting $Setting -FillPercent $(if ($fill) { $fill.Percent } else { $null }) -Stored $stored -NewestMark ([string]$now.Mark) -LiveComplete ([int]$now.LiveComplete) `
-            -FullPercent $script:SIDataKeepCollectionsFullPercent -UsedMb $(if ($fill) { $fill.UsedMb } else { $null }) -MaxMb $(if ($fill) { $fill.MaxMb } else { $null })
+            -FullPercent $script:SIDataKeepCollectionsFullPercent -UsedMb $(if ($fill) { $fill.UsedMb } else { $null }) -MaxMb $(if ($fill) { $fill.MaxMb } else { $null }) -WaitingRows $waiting
     if ($d.Full) { & $Log 'WARN' ('collections : ' + $d.Text) }
     else { & $Log 'INFO' ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'collections : the findings of the newest {0} complete collections of each kind are kept (SI_Data_KeepCollections)', $d.Keep)) }
     if (-not $DryRun -and $d.Mark) {

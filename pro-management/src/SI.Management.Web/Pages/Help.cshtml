@@ -15,7 +15,7 @@
     @* LICENCE-DIMENSION: the dimension in the support facts, as everywhere the edition is shown *@
     @if (await LicenceUsageSource.ReadAsync(HttpContext.RequestAborted) is { } lu)
     {
-        <p data-build-licence>Licence: <strong>@lu.DimensionText</strong>@if (lu.Cap is { } capN && lu.Devices is { } devN) { <text> · @Fmt.Int(devN) of @Fmt.Int(capN) devices in use</text> }</p>
+        <p data-build-licence>Licence: <strong>@lu.DimensionText</strong>@if (lu.Cap is { } capN && lu.Devices is { } devN) { <text> · @Fmt.Int(devN) of @Fmt.Int(capN) managed devices in use</text> }</p>
     }
 </section>
 

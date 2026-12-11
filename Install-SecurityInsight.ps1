@@ -326,7 +326,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.89'
+$__siLauncherVersion = '3.1.90'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -4688,7 +4688,7 @@ $__siLauncherFiles['engine/_shared/SI-LaStreamRead.ps1'] = @{ Sha256 = '76262967
 |    return [pscustomobject]@{ Rows = $a.Rows; Columns = $cols.ToArray(); Error = $err; RowCount = $count; Pages = [int]$a.Pages }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = 'd6068eb409f171257cf45624fee0eea678cadb739bc63f8b366afc3f9b7b1edd'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = '85f58917a27d062d172cdbcf8bd79f5ab6fbd8baacdc10a4af4c4882a0efab69'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- a Log Analytics read IN PARTS, so a large install never meets the service's limit on one answer
@@ -4763,10 +4763,57 @@ $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = 'd6068eb409f17
 |    (($lines -join "`n") + "`n" + $Filter)
 |}
 |
+|function Get-SILaLetRange {
+|    <#
+|        PURE. Where the statement `let <Name> = ...;` of -Query starts and ends: @{ Start; End (index after its own ';') } or
+|        $null when the query has no such let. ONE scan from the start (review 4): // comments and string literals -- "...",
+|        '...' (a backslash escapes) and the verbatim @"..." / @'...' (no escape, a doubled quote is a quote) -- are skipped,
+|        so a `let <Name> =` or a ';' inside them is never taken; the let is taken only at bracket depth 0 and as a whole word,
+|        and its end is its own ';' at depth 0.
+|    #>
+|    param([Parameter(Mandatory)][AllowEmptyString()][string]$Query, [Parameter(Mandatory)][string]$Name)
+|    $rx = [regex]::new(('\Glet\s+{0}\s*=(?!=)' -f [regex]::Escape($Name)))
+|    $n = $Query.Length; $i = 0; $depth = 0; $start = -1
+|    while ($i -lt $n) {
+|        $c = $Query[$i]
+|        if ($c -eq '/' -and $i + 1 -lt $n -and $Query[$i + 1] -eq '/') { while ($i -lt $n -and $Query[$i] -ne "`n") { $i++ }; continue }
+|        if ($c -eq '@' -and $i + 1 -lt $n -and ($Query[$i + 1] -eq '"' -or $Query[$i + 1] -eq "'")) {
+|            $q = $Query[$i + 1]; $i += 2
+|            while ($i -lt $n) { if ($Query[$i] -eq $q) { if ($i + 1 -lt $n -and $Query[$i + 1] -eq $q) { $i += 2; continue }; break }; $i++ }
+|            $i++; continue
+|        }
+|        if ($c -eq '"' -or $c -eq "'") { $q = $c; $i++; while ($i -lt $n -and $Query[$i] -ne $q) { if ($Query[$i] -eq '\') { $i++ }; $i++ }; $i++; continue }
+|        if ($start -lt 0 -and $depth -eq 0 -and $c -eq 'l' -and ($i -eq 0 -or -not ([char]::IsLetterOrDigit($Query[$i - 1]) -or $Query[$i - 1] -eq '_'))) {
+|            $m = $rx.Match($Query, $i)
+|            if ($m.Success) { $start = $i; $i += $m.Length; continue }
+|        }
+|        if ($c -eq '(' -or $c -eq '[' -or $c -eq '{') { $depth++ }
+|        elseif ($c -eq ')' -or $c -eq ']' -or $c -eq '}') { $depth-- }
+|        elseif ($c -eq ';' -and $depth -eq 0 -and $start -ge 0) { return @{ Start = $start; End = $i + 1 } }
+|        $i++
+|    }
+|    $null
+|}
+|
+|function Set-SILaPinnedLet {
+|    <# PURE. -Query with its `let <Name> = ...;` replaced by `let <Name> = datetime(<Value>);` (the snapshot pinned to the
+|       value measured); the query unchanged when it has no such let or -Value is empty. #>
+|    param([Parameter(Mandatory)][AllowEmptyString()][string]$Query, [Parameter(Mandatory)][string]$Name, [AllowEmptyString()][string]$Value)
+|    if (-not $Value) { return $Query }
+|    $r = Get-SILaLetRange -Query $Query -Name $Name
+|    if ($null -eq $r) { return $Query }
+|    $Query.Substring(0, $r.Start) + ('let {0} = datetime({1});' -f $Name, $Value) + $Query.Substring($r.End)
+|}
+|
 |function Get-SILaMeasureQuery {
 |    <# PURE. How many rows -Query's result holds and about how many bytes (one small answer: SIRows, SIBytes). #>
-|    param([Parameter(Mandatory)][string]$Query)
-|    Get-SILaPartQuery -Query $Query -Filter '| summarize SIRows = count(), SIBytes = sum(estimate_data_size(*))'
+|    param([Parameter(Mandatory)][string]$Query,
+|          # ae9fdf75 review B2: the scalar let the result is read at (a snapshot's max(CollectionTime)) -- its value is answered
+|          # with the measure (SIPin), so the parts can be pinned to the very snapshot that was measured
+|          [string]$PinLet = '')
+|    $f = '| summarize SIRows = count(), SIBytes = sum(estimate_data_size(*))'
+|    if ($PinLet -and $null -ne (Get-SILaLetRange -Query $Query -Name $PinLet)) { $f += ('{0}| extend SIPin = tostring({1})' -f "`n", $PinLet) }
+|    Get-SILaPartQuery -Query $Query -Filter $f
 |}
 |
 |function Test-SILaQueryPartable {
@@ -4774,6 +4821,31 @@ $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = 'd6068eb409f17
 |       of two runs would not be one result. #>
 |    param([AllowEmptyString()][string]$Query)
 |    -not ([string]$Query -match '(?im)\|\s*(take|limit|sample|sample-distinct)\b')
+|}
+|
+|function Test-SILaPinValue {
+|    <# PURE. Review 2: may this value be put into a query as datetime(<value>)? Only an ISO UTC time as Log Analytics writes
+|       one (2026-12-09T06:12:00Z, up to 7 decimals) -- anything else is never pinned (nothing else enters the query text). #>
+|    param([AllowEmptyString()][AllowNull()][string]$Value)
+|    [bool]([string]$Value -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?Z$')
+|}
+|
+|function Get-SILaMeasured {
+|    <#
+|        ONE measure of -Query's result through -Read (Get-SILaMeasureQuery): @{ Rows (-1 = not known); Bytes (-1 = not known);
+|        Pin (the -PinLet value the result was counted at, '' = none) }. A measure that fails is "not known", never thrown.
+|    #>
+|    param([Parameter(Mandatory)][scriptblock]$Read, [Parameter(Mandatory)][string]$Query, [string]$PinLet = '')
+|    $o = @{ Rows = -1L; Bytes = -1.0; Pin = '' }
+|    try {
+|        $mr = ConvertTo-SILaPartRows (& $Read (Get-SILaMeasureQuery -Query $Query -PinLet $PinLet)); $m = $null; if ($mr.Count -gt 0) { $m = $mr[0] }
+|        if ($m) {
+|            if ($m.PSObject.Properties['SIRows'] -and "$($m.SIRows)" -ne '') { $o.Rows = [long][double]::Parse([string]$m.SIRows, [Globalization.CultureInfo]::InvariantCulture) }
+|            if ($m.PSObject.Properties['SIBytes'] -and "$($m.SIBytes)" -ne '') { $o.Bytes = [double]::Parse([string]$m.SIBytes, [Globalization.CultureInfo]::InvariantCulture) }
+|            if ($PinLet -and $m.PSObject.Properties['SIPin']) { $o.Pin = ([string]$m.SIPin).Trim() }
+|        }
+|    } catch { $o = @{ Rows = -1L; Bytes = -1.0; Pin = '' } }
+|    $o
 |}
 |
 |function Get-SILaPartFailure {
@@ -4867,7 +4939,20 @@ $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = 'd6068eb409f17
 |        [scriptblock]$Log,
 |        [long]$TargetRows = 0,
 |        [double]$TargetBytes = 16MB,
-|        [int]$MaxDepth = 24
+|        [int]$MaxDepth = 24,
+|        # ae9fdf75 (3.1.90, a large install: a 191,415-row / 552 MB profile snapshot and a 610,636-row map were first asked
+|        # WHOLE -- a near-limit answer parsed and thrown away -- before being read in parts): MEASURE FIRST. The result is
+|        # measured once (rows and bytes) and, when it is more than one part at -TargetRows / -TargetBytes, read in that many
+|        # planned parts at once; one part or less (or a measure that cannot be read) = asked as it is, exactly as without it.
+|        # The parts are the same parts (the same filter on the same hash): every row once, whatever the plan.
+|        [switch]$MeasureFirst,
+|        # ae9fdf75 review B2: with -MeasureFirst, the scalar let the query reads its snapshot at (e.g. 'snap' =
+|        # toscalar(... max(CollectionTime))): the measure answers its value and EVERY part (and the whole read) is pinned to it
+|        # (`let snap = datetime(<value>);`) -- a newer snapshot arriving between two parts can never mix in. '' = not pinned.
+|        [string]$PinLet = '',
+|        # ae9fdf75 review S2: with -MeasureFirst, parts only NEAR the service's limits -- more rows than this share of its row
+|        # limit, or more answer than this share of what one answer carries (-AnswerBytes); else the result is asked whole
+|        [double]$NearLimitShare = 0.8, [double]$AnswerBytes = 64MB
 |    )
 |    if (-not $Read) {
 |        if (-not $WorkspaceId) { throw 'Read-SILaParts: -WorkspaceId or -Read is needed' }
@@ -4892,6 +4977,32 @@ $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = 'd6068eb409f17
 |    $queue = New-Object 'System.Collections.Generic.Queue[object]'
 |    $queue.Enqueue([pscustomobject]@{ Cuts = @() })
 |    $pages = 0L; $rowsRead = 0L; $cutsMade = 0L; $planned = 1L; $measured = $false; $emptyRefusals = 0
+|    # review 2: the rows the pinned snapshot was measured to hold (-1 = not pinned) -- a pinned read that returns fewer is not whole
+|    $pinRows = -1L
+|    $mfRows = -1L; $mfBytes = -1.0
+|    $pinNote = { param($v) & $Log 'INFO' ("{0}: the snapshot value '{1}' is not a UTC time -- the read is not pinned to it" -f $What, $v) }
+|    if ($MeasureFirst -and $partable) {
+|        $mf = Get-SILaMeasured -Read $Read -Query $Query -PinLet $PinLet
+|        $mfRows = [long]$mf.Rows; $mfBytes = [double]$mf.Bytes
+|        # B2: the snapshot measured is the snapshot read -- in one answer or in parts
+|        if ($mfRows -ge 0 -and $mf.Pin) {
+|            if (Test-SILaPinValue $mf.Pin) { $Query = Set-SILaPinnedLet -Query $Query -Name $PinLet -Value $mf.Pin; $pinRows = $mfRows; $queue.Clear(); $queue.Enqueue([pscustomobject]@{ Cuts = @() }) }
+|            else { & $pinNote $mf.Pin }
+|        }
+|        # S2: parts only near the service's limits (rows near its row limit, or an answer near what one answer carries)
+|        $mfLimit = 500000L
+|        if (Get-Command -Name Get-SILaServiceRowLimit -ErrorAction SilentlyContinue) { $mfLimit = [long](Get-SILaServiceRowLimit) }
+|        $mfOver = ($mfRows -gt [long]($NearLimitShare * $mfLimit)) -or ($mfBytes -gt 0 -and ($mfBytes * 2.5) -gt ($NearLimitShare * $AnswerBytes))
+|        if ($mfRows -ge 0) { $measured = $true }
+|        if ($mfRows -ge 0 -and $mfOver) {
+|            $measured = $true
+|            $planned = Get-SILaPartPlan -Rows $mfRows -Bytes $mfBytes -TargetRows $TargetRows -TargetBytes $TargetBytes
+|            $queue.Clear()
+|            for ($p = 0L; $p -lt $planned; $p++) { $queue.Enqueue([pscustomobject]@{ Cuts = @([pscustomobject]@{ Parts = $planned; Part = $p }) }) }
+|            $cutsMade++
+|            & $Log 'INFO' ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} is read in {1} planned parts (measured first: {2:N0} row(s), about {3:N0} MB)', $What, $planned, $mfRows, $(if ($mfBytes -ge 0) { $mfBytes / 1MB } else { 0 })))
+|        }
+|    }
 |    while ($queue.Count -gt 0) {
 |        $page = $queue.Dequeue()
 |        $kql = Get-SILaPartQuery -Query $Query -Filter (Get-SILaPartFilter -Cuts @($page.Cuts) -Key $Key)
@@ -4915,17 +5026,20 @@ $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = 'd6068eb409f17
 |            if ($emptyRefusals -ge 2) {
 |                throw ('{0} is more than Log Analytics can answer: a part stopped at the service''s limit before it returned a row, twice, so reading it in more parts cannot make it fit -- the read is not whole and nothing of it is used ({1})' -f $What, (([string]$failErr.Exception.Message -split "`n") | Select-Object -First 1))
 |            }
-|            if (@($page.Cuts).Count -eq 0 -and -not $measured) {
-|                # the whole query was refused: measured ONCE, then read in that many parts
-|                $measured = $true
-|                $mRows = -1L; $mBytes = -1.0
-|                try {
-|                    $mr = ConvertTo-SILaPartRows (& $Read (Get-SILaMeasureQuery -Query $Query)); $m = $null; if ($mr.Count -gt 0) { $m = $mr[0] }
-|                    if ($m) {
-|                        if ($m.PSObject.Properties['SIRows'] -and "$($m.SIRows)" -ne '') { $mRows = [long][double]::Parse([string]$m.SIRows, [Globalization.CultureInfo]::InvariantCulture) }
-|                        if ($m.PSObject.Properties['SIBytes'] -and "$($m.SIBytes)" -ne '') { $mBytes = [double]::Parse([string]$m.SIBytes, [Globalization.CultureInfo]::InvariantCulture) }
+|            if (@($page.Cuts).Count -eq 0) {
+|                # the whole query was refused: measured ONCE, then read in that many parts. Review 3: measured first already (it
+|                # was under the limits, asked whole, and still refused) -- the parts are planned from THAT measure, not halved
+|                $mRows = $mfRows; $mBytes = $mfBytes
+|                if (-not $measured) {
+|                    $measured = $true
+|                    # review 1: measured -- and, with -PinLet, pinned to the snapshot it counted -- before the parts are queued
+|                    $mm = Get-SILaMeasured -Read $Read -Query $Query -PinLet $PinLet
+|                    $mRows = [long]$mm.Rows; $mBytes = [double]$mm.Bytes
+|                    if ($mRows -ge 0 -and $mm.Pin) {
+|                        if (Test-SILaPinValue $mm.Pin) { $Query = Set-SILaPinnedLet -Query $Query -Name $PinLet -Value $mm.Pin; $pinRows = $mRows }
+|                        else { & $pinNote $mm.Pin }
 |                    }
-|                } catch { $mRows = -1L; $mBytes = -1.0 }
+|                }
 |                $planned = Get-SILaPartPlan -Rows $mRows -Bytes $mBytes -TargetRows $TargetRows -TargetBytes $TargetBytes
 |                for ($p = 0L; $p -lt $planned; $p++) { $queue.Enqueue([pscustomobject]@{ Cuts = @([pscustomobject]@{ Parts = $planned; Part = $p }) }) }
 |                $cutsMade++
@@ -4952,6 +5066,10 @@ $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = 'd6068eb409f17
 |            $cutsMade++
 |            & $Log 'INFO' ('{0}: its parts are larger than measured -- the {1} part(s) still to read are read as {2}' -f $What, $rest.Count, $queue.Count)
 |        }
+|    }
+|    # review 2: a read pinned to a measured snapshot that returns FEWER rows than were measured in it is not whole
+|    if ($pinRows -ge 0 -and $rowsRead -lt $pinRows) {
+|        throw ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} returned {1:N0} row(s) of the {2:N0} its snapshot was measured to hold -- the read is not whole and nothing of it is used', $What, $rowsRead, $pinRows))
 |    }
 |    if ($pages -gt 1) { & $Log 'INFO' ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}: read whole in {1} part(s), {2:N0} row(s)', $What, $pages, $rowsRead)) }
 |    $out = [ordered]@{ Rows = @(); RowCount = $rowsRead; Pages = $pages; Parts = $planned; Cuts = $cutsMade }

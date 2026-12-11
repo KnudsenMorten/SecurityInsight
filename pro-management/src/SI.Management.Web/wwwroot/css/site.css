@@ -503,6 +503,9 @@ input[type=text], input[type=search], input[type=number], select, textarea {
   border: 1px solid var(--border); border-radius: 6px; padding: .45rem .55rem;   /* the disabled look; enabled fields: BRAND-2.12, last in app.css */
 }
 textarea { min-height: 7rem; }
+/* #1657: a mail field in a form row takes its column's width like the text fields beside it (it kept the browser's ~20
+   characters and cut its hint off: Admin > Access "Send SecurityInsight mail to") */
+.filterbar input[type=email] { width: 100%; max-width: 100%; font: inherit; border-radius: 6px; padding: .45rem .55rem; }
 .hint { font-size: .8rem; color: var(--text-muted); margin-top: .2rem; }
 /* #856 a CI without a name, shown by its IP / MAC address or source id: italic and muted, never mistaken for a name */
 .ci-noname { font-style: italic; color: var(--text-muted); font-family: ui-monospace, Consolas, monospace; }

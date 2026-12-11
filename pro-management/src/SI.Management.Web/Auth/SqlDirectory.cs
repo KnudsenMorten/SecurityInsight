@@ -214,6 +214,42 @@ SELECT Host FROM sidata.SignInAppHost WHERE ClientId = @c ORDER BY Host;
 
     public async Task<(string Type, string Name)?> NameOfAsync(string objectId, CancellationToken ct) => (await NameOfStateAsync(objectId, ct)).Value;
 
+    /// #1659: ids per query (one parameter each, far under SQL Server's 2100).
+    public const int SignInNamesBatch = 500;
+
+    /// PURE. #1659: the read of these ids' sign-in names -- a primary key seek on sidata.DirectoryName, one parameter per id.
+    public static string SignInNamesSql(int count) =>
+        "SET NOCOUNT ON;\nIF OBJECT_ID(N'sidata.DirectoryName') IS NULL BEGIN SELECT CAST(NULL AS nvarchar(64)) AS ObjectId WHERE 1 = 0; RETURN; END\n" +
+        "SELECT ObjectId, Kind, Upn, Mail, Guest FROM sidata.DirectoryName WHERE ObjectId IN (" +
+        string.Join(", ", Enumerable.Range(0, count).Select(i => "@i" + i.ToString(System.Globalization.CultureInfo.InvariantCulture))) + ");";
+
+    /// #1659: the sign-in names (UPN) and mail of these users and groups. Ids not read yet are absent; no table or a failed
+    /// read = what was read so far (a display only: the Access page then shows what it showed before).
+    public async Task<IReadOnlyDictionary<string, DirectorySignInName>> SignInNamesAsync(IReadOnlyCollection<string> objectIds, CancellationToken ct)
+    {
+        var found = new Dictionary<string, DirectorySignInName>(StringComparer.OrdinalIgnoreCase);
+        var ids = objectIds.Where(i => SqlAccessStore.ObjectId().IsMatch(i ?? "")).Select(i => i.Trim().ToLowerInvariant()).Distinct(StringComparer.Ordinal).ToList();
+        try
+        {
+            foreach (var batch in ids.Chunk(SignInNamesBatch))
+            {
+                var args = new Dictionary<string, object?>();
+                for (var i = 0; i < batch.Length; i++) args["i" + i.ToString(System.Globalization.CultureInfo.InvariantCulture)] = batch[i];
+                foreach (var r in await sql.QueryAsync(SignInNamesSql(batch.Length), args, ct))
+                {
+                    if (r.Str("ObjectId") is not { Length: > 0 } id) continue;
+                    var guest = r.TryGetValue("Guest", out var g) && g is not null && Convert.ToBoolean(g, System.Globalization.CultureInfo.InvariantCulture);
+                    found[id] = new DirectorySignInName(r.Str("Kind") ?? "user", r.Str("Upn"), r.Str("Mail"), guest);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex, "the sign-in names could not be read from SecurityInsight's names");
+        }
+        return found;
+    }
+
     /// 3.1.82 review round 2: the name, and whether SecurityInsight's names could NOT answer (no table, a failed read, or no
     /// read of the users yet) -- only then may a fallback ask elsewhere; a plain "not found" is an answer.
     public async Task<((string Type, string Name)? Value, bool Unavailable)> NameOfStateAsync(string objectId, CancellationToken ct)

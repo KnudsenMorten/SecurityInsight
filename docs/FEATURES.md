@@ -24,7 +24,10 @@ SecurityInsight and its connectors, the ServiceNow CMDB connector and the vulner
 management summary mails, roles and scopes, the audit trail, template releases by update ring, Ask SecurityInsight,
 the MCP server and management presentations, and Invardia support. Pro comes as **Pro Business**
 and **Pro Enterprise** with the same features: Pro Business carries a device limit in its signed licence, Pro
-Enterprise has none.
+Enterprise has none. The limit counts only managed devices seen in the last 30 days -- onboarded to Defender for
+Endpoint, managed by Intune, or joined / hybrid joined to Microsoft Entra; devices Defender only discovered on the
+network, IoT and network devices, and printers never count. The licence banner, the Licence card and the status report
+SecurityInsight sends all use this one count.
 
 | | Community | Pro Business | Pro Enterprise |
 |---|:---:|:---:|:---:|

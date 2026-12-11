@@ -142,7 +142,11 @@ Describe 'where the sentence travels -- only fields Invardia already takes' {
         $run = @($script:Posts | Where-Object { "$($_.Kind)" -eq 'run' })[0]
         $run | Should -Not -BeNullOrEmpty
         $txt = [string]$(if ($run.PSObject.Properties['ErrorText']) { $run.ErrorText } else { $run.ErrorMessage })
-        $txt | Should -Match '^1 of 10 Risk Analysis report\(s\) are not complete in this run'
+        # #1664: the run's ONE stable code in front -- the first cause report's own item code (Invardia takes the first code)
+        $item = @($run.Reports)[0]
+        $txt | Should -Match ('^' + [regex]::Escape([string]$item.Code) + ': 1 of 10 Risk Analysis report\(s\) are not complete in this run')
+        $item.Report | Should -Be 'device-recommendations-detailed'
+        $item.Code | Should -Match '^si-[a-z]{2,8}-\d{4}$'
         $txt | Should -Match 'First cause: device-recommendations-detailed, checking its rows against the source: the source holds 449 rows, the run retrieved 0\.'
         $run.ErrorClass | Should -Be 'report-incomplete' -Because 'the class Invardia groups by is unchanged'
     }
@@ -155,5 +159,93 @@ Describe 'where the sentence travels -- only fields Invardia already takes' {
         $null = Send-SITelemetryRunEnd -RunContext $rc -ExitReason 'success-partial' -ErrorMessage 'x' -AssetCount 10 -Context $ctx -Transport $script:StubOk -Now ([datetime]'2026-10-15T07:00:00Z') -NoHeartbeat
         $j = @($script:Posts | Where-Object { "$($_.Kind)" -eq 'run' })[0] | ConvertTo-Json -Depth 8 -Compress
         $j | Should -Not -Match 'First cause|holds 449'
+        # #1664: anonymous -- no text at all; the code goes as the first Reports[] item only
+        $run = @($script:Posts | Where-Object { "$($_.Kind)" -eq 'run' })[0]
+        [string]$run.ErrorText | Should -BeNullOrEmpty
+        [string]$run.ErrorMessage | Should -BeNullOrEmpty
+        @($run.Reports)[0].Code | Should -Be (Get-SIReportCauseHeadCode -Facts @((Fact 'R' 'NotComplete' $script:CountLess)))
+        $run.Code | Should -BeExactly ([string]@($run.Reports)[0].Code) -Because 'review B S2: the run''s own Code, code only'
+    }
+}
+
+Describe '#1664 review B S2 / N5: an ANONYMOUS run with two reports not complete carries the code, never text' {
+    It 'the run''s Code = its Reports[0].Code; no ErrorText, no sentence, no report name in any text' {
+        $script:Posts.Clear(); $global:SI_TelemetryHalted = $null; $global:SI_Telemetry_Enabled = $null
+        $perm = 'it failed: Response status code does not indicate success: 403 (Forbidden). https://graph.microsoft.com/v1.0/users Authorization_RequestDenied'
+        $rc = [pscustomobject]@{ RunId = 'run-4'; Engine = 'risk-analysis'; ShardIndex = 0; StartedAt = [datetime]'2026-10-15T06:00:00Z'; ReportsExpected = 10; ReportsStored = 8; ReportsIncomplete = 2
+                                 ReportCauses = @((Fact 'Short_Rep' 'NotComplete' $script:CountLess), (Fact 'Perm_Rep' 'Failed' $perm)) }
+        $ctx = [pscustomobject]@{ Mode = 'anonymous'; Endpoint = 'https://stub.example.test/report'; AccessCode = 'invardia-community-telemetry-v1'; Edition = 'community'; LicenceState = 'none'
+                                  Version = '3.0.0'; Hosting = 'container'; RuntimeIdentity = 'mi-container'; InstallId = '0f3c9a2e-5b7d-4c1a-9e8f-1a2b3c4d5e6f'; TenantId = ''; StateDirectory = $TestDrive; Endpoints = @() }
+        $null = Send-SITelemetryRunEnd -RunContext $rc -ExitReason 'success-partial' -ErrorMessage 'x' -AssetCount 10 -Context $ctx -Transport $script:StubOk -Now ([datetime]'2026-10-15T07:00:00Z') -NoHeartbeat
+        $run = @($script:Posts | Where-Object { "$($_.Kind)" -eq 'run' })[0]
+        @($run.Reports).Count | Should -Be 2
+        $run.Code | Should -Match '^si-[a-z]{2,8}-\d{4}$'
+        $run.Code | Should -BeExactly ([string]@($run.Reports)[0].Code)
+        $run.Code | Should -BeExactly (Get-SIReportCauseHeadCode -Facts $rc.ReportCauses)
+        [string]$run.ErrorText | Should -BeNullOrEmpty
+        $j = $run | ConvertTo-Json -Depth 8 -Compress
+        $j | Should -Not -Match 'First cause|holds 449|Authorization_RequestDenied|"Detail"'
+    }
+}
+Describe '#1664: a Risk Analysis run with reports not complete carries ONE stable code -- the first cause report''s own item code' {
+    It 'ONE source of truth (review B S1): the front code is EXACTLY Reports[0].Code and "First cause" names Reports[0] -- out of memory vs a query defect, unknown vs permission, a tie' {
+        $oom = 'it failed: System.OutOfMemoryException: Array dimensions exceeded supported range'
+        $perm = 'it failed: Response status code does not indicate success: 403 (Forbidden). https://graph.microsoft.com/v1.0/users Authorization_RequestDenied'
+        $unk = 'it failed: something nobody has seen before'
+        $cases = @(
+            @{ Name = 'oom vs query defect'; Facts = @((Fact 'Syntax_Rep' 'Failed' $script:Syntax), (Fact 'Memory_Rep' 'Failed' $oom)); Classes = @('too-large', 'query-defect') }
+            @{ Name = 'unknown vs permission'; Facts = @((Fact 'Odd_Rep' 'Failed' $unk), (Fact 'Perm_Rep' 'Failed' $perm)); Classes = @('unclassified', 'permission') }
+            @{ Name = 'a tie (the report id decides)'; Facts = @((Fact 'Zed_Rep' 'NotComplete' $script:CountLess), (Fact 'Abe_Rep' 'NotComplete' $script:CountLess)); Classes = @('count-less') }
+        )
+        foreach ($c in $cases) {
+            $items = @(ConvertTo-SIUplinkReports -Facts $c.Facts -Version '')
+            foreach ($cl in $c.Classes) { @($items | ForEach-Object CauseClass) | Should -Contain $cl -Because $c.Name }
+            $code = Get-SIReportCauseHeadCode -Facts $c.Facts
+            $code | Should -BeExactly ([string]$items[0].Code) -Because $c.Name
+            $code | Should -Match '^si-[a-z]{2,8}-\d{4}$'
+            Get-SIReportCauseHeadline -Facts $c.Facts | Should -Match ('^' + [regex]::Escape([string]$items[0].Report) + ', ') -Because $c.Name
+            # the order the facts come in changes nothing
+            [array]::Reverse($c.Facts)
+            Get-SIReportCauseHeadCode -Facts $c.Facts | Should -BeExactly $code -Because "$($c.Name), reversed"
+        }
+        (Select-SIReportCauseFirst -Facts $cases[2].Facts).Item.Report | Should -Be 'abe-rep' -Because 'a tie: the report id decides, as in Reports[]'
+        # the record's real Reports[0] and the front code agree (identified)
+        $script:Posts.Clear(); $global:SI_TelemetryHalted = $null; $global:SI_Telemetry_Enabled = $null
+        $rc = [pscustomobject]@{ RunId = 'run-3'; Engine = 'risk-analysis'; ShardIndex = 0; StartedAt = [datetime]'2026-10-15T06:00:00Z'; ReportsExpected = 10; ReportsStored = 8; ReportsIncomplete = 2
+                                 ReportCauses = @((Fact 'Odd_Rep' 'Failed' $unk), (Fact 'Perm_Rep' 'Failed' $perm)) }
+        $ctx = [pscustomobject]@{ Mode = 'identified'; Endpoint = 'https://stub.example.test/report'; AccessCode = 'inv-TESTKEYabcdefghijklmnopqrstuvwxyz'; Edition = 'pro'; LicenceState = 'valid'
+                                  Version = '3.0.0.202610151900'; Hosting = 'container'; RuntimeIdentity = 'mi-container'; InstallId = ''; TenantId = '7f3e2a10-4b5c-4d6e-8f90-a1b2c3d4e5f6'; StateDirectory = $TestDrive; Endpoints = @() }
+        $null = Send-SITelemetryRunEnd -RunContext $rc -ExitReason 'success-partial' -ErrorMessage 'x' -AssetCount 10 -Context $ctx -Transport $script:StubOk -Now ([datetime]'2026-10-15T07:00:00Z') -NoHeartbeat
+        $run = @($script:Posts | Where-Object { "$($_.Kind)" -eq 'run' })[0]
+        $r0 = @($run.Reports)[0]
+        ([string]$(if ($run.PSObject.Properties['ErrorText']) { $run.ErrorText } else { $run.ErrorMessage })) | Should -Match ('^' + [regex]::Escape([string]$r0.Code) + ': 2 of 10 .*First cause: ' + [regex]::Escape([string]$r0.Report) + ', ')
+        $run.Code | Should -BeExactly ([string]$r0.Code)
+    }
+    It 'a cause no rule knows = the unknown code from the catalogue (never empty); no failed report = no code' {
+        $f = @((Fact 'Odd' 'Failed' 'it failed: something nobody has seen before'))
+        $c = Get-SIReportCauseHeadCode -Facts $f
+        $c | Should -BeExactly @(ConvertTo-SIUplinkReports -Facts $f -Version '3.0.0')[0].Code
+        $c | Should -Match '^si-[a-z]{2,8}-\d{4}$'
+        Get-SIReportCauseHeadCode -Facts @((Fact 'Late' 'NotApplicable' $script:Tvm)) | Should -Be ''
+        Get-SIReportCauseHeadCode -Facts @() | Should -Be ''
+        Get-SIReportCauseHeadCode -Facts $null | Should -Be ''
+    }
+    It 'every head code is in the error catalogue (data-model\errors.locked.json), and both catalogue copies are identical' {
+        $cat = @(@(Get-Content -Raw (Join-Path $script:SIRoot 'data-model\errors.locked.json') | ConvertFrom-Json) | ForEach-Object { $_ } | ForEach-Object { [string]$_.code })
+        $cat.Count | Should -BeGreaterThan 50
+        foreach ($w in @($script:LookupTooLarge, $script:Timeout, $script:Syntax, $script:CountLess, $script:Slices, $script:Lost, 'it failed: something nobody has seen before')) {
+            $c = Get-SIReportCauseHeadCode -Facts @((Fact 'R' 'Failed' $w))
+            $cat | Should -Contain $c -Because $w
+        }
+        $a = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'data-model\errors.locked.json'))
+        $b = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'pro-management\src\SI.Management.Core\ProData\DataModel\errors.locked.json'))
+        $b | Should -BeExactly $a
+    }
+    It 'the code goes in front after the report-incomplete class is set, and before the run-fault rules (which leave this run alone)' {
+        $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-TelemetrySend.ps1'))
+        $src | Should -Match ([regex]::Escape('$headCode = [string](Get-SIReportCauseHeadCode -Facts @($RunContext.ReportCauses) -HoldFields:$headHold)'))
+        $i = $src.IndexOf('Get-SIReportCauseHeadCode -Facts')
+        $i | Should -BeGreaterThan $src.IndexOf('$runArgs.ErrorClass = (Get-SITelemetryState).ReportIncompleteClass')
+        $i | Should -BeLessThan $src.IndexOf('$runFaultCode = ''''')
     }
 }

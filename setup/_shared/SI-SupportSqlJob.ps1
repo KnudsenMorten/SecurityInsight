@@ -181,7 +181,7 @@ function Get-SISupportSqlJobPlan {
         }
     }
     # 4. the environment, the image and the pull identity: those of an engine job (never an identity it does not carry)
-    $eng = @(@($Shape.Jobs) | Where-Object { [string](Get-SIPnProp $_ @('name')) -notmatch '(?i)updater|tagging|supportsql' -and -not (Test-SISupportSqlJobOneTime $_) })
+    $eng = @(@($Shape.Jobs) | Where-Object { [string](Get-SIPnProp $_ @('name')) -notmatch '(?i)updater|tagging|supportsql|support-query' -and -not (Test-SISupportSqlJobOneTime $_) })
     $tpl = $eng | Select-Object -First 1
     if (-not $tpl) { $p.Problems.Add('no engine job was found to take the environment, the image and the pull identity from') }
     else {

@@ -2,6 +2,7 @@
   "version": "3.1.56.2",
   "date": "2026-11-28",
   "type": "security",
+  "imageLabel": "Microsoft security image update (2026-11-28)",
   "summary": "Security update of the base images.",
   "new": [],
   "fixes": [

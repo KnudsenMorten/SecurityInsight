@@ -91,7 +91,7 @@
             <div><label for="a-name">Name</label><input id="a-name" name="Name" required maxlength="256" /></div>
             <div><label for="a-desc">Description</label><input id="a-desc" name="Description" maxlength="2000" /></div>
             <div><label for="a-owner">Owner</label><input id="a-owner" name="Owner" maxlength="256" /></div>
-            <div><label for="a-mail">Owner e-mail</label><input id="a-mail" name="OwnerMail" type="email" maxlength="256" /></div>
+            <div><label for="a-mail">Owner e-mail</label><input id="a-mail" name="OwnerMail" type="email" maxlength="256" data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" data-fill-name="#a-owner" /></div>
             <div><label for="a-crit">Criticality</label><select id="a-crit" name="Criticality"><option value="">(not set)</option>@foreach (var c in CmdbVocabulary.Criticalities) { <option>@c</option> }</select></div>
             <div><label for="a-sens">Data sensitivity</label><select id="a-sens" name="DataSensitivity"><option value="">(not set)</option>@foreach (var c in CmdbVocabulary.Sensitivities) { <option>@c</option> }</select></div>
             <div><label for="a-env">Environment</label><input id="a-env" name="Environment" maxlength="64" placeholder="Production" /></div>

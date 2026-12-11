@@ -102,7 +102,8 @@ var info = s.MoreInfo;
             </div>
             break;
         case EditorKind.Chips:
-            <div class="set-chips" data-chips data-mail="@(s.IsMailList ? "true" : "false")">
+            @* #1658: a mail list finds people and groups by name (the person picker, settings.js initChips) *@
+            <div class="set-chips" data-chips data-mail="@(s.IsMailList ? "true" : "false")" data-search-url="@(s.IsMailList && editable ? PersonPick.Url(User) : null)">
                 <textarea id="@id" name="v:@n" rows="3" spellcheck="false" disabled="@(!editable)"
                           placeholder="@(s.IsMailList ? "One e-mail address per line" : "One per line")">@string.Join("\n", f.Items)</textarea>
             </div>
@@ -120,7 +121,10 @@ var info = s.MoreInfo;
             <p class="set-elsewhere">@SettingsDiff.Display(f.Row?.ValueJson ?? SettingsLayout.DefaultRaw(s), f.Row?.KeyVaultSecretName) -- <a href="@f.ElsewhereUrl">change it here</a></p>
             break;
         default:
-            <input type="text" id="@id" name="v:@n" value="@f.Text" spellcheck="false" placeholder="@SettingsLayout.Placeholder(s)" disabled="@(!editable)" />
+            @* #1658: a setting that holds one mail address gets the person picker *@
+            var onePerson = editable && PersonPick.MailSettings.Contains(n);
+            <input type="text" id="@id" name="v:@n" value="@f.Text" spellcheck="false" placeholder="@SettingsLayout.Placeholder(s)" disabled="@(!editable)"
+                   data-person-pick="@(onePerson ? PersonPick.Mode(User) : null)" data-search-url="@(onePerson ? PersonPick.Url(User) : null)" />
             break;
     }
     @if (f.Editor != EditorKind.Elsewhere)

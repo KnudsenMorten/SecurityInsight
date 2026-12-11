@@ -7458,3 +7458,64 @@ CREATE TABLE sidata.CiFindingTouched (
 -- from the base build only when its finding hash and this context are the base's. Additive; NULL = never carried.
 IF COL_LENGTH('sidata.RemediationTaskRowStage', 'CtxHash') IS NULL
     ALTER TABLE sidata.RemediationTaskRowStage ADD CtxHash BINARY(32) NULL;
+-- ---------------------------------------------------------------------------------------------
+-- THE DEVICES A LICENCE COUNTS (#1652; owner decision 2026-12-09: "Only managed devices: onboarded to Defender or managed by
+-- Intune/Entra, seen in the last 30 days"). THE ONE RULE, held once in @SILicensedDeviceRule and made into two views from that
+-- one text: sidata.vLicensedDeviceBuild over the CIs being built (sidata.Ci / sidata.CiLink) and sidata.vLicensedDevicePub over
+-- the published copies (sidata.CiPub / sidata.CiLinkPub). sidata.vLicensedDevice is what EVERY reader counts -- the web app's
+-- licence banner, Get Started, the Licence card, the heartbeat's devices key and the endpoint run's licence line: the published
+-- copy once one is published (sidata.PublishedRun 'current' CopiedAt, the pages' own rule), the CIs being built before that.
+-- A device counts when ALL hold:
+--   * a device CI (Class device) that is not retired;
+--   * not IoT, a network device or a printer: asset type IoT / Network device / Printer, or asset subtype Switch, Router,
+--     Firewall, Wireless access point, Printer, Multifunction printer, Smart TV, Speaker, Media streamer, Smart home device,
+--     Camera (the classification's own values);
+--   * MANAGED, and seen in the last 30 days BY WHAT MANAGES IT:
+--       Defender for Endpoint  onboarding status onboarded, and a Defender (mde) or Exposure Graph (eg) link seen in 30 days;
+--       Intune                 an Intune link (Intune's managed devices) seen in 30 days (its last sync);
+--       Microsoft Entra        an Entra device link seen in 30 days, and joined or hybrid joined (registered never counts).
+--   A link a source proved deleted (State gone) never counts. Discovered-only devices never count.
+-- Read only by everyone; db_datareader reads the views. No table, no data.
+-- ---------------------------------------------------------------------------------------------
+DECLARE @SILicensedDeviceRule nvarchar(max) = N'SELECT c.CiId, c.Name, c.AssetType, c.AssetSubtype, c.OsPlatform, c.OnboardingStatus, c.LastSeen,
+       CONVERT(bit, CASE WHEN c.OnboardingStatus = N''onboarded'' AND k.DefenderLastSeen >= w.Since THEN 1 ELSE 0 END) AS ByDefender,
+       CONVERT(bit, CASE WHEN k.IntuneLastSeen >= w.Since THEN 1 ELSE 0 END) AS ByIntune,
+       CONVERT(bit, CASE WHEN k.EntraLastSeen >= w.Since AND j.JoinType IN (N''entra_joined'', N''hybrid_joined'') THEN 1 ELSE 0 END) AS ByEntra
+FROM {CI} AS c
+CROSS APPLY (SELECT DATEADD(day, -30, SYSUTCDATETIME()) AS Since) AS w
+OUTER APPLY (SELECT MAX(CASE WHEN l.Provider IN (N''mde'', N''eg'') THEN l.LastSeen END) AS DefenderLastSeen,
+                    MAX(CASE WHEN l.Provider = N''intune'' THEN l.LastSeen END) AS IntuneLastSeen,
+                    MAX(CASE WHEN l.Provider = N''entra'' AND l.RecordType = N''device'' THEN l.LastSeen END) AS EntraLastSeen
+             FROM {LINK} AS l WHERE l.CiId = c.CiId AND ISNULL(l.State, N'''') <> N''gone'') AS k
+OUTER APPLY (SELECT CASE WHEN k.EntraLastSeen >= w.Since AND ISJSON(c.DocJson) = 1 THEN CONVERT(nvarchar(64), JSON_VALUE(c.DocJson, ''$.si_join_type'')) END AS JoinType) AS j
+WHERE c.Class = N''device''
+  AND ISNULL(c.Lifecycle, N'''') <> N''retired''
+  AND ISNULL(c.AssetType, N'''') NOT IN (N''IoT'', N''Network device'', N''Printer'')
+  AND ISNULL(c.AssetSubtype, N'''') NOT IN (N''Switch'', N''Router'', N''Firewall'', N''Wireless access point'', N''Printer'', N''Multifunction printer'',
+                                        N''Smart TV'', N''Speaker'', N''Media streamer'', N''Smart home device'', N''Camera'')
+  AND ((c.OnboardingStatus = N''onboarded'' AND k.DefenderLastSeen >= w.Since)
+       OR k.IntuneLastSeen >= w.Since
+       OR (k.EntraLastSeen >= w.Since AND j.JoinType IN (N''entra_joined'', N''hybrid_joined'')))';
+DECLARE @SILicensedDeviceCols nvarchar(400) = N'CiId, Name, AssetType, AssetSubtype, OsPlatform, OnboardingStatus, LastSeen, ByDefender, ByIntune, ByEntra';
+DECLARE @SILicensedDeviceSql nvarchar(max);
+IF OBJECT_ID(N'sidata.Ci') IS NOT NULL AND OBJECT_ID(N'sidata.CiLink') IS NOT NULL
+BEGIN
+    SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDeviceBuild AS ' + REPLACE(REPLACE(@SILicensedDeviceRule, N'{CI}', N'sidata.Ci'), N'{LINK}', N'sidata.CiLink');
+    EXEC (@SILicensedDeviceSql);
+    IF OBJECT_ID(N'sidata.CiPub') IS NOT NULL AND OBJECT_ID(N'sidata.CiLinkPub') IS NOT NULL AND COL_LENGTH(N'sidata.PublishedRun', N'CopiedAt') IS NOT NULL
+    BEGIN
+        SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDevicePub AS ' + REPLACE(REPLACE(@SILicensedDeviceRule, N'{CI}', N'sidata.CiPub'), N'{LINK}', N'sidata.CiLinkPub');
+        EXEC (@SILicensedDeviceSql);
+        SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDevice AS
+SELECT ' + @SILicensedDeviceCols + N' FROM sidata.vLicensedDevicePub
+WHERE EXISTS (SELECT 1 FROM sidata.PublishedRun WHERE Name = N''current'' AND CopiedAt IS NOT NULL)
+UNION ALL
+SELECT ' + @SILicensedDeviceCols + N' FROM sidata.vLicensedDeviceBuild
+WHERE NOT EXISTS (SELECT 1 FROM sidata.PublishedRun WHERE Name = N''current'' AND CopiedAt IS NOT NULL)';
+    END
+    ELSE
+        SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDevice AS SELECT ' + @SILicensedDeviceCols + N' FROM sidata.vLicensedDeviceBuild';
+    -- the view the licence reads, over the build view made just above (one guard per EXEC, as every statement of this file)
+    IF OBJECT_ID(N'sidata.vLicensedDeviceBuild') IS NOT NULL
+    EXEC (@SILicensedDeviceSql);
+END

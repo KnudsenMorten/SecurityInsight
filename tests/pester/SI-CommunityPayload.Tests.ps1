@@ -597,8 +597,10 @@ Describe 'the licence files match the edition split' {
     It 'LICENSE-PRO names every excluded Pro code/config path' {
         $pro = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'LICENSE-PRO')
         # a path is named by itself, or by the folder it is in (engine/asset-cmdb: one folder entry since 3.1.73)
+        # (a vendored helper's own tests -- engine/_shared/vendor/<helper>/*.Tests.ps1, kept byte for byte, SHARED-METHOD-1 -- are
+        #  tests, not Pro code: excluded from the public payload, never a LICENSE-PRO line, as tests/*)
         $named = { param([string]$Path) $parts = $Path -split '/'; for ($i = $parts.Count; $i -ge [Math]::Min(2, $parts.Count); $i--) { if ($pro.IndexOf(($parts[0..($i - 1)] -join '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; $false }
-        $missing = @($script:ProExclude | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'tests/*' -and $_ -ne 'LICENSE-PRO' -and $_ -notin 'pro-management/tests', 'pro-management/SI.Management.sln', 'pro-management/docs-screens', 'pro-management/deploy/internal' } |
+        $missing = @($script:ProExclude | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'tests/*' -and $_ -notlike 'engine/_shared/vendor/*/*.Tests.ps1' -and $_ -ne 'LICENSE-PRO' -and $_ -notin 'pro-management/tests', 'pro-management/SI.Management.sln', 'pro-management/docs-screens', 'pro-management/deploy/internal' } |
             Where-Object { -not (& $named $_) })
         $missing | Should -BeNullOrEmpty
     }

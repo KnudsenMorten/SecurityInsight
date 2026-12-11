@@ -120,7 +120,7 @@
     @if (Model.TestError is not null) { <div class="notice error" role="alert" data-mail-test-error>@Model.TestError</div> }
     @if (Model.TestMessage is not null) { <div class="notice ok" role="status" data-mail-test-queued>@Model.TestMessage</div> }
     <form method="post" asp-page-handler="TestMail" class="filterbar" aria-labelledby="h-mail-test">
-        <div class="wide"><label for="m-to">Recipient</label><input id="m-to" type="email" name="TestTo" value="@Model.TestTo" maxlength="254" required /></div>
+        <div class="wide"><label for="m-to">Recipient</label><input id="m-to" type="email" name="TestTo" value="@Model.TestTo" maxlength="254" required data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" /></div>
         <div class="actions"><button type="submit">Send test mail</button></div>
     </form>
 

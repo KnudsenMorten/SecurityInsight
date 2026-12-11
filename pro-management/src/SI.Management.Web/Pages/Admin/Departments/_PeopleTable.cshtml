@@ -53,7 +53,7 @@
                         }
                         else
                         {
-                            <input name="rows[@i].Person" value="@row.Person" list="people-suggest" autocomplete="off" maxlength="256" aria-label="Person" placeholder="type a name or e-mail address" data-person-input />
+                            <input name="rows[@i].Person" value="@row.Person" autocomplete="off" maxlength="256" aria-label="Person" placeholder="type a name or e-mail address" data-person-input />
                             <span class="people-outside" data-person-outside hidden="@(string.IsNullOrEmpty(row.Name) && string.IsNullOrEmpty(row.Company))">
                                 <input name="rows[@i].Name" value="@row.Name" maxlength="256" aria-label="Name of the outside person" placeholder="name (outside person)" />
                                 <input name="rows[@i].Company" value="@row.Company" maxlength="256" aria-label="Company" placeholder="company" />
@@ -66,11 +66,10 @@
             }
         </tbody>
     </table>
-    <datalist id="people-suggest"></datalist>
     <template data-person-template>
         <tr data-person-row>
             <td>
-                <input name="rows[__i__].Person" list="people-suggest" autocomplete="off" maxlength="256" aria-label="Person" placeholder="type a name or e-mail address" data-person-input />
+                <input name="rows[__i__].Person" autocomplete="off" maxlength="256" aria-label="Person" placeholder="type a name or e-mail address" data-person-input />
                 <span class="people-outside" data-person-outside hidden>
                     <input name="rows[__i__].Name" maxlength="256" aria-label="Name of the outside person" placeholder="name (outside person)" />
                     <input name="rows[__i__].Company" maxlength="256" aria-label="Company" placeholder="company" />

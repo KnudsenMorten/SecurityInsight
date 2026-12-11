@@ -1078,6 +1078,18 @@ function Invoke-SIUpdaterDbJob {
         $so = Get-SIUpdaterSupportStandingInput -SIRoot $SIRoot -Store $Store
         $extra = @{}; if ($so.ClientId) { $extra['SI_DBINIT_SUPPORT_STANDING_OFF'] = $so.ClientId }
         if ($so.Why) { Write-UpdLog $so.Why }
+        # #1637 (framework PRIVATE-SUPPORT-READ-1): the support read identity id-si-support-read kept present (made, read back)
+        # BEFORE the run, and named to it -- the job makes its user, the journal, the views and exactly its approved rights
+        # (setup\_shared\SI-SupportReadSql.ps1). Never a hold: a failure is one line, the next update tries again.
+        $sqLib = [IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-SupportQuerySetup.ps1')
+        if (Test-Path -LiteralPath $sqLib) {
+            try {
+                . $sqLib
+                $sqMi = Set-SISupportQueryIdentity -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Location $tpl.Location -Sleep $Sleep
+                if ($sqMi.Ok) { $extra['SI_DBINIT_SUPPORT_READ'] = $sqMi.ClientId; if ($sqMi.Made) { Write-UpdLog ('support query: the read identity {0} was made, and read back' -f (Get-SISupportQueryNames).Identity) } }
+                else { Write-UpdLog ('WARNING: support query: {0} -- the database setup job leaves the support read out this time; the next update tries again' -f $sqMi.Problem) }
+            } catch { Write-UpdLog ('WARNING: support query: the read identity was not checked ({0}) -- the next update tries again' -f $_.Exception.Message) }
+        }
         # SECURE-WEB-1 "no leftovers": a web app that reads back SWITCHED to Microsoft's built-in sign-in no longer uses the
         # earlier sign-in front's database store -- the job no longer makes it and drops it (read back from its own row)
         $global:SI_UpdaterSigninDrop = $null

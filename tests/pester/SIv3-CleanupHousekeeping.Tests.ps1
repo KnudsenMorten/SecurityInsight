@@ -540,6 +540,119 @@ Describe '#1063 (3.0.30): a flow wake-up DURING a run (FlowBusy) reaches the cle
     }
 }
 
+Describe '#1666 (3.1.90): while the runs follow each other -- the verdict once per run, the load-paced width, the rows waiting named' {
+    It 'the verdict (pure): rows left grew over TWO runs in a row = behind; over one run = grew, not behind; the same or fewer = not; the same run or an unknown count = not judged' {
+        $a = T 25; $b = T 26
+        $one = Get-SIDataHousekeepingRunVerdict -RunStartUtc $b -RowsLeft 7900000 -PrevRunStartUtc $a -PrevRunLeft 7460000
+        $one.NewRun | Should -BeTrue; $one.Grew | Should -BeTrue; $one.GrewRuns | Should -Be 1; $null -eq $one.Behind | Should -BeTrue -Because 'one run''s growth is said, never a ticket, and not judged'
+        $v = Get-SIDataHousekeepingRunVerdict -RunStartUtc $b -RowsLeft 7900000 -PrevRunStartUtc $a -PrevRunLeft 7460000 -PrevGrewRuns 1
+        $v.Behind | Should -BeTrue; $v.GrewRuns | Should -Be 2; $v.RunLeft | Should -Be 7900000; $v.RunStart | Should -Be $b
+        (Get-SIDataHousekeepingRunVerdict -RunStartUtc $b -RowsLeft 7000000 -PrevRunStartUtc $a -PrevRunLeft 7460000 -PrevGrewRuns 5).GrewRuns | Should -Be 0 -Because 'a run that removed more than it added ends the series'
+        (Get-SIDataHousekeepingRunVerdict -RunStartUtc $b -RowsLeft 7000000 -PrevRunStartUtc $a -PrevRunLeft 7460000).Behind | Should -BeFalse
+        (Get-SIDataHousekeepingRunVerdict -RunStartUtc $b -RowsLeft 7460000 -PrevRunStartUtc $a -PrevRunLeft 7460000).Behind | Should -BeFalse
+        $same = Get-SIDataHousekeepingRunVerdict -RunStartUtc $a -RowsLeft 9 -PrevRunStartUtc $a -PrevRunLeft 1
+        $same.NewRun | Should -BeFalse; $null -eq $same.Behind | Should -BeTrue; $null -eq $same.RunStart | Should -BeTrue
+        $first = Get-SIDataHousekeepingRunVerdict -RunStartUtc $b -RowsLeft 5
+        $first.NewRun | Should -BeTrue; $null -eq $first.Behind | Should -BeTrue -Because 'no run before it to compare with'; $first.RunLeft | Should -Be 5
+        $unk = Get-SIDataHousekeepingRunVerdict -RunStartUtc $b -RowsLeft $null -PrevRunStartUtc $a -PrevRunLeft 5
+        $null -eq $unk.Behind | Should -BeTrue; $null -eq $unk.RunStart | Should -BeTrue -Because 'a count not read judges nothing and records nothing'
+        $null -eq (Get-SIDataHousekeepingRunVerdict -RunStartUtc $null -RowsLeft 5).Behind | Should -BeTrue
+    }
+    It 'one run that grew: an INFO line and runGrew 1, never behind; nothing else removed than before' {
+        $state = @((Row 1 (T 1) Complete -Retired -RetiredAt (T 26)), (Row 3 (T 3) Complete), (Row 4 (T 4) Complete))
+        $d = New-HkData -State $state -Rows @{ 1 = 5 }
+        $prev = (Get-SIDataHousekeepingValue -State 'removing' -CollectionsLeft 1 -RowsLeft 3 -AtUtc (T 24) -RunStartUtc (T 24) -RunLeft 3)
+        $s = New-Settings -Runs 1 -RunStart (T 25) -Previous $prev
+        $lines = New-Object System.Collections.Generic.List[string]
+        $r = Invoke-SIDataStoppedRunCleanup -Invoke $d.Invoke -SettingsInvoke $s.Invoke -RaRunning { $null } -JobRunning { param($j) $null } -NowUtc (T 7 8) -TimeBudgetSeconds 60 -Log { param($l, $m) $lines.Add("$l|$m") }.GetNewClosure()
+        $null -eq $r.RunVerdict.Behind | Should -BeTrue; $r.RunVerdict.Grew | Should -BeTrue
+        $rec = $s.Recorded[$s.Recorded.Count - 1] | ConvertFrom-Json
+        $null -eq $rec.PSObject.Properties['behind'] | Should -BeTrue; $rec.runGrew | Should -Be 1; $rec.runLeft | Should -Be 5
+        @($lines | Where-Object { $_ -match '^INFO\|housekeeping: about 5 row\(s\) wait for removal now, 3 when the run before began' }).Count | Should -Be 1
+        @($lines | Where-Object { $_ -match '^WARN\|housekeeping: the clean-up of old data falls behind' }).Count | Should -Be 0
+        $d.Left['1'].Count | Should -Be 5
+    }
+    It 'review S1: one growing run never clears an existing "behind" (not judged); a run that did not grow clears it' {
+        $state = @((Row 1 (T 1) Complete -Retired -RetiredAt (T 26)), (Row 3 (T 3) Complete), (Row 4 (T 4) Complete))
+        $d = New-HkData -State $state -Rows @{ 1 = 5 }
+        # behind since T 23; the run before did not grow (runGrew 0) -- this one grows: one run, not judged
+        $prev = (Get-SIDataHousekeepingValue -State 'removing' -CollectionsLeft 1 -RowsLeft 3 -AtUtc (T 24) -RunStartUtc (T 24) -RunLeft 3 -RunGrew 0 -BehindSinceUtc (T 23))
+        $s = New-Settings -Runs 1 -RunStart (T 25) -Previous $prev
+        $r = Invoke-SIDataStoppedRunCleanup -Invoke $d.Invoke -SettingsInvoke $s.Invoke -RaRunning { $null } -JobRunning { param($j) $null } -NowUtc (T 7 8) -TimeBudgetSeconds 60 -Log $script:Quiet
+        $null -eq $r.RunVerdict.Behind | Should -BeTrue
+        $rec = $s.Recorded[$s.Recorded.Count - 1] | ConvertFrom-Json
+        $rec.behind | Should -Not -BeNullOrEmpty -Because 'an existing behind is kept by a run that is not judged'
+        ([datetime]$rec.behind).ToUniversalTime() | Should -Be (T 23)
+        $rec.runGrew | Should -Be 1
+        (Get-SIDataHousekeepingRunVerdict -RunStartUtc (T 26) -RowsLeft 2 -PrevRunStartUtc (T 25) -PrevRunLeft 5 -PrevGrewRuns 1).Behind | Should -BeFalse -Because 'did not grow: judged, not behind'
+    }
+    It 'the first wake-up of a NEW run, the SECOND run in a row with more rows waiting: behind recorded (si-data-1405), said once; nothing else removed than before' {
+        # collection 1 was marked AFTER this run began (T 26 > T 25): it waits (as before) -- 5 rows left
+        $state = @((Row 1 (T 1) Complete -Retired -RetiredAt (T 26)), (Row 3 (T 3) Complete), (Row 4 (T 4) Complete))
+        $d = New-HkData -State $state -Rows @{ 1 = 5 }
+        $prev = (Get-SIDataHousekeepingValue -State 'removing' -CollectionsLeft 1 -RowsLeft 3 -AtUtc (T 24) -RunStartUtc (T 24) -RunLeft 3 -RunGrew 1)
+        $s = New-Settings -Runs 1 -RunStart (T 25) -Previous $prev
+        $lines = New-Object System.Collections.Generic.List[string]
+        $r = Invoke-SIDataStoppedRunCleanup -Invoke $d.Invoke -SettingsInvoke $s.Invoke -RaRunning { $null } -JobRunning { param($j) $null } -NowUtc (T 7 8) -TimeBudgetSeconds 60 -Log { param($l, $m) $lines.Add("$l|$m") }.GetNewClosure()
+        $r.RunVerdict.Behind | Should -BeTrue; $r.RunVerdict.GrewRuns | Should -Be 2
+        $d.Left['1'].Count | Should -Be 5 -Because 'a collection marked during this run still waits for the run to end'
+        $rec = $s.Recorded[$s.Recorded.Count - 1] | ConvertFrom-Json
+        $rec.behind | Should -Not -BeNullOrEmpty; $rec.runLeft | Should -Be 5; $rec.runGrew | Should -Be 2
+        ([datetime]$rec.runStart).ToUniversalTime() | Should -Be (T 25)
+        @($lines | Where-Object { $_ -match '^WARN\|housekeeping: the clean-up of old data falls behind' }).Count | Should -Be 1
+    }
+    It 'the same run again: nothing judged, the run kept; a new run with FEWER rows waiting clears behind' {
+        $state = @((Row 1 (T 1) Complete -Retired -RetiredAt (T 26)), (Row 3 (T 3) Complete), (Row 4 (T 4) Complete))
+        $d = New-HkData -State $state -Rows @{ 1 = 5 }
+        $prevSame = (Get-SIDataHousekeepingValue -State 'removing' -CollectionsLeft 1 -RowsLeft 5 -AtUtc (T 25) -RunStartUtc (T 25) -RunLeft 2)
+        $s1 = New-Settings -Runs 1 -RunStart (T 25) -Previous $prevSame
+        $r1 = Invoke-SIDataStoppedRunCleanup -Invoke $d.Invoke -SettingsInvoke $s1.Invoke -RaRunning { $null } -JobRunning { param($j) $null } -NowUtc (T 7 9) -TimeBudgetSeconds 60 -Log $script:Quiet
+        $null -eq $r1.PSObject.Properties['RunVerdict'] | Should -BeTrue
+        $rec1 = $s1.Recorded[$s1.Recorded.Count - 1] | ConvertFrom-Json
+        $rec1.runLeft | Should -Be 2 -Because 'the run''s own start count is kept, never moved within the run'
+        $null -eq $rec1.PSObject.Properties['behind'] | Should -BeTrue
+        $prevBehind = (Get-SIDataHousekeepingValue -State 'removing' -CollectionsLeft 1 -RowsLeft 9 -AtUtc (T 24) -RunStartUtc (T 24) -RunLeft 9 -BehindSinceUtc (T 24) -RunGrew 3)
+        $s2 = New-Settings -Runs 1 -RunStart (T 25) -Previous $prevBehind
+        $r2 = Invoke-SIDataStoppedRunCleanup -Invoke $d.Invoke -SettingsInvoke $s2.Invoke -RaRunning { $null } -JobRunning { param($j) $null } -NowUtc (T 7 10) -TimeBudgetSeconds 60 -Log $script:Quiet
+        $r2.RunVerdict.Behind | Should -BeFalse
+        $rec2 = $s2.Recorded[$s2.Recorded.Count - 1] | ConvertFrom-Json
+        $null -eq $rec2.PSObject.Properties['behind'] | Should -BeTrue -Because 'fewer rows wait than when the run before began'
+        $rec2.runGrew | Should -Be 0
+    }
+    It 'while a run goes the removal gets the load-paced width (one range first, the database''s cores at most) when the seam can run ranges at once' {
+        Mock Get-SIDataHousekeepingWidthMax { [pscustomobject]@{ Max = 3; ConnectionInfo = 'cs' } }
+        $script:SeenPace = $null; $script:SeenFinish = $false
+        Mock Invoke-SIDataCollectionRetention { if ($FinishOnly) { $script:SeenFinish = $true; $script:SeenPace = $Pace }; [pscustomobject]@{ Status = 'ok'; Rows = @{}; Removed = @(); Paused = ''; Stopped = $false } }
+        $state = @((Row 1 (T 1) Complete -Retired -RetiredAt (T 20)), (Row 3 (T 3) Complete), (Row 4 (T 4) Complete))
+        $d = New-HkData -State $state -Rows @{ 1 = 5 }
+        $null = Invoke-SIDataStoppedRunCleanup -Invoke $d.Invoke -SettingsInvoke (New-Settings -Runs 1 -RunStart (T 25)).Invoke -RaRunning { $null } -JobRunning { param($j) $null } -NowUtc (T 7 8) -TimeBudgetSeconds 60 -Log $script:Quiet
+        $script:SeenFinish | Should -BeTrue
+        $script:SeenPace | Should -Not -BeNullOrEmpty
+        $script:SeenPace['Width'] | Should -Be 1; $script:SeenPace['Max'] | Should -Be 3; $script:SeenPace['Target'] | Should -Be 3
+        $script:SeenPace['CalmOnlyRead'] | Should -BeTrue -Because 'while a run goes it widens only on a calm load that was read'
+        $script:SeenPace['StallSeconds'] | Should -Be 60
+    }
+    It 'a seam that cannot run ranges at once removes one range at a time, as before (no pace)' {
+        $w = Get-SIDataHousekeepingWidthMax -Invoke { param($s, $p, $m) 0 }
+        $w.Max | Should -Be 1; $null -eq $w.ConnectionInfo | Should -BeTrue
+    }
+    It 'the fill warnings name the rows still waiting for removal; nothing waiting = the text as before' {
+        $plain = Get-SIDataFillVerdict -Value '410000|512000' -WarnPercent 70
+        $named = Get-SIDataFillVerdict -Value '410000|512000' -WarnPercent 70 -WaitingRows 7898360
+        $named.Text | Should -Be ($plain.Text + ' About 7,898,360 row(s) of collections SecurityInsight no longer keeps are still waiting to be removed; the space comes back as they are removed.')
+        (Get-SIDataFillVerdict -Value '410000|512000' -WaitingRows 0).Text | Should -Be $plain.Text
+        $k0 = Get-SIDataKeepCollectionsDecision -Setting 2 -FillPercent 80 -NewestMark 'x' -LiveComplete 2 -UsedMb 410000 -MaxMb 512000
+        $k1 = Get-SIDataKeepCollectionsDecision -Setting 2 -FillPercent 80 -NewestMark 'x' -LiveComplete 2 -UsedMb 410000 -MaxMb 512000 -WaitingRows 7898360
+        $k1.Text | Should -Be ($k0.Text + ' About 7,898,360 row(s) of collections SecurityInsight no longer keeps are still waiting to be removed; the space comes back as they are removed.')
+        $k1.Keep | Should -Be $k0.Keep
+        (Get-SIDataKeepCollectionsDecision -Setting 2 -FillPercent 40 -WaitingRows 5).Text | Should -Be '' -Because 'not full: no warning at all'
+    }
+    It 'the record stays under 400 characters with the run''s start and count' {
+        $v = Get-SIDataHousekeepingValue -State 'paused' -CollectionsLeft 7 -RowsLeft 7895696 -RemovedRows 0 -LastRemovedAtUtc (T 25) -Why ('x' * 160) -AtUtc (T 26) -Ranges 3 -RatePerMin 2500 -NeedPerMin 7300 -BehindSinceUtc (T 24) -TailSeconds 12 -RunStartUtc (T 25) -RunLeft 7461900
+        $v.Length | Should -BeLessThan 400
+        ($v | ConvertFrom-Json).runLeft | Should -Be 7461900
+    }
+}
 Describe 'on a real SQL Server' {
     BeforeAll {
         function script:New-LocalInvoke([string]$Db) {
@@ -739,6 +852,58 @@ Describe 'several key ranges at once (Invoke-SIDataRetireRangesWide)' {
         }
     }
     BeforeEach { $script:Waves.Clear() }
+    It '#1666 end to end: while a run goes the removal goes in waves through the wide path -- a collection marked AFTER the run began and the published one keep every row' {
+        Mock Get-SIDataHousekeepingWidthMax { [pscustomobject]@{ Max = 3; ConnectionInfo = { @{} } } }
+        Mock Invoke-SISqlPacing { [pscustomobject]@{ WaitedMs = 0L; Shrink = $false; State = 'normal'; Load = $null; Deadline = $false; Calm = $true } }
+        $state = @((Row 1 (T 1) Complete -Retired -RetiredAt (T 20)), (Row 2 (T 2) Complete -Retired -RetiredAt (T 26)),
+                   (Row 5 (T 5) Complete -Retired -RetiredAt (T 20) -Published), (Row 3 (T 3) Complete), (Row 4 (T 4) Complete))
+        $d = New-WideData -Rows @{ 1 = 30; 2 = 30; 5 = 30 } -Marked @('1', '2', '5') -Published '5' -State $state; $script:WaveData = $d
+        $r = Invoke-SIDataStoppedRunCleanup -Invoke $d.Invoke -SettingsInvoke (New-Settings -Runs 1 -RunStart (T 25)).Invoke -RaRunning { $null } -JobRunning { param($j) $null } -NowUtc (T 7 8) -TimeBudgetSeconds 120 -Log $script:Quiet
+        $r.Status | Should -Be 'ok'
+        $d.Left['1'].Count | Should -Be 0 -Because 'marked before the run began: removed while it goes'
+        $d.Left['2'].Count | Should -Be 30 -Because 'marked after the run began: every row stays until the run is over'
+        $d.Left['5'].Count | Should -Be 30 -Because 'the published collection is never removed'
+        $script:Waves.Count | Should -BeGreaterThan 0 -Because 'the removal went through the wide path (several ranges at once)'
+        @($script:Waves | Where-Object { $_ -gt 3 }).Count | Should -Be 0
+        @($d.Sent | Where-Object { $_.Sql -match 'AS Lo|CONVERT\(bigint, @Upto\)' -and @('2', '5') -contains [string]$_.P['CollectionId'] }).Count | Should -Be 0 -Because 'neither is ever asked'
+    }
+    It '#1666 P4: while a run goes a wave''s held-up range is cancelled within 60 s (Pace.StallSeconds), not half the wake-up' {
+        Mock Invoke-SISqlPacing { [pscustomobject]@{ WaitedMs = 0L; Shrink = $false; State = 'normal'; Load = $null; Deadline = $false; Calm = $true } }
+        $script:SeenStall = New-Object System.Collections.Generic.List[int]
+        Mock Invoke-SIDataParallelRanges {
+            $script:SeenStall.Add([int]$StallSeconds)
+            , @(foreach ($r in @($Ranges)) { $n = & $script:WaveData.Invoke $Sql @{ CollectionId = [string]$CollectionId; After = [long]$r[0]; Upto = [long]$r[1]; MarkedBefore = $Params['MarkedBefore'] } 'scalar'; [pscustomobject]@{ N = [long]$n; Ms = 1L } })
+        }
+        $three = [long]3
+        $d = New-WideData -Rows @{ 1 = 40 } -Marked @('1'); $script:WaveData = $d
+        $r = Invoke-SIDataRetireRangesWide -Invoke $d.Invoke -Table Finding -CollectionId '1' -BatchSize ([ref]$three) -DeadlineUtc ([datetime]::UtcNow.AddHours(1)) -Pace @{ Width = 1; Target = 3; Max = 3; ConnectionInfo = { @{} }; Log = $script:Quiet; CalmOnlyRead = $true; StallSeconds = 60 }
+        $r.Rows | Should -Be 40
+        $script:SeenStall.Count | Should -BeGreaterThan 0
+        @($script:SeenStall | Sort-Object -Unique) | Should -Be @(60)
+        # without it (the idle clean-up): half of what is left of the wake-up, as before
+        $script:SeenStall.Clear(); $d2 = New-WideData -Rows @{ 1 = 40 } -Marked @('1'); $script:WaveData = $d2
+        $null = Invoke-SIDataRetireRangesWide -Invoke $d2.Invoke -Table Finding -CollectionId '1' -BatchSize ([ref]$three) -DeadlineUtc ([datetime]::UtcNow.AddHours(1)) -Pace @{ Width = 1; Target = 3; Max = 3; ConnectionInfo = { @{} }; Log = $script:Quiet }
+        @($script:SeenStall | Where-Object { $_ -lt 1000 }).Count | Should -Be 0
+    }
+    It '#1666 P3: while a run goes (CalmOnlyRead) the waves widen only on a calm verdict from a load that was READ' {
+        $three = [long]3
+        # pacing off (no load can be read): one range at a time, every row still removed
+        $d0 = New-WideData -Rows @{ 1 = 40 } -Marked @('1'); $script:WaveData = $d0
+        $r0 = Invoke-SIDataRetireRangesWide -Invoke $d0.Invoke -Table Finding -CollectionId '1' -BatchSize ([ref]$three) -Pace @{ Width = 1; Target = 3; Max = 3; ConnectionInfo = { @{} }; Log = $script:Quiet; CalmOnlyRead = $true }
+        $r0.Rows | Should -Be 40; $script:Waves.Count | Should -Be 0 -Because 'pacing off is never read as calm while a run goes'
+        # a load read but not calm (unknown / middling): still one range
+        Mock Invoke-SISqlPacing { [pscustomobject]@{ WaitedMs = 0L; Shrink = $false; State = 'normal'; Load = $null; Deadline = $false; Calm = $false } }
+        $d1 = New-WideData -Rows @{ 1 = 40 } -Marked @('1'); $script:WaveData = $d1
+        $r1 = Invoke-SIDataRetireRangesWide -Invoke $d1.Invoke -Table Finding -CollectionId '1' -BatchSize ([ref]$three) -Pace @{ Width = 1; Target = 3; Max = 3; ConnectionInfo = { @{} }; Log = $script:Quiet; CalmOnlyRead = $true }
+        $r1.Rows | Should -Be 40; $script:Waves.Count | Should -Be 0
+        # a load READ below the low mark (Calm): wider, never past the cores; the same rows
+        Mock Invoke-SISqlPacing { [pscustomobject]@{ WaitedMs = 0L; Shrink = $false; State = 'normal'; Load = $null; Deadline = $false; Calm = $true } }
+        $d2 = New-WideData -Rows @{ 1 = 40 } -Marked @('1'); $script:WaveData = $d2
+        $p2 = @{ Width = 1; Target = 3; Max = 3; ConnectionInfo = { @{} }; Log = $script:Quiet; CalmOnlyRead = $true }
+        $r2 = Invoke-SIDataRetireRangesWide -Invoke $d2.Invoke -Table Finding -CollectionId '1' -BatchSize ([ref]$three) -Pace $p2
+        $r2.Rows | Should -Be 40; $script:Waves.Count | Should -BeGreaterThan 0; @($script:Waves | Where-Object { $_ -gt 3 }).Count | Should -Be 0
+        @($d2.Gone | Sort-Object) | Should -Be @($d0.Gone | Sort-Object)
+    }
     It 'removes exactly the rows one range at a time removes -- in waves as wide as asked, never wider than the cores' {
         $serial = New-WideData -Rows @{ 1 = 40 } -Marked @('1')
         $one = [long]3

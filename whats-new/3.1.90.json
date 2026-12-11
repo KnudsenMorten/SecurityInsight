@@ -1,0 +1,38 @@
+{
+  "version": "3.1.90",
+  "date": "2026-12-11",
+  "type": "feature",
+  "summary": "Pick people by name in every person and mail field, and steadier runs on the largest installations.",
+  "new": [
+    {
+      "title": "Pick people by name everywhere",
+      "text": "Every field that takes a person or a mail address now lets admins search for the person by name and pick them from a list, in Settings, Get Started and the admin pages. You can still type an address yourself."
+    },
+    {
+      "title": "Sign-in names on the access page",
+      "text": "Admin > Access shows each person's sign-in name under their name, and the Changed column shows when a change was made."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The CMDB step finishes on large installations",
+      "text": "On the largest installations the CMDB step reads only the data it needs, in parts, so it finishes instead of running out of memory."
+    },
+    {
+      "title": "Large Risk Analysis reports split themselves",
+      "text": "A report whose lookup is too large for one request is split into smaller requests instead of running out of memory."
+    },
+    {
+      "title": "Old collections are removed faster",
+      "text": "While runs follow each other, the removal of old collections speeds up when the database is quiet and gives way to the data sync, so the database keeps its free space."
+    },
+    {
+      "title": "Long steps say they are still running",
+      "text": "A long database step now reports every few minutes that it is still working, so it is never mistaken for a stopped run."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Incomplete runs name their first cause by code, change records keep no reusable token, and missing resource group tags are filled in. Security image updates carry Microsoft's image name and date, and the access page mail field is wider."
+    }
+  ]
+}

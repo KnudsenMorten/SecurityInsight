@@ -12582,14 +12582,26 @@ the edition, never `features[]`). The **signed** licence decides: `limits` in th
 unsigned `limits` on the outer document is ignored; only whole numbers count), and the updater records them in
 `cfg.InstallState` 'Licence' for the web app. **Shown** wherever the edition is shown: the header (*Licence*), the
 Licence card on Settings, Get Started's licence step and Help's support facts ("Pro Business (250 devices)").
-**A warning, never a stop:** the devices are the CIs of class device that are not retired (`sidata.Ci`, kept 5 minutes);
+**Which devices count (one rule, defined once):** only MANAGED devices seen in the last 30 days -- onboarded to
+Defender for Endpoint (a Defender or Exposure Graph link seen in 30 days), managed by Intune (an Intune link, its last
+sync within 30 days), or joined / hybrid joined to Microsoft Entra (an Entra device link seen in 30 days; a registered,
+personal device never counts); a device that is retired, IoT, a network device or a printer (asset type IoT / Network
+device / Printer, or asset subtype Switch, Router, Firewall, Wireless access point, Printer, Multifunction printer,
+Smart TV, Speaker, Media streamer, Smart home device, Camera), or that Defender only discovered on the network, never
+counts; a device several sources manage counts once. The rule is ONE text in `sql\si-data-schema.sql`, made into
+`sidata.vLicensedDeviceBuild` (the CIs being built) and `sidata.vLicensedDevicePub` (the published copies);
+`sidata.vLicensedDevice` serves the published copy once one is published, the CIs being built before that. EVERY reader
+runs the same statement (`SELECT COUNT_BIG(*) FROM sidata.vLicensedDevice`): the banner, Get Started, the Licence card
+(which says in one line what counts), the heartbeat's `devices` key and the endpoint run's licence line -- so they can
+never differ. No view yet (a database before the update's schema) = no count and no banner, never another rule.
+**A warning, never a stop:** the count is kept 5 minutes by the web app;
 from 90 % of the limit every page shows a banner, above the limit + 10 % in the alarm colour -- nothing is refused,
 switched off or skipped, no feature gate reads the limit, every collection and every run goes on. SecurityInsight adds
-no devices by hand, so there is no "new item" to refuse. **At collection** the endpoint run counts the devices it
-discovered against the same limit, right after discovery (`engine\_shared\SI-LicenceLimit.ps1`): from 90 % it warns with
+no devices by hand, so there is no "new item" to refuse. **At collection** the endpoint run checks the same count
+against the same limit, right after discovery (`engine\_shared\SI-LicenceLimit.ps1`): from 90 % it warns with
 how many are left, above the limit it says how many are above it (alarm above + 10 %), always adding that every device
-was collected and nothing is left out, and what to do; the message also goes on the run's END record, the outcome
-unchanged. **First enforcing version:** none released yet -- the first
+is collected and nothing is left out, and what to do; the message also goes on the run's END record, the outcome
+unchanged; no count = nothing said. **First enforcing version:** none released yet -- the first
 SecurityInsight release that carries this is the one Invardia may issue a Business licence to.
 
 ### AI integration in Get Started -- one switch, the key in Key Vault (Pro web app)

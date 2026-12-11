@@ -26,7 +26,7 @@
         <legend>Entra user or group (only when "An Entra user or group" is chosen)</legend>
         <div><label for="@Model.Id("ek")">Kind</label><select id="@Model.Id("ek")" name="a.entraKind"><option value="user">User</option><option value="group">Group</option></select></div>
         <div><label for="@Model.Id("eid")">Object id</label><input id="@Model.Id("eid")" name="a.entraId" maxlength="36" /></div>
-        <div><label for="@Model.Id("en")">Name</label><input id="@Model.Id("en")" name="a.entraName" maxlength="256" /></div>
+        <div><label for="@Model.Id("en")">Name</label><input id="@Model.Id("en")" name="a.entraName" maxlength="256" data-person-pick="@PersonPick.Mode(User, "name")" data-search-url="@PersonPick.Url(User)" data-fill-id="#@Model.Id("eid")" data-fill-mail="#@Model.Id("em")" data-fill-kind="#@Model.Id("ek")" /></div>
         <div><label for="@Model.Id("em")">Mail (optional)</label><input id="@Model.Id("em")" name="a.entraMail" type="email" maxlength="256" /></div>
     </fieldset>
 }

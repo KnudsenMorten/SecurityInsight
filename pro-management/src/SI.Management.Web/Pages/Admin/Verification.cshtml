@@ -139,7 +139,7 @@ else
                                             <label for="vr-@i" class="sr-only">Why (audited)</label>
                                             <input id="vr-@i" name="Reason" required minlength="3" maxlength="2000" placeholder="Why (audited)" value="@g.Decision?.Reason" />
                                             <label for="vo-@i" class="sr-only">Reviewer</label>
-                                            <input id="vo-@i" name="Owner" maxlength="256" placeholder="Reviewer" value="@g.Decision?.Owner" />
+                                            <input id="vo-@i" name="Owner" maxlength="256" placeholder="Reviewer" value="@g.Decision?.Owner" data-person-pick="@PersonPick.Mode(User, "name")" data-search-url="@PersonPick.Url(User)" />
                                             <button type="submit" class="secondary">@(g.Decision is null ? "Save" : "Review (save again)")</button>
                                         </form>
                                         @if (g.Decision is not null)

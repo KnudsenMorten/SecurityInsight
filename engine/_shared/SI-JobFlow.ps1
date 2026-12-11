@@ -3883,6 +3883,8 @@ function Get-SIJobOrchestrationSwitchPlan {
         # own -- its own daily timer was a second collection that belonged to no run (found live). Its worker is event-triggered.
         if ($k -match '-producer$') { $k = Get-SIJobFlowStepKey $k }
         $row = { param($a, $c, $w) $out.Add([pscustomobject]@{ Job = [string]$j.Name; Action = $a; Cron = $c; Why = $w }) }
+        # #1637: caj-si-support-query is never switched -- started by its own queue only, whatever its trigger reads now
+        if ([string]$j.Name -ieq 'caj-si-support-query') { & $row 'keep' '' 'the support query: started by its own queue only'; continue }
         if ($tt -eq 'Event') { & $row 'keep' '' 'event-triggered (scaled by its queue)'; continue }
         if ($k -eq 'flow') {
             if ($Mode -eq 'flow') {

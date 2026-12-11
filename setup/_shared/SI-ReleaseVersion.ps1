@@ -111,9 +111,13 @@ function Get-SINextReleaseVersion {
     param([Parameter(Mandatory)][string]$BaseVersion, [string[]]$Released = @(), [string]$Commit = '', [object[]]$Assigned = @())
     $no = { param($why, $hi, $free) [pscustomobject]@{ Ok = $false; Version = ''; Reason = $why; Highest = $hi; NextFree = $free } }
     $base = ConvertTo-SIReleaseVersionParts $BaseVersion
-    # #1204: an IMAGE PATCH carries a fourth part on the release it is built on (3.1.6 -> 3.1.6.1, setup\Release-SIImagePatch.ps1)
-    # (a small counter -- a date stamp such as 3.0.0.202610272235 is the retired numbering and stays refused)
-    if ($null -eq $base -or $base.Count -lt 3 -or $base.Count -gt 4 -or ($base.Count -eq 4 -and $base[3] -gt 9999)) { return (& $no ("VERSION '{0}' is not major.minor.patch (or major.minor.patch.n for an image patch)" -f $BaseVersion) '' '') }
+    # #1655 (framework IMAGE-NO-VERSION-1 v2 point 6, owner 2026-12-10: "always increment for feature rel"): a CODE release is
+    # major.minor.patch, never a fourth part -- this helper decides only code release numbers and only ever proposes the next
+    # three-part one (an image patch numbers itself: Get-SIImagePatchVersion; a date stamp 3.0.0.<build> is the retired numbering)
+    if ($null -eq $base -or $base.Count -ne 3 -or "$BaseVersion".Trim() -notmatch '^\d{1,18}\.\d{1,18}\.\d{1,18}$') {
+        $free = if ($null -ne $base -and $base.Count -ge 3) { '{0}.{1}.{2}' -f $base[0], $base[1], ($base[2] + 1) } else { '' }
+        return (& $no ("VERSION '{0}' is not major.minor.patch -- a code release never takes a four-part version{1}" -f $BaseVersion, $(if ($free) { " (set VERSION to $free)" } else { '' })) '' $free)
+    }
     $baseText = ($base | ForEach-Object { [string]$_ }) -join '.'
     $rel = @(@($Released) + @(@($Assigned) | Where-Object { $_ } | ForEach-Object { [string]$_.Version }) | Where-Object { $null -ne (ConvertTo-SIReleaseVersionParts $_) })
     $hi = ''; foreach ($v in $rel) { if (-not $hi -or (Compare-SIReleaseVersion $v $hi) -gt 0) { $hi = $v } }
@@ -135,6 +139,29 @@ function Get-SINextReleaseVersion {
     }
     [pscustomobject]@{ Ok = $true; Version = $baseText; Highest = $hi; NextFree = ''
                        Reason = $(if ($hi) { ('{0}: VERSION, greater than the highest released or registered {1}' -f $baseText, $hi) } else { ('{0}: the first release' -f $baseText) }) }
+}
+
+function Test-SIReleaseCodeVersion {
+    <#
+        PURE. #1655 (framework IMAGE-NO-VERSION-1 v2 point 6; owner 2026-12-10: "pls dont reference the old wrong version number if
+        img release i see 3,1,.88.1" / "always increment for feature rel"): may Release-SI release VERSION -Version? A code release
+        (fix or feature: no -ImagePatchBranch) is major.minor.patch ONLY -- a four-part VERSION is refused, naming the next
+        three-part number. With -ImagePatchBranch (si-v3-imgpatch/<x.y.z.n>, the image patch's own narrow mode) VERSION must be
+        exactly the branch's number. Returns @{ Ok; Why; NextFree }.
+    #>
+    param([AllowEmptyString()][string]$Version, [AllowEmptyString()][string]$ImagePatchBranch = '')
+    $v = "$Version".Trim()
+    $br = "$ImagePatchBranch".Trim()
+    if ($br) {
+        $want = $br -replace '^si-v3-imgpatch/', ''
+        if ($v -match '^\d{1,12}(\.\d{1,12}){3}$' -and $v -eq $want) { return [pscustomobject]@{ Ok = $true; Why = ('{0}: the image patch of its own branch {1}' -f $v, $br); NextFree = '' } }
+        return [pscustomobject]@{ Ok = $false; Why = ("VERSION '{0}' is not the number of the image patch branch {1} ('{2}') -- nothing is released" -f $v, $br, $want); NextFree = '' }
+    }
+    if ($v -match '^\d{1,18}\.\d{1,18}\.\d{1,18}$') { return [pscustomobject]@{ Ok = $true; Why = ('{0}: a three-part code release number' -f $v); NextFree = '' } }
+    $p = ConvertTo-SIReleaseVersionParts $v
+    $free = if ($null -ne $p -and $p.Count -ge 3) { '{0}.{1}.{2}' -f $p[0], $p[1], ($p[2] + 1) } else { '' }
+    [pscustomobject]@{ Ok = $false; NextFree = $free
+                       Why = ("VERSION '{0}' is not major.minor.patch -- a code release (fix or feature) never takes a four-part version; it always increments the third part{1}. Nothing is released (IMAGE-NO-VERSION-1)" -f $v, $(if ($free) { ": set VERSION to $free (with its release-notes and What's new entries)" } else { '' })) }
 }
 
 function Read-SIReleaseStateFile {

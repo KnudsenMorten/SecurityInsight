@@ -40,7 +40,7 @@
                 <div><label for="e-name">Name</label><input id="e-name" name="Name" value="@s.Name" required maxlength="256" /></div>
                 <div><label for="e-desc">Description</label><input id="e-desc" name="Description" value="@s.Description" maxlength="2000" /></div>
                 <div><label for="e-owner">Owner</label><input id="e-owner" name="Owner" value="@s.Owner" maxlength="256" /></div>
-                <div><label for="e-mail">Owner e-mail</label><input id="e-mail" name="OwnerMail" type="email" value="@s.OwnerMail" maxlength="256" /></div>
+                <div><label for="e-mail">Owner e-mail</label><input id="e-mail" name="OwnerMail" type="email" value="@s.OwnerMail" maxlength="256" data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" data-fill-name="#e-owner" /></div>
                 <div><label for="e-crit">Criticality</label><select id="e-crit" name="Criticality"><option value="">(not set)</option>@foreach (var c in CmdbVocabulary.Criticalities) { <option selected="@(c == s.Criticality)">@c</option> }</select></div>
                 <div><label for="e-sens">Data sensitivity</label><select id="e-sens" name="DataSensitivity"><option value="">(not set)</option>@foreach (var c in CmdbVocabulary.Sensitivities) { <option selected="@(c == s.DataSensitivity)">@c</option> }</select></div>
                 <div><label for="e-env">Environment</label><input id="e-env" name="Environment" value="@s.Environment" maxlength="64" /></div>

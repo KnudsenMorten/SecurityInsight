@@ -13,6 +13,25 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.90 — Pick people by name everywhere, and steadier runs on the largest installations
+
+### New
+- **Pick people by name everywhere.** Every field that takes a person or a mail address lets admins search for the person by name and pick them from a list, in Settings, Get Started and the admin pages. You can still type an address yourself.
+- **Sign-in names on the access page.** Admin > Access shows each person's sign-in name, and the Changed column shows when a change was made.
+
+### Fixes
+- **The CMDB step no longer runs out of memory** on the largest installations: it reads only the data it needs, in parts.
+- **Large Risk Analysis reports split themselves** instead of running out of memory when a lookup is too large for one request.
+- **Old collections are removed faster** while runs follow each other, giving way to the data sync, so the database keeps its free space.
+- **Long steps say they are still running**, so a long database step is never mistaken for a stopped run.
+- **Clearer cause on incomplete runs:** the message starts with the code of the first cause.
+- **Security image updates are named by Microsoft's image**, .NET version and date.
+- **Owner tag on the resource group** is filled in on existing installations; a tag you set is never changed.
+- **Wider mail field** on Admin > Access.
+
+### Security
+- **Stored sign-in evidence holds no reusable token:** the record of who made a change keeps only what identifies the caller.
+
 ## v3.1.89 — Stricter sign-in checks
 
 ### Security

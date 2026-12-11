@@ -155,7 +155,11 @@ function Get-SIBuiltInAuthConfigBody {
     $ts = [ordered]@{ enabled = $tsOn }
     if ($tsOn) { $ts['azureBlobStorage'] = [ordered]@{ blobContainerUri = $tsUri; managedIdentityResourceId = $tsId } }
     $iss = if ("$OpenIdIssuer".Trim()) { "$OpenIdIssuer".Trim() } else { 'https://login.microsoftonline.com/{0}/v2.0' -f $TenantId.Trim().ToLowerInvariant() }
-    $aud = if (@($AllowedAudiences | Where-Object { "$_".Trim() }).Count) { @($AllowedAudiences | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() }) } else { @(('api://{0}' -f $cid), $cid) }
+    # #1653 A5: allowedAudiences = api://<client id> ONLY -- never the bare client id (an ID token's audience). This aligns with
+    # framework SECURITY-BASELINE-1 v2 point 2 and adds little on its own: Microsoft treats the app's own client id as an implicit
+    # audience, so an ID token can still pass the platform. The barrier is SI's own check: the web app's BearerRefusal
+    # (Auth/BuiltInAuth.cs) and the MCP server's token check (SI.Management.Mcp McpCaller.cs) refuse an ID token as a bearer.
+    $aud = if (@($AllowedAudiences | Where-Object { "$_".Trim() }).Count) { @($AllowedAudiences | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() }) } else { @(('api://{0}' -f $cid)) }
     $gv = [ordered]@{ unauthenticatedClientAction = $UnauthenticatedClientAction; redirectToProvider = $RedirectToProvider }
     if ($MagicLinksOn) { $gv['excludedPaths'] = @($ExcludedPaths | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() }) }
     [ordered]@{

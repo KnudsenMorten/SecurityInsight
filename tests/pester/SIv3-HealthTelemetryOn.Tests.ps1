@@ -119,7 +119,7 @@ Describe '#1624 the identified callers pass it; an anonymous install sends none 
         $hf = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatFields.ps1'))
         $hf | Should -Match ([regex]::Escape('(Resolve-SIUplinkHeartbeatFieldSwitch -Field $n -Ring $Ring -RingUnknownOn).On'))
         $ts = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-TelemetrySend.ps1'))
-        ([regex]::Matches($ts, [regex]::Escape('-RingUnknownOn:(-not $anon)'))).Count | Should -Be 2
+        ([regex]::Matches($ts, [regex]::Escape('-RingUnknownOn:(-not $anon)'))).Count | Should -Be 3 -Because 'the run report''s hold fields twice, and #1664''s head code reads Reports[0] with the SAME hold switch'
         $g = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-Guard.ps1')) + [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-GuardHeal.ps1'))
         ([regex]::Matches($g, [regex]::Escape('-RingUnknownOn:([string]$ctx.Mode -eq ''identified'')'))).Count | Should -Be 3
     }

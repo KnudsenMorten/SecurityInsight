@@ -781,7 +781,9 @@ function Invoke-SIJobFloor {
     $lines = New-Object System.Collections.Generic.List[string]
     if (-not $PSBoundParameters.ContainsKey('Steps')) { $Steps = @(Get-SIJobSizingStepKeys) }
     # the updater's run limit is raised by its own step (Invoke-SIContainerUpdate.ps1 step 8b, Get-SIJobRunLimit, read back)
-    $mine = @(@($Jobs) | Where-Object { $_ -and [string]$_.name -like 'caj-si-*' -and [string]$_.name -ne 'caj-si-updater' -and (-not $UpdaterName -or [string]$_.name -ne $UpdaterName) })
+    # #1637: never caj-si-support-query -- its run limit is the framework's 900 s (PRIVATE-SUPPORT-READ-1), its size its own;
+    # its converge (setup\_shared\SI-SupportQuerySetup.ps1) writes the whole job on every update
+    $mine = @(@($Jobs) | Where-Object { $_ -and [string]$_.name -like 'caj-si-*' -and [string]$_.name -ne 'caj-si-updater' -and [string]$_.name -ne 'caj-si-support-query' -and (-not $UpdaterName -or [string]$_.name -ne $UpdaterName) })
     $add = { param($job, $action, $line) $results.Add([pscustomobject]@{ Job = $job; Action = $action; Line = $line }); $lines.Add($line) }
     foreach ($j in $mine) {
         $name = [string]$j.name

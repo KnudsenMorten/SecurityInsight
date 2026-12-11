@@ -109,7 +109,8 @@ function Get-SISizingJobClass {
     <# PURE. tiny | heavy | light for an engine job, $null for the updater and anything that is not a caj-si-* job. #>
     param([AllowEmptyString()][string]$JobName)
     $n = "$JobName".Trim().ToLowerInvariant()
-    if (-not $n.StartsWith('caj-si-') -or $n -eq 'caj-si-updater') { return $null }
+    # #1637: caj-si-support-query keeps its own size and run limit (its converge writes the whole job on every update)
+    if (-not $n.StartsWith('caj-si-') -or $n -eq 'caj-si-updater' -or $n -eq 'caj-si-support-query') { return $null }
     if (@($script:SISizing.TinyJobs) -contains $n) { return 'tiny' }
     if ($n -match '^caj-si-raworker-') { return 'heavy' }
     if ((Get-Command -Name Get-SIJobSizingEngine -ErrorAction SilentlyContinue) -and (Get-SIJobSizingEngine -JobName $n)) { return 'heavy' }

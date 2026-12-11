@@ -133,7 +133,8 @@ Describe '#1567 HEARTBEAT-FIELDS SignIn (the same rule as PIM and EPS)' {
         $s.layer | Should -BeExactly 'signin-front'; $s.version | Should -BeExactly '1.2.1'
         Test-SIHeartbeatField -Name 'SignIn' -Value $s | Should -BeNullOrEmpty
         $t = Get-SIHeartbeatSignIn -WebApp (& $script:App @([pscustomobject]@{ name = 'signin-front'; image = 'acr.example/signin-front:latest' }))
-        $t.PSObject.Properties['version'] | Should -BeNullOrEmpty -Because 'not a version: left out'
+        $t.version | Should -BeExactly 'none' -Because '#1654: not a version = the literal none, never empty'
+        Test-SIHeartbeatField -Name 'SignIn' -Value $t | Should -BeNullOrEmpty
     }
     It 'no front: Easy Auth when authConfigs/current is enabled, else none (an open web app is reported)' {
         $app = & $script:App @([pscustomobject]@{ name = 'web'; image = 'acr.example/si-web:3.1.83' })
@@ -142,9 +143,27 @@ Describe '#1567 HEARTBEAT-FIELDS SignIn (the same rule as PIM and EPS)' {
         Get-SIHeartbeatSignIn -WebApp $app -AuthConfig $null -AuthRead $false | Should -BeNullOrEmpty -Because 'the read did not answer: left out, never "none"'
         Get-SIHeartbeatSignIn -WebApp $null | Should -BeNullOrEmpty
     }
-    It 'the shape is Invardia''s: layer from the closed list, version only for the front' {
-        Test-SIHeartbeatField -Name 'SignIn' -Value ([pscustomobject]@{ layer = 'aad' }) | Should -Match 'layer'
-        Test-SIHeartbeatField -Name 'SignIn' -Value ([pscustomobject][ordered]@{ layer = 'easyauth'; version = '1.0.0' }) | Should -Match 'version'
+    It 'the shape is Invardia''s: layer from the closed list, version NEVER empty (#1654)' {
+        Test-SIHeartbeatField -Name 'SignIn' -Value ([pscustomobject]@{ layer = 'aad'; version = 'none' }) | Should -Match 'layer'
+        Test-SIHeartbeatField -Name 'SignIn' -Value ([pscustomobject][ordered]@{ layer = 'easyauth'; version = '1' }) | Should -BeNullOrEmpty
+        Test-SIHeartbeatField -Name 'SignIn' -Value ([pscustomobject][ordered]@{ layer = 'easyauth'; version = 'none' }) | Should -BeNullOrEmpty
+        Test-SIHeartbeatField -Name 'SignIn' -Value ([pscustomobject][ordered]@{ layer = 'none'; version = 'none' }) | Should -BeNullOrEmpty
+        foreach ($bad in @($null, '', '~1', 'a b')) { Test-SIHeartbeatField -Name 'SignIn' -Value ([pscustomobject][ordered]@{ layer = 'easyauth'; version = $bad }) | Should -Match 'version' -Because "'$bad'" }
+        Test-SIHeartbeatField -Name 'SignIn' -Value ([pscustomobject]@{ layer = 'easyauth' }) | Should -Match 'version' -Because 'never left out'
+        Test-SIHeartbeatField -Name 'SignIn' -Value ([pscustomobject][ordered]@{ layer = 'signin-front'; version = '1' }) | Should -Match 'image version'
+    }
+    It '#1654: Easy Auth''s version = the authConfig''s platform.runtimeVersion (one leading ~ stripped) when readable, else none' {
+        $app = & $script:App @([pscustomobject]@{ name = 'web'; image = 'acr.example/si-web:3.1.83' })
+        $auth = { param($rv) [pscustomobject]@{ properties = [pscustomobject]@{ platform = [pscustomobject]@{ enabled = $true; runtimeVersion = $rv } } } }
+        foreach ($case in @(@('~1', '1'), @('1.2.3', '1.2.3'), @('~2.0', '2.0'), @($null, 'none'), @('', 'none'), @('~', 'none'), @('~~1', 'none'), @('1 0', 'none'), @(('x' * 51), 'none'))) {
+            $s = Get-SIHeartbeatSignIn -WebApp $app -AuthConfig (& $auth $case[0]) -AuthRead $true
+            $s.layer | Should -BeExactly 'easyauth'
+            $s.version | Should -BeExactly $case[1] -Because "runtimeVersion '$($case[0])'"
+            Test-SIHeartbeatField -Name 'SignIn' -Value $s | Should -BeNullOrEmpty
+        }
+        # no runtimeVersion property at all = none; the layer none says none too
+        (Get-SIHeartbeatSignIn -WebApp $app -AuthConfig ([pscustomobject]@{ properties = [pscustomobject]@{ platform = [pscustomobject]@{ enabled = $true } } }) -AuthRead $true).version | Should -BeExactly 'none'
+        (Get-SIHeartbeatSignIn -WebApp $app -AuthConfig $null -AuthRead $true).version | Should -BeExactly 'none'
     }
     It 'rides on the heartbeat on every ring, read through the tick''s ARM seam (one authConfigs GET only without a front)' {
         foreach ($r in 0..3) { (Resolve-SIUplinkHeartbeatFieldSwitch -Field 'SignIn' -Ring $r -Value $null -EnvValue $null).On | Should -BeTrue }

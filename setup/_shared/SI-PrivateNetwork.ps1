@@ -1788,6 +1788,8 @@ function Get-SIInsideCheckJobPlan {
     $jobs = @(Get-SIPnArmList -Arm $Arm -Path ('{0}/providers/Microsoft.App/jobs?api-version={1}' -f $ResourceGroupId.TrimEnd('/'), $script:SIPnAppApi))
     foreach ($j in $jobs) {
         if ([string](Get-SIPnProp $j @('tags', 'si-one-time-job'))) { continue }
+        # #1637: never caj-si-support-query (it pulls as the support read identity, which stays on that job only)
+        if ([string](Get-SIPnProp $j @('name')) -eq 'caj-si-support-query') { continue }
         $reg = @(Get-SIPnProp $j @('properties', 'configuration', 'registries') | Where-Object { $_ })[0]
         $pull = [string](Get-SIPnProp $reg @('identity'))
         $img = [string](Get-SIPnProp @(Get-SIPnProp $j @('properties', 'template', 'containers'))[0] @('image'))

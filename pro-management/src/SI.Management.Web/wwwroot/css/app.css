@@ -764,6 +764,13 @@ ol.meta-snapshots tr[data-change="removed"] td:nth-child(2) { color: var(--bad, 
 .picker-list [role=option][aria-selected=true], .picker-list [role=option]:hover { background: var(--surface-2, rgba(0, 0, 0, .05)); }
 .picker-meta { color: var(--text-secondary, #5a6a7a); font-size: .85rem; }
 .picker-none { padding: .4rem .7rem; color: var(--text-secondary, #5a6a7a); }
+/* #1658: the same dropdown on every person / mail field (access-picker.js initPersonPick wraps the field) */
+.person-pick { position: relative; display: block; max-width: 40rem; }
+.person-pick > input { width: 100%; max-width: 100%; }
+.set-chipbox .person-pick { flex: 1 1 10rem; min-width: 6rem; max-width: none; }
+.gs-inline .person-pick { flex: 1 1 18rem; }
+.people-table .person-pick { max-width: none; }
+.picker-list [role=option][aria-disabled=true] { cursor: default; opacity: .6; }
 .chips-label { margin: .6rem 0 0; font-weight: 600; font-size: .9rem; }
 
 /* #446: Get Started is a WIZARD (built like ELDK's /Forms/Wizard): progress + chips, then ONE card with the step's own

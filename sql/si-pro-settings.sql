@@ -3509,6 +3509,27 @@ CREATE TABLE cfg.UplinkOutbox (
 -- the drain reads the oldest first; the bound counts and cuts by age
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_UplinkOutbox_Created' AND object_id = OBJECT_ID('cfg.UplinkOutbox'))
 CREATE INDEX IX_UplinkOutbox_Created ON cfg.UplinkOutbox (CreatedUtc, OutboxId) INCLUDE (Job);
+
+-- #1637 (framework PRIVATE-SUPPORT-READ-1 point 10): the support query's OWN install values -- the lasting install id (from the
+-- install's Key Vault) and the Invardia environment (from Invardia's own answer), the SUPPORT LEVEL of every kind
+-- (none | read | troubleshoot | setup) with the time it became that level and the Support app Invardia names (from Invardia's
+-- own answer, the app pinned), and the updater's check of the job (DriftJson). ONE row (Id = 1). Written ONLY by the updater; the engine is DENIED every write here (SI-EngineGrants.ps1) --
+-- applied by the database setup job and the signed grant procedure on every update, not in this file (each guarded statement
+-- is its own batch here); until it holds the install view gives no row -- and it
+-- reads only the check; the support read identity reads it through sisupportread.v_support_query_install only.
+IF OBJECT_ID(N'cfg.SupportQueryInstall') IS NULL
+CREATE TABLE cfg.SupportQueryInstall (
+    Id            TINYINT        NOT NULL CONSTRAINT PK_SupportQueryInstall PRIMARY KEY CONSTRAINT CK_SupportQueryInstall_One CHECK (Id = 1),
+    InstallId     NVARCHAR(64)   NULL,
+    EnvironmentId NVARCHAR(64)   NULL,
+    SupportLevel  NVARCHAR(16)   NULL CONSTRAINT CK_SupportQueryInstall_Level CHECK (SupportLevel IN (N'none', N'read', N'troubleshoot', N'setup')),
+    SupportLevelAt DATETIME2(0)  NULL,
+    SupportAppId  NVARCHAR(64)   NULL,
+    DriftJson     NVARCHAR(2000) NULL,
+    UpdatedAt     DATETIME2(0)   NOT NULL CONSTRAINT DF_SupportQueryInstall_UpdatedAt DEFAULT SYSUTCDATETIME(),
+    UpdatedBy     NVARCHAR(256)  NOT NULL CONSTRAINT DF_SupportQueryInstall_UpdatedBy DEFAULT N''
+);
+
 -- >>> GENERATED SUPPORT GRANT (engine\pro-settings\SI-SupportGrantSql.ps1, Get-SISupportGrantSchemaSql) -- do not edit by hand
 
 IF SCHEMA_ID(N'cfg') IS NULL EXEC (N'CREATE SCHEMA cfg');

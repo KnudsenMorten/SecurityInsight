@@ -120,6 +120,107 @@ Describe 'the SQL seam beats for the one call it runs, and stops when the call r
     }
 }
 
+Describe '#1670 in a job''s OWN process: only SI-DataSql.ps1 loaded (as the data sync loads it), the seam called later from a function' {
+    BeforeAll {
+        # a separate pwsh: NOTHING of this suite is loaded there (this suite dot-sources SI-WaitBeat.ps1 itself, which hid the defect)
+        $script:Child = Join-Path $TestDrive 'si-job-1670.ps1'
+        [IO.File]::WriteAllText($script:Child, @'
+param([string]$SIRoot, [string]$Case)
+$ErrorActionPreference = 'Stop'
+. ([IO.Path]::Combine($SIRoot, 'engine', '_shared', 'data-sql', 'SI-DataSql.ps1'))
+$global:SI_WaitBeatEveryMs = 100
+function New-ChildFakeConnection([int]$Ms, [string]$Fail = '') {
+    $cmd = [pscustomobject]@{ CommandText = ''; CommandTimeout = 0; Ms = $Ms; Fail = $Fail; Parameters = [pscustomobject]@{} }
+    $cmd.Parameters | Add-Member -MemberType ScriptMethod -Name AddWithValue -Value { param($n, $v) }
+    $cmd | Add-Member -MemberType ScriptMethod -Name ExecuteNonQuery -Value { Start-Sleep -Milliseconds $this.Ms; if ($this.Fail) { throw $this.Fail }; 1 }
+    $cn = [pscustomobject]@{ Cmd = $cmd }
+    $cn | Add-Member -MemberType ScriptMethod -Name CreateCommand -Value { $this.Cmd }
+    $cn | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    $cn
+}
+function Invoke-ChildStatement { param($I, [string]$Sql) & $I $Sql @{} 'nonquery' }
+if ($Case -eq 'beat') {
+    $fake = New-ChildFakeConnection -Ms 800
+    $inv = New-SIDataSqlInvoke -Server 'srv' -Database 'sqldb-si-data' -TokenSeam { 't' } -Connect { param($s, $d, $t) $fake }.GetNewClosure() -StatementWaits @()
+    Invoke-ChildStatement -I $inv -Sql 'INSERT sidata.RemediationTaskRowStage (BuildId) SELECT 1'
+    [Console]::Out.Flush()
+    '[result] beats=' + $(if ($global:SI_WaitBeatLast) { [int]$global:SI_WaitBeatLast.Beats } else { 'none' })
+}
+if ($Case -eq 'distress') {
+    $fake = New-ChildFakeConnection -Ms 10 -Fail 'Execution Timeout Expired.  The timeout period elapsed prior to completion of the operation or the server is not responding.'
+    $inv = New-SIDataSqlInvoke -Server 'srv' -Database 'sqldb-si-data' -TokenSeam { 't' } -Connect { param($s, $d, $t) $fake }.GetNewClosure() -StatementWaits @()
+    try { Invoke-ChildStatement -I $inv -Sql 'UPDATE sidata.Finding SET State = 1' } catch { }
+    '[result] distress=' + $(if ($global:SI_SqlPacingDistressUtc) { 'noted' } else { 'none' })
+}
+'@, (New-Object System.Text.UTF8Encoding($false)))
+        $script:Pwsh = (Get-Process -Id $PID).Path
+        $script:RunChild = { param([string]$Case) @(& $script:Pwsh -NoProfile -NonInteractive -File $script:Child $script:SIRoot $Case 2>&1 | ForEach-Object { "$_" }) }
+    }
+    It 'a long data-database statement writes the [wait] line to the process''s own console, and the beat stops with the call' {
+        $out = & $script:RunChild 'beat'
+        $lines = @($out | Where-Object { $_ -match '^\[wait\] ' })
+        $lines.Count | Should -BeGreaterOrEqual 2 -Because ("the console of the job must carry the beat; it printed:`n" + ($out -join "`n"))
+        $lines[0] | Should -Match '^\[wait\] waiting on the database sqldb-si-data \(nonquery\): INSERT sidata\.RemediationTaskRowStage \(BuildId\) SELECT 1 since \d\d:\d\d:\d\dZ \(\d+ min so far\) -- one call, still running$'
+        @($out | Where-Object { $_ -match '^\[result\] beats=(\d+)$' }).Count | Should -Be 1 -Because 'the beat was made and ended by the call'
+    }
+    It 'a statement timeout of a job that loads only SI-DataSql.ps1 is noted for the SQL pacing (Write-SISqlPacingDistress)' {
+        $out = & $script:RunChild 'distress'
+        @($out | Where-Object { $_ -eq '[result] distress=noted' }).Count | Should -Be 1 -Because ("the pacing's distress note must be taken; it printed:`n" + ($out -join "`n"))
+    }
+}
+
+Describe '#1670 (b) (c) the mark for every real seam, and a call that is no wait' {
+    It 'Get-SIDataSqlBeatMarkTarget: the SETTINGS database for any seam (the data database''s included); none without one, off Azure SQL, or for a test connection' {
+        $cs = Get-SIDataSqlBeatMarkTarget -SettingsServer 'server.database.windows.net' -SettingsDatabase 'sqldb-si-pro'
+        $cs | Should -Match 'server\.database\.windows\.net'
+        $cs | Should -Match 'sqldb-si-pro'
+        $cs | Should -Not -Match '(?i)password|pwd='
+        Get-SIDataSqlBeatMarkTarget -SettingsServer '' -SettingsDatabase 'sqldb-si-pro' | Should -Be ''
+        Get-SIDataSqlBeatMarkTarget -SettingsServer 'server.database.windows.net' -SettingsDatabase '' | Should -Be ''
+        Get-SIDataSqlBeatMarkTarget -SettingsServer 'evil.example.com' -SettingsDatabase 'sqldb-si-pro' | Should -Be '' -Because 'the engine token goes to Azure SQL only'
+        Get-SIDataSqlBeatMarkTarget -SettingsServer 'server.database.windows.net' -SettingsDatabase 'a;Server=evil' | Should -Be ''
+        Get-SIDataSqlBeatMarkTarget -SettingsServer 'server.database.windows.net' -SettingsDatabase 'sqldb-si-pro' -TestConnection | Should -Be ''
+    }
+    It 'the seam resolves the beat type and the mark SQL when it is MADE, marks with the settings target, and takes a token for it' {
+        $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\data-sql\SI-DataSql.ps1'))
+        $src | Should -Match ([regex]::Escape('$beatType = $null; try { $beatType = Get-SIWaitBeatType }'))
+        $src | Should -Match ([regex]::Escape('$beatMarkCs = Get-SIDataSqlBeatMarkTarget -TestConnection:([bool]$Connect)'))
+        $src | Should -Match ([regex]::Escape("BeatType = `$beatType; MarkSql = `$beatMarkSql"))
+        $src | Should -Match ([regex]::Escape("`$__wbArgs['ConnectionString'] = `$beatMarkCs"))
+        $src | Should -Not -Match ([regex]::Escape('[string]$global:SI_ProSqlServer -eq $Server')) -Because 'the mark is no longer the settings seam''s only'
+        # SI-WaitBeat.ps1, the mark SQL and the pacing are loaded at the FILE's scope, before the seam function
+        $src.IndexOf(". (Join-Path (Split-Path -Parent `$PSScriptRoot) 'SI-WaitBeat.ps1')") | Should -BeLessThan $src.IndexOf('function New-SIDataSqlInvoke')
+        $src.IndexOf("'SI-SqlPacing.ps1'") | Should -BeLessThan $src.IndexOf('function New-SIDataSqlInvoke')
+    }
+    It 'Start-SIWaitBeat with -BeatType and -MarkSql looks no function up by name' {
+        $t = Get-SIWaitBeatType
+        $b = Start-SIWaitBeat -What 'x' -FirstMs 80 -EveryMs 80 -Quiet -BeatType $t -MarkSql ''
+        $b | Should -Not -BeNullOrEmpty
+        Start-Sleep -Milliseconds 300
+        (Stop-SIWaitBeat -Beat $b).Beats | Should -BeGreaterOrEqual 1
+        (Get-Command Start-SIWaitBeat).Definition | Should -Match ([regex]::Escape('$t = $(if ($BeatType) { $BeatType } else { Get-SIWaitBeatType })'))
+    }
+    It 'a call with SIWaitBeat = ''off'' makes no beat, and the key is never sent as a parameter' {
+        $global:SI_WaitBeatEveryMs = 100; $global:SI_WaitBeatLast = $null
+        try {
+            $sent = New-Object System.Collections.Generic.List[string]
+            $fake = New-FakeConnection -Ms 400
+            $fake.Cmd.Parameters | Add-Member -MemberType ScriptMethod -Name AddWithValue -Value { param($n, $v) $sent.Add([string]$n) }.GetNewClosure() -Force
+            $inv = New-SIDataSqlInvoke -Server 'srv' -Database 'sqldb-si-data' -TokenSeam { 't' } -Connect { param($s, $d, $t) $fake }.GetNewClosure() -StatementWaits @()
+            & $inv 'UPDATE sidata.Finding SET State = @S' @{ S = 1; SIWaitBeat = 'off' } 'nonquery'
+            $global:SI_WaitBeatLast | Should -BeNullOrEmpty -Because 'no beat was made'
+            @($sent) | Should -Be @('@S')
+        } finally { $global:SI_WaitBeatEveryMs = $null; $global:SI_WaitBeatLast = $null }
+    }
+    It 'Invoke-SIDataRemediationTasks: its lock-holding session has no beat; the step names the staging statement before it runs' {
+        $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\pro-data\_shared\SI-DataRemediationTask.ps1'))
+        $src | Should -Match ([regex]::Escape("`$null = & `$Invoke `$null @{ SIWaitBeat = 'off' } 'session' `$onSession"))
+        $say = $src.IndexOf("the findings'' inputs are read and staged now")
+        $run = $src.IndexOf('$inp = @(@(& $Invoke (Get-SIRemediationTaskInputSql')
+        $say | Should -BeGreaterThan 0; $run | Should -BeGreaterThan $say
+    }
+}
+
 Describe 'the mark in real SQL: this execution''s progress time moves, its words stay' -Skip:(-not $script:HasSql) {
     BeforeAll {
         $script:Db = 'si_test_wb_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -148,6 +249,16 @@ Describe 'the mark in real SQL: this execution''s progress time moves, its words
         [int](& $script:Q "SELECT DATEDIFF(SECOND, LastUtc, SYSUTCDATETIME()) FROM cfg.StepProgress WHERE Execution = N'caj-si-raworker-detailed-abc12'") | Should -BeLessThan 30
         & $script:Q "SELECT CONCAT(Phase, N'|', Done, N'|', Total) FROM cfg.StepProgress WHERE Execution = N'caj-si-raworker-detailed-abc12'" | Should -Be 'report R_Detailed|20|21'
         [int](& $script:Q 'SELECT COUNT(*) FROM cfg.StepProgress') | Should -Be 1
+    }
+    It '#1670 (b) the seam''s way: the resolved type and mark SQL move LastUtc of THIS execution, its words as they are' {
+        $null = & $script:Q "UPDATE cfg.StepProgress SET LastUtc = DATEADD(HOUR, -2, SYSUTCDATETIME()) WHERE Execution = N'caj-si-raworker-detailed-abc12'"
+        $b = Start-SIWaitBeat -What 'the database sqldb-si-data (reader): INSERT sidata.RemediationTaskRowStage' -FirstMs 100 -EveryMs 150 -Quiet -BeatType (Get-SIWaitBeatType) -MarkSql (Get-SIStepProgressMarkSql) -ConnectionString $script:Cs -Execution 'caj-si-raworker-detailed-abc12' -Job 'caj-si-raworker-detailed'
+        Start-Sleep -Milliseconds 900
+        $r = Stop-SIWaitBeat -Beat $b
+        $r.LastError | Should -BeNullOrEmpty
+        $r.Marks | Should -BeGreaterOrEqual 2
+        [int](& $script:Q "SELECT DATEDIFF(SECOND, LastUtc, SYSUTCDATETIME()) FROM cfg.StepProgress WHERE Execution = N'caj-si-raworker-detailed-abc12'") | Should -BeLessThan 30
+        & $script:Q "SELECT CONCAT(Phase, N'|', Done, N'|', Total) FROM cfg.StepProgress WHERE Execution = N'caj-si-raworker-detailed-abc12'" | Should -Be 'report R_Detailed|20|21'
     }
     It 'through the real seam: a statement that waits beats, then the beat stops with it' {
         $global:SI_WaitBeatEveryMs = 150

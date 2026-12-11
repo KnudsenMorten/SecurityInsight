@@ -205,10 +205,17 @@ Describe 'CERTAIN -- a lookup copied whole that is larger than one request fails
         Test-IsBucketOverflowError -Err ([string]$e.Message) | Should -BeFalse
     }
 
-    It 'an UNSLICED query is not judged here -- it is sent and answered as before' {
+    It 'an UNSLICED query is not judged here as "no slice count can fit" -- its whole lookup over the cap is not built and not sent; the size refusal asks it in more parts (cfcd4a92)' {
+        # cfcd4a92 (3.1.90): before, the whole text was built and sent -- and the service refuses a request over its cap
+        # (413) -- the fake here answered it. Now it is not built (a large install ran out of memory building one, 63 MB): the
+        # same 413 refusal is raised before sending, so the bucket loop splits exactly as after the service's answer.
         $script:_CurrentBucketCount = 0
-        { $null = Invoke-GraphHuntingQuery -Query $script:Q -MaxRetries 1 } | Should -Not -Throw
-        $script:Sent.Count | Should -Be 1
+        $err = $null
+        try { $null = Invoke-GraphHuntingQuery -Query $script:Q -MaxRetries 1 } catch { $err = $_ }
+        $err | Should -Not -BeNullOrEmpty
+        Test-RALookupTooLargeError -Err $err | Should -BeFalse -Because 'an unsliced query can still be split -- the report is not failed'
+        Test-IsBucketOverflowError -Err $err | Should -BeTrue -Because 'the bucket loop asks it in more parts, as after the service''s 413'
+        $script:Sent.Count | Should -Be 0
     }
 }
 

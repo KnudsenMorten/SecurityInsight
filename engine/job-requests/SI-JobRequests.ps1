@@ -182,6 +182,8 @@ function Get-SIJobRequestDecision {
     $c = $script:SIJobRequestsJob
     $job = [string]$Request.Job
     if ($job -ceq $c.Job) { return @{ Ok = $false; Why = 'this job does not start itself' } }
+    # #1637: caj-si-support-query is started (and ended) by its own queue only -- never by a request of the web app
+    if ($job -ieq 'caj-si-support-query') { return @{ Ok = $false; Why = 'caj-si-support-query is started by its own queue only' } }
     if (@($Installed) -cnotcontains $job) { return @{ Ok = $false; Why = ('{0} is not one of this install''s jobs' -f $job) } }
     $allowed = @(Get-SIJobRequestAllowed -Job $job)
     foreach ($k in @($Request.Env.Keys)) {

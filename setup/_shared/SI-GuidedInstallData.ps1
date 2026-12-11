@@ -1233,11 +1233,65 @@ function Invoke-SIInstallDbJob {
         if (-not $job.Ok) { return (& $warn $job.Problem 'Run the install command again: it continues from this step.') }
         $app = ''; try { $app = ([string]$Ctx.Values['supportAppId']).Trim() } catch { $app = '' }
         $support = if ($app -match '^[0-9a-fA-F-]{36}$') { '{0}|{1}' -f $app, 'invardia-support-app' } else { '' }
-        $run = Start-SIDbInitRun -Arm $arm -JobId $job.JobId -Job $job.Job -By 'installer' -Support $support -Sleep $sleep
+        # #1637 (framework PRIVATE-SUPPORT-READ-1): the support read identity made (read back) and named to the run -- the job
+        # makes its user, the journal, the views and exactly its approved rights; the Azure side follows below. A failure is a
+        # line, never a failed install (every update makes it again).
+        $sqMi = $null; $sqExtra = @{}
+        $sqLib = [IO.Path]::Combine($Ctx.SIRoot, 'setup', '_shared', 'SI-SupportQuerySetup.ps1')
+        if (Test-Path -LiteralPath $sqLib) {
+            try {
+                . $sqLib
+                $sqMi = Set-SISupportQueryIdentity -Arm $arm -SubscriptionId $sub -ResourceGroup $rg -Location $tpl.Location -Sleep $sleep
+                if ($sqMi.Ok) { $sqExtra['SI_DBINIT_SUPPORT_READ'] = $sqMi.ClientId }
+                else { Write-SIInstallConsole -Ctx $Ctx -Text ('   support query: {0} -- the next update makes it' -f $sqMi.Problem) -Color 'Yellow' }
+            } catch { Write-SIInstallConsole -Ctx $Ctx -Text ('   support query: not set up ({0}) -- the next update makes it' -f $_.Exception.Message) -Color 'Yellow' }
+        }
+        $run = Start-SIDbInitRun -Arm $arm -JobId $job.JobId -Job $job.Job -By 'installer' -Support $support -Sleep $sleep -Extra $sqExtra
         $Ctx.Facts['dbJobExecution'] = $run.Execution
         if (-not $run.Ok) {
             return (& $warn ('the run {0} ended {1} -- its lines: {2}' -f $(if ($run.Execution) { $run.Execution } else { '(not started)' }), $run.Status, (Get-SIDbInitLogText -ResourceGroup $rg -Execution $run.Execution)) `
                 'Fix the cause the job''s lines name, then run the install command again; the next update also runs it.')
+        }
+        # #1637: the support read's Azure side -- its queue, the read identity's three rights, the job caj-si-support-query
+        # (the same converge every update runs; the Support app's right and the install's support level and ids are the
+        # updater's, from the install's stored state, at its first run)
+        if ($sqMi -and $sqMi.Ok -and (Get-Command -Name Invoke-SISupportQueryConverge -ErrorAction SilentlyContinue)) {
+            try {
+                $tplJob = @($jobs | Where-Object { [string](Get-SIInstallProp $_ 'name') -eq $tpl.Name })[0]
+                $sqAcct = ''
+                foreach ($c0 in @(Get-SIDbInitProp $tplJob @('properties', 'template', 'containers'))) { foreach ($e0 in @(Get-SIDbInitProp $c0 @('env'))) { if ([string](Get-SIDbInitProp $e0 @('name')) -eq 'SI_STORAGE_ACCOUNT' -and ([string](Get-SIDbInitProp $e0 @('value'))).Trim()) { $sqAcct = ([string](Get-SIDbInitProp $e0 @('value'))).Trim() } } }
+                # THE RELEASE'S OWN IMAGE on the install's own registry (never another job's): <login>/si-orchestrator:<this release's tag>
+                $sqReg = & $arm 'GET' ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.ContainerRegistry/registries/{2}?api-version=2023-07-01' -f $sub, $rg, [string]$n.Acr) $null
+                $sqLogin = [string](Get-SIDbInitProp $sqReg @('properties', 'loginServer'))
+                if (-not (Get-Command -Name Get-SIContainerImageTag -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($Ctx.SIRoot, 'setup', '_shared', 'SI-ContainerUpdate.ps1')) }
+                $sqTag = Get-SIContainerImageTag -Version ([IO.File]::ReadAllText([IO.Path]::Combine($Ctx.SIRoot, 'VERSION')).Trim()) -ContentHash (Get-SIContainerContentHash -SolutionRoot $Ctx.SIRoot)
+                # by its DIGEST, as the updater pins it (SecurityInsight's own REST client and this install's sign-in); not in the
+                # registry yet = the job is not written now (the first update writes it)
+                $sqImage = ''; $sqSkip = $false
+                try {
+                    foreach ($lib in 'SI-UpdateRest.ps1', 'SI-AcrBuild.ps1') { $lp = [IO.Path]::Combine($Ctx.SIRoot, 'setup', '_shared', $lib); if ((Test-Path -LiteralPath $lp) -and -not (Get-Command -Name $(if ($lib -eq 'SI-AcrBuild.ps1') { 'Get-SIAcrManifestDigest' } else { 'New-SIUpdateRestSeam' }) -ErrorAction SilentlyContinue)) { . $lp } }
+                    $sqDg = [string](Get-SIAcrManifestDigest -Rest (New-SIUpdateRestSeam) -LoginServer $sqLogin -Repo 'si-orchestrator' -Tag $sqTag)
+                    if ($sqDg -match '^sha256:[0-9a-f]{64}$') { $sqImage = '{0}/si-orchestrator@{1}' -f $sqLogin, $sqDg }
+                } catch { $sqImage = '' }
+                if (-not $sqImage) { $sqSkip = $true; $sqImage = '{0}/si-orchestrator:{1}' -f $sqLogin, $sqTag; Write-SIInstallConsole -Ctx $__siDbCtx -Text '   support query: the release''s image digest could not be read -- the job is made by the first update' -Color 'Yellow' }
+                $sq = Invoke-SISupportQueryConverge -Arm $arm -SubscriptionId $sub -ResourceGroup $rg -Location $tpl.Location -EnvironmentId $tpl.EnvironmentId -Image $sqImage -SkipJob:$sqSkip `
+                          -RegistryServer $sqLogin -StorageAccount $sqAcct -Server (Get-SIInstallSqlFqdn -Ctx $Ctx) -Database $script:SIInstallProDatabase -Sleep $sleep -WorkloadProfileName ([string](Get-SIDbInitProp $tplJob @('properties', 'workloadProfileName')))
+                foreach ($l in @($sq.Lines)) { Write-SIInstallConsole -Ctx $__siDbCtx -Text ('   ' + $l.Text) -Color $(if ($l.Level -eq 'warn') { 'Yellow' } else { 'DarkGray' }) }
+                # the updater's CONDITIONED rights for it (exactly these role / scope / principal-type combinations), given here with
+                # the installing person's sign-in; an existing install gets them once through the Support app with the release
+                # the Support app's service principal (when this install names one): the condition's delete clause names it
+                $sqSp = ''
+                if ($app -match '^[0-9a-fA-F-]{36}$') { try { $spAns = Invoke-SIInstallGraph -Ctx $Ctx -Method 'GET' -Uri ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id" -f $app) -Body $null; $sqSp = [string](@($spAns.value)[0].id) } catch { $sqSp = '' } }
+                if ($updPid -and $sqLogin -and $sqAcct) {
+                    foreach ($cd in @(Get-SISupportQueryUpdaterConditions -QueueScope (Get-SISupportQueryQueueScope -SubscriptionId $sub -ResourceGroup $rg -StorageAccount $sqAcct) -RegistryId ([string](Get-SIDbInitProp $sqReg @('id'))) -ReadPrincipalId $sqMi.PrincipalId -SupportPrincipalId $sqSp)) {
+                        try {
+                            $cdPath = '{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version=2022-04-01' -f $cd.Scope, (Get-SISupportQueryAssignmentName -Scope $cd.Scope -PrincipalId $updPid -RoleId $cd.RoleDefinitionId)
+                            $null = & $arm 'PUT' $cdPath ([ordered]@{ properties = [ordered]@{ roleDefinitionId = ('/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/{1}' -f $sub, $cd.RoleDefinitionId); principalId = $updPid; principalType = 'ServicePrincipal'; condition = $cd.Condition; conditionVersion = $cd.ConditionVersion } })
+                            Write-SIInstallConsole -Ctx $__siDbCtx -Text ('   support query: the updater may now {0} (a conditioned right)' -f $cd.Why) -Color 'DarkGray'
+                        } catch { Write-SIInstallConsole -Ctx $__siDbCtx -Text ('   support query: the updater''s conditioned right was not given ({0}) -- Invardia gives it through the Support app' -f $_.Exception.Message) -Color 'Yellow' }
+                    }
+                }
+            } catch { Write-SIInstallConsole -Ctx $Ctx -Text ('   support query: not set up ({0}) -- the next update makes it' -f $_.Exception.Message) -Color 'Yellow' }
         }
         if ($g5 -and -not $g5.Ok) {
             return (& $warn ('it ran (execution {0}), but {1} -- without them the updater cannot read the job identity''s membership of the SQL admin group' -f $run.Execution, $g5.Detail) `

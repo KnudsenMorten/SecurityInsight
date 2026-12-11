@@ -78,7 +78,7 @@
                 <label for="adv-co-@id">Company (optional)</label>
                 <input id="adv-co-@id" name="company" maxlength="256" />
                 <label for="adv-mail-@id">Mail address (sign-in links and codes go here)</label>
-                <input id="adv-mail-@id" name="mail" type="email" maxlength="256" />
+                <input id="adv-mail-@id" name="mail" type="email" maxlength="256" data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" data-fill-name="#adv-name-@id" data-fill-guest-id="#adv-oid-@id" />
                 <label for="adv-oid-@id">Guest object id in this tenant (optional: after the B2B invitation is accepted)</label>
                 <input id="adv-oid-@id" name="objectId" maxlength="36" placeholder="00000000-0000-0000-0000-000000000000" />
                 <label for="adv-note-@id">Note (optional)</label>

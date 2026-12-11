@@ -260,6 +260,12 @@ $script:SIHeartbeatFields = @{
     # #1567 SignIn: the sign-in front's container name, the layers (heartbeatstate.ts SIGNIN_LAYERS), the authConfigs api
     SignInFrontContainer = 'signin-front'
     SignInLayers     = @('signin-front', 'easyauth', 'none')
+    # #1296: si-upd-0807 is raised from the nightly update's record only while it is this fresh (an update that stopped running
+    # never keeps an old record alive)
+    RgOwnerTagRecordDays = 3
+    # #1654: SignIn.version is never empty -- Invardia's VERSION shape (heartbeatstate.ts), else the literal 'none'
+    SignInVersionPattern = '^[0-9A-Za-z.+-]{1,50}$'
+    SignInVersionNone    = 'none'
     ArmAuthConfigApi = '2024-03-01'
     # 3.1.86 WEBAPP-HEALTH-SIGNAL-1: the WebApp block's closed list and cap (Invardia's WEBAPP_COUNT_MAX), and the ONE read
     # behind it -- the Container Apps system log of the install's environment, which reaches the install's own SI workspace
@@ -369,7 +375,7 @@ $script:SIHeartbeatFields = @{
         # #1509 SIZING-1 (agreed 2026-11-29): every key soft, each only when known
         # webAppAlwaysOn: WEBAPP-ONDEMAND-1 point 4 -- the install's choice, the ONE place it is reported
         Sizing   = @('countedUtc', 'webAppAlwaysOn', 'items')
-        # #1567 SignIn (heartbeatstate.ts SIGNIN_STATE_CONTRACT): layer always, version only for signin-front when known
+        # #1567 SignIn (heartbeatstate.ts SIGNIN_STATE_CONTRACT): layer always; #1654: version always (a version, else 'none')
         SignIn   = @('layer', 'version')
         # 3.1.86 WEBAPP-HEALTH-SIGNAL-1 (framework HEARTBEAT-FIELDS WebApp; Invardia heartbeatstate.ts WEBAPP_STATE_CONTRACT):
         # EXACTLY these six keys in this order, every one always there (the two last-restart keys null when there was none)
@@ -447,7 +453,7 @@ $script:SIHeartbeatFields = @{
     # the report families of each security domain (Attack_Paths_* reports cross domains -- they are Counts.attackPaths)
     DomainPrefixes   = [ordered]@{ endpoint = @('Device_', 'Endpoint_'); identity = @('Identity_'); azure = @('Azure_'); publicip = @('PublicIP_') }
     # the customer-action codes of data-model/errors.locked.json this file can raise
-    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
+    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
                           AzurePermission = 'si-perm-1003'; ScoresPermission = 'si-perm-1004'; MailUnrestricted = 'si-mail-1101'; MailNotGranted = 'si-mail-1102'; MailNotVerified = 'si-mail-1103'
                           # #732: the pipeline runner (caj-si-flow) has no timer -- the pipeline never starts by itself
                           FlowRunnerNotScheduled = 'si-flow-1201'
@@ -1114,11 +1120,13 @@ function Test-SIHeartbeatField {
             return ''
         }
         'SignIn' {
-            # #1567: { layer[, version] } -- version only for signin-front
+            # #1567: { layer, version } -- #1654: version NEVER empty: the front's version, Easy Auth's runtime version (a leading '~'
+            # stripped), else the literal 'none'
             if ($null -eq $Value) { return 'SignIn is null (left out when the web app could not be read)' }
             $w = & $known $Value $c.Fields.SignIn 'SignIn' @('layer'); if ($w) { return $w }
             if (-not (& $inList $Value.layer $c.SignInLayers $false)) { return ("SignIn.layer '{0}' is not in the list" -f $Value.layer) }
-            if ($Value.PSObject.Properties['version'] -and ([string]$Value.layer -ne 'signin-front' -or -not ($Value.version -is [string] -and $Value.version -cmatch '^\d{1,4}(\.\d{1,6}){1,3}$'))) { return 'SignIn.version is only a version of the sign-in front' }
+            if (-not $Value.PSObject.Properties['version'] -or -not ($Value.version -is [string]) -or $Value.version -cnotmatch $c.SignInVersionPattern) { return 'SignIn.version is empty or not a version (never empty: a version, else ''none'')' }
+            if ([string]$Value.layer -eq 'signin-front' -and $Value.version -cne 'none' -and $Value.version -cnotmatch '^\d{1,4}(\.\d{1,6}){1,3}$') { return 'SignIn.version of the sign-in front is its image version or ''none''' }
             return ''
         }
         'WebApp' {
@@ -1348,7 +1356,10 @@ IF OBJECT_ID(N'cfg.JobFlow') IS NOT NULL
     INSERT @r (K, Name, Txt) SELECT TOP (1) N'def', Mode, DefinitionJson FROM cfg.JobFlow WHERE FlowId = N'daily';
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState
-    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing');
+    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'RgOwnerTag', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing');
+-- #1637: the updater's check of the support query job (si-upd-0808) -- kept where the engine may not write (cfg.SupportQueryInstall)
+IF OBJECT_ID(N'cfg.SupportQueryInstall') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', N'SupportQueryDrift', UpdatedAt, DriftJson FROM cfg.SupportQueryInstall WHERE Id = 1 AND DriftJson IS NOT NULL;
 -- 3.1.85: the failed statistics refreshes (Database.statsRefreshFailed; SI-DataStatistics.ps1 Save-SIDataStatisticsFailure)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'StatisticsRefreshFailed';
@@ -3460,6 +3471,12 @@ function Get-SIHeartbeatWarnings {
           si-upd-0801   the updater may not use its Key Vault hand-over key (cfg.InstallState 'SecretHandover' missing,
                         checked within 3 days -- the kv-403 grant)
           si-upd-0802   the updater may not change the database (its last update failed on its database rights)
+          si-upd-0807   #1296: the install's resource group has no owner tag and no owner is recorded on its own resources
+                        (cfg.InstallState 'RgOwnerTag' state missing, checked by the nightly update within RgOwnerTagRecordDays;
+                        setup\_shared\SI-RgTags.ps1) -- a warning only, never the update's run result; since = when first found
+          si-upd-0808   #1637: the support query job (caj-si-support-query) was changed outside SecurityInsight, or one of its
+                        recent executions ran with an override (cfg.SupportQueryInstall's DriftJson state changed, checked within 3 days
+                        -- the updater's compare, setup\_shared\SI-SupportQuerySetup.ps1); since = when it was first seen
           si-upd-0806   2026-10-23: an update has waited more than 24 hours for a pipeline run to end (cfg.InstallState
                         'UpdateState' waits.since, the updater's run gate) -- a warning only; since = when it began to wait
           si-flow-1202  2026-10-25: a scheduled collection found a pipeline run going and skipped or waited (cfg.InstallState
@@ -3522,11 +3539,24 @@ function Get-SIHeartbeatWarnings {
     $add = { param($code, $since) if ($Catalogue -ccontains $code -and -not $out.Contains($code)) { $out[$code] = (ConvertTo-SIHeartbeatUtc $since) } }
     $stateRow = { param($n) @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq $n })[0] }
     $json = { param($r) if (-not $r) { return $null }; try { [string](Get-SIHeartbeatRowValue $r 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { $null } }
+    # #1637: the support query job changed outside SecurityInsight (the updater's compare, cfg.SupportQueryInstall.DriftJson,
+    # checked within 3 days); since = when the difference was first seen
+    $sqd = & $json (& $stateRow 'SupportQueryDrift')
+    if ($sqd -and "$($sqd.state)" -eq 'changed') {
+        $sqAt = ConvertTo-SIHeartbeatTime $(if ($sqd.PSObject.Properties['checkedUtc']) { $sqd.checkedUtc } else { $null })
+        if ($sqAt -and ($NowUtc - $sqAt).TotalDays -le 3) { & $add $c.WarningCodes.SupportQueryChanged $(if ($sqd.PSObject.Properties['sinceUtc'] -and $sqd.sinceUtc) { $sqd.sinceUtc } else { $sqAt }) }
+    }
     # the secure hand-over (kv-403)
     $h = & $stateRow 'SecretHandover'; $ho = & $json $h
     if ($ho -and "$($ho.state)" -eq 'missing') {
         $at = ConvertTo-SIHeartbeatTime $(if ($ho.PSObject.Properties['checkedUtc']) { $ho.checkedUtc } else { $null })
         if ($at -and ($NowUtc - $at).TotalDays -le 3) { & $add $c.WarningCodes.SecretHandover $(if ($ho.PSObject.Properties['sinceUtc'] -and $ho.sinceUtc) { $ho.sinceUtc } else { $at }) }
+    }
+    # #1296: the resource group's owner tag missing (the updater's record, checked within RgOwnerTagRecordDays)
+    $rot = & $stateRow 'RgOwnerTag'; $roto = & $json $rot
+    if ($roto -and "$($roto.state)" -eq 'missing') {
+        $rotAt = ConvertTo-SIHeartbeatTime $(if ($roto.PSObject.Properties['checkedUtc']) { $roto.checkedUtc } else { $null })
+        if ($rotAt -and ($NowUtc - $rotAt).TotalDays -le [double]$c.RgOwnerTagRecordDays -and ($NowUtc - $rotAt).TotalHours -ge -1) { & $add $c.WarningCodes.RgOwnerTagMissing $(if ($roto.PSObject.Properties['sinceUtc'] -and $roto.sinceUtc) { $roto.sinceUtc } else { $rotAt }) }
     }
     # the updater's database rights
     $u = & $stateRow 'UpdateState'; $uo = & $json $u
@@ -4042,14 +4072,19 @@ function Get-SIHeartbeatSignIn {
           else authConfigs/current platform.enabled true -> { layer easyauth }
           else, the auth read answered                   -> { layer none }   (an OPEN web app is reported, never left out)
         $null (the field is LEFT OUT) = no web app record, or the auth read did not answer.
+        #1654 (Invardia 2026-12-10, INSTALLS-SIGNIN-READ-1): version is NEVER empty -- the front's version as above; with
+        Easy Auth the platform's authentication version (authConfigs/current properties.platform.runtimeVersion, the same
+        read; a leading '~' stripped: '~1' -> '1'); a value that is then not a version, an unreadable one, the layer 'none' and
+        a front tag that is not a version = the literal 'none' (Get-SIHeartbeatSignInVersion).
     #>
     param($WebApp, $AuthConfig, [bool]$AuthRead)
     if ($null -eq $WebApp -or $WebApp -is [string]) { return $null }
+    $none = [string]$script:SIHeartbeatFields.SignInVersionNone
     $cs = @()
     try { $cs = @($WebApp.properties.template.containers | Where-Object { $_ }) } catch { $cs = @() }
     $front = @($cs | Where-Object { [string]$_.name -ieq [string]$script:SIHeartbeatFields.SignInFrontContainer })[0]
     if ($front) {
-        $o = [ordered]@{ layer = 'signin-front' }
+        $o = [ordered]@{ layer = 'signin-front'; version = $none }
         $img = [string]$front.image
         $tag = if ($img -match ':([^:/@]+)$') { $Matches[1] } else { '' }
         $ver = ($tag -split '-', 2)[0]
@@ -4058,9 +4093,23 @@ function Get-SIHeartbeatSignIn {
     }
     $en = $false
     try { if ($AuthConfig -and $AuthConfig.properties -and $AuthConfig.properties.platform) { $en = ($AuthConfig.properties.platform.enabled -eq $true) } } catch { $en = $false }
-    if ($en) { return [pscustomobject][ordered]@{ layer = 'easyauth' } }
-    if ($AuthRead) { return [pscustomobject][ordered]@{ layer = 'none' } }
+    if ($en) {
+        $rv = $null
+        try { $rv = $AuthConfig.properties.platform.runtimeVersion } catch { $rv = $null }
+        return [pscustomobject][ordered]@{ layer = 'easyauth'; version = (Get-SIHeartbeatSignInVersion -Value $rv) }
+    }
+    if ($AuthRead) { return [pscustomobject][ordered]@{ layer = 'none'; version = $none } }
     $null
+}
+
+function Get-SIHeartbeatSignInVersion {
+    <# PURE (#1654). Easy Auth's runtime version as SignIn.version: ONE leading '~' stripped, then the value when it matches
+       Invardia's version shape (^[0-9A-Za-z.+-]{1,50}$), else the literal 'none' -- never empty. #>
+    param($Value)
+    $v = if ($Value -is [string]) { $Value.Trim() } else { '' }
+    if ($v.StartsWith('~')) { $v = $v.Substring(1) }
+    if ($v -cmatch [string]$script:SIHeartbeatFields.SignInVersionPattern) { return $v }
+    [string]$script:SIHeartbeatFields.SignInVersionNone
 }
 
 function Find-SIHeartbeatWebApp {

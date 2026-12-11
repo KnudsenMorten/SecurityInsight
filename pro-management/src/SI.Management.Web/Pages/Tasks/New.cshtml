@@ -46,7 +46,7 @@
                     <legend>Entra user or group (only when "An Entra user or group" is chosen)</legend>
                     <div><label for="b-ek">Kind</label><select id="b-ek" name="EntraKind"><option value="user">User</option><option value="group">Group</option></select></div>
                     <div><label for="b-eid">Object id</label><input id="b-eid" name="EntraId" maxlength="36" /></div>
-                    <div><label for="b-en">Name</label><input id="b-en" name="EntraName" maxlength="256" /></div>
+                    <div><label for="b-en">Name</label><input id="b-en" name="EntraName" maxlength="256" data-person-pick="@PersonPick.Mode(User, "name")" data-search-url="@PersonPick.Url(User)" data-fill-id="#b-eid" data-fill-mail="#b-em" data-fill-kind="#b-ek" /></div>
                     <div><label for="b-em">Mail (optional)</label><input id="b-em" name="EntraMail" type="email" maxlength="256" /></div>
                 </fieldset>
             }

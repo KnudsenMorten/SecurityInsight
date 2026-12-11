@@ -27,7 +27,7 @@
             <label for="dr-role">Role</label>
             <select id="dr-role" name="Role"><option value="owner">Owner (decides + reviews)</option><option value="approver">Approver (domain only, decides)</option></select>
         </div>
-        <div class="wide"><label for="dr-principal">UPN / e-mail</label><input id="dr-principal" type="email" name="Principal" required maxlength="256" placeholder="name@contoso.com" /></div>
+        <div class="wide"><label for="dr-principal">UPN / e-mail</label><input id="dr-principal" type="email" name="Principal" required maxlength="256" placeholder="name@contoso.com" data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" /></div>
         <div class="actions"><button type="submit">Add</button></div>
     </form>
     <p class="hint">The categories offered are the ones the latest collection carries; any other can be typed. A category has owners only; the approver role is per domain and kept for existing set-ups.</p>

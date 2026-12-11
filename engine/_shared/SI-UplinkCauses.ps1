@@ -964,34 +964,57 @@ function Get-SIHoldCauseSentence {
     } catch { '' }
 }
 
+function Select-SIReportCauseFirst {
+    <# PURE. The FIRST CAUSE of a run -- ONE source of truth (review B S1): the FIRST item of the run's own Reports[]
+       (ConvertTo-SIUplinkReports: most severe first, the unclassified fallback, the report id as the tie-break), when that
+       report FAILED or is NOT COMPLETE. @{ F (its fact); C (its cause, Get-SIReportCause, may be $null); H ($true for an
+       escalated hold); Item (the Reports[] item: Code, Report) }, $null when there is none. -HoldFields as the record is
+       built (an information hold never comes first: it sorts after every failure). The headline (Get-SIReportCauseHeadline)
+       and its code (Get-SIReportCauseHeadCode, #1664) read it, so they always name the item Reports[0] carries. #>
+    param([AllowNull()][object[]]$Facts, [switch]$HoldFields)
+    $items = @(ConvertTo-SIUplinkReports -Facts $Facts -Version '' -HoldFields:$HoldFields)
+    if (-not $items.Count) { return $null }
+    $first = $items[0]
+    # the fact ConvertTo-SIUplinkReports USED for that item: the first one with the report's id that it did not pass over (an
+    # information hold without -HoldFields, or a complete report with more rows than counted, never makes an item)
+    foreach ($f in @($Facts | Where-Object { $_ })) {
+        $rid = ConvertTo-SIUplinkId ([string]$(if ($f -is [System.Collections.IDictionary]) { $f['Report'] } else { $f.Report }))
+        if ($rid -ne [string]$first.Report) { continue }
+        $st = [string]$(if ($f -is [System.Collections.IDictionary]) { $f['State'] } else { $f.State })
+        $wt = [string]$(if ($f -is [System.Collections.IDictionary]) { $f['Why'] } else { $f.Why })
+        $hold = Test-SIUplinkFactHeld -Fact $f
+        if ($hold -eq 'info' -and -not $HoldFields) { continue }
+        $c = $null; if (-not $hold) { try { $c = Get-SIReportCause -State $st -Text $wt } catch { $c = $null } }
+        if (-not $hold -and $st -eq 'Complete' -and $c -and [string]$c.CauseClass -eq 'count-more') { continue }
+        # that item is the first cause only when its report failed or is not complete (an information hold never is)
+        if ($st -notin @('Failed', 'NotComplete') -or $hold -eq 'info') { return $null }
+        return @{ F = $f; C = $c; H = ($hold -eq 'escalated'); Item = $first }
+    }
+    $null
+}
+
 function Get-SIReportCauseHeadline {
-    <# PURE. The sentence of the most severe report that FAILED or is NOT COMPLETE (ConvertTo-SIUplinkReports' order), for
-       the run record's message. '' when there is none. #902: a report held ON PURPOSE that is information only is never
-       the headline; an escalated hold is, as a held report (held-too-long). #>
-    param([AllowNull()][object[]]$Facts)
+    <# PURE. The sentence of the run's first cause (Select-SIReportCauseFirst: the report Reports[0] carries, when it failed or
+       is not complete), for the run record's message. '' when there is none. #>
+    param([AllowNull()][object[]]$Facts, [switch]$HoldFields)
     try {
-        $best = $null; $bestSev = [int]::MaxValue
-        foreach ($f in @($Facts | Where-Object { $_ })) {
-            $st = [string]$(if ($f -is [System.Collections.IDictionary]) { $f['State'] } else { $f.State })
-            if ($st -notin @('Failed', 'NotComplete')) { continue }
-            $hold = Test-SIUplinkFactHeld -Fact $f
-            if ($hold -eq 'info') { continue }
-            if ($hold -eq 'escalated') {
-                $sevH = [int](Get-SIUplinkCausesState).Severity[[string](Get-SIUplinkCausesState).HoldClassEscalated]
-                if ($sevH -lt $bestSev) { $best = @{ F = $f; C = $null; H = $true }; $bestSev = $sevH }
-                continue
-            }
-            $wt = [string]$(if ($f -is [System.Collections.IDictionary]) { $f['Why'] } else { $f.Why })
-            $c = $null; try { $c = Get-SIReportCause -State $st -Text $wt } catch { $c = $null }
-            $sev = if ($c -and (Get-SIUplinkCausesState).Severity.ContainsKey([string]$c.CauseClass)) { [int](Get-SIUplinkCausesState).Severity[[string]$c.CauseClass] } else { 99 }
-            if ($sev -lt $bestSev) { $best = @{ F = $f; C = $c }; $bestSev = $sev }
-        }
+        $best = Select-SIReportCauseFirst -Facts $Facts -HoldFields:$HoldFields
         if ($null -eq $best) { return '' }
         if ($best.H) { return (Get-SIHoldCauseSentence -Fact $best.F) }
         Get-SIReportCauseSentence -Fact $best.F -Cause $best.C
     } catch { '' }
 }
 
+function Get-SIReportCauseHeadCode {
+    <# PURE (#1664, framework 8.16 "every product warning needs a stable code"). The code of the run's first cause: EXACTLY the
+       Code of the run's Reports[0] item (Select-SIReportCauseFirst) -- '' when there is no first cause. Never throws. #>
+    param([AllowNull()][object[]]$Facts, [switch]$HoldFields)
+    try {
+        $best = Select-SIReportCauseFirst -Facts $Facts -HoldFields:$HoldFields
+        if ($null -eq $best) { return '' }
+        [string]$best.Item.Code
+    } catch { '' }
+}
 function Get-SIReportStatusReasonsSql {
     <# The reasons Risk Analysis kept for the reports of ONE collection and grain that are NOT COMPLETE (sidata.RaReportStatus). #>
     @'

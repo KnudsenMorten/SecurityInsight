@@ -6,6 +6,8 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "date", "type", "summary", "new", "fixes"],
+  "if": { "required": ["imageLabel"] },
+  "then": { "properties": { "version": { "pattern": "^\\d+\\.\\d+\\.\\d+\\.\\d+$" } } },
   "properties": {
     "$schema": { "type": "string" },
     "version": {
@@ -27,6 +29,11 @@
       "description": "One short sentence on the benefit or risk removed, never on the mechanism.",
       "type": "string",
       "pattern": "\\S"
+    },
+    "imageLabel": {
+      "description": "Optional, only for an image-only release (a four-part version like 3.1.88.1): Microsoft's name of the image update, e.g. 'Microsoft .NET 10.0.16 base images (2026-12-10)'. Every heading shows it INSTEAD of the version - a person never reads a four-part version (CODE-VERSION-THREE-PART-1). Refused on a three-part version. maxLength counts the CLEANED text (format / bidi characters removed, control characters and whitespace runs folded to one space, trimmed); like every text it must name no commit hash and no SUP- ticket number.",
+      "type": "string",
+      "maxLength": 120
     },
     "new": {
       "description": "New features, at most 5; an empty list shows 'None in this version.'",

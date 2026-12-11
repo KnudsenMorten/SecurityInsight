@@ -155,7 +155,7 @@
                     {
                         <tr data-report="@r.Report"><td>@r.Report</td><td>@r.Grain, @Fmt.Time(r.CollectionTime)</td>
                             <td><span class="badge @(r.Escalated ? "bad" : "warn")">@(r.Escalated ? "Held " + r.HeldRuns + " runs in a row -- support told" : "Held: last good result kept")</span></td>
-                            <td>@(r.KeptResultAt is { } k ? Fmt.Time(DateTime.SpecifyKind(k, DateTimeKind.Utc)) + " (" + r.KeptAge(DateTime.UtcNow) + ")" : "none")</td><td>@(r.Reason ?? "not stated")</td></tr>
+                            <td data-kept-at>@if (r.KeptResultAt is { } k) {<text>@Fmt.Time(DateTime.SpecifyKind(k, DateTimeKind.Utc)) (@r.KeptAge(DateTime.UtcNow))</text>} else {<text>none</text>}</td><td>@(r.Reason ?? "not stated")</td></tr>
                     }
                 </tbody>
             </table>

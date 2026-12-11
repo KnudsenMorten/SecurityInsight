@@ -41,7 +41,7 @@
             <label for="d-name">Name</label>
             <input id="d-name" name="name" value="@f.Name" required maxlength="128" />
             <label for="d-mail">Shared mailbox (optional)</label>
-            <input id="d-mail" name="mail" type="email" value="@f.Mail" maxlength="256" />
+            <input id="d-mail" name="mail" type="email" value="@f.Mail" maxlength="256" data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" />
             <label for="d-desc">Description (optional)</label>
             <input id="d-desc" name="description" value="@f.Description" maxlength="400" />
             <label for="d-match">Also matches (optional)</label>

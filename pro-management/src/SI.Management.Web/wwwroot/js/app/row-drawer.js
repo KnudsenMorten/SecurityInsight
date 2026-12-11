@@ -45,6 +45,10 @@ export function initRowDrawer(doc) {
         // the keyboard continues in the drawer (its Close button first)
         var close = drawer.querySelector("[data-drawer-close]");
         if (link && close) { close.focus(); }
+        // #1658: a person field in the drawer (a finding's task: the Entra user or group) gets the person picker
+        if (drawer.querySelector("input[data-person-pick][data-search-url]:not([data-search-url=''])")) {
+          import("./access-picker.js").then(function (m) { m.initPersonPicks(drawer); });
+        }
       })
       .catch(function () { drawer.textContent = "This row could not be opened."; })
       .finally(function () { drawer.removeAttribute("aria-busy"); });

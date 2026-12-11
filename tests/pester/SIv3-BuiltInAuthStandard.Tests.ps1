@@ -212,7 +212,7 @@ Describe 'the MCP authConfig body' {
         $a.enabled | Should -BeTrue
         $a.registration.clientId | Should -Be $script:Client
         $a.registration.openIdIssuer | Should -Be "https://login.microsoftonline.com/$($script:Tenant)/v2.0"
-        @($a.validation.allowedAudiences) | Should -Be @("api://$($script:Client)", $script:Client)
+        @($a.validation.allowedAudiences) | Should -Be @("api://$($script:Client)") -Because '#1653 A5: never the bare client id (an ID token''s audience)'
         $p.httpSettings.requireHttps | Should -BeTrue
     }
     It 'has NO login parameters, NO client secret setting and NO token store' {

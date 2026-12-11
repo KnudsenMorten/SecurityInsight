@@ -1,0 +1,98 @@
+{
+  "schema": "invardia.support-query-pack/1",
+  "product": "si",
+  "packVersion": "2",
+  "viewSchema": "sisupportread",
+  "queries": [
+    {
+      "name": "asset.byName",
+      "view": "asset_byname",
+      "viewSha256": "970dd2eae9f8a92d76c34b0ace29da2169b1bc4d2740d46a81bca246d0dd5ecb",
+      "consent": "troubleshoot",
+      "columns": ["ciId", "name", "class", "assetType", "tier", "lifecycle", "internetExposed", "lastSeen", "collectionTime", "linkProvider", "linkRecordType", "linkNativeId", "linkIsPrimary", "linkState", "linkLastSeen"],
+      "params": { "name": { "type": "string", "required": true, "minLength": 1, "maxLength": 400 } },
+      "where": [ { "column": "name", "op": "=", "param": "name" } ],
+      "orderBy": [ { "column": "lastSeen", "desc": true }, { "column": "ciId" } ]
+    },
+    {
+      "name": "asset.sourceCounts",
+      "view": "asset_sourcecounts",
+      "viewSha256": "b7f41a9156b4b498eb16b62bb2a40c8f0d20812e347b913a26dc79ab57fb01b8",
+      "consent": "metadata",
+      "columns": ["provider", "recordType", "class", "heldRecords", "lastHeldAt", "lastCollectionAt", "lastCollectionRecords", "lastCollectionState"],
+      "orderBy": [ { "column": "provider" }, { "column": "recordType" }, { "column": "class" } ]
+    },
+    {
+      "name": "vuln.byAsset",
+      "view": "vuln_byasset",
+      "viewSha256": "812a9e3d6bdce5228b7c8470dfa48fb076b875d58ea231f492f754e0a6745035",
+      "consent": "troubleshoot",
+      "columns": ["ciId", "ciName", "class", "tier", "findingKey", "findingType", "severity", "state", "firstDetected", "lastSeen", "closedAt", "closeReason", "reopenCount", "excluded", "exemptionId", "dueAt"],
+      "params": { "ciId": { "type": "string", "required": true, "minLength": 1, "maxLength": 64, "pattern": "[A-Za-z0-9][A-Za-z0-9:._@/+=-]{0,63}" } },
+      "where": [ { "column": "ciId", "op": "=", "param": "ciId" } ],
+      "orderBy": [ { "column": "lastSeen", "desc": true }, { "column": "findingKey" } ]
+    },
+    {
+      "name": "vuln.byCve",
+      "view": "vuln_bycve",
+      "viewSha256": "ce0cc5872c889c0d65f33354554644614f9c5537220e7e15bdd8ab878e5fe9d7",
+      "consent": "troubleshoot",
+      "columns": ["findingKey", "assetCount", "ciId", "ciName", "class", "tier", "state", "severity", "firstDetected", "lastSeen", "closedAt"],
+      "params": { "cve": { "type": "string", "required": true, "minLength": 13, "maxLength": 32, "pattern": "CVE-\\d{4}-\\d{4,}" } },
+      "where": [ { "column": "findingKey", "op": "=", "param": "cve" } ],
+      "orderBy": [ { "column": "lastSeen", "desc": true }, { "column": "ciId" } ]
+    },
+    {
+      "name": "collection.lastRuns",
+      "view": "collection_lastruns",
+      "viewSha256": "387e65462acb64b7711bb848d43646cee90cadcfc6a198d6d9a7db36802db8ae",
+      "consent": "metadata",
+      "columns": ["kind", "source", "recordType", "at", "records", "state", "leftOut", "kept", "held", "applied", "lastGoodAt", "lastAttemptOk", "droppedSince"],
+      "orderBy": [ { "column": "at", "desc": true }, { "column": "kind" }, { "column": "source" } ]
+    },
+    {
+      "name": "datahealth.current",
+      "view": "datahealth_current",
+      "viewSha256": "f26c62d8f6b45631d57dd2aec56862d62a12c153acc6ecdfa78e5bc3795de6aa",
+      "consent": "metadata",
+      "columns": ["healthState", "healthSince", "consecutiveAnomalous", "cycleId", "cycleStartedAt", "cycleFinishedAt", "cycleComplete", "cycleAnomalous", "kind", "name", "label", "sampled", "found", "missing", "fieldMismatches", "allowed", "verdict"],
+      "orderBy": [ { "column": "kind" }, { "column": "name" } ]
+    },
+    {
+      "name": "run.last",
+      "view": "run_last",
+      "viewSha256": "f09b1fede73ee3e4c7ad40faeb0b0f65b9a482cd5f5f57651155bae3e4bbcd2b",
+      "consent": "metadata",
+      "columns": ["flowRunId", "flowId", "runDay", "runTrigger", "runState", "runStartedUtc", "runEndedUtc", "heartbeatUtc", "stepOrder", "groupNo", "job", "stepState", "execution", "stepStartedUtc", "stepEndedUtc", "errorClass", "attempts"],
+      "orderBy": [ { "column": "runStartedUtc", "desc": true }, { "column": "flowRunId" }, { "column": "stepOrder" } ]
+    },
+    {
+      "name": "finding.byAsset",
+      "view": "finding_byasset",
+      "viewSha256": "970a915bf948c88ea4d78de238ee1e44866d22778b14c517543f380b4882e342",
+      "consent": "troubleshoot",
+      "columns": ["ciId", "ciName", "class", "tier", "ciRiskScore", "ciWeightedRiskScore", "ciOpenFindings", "findingKey", "findingType", "severity", "riskScore", "weightedRiskScore", "riskRating", "securityDomain", "exemptionId", "collectionTime"],
+      "params": { "ciId": { "type": "string", "required": true, "minLength": 1, "maxLength": 64, "pattern": "[A-Za-z0-9][A-Za-z0-9:._@/+=-]{0,63}" } },
+      "where": [ { "column": "ciId", "op": "=", "param": "ciId" } ],
+      "orderBy": [ { "column": "weightedRiskScore", "desc": true }, { "column": "findingKey" } ]
+    },
+    {
+      "name": "vuln.byCveExport",
+      "view": "vuln_bycve_export",
+      "viewSha256": "c96b3c276da01249959866b69b9ba62fd2ceb1b2357820fde0650b9fe72ff751",
+      "consent": "troubleshoot",
+      "export": true,
+      "columns": ["findingKey", "assetCount", "ciId", "ciName", "class", "tier", "state", "severity", "firstDetected", "lastSeen", "closedAt"],
+      "params": { "cve": { "type": "string", "required": true, "minLength": 13, "maxLength": 32, "pattern": "CVE-\\d{4}-\\d{4,}" } },
+      "where": [ { "column": "findingKey", "op": "=", "param": "cve" } ],
+      "orderBy": [ { "column": "ciId" } ]
+    },
+    {
+      "name": "install.current",
+      "view": "v_support_query_install",
+      "viewSha256": "004aa78398a9619e5ba04f475f4b9751dec9ac24d110bca81f9ccdcac80560c6",
+      "consent": "metadata",
+      "columns": ["productId", "environmentId", "installId", "jobName", "supportLevel", "supportLevelAt", "supportAppId"]
+    }
+  ]
+}

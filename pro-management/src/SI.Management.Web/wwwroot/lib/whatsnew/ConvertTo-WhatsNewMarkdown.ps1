@@ -8,10 +8,12 @@ their mirror step and never hand-write the file; with -Check it is the release g
   pwsh -NoProfile -File ConvertTo-WhatsNewMarkdown.ps1 -Folder .\whats-new -Check
 
 Reads every *.json in -Folder (one per release, named <version>.json). The rules are whats-new.schema.json: version, date
-(YYYY-MM-DD), type fix-only | feature | security, summary, new[] and fixes[] of { title, text, action? }, no other field.
+(YYYY-MM-DD), type fix-only | feature | security, summary, new[] and fixes[] of { title, text, action? }, the optional
+imageLabel (text, at most 120 characters), no other field.
 -Check adds the 3a limits (title at most 8 words, text at most 40 words, at most 5 items per section) and refuses a commit
 hash or a SUP- ticket number in any text. Output: all releases newest first (version parts compared as numbers), each
-"## <version> · <date> · <Feature update|Fix-only|Security>", the summary, the "**Action needed:**" lines first, then
+"## <version> · <date> · <Feature update|Fix-only|Security>" (an image-only release with the optional imageLabel shows the
+label in place of its four-part version), the summary, the "**Action needed:**" lines first, then
 "### New features" and "### Fixes" ("- **title** - text"; an empty section says "None in this version."). LF line ends,
 UTF-8 without BOM, the same bytes for the same files.
 Exit code: 0 written / check passed; 1 a file is invalid (every problem is listed) or the folder has none; 2 bad arguments.
@@ -32,6 +34,7 @@ $Limits = @{ TitleWords = 8; TextWords = 40; ItemsPerSection = 5 }   # = whats-n
 $TypeLabels = [ordered]@{ 'feature' = 'Feature update'; 'fix-only' = 'Fix-only'; 'security' = 'Security' }
 $VersionPattern = '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]{1,30})?$'
 $None = 'None in this version.'
+$ImageLabelMax = 120   # = whats-new.schema.json imageLabel maxLength / whats-new.js WHATS_NEW_IMAGE_LABEL_MAX
 $CommitHash = '(?i)(?<![0-9A-Za-z])(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9A-Za-z])'
 $Ticket = '(?i)(?<![0-9A-Za-z])SUP-\d{4}-\d+'
 
@@ -57,6 +60,8 @@ function Get-WnString($Obj, [string]$Name) {
 function Test-WnFilled($V) { $V -is [string] -and $V.Trim().Length -gt 0 }
 function Get-WnWords([string]$S) { @($S.Trim() -split '\s+' | Where-Object { $_ }).Count }
 function Format-WnLine([string]$S) { ($S -replace '\s+', ' ').Trim() }
+# = whats-new.js cleanLabel / core parseImageLabel: format / bidi characters out, control characters to a space, folded
+function Format-WnLabel([string]$S) { (($S -replace '\p{Cf}+', '') -replace '[\u0000-\u001f\u007f-\u009f]+', ' ' -replace '\s+', ' ').Trim() }
 
 <# One file -> @{ File; Version; Data (ordered); Problems; Style } - never throws for the content. #>
 function Read-WnFile([IO.FileInfo]$File) {
@@ -68,8 +73,22 @@ function Read-WnFile([IO.FileInfo]$File) {
   try {
     $root = $doc.RootElement
     if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { $problems.Add('the file is not a JSON object'); return [pscustomobject]@{ File = $File.Name; Version = $null; Data = $null; Problems = $problems; Style = $style } }
-    foreach ($prop in $root.EnumerateObject()) { if ($prop.Name -notin '$schema', 'version', 'date', 'type', 'summary', 'new', 'fixes') { $problems.Add("unknown field '$($prop.Name)'") } }
+    foreach ($prop in $root.EnumerateObject()) { if ($prop.Name -notin '$schema', 'version', 'date', 'type', 'summary', 'new', 'fixes', 'imageLabel') { $problems.Add("unknown field '$($prop.Name)'") } }
     $data = [ordered]@{}
+    # WHATSNEW-IMAGE-LABEL-1: optional text, at most $ImageLabelMax characters after cleaning; shown instead of the version
+    $il = Get-WnString $root 'imageLabel'
+    if ($null -ne $il) {
+      if ($il -isnot [string]) { $problems.Add("'imageLabel' is not a text") }
+      elseif ((Format-WnLabel $il).Length -gt $ImageLabelMax) { $problems.Add("'imageLabel' is longer than $ImageLabelMax characters") }
+      elseif (Format-WnLabel $il) { $data['imageLabel'] = Format-WnLabel $il }
+      # only an image-only patch (four-part version) may carry it: a three-part release never hides its version behind a label
+      $ver = Get-WnString $root 'version'
+      if (-not ($ver -is [string] -and $ver -match '^\d+\.\d+\.\d+\.\d+$')) { $problems.Add("'imageLabel' is only for an image-only release (a four-part version like 3.1.88.1)") }
+      if ($il -is [string]) {
+        if ($il -match $CommitHash) { $style.Add("imageLabel: names a commit hash ('$($Matches[0])') - say the effect instead") }
+        if ($il -match $Ticket) { $style.Add("imageLabel: names a ticket number ('$($Matches[0])')") }
+      }
+    }
     foreach ($k in 'version', 'date', 'type', 'summary') {
       $v = Get-WnString $root $k
       if ($null -eq $v -or ($v -is [string] -and -not $v.Trim())) { $problems.Add("'$k' is missing"); continue }
@@ -125,7 +144,9 @@ function ConvertTo-WnMarkdown([object[]]$Files, [string]$Name) {
   foreach ($f in $Files) {
     $d = $f.Data
     & $nl ''
-    & $nl "## $($d.version) · $($d.date) · $($TypeLabels[$d.type])"
+    # an image-only release's heading is its imageLabel, never its four-part version (CODE-VERSION-THREE-PART-1)
+    $shown = if ($d.Contains('imageLabel')) { $d.imageLabel } else { $d.version }
+    & $nl "## $shown · $($d.date) · $($TypeLabels[$d.type])"
     & $nl ''
     & $nl (Format-WnLine $d.summary)
     $actions = @(@($d.new) + @($d.fixes) | Where-Object { $_ -and $_.Contains('action') } | ForEach-Object { Format-WnLine $_.action })

@@ -71,7 +71,7 @@
         <div><label for="sm-port">Port</label><input id="sm-port" type="number" name="SmtpPort" value="@Model.SmtpPort" min="1" max="65535" required /></div>
         <div><label><input type="checkbox" name="SmtpUseSsl" value="true" checked="@Model.SmtpUseSsl" /> Use TLS (STARTTLS / SSL)</label><input type="hidden" name="SmtpUseSsl" value="false" /></div>
         <div><label for="sm-user">User (empty = no authentication)</label><input id="sm-user" type="text" name="SmtpUser" value="@Model.SmtpUser" maxlength="256" /></div>
-        <div><label for="sm-from">From address</label><input id="sm-from" type="email" name="From" value="@Model.From" maxlength="254" required /></div>
+        <div><label for="sm-from">From address</label><input id="sm-from" type="email" name="From" value="@Model.From" maxlength="254" required data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" /></div>
         <div><label for="sm-secret">Password -- Key Vault secret name</label><input id="sm-secret" type="text" name="SmtpPasswordSecretName" value="@Model.SmtpPasswordSecretName" maxlength="127" /></div>
         <div class="actions"><button type="submit" data-mail-setup-smtp-save>Save and send test mail</button></div>
     </form>

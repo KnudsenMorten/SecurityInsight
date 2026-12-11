@@ -152,6 +152,14 @@ if (document.querySelector("[data-picker-ask]")) {
 if (document.querySelector("[data-access-picker]")) {
   load("./access-picker.js").then(function (m) { document.querySelectorAll("[data-access-picker]").forEach(m.initAccessPicker); });
 }
+// #1658 (framework WIZARD-1): every field that takes a person or a mail address finds people and groups by name
+if (document.querySelector("input[data-person-pick][data-search-url]:not([data-search-url=''])")) {
+  load("./access-picker.js").then(function (m) { m.initPersonPicks(document); });
+}
+// #1658: a setting's mail list outside the Settings page (Get Started) is the same address chips, with the picker
+if (document.querySelector("[data-chips]") && !document.querySelector("[data-settings]")) {
+  load("./settings.js").then(function (m) { document.querySelectorAll("[data-chips]").forEach(m.initChips); });
+}
 // #765: Admin > Access -- the scope only with Delegated, the mail forward only for a person
 if (document.querySelector("[data-access-form]")) {
   load("./access-picker.js").then(function (m) { document.querySelectorAll("[data-access-form]").forEach(m.initAccessForm); });

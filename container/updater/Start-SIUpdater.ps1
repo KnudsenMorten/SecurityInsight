@@ -462,6 +462,68 @@ function Invoke-SIUpdaterSqlAuditStep {
     } catch { Write-UpdLog ('WARNING: SQL auditing: not checked ({0}) -- the next update tries again' -f $_.Exception.Message); $null }
 }
 
+function Invoke-SIUpdaterRgTagStep {
+    <#
+        #1296 (Invardia NAM-01 rg-tags-missing, ruling 2026-12-09, task ab638ef4): on every update run (not in an
+        apply-settings run) the install's resource group gets every MISSING tag with the SAME value the guided installer sets,
+        when that value is PROVEN (setup\_shared\SI-RgTags.ps1 Invoke-SIRgTagConverge), merged (no other tag changes) and READ
+        BACK. A tag with a value is never changed; a value the updater cannot prove is never written (review A3 / B S7).
+        THE EDITION the updater knows (when the resource group's name does not record it): Community from the job's
+        SI_UPDATER_SOURCE; Pro when the install has its Pro database (-Store) AND a licence installed (SI-License in the
+        install's Key Vault; -Licensed is the seam).
+        THE OWNER only from the owner tag of the install's OWN other resources (exactly one distinct value) -- never a guessed
+        person, never the Activity Log. Owner missing: a WARNING line on every update, and the record cfg.InstallState
+        'RgOwnerTag' (state missing) -- the hourly heartbeat's Warnings carry si-upd-0807 from it while it holds (framework
+        Warnings; the update's own run result is never changed: Invardia 2026-12-10, a partial result is not-normal). No Pro
+        database to record it in = nothing is sent, the run log says it. Other tags left missing: said ONCE (when the set of
+        missing tags changes), not on every update.
+        The updater holds Contributor on the resource group -- no new right. NEVER throws, never fails or holds the update.
+        Seams (tests): -Arm, -List, -Lib, -Store, -Licensed { } -> bool, -NowUtc. Returns the result or $null.
+    #>
+    param([hashtable]$Env = @{}, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$TenantId = '',
+          $Store, [scriptblock]$Arm, [scriptblock]$List, [string]$Lib = '', [scriptblock]$Licensed, [datetime]$NowUtc = ([datetime]::UtcNow))
+    try {
+        $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-RgTags.ps1') } else { '' }
+        if (-not $file -or -not (Test-Path -LiteralPath $file)) { Write-UpdLog 'resource group tags: the release''s tag library is missing -- not checked; the next update tries again'; return $null }
+        # dot-sourced and called HERE, in this scope (never from a .GetNewClosure() block: see Invoke-SIUpdaterSupportQueue)
+        . $file
+        if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) Invoke-SIUpdaterArm -Method $Method -Path $Path -Body $Body -AllowNotFound:($Method -eq 'GET') } }
+        if (-not $List) { $List = { param([string]$Path) Invoke-SIUpdaterArm -Path $Path -List } }
+        $read = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])".Trim() } else { "$([Environment]::GetEnvironmentVariable($k))".Trim() } }
+        $hasStore = [bool]($Store -and $Store.Invoke)
+        # the edition the updater KNOWS: Community from SI_UPDATER_SOURCE; Pro from the Pro database AND the installed licence
+        $ed = ''
+        if ((& $read 'SI_UPDATER_SOURCE').ToLowerInvariant() -eq 'community') { $ed = 'community' }
+        elseif ($hasStore) {
+            $lic = $false
+            if ($Licensed) { try { $lic = [bool](& $Licensed) } catch { $lic = $false } }
+            elseif ((& $read 'SI_UPDATER_KEY_VAULT') -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) {
+                try { $lic = [bool]("$(Get-SIKeyVaultSecretValue -VaultName (& $read 'SI_UPDATER_KEY_VAULT') -Name 'SI-License')".Trim()) } catch { $lic = $false }
+            }
+            if ($lic) { $ed = 'pro' }
+        }
+        $r = Invoke-SIRgTagConverge -Arm $Arm -List $List -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $TenantId -Edition $ed
+        foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l -match 'NOT read back|not checked|could not be read') { 'WARNING: ' + $l } else { $l }) }
+        if (-not $r.Ok -and -not @($r.Missing).Count -and -not @($r.Set).Count) { return $r }   # nothing was read: nothing to record
+        # the record (and what it said before)
+        $prev = $null
+        if ($hasStore) { try { $row = @(& $Store.Invoke (Get-SIRgTagStateSql -Read) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]; $pv = if ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } elseif ($row) { [string]$row.Value } else { '' }; if ($pv.Trim()) { $prev = $pv | ConvertFrom-Json } } catch { $prev = $null } }
+        $others = @(@($r.Missing) | Where-Object { $_ -ne 'owner' })
+        $prevOthers = @(if ($prev -and $prev.PSObject.Properties['missing']) { @($prev.missing) | Where-Object { $_ -ne 'owner' } })
+        $otherWhy = @(@($r.Why) | Where-Object { $_ -notlike 'owner (*' })
+        if ($others.Count -and (($others -join ',') -ne ($prevOthers -join ','))) { Write-UpdLog ('resource group tags: left missing on {0}: {1}' -f $ResourceGroup, ($otherWhy -join '; ')) }
+        if ($r.OwnerMissing) {
+            $ow = @(@($r.Why) | Where-Object { $_ -like 'owner (*' })[0]
+            Write-UpdLog ('WARNING: resource group tags: left missing on {0}: {1}{2}' -f $ResourceGroup, $ow, $(if ($hasStore) { ' -- the status report says it (si-upd-0807)' } else { ' -- the install''s database is not open, so nothing is sent; only this line says it' }))
+        }
+        if ($hasStore) {
+            $json = Get-SIRgTagStateJson -OwnerMissing ([bool]$r.OwnerMissing) -Missing @($r.Missing) -NowUtc $NowUtc -Previous $prev
+            try { $null = & $Store.Invoke (Get-SIRgTagStateSql) @{ Value = $json } 'nonquery' }
+            catch { Write-UpdLog ('WARNING: resource group tags: the record could not be written ({0}) -- the status report does not say it this time' -f (("$($_.Exception.Message)") -split "`n")[0]) }
+        }
+        $r
+    } catch { Write-UpdLog ('WARNING: resource group tags: not checked ({0}) -- the next update tries again' -f $_.Exception.Message); $null }
+}
 function Invoke-SIUpdaterJobRequestsStep {
     <#
         #1252 (SECURE-WEB-1 part 2): the web app's buttons (Run now, Stop, schedule changes' apply, template release, mail send
@@ -490,6 +552,187 @@ function Invoke-SIUpdaterJobRequestsStep {
         foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l.Level -eq 'warn') { 'WARNING: ' + $l.Text } else { $l.Text }) }
         $r
     } catch { Write-UpdLog ('WARNING: job requests: not checked ({0}) -- the web app''s buttons work as before; the next run tries again' -f $_.Exception.Message); $null }
+}
+
+function Invoke-SIUpdaterSupportQueryStep {
+    <#
+        #1637 (framework PRIVATE-SUPPORT-READ-1 v2; owner decisions 15f4b90b + 48ae1150): the support read's Azure side on EVERY
+        update run (both editions; before the roll and again after it): the read identity, its queue si-support-query, the read
+        identity's three rights, the Invardia Support app's Sender right, and the job caj-si-support-query -- each read back
+        (setup\_shared\SI-SupportQuerySetup.ps1).
+          * THE IMAGE is the updater's OWN release image -- <the install's registry>/si-orchestrator@<the digest of this
+            release's tag> -- never one read from another job; not in the registry yet = the job is only compared (-SkipJob).
+          * THE REGISTRY is found by its login server across the subscription (SI_UPDATER_ACR, Get-SIUpdaterRegistry).
+          * THE LEVEL, THE SUPPORT APP AND THE ENVIRONMENT come from Invardia's OWN answer this run (the support-consent step:
+            $global:SI_UpdaterInvardiaSupportLevel / ...SupportAppId / ...EnvironmentId); the level falls back to the recorded one
+            (cfg.SupportQueryInstall only -- never cfg.InstallState) when Invardia was not read. A GRANT of the Sender right is pinned to Invardia's app; a REMOVAL at level
+            none takes SI's own assignment of Invardia's app AND of the recorded app.
+          * THE INSTALL'S OWN VALUES the job needs are kept in cfg.SupportQueryInstall -- a table the ENGINE IS DENIED every write
+            to: the install id (the install's Key Vault, SI-InstallId), the Invardia environment, the support level of EVERY kind
+            (none | read | troubleshoot | setup, with the time it became that level) and the Support app Invardia names (pinned)
+            -- the last two only from Invardia's own answer this run; read back. So is the check
+            of the job (DriftJson): written only when the compare RAN ("same" never from a skipped compare), with the last
+            execution compared (the next run compares every execution since); a difference is also in this run's own report
+            (step post-roll, si-upd-0808) and the heartbeat raises si-upd-0808 from the table.
+        Its own step name ('support-query'), reset afterwards. A Support app whose service principal cannot be read counts as
+        no Support app. NEVER throws, never fails or holds the update; a refusal is one line, the next run tries again.
+        Seams (tests): -Arm, -Lib, -Sleep, -InstallId, -SupportPrincipalId, -RecordedSupportPrincipalId, -Jobs, -Image,
+        -RegistryServer, -InvardiaAppId, -InvardiaEnvironmentId, -InvardiaLevel, -InvardiaAppIdCleared, -InvardiaEnvironmentIdCleared
+        (Invardia sent that value EXPLICITLY empty: the recorded one is cleared). Returns the result or $null.
+    #>
+    param([hashtable]$Env = @{}, $Store, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [scriptblock]$Arm, [string]$Lib = '', [scriptblock]$Sleep, [AllowNull()]$InstallId = $null, [AllowNull()]$SupportPrincipalId = $null,
+          [AllowNull()]$RecordedSupportPrincipalId = $null, [object[]]$Jobs, [AllowNull()]$Image = $null, [AllowNull()]$RegistryServer = $null,
+          [AllowNull()]$InvardiaAppId = $null, [AllowNull()]$InvardiaEnvironmentId = $null, [AllowNull()]$InvardiaLevel = $null,
+          [AllowNull()]$InvardiaAppIdCleared = $null, [AllowNull()]$InvardiaEnvironmentIdCleared = $null)
+    # no Pro database at this run (nothing to read the install's state from): nothing to do, nothing said
+    if (-not $Store -or -not $Store.Invoke) { return $null }
+    $prevStep = $global:SI_UpdaterStep
+    $global:SI_UpdaterStep = 'support-query'
+    try {
+        $root = if ($siAutoRoot) { $siAutoRoot } else { '' }
+        $file = if ($Lib) { $Lib } elseif ($root) { [IO.Path]::Combine($root, 'setup', '_shared', 'SI-SupportQuerySetup.ps1') } else { '' }
+        if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
+        # dot-sourced and called HERE, in this scope (never from a .GetNewClosure() block: see Invoke-SIUpdaterSupportQueue)
+        . $file
+        $dir = Split-Path -Parent $file
+        if (-not (Get-Command -Name Get-SIDbInitTemplateJob -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($dir, 'SI-DbInitJob.ps1')) }
+        if (-not (Get-Command -Name Resolve-SISupportGrantPrincipal -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($dir, 'SI-SupportGrantUpdate.ps1')) }
+        $get = { param($k) if ($Env.ContainsKey($k)) { [string]$Env[$k] } else { [string][Environment]::GetEnvironmentVariable($k) } }
+        $guid = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+        if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) Invoke-SIUpdaterArm -Method $Method -Path $Path -Body $Body -AllowNotFound:($Method -eq 'GET') } }
+        # the engine jobs' environment, location and workload profile (never their image)
+        if (-not $PSBoundParameters.ContainsKey('Jobs')) { $Jobs = @(Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider 'Microsoft.App/jobs') -List | Where-Object { $_ }) }
+        $tpl = Get-SIDbInitTemplateJob -Jobs $Jobs
+        if (-not $tpl.Ok) { Write-UpdLog ('WARNING: support query: {0} -- checked again at the next update' -f $tpl.Problem); return $null }
+        $tplJob = @($Jobs | Where-Object { [string]$_.name -eq $tpl.Name })[0]
+        # N3: THE ENVIRONMENT is the one SecurityInsight's OWN updater job runs in (this job: SI_UPDATER_JOB_NAME, else
+        # CONTAINER_APP_JOB_NAME, else caj-si-updater) -- compared with the engine job's; never one outside the subscription
+        $updName = & $get 'SI_UPDATER_JOB_NAME'; if (-not $updName) { $updName = & $get 'CONTAINER_APP_JOB_NAME' }; if (-not $updName) { $updName = 'caj-si-updater' }
+        $ownJob = @($Jobs | Where-Object { [string]$_.name -eq $updName })[0]
+        $ownEnv = ''; if ($ownJob) { try { $ownEnv = [string]$ownJob.properties.environmentId } catch { $ownEnv = '' } }
+        $sqEnv = [string]$tpl.EnvironmentId
+        if ($ownEnv) {
+            if ($ownEnv -ine $sqEnv) { Write-UpdLog ('WARNING: support query: the engine job {0} runs in another Container Apps environment than the updater''s own job {1} -- the support query job is made in the updater''s' -f $tpl.Name, $updName) }
+            $sqEnv = $ownEnv
+        } else { Write-UpdLog ('support query: the updater''s own job {0} was not found in the list -- the engine job''s environment is used' -f $updName) }
+        if ($sqEnv -notlike ('/subscriptions/{0}/*' -f $SubscriptionId)) { Write-UpdLog ('WARNING: support query: the environment {0} is not in the install''s subscription -- checked again at the next update' -f $sqEnv); return $null }
+        $acct = Get-SISupportGrantJobEnvValue -Job $tplJob -Name 'SI_STORAGE_ACCOUNT'
+        $wp = ''; try { $wp = [string]$tplJob.properties.workloadProfileName } catch { $wp = '' }
+        # THE REGISTRY by its login server (the updater's own lookup across the subscription), and THE RELEASE'S OWN IMAGE
+        if ($null -eq $RegistryServer) {
+            $RegistryServer = ''
+            $acrName = & $get 'SI_UPDATER_ACR'
+            if ($acrName) { try { $RegistryServer = [string](Get-SIUpdaterRegistry -AcrName $acrName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup).loginServer } catch { $RegistryServer = '' } }
+        }
+        if (-not $RegistryServer) { Write-UpdLog 'WARNING: support query: the install''s registry is not known to this run -- checked again at the next update'; return $null }
+        $skipJob = $false
+        if ($null -eq $Image) {
+            $Image = ''
+            try {
+                if (-not $global:SI_UpdaterSupportQueryTag) {
+                    $cu = [IO.Path]::Combine($dir, 'SI-ContainerUpdate.ps1'); if (-not (Get-Command -Name Get-SIContainerImageTag -ErrorAction SilentlyContinue)) { . $cu }
+                    $solRoot = Split-Path -Parent (Split-Path -Parent $dir)
+                    $ver = ([IO.File]::ReadAllText([IO.Path]::Combine($solRoot, 'VERSION'))).Trim()
+                    $global:SI_UpdaterSupportQueryTag = Get-SIContainerImageTag -Version $ver -ContentHash (Get-SIContainerContentHash -SolutionRoot $solRoot)
+                }
+                $dg = ''; try { $dg = [string](Get-SIAcrManifestDigest -Rest (Get-SIUpdaterRest) -LoginServer $RegistryServer -Repo 'si-orchestrator' -Tag $global:SI_UpdaterSupportQueryTag) } catch { $dg = '' }
+                if ($dg -match '^sha256:[0-9a-f]{64}$') { $Image = '{0}/si-orchestrator@{1}' -f $RegistryServer, $dg }
+            } catch { $Image = '' }
+            if (-not $Image) { $skipJob = $true; $Image = '{0}/si-orchestrator:{1}' -f $RegistryServer, $(if ($global:SI_UpdaterSupportQueryTag) { $global:SI_UpdaterSupportQueryTag } else { 'pending' }) }
+        }
+        # Invardia's own answer this run (the support-consent step); the recorded state only as the fallback for the level
+        if ($null -eq $InvardiaAppId) { $InvardiaAppId = [string](Get-Variable -Scope Global -Name SI_UpdaterInvardiaSupportAppId -ValueOnly -ErrorAction SilentlyContinue) }
+        if ($null -eq $InvardiaEnvironmentId) { $InvardiaEnvironmentId = [string](Get-Variable -Scope Global -Name SI_UpdaterInvardiaEnvironmentId -ValueOnly -ErrorAction SilentlyContinue) }
+        if ($null -eq $InvardiaLevel) { $InvardiaLevel = [string](Get-Variable -Scope Global -Name SI_UpdaterInvardiaSupportLevel -ValueOnly -ErrorAction SilentlyContinue) }
+        # N1: Invardia sent the app / the environment EXPLICITLY empty -- the recorded one is cleared (the job then refuses)
+        if ($null -eq $InvardiaAppIdCleared) { $InvardiaAppIdCleared = [bool](Get-Variable -Scope Global -Name SI_UpdaterInvardiaAppIdCleared -ValueOnly -ErrorAction SilentlyContinue) }
+        if ($null -eq $InvardiaEnvironmentIdCleared) { $InvardiaEnvironmentIdCleared = [bool](Get-Variable -Scope Global -Name SI_UpdaterInvardiaEnvironmentIdCleared -ValueOnly -ErrorAction SilentlyContinue) }
+        $appCleared = [bool]$InvardiaAppIdCleared; $envCleared = [bool]$InvardiaEnvironmentIdCleared
+        if ("$InvardiaAppId" -notmatch $guid) { $InvardiaAppId = '' }
+        if ("$InvardiaEnvironmentId" -notmatch $guid) { $InvardiaEnvironmentId = '' }
+        # THE TRUSTED ROW (cfg.SupportQueryInstall: written only by the updater, the engine DENIED every write) -- the ONLY
+        # recorded state the Sender logic uses: the level when Invardia was not read, and the recorded app. Nothing from
+        # cfg.InstallState (an engine-writable table) feeds it.
+        $readRow = { @(& $Store.Invoke (Get-SISupportQueryInstallSql -Read) @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } | Where-Object { $null -ne $_ })[0] }
+        $have = $null; try { $have = & $readRow } catch { $have = $null }
+        # a row there that the UPDATER did not write is NOT trusted: no fallback, no recorded app; rewritten in full below
+        $trusted = -not ($have -and [int]$have.RowThere -eq 1 -and [string]$have.UpdatedBy -ne 'caj-si-updater')
+        $recLevel = if ($trusted -and $have -and [string]$have.SupportLevel -in 'none', 'read', 'troubleshoot', 'setup') { [string]$have.SupportLevel } else { '' }
+        $recApp = if ($trusted -and $have -and [string]$have.SupportAppId -match $guid) { ([string]$have.SupportAppId).ToLowerInvariant() } else { '' }
+        # the level (EVERY kind) and the app written ONLY from Invardia's own answer this run
+        $ivLevel = if ("$InvardiaLevel".Trim().ToLowerInvariant() -in 'none', 'read', 'troubleshoot', 'setup') { "$InvardiaLevel".Trim().ToLowerInvariant() } else { '' }
+        $level = if ($ivLevel) { $ivLevel } else { $recLevel }
+        $resolve = { param($app) if (-not $app) { return '' }; try { [string](Resolve-SISupportGrantPrincipal -Rest (Get-SIUpdaterRest) -AppId $app) } catch { '' } }
+        if ($null -eq $SupportPrincipalId) { $SupportPrincipalId = & $resolve $InvardiaAppId }
+        if ($null -eq $RecordedSupportPrincipalId) { $RecordedSupportPrincipalId = if ($recApp -and $recApp -ne $InvardiaAppId) { & $resolve $recApp } else { [string]$SupportPrincipalId } }
+        # the install id and the environment into cfg.SupportQueryInstall (the engine may not write it), read back
+        if ($null -eq $InstallId) {
+            $InstallId = ''
+            $kv = & $get 'SI_UPDATER_KEY_VAULT'
+            if ($kv.Trim() -and -not (Get-Module -Name Pester)) { try { $InstallId = ([string](Get-SIKeyVaultSecretValue -VaultName $kv.Trim() -Name 'SI-InstallId')).Trim() } catch { $InstallId = '' } }
+        }
+        if ("$InstallId" -notmatch $guid) { $InstallId = '' }
+        $vals = @{ InstallId = $(if ($InstallId) { "$InstallId".ToLowerInvariant() } else { $null }); EnvironmentId = $(if ($InvardiaEnvironmentId) { "$InvardiaEnvironmentId".ToLowerInvariant() } elseif ($envCleared) { '' } else { $null }); SupportLevel = $(if ($ivLevel) { $ivLevel } else { $null }); SupportAppId = $(if ($InvardiaAppId) { "$InvardiaAppId".ToLowerInvariant() } elseif ($appCleared) { '' } else { $null }); DriftJson = $null }
+        $readsBack = { param($h) -not (($InstallId -and [string]$h.InstallId -ne "$InstallId".ToLowerInvariant()) -or ($InvardiaEnvironmentId -and [string]$h.EnvironmentId -ne "$InvardiaEnvironmentId".ToLowerInvariant()) -or ($ivLevel -and [string]$h.SupportLevel -ne $ivLevel) -or ($InvardiaAppId -and [string]$h.SupportAppId -ne "$InvardiaAppId".ToLowerInvariant()) -or ($appCleared -and -not $InvardiaAppId -and [string]$h.SupportAppId) -or ($envCleared -and -not $InvardiaEnvironmentId -and [string]$h.EnvironmentId)) }
+        if (-not $trusted) {
+            # NOT the updater's row: rewritten IN FULL from Invardia's answer (every value this run), else marked untrusted
+            # (no level, no app -- the view gives nothing, the job refuses) until a run can rewrite it
+            $complete = $InstallId -and $InvardiaEnvironmentId -and $ivLevel -and ($InvardiaAppId -or $ivLevel -eq 'none')
+            try {
+                if ($complete) {
+                    $null = & $Store.Invoke (Get-SISupportQueryInstallSql -Full) $vals 'nonquery'
+                    $have = & $readRow
+                    if ([string]$have.UpdatedBy -eq 'caj-si-updater' -and (& $readsBack $have)) { Write-UpdLog 'WARNING: support query: cfg.SupportQueryInstall held a row not written by the updater -- rewritten in full from Invardia''s answer, and read back' }
+                    else { Write-UpdLog 'WARNING: support query: the rewritten install row does not read back -- the job refuses every request until it does' }
+                } elseif ([string]$have.UpdatedBy -ne 'caj-si-updater (untrusted)') {
+                    $null = & $Store.Invoke (Get-SISupportQueryInstallSql -Untrusted) @{} 'nonquery'
+                    Write-UpdLog 'WARNING: support query: cfg.SupportQueryInstall holds a row not written by the updater -- marked untrusted (no level, no app: the job refuses every request) until Invardia''s answer rewrites it in full'
+                    $have = & $readRow
+                } else { Write-UpdLog 'WARNING: support query: the install row is still untrusted -- the job refuses every request until Invardia''s answer rewrites it in full' }
+            } catch { Write-UpdLog ('WARNING: support query: the untrusted install row could not be handled ({0}) -- the job refuses every request until it is' -f $_.Exception.Message) }
+        } elseif ($InstallId -or $InvardiaEnvironmentId -or $ivLevel -or $InvardiaAppId -or $appCleared -or $envCleared) {
+            try {
+                $null = & $Store.Invoke (Get-SISupportQueryInstallSql) $vals 'nonquery'
+                $have = & $readRow
+                if (-not (& $readsBack $have)) { Write-UpdLog 'WARNING: support query: the install''s own values do not read back in cfg.SupportQueryInstall -- the job refuses every request until they do' }
+            } catch { Write-UpdLog ('WARNING: support query: the install''s own values could not be kept in the database ({0}) -- the job refuses every request until they are' -f $_.Exception.Message) }
+        }
+        if (-not $InstallId -and -not [string]$have.InstallId) { Write-UpdLog 'support query: the install has no lasting install id yet (SI-InstallId) -- the job refuses every request until it has one' }
+        # the last check (the drift record): every execution since its last compared one is compared now
+        $prev = $null; try { if ([string]$have.DriftJson) { $prev = [string]$have.DriftJson | ConvertFrom-Json -ErrorAction Stop } } catch { $prev = $null }
+        $lastName = if ($prev -and $prev.PSObject.Properties['lastExecution']) { [string]$prev.lastExecution } else { '' }
+        $lastUtc = if ($prev -and $prev.PSObject.Properties['lastExecutionUtc']) { [string]$prev.lastExecutionUtc } else { '' }
+        $server = [string]$Store.Server; $db = [string]$Store.Database
+        if (-not $server -or -not $db) { Write-UpdLog 'WARNING: support query: the database server is not known to this run -- checked again at the next update'; return $null }
+        $a = @{ Arm = $Arm; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Location = $tpl.Location; EnvironmentId = $sqEnv
+                Image = [string]$Image; RegistryServer = [string]$RegistryServer; StorageAccount = [string]$acct; Server = $server; Database = $db
+                Level = $level; SupportPrincipalId = [string]$SupportPrincipalId; InvardiaSupportAppId = [string]$InvardiaAppId; RecordedSupportAppId = $recApp
+                RecordedSupportPrincipalId = [string]$RecordedSupportPrincipalId; WorkloadProfileName = $wp; LastExecutionName = $lastName; LastExecutionUtc = $lastUtc; SkipJob = $skipJob; ExpectJob = [bool]$prev }
+        if ($Sleep) { $a.Sleep = $Sleep }
+        $r = Invoke-SISupportQueryConverge @a
+        foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l.Level -eq 'warn') { 'WARNING: ' + $l.Text } else { $l.Text }) }
+        # THE CHECK -- only when it RAN ("same" is never written from a compare that did not run); in this run's own report too
+        if (@($r.Drift).Count) {
+            $what = (@($r.Drift) -join '; '); if ($what.Length -gt 300) { $what = $what.Substring(0, 297) + '...' }
+            Add-SIUpdaterFailureIf 'post-roll' ('the support query job caj-si-support-query was changed outside SecurityInsight: {0}' -f $what) 'si-upd-0808'
+        }
+        if ($r.Compared -or @($r.Drift).Count) {
+            try {
+                $now = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+                $since = $now; if ($prev -and "$($prev.state)" -eq 'changed' -and $prev.PSObject.Properties['sinceUtc'] -and $prev.sinceUtc) { $since = [string]$prev.sinceUtc }
+                $rec = if (@($r.Drift).Count) {
+                    $what = (@($r.Drift) -join '; '); if ($what.Length -gt 1200) { $what = $what.Substring(0, 1197) + '...' }
+                    [ordered]@{ state = 'changed'; sinceUtc = $since; checkedUtc = $now; what = $what }
+                } else { [ordered]@{ state = 'same'; checkedUtc = $now } }
+                $rec.lastExecution = [string]$r.LastExecutionName; $rec.lastExecutionUtc = [string]$r.LastExecutionUtc
+                $val = ConvertTo-Json -Compress -InputObject $rec
+                $null = & $Store.Invoke (Get-SISupportQueryInstallSql) @{ InstallId = $null; EnvironmentId = $null; SupportLevel = $null; SupportAppId = $null; DriftJson = $val } 'nonquery'
+            } catch { Write-UpdLog ('support query: the job''s check could not be recorded ({0})' -f $_.Exception.Message) }
+        }
+        $r
+    } catch { Write-UpdLog ('WARNING: support query: not checked ({0}) -- the next run tries again' -f $_.Exception.Message); $null }
+    finally { $global:SI_UpdaterStep = $prevStep }
 }
 
 function Invoke-SIUpdaterWebJobRightsStep {
@@ -1672,6 +1915,12 @@ function Invoke-SIUpdaterCore {
                 # so it is exactly Invoke-RestMethod (-ErrorAction Stop) -- no direct call in this file (the raw-call ratchet)
                 $pcGet = { param([string]$Uri, [hashtable]$Headers) Invoke-SIRestMethod -Method Get -Uri $Uri -Headers $Headers -TimeoutSec 15 }
                 $pc = Invoke-SISupportPortalConsent -Get $pcGet -Sql $proStore.Invoke -InstallKey $pcKey -BaseUrl (& $get 'SI_UPDATER_INVARDIA_BASE_URL')
+                # #1637: the Support app id Invardia named in THIS answer -- the only one the support query gives the Sender right to
+                $global:SI_UpdaterInvardiaSupportAppId = if ($pc -and $pc.PSObject.Properties['AppId']) { [string]$pc.AppId } else { '' }
+                $global:SI_UpdaterInvardiaEnvironmentId = if ($pc -and $pc.PSObject.Properties['EnvironmentId']) { [string]$pc.EnvironmentId } else { '' }
+                $global:SI_UpdaterInvardiaSupportLevel = if ($pc -and $pc.PSObject.Properties['AnswerLevel']) { [string]$pc.AnswerLevel } else { '' }
+                $global:SI_UpdaterInvardiaAppIdCleared = [bool]($pc -and $pc.PSObject.Properties['AppIdCleared'] -and $pc.AppIdCleared)
+                $global:SI_UpdaterInvardiaEnvironmentIdCleared = [bool]($pc -and $pc.PSObject.Properties['EnvironmentIdCleared'] -and $pc.EnvironmentIdCleared)
                 if ($pc.Line) { Write-UpdLog $(if ($pc.Action -eq 'failed') { 'WARNING: ' + $pc.Line } else { $pc.Line }) }
                 if ($pc.Change -and -not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) {
                     $auLib = Join-Path $siAutoRoot 'engine/pro-settings/SI-Audit.ps1'
@@ -1737,6 +1986,8 @@ function Invoke-SIUpdaterCore {
     $null = Invoke-SIUpdaterWebJobRightsStep -SubscriptionId $sub -ResourceGroup $rg
     # #1252: the web app's job buttons through the queue si-job-requests (queue, trigger, the web app's one right, the switch), read back
     $null = Invoke-SIUpdaterJobRequestsStep -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
+    # #1637: the support read (identity, queue, rights, the job caj-si-support-query), read back -- every run
+    $null = Invoke-SIUpdaterSupportQueryStep -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
     # #1257: AI without a key -- the database's AI settings to the web chat (Chat__*) and the engine jobs (OPENAI_*), read
     # back; then the engine's (and the web chat's) right on the configured Azure OpenAI resource CHECKED (read only: the
     # customer or Invardia grants it; missing = a support step). Also in an apply-settings run (a saved setting arrives
@@ -1758,6 +2009,9 @@ function Invoke-SIUpdaterCore {
     # filter; a foreign audit target left as it is), read back. Never fails or holds the update.
     $global:SI_UpdaterStep = 'settings'
     $null = Invoke-SIUpdaterSqlAuditStep -Env $Env -SubscriptionId $sub -ResourceGroup $rg -TenantId $tenant -Store $proStore
+    # #1296: the install's resource group gets every MISSING tag with the installer's value (the owner only from the install's
+    # other resources, never guessed), merged and read back; no owner = said, and once to Invardia. Never fails or holds the update.
+    $null = Invoke-SIUpdaterRgTagStep -Env $Env -SubscriptionId $sub -ResourceGroup $rg -TenantId $tenant -Store $proStore
     # #1344: the image check job caj-si-image-check ('*/15 * * * *') kept present and on this updater's image, read back --
     # existing installs get it on their next update, no manual step. Never fails or holds the update; quiet when it is right.
     if (Get-Command -Name Invoke-SIUpdaterImageCheckJob -ErrorAction SilentlyContinue) { $global:SI_UpdaterStep = 'settings'; $null = Invoke-SIUpdaterImageCheckJob -SubscriptionId $sub -ResourceGroup $rg -UpdaterJob (Get-SIUpdaterInstallName -Role updater -Env $Env) -Quiet }
@@ -1898,6 +2152,8 @@ function Invoke-SIUpdaterWebAppStepsAfter {
     # #1252: once more after the update (and in the post-roll run, in the release's own code): the missing-jobs step of this
     # update has just made caj-si-job-requests, so the queue switch can be set in this same update
     $null = Invoke-SIUpdaterJobRequestsStep -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+    # #1637: once more after the update: the support-query job runs the release's image
+    $null = Invoke-SIUpdaterSupportQueryStep -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
 }
 
 function Invoke-SIUpdaterWebGraphRolesAfter {

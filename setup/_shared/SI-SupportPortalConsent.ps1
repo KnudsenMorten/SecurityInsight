@@ -35,6 +35,9 @@ $script:SISupportPortalConsent = @{
     Path    = '/api/support/consent'
     Header  = 'X-Invardia-Install-Key'
     Base    = 'https://invardia.com'
+    # #1637: the ONLY bases SI_UPDATER_INVARDIA_BASE_URL may name (exact match, a build-time list): this answer pins the Support
+    # app, the level and the environment the support query trusts -- any other value is ignored and Invardia's own is used
+    AllowedBases = @('https://invardia.com')
     # the levels that write a consent row (a session may be opened, never above it)
     Levels  = @('troubleshoot', 'setup')
     # #1540 (framework SUPPORT-ACCESS-1 point 2): EVERY level this updater applies -- the heartbeat lists exactly these in its
@@ -68,8 +71,14 @@ function ConvertFrom-SISupportPortalAnswer {
     $lv = ("" + (& $get $sc 'level')).Trim().ToLowerInvariant()
     if ($lv -notin $script:SISupportPortalConsent.Applies) { $lv = 'none' }
     $app = ("" + (& $get $sc 'appId')).Trim().ToLowerInvariant()
+    # #1637: the environment Invardia names in its own answer (the support query keeps it where the engine may not write)
+    $envId = ("" + (& $get $Answer 'environmentId')).Trim().ToLowerInvariant(); if ($envId -notmatch $script:SISupportPortalConsent.GuidRx) { $envId = '' }
     if ($app -notmatch $script:SISupportPortalConsent.GuidRx) { $app = '' }
-    [pscustomobject]@{ Ok = $true; Level = $lv; AppId = $app; Why = '' }
+    # #1637 N1: a value Invardia sends EXPLICITLY empty (the key there, no value) clears what is recorded; a key not sent keeps it
+    $has = { param($o, $n) if ($null -eq $o) { $false } elseif ($o -is [System.Collections.IDictionary]) { $o.Contains($n) } else { [bool]$o.PSObject.Properties[$n] } }
+    $appCleared = (& $has $sc 'appId') -and -not ("" + (& $get $sc 'appId')).Trim()
+    $envCleared = (& $has $Answer 'environmentId') -and -not ("" + (& $get $Answer 'environmentId')).Trim()
+    [pscustomobject]@{ Ok = $true; Level = $lv; AppId = $app; EnvironmentId = $envId; AppIdCleared = [bool]$appCleared; EnvironmentIdCleared = [bool]$envCleared; Why = '' }
 }
 
 function Get-SISupportPortalConsentSql {
@@ -127,10 +136,13 @@ function Invoke-SISupportPortalConsent {
     param([Parameter(Mandatory)][scriptblock]$Get, [Parameter(Mandatory)][scriptblock]$Sql, [AllowEmptyString()][string]$InstallKey,
           [string]$BaseUrl = '', [switch]$WhatIf)
     $c = $script:SISupportPortalConsent
-    $out = { param($a, $lv, $l, $ch) [pscustomobject]@{ Action = $a; Level = $lv; Line = $l; Change = $ch } }
+    # #1637: AppId = the Support app id INVARDIA named in this answer ('' = none) -- the support query pins its Sender right to it
+    $p = $null
+    $out = { param($a, $lv, $l, $ch) [pscustomobject]@{ Action = $a; Level = $lv; Line = $l; Change = $ch; AppId = $(if ($p -and $p.Ok) { [string]$p.AppId } else { '' }); EnvironmentId = $(if ($p -and $p.Ok -and $p.PSObject.Properties['EnvironmentId']) { [string]$p.EnvironmentId } else { '' }); AnswerLevel = $(if ($p -and $p.Ok) { [string]$p.Level } else { '' }); AppIdCleared = [bool]($p -and $p.Ok -and $p.PSObject.Properties['AppIdCleared'] -and $p.AppIdCleared); EnvironmentIdCleared = [bool]($p -and $p.Ok -and $p.PSObject.Properties['EnvironmentIdCleared'] -and $p.EnvironmentIdCleared) } }
     $val = { param($r, $k) if ($null -eq $r) { '' } elseif ($r -is [System.Collections.IDictionary]) { [string]$r[$k] } elseif ($r.PSObject.Properties[$k]) { [string]$r.$k } else { '' } }
     if (-not "$InstallKey".Trim()) { return (& $out 'skipped' '' 'support consent (Invardia portal): not read -- this install has no install key yet; the last level stays' $null) }
-    $base = if ("$BaseUrl".Trim()) { "$BaseUrl".Trim().TrimEnd('/') } else { $c.Base }
+    $cand = "$BaseUrl".Trim().TrimEnd('/')
+    $base = if ($cand -and @($c.AllowedBases) -ccontains $cand) { $cand } else { $c.Base }
     try { $ans = & $Get ($base + $c.Path) @{ $c.Header = "$InstallKey".Trim() } }
     catch { return (& $out 'skipped' '' ('support consent (Invardia portal): Invardia could not be read ({0}) -- the last level stays' -f (($_.Exception.Message -split "`n")[0])) $null) }
     $p = ConvertFrom-SISupportPortalAnswer -Answer $ans

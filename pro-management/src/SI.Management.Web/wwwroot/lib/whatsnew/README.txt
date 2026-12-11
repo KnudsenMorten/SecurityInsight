@@ -1,7 +1,9 @@
 What's new (framework WHATS-NEW-1) - Invardia's SHARED pieces, copied into SecurityInsight UNCHANGED.
 
-Source: the Invardia repository, tools/whatsnew/, commit 3d5f82c7088362ab655f76b800f3cb7e7c92a649
-("WHATS-NEW-SITE: the ONE What's new renderer, schema, check, import, site page and approval-mail card").
+Source: the Invardia repository, tools/whatsnew/, commit 97c7728f45b04dd5dda692b44158b087f89ab15c (origin/main, Invardia 1.0.1773)
+(its tools/whatsnew/ last changed by 409853a92 "WHATSNEW-IMAGE-LABEL-1 review hardening: imageLabel only on a four-part version,
+style-scanned" over b59b9a8da "WHATSNEW-IMAGE-LABEL-1: What's new shows an image-only release's imageLabel, never its
+four-part version"; before: 3d5f82c70 "WHATS-NEW-SITE: the ONE What's new renderer ...").
 
 This folder is the ONE place SecurityInsight keeps them:
   - whats-new.js + whats-new.css  the GUI renderer the web app serves (/lib/whatsnew/), themed only through --wn-*
@@ -15,8 +17,8 @@ NEVER edit a file here. A change SecurityInsight needs is proposed to Invardia; 
 and the commit and hashes below are updated together. tests/pester/SIv3-WhatsNew.Tests.ps1 fails when a file differs
 from these hashes (SHA-256 of the file with LF line ends):
 
-46cf2954135f1a571b4b5a73793cc72ec09bcc66b44597f30000aa5c58919963  ConvertTo-WhatsNewMarkdown.ps1
+92ea2e8e64b2061f9e0084da3f33f421f2216f9cca3bbf0755c63bf941ca8d53  ConvertTo-WhatsNewMarkdown.ps1
 808733191fc1a3846d9de1f8aa0367f365b9fd33fbcee30027a29e6738821be4  whats-new.css
-e4586377d17af87fc1606eb47a7c52510db61736c9930b72a26cba9e541fd1cf  whats-new.d.ts
-9887793b954a700897707511c2e249a32cfde802733f40dbbdb12e0140a91677  whats-new.js
-c9154fa4e95fa6111fa330b166e45c8c77dd5d7e8e55dd12e1b6347cec9e8b69  whats-new.schema.json
+527accca8e8c39c2983760bf7364276c04571366b836e4ce13e274fd53e8efd6  whats-new.d.ts
+b9376d2cf565c4c6a6f031ce0af50b0b884540984bd5698f6dc0355b9d37678d  whats-new.js
+a51d11d6cc7237d53e638b41dddb99e305c5e61340b54e3070a24c89d4f0fe91  whats-new.schema.json

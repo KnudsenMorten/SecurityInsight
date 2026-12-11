@@ -102,10 +102,16 @@ function Import-SIDbInitSqlSources {
                        'engine/pro-settings/SI-SupportGrantSql.ps1', 'pro-management/deploy/SI-ManagementGrants.ps1', 'pro-management/deploy/SI-SigninFrontStore.ps1',
                        'setup/_shared/SI-SupportAppDatabase.ps1', 'setup/_shared/SI-SupportGrantUpdate.ps1', 'setup/_shared/SI-IdentityMoveSql.ps1',
                        # framework §12.23 (Invardia 2026-11-20): SQL least privilege switched on through the updater
-                       'setup/_shared/SI-SqlLeastPrivilege.ps1')) {
+                       'setup/_shared/SI-SqlLeastPrivilege.ps1',
+                       # #1637 (framework PRIVATE-SUPPORT-READ-1): the support read's user, journal, views and rights
+                       'setup/_shared/SI-SupportReadSql.ps1')) {
         $p = [IO.Path]::Combine($SIRoot, $rel)
         if (Test-Path -LiteralPath $p) { . $p }
     }
+    # #1637: Invardia's shared support-query helper (vendored byte for byte; PowerShell 7.2+ -- the job's container) for the
+    # journal it ships and the read-back; an older PowerShell leaves the support read out (said by the step)
+    $sq = [IO.Path]::Combine($SIRoot, 'engine', '_shared', 'vendor', 'support-query', 'SupportQuery.ps1')
+    if ($PSVersionTable.PSVersion -ge [version]'7.2' -and (Test-Path -LiteralPath $sq)) { . $sq }
 }
 
 function Get-SIDbInitSid {
@@ -219,10 +225,14 @@ function Read-SIDbInitInput {
     $lpNames = @((& $e 'SI_DBINIT_SQLLP_NAMES') -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' } | Select-Object -Unique)
     $lpReason = [regex]::Replace([regex]::Replace((& $e 'SI_DBINIT_SQLLP_REASON'), '[\x00-\x1F]', ' '), '\s+', ' ').Trim()
     if ($lpReason.Length -gt 200) { $lpReason = $lpReason.Substring(0, 197) + '...' }
+    # #1637 (framework PRIVATE-SUPPORT-READ-1), per execution: SI_DBINIT_SUPPORT_READ = '<client id>' of id-si-support-read --
+    # the support read's user, journal, views and rights; a value that is not a client id is said, never a refused run
+    $srRaw = (& $e 'SI_DBINIT_SUPPORT_READ').Trim(); $sr = ''; $srNote = ''
+    if ($srRaw) { $g = [guid]::Empty; if ([guid]::TryParse($srRaw, [ref]$g) -and $g -ne [guid]::Empty) { $sr = $g.ToString() } else { $srNote = 'SI_DBINIT_SUPPORT_READ is not a client id -- the support read is not done in this run' } }
     [pscustomobject]@{ Ok = $true; Reason = ''; Server = $server; Database = $db; LedgerDatabase = $ledger; MiClientId = $mi; Principals = $p.ToArray()
                        Support = $sup; SignedGrants = (& $on 'SI_DBINIT_SIGNED_GRANTS'); EngineRoleOnly = (& $on 'SI_DBINIT_ENGINE_ROLE_ONLY'); Run = $run; By = $by; Steps = $steps
                        Moves = @($mv.Items); Drops = @($dr.Items); StandingOff = $off; SigninDrop = [bool](& $on 'SI_DBINIT_SIGNIN_DROP')
-                       SqlLp = $lp; SqlLpNote = $lpNote; SqlLpNames = $lpNames; SqlLpReason = $lpReason }
+                       SqlLp = $lp; SqlLpNote = $lpNote; SqlLpNames = $lpNames; SqlLpReason = $lpReason; SupportRead = $sr; SupportReadNote = $srNote }
 }
 
 function Read-SIDbInitMoveList {
@@ -1145,6 +1155,23 @@ function Invoke-SIDbInit {
                 if ($lpLine) { & $say $lpLine }
             }
         }
+        # 3f. #1637 (framework PRIVATE-SUPPORT-READ-1): THE SUPPORT READ (only when the caller names the read identity): its
+        # user, the helper's journal, the nine views, exactly the approved rights, read back -- its OWN record, NEVER part of
+        # this run's verdict (a failure is a warning; the next update runs it again); never in a grants-only run (it makes a
+        # schema, tables, a procedure and views)
+        $srNote = [string](Get-SIDbInitProp $in @('SupportReadNote'))
+        if ($srNote) { & $say ('WARNING: ' + $srNote) }
+        if ([string](Get-SIDbInitProp $in @('SupportRead'))) {
+            $srRes = if ([string](Get-SIDbInitProp $in @('Steps')) -eq 'grants') { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not done in a grants-only run -- the next full run does it'); Why = 'grants only' } }
+                     elseif (-not (Get-Command -Name Invoke-SIDbInitSupportRead -ErrorAction SilentlyContinue)) { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not in this package'); Why = 'not in this package' } }
+                     else { Invoke-SIDbInitSupportRead -Sql $Sql -Database $pro -ClientId ([string]$in.SupportRead) -EngineClientId ([string](@(@(Get-SIDbInitProp $in @('Principals')) | Where-Object { $_ -and [string]$_.Component -eq 'engine' })[0]).ClientId) }
+            foreach ($l in @($srRes.Lines)) { & $say $l }
+            if (Get-Command -Name New-SISupportReadRecordValue -ErrorAction SilentlyContinue) {
+                $srVal = New-SISupportReadRecordValue -State $srRes.State -Run $in.Run -Views $srRes.Views -Why $srRes.Why -NowUtc (& $Now)
+                try { $null = & $Sql $pro (Get-SIDbInitRecordSql -Name (Get-SISupportReadNames).Record) @{ Value = $srVal; Version = $null; By = (Get-SIDbInitNames).Job } 'nonquery'; & $say ('support read recorded: {0}' -f $srVal) }
+                catch { & $say ('WARNING: the support read''s result could not be recorded: {0}' -f $_.Exception.Message) }
+            }
+        }
         # 4. THE READ-BACK (read only)
         $after = @{}; $after[$pro] = & $usersOf $pro
         if ($in.LedgerDatabase) { $after[$in.LedgerDatabase] = & $usersOf $in.LedgerDatabase }
@@ -1223,7 +1250,8 @@ function Get-SIDbInitTemplateJob {
        user-assigned identity. Returns @{ Ok; Problem; Name; EnvironmentId; Location; Image; RegistryServer; PullIdentityId }. #>
     param([object[]]$Jobs = @())
     $n = Get-SIDbInitNames
-    $cand = @($Jobs | Where-Object { $_ -and [string](Get-SIDbInitProp $_ @('name')) -notmatch '(?i)updater|tagging|supportsql|supportread|support-grant|dbinit|index-build' -and -not [string](Get-SIDbInitProp $_ @('tags', 'si-one-time-job')) -and [string](Get-SIDbInitProp $_ @('tags', $n.TagName)) -ne $n.TagValue })
+    # #1637: never caj-si-support-query (it pulls as the support read identity, which must stay on that job only)
+    $cand = @($Jobs | Where-Object { $_ -and [string](Get-SIDbInitProp $_ @('name')) -notmatch '(?i)updater|tagging|supportsql|supportread|support-grant|support-query|dbinit|index-build' -and -not [string](Get-SIDbInitProp $_ @('tags', 'si-one-time-job')) -and [string](Get-SIDbInitProp $_ @('tags', $n.TagName)) -ne $n.TagValue })
     foreach ($j in $cand) {
         $c0 = @(Get-SIDbInitProp $j @('properties', 'template', 'containers'))[0]
         $img = [string](Get-SIDbInitProp $c0 @('image'))
@@ -1988,7 +2016,7 @@ function Start-SIDbInitRun {
     $run = New-SIDbInitRunId
     $env = [ordered]@{ SI_DBINIT_RUN = $run; SI_DBINIT_BY = $By; SI_DBINIT_STEPS = $Steps }
     if ($Support) { $env.SI_DBINIT_SUPPORT = $Support }
-    foreach ($k in @($Extra.Keys)) { if ([string]$k -match '^SI_DBINIT_(MOVES|DROPS|PRINCIPALS|SUPPORT_STANDING_OFF|SIGNIN_DROP|SQLLP|SQLLP_NAMES|SQLLP_REASON)$') { $env[[string]$k] = [string]$Extra[$k] } }
+    foreach ($k in @($Extra.Keys)) { if ([string]$k -match '^SI_DBINIT_(MOVES|DROPS|PRINCIPALS|SUPPORT_STANDING_OFF|SIGNIN_DROP|SQLLP|SQLLP_NAMES|SQLLP_REASON|SUPPORT_READ)$') { $env[[string]$k] = [string]$Extra[$k] } }
     $start = & $Arm 'POST' ('{0}/start?api-version={1}' -f $JobId, (Get-SIDbInitNames).AppApi) (Get-SIDbInitStartBody -Job $Job -Env $env)
     $exec = [string](Get-SIDbInitProp $start @('name')); if (-not $exec) { $exec = (([string](Get-SIDbInitProp $start @('id'))) -split '/')[-1] }
     if (-not $exec) { return [pscustomobject]@{ Ok = $false; Status = 'NotStarted'; Execution = ''; Run = $run; Seconds = 0; Why = '' } }

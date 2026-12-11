@@ -754,7 +754,8 @@ function Get-SIJobsStartOnlyDecision {
     foreach ($k in 'Contributor', 'Operator', 'Reader') { if (-not [string]$RoleIds[$k]) { $none.Reason = ('Azure does not know the role "{0}" here -- not changed' -f $script:SIBaselineJobsRoles[$k]); return $none } }
     $mine = @($Assignments | Where-Object { $null -ne $_ -and ([string](Get-SIBaselineProp $_ @('properties', 'principalId'))) -eq $WebPrincipalId })
     $has = { param($roleKey, $scope) [bool]@($mine | Where-Object { ([string](Get-SIBaselineProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $RoleIds[$roleKey]) -and ([string](Get-SIBaselineProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $scope.TrimEnd('/') }).Count }
-    $named = @($Jobs | Where-Object { $null -ne $_ -and [string](Get-SIBaselineProp $_ @('name')) -like 'caj-si-*' })
+    # #1637: never caj-si-support-query -- no principal but its own queue may start it (framework PRIVATE-SUPPORT-READ-1 v2)
+    $named = @($Jobs | Where-Object { $null -ne $_ -and [string](Get-SIBaselineProp $_ @('name')) -like 'caj-si-*' -and [string](Get-SIBaselineProp $_ @('name')) -ne 'caj-si-support-query' })
     $needReader = -not (& $has 'Reader' $ResourceGroupId)
     $needOp = @($named | Where-Object { -not (& $has 'Operator' ([string](Get-SIBaselineProp $_ @('id')))) } | ForEach-Object { [string](Get-SIBaselineProp $_ @('id')) })
     $modeOk = ([string]$ChangeMode).Trim().ToLowerInvariant() -eq 'request'

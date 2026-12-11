@@ -200,7 +200,12 @@ function Resolve-SIV3CorrelationMap {
     #>
     param([Parameter(Mandatory)][scriptblock]$Read, [Parameter(Mandatory)][scriptblock]$Count,
           [int]$WaitSeconds = 900, [int]$PollSeconds = 60, [scriptblock]$Sleep, [scriptblock]$Log,
-          [AllowEmptyCollection()][object[]]$Profiles = @(), [AllowEmptyCollection()][string[]]$FirstRunKinds = @(), [double]$MinLedgerShare = 0.5)
+          [AllowEmptyCollection()][object[]]$Profiles = @(), [AllowEmptyCollection()][string[]]$FirstRunKinds = @(), [double]$MinLedgerShare = 0.5,
+          # ae9fdf75 (3.1.90): the caller's map read is handed over instead of read again -- -FirstRows the rows it kept, -FirstTotal
+          # the UNFILTERED row count of that read (-1 = not given: the first read is -Read's, as before). -ReadTotal { } -> the
+          # unfiltered row count of the last -Read (a caller whose -Read keeps only some rows). Every "the map has rows" decision
+          # is made on the unfiltered count; without these parameters it is the rows' count, exactly as before.
+          [AllowEmptyCollection()][object[]]$FirstRows = @(), [long]$FirstTotal = -1, [scriptblock]$ReadTotal)
     if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
     if (-not $Log) { $Log = { param($l, $m) } }
     $n = { param($kql, $table) try { $r = @(& $Count $kql $table | ForEach-Object { $_ } | Where-Object { $_ })[0]; if ($r) { [long]$r.n } else { 0L } } catch { -1L } }
@@ -210,10 +215,12 @@ function Resolve-SIV3CorrelationMap {
         $what = (@($s | ForEach-Object { '{0} ({1} of {2} assets)' -f $_.Kind, $_.Ledger, $_.Total })) -join ', '
         ('the correlation map (SI_ObjectMap_CL) does not carry a ledger id yet for most assets of {0} -- a first sync would key them by their asset id and create them again under the ledger key on the next run{1}; nothing was written, the next run uses the ledger ids' -f $what, $(if ($waited -gt 0) { (' (waited {0} min)' -f [Math]::Ceiling($waited / 60)) } else { '' }))
     }
-    $rows = @(& $Read | ForEach-Object { $_ } | Where-Object { $_ })
-    if ($rows.Count) {
+    $totalOf = { param($r) if ($ReadTotal) { [long](& $ReadTotal) } else { [long]@($r).Count } }
+    if ($FirstTotal -ge 0) { $rows = @(@($FirstRows) | Where-Object { $_ }); $total = [long]$FirstTotal }
+    else { $rows = @(& $Read | ForEach-Object { $_ } | Where-Object { $_ }); $total = & $totalOf $rows }
+    if ($total -gt 0) {
         $s = & $short $rows
-        if (-not @($s).Count) { return [pscustomobject]@{ State = 'ready'; Rows = $rows; Reason = ''; WaitedSeconds = 0 } }
+        if (-not @($s).Count) { return [pscustomobject]@{ State = 'ready'; Rows = $rows; Reason = ''; WaitedSeconds = 0; Total = $total } }
         # #1082: a map without the ledger ids yet -- waited for when correlation has just written it, never keyed by asset id
         $waited = 0
         $recent = & $n (Get-SIV3CorrelationRecentKql) 'SI_RunHealth_CL'
@@ -222,20 +229,20 @@ function Resolve-SIV3CorrelationMap {
             while ($waited -lt $WaitSeconds) {
                 $step = [Math]::Max(1, [Math]::Min($PollSeconds, $WaitSeconds - $waited))
                 & $Sleep $step; $waited += $step
-                $r2 = @(& $Read | ForEach-Object { $_ } | Where-Object { $_ })
-                if (-not $r2.Count) { continue }
+                $r2 = @(& $Read | ForEach-Object { $_ } | Where-Object { $_ }); $t2 = & $totalOf $r2
+                if ($t2 -le 0) { continue }
                 $s = & $short $r2
                 if (-not @($s).Count) {
                     & $Log 'OK' ('the correlation map carries the ledger ids after {0} s' -f $waited)
-                    return [pscustomobject]@{ State = 'ready'; Rows = $r2; Reason = ''; WaitedSeconds = $waited }
+                    return [pscustomobject]@{ State = 'ready'; Rows = $r2; Reason = ''; WaitedSeconds = $waited; Total = $t2 }
                 }
             }
         }
-        return [pscustomobject]@{ State = 'pending'; Rows = @(); WaitedSeconds = $waited; Reason = (& $shortText $s $waited) }
+        return [pscustomobject]@{ State = 'pending'; Rows = @(); WaitedSeconds = $waited; Reason = (& $shortText $s $waited); Total = 0L }
     }
     $ever = & $n (Get-SIV3ObjectMapEverKql) 'SI_ObjectMap_CL'
     if ($ever -ne 0) {
-        return [pscustomobject]@{ State = 'missing'; Rows = @(); WaitedSeconds = 0
+        return [pscustomobject]@{ State = 'missing'; Rows = @(); WaitedSeconds = 0; Total = 0L
             Reason = $(if ($ever -lt 0) { 'the correlation map (SI_ObjectMap_CL) is empty, and whether it ever had results could not be read' } else { 'the correlation map (SI_ObjectMap_CL) is empty, although it had results before' }) }
     }
     $waited = 0; $lastShort = @()
@@ -245,18 +252,18 @@ function Resolve-SIV3CorrelationMap {
         while ($waited -lt $WaitSeconds) {
             $step = [Math]::Max(1, [Math]::Min($PollSeconds, $WaitSeconds - $waited))
             & $Sleep $step; $waited += $step
-            $rows = @(& $Read | ForEach-Object { $_ } | Where-Object { $_ })
-            if ($rows.Count) {
+            $rows = @(& $Read | ForEach-Object { $_ } | Where-Object { $_ }); $total = & $totalOf $rows
+            if ($total -gt 0) {
                 # #1082: answered, but a first-run kind still lacks its ledger ids -- keep waiting for them
                 $lastShort = & $short $rows
                 if (@($lastShort).Count) { continue }
-                & $Log 'OK' ('the correlation map answered after {0} s ({1} asset(s))' -f $waited, $rows.Count)
-                return [pscustomobject]@{ State = 'ready'; Rows = $rows; Reason = ''; WaitedSeconds = $waited }
+                & $Log 'OK' ('the correlation map answered after {0} s ({1} row(s))' -f $waited, $total)
+                return [pscustomobject]@{ State = 'ready'; Rows = $rows; Reason = ''; WaitedSeconds = $waited; Total = $total }
             }
         }
     }
-    if ($rows.Count -and @($lastShort).Count) { return [pscustomobject]@{ State = 'pending'; Rows = @(); WaitedSeconds = $waited; Reason = (& $shortText $lastShort $waited) } }
-    [pscustomobject]@{ State = 'pending'; Rows = @(); WaitedSeconds = $waited
+    if ($total -gt 0 -and @($lastShort).Count) { return [pscustomobject]@{ State = 'pending'; Rows = @(); WaitedSeconds = $waited; Reason = (& $shortText $lastShort $waited); Total = 0L } }
+    [pscustomobject]@{ State = 'pending'; Rows = @(); WaitedSeconds = $waited; Total = 0L
         Reason = $(if ($recent -gt 0) { ('the correlation map (SI_ObjectMap_CL) has no results yet: asset correlation wrote its first ones, and Log Analytics did not answer them within {0} min (a new install) -- nothing was written; the next run uses them' -f [Math]::Ceiling($waited / 60)) }
                    else { 'the correlation map (SI_ObjectMap_CL) has no results yet (asset correlation has not run on this install) -- nothing was written; the next run after asset correlation uses them' }) }
 }

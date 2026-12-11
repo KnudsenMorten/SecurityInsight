@@ -152,9 +152,23 @@ public sealed class AccessModel : PageModel
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the Entra role holders could not be read"); }
         People = rows.OrderByDescending(r => RoleDefinitions.RankOf(r.Assignment.Role)).ThenBy(r => r.Assignment.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+        // #1659: each person's sign-in name (UPN), from SecurityInsight's own names -- one read for the whole table
+        try { SignInNames = await _names.SignInNamesAsync(People.Select(p => p.Assignment.PrincipalId).ToList(), ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the sign-in names could not be read"); }
         // "Change" on a holder not carried over yet opens the form filled in, as a NEW assignment of SecurityInsight
         if (Editing is null && Edit is not null && People.FirstOrDefault(p => p.FromEntraOnly && string.Equals(p.Assignment.PrincipalId, Edit, StringComparison.OrdinalIgnoreCase)) is { } e)
         { Editing = e.Assignment; EditingIsNew = true; }
+    }
+
+    /// #1659: the sign-in names SecurityInsight's engine read, by object id (absent = not read yet).
+    public IReadOnlyDictionary<string, DirectorySignInName> SignInNames { get; private set; } = new Dictionary<string, DirectorySignInName>(StringComparer.OrdinalIgnoreCase);
+
+    /// #1659: what the Name cell shows under the name -- the sign-in name (a guest: the address they sign in with, a group:
+    /// its mail), else the account's own mail as before -- and the raw UPN for the tooltip. Null = nothing to show.
+    public (string Text, string? Upn)? SignInLine(AccessAssignment a)
+    {
+        if (SignInNames.TryGetValue(a.PrincipalId, out var n) && n.Shown is { } shown) return (shown, n.IsGroup ? null : n.Upn);
+        return a.AccountMail is { Length: > 0 } am && !string.Equals(am, a.DisplayName, StringComparison.OrdinalIgnoreCase) ? (am, null) : null;
     }
 
     /// The form edits a row that is not in SecurityInsight's table yet (an Entra holder): saved as a new assignment.

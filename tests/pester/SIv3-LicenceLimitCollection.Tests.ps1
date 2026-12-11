@@ -24,7 +24,7 @@ Describe '#474 the device limit, in plain words' {
     It 'under 90 %: ok, no warning words' {
         $s = Get-SILicenceLimitState -Limit 250 -Devices 200
         $s.State | Should -Be 'ok'
-        $s.Message | Should -Match 'covers 250 devices; this run found 200'
+        $s.Message | Should -Match 'covers 250 devices; 200 managed devices were seen in the last 30 days'
     }
     It 'from 90 %: near -- says how many are left and that nothing is stopped' {
         $s = Get-SILicenceLimitState -Limit 250 -Devices 225
@@ -36,7 +36,7 @@ Describe '#474 the device limit, in plain words' {
         $s = Get-SILicenceLimitState -Limit 250 -Devices 251
         $s.State | Should -Be 'over'
         $s.Message | Should -Match '1 above the limit'
-        $s.Message | Should -Match 'All 251 were collected -- nothing is left out'
+        $s.Message | Should -Match 'Every device is collected -- nothing is left out'
         $s.Message | Should -Match 'ask Invardia for a higher limit or for Pro Enterprise'
     }
     It 'above the limit + 10 %: alarm' {
@@ -95,7 +95,8 @@ Describe 'WIRING' {
     It 'Invoke-SIEngineRun checks right after Discover for the endpoint engine and puts the message on the END record' {
         $src = Get-Content -Raw (Join-Path $script:SIRoot 'engine\asset-profiling\Invoke-SIEngineRun.ps1')
         $disc = $src.IndexOf('$assetCount = [int]$result.AssetCount')
-        $chk = $src.IndexOf('Invoke-SILicenceLimitCheck -Engine $Engine -DeviceCount $assetCount')
+        # #1652: the check counts THE ONE RULE's devices itself (sidata.vLicensedDevice), not the run's discovered assets
+        $chk = $src.IndexOf('$__lic = Invoke-SILicenceLimitCheck -Engine $Engine')
         $disc | Should -BeGreaterThan 0
         $chk | Should -BeGreaterThan $disc
         $src | Should -Match ([regex]::Escape("_shared/SI-LicenceLimit.ps1"))

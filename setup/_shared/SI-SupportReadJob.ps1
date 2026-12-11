@@ -503,7 +503,7 @@ function Get-SISupportReadJobPlan {
                      ReadIdentityId = ''; ReadIdentityClientId = ''; ReadIdentityName = ''; Server = [string]$Shape.SqlFqdn; Databases = @(); Vault = ''
                      MaxRows = $MaxRows; MaxBytes = $MaxBytes }
     # 1. the environment, the image and the pull identity: those of an engine job
-    $eng = @(@($Shape.Jobs) | Where-Object { [string](Get-SIPnProp $_ @('name')) -notmatch '(?i)updater|tagging|supportsql|supportread' -and -not (Test-SIPnSupportOneTime $_) })
+    $eng = @(@($Shape.Jobs) | Where-Object { [string](Get-SIPnProp $_ @('name')) -notmatch '(?i)updater|tagging|supportsql|supportread|support-query' -and -not (Test-SIPnSupportOneTime $_) })
     $tpl = $eng | Select-Object -First 1
     if (-not $tpl) { $p.Problems.Add('no engine job was found to take the environment, the image and the pull identity from') }
     else {

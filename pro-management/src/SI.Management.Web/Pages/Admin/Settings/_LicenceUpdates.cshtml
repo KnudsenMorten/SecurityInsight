@@ -31,6 +31,7 @@
         @if (await LicenceUsageSource.ReadAsync(Context.RequestAborted) is { Cap: not null } usage && usage.Message.Length > 0)
         {
             <p class="@(usage.ShowsBanner ? "notice " + usage.Tone : "set-hint")" role="status" data-licence-usage="@usage.State">@usage.Message</p>
+            <p class="set-hint" data-licence-what-counts>@SI.Management.Web.Changes.LicenceDimension.WhatCounts</p>
         }
         @if (il.NextStep(st) is { } next)
         {

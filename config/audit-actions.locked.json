@@ -172,6 +172,7 @@
     { "action": "signedrequest.adoption.request", "source": "web", "what": "a SuperAdmin asked to adopt the recorded configuration (Configuration > Signed requests), signed with their own token" },
     { "action": "signedrequest.adoption.adopt", "source": "engine", "what": "the pipeline runner verified a SuperAdmin's signed adoption of exactly the recorded set: signed requests are ENFORCED at this install from now on" },
     { "action": "signedrequest.adoption.refuse", "source": "engine", "what": "the pipeline runner refused an adoption request (the token did not verify, the person is no SuperAdmin, or the hash is not the recorded one) -- the install stays observe only" },
+    { "action": "signedrequest.token.purge", "source": "engine", "what": "the pipeline runner replaced stored bearer / access tokens of signed requests (written by an older web app) by their claims and SHA-256 -- every row kept, not verifiable; the count" },
     { "action": "exclusions.document.stage", "source": "web", "what": "Risk Analysis exclusions (global or one report) staged from the Exclusions editor" },
     { "action": "exclusions.draft.import", "source": "web", "what": "a v2.2 exclusions file read into the Exclusions editor (nothing stored until staged)" },
     { "action": "weights.document.stage", "source": "web", "what": "weighted risk factors (the solution's or one report's) staged from the Weights editor" },

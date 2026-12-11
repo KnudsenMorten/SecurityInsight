@@ -33,19 +33,20 @@
                'TenantSize' (SI-TenantSizeMark.ps1) -- the heartbeat reads that row (Get-SIDirectoryCounts): no Graph call
                of its own. Left OUT (never 0) when the row, its number or its identityAt is missing, or identityAt is older
                than 8 days (the window of every other identity count).
-      devices  the 7-DAY MAXIMUM of the daily count of unique CORRELATED devices: endpoints and servers (Defender machines
-               and Entra devices), ONE per real machine however many sources see it (the correlation object id, so a
-               machine seen by Defender and by Entra counts once). IoT and network devices are not devices here. Per UTC
-               day the latest correlation run of that day is counted; the heartbeat carries the highest of the last 7
-               days. This is also the unit of the future Pro Business device cap -- Get-SIDeviceCount is the one place
-               it is computed.
+      devices  #1652 (owner 2026-12-09: "Only managed devices: onboarded to Defender or managed by Intune/Entra, seen in the
+               last 30 days"): the MANAGED devices seen in the last 30 days by what manages them -- Defender for Endpoint
+               (onboarded), Intune, or Microsoft Entra (joined / hybrid joined) -- one per CI, not retired, never IoT, a
+               network device or a printer, never a device Defender only discovered. Counted NOW from the Pro database's
+               sidata.vLicensedDevice (THE ONE RULE, sql\si-data-schema.sql) -- the same number the licence banner shows and
+               the endpoint run's licence line says (Get-SIDeviceCount is the one reader here). SI's own key: PIM sends no
+               devices. Until 3.1.89 this was the 7-day maximum of correlated endpoints from Log Analytics (a one-time step
+               down on the update, told to Invardia).
 
     WHERE THE NUMBERS COME FROM: only what SecurityInsight already reads -- no new permission.
       users / guests  the latest collection in SI_Identity_Profile_CL (AccountEnabled, UserType, IdentityType = User,
                       OnPremSid); users' AD part from ExposureGraphNodes over Advanced Hunting -- the same read the
                       identity engine's Exposure Graph discovery already makes with the same Graph identity
-      devices         SI_ObjectMap_CL (the correlation map: SI_CorrelationId per endpoint member), with the device
-                      category from SI_Endpoint_Profile_CL
+      devices         the Pro database: sidata.vLicensedDevice (the CIs and their source links)
 
     A COUNT THAT CANNOT BE COMPUTED IS OMITTED, never sent as 0 by guess: no table, no rows, a failed query, no UserType
     column filled at all, no correlation run in the last 7 days -- each leaves its key out.
@@ -706,29 +707,12 @@ function Get-SIAdOnlyUserCount {
     } catch { return @{ Count = $null; Reason = ('the Exposure Graph could not be read: {0}' -f (& $why $_.Exception.Message)) } }
 }
 
-function Get-SIDeviceCountQuery {
-    <# The KQL for devices: per UTC day of the last 7, the latest correlation run of that day, the number of distinct
-       correlation objects with an endpoint member that is not an IoT or network device. #>
-    @'
-let rows = SI_ObjectMap_CL
-| where TimeGenerated > ago(8d)
-| where CollectionTime > ago(7d)
-| where tostring(SI_MemberEngine) == "endpoint"
-| extend Day = startofday(CollectionTime);
-let lastPerDay = rows | summarize CollectionTime = max(CollectionTime) by Day;
-let cats = SI_Endpoint_Profile_CL
-| where TimeGenerated > ago(8d)
-| extend _aid = tostring(column_ifexists("SI_AssetId", "")), _cat = tolower(tostring(column_ifexists("DeviceCategory", "")))
-| where isnotempty(_aid)
-| summarize arg_max(CollectionTime, _cat) by _aid
-| project SI_AssetId = _aid, _cat;
-rows
-| join kind=inner (lastPerDay) on Day, CollectionTime
-| join kind=leftouter (cats) on SI_AssetId
-| where not(_cat in ("iot", "networkdevice"))
-| summarize Devices = count_distinct(SI_CorrelationId) by Day
-| order by Day asc
-'@
+function Get-SIDeviceCountSql {
+    <# #1652 READS ONLY. The devices a licence counts: the rows of sidata.vLicensedDevice -- THE ONE RULE (sql\si-data-schema.sql,
+       owner 2026-12-09: "Only managed devices: onboarded to Defender or managed by Intune/Entra, seen in the last 30 days").
+       The SAME text the web app's licence banner runs (pro-management LicenceUsageReader.DevicesSql; a test holds the two equal).
+       No view (a database before the update's schema) = no row = no count, never another rule. #>
+    "IF OBJECT_ID(N'sidata.vLicensedDevice') IS NOT NULL SELECT COUNT_BIG(*) AS Devices FROM sidata.vLicensedDevice;"
 }
 
 function ConvertTo-SITelemetryCount {
@@ -757,32 +741,6 @@ function Get-SIIdentityCounts {
     if ($null -ne $u) { $out['users'] = $u }
     if ($null -ne $g) { $out['guests'] = $g }
     $out
-}
-
-function Get-SIDeviceCountMax {
-    <#
-        PURE. The 7-day maximum of daily device counts. -DailyCounts: rows with Day (a date) and Devices. Only the UTC days
-        from (today - 6) to today count; an older or future day, or a row without a number, is ignored. $null when no day
-        is left (no correlation run in the last 7 days) -- never 0 by guess.
-    #>
-    param([AllowNull()][object[]]$DailyCounts, [datetime]$NowUtc = [datetime]::UtcNow)
-    $today = $NowUtc.ToUniversalTime().Date
-    $first = $today.AddDays(-6)
-    $max = $null
-    foreach ($r in @($DailyCounts)) {
-        if ($null -eq $r) { continue }
-        $n = ConvertTo-SITelemetryCount $r.Devices
-        if ($null -eq $n) { continue }
-        $day = $null
-        try {
-            $dv = $r.Day
-            $day = if ($dv -is [datetime]) { $dv.ToUniversalTime().Date }
-                   else { ([datetime]::Parse([string]$dv, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal')).Date }
-        } catch { continue }
-        if ($day -lt $first -or $day -gt $today) { continue }
-        if ($null -eq $max -or $n -gt $max) { $max = $n }
-    }
-    $max
 }
 
 function Invoke-SITelemetryLaQuery {
@@ -823,16 +781,26 @@ function Invoke-SITelemetryLaQuery {
 
 function Get-SIDeviceCount {
     <#
-        THE device count of this install: the 7-day maximum of unique correlated devices (endpoints + servers, one per
-        real machine). $null when it cannot be computed. The reusable unit for the heartbeat AND the future Pro Business
-        device cap. -RunQuery { param($Kql) rows } is the test seam (default: Invoke-SITelemetryLaQuery). Never throws.
+        THE device count of this install (#1652): the managed devices seen in the last 30 days, counted NOW from the Pro
+        database's sidata.vLicensedDevice (Get-SIDeviceCountSql) -- the same number the web app's licence banner shows, the
+        heartbeat's devices key carries and the endpoint run's licence line says. $null when it cannot be read (no database,
+        no view yet, a failed read) -- never 0 by guess, never another rule. -SqlRows { param($Sql) rows } is the seam
+        (default: Invoke-SITelemetrySqlRows, which never connects in a test session). Never throws.
     #>
-    param([scriptblock]$RunQuery, [datetime]$NowUtc = [datetime]::UtcNow)
-    if (-not $RunQuery) { $RunQuery = { param($Kql) Invoke-SITelemetryLaQuery -Query $Kql } }
+    param([scriptblock]$SqlRows)
+    if (-not $SqlRows) { $SqlRows = { param($Sql) Invoke-SITelemetrySqlRows -Sql $Sql } }
     try {
-        $rows = & $RunQuery (Get-SIDeviceCountQuery)
-        if ($null -eq $rows) { return $null }
-        return (Get-SIDeviceCountMax -DailyCounts @($rows) -NowUtc $NowUtc)
+        # assigned first: a reader that returns its rows as ONE array (, @(...)) and one that streams them read the same
+        $rows = & $SqlRows (Get-SIDeviceCountSql)
+        foreach ($r in @($rows)) {
+            if ($null -eq $r) { continue }
+            $v = if ($r -is [System.Collections.IDictionary]) { $(if ($r.Contains('Devices')) { $r['Devices'] } else { $null }) }
+                 elseif ($r.PSObject.Properties['Devices']) { $r.Devices } else { $null }
+            if ($v -is [System.DBNull]) { continue }
+            $n = ConvertTo-SITelemetryCount $v
+            if ($null -ne $n) { return $n }
+        }
+        return $null
     } catch { return $null }
 }
 
@@ -1036,7 +1004,7 @@ function Get-SIDirectoryCounts {
 function Get-SITelemetryHeartbeatCounts {
     <#
         The Counts of an identified heartbeat: users, guests, usersTotal, groups, devices, ... -- each only when it could be computed. Returns a
-        hashtable (possibly empty). -RunQuery as Get-SIDeviceCount; -RunHunting as Get-SIAdOnlyUserCount; -Log
+        hashtable (possibly empty). -RunQuery { param($Kql) rows } the workspace seam; -SqlRows the Pro database seam (devices: Get-SIDeviceCount); -RunHunting as Get-SIAdOnlyUserCount; -Log
         { param($Line) } gets the one plain line when users carries the Entra part only (default: Write-Host). Never throws.
     #>
     # -SqlRows: the #719 read's seam (Get-SIRaTelemetryCounts)
@@ -1070,7 +1038,8 @@ function Get-SITelemetryHeartbeatCounts {
             try { if ($Log) { & $Log $line } else { Write-Host $line } } catch { }
         }
     }
-    $d =Get-SIDeviceCount -RunQuery $RunQuery -NowUtc $NowUtc
+    # #1652: devices = the ONE rule's count in the Pro database (sidata.vLicensedDevice), the licence banner's number
+    $d = Get-SIDeviceCount -SqlRows $SqlRows
     if ($null -ne $d) { $c['devices'] = $d }
     try {
         $inv = & $RunQuery (Get-SIInventoryCountQuery)

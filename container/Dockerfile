@@ -43,6 +43,12 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
+# CVE-2026-128145 (Microsoft.Bcl.Cryptography 10.0.2, fixed in 10.0.16; found by the image scan 2026-12-10, path per EPS 2.1.116):
+# the SDK base ships its DEVELOPER tools (dotnet-user-jwts, user-secrets, dev-certs ...) under sdk/<v>/DotnetTools, which carry
+# that DLL. SecurityInsight never runs them, and a newer Microsoft base does not clear it -- so they are removed, and the build
+# FAILS if the DLL is still anywhere under the .NET install.
+RUN rm -rf /usr/share/dotnet/sdk/*/DotnetTools \
+ && if find /usr/share/dotnet -name 'Microsoft.Bcl.Cryptography*.dll' | grep -q .; then echo 'Microsoft.Bcl.Cryptography is still in the image' >&2; find /usr/share/dotnet -name 'Microsoft.Bcl.Cryptography*.dll' >&2; exit 1; fi
 
 # THE POWERSHELL VERSION: the build FAILS unless pwsh is 7.6 -- the release is made for 7.6, and a base image that
 # moved to another PowerShell line must not ship unnoticed.

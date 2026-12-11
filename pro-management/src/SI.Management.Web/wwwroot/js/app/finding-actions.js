@@ -92,6 +92,10 @@ export function initFindingActions(bar) {
   var host = document.createElement("div");
   host.appendChild(tpl.content.cloneNode(true));
   document.body.appendChild(host);
+  // #1658: the task dialog's Entra user or group is found by name (the person picker)
+  if (host.querySelector("input[data-person-pick][data-search-url]:not([data-search-url=''])")) {
+    import("./access-picker.js").then(function (m) { m.initPersonPicks(host); });
+  }
 
   var clear = bar.querySelector("[data-selection-clear]");
   if (clear) {

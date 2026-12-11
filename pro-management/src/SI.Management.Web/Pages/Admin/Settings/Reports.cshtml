@@ -74,7 +74,7 @@ else
         <form method="post" asp-page-handler="Add" class="stack-form" data-grid-add>
             <input type="hidden" name="Fingerprint" value="@Model.Version" />
             <label for="add-address">Mail address</label>
-            <input id="add-address" name="Address" type="email" required maxlength="254" autocomplete="off" value="@Model.Suggested" />
+            <input id="add-address" name="Address" type="email" required maxlength="254" autocomplete="off" value="@Model.Suggested" data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" />
             @if (Model.Suggested is not null) { <p class="hint" data-suggested>Suggested: your own address. Nothing is set until you add it -- change it to the people at your organisation who should receive the reports.</p> }
             <fieldset>
                 <legend>Receives</legend>

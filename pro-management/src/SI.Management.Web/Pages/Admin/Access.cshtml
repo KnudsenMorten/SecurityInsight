@@ -79,7 +79,7 @@ else
             <div class="filterbar">
                 <div class="wide" data-access-forward hidden="@(e?.PrincipalType == "Group")">
                     <label for="a-fwd">Send SecurityInsight mail to <span class="hint">(optional)</span></label>
-                    <input id="a-fwd" type="email" name="ForwardTo" value="@e?.ForwardTo" maxlength="320" autocomplete="off" spellcheck="false" placeholder="empty = the account's own mail" />
+                    <input id="a-fwd" type="email" name="ForwardTo" value="@e?.ForwardTo" maxlength="320" autocomplete="off" spellcheck="false" placeholder="empty = the account's own mail" data-person-pick="@PersonPick.Mode(User)" data-search-url="@PersonPick.Url(User)" />
                 </div>
                 <div class="wide">
                     <label for="a-reason">Reason</label>
@@ -134,16 +134,16 @@ else
                             var dest = MailForward.Destination(a);
                             var fwd = MailForward.Usable(a.ForwardTo);
                             <tr id="p-@a.PrincipalId" data-principal="@a.PrincipalId" data-source="@(p.FromEntraOnly ? "entra" : a.CarriedOver ? "carried" : "si")" class="@(string.Equals(Model.Saved, a.PrincipalId, StringComparison.OrdinalIgnoreCase) ? "is-saved" : null)" data-saved="@(string.Equals(Model.Saved, a.PrincipalId, StringComparison.OrdinalIgnoreCase) ? "true" : null)">
-                                <td>@a.DisplayName @if (a.AccountMail is { Length: > 0 } am && !string.Equals(am, a.DisplayName, StringComparison.OrdinalIgnoreCase)) { <br /><span class="hint">@am</span> }</td>
+                                <td>@a.DisplayName @if (Model.SignInLine(a) is { } sn) { <br /><span class="hint" data-upn title="@sn.Upn">@sn.Text</span> }</td>
                                 <td>@a.Kind</td>
                                 <td><span class="badge">@AccessClaims.Label(a.Role)</span></td>
-                                <td class="wrap">@(AccessClaims.IsScopeBound(a.Role) ? a.Scope.Describe() : "everywhere")</td>
+                                @if (AccessClaims.IsScopeBound(a.Role)) { <td class="wrap">@a.Scope.Describe()</td> } else { <td class="nowrap" data-scope-everywhere>everywhere</td> }
                                 <td class="wrap" data-mail-to="@dest">@if (a.PrincipalType == AccessAssignment.Group) { <span class="hint">each member's own mail</span> }
                                     else if (fwd is not null) { @((a.AccountMail ?? a.DisplayName) + " → " + fwd) }
                                     else if (dest is not null) { @dest }
                                     else { <span class="hint">their own mail</span> }</td>
                                 <td class="wrap">@p.Source</td>
-                                <td class="wrap">@(p.FromEntraOnly ? "" : a.UpdatedBy + ", " + Fmt.Time(a.UpdatedAt))</td>
+                                <td class="wrap" data-changed>@if (!p.FromEntraOnly) {<text>@a.UpdatedBy, @Fmt.Time(a.UpdatedAt)</text>}</td>
                                 <td>
                                     <a href="/Admin/Access?edit=@Uri.EscapeDataString(a.PrincipalId)">Change</a>
                                     @if (!p.FromEntraOnly)

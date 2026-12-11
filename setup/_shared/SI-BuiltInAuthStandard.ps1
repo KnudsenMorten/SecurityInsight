@@ -7,7 +7,7 @@
          for SecurityInsight's API>", so the platform only VALIDATES bearer tokens: an anonymous request is answered 401 by
          the platform (Return401, never a redirect), no sign-in, no login parameters, no token store, NO container-app
          secret (bearer validation needs none: a client secret is only for the sign-in's code exchange). The same sign-in
-         app registration (AzureAd__ClientId), the v2.0 issuer, audiences api://<client id> + <client id>. Open without a
+         app registration (AzureAd__ClientId), the v2.0 issuer, audience api://<client id> ONLY (#1653 A5). Open without a
          token (excludedPaths, each a NAMED exception with its reason: $script:SIBuiltInAuthMcpOpenPaths) are ONLY /healthz
          (the update's health check of the MCP image asks it without a token) and the RFC 9728 protected-resource metadata
          /.well-known/oauth-protected-resource[/*] (discovery only, no data: a new MCP client cannot find where to sign in
@@ -132,7 +132,7 @@ function Get-SIBuiltInAuthMcpConfigBody {
     <#
         PURE. The ARM body for PUT <MCP app id>/authConfigs/current: bearer validation ONLY -- platform on, an anonymous
         request answered 401 (Return401, never a redirect), the sign-in app registration's client id, the v2.0 issuer (or
-        -OpenIdIssuer), audiences api://<client id> + <client id>; NO clientSecretSettingName, NO login parameters, the token
+        -OpenIdIssuer), audience api://<client id> ONLY (#1653 A5); NO clientSecretSettingName, NO login parameters, the token
         store OFF; open ONLY the named paths (-ExcludedPaths, ALL of them in every body -- a PUT replaces the list):
         /healthz and the RFC 9728 metadata; HTTPS only. -Enabled:$false = the same body switched off (the way back).
     #>
@@ -152,7 +152,7 @@ function Get-SIBuiltInAuthMcpConfigBody {
                 azureActiveDirectory = [ordered]@{
                     enabled      = $true
                     registration = [ordered]@{ clientId = $cid; openIdIssuer = $iss }
-                    validation   = [ordered]@{ allowedAudiences = @(('api://{0}' -f $cid), $cid) }
+                    validation   = [ordered]@{ allowedAudiences = @(('api://{0}' -f $cid)) }
                 }
             }
             login             = [ordered]@{ tokenStore = [ordered]@{ enabled = $false } }
@@ -650,10 +650,10 @@ function Test-SIBuiltInAuthStandard {
         PURE. -Facts (Read-SIBuiltInAuthStandardFacts) against THE STANDARD:
           web app   its own container only; SI_Web_BuiltInAuth=1; the ingress on 8080; the secret
                     override-use-mi-fic-assertion-client-id; authConfig: platform on, RedirectToLoginPage, the app
-                    registration of AzureAd__ClientId, the secret setting, the v2.0 issuer, both audiences,
+                    registration of AzureAd__ClientId, the secret setting, the v2.0 issuer, the audience api://<client id> ONLY (#1653 A5),
                     prompt=select_account in the provider's login parameters, the token store ON in si-auth-tokens with
                     id-si-web, FixedTime 08:00:00, HTTPS only;
-          MCP app   (when there is one) platform on, Return401, the same app registration, both audiences, no sign-in
+          MCP app   (when there is one) platform on, Return401, the same app registration, the audience api://<client id> ONLY, no sign-in
                     (no login parameters, no secret setting, no token store), open EXACTLY the named paths (/healthz and the RFC 9728 metadata, $script:SIBuiltInAuthMcpOpenPaths) -- any other or a missing one = DIFF;
           the app registration   ID tokens ON, access tokens OFF, the callback of the web app's address, a federated
                     credential for id-si-web; with an MCP app, the MCP's own delegated scope mcp.access;
@@ -683,7 +683,7 @@ function Test-SIBuiltInAuthStandard {
             if (-not (& $is $a ($aad + @('registration', 'clientSecretSettingName')) $script:SIBuiltInAuthSecretName)) { $d.Add(('web: clientSecretSettingName={0}' -f (Get-SIBuiltInAuthProp $a ($aad + @('registration', 'clientSecretSettingName'))))) }
             if (-not (& $is $a ($aad + @('registration', 'openIdIssuer')) ('https://login.microsoftonline.com/{0}/v2.0' -f $tid))) { $d.Add(('web: openIdIssuer={0}' -f (Get-SIBuiltInAuthProp $a ($aad + @('registration', 'openIdIssuer'))))) }
             $aud = @(@(Get-SIBuiltInAuthProp $a ($aad + @('validation', 'allowedAudiences'))) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Sort-Object -Unique)
-            if (($aud -join ',') -ne ((@(('api://{0}' -f $cid), $cid) | Sort-Object -Unique) -join ',')) { $d.Add(('web: allowedAudiences={0}' -f ($aud -join ','))) }
+            if (($aud -join ',') -ne ('api://{0}' -f $cid)) { $d.Add(('web: allowedAudiences={0}' -f ($aud -join ','))) }
             if (@(Get-SIBuiltInAuthProp $a ($aad + @('login', 'loginParameters'))) -notcontains 'prompt=select_account') { $d.Add('web: the account picker (prompt=select_account) is missing') }
             if (-not (& $is $a @('properties', 'login', 'tokenStore', 'enabled') 'true')) { $d.Add('web: token store OFF') }
             if ("$(Get-SIBuiltInAuthProp $a @('properties', 'login', 'tokenStore', 'azureBlobStorage', 'blobContainerUri'))".TrimEnd('/') -notmatch ('/{0}$' -f [regex]::Escape($script:SIBuiltInAuthTokenStoreName))) { $d.Add(('web: the token store is not the container {0}' -f $script:SIBuiltInAuthTokenStoreName)) }

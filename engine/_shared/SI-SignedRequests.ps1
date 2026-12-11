@@ -31,6 +31,16 @@
       * the person: the token's preferred_username / upn / oid = the row's Actor.
     The verdict -- verified | refused (would-refuse for a row captured before the cut-over) with the reason -- is recorded
     and the TOKEN IS CLEARED (only the key id, the issuer and the person stay in the detail). One summary line per wake-up.
+
+    #1653 (framework SECURITY-BASELINE-1 v2 point 2): a row NEVER holds a token SecurityInsight accepts as a bearer. The web
+    app stores only an ID token (the token store's, of the signed-in person, in a browser session); any other token comes as
+    HASH-ONLY (Token empty, its claims + SHA-256 in Detail; sources bearer / platform-access / session). Such a row is
+    recorded 'not-verifiable' -- in observe it is never a would-refuse; once ENFORCED it never authorises a change (the change
+    is held exactly as an unsigned one). THE PURGE (every wake-up, before the verification): a bearer / platform-access row
+    that still holds its token (written by an older web app) keeps its row, its token is replaced by its claims + SHA-256,
+    its verdict 'not-verifiable' -- no row is deleted, a row already decided keeps its verdict -- and ONE audit event
+    (signedrequest.token.purge) says how many. A stored token that is access-token-shaped (scp / azp / appid, or an api://
+    audience) is never verified either.
     NEVER THROWS. PS 5.1 safe; no module (.NET RSA).
 #>
 
@@ -58,6 +68,12 @@ $script:SISignedSendGraceMinutes = 10
 # the audit trail's record of each refused change (config\audit-actions.locked.json)
 $script:SISignedAuditAction = 'signedrequest.change.refuse'
 $script:SISignedWouldAuditAction = 'signedrequest.change.would-refuse'
+# #1653: the sources whose token is never stored (the web app keeps its claims + SHA-256 only), the verdict of such a row,
+# and the audit action of the purge of the tokens an older web app stored
+$script:SISignedHashOnlySources = @('bearer', 'platform-access', 'session')
+$script:SISignedPurgeSources = @('bearer', 'platform-access')
+$script:SISignedNotVerifiable = 'not-verifiable'
+$script:SISignedPurgeAuditAction = 'signedrequest.token.purge'
 # SecurityInsight's root (the entity catalog of the recorded set)
 $script:SISignedRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
@@ -97,6 +113,103 @@ function Test-SIJwtSignature {
     @{ Ok = [bool]$ok; Kid = $kid; Why = $(if ($ok) { '' } else { 'the signature does not verify' }) }
 }
 
+function Test-SISignedAccessTokenShaped {
+    <# PURE. #1653: are these token claims a token SecurityInsight accepts as a bearer -- a delegated scope (scp), a calling
+       application (azp / appid), idtyp app, or an api:// audience? An ID token is none of these. #>
+    param($Claims)
+    if ($null -eq $Claims) { return $false }
+    foreach ($n in 'scp', 'azp', 'appid') { if ($Claims.PSObject.Properties[$n] -and "$($Claims.$n)".Trim()) { return $true } }
+    if ($Claims.PSObject.Properties['idtyp'] -and "$($Claims.idtyp)" -eq 'app') { return $true }
+    if ($Claims.PSObject.Properties['aud'] -and @(@($Claims.aud) | Where-Object { "$_" -like 'api://*' }).Count) { return $true }
+    $false
+}
+
+function Get-SISignedHashOnlyText {
+    <# PURE. #1653: a token kept as its claims + SHA-256 only -- the same text the web app writes (Audit/SignedRequests.cs
+       HashOnly): "hash-only (<why>): claims aud=..; iss=..; tid=..; oid=..; upn=..; iat=..; exp=..; scp=yes|no; sha256 <hex>",
+       at most 1000 characters, the hash always kept. #>
+    param([Parameter(Mandatory)][string]$Token, [Parameter(Mandatory)][string]$Why)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hex = (($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Token)) | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+    $c = ConvertFrom-SIJwtPart -Part (@($Token.Split('.')) + @('', ''))[1]
+    $v = { param($x) if ($null -eq $x -or "$x" -eq '') { '-' } else { $s = (@($x) -join ','); if ($s.Length -gt 100) { $s = $s.Substring(0, 100) }; $s.Replace(';', ',') } }
+    $claims = if (-not $c) { 'unreadable' } else {
+        $g = { param($n) if ($c.PSObject.Properties[$n]) { $c.$n } else { $null } }
+        $upn = if (& $g 'preferred_username') { & $g 'preferred_username' } else { & $g 'upn' }
+        'aud={0}; iss={1}; tid={2}; oid={3}; upn={4}; iat={5}; exp={6}; scp={7}' -f (& $v (& $g 'aud')), (& $v (& $g 'iss')), (& $v (& $g 'tid')), (& $v (& $g 'oid')), (& $v $upn), (& $v (& $g 'iat')), (& $v (& $g 'exp')), $(if ("$(& $g 'scp')".Trim()) { 'yes' } else { 'no' })
+    }
+    $d = 'hash-only ({0}): claims {1}; sha256 {2}' -f $Why, $claims, $hex
+    if ($d.Length -gt 1000) { $d = $d.Substring(0, 926) + '; sha256 ' + $hex }
+    $d
+}
+
+function Get-SISignedDetailCut {
+    <# PURE (#1653 review A-6). A verdict detail cut to -Max (1000, the column) by cutting the MIDDLE: the start and the last 80
+       characters stay -- the "sha256 <hex>" a hash-only row ends with is never lost. #>
+    param([AllowEmptyString()][string]$Text, [int]$Max = 1000)
+    $s = "$Text"
+    if ($s.Length -le $Max) { return $s }
+    $s.Substring(0, $Max - 85) + ' ... ' + $s.Substring($s.Length - 80)
+}
+
+function Invoke-SISignedRequestPurge {
+    <#
+        #1653 (b): the tokens an older web app stored as received for the sources whose token is never stored any more
+        (bearer, platform-access: tokens the web app accepts as a bearer). Every such row is KEPT: its token is replaced by its
+        claims + SHA-256 (Detail), Token = NULL, and -- only when it was not decided yet -- its verdict 'not-verifiable' (never
+        a would-refuse, never 'verified'). A row already verified / refused keeps its verdict and detail. No row is deleted.
+        At most 1000 rows a wake-up (the rest at the next one). ONE audit event (signedrequest.token.purge) with the count when any was purged. -Invoke the Pro database seam;
+        -Audit { param($Record) } the test seam (else Write-SIAuditEvent). NEVER THROWS. Returns the count purged.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log, [scriptblock]$Audit)
+    if (-not $Log) { $Log = { param($l, $m) } }
+    $srcs = (@($script:SISignedPurgeSources) | ForEach-Object { "N'$_'" }) -join ', '
+    $rows = @()
+    try { $rows = @(& $Invoke "SELECT TOP (1000) Id, TokenSource, Token FROM cfg.SignedRequest WHERE Token IS NOT NULL AND VerifiedUtc IS NULL AND TokenSource IN ($srcs) ORDER BY Id" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
+    catch { & $Log 'INFO' ('signed requests: the stored tokens to purge were not read ({0})' -f (([string]$_.Exception.Message) -split "`n")[0]); return 0 }
+    $n = 0
+    foreach ($r in $rows) {
+        $get = { param($k) if ($r -is [System.Collections.IDictionary]) { $r[$k] } else { $r.$k } }
+        $tok = [string](& $get 'Token'); $src = [string](& $get 'TokenSource')
+        if (-not $tok -or $src -notin $script:SISignedPurgeSources) { continue }
+        try {
+            $d = Get-SISignedHashOnlyText -Token $tok -Why ('purged: the {0} token was stored as received by an older web app' -f $src)
+            $null = & $Invoke @"
+UPDATE cfg.SignedRequest SET Token = NULL, Verdict = N'$($script:SISignedNotVerifiable)', Detail = @Detail, VerifiedUtc = SYSUTCDATETIME()
+WHERE Id = @Id AND Token IS NOT NULL AND VerifiedUtc IS NULL
+"@ @{ Detail = $d; Id = (& $get 'Id') } 'nonquery'
+            $n++
+        } catch { & $Log 'WARN' ('signed request {0}: its stored token could not be purged ({1}) -- the next wake-up tries again' -f (& $get 'Id'), (([string]$_.Exception.Message) -split "`n")[0]) }
+    }
+    # (re-check) a DECIDED row that still holds a bearer / access token (its verdict was written, the token was not cleared):
+    # the token is replaced by its claims + SHA-256 at the end of its detail -- the verdict is never touched
+    $decided = @()
+    try { $decided = @(& $Invoke "SELECT TOP (1000) Id, TokenSource, Token, Detail FROM cfg.SignedRequest WHERE Token IS NOT NULL AND VerifiedUtc IS NOT NULL AND TokenSource IN ($srcs) ORDER BY Id" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
+    catch { & $Log 'INFO' ('signed requests: the decided rows that still hold a token were not read ({0})' -f (([string]$_.Exception.Message) -split "`n")[0]); $decided = @() }
+    foreach ($r in $decided) {
+        $get = { param($k) if ($r -is [System.Collections.IDictionary]) { $r[$k] } else { $r.$k } }
+        $tok = [string](& $get 'Token'); $src = [string](& $get 'TokenSource')
+        if (-not $tok -or $src -notin $script:SISignedPurgeSources) { continue }
+        try {
+            $hd = Get-SISignedHashOnlyText -Token $tok -Why ('purged: the {0} token was kept after its verdict' -f $src)
+            $old = [string](& $get 'Detail')
+            $d = Get-SISignedDetailCut -Text $(if ($old.Trim()) { '{0} | {1}' -f $old.Trim(), $hd } else { $hd })
+            $null = & $Invoke "UPDATE cfg.SignedRequest SET Token = NULL, Detail = @Detail WHERE Id = @Id AND Token IS NOT NULL AND VerifiedUtc IS NOT NULL" @{ Detail = $d; Id = (& $get 'Id') } 'nonquery'
+            $n++
+        } catch { & $Log 'WARN' ('signed request {0}: its stored token could not be purged ({1}) -- the next wake-up tries again' -f (& $get 'Id'), (([string]$_.Exception.Message) -split "`n")[0]) }
+    }
+    if ($n -gt 0) {
+        & $Log 'INFO' ('signed requests: {0} stored token(s) a web app accepts as a bearer purged -- each row kept with the token''s claims and SHA-256 (not verifiable)' -f $n)
+        $rec = @{ Action = $script:SISignedPurgeAuditAction; ActorSource = 'engine'; Outcome = 'ok'; Target = 'cfg.SignedRequest'
+                  Reason = ('{0} stored bearer / access token(s) replaced by their claims and SHA-256; no row deleted' -f $n); After = [ordered]@{ purged = $n } }
+        try {
+            if ($Audit) { $null = & $Audit $rec }
+            elseif (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue) { $null = Write-SIAuditEvent -Invoke $Invoke -NoAttribution -Actor 'SecurityInsight engine (signed requests)' -Log $Log @rec }
+        } catch { & $Log 'WARN' ('signed requests: the purge could not be written to the audit trail ({0})' -f (([string]$_.Exception.Message) -split "`n")[0]) }
+    }
+    $n
+}
+
 function Get-SISignedRequestVerdict {
     <#
         PURE. One row (Actor, TokenSource, Token, Audience, CapturedUtc as [datetime] UTC) against -Keys, -TenantId and
@@ -104,10 +217,20 @@ function Get-SISignedRequestVerdict {
     #>
     param([Parameter(Mandatory)]$Row, [object[]]$Keys = @(), [string]$TenantId = '', [string]$Audience = '')
     $no = { param($why) @{ Verdict = 'would-refuse'; Detail = $why } }
+    $nv = { param($why) @{ Verdict = $script:SISignedNotVerifiable; Detail = $why } }
     $tok = [string]$Row.Token
-    if (-not $tok) { return (& $no ('no signed token came with the change (source {0})' -f $Row.TokenSource)) }
+    $captured = if ($Row.PSObject.Properties['Detail'] -and "$($Row.Detail)".Trim()) { ' -- captured: ' + "$($Row.Detail)".Trim() } else { '' }
+    if (-not $tok) {
+        # #1653: a token the web app never stores (claims + SHA-256 only) -- not verifiable, never a would-refuse
+        if ([string]$Row.TokenSource -in $script:SISignedHashOnlySources) { return (& $nv ('not verifiable (interim): only the claims and SHA-256 of the {0} token are kept{1}' -f $Row.TokenSource, $captured)) }
+        return (& $no ('no signed token came with the change (source {0}){1}' -f $Row.TokenSource, $captured))
+    }
+    # the signature FIRST (review B S4): a token that does not verify stays a would-refuse, whatever its shape
     $sig = Test-SIJwtSignature -Token $tok -Keys $Keys
     if (-not $sig.Ok) { return (& $no $sig.Why) }
+    # #1653: a VERIFIED token SecurityInsight accepts as a bearer (an access token) is never evidence -- whatever the source says
+    $pc = ConvertFrom-SIJwtPart -Part (@($tok.Split('.')) + @('', ''))[1]
+    if ($pc -and (Test-SISignedAccessTokenShaped -Claims $pc)) { return (& $nv 'not verifiable: the stored token is an access token (a token the web app accepts as a bearer is never evidence)') }
     $c = ConvertFrom-SIJwtPart -Part ($tok.Split('.')[1])
     if (-not $c) { return (& $no 'the token claims are not readable') }
     $tid = ([string]$TenantId).Trim().ToLowerInvariant()
@@ -138,12 +261,15 @@ function Invoke-SISignedRequestCheck {
         published keys, no sign-in); -Log { param($Level, $Message) }. -FromRequestId: the install's cut-over (rows with a
         higher id are ENFORCED: 'refused'; the others 'would-refuse'); -1 = observe only. NEVER THROWS. Returns the verdicts.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$TenantId = '', [string]$Audience = '', [scriptblock]$GetKeys, [scriptblock]$Log, [long]$FromRequestId = -1)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$TenantId = '', [string]$Audience = '', [scriptblock]$GetKeys, [scriptblock]$Log, [long]$FromRequestId = -1, [scriptblock]$Audit)
     if (-not $Log) { $Log = { param($l, $m) } }
     if (-not $GetKeys) { $GetKeys = { param($t) @((Invoke-RestMethod -Uri ('https://login.microsoftonline.com/{0}/discovery/v2.0/keys' -f $t) -TimeoutSec 30).keys) } }
     $mode = if ($FromRequestId -ge 0) { 'enforced' } else { 'observe only -- nothing is refused' }
+    # #1653 (b): the purge FIRST -- a stored bearer / access token never waits for its verification
+    $pa = @{ Invoke = $Invoke; Log = $Log }; if ($Audit) { $pa.Audit = $Audit }
+    $null = Invoke-SISignedRequestPurge @pa
     $rows = @()
-    try { $rows = @(& $Invoke 'SELECT TOP (1000) Id, Action, Actor, TokenSource, Token, Audience, CapturedUtc FROM cfg.SignedRequest WHERE VerifiedUtc IS NULL ORDER BY Id' @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
+    try { $rows = @(& $Invoke 'SELECT TOP (1000) Id, Action, Actor, TokenSource, Token, Audience, CapturedUtc, Detail FROM cfg.SignedRequest WHERE VerifiedUtc IS NULL ORDER BY Id' @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
     catch { & $Log 'INFO' ('signed requests ({0}): not read ({1})' -f $mode, (([string]$_.Exception.Message) -split "`n")[0]); return @() }
     if (-not $rows.Count) { return @() }
     $keys = @(); $keyWhy = ''
@@ -153,18 +279,20 @@ function Invoke-SISignedRequestCheck {
     foreach ($r in $rows) {
         $get = { param($n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
         $row = [pscustomobject]@{ Id = & $get 'Id'; Action = [string](& $get 'Action'); Actor = [string](& $get 'Actor'); TokenSource = [string](& $get 'TokenSource')
-                                  Token = [string](& $get 'Token'); Audience = [string](& $get 'Audience'); CapturedUtc = & $get 'CapturedUtc' }
+                                  Token = [string](& $get 'Token'); Audience = [string](& $get 'Audience'); CapturedUtc = & $get 'CapturedUtc'; Detail = [string](& $get 'Detail') }
         $v = if ($keyWhy -and $row.Token) { @{ Verdict = 'would-refuse'; Detail = $keyWhy } } else { Get-SISignedRequestVerdict -Row $row -Keys $keys -TenantId $TenantId -Audience $Audience }
         # enforced after the install's cut-over: what observe called would-refuse is refused
         if ($v.Verdict -ne 'verified' -and $FromRequestId -ge 0 -and [long]$row.Id -gt $FromRequestId) { $v = @{ Verdict = 'refused'; Detail = $v.Detail } }
-        $d = [string]$v.Detail; if ($d.Length -gt 1000) { $d = $d.Substring(0, 1000) }
+        $d = Get-SISignedDetailCut -Text ([string]$v.Detail)
         try { $null = & $Invoke 'UPDATE cfg.SignedRequest SET VerifiedUtc = SYSUTCDATETIME(), Verdict = @Verdict, Detail = @Detail, Token = NULL WHERE Id = @Id AND VerifiedUtc IS NULL' @{ Verdict = $v.Verdict; Detail = $d; Id = $row.Id } 'nonquery' }
         catch { & $Log 'WARN' ('signed request {0}: the verdict could not be recorded ({1})' -f $row.Id, $_.Exception.Message) }
         $out.Add([pscustomobject]@{ Id = $row.Id; Action = $row.Action; Verdict = $v.Verdict; Detail = $d })
     }
-    $bad = @($out | Where-Object { $_.Verdict -ne 'verified' })
+    # #1653: a hash-only row (observe) is not verifiable -- counted on its own, never as one that would be refused
+    $nvN = @($out | Where-Object { $_.Verdict -eq $script:SISignedNotVerifiable }).Count
+    $bad = @($out | Where-Object { $_.Verdict -ne 'verified' -and $_.Verdict -ne $script:SISignedNotVerifiable })
     $why = @($bad | Group-Object { ($_.Detail -split ' \(|:')[0] } | Sort-Object Count -Descending | Select-Object -First 3 | ForEach-Object { '{0} x {1}' -f $_.Count, $_.Name }) -join '; '
-    & $Log $(if (@($bad | Where-Object { $_.Verdict -eq 'refused' }).Count) { 'WARN' } else { 'INFO' }) ('signed requests ({0}): {1} checked, {2} verified, {3} {4}{5}' -f $mode, $out.Count, ($out.Count - $bad.Count), $bad.Count, $(if ($FromRequestId -ge 0) { 'refused' } else { 'would be refused' }), $(if ($why) { ' (' + $why + ')' } else { '' }))
+    & $Log $(if (@($bad | Where-Object { $_.Verdict -eq 'refused' }).Count) { 'WARN' } else { 'INFO' }) ('signed requests ({0}): {1} checked, {2} verified, {3} {4}{5}{6}' -f $mode, $out.Count, ($out.Count - $bad.Count - $nvN), $bad.Count, $(if ($FromRequestId -ge 0) { 'refused' } else { 'would be refused' }), $(if ($why) { ' (' + $why + ')' } else { '' }), $(if ($nvN) { (', {0} not verifiable (interim: only the token''s claims and SHA-256 are kept)' -f $nvN) } else { '' }))
     $out.ToArray()
 }
 
@@ -220,6 +348,7 @@ function Get-SISignedRequestWhy {
     $d = if ($p.Count -gt 1) { $p[1].Trim() } else { '' }
     switch ($p[0]) {
         'not verified yet' { return 'its signed request is not verified yet (the next wake-up verifies it)' }
+        'not-verifiable' { return 'its signed request keeps only the token''s claims and SHA-256, so it cannot be verified (make the change again in the browser, signed in)' }
         default { if ($d) { return ('its signed request did not verify: {0}' -f $d) } else { return 'its signed request did not verify' } }
     }
 }
@@ -228,6 +357,13 @@ function Test-SISignedRequestPending {
     <# PURE. Is this change only WAITING for its verification (not refused yet)? #>
     param([string]$Signed)
     "$Signed" -like 'not verified yet*'
+}
+
+function Test-SISignedRequestNotVerifiable {
+    <# PURE. #1653: is this change's newest signed request hash-only (not verifiable, interim)? In observe such a change is
+       never reported as one that would be refused; once enforced it is held exactly as an unsigned one. #>
+    param([string]$Signed)
+    "$Signed" -like "$($script:SISignedNotVerifiable):*"
 }
 
 function Get-SISignedRequestHoldText {
@@ -261,7 +397,8 @@ function Get-SISignedRequestAuditRecords {
        (outcome warning, nothing held); else signedrequest.change.refuse (outcome refused). Waiting changes get none. #>
     param([object[]]$Changes = @(), [switch]$Observe)
     $out = New-Object System.Collections.Generic.List[object]
-    foreach ($g in @($Changes | Where-Object { $_ -and -not (Test-SISignedRequestPending -Signed ([string]$_.Signed)) } | Group-Object { [string]$_.CommitId })) {
+    # #1653: in observe a hash-only (not verifiable) change is never written as a would-refuse
+    foreach ($g in @($Changes | Where-Object { $_ -and -not (Test-SISignedRequestPending -Signed ([string]$_.Signed)) -and -not ($Observe -and (Test-SISignedRequestNotVerifiable -Signed ([string]$_.Signed))) } | Group-Object { [string]$_.CommitId })) {
         $f = $g.Group[0]
         $what = (@($g.Group | ForEach-Object { '{0} {1}' -f $_.Entity, $_.EntityKey }) | Select-Object -First 5) -join ', '
         $who = if ("$($f.InitiatedBy)".Trim()) { [string]$f.InitiatedBy } else { 'an unknown writer' }
@@ -278,12 +415,16 @@ function Get-SISignedRequestAuditRecords {
 function Get-SISignedRequestObserveText {
     <# PURE. The one run-log line of an install in observe: what WOULD be refused, counted per kind. '' = nothing. #>
     param([object[]]$Changes = @(), [object[]]$Sends = @())
-    $c = @($Changes | Where-Object { $_ -and -not (Test-SISignedRequestPending -Signed ([string]$_.Signed)) }); $s = @($Sends | Where-Object { $_ })
-    if (-not $c.Count -and -not $s.Count) { return '' }
+    $all = @($Changes | Where-Object { $_ -and -not (Test-SISignedRequestPending -Signed ([string]$_.Signed)) })
+    # #1653: hash-only (not verifiable) changes are said apart, never as changes that would be refused
+    $nv = @($all | Where-Object { Test-SISignedRequestNotVerifiable -Signed ([string]$_.Signed) })
+    $c = @($all | Where-Object { -not (Test-SISignedRequestNotVerifiable -Signed ([string]$_.Signed)) }); $s = @($Sends | Where-Object { $_ -and -not (Test-SISignedRequestNotVerifiable -Signed ([string]$_.Signed)) })
+    $nvText = if ($nv.Count) { ('{0} change(s) carry a signed request that keeps only the token''s claims and SHA-256 (not verifiable, interim -- not counted as refused)' -f $nv.Count) } else { '' }
+    if (-not $c.Count -and -not $s.Count) { if ($nvText) { return ('signed requests (observe only): {0}' -f $nvText) }; return '' }
     $counts = Get-SISignedRequestKindCounts -Changes $c
     $parts = @($counts.Keys | ForEach-Object { '{0} {1}' -f $_, $counts[$_] })
     if ($s.Count) { $parts += ('resend {0}' -f $s.Count) }
-    ('signed requests (observe only, waiting for adoption by a SuperAdmin): {0} change(s) made in the web app would be refused once adopted ({1}) -- nothing is held or refused now; see the audit trail (signedrequest.change.would-refuse)' -f ($c.Count + $s.Count), ($parts -join ', '))
+    ('signed requests (observe only, waiting for adoption by a SuperAdmin): {0} change(s) made in the web app would be refused once adopted ({1}) -- nothing is held or refused now; see the audit trail (signedrequest.change.would-refuse){2}' -f ($c.Count + $s.Count), ($parts -join ', '), $(if ($nvText) { '; ' + $nvText } else { '' }))
 }
 function Get-SISignedRequestEntityCatalog {
     <# The enforced entities with their table, primary key and recorded columns (config\config-entities.locked.json). #>
@@ -422,6 +563,7 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
     # 2. the verification (refused only once adopted)
     $chk = @{ Invoke = $Invoke; TenantId = $TenantId; Audience = $Audience; Log = $Log; FromRequestId = $(if ($adopted) { [long](& $get $cut 'FromRequestId') } else { -1 }) }
     if ($GetKeys) { $chk.GetKeys = $GetKeys }
+    if ($Audit) { $chk.Audit = $Audit }
     $null = Invoke-SISignedRequestCheck @chk
     if (-not $cut) { return [pscustomobject]$res }
     # 3. the adoption
@@ -470,7 +612,8 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
                                     RequestedUtc = & $get $r 'RequestedUtc'; CorrelationId = [string](& $get $r 'CorrelationId'); Signed = [string](& $get $r 'Signed') }
             $young = $x.RequestedUtc -and ((ConvertTo-SISignedUtc $x.RequestedUtc).AddMinutes($script:SISignedSendGraceMinutes) -gt $NowUtc.ToUniversalTime())
             if ((-not "$($x.Signed)".Trim() -and $young) -or (Test-SISignedRequestPending -Signed $x.Signed)) { if ($adopted) { $wait.Add($x) }; continue }
-            if (-not $adopted) { $would.Add($x); continue }
+            # #1653: in observe a hash-only (not verifiable) resend is never a would-refuse
+            if (-not $adopted) { if (-not (Test-SISignedRequestNotVerifiable -Signed $x.Signed)) { $would.Add($x) }; continue }
             $why = ('Refused: the request carries no verified signed request - {0}. Ask for it again signed in.' -f (Get-SISignedRequestWhy -Signed $x.Signed))
             try { $null = & $Invoke "UPDATE cfg.CollectionSend SET State = N'refused', OutcomeText = LEFT(@Text, 2000), DoneUtc = SYSUTCDATETIME() WHERE SendId = @Id AND State = N'requested'" @{ Text = $why; Id = $x.SendId } 'nonquery'; $refused.Add($x) }
             catch { & $Log 'WARN' ('signed requests: the {0} into {1} could not be marked refused ({2}) -- it waits' -f $x.Kind, $x.Connector, (& $first $_)); $wait.Add($x) }
@@ -485,7 +628,7 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
                                                 Reason = (Get-SISignedRequestWhy -Signed $x.Signed); OutcomeText = ('{0} asked for a {1} into {2}; it carries no verified signed request and would be refused once this install is adopted (nothing is refused now).' -f $x.RequestedBy, $x.Kind, $x.Connector)
                                                 After = [ordered]@{ counts = [ordered]@{ resend = 1 } } } }
         $line = Get-SISignedRequestObserveText -Changes $res.Changes -Sends $would.ToArray()
-        if ($line) { & $Log 'WARN' $line }
+        if ($line) { & $Log $(if ($line -like '*would be refused once adopted*') { 'WARN' } else { 'INFO' }) $line }
         foreach ($rec in $recs) { & $writeAudit $rec -Once }
         return [pscustomobject]$res
     }

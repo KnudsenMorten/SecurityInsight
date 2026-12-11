@@ -65,6 +65,46 @@ public interface IDirectoryNames
     /// #999: the web hosts the sign-in application (this client id) sends people back to (its redirect URIs, localhost left
     /// out) -- one per install that shares the application. Null = unknown (lookup off or failed).
     Task<IReadOnlyList<string>?> SignInHostsAsync(string clientId, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>?>(null);
+    /// #1659: the sign-in names (UPN) and mail of these users and groups, as SecurityInsight's engine read them
+    /// (sidata.DirectoryName, the web app's database reader right). Ids not read yet are absent; a failed read = empty.
+    Task<IReadOnlyDictionary<string, DirectorySignInName>> SignInNamesAsync(IReadOnlyCollection<string> objectIds, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<string, DirectorySignInName>>(new Dictionary<string, DirectorySignInName>(StringComparer.OrdinalIgnoreCase));
+}
+
+/// <summary>
+/// #1659: a user's or group's sign-in name (UPN) and mail as SecurityInsight's engine read them. <see cref="Shown"/> is what
+/// Admin &gt; Access shows under the name: a person's UPN; a guest's the address they sign in with (the directory mail, else
+/// the address rebuilt from the UPN's part before #EXT#); a group's mail.
+/// </summary>
+public sealed record DirectorySignInName(string Kind, string? Upn, string? Mail, bool Guest)
+{
+    public bool IsGroup => string.Equals(Kind, "group", StringComparison.OrdinalIgnoreCase);
+
+    /// PURE. What the Access table shows under the name; null = nothing known.
+    public string? Shown
+    {
+        get
+        {
+            static string? T(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+            if (IsGroup) return T(Mail);
+            var upn = T(Upn);
+            var ext = upn?.IndexOf("#EXT#", StringComparison.OrdinalIgnoreCase) ?? -1;
+            if (Guest || ext >= 0)
+            {
+                if (T(Mail) is { } m) return m;
+                return ext > 0 ? HomeAddress(upn![..ext]) ?? upn : upn;
+            }
+            return upn ?? T(Mail);
+        }
+    }
+
+    /// PURE. A guest UPN's start (anna_contoso.com) back to the address Entra made it of (anna@contoso.com): the LAST '_'
+    /// is the '@'. Null when there is no '_' with text on both sides.
+    public static string? HomeAddress(string start)
+    {
+        var at = start.LastIndexOf('_');
+        return at > 0 && at < start.Length - 1 ? start[..at] + "@" + start[(at + 1)..] : null;
+    }
 }
 
 /// PEOPLE-SEARCH-1 point 3: what the people picker found, or why the directory could not be searched (null = it was searched).
@@ -443,4 +483,8 @@ public sealed class ScopedFirstDirectory(SqlGroupMembership groups, SqlDirectory
 
     public async Task<MailMatch> MatchMailAsync(string mail, CancellationToken ct) =>
         Live("the address lookup") is { } g ? await g.MatchMailAsync(mail, ct) : await names.MatchMailAsync(mail, ct);
+
+    /// #1659: always SecurityInsight's own names (a display only; the Graph lookup has no UPN read and gets none).
+    public Task<IReadOnlyDictionary<string, DirectorySignInName>> SignInNamesAsync(IReadOnlyCollection<string> objectIds, CancellationToken ct) =>
+        names.SignInNamesAsync(objectIds, ct);
 }

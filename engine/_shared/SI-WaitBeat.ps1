@@ -137,25 +137,31 @@ function Start-SIWaitBeat {
     <#
         The beat for ONE call (see the header). -What: what the call waits on (Get-SIWaitBeatWhat for SQL). -FirstSeconds /
         -EverySeconds: at least 300 each in production (8.18: at most every 5 minutes); -EveryMs / -FirstMs for tests.
-        The mark: -ConnectionString, -AccessToken, -ConnectionType (default System.Data.SqlClient.SqlConnection), -Execution
+        The mark: -ConnectionString, -AccessToken, -ConnectionType (default System.Data.SqlClient.SqlConnection), -MarkSql (#1670:
+        the caller's resolved mark SQL; default Get-SIStepProgressMarkSql), -BeatType (#1670: the resolved type), -Execution
         (default this container job's execution), -Job; none of them = lines only. -Quiet: no console line (tests).
         Returns the beat, or $null when it cannot be made (the call runs as without it). NEVER throws.
     #>
     param([Parameter(Mandatory)][string]$What, [int]$FirstSeconds = 300, [int]$EverySeconds = 300, [int]$FirstMs = 0, [int]$EveryMs = 0,
           [string]$ConnectionString, [string]$AccessToken, [type]$ConnectionType, [string]$Execution = [string]$env:CONTAINER_APP_JOB_EXECUTION_NAME,
-          [string]$Job = [string]$env:CONTAINER_APP_JOB_NAME, [switch]$Quiet)
+          [string]$Job = [string]$env:CONTAINER_APP_JOB_NAME, [switch]$Quiet,
+          # #1670: the compiled beat type and the mark's SQL, resolved by the caller while they are in scope -- given, the beat
+          # looks no function up by name (a seam's closure calls it where SI-WaitBeat.ps1's functions may not be visible)
+          [type]$BeatType, [AllowEmptyString()][string]$MarkSql)
     try {
-        $t = Get-SIWaitBeatType
+        $t = $(if ($BeatType) { $BeatType } else { Get-SIWaitBeatType })
         if ($null -eq $t) { return $null }
         if ($FirstMs -le 0) { $FirstMs = [Math]::Max(300, $FirstSeconds) * 1000 }
         if ($EveryMs -le 0) { $EveryMs = [Math]::Max(300, $EverySeconds) * 1000 }
-        $markSql = ''; $ct = $null
+        # (names ignore case: the local is $wbSql, never $markSql -- that IS the -MarkSql parameter)
+        $wbSql = ''; $ct = $null
         if ($ConnectionString -and "$Execution".Trim()) {
             $ct = $(if ($ConnectionType) { $ConnectionType } else { 'System.Data.SqlClient.SqlConnection' -as [type] })
-            if (Get-Command -Name Get-SIStepProgressMarkSql -ErrorAction SilentlyContinue) { $markSql = Get-SIStepProgressMarkSql }
+            if ($PSBoundParameters.ContainsKey('MarkSql')) { $wbSql = [string]$MarkSql }
+            elseif (Get-Command -Name Get-SIStepProgressMarkSql -ErrorAction SilentlyContinue) { $wbSql = Get-SIStepProgressMarkSql }
             if (-not "$Job".Trim()) { $Job = ([string]$Execution -replace '-[a-z0-9]+$', '') }
         }
-        return (New-Object -TypeName $t.FullName -ArgumentList @($What, [int]$FirstMs, [int]$EveryMs, (-not [bool]$Quiet), $ct, [string]$ConnectionString, [string]$AccessToken, [string]$markSql, [string]$Execution, [string]$Job))
+        return (New-Object -TypeName $t.FullName -ArgumentList @($What, [int]$FirstMs, [int]$EveryMs, (-not [bool]$Quiet), $ct, [string]$ConnectionString, [string]$AccessToken, [string]$wbSql, [string]$Execution, [string]$Job))
     } catch { return $null }
 }
 

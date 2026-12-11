@@ -1,5 +1,22 @@
 # What's new in SecurityInsight
 
+## 3.1.90 · 2026-12-11 · Feature update
+
+Pick people by name in every person and mail field, and steadier runs on the largest installations.
+
+### New features
+
+- **Pick people by name everywhere** - Every field that takes a person or a mail address now lets admins search for the person by name and pick them from a list, in Settings, Get Started and the admin pages. You can still type an address yourself.
+- **Sign-in names on the access page** - Admin > Access shows each person's sign-in name under their name, and the Changed column shows when a change was made.
+
+### Fixes
+
+- **The CMDB step finishes on large installations** - On the largest installations the CMDB step reads only the data it needs, in parts, so it finishes instead of running out of memory.
+- **Large Risk Analysis reports split themselves** - A report whose lookup is too large for one request is split into smaller requests instead of running out of memory.
+- **Old collections are removed faster** - While runs follow each other, the removal of old collections speeds up when the database is quiet and gives way to the data sync, so the database keeps its free space.
+- **Long steps say they are still running** - A long database step now reports every few minutes that it is still working, so it is never mistaken for a stopped run.
+- **Smaller fixes** - Incomplete runs name their first cause by code, change records keep no reusable token, and missing resource group tags are filled in. Security image updates carry Microsoft's image name and date, and the access page mail field is wider.
+
 ## 3.1.89 · 2026-12-10 · Security
 
 Stricter sign-in checks for programs that call the web app and the MCP server.
@@ -40,7 +57,7 @@ Built on Microsoft .NET 10.0.16, and the status report says more.
 - **Built on Microsoft .NET 10.0.16** - Every SecurityInsight container runs on Microsoft .NET 10.0.16 and SDK 10.0.405, released 2026-12-08.
 - **The update check names the running version** - The update check tells Invardia which code version the installation runs. This prepares base image updates for installations on an older code version; those updates come in a later version.
 
-## 3.1.86.1 · 2026-12-08 · Security
+## Microsoft .NET 10.0.16 base images (2026-12-08) · 2026-12-08 · Security
 
 Microsoft .NET 10.0.16 for every installation.
 
@@ -457,7 +474,7 @@ None in this version.
 - **Runs, reports and the workbook** - A stopped run's collection is never shown or sent. Large risk-analysis results no longer run the worker out of memory, and the workbook's Details sheet carries every report column again.
 - **Smaller fixes** - A deactivated enterprise application is handled like a disabled account. A duplicate asset is resolved while loading, and department choices show the findings' departments.
 
-## 3.1.56.2 · 2026-11-28 · Security
+## Microsoft security image update (2026-11-28) · 2026-11-28 · Security
 
 Security update of the base images.
 
@@ -469,7 +486,7 @@ None in this version.
 
 - **Security: the base image is updated** - Security: the base image is updated. Image only, no product change.
 
-## 3.1.56.1 · 2026-11-28 · Security
+## Microsoft security image update (2026-11-28) · 2026-11-28 · Security
 
 Security update of the base images.
 
@@ -706,7 +723,7 @@ None in this version.
 
 - **Azure collection no longer waits silently** - Each Defender for Cloud read now has a time limit, every retry is logged and a progress line appears each minute. A read that still gives up is marked unknown for that subscription, never shown as nothing found.
 
-## 3.1.43.4 · 2026-11-23 · Security
+## Microsoft .NET 10.0.15 base images (2026-11-23) · 2026-11-23 · Security
 
 Security update of the base images.
 
@@ -718,7 +735,7 @@ None in this version.
 
 - **Security updates for the base images** - SecurityInsight's containers are rebuilt on Microsoft's newest base images. Microsoft published security fixes for the .NET and Ubuntu base images SecurityInsight builds on; this release moves to them.
 
-## 3.1.43.3 · 2026-11-23 · Security
+## Microsoft .NET 10.0.15 base images (2026-11-23) · 2026-11-23 · Security
 
 Security update of the base images.
 
@@ -730,7 +747,7 @@ None in this version.
 
 - **Security updates for the base images** - SecurityInsight's containers are rebuilt on Microsoft's newest base images. Microsoft published security fixes for the .NET and Ubuntu base images SecurityInsight builds on; this release moves to them.
 
-## 3.1.43.2 · 2026-11-23 · Security
+## Microsoft .NET 10.0.15 base images (2026-11-23) · 2026-11-23 · Security
 
 Security update of the base images.
 
@@ -742,7 +759,7 @@ None in this version.
 
 - **Security updates for the base images** - SecurityInsight's containers are rebuilt on Microsoft's newest base images. Microsoft published security fixes for the .NET and Ubuntu base images SecurityInsight builds on; this release moves to them.
 
-## 3.1.43.1 · 2026-11-23 · Security
+## Microsoft .NET 10.0.15 base images (2026-11-23) · 2026-11-23 · Security
 
 Security update of the base images.
 

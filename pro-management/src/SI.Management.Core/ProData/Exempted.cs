@@ -77,7 +77,8 @@ SELECT CASE WHEN COL_LENGTH('sidata.Finding', 'ExemptionId') IS NOT NULL AND COL
 WITH c AS (
     SELECT TOP (1) col.CollectionId FROM sidata.Collection AS col
     WHERE col.Status = N'Complete' AND col.Kind = N'Detailed'
-      AND ((@CollectionId IS NULL AND col.CollectionId = {PublishedRun.DetailedId}) OR CONVERT(nvarchar(64), col.CollectionId) = @CollectionId)
+      AND ((@CollectionId IS NULL AND col.CollectionId = {PublishedRun.DetailedId})
+           OR (CONVERT(nvarchar(64), col.CollectionId) = @CollectionId AND {PublishedRun.ReadableCollection}))
     ORDER BY col.CollectionTime DESC
 )
 SELECT COUNT_BIG(*) AS N

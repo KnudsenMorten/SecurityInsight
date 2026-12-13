@@ -188,7 +188,7 @@ Describe 'setup\Set-SICustomerManagedKeys.ps1 -- the cut-over of an existing ins
 Describe 'the guided install: an option, off by default' {
     BeforeAll {
         . (Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1')
-        $proLib = Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallPro.ps1'; if (Test-Path $proLib) { . $proLib }
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1'); $proLib = Get-SIProPartPath -Root $script:SIRoot -Name 'install.pro'; if ($proLib) { . $proLib }
         $script:Spec = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\install-parameters.json')) | ConvertFrom-Json
     }
     It 'the default plan has no key step; chosen, it comes after the updater and before support access' {

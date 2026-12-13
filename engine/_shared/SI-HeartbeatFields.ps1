@@ -462,7 +462,7 @@ $script:SIHeartbeatFields = @{
     # the report families of each security domain (Attack_Paths_* reports cross domains -- they are Counts.attackPaths)
     DomainPrefixes   = [ordered]@{ endpoint = @('Device_', 'Endpoint_'); identity = @('Identity_'); azure = @('Azure_'); publicip = @('PublicIP_') }
     # the customer-action codes of data-model/errors.locked.json this file can raise
-    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; WakeRightsFinding = 'si-upd-0811'; WakeJobChanged = 'si-upd-0812'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
+    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; WakeRightsFinding = 'si-upd-0811'; WakeJobChanged = 'si-upd-0812'; VaultForeignRoles = 'si-upd-0813'; PostRollDbInitPending = 'si-upd-0814'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
                           AzurePermission = 'si-perm-1003'; ScoresPermission = 'si-perm-1004'; MailUnrestricted = 'si-mail-1101'; MailNotGranted = 'si-mail-1102'; MailNotVerified = 'si-mail-1103'
                           # #732: the pipeline runner (caj-si-flow) has no timer -- the pipeline never starts by itself
                           FlowRunnerNotScheduled = 'si-flow-1201'
@@ -1403,11 +1403,14 @@ IF OBJECT_ID(N'cfg.JobFlow') IS NOT NULL
     INSERT @r (K, Name, Txt) SELECT TOP (1) N'def', Mode, DefinitionJson FROM cfg.JobFlow WHERE FlowId = N'daily';
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState
-    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'RgOwnerTag', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing');
+    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'RgOwnerTag', N'VaultForeignRoles', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing');
 -- d9d532f5: the updater's read-back of the wake queues (si-upd-0811) and its check of the receiver (si-upd-0812) -- kept where
 -- the engine may not write (cfg.UpdaterWakeState), only rows the updater wrote
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.UpdaterWakeState WHERE Name IN (N'UpdaterWakeRights', N'UpdaterWakeDrift') AND UpdatedBy = N'caj-si-updater';
+-- 3.1.92: the post-roll run's database setup still pending for the installed release (si-upd-0814) -- the updater's own rows
+IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', N'UpdaterWake.' + Name, UpdatedAt, Value FROM cfg.UpdaterWakeState WHERE Name IN (N'DbJobPostRoll', N'UpdaterRelease') AND UpdatedBy = N'caj-si-updater';
 -- B-L3: when the table was made (a record missing a day after that is raised, never silence)
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', N'UpdaterWakeTable', o.create_date, N'' FROM sys.objects AS o WHERE o.object_id = OBJECT_ID(N'cfg.UpdaterWakeState');
@@ -3615,6 +3618,12 @@ function Get-SIHeartbeatWarnings {
                         setup\_shared\SI-UpdaterWakeSetup.ps1); since = when first found
           si-upd-0812   d9d532f5: the receiver caj-si-updater-wake differed from the updater's image / command or from what
                         SecurityInsight writes, and was written back (cfg.UpdaterWakeState 'UpdaterWakeDrift' state changed, within 3 days)
+          si-upd-0813   #1025b: an application other than SecurityInsight's own identities holds a role that can change the
+                        install vault's secrets (cfg.InstallState 'VaultForeignRoles' state found, checked by the update within 3 days;
+                        setup\_shared\SI-SecurityBaseline.ps1 Invoke-SIVaultForeignRoleCheck) -- a warning only; since = when first found
+          si-upd-0814   3.1.92: the post-roll run's database setup has not run in the installed release's own code yet
+                        (cfg.UpdaterWakeState 'DbJobPostRoll' state pending for the version 'UpdaterRelease' records -- the updater
+                        retries it on its next run); since = when that release first became pending
           si-upd-0806   2026-10-23: an update has waited more than 24 hours for a pipeline run to end (cfg.InstallState
                         'UpdateState' waits.since, the updater's run gate) -- a warning only; since = when it began to wait
           si-flow-1202  2026-10-25: a scheduled collection found a pipeline run going and skipped or waited (cfg.InstallState
@@ -3714,6 +3723,19 @@ function Get-SIHeartbeatWarnings {
         $wdAt = ConvertTo-SIHeartbeatTime $(if ($wkd.PSObject.Properties['checkedUtc']) { $wkd.checkedUtc } else { $null })
         if ($wdAt -and ($NowUtc - $wdAt).TotalDays -le 3) { & $add $c.WarningCodes.WakeJobChanged $(if ($wkd.PSObject.Properties['sinceUtc'] -and $wkd.sinceUtc) { $wkd.sinceUtc } else { $wdAt }) }
     }
+    # 3.1.92: the post-roll run's database setup did not run in the release's own code yet (cfg.UpdaterWakeState
+    # 'DbJobPostRoll' state pending -- the updater's own row, the engine may not write it) for the release the updater recorded
+    # as installed ('UpdaterRelease'; none recorded = raised, never silence); held until the updater's retry reads back (si-upd-0814);
+    # since = when that release first became pending
+    $prd = & $json (& $stateRow 'UpdaterWake.DbJobPostRoll')
+    if ($prd -and "$($prd.state)" -eq 'pending') {
+        $rel = & $json (& $stateRow 'UpdaterWake.UpdaterRelease')
+        $relVer = if ($rel -and $rel.PSObject.Properties['version']) { "$($rel.version)".Trim() } else { '' }
+        if (-not $relVer -or $relVer -eq "$($prd.version)".Trim()) {
+            $prSince = ConvertTo-SIHeartbeatTime $(if ($prd.PSObject.Properties['since'] -and $prd.since) { $prd.since } elseif ($prd.PSObject.Properties['at']) { $prd.at } else { $null })
+            & $add $c.WarningCodes.PostRollDbInitPending $(if ($prSince -and $prSince -le $NowUtc) { $prSince } else { $NowUtc })
+        }
+    }
     # the secure hand-over (kv-403)
     $h = & $stateRow 'SecretHandover'; $ho = & $json $h
     if ($ho -and "$($ho.state)" -eq 'missing') {
@@ -3725,6 +3747,13 @@ function Get-SIHeartbeatWarnings {
     if ($roto -and "$($roto.state)" -eq 'missing') {
         $rotAt = ConvertTo-SIHeartbeatTime $(if ($roto.PSObject.Properties['checkedUtc']) { $roto.checkedUtc } else { $null })
         if ($rotAt -and ($NowUtc - $rotAt).TotalDays -le [double]$c.RgOwnerTagRecordDays -and ($NowUtc - $rotAt).TotalHours -ge -1) { & $add $c.WarningCodes.RgOwnerTagMissing $(if ($roto.PSObject.Properties['sinceUtc'] -and $roto.sinceUtc) { $roto.sinceUtc } else { $rotAt }) }
+    }
+    # #1025b: an application other than SI's own identities can change the install vault's secrets (the updater's record,
+    # checked within 3 days) -- a warning only; since = when it was first found
+    $vfr = & $stateRow 'VaultForeignRoles'; $vfro = & $json $vfr
+    if ($vfro -and "$($vfro.state)" -eq 'found') {
+        $vfrAt = ConvertTo-SIHeartbeatTime $(if ($vfro.PSObject.Properties['checkedUtc']) { $vfro.checkedUtc } else { $null })
+        if ($vfrAt -and ($NowUtc - $vfrAt).TotalDays -le 3 -and ($NowUtc - $vfrAt).TotalHours -ge -1) { & $add $c.WarningCodes.VaultForeignRoles $(if ($vfro.PSObject.Properties['sinceUtc'] -and $vfro.sinceUtc) { $vfro.sinceUtc } else { $vfrAt }) }
     }
     # the updater's database rights
     $u = & $stateRow 'UpdateState'; $uo = & $json $u

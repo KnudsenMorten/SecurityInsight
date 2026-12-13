@@ -1600,7 +1600,8 @@ function Invoke-SIUpdateSnowDataOut {
     if (-not (Get-Command -Name Invoke-SISnowDataOutConnectorOn -ErrorAction SilentlyContinue)) { return }
     try {
         # the engine's own reading of a connector row (which connector data out used before), when this tree carries it
-        $connLib = Join-Path (Split-Path -Parent $PSScriptRoot) 'engine/asset-cmdb/_shared/SI-Connector.ps1'
+        if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'engine', '_shared', 'SI-ProParts.ps1')) }   # PUB-6: the ONE seam
+        $connLib = Join-SIProPartPath -Root (Split-Path -Parent $PSScriptRoot) -Name 'cmdb.connector'
         if (-not (Get-Command -Name ConvertFrom-SIConnectorRow -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $connLib)) { try { . $connLib } catch { } }
         $envOr = { param($n) $v = [Environment]::GetEnvironmentVariable($n); if ("$v".Trim()) { "$v".Trim() } else { '' } }
         $gv = { param($n) if ($globals.ContainsKey($n) -and "$($globals[$n])".Trim()) { "$($globals[$n])".Trim() } else { '' } }

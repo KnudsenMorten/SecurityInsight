@@ -24,6 +24,14 @@
 
 $script:SIUpdaterWebGraph = @{ GraphAppId = '00000003-0000-0000-c000-000000000000'; ReadBackTries = 4 }
 
+# framework SEC-CHANGE-1 point 3: the removal check (setup\_shared\SI-RightRemoval.ps1) -- the image carries it under /si, a
+# checkout three folders up; not found = every list permission is kept (said per permission), never removed unchecked
+if (-not (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue)) {
+    foreach ($siRrPath in @([IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'setup', '_shared', 'SI-RightRemoval.ps1'), '/si/setup/_shared/SI-RightRemoval.ps1')) {
+        if (Test-Path -LiteralPath $siRrPath) { . $siRrPath; break }
+    }
+}
+
 function Get-SIUpdaterWebGraphRemovalDue {
     <# PURE. Whether the web identity's Graph roles and the Access__GraphLookup setting are taken off on this release:
        NOT in 3.1.82 (expand-then-contract, Invardia 2026-12-05) -- 3.1.83 decides it from the heartbeat's scoped-read field. #>
@@ -115,7 +123,9 @@ function Remove-SIUpdaterWebGraphRoles {
         Never throws; a read that fails is "not checked", never "clean".
     #>
     param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$PrincipalId, [string]$IdentityName = 'id-si-web',
-          [string]$InstallName = '', [scriptblock]$Sleep, [int]$ReadBackTries = $script:SIUpdaterWebGraph.ReadBackTries)
+          [string]$InstallName = '', [scriptblock]$Sleep, [int]$ReadBackTries = $script:SIUpdaterWebGraph.ReadBackTries,
+          # the approved list to decide a removal by (SEC-CHANGE-1 point 3; default the shipped one; a test seam)
+          $RightsList = '__shipped__')
     $lines = [System.Collections.Generic.List[string]]::new(); $support = [System.Collections.Generic.List[string]]::new()
     $removed = [System.Collections.Generic.List[string]]::new(); $left = [System.Collections.Generic.List[string]]::new()
     $where = if ("$InstallName".Trim()) { (' of the install {0}' -f "$InstallName".Trim()) } else { '' }
@@ -131,8 +141,16 @@ function Remove-SIUpdaterWebGraphRoles {
     }
     if (-not $held.Count) { $lines.Add(('the web identity {0} holds no Microsoft Graph permission (read back) -- the web app makes no Graph call' -f $IdentityName)); return (& $out $true 'clean') }
     $gspId = [string](Get-SIUpdaterWebGraphProp $gsp 'id')
+    $kept = [System.Collections.Generic.List[string]]::new()
     foreach ($h in $held) {
         $gone = $false; $why = ''
+        # framework SEC-CHANGE-1 point 3: a permission that is a row of the approved list (web.graph.*) goes only with its unused
+        # proof recorded (setup\_shared\SI-RightRemoval.ps1) -- else KEPT, one line, and the live-rights read reports it; a
+        # permission the list does not name for the web identity is not gated
+        $dec = if (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) { Get-SIRightRemovalSafeDecision -List $RightsList -Role 'web' -Value ([string]$h.Role) -Resource 'Microsoft Graph' -Identity $IdentityName }
+               else { [pscustomobject]@{ Allowed = $false; Line = ('kept: {0} still holds {1} (Microsoft Graph) -- the removal check (SI-RightRemoval.ps1) is not loaded, so it is not removed (framework SEC-CHANGE-1)' -f $IdentityName, $h.Role) } }
+        if (-not $dec.Allowed) { $kept.Add([string]$h.Role); $lines.Add([string]$dec.Line); continue }
+        if ("$($dec.Line)".Trim()) { $lines.Add([string]$dec.Line) }
         try {
             if (-not $h.Id) { throw 'the assignment has no id' }
             $null = & $Graph 'DELETE' ('https://graph.microsoft.com/v1.0/servicePrincipals/{0}/appRoleAssignedTo/{1}' -f $gspId, $h.Id) $null
@@ -152,7 +170,9 @@ function Remove-SIUpdaterWebGraphRoles {
             $support.Add(('remove the Microsoft Graph application permission {0} from the web identity {1} (service principal {2}){3} -- the web app no longer uses it (PEOPLE-SEARCH-1)' -f $h.Role, $IdentityName, $PrincipalId.ToLowerInvariant(), $where))
         }
     }
-    & $out ($left.Count -eq 0) $(if ($left.Count) { 'partial' } else { 'removed' })
+    $r = & $out ($left.Count -eq 0) $(if ($left.Count) { 'partial' } elseif (-not $removed.Count -and $kept.Count) { 'kept' } else { 'removed' })
+    $r | Add-Member -NotePropertyName Kept -NotePropertyValue $kept.ToArray() -Force
+    $r
 }
 
 function Get-SIUpdaterWebSignInClientId {

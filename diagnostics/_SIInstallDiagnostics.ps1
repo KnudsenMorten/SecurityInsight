@@ -433,7 +433,11 @@ function Invoke-SIInstallCheck {
             $lr = Get-SIDiagLicenceRequest -Json (& $Seams.LicenceState $Target.KeyVaultName)
             $res.LicenceRequest = $lr
             & $say ('  {0}; last check {1}' -f $lr.Summary, $(if ($lr.LastCheckUtc) { ([datetime]$lr.LastCheckUtc).ToString('yyyy-MM-dd HH:mm') + 'Z' } else { 'never' })) $(if ($lr.Status -eq 'rejected') { 'Red' } elseif ($lr.LastError) { 'Yellow' } else { '' })
-            if ($lr.Status -eq 'rejected') { $findings.Add((New-SIDiagFinding -Area 'licence' -Text ('Invardia REJECTED this install''s licence request{0} -- contact Invardia, then run setup/Request-SILicense.ps1 -Force' -f $(if ($lr.Reason) { ": $($lr.Reason)" } else { '' })))) }
+            if ($lr.Status -eq 'rejected') {
+                # PUB-6: the Pro licence tool is named through the ONE seam (engine\_shared\SI-ProParts.ps1)
+                if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIDiagRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }
+                $findings.Add((New-SIDiagFinding -Area 'licence' -Text ('Invardia REJECTED this install''s licence request{0} -- contact Invardia, then run {1} -Force' -f $(if ($lr.Reason) { ": $($lr.Reason)" } else { '' }), (Get-SIProPartRelative -Name 'licence.request'))))
+            }
             elseif ($lr.LastError) { $notes.Add(('licence request: ' + $lr.LastError)) }
         } catch { $notes.Add(('the licence request state could not be read: {0}' -f $_.Exception.Message)) }
     }

@@ -12,12 +12,13 @@
 
 BeforeDiscovery {
     # the release payload rules are the vendor's (a Community copy does not carry them): this suite runs where they ship
-    $script:HasRules = Test-Path -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'setup\_shared\SI-ReleasePayload.ps1')
+    . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the ONE seam
+    $script:HasRules = [bool](Get-SIProPartPath -Root (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) -Name 'release.payload')
 }
 
 BeforeAll {
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-    $rp = Join-Path $script:Root 'setup\_shared\SI-ReleasePayload.ps1'; if (Test-Path -LiteralPath $rp) { . $rp }
+    . (Join-Path $script:Root 'engine\_shared\SI-ProParts.ps1'); $rp = Get-SIProPartPath -Root $script:Root -Name 'release.payload'; if ($rp) { . $rp }
     . (Join-Path $script:Root 'setup\_shared\SI-AcrBuild.ps1')
     $v = (Get-Content -Raw -LiteralPath (Join-Path $script:Root 'VERSION')).Trim()
     $web = 'pro-management/src/SI.Management.Web'

@@ -227,286 +227,52 @@ Describe 'the free version has the database and the web app (owner 2026-10-18, #
 
 Describe 'no free file loads a Pro file' {
 
-    It 'no PowerShell file outside the Pro paths references one in code (comments do not count)' {
-        # Terms: a Pro FILE by its file name; a Pro FOLDER by its name when that name is distinctive
-        # (asset-correlation, ...). A folder named with a plain word -- container/updater -- is matched by its
-        # last TWO segments, both separators: the bare word "updater" is in banner text and comments all
-        # over the free code (2026-09-30), and matching it would bury the real signal.
+    BeforeAll {
+        # THE TERMS a free file must not name in code (framework PUB-6 point 3: "free code names a Pro FILE in CODE"):
+        #   * a Pro FILE by its file name;
+        #   * a Pro FOLDER by its PATH: '<parent>/<name>' and '<name>/' (either separator), and its bare name only where a path
+        #     is built on that line (Combine( / Join-Path) -- the bare name of a paid engine folder (asset-cmdb) is also its
+        #     JOB and engine label (caj-si-asset-cmdb-sql, a telemetry id), which names no file. Each file of the folders free
+        #     code is most tempted to load (engine/asset-cmdb, vendor/) is a term of its own as well;
+        #   * a plain-named folder (container/updater, release) by its last TWO segments / as a top-level path ('release/'),
+        #     both separators: the bare word is in banner text and comments all over the free code (2026-09-30);
+        #   * a vendor-only test FIXTURE folder (tests/fixtures/view-context) as its path, never by its bare name;
+        #   * the top-level vendor/ (VENDOR-ONLY-PART-1) by its files' names: 'vendor/' as a path would also match the
+        #     vendored helpers both editions run (engine/_shared/vendor/...).
         # Docs are skipped -- a dangling doc link cannot break a run.
-        $terms = @($script:ProExclude | Where-Object { $_ -notlike '*.md' } | ForEach-Object {
-            $leaf = Split-Path -Leaf $_
-            # a vendor-only test FIXTURE folder is named after what it tests (tests/fixtures/view-context: the view context's fixtures):
-            # matched as its path, never by its bare name -- the free code names that phase ('view-context') as text
-            if ($_ -like 'tests/fixtures/*' -and $leaf -notmatch '\.') { 'fixtures/' + $leaf; 'fixtures\' + $leaf }
-            elseif ($leaf -match '[-.]') { $leaf }
-            else {
-                $parts = @($_ -split '[\\/]' | Where-Object { $_ })
-                # a top-level folder with a plain name (release) is matched as a path: 'release/' or 'release\'
-                $two = if ($parts.Count -ge 2) { $parts[-2] + '/' + $parts[-1] } else { $leaf + '/' }
-                $two; $two.Replace('/', '\')
+        $script:Terms = New-Object System.Collections.Generic.List[string]
+        $script:FolderNames = New-Object System.Collections.Generic.List[string]
+        foreach ($x in @($script:ProExclude | Where-Object { $_ -notlike '*.md' })) {
+            $leaf = Split-Path -Leaf $x
+            $parts = @($x -split '[\\/]' | Where-Object { $_ })
+            $isDir = Test-Path -LiteralPath (Join-Path $script:SIRoot $x) -PathType Container
+            if ($x -like 'tests/fixtures/*' -and $leaf -notmatch '\.') { $script:Terms.Add('fixtures/' + $leaf); $script:Terms.Add('fixtures\' + $leaf) }
+            elseif ($x -eq 'vendor') { foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'vendor') -Recurse -File -ErrorAction SilentlyContinue)) { $script:Terms.Add($f.Name) } }
+            elseif ($isDir -and $leaf -match '-') {
+                if ($parts.Count -ge 2) { $script:Terms.Add($parts[-2] + '/' + $leaf); $script:Terms.Add($parts[-2] + '\' + $leaf) }
+                $script:Terms.Add($leaf + '/'); $script:Terms.Add($leaf + '\'); $script:FolderNames.Add($leaf)
             }
-        })
+            elseif ($leaf -match '[-.]') { $script:Terms.Add($leaf) }
+            else {
+                $two = if ($parts.Count -ge 2) { $parts[-2] + '/' + $parts[-1] } else { $leaf + '/' }
+                $script:Terms.Add($two); $script:Terms.Add($two.Replace('/', '\'))
+            }
+        }
         # 3.1.73: engine/asset-cmdb is ONE folder entry; each of its files stays a term of its own, as when it was listed file by file
-        $terms = @(@($terms) + @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'engine\asset-cmdb') -Recurse -File -Filter '*.ps1' -ErrorAction SilentlyContinue | ForEach-Object Name) | Sort-Object -Unique)
-        $skipDirs ='[\\/](internal|logs|output|staging|bin|obj|node_modules)[\\/]'
-        # Free TESTS that check a Pro file only where it exists (Test-Path, then skip). Named one by one:
-        # a free ENGINE is never allowed here -- it would have to run without the file.
-        $guarded = @(
-            'tests\pester\SIv3-LegacyAliasContract.Tests.ps1|asset-correlation'
-            # the job size (#509) names the Pro job caj-si-asset-cmdb-sql to size it when it exists -- a JOB name, never a load of the folder
-            'setup\_shared\SI-JobSizing.ps1|asset-cmdb'
-            # #685: the update creates the Pro jobs a newer version needs (caj-si-verification) through the Pro worker, loaded
-            # only after Test-Path finds it -- the Community copy has neither the worker nor the jobs
-            'setup\Invoke-SIContainerUpdate.ps1|SI-MissingJobs.ps1'
-            # #903: the update's ServiceNow data-out step reads a connector row with the engine's own rule (SI-Connector.ps1), loaded
-            # only after Test-Path finds it -- the Community copy has no connectors and the step returns before it
-            'setup\Invoke-SIContainerUpdate.ps1|asset-cmdb'
-            # #681: the private-networking cut-over loads the Support app's database access only after it finds the file (Pro)
-            'setup\Set-SIPrivateNetworking.ps1|SI-SupportAppDatabase.ps1'
-            # framework SEC-08: the database setup job loads the Support app's database access only after Test-Path finds it (Pro)
-            'setup\_shared\SI-DbInitJob.ps1|SI-SupportAppDatabase.ps1'
-            # #681: the private-networking option's no-module check reads the Pro support SQL job files only where they exist
-            'tests\pester\SIv3-PrivateNetwork.Tests.ps1|SI-SupportSqlJob.ps1'
-            'tests\pester\SIv3-PrivateNetwork.Tests.ps1|Invoke-SISupportSqlAccessJob.ps1'
-            'tests\pester\SIv3-JobSizing.Tests.ps1|asset-cmdb'
-            # #756: the size settings' catalog entries are checked only after Test-Path finds the Pro settings catalog (skipped without it)
-            'tests\pester\SIv3-JobSizing.Tests.ps1|settings.catalog.locked.json'
-            'tests\pester\SIv3-SqlTier.Tests.ps1|settings.catalog.locked.json'
-            'tests\pester\SIv3-ShippedHelpersContract.Tests.ps1|Measure-SICmdbMatchRate.ps1'
-            'tests\pester\SIv3-IngestTargetPin.Tests.ps1|asset-properties'
-            'tests\pester\SIv3-LogIngestRest.Tests.ps1|asset-properties'   # the wiring check reads the Pro ingest file only after Test-Path finds it
-            'tests\pester\SIv3-DataFixes.Tests.ps1|asset-properties'       # the parts hand-over tests load the Pro publisher only after Test-Path finds it (skipped without it)
-            # #692: the report-structure block loads the report certification only after Test-Path finds it (skipped, saying why, without it)
-            'tests\pester\SIv3-ReportOutputContract.Tests.ps1|report-certification'
-            'tests\pester\SIv3-SocAttackPaths.Tests.ps1|report-certification'   # the spec case runs only after Test-Path finds the folder (skipped without it)
-            # the staged template pack's signed manifest is verified with the Pro update verifier, loaded only after Test-Path finds it
-            'engine\pro-settings\SI-TemplatePacks.ps1|SI-InvardiaUpdate.ps1'
-            # the install launcher checks the release of the ring with the update verifier in BOTH editions (framework
-            # PRO-COMMUNITY-SAME, SI #1207): the published copies carry it embedded, and a repository copy loads it only after it
-            # finds the file next to it (moot once the verifier ships in the Community edition)
-            'setup\Install-SecurityInsight.Launcher.ps1|SI-InvardiaUpdate.ps1'
-            # stop-the-run-then-update reads the version the ring serves with the Pro update client only after Test-Path finds it;
-            # the Community copy says "this copy carries no Invardia update client" and goes on
-            'setup\Stop-SIRunAndUpdate.ps1|SI-InvardiaUpdate.ps1'
-            'tests\pester\SIv3-SqlTier.Tests.ps1|SI-UpdaterInvardia.ps1'        # #756: the Invardia update path is read only after Test-Path finds it (skipped without it)
-            'tests\pester\SIv3-StepFailureCause.Tests.ps1|asset-correlation'     # a job NAME in fixture log lines -- a label, never loaded
-            'tests\pester\SIv3-NoScriptSigningClaims.Tests.ps1|release\'         # the published product pages are read only after Test-Path finds the folder
-            # the data sync's step NAME 'view-context' (a label in its step list) -- the Pro test fixture folder tests\fixtures\view-context is never loaded
-            'engine\pro-data\_shared\SI-DataSync.ps1|view-context'
-            # The container parity test NAMES Pro engines only to assert they have no launcher config of their own.
-            'tests\pester\SIv3-ContainerParity.Tests.ps1|asset-correlation'
-            'tests\pester\SIv3-ContainerParity.Tests.ps1|asset-cmdb'
-            # #350: the updater loads the Pro web app roll only after Test-Path finds it (the Community image has no web app)
-            'container\updater\Start-SIUpdater.ps1|SI-UpdaterWebApp.ps1'
-            # #350 (c): the self-update test checks that the Pro web app roll builds through the build-context helper only
-            # after Test-Path finds it
-            'tests\pester\SIv3-UpdaterSelf.Tests.ps1|SI-UpdaterWebApp.ps1'
-            # the web app move's heartbeat wiring check reads the Pro heartbeat job only after Test-Path finds it (skipped without it)
-            'tests\pester\SIv3-UpdaterWebAppName.Tests.ps1|engine\heartbeat'
-            # #352: the updater loads its Pro database step only after Test-Path finds it, and its installer offers the Pro
-            # database rights (Grant-SIUpdaterDatabase.ps1) only after Test-Path finds that script -- the Community copy has neither.
-            'container\updater\Start-SIUpdater.ps1|SI-UpdaterDatabase.ps1'
-            'setup\Install-SIUpdaterJob.ps1|Grant-SIUpdaterDatabase.ps1'
-            # the secret hand-over (Pro web app -> updater): the updater and its installer load it only after Test-Path finds it
-            'container\updater\Start-SIUpdater.ps1|SI-UpdaterSecretHandover.ps1'
-            'setup\Install-SIUpdaterJob.ps1|SI-UpdaterSecretHandover.ps1'
-            # #429: the asset tagging job records its run as a connector only after Test-Path finds the Pro connector helper
-            'engine\asset-tagging\Invoke-SIAssetTaggingJob.ps1|asset-cmdb'
-            # V3-DATA-MODEL 2.12: the data-out writer (free: the CI build writes the CI workbook through it) records its runs as
-            # a connector, and sends a ServiceNow hand-off, only after Test-Path finds the Pro connector / ServiceNow helpers
-            'engine\data-out\SI-DataOut.ps1|asset-cmdb'
-            # ...and NAMES the Pro script setup\Set-SIServiceNowCredential.ps1 only in the reason it returns on that Pro-only path
-            # (reached only after Test-Path found the Pro ServiceNow helpers) -- a text for the admin, never loaded.
-            'engine\data-out\SI-DataOut.ps1|Set-SIServiceNowCredential.ps1'
-            # the CI graph (free) reads the service model from the CMDB engine only after File.Exists finds it -- an install
-            # without that engine gives no model (said once, never fatal)
-            'engine\data-model\SI-CiGraph.ps1|asset-cmdb'
-            # the fast-gate suite checks the Pro CI build suite's scale tag only where Test-Path finds that suite
-            'tests\pester\SIv3-FastGate.Tests.ps1|SIv3-CiBuildSql.Tests.ps1'
-            # 2026-12-11 (#1637): the fast-gate suite names the Pro inventory suites as selection-map labels, and checks they
-            # exist only in a copy that carries Pro suites (the Community copy carries none) -- never loaded
-            'tests\pester\SIv3-FastGate.Tests.ps1|SIv3-ConfigJournal.Tests.ps1'
-            'tests\pester\SIv3-FastGate.Tests.ps1|SIv3-EngineSqlLeastPriv.Tests.ps1'
-        )
-        # Container hosting (#170) NAMES the Pro engines to host them where they exist -- it never loads one.
-        # Bootstrap adds a Pro job only after Test-Path finds the engine folder, and the entrypoint dispatches
-        # only a job that exists; in the Community copy neither ever happens. Infrastructure, not an engine.
-        foreach ($f in 'Bootstrap-ContainerAppJob.ps1', 'container\Start-SIInContainer.ps1', 'container\_shared\SI-ContainerConfig.ps1', 'tests\pester\SIv3-ContainerConfig.Tests.ps1') {
-            foreach ($e in 'asset-correlation', 'asset-properties', 'asset-cmdb') { $guarded += "$f|$e" }
-            # the verification service (V3-DATA-MODEL 2.11): the dispatch NAMES its script; the entrypoint hosts only a job that exists
-            $guarded += "$f|engine/verification"
-            # #718: the hourly status report job -- the same: named to host it where it exists, added only after Test-Path
-            $guarded += "$f|engine/heartbeat"
+        foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'engine\asset-cmdb') -Recurse -File -Filter '*.ps1' -ErrorAction SilentlyContinue)) { $script:Terms.Add($f.Name) }
+        $script:Terms = @($script:Terms | Sort-Object -Unique)
+
+        # THE ALLOW-LIST (PUB-6 v2 point 3: at most 5 entries, each with its reason). An entry is a FILE: what it names of the
+        # Pro paths is DATA or Test-Path-guarded, never a load. Everything else uses the ONE seam (engine\_shared\SI-ProParts.ps1).
+        $script:Allowed = [ordered]@{
+            'engine\_shared\SI-ProParts.ps1'              = 'THE seam: the one table of every Pro part free code uses (data); Get-SIProPartPath is the Test-Path guard, nothing is loaded here'
+            'engine\close-loop\_shared\SI-VulnRelease.ps1' = 'data: the audit target text ''release/<run id>'' of a held release -- names no file, never the release kit'
+            'tests\pester\SIv3-FastGate.Tests.ps1'         = 'data: names Pro suites as labels of the gate''s selection map, and reads them only where Test-Path finds them'
         }
-        # The licence setter (#173) is Pro tooling. Unattended setup calls it only after Test-Path finds it and
-        # says so when it does not; the free licence test checks it only where it exists.
-        # The missing-table test (#221) checks the Pro readers' wiring only where they exist (Test-Path, then skip).
-        foreach ($e in 'asset-correlation', 'asset-cmdb') { $guarded += "tests\pester\SIv3-KqlError.Tests.ps1|$e" }
-        $guarded += 'Setup-SecurityInsight-Unattended.ps1|Set-SILicense.ps1'
-        # #509: the update's job sizing NAMES the CI build job (caj-si-asset-correlation) to size it where it exists -- it
-        # sizes only jobs the install has, and never loads the engine; its test names it the same way.
-        $guarded += 'setup\_shared\SI-JobSizing.ps1|asset-correlation'
-        $guarded += 'tests\pester\SIv3-JobSizing.Tests.ps1|asset-correlation'
-        # the run-limit test NAMES a job that is no step of the pipeline, to show it is left alone (a label, never loaded)
-        $guarded += 'tests\pester\SIv3-JobSizing.Tests.ps1|asset-properties'
-        # #269: the daily job flow is FREE; the flow test NAMES Pro jobs as steps (labels, never loaded). The RUNNER is no
-        # longer allowed here (env 4 Community install, 2026-10-28): it opens the database through the settings layer both
-        # editions ship -- a Pro file named in it would put a Community install's runs, lock and queue back on the blob store.
-        foreach ($e in 'asset-correlation', 'asset-properties', 'asset-cmdb') { $guarded += "tests\pester\SIv3-JobFlow.Tests.ps1|$e" }
-        # the self-healing test NAMES Pro jobs as steps of the pipeline and as jobs whose run limit is raised (labels, never loaded)
-        foreach ($e in 'asset-correlation', 'asset-cmdb') { $guarded += "tests\pester\SIv3-RunLimitSelfHeal.Tests.ps1|$e" }
-        # #306: the pipeline test NAMES Pro jobs as steps of the Correlate / Deliver stages (labels, never loaded)
-        foreach ($e in 'asset-correlation', 'asset-properties', 'asset-cmdb') { $guarded += "tests\pester\SIv3-Pipeline.Tests.ps1|$e" }
-        # #528: the stages test NAMES Pro jobs as pipeline steps (labels, never loaded) and reads the web app's JobFlow.cs as
-        # text to prove it carries the same default layout (never loaded)
-        foreach ($e in 'asset-correlation', 'asset-cmdb') { $guarded += "tests\pester\SIv3-PipelineStages.Tests.ps1|$e" }
-        # the flow switch test's fake job list NAMES a Pro job (caj-si-asset-correlation) -- a label, never loaded
-        $guarded += 'tests\pester\SIv3-JobFlowSetup.Tests.ps1|asset-correlation'
-        # v3: the Risk Analysis CI-context test NAMES the CI-building job as a pipeline step (a label in test data, never loaded)
-        $guarded += 'tests\pester\SIv3-RaCiContext.Tests.ps1|asset-correlation'
-        # The guided install loads its Pro steps only after Test-Path finds them.
-        # the free install's updater step asks only whether the package carries the update client (Test-Path, never loaded)
-        $guarded += 'setup\_shared\SI-GuidedInstallData.ps1|SI-UpdaterInvardia.ps1'
-        $guarded += 'setup\Install-SecurityInsight.ps1|SI-GuidedInstallPro.ps1'
-        # #412: the profilers' full asset-metadata level loads the Pro publisher only after Test-Path finds it (and the Pro
-        # licence allows it); the Community copy stays at the security level -- the source queries unchanged -- and says so.
-        $guarded += 'engine\asset-profiling\shared\SI-FullAssetProperties.ps1|asset-properties'
-        # ...and the job flow NAMES the retired asset-properties job (a step a stored pipeline loses) -- a label, never loaded.
-        $guarded += 'engine\_shared\SI-JobFlow.ps1|asset-properties'
-        # the retired-job test checks the guided install's Pro job list only after Test-Path finds it
-        $guarded += 'tests\pester\SIv3-JobFlow.Tests.ps1|SI-GuidedInstallPro.ps1'
-        # The telemetry contract NAMES every job id, the Pro ones included ('si-asset-properties') -- a label in a
-        # closed list, never a path that is loaded.
-        $guarded += 'engine\_shared\SI-Telemetry.ps1|asset-properties'
-        $guarded += 'tests\pester\SIv3-ErrorClass.Tests.ps1|asset-properties'
-        # The telemetry sender maps an engine NAME to its job id ('asset-cmdb' -> 'si-cmdb') -- labels, never a path loaded.
-        foreach ($e in 'asset-correlation', 'asset-properties', 'asset-cmdb') { $guarded += "engine\_shared\SI-TelemetrySend.ps1|$e" }
-        $guarded += 'tests\pester\SIv3-LicenseInstall.Tests.ps1|Set-SILicense.ps1'
-        # #239: the licence request client installs through Set-SILicense.ps1 only after Test-Path finds it (a Community copy
-        # reports that it cannot install), and names Request-SILicense.ps1 only in what it tells the admin to run.
-        $guarded += 'engine\_shared\SI-LicenceRequest.ps1|Set-SILicense.ps1'
-        $guarded += 'engine\_shared\SI-LicenceRequest.ps1|Request-SILicense.ps1'
-        $guarded += 'diagnostics\_SIInstallDiagnostics.ps1|Request-SILicense.ps1'
-        $guarded += 'tests\pester\SIv3-LicenceRequest.Tests.ps1|Set-SILicense.ps1'
-        # ...and NAMES Request-SILicense.ps1 in a Describe title (the nested-script case it reproduces) -- a label, never loaded.
-        $guarded += 'tests\pester\SIv3-LicenceRequest.Tests.ps1|Request-SILicense.ps1'
-        # The rule-override test's SQL CMDB connector block runs only where Test-Path finds the Pro connector (skipped in a
-        # Community copy); the free precedence blocks run everywhere.
-        foreach ($e in 'asset-cmdb') { $guarded += "tests\pester\SIv3-CmdbRuleOverride.Tests.ps1|$e" }
-        # The storage test checks the Pro guided install only where Test-Path finds it.
-        $guarded += 'tests\pester\SIv3-StorageSharedKeyOff.Tests.ps1|SI-GuidedInstallPro.ps1'
-        # #681 / #683: the option tests load the Pro install steps / read them only after Test-Path finds them
-        $guarded += 'tests\pester\SIv3-PrivateNetwork.Tests.ps1|SI-GuidedInstallPro.ps1'
-        $guarded += 'tests\pester\SIv3-CustomerKeys.Tests.ps1|SI-GuidedInstallPro.ps1'
-        # The upgrade test names SI's retired feed tools only to assert they are gone (2026-10-06).
-        $guarded += 'tests\pester\SIv3-ProUpgrade.Tests.ps1|Publish-SISourceArchive.ps1'
-        $guarded += 'tests\pester\SIv3-ProUpgrade.Tests.ps1|Update-SISourceAccess.ps1'
-        # #240: updates from Invardia are Pro. The updater loads its Invardia hook only after Test-Path finds it (and only when
-        # SI_UPDATER_SOURCE is invardia), its installer refuses -Source invardia when Test-Path does not find it, and the
-        # health check reads the update state only after Test-Path finds the client.
-        $guarded += 'container\updater\Start-SIUpdater.ps1|SI-UpdaterInvardia.ps1'
-        $guarded += 'setup\Install-SIUpdaterJob.ps1|SI-UpdaterInvardia.ps1'
-        $guarded += 'diagnostics\_SIInstallDiagnostics.ps1|SI-InvardiaUpdate.ps1'
-        # 2026-10-06 (SI's own feed retired, Invardia is the only Pro update source): the updater suites test the Invardia hook;
-        # they are PrivateRepo-scoped (# SI-TestScope: PrivateRepo -- never run in a Community copy), and the own-schedule
-        # wiring check that reads the hook is tagged PrivateRepo.
-        $guarded += 'tests\pester\SIv3-Updater.Tests.ps1|SI-UpdaterInvardia.ps1'
-        $guarded += 'tests\pester\SIv3-UpdateChannel.Tests.ps1|SI-UpdaterInvardia.ps1'
-        $guarded += 'tests\pester\SIv3-UpdaterOwnSchedule.Tests.ps1|SI-UpdaterInvardia.ps1'
-        # #275 R2: the CMDB refresh loads the Pro CMDB reader only for source 'pro-cmdb' (a Pro database is configured), and
-        # only after Test-Path finds it -- a Community copy says it is not the Pro package. Never reached without a Pro database.
-        $guarded += 'asset-profiling-providers\generic-cmdb\Refresh-CmdbCache.ps1|asset-cmdb'
-        # ...and names the Pro migration script only in the warning it gives on that Pro-only path.
-        $guarded += 'asset-profiling-providers\generic-cmdb\Refresh-CmdbCache.ps1|Import-SICmdbCsv.ps1'
-        # #643: the report-scope suite checks the Pro vulnerability loop's tier reader only after Test-Path finds it
-        $guarded += 'tests\pester\SIv3-ReportScopeHonest.Tests.ps1|asset-cmdb'
-        # #724 (2): the portal-link suite checks the Pro close-loop and exemption mails only where Test-Path finds them
-        $guarded += 'tests\pester\SIv3-InvardiaPortalLink.Tests.ps1|asset-cmdb'
-        # #725: the workbook-export suite checks the Pro missing-jobs worker and the Pro settings catalog only where Test-Path finds them
-        $guarded += 'tests\pester\SIv3-RaWorkbookExport.Tests.ps1|SI-MissingJobs.ps1'
-        # #755: the retired-v2-scripts suite asserts a retired Pro doc (release\script-docs) is ABSENT, and reads the web app's
-        $guarded += 'tests\pester\SIv3-RetiredV2SetupScripts.Tests.ps1|release\'
-        # ---- 2026-10-18 (#915): engine/asset-cmdb and the governance engines are listed FILE BY FILE (the free data sync
-        # needs four of asset-cmdb's helpers), so each Pro file is a term of its own. The infrastructure and the tests that
-        # name them were already allowed under the folder term; each is named again under the file it names, same reason.
-        foreach ($f in 'Bootstrap-ContainerAppJob.ps1', 'container\_shared\SI-ContainerConfig.ps1', 'tests\pester\SIv3-ContainerConfig.Tests.ps1') {
-            foreach ($e in 'Invoke-SICmdb.ps1', 'Invoke-SIVulnLoop.ps1', 'Invoke-SICmdbSql.ps1', 'Invoke-SICloseLoopMail.ps1') { $guarded += "$f|$e" }
-        }
-        $guarded += 'asset-profiling-providers\generic-cmdb\Refresh-CmdbCache.ps1|SI-CmdbHome.ps1'
-        $guarded += 'engine\asset-tagging\Invoke-SIAssetTaggingJob.ps1|SI-Connector.ps1'
-        $guarded += 'engine\data-model\SI-CiGraph.ps1|SI-ServiceModel.ps1'
-        # #903: ...and the ServiceNow output check (SI-SnowVerify.ps1), loaded the same way, only after Test-Path finds it
-        foreach ($e in 'SI-Connector.ps1', 'SI-SnowImportSet.ps1', 'SI-ServiceNowClient.ps1', 'SI-SnowVerify.ps1') { $guarded += "engine\data-out\SI-DataOut.ps1|$e" }
-        foreach ($e in 'SI-CmdbSqlSync.ps1') { $guarded += "tests\pester\SIv3-CmdbRuleOverride.Tests.ps1|$e" }
-        foreach ($e in 'SI-CloseLoopMail.ps1', 'SI-ExemptionMail.ps1', 'Invoke-SICloseLoopMail.ps1') { $guarded += "tests\pester\SIv3-InvardiaPortalLink.Tests.ps1|$e" }
-        # 2026-11-13: the mail-goes-once suite loads the Pro close-loop and exemption mails only where Test-Path finds them,
-        # and skips their parts otherwise (a Community copy has neither file)
-        # 2026-11-13: the What's new ships suite loads the vendor's release payload rules only where Test-Path finds them
-        $guarded += 'tests\pester\SIv3-WhatsNewShips.Tests.ps1|SI-ReleasePayload.ps1'
-        $guarded += 'tests\pester\SIv3-MailSendOnce.Tests.ps1|asset-cmdb'
-        foreach ($e in 'SI-CloseLoopMail.ps1', 'SI-ExemptionMail.ps1', 'Invoke-SICloseLoopMail.ps1', 'SI-GovernanceMail.ps1') { $guarded += "tests\pester\SIv3-MailSendOnce.Tests.ps1|$e" }
-        $guarded += 'tests\pester\SIv3-KqlError.Tests.ps1|Invoke-SIVulnLoop.ps1'
-        # The close-loop helpers the free data sync, the asset properties and the database setup load SHIP -- since 3.1.73 from
-        # engine\close-loop\_shared (no Pro term), so their loaders need no entry here any more.
-        # #903: the update's ServiceNow data-out step loads the Pro connector rule only after Test-Path finds it (file-by-file term)
-        $guarded += 'setup\Invoke-SIContainerUpdate.ps1|SI-Connector.ps1'
-        # ...a held release's audit target is the text 'release/<run id>', never the release kit folder
-        $guarded += 'engine\close-loop\_shared\SI-VulnRelease.ps1|release/'
-        # The database layer and its setup NAME Pro things without loading them: the settings layer maps container job
-        # names to engine folders (labels) and materialises the CMDB ownership map / service model under their file names
-        # (read only where they exist); the grant catalog lists the Pro files the engine role covers (labels); the data
-        # quality figures label their step 'asset-correlation' (the CI build job's name); the settings import runs the v2.2
-        # CMDB migration and the connector store only after Test-Path finds them; the data tables' setup checks the SQL
-        # CMDB connector's tables only after Test-Path finds its helper.
-        foreach ($e in 'asset-cmdb') { $guarded += "engine\pro-settings\SI-ProSettings.ps1|$e" }
-        foreach ($e in 'cmdb-source-ownership.locked.json', 'service-model.locked.json') { $guarded += "engine\pro-settings\SI-ProConfig.ps1|$e" }
-        foreach ($e in 'asset-cmdb', 'SI-SnowTestPack.ps1', 'New-SIServiceNowTestPack.ps1', 'SI-Connector.ps1') { $guarded += "engine\pro-settings\SI-EngineGrants.ps1|$e" }
-        $guarded += 'engine\pro-data\_shared\SI-DataQuality.ps1|asset-correlation'
-        # 2026-10-27 (#750): the full asset properties (now Community) hold a large change through the SHIPPED release store
-        # engine\close-loop\_shared\SI-VulnRelease.ps1 (3.1.73: no longer under a Pro folder, so no entry here)
-        # ...and verification (now Community) runs the ServiceNow output check only after Test-Path finds it AND the licence
-        # allows 'servicenow-connector' -- the Community copy has neither file
-        foreach ($e in 'asset-cmdb', 'SI-SnowVerify.ps1', 'SI-Connector.ps1') { $guarded += "engine\verification\Invoke-SIVerification.ps1|$e" }
-        # #750 (b): the Community update client tells the Pro package from the Community copy by Pro-only files -- Test-Path on
-        # their names, never loaded (LICENSE-PRO and engine\pro-* ship in both since 2026-10-27, so they no longer tell them apart);
-        # its test builds such trees in TestDrive
-        foreach ($f in 'engine\_shared\SI-CommunityUpdate.ps1', 'tests\pester\SI-UpdateChannelClient.Tests.ps1') {
-            foreach ($e in 'SI-GuidedInstallPro.ps1', 'SI-InvardiaUpdate.ps1', 'Invoke-SICmdb.ps1', 'asset-cmdb') { $guarded += "$f|$e" }
-        }
-        # ...the Community updater suite proves the Community path never loads the Pro Invardia hook (named, Test-Path only)
-        $guarded += 'tests\pester\SIv3-UpdaterCommunity.Tests.ps1|SI-UpdaterInvardia.ps1'
-        # ...and the updater re-states the Pro vulnerable-item hand-off view only where Test-Path finds the Pro file (a
-        # Community install has neither the file nor the view's output: the step returns at once)
-        foreach ($e in 'asset-cmdb', 'SI-VulnItemExtra.ps1') { $guarded += "container\updater\Start-SIUpdater.ps1|$e" }
-        # ...and the Community edition suite runs its licence-record cases only where Test-Path finds the Pro install file
-        $guarded += 'tests\pester\SIv3-CommunityEdition.Tests.ps1|SI-GuidedInstallPro.ps1'
-        # ...and asserts the retired 2.2 hand-over folder (release\handover-2.2.x) is GONE -- named, never loaded
-        $guarded += 'tests\pester\SIv3-CommunityEdition.Tests.ps1|release\'
-        # the Retry-After suite checks the Community publisher's read-back, the launcher build's embedded files and the vendor job
-        # image list only where Test-Path finds them (skipped in a Community copy)
-        foreach ($e in 'Publish-SICommunityRelease.ps1', 'release\', 'vendor-jobs') { $guarded += "tests\pester\SIv3-UpdatesRetryAfter.Tests.ps1|$e" }
-        foreach ($e in 'asset-cmdb', 'SI-Connector.ps1', 'Import-SICmdbCsv.ps1') { $guarded += "setup\Import-SIProSettings.ps1|$e" }
-        foreach ($e in 'asset-cmdb', 'SI-CmdbSqlSync.ps1') { $guarded += "setup\Initialize-SIDataSql.ps1|$e" }
-        # ---- framework PRO-COMMUNITY-SAME (owner 2026-11-11, #1207): the update's missing-jobs repair ships in both editions; its
-        # catalog NAMES the paid engines' jobs and code files as Test-Path conditions (labels, never loaded). The mail job ships too:
-        # it runs the paid department / governance / task mails and the ServiceNow checks only after Test-Path finds them (and the
-        # licence allows them) -- a Community copy has neither file.
-        foreach ($e in 'asset-cmdb', 'Invoke-SIVulnLoop.ps1', 'Invoke-SICmdb.ps1', 'Invoke-SICloseLoopMail.ps1') { $guarded += "setup\_shared\SI-MissingJobs.ps1|$e" }
-        # 3.1.73: the mail outbox (Community) finds SecurityInsight Pro's mail job by Test-Path (Get-SIMailJobProPart) -- named, then run
-        # only where it is; the mail job (engine\close-loop\Invoke-SIMailJob.ps1) runs it instead of its own outbox
-        foreach ($e in 'asset-cmdb', 'Invoke-SICloseLoopMail.ps1') { $guarded += "engine\close-loop\_shared\SI-MailOutbox.ps1|$e" }
-        # ...and the shared install file's engine job list (Get-SIInstallProEngines, both editions) NAMES the paid jobs (asset-cmdb,
-        # asset-cmdb-sql) -- job names, never a load; a package without a paid engine's code ends that job with one line
-        $guarded += 'setup\_shared\SI-GuidedInstallData.ps1|asset-cmdb'
-        # 3.1.82 V1-PARITY-1: asset tagging's run-time v2.2 import check loads the Pro parity check and the connector store only
-        # where Test-Path finds BOTH (no Pro database = no v2.2 import = no check) -- a Community copy skips it
-        foreach ($e in 'asset-cmdb', 'SI-Connector.ps1') { $guarded += "engine\asset-tagging\AssetTagging.ps1|$e" }
-        # 3.1.86 COMMUNITY-IMAGE-PATCH-2: the Community publish dispatch (Get-SICommunityPublishDispatch) NAMES the vendor command a
-        # four-part Community patch is published with, as the text of its Command -- never loaded; the vendor runs it
-        $guarded += 'setup\_shared\SI-ReleaseVersion.ps1|Release-SIImagePatch.ps1'
-        foreach ($e in 'Invoke-SIDepartmentReport.ps1', 'Invoke-SIGovernanceMail.ps1', 'Invoke-SITaskDigest.ps1', 'SI-Connector.ps1', 'SI-SnowVerify.ps1') { $guarded += "engine\asset-cmdb\Invoke-SICloseLoopMail.ps1|$e" }
-        $offenders = New-Object System.Collections.Generic.List[string]
-        # -Include is silently ignored next to -LiteralPath on PS 5.1, so filter on the extension.
+
+        # the scan: every free PowerShell file, its code tokens (comments ignored)
+        $skipDirs = '[\\/](internal|logs|output|staging|bin|obj|node_modules)[\\/]'
+        $script:Hits = New-Object System.Collections.Generic.List[object]
         Get-ChildItem -LiteralPath $script:SIRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' } | ForEach-Object {
             $rel = $_.FullName.Substring($script:SIRoot.Length + 1).Replace('/', '\')
             if (Test-SIExcluded $rel) { return }
@@ -514,6 +280,7 @@ Describe 'no free file loads a Pro file' {
             if ($rel -ieq 'tests\pester\SI-CommunityPayload.Tests.ps1') { return }
             $tokens = $null; $errs = $null
             $null = [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errs)
+            $lines = [IO.File]::ReadAllLines($_.FullName)
             # the stamped Community installer at the root (release\Update-SICommunityInstaller.ps1) carries copies of shipped
             # files as text ($__siLauncherFiles['<path>'] = @{ ...; Text = @'...'@ }): each of those files is scanned at its own
             # path above, and 'the stamped Community installer ships ...' below proves every one is a Community file -- so
@@ -523,15 +290,73 @@ Describe 'no free file loads a Pro file' {
                 if ($t.Kind -eq 'Comment') { continue }
                 if ($isStamped -and $t.Kind -eq 'HereStringLiteral' -and $t.Extent.StartScriptPosition.Line -match "^\`$__siLauncherFiles\['") { continue }
                 if ($t.Kind -notin 'StringLiteral', 'StringExpandable', 'HereStringLiteral', 'HereStringExpandable', 'Generic') { continue }
-                foreach ($term in $terms) {
-                    if ($t.Text.IndexOf($term, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and "$rel|$term" -notin $guarded) {
-                        $offenders.Add(('{0}:{1} -> {2}' -f $rel, $t.Extent.StartLineNumber, $term))
-                    }
+                foreach ($term in $script:Terms) {
+                    if ($t.Text.IndexOf($term, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $script:Hits.Add([pscustomobject]@{ File = $rel; Line = $t.Extent.StartLineNumber; Term = $term }) }
+                }
+                # a Pro folder's bare name where a path is built on that line
+                $val = if ($t.PSObject.Properties['Value']) { [string]$t.Value } else { '' }
+                if ($val -and $script:FolderNames -contains $val) {
+                    $ln = $lines[$t.Extent.StartLineNumber - 1]
+                    if ($ln -match '(?i)Combine\(|Join-Path') { $script:Hits.Add([pscustomobject]@{ File = $rel; Line = $t.Extent.StartLineNumber; Term = $val }) }
                 }
             }
         }
+    }
+
+    It 'no PowerShell file outside the Pro paths references one in code (comments do not count)' {
+        $offenders = @($script:Hits | Where-Object { -not $script:Allowed.Contains($_.File) } | ForEach-Object { '{0}:{1} -> {2}' -f $_.File, $_.Line, $_.Term } | Sort-Object -Unique)
         # joined on one line, so the message names every offender (an array's message shows only the first ten)
-        (@($offenders) -join ' ;; ') | Should -BeNullOrEmpty -Because 'the Community edition does not contain these files'
+        ($offenders -join ' ;; ') | Should -BeNullOrEmpty -Because 'the Community edition does not contain these files -- name a Pro part through engine\_shared\SI-ProParts.ps1 (Get-SIProPartPath / Get-SIProPartRelative)'
+    }
+
+    It 'PUB-6 point 3: the allow-list holds at most 5 entries, each with its reason' {
+        $script:Allowed.Count | Should -BeLessOrEqual 5 -Because 'framework PUB-6 v2 point 3: a short named allow-list, at most 5 entries'
+        foreach ($k in $script:Allowed.Keys) { "$($script:Allowed[$k])".Trim().Length | Should -BeGreaterThan 20 -Because "$k needs its reason" }
+    }
+
+    It 'every allow-list entry is live (a current Pro term, a file that still names it)' {
+        foreach ($k in $script:Allowed.Keys) {
+            Test-Path -LiteralPath (Join-Path $script:SIRoot $k) -PathType Leaf | Should -BeTrue -Because "$k is on the allow-list, so it must exist"
+            Test-SIExcluded $k | Should -BeFalse -Because "$k is free code (a Pro file needs no entry)"
+            @($script:Hits | Where-Object { $_.File -eq $k }).Count | Should -BeGreaterThan 0 -Because "$k names no Pro term any more -- take it off the allow-list"
+        }
+    }
+
+    It 'the ONE seam names only Pro paths, each in this tree, and finds a part only where it is' {
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1')
+        $tbl = Get-SIProPartTable
+        $tbl.Count | Should -BeGreaterThan 10
+        foreach ($k in $tbl.Keys) {
+            $rel = [string]$tbl[$k]
+            Test-SIExcluded $rel | Should -BeTrue -Because "the seam names Pro parts only: $k = $rel"
+            Test-Path -LiteralPath (Join-Path $script:SIRoot $rel) | Should -BeTrue -Because "$k = $rel is in the private tree"
+            Get-SIProPartPath -Root $script:SIRoot -Name $k | Should -Not -BeNullOrEmpty
+        }
+        # a copy without the part (the Community copy): '' -- never a path to a file that is not there
+        Get-SIProPartPath -Root (Join-Path $TestDrive 'community') -Name 'cmdb.connector' | Should -Be ''
+        { Get-SIProPartRelative -Name 'no.such.part' } | Should -Throw -Because 'a typo is never a silent "not there"'
+        (Get-SIProPartRelative -Name 'cmdb.connector' -Windows) | Should -Be 'engine\asset-cmdb\_shared\SI-Connector.ps1'
+    }
+
+    It 'NEGATIVE: the scan catches a Pro file named in code, a Pro folder path, and a folder name a path is built from' {
+        $probe = @(
+            '$a = Join-Path $root ''engine\asset-cmdb\_shared\SI-Connector.ps1'''
+            '$b = [IO.Path]::Combine($root, ''engine'', ''asset-cmdb'')'
+            '$c = ''caj-si-asset-cmdb-sql''   # a job name: no file'
+            '# engine\asset-cmdb\Invoke-SICmdb.ps1 in a comment'
+        ) -join "`n"
+        $p = Join-Path $TestDrive 'probe.ps1'; [IO.File]::WriteAllText($p, $probe)
+        $tokens = $null; $errs = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errs)
+        $lines = [IO.File]::ReadAllLines($p)
+        $hit = New-Object System.Collections.Generic.List[int]
+        foreach ($t in $tokens) {
+            if ($t.Kind -eq 'Comment' -or $t.Kind -notin 'StringLiteral', 'StringExpandable', 'HereStringLiteral', 'HereStringExpandable', 'Generic') { continue }
+            foreach ($term in $script:Terms) { if ($t.Text.IndexOf($term, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $hit.Add($t.Extent.StartLineNumber) } }
+            $val = if ($t.PSObject.Properties['Value']) { [string]$t.Value } else { '' }
+            if ($val -and $script:FolderNames -contains $val -and $lines[$t.Extent.StartLineNumber - 1] -match '(?i)Combine\(|Join-Path') { $hit.Add($t.Extent.StartLineNumber) }
+        }
+        @($hit | Sort-Object -Unique) | Should -Be @(1, 2) -Because 'a file name and a path are caught; a job name and a comment are not'
     }
 }
 

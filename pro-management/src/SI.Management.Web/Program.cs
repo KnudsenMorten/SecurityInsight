@@ -222,6 +222,8 @@ builder.Services.AddRazorPages(o =>
     // the column chooser of every data view saves here (a person's own layout; the tenant default is Admin, checked inside)
     o.Conventions.AuthorizePage("/Columns", SI.Management.Web.Departments.DepartmentPolicy.Name);
     o.Conventions.AuthorizeFolder("/Templates", Policies.Management);
+    // SEC-RELEASE-TIMELINE-1: Operations > Security image release overview -- every reader, read only
+    o.Conventions.AuthorizeFolder("/Security", Policies.Management);
     // #266 the risk index: readers see it (read-only, export); every change on it checks Admin itself
     o.Conventions.AuthorizeFolder("/RiskIndex", Policies.Management);
     // #527 (4) Risk factors: readers see them; every change checks Admin itself
@@ -515,6 +517,7 @@ builder.Services.AddSingleton(sp => new SI.Management.Web.Updating.OldWebAppRedi
 // CR4 (#654): the guard mode -- the stricter period after a release that changed engine code (header, Guards, halved limits)
 builder.Services.AddSingleton<SI.Management.Web.Guards.GuardModeReader>();
 builder.Services.AddSingleton<InstallRingReader>();
+builder.Services.AddSingleton<SI.Management.Web.Changes.SecurityImageReleaseReader>();   // SEC-RELEASE-TIMELINE-1: the Security image release overview (read only)
 builder.Services.AddSingleton<CustomerTrustReader>();   // #1639 CUSTOMER-TRUST-LAYER-1: the customer CA card (read only)
 builder.Services.AddSingleton<SI.Management.Web.Settings.V1ParityReader>();   // #1560 V1-PARITY-1: the import's parity record (the tagging / connector write gate)
 // owner 2026-10-19: the header shows the INSTALLED release (cfg.InstallState EngineFingerprint), not the image's build number

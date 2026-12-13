@@ -63,6 +63,8 @@
 
 $script:SIMissingJobsLibRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not (Get-Command ConvertFrom-SIJobCreateArgs -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIMissingJobsLibRoot, 'setup', '_shared', 'SI-KedaConvert.ps1')) }
+# PUB-6: the paid engines' code files are named through the ONE seam (engine/_shared/SI-ProParts.ps1)
+if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIMissingJobsLibRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }
 
 $script:SIMissingJobsArmApi = '2025-07-01'
 
@@ -93,14 +95,14 @@ $script:SIMissingJobCatalog = @(
     # cfg.Connector row holds, as the job's managed identity -- nothing to borrow. ScheduleSetting: Bootstrap's own name for
     # the job's timer where it is not SI_Bootstrap_Schedule<Engine>.
     [pscustomobject]@{
-        Engine = 'asset-vulnerabilities-servicenow'; Code = @('engine/asset-cmdb/Invoke-SIVulnLoop.ps1', 'engine/pro-settings/SI-ProSettings.ps1')
+        Engine = 'asset-vulnerabilities-servicenow'; Code = @((Get-SIProPartRelative -Name 'cmdb.vulnloop'), 'engine/pro-settings/SI-ProSettings.ps1')
         Donors = @('caj-si-asset-vulnerabilities', 'caj-si-asset-datasync', 'caj-si-asset-cmdb-sql', 'caj-si-asset-correlation')
         What   = 'the ServiceNow vulnerability connector'
         When   = 'ServiceNowVulnerabilities'
         ScheduleSetting = 'SI_Bootstrap_ScheduleVulnerabilitiesServiceNow'
     }
     [pscustomobject]@{
-        Engine = 'asset-cmdb'; Code = @('engine/asset-cmdb/Invoke-SICmdb.ps1', 'engine/pro-settings/SI-ProSettings.ps1')
+        Engine = 'asset-cmdb'; Code = @((Get-SIProPartRelative -Name 'cmdb.run'), 'engine/pro-settings/SI-ProSettings.ps1')
         Donors = @('caj-si-asset-cmdb-sql', 'caj-si-asset-datasync', 'caj-si-asset-correlation', 'caj-si-asset-vulnerabilities')
         What   = 'the ServiceNow CMDB connector'
         When   = 'ServiceNowCmdb'

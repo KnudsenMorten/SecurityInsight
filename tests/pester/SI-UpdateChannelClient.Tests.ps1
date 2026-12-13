@@ -470,7 +470,8 @@ Describe 'scope and no git' {
         # a Pro tree = a file only the Pro package carries (since 2026-10-27, #750: not LICENSE-* / engine\pro-*, which the
         # Community edition ships too)
         # (the update client engine\_shared\SI-InvardiaUpdate.ps1 ships in both editions since PRO-COMMUNITY-SAME: no marker)
-        foreach ($m in 'setup\_shared\SI-GuidedInstallPro.ps1', 'engine\asset-cmdb\Invoke-SICmdb.ps1') {
+        if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\SI-ProParts.ps1') }
+        foreach ($m in (Get-SIProPartRelative -Name 'install.pro' -Windows), (Get-SIProPartRelative -Name 'cmdb.run' -Windows)) {
             $pro = New-Install; $p = Join-Path $pro $m; New-Item -ItemType Directory -Force -Path (Split-Path -Parent $p) | Out-Null; [IO.File]::WriteAllText($p, '# pro')
             (Run $pro $w).Action | Should -Be 'not-community' -Because "$m marks the Pro package"
         }

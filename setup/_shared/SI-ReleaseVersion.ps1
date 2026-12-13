@@ -20,6 +20,8 @@
     PURE except Resolve-SIReleaseVersion (reads the state), Save-SIReleaseVersionRegistered (writes it) and
     Invoke-SICommunityPublishDispatch (never dispatches itself: COMMUNITY-IMAGE-PATCH-2 names the step). PS 5.1 and 7.
 #>
+# PUB-6: the vendor's tools are named through the ONE seam (engine/_shared/SI-ProParts.ps1)
+if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-ProParts.ps1')) }
 
 function ConvertTo-SIReleaseVersionParts {
     <# PURE. '3.0.1' -> 3,0,1 (64-bit); a leading 'v' and '+build' / '-label' tails are not read. $null when not a version. #>
@@ -235,7 +237,7 @@ function Get-SICommunityPublishDispatch {
     $v = "$Version".Trim()
     $tag = '{0}-v{1}' -f $Solution, $v
     if ($v -notmatch '^\d{1,6}(\.\d{1,12}){3}$') { return [pscustomobject]@{ Needed = $false; Tag = $tag; Args = @(); Command = ''; Api = $null; Why = ('{0} is not a 4-part version -- its Community publish is the release''s own publish-release dispatch' -f $v) } }
-    $cmd = 'setup\Release-SIImagePatch.ps1 -CommunityPatch {0} -Apply' -f $v
+    $cmd = '{0} -CommunityPatch {1} -Apply' -f (Get-SIProPartRelative -Name 'release.imagepatch' -Windows), $v
     [pscustomobject]@{ Needed = $true; Tag = $tag; Args = @(); Command = $cmd; Api = $null
         Why = ('image-only patch {0} goes to Community after the Pro ring 0/1 proof: {1} sends its ONE publish-release dispatch, checks the zip and registers it (COMMUNITY-IMAGE-PATCH-2)' -f $v, $cmd) }
 }

@@ -5,9 +5,15 @@
 
     The pipeline runner's first wake-up on this version RECORDS the existing configuration (per kind the row count + a
     SHA-256 over the rows; cfg.SignedRequestEnforcement + one audit row). Until a SuperAdmin of the install signs the
-    adoption of EXACTLY that recorded set (Configuration > Signed requests; verified by the runner like any signed request)
+    adoption of EXACTLY that recorded set (the details under the Signed requests line on Operations > Guards; verified by the runner like any signed request)
     the install is OBSERVE ONLY: it reports what it would refuse (signedrequest.change.would-refuse, counts per kind, one
-    run-log line) and holds / refuses nothing. Once adopted (Invoke-SISignedRequestEnforcement, below):
+    run-log line) and holds / refuses nothing. #1375 (owner 2026-11-25, "Automatic, hide details"): SecurityInsight ADOPTS BY
+    ITSELF once the install has been observe only for 14 days, nothing would have been refused in the last 14 days (the audit
+    trail AND the journal + resends themselves), no change carries a not-verifiable signed request (#1653: held once adopted,
+    said in its own words) and no product writer would be refused ($script:SISignedProductWriters) --
+    re-baselined to the configuration as it is then, adopted by 'SecurityInsight', audit signedrequest.adoption.auto-adopt;
+    else it stays observe only and says why once a day (WARN + signedrequest.adoption.auto-wait). A SuperAdmin's signed
+    adoption still works as before. Once adopted (Invoke-SISignedRequestEnforcement, below):
       * a WEB-WRITTEN configuration change the engine acts on (cfg.ConfigJournal, WebWriter = the database's own word on who
         wrote it, entities in $script:SISignedEnforcedEntities) whose commit has no VERIFIED signed request is REFUSED: new
         pipeline runs are HELD (a running run is never stopped) until the change is undone or saved again signed in -- a
@@ -76,6 +82,27 @@ $script:SISignedNotVerifiable = 'not-verifiable'
 $script:SISignedPurgeAuditAction = 'signedrequest.token.purge'
 # SecurityInsight's root (the entity catalog of the recorded set)
 $script:SISignedRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# #1375 AUTOMATIC ADOPTION (owner 2026-11-25 ~17:45Z, "Automatic, hide details"): SecurityInsight adopts by itself once the
+# install has been observe only for this many days AND nothing would have been refused in the last this-many days AND no
+# product writer would be refused. Who adopted = this name; the two audit actions of it.
+$script:SISignedAutoAdoptDays = 14
+$script:SISignedAutoActor = 'SecurityInsight'
+$script:SISignedAutoAdoptAction = 'signedrequest.adoption.auto-adopt'
+$script:SISignedAutoWaitAction = 'signedrequest.adoption.auto-wait'
+# THE PRODUCT'S OWN (non-person) WRITERS of the enforced kinds, each with how the check sees it. The check refuses only a
+# WEB-WRITTEN change (cfg.ConfigJournal.WebWriter = 1 -- the database's word: the writing identity is in si_audit_writer and
+# not db_owner / si_engine / si_updater -- or ActorSource web / portal). A writer listed here with Web = $true WOULD be
+# refused once enforced: SecurityInsight then never adopts by itself (said in the run log and the audit trail) until that
+# writer is fixed. A test reads each writer's code and fails when the code no longer matches its row.
+$script:SISignedProductWriters = @(
+    [ordered]@{ Writer = 'the updater (a release''s schema, apply-settings, the secret handover, templates)'; Identity = 'the updater''s own identity (db_datawriter / db_ddladmin or si_updater) -- never si_audit_writer'; Source = 'not set (NULL)'; Web = $false }
+    [ordered]@{ Writer = 'the Invardia Support app and the support scripts'; Identity = 'the Support app''s own user, db_owner only while a setup session is open -- never si_audit_writer'; Source = 'not set (NULL)'; Web = $false }
+    [ordered]@{ Writer = 'setup (the install, Import-SIProSettings, the database init job)'; Identity = 'the operator / setup identity as the SQL admin (dbo) -- never si_audit_writer'; Source = 'setup, or not set'; Web = $false }
+    [ordered]@{ Writer = 'template releases by the templates job (caj-si-templates, Publish-SITemplates)'; Identity = 'the engine identity (si_engine)'; Source = 'job, or not set'; Web = $false }
+    [ordered]@{ Writer = 'the job request queue (#1252, caj-si-job-requests)'; Identity = 'the engine identity; it writes no configuration (storage queue + ARM starts only)'; Source = 'none'; Web = $false }
+    [ordered]@{ Writer = 'the engine jobs (template, CMDB snapshot, job flow mode)'; Identity = 'si_engine'; Source = 'job, or not set'; Web = $false }
+    [ordered]@{ Writer = 'the web app''s own background work (access carry-over, guest object ids, report scheduler, key ring)'; Identity = 'the web app''s identity (si_audit_writer)'; Source = 'not set (no request)'; Web = $false; Note = 'writes no enforced kind' }
+)
 
 function ConvertFrom-SIBase64Url {
     <# PURE. Base64url text -> bytes. #>
@@ -424,7 +451,7 @@ function Get-SISignedRequestObserveText {
     $counts = Get-SISignedRequestKindCounts -Changes $c
     $parts = @($counts.Keys | ForEach-Object { '{0} {1}' -f $_, $counts[$_] })
     if ($s.Count) { $parts += ('resend {0}' -f $s.Count) }
-    ('signed requests (observe only, waiting for adoption by a SuperAdmin): {0} change(s) made in the web app would be refused once adopted ({1}) -- nothing is held or refused now; see the audit trail (signedrequest.change.would-refuse){2}' -f ($c.Count + $s.Count), ($parts -join ', '), $(if ($nvText) { '; ' + $nvText } else { '' }))
+    ('signed requests (observe only, not adopted yet): {0} change(s) made in the web app would be refused once adopted ({1}) -- nothing is held or refused now; see the audit trail (signedrequest.change.would-refuse){2}' -f ($c.Count + $s.Count), ($parts -join ', '), $(if ($nvText) { '; ' + $nvText } else { '' }))
 }
 function Get-SISignedRequestEntityCatalog {
     <# The enforced entities with their table, primary key and recorded columns (config\config-entities.locked.json). #>
@@ -494,6 +521,128 @@ function Get-SISignedRequestState {
                                               adoptedUtc = (& $iso $ad); waitingSince = $(if ($mode -eq 'observe') { & $iso (& $g $r 'StartedUtc') } else { $null }) } }
     } catch { $null }
 }
+function Get-SISignedRequestProductWriterProblems {
+    <# PURE. The product writers that WOULD be refused once enforced (Web = $true in -Writers); none = every one is accepted. #>
+    param([object[]]$Writers = $script:SISignedProductWriters)
+    @($Writers | Where-Object { $_ -and [bool]$_.Web } | ForEach-Object { [string]$_.Writer })
+}
+
+function Get-SISignedRequestAutoCountSql {
+    <# PURE. #1375: in ONE read, what WOULD have been refused since @Since (the last 14 days), from two independent places:
+       the audit trail (signedrequest.change.would-refuse), and the journal + resends themselves (a web-written change of an
+       enforced kind after the record, and a resend, without a verified signed request) -- older than @Grace (would), or
+       younger (still waiting for its signed request). So a lost audit row can never let SecurityInsight adopt.
+       #1653: a change / resend whose signed request was recorded NOT VERIFIABLE (only the token's claims + SHA-256 kept) is
+       counted apart (NotVerifiable, SendsNotVerifiable): observe never writes it as a would-refuse, yet once adopted it would
+       be held exactly as an unsigned one -- so it blocks the automatic adoption too, said in its own words. #>
+    $ents = (@($script:SISignedEnforcedEntities) | ForEach-Object { "N'$_'" }) -join ', '
+    $nv = "N'$($script:SISignedNotVerifiable)'"
+    @"
+SELECT
+  (SELECT COUNT(*) FROM cfg.AuditEvent WHERE Action = N'$($script:SISignedWouldAuditAction)' AND TsUtc >= @Since) AS Audited,
+  (SELECT COUNT(*) FROM cfg.ConfigJournal AS j WHERE j.JournalId > @From AND j.CommittedUtc >= @Since AND j.Entity IN ($ents)
+      AND (ISNULL(j.WebWriter, 0) = 1 OR j.ActorSource IN (N'web', N'portal'))
+      AND NOT EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = j.CommitId AND s.Verdict = N'verified')
+      AND NOT EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = j.CommitId AND s.Verdict = $nv)
+      AND j.CommittedUtc < @Grace) AS Journal,
+  (SELECT COUNT(*) FROM cfg.ConfigJournal AS j WHERE j.JournalId > @From AND j.Entity IN ($ents)
+      AND (ISNULL(j.WebWriter, 0) = 1 OR j.ActorSource IN (N'web', N'portal'))
+      AND NOT EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = j.CommitId AND s.Verdict = N'verified')
+      AND NOT EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = j.CommitId AND s.Verdict = $nv)
+      AND j.CommittedUtc >= @Grace) AS Waiting,
+  (SELECT COUNT(*) FROM cfg.ConfigJournal AS j WHERE j.JournalId > @From AND j.CommittedUtc >= @Since AND j.Entity IN ($ents)
+      AND (ISNULL(j.WebWriter, 0) = 1 OR j.ActorSource IN (N'web', N'portal'))
+      AND NOT EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = j.CommitId AND s.Verdict = N'verified')
+      AND EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = j.CommitId AND s.Verdict = $nv)) AS NotVerifiable,
+  (SELECT COUNT(*) FROM cfg.CollectionSend AS c WHERE c.SendId > @FromSend AND c.RequestedUtc >= @Since
+      AND NOT EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = c.CorrelationId AND s.Verdict = N'verified')
+      AND NOT EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = c.CorrelationId AND s.Verdict = $nv)) AS Sends,
+  (SELECT COUNT(*) FROM cfg.CollectionSend AS c WHERE c.SendId > @FromSend AND c.RequestedUtc >= @Since
+      AND NOT EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = c.CorrelationId AND s.Verdict = N'verified')
+      AND EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = c.CorrelationId AND s.Verdict = $nv)) AS SendsNotVerifiable;
+"@
+}
+
+function Get-SISignedRequestAutoAdoptSql {
+    <# PURE. #1375: the automatic adoption in ONE statement -- RE-BASELINED like a fresh record (the cut-over moves to the
+       newest journal / signed-request / resend ids and the recorded hash + manifest are the configuration as it is now, so
+       nothing from before the adoption is held), adopted by SecurityInsight -- and only while it is still observe only, the
+       record is the one the decision read (@OldHash) and NOTHING web-written without a verified signed request arrived
+       since the decision's read (checked again in the same statement). #>
+    $ents = (@($script:SISignedEnforcedEntities) | ForEach-Object { "N'$_'" }) -join ', '
+    @"
+UPDATE cfg.SignedRequestEnforcement
+SET FromJournalId = ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0),
+    FromRequestId = ISNULL((SELECT MAX(Id) FROM cfg.SignedRequest), 0),
+    FromCollectionSendId = ISNULL((SELECT MAX(SendId) FROM cfg.CollectionSend), 0),
+    RecordedHash = @Hash, Manifest = @Manifest, Basis = LEFT(@Basis, 1000),
+    AdoptedUtc = SYSUTCDATETIME(), AdoptedBy = LEFT(@By, 256), AdoptionId = NULL
+WHERE Id = 1 AND AdoptedUtc IS NULL AND ISNULL(RecordedHash, N'') = @OldHash
+  AND NOT EXISTS (SELECT 1 FROM cfg.ConfigJournal AS j WHERE j.JournalId > @From AND j.CommittedUtc >= @Since AND j.Entity IN ($ents)
+      AND (ISNULL(j.WebWriter, 0) = 1 OR j.ActorSource IN (N'web', N'portal'))
+      AND NOT EXISTS (SELECT 1 FROM cfg.SignedRequest AS s WHERE s.CorrelationId = j.CommitId AND s.Verdict = N'verified'));
+"@
+}
+
+function Get-SISignedRequestAdoptionSql {
+    <# PURE. The waiting ADOPTION requests (a SuperAdmin's signed adoption) -- never a switch back (#1375, Kind 'revert'). A
+       database without the Kind column has adoption requests only. #>
+    $cols = 'a.AdoptionId, a.RecordedHash, a.RequestedBy, a.RequestedUtc, a.CorrelationId, s.Verdict, s.Detail FROM cfg.SignedRequestAdoption AS a OUTER APPLY (SELECT TOP (1) Verdict, Detail FROM cfg.SignedRequest WHERE CorrelationId = a.CorrelationId ORDER BY Id DESC) AS s WHERE a.DecidedUtc IS NULL'
+    "IF COL_LENGTH('cfg.SignedRequestAdoption', 'Kind') IS NULL SELECT TOP (5) $cols ORDER BY a.AdoptionId; ELSE EXEC (N'SELECT TOP (5) $cols AND ISNULL(a.Kind, N''adopt'') = N''adopt'' ORDER BY a.AdoptionId');"
+}
+
+function Get-SISignedRequestRevertSql {
+    <# PURE. #1375 (owner 2026-11-25 ~19:35Z, "Yes, SuperAdmin + reason"): the waiting SWITCH-BACK requests -- a SuperAdmin's
+       signed request, with its required reason, to make an adopted install observe only again. Nothing on an older database. #>
+    "IF COL_LENGTH('cfg.SignedRequestAdoption', 'Kind') IS NOT NULL EXEC (N'SELECT TOP (5) r.AdoptionId, r.RequestedBy, r.RequestedUtc, r.CorrelationId, r.RequestReason, s.Verdict, s.Detail FROM cfg.SignedRequestAdoption AS r OUTER APPLY (SELECT TOP (1) Verdict, Detail FROM cfg.SignedRequest WHERE CorrelationId = r.CorrelationId ORDER BY Id DESC) AS s WHERE r.DecidedUtc IS NULL AND r.Kind = N''revert'' ORDER BY r.AdoptionId');"
+}
+
+function Get-SISignedRequestAutoDecision {
+    <#
+        PURE. #1375 (owner 2026-11-25: "SI adopts by itself once 14 days in observe-only show 0 changes it would refuse (and
+        the updater/support paths are proven not to be refused)"). From the observe start, the clock, the counts of the last
+        14 days and the product writers that would be refused: @{ Adopt; State; AdoptOnUtc; Would; Why }.
+          State observing  fewer than 14 days observe only (AdoptOnUtc = start + 14 days)
+                waiting    a change is still waiting for its signed request (decided at a later wake-up)
+                would      N change(s) would have been refused in the last 14 days -- not adopted
+                notverifiable  #1653: N change(s) carry a signed request that keeps only the token's claims + SHA-256
+                           (not verifiable) -- held once adopted, so not adopted
+                writers    a product writer would be refused -- not adopted until it is fixed
+                unknown    the counts could not be read -- not adopted in this wake-up
+                adopt      adopt now
+    #>
+    param([Parameter(Mandatory)]$StartedUtc, [Parameter(Mandatory)][datetime]$NowUtc, $Counts, [string[]]$WriterProblems = @(), [int]$Days = $script:SISignedAutoAdoptDays)
+    $start = ConvertTo-SISignedUtc $StartedUtc
+    $now = $NowUtc.ToUniversalTime()
+    $on = $start.AddDays($Days)
+    $o = [ordered]@{ Adopt = $false; State = 'observing'; AdoptOnUtc = $on; Would = 0; NotVerifiable = 0; Why = '' }
+    if ($now -lt $on) { $o.Why = ('observe only since {0:yyyy-MM-dd}; SecurityInsight adopts by itself on {1:yyyy-MM-dd} if nothing would be refused' -f $start, $on); return [pscustomobject]$o }
+    if (@($WriterProblems | Where-Object { $_ }).Count) {
+        $o.State = 'writers'; $o.Why = ('not adopted by itself: a product writer would be refused once enforced ({0}) -- it is fixed in a release first' -f (@($WriterProblems | Where-Object { $_ }) -join '; '))
+        return [pscustomobject]$o
+    }
+    if ($null -eq $Counts) { $o.State = 'unknown'; $o.Why = 'not adopted in this wake-up: what would have been refused in the last 14 days could not be read'; return [pscustomobject]$o }
+    $n = { param($k) $v = if ($Counts -is [System.Collections.IDictionary]) { $Counts[$k] } else { $Counts.$k }; if ($null -eq $v -or $v -is [DBNull]) { 0 } else { [int]$v } }
+    $would = [Math]::Max((& $n 'Audited'), ((& $n 'Journal') + (& $n 'Sends')))
+    $o.Would = $would
+    if ($would -gt 0) {
+        $o.State = 'would'; $o.Why = ('not adopted by itself: {0} change(s) would have been refused in the last {1} days (Operations > Audit trail: signedrequest.change.would-refuse). SecurityInsight adopts by itself once {1} days in a row show none.' -f $would, $Days)
+        return [pscustomobject]$o
+    }
+    # #1653: a change made with a token SecurityInsight keeps only as its claims + SHA-256 is not verifiable -- never a
+    # would-refuse in observe, but held once adopted: it blocks the automatic adoption, said in its own words
+    $nvN = (& $n 'NotVerifiable') + (& $n 'SendsNotVerifiable')
+    $o.NotVerifiable = $nvN
+    if ($nvN -gt 0) {
+        $o.State = 'notverifiable'; $o.Why = ('not adopted by itself: {0} change(s) in the last {1} days were made with a sign-in that cannot be verified (only the token''s claims and SHA-256 are kept); they would be held once adopted. Make such a change again in the browser, signed in. SecurityInsight adopts by itself once {1} days in a row show none.' -f $nvN, $Days)
+        return [pscustomobject]$o
+    }
+    if ((& $n 'Waiting') -gt 0) { $o.State = 'waiting'; $o.Why = ('{0} change(s) made in the web app in the last minutes wait for their signed request; decided at a later wake-up' -f (& $n 'Waiting')); return [pscustomobject]$o }
+    $o.Adopt = $true; $o.State = 'adopt'
+    $o.Why = ('observe only since {0:yyyy-MM-dd} ({1} days or more) and nothing would have been refused in the last {1} days; no product writer would be refused' -f $start, $Days)
+    [pscustomobject]$o
+}
+
 function Invoke-SISignedRequestEnforcement {
     <#
         THE pipeline runner's call at every wake-up, BEFORE anything acts (framework 12.11f item 2; owner 2026-11-04,
@@ -514,9 +663,10 @@ function Invoke-SISignedRequestEnforcement {
         Write-SIAuditEvent). Returns @{ Enforced; Mode; Hold; Changes; Sends; Refused; Adoption }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$TenantId = '', [string]$Audience = '', [string]$Version = '',
-          [scriptblock]$GetKeys, [scriptblock]$Log, [scriptblock]$Audit, [datetime]$NowUtc = ([datetime]::UtcNow), [object[]]$Catalog)
+          [scriptblock]$GetKeys, [scriptblock]$Log, [scriptblock]$Audit, [datetime]$NowUtc = ([datetime]::UtcNow), [object[]]$Catalog,
+          [object[]]$Writers = $script:SISignedProductWriters)
     if (-not $Log) { $Log = { param($l, $m) } }
-    $res = [ordered]@{ Enforced = $false; Mode = 'observe'; Hold = ''; Changes = @(); Sends = @(); Refused = @(); Adoption = '' }
+    $res = [ordered]@{ Enforced = $false; Mode = 'observe'; Hold = ''; Changes = @(); Sends = @(); Refused = @(); Adoption = ''; Auto = '' }
     $first = { param($e) (([string]$e.Exception.Message) -split "`n")[0] }
     $get = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
     $writeAudit = {
@@ -533,18 +683,25 @@ function Invoke-SISignedRequestEnforcement {
     $readCut = { @(& $Invoke 'SELECT Id, FromJournalId, FromRequestId, FromCollectionSendId, StartedUtc, Version, RecordedHash, AdoptedUtc, AdoptedBy FROM cfg.SignedRequestEnforcement WHERE Id = 1' @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1 }
     # 1. the record
     $cut = $null
+    # the configuration as it is now: per kind the row count + SHA-256, the recorded hash over them (the record, and #1375 the
+    # automatic adoption's re-baseline)
+    $hasCatalog = $PSBoundParameters.ContainsKey('Catalog')
+    $measure = {
+        $cat = if ($hasCatalog) { @($Catalog) } else { @(Get-SISignedRequestEntityCatalog) }
+        $ks = New-Object System.Collections.Generic.List[object]
+        foreach ($e in $cat) {
+            $m = @(& $Invoke (Get-SISignedRequestManifestSql -Entity $e) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+            $ks.Add([ordered]@{ kind = $e.Kind; table = $e.Table; rows = [long](& $get $m 'N'); sha256 = ([string](& $get $m 'H')).ToLowerInvariant() })
+        }
+        $h = Get-SISignedRequestRecordedHash -Kinds $ks.ToArray()
+        @{ Kinds = $ks.ToArray(); Hash = $h; Manifest = ([ordered]@{ recordedHash = $h; kinds = $ks.ToArray() } | ConvertTo-Json -Depth 5 -Compress) }
+    }
     try {
         $cut = & $readCut
         if (-not $cut) {
-            $cat = if ($PSBoundParameters.ContainsKey('Catalog')) { @($Catalog) } else { @(Get-SISignedRequestEntityCatalog) }
-            $kinds = New-Object System.Collections.Generic.List[object]
-            foreach ($e in $cat) {
-                $m = @(& $Invoke (Get-SISignedRequestManifestSql -Entity $e) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
-                $kinds.Add([ordered]@{ kind = $e.Kind; table = $e.Table; rows = [long](& $get $m 'N'); sha256 = ([string](& $get $m 'H')).ToLowerInvariant() })
-            }
-            $hash = Get-SISignedRequestRecordedHash -Kinds $kinds.ToArray()
-            $manifest = ([ordered]@{ recordedHash = $hash; kinds = $kinds.ToArray() } | ConvertTo-Json -Depth 5 -Compress)
-            $basis = ('recorded with release {0}; observe only until a SuperAdmin adopts it' -f $(if ($Version) { $Version } else { '(unknown)' }))
+            $ms = & $measure
+            $kinds = @($ms.Kinds); $hash = $ms.Hash; $manifest = $ms.Manifest
+            $basis = ('recorded with release {0}; observe only until SecurityInsight adopts it by itself (14 days with nothing to refuse) or a SuperAdmin adopts it' -f $(if ($Version) { $Version } else { '(unknown)' }))
             $null = & $Invoke @"
 IF NOT EXISTS (SELECT 1 FROM cfg.SignedRequestEnforcement WHERE Id = 1)
 INSERT cfg.SignedRequestEnforcement (Id, FromJournalId, FromRequestId, FromCollectionSendId, Version, Basis, RecordedHash, Manifest)
@@ -554,8 +711,8 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
             $cut = & $readCut
             if ($cut) {
                 & $writeAudit @{ Action = 'signedrequest.adoption.record'; ActorSource = 'engine'; Outcome = 'ok'; CorrelationId = ('record-' + $hash.Substring(0, 16)); Target = 'the recorded configuration'
-                            Reason = ('{0} kind(s); recorded hash {1}' -f $kinds.Count, $hash); After = [ordered]@{ recordedHash = $hash; kinds = $kinds.ToArray() } } -Once
-                & $Log 'INFO' ('signed requests: the existing configuration is RECORDED for adoption ({0} kind(s), {1} row(s), hash {2}) -- OBSERVE ONLY until a SuperAdmin adopts it on Configuration > Signed requests' -f $kinds.Count, (@($kinds | ForEach-Object { [long]$_.rows }) | Measure-Object -Sum).Sum, $hash.Substring(0, 12))
+                            Reason = ('{0} kind(s); recorded hash {1}' -f $kinds.Count, $hash); After = [ordered]@{ recordedHash = $hash; kinds = $kinds } } -Once
+                & $Log 'INFO' ('signed requests: the existing configuration is RECORDED for adoption ({0} kind(s), {1} row(s), hash {2}) -- OBSERVE ONLY; SecurityInsight adopts it by itself after 14 days in which nothing would be refused (or a SuperAdmin adopts it)' -f $kinds.Count, (@($kinds | ForEach-Object { [long]$_.rows }) | Measure-Object -Sum).Sum, $hash.Substring(0, 12))
             }
         }
     } catch { & $Log 'WARN' ('signed requests: the install''s recorded set could not be read or recorded ({0}) -- observe only in this wake-up' -f (& $first $_)); $cut = $null }
@@ -569,7 +726,7 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
     # 3. the adoption
     if (-not $adopted) {
         try {
-            foreach ($a in @(& $Invoke "SELECT TOP (5) a.AdoptionId, a.RecordedHash, a.RequestedBy, a.RequestedUtc, a.CorrelationId, s.Verdict, s.Detail FROM cfg.SignedRequestAdoption AS a OUTER APPLY (SELECT TOP (1) Verdict, Detail FROM cfg.SignedRequest WHERE CorrelationId = a.CorrelationId ORDER BY Id DESC) AS s WHERE a.DecidedUtc IS NULL ORDER BY a.AdoptionId" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+            foreach ($a in @(& $Invoke (Get-SISignedRequestAdoptionSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
                 $aid = [long](& $get $a 'AdoptionId'); $by = [string](& $get $a 'RequestedBy'); $verdict = [string](& $get $a 'Verdict'); $detail = [string](& $get $a 'Detail')
                 $why = ''
                 if (-not $verdict) {
@@ -593,6 +750,94 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
                 break
             }
         } catch { & $Log 'WARN' ('signed requests: the adoption requests could not be decided in this wake-up ({0})' -f (& $first $_)) }
+    }
+    # 3a. #1375 SWITCH BACK (owner 2026-11-25 ~19:35Z, "Yes, SuperAdmin + reason"): a SuperAdmin's SIGNED request, with a
+    # reason, makes an adopted install observe only again -- decided like an adoption (the token verified, the person a
+    # SuperAdmin), audited signedrequest.adoption.revert (who, when, why). The observe period starts again, so SecurityInsight
+    # adopts by itself only after another 14 clean days (the same rule). On an install that is not adopted it is refused.
+    try {
+        foreach ($rv in @(& $Invoke (Get-SISignedRequestRevertSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+            $rid = [long](& $get $rv 'AdoptionId'); $by = [string](& $get $rv 'RequestedBy'); $verdict = [string](& $get $rv 'Verdict'); $detail = [string](& $get $rv 'Detail')
+            $reason = ([string](& $get $rv 'RequestReason')).Trim()
+            $why = ''
+            if (-not $adopted) { $why = 'this install is not adopted -- it is already observe only' }
+            elseif (-not $reason) { $why = 'a switch back to observe only needs a reason' }
+            elseif (-not $verdict) {
+                $age = $NowUtc.ToUniversalTime() - (ConvertTo-SISignedUtc (& $get $rv 'RequestedUtc'))
+                if ($age.TotalHours -lt 24) { & $Log 'INFO' ('signed requests: the switch back asked by {0} waits for its signed request to be verified' -f $by); continue }
+                $why = 'no signed request was verified for it within a day'
+            }
+            elseif ($verdict -ne 'verified') { $why = ('its signed request did not verify: {0}' -f $detail) }
+            else { $sa = Test-SISignedRequestSuperAdmin -Invoke $Invoke -Detail $detail; if (-not $sa.Ok) { $why = $sa.Why } }
+            if ($why) {
+                $null = & $Invoke "UPDATE cfg.SignedRequestAdoption SET DecidedUtc = SYSUTCDATETIME(), Decision = N'refused', Reason = LEFT(@Why, 1000) WHERE AdoptionId = @Id AND DecidedUtc IS NULL" @{ Why = $why; Id = $rid } 'nonquery'
+                & $writeAudit @{ Action = 'signedrequest.adoption.refuse'; ActorSource = 'engine'; Outcome = 'refused'; CorrelationId = [string](& $get $rv 'CorrelationId'); Target = 'switch back to observe only'; Reason = $why; After = [ordered]@{ requestedBy = $by; adoptionId = $rid; kind = 'revert' } } -Once
+                & $Log 'WARN' ('signed requests: the switch back to observe only asked by {0} is refused -- {1}' -f $by, $why)
+                continue
+            }
+            $basis = ('switched back to observe only by {0} at {1:yyyy-MM-dd HH:mm}Z: {2}' -f $by, $NowUtc.ToUniversalTime(), $reason)
+            $null = & $Invoke "UPDATE cfg.SignedRequestEnforcement SET AdoptedUtc = NULL, AdoptedBy = NULL, AdoptionId = NULL, StartedUtc = SYSUTCDATETIME(), Basis = LEFT(@Basis, 1000) WHERE Id = 1 AND AdoptedUtc IS NOT NULL; UPDATE cfg.SignedRequestAdoption SET DecidedUtc = SYSUTCDATETIME(), Decision = N'reverted' WHERE AdoptionId = @Id AND DecidedUtc IS NULL" @{ Basis = $basis; Id = $rid } 'nonquery'
+            $back = & $readCut
+            if ($back -and "$(& $get $back 'AdoptedUtc')" -eq '') {
+                & $writeAudit @{ Action = 'signedrequest.adoption.revert'; ActorSource = 'engine'; Outcome = 'ok'; CorrelationId = [string](& $get $rv 'CorrelationId'); Target = 'the recorded configuration'
+                                 Reason = $reason; After = [ordered]@{ revertedBy = $by; adoptionId = $rid; reason = $reason; wasAdoptedBy = [string](& $get $cut 'AdoptedBy') } } -Once
+                & $Log 'WARN' ('signed requests: {0} -- OBSERVE ONLY again; SecurityInsight adopts by itself after another {1} days in which nothing would be refused' -f $basis, $script:SISignedAutoAdoptDays)
+                $cut = $back; $adopted = $false; $res.Adoption = 'reverted'
+            }
+            break
+        }
+    } catch { & $Log 'WARN' ('signed requests: the switch back requests could not be decided in this wake-up ({0})' -f (& $first $_)) }
+    # 3b. #1375 AUTOMATIC ADOPTION (owner 2026-11-25, "Automatic, hide details"): after 14 days observe only in which nothing
+    # would have been refused, and no product writer would be refused -- adopted by SecurityInsight, re-baselined to the
+    # configuration as it is now. Else it stays observe only and says why (once a day: WARN + audit auto-wait). A failed read
+    # adopts nothing.
+    if (-not $adopted) {
+        try {
+            $start = & $get $cut 'StartedUtc'
+            $since = $NowUtc.ToUniversalTime().AddDays(-$script:SISignedAutoAdoptDays)
+            $problems = @(Get-SISignedRequestProductWriterProblems -Writers $Writers)
+            $counts = $null
+            if ((ConvertTo-SISignedUtc $start).AddDays($script:SISignedAutoAdoptDays) -le $NowUtc.ToUniversalTime() -and -not $problems.Count) {
+                try {
+                    $counts = @(& $Invoke (Get-SISignedRequestAutoCountSql) @{ Since = $since; Grace = $NowUtc.ToUniversalTime().AddMinutes(-$script:SISignedSendGraceMinutes); From = [long](& $get $cut 'FromJournalId'); FromSend = [long](& $get $cut 'FromCollectionSendId') } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                } catch { & $Log 'WARN' ('signed requests: what would have been refused in the last {0} days could not be read ({1}) -- not adopted in this wake-up' -f $script:SISignedAutoAdoptDays, (& $first $_)); $counts = $null }
+            }
+            $d = Get-SISignedRequestAutoDecision -StartedUtc $start -NowUtc $NowUtc -Counts $counts -WriterProblems $problems
+            $res.Auto = $d.State
+            if ($d.Adopt) {
+                $oldHash = [string](& $get $cut 'RecordedHash')
+                $ms = & $measure
+                $basis = ('adopted by SecurityInsight by itself with release {0}: {1}' -f $(if ($Version) { $Version } else { '(unknown)' }), $d.Why)
+                $null = & $Invoke (Get-SISignedRequestAutoAdoptSql) @{ Hash = $ms.Hash; Manifest = $ms.Manifest; Basis = $basis; By = $script:SISignedAutoActor; OldHash = $oldHash
+                                                                         From = [long](& $get $cut 'FromJournalId'); Since = $since } 'nonquery'
+                # read back: the database says whether it is adopted (a change that arrived meanwhile keeps it observe only)
+                $back = & $readCut
+                if ($back -and "$(& $get $back 'AdoptedUtc')" -ne '' -and [string](& $get $back 'AdoptedBy') -eq $script:SISignedAutoActor) {
+                    $cut = $back; $adopted = $true; $res.Adoption = 'auto-adopted'
+                    & $writeAudit @{ Action = $script:SISignedAutoAdoptAction; ActorSource = 'engine'; Outcome = 'ok'; CorrelationId = ('auto-adopt-' + $ms.Hash.Substring(0, 16)); Target = 'the recorded configuration'
+                                     Reason = $d.Why
+                                     After = [ordered]@{ adoptedBy = $script:SISignedAutoActor; rule = ('{0} days observe only, 0 changes that would be refused in the last {0} days, no product writer refused' -f $script:SISignedAutoAdoptDays)
+                                                         observeSinceUtc = (ConvertTo-SISignedUtc $start).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+                                                         recordedHashBefore = $oldHash; recordedHash = $ms.Hash; kinds = @($ms.Kinds)
+                                                         fromJournalId = [long](& $get $back 'FromJournalId'); fromRequestId = [long](& $get $back 'FromRequestId'); fromCollectionSendId = [long](& $get $back 'FromCollectionSendId')
+                                                         productWriters = @($Writers | ForEach-Object { '{0}: {1}' -f $_.Writer, $(if ($_.Web) { 'would be refused' } else { 'accepted' }) }) } } -Once
+                    & $Log 'INFO' ('signed requests: SecurityInsight ADOPTED the configuration by itself ({0}); re-recorded as it is now (hash {1}) -- ENFORCED at this install from now on' -f $d.Why, $ms.Hash.Substring(0, 12))
+                } else {
+                    & $Log 'INFO' 'signed requests: not adopted by itself in this wake-up -- a change arrived while it was decided; decided again at the next wake-up'
+                }
+            }
+            elseif ($d.State -in 'would', 'notverifiable', 'writers', 'unknown') {
+                # once a day: the WARN line and the audit row (a cause seen again the same day says nothing new)
+                $cid = ('auto-wait-{0}-{1:yyyyMMdd}' -f $d.State, $NowUtc.ToUniversalTime())
+                $seen = 0
+                try { $seen = @(& $Invoke 'SELECT TOP (1) 1 AS Seen FROM cfg.AuditEvent WHERE Action = @Action AND CorrelationId = @Cid' @{ Action = $script:SISignedAutoWaitAction; Cid = $cid } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }).Count } catch { $seen = 0 }
+                if (-not $seen) {
+                    & $Log 'WARN' ('signed requests: {0}' -f $d.Why)
+                    & $writeAudit @{ Action = $script:SISignedAutoWaitAction; ActorSource = 'engine'; Outcome = 'warning'; CorrelationId = $cid; Target = 'the recorded configuration'; Reason = $d.Why
+                                     After = [ordered]@{ state = $d.State; wouldRefuse = [int]$d.Would; notVerifiable = [int]$d.NotVerifiable; productWritersRefused = @($problems) } } -Once
+                }
+            }
+        } catch { & $Log 'WARN' ('signed requests: the automatic adoption was not decided in this wake-up ({0}) -- it stays observe only' -f (& $first $_)) }
     }
     $res.Enforced = [bool]$adopted; $res.Mode = $(if ($adopted) { 'enforce' } else { 'observe' })
     # 4. the changes after the record

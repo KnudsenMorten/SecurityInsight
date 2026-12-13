@@ -17,7 +17,8 @@
 
 BeforeDiscovery {
     $script:DiscRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
-    $script:HasProInstall = Test-Path -LiteralPath (Join-Path $script:DiscRoot 'setup\_shared\SI-GuidedInstallPro.ps1')
+    . (Join-Path $script:DiscRoot 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the ONE seam
+    $script:HasProInstall = [bool](Get-SIProPartPath -Root $script:DiscRoot -Name 'install.pro')
 }
 
 BeforeAll {
@@ -26,7 +27,8 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1')
     . (Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallData.ps1')
     . (Join-Path $script:SIRoot 'setup\_shared\SI-DisplayNames.ps1')
-    $script:ProInstallFile = Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallPro.ps1'
+    . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1')
+    $script:ProInstallFile = Join-SIProPartPath -Root $script:SIRoot -Name 'install.pro'
     if (Test-Path -LiteralPath $script:ProInstallFile) { . $script:ProInstallFile }
     function script:Read-SI([string]$Rel) { [IO.File]::ReadAllText((Join-Path $script:SIRoot $Rel)) }
 }
@@ -144,7 +146,7 @@ Describe 'owner 2026-10-28: SecurityInsight 3 is published to its own branch; 2.
         $pub.previewBranch | Should -Match '^v3'
     }
     It 'the 2.2.461 hand-over is retired: no hand-over change set, no hand-over suites, no excludePaths entry for them' {
-        Test-Path -LiteralPath (Join-Path $script:SIRoot 'release\handover-2.2.x') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path (Join-SIProPartPath -Root $script:SIRoot -Name 'release.kit') 'handover-2.2.x') | Should -BeFalse
         foreach ($t in 'SIv3-UpdateHandover.Tests.ps1', 'SIv3-HandoverReleaseOrder.Tests.ps1') { Test-Path -LiteralPath (Join-Path $script:SIRoot "tests\pester\$t") | Should -BeFalse }
         (Read-SI 'solution.publish.json') | Should -Not -Match 'UpdateHandover|HandoverReleaseOrder|handover-2\.2'
         Test-Path -LiteralPath (Join-Path $script:SIRoot 'setup\Publish-SIUpdateChannel.ps1') | Should -BeFalse -Because 'the channel.json tool is retired (2026-10-28)'

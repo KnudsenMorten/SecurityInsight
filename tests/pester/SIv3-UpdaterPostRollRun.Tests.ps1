@@ -361,6 +361,265 @@ Describe 'the post-roll run on the real script path (Start-SIUpdater.ps1, Invoke
     }
 }
 
+Describe '3.1.92 the post-roll run starts the database setup job again -- the release''s own image and settings (Invoke-SIUpdaterPostRollDbInit)' {
+    BeforeAll {
+        . (Join-Path $script:SIRoot 'setup\_shared\SI-DbInitJob.ps1')
+        $script:OldImg = 'acr.azurecr.io/si-orchestrator@sha256:' + ('a' * 64)
+        $script:NewDigest = 'sha256:' + ('b' * 64)
+        $script:NewImg = 'acr.azurecr.io/si-orchestrator@' + $script:NewDigest
+        $script:EngCid = '22222222-0000-0000-0000-000000000001'; $script:TagCid = '22222222-0000-0000-0000-000000000005'; $script:SrCid = '22222222-0000-0000-0000-0000000000aa'
+        # ONE fake install ($script:PD): ARM (the job, its executions, the identities) and the Pro database's result rows. The job's
+        # run is MODELLED: every image applies the grants it was built with; only release N's image (-NewImg) knows the support
+        # read, and applies it only when the run's settings name its identity (SI_DBINIT_SUPPORT_READ) -- a grant only dbinit gives.
+        function script:New-PdWorld([hashtable]$Opt = @{}) {
+            $script:PD = @{ Opt = $Opt; Arm = (New-Object System.Collections.Generic.List[string]); Starts = (New-Object System.Collections.Generic.List[object]); Job = $null
+                            Rows = @{ DbJob = (New-SIDbInitRecordValue -State ok -Run 'installer1' -By installer) }; Grants = (New-Object System.Collections.Generic.HashSet[string]); Exits = 0 }
+            $script:PD.ArmSeam = {
+                param($Method, $Path, $Body)
+                $W = $script:PD
+                $W.Arm.Add("$Method $Path")
+                if ($Path -match 'userAssignedIdentities/id-si-dbinit\?') { return [pscustomobject]@{ id = '/x/id-si-dbinit'; properties = [pscustomobject]@{ clientId = '22222222-0000-0000-0000-0000000000db'; principalId = 'p-db' } } }
+                if ($Path -match 'userAssignedIdentities/id-si-support-read\?') { return [pscustomobject]@{ id = '/x/id-si-support-read'; properties = [pscustomobject]@{ clientId = $script:SrCid; principalId = 'p-sr' } } }
+                if ($Path -match '/jobs/caj-si-dbinit/executions\?') {
+                    if ($W.Opt.RunsUnreadable) { throw 'HTTP 503 (test)' }
+                    if ($W.Opt.Running) { return [pscustomobject]@{ value = @([pscustomobject]@{ name = 'caj-si-dbinit-busy'; properties = [pscustomobject]@{ status = 'Running'; startTime = ([datetime]::UtcNow.AddMinutes(-2)).ToString('o') } }) } }
+                    return [pscustomobject]@{ value = @() }
+                }
+                if ($Path -match '/executions/caj-si-dbinit-busy\?') { return [pscustomobject]@{ properties = [pscustomobject]@{ status = $(if ($W.Opt.BusyEnds) { 'Succeeded' } else { 'Running' }) } } }
+                if ($Path -match '/jobs/caj-si-dbinit/start\?') {
+                    $c0 = $Body.containers[0]
+                    $envH = @{}; foreach ($e in @($c0.env)) { $envH[[string]$e.name] = [string]$e.value }
+                    $W.Starts.Add([pscustomobject]@{ Image = [string]$c0.image; Env = $envH })
+                    $run = $envH['SI_DBINIT_RUN']
+                    if ($W.Opt.JobFails) { $W.LastFailed = $true; $W.Rows['DbJobUpdater'] = New-SIDbInitRecordValue -State failed -Run $run -By updater -Why 'a batch failed (test)'; return [pscustomobject]@{ name = 'caj-si-dbinit-e' + $W.Starts.Count } }
+                    $W.LastFailed = $false
+                    foreach ($g in 'engine', 'engine-load', 'tagging') { [void]$W.Grants.Add($g) }
+                    if ([string]$c0.image -eq $script:NewImg -and $envH['SI_DBINIT_SUPPORT_READ']) { [void]$W.Grants.Add('support-read') }
+                    $W.Rows['DbJobUpdater'] = New-SIDbInitRecordValue -State ok -Run $run -By updater -Count 3
+                    return [pscustomobject]@{ name = 'caj-si-dbinit-e' + $W.Starts.Count }
+                }
+                if ($Path -match '/jobs/caj-si-dbinit/executions/') { return [pscustomobject]@{ properties = [pscustomobject]@{ status = $(if ($W.LastFailed) { 'Failed' } else { 'Succeeded' }) } } }
+                if ($Path -match '/jobs/caj-si-dbinit\?') { if ($Method -eq 'PUT') { $W.Job = $Body }; return [pscustomobject]@{ properties = [pscustomobject]@{ provisioningState = 'Succeeded'; template = [pscustomobject]$W.Job.properties.template } } }
+                $null
+            }
+            $script:PD.Lists = { param($Kind) switch ($Kind) {
+                'jobs' { @([pscustomobject]@{ name = 'caj-si-flow'; location = 'westeurope'; properties = [pscustomobject]@{ environmentId = 'env'
+                            configuration = [pscustomobject]@{ registries = @([pscustomobject]@{ server = 'acr.azurecr.io'; identity = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-si-engine' }) }
+                            template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'flow'; image = $script:OldImg; env = @([pscustomobject]@{ name = 'SI_UAMI_ClientId'; value = $script:EngCid }) }) } } }) }
+                'apps' { @() }
+                default { @([pscustomobject]@{ name = 'id-si-engine'; id = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-si-engine'; properties = [pscustomobject]@{ clientId = $script:EngCid } }
+                            [pscustomobject]@{ name = 'uami-securityinsight-tagging'; id = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uami-securityinsight-tagging'; properties = [pscustomobject]@{ clientId = $script:TagCid } }) } } }
+            $script:PD.Store = [pscustomobject]@{ Server = 'sqlserver.example'; Database = 'sqldb-si-pro'
+                Invoke = { param($Sql, $Params, $Mode) $W = $script:PD
+                    $nm = if ($Sql -match "Name = N'([A-Za-z]+)'") { $Matches[1] } else { '' }
+                    if ($Mode -eq 'nonquery') { if ($nm -and $Params -and $Params.Contains('Value')) { $W.Rows[$nm] = [string]$Params.Value }; return }
+                    if ($nm -and $W.Rows.ContainsKey($nm)) { return , @(@{ Value = $W.Rows[$nm] }) }
+                    , @() } }
+            $script:PD
+        }
+        function script:Invoke-PostRollDbInit($W, [hashtable]$Env = @{}, [hashtable]$More = @{}) {
+            $a = @{ SIRoot = $script:SIRoot; Store = $W.Store; ResourceGroup = 'rg'; SubscriptionId = 's'; Env = $Env; Arm = $W.ArmSeam; Lists = $W.Lists
+                    Graph = { param($m, $u, $b) throw 'no Graph in this test' }; GraphRoles = { $null }; Sleep = { param($s) }; TimeoutSeconds = 60; LateResultSeconds = 0; SettleWaits = @()
+                    RegistryServer = 'acr.azurecr.io'; Tag = 'v3.1.92-abcdef123456'; Digest = { param($l, $r, $t) if ($l -eq 'acr.azurecr.io' -and $r -eq 'si-orchestrator' -and $t -eq 'v3.1.92-abcdef123456') { $script:NewDigest } else { '' } }
+                    Gate = { param($h) [pscustomobject]@{ Go = $true; LockTaken = $true; Reason = 'no pipeline run is going (test)' } }; ExitGate = { param($h) $script:PD.Exits++ } }
+            foreach ($k in $More.Keys) { $a[$k] = $More[$k] }
+            Invoke-SIUpdaterPostRollDbInit @a
+        }
+    }
+    BeforeEach {
+        $script:PL = New-Object System.Collections.Generic.List[string]
+        $script:PF = New-Object System.Collections.Generic.List[string]
+        Mock Write-UpdLog { $script:PL.Add([string]$m) }
+        Mock Add-SIUpdaterFailureIf { $script:PF.Add(('{0}|{1}|{2}' -f $Step, $Code, $Text)) }
+    }
+
+    It 'the post-roll run starts caj-si-dbinit with the new image digest and the new code''s settings' {
+        $w = New-PdWorld
+        $r = Invoke-PostRollDbInit $w
+        $r.Ok | Should -BeTrue; $r.Action | Should -Be 'ok'
+        $r.Image | Should -Be $script:NewImg
+        $w.Starts.Count | Should -Be 1
+        $w.Starts[0].Image | Should -Be $script:NewImg -Because 'the release''s own si-orchestrator, pinned by the registry''s digest -- never the engine jobs'' old image'
+        [string]$w.Job.properties.template.containers[0].image | Should -Be $script:NewImg
+        # the settings: exactly what THIS code's Invoke-SIUpdaterDbJob hands the job (a reference run of it, same world)
+        $post = $w.Starts[0].Env
+        $ref = New-PdWorld
+        $null = Invoke-SIUpdaterDbJob -SIRoot $script:SIRoot -Store $ref.Store -ResourceGroup 'rg' -SubscriptionId 's' -Arm $ref.ArmSeam -Lists $ref.Lists -Graph { param($m, $u, $b) throw 'x' } -GraphRoles { $null } -Sleep { param($s) } -LateResultSeconds 0 -Image $script:NewImg
+        $want = $ref.Starts[0].Env
+        foreach ($k in @($want.Keys | Where-Object { $_ -ne 'SI_DBINIT_RUN' })) { $post[$k] | Should -Be $want[$k] -Because "the new code's value of $k" }
+        @($post.Keys | Where-Object { $_ -ne 'SI_DBINIT_RUN' }).Count | Should -Be @($want.Keys | Where-Object { $_ -ne 'SI_DBINIT_RUN' }).Count
+        $post['SI_DBINIT_BY'] | Should -Be 'updater'
+        $post['SI_DBINIT_SUPPORT_READ'] | Should -Be $script:SrCid
+        $w.Exits | Should -Be 1 -Because 'the install''s lock is let go after the run'
+        $script:PF.Count | Should -Be 0
+    }
+    It 'it runs again when the version did not change (every post-roll run; no version compare)' {
+        $w = New-PdWorld
+        $r1 = Invoke-PostRollDbInit $w
+        $r2 = Invoke-PostRollDbInit $w
+        $r1.Action | Should -Be 'ok'; $r2.Action | Should -Be 'ok'
+        $w.Starts.Count | Should -Be 2 -Because 'the same release twice: the job is started each time (it changes only what differs)'
+        $w.Starts[1].Image | Should -Be $script:NewImg
+        # the wiring: the post-roll run calls it on every run, before the web app steps, with the release's own code
+        Mock Invoke-SIUpdaterPostRollDbInit { $script:PL.Add('dbinit:' + $SIRoot); [pscustomobject]@{ Ok = $true; Action = 'ok' } }
+        Mock Invoke-SIUpdaterWebAppStepsAfter { $script:PL.Add('web-app-steps') }
+        Mock Invoke-SIUpdaterVulnViewStep { $null }
+        Mock Invoke-SIUpdaterSingleRevisionStep { [pscustomobject]@{ Ok = $true } }
+        $script:PL.Clear()
+        $null = Invoke-SIUpdaterPostRollRun -Store $w.Store -SubscriptionId 's' -ResourceGroup 'rg'
+        $null = Invoke-SIUpdaterPostRollRun -Store $w.Store -SubscriptionId 's' -ResourceGroup 'rg'
+        $seen = @($script:PL | Where-Object { $_ -like 'dbinit:*' -or $_ -eq 'web-app-steps' })
+        $seen.Count | Should -Be 4
+        $seen[0] | Should -Be ('dbinit:' + $siAutoRoot); $seen[1] | Should -Be 'web-app-steps'; $seen[2] | Should -BeLike 'dbinit:*'
+    }
+    It 'a failed dbinit is a loud warning (si-upd-0814), not a pass -- and never a rollback' {
+        $w = New-PdWorld @{ JobFails = $true }
+        $r = Invoke-PostRollDbInit $w
+        $r.Ok | Should -BeFalse; $r.Action | Should -Be 'failed'
+        @($script:PF | Where-Object { $_ -like 'post-roll|si-upd-0814|*did not complete in the post-roll run*' }).Count | Should -Be 1
+        ($script:PL -join "`n") | Should -Match 'WARNING: si-upd-0814: the database setup job caj-si-dbinit did not complete'
+        $r.Reason | Should -Match 'the release stays installed'
+        @($w.Arm | Where-Object { $_ -match '/jobs/caj-si-(flow|updater)' -and $_ -notmatch '^GET ' }).Count | Should -Be 0 -Because 'nothing is rolled back'
+        # an image whose digest cannot be read: not started on any other image -- loud too
+        $w2 = New-PdWorld
+        $r2 = Invoke-PostRollDbInit $w2 -More @{ Digest = { param($l, $r, $t) '' } }
+        $r2.Action | Should -Be 'no-image'; $w2.Starts.Count | Should -Be 0
+        @($script:PF | Where-Object { $_ -like 'post-roll|si-upd-0814|*' }).Count | Should -Be 2
+        # a WAIT of the run gate (a pipeline run): never beside it -- loud, nothing started
+        $w3 = New-PdWorld
+        $r3 = Invoke-PostRollDbInit $w3 -More @{ Gate = { param($h) [pscustomobject]@{ Go = $false; LockTaken = $false; Reason = 'a pipeline run is going (test)' } } }
+        $r3.Action | Should -Be 'waits'; $w3.Starts.Count | Should -Be 0; $w3.Exits | Should -Be 0
+        @($script:PF | Where-Object { $_ -like 'post-roll|si-upd-0814|*' }).Count | Should -Be 3
+    }
+    It 'no second dbinit starts while one runs' {
+        $w = New-PdWorld @{ Running = $true }
+        $r = Invoke-PostRollDbInit $w
+        $r.Action | Should -Be 'busy'; $r.Ok | Should -BeFalse
+        $w.Starts.Count | Should -Be 0 -Because 'an execution of caj-si-dbinit still runs after the wait'
+        @($w.Arm | Where-Object { $_ -match '/executions/caj-si-dbinit-busy\?' }).Count | Should -BeGreaterThan 0 -Because 'the running one was waited for'
+        @($script:PF | Where-Object { $_ -like 'post-roll|si-upd-0814|*still runs*' }).Count | Should -Be 1
+        # the running one ENDS within the wait: then ONE run is started, after it
+        $w2 = New-PdWorld @{ Running = $true; BusyEnds = $true }
+        $r2 = Invoke-PostRollDbInit $w2
+        $r2.Action | Should -Be 'ok'; $w2.Starts.Count | Should -Be 1
+    }
+    It 'executions that cannot be read count as busy: nothing is started, the mark stays pending, si-upd-0814 says why' {
+        $w = New-PdWorld @{ RunsUnreadable = $true }
+        $ver = Get-SIUpdaterReleaseVersion -SIRoot $script:SIRoot
+        $r = Invoke-PostRollDbInit $w
+        $r.Action | Should -Be 'busy'; $r.Ok | Should -BeFalse
+        $w.Starts.Count | Should -Be 0 -Because 'a run may be going that this run cannot see'
+        @($w.Arm | Where-Object { $_ -match '/jobs/caj-si-dbinit/start\?' }).Count | Should -Be 0
+        $r.Reason | Should -Match ([regex]::Escape("the database setup job's runs could not be read"))
+        $r.Reason | Should -Match ([regex]::Escape("at the updater's next run"))
+        @($script:PF | Where-Object { $_ -like "post-roll|si-upd-0814|*the database setup job's runs could not be read*" }).Count | Should -Be 1
+        $m1 = $w.Rows['DbJobPostRoll'] | ConvertFrom-Json
+        $m1.state | Should -Be 'pending'; $m1.version | Should -Be $ver; $m1.why | Should -Be 'skipped: busy'
+        # the next try (still unreadable): still nothing started, still pending, its first 'since' kept
+        $r2 = Invoke-PostRollDbInit $w -More @{ Tries = 1 }
+        $r2.Action | Should -Be 'busy'; $w.Starts.Count | Should -Be 0
+        $m2 = $w.Rows['DbJobPostRoll'] | ConvertFrom-Json
+        $m2.state | Should -Be 'pending'; [int]$m2.tries | Should -Be 2; [string]$m2.since | Should -Be ([string]$m1.since)
+    }
+    It 'a pending mark that cannot be written is raised in the run report (si-upd-0814), not only a log line' {
+        $w = New-PdWorld @{ RunsUnreadable = $true }
+        $inner = $w.Store.Invoke
+        $w.Store = [pscustomobject]@{ Server = 'sqlserver.example'; Database = 'sqldb-si-pro'
+            Invoke = { param($Sql, $Params, $Mode) if ($Mode -eq 'nonquery' -and $Sql -match "N'DbJobPostRoll'") { throw 'write refused (test)' }; & $inner $Sql $Params $Mode }.GetNewClosure() }
+        $r = Invoke-PostRollDbInit $w
+        $r.Action | Should -Be 'busy'
+        $w.Rows.ContainsKey('DbJobPostRoll') | Should -BeFalse
+        @($script:PF | Where-Object { $_ -like 'post-roll|si-upd-0814|*pending mark could not be written*' }).Count | Should -Be 1
+    }
+    It 'a grant new in release N lands on the FIRST update to N (N-1 -> N), not the one after' {
+        $w = New-PdWorld
+        # the update N-1 -> N: before the roll the running (old) updater starts the job on the engine jobs' image of that
+        # moment (N-1's) -- that image does not know N's new grant
+        $pre = Invoke-SIUpdaterDbJob -SIRoot $script:SIRoot -Store $w.Store -ResourceGroup 'rg' -SubscriptionId 's' -Arm $w.ArmSeam -Lists $w.Lists -Graph { param($m, $u, $b) throw 'x' } -GraphRoles { $null } -Sleep { param($s) } -LateResultSeconds 0
+        $pre.Action | Should -Be 'ok'
+        $w.Starts[0].Image | Should -Be $script:OldImg
+        $w.Grants.Contains('support-read') | Should -BeFalse -Because 'N-1''s image does not give it'
+        # ... the roll; then the post-roll run of the SAME update, on N's updater image
+        $r = Invoke-PostRollDbInit $w
+        $r.Action | Should -Be 'ok'
+        $w.Starts.Count | Should -Be 2
+        $w.Starts[1].Image | Should -Be $script:NewImg
+        $w.Starts[1].Env['SI_DBINIT_SUPPORT_READ'] | Should -Be $script:SrCid
+        $w.Grants.Contains('support-read') | Should -BeTrue -Because 'N''s grant is applied within the update that installed N'
+    }
+    It 'a skipped post-roll dbinit stays pending and runs at the next updater run, not the next update' {
+        $w = New-PdWorld
+        $ver = Get-SIUpdaterReleaseVersion -SIRoot $script:SIRoot
+        # the post-roll run: the gate says WAIT (a pipeline run) -- nothing started, loud, and the mark says pending for this version
+        $r1 = Invoke-PostRollDbInit $w -More @{ Gate = { param($h) [pscustomobject]@{ Go = $false; LockTaken = $false; Reason = 'a pipeline run is going (test)' } } }
+        $r1.Action | Should -Be 'waits'; $w.Starts.Count | Should -Be 0
+        $m1 = $w.Rows['DbJobPostRoll'] | ConvertFrom-Json
+        $m1.state | Should -Be 'pending'; $m1.version | Should -Be $ver
+        # the mark is the updater's OWN row: cfg.UpdaterWakeState (the engine is DENIED every write there -- proven on real SQL in
+        # SIv3-SupportReadSql), read only when the updater wrote it
+        Get-SIUpdaterPostRollDbInitMarkSql | Should -Match "INSERT cfg\.UpdaterWakeState \(Name, Value, UpdatedBy\) VALUES \(N'DbJobPostRoll', @Value, N'caj-si-updater'\)"
+        Get-SIUpdaterPostRollDbInitMarkSql -Read | Should -Match "FROM cfg\.UpdaterWakeState WHERE Name = N'DbJobPostRoll' AND UpdatedBy = N'caj-si-updater'"
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\pro-settings\SI-EngineGrants.ps1')) | Should -Match ([regex]::Escape("@{ Object = 'cfg.UpdaterWakeState';   Verbs = 'INSERT, UPDATE, DELETE' }"))
+        @($script:PF | Where-Object { $_ -like 'post-roll|si-upd-0814|*' }).Count | Should -Be 1
+        $seams = @{ Arm = $w.ArmSeam; Lists = $w.Lists; Graph = { param($m, $u, $b) throw 'x' }; GraphRoles = { $null }; Sleep = { param($s) }; TimeoutSeconds = 60; LateResultSeconds = 0; SettleWaits = @()
+                    RegistryServer = 'acr.azurecr.io'; Tag = 'v3.1.92-abcdef123456'; Digest = { param($l, $r, $t) $script:NewDigest }; ExitGate = { param($h) $script:PD.Exits++ } }
+        # the NEXT UPDATER RUN (an image check, minutes later; no new release): the run gate is still WAIT -- still pending, warned again
+        $s1 = $seams.Clone(); $s1.Gate = { param($h) [pscustomobject]@{ Go = $false; LockTaken = $false; Reason = 'still a pipeline run (test)' } }
+        $r2 = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $script:SIRoot -Store $w.Store -ResourceGroup 'rg' -SubscriptionId 's' -Seams $s1
+        $r2.Action | Should -Be 'waits'; $w.Starts.Count | Should -Be 0
+        ($w.Rows['DbJobPostRoll'] | ConvertFrom-Json).state | Should -Be 'pending'
+        @($script:PF | Where-Object { $_ -like 'post-roll|si-upd-0814|*' }).Count | Should -Be 2 -Because 'the warning stays until it succeeds'
+        # the run after: the gate says GO -- the job runs on the release's image, its own result row reads back, the mark is cleared
+        $s2 = $seams.Clone(); $s2.Gate = { param($h) [pscustomobject]@{ Go = $true; LockTaken = $true; Reason = 'no pipeline run (test)' } }
+        $r3 = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $script:SIRoot -Store $w.Store -ResourceGroup 'rg' -SubscriptionId 's' -Seams $s2
+        $r3.Action | Should -Be 'ok'
+        $w.Starts.Count | Should -Be 1; $w.Starts[0].Image | Should -Be $script:NewImg
+        $w.Grants.Contains('support-read') | Should -BeTrue
+        $m3 = $w.Rows['DbJobPostRoll'] | ConvertFrom-Json
+        $m3.state | Should -Be 'done'; $m3.version | Should -Be $ver
+        # nothing pending any more: the next run starts nothing
+        $null = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $script:SIRoot -Store $w.Store -ResourceGroup 'rg' -SubscriptionId 's' -Seams $s2
+        $w.Starts.Count | Should -Be 1
+        # a mark of ANOTHER version is not this code's to run
+        $w.Rows['DbJobPostRoll'] = '{"version":"0.0.1","state":"pending","at":"2026-12-13T00:00:00Z","lastTry":"2026-12-13T00:00:00Z","tries":1,"why":"skipped: waits"}'
+        $null = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $script:SIRoot -Store $w.Store -ResourceGroup 'rg' -SubscriptionId 's' -Seams $s2
+        $w.Starts.Count | Should -Be 1
+        # the wiring: an updater run that is NOT an update (the 15-minute image check) asks for the pending run first
+        Set-RunMocks
+        Mock New-SIUpdaterProStore { $script:PD.Store }
+        Mock Invoke-SIUpdaterPostRollDbInitPending { $script:Seen.Add('dbinit-pending'); $null }
+        Mock Invoke-SIUpdaterImageCheckRun { $script:Seen.Add('image-check'); 0 }
+        Mock Invoke-SIUpdaterCustomerTrustStep { $null }
+        $e = & $script:UpdEnv; $e.SI_UPDATER_MODE = 'image-check'; $e.SI_UPDATER_PRO_SQL_SERVER = 'sqlserver.example'; $e.SI_UPDATER_PRO_SQL_DATABASE = 'sqldb-si-pro'
+        # (an image check holds its log lines in $global:SI_UpdaterQuiet -- let go here, or every later suite's lines vanish)
+        try { $null = @(Invoke-SIUpdater -Env $e 6>&1) } finally { $global:SI_UpdaterQuiet = $null; $global:SI_ImageCheckIdle = $null }
+        $script:Seen | Should -Contain 'dbinit-pending'
+        [array]::IndexOf(@($script:Seen), 'dbinit-pending') | Should -BeLessThan ([array]::IndexOf(@($script:Seen), 'image-check'))
+        $script:Seen | Should -Not -Contain 'manifest' -Because 'no update runs for it'
+    }
+    It 'with the signed grant procedure OFF, the engine grants come through the post-roll job from the new code (nothing applied only by outgoing code)' {
+        $w = New-PdWorld
+        $r = Invoke-PostRollDbInit $w -Env @{ SI_Setup_SignedGrantProcedure = 'false' }
+        $r.Action | Should -Be 'ok'
+        $envH = $w.Starts[0].Env
+        $envH['SI_DBINIT_SIGNED_GRANTS'] | Should -Be '0'
+        $w.Starts[0].Image | Should -Be $script:NewImg
+        # what THIS code's job does with exactly that input: the engine's user, role and grants, its read right on the
+        # database's own load, asset tagging's access -- the grants the updater's own path gives when the procedure is off
+        . Import-SIDbInitSqlSources -SIRoot $script:SIRoot
+        $in = Read-SIDbInitInput -Env $envH
+        $in.Ok | Should -BeTrue -Because ([string]$in.Reason)
+        $in.SignedGrants | Should -BeFalse
+        $steps = @((Get-SIDbInitPlan -DbInput $in).Batches | ForEach-Object { $_.Step })
+        $steps | Should -Contain 'engine'
+        $steps | Should -Contain 'engine-load'
+        $steps | Should -Contain 'tagging'
+        @($steps | Where-Object { $_ -like 'procedure-*' }).Count | Should -Be 0 -Because 'the procedure is off: the grants are the job''s own batches'
+        $sql = ((Get-SIDbInitPlan -DbInput $in).Batches | Where-Object { $_.Step -eq 'engine-load' }).Sql
+        $sql | Should -Be (Get-SIEngineDatabaseGrantSql) -Because 'the same SQL the updater''s own grant path sends (Invoke-SIUpdaterEngineDatabaseGrant)'
+    }
+}
+
 Describe 'the chain: a post-roll change of release N acts within release N''s own update' {
     It 'the update rolls (the updater moved), starts the post-roll run with the mode it carries, and that run reaches the post-roll steps' {
         # 1. the update of release N (run by the old updater code): it moves the updater, and starts the post-roll run --

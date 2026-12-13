@@ -176,7 +176,9 @@ if (@($cfgPlan.Files | Where-Object { $_.Kind -eq 'assettagging' }).Count) { Wri
 
 # ---- the vulnerability close-loop's target as a connector (cfg.Connector, phase E): only what differs ----
 $connPlan = [pscustomobject]@{ Rows = @(); Skipped = @() }
-$connScript = Join-Path $siRoot 'engine\asset-cmdb\_shared\SI-Connector.ps1'
+# PUB-6: the Pro parts through the ONE seam (engine\_shared\SI-ProParts.ps1)
+if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'engine', '_shared', 'SI-ProParts.ps1')) }
+$connScript = Join-SIProPartPath -Root $siRoot -Name 'cmdb.connector'
 if (Test-Path -LiteralPath $connScript) {
     . $connScript
     $existingConnectors = @()
@@ -317,11 +319,12 @@ foreach ($l in (Get-SIV1ParityLines -Forced @($v1Parity.Forced) -Connectors $v1C
 $cmdbMigration = $null
 try {
     # the CMDB migration is part of the paid CMDB (the Pro package carries it); a copy without it has nothing to migrate
-    if ($auditStore -and $auditStore.Invoke -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Import-SICmdbCsv.ps1'))) {
-        $cmdbMigration = & (Join-Path $PSScriptRoot 'Import-SICmdbCsv.ps1') -InstallPath $siRoot -Invoke $auditStore.Invoke -Apply -NoThrow
+    $cmdbCsvTool = Join-SIProPartPath -Root (Split-Path -Parent $PSScriptRoot) -Name 'cmdb.importcsv'
+    if ($auditStore -and $auditStore.Invoke -and (Test-Path -LiteralPath $cmdbCsvTool)) {
+        $cmdbMigration = & $cmdbCsvTool -InstallPath $siRoot -Invoke $auditStore.Invoke -Apply -NoThrow
     }
 } catch {
-    Write-Host ("[WARN] the v2.2 CMDB.csv could not be migrated into the Pro CMDB: {0} -- run setup\Import-SICmdbCsv.ps1 -Apply" -f $_.Exception.Message) -ForegroundColor Yellow
+    Write-Host ("[WARN] the v2.2 CMDB.csv could not be migrated into the Pro CMDB: {0} -- run {1} -Apply" -f $_.Exception.Message, (Get-SIProPartRelative -Name 'cmdb.importcsv' -Windows)) -ForegroundColor Yellow
 }
 foreach ($c in $retire) {
     $to = $c.Path + '.imported'

@@ -37,6 +37,9 @@
 
 # NO Set-StrictMode here -- it leaks into the caller's scope.
 
+# framework SEC-CHANGE-1 point 3: a right of the list is removed only with its unused proof recorded (SI-RightRemoval.ps1)
+if (-not (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1'))) { . (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1') }
+
 # Microsoft.App/containerApps/authConfigs: the token store kept in blob storage WITH A MANAGED IDENTITY (azureBlobStorage.
 # blobContainerUri + managedIdentityResourceId) is in the preview api-versions only (2024-10-02-preview on); the GA
 # 2024-03-01 / 2025-01-01 / 2025-07-01 document only the SAS-URL form, which SecurityInsight never uses. A parameter.
@@ -1108,7 +1111,9 @@ function Invoke-SIBuiltInAuthKeyRingMove {
           [Parameter(Mandatory)][string]$PrincipalId, [string]$IdentityName = 'id-si-web', [AllowEmptyString()][string]$VaultId = '',
           [scriptblock]$Probe, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
           [int]$Tries = 6, [int]$PauseSeconds = 10, [int]$RevisionTries = 18,
-          [string]$AppApiVersion = $script:SIBuiltInAuthAppApi, [string]$RoleApiVersion = $script:SIBuiltInAuthRoleApi)
+          [string]$AppApiVersion = $script:SIBuiltInAuthAppApi, [string]$RoleApiVersion = $script:SIBuiltInAuthRoleApi,
+          # the approved list to decide the removal by (framework SEC-CHANGE-1 point 3; default the shipped one; a test seam)
+          $RightsList = '__shipped__')
     $lines = New-Object System.Collections.Generic.List[string]
     $support = New-Object System.Collections.Generic.List[string]
     $res = { param([bool]$Ok, [string]$State) [pscustomobject]@{ Ok = $Ok; State = $State; Lines = $lines.ToArray(); Support = $support.ToArray() } }
@@ -1190,7 +1195,7 @@ function Invoke-SIBuiltInAuthKeyRingMove {
         }
         # ---- 3. the Key Vault rights go ----
         if (-not "$VaultId".Trim()) { $lines.Add(('{0}: runs on its own key store; the install''s Key Vault is not known here, so {1}''s Key Vault rights were not checked' -f $web, $IdentityName)); return (& $res $true 'waiting') }
-        $removed = 0; $failed = 0
+        $removed = 0; $failed = 0; $kept = 0
         foreach ($k in $script:SIBuiltInAuthWebKeyNames) {
             $scope = '{0}/keys/{1}' -f $VaultId.Trim().TrimEnd('/'), $k
             $step = 'the Support app removes {0}''s role "Key Vault Crypto Service Encryption User" on the key {1} ({2}) -- the web app no longer uses it' -f $IdentityName, $k, $scope
@@ -1203,6 +1208,12 @@ function Invoke-SIBuiltInAuthKeyRingMove {
             }
             foreach ($as in $have) {
                 $aid = [string](Get-SIBuiltInAuthProp $as @('id'))
+                # framework SEC-CHANGE-1 point 3: the role is a row of the approved list (web.keyvault.*) -- removed only with its
+                # unused proof recorded (SI-RightRemoval.ps1); else KEPT, one line, reported by the live-rights read
+                $dec = if (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) { Get-SIRightRemovalSafeDecision -List $RightsList -Role 'web' -Value 'Key Vault Crypto Service Encryption User' -Identity $IdentityName }
+                       else { [pscustomobject]@{ Allowed = $false; Line = ('kept: {0} still holds Key Vault Crypto Service Encryption User -- the removal check (SI-RightRemoval.ps1) is not loaded, so it is not removed (framework SEC-CHANGE-1)' -f $IdentityName) } }
+                if (-not $dec.Allowed) { $kept++; $lines.Add(('{0}: {1} (the key {2})' -f $web, [string]$dec.Line, $k)); continue }
+                if ("$($dec.Line)".Trim()) { $lines.Add(('{0}: {1} (the key {2})' -f $web, [string]$dec.Line, $k)) }
                 try { $null = & $Arm 'DELETE' ('{0}?api-version={1}' -f $aid, $RoleApiVersion) $null }
                 catch {
                     if ("$($_.Exception.Message)" -match '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden') { $support.Add($step); continue }
@@ -1221,6 +1232,7 @@ function Invoke-SIBuiltInAuthKeyRingMove {
         if ($failed) { return (& $res $false 'failed') }
         if ($support.Count) { return (& $res $true 'needs-support') }
         if ($removed) { return (& $res $true 'removed') }
+        if ($kept) { return (& $res $true 'kept') }
         $lines.Add(('{0}: runs on its own key store; {1} holds no Key Vault right on its keys' -f $web, $IdentityName))
         return (& $res $true 'in-place')
     } catch {

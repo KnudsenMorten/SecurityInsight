@@ -61,9 +61,18 @@ builder.Services
     })
     .WithHttpTransport(o => o.Stateless = true)
     .AddAuthorizationFilters()
+    // L7 (framework API-MCP-SECURE-DESIGN-1): one audit line per tool call, tied to the person (McpCallAudit.cs)
+    .WithRequestFilters(f => f.AddCallToolFilter(McpCallAudit.Filter()))
     .WithTools<EstateMcpTools>();
 
+// L2 (framework API-MCP-SECURE-DESIGN-1): /mcp answers only on its expected host names and refuses a foreign browser Origin
+var originGuard = McpOriginGuard.FromConfiguration(builder.Configuration);
+builder.Services.AddSingleton(originGuard);
+
 var app = builder.Build();
+
+// L2 FIRST, before the sign-in: a call on a foreign host name or from a foreign web page is refused before anything else runs
+app.Use(async (ctx, next) => { if (await originGuard.AllowAsync(ctx)) await next(); });
 
 app.UseAuthentication();
 app.UseAuthorization();

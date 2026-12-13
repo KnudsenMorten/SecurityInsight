@@ -66,11 +66,15 @@ public static class ProDataSql
     /// never shows a collection while the data sync is still loading it -- the wall board showed 0 findings and a
     /// 25,794-row fragment of a 1.1M-row collection mid-run ("trust is broken") -- and never a part of a run that is not
     /// trusted: "the newest" is the published run's collection, for every view alike.
+    /// #1494 (security): a NAMED collection (a link's ?c=, a chat tool's collectionId) is read only when it meets the one
+    /// membership rule (<see cref="PublishedRun.ReadableCollection"/>): a loading, retired, not-ready or newer-than-published
+    /// collection reads no rows -- never the published one instead.
     public const string CollectionCte = $"""
 WITH c AS (
     SELECT TOP (1) col.CollectionId, col.CollectionTime
     FROM sidata.Collection AS col
-    WHERE (@CollectionId IS NULL AND col.CollectionId = {PublishedRun.DetailedId}) OR CONVERT(nvarchar(64), col.CollectionId) = @CollectionId
+    WHERE (@CollectionId IS NULL AND col.CollectionId = {PublishedRun.DetailedId})
+       OR (CONVERT(nvarchar(64), col.CollectionId) = @CollectionId AND {PublishedRun.ReadableCollection})
     ORDER BY CASE WHEN col.Kind = N'Detailed' THEN 0 ELSE 1 END, col.CollectionTime DESC
 )
 """;
@@ -115,11 +119,12 @@ OPTION (RECOMPILE);
 
     /// The collections a person can open: complete ones, never past the published run (a newer one is not trusted yet), and
     /// never one marked removed (owner 2026-11-19: a collection whose findings the retention removed is never listed -- only
-    /// its trend totals stay).
+    /// its trend totals stay). #1494: the list is exactly the collections a named id may read (<see cref="CollectionCte"/>) --
+    /// the one membership rule, so a listed collection never reads empty.
     public const string Collections = $"""
 SELECT TOP (@Top) CONVERT(nvarchar(64), col.CollectionId) AS CollectionId, col.CollectionTime, col.Kind, col.[Rows] AS RowTotal, CONVERT(nvarchar(64), col.RunId) AS RunId
 FROM sidata.Collection AS col
-WHERE col.Status = N'Complete' AND col.RetiredAt IS NULL AND col.CollectionTime <= ISNULL({PublishedRun.DetailedTime}, col.CollectionTime)
+WHERE {PublishedRun.ReadableCollection}
 ORDER BY col.CollectionTime DESC;
 """;
 

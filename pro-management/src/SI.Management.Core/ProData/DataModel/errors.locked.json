@@ -1274,6 +1274,60 @@
     "since": null
   },
   {
+    "code": "si-upd-0813",
+    "title": "Another application can change the secrets in the SecurityInsight Key Vault",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "An application that is not part of SecurityInsight holds a role on the installation's Key Vault that lets it read and change every secret there. SecurityInsight has changed nothing. If you do not know the application, remove its role in the Key Vault's Access control (IAM).",
+    "internalNote": "#1025b (security audit #987, finding #1025): the updater (setup/_shared/SI-SecurityBaseline.ps1 Invoke-SIVaultForeignRoleCheck, every update run, read only) lists the install vault's role assignments (atScope(): at the vault and inherited) and flags Key Vault Secrets Officer / Key Vault Administrator / Key Vault Data Access Administrator held by a ServicePrincipal whose object id is not one of the user-assigned identities in the install's resource group. People and groups are not flagged, nor Key Vault Secrets User (a VM / Arc identity or an app registration of a server install reads by design). One WARNING line per holder (object id, role, scope) in the update log; cfg.InstallState 'VaultForeignRoles' (state found) -- the hourly heartbeat's Warnings carry this code while the record is found and at most 3 days old. Never removed by the updater (it removes no right it did not make).",
+    "whoActs": "customer",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "customer",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "customer",
+        "text": "Open the SecurityInsight Key Vault > Access control (IAM) > Role assignments and look at the application the update log names. If it is not yours (or no longer needed), remove its role. The warning ends after the next update."
+      },
+      {
+        "who": "support",
+        "text": "Read the update log's 'Key Vault ... holds' line: the application's object id, the role and where it is assigned. When it is the Support app's own old installer grant, remove it through the Support app and read the role list back."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0814",
+    "title": "The database setup did not run on the new version after an update",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "After the update, SecurityInsight runs its database setup once more on the new version. That run did not finish this time. The new version is installed and keeps running; the database setup is tried again at the updater's next run, by itself.",
+    "internalNote": "3.1.92: the post-roll run (SI_UPDATER_MODE = post-roll, the release's own updater image, #1262) starts caj-si-dbinit again on the release's own si-orchestrator image pinned by its registry digest and with the new code's settings (container/updater/_shared/SI-UpdaterDatabase.ps1 Invoke-SIUpdaterPostRollDbInit over Invoke-SIUpdaterDbJob). Raised in the run report (step post-roll) when that run did not complete: the release's image digest could not be read, the run gate answered WAIT (a pipeline run), an execution of caj-si-dbinit still ran after the wait, or the run failed / recorded no result of its own (the updater log names the execution; the job's own lines are in the install's workspace). Never a rollback: the release stays installed; the mark cfg.UpdaterWakeState DbJobPostRoll stays pending and the updater's next run (of any kind) tries the job again until it reads back. Executions of caj-si-dbinit that cannot be read count as busy (nothing started).",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the updater's 'WARNING: si-upd-0814' line of the post-roll run (it names why and the execution), then the job's own lines for that execution. When the job failed, start it again after the cause is fixed with setup\\Start-SIDbInitJob.ps1 through the Support app, and read its result row back."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
     "code": "si-perm-1001",
     "title": "SecurityInsight's identity is missing a Microsoft Graph permission",
     "causeClass": "permission",

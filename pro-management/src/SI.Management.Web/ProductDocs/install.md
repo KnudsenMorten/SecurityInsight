@@ -91,6 +91,21 @@ A Pro install in your own network only adds its network:
     -PrivateNetwork -VnetId '<resource id of your virtual network>' -HubVnetId '<resource id of your hub virtual network>' -WebAppAccess internal
 ```
 
+#### Outbound hosts for a private network install
+
+Your firewall must allow these hosts outbound and must **not** decrypt (TLS-inspect) them. A firewall that inspects them
+breaks image pulls, image builds and sign-in, often with no clear error. The install prints the same list, with your
+subnet names, before it creates anything. Its check from inside your network names any host it cannot reach, or whose
+TLS your firewall inspects or drops.
+
+| From subnet | Hosts (TCP 443 unless noted) | Azure service tags |
+|---|---|---|
+| The apps subnet (snet-si-apps): SecurityInsight's jobs, web app and MCP server | mcr.microsoft.com, *.data.mcr.microsoft.com, login.microsoftonline.com, *.login.microsoft.com, management.azure.com, graph.microsoft.com, api.securitycenter.microsoft.com, api.security.microsoft.com, api.loganalytics.io, *.ods.opinsights.azure.com, *.ingest.monitor.azure.com, api.msrc.microsoft.com, invardia.com, portal.invardia.com. Only when you use them: api.shodan.io, your Azure OpenAI resource, your ServiceNow instance | AzureActiveDirectory, AzureResourceManager, AzureMonitor, MicrosoftContainerRegistry, AzureFrontDoor.FirstParty |
+| The endpoints subnet (snet-si-endpoints): the private endpoints and the registry's image builds | mcr.microsoft.com, *.data.mcr.microsoft.com, api.nuget.org; archive.ubuntu.com and security.ubuntu.com (HTTP, TCP 80) | AzureKeyVault, Storage, EventHub, AzureActiveDirectory, AzureMonitor (TCP 443 and 12000) |
+
+DNS: SecurityInsight's database, Key Vault, storage and registry resolve to their private addresses through the private
+DNS zones the install lists. Every other host resolves publicly.
+
 The Pro install deploys the whole environment and runs nothing yet. Its updater asks Invardia for the licence at once; once it
 is approved, the installation takes its licence and install key, installs the Pro release of its update ring and starts,
 by itself.

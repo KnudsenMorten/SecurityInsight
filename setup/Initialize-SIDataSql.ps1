@@ -101,7 +101,8 @@ if (Test-Path -LiteralPath $cmdbSchemaPath) {
     $applied = Invoke-SIProSchemaApply -SIRoot $siRoot -Invoke $invoke -Names cmdbsync -Log { param($m) Write-Host $m }
     if ($applied.Action -ne 'applied') { throw ("Initialize-SIDataSql: {0}" -f $applied.Reason) }
     # the SQL CMDB connector's check (the Pro package carries it; the free version has the tables, not the connector)
-    $cmdbSyncLib = Join-Path $siRoot 'engine\asset-cmdb\_shared\SI-CmdbSqlSync.ps1'
+    if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }   # PUB-6: the ONE seam
+    $cmdbSyncLib = Join-SIProPartPath -Root $siRoot -Name 'cmdb.sqlsync'
     $cmdbOk = $true
     if (Test-Path -LiteralPath $cmdbSyncLib) { . $cmdbSyncLib; $cmdbOk = ([int](& $invoke (Get-SICmdbSqlSchemaCheckSql) @{} 'scalar') -eq 1) }
     if (-not $cmdbOk) { throw 'Initialize-SIDataSql: the CI tables (cmdbsync.ConfigurationItem ..., the view cmdbsync.vConfigurationItem) are missing after the schema was applied.' }

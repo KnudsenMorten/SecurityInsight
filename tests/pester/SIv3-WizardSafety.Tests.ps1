@@ -20,7 +20,7 @@ BeforeAll {
     $script:NewSpn  = Join-Path $script:Wiz 'backend\New-SISpn.ps1'
 
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:Server, [ref]$null, [ref]$null)
-    foreach ($fn in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Test-SIWizardRequestAllowed', 'Test-SIWizardSessionSecret', 'Add-SIWizardSessionSecretToPage' }, $true))) {
+    foreach ($fn in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Test-SIWizardRequestAllowed', 'Test-SIWizardSessionSecret', 'Add-SIWizardSessionSecretToPage', 'Get-SIWizardListenPlan' }, $true))) {
         . ([scriptblock]::Create($fn.Extent.Text))
     }
     $spnAst = [System.Management.Automation.Language.Parser]::ParseFile($script:NewSpn, [ref]$null, [ref]$null)
@@ -354,5 +354,24 @@ Describe 'setup runs with rights on the SI resource group only -- outside it is 
         # #564: an Azure portal path (was an az group create command)
         $script:Infra | Should -Match ([regex]::Escape('CUSTOMER TASK, once: an Owner of subscription {2} creates it in {1} (Azure portal: Resource groups > Create)'))
         $script:Infra | Should -Not -Match 'az group create'
+    }
+}
+
+Describe '#1023b (security audit #987): the wizard listens on a FREE loopback port, never the fixed 8766' {
+    It 'the wizard listens on a free loopback port chosen at start' {
+        $p = Get-SIWizardListenPlan -Port 0 -IsWindowsHost $true -FreePort { 49731 }
+        $p.Port | Should -Be 49731
+        $p.Prefix | Should -Be 'http://localhost:49731/'
+        (Get-SIWizardListenPlan -Port 0 -IsWindowsHost $false -FreePort { 50001 }).Prefix | Should -Be 'http://127.0.0.1:50001/' -Because 'where no admin URL reservation is needed the loopback address is bound explicitly'
+        (Get-SIWizardListenPlan -Port 9100 -IsWindowsHost $true -FreePort { throw 'not asked' }).Prefix | Should -Be 'http://localhost:9100/' -Because 'an explicit -Port is kept'
+        # the real picker: a port the OS gave on loopback (never 0)
+        (Get-SIWizardListenPlan -Port 0 -IsWindowsHost $false).Port | Should -BeGreaterThan 0
+        # the script: no fixed default port, the listener built from the plan; the host check still allows both loopback names
+        $src = [IO.File]::ReadAllText($script:Server)
+        $src | Should -Match '\[ValidateRange\(0, 65535\)\]\[int\]\$Port = 0,'
+        $src | Should -Not -Match '\$Port = 8766'
+        $src | Should -Match '\$prefix\s+= \$plan\.Prefix'
+        Test-SIWizardRequestAllowed -HostHeader '127.0.0.1:50001' -Origin 'http://127.0.0.1:50001' -Method POST -ContentType 'application/json' -Port 50001 | Should -BeNullOrEmpty
+        Test-SIWizardRequestAllowed -HostHeader 'localhost:8766' -Origin $null -Method GET -ContentType $null -Port 50001 | Should -Match 'not this wizard'
     }
 }

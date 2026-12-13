@@ -172,10 +172,11 @@ try {
     # Import Set table -- the connection, the table, its columns against the columns sent, the column mapping -- recorded for
     # the web app's data health page, the heartbeat and the daily mail (engine\asset-cmdb\_shared\SI-SnowVerify.ps1). Reads
     # only; it never fails this job.
-    $snowCheck = Join-Path $siRoot 'engine\asset-cmdb\_shared\SI-SnowVerify.ps1'
+    if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }   # PUB-6: the ONE seam
+    $snowCheck = Join-SIProPartPath -Root $siRoot -Name 'snow.verify'
     if (-not $DryRun -and (Test-Path -LiteralPath $snowCheck) -and (Test-SIFeatureAvailable -Feature 'servicenow-connector').Allowed) {
         try {
-            if (-not (Get-Command -Name Read-SIConnectorRows -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\asset-cmdb\_shared\SI-Connector.ps1') }
+            if (-not (Get-Command -Name Read-SIConnectorRows -ErrorAction SilentlyContinue)) { . (Join-SIProPartPath -Root $siRoot -Name 'cmdb.connector') }
             . $snowCheck
             $null = Invoke-SISnowChecks -Store (New-SIConnectorRegistryStore) -Trigger daily -Log $log
         } catch { & $log 'WARN' ('The ServiceNow check could not finish: {0} -- the verification results above are not affected.' -f $_.Exception.Message) }

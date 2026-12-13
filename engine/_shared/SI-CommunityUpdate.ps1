@@ -55,7 +55,9 @@ $script:SICommunityRetiredManifest      = 'engine/_shared/SI-PreviousReleaseFile
 # Files only the PRO package carries (Get-SICommunityInstallKind): a folder with any of them is never updated from the
 # community channel -- that would replace SecurityInsight Pro with the public edition. The paid engines and the Pro install
 # steps only: the update client (engine/_shared/SI-InvardiaUpdate.ps1) ships in BOTH editions since PRO-COMMUNITY-SAME.
-$script:SICommunityProOnlyMarkers       = @('setup/_shared/SI-GuidedInstallPro.ps1', 'engine/asset-cmdb/Invoke-SICmdb.ps1')
+# (PUB-6: named through the ONE seam, engine/_shared/SI-ProParts.ps1)
+if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-ProParts.ps1')) }
+$script:SICommunityProOnlyMarkers       = @((Get-SIProPartRelative -Name 'install.pro'), (Get-SIProPartRelative -Name 'cmdb.run'))
 
 # =====================================================================================================================
 #  Pure helpers

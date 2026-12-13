@@ -333,11 +333,36 @@ Describe 'on real SQL: the deploy, then the read identity' {
         Invoke-On $script:DbName "DELETE FROM cfg.UpdaterWakeState WHERE Name IN (N'UpdaterRelease', N'EngineJobGrants'); IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Names') ALTER TABLE cfg.UpdaterWakeState DROP CONSTRAINT CK_UpdaterWakeState_Names; ALTER TABLE cfg.UpdaterWakeState DROP CONSTRAINT CK_UpdaterWakeState_Name; ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions'));"
         { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'UpdaterRelease', N'x', N'probe')" } | Should -Throw
         $all = Split-SIProSchemaBatches -Sql ([IO.File]::ReadAllText((Join-Path $script:Root 'sql\si-pro-settings.sql'))) -Split 'blank'
-        $mig = @($all | Where-Object { $_ -match 'NOCHECK CONSTRAINT CK_UpdaterWakeState_Name|ADD CONSTRAINT CK_UpdaterWakeState_Names' })
+        $mig = @($all | Where-Object { $_ -match 'NOCHECK CONSTRAINT CK_UpdaterWakeState_Name;|ADD CONSTRAINT CK_UpdaterWakeState_Names ' -and $_ -match "NOT LIKE '%UpdaterRelease%'" })
         $mig.Count | Should -Be 2
         foreach ($round in 1, 2) { foreach ($b in $mig) { Invoke-On $script:DbName $b } }
         Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'UpdaterRelease', N'x', N'probe'); DELETE FROM cfg.UpdaterWakeState WHERE Name = N'UpdaterRelease';"
         { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'SomethingElse', N'x', N'probe')" } | Should -Throw -Because 'the full list still holds'
+    }
+    It 'ON REAL SQL (3.1.92): the post-roll dbinit mark DbJobPostRoll is the updater''s own row -- every table shape takes it after the schema runs again, and the ENGINE identity cannot write it' -Skip:(-not $script:HasSql) {
+        $all = Split-SIProSchemaBatches -Sql ([IO.File]::ReadAllText((Join-Path $script:Root 'sql\si-pro-settings.sql'))) -Split 'blank'
+        $mig = @($all | Where-Object { $_ -match "CK_UpdaterWakeState_(Name|Names|List)\b" -and $_ -match '(NOCHECK|ADD) CONSTRAINT' })
+        $mig.Count | Should -Be 5 -Because 'L-a (2) and the DbJobPostRoll growth (3)'
+        # every earlier shape: the short 3.1.91 list, the 3.1.91 full list -- then the schema twice (repeatable)
+        foreach ($shape in @("N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions'", "N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease'")) {
+            Invoke-On $script:DbName ("DELETE FROM cfg.UpdaterWakeState WHERE Name IN (N'UpdaterRelease', N'EngineJobGrants', N'DbJobPostRoll'); DECLARE @s nvarchar(400); WHILE EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState')) BEGIN SELECT TOP (1) @s = N'ALTER TABLE cfg.UpdaterWakeState DROP CONSTRAINT ' + QUOTENAME(name) FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState'); EXEC (@s); END; ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN ({0}));" -f $shape)
+            { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'DbJobPostRoll', N'x', N'probe')" } | Should -Throw
+            foreach ($round in 1, 2) { foreach ($b in $mig) { Invoke-On $script:DbName $b } }
+            Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'DbJobPostRoll', N'x', N'probe'); DELETE FROM cfg.UpdaterWakeState WHERE Name = N'DbJobPostRoll';"
+            { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'SomethingElse', N'x', N'probe')" } | Should -Throw -Because 'the full list still holds'
+        }
+        # the updater writes the mark (its own write SQL); the ENGINE identity may read it, never write, change or remove it
+        . (Join-Path $script:Root 'container\updater\_shared\SI-UpdaterDatabase.ps1')
+        $w = (Get-SIUpdaterPostRollDbInitMarkSql) -replace '@Value', "N'{""version"":""3.1.92"",""state"":""pending""}'"
+        Invoke-On $script:DbName $w
+        $read = Get-SIUpdaterPostRollDbInitMarkSql -Read
+        ([string](@(Invoke-On $script:DbName $read -Rows)[0].Value)) | Should -Match '"pending"'
+        ([string](@(Invoke-On $script:DbName $read -Login 'probe_engine' -Password $script:Pw -Rows)[0].Value)) | Should -Match '"pending"' -Because 'the engine reads it (the heartbeat)'
+        { Invoke-On $script:DbName "UPDATE cfg.UpdaterWakeState SET Value = N'{""state"":""done""}' WHERE Name = N'DbJobPostRoll'" -Login 'probe_engine' -Password $script:Pw } | Should -Throw -Because 'DENY UPDATE'
+        { Invoke-On $script:DbName "DELETE FROM cfg.UpdaterWakeState WHERE Name = N'DbJobPostRoll'" -Login 'probe_engine' -Password $script:Pw } | Should -Throw -Because 'DENY DELETE'
+        Invoke-On $script:DbName "DELETE FROM cfg.UpdaterWakeState WHERE Name = N'DbJobPostRoll'"
+        { Invoke-On $script:DbName ($w) -Login 'probe_engine' -Password $script:Pw } | Should -Throw -Because 'DENY INSERT -- the engine cannot make the mark either'
+        ([string](@(Invoke-On $script:DbName $read -Rows)[0].Value)) | Should -Be '' -Because 'nothing the engine sent reached the table'
     }
     It 'the runner''s SQL Server takes ledger tables (2022 or later)' -Skip:(-not $script:HasSql) {
         $script:Ver | Should -BeGreaterOrEqual 16 -Because 'append-only ledger tables need SQL Server 2022 -- else the proof runs on the test VM'

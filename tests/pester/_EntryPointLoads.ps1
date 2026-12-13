@@ -12,11 +12,55 @@
 
 function Get-SIRelPath([string]$Root, [string]$Path) { [IO.Path]::GetRelativePath($Root, $Path).Replace('\', '/') }
 
+# PUB-6: free code names a Pro part through the ONE seam (engine/_shared/SI-ProParts.ps1: Join-SIProPartPath /
+# Get-SIProPartPath / Get-SIProPartRelative -Name <key>) -- the scan reads the seam's own table for those keys
+$script:SIProPartTableCache = $null
+function Get-SIProPartTableFor([string]$Root) {
+    if ($null -eq $script:SIProPartTableCache) {
+        $script:SIProPartTableCache = @{}
+        $seam = Join-Path $Root 'engine/_shared/SI-ProParts.ps1'
+        if (Test-Path -LiteralPath $seam) { . $seam; $t = Get-SIProPartTable; foreach ($k in $t.Keys) { $script:SIProPartTableCache[$k] = [string]$t[$k] } }
+    }
+    $script:SIProPartTableCache
+}
+$script:SIProPartSeamNames = @('Join-SIProPartPath', 'Get-SIProPartPath', 'Get-SIProPartRelative')
+function Get-SIProPartLoadTargets {
+    <# the .ps1 parts the seam calls inside -Node name: -Name 'key' (a constant), or -Name $v / $v[i] where an enclosing
+       foreach over $v lists the keys as constants #>
+    param([string]$Root, $Node)
+    $tbl = Get-SIProPartTableFor $Root
+    $out = [System.Collections.Generic.List[string]]::new()
+    $calls = $Node.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in $script:SIProPartSeamNames }, $true)
+    foreach ($c in $calls) {
+        $el = @($c.CommandElements)
+        $arg = $null
+        for ($i = 1; $i -lt $el.Count - 1; $i++) { if ($el[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $el[$i].ParameterName -eq 'Name') { $arg = $el[$i + 1]; break } }
+        if (-not $arg) { continue }
+        $keys = @()
+        if ($arg -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $keys = @($arg.Value) }
+        else {
+            $v = $arg.Find({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)
+            if ($v) {
+                $vn = $v.VariablePath.UserPath; $p = $c.Parent
+                while ($p -and -not ($p -is [System.Management.Automation.Language.ForEachStatementAst] -and $p.Variable.VariablePath.UserPath -eq $vn)) { $p = $p.Parent }
+                if ($p) { $keys = @($p.Condition.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value } | Where-Object { $tbl.ContainsKey($_) }) }
+            }
+        }
+        foreach ($k in $keys) { if ($tbl.ContainsKey($k) -and $tbl[$k] -like '*.ps1') { $out.Add($tbl[$k]) } }
+    }
+    @($out)
+}
+
 function Get-SIJobEntryPoints {
     param([Parameter(Mandatory)][string]$Root)
     $cfg = Get-Content -Raw -LiteralPath (Join-Path $Root 'container/_shared/SI-ContainerConfig.ps1')
     $list = [System.Collections.Generic.List[string]]::new()
     foreach ($m in [regex]::Matches($cfg, "(?:Script\s*=\s*|\`$script\s*=\s*)'((?:engine|container|setup)/[^']+\.ps1)'")) { $list.Add($m.Groups[1].Value) }
+    # the paid engines' scripts, named through the seam (Script = (Get-SIProPartRelative -Name 'key') / $script = Get-SIProPartRelative -Name 'key')
+    $tbl = Get-SIProPartTableFor $Root
+    foreach ($m in [regex]::Matches($cfg, "(?:Script\s*=\s*\(?|\`$script\s*=\s*)Get-SIProPartRelative -Name '([^']+)'")) {
+        $k = $m.Groups[1].Value; if ($tbl.ContainsKey($k) -and $tbl[$k] -match '^(engine|container|setup)/.+\.ps1$') { $list.Add($tbl[$k]) }
+    }
     foreach ($f in Get-ChildItem -LiteralPath (Join-Path $Root 'container') -File -Filter '*.ps1') {
         if ($f.Name -match '^(Start|Invoke)-') { $list.Add('container/' + $f.Name) }
     }
@@ -74,6 +118,13 @@ function Get-SIFileLoadsUncached {
     $dots = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot }, $true)
     foreach ($d in $dots) {
         $e = $d.CommandElements[0]
+        # PUB-6: a load through the seam (. (Join-SIProPartPath ... -Name 'key'), or . $v where $v = Join-SIProPartPath ...)
+        $pp = @(Get-SIProPartLoadTargets -Root $Root -Node $e)
+        if (-not $pp.Count -and $e -is [System.Management.Automation.Language.VariableExpressionAst]) {
+            $vn0 = $e.VariablePath.UserPath
+            foreach ($a in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.Left.VariablePath.UserPath -eq $vn0 }, $true)) { $pp = @(Get-SIProPartLoadTargets -Root $Root -Node $a.Right); if ($pp.Count) { break } }
+        }
+        if ($pp.Count) { foreach ($t in $pp) { if ((Test-Path -LiteralPath (Join-Path $Root $t)) -and $t -ne $Rel) { $out.Add($t) } }; continue }
         $segs = @(& $consts $e)
         if (-not ($segs | Where-Object { $_ -like '*.ps1' }) -and $e -is [System.Management.Automation.Language.VariableExpressionAst]) {
             $vn = $e.VariablePath.UserPath

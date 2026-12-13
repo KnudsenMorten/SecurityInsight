@@ -2937,19 +2937,22 @@ function Get-SIInstallStepTable {
         $p = $r.Value
         $lines = @($p.Lines)
         foreach ($l in $lines) { Write-SIInstallConsole -Ctx $ctx -Text ('  ' + $l) -Color $(if ($l -like 'MISSING*') { 'Yellow' } elseif ($l -like 'NOT CHECKED*' -or $l -like 'note*') { 'DarkYellow' } else { 'Gray' }) }
+        # PRIVATE-NO-TLS-INSPECT-1: BEFORE anything is created, per subnet the hosts to allow outbound and NOT to TLS-inspect
+        $egressLines = @(Get-SIInstallProp $p 'EgressLines')
+        foreach ($l in $egressLines) { if ($l) { Write-SIInstallConsole -Ctx $ctx -Text ('  ' + $l) -Color 'Cyan' } }
         $nc = @(@($p.NotChecked) | ForEach-Object { [string]$_.Line })
         $notes = @(@($p.Notes) | ForEach-Object { [string]$_.Line })
         if (-not [bool]$p.Ok) {
             $list = @(Format-SIPrivateNetworkPreflightMissing -Missing @($p.Missing))
             throw (New-SIInstallFailure -Message ('Private network: {0} prerequisite(s) missing. Nothing was created. {1}' -f $list.Count, ($list -join ' ')) `
                 -ActionText 'Your network team (or you) creates or grants every item in the list -- all of them, the install found them in one go -- then run the install command again:' -Command $ctx.ResumeCommand `
-                -Detail ([ordered]@{ missing = $list; notChecked = $nc; notes = $notes; lines = $lines }))
+                -Detail ([ordered]@{ missing = $list; notChecked = $nc; notes = $notes; lines = $lines; egress = $egressLines }))
         }
         $zones = @($p.Zones)
         $msg = 'Private network: every prerequisite that could be read is in place -- the network, the subnets, the build subnet''s outbound path and the private DNS zones ({0}).' -f ($zones -join ', ')
         if ($nc.Count) { $msg += (' Not checked (could not be read; the install checks again when it makes them): {0}.' -f ($nc -join '; ')) }
         if ($notes.Count) { $msg += (' Notes: {0}.' -f ($notes -join '; ')) }
-        New-SIInstallResult -State $(if ($nc.Count -or $notes.Count) { 'warning' } else { 'ok' }) -Message $msg -Detail ([ordered]@{ lines = $lines })
+        New-SIInstallResult -State $(if ($nc.Count -or $notes.Count) { 'warning' } else { 'ok' }) -Message $msg -Detail ([ordered]@{ lines = $lines; egress = $egressLines })
     }
 
     $t['resource-group'] = {

@@ -13,6 +13,26 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.92 — Security update: tighter access checks, and the MCP server works for Pro again
+
+### New
+- **Security image release overview.** A new page under Operations shows each security image update: when it was found, when work started, when each ring got it and how long each step took.
+- **Protection switches on by itself.** Signed-change protection now switches on by itself after 14 days in which nothing would have been refused. A SuperAdmin can switch it back with a reason. Operations > Guards shows its state in one line.
+- **Hosts to exempt from TLS inspection.** A private installation lists the hosts that must not be inspected, before anything is created, and its network check names any host your firewall inspects or blocks.
+
+### Fixes
+- **The MCP server works for Pro again.** Pro installations' MCP server answered as if no Pro licence were installed.
+- **Smaller fixes to data reads.**
+- **Security image updates are named by Microsoft's image** in task texts and What's new.
+
+### Security
+- **The MCP server accepts requests only for its own address**, and records each tool call with the caller.
+- **Rights are checked on every update** against the approved list; extra rights are reported, never removed silently.
+- **System Documentation shows only SecurityInsight's own identities.**
+- **Support can be granted rights on the installation's subscription just in time**, removed when the install ends.
+- **Release checks run every conformance check** before a release.
+- **Database setup now runs again from the new version's code at the end of every update**; if it cannot run then, the updater keeps trying until it has, and the status report shows it until then.
+
 ## v3.1.91 — Sign in once when installing, and tighter control of who starts SecurityInsight's jobs
 
 ### New
@@ -22,7 +42,7 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 - **Documentation for every script you run.** Seventeen more scripts you run at an installation have their own documentation page, a preview mode (-WhatIf) and a transcript.
 
 ### Fixes
-- **Support access changes only when the portal says so:** an answer that leaves the access level out no longer changes it.
+- **Support access changes only when the portal says so:** an answer without an access level keeps the level you have.
 - **Support sessions are matched to the session you approved** in the Invardia portal.
 - **Fewer status messages to Invardia:** at most one extra status message every 15 minutes, and the end of a run is never lost.
 

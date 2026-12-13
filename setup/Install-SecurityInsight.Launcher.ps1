@@ -192,11 +192,19 @@
     install's update ring (-UpdateRing).
 .PARAMETER KeepDownload
     Keep the downloaded release folder after a successful install (it is always kept after a stop, for -Resume).
+.PARAMETER SupportGrantsSubscription
+    Invardia staff only, with -ViaSupportApp: where you gave the Invardia Support app User Access Administrator above the
+    install subscription (a management group or the tenant root) and its access level is setup, the Support app gives
+    itself Contributor on the install subscription only, for this run only. It is removed when the installer ends
+    (succeeded or stopped) and read back; the lines it prints name the grant and its removal. Without that parent right
+    nothing is granted and nothing is installed: the one grant your administrator must make is named.
 
 .OUTPUTS
     Exit code: the installer's -- 0 installed (warnings included), 1 a step failed (fix it and run again with -Resume),
     2 a check failed, 3 the settings are not valid. 3 also when Invardia cannot be read or refuses the release of the
-    ring, or a check of the download fails (nothing was installed).
+    ring, or a check of the download fails (nothing was installed). With -SupportGrantsSubscription: 2 when the Support
+    app could not give itself the right (nothing was installed); 4 when its right on the subscription could not be removed
+    after the installer -- the installer's own result is printed, and a "STILL HELD" line names how to remove it now.
 
 .EXAMPLE
     Invoke-WebRequest https://invardia.com/support/si/Install-SecurityInsight.ps1 -OutFile Install-SecurityInsight.ps1
@@ -314,6 +322,9 @@ param(
     [string]$Version,
     # keep the downloaded release folder after a successful install
     [switch]$KeepDownload,
+    # with -ViaSupportApp: the Support app's just-in-time Contributor on the install subscription, for this run only
+    # (framework SUPPORT-JIT-SUB-GRANT-1, through Invardia's shared Use-InvardiaSupportInstallSubscription)
+    [switch]$SupportGrantsSubscription,
     # Tests only: Download { param($Url, $OutFile) }, RunInstaller { param($Path, $Arguments) } -> exit code, TempRoot,
     # NoteDir, SignIn { param($TenantId, $SubscriptionId) } -> @{ TenantId; Account; Token }, GetPackage { param($Url, $Token) } ->
     # @{ Status; Body; Error }, TrustedKeys { } -> the update-signing keys, CodeRoot (the package root its code is loaded from),
@@ -335,7 +346,7 @@ $__siLauncherVersion = ''
 $__siLauncherFiles = [ordered]@{}
 $ErrorActionPreference = 'Stop'
 
-$siOwn = @('Version', 'KeepDownload', 'LauncherSeams')
+$siOwn = @('Version', 'KeepDownload', 'SupportGrantsSubscription', 'LauncherSeams')
 $seam = @{}; if ($LauncherSeams) { foreach ($k in @($LauncherSeams.Keys)) { $seam[[string]$k] = $LauncherSeams[$k] } }
 
 # ---- the version line: first, before anything else is printed ----
@@ -495,10 +506,75 @@ function Get-SILauncherResumeDecision {
 
 function Get-SILauncherPassThrough {
     <# PURE. The parameters for the full installer: every one given, unchanged, except the launcher's own. #>
-    param([System.Collections.IDictionary]$Bound, [string[]]$Own = @('Version', 'KeepDownload', 'LauncherSeams'))
+    param([System.Collections.IDictionary]$Bound, [string[]]$Own = @('Version', 'KeepDownload', 'SupportGrantsSubscription', 'LauncherSeams'))
     $a = @{}
     foreach ($k in @($Bound.Keys)) { if ([string]$k -notin $Own) { $a[[string]$k] = $Bound[$k] } }
     $a
+}
+
+function Get-SILauncherSupportGrantRefusal {
+    <#
+        PURE apart from Get-Command. framework SUPPORT-JIT-SUB-GRANT-1: why -SupportGrantsSubscription cannot be used ('' = it
+        can), decided BEFORE anything is read or downloaded. -Subscription: the install subscription (-SubscriptionId, else
+        the support session's). Invardia's shared helper must be loaded (a Connect-InvardiaSupport session of 2026-12-05 or
+        newer): SecurityInsight never grants a right of its own.
+    #>
+    param([bool]$ViaSupportApp, [AllowEmptyString()][string]$Subscription)
+    if (-not $ViaSupportApp) { return '-SupportGrantsSubscription is for an install through the Invardia Support app only: add -ViaSupportApp, inside a Connect-InvardiaSupport session.' }
+    if ("$Subscription".Trim() -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return '-SupportGrantsSubscription needs the install subscription: give -SubscriptionId.' }
+    foreach ($n in 'Use-InvardiaSupportInstallSubscription', 'Get-InvardiaSupportSelfGrantReport') {
+        if (-not (Get-Command -Name $n -ErrorAction SilentlyContinue)) { return ('-SupportGrantsSubscription needs {0} from Invardia''s Connect-InvardiaSupport (2026-12-05 or newer): connect the support session again with the current script.' -f $n) }
+    }
+    ''
+}
+
+function Invoke-SILauncherSupportGrantRun {
+    <#
+        framework SUPPORT-JIT-SUB-GRANT-1. Runs the installer INSIDE Invardia's shared Use-InvardiaSupportInstallSubscription:
+        the Support app's Contributor on -SubscriptionId only, granted before the installer, removed and read back in its
+        finally (succeeded OR stopped). SecurityInsight writes no grant itself. Afterwards, ALWAYS, the deploy report's lines
+        (Get-InvardiaSupportSelfGrantReport, DEPLOY-REPORT-1 part 3) are printed. Returns @{ Code; Ran; Lines }:
+          the installer's exit code; 2 when the grant was refused (nothing installed: the helper names the right the
+          customer's administrator must give); 4 when the grant could not be removed after the installer -- whatever the
+          installer's own result (said on its own line), with a "STILL HELD" line naming the removal step.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$RunInstaller, [Parameter(Mandatory)][string]$Installer,
+          [Parameter(Mandatory)][System.Collections.IDictionary]$Arguments, [Parameter(Mandatory)][string]$SubscriptionId,
+          [Parameter(Mandatory)][string]$Reason)
+    $st = @{ Ran = $false; Code = 1 }
+    $code = 0; $held = $false
+    try {
+        $null = Use-InvardiaSupportInstallSubscription -SubscriptionId $SubscriptionId -Reason $Reason -ArgumentList @($RunInstaller, $Installer, $Arguments, $st) -ScriptBlock {
+            param($ri, $inst, $a, $s)
+            $s.Ran = $true
+            # the installer's own failure is ITS result (exit 1): caught here, so an error the helper throws after this point
+            # can only be the removal's
+            try { $s.Code = [int](@(& $ri $inst $a) | Select-Object -Last 1) }
+            catch { $s.Code = 1; Write-Host ('The installer stopped: {0}' -f $_.Exception.Message) -ForegroundColor Red }
+        }
+        $code = [int]$st.Code
+    } catch {
+        $msg = $_.Exception.Message
+        if (-not $st.Ran) {
+            Write-Host ('The Invardia Support app could not give itself the right to install on subscription {0}: {1} Nothing was installed.' -f $SubscriptionId, $msg) -ForegroundColor Red
+            $code = 2
+        } else {
+            # a Contributor left on the customer's subscription is a security state, never a success: exit 4, whatever the
+            # installer's own result was (that stays visible below)
+            Write-Host ('The Support app''s right on subscription {0} could not be removed after the installer: {1}' -f $SubscriptionId, $msg) -ForegroundColor Red
+            $held = $true
+            $code = 4
+        }
+    }
+    $lines = @()
+    try { $lines = @(Get-InvardiaSupportSelfGrantReport | ForEach-Object { [string]$_ }) } catch { $lines = @(('the rights the Support app granted ITSELF: could not be listed ({0})' -f $_.Exception.Message)) }
+    if ($held) {
+        $lines += @(
+            ('the installer itself ended with exit code {0} ({1})' -f [int]$st.Code, $(if ([int]$st.Code -eq 0) { 'installed' } else { 'stopped' })),
+            ('STILL HELD: Contributor on subscription {0} -- remove it now: in this support session run Remove-InvardiaSupportInstallSubscription (it removes and reads back); if it fails again, remove the Invardia Support app''s Contributor role assignment on /subscriptions/{0} in the portal and read it back.' -f $SubscriptionId))
+    }
+    foreach ($l in $lines) { Write-Host $l -ForegroundColor $(if ($l -like 'STILL HELD:*') { 'Red' } else { 'Gray' }) }
+    [pscustomobject]@{ Code = $code; Ran = [bool]$st.Ran; Held = [bool]$held; InstallerCode = $(if ($st.Ran) { [int]$st.Code } else { $null }); Lines = $lines }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -743,6 +819,14 @@ do {
         if (-not $supState) { Write-Host 'With -ViaSupportApp, run the install inside a Connect-InvardiaSupport session for this tenant. Nothing was downloaded or installed.' -ForegroundColor Red; $code = 3; break }
         if ("$TenantId".Trim() -and "$($supState.TenantId)".Trim() -ne "$TenantId".Trim()) { Write-Host ('The support session is for tenant {0}, not for -TenantId {1}: connect the session to this tenant first. Nothing was downloaded or installed.' -f $supState.TenantId, $TenantId) -ForegroundColor Red; $code = 3; break }
     }
+    # ---- framework SUPPORT-JIT-SUB-GRANT-1: -SupportGrantsSubscription is checked here too, before anything is downloaded ----
+    $grantSub = ''; $grantHeld = $false
+    if ($SupportGrantsSubscription) {
+        $grantSub = "$SubscriptionId".Trim()
+        if (-not $grantSub -and $ViaSupportApp -and $supState) { try { $grantSub = "$($supState.SubscriptionId)".Trim() } catch { $grantSub = '' } }
+        $why = Get-SILauncherSupportGrantRefusal -ViaSupportApp ([bool]$ViaSupportApp) -Subscription $grantSub
+        if ($why) { Write-Host ('{0} Nothing was downloaded or installed.' -f $why) -ForegroundColor Red; $code = 3; break }
+    }
     if ($PSVersionTable.PSVersion.Major -lt 6) {
         # Windows PowerShell 5.1: Invardia and the download need TLS 1.2
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
@@ -931,7 +1015,16 @@ do {
     # ring 0 included)
     if ($null -ne $script:SILauncherRecordedRing -and -not $pass.Contains('UpdateRing')) { $pass['UpdateRing'] = [int]$script:SILauncherRecordedRing }
     Write-Host ('Step {0} of {0}: running the installer of SecurityInsight {1} ({2}) with {3} parameter(s) as given: {4}' -f $steps, $treeVersion, $editionName, $pass.Count, $installer)
-    $code = [int](@(& $runInstaller $installer $pass) | Select-Object -Last 1)
+    if ($SupportGrantsSubscription -and -not $WhatIfPreference) {
+        # framework SUPPORT-JIT-SUB-GRANT-1: the Support app's Contributor on the install subscription for this run only
+        Write-Host ('The Invardia Support app gives itself Contributor on subscription {0} for this run only (removed when the installer ends).' -f $grantSub)
+        $grantRun = Invoke-SILauncherSupportGrantRun -RunInstaller $runInstaller -Installer $installer -Arguments $pass -SubscriptionId $grantSub `
+            -Reason ('SecurityInsight {0} install through the Support app (Install-SecurityInsight -SupportGrantsSubscription)' -f $treeVersion)
+        $code = [int]$grantRun.Code; $grantHeld = [bool]$grantRun.Held
+    } else {
+        if ($SupportGrantsSubscription) { Write-Host 'With -WhatIf the Support app grants itself nothing.' -ForegroundColor Yellow }
+        $code = [int](@(& $runInstaller $installer $pass) | Select-Object -Last 1)
+    }
 
     if ($code -eq 0 -and -not $KeepDownload -and "$dir".Trim()) {
         try { [IO.Directory]::Delete($dir, $true) } catch { }
@@ -941,7 +1034,7 @@ do {
         Write-Host 'The downloaded release folder is removed (-KeepDownload keeps it).'
     } elseif ("$dir".Trim() -or $tree) {
         Write-Host ('Release files: {0}' -f $tree)
-        if ($code -ne 0) { Write-Host '  The same command with -Resume continues from here.' -ForegroundColor Yellow }
+        if ($code -ne 0 -and -not $grantHeld) { Write-Host '  The same command with -Resume continues from here.' -ForegroundColor Yellow }
     }
 } while ($false)
 } finally {

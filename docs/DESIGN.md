@@ -7281,7 +7281,8 @@ SuperAdmin-signed adoption commit") and the owner's answer of 2026-11-04 (framew
 only) on rings 0/1, read the log, then ENFORCE ring by ring (0, 1, 2/3), each install with one SuperAdmin-signed adoption
 step"). Code: `engine/_shared/SI-SignedRequests.ps1` (`Invoke-SISignedRequestEnforcement`, called first at every wake-up
 of the pipeline runner), `pro-management/src/SI.Management.Web/Audit/AuditFilter.cs` (every mutating handler that ran
-records the person's token), `Pages/Admin/SignedRequests` (Configuration > Signed requests).
+records the person's token), `Audit/SignedRequestStatus.cs` + `Pages/Admin/_SignedRequestsLine.cshtml` (the one line on
+Operations > Guards; #1375), `Pages/Admin/SignedRequests` (the old URL, now a redirect, and the manual adoption's POST).
 
 1. **Record (the input of the adoption).** The runner's first wake-up on this version records, per enforced kind, the row
    count and a SHA-256 over the rows (the catalog's recorded columns in their order, the rows in primary-key order, as JSON
@@ -7290,7 +7291,7 @@ records the person's token), `Pages/Admin/SignedRequests` (Configuration > Signe
    record.
 2. **Observe** -- the default at every install until it is adopted. What would be refused is reported (audit
    `signedrequest.change.would-refuse` once per commit with its counts per kind, one run-log line); nothing is held, no
-   resend is refused. The page says "Waiting for adoption by a SuperAdmin"; the heartbeat sends the shared any-product field
+   resend is refused. The line says "observing since ..."; the heartbeat sends the shared any-product field
    `SignedRequests` { mode, checked, wouldRefuse, refused, sinceUtc } (the counts since the record, or the adoption) plus
    `adoptedUtc` and `waitingSince` -- on for every ring (Invardia 1.0.1165); `SI_Uplink_SendSignedRequests` off turns it off.
 3. **The adoption -- SI's form of the framework's adoption step.** A SuperAdmin presses *Adopt the recorded configuration*:
@@ -7299,6 +7300,29 @@ records the person's token), `Pages/Admin/SignedRequests` (Configuration > Signe
    SuperAdmin (the app role in the token, or their own assignment on Configuration > Access) and the hash is EXACTLY the
    recorded one; else the request is refused with the reason (`signedrequest.adoption.refuse`) and the install stays
    observe. A verified adoption (`signedrequest.adoption.adopt`) starts enforcement at that install.
+3a. **Automatic adoption (#1375; owner 2026-11-25, "Automatic, hide details").** SecurityInsight adopts by itself when the
+   install has been observe only for 14 days, nothing would have been refused in the last 14 days (the larger of the audit
+   trail's `signedrequest.change.would-refuse` count and the journal + resends counted directly, so a lost audit row cannot
+   let it adopt), no web change is still waiting for its signed request, and no product writer would be refused
+   (`$script:SISignedProductWriters`: the updater, the Support app and support scripts, setup, the template releases, the
+   job request queue, the engine jobs, the web app's background work -- none is web-written; a test reads their code).
+   Adopting re-records the configuration as it is then and moves the cut-over to the newest ids (nothing from before is
+   held), in one statement that checks again that nothing unsigned arrived; who = `SecurityInsight`; audit
+   `signedrequest.adoption.auto-adopt`. Not adopted: it says why once a day (WARN + `signedrequest.adoption.auto-wait`).
+   **#1653 (3.1.92):** a change or resend whose signed request is `not-verifiable` (only the token's claims + SHA-256 kept)
+   is never a would-refuse in observe, yet it would be held once adopted -- so it is counted apart (`NotVerifiable`,
+   `SendsNotVerifiable`), blocks the automatic adoption in its own state `notverifiable` with its own words ("made with a
+   sign-in that cannot be verified ... make such a change again in the browser, signed in"), and is said once a day like
+   the others. The guarded adopt statement is unchanged (anything without a VERIFIED signed request stops it).
+   **Switch back** (owner 2026-11-25, "Yes, SuperAdmin + reason"): a SuperAdmin's signed request with a required reason
+   (`cfg.SignedRequestAdoption` Kind `revert`), decided by the runner like an adoption, makes the install observe only
+   again (`signedrequest.adoption.revert`: who, when, why; a warning line) and restarts the 14 days. **Link sessions**
+   (one-page magic links, department sign-in links) carry no Entra token, and no link session can write a checked kind
+   (their roles hold no Exempt / Review / Override / Administer, an exemption is decided only by the ladder or by object id /
+   Entra sign-in, Admin pages are out of the link area) -- so nothing a link user does is refused after adoption
+   (`LinkSessionSignedRequestTests` pins every web writer of a checked table). **The page** is one line on Operations > Guards ("protected since ... · n refused
+   in 14 days" / "observing since ... · adopts by itself on ..." / "n change(s) would be refused -- not adopted"); the hashes
+   and the manual adoption sit in a collapsed details view for SuperAdmins; `/Admin/SignedRequests` redirects there.
 4. **Enforced.** A web-written change after the record on a kind the engine acts on, without a verified signed request --
    also a later write to an adopted row -- holds every NEW pipeline run (a running run is never stopped) until it is undone
    or made again signed in; a resend into a connector without one is refused. "Web-written" is the database's word

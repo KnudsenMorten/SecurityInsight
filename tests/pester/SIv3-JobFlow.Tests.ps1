@@ -1104,10 +1104,12 @@ Describe 'the retired asset-properties job (#412)' {
     }
     It 'Bootstrap no longer creates the job, and the guided install does not ask for it' {
         $b = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1')
-        $b | Should -Match "foreach \(\`$pro in 'asset-correlation', 'asset-cmdb'\)"
+        # the Pro engines Bootstrap adds where their code is: correlation by its folder, the CMDB engine through the ONE seam (PUB-6) -- asset-properties is none of them
+        $b | Should -Match "if \(Test-Path -LiteralPath \(Join-Path \`$PSScriptRoot 'engine\\asset-correlation'\)\) \{ \`$Engines \+= 'asset-correlation' \}"
+        $b | Should -Match "Get-SIProPartPath -Root \`$PSScriptRoot -Name 'cmdb\.folder'\) \{ \`$Engines \+= 'asset-cmdb' \}"
         $b | Should -Match "\`$Engines = @\(\`$Engines \| Where-Object \{ \`$_ -ne 'asset-properties' \}\)"
         # the guided install's Pro jobs, where the Pro copy carries them (Test-Path; the Community copy has no Pro jobs)
-        $gp = Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallPro.ps1'
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1'); $gp = Join-SIProPartPath -Root $script:SIRoot -Name 'install.pro'   # PUB-6: the ONE seam
         if (Test-Path -LiteralPath $gp) { ([regex]::Match((Get-Content -Raw -LiteralPath $gp), "\`$e = @\([^)]*\)").Value) | Should -Not -Match 'asset-properties' }
     }
 }

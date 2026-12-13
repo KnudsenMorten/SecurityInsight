@@ -1537,7 +1537,10 @@ $summary.SuiteResults = @(foreach ($o in $outs) {
     [ordered]@{ Suite = $o.Name; Kind = $o.Kind; Status = (Get-SIQuickGateItemLabel -Outcome $o)
                 Seconds = $o.Seconds; Passed = $o.Passed; Failed = $o.Failed; Skipped = $o.SkipCount; ScaleNotRun = $o.ScaleNotRun; Total = $o.Total
                 SkipReasons = @($o.Skips | ForEach-Object { '{0}: {1}' -f $_.Test, $_.Because } | Select-Object -First 20)
-                Reason = $(if ($reasons.Contains([string]$o.Name)) { [string]$reasons[[string]$o.Name] } else { '' }) }
+                Reason = $(if ($reasons.Contains([string]$o.Name)) { [string]$reasons[[string]$o.Name] } else { '' })
+                # framework CONFORMANCE-SELF-CHECK-1: WHICH tests failed (names, at most 50) -- a self-check is failed only when ITS
+                # test is among them (release\SI-ConformanceSelfCheck.ps1 Get-SIConformanceResults)
+                Failures = @($o.Failures | ForEach-Object { [string]$_.Test } | Where-Object { $_ } | Select-Object -First 50) }
 })
 $summary.Skipped = @($verdict.Skipped); $summary.ScaleNotRun = [ordered]@{ Tests = $verdict.ScaleTests; Suites = @($verdict.ScaleOnly); Text = 'not run (Scale, on demand)' }
 $summary.Seconds = [int]((Get-Date) - $started).TotalSeconds

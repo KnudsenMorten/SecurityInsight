@@ -74,6 +74,12 @@ public static class EnvironmentReportBuilder
         return lines;
     }
 
+    /// PURE. DOC-RIGHTS-1: the rows the DOCUMENT shows -- only a right the identity HOLDS (present). A missing, unread
+    /// ("not checked", "not checked yet"), not-needed or not-compared right is never printed; it is a health finding on Get
+    /// Started (Permissions), where it is fixed.
+    public static IReadOnlyList<PermissionLine> DocumentPermissions(IReadOnlyList<PermissionLine> lines) =>
+        lines.Where(l => l.State == "present").ToList();
+
     private static bool IsOn(IReadOnlyList<SettingRow> rows, string name) =>
         rows.Any(r => r.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && (r.ValueJson ?? "").Trim().Equals("true", StringComparison.OrdinalIgnoreCase));
 
@@ -121,12 +127,11 @@ public static class EnvironmentReportBuilder
         ];
     }
 
-    /// Deviations, each with its fix.
+    /// Deviations, each with its fix. DOC-RIGHTS-1: never a missing or unread right -- those are Get Started's (Permissions);
+    /// -perms is the document's own (held) rows and gives no finding.
     public static IReadOnlyList<ReportFinding> Findings(IReadOnlyList<PermissionLine> perms, AzureFacts azure, GetStartedResult? gs, DateTime nowUtc)
     {
         var list = new List<ReportFinding>();
-        foreach (var p in perms.Where(p => p.State == "missing"))
-            list.Add(new("high", "permissions", $"{p.Identity} is missing {p.Area} permission {p.Item}", p.Fix ?? "Grant it with the setup script, then let the engine run once."));
         foreach (var r in azure.Resources)
             foreach (var (fact, value) in r.Network)
             {

@@ -48,7 +48,7 @@ Describe 'Run-AllEngines closes only its own windows' {
 Describe 'no internal names in published files' {
     It 'the diagnostics example and the wizard help text use placeholders' {
         # The CMDB diagnostic is a Pro file: absent from the Community edition, checked where it exists.
-        $cmdbDiag = Join-Path $script:SIRoot 'diagnostics\Measure-SICmdbMatchRate.ps1'
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1'); $cmdbDiag = Join-SIProPartPath -Root $script:SIRoot -Name 'cmdb.matchrate'   # PUB-6: the ONE seam
         # the author's company, from the licensor line of LICENSE-PRO (never a literal in a shipped test, PACKAGE-CLEAN)
         $co = ([regex]::Match([IO.File]::ReadAllText((Join-Path $script:SIRoot 'LICENSE-PRO')), '(?m)^Invardia is a brand owned and operated by ([^,\s]+),')).Groups[1].Value
         $co | Should -Not -BeNullOrEmpty -Because 'LICENSE-PRO names the licensor'

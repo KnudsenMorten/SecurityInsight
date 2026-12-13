@@ -982,7 +982,10 @@ function Invoke-SIUpdaterDbJob {
           # the job's environment read before the process's own (a test seam: SI_UPDATER_SQL_LEAST_PRIVILEGE, the switches)
           [hashtable]$Env = @{},
           # how long a Failed execution's run may still write its own result (0 = not waited for)
-          [int]$LateResultSeconds = 300, [int]$LateResultPollSeconds = 15)
+          [int]$LateResultSeconds = 300, [int]$LateResultPollSeconds = 15,
+          # 3.1.92 (the post-roll run, Invoke-SIUpdaterPostRollDbInit): the image the job runs, pinned by its registry digest
+          # ('' = the engine jobs' image, as before the roll)
+          [string]$Image = '')
     $res = { param($ok, $a, $why) [pscustomobject]@{ Ok = $ok; Action = $a; Reason = $why } }
     try {
         if (-not $Store -or -not $Store.Invoke) { return (& $res $true 'skipped' 'no Pro database on this install') }
@@ -1029,7 +1032,7 @@ function Invoke-SIUpdaterDbJob {
         $db = if ($Store.PSObject.Properties['Database'] -and $Store.Database) { [string]$Store.Database } else { $n.ProDatabase }
         # the job's lines reach the install's Log Analytics workspace (a warning only, never a hold)
         if (Get-Command -Name Set-SIDbInitEnvironmentLogs -ErrorAction SilentlyContinue) { Write-UpdLog ((Set-SIDbInitEnvironmentLogs -Arm $Arm -EnvironmentId $tpl.EnvironmentId -WorkspaceResourceId $tpl.WorkspaceResourceId).Line) }
-        $body = Get-SIDbInitJobBody -Location $tpl.Location -EnvironmentId $tpl.EnvironmentId -Image $tpl.Image -RegistryServer $tpl.RegistryServer -PullIdentityId $tpl.PullIdentityId `
+        $body = Get-SIDbInitJobBody -Location $tpl.Location -EnvironmentId $tpl.EnvironmentId -Image $(if ("$Image".Trim()) { "$Image".Trim() } else { $tpl.Image }) -RegistryServer $tpl.RegistryServer -PullIdentityId $tpl.PullIdentityId `
                     -IdentityId $mi.Id -IdentityClientId $mi.ClientId -Server $server -Database $db -LedgerDatabase $n.LedgerDatabase -Principals $principals -SignedGrants $signed -EngineRoleOnly $roleOnly
         $job = Set-SIDbInitJob -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Body $body -Sleep $Sleep
         if (-not $job.Ok) { $why = 'WARNING: the database setup job: {0} -- checked again at the next update' -f $job.Problem; Write-UpdLog $why; return (& $res $true 'not-ready' $why) }
@@ -1183,6 +1186,296 @@ function Invoke-SIUpdaterDbJob {
         $why = 'WARNING: the database setup job could not be checked ({0}) -- checked again at the next update' -f $_.Exception.Message
         Write-UpdLog $why
         & $res $true 'not-ready' $why
+    }
+}
+
+# 3.1.92 THE DATABASE SETUP JOB AGAIN IN THE POST-ROLL RUN: si-upd-0814 = it did not run in the release's own code
+$script:SIUpdaterPostRollDbInit = @{ Code = 'si-upd-0814'; Repo = 'si-orchestrator'; Mark = 'DbJobPostRoll' }
+
+function Get-SIUpdaterReleaseOrchestratorImage {
+    <#
+        The release's OWN engine image, pinned by its registry digest: <-RegistryServer>/si-orchestrator@sha256:<digest of the
+        release's tag>. The tag is the one the roll builds (setup\_shared\SI-ContainerUpdate.ps1 Get-SIContainerImageTag over
+        -SIRoot's VERSION and content hash -- kept in $global:SI_UpdaterSupportQueryTag, which the support query step reuses).
+        -Tag / -Digest { param($LoginServer, $Repo, $Tag) } are test seams (default: Get-SIAcrManifestDigest). Never throws.
+        Returns @{ Ok; Image; Tag; Digest; Why }.
+    #>
+    param([Parameter(Mandatory)][string]$SIRoot, [AllowEmptyString()][string]$RegistryServer, [string]$Tag = '', [scriptblock]$Digest)
+    $no = { param($w, $t = '') [pscustomobject]@{ Ok = $false; Image = ''; Tag = [string]$t; Digest = ''; Why = [string]$w } }
+    try {
+        if (-not "$RegistryServer".Trim()) { return (& $no 'the install''s registry is not known to this run') }
+        $t = "$Tag".Trim()
+        if (-not $t) { $t = "$global:SI_UpdaterSupportQueryTag".Trim() }
+        if (-not $t) {
+            if (-not (Get-Command -Name Get-SIContainerImageTag -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-ContainerUpdate.ps1')) }
+            $ver = ([IO.File]::ReadAllText([IO.Path]::Combine($SIRoot, 'VERSION'))).Trim()
+            $t = Get-SIContainerImageTag -Version $ver -ContentHash (Get-SIContainerContentHash -SolutionRoot $SIRoot)
+            $global:SI_UpdaterSupportQueryTag = $t
+        }
+        if (-not $Digest) {
+            if (-not (Get-Command -Name Get-SIAcrManifestDigest -ErrorAction SilentlyContinue)) { return (& $no 'this updater cannot read the registry''s digest' $t) }
+            $Digest = { param($LoginServer, $Repo, $ImageTag) Get-SIAcrManifestDigest -Rest (Get-SIUpdaterRest) -LoginServer $LoginServer -Repo $Repo -Tag $ImageTag -ExpectedLoginServer $LoginServer }
+        }
+        $d = ''
+        try { $d = ([string](& $Digest $RegistryServer.Trim() $script:SIUpdaterPostRollDbInit.Repo $t)).Trim().ToLowerInvariant() } catch { return (& $no ('the registry''s digest of {0}:{1} could not be read ({2})' -f $script:SIUpdaterPostRollDbInit.Repo, $t, $_.Exception.Message) $t) }
+        if ($d -notmatch '^sha256:[0-9a-f]{64}$') { return (& $no ('the registry has no digest for {0}:{1}' -f $script:SIUpdaterPostRollDbInit.Repo, $t) $t) }
+        [pscustomobject]@{ Ok = $true; Image = ('{0}/{1}@{2}' -f $RegistryServer.Trim(), $script:SIUpdaterPostRollDbInit.Repo, $d); Tag = $t; Digest = $d; Why = '' }
+    } catch { & $no ('the release''s image could not be found ({0})' -f $_.Exception.Message) }
+}
+
+function Get-SIUpdaterDbInitRunning {
+    <# The execution of caj-si-dbinit that runs NOW (ARM: the job's executions; Running / Processing, no end, started within
+       -LimitSeconds + 15 minutes -- an older one is a leftover): its name, or ''. Throws when the executions cannot be read. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$JobId, [int]$LimitSeconds = 1500, [datetime]$NowUtc = [datetime]::UtcNow)
+    $ex = & $Arm 'GET' ('{0}/executions?api-version={1}' -f $JobId, (Get-SIDbInitNames).AppApi) $null
+    $hit = Get-SIDbInitUpdaterRunning -Executions @(Get-SIDbInitProp $ex @('value')) -NowUtc $NowUtc -LimitSeconds ([Math]::Max(60, $LimitSeconds))
+    if ($hit) { [string]$hit.Name } else { '' }
+}
+
+function Get-SIUpdaterPostRollDbInitMarkSql {
+    <# PURE. The mark's row in cfg.UpdaterWakeState 'DbJobPostRoll' -- the updater's OWN table (the engine is DENIED every write
+       there: engine\pro-settings\SI-EngineGrants.ps1), read only when the updater wrote it (UpdatedBy = caj-si-updater).
+       -Read: one row, Value ('' = none / no table). Else the ONE write (@Value). #>
+    param([switch]$Read)
+    $n = if ($script:SIUpdaterPostRollDbInit) { $script:SIUpdaterPostRollDbInit.Mark } else { 'DbJobPostRoll' }
+    if ($Read) { return "SELECT CASE WHEN OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.UpdaterWakeState WHERE Name = N'$n' AND UpdatedBy = N'caj-si-updater'), N'') END AS Value;" }
+@"
+IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM cfg.UpdaterWakeState WHERE Name = N'$n')
+        UPDATE cfg.UpdaterWakeState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = N'$n';
+    ELSE INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'$n', @Value, N'caj-si-updater');
+END
+"@
+}
+
+function Get-SIUpdaterPostRollDbInitMark {
+    <# The post-roll run's database setup mark (cfg.UpdaterWakeState 'DbJobPostRoll', written only by the updater): @{ version;
+       state = pending | done; since; at; lastTry; why; tries } or $null (none, or not readable). Never throws. #>
+    param($Store)
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return $null }
+        $row = @(& $Store.Invoke (Get-SIUpdaterPostRollDbInitMarkSql -Read) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        $v = [string](Get-SIDbInitProp $row @('Value'))
+        if (-not $v.Trim()) { return $null }
+        $o = $v | ConvertFrom-Json -ErrorAction Stop
+        if (-not $o.PSObject.Properties['state'] -or -not $o.PSObject.Properties['version']) { return $null }
+        $o
+    } catch { $null }
+}
+
+function Save-SIUpdaterPostRollDbInitMark {
+    <# The mark written ('pending' with why it did not run / 'done'), at most 400 characters. A failure to write is a log line. #>
+    param($Store, [Parameter(Mandatory)][ValidateSet('pending', 'done')][string]$State, [string]$Version = '', [string]$Why = '', [int]$Tries = 0, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $w = [regex]::Replace("$Why", '\s+', ' ').Trim(); if ($w.Length -gt 200) { $w = $w.Substring(0, 197) + '...' }
+        $t = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        # since: when this version first became pending (kept across tries -- the heartbeat's si-upd-0814 since)
+        $since = $t
+        if ($State -eq 'pending') { $p = Get-SIUpdaterPostRollDbInitMark -Store $Store; if ($p -and [string]$p.state -eq 'pending' -and [string]$p.version -eq $Version -and $p.PSObject.Properties['since'] -and "$($p.since)") { $since = if ($p.since -is [datetime]) { ([datetime]$p.since).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { [string]$p.since } } }
+        $v = ConvertTo-Json -Compress -InputObject ([ordered]@{ version = $Version; state = $State; since = $since; at = $t; lastTry = $t; tries = $Tries; why = $w })
+        $null = & $Store.Invoke (Get-SIUpdaterPostRollDbInitMarkSql) @{ Value = $v } 'nonquery'
+        $true
+    } catch { Write-UpdLog ('WARNING: the post-roll database setup''s mark could not be written ({0})' -f $_.Exception.Message); $false }
+}
+
+function Invoke-SIUpdaterPostRollDbInitPending {
+    <#
+        3.1.92: a post-roll database setup that did not run (the gate said wait, a run of the job still ran, the digest could
+        not be read, the run failed) STAYS PENDING -- the mark 'DbJobPostRoll' state pending for <version>. The updater's NEXT
+        RUN OF ANY KIND (the 15-minute image check, a plain or scheduled run, an apply-settings run) calls this first: when the
+        mark is pending for THIS code's version, Invoke-SIUpdaterPostRollDbInit runs again (the same gate, busy check, image
+        and read-back); it clears the mark only when the job's own result row for this run reads back. A mark of another
+        version is left alone (that version's own post-roll run writes it). After a run that FAILED, the next try waits
+        -RetryFailedMinutes (a failing job is not started every 15 minutes); a skip (gate / busy / image) is tried at once.
+        Never a rollback; each try that does not complete raises si-upd-0814 again. Never throws. -Invoke: test seam for the
+        run. Returns the run's result, or $null when nothing was pending.
+    #>
+    param([Parameter(Mandatory)][string]$SIRoot, $Store, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$SubscriptionId,
+          [hashtable]$Env = @{}, [scriptblock]$Now = { [datetime]::UtcNow }, [int]$RetryFailedMinutes = 60, [hashtable]$Seams = @{})
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return $null }
+        $file = [IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-DbInitJob.ps1')
+        if (-not (Test-Path -LiteralPath $file)) { return $null }
+        . $file
+        $m = Get-SIUpdaterPostRollDbInitMark -Store $Store
+        if (-not $m -or [string]$m.state -ne 'pending') { return $null }
+        $ver = Get-SIUpdaterReleaseVersion -SIRoot $SIRoot
+        if (-not $ver -or [string]$m.version -ne $ver) { return $null }
+        $last = [datetime]::MinValue
+        if ($m.PSObject.Properties['lastTry']) { $raw = $m.lastTry; if ($raw -is [datetime]) { $last = $raw.ToUniversalTime() } else { $null = [datetime]::TryParse("$raw", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$last) } }
+        $nowUtc = ([datetime](& $Now)).ToUniversalTime()
+        if ("$($m.why)" -match '^failed:' -and ($nowUtc - $last).TotalMinutes -lt $RetryFailedMinutes) {
+            Write-UpdLog ('the post-roll database setup of SecurityInsight {0} is still pending (its last run failed at {1:yyyy-MM-dd HH:mm}Z) -- tried again {2} minutes after it' -f $ver, $last, $RetryFailedMinutes)
+            return $null
+        }
+        Write-UpdLog ('the post-roll database setup of SecurityInsight {0} is pending ({1}) -- run now, by this updater run' -f $ver, ([string]$m.why -replace '^(failed|skipped): ', ''))
+        $a = @{ SIRoot = $SIRoot; Store = $Store; ResourceGroup = $ResourceGroup; SubscriptionId = $SubscriptionId; Env = $Env; Now = $Now; Tries = ([int]$m.tries) }
+        foreach ($k in @($Seams.Keys)) { $a[$k] = $Seams[$k] }
+        Invoke-SIUpdaterPostRollDbInit @a
+    } catch { Write-UpdLog ('WARNING: the pending post-roll database setup could not be checked ({0}) -- the next updater run tries again' -f $_.Exception.Message); $null }
+}
+
+function Invoke-SIUpdaterPostRollDbInit {
+    <#
+        THE MARK (coordinator 2026-12-13): every outcome is recorded in cfg.UpdaterWakeState 'DbJobPostRoll' (the updater's own
+        table: the engine may not write it; while pending for the installed release the heartbeat carries si-upd-0814) -- 'done' after a run
+        that read back (or nothing to do: no job / membership not there yet), else 'pending' for this version with why; a
+        pending mark is run again by the updater's next run of any kind (Invoke-SIUpdaterPostRollDbInitPending), not the next
+        update.
+    #>
+    param([Parameter(Mandatory)][string]$SIRoot, $Store, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$SubscriptionId,
+          [hashtable]$Env = @{}, [scriptblock]$Arm, [scriptblock]$Lists, [scriptblock]$Graph, [scriptblock]$GraphRoles,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Now = { [datetime]::UtcNow }, [int]$TimeoutSeconds = 1500,
+          [string]$Image = '', [AllowNull()]$RegistryServer = $null, [string]$Tag = '', [scriptblock]$Digest,
+          [scriptblock]$Gate, [scriptblock]$ExitGate, [int[]]$SettleWaits = @(300, 600, 900), [int]$LateResultSeconds = 300, [int]$Tries = 0)
+    $a = @{}; foreach ($k in $PSBoundParameters.Keys) { if ($k -ne 'Tries') { $a[$k] = $PSBoundParameters[$k] } }
+    $r = Invoke-SIUpdaterPostRollDbInitOnce @a
+    # a pending mark that could not be written is raised in the run report (si-upd-0814), not only a log line: without the
+    # mark the updater's next run does not know the setup is still to do (data-quality review of 3.1.92)
+    $markLost = { param($why)
+        $t = 'the post-roll database setup is still to do, but its pending mark could not be written ({0}) -- the updater''s next run may not try it again; the next update runs it' -f $why
+        Write-UpdLog ('WARNING: {0}: {1}' -f $script:SIUpdaterPostRollDbInit.Code, $t)
+        if (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue) { Add-SIUpdaterFailureIf 'post-roll' $t $script:SIUpdaterPostRollDbInit.Code } }
+    $pendingOutcome = ($r -and [string]$r.Action -notin 'ok', 'skipped', 'waiting')
+    try {
+        $dbf = [IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-DbInitJob.ps1')
+        if ((Test-Path -LiteralPath $dbf) -and -not (Get-Command -Name Get-SIDbInitRecordSql -ErrorAction SilentlyContinue)) { . $dbf }
+        if ($Store -and $Store.Invoke -and $r -and (Get-Command -Name Get-SIDbInitRecordSql -ErrorAction SilentlyContinue)) {
+            $ver = Get-SIUpdaterReleaseVersion -SIRoot $SIRoot
+            $nowUtc = ([datetime](& $Now)).ToUniversalTime()
+            if ([string]$r.Action -in 'ok', 'skipped', 'waiting') {
+                $prev = Get-SIUpdaterPostRollDbInitMark -Store $Store
+                if (-not $prev -or [string]$prev.state -ne 'done' -or [string]$prev.version -ne $ver) { $null = Save-SIUpdaterPostRollDbInitMark -Store $Store -State done -Version $ver -Why ([string]$r.Action) -Tries ($Tries + 1) -NowUtc $nowUtc }
+                if ($Tries -gt 0 -and [string]$r.Action -eq 'ok') { Write-UpdLog ('the post-roll database setup of SecurityInsight {0} ran and read back (after {1} earlier try/tries) -- no longer pending' -f $ver, $Tries) }
+            } else {
+                $kind = if ([string]$r.Action -in 'failed', 'not-ready') { 'failed' } else { 'skipped' }
+                $saved = Save-SIUpdaterPostRollDbInitMark -Store $Store -State pending -Version $ver -Why ('{0}: {1}' -f $kind, [string]$r.Action) -Tries ($Tries + 1) -NowUtc $nowUtc
+                if (-not $saved) { $pendingOutcome = $false; & $markLost 'cfg.UpdaterWakeState could not be written' }
+                Write-UpdLog ('the post-roll database setup of SecurityInsight {0} stays pending ({1}) -- the updater''s next run tries it again' -f $ver, [string]$r.Action)
+            }
+        }
+    } catch {
+        Write-UpdLog ('WARNING: the post-roll database setup''s mark could not be kept ({0})' -f $_.Exception.Message)
+        if ($pendingOutcome) { & $markLost $_.Exception.Message }
+    }
+    $r
+}
+
+function Invoke-SIUpdaterPostRollDbInitOnce {
+    <#
+        3.1.92 (found by a read-only check at the internal install: the support read's SQL of 3.1.90 landed one release late).
+        On a version change the RUNNING (old) updater runs the database setup job before the roll -- on the engine jobs' image
+        of that moment (the old one) and with the settings its own (old) code hands the job. So THE POST-ROLL RUN (the
+        release's own updater image, #1262) starts caj-si-dbinit ONCE MORE, on every post-roll run (no version compare):
+          * on the release's OWN engine image, pinned by its registry digest as read (Get-SIUpdaterReleaseOrchestratorImage);
+            not readable = not started (a warning, si-upd-0814) -- never another image;
+          * with the settings THIS code hands it (the same Invoke-SIUpdaterDbJob the update runs: the principals, the switches,
+            the support read identity, least privilege, the sign-in store drop) -- so a grant or DENY new in the release lands
+            in the SAME update; with the signed grant procedure off, the engine's grants (its role, its read right on the
+            database's own load), the web / MCP grants and asset tagging's come through this run too (the job's own batches);
+          * under the install's lock (the run gate: never beside a pipeline run) -- a WAIT is a warning, never a run beside it;
+          * never a second run beside one: a running execution of the job is waited for (-TimeoutSeconds), still running =
+            not started (a warning);
+          * read back: the run counts only with its own result row (Invoke-SIUpdaterDbJob). A run that did not complete is a
+            LOUD warning (the run report, step post-roll, si-upd-0814) -- never a silent pass, never a rollback of the release
+            (it is installed; the job is tried again at the updater's next run -- the pending mark).
+        The job is idempotent (every batch reads first and changes only what differs). Never throws.
+        Seams (tests): -Arm, -Lists, -Graph, -GraphRoles, -Sleep, -Now, -Env, -Image (the pinned image), -RegistryServer, -Tag,
+        -Digest, -Gate { param($Holder) } -> the gate's answer, -ExitGate { param($Holder) }, -SettleWaits, -LateResultSeconds.
+        Returns @{ Ok; Action = skipped | no-image | waits | busy | ok | waiting | not-ready | failed; Reason; Image }.
+    #>
+    param([Parameter(Mandatory)][string]$SIRoot, $Store, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$SubscriptionId,
+          [hashtable]$Env = @{}, [scriptblock]$Arm, [scriptblock]$Lists, [scriptblock]$Graph, [scriptblock]$GraphRoles,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Now = { [datetime]::UtcNow }, [int]$TimeoutSeconds = 1500,
+          [string]$Image = '', [AllowNull()]$RegistryServer = $null, [string]$Tag = '', [scriptblock]$Digest,
+          [scriptblock]$Gate, [scriptblock]$ExitGate, [int[]]$SettleWaits = @(300, 600, 900), [int]$LateResultSeconds = 300)
+    $c = $script:SIUpdaterPostRollDbInit
+    $res = { param($ok, $a, $why, $img = '') [pscustomobject]@{ Ok = [bool]$ok; Action = $a; Reason = [string]$why; Image = [string]$img } }
+    $loud = { param($why)
+        $l = 'WARNING: {0}: {1}' -f $c.Code, $why
+        Write-UpdLog $l
+        if (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue) { Add-SIUpdaterFailureIf 'post-roll' $why $c.Code } }
+    if (-not $Store -or -not $Store.Invoke) { return (& $res $true 'skipped' 'no Pro database on this install') }
+    $holder = ''; $gateHeld = $false; $beatSet = $false
+    try {
+        $file = [IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-DbInitJob.ps1')
+        if (-not (Test-Path -LiteralPath $file)) { return (& $res $true 'skipped' 'this release carries no database setup job') }
+        . $file
+        $n = Get-SIDbInitNames
+        $ver = Get-SIUpdaterReleaseVersion -SIRoot $SIRoot
+        $what = if ($ver) { "SecurityInsight $ver" } else { 'this release' }
+        if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) Invoke-SIUpdaterArm -Method $Method -Path $Path -Body $Body -AllowNotFound:($Method -eq 'GET') } }
+        # ---- 1. the release's own image, by its registry digest ----
+        $img = "$Image".Trim()
+        if (-not $img) {
+            if ($null -eq $RegistryServer) {
+                $RegistryServer = ''
+                $acr = if ($Env.ContainsKey('SI_UPDATER_ACR')) { [string]$Env['SI_UPDATER_ACR'] } else { [string][Environment]::GetEnvironmentVariable('SI_UPDATER_ACR') }
+                if ("$acr".Trim() -and (Get-Command -Name Get-SIUpdaterRegistry -ErrorAction SilentlyContinue)) { try { $RegistryServer = [string](Get-SIUpdaterRegistry -AcrName $acr.Trim() -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup).loginServer } catch { $RegistryServer = '' } }
+            }
+            $ri = Get-SIUpdaterReleaseOrchestratorImage -SIRoot $SIRoot -RegistryServer ([string]$RegistryServer) -Tag $Tag -Digest $Digest
+            if (-not $ri.Ok) { $why = 'the database setup job {0} was not started in the post-roll run: {1} -- the job last ran on the previous image; it is tried again at the updater''s next run' -f $n.Job, $ri.Why; & $loud $why; return (& $res $false 'no-image' $why) }
+            $img = $ri.Image
+        }
+        if ($img -notmatch '@sha256:[0-9a-f]{64}$') { $why = 'the database setup job {0} was not started in the post-roll run: the image {1} is not pinned by its digest' -f $n.Job, $img; & $loud $why; return (& $res $false 'no-image' $why) }
+        # ---- 2. the install's lock: never beside a pipeline run ----
+        $holder = if (Get-Command -Name Get-SIUpdaterRunGateHolder -ErrorAction SilentlyContinue) { Get-SIUpdaterRunGateHolder -Env $Env } else { 'caj-si-updater:post-roll' }
+        $g = if ($Gate) { & $Gate $holder }
+             elseif (Get-Command -Name Invoke-SIUpdaterRunGate -ErrorAction SilentlyContinue) { Invoke-SIUpdaterRunGate -Store $Store -Holder $holder -What 'an update of SecurityInsight: the database setup job' -Sleep $Sleep }
+             else { [pscustomobject]@{ Go = $true; LockTaken = $false; Reason = 'no run gate in this image' } }
+        if (-not $g -or -not $g.Go) {
+            $why = 'the database setup job {0} was not started in the post-roll run ({1}) -- it never runs beside a pipeline run; it is tried again at the updater''s next run' -f $n.Job, $(if ($g) { [string]$g.Reason } else { 'the run gate gave no answer' })
+            & $loud $why; return (& $res $false 'waits' $why $img)
+        }
+        $gateHeld = [bool]$g.LockTaken
+        # the lock is beaten while the job runs (a lock 15 minutes old is taken by the pipeline runner): -Sleep beats it
+        if ($gateHeld -and -not $Gate -and (Get-Command -Name Register-SIUpdaterLockBeat -ErrorAction SilentlyContinue)) { Register-SIUpdaterLockBeat -Store $Store -Holder $holder -Real; $beatSet = $true }
+        # ---- 3. never a second run beside one ----
+        $jobId = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $SubscriptionId, $ResourceGroup, $n.Job
+        $running = ''
+        # executions that cannot be read = BUSY (data-quality review of 3.1.92): a run may be going that this run cannot see --
+        # nothing is started, the mark stays pending, warned (si-upd-0814)
+        $runsErr = ''
+        try { $running = Get-SIUpdaterDbInitRunning -Arm $Arm -JobId $jobId -LimitSeconds $TimeoutSeconds -NowUtc ([datetime](& $Now)) } catch { $running = ''; $runsErr = [string]$_.Exception.Message; if (-not $runsErr) { $runsErr = 'no answer' } }
+        if ($runsErr) {
+            $why = 'the database setup job {0} was not started in the post-roll run: the database setup job''s runs could not be read ({1}) -- a second run is never started beside one; it is tried again at the updater''s next run' -f $n.Job, $runsErr
+            & $loud $why; return (& $res $false 'busy' $why $img)
+        }
+        if ($running) {
+            Write-UpdLog ('the database setup job {0}: execution {1} runs now -- waited for (up to {2} s); a second run is never started beside it' -f $n.Job, $running, $TimeoutSeconds)
+            $w = Wait-SIDbInitExecution -Arm $Arm -JobId $jobId -Execution $running -TimeoutSeconds $TimeoutSeconds -Sleep $Sleep
+            if ($w.Status -notin 'Succeeded', 'Failed', 'Stopped', 'Degraded') {
+                $why = 'the database setup job {0} was not started in the post-roll run: execution {1} still runs after {2} s -- a second run is never started beside it; it is tried again at the updater''s next run' -f $n.Job, $running, $w.Seconds
+                & $loud $why; return (& $res $false 'busy' $why $img)
+            }
+        }
+        # ---- 4. the run, in THIS code, on the release's image, read back ----
+        Write-UpdLog ('post-roll run: the database setup job {0} runs once more in {1}''s own code, on its image {2}' -f $n.Job, $what, $img)
+        $a = @{ SIRoot = $SIRoot; Store = $Store; ResourceGroup = $ResourceGroup; SubscriptionId = $SubscriptionId; Arm = $Arm; Sleep = $Sleep; Now = $Now
+                TimeoutSeconds = $TimeoutSeconds; Env = $Env; Image = $img; SettleWaits = $SettleWaits; LateResultSeconds = $LateResultSeconds }
+        foreach ($k in 'Lists', 'Graph', 'GraphRoles') { $v = Get-Variable -Name $k -ValueOnly; if ($v) { $a[$k] = $v } }
+        $dj = Invoke-SIUpdaterDbJob @a
+        switch ([string]$dj.Action) {
+            'ok' { Write-UpdLog ('post-roll run: the database setup job {0} ran in {1}''s own code and read back ({2})' -f $n.Job, $what, $dj.Reason); return (& $res $true 'ok' $dj.Reason $img) }
+            'skipped' { return (& $res $true 'skipped' $dj.Reason $img) }
+            # the membership is not there yet: the heartbeat's setup step db-job asks for it (said by the job step itself)
+            'waiting' { return (& $res $true 'waiting' $dj.Reason $img) }
+        }
+        $why = 'the database setup job {0} did not complete in the post-roll run of {1} ({2}) -- the release stays installed; the job is tried again at the updater''s next run' -f $n.Job, $what, ([string]$dj.Reason -replace '^WARNING: ', '')
+        & $loud $why
+        & $res $false $(if ([string]$dj.Action -eq 'failed') { 'failed' } else { 'not-ready' }) $why $img
+    } catch {
+        $why = 'the database setup job could not be run in the post-roll run ({0}) -- it is tried again at the updater''s next run' -f $_.Exception.Message
+        & $loud $why
+        & $res $false 'failed' $why
+    } finally {
+        if ($gateHeld -and $holder) {
+            if ($ExitGate) { $null = & $ExitGate $holder }
+            elseif (Get-Command -Name Exit-SIUpdaterRunGate -ErrorAction SilentlyContinue) { $null = Exit-SIUpdaterRunGate -Store $Store -Holder $holder }
+            # only the install lock's beat is let go: the run's own sign of life (its 'updater' row) stays
+            if ($beatSet) { $global:SI_UpdaterLockBeat = $null }
+        }
     }
 }
 

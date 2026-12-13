@@ -111,8 +111,9 @@ Describe 'WIRING -- the readers that failed on a fresh install classify on the b
         $c | Should -Match 'Refusing to publish a rollup from a source it could not read'
     }
     It 'the close-loop reads a missing source as EMPTY (the safe direction) and throws on anything else' {
-        if (-not (Test-Path -LiteralPath (Join-Path $script:SIRoot 'engine\asset-cmdb\Invoke-SIVulnLoop.ps1'))) { Set-ItResult -Skipped -Because 'SecurityInsight Pro is not in this copy'; return }
-        $c = Get-Code 'engine\asset-cmdb\Invoke-SIVulnLoop.ps1'
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the ONE seam
+        if (-not (Get-SIProPartPath -Root $script:SIRoot -Name 'cmdb.vulnloop')) { Set-ItResult -Skipped -Because 'SecurityInsight Pro is not in this copy'; return }
+        $c = Get-Code (Get-SIProPartRelative -Name 'cmdb.vulnloop' -Windows)
         # (the call carries the scope fields since the connectors' scope filters: any further argument is allowed)
         $c | Should -Match "& \`$qOrEmpty \(Get-SIVulnDesiredKql -EditionMajor \`$edition[^)]*\) 'SI_RiskAnalysis_Detailed_CL'"
         $c | Should -Match "& \`$qOrEmpty \(Get-SIVulnRunHealthKql\) 'SI_RunHealth_CL'"

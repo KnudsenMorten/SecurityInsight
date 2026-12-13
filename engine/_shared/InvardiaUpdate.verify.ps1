@@ -1,13 +1,19 @@
-﻿#Requires -Version 7.0
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   The product-NEUTRAL half of an Invardia update client: verify a signed update manifest and the archive it names.
   Framework contract UPDATE-1 (one signer for every product); Invardia docs/DESIGN.md §10 (the manifest + the pull).
 
 .DESCRIPTION
-  Copied BYTE-IDENTICAL into every product that takes updates from Invardia (PIM: engine/_shared/; SecurityInsight:
-  engine/_shared/) and pinned there by a whole-file drift test. So: NO product names, settings, environment variables or
-  layouts in this file -- the product is always PASSED IN (-Product). A change is made here first and copied.
+  SOURCE: the Invardia repo, framework/templates/update-verify/ (VERSION, SHA256SUMS.txt) -- the single source since
+  2026-12-12 (Invardia, products agreed). A change is made HERE first, then copied byte for byte by every product.
+  Copied BYTE-IDENTICAL into every product that takes updates from Invardia (PIM, SecurityInsight, EPS: engine/_shared/)
+  and pinned there by a whole-file drift test. So: NO product names, settings, environment variables or layouts in this
+  file -- the product is always PASSED IN (-Product). A product never edits its copy.
+  1.0.0  the file as PIM wrote it (AutomateIT 7a0109ae0), moved here unchanged.
+  1.0.1  a signed manifest that carries a top-level 'schema' field is REFUSED as a code manifest (framework
+         VENDOR-ONLY-PART-1: a vendor-part manifest, signed with the same key, can never pass as a code manifest).
+  1.0.2  the signed bytes must be one JSON object (an array, number or string is refused); #Requires -Version 5.1.
 
   * the trusted update-signing public keys, EMBEDDED (a key fetched at run time is never trusted);
   * Test-InvardiaManifestSignature  RS256 (PKCS#1 v1.5, SHA-256) over the base64-DECODED manifest bytes;
@@ -97,6 +103,13 @@ function Test-InvardiaManifest {
     if (-not $sv.ok) { return (& $no $sv.reason) }
     # Only the SIGNED bytes are read; the answer's own 'manifest' object is ignored.
     $m = $null; try { $m = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | ConvertFrom-Json } catch { return (& $no 'the signed manifest is not JSON') }
+    # 1.0.2: the signed bytes must be ONE JSON object -- an array (PowerShell 7 unrolls a one-element array), a number or a
+    # string is refused.
+    $mText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+    if (-not $mText.TrimStart().StartsWith('{') -or $m -isnot [System.Management.Automation.PSCustomObject]) { return (& $no 'the signed manifest is not a JSON object') }
+    # 1.0.1 (framework VENDOR-ONLY-PART-1): a code manifest never names a schema; one that does (a vendor-part manifest,
+    # signed with the same key) is refused here, whatever its other fields say.
+    if ($m.PSObject.Properties['schema']) { return (& $no "the signed manifest carries a 'schema' field ('$($m.schema)') -- it is not a $Kind manifest") }
     if ("$($m.product)" -cne $Product) { return (& $no "the manifest is for '$($m.product)', not $Product") }
     if ("$($m.kind)" -cne $Kind) { return (& $no "the manifest is kind '$($m.kind)', not $Kind") }
     if ($Ring -ge 0) {

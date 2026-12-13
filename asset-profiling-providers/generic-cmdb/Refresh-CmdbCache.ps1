@@ -111,7 +111,9 @@ if ($Source -eq 'pro-cmdb') {
     # #275 R2 -- SecurityInsight Pro: the CMDB is in the Pro database (#256). Its authoritative source's services, as
     # CMDB.csv rows. A CSV on disk is NOT read here: one source is ever active (#58.1), and reading the CSV the database
     # replaced would hide that it was never migrated.
-    $homeLib = Join-Path $siRoot 'engine\asset-cmdb\_shared\SI-CmdbHome.ps1'
+    # PUB-6: the Pro part through the ONE seam (engine\_shared\SI-ProParts.ps1)
+    if (-not (Get-Command -Name Get-SIProPartPath -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }
+    $homeLib = Join-SIProPartPath -Root $siRoot -Name 'cmdb.home'
     if (-not (Test-Path -LiteralPath $homeLib)) { throw ("the Pro CMDB reader is not in this package ({0}) -- a Pro database is configured, but this is not the Pro package." -f $homeLib) }
     . $homeLib
     $invoke = if ($ProInvoke) { $ProInvoke } else { New-SICmdbProInvoke }
@@ -122,7 +124,7 @@ if ($Source -eq 'pro-cmdb') {
         $csvLeft = Find-SICmdbCsv -SolutionRoot $siRoot
         if ($csvLeft) {
             # NEVER silently read the CSV instead: that would hide the migration gap behind plausible values.
-            Write-SIWarn ("The CMDB in the Pro database has NO services, but a v2.2 CMDB.csv exists at '{0}'. It was never migrated: cmdbName / cmdbCriticality / cmdbDataSensitivity and the CMDB risk weighting stay EMPTY until it is. Migrate it once with setup\Import-SICmdbCsv.ps1 -Apply (or 'Import your v2.2 CMDB.csv' on the CMDB page of the web app). The CSV is not read in Pro." -f $csvLeft)
+            Write-SIWarn ("The CMDB in the Pro database has NO services, but a v2.2 CMDB.csv exists at '{0}'. It was never migrated: cmdbName / cmdbCriticality / cmdbDataSensitivity and the CMDB risk weighting stay EMPTY until it is. Migrate it once with {1} -Apply (or 'Import your v2.2 CMDB.csv' on the CMDB page of the web app). The CSV is not read in Pro." -f $csvLeft, (Get-SIProPartRelative -Name 'cmdb.importcsv' -Windows))
         } else {
             Write-SIInfo ("The CMDB in the Pro database has no services (source {0}) -- cmdb* columns stay empty. Add services on the CMDB page of the web app." -f $pro.ActiveSource)
         }

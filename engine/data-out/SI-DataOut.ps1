@@ -32,7 +32,9 @@ if (-not (Get-Command -Name Get-SIDataModel -ErrorAction SilentlyContinue)) { . 
 # the connector run row and the item change log (Write-SIConnectorRun / Write-SIConnectorChanges) -- one model for every
 # connector. Loaded only after Test-Path finds the connector helper (the Community copy records its run line in the log;
 # its runs reach the database through the same helper once it is there).
-$script:SIDataOutConnectorHelper = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'asset-cmdb', '_shared', 'SI-Connector.ps1')
+# PUB-6: every Pro part data out uses is found through the ONE seam (engine/_shared/SI-ProParts.ps1)
+if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-ProParts.ps1')) }
+$script:SIDataOutConnectorHelper = Join-SIProPartPath -Root (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) -Name 'cmdb.connector'
 if (-not (Get-Command -Name New-SIConnectorJobRunRecord -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $script:SIDataOutConnectorHelper)) { . $script:SIDataOutConnectorHelper }
 # each output's time to cfg.StepPhaseTime (measurement only; a copy without the helper only logs it)
 $script:SIDataOutStepPhase = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-StepPhase.ps1')
@@ -41,8 +43,8 @@ if (-not (Get-Command -Name Write-SIStepPhase -ErrorAction SilentlyContinue) -an
 # Open-SIDataOutSnowSession: a file dot-sourced inside a function defines its functions in THAT function's scope only, so
 # Send-SIDataOutSnowPage could not see Compare-SISnowSendColumns and every ServiceNow push stopped ("not recognized",
 # live 2026-11-01). Each is loaded only when the function it brings is not there yet (a test's own seams stay); Pro only.
-foreach ($__siSnow in @(@('SI-ServiceNowClient.ps1', 'New-SISnowConnection'), @('SI-SnowImportSet.ps1', 'Invoke-SISnowImportSetPush'), @('SI-SnowVerify.ps1', 'Compare-SISnowSendColumns'))) {
-    $__siSnowPath = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'asset-cmdb', '_shared', $__siSnow[0])
+foreach ($__siSnow in @(@('snow.client', 'New-SISnowConnection'), @('snow.importset', 'Invoke-SISnowImportSetPush'), @('snow.verify', 'Compare-SISnowSendColumns'))) {
+    $__siSnowPath = Join-SIProPartPath -Root (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) -Name $__siSnow[0]
     if (-not (Get-Command -Name $__siSnow[1] -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $__siSnowPath)) { . $__siSnowPath }
 }
 Remove-Variable -Name __siSnow, __siSnowPath -ErrorAction SilentlyContinue
@@ -2086,11 +2088,12 @@ function Open-SIDataOutSnowSession {
             Soft = [string[]]@($Soft); SoftMissing = [string[]]@() }
     $s.Table = [string](Get-Variable -Name ([string]$Entry.tableSetting) -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
     if ([string]::IsNullOrWhiteSpace($s.Table)) { $s.Failed = ('no Import Set table is set ({0})' -f $Entry.tableSetting); return $s }
-    $cmdbShared = [IO.Path]::Combine((Split-Path -Parent $Here), 'asset-cmdb', '_shared')
-    if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($cmdbShared, 'SI-SnowImportSet.ps1')))) { $s.Unavailable = $true; return $s }
-    foreach ($f in 'SI-ServiceNowClient.ps1', 'SI-SnowImportSet.ps1', 'SI-SnowVerify.ps1') {
-        $fn = switch -Wildcard ($f) { '*Client*' { 'New-SISnowConnection' } '*ImportSet*' { 'Invoke-SISnowImportSetPush' } default { 'Invoke-SISnowOutputCheck' } }
-        if (-not (Get-Command -Name $fn -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($cmdbShared, $f)) }
+    # PUB-6: the Pro ServiceNow helpers through the ONE seam (engine/_shared/SI-ProParts.ps1), under the solution -Here is in
+    $snowRoot = Split-Path -Parent (Split-Path -Parent $Here)
+    if (-not (Test-Path -LiteralPath (Join-SIProPartPath -Root $snowRoot -Name 'snow.importset'))) { $s.Unavailable = $true; return $s }
+    foreach ($k in 'snow.client', 'snow.importset', 'snow.verify') {
+        $fn = switch ($k) { 'snow.client' { 'New-SISnowConnection' } 'snow.importset' { 'Invoke-SISnowImportSetPush' } default { 'Invoke-SISnowOutputCheck' } }
+        if (-not (Get-Command -Name $fn -ErrorAction SilentlyContinue)) { . (Join-SIProPartPath -Root $snowRoot -Name $k) }
     }
     # THE ONE WAY a ServiceNow output gets its connection (SI-SnowVerify.ps1, #903): the ONE switched-on ServiceNow data-out
     # connector, which feeds both ServiceNow outputs (its instance and its API key or user + password, by their Key Vault

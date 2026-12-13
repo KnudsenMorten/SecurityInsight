@@ -1,0 +1,30 @@
+{
+  "version": "3.1.92",
+  "date": "2026-12-13",
+  "type": "security",
+  "summary": "Tighter access checks, the MCP server works for Pro again, and database setup runs again from the new version.",
+  "new": [
+    {
+      "title": "Security image release overview",
+      "text": "A new page under Operations shows each security image update: when it was found and when each ring got it."
+    },
+    {
+      "title": "Protection switches on by itself",
+      "text": "Signed-change protection switches on by itself after 14 days in which nothing would have been refused. A SuperAdmin can switch it back with a reason."
+    },
+    {
+      "title": "Hosts to exempt from TLS inspection",
+      "text": "A private installation lists the hosts your firewall must not inspect, and its network check names any host it inspects or blocks."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The MCP server works for Pro again",
+      "text": "The MCP server of a Pro installation answered as if no Pro licence were installed."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Rights are checked on every update, and database setup runs again from the new version's code at the end of every update. Smaller fixes to data reads."
+    }
+  ]
+}

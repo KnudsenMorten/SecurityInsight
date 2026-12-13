@@ -182,6 +182,9 @@ public static class NavModel
         // #404 (CONFIG-1.2): the commit history from the change journal, and undo
         new("Operations", "/Admin/Commits", "Commits (undo)", "admin"),
         new("Operations", "/Admin/Deviations", "Deviations", "admin"),
+        // SEC-RELEASE-TIMELINE-1 (owner 2026-11-25/26: "it must also go into each solutions"): the page "Security image release
+        // overview" -- every reader, read only (one page: a menu item, not a one-tab group)
+        new("Operations", SecurityReleaseTimelinePage, "Security image release overview", "reader"),
         // owner 2026-10-19 ("can we structure into menu groups like Connectors, Data Enrichment, or let it follow the namings
         // used in pipeline"): Configuration under the pipeline's own stage titles (JobFlow.StageTitle, the same words the Jobs
         // page shows a step under), then Platform for the install itself.
@@ -225,7 +228,8 @@ public static class NavModel
         Group("Configuration", "Settings", "admin",
             new("/Admin/Settings/Index", "Settings", "admin"), new("/Admin/Settings/Email", "E-mail + links", "admin"), new("/Admin/Settings/Notifications", "Notifications", "admin"), new("/Admin/Settings/Reports", "Reports and alerts", "admin"), new("/Admin/Settings/ExportImport", "Export / Import", "superadmin")) with { Stage = Platform },
         new NavItem("Configuration", "/Admin/Access", "Access (roles + scopes)", "superadmin", Stage: Platform),
-        new NavItem("Configuration", "/Admin/SignedRequests", "Signed requests", "superadmin", Stage: Platform),
+        // #1375 (owner 2026-11-25, "Automatic, hide details"): no menu item for Signed requests any more -- SecurityInsight
+        // adopts by itself; the state is one line on Operations > Guards (its old URL goes there)
         Group("Configuration", "Departments (setup)", "admin",
             new("/Admin/Departments/Index", "Departments", "admin"), new("/Admin/Departments/Rules", "Department rules", "admin"),
             new("/Admin/Departments/Flows", "Remediation flows", "admin")) with { Stage = Platform },
@@ -246,6 +250,9 @@ public static class NavModel
 
     /// Help &gt; What's new (WHATS-NEW-1): the page the layout's "New" badge sits on.
     public const string WhatsNewPage = "/WhatsNew";
+
+    /// Operations &gt; Security image release overview (SEC-RELEASE-TIMELINE-1).
+    public const string SecurityReleaseTimelinePage = "/Security/ReleaseTimeline";
 
     /// The Configuration headings: the pipeline's stage titles (the Jobs page's words), then the install itself.
     /// (constants: the menu is built before any other static of this class; a test holds them to JobFlow.StageTitle)

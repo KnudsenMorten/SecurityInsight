@@ -22,6 +22,8 @@
 
 # Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../engine/_shared/SI-AzRest.ps1') }
+# PUB-6: the paid engines' scripts are named through the ONE seam (engine/_shared/SI-ProParts.ps1), never here
+if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../engine/_shared/SI-ProParts.ps1') }
 
 $script:SIConfigEnvPrefix = 'SI_CFG_'
 
@@ -1082,20 +1084,20 @@ function Get-SIContainerEngineDispatch {
             # install's step ran "-Mode match-only -WhatIf True" every night with its ServiceNow connector off).
             $run = "$(& $g 'SI_Cmdb_Run')".Trim().ToLowerInvariant()
             if ($run -ne 'apply') {
-                return [pscustomobject]@{ Script = 'engine/asset-cmdb/Invoke-SICmdb.ps1'; Args = $a
+                return [pscustomobject]@{ Script = (Get-SIProPartRelative -Name 'cmdb.run'); Args = $a
                     Skip = "the CMDB hand-off to ServiceNow is not switched on at this install (SI_Cmdb_Run = 'apply' switches it on)" }
             }
             $mode = "$(& $g 'SI_Cmdb_Mode')".Trim().ToLowerInvariant()
             $a['Mode'] = if ($mode -in 'match-only', 'create-if-unmatched') { $mode } else { 'match-only' }
             if ([bool](& $g 'SI_Cmdb_AllowCreate')) { $a['AllowCreate'] = $true }
             $rl = & $int 'SI_Cmdb_RowLimit'; if ($rl -gt 0) { $a['RowLimit'] = $rl }
-            return [pscustomobject]@{ Script = 'engine/asset-cmdb/Invoke-SICmdb.ps1'; Args = $a; Skip = $null }
+            return [pscustomobject]@{ Script = (Get-SIProPartRelative -Name 'cmdb.run'); Args = $a; Skip = $null }
         }
         'asset-vulnerabilities' {
             # The vulnerability close-loop (#216): the VM's `asset-cmdb launcher -Vulnerabilities`, as its own job, so
             # a SQL-only install never needs the optional ServiceNow CMDB connector. Same safe defaults as the VM:
             # 'plan' unless Run = apply; opening and closing are armed separately.
-            $script = 'engine/asset-cmdb/Invoke-SIVulnLoop.ps1'
+            $script = Get-SIProPartRelative -Name 'cmdb.vulnloop'
             # #269: TWO jobs drive the connectors -- caj-si-asset-vulnerabilities (SI_VULN_TARGET=Sql: the SQL connector,
             # and any REST connector) and caj-si-asset-vulns-servicenow (SI_VULN_TARGET=ServiceNow). A job without the
             # variable (an install not set up again since) drives every connector, exactly as before.
@@ -1169,7 +1171,7 @@ function Get-SIContainerEngineDispatch {
         'asset-cmdb-sql' {
             # The SQL CMDB connector (#271): every CI into the Pro database's CI table. Off, with the reason, until a Pro
             # database is configured or when SI_Pro_CmdbSql_Enabled is false. Its other settings are read by the engine.
-            $script = 'engine/asset-cmdb/Invoke-SICmdbSql.ps1'
+            $script = Get-SIProPartRelative -Name 'cmdb.sql'
             $srv = "$(& $g 'SI_Pro_DataSqlServer')".Trim(); if (-not $srv) { $srv = "$(& $g 'SI_ProSqlServer')".Trim() }
             $db = "$(& $g 'SI_Pro_DataSqlDatabase')".Trim(); if (-not $db) { $db = "$(& $g 'SI_ProSqlDatabase')".Trim() }
             if (-not $srv -or -not $db) {

@@ -15,7 +15,8 @@ BeforeAll {
     $script:YamlText = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml'))
     # The structure check (ops\report-certification) is not in the Community payload: the output contract runs everywhere,
     # the structure block is skipped there, saying why (SI-CommunityPayload lists this file among the guarded readers).
-    $script:StructureScript = Join-Path $script:SIRoot 'ops\report-certification\SI-ReportStructure.ps1'
+    . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the ONE seam
+    $script:StructureScript = Join-Path (Join-SIProPartPath -Root $script:SIRoot -Name 'ops.reportcert') 'SI-ReportStructure.ps1'
     $script:HasStructure = Test-Path -LiteralPath $script:StructureScript
     $script:Structure = @()
     if ($script:HasStructure) {
@@ -88,7 +89,7 @@ Describe 'the connector output maps keep their column names (#692)' {
 
 Describe 'one structure for every Risk Analysis report (#692): data in -> CI -> data out, the generated blocks, a stable key' {
     BeforeEach {
-        if (-not $script:HasStructure) { Set-ItResult -Skipped -Because 'ops\report-certification is not in this copy (the Community payload has no report certification)' }
+        if (-not $script:HasStructure) { Set-ItResult -Skipped -Because 'the report certification is not in this copy (the Community payload has none)' }
     }
     It 'the structure check reads the whole catalog (control)' {
         @($script:Structure | Where-Object HasQuery).Count | Should -BeGreaterThan 100

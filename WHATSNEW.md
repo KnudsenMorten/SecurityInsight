@@ -1,5 +1,20 @@
 # What's new in SecurityInsight
 
+## 3.1.92 · 2026-12-13 · Security
+
+Tighter access checks, the MCP server works for Pro again, and database setup runs again from the new version.
+
+### New features
+
+- **Security image release overview** - A new page under Operations shows each security image update: when it was found and when each ring got it.
+- **Protection switches on by itself** - Signed-change protection switches on by itself after 14 days in which nothing would have been refused. A SuperAdmin can switch it back with a reason.
+- **Hosts to exempt from TLS inspection** - A private installation lists the hosts your firewall must not inspect, and its network check names any host it inspects or blocks.
+
+### Fixes
+
+- **The MCP server works for Pro again** - The MCP server of a Pro installation answered as if no Pro licence were installed.
+- **Smaller fixes** - Rights are checked on every update, and database setup runs again from the new version's code at the end of every update. Smaller fixes to data reads.
+
 ## 3.1.91 · 2026-12-12 · Feature update
 
 Sign in once when installing, your company's CA certificate on private installations, and tighter control of who starts SecurityInsight's jobs.

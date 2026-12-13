@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Hosts the Config Wizard HTML (Setup-SecurityInsight.html) on
-    http://localhost:<Port> and exposes the /api/* endpoints the wizard's
+    http://localhost:<Port> (Windows; http://127.0.0.1:<Port> elsewhere) and exposes the /api/* endpoints the wizard's
     final Apply page calls to provision the SPN + Log Analytics + Storage
     and write config/SecurityInsight.custom.ps1.
 
@@ -20,14 +20,14 @@
       GET  /api/log-stream         SSE tail of the running provisioner       (stub)
 
 .PARAMETER Port
-    TCP port to bind. Default 8766.
+    TCP port to bind. Default 0 = a free port chosen at start (security audit #1023b: never a fixed, guessable port).
 
 .PARAMETER NoBrowser
     Don't auto-launch the default browser.
 
 .EXAMPLE
     .\Start-SetupWizard.ps1
-    Opens http://localhost:8766 in your browser.
+    Opens the wizard's one-session link (http://localhost:<free port>/?k=...) in your browser.
 
 .NOTES
     Localhost-only binding -- no remote machine on the network can hit it.
@@ -35,7 +35,7 @@
 #>
 [CmdletBinding()]
 param(
-    [int]$Port = 8766,
+    [ValidateRange(0, 65535)][int]$Port = 0,
     [switch]$NoBrowser,
     # The tenant (and optionally the subscription) to sign in to. Without -TenantId the browser sign-in lets you pick
     # the account; Azure Cloud Shell uses the tenant it is signed in to.
@@ -280,8 +280,27 @@ _Ok ("Graph          : {0} (tenant: {1})" -f $pre.Mg.Account, $pre.Mg.TenantId)
 Write-Host ""
 
 # ----- Build listener -----
+# #1023b (security audit #987): a FREE port chosen at start (not a fixed, guessable one) and the loopback address
+# explicitly where the listener allows it without an admin URL reservation (not Windows: 127.0.0.1); Windows http.sys
+# keeps the 'localhost' prefix, which it binds to loopback only. Pure, so it is tested directly.
+function Get-SIWizardListenPlan {
+    <# -Port 0 = a free loopback port from -FreePort (default: the OS picks one); else -Port as given. #>
+    param([int]$Port = 0, [bool]$IsWindowsHost = $true, [scriptblock]$FreePort)
+    if (-not $FreePort) {
+        $FreePort = {
+            $t = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback), 0
+            $t.Start(); try { ([System.Net.IPEndPoint]$t.LocalEndpoint).Port } finally { $t.Stop() }
+        }
+    }
+    $p = if ($Port -gt 0) { $Port } else { [int](& $FreePort) }
+    $hostName = if ($IsWindowsHost) { 'localhost' } else { '127.0.0.1' }
+    [pscustomobject]@{ Port = $p; Prefix = ('http://{0}:{1}/' -f $hostName, $p) }
+}
+$onWindows = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
+$plan     = Get-SIWizardListenPlan -Port $Port -IsWindowsHost $onWindows
+$Port     = $plan.Port
 $listener = New-Object System.Net.HttpListener
-$prefix   = "http://localhost:$Port/"
+$prefix   = $plan.Prefix
 $listener.Prefixes.Add($prefix)
 
 try {

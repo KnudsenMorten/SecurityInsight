@@ -105,9 +105,10 @@ public static class DataViews
         F("/Wallboard", "the wall board: tiles for a screen, no table"),
         F("/Chat", "the assistant: questions and answers, no table"),
         F("/Help", "help and glossary text"),
-        F("/Admin/SignedRequests", "the signed requests list for SuperAdmins: a fixed audit table, no column choices"),
+        F("/Admin/SignedRequests", "#1375: an old link to Operations > Guards (the signed-request line), and a SuperAdmin's adoption that could not be sent: no table"),
         F("/Docs/Index", "the documentation pages of this version: text, no data table"),   // #679
         F("/WhatsNew", "every release's What's new: cards drawn by Invardia's shared renderer, no data table"),   // WHATS-NEW-1
+        F("/Security/ReleaseTimeline", "the security image release overview: one fixed row of step times per release, no column choices"),   // SEC-RELEASE-TIMELINE-1
         F("/Management/Index", Dashboard),
         F("/Management/Overview", Dashboard),   // #636: the topics -- small tables over the stored key figures; every number opens a data view
         F("/Management/Report", "the executive report: the key figures blocks top to bottom, to read and print (#636)"),

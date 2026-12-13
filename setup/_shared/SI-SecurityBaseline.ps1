@@ -944,3 +944,93 @@ function Invoke-SISqlAuditConverge {
     foreach ($l in @($r.Lines)) { $lines.Add($l) }
     @{ Action = $d.Action; Ok = [bool]$r.Ok; Lines = $lines.ToArray(); Decision = $d }
 }
+
+# ============================================================================================================== 7. FOREIGN KEY VAULT SECRET ROLES (#1025b)
+# Security audit #987 finding #1025 (open part #1025b): an application that is not one of SecurityInsight's own identities
+# and holds a role that can READ AND WRITE the install vault's secrets (or give itself that) is REPORTED by the updater on
+# every update -- e.g. an installer's "Key Vault Secrets Officer" made before setup marked its grant (the Support app's,
+# when the install ran through it). REPORT ONLY: the updater never removes a right it did not make (the customer's admin,
+# or Invardia through the Support app, removes it -- read back). People and groups are the customer's own admins and are
+# never reported; "Key Vault Secrets User" (read) is not reported (a VM / Arc identity or an app registration of a
+# server install holds it by design, Grant-SIIdentity.ps1). Built-in role GUIDs (the framework's Never list is by GUID).
+$script:SIVaultWriteRoles = [ordered]@{
+    'b86a8fe4-44ce-4948-aee5-eccb2c155cd7' = 'Key Vault Secrets Officer'
+    '00482a5a-887f-4fb3-b363-3b7fe8e74483' = 'Key Vault Administrator'
+    '8b54135c-b56d-4d72-a534-26097cfdc8d8' = 'Key Vault Data Access Administrator'
+}
+$script:SIVaultForeignRoleStateRow = 'VaultForeignRoles'
+
+function Get-SIVaultForeignSecretRoles {
+    <# PURE. The role assignments in -Assignments (ARM: properties.roleDefinitionId / principalId / principalType / scope) of a
+       Key Vault WRITE role (SIVaultWriteRoles) held by a SERVICE PRINCIPAL whose object id is not in -OwnPrincipalIds.
+       One item per assignment: @{ PrincipalId; Role; Scope }, sorted. #>
+    param([object[]]$Assignments = @(), [string[]]$OwnPrincipalIds = @())
+    $own = @($OwnPrincipalIds | Where-Object { $_ } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
+    $out = foreach ($a in @($Assignments | Where-Object { $null -ne $_ })) {
+        $rid = ([string](Get-SIBaselineProp $a @('properties', 'roleDefinitionId'))).ToLowerInvariant()
+        $guid = ($rid -split '/')[-1]
+        if (-not $script:SIVaultWriteRoles.Contains($guid)) { continue }
+        if ([string](Get-SIBaselineProp $a @('properties', 'principalType')) -ne 'ServicePrincipal') { continue }
+        $pid0 = ([string](Get-SIBaselineProp $a @('properties', 'principalId'))).Trim().ToLowerInvariant()
+        if (-not $pid0 -or $own -contains $pid0) { continue }
+        [pscustomobject]@{ PrincipalId = $pid0; Role = $script:SIVaultWriteRoles[$guid]; Scope = [string](Get-SIBaselineProp $a @('properties', 'scope')) }
+    }
+    @($out | Sort-Object PrincipalId, Role, Scope)
+}
+
+function Get-SIVaultForeignRoleStateJson {
+    <# PURE. The record cfg.InstallState 'VaultForeignRoles': { state found | none; findings [{ principalId; role; scope }];
+       sinceUtc (the first check that found one, kept from -Previous); checkedUtc }. #>
+    param([object[]]$Findings = @(), [Parameter(Mandatory)][datetime]$NowUtc, $Previous)
+    $iso = { param($d) ([datetime]$d).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    $found = [bool]@($Findings | Where-Object { $null -ne $_ }).Count
+    $since = $null
+    if ($found) {
+        $since = & $iso $NowUtc
+        if ($Previous -and "$($Previous.state)" -eq 'found' -and $null -ne $Previous.sinceUtc -and "$($Previous.sinceUtc)".Trim()) { $ps = $Previous.sinceUtc; $since = if ($ps -is [datetime]) { & $iso $ps } else { "$ps".Trim() } }
+    }
+    [ordered]@{ state = $(if ($found) { 'found' } else { 'none' })
+                findings = @(@($Findings | Where-Object { $null -ne $_ }) | ForEach-Object { [ordered]@{ principalId = $_.PrincipalId; role = $_.Role; scope = $_.Scope } })
+                sinceUtc = $since; checkedUtc = (& $iso $NowUtc) } | ConvertTo-Json -Compress -Depth 4
+}
+
+function Get-SIVaultForeignRoleStateSql {
+    <# PURE. -Read: the record (column Value, '' none); else ONE row written or replaced (@Value). #>
+    param([switch]$Read)
+    $n = $script:SIVaultForeignRoleStateRow
+    if ($Read) { return "SELECT CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'$n'), N'') END AS Value;" }
+    @"
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'$n')
+        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = N'$n';
+    ELSE INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'$n', @Value, N'caj-si-updater');
+END
+"@
+}
+
+function Invoke-SIVaultForeignRoleCheck {
+    <# READ ONLY. The install vault's role assignments (at the vault and inherited: atScope()) against the install's OWN
+       identities (every user-assigned identity in -ResourceGroup). Returns @{ Ok (both lists read); Findings; Lines }.
+       NEVER THROWS; nothing is changed. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [Parameter(Mandatory)][string]$VaultName)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $first = { param($e) (("$($e.Exception.Message)") -split "`n")[0] }
+    try {
+        $rgPath = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
+        $vaultId = '{0}/providers/Microsoft.KeyVault/vaults/{1}' -f $rgPath, $VaultName
+        $mis = @(Get-SIBaselineArmList -Arm $Arm -Path ('{0}/providers/Microsoft.ManagedIdentity/userAssignedIdentities?api-version={1}' -f $rgPath, $script:SIBaselineMiApi))
+        $own = @($mis | ForEach-Object { [string](Get-SIBaselineProp $_ @('properties', 'principalId')) } | Where-Object { $_ })
+        if (-not $own.Count) { $lines.Add(('Key Vault {0}: the install''s own identities could not be read -- the vault''s secret roles were not checked' -f $VaultName)); return @{ Ok = $false; Findings = @(); Lines = $lines.ToArray() } }
+        $ras = @(Get-SIBaselineArmList -Arm $Arm -Path ('{0}/providers/Microsoft.Authorization/roleAssignments?$filter=atScope()&api-version={1}' -f $vaultId, $script:SIBaselineRoleApi))
+        $f = @(Get-SIVaultForeignSecretRoles -Assignments $ras -OwnPrincipalIds $own)
+        if ($f.Count) {
+            foreach ($x in $f) { $lines.Add(('Key Vault {0}: the application {1} holds "{2}" ({3}) -- it can read and change every secret; it is not one of SecurityInsight''s identities. Not changed here: remove it in the vault''s Access control (IAM) if it is not yours' -f $VaultName, $x.PrincipalId, $x.Role, $x.Scope)) }
+        } else { $lines.Add(('Key Vault {0}: no application other than SecurityInsight''s own identities can change its secrets' -f $VaultName)) }
+        @{ Ok = $true; Findings = $f; Lines = $lines.ToArray() }
+    } catch {
+        $lines.Add(('Key Vault {0}: the secret roles were not checked ({1}) -- the next update tries again' -f $VaultName, (& $first $_)))
+        @{ Ok = $false; Findings = @(); Lines = $lines.ToArray() }
+    }
+}

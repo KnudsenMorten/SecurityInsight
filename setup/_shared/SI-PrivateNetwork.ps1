@@ -1740,9 +1740,14 @@ function Test-SIInsideResolution {
 
 function Get-SIInsideCheckJobScript {
     <# PURE. What the one-time inside-check job runs (PowerShell 7 in the engine image): resolve each name of
-       SI_INSIDE_NAMES, one line per name, exit 0 only when every name resolves to private (RFC1918) addresses. #>
+       SI_INSIDE_NAMES, one line per name; then (PRIVATE-NO-TLS-INSPECT-1) a TLS handshake to each host of SI_INSIDE_TLS_HOSTS,
+       one line per host naming the cause (blocked / TLS inspected or dropped) with the subnet (SI_INSIDE_SUBNET) and the
+       hosts to exempt (SI_INSIDE_EXEMPT). Exit 0 only when every name resolves to private (RFC1918) addresses and every
+       TLS handshake is clean. #>
     $fn = (Get-Command -Name Test-SIPrivateIpv4 -CommandType Function).ScriptBlock.ToString()
-    (@('$ErrorActionPreference = ''Stop''', ('function Test-SIPrivateIpv4 {{{0}}}' -f $fn), @'
+    $fv = (Get-Command -Name Get-SITlsProbeVerdict -CommandType Function).ScriptBlock.ToString()
+    $fl = (Get-Command -Name Format-SITlsProbeLine -CommandType Function).ScriptBlock.ToString()
+    (@('$ErrorActionPreference = ''Stop''', ('function Test-SIPrivateIpv4 {{{0}}}' -f $fn), ('function Get-SITlsProbeVerdict {{{0}}}' -f $fv), ('function Format-SITlsProbeLine {{{0}}}' -f $fl), @'
 $names = @(([string]$env:SI_INSIDE_NAMES) -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $bad = 0
 foreach ($n in $names) {
@@ -1753,6 +1758,24 @@ foreach ($n in $names) {
     Write-Output ('[insidecheck] {0} -> {1} {2}' -f $n, ($ips -join ','), $(if ($ok) { 'private' } else { 'NOT PRIVATE' }))
 }
 if (-not $names.Count) { Write-Output '[insidecheck] no names given'; exit 1 }
+$tlsHosts = @(([string]$env:SI_INSIDE_TLS_HOSTS) -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$exempt = @(([string]$env:SI_INSIDE_EXEMPT) -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+foreach ($th in $tlsHosts) {
+    $stage = 'connect'; $detail = ''; $script:tlsPolicy = ''
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        $c = $tcp.ConnectAsync($th, 443)
+        if (-not $c.Wait(10000)) { throw 'no answer in 10 s' }
+        $stage = 'handshake'
+        $cb = [System.Net.Security.RemoteCertificateValidationCallback] { param($sender, $cert, $chain, $errs) $script:tlsPolicy = "$errs"; $true }
+        $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, $cb)
+        try { $ssl.AuthenticateAsClient($th); $stage = 'done' } finally { $ssl.Dispose() }
+    } catch { $detail = (("$($_.Exception.GetBaseException().Message)") -split "`n")[0] }
+    finally { $tcp.Dispose() }
+    $v = Get-SITlsProbeVerdict -Stage $stage -ErrorText $detail -PolicyErrors $script:tlsPolicy
+    if ($v -ne 'ok') { $bad++; if (-not $detail) { $detail = 'certificate: ' + $script:tlsPolicy } }
+    Write-Output (Format-SITlsProbeLine -HostName $th -Subnet ([string]$env:SI_INSIDE_SUBNET) -Verdict $v -Detail $detail -ExemptHosts $exempt)
+}
 if ($bad) { exit 1 } else { exit 0 }
 '@)) -join "`n"
 }
@@ -1761,7 +1784,15 @@ function Get-SIInsideCheckJobBody {
     <# PURE. The one-time job: manual trigger, one replica, no retry, ONLY the identity the image is pulled with, tagged
        as a one-time job; the names in SI_INSIDE_NAMES. #>
     param([Parameter(Mandatory)][string]$Location, [Parameter(Mandatory)][string]$EnvironmentId, [Parameter(Mandatory)][string]$Image,
-          [Parameter(Mandatory)][string]$RegistryServer, [Parameter(Mandatory)][string]$PullIdentityId, [Parameter(Mandatory)][string[]]$Names, [int]$TimeoutSeconds = 300)
+          [Parameter(Mandatory)][string]$RegistryServer, [Parameter(Mandatory)][string]$PullIdentityId, [Parameter(Mandatory)][string[]]$Names, [int]$TimeoutSeconds = 300,
+          # PRIVATE-NO-TLS-INSPECT-1: the hosts the job opens a TLS handshake to, the subnet it runs in, the hosts to exempt
+          [string[]]$TlsHosts = @(), [string]$SubnetName = '', [string[]]$ExemptHosts = @())
+    $envs = @([ordered]@{ name = 'SI_INSIDE_NAMES'; value = (@($Names) -join ';') })
+    if (@($TlsHosts).Count) {
+        $envs += [ordered]@{ name = 'SI_INSIDE_TLS_HOSTS'; value = (@($TlsHosts) -join ';') }
+        $envs += [ordered]@{ name = 'SI_INSIDE_SUBNET'; value = "$SubnetName" }
+        $envs += [ordered]@{ name = 'SI_INSIDE_EXEMPT'; value = (@($ExemptHosts) -join ';') }
+    }
     $ua = [ordered]@{}; $ua[$PullIdentityId] = [ordered]@{}
     $cmd = @('pwsh', '-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-SIInsideCheckJobScript))))
     [ordered]@{
@@ -1773,7 +1804,7 @@ function Get-SIInsideCheckJobBody {
                                         manualTriggerConfig = [ordered]@{ parallelism = 1; replicaCompletionCount = 1 }
                                         registries = @([ordered]@{ server = $RegistryServer; identity = $PullIdentityId }) }
             template = [ordered]@{ containers = @([ordered]@{ name = 'insidecheck'; image = $Image; command = $cmd; resources = [ordered]@{ cpu = 0.25; memory = '0.5Gi' }
-                                                              env = @([ordered]@{ name = 'SI_INSIDE_NAMES'; value = (@($Names) -join ';') }) }) }
+                                                              env = $envs }) }
         }
     }
 }
@@ -1812,7 +1843,10 @@ function Invoke-SIInsideCheckJob {
        removed and read back gone. PASS = the execution Succeeded (every name resolved private INSIDE the environment).
        Returns @{ Ok; Lines; Status; Removed }. #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][string[]]$Names,
-          [int]$TimeoutSeconds = 300, [int]$PollSeconds = 10, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+          [int]$TimeoutSeconds = 300, [int]$PollSeconds = 10, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
+          # PRIVATE-NO-TLS-INSPECT-1: the TLS probe (default: the apps subnet's required hosts) and the subnet it runs from
+          [string[]]$TlsHosts = @(Get-SITlsProbeHosts), [string]$SubnetName = '')
+    $exempt = @(@(Get-SIPrivateEgressHosts)[0].Hosts | Where-Object { $_.Required -and $_.Port -eq '443' } | ForEach-Object { [string]$_.Host })
     $lines = New-Object System.Collections.Generic.List[string]
     $path = '{0}?api-version={1}' -f $Plan.JobId, $script:SIPnAppApi
     $status = ''; $made = $false; $removed = $false
@@ -1821,7 +1855,7 @@ function Invoke-SIInsideCheckJob {
             $null = & $Arm 'DELETE' $path $null
             if (Read-SIPnBack -Arm $Arm -Path $path -Sleep $Sleep -Tries 30 -PauseSeconds 10 -Test { param($o) $null -eq $o }) { throw ('the leftover {0} is still there' -f $Plan.JobName) }
         }
-        $null = & $Arm 'PUT' $path (Get-SIInsideCheckJobBody -Location $Plan.Location -EnvironmentId $Plan.EnvironmentId -Image $Plan.Image -RegistryServer $Plan.RegistryServer -PullIdentityId $Plan.PullIdentityId -Names $Names -TimeoutSeconds $TimeoutSeconds)
+        $null = & $Arm 'PUT' $path (Get-SIInsideCheckJobBody -Location $Plan.Location -EnvironmentId $Plan.EnvironmentId -Image $Plan.Image -RegistryServer $Plan.RegistryServer -PullIdentityId $Plan.PullIdentityId -Names $Names -TimeoutSeconds $TimeoutSeconds -TlsHosts $TlsHosts -SubnetName $SubnetName -ExemptHosts $exempt)
         $made = $true
         $back = Read-SIPnBack -Arm $Arm -Path $path -Sleep $Sleep -Tries 30 -PauseSeconds 10 -Test { param($o) [string](Get-SIPnProp $o @('properties', 'provisioningState')) -in 'Succeeded', 'Failed', 'Canceled' }
         if (-not (Test-SIPnSucceeded $back)) { throw ('the one-time job {0} was not made' -f $Plan.JobName) }
@@ -1837,7 +1871,7 @@ function Invoke-SIInsideCheckJob {
             & $Sleep $PollSeconds
         }
         $lines.Add(('the one-time job {0} in {1} resolved {2} name(s): {3}' -f $Plan.JobName, ($Plan.EnvironmentId -split '/')[-1], @($Names).Count,
-                    $(if ($status -eq 'Succeeded') { 'every one to a private address' } else { 'NOT every one to a private address (' + $status + ') -- its log ([insidecheck] lines) names which' })))
+                    $(if ($status -eq 'Succeeded') { 'every one to a private address, and TLS to the outbound hosts is not inspected' } else { 'NOT every one to a private address, or an outbound host is blocked or its TLS inspected / dropped by a firewall (' + $status + ') -- its log ([insidecheck] lines, the environment''s Log Analytics) names which host and the hosts to exempt from TLS inspection' })))
     } catch { $lines.Add(('the one-time check job FAILED: {0}' -f $_.Exception.Message)) }
     finally {
         if ($made -or $Plan.Leftover) {
@@ -1857,7 +1891,7 @@ function Invoke-SIInsideCheck {
         Returns @{ Ok; Via = machine | job | confirmed | ''; Lines; Failed }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [string[]]$Names = @(), [scriptblock]$Resolve, [string]$ResourceGroupId = '', [string]$EnvironmentId = '',
-          [switch]$UseJob, [switch]$ConfirmedFromInside, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+          [switch]$UseJob, [switch]$ConfirmedFromInside, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [string]$SubnetName = '')
     $lines = New-Object System.Collections.Generic.List[string]
     if (-not @($Names | Where-Object { $_ }).Count) { return @{ Ok = $false; Via = ''; Failed = @(); Lines = @('the inside check has no names to resolve') } }
     $m = Test-SIInsideResolution -Names $Names -Resolve $Resolve
@@ -1868,13 +1902,117 @@ function Invoke-SIInsideCheck {
         $jp = Get-SIInsideCheckJobPlan -Arm $Arm -ResourceGroupId $ResourceGroupId -EnvironmentId $EnvironmentId
         if (-not $jp.Ok) { $lines.Add(('inside check (one-time job): not run -- {0}' -f $jp.Problem)) }
         else {
-            $j = Invoke-SIInsideCheckJob -Arm $Arm -Plan $jp -Names $Names -Sleep $Sleep
+            $j = Invoke-SIInsideCheckJob -Arm $Arm -Plan $jp -Names $Names -Sleep $Sleep -SubnetName $SubnetName
             foreach ($l in $j.Lines) { $lines.Add('inside check (one-time job): ' + $l) }
             if ($j.Ok) { return @{ Ok = $true; Via = 'job'; Failed = @(); Lines = $lines.ToArray() } }
         }
     }
     if ($ConfirmedFromInside) { $lines.Add('-ConfirmedFromInside: the operator confirmed from inside the network that these names resolve to their private addresses'); return @{ Ok = $true; Via = 'confirmed'; Failed = @($m.Failed); Lines = $lines.ToArray() } }
     @{ Ok = $false; Via = ''; Failed = @($m.Failed); Lines = $lines.ToArray() }
+}
+
+# ============================================================================================================== OUTBOUND HOSTS + TLS (PRIVATE-NO-TLS-INSPECT-1)
+# Framework PRIVATE-NO-TLS-INSPECT-1 (owner 2026-12-07: a customer's firewall decrypted outbound HTTPS, so Azure's own image
+# pulls and the build agents failed with no reason given): BEFORE anything is created a private install prints, per source
+# subnet, the hosts (and Azure service tags) that must be allowed outbound and exempt from TLS inspection, and the DNS it
+# needs (Get-SIPrivateEgressHosts / Format-SIPrivateEgressLines -- the preflight, the network hand-off, the docs); the
+# in-network check (the one-time job, through ARM) names TLS inspection as the cause of a broken handshake, with the host
+# and the subnet (Get-SITlsProbeVerdict / Format-SITlsProbeLine, inside the job's own script).
+
+function Get-SIPrivateEgressHosts {
+    <# PURE. Per source subnet: @{ Subnet; Role; Hosts = @(@{ Host; Why; Required; Port }); ServiceTags; Dns }. The apps
+       subnet runs every SecurityInsight job and app (Container Apps); the endpoints subnet holds the private endpoints and
+       the registry's agent pool (the image builds). -AppsSubnet / -EndpointsSubnet: the subnet names (defaults = SI's own). #>
+    param([string]$AppsSubnet = '', [string]$EndpointsSubnet = '', [bool]$Sql = $true, [bool]$Vault = $true, [bool]$Storage = $true, [bool]$Registry = $true)
+    $n = Get-SIPrivateNetworkNames
+    if (-not "$AppsSubnet".Trim()) { $AppsSubnet = $n.AppsSubnet }
+    if (-not "$EndpointsSubnet".Trim()) { $EndpointsSubnet = $n.EndpointsSubnet }
+    $h = { param($x, $why, $req = $true, $port = '443') [pscustomobject]@{ Host = $x; Why = $why; Required = [bool]$req; Port = $port } }
+    $zones = @(Get-SIPrivateNetworkZoneNames -Sql $Sql -Vault $Vault -Storage $Storage -Registry $Registry)
+    @(
+        [pscustomobject]@{
+            Subnet = $AppsSubnet; Role = 'SecurityInsight''s jobs, web app and MCP server (the Container Apps environment)'
+            Hosts = @(
+                (& $h 'mcr.microsoft.com' 'Azure''s own platform image pulls')
+                (& $h '*.data.mcr.microsoft.com' 'Azure''s own platform image pulls')
+                (& $h 'login.microsoftonline.com' 'Microsoft Entra sign-in')
+                (& $h '*.login.microsoft.com' 'Microsoft Entra sign-in')
+                (& $h 'management.azure.com' 'Azure Resource Manager')
+                (& $h 'graph.microsoft.com' 'Microsoft Graph (identities, mail)')
+                (& $h 'api.securitycenter.microsoft.com' 'Microsoft Defender for Endpoint')
+                (& $h 'api.security.microsoft.com' 'Microsoft Defender XDR')
+                (& $h 'api.loganalytics.io' 'Log Analytics queries')
+                (& $h '*.ods.opinsights.azure.com' 'Log Analytics')
+                (& $h '*.ingest.monitor.azure.com' 'Azure Monitor data ingestion')
+                (& $h 'api.msrc.microsoft.com' 'Microsoft security update data')
+                (& $h 'invardia.com' 'updates, licence and status report')
+                (& $h 'portal.invardia.com' 'updates, licence and status report')
+                (& $h 'api.shodan.io' 'public IP check (only when it is turned on)' $false)
+                (& $h '<your Azure OpenAI resource>.openai.azure.com' 'AI summaries (only when they are turned on)' $false)
+                (& $h '<your instance>.service-now.com' 'ServiceNow (only when it is connected)' $false))
+            ServiceTags = @('AzureActiveDirectory', 'AzureResourceManager', 'AzureMonitor', 'MicrosoftContainerRegistry', 'AzureFrontDoor.FirstParty')
+            Dns = @('the private DNS zones below resolve SecurityInsight''s own database, Key Vault, storage and registry to their private addresses; every other host above resolves publicly')
+        }
+        [pscustomobject]@{
+            Subnet = $EndpointsSubnet; Role = 'the private endpoints and the registry''s agent pool (SecurityInsight''s image builds)'
+            Hosts = @(
+                (& $h 'mcr.microsoft.com' 'base images for the builds')
+                (& $h '*.data.mcr.microsoft.com' 'base images for the builds')
+                (& $h 'api.nuget.org' '.NET packages for the builds')
+                (& $h 'archive.ubuntu.com' 'operating system updates for the builds (HTTP)' $true '80')
+                (& $h 'security.ubuntu.com' 'operating system security updates for the builds (HTTP)' $true '80'))
+            ServiceTags = @('AzureKeyVault', 'Storage', 'EventHub', 'AzureActiveDirectory', 'AzureMonitor (TCP 443 and 12000)')
+            Dns = @(@($zones | ForEach-Object { 'private DNS zone ' + $_ }))
+        }
+    )
+}
+
+function Format-SIPrivateEgressLines {
+    <# PURE. The printed form: per subnet, every host (port, why), the service tags and the DNS -- the SAME text the
+       preflight prints, the network hand-off carries and the docs show. #>
+    param([object[]]$Egress = @())
+    $out = New-Object System.Collections.Generic.List[string]
+    $out.Add('Outbound from the private network: allow these hosts and do NOT decrypt (TLS-inspect) them -- a firewall that inspects them breaks image pulls, builds and sign-in with no clear error:')
+    foreach ($e in @($Egress | Where-Object { $_ })) {
+        $out.Add(('  from subnet {0} ({1}):' -f $e.Subnet, $e.Role))
+        foreach ($x in @($e.Hosts)) { $out.Add(('    - {0} (TCP {1}) -- {2}{3}' -f $x.Host, $x.Port, $x.Why, $(if ($x.Required) { '' } else { ' [optional]' }))) }
+        $out.Add(('    service tags: {0}' -f (@($e.ServiceTags) -join ', ')))
+        foreach ($d in @($e.Dns)) { $out.Add(('    DNS: {0}' -f $d)) }
+    }
+    $out.ToArray()
+}
+
+function Get-SITlsProbeHosts {
+    <# PURE. The hosts the in-network check opens a TLS handshake to (the apps subnet's REQUIRED hosts that are a plain name
+       -- no wildcard, no placeholder, HTTPS only). #>
+    param([object[]]$Egress = @(Get-SIPrivateEgressHosts))
+    @(@($Egress)[0].Hosts | Where-Object { $_.Required -and $_.Port -eq '443' -and $_.Host -notmatch '[*<]' } | ForEach-Object { [string]$_.Host } | Select-Object -Unique)
+}
+
+function Get-SITlsProbeVerdict {
+    <# PURE. What one TLS probe means: -Stage 'connect' (no TCP connection), 'handshake' (the TLS handshake threw), 'done'
+       (it completed; -PolicyErrors is the certificate check's SslPolicyErrors text). 'ok' | 'blocked' | 'tls-dropped' |
+       'tls-inspected'. A handshake ended by EOF / reset / an unexpected close = dropped by a firewall; a certificate whose
+       chain does not lead to a trusted public root = inspected (a firewall signs with its own CA). #>
+    param([string]$Stage = 'done', [string]$ErrorText = '', [string]$PolicyErrors = '')
+    if ($Stage -eq 'connect') { return 'blocked' }
+    if ($Stage -eq 'handshake') {
+        if ($ErrorText -match '(?i)RemoteCertificate|certificate|UntrustedRoot|PartialChain') { return 'tls-inspected' }
+        return 'tls-dropped'
+    }
+    if ("$PolicyErrors" -match 'RemoteCertificateChainErrors|RemoteCertificateNameMismatch') { return 'tls-inspected' }
+    'ok'
+}
+
+function Format-SITlsProbeLine {
+    <# PURE. One line per probe: ok, or the cause with the host and the subnet -- never only "failed, run again". #>
+    param([string]$HostName, [string]$Subnet, [string]$Verdict, [string]$Detail = '', [string[]]$ExemptHosts = @())
+    $from = if ("$Subnet".Trim()) { "$Subnet" } else { 'SecurityInsight''s Container Apps subnet' }
+    switch ($Verdict) {
+        'ok' { '[insidecheck] tls {0}: ok' -f $HostName }
+        'blocked' { '[insidecheck] tls {0}: BLOCKED -- no connection from {1} to {0} on TCP 443 ({2}); allow it outbound' -f $HostName, $from, $Detail }
+        default { '[insidecheck] tls {0}: your firewall inspects or drops TLS to {0} ({1}) - exempt these hosts from TLS inspection for traffic from {2}: {3}' -f $HostName, $Detail, $from, (@($ExemptHosts) -join ', ') }
+    }
 }
 
 # ============================================================================================================== MOVING JOBS AND APPS
@@ -2328,6 +2466,9 @@ function Get-SINetworkHandOff {
     $rr = Get-SIReturnRouteHandOff -Facts $Facts['ReturnRoute'] -Number '6'
     foreach ($x in @($rr.Lines)) { $L.Add($x) }
     if ($rr.Open) { $open++; $items.Add(@{ Kind = 'return-route'; Done = $false }) }
+    # 6b. PRIVATE-NO-TLS-INSPECT-1: the outbound hosts per subnet -- allowed and NOT decrypted by your firewall
+    $eg = @(Format-SIPrivateEgressLines -Egress @(Get-SIPrivateEgressHosts -AppsSubnet ([string]$Facts['AppsSubnetName']) -EndpointsSubnet ([string]$Facts['EndpointsSubnetName'])))
+    if ($eg.Count) { $L.Add('6b. OUTBOUND + TLS INSPECTION -- ' + $eg[0]); foreach ($x in @($eg | Select-Object -Skip 1)) { $L.Add($x) } }
     # 7. the test
     $L.Add('7. CHECK from a machine in your network (each must answer with the private address shown):')
     foreach ($n in @($Facts['InsideNames'] | Where-Object { $_ })) {
@@ -2762,7 +2903,10 @@ function Get-SIPrivateNetworkPreflight {
     $notes = @($items | Where-Object { $_.State -eq 'note' })
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($i in $items) { $lines.Add(('{0,-11} {1}' -f $(switch ($i.State) { 'ok' { 'ok' } 'missing' { 'MISSING' } 'notchecked' { 'NOT CHECKED' } default { 'note' } }), $i.Line)) }
-    @{ Ok = (-not $miss.Count); Items = $items.ToArray(); Missing = $miss; NotChecked = $nc; Notes = $notes; Lines = $lines.ToArray(); Zones = $zones }
+    # PRIVATE-NO-TLS-INSPECT-1: the outbound hosts per subnet, to allow and NOT to decrypt -- printed before anything is made
+    $egress = @(Get-SIPrivateEgressHosts -AppsSubnet ([string]$Target['AppsSubnetName']) -EndpointsSubnet ([string]$Target['EndpointsSubnetName']) -Sql $Sql -Vault $Vault -Storage $Storage -Registry $Registry)
+    @{ Ok = (-not $miss.Count); Items = $items.ToArray(); Missing = $miss; NotChecked = $nc; Notes = $notes; Lines = $lines.ToArray(); Zones = $zones
+       Egress = $egress; EgressLines = @(Format-SIPrivateEgressLines -Egress $egress) }
 }
 
 function Format-SIPrivateNetworkPreflightMissing {
@@ -3012,7 +3156,7 @@ function Invoke-SIPrivateNetworkEndpoints {
                   ForEach-Object { [string](Get-SIPnProp $_ @('properties', 'configuration', 'ingress', 'fqdn')) } | Where-Object { $_ })
         $get = { param($id, $api) if ($id) { & $Arm 'GET' ('{0}?api-version={1}' -f $id, $api) $null } else { $null } }
         $names = @(Get-SIInsideCheckNames -AppFqdns $apps -SqlServer (& $get $SqlServerId $script:SIPnSqlApi) -Vault (& $get $KeyVaultId $script:SIPnKvApi) -Storage (& $get $StorageAccountId $script:SIPnStApi))
-        $inside = Invoke-SIInsideCheck -Arm $Arm -Names $names -Resolve $Resolve -ResourceGroupId ([string]$Target['ResourceGroupId']) -EnvironmentId $EnvironmentId -UseJob:$UseInsideJob -ConfirmedFromInside:$ConfirmedFromInside -Sleep $Sleep
+        $inside = Invoke-SIInsideCheck -Arm $Arm -Names $names -Resolve $Resolve -ResourceGroupId ([string]$Target['ResourceGroupId']) -EnvironmentId $EnvironmentId -UseJob:$UseInsideJob -ConfirmedFromInside:$ConfirmedFromInside -Sleep $Sleep -SubnetName ([string]$Target['AppsSubnetName'])
         foreach ($x in $inside.Lines) { $lines.Add($x) }
     }
     if ($ClosePublic -and $ok -and $inside.Ok) {

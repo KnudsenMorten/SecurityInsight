@@ -41,6 +41,8 @@ if (-not (Get-Command -Name Read-SILicenceSupersededMark -ErrorAction SilentlyCo
 if (-not (Get-Command -Name ConvertTo-SIInvardiaInstallId -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-InvardiaInstallId.ps1') }
 # framework UPDATE-RETRY-AFTER-1 (Invardia 2026-12-04): the knock and the pull honour 503 / 429 + Retry-After -- the ONE rule
 if (-not (Get-Command -Name Invoke-SIInvardiaRetry -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-InvardiaRetry.ps1') }
+# PUB-6: the Pro licence tools are named through the ONE seam (engine/_shared/SI-ProParts.ps1)
+if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-ProParts.ps1') }
 
 # NO Set-StrictMode HERE -- a dot-sourced file that sets it leaks into the caller's scope.
 
@@ -641,7 +643,7 @@ function Invoke-SILicenceRequest {
                     $state.rejectedUtc = $now; $state.nextPollUtc = $null; $state.lastError = ''
                     $state.lastResult = 'rejected'
                     & $Seams.WriteSecret $script:SILicenceRequestSecretToken '-'
-                    & $log 'warn' ("the licence request was REJECTED by Invardia{0}. It is not asked again automatically before {1:yyyy-MM-dd}; run setup/Request-SILicense.ps1 -Force to ask now." -f $(if ($state.reason) { ": $($state.reason)" } else { '' }), $now.AddDays($script:SILicenceRequestRejectDays))
+                    & $log 'warn' ("the licence request was REJECTED by Invardia{0}. It is not asked again automatically before {1:yyyy-MM-dd}; run {2} -Force to ask now." -f $(if ($state.reason) { ": $($state.reason)" } else { '' }), $now.AddDays($script:SILicenceRequestRejectDays), (Get-SIProPartRelative -Name 'licence.request'))
                     return 'rejected'
                 }
                 'Approved' {
@@ -704,7 +706,7 @@ function Invoke-SILicenceRequest {
         # ---- no open request (or its token is gone): knock, unless a rejection or a refusal says wait ----
         if (-not $Force -and $state.status -eq 'rejected' -and $state.rejectedUtc -and $now -lt ([datetime]$state.rejectedUtc).AddDays($script:SILicenceRequestRejectDays)) {
             & $save
-            return (& $result 'rejected' ("the licence request was rejected{0}; not asked again before {1:yyyy-MM-dd} (setup/Request-SILicense.ps1 -Force asks now)" -f $(if ($state.reason) { ": $($state.reason)" } else { '' }), ([datetime]$state.rejectedUtc).AddDays($script:SILicenceRequestRejectDays)))
+            return (& $result 'rejected' ("the licence request was rejected{0}; not asked again before {1:yyyy-MM-dd} ({2} -Force asks now)" -f $(if ($state.reason) { ": $($state.reason)" } else { '' }), ([datetime]$state.rejectedUtc).AddDays($script:SILicenceRequestRejectDays), (Get-SIProPartRelative -Name 'licence.request')))
         }
         # 3.1.88 (framework LICENCE-REQUEST): Invardia confirmed the licence held here is current -- licensed, nothing to do until
         # the wait ends. A re-issue mark (supersededBy) or another licence held here asks at once.
@@ -748,7 +750,7 @@ function New-SILicenceRequestSeams {
     #>
     param([Parameter(Mandatory)][string]$VaultName, [ValidateSet('Az', 'Rest')][string]$Mode = 'Az', [string]$SubscriptionId, [string]$SIRoot)
     if (-not $SIRoot) { $SIRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
-    $setter = [IO.Path]::Combine($SIRoot, 'setup', 'Set-SILicense.ps1')
+    $setter = Join-SIProPartPath -Root $SIRoot -Name 'licence.set'; $setterRel = Get-SIProPartRelative -Name 'licence.set'   # (the closures below cannot see the seam's functions)
     $vault = $VaultName
     $s = @{}
     # The closures need $vault, but a closure cannot see functions dot-sourced into a caller's SCRIPT scope: run as
@@ -797,7 +799,7 @@ function New-SILicenceRequestSeams {
     }.GetNewClosure()
     $s.Install = {
         param([string]$Text, [string]$TenantId)
-        if (-not (Test-Path -LiteralPath $setter)) { return [pscustomobject]@{ Ok = $false; Message = "setup/Set-SILicense.ps1 is not in this copy ($setter)" } }
+        if (-not (Test-Path -LiteralPath $setter)) { return [pscustomobject]@{ Ok = $false; Message = ("{0} is not in this copy ({1})" -f $setterRel, $setter) } }
         $f = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'si-lr-' + [guid]::NewGuid().ToString('N') + '.silicense')
         [IO.File]::WriteAllText($f, $Text, (New-Object System.Text.UTF8Encoding($false)))
         try {

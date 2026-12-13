@@ -39,6 +39,8 @@ if (-not (Get-Command -Name ConvertFrom-SIYaml -ErrorAction SilentlyContinue)) {
 }
 # Template versioning: the normalised content hash, the fingerprint gate, conformance (adopted from PIM4EntraPS).
 . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-TemplateVersioning.ps1'))
+# PUB-6: the Pro CMDB configuration files are named through the ONE seam (engine/_shared/SI-ProParts.ps1)
+if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-ProParts.ps1')) }
 # Mandatory controls on top of templates: what SecurityInsight's own code requires, never switched off by an override.
 . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-TemplateMandatory.ps1'))
 # #275 R3: where the asset-tagging engine finds its rules -- the launchers' and the engine's own resolution, shared.
@@ -1082,13 +1084,13 @@ function Export-SIProConfig {
     $ownMap = @(& $kindItems 'cmdbownership' | Where-Object { $_.Key -eq 'map' }) | Select-Object -First 1
     if ($ownMap) {
         $root = ConvertTo-SIOrderedJson (ConvertFrom-SIProJson $ownMap.Body)
-        Write-SIProFile -Path (Join-SIProPath $cr 'cmdb-source-ownership.locked.json') -Text (ConvertTo-SIProJson -Value ([ordered]@{ '_source' = 'SecurityInsight Pro settings database (the CMDB ownership configuration), materialised for this run'; cmdbSourceOwnership = $root }))
+        Write-SIProFile -Path (Join-SIProPath $cr (Get-SIProPartLeaf -Name 'cmdb.ownershipmap')) -Text (ConvertTo-SIProJson -Value ([ordered]@{ '_source' = 'SecurityInsight Pro settings database (the CMDB ownership configuration), materialised for this run'; cmdbSourceOwnership = $root }))
         $out.ConfigFiles++; $out.ConfigRoot = $cr
     }
     if ($Families['servicemodel']) {
         $sm = @(& $kindItems 'servicemodel' | Where-Object { $_.Key -eq 'model' }) | Select-Object -First 1
         $body = if ($sm) { ConvertTo-SIOrderedJson (ConvertFrom-SIProJson $sm.Body) } else { [ordered]@{ services = @(); bindings = @() } }
-        Write-SIProFile -Path (Join-SIProPath $cr 'service-model.locked.json') -Text (ConvertTo-SIProJson -Value ([ordered]@{ '_source' = 'SecurityInsight Pro settings database, materialised for this run'; serviceModel = $body }))
+        Write-SIProFile -Path (Join-SIProPath $cr (Get-SIProPartLeaf -Name 'cmdb.servicemodelmap')) -Text (ConvertTo-SIProJson -Value ([ordered]@{ '_source' = 'SecurityInsight Pro settings database, materialised for this run'; serviceModel = $body }))
         $out.ConfigFiles++; $out.ConfigRoot = $cr
     }
     $tagCfg = @(& $kindItems 'assettagging' | Where-Object { $_.Key -eq 'config' }) | Select-Object -First 1
@@ -1338,10 +1340,10 @@ function Get-SITemplateRows {
     }
     # #251: no cmdbownership and no naming rows -- the ownership map and the names are configuration (see the kinds above).
     if (& $want 'servicemodel') {
-        $p = Join-SIProPath $SIRoot 'config' 'service-model.locked.json'
+        $p = Join-SIProPartPath -Root $SIRoot -Name 'cmdb.servicemodelmap'
         if (Test-Path -LiteralPath $p) {
             $sm = (ConvertTo-SIOrderedJson (ConvertFrom-SIProJson ([System.IO.File]::ReadAllText($p))))['serviceModel']
-            & $add 'servicemodel' 'model' (ConvertTo-SIProJson -Value $sm) 'json' 0 'config/service-model.locked.json'
+            & $add 'servicemodel' 'model' (ConvertTo-SIProJson -Value $sm) 'json' 0 (Get-SIProPartRelative -Name 'cmdb.servicemodelmap')
         }
     }
     # #456: the data model -- one row per field / mapping / factor / output column, plus each template's header
@@ -1490,7 +1492,7 @@ function Get-SIProShippedOwnershipMap {
        text, keys in file order; $null when the file is missing. What setup seeds the configuration document with. #>
     param([string]$SIRoot)
     if (-not $SIRoot) { $SIRoot = $script:SIProConfigSIRoot }
-    $p = Join-SIProPath $SIRoot 'config' 'cmdb-source-ownership.locked.json'
+    $p = Join-SIProPartPath -Root $SIRoot -Name 'cmdb.ownershipmap'
     if (-not (Test-Path -LiteralPath $p)) { return $null }
     $root = (ConvertTo-SIOrderedJson (ConvertFrom-SIProJson ([System.IO.File]::ReadAllText($p).TrimStart([char]0xFEFF))))['cmdbSourceOwnership']
     if ($null -eq $root) { return $null }
@@ -1580,7 +1582,7 @@ function Get-SIProConfigurationMigrationPlan {
             $body = ConvertTo-SIProOwnershipMap -Templates $legacyT -Overrides $legacyO -Shipped $ShippedOwnershipMap
             if ($body) { $map = [pscustomobject]@{ Body = $body; From = ('carried over: {0} template entr(ies), {1} of your change(s)' -f $legacyT.Count, @($legacyO | Where-Object { [string](Get-SIProRowValue $_ 'State') -ne 'inherit' }).Count) } }
         } elseif ($ShippedOwnershipMap) {
-            $map = [pscustomobject]@{ Body = $ShippedOwnershipMap; From = 'the shipped default (config\cmdb-source-ownership.locked.json)' }
+            $map = [pscustomobject]@{ Body = $ShippedOwnershipMap; From = ('the shipped default ({0})' -f (Get-SIProPartRelative -Name 'cmdb.ownershipmap' -Windows)) }
         }
     }
     $retire = @($Templates | Where-Object { $_ -and (Test-SIProFormerTemplateKind ([string](Get-SIProRowValue $_ 'Kind'))) -and $null -eq (Get-SIProRowValue $_ 'RetiredAt') } |

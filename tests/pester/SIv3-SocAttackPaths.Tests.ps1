@@ -43,7 +43,8 @@ BeforeAll {
     $script:Texts = ([IO.File]::ReadAllText((Join-Path $dm 'finding-texts.locked.json')) | ConvertFrom-Json).reports
     $script:Contract = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\report-output-contract.json')) | ConvertFrom-Json).reports
     $script:GraphOnly = @(([IO.File]::ReadAllText((Join-Path $script:SIRoot 'risk-analysis-detection\ra-ci-migration.locked.json')) | ConvertFrom-Json).graphOnly | ForEach-Object { [string]$_.report })
-    $script:Specs = Join-Path $script:SIRoot 'ops\report-certification\specs'
+    . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the ONE seam
+    $script:Specs = Join-Path (Join-SIProPartPath -Root $script:SIRoot -Name 'ops.reportcert') 'specs'
 }
 
 Describe 'the four new routes are registered everywhere a report is' {
@@ -88,7 +89,7 @@ Describe 'the four new routes are registered everywhere a report is' {
         $script:GraphOnly | Should -Not -Contain 'Attack_Paths_Detailed_Owner_to_Privileged_Service_Principal'
     }
     It 'every Detailed report has a certification spec that names the live reads still needed (not certified)' {
-        if (-not (Test-Path -LiteralPath $script:Specs)) { Set-ItResult -Skipped -Because 'ops\report-certification is not in this copy (the Community payload has no report certification)'; return }
+        if (-not (Test-Path -LiteralPath $script:Specs)) { Set-ItResult -Skipped -Because 'the report certification is not in this copy (the Community payload has none)'; return }
         foreach ($r in $script:Routes) {
             $p = Join-Path $script:Specs ('Attack_Paths_Detailed_{0}.json' -f $r)
             Test-Path -LiteralPath $p | Should -BeTrue -Because $p

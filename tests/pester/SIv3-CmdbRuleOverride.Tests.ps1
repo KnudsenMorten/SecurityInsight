@@ -25,7 +25,8 @@
 
 BeforeDiscovery {
     # The SQL CMDB connector is SecurityInsight Pro: a Community copy does not carry it, so its block is skipped there.
-    $script:HasProCmdb = Test-Path -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\asset-cmdb\_shared\SI-CmdbSqlSync.ps1')
+    . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the ONE seam
+    $script:HasProCmdb = [bool](Get-SIProPartPath -Root (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) -Name 'cmdb.sqlsync')
 }
 
 BeforeAll {
@@ -253,7 +254,7 @@ Describe 'THE SQL CMDB CONNECTOR -- the same precedence in cmdbsync.Configuratio
         . (Join-Path $script:Root 'engine\_shared\data-sql\SI-DataModel.ps1')
         . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataKql.ps1')
         . (Join-Path $script:Root 'engine\_shared\data-sql\SI-DataSql.ps1')
-        . (Join-Path $script:Root 'engine\asset-cmdb\_shared\SI-CmdbSqlSync.ps1')
+        . (Join-Path $script:Root 'engine\_shared\SI-ProParts.ps1'); . (Join-SIProPartPath -Root $script:Root -Name 'cmdb.sqlsync')
         $script:Now = [datetime]::SpecifyKind([datetime]'2026-10-05T06:00:00', [DateTimeKind]::Utc)
         $t = $script:Now.ToString('o')
         $script:Profiles = @(

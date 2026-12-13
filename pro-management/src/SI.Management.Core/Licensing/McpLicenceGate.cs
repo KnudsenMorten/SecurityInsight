@@ -21,8 +21,11 @@ public static class McpLicenceRule
     /// The one sentence a refused MCP call carries.
     public const string RefusalText = "The SecurityInsight MCP server (AI tools over your data) is part of SecurityInsight Pro: this installation has no valid Pro licence, so nothing was answered. Licences: https://portal.invardia.com/ > Licences, or info@invardia.com.";
 
+    /// ONE plain SELECT: the MCP server reads through SqlReader, whose SqlGuard.AssertReadOnly accepts only SELECT / WITH -- the
+    /// earlier "IF OBJECT_ID(...) ... SELECT" was refused there, so the gate read "not Pro" at every Pro install. A database
+    /// without the table fails the read, and a failed read is "not Pro" (deny by default) -- the same answer the IF gave.
     public const string Sql = """
-IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'Licence';
+SELECT Value FROM cfg.InstallState WHERE Name = N'Licence';
 """;
 
     /// PURE. Pro = the record reads, its state today is Valid / EndsSoon / InGrace (not Missing, Invalid, WrongTenant,

@@ -41,9 +41,12 @@ public sealed class EnvironmentReportService(GetStartedService getStarted, Heade
 
         var settings = f?.Settings ?? Array.Empty<SettingRow>();
         var licence = f?.Licence;
-        var perms = PermissionCatalog.Default is { } pc
+        // DOC-RIGHTS-1: the document shows only the rights the identities HOLD; a missing / unread right is Get Started's
+        // (Permissions), where it is fixed -- never a row or a finding here
+        var perms = EnvironmentReportBuilder.DocumentPermissions(PermissionCatalog.Default is { } pc
             ? EnvironmentReportBuilder.Permissions(pc, f?.Permissions ?? Array.Empty<EnginePermissions>(), settings)
-            : new[] { new PermissionLine("(all)", "-", "-", "not compared", "config\\permissions.locked.json is not next to the web app") };
+            : Array.Empty<PermissionLine>());
+        az = DeclaredRoles(az);
         var summary = new ReportSummary(
             licence?.Customer ?? h?.Tenant ?? "not recorded", h?.Tenant ?? t?.Name ?? "not recorded", h?.TenantId ?? t?.TenantId, "SecurityInsight Pro",
             LicenceDimension.TextOrBeingChecked(licence, now), licence is null ? "no licence recorded" : InstalledLicence.Describe(licence.StateOn(now)).Text + (licence.ValidTo is { } to ? " (until " + InstalledLicence.Day(to) + ")" : ""),
@@ -57,23 +60,33 @@ public sealed class EnvironmentReportService(GetStartedService getStarted, Heade
         return new EnvironmentReport(now, summary, az, identities, perms, features, flows, commits, changesNote, findings);
     }
 
-    /// PURE. Every identity the install runs as or uses, by name, id and kind.
+    /// PURE. DOC-RIGHTS-1: SecurityInsight's OWN identities only -- the managed identities the rights list declares (by name,
+    /// <see cref="DeclaredIdentities"/>), the web app's sign-in app registration and the mail sender. A system-assigned
+    /// identity, an identity of another product, an operator's or a person's account is never printed, even when it holds a
+    /// role on the install's resource group.
     public static IReadOnlyList<ReportIdentity> Identities(AzureFacts az, GetStartedFacts? f, string? webClientId)
     {
         var list = new List<ReportIdentity>();
-        foreach (var r in az.Resources.Where(r => r.Type.Equals("Microsoft.ManagedIdentity/userAssignedIdentities", StringComparison.OrdinalIgnoreCase)))
+        foreach (var r in DeclaredManagedIdentities(az))
         {
             var users = az.Resources.Where(x => x.UserAssigned?.Contains(r.Name, StringComparer.OrdinalIgnoreCase) == true).Select(x => x.Name).ToList();
             list.Add(new ReportIdentity(r.Name, r.PrincipalId ?? r.ClientId, "managed identity (user-assigned)", users.Count == 0 ? "not attached to a resource of this group" : "used by " + string.Join(", ", users)));
         }
-        foreach (var r in az.Resources.Where(r => r.PrincipalId is not null && !r.Type.Equals("Microsoft.ManagedIdentity/userAssignedIdentities", StringComparison.OrdinalIgnoreCase)))
-            list.Add(new ReportIdentity(r.Name + " (system-assigned)", r.PrincipalId, "managed identity (system-assigned)", "the " + r.Kind + "'s own identity"));
         if (!string.IsNullOrWhiteSpace(webClientId)) list.Add(new ReportIdentity("web app sign-in", webClientId, "app registration", "Entra sign-in to this web app; its app roles are the web app's roles"));
-        foreach (var p in (f?.Permissions ?? Array.Empty<EnginePermissions>()).Where(p => p.Report is not null).GroupBy(p => p.Report!.Identity))
-            if (!list.Any(i => string.Equals(i.Id, p.Key, StringComparison.OrdinalIgnoreCase)))
-                list.Add(new ReportIdentity(p.First().Report!.Label, p.Key, "engine identity (client id)", "the engines " + string.Join(", ", p.Select(x => x.Engine))));
         if (f?.Mail is { } m && m.Mode.IsSharedMailbox && !string.IsNullOrWhiteSpace(m.From))
             list.Add(new ReportIdentity(m.From!, m.Identity, "mail sender (shared mailbox)", "every SecurityInsight mail is sent as this mailbox"));
         return list;
+    }
+
+    /// PURE. The install's user-assigned identities whose names the rights list declares.
+    public static IEnumerable<AzureResource> DeclaredManagedIdentities(AzureFacts az) =>
+        az.Resources.Where(r => r.Type.Equals("Microsoft.ManagedIdentity/userAssignedIdentities", StringComparison.OrdinalIgnoreCase) && DeclaredIdentities.IsDeclared(r.Name));
+
+    /// PURE. DOC-RIGHTS-1: the Azure role assignments the document shows -- only those of a declared identity (by its principal
+    /// id); a foreign principal's assignment is left out.
+    public static AzureFacts DeclaredRoles(AzureFacts az)
+    {
+        var ids = new HashSet<string>(DeclaredManagedIdentities(az).Where(r => !string.IsNullOrWhiteSpace(r.PrincipalId)).Select(r => r.PrincipalId!), StringComparer.OrdinalIgnoreCase);
+        return az with { Roles = az.Roles.Where(ra => ids.Contains(ra.PrincipalId)).ToList() };
     }
 }

@@ -17,6 +17,8 @@
 }
 <h1>Guards</h1>
 <p class="lede">Safety checks pause a change that looks unusual. Release it if it's expected.</p>
+@* #1375: the signed-request state, one line (the former Configuration > Signed requests) *@
+<partial name="_SignedRequestsLine" />
 @if (Model.Error is not null)
 {
     <div class="notice error" role="alert">@Model.Error</div>

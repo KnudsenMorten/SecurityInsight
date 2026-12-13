@@ -27,9 +27,12 @@
     FULLY OFFLINE. Script-scope stubs only.
 #>
 
+BeforeDiscovery { . (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))) 'engine\_shared\SI-ProParts.ps1') }   # PUB-6: the vendor tools' names (a -ForEach below) through the ONE seam
+
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $script:TestKey = 'inv-TESTKEYabcdefghijklmnopqrstuvwxyz'   # never a real install key
+    . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the vendor tools' names through the ONE seam
     . (Join-Path $script:SIRoot 'engine\_shared\SI-InvardiaUpdate.ps1')
     . (Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatJob.ps1')
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterCommunity.ps1')
@@ -360,7 +363,7 @@ Describe 'every caller goes through the rule (behaviour, with a fake Invardia)' 
         $z.Calls.Count | Should -Be 1
     }
     It 'the Community publisher''s ring read-back (Read-SICommunityRingEntry): 503 then 204 -> one wait, 204' {
-        $pub = Join-Path $script:SIRoot 'setup\Publish-SICommunityRelease.ps1'
+        $pub = Join-SIProPartPath -Root $script:SIRoot -Name 'release.communitypublish'
         if (-not (Test-Path -LiteralPath $pub)) { Set-ItResult -Skipped -Because 'the Community publisher is a vendor tool (not in a Community copy)'; return }
         $r = & {
             . $pub -Version '0.0' -Ring 0 -DefineOnly
@@ -446,12 +449,16 @@ Describe 'the wiring: each call to Invardia''s update API sits inside Invoke-SII
         @{ File = 'engine/_shared/SI-UpdateNowSignal.ps1'; Fn = 'Invoke-SIUpdateNowCheck'; Seam = 'HeadHttp' }
         @{ File = 'container/updater/_shared/SI-UpdaterForce.ps1'; Fn = 'Read-SIUpdaterForceSignal'; Seam = 'Http' }
         @{ File = 'setup/Install-SecurityInsight.Launcher.ps1'; Fn = ''; Seam = 'getPackage' }
-        @{ File = 'setup/Publish-SICommunityRelease.ps1'; Fn = 'Read-SICommunityRingEntry'; Seam = 'Get' }
+        @{ File = (Get-SIProPartRelative -Name 'release.communitypublish'); Fn = 'Read-SICommunityRingEntry'; Seam = 'Get' }
         # UPDATE-RETRY-AFTER-1 (scope 2026-12-04): the licence knock + pull, and the updater's edition request (knock + pull)
         @{ File = 'engine/_shared/SI-LicenceRequest.ps1'; Fn = ('Invoke-SILicence' + 'Request'); Seam = 'http' }
         @{ File = 'container/updater/_shared/SI-UpdaterLicencePull.ps1'; Fn = 'Invoke-SIUpdaterLicencePull'; Seam = 'http' }
         # ... and the install-key claim (POST /api/install-keys/claim)
         @{ File = 'engine/_shared/SI-InvardiaUpdate.ps1'; Fn = 'Request-SIInvardiaInstallKey'; Seam = 'http' }
+        # VENDOR-ONLY-PART-1 (4): the vendor part's pull (POST /api/updates/securityinsight/vendor)
+        @{ File = 'engine/_shared/SI-VendorPart.ps1'; Fn = 'Get-SIVendorPart'; Seam = 'http' }
+        # SEC-RELEASE-TIMELINE-1: the updater's read of the security image release overview (GET /api/updates/securityinsight/security-image-releases)
+        @{ File = 'setup/_shared/SI-SecurityImageReleases.ps1'; Fn = 'Invoke-SISecurityImageReleaseRead'; Seam = 'Get' }
     ) {
         if (-not (Test-Path -LiteralPath (Join-Path $script:SIRoot $File))) { Set-ItResult -Skipped -Because "$File is not in this copy (a vendor tool)"; return }
         $calls = @(Get-RtCalls -File $File -Fn $Fn -Seam $Seam)
@@ -479,30 +486,35 @@ Describe 'the wiring: each call to Invardia''s update API sits inside Invoke-SII
         # NOT on the always-required list: an older release (a rollback) has no such file, and must still be accepted
         $script:SIUpdaterCommunityRequiredFiles | Should -Not -Contain 'engine/_shared/SI-InvardiaRetry.ps1'
         # the vendor tools (not in a Community copy): the launcher build's embedded files, the vendor job image list
-        $build = Join-Path $script:SIRoot 'release\Build-SISupportScripts.ps1'
+        $build = Join-SIProPartPath -Root $script:SIRoot -Name 'release.supportscripts'
         if (Test-Path -LiteralPath $build) {
             . $build -DefineOnly
             (Get-SIInstallLauncherEntry).EmbedFiles | Should -Contain 'engine/_shared/SI-InvardiaRetry.ps1' -Because 'the published launcher writes out SI-InvardiaUpdate.ps1, which loads it'
         }
-        $vj = Join-Path $script:SIRoot 'setup\vendor-jobs\SI-VendorJobDeploy.ps1'
+        $vj = Join-SIProPartPath -Root $script:SIRoot -Name 'vendor.jobdeploy'
         if (Test-Path -LiteralPath $vj) { . $vj; $script:SIVendorJobFiles | Should -Contain 'engine/_shared/SI-InvardiaRetry.ps1' }
     }
     It 'no other shipped file names an /api/updates/ address (a new caller is wrapped and listed here first)' {
         # the files allowed to build an /api/updates/ address, and why each is covered
         $known = @{
             'engine/_shared/SI-InvardiaUpdate.ps1'               = 'the manifest pull -- wrapped'
+            'engine/_shared/SI-VendorPart.ps1'                   = 'the vendor part pull (VENDOR-ONLY-PART-1) -- wrapped'
+            'setup/_shared/SI-SecurityImageReleases.ps1'         = 'the security image release overview read (SEC-RELEASE-TIMELINE-1) -- wrapped'
             'container/updater/_shared/SI-UpdaterCommunity.ps1'  = 'the Community GET -- wrapped'
             'engine/_shared/SI-UpdateNowSignal.ps1'              = 'the signal + head call -- wrapped (the forced-update check uses its address)'
             'setup/Install-SecurityInsight.Launcher.ps1'         = 'the launcher''s Community release GET -- wrapped'
-            'setup/Publish-SICommunityRelease.ps1'               = 'the publisher''s ring read-back -- wrapped'
+            (Get-SIProPartRelative -Name 'release.communitypublish') = 'the publisher''s ring read-back -- wrapped'
             # Invardia's verifier, BYTE-IDENTICAL with PIM and EPS (pinned by SIv3-InstallIdS16): its Invoke-InvardiaManifestPull
             # is not called by SecurityInsight (asserted below), so it is left as it is
             'engine/_shared/InvardiaUpdate.verify.ps1'           = 'not called by SecurityInsight'
+            # Invardia's shared image-update job, vendored BYTE FOR BYTE and wired to nothing until 3.1.94 (pinned by
+            # SIv3-SharedImageVendor 'wired to nothing'); its own 429 / Retry-After handling is Invardia's
+            'engine/_shared/vendor/image-update/Invoke-SharedImageUpdate.ps1' = 'vendored, not called by SecurityInsight'
             # the VM Community client of the 2.2 hand-over: Invoke-SICommunityUpdate has no caller in v3 (Update-SecurityInsight.ps1 is a stub)
             'engine/_shared/SI-CommunityUpdate.ps1'              = 'retired VM client, not called'
         }
         $found = New-Object System.Collections.Generic.List[string]
-        foreach ($dir in 'engine', 'container', 'setup', 'release', 'auth', 'ops', 'diagnostics') {
+        foreach ($dir in 'engine', 'container', 'setup', 'release', 'auth', 'ops', 'diagnostics', 'vendor') {
             $d = Join-Path $script:SIRoot $dir; if (-not (Test-Path -LiteralPath $d)) { continue }
             foreach ($file in @(Get-ChildItem -LiteralPath $d -Recurse -File -Filter '*.ps1' | Where-Object { (Select-String -LiteralPath $_.FullName -Pattern '/api/updates/' -SimpleMatch -Quiet) })) {
                 $tokens = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$null)

@@ -1,0 +1,59 @@
+@page
+@model SI.Management.Web.Pages.Security.ReleaseTimelineModel
+@using SI.Management.Web.Changes
+@* SEC-RELEASE-TIMELINE-1: the "Security image release overview" (Operations > Security image release overview). READ ONLY -- the
+   updater's record of Invardia's step times; a step with no time says "not recorded", never a guess. *@
+@{
+    ViewData["Title"] = SecurityImageReleaseState.Title;
+    var st = Model.State;
+}
+<h1>@SecurityImageReleaseState.Title</h1>
+<p class="lede">@SecurityImageReleaseState.Lede</p>
+@if (st is null)
+{
+    <p class="set-hint" data-security-releases-state="not-read">@SecurityImageReleaseState.NotReadYet</p>
+}
+else if (st.Releases.Count == 0)
+{
+    <p class="set-hint" data-security-releases-state="none">@SecurityImageReleaseState.NoneYet</p>
+    @if (st.ReadUtc is { } r0) { <p class="muted">@SecurityImageReleaseState.ReadAt: @Fmt.Time(r0)</p> }
+}
+else
+{
+    <table class="grid" data-sortable data-security-releases>
+        <thead>
+            <tr>
+                <th scope="col">@SecurityImageReleaseState.ColUpdate</th>
+                @foreach (var s in st.Releases[0].Steps()) { <th scope="col">@s.Name</th> }
+                <th scope="col">@SecurityImageReleaseState.ColTotal</th>
+            </tr>
+        </thead>
+        <tbody>
+        @foreach (var rel in st.Releases)
+        {
+            <tr data-security-release>
+                <th scope="row">
+                    @rel.Label
+                    @if (rel.Replaced) { <div class="muted" data-security-release-replaced>@SecurityImageReleaseState.ReplacedText</div> }
+                </th>
+                @foreach (var s in rel.Steps())
+                {
+                    <td data-step="@s.Name">
+                        @if (s.At is { } at)
+                        {
+                            @Fmt.Time(at)
+                            @if (s.HoursSincePrevious is { } h) { <div class="muted">+@Fmt.Num(h, 1) h</div> }
+                        }
+                        else
+                        {
+                            <span class="muted" data-not-recorded>@SecurityImageReleaseState.NotRecorded</span>
+                        }
+                    </td>
+                }
+                <td>@(rel.HoursToNewestRing is { } t ? Fmt.Num(t, 1) + " h" : SecurityImageReleaseState.NotRecorded)</td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    @if (st.ReadUtc is { } r1) { <p class="muted">@SecurityImageReleaseState.ReadAt: @Fmt.Time(r1)</p> }
+}

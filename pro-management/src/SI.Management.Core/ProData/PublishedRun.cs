@@ -46,6 +46,18 @@ public static class PublishedRun
     /// (no published collection = no limit).
     public static string NotAfter(string timeColumn) => $"({timeColumn} <= ISNULL({DetailedTime}, {timeColumn}))";
 
+    /// <summary>
+    /// #1494 (security): THE ONE membership rule a collection NAMED by a caller (a link's ?c=, a chat tool's collectionId) must
+    /// meet before anything of it is read -- the rule the collection lists apply (CollectionViewSql.CollectionsReady, the
+    /// findings browser's list): complete, Detailed, not retired, its view data written (or, while no collection carries that
+    /// mark, any complete one), and never past the published run. A named id that fails it reads NO rows -- never another
+    /// collection instead. The fragment reads the collection under the alias <c>col</c> (sidata.Collection AS col).
+    /// </summary>
+    public const string ReadableCollection =
+        "col.Status = N'Complete' AND col.RetiredAt IS NULL AND col.Kind = N'Detailed'" +
+        " AND (col.ViewsReadyAt IS NOT NULL OR NOT EXISTS (SELECT 1 FROM sidata.Collection AS r WHERE r.ViewsReadyAt IS NOT NULL))" +
+        " AND col.CollectionTime <= ISNULL(" + DetailedTime + ", col.CollectionTime)";
+
     /// The banner's facts, ONE read: the published run (Name 'current') and the newest whole run that did not publish
     /// (Name 'refused'), each with the collection the views show (ShownTime) and whether a pipeline run is going now
     /// (Running, from the run records). A database the update has not given the pointer yet answers no row (no banner).

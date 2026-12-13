@@ -2463,6 +2463,14 @@ CREATE TABLE cfg.SignedRequestAdoption (
     Reason          NVARCHAR(1000)  NULL
 );
 
+-- #1375 (owner 2026-11-25 ~19:35Z, "Yes, SuperAdmin + reason"): the same table carries a SuperAdmin's signed request to
+-- switch an adopted install back to observe only -- Kind 'revert' (NULL = an adoption) with its required reason. Additive.
+IF COL_LENGTH('cfg.SignedRequestAdoption', 'Kind') IS NULL
+ALTER TABLE cfg.SignedRequestAdoption ADD Kind NVARCHAR(16) NULL;
+
+IF COL_LENGTH('cfg.SignedRequestAdoption', 'RequestReason') IS NULL
+ALTER TABLE cfg.SignedRequestAdoption ADD RequestReason NVARCHAR(1000) NULL;
+
 -- the runner finds a change's signed request by its correlation id (= the journal's CommitId, = the resend's CorrelationId)
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SignedRequest_Correlation' AND object_id = OBJECT_ID('cfg.SignedRequest'))
 CREATE INDEX IX_SignedRequest_Correlation ON cfg.SignedRequest (CorrelationId) INCLUDE (Verdict);
@@ -3540,7 +3548,7 @@ CREATE TABLE cfg.SupportQueryInstall (
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL
 CREATE TABLE cfg.UpdaterWakeState (
     Name      NVARCHAR(64)   NOT NULL CONSTRAINT PK_UpdaterWakeState PRIMARY KEY
-                             CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease')),
+                             CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll')),
     Value     NVARCHAR(4000) NOT NULL CONSTRAINT DF_UpdaterWakeState_Value DEFAULT N'',
     UpdatedAt DATETIME2(0)   NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedAt DEFAULT SYSUTCDATETIME(),
     UpdatedBy NVARCHAR(256)  NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedBy DEFAULT N''
@@ -3553,6 +3561,18 @@ ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_Name;
 
 IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND (SELECT COUNT(*) FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Name' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND definition NOT LIKE '%UpdaterRelease%') = 1 AND (SELECT COUNT(*) FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Names' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState')) = 0
 ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Names CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease'));
+
+-- 3.1.92: the post-roll run's database setup mark (DbJobPostRoll: pending until the job's own result reads back for the
+-- release) is the updater's own row too -- the engine may not write it. The list grows the same additive way: every name
+-- check that does not carry it yet is switched off, then the full list is added once (CK_UpdaterWakeState_List). No row changes.
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Name' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%DbJobPostRoll%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_Name;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Names' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%DbJobPostRoll%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_Names;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition LIKE '%DbJobPostRoll%')
+ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_List CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll'));
 
 -- >>> GENERATED SUPPORT GRANT (engine\pro-settings\SI-SupportGrantSql.ps1, Get-SISupportGrantSchemaSql) -- do not edit by hand
 

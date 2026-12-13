@@ -465,6 +465,42 @@ function Invoke-SIUpdaterSqlAuditStep {
     } catch { Write-UpdLog ('WARNING: SQL auditing: not checked ({0}) -- the next update tries again' -f $_.Exception.Message); $null }
 }
 
+function Invoke-SIUpdaterVaultRoleStep {
+    <#
+        #1025b (security audit #987): on every update run (not in an apply-settings run) the install's Key Vault --
+        SI_UPDATER_KEY_VAULT, in the install's resource group -- is READ for an application that is not one of SecurityInsight's
+        own identities (the user-assigned identities in the resource group) and holds a role that can change its secrets
+        (Key Vault Secrets Officer / Administrator / Data Access Administrator, at the vault or inherited). REPORT ONLY: one
+        WARNING line per holder, the record cfg.InstallState 'VaultForeignRoles' (the hourly heartbeat's Warnings carry
+        si-upd-0813 from it while it holds); nothing is removed (setup\_shared\SI-SecurityBaseline.ps1
+        Invoke-SIVaultForeignRoleCheck). No new right: the updater reads role assignments with its resource-group role.
+        NEVER throws, never fails or holds the update.
+        Seams (tests): -Arm, -Lib, -Store, -NowUtc. Returns the check result or $null.
+    #>
+    param([hashtable]$Env = @{}, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          $Store, [scriptblock]$Arm, [string]$Lib = '', [datetime]$NowUtc = ([datetime]::UtcNow))
+    try {
+        $read = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])".Trim() } else { "$([Environment]::GetEnvironmentVariable($k))".Trim() } }
+        $vault = & $read 'SI_UPDATER_KEY_VAULT'
+        if (-not $vault -or $vault -notmatch '^[A-Za-z0-9-]{3,24}$') { return $null }
+        $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-SecurityBaseline.ps1') } else { '' }
+        if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
+        # dot-sourced and called HERE, in this scope (never from a .GetNewClosure() block: see Invoke-SIUpdaterSupportQueue)
+        . $file
+        if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) Invoke-SIUpdaterArm -Method $Method -Path $Path -Body $Body -AllowNotFound:($Method -eq 'GET') } }
+        $r = Invoke-SIVaultForeignRoleCheck -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $vault
+        $hasStore = [bool]($Store -and $Store.Invoke)
+        foreach ($l in @($r.Lines)) { Write-UpdLog $(if (-not $r.Ok -or @($r.Findings).Count) { 'WARNING: ' + $l + $(if (@($r.Findings).Count -and $hasStore) { ' (si-upd-0813)' } else { '' }) } else { $l }) }
+        if (-not $r.Ok -or -not $hasStore) { return $r }   # not read = nothing recorded (the last record ages out of the heartbeat)
+        $prev = $null
+        try { $row = @(& $Store.Invoke (Get-SIVaultForeignRoleStateSql -Read) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]; $pv = if ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } elseif ($row) { [string]$row.Value } else { '' }; if ($pv.Trim()) { $prev = $pv | ConvertFrom-Json } } catch { $prev = $null }
+        $json = Get-SIVaultForeignRoleStateJson -Findings @($r.Findings) -NowUtc $NowUtc -Previous $prev
+        try { $null = & $Store.Invoke (Get-SIVaultForeignRoleStateSql) @{ Value = $json } 'nonquery' }
+        catch { Write-UpdLog ('WARNING: Key Vault secret roles: the record could not be written ({0}) -- the status report does not say it this time' -f (("$($_.Exception.Message)") -split "`n")[0]) }
+        $r
+    } catch { Write-UpdLog ('WARNING: Key Vault secret roles: not checked ({0}) -- the next update tries again' -f $_.Exception.Message); $null }
+}
+
 function Invoke-SIUpdaterRgTagStep {
     <#
         #1296 (Invardia NAM-01 rg-tags-missing, ruling 2026-12-09, task ab638ef4): on every update run (not in an
@@ -989,7 +1025,10 @@ function Invoke-SIUpdaterVulnViewStep {
     param($Store, [string]$Lib = '', [string]$Root = '')
     try {
         if (-not $Store) { return $null }
-        $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'engine', 'asset-cmdb', '_shared', 'SI-VulnItemExtra.ps1') } else { '' }
+        # PUB-6: the Pro part through the ONE seam (engine\_shared\SI-ProParts.ps1)
+        $seam = if ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'engine', '_shared', 'SI-ProParts.ps1') } else { '' }
+        if ($seam -and -not (Get-Command -Name Get-SIProPartPath -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $seam)) { . $seam }
+        $file = if ($Lib) { $Lib } elseif ($siAutoRoot -and (Get-Command -Name Get-SIProPartPath -ErrorAction SilentlyContinue)) { Get-SIProPartPath -Root $siAutoRoot -Name 'cmdb.vulnitemextra' } else { '' }
         if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
         if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $file))) }
         # (reported under the step 'control-plane': a step name Invardia's uplink already knows -- the view follows the outputs)
@@ -1914,6 +1953,14 @@ function Invoke-SIUpdaterCore {
         try { $proStore = New-SIUpdaterProStore -Server $proSql -Database $proDb -SubscriptionId $sub }
         catch { $proStoreError = $_.Exception.Message; Write-UpdLog ("WARNING: the Pro settings database could not be opened: {0}" -f $proStoreError) }
     }
+    # 3.1.92: a post-roll database setup that did not run (pending for THIS code's version) is run by the updater's NEXT run
+    # of any kind -- the image check, a plain or scheduled run -- never only by the next update (the post-roll run does its
+    # own). Under the install's lock, never beside a run of the job; read back; still pending = si-upd-0814 again
+    if ($proStore -and $siAutoRoot -and (& $get 'SI_UPDATER_MODE') -ine 'post-roll' -and (Get-Command -Name Invoke-SIUpdaterPostRollDbInitPending -ErrorAction SilentlyContinue)) {
+        $pdSleep = if (Get-Command -Name Invoke-SIUpdaterBeatingSleep -ErrorAction SilentlyContinue) { { param($s) Invoke-SIUpdaterBeatingSleep -Seconds ([int]$s) -What 'the database setup job' } } else { { param($s) Start-Sleep -Seconds $s } }
+        $null = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $siAutoRoot -Store $proStore -ResourceGroup $rg -SubscriptionId $sub -Env $Env -Seams @{ Sleep = $pdSleep }
+        $global:SI_UpdaterStep = 'settings'
+    }
     # 2026-10-23: the second update (SI_UPDATER_MODE = second-pass, started by the update that installed the release) waits
     # for that update to end first -- two updates never change the install at once. #1262: the post-roll run (SI_UPDATER_MODE
     # = post-roll, started by an update that moved the updater onto the release's image) waits the same way.
@@ -2020,6 +2067,8 @@ function Invoke-SIUpdaterCore {
                 # the shared REST seam (engine/_shared/SI-AzRest.ps1, loaded with SI-UpdateRest.ps1): Invardia is no Azure audience,
                 # so it is exactly Invoke-RestMethod (-ErrorAction Stop) -- no direct call in this file (the raw-call ratchet)
                 $pcGet = { param([string]$Uri, [hashtable]$Headers) Invoke-SIRestMethod -Method Get -Uri $Uri -Headers $Headers -TimeoutSec 15 }
+                # SEC-RELEASE-TIMELINE-1 (3.1.92): the security image release overview, at most hourly, recorded for the web app's page (never throws)
+                $sirLib = Join-Path $siAutoRoot 'setup/_shared/SI-SecurityImageReleases.ps1'; if (Test-Path -LiteralPath $sirLib) { try { . $sirLib; $sir = Invoke-SISecurityImageReleaseRead -Get $pcGet -Sql $proStore.Invoke -InstallKey $pcKey -BaseUrl (& $get 'SI_UPDATER_INVARDIA_BASE_URL'); if ($sir.Line) { Write-UpdLog $(if ($sir.Action -eq 'failed') { 'WARNING: ' + $sir.Line } else { $sir.Line }) } } catch { Write-UpdLog ('WARNING: security image release overview: not read ({0})' -f $_.Exception.Message) } }
                 $pc = Invoke-SISupportPortalConsent -Get $pcGet -Sql $proStore.Invoke -InstallKey $pcKey -BaseUrl (& $get 'SI_UPDATER_INVARDIA_BASE_URL')
                 # #1637: the Support app id Invardia named in THIS answer -- the only one the support query gives the Sender right to
                 $global:SI_UpdaterInvardiaSupportAppId = if ($pc -and $pc.PSObject.Properties['AppId']) { [string]$pc.AppId } else { '' }
@@ -2122,6 +2171,9 @@ function Invoke-SIUpdaterCore {
     # filter; a foreign audit target left as it is), read back. Never fails or holds the update.
     $global:SI_UpdaterStep = 'settings'
     $null = Invoke-SIUpdaterSqlAuditStep -Env $Env -SubscriptionId $sub -ResourceGroup $rg -TenantId $tenant -Store $proStore
+    # #1025b: an application other than SI's own identities that can change the install vault's secrets -- REPORTED (log +
+    # si-upd-0813), never removed. Never fails or holds the update.
+    $null = Invoke-SIUpdaterVaultRoleStep -Env $Env -SubscriptionId $sub -ResourceGroup $rg -Store $proStore
     # #1296: the install's resource group gets every MISSING tag with the installer's value (the owner only from the install's
     # other resources, never guessed), merged and read back; no owner = said, and once to Invardia. Never fails or holds the update.
     $null = Invoke-SIUpdaterRgTagStep -Env $Env -SubscriptionId $sub -ResourceGroup $rg -TenantId $tenant -Store $proStore
@@ -2181,6 +2233,10 @@ function Invoke-SIUpdaterCore {
         $ef = Invoke-SIUpdaterEnvFactsStep -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
         Write-UpdLog $ef.Line
     }
+    # framework RIGHTS-1.8: every identity's live Azure + Graph rights against the approved list, after the grant steps above
+    # (read only; cfg.InstallState 'LiveRights' -> the heartbeat's live-rights-<role> steps). Never fails or holds the update.
+    $siLive = Join-Path $PSScriptRoot '_shared/SI-UpdaterLiveRights.ps1'
+    if (Test-Path -LiteralPath $siLive) { . $siLive; $null = Invoke-SIUpdaterLiveRightsStep -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg -TenantId $tenant -SIRoot "$siAutoRoot" }
     # #1262 THE POST-ROLL RUN (SI_UPDATER_MODE = post-roll): started ONCE by an update that moved the updater onto the
     # release's image (Start-SIUpdaterSecondPass), so the release's post-roll steps run in the release's OWN code within its
     # own update -- not one scheduled update later. Everything above ran in this code already (the AI settings among it);
@@ -2227,6 +2283,15 @@ function Invoke-SIUpdaterPostRollRun {
     $global:SI_UpdaterStep = 'post-roll'
     $ver = ''; if ($siAutoRoot) { try { $ver = ([IO.File]::ReadAllText([IO.Path]::Combine($siAutoRoot, 'VERSION'))).Trim() } catch { $ver = '' } }
     Write-UpdLog ('post-roll run: the post-roll steps of {0} in its own code (no image roll, no licence request, no further run)' -f $(if ($ver) { "SecurityInsight $ver" } else { 'this release' }))
+    # 3.1.92: FIRST the database setup job caj-si-dbinit once more -- on the release's own image (by its digest) and with the
+    # settings of THIS code, so a grant new in the release lands in this update (the update before the roll ran it in the old
+    # code, on the old image). On every post-roll run; a run that did not complete is a loud warning (si-upd-0814), never a
+    # rollback (_shared/SI-UpdaterDatabase.ps1 Invoke-SIUpdaterPostRollDbInit)
+    if ($Store -and $siAutoRoot -and (Get-Command -Name Invoke-SIUpdaterPostRollDbInit -ErrorAction SilentlyContinue)) {
+        $prSleep = if (Get-Command -Name Invoke-SIUpdaterBeatingSleep -ErrorAction SilentlyContinue) { { param($s) Invoke-SIUpdaterBeatingSleep -Seconds ([int]$s) -What 'the database setup job' } } else { { param($s) Start-Sleep -Seconds $s } }
+        $null = Invoke-SIUpdaterPostRollDbInit -SIRoot $siAutoRoot -Store $Store -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Env $Env -Sleep $prSleep
+        $global:SI_UpdaterStep = 'post-roll'
+    }
     Invoke-SIUpdaterWebAppStepsAfter -Rc 0 -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
     # the release's schema step may have re-stated the vulnerable-item view to today's columns: the switched-on ones again
     $null = Invoke-SIUpdaterVulnViewStep -Store $Store

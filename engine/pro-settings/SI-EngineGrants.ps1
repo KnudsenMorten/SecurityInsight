@@ -32,6 +32,9 @@
     Strict-mode safe; PS 5.1.
 #>
 
+# PUB-6: the Pro files of the not-the-engine list are named through the ONE seam (engine/_shared/SI-ProParts.ps1)
+if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-ProParts.ps1')) }
+
 $script:SIEngineRole = 'si_engine'
 
 # The schemas whose data the engine owns: the verbs on the WHOLE schema (a new table of the schema is covered at once).
@@ -271,8 +274,8 @@ $script:SIEngineNotEngine = @(
     @{ File = 'engine/pro-settings/SI-EngineGrants.ps1';        Function = '*';  Why = 'this file: setup, the cut-over script and the updater''s check' }
     @{ File = 'engine/pro-settings/SI-GrantProcedure.ps1';      Function = '*';  Why = 'the signed grant procedure: the admin run (setup, the cut-over) and the updater' }
     @{ File = 'engine/pro-settings/SI-ProOverrideMigration.ps1'; Function = '*'; Why = 'setup\Publish-SITemplates.ps1' }
-    @{ File = 'engine/asset-cmdb/_shared/SI-SnowTestPack.ps1';  Function = '*';  Why = 'setup\New-SIServiceNowTestPack.ps1 (reads the schema text, runs nothing)' }
-    @{ File = 'engine/asset-cmdb/_shared/SI-Connector.ps1';     Function = 'Set-SIConnector';               Why = 'setup\Import-SIProSettings.ps1' }
+    @{ File = (Get-SIProPartRelative -Name 'snow.testpack');  Function = '*';  Why = ('{0} (reads the schema text, runs nothing)' -f (Get-SIProPartRelative -Name 'snow.testpacktool' -Windows)) }
+    @{ File = (Get-SIProPartRelative -Name 'cmdb.connector');     Function = 'Set-SIConnector';               Why = 'setup\Import-SIProSettings.ps1' }
     @{ File = 'engine/pro-settings/SI-ProSettingWrite.ps1';     Function = 'Set-SIProSetting';              Why = 'setup\Set-SIProSetting.ps1 / Import-SIProSettings.ps1 / the updater''s control-plane step (#1270)' }
     # the output column writer (cfg.ItemOverride + its cfg.ChangeLog row): called ONLY by the updater's control-plane step
     # (setup\_shared\SI-ControlPlaneValues.ps1, SI_UPDATER_OUTPUTS) as caj-si-updater, whose db_datawriter covers it -- the

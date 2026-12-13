@@ -196,7 +196,9 @@ $script:SICiBuildVersion = 15
 # other CI is the same, so no full rebuild -- re-baselined, version 15 (as the 2026-11-12 logon-tier change).
 # 2026-12-07: the build counts the accounts whose last sign-in is unknown and logs one line (Add-SICiUnknownSignInCount) --
 # no CI changes: re-baselined, version unchanged. Both 2026-12-07 changes together: re-baselined at the 3.1.84 release merge.
-$script:SICiBuildLogicHash = '4441444e96434e5aa63d649e895ee95af4e310ba15cbead1033fb1170ce108bd'
+# 2026-12-12 (PUB-6): SI-CiGraph loads the same Pro service model file through the seam (engine/_shared/SI-ProParts.ps1) --
+# no CI changes: re-baselined, version unchanged.
+$script:SICiBuildLogicHash = '18df37e7194f52a7b48ee69afe82ec6c2b8f2d7d600bc123f89a9503a86a3c39'
 # a CI's fields that change without the CI changing (left out of its content hash)
 # (#406 si_not_seen_days: the days since a not seen / retired CI was last seen -- it grows every day by itself)
 $script:SICiVolatileFields = @('si_collection_time', 'si_run_id', 'si_days_inactive', 'si_ci_action', 'si_last_seen', 'si_field_sources', 'si_not_seen_days')

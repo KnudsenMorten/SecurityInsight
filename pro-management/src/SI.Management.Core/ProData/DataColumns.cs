@@ -595,7 +595,19 @@ SELECT f.FindingId, CASE WHEN {ViewStoredColumns.CollectionPreparedSql} THEN 1 E
 FROM sidata.Finding AS f
 JOIN sidata.Collection AS k ON k.CollectionId = f.CollectionId
 WHERE f.CollectionId = TRY_CONVERT(int, @CollectionId)
+  AND {ReadableNamed}
   AND f.FindingId IN (SELECT TRY_CONVERT(bigint, j.[value]) FROM OPENJSON(@Ids) AS j);
+""";
+
+    /// #1494 (security): the named collection (@CollectionId) meets the one membership rule
+    /// (<see cref="PublishedRun.ReadableCollection"/>) -- else the statement reads nothing of it.
+    public const string ReadableNamed = $"EXISTS (SELECT 1 FROM sidata.Collection AS col WHERE col.CollectionId = TRY_CONVERT(int, @CollectionId) AND {PublishedRun.ReadableCollection})";
+
+    /// #1494: the collection a per-key read uses -- the published run's when @CollectionId is empty, else the NAMED one only
+    /// when it meets the one membership rule (a refused id gives NULL: nothing of it is read, never another collection).
+    public const string NamedOrPublishedCte = $"""
+col AS (SELECT CASE WHEN NULLIF(@CollectionId, N'') IS NULL THEN {PublishedRun.DetailedId}
+                    ELSE (SELECT TOP (1) col.CollectionId FROM sidata.Collection AS col WHERE col.CollectionId = TRY_CONVERT(int, @CollectionId) AND {PublishedRun.ReadableCollection}) END AS Id)
 """;
 
     /// <summary>
@@ -603,7 +615,7 @@ WHERE f.CollectionId = TRY_CONVERT(int, @CollectionId)
     /// and whether the collection's context is prepared. An empty @CollectionId reads the published run's collection.
     /// </summary>
     public static string IssuesStored(IReadOnlyCollection<string> columns) => $"""
-WITH col AS (SELECT COALESCE(TRY_CONVERT(int, NULLIF(@CollectionId, N'')), {PublishedRun.DetailedId}) AS Id),
+WITH {NamedOrPublishedCte.TrimEnd()},
 c AS (SELECT DISTINCT CONVERT(nvarchar(256), j.[value]) AS Cve FROM OPENJSON(@Cves) AS j WHERE j.[value] IS NOT NULL AND j.[value] <> N'')
 SELECT c.Cve, CASE WHEN {ViewStoredColumns.CollectionPreparedSql} THEN 1 ELSE 0 END AS Prepared, x.Assets, x.AssetNamesShown, x.AssetNames{string.Concat(columns.Select(n => $",\n       x.[{n}] AS [{n}]"))}
 FROM c
@@ -676,10 +688,11 @@ WHERE m.Rn = 1;
     }
 
     /// The findings of one collection by id (the clustered key: a seek per id).
-    public const string Findings = """
+    public const string Findings = $"""
 SELECT f.FindingId, f.DetailJson
 FROM sidata.Finding AS f
 WHERE f.CollectionId = TRY_CONVERT(int, @CollectionId)
+  AND {ReadableNamed}
   AND f.FindingId IN (SELECT TRY_CONVERT(bigint, j.[value]) FROM OPENJSON(@Ids) AS j);
 """;
 
@@ -702,7 +715,7 @@ WHERE f.CollectionId = TRY_CONVERT(int, @CollectionId)
             ? cve + "\n                   UNION\n                   SELECT f.FindingId, f.AssetKey FROM sidata.Finding AS f WHERE f.CollectionId = col.Id AND f.ConfigurationId = c.Cve"
             : cve;
         return $"""
-WITH col AS (SELECT COALESCE(TRY_CONVERT(int, NULLIF(@CollectionId, N'')), {PublishedRun.DetailedId}) AS Id),
+WITH {NamedOrPublishedCte.TrimEnd()},
 c AS (SELECT DISTINCT CONVERT(nvarchar(256), j.[value]) AS Cve FROM OPENJSON(@Cves) AS j WHERE j.[value] IS NOT NULL AND j.[value] <> N'')
 SELECT c.Cve, x.AssetName, x.DetailJson, n.Assets
 FROM c

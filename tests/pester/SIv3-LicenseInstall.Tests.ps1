@@ -86,7 +86,7 @@ Describe 'the licence is found in the vault an upgraded install already uses' {
 
 Describe 'WIRING' {
     It 'the setter verifies BEFORE writing and re-verifies what it reads back' {
-        $p = Join-Path $script:SIRoot 'setup\Set-SILicense.ps1'
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1'); $p = Join-SIProPartPath -Root $script:SIRoot -Name 'licence.set'   # PUB-6: the ONE seam
         if (-not (Test-Path -LiteralPath $p)) { Set-ItResult -Skipped -Because 'SecurityInsight Pro tooling is not in this copy'; return }
         $c = ((Get-Content -LiteralPath $p) | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
         $c.IndexOf('Test-SILicenseForInstall') | Should -BeLessThan $c.IndexOf('Set-SIAzKeyVaultSecret')
@@ -97,7 +97,7 @@ Describe 'WIRING' {
     }
     It 'unattended setup installs a named licence through the setter, and says so when it cannot' {
         $c = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'Setup-SecurityInsight-Unattended.ps1')
-        $c | Should -Match "setup\\Set-SILicense\.ps1"
+        $c | Should -Match "Join-SIProPartPath -Root \`$PSScriptRoot -Name 'licence\.set'"   # PUB-6: the licence tool through the ONE seam
         $c | Should -Match 'Licence\.Path is set, but this copy has no licence tool'
         (Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'config\setup-unattended.sample.json') | ConvertFrom-Json).PSObject.Properties.Name | Should -Contain 'Licence'
     }

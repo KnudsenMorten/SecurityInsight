@@ -75,9 +75,20 @@ function Get-SISetupStepsContract {
             'web-app-name'      = @{ Title = 'The web app runs under its standard name (ca-si-management)'; How = 'updater' }
             # framework §12.23 (Invardia 2026-11-20): SQL least privilege switched on through the updater
             'sql-least-privilege' = @{ Title = 'SQL least privilege: the job identities hold their own roles, not the broad ones'; How = 'updater' }
+            # framework RIGHTS-1.8 (step keys Invardia 2026-11-27): every identity's live rights against the approved list
+            'live-rights'              = @{ Title = 'Every SecurityInsight identity holds the rights in the approved list'; How = 'support-app' }
+            'live-rights-engine'       = @{ Title = 'Engine identity (id-si-engine): live rights match the approved list'; How = 'support-app' }
+            'live-rights-web'          = @{ Title = 'Web app identity (id-si-web): live rights match the approved list'; How = 'support-app' }
+            'live-rights-mcp'          = @{ Title = 'MCP identity (id-si-mcp): live rights match the approved list'; How = 'support-app' }
+            'live-rights-updater'      = @{ Title = 'Updater identity (id-si-updater): live rights match the approved list'; How = 'support-app' }
+            'live-rights-tagging'      = @{ Title = 'Asset tagging identity (id-si-tagging): live rights match the approved list'; How = 'support-app' }
+            'live-rights-dbinit'       = @{ Title = 'Database setup identity (id-si-dbinit): live rights match the approved list'; How = 'support-app' }
+            'live-rights-sql'          = @{ Title = 'SQL identity (id-si-sql): live rights match the approved list'; How = 'support-app' }
+            'live-rights-keys'         = @{ Title = 'Keys identity (id-si-keys): live rights match the approved list'; How = 'support-app' }
+            'live-rights-support-read' = @{ Title = 'Support read identity (id-si-support-read): live rights match the approved list'; How = 'support-app' }
         }
         # the cfg.InstallState rows the checks read
-        StateNames = @('SecretHandover', 'UpdateState', 'MailRestriction', 'MailRestrictionAttestation', 'IdentityNames', 'DbJob', 'DbJobMembership', 'SignInAppOwner', 'WebAppName', 'SupportStanding', 'DbJobSqlLeastPrivilege')
+        StateNames = @('SecretHandover', 'UpdateState', 'MailRestriction', 'MailRestrictionAttestation', 'IdentityNames', 'DbJob', 'DbJobMembership', 'SignInAppOwner', 'WebAppName', 'SupportStanding', 'DbJobSqlLeastPrivilege', 'LiveRights')
         # an update error that names the updater's database rights (the same words Get-SIHeartbeatWarnings reads as si-upd-0802)
         DbRightsRx = '(?i)db_ddladmin|db_securityadmin|permission was denied|permission denied in database|CREATE TABLE permission|ALTER permission|not have permission'
         # a detail that looks like something to run is never sent (Invardia drops it too)
@@ -327,7 +338,48 @@ function Get-SISetupSteps {
             & $add (New-SISetupStep -Key 'sql-least-privilege' -State $map[0] -CheckedAt $at -Detail $map[1])
         }
     } catch { }
+    try {
+        # live-rights / live-rights-<role> (framework RIGHTS-1.8): the updater's live read of every identity against the list
+        # (cfg.InstallState 'LiveRights', setup\_shared\SI-LiveRights.ps1); no row = no read yet = left out
+        foreach ($e in @(Get-SISetupLiveRightsSteps -Row ([string](Get-SISetupStepRowValue $StateRows 'LiveRights')))) { & $add $e }
+    } catch { }
     $out.ToArray()
+}
+
+function Get-SISetupLiveRightsSteps {
+    <#
+        PURE. The live-rights steps from the 'LiveRights' row: one per identity role the read reached (a role the catalog does
+        not know is left out) and the summary 'live-rights' -- the worst of them, 'unknown' when the read reached no identity.
+        Details in the framework's words: "missing (Invardia support grants it): ..." / "also holds (reported only): ...".
+    #>
+    param([AllowEmptyString()][string]$Row)
+    $lr = ConvertFrom-SISetupStepJson $Row
+    if (-not $lr) { return }
+    $c = Get-SISetupStepsContract
+    $at = ConvertTo-SISetupStepUtc $(if ($lr.PSObject.Properties['checkedUtc']) { $lr.checkedUtc } else { '' })
+    $list = New-Object System.Collections.Generic.List[object]
+    $states = New-Object System.Collections.Generic.List[string]
+    $roles = if ($lr.PSObject.Properties['roles'] -and $lr.roles) { @($lr.roles.PSObject.Properties) } else { @() }
+    foreach ($p in $roles) {
+        $key = 'live-rights-' + $p.Name
+        if (-not $c.Steps.Contains($key)) { continue }
+        $v = $p.Value
+        $st = "$($v.state)".Trim().ToLowerInvariant(); if ($st -notin 'ok', 'missing', 'unknown') { $st = 'unknown' }
+        $states.Add($st)
+        $parts = New-Object System.Collections.Generic.List[string]
+        if (@($v.missing).Count) { $parts.Add('missing (Invardia support grants it): ' + (@($v.missing) -join ', ')) }
+        if (@($v.extra).Count) { $parts.Add('also holds (reported only): ' + (@($v.extra) -join ', ')) }
+        if (-not $parts.Count) { $parts.Add($(if ($st -eq 'ok') { 'Holds every right of the approved list that the updater can read.' } else { 'Not every kind of right could be read; the next update reads again.' })) }
+        $list.Add((New-SISetupStep -Key $key -State $st -CheckedAt $at -Detail ($parts -join '; ')))
+    }
+    $sum = if (-not $states.Count) { 'unknown' } elseif ($states -contains 'missing') { 'missing' } elseif ($states -contains 'unknown') { 'unknown' } else { 'ok' }
+    $why = switch ($sum) {
+        'ok'      { 'Every identity holds the rights of the approved list that the updater can read.' }
+        'missing' { 'At least one identity is missing a right of the approved list; Invardia support grants it.' }
+        default   { $(if ($states.Count) { 'Not every identity''s rights could be read; the next update reads again.' } else { 'Not read yet: the updater reads every identity''s rights on its next run.' }) }
+    }
+    New-SISetupStep -Key 'live-rights' -State $sum -CheckedAt $at -Detail $why
+    foreach ($e in $list) { if ($e) { $e } }
 }
 
 function Get-SISetupStepRowsSql {

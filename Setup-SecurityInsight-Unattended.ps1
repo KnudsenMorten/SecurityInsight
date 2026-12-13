@@ -567,7 +567,8 @@ $phaseStatus.kvSeed = 'skipped'
 $licPath = $null
 if ($cfg.PSObject.Properties['Licence'] -and $cfg.Licence -and $cfg.Licence.PSObject.Properties['Path']) { $licPath = [string]$cfg.Licence.Path }
 if (-not [string]::IsNullOrWhiteSpace($licPath)) {
-    $licTool = Join-Path $PSScriptRoot 'setup\Set-SILicense.ps1'
+    if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }   # PUB-6: the ONE seam
+    $licTool = Join-SIProPartPath -Root $PSScriptRoot -Name 'licence.set'
     $kv = [string](_CfgValue $cfg.Licence 'VaultName'); if (-not $kv) { $kv = [string](_CfgValue $cfg.Auth_Community 'KeyVaultName') }
     if (-not (Test-Path -LiteralPath $licTool)) {
         _Warn 'Licence.Path is set, but this copy has no licence tool (the Community edition) -- nothing installed.'

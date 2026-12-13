@@ -35,13 +35,15 @@ BeforeDiscovery {
     $script:HasSql = $script:SqlUp -and $PSVersionTable.PSVersion.Major -ge 7
     # the close-loop and exemption mails are Pro files: a Community copy has neither -- their parts are skipped there
     $r = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-    $script:ProMail = (Test-Path -LiteralPath (Join-Path $r 'engine\asset-cmdb\_shared\SI-CloseLoopMail.ps1')) -and (Test-Path -LiteralPath (Join-Path $r 'engine\asset-cmdb\_shared\SI-ExemptionMail.ps1'))
+    . (Join-Path $r 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the ONE seam
+    $script:ProMail = [bool](Get-SIProPartPath -Root $r -Name 'cmdb.closeloopmaillib') -and [bool](Get-SIProPartPath -Root $r -Name 'cmdb.exemptionmail')
 }
 
 BeforeAll {
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     . (Join-Path $script:Root 'engine\_shared\data-sql\SI-MailSendRecord.ps1')
-    foreach ($pro in 'engine\asset-cmdb\_shared\SI-CloseLoopMail.ps1', 'engine\asset-cmdb\_shared\SI-ExemptionMail.ps1') { $pp = Join-Path $script:Root $pro; if (Test-Path -LiteralPath $pp) { . $pp } }
+    . (Join-Path $script:Root 'engine\_shared\SI-ProParts.ps1')
+    foreach ($pro in 'cmdb.closeloopmaillib', 'cmdb.exemptionmail') { $pp = Get-SIProPartPath -Root $script:Root -Name $pro; if ($pp) { . $pp } }
     . (Join-Path $script:Root 'engine\_shared\SI-RunOutcome.ps1')   # the pipeline run of a step (Get-SIFlowStepOutcomeSql)
     $script:Quiet = { param($l, $m) }
     $script:Now = [datetime]::SpecifyKind([datetime]'2026-11-13T10:45:00', 'Utc')
@@ -216,7 +218,7 @@ Describe 'THE CLOSE-LOOP DAILY MAIL: at most one per UTC day' -Skip:(-not $scrip
         (Invoke-SICloseLoopMailCore -Globals $g -NewInvoke $newInv -Send $s.Send -Now ([datetime]::SpecifyKind([datetime]'2026-11-14T23:50:00', 'Utc')) -Log $script:Quiet -SendRecord @{ Invoke = $rec.Invoke; Problem = '' }).Sent | Should -BeTrue
         $rec.Rows.ContainsKey('close-loop-daily|2026-11-14') | Should -BeTrue
         $s.Count | Should -Be 2
-        $job = [IO.File]::ReadAllText((Join-Path $script:Root 'engine\asset-cmdb\_shared\SI-CloseLoopMail.ps1'))
+        $job = [IO.File]::ReadAllText((Join-SIProPartPath -Root $script:Root -Name 'cmdb.closeloopmaillib'))
         $job | Should -Match ([regex]::Escape("`$day = Get-SICloseLoopMailSlotDay -Now `$until -SendTimeUtc ([string]`$Globals['Mail_CloseLoop_Daily_SendTimeUtc'])"))
     }
     It 'a database WITHOUT the table (before the update) sends as before, saying so; no record given = as before, silent' {
@@ -231,7 +233,7 @@ Describe 'THE CLOSE-LOOP DAILY MAIL: at most one per UTC day' -Skip:(-not $scrip
         (Invoke-SICloseLoopMailCore -Globals $script:ClGlobals -NewInvoke { param($a, $b) $cl }.GetNewClosure() -Send $s.Send -Now $script:Now -Log $script:Quiet).Sent | Should -BeTrue
     }
     It 'the job passes the record of the data backend; a database that cannot be opened is a Problem, not a skip' {
-        $job = [IO.File]::ReadAllText((Join-Path $script:Root 'engine\asset-cmdb\Invoke-SICloseLoopMail.ps1'))
+        $job = [IO.File]::ReadAllText((Join-SIProPartPath -Root $script:Root -Name 'cmdb.closeloopmail'))
         $job | Should -Match '-SendRecord \$clRecord'
         $job | Should -Match '\$rdb = Get-SIMailSendRecordDatabase -Globals \$globalsNow'
         $job | Should -Match "\`$clRecord\.Problem = \('its database could not be opened: '"
@@ -431,7 +433,7 @@ Describe 'THE MAIL QUEUES: a claim before every send' -Skip:(-not $script:ProMai
         (Request-SIMailQueueClaim -Invoke { param($a, $b, $c) -2 } -Table 'cfg.SignInMail' -MailId 1 -By 'x').Outcome | Should -Be 'sent-unmarked'
     }
     It 'WIRING: the governance outbox claims and releases the same way' {
-        $gov = [IO.File]::ReadAllText((Join-Path $script:Root 'engine\pro-data\_shared\SI-GovernanceMail.ps1'))
+        $gov = [IO.File]::ReadAllText((Join-SIProPartPath -Root $script:Root -Name 'governance.mail'))
         $gov | Should -Match "Request-SIMailQueueClaim -Invoke \`$invoke -Table 'cfg\.GovernanceMail' -MailId \`$id -By \`$claimBy"
         $gov | Should -Match "Undo-SIMailQueueClaim -Invoke \`$invoke -Table 'cfg\.GovernanceMail' -MailId \`$id -By \`$claimBy"
         # #1338 (e13824d86): the sender's answer is kept ($false = mail off, NOT sent), so the send line reads 'try { $answer = & $Send';

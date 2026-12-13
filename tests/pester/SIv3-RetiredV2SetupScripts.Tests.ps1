@@ -14,6 +14,8 @@
       * Grant-SIIdentity takes -AppId, so an app registration has its v3 path.
 #>
 
+BeforeDiscovery { . (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))) 'engine\_shared\SI-ProParts.ps1') }   # PUB-6: the release kit's name through the ONE seam
+
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $script:NamePattern = '(?<![-\w])Setup-SecurityInsight\.ps1|Validate-SIPermissions'
@@ -21,7 +23,7 @@ BeforeAll {
 }
 
 Describe 'the retired v2 setup scripts stay retired (#755)' {
-    It '<_> is not in the tree' -ForEach @('Setup-SecurityInsight.ps1', 'setup\Validate-SIPermissions.ps1', 'release\script-docs\Validate-SIPermissions.doc.json') {
+    It '<_> is not in the tree' -ForEach @('Setup-SecurityInsight.ps1', 'setup\Validate-SIPermissions.ps1', (Join-Path (Get-SIProPartRelative -Name 'release.kit' -Windows) 'script-docs\Validate-SIPermissions.doc.json')) {
         Test-Path -LiteralPath (Join-Path $script:SIRoot $_) | Should -BeFalse -Because 'retired in v3 (#755): v3 installs with the guided install and grants with Grant-SIIdentity'
     }
     It 'no shipped file names them (history excepted)' {

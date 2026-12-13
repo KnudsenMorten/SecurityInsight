@@ -268,17 +268,18 @@ _Apply-CustomDefault -ParamName 'Engines'                  -GlobalName 'SI_Boots
 if (-not $cliBound.ContainsKey('Engines') -and -not $global:SI_Bootstrap_Engines) {
     $Engines = @($Engines) + @('asset-trend')
     # #412: asset-properties is no longer a job -- the profilers publish the full asset metadata themselves.
-    foreach ($pro in 'asset-correlation', 'asset-cmdb') {
-        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "engine\$pro")) { $Engines += $pro }
-    }
+    # PUB-6: a Pro part is found through the ONE seam (engine\_shared\SI-ProParts.ps1), never by a path named here
+    if (-not (Get-Command -Name Get-SIProPartPath -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\asset-correlation')) { $Engines += 'asset-correlation' }
+    if (Get-SIProPartPath -Root $PSScriptRoot -Name 'cmdb.folder') { $Engines += 'asset-cmdb' }
     # #216: the vulnerability close-loop is its own job; its code lives in the asset-cmdb engine folder.
     # #269: two jobs -- the SQL connector (caj-si-asset-vulnerabilities) and the ServiceNow connector
     # (caj-si-asset-vulns-servicenow, only where ServiceNow is configured -- Select-SIBootstrapServiceNowEngines below).
-    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\asset-cmdb\Invoke-SIVulnLoop.ps1')) { $Engines += @('asset-vulnerabilities', 'asset-vulnerabilities-servicenow') }
+    if (Get-SIProPartPath -Root $PSScriptRoot -Name 'cmdb.vulnloop') { $Engines += @('asset-vulnerabilities', 'asset-vulnerabilities-servicenow') }
     # The Pro data backend sync (Risk Analysis collections -> the Pro database) is its own job where its code exists.
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\pro-data\Invoke-SIDataSync.ps1')) { $Engines += 'asset-datasync' }
     # #271: the SQL CMDB connector, for a Pro install with a Pro database (its CI table lives there).
-    if ((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\asset-cmdb\Invoke-SICmdbSql.ps1')) -and (($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase) -or ($global:SI_Pro_DataSqlServer -and $global:SI_Pro_DataSqlDatabase))) { $Engines += 'asset-cmdb-sql' }
+    if ((Get-SIProPartPath -Root $PSScriptRoot -Name 'cmdb.sql') -and (($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase) -or ($global:SI_Pro_DataSqlServer -and $global:SI_Pro_DataSqlDatabase))) { $Engines += 'asset-cmdb-sql' }
     # The mail job (the outbox in both editions; SecurityInsight Pro's close-loop mails where the package carries them).
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\close-loop\Invoke-SIMailJob.ps1')) { $Engines += 'close-loop-mail' }
     # #236: asset tagging as a container job (Community edition and Pro, #750 (2)) -- where the settings layer exists, because the job's

@@ -315,7 +315,9 @@ $siRoot = Split-Path -Parent $PSScriptRoot
 # The database and web app steps: in BOTH versions (owner 2026-10-18)
 . ([IO.Path]::Combine($siRoot, 'setup', '_shared', 'SI-GuidedInstallData.ps1'))
 # The paid steps (the licence, the v2.2 CMDB migration) ship only in the Pro package.
-$proSteps = [IO.Path]::Combine($siRoot, 'setup', '_shared', 'SI-GuidedInstallPro.ps1')
+# PUB-6: the Pro steps through the ONE seam (engine\_shared\SI-ProParts.ps1)
+if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }
+$proSteps = Join-SIProPartPath -Root $siRoot -Name 'install.pro'
 if (Test-Path -LiteralPath $proSteps) { . $proSteps }
 
 if ($ViaSupportApp) {

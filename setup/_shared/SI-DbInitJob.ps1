@@ -47,6 +47,9 @@
     PS 5.1 safe; no module.
 #>
 
+# framework SEC-CHANGE-1 point 3: a right of the list is removed only with its unused proof recorded (SI-RightRemoval.ps1)
+if (-not (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1'))) { . (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1') }
+
 function Get-SIDbInitNames {
     <# PURE. The fixed names (a function, not a $script: value: a caller that dot-sources this file inside a function sees it). #>
     [ordered]@{
@@ -1694,13 +1697,18 @@ function Remove-SIDbInitRetiredGraphRoles {
         (servicePrincipals/{id}/appRoleAssignments/{assignment id}) and READ BACK. Run by setup (the person's sign-in) and by
         the updater on every update (with its own token; deleting an app-role assignment needs a right the updater normally
         does not hold -- then it is a support step: the support partner removes it through the Support app). Nothing else is
-        ever removed. Returns @{ Ok; State (clean | removed | partial | not-checked); Removed; Failed; Lines }. Never throws;
-        a read that fails is "not checked", never "clean".
+        ever removed. Returns @{ Ok; State (clean | removed | partial | kept | not-checked); Removed; Failed; Kept; Lines }. Never
+        throws; a read that fails is "not checked", never "clean".
+        framework SEC-CHANGE-1 point 3: each one is a row of the approved list (the updater's retired rows), so it is removed only
+        when its row carries the unused proof (setup\_shared\SI-RightRemoval.ps1); without it the right is KEPT, said in one
+        line, and reported by the live-rights read. -RightsList: the list to decide by (default the shipped one; a test seam).
     #>
-    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$PrincipalId, [scriptblock]$Sleep, [int]$ReadBackTries = 4)
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$PrincipalId, [scriptblock]$Sleep, [int]$ReadBackTries = 4,
+          $RightsList = '__shipped__')
     $lines = New-Object System.Collections.Generic.List[string]
     $removed = New-Object System.Collections.Generic.List[string]; $failed = New-Object System.Collections.Generic.List[string]
-    $out = { param($ok, $st) [pscustomobject]@{ Ok = [bool]$ok; State = $st; Removed = $removed.ToArray(); Failed = $failed.ToArray(); Lines = $lines.ToArray() } }
+    $kept = New-Object System.Collections.Generic.List[string]
+    $out = { param($ok, $st) [pscustomobject]@{ Ok = [bool]$ok; State = $st; Removed = $removed.ToArray(); Failed = $failed.ToArray(); Kept = $kept.ToArray(); Lines = $lines.ToArray() } }
     $retired = @(Get-SIDbInitRetiredGraphRoleNames)
     try {
         $sp = @(Get-SIDbInitProp (& $Graph 'GET' ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id,appId,appRoles" -f (Get-SIDbInitGraphAppId)) $null) @('value') | Where-Object { $_ })[0]
@@ -1719,6 +1727,10 @@ function Remove-SIDbInitRetiredGraphRoles {
     if (-not $held.Count) { $lines.Add('the updater identity holds none of the permissions it no longer needs -- none left'); return (& $out $true 'clean') }
     foreach ($h in $held) {
         $name = [string]$byId[$h.AppRoleId]; $gone = $false; $why = ''
+        $dec = if (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) { Get-SIRightRemovalSafeDecision -List $RightsList -Role 'updater' -Value $name -Resource 'Microsoft Graph' -Identity 'the updater identity' }
+               else { [pscustomobject]@{ Allowed = $false; Line = ('kept: the updater identity still holds {0} (Microsoft Graph) -- the removal check (SI-RightRemoval.ps1) is not in this release''s files, so it is not removed (framework SEC-CHANGE-1)' -f $name) } }
+        if (-not $dec.Allowed) { $kept.Add($name); $lines.Add([string]$dec.Line); continue }
+        if ("$($dec.Line)".Trim()) { $lines.Add([string]$dec.Line) }
         try {
             if (-not $h.Id) { throw 'the assignment has no id' }
             $null = & $Graph 'DELETE' ('https://graph.microsoft.com/v1.0/servicePrincipals/{0}/appRoleAssignments/{1}' -f $PrincipalId, $h.Id) $null
@@ -1737,7 +1749,7 @@ function Remove-SIDbInitRetiredGraphRoles {
             else { $lines.Add(('the updater identity''s Microsoft Graph permission {0} was NOT removed ({1}) -- the next update tries again; if it stays, the support partner removes it through the Support app' -f $name, $why)) }
         }
     }
-    & $out ($failed.Count -eq 0) $(if ($failed.Count) { 'partial' } else { 'removed' })
+    & $out ($failed.Count -eq 0) $(if ($failed.Count) { 'partial' } elseif (-not $removed.Count -and $kept.Count) { 'kept' } else { 'removed' })
 }
 
 function Grant-SIDbInitUpdaterGraphRoles {
@@ -1798,6 +1810,7 @@ function Grant-SIDbInitUpdaterGraphRoles {
         foreach ($l in $ret.Lines) { $lines.Add($l) }
         if ($ret.Removed.Count) { $d += ('; removed (no longer needed): {0}' -f ($ret.Removed -join ', ')) }
         if ($ret.Failed.Count) { $d += ('; still held, no longer needed: {0} -- the support partner removes it through the Support app' -f ($ret.Failed -join ', ')) }
+        if (@($ret.Kept).Count) { $d += ('; kept (no unused proof recorded, framework SEC-CHANGE-1): {0}' -f (@($ret.Kept) -join ', ')) }
         $o = & $out $ok $d
         $o | Add-Member -NotePropertyName Retired -NotePropertyValue $ret -Force
         $o

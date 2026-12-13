@@ -16,6 +16,8 @@ if (-not (Get-Command -Name ConvertTo-SIMailInlineHtml -ErrorAction SilentlyCont
 if (-not (Get-Command -Name Add-SIInvardiaPortalLinkAnchor -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-InvardiaPortalLink.ps1')) }
 # A MAIL GOES ONCE: every queued row is CLAIMED before it is sent and released when it was not (SI-MailSendRecord.ps1)
 if (-not (Get-Command -Name Request-SIMailQueueClaim -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'data-sql', 'SI-MailSendRecord.ps1')) }
+# PUB-6: SecurityInsight Pro's mail job is found through the ONE seam (engine/_shared/SI-ProParts.ps1)
+if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-ProParts.ps1')) }
 $script:SIExemptionInvariant = [System.Globalization.CultureInfo]::InvariantCulture
 $script:SIExemptionMaxAttempts = 5
 
@@ -326,7 +328,7 @@ function Get-SIMailJobProPart {
     <# PURE (a file test). SecurityInsight Pro's mail job -- engine\asset-cmdb\Invoke-SICloseLoopMail.ps1 under -Root -- when the
        package carries it, else ''. Where it is, it is the whole mail job (it sends this outbox too, so every mail goes once). #>
     param([Parameter(Mandatory)][string]$Root)
-    $p = [System.IO.Path]::Combine($Root, 'engine', 'asset-cmdb', 'Invoke-SICloseLoopMail.ps1')
+    $p = Join-SIProPartPath -Root $Root -Name 'cmdb.closeloopmail'
     if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
     ''
 }

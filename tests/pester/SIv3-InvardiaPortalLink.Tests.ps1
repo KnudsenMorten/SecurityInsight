@@ -24,8 +24,9 @@
 BeforeDiscovery {
     # the close-loop and exemption mails are Pro (engine\asset-cmdb): their Describe runs only where Test-Path finds them --
     # skipped in a Community copy, which has neither mail
-    $script:HasCloseLoopMail = (Test-Path -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))) 'engine\asset-cmdb\_shared\SI-CloseLoopMail.ps1')) -and
-        (Test-Path -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))) 'engine\asset-cmdb\_shared\SI-ExemptionMail.ps1'))
+    $dr = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath)); . (Join-Path $dr 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the ONE seam
+    $script:HasCloseLoopMail = [bool](Get-SIProPartPath -Root $dr -Name 'cmdb.closeloopmaillib') -and
+        [bool](Get-SIProPartPath -Root $dr -Name 'cmdb.exemptionmail')
 }
 
 BeforeAll {
@@ -225,8 +226,8 @@ Describe 'Send-SIMail adds it from the recorded id' {
 
 Describe 'the two mails without a summary carry it at the TOP (owner 2026-10-16: "Add to both")' -Skip:(-not $script:HasCloseLoopMail) {
     BeforeAll {
-        . (Join-Path $script:SIRoot 'engine\asset-cmdb\_shared\SI-CloseLoopMail.ps1')
-        . (Join-Path $script:SIRoot 'engine\asset-cmdb\_shared\SI-ExemptionMail.ps1')
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1'); . (Join-SIProPartPath -Root $script:SIRoot -Name 'cmdb.closeloopmaillib')
+        . (Join-SIProPartPath -Root $script:SIRoot -Name 'cmdb.exemptionmail')
         $script:Until = [datetime]::new(2026, 10, 16, 6, 0, 0, [DateTimeKind]::Utc)
         function script:CloseLoopHtml([switch]$Changed) {
             $ev = if ($Changed) { , @(@{ EventId = 1; At = $script:Until.AddHours(-2); Action = 'Open'; Reason = 'Reported by SecurityInsight'; Cve = 'CVE-2026-0001'; AssetName = 'host-1'; CorrelationId = 'aid-1'; Severity = 'Critical'; FirstSeen = $script:Until.AddHours(-2); State = 'Open'; Tier = [byte]0 }) } else { , @() }
@@ -288,7 +289,7 @@ Describe 'the two mails without a summary carry it at the TOP (owner 2026-10-16:
         $x.R.Text | Should -Not -Match 'See details and history'
     }
     It 'the close-loop job sends the daily mail through Send-SICloseLoopMail -> Send-SIMail (wiring)' {
-        $job = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\asset-cmdb\Invoke-SICloseLoopMail.ps1'))
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1'); $job = [IO.File]::ReadAllText((Join-SIProPartPath -Root $script:SIRoot -Name 'cmdb.closeloopmail'))
         # [bool]: the answer tells the daily mail's send record whether anything went out (mail off = $false)
         $job | Should -Match ([regex]::Escape('[bool](Send-SICloseLoopMail -Smtp $smtp -To $to -Subject $subject -BodyHtml $html)'))
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\close-loop\_shared\SI-MailSendFrame.ps1')) | Should -Match '\$r = Send-SIMail -Settings \$Smtp'

@@ -1,3 +1,6 @@
 # The stamped Community installer (release\Update-SICommunityInstaller.ps1) is published byte for byte: CRLF on every
 # checkout (Windows, Linux, the publish workflow), so the release zip's copy and the release asset have one SHA-256.
 /Install-SecurityInsight.ps1 text eol=crlf
+# Invardia's shared image-update job, vendored byte for byte: never convert line ends, so SHA256SUMS.txt stays true on an
+# autocrlf checkout (tests/pester/SIv3-SharedImageVendor.Tests.ps1).
+/engine/_shared/vendor/image-update/** -text

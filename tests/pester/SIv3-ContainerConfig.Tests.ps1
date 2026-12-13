@@ -154,7 +154,7 @@ Describe 'trend and the Pro engines are dispatched exactly as their VM launchers
     It 'asset-vulnerabilities (#216) is off without a target, PLANS by default, and arms opening and closing separately' {
         $off = Get-SIContainerEngineDispatch -Engine 'asset-vulnerabilities'
         $off.Skip | Should -Match 'SI_VulnSync_Target'
-        $off.Script | Should -Be 'engine/asset-cmdb/Invoke-SIVulnLoop.ps1'
+        $off.Script | Should -Be (Get-SIProPartRelative -Name 'cmdb.vulnloop')
         $plan = Get-SIContainerEngineDispatch -Engine 'asset-vulnerabilities' -Globals @{ SI_VulnSync_Target = 'Sql' }
         $plan.Skip | Should -BeNullOrEmpty
         $plan.Args.WhatIf | Should -BeTrue
@@ -245,7 +245,8 @@ Describe 'WIRING -- the entrypoints and Bootstrap actually use it' {
     It 'Bootstrap (#216) adds the close-loop job where its code exists, schedules it LAST, and gives it the licence' {
         $c = Get-Code 'Bootstrap-ContainerAppJob.ps1'
         # #269: two jobs -- the SQL connector's and the ServiceNow connector's (the latter only where ServiceNow is configured)
-        $c | Should -Match "engine\\asset-cmdb\\Invoke-SIVulnLoop\.ps1'\)\) \{ \`$Engines \+= @\('asset-vulnerabilities', 'asset-vulnerabilities-servicenow'\) \}"
+        # (PUB-6: the Pro engine's code is found through the ONE seam, engine\_shared\SI-ProParts.ps1)
+        $c | Should -Match "Get-SIProPartPath -Root \`$PSScriptRoot -Name 'cmdb\.vulnloop'\) \{ \`$Engines \+= @\('asset-vulnerabilities', 'asset-vulnerabilities-servicenow'\) \}"
         $c | Should -Match "'asset-vulnerabilities'\s+\{ \`$ScheduleVulnerabilities \}"
         $c | Should -Match "\`$licensedEngines = @\([^)]*'asset-cmdb', 'asset-vulnerabilities'"
         $minutes = { param($name) $m = [regex]::Match($c, "$name\s*=\s*'(\d+) (\d+)").Groups; [int]$m[2].Value * 60 + [int]$m[1].Value }

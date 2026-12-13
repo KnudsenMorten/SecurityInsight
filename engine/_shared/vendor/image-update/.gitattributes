@@ -1,0 +1,2 @@
+# SHARED-METHOD-1 pick 1: Invardia's shared image-update job (shared/image-update, origin/main 71297533e518dc892414c21f0d450af80323e40a), vendored BYTE FOR BYTE (SHA256SUMS.txt is checked by tests/pester/SIv3-SharedImageVendor.Tests.ps1) -- never convert line ends. Wired to nothing until SI adopts it (3.1.94).
+* -text

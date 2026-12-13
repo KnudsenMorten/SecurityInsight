@@ -125,7 +125,7 @@
 
         <section id="env-permissions" class="report-section" data-part="permissions">
             <h2>4. Permissions per identity</h2>
-            <p>Each permission SecurityInsight declares (config\permissions.locked.json) against the newest self-check of the engines that run as that identity: <strong>present</strong>, <strong>missing</strong>, <strong>not checked</strong> (the run could not tell) or <strong>not checked yet</strong> (no engine has reported). Grants beyond the list (extra) are not visible to the web app's identity.</p>
+            <p>Each permission SecurityInsight's own identities hold, as the newest self-check of the engines that run as that identity read it. A permission to add is shown on Get started, Permissions, with the step that adds it.</p>
             <div class="table-wrap">
                 <table class="findings grid" data-sortable data-list="env-permissions">
                     <thead><tr><th scope="col">Identity</th><th scope="col">Area</th><th scope="col">Permission</th><th scope="col">State</th><th scope="col">Why</th></tr></thead>

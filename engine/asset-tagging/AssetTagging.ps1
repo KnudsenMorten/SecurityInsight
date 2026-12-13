@@ -122,7 +122,9 @@ if ($script:ATHostRunMode) {
 # a check that cannot be made holds.
 if ($script:ATRunMode.Apply) {
   $atPv = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'pro-settings', 'SI-V1Parity.ps1')
-  $atCx = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'asset-cmdb', '_shared', 'SI-Connector.ps1')
+  # PUB-6: the Pro connector store through the ONE seam (engine\_shared\SI-ProParts.ps1)
+  if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-ProParts.ps1')) }
+  $atCx = Join-SIProPartPath -Root (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) -Name 'cmdb.connector'
   if ((Test-Path -LiteralPath $atPv) -and (Test-Path -LiteralPath $atCx)) {
     $atHeld = $false
     try {

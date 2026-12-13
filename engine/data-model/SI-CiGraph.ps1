@@ -153,7 +153,9 @@ function Get-SICiServiceModelForBuild {
     param([scriptblock]$Log)
     try {
         if (-not (Get-Command -Name Get-SIServiceModel -ErrorAction SilentlyContinue)) {
-            $p = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'asset-cmdb', '_shared', 'SI-ServiceModel.ps1')
+            # PUB-6: the Pro service model through the ONE seam (engine/_shared/SI-ProParts.ps1)
+            if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-ProParts.ps1')) }
+            $p = Join-SIProPartPath -Root (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) -Name 'cmdb.servicemodel'
             if (-not [System.IO.File]::Exists($p)) { return $null }
             . $p
         }

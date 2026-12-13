@@ -305,8 +305,13 @@ function Test-SIInvardiaManifestSignature {
     } catch { $ok = $false } finally { if ($rsa) { $rsa.Dispose() } }
     if (-not $ok) { return (& $no ("the manifest's signature does NOT verify against trusted key '{0}' -- it was changed or not signed by Invardia" -f $key.KeyId)) }
     $m = $null
-    try { $m = [System.Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop } catch { $m = $null }
+    $mText = [System.Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF)
+    # framework VENDOR-ONLY-PART-1 (4): a ring manifest is PLAIN JSON (one object). A signed vendor manifest (its bytes start with
+    # the line 'invardia-vendor-part/1') or anything else signed with the same key is never taken as a code / template manifest.
+    if (-not $mText.TrimStart().StartsWith('{')) { return (& $no 'the signed manifest is not a JSON object') }
+    try { $m = $mText | ConvertFrom-Json -ErrorAction Stop } catch { $m = $null }
     if ($null -eq $m) { return (& $no 'the signed manifest is not JSON') }
+    if ($m -isnot [System.Management.Automation.PSCustomObject]) { return (& $no 'the signed manifest is not a JSON object') }
     [pscustomobject]@{ Ok = $true; Reason = ''; Manifest = $m }
 }
 
@@ -362,6 +367,8 @@ function Test-SIInvardiaManifestContent {
           [AllowEmptyString()][string]$AppliedWave = '', [AllowEmptyString()][string]$AppliedVersion = '')
     $out = { param($a, $why, $seq = -1, $ms = '') [pscustomobject]@{ Action = $a; Reason = $why; Sequence = [long]$seq; ManualStep = $ms } }
     $prop = { param($n) if ($Manifest.PSObject.Properties[$n]) { $Manifest.$n } else { $null } }
+    # framework VENDOR-ONLY-PART-1 (4): a ring manifest carries no 'schema' field (the vendor part's manifest does: vendor-part/1)
+    if ($Manifest.PSObject.Properties['schema']) { return (& $out 'refused' ("the signed manifest carries a 'schema' field ('{0}') -- it is not a {1} manifest" -f (& $prop 'schema'), $Kind)) }
     if ("$(& $prop 'product')" -ne $script:SIInvardiaUpdateProduct) { return (& $out 'refused' ("the manifest is for product '{0}', not {1}" -f (& $prop 'product'), $script:SIInvardiaUpdateProduct)) }
     if ("$(& $prop 'kind')" -ne $Kind) { return (& $out 'refused' ("the manifest is for kind '{0}', not '{1}'" -f (& $prop 'kind'), $Kind)) }
     $seq = [long]-1
@@ -1428,7 +1435,29 @@ function ConvertTo-SIRingTestGate {
         $rv = ConvertTo-SIRingReviews -Reviews @($rvIn) -Findings (& $g $rs.Findings) -Commit $commit
         $out[$rs.Reviews] = $rv[$rs.Reviews]; $out[$rs.Findings] = $rv[$rs.Findings]
     }
+    # framework CONFORMANCE-SELF-CHECK-1: the self-checks the gate ran stay in it -- testGate.conformance [{ rule, version, check,
+    # pass }], soft (Invardia drops what it cannot read): an item without a rule or a check, or with a pass that is not a
+    # boolean, is left out; at most 400 items
+    $cfIn = & $g 'conformance'
+    if ($null -ne $cfIn) { $out['conformance'] = @(ConvertTo-SIRingConformance -Items @($cfIn)) }
     $out
+}
+
+function ConvertTo-SIRingConformance {
+    <# PURE (framework CONFORMANCE-SELF-CHECK-1). The testGate.conformance list as Invardia takes it: each [ordered]{ rule; version
+       (vN); check (at most 500 characters); pass (boolean) }; a malformed item is LEFT OUT (soft -- never a refused ring call);
+       at most 400 items. #>
+    param([AllowEmptyCollection()][AllowNull()][object[]]$Items = @())
+    $g = { param($o, $k) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($o.PSObject.Properties[$k]) { $o.$k } else { $null } }
+    $n = 0
+    foreach ($i in @($Items | Where-Object { $null -ne $_ })) {
+        if ($n -ge 400) { break }
+        $rule = "$(& $g $i 'rule')".Trim(); $ver = "$(& $g $i 'version')".Trim(); $chk = "$(& $g $i 'check')".Trim(); $pass = & $g $i 'pass'
+        if ($rule -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$' -or $ver -notmatch '^v\d{1,4}$' -or -not $chk -or $pass -isnot [bool]) { continue }
+        if ($chk.Length -gt 500) { $chk = $chk.Substring(0, 500) }
+        [ordered]@{ rule = $rule; version = $ver; check = $chk; pass = [bool]$pass }
+        $n++
+    }
 }
 
 function Get-SIRingChangeLabels { <# PURE. RELEASE-FLOW-2: the labels a ring call's testGate.changeLabel takes. #> @('text', 'logic', 'data', 'image') }

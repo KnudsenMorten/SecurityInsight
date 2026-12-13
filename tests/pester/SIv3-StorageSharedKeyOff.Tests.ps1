@@ -76,7 +76,8 @@ Describe 'every install path that creates the storage account creates it with sh
     }
 
     It 'WIRING -- the guided install (free and Pro) creates storage only through Initialize-SIInfra' {
-        foreach ($rel in 'setup\_shared\SI-GuidedInstall.ps1', 'setup\_shared\SI-GuidedInstallData.ps1', 'setup\_shared\SI-GuidedInstallPro.ps1') {
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the Pro install file through the ONE seam
+        foreach ($rel in 'setup\_shared\SI-GuidedInstall.ps1', 'setup\_shared\SI-GuidedInstallData.ps1', (Get-SIProPartRelative -Name 'install.pro' -Windows)) {
             # the Pro guided install is not in a Community copy: checked where it exists (Test-Path), never loaded
             if (-not (Test-Path -LiteralPath (Join-Path $script:SIRoot $rel))) { continue }
             $c = Get-Content -LiteralPath (Join-Path $script:SIRoot $rel) -Raw

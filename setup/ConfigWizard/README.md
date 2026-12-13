@@ -23,7 +23,7 @@ All pages are live. **Setup** POSTs the wizard's full state to `/api/apply` and 
 .\setup\ConfigWizard\Start-SetupWizard.ps1
 ```
 
-This starts a localhost-only `HttpListener` at `http://localhost:8766`, opens it in your default browser, and exits when you stop the listener (`Ctrl+C` in the PowerShell window).
+This starts a localhost-only `HttpListener` on a free localhost port chosen at start, opens its one-session link (printed in the window) in your default browser, and exits when you stop the listener (`Ctrl+C` in the PowerShell window).
 
 The listener exposes:
 - `GET /` -- the wizard HTML (all assets served from disk, no remote URLs).
@@ -44,7 +44,7 @@ $state = @{
   spn = @{ managedIdentityName = 'id-si-prod-community-vm'; vmName = 'vm-securityinsight'; vmResourceGroup = 'rg-servers' }
   infra = @{ location = 'westeurope'; resourceGroupName = 'rg-securityinsight'; workspaceName = 'log-platform-management-securityinsight'; dceName = 'dce-securityinsight'; storageAccountName = 'stsecurityinsightmyorg' }
 } | ConvertTo-Json -Depth 6
-Invoke-RestMethod -Method POST http://localhost:8766/api/apply -ContentType application/json -Body $state
+Invoke-RestMethod -Method POST http://localhost:<port>/api/apply -ContentType application/json -Body $state
 ```
 
 ## Changing settings after setup

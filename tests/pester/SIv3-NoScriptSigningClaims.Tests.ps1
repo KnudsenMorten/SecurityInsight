@@ -14,7 +14,8 @@ BeforeAll {
     $script:Public = @(
         'docs\DESIGN.md', 'docs\FEATURES.md', 'README.md', 'RELEASENOTES.md'
     ) | ForEach-Object { Join-Path $script:SIRoot $_ } | Where-Object { Test-Path -LiteralPath $_ }
-    foreach ($dir in 'release\product-info', 'pro-management\src\SI.Management.Web\ProductDocs') {
+    . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1')   # PUB-6: the release kit through the ONE seam
+    foreach ($dir in (Get-SIProPartRelative -Name 'release.productinfo' -Windows), 'pro-management\src\SI.Management.Web\ProductDocs') {
         $p = Join-Path $script:SIRoot $dir
         if (Test-Path -LiteralPath $p) {
             $script:Public += @(Get-ChildItem -LiteralPath $p -Recurse -File -Include '*.md', '*.json', '*.html', '*.txt' |

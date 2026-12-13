@@ -386,6 +386,9 @@ function Invoke-SIUpdaterFromInvardia {
     if (-not $SIRoot) { $SIRoot = Find-SIUpdaterInvardiaRoot }
     if (-not $SIRoot) { Write-UpdLog 'updates from Invardia: this updater image does not carry the client -- re-run setup/Install-SIUpdaterJob.ps1 to rebuild it'; return 1 }
     . ([IO.Path]::Combine($SIRoot, 'engine', '_shared', 'SI-InvardiaUpdate.ps1'))
+    # framework VENDOR-ONLY-PART-1 (4): the vendor part of the code this install takes (Invardia serves it only to its own installs)
+    $vendorLib = [IO.Path]::Combine($SIRoot, 'engine', '_shared', 'SI-VendorPart.ps1')
+    if (Test-Path -LiteralPath $vendorLib) { . $vendorLib }
     # framework INSTALL-1: a Pro install made without a licence waits for it (Get-SIAssignedLicence), then its parked jobs go on
     $awaitLib = [IO.Path]::Combine($SIRoot, 'engine', '_shared', 'SI-AssignedLicence.ps1')
     if (Test-Path -LiteralPath $awaitLib) { . $awaitLib }
@@ -805,6 +808,19 @@ function Invoke-SIUpdaterFromInvardia {
                 $global:SI_UpdaterStep = 'verify'
                 if ($route -eq 'community') { Write-UpdLog $pkg.Reason }
                 $si = [string]$pkg.Root; $relCommit = [string]$pkg.Commit
+                # framework VENDOR-ONLY-PART-1 (4): the install route asks for the signed vendor part of this version and unpacks
+                # it into the release's vendor/ only after its manifest and zip verify. 404 (every customer install) = nothing;
+                # never a reason to stop the code update (Get-SIVendorPart never throws). The Community route has no install key.
+                if ($route -ne 'community') {
+                    $vp = $null
+                    if ($s['VendorPart']) { $vp = & $s.VendorPart $si "$($code.Version)" }
+                    elseif ($real -and (Get-Command -Name Get-SIVendorPart -ErrorAction SilentlyContinue)) {
+                        $vKey = ''; if ($s['ReadSecret']) { try { $vKey = [string](& $s.ReadSecret 'SI-Invardia-InstallKey') } catch { $vKey = '' } }
+                        $vp = Get-SIVendorPart -Version "$($code.Version)" -InstallKey "$vKey".Trim() -SIRoot $si -BaseUrl $base -InstallId "$installId" -WorkDir $Work
+                        $vKey = $null
+                    }
+                    if ($vp) { Write-UpdLog ("{0}vendor part: {1} -- {2}" -f $(if ([string]$vp.Action -in 'refused', 'error') { 'WARNING: ' } else { '' }), $vp.Action, $vp.Reason) }
+                }
                 # framework SEC-LANE-1: is this release IMAGE-ONLY (an image patch of what runs, the same engine code)? Then the
                 # short path below: no run gate, no database or data step, the images swapped one part after the other
                 $io = $null

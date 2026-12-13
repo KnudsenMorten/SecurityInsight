@@ -1,0 +1,60 @@
+@using SI.Management.Web.Audit
+@using SI.Management.Web.Auth
+@inject SI.Management.Web.Data.ISqlExecutor Sql
+@inject Microsoft.Extensions.Logging.ILogger<SignedRequestStatus> Log
+@*
+    #1375 (owner 2026-11-25 ~17:45Z, "Automatic, hide details"): the signed-request state as ONE line under Operations; the
+    recorded hashes, the adoption requests and a SuperAdmin's manual adoption in a details view for SuperAdmins (support)
+    only, collapsed. The line's words: SignedRequestStatus.Line.
+*@
+@{
+    var s = await SignedRequestStatus.LoadAsync(Sql, Log, Context.RequestAborted);
+    var (state, text) = SignedRequestStatus.Line(s, DateTime.UtcNow);
+    var warn = state is SignedRequestStatus.LineState.WouldRefuse or SignedRequestStatus.LineState.Reverted;
+    var cls = state switch { SignedRequestStatus.LineState.WouldRefuse or SignedRequestStatus.LineState.Reverted => "notice warn", SignedRequestStatus.LineState.Unknown => "notice error", _ => "notice" };
+}
+<section id="@SignedRequestStatus.Anchor" aria-label="Signed requests" data-signed-line data-signed-state="@state.ToString().ToLowerInvariant()">
+    <p class="@cls" role="@(warn ? "alert" : "status")">@text</p>
+    @if (User.IsSuperAdmin() && s.Recorded && s.Error is null)
+    {
+        <details data-signed-details>
+            <summary>Signed requests: details for support</summary>
+            <p class="hint">Every change a person makes in the web app carries their signed Entra sign-in; the engine checks it before it acts on the change. @(s.Adopted ? "Adopted: a change without a verified signed request holds new pipeline runs until it is undone or made again signed in." : "Observe only: nothing is held or refused now.")</p>
+            <p>Recorded hash: <code data-recorded-hash>@s.RecordedHash</code></p>
+            <div class="table-wrap">
+                <table class="findings" data-sortable data-recorded>
+                    <thead><tr><th>Kind</th><th class="num">Rows</th><th>SHA-256</th></tr></thead>
+                    <tbody>
+                        @foreach (var k in s.Kinds) { <tr><td>@k.Name</td><td class="num">@k.Rows</td><td><code>@k.Sha256</code></td></tr> }
+                    </tbody>
+                </table>
+            </div>
+            @if (s.Requests.Count > 0)
+            {
+                <ul data-requests>
+                    @foreach (var r in s.Requests) { <li>@r.By, @Fmt.Time(r.At, zone: true): @(r.Decision ?? "waiting for the engine")@(r.Reason is null ? "" : " - " + r.Reason)</li> }
+                </ul>
+            }
+            @if (s.Adopted)
+            {
+                @* #1375 (owner 2026-11-25 ~19:35Z, "Yes, SuperAdmin + reason"): back to observe only, a reason required, signed *@
+                <form method="post" action="/Admin/SignedRequests?handler=Revert" class="inline-form" data-revert
+                      data-confirm-title="Switch back to observe only?" data-confirm="Signed requests are then only observed again: nothing is held or refused. SecurityInsight adopts by itself again after another 14 days in which nothing would be refused. Your reason is recorded on the audit trail.">
+                    @Html.AntiForgeryToken()
+                    <input type="hidden" name="Hash" value="@s.RecordedHash" />
+                    <label>Reason (required) <input type="text" name="Reason" required maxlength="900" data-revert-reason /></label>
+                    <button type="submit">Switch back to observe only</button>
+                </form>
+            }
+            else
+            {
+                <form method="post" action="/Admin/SignedRequests?handler=Adopt" class="inline-form" data-adopt
+                      data-confirm-title="Adopt this configuration now?" data-confirm="You adopt exactly the configuration recorded above now, signed with your sign-in, instead of waiting for SecurityInsight to adopt it by itself. After the engine has verified it, every change made in the web app must carry a verified signed request.">
+                    @Html.AntiForgeryToken()
+                    <input type="hidden" name="Hash" value="@s.RecordedHash" />
+                    <button type="submit">Adopt the recorded configuration now</button>
+                </form>
+            }
+        </details>
+    }
+</section>

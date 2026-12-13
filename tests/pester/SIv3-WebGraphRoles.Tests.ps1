@@ -18,6 +18,14 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'setup\_shared\SI-BuiltInAuth.ps1')
     . (Join-Path $script:SIRoot 'setup\_shared\SI-UpdateRest.ps1')
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterWebGraphRoles.ps1')
+    # framework SEC-CHANGE-1 point 3: the removals below run against a list whose web Graph rows carry their unused proof (the
+    # shipped list records none yet -- there each list permission is KEPT: tests\pester\SIv3-RightRemoval.Tests.ps1)
+    $proof = [pscustomobject]@{ unusedProof = [pscustomobject]@{ codeSearch = 'test'; activity30d = 'test' }; flows = @('test') }
+    $proofList = [pscustomobject]@{ identities = @([pscustomobject]@{ role = 'web'; rights = @(foreach ($v in 'User.ReadBasic.All', 'GroupMember.Read.All', 'Application.Read.All') {
+        [pscustomobject]@{ id = "web.graph.$v"; kind = 'graph-app-role'; resource = 'Microsoft Graph'; value = $v; status = 'conditional'; removal = $proof } }) }) }
+    $script:ProofListPath = Join-Path ([IO.Path]::GetTempPath()) ('si-rights-proof-' + [guid]::NewGuid().ToString('n') + '.json')
+    [IO.File]::WriteAllText($script:ProofListPath, ($proofList | ConvertTo-Json -Depth 20))
+    $global:SIRightsListPathOverride = $script:ProofListPath
     $script:Web = 'aaaaaaaa-0000-0000-0000-00000000000b'; $script:GraphSp = 'bbbbbbbb-0000-0000-0000-000000000001'; $script:OtherSp = 'bbbbbbbb-0000-0000-0000-000000000002'
     $script:Roles = @{ 'r-users' = 'User.ReadBasic.All'; 'r-members' = 'GroupMember.Read.All'; 'r-apps' = 'Application.Read.All' }
     # the fake Graph: -Held (assignment id -> @{ resourceId; appRoleId }), -Delete 'ok' | '403' | 'stays'
@@ -43,6 +51,11 @@ BeforeAll {
             throw "unexpected $Method $Uri" }.GetNewClosure())
         $g
     }
+}
+
+AfterAll {
+    Remove-Variable -Name SIRightsListPathOverride -Scope Global -ErrorAction SilentlyContinue
+    if ($script:ProofListPath) { Remove-Item -LiteralPath $script:ProofListPath -Force -ErrorAction SilentlyContinue }
 }
 
 Describe 'PEOPLE-SEARCH-1: the updater takes every Microsoft Graph permission off the web identity (red on 3.1.81: none of this existed)' {

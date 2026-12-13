@@ -403,10 +403,10 @@ Describe 'approved: verify OFFLINE, then Set-SILicense, then read back' {
         $src | Should -Not -Match '\$doc\.product'
         $src | Should -Not -Match "-replace '\[\^A-Za-z\]'"
     }
-    It 'the default Install seam is setup/Set-SILicense.ps1 with the token tenant and the vault -- over REST on the updater too (#521: no az)' {
+    It 'the default Install seam is the licence install tool (Set-SILicense) with the token tenant and the vault -- over REST on the updater too (#521: no az)' {
         $root = Join-Path $TestDrive 'si'
         New-Item -ItemType Directory -Force (Join-Path $root 'setup') | Out-Null
-        Set-Content -LiteralPath (Join-Path $root 'setup\Set-SILicense.ps1') -Value @'
+        Set-Content -LiteralPath (Join-SIProPartPath -Root $root -Name 'licence.set') -Value @'
 param($Path, $VaultName, $TenantId, [switch]$Confirm)
 $global:SILrSetterCall = [pscustomobject]@{ Text = [IO.File]::ReadAllText($Path); Vault = $VaultName; Tenant = $TenantId; Args = @($PSBoundParameters.Keys) }
 '@
@@ -426,7 +426,7 @@ $global:SILrSetterCall = [pscustomobject]@{ Text = [IO.File]::ReadAllText($Path)
         $fn | Should -Match '\$\{function:Get-SIAzKeyVaultSecret\}'
         $fn | Should -Match '\$\{function:Set-SIAzKeyVaultSecret\}'
         $fn | Should -Not -Match '& az|UseAzCli'
-        $setter = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'setup\Set-SILicense.ps1')
+        $setter = Get-Content -Raw -LiteralPath (Join-SIProPartPath -Root $script:SIRoot -Name 'licence.set')
         $setter | Should -Not -Match '& az|UseAzCli'
     }
     It 'a setter that refuses is reported, and the request stays open' {
@@ -740,7 +740,7 @@ Describe 'where it runs: the updater job' {
     }
 }
 
-Describe 'the real Az-mode seams work from a NESTED script (setup\Request-SILicense.ps1 run from a prompt or another script)' {
+Describe 'the real Az-mode seams work from a NESTED script (the licence request tool run from a prompt or another script)' {
     It 'ReadSecret and WriteSecret reach the vault functions -- a closure cannot see a caller''s script-scope functions' {
         # Found live on ring 1 (2026-10-05): "Get-SIAzKeyVaultSecret is not recognized" -- only when the script that
         # dot-sources the client is itself called from a script. The vault REST layer is stubbed; nothing leaves the host.

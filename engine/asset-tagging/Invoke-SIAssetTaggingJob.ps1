@@ -39,7 +39,8 @@ if ($Apply) {
 $pvHeld = $false
 if ($Apply) {
     $pv = [System.IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-V1Parity.ps1')
-    $pc = [System.IO.Path]::Combine($siRoot, 'engine', 'asset-cmdb', '_shared', 'SI-Connector.ps1')
+    if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }   # PUB-6: the ONE seam
+    $pc = Join-SIProPartPath -Root $siRoot -Name 'cmdb.connector'
     if ((Test-Path -LiteralPath $pv) -and (Test-Path -LiteralPath $pc)) {
         try {
             . $pv; . $pc
@@ -81,7 +82,8 @@ catch { $tagError = $_.Exception.Message; throw }
 finally {
     try {
         # Pro only: the Community edition has no connector registry (and no Pro database) -- nothing to record there
-        $cxHelper = [System.IO.Path]::Combine($siRoot, 'engine', 'asset-cmdb', '_shared', 'SI-Connector.ps1')
+        if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }   # PUB-6: the ONE seam
+        $cxHelper = Join-SIProPartPath -Root $siRoot -Name 'cmdb.connector'
         $tagStore = $null
         if (Test-Path -LiteralPath $cxHelper) { . $cxHelper; $tagStore = New-SIConnectorRegistryStore }
         if ($tagStore) {

@@ -329,7 +329,7 @@ Describe 'setup\Set-SIPrivateNetworking.ps1 -- the cut-over of an existing insta
 Describe 'the guided install: an option, off by default' {
     BeforeAll {
         . (Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1')
-        $proLib = Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallPro.ps1'; if (Test-Path $proLib) { . $proLib }
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1'); $proLib = Get-SIProPartPath -Root $script:SIRoot -Name 'install.pro'; if ($proLib) { . $proLib }
         $script:Spec = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\install-parameters.json')) | ConvertFrom-Json
     }
     It 'the default plan has none of the option''s steps' {
@@ -506,5 +506,87 @@ Describe 'no module, no az, no native exe in the option''s code' {
         if (-not (Test-Path -LiteralPath $p)) { Set-ItResult -Skipped -Because 'a Pro file (not in the Community copy)'; return }
         $c = Get-Content -Raw $p
         $c | Should -Not -Match '(?im)^\s*Import-Module|\bInstall-Module\b|Connect-AzAccount|^\s*az\s|\baz (network|containerapp|acr|keyvault)\b|\.exe\b'
+    }
+}
+
+Describe 'PRIVATE-NO-TLS-INSPECT-1: the outbound hosts per subnet before anything is made; the inside check names TLS inspection' {
+    It 'the egress host list names every host the Dockerfiles and engines reach, per subnet' {
+        $e = @(Get-SIPrivateEgressHosts -AppsSubnet 'snet-a' -EndpointsSubnet 'snet-e')
+        $e.Count | Should -Be 2
+        $e[0].Subnet | Should -Be 'snet-a'; $e[1].Subnet | Should -Be 'snet-e'
+        $apps = @($e[0].Hosts | ForEach-Object Host); $build = @($e[1].Hosts | ForEach-Object Host)
+        foreach ($h in 'mcr.microsoft.com', '*.data.mcr.microsoft.com', 'login.microsoftonline.com', 'management.azure.com', 'graph.microsoft.com', 'api.securitycenter.microsoft.com', 'api.loganalytics.io', 'invardia.com') { $apps | Should -Contain $h }
+        foreach ($h in 'mcr.microsoft.com', '*.data.mcr.microsoft.com', 'api.nuget.org', 'archive.ubuntu.com', 'security.ubuntu.com') { $build | Should -Contain $h }
+        @($e[1].Hosts | Where-Object Host -eq 'archive.ubuntu.com')[0].Port | Should -Be '80'
+        $e[1].ServiceTags | Should -Contain 'AzureKeyVault'
+        @($e[1].Dns | Where-Object { $_ -match 'privatelink' }).Count | Should -BeGreaterThan 0
+        # every image the builds start FROM, the package restore and the OS packages are on the build subnet's list
+        $docker = Get-ChildItem -Path $script:SIRoot -Recurse -File -Filter 'Dockerfile*' | Where-Object FullName -notmatch '[\\/](bin|obj|node_modules)[\\/]'
+        $docker.Count | Should -BeGreaterThan 0
+        foreach ($d in $docker) {
+            $txt = [IO.File]::ReadAllText($d.FullName)
+            foreach ($m in [regex]::Matches($txt, '(?m)^FROM\s+([a-z0-9.-]+\.[a-z]{2,})/')) { $build | Should -Contain $m.Groups[1].Value -Because $d.Name }
+            if ($txt -match 'dotnet restore') { $build | Should -Contain 'api.nuget.org' }
+            if ($txt -match 'apt-get') { $build | Should -Contain 'archive.ubuntu.com'; $build | Should -Contain 'security.ubuntu.com' }
+        }
+        # the update / licence / status-report host the engines and the updater call
+        $upd = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-InvardiaUpdate.ps1'))
+        if ($upd -match 'https://invardia\.com/') { $apps | Should -Contain 'invardia.com' }
+        # the customer docs carry the same list
+        $doc = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'pro-management\src\SI.Management.Web\ProductDocs\install.md'))
+        foreach ($x in @($e | ForEach-Object { $_.Hosts } | Where-Object { $_.Required })) { $doc | Should -Match ([regex]::Escape($x.Host)) -Because 'install.md lists every required host' }
+        foreach ($tag in @($e | ForEach-Object { $_.ServiceTags }) | ForEach-Object { ($_ -split ' ')[0] }) { $doc | Should -Match ([regex]::Escape($tag)) }
+        # the probe opens TLS only to plain required HTTPS names (no wildcard, no placeholder)
+        $p = @(Get-SITlsProbeHosts)
+        $p | Should -Contain 'mcr.microsoft.com'; $p | Should -Contain 'invardia.com'
+        @($p | Where-Object { $_ -match '[*<]' -or $_ -eq 'api.shodan.io' }).Count | Should -Be 0
+    }
+    It 'preflight prints the TLS-exempt host list before anything is created' {
+        $lines = @(Format-SIPrivateEgressLines -Egress @(Get-SIPrivateEgressHosts -AppsSubnet 'snet-a'))
+        $lines[0] | Should -Match 'do NOT decrypt \(TLS-inspect\)'
+        ($lines -join "`n") | Should -Match 'from subnet snet-a '
+        ($lines -join "`n") | Should -Match '- mcr\.microsoft\.com \(TCP 443\)'
+        ($lines -join "`n") | Should -Match 'api\.shodan\.io .*\[optional\]'
+        # the preflight (GET only, before the first resource) returns them; the guided install prints them BEFORE it
+        # decides (also when something is missing) and keeps them in the step's detail
+        $pf = (Get-Command Get-SIPrivateNetworkPreflight).ScriptBlock.ToString()
+        $pf | Should -Match 'Egress = \$egress; EgressLines = @\(Format-SIPrivateEgressLines -Egress \$egress\)'
+        $gi = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1'))
+        $iPrint = $gi.IndexOf('$egressLines = @(Get-SIInstallProp $p ''EgressLines'')'); $iDecide = $gi.IndexOf('if (-not [bool]$p.Ok) {', [Math]::Max(0, $iPrint))
+        $iPrint | Should -BeGreaterThan 0; $iDecide | Should -BeGreaterThan $iPrint
+        $gi | Should -Match 'notes = \$notes; lines = \$lines; egress = \$egressLines'
+        # the network hand-off for the network team carries the same list
+        $h = Get-SINetworkHandOff -Facts ([ordered]@{ SpokeVnetId = $script:Vnet; SpokePrefixes = @('10.20.0.0/24'); AppsSubnetName = 'snet-a' })
+        $h.Text | Should -Match '6b\. OUTBOUND \+ TLS INSPECTION'
+        $h.Text | Should -Match 'from subnet snet-a '
+    }
+    It 'a handshake reset or a foreign issuer is reported as TLS inspection with host and subnet' {
+        Get-SITlsProbeVerdict -Stage 'connect' -ErrorText 'Connection refused' | Should -Be 'blocked'
+        Get-SITlsProbeVerdict -Stage 'handshake' -ErrorText 'Received an unexpected EOF or 0 bytes from the transport stream.' | Should -Be 'tls-dropped'
+        Get-SITlsProbeVerdict -Stage 'handshake' -ErrorText 'Connection reset by peer' | Should -Be 'tls-dropped'
+        Get-SITlsProbeVerdict -Stage 'done' -PolicyErrors 'RemoteCertificateChainErrors' | Should -Be 'tls-inspected'
+        Get-SITlsProbeVerdict -Stage 'done' -PolicyErrors 'None' | Should -Be 'ok'
+        $l = Format-SITlsProbeLine -HostName 'mcr.microsoft.com' -Subnet 'snet-a' -Verdict 'tls-inspected' -Detail 'certificate: RemoteCertificateChainErrors' -ExemptHosts @('mcr.microsoft.com', 'invardia.com')
+        $l | Should -Be '[insidecheck] tls mcr.microsoft.com: your firewall inspects or drops TLS to mcr.microsoft.com (certificate: RemoteCertificateChainErrors) - exempt these hosts from TLS inspection for traffic from snet-a: mcr.microsoft.com, invardia.com'
+        Format-SITlsProbeLine -HostName 'x' -Subnet '' -Verdict 'blocked' -Detail 'refused' | Should -Match 'no connection from SecurityInsight''s Container Apps subnet to x on TCP 443'
+        Format-SITlsProbeLine -HostName 'x' -Subnet 'snet-a' -Verdict 'ok' | Should -Be '[insidecheck] tls x: ok'
+        # the one-time job carries the probe (through ARM, in the install's own environment)
+        $body = Get-SIInsideCheckJobBody -Location 'l' -EnvironmentId 'e' -Image 'i' -RegistryServer 'r' -PullIdentityId 'p' -Names @('a') -TlsHosts @('mcr.microsoft.com', 'invardia.com') -SubnetName 'snet-a' -ExemptHosts @('mcr.microsoft.com')
+        $jenv = @($body.properties.template.containers[0].env)
+        $jenv[0].name | Should -Be 'SI_INSIDE_NAMES'
+        @($jenv | Where-Object name -eq 'SI_INSIDE_TLS_HOSTS')[0].value | Should -Be 'mcr.microsoft.com;invardia.com'
+        @($jenv | Where-Object name -eq 'SI_INSIDE_SUBNET')[0].value | Should -Be 'snet-a'
+        (Get-SIInsideCheckJobScript) | Should -Match 'function Get-SITlsProbeVerdict'
+        (Get-SIInsideCheckJobScript) | Should -Match 'function Format-SITlsProbeLine'
+        # the job's real script in a real pwsh: an outbound host that does not answer is named, with the subnet; exit 1
+        $pw = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+        if (-not $pw) { Set-ItResult -Skipped -Because 'no pwsh'; return }
+        $cmd = (Get-SIInsideCheckJobBody -Location 'l' -EnvironmentId 'e' -Image 'i' -RegistryServer 'r' -PullIdentityId 'p' -Names @('10.0.0.1') -TlsHosts @('127.0.0.1')).properties.template.containers[0].command
+        $env:SI_INSIDE_NAMES = '10.0.0.1'; $env:SI_INSIDE_TLS_HOSTS = '127.0.0.1'; $env:SI_INSIDE_SUBNET = 'snet-a'; $env:SI_INSIDE_EXEMPT = 'mcr.microsoft.com'
+        try { $out = & $pw -NoProfile -NonInteractive -EncodedCommand $cmd[4] 2>&1; $code = $LASTEXITCODE }
+        finally { foreach ($v in 'SI_INSIDE_NAMES', 'SI_INSIDE_TLS_HOSTS', 'SI_INSIDE_SUBNET', 'SI_INSIDE_EXEMPT') { Remove-Item "Env:\$v" -ErrorAction SilentlyContinue } }
+        ($out -join "`n") | Should -Match '\[insidecheck\] 10\.0\.0\.1 -> 10\.0\.0\.1 private'
+        ($out -join "`n") | Should -Match '\[insidecheck\] tls 127\.0\.0\.1: (BLOCKED -- no connection from snet-a to 127\.0\.0\.1 on TCP 443|your firewall inspects or drops TLS to 127\.0\.0\.1 .* for traffic from snet-a)'
+        $code | Should -Be 1
     }
 }

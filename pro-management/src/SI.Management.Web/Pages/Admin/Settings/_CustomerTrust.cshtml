@@ -34,7 +34,7 @@
             <p class="set-licence" data-customer-trust-state="@(trust.Mounted ? "on" : "partial")">@(trust.Mounted ? CustomerTrustState.On : CustomerTrustState.Partial)</p>
             @if (trust.Certs.Count > 0)
             {
-                <table class="grid" data-customer-trust-certs>
+                <table class="grid" data-sortable data-customer-trust-certs>
                     <thead><tr><th>@CustomerTrustState.ColCertificate</th><th>@CustomerTrustState.ColThumbprint</th><th>@CustomerTrustState.ColExpires</th></tr></thead>
                     <tbody>
                     @foreach (var c in trust.Certs)

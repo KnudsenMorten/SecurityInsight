@@ -326,14 +326,14 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.90'
+$__siLauncherVersion = '3.1.91'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
 # Invardia, and release\Publish-SICommunityInstaller.ps1 in the copy on the public release -- readable, each file SHA-256 checked when it is written out -- so the published launcher stays ONE file.
 # Empty in the repository: there the launcher uses the files of the package it stands in.
 $__siLauncherFiles = [ordered]@{}
-$__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = '59c16d21a56009a4e1c74c855f5bd28e868532280734234c84b9455236ab4c5d'; Text = @'
+$__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = 'a7fe233de519ba85f888fc18873cb58b21ec6ffb873870d291e1fc16491a40c1'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight SETUP -- Azure with NO PowerShell modules: native REST, ARM and .NET only.
@@ -440,7 +440,10 @@ $__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = '59c16d21a56
 |        [ValidateSet('Auto', 'CloudShell', 'Browser')][string]$UserSignIn = 'Auto',
 |        [string]$LoginHint,
 |        [int]$TimeoutSec = 300,
-|        [switch]$Force
+|        [switch]$Force,
+|        # INSTALL-HANDOFF: the Invardia Support app of this install (the install answer's supportAppId) -- the ONLY
+|        # application whose handed-over token is taken
+|        [string[]]$SupportAppId
 |    )
 |    $st = Get-SIAzRestState
 |    $app = ($ApplicationId -and ($CertificateThumbprint -or $ClientSecret))
@@ -492,7 +495,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = '59c16d21a56
 |            # #524: the retired sign-in mode "AzContext" (borrow this process's Azure session) is refused -- never a silent fallback
 |            throw ('SI_AuthMethod = AzContext (use the current Azure session of this PowerShell process) is no longer supported: setup signs in itself -- a person (Azure Cloud Shell or the browser), or an app with -ApplicationId and -CertificateThumbprint or -ClientSecret, or -Identity. Supported sign-ins: {0}.' -f (Get-SISupportedSignInText))
 |        } else {
-|            $u = Connect-SISetupUser -TenantId $TenantId -Method $UserSignIn -LoginHint $LoginHint -TimeoutSec $TimeoutSec
+|            $u = Connect-SISetupUser -TenantId $TenantId -Method $UserSignIn -LoginHint $LoginHint -TimeoutSec $TimeoutSec -SupportAppId $SupportAppId
 |            # #876: a sign-in handed over by the installation page may be an APPLICATION's (IsApp): it is then a service
 |            # principal for every check that asks who installs -- its object id is the service principal's
 |            $isApp = [bool]($u.PSObject.Properties['IsApp'] -and $u.IsApp)
@@ -1087,13 +1090,16 @@ $__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = '59c16d21a56
 |        [Parameter(Mandatory)][string]$ObjectId,
 |        [Parameter(Mandatory)][string]$Scope,
 |        [Parameter(Mandatory)][string]$RoleDefinitionName,
-|        [ValidateSet('ServicePrincipal', 'User', 'Group', 'ForeignGroup', 'Device')][string]$PrincipalType = 'ServicePrincipal'
+|        [ValidateSet('ServicePrincipal', 'User', 'Group', 'ForeignGroup', 'Device')][string]$PrincipalType = 'ServicePrincipal',
+|        # #1672: a STABLE assignment name (a GUID) -- a second run puts the same assignment; none = a new GUID, as before
+|        [string]$AssignmentName = ''
 |    )
 |    $subScope = if ($Scope -match '^(/subscriptions/[^/]+)') { $Matches[1] } else { $Scope }
 |    $def = @(Get-SIAzRestRoleDefinitions -Scope $subScope | Where-Object { [string]$_.properties.roleName -eq $RoleDefinitionName }) | Select-Object -First 1
 |    if (-not $def) { throw ("The role definition '{0}' was not found at scope '{1}'." -f $RoleDefinitionName, $subScope) }
 |    $body = @{ properties = @{ roleDefinitionId = [string]$def.id; principalId = $ObjectId; principalType = $PrincipalType } }
-|    $a = Invoke-SIArm -Method PUT -Path ($Scope.TrimEnd('/') + '/providers/Microsoft.Authorization/roleAssignments/' + [guid]::NewGuid().ToString()) -ApiVersion '2022-04-01' -Body $body
+|    $aName = if ("$AssignmentName".Trim() -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { "$AssignmentName".Trim() } else { [guid]::NewGuid().ToString() }
+|    $a = Invoke-SIArm -Method PUT -Path ($Scope.TrimEnd('/') + '/providers/Microsoft.Authorization/roleAssignments/' + $aName) -ApiVersion '2022-04-01' -Body $body
 |    return [pscustomobject]@{ RoleAssignmentId = [string]$a.id; RoleAssignmentName = [string]$a.name; Scope = $Scope; RoleDefinitionName = $RoleDefinitionName; RoleDefinitionId = [string]$def.name; ObjectId = $ObjectId; ObjectType = $PrincipalType }
 |}
 |
@@ -1408,7 +1414,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = '59c16d21a56
 |    return [pscustomobject]@{ NameAvailable = [bool]$r.nameAvailable; Reason = [string]$r.reason; Message = [string]$r.message }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = 'e14612fb563c3310f8cde9a5e9460fd43b5a301e4acf239505b064dcc2c9ac54'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '055c414d0bbbcafba2ae529e82d83d536a3c9cf9ce84affc654557262e0b06f8'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- Azure over plain REST, without the Az.* PowerShell modules (REQUIREMENTS 9.3, decision 2:
@@ -1764,6 +1770,9 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = 'e14612fb563c33
 |    $out
 |}
 |
+|# ACA-WRITE-API-1: THE check of every SI ARM chokepoint lives in its own file, loaded here unconditionally
+|. (Join-Path $PSScriptRoot 'SI-AcaWriteApi.ps1')
+|
 |function Invoke-SIRestMethod {
 |    <#
 |        #548: the drop-in for Invoke-RestMethod that setup's own Graph / ARM calls use (-Method, -Uri, -Headers with the
@@ -1778,6 +1787,9 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = 'e14612fb563c33
 |    $aud = if ($host_ -eq 'graph.microsoft.com') { 'Graph' } elseif ($host_ -match '^management\.(azure\.com|core\.windows\.net)$') { 'Arm' } elseif ($host_ -eq 'api.loganalytics.io') { 'LaQuery' } elseif ($host_ -eq 'outlook.office365.com') { 'Exchange' } else { 'Other' }
 |    # this function is published GLOBALLY: a caller that never loaded this file (a script run on its own, a test with its
 |    # own fakes) has no routing helpers -- and then no support session either: plain Invoke-RestMethod
+|    # ACA-WRITE-API-1: a write of a Container Apps job / app below 2025-01-01 is refused before the call
+|    # (published globally with this function below, so it is there wherever this function is called from)
+|    if ($aud -eq 'Arm') { $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy } }
 |    if ((Test-Path -LiteralPath 'Function:\Test-SISupportRequestRoute') -and (Test-SISupportRequestRoute -Audience $aud)) {
 |        $b = $Body
 |        if ($null -ne $b -and -not ($b -is [string]) -and -not ($b -is [byte[]])) { $b = ConvertTo-Json -InputObject $b -Depth 30 -Compress }
@@ -1799,6 +1811,8 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = 'e14612fb563c33
 |}
 |# published globally: a product script the install runs (in this process) finds it even when it loaded only part of the layer
 |Set-Item -Path 'function:global:Invoke-SIRestMethod' -Value ${function:Invoke-SIRestMethod}
+|# ... and so is its ACA-WRITE-API-1 check (the global Invoke-SIRestMethod must find it wherever it is called from)
+|Set-Item -Path 'function:global:Test-SIAcaWriteApiVersion' -Value ${function:Test-SIAcaWriteApiVersion}
 |
 |# =====================================================================================================================
 |#  The wrapper map, shared state
@@ -2119,6 +2133,8 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = 'e14612fb563c33
 |        [scriptblock]$OnRetry
 |    )
 |    $refreshed = $false; $force = $false; $regTried = $false
+|    # ACA-WRITE-API-1: a write of a Container Apps job / app below 2025-01-01 is refused BEFORE the call (no retry, no token)
+|    if ($Audience -eq 'Arm') { $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy } }
 |    # #548: inside an Invardia support session every call SecurityInsight makes as the support app goes through Invardia's
 |    # RECORDING wrapper (Invoke-InvardiaSupportRequest: the customer's audit log, fail-closed) -- never a raw token + HTTP.
 |    # Every body and every answer goes through the wrapper: a binary body is sent unchanged, a binary answer (a download)
@@ -3592,6 +3608,9 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = 'e14612fb563c33
 |    $body = if ($Payload) { $Payload } else { $null }
 |    # #564: a POST action with no body sends '{}' (an empty JSON body was refused with HTTP 415)
 |    if ($Method.ToUpperInvariant() -eq 'POST' -and $null -eq $body) { $body = '{}' }
+|    # ACA-WRITE-API-1: never throws on an HTTP status, so a refused write answers like ARM's own refusal (400) -- not sent
+|    $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $uri
+|    if ($acaWhy) { return [pscustomobject]@{ StatusCode = 400; Content = (ConvertTo-Json -Compress -InputObject @{ error = @{ code = 'ApiVersionTooOld'; message = $acaWhy } }); Headers = @{}; Method = $Method.ToUpperInvariant() } }
 |    # #548: inside an Invardia support session through the recording wrapper, never a raw token
 |    if (Test-SISupportRequestRoute -Audience Arm) { $r = Invoke-SISupportHttp -Method $Method -Uri $uri -Body $body -ContentType 'application/json' -Audience Arm }
 |    else {
@@ -4688,6 +4707,38 @@ $__siLauncherFiles['engine/_shared/SI-LaStreamRead.ps1'] = @{ Sha256 = '76262967
 |    return [pscustomobject]@{ Rows = $a.Rows; Columns = $cols.ToArray(); Error = $err; RowCount = $count; Pages = [int]$a.Pages }
 |}
 '@ }
+$__siLauncherFiles['engine/_shared/SI-AcaWriteApi.ps1'] = @{ Sha256 = '4fad73b23b9c0c13bb7af4c869e1211a82acbf6c9581111b407969e3944f8b50'; Text = @'
+|#Requires -Version 5.1
+|<#
+|    SecurityInsight -- framework ACA-WRITE-API-1 (owner 2026-12-06: "fix that for the future"): THE check of every SI ARM
+|    chokepoint. Its own file (no other code, no state) so EVERY chokepoint loads it unconditionally -- never "only when the
+|    REST layer happens to be loaded" (review 3.1.91 L-d: a check that is skipped fails open):
+|      engine\_shared\SI-AzRest.ps1      Invoke-SIAzRestRequest (Invoke-SIArm), Invoke-SIAzRestMethodRest, Invoke-SIRestMethod
+|      engine\_shared\SI-LogIngest.ps1   Invoke-SILogIngestRequest
+|      setup\_shared\SI-UpdateRest.ps1   Invoke-SIUpdateRestCall (the updater's seam)
+|      pro-management (C#)               ArmJobsClient (JobRules.WriteApiVersionOk)
+|    PowerShell 5.1-compatible; no module.
+|#>
+|
+|function Test-SIAcaWriteApiVersion {
+|    <#
+|        PURE. A PUT or PATCH of a Microsoft.App job or container app (.../providers/Microsoft.App/jobs/<name> or
+|        .../containerApps/<name>) must use api-version 2025-01-01 or newer -- older versions neither return nor keep a scale
+|        rule's identity, so the write silently drops it. '' = allowed, else the reason (the caller refuses BEFORE the call).
+|        A GET, a POST action (start, stop, listSecrets) and a child resource (authConfigs, revisions) are not a write of the
+|        job or app. A write of a job or app that names NO api-version is refused too (fail closed; ARM would refuse it anyway).
+|    #>
+|    param([AllowEmptyString()][string]$Method, [AllowEmptyString()][string]$Uri)
+|    if ("$Method".Trim().ToUpperInvariant() -notin 'PUT', 'PATCH') { return '' }
+|    $path = ("$Uri" -split '\?', 2)[0]
+|    $kind = [regex]::Match($path, '(?i)/providers/Microsoft\.App/(jobs|containerApps)/[^/]+/?$')
+|    if (-not $kind.Success) { return '' }
+|    $v = [regex]::Match("$Uri", '(?i)[?&]api-version=(\d{4}-\d{2}-\d{2})([^&]*)')
+|    $have = if ($v.Success) { $v.Groups[1].Value + $v.Groups[2].Value } else { '(none)' }
+|    if ($v.Success -and [string]::CompareOrdinal($v.Groups[1].Value, '2025-01-01') -ge 0) { return '' }
+|    'a {0} of Microsoft.App/{1} with api-version {2} is refused before the call: every write of a Container Apps job or app uses api-version 2025-01-01 or newer (older versions drop a scale rule''s identity; framework ACA-WRITE-API-1)' -f "$Method".Trim().ToUpperInvariant(), $kind.Groups[1].Value, $have
+|}
+'@ }
 $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = '85f58917a27d062d172cdbcf8bd79f5ab6fbd8baacdc10a4af4c4882a0efab69'; Text = @'
 |#Requires -Version 5.1
 |<#
@@ -5077,7 +5128,7 @@ $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = '85f58917a27d0
 |    [pscustomobject]$out
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '25fe6e6739e863c6398b50d0d1c05ddddeee2841be7e5534fdac82ba62d6cf63'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304d9bb3617d4bd224c9bf14b4f1dbf126a5f26994a220aae268e699'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SI -- publish rows to a Log Analytics custom table through the normal DCR path.
@@ -5093,6 +5144,8 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '25fe6e6739e
 |
 |# Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
 |if (-not (Get-Command -Name Invoke-SIArm -ErrorAction Ignore)) { . (Join-Path $PSScriptRoot './SI-AzRest.ps1') }
+|# framework ACA-WRITE-API-1: the write check Invoke-SILogIngestRequest runs, loaded unconditionally (review 3.1.91 L-d)
+|. (Join-Path $PSScriptRoot './SI-AcaWriteApi.ps1')
 |
 |function Initialize-SIIngestGlobals {
 |    <#
@@ -6785,6 +6838,9 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '25fe6e6739e
 |        [string]$What = 'Azure Resource Manager request'
 |    )
 |    $refreshed = $false; $forceNext = $false
+|    # framework ACA-WRITE-API-1 (engine\_shared\SI-AzRest.ps1 Test-SIAcaWriteApiVersion): a write of a Container Apps job /
+|    # app below 2025-01-01 is refused BEFORE the call
+|    $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy }
 |    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
 |        $token = Get-SILogIngestToken -Resource $Resource -Auth $Auth -ForceRefresh:$forceNext
 |        $forceNext = $false
@@ -9130,7 +9186,7 @@ $__siLauncherFiles['auth/SI-ManagedIdentity.ps1'] = @{ Sha256 = '8198e8e891fb59d
 |    return [string]$t.Token
 |}
 '@ }
-$__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea5410c99712147634239b38093e6d3973996f57bd67db46f4f947596c'; Text = @'
+$__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f833df3adb8af737cb0972d78b90d04f5be0825503f9e0cfda878fb11ccbd25d'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight SETUP -- signing in to Azure with NO PowerShell modules (native REST and .NET only).
@@ -9367,8 +9423,35 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |# token crosses over, so a token cannot be renewed: when one is about to run out the install STOPS with one plain line
 |# and resumes from that step with a fresh hand-over. An Invardia Support session open in the same shell wins over the
 |# hand-over (its calls are recorded in the customer's audit log and its tokens are renewed by the session).
+|# Framework INSTALL-HANDOFF (3.1.91), checked per audience on the token's own claims:
+|#   * a PERSON's token: idtyp is not app AND scp is present AND oid is a GUID; an APPLICATION's token only from the
+|#     Invardia Support app recorded for this install (appid / azp == the install answer's supportAppId, owner decision
+|#     e05da3df) -- every other app token is refused;
+|#   * usable only while its expiry is MORE than 5 minutes away;
+|#   * a token that fails, cannot be read, or is missing is refused for THAT audience only: a person's hand-over falls back
+|#     to SecurityInsight's own sign-in of the SAME account, pinned to the tenant, when the audience is first needed (its
+|#     refresh token then covers the other audiences); an application's hand-over cannot fall back (no browser sign-in is
+|#     that application), so it stops with one plain line naming the audience and the reason;
+|#   * a token for another tenant on ANY audience refuses the whole hand-over before anything else.
+|# A refusal names the audience and the reason -- never token text, and of a foreign app only its first 8 characters.
 |# ---------------------------------------------------------------------------------------------------------------
-|$script:SIHandoffMinMinutes = 2
+|$script:SIHandoffMinMinutes = 5
+|
+|function Get-SIHandoffMinMinutes {
+|    <# PURE. INSTALL-HANDOFF check 3: a handed-over token is used only while it has MORE than this many minutes left. (A
+|       function, not only the script variable: a script that finds these functions already defined does not see this
+|       file's script variables.) #>
+|    5
+|}
+|
+|function Get-SIHandoffAppLabel {
+|    <# PURE. How a refusal names an application: its first 8 characters only (never the full id of a foreign app). #>
+|    param([AllowEmptyString()][string]$AppId)
+|    $a = "$AppId".Trim()
+|    if (-not $a) { return '(no app id)' }
+|    if ($a.Length -le 8) { return $a }
+|    $a.Substring(0, 8) + '...'
+|}
 |
 |function Get-SIHandoffResourceKey {
 |    <# PURE. The comparison key of a token audience: 'https://graph.microsoft.com' and '.../' and '.../.default' are one. #>
@@ -9385,51 +9468,92 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |
 |function Import-SIHandoffTokens {
 |    <#
-|        PURE given -Json and -NowUtc. Reads the bootstrap's hand-over JSON. Returns
-|          @{ Present; Ok; Reason; TenantId; IsApp; ObjectId; AppId; Account; Tokens = @{ <resource key> = @{ Token; ExpiresAt } } }
-|        Present = something was handed over. Ok = it can be used (at least an Azure Resource Manager token, every token for
-|        one tenant -- -TenantId when given -- and every token of one kind: all a person's or all one application's).
-|        Reason (when not Ok) never contains token text. ExpiresAt = the earlier of expires_on and the token's own exp.
+|        PURE given -Json, -SupportAppId and -NowUtc. Reads the bootstrap's hand-over JSON and checks every audience on its
+|        token's own claims (framework INSTALL-HANDOFF). Returns
+|          @{ Present; Ok; Reason; TenantId; IsApp; ObjectId; AppId; Account; Tokens = @{ <resource key> = @{ Token; ExpiresAt } };
+|             Refused = @{ <resource key> = <reason> } }
+|        Present = something was handed over. Ok = $false ONLY for what refuses the WHOLE hand-over: not JSON, a token for
+|        another tenant than -TenantId (or tokens of two tenants), or accepted tokens of two identities. A token that cannot
+|        be read, carries no expiry, is not a signed-in person's (idtyp not app, scp present, oid a GUID) or -- an
+|        application's -- is not from an app in -SupportAppId (the Invardia Support app of this install; none given = every
+|        app token is refused) is refused for ITS audience only (Refused). Expiry (check 3) is judged where a token is used
+|        (Get-SISetupHandoffStatus / Connect-SISetupUser / Get-SISetupUserToken: more than 5 minutes left). IsApp: the kind
+|        of the accepted tokens, else of the refused ones (an application's hand-over never falls back to a browser).
+|        Reasons never contain token text, and name a foreign app by its first 8 characters only. ExpiresAt = the earlier of
+|        expires_on and the token's own exp.
 |    #>
-|    param([AllowEmptyString()][string]$Json, [string]$TenantId, [datetime]$NowUtc = [datetime]::UtcNow)
-|    $out = @{ Present = $false; Ok = $false; Reason = ''; TenantId = ''; IsApp = $false; ObjectId = ''; AppId = ''; Account = ''; Tokens = @{} }
+|    param([AllowEmptyString()][string]$Json, [string]$TenantId, [string[]]$SupportAppId = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+|    $out = @{ Present = $false; Ok = $false; Reason = ''; TenantId = ''; IsApp = $false; ObjectId = ''; AppId = ''; Account = ''; Tokens = @{}; Refused = @{} }
 |    if (-not "$Json".Trim()) { return $out }
 |    $out.Present = $true
 |    $o = $null
 |    try { $o = "$Json" | ConvertFrom-Json } catch { $out.Reason = 'the hand-over could not be read (it is not JSON)'; return $out }
-|    $tids = @(); $kinds = @(); $oids = @()
+|    $guidRx = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+|    $allowed = @(@($SupportAppId) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ -match $guidRx })
+|    $tids = @(); $kinds = @(); $oids = @(); $refusedApp = $false
+|    # review M2: the PERSON a refused-but-readable person token names (its oid + account) -- the fallback is pinned to them
+|    $refOids = @(); $refAccount = ''
 |    foreach ($p in @($o.PSObject.Properties)) {
+|        $key = Get-SIHandoffResourceKey $p.Name
 |        $v = $p.Value; $tok = ''; $exp = $null
 |        if ($v -is [string]) { $tok = $v }
 |        elseif ($null -ne $v -and $v.PSObject.Properties['access_token']) { $tok = [string]$v.access_token; if ($v.PSObject.Properties['expires_on']) { $exp = $v.expires_on } }
 |        if (-not $tok.Trim()) { continue }
 |        $c = ConvertFrom-SISignInJwt $tok
-|        if (-not $c -or -not $c.PSObject.Properties['tid'] -or -not [string]$c.tid) { $out.Reason = ('the token handed over for {0} cannot be read (no tenant in it)' -f $p.Name); return $out }
+|        if (-not $c -or -not $c.PSObject.Properties['tid'] -or -not [string]$c.tid) { $out.Refused[$key] = 'the token cannot be read (no tenant in it)'; continue }
 |        $tid = ([string]$c.tid).Trim().ToLowerInvariant()
+|        # a token for another tenant on ANY audience: the bootstrap signed in to another tenant -- the whole hand-over is refused
 |        if ("$TenantId".Trim() -and $tid -ne "$TenantId".Trim().ToLowerInvariant()) {
-|            $out.Reason = ('the token handed over for {0} is for tenant {1}, not this installation''s tenant {2}' -f $p.Name, $tid, "$TenantId".Trim()); return $out
+|            $out.Reason = ('the token handed over for {0} is for tenant {1}, not this installation''s tenant {2}' -f $key.TrimEnd('/'), $tid, "$TenantId".Trim()); $out.Tokens = @{}; return $out
 |        }
-|        $isApp = ([string]$(if ($c.PSObject.Properties['idtyp']) { $c.idtyp } else { '' }) -eq 'app') -or -not ($c.PSObject.Properties['scp'] -and [string]$c.scp)
+|        $tids += $tid
+|        $idtyp = [string]$(if ($c.PSObject.Properties['idtyp']) { $c.idtyp } else { '' })
+|        $scp = [string]$(if ($c.PSObject.Properties['scp']) { $c.scp } else { '' })
+|        $oid = ([string]$(if ($c.PSObject.Properties['oid']) { $c.oid } else { '' })).Trim().ToLowerInvariant()
+|        $appId = ([string]$(if ($c.PSObject.Properties['appid'] -and [string]$c.appid) { $c.appid } elseif ($c.PSObject.Properties['azp']) { $c.azp } else { '' })).Trim().ToLowerInvariant()
+|        $isApp = ($idtyp -eq 'app') -or -not $scp.Trim()
+|        if ($isApp) {
+|            if ($allowed -notcontains $appId) {
+|                $refusedApp = $true
+|                $out.Refused[$key] = if ($allowed.Count) { 'an application''s token from app {0}, not the Invardia Support app of this installation' -f (Get-SIHandoffAppLabel $appId) }
+|                                     else { 'an application''s token (app {0}), and no Invardia Support app is recorded for this installation' -f (Get-SIHandoffAppLabel $appId) }
+|                continue
+|            }
+|            # review L-b: an application's token only for a KNOWN installation tenant (nothing to compare against = refused)
+|            if (-not "$TenantId".Trim()) { $refusedApp = $true; $out.Refused[$key] = 'an application''s token, and this installation''s tenant is not known'; continue }
+|        } elseif ($oid -notmatch $guidRx) {
+|            $out.Refused[$key] = 'not a signed-in person''s token (no object id)'; continue
+|        }
+|        # (a person's token that is refused below -- no expiry -- still names WHO handed over: the fallback is pinned to them)
+|        $personOid = if (-not $isApp) { $oid } else { '' }
 |        # the expiry: the earlier of what the bootstrap says and the token's own exp claim
 |        $ends = @()
 |        $l = 0L
 |        if ($null -ne $exp -and [long]::TryParse([string]$exp, [ref]$l) -and $l -gt 0) { $ends += [DateTimeOffset]::FromUnixTimeSeconds($l).UtcDateTime }
+|        if ($null -ne $exp -and -not $ends.Count) { $d = [datetime]::MinValue; if ([datetime]::TryParse([string]$exp, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { $ends += $d } }
 |        if ($c.PSObject.Properties['exp'] -and [long]::TryParse([string]$c.exp, [ref]$l) -and $l -gt 0) { $ends += [DateTimeOffset]::FromUnixTimeSeconds($l).UtcDateTime }
-|        if (-not $ends.Count) { $out.Reason = ('the token handed over for {0} carries no expiry' -f $p.Name); return $out }
-|        $out.Tokens[(Get-SIHandoffResourceKey $p.Name)] = @{ Token = $tok; ExpiresAt = (@($ends | Sort-Object) | Select-Object -First 1) }
-|        $tids += $tid; $kinds += $isApp; $oids += ([string]$(if ($c.PSObject.Properties['oid']) { $c.oid } else { '' })).ToLowerInvariant()
-|        if (-not $out.AppId -and $c.PSObject.Properties['appid']) { $out.AppId = [string]$c.appid }
-|        if (-not $out.AppId -and $c.PSObject.Properties['azp']) { $out.AppId = [string]$c.azp }
+|        if (-not $ends.Count) {
+|            $out.Refused[$key] = 'the token carries no expiry'
+|            if ($personOid) { $refOids += $personOid; if (-not $refAccount) { $refAccount = [string](Get-SISignInAccountName $c) } }
+|            continue
+|        }
+|        $out.Tokens[$key] = @{ Token = $tok; ExpiresAt = (@($ends | Sort-Object) | Select-Object -First 1) }
+|        $kinds += $isApp; $oids += $oid
+|        if (-not $out.AppId -and $appId) { $out.AppId = $appId }
 |        if (-not $out.Account -and -not $isApp) { $out.Account = [string](Get-SISignInAccountName $c) }
 |    }
-|    if (-not $out.Tokens.Count) { $out.Reason = 'the hand-over holds no token'; return $out }
 |    if (@($tids | Select-Object -Unique).Count -gt 1) { $out.Reason = ('the tokens handed over are for different tenants ({0})' -f ((@($tids | Select-Object -Unique)) -join ', ')); $out.Tokens = @{}; return $out }
-|    if (@($kinds | Select-Object -Unique).Count -gt 1 -or @($oids | Where-Object { $_ } | Select-Object -Unique).Count -gt 1) {
+|    # the accepted tokens and the refused-but-readable person tokens must all name ONE identity
+|    if (@($kinds | Select-Object -Unique).Count -gt 1 -or @(@($oids) + @($refOids) | Where-Object { $_ } | Select-Object -Unique).Count -gt 1) {
 |        $out.Reason = 'the tokens handed over are not all for the same identity'; $out.Tokens = @{}; return $out
 |    }
-|    if (-not $out.Tokens.ContainsKey('https://management.azure.com/')) { $out.Reason = 'the hand-over holds no Azure Resource Manager token'; $out.Tokens = @{}; return $out }
-|    $out.TenantId = [string]$tids[0]; $out.IsApp = [bool]$kinds[0]
-|    $out.ObjectId = [string](@($oids | Where-Object { $_ }) | Select-Object -First 1)
+|    if (-not $out.Tokens.Count -and -not $out.Refused.Count) { $out.Reason = 'the hand-over holds no token'; return $out }
+|    $out.TenantId = if ($tids.Count) { [string]$tids[0] } else { "$TenantId".Trim().ToLowerInvariant() }
+|    # review L-g: a refused foreign-app token BESIDE accepted person tokens is a PERSON's hand-over (the kind of the accepted
+|    # tokens decides); the refused token itself is never kept, never used
+|    $out.IsApp = if ($kinds.Count) { [bool]$kinds[0] } elseif ($refOids.Count) { $false } else { $refusedApp }
+|    $out.ObjectId = [string](@(@($oids) + @($refOids) | Where-Object { $_ }) | Select-Object -First 1)
+|    if (-not $out.Account -and $refAccount -and -not $out.IsApp) { $out.Account = $refAccount }
 |    if ($out.IsApp) { $out.Account = $out.AppId }
 |    $out.Ok = $true
 |    return $out
@@ -9437,19 +9561,35 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |
 |function Get-SISetupHandoff {
 |    <#
-|        The hand-over of this process ($global:SI_SetupHandoff), read from $env:SI_HANDOFF_TOKENS the first time it is asked
-|        for (then removed from the environment). $null when nothing was handed over. -TenantId: the install's tenant (a
-|        hand-over for another tenant THROWS -- never used, never silently replaced by another sign-in).
+|        The hand-over of this process ($global:SI_SetupHandoff). A hand-over in $env:SI_HANDOFF_TOKENS ALWAYS wins: a fresh
+|        one replaces the one held (a resume in the same shell with a new code); the variable is removed from the environment
+|        at once and the JSON is dropped after it was judged -- only the ACCEPTED tokens are kept (memory only). $null when
+|        nothing was handed over. -TenantId: the install's tenant (a hand-over for another tenant THROWS -- never used, never
+|        silently replaced by another sign-in). -SupportAppId: the Invardia Support app of this install (the install answer's
+|        supportAppId): the ONLY application whose token is taken; remembered for the process
+|        ($global:SI_SetupHandoffSupportAppId) for a later fresh hand-over read by a caller that does not know it; nobody ever
+|        gave one = every application token is refused. Both are dropped by Disconnect-SISetupUser and when the installer
+|        returns (Clear-SISetupHandoff).
 |    #>
-|    param([string]$TenantId)
-|    $h = Get-Variable -Scope Global -Name SI_SetupHandoff -ValueOnly -ErrorAction Ignore
-|    if (-not ($h -is [hashtable])) {
-|        $json = [string][Environment]::GetEnvironmentVariable('SI_HANDOFF_TOKENS')
-|        if (-not $json.Trim()) { return $null }
-|        $h = Import-SIHandoffTokens -Json $json -TenantId $TenantId
+|    param([string]$TenantId, [string[]]$SupportAppId)
+|    $ids = @(@($SupportAppId) | Where-Object { "$_".Trim() })
+|    if ($ids.Count) { $global:SI_SetupHandoffSupportAppId = @($ids | ForEach-Object { "$_".Trim().ToLowerInvariant() }) }
+|    else { $ids = @(Get-Variable -Scope Global -Name SI_SetupHandoffSupportAppId -ValueOnly -ErrorAction Ignore | Where-Object { "$_".Trim() }) }
+|    $json = [string][Environment]::GetEnvironmentVariable('SI_HANDOFF_TOKENS')
+|    if ($json.Trim()) {
+|        try { $h = Import-SIHandoffTokens -Json $json -TenantId $TenantId -SupportAppId $ids } finally { $json = $null }
+|        # coordinator 2026-12-12 (the first-read order): an APPLICATION's hand-over judged by a caller that knows no Support app
+|        # id (none given, none remembered) is NOT consumed -- the variable stays and nothing is kept, so the caller that knows
+|        # the id (the launcher, the guided install) still judges it; it is never read and then lost. This caller is refused.
+|        if ($h.Present -and $h.Ok -and $h.IsApp -and -not $ids.Count) { return $h }
+|        # a fresh hand-over: out of the environment at once (no later process inherits it), the JSON dropped -- only the
+|        # accepted tokens are kept
 |        [Environment]::SetEnvironmentVariable('SI_HANDOFF_TOKENS', $null)
 |        Remove-Item -Path 'env:SI_HANDOFF_TOKENS' -ErrorAction SilentlyContinue
 |        $global:SI_SetupHandoff = $h
+|    } else {
+|        $h = Get-Variable -Scope Global -Name SI_SetupHandoff -ValueOnly -ErrorAction Ignore
+|        if (-not ($h -is [hashtable])) { return $null }
 |    }
 |    if (-not $h.Present) { return $null }
 |    if (-not $h.Ok) { throw ('The sign-in handed over by the installation page cannot be used: {0}. Nothing was changed. Restart the install with a fresh code from the installation page.' -f $h.Reason) }
@@ -9459,9 +9599,21 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |    return $h
 |}
 |
+|function Get-SIHandoffRefusalText {
+|    <# PURE. The one line when an application's hand-over cannot serve -Resource (refused, missing or about to expire): an
+|       application's sign-in has no browser fallback. Names the audience and the reason only. #>
+|    param([Parameter(Mandatory)][hashtable]$Handoff, [Parameter(Mandatory)][string]$Resource)
+|    $k = Get-SIHandoffResourceKey $Resource
+|    $why = if ($Handoff.Refused -is [hashtable] -and $Handoff.Refused.ContainsKey($k)) { [string]$Handoff.Refused[$k] } else { 'no token was handed over for it' }
+|    'The sign-in handed over by the installation page cannot be used for {0}: {1}. A hand-over from an application has no browser sign-in to fall back to. Nothing more was changed. Restart the install with a fresh code from the installation page (the install resumes where it stopped).' -f $k.TrimEnd('/'), $why
+|}
+|
 |function Test-SISetupHandoffPresent {
 |    <# Was a sign-in handed over to this process (and not refused)? Never throws. #>
-|    try { return [bool](Get-SISetupHandoff) } catch { return $false }
+|    # (never reads the environment's hand-over itself: that is judged by the sign-in, which knows the tenant and the Support app)
+|    if ("$([Environment]::GetEnvironmentVariable('SI_HANDOFF_TOKENS'))".Trim()) { return $true }
+|    $h = Get-Variable -Scope Global -Name SI_SetupHandoff -ValueOnly -ErrorAction Ignore
+|    return [bool]($h -is [hashtable] -and $h.Present -and $h.Ok)
 |}
 |
 |function Get-SISetupHandoffStatus {
@@ -9470,7 +9622,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |        Missing = @(<resource>) } over -Resources. Used before each install step, so a step never starts on a token that
 |        runs out under it.
 |    #>
-|    param([Parameter(Mandatory)][hashtable]$Handoff, [string[]]$Resources = @('https://management.azure.com/'), [datetime]$NowUtc = [datetime]::UtcNow, [int]$MinMinutes = $script:SIHandoffMinMinutes)
+|    param([Parameter(Mandatory)][hashtable]$Handoff, [string[]]$Resources = @('https://management.azure.com/'), [datetime]$NowUtc = [datetime]::UtcNow, [int]$MinMinutes = (Get-SIHandoffMinMinutes))
 |    $exp = @(); $miss = @()
 |    foreach ($r in $Resources) {
 |        $k = Get-SIHandoffResourceKey $r
@@ -9692,11 +9844,16 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |        [ValidateSet('Auto', 'CloudShell', 'Browser', 'Handoff')][string]$Method = 'Auto',
 |        [string]$LoginHint,
 |        [int]$TimeoutSec = 300,
-|        [string]$ClientId
+|        [string]$ClientId,
+|        [string[]]$SupportAppId
 |    )
 |    # #876: a sign-in handed over by the installation page answers first -- nothing is signed in here
 |    $ho = $null
-|    if ($Method -in 'Auto', 'Handoff') { $ho = Get-SISetupHandoff -TenantId $TenantId }
+|    $global:SI_SetupSignInSummary = $null
+|    if ($Method -in 'Auto', 'Handoff') {
+|        try { $ho = Get-SISetupHandoff -TenantId $TenantId -SupportAppId $SupportAppId }
+|        catch { $global:SI_SetupSignInSummary = @{ Source = 'handoff'; State = 'failed'; Accepted = @(); Fallback = @{}; Refused = @{ '(all)' = "$($_.Exception.Message)" } }; throw }
+|    }
 |    if ($Method -eq 'Handoff' -and -not $ho) { throw 'No sign-in was handed over to this PowerShell session (SI_HANDOFF_TOKENS is not set).' }
 |    if ($ho) { $Method = 'Handoff' }
 |    if ($Method -eq 'Auto') { $Method = if (Test-SICloudShell) { 'CloudShell' } else { 'Browser' } }
@@ -9705,12 +9862,32 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |    $st['Exchange'] = $null
 |    $arm = 'https://management.azure.com/'
 |    if ($Method -eq 'Handoff') {
-|        $armTok = $ho.Tokens[$arm]
-|        if ($armTok.ExpiresAt -le [datetime]::UtcNow.AddMinutes($script:SIHandoffMinMinutes)) { throw (Get-SIHandoffExpiredText -Resource $arm) }
-|        $st.Session = @{ Method = 'Handoff'; TenantId = $ho.TenantId; Account = $ho.Account; ObjectId = $ho.ObjectId; IsApp = [bool]$ho.IsApp; AppId = $ho.AppId; RefreshToken = $null; ClientId = $null }
+|        $refused = @{}; foreach ($k in @($ho.Refused.Keys)) { $refused[$k] = [string]$ho.Refused[$k] }
+|        $st.Session = @{ Method = 'Handoff'; TenantId = $ho.TenantId; Account = $ho.Account; ObjectId = $ho.ObjectId; IsApp = [bool]$ho.IsApp; AppId = $ho.AppId; RefreshToken = $null; ClientId = $null; Fallback = @{} }
 |        foreach ($k in @($ho.Tokens.Keys)) { $st.Tokens[$k] = @{ Token = $ho.Tokens[$k].Token; ExpiresAt = $ho.Tokens[$k].ExpiresAt } }
-|        Write-Host ('Using the sign-in handed over by the installation page: {0} {1} (tenant {2}) -- no sign-in here.' -f $(if ($ho.IsApp) { 'the application' } else { 'the account' }), $ho.Account, $ho.TenantId) -ForegroundColor Green
-|        return [pscustomobject]@{ Method = 'Handoff'; TenantId = $ho.TenantId; Account = $ho.Account; ObjectId = $ho.ObjectId; IsApp = [bool]$ho.IsApp }
+|        foreach ($k in @($refused.Keys)) { Write-Host ('The sign-in handed over for {0} is refused: {1}.' -f $k.TrimEnd('/'), $refused[$k]) -ForegroundColor Yellow }
+|        $armTok = $ho.Tokens[$arm]
+|        $armOk = $armTok -and $armTok.ExpiresAt -gt [datetime]::UtcNow.AddMinutes((Get-SIHandoffMinMinutes))
+|        if (-not $armOk) {
+|            if ($ho.IsApp) {
+|                $global:SI_SetupSignInSummary = @{ Source = 'handoff'; State = 'failed'; Accepted = @($ho.Tokens.Keys); Fallback = @{}; Refused = $refused }
+|                $st.Session = $null; $st.Tokens = @{}
+|                if ($armTok) { throw (Get-SIHandoffExpiredText -Resource $arm) }
+|                throw (Get-SIHandoffRefusalText -Handoff $ho -Resource $arm)
+|            }
+|            # a PERSON's hand-over: Azure Resource Manager falls back to SecurityInsight's own sign-in of the same account
+|            $why = if ($armTok) { 'it expires in 5 minutes or less' } elseif ($refused.ContainsKey($arm)) { $refused[$arm] } else { 'it was not handed over' }
+|            try { $null = Invoke-SIHandoffFallbackToken -Resource $arm -Why $why -TimeoutSec $TimeoutSec }
+|            catch {
+|                $global:SI_SetupSignInSummary = @{ Source = 'handoff'; State = 'failed'; Accepted = @($ho.Tokens.Keys); Fallback = @{}; Refused = $refused }
+|                $st.Session = $null; $st.Tokens = @{}
+|                throw
+|            }
+|        }
+|        $s = $st.Session
+|        $global:SI_SetupSignInSummary = @{ Source = 'handoff'; State = 'ok'; Accepted = @($ho.Tokens.Keys | Where-Object { -not $s.Fallback.ContainsKey($_) }); Fallback = $s.Fallback; Refused = $refused }
+|        Write-Host ('Using the sign-in handed over by the installation page: {0} {1} (tenant {2}) -- no sign-in here.' -f $(if ($ho.IsApp) { 'the application' } else { 'the account' }), $s.Account, $s.TenantId) -ForegroundColor Green
+|        return [pscustomobject]@{ Method = 'Handoff'; TenantId = $s.TenantId; Account = $s.Account; ObjectId = $s.ObjectId; IsApp = [bool]$ho.IsApp }
 |    }
 |    if ($Method -eq 'CloudShell') {
 |        $t = Get-SICloudShellToken -Resource $arm
@@ -9736,6 +9913,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |        $st.Session = @{ Method = 'Browser'; TenantId = $tid; Account = (Get-SISignInAccountName $c); ObjectId = $(if ($c) { [string]$c.oid } else { '' }); RefreshToken = [string]$j.refresh_token; ClientId = $ClientId }
 |        $st.Tokens[$arm] = @{ Token = [string]$j.access_token; ExpiresAt = (Get-SITokenExpiry -Response $j) }
 |    }
+|    $global:SI_SetupSignInSummary = @{ Source = $(if ($st.Session.Method -eq 'CloudShell') { 'cloudshell' } else { 'browser' }); State = 'ok'; Accepted = @($arm); Fallback = @{}; Refused = @{} }
 |    Write-Host ('Signed in to Azure as {0} (tenant {1}, {2}).' -f $st.Session.Account, $st.Session.TenantId, $(if ($st.Session.Method -eq 'CloudShell') { 'Azure Cloud Shell' } else { 'browser sign-in' })) -ForegroundColor Green
 |    return [pscustomobject]@{ Method = $st.Session.Method; TenantId = $st.Session.TenantId; Account = $st.Session.Account; ObjectId = $st.Session.ObjectId }
 |}
@@ -9753,16 +9931,30 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |    if (-not ($s -is [hashtable])) { throw 'No one is signed in to Azure in this PowerShell session. Run the same command again to sign in.' }
 |    $res = ($Resource -replace '/\.default$', '').TrimEnd('/') + '/'
 |    if ($s.Method -eq 'Handoff') {
-|        # #876: a handed-over token cannot be renewed here (no refresh token crosses over): one that is about to run out
-|        # stops the step with one plain line, and the install resumes from that step with a fresh hand-over
+|        # #876: a handed-over token cannot be renewed here (no refresh token crosses over). INSTALL-HANDOFF per audience: a
+|        # PERSON's hand-over falls back to SecurityInsight's own sign-in of the same account for an audience whose token is
+|        # missing, refused or about to run out; an APPLICATION's hand-over stops the step with one plain line, and the install
+|        # resumes from that step with a fresh hand-over
 |        $k = Get-SIHandoffResourceKey $res
 |        $hit = $null
 |        foreach ($tk in @($st.Tokens.Keys)) { if ((Get-SIHandoffResourceKey $tk) -eq $k) { $hit = $st.Tokens[$tk]; break } }
-|        if (-not $hit) {
-|            throw ('The sign-in handed over by the installation page holds no token for {0}, which this step needs. Nothing more was changed. Restart the install with a hand-over that includes {0} (the install resumes where it stopped).' -f $k.TrimEnd('/'))
+|        $fresh = $hit -and $hit.ExpiresAt -gt [datetime]::UtcNow.AddMinutes((Get-SIHandoffMinMinutes))
+|        if ($fresh -and -not $ForceRefresh) { return [string]$hit.Token }
+|        if ($fresh -and $ForceRefresh -and -not ($s.Fallback -is [hashtable] -and $s.Fallback.ContainsKey($k))) { return [string]$hit.Token }
+|        if ($s.IsApp) {
+|            if (-not $hit) {
+|                $ho = Get-Variable -Scope Global -Name SI_SetupHandoff -ValueOnly -ErrorAction Ignore
+|                if ($ho -is [hashtable] -and $ho.Refused -is [hashtable] -and $ho.Refused.ContainsKey($k)) { throw (Get-SIHandoffRefusalText -Handoff $ho -Resource $k) }
+|                throw ('The sign-in handed over by the installation page holds no token for {0}, which this step needs. Nothing more was changed. Restart the install with a hand-over that includes {0} (the install resumes where it stopped).' -f $k.TrimEnd('/'))
+|            }
+|            $global:SI_SetupHandoffExpired = $k; throw (Get-SIHandoffExpiredText -Resource $k)
 |        }
-|        if ($hit.ExpiresAt -le [datetime]::UtcNow.AddMinutes($script:SIHandoffMinMinutes)) { $global:SI_SetupHandoffExpired = $k; throw (Get-SIHandoffExpiredText -Resource $k) }
-|        return [string]$hit.Token
+|        # Exchange Online takes only a token of its own client: its own sign-in below (the same account pre-filled)
+|        if (-not (Test-SISignInExchangeResource -Resource $res)) {
+|            $ho = Get-Variable -Scope Global -Name SI_SetupHandoff -ValueOnly -ErrorAction Ignore
+|            $why = if ($hit) { 'it expires in 5 minutes or less' } elseif ($ho -is [hashtable] -and $ho.Refused -is [hashtable] -and $ho.Refused.ContainsKey($k)) { [string]$ho.Refused[$k] } else { 'it was not handed over' }
+|            return [string](Invoke-SIHandoffFallbackToken -Resource $k -Why $why).Token
+|        }
 |    }
 |    if (-not $ForceRefresh -and $st.Tokens.ContainsKey($res) -and $st.Tokens[$res].ExpiresAt -gt [datetime]::UtcNow) { return [string]$st.Tokens[$res].Token }
 |    if ($s.Method -eq 'CloudShell') {
@@ -9789,6 +9981,15 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |        }
 |        $st['Exchange'] = @{ ClientId = $xc; RefreshToken = $(if ($j.refresh_token) { [string]$j.refresh_token } elseif ($x -is [hashtable]) { $x.RefreshToken } else { $null }) }
 |        Assert-SISignInTenant -Token ([string]$j.access_token) -TenantId ([string]$s.TenantId) -Where 'the token for Exchange Online'
+|        # review L-a: during a PERSON's hand-over the Exchange sign-in must be that same person (object id), never another account
+|        if ($s.Method -eq 'Handoff') {
+|            $xcl = ConvertFrom-SISignInJwt ([string]$j.access_token)
+|            $xoid = ([string]$(if ($xcl -and $xcl.PSObject.Properties['oid']) { $xcl.oid } else { '' })).Trim().ToLowerInvariant()
+|            if (-not "$($s.ObjectId)".Trim() -or $xoid -ne ([string]$s.ObjectId).Trim().ToLowerInvariant()) {
+|                $st['Exchange'] = $null
+|                throw ('You signed in for Exchange Online as another account than the one the installation page handed over ({0}) -- refused, nothing was used. Sign in as {0}, or restart the install with a fresh code from the installation page.' -f $(if ($s.Account) { $s.Account } else { 'the same person' }))
+|            }
+|        }
 |        $st.Tokens[$res] = @{ Token = [string]$j.access_token; ExpiresAt = (Get-SITokenExpiry -Response $j) }
 |        return [string]$j.access_token
 |    }
@@ -9805,14 +10006,76 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f679aeea54
 |    return [string]$j.access_token
 |}
 |
+|function Invoke-SIHandoffFallbackToken {
+|    <#
+|        INSTALL-HANDOFF per-audience fallback, a PERSON's hand-over only: -Resource had no usable handed-over token (-Why: the
+|        reason, said once). SecurityInsight signs in ITSELF for it, pinned to the hand-over's tenant and its account: the
+|        refresh token of an earlier fallback, else Azure Cloud Shell, else the browser (authorization code + PKCE, the
+|        account pre-filled). The account must be the SAME person the hand-over named (its object id) -- another account is
+|        refused, nothing is used. The token is kept in memory with the hand-over's; the audience is recorded in
+|        Session.Fallback. Returns @{ Token; ExpiresAt }. Never for an application's hand-over (throws).
+|    #>
+|    param([Parameter(Mandatory)][string]$Resource, [string]$Why = 'it was not handed over', [int]$TimeoutSec = 300)
+|    $st = Get-SISignInState
+|    $s = $st.Session
+|    if (-not ($s -is [hashtable]) -or $s.Method -ne 'Handoff') { throw 'There is no handed-over sign-in to fall back from.' }
+|    if ($s.IsApp) { throw ('A hand-over from an application has no browser sign-in to fall back to ({0}).' -f (Get-SIHandoffResourceKey $Resource).TrimEnd('/')) }
+|    $k = Get-SIHandoffResourceKey $Resource
+|    $tid = [string]$s.TenantId
+|    # review M2: the fallback signs in ONLY the person the hand-over named -- no readable person token = no one to pin to:
+|    # refused, never "whoever signs in"
+|    if (-not "$($s.ObjectId)".Trim()) {
+|        throw ('The sign-in handed over for {0} cannot be used ({1}), and no token of the hand-over names the person who handed it over, so no sign-in here can stand in for it. Nothing more was changed. Restart the install with a fresh code from the installation page.' -f $k.TrimEnd('/'), $Why)
+|    }
+|    $known = $s.Fallback -is [hashtable] -and $s.Fallback.ContainsKey($k)
+|    if (-not $known) { Write-Host ('The sign-in handed over for {0} cannot be used ({1}): signing in here for it, as {2} in tenant {3}.' -f $k.TrimEnd('/'), $Why, $(if ($s.Account) { $s.Account } else { 'the same account' }), $tid) -ForegroundColor Yellow }
+|    $tok = $null; $exp = $null
+|    if ($s.RefreshToken -and $s.ClientId) {
+|        $j = Invoke-SISignInTokenRequest -TenantId $tid -What ('Getting a token for {0}' -f $k) -Form ([ordered]@{
+|            client_id = $s.ClientId; grant_type = 'refresh_token'; refresh_token = $s.RefreshToken; scope = (Get-SISignInScope -Resource $k) + ' offline_access' })
+|        if ($j.refresh_token) { $s.RefreshToken = [string]$j.refresh_token }
+|        $tok = [string]$j.access_token; $exp = Get-SITokenExpiry -Response $j
+|    } elseif (Test-SICloudShell) {
+|        $t = Get-SICloudShellToken -Resource $k
+|        $tok = [string]$t.Token; $exp = $t.ExpiresAt
+|    } else {
+|        if (-not (Test-SISignInInteractive)) {
+|            throw ('The sign-in handed over for {0} cannot be used ({1}), and this PowerShell session cannot open a browser to sign in for it. Run the install in an interactive session or in Azure Cloud Shell, or restart it with a fresh code from the installation page.' -f $k.TrimEnd('/'), $Why)
+|        }
+|        $cid = Get-SISignInClientId
+|        $j = Invoke-SIBrowserCodeSignIn -TenantId $tid -ClientId $cid -Resource $k -LoginHint ([string]$s.Account) -Prompt '' -TimeoutSec $TimeoutSec `
+|                 -What $k.TrimEnd('/') -Title ('Sign in in your browser for {0} -- the hand-over could not be used for it; your account is filled in.' -f $k.TrimEnd('/')) -FailText ('The sign-in for {0}' -f $k.TrimEnd('/'))
+|        $s.RefreshToken = [string]$j.refresh_token; $s.ClientId = $cid
+|        $tok = [string]$j.access_token; $exp = Get-SITokenExpiry -Response $j
+|    }
+|    Assert-SISignInTenant -Token $tok -TenantId $tid -Where ('the sign-in for ' + $k.TrimEnd('/'))
+|    $c = ConvertFrom-SISignInJwt $tok
+|    $oid = ([string]$(if ($c -and $c.PSObject.Properties['oid']) { $c.oid } else { '' })).Trim().ToLowerInvariant()
+|    if ($oid -ne ([string]$s.ObjectId).Trim().ToLowerInvariant()) {
+|        $s.RefreshToken = $null; $s.ClientId = $null
+|        throw ('You signed in for {0} as another account than the one the installation page handed over ({1}) -- refused, nothing was used. Sign in as {1}, or restart the install with a fresh code from the installation page.' -f $k.TrimEnd('/'), $(if ($s.Account) { $s.Account } else { 'the same person' }))
+|    }
+|    if (-not ($s.Fallback -is [hashtable])) { $s.Fallback = @{} }
+|    $s.Fallback[$k] = $Why
+|    $st.Tokens[$k] = @{ Token = $tok; ExpiresAt = $exp }
+|    @{ Token = $tok; ExpiresAt = $exp }
+|}
+|
+|function Clear-SISetupHandoff {
+|    <# Review M1: the hand-over held in memory ($global:SI_SetupHandoff, the remembered Support app id, the expired mark) is
+|       dropped -- by Disconnect-SISetupUser and when the installer returns. Never throws. #>
+|    foreach ($n in 'SI_SetupHandoff', 'SI_SetupHandoffSupportAppId', 'SI_SetupHandoffExpired', 'SI_SetupSignInSummary') { Remove-Variable -Scope Global -Name $n -ErrorAction SilentlyContinue }
+|}
+|
 |function Disconnect-SISetupUser {
 |    $st = Get-SISignInState
 |    $st.Session = $null
 |    $st.Tokens = @{}
 |    $st['Exchange'] = $null
+|    Clear-SISetupHandoff
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a93415711e2a6ff22b46075c485125a1f3e7d8f7240f7d479005b0a0ed3fa6'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '369b5077536c38b49b7555c4bf69bdc805733873ecbf9d67d1393881c51ed44a'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- UPDATES FROM INVARDIA (#240). The client side of Invardia's frozen update contract v1 (owner
@@ -10697,7 +10960,10 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |                # (templates) the fingerprint of a release's template change that waits for an Admin while its code rolled ('' = none)
 |                pendingFingerprint = ''
 |                # (code) #1406: the version an update stopped part-way is finished for, and how many runs tried it ('' = none)
-|                resumeVersion = ''; resumeTries = '' }
+|                resumeVersion = ''; resumeTries = ''
+|                # (code) #1677 (ROLLBACK-MARK-1): the version a SIGNED rollback took this install back FROM, written with
+|                # appliedVersion in the same save ('' = the applied release was no rollback)
+|                rolledBackFrom = '' }
 |}
 |
 |function ConvertTo-SIInvardiaUtc {
@@ -10858,7 +11124,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |        recorded -- EXCEPT the end of a wave: the ring's own manifest (no wave) naming the wave's version or a later one
 |        under a lower sequence puts the install back on its ring's sequence (the wave is over for it).
 |    #>
-|    param([Parameter(Mandatory)][System.Collections.IDictionary]$State, [Parameter(Mandatory)]$Result, [Parameter(Mandatory)][datetime]$NowUtc)
+|    param([Parameter(Mandatory)][System.Collections.IDictionary]$State, [Parameter(Mandatory)]$Result, [Parameter(Mandatory)][datetime]$NowUtc,
+|          # #1677: the version a signed rollback took the install back from (bound only by the rollback apply)
+|          [AllowEmptyString()][string]$RolledBackFrom = '')
 |    $k = $State[$Result.Kind]
 |    $wave = if ($Result.PSObject.Properties['Wave']) { "$($Result.Wave)".Trim() } else { '' }
 |    if ([long]$Result.Sequence -lt [long]$k.appliedSequence) {
@@ -10866,6 +11134,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |                    (Compare-SIInvardiaVersion ([string]$Result.Version) ([string]$k.appliedVersion)) -ge 0)
 |        if (-not $waveEnd) { return }
 |    }
+|    # #1677: a rollback apply writes where it came from; another release clears it; the same release again keeps it
+|    $sameRel = ("$($k.appliedVersion)" -ceq [string]$Result.Version)
+|    if ($k.Contains('rolledBackFrom')) { $k.rolledBackFrom = $(if ($PSBoundParameters.ContainsKey('RolledBackFrom')) { "$RolledBackFrom".Trim() } elseif ($sameRel) { [string]$k.rolledBackFrom } else { '' }) }
 |    $k.appliedSequence = [long]$Result.Sequence; $k.appliedVersion = [string]$Result.Version
 |    $k.appliedRing = $(if ($null -ne $Result.Ring) { [int]$Result.Ring } else { $null }); $k.appliedUtc = $NowUtc; $k.hold = ''
 |    $k.appliedWave = $wave
@@ -11281,8 +11552,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |            a [datetime] is taken only when its kind is Utc), not in the future (more than 5 minutes after -Now), and not
 |            before -NotBefore (the reviewed commit's commit time, when the caller knows it: a review older than the commit
 |            it names did not review it);
-|          * every commit 40 hex and the commit the testGate names (-Commit, 7-40 hex: the same commit, one may be the short
-|            form) -- a review of another tree never proves this one; all entries name the same commit;
+|          * every commit 40 hex and EXACTLY the commit the testGate names (-Commit, 40 hex; BUILD-COMMIT-1: never a prefix or a
+|            short form) -- a review of another tree never proves this one; all entries name the same commit;
 |          * findings given, each an exact JSON whole number >= 0 (never text: "3" is refused), and raised = agreedRight + agreedWrong (owner: every finding was agreed
 |            right -- fixed before the merge -- or wrong -- reason recorded -- by both agents and the author; no agreement = FAIL).
 |    #>
@@ -11308,7 +11579,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |    $bad = New-Object System.Collections.Generic.List[string]
 |    if ($list.Count -lt [int]$s.Min) { throw ('reviews refused: {0} given -- a ring call needs at least {1} independent reviewer verdicts on the release commit (TWO-AGENT-CHECK-1)' -f $list.Count, $s.Min) }
 |    $tc = "$Commit".Trim().ToLowerInvariant()
-|    if ($tc -notmatch '^[0-9a-f]{7,40}$') { $bad.Add('the testGate names no commit to match the reviews to') }
+|    if ($tc -notmatch '^[0-9a-f]{40}$') { $bad.Add('the testGate names no full 40-hex commit to match the reviews to (BUILD-COMMIT-1)') }
 |    $seen = @{}; $commits = @{}
 |    $out = New-Object System.Collections.Generic.List[object]
 |    for ($i = 0; $i -lt $list.Count; $i++) {
@@ -11339,7 +11610,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |        elseif ($atUtc -gt $Now.ToUniversalTime().AddMinutes([Math]::Abs($SkewMinutes))) { $bad.Add(('review {0}: at {1} is in the future' -f $n, $at)) }
 |        elseif ($null -ne $NotBefore -and $atUtc -lt ([datetime]$NotBefore).ToUniversalTime()) { $bad.Add(('review {0}: at {1} is before the reviewed commit was made ({2:yyyy-MM-ddTHH:mm:ssZ}) -- it did not review that commit' -f $n, $at, ([datetime]$NotBefore).ToUniversalTime())) }
 |        if ($ec -notmatch '^[0-9a-f]{40}$') { $bad.Add(('review {0}: commit (40 hex, the release commit)' -f $n)) }
-|        elseif ($tc -match '^[0-9a-f]{7,40}$' -and -not ($ec.StartsWith($tc) -or $tc.StartsWith($ec))) { $bad.Add(('review {0}: reviewed {1}, the testGate (the release commit) is {2} -- the reviewed tree is not the released tree' -f $n, $ec, $tc)) }
+|        elseif ($tc -match '^[0-9a-f]{40}$' -and $ec -cne $tc) { $bad.Add(('review {0}: reviewed {1}, the testGate (the release commit) is {2} -- the reviewed tree is not the released tree' -f $n, $ec, $tc)) }
 |        else { $commits[$ec] = $true }
 |        $x = [ordered]@{}
 |        $x[$s.Agent] = $agent; $x[$s.Verdict] = $verdict; $x[$s.At] = $at; $x[$s.Commit] = $ec
@@ -11371,7 +11642,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |        PURE (TWO-AGENT-CHECK-1, SI #1404). The testGate (ConvertTo-SIRingTestGate shape) with the reviewer verdicts and the
 |        findings put INSIDE it (Get-SIRingReviewsShape) -- -Reviews: JSON text / object { reviews, findings } / an array (with
 |        -Findings). Checked against the testGate's commit (ConvertTo-SIRingReviews); THROWS on a refusal. When the testGate
-|        names its commit in short form, it takes the full 40-hex commit the reviews name (Invardia compares them as equal).
+|        names its commit in short form, the reviews are refused (BUILD-COMMIT-1: exact 40-hex equality, never a prefix -- a plan
+|        shows exactly what a send would refuse).
 |        -Reviews $null: the testGate as it is.
 |    #>
 |    param([Parameter(Mandatory)][AllowNull()]$TestGate, [AllowNull()]$Reviews, [AllowNull()]$Findings = $null, [AllowNull()][Nullable[datetime]]$NotBefore = $null)
@@ -11379,8 +11651,6 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |    if ($null -eq $Reviews -or ($Reviews -is [string] -and -not "$Reviews".Trim())) { return $tg }
 |    $s = Get-SIRingReviewsShape
 |    $rv = ConvertTo-SIRingReviews -Reviews $Reviews -Findings $Findings -Commit $tg.commit -NotBefore $NotBefore
-|    $full = "$(@($rv[$s.Reviews])[0][$s.Commit])"
-|    if ($full -match '^[0-9a-f]{40}$') { $tg.commit = $full }
 |    $tg[$s.Reviews] = $rv[$s.Reviews]; $tg[$s.Findings] = $rv[$s.Findings]
 |    $tg
 |}
@@ -11402,7 +11672,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |        -TestGate (framework RING-GATE-PROOF, #1186): the green quick-gate run on exactly the release commit
 |        (ConvertTo-SIRingTestGate shape; setup\_shared\SI-ReleaseGateProof.ps1 decides it). A request that will be SENT (it
 |        carries -AccessToken) without one is refused here -- no ring call ever leaves without its proof; a plan (no token)
-|        shows the body without it.
+|        shows the body without it. BUILD-COMMIT-1: a request that will be SENT whose testGate.commit is not 40 hex is refused.
 |        -Reviews (+ -Findings) (framework TWO-AGENT-CHECK-1, #1404): testGate.reviews [{ agent, verdict, at, commit }] and
 |        testGate.findings { raised, agreedRight, agreedWrong } (Get-SIRingReviewsShape) -- the /check dry run carries the same
 |        body (New-SIInvardiaRingCheckRequest builds it from the same arguments).
@@ -11446,6 +11716,14 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '05a934
 |    if ($hasReviews -and $null -eq $TestGate) { throw 'refused: reviews go INSIDE testGate (TWO-AGENT-CHECK-1) -- a ring call with reviews needs its testGate' }
 |    # SI #1207 (framework PRO-COMMUNITY-SAME): a Community version goes to rings 0-3, the same rings as Pro
 |    if ($AccessToken -and $null -eq $TestGate) { throw ("refused: the ring {0} call carries no testGate -- a ring call is sent only with the green quick-gate run on exactly the release commit (RING-GATE-PROOF)" -f $Ring) }
+|    # BUILD-COMMIT-1 (framework; APPROVAL-STEPS-1 point 1): a ring call that will be SENT -- every kind, rings 0-3, its /check
+|    # dry run, an image-only call and a roll-back alike -- names its release commit in full (40 hex), as the caller gave it.
+|    # A short commit is never sent and never filled in from a prefix (not even from the reviews). A plan (no token) still
+|    # shows the body. ConvertTo-SIRingTestGate keeps Invardia's own 7-40 shape (its 422 rule); this is SI's stricter one.
+|    if ($AccessToken) {
+|        $sentCommit = "$((ConvertTo-SIRingTestGate -TestGate $TestGate).commit)"
+|        if ($sentCommit -notmatch '^[0-9a-f]{40}$') { throw ("refused: the ring {0} call's testGate.commit '{1}' is not a full 40-hex commit -- a ring call names its release commit in full, never a short one (BUILD-COMMIT-1)" -f $Ring, $sentCommit) }
+|    }
 |    $base = Get-SIInvardiaUpdateBaseUrl -BaseUrl $BaseUrl
 |    $b = [ordered]@{ version = $Version.Trim() }
 |    if ($Tag) { $b['tag'] = $Tag }
@@ -12477,10 +12755,12 @@ function Connect-SILauncherAzure {
         (it reuses a sign-in of the same tenant) -- the admin signs in once. Returns @{ TenantId; Account; Token } (Token =
         an access token for Azure Resource Manager, the one Invardia's Pro package route accepts).
     #>
-    param([string]$TenantId, [string]$SubscriptionId)
+    param([string]$TenantId, [string]$SubscriptionId, [string]$SupportAppId)
     $ca = @{ ErrorAction = 'Stop' }
     if ("$TenantId".Trim()) { $ca['TenantId'] = "$TenantId".Trim() }
     if ("$SubscriptionId".Trim()) { $ca['SubscriptionId'] = "$SubscriptionId".Trim() }
+    # framework INSTALL-HANDOFF: a handed-over APPLICATION token is taken only from the install's Invardia Support app
+    if ("$SupportAppId".Trim()) { $ca['SupportAppId'] = @("$SupportAppId".Trim()) }
     $ctx = Connect-SISetupAzure @ca
     $tok = [string](Get-SIAzureToken -Audience Arm)
     $tid = ''; $acct = ''
@@ -12523,10 +12803,56 @@ function Test-SILauncherPackage {
     [pscustomobject]@{ Ok = $true; Reason = ''; Manifest = $m; Version = "$($m.version)".Trim(); DownloadUrl = $dl; Sequence = $chk.Sequence; Kind = $Kind }
 }
 
+function Get-SILauncherSavedSupportAppId {
+    <#
+        Framework INSTALL-HANDOFF (review N2): on -Resume the launcher is the FIRST reader of the hand-over, but -Resume alone
+        does not name -SupportAppId -- it is in the install's saved answers (the state folder's config.json, written by the
+        first run: Resolve-SIInstallDirectConfig). Returns that supportAppId (a GUID) or ''. Never throws.
+    #>
+    param([string]$StatePath, [string]$InstallId = 'securityinsight')
+    try {
+        $dir = if ("$StatePath".Trim()) { "$StatePath".Trim() } else {
+            $h = if ($HOME) { $HOME } else { [Environment]::GetFolderPath('UserProfile') }
+            [IO.Path]::Combine($h, 'clouddrive', 'invardia', $(if ("$InstallId".Trim()) { "$InstallId".Trim() } else { 'securityinsight' }))
+        }
+        $p = [IO.Path]::Combine($dir, 'config.json')
+        if (-not [IO.File]::Exists($p)) { return '' }
+        $c = [IO.File]::ReadAllText($p) | ConvertFrom-Json
+        $v = if ($c -and $c.PSObject.Properties['supportAppId']) { "$($c.supportAppId)".Trim() } else { '' }
+        if ($v -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return $v.ToLowerInvariant() }
+    } catch { }
+    ''
+}
+
+function Clear-SILauncherHandoff {
+    <#
+        Framework INSTALL-HANDOFF (review M1 / LOW 3): the hand-over never outlives the launcher -- whatever way it ends (the
+        installer returned, a refusal, a download or check failure): SI_HANDOFF_TOKENS is removed if it is still set, a
+        sign-in made FROM the hand-over is ended (its tokens and any fallback refresh token), and the held hand-over and its
+        Support app id are dropped. Any other sign-in (a person's own browser or Cloud Shell sign-in) is kept. Never throws.
+    #>
+    try { [Environment]::SetEnvironmentVariable('SI_HANDOFF_TOKENS', $null); Remove-Item -Path 'env:SI_HANDOFF_TOKENS' -ErrorAction SilentlyContinue } catch { }
+    try {
+        # read the state as it is (Get-SISignInState would MAKE an empty one when there is none)
+        $sst = Get-Variable -Scope Global -Name SI_SetupSignInState -ValueOnly -ErrorAction Ignore
+        if ($sst -is [hashtable]) {
+            $hs = $sst['Session']
+            if ($hs -is [hashtable] -and [string]$hs.Method -eq 'Handoff') {
+                if (Get-Command -Name Disconnect-SISetupAzure -ErrorAction SilentlyContinue) { Disconnect-SISetupAzure } else { Disconnect-SISetupUser }
+                Remove-Variable -Scope Global -Name SI_SetupSignInState -ErrorAction SilentlyContinue
+            }
+        }
+    } catch { }
+    try { if (Get-Command -Name Clear-SISetupHandoff -ErrorAction SilentlyContinue) { Clear-SISetupHandoff } } catch { }
+}
+
 $code = 0
 $dir = ''
 $codeDir = ''
 $script:SILauncherRecordedRing = $null   # 3.1.83: the ring Invardia answered on record (Pro, no -UpdateRing)
+# review N2: on -Resume the Support app id comes from the saved answers -- BEFORE the hand-over is read (the sign-in below)
+if ($Resume -and -not "$SupportAppId".Trim()) { $SupportAppId = Get-SILauncherSavedSupportAppId -StatePath $StatePath -InstallId $InstallId }
+try {
 do {
     # ---- -ViaSupportApp needs the support session for THIS tenant: refused before anything is downloaded ----
     if ($ViaSupportApp) {
@@ -12603,9 +12929,9 @@ do {
         # ---- 1. sign in (once: the installer takes this sign-in over) ----
         Write-Host ('Step 1 of {0}: signing in to Azure{1} -- the installer uses this sign-in, so you sign in once' -f $steps, $(if ("$TenantId".Trim()) { ' (tenant {0})' -f "$TenantId".Trim() } else { '' }))
         $signIn = $seam['SignIn']
-        if (-not $signIn) { $signIn = { param([string]$T, [string]$S) Connect-SILauncherAzure -TenantId $T -SubscriptionId $S } }
+        if (-not $signIn) { $signIn = { param([string]$T, [string]$S, [string]$A) Connect-SILauncherAzure -TenantId $T -SubscriptionId $S -SupportAppId $A } }
         $who = $null; $signInWhy = ''
-        try { $who = & $signIn "$TenantId".Trim() "$SubscriptionId".Trim() } catch { $signInWhy = "$($_.Exception.Message)" }
+        try { $who = & $signIn "$TenantId".Trim() "$SubscriptionId".Trim() "$SupportAppId".Trim() } catch { $signInWhy = "$($_.Exception.Message)" }
         if (-not $who -or -not "$($who.Token)".Trim()) {
             Write-Host ('The Azure sign-in did not complete{0}. Nothing was downloaded or installed. Run the same command again and complete the sign-in (in Azure Cloud Shell it is automatic; on a workstation a browser window opens).' -f $(if ($signInWhy) { ': ' + $signInWhy } else { '' })) -ForegroundColor Red
             $code = 3; break
@@ -12735,6 +13061,10 @@ do {
         if ($code -ne 0) { Write-Host '  The same command with -Resume continues from here.' -ForegroundColor Yellow }
     }
 } while ($false)
+} finally {
+    # framework INSTALL-HANDOFF: the hand-over and a sign-in made from it end with the launcher, however it ends
+    Clear-SILauncherHandoff
+}
 # the code the Pro copy wrote out for itself is not left behind (the installer runs from its own package)
 if ("$codeDir".Trim() -and [IO.Directory]::Exists($codeDir)) { try { [IO.Directory]::Delete($codeDir, $true) } catch { } }
 $global:LASTEXITCODE = $code

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SecurityInsight Pro: installs the Invardia Support app's JUST-IN-TIME database grant on an EXISTING install -- the one
@@ -48,8 +47,11 @@
     level. The proof that follows (docs\TESTS.md, "#1021 live proof"): a JIT open with the heartbeat job disabled, a real
     sign-in as the Support app at its level, the close, the real sign-in again (read only).
 
+
+.LINK
+    https://invardia.com/docs/si/scripts/Install-SISupportGrantProcedure/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_.()-]{1,90}$')][string]$ResourceGroup,
     [Parameter(Mandatory)][string]$Server,
@@ -69,6 +71,12 @@ param(
     # TEST SEAM: the support grant's open / close (the Support session's Open- / Close-InvardiaSupportGrant)
     [System.Collections.IDictionary]$SupportGrant
 )
+#Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Install-SISupportGrantProcedure' -Quiet:([bool]$Arm)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 
 $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
@@ -211,3 +219,4 @@ if (-not $Apply) { Write-Host 'PLAN only -- nothing was changed. Re-run with -Ap
 elseif ($result.Ok) { Write-Host 'PASS: the support grant is in place; nothing of today''s access was removed. Next: the live proof (a JIT open with the heartbeat disabled, a real sign-in, the close).' -ForegroundColor Green }
 else { Write-Host 'NOT COMPLETE: see the lines above; nothing of today''s access was removed.' -ForegroundColor Yellow }
 if ($PassThru) { [pscustomobject]$result } elseif (-not $result.Ok) { exit 1 }
+} finally { Stop-SIScriptRun -Run $siRun }

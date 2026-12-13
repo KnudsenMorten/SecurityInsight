@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Unattended Setup for SecurityInsight v2.2 -- no browser, no GUI, no operator interaction.
@@ -102,8 +101,11 @@
 .NOTES
     Status: v2.2.151 -- new in this release.
     Developed by Morten Knudsen, Microsoft MVP | https://mortenknudsen.net
+
+.LINK
+    https://invardia.com/docs/si/scripts/Setup-SecurityInsight-Unattended/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter()] [string]$ConfigPath,
     [Parameter()] [ValidateSet('Internal','Community')] [string]$Flavour,
@@ -124,6 +126,7 @@ param(
     # rewrite-with-backup behaviour (re-onboarding, tenant migration, etc.).
     [Parameter()] [switch]$ForceConfigOverwrite
 )
+#Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
 
 # SI #547 / framework section 12.7: "<Script> version <v> - documentation: <link>" first, and a transcript of the run
 . ([IO.Path]::Combine($PSScriptRoot, 'setup', '_shared', 'SI-ScriptRun.ps1'))
@@ -305,6 +308,17 @@ _Info ("subscription : {0}" -f $cfg.Sub.SubscriptionId)
 _Info ("location     : {0}" -f $cfg.Sub.Location)
 _Info ("RG / WS / DCE / Storage : {0} / {1} / {2} / {3}" -f $cfg.Resources.ResourceGroupName, $cfg.Resources.WorkspaceName, $cfg.Resources.DceName, $cfg.Resources.StorageAccountName)
 Write-Host ""
+# SCRIPT-DOC-1: -WhatIf = the plan -- the settings resolved above and the phases a run would make; no sign-in, nothing written
+if ($WhatIfPreference) {
+    _Banner 'PLAN (-WhatIf): nothing is signed in to, created or written'
+    _Info ('Phase 1 sign-in identity : {0}' -f $(if ($SkipPhase1) { 'skipped (-SkipPhase1): resolved from the config' } else { 'would be made or found, and granted' }))
+    _Info 'Phase 2 infrastructure   : would make or check the resource group, Log Analytics workspace, data collection endpoint and rule, storage account and their roles'
+    _Info ('Phase 2.5 licence        : {0}' -f $(if ("$(_CfgValue $cfg.Licence 'Path')".Trim()) { 'would put the licence into the Key Vault' } else { 'skipped (no Licence.Path)' }))
+    _Info 'Phase 3 config file      : would write config\SecurityInsight.custom.ps1'
+    _Info ('Phase 4 Entra diagnostic : {0}' -f $(if ([bool](_CfgValue $cfg.EntraDiag 'Enabled')) { 'would be set' } else { 'skipped (EntraDiag.Enabled=false)' }))
+    _Info ('Phase 5 container        : {0}' -f $(if ([bool](_CfgValue $cfg.Container 'Enabled')) { 'would be made or updated' } else { 'skipped (Container.Enabled=false)' }))
+    return
+}
 
 # ----------- Community flavour: auth (reuse existing context if present, else browser) -----------
 if ($cfg.Flavour -eq 'Community') {

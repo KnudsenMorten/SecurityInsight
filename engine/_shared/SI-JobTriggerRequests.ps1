@@ -29,12 +29,17 @@ function Get-SIJobTriggerRecordSql {
     'UPDATE cfg.JobTriggerRequest SET AppliedUtc = SYSUTCDATETIME(), Outcome = @Outcome, Detail = @Detail WHERE RequestId = @Id AND AppliedUtc IS NULL'
 }
 
+# #1672: the engine acts only on its own jobs (engine\_shared\SI-EngineJobScope.ps1) -- loaded at this file's scope
+if (-not (Get-Command -Name Test-SIEngineJobInScope -ErrorAction SilentlyContinue)) { $__sijs = Join-Path $PSScriptRoot 'SI-EngineJobScope.ps1'; if (Test-Path -LiteralPath $__sijs) { . $__sijs } }
+
 function Get-SIJobTriggerDecision {
     <#
         PURE. Is request -Request (RequestId, JobName, Action, Cron, AgeMinutes) one this runner may apply? -Installed: the
         install's job names (ARM, the runner's resource group). @{ Ok; Outcome = '' | refused | expired; Why }.
     #>
-    param([Parameter(Mandatory)]$Request, [AllowEmptyCollection()][string[]]$Installed = @(), [int]$MaxAgeHours = $script:SIJobTriggerMaxAgeHours)
+    param([Parameter(Mandatory)]$Request, [AllowEmptyCollection()][string[]]$Installed = @(), [int]$MaxAgeHours = $script:SIJobTriggerMaxAgeHours,
+          # #1672: Get-SIEngineJobScope's answer -- a job that is neither the engine's own nor kept for now is refused; none = as before
+          $Scope = $null)
     $job = [string]$Request.JobName; $act = [string]$Request.Action; $cron = [string]$Request.Cron
     $age = 0; [void][int]::TryParse([string]$Request.AgeMinutes, [ref]$age)
     if ($age -gt ($MaxAgeHours * 60)) { return @{ Ok = $false; Outcome = 'expired'; Why = ('asked {0} h ago -- older than {1} h, not applied late; ask again on Operations > Jobs' -f [Math]::Floor($age / 60), $MaxAgeHours) } }
@@ -42,6 +47,7 @@ function Get-SIJobTriggerDecision {
     if (@($Installed) -notcontains $job) { return @{ Ok = $false; Outcome = 'refused'; Why = ('{0} is not one of this install''s jobs' -f $job) } }
     # #1637: caj-si-support-query is started by its own queue only -- no trigger change ever applies to it
     if ($job -eq 'caj-si-support-query') { return @{ Ok = $false; Outcome = 'refused'; Why = 'caj-si-support-query is started by its own queue only -- its trigger is never changed' } }
+    if ($null -ne $Scope -and (Get-Command -Name Test-SIEngineJobInScope -ErrorAction SilentlyContinue)) { $sc = Test-SIEngineJobInScope -Job $job -Scope $Scope; if (-not $sc.Ok) { return @{ Ok = $false; Outcome = 'refused'; Why = $sc.Why } } }
     if ($act -notin 'to-manual', 'to-schedule') { return @{ Ok = $false; Outcome = 'refused'; Why = ('{0} is not a trigger change' -f $act) } }
     if ($cron -and $cron -notmatch '^[0-9*/,\-]{1,40}( [0-9*/,\-]{1,40}){4}$') { return @{ Ok = $false; Outcome = 'refused'; Why = ('''{0}'' is not a 5-field cron expression' -f $cron) } }
     @{ Ok = $true; Outcome = ''; Why = '' }
@@ -67,7 +73,9 @@ function Invoke-SIJobTriggerRequests {
         results (@{ RequestId; Job; Outcome; Detail }).
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$Base,
-          [AllowEmptyCollection()][string[]]$Installed = @(), [scriptblock]$Log, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+          [AllowEmptyCollection()][string[]]$Installed = @(), [scriptblock]$Log, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
+          # #1672: the runner's own job (it runs as the engine identity) -- the jobs that carry exactly its identity are the engine's own
+          [string]$OwnJob = 'caj-si-flow')
     if (-not $Log) { $Log = { param($l, $m) } }
     $out = New-Object System.Collections.Generic.List[object]
     $rows = @()
@@ -77,11 +85,25 @@ function Invoke-SIJobTriggerRequests {
         & $Log 'INFO' ('job trigger requests: not read ({0})' -f (([string]$_.Exception.Message) -split "`n")[0])
         return @()
     }
+    # #1672: the engine's job scope, read ONCE and only when a request would be applied (a refused or expired request makes no
+    # ARM call at all) -- a list that cannot be read in full refuses nothing (as before)
+    $scope = $null; $scopeRead = $false
     foreach ($r in $rows) {
         $get = { param($n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
         $req = [pscustomobject]@{ RequestId = & $get 'RequestId'; JobName = [string](& $get 'JobName'); Action = [string](& $get 'Action'); Cron = [string](& $get 'Cron')
                                   RequestedBy = [string](& $get 'RequestedBy'); AgeMinutes = & $get 'AgeMinutes' }
-        $d = Get-SIJobTriggerDecision -Request $req -Installed $Installed
+        $d = Get-SIJobTriggerDecision -Request $req -Installed $Installed -Scope $scope
+        if ($d.Ok -and -not $scopeRead) {
+            $scopeRead = $true
+            try {
+                $lst = & $Arm 'GET' $Base.TrimEnd('/') $null
+                if ($lst -and -not "$(Get-SIEngineJobField $lst 'nextLink')".Trim() -and (Get-Command -Name Get-SIEngineJobScope -ErrorAction SilentlyContinue)) {
+                    $scope = Get-SIEngineJobScope -Jobs @(Get-SIEngineJobField $lst 'value') -OwnJob $OwnJob
+                    if (-not $scope.Ok) { & $Log 'INFO' ('job trigger requests: the engine''s own jobs are not known ({0}) -- every install job is taken as before' -f $scope.Why); $scope = $null }
+                }
+            } catch { $scope = $null }
+            if ($null -ne $scope) { $d = Get-SIJobTriggerDecision -Request $req -Installed $Installed -Scope $scope }
+        }
         $outcome = $d.Outcome; $detail = $d.Why
         if ($d.Ok) {
             try {

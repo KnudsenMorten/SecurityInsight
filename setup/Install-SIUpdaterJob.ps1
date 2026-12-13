@@ -405,6 +405,18 @@ Step '3b. The image check (every 15 minutes)'
 $icArm = { param([string]$Method, [string]$Path, $Body) Invoke-SIArm -Method $Method -Path $Path -ApiVersion (Get-SIImageCheckJobNames).AppApi -Body $Body -AllowNotFound:($Method -eq 'GET') }
 $ic = Invoke-SIImageCheckJobEnsure -Arm $icArm -SubscriptionId $sub -ResourceGroup $ResourceGroupName -UpdaterJob $JobName
 if ($ic.Ok) { Info $ic.Reason } else { Write-Warning $ic.Reason }
+# d9d532f5 (framework RIGHTS-1 7b): THE QUEUE START -- caj-si-updater-wake (the updater's own image and command, started by
+# the queues si-wake-updater / si-wake-image-check / si-wake-dbinit as the updater identity), the engine's ONE right on them
+# (Sender), the receiver's Processor + Reader, and the engine's account-wide queue roles narrowed so they never reach a wake
+# queue or si-support-query (setup\_shared\SI-UpdaterWakeSetup.ps1), read back. Every update keeps it so. Needs caj-si-flow
+# (made by Bootstrap): a first install without it gets it from its first update.
+Step '3c. The queue start of the updater, the image check and dbinit'
+. (Join-Path $PSScriptRoot '_shared/SI-UpdaterWakeSetup.ps1')
+$wkArm = { param([string]$Method, [string]$Path, $Body) Invoke-SIArm -Method $Method -Path $Path -ApiVersion '2025-07-01' -Body $Body -AllowNotFound:($Method -eq 'GET') }
+# -GrantReceiver: THIS script runs as the installing person (never as the updater), so it gives the receiver's two queue roles
+# here; at an existing install Invardia's Support app gives them (task 3d3bea20) -- the updater only reads them back
+$wk = Invoke-SIUpdaterWakeConverge -Arm $wkArm -SubscriptionId $sub -ResourceGroup $ResourceGroupName -UpdaterJob $JobName -GrantReceiver
+foreach ($l in @($wk.Lines)) { if ($l.Level -eq 'warn') { Write-Warning $l.Text } else { Info $l.Text } }
 # #352: the updater applies the release's database schema + grants before it rolls code -- its identity needs the rights
 if ($ProSqlServer -and $ProSqlDatabase) {
     Step '4. The updater''s rights on the Pro database'

@@ -92,11 +92,68 @@ try {
 # (RELEASE-KPI-GATE-1) reads "Findings intact" from Security.domains[] right after it.
 $extraWhy = "$([Environment]::GetEnvironmentVariable('SI_HEARTBEAT_EXTRA'))".Trim().ToLowerInvariant()
 $extra = ($extraWhy -in @('support-access', 'run-start', 'run-end', 'findings-stored'))
+# HB-EDGE-1 cap (framework HEARTBEAT-FIELDS, 2026-12-08): at most ONE edge heartbeat per 15 min per install
+# (engine\_shared\SI-HeartbeatEdgeCap.ps1, row cfg.InstallState 'HeartbeatEdge'). No database = every edge goes, as before.
+$edgeGate = $null; $edgeRunId = ''
+try { if (-not (Get-Command -Name Request-SIHeartbeatEdge -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-HeartbeatEdgeCap.ps1') } } catch { }
+if ($proInvoke -and $extraWhy -in @('run-start', 'run-end', 'findings-stored') -and (Get-Command -Name Request-SIHeartbeatEdge -ErrorAction SilentlyContinue)) {
+    # the run the runner named (SI_HEARTBEAT_RUNID); an older runner names none -- then the newest run record's
+    $edgeRunId = ConvertTo-SIHeartbeatEdgeRunId ([Environment]::GetEnvironmentVariable('SI_HEARTBEAT_RUNID'))
+    if (-not $edgeRunId -and $runStore) { try { $edgeLast = $runStore.Load(); if ($edgeLast) { $edgeRunId = ConvertTo-SIHeartbeatEdgeRunId ([string]$edgeLast.FlowRunId) } } catch { $edgeRunId = '' } }
+    $edgeGate = Request-SIHeartbeatEdge -Invoke $proInvoke -Edge $extraWhy -NowUtc ([datetime]::UtcNow) -RunId $edgeRunId
+    if (-not $edgeGate.Send) {
+        & $say 'INFO' ('Invardia support link: {0}' -f $edgeGate.Line)
+        # its own edge just owed (recorded in the row BEFORE the wait) and due soon: this execution waits for it (run-end first,
+        # within one cap window) -- at most 10 minutes and never past its own run limit (what it used so far counts; N1)
+        $edgeWait = Get-SIHeartbeatEdgeWaitSeconds -Gate $edgeGate -Edge $extraWhy -RunId $edgeRunId -NowUtc ([datetime]::UtcNow) -ElapsedSeconds ([datetime]::UtcNow - $script:SITickStartedUtc).TotalSeconds
+        if ($edgeWait -le 0) { exit 0 }
+        & $say 'INFO' ('Invardia support link: the {0} heartbeat waits {1} s for its slot' -f $extraWhy, $edgeWait)
+        Start-Sleep -Seconds $edgeWait
+        # N2: carried or sent meanwhile (a regular tick, another claim) = nothing more to send
+        if (-not (Test-SIHeartbeatEdgeOwedStill -Read (Read-SIHeartbeatEdgeRecord -Invoke $proInvoke) -Edge $extraWhy -RunId $edgeRunId)) {
+            & $say 'INFO' ('Invardia support link: the owed {0} heartbeat went meanwhile -- not sent again' -f $extraWhy); exit 0
+        }
+        $edgeGate = Request-SIHeartbeatEdge -Invoke $proInvoke -Edge $extraWhy -NowUtc ([datetime]::UtcNow) -RunId $edgeRunId
+        if (-not $edgeGate.Send) { & $say 'INFO' ('Invardia support link: {0}' -f $edgeGate.Line); exit 0 }
+    }
+}
+# HB-EDGE-1: when this tick's heartbeat is BUILT (an owed edge raised before it is not carried by it)
+$tickBuiltUtc = [datetime]::UtcNow
 $r = Send-SIHeartbeatTick -RunStore $runStore -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra:$extra -ExtraReason $(if ($extra) { $extraWhy } else { '' })
 # ONE plain line per tick (live 2026-10-16: a tick that sent nothing must never be silent): what happened, the endpoint's
 # host, the mode, Invardia's answer or the error, and which optional fields rode along (Get-SIHeartbeatTickLine)
 & $say $(if ($r.Status -in @('failed', 'error')) { 'WARN' } else { 'INFO' }) ('Invardia support link: {0}' -f $(if ("$($r.Reason)".StartsWith("$($r.Status)")) { $r.Reason } else { '{0} -- {1}' -f $r.Status, $r.Reason }))
+# an edge that did not land gives its claim back; a run-end / findings-stored that FAILED is owed (never lost silently)
+if ($edgeGate) { Complete-SIHeartbeatEdge -Invoke $proInvoke -ClaimId $edgeGate.ClaimId -Sent ($r.Status -eq 'sent') -Owed (Get-SIHeartbeatEdgeOwedBack -Edge $extraWhy -RunId $edgeRunId -Status ([string]$r.Status) -PreviousOwed $edgeGate.PreviousOwed -NowUtc ([datetime]::UtcNow)) }
+# SUPPORT-ACCESS-1 point 3: the answer's support session id kept with the session record (also on the extra heartbeat the
+# grant job starts right after an open) -- the session, once closed, reports the id it was opened for. Never fails the job.
+try {
+    if ($proInvoke -and (Get-Command -Name Save-SISupportSessionIdFromAnswer -ErrorAction SilentlyContinue)) {
+        $sidLine = Save-SISupportSessionIdFromAnswer -Invoke $proInvoke -Result $r
+        if ($sidLine) { & $say 'INFO' $sidLine }
+    }
+} catch { & $say 'INFO' ('support sessions: the support session id was not kept ({0})' -f $_.Exception.Message) }
 if ($extra) { exit 0 }
+# HB-EDGE-1: the OWED edge on a regular tick -- carried by this tick's heartbeat, sent once it is due, or (older than 2 h)
+# dropped with one line; lastRunId stays and the regular heartbeat carries the run's state as before
+try {
+    if ($proInvoke -and (Get-Command -Name Read-SIHeartbeatEdgeRecord -ErrorAction SilentlyContinue)) {
+        $edgeRead = Read-SIHeartbeatEdgeRecord -Invoke $proInvoke
+        if ($edgeRead -and $edgeRead.Record.owed) {
+            $edgeOwed = $edgeRead.Record.owed
+            $od = Get-SIHeartbeatOwedDecision -Record $edgeRead.Record -NowUtc ([datetime]::UtcNow) -TickSent ($r.Status -eq 'sent') -TickBuiltUtc $tickBuiltUtc
+            if ($od.Action -in @('expire', 'carried')) { $null = Clear-SIHeartbeatEdgeOwed -Invoke $proInvoke -Read $edgeRead; & $say 'INFO' ('Invardia support link: {0}' -f $od.Why) }
+            elseif ($od.Action -eq 'send') {
+                $og = Request-SIHeartbeatEdge -Invoke $proInvoke -Edge ([string]$edgeOwed.edge) -NowUtc ([datetime]::UtcNow) -RunId ([string]$edgeOwed.runId)
+                if ($og.Send) {
+                    $r2 = Send-SIHeartbeatTick -RunStore $runStore -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra -ExtraReason ([string]$edgeOwed.edge)
+                    & $say $(if ($r2.Status -in @('failed', 'error')) { 'WARN' } else { 'INFO' }) ('Invardia support link (the owed {0} heartbeat): {1}' -f $edgeOwed.edge, $(if ("$($r2.Reason)".StartsWith("$($r2.Status)")) { $r2.Reason } else { '{0} -- {1}' -f $r2.Status, $r2.Reason }))
+                    Complete-SIHeartbeatEdge -Invoke $proInvoke -ClaimId $og.ClaimId -Sent ($r2.Status -eq 'sent') -Owed $og.PreviousOwed
+                } elseif ($og.Line) { & $say 'INFO' ('Invardia support link: {0}' -f $og.Line) }
+            }
+        }
+    }
+} catch { & $say 'INFO' ('Invardia support link: the owed edge heartbeat was not checked this time ({0})' -f $_.Exception.Message) }
 
 # #1396 DATA GETTING OLD (owner 2026-11-26: "why have nobody found out" / "fix it") -- on EVERY tick, both editions, with or
 # without an install key (one small read; the run record only when the data is old): no new data has been published for

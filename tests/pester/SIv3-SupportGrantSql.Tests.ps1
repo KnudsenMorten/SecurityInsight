@@ -214,6 +214,12 @@ Describe 'the engine''s and the web app''s rights on the support grant (least pr
         }
         $all = Get-SIEngineSqlReference -SIRoot $script:SIRoot   # answers ONE array (unrolled below)
         $refs = @($all | ForEach-Object { $_ } | Where-Object { $_.Object -like 'cfg.Support*' })
+        # #1637: the ONE other read of a cfg.Support* table -- the heartbeat's SELECT of the updater's check of the support
+        # query job (cfg.SupportQueryInstall.DriftJson, Get-SIHeartbeatFieldsCfgSql in engine\_shared\SI-HeartbeatFields.ps1,
+        # for si-upd-0808). A read only: the engine is DENIED every write to that table (SI-EngineGrants.ps1).
+        $allowedReads = @(@($refs | Where-Object { $_.Object -eq 'cfg.SupportQueryInstall' -and $_.Permission -eq 'SELECT' }))
+        @($allowedReads | ForEach-Object { ([string]$_.File).Replace('\', '/') } | Sort-Object -Unique) | Should -Be @('engine/_shared/SI-HeartbeatFields.ps1')
+        $refs = @($refs | Where-Object { -not ($_.Object -eq 'cfg.SupportQueryInstall' -and $_.Permission -eq 'SELECT') })
         @($refs | Where-Object { $_.Permission -notin 'EXECUTE', 'VIEW' }) | Should -BeNullOrEmpty
         @($refs | Where-Object Permission -eq 'EXECUTE' | ForEach-Object Object | Sort-Object -Unique) | Should -Be @('cfg.SupportGrantClose', 'cfg.SupportGrantOpen', 'cfg.SupportGrantStatus', 'cfg.SupportGrantSweep')
     }

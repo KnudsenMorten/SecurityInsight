@@ -32,7 +32,7 @@
 .LINK
     https://invardia.com/docs/si/scripts/Invoke-SISupportSqlAccessJob/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_.()-]{1,90}$')][string]$ResourceGroup,
     [string]$SubscriptionId,
@@ -48,6 +48,11 @@ param(
     [scriptblock]$Arm, [scriptblock]$Graph,
     [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$PollSeconds = 10
 )
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Invoke-SISupportSqlAccessJob' -Quiet:([bool]$Arm)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 
 $ErrorActionPreference = 'Stop'
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
@@ -82,3 +87,4 @@ $r = Invoke-SISupportSqlJob -Arm $seams.Arm -Plan $plan -UserName $DbUserName -T
 foreach ($l in $r.Lines) { Write-Host ('   ' + $l) -ForegroundColor $(if ($r.Ok) { 'Green' } else { 'Red' }) }
 Write-Host ('{0}: {1}' -f $r.Verdict, $(if ($r.Ok) { 'the Support app''s own read-only database user (si_support_read, no db_owner) was read back inside the network' } else { 'see the lines above; the job''s own log (its console lines in the install''s workspace) says why' })) -ForegroundColor $(if ($r.Ok) { 'Green' } else { 'Red' })
 [pscustomobject]@{ Mode = 'apply'; Verdict = $r.Verdict; Plan = $plan; Result = $r }
+} finally { Stop-SIScriptRun -Run $siRun }

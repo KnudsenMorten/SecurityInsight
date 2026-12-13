@@ -267,9 +267,12 @@ Describe '#1567 HB-EDGE-1: a heartbeat at each run''s start and end' {
             Should -Invoke Invoke-SIArm -Times 0 -Exactly
         } finally { Remove-Variable -Name SiEdgeSeen -Scope Global -ErrorAction SilentlyContinue }
     }
-    It 'WIRING: the runner starts it at the first step''s start and after the run''s publish (short calls, never its long ARM seam); the job sends it at once' {
+    It 'WIRING: the runner starts it from the run''s beat once the run has run 15 min (HB-EDGE-1 cap) and after the run''s publish (short calls, never its long ARM seam); the job sends it at once' {
         $runner = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
-        $runner | Should -Match "if \(\`$Phase -eq 'Start'[^\r\n]*& \`$siRunEdge 'run-start'"
+        # HB-EDGE-1 cap (2026-12-08): no run-start at the first step any more -- a run under 15 min sends only its end
+        $runner | Should -Not -Match "if \(\`$Phase -eq 'Start'[^\r\n]*& \`$siRunEdge 'run-start'"
+        $runner | Should -Match "if \(Test-SIHeartbeatEdgeDue -Edge 'run-start' -State \`$SiEdgeState -NowUtc \(\[datetime\]::UtcNow\) -TickSentUtc \`$siEdgeTick\) \{ & \`$siRunEdge 'run-start'"
+        $runner | Should -Match "Heartbeat = \{ param\(\`$s\) [^\r\n]*& \`$releaseTick; try \{ & \`$siEdgeStartLate \`$s \} catch \{ \} \}"
         # #1650 (3.1.88): the publish sits in an if / else (a run already shown is not published again) -- its closing brace
         # may stand between the publish and the run-end heartbeat; the heartbeat still follows the publish
         $runner | Should -Match "-Beat \`$pipeBeat -SkipCopyCatchUp \}\s*\r?\n(\s*\}\s*\r?\n)?(\s+#[^\r\n]*\r?\n)+\s+try \{ & \`$siRunEdge 'run-end'"
@@ -314,7 +317,7 @@ Describe '#1567 HB-EDGE-1: a heartbeat at each run''s start and end' {
     }
     It '3.1.85 WIRING: the runner sends findings-stored at a step''s END only when the findings edge holds, inside try, container only' {
         $runner = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
-        $runner | Should -Match "if \(\`$Phase -eq 'End' -and \`$siEdgeOn -and \`$State -and [^\r\n]*\) \{\s*\r?\n\s*try \{ if \(Test-SIHeartbeatFindingsEdge -Step \`$StepRec\) \{ & \`$siRunEdge 'findings-stored' \(\[string\]\`$State\.FlowRunId\) \} \} catch \{ \}"
+        $runner | Should -Match "if \(\`$Phase -eq 'End' -and \`$siEdgeOn -and \`$State -and [^\r\n]*\) \{\s*\r?\n\s*try \{ if \(\(Test-SIHeartbeatFindingsEdge -Step \`$StepRec\) -and \(Test-SIHeartbeatEdgeDue -Edge 'findings-stored' -State \`$State -NowUtc \(\[datetime\]::UtcNow\)\)\) \{ & \`$siRunEdge 'findings-stored' \(\[string\]\`$State\.FlowRunId\) \} \} catch \{ \}"
         $runner | Should -Match "'findings-stored' \{ 'stored findings \(Risk Analysis Detailed\)' \}"
         # the runner's edge block is the only caller; it goes through the short seam (no -Arm)
         $runner | Should -Not -Match 'Start-SIHeartbeatEdge -Arm'

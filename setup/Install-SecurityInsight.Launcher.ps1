@@ -638,10 +638,12 @@ function Connect-SILauncherAzure {
         (it reuses a sign-in of the same tenant) -- the admin signs in once. Returns @{ TenantId; Account; Token } (Token =
         an access token for Azure Resource Manager, the one Invardia's Pro package route accepts).
     #>
-    param([string]$TenantId, [string]$SubscriptionId)
+    param([string]$TenantId, [string]$SubscriptionId, [string]$SupportAppId)
     $ca = @{ ErrorAction = 'Stop' }
     if ("$TenantId".Trim()) { $ca['TenantId'] = "$TenantId".Trim() }
     if ("$SubscriptionId".Trim()) { $ca['SubscriptionId'] = "$SubscriptionId".Trim() }
+    # framework INSTALL-HANDOFF: a handed-over APPLICATION token is taken only from the install's Invardia Support app
+    if ("$SupportAppId".Trim()) { $ca['SupportAppId'] = @("$SupportAppId".Trim()) }
     $ctx = Connect-SISetupAzure @ca
     $tok = [string](Get-SIAzureToken -Audience Arm)
     $tid = ''; $acct = ''
@@ -684,10 +686,56 @@ function Test-SILauncherPackage {
     [pscustomobject]@{ Ok = $true; Reason = ''; Manifest = $m; Version = "$($m.version)".Trim(); DownloadUrl = $dl; Sequence = $chk.Sequence; Kind = $Kind }
 }
 
+function Get-SILauncherSavedSupportAppId {
+    <#
+        Framework INSTALL-HANDOFF (review N2): on -Resume the launcher is the FIRST reader of the hand-over, but -Resume alone
+        does not name -SupportAppId -- it is in the install's saved answers (the state folder's config.json, written by the
+        first run: Resolve-SIInstallDirectConfig). Returns that supportAppId (a GUID) or ''. Never throws.
+    #>
+    param([string]$StatePath, [string]$InstallId = 'securityinsight')
+    try {
+        $dir = if ("$StatePath".Trim()) { "$StatePath".Trim() } else {
+            $h = if ($HOME) { $HOME } else { [Environment]::GetFolderPath('UserProfile') }
+            [IO.Path]::Combine($h, 'clouddrive', 'invardia', $(if ("$InstallId".Trim()) { "$InstallId".Trim() } else { 'securityinsight' }))
+        }
+        $p = [IO.Path]::Combine($dir, 'config.json')
+        if (-not [IO.File]::Exists($p)) { return '' }
+        $c = [IO.File]::ReadAllText($p) | ConvertFrom-Json
+        $v = if ($c -and $c.PSObject.Properties['supportAppId']) { "$($c.supportAppId)".Trim() } else { '' }
+        if ($v -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return $v.ToLowerInvariant() }
+    } catch { }
+    ''
+}
+
+function Clear-SILauncherHandoff {
+    <#
+        Framework INSTALL-HANDOFF (review M1 / LOW 3): the hand-over never outlives the launcher -- whatever way it ends (the
+        installer returned, a refusal, a download or check failure): SI_HANDOFF_TOKENS is removed if it is still set, a
+        sign-in made FROM the hand-over is ended (its tokens and any fallback refresh token), and the held hand-over and its
+        Support app id are dropped. Any other sign-in (a person's own browser or Cloud Shell sign-in) is kept. Never throws.
+    #>
+    try { [Environment]::SetEnvironmentVariable('SI_HANDOFF_TOKENS', $null); Remove-Item -Path 'env:SI_HANDOFF_TOKENS' -ErrorAction SilentlyContinue } catch { }
+    try {
+        # read the state as it is (Get-SISignInState would MAKE an empty one when there is none)
+        $sst = Get-Variable -Scope Global -Name SI_SetupSignInState -ValueOnly -ErrorAction Ignore
+        if ($sst -is [hashtable]) {
+            $hs = $sst['Session']
+            if ($hs -is [hashtable] -and [string]$hs.Method -eq 'Handoff') {
+                if (Get-Command -Name Disconnect-SISetupAzure -ErrorAction SilentlyContinue) { Disconnect-SISetupAzure } else { Disconnect-SISetupUser }
+                Remove-Variable -Scope Global -Name SI_SetupSignInState -ErrorAction SilentlyContinue
+            }
+        }
+    } catch { }
+    try { if (Get-Command -Name Clear-SISetupHandoff -ErrorAction SilentlyContinue) { Clear-SISetupHandoff } } catch { }
+}
+
 $code = 0
 $dir = ''
 $codeDir = ''
 $script:SILauncherRecordedRing = $null   # 3.1.83: the ring Invardia answered on record (Pro, no -UpdateRing)
+# review N2: on -Resume the Support app id comes from the saved answers -- BEFORE the hand-over is read (the sign-in below)
+if ($Resume -and -not "$SupportAppId".Trim()) { $SupportAppId = Get-SILauncherSavedSupportAppId -StatePath $StatePath -InstallId $InstallId }
+try {
 do {
     # ---- -ViaSupportApp needs the support session for THIS tenant: refused before anything is downloaded ----
     if ($ViaSupportApp) {
@@ -764,9 +812,9 @@ do {
         # ---- 1. sign in (once: the installer takes this sign-in over) ----
         Write-Host ('Step 1 of {0}: signing in to Azure{1} -- the installer uses this sign-in, so you sign in once' -f $steps, $(if ("$TenantId".Trim()) { ' (tenant {0})' -f "$TenantId".Trim() } else { '' }))
         $signIn = $seam['SignIn']
-        if (-not $signIn) { $signIn = { param([string]$T, [string]$S) Connect-SILauncherAzure -TenantId $T -SubscriptionId $S } }
+        if (-not $signIn) { $signIn = { param([string]$T, [string]$S, [string]$A) Connect-SILauncherAzure -TenantId $T -SubscriptionId $S -SupportAppId $A } }
         $who = $null; $signInWhy = ''
-        try { $who = & $signIn "$TenantId".Trim() "$SubscriptionId".Trim() } catch { $signInWhy = "$($_.Exception.Message)" }
+        try { $who = & $signIn "$TenantId".Trim() "$SubscriptionId".Trim() "$SupportAppId".Trim() } catch { $signInWhy = "$($_.Exception.Message)" }
         if (-not $who -or -not "$($who.Token)".Trim()) {
             Write-Host ('The Azure sign-in did not complete{0}. Nothing was downloaded or installed. Run the same command again and complete the sign-in (in Azure Cloud Shell it is automatic; on a workstation a browser window opens).' -f $(if ($signInWhy) { ': ' + $signInWhy } else { '' })) -ForegroundColor Red
             $code = 3; break
@@ -896,6 +944,10 @@ do {
         if ($code -ne 0) { Write-Host '  The same command with -Resume continues from here.' -ForegroundColor Yellow }
     }
 } while ($false)
+} finally {
+    # framework INSTALL-HANDOFF: the hand-over and a sign-in made from it end with the launcher, however it ends
+    Clear-SILauncherHandoff
+}
 # the code the Pro copy wrote out for itself is not left behind (the installer runs from its own package)
 if ("$codeDir".Trim() -and [IO.Directory]::Exists($codeDir)) { try { [IO.Directory]::Delete($codeDir, $true) } catch { } }
 $global:LASTEXITCODE = $code

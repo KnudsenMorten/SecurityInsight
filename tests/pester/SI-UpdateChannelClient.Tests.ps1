@@ -251,11 +251,62 @@ Describe 'holds: minFromVersion and manualStep' {
         $w = New-World (New-Channel @{ 3 = (New-Entry $zip '3.1.0' 3 7 -Extra @{ manualStep = 'x'; minFromVersion = '3.0.1' }) }) @{ (Url '3.1.0') = $zip }
         (Run $root $w @{ AcceptManualStepSequence = 7 }).Action | Should -Be 'hold'
     }
-    It 'a rollback is a NEW, higher sequence naming an older version, and it is applied' {
+    It 'a rollback is a NEW, higher sequence naming an older version WITH the signed "rollback": true, and it is applied' {
         $root = New-Install; $z1 = New-Release '3.1.1'; $z0 = New-Release '3.1.0'
         (Run $root (New-World (New-Channel @{ 3 = (New-Entry $z1 '3.1.1' 3 5) }) @{ (Url '3.1.1') = $z1 })).Action | Should -Be 'updated'
-        $r = Run $root (New-World (New-Channel @{ 3 = (New-Entry $z0 '3.1.0' 3 6) }) @{ (Url '3.1.0') = $z0 })
+        $r = Run $root (New-World (New-Channel @{ 3 = (New-Entry $z0 '3.1.0' 3 6 -Extra @{ rollback = $true }) }) @{ (Url '3.1.0') = $z0 })
         $r.Action | Should -Be 'updated'; $r.ToVersion | Should -Be '3.1.0'; ($r.Log -join ' ') | Should -Match 'ROLLBACK'
+    }
+    It '#1677 NEGATIVE: a higher sequence naming an older version WITHOUT the signed mark (or with it only unsigned, or as a string) is refused -- nothing downloaded, nothing changed' {
+        $root = New-Install; $z1 = New-Release '3.1.1'; $z0 = New-Release '3.1.0'
+        (Run $root (New-World (New-Channel @{ 3 = (New-Entry $z1 '3.1.1' 3 5) }) @{ (Url '3.1.1') = $z1 })).Action | Should -Be 'updated'
+        $before = Snapshot $root
+        $plain = New-Entry $z0 '3.1.0' 3 6
+        $unsigned = New-Entry $z0 '3.1.0' 3 6; $unsigned['rollback'] = $true; $unsigned['manifest'] = @{ rollback = $true; version = '3.1.0' }
+        $str = New-Entry $z0 '3.1.0' 3 6 -Extra @{ rollback = 'true' }
+        foreach ($e in $plain, $unsigned, $str) {
+            $w = New-World (New-Channel @{ 3 = $e }) @{ (Url '3.1.0') = $z0 }
+            $r = Run $root $w
+            $r.Action | Should -Be 'refused'; $r.Reason | Should -Match 'does not mark it as a rollback'
+            $w.Downloads.Count | Should -Be 0
+            Same $before (Snapshot $root) | Should -BeTrue
+            (Read-SICommunityUpdateState -Root $root).appliedSequence | Should -Be 5
+        }
+    }
+    It '#1677 NEGATIVE: the mark under another casing ("Rollback") is no mark -- refused, si-upd-0809' {
+        $root = New-Install; $z1 = New-Release '3.1.1'; $z0 = New-Release '3.1.0'
+        (Run $root (New-World (New-Channel @{ 3 = (New-Entry $z1 '3.1.1' 3 5) }) @{ (Url '3.1.1') = $z1 })).Action | Should -Be 'updated'
+        $w = New-World (New-Channel @{ 3 = (New-Entry $z0 '3.1.0' 3 6 -Extra @{ Rollback = $true }) }) @{ (Url '3.1.0') = $z0 }
+        $r = Run $root $w
+        $r.Action | Should -Be 'refused'; $r.Code | Should -Be 'si-upd-0809'; $w.Downloads.Count | Should -Be 0
+    }
+    It '#1677 NEGATIVE: no usable VERSION and nothing applied from the channel = refused (fail closed), nothing downloaded or changed' {
+        $root = New-Install; Remove-Item -LiteralPath (Join-Path $root 'VERSION') -Force
+        $before = Snapshot $root; $zip = New-Release '3.1.0'
+        $w = New-World (New-Channel @{ 3 = (New-Entry $zip '3.1.0' 3 5) }) @{ (Url '3.1.0') = $zip }
+        $r = Run $root $w
+        $r.Action | Should -Be 'refused'; $r.Code | Should -Be 'si-upd-0809'; $r.Reason | Should -Match 'could not be read'
+        $w.Downloads.Count | Should -Be 0
+        Same $before (Snapshot $root) | Should -BeTrue
+        # the version this client last applied is the fallback: an older entry without the mark is refused as older
+        $st = Read-SICommunityUpdateState -Root $root; $st.appliedSequence = 5; $st.appliedVersion = '3.1.1'; Write-SICommunityUpdateState -Root $root -State $st
+        $r2 = Run $root (New-World (New-Channel @{ 3 = (New-Entry $zip '3.1.0' 3 6) }) @{ (Url '3.1.0') = $zip })
+        $r2.Action | Should -Be 'refused'; $r2.Reason | Should -Match 'older than the 3\.1\.1 this install runs.*does not mark it as a rollback'
+    }
+    It '#1677 NEGATIVE: VERSION 3.1.90-dev never reads lower than 3.1.85 -- a 3.1.85 entry without the mark is refused' {
+        $root = New-Install -Version '3.1.90-dev'
+        $st = Read-SICommunityUpdateState -Root $root; $st.appliedSequence = 5; Write-SICommunityUpdateState -Root $root -State $st
+        $before = Snapshot $root; $zip = New-Release '3.1.85'
+        $w = New-World (New-Channel @{ 3 = (New-Entry $zip '3.1.85' 3 6) }) @{ (Url '3.1.85') = $zip }
+        $r = Run $root $w
+        $r.Action | Should -Be 'refused'; $r.Code | Should -Be 'si-upd-0809'
+        $r.Reason | Should -Match 'older than the 3\.1\.90 this install runs'
+        $w.Downloads.Count | Should -Be 0
+        Same $before (Snapshot $root) | Should -BeTrue
+        ConvertTo-SICommunityVersionText '3.1.90-dev' | Should -Be '3.1.90'
+        ConvertTo-SICommunityVersionText 'dev' | Should -Be ''
+        # ASCII digits only: a non-ASCII digit is never a version
+        ConvertTo-SICommunityVersionText ([string]::Concat([char]0x0663, '.', [char]0x0661, '.', [char]0x0669, [char]0x0660)) | Should -Be ''
     }
 }
 

@@ -139,6 +139,9 @@ function Get-SIImageCheckCandidate {
     if (-not $Result) { return (& $no ('Invardia was not asked this time -- the next check asks again')) }
     $act = "$($Result.Action)"
     if ($act -notin @('update', 'current')) { return (& $no ('nothing to install from {0} ({1}: {2})' -f $rt, $act, "$($Result.Reason)".Trim())) }
+    # #1677: an older version refused for want of the signed rollback mark is said as that refusal, never as "nothing new"
+    if ($Decision -and $Decision.PSObject.Properties['Refused'] -and $Decision.Refused) { return (& $no ('REFUSED: {0} -- nothing was changed' -f "$($Decision.Reason)".Trim())) }
+    if ($Decision -and $Decision.PSObject.Properties['Hold'] -and "$($Decision.Hold)".Trim()) { return (& $no ("$($Decision.Hold)".Trim())) }
     if (-not $Decision -or -not $Decision.Act) { return (& $no ('nothing new -- this install runs the release of {0} ({1})' -f $rt, $(if ("$Deployed".Trim()) { "$Deployed".Trim() } else { "$($Result.Version)" }))) }
     $v = "$($Result.Version)".Trim()
     $io = if (Get-Command -Name Test-SIImageOnlyVersion -ErrorAction SilentlyContinue) { Test-SIImageOnlyVersion -Version $v -Running $Deployed } else { [pscustomobject]@{ Ok = $false; Why = 'this updater cannot tell an image-only release' } }

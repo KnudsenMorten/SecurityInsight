@@ -3530,6 +3530,30 @@ CREATE TABLE cfg.SupportQueryInstall (
     UpdatedBy     NVARCHAR(256)  NOT NULL CONSTRAINT DF_SupportQueryInstall_UpdatedBy DEFAULT N''
 );
 
+-- d9d532f5 (framework RIGHTS-1 7b, review 3.1.91 item 2): THE QUEUE START's own state -- the switch the engine reads
+-- (UpdaterWakeQueue: the account, only when the queues, the rights and the receiver read back), the updater's read-back of the
+-- wake queues (UpdaterWakeRights, SECURITY si-upd-0811), its check of the receiver (UpdaterWakeDrift, si-upd-0812) and the
+-- receiver's image pinned to the release's digest (UpdaterWakeImage). Written ONLY by the updater; the engine is DENIED every
+-- write here (SI-EngineGrants.ps1 -- applied by the database setup job and the signed grant procedure on every update, not in
+-- this file: each guarded statement is its own batch here, as cfg.SupportQueryInstall) -- a switch or a finding the engine could
+-- write would let it hide what it holds -- and readers take only rows the updater wrote (UpdatedBy = caj-si-updater).
+IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL
+CREATE TABLE cfg.UpdaterWakeState (
+    Name      NVARCHAR(64)   NOT NULL CONSTRAINT PK_UpdaterWakeState PRIMARY KEY
+                             CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease')),
+    Value     NVARCHAR(4000) NOT NULL CONSTRAINT DF_UpdaterWakeState_Value DEFAULT N'',
+    UpdatedAt DATETIME2(0)   NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedAt DEFAULT SYSUTCDATETIME(),
+    UpdatedBy NVARCHAR(256)  NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedBy DEFAULT N''
+);
+
+-- L-a: a table an EARLIER 3.1.91 build made carries a shorter name list. The list grows without dropping anything (the schema
+-- stays additive, as cfg.JobTriggerRequest's actions): the short list is switched off and the full one added. No row changes.
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Name' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%UpdaterRelease%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_Name;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND (SELECT COUNT(*) FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Name' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND definition NOT LIKE '%UpdaterRelease%') = 1 AND (SELECT COUNT(*) FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Names' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState')) = 0
+ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Names CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease'));
+
 -- >>> GENERATED SUPPORT GRANT (engine\pro-settings\SI-SupportGrantSql.ps1, Get-SISupportGrantSchemaSql) -- do not edit by hand
 
 IF SCHEMA_ID(N'cfg') IS NULL EXEC (N'CREATE SCHEMA cfg');

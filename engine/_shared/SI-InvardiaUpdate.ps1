@@ -882,7 +882,10 @@ function New-SIInvardiaKindState {
                 # (templates) the fingerprint of a release's template change that waits for an Admin while its code rolled ('' = none)
                 pendingFingerprint = ''
                 # (code) #1406: the version an update stopped part-way is finished for, and how many runs tried it ('' = none)
-                resumeVersion = ''; resumeTries = '' }
+                resumeVersion = ''; resumeTries = ''
+                # (code) #1677 (ROLLBACK-MARK-1): the version a SIGNED rollback took this install back FROM, written with
+                # appliedVersion in the same save ('' = the applied release was no rollback)
+                rolledBackFrom = '' }
 }
 
 function ConvertTo-SIInvardiaUtc {
@@ -1043,7 +1046,9 @@ function Set-SIInvardiaUpdateApplied {
         recorded -- EXCEPT the end of a wave: the ring's own manifest (no wave) naming the wave's version or a later one
         under a lower sequence puts the install back on its ring's sequence (the wave is over for it).
     #>
-    param([Parameter(Mandatory)][System.Collections.IDictionary]$State, [Parameter(Mandatory)]$Result, [Parameter(Mandatory)][datetime]$NowUtc)
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$State, [Parameter(Mandatory)]$Result, [Parameter(Mandatory)][datetime]$NowUtc,
+          # #1677: the version a signed rollback took the install back from (bound only by the rollback apply)
+          [AllowEmptyString()][string]$RolledBackFrom = '')
     $k = $State[$Result.Kind]
     $wave = if ($Result.PSObject.Properties['Wave']) { "$($Result.Wave)".Trim() } else { '' }
     if ([long]$Result.Sequence -lt [long]$k.appliedSequence) {
@@ -1051,6 +1056,9 @@ function Set-SIInvardiaUpdateApplied {
                     (Compare-SIInvardiaVersion ([string]$Result.Version) ([string]$k.appliedVersion)) -ge 0)
         if (-not $waveEnd) { return }
     }
+    # #1677: a rollback apply writes where it came from; another release clears it; the same release again keeps it
+    $sameRel = ("$($k.appliedVersion)" -ceq [string]$Result.Version)
+    if ($k.Contains('rolledBackFrom')) { $k.rolledBackFrom = $(if ($PSBoundParameters.ContainsKey('RolledBackFrom')) { "$RolledBackFrom".Trim() } elseif ($sameRel) { [string]$k.rolledBackFrom } else { '' }) }
     $k.appliedSequence = [long]$Result.Sequence; $k.appliedVersion = [string]$Result.Version
     $k.appliedRing = $(if ($null -ne $Result.Ring) { [int]$Result.Ring } else { $null }); $k.appliedUtc = $NowUtc; $k.hold = ''
     $k.appliedWave = $wave
@@ -1466,8 +1474,8 @@ function ConvertTo-SIRingReviews {
             a [datetime] is taken only when its kind is Utc), not in the future (more than 5 minutes after -Now), and not
             before -NotBefore (the reviewed commit's commit time, when the caller knows it: a review older than the commit
             it names did not review it);
-          * every commit 40 hex and the commit the testGate names (-Commit, 7-40 hex: the same commit, one may be the short
-            form) -- a review of another tree never proves this one; all entries name the same commit;
+          * every commit 40 hex and EXACTLY the commit the testGate names (-Commit, 40 hex; BUILD-COMMIT-1: never a prefix or a
+            short form) -- a review of another tree never proves this one; all entries name the same commit;
           * findings given, each an exact JSON whole number >= 0 (never text: "3" is refused), and raised = agreedRight + agreedWrong (owner: every finding was agreed
             right -- fixed before the merge -- or wrong -- reason recorded -- by both agents and the author; no agreement = FAIL).
     #>
@@ -1493,7 +1501,7 @@ function ConvertTo-SIRingReviews {
     $bad = New-Object System.Collections.Generic.List[string]
     if ($list.Count -lt [int]$s.Min) { throw ('reviews refused: {0} given -- a ring call needs at least {1} independent reviewer verdicts on the release commit (TWO-AGENT-CHECK-1)' -f $list.Count, $s.Min) }
     $tc = "$Commit".Trim().ToLowerInvariant()
-    if ($tc -notmatch '^[0-9a-f]{7,40}$') { $bad.Add('the testGate names no commit to match the reviews to') }
+    if ($tc -notmatch '^[0-9a-f]{40}$') { $bad.Add('the testGate names no full 40-hex commit to match the reviews to (BUILD-COMMIT-1)') }
     $seen = @{}; $commits = @{}
     $out = New-Object System.Collections.Generic.List[object]
     for ($i = 0; $i -lt $list.Count; $i++) {
@@ -1524,7 +1532,7 @@ function ConvertTo-SIRingReviews {
         elseif ($atUtc -gt $Now.ToUniversalTime().AddMinutes([Math]::Abs($SkewMinutes))) { $bad.Add(('review {0}: at {1} is in the future' -f $n, $at)) }
         elseif ($null -ne $NotBefore -and $atUtc -lt ([datetime]$NotBefore).ToUniversalTime()) { $bad.Add(('review {0}: at {1} is before the reviewed commit was made ({2:yyyy-MM-ddTHH:mm:ssZ}) -- it did not review that commit' -f $n, $at, ([datetime]$NotBefore).ToUniversalTime())) }
         if ($ec -notmatch '^[0-9a-f]{40}$') { $bad.Add(('review {0}: commit (40 hex, the release commit)' -f $n)) }
-        elseif ($tc -match '^[0-9a-f]{7,40}$' -and -not ($ec.StartsWith($tc) -or $tc.StartsWith($ec))) { $bad.Add(('review {0}: reviewed {1}, the testGate (the release commit) is {2} -- the reviewed tree is not the released tree' -f $n, $ec, $tc)) }
+        elseif ($tc -match '^[0-9a-f]{40}$' -and $ec -cne $tc) { $bad.Add(('review {0}: reviewed {1}, the testGate (the release commit) is {2} -- the reviewed tree is not the released tree' -f $n, $ec, $tc)) }
         else { $commits[$ec] = $true }
         $x = [ordered]@{}
         $x[$s.Agent] = $agent; $x[$s.Verdict] = $verdict; $x[$s.At] = $at; $x[$s.Commit] = $ec
@@ -1556,7 +1564,8 @@ function Add-SIRingTestGateReviews {
         PURE (TWO-AGENT-CHECK-1, SI #1404). The testGate (ConvertTo-SIRingTestGate shape) with the reviewer verdicts and the
         findings put INSIDE it (Get-SIRingReviewsShape) -- -Reviews: JSON text / object { reviews, findings } / an array (with
         -Findings). Checked against the testGate's commit (ConvertTo-SIRingReviews); THROWS on a refusal. When the testGate
-        names its commit in short form, it takes the full 40-hex commit the reviews name (Invardia compares them as equal).
+        names its commit in short form, the reviews are refused (BUILD-COMMIT-1: exact 40-hex equality, never a prefix -- a plan
+        shows exactly what a send would refuse).
         -Reviews $null: the testGate as it is.
     #>
     param([Parameter(Mandatory)][AllowNull()]$TestGate, [AllowNull()]$Reviews, [AllowNull()]$Findings = $null, [AllowNull()][Nullable[datetime]]$NotBefore = $null)
@@ -1564,8 +1573,6 @@ function Add-SIRingTestGateReviews {
     if ($null -eq $Reviews -or ($Reviews -is [string] -and -not "$Reviews".Trim())) { return $tg }
     $s = Get-SIRingReviewsShape
     $rv = ConvertTo-SIRingReviews -Reviews $Reviews -Findings $Findings -Commit $tg.commit -NotBefore $NotBefore
-    $full = "$(@($rv[$s.Reviews])[0][$s.Commit])"
-    if ($full -match '^[0-9a-f]{40}$') { $tg.commit = $full }
     $tg[$s.Reviews] = $rv[$s.Reviews]; $tg[$s.Findings] = $rv[$s.Findings]
     $tg
 }
@@ -1587,7 +1594,7 @@ function New-SIInvardiaRingReleaseRequest {
         -TestGate (framework RING-GATE-PROOF, #1186): the green quick-gate run on exactly the release commit
         (ConvertTo-SIRingTestGate shape; setup\_shared\SI-ReleaseGateProof.ps1 decides it). A request that will be SENT (it
         carries -AccessToken) without one is refused here -- no ring call ever leaves without its proof; a plan (no token)
-        shows the body without it.
+        shows the body without it. BUILD-COMMIT-1: a request that will be SENT whose testGate.commit is not 40 hex is refused.
         -Reviews (+ -Findings) (framework TWO-AGENT-CHECK-1, #1404): testGate.reviews [{ agent, verdict, at, commit }] and
         testGate.findings { raised, agreedRight, agreedWrong } (Get-SIRingReviewsShape) -- the /check dry run carries the same
         body (New-SIInvardiaRingCheckRequest builds it from the same arguments).
@@ -1631,6 +1638,14 @@ function New-SIInvardiaRingReleaseRequest {
     if ($hasReviews -and $null -eq $TestGate) { throw 'refused: reviews go INSIDE testGate (TWO-AGENT-CHECK-1) -- a ring call with reviews needs its testGate' }
     # SI #1207 (framework PRO-COMMUNITY-SAME): a Community version goes to rings 0-3, the same rings as Pro
     if ($AccessToken -and $null -eq $TestGate) { throw ("refused: the ring {0} call carries no testGate -- a ring call is sent only with the green quick-gate run on exactly the release commit (RING-GATE-PROOF)" -f $Ring) }
+    # BUILD-COMMIT-1 (framework; APPROVAL-STEPS-1 point 1): a ring call that will be SENT -- every kind, rings 0-3, its /check
+    # dry run, an image-only call and a roll-back alike -- names its release commit in full (40 hex), as the caller gave it.
+    # A short commit is never sent and never filled in from a prefix (not even from the reviews). A plan (no token) still
+    # shows the body. ConvertTo-SIRingTestGate keeps Invardia's own 7-40 shape (its 422 rule); this is SI's stricter one.
+    if ($AccessToken) {
+        $sentCommit = "$((ConvertTo-SIRingTestGate -TestGate $TestGate).commit)"
+        if ($sentCommit -notmatch '^[0-9a-f]{40}$') { throw ("refused: the ring {0} call's testGate.commit '{1}' is not a full 40-hex commit -- a ring call names its release commit in full, never a short one (BUILD-COMMIT-1)" -f $Ring, $sentCommit) }
+    }
     $base = Get-SIInvardiaUpdateBaseUrl -BaseUrl $BaseUrl
     $b = [ordered]@{ version = $Version.Trim() }
     if ($Tag) { $b['tag'] = $Tag }

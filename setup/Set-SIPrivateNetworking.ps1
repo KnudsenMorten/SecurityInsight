@@ -89,7 +89,7 @@
 .LINK
     https://invardia.com/docs/si/scripts/Set-SIPrivateNetworking/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$ResourceGroup,
     [string]$SubscriptionId,
@@ -144,6 +144,11 @@ param(
     [scriptblock]$Resolve,
     [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }
 )
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Set-SIPrivateNetworking' -Quiet:([bool]$Arm)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 
 $ErrorActionPreference = 'Stop'
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
@@ -678,3 +683,4 @@ if (@($record.applied).Count) {
     foreach ($l in @($obs.Lines)) { Write-SIPnLine ('   ' + $l) 'Red' }
 } else { Write-SIPnLine 'nothing was changed -- no rollback record was written.' 'DarkGray' }
 [pscustomobject]@{ Mode = 'apply'; Shape = $shape; Plan = $plan; RecordPath = $(if (@($record.applied).Count) { $recPath } else { $null }); Results = $results.ToArray(); Observation = $obs; HandOff = $(if ($hoRun) { $hoRun.HandOff } else { $null }) }
+} finally { Stop-SIScriptRun -Run $siRun }

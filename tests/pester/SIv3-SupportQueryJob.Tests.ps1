@@ -7,8 +7,9 @@
         never from the environment: an env that sets the consent or the install ids changes nothing; a missing row refuses;
       * the environment only says how to reach SQL and the queue;
       * no Support app recorded: the request is NOT taken; otherwise one message taken and deleted BEFORE it is handled;
-      * end to end through the real helper: placeholder keys (1.0.0) refuse 'keyId'; with test keys another install's request
-        is refused 'scope'; the log never carries a row value, a token or the request.
+      * end to end through the real helper: with the shipped 1.0.3 keys a request under a kid Invardia did not pin is refused
+        'keyId'; with test keys another install's request is refused 'scope'; the log never carries a row value, a token or
+        the request; a helper that pins no key (its key file missing or changed) is said in one line.
     NO EMOJI IN THIS FILE.
 #>
 
@@ -28,9 +29,11 @@ BeforeAll {
     $script:supportKid = 'https://kv-test.vault.azure.net/keys/support-request/1'
     $script:updateKey = [System.Security.Cryptography.RSA]::Create(2048)
     $script:shippedPinned = ${function:Get-SupportQueryPinnedKey}
-    $script:keyMode = @{ Placeholder = $true }
+    # Shipped = the REAL keys of the vendored support-signing-keys.json (the shipped getter); Problem = a getter that pins no key
+    $script:keyMode = @{ Shipped = $true; Problem = $null }
     function Get-SupportQueryPinnedKey {
-        if ($keyMode.Placeholder) { return (& $shippedPinned) }
+        if ($keyMode.Problem) { return [ordered]@{ SupportRequestKeyId = 'PLACEHOLDER-no-valid-key-file'; SupportRequestKeyPem = ''; SupportChangeKeyIds = @(); SupportChangeKeyPems = @(); UpdateKeyIds = @(); UpdateKeyPems = @(); KeyFileProblem = $keyMode.Problem } }
+        if ($keyMode.Shipped) { return (& $shippedPinned) }
         return [ordered]@{ SupportRequestKeyId = $supportKid; SupportRequestKeyPem = $supportKey.ExportSubjectPublicKeyInfoPem(); UpdateKeyIds = @('https://kv-test.vault.azure.net/keys/update-signing/1'); UpdateKeyPems = @($updateKey.ExportSubjectPublicKeyInfoPem()) }
     }
     function script:New-Request([hashtable]$Env = @{}) {
@@ -119,14 +122,14 @@ Describe 'the install values come from SQL, never from the environment (framewor
         $bad = ConvertFrom-SISupportQueryInstallRow -Row @{ productId = 'pim'; environmentId = 'x'; installId = 'y'; jobName = 'caj-other'; supportLevel = 'admin'; supportAppId = $script:App }
         $bad.Ok | Should -BeFalse; $bad.Why | Should -Match 'the product, the Invardia environment, the install id, the job name'; $bad.Consent | Should -Be ''
         # no install id recorded (the app is): the request is taken and REFUSED by the helper -- nothing read
-        $script:keyMode.Placeholder = $false
+        $script:keyMode.Shipped = $false
         try {
             $row = $script:GoodRow.Clone(); $row.installId = $null
             $q = New-Request
             $r = Invoke-Run -Text $q.Text -Row $row
             $r.Posted.Refused | Should -Be 'scope'; $r.Posted.Trusted | Should -BeFalse
             ($r.Log -join ' ') | Should -Match 'install''s own values could not be read \(not recorded: the install id\)'
-        } finally { $script:keyMode.Placeholder = $true }
+        } finally { $script:keyMode.Shipped = $true }
     }
     It 'the consent mapping: none off, read metadata, troubleshoot / setup troubleshoot, anything else empty' {
         ConvertTo-SISupportQueryConsent 'none' | Should -Be 'off'; ConvertTo-SISupportQueryConsent 'read' | Should -Be 'metadata'
@@ -170,20 +173,36 @@ Describe 'one execution' {
         $seam2 = { param($Op) if ($Op.Kind -eq 'ViewDefinition') { return , @(@{ Definition = 'CREATE VIEW [sisupportread].[v_support_query_install] AS SELECT 1 AS x' }) }; , @($script:GoodRow) }
         (Read-SISupportQueryInstall -Sql $seam2 -Pack (Read-SupportQueryPack -Path $script:PackPath -Sha256 $script:PackSha)).Ok | Should -BeFalse
     }
-    It 'helper 1.0.0''s placeholder keys: every request is refused keyId -- untrusted, nothing read, the refusal posted' {
-        $script:keyMode.Placeholder = $true
+    It 'the shipped 1.0.3 keys load from SI''s vendored folder (no key-file problem, Invardia''s real support-query kid)' {
+        $p = & $script:shippedPinned
+        $p.KeyFileProblem | Should -BeNullOrEmpty
+        $p.SupportRequestKeyId | Should -BeExactly 'https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-support-query/706a3bb817ff4e999efb7822fbb00c96'
+    }
+    It 'with the shipped 1.0.3 keys: a request under a kid Invardia did not pin is refused keyId -- untrusted, nothing read, the refusal posted, no key-file line' {
+        $script:keyMode.Shipped = $true
         $r = Invoke-Run -Text (New-Request).Text
         $r.Posted.Refused | Should -Be 'keyId'; $r.Posted.Trusted | Should -BeFalse
         ($r.Log -join "`n") | Should -Match 'refused keyId \(untrusted\)'
+        ($r.Log -join "`n") | Should -Not -Match 'no support key is pinned'
+    }
+    It 'a helper that pins NO key (its key file missing or changed): one line says so, and the request is still refused keyId and posted' {
+        $script:keyMode.Problem = 'the key file is not the one this helper version ships (SHA-256)'
+        try {
+            $r = Invoke-Run -Text (New-Request).Text
+        } finally { $script:keyMode.Problem = $null }
+        @($r.Log | Where-Object { $_ -match 'no support key is pinned' }).Count | Should -Be 1
+        ($r.Log -join "`n") | Should -Match 'no support key is pinned \(the key file is not the one this helper version ships \(SHA-256\)\) -- every request is refused keyId'
+        $r.Posted.Refused | Should -Be 'keyId'; $r.Posted.Trusted | Should -BeFalse
+        $r.Code | Should -Be 0
     }
     It 'with the support-request key: another install''s request is refused scope (before any database call), also as base64' {
-        $script:keyMode.Placeholder = $false
+        $script:keyMode.Shipped = $false
         try {
             $other = New-Request -Env @{ installId = 'ffffffff-0000-0000-0000-00000000000f' }
             $r = Invoke-Run -Text $other.Text
             $r.Posted.Refused | Should -Be 'scope'; $r.Posted.Trusted | Should -BeFalse; $r.Posted.RequestId | Should -Be $other.Id
             (Invoke-Run -Text ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($other.Text)))).Posted.Refused | Should -Be 'scope'
-        } finally { $script:keyMode.Placeholder = $true }
+        } finally { $script:keyMode.Shipped = $true }
     }
     It 'a failed post is said without the token, exit 1; a configuration that is wrong starts nothing' {
         $inv = { param([hashtable]$A) [pscustomobject]@{ RequestId = 'r-2'; Refused = 'error'; Mode = 'inline'; Body = @{}; Trusted = $false } }

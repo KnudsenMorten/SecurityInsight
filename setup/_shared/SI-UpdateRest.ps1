@@ -26,6 +26,8 @@
 
 $script:SIUpdateRestRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not (Get-Command -Name Invoke-SIAzRestRequest -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIUpdateRestRoot, 'engine', '_shared', 'SI-AzRest.ps1')) }
+# framework ACA-WRITE-API-1: the write check, loaded whatever REST client the caller brought (review 3.1.91 L-d: never skipped)
+. ([IO.Path]::Combine($script:SIUpdateRestRoot, 'engine', '_shared', 'SI-AcaWriteApi.ps1'))
 if (-not (Get-Command -Name Get-SIManagedIdentityToken -ErrorAction SilentlyContinue)) {
     $siUpdMi = [IO.Path]::Combine($script:SIUpdateRestRoot, 'auth', 'SI-ManagedIdentity.ps1')
     if (Test-Path -LiteralPath $siUpdMi) { . $siUpdMi }
@@ -125,6 +127,11 @@ function Invoke-SIUpdateRestCall {
     # #564 (PIM's install at customer I): an ARM POST action with no body (listSecrets, listBuildSourceUploadUrl, listLogSasUrl, a
     # revision restart) sends '{}' -- an empty body with a JSON content type was refused with HTTP 415
     if ($aud -eq 'Arm' -and "$Method".ToUpperInvariant() -eq 'POST' -and ($null -eq $Body -or ([string]$Body) -eq '')) { $Body = '{}' }
+    # framework ACA-WRITE-API-1: a write of a Container Apps job / app below 2025-01-01 is refused BEFORE the call -- whatever
+    # the audience (a call without a token too) -- an answer like ARM's own refusal (400, the reason in error.message), so
+    # every caller names it and never retries it. Loaded unconditionally at the top of this file (review 3.1.91 L-d).
+    $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri
+    if ($acaWhy) { return [pscustomobject]@{ Status = 400; Body = (ConvertTo-Json -Compress -InputObject @{ error = @{ code = 'ApiVersionTooOld'; message = $acaWhy } }); Headers = @{} } }
     if (-not $aud) {
         # NO bearer token: the SAS in the URL, or the caller's own Authorization header, is the credential.
         # Inside an Invardia Support session a URL that carries its own SAS (sig=) goes through the session's recording

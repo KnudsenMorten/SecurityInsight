@@ -436,6 +436,28 @@ $upkeepCleanup = {
 # updater's own update route (Request-SIInvardiaManifest, at most every 15 minutes), the updater started ONCE per release
 # while none runs (engine\_shared\SI-ImageOnlyWake.ps1); one line when it starts it. A code release is never started here.
 # Never stops the wake-up. -UpdaterJob: the updater job's name ('' = read from the install record here).
+# d9d532f5 (framework RIGHTS-1 7b): THE QUEUE START -- once the install's wake queues are on (cfg.InstallState
+# 'UpdaterWakeQueue', engine\_shared\SI-WakeSend.ps1), every start of the updater from here is ONE request on its queue
+# si-wake-updater (the engine's only right there: Sender); caj-si-updater-wake starts it as the updater identity. Off or not
+# readable = the start below, as before. Loaded at this file's scope (a load inside a block would not outlive the block).
+if (-not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-WakeSend.ps1') }
+$siWakeState = @{ Read = $false; Account = '' }
+# a dead updater execution: the updater's start is asked for again after this many minutes while it still shows as running
+$siWakeDeadAskMinutes = 15
+$siWakeSend = {
+    # -> $null = the queue start is OFF here (the caller starts as before); else Send-SIWakeRequest's answer
+    param([string]$Target, [string]$Mode, [string]$Reason)
+    if ($HostKind -ne 'Container' -or -not $proStore -or -not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { return $null }
+    if (-not $siWakeState.Read) { $siWakeState.Read = $true; $siWakeState.Account = Get-SIWakeAccount -Invoke $proStore.Invoke }
+    if (-not $siWakeState.Account) { return $null }
+    $wAcct = [string]$siWakeState.Account
+    Send-SIWakeRequest -Account $wAcct -Target $Target -Mode $Mode -By 'caj-si-flow' -Reason $Reason -Send { param($wq, $wt) $null = Send-SIQueueMessage -Account $wAcct -Queue $wq -Text $wt }
+}
+$siWakeOn = {
+    if ($HostKind -ne 'Container' -or -not $proStore -or -not (Get-Command -Name Get-SIWakeAccount -ErrorAction SilentlyContinue)) { return $false }
+    if (-not $siWakeState.Read) { $siWakeState.Read = $true; $siWakeState.Account = Get-SIWakeAccount -Invoke $proStore.Invoke }
+    [bool]$siWakeState.Account
+}
 $imageOnlyWake = {
     param([string]$UpdaterJob)
     if ($HostKind -ne 'Container' -or -not $proStore -or -not $armSeams) { return }
@@ -460,7 +482,9 @@ $imageOnlyWake = {
                         if ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } elseif ($row) { [string]$row.Value } else { '' } } `
             -SaveMark { param($Json) $null = & $proStore.Invoke (Get-SIImageOnlyWakeSaveSql) ([ordered]@{ Value = $Json; By = 'caj-si-flow' }) 'nonquery' } `
             -Executions { $ex = & $armSeams.Arm 'GET' ('{0}/{1}/executions' -f $armSeams.Base, $iwJob) $null; @($ex.value) } `
-            -Start { $uj = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $iwJob) $null
+            -Start { $wq = & $siWakeSend 'updater' 'image-only' 'an image-only security release waits for this install'
+                     if ($wq) { if ($wq.Ok) { return $wq.Line }; throw $wq.Why }
+                     $uj = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $iwJob) $null
                      $ur = & $armSeams.Arm 'POST' ('{0}/{1}/start' -f $armSeams.Base, $iwJob) (New-SIUpdateNowStartTemplate -Job $uj -Mode 'image-only')
                      if ($ur -and $ur.PSObject.Properties['name']) { [string]$ur.name } else { '' } }
         if ($iw.Line) { & $say $(if ($iw.Status -in @('start-failed', 'error')) { 'WARN' } else { 'INFO' }) $iw.Line }
@@ -679,6 +703,7 @@ $siEdgeOn = $false; $siEdgeBase = ''; $siEdgeSent = @{}; $siEdgeSay = $say
 if ($HostKind -eq 'Container' -and $armSeams -and "$($armSeams.Base)".Trim()) {
     try {
         if (-not (Get-Command -Name Start-SIHeartbeatEdge -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
+        if (-not (Get-Command -Name Test-SIHeartbeatEdgeDue -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-HeartbeatEdgeCap.ps1') }
         $siEdgeBase = [string]$armSeams.Base; $siEdgeOn = $true
     } catch { & $say 'WARN' ('the heartbeat at a run''s start and end is not sent from this runner ({0}) -- the half-hourly heartbeat goes on' -f $_.Exception.Message) }
 }
@@ -689,16 +714,27 @@ $siRunEdge = {
     if ($siEdgeR.Started) { & $siEdgeSay 'INFO' ('Invardia support link: the heartbeat at the run''s {0} was started ({1})' -f $(switch ($SiEdge) { 'run-start' { 'start' } 'findings-stored' { 'stored findings (Risk Analysis Detailed)' } default { 'end' } }), $siEdgeR.Execution) }
     elseif ($siEdgeR.Why -and $siEdgeR.Why -ne 'sent already for this run' -and -not $siEdgeSent.Contains('said')) { $siEdgeSent['said'] = $true; & $siEdgeSay 'WARN' ('Invardia support link: the heartbeat at the run''s edge could not be started ({0}) -- the half-hourly heartbeat goes on' -f $siEdgeR.Why) }
 }
+# HB-EDGE-1 cap (2026-12-08: "a run that starts and ends within 15 min sends only its end"): the run-start edge goes from the
+# run's beat once the run has run 15 minutes, only while it is Running, and only when no regular heartbeat reported it since it
+# started (Test-SIHeartbeatEdgeDue; run-end gets the slot); decided ONCE per run in this process
+$siEdgeStartLate = {
+    param($SiEdgeState)
+    if (-not $siEdgeOn -or -not $SiEdgeState -or -not "$($SiEdgeState.FlowRunId)".Trim()) { return }
+    $siEdgeKey = 'late|' + [string]$SiEdgeState.FlowRunId
+    if ($siEdgeSent.Contains($siEdgeKey) -or -not (Test-SIHeartbeatRunStartDue -StartedUtc $SiEdgeState.StartedUtc -NowUtc ([datetime]::UtcNow))) { return }
+    $siEdgeSent[$siEdgeKey] = $true
+    $siEdgeTick = $(if ($proStore) { Get-SIHeartbeatTickSentUtc -Invoke $proStore.Invoke } else { $null })
+    if (Test-SIHeartbeatEdgeDue -Edge 'run-start' -State $SiEdgeState -NowUtc ([datetime]::UtcNow) -TickSentUtc $siEdgeTick) { & $siRunEdge 'run-start' ([string]$SiEdgeState.FlowRunId) }
+}
 $onStep = {
     param($State, $StepRec, $Phase)
-    # #1567 HB-EDGE-1: the run's FIRST step starting = the run started (a resumed run: its first step in this process)
-    if ($Phase -eq 'Start' -and $State -and "$($State.FlowRunId)".Trim()) { try { & $siRunEdge 'run-start' ([string]$State.FlowRunId) } catch { } }
     # 3.1.85 HB-EDGE-1 (Invardia's release gate RELEASE-KPI-GATE-1 reads "Findings intact" from the heartbeat): the Detailed
     # Risk Analysis step ENDED with Success = its findings are stored -- one heartbeat now, so Security.domains[] is current
     # within minutes, not up to the next scheduled heartbeat. Once per run (Start-SIHeartbeatEdge -Sent); a failed step sends
-    # none (nothing new is stored -- the run's end sends its own).
+    # none (nothing new is stored -- the run's end sends its own). HB-EDGE-1 cap: only once the run has run 15 minutes -- a
+    # short run's findings ride on its run-end (Test-SIHeartbeatEdgeDue).
     if ($Phase -eq 'End' -and $siEdgeOn -and $State -and "$($State.FlowRunId)".Trim()) {
-        try { if (Test-SIHeartbeatFindingsEdge -Step $StepRec) { & $siRunEdge 'findings-stored' ([string]$State.FlowRunId) } } catch { }
+        try { if ((Test-SIHeartbeatFindingsEdge -Step $StepRec) -and (Test-SIHeartbeatEdgeDue -Edge 'findings-stored' -State $State -NowUtc ([datetime]::UtcNow))) { & $siRunEdge 'findings-stored' ([string]$State.FlowRunId) } } catch { }
     }
     # #1640 (a) + (b): the asset build marks the full statistics pass owed at its start, and its stale tables are refreshed at its end
     if ($Phase -in @('Start', 'End') -and $StepRec -and $statsOn -and $statsRecord -and (Test-SIPipelineAssetBuild -Job ([string]$StepRec.Job) -Map $siStepStats.Map)) {
@@ -841,7 +877,7 @@ $pipeRunOne = {
                 History = $(if ($runStore.PSObject.Methods['Recent']) { { $runStore.Recent() } } else { $null })
                 # si-flow-1204: a step far past its last time is asked for its newest sign of progress (cfg.StepProgress / cfg.StepPhaseTime)
                 StepProgress = $(if ($proStore -and (Get-Command -Name Get-SIStepProgressLast -ErrorAction SilentlyContinue)) { { param($j, $e, $s) Get-SIStepProgressLast -Invoke $proStore.Invoke -Job $j -Execution $e -SinceUtc $s } } else { $null })
-                Heartbeat = { param($s) $null = $control.HeartbeatLock($lockHolder, [string]$s.FlowRunId, (Get-SIPipelineStatusText -State $s -Definition $pipeDefinition)); & $releaseTick } }
+                Heartbeat = { param($s) $null = $control.HeartbeatLock($lockHolder, [string]$s.FlowRunId, (Get-SIPipelineStatusText -State $s -Definition $pipeDefinition)); & $releaseTick; try { & $siEdgeStartLate $s } catch { } } }
     foreach ($k in $retry.Keys) { $pArgs[$k] = $retry[$k] }
     if ($PipeReq) {
         $pArgs.FlowRunId = $PipeRunId; $pArgs.Trigger = [string]$PipeReq.Trigger; $pArgs.RequestedBy = [string]$PipeReq.RequestedBy; $pArgs.RequestId = [long]$PipeReq.Id; $pArgs.Note = [string]$PipeReq.Note
@@ -1005,7 +1041,26 @@ $updateRunning = if ($HostKind -eq 'Container') {
         # #1406: an update that is quiet while Azure runs it is waited for -- never stopped, its lock never taken over; said once
         if ($null -eq $global:SI_ExecutionQuietSaid) { $global:SI_ExecutionQuietSaid = @{} }
         if (@($upd.Quiet).Count) { Write-SIExecutionQuietOnce -Live @($upd.Quiet) -Log $say -Said $global:SI_ExecutionQuietSaid }
-        if (@($upd.Dead).Count) {
+        if (@($upd.Dead).Count -and (& $siWakeOn)) {
+            # d9d532f5: the queue start is on -- the engine stops NOTHING of the updater. It asks for ONE plain updater start per
+            # dead execution (si-wake-updater); the updater's own start stops the dead one (its overlap check, said and raised
+            # to Invardia) and runs. Until Azure shows that execution ended, the pipeline waits (the next wake-up looks again).
+            foreach ($dx in @($upd.Dead)) {
+                $dn = [string]$dx.Name
+                $dk = 'wake:' + $dn
+                # review 3.1.91 item 13: asked again once SIWakeDeadAskMinutes have passed (never only once per process: a request
+                # the receiver could not act on must not be the last one) -- at most one request per dead execution per 15 minutes
+                # per runner process, and one per wake-up of a new process (the receiver collapses repeats within its execution and
+                # the updater's own overlap check steps a second start aside)
+                if ($global:SI_ExecutionStopped.ContainsKey($dk) -and ([datetime]::UtcNow - [datetime]$global:SI_ExecutionStopped[$dk]).TotalMinutes -lt $siWakeDeadAskMinutes) { continue }
+                $wq = & $siWakeSend 'updater' '' ('dead-update:' + $dn)
+                if ($wq -and $wq.Ok) { $global:SI_ExecutionStopped[$dk] = [datetime]::UtcNow; & $say 'WARN' ('caj-si-updater execution {0} has stopped beating -- the updater is started through its queue ({1}); its own start stops the dead one' -f $dn, $wq.Line) }
+                elseif ($wq) { & $say 'WARN' ('caj-si-updater execution {0} has stopped beating, and the updater could not be asked to start ({1}) -- the next wake-up tries again' -f $dn, $wq.Why) }
+            }
+            # the 6-hour fallback of the stop path holds here too: a dead execution past it no longer holds the pipeline
+            $dHold = @(@($upd.Dead) | Where-Object { -not ($_.PSObject.Properties['PastFallback'] -and $_.PastFallback) })
+            if ($dHold.Count -and -not $upd.Running) { return ('caj-si-updater execution {0} (it has stopped beating; the updater''s own start stops it)' -f [string]$dHold[0].Name) }
+        } elseif (@($upd.Dead).Count) {
             # a dead update is STOPPED, said, and raised to Invardia; the waiting work goes on in this wake-up
             $updStop = Invoke-SIExecutionDeadStop -Dead @($upd.Dead) -OthersLive ([bool]$upd.Running) -Stopped $global:SI_ExecutionStopped -Log $say `
                 -Stop { param($n) $null = & $armSeams.Arm 'POST' (Get-SIExecutionStopPath -Base $armSeams.Base -Job $updaterJobName -Execution $n) @{} } `
@@ -1039,6 +1094,13 @@ if ($HostKind -eq 'Container' -and $updaterJobName) {
         $may = Get-SIPipelineUpdateStart -Waits $W -Executions @($ex.value)
         if ($may.Running) { return [pscustomobject]@{ Started = $true; Text = $may.Text } }
         if (-not $may.Start) { return [pscustomobject]@{ Started = $false; Text = $may.Text } }
+        # d9d532f5: the queue start is on -- ONE request on si-wake-updater instead of the start (the lock is released first, as below)
+        if (& $siWakeOn) {
+            if ($BeforeStart) { & $BeforeStart }
+            $wq = & $siWakeSend 'updater' 'pending-update' 'an update waits for the pipeline'
+            if (-not $wq -or -not $wq.Ok) { throw ('the updater could not be asked to start: {0}' -f $(if ($wq) { $wq.Why } else { 'the queue start is off' })) }
+            return [pscustomobject]@{ Started = $true; Text = ('{0} ({1})' -f $updaterJobName, $wq.Line) }
+        }
         $job = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $updaterJobName) $null
         # #1129: the install's lock is released right before the start -- the update's run gate then finds the install free
         if ($BeforeStart) { & $BeforeStart }

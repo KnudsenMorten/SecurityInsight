@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SecurityInsight: makes the install's database setup job caj-si-dbinit ready and runs it once -- for an EXISTING install
@@ -49,8 +48,11 @@
     . Connect-InvardiaSupport.ps1 -Environment <handle> -Reason 'SI database setup job'
     .\setup\Start-SIDbInitJob.ps1 -ResourceGroup <rg>
     .\setup\Start-SIDbInitJob.ps1 -ResourceGroup <rg> -Apply
+
+.LINK
+    https://invardia.com/docs/si/scripts/Start-SIDbInitJob/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_.()-]{1,90}$')][string]$ResourceGroup,
     [string]$SubscriptionId,
@@ -66,6 +68,12 @@ param(
     [switch]$PassThru,
     [ValidateSet('all', 'grants')][string]$Steps = 'all'
 )
+#Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Start-SIDbInitJob' -Quiet:([bool]$Arm)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
@@ -159,3 +167,4 @@ elseif ($run.Ok) { & $say 'Green' ('run {0}: Succeeded -- every identity was rea
 else { & $say 'Red' ('run {0}: {1} -- its lines: {2}' -f $(if ($run.Execution) { $run.Execution } else { '(not started)' }), $run.Status, (Get-SIDbInitLogText -ResourceGroup $ResourceGroup -Execution $run.Execution)) }
 if ($PassThru) { [pscustomobject]$result }
 elseif (-not $result.Ok) { exit 1 }
+} finally { Stop-SIScriptRun -Run $siRun }

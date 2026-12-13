@@ -70,6 +70,8 @@
         <p class="@(lr.Status == "rejected" ? "notice error" : "set-hint")" data-status="@lr.Status">Renewal: <strong>@lr.Status</strong> -- @lr.Summary Last check @Fmt.Time(lr.LastCheckUtc ?? lr.UpdatedAt)@(string.IsNullOrEmpty(lr.LastError) ? "." : "; last problem: " + lr.LastError)</p>
     }
     </div>
+    @* SECURITY-PACK-1: the security review pack, for the customer's security team *@
+    <p class="set-hint" data-security-pack><a href="@SI.Management.Web.Links.ProductLinks.SecurityPackUrl" target="_blank" rel="noopener">@SI.Management.Web.Links.ProductLinks.SecurityPackText</a></p>
 </section>
 
 <section class="set-card set-status" id="updates" aria-label="Updates">

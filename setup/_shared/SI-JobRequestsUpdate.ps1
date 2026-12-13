@@ -31,7 +31,7 @@ $script:SIJobRequestsUpdate = [ordered]@{
     Row        = 'JobRequestQueue'
     SenderRole = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a'   # Storage Queue Data Message Sender (built-in; the same id in every tenant)
     JobsApi    = '2025-07-01'
-    AppsApi    = '2024-03-01'
+    AppsApi    = '2025-07-01'   # a read of the web app here; SI's one Microsoft.App version (framework ACA-WRITE-API-1)
     StorageApi = '2023-01-01'
     AuthApi    = '2022-04-01'
 }

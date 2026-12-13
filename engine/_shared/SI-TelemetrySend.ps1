@@ -1233,7 +1233,7 @@ function Send-SITelemetryUplink {
         # -- kept ONLY to CLOSE support access at once when it went down (never to open or raise anything)
         $sup = Get-SISupportFromAnswer $answer
         [pscustomobject]@{ Status = 'ok'; Reason = 'uplink accepted'; Sent = $true; SupersededBy = (Get-SILicenceSupersededFromAnswer $answer); EnvironmentId = (Get-SIInvardiaEnvironmentIdFromAnswer $answer)
-                           SupportState = $sup.State; SupportLevel = $sup.Level }
+                           SupportState = $sup.State; SupportLevel = $sup.Level; SupportSessionId = $sup.SessionId; SupportSessionOpenedUtc = $sup.SessionOpenedUtc }
     } catch {
         [pscustomobject]@{ Status = 'failed'; Reason = "uplink POST failed: $($_.Exception.Message)"; Sent = $false; SupersededBy = ''; EnvironmentId = '' }
     }
@@ -1243,13 +1243,23 @@ function Get-SISupportFromAnswer {
     <# PURE. #1540: from Invardia's heartbeat answer -- support.state ('open' | 'closed') and supportConsent.level ('none' |
        'read' | 'troubleshoot' | 'setup'); '' for anything absent or off those lists (absent is NEVER read as closed). #>
     param([AllowNull()]$Answer)
-    $o = [pscustomobject]@{ State = ''; Level = '' }
+    $o = [pscustomobject]@{ State = ''; Level = ''; SessionId = ''; SessionOpenedUtc = '' }
     try {
         $get = { param($x, $n) if ($null -eq $x) { $null } elseif ($x -is [System.Collections.IDictionary]) { if ($x.Contains($n)) { $x[$n] } else { $null } } elseif ($x.PSObject.Properties[$n]) { $x.$n } else { $null } }
         $st = ("" + (& $get (& $get $Answer 'support') 'state')).Trim().ToLowerInvariant()
         if ($st -in 'open', 'closed') { $o.State = $st }
         $lv = ("" + (& $get (& $get $Answer 'supportConsent') 'level')).Trim().ToLowerInvariant()
         if ($lv -in 'none', 'read', 'troubleshoot', 'setup') { $o.Level = $lv }
+        # SUPPORT-ACCESS-1 point 3: supportConsent.sessionId (a lower-case GUID, else '') + openedUtc of the session open now --
+        # kept with this install's own session record, so a closed session reports the id it was opened for
+        $sid = ("" + (& $get (& $get $Answer 'supportConsent') 'sessionId')).Trim().ToLowerInvariant()
+        if ($sid -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+            $o.SessionId = $sid
+            $ou = & $get (& $get $Answer 'supportConsent') 'openedUtc'
+            $d = [datetime]::MinValue
+            if ($ou -is [datetime]) { $o.SessionOpenedUtc = $ou.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+            elseif ([datetime]::TryParse(("" + $ou), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$d)) { $o.SessionOpenedUtc = $d.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+        }
     } catch { }
     $o
 }

@@ -41,8 +41,11 @@
 .EXAMPLE
     . C:\claude-sessions\Invardia\tools\Connect-InvardiaSupport.ps1 -Environment <handle> -Reason 'read only: built-in sign-in standard check'
     .\setup\Test-SIBuiltInAuthStandard.ps1 -ResourceGroupName <rg> -SubscriptionId <sub> -Name <handle>
+
+.LINK
+    https://invardia.com/docs/si/scripts/Test-SIBuiltInAuthStandard/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$ResourceGroupName = $(if ($global:SI_Bootstrap_ResourceGroupName) { [string]$global:SI_Bootstrap_ResourceGroupName } else { '' }),
     [string]$SubscriptionId = $(if ($global:SI_Bootstrap_SubscriptionId) { [string]$global:SI_Bootstrap_SubscriptionId } else { [string]$global:SI_AzSubscriptionId }),
@@ -56,6 +59,10 @@ param(
 )
 
 #Requires -Version 7.0
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Test-SIBuiltInAuthStandard' -Quiet:([bool]$Arm)
+try {
 $ErrorActionPreference = 'Stop'
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-BuiltInAuthStandard.ps1'))
 if (-not $ResourceGroupName) { throw 'Give -ResourceGroupName: the resource group of the install''s ca-si-* apps. Nothing was read.' }
@@ -108,3 +115,4 @@ Write-Host $line
 if (@($r.Leftovers).Count) { Write-Host ('      LEFTOVERS {0}: {1}' -f $Name, (@($r.Leftovers) -join ' | ')) }
 foreach ($n in @($facts.Notes)) { Write-Host ('      note {0}: {1}' -f $Name, $n) }
 [pscustomobject]@{ Install = $Name; Ok = $r.Ok; Diff = @($r.Diff); Leftovers = @($r.Leftovers); Notes = @($facts.Notes); Summary = $r.Summary; Line = $line }
+} finally { Stop-SIScriptRun -Run $siRun }

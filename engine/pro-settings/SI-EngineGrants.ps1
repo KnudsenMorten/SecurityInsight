@@ -75,6 +75,9 @@ $script:SIEngineDenies = @(
     # #1637: the support query's own install values and the updater's check of its job -- written ONLY by the updater; the
     # support read identity reads them through its view (a value the engine could write would let it choose the job's scope)
     @{ Object = 'cfg.SupportQueryInstall'; Verbs = 'INSERT, UPDATE, DELETE' }
+    # d9d532f5 (review 3.1.91 item 2): the queue start's switch, the read-back finding and the receiver's check -- written ONLY by
+    # the updater (a value the engine could write would let it hide what it holds on the wake queues)
+    @{ Object = 'cfg.UpdaterWakeState';   Verbs = 'INSERT, UPDATE, DELETE' }
 )
 
 # Object-level grants: every cfg table / view / procedure the engine touches, with exactly the verbs its code uses
@@ -126,6 +129,7 @@ $script:SIEngineObjectGrants = @(
     @{ Object = 'cfg.GovernanceState';         Verbs = 'SELECT, INSERT' }
     @{ Object = 'cfg.GuardAccept';             Verbs = 'SELECT' }                   # the owner's acceptance (written only by cfg.GuardAcceptSet)
     @{ Object = 'cfg.SupportQueryInstall';     Verbs = 'SELECT' }                   # #1637: the heartbeat reads the updater's check of the support query job (si-upd-0808)
+    @{ Object = 'cfg.UpdaterWakeState';        Verbs = 'SELECT' }                   # d9d532f5: the engine reads the queue start's switch; the heartbeat its findings (si-upd-0811 / 0812)
     @{ Object = 'cfg.GuardEvent';              Verbs = 'SELECT, INSERT, UPDATE' }   # Send-SIGuardEvent
     @{ Object = 'cfg.GuardRelease';            Verbs = 'SELECT, INSERT, UPDATE' }   # a release consumed by the run it was for
     @{ Object = 'cfg.GuardState';              Verbs = 'SELECT, INSERT, UPDATE' }   # (MERGE)

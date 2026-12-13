@@ -688,6 +688,14 @@ function ConvertTo-SISupportSessionUtc {
     Format-SISupportGrantUtc $d
 }
 
+function ConvertTo-SISupportSessionId {
+    <# PURE. SUPPORT-ACCESS-1 point 3: a support session id as the wire carries it -- the value lower-cased when it is then
+       exactly ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$, else '' (the field is left off). #>
+    param($Value)
+    $v = ("" + $Value).Trim().ToLowerInvariant()
+    if ($v -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $v } else { '' }
+}
+
 function ConvertTo-SISupportSessionsWire {
     <#
         PURE. The session record (a JSON text, or the parsed entries) -> the SupportSessions array exactly in Invardia's shape:
@@ -720,6 +728,9 @@ function ConvertTo-SISupportSessionsWire {
         $rs = ("" + (& $get $i 'reason')).Trim(); if ($rs -and $rs.Length -le $c.ReasonMax -and $rs -notmatch $ctl) { $e.reason = $rs }
         $tk = ("" + (& $get $i 'ticket')).Trim(); if ($tk -and $tk.Length -le $c.TicketMax -and $tk -cmatch $c.TicketRx) { $e.ticket = $tk }
         $by = ("" + (& $get $i 'openedBy')).Trim(); if ($by -and $by.Length -le $c.ByMax -and $by -notmatch $ctl) { $e.openedBy = $by }
+        # SUPPORT-ACCESS-1 point 3 (Invardia 1.0.1798, additive): the back office's session id the session was opened for --
+        # sent only as a lower-case GUID, else the key alone is left out
+        $sid = ConvertTo-SISupportSessionId (& $get $i 'sessionId'); if ($sid) { $e.sessionId = $sid }
         $out.Add([pscustomobject]$e)
     }
     # unrolled on purpose: callers collect it with @( ) (none = nothing)
@@ -751,6 +762,23 @@ function Add-SISupportSessionEvent {
         'close' {
             foreach ($s in $list) { if (-not $s.closedUtc -and [string]$s.untilUtc -gt $at) { $s.closedUtc = $at } }
         }
+        'session' {
+            # SUPPORT-ACCESS-1 point 3: Invardia's answer names the support session open NOW (supportConsent.sessionId, and
+            # openedUtc = its first start): it is kept with the newest session of this record that is still open, has no id
+            # yet and opened at or after that start (10 minutes' clock slack) -- so the session, once closed, reports the id it
+            # was opened for. An id already on record, a malformed id or no such session = nothing changes.
+            $sid = ConvertTo-SISupportSessionId (& $get 'sessionId')
+            if ($sid -and -not @($list | Where-Object { $_.PSObject.Properties['sessionId'] -and [string]$_.sessionId -eq $sid }).Count) {
+                $from = ConvertTo-SISupportSessionUtc (& $get 'sessionOpenedUtc')
+                $floor = if ($from) { Format-SISupportGrantUtc (([datetime]::Parse($from, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal')).AddMinutes(-10)) } else { '' }
+                $cand = @($list | Where-Object { -not $_.closedUtc -and -not $_.PSObject.Properties['sessionId'] -and [string]$_.openedUtc -ge $floor -and [string]$_.untilUtc -gt $at } |
+                    Sort-Object -Property @{ Expression = { $_.openedUtc }; Descending = $true })
+                # review L-e: with no readable start to match against, the id goes only to the ONE open session without an id
+                # (two or more = it cannot be told which -- nothing is attached)
+                $hit = if ($from) { $cand | Select-Object -First 1 } elseif ($cand.Count -eq 1) { $cand[0] } else { $null }
+                if ($hit) { $hit | Add-Member -NotePropertyName 'sessionId' -NotePropertyValue $sid -Force }
+            }
+        }
     }
     ConvertTo-SISupportSessionsWire -Record $list.ToArray()
 }
@@ -764,7 +792,7 @@ function Save-SISupportSessionEvent {
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$Event, [string]$By = 'caj-si-support-grant')
     try {
         $get = { param($n) if ($Event -is [System.Collections.IDictionary]) { $Event[$n] } elseif ($Event.PSObject.Properties[$n]) { $Event.$n } else { $null } }
-        if ("$(& $get 'result')" -ne 'ok' -or "$(& $get 'action')" -notin 'open', 'close') { return '' }
+        if ("$(& $get 'result')" -ne 'ok' -or "$(& $get 'action')" -notin 'open', 'close', 'session') { return '' }
         # read, change, write only if nobody wrote in between (compare and swap); lost the race = read again, at most 5 times
         for ($try = 1; $try -le 5; $try++) {
             # #1540 round 2: ONE value in mode scalar -- the one mode BOTH seam kinds run (the grant job's record seam and the
@@ -774,9 +802,14 @@ function Save-SISupportSessionEvent {
             try { $before = @(ConvertTo-SISupportSessionsWire -Record $prev) } catch { $before = @() }   # an unreadable record starts again
             $after = @(Add-SISupportSessionEvent -Sessions $before -Event $Event)
             $json = if ($after.Count) { ConvertTo-Json -InputObject ([object[]]$after) -Depth 4 -Compress } else { '[]' }
+            # SUPPORT-ACCESS-1 point 3: a session id that changes nothing (already kept, or no session it belongs to) writes nothing
+            if ("$(& $get 'action')" -eq 'session') {
+                $was = if ($before.Count) { ConvertTo-Json -InputObject ([object[]]@(ConvertTo-SISupportSessionsWire -Record $before)) -Depth 4 -Compress } else { '[]' }
+                if ($was -eq $json) { return '' }
+            }
             $saved = Read-SISupportGrantValue -Invoke $Invoke -Sql (Get-SISupportSessionRecordSaveSql) -Params @{ Value = $json; Prev = $prev; By = $By }
             if ($saved -eq '') { return ('support sessions: the database gave no answer to the write -- the {0} is not recorded (the grant is not affected)' -f "$(& $get 'action')") }
-            if ($saved -eq '1') { return ('support sessions: the {0} is recorded ({1} session(s) on record)' -f "$(& $get 'action')", $after.Count) }
+            if ($saved -eq '1') { return ('support sessions: the {0} is recorded ({1} session(s) on record)' -f $(if ("$(& $get 'action')" -eq 'session') { 'support session id' } else { "$(& $get 'action')" }), $after.Count) }
         }
         'support sessions: the record changed under this job five times -- the {0} is not recorded (the grant is not affected)' -f "$(& $get 'action')"
     } catch { 'support sessions: the record could not be written ({0}) -- the grant is not affected' -f (($_.Exception.Message -split "`n")[0]) }
@@ -794,6 +827,24 @@ function Get-SISupportSessionsField {
         $w = @(ConvertTo-SISupportSessionsWire -Record $val)
         [pscustomobject]@{ Wire = [object[]]$w; Line = ('support sessions: {0} on record' -f $w.Count) }
     } catch { [pscustomobject]@{ Wire = $null; Line = ('support sessions: not sent this time -- {0}' -f (($_.Exception.Message -split "`n")[0])) } }
+}
+
+function Save-SISupportSessionIdFromAnswer {
+    <#
+        SUPPORT-ACCESS-1 point 3 (Invardia 1.0.1798, additive): the heartbeat's answer (Send-SIHeartbeatTick's result:
+        SupportSessionId + SupportSessionOpenedUtc, from supportConsent.sessionId / openedUtc) names the support session open
+        now -- kept with this install's own session record (Add-SISupportSessionEvent 'session'), so the session, once it is
+        reported closed, carries the id it was opened for and closes Invardia's record on the same heartbeat. No id, a
+        malformed id, or nothing to change = nothing written ('' back). Display only: never grants anything. NEVER throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, $Result, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        if ($null -eq $Result -or -not $Result.PSObject.Properties['SupportSessionId']) { return '' }
+        $sid = ConvertTo-SISupportSessionId $Result.SupportSessionId
+        if (-not $sid) { return '' }
+        $opened = if ($Result.PSObject.Properties['SupportSessionOpenedUtc']) { [string]$Result.SupportSessionOpenedUtc } else { '' }
+        Save-SISupportSessionEvent -Invoke $Invoke -By 'caj-si-heartbeat' -Event ([pscustomobject]@{ action = 'session'; result = 'ok'; atUtc = (Format-SISupportGrantUtc $NowUtc); sessionId = $sid; sessionOpenedUtc = $opened })
+    } catch { 'support sessions: the support session id was not kept ({0})' -f (($_.Exception.Message -split "`n")[0]) }
 }
 
 # =====================================================================================================================

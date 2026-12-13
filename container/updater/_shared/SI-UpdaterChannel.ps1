@@ -39,8 +39,41 @@ function Save-SIUpdaterInstalledRecord {
         $tags = @{ 'si-installed' = $Version; 'si-installed-utc' = ('{0:yyyy-MM-ddTHH:mm:ssZ}' -f [datetime]::UtcNow); 'si-installed-by' = 'caj-si-updater' }
         if ($Commit) { $tags['si-installed-commit'] = $Commit }
         Update-SIUpdaterTags -ResourceId $ResourceId -Tags $tags
+        # N1: the same record in the UPDATER's own row (cfg.UpdaterWakeState 'UpdaterRelease': the engine is denied every
+        # write there) -- the queue start takes the release it pins from THIS row, never from a job tag
+        if ($script:SIUpdaterProStore -and $script:SIUpdaterProStore.Invoke) {
+            try { $null = Save-SIUpdaterReleaseRow -Sql { param($Q, $P, $M) & $script:SIUpdaterProStore.Invoke $Q $P $M } -Version $Version -Commit $Commit }
+            catch { Write-UpdLog ("WARNING: the release record could not be written to the database: {0}" -f $_.Exception.Message) }
+        }
         return $true
     } catch { Write-UpdLog ("WARNING: what now runs could not be recorded on the updater job: {0}" -f $_.Exception.Message); return $false }
+}
+
+function ConvertTo-SIUpdaterReleaseRecordJson {
+    <# PURE. N1: the updater's record of the release it installed -- {"version","commit","utc"} (cfg.UpdaterWakeState 'UpdaterRelease'). #>
+    param([Parameter(Mandatory)][string]$Version, [AllowEmptyString()][string]$Commit = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    ConvertTo-Json -Compress -InputObject ([ordered]@{ version = $Version.Trim(); commit = "$Commit".Trim().ToLowerInvariant(); utc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) })
+}
+
+function Get-SIUpdaterReleaseRowSql {
+    <# PURE. N1: the ONE write of cfg.UpdaterWakeState 'UpdaterRelease' (@Value), marked as the updater's. #>
+    @"
+IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM cfg.UpdaterWakeState WHERE Name = N'UpdaterRelease')
+        UPDATE cfg.UpdaterWakeState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = N'UpdaterRelease' AND (Value <> @Value OR UpdatedBy <> N'caj-si-updater');
+    ELSE INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'UpdaterRelease', @Value, N'caj-si-updater');
+END
+"@
+}
+
+function Save-SIUpdaterReleaseRow {
+    <# N1: writes the updater's release record (-Sql { param($Query, $Params, $Mode) }). Only a readable version is written. #>
+    param([Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][string]$Version, [AllowEmptyString()][string]$Commit = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($Version.Trim() -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { return $false }
+    if ("$Commit".Trim() -and "$Commit".Trim() -notmatch '^[0-9a-fA-F]{7,40}$') { $Commit = '' }
+    $null = & $Sql (Get-SIUpdaterReleaseRowSql) @{ Value = (ConvertTo-SIUpdaterReleaseRecordJson -Version $Version -Commit $Commit -NowUtc $NowUtc) } 'nonquery'
+    $true
 }
 
 function Get-SIUpdaterBusyJobs {

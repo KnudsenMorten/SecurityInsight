@@ -110,7 +110,9 @@ function Start-SIHeartbeatEdge {
         $call = { param($m, $p, $b) if ($Arm) { & $Arm $m $p $b } else { Invoke-SIHeartbeatEdgeArm -Method $m -Path $p -Body $b -ApiVersion $ApiVersion } }
         $j = & $call 'GET' $path $null
         if ($null -eq $j) { return (& $res $false '' ('{0} is not a job of this install' -f $Job)) }
-        $r = & $call 'POST' ($path + '/start') (New-SIJobStartTemplate -Job $j -Env ([ordered]@{ SI_HEARTBEAT_EXTRA = $Edge }) -What $Job)
+        # HB-EDGE-1 cap: the run is named, so the heartbeat job keeps ONE edge per run and edge (a cancel's run-end + the runner's)
+        $edgeEnv = [ordered]@{ SI_HEARTBEAT_EXTRA = $Edge }; if ("$FlowRunId".Trim()) { $edgeEnv.SI_HEARTBEAT_RUNID = "$FlowRunId".Trim() }
+        $r = & $call 'POST' ($path + '/start') (New-SIJobStartTemplate -Job $j -Env $edgeEnv -What $Job)
         $n = ''; if ($r) { if ($r.PSObject.Properties['name']) { $n = [string]$r.name }; if (-not $n -and $r.PSObject.Properties['id'] -and $r.id) { $n = ([string]$r.id -split '/')[-1] } }
         & $res $true $n ''
     } catch { & $res $false '' ([string]$_.Exception.Message) }

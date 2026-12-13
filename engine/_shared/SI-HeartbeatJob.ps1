@@ -1202,6 +1202,8 @@ function Send-SIHeartbeatTick {
         # an open support grant at once when it went down; '' = not said
         $sentRes | Add-Member -NotePropertyName 'SupportState' -NotePropertyValue $(if ($s.Result.PSObject.Properties['SupportState']) { [string]$s.Result.SupportState } else { '' }) -Force
         $sentRes | Add-Member -NotePropertyName 'SupportLevel' -NotePropertyValue $(if ($s.Result.PSObject.Properties['SupportLevel']) { [string]$s.Result.SupportLevel } else { '' }) -Force
+        # SUPPORT-ACCESS-1 point 3: the answer's supportConsent.sessionId (+ its openedUtc) -- kept with the session record
+        foreach ($sp in 'SupportSessionId', 'SupportSessionOpenedUtc') { $sentRes | Add-Member -NotePropertyName $sp -NotePropertyValue $(if ($s.Result.PSObject.Properties[$sp]) { [string]$s.Result.$sp } else { '' }) -Force }
         # round 2: WHEN the answer was received (the real clock) -- a session opened after it is not judged by it
         $sentRes | Add-Member -NotePropertyName 'SupportAnswerUtc' -NotePropertyValue ([datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)) -Force
         $sentRes

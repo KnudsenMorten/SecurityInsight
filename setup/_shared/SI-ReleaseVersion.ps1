@@ -90,11 +90,27 @@ function Test-SIReleaseMajorJump {
 }
 
 function Test-SIReleaseSameCommit {
-    <# PURE. Two commit ids name the same commit (one may be the short form of the other). Empty = never. #>
+    <# PURE. Two commit ids name the same commit: BOTH full 40-hex ids and equal (case ignored). BUILD-COMMIT-1: never a
+       prefix match -- a short recorded commit names no commit here. Empty = never. #>
     param([AllowNull()][AllowEmptyString()][string]$A, [AllowNull()][AllowEmptyString()][string]$B)
-    $x = "$A".Trim(); $y = "$B".Trim()
-    if (-not $x -or -not $y) { return $false }
-    $x.StartsWith($y, [StringComparison]::OrdinalIgnoreCase) -or $y.StartsWith($x, [StringComparison]::OrdinalIgnoreCase)
+    $x = "$A".Trim().ToLowerInvariant(); $y = "$B".Trim().ToLowerInvariant()
+    if ($x -notmatch '^[0-9a-f]{40}$' -or $y -notmatch '^[0-9a-f]{40}$') { return $false }
+    $x -ceq $y
+}
+
+function Test-SIReleaseRefNamed {
+    <# PURE. BUILD-COMMIT-1 (review A-L2): may -Ref be handed to git rev-parse to find a release commit? Only a full 40-hex id
+       or a NAMED ref (HEAD, origin/si-v3, a tag): never a short id (any all-hex text that is not 40 characters), and never a
+       ref with revision syntax (^ ~ : @{) -- "abc1234^0" / "abc1234~0" would make git expand a short id by its prefix.
+       Empty = $false. #>
+    param([AllowNull()][AllowEmptyString()][string]$Ref)
+    $r = "$Ref".Trim()
+    if (-not $r) { return $false }
+    if ($r -match '^[0-9a-fA-F]{40}$') { return $true }
+    if ($r -match '^[0-9a-fA-F]+$') { return $false }
+    if ($r.IndexOfAny([char[]]@('^', '~', ':')) -ge 0 -or $r.Contains('@{')) { return $false }
+    if ($r -match '^[0-9a-fA-F]{4,39}[^0-9a-zA-Z_./-]') { return $false }
+    $true
 }
 
 function Get-SINextReleaseVersion {

@@ -59,8 +59,44 @@ $installed = {
     if (-not $sub -or -not $rg) { throw 'where the install''s jobs are is not known (SI_JOBS_SUBSCRIPTIONID / SI_JOBS_RESOURCEGROUP)' }
     @(Invoke-SIArm -Method GET -Path (& $jobsPath) -ApiVersion $armApi -List | ForEach-Object { [string]$_.name } | Where-Object { $_ -like 'caj-si-*' })
 }
+# d9d532f5 (framework RIGHTS-1 7b): THE QUEUE START -- a request for the updater, the image check or dbinit is forwarded as ONE
+# request on that job's own queue (si-wake-*; this identity's only right there: Sender) once the queue start is on: the
+# updater marks its receiver caj-si-updater-wake with the tag si-wake-queue = the account (this job has no database). The
+# receiver starts the job as the updater identity, with its stored template; only the values its allow-list names pass
+# (the updater: SI_UPDATER_MODE apply-settings; the image check and dbinit: none). Off = the start below, as before.
+$wakeTargets = @{ 'caj-si-updater' = 'updater'; 'caj-si-image-check' = 'image-check'; 'caj-si-dbinit' = 'dbinit' }
+$wakeRead = @{ Done = $false; Account = '' }
+$wakeAccount = {
+    if (-not $wakeRead.Done) {
+        $wakeRead.Done = $true
+        try {
+            $wj = Invoke-SIArm -Method GET -Path ('{0}/caj-si-updater-wake' -f (& $jobsPath)) -ApiVersion $armApi -AllowNotFound
+            $wt = if ($wj -and $wj.PSObject.Properties['tags'] -and $wj.tags -and $wj.tags.PSObject.Properties['si-wake-queue']) { "$($wj.tags.'si-wake-queue')".Trim().ToLowerInvariant() } else { '' }
+            if ($wt -match '^[a-z0-9]{3,24}$') { $wakeRead.Account = $wt }
+        } catch { $wakeRead.Account = '' }
+    }
+    [string]$wakeRead.Account
+}
+if (-not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-WakeSend.ps1') }
 $start = {
     param([string]$Job, [System.Collections.IDictionary]$Env)
+    if ($wakeTargets.ContainsKey($Job) -and (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) {
+        $wa = & $wakeAccount
+        if ($wa) {
+            $tgt = $wakeTargets[$Job]; $mode = ''; $who = 'caj-si-job-requests'
+            foreach ($k in @($Env.Keys)) {
+                if ($tgt -eq 'updater' -and [string]$k -ceq 'SI_UPDATER_MODE') { $mode = [string]$Env[$k]; continue }
+                # the web app's audit attribution (ChangeAttribution.JobEnv) is not carried: free text never reaches the
+                # receiver; who asked goes in the request's "by" (said in the receiver's line), the correlation id stays here
+                if ([string]$k -ceq 'SI_AUDIT_STARTED_BY') { if ("$($Env[$k])".Trim()) { $who = "$($Env[$k])".Trim() }; continue }
+                if ([string]$k -ceq 'SI_AUDIT_CID') { continue }
+                throw ('{0} is started through its queue, which takes no {1}' -f $Job, $k)
+            }
+            $wr = Send-SIWakeRequest -Account $wa -Target $tgt -Mode $mode -By $who -Reason 'a person asked in the web app' -Send { param($wq, $wt) $null = Send-SIQueueMessage -Account $wa -Queue $wq -Text $wt }
+            if (-not $wr.Ok) { throw $wr.Why }
+            return $wr.Line
+        }
+    }
     $path = '{0}/{1}' -f (& $jobsPath), $Job
     $body = [ordered]@{}
     if ($Env -and $Env.Count) {
@@ -74,5 +110,10 @@ $start = {
     $n
 }
 
-$r = Invoke-SIJobRequestsJob -Receive $receive -Remove $remove -Installed $installed -Start $start -NowUtc ([datetime]::UtcNow) -Say $say
+# #1672: the engine's own jobs (they carry exactly this job's identity), read once when a request needs them
+$scope = {
+    if (-not $sub -or -not $rg -or -not (Get-Command -Name Get-SIEngineJobScope -ErrorAction SilentlyContinue)) { return $null }
+    Get-SIEngineJobScope -Jobs @(Invoke-SIArm -Method GET -Path (& $jobsPath) -ApiVersion $armApi -List) -OwnJob $contract.Job
+}
+$r = Invoke-SIJobRequestsJob -Receive $receive -Remove $remove -Installed $installed -Start $start -NowUtc ([datetime]::UtcNow) -Say $say -Scope $scope
 exit $r.ExitCode

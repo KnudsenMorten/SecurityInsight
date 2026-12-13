@@ -47,7 +47,7 @@
          name it.
       4. HOW IT RUNS (Invoke-SIQuickGateRun): every suite in its own pwsh 7 process (tests\pester\_Invoke-GateShard.ps1),
          the web app's build + tests in one more (tests\pester\_Invoke-GateDotnet.ps1), up to 12 at once, each with an empty
-         standard input. A line the moment each finishes; every 60 s what still runs.
+         standard input. A line the moment each finishes; at least every 30 s what still runs (TEST-PROGRESS-1).
       5. A HANG IS NOT TIME (TEST-FAST, owner 2026-11-02): no clock ends a suite or the gate. A suite (or the web app's
          part) whose output has not grown for -HangSeconds (fast-gate.map.json quick.hangSeconds, 300 = 5 minutes) is
          ENDED -- its whole process tree, by process id (Stop-SIGateProcessTree), never by name -- and reported red BY
@@ -146,7 +146,8 @@ param(
     # A HANG IS NOT TIME: a suite whose output has not grown for this long is ended, red, by name; 0 = fast-gate.map.json
     # quick.hangSeconds (300 = 5 minutes). A shorter one is for the gate's own tests.
     [ValidateRange(0, 3600)][int]$HangSeconds = 0,
-    [ValidateRange(1, 600)][int]$ProgressSeconds = 60,
+    # TEST-PROGRESS-1 (framework): a progress line at least every 30 s -- never a longer gap
+    [ValidateRange(1, 30)][int]$ProgressSeconds = 30,
     # the older COVERING selection (every suite that covers each changed path), as a diagnostic: -ListOnly only
     [switch]$Precise,
     # tests: define the functions only
@@ -862,11 +863,11 @@ function Invoke-SIQuickGateRun {
         tree, by process id (Stop-SIGateProcessTree) -- and is State 'Hung' ("HUNG -- printed nothing for N min", by
         name); every other item carries on and its result stands. Every queued item starts; there is no whole-gate limit.
         One line the moment an item finishes (-OnFinish turns the finished item into its status text and colour), and
-        every -ProgressSeconds (60) the clock time and what still runs. Returns one result per item: @{ Name; Kind; State
+        every -ProgressSeconds (30, at most 30: TEST-PROGRESS-1) the clock time and what still runs. Returns one result per item: @{ Name; Kind; State
         (Done | Hung | StartFailed); Seconds; ExitCode; Note; Ended; Out; Err; Item }.
     #>
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items, [Parameter(Mandatory)][string]$Work, [int]$Throttle = 12,
-          [double]$HangSeconds = 300, [double]$ProgressSeconds = 60, [scriptblock]$OnFinish, [hashtable]$HangOverride = @{})
+          [double]$HangSeconds = 300, [double]$ProgressSeconds = 30, [scriptblock]$OnFinish, [hashtable]$HangOverride = @{})
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $min = { param([double]$s) $m = [Math]::Max(0.1, [Math]::Round($s / 60, 1, [MidpointRounding]::AwayFromZero)); if ($m -eq [Math]::Floor($m)) { ([int]$m).ToString($inv) } else { $m.ToString('0.0', $inv) } }
     $clockText = { (Get-Date).ToString('HH:mm:ss', $inv) }
@@ -875,6 +876,8 @@ function Invoke-SIQuickGateRun {
     $noInput = Join-Path $Work 'no-input.txt'; [IO.File]::WriteAllText($noInput, '')
     $queue = New-Object System.Collections.Generic.Queue[object]; foreach ($i in $Items) { $queue.Enqueue($i) }
     $running = New-Object System.Collections.Generic.List[object]; $results = New-Object System.Collections.Generic.List[object]
+    # TEST-PROGRESS-1: never more than 30 s between two progress lines (a larger or a non-positive value is 30)
+    if ($ProgressSeconds -le 0 -or $ProgressSeconds -gt 30) { $ProgressSeconds = 30 }
     $clock = [Diagnostics.Stopwatch]::StartNew(); $nextProgress = $ProgressSeconds; $n = 0
     $finish = {
         param($r)

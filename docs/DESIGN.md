@@ -11368,6 +11368,13 @@ setup: a refusal is one line.
 **Existing installs** -- `setup/Set-SISecurityBaseline.ps1` through the Support app (the pattern below), steps `proof`,
 `registry-admin-off`, `keyvault-purge-protection`, `sql-audit`. The proof also REPORTS (never changes) whether the web
 app holds "Container Apps Jobs Contributor" on the resource group.
+**Narrowing the engine's job right (#1672, support step).** SecurityInsight gives the engine identity "Container Apps Jobs
+Contributor" per engine-own job and never removes the old resource-group-wide assignment itself; Invardia support removes it
+once per install. Before removing it, support reads ONLY `cfg.UpdaterWakeState`, name `EngineJobGrants`, and only a row
+with `UpdatedBy = 'caj-si-updater'`; that row must say the per-job grants are done (`readBack` true, every job `present` or
+`granted`) for the engine identity the queue start pinned (`cfg.UpdaterWakeState` `UpdaterWakeRights`.engine = the row's
+`principalId`). `cfg.InstallState` `EngineJobGrants` (the place before 3.1.91) is not a source for this step and is never
+acted on. If Invardia automates the step later, it reads exactly that row.
 **The updater** converges two of them on every update run: Key Vault purge protection, and SQL auditing (on where it is
   off, the groups and the filter to the state above, read back; a foreign audit target left as it is; a failed read of the
   identities changes no filter that is already set). Neither ever fails or holds the update. The registry's admin user

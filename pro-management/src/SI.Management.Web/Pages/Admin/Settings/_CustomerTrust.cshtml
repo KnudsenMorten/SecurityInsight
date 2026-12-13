@@ -1,0 +1,50 @@
+@inject SI.Management.Web.Changes.CustomerTrustReader TrustReader
+@using SI.Management.Web.Changes
+@* #1639 (framework CUSTOMER-TRUST-LAYER-1 point 7; owner: "no gui option, but info and alerts should be shown in gui"): the
+   customer CA certificate as the updater last read it (cfg.InstallState 'TrustLayer'). READ ONLY -- no switch, no form:
+   it is set up only by Invardia support with the customer (Set-SICustomerTrustCa.ps1). The words are the shared text set's. *@
+@{
+    CustomerTrustState? trust = null; string? trustError = null;
+    try { trust = await TrustReader.ReadAsync(Context.RequestAborted); }
+    catch (Exception ex) when (ex is not OperationCanceledException) { trustError = ex.Message; }
+    var today = DateTime.UtcNow;
+}
+<section class="set-card set-status" id="customer-trust" aria-label="@CustomerTrustState.Title" data-customer-trust>
+    <h3>@CustomerTrustState.Title</h3>
+    @if (trustError is not null)
+    {
+        <p class="set-hint" data-customer-trust-state="not-read">@CustomerTrustState.NotReadYet</p>
+    }
+    else if (trust is null)
+    {
+        <p class="set-hint" data-customer-trust-state="not-read">@CustomerTrustState.NotReadYet</p>
+    }
+    else
+    {
+        @foreach (var (tone, text) in trust.Alerts(today))
+        {
+            <p class="notice @(tone == "bad" ? "error" : "warn")" role="status" data-customer-trust-alert="@tone">@text</p>
+        }
+        @if (!trust.Enabled && !trust.Unreadable)
+        {
+            <p class="set-licence" data-customer-trust-state="off">@CustomerTrustState.Off</p>
+        }
+        else if (trust.Enabled)
+        {
+            <p class="set-licence" data-customer-trust-state="@(trust.Mounted ? "on" : "partial")">@(trust.Mounted ? CustomerTrustState.On : CustomerTrustState.Partial)</p>
+            @if (trust.Certs.Count > 0)
+            {
+                <table class="grid" data-customer-trust-certs>
+                    <thead><tr><th>@CustomerTrustState.ColCertificate</th><th>@CustomerTrustState.ColThumbprint</th><th>@CustomerTrustState.ColExpires</th></tr></thead>
+                    <tbody>
+                    @foreach (var c in trust.Certs)
+                    {
+                        <tr><td>@c.Subject</td><td><code class="tech">@c.Thumbprint</code></td><td><time datetime="@CustomerTrustState.Day(c.NotAfter)">@CustomerTrustState.Day(c.NotAfter)</time> @CustomerTrustState.AfterDate(c, today)</td></tr>
+                    }
+                    </tbody>
+                </table>
+            }
+        }
+    }
+    <p class="set-hint" data-customer-trust-support>@CustomerTrustState.Support</p>
+</section>

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SecurityInsight Pro: installs the CERTIFICATE-SIGNED GRANT PROCEDURE cfg.ApplyComponentGrants on an EXISTING install,
@@ -44,8 +43,11 @@
     (the plan) -- then the same with -Apply
 .EXAMPLE
     .\setup\Install-SIGrantProcedure.ps1 -Server <sql server> -Database sqldb-si-pro -UpdaterUser uami-si-updater -RemoveSecurityAdmin -Apply
+
+.LINK
+    https://invardia.com/docs/si/scripts/Install-SIGrantProcedure/
 #>
-[CmdletBinding(DefaultParameterSetName = 'Install')]
+[CmdletBinding(DefaultParameterSetName = 'Install', SupportsShouldProcess = $true)]
 param(
     [Parameter(Mandatory)][string]$Server,
     [string]$Database = 'sqldb-si-pro',
@@ -62,6 +64,12 @@ param(
     [scriptblock]$SqlCall,
     [switch]$PassThru
 )
+#Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Install-SIGrantProcedure' -Quiet:([bool]$SqlCall)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
@@ -212,3 +220,4 @@ COMMIT TRANSACTION;
 foreach ($l in @($result.Lines)) { Write-Host ('  ' + $l) -ForegroundColor $(if ($result.Ok) { 'Green' } else { 'Yellow' }) }
 if ($PassThru) { [pscustomobject]$result }
 elseif (-not $result.Ok) { exit 1 }
+} finally { Stop-SIScriptRun -Run $siRun }

@@ -103,6 +103,8 @@ $script:SIInstallStepTitles = [ordered]@{
     'completed'                = 'Installation complete'
     # #564: a terminating error OUTSIDE a step (after the last step's event) is still reported, under this id
     'installer'                = 'The installer'
+    # framework INSTALL-HANDOFF: an event id only (how the install signed in), never a step of the plan
+    'signin'                   = 'Sign-in'
 }
 # The paid steps: only in a Pro install (the licence step runs in both and says 'skipped' without one).
 $script:SIInstallProStepIds = @('pro-cmdb')
@@ -448,8 +450,8 @@ function Get-SIInstallStepPlan {
     <# PURE. The step ids, in order. The paid steps appear only for the Pro edition; the database and web app steps in both;
        the steps of an option only when it is in -Options (Get-SIInstallChosenOptions). #>
     param([ValidateSet('community', 'pro')][string]$Edition = 'community', [switch]$PreflightOnly, [string[]]$Options = @())
-    # 'installer' is an event id only (#564: a terminating error outside a step), never a step of the plan
-    $ids = @($script:SIInstallStepTitles.Keys | Where-Object { $_ -ne 'installer' -and ($Edition -eq 'pro' -or $script:SIInstallProStepIds -notcontains $_) })
+    # 'installer' (#564: a terminating error outside a step) and 'signin' (INSTALL-HANDOFF) are event ids only, never steps
+    $ids = @($script:SIInstallStepTitles.Keys | Where-Object { $_ -notin 'installer', 'signin' -and ($Edition -eq 'pro' -or $script:SIInstallProStepIds -notcontains $_) })
     $ids = @($ids | Where-Object { -not $script:SIInstallOptionStepIds.Contains($_) -or @($Options) -contains $script:SIInstallOptionStepIds[$_] })
     if ($PreflightOnly) { $ids = @($ids | Where-Object { $_ -like 'preflight-*' }) }
     foreach ($id in $ids) {
@@ -2506,9 +2508,19 @@ function Get-SIInstallStepTable {
         if (-not $c -or -not (Get-SIInstallProp $c 'Account') -or ($cTid -and $tid -and $cTid -ne $tid) -or $freshHandoff) {
             $ca = [ordered]@{ TenantId = $tid; SubscriptionId = $sub; ErrorAction = 'Stop' }
             if ($freshHandoff) { $ca['Force'] = $true }
+            # INSTALL-HANDOFF: the install's Invardia Support app is the ONLY application whose handed-over token is taken
+            $supApp = "$($ctx.Values['supportAppId'])".Trim()
+            if ($supApp) { $ca['SupportAppId'] = @($supApp) }
             try { $c = Invoke-SIInstallAz -Ctx $ctx -Command 'Connect-SISetupAzure' -Arguments $ca }
             catch {
-                throw (New-SIInstallFailure -Message ('The Azure sign-in did not complete: {0}' -f $_.Exception.Message) `
+                $why = "$($_.Exception.Message)"
+                if ($freshHandoff) {
+                    # review L-c: a reason CODE + the audience names, never the exception's text
+                    $hsum = Get-Variable -Scope Global -Name SI_SetupSignInSummary -ValueOnly -ErrorAction Ignore
+                    $aud = if ($hsum -is [hashtable] -and $hsum.Refused -is [hashtable]) { @($hsum.Refused.Keys) } else { @() }
+                    Send-SIInstallSignInEvent -Ctx $ctx -Failed -Code 'handoff-refused' -Audiences $aud
+                }
+                throw (New-SIInstallFailure -Message ('The Azure sign-in did not complete: {0}' -f $why) `
                     -ActionText 'Run the same command again and complete the sign-in (in Azure Cloud Shell it is automatic; on a workstation a browser window opens):' -Command $ctx.ResumeCommand)
             }
             $signedInNow = $true
@@ -2528,12 +2540,30 @@ function Get-SIInstallStepTable {
             # token the install needs must be in it, for long enough to start: said now, before anything is created.
             $who = if (Test-SIInstallSignedInAsApp -Ctx $ctx) { 'the application {0}' -f $ctx.Facts['account'] } else { [string]$ctx.Facts['account'] }
             $sessionText = 'Using the sign-in handed over by the installation page ({0}, tenant {1}) -- nothing is signed in here' -f $who, [string](Get-SIInstallProp (Get-SIInstallProp $c 'Tenant') 'Id')
+            # review L-c (3.1.91): an APPLICATION's hand-over is taken only from the install answer's Invardia Support app -- also
+            # when the sign-in was made before the installer ran (the launcher): another app id = refused, one plain line
+            if (Test-SIInstallSignedInAsApp -Ctx $ctx) {
+                $wantApp = "$($ctx.Values['supportAppId'])".Trim().ToLowerInvariant()
+                $isApp_ = ([string]$ctx.Facts['account']).Trim().ToLowerInvariant()
+                if (-not $wantApp -or $isApp_ -ne $wantApp) {
+                    Send-SIInstallSignInEvent -Ctx $ctx -Failed -Code 'token-refused' -Audiences @('https://management.azure.com/')
+                    throw (New-SIInstallFailure -Message ('The sign-in handed over by the installation page is an application''s ({0}), but {1}. Nothing was changed.' -f $(if ($isApp_.Length -gt 8) { $isApp_.Substring(0, 8) + '...' } else { $isApp_ }), $(if ($wantApp) { 'this installation''s Invardia Support app is another one' } else { 'this installation names no Invardia Support app' })) `
+                        -ActionText 'Restart the install from the installation page of this installation (the install resumes where it stopped):' -Command $ctx.ResumeCommand)
+                }
+            }
             $hc = Get-SIInstallHandoffCheck -Ctx $ctx
+            if (@($hc.Refused).Count) {
+                Send-SIInstallSignInEvent -Ctx $ctx -Failed -Code 'token-refused' -Audiences @($hc.RefusedAudiences)
+                throw (New-SIInstallFailure -Message ('The sign-in handed over by the installation page cannot be used for {0}. Nothing was changed.' -f (@($hc.Refused) -join '; ')) `
+                    -ActionText 'Restart the install from the installation page with a fresh code (the install resumes where it stopped):' -Command $ctx.ResumeCommand)
+            }
             if ($hc.Missing.Count) {
+                Send-SIInstallSignInEvent -Ctx $ctx -Failed -Code 'token-missing' -Audiences @($hc.Missing)
                 throw (New-SIInstallFailure -Message ('The sign-in handed over by the installation page holds no token for {0}, which the install needs. Nothing was changed.' -f ($hc.Missing -join ', ')) `
                     -ActionText 'Restart the install from the installation page with a hand-over that includes these (the install resumes where it stopped):' -Command $ctx.ResumeCommand)
             }
             if ($hc.Expired.Count) {
+                Send-SIInstallSignInEvent -Ctx $ctx -Failed -Code 'token-expiring' -Audiences @($hc.Expired)
                 throw (New-SIInstallFailure -Message ((Get-SIHandoffExpiredText -Resource '') + ' Nothing was changed.') -ActionText 'Get a fresh code on the installation page, then run:' -Command $ctx.ResumeCommand)
             }
             if (Test-SIInstallSignedInAsApp -Ctx $ctx) {
@@ -2570,6 +2600,8 @@ function Get-SIInstallStepTable {
             throw (New-SIInstallFailure -Message ('The guided install runs as a person, but this PowerShell session is signed in to Azure as an app or a managed identity ({0}).' -f $ctx.Facts['account']) `
                 -ActionText 'Open a new PowerShell session (or Azure Cloud Shell) as yourself and run the same command again: it signs you in.' -Command $ctx.ResumeCommand)
         }
+        # framework INSTALL-HANDOFF: ONE progress event 'signin' says how the install signed in (source + audience names only)
+        Send-SIInstallSignInEvent -Ctx $ctx
         # #521: nothing else to sign in -- the install calls no az CLI; every Azure call uses this one sign-in.
         if ($sessionText) {
             # the web app's sign-in permissions are consented to for the organisation by the install -- said NOW when the
@@ -3663,12 +3695,25 @@ $script:SIInstallIsolatedGlobalPatterns = @('SI_*', 'AutomationFramework', 'Cont
 $script:SIInstallKeptGlobals = @('SI_AzRestState', 'SI_TokenProvider', 'SI_LogIngestRunCache', 'SI_AzureAccess_Engine', 'SI_LogIngest_Engine', 'SI_PlatformConnectFile',
     # #427: the session's telemetry switch is honoured by the install's failure reports
     'SI_Telemetry_Enabled')
+# framework INSTALL-HANDOFF (3.1.91 review N1 / M2; owner rule 2026-11-03 kept): ONLY while the session's sign-in is a
+# HAND-OVER (Method 'Handoff' -- the launcher signed in from SI_HANDOFF_TOKENS) is it the installer's sign-in: the sign-in
+# state (its tokens, any fallback refresh token), the held hand-over and its Support app id are then the SAME objects in the
+# installer, never set aside and put back, so the installer uses them and its clear on return sticks. A person's OWN sign-in
+# left by an earlier run is set aside as before (2026-11-03: never reused -- the person signs in again).
+$script:SIInstallHandoffGlobals = @('SI_SetupSignInState', 'SI_SetupHandoff', 'SI_SetupHandoffSupportAppId', 'SI_SetupHandoffExpired', 'SI_SetupSignInSummary')
+
+function Test-SIInstallHandoffSignIn {
+    <# Is this session's sign-in a hand-over (the launcher's, from SI_HANDOFF_TOKENS)? Reads the state as it is. #>
+    $sst = Get-Variable -Scope Global -Name SI_SetupSignInState -ValueOnly -ErrorAction Ignore
+    [bool]($sst -is [hashtable] -and $sst['Session'] -is [hashtable] -and [string]$sst['Session']['Method'] -eq 'Handoff')
+}
 
 function Get-SIInstallIsolatedGlobalNames {
-    <# The names of the session's globals the guided install sets aside for its run. #>
+    <# The names of the session's globals the guided install sets aside for its run (the hand-over's kept while it is one). #>
+    $keep = @($script:SIInstallKeptGlobals) + $(if (Test-SIInstallHandoffSignIn) { @($script:SIInstallHandoffGlobals) } else { @() })
     @(Get-Variable -Scope Global | Where-Object {
         $n = $_.Name
-        ($script:SIInstallKeptGlobals -notcontains $n) -and @($script:SIInstallIsolatedGlobalPatterns | Where-Object { $n -like $_ }).Count
+        ($keep -notcontains $n) -and @($script:SIInstallIsolatedGlobalPatterns | Where-Object { $n -like $_ }).Count
     } | ForEach-Object { $_.Name })
 }
 
@@ -3728,6 +3773,17 @@ function Invoke-SIGuidedInstall {
         if ($code -eq 3) { $null = Send-SIInstallFailureTelemetry -Ctx @{ Seams = $Seams; Pro = $false; Values = [ordered]@{}; InstallKey = '' } -StepId 'config' -Message 'the install configuration (config.json, the parameter file or the licence file) was refused' }
         $code
     } finally {
+        # framework INSTALL-HANDOFF (review M1): the hand-over is dropped when the installer returns -- never kept in the shell
+        # (a sign-in made FROM the hand-over holds its tokens too: that sign-in is ended with it; any other sign-in is kept)
+        try {
+            # (the state read as it is -- Get-SISignInState would MAKE an empty one when there is none)
+            $sst = Get-Variable -Scope Global -Name SI_SetupSignInState -ValueOnly -ErrorAction Ignore
+            if ($sst -is [hashtable] -and (Get-Command -Name Disconnect-SISetupAzure -ErrorAction SilentlyContinue)) {
+                $hs = $sst['Session']
+                if ($hs -is [hashtable] -and [string]$hs.Method -eq 'Handoff') { Disconnect-SISetupAzure; Remove-Variable -Scope Global -Name SI_SetupSignInState -ErrorAction SilentlyContinue }
+            }
+        } catch { }
+        if (Get-Command -Name Clear-SISetupHandoff -ErrorAction SilentlyContinue) { Clear-SISetupHandoff }
         [Environment]::SetEnvironmentVariable('SI_PLATFORM_CONFIG', $prevEnv)
         foreach ($n in @(Get-SIInstallIsolatedGlobalNames)) { Remove-Variable -Name $n -Scope Global -Force -ErrorAction SilentlyContinue }
         foreach ($n in $saved.Keys) { Set-Variable -Name $n -Scope Global -Value $saved[$n] -Force }
@@ -4164,16 +4220,79 @@ function Get-SIInstallHandoffResources {
     $r
 }
 
+function Send-SIInstallSignInEvent {
+    <#
+        Framework INSTALL-HANDOFF: the ONE progress event 'signin' of a run -- state ok with 'signed in once through Invardia
+        (handoff)' or 'signed in in the browser' (an Invardia Support session: 'signed in through the Invardia Support
+        session'), or -Failed: a refused hand-over. Detail: the source and the audience NAMES only (taken / signed in here /
+        refused with the reason) -- never token content. Sent once per run; never throws.
+    #>
+    #  -Failed: -Code (a reason code: handoff-refused | token-refused | token-missing | token-expiring) and -Audiences (names);
+    #  detail.reason = '<code>: <audiences>', at most 200 characters -- never an exception's text (review L-c)
+    param([Parameter(Mandatory)]$Ctx, [switch]$Failed, [ValidateSet('handoff-refused', 'token-refused', 'token-missing', 'token-expiring')][string]$Code = 'handoff-refused', [string[]]$Audiences = @())
+    try {
+        if ($Ctx['SignInEventSent']) { return }
+        $method = [string]$Ctx.Facts['signInMethod']
+        $sum = Get-Variable -Scope Global -Name SI_SetupSignInSummary -ValueOnly -ErrorAction Ignore
+        $names = { param($keys) @(@($keys) | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('/') } | Sort-Object -Unique) }
+        $detail = [ordered]@{}
+        if ($Failed) {
+            $state = 'failed'; $msg = 'the sign-in handed over by the installation page was refused'
+            $an = @(@($Audiences) | Where-Object { "$_".Trim() } | ForEach-Object { ("$_".Trim().TrimEnd('/')) -replace '[^A-Za-z0-9:/._-]', '' } | Where-Object { $_ } | Sort-Object -Unique)
+            $rs = if ($an.Count) { '{0}: {1}' -f $Code, ($an -join ', ') } else { $Code }
+            if ($rs.Length -gt 200) { $rs = $rs.Substring(0, 197) + '...' }
+            $detail.source = 'handoff'; $detail.reason = $rs
+        } elseif ($method -eq 'Handoff') {
+            $state = 'ok'; $msg = 'signed in once through Invardia (handoff)'; $detail.source = 'handoff'
+            $taken = @(); $fb = @(); $ref = [ordered]@{}
+            if ($sum -is [hashtable] -and $sum.Source -eq 'handoff') {
+                $taken = & $names $sum.Accepted
+                if ($sum.Fallback -is [hashtable]) { $fb = & $names $sum.Fallback.Keys }
+                if ($sum.Refused -is [hashtable]) { foreach ($k in @($sum.Refused.Keys | Sort-Object)) { $ref[([string]$k).TrimEnd('/')] = [string]$sum.Refused[$k] } }
+            } else {
+                $h = $null; try { $h = Get-SISetupHandoff -TenantId ([string]$Ctx.Values['tenantId']) } catch { }
+                if ($h -is [hashtable]) {
+                    $taken = & $names $h.Tokens.Keys
+                    if ($h.Refused -is [hashtable]) { foreach ($k in @($h.Refused.Keys | Sort-Object)) { $ref[([string]$k).TrimEnd('/')] = [string]$h.Refused[$k] } }
+                }
+            }
+            $detail.audiences = @($taken | Where-Object { $fb -notcontains $_ })
+            if ($fb.Count) { $detail.signedInHere = @($fb) }
+            if ($ref.Count) { $detail.refused = $ref }
+        } elseif ($method -eq 'Support') {
+            $state = 'ok'; $msg = 'signed in through the Invardia Support session'; $detail.source = 'support'
+        } else {
+            $state = 'ok'; $msg = 'signed in in the browser'
+            $detail.source = if ($sum -is [hashtable] -and $sum.Source -in 'browser', 'cloudshell') { [string]$sum.Source } else { 'browser' }
+            $detail.audiences = @('https://management.azure.com')
+        }
+        # the event contract (every id starts, then ends once, with a duration): 'started', then the result at once
+        $null = Send-SIInstallEvent -Ctx $Ctx -StepId 'signin' -State 'started'
+        $null = Send-SIInstallEvent -Ctx $Ctx -StepId 'signin' -State $state -DurationMs 0 -Message $msg -Detail $detail
+        $Ctx['SignInEventSent'] = $true
+    } catch { }
+}
+
 function Get-SIInstallHandoffCheck {
     <# #876: which of the needed handed-over tokens are missing or about to run out. @{ Missing; Expired } -- both empty
        when the install did not sign in by a hand-over (or a Support session in the shell answers instead). #>
+    #  INSTALL-HANDOFF: a PERSON's hand-over is never stopped here -- an audience it cannot serve falls back to the install's
+    #  own sign-in of the same account when it is first needed (SI-SetupSignIn.ps1 Invoke-SIHandoffFallbackToken); only an
+    #  APPLICATION's hand-over (no browser fallback) is checked before a step starts.
     param([Parameter(Mandatory)]$Ctx)
-    $none = @{ Missing = @(); Expired = @() }
+    $none = @{ Missing = @(); Expired = @(); Refused = @(); RefusedAudiences = @() }
     if ([string]$Ctx.Facts['signInMethod'] -ne 'Handoff') { return $none }
-    $h = $null; try { $h = Get-SISetupHandoff } catch { }
+    $sup = @("$($Ctx.Values['supportAppId'])".Trim() | Where-Object { $_ })
+    $h = $null; try { $h = Get-SISetupHandoff -TenantId ([string]$Ctx.Values['tenantId']) -SupportAppId $sup } catch { }
     if (-not ($h -is [hashtable])) { return $none }
+    if (-not [bool]$h.IsApp) { return $none }
     $s = Get-SISetupHandoffStatus -Handoff $h -Resources @(Get-SIInstallHandoffResources -Ctx $Ctx) -NowUtc ((& $Ctx.Seams.Now).ToUniversalTime())
-    @{ Missing = @($s.Missing | ForEach-Object { $_.TrimEnd('/') }); Expired = @($s.Expired | ForEach-Object { $_.TrimEnd('/') }) }
+    # a needed audience whose token was REFUSED (another app, unreadable, no expiry) is named with its reason, not as missing
+    $ref = @(); $refAud = @(); $miss = @()
+    foreach ($m in @($s.Missing)) {
+        if ($h.Refused -is [hashtable] -and $h.Refused.ContainsKey($m)) { $ref += ('{0} ({1})' -f $m.TrimEnd('/'), [string]$h.Refused[$m]); $refAud += $m.TrimEnd('/') } else { $miss += $m.TrimEnd('/') }
+    }
+    @{ Missing = $miss; Expired = @($s.Expired | ForEach-Object { $_.TrimEnd('/') }); Refused = $ref; RefusedAudiences = $refAud }
 }
 
 function Assert-SIInstallWebAppAdmins {

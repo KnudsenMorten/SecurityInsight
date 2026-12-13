@@ -124,6 +124,14 @@ function Test-SICommunityMajorVersion {
     ''
 }
 
+function ConvertTo-SICommunityVersionText {
+    <# PURE. #1677: the numeric release a version text names ('3.1.90', 'v3.1.90', '3.1.90-dev' -> '3.1.90'); '' when it names
+       none. A suffix never makes a version read LOWER than its number. #>
+    param([AllowNull()][AllowEmptyString()][string]$Version)
+    $m = [regex]::Match("$Version".Trim(), '^v?([0-9]{1,12}(?:\.[0-9]{1,12}){1,5})(?![0-9.])')
+    if ($m.Success) { $m.Groups[1].Value } else { '' }
+}
+
 function Get-SICommunityRunningVersion {
     param([Parameter(Mandatory)][string]$Root)
     $f = [IO.Path]::Combine($Root, 'VERSION')
@@ -214,7 +222,8 @@ function Read-SICommunityManifestAnswer {
 function Test-SICommunityChannelEntry {
     <#
         PURE (given the keys). Everything about one ring's entry, BEFORE anything is downloaded.
-        Returns @{ Action; Reason; Version; Sequence; Sha256; Size; DownloadUrl; IsRollback; ManualStep }, Action:
+        Returns @{ Action; Reason; Version; Sequence; Sha256; Size; DownloadUrl; IsRollback; ManualStep; Rollback (the signed
+        "rollback": true mark, #1677) }, Action:
           update   -- verified, newer sequence, nothing holds it
           current  -- this sequence is applied already (or this install already runs the version the ring names)
           hold     -- verified, but manualStep (not accepted) or minFromVersion (this install is older) holds it
@@ -231,7 +240,10 @@ function Test-SICommunityChannelEntry {
             Version = $(if ($v) { $v.version } else { '' }); Sequence = $(if ($v) { [long]$v.sequence } else { [long]0 })
             Sha256 = $(if ($v) { $v.sha256 } else { '' }); Size = $(if ($v) { [long]$v.size } else { [long]0 })
             DownloadUrl = $(if ($v) { $v.downloadUrl } else { '' }); IsRollback = $false
-            ManualStep = $(if ($v -and $v.manifest) { "$($v.manifest.manualStep)".Trim() } else { '' }) } }
+            ManualStep = $(if ($v -and $v.manifest) { "$($v.manifest.manualStep)".Trim() } else { '' })
+            # #1677 (ROLLBACK-MARK-1): "rollback": true read from the SIGNED manifest only -- the key exactly "rollback" (case-
+            # sensitive) and a JSON boolean true; anything else = none
+            Rollback = [bool]($v -and $v.manifest -and @($v.manifest.PSObject.Properties | Where-Object { [string]::Equals($_.Name, 'rollback', [StringComparison]::Ordinal) -and ($_.Value -is [bool]) -and $_.Value }).Count) } }
     $keys = @($TrustedKeys | Where-Object { $_ })
     $v = Test-InvardiaManifest -Response $Entry -TrustedKeys $keys -Kind $script:SICommunityUpdateKind -AppliedSequence ([int][Math]::Min([long][int]::MaxValue, [Math]::Max([long]0, $AppliedSequence))) `
             -RunningVersion $RunningVersion -Product $script:SICommunityUpdateProduct
@@ -263,7 +275,9 @@ function Test-SICommunityChannelEntry {
     if ($AppliedSequence -le 0 -and "$RunningVersion".Trim() -and (Compare-InvardiaReleaseVersion "$RunningVersion" $v.version) -eq 0) {
         $r.Action = 'current'; $r.Reason = ("this install already runs {0}, the version ring {1} names (sequence {2})" -f $v.version, $Ring, $v.sequence); return $r
     }
-    if ("$RunningVersion".Trim() -and (Compare-InvardiaReleaseVersion $v.version "$RunningVersion") -lt 0) {
+    # #1677: the running version as the release it names ('3.1.90-dev' is 3.1.90, never lower)
+    $rvNum = ConvertTo-SICommunityVersionText "$RunningVersion"
+    if ($rvNum -and (Compare-InvardiaReleaseVersion $v.version $rvNum) -lt 0) {
         $r.IsRollback = $true; $r.Reason = ("ROLLBACK: ring {0} names {1} (sequence {2}), older than the {3} this install runs" -f $Ring, $v.version, $v.sequence, $RunningVersion)
     } else { $r.Reason = ("ring {0} has {1} (sequence {2})" -f $Ring, $v.version, $v.sequence) }
     $r
@@ -568,7 +582,8 @@ function Invoke-SICommunityUpdate {
     $log = New-Object System.Collections.Generic.List[string]
     $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
     $from = Get-SICommunityRunningVersion -Root $Root
-    $res = [pscustomobject]@{ Action = 'error'; Reason = ''; Ring = 0; FromVersion = $from; ToVersion = $from; Sequence = [long]0; Log = $log }
+    # Code: the error-catalogue code of a refusal where one applies (#1677: si-upd-0809), else ''
+    $res = [pscustomobject]@{ Action = 'error'; Reason = ''; Ring = 0; FromVersion = $from; ToVersion = $from; Sequence = [long]0; Log = $log; Code = '' }
     $done = { param($a, $why) $res.Action = $a; $res.Reason = $why; $log.Add(("{0}: {1}" -f $a, $why)); $res }
     $state = $null; $paused = @()
     try {
@@ -584,6 +599,14 @@ function Invoke-SICommunityUpdate {
         }
         $state = Read-SICommunityUpdateState -Root $Root
         $state.lastCheckUtc = ([datetime](& $s.Now)).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        # #1677 (ROLLBACK-MARK-1): the version compared with is the HIGHEST of the folder's VERSION and the one this client last
+        # applied (a suffix such as '-dev' never reads lower); neither known = nothing is installed (fail closed)
+        $cmpFrom = ''
+        foreach ($x in @($from, [string]$state.appliedVersion)) { $n = ConvertTo-SICommunityVersionText $x; if ($n -and (-not $cmpFrom -or (Compare-InvardiaReleaseVersion $n $cmpFrom) -gt 0)) { $cmpFrom = $n } }
+        if (-not $cmpFrom) {
+            $res.Code = 'si-upd-0809'
+            return (& $done 'refused' 'the version this install runs could not be read (no usable VERSION file, and no release applied from the channel here) -- nothing changed; nothing is installed until it can be read')
+        }
 
         # ---- 1. the Community manifest of this ring, from Invardia (anonymous) ----
         $ans = $null
@@ -596,7 +619,7 @@ function Invoke-SICommunityUpdate {
 
         # ---- 2. verify before anything is downloaded ----
         $chk = Test-SICommunityChannelEntry -Entry $entry -Ring $cfg.Ring -TrustedKeys $keys -AppliedSequence ([long]$state.appliedSequence) `
-                    -RunningVersion $from -AcceptManualStepSequence $AcceptManualStepSequence -DownloadPrefix $cfg.DownloadPrefix
+                    -RunningVersion $cmpFrom -AcceptManualStepSequence $AcceptManualStepSequence -DownloadPrefix $cfg.DownloadPrefix
         $res.Sequence = $chk.Sequence
         if ($chk.Action -eq 'refused') { return (& $done 'refused' ("{0} -- nothing changed" -f $chk.Reason)) }
         if ($chk.Action -eq 'hold') { return (& $done 'hold' ("{0} -- this install stays on {1}" -f $chk.Reason, $from)) }
@@ -608,6 +631,11 @@ function Invoke-SICommunityUpdate {
         # names a version older than the one this install runs is held, never installed
         if ($chk.IsRollback -and [long]$state.appliedSequence -le 0) {
             return (& $done 'hold' ("HELD: ring {0} names {1}, older than the {2} this install runs, and no release has been applied from the channel here yet -- an update never moves this install backward on a first manifest" -f $cfg.Ring, $chk.Version, $from))
+        }
+        # #1677 (framework ROLLBACK-MARK-1): an older version only when the SIGNED manifest carries "rollback": true
+        if ($chk.IsRollback -and -not $chk.Rollback) {
+            $res.Code = 'si-upd-0809'
+            return (& $done 'refused' ("ring {0} names {1} (sequence {2}), older than the {3} this install runs, and its signed manifest does not mark it as a rollback -- nothing changed" -f $cfg.Ring, $chk.Version, $chk.Sequence, $cmpFrom))
         }
         # owner 2026-10-28: a release of ANOTHER MAJOR VERSION is never installed as an update (a new major version is a new
         # installation beside the old one) -- refused before anything is downloaded

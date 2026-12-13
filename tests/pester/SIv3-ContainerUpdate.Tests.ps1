@@ -22,11 +22,11 @@ BeforeAll {
         $global:AzCalls.Add(('{0} {1}' -f $Method, $Uri))
         $j = { param($o) [pscustomobject]@{ Status = 200; Content = (ConvertTo-Json -InputObject $o -Depth 10 -Compress) } }
         $jobList = { @($global:FakeAz.Jobs.GetEnumerator() | ForEach-Object {
-                        $img = if ($global:FakeAz.VerifyLies -and $global:FakeAz.Patched) { 'reg.example.io/si-orchestrator:wrong' } else { $_.Value }
+                        $img = if ($global:FakeAz.VerifyLies -and $global:FakeAz.Patched) { 'regexample.azurecr.io/si-orchestrator:wrong' } else { $_.Value }
                         @{ name = $_.Key; properties = @{ provisioningState = 'Succeeded'; template = @{ containers = @(@{ name = 'c'; image = $img; imageType = 'ContainerImage'; env = @(@{ name = 'X'; value = '1' }) }) } } } }) }
         # regexes, not -like: in -like '?' is ANY one character, so '.../registries/acrx?*' also matched '.../registries/acrx/runs/<id>?...'
         # and answered the run-status poll with the registry (found on the test VM, 2026-10-09: the poll then waited out its 30 min)
-        if ($Method -eq 'GET' -and $Uri -match '/resourceGroups/rg-x/providers/Microsoft\.ContainerRegistry/registries/acrx\?api-version=') { return (& $j @{ id = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-x/providers/Microsoft.ContainerRegistry/registries/acrx'; name = 'acrx'; properties = @{ loginServer = 'reg.example.io'; publicNetworkAccess = 'Enabled' } }) }
+        if ($Method -eq 'GET' -and $Uri -match '/resourceGroups/rg-x/providers/Microsoft\.ContainerRegistry/registries/acrx\?api-version=') { return (& $j @{ id = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-x/providers/Microsoft.ContainerRegistry/registries/acrx'; name = 'acrx'; properties = @{ loginServer = 'regexample.azurecr.io'; publicNetworkAccess = 'Enabled' } }) }
         # #416 (live 2026-10-06): the roll reads the jobs with the PATCH's own api-version
         if ($Method -eq 'GET' -and $Uri -match '/providers/Microsoft\.App/jobs\?api-version=') { return (& $j @{ value = @(& $jobList) }) }
         # #756: the install's SQL server with its Pro database (New-FakeState -SqlObjective), the identity's rights, the size PATCH
@@ -49,9 +49,9 @@ BeforeAll {
             return [pscustomobject]@{ Status = 200; Content = '' }
         }
         # the tag check: the registry's own token exchange, then the manifest
-        if ($Uri -eq 'https://reg.example.io/oauth2/exchange') { return (& $j @{ refresh_token = 'r' }) }
-        if ($Uri -eq 'https://reg.example.io/oauth2/token') { return (& $j @{ access_token = 'a' }) }
-        if ($Method -eq 'HEAD' -and $Uri -match '^https://reg\.example\.io/v2/[^/]+/manifests/(.+)$') { return [pscustomobject]@{ Status = $(if (@($global:FakeAz.Tags) -contains $Matches[1]) { 200 } else { 404 }); Content = '' } }
+        if ($Uri -eq 'https://regexample.azurecr.io/oauth2/exchange') { return (& $j @{ refresh_token = 'r' }) }
+        if ($Uri -eq 'https://regexample.azurecr.io/oauth2/token') { return (& $j @{ access_token = 'a' }) }
+        if ($Method -eq 'HEAD' -and $Uri -match '^https://regexample\.azurecr\.io/v2/[^/]+/manifests/(.+)$') { return [pscustomobject]@{ Status = $(if (@($global:FakeAz.Tags) -contains $Matches[1]) { 200 } else { 404 }); Content = '' } }
         # NO test here expects a build. One that happens anyway (the tree's tag moved under the suite -- the test VM,
         # 2026-10-07: the gate's dotnet build wrote into pro-management\ beside it) FAILS AT ONCE: it used to get no run
         # id, and Wait-SIAcrBuilds polled every 15 s of real time for 30 minutes -- the batch passed its 1,200 s timeout
@@ -89,7 +89,7 @@ BeforeAll {
     function script:Get-ArmCallsOutsideSubscription { @($global:AzCalls | Where-Object { $_ -match ' https://management\.azure\.com/' -and $_ -notmatch '/subscriptions/00000000-0000-0000-0000-000000000001/' }) }
     $script:HookLibs = 'SI-ContainerUpdate.ps1', 'SI-BuildStage.ps1', 'SI-FastRoll.ps1', 'SI-ScriptRun.ps1', 'SI-UpdateRest.ps1', 'SI-AcrBuild.ps1', 'SI-UpdateSqlBeat.ps1'
     $script:Tag = Get-SIContainerImageTag -Version ((Get-Content -Raw (Join-Path $script:SIRoot 'VERSION')).Trim()) -ContentHash (Get-SIContainerContentHash -SolutionRoot $script:SIRoot)
-    $script:NewImage = "reg.example.io/si-orchestrator:$($script:Tag)"
+    $script:NewImage = "regexample.azurecr.io/si-orchestrator:$($script:Tag)"
     $script:Common = @{ ResourceGroupName = 'rg-x'; AcrName = 'acrx'; SubscriptionId = '00000000-0000-0000-0000-000000000001' }
 }
 
@@ -174,19 +174,19 @@ Describe 'the image tag follows the content, not the clock' {
 Describe 'which jobs move' {
     It 'only this registry''s si-orchestrator jobs; already-current ones are left alone' {
         $jobs = @(
-            [pscustomobject]@{ Name = 'caj-si-endpoint'; Image = 'reg.example.io/si-orchestrator:old' }
-            [pscustomobject]@{ Name = 'caj-si-identity'; Image = 'reg.example.io/si-orchestrator:new' }
-            [pscustomobject]@{ Name = 'someone-elses';   Image = 'reg.example.io/other:1' }
+            [pscustomobject]@{ Name = 'caj-si-endpoint'; Image = 'regexample.azurecr.io/si-orchestrator:old' }
+            [pscustomobject]@{ Name = 'caj-si-identity'; Image = 'regexample.azurecr.io/si-orchestrator:new' }
+            [pscustomobject]@{ Name = 'someone-elses';   Image = 'regexample.azurecr.io/other:1' }
             [pscustomobject]@{ Name = 'other-registry';  Image = 'elsewhere.io/si-orchestrator:old' }
         )
-        $plan = @(Get-SIContainerUpdatePlan -Jobs $jobs -LoginServer 'reg.example.io' -TargetImage 'reg.example.io/si-orchestrator:new')
+        $plan = @(Get-SIContainerUpdatePlan -Jobs $jobs -LoginServer 'regexample.azurecr.io' -TargetImage 'regexample.azurecr.io/si-orchestrator:new')
         ($plan | ForEach-Object { "$($_.Name)=$($_.Action)" }) -join ',' | Should -Be 'caj-si-endpoint=update,caj-si-identity=current'
     }
 }
 
 Describe 'the updater, end to end against a fake az' {
     It 'a build nobody expected fails in seconds, never a real-time wait (the fake''s 1,200 s batch on the test VM, 2026-10-07)' {
-        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old' } -Tags @()   # the tag is NOT in the registry
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @()   # the tag is NOT in the registry
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $err = $null
         try { & $script:Updater @script:Common -Apply *> $null } catch { $err = $_ }
@@ -197,7 +197,7 @@ Describe 'the updater, end to end against a fake az' {
         $sw.Elapsed.TotalSeconds | Should -BeLessThan 120 -Because 'no 15-second poll for 30 minutes'
     }
     It '#1266: a build that failed on a registry timeout says so in its failure -- and no job is changed' {
-        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old' } -Tags @()
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @()
         $global:FakeAz.BuildLog = "Step 1/9 : FROM mcr.microsoft.com/powershell:7.6-ubuntu-24.04`nGet `"https://mcr.microsoft.com/v2/`": net/http: request canceled while waiting for connection (Client.Timeout exceeded while awaiting headers)`nRun ID: unexpectedbuild1 failed after 31s."
         $err = $null
         try { & $script:Updater @script:Common -Apply *> $null } catch { $err = $_ }
@@ -207,7 +207,7 @@ Describe 'the updater, end to end against a fake az' {
         Get-SIUpdaterTransientCause -Step 'build' -Text "$err" | Should -Be 'image-pull-timeout'
     }
     It '#1266: a build whose log names no registry timeout is a real failure (no transient cause)' {
-        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old' } -Tags @()
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @()
         $global:FakeAz.BuildLog = "Step 5/9 : RUN pwsh -File /si/build.ps1`nerror: the build script failed with exit code 1"
         $err = $null
         try { & $script:Updater @script:Common -Apply *> $null } catch { $err = $_ }
@@ -216,14 +216,14 @@ Describe 'the updater, end to end against a fake az' {
         Get-SIUpdaterTransientCause -Step 'build' -Text "$err" | Should -Be ''
     }
     It 'detect-only (the default) reports and changes nothing' {
-        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old' } -Tags @($script:Tag)
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($script:Tag)
         & $script:Updater @script:Common *> $null
         $LASTEXITCODE | Should -Be 0
         @($global:AzCalls | Where-Object { $_ -like 'PATCH *' -or $_ -like '*scheduleRun*' }).Count | Should -Be 0
-        $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be 'reg.example.io/si-orchestrator:old'
+        $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be 'regexample.azurecr.io/si-orchestrator:old'
     }
     It '-Apply points every SI job at the image of this tree, verifies, and passes --subscription on every call' {
-        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old'; 'caj-si-risk-analysis' = 'reg.example.io/si-orchestrator:old' } -Tags @($script:Tag)
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old'; 'caj-si-risk-analysis' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($script:Tag)
         & $script:Updater @script:Common -Apply *> $null
         $LASTEXITCODE | Should -Be 0
         $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be $script:NewImage
@@ -237,17 +237,17 @@ Describe 'the updater, end to end against a fake az' {
         @($global:AzCalls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 0
     }
     It 'a roll that fails midway restores every changed job that still runs THIS update''s image, and exits 1' {
-        $jobs = [ordered]@{ 'caj-si-azure' = 'reg.example.io/si-orchestrator:old1'; 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old2' }
+        $jobs = [ordered]@{ 'caj-si-azure' = 'regexample.azurecr.io/si-orchestrator:old1'; 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old2' }
         New-FakeState -Jobs $jobs -Tags @($script:Tag)
         $order = @($jobs.Keys); $global:AzCalls.Clear()
         $global:FakeAz.FailOn = $order[-1]
         & $script:Updater @script:Common -Apply *> $null
         $LASTEXITCODE | Should -Be 1
-        $global:FakeAz.Jobs['caj-si-azure'] | Should -Be 'reg.example.io/si-orchestrator:old1'
-        $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be 'reg.example.io/si-orchestrator:old2'
+        $global:FakeAz.Jobs['caj-si-azure'] | Should -Be 'regexample.azurecr.io/si-orchestrator:old1'
+        $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be 'regexample.azurecr.io/si-orchestrator:old2'
     }
     It '#350: a job someone ELSE moved meanwhile is NOT rolled back over their image (found live: a manual deploy at the same minute)' {
-        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old1'; 'caj-si-azure' = 'reg.example.io/si-orchestrator:old2' } -Tags @($script:Tag) -VerifyLies
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old1'; 'caj-si-azure' = 'regexample.azurecr.io/si-orchestrator:old2' } -Tags @($script:Tag) -VerifyLies
         & $script:Updater @script:Common -Apply *> $null
         $LASTEXITCODE | Should -Be 1
         # the fake reads every job back as a third image -- someone else's: left as it is, never reset to the old one
@@ -271,7 +271,7 @@ Describe 'the code is current, the sizes still follow the settings (-SizingOnly,
     AfterEach { $env:SI_UPDATER_SQL_SERVICE_OBJECTIVE = $script:PrevObjective }
     It 'current code + S2 set: the Pro database S3 -> S2 by ONE sku PATCH; no image built, no job rolled, exit 0' {
         # the jobs run another image and its tag is NOT in the registry: a roll or a build would show at once
-        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old' } -Tags @() -SqlObjective 'S3'
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @() -SqlObjective 'S3'
         $env:SI_UPDATER_SQL_SERVICE_OBJECTIVE = 'S2'
         $out = (& $script:Updater @script:Common -Apply -SizingOnly *>&1 | Out-String)
         $LASTEXITCODE | Should -Be 0
@@ -281,7 +281,7 @@ Describe 'the code is current, the sizes still follow the settings (-SizingOnly,
         $global:SI_UpdateSqlTier | Should -Match 'sqldb-si-pro lowered to S2' -Because 'the updater records this line in cfg.InstallState ''SqlTier'''
         $out | Should -Match 'the code is current -- the SQL database, job and web app sizes were checked'
         # NEGATIVE: no image is built or rolled, the registry is not even read
-        @($global:AzCalls | Where-Object { $_ -match 'scheduleRun|listBuildSourceUploadUrl|/registries/|reg\.example\.io' }) | Should -BeNullOrEmpty
+        @($global:AzCalls | Where-Object { $_ -match 'scheduleRun|listBuildSourceUploadUrl|/registries/|regexample\.azurecr\.io' }) | Should -BeNullOrEmpty
         $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Not -Be $script:NewImage
         @($global:FakeAz.Bodies.Values | Where-Object { "$($_.properties.template.containers[0].image)" -eq $script:NewImage }) | Should -BeNullOrEmpty
         @(Get-ArmCallsOutsideSubscription).Count | Should -Be 0
@@ -345,6 +345,8 @@ Describe 'setup SAVES where the containers live, so later updates find them (#16
             Copy-Item $script:Updater (Join-Path $d 'setup\Invoke-SIContainerUpdate.ps1')
             Copy-Item (Join-Path $script:SIRoot 'setup\_shared\SI-ContainerUpdate.ps1') (Join-Path $d 'setup\_shared\')
             foreach ($lib in $script:HookLibs) { Copy-Item (Join-Path $script:SIRoot ('setup\_shared\' + $lib)) (Join-Path $d 'setup\_shared\') }
+            # framework ACA-WRITE-API-1: SI-UpdateRest.ps1 loads its write check from engine/_shared (shipped beside it everywhere)
+            New-Item -ItemType Directory -Force (Join-Path $d 'engine\_shared') | Out-Null; Copy-Item (Join-Path $script:SIRoot 'engine\_shared\SI-AcaWriteApi.ps1') (Join-Path $d 'engine\_shared\')
             Copy-Item (Join-Path $script:SIRoot 'VERSION') $d
             $d
         }
@@ -414,10 +416,10 @@ Describe 'setup SAVES where the containers live, so later updates find them (#16
             $tag  = Get-SIContainerImageTag -Version ((Get-Content -Raw (Join-Path $d 'VERSION')).Trim()) -ContentHash (Get-SIContainerContentHash -SolutionRoot $d)
 
             # Before: nothing saved -> the hook sees a VM install and changes nothing (the old, silent failure).
-            New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old' } -Tags @($tag)
+            New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($tag)
             & $hook -Apply *> $null
             $LASTEXITCODE | Should -Be 0
-            $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be 'reg.example.io/si-orchestrator:old'
+            $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be 'regexample.azurecr.io/si-orchestrator:old'
 
             # Once: record the containers.
             & $hook @script:Common -Save *> $null
@@ -426,10 +428,10 @@ Describe 'setup SAVES where the containers live, so later updates find them (#16
             (Read-HostingGlobals $cfg).SI_Keep | Should -Be 'yes'
 
             # After: the sync's own call -- no parameters -- finds them and rolls the job.
-            New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old' } -Tags @($tag)
+            New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($tag)
             & $hook -Apply *> $null
             $LASTEXITCODE | Should -Be 0
-            $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be ('reg.example.io/si-orchestrator:' + $tag)
+            $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be ('regexample.azurecr.io/si-orchestrator:' + $tag)
             @(Get-ArmCallsOutsideSubscription).Count | Should -Be 0
         } finally { Remove-Item -Recurse -Force $d }
     }
@@ -452,7 +454,7 @@ Describe 'setup SAVES where the containers live, so later updates find them (#16
 
 Describe 'a VM that manages container hosting: sign-in and a stable tag (#178)' {
     It 'not signed in: a clear line naming the cause, exit 1, and nothing is built or rolled' {
-        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old' } -Tags @($script:Tag)
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($script:Tag)
         $global:FakeAz.NotSignedIn = $true
         $out = (& $script:Updater @script:Common -Apply *>&1 | Out-String)
         $LASTEXITCODE | Should -Be 1
@@ -537,16 +539,18 @@ Describe 'the hook is not killed by a config line that fails here (#182)' {
             Copy-Item $script:Updater (Join-Path $d 'setup\Invoke-SIContainerUpdate.ps1')
             Copy-Item (Join-Path $script:SIRoot 'setup\_shared\SI-ContainerUpdate.ps1') (Join-Path $d 'setup\_shared\')
             foreach ($lib in $script:HookLibs) { Copy-Item (Join-Path $script:SIRoot ('setup\_shared\' + $lib)) (Join-Path $d 'setup\_shared\') }
+            # framework ACA-WRITE-API-1: SI-UpdateRest.ps1 loads its write check from engine/_shared (shipped beside it everywhere)
+            New-Item -ItemType Directory -Force (Join-Path $d 'engine\_shared') | Out-Null; Copy-Item (Join-Path $script:SIRoot 'engine\_shared\SI-AcaWriteApi.ps1') (Join-Path $d 'engine\_shared\')
             Copy-Item (Join-Path $script:SIRoot 'VERSION') $d
             $cfg = (Get-SIContainerHostingBlock -SubscriptionId '00000000-0000-0000-0000-000000000001' -ResourceGroupName 'rg-x' -AcrName 'acrx') +
                    "`r`nthrow 'a Key Vault read this identity cannot make'`r`n"
             [IO.File]::WriteAllText((Join-Path $d 'config\SecurityInsight.custom.ps1'), $cfg, [Text.UTF8Encoding]::new($true))
             $tag = Get-SIContainerImageTag -Version ((Get-Content -Raw (Join-Path $d 'VERSION')).Trim()) -ContentHash (Get-SIContainerContentHash -SolutionRoot $d)
-            New-FakeState -Jobs @{ 'caj-si-endpoint' = 'reg.example.io/si-orchestrator:old' } -Tags @($tag)
+            New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($tag)
             $out = (& (Join-Path $d 'setup\Invoke-SIContainerUpdate.ps1') -Apply *>&1 | Out-String)
             $LASTEXITCODE | Should -Be 0
             $out | Should -Match 'did not load completely here'
-            $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be ('reg.example.io/si-orchestrator:' + $tag)
+            $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be ('regexample.azurecr.io/si-orchestrator:' + $tag)
         } finally { Remove-Item -Recurse -Force $d; foreach ($n in 'SI_Bootstrap_ResourceGroupName', 'SI_Bootstrap_AcrName', 'SI_Bootstrap_SubscriptionId') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue } }
     }
     It 'the unattended sample defaults to the Community flavour (a public user never hits the internal module)' {

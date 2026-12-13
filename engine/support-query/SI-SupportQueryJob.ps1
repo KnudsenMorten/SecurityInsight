@@ -16,7 +16,8 @@
          empty, and the helper then refuses (scope / consent) -- nothing is read;
       5. posts the outcome to Invardia's result route with the read identity's managed-identity token for the Support app's
          audience (no key, no secret);
-      6. writes ONE line per request: its id, the query, the outcome (rows / refusal code) -- never a value of a row.
+      6. writes ONE line per request: its id, the query, the outcome (rows / refusal code) -- never a value of a row; and one
+         line when the helper pins no key (its key file missing or changed: every request refused keyId).
     Seams for the tests: -Receive / -Remove / -OpenSql / -ReadInstall / -Token / -Post / -Invoke.
 #>
 
@@ -137,6 +138,11 @@ function Invoke-SISupportQueryJob {
           [scriptblock]$Invoke = { param([hashtable]$A) Invoke-SupportQueryRequest @A },
           [scriptblock]$Log = { param($m) [Console]::Out.WriteLine('[supportquery] ' + $m); [Console]::Out.Flush() })
     if (-not $JobInput.Ok) { & $Log ('not started: ' + $JobInput.Why); return 1 }
+    # the helper pins NO key when its key file is missing or not Invardia's (helper 1.0.1 and later): every request is then refused keyId.
+    # Said once per execution, in the helper's own fixed words; the flow goes on (the refusal is still posted to Invardia).
+    $keyProblem = $null
+    try { $keyProblem = [string](Get-SupportQueryPinnedKey).KeyFileProblem } catch { $keyProblem = 'the pinned keys could not be read' }
+    if ($keyProblem) { & $Log ('no support key is pinned (' + $keyProblem + ') -- every request is refused keyId until the vendored support-query helper is Invardia''s, byte for byte') }
     $conn = $null; $seam = $null; $outcome = $null
     try {
         # 1. the database as the read identity, and the install's OWN values from it
@@ -161,7 +167,7 @@ function Invoke-SISupportQueryJob {
         $dataWrite = $null
         if ($conn) {
             try {
-                $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 30
+                $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 30   # limit-ok: one COUNT over the run_last view before a support export; not answered in 30 s = not known = the export is refused busy, nothing is cut
                 $cmd.CommandText = "SELECT COUNT_BIG(*) FROM [sisupportread].[run_last] WHERE runState IN (N'Starting', N'Running');"
                 $dataWrite = ([long]$cmd.ExecuteScalar() -gt 0)
             } catch { $dataWrite = $null }

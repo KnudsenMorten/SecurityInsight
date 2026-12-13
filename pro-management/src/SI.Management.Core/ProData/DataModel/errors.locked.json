@@ -1174,6 +1174,106 @@
     "since": null
   },
   {
+    "code": "si-upd-0809",
+    "title": "An older version was not installed",
+    "causeClass": "held-last-good",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Invardia offered an older SecurityInsight version than the one this installation runs, without marking it as a planned rollback. SecurityInsight stayed on its current version and changed nothing. Nothing to do; SecurityInsight's support team looks at it.",
+    "internalNote": "Framework UPDATE-1.2 / ROLLBACK-MARK-1, SI #1677: the updater (container/updater/_shared/SI-UpdaterInvardia.ps1 Get-SIUpdaterInvardiaCodeDecision, the template pack step, and the Community route) installs a version LOWER than the highest it knows the install runs (the jobs, the release it last applied, the install's record; none known = nothing is installed) only when the SIGNED manifest carries \"rollback\": true (a JSON boolean, read from the verified manifestB64 bytes only). Without it: one 'code REFUSED' / 'templates REFUSED' line in the update log, this code on the run report (step manifest / template-pack), cfg update state lastAction 'refused'; nothing downloaded, rolled or recorded as applied; the next scheduled check reads the manifest again.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the update log's 'REFUSED' line: the version and sequence Invardia named, and the version the install runs. A rollback of the ring is released again by Invardia with the signed rollback mark; any other older manifest is raised with Invardia."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0810",
+    "title": "Updates wait: the installed version could not be read",
+    "causeClass": "held-last-good",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight could not read which version this installation runs, so it installed no update. The installation keeps running on its current version and nothing was changed. SecurityInsight's support team looks at it.",
+    "internalNote": "SI #1677 (framework UPDATE-1.2 / ROLLBACK-MARK-1, fail closed): the updater's code decision (container/updater/_shared/SI-UpdaterInvardia.ps1 Get-SIUpdaterInvardiaCodeDecision) knows none of the jobs' version (image tags / si-installed record), the release it last applied (SI-Update-State code.appliedVersion) and the install's record, so it installs nothing and holds ('HELD (check N in a row): ... could not be read'). From the 3rd run in a row the hold is a failure on the run report (step manifest) with this code.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the update log's HELD line and the updater job's tags (si-installed) and the SecurityInsight jobs' images in the customer's resource group: why the version they run could not be read. When it can be read again, the next update run installs as usual."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0811",
+    "title": "Security: the engine identity holds more than it may on a wake queue",
+    "causeClass": "permission",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight's own check found that its engine identity holds more rights than it may on one of the queues that start the updater, the image check or dbinit (si-wake-*). Only a 'send' right is allowed there. Nothing was changed by SecurityInsight; your support partner will look at it with you.",
+    "internalNote": "cfg.UpdaterWakeState 'UpdaterWakeRights' (written only by the updater; the engine may not write it) state 'finding' (the updater's read-back, checked within 3 days; setup\\_shared\\SI-UpdaterWakeSetup.ps1 Get-SIUpdaterWakeFindings): the engine principal holds a queue data role on a wake queue other than Storage Queue Data Message Sender -- a role at the queue itself, a Message Processor anywhere, or an account / resource-group / subscription Storage Queue Data Contributor or Reader WITHOUT the wake condition (Get-SIEngineQueueCondition). State 'not-checked' (raised the same): the read-back could not run (caj-si-flow unreadable, no engine identity or storage account known, a wake queue not readable). The engine identity and storage account are PINNED in that record (engine, account) at the first check -- caj-si-flow is the engine's own job; a later difference is a finding and the checks keep the pinned values (after a confirmed identity move, support removes the record and the next update pins the new values). Owner decision d9d532f5, framework RIGHTS-1 7b. Also a finding: a custom role with queue message dataActions reaching a wake queue, and a role that reads the account keys (Owner, Contributor, Storage Account Contributor, any listKeys) at the account or above. Not-checked also when a role definition cannot be read, a GROUP holds a queue data role reaching a wake queue (its members are not read), the engine is not held off cfg.UpdaterWakeState (DENY / role membership: nothing recorded is trusted then), or -- in the heartbeat -- a record is missing a day after the table was made, older than 3 days, or dated in the future. The updater never removes it; the run report carries the same code and the items. KNOWN RESIDUAL (not raised as a finding): the engine's account-wide Storage Queue Data Contributor keeps its control-plane queue actions (queues/write, queues/delete) on si-wake-* and si-support-query -- an ABAC condition cannot narrow control-plane actions; 3.1.92 moves the engine to queue-scoped data roles.",
+    "whoActs": "support",
+    "priority": "P1",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the updater's log lines 'SECURITY si-upd-0811: ...' (they name the role, its scope and the queue) and the role assignments of the engine identity in the customer's subscription. Remove the extra assignment, or give the engine's storage account role the wake condition (the next update does that itself when it may), and confirm with the next update's read-back."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0812",
+    "title": "The wake job was changed outside SecurityInsight",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "The job that starts the updater, the image check and dbinit on request (caj-si-updater-wake) did not run the updater's own image and command, or had other settings than SecurityInsight writes. SecurityInsight has set it back. If you did not make the change, check who may change the jobs in your SecurityInsight resource group.",
+    "internalNote": "cfg.UpdaterWakeState 'UpdaterWakeDrift' (written only by the updater) state 'changed' (checked by the updater within 3 days): the updater's compare of caj-si-updater-wake (Compare-SIUpdaterWakeJob: the image and command against caj-si-updater's, the variables, the queue rules, the run limit, one execution at a time, the identities) found a difference; the updater wrote the job back. Also raised: caj-si-updater's OWN template differs from what SecurityInsight writes (a command or arguments, a start-only FORCE / WAKE / AUDIT value or a non-empty SI_UPDATER_MODE on the template, an unknown SI_* name, SI_UPDATER_SUBSCRIPTION_ID / RESOURCE_GROUP / JOB_NAME not the job's own, an image not the release's si-updater from its registry -- reported, not written back, never copied into the receiver), an execution with a start override, executions that could not be read, and a recorded receiver pin that is not the registry's digest. Invardia condition 1 of decision d9d532f5.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the updater's log line 'updater wake: caj-si-updater-wake differed from what SecurityInsight writes' and the job's Activity log in the customer's resource group: who changed caj-si-updater-wake. Ask the customer whether the change was theirs."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
     "code": "si-perm-1001",
     "title": "SecurityInsight's identity is missing a Microsoft Graph permission",
     "causeClass": "permission",
@@ -2188,6 +2288,106 @@
       {
         "who": "nobody",
         "text": "Nothing to do. The next run sends the query again."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-trust-1801",
+    "title": "The customer CA certificate expires within 30 days",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "A CA certificate that SecurityInsight trusts for your firewall expires within 30 days. Get the renewed CA certificate from your firewall team and ask Invardia support to update it in SecurityInsight.",
+    "internalNote": "The updater's record cfg.InstallState 'TrustLayer' (block.certs[].notAfter, read by the updater within 24 hours) has a certificate that expires within 30 days. Framework CUSTOMER-TRUST-LAYER-1 point 7; the customer also gets the mail CT-MAIL-4 at 30, 14 and 7 days, and Invardia's trust layer control opens its own task from the heartbeat's TrustLayer. Renewal: Set-SICustomerTrustCa.ps1 with the new bundle through the Support app.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Ask the customer for the renewed CA certificate (public certificate only) and run Set-SICustomerTrustCa.ps1 with it through the Invardia Support app; the next updater check carries it to every app and job."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-trust-1802",
+    "title": "The customer CA certificate has expired",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "A CA certificate that SecurityInsight trusts for your firewall has expired. Connections through the firewall can fail. Get the renewed CA certificate from your firewall team and ask Invardia support to update it in SecurityInsight.",
+    "internalNote": "The updater's record cfg.InstallState 'TrustLayer' has a certificate past its notAfter. The layer is still carried as it is (CUSTOMER-TRUST-LAYER-1 point 14: an expired certificate never blocks an update) and the warning stays until the certificate is renewed or removed. The customer got the mail CT-MAIL-3.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Ask the customer for the renewed CA certificate and run Set-SICustomerTrustCa.ps1 with it through the Invardia Support app, or remove the layer with -Remove when the firewall no longer inspects TLS."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-trust-1803",
+    "title": "The customer CA certificate is not on every app and job",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Your company's CA certificate for the firewall is set up in SecurityInsight, but not on every app and job. Their connections through the firewall can fail. Invardia support checks the certificate setup.",
+    "internalNote": "The updater's record cfg.InstallState 'TrustLayer' lists block.notMounted: the apps / jobs that do not carry the whole layer (the secret, the volume at /mnt/customer-trust, the env) after the updater's converge, or whose value-route copy differs from the vault bundle. The updater's log line 'customer CA certificate: ...' names why each was not written.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the updater's 'customer CA certificate' lines for the names listed; fix what refused the write (a job busy, a secret whose value did not come back) and let the next updater check carry it, or run Set-SICustomerTrustCa.ps1 again."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-trust-1804",
+    "title": "The customer CA certificate cannot be read or used as set up",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight could not read your company's CA certificate on its last check, or part of it cannot be used, so it kept the current setup unchanged. Invardia support checks it.",
+    "internalNote": "The updater's record cfg.InstallState 'TrustLayer': block.state 'unreadable' (the secret customer-trust-ca could not be read -- 403, throttled, disabled or deleted outside setup -- the reason is in block.reason), block.invalidBlocks > 0 (the secret was changed past the cmdlet), or a job / app moved to the value route because its Key Vault reference did not resolve (record.fallback, 7 days). Never a strip on a failed read (CUSTOMER-TRUST-LAYER-1 points 13 / 15).",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the updater's 'customer CA certificate' line: restore the secret or its read right, set the bundle up again with Set-SICustomerTrustCa.ps1, or remove the layer with -Remove. A fallback to the value route needs nothing: check why the Key Vault reference did not resolve at that install."
       }
     ],
     "lesson": null,

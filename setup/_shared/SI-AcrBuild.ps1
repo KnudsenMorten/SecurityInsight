@@ -393,7 +393,13 @@ function Get-SIAcrPullToken {
         A registry token for -Repo: the identity's ARM token (-Token { param($Resource) }) exchanged at https://<login>/oauth2/exchange
         for a refresh token, then /oauth2/token with scope repository:<repo>:pull. Throws when either step is refused.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$LoginServer, [Parameter(Mandatory)][string]$Repo, [scriptblock]$Token)
+    # -ExpectedLoginServer (A-H1): the registry the caller verified through ARM (the install's own) -- any other host is refused
+    # BEFORE a token is made. Every host must be an Azure Container Registry (<name>.azurecr.io): the identity's ARM token is
+    # never sent anywhere else, whatever a job or a record names. SI v3 runs in the Azure PUBLIC cloud only (owner decision,
+    # review L-e), so a sovereign cloud's registry host is refused here on purpose.
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$LoginServer, [Parameter(Mandatory)][string]$Repo, [scriptblock]$Token, [string]$ExpectedLoginServer = '')
+    if ($LoginServer -cnotmatch '^[a-z0-9]+\.azurecr\.io$') { throw ('the registry host {0} is not an Azure Container Registry (<name>.azurecr.io) -- no token is sent to it' -f ($LoginServer -replace '[^\w.:-]', '?')) }
+    if ("$ExpectedLoginServer".Trim() -and $LoginServer -cne "$ExpectedLoginServer".Trim().ToLowerInvariant()) { throw ('the registry host {0} is not the install''s own registry -- no token is sent to it' -f $LoginServer) }
     if (-not $Token) { $Token = { param($Resource) Get-SIAzureToken -Resource $Resource } }
     $aad = [string](& $Token 'https://management.azure.com/')
     if (-not $aad) { throw 'no access token for the registry exchange' }
@@ -420,8 +426,8 @@ function Test-SIAcrManifest {
 function Get-SIAcrManifestDigest {
     <# SEC-LANE-1: the digest the registry gives <login>/<repo>:<tag> (HEAD /v2/<repo>/manifests/<tag>, its Docker-Content-Digest),
        lower case 'sha256:<64 hex>'. '' when the tag is not there; anything else that is not an answer THROWS. #>
-    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$LoginServer, [Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Tag, [scriptblock]$Token)
-    $bearer = Get-SIAcrPullToken -Rest $Rest -LoginServer $LoginServer -Repo $Repo -Token $Token
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$LoginServer, [Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Tag, [scriptblock]$Token, [string]$ExpectedLoginServer = '')
+    $bearer = Get-SIAcrPullToken -Rest $Rest -LoginServer $LoginServer -Repo $Repo -Token $Token -ExpectedLoginServer $ExpectedLoginServer
     $acc = 'application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json'
     $r = & $Rest 'HEAD' ('https://{0}/v2/{1}/manifests/{2}' -f $LoginServer, $Repo, $Tag) $null '' @{ Authorization = ('Bearer ' + $bearer); Accept = $acc }
     if ([int]$r.Status -eq 404) { return '' }

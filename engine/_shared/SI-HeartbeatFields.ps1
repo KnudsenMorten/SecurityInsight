@@ -153,7 +153,8 @@ $script:SIHeartbeatFields = @{
     # the fields in the order they go on the record (Published: 2026-10-26, agreed with Invardia -- what customers see)
     # #1567: SignIn (framework HEARTBEAT-FIELDS, Invardia's any-product SIGNIN_STATE_CONTRACT, soft) after Sizing
     # 3.1.86: WebApp (framework WEBAPP-HEALTH-SIGNAL-1 + HEARTBEAT-FIELDS, Invardia's any-product WEBAPP_STATE_CONTRACT) last
-    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp')
+    # #1639: TrustLayer (framework CUSTOMER-TRUST-LAYER-1 + HEARTBEAT-FIELDS, soft; LIVE at Invardia since 2026-12-09) after WebApp
+    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp', 'TrustLayer')
     # REMOVE-ME (#719): the rings whose heartbeat carries each field while its switch is 'auto' -- EVERY ring since 2026-10-17
     # (Invardia's validator has taken the eight fields since its migration 118; owner: "i want data" / "i need to see it in my
     # backend via telemetry"). SI_Uplink_Send<Field> 'off' still turns a field off per install; then drop the switches.
@@ -193,7 +194,10 @@ $script:SIHeartbeatFields = @{
                          # 3.1.86 (framework WEBAPP-HEALTH-SIGNAL-1; owner 2026-12-08: health telemetry ON by default for
                          # identified installs; Invardia back office 1.0.1674 takes the block, soft: a bad block drops alone):
                          # every ring; job variable SI_UPLINK_SENDWEBAPP 'off' turns it off
-                         WebApp = @(0, 1, 2, 3) }
+                         WebApp = @(0, 1, 2, 3)
+                         # #1639 (framework CUSTOMER-TRUST-LAYER-1; Invardia 2026-12-11: TrustLayer is LIVE in its heartbeat
+                         # contract, soft -- a bad block drops alone): every ring; job variable SI_UPLINK_SENDTRUSTLAYER 'off' turns it off
+                         TrustLayer = @(0, 1, 2, 3) }
     # #1548: the fields EVERY install sends on every heartbeat, whatever their SI_Uplink_Send<Field> says (the owner wants them
     # daily from every install; a test's -Switch still overrides)
     AlwaysSentFields = @('Sizing')
@@ -201,7 +205,8 @@ $script:SIHeartbeatFields = @{
     # #1540: SupportSessions (up to 20 sessions, Invardia keeps its own record of them too) goes early
     # #1548: Sizing (at most 12 000 bytes, Invardia's SIZING_MAX_BYTES) goes after Database -- never the first field dropped
     # 3.1.86: WebApp (six small keys) goes late -- the web app restart control reads "not known" without it
-    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'Warnings', 'Pipeline')
+    # #1639: TrustLayer (at most ~2.5 KB: 10 certificates, 40 names) goes late -- the trust layer control reads "not known" without it
+    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'TrustLayer', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
@@ -380,6 +385,10 @@ $script:SIHeartbeatFields = @{
         # 3.1.86 WEBAPP-HEALTH-SIGNAL-1 (framework HEARTBEAT-FIELDS WebApp; Invardia heartbeatstate.ts WEBAPP_STATE_CONTRACT):
         # EXACTLY these six keys in this order, every one always there (the two last-restart keys null when there was none)
         WebApp   = @('restarts1h', 'restarts24h', 'probeFailures1h', 'lastRestartUtc', 'lastRestartReason', 'readUtc')
+        # #1639 TrustLayer (framework HEARTBEAT-FIELDS TrustLayer, built by Invardia's helper Get-CustomerTrustHeartbeat): these
+        # keys in this order, each only when known; enabled and readUtc required. NEVER the PEM.
+        TrustLayer = @('enabled', 'certs', 'notMounted', 'invalidBlocks', 'state', 'reason', 'readUtc')
+        TrustCert  = @('subject', 'thumbprint', 'notAfter')
         # #1548: EXACTLY Invardia's sizingItem fields (heartbeatstate.ts:106-114, the order SI sends them in) -- an item's
         # 'alwaysOn' is NOT one (an unknown key dropped the whole block; WEBAPP-ONDEMAND-1 point 4 reports the choice ONLY as
         # Sizing.webAppAlwaysOn). dtuAvgPct7d / cpuAvgPct7d / cpuMaxPct7d: an sql item only (SIZING_SQL_LOAD, :105)
@@ -453,7 +462,7 @@ $script:SIHeartbeatFields = @{
     # the report families of each security domain (Attack_Paths_* reports cross domains -- they are Counts.attackPaths)
     DomainPrefixes   = [ordered]@{ endpoint = @('Device_', 'Endpoint_'); identity = @('Identity_'); azure = @('Azure_'); publicip = @('PublicIP_') }
     # the customer-action codes of data-model/errors.locked.json this file can raise
-    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
+    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; WakeRightsFinding = 'si-upd-0811'; WakeJobChanged = 'si-upd-0812'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
                           AzurePermission = 'si-perm-1003'; ScoresPermission = 'si-perm-1004'; MailUnrestricted = 'si-mail-1101'; MailNotGranted = 'si-mail-1102'; MailNotVerified = 'si-mail-1103'
                           # #732: the pipeline runner (caj-si-flow) has no timer -- the pipeline never starts by itself
                           FlowRunnerNotScheduled = 'si-flow-1201'
@@ -481,7 +490,15 @@ $script:SIHeartbeatFields = @{
                           HousekeepingBehind = 'si-data-1405'
                           # #1492: the data sync's linked-findings check found a collection not put through the linking rules, or a
                           # carried report's linked findings missing (cfg.InstallState 'LinkedFindings') -- support is told (the ticket)
-                          LinkedFindings = 'si-data-1407' }
+                          LinkedFindings = 'si-data-1407'
+                          # #1639 (framework CUSTOMER-TRUST-LAYER-1 point 7): the customer CA certificate -- within 30 days of its
+                          # expiry / expired / set but not on every app and job / cannot be read or used (unreadable, invalid
+                          # blocks, a Key Vault reference that did not resolve) -- from the updater's record cfg.InstallState 'TrustLayer'
+                          TrustExpiring = 'si-trust-1801'; TrustExpired = 'si-trust-1802'; TrustNotMounted = 'si-trust-1803'; TrustUnusable = 'si-trust-1804' }
+    # #1639: a TrustLayer record read more than this long ago is not sent (Invardia: "read more than 24 h ago = not known")
+    TrustLayerMaxAgeHours = 24
+    TrustLayerFallbackWarnDays = 7
+    TrustLayerNameRe = '^[a-z0-9][a-z0-9-]{0,62}$'
     # #904: a database at or above this share of its maximum size is said (Warnings si-data-1403) before a write fails
     DatabaseNearFullPct = 85
     # #1210 (Invardia contract SQL-STATS-PROOF, framework §12.27 point 5; its check PERF-01): Database carries EXACTLY these
@@ -1258,6 +1275,36 @@ function Test-SIHeartbeatField {
             if ($null -eq $Value.checkedUtc -or -not (& $isTime $Value.checkedUtc)) { return 'UplinkBacklog.checkedUtc is not ISO-8601 UTC (required)' }
             return ''
         }
+        'TrustLayer' {
+            # #1639 (framework HEARTBEAT-FIELDS TrustLayer, strict inside -- a bad block drops alone at Invardia): enabled
+            # (bool, required); certs [<= 10, unique thumbprint] { subject 1..256, thumbprint 64 lower-case hex, notAfter ISO UTC };
+            # notMounted [<= 40, unique, app / job names]; invalidBlocks 0..100; state ok | unreadable; reason 1..200 without a
+            # control character; readUtc ISO UTC (required). Off = nothing listed. NEVER the PEM.
+            if ($null -eq $Value) { return 'TrustLayer is null (left out when it was not read)' }
+            $w = & $known $Value $c.Fields.TrustLayer 'TrustLayer' @('enabled', 'readUtc'); if ($w) { return $w }
+            if (-not ($Value.enabled -is [bool])) { return 'TrustLayer.enabled is not true / false' }
+            if ($null -eq $Value.readUtc -or -not (& $isTime $Value.readUtc)) { return 'TrustLayer.readUtc is not ISO-8601 UTC (required)' }
+            $certs = @(); if ($Value.PSObject.Properties['certs']) { if (-not ($Value.certs -is [array])) { return 'TrustLayer.certs is not an array' }; $certs = @($Value.certs) }
+            if ($certs.Count -gt 10) { return ('TrustLayer.certs has {0} entries (at most 10)' -f $certs.Count) }
+            $seen = @{}
+            foreach ($ct in $certs) {
+                $w = & $exact $ct $c.Fields.TrustCert 'a TrustLayer.certs entry'; if ($w) { return $w }
+                # the allow-list of HEARTBEAT-FIELDS TrustLayer: Unicode letters, digits and spaces plus . , : ; - _ / ( ) [ ] ' " # @ + = % & * ! ?
+                if (-not ($ct.subject -is [string]) -or $ct.subject -cnotmatch '^[\p{L}\p{Nd} .,:;\-_/()\[\]''"#@+=%&*!?]{1,256}$') { return 'TrustLayer.certs.subject is not 1..256 characters of the allowed set' }
+                if (-not ($ct.thumbprint -is [string] -and $ct.thumbprint -cmatch '^[0-9a-f]{64}$')) { return 'TrustLayer.certs.thumbprint is not a SHA-256 (64 lower-case hex)' }
+                if ($seen.ContainsKey($ct.thumbprint)) { return 'TrustLayer.certs repeats a thumbprint' }; $seen[$ct.thumbprint] = $true
+                if ($null -eq $ct.notAfter -or -not (& $isTime $ct.notAfter)) { return 'TrustLayer.certs.notAfter is not ISO-8601 UTC' }
+            }
+            $nm = @(); if ($Value.PSObject.Properties['notMounted']) { if (-not ($Value.notMounted -is [array])) { return 'TrustLayer.notMounted is not an array' }; $nm = @($Value.notMounted) }
+            if ($nm.Count -gt 40) { return ('TrustLayer.notMounted has {0} entries (at most 40)' -f $nm.Count) }
+            if (@($nm | Where-Object { -not ($_ -is [string] -and $_ -cmatch $c.TrustLayerNameRe) }).Count) { return 'TrustLayer.notMounted holds a name that is not an app / job name' }
+            if (@($nm | Select-Object -Unique).Count -ne $nm.Count) { return 'TrustLayer.notMounted repeats a name' }
+            if ($Value.PSObject.Properties['invalidBlocks'] -and (-not (& $isInt $Value.invalidBlocks) -or $Value.invalidBlocks -gt 100)) { return 'TrustLayer.invalidBlocks is not a whole number 0..100' }
+            if ($Value.PSObject.Properties['state'] -and -not (& $inList $Value.state @('ok', 'unreadable') $false)) { return ("TrustLayer.state '{0}' is not ok / unreadable" -f $Value.state) }
+            if ($Value.PSObject.Properties['reason'] -and -not ($Value.reason -is [string] -and $Value.reason.Length -ge 1 -and $Value.reason.Length -le 200 -and $Value.reason -notmatch '\p{Cc}')) { return 'TrustLayer.reason is not 1..200 plain characters' }
+            if (-not $Value.enabled -and ($certs.Count -or $nm.Count -or ($Value.PSObject.Properties['invalidBlocks'] -and [int]$Value.invalidBlocks -gt 0))) { return 'TrustLayer lists certificates, names or invalid blocks while off' }
+            return ''
+        }
         'ScopedDirectory' {
             # Invardia 2026-12-05: EXACTLY { complete, groupsNamed, groupsFresh, appState, oldestCompleteUtc, graphLookup, checkedUtc } --
             # whether the product's scoped directory read is complete and fresh for every group it names and its own sign-in
@@ -1357,12 +1404,25 @@ IF OBJECT_ID(N'cfg.JobFlow') IS NOT NULL
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState
     WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'RgOwnerTag', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing');
+-- d9d532f5: the updater's read-back of the wake queues (si-upd-0811) and its check of the receiver (si-upd-0812) -- kept where
+-- the engine may not write (cfg.UpdaterWakeState), only rows the updater wrote
+IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.UpdaterWakeState WHERE Name IN (N'UpdaterWakeRights', N'UpdaterWakeDrift') AND UpdatedBy = N'caj-si-updater';
+-- B-L3: when the table was made (a record missing a day after that is raised, never silence)
+IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', N'UpdaterWakeTable', o.create_date, N'' FROM sys.objects AS o WHERE o.object_id = OBJECT_ID(N'cfg.UpdaterWakeState');
+-- A-M2: the table MISSING in a database this release's schema made is raised too (never silence)
+IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL AND OBJECT_ID(N'cfg.Setting') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) VALUES (N'state', N'UpdaterWakeTableMissing', SYSUTCDATETIME(), N'');
 -- #1637: the updater's check of the support query job (si-upd-0808) -- kept where the engine may not write (cfg.SupportQueryInstall)
 IF OBJECT_ID(N'cfg.SupportQueryInstall') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', N'SupportQueryDrift', UpdatedAt, DriftJson FROM cfg.SupportQueryInstall WHERE Id = 1 AND DriftJson IS NOT NULL;
 -- 3.1.85: the failed statistics refreshes (Database.statsRefreshFailed; SI-DataStatistics.ps1 Save-SIDataStatisticsFailure)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'StatisticsRefreshFailed';
+-- #1639: the customer CA layer as the updater read it (TrustLayer: the heartbeat's block and si-trust-1801..1804)
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'TrustLayer';
 IF OBJECT_ID(N'cfg.ServiceNowCheck') IS NOT NULL
     INSERT @r (K, Name, T1, Txt, T2)
     SELECT N'snow', c.[Output], c.CheckedAt, c.Outcome,
@@ -3464,6 +3524,79 @@ function Test-SIHeartbeatDatabaseNearFull {
     return ([double]$u -ge ([double]$m * $Pct / 100.0))
 }
 
+function ConvertTo-SIHeartbeatTrustLayer {
+    <#
+        PURE. #1639: the heartbeat's TrustLayer from the updater's record (cfg.InstallState 'TrustLayer' -- { block, decision,
+        private, fallback, checkedUtc }, setup\_shared\SI-CustomerTrust.ps1; the block is what Invardia's helper
+        Get-CustomerTrustHeartbeat built, never the PEM), its keys in the agreed order with every time as ISO UTC text (a JSON
+        reader may have turned it into a [datetime]). $null when there is no block or it was read more than TrustLayerMaxAgeHours
+        ago (Invardia: "read more than 24 h ago = not known" -- never sent as if it were fresh).
+    #>
+    param($Record, [Parameter(Mandatory)][datetime]$NowUtc)
+    $c = $script:SIHeartbeatFields
+    if ($null -eq $Record -or -not $Record.PSObject.Properties['block'] -or $null -eq $Record.block) { return $null }
+    $b = $Record.block
+    $read = ConvertTo-SIHeartbeatTime $(if ($b.PSObject.Properties['readUtc']) { $b.readUtc } else { $null })
+    if ($null -eq $read -or ($NowUtc - $read).TotalHours -gt [double]$c.TrustLayerMaxAgeHours -or ($read - $NowUtc).TotalMinutes -gt 10) { return $null }
+    $o = [ordered]@{}
+    foreach ($k in $c.Fields.TrustLayer) {
+        if (-not $b.PSObject.Properties[$k] -or $null -eq $b.$k) { continue }
+        switch ($k) {
+            'certs' { $o[$k] = [object[]]@(@($b.certs) | Where-Object { $_ } | ForEach-Object { [pscustomobject][ordered]@{ subject = [string]$_.subject; thumbprint = [string]$_.thumbprint; notAfter = (ConvertTo-SIHeartbeatUtc $_.notAfter) } }) }
+            'notMounted' { $o[$k] = [object[]]@(@($b.notMounted) | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+            'invalidBlocks' { $o[$k] = [int]$b.invalidBlocks }
+            'readUtc' { $o[$k] = ConvertTo-SIHeartbeatUtc $b.readUtc }
+            'enabled' { $o[$k] = [bool]$b.enabled }
+            default { $o[$k] = [string]$b.$k }
+        }
+    }
+    [pscustomobject]$o
+}
+
+function Get-SIHeartbeatTrustWarnings {
+    <#
+        PURE. #1639 (framework CUSTOMER-TRUST-LAYER-1 point 7): the customer CA certificate's Warnings from the updater's record
+        (only a record read within TrustLayerMaxAgeHours -- ConvertTo-SIHeartbeatTrustLayer):
+          si-trust-1802  a certificate has expired                          since = its expiry
+          si-trust-1801  a certificate expires within 30 days               since = 30 days before its expiry
+          si-trust-1803  set but not on every app and job (notMounted)      since = the record's check
+          si-trust-1804  cannot be read or used: state 'unreadable', invalid blocks, or an app / job moved to the value route
+                         after its Key Vault reference did not resolve (TrustLayerFallbackWarnDays)   since = the check / the move
+        Returns @(@{ Code; Since }).
+    #>
+    param($Record, [Parameter(Mandatory)][datetime]$NowUtc)
+    $c = $script:SIHeartbeatFields; $wc = $c.WarningCodes
+    $out = New-Object System.Collections.Generic.List[object]
+    $b = ConvertTo-SIHeartbeatTrustLayer -Record $Record -NowUtc $NowUtc
+    if ($null -eq $b) { return @() }
+    $checked = ConvertTo-SIHeartbeatTime $b.readUtc
+    $expired = $null; $expiring = $null
+    foreach ($ct in @($(if ($b.PSObject.Properties['certs']) { $b.certs } else { @() }))) {
+        $na = ConvertTo-SIHeartbeatTime $ct.notAfter; if ($null -eq $na) { continue }
+        if ($na -le $NowUtc) { if ($null -eq $expired -or $na -lt $expired) { $expired = $na } }
+        elseif (($na - $NowUtc).TotalDays -le 30) { $s = $na.AddDays(-30); if ($null -eq $expiring -or $s -lt $expiring) { $expiring = $s } }
+    }
+    if ($null -ne $expired) { $out.Add([pscustomobject]@{ Code = $wc.TrustExpired; Since = $expired }) }
+    if ($null -ne $expiring) { $out.Add([pscustomobject]@{ Code = $wc.TrustExpiring; Since = $expiring }) }
+    if ($b.PSObject.Properties['notMounted'] -and @($b.notMounted).Count) { $out.Add([pscustomobject]@{ Code = $wc.TrustNotMounted; Since = $checked }) }
+    $unusable = $null
+    if (($b.PSObject.Properties['state'] -and [string]$b.state -eq 'unreadable') -or ($b.PSObject.Properties['invalidBlocks'] -and [int]$b.invalidBlocks -gt 0)) { $unusable = $checked }
+    foreach ($f in @($(if ($Record.PSObject.Properties['fallback']) { $Record.fallback } else { @() }))) {
+        $fa = ConvertTo-SIHeartbeatTime $(if ($f -and $f.PSObject.Properties['atUtc']) { $f.atUtc } else { $null })
+        if ($null -ne $fa -and ($NowUtc - $fa).TotalDays -le [double]$c.TrustLayerFallbackWarnDays -and ($null -eq $unusable -or $fa -lt $unusable)) { $unusable = $fa }
+    }
+    if ($null -ne $unusable) { $out.Add([pscustomobject]@{ Code = $wc.TrustUnusable; Since = $unusable }) }
+    # review B-S4: the since of each warning is when the updater FIRST saw the condition (the record's seen), when it kept one
+    $seenMap = @{ ($wc.TrustExpiring) = 'expiring'; ($wc.TrustExpired) = 'expired'; ($wc.TrustNotMounted) = 'notMounted'; ($wc.TrustUnusable) = 'unusable' }
+    if ($Record.PSObject.Properties['seen'] -and $null -ne $Record.seen) {
+        foreach ($w in $out) {
+            $k = $seenMap[$w.Code]
+            if ($k -and $Record.seen.PSObject.Properties[$k]) { $first = ConvertTo-SIHeartbeatTime $Record.seen.$k; if ($null -ne $first) { $w.Since = $first } }
+        }
+    }
+    $out.ToArray()   # enumerated: wrap the call in @( )
+}
+
 function Get-SIHeartbeatWarnings {
     <#
         PURE. The customer actions SecurityInsight already detects, each as its code from data-model/errors.locked.json and
@@ -3477,6 +3610,11 @@ function Get-SIHeartbeatWarnings {
           si-upd-0808   #1637: the support query job (caj-si-support-query) was changed outside SecurityInsight, or one of its
                         recent executions ran with an override (cfg.SupportQueryInstall's DriftJson state changed, checked within 3 days
                         -- the updater's compare, setup\_shared\SI-SupportQuerySetup.ps1); since = when it was first seen
+          si-upd-0811   d9d532f5: SECURITY -- the engine identity holds more than "Storage Queue Data Message Sender" on a wake queue
+                        (si-wake-*; cfg.UpdaterWakeState 'UpdaterWakeRights' state finding or not-checked, the updater's read-back within 3 days,
+                        setup\_shared\SI-UpdaterWakeSetup.ps1); since = when first found
+          si-upd-0812   d9d532f5: the receiver caj-si-updater-wake differed from the updater's image / command or from what
+                        SecurityInsight writes, and was written back (cfg.UpdaterWakeState 'UpdaterWakeDrift' state changed, within 3 days)
           si-upd-0806   2026-10-23: an update has waited more than 24 hours for a pipeline run to end (cfg.InstallState
                         'UpdateState' waits.since, the updater's run gate) -- a warning only; since = when it began to wait
           si-flow-1202  2026-10-25: a scheduled collection found a pipeline run going and skipped or waited (cfg.InstallState
@@ -3545,6 +3683,36 @@ function Get-SIHeartbeatWarnings {
     if ($sqd -and "$($sqd.state)" -eq 'changed') {
         $sqAt = ConvertTo-SIHeartbeatTime $(if ($sqd.PSObject.Properties['checkedUtc']) { $sqd.checkedUtc } else { $null })
         if ($sqAt -and ($NowUtc - $sqAt).TotalDays -le 3) { & $add $c.WarningCodes.SupportQueryChanged $(if ($sqd.PSObject.Properties['sinceUtc'] -and $sqd.sinceUtc) { $sqd.sinceUtc } else { $sqAt }) }
+    }
+    # B-M2 / F2: THIS copy is computed by the engine -- a CONVENIENCE only (it also reports when the customer switched the run
+    # report's telemetry off on the job). The authoritative report of si-upd-0811 / 0812 is the
+    # updater's own run report to Invardia (container\updater\Start-SIUpdater.ps1 Invoke-SIUpdaterFailureReport), independent of the engine.
+    # d9d532f5 (framework RIGHTS-1 7b): the updater's read-back of the wake queues -- the engine holding more than "Storage
+    # Queue Data Message Sender" on one is a SECURITY finding (si-upd-0811) -- and of its receiver caj-si-updater-wake
+    # differing from the updater's image / command (si-upd-0812); cfg.UpdaterWakeState 'UpdaterWakeRights' / 'UpdaterWakeDrift' (the engine may not write it),
+    # checked within 3 days; since = when first found. 'not-checked' (the read-back could not run -- caj-si-flow unreadable, no
+    # engine identity or storage account known, a queue not readable) is raised the same: a check that cannot run is never silent
+    $wkr = & $json (& $stateRow 'UpdaterWakeRights')
+    if ($wkr -and "$($wkr.state)" -in @('finding', 'not-checked')) {
+        $wkAt = ConvertTo-SIHeartbeatTime $(if ($wkr.PSObject.Properties['checkedUtc']) { $wkr.checkedUtc } else { $null })
+        if ($wkAt -and ($NowUtc - $wkAt).TotalDays -le 3) { & $add $c.WarningCodes.WakeRightsFinding $(if ($wkr.PSObject.Properties['sinceUtc'] -and $wkr.sinceUtc -and (ConvertTo-SIHeartbeatTime $wkr.sinceUtc) -and (ConvertTo-SIHeartbeatTime $wkr.sinceUtc) -le $NowUtc) { $wkr.sinceUtc } else { $wkAt }) }
+    }
+    # B-L3: a record that is MISSING (a day after the table was made), OLDER than 3 days, or dated in the future is raised as
+    # not-checked with the rights code -- never silence. 'not-applicable' (no queue start at this install) is fresh like any record.
+    if (& $stateRow 'UpdaterWakeTableMissing') { & $add $c.WarningCodes.WakeRightsFinding $NowUtc }
+    $wkTable = & $stateRow 'UpdaterWakeTable'
+    $wkTableAt = if ($wkTable) { ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $wkTable 'T1') } else { $null }
+    if ($wkTableAt -and ($NowUtc - $wkTableAt).TotalDays -ge 1) {
+        foreach ($wn in 'UpdaterWakeRights', 'UpdaterWakeDrift') {
+            $wo = & $json (& $stateRow $wn)
+            $wAt = if ($wo -and $wo.PSObject.Properties['checkedUtc']) { ConvertTo-SIHeartbeatTime $wo.checkedUtc } else { $null }
+            if (-not $wAt -or ($NowUtc - $wAt).TotalDays -gt 3 -or $wAt -gt $NowUtc.AddMinutes(10)) { & $add $c.WarningCodes.WakeRightsFinding $(if ($wAt -and $wAt -le $NowUtc) { $wAt } else { $NowUtc }) }
+        }
+    }
+    $wkd = & $json (& $stateRow 'UpdaterWakeDrift')
+    if ($wkd -and "$($wkd.state)" -eq 'changed') {
+        $wdAt = ConvertTo-SIHeartbeatTime $(if ($wkd.PSObject.Properties['checkedUtc']) { $wkd.checkedUtc } else { $null })
+        if ($wdAt -and ($NowUtc - $wdAt).TotalDays -le 3) { & $add $c.WarningCodes.WakeJobChanged $(if ($wkd.PSObject.Properties['sinceUtc'] -and $wkd.sinceUtc) { $wkd.sinceUtc } else { $wdAt }) }
     }
     # the secure hand-over (kv-403)
     $h = & $stateRow 'SecretHandover'; $ho = & $json $h
@@ -3676,6 +3844,9 @@ function Get-SIHeartbeatWarnings {
     }
     # #904: the database is almost full (not read = nothing said)
     if ((Test-SIHeartbeatDatabaseNearFull -Space $DatabaseSpace) -eq $true) { & $add $c.WarningCodes.DatabaseNearFull $NowUtc }
+    # #1639: the customer CA certificate (the updater's record cfg.InstallState 'TrustLayer', read within 24 hours)
+    $tlo = & $json (& $stateRow 'TrustLayer')
+    if ($tlo) { foreach ($tw in @(Get-SIHeartbeatTrustWarnings -Record $tlo -NowUtc $NowUtc)) { & $add $tw.Code $tw.Since } }
     if (-not $out.Count) { return }
     @($out.Keys) | Select-Object -First ([int]$c.MaxWarnings) | ForEach-Object { New-SIHeartbeatOrdered -Names $c.Fields.Warnings -Values @{ code = $_; sinceUtc = $out[$_] } }
 }
@@ -4530,7 +4701,7 @@ function New-SIHeartbeatFields {
 
         # the settings database: Pipeline, Jobs, Update, Mail, Warnings
         $cfgRead = $(if ($null -ne $CfgRows) { 'ok' } else { '' })
-        if ($null -eq $CfgRows -and $CfgInvoke -and (& $want @('Pipeline', 'Jobs', 'Update', 'Mail', 'Warnings', 'Sizing'))) {
+        if ($null -eq $CfgRows -and $CfgInvoke -and (& $want @('Pipeline', 'Jobs', 'Update', 'Mail', 'Warnings', 'Sizing', 'TrustLayer'))) {
             try { $CfgRows = @(& $CfgInvoke (Get-SIHeartbeatFieldsCfgSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }); $cfgRead = 'ok' }
             catch { $CfgRows = $null; $cfgRead = 'failed'; $problems.Add(('the settings database could not be read ({0})' -f $_.Exception.Message)) }
         }
@@ -5093,6 +5264,16 @@ function New-SIHeartbeatFields {
                     if ($null -eq $wr) { $problems.Add('the web app''s system log was not answered (no workspace) -- WebApp is left out'); return }
                     return (ConvertFrom-SIHeartbeatWebAppRows -Rows @($wr) -NowUtc $NowUtc)
                 } catch { $problems.Add(('the web app''s restarts could not be read ({0}) -- WebApp is left out' -f $_.Exception.Message)); return }
+            }
+            # #1639 (framework CUSTOMER-TRUST-LAYER-1 + HEARTBEAT-FIELDS TrustLayer): the customer CA layer as the updater read it
+            # (cfg.InstallState 'TrustLayer', this tick's ONE settings read) -- never the PEM; not read / older than 24 h = left out
+            TrustLayer = {
+                if ($null -eq $CfgRows) { return }
+                $tr = @(Get-SIHeartbeatRowsOf @($CfgRows) 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'TrustLayer' })[0]
+                if (-not $tr) { return }
+                $tro = $null; try { $tro = [string](Get-SIHeartbeatRowValue $tr 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { $tro = $null }
+                if ($null -eq $tro) { $problems.Add('the customer CA record could not be read -- TrustLayer is left out'); return }
+                ConvertTo-SIHeartbeatTrustLayer -Record $tro -NowUtc $NowUtc
             }
         }
         foreach ($n in $c.Names) {

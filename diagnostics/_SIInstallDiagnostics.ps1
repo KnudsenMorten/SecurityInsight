@@ -23,7 +23,7 @@ if (-not (Get-Command -Name Get-SIAzRestState -ErrorAction SilentlyContinue)) {
 # A role that can CHANGE something. Read roles (Reader, Log Analytics Reader, AcrPull, Key Vault Secrets User) never count.
 $script:SIDiagWriteRolePattern = '(?i)(owner|contributor|monitoring metrics publisher|user access administrator|role based access control administrator)'
 $script:SIDiagFailedExitReasons = @('error', 'settings-error')
-$script:SIDiagJobApi = '2024-03-01'
+$script:SIDiagJobApi = '2025-07-01'   # Microsoft.App: reads + start only here, on SI's one version (framework ACA-WRITE-API-1)
 
 # ---------------------------------------------------------------------------------------------------------------------
 # The install's config, read without running it

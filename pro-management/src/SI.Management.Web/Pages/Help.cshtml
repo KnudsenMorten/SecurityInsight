@@ -17,6 +17,8 @@
     {
         <p data-build-licence>Licence: <strong>@lu.DimensionText</strong>@if (lu.Cap is { } capN && lu.Devices is { } devN) { <text> · @Fmt.Int(devN) of @Fmt.Int(capN) managed devices in use</text> }</p>
     }
+    @* SECURITY-PACK-1: the security review pack, for the customer's security team *@
+    <p data-security-pack><a href="@SI.Management.Web.Links.ProductLinks.SecurityPackUrl" target="_blank" rel="noopener">@SI.Management.Web.Links.ProductLinks.SecurityPackText</a></p>
 </section>
 
 <section class="card" aria-labelledby="h-flow">

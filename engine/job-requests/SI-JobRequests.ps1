@@ -171,6 +171,9 @@ function ConvertFrom-SIJobRequestMessage {
     $r
 }
 
+# #1672: the engine acts only on its own jobs (engine\_shared\SI-EngineJobScope.ps1) -- loaded at this file's scope
+if (-not (Get-Command -Name Test-SIEngineJobInScope -ErrorAction SilentlyContinue)) { $__sijs = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-EngineJobScope.ps1'); if (Test-Path -LiteralPath $__sijs) { . $__sijs } }
+
 function Get-SIJobRequestDecision {
     <#
         PURE. May this install start the request (ConvertFrom-SIJobRequestMessage's answer)? -Installed: the install's job
@@ -178,13 +181,16 @@ function Get-SIJobRequestDecision {
         every value at most 1000 characters, no control characters, and a value with a rule ($script:SIJobRequestsValueRules)
         matching it. @{ Ok; Why }.
     #>
-    param([Parameter(Mandatory)]$Request, [AllowEmptyCollection()][string[]]$Installed = @())
+    param([Parameter(Mandatory)]$Request, [AllowEmptyCollection()][string[]]$Installed = @(),
+          # #1672: Get-SIEngineJobScope's answer -- a job that is neither the engine's own nor kept for now is refused; none = as before
+          $Scope = $null)
     $c = $script:SIJobRequestsJob
     $job = [string]$Request.Job
     if ($job -ceq $c.Job) { return @{ Ok = $false; Why = 'this job does not start itself' } }
     # #1637: caj-si-support-query is started (and ended) by its own queue only -- never by a request of the web app
     if ($job -ieq 'caj-si-support-query') { return @{ Ok = $false; Why = 'caj-si-support-query is started by its own queue only' } }
     if (@($Installed) -cnotcontains $job) { return @{ Ok = $false; Why = ('{0} is not one of this install''s jobs' -f $job) } }
+    if ($null -ne $Scope -and (Get-Command -Name Test-SIEngineJobInScope -ErrorAction SilentlyContinue)) { $sc = Test-SIEngineJobInScope -Job $job -Scope $Scope; if (-not $sc.Ok) { return @{ Ok = $false; Why = $sc.Why } } }
     $allowed = @(Get-SIJobRequestAllowed -Job $job)
     foreach ($k in @($Request.Env.Keys)) {
         if ($allowed -cnotcontains [string]$k) { return @{ Ok = $false; Why = ('{0} may not be set on {1}' -f $k, $job) } }
@@ -219,10 +225,11 @@ function Invoke-SIJobRequestsJob {
           -Installed { } -> the install's job names (read once, only when a message needs it)
           -Start     { param([string]$Job, [System.Collections.IDictionary]$Env) } -> the execution name (the engine identity)
           -Say       { param([string]$Level, [string]$Text) }
+          -Scope     { } -> Get-SIEngineJobScope's answer (#1672; read once, only when a request needs it; none or not Ok = as before)
         Returns @{ ExitCode; Results = @(@{ Id; Job; By; Result; Detail }); Lines = @(the JOB-REQUEST lines) }. NEVER throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Receive, [scriptblock]$Remove, [Parameter(Mandatory)][scriptblock]$Installed,
-          [Parameter(Mandatory)][scriptblock]$Start, [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Say)
+          [Parameter(Mandatory)][scriptblock]$Start, [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Say, [scriptblock]$Scope)
     if (-not $Say) { $Say = { param($l, $t) } }
     $c = $script:SIJobRequestsJob
     $results = [System.Collections.Generic.List[object]]::new(); $lines = [System.Collections.Generic.List[string]]::new()
@@ -241,7 +248,7 @@ function Invoke-SIJobRequestsJob {
     # every message is deleted FIRST: a request is answered once (a start that failed is the person's to ask again)
     foreach ($m in $msgs) { if ($Remove) { try { & $Remove $m } catch { & $Say 'WARN' ('a job request could not be deleted from the queue ({0}) -- it is refused as too old after {1} minutes' -f $_.Exception.Message, $c.StaleMinutes) } } }
     $limit = $NowUtc.ToUniversalTime().AddMinutes(-$c.StaleMinutes)
-    $names = $null
+    $names = $null; $scopeNow = $null; $scopeRead = $false
     foreach ($m in $msgs) {
         $mid = [string]$m.Id
         # #1391: what is known of the request when something unforeseen breaks -- its id, kind, job and who asked are said
@@ -259,7 +266,8 @@ function Invoke-SIJobRequestsJob {
                 catch { $names = $null; & $answer $id $req.Job $req.StartedBy 'failed' ('the install''s jobs could not be read: {0}' -f (([string]$_.Exception.Message) -split "`n")[0]); continue }
             }
             $at = 'deciding whether this install may start it'
-            $d = Get-SIJobRequestDecision -Request $req -Installed $names
+            if ($Scope -and -not $scopeRead) { $scopeRead = $true; try { $scopeNow = & $Scope; if ($scopeNow -and -not $scopeNow.Ok) { & $Say 'INFO' ('the engine''s own jobs are not known ({0}) -- every install job is taken as before' -f $scopeNow.Why); $scopeNow = $null } } catch { $scopeNow = $null } }
+            $d = Get-SIJobRequestDecision -Request $req -Installed $names -Scope $scopeNow
             if (-not $d.Ok) { & $answer $id $req.Job $req.StartedBy 'refused' $d.Why; continue }
             $exec = ''
             $at = 'starting the job'

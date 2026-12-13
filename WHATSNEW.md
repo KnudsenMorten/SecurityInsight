@@ -1,5 +1,20 @@
 # What's new in SecurityInsight
 
+## 3.1.91 · 2026-12-12 · Feature update
+
+Sign in once when installing, your company's CA certificate on private installations, and tighter control of who starts SecurityInsight's jobs.
+
+### New features
+
+- **Sign in once when installing** - When you install from the installation page, the sign-in you made there is used for the whole install. SecurityInsight keeps it only in memory and removes it when the installer ends.
+- **Your company's CA certificate on private installations** - A private installation whose network inspects encrypted traffic can trust your company's own CA certificate. It is set up with one command and removed the same way.
+- **Security review pack in the web app** - Help, Licence and Get Started link the security review pack, so your security team can review SecurityInsight before you install it.
+
+### Fixes
+
+- **Tighter control of SecurityInsight's jobs** - SecurityInsight's own processing gets the right to start each of its own jobs, one job at a time. A change made to the update job outside SecurityInsight is reported.
+- **Smaller fixes** - Support access changes only when the portal says so, and support sessions match the one you approved. Seventeen more scripts have documentation, a preview mode and a transcript, and Container Apps changes use a current API version.
+
 ## 3.1.90 · 2026-12-11 · Feature update
 
 Pick people by name in every person and mail field, and steadier runs on the largest installations.

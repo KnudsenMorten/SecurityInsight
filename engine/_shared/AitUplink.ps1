@@ -229,9 +229,12 @@ function Send-AitUplink {
         $body = $Record | ConvertTo-Json -Depth 6 -Compress
         # Token WINS when both are present: a proven identity must never be silently downgraded
         # to an asserted one just because a code happens to be configured alongside it.
-        $headers = if ("$AccessToken".Trim()) { @{ Authorization = "Bearer $AccessToken"; 'Content-Type' = 'application/json' } }
-                   else                       { @{ 'X-Ait-Uplink-Code' = $AccessCode;     'Content-Type' = 'application/json' } }
-        $null = Invoke-RestMethod -Uri $Endpoint -Method Post -Headers $headers -Body $body -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
+        # MAIL-UTF8 (owner decision c856ae33, 2026-12-12): say the text is UTF-8 and send UTF-8 bytes, so a
+        # non-ASCII value (a tenant or host name) arrives as written on Windows PowerShell 5.1 and 7 alike.
+        $headers = if ("$AccessToken".Trim()) { @{ Authorization = "Bearer $AccessToken"; 'Content-Type' = 'application/json; charset=utf-8' } }
+                   else                       { @{ 'X-Ait-Uplink-Code' = $AccessCode;     'Content-Type' = 'application/json; charset=utf-8' } }
+        $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($body)
+        $null = Invoke-RestMethod -Uri $Endpoint -Method Post -Headers $headers -Body $bytes -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
         return [pscustomobject]@{ Status = 'ok'; Reason = 'uplink accepted'; Sent = $true }
     } catch {
         # Never rethrow: see the header. The sync must survive a broken uplink.
@@ -266,7 +269,7 @@ $script:AitUplinkOutcomes  = @('ok', 'warning', 'failed')
 $script:AitUplinkEditions  = @('community', 'pro', 'trial')
 $script:AitUplinkHosting   = @('container', 'vm', 'arc')
 $script:AitUplinkRuntime   = @('mi-container', 'mi-vm', 'mi-arc', 'spn-certificate', 'spn-secret')
-$script:AitUplinkLicence   = @('valid', 'grace', 'expired', 'none')
+$script:AitUplinkLicence   = @('valid', 'grace', 'expired', 'none', 'waiting', 'unreadable')   # + waiting / unreadable: framework HEARTBEAT-FIELDS 2026-12-07 (HB-LICENCESTATE-2)
 
 function ConvertTo-AitUplinkRedacted {
     <# PURE. Removes secrets from free text before it can leave the install (same rules as Invardia's redact()). #>

@@ -204,6 +204,16 @@ Describe 'the pure rules: the candidate, the nightly slot, the digest proof' {
         $n.Go | Should -BeFalse; $n.Line | Should -Match '^image check: nothing new'
         (Get-SIImageCheckCandidate -Result $null).Go | Should -BeFalse
     }
+    It '#1677: an older version refused for want of the signed rollback mark is said as the refusal, never as "nothing new"; a hold says the hold' {
+        $res = [pscustomobject]@{ Action = 'update'; Version = '3.1.43.4'; Reason = '' }
+        $ref = [pscustomobject]@{ Act = $false; Applied = $false; Hold = ''; Refused = $true; Code = 'si-upd-0809'; Reason = 'Invardia names 3.1.43.4 (sequence 9), older than the 3.1.43.5 this install runs, and its signed manifest does not mark it as a rollback -- the install stays on 3.1.43.5' }
+        $c = Get-SIImageCheckCandidate -Result $res -Decision $ref -Deployed '3.1.43.5' -Ring 2
+        $c.Go | Should -BeFalse
+        $c.Line | Should -Match '^image check: REFUSED: Invardia names 3\.1\.43\.4 .*does not mark it as a rollback.* -- nothing was changed$'
+        $c.Line | Should -Not -Match 'nothing new'
+        $h = Get-SIImageCheckCandidate -Result $res -Decision ([pscustomobject]@{ Act = $false; Applied = $false; Hold = 'HELD: the version this install runs could not be read'; Reason = 'x' }) -Deployed '' -Ring 2
+        $h.Go | Should -BeFalse; $h.Line | Should -Be 'image check: HELD: the version this install runs could not be read'
+    }
     It 'the nightly update''s slot: the check steps aside for 15 minutes after each of its starts' {
         Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T16:30:00Z') -Cron '30 16,17 * * *' | Should -BeTrue
         Test-SIImageCheckAtUpdaterSlot -NowUtc ([datetime]'2026-11-24T17:40:00Z') -Cron '30 16,17 * * *' | Should -BeTrue

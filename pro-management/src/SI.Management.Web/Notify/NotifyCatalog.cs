@@ -31,6 +31,8 @@ public sealed record NotifyLine(NotifyEntry Entry, IReadOnlyList<string> Recipie
 public static class NotifyCatalog
 {
     public const string GetStartedReminder = "getstarted-reminder";
+    /// #1639: the customer CA certificate's alert (CUSTOMER-TRUST-LAYER-1 alert type customer-ca-cert)
+    public const string CustomerCaCert = "customer-ca-cert";
     public const string MgmtSummaryPrefix = "mgmt-summary-";
     public static string MgmtSummaryId(long id) => MgmtSummaryPrefix + id.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
@@ -49,6 +51,11 @@ public static class NotifyCatalog
         // #1172: its own list first; until the list of people is confirmed, the alert recipients, else the installing admin
         new(GetStartedReminder, "Waiting for you reminder (Get Started steps and approvals)", NotifyEntry.Alert, "daily while a required Get Started step is open or a decision waits", "web",
             [NotifySettings.ReminderTo, "SI_GuardMail_To", "SI_LicenseRequest_ContactEmail"], "/Admin/Settings?q=SIWeb_GetStartedReminder"),
+        // #1639 (framework CUSTOMER-TRUST-LAYER-1 point 7, the alert type customer-ca-cert; the shared text set's CT-MAIL-LABEL /
+        // CT-MAIL-JOB): mailed by the updater job to the Safety-check alert's recipients (SI_GuardMail_To, else MailTo, else the SuperAdmins) --
+        // it has no list of its own, so it is no column of the recipient grid
+        new(CustomerCaCert, "Customer CA certificate needs attention", NotifyEntry.Alert, "Warns 30, 14 and 7 days before your company's CA certificate for the firewall expires, and when it has expired (only when Invardia support has set one up). Reports only.", "engine",
+            [], "/Admin/Settings?q=SI_GuardMail_To", RecipientsText: "the Safety-check alert's recipients (its list, else the default list, else the SuperAdmins)"),
         new("exemption-mails", "Exemption requests, decisions, expiry warnings and the monthly review", NotifyEntry.Alert, "when requested or decided; the review monthly", "engine",
             [], "/Admin/DomainRoles", RecipientsText: "the owners and approvers of each security domain and category"),
     ];

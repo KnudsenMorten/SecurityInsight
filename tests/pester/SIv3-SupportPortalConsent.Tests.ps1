@@ -85,6 +85,27 @@ Describe 'the call to Invardia' {
         $db.Box.Calls | Should -Be 0 -Because 'the database is not touched when Invardia did not answer'
         $db.Box.Level | Should -Be 'setup'
     }
+    It 'SUPPORT-ACCESS-1 point 2: a missing or empty level changes NOTHING (the database is not touched); only an unknown word is none' {
+        $db = New-FakePro -Level 'setup' -By 'Invardia portal' -AppId $script:App
+        $answers = @(
+            { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ appId = '3f2504e0-4f89-41d3-9a0c-0305e82c3301' } } }
+            { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = $null } } }
+            { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = '' } } }
+            { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = '   ' } } }
+            { @{ environmentId = 'e'; product = 'securityinsight'; supportConsent = @{ level = '' } } }
+        )
+        foreach ($a in $answers) {
+            $r = Invoke-SISupportPortalConsent -Get $a -Sql $db.Invoke -InstallKey 'k'
+            $r.Action | Should -Be 'skipped'
+            $r.Line | Should -Match 'no support level -- the last level stays'
+            (ConvertFrom-SISupportPortalAnswer -Answer (& $a)).Ok | Should -BeFalse
+        }
+        $db.Box.Calls | Should -Be 0 -Because 'doubt never strips access'
+        $db.Box.Level | Should -Be 'setup'
+        # an unknown WORD is still none (the row is removed)
+        (ConvertFrom-SISupportPortalAnswer -Answer ([pscustomobject]@{ supportConsent = [pscustomobject]@{ level = 'admin' } })).Level | Should -Be 'none'
+        (Invoke-SISupportPortalConsent -Get (Answer 'admin') -Sql $db.Invoke -InstallKey 'k').Action | Should -Be 'removed'
+    }
 }
 
 Describe '#1540 (3): SI reads its OWN product''s level' {

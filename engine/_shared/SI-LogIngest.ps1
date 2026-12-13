@@ -13,6 +13,8 @@
 
 # Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction Ignore)) { . (Join-Path $PSScriptRoot './SI-AzRest.ps1') }
+# framework ACA-WRITE-API-1: the write check Invoke-SILogIngestRequest runs, loaded unconditionally (review 3.1.91 L-d)
+. (Join-Path $PSScriptRoot './SI-AcaWriteApi.ps1')
 
 function Initialize-SIIngestGlobals {
     <#
@@ -1705,6 +1707,9 @@ function Invoke-SILogIngestRequest {
         [string]$What = 'Azure Resource Manager request'
     )
     $refreshed = $false; $forceNext = $false
+    # framework ACA-WRITE-API-1 (engine\_shared\SI-AzRest.ps1 Test-SIAcaWriteApiVersion): a write of a Container Apps job /
+    # app below 2025-01-01 is refused BEFORE the call
+    $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy }
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         $token = Get-SILogIngestToken -Resource $Resource -Auth $Auth -ForceRefresh:$forceNext
         $forceNext = $false

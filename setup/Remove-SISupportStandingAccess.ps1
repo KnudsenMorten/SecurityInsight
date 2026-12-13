@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SecurityInsight Pro: takes the Invardia Support app's STANDING database admin away from an existing install, once its
@@ -69,8 +68,11 @@
 .EXAMPLE
     .\setup\Remove-SISupportStandingAccess.ps1 -ResourceGroup <rg> -Rollback <record.json> -Apply
     Puts back what the record says was there (without -Apply: shows what it would put back).
+
+.LINK
+    https://invardia.com/docs/si/scripts/Remove-SISupportStandingAccess/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     # the install's resource group (where its jobs are)
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_.()-]{1,90}$')][string]$ResourceGroup,
@@ -99,6 +101,12 @@ param(
     # TEST SEAM: the support grant's open / close (the Support session's Open- / Close-InvardiaSupportGrant)
     [System.Collections.IDictionary]$SupportGrant
 )
+#Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Remove-SISupportStandingAccess' -Quiet:([bool]$Arm)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
@@ -407,6 +415,10 @@ $readSql = {
     }
 }
 $dbRead = [ordered]@{}
+if ($WhatIfPreference) {
+    # SCRIPT-DOC-1: -WhatIf asks no support grant (a grant request is written to the install) -- the reads run without it
+    $rg = [pscustomobject]@{ Asked = $false; Opened = $false; Closed = $false; Why = '-WhatIf asks no support grant' }
+} else {
 $rsg = $SupportGrant
 if (-not $rsg) { $rsg = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount }
 $rga = Get-SISupportGrantArgs -SupportGrant $rsg -Say { param([string]$t, [string]$c) Write-Host ('  ' + $t) -ForegroundColor $(if ($c) { $c } else { 'Gray' }) }
@@ -415,6 +427,7 @@ $rga['Tool'] = $scriptName; $rga['GrantLevel'] = 'troubleshoot'; $rga['WriteKind
 $rga['Do'] = { $rd.Ran = $true; & $readSql }
 $rga['Probe'] = { & $S $Server $proDb (Get-SISupportAccessProbeSql) ('SI support standing access{0}: the Support app''s own rights (read-only)' -f $who) $true }
 $rg = Invoke-SISupportWithGrant @rga
+}
 if ($rd.Ran) {
     $result.ReadGrant = if (-not $rg.Asked) { 'support grant for the reads: none asked (the Support app holds the right already, or the install is not on just-in-time access)' }
                         else { 'support grant for the reads: troubleshoot opened, read back, {0}' -f $(if ($rg.Closed) { 'closed again' } else { 'NOT closed from here -- it ends by itself within the hour' }) }
@@ -632,3 +645,4 @@ if (@($shape.Jobs).Count) {
     foreach ($l in @($obs.Lines)) { Write-Line ('   ' + $l) 'Red' }
 }
 Complete-Run $(if ($ok) { 0 } else { 1 })
+} finally { Stop-SIScriptRun -Run $siRun }

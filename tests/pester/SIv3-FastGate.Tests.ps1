@@ -868,3 +868,83 @@ Describe 'THE GRANT CHECKS run in every quick gate with a code change (Invardia 
         $g | Should -Match ([regex]::Escape('elseif ($preGrantOnly -contains $d) { $grantDotnet["only:$d"] = $true }'))
     }
 }
+Describe '#1637: a change to a cfg / sidata table or a GRANT / DENY always runs the three inventories (the real map)' {
+    It '<_> -> SIv3-ConfigJournal, SIv3-SupportGrantSql and SIv3-EngineSqlLeastPriv' -ForEach @(
+        'sql/si-pro-settings.sql', 'sql/si-data-schema.sql', 'config/config-entities.locked.json', 'engine/pro-settings/SI-EngineGrants.ps1',
+        'engine/pro-settings/SI-GrantProcedure.ps1', 'engine/pro-settings/SI-SupportGrantSql.ps1', 'engine/pro-settings/Build-SIConfigJournalSql.ps1',
+        'pro-management/deploy/SI-ManagementGrants.ps1', 'setup/_shared/SI-DbInitJob.ps1', 'setup/_shared/SI-SupportReadSql.ps1') {
+        $three = @('SIv3-ConfigJournal.Tests.ps1', 'SIv3-SupportGrantSql.Tests.ps1', 'SIv3-EngineSqlLeastPriv.Tests.ps1')
+        $suiteText = @{}; foreach ($n in $three) { $suiteText[$n] = '' }
+        $s = Get-SIQuickGateSelection -Changed @([string]$_) -SuiteText $suiteText -CodeText @{} -Map $script:Map
+        foreach ($n in $three) { @($s.Suites.Keys) | Should -Contain $n -Because "$_ adds or alters a table or a permission" }
+    }
+    BeforeAll {
+        # 2026-12-11 (3.1.91): two of the three suites are Pro (solution.publish.json excludePaths) and this suite ships in the
+        # Community copy. A suite counts as missing unless it exists, or it is a Pro suite in a copy that carries NO Pro test
+        # suite at all (the Community copy). In the repo every suite must exist -- a renamed or deleted Pro suite still fails.
+        # -Exists (tests): the path check, so the repo case is proven without deleting a file.
+        function script:Get-FgMissingSuite([string[]]$Names, [string[]]$ExcludedPaths, [scriptblock]$Exists) {
+            $proTests = @($ExcludedPaths | Where-Object { "$_" -like 'tests/pester/*.Tests.ps1' })
+            $community = -not @($proTests | Where-Object { & $Exists $_ }).Count
+            @(foreach ($n in $Names) {
+                $rel = "tests/pester/$n"
+                if (& $Exists $rel) { continue }
+                if ($community -and $ExcludedPaths -contains $rel) { continue }
+                $n
+            })
+        }
+        $pj = Join-Path $script:SIRoot 'solution.publish.json'
+        $script:FgExcluded = if (Test-Path -LiteralPath $pj) { @((Get-Content -Raw -LiteralPath $pj | ConvertFrom-Json).excludePaths | ForEach-Object { "$_".Replace('\', '/').Trim('/') }) } else { @() }
+        $script:FgExists = { param($rel) Test-Path -LiteralPath (Join-Path $script:SIRoot $rel) }
+    }
+    It 'the three suites exist and the rule is not exclusive (the other suites a change picks still run)' {
+        $e = @($script:Map.Explicit | Where-Object { $_.Suites -contains 'SIv3-ConfigJournal.Tests.ps1' -and $_.Suites -contains 'SIv3-SupportGrantSql.Tests.ps1' })
+        $e.Count | Should -Be 1
+        $e[0].Exclusive | Should -BeFalse
+        @(Get-FgMissingSuite -Names @($e[0].Suites) -ExcludedPaths $script:FgExcluded -Exists $script:FgExists) | Should -BeNullOrEmpty
+    }
+    It 'the existence check still fails in the repo when a Pro suite is missing; only a copy without any Pro suite skips it' {
+        $three = @('SIv3-ConfigJournal.Tests.ps1', 'SIv3-SupportGrantSql.Tests.ps1', 'SIv3-EngineSqlLeastPriv.Tests.ps1')
+        $ex = @('tests/pester/SIv3-ConfigJournal.Tests.ps1', 'tests/pester/SIv3-EngineSqlLeastPriv.Tests.ps1', 'tests/pester/SIv3-CiBuildSql.Tests.ps1')
+        # the repo: other Pro suites are present, SIv3-EngineSqlLeastPriv is missing -> named
+        $repo = { param($rel) $rel -ne 'tests/pester/SIv3-EngineSqlLeastPriv.Tests.ps1' }
+        @(Get-FgMissingSuite -Names $three -ExcludedPaths $ex -Exists $repo) | Should -Be @('SIv3-EngineSqlLeastPriv.Tests.ps1')
+        # the Community copy: no Pro suite at all -> the two Pro suites are skipped, the shipped one is still required
+        $community = { param($rel) $rel -notin $ex }
+        @(Get-FgMissingSuite -Names $three -ExcludedPaths $ex -Exists $community) | Should -BeNullOrEmpty
+        $noShipped = { param($rel) $rel -notin $ex -and $rel -ne 'tests/pester/SIv3-SupportGrantSql.Tests.ps1' }
+        @(Get-FgMissingSuite -Names $three -ExcludedPaths $ex -Exists $noShipped) | Should -Be @('SIv3-SupportGrantSql.Tests.ps1')
+    }
+}
+
+Describe 'TEST-PROGRESS-1 (framework): a progress line at least every 30 s' {
+    BeforeAll {
+        $script:FgAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'tests\Invoke-FastGate.ps1'), [ref]$null, [ref]$null)
+    }
+    It 'TEST-PROGRESS-1: the gate prints its progress line at least every 30 s (Invoke-FastGate.ps1 -ProgressSeconds default and cap)' {
+        $prm = @($script:FgAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'ProgressSeconds' })
+        $prm.Count | Should -Be 1
+        [int]$prm[0].DefaultValue.SafeGetValue() | Should -BeLessOrEqual 30
+        [int]$prm[0].DefaultValue.SafeGetValue() | Should -BeGreaterThan 0
+        $vr = @($prm[0].Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateRange' })
+        $vr.Count | Should -Be 1 -Because 'a caller can never ask for a longer gap'
+        [int]$vr[0].PositionalArguments[1].SafeGetValue() | Should -BeLessOrEqual 30
+        # the gate hands it to the run engine unchanged
+        $script:FgAst.Extent.Text | Should -Match ([regex]::Escape('-ProgressSeconds $ProgressSeconds -OnFinish $describe'))
+    }
+    It 'TEST-PROGRESS-1: Invoke-SIQuickGateRun''s own progress default is at most 30 s' {
+        $fn = @($script:FgAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-SIQuickGateRun' }, $true))
+        $fn.Count | Should -Be 1
+        $prm = @($fn[0].Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'ProgressSeconds' })
+        [double]$prm[0].DefaultValue.SafeGetValue() | Should -BeLessOrEqual 30
+        # a larger (or non-positive) value handed in is 30 -- set before the first progress time is taken
+        $body = $fn[0].Body.Extent.Text
+        $cap = $body.IndexOf('if ($ProgressSeconds -le 0 -or $ProgressSeconds -gt 30) { $ProgressSeconds = 30 }')
+        $cap | Should -BeGreaterThan 0
+        $cap | Should -BeLessThan $body.IndexOf('$nextProgress = $ProgressSeconds')
+        # the "still running" line is the one paced by it
+        $body | Should -Match ([regex]::Escape('$nextProgress = $clock.Elapsed.TotalSeconds + $ProgressSeconds'))
+        $body | Should -Match 'still running \('
+        (Get-Command Invoke-SIQuickGateRun).Parameters['ProgressSeconds'] | Should -Not -BeNullOrEmpty
+    }
+}

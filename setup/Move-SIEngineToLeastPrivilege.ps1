@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SecurityInsight Pro: moves an EXISTING install's engine identity from db_datareader + db_datawriter on the whole Pro
@@ -45,8 +44,11 @@
 .EXAMPLE
     .\setup\Move-SIEngineToLeastPrivilege.ps1 -ResourceGroup <rg> -Apply -Steps remove-broad-roles
     .\setup\Move-SIEngineToLeastPrivilege.ps1 -ResourceGroup <rg> -Rollback <record.json> -Apply
+
+.LINK
+    https://invardia.com/docs/si/scripts/Move-SIEngineToLeastPrivilege/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     # the install's resource group (where its jobs are): the server, database and engine user are read from its jobs
     [string]$ResourceGroup,
@@ -68,6 +70,12 @@ param(
     [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
     [switch]$PassThru
 )
+#Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Move-SIEngineToLeastPrivilege' -Quiet:([bool]$Arm)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-EngineGrants.ps1'))
@@ -306,3 +314,4 @@ if (@($record.applied).Count) {
 }
 if ($PassThru) { [pscustomobject]$result }
 elseif (-not $result.Ok) { exit 1 }
+} finally { Stop-SIScriptRun -Run $siRun }

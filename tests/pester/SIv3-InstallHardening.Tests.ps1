@@ -31,8 +31,8 @@ Describe 'a new identity''s registry pull right: waited for, not a failed instal
     It 'the job write (ARM PUT) retries on it, bounded, and fails at once otherwise' {
         # waiting for the identity is bounded; any other refusal fails at once -- except a run limit above 24 hours, sent once more as 24 hours
         $script:Arm | Should -Match ([regex]::Escape('if (Test-SIContainerAppIdentityNotReady -Text $text) {'))
-        $script:Arm | Should -Match ([regex]::Escape('if ((Get-Date) -ge $until) { throw }'))
-        $script:Arm | Should -Match ([regex]::Escape('if ($lowered -or -not (Test-SIRunLimitRefusal -ReplicaTimeout $limit -Text $text)) { throw }'))
+        $script:Arm | Should -Match ([regex]::Escape('if ((Get-Date) -ge $until) { throw (& $writeFailed $_) }'))
+        $script:Arm | Should -Match ([regex]::Escape('if ($lowered -or -not (Test-SIRunLimitRefusal -ReplicaTimeout $limit -Text $text)) { throw (& $writeFailed $_) }'))
         $script:Arm | Should -Match '\[int\]\$IdentityWaitSeconds = 600'
         $script:Boot | Should -Match 'New-SIContainerAppJobFromArgs -CreateArgs \$createArgs'
         $script:Boot | Should -Match 'Update-SIContainerAppJob @upd'

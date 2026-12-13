@@ -323,6 +323,10 @@ Describe 'no free file loads a Pro file' {
             'engine\data-model\SI-CiGraph.ps1|asset-cmdb'
             # the fast-gate suite checks the Pro CI build suite's scale tag only where Test-Path finds that suite
             'tests\pester\SIv3-FastGate.Tests.ps1|SIv3-CiBuildSql.Tests.ps1'
+            # 2026-12-11 (#1637): the fast-gate suite names the Pro inventory suites as selection-map labels, and checks they
+            # exist only in a copy that carries Pro suites (the Community copy carries none) -- never loaded
+            'tests\pester\SIv3-FastGate.Tests.ps1|SIv3-ConfigJournal.Tests.ps1'
+            'tests\pester\SIv3-FastGate.Tests.ps1|SIv3-EngineSqlLeastPriv.Tests.ps1'
         )
         # Container hosting (#170) NAMES the Pro engines to host them where they exist -- it never loads one.
         # Bootstrap adds a Pro job only after Test-Path finds the engine folder, and the entrypoint dispatches

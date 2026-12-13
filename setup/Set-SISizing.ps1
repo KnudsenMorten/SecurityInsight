@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SecurityInsight Pro: sets ONE resource's size at ONE install through the Invardia Support app -- a job's or app's CPU /
@@ -36,8 +35,11 @@
     .\setup\Set-SISizing.ps1 -ResourceGroup <rg> -Name caj-si-identity -Cpu 2 -Memory 4 -Apply
     .\setup\Set-SISizing.ps1 -ResourceGroup <rg> -Name ca-si-management -WebAppAlwaysOn false -Apply
     .\setup\Set-SISizing.ps1 -ResourceGroup <rg> -Name caj-si-identity -Unpin -Apply
+
+.LINK
+    https://invardia.com/docs/si/scripts/Set-SISizing/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Mandatory)][string]$ResourceGroup,
     [string]$SubscriptionId,
@@ -59,6 +61,12 @@ param(
     [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
     [switch]$PassThru
 )
+#Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Set-SISizing' -Quiet:([bool]$Arm)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
@@ -191,3 +199,4 @@ $kept = Save-SICutoverRecord -Record $rec -Path (Get-SICutoverRecordPath -Direct
 Write-Host ('  record: {0} {1}' -f $kept.Path, $kept.InstallLine)
 if (-not $ok) { Write-Warning ('{0} did not read back within {1} s -- look at it in the portal; run the script again to check' -f $Name, $ReadBackSeconds) }
 if ($PassThru) { [pscustomobject]@{ Applied = $true; ReadBack = $ok; What = $what; Line = $line } }
+} finally { Stop-SIScriptRun -Run $siRun }

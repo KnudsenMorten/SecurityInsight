@@ -44,13 +44,19 @@
 #                                  <product>-customer-trust-removed = removed-<UTC> on the install's own vault (every other tag kept);
 #                                  setting up again clears it.
 #   Get-CustomerTrustUpdaterDecision   read state + marker -> carry / strip (deliberate removal or deleted outside setup) / keep.
+#   1.0.5 (2026-12-11, framework "-Remove DISABLES the secret, never deletes it", SI #1639):
+#   Get-CustomerTrustReadState     a new state 'disabled' (Absent $false): a 2xx whose body shows attributes.enabled = false (ARM
+#                                  properties.attributes / data plane attributes), or a 403 SecretDisabled on the secret's own path.
+#   Get-CustomerTrustUpdaterDecision   'disabled' is stripped like 'absent': + marker = deliberate (readable off), no marker =
+#                                  "disabled outside setup" (Heartbeat 'unreadable'). Before 1.0.5 a disabled secret read as 'ok'
+#                                  over ARM = 'carry' = a Key Vault reference to a disabled secret = the app / job does not start.
 # Note: the template copy round-trips through JSON; on PowerShell before 7.5 ConvertFrom-Json turns ISO-date-looking strings into
 # dates - pass the properties exactly as your own ConvertFrom-Json -AsHashtable returned them (the same conversion both ways).
 
 # Strict mode is set INSIDE each public function (never at file level: dot-sourcing would switch it on in the product's script).
 
 $script:CustomerTrustConst = [ordered]@{
-  Version           = '1.0.4'
+  Version           = '1.0.5'
   SecretName        = 'customer-trust-ca'                      # the Key Vault secret AND the Container Apps secret name
   VolumeName        = 'customer-trust'
   MountPath         = '/mnt/customer-trust'
@@ -659,8 +665,13 @@ function Get-CustomerTrustReadState {
     vault and not the secret is the VAULT gone - 'unreadable'), or a bare 404 naming no other cause. Everything else -
     SubscriptionNotFound, ResourceGroupNotFound, VaultNotFound, 401 / 403, 429 throttling, 5xx, a 404 on another path, no answer
     (StatusCode 0) - is 'unreadable': the updater NEVER strips on it. 2xx = 'ok'.
+    1.0.5 ("-Remove DISABLES the secret"): 'disabled' when a 2xx body shows attributes.enabled = false (ARM:
+    properties.attributes.enabled; data plane: attributes.enabled), or a 403 on the secret's own path whose error codes include
+    SecretDisabled (what the data plane answers for a disabled secret). A Key Vault reference to a disabled secret stops the app /
+    job from starting, so the updater strips on it like on 'absent'.
   .OUTPUTS
-    [pscustomobject] State ('ok' | 'absent' | 'unreadable'), Absent (bool), StatusCode, Code (the first error code or ''),
+    [pscustomobject] State ('ok' | 'absent' | 'disabled' | 'unreadable'), Absent (bool; $false for 'disabled'), StatusCode,
+    Code (the first error code or ''),
     Reason (plain short words for the heartbeat's reason - no secret value, no vault name, no URL).
   #>
   [CmdletBinding()]
@@ -676,7 +687,20 @@ function Get-CustomerTrustReadState {
   $first = if ($codes.Count) { [string]$codes[0] } else { '' }
   $said = if ($first -match '^[A-Za-z][A-Za-z0-9.]{0,63}$') { " ($first)" } else { '' }
   $result = { param($state, $reason) [pscustomobject]@{ State = $state; Absent = ($state -eq 'absent'); StatusCode = $StatusCode; Code = $first; Reason = $reason } }
-  if ($StatusCode -ge 200 -and $StatusCode -lt 300) { return (& $result 'ok' '') }
+  $disabledWords = "the secret $($K.SecretName) is disabled"
+  if ($StatusCode -ge 200 -and $StatusCode -lt 300) {
+    # 1.0.5: -Remove DISABLES the secret (ARM PATCH attributes.enabled = false); an ARM GET of it still answers 200 - read the flag
+    # (ARM: properties.attributes.enabled; data plane: attributes.enabled). Only the flag is looked at - never the value.
+    $o = $Body
+    if ($o -is [string]) { $o = if ([string]::IsNullOrWhiteSpace($o)) { $null } else { try { $o | ConvertFrom-Json -AsHashtable -Depth 16 -ErrorAction Stop } catch { $null } } }
+    $attr = Get-CustomerTrustMember (Get-CustomerTrustMember $o 'properties') 'attributes'
+    if ($null -eq $attr) { $attr = Get-CustomerTrustMember $o 'attributes' }
+    $enabled = Get-CustomerTrustMember $attr 'enabled'
+    if ($null -ne $enabled -and [string]$enabled -eq 'false') { return (& $result 'disabled' $disabledWords) }
+    return (& $result 'ok' '')
+  }
+  # 1.0.5: the data plane answers 403 with innererror SecretDisabled on a disabled secret - disabled, not unreadable
+  if ($StatusCode -eq 403 -and (Test-CustomerTrustSecretPath $Uri) -and ($codes -contains 'SecretDisabled')) { return (& $result 'disabled' $disabledWords) }
   if ($StatusCode -eq 404 -and (Test-CustomerTrustSecretPath $Uri)) {
     $msg = [string]$err.Message
     if ($codes.Count -eq 0) {
@@ -767,10 +791,12 @@ function Get-CustomerTrustUpdaterDecision {
   .OUTPUTS
     [pscustomobject] Action, Deliberate, Heartbeat, Reason:
       'carry'  - the secret was read: carry it (Heartbeat 'on'; a stray marker is reported in Reason - setup clears it).
-      'strip'  + Deliberate $true  - absent AND the marker: a removal through -Remove. Take the layer off what still carries it and
-                 send a READABLE off (Heartbeat 'off'); "deleted outside setup" is cleared.
-      'strip'  + Deliberate $false - absent, NO marker: deleted outside setup. Take the layer off (an app / job with a Key Vault
-                 reference to a missing secret does not start) and report what was REALLY removed (rightsRemoved: the updater
+      'strip'  + Deliberate $true  - absent or disabled (1.0.5) AND the marker: a removal through -Remove (which disables the
+                 secret). Take the layer off what still carries it and send a READABLE off (Heartbeat 'off'); "deleted outside
+                 setup" is cleared.
+      'strip'  + Deliberate $false - absent or disabled (1.0.5), NO marker: deleted / disabled outside setup. Take the layer off
+                 (an app / job with a Key Vault reference to a missing or disabled secret does not start) and report what was
+                 REALLY removed (rightsRemoved: the updater
                  holds no right to remove rights, so false unless it truly removed one); the warning stays open (Heartbeat
                  'unreadable') until a read shows no product read right on the item.
       'keep'   - unreadable (403, throttled, the subscription / resource group / vault gone, no answer): change NOTHING anywhere;
@@ -795,6 +821,11 @@ function Get-CustomerTrustUpdaterDecision {
       if ($mark.Marked) { return (& $out 'strip' $true 'off' "removed through support on $($mark.RemovedUtc)") }
       return (& $out 'strip' $false 'unreadable' 'the secret customer-trust-ca was deleted outside setup')
     }
+    'disabled' {
+      # 1.0.5: -Remove disables the secret (never deletes it); a disabled secret is handled like an absent one
+      if ($mark.Marked) { return (& $out 'strip' $true 'off' "removed through support on $($mark.RemovedUtc)") }
+      return (& $out 'strip' $false 'unreadable' 'the secret customer-trust-ca was disabled outside setup')
+    }
     default {
       $r = [string](Get-CustomerTrustMember $ReadState 'Reason'); if (-not $r) { $r = 'the secret customer-trust-ca could not be read - the layer is kept unchanged' }
       return (& $out 'keep' $false 'unreadable' $r)
@@ -815,7 +846,7 @@ function Get-CustomerTrustHeartbeat {
     ContainerName = <the containers the layer was applied to, when not all> }. Name must be the Container Apps name (lower-case);
     any other name is skipped.
   .PARAMETER Unreadable
-    The secret 'customer-trust-ca' could NOT be read (403 / 404 / deleted / purged, or the item-scoped role removed) - never the
+    The secret 'customer-trust-ca' could NOT be read (403 / 404 / deleted / disabled / purged, or the item-scoped role removed) - never the
     same as "not set". Sends state 'unreadable' (CUSTOMER-TRUST-LAYER-1 v4): enabled $true while an app / job in Resources still
     carries the layer (the Key Vault reference is on its template), else $false; nothing listed. Invardia shows it red.
   .PARAMETER Reason

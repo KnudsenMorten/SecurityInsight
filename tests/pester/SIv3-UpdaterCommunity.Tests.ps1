@@ -255,6 +255,28 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
         $r.Log | Should -Match 'never moves the jobs backward'
         $w.Downloads.Count | Should -Be 0; $script:Rolls.Count | Should -Be 0
     }
+    It '#1677 (ROLLBACK-MARK-1): after a release was applied, a higher sequence naming an older version rolls ONLY with the signed "rollback": true' {
+        $old = '{"seq":9,"ver":"3.0.2","ring":3,"at":"2026-10-20T18:30:00Z"}'
+        # no mark, or the mark only beside the signed bytes: refused, nothing downloaded, nothing applied
+        $plain = New-Entry $script:Z301 '3.0.1' 3 10
+        $unsigned = New-Entry $script:Z301 '3.0.1' 3 10; $unsigned['rollback'] = $true; $unsigned['manifest'] = @{ rollback = $true }
+        foreach ($e in $plain, $unsigned) {
+            $global:SI_UpdaterFailures = New-Object System.Collections.Generic.List[object]
+            $script:Rolls.Clear()
+            $w = New-World (New-Channel @{ 3 = $e }) @{ (Url '3.0.1') = $script:Z301 } -OldRow $old
+            $r = Invoke-Run $w -Deployed '3.0.2'
+            $r.Log | Should -Match 'code REFUSED: .*does not mark it as a rollback'
+            $w.Downloads.Count | Should -Be 0; $script:Rolls.Count | Should -Be 0
+            $r.State.code.appliedSequence | Should -Be 9; $r.State.code.lastAction | Should -Be 'refused'
+            @(Get-SIUpdaterFailures | Where-Object { $_.Code -eq 'si-upd-0809' }).Count | Should -Be 1
+        }
+        # the signed mark: rolled
+        $script:Rolls.Clear()
+        $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 10 -Extra @{ rollback = $true }) }) @{ (Url '3.0.1') = $script:Z301 } -OldRow $old
+        $r = Invoke-Run $w -Deployed '3.0.2'
+        $script:Rolls.Count | Should -Be 1
+        $r.State.code.appliedSequence | Should -Be 10; $r.State.code.appliedVersion | Should -Be '3.0.1'
+    }
     It 'the customer blocks engine-image: the route is not read at all' {
         $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 }
         $null = Invoke-Run $w -Blocked @('engine-image')

@@ -439,6 +439,22 @@ function Get-SIUpdateNowLine {
 # =====================================================================================================================
 #  THE CHECK -- one per tick
 # =====================================================================================================================
+# d9d532f5 (framework RIGHTS-1 7b): the engine's side of the queue start, loaded at this file's scope
+if (-not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-WakeSend.ps1') }
+
+function Invoke-SIUpdateNowWakeStart {
+    <#
+        d9d532f5: the updater's start as ONE request on its queue si-wake-updater, when the queue start is ON at this install
+        (cfg.InstallState 'UpdaterWakeQueue', read with -Invoke). Returns $null when it is off (the caller starts as before),
+        else Send-SIWakeRequest's answer (Ok + Line "queued <id> on si-wake-updater", or Why). -WakeSend: the send (tests).
+    #>
+    param([scriptblock]$Invoke, [Parameter(Mandatory)][string]$Mode, [string]$Reason = '', [scriptblock]$WakeSend)
+    if (-not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { return $null }
+    $wAcct = Get-SIWakeAccount -Invoke $Invoke
+    if (-not $wAcct) { return $null }
+    $send = if ($WakeSend) { $WakeSend } else { { param($wq, $wt) $null = Send-SIQueueMessage -Account $wAcct -Queue $wq -Text $wt } }
+    Send-SIWakeRequest -Account $wAcct -Target 'updater' -Mode $Mode -By 'heartbeat' -Reason $Reason -Send $send
+}
 function Invoke-SIUpdateNowCheck {
     <#
         One check of the signal. NEVER throws; returns @{ Status; Line; Started (bool); Signal }. Status: off | skipped |
@@ -466,7 +482,9 @@ function Invoke-SIUpdateNowCheck {
     param($Context, [scriptblock]$Invoke, [scriptblock]$Http, [scriptblock]$Arm, $Scope, $Now, [AllowNull()][AllowEmptyString()][string]$Installed,
           $RunState, $RunStore, [switch]$FullTick, [AllowNull()]$Enabled,
           [scriptblock]$HeadHttp, [AllowNull()][AllowEmptyString()][string]$Licence, [AllowNull()][AllowEmptyString()][string]$InstallId,
-          [scriptblock]$Sleep)
+          [scriptblock]$Sleep,
+          # d9d532f5: the queue start's send (tests); the real one puts the request on si-wake-updater as the engine identity
+          [scriptblock]$WakeSend)
     $out = { param($s, $line, $sig, [bool]$started = $false) [pscustomobject]@{ Status = $s; Line = $line; Started = $started; Signal = $sig } }
     $sig = $null
     try {
@@ -615,10 +633,15 @@ function Invoke-SIUpdateNowCheck {
         if (-not (Invoke-SIUpdateNowClaim -Invoke $Invoke -RaisedAt $sig.RaisedAt -Value $claimValue)) { return (& $out 'already' (Get-SIUpdateNowLine -Status 'already' -Signal $sig) $sig) }
         $exec = ''; $err = ''
         try {
+            # d9d532f5: the queue start is on -- ONE request on si-wake-updater instead of the start (Invoke-SIUpdateNowWakeStart)
+            $wq = Invoke-SIUpdateNowWakeStart -Invoke $Invoke -Mode 'update-now' -Reason ('update now: {0}' -f $sig.Version) -WakeSend $WakeSend
+            if ($wq) { if ($wq.Ok) { $exec = $wq.Line } else { throw $wq.Why } }
+            else {
             $body = New-SIUpdateNowStartTemplate -Job $upd
             $r = & $Arm 'POST' ('{0}/{1}/start?api-version={2}' -f $base, $upd.name, $script:SIUpdateNow.ArmApi) $body
             if ($r) { $exec = [string]$r.name; if (-not $exec -and $r.PSObject.Properties['id'] -and $r.id) { $exec = ([string]$r.id -split '/')[-1] } }
             if (-not $exec) { $exec = '(started)' }
+            }
         } catch { $err = ConvertTo-AitUplinkRedacted -Text $_.Exception.Message; if (-not $err) { $err = 'the start was refused' } }
         if ($err) {
             $null = Save-SIUpdateNowState -Force -Invoke $Invoke -RaisedAt $sig.RaisedAt -Value (New-SIUpdateNowStateValue -RaisedAt $sig.RaisedAt -Version $sig.Version -StartedUtc $nowUtc -Result 'start-failed' -Attempts ($attempts + 1) -ETag $etagNow -By $sig.By)
@@ -714,7 +737,7 @@ function Invoke-SIUpdatePreRunCheck {
         Seams (tests): -Invoke, -RunStore (Load(); ReadDefinition()), -Definition, -Arm, -Scope, -Now, -Ring, -Enabled.
     #>
     [CmdletBinding()]
-    param([scriptblock]$Invoke, $RunStore, $Definition, [scriptblock]$Arm, $Scope, $Now, $Ring, [AllowNull()]$Enabled)
+    param([scriptblock]$Invoke, $RunStore, $Definition, [scriptblock]$Arm, $Scope, $Now, $Ring, [AllowNull()]$Enabled, [scriptblock]$WakeSend)
     $out = { param($s, $line, [bool]$started = $false) [pscustomobject]@{ Status = $s; Line = $line; Started = $started } }
     try {
         $nowUtc = if ($Now) { ([datetime]$Now).ToUniversalTime() } else { [datetime]::UtcNow }
@@ -765,9 +788,14 @@ function Invoke-SIUpdatePreRunCheck {
         if (-not $claimed) { return (& $out 'already' '') }
         $exec = ''; $err = ''
         try {
+            # d9d532f5: the queue start is on -- ONE request on si-wake-updater instead of the start
+            $wq = Invoke-SIUpdateNowWakeStart -Invoke $Invoke -Mode 'update-now' -Reason ('update check before the {0} run' -f $d.Slot) -WakeSend $WakeSend
+            if ($wq) { if ($wq.Ok) { $exec = $wq.Line } else { throw $wq.Why } }
+            else {
             $r = & $Arm 'POST' ('{0}/{1}/start?api-version={2}' -f $base, $upd.name, $script:SIUpdateNow.ArmApi) (New-SIUpdateNowStartTemplate -Job $upd)
             if ($r) { $exec = [string]$r.name; if (-not $exec -and $r.PSObject.Properties['id'] -and $r.id) { $exec = ([string]$r.id -split '/')[-1] } }
             if (-not $exec) { $exec = '(started)' }
+            }
         } catch { $err = ConvertTo-AitUplinkRedacted -Text $_.Exception.Message; if (-not $err) { $err = 'the start was refused' } }
         $res = if ($err) { 'start-failed' } else { 'started' }
         try { $null = & $Invoke "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'heartbeat' WHERE Name = @N;" ([ordered]@{ N = $script:SIUpdateNow.PreRunRow; Value = (ConvertTo-Json -Compress -InputObject ([ordered]@{ slot = $d.Slot; startedUtc = (ConvertTo-SIUpdateNowUtc $nowUtc); result = $res; execution = $exec })) }) 'nonquery' } catch { }

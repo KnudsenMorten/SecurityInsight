@@ -209,6 +209,8 @@ function Request-SIUpdaterCommunityCode {
         # the manifest as the one flow reads it (version, ring, sequence, size, SHA-256); minFromVersion was decided above
         $m = [pscustomobject]@{ product = 'securityinsight'; kind = 'community'; ring = $Ring; sequence = [long]$chk.Sequence; version = [string]$chk.Version
                                 sha256 = [string]$chk.Sha256; size = [long]$chk.Size; minFromVersion = ''; manualStep = [string]$chk.ManualStep }
+        # #1677 (ROLLBACK-MARK-1): the signed rollback mark, carried only when the verified entry has it
+        if ($chk.PSObject.Properties['Rollback'] -and $chk.Rollback -eq $true) { $m | Add-Member -NotePropertyName rollback -NotePropertyValue $true }
         & $res ([string]$chk.Action) ([string]$chk.Reason) $m ([long]$chk.Sequence) ([string]$chk.DownloadUrl) ([string]$chk.ManualStep) 200
     } catch { & $res 'error' ("the Community update check did not complete: {0}" -f $_.Exception.Message) }
 }

@@ -105,7 +105,7 @@ BeforeAll {
             RetrySleep  = { param($s) }
             Now         = { [datetime]'2026-12-07T10:00:00Z' }
             CommunityTrustedKeys = { $script:Keys }
-            PreRoll     = { [pscustomobject]@{ Go = $true; Reason = ''; Environment = [pscustomobject]@{ LoginServer = 'reg.example.io'; UpdaterId = '/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-updater'; UpdaterImage = 'reg.example.io/si-updater:v3.0.1-build'; Record = $null; JobNames = @('caj-si-flow') } } }
+            PreRoll     = { [pscustomobject]@{ Go = $true; Reason = ''; Environment = [pscustomobject]@{ LoginServer = 'regexample.azurecr.io'; UpdaterId = '/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-updater'; UpdaterImage = 'regexample.azurecr.io/si-updater:v3.0.1-build'; Record = $null; JobNames = @('caj-si-flow') } } }
             PostRoll    = { param($r, $v, $c) [pscustomobject]@{ Code = 0; Text = "post-roll $v" } }
             SelfRetry   = { $null }
             SizingPass  = { param($why) $w.Sizings.Add([string]$why); $true }.GetNewClosure()

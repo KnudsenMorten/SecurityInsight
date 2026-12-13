@@ -96,7 +96,7 @@ BeforeAll {
             WriteSecret = { param($n, $v) $w.Vault[$n] = $v }.GetNewClosure()
             TrustedKeys = { $script:Trusted }
             TenantId = { '11111111-2222-3333-4444-555555555555' }
-            PreRoll = { [pscustomobject]@{ Go = $true; Reason = ''; Environment = [pscustomobject]@{ LoginServer = 'reg.example.io'; UpdaterId = '/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-updater'; UpdaterImage = 'reg.example.io/si-updater:v3.0.1-build'; Record = $null } } }
+            PreRoll = { [pscustomobject]@{ Go = $true; Reason = ''; Environment = [pscustomobject]@{ LoginServer = 'regexample.azurecr.io'; UpdaterId = '/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-updater'; UpdaterImage = 'regexample.azurecr.io/si-updater:v3.0.1-build'; Record = $null } } }
             PostRoll = { param($si, $v, $c) $w.PostRolls.Add($v); [pscustomobject]@{ Code = 0; Text = "post-roll $v" } }.GetNewClosure()
             SelfRetry = { $null }
             SizingPass = { param($why) $w.Sizings.Add([string]$why); $true }.GetNewClosure()
@@ -310,9 +310,9 @@ Describe 'the release script''s image-only mode (setup\Invoke-SIContainerUpdate.
                   if ($u -like '*/manifests/nodigest') { return [pscustomobject]@{ Status = 200; Body = ''; Headers = @{} } }
                   [pscustomobject]@{ Status = 200; Body = ''; Headers = @{ 'Docker-Content-Digest' = $d.ToUpperInvariant().Replace('SHA256', 'sha256') } } }.GetNewClosure()
         $tok = { 'arm-token' }
-        Get-SIAcrManifestDigest -Rest $rest -LoginServer 'reg.example.io' -Repo 'si-orchestrator' -Tag 'v1' -Token $tok | Should -Be $d
-        Get-SIAcrManifestDigest -Rest $rest -LoginServer 'reg.example.io' -Repo 'si-orchestrator' -Tag 'missing' -Token $tok | Should -Be ''
-        { Get-SIAcrManifestDigest -Rest $rest -LoginServer 'reg.example.io' -Repo 'si-orchestrator' -Tag 'nodigest' -Token $tok } | Should -Throw '*no digest*'
+        Get-SIAcrManifestDigest -Rest $rest -LoginServer 'regexample.azurecr.io' -Repo 'si-orchestrator' -Tag 'v1' -Token $tok | Should -Be $d
+        Get-SIAcrManifestDigest -Rest $rest -LoginServer 'regexample.azurecr.io' -Repo 'si-orchestrator' -Tag 'missing' -Token $tok | Should -Be ''
+        { Get-SIAcrManifestDigest -Rest $rest -LoginServer 'regexample.azurecr.io' -Repo 'si-orchestrator' -Tag 'nodigest' -Token $tok } | Should -Throw '*no digest*'
     }
     It 'the pre-roll of an image-only release never waits for running jobs (-NoQuietWait), only for a manual deploy' {
         $u = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')

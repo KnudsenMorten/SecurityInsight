@@ -589,31 +589,79 @@ function Set-SIContainerAppJob {
        registry pull right has not arrived yet is waited out (-IdentityWaitSeconds). A run limit above 24 hours that Azure
        refuses is sent once more as 24 hours -- the rest of the job unchanged -- with one plain line; the refusal is
        remembered for the run (container\_shared\SI-ContainerConfig.ps1, Get-SIRunLimitToSend). Returns the job as Azure has it. #>
-    param([Parameter(Mandatory)][string]$JobId, [Parameter(Mandatory)]$Body, [int]$IdentityWaitSeconds = 600, [scriptblock]$Sleep, [switch]$NoWait)
+    param([Parameter(Mandatory)][string]$JobId, [Parameter(Mandatory)]$Body, [int]$IdentityWaitSeconds = 600, [scriptblock]$Sleep, [switch]$NoWait,
+          # #1639: the job as the caller already read it (Update-SIContainerAppJob) -- not read again for the carry
+          $LiveJob = $null,
+          # #1639: the write takes the layer OFF (Update-SIContainerAppJob -RemoveSecrets customer-trust-ca): never carried, its
+          # entries taken out of -Body
+          [switch]$NoTrustCarry)
     if (-not (Get-Command -Name Get-SIRunLimitToSend -ErrorAction Ignore)) { . ([IO.Path]::Combine($PSScriptRoot, '..', '..', 'container', '_shared', 'SI-ContainerConfig.ps1')) }
+    # #1639 (framework CUSTOMER-TRUST-LAYER-1 point 5: "a setup re-run keeps it"): a whole-job write carries the customer CA
+    # layer the live job has (SI-CustomerTrustCarry.ps1) -- exactly what is there -- on a PRIVATE install only (review A-S7: a
+    # layer found on a public install is never carried; the updater reports it). A read that fails changes nothing here (the
+    # updater puts the layer back on its next run). What is said names the job and the HTTP status only -- never a value.
+    $ctJob = ([string]$JobId -split '/')[-1]
+    try {
+        if (-not (Get-Command -Name Copy-SICustomerTrustLayer -ErrorAction Ignore) -or -not (Get-Command -Name Remove-SICustomerTrustLayer -ErrorAction Ignore)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-CustomerTrustCarry.ps1')) }
+        $liveJob = if ($NoTrustCarry) { $null } elseif ($null -ne $LiveJob) { $LiveJob } else { Invoke-SIArm -Path $JobId -ApiVersion $script:SIAppArmApi -AllowNotFound }
+        if ($NoTrustCarry) {
+            if ((Remove-SICustomerTrustLayer -Body $Body) -gt 0) { Write-Host ('       the job {0}: the customer CA layer is taken off with this write (-RemoveSecrets customer-trust-ca)' -f $ctJob) -ForegroundColor DarkYellow }
+        }
+        elseif ($liveJob -and @(@(Get-SISetupArmProp $liveJob @('properties', 'configuration', 'secrets')) | Where-Object { Test-SICustomerTrustLayerSecret $_ }).Count) {
+            $envId = [string](Get-SISetupArmProp $liveJob @('properties', 'environmentId'))
+            $cae = if ($envId) { Invoke-SIArm -Path $envId -ApiVersion $script:SIAppArmApi -AllowNotFound } else { $null }
+            $isPrivate = [bool]([string](Get-SISetupArmProp $cae @('properties', 'vnetConfiguration', 'infrastructureSubnetId'))) -and ((Get-SISetupArmProp $cae @('properties', 'vnetConfiguration', 'internal')) -eq $true)
+            if (-not $isPrivate) { Write-Host ('       the job {0} carries a customer CA layer, but the install is not private -- the layer is not carried (the updater reports it)' -f $ctJob) -ForegroundColor DarkYellow }
+            # nit: a -Remove in progress (the install's vault carries the removal marker) = nothing carried
+            elseif (Test-SICustomerTrustRemovalMarked -Vaults @(& { $kvs = Invoke-SIArm -Path (([string]$JobId -replace '(?i)/providers/Microsoft\.App/jobs/[^/]+$', '') + '/providers/Microsoft.KeyVault/vaults?api-version=2023-07-01') -ApiVersion '2023-07-01' -AllowNotFound; $lv = Get-SISetupArmProp $kvs @('value'); if ($null -ne $lv) { $lv } else { $kvs } })) {
+                Write-Host ('       the job {0}: the install''s Key Vault carries the customer CA removal marker (a -Remove is in progress) -- the layer is not carried' -f $ctJob) -ForegroundColor DarkYellow
+            }
+            else {
+                $ctVals = Get-SIContainerAppJobSecretValues -JobId $JobId
+                $ct = Copy-SICustomerTrustLayer -From $liveJob -To $Body -SecretValues $ctVals
+                if ($ct.Problem) { Write-Host ('       the job {0}: {1}' -f $ctJob, $ct.Problem) -ForegroundColor DarkYellow }
+            }
+        }
+    } catch {
+        $ctCode = if ("$($_.Exception.Message)" -match 'HTTP (\d{3})') { 'HTTP ' + $Matches[1] } else { 'no answer' }
+        Write-Host ('       the customer CA layer of the job {0} could not be read ({1}) -- the updater puts it back on its next run' -f $ctJob, $ctCode) -ForegroundColor DarkYellow
+    }
     $asked = Get-SIJobBodyRunLimit -Body $Body
     $limit = Get-SIRunLimitToSend -ReplicaTimeout $asked
     if ($limit -lt $asked) { Set-SIJobBodyRunLimit -Body $Body -ReplicaTimeout $limit }   # refused earlier in this run
     $lowered = $false
     $until = (Get-Date).AddSeconds($IdentityWaitSeconds)
+    # #1639 (Invardia 2026-12-11): a refused write names the job and the HTTP status; Azure's own reason follows (setup's
+    # operator needs it: "cpu must be 0.25 to 4") with EVERY secret value this write carried taken out of it -- raw and as JSON
+    # text -- because Azure's answer can repeat the request body. Never the body itself.
+    $ctSecretValues = @(@(Get-SISetupArmProp $Body @('properties', 'configuration', 'secrets')) | ForEach-Object { [string](Get-SISetupArmProp $_ @('value')) } | Where-Object { $_.Length -ge 4 })
+    $writeFailed = { param($er)
+        $m = [string]$er.Exception.Message
+        $code = if ($m -match 'HTTP Status: (\d{3})' -or $m -match 'HTTP (\d{3})') { 'HTTP ' + $Matches[1] } else { 'no answer' }
+        foreach ($v in $ctSecretValues) {
+            $m = $m.Replace($v, '[a secret value]')
+            $js = (ConvertTo-Json -InputObject $v -Compress); $js = $js.Substring(1, $js.Length - 2)
+            if ($js -cne $v) { $m = $m.Replace($js, '[a secret value]') }
+        }
+        'writing the Container Apps job {0} failed: {1} -- {2}' -f $ctJob, $code, (($m -replace '\s+', ' ').Trim()) }
     while ($true) {
         try { $null = Invoke-SIArm -Method PUT -Path $JobId -ApiVersion $script:SIAppArmApi -Body $Body; break }
         catch {
             $text = [string]$_.Exception.Message
             if (Test-SIContainerAppIdentityNotReady -Text $text) {
-                if ((Get-Date) -ge $until) { throw }
+                if ((Get-Date) -ge $until) { throw (& $writeFailed $_) }
                 Write-Host '       the new identity''s registry pull right has not reached the registry yet -- waiting 30 s and trying again ...' -ForegroundColor DarkYellow
                 if ($Sleep) { & $Sleep 30 } else { Start-Sleep -Seconds 30 }
                 continue
             }
             if (Test-SIContainerAppRegistryNotResolvable -Text $text) {
-                if ((Get-Date) -ge $until) { throw }
+                if ((Get-Date) -ge $until) { throw (& $writeFailed $_) }
                 Write-Host '       Azure cannot find the new container registry''s name yet (it was just created) -- waiting 30 s and trying again ...' -ForegroundColor DarkYellow
                 if ($Sleep) { & $Sleep 30 } else { Start-Sleep -Seconds 30 }
                 continue
             }
             # a run limit above 24 hours may be what Azure refused: the same job once more with 24 hours
-            if ($lowered -or -not (Test-SIRunLimitRefusal -ReplicaTimeout $limit -Text $text)) { throw }
+            if ($lowered -or -not (Test-SIRunLimitRefusal -ReplicaTimeout $limit -Text $text)) { throw (& $writeFailed $_) }
             $limit = [int](Get-SIAzureKnownRunLimit); $lowered = $true
             Set-SIJobBodyRunLimit -Body $Body -ReplicaTimeout $limit
         }
@@ -671,7 +719,7 @@ function Update-SIContainerAppJob {
         if ($PSBoundParameters.ContainsKey($k)) { $m[$k] = $PSBoundParameters[$k] }
     }
     $body = Merge-SIContainerAppJobUpdate @m
-    Set-SIContainerAppJob -JobId ([string]$Job.id) -Body $body -Sleep $Sleep
+    Set-SIContainerAppJob -JobId ([string]$Job.id) -Body $body -Sleep $Sleep -LiveJob $Job -NoTrustCarry:(@($RemoveSecrets) -ccontains 'customer-trust-ca')
 }
 
 function Remove-SIContainerAppJob {

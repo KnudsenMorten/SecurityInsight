@@ -48,7 +48,7 @@
 .LINK
     https://invardia.com/docs/si/scripts/Invoke-SISupportReadJob/
 #>
-[CmdletBinding(DefaultParameterSetName = 'Query')]
+[CmdletBinding(DefaultParameterSetName = 'Query', SupportsShouldProcess = $true)]
 param(
     [Parameter(Mandatory, ParameterSetName = 'List')][switch]$List,
     [Parameter(Mandatory, ParameterSetName = 'Query')][Parameter(Mandatory, ParameterSetName = 'KeyVault')][ValidatePattern('^[A-Za-z0-9_.()-]{1,90}$')][string]$ResourceGroup,
@@ -74,6 +74,11 @@ param(
     [Parameter(ParameterSetName = 'Query')][Parameter(ParameterSetName = 'KeyVault')][int]$PollSeconds = 10,
     [Parameter(ParameterSetName = 'Query')][Parameter(ParameterSetName = 'KeyVault')][string]$Nonce = ''
 )
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Invoke-SISupportReadJob' -Quiet:([bool]$Arm)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 
 $ErrorActionPreference = 'Stop'
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
@@ -144,3 +149,4 @@ if ($r.Result) {
 Write-Host ('{0}: {1}' -f $r.Verdict, $(if ($r.Ok) { 'read inside the network; the job is gone (read back)' } else { 'see the lines above' })) -ForegroundColor $(if ($r.Ok) { 'Green' } else { 'Red' })
 Write-Host ('recorded: every request of this run went through the Invardia Support session''s recorder ({0})' -f $Reason) -ForegroundColor Gray
 [pscustomobject]@{ Mode = 'apply'; Verdict = $r.Verdict; Plan = $plan; Result = $r }
+} finally { Stop-SIScriptRun -Run $siRun }

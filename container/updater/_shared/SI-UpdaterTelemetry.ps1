@@ -189,7 +189,9 @@ function Send-SIUpdaterFailureReports {
                          and only when a failure is transient (#1266); $null or none = priorHealthy is left out
     #>
     param([int]$ExitCode = 0, [bool]$On = $true, [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$TenantId = '',
-          $StartedAt, [scriptblock]$Send, [scriptblock]$Log, [AllowEmptyString()][string]$InstallId = '', [scriptblock]$PriorHealth)
+          $StartedAt, [scriptblock]$Send, [scriptblock]$Log, [AllowEmptyString()][string]$InstallId = '', [scriptblock]$PriorHealth,
+          # B-M2: only the failures with these codes (the queue start's security codes when the job's switch alone is off)
+          [string[]]$OnlyCodes = @())
     $out = New-Object System.Collections.Generic.List[object]
     try {
         if (-not $Log) { $Log = { param($m) } }
@@ -213,6 +215,7 @@ function Send-SIUpdaterFailureReports {
             $step = if ("$global:SI_UpdaterStep".Trim()) { "$global:SI_UpdaterStep".Trim() } else { 'updater' }
             $fails = @([pscustomobject]@{ Step = $step; Text = ("the update run ended with exit code {0}" -f $ExitCode) })
         }
+        if ($OnlyCodes.Count) { $fails = @($fails | Where-Object { $_.PSObject.Properties['Code'] -and $OnlyCodes -contains "$($_.Code)" }) }
         if (-not $fails.Count) { return @() }
         if (-not $On) { & $Log ("{0} failure(s) of this run are not reported to Invardia: telemetry is switched off (SI_Telemetry_Enabled)" -f $fails.Count); return @() }
         $fails = @($fails | Select-Object -First $script:SIUpdaterTelemetry.Max)

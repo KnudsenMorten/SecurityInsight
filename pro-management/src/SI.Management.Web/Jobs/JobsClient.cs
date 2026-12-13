@@ -20,7 +20,9 @@ public sealed class JobsOptions
     public string ResourceGroup { get; set; } = "";
     /// Only jobs whose name starts with this are shown and can be acted on (empty = every job in the group).
     public string NamePrefix { get; set; } = "";
-    public string ApiVersion { get; set; } = "2024-03-01";
+    /// Framework ACA-WRITE-API-1: the GET whose body a PATCH changes and the PATCH itself use 2025-01-01 or newer (older
+    /// versions drop a scale rule's identity); the client refuses a write below that (JobRules.WriteApiVersionOk).
+    public string ApiVersion { get; set; } = "2025-07-01";
     /// The manual-trigger job that publishes an accepted template release (Bootstrap creates it as caj-si-templates).
     public string TemplatesJob { get; set; } = "caj-si-templates";
     /// The product updater job (CR5 step 1: the install's own name, Jobs__UpdaterJob; today's name by default). The web app
@@ -84,6 +86,17 @@ public static partial class JobRules
 
     public static string Name(string job) =>
         JobName().IsMatch(job ?? "") ? job! : throw new ArgumentException($"'{job}' is not a Container Apps job name");
+
+    /// Framework ACA-WRITE-API-1: the oldest api-version a PUT / PATCH of a Container Apps job or app may use.
+    public const string MinWriteApiVersion = "2025-01-01";
+
+    /// PURE. ACA-WRITE-API-1: may a PUT / PATCH of a job or app use -apiVersion? Its date (yyyy-MM-dd, a -preview suffix
+    /// ignored) must be 2025-01-01 or later; anything unreadable is refused.
+    public static bool WriteApiVersionOk(string? apiVersion)
+    {
+        var m = Regex.Match((apiVersion ?? "").Trim(), @"^(\d{4}-\d{2}-\d{2})(-preview)?$", RegexOptions.CultureInvariant);
+        return m.Success && string.CompareOrdinal(m.Groups[1].Value, MinWriteApiVersion) >= 0;
+    }
 
     /// PURE. Of a job's executions, the one that is running now (Running / Processing; the one that started first), or
     /// null. A job that is already running is not started a second time beside itself.
@@ -239,6 +252,9 @@ public sealed class ArmJobsClient : IJobsClient
 
     private async Task<JsonNode?> SendAsync(HttpMethod m, string url, JsonNode? body, CancellationToken ct)
     {
+        // ACA-WRITE-API-1: a write of a job below 2025-01-01 is refused BEFORE the call (no token, nothing sent)
+        if ((m == HttpMethod.Patch || m == HttpMethod.Put) && !JobRules.WriteApiVersionOk(_o.ApiVersion))
+            throw new InvalidOperationException($"A change of a Container Apps job with api-version {_o.ApiVersion} is refused: every write uses {JobRules.MinWriteApiVersion} or newer (older versions drop a scale rule's identity).");
         var token = await _cred.GetTokenAsync(new TokenRequestContext(Scopes), ct);
         using var req = new HttpRequestMessage(m, url);
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Token);

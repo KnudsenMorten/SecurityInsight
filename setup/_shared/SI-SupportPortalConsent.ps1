@@ -21,7 +21,8 @@
                              would read any level it does not know as troubleshoot (db_datareader).
       none / anything else   the row is removed: the support grant refuses to open (the read-only user is NOT touched --
                              framework point 5: never lose access)
-      Invardia unreachable, or an answer without supportConsent: nothing is changed -- the last level stays
+      Invardia unreachable, an answer without supportConsent, or a supportConsent with no / an empty level (SUPPORT-ACCESS-1
+      point 2: doubt): nothing is changed -- the last level stays
     The consent trigger lets the updater write exactly such a row, or remove the row. The marker cfg.InstallState
     'SupportConsentPortal' records that Invardia answered. This is the ONLY source of the level (2026-11-27, Invardia's
     ROOT-RIGHTS-1 review): nothing derives one from a Key Vault role any more. The signed procedures are unchanged: a session can never
@@ -69,6 +70,9 @@ function ConvertFrom-SISupportPortalAnswer {
     $prod = ("" + (& $get $Answer 'product')).Trim().ToLowerInvariant()
     if ($prod -and $prod -notin $script:SISupportPortalConsent.Products) { return (& $bad ('the answer is for another product ({0}), not SecurityInsight' -f ($prod -replace '[^a-z0-9._-]', '?'))) }
     $lv = ("" + (& $get $sc 'level')).Trim().ToLowerInvariant()
+    # framework SUPPORT-ACCESS-1 point 2 (2026-12-04): a MISSING or EMPTY level is doubt -- nothing changes (one malformed
+    # answer must never strip read access fleet-wide); only an unknown WORD is 'none'
+    if (-not $lv) { return (& $bad 'the answer carries no support level') }
     if ($lv -notin $script:SISupportPortalConsent.Applies) { $lv = 'none' }
     $app = ("" + (& $get $sc 'appId')).Trim().ToLowerInvariant()
     # #1637: the environment Invardia names in its own answer (the support query keeps it where the engine may not write)
@@ -78,7 +82,10 @@ function ConvertFrom-SISupportPortalAnswer {
     $has = { param($o, $n) if ($null -eq $o) { $false } elseif ($o -is [System.Collections.IDictionary]) { $o.Contains($n) } else { [bool]$o.PSObject.Properties[$n] } }
     $appCleared = (& $has $sc 'appId') -and -not ("" + (& $get $sc 'appId')).Trim()
     $envCleared = (& $has $Answer 'environmentId') -and -not ("" + (& $get $Answer 'environmentId')).Trim()
-    [pscustomobject]@{ Ok = $true; Level = $lv; AppId = $app; EnvironmentId = $envId; AppIdCleared = [bool]$appCleared; EnvironmentIdCleared = [bool]$envCleared; Why = '' }
+    # SUPPORT-ACCESS-1 point 3 (additive): the support session open now (supportConsent.sessionId) -- a lower-case GUID, else ''
+    $sid = ("" + (& $get $sc 'sessionId')).Trim().ToLowerInvariant()
+    if ($sid -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $sid = '' }
+    [pscustomobject]@{ Ok = $true; Level = $lv; AppId = $app; EnvironmentId = $envId; AppIdCleared = [bool]$appCleared; EnvironmentIdCleared = [bool]$envCleared; SessionId = $sid; Why = '' }
 }
 
 function Get-SISupportPortalConsentSql {
@@ -138,7 +145,7 @@ function Invoke-SISupportPortalConsent {
     $c = $script:SISupportPortalConsent
     # #1637: AppId = the Support app id INVARDIA named in this answer ('' = none) -- the support query pins its Sender right to it
     $p = $null
-    $out = { param($a, $lv, $l, $ch) [pscustomobject]@{ Action = $a; Level = $lv; Line = $l; Change = $ch; AppId = $(if ($p -and $p.Ok) { [string]$p.AppId } else { '' }); EnvironmentId = $(if ($p -and $p.Ok -and $p.PSObject.Properties['EnvironmentId']) { [string]$p.EnvironmentId } else { '' }); AnswerLevel = $(if ($p -and $p.Ok) { [string]$p.Level } else { '' }); AppIdCleared = [bool]($p -and $p.Ok -and $p.PSObject.Properties['AppIdCleared'] -and $p.AppIdCleared); EnvironmentIdCleared = [bool]($p -and $p.Ok -and $p.PSObject.Properties['EnvironmentIdCleared'] -and $p.EnvironmentIdCleared) } }
+    $out = { param($a, $lv, $l, $ch) [pscustomobject]@{ Action = $a; Level = $lv; Line = $l; Change = $ch; AppId = $(if ($p -and $p.Ok) { [string]$p.AppId } else { '' }); EnvironmentId = $(if ($p -and $p.Ok -and $p.PSObject.Properties['EnvironmentId']) { [string]$p.EnvironmentId } else { '' }); AnswerLevel = $(if ($p -and $p.Ok) { [string]$p.Level } else { '' }); AppIdCleared = [bool]($p -and $p.Ok -and $p.PSObject.Properties['AppIdCleared'] -and $p.AppIdCleared); EnvironmentIdCleared = [bool]($p -and $p.Ok -and $p.PSObject.Properties['EnvironmentIdCleared'] -and $p.EnvironmentIdCleared); SessionId = $(if ($p -and $p.Ok -and $p.PSObject.Properties['SessionId']) { [string]$p.SessionId } else { '' }) } }
     $val = { param($r, $k) if ($null -eq $r) { '' } elseif ($r -is [System.Collections.IDictionary]) { [string]$r[$k] } elseif ($r.PSObject.Properties[$k]) { [string]$r.$k } else { '' } }
     if (-not "$InstallKey".Trim()) { return (& $out 'skipped' '' 'support consent (Invardia portal): not read -- this install has no install key yet; the last level stays' $null) }
     $cand = "$BaseUrl".Trim().TrimEnd('/')

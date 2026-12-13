@@ -104,7 +104,10 @@ function Connect-SISetupAzure {
         [ValidateSet('Auto', 'CloudShell', 'Browser')][string]$UserSignIn = 'Auto',
         [string]$LoginHint,
         [int]$TimeoutSec = 300,
-        [switch]$Force
+        [switch]$Force,
+        # INSTALL-HANDOFF: the Invardia Support app of this install (the install answer's supportAppId) -- the ONLY
+        # application whose handed-over token is taken
+        [string[]]$SupportAppId
     )
     $st = Get-SIAzRestState
     $app = ($ApplicationId -and ($CertificateThumbprint -or $ClientSecret))
@@ -156,7 +159,7 @@ function Connect-SISetupAzure {
             # #524: the retired sign-in mode "AzContext" (borrow this process's Azure session) is refused -- never a silent fallback
             throw ('SI_AuthMethod = AzContext (use the current Azure session of this PowerShell process) is no longer supported: setup signs in itself -- a person (Azure Cloud Shell or the browser), or an app with -ApplicationId and -CertificateThumbprint or -ClientSecret, or -Identity. Supported sign-ins: {0}.' -f (Get-SISupportedSignInText))
         } else {
-            $u = Connect-SISetupUser -TenantId $TenantId -Method $UserSignIn -LoginHint $LoginHint -TimeoutSec $TimeoutSec
+            $u = Connect-SISetupUser -TenantId $TenantId -Method $UserSignIn -LoginHint $LoginHint -TimeoutSec $TimeoutSec -SupportAppId $SupportAppId
             # #876: a sign-in handed over by the installation page may be an APPLICATION's (IsApp): it is then a service
             # principal for every check that asks who installs -- its object id is the service principal's
             $isApp = [bool]($u.PSObject.Properties['IsApp'] -and $u.IsApp)
@@ -751,13 +754,16 @@ function New-SIRoleAssignment {
         [Parameter(Mandatory)][string]$ObjectId,
         [Parameter(Mandatory)][string]$Scope,
         [Parameter(Mandatory)][string]$RoleDefinitionName,
-        [ValidateSet('ServicePrincipal', 'User', 'Group', 'ForeignGroup', 'Device')][string]$PrincipalType = 'ServicePrincipal'
+        [ValidateSet('ServicePrincipal', 'User', 'Group', 'ForeignGroup', 'Device')][string]$PrincipalType = 'ServicePrincipal',
+        # #1672: a STABLE assignment name (a GUID) -- a second run puts the same assignment; none = a new GUID, as before
+        [string]$AssignmentName = ''
     )
     $subScope = if ($Scope -match '^(/subscriptions/[^/]+)') { $Matches[1] } else { $Scope }
     $def = @(Get-SIAzRestRoleDefinitions -Scope $subScope | Where-Object { [string]$_.properties.roleName -eq $RoleDefinitionName }) | Select-Object -First 1
     if (-not $def) { throw ("The role definition '{0}' was not found at scope '{1}'." -f $RoleDefinitionName, $subScope) }
     $body = @{ properties = @{ roleDefinitionId = [string]$def.id; principalId = $ObjectId; principalType = $PrincipalType } }
-    $a = Invoke-SIArm -Method PUT -Path ($Scope.TrimEnd('/') + '/providers/Microsoft.Authorization/roleAssignments/' + [guid]::NewGuid().ToString()) -ApiVersion '2022-04-01' -Body $body
+    $aName = if ("$AssignmentName".Trim() -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { "$AssignmentName".Trim() } else { [guid]::NewGuid().ToString() }
+    $a = Invoke-SIArm -Method PUT -Path ($Scope.TrimEnd('/') + '/providers/Microsoft.Authorization/roleAssignments/' + $aName) -ApiVersion '2022-04-01' -Body $body
     return [pscustomobject]@{ RoleAssignmentId = [string]$a.id; RoleAssignmentName = [string]$a.name; Scope = $Scope; RoleDefinitionName = $RoleDefinitionName; RoleDefinitionId = [string]$def.name; ObjectId = $ObjectId; ObjectType = $PrincipalType }
 }
 

@@ -32,6 +32,9 @@ if (-not (Get-Command -Name Select-SILiveIdentityKeys -ErrorAction SilentlyConti
 # them through SI-ImageCheckJob.ps1) -- their $script:SISizing then does not exist in THIS script's scope and every tag read got an empty
 # name ('Cannot bind argument to parameter ''Name''') -- so the file is loaded again whenever this scope lacks its contract
 if (-not (Get-Command -Name Get-SISizingKeptSize -ErrorAction SilentlyContinue) -or $null -eq $script:SISizing) { $__siSrF = Join-Path $PSScriptRoot 'SI-SizingRule.ps1'; if (Test-Path -LiteralPath $__siSrF) { . $__siSrF } }
+# #1639: the customer CA layer's own entries on the updater are NOT copied from it (the layer's converge puts it on this job by
+# its own route) -- Test-SICustomerTrustLayerSecret / Test-SICustomerTrustLayerEnv
+if (-not (Get-Command -Name Test-SICustomerTrustLayerSecret -ErrorAction SilentlyContinue)) { $__siCtF = Join-Path $PSScriptRoot 'SI-CustomerTrustCarry.ps1'; if (Test-Path -LiteralPath $__siCtF) { . $__siCtF } }
 
 function Get-SIImageCheckJobNames {
     <# PURE. The job's fixed names and values (a function: a caller that dot-sources this file inside a function sees it). #>
@@ -108,6 +111,8 @@ function Get-SIImageCheckJobBody {
     $secrets = New-Object System.Collections.Generic.List[object]
     foreach ($s in @(Get-SIImageCheckProp $cfg @('secrets'))) {
         if (-not $s) { continue }
+        # #1639: the customer CA layer's secret is the layer's own (carried by its converge, by value) -- never copied here
+        if ((Get-Command -Name Test-SICustomerTrustLayerSecret -ErrorAction SilentlyContinue) -and (Test-SICustomerTrustLayerSecret $s)) { continue }
         $sn = [string](Get-SIImageCheckProp $s @('name')); $kv = [string](Get-SIImageCheckProp $s @('keyVaultUrl'))
         if (-not $sn) { continue }
         if (-not $kv.Trim()) { return (& $no ('the updater''s secret {0} is not a Key Vault reference -- its value is never copied; run setup\Install-SIUpdaterJob.ps1 once (it keeps the certificate in the Key Vault)' -f $sn)) }
@@ -124,6 +129,8 @@ function Get-SIImageCheckJobBody {
         if (-not $e) { continue }
         $en = [string](Get-SIImageCheckProp $e @('name'))
         if (-not $en -or $en -in @('SI_UPDATER_MODE', 'SI_UPDATER_JOB_NAME')) { continue }
+        # #1639: the layer's own env (exactly its values) goes with the layer, not with the copy
+        if ((Get-Command -Name Test-SICustomerTrustLayerEnv -ErrorAction SilentlyContinue) -and (Test-SICustomerTrustLayerEnv $e)) { continue }
         $sr = [string](Get-SIImageCheckProp $e @('secretRef'))
         if ($sr) { $env.Add([ordered]@{ name = $en; secretRef = $sr }) } else { $env.Add([ordered]@{ name = $en; value = [string](Get-SIImageCheckProp $e @('value')) }) }
     }
@@ -222,6 +229,25 @@ function Invoke-SIImageCheckJobEnsure {
         if (-not $plan.Ok) { return (& $res $true 'not-ready' ('the image check job {0}: {1} -- checked again at the next update' -f $n.Job, $plan.Problem)) }
         if ($cur -and (Test-SIImageCheckJobReadBack -Job $cur -Body $plan.Body).Ok) { return (& $res $true 'kept' ('the image check job {0} is there as it must be (every 15 minutes, ''{1}'' UTC; read back)' -f $n.Job, $n.Cron)) }
         if ($WhatIf) { return (& $res $true 'plan' ('the image check job {0} would be {1}: every 15 minutes (''{2}'' UTC), the updater''s image, identity and settings, image-only releases of its ring only (re-run with -Apply)' -f $n.Job, $(if ($cur) { 'brought up to date' } else { 'made' }), $n.Cron)) }
+        # #1639: the whole PUT keeps the customer CA layer the job carries now (its own route, put on by the layer's converge) --
+        # its value read back with listSecrets; a read that fails carries nothing (the converge puts it back on its next run)
+        if ($cur -and (Get-Command -Name Copy-SICustomerTrustLayer -ErrorAction SilentlyContinue) -and @(@(Get-SIImageCheckProp $cur @('properties', 'configuration', 'secrets')) | Where-Object { Test-SICustomerTrustLayerSecret $_ }).Count) {
+            try {
+                # re-check S3: on a PRIVATE install only (its environment internal in a subnet -- the same check as
+                # Set-SIContainerAppJob's); a public one, or an environment that cannot be read, carries nothing
+                $envId = [string](Get-SIImageCheckProp $cur @('properties', 'environmentId'))
+                $cae = if ($envId) { & $Arm 'GET' $envId $null } else { $null }
+                $isPrivate = [bool]([string](Get-SIImageCheckProp $cae @('properties', 'vnetConfiguration', 'infrastructureSubnetId'))) -and ((Get-SIImageCheckProp $cae @('properties', 'vnetConfiguration', 'internal')) -eq $true)
+                # nit: a -Remove in progress (the install's vault carries the removal marker) = nothing carried
+                $marked = $false
+                if ($isPrivate) { $kvs = & $Arm 'GET' ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.KeyVault/vaults?api-version=2023-07-01' -f $SubscriptionId, $ResourceGroup) $null; $kl = Get-SIImageCheckProp $kvs @('value'); $marked = Test-SICustomerTrustRemovalMarked -Vaults @(if ($null -ne $kl) { $kl } else { $kvs }) }
+                if ($isPrivate -and -not $marked) {
+                    $ls = & $Arm 'POST' ($path + '/listSecrets') $null
+                    $vals = @{}; foreach ($v in @(Get-SIImageCheckProp $ls @('value'))) { if ($v) { $vals[[string](Get-SIImageCheckProp $v @('name'))] = $v } }
+                    $null = Copy-SICustomerTrustLayer -From $cur -To $plan.Body -SecretValues $vals
+                }
+            } catch { }
+        }
         $null = & $Arm 'PUT' $path $plan.Body
         $rb = $null
         for ($i = 0; $i -lt [Math]::Max(1, $Polls); $i++) {

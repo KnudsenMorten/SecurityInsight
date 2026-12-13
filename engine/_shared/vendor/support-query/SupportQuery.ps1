@@ -3,7 +3,7 @@
 # PRIVATE-SUPPORT-READ-1 points 1-10, SHARED-METHOD-1). Owner 2026-12-09: "we could run sql queries in secure method for
 # troubleshooting" / "design it as shared helper" / "choose best design, all use it".
 #
-# A product NEVER edits this file. It vendors it byte-for-byte (with VERSION) into its caj-<p>-support-query job image and its own
+# A product NEVER edits this file. It vendors it byte-for-byte (with VERSION and support-signing-keys.json) into its caj-<p>-support-query job image and its own
 # test checks the SHA-256 against framework/templates/support-query/SHA256SUMS.txt at the version it pins. A change is made HERE
 # by Invardia, released as a new VERSION, and every product moves to it.
 #
@@ -50,7 +50,11 @@
 #   New-SupportQueryRefusal         the refusal body { requestId, refused, trusted } - trusted only after THIS run's nonce claim;
 #                                   trusted $false (an unverified request, a replay, a failed journal write):
 #                                   Invardia stores it as AUDIT ONLY, it never takes the request's one-result slot.
-#   Get-SupportQueryConstant / Get-SupportQueryPinnedKey   the fixed names, limits, codes and the pinned keys (a copy).
+#   Test-SupportChangeSignature     SUPPORT-CHANGE-SIGNED-1's signature + keyId step for a PowerShell engine: verifies a change
+#                                   request with the pinned support-change kid it names; any other kid is refused.
+#   Get-SupportQueryConstant / Get-SupportQueryPinnedKey   the fixed names, limits, codes and the pinned keys (a copy), read
+#                                   from support-signing-keys.json (SHA-256 pinned in this file; 1.0.1;
+#                                   1.0.2: each PEM must be exactly one PUBLIC KEY block).
 #
 # TRANSACTIONS. Inline: ONE transaction - the query, then the journal row (nonce + audit); a seen nonce rolls it all back.
 # Export: the nonce CLAIM in its own short transaction first (a replay reads nothing), then the read in the snapshot isolation
@@ -72,21 +76,27 @@
 # Strict mode is set INSIDE each public function (never at file level: dot-sourcing would switch it on in the product's script).
 
 # ==================================================================================================== PINNED KEYS (point 2)
-# The support-request signing key is its OWN Key Vault key (never the update key). Its public half is pinned HERE, next to the
-# update key's id + public half that this helper must REFUSE. All are PLACEHOLDERS in 1.0.0: the support-request key does not
-# exist yet. Until a helper version pins the real key, every request is refused 'keyId' (fails closed). There is NO
-# override path in this file: a test injects its keys by redefining Get-SupportQueryPinnedKey in its own scope. Never put a
-# private key here.
-$script:SupportQueryPinnedKeys = [ordered]@{
-  SupportRequestKeyId  = 'PLACEHOLDER-support-request-key-not-created'   # the Key Vault kid (https://<vault>/keys/<name>/<version>)
-  SupportRequestKeyPem = ''                                                # SPKI PEM (-----BEGIN PUBLIC KEY-----); '' = not pinned
-  UpdateKeyIds         = @()                                               # PLACEHOLDER: the update-signing key ids - ALWAYS refused here
-  UpdateKeyPems        = @()                                               # PLACEHOLDER: their public halves (SPKI PEM) - never accepted
-}
+# Since 1.0.1 the public halves are a DATA file next to this script, support-signing-keys.json (SUPPORT-CHANGE-SIGNED-1 point 2:
+# PEM + kid per key, so a C# web app and a PowerShell engine read the same bytes). It is part of SHA256SUMS.txt, and its
+# SHA-256 is ALSO pinned below as a literal: a swapped or edited key file is never read - the helper then pins NO key and every
+# request is refused 'keyId' (fails closed). Its shape (a closed field set):
+#   { "schema": "invardia.support-signing-keys/1",
+#     "keys": [ { "purpose": "support-query" | "support-change" | "update", "kid": "https://<vault>/keys/<name>[/<version>]",
+#                 "pem": "-----BEGIN PUBLIC KEY-----..." } ] }
+#   support-query   exactly ONE: verifies invardia.support-query/1 requests (this helper's job).
+#   support-change  ONE or TWO (current + next, a key roll): verifies invardia.support-change/1 requests (the product's engine,
+#                   Test-SupportChangeSignature here, or the product's own C# reading this same file).
+#   update          at least ONE: Invardia's update-manifest key, pinned ONLY so that it is REFUSED for every support request.
+# Each key is its own Key Vault key: no kid and no public key appears twice. There is NO override path: no parameter, no
+# environment variable; a test injects its keys by redefining Get-SupportQueryPinnedKey in its own scope. Never a private key.
+$script:SupportQueryKeyFileName = 'support-signing-keys.json'
+$script:SupportQueryKeyFileSha256 = '89efcdbd82ff47dad613a5b6afe1180994212f76a3d90e179c68f8a93caee336'
+$script:SupportQueryKeyFileDir = $PSScriptRoot
+$script:SupportQueryPinnedKeys = $null    # read once, on the first Get-SupportQueryPinnedKey
 # ========================================================================================================== END PINNED KEYS
 
 $script:SupportQueryConst = [ordered]@{
-  Version                  = '1.0.0'
+  Version                  = '1.0.3'
   Schema                   = 'invardia.support-query/1'
   PackSchema               = 'invardia.support-query-pack/1'
   RequestValidityMaxSec    = 900          # expiresAt <= issuedAt + 15 min
@@ -123,15 +133,93 @@ function Get-SupportQueryConstant {
   return $copy
 }
 
+function Test-SupportQueryPublicKeyPem {
+  # $true only for exactly one "-----BEGIN PUBLIC KEY-----" ... "-----END PUBLIC KEY-----" block: base64 lines between them
+  # (no '-', so no second block can hide inside), an optional final newline, nothing before or after it.
+  param([string]$Pem)
+  if ([string]::IsNullOrEmpty($Pem)) { return $false }
+  if (([regex]::Matches($Pem, '-----BEGIN ')).Count -ne 1 -or ([regex]::Matches($Pem, '-----END ')).Count -ne 1) { return $false }
+  return ($Pem -cmatch '\A-----BEGIN PUBLIC KEY-----\n(?:[A-Za-z0-9+/=]{1,76}\n)+-----END PUBLIC KEY-----\n?\z')
+}
+
+function Read-SupportQueryPinnedKeyFile {
+  # the shipped key file, checked against its pinned SHA-256 and its closed shape. Never throws: a problem = NO key pinned
+  # (SupportRequestKeyId 'PLACEHOLDER-...', every list empty) and KeyFileProblem says why - every request is then refused 'keyId'.
+  $none = [ordered]@{
+    SupportRequestKeyId = 'PLACEHOLDER-no-valid-key-file'; SupportRequestKeyPem = ''; SupportChangeKeyIds = @(); SupportChangeKeyPems = @()
+    UpdateKeyIds = @(); UpdateKeyPems = @(); KeyFileProblem = $null
+  }
+  $fail = { param($why) $none.KeyFileProblem = $why; return $none }
+  try {
+    if ([string]::IsNullOrEmpty($script:SupportQueryKeyFileDir)) { return (& $fail 'the helper was not loaded from its file (no folder for the key file)') }
+    $path = Join-Path $script:SupportQueryKeyFileDir $script:SupportQueryKeyFileName
+    if (-not [System.IO.File]::Exists($path)) { return (& $fail "the key file $($script:SupportQueryKeyFileName) is missing next to the helper") }
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    if ((Get-SupportQuerySha256 -Bytes $bytes) -cne $script:SupportQueryKeyFileSha256) { return (& $fail 'the key file is not the one this helper version ships (SHA-256)') }
+    $doc = ConvertFrom-SupportQueryJsonBytes -Bytes $bytes
+    if ($doc -isnot [System.Collections.IDictionary] -or [string]$doc['schema'] -cne 'invardia.support-signing-keys/1' -or $doc['keys'] -isnot [array]) { return (& $fail 'the key file has another shape') }
+    foreach ($f in $doc.Keys) { if ($f -cnotin 'schema', 'keys') { return (& $fail 'the key file has a field outside its closed set') } }
+    $ids = @{}; $spkis = @{}
+    $q = [System.Collections.Generic.List[object]]::new(); $c = [System.Collections.Generic.List[object]]::new(); $u = [System.Collections.Generic.List[object]]::new()
+    foreach ($k in $doc['keys']) {
+      if ($k -isnot [System.Collections.IDictionary]) { return (& $fail 'a key entry is not an object') }
+      foreach ($f in $k.Keys) { if ($f -cnotin 'purpose', 'kid', 'pem') { return (& $fail 'a key entry has a field outside its closed set') } }
+      $purpose = $k['purpose']; $kid = $k['kid']; $pem = $k['pem']
+      if ($purpose -isnot [string] -or $kid -isnot [string] -or $pem -isnot [string]) { return (& $fail 'a key entry lacks purpose, kid or pem') }
+      $versioned = '^https://[a-z0-9-]{3,24}\.vault\.azure\.net/keys/[A-Za-z0-9-]{1,127}/[0-9a-f]{32}\z'
+      $kidOk = if ($purpose -ceq 'update') { $kid -cmatch '^https://[a-z0-9-]{3,24}\.vault\.azure\.net/keys/[A-Za-z0-9-]{1,127}(/[0-9a-f]{32})?\z' } else { $kid -cmatch $versioned }
+      if (-not $kidOk) { return (& $fail "a $purpose kid is not a Key Vault key id") }
+      if ($ids.ContainsKey($kid)) { return (& $fail 'a kid appears twice') }
+      $ids[$kid] = $true
+      # 1.0.2: the PEM is EXACTLY one PUBLIC KEY block - ImportFromPem alone would also read a PRIVATE KEY / RSA PRIVATE KEY
+      # PEM (and quietly pin its public half), so any other label (a private key, an encrypted private key, a CERTIFICATE),
+      # text around the block or a second block pins NO key (the same fail-closed path as a changed or missing file).
+      if (-not (Test-SupportQueryPublicKeyPem -Pem $pem)) { return (& $fail "the $purpose key is not exactly one PUBLIC KEY PEM block (a private key, a certificate or two blocks are refused)") }
+      $rsa = [System.Security.Cryptography.RSA]::Create()
+      try {
+        try { $rsa.ImportFromPem($pem) } catch { return (& $fail "the $purpose key is not an RSA public key PEM") }
+        if ($rsa.KeySize -lt 3072) { return (& $fail "the $purpose key is shorter than 3072 bits") }
+        $spki = ConvertTo-SupportQueryHex $rsa.ExportSubjectPublicKeyInfo()
+      } finally { $rsa.Dispose() }
+      if ($spkis.ContainsKey($spki)) { return (& $fail 'one public key is pinned twice (one key for two purposes)') }
+      $spkis[$spki] = $true
+      switch -CaseSensitive ($purpose) {
+        'support-query' { $q.Add(@($kid, $pem)) }
+        'support-change' { $c.Add(@($kid, $pem)) }
+        'update' { $u.Add(@($kid, $pem)) }
+        default { return (& $fail 'a key entry has an unknown purpose') }
+      }
+    }
+    if ($q.Count -ne 1) { return (& $fail 'the key file must pin exactly one support-query key') }
+    if ($c.Count -lt 1 -or $c.Count -gt 2) { return (& $fail 'the key file must pin one or two support-change keys') }
+    if ($u.Count -lt 1) { return (& $fail 'the key file must pin the update key (to refuse it)') }
+    return [ordered]@{
+      SupportRequestKeyId = $q[0][0]; SupportRequestKeyPem = $q[0][1]
+      SupportChangeKeyIds = @($c | ForEach-Object { $_[0] }); SupportChangeKeyPems = @($c | ForEach-Object { $_[1] })
+      UpdateKeyIds = @($u | ForEach-Object { $_[0] }); UpdateKeyPems = @($u | ForEach-Object { $_[1] }); KeyFileProblem = $null
+    }
+  } catch { return (& $fail 'the key file could not be read') }
+}
+
 function Get-SupportQueryPinnedKey {
-  <# .SYNOPSIS The pinned keys (a copy): SupportRequestKeyId, SupportRequestKeyPem ('' = not pinned yet), UpdateKeyIds, UpdateKeyPems. #>
+  <#
+  .SYNOPSIS
+    The pinned keys (a copy), read once from the shipped support-signing-keys.json: SupportRequestKeyId + SupportRequestKeyPem
+    (the support-query key), SupportChangeKeyIds + SupportChangeKeyPems (one or two), UpdateKeyIds + UpdateKeyPems (refused),
+    KeyFileProblem ($null, or why NO key is pinned - then SupportRequestKeyId is 'PLACEHOLDER-...' and every list is empty).
+  #>
   [CmdletBinding()] param()
   Set-StrictMode -Version 3.0
+  if ($null -eq $script:SupportQueryPinnedKeys) { $script:SupportQueryPinnedKeys = Read-SupportQueryPinnedKeyFile }
+  $p = $script:SupportQueryPinnedKeys
   return [ordered]@{
-    SupportRequestKeyId  = $script:SupportQueryPinnedKeys.SupportRequestKeyId
-    SupportRequestKeyPem = $script:SupportQueryPinnedKeys.SupportRequestKeyPem
-    UpdateKeyIds         = @($script:SupportQueryPinnedKeys.UpdateKeyIds)
-    UpdateKeyPems        = @($script:SupportQueryPinnedKeys.UpdateKeyPems)
+    SupportRequestKeyId  = $p.SupportRequestKeyId
+    SupportRequestKeyPem = $p.SupportRequestKeyPem
+    SupportChangeKeyIds  = @($p.SupportChangeKeyIds)
+    SupportChangeKeyPems = @($p.SupportChangeKeyPems)
+    UpdateKeyIds         = @($p.UpdateKeyIds)
+    UpdateKeyPems        = @($p.UpdateKeyPems)
+    KeyFileProblem       = $p.KeyFileProblem
   }
 }
 
@@ -678,7 +766,9 @@ function Test-SupportQueryRequest {
   $pem = $pinned.SupportRequestKeyPem
   $updateIds = @(@($pinned.UpdateKeyIds) | Where-Object { $_ })
   $updatePems = @(@($pinned.UpdateKeyPems) | Where-Object { $_ })
+  $changeIds = @(@(Get-SupportQueryMember $pinned 'SupportChangeKeyIds') | Where-Object { $_ })
   if ($updateIds -ccontains $in.keyId) { return (& $refuse 'keyId' 'the request names the UPDATE key - a support request is never accepted under it') }
+  if ($changeIds -ccontains $in.keyId) { return (& $refuse 'keyId' 'the request names the SUPPORT-CHANGE key - a support query is never accepted under it') }
   if ([string]::IsNullOrWhiteSpace($pem) -or [string]::IsNullOrWhiteSpace($kid) -or $kid -clike 'PLACEHOLDER*') {
     return (& $refuse 'keyId' 'no support-request key is pinned in this helper version')
   }
@@ -768,6 +858,45 @@ function Test-SupportQueryRequest {
 
   # ---- 8. the nonce: next, through the journal procedure
   $r.Ok = $true
+  return $r
+}
+
+function Test-SupportChangeSignature {
+  <#
+  .SYNOPSIS
+    SUPPORT-CHANGE-SIGNED-1 point 5, its FIRST step only: the signed request { envelopeB64, signature, keyId } verifies with
+    the pinned support-change key its keyId NAMES (one of the one or two pinned support-change kids). An unknown kid, the
+    update key's kid or the support-query key's kid is refused 'keyId'; a signature that does not verify with the named key is
+    refused 'signature'. The product's engine then checks the rest of point 5 / 6 itself (schema, install, expiry, action +
+    target, bodySha256, ticket, consent, nonce) on EnvelopeBytes - this function reads nothing in the envelope.
+    Returns @{ Ok; Refused ('keyId' | 'signature' | $null); Reason; KeyId (the verified kid); EnvelopeBytes (on Ok) }.
+  #>
+  [CmdletBinding()]
+  param([Parameter(Mandatory)]$Request)
+  Set-StrictMode -Version 3.0
+  $r = @{ Ok = $false; Refused = $null; Reason = $null; KeyId = $null; EnvelopeBytes = $null }
+  $refuse = { param($code, $why) $r.Refused = $code; $r.Reason = $why; return $r }
+  $pinned = Get-SupportQueryPinnedKey
+  $in = ConvertFrom-SupportQueryInput $Request
+  $ids = @(Get-SupportQueryMember $pinned 'SupportChangeKeyIds')
+  $pems = @(Get-SupportQueryMember $pinned 'SupportChangeKeyPems')
+  $updateIds = @(@($pinned.UpdateKeyIds) | Where-Object { $_ })
+  if ($ids.Count -eq 0 -or $ids.Count -ne $pems.Count) { return (& $refuse 'keyId' 'no support-change key is pinned in this helper version') }
+  if ($updateIds -ccontains $in.keyId) { return (& $refuse 'keyId' 'the request names the UPDATE key - a change request is never accepted under it') }
+  if ($in.keyId -ceq [string]$pinned.SupportRequestKeyId) { return (& $refuse 'keyId' 'the request names the SUPPORT-QUERY key - a change request is never accepted under it') }
+  $i = [array]::IndexOf([string[]]$ids, $in.keyId)
+  if ([string]::IsNullOrEmpty($in.keyId) -or $i -lt 0) { return (& $refuse 'keyId' 'the request names no pinned support-change key') }
+  $envBytes = ConvertFrom-SupportQueryBase64 $in.envelopeB64
+  $sig = ConvertFrom-SupportQueryBase64 $in.signature
+  if ($null -eq $envBytes -or $null -eq $sig) { return (& $refuse 'signature' 'the envelope or the signature is not base64') }
+  $rsa = [System.Security.Cryptography.RSA]::Create()
+  try {
+    try { $rsa.ImportFromPem([string]$pems[$i]) } catch { return (& $refuse 'keyId' 'the pinned support-change key does not read as a public key PEM') }
+    $ok = $false
+    try { $ok = $rsa.VerifyData([byte[]]$envBytes, [byte[]]$sig, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1) } catch { $ok = $false }
+    if (-not $ok) { return (& $refuse 'signature' 'the signature does not verify with the support-change key it names') }
+  } finally { $rsa.Dispose() }
+  $r.Ok = $true; $r.KeyId = $in.keyId; $r.EnvelopeBytes = $envBytes
   return $r
 }
 

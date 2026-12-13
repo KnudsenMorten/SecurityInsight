@@ -68,6 +68,47 @@ $script:SISupportQuery = [ordered]@{
 
 function Get-SISupportQueryNames { $script:SISupportQuery }
 
+# #1639 (framework CUSTOMER-TRUST-LAYER-1, coordinator 2026-12-11: the value route for this job): the customer CA layer's OWN
+# entries -- the value secret customer-trust-ca, the Secret volume customer-trust holding only it, and the env SSL_CERT_DIR /
+# NODE_EXTRA_CA_CERTS with exactly the layer's values -- are SecurityInsight's, put on by the layer's converge. They are
+# accepted ONLY as AZURE says it this run, read by the updater's own identity (Get-SIUpdaterCustomerTrustSupportQueryState ->
+# Get-SISupportQueryTrustLayerState; never from cfg.InstallState, which the engine can write): the install is PRIVATE, the
+# vault's decision is CARRY and the secret's VALUE (listSecrets) has the SHA-256 of the vault's bundle -- any other value is a
+# difference (si-upd-0808): a CA planted on this job is seen. When that state is NOT KNOWN this run (a transient read, a
+# vault that keeps, a -Remove in progress) the layer on the job is KEPT as it is and said in one info line -- a transient
+# failure changes nothing. Every other secret, volume, mount or env is a difference as before.
+if (-not (Get-Command -Name Test-SICustomerTrustLayerSecret -ErrorAction SilentlyContinue)) { $__siSqCt = Join-Path $PSScriptRoot 'SI-CustomerTrustCarry.ps1'; if (Test-Path -LiteralPath $__siSqCt) { . $__siSqCt } }
+function Test-SISupportQueryTrustLayerEntry {
+    <# PURE. Is -Item the customer CA layer's own entry of -Kind secret (the VALUE route only) | volume | mount | env -- and
+       is the layer's shape accepted at all (-Accept: Azure says private + carry, or the state is not known this run and the
+       layer is kept)? Not accepted = never the layer's. #>
+    param($Item, [Parameter(Mandatory)][ValidateSet('secret', 'volume', 'mount', 'env')][string]$Kind, [bool]$Accept = $false)
+    if (-not $Accept) { return $false }
+    if (-not (Get-Command -Name Test-SICustomerTrustLayerSecret -ErrorAction SilentlyContinue)) { return $false }
+    switch ($Kind) {
+        'secret' { return [bool](Test-SICustomerTrustLayerSecret $Item -ValueOnly) }
+        'volume' { return [bool](Test-SICustomerTrustLayerVolume $Item) }
+        'mount'  { return [bool](Test-SICustomerTrustLayerMount $Item) }
+        'env'    { return [bool](Test-SICustomerTrustLayerEnv $Item) }
+    }
+}
+function Get-SISupportQueryTrustLayerState {
+    <# PURE. From the state AZURE gives this run (Get-SIUpdaterCustomerTrustSupportQueryState: { private; decision;
+       bundleSha256 }; $null = it could not be asked): @{ Accept; Unknown; Sha256 }.
+         Accept  -- private AND decision carry AND the vault bundle's SHA-256 (64 lower-case hex): the layer must have that value.
+         Unknown -- not asked, or decision unknown / keep / carry-held (a transient read, a vault that keeps, a -Remove in
+                    progress): the layer on the job is KEPT as it is, said in one info line -- never si-upd-0808, never stripped.
+         neither -- known not to carry (public, off, a strip): any layer on the job is a difference. #>
+    param($Record)
+    $unk = @{ Accept = $false; Unknown = $true; Sha256 = '' }
+    if ($null -eq $Record) { return $unk }
+    $priv = Get-SISupportQueryProp $Record @('private'); $dec = [string](Get-SISupportQueryProp $Record @('decision')); $sha = [string](Get-SISupportQueryProp $Record @('bundleSha256'))
+    if ($dec -cin @('unknown', 'keep', 'carry-held', '')) { return $unk }
+    if ($priv -eq $true -and $dec -ceq 'carry' -and $sha -cmatch '^[0-9a-f]{64}$') { return @{ Accept = $true; Unknown = $false; Sha256 = $sha } }
+    if ($priv -eq $true -and $dec -ceq 'carry') { return $unk }
+    @{ Accept = $false; Unknown = $false; Sha256 = '' }
+}
+
 function Get-SISupportQueryConsentLevel {
     <# PURE. SI's recorded support level -> the helper's consent level (the job maps it the same way from SQL). #>
     param([AllowNull()][AllowEmptyString()][string]$Level)
@@ -272,8 +313,13 @@ function Compare-SISupportQueryJob {
         the containers (exactly one), the init containers (none), the volumes (none), the container's name, image, command,
         args and EVERY env value (no secret reference). -ImageRepoOnly: the image may differ in its tag / digest (a release
         roll), never in its registry or repository.
+        #1639 -TrustLayer (Get-SISupportQueryTrustLayerState: @{ Accept; Unknown; Sha256 }) / -SecretValues (the job's
+        listSecrets, name -> @{ value }): the customer CA layer's own entries are no difference while accepted or unknown;
+        accepted, its value must have the vault bundle's SHA-256 -- another value (a CA planted here) or one not read back
+        is a difference; unknown, the layer is kept as it is (the caller says so in an info line).
     #>
-    param($Job, [Parameter(Mandatory)]$Body, [switch]$ImageRepoOnly)
+    param($Job, [Parameter(Mandatory)]$Body, [switch]$ImageRepoOnly, $TrustLayer = $null, [hashtable]$SecretValues = @{})
+    $accept = [bool]($TrustLayer -and ($TrustLayer.Accept -or $TrustLayer.Unknown))
     $d = New-Object System.Collections.Generic.List[string]
     if (-not $Job) { $d.Add('the job is not there'); return $d.ToArray() }
     $p = { param($o, [string[]]$n) Get-SISupportQueryProp $o $n }
@@ -297,7 +343,12 @@ function Compare-SISupportQueryJob {
         }
         if (@(@(& $p $hr[0] @('auth')) | Where-Object { $_ }).Count) { $d.Add('the queue rule carries a secret reference') }
     }
-    if (@(@(& $p $hc @('secrets')) | Where-Object { $_ }).Count) { $d.Add('the job carries a secret') }
+    if (@(@(& $p $hc @('secrets')) | Where-Object { $_ -and -not (Test-SISupportQueryTrustLayerEntry $_ -Kind secret -Accept $accept) }).Count) { $d.Add('the job carries a secret') }
+    if ($TrustLayer -and $TrustLayer.Accept -and @(@(& $p $hc @('secrets')) | Where-Object { $_ -and (Test-SISupportQueryTrustLayerEntry $_ -Kind secret -Accept $true) }).Count) {
+        $lv = $null; if ($SecretValues -and $SecretValues.ContainsKey('customer-trust-ca')) { $lv = Get-SISupportQueryProp $SecretValues['customer-trust-ca'] @('value') }
+        if ($null -eq $lv -or "$lv" -eq '') { $d.Add('the customer CA certificate on the job could not be read back to compare') }
+        elseif ((Get-SICustomerTrustValueSha256 -Value ([string]$lv)) -cne [string]$TrustLayer.Sha256) { $d.Add('the customer CA certificate on the job is not the install''s own (its SHA-256 is not that of the vault''s bundle)') }
+    }
     $ua = & $p $Job @('identity', 'userAssignedIdentities')
     $keys = @(if ($ua -is [System.Collections.IDictionary]) { $ua.Keys } elseif ($ua) { $ua.PSObject.Properties | ForEach-Object { $_.Name } })
     $wantId = @(@(& $p $want @('identity', 'userAssignedIdentities')).Keys)[0]
@@ -306,7 +357,7 @@ function Compare-SISupportQueryJob {
     $hreg = @(@(& $p $hc @('registries')) | Where-Object { $_ }); $wreg = @(& $p $wc @('registries'))[0]
     if ($hreg.Count -ne 1 -or (& $s (& $p $hreg[0] @('server'))) -ine (& $s (& $p $wreg @('server'))) -or (& $s (& $p $hreg[0] @('identity'))) -ine (& $s (& $p $wreg @('identity')))) { $d.Add('its registry is not the install''s, pulled as the read identity') }
     $ht = & $p $Job @('properties', 'template'); $wt = & $p $want @('properties', 'template')
-    foreach ($x in @(Compare-SISupportQueryContainers -Template $ht -Want $wt -ImageRepoOnly:$ImageRepoOnly)) { $d.Add($x) }
+    foreach ($x in @(Compare-SISupportQueryContainers -Template $ht -Want $wt -ImageRepoOnly:$ImageRepoOnly -AcceptTrustLayer $accept)) { $d.Add($x) }
     # unrolled on purpose: callers collect it with @( )
     $d.ToArray()
 }
@@ -317,7 +368,7 @@ function Compare-SISupportQueryContainers {
        is a difference -- except -InheritedCommandOk: an EXECUTION's template that omits the command runs the job's own,
        which the caller has found to be the fixed one), no args, every env value. An empty or unreadable template is a
        difference. #>
-    param($Template, [Parameter(Mandatory)]$Want, [switch]$ImageRepoOnly, [switch]$InheritedCommandOk)
+    param($Template, [Parameter(Mandatory)]$Want, [switch]$ImageRepoOnly, [switch]$InheritedCommandOk, [bool]$AcceptTrustLayer = $false)
     $d = New-Object System.Collections.Generic.List[string]
     $p = { param($o, [string[]]$n) Get-SISupportQueryProp $o $n }
     $s = { param($v) if ($null -eq $v) { '' } else { ([string]$v).Trim() } }
@@ -325,8 +376,13 @@ function Compare-SISupportQueryContainers {
     if (-not $hcs.Count) { $d.Add('its template could not be read (no container)'); return $d.ToArray() }
     if ($hcs.Count -ne 1) { $d.Add(('it has {0} containers, SI writes one' -f $hcs.Count)) }
     $ini = @(@(& $p $Template @('initContainers')) | Where-Object { $_ }); if ($ini.Count) { $d.Add(('it has {0} init container(s), SI writes none' -f $ini.Count)) }
-    $vol = @(@(& $p $Template @('volumes')) | Where-Object { $_ }); if ($vol.Count) { $d.Add(('it has {0} volume(s), SI writes none' -f $vol.Count)) }
+    $vol = @(@(& $p $Template @('volumes')) | Where-Object { $_ -and -not (Test-SISupportQueryTrustLayerEntry $_ -Kind volume -Accept $AcceptTrustLayer) }); if ($vol.Count) { $d.Add(('it has {0} volume(s), SI writes none' -f $vol.Count)) }
     $h0 = $hcs[0]
+    # #1639: a mount is only the layer's own (Test-SICustomerTrustLayerMount, exactly), only while the layer is accepted and
+    # its volume is there; every other mount is a difference
+    $layerVol = $AcceptTrustLayer -and @(@(& $p $Template @('volumes')) | Where-Object { $_ -and (Test-SISupportQueryTrustLayerEntry $_ -Kind volume -Accept $true) }).Count
+    $mnt = @(@(& $p $h0 @('volumeMounts')) | Where-Object { $_ -and -not ($layerVol -and (Test-SISupportQueryTrustLayerEntry $_ -Kind mount -Accept $true)) })
+    if ($mnt.Count) { $d.Add(('its container mounts {0} volume(s), SI mounts none' -f $mnt.Count)) }
     if ((& $s (& $p $h0 @('name'))) -ne (& $s (& $p $wcs @('name')))) { $d.Add('its container''s name differs') }
     $hi = & $s (& $p $h0 @('image')); $wi = & $s (& $p $wcs @('image'))
     $repo = { param($i) ("$i" -replace '(@sha256:[0-9a-f]{64}|:[A-Za-z0-9._-]+)$', '').ToLowerInvariant() }
@@ -335,7 +391,7 @@ function Compare-SISupportQueryContainers {
     $hcmd = @(@(& $p $h0 @('command')) | Where-Object { $null -ne $_ -and "$_" -ne '' })
     if (-not ($InheritedCommandOk -and -not $hcmd.Count) -and (($hcmd -join ' ') -cne (@(& $p $wcs @('command')) -join ' '))) { $d.Add('its command is not the fixed one') }
     if (@(@(& $p $h0 @('args')) | Where-Object { $_ }).Count) { $d.Add('it carries arguments') }
-    $he = @{}; foreach ($e in @(@(& $p $h0 @('env')) | Where-Object { $_ })) { $he[[string](& $p $e @('name'))] = $e }
+    $he = @{}; foreach ($e in @(@(& $p $h0 @('env')) | Where-Object { $_ -and -not (Test-SISupportQueryTrustLayerEntry $_ -Kind env -Accept $AcceptTrustLayer) })) { $he[[string](& $p $e @('name'))] = $e }
     $we = @{}; foreach ($e in @(& $p $wcs @('env'))) { $we[[string](& $p $e @('name'))] = [string](& $p $e @('value')) }
     foreach ($k in @($we.Keys | Sort-Object)) {
         if (-not $he.ContainsKey($k)) { $d.Add(('the env {0} is missing' -f $k)); continue }
@@ -363,7 +419,7 @@ function Compare-SISupportQueryExecutions {
         (internal), with a plain start and with an override.
     #>
     param([object[]]$Executions = @(), [Parameter(Mandatory)]$Body, [AllowNull()]$Since = $null, [AllowEmptyString()][string]$LastName = '',
-          [switch]$JobCommandFixed)
+          [switch]$JobCommandFixed, [bool]$AcceptTrustLayer = $false)
     $out = New-Object System.Collections.Generic.List[object]
     $t = { param($x) $v = [string](Get-SISupportQueryProp $x @('properties', 'startTime')); $d = [datetime]::MinValue; if ([datetime]::TryParse($v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { $d } else { $null } }
     $all = @($Executions | Where-Object { $_ } | Sort-Object { $(& $t $_) } -Descending)
@@ -380,7 +436,7 @@ function Compare-SISupportQueryExecutions {
         $n = [string](Get-SISupportQueryProp $x @('name'))
         if ($sinceUtc -and $xt -and $xt -le $sinceUtc) { continue }
         if ($LastName -and $n -eq $LastName) { continue }
-        $why = @(Compare-SISupportQueryContainers -Template (Get-SISupportQueryProp $x @('properties', 'template')) -Want $wantT -ImageRepoOnly -InheritedCommandOk:$JobCommandFixed)
+        $why = @(Compare-SISupportQueryContainers -Template (Get-SISupportQueryProp $x @('properties', 'template')) -Want $wantT -ImageRepoOnly -InheritedCommandOk:$JobCommandFixed -AcceptTrustLayer $AcceptTrustLayer)
         if ($why.Count) { $out.Add([pscustomobject]@{ Name = $n; What = ($why -join ', ') }) }
     }
     $newest = if ($all.Count) { $all[0] } else { $null }
@@ -411,7 +467,7 @@ function Set-SISupportQueryIdentity {
         $cid = [string](Get-SISupportQueryProp $mi @('properties', 'clientId')); $pid_ = [string](Get-SISupportQueryProp $mi @('properties', 'principalId'))
         if (-not $cid -or -not $pid_) { return (& $no ('the identity {0} has no client / principal id yet' -f $c.Identity)) }
         [pscustomobject]@{ Ok = $true; Made = $made; Id = [string](Get-SISupportQueryProp $mi @('id')); ClientId = $cid; PrincipalId = $pid_; Problem = '' }
-    } catch { & $no ('the identity {0} could not be made or read ({1})' -f $c.Identity, $_.Exception.Message) }
+    } catch { & $no ('the identity {0} could not be made or read ({1})' -f $c.Identity, $(if ("$($_.Exception.Message)" -match 'HTTP (\d{3})') { 'HTTP ' + $Matches[1] } else { 'an unexpected error ({0})' -f $_.Exception.GetType().Name })) }
 }
 
 function Find-SISupportQueryRegistry {
@@ -444,7 +500,14 @@ function Invoke-SISupportQueryConverge {
           [AllowEmptyString()][string]$RecordedSupportPrincipalId = '', [AllowEmptyString()][string]$WorkloadProfileName = '',
           [AllowEmptyString()][string]$LastExecutionName = '', [AllowEmptyString()][string]$LastExecutionUtc = '',
           [switch]$ExpectJob,
-          [switch]$SkipJob, [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep)
+          [switch]$SkipJob, [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep,
+          # #1639: the customer CA layer's state as Azure says it this run (Get-SISupportQueryTrustLayerState; $null = not known)
+          $TrustLayer = $null)
+    if ($null -eq $TrustLayer) { $TrustLayer = @{ Accept = $false; Unknown = $true; Sha256 = '' } }
+    $tlAccept = [bool]($TrustLayer.Accept -or $TrustLayer.Unknown)
+    # what is said about an error: its HTTP status only, else its type -- never its text or a body (Invardia 2026-12-11)
+    # (SI's own messages -- 'the ...', no HTTP answer in them -- are said as they are)
+    $safe = { param($er) $em = "$($er.Exception.Message)"; if ($em -match 'HTTP (\d{3})|\b(4\d\d|5\d\d)\b') { 'HTTP ' + $(if ($Matches[1]) { $Matches[1] } else { $Matches[2] }) } elseif ($em -cmatch '^the [a-z]' -and $em.Length -le 300 -and $em -notmatch '(?i)response|body|value') { ($em -replace '\s+', ' ').Trim() } else { 'an unexpected error ({0})' -f $er.Exception.GetType().Name } }
     $c = $script:SISupportQuery
     if (-not $Sleep) { $Sleep = { param($s) if ($s -gt 0) { Start-Sleep -Seconds $s } } }
     $lines = New-Object System.Collections.Generic.List[object]
@@ -476,7 +539,7 @@ function Invoke-SISupportQueryConverge {
             $m = "$($_.Exception.Message)" -replace '\s+', ' '
             if ($m -match '(?i)AuthorizationFailed|403|does not have authorization|condition') {
                 & $say 'warn' ('support query: {0} -- NOT given: the updater''s role-assignment condition does not cover it yet (Invardia gives that once through the Support app with this release). The job is still made and refuses every request until then.' -f $what)
-            } else { & $say 'warn' ('support query: {0} -- NOT given ({1}); the next update tries again' -f $what, $m) }
+            } else { & $say 'warn' ('support query: {0} -- NOT given ({1}); the next update tries again' -f $what, (& $safe $_)) }
             'refused'
         }
     }
@@ -490,12 +553,12 @@ function Invoke-SISupportQueryConverge {
                 ([string](Get-SISupportQueryProp $a @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $c.Roles.Sender) -and
                 ([string](Get-SISupportQueryProp $a @('properties', 'scope'))).TrimEnd('/') -ieq $qScope)) { return }
             try { $null = & $Arm 'DELETE' $aPath $null }
-            catch { $res.Soft = $true; & $say 'warn' ('support query: support level none -- the Sender right SI gave {0} on the queue {1} could not be removed ({2}): the updater''s condition does not cover it yet; Invardia gives that once through the Support app' -f $sp, $c.Queue, ("$($_.Exception.Message)" -replace '\s+', ' ')); return }
+            catch { $res.Soft = $true; & $say 'warn' ('support query: support level none -- the Sender right SI gave {0} on the queue {1} could not be removed ({2}): the updater''s condition does not cover it yet; Invardia gives that once through the Support app' -f $sp, $c.Queue, (& $safe $_)); return }
             $gone = $false
             for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) { $x = $null; try { $x = & $Arm 'GET' $aPath $null } catch { $x = 'unknown' }; if (-not $x) { $gone = $true; break }; if ($i -lt $Tries) { & $Sleep $WaitSeconds } }
             if ($gone) { & $say 'info' ('support query: support level none -- the "Storage Queue Data Message Sender" SI gave {0} on the queue {1} was removed, and read back' -f $sp, $c.Queue) }
             else { $res.Soft = $true; & $say 'warn' ('support query: the Sender right of {0} on the queue {1} was removed but still reads back -- the next update checks again' -f $sp, $c.Queue) }
-        } catch { $res.Soft = $true; & $say 'warn' ('support query: the Sender right of {0} on the queue {1} was not checked ({2}) -- the next update tries again' -f $sp, $c.Queue, ("$($_.Exception.Message)" -replace '\s+', ' ')) }
+        } catch { $res.Soft = $true; & $say 'warn' ('support query: the Sender right of {0} on the queue {1} was not checked ({2}) -- the next update tries again' -f $sp, $c.Queue, (& $safe $_)) }
     }
     try {
         if (-not $StorageAccount.Trim()) { return (& $fail 'the install names no storage account') }
@@ -547,9 +610,21 @@ function Invoke-SISupportQueryConverge {
         $envList = Get-SISupportQueryJobEnv -ClientId $mi.ClientId -Server $Server -Database $Database -StorageAccount $StorageAccount.Trim()
         $body = Get-SISupportQueryJobBody -Location $Location -EnvironmentId $EnvironmentId -Image $Image -RegistryServer $RegistryServer -IdentityId $mi.Id -StorageAccount $StorageAccount.Trim() -Env $envList -WorkloadProfileName $WorkloadProfileName
         $existing = $null; $jobRead = $false
-        try { $existing = & $Arm 'GET' $jPath $null; $jobRead = $true } catch { & $say 'info' ('support query: the job could not be read ({0}) -- not compared this run' -f ("$($_.Exception.Message)" -replace '\s+', ' ')) }
+        try { $existing = & $Arm 'GET' $jPath $null; $jobRead = $true } catch { & $say 'info' ('support query: the job could not be read ({0}) -- not compared this run' -f (& $safe $_)) }
+        # #1639: the layer's value read back (listSecrets -- never printed, compared by SHA-256 only) when the job carries it
+        $sqVals = @{}
+        if ($existing -and @(@(Get-SISupportQueryProp $existing @('properties', 'configuration', 'secrets')) | Where-Object { $_ -and [string](Get-SISupportQueryProp $_ @('name')) -ceq 'customer-trust-ca' }).Count) {
+            try { $ls = & $Arm 'POST' ('{0}/providers/Microsoft.App/jobs/{1}/listSecrets?api-version={2}' -f $rg, $c.Job, $c.JobsApi) $null; foreach ($v in @(Get-SISupportQueryProp $ls @('value'))) { if ($v) { $sqVals[[string](Get-SISupportQueryProp $v @('name'))] = $v } } }
+            catch { $sqVals = $null }
+        }
+        # S1: the layer on the job with its value not read back this run = its state is not known: kept, never a difference
+        $sqHasLayer = $existing -and @(@(Get-SISupportQueryProp $existing @('properties', 'configuration', 'secrets')) | Where-Object { $_ -and (Test-SISupportQueryTrustLayerEntry $_ -Kind secret -Accept $true) }).Count
+        $sqUnread = $sqHasLayer -and ($null -eq $sqVals -or -not $sqVals.ContainsKey('customer-trust-ca') -or -not [string](Get-SISupportQueryProp $sqVals['customer-trust-ca'] @('value')))
+        if ($null -eq $sqVals) { $sqVals = @{} }
+        if ($sqUnread -and $TrustLayer.Accept) { $TrustLayer = @{ Accept = $false; Unknown = $true; Sha256 = '' } }
+        if ($sqHasLayer -and $TrustLayer.Unknown) { & $say 'info' 'support query: the customer CA layer''s state is not known this run -- the layer on the job is kept as it is' }
         if ($existing) {
-            foreach ($x in @(Compare-SISupportQueryJob -Job $existing -Body $body -ImageRepoOnly)) { $drift.Add(('the job: {0}' -f $x)) }
+            foreach ($x in @(Compare-SISupportQueryJob -Job $existing -Body $body -ImageRepoOnly -TrustLayer $TrustLayer -SecretValues $sqVals)) { $drift.Add(('the job: {0}' -f $x)) }
             try {
                 # EVERY page of the list (its nextLink, on ARM's own host only), at most $c.ExecutionPages pages
                 $exs = New-Object System.Collections.Generic.List[object]
@@ -567,13 +642,13 @@ function Invoke-SISupportQueryConverge {
                 }
                 $jobCmd = @(Get-SISupportQueryProp (@(Get-SISupportQueryProp $existing @('properties', 'template', 'containers')) | Where-Object { $_ } | Select-Object -First 1) @('command')) -join ' '
                 $fixedCmd = @(Get-SISupportQueryProp (@(Get-SISupportQueryProp $body @('properties', 'template', 'containers'))[0]) @('command')) -join ' '
-                $ce = Compare-SISupportQueryExecutions -Executions $exs.ToArray() -Body $body -Since $(if ($LastExecutionUtc) { $LastExecutionUtc } else { $null }) -LastName $LastExecutionName -JobCommandFixed:($jobCmd -ceq $fixedCmd)
+                $ce = Compare-SISupportQueryExecutions -Executions $exs.ToArray() -Body $body -Since $(if ($LastExecutionUtc) { $LastExecutionUtc } else { $null }) -LastName $LastExecutionName -JobCommandFixed:($jobCmd -ceq $fixedCmd) -AcceptTrustLayer $tlAccept
                 foreach ($x in @($ce.Items)) { $drift.Add(('the execution {0}: {1}' -f $x.Name, $x.What)) }
                 if ($ce.Gap) { $drift.Add(('executions between the last check ({0}, {1}) and the oldest one listed were not listed -- they could not be compared' -f $LastExecutionName, $LastExecutionUtc)) }
                 if ($next) { $drift.Add(('the executions list has more than {0} pages -- the ones after them could not be compared' -f $c.ExecutionPages)) }
                 $res.LastName = $ce.NewestName; $res.LastUtc = $ce.NewestUtc
                 $res.Compared = $jobRead
-            } catch { & $say 'info' ('support query: the job''s executions could not be read ({0}) -- not compared this run' -f ("$($_.Exception.Message)" -replace '\s+', ' ')) }
+            } catch { & $say 'info' ('support query: the job''s executions could not be read ({0}) -- not compared this run' -f (& $safe $_)) }
             foreach ($x in $drift) { & $say 'warn' ('support query: {0} differs from what SecurityInsight writes -- changed by another principal (a jobs/write right such as the engine identity''s){1}' -f $x, $(if ($SkipJob) { '' } else { '; written back now' })) }
         } elseif ($jobRead -and $ExpectJob) {
             # SI made it before (a drift record exists) and it is not there: removed outside SecurityInsight
@@ -582,12 +657,23 @@ function Invoke-SISupportQueryConverge {
             & $say 'warn' ('support query: {0} was removed outside SecurityInsight (a jobs/write right such as the engine identity''s){1}' -f $c.Job, $(if ($SkipJob) { '' } else { ' -- made again now' }))
         }
         if ($SkipJob) { & $say 'info' ('support query: {0} waits for the release''s image -- written by the next run' -f $c.Job); return (& $done $(if ($res.Soft -or $drift.Count) { 'partial' } else { 'ok' })) }
+        # #1639: the job's whole PUT keeps the customer CA layer -- an accepted one whose value is the vault's bundle, or (state
+        # not known this run) the one there as it is. Its value not read back = the job is NOT written this run (a whole PUT
+        # without it would strip it): a transient failure changes nothing.
+        $sqCarried = $false
+        if ($sqHasLayer -and $sqUnread) {
+            & $say 'info' ('support query: {0} is not written this run -- the value of its customer CA layer could not be read back, and a write would take it off' -f $c.Job)
+            return (& $done $(if ($res.Soft -or $drift.Count) { 'partial' } else { 'ok' }))
+        }
+        if ($tlAccept -and $existing -and -not @($drift | Where-Object { $_ -match 'customer CA certificate' }).Count) {
+            $sqCarried = [bool](Copy-SICustomerTrustLayer -From $existing -To $body -SecretValues $sqVals).Carried
+        }
         $null = & $Arm 'PUT' $jPath $body
         $why = @()
         for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) {
             $j = $null; try { $j = & $Arm 'GET' $jPath $null } catch { $j = $null }
             $ps = [string](Get-SISupportQueryProp $j @('properties', 'provisioningState'))
-            $why = @(Compare-SISupportQueryJob -Job $j -Body $body)
+            $why = @(Compare-SISupportQueryJob -Job $j -Body $body -TrustLayer $(if ($sqCarried) { $TrustLayer } else { $null }) -SecretValues $sqVals)
             if ($ps -and $ps -ne 'Succeeded') { $why = @($why) + ('its change has not finished ({0})' -f $ps) }
             if (-not $why.Count) { break }
             if ($i -lt $Tries) { & $Sleep $WaitSeconds }
@@ -597,5 +683,5 @@ function Invoke-SISupportQueryConverge {
         if (-not $existing -and -not $ExpectJob) { $res.Compared = $false }
         & $say 'info' ('support query: {0} is started by its queue {1} as {2} only (run limit {3} s, the release''s image), read back in full' -f $c.Job, $c.Queue, $c.Identity, $c.ReplicaTimeout)
         & $done $(if ($res.Soft -or $drift.Count) { 'partial' } else { 'ok' })
-    } catch { & $fail ('not done ({0})' -f $_.Exception.Message) }
+    } catch { & $fail ('not done ({0})' -f (& $safe $_)) }
 }

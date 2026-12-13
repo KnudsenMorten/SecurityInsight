@@ -213,6 +213,13 @@ $plan = if ($Tagging) {
         $jobsList = @()
         try { $jobsList = @(Get-SIContainerAppJobList -ResourceGroupName $jobsRg -SubscriptionId $sub) } catch { Write-Host ('  the jobs of resource group {0} could not be read ({1}) -- Container Apps Jobs Contributor is not checked here' -f $jobsRg, (Get-SIGrantShortError $_)) -ForegroundColor Yellow }
         @(Get-SIEngineJobsGrant -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $sub, $jobsRg) -Jobs $jobsList)
+        # #1672 (owner decision 3ef43d9b): the same right PER ENGINE-OWN JOB too (stable names, read back; never caj-si-updater,
+        # caj-si-support-query or a job that runs as another identity). The resource-group-wide row above stays until the
+        # owner's design for the updater / tagging starts is in -- Invardia's Support app removes it after the per-job read-back.
+        if ($principal -and @($jobsList).Count) {
+            . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-EngineJobGrants.ps1'))
+            @((Get-SIEngineJobGrantPlan -Jobs $jobsList -PrincipalId ([string]$principal)).Rows)
+        }
     }
 }
 if ($AllowSchemaCreate) {
@@ -252,9 +259,12 @@ foreach ($g in @($plan | Where-Object { $_.Kind -eq 'AzureRole' })) {
         if ((Get-SIGrantRefusalOutcome -Message ([string]$_.Exception.Message) -Scope $g.Scope -OwnScopes $ownScopes) -ne 'not-known') { throw }
         $notKnown = Get-SIGrantShortError $_
     }
+    # #1672: a row with a stable AssignmentName is put under that name (a second run puts the same one)
+    $raArgs = @{ ObjectId = $principal; Scope = $g.Scope; RoleDefinitionName = $g.Role; PrincipalType = 'ServicePrincipal' }
+    if ($g.PSObject.Properties['AssignmentName'] -and "$($g.AssignmentName)".Trim()) { $raArgs.AssignmentName = "$($g.AssignmentName)".Trim() }
     $state = if ($have.Count) { 'present' } elseif ($Apply) {
         try {
-            New-SIRoleAssignment -ObjectId $principal -Scope $g.Scope -RoleDefinitionName $g.Role -PrincipalType ServicePrincipal -ErrorAction Stop | Out-Null
+            New-SIRoleAssignment @raArgs -ErrorAction Stop | Out-Null
             # SI #1268: a grant marked ReadBack is read back from the scope (a few tries: ARM takes a write up async)
             if ($g.PSObject.Properties['ReadBack'] -and $g.ReadBack) {
                 $back = $false

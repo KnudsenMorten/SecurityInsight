@@ -152,14 +152,21 @@ function Get-SIUpdaterInvardiaCodeDecision {
               - LOWER than the running version while the jobs run a release of a pre-release WAVE (-AppliedWave, CR3 #657) and
                 the manifest is the ring's own (no wave)                -> keep it: an install is never moved back by the end
                 of a wave; it follows its ring again once the ring reaches its version;
+              - LOWER than the running version (else the last applied one) and the SIGNED manifest carries no
+                "rollback": true                                    -> REFUSED (Refused, Code si-upd-0809; #1677, ROLLBACK-MARK-1);
               - otherwise                                           -> roll it.
     #>
     # -Recorded (#1406): the release the install RECORDS as installed (the si-installed tag, written only at the END of an
     # update). The jobs on a version the record does not reach = an update to it was stopped part-way (live 2026-11-26: jobs on
     # 3.1.51, the record on 3.1.43.5, the steps after the roll never ran) -- the update is FINISHED now, never "already runs".
     param([Parameter(Mandatory)]$Result, [AllowEmptyString()][string]$Deployed, [long]$AppliedSequence = -1, [AllowEmptyString()][string]$AppliedWave = '',
-          [AllowEmptyString()][AllowNull()][string]$Recorded = '')
-    $no = { param($why, $applied = $false, $hold = '') [pscustomobject]@{ Act = $false; Applied = $applied; Hold = $hold; Reason = $why } }
+          [AllowEmptyString()][AllowNull()][string]$Recorded = '',
+          # #1677: the version this updater last applied (state.code.appliedVersion) -- compared only when the jobs' version is unknown
+          [AllowEmptyString()][AllowNull()][string]$AppliedVersion = '',
+          # #1677: the jobs' image-tag version alone (never via the record) and the version a signed rollback came from
+          # (state.code.rolledBackFrom) -- together the only proof that a higher record is stale
+          [AllowEmptyString()][AllowNull()][string]$TagVersion = '', [AllowEmptyString()][AllowNull()][string]$RolledBackFrom = '')
+    $no ={ param($why, $applied = $false, $hold = '') [pscustomobject]@{ Act = $false; Applied = $applied; Hold = $hold; Reason = $why } }
     if ($Result.Action -notin @('update', 'current')) { return (& $no $Result.Reason) }
     $v = [string]$Result.Version
     if ($Deployed -and (Compare-SIInvardiaVersion $v $Deployed) -eq 0) {
@@ -197,7 +204,80 @@ function Get-SIUpdaterInvardiaCodeDecision {
     if ("$AppliedWave".Trim() -and -not $mWave -and $Deployed -and (Compare-SIInvardiaVersion $v $Deployed) -lt 0) {
         return (& $no ("this install keeps {0} from the pre-release wave '{1}': ring {2} names {3}, and an install is never moved back -- it follows its ring again once the ring reaches {0}" -f $Deployed, "$AppliedWave".Trim(), $Result.Ring, $v))
     }
-    [pscustomobject]@{ Act = $true; Applied = $false; Hold = ''; Reason = $(if ($Deployed -and (Compare-SIInvardiaVersion $v $Deployed) -lt 0) { "the vendor rolls back to $v (sequence $($Result.Sequence))" } else { $Result.Reason }) }
+    # framework UPDATE-1.2 / ROLLBACK-MARK-1 (#1677): an OLDER version is installed ONLY when the SIGNED manifest carries
+    # "rollback": true -- a higher sequence alone is never a rollback. Compared with the HIGHEST of what the jobs run, the
+    # version this updater last applied and the release the install records (si-installed); none of them known = nothing is
+    # installed (fail closed: a hold with the reason, asked again on the next run).
+    # FAIL SAFE: the record (and the jobs' version read from it) is set aside ONLY when it is proven stale -- a SIGNED rollback
+    # was applied from exactly that record (-RolledBackFrom, written with appliedVersion in the same save) AND the jobs' image
+    # tags (-TagVersion, never read via the record) run the applied release. Any other mismatch keeps the highest: a forward
+    # release is then refused visibly (si-upd-0809), never an install moved down.
+    $appNum = ConvertTo-SIUpdaterVersionText $AppliedVersion; $recNum = ConvertTo-SIUpdaterVersionText $Recorded
+    $depNum = ConvertTo-SIUpdaterVersionText $Deployed; $tagNum = ConvertTo-SIUpdaterVersionText $TagVersion; $rbNum = ConvertTo-SIUpdaterVersionText $RolledBackFrom
+    $vers = @($Deployed, $AppliedVersion, $Recorded, $TagVersion)
+    if ($appNum -and $AppliedSequence -ge 0 -and $recNum -and $rbNum -and $tagNum -and
+        (Compare-SIInvardiaVersion $rbNum $recNum) -eq 0 -and (Compare-SIInvardiaVersion $tagNum $appNum) -eq 0) {
+        $vers = @($(if ($depNum -and (Compare-SIInvardiaVersion $depNum $recNum) -ne 0) { $Deployed }), $AppliedVersion, $TagVersion)
+    }
+    $from = Get-SIUpdaterHighestVersion -Versions $vers
+    if (-not $from) {
+        $h = "HELD: Invardia names {0} (sequence {1}), but the version this install runs could not be read (the jobs, the last applied release and the install's record) -- nothing is installed until it can be read; the next run checks again" -f $v, $Result.Sequence
+        return [pscustomobject]@{ Act = $false; Applied = $false; Hold = $h; Reason = $h; Unknown = $true }
+    }
+    $older = ((Compare-SIInvardiaVersion $v $from) -lt 0)
+    if ($older -and -not (Test-SIUpdaterSignedRollbackMark -Manifest $Result.Manifest)) {
+        return [pscustomobject]@{ Act = $false; Applied = $false; Hold = ''; Refused = $true; Code = 'si-upd-0809'
+                                  Reason = ("Invardia names {0} (sequence {1}), older than the {2} this install runs, and its signed manifest does not mark it as a rollback -- the install stays on {2}" -f $v, $Result.Sequence, $from) }
+    }
+    # RolledBackFrom (#1677): a signed rollback's from-version, recorded with the applied release when the roll succeeds
+    [pscustomobject]@{ Act = $true; Applied = $false; Hold = ''; RolledBackFrom = $(if ($older) { $from } else { '' }); Reason = $(if ($older) { "the vendor rolls back to $v (sequence $($Result.Sequence), signed rollback)" } else { $Result.Reason }) }
+}
+
+function Test-SIUpdaterSignedRollbackMark {
+    <#
+        PURE. #1677 (framework ROLLBACK-MARK-1): does the VERIFIED manifest -Manifest (decoded from the signed bytes:
+        Request-SIInvardiaManifest's Result.Manifest, or the Community route's manifest built from the verified entry) carry
+        "rollback": true? Only a JSON boolean true counts -- "true", 1, a missing field or $null = no mark. Never read from the
+        answer's unsigned fields or from a local setting.
+    #>
+    param([AllowNull()]$Manifest)
+    if ($null -eq $Manifest) { return $false }
+    # the key is exactly "rollback" (case-sensitive): "Rollback" / "ROLLBACK" are other fields and never a mark
+    $p = $null; $found = $false
+    if ($Manifest -is [System.Collections.IDictionary]) {
+        foreach ($k in @($Manifest.Keys)) { if ([string]::Equals([string]$k, 'rollback', [StringComparison]::Ordinal)) { $p = $Manifest[$k]; $found = $true; break } }
+    } else {
+        foreach ($pp in @($Manifest.PSObject.Properties)) { if ([string]::Equals($pp.Name, 'rollback', [StringComparison]::Ordinal)) { $p = $pp.Value; $found = $true; break } }
+    }
+    if (-not $found) { return $false }
+    (($p -is [bool]) -and $p)
+}
+
+function Get-SIUpdaterUnknownHoldCount {
+    <# PURE. #1677: the number of this version-unknown hold in a row -- the count in the run before's hold ('HELD (check N in a
+       row): ...') plus one; 1 when the run before held for anything else or not at all. #>
+    param([AllowNull()][AllowEmptyString()][string]$PreviousHold)
+    $m = [regex]::Match("$PreviousHold", '^HELD \(check ([0-9]{1,6}) in a row\): .*the version this install runs could not be read')
+    if ($m.Success) { [int]$m.Groups[1].Value + 1 } else { 1 }
+}
+
+function ConvertTo-SIUpdaterVersionText {
+    <# PURE. #1677: the numeric release a version text names ('3.1.90', 'v3.1.90', '3.1.90-dev' -> '3.1.90'); '' when it names
+       none. A suffix never makes a version read LOWER than its number. #>
+    param([AllowNull()][AllowEmptyString()][string]$Version)
+    $m = [regex]::Match("$Version".Trim(), '^v?([0-9]{1,12}(?:\.[0-9]{1,12}){1,5})(?![0-9.])')
+    if ($m.Success) { $m.Groups[1].Value } else { '' }
+}
+
+function Get-SIUpdaterHighestVersion {
+    <# PURE. #1677: the highest of -Versions that names a release (ConvertTo-SIUpdaterVersionText); '' when none does. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Versions)
+    $best = ''
+    foreach ($x in @($Versions)) {
+        $n = ConvertTo-SIUpdaterVersionText ([string]$x)
+        if ($n -and (-not $best -or (Compare-SIInvardiaVersion $n $best) -gt 0)) { $best = $n }
+    }
+    $best
 }
 
 function Resolve-SIUpdaterInvardiaRing {
@@ -636,7 +716,11 @@ function Invoke-SIUpdaterFromInvardia {
         # ---- 3. code ----
         $code = $null; $siNow = $null; $runs = $Deployed; $dec = $null; $roll = $null; $relCommit = ''; $imageOnly = $false; $imageOnlyRan = $false
         if ($Blocked -contains 'engine-image') { Write-UpdLog 'code: the customer blocks engine-image updates -- not asked' }
-        else { $code = & $ask 'code' }
+        else {
+            # #1677: the hold of the run before (cleared by the check below), for the count of version-unknown holds in a row
+            $prevCodeHold = [string]$state.code.hold
+            $code = & $ask 'code'
+        }
         if ($imgCheck -and -not $code) { & $icIdle (Get-SIImageCheckCandidate -Result $null).Line; return 0 }
         # framework UPDATE-NOW: a FORCED update installs the signal's version from this ring's signed manifest ONLY -- a
         # manifest that was not read, or that serves another version, installs nothing (said; the forced run reports it)
@@ -651,7 +735,10 @@ function Invoke-SIUpdaterFromInvardia {
             if ($fWhy) { $global:SI_UpdaterForce.Refused = $fWhy; Write-UpdLog ('code: forced update -- {0}' -f $fWhy); & $save; return 0 }
         }
         if ($code) {
-            $dec = Get-SIUpdaterInvardiaCodeDecision -Result $code -Deployed $Deployed -AppliedSequence $state.code.appliedSequence -AppliedWave ([string]$state.code.appliedWave) -Recorded ([string]$global:SI_UpdaterRecordedVersion)
+            $dec = Get-SIUpdaterInvardiaCodeDecision -Result $code -Deployed $Deployed -AppliedSequence $state.code.appliedSequence -AppliedWave ([string]$state.code.appliedWave) -Recorded ([string]$global:SI_UpdaterRecordedVersion) -AppliedVersion ([string]$state.code.appliedVersion) `
+                       -TagVersion ([string]$global:SI_UpdaterTagVersion) -RolledBackFrom ([string]$state.code.rolledBackFrom)
+            # #1677: a signed rollback's from-version goes into the state with the applied release (same save)
+            $rbArg = @{}; if ($dec.PSObject.Properties['RolledBackFrom'] -and "$($dec.RolledBackFrom)".Trim()) { $rbArg['RolledBackFrom'] = [string]$dec.RolledBackFrom }
             if ($imgCheck) {
                 # #1344: only an image-only release of what runs goes on -- a code release stays on the nightly update
                 $cand = Get-SIImageCheckCandidate -Result $code -Decision $dec -Deployed "$Deployed" -Ring $ringPick.Ring
@@ -671,8 +758,25 @@ function Invoke-SIUpdaterFromInvardia {
                 Write-UpdLog ('WARNING: code: ' + $dec.Reason); $state.lastError = "code: $($dec.Reason)"; & $fail 'record' ([string]$dec.Reason)
             } elseif ("$($state.code.resumeVersion)".Trim() -and -not $dec.Act) { $state.code.resumeVersion = ''; $state.code.resumeTries = '' }
             if ($dec.Hold) { $state.code.hold = $dec.Hold }
+            if ($dec.PSObject.Properties['Unknown'] -and $dec.Unknown) {
+                # #1677 (fail closed): the version this install runs is unknown -- counted per run in the hold itself; from the
+                # 3rd run in a row it is a FAILURE on the run report (si-upd-0810), never a quiet wait
+                $nUnknown = Get-SIUpdaterUnknownHoldCount -PreviousHold "$prevCodeHold"
+                $state.code.hold = ('HELD (check {0} in a row): {1}' -f $nUnknown, ([string]$dec.Hold -replace '^HELD: ', ''))
+                $dec.Reason = $state.code.hold
+                if ($nUnknown -ge 3) {
+                    $state.lastError = "code: $($state.code.hold)"
+                    if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step 'manifest' -Text ([string]$state.code.hold) -Code 'si-upd-0810' }
+                }
+            }
             if ($dec.Applied) { Set-SIInvardiaUpdateApplied -State $state -Result $code -NowUtc $now }
-            Write-UpdLog ("code: {0}" -f $dec.Reason)
+            if ($dec.PSObject.Properties['Refused'] -and $dec.Refused) {
+                # #1677 (ROLLBACK-MARK-1): an older version without the signed rollback mark -- stay put and report: one line, one
+                # run-report failure with its code; nothing downloaded, rolled or recorded as applied, no retry in this run
+                $state.code.lastAction = 'refused'; $state.code.lastReason = [string]$dec.Reason; $state.lastError = "code: $($dec.Reason)"
+                Write-UpdLog ("code REFUSED: {0} -- nothing was changed" -f $dec.Reason)
+                if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step 'manifest' -Text ([string]$dec.Reason) -Code ([string]$dec.Code) }
+            } else { Write-UpdLog ("code: {0}" -f $dec.Reason) }
             & $track 'open' $code $dec
             # #1493 (live 2026-11-28: an update reported "failed" while the install's run was going): a pipeline run that is
             # going decides FIRST -- before the download and the check of the package, so nothing that can fail runs while the
@@ -732,7 +836,7 @@ function Invoke-SIUpdaterFromInvardia {
                 # updater job): it runs already -- counted as applied, nothing is built or rolled twice
                 $recorded = if ($pre.Environment -and $pre.Environment.Record) { "$($pre.Environment.Record.Version)".Trim() } else { '' }
                 if ($recorded -and $recorded -eq "$($code.Version)") {
-                    Set-SIInvardiaUpdateApplied -State $state -Result $code -NowUtc $now
+                    Set-SIInvardiaUpdateApplied -State $state -Result $code -NowUtc $now @rbArg
                     $global:SI_UpdaterEngineVersion = "$($code.Version)".Trim()
                     Write-UpdLog ("code: {0} is recorded as installed on this environment (a manual deploy of this release) -- nothing to roll" -f $code.Version)
                     & $track 'current' ("{0} is installed already" -f $code.Version)
@@ -756,7 +860,7 @@ function Invoke-SIUpdaterFromInvardia {
                     $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'ImageOnlyUpdate' -Value (ConvertTo-SIUpdaterImageOnlyValue -Result $ioRes -Version "$($code.Version)" -From "$Deployed")
                 }
                 if ([int]$ioRes.Code -eq 0) {
-                    Set-SIInvardiaUpdateApplied -State $state -Result $code -NowUtc $now; $siNow = $si; $runs = $code.Version
+                    Set-SIInvardiaUpdateApplied -State $state -Result $code -NowUtc $now @rbArg; $siNow = $si; $runs = $code.Version
                     $global:SI_UpdaterEngineVersion = "$($code.Version)".Trim()
                     & $track 'applied' $code.Version
                     if ("$($ioRes.Result)" -ne 'done') { $state.lastError = ("code: image-only update {0}: {1}" -f $code.Version, $ioRes.Why) }
@@ -863,7 +967,7 @@ function Invoke-SIUpdaterFromInvardia {
                     & $saveResult
                 }
                 elseif ($roll.Code -eq 0) {
-                    Set-SIInvardiaUpdateApplied -State $state -Result $code -NowUtc $now; $siNow = $si; $runs = $code.Version
+                    Set-SIInvardiaUpdateApplied -State $state -Result $code -NowUtc $now @rbArg; $siNow = $si; $runs = $code.Version
                     # the engine version this install runs from now on -- reported by THIS run, not only from the next one
                     $global:SI_UpdaterEngineVersion = "$($code.Version)".Trim()
                     & $track 'applied' $code.Version
@@ -981,10 +1085,23 @@ function Invoke-SIUpdaterFromInvardia {
 
         # ---- 4. templates: a newer pack, through the gate with the code the jobs run ----
         if ($tpl -and $tpl.Action -eq 'update' -and (& $templatesGo)) {
-            $installed = ''; try { $installed = Read-SIUpdaterInstalledPack -Store $Store } catch { $installed = '' }
-            if ($installed -and (Compare-SIInvardiaVersion $tpl.Version $installed) -eq 0) {
+            $installed = ''; $packRead = $true; $packErr = ''
+            try { $installed = [string](Read-SIUpdaterInstalledPack -Store $Store) } catch { $packRead = $false; $packErr = $_.Exception.Message }
+            # #1677: the pack to compare with is the one the install has (an admin's local rollback included); the one this
+            # updater last applied only when the install names none
+            $tplFrom = if (ConvertTo-SIUpdaterVersionText $installed) { ConvertTo-SIUpdaterVersionText $installed } else { ConvertTo-SIUpdaterVersionText ([string]$state.templates.appliedVersion) }
+            if (-not $packRead) {
+                # #1677 (fail closed): the installed pack could not be read -- this run stages no pack; the next run checks again
+                Write-UpdLog ("templates: the installed template pack could not be read ({0}) -- no pack is staged this run; the next run checks again" -f $packErr)
+            } elseif ($installed -and (Compare-SIInvardiaVersion $tpl.Version $installed) -eq 0) {
                 Set-SIInvardiaUpdateApplied -State $state -Result $tpl -NowUtc $now
                 Write-UpdLog ("templates: pack {0} is installed already" -f $installed)
+            } elseif ($tplFrom -and (Compare-SIInvardiaVersion $tpl.Version $tplFrom) -lt 0 -and -not (Test-SIUpdaterSignedRollbackMark -Manifest $tpl.Manifest)) {
+                # #1677 (ROLLBACK-MARK-1): an older pack only with the signed rollback mark -- stay put and report, nothing staged
+                $why = "Invardia names template pack {0} (sequence {1}), older than the {2} this install has, and its signed manifest does not mark it as a rollback -- the install keeps {2}" -f $tpl.Version, $tpl.Sequence, $tplFrom
+                $state.templates.lastAction = 'refused'; $state.templates.lastReason = $why; $state.lastError = "templates: $why"
+                Write-UpdLog ("templates REFUSED: {0} -- nothing was changed" -f $why)
+                if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step 'template-pack' -Text $why -Code 'si-upd-0809' }
             } else {
                 $f = Save-SIInvardiaUpdateFile -Result $tpl -OutDir $Work -Seams $s
                 if (-not $f.Ok) { $state.templates.lastAction = 'refused'; $state.templates.lastReason = $f.Reason; $state.lastError = "templates: $($f.Reason)"; Write-UpdLog ("templates REFUSED: {0}" -f $f.Reason); & $fail 'template-pack' ("templates REFUSED: {0}" -f $f.Reason); $rc = 1 }

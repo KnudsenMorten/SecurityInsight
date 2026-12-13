@@ -93,6 +93,7 @@
             @if (cat.Name == SI.Management.Web.Pages.Admin.Settings.IndexModel.LicenceCategory)
             {
                 <partial name="_LicenceUpdates" model="Model" />
+                <partial name="_CustomerTrust" />
             }
             @foreach (var c in cat.Common) { await Card(cat, c); }
             @if (cat.Advanced.Count > 0)

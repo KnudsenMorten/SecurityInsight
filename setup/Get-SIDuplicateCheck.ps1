@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SecurityInsight Pro -- READ-ONLY: the duplicate check (REQUIREMENTS #1365, #693 (6) / (9)) on one install: the findings and
@@ -20,8 +19,11 @@
 .EXAMPLE
     . .\Connect-InvardiaSupport.ps1 -Environment <install handle> -NoGraph -Production -Reason 'SI: read-only -- duplicate check'
     .\setup\Get-SIDuplicateCheck.ps1 -Server <sql server>.database.windows.net -Database <pro database> -PassThru
+
+.LINK
+    https://invardia.com/docs/si/scripts/Get-SIDuplicateCheck/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$Server,
     [string]$Database,
@@ -34,6 +36,11 @@ param(
     [string]$Reason = 'SI: read-only -- duplicate findings / tasks not merged (#1365)',
     [switch]$PassThru
 )
+#Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Get-SIDuplicateCheck' -Quiet:([bool]$Invoke -or $MyInvocation.InvocationName -eq '.')
+try {
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::Combine($PSScriptRoot, '..')
@@ -92,3 +99,4 @@ foreach ($r in @($res.Rules)) {
 }
 Write-Host ('Total: {0}' -f $res.Total)
 if ($PassThru) { $res }
+} finally { Stop-SIScriptRun -Run $siRun }

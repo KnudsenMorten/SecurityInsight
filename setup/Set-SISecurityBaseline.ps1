@@ -53,7 +53,7 @@
 .LINK
     https://invardia.com/docs/si/scripts/Set-SISecurityBaseline/
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     # the install's resource group (where its jobs are)
     [string]$ResourceGroup,
@@ -79,6 +79,11 @@ param(
     [scriptblock]$Arm, [scriptblock]$Sql, [scriptblock]$Graph,
     [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }
 )
+# framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
+$siRun = Start-SIScriptRun -Script 'Set-SISecurityBaseline' -Quiet:([bool]$Arm)
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+try {
 
 $ErrorActionPreference = 'Stop'
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
@@ -291,3 +296,4 @@ if (@($record.applied).Count) {
     foreach ($l in @($obs.Lines)) { Write-SIBaselineLine ('   ' + $l) 'Red' }
 } else { Write-SIBaselineLine 'nothing was changed -- no rollback record was written.' 'DarkGray' }
 [pscustomobject]@{ Mode = 'apply'; Shape = $shape; Plan = $plan; JobsRole = $jr; RecordPath = $(if (@($record.applied).Count) { $recPath } else { $null }); Results = $results.ToArray(); Observation = $obs }
+} finally { Stop-SIScriptRun -Run $siRun }

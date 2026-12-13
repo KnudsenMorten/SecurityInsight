@@ -13,6 +13,23 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.91 — Sign in once when installing, and tighter control of who starts SecurityInsight's jobs
+
+### New
+- **Sign in once when installing.** When you install from the installation page, the sign-in you made there is used for the whole install. SecurityInsight keeps it only in memory and removes it when the installer ends.
+- **Your company's CA certificate on private installations.** A private installation whose network inspects encrypted traffic can trust your company's own CA certificate, set up with one command and removed the same way.
+- **Security review pack in the web app.** Help, Licence and Get Started link the security review pack, so your security team can review SecurityInsight before you install it.
+- **Documentation for every script you run.** Seventeen more scripts you run at an installation have their own documentation page, a preview mode (-WhatIf) and a transcript.
+
+### Fixes
+- **Support access changes only when the portal says so:** an answer that leaves the access level out no longer changes it.
+- **Support sessions are matched to the session you approved** in the Invardia portal.
+- **Fewer status messages to Invardia:** at most one extra status message every 15 minutes, and the end of a run is never lost.
+
+### Security
+- **SecurityInsight's own processing gets the right to start each of its own jobs, one job at a time**, and any change made to the update job outside SecurityInsight is reported.
+- **Changes to Azure Container Apps use a current API version** only.
+
 ## v3.1.90 — Pick people by name everywhere, and steadier runs on the largest installations
 
 ### New

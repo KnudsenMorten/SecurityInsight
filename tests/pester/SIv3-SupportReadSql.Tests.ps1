@@ -306,6 +306,39 @@ Describe 'on real SQL: the deploy, then the read identity' {
         [System.Data.SqlClient.SqlConnection]::ClearAllPools()
         try { Invoke-On 'master' ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}]; END; IF SUSER_ID(N'id-si-support-read') IS NOT NULL DROP LOGIN [id-si-support-read]; IF SUSER_ID(N'probe_engine') IS NOT NULL DROP LOGIN [probe_engine];" -f $script:DbName) } catch { }
     }
+    It 'ON REAL SQL (A-M2): the wake state''s DENY check -- held with the engine grants; a role, schema or right that could lift it is named' -Skip:(-not $script:HasSql) {
+        . (Join-Path $script:Root 'setup\_shared\SI-UpdaterWakeSetup.ps1')
+        $q = Get-SIUpdaterWakeDenySql -EngineClientId $script:EngCid
+        @(Test-SIUpdaterWakeDenies -Rows @(& { $rr = Invoke-On $script:DbName $q -Rows; $rr })) | Should -BeNullOrEmpty
+        try {
+            Invoke-On $script:DbName 'ALTER ROLE db_ddladmin ADD MEMBER [probe_engine];'
+            @(Test-SIUpdaterWakeDenies -Rows @(& { $rr = Invoke-On $script:DbName $q -Rows; $rr })) -join ';' | Should -Match 'could lift the DENY: member of db_ddladmin'
+        } finally { Invoke-On $script:DbName 'ALTER ROLE db_ddladmin DROP MEMBER [probe_engine];' }
+        try {
+            Invoke-On $script:DbName 'GRANT ALTER ON SCHEMA::cfg TO si_engine;'
+            @(Test-SIUpdaterWakeDenies -Rows @(& { $rr = Invoke-On $script:DbName $q -Rows; $rr })) -join ';' | Should -Match 'holds ALTER on schema cfg'
+        } finally { Invoke-On $script:DbName 'REVOKE ALTER ON SCHEMA::cfg FROM si_engine;' }
+        try {
+            Invoke-On $script:DbName "EXEC (N'CREATE PROCEDURE cfg.ProbeWakeWrite AS UPDATE cfg.UpdaterWakeState SET Value = N''x'''); GRANT EXECUTE ON OBJECT::cfg.ProbeWakeWrite TO si_engine;"
+            @(Test-SIUpdaterWakeDenies -Rows @(& { $rr = Invoke-On $script:DbName $q -Rows; $rr })) -join ';' | Should -Match 'may run cfg\.ProbeWakeWrite'
+        } finally { Invoke-On $script:DbName "IF OBJECT_ID(N'cfg.ProbeWakeWrite') IS NOT NULL DROP PROCEDURE cfg.ProbeWakeWrite;" }
+        # L-c: the trigger that keeps the engine off the updater's own cfg.InstallState rows must be there and on
+        try {
+            Invoke-On $script:DbName 'DISABLE TRIGGER cfg.TR_InstallState_UpdaterRows ON cfg.InstallState;'
+            @(Test-SIUpdaterWakeDenies -Rows @(& { $rr = Invoke-On $script:DbName $q -Rows; $rr })) -join ';' | Should -Match 'TR_InstallState_UpdaterRows is missing or disabled'
+        } finally { Invoke-On $script:DbName 'ENABLE TRIGGER cfg.TR_InstallState_UpdaterRows ON cfg.InstallState;' }
+        @(Test-SIUpdaterWakeDenies -Rows @(& { $rr = Invoke-On $script:DbName $q -Rows; $rr })) | Should -BeNullOrEmpty -Because 'back as the engine grants leave it'
+    }
+    It 'ON REAL SQL (L-a): a table an earlier 3.1.91 build made (the short name list) takes the new names after the schema runs again -- additive, repeatable' -Skip:(-not $script:HasSql) {
+        Invoke-On $script:DbName "DELETE FROM cfg.UpdaterWakeState WHERE Name IN (N'UpdaterRelease', N'EngineJobGrants'); IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Names') ALTER TABLE cfg.UpdaterWakeState DROP CONSTRAINT CK_UpdaterWakeState_Names; ALTER TABLE cfg.UpdaterWakeState DROP CONSTRAINT CK_UpdaterWakeState_Name; ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions'));"
+        { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'UpdaterRelease', N'x', N'probe')" } | Should -Throw
+        $all = Split-SIProSchemaBatches -Sql ([IO.File]::ReadAllText((Join-Path $script:Root 'sql\si-pro-settings.sql'))) -Split 'blank'
+        $mig = @($all | Where-Object { $_ -match 'NOCHECK CONSTRAINT CK_UpdaterWakeState_Name|ADD CONSTRAINT CK_UpdaterWakeState_Names' })
+        $mig.Count | Should -Be 2
+        foreach ($round in 1, 2) { foreach ($b in $mig) { Invoke-On $script:DbName $b } }
+        Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'UpdaterRelease', N'x', N'probe'); DELETE FROM cfg.UpdaterWakeState WHERE Name = N'UpdaterRelease';"
+        { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'SomethingElse', N'x', N'probe')" } | Should -Throw -Because 'the full list still holds'
+    }
     It 'the runner''s SQL Server takes ledger tables (2022 or later)' -Skip:(-not $script:HasSql) {
         $script:Ver | Should -BeGreaterOrEqual 16 -Because 'append-only ledger tables need SQL Server 2022 -- else the proof runs on the test VM'
     }

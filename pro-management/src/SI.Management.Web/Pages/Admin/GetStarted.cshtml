@@ -16,6 +16,8 @@
    Save & next. Done is checked from the data on every visit (GetStarted/GetStartedGuide.cs holds the steps). *@
 <div class="gs-wiz">
     <h1>Get Started</h1>
+    @* SECURITY-PACK-1: the security review pack, for the customer's security team *@
+    <p class="hint" data-security-pack><a href="@SI.Management.Web.Links.ProductLinks.SecurityPackUrl" target="_blank" rel="noopener">@SI.Management.Web.Links.ProductLinks.SecurityPackText</a></p>
 
     <section class="gs-progress" aria-label="Progress" data-getstarted data-done="@r.Done" data-total="@r.Total" data-open-required="@r.OpenRequired">
         <div class="gs-count"><span data-gs-count>@Fmt.Int(r.Done) of @Fmt.Int(r.Total) steps done</span><span>@Fmt.Pct(r.Percent)</span></div>

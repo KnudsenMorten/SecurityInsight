@@ -353,6 +353,9 @@ function Invoke-SISupportHttp {
     $out
 }
 
+# ACA-WRITE-API-1: THE check of every SI ARM chokepoint lives in its own file, loaded here unconditionally
+. (Join-Path $PSScriptRoot 'SI-AcaWriteApi.ps1')
+
 function Invoke-SIRestMethod {
     <#
         #548: the drop-in for Invoke-RestMethod that setup's own Graph / ARM calls use (-Method, -Uri, -Headers with the
@@ -367,6 +370,9 @@ function Invoke-SIRestMethod {
     $aud = if ($host_ -eq 'graph.microsoft.com') { 'Graph' } elseif ($host_ -match '^management\.(azure\.com|core\.windows\.net)$') { 'Arm' } elseif ($host_ -eq 'api.loganalytics.io') { 'LaQuery' } elseif ($host_ -eq 'outlook.office365.com') { 'Exchange' } else { 'Other' }
     # this function is published GLOBALLY: a caller that never loaded this file (a script run on its own, a test with its
     # own fakes) has no routing helpers -- and then no support session either: plain Invoke-RestMethod
+    # ACA-WRITE-API-1: a write of a Container Apps job / app below 2025-01-01 is refused before the call
+    # (published globally with this function below, so it is there wherever this function is called from)
+    if ($aud -eq 'Arm') { $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy } }
     if ((Test-Path -LiteralPath 'Function:\Test-SISupportRequestRoute') -and (Test-SISupportRequestRoute -Audience $aud)) {
         $b = $Body
         if ($null -ne $b -and -not ($b -is [string]) -and -not ($b -is [byte[]])) { $b = ConvertTo-Json -InputObject $b -Depth 30 -Compress }
@@ -388,6 +394,8 @@ function Invoke-SIRestMethod {
 }
 # published globally: a product script the install runs (in this process) finds it even when it loaded only part of the layer
 Set-Item -Path 'function:global:Invoke-SIRestMethod' -Value ${function:Invoke-SIRestMethod}
+# ... and so is its ACA-WRITE-API-1 check (the global Invoke-SIRestMethod must find it wherever it is called from)
+Set-Item -Path 'function:global:Test-SIAcaWriteApiVersion' -Value ${function:Test-SIAcaWriteApiVersion}
 
 # =====================================================================================================================
 #  The wrapper map, shared state
@@ -708,6 +716,8 @@ function Invoke-SIAzRestRequest {
         [scriptblock]$OnRetry
     )
     $refreshed = $false; $force = $false; $regTried = $false
+    # ACA-WRITE-API-1: a write of a Container Apps job / app below 2025-01-01 is refused BEFORE the call (no retry, no token)
+    if ($Audience -eq 'Arm') { $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy } }
     # #548: inside an Invardia support session every call SecurityInsight makes as the support app goes through Invardia's
     # RECORDING wrapper (Invoke-InvardiaSupportRequest: the customer's audit log, fail-closed) -- never a raw token + HTTP.
     # Every body and every answer goes through the wrapper: a binary body is sent unchanged, a binary answer (a download)
@@ -2181,6 +2191,9 @@ function Invoke-SIAzRestMethodRest {
     $body = if ($Payload) { $Payload } else { $null }
     # #564: a POST action with no body sends '{}' (an empty JSON body was refused with HTTP 415)
     if ($Method.ToUpperInvariant() -eq 'POST' -and $null -eq $body) { $body = '{}' }
+    # ACA-WRITE-API-1: never throws on an HTTP status, so a refused write answers like ARM's own refusal (400) -- not sent
+    $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $uri
+    if ($acaWhy) { return [pscustomobject]@{ StatusCode = 400; Content = (ConvertTo-Json -Compress -InputObject @{ error = @{ code = 'ApiVersionTooOld'; message = $acaWhy } }); Headers = @{}; Method = $Method.ToUpperInvariant() } }
     # #548: inside an Invardia support session through the recording wrapper, never a raw token
     if (Test-SISupportRequestRoute -Audience Arm) { $r = Invoke-SISupportHttp -Method $Method -Uri $uri -Body $body -ContentType 'application/json' -Audience Arm }
     else {

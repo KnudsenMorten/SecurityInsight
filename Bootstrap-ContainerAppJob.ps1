@@ -1685,6 +1685,19 @@ if ($orch.Mode -eq 'flow' -and @($Engines) -contains 'flow') {
     } catch { Write-Warning ('the pipeline runner''s schedule was not checked ({0}) -- setup goes on; the next update checks it.' -f $_.Exception.Message) }
 }
 
+# #1672 (owner decision 3ef43d9b, framework RIGHTS-1): the engine identity's "Container Apps Jobs Contributor" as ONE assignment
+# PER ENGINE-OWN JOB -- now, after every job is made (stable names, read back; setup\_shared\SI-EngineJobGrants.ps1). Never on
+# caj-si-updater, caj-si-support-query or a job that runs as another identity. The resource-group-wide grant above stays until
+# the owner's design for the updater / tagging starts is in (Invardia's Support app removes it once per install after the
+# per-job ones read back). Only with -GrantIdentityRoles and jobs that sign in with the managed identity. Never fails setup.
+if ($GrantIdentityRoles -and $authMode -eq 'ManagedIdentity') {
+    try {
+        . (Join-Path $PSScriptRoot 'setup\_shared\SI-EngineJobGrants.ps1')
+        $ejArm = { param([string]$Method, [string]$Path, $Body) if ($Method -eq 'GET') { Invoke-SIArm -Path $Path -AllowNotFound } else { Invoke-SIArm -Method $Method -Path $Path -Body $Body } }
+        $ej = Invoke-SIEngineJobGrants -Arm $ejArm -SubscriptionId $subId -ResourceGroup $ResourceGroupName -Apply
+        foreach ($l in @($ej.Lines)) { if ($l.Level -eq 'warn') { Write-Warning $l.Text } else { Write-Host ('       {0}' -f $l.Text) } }
+    } catch { Write-Warning ('the engine''s per-job rights were not checked ({0}) -- setup goes on; the next update makes them.' -f $_.Exception.Message) }
+}
 # SECURITY BASELINE (setup\_shared\SI-SecurityBaseline.ps1; ON by default since 2026-10-31, SI_SECURITY_BASELINE_NEW_INSTALL=0
 # turns it off): the registry's admin user -- a password that can replace the image every job runs -- is turned off when
 # every job and app pulls as its managed identity, and read back. ONLY for a registry THIS run created: running setup again

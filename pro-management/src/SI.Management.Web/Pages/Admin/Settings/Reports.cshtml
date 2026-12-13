@@ -4,7 +4,9 @@
 @{
     ViewData["Title"] = "Reports and alerts";
     var g = Model.Grid;
-    var exemption = Model.Lines.FirstOrDefault(l => !RecipientGrid.IsColumn(l.Entry));
+    // the mails whose recipients are set elsewhere (no column of the grid): the exemption mails, and #1639 the customer CA
+    // certificate's alert (the Safety-check alert's recipients)
+    var readOnlyLines = Model.Lines.Where(l => !RecipientGrid.IsColumn(l.Entry)).ToList();
     var row = 0;
 }
 <h1>Reports and alerts</h1>
@@ -64,9 +66,9 @@ else
             @if (Model.CanEdit) { <button type="submit" data-grid-save>@(Model.Confirmed is null ? "Save and confirm the list" : "Save")</button> }
         </form>
     }
-    @if (exemption is not null)
+    @foreach (var ro in readOnlyLines)
     {
-        <p class="hint" data-entry-readonly="@exemption.Entry.Id"><strong>@exemption.Entry.Title</strong> go to @exemption.Entry.RecipientsText -- set on <a href="@exemption.Entry.ConfigurePath">Domain roles</a>, not here.</p>
+        <p class="hint" data-entry-readonly="@ro.Entry.Id"><strong>@ro.Entry.Title</strong> go to @ro.Entry.RecipientsText -- set on <a href="@ro.Entry.ConfigurePath">@(ro.Entry.ConfigurePath.StartsWith("/Admin/DomainRoles", StringComparison.Ordinal) ? "Domain roles" : "Settings")</a>, not here.</p>
     }
     @if (Model.CanEdit)
     {

@@ -1,0 +1,20 @@
+{
+  "schema": "invardia.support-signing-keys/1",
+  "keys": [
+    {
+      "purpose": "support-query",
+      "kid": "https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-support-query/706a3bb817ff4e999efb7822fbb00c96",
+      "pem": "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA3qFUyP3wLxeG0FGt0COn\nd8gppXnPGwF7lYZoSbUJF4z/1ccGUWXdkdBpdBp4QzCkOJ1vGA3nlg7O5lrcYvDo\n0KcUGKXOtoTsu5tSSHYiiEdO0bMlGOi4zhNQazGk9koYth43yVOPpw636lsf4zar\nL2XSmxt4IL/DQfVGo2dYi23f17/D0sBk7x3eegpjbhBXmHNL5tZ6hzHlUKQ3vnay\nv0XiLi39pZJC8RlFjrQr/PBFcRTs+JKF9kR4IGDuvDGn+nbSWInEKvBzweSb436K\nmoGvUz0vQBsasbdKX2qMeA3p/lJCxkNRBcAEvD9Of36aqE8URoGistq7NaR0rG9u\nifoZ+b19YKrrBW/TnjwgASGfNLUjSIduvs75ynsDNK4imfYedHitHn+A5jFy2PJn\npCkh3Fh9IpOe9tpSxPhhhNdStMZ8871pB69/ZfDSCUV+DnIYaSc1q+Gmvy3T6Pnj\nYE1xjg9yptHMSOGc+TS+rtLpxj1CTgbI43ES9JOiE8MFAgMBAAE=\n-----END PUBLIC KEY-----\n"
+    },
+    {
+      "purpose": "support-change",
+      "kid": "https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-support-change/55b7485086a34f5f90c17f9206188ce4",
+      "pem": "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA2az/Cznn+3FiiOVVh3Dn\no3WEamd9QtCrVnTmun0SACyzKtlBtFKsfIwjMqOq5q5OjqaATEVG2zQR2ENQCIK4\n6rbZplhdx4XRY08NElJDeWDy4k1xFJ9uvkSW9l1YQM+U+yW2o6IPOA8ncHUVGewR\nSCjo55Ix3IZXK5jCP6E5Uv73QX8wm7+qGAooND5RjCmz7+/3O/JYf90ti+5lDEsl\nj09IhNWHl5/Yldp5u7tc5Atc6EWTbiPnGZnWyE79lIh1x4lrLN9nG/U6rJeWSna4\n7YTVIbjgEZiga1tDd4f74QtfpoBxtdz8D2XATU4YZqMHm77Z1W/Oy8Zq3Li2EeXK\nRBKufjBl+UV55K5E9NwhHve3ezHVO+M2ZhyhulL9+kfPdor1I46o3yJkJCae5c0x\nYMHMZfHsOtk8RlbDOJgThq8mweO0N/bhIvL+oqMZ8lSkAjoix5Atho9b2EhiGJAC\nnzyNIB7iOfnTDYIFuDmqNep7Ta+JgNgh9YQRJexbi0A5AgMBAAE=\n-----END PUBLIC KEY-----\n"
+    },
+    {
+      "purpose": "update",
+      "kid": "https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-updates/9ccfd5de333445f99ea35dda40df9aad",
+      "pem": "-----BEGIN PUBLIC KEY-----\nMIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAtLDrlMq1et3H3vIomcjo\nkhFXfkkyaYVT2F+BByLGk8Pa7lrN7xd+53AbJ3keqv0ZZSQG/V0rKFxbt5b0m7YT\nNKbBUXvsgLLFQQbouDu+Am+8blzNBjIyDKoQKYKYaYfCbL3Tjdil7RD5pFNV6Qt3\nwW54jzhPEmyArr2xRjVUOg2WYQe9CpD/pd6+ww9dFlGQwtT/VJvLs0xcXsJkitfx\ne5tJ7PV8BUKoDpXJQNl6j2M6iqILxAujBxFB3/fGHEfooDJGWu1jkqp2mW2yXots\n/3ZtKUlnAmwANQNAsVWAxLq+8bLy6b3VTIvMMWw9JyZubBhU8OriW3OBKK6O2k5C\nV/+O5b0zf/TaQSr64Mq2VPtKkzY1weiFRlwDzEfq+aiLzr+HWx1tB43QEISNoBkr\ndhC+G9wjCQRgWSoINWbnL++2HOnwdivT9GRaJ38Mng9gqPdrPFfrv6t2ZIn6g5X9\nGOz/ua1Fi0WyfRJ1ICzzQgiivB0bBdlUtxfV89b0TXwIT9JynV7VYS9uv5H56IXp\ncuDaWzIueq6bVlWqk6p+cEMviDKMdaME3JW/Q+qNBCF1Q+cCAGl269KtFWQt2aLU\n2f50JkwW8h5slY1I05PXbJaX26n+Zu9pdrq+us3la8D1v/V9ehsR2s6Xj4cKZRZA\nURd5ut42R8h7EIe7K17KeZECAwEAAQ==\n-----END PUBLIC KEY-----\n"
+    }
+  ]
+}

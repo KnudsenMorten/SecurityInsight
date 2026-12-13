@@ -40,6 +40,8 @@
 # Microsoft.App/containerApps/authConfigs: the token store kept in blob storage WITH A MANAGED IDENTITY (azureBlobStorage.
 # blobContainerUri + managedIdentityResourceId) is in the preview api-versions only (2024-10-02-preview on); the GA
 # 2024-03-01 / 2025-01-01 / 2025-07-01 document only the SAS-URL form, which SecurityInsight never uses. A parameter.
+# limit-ok (framework ACA-WRITE-API-1, decided 3.1.91): out of scope -- authConfigs is a SUB-resource of the app (never the
+# job or app resource itself, so no scale rule's identity is read or written here) and this form exists only in preview
 $script:SIBuiltInAuthApi            = '2024-10-02-preview'
 $script:SIBuiltInAuthStorageApi     = '2023-05-01'   # Microsoft.Storage (the account + its blob containers)
 $script:SIBuiltInAuthRoleApi        = '2022-04-01'   # Microsoft.Authorization/roleAssignments

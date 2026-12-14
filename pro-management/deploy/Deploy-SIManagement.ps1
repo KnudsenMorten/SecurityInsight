@@ -497,7 +497,9 @@ function New-Settings($Identity, [switch]$Web) {
 }
 # WEBAPP-ONDEMAND-1: 24 x 7 (min 1) unless the install chose on demand (min 0 + an HTTP scale rule); a given choice is recorded as
 # the tag invardia-webapp-alwayson so every update keeps it (an existing app's replicas are the update's step 8d)
-$webMin = if ($WebAppAlwaysOn -eq 'false') { 0 } else { 1 }
+# WEBAPP-ONDEMAND-1: 'true' = 1, 'false' = 0, '' = the product's default (on demand since 3.1.93) -- the updater's one rule
+if (-not (Get-Command -Name Resolve-SIWebAppAlwaysOn -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'setup\_shared\SI-JobSizing.ps1') }
+$webMin = [int](Resolve-SIWebAppAlwaysOn -Setting $WebAppAlwaysOn).MinReplicas
 $webTags = if ($WebAppAlwaysOn) { @{ 'invardia-webapp-alwayson' = $WebAppAlwaysOn } } else { @{} }
 $webApp = Set-ContainerApp -Name $AppName -FullImage ('{0}/{1}' -f $loginServer, $image) -Identity $webId -Settings (New-Settings $webId -Web) -Sticky -Cpu $Cpu -Memory $Memory -MinReplicas $webMin -Tags $webTags
 $fqdn = Get-AppFqdn $webApp $AppName

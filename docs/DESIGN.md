@@ -6312,11 +6312,31 @@ heartbeat's `Sizing` block (SI-HeartbeatFields.ps1) sends it behind its switch, 
 app's 24 x 7 choice in ONE PATCH with every tag plus the override / pin, reads it back every 10 s for up to 15 minutes, and
 records it (cfg.InstallState 'SizingSupport'); `-Unpin` removes the tag so the next update returns to the rule.
 
-**Web app background work** (before the on-demand default, WEBAPP-ONDEMAND-1): the web app still runs the management
-summary scheduler (5 min), the Get Started reminder (15 min), the support grant sweep (30 min since #1510; the heartbeat and
-the grant job sweep too), the guest lookup (6 h) and the key ring rotation retry; the sign-in front keeps its keys in memory
-and requires exactly one replica. These must move into jobs before a web app goes on demand by default -- the default stays
-24 x 7 (`$script:SIWebAppAlwaysOnDefault`).
+**Web app on demand by default (3.1.93, WEBAPP-ONDEMAND-1)**: `$script:SIWebAppAlwaysOnDefault = $false` -- min replicas 0
+plus the HTTP rule `http-on-demand`, max replicas kept; an install whose setting or tag `invardia-webapp-alwayson` says true
+keeps 24 x 7. The background work in the web app (point 3; the allow-list in `tests\pester\SIv3-WebOnDemand.Tests.ps1`):
+the management summary scheduler and the Waiting for you reminder must run without a visitor -- the heartbeat job wakes the
+app at EACH due send time (`engine\_shared\SI-WebAppWake.ps1`: one anonymous GET of `/healthz`, which with the built-in
+sign-in on is answered 401 / 302 by the platform's sign-in INSIDE the starting replica; once per due time, hourly after a
+failed answer, never when nothing is due, never for a 24 x 7 app; si-flow-1222 when it fails) and both make their first
+pass 20 s after start; the access carry-over, the key ring start / rotation, the guest lookup (also at each Admin save),
+the support grant sweep (the heartbeat and the grant job revoke too) and the first-sign-in record only matter while the app
+runs. The MCP endpoint is its own app (`ca-si-mcp`), not the web app. A cold start shows no error page: Container Apps
+holds the first request until a replica runs, so the app never sees it (no "starting" page is needed). Every install,
+update and smoke check allows 90 s for a host's first request plus a retry (point 6); after the built-in sign-in is set,
+after the switch, and on a resumed install, the latest revision's replicas are waited for, a revision at 0 being fine
+(point 7). Porting the two mail schedulers to the engine's mail job is a later item. The wake reads the report schedules
+with an ADDED right, si_engine SELECT on cfg.MgmtReport (`engine.sql.mgmtReportRead` in `setup\_shared\si-identity-rights.json`,
+pending the owner's decision on the 3.1.93 rights list); the table holds the recipients' mail addresses, so the follow-up is a
+narrower grant: a view with only the report id and its next due time. Until the grant is applied to an install, the wake
+runs for the daily reminder only there. No mail is lost: "answered" is not "sent" -- an item still due an hour after its wake
+(a report: its period claimed AND its mail in cfg.ReportMail; a claim whose compose or queue fails is given back, so the next
+pass sends it) is woken again, at most 4 wakes an hour apart, then si-flow-1222 is said once and the next visit sends it; a
+failed first pass in the app is tried again after 60 s. The reminder is woken for only while one waits: the app writes the
+audit row `getstarted.reminder.state` (waiting / none / off) when the state changes and when it stops, and the heartbeat also
+counts the guard holds the engine makes. The wake is the tick's LAST part (after the outbox and the sign-in methods, which
+leave it 4 minutes). The idle proof (`webAppIdleHours24h`) reads 24 WHOLE hours of `Replicas` (PT1H, Minimum), the window
+ending at the last full hour; an hour without a data point is no reading for that hour, only an explicit 0 counts as idle.
 
 ### 9a. No PowerShell modules: the module-free runtime
 

@@ -100,7 +100,7 @@
 .PARAMETER WebApp
     Install the web app ($true, the default; -WebApp $false = no web app).
 .PARAMETER WebAppAlwaysOn
-    The web app runs around the clock ($true, today's default) or starts on demand ($false: no replica while nobody uses it;
+    The web app runs around the clock ($true) or starts on demand ($false, the default: no replica while nobody uses it;
     the first page after a quiet time takes a little longer). Framework WEBAPP-ONDEMAND-1; every update keeps the choice.
 .PARAMETER WebAppAccess
     external (default: from the internet behind Entra sign-in) or internal (from your network only).

@@ -26,6 +26,8 @@ $ErrorActionPreference = 'Continue'
 try { Set-StrictMode -Off } catch { }
 # #1510: when the tick started (each part's time budget is counted from it)
 $script:SITickStartedUtc = [datetime]::UtcNow
+# WEBAPP-ONDEMAND-1: what the tick keeps for the web app's wake, its last part (a cold start allows 90 s, twice)
+$script:WakeReserveMinutes = 4
 $here = $PSScriptRoot
 $siRoot = Split-Path -Parent (Split-Path -Parent $here)
 $say = { param([string]$Level, [string]$Message) Write-Host ('[{0}] {1}' -f $Level, $Message) -ForegroundColor $(if ($Level -eq 'WARN') { 'Yellow' } else { 'Gray' }) }
@@ -274,16 +276,32 @@ try {
 # from starting. A part that cannot be loaded or fails is said and the tick ends well. Until the update removed the old job
 # caj-si-signin-methods both may run: the fill's claim row (cfg.InstallState 'SignInMethodsFill') lets only one read at a time.
 # SI_TICK_SIGNIN_METHODS = off on the job: the tick sends the heartbeat only.
+# (the parts below say "skip" by leaving this block; the web app's wake runs after it either way)
+& {
 try {
     $sm = Join-Path $siRoot 'engine/signin-methods/Invoke-SISignInMethods.ps1'
-    if (-not (Test-Path -LiteralPath $sm)) { exit 0 }
+    if (-not (Test-Path -LiteralPath $sm)) { return }
     if (-not (Get-Command -Name Get-SITickPartBudget -ErrorAction SilentlyContinue)) { $cc = Join-Path $siRoot 'container/_shared/SI-ContainerConfig.ps1'; if (Test-Path -LiteralPath $cc) { . $cc } }
-    if ("$([Environment]::GetEnvironmentVariable('SI_TICK_SIGNIN_METHODS'))".Trim() -match '^(?i)(0|off|false|no)$') { exit 0 }
+    if ("$([Environment]::GetEnvironmentVariable('SI_TICK_SIGNIN_METHODS'))".Trim() -match '^(?i)(0|off|false|no)$') { return }
     $bud = Get-SITickPartBudget -StartedUtc $script:SITickStartedUtc -NowUtc ([datetime]::UtcNow)
-    if ($bud.Minutes -lt 1) { & $say 'INFO' ('sign-in methods (part of the tick): not read this tick -- {0}' -f $bud.Why); exit 0 }
+    # WEBAPP-ONDEMAND-1: the web app's wake runs after this part -- it keeps WakeReserveMinutes of the tick (a cold start: 90 s, twice)
+    $bud = [pscustomobject]@{ Minutes = [int]$bud.Minutes - [int]$script:WakeReserveMinutes; Why = $(if ([int]$bud.Minutes -gt [int]$script:WakeReserveMinutes) { $bud.Why } else { 'the rest of the tick is kept for the web app''s wake' }) }
+    if ($bud.Minutes -lt 1) { & $say 'INFO' ('sign-in methods (part of the tick): not read this tick -- {0}' -f $bud.Why); return }
     $global:SI_TickSignInBudgetMinutes = [int]$bud.Minutes
     & $say 'STEP' ('the tick''s second part: the users'' sign-in methods (at most {0} min)' -f [int]$bud.Minutes)
     & $sm
 } catch { & $say 'INFO' ('sign-in methods (part of the tick): not run this tick ({0})' -f $_.Exception.Message) }
+}
+# WEBAPP-ONDEMAND-1 THE WEB APP'S WAKE FOR DUE MAIL -- LAST on every regular tick (after the outbox and the sign-in methods): when a management report's or the Waiting for you
+# reminder's send time fell due and is not sent yet, ONE anonymous GET of the on-demand web app's /healthz starts it (its
+# schedulers queue the mail); once per due time, hourly after a failed answer, never when nothing is due, never for a web app
+# that runs 24 x 7 (engine\_shared\SI-WebAppWake.ps1). A failed wake is said (si-flow-1222). Never fails the job.
+try {
+    if (-not (Get-Command -Name Invoke-SIWebAppWake -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-WebAppWake.ps1') }
+    if (-not (Get-Command -Name Get-SIPerfSampleTargets -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-PerfSample.ps1') }
+    $wk = Invoke-SIWebAppWake -Invoke $proInvoke
+    if ($wk.Status -notin @('nothing-due', 'no-database')) { & $say $(if ($wk.Status -in @('failed', 'no-address', 'error')) { 'WARN' } else { 'INFO' }) $wk.Line }
+} catch { & $say 'INFO' ('web app wake: not checked this time ({0})' -f $_.Exception.Message) }
+
 # never a failed execution: a heartbeat that did not go out is said, and the next tick tries again
 exit 0

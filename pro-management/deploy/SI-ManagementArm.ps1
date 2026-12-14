@@ -311,12 +311,17 @@ function Test-SIManagementAnonymousRefusedAnswer {
 function Invoke-SIManagementAnonymousProbe {
     <# One anonymous GET of -Url WITHOUT following a redirect: @{ StatusCode (0 = no answer); Location }. Test seam:
        $global:SI_ManagementProbe { param($Url) } returns that shape. #>
+    # WEBAPP-ONDEMAND-1 point 6: an on-demand app (min replicas 0) answers its first request only once a replica started --
+    # the FIRST request to a host allows a cold start (Get-SIManagementProbeTimeoutSec: 90 s); once the host answered, 20 s.
+    # The callers ask again on no answer (Test-SIManagementAnonymousRefused: several tries), so the first call has its retry.
     param([Parameter(Mandatory)][string]$Url, [ValidateSet('GET', 'POST')][string]$Method = 'GET')
     $seam = Get-Variable -Scope Global -Name SI_ManagementProbe -ValueOnly -ErrorAction Ignore
     if ($seam -is [scriptblock]) { return (& $seam $Url $Method) }
     $resp = $null
+    $hostKey = ''; try { $hostKey = ([Uri]$Url).Host.ToLowerInvariant() } catch { $hostKey = '' }
     try {
-        $req = [System.Net.HttpWebRequest]::Create($Url); $req.Method = $Method; $req.AllowAutoRedirect = $false; $req.Timeout = 20000
+        $req = [System.Net.HttpWebRequest]::Create($Url); $req.Method = $Method; $req.AllowAutoRedirect = $false; $req.Timeout = 1000 * (Get-SIManagementProbeTimeoutSec -HostName $hostKey)
+        $req.ReadWriteTimeout = $req.Timeout
         if ($Method -eq 'POST') {
             # what an MCP client sends first, without any credential: the server must answer 401 before it reads it
             $req.ContentType = 'application/json'; $req.Accept = 'application/json, text/event-stream'
@@ -325,9 +330,22 @@ function Invoke-SIManagementAnonymousProbe {
             $rs = $req.GetRequestStream(); try { $rs.Write($bytes, 0, $bytes.Length) } finally { $rs.Close() }
         }
         try { $resp = $req.GetResponse() } catch { $we = $_.Exception; while ($we -and -not ($we -is [System.Net.WebException])) { $we = $we.InnerException }; if ($we -and $we.Response) { $resp = $we.Response } else { throw } }
+        if ($hostKey -and [int]$resp.StatusCode -gt 0 -and [int]$resp.StatusCode -lt 500) { $script:SIManagementProbeAnswered[$hostKey] = $true }
         [pscustomobject]@{ StatusCode = [int]$resp.StatusCode; Location = [string]$resp.Headers['Location'] }
     } catch { [pscustomobject]@{ StatusCode = 0; Location = '' } }
     finally { if ($resp) { try { $resp.Close() } catch { } } }
+}
+
+# WEBAPP-ONDEMAND-1 point 6: the hosts that answered in this session (their next request needs no cold-start time)
+if ($null -eq $script:SIManagementProbeAnswered) { $script:SIManagementProbeAnswered = @{} }
+$script:SIManagementProbeColdStartSec = 90
+$script:SIManagementProbeWarmSec = 20
+
+function Get-SIManagementProbeTimeoutSec {
+    <# PURE but for the session's list of hosts that answered: 90 s for a host's first request (a cold start), else 20 s. #>
+    param([AllowEmptyString()][string]$HostName = '')
+    if ($HostName -and $script:SIManagementProbeAnswered.ContainsKey($HostName.ToLowerInvariant())) { return [int]$script:SIManagementProbeWarmSec }
+    [int]$script:SIManagementProbeColdStartSec
 }
 
 function Test-SIManagementAnonymousRefused {

@@ -195,6 +195,9 @@ Write-Host ('  ' + $line)
 # THE RECORD: the local file and a short line in the install (cfg.InstallState 'SizingSupport')
 $rec = New-SICutoverRecord -Script 'Set-SISizing' -Environment $Environment -Shape $shape
 $rec['applied'] = @($what); $rec['before'] = [ordered]@{ resource = $Name; kind = $kind; size = $before }
+# WEBAPP-ONDEMAND-1 v3 point 9: the web app's 24 x 7 tag value this script wrote, and when -- the heartbeat reports the choice's
+# source as 'support' only while the app's live tag still holds exactly this value (engine\_shared\SI-HeartbeatFields.ps1)
+if ($kind -eq 'app' -and $WebAppAlwaysOn -and -not $Unpin) { $rec['webAppAlwaysOn'] = [ordered]@{ value = $WebAppAlwaysOn; atUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) } }
 $kept = Save-SICutoverRecord -Record $rec -Path (Get-SICutoverRecordPath -Directory $RecordDirectory -Script 'Set-SISizing' -Environment $Environment) -Sql $seams.Sql -StateName 'SizingSupport'
 Write-Host ('  record: {0} {1}' -f $kept.Path, $kept.InstallLine)
 if (-not $ok) { Write-Warning ('{0} did not read back within {1} s -- look at it in the portal; run the script again to check' -f $Name, $ReadBackSeconds) }

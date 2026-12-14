@@ -1,5 +1,18 @@
 # What's new in SecurityInsight
 
+## 3.1.93 · 2026-12-13 · Feature update
+
+The web app starts on demand and stops when nobody uses it, which lowers your Azure cost.
+
+### New features
+
+- **The web app starts on demand** - It stops when nobody uses it and starts on the first visit. The first page after a quiet time can take some seconds.
+- **On demand or around the clock** - The setting Web app runs around the clock keeps it running all the time. An installation that chose it keeps it.
+
+### Fixes
+
+- **Report mails are still sent** - The web app is started when a management report or reminder is due, so the mail goes out within about 15 minutes of its time.
+
 ## 3.1.92 · 2026-12-13 · Security
 
 Tighter access checks, the MCP server works for Pro again, and database setup runs again from the new version.

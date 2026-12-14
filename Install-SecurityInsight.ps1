@@ -106,7 +106,7 @@
 .PARAMETER WebApp
     Install the web app ($true, the default; -WebApp $false = no web app).
 .PARAMETER WebAppAlwaysOn
-    The web app runs around the clock ($true, today's default) or starts on demand ($false: no replica while nobody uses it;
+    The web app runs around the clock ($true) or starts on demand ($false, the default: no replica while nobody uses it;
     the first page after a quiet time takes a little longer). Framework WEBAPP-ONDEMAND-1; every update keeps the choice.
 .PARAMETER WebAppAccess
     external (default: from the internet behind Entra sign-in) or internal (from your network only).
@@ -337,7 +337,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.92'
+$__siLauncherVersion = '3.1.93'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -1425,7 +1425,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = 'a7fe233de51
 |    return [pscustomobject]@{ NameAvailable = [bool]$r.nameAvailable; Reason = [string]$r.reason; Message = [string]$r.message }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '055c414d0bbbcafba2ae529e82d83d536a3c9cf9ce84affc654557262e0b06f8'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '83a43795c87d7adcba1fd449c947b1ee80f78a2fb1c1dbf4e74984f72e72d51c'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- Azure over plain REST, without the Az.* PowerShell modules (REQUIREMENTS 9.3, decision 2:
@@ -1915,7 +1915,9 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '055c414d0bbbca
 |        [switch]$AsBytes,
 |        # A 2xx body read AS IT ARRIVES (SI-LaStreamRead.ps1): { param([IO.Stream]$Stream) <the parsed answer> } -- the body
 |        # is never held whole; the answer is returned as .Parsed (Content '', Bytes $null). Any other status: as without it.
-|        [scriptblock]$ReadStream
+|        [scriptblock]$ReadStream,
+|        # WEBAPP-ONDEMAND-1: a redirect is answered as it is (its 3xx status), never followed
+|        [switch]$NoRedirect
 |    )
 |    if ($PSVersionTable.PSEdition -ne 'Core') {
 |        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -1924,6 +1926,7 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '055c414d0bbbca
 |    $req.Method = $Method.ToUpperInvariant()
 |    $req.Timeout = $TimeoutSec * 1000
 |    $req.ReadWriteTimeout = $TimeoutSec * 1000
+|    if ($NoRedirect) { $req.AllowAutoRedirect = $false }
 |    $req.Accept = 'application/json'
 |    if ($Headers) {
 |        foreach ($k in $Headers.Keys) {

@@ -1080,6 +1080,9 @@ function Invoke-SIInstallBuiltInAuth {
             if ($Method -eq 'GET') { Invoke-SIInstallAz -Ctx $__biaCtx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Method = 'GET'; Path = $Path; AllowNotFound = $true }) }
             else { Invoke-SIInstallAz -Ctx $__biaCtx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Method = $Method; Path = $Path; Body = $Body }) } }
         $graph = { param([string]$Method, [string]$Uri, $Body) Invoke-SIInstallGraph -Ctx $__biaCtx -Method $Method -Uri $Uri -Body $Body }
+        # WEBAPP-ONDEMAND-1 point 6: the hosts that answered (an on-demand app's FIRST request allows a cold start, 90 s; the
+        # converge asks again on no answer -- ProbeTries -- so that first call has its retry; once answered, 30 s)
+        $__biaAnswered = @{}
         if (-not $Probe) {
             $seamProbe = $null; try { $seamProbe = $Ctx.Seams.Probe } catch { $seamProbe = $null }
             $Probe = if ($seamProbe -is [scriptblock]) { $seamProbe } else {
@@ -1087,11 +1090,13 @@ function Invoke-SIInstallBuiltInAuth {
                     # ONE request without a sign-in, no redirect followed (the platform answers 302 to Entra / 401)
                     # (review round 2: Windows PowerShell 5.1 does not load System.Net.Http by itself)
                     try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch { }
+                    $hk = ''; try { $hk = ([Uri]$Url).Host.ToLowerInvariant() } catch { $hk = '' }
                     $h = [System.Net.Http.HttpClientHandler]::new(); $h.AllowAutoRedirect = $false
-                    $c = [System.Net.Http.HttpClient]::new($h); $c.Timeout = [TimeSpan]::FromSeconds(30)
+                    $c = [System.Net.Http.HttpClient]::new($h); $c.Timeout = [TimeSpan]::FromSeconds($(if ($hk -and $__biaAnswered.ContainsKey($hk)) { 30 } else { 90 }))
                     try {
                         $m = [System.Net.Http.HttpRequestMessage]::new('GET', $Url); [void]$m.Headers.TryAddWithoutValidation('Accept', 'text/html')
                         $r = $c.SendAsync($m).GetAwaiter().GetResult()
+                        if ($hk -and [int]$r.StatusCode -lt 500) { $__biaAnswered[$hk] = $true }
                         [pscustomobject]@{ Status = [int]$r.StatusCode; Location = "$($r.Headers.Location)" }
                     } finally { $c.Dispose() } } }
         }

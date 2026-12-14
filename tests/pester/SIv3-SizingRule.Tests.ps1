@@ -443,10 +443,11 @@ Describe 'the MCP app runs only while AI is on; the web app''s 24 x 7 choice' {
         $b.properties.template.containers[0].resources.PSObject.Properties['ephemeralStorage'] | Should -BeNullOrEmpty
         New-SIAppScalePatchBody -App (New-App 'x' 0) -MinReplicas 0 | Should -BeNullOrEmpty
     }
-    It 'WebAppAlwaysOn: the setting, else the app''s tag, else the default (24 x 7 in this build); a bad value ignored, said' {
+    It 'WebAppAlwaysOn: the setting, else the app''s tag, else the default (on demand since 3.1.93); a bad value ignored, said' {
         $r = Resolve-SIWebAppAlwaysOn -Setting 'false' -Tag 'true'; ($r.On, $r.MinReplicas, $r.Source) | Should -Be @($false, 0, 'setting')
         $r = Resolve-SIWebAppAlwaysOn -Setting '' -Tag 'false'; ($r.On, $r.Source) | Should -Be @($false, 'tag')
-        $r = Resolve-SIWebAppAlwaysOn -Setting $null -Tag ''; ($r.On, $r.MinReplicas, $r.Source) | Should -Be @($true, 1, 'default')
+        $r = Resolve-SIWebAppAlwaysOn -Setting $null -Tag ''; ($r.On, $r.MinReplicas, $r.Source) | Should -Be @($false, 0, 'default')
+        $r = Resolve-SIWebAppAlwaysOn -Setting $null -Tag 'true'; ($r.On, $r.MinReplicas, $r.Source) | Should -Be @($true, 1, 'tag') -Because 'an install tagged 24 x 7 keeps it'
         (Resolve-SIWebAppAlwaysOn -Setting 'maybe').Note | Should -Match 'not true / false'
     }
     It 'WEBAPP-ONDEMAND-1: WebAppAlwaysOn is the framework''s name -- an install parameter (installer, parameters file, deploy), the setting, the tag on a new app' {

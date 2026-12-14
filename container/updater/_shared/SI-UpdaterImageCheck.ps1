@@ -78,7 +78,7 @@ function Invoke-SIUpdaterSizingGuard {
             $keep = @(); if ($state) { $keep = @(@($state.items) | Where-Object { $_ -and [string]$_.name -notin $raisedNames }) }
             $new = @(@($g.Items) | Where-Object { [string]$_.name -in $raisedNames })
             $wao = if ($state -and $state.PSObject.Properties['webAppAlwaysOn'] -and $state.webAppAlwaysOn -is [bool]) { $state.webAppAlwaysOn } else { $null }
-            $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'Sizing' -Value (ConvertTo-SISizingStateJson -Items (@($new) + @($keep)) -NowUtc $now -WebAppAlwaysOn $wao)
+            $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'Sizing' -Value (ConvertTo-SISizingStateJson -Items (@($new) + @($keep)) -NowUtc $now -WebAppAlwaysOn $wao -WebAppIdle $(if (Get-Command -Name Get-SIWebAppIdleKept -ErrorAction SilentlyContinue) { Get-SIWebAppIdleKept -State $state } else { $null }))
         }
         [pscustomobject]@{ Raised = [int]$g.Raised; Lines = $lines.ToArray() }
     } catch {

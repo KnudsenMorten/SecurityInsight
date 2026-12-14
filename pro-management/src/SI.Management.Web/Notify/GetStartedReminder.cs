@@ -213,6 +213,8 @@ public sealed class GetStartedReminderService(GetStartedService getStarted, Noti
         var gs = await getStarted.EvaluateAsync(fresh: true, ct);
         var waiting = await WaitingAsync(ct);
         var plan = GetStartedReminderPlan.Decide(gs, state.Rows, state.Prefs, enabled, hour, now, waiting);
+        // WEBAPP-ONDEMAND-1: the marker the heartbeat reads -- it wakes this app for the reminder only while one waits
+        await WriteMarkerAsync(MarkerOf(plan), CancellationToken.None);
         if (!plan.Send) { log.LogDebug("Waiting for you reminder: not sent -- {Why}", plan.Why); return plan; }
         var baseUrl = (await web.ReadAsync(ct)).PublicBaseUrl;
         string? tenantName = null;
@@ -234,24 +236,103 @@ public sealed class GetStartedReminderService(GetStartedService getStarted, Noti
         }
         return plan;
     }
+
+    /// <summary>
+    /// WEBAPP-ONDEMAND-1 (3.1.93): THE MARKER the heartbeat job reads before it wakes this on-demand app for the reminder --
+    /// one audit row <see cref="MarkerAction"/>, its Target "waiting" (a reminder would go out), "none" (nothing waits) or "off"
+    /// (it cannot go out: switched off, no mail, nobody to send it to). Written when the state changes (and once per process
+    /// start), never more; read by engine\_shared\SI-WebAppWake.ps1 through the engine's existing SELECT on cfg.AuditEvent.
+    /// </summary>
+    public const string MarkerAction = "getstarted.reminder.state";
+    private static string? _lastMarker;
+    private static readonly object MarkerLock = new();
+
+    /// PURE. The marker of a plan: waiting | none | off.
+    public static string MarkerOf(GetStartedReminderPlan.Plan plan) =>
+        plan.Send ? "waiting" : plan.Why.StartsWith("nothing waits", StringComparison.Ordinal) ? "none" : "off";
+
+    /// Writes the marker when it differs from the last one this process wrote. Never throws.
+    public async Task WriteMarkerAsync(string marker, CancellationToken ct)
+    {
+        lock (MarkerLock) { if (_lastMarker == marker) return; _lastMarker = marker; }
+        try
+        {
+            await audit.WriteAsync(new SI.Management.Web.Audit.AuditRecord(MarkerAction, "scheduler", "job", "ok")
+            {
+                Target = marker, OutcomeText = marker switch { "waiting" => "a Waiting for you reminder is due", "none" => "nothing waits for a reminder", _ => "the reminder cannot go out (switched off, no mail or nobody to send it to)" },
+            }, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { lock (MarkerLock) { _lastMarker = null; } log.LogDebug(ex, "the reminder's marker was not written"); }
+    }
+
+    /// The marker as things stand now, whatever the hour (the app's start and its stop refresh it). Never throws.
+    public async Task RefreshMarkerAsync(CancellationToken ct)
+    {
+        try
+        {
+            var now = clock.GetUtcNow().UtcDateTime;
+            var state = await notify.ReadAsync(ct);
+            var enabled = !state.Rows.Any(r => r.Name.Equals(NotifySettings.Reminder, StringComparison.OrdinalIgnoreCase) && (r.ValueJson ?? "").Trim().Equals("false", StringComparison.OrdinalIgnoreCase));
+            if (!enabled) { await WriteMarkerAsync("off", ct); return; }
+            var gs = await getStarted.EvaluateAsync(fresh: true, ct);
+            var waiting = await WaitingAsync(ct);
+            await WriteMarkerAsync(MarkerOf(GetStartedReminderPlan.Decide(gs, state.Rows, state.Prefs, enabled, 0, now, waiting)), ct);
+        }
+        catch (Exception ex) { log.LogDebug(ex, "the reminder's marker was not refreshed"); }
+    }
+
+    /// Tests: forget what this process wrote.
+    public static void ResetMarkerForTests() { lock (MarkerLock) { _lastMarker = null; } }
 }
 
-/// The reminder's clock: one pass every 15 minutes (the first after 5 minutes); the outbox claim makes it once a day.
+/// The reminder's clock: one pass every 15 minutes (the first 20 s after start); the outbox claim makes it once a day.
+/// WEBAPP-ONDEMAND-1: an on-demand web app is started at the reminder's hour by the heartbeat job's wake
+/// (engine\_shared\SI-WebAppWake.ps1) -- the first pass must come well inside the replica's idle time.
 public sealed class GetStartedReminderScheduler(IServiceProvider services, ILogger<GetStartedReminderScheduler> log) : BackgroundService
 {
-    public static readonly TimeSpan First = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan First = TimeSpan.FromSeconds(20);
     public static readonly TimeSpan Every = TimeSpan.FromMinutes(15);
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // the web app's own timer, never a person: its SQL connections say so (the engine paces only for people, SqlApplicationName)
         SI.Management.Core.SqlApplicationName.MarkBackground();
-        var wait = First;
+        var wait = First; var first = true;
         while (!stoppingToken.IsCancellationRequested)
         {
             try { await Task.Delay(wait, stoppingToken); } catch (OperationCanceledException) { return; }
             wait = Every;
-            try { await services.GetRequiredService<GetStartedReminderService>().RunOnceAsync(stoppingToken); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "Get Started reminder pass"); }
+            try
+            {
+                var svc = services.GetRequiredService<GetStartedReminderService>();
+                await svc.RunOnceAsync(stoppingToken);
+                // the marker as things stand, whatever the hour (before the hour the pass above reads nothing)
+                if (first) await svc.RefreshMarkerAsync(stoppingToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                log.LogWarning(ex, "Get Started reminder pass");
+                // WEBAPP-ONDEMAND-1: a failed FIRST pass (the one the heartbeat's wake started the app for) is tried again after
+                // RetryFirst, inside the replica's idle time -- not 15 minutes later, when the app may be gone
+                if (first) wait = RetryFirst;
+            }
+            first = false;
         }
+    }
+
+    /// A failed first pass is tried again this soon (well inside Container Apps' 300 s idle time).
+    public static readonly TimeSpan RetryFirst = TimeSpan.FromSeconds(60);
+
+    /// The app is stopping (an on-demand app scales to zero): the reminder's marker is brought up to date first, so a decision
+    /// a person left during this visit wakes the app for its reminder (at most 10 s; never holds the stop longer).
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
+            await services.GetRequiredService<GetStartedReminderService>().RefreshMarkerAsync(cts.Token);
+        }
+        catch (Exception ex) { log.LogDebug(ex, "the reminder's marker at stop"); }
+        await base.StopAsync(cancellationToken);
     }
 }

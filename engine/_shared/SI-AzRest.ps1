@@ -487,7 +487,9 @@ function Invoke-SIAzRestHttp {
         [switch]$AsBytes,
         # A 2xx body read AS IT ARRIVES (SI-LaStreamRead.ps1): { param([IO.Stream]$Stream) <the parsed answer> } -- the body
         # is never held whole; the answer is returned as .Parsed (Content '', Bytes $null). Any other status: as without it.
-        [scriptblock]$ReadStream
+        [scriptblock]$ReadStream,
+        # WEBAPP-ONDEMAND-1: a redirect is answered as it is (its 3xx status), never followed
+        [switch]$NoRedirect
     )
     if ($PSVersionTable.PSEdition -ne 'Core') {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -496,6 +498,7 @@ function Invoke-SIAzRestHttp {
     $req.Method = $Method.ToUpperInvariant()
     $req.Timeout = $TimeoutSec * 1000
     $req.ReadWriteTimeout = $TimeoutSec * 1000
+    if ($NoRedirect) { $req.AllowAutoRedirect = $false }
     $req.Accept = 'application/json'
     if ($Headers) {
         foreach ($k in $Headers.Keys) {

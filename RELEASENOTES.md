@@ -13,6 +13,15 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.93 — The web app starts on demand and stops when nobody uses it
+
+### New
+- **The web app starts on demand.** The management web app now stops when nobody uses it and starts again on the first visit, which lowers your Azure cost. The first page after a quiet time can take some seconds while it starts.
+- **On demand or around the clock: your choice.** The setting *Web app runs around the clock* keeps the web app running all the time. An installation that chose around the clock keeps it.
+
+### Fixes
+- **Report and reminder mails are still sent while the web app is stopped.** The web app is started when a management report or a get-started reminder is due, so the mail goes out within about 15 minutes of its time.
+- **Checks wait for the web app to start.** Install, update and health checks give the web app up to 90 seconds to start, and try once more, before they report a problem.
 ## v3.1.92 — Security update: tighter access checks, and the MCP server works for Pro again
 
 ### New

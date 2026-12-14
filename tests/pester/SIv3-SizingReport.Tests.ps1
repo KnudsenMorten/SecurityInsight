@@ -43,6 +43,8 @@ BeforeAll {
     }
     $script:InvSizing = @{ t = 'obj'; dropOverBytes = 12000; fields = [ordered]@{
         countedUtc = @{ t = 'iso' }; webAppAlwaysOn = @{ t = 'bool' }
+        # HEARTBEAT-FIELDS v9 (WEBAPP-ONDEMAND-1 v3 point 9)
+        webAppAlwaysOnSource = @{ t = 'enum'; values = @('default', 'install', 'settings', 'support') }; webAppIdleHours24h = @{ t = 'int'; max = 24 }
         items = @{ t = 'arr'; max = 20; item = @{ t = 'either'; req = $true; of = @((& $item @('app', 'job') 3 $false), (& $item @('sql') 0 $true)) } } } }
     # check() (:538-590): $v is the value AS PARSED FROM THE WIRE (numbers are doubles, as in JavaScript)
     function script:Invoke-InvCheck($v, $spec, [string]$path, $errors) {
@@ -188,7 +190,7 @@ Describe 'Get-SIHeartbeatSizing: every field SI sends passes Invardia''s validat
         $s = Get-SIHeartbeatSizing -Rows $rows -WebApp (New-WebApp -MinReplicas 0 -Tag 'true') -WebAppName 'ca-si-management' -NowUtc $script:T0
         @(Test-InvSizing $s).Count | Should -Be 0 -Because ((Test-InvSizing $s) -join ', ')
         Test-SIHeartbeatField -Name 'Sizing' -Value $s | Should -BeNullOrEmpty
-        @($s.PSObject.Properties.Name) | Should -Be @('countedUtc', 'webAppAlwaysOn', 'items')
+        @($s.PSObject.Properties.Name) | Should -Be @('countedUtc', 'webAppAlwaysOn', 'webAppAlwaysOnSource', 'items')
         $s.countedUtc | Should -Be (& $script:Iso $script:T0.AddDays(-3)) -Because 'when the record''s reserved / peak values were counted'
         @($s.items | ForEach-Object { $_.PSObject.Properties['alwaysOn'] } | Where-Object { $_ }).Count | Should -Be 0
         $job = @($s.items | Where-Object { $_.name -eq 'caj-si-job1' })[0]

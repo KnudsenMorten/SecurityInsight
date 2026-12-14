@@ -99,6 +99,7 @@
     { "action": "finding.action.apply", "source": "web", "what": "a request to the shared action bar (Actions > Apply) that named no known action -- a request that names one is recorded under that action's own name, with the outcome per finding" },
     { "action": "getstarted.step.save", "source": "web", "what": "a Get Started step saved: its settings (the same rows as Settings), a person or group given a role, a collection started or a test mail queued" },
     { "action": "getstarted.reminder.send", "source": "job", "what": "the daily Get Started reminder queued for the alert recipients while a required step is open (framework MAIL-2 item 8)" },
+    { "action": "getstarted.reminder.state", "source": "job", "what": "whether a Waiting for you reminder is due (waiting / none / off), written when it changes -- the heartbeat wakes the on-demand web app for the reminder only while one waits (WEBAPP-ONDEMAND-1)" },
     { "action": "governance.action.apply", "source": "web", "what": "a remediation action or status applied to a finding" },
     { "action": "governance.status.set", "source": "web", "what": "the governance status of 1..N findings set with a comment (the shared action bar), the outcome per finding" },
     { "action": "governance.vendor.escalate", "source": "web", "what": "1..N findings escalated to the vendor of their remediation flow (the shared action bar), the outcome per finding" },

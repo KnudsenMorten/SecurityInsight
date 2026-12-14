@@ -102,6 +102,7 @@ $script:SIEngineObjectGrants = @(
     @{ Object = 'cfg.FindingTask';             Verbs = 'SELECT' }
     @{ Object = 'cfg.ItemOverride';            Verbs = 'SELECT' }
     @{ Object = 'cfg.JobFlow';                 Verbs = 'SELECT' }
+    @{ Object = 'cfg.MgmtReport';              Verbs = 'SELECT' }   # WEBAPP-ONDEMAND-1 (3.1.93): the heartbeat's wake reads the management reports' send times (read only)
     @{ Object = 'cfg.IndexBuild';              Verbs = 'SELECT' }   # #1050: the runner's wake-up reads which index waits for an idle window
     @{ Object = 'cfg.RemediationFlow';         Verbs = 'SELECT' }
     @{ Object = 'cfg.ResponsibilityOverride';  Verbs = 'SELECT' }

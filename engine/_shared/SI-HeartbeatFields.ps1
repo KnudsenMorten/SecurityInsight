@@ -379,7 +379,8 @@ $script:SIHeartbeatFields = @{
         ScopedDirectory = @('complete', 'groupsNamed', 'groupsFresh', 'appState', 'oldestCompleteUtc', 'graphLookup', 'checkedUtc')
         # #1509 SIZING-1 (agreed 2026-11-29): every key soft, each only when known
         # webAppAlwaysOn: WEBAPP-ONDEMAND-1 point 4 -- the install's choice, the ONE place it is reported
-        Sizing   = @('countedUtc', 'webAppAlwaysOn', 'items')
+        # v9 (WEBAPP-ONDEMAND-1 v3 point 9): webAppAlwaysOnSource (default | install | settings | support) + webAppIdleHours24h (0..24)
+        Sizing   = @('countedUtc', 'webAppAlwaysOn', 'webAppAlwaysOnSource', 'webAppIdleHours24h', 'items')
         # #1567 SignIn (heartbeatstate.ts SIGNIN_STATE_CONTRACT): layer always; #1654: version always (a version, else 'none')
         SignIn   = @('layer', 'version')
         # 3.1.86 WEBAPP-HEALTH-SIGNAL-1 (framework HEARTBEAT-FIELDS WebApp; Invardia heartbeatstate.ts WEBAPP_STATE_CONTRACT):
@@ -419,7 +420,9 @@ $script:SIHeartbeatFields = @{
     # not carry; SIv3-SizingReport.Tests.ps1 fails when the two differ)
     WebAppAlwaysOnSetting = 'WebAppAlwaysOn'
     WebAppAlwaysOnTag     = 'invardia-webapp-alwayson'
-    WebAppAlwaysOnDefault = $true
+    WebAppAlwaysOnDefault = $false
+    # v9 (WEBAPP-ONDEMAND-1 v3 point 9): Sizing.webAppAlwaysOnSource's closed list
+    WebAppAlwaysOnSources = @('default', 'install', 'settings', 'support')
     # #1548 (owner decision 2026-12-04, relayed by Invardia): the web app's Sizing item is named EXACTLY this, kind 'app', with
     # minReplicas -- Invardia's daily check matches on the name, whatever the install named the app itself (Get-SIInstallName)
     WebAppItemName        = 'ca-si-management'
@@ -1219,6 +1222,8 @@ function Test-SIHeartbeatField {
             $w = & $known $Value $c.Fields.Sizing 'Sizing'; if ($w) { return $w }
             if ($Value.PSObject.Properties['countedUtc'] -and -not (& $isTime $Value.countedUtc)) { return 'Sizing.countedUtc is not ISO-8601 UTC' }
             if ($Value.PSObject.Properties['webAppAlwaysOn'] -and -not ($Value.webAppAlwaysOn -is [bool])) { return 'Sizing.webAppAlwaysOn is not true / false' }
+            if ($Value.PSObject.Properties['webAppAlwaysOnSource'] -and -not ($Value.webAppAlwaysOnSource -is [string] -and @($c.WebAppAlwaysOnSources) -ccontains $Value.webAppAlwaysOnSource)) { return ('Sizing.webAppAlwaysOnSource ''{0}'' is not in the list' -f $Value.webAppAlwaysOnSource) }
+            if ($Value.PSObject.Properties['webAppIdleHours24h'] -and -not (($Value.webAppIdleHours24h -is [int] -or $Value.webAppIdleHours24h -is [long]) -and [long]$Value.webAppIdleHours24h -ge 0 -and [long]$Value.webAppIdleHours24h -le 24)) { return ('Sizing.webAppIdleHours24h ''{0}'' is not a whole number 0..24' -f $Value.webAppIdleHours24h) }
             $szBytes = [System.Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $Value -Depth 8 -Compress))
             if ($szBytes -gt [int]$c.SizingMaxBytes) { return ('Sizing is {0} bytes (at most {1})' -f $szBytes, [int]$c.SizingMaxBytes) }
             if ($Value.PSObject.Properties['items']) {
@@ -1423,6 +1428,9 @@ IF OBJECT_ID(N'cfg.SupportQueryInstall') IS NOT NULL
 -- 3.1.85: the failed statistics refreshes (Database.statsRefreshFailed; SI-DataStatistics.ps1 Save-SIDataStatisticsFailure)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'StatisticsRefreshFailed';
+-- WEBAPP-ONDEMAND-1 v3 point 9: the Support app's sizing record (Sizing.webAppAlwaysOnSource 'support' when it set the tag)
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'SizingSupport';
 -- #1639: the customer CA layer as the updater read it (TrustLayer: the heartbeat's block and si-trust-1801..1804)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'TrustLayer';
@@ -4177,6 +4185,62 @@ function Resolve-SIHeartbeatWebAppAlwaysOn {
     [pscustomobject]@{ On = [bool]$script:SIHeartbeatFields.WebAppAlwaysOnDefault; Source = 'default' }
 }
 
+function Get-SIHeartbeatWebAppAlwaysOnSource {
+    <#
+        PURE (WEBAPP-ONDEMAND-1 v3 point 9, HEARTBEAT-FIELDS v9 Sizing.webAppAlwaysOnSource): where the install's 24 x 7 /
+        on-demand choice came from -- closed list default | install | settings | support:
+          * the setting row WebAppAlwaysOn in cfg.Setting (the Settings page) = settings;
+          * the run's config or the updater's job variable (both written at install) = install;
+          * the app's tag invardia-webapp-alwayson: written by the install (install) -- or by the Support app's sizing script
+            (setup\Set-SISizing.ps1, which records the tag VALUE it wrote and when in cfg.InstallState 'SizingSupport') = support,
+            but ONLY while the live tag still holds exactly that value: a tag rewritten since (another value) is the install's;
+            a setting or the install's config / job variable always wins over the tag (they are read first);
+          * nothing set = default.
+        -Resolved: Resolve-SIHeartbeatWebAppAlwaysOn's answer; -SettingFrom: settings | install (which candidate gave the value);
+        -Tag: the app's live tag value.
+    #>
+    param($Resolved, [AllowEmptyString()][string]$SettingFrom = '', [object[]]$Rows = @(), [AllowNull()][AllowEmptyString()][string]$Tag = '')
+    if (-not $Resolved) { return $null }
+    switch ([string]$Resolved.Source) {
+        'setting' { if ($SettingFrom -in @('settings', 'install')) { return $SettingFrom }; return 'settings' }
+        'tag' {
+            $sup = @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'SizingSupport' })[0]
+            $wrote = $null
+            if ($sup) { try { $j = [string](Get-SIHeartbeatRowValue $sup 'Txt') | ConvertFrom-Json -ErrorAction Stop; if ($j.PSObject.Properties['webAppAlwaysOn'] -and $j.webAppAlwaysOn) { $wrote = "$($j.webAppAlwaysOn.value)".Trim() } } catch { $wrote = $null } }
+            if ($wrote -and "$Tag".Trim() -and $wrote -ieq "$Tag".Trim()) { return 'support' }
+            return 'install'
+        }
+        default { return 'default' }
+    }
+}
+
+function Get-SIHeartbeatWebAppIdleHours {
+    <#
+        PURE (WEBAPP-ONDEMAND-1 v3 point 9, HEARTBEAT-FIELDS v9 Sizing.webAppIdleHours24h): the idle reading the updater kept in
+        its 'Sizing' record (setup\_shared\SI-SizingRule.ps1 Get-SIWebAppIdleRecord), or $null = LEFT OUT. The omission rules
+        win over the repeat: no reading kept (a failed read, the first 24 h after an install or a change) = out; a reading 26 h
+        old or older = out; a reading not at least 24 h after the choice took effect, or taken for another choice than the one
+        the app runs now (a change since the read) = out; a value that is not a whole number 0..24 = out. Otherwise the last
+        reading, repeated on every heartbeat. Never a 0 for anything but a reading of 0.
+    #>
+    param($State, [AllowNull()]$AlwaysOn = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $State) { return $null }
+    $p = { param($n) if ($State.PSObject.Properties[$n]) { $State.$n } else { $null } }
+    # a time as stored (ISO text; PowerShell 7's ConvertFrom-Json may already have made it a DateTime) -> UTC, or $null
+    $toUtc = { param($v) if ($null -eq $v) { return $null }; if ($v -is [datetime]) { if ($v.Kind -eq [DateTimeKind]::Unspecified) { return [datetime]::SpecifyKind($v, [DateTimeKind]::Utc) }; return $v.ToUniversalTime() }; $d = [datetime]::MinValue; if ([datetime]::TryParse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$d)) { $d } else { $null } }
+    $h = & $p 'webAppIdleHours24h'
+    if ($null -eq $h -or "$h" -notmatch '^\d+$' -or [int]$h -gt 24) { return $null }
+    $read = & $toUtc (& $p 'webAppIdleReadUtc')
+    if (-not $read) { return $null }
+    $now = $NowUtc.ToUniversalTime()
+    if ($read -gt $now.AddMinutes(5) -or ($now - $read).TotalHours -ge 26) { return $null }
+    $since = & $toUtc (& $p 'webAppChoiceSinceUtc')
+    if ($since -and ($read - $since).TotalHours -lt 24) { return $null }
+    $recOn = & $p 'webAppAlwaysOn'
+    if ($null -ne $AlwaysOn -and $recOn -is [bool] -and [bool]$recOn -ne [bool]$AlwaysOn) { return $null }
+    [int]$h
+}
+
 function ConvertTo-SIHeartbeatSizingItem {
     <#
         PURE (#1548). ONE Sizing.items entry exactly as Invardia's validator takes it (heartbeatstate.ts:106-114, :121), from a
@@ -4525,7 +4589,7 @@ function Get-SIHeartbeatSizing {
             $items.Add($x)
         }
     }
-    $wao = $null
+    $wao = $null; $waoSource = $null; $waoIdle = $null
     if ($live) {
         # the web app, LIVE: its reserved size and minimum replicas now; its 24 x 7 choice as the updater decides it
         $rec = [ordered]@{}
@@ -4540,9 +4604,14 @@ function Get-SIHeartbeatSizing {
         # the updater's order (Get-SIUpdateSetting): the Pro database's setting, the config, the job variable -- an empty one
         # ('', '""', null) is not set and falls through
         $isSet = { param($v) $t = "$v".Trim().Trim('"').Trim(); [bool]($t -and $t -ne 'null') }
-        $sv = $null
-        foreach ($cand in @($(if ($set) { Get-SIHeartbeatRowValue $set 'Txt' }), $ConfigSetting, $EnvSetting)) { if (& $isSet $cand) { $sv = $cand; break } }
-        $wao = [bool](Resolve-SIHeartbeatWebAppAlwaysOn -Setting $sv -Tag $live.Tag).On
+        $sv = $null; $svFrom = ''
+        $cands = @(@('settings', $(if ($set) { Get-SIHeartbeatRowValue $set 'Txt' })), @('install', $ConfigSetting), @('install', $EnvSetting))
+        foreach ($cand in $cands) { if (& $isSet $cand[1]) { $sv = $cand[1]; $svFrom = [string]$cand[0]; break } }
+        $waoRes = Resolve-SIHeartbeatWebAppAlwaysOn -Setting $sv -Tag $live.Tag
+        $wao = [bool]$waoRes.On
+        # WEBAPP-ONDEMAND-1 v3 point 9: where the choice came from (Get-SIHeartbeatWebAppAlwaysOnSource)
+        $waoSource = Get-SIHeartbeatWebAppAlwaysOnSource -Resolved $waoRes -SettingFrom $svFrom -Rows $Rows -Tag $live.Tag
+        $waoIdle = Get-SIHeartbeatWebAppIdleHours -State $o -AlwaysOn $wao -NowUtc $NowUtc
     } elseif ($web) {
         # no live read: the record's web minReplicas may be stale -- left out
         if ($web.PSObject.Properties['minReplicas']) { $web.PSObject.Properties.Remove('minReplicas') }
@@ -4564,6 +4633,8 @@ function Get-SIHeartbeatSizing {
     $build = {
         $out = [ordered]@{ countedUtc = $cu }
         if ($null -ne $wao) { $out.webAppAlwaysOn = $wao }
+        if ($null -ne $wao -and $waoSource) { $out.webAppAlwaysOnSource = [string]$waoSource }
+        if ($null -ne $wao -and $null -ne $waoIdle) { $out.webAppIdleHours24h = [int]$waoIdle }
         $out.items = [object[]]$items.ToArray()
         [pscustomobject]$out
     }

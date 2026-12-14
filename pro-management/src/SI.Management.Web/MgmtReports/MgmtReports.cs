@@ -365,6 +365,9 @@ public interface IMgmtReportStore
     Task<bool> RemoveAsync(long id, string by, CancellationToken ct);
     /// Claims a period for a report: true only for the ONE caller that moved LastPeriodKey to it (no double send).
     Task<bool> ClaimAsync(long id, string periodKey, CancellationToken ct);
+    /// Gives a claimed period back when its mail was not queued (compose / queue failed or was cancelled): LastPeriodKey and
+    /// LastSentAt return to what they were, only while the row still holds this claim -- the next pass sends it (no mail lost).
+    Task UnclaimAsync(long id, string periodKey, string? previousKey, DateTime? previousSentAt, CancellationToken ct) => Task.CompletedTask;
     Task QueueMailAsync(long reportId, string? periodKey, IReadOnlyList<string> to, string subject, string html, string by, CancellationToken ct);
 
     /// The same with a file the mail carries (the management presentation); null = none.
@@ -390,6 +393,8 @@ SELECT @Id AS ReportId;
     public const string RemoveSql = "UPDATE cfg.MgmtReport SET RemovedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE ReportId = @Id AND RemovedAt IS NULL; SELECT @@ROWCOUNT AS N;";
     /// The claim: only one caller moves the period (the WHERE re-checks it), so a period is sent once.
     public const string ClaimSql = "UPDATE cfg.MgmtReport SET LastPeriodKey = @Key, LastSentAt = SYSUTCDATETIME() WHERE ReportId = @Id AND RemovedAt IS NULL AND (LastPeriodKey IS NULL OR LastPeriodKey <> @Key); SELECT @@ROWCOUNT AS N;";
+    /// The claim given back (UnclaimAsync): only while the row still holds this claim.
+    public const string UnclaimSql = "UPDATE cfg.MgmtReport SET LastPeriodKey = @Prev, LastSentAt = @PrevAt WHERE ReportId = @Id AND LastPeriodKey = @Key; SELECT @@ROWCOUNT AS N;";
     public const string QueueSql = """
 INSERT cfg.ReportMail (ReportId, PeriodKey, ToList, Subject, BodyHtml, QueuedBy) VALUES (@ReportId, @PeriodKey, @ToList, @Subject, @BodyHtml, @By);
 SELECT N'Saved' AS Outcome;
@@ -449,6 +454,9 @@ SELECT N'Saved' AS Outcome;
 
     public async Task<bool> ClaimAsync(long id, string periodKey, CancellationToken ct) =>
         (await sql.QueryAsync(ClaimSql, new Dictionary<string, object?> { ["Id"] = id, ["Key"] = periodKey }, ct)).FirstOrDefault()?.Long("N") == 1;
+
+    public async Task UnclaimAsync(long id, string periodKey, string? previousKey, DateTime? previousSentAt, CancellationToken ct) =>
+        await sql.QueryAsync(UnclaimSql, new Dictionary<string, object?> { ["Id"] = id, ["Key"] = periodKey, ["Prev"] = previousKey, ["PrevAt"] = previousSentAt }, ct);
 
     public Task QueueMailAsync(long reportId, string? periodKey, IReadOnlyList<string> to, string subject, string html, string by, CancellationToken ct) =>
         QueueMailAsync(reportId, periodKey, to, subject, html, by, null, ct);
@@ -519,17 +527,27 @@ public sealed class MgmtReportSender(IMgmtReportStore store, IRiskExecViews view
     public async Task<bool> SendAsync(MgmtReport r, string? periodKey, string by, string actorSource, CancellationToken ct)
     {
         if (periodKey is not null && !await store.ClaimAsync(r.Id, periodKey, ct)) return false;
-        var c = await ComposeAsync(r, CultureInfo.GetCultureInfo("en-US"), ct);
-        // MAIL-2: each recipient's notifications (switched off = left out) and audience (one mail per audience, its button)
-        var groups = (await notify.PrefsAsync(ct)).Route(r.Recipients, SI.Management.Web.Notify.NotifyCatalog.MgmtSummaryId(r.Id));
-        var baseUrl = (await web.ReadAsync(ct)).PublicBaseUrl;
-        // owner 2026-10-29: the Monthly management pack (PowerPoint) goes with the mail -- built once, the same file for every
-        // recipient; the mail also says where to download it (a mail system that drops a large file still has the link)
-        var pack = r.Presentation ? await PresentationAsync(ct) : null;
-        var packLine = pack is null ? "" : PresentationLine(baseUrl);
-        foreach (var g in groups)
-            await store.QueueMailAsync(r.Id, periodKey, g.To, c.Subject,
-                MgmtSummaryComposer.WithButton(c.Html, SI.Management.Web.Notify.MailBrand.AudienceButton(baseUrl, g.Audience) + packLine, SI.Management.Web.Notify.MailBrand.Link(baseUrl, "/")), by, pack, ct);
+        try
+        {
+            var c = await ComposeAsync(r, CultureInfo.GetCultureInfo("en-US"), ct);
+            // MAIL-2: each recipient's notifications (switched off = left out) and audience (one mail per audience, its button)
+            var groups = (await notify.PrefsAsync(ct)).Route(r.Recipients, SI.Management.Web.Notify.NotifyCatalog.MgmtSummaryId(r.Id));
+            var baseUrl = (await web.ReadAsync(ct)).PublicBaseUrl;
+            // owner 2026-10-29: the Monthly management pack (PowerPoint) goes with the mail -- built once, the same file for every
+            // recipient; the mail also says where to download it (a mail system that drops a large file still has the link)
+            var pack = r.Presentation ? await PresentationAsync(ct) : null;
+            var packLine = pack is null ? "" : PresentationLine(baseUrl);
+            foreach (var g in groups)
+                await store.QueueMailAsync(r.Id, periodKey, g.To, c.Subject,
+                    MgmtSummaryComposer.WithButton(c.Html, SI.Management.Web.Notify.MailBrand.AudienceButton(baseUrl, g.Audience) + packLine, SI.Management.Web.Notify.MailBrand.Link(baseUrl, "/")), by, pack, ct);
+        }
+        catch when (periodKey is not null)
+        {
+            // WEBAPP-ONDEMAND-1 (no mail lost): the period goes back, so the next pass sends it
+            try { await store.UnclaimAsync(r.Id, periodKey, r.LastPeriodKey, r.LastSentAt, CancellationToken.None); }
+            catch (Exception ux) { log.LogError(ux, "management summary {Id}: the period {Key} could not be given back", r.Id, periodKey); }
+            throw;
+        }
         // a person's "send now" is written by the page's audit filter (one row per request); the scheduler writes its own
         if (actorSource == "job") await audit.WriteAsync(new SI.Management.Web.Audit.AuditRecord("report.summary.send", by, actorSource, "ok")
         {
@@ -577,34 +595,51 @@ public sealed class MgmtReportSender(IMgmtReportStore store, IRiskExecViews view
     /// One scheduler pass: every due report, once. Returns how many were queued.
     public async Task<int> RunDueAsync(CancellationToken ct)
     {
+        LastPassFailed = 0;
         if (!await store.ReadyAsync(ct)) return 0;
         var n = 0;
         foreach (var r in await store.ListAsync(ct))
         {
             if (MgmtSchedule.DuePeriod(r, Now) is not { } key) continue;
             try { if (await SendAsync(r, key, "scheduler", "job", ct)) n++; }
-            catch (Exception ex) when (ex is not OperationCanceledException) { log.LogError(ex, "management summary {Id} was not queued", r.Id); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { LastPassFailed++; log.LogError(ex, "management summary {Id} was not queued", r.Id); }
         }
         return n;
     }
+
+    /// How many due reports the last pass could not queue (their periods were given back; the scheduler tries again).
+    public int LastPassFailed { get; private set; }
 }
 
-/// The schedule's clock: every 5 minutes one pass (the web app's own; a slot missed while it was stopped is caught up once).
+/// The schedule's clock: one pass soon after start, then every 5 minutes (the web app's own; a slot missed while it was stopped
+/// is caught up once). WEBAPP-ONDEMAND-1: an on-demand web app is started for a due report by the heartbeat job's wake
+/// (engine\_shared\SI-WebAppWake.ps1) -- the first pass comes after <see cref="First"/>, well inside the replica's idle time.
 public sealed class MgmtReportScheduler(IServiceProvider services, ILogger<MgmtReportScheduler> log) : BackgroundService
 {
+    public static readonly TimeSpan First = TimeSpan.FromSeconds(20);
     public static readonly TimeSpan Every = TimeSpan.FromMinutes(5);
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // the web app's own timer, never a person: its SQL connections say so (the engine paces only for people, SqlApplicationName)
         SI.Management.Core.SqlApplicationName.MarkBackground();
+        var wait = First; var first = true;
         while (!stoppingToken.IsCancellationRequested)
         {
-            try { await Task.Delay(Every, stoppingToken); } catch (OperationCanceledException) { return; }
+            try { await Task.Delay(wait, stoppingToken); } catch (OperationCanceledException) { return; }
+            wait = Every;
+            var wasFirst = first; first = false;
             // management summary mails are a paid feature (Licensing/ProFeatures.cs, Alerts): no Pro licence = no pass
             try { if (services.GetService<SI.Management.Web.Licensing.IProLicence>() is { } lic && !await lic.IsProAsync(stoppingToken)) continue; }
             catch (Exception ex) when (ex is not OperationCanceledException) { continue; }
-            try { await services.GetRequiredService<MgmtReportSender>().RunDueAsync(stoppingToken); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "management summary schedule pass"); }
+            var failed = false;
+            try { var sender = services.GetRequiredService<MgmtReportSender>(); await sender.RunDueAsync(stoppingToken); failed = sender.LastPassFailed > 0; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { failed = true; log.LogWarning(ex, "management summary schedule pass"); }
+            // WEBAPP-ONDEMAND-1: a failed FIRST pass (the one the heartbeat's wake started the app for) is tried again after
+            // RetryFirst, inside the replica's idle time -- not 5 minutes later, when the app may be gone
+            if (wasFirst && failed) wait = RetryFirst;
         }
     }
+
+    /// A failed first pass is tried again this soon (well inside Container Apps' 300 s idle time).
+    public static readonly TimeSpan RetryFirst = TimeSpan.FromSeconds(60);
 }

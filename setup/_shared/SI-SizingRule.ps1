@@ -510,12 +510,88 @@ function New-SISizingItem {
 function ConvertTo-SISizingStateJson {
     <# PURE. The cfg.InstallState 'Sizing' value: { countedUtc, items[<= 40] } as compact JSON. #>
     # -WebAppAlwaysOn (WEBAPP-ONDEMAND-1 point 4): the install's choice, reported ONCE at the top as Sizing.webAppAlwaysOn ($null = left out)
-    param([object[]]$Items = @(), [Parameter(Mandatory)][datetime]$NowUtc, $WebAppAlwaysOn = $null)
+    # WEBAPP-ONDEMAND-1 v3 point 9 (HEARTBEAT-FIELDS v9): -WebAppIdle = Get-SIWebAppIdleRecord's answer -- the idle reading
+    # (webAppIdleHours24h + webAppIdleReadUtc, only when there is one to keep) and webAppChoiceSinceUtc (when the current 24 x 7 /
+    # on-demand choice took effect: the app made, or the choice changed); $null = none of them
+    param([object[]]$Items = @(), [Parameter(Mandatory)][datetime]$NowUtc, $WebAppAlwaysOn = $null, $WebAppIdle = $null)
     $it = @(@($Items) | Where-Object { $_ } | Select-Object -First ([int]$script:SISizing.MaxItems))
     $o = [ordered]@{ countedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
     if ($null -ne $WebAppAlwaysOn) { $o.webAppAlwaysOn = [bool]$WebAppAlwaysOn }
+    if ($WebAppIdle) {
+        if ("$($WebAppIdle.SinceUtc)".Trim()) { $o.webAppChoiceSinceUtc = "$($WebAppIdle.SinceUtc)".Trim() }
+        if ($null -ne $WebAppIdle.Hours -and "$($WebAppIdle.ReadUtc)".Trim()) { $o.webAppIdleHours24h = [int]$WebAppIdle.Hours; $o.webAppIdleReadUtc = "$($WebAppIdle.ReadUtc)".Trim() }
+    }
     $o.items = [object[]]$it
     ConvertTo-Json -InputObject $o -Depth 8 -Compress
+}
+
+function Get-SIWebAppIdleKept {
+    <# PURE. The idle part of a stored 'Sizing' state, as -WebAppIdle takes it (the 15-minute guard rewrites the record and keeps
+       it unchanged): @{ Hours; ReadUtc; SinceUtc } or $null. #>
+    param($State)
+    if (-not $State) { return $null }
+    $p = { param($n) if ($State.PSObject.Properties[$n]) { $State.$n } else { $null } }
+    $since = & $p 'webAppChoiceSinceUtc'; $h = & $p 'webAppIdleHours24h'; $read = & $p 'webAppIdleReadUtc'
+    if ($null -eq $since -and $null -eq $h) { return $null }
+    $txt = { param($v) if ($null -eq $v) { '' } elseif ($v -is [datetime]) { $(if ($v.Kind -eq [DateTimeKind]::Unspecified) { [datetime]::SpecifyKind($v, [DateTimeKind]::Utc) } else { $v.ToUniversalTime() }).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { "$v" } }
+    [pscustomobject]@{ Hours = $(if ($null -ne $h -and "$h" -match '^\d+$') { [int]$h } else { $null }); ReadUtc = (& $txt $read); SinceUtc = (& $txt $since) }
+}
+
+function ConvertFrom-SIWebAppIdleMetrics {
+    <# PURE (WEBAPP-ONDEMAND-1 v3 point 9). An Azure Monitor metrics answer for Replicas (PT1H, Minimum) -> @{ Ok; Hours; Why }:
+       Hours = the hours whose minimum was an explicit 0; an hour without a data point is no reading for that hour (never
+       counted as idle). No data point with a value at all = no proof (Ok $false) -- never a 0 for that. #>
+    param($Answer)
+    $pts = @()
+    try { foreach ($m in @($Answer.value)) { foreach ($ts in @($m.timeseries)) { foreach ($d in @($ts.data)) { if ($d) { $pts += $d } } } } } catch { $pts = @() }
+    $vals = @($pts | Where-Object { $_.PSObject.Properties['minimum'] -and $null -ne $_.minimum })
+    if (-not $vals.Count) { return [pscustomobject]@{ Ok = $false; Hours = $null; Why = 'the Replicas metric has no data point for the last 24 h' } }
+    $idle = @($vals | Where-Object { [double]$_.minimum -eq 0 }).Count
+    [pscustomobject]@{ Ok = $true; Hours = [int][Math]::Min(24, $idle); Why = '' }
+}
+
+function Read-SIWebAppIdleHours {
+    <# The web app's idle hours of the 24 h before -NowUtc: GET <app id>/providers/Microsoft.Insights/metrics (Replicas, PT1H,
+       Minimum, api-version 2023-10-01) with the updater's EXISTING identity (Contributor on the resource group reads metrics).
+       @{ Ok; Hours; Why } -- a failed read (no right, an error, no data) is Ok $false: the field is then left out, never 0. #>
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$ResourceId, [Parameter(Mandatory)][datetime]$NowUtc)
+    try {
+        # 24 WHOLE hours (PT1H buckets that start on the hour): the window ends at the last full hour before the read
+        $u0 = $NowUtc.ToUniversalTime(); $to = New-Object DateTime $u0.Year, $u0.Month, $u0.Day, $u0.Hour, 0, 0, ([DateTimeKind]::Utc); $from = $to.AddHours(-24)
+        $span = '{0}/{1}' -f $from.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture), $to.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        $u = 'https://management.azure.com{0}/providers/Microsoft.Insights/metrics?api-version=2023-10-01&metricnames=Replicas&interval=PT1H&aggregation=Minimum&timespan={1}' -f $ResourceId.TrimEnd('/'), $span
+        ConvertFrom-SIWebAppIdleMetrics (Invoke-SIRestJson -Rest $Rest -Uri $u -What 'the web app''s Replicas metric')
+    } catch { [pscustomobject]@{ Ok = $false; Hours = $null; Why = $_.Exception.Message } }
+}
+
+function Get-SIWebAppIdleRecord {
+    <#
+        PURE (WEBAPP-ONDEMAND-1 v3 point 9). What the updater keeps of the idle proof on its daily run. -Previous: the stored
+        'Sizing' state; -AlwaysOn: the web app's choice now (min replicas >= 1); -CreatedUtc: when the app was made (ARM
+        systemData.createdAt, '' unknown); -Reading: Read-SIWebAppIdleHours' answer ($null = not read). Returns @{ Hours; ReadUtc;
+        SinceUtc; Why }:
+          * SinceUtc = when the current choice took effect: now when the stored choice differs (a change); else the stored value;
+            never before the app was made; no stored state and no creation time = now (counted as a fresh install);
+          * the reading is kept only when it was read AND at least 24 h have passed since SinceUtc -- a failed read, or one
+            inside the first 24 h after an install or a change, keeps NO reading (the heartbeat then leaves the field out).
+    #>
+    param($Previous, [Parameter(Mandatory)][bool]$AlwaysOn, [AllowEmptyString()][string]$CreatedUtc = '', $Reading, [Parameter(Mandatory)][datetime]$NowUtc)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $now = $NowUtc.ToUniversalTime(); $iso = { param($d) $d.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) }
+    $parse = { param($s) if ($s -is [datetime]) { if ($s.Kind -eq [DateTimeKind]::Unspecified) { return [datetime]::SpecifyKind($s, [DateTimeKind]::Utc) }; return $s.ToUniversalTime() }; $d = [datetime]::MinValue; if ("$s".Trim() -and [datetime]::TryParse("$s", $inv, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$d)) { $d } else { $null } }
+    $prevOn = $null; if ($Previous -and $Previous.PSObject.Properties['webAppAlwaysOn'] -and $Previous.webAppAlwaysOn -is [bool]) { $prevOn = [bool]$Previous.webAppAlwaysOn }
+    $prevSince = if ($Previous -and $Previous.PSObject.Properties['webAppChoiceSinceUtc']) { & $parse $Previous.webAppChoiceSinceUtc } else { $null }
+    $created = & $parse $CreatedUtc
+    $since = $null
+    if ($null -ne $prevOn -and $prevOn -ne $AlwaysOn) { $since = $now }
+    elseif ($prevSince) { $since = $prevSince }
+    elseif ($created) { $since = $created }
+    elseif (-not $Previous) { $since = $now }
+    if ($since -and $created -and $created -gt $since) { $since = $created }
+    $sinceTxt = if ($since) { & $iso $since } else { '' }
+    if (-not $Reading -or -not $Reading.Ok) { return [pscustomobject]@{ Hours = $null; ReadUtc = ''; SinceUtc = $sinceTxt; Why = $(if ($Reading) { 'the idle hours could not be read ({0}) -- left out' -f $Reading.Why } else { 'the idle hours were not read' }) } }
+    if ($since -and ($now - $since).TotalHours -lt 24) { return [pscustomobject]@{ Hours = $null; ReadUtc = ''; SinceUtc = $sinceTxt; Why = 'less than 24 h since the install or the last change of the 24 x 7 choice -- the idle hours are left out' } }
+    [pscustomobject]@{ Hours = [int]$Reading.Hours; ReadUtc = (& $iso $now); SinceUtc = $sinceTxt; Why = '' }
 }
 
 function ConvertFrom-SISizingStateJson {

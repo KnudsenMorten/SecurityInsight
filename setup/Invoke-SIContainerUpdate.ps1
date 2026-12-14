@@ -970,7 +970,7 @@ function Invoke-SIUpdateSizingRule {
         foreach ($i in @($sq.Items)) { $items.Add($i) }
         # the apps: the web app and the MCP app -- reserved and the 7-day peak; the MCP app only while AI is on
         $namesLib = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'engine', '_shared', 'SI-InstallNames.ps1')
-        $webName = 'ca-si-management'; $mcpName = 'ca-si-mcp'
+        $webName = 'ca-si-management'; $mcpName = 'ca-si-mcp'; $webAppRead = $null
         if (Test-Path -LiteralPath $namesLib) { . $namesLib; $webName = Get-SIInstallName -Role web; try { $mcpName = Get-SIInstallName -Role mcp } catch { } }
         $ai = Test-SIAiOn -Value (Get-SIUpdateSetting -Name 'SI_EnableAI')
         $mc = Invoke-SIMcpAppScale -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Name $mcpName -AiOn $ai -WhatIf:$wi
@@ -987,6 +987,7 @@ function Invoke-SIUpdateSizingRule {
                 $ov = ConvertFrom-SISizingOverride -Value (Get-SISizingTag -Resource $app -Name (Get-SISizingConfig).OverrideTag)
                 $mr = 0; try { if ($null -ne $app.properties.template.scale.minReplicas) { $mr = [int]$app.properties.template.scale.minReplicas } } catch { }
                 $aoV = if ($an -eq $webName) { $mr -ge 1 } else { $null }
+                if ($an -eq $webName) { $webAppRead = $app }
                 $items.Add((New-SISizingItem -Name $an -Kind app -ReservedCpu ([double]$c0.resources.cpu) -ReservedMemGi (ConvertTo-SIJobMemoryGi ([string]$c0.resources.memory)) `
                     -PeakCpu7d $(if ($pc.Count) { [double]$pc.Maximum / 1e9 } else { $null }) -PeakMemGi7d $(if ($pm.Count) { [double]$pm.Maximum / 1GB } else { $null }) -OverridePinned ([bool]($ov -and $ov.Ok)) `
                     -AlwaysOn $aoV -MinReplicas $mr))
@@ -994,7 +995,17 @@ function Invoke-SIUpdateSizingRule {
         }
         # the record (cfg.InstallState 'Sizing', saved by the updater) -- the auto-raises the 15-minute guard recorded are kept
         $webItem = @($items | Where-Object { $_ -and [string]$_.name -eq $webName -and $_.PSObject.Properties['alwaysOn'] })[0]
-        $global:SI_UpdateSizing = ConvertTo-SISizingStateJson -Items $items.ToArray() -NowUtc $now -WebAppAlwaysOn $(if ($webItem) { [bool]$webItem.alwaysOn } else { $null })
+        # WEBAPP-ONDEMAND-1 v3 point 9: the idle proof -- the web app's Replicas metric (PT1H minimum) over the last 24 h, read
+        # with this identity (Contributor on the resource group reads metrics); kept only when read and 24 h after an install or a
+        # change of the choice (Get-SIWebAppIdleRecord); a failed read keeps none (the heartbeat leaves the field out, never 0)
+        $idle = $null
+        if ($webItem -and $webAppRead) {
+            $created = ''; try { $created = [string]$webAppRead.systemData.createdAt } catch { $created = '' }
+            $reading = Read-SIWebAppIdleHours -Rest $rest -ResourceId ([string]$webAppRead.id) -NowUtc $now
+            $idle = Get-SIWebAppIdleRecord -Previous $state -AlwaysOn ([bool]$webItem.alwaysOn) -CreatedUtc $created -Reading $reading -NowUtc $now
+            Info $(if ($idle.Why) { 'sizing: web app idle hours: {0}' -f $idle.Why } else { 'sizing: web app idle hours: {0} of the last 24 h at zero replicas' -f $idle.Hours })
+        }
+        $global:SI_UpdateSizing = ConvertTo-SISizingStateJson -Items $items.ToArray() -NowUtc $now -WebAppAlwaysOn $(if ($webItem) { [bool]$webItem.alwaysOn } else { $null }) -WebAppIdle $idle
     } catch { Warn ("sizing: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
 }
 # #1510 THE FOLDED TICK (coordinator 2026-11-29: heartbeat + sign-in methods in ONE 15-minute job, each part its own time budget;

@@ -401,7 +401,10 @@ function Save-SICutoverRecord {
     [IO.File]::WriteAllText($Path, ($Record | ConvertTo-Json -Depth 30))
     $line = ''
     if ($Sql -and $StateName -and $Record['sqlServer'] -and $Record['database']) {
-        $short = (@{ at = $Record['utc']; applied = (@($Record['applied']) -join ','); file = (Split-Path -Leaf $Path) } | ConvertTo-Json -Compress)
+        $sh = @{ at = $Record['utc']; applied = (@($Record['applied']) -join ','); file = (Split-Path -Leaf $Path) }
+        # Set-SISizing: the web app's 24 x 7 tag value it wrote, and when (WEBAPP-ONDEMAND-1 v3 point 9, the heartbeat's source)
+        if ($Record.Contains('webAppAlwaysOn')) { $sh['webAppAlwaysOn'] = $Record['webAppAlwaysOn'] }
+        $short = ($sh | ConvertTo-Json -Compress)
         try { $null = & $Sql ([string]$Record['sqlServer']) ([string]$Record['database']) (Get-SICutoverInstallStateSql -Name $StateName -Value $short -By ([string]$Record['script'])) 'keep the cut-over''s rollback record in the install' $false; $line = 'kept in the install too (cfg.InstallState ' + $StateName + ')' }
         catch { $line = ('NOT kept in the install ({0}) -- the local file is the record' -f $_.Exception.Message) }
     }

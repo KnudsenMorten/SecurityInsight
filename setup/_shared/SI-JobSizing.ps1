@@ -1045,10 +1045,12 @@ $script:SIWebAppEarlierDefaults = @(@(4.0, 8.0), @(3.75, 7.5), @(2.0, 4.0))
 # the web app's minimum replicas: the setting WebAppAlwaysOn (framework WEBAPP-ONDEMAND-1, owner 2026-11-29:
 # "customers can decide to enable/disable the web app 24x7 or let it start on demand ... on demand by default"), recorded on the
 # app as the tag invardia-webapp-alwayson. true = 1 (24 x 7), false = 0 (on demand: an HTTP scale rule starts a replica).
-# THE DEFAULT STAYS 24 x 7 IN THIS BUILD: the web app still runs background work (the management report and Get Started
-# reminder schedulers, the support grant sweep, the guest lookup -- #1510 inventory) that must move into a job before an
-# install may go on demand by default. Flip SIWebAppAlwaysOnDefault to $false (the ONLY place) once that move has shipped.
-$script:SIWebAppAlwaysOnDefault = $true
+# THE DEFAULT IS ON DEMAND (3.1.93, owner: the always-on web apps "add huge cost"): the two schedulers that must run without a
+# visitor (the management reports, the Waiting for you reminder) are started at each due send time by the heartbeat job's wake
+# (engine\_shared\SI-WebAppWake.ps1); the other background work in the web app only matters while it runs (#1510 inventory,
+# tests\pester\SIv3-WebOnDemand.Tests.ps1). An install whose setting or tag says true keeps 24 x 7. The engine's mirror:
+# engine\_shared\SI-HeartbeatFields.ps1 WebAppAlwaysOnDefault (the same value).
+$script:SIWebAppAlwaysOnDefault = $false
 $script:SIWebAppAlwaysOnTag = 'invardia-webapp-alwayson'
 $script:SIWebAppMinReplicas = 1
 # what one revision of a Consumption container app may hold (all its containers together)

@@ -1,0 +1,22 @@
+{
+  "version": "3.1.93",
+  "date": "2026-12-13",
+  "type": "feature",
+  "summary": "The web app starts on demand and stops when nobody uses it, which lowers your Azure cost.",
+  "new": [
+    {
+      "title": "The web app starts on demand",
+      "text": "It stops when nobody uses it and starts on the first visit. The first page after a quiet time can take some seconds."
+    },
+    {
+      "title": "On demand or around the clock",
+      "text": "The setting Web app runs around the clock keeps it running all the time. An installation that chose it keeps it."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Report mails are still sent",
+      "text": "The web app is started when a management report or reminder is due, so the mail goes out within about 15 minutes of its time."
+    }
+  ]
+}

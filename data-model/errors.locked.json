@@ -2446,5 +2446,30 @@
     ],
     "lesson": null,
     "since": null
+  },
+  {
+    "code": "si-flow-1222",
+    "title": "The web app could not be started for a scheduled mail",
+    "causeClass": "settings-unreachable",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "A scheduled report or the daily reminder was due, and SecurityInsight could not start its web app to prepare it. It tries again every hour, and the mail also goes out the next time someone opens SecurityInsight.",
+    "internalNote": "3.1.93 WEBAPP-ONDEMAND-1 points 3 + 8: the heartbeat job (engine/_shared/SI-WebAppWake.ps1 Invoke-SIWebAppWake, every regular tick) sends ONE anonymous GET of the on-demand web app's /healthz when a management report's send time (cfg.MgmtReport) or the Waiting for you reminder's hour (SIWeb_GetStartedReminderHourUtc) fell due and is not sent yet -- once per due time, recorded in cfg.InstallState 'WebAppWake'. Said with this code when the app did not answer within 90 s twice (a private ingress the job cannot resolve, an app that does not start, a 403 from the ingress's IP restrictions with no replica running), when its address could not be read through ARM (no subscription / resource group / name known, the app unreadable), and ONCE when an item is still not sent after 4 wakes an hour apart (answered is not sent: a report counts as sent when its period is claimed and its mail is in cfg.ReportMail; the reminder when today's row is queued). The reminder is woken for only while the web app's marker (audit row getstarted.reminder.state) says waiting or a guard hold waits. Never fails the heartbeat; nothing is held. A web app at min replicas 1 (WebAppAlwaysOn) is never called.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the heartbeat job's 'web app wake: si-flow-1222' line (it names the address and why). Check that the job's network reaches the web app's address (internal ingress, private DNS zone), and that the web app's latest revision runs."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.93"
   }
 ]

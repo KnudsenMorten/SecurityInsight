@@ -892,6 +892,10 @@ function Invoke-SIBuiltInAuthConverge {
         $cmp = Test-SIBuiltInAuthConfigMatches -Current $authBefore -Want $want
         $sl = & $supportLine; if ($sl) { $lines.Add($sl) }   # (only the shared-key note can be left here: said, not blocking)
         if ($secretNow -and $cmp.Ok -and $switched) {
+            # WEBAPP-ONDEMAND-1 point 7: a RESUMED install (the sign-in set by an earlier run) waits for the latest revision's
+            # replicas too (scaled to zero = fine; broken = restarted once, then run the install again)
+            $rwR = Wait-SIBuiltInAuthRevisionReady -Arm $rawArm -AppId $AppId -Sleep $Sleep -Tries $RevisionTries -PauseSeconds $PauseSeconds -AppApiVersion $AppApiVersion
+            if (-not $rwR.Ok) { $lines.Add(('{0}: WARNING: Microsoft''s built-in sign-in is set up, but the web app''s revision does not run: {1}' -f $web, $rwR.Why)); return (& $res $false 'failed') }
             $p = $null; if ($Probe) { try { $p = & $Probe ("https://$fqdn/") } catch { $p = $null } }
             if ($p -and -not (Test-SIBuiltInAuthAnonymousRefused -Probe $p)) {
                 $lines.Add(('{0}: WARNING: Microsoft''s built-in sign-in is set up, but a request without a sign-in was answered with HTTP {1} -- the next update checks again' -f $web, [int]$p.Status))
@@ -933,6 +937,10 @@ function Invoke-SIBuiltInAuthConverge {
             if ($i -lt $Tries) { & $Sleep $PauseSeconds }
         }
         if (-not $ok) { throw ('the sign-in configuration does not read back ({0})' -f ((Test-SIBuiltInAuthConfigMatches -Current $last -Want $want).Diff -join ', ')) }
+        # 2b. WEBAPP-ONDEMAND-1 point 7: after the built-in sign-in is set, the latest revision's REPLICAS run before anything
+        #     else (a revision scaled to zero is fine; a broken one is restarted once, then: run the install again)
+        $rwA = Wait-SIBuiltInAuthRevisionReady -Arm $rawArm -AppId $AppId -Sleep $Sleep -Tries $RevisionTries -PauseSeconds $PauseSeconds -AppApiVersion $AppApiVersion
+        if (-not $rwA.Ok) { throw ('after the sign-in was set, the web app''s revision does not run: {0}' -f $rwA.Why) }
         # 3. an anonymous request must be refused (never page content)
         if (-not $Probe) { throw 'no way to send a request without a sign-in -- it could not be proven that one is refused' }
         $probeRoot = {
@@ -963,6 +971,9 @@ function Invoke-SIBuiltInAuthConverge {
                 if ($i -lt $Tries) { & $Sleep $PauseSeconds }
             }
             if (-not $rb.Ok) { throw ('the web app does not read back switched ({0})' -f $rb.Why) }
+            # WEBAPP-ONDEMAND-1 point 7: the switch made a new revision -- its replicas run (or it is scaled to zero) first
+            $rwS = Wait-SIBuiltInAuthRevisionReady -Arm $rawArm -AppId $AppId -Sleep $Sleep -Tries $RevisionTries -PauseSeconds $PauseSeconds -AppApiVersion $AppApiVersion
+            if (-not $rwS.Ok) { throw ('after the switch, the web app''s new revision does not run: {0}' -f $rwS.Why) }
         }
         # 5. after the switch: still refused, and the platform's own sign-in answers
         $why1 = & $probeRoot

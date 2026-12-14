@@ -748,7 +748,7 @@ Describe 'THE WEB APP''S SIZE: every update SETS 1 CPU / 2 GiB (#1510, owner 202
             if ($WithFront) { $cs += [pscustomobject]@{ name = 'signin-front'; image = 'acr.io/signin-front:1.0.0'; resources = [pscustomobject]@{ cpu = 0.25; memory = '0.5Gi' } } }
             [pscustomobject]@{ name = 'ca-si-management'; properties = [pscustomobject]@{ provisioningState = $State
                 configuration = [pscustomobject]@{ secrets = @([pscustomobject]@{ name = 's'; keyVaultUrl = 'https://kv/secrets/x' }); ingress = [pscustomobject]@{ external = $true } }
-                template = [pscustomobject]@{ revisionSuffix = 'v42'; scale = [pscustomobject]@{ minReplicas = 1; maxReplicas = 2 }; containers = $cs } } }
+                template = [pscustomobject]@{ revisionSuffix = 'v42'; scale = [pscustomobject]@{ minReplicas = 0; maxReplicas = 2; rules = @([pscustomobject]@{ name = 'http-on-demand'; http = [pscustomobject]@{ metadata = [pscustomobject]@{ concurrentRequests = '50' } } }) }; containers = $cs } } }
         }
         # a fake ARM: a PATCH replaces the app's template (so the read-back sees what was sent)
         $script:AppRest = {
@@ -810,7 +810,7 @@ Describe 'THE WEB APP''S SIZE: every update SETS 1 CPU / 2 GiB (#1510, owner 202
             (Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0).Action | Should -Be 'keep' -Because "$($s[0]) CPU / $($s[1]) is not a size the product gave"
             @($script:AppWorld.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 0
         }
-        New-SIWebAppSizePatchBody -App (New-App -Cpu '1' -Memory '2Gi') | Should -BeNullOrEmpty
+        New-SIWebAppSizePatchBody -App (New-App -Cpu '1' -Memory '2Gi') -MinReplicas 0 | Should -BeNullOrEmpty
         # 1.5 CPU with 6 GiB (not a pair Azure takes, under a 2 / 4 rule): CPU raised to 3 to match the memory
         $p = (New-SIWebAppSizePatchBody -App (New-App -Cpu '1.5' -Memory '6Gi') -Cpu 2 -MemoryGi 4 | ConvertFrom-Json).properties.template.containers[0].resources
         ([string]$p.cpu, [string]$p.memory) | Should -Be @('3', '6Gi')

@@ -1,5 +1,17 @@
 # What's new in SecurityInsight
 
+## 3.1.94 · 2026-12-15 · Security
+
+Security update: rebuilt with Microsoft's .NET 10.0.405 SDK image (15 December 2026).
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security updates for the base images** - SecurityInsight's containers are rebuilt with Microsoft's .NET 10.0.405 SDK image of 15 December 2026. The web app and MCP server run on Microsoft's newest ASP.NET Core image, which is from 8 December.
+
 ## 3.1.93 · 2026-12-13 · Feature update
 
 The web app starts on demand and stops when nobody uses it, which lowers your Azure cost.

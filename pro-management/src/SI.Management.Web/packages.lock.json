@@ -4,14 +4,14 @@
     "net10.0": {
       "Microsoft.Identity.Web": {
         "type": "Direct",
-        "requested": "[3.14.1, )",
-        "resolved": "3.14.1",
-        "contentHash": "UjS1NpyVeLFK/orYvg4a00O2AdLA7NV/B+fhiaRhHQwpWFWS2jS7nrEWm0WUt9fQD+jJMNfnMVRj4ow3BFBcMg==",
+        "requested": "[3.16.0, )",
+        "resolved": "3.16.0",
+        "contentHash": "IFoV56lB354rnF5auVrHgamrgrkkrw6c8WlpF9lYyFlAo7AfB9MIUVNdiIsqkD3F5WxIeOnsRRYjs1tOBsmrBw==",
         "dependencies": {
-          "Microsoft.Identity.Web.Certificate": "3.14.1",
-          "Microsoft.Identity.Web.Certificateless": "3.14.1",
-          "Microsoft.Identity.Web.TokenAcquisition": "3.14.1",
-          "Microsoft.Identity.Web.TokenCache": "3.14.1",
+          "Microsoft.Identity.Web.Certificate": "3.16.0",
+          "Microsoft.Identity.Web.Certificateless": "3.16.0",
+          "Microsoft.Identity.Web.TokenAcquisition": "3.16.0",
+          "Microsoft.Identity.Web.TokenCache": "3.16.0",
           "Microsoft.IdentityModel.Protocols.OpenIdConnect": "8.14.0",
           "Microsoft.IdentityModel.Validators": "8.14.0",
           "System.IdentityModel.Tokens.Jwt": "8.14.0"
@@ -174,42 +174,42 @@
       },
       "Microsoft.Identity.Web.Certificate": {
         "type": "Transitive",
-        "resolved": "3.14.1",
-        "contentHash": "tjC6sS2n1+kIEI7VMeRTc1OKBagJQ04v3jI2ZKJPyprTkJQaR1LDhCWT4inVsiSov/w3MuQBd5fuQzDF2ReAeg==",
+        "resolved": "3.16.0",
+        "contentHash": "ikUcQCtsxiyI8iGiB1pGUaFbucv9m3Enn76ueuZ5WW7osgT2hBWUChIemWrauke2JoWiWvtVOx/vwVaIDMbAtA==",
         "dependencies": {
           "Azure.Identity": "1.11.4",
           "Azure.Security.KeyVault.Certificates": "4.6.0",
           "Azure.Security.KeyVault.Secrets": "4.6.0",
           "Microsoft.Identity.Abstractions": "9.3.0",
-          "Microsoft.Identity.Web.Certificateless": "3.14.1",
-          "Microsoft.Identity.Web.Diagnostics": "3.14.1"
+          "Microsoft.Identity.Web.Certificateless": "3.16.0",
+          "Microsoft.Identity.Web.Diagnostics": "3.16.0"
         }
       },
       "Microsoft.Identity.Web.Certificateless": {
         "type": "Transitive",
-        "resolved": "3.14.1",
-        "contentHash": "RvczKc/kZnqkeTshOu6fFjsW3GVp4mYs7JbGX5O0PdKA3TQj/x/TAUO65piSMsroBzx2CaWu69U7dT7CiOQtQw==",
+        "resolved": "3.16.0",
+        "contentHash": "1TXzDqOTwioxQb6lcxTu226EZUcX/VsDYBIRznAr247Y6kFFdCUMT8NJ9p+I99yTsQgp7Xcsv1LiB8ql/NCITg==",
         "dependencies": {
-          "Microsoft.Identity.Client": "4.76.0",
+          "Microsoft.Identity.Client": "4.83.1",
           "Microsoft.IdentityModel.JsonWebTokens": "8.14.0"
         }
       },
       "Microsoft.Identity.Web.Diagnostics": {
         "type": "Transitive",
-        "resolved": "3.14.1",
-        "contentHash": "ZskctXGcrFxJZrO75Yc/BvhrKb7L/0O2e+NplCtjW1ItWkBT/Fo5f2CFuTN/Lkbe/ET1HoBIG4hTukm08KMQdQ=="
+        "resolved": "3.16.0",
+        "contentHash": "0guyo0Hq15I9H8btOSDQEzgok1N6HvwDFKP4q6XR9XY6PLqVXezh3BUCGs3WlOK3yyUk6qjEk+HZQHKtRV8WMw=="
       },
       "Microsoft.Identity.Web.TokenAcquisition": {
         "type": "Transitive",
-        "resolved": "3.14.1",
-        "contentHash": "zw+GWuPq6WjHxKmY9Vb1rnoI/Uy+m3WgNVSKXaYnpeShNSFJdYjcbWvXbLXfse6rFhTWo3VeZbCeAZ3z/Ko7Tg==",
+        "resolved": "3.16.0",
+        "contentHash": "hgOhI5Ybe+Jqdd3YWBuqdfmsBU8Vrk2W8e9DQDNnLl62yRhOE1bP25fXYJFNbW81XRV/z5JUQJxV9gJI8VW/Yg==",
         "dependencies": {
           "Microsoft.AspNetCore.Authentication.JwtBearer": "9.0.0",
           "Microsoft.AspNetCore.Authentication.OpenIdConnect": "9.0.0",
           "Microsoft.Identity.Abstractions": "9.3.0",
-          "Microsoft.Identity.Web.Certificate": "3.14.1",
-          "Microsoft.Identity.Web.Certificateless": "3.14.1",
-          "Microsoft.Identity.Web.TokenCache": "3.14.1",
+          "Microsoft.Identity.Web.Certificate": "3.16.0",
+          "Microsoft.Identity.Web.Certificateless": "3.16.0",
+          "Microsoft.Identity.Web.TokenCache": "3.16.0",
           "Microsoft.IdentityModel.Logging": "8.14.0",
           "Microsoft.IdentityModel.LoggingExtensions": "8.14.0",
           "Microsoft.IdentityModel.Protocols.OpenIdConnect": "8.14.0",
@@ -218,12 +218,12 @@
       },
       "Microsoft.Identity.Web.TokenCache": {
         "type": "Transitive",
-        "resolved": "3.14.1",
-        "contentHash": "KCHqUSxAeM5I21tKh9qz09keZJxLU3VUyX0th0tFnwJwKAoROrABvhNi5RG8nM1j5i+gBnEQVxWxAJDRr462nA==",
+        "resolved": "3.16.0",
+        "contentHash": "+aHkINO5o0adbEDVohDZl5JYa/4zcF2+/A6Xlz7dp5UQm1gewp6Po9S+Ejzohp17rJL+w9FbvhZ66yecW/KraA==",
         "dependencies": {
-          "Microsoft.Identity.Client": "4.76.0",
-          "Microsoft.Identity.Web.Diagnostics": "3.14.1",
-          "System.Security.Cryptography.Pkcs": "9.0.0"
+          "Microsoft.Identity.Client": "4.83.1",
+          "Microsoft.Identity.Web.Diagnostics": "3.16.0",
+          "System.Security.Cryptography.Pkcs": "9.0.18"
         }
       },
       "Microsoft.IdentityModel.Abstractions": {

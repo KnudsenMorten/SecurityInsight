@@ -1,5 +1,17 @@
 # What's new in SecurityInsight
 
+## 3.1.95 · 2026-12-16 · Security
+
+Security update: Microsoft's ASP.NET Core image of 15 December 2026.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security update for the web app's base image** - The web app and the MCP server run on Microsoft's newest ASP.NET Core image, which is from 15 December 2026.
+
 ## 3.1.94 · 2026-12-15 · Security
 
 Security update: rebuilt with Microsoft's .NET 10.0.405 SDK image (15 December 2026).

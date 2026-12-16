@@ -19,7 +19,7 @@ RUN dotnet publish pro-management/src/SI.Management.Mcp/SI.Management.Mcp.csproj
 
 # IMAGE-PATCH-1 (2026-11-10): the runtime is Ubuntu 24.04 CHISELED (no shell, no package manager; non-root by default). The
 # -extra flavour (ICU + tzdata) because the MCP server answers with the same culture-formatted values as the web app.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled-extra@sha256:ec3eec864c197dc642d95cb0c5439cf4c8b8b2d12a1de3d93438580f3dace63e AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled-extra@sha256:d423e62cc92855b5bfcd0ddde7d03d11731d5e689ec82f7e93a1756302a400a8 AS runtime
 WORKDIR /app
 COPY --from=build /app .
 ENV ASPNETCORE_HTTP_PORTS=8080 \

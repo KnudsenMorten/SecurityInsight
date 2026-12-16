@@ -13,6 +13,11 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.95 — Security update: Microsoft's ASP.NET Core image of 15 December 2026
+
+### Security
+- **The web app and the MCP server run on Microsoft's newest ASP.NET Core image.** It is from 15 December 2026.
+
 ## v3.1.94 — Security update: rebuilt with Microsoft's .NET 10.0.405 SDK image (15 December 2026)
 
 ### Security

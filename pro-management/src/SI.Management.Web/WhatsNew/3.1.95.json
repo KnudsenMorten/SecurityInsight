@@ -1,0 +1,13 @@
+{
+  "version": "3.1.95",
+  "date": "2026-12-16",
+  "type": "security",
+  "summary": "Security update: Microsoft's ASP.NET Core image of 15 December 2026.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Security update for the web app's base image",
+      "text": "The web app and the MCP server run on Microsoft's newest ASP.NET Core image, which is from 15 December 2026."
+    }
+  ]
+}

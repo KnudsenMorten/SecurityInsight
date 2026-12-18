@@ -217,11 +217,21 @@ Describe 'the engine''s and the web app''s rights on the support grant (least pr
         # #1637: the ONE other read of a cfg.Support* table -- the heartbeat's SELECT of the updater's check of the support
         # query job (cfg.SupportQueryInstall.DriftJson, Get-SIHeartbeatFieldsCfgSql in engine\_shared\SI-HeartbeatFields.ps1,
         # for si-upd-0808). A read only: the engine is DENIED every write to that table (SI-EngineGrants.ps1).
+        # owner 2026-12-16 (support add-person): the grant job's check of a signed change request reads the install's own ids
+        # and recorded support level from the same row (engine\_shared\SI-SupportAccessAdd.ps1, Get-SISupportAccessAddHandoverSql
+        # 'Install') -- a read only, as above.
         $allowedReads = @(@($refs | Where-Object { $_.Object -eq 'cfg.SupportQueryInstall' -and $_.Permission -eq 'SELECT' }))
-        @($allowedReads | ForEach-Object { ([string]$_.File).Replace('\', '/') } | Sort-Object -Unique) | Should -Be @('engine/_shared/SI-HeartbeatFields.ps1')
+        # SUPPORT-CHANGE-SIGNED-1: the signed support-session open's gate reads the install's own Invardia ids there too (read only)
+        @($allowedReads | ForEach-Object { ([string]$_.File).Replace('\', '/') } | Sort-Object -Unique) | Should -Be @('engine/_shared/SI-HeartbeatFields.ps1', 'engine/_shared/SI-SupportAccessAdd.ps1', 'engine/support-grant/SI-SupportChangeVerify.ps1')
         $refs = @($refs | Where-Object { -not ($_.Object -eq 'cfg.SupportQueryInstall' -and $_.Permission -eq 'SELECT') })
+        # owner decision a916bd92 (2026-12-16, "A) Yes: give the engine EXECUTE on that one procedure"): the ONE new right --
+        # EXECUTE on cfg.SupportChangeClaim, called ONLY from the signed open's batch in the gate file (the nonce claimed once in
+        # the add-person journal cfg.SupportChangeJournal, in the open's own transaction). No other cfg.Support* procedure.
+        $claim = @($refs | Where-Object { $_.Object -eq 'cfg.SupportChangeClaim' })
+        @($claim | ForEach-Object { '{0}|{1}' -f ([string]$_.File).Replace('\', '/'), $_.Permission } | Sort-Object -Unique) | Should -Be @('engine/support-grant/SI-SupportChangeVerify.ps1|EXECUTE', 'engine/support-grant/SI-SupportChangeVerify.ps1|VIEW') -Because 'VIEW is the name in HAS_PERMS_BY_NAME: whether the claim''s right is in place; EXECUTE gives it'
+        @($refs | Where-Object { $_.Object -eq 'cfg.SupportChangeJournal' }) | Should -BeNullOrEmpty -Because 'the engine never touches the journal table itself -- only through the one procedure'
         @($refs | Where-Object { $_.Permission -notin 'EXECUTE', 'VIEW' }) | Should -BeNullOrEmpty
-        @($refs | Where-Object Permission -eq 'EXECUTE' | ForEach-Object Object | Sort-Object -Unique) | Should -Be @('cfg.SupportGrantClose', 'cfg.SupportGrantOpen', 'cfg.SupportGrantStatus', 'cfg.SupportGrantSweep')
+        @($refs | Where-Object Permission -eq 'EXECUTE' | ForEach-Object Object | Sort-Object -Unique) | Should -Be @('cfg.SupportChangeClaim', 'cfg.SupportGrantClose', 'cfg.SupportGrantOpen', 'cfg.SupportGrantStatus', 'cfg.SupportGrantSweep')
     }
     It 'the web app: EXECUTE on the sweep only; its sweep sends nothing but the procedure' {
         $g = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'pro-management\deploy\SI-ManagementGrants.ps1'))

@@ -149,14 +149,16 @@ function Build-SIDataEvidence {
         [hashtable]$Index = @{},
         [hashtable]$EvidenceProfiles = @{},
         [int]$MaxKeyLength = 256,
-        [hashtable]$Suspects = @{}
+        [hashtable]$Suspects = @{},
+        # the CIs' names for a suspect whose other CI is not in -Set (a batch of the load): AssetKey -> the asset; none = -Set's own
+        [AllowNull()][hashtable]$AssetOf = $null
     )
     $joinable = @{}; foreach ($t in @(Get-SIJoinableIdTypes)) { $joinable[(Get-SICanonicalIdType -Type $t).ToLowerInvariant()] = $true }
     $evidence = New-Object System.Collections.Generic.List[object]
     $conflicts = New-Object System.Collections.Generic.List[object]
     $correlation = New-Object System.Collections.Generic.List[object]
     $skipped = 0
-    $assetOf = @{}; foreach ($a in @($Set.Assets)) { $assetOf[[string]$a.AssetKey] = $a }
+    if ($null -eq $AssetOf) { $AssetOf = @{}; foreach ($a in @($Set.Assets)) { $AssetOf[[string]$a.AssetKey] = $a } }
 
     foreach ($a in @($Set.Assets)) {
         $key = [string]$a.AssetKey
@@ -455,7 +457,8 @@ function Invoke-SIDataEvidence {
         [hashtable]$Index = @{},
         [hashtable]$EvidenceProfiles = @{},
         [ref]$ChunkChars,
-        [scriptblock]$Log
+        [scriptblock]$Log,
+        [int]$BatchCis = 2000
     )
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Host ('[{0}] {1}' -f $level, $msg) } }
     if (-not $ChunkChars) { $chunkLocal = [long]0; $ChunkChars = [ref]$chunkLocal }
@@ -468,15 +471,34 @@ function Invoke-SIDataEvidence {
             $suspects = ConvertTo-SICorrelationSuspectMap -Rows $rows
         } catch { & $Log 'WARN' ("  the correlation suspects could not be read for the evidence ({0}) -- no possible duplicate is shown for this load" -f $_.Exception.Message) }
     }
-    $built = Build-SIDataEvidence -Set $Set -Index $Index -EvidenceProfiles $EvidenceProfiles -Suspects $suspects
     $seenAt = Format-SIDataSqlTime -Time $CollectionTime
     $base = @{ LoadId = $CollectionId; SeenAt = $seenAt }
 
-    # #1399 written in chunks (Write-SIDataJsonRowsFrom) -- the JSON of every evidence row is never held at once
-    $nEv = Write-SIDataJsonRowsFrom -Invoke $Invoke -Sql (Get-SIDataEvidenceUpsertSql) -Source @($built.Evidence) -Params $base -ChunkChars $ChunkChars -What 'correlation evidence' -Convert {
-        param($x) ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $x.AssetKey; Source = $x.Source; RecordKind = $x.RecordKind
-        MemberAssetId = $x.MemberAssetId; KeyType = $x.KeyType; KeyValue = $x.KeyValue; MatchRule = $x.MatchRule; Confidence = $x.Confidence; IsJoinKey = [bool]$x.IsJoinKey
-        SourceLastSeen = $x.SourceLastSeen; RecordSeenAt = $x.RecordSeenAt }) }
+    # the evidence is built and written a batch of CIs at a time: a large install's evidence (a row per CI, record and key) held at
+    # once ran the job out of memory. The same rows in the same order. What is kept of every CI is its correlation row, as the text
+    # it is written with (IdChanges is known only after the history below), and the conflicts. A batch that fails stops here as one
+    # write did: no history, no correlation rows, CorrelatedAt stays empty; the next load refreshes the rows already written.
+    $assetOf = $null; if ($suspects.Count) { $assetOf = @{}; foreach ($a in @($Set.Assets)) { $assetOf[[string]$a.AssetKey] = $a } }
+    $nEv = 0L; $skippedKeys = 0; $conflicts = New-Object System.Collections.Generic.List[object]
+    $corKeys = New-Object System.Collections.Generic.List[string]; $corText = New-Object System.Collections.Generic.List[string]
+    $multi = 0; $weak = 0; $withConflict = 0; $dups = 0
+    for ($at = 0; $at -lt @($Set.Assets).Count; $at += $BatchCis) {
+        $slice = [pscustomobject]@{ Assets = $Set.Assets[$at..([Math]::Min($at + $BatchCis, $Set.Assets.Count) - 1)]; Members = $Set.Members }
+        $built = Build-SIDataEvidence -Set $slice -Index $Index -EvidenceProfiles $EvidenceProfiles -Suspects $suspects -AssetOf $assetOf
+        $nEv += Write-SIDataJsonRowsFrom -Invoke $Invoke -Sql (Get-SIDataEvidenceUpsertSql) -Source @($built.Evidence) -Params $base -ChunkChars $ChunkChars -What 'correlation evidence' -Convert {
+            param($x) ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $x.AssetKey; Source = $x.Source; RecordKind = $x.RecordKind
+            MemberAssetId = $x.MemberAssetId; KeyType = $x.KeyType; KeyValue = $x.KeyValue; MatchRule = $x.MatchRule; Confidence = $x.Confidence; IsJoinKey = [bool]$x.IsJoinKey
+            SourceLastSeen = $x.SourceLastSeen; RecordSeenAt = $x.RecordSeenAt }) }
+        $conflicts.AddRange([object[]]$built.Conflicts); $skippedKeys += $built.Skipped
+        foreach ($c in $built.Correlation) {
+            if ($c.SourceCount -ge 2) { $multi++ }; if ($c.Confidence -eq 'weak') { $weak++ }; if ($c.Conflicts -gt 0) { $withConflict++ }; if ($c.PossibleDuplicateOf) { $dups++ }
+            $corKeys.Add([string]$c.AssetKey)
+            $corText.Add((ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $c.AssetKey; AssetName = $c.AssetName; AssetKind = $c.AssetKind
+                Tier = $c.Tier; Records = [int]$c.Records; SourceCount = [int]$c.SourceCount; Sources = $c.Sources; Confidence = $c.Confidence; JoinRule = $c.JoinRule
+                Conflicts = [int]$c.Conflicts; IdChanges = [int]$c.IdChanges; PossibleDuplicateOf = $c.PossibleDuplicateOf; CmdbState = $c.CmdbState; CmdbSource = $c.CmdbSource; CmdbId = $c.CmdbId })))
+        }
+        $built = $null
+    }
 
     # the id history this load reveals -- after EVERY evidence row of the load is stamped
     $durable = @(@(Get-SIJoinableIdTypes | ForEach-Object { Get-SICanonicalIdType -Type $_ }) + 'SI_AssetId')
@@ -491,46 +513,51 @@ function Invoke-SIDataEvidence {
         if ($count.ContainsKey($t)) { $count[$t]++ }
     }
 
-    $cfItems = @($built.Conflicts | ForEach-Object { ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $_.AssetKey; Field = $_.Field; Source = $_.Source
+    $cfItems = @($conflicts | ForEach-Object { ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $_.AssetKey; Field = $_.Field; Source = $_.Source
         MemberAssetId = $_.MemberAssetId; Value = $_.Value }) })
     $nCf = 0L
     if ($cfItems.Count -gt 0) { $nCf = Write-SIDataJsonRows -Invoke $Invoke -Sql (Get-SIDataEvidenceConflictSql) -Items $cfItems -Params $base -ChunkChars $ChunkChars -What 'correlation conflicts' }
 
-    foreach ($c in $built.Correlation) { if ($changes.ContainsKey([string]$c.AssetKey)) { $c.IdChanges = [int]$changes[[string]$c.AssetKey] } }
+    # the id changes the history found, into the CI's text (a quote inside a value is escaped there, so the name with its quotes is the field)
+    if ($changes.Count) { for ($ci = 0; $ci -lt $corKeys.Count; $ci++) { if ($changes.ContainsKey($corKeys[$ci])) { $corText[$ci] = $corText[$ci].Replace(',"IdChanges":0,', (',"IdChanges":{0},' -f [int]$changes[$corKeys[$ci]])) } } }
     [void](& $Invoke (Get-SIDataEvidenceClearCorrelationSql) @{ LoadId = $CollectionId } 'scalar')
-    $nCo = Write-SIDataJsonRowsFrom -Invoke $Invoke -Sql (Get-SIDataEvidenceCorrelationSql) -Source @($built.Correlation) -Params @{ LoadId = $CollectionId } -ChunkChars $ChunkChars -What 'correlation per CI' -Convert {
-        param($x) ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $x.AssetKey; AssetName = $x.AssetName; AssetKind = $x.AssetKind
-        Tier = $x.Tier; Records = [int]$x.Records; SourceCount = [int]$x.SourceCount; Sources = $x.Sources; Confidence = $x.Confidence; JoinRule = $x.JoinRule
-        Conflicts = [int]$x.Conflicts; IdChanges = [int]$x.IdChanges; PossibleDuplicateOf = $x.PossibleDuplicateOf; CmdbState = $x.CmdbState; CmdbSource = $x.CmdbSource; CmdbId = $x.CmdbId }) }
+    $nCo = Write-SIDataJsonRowsFrom -Invoke $Invoke -Sql (Get-SIDataEvidenceCorrelationSql) -Source $corText.ToArray() -Params @{ LoadId = $CollectionId } -ChunkChars $ChunkChars -What 'correlation per CI' -Convert { param($x) $x }
     $stamped = [int](& $Invoke (Get-SIDataEvidenceStampSql) @{ LoadId = $CollectionId } 'scalar')
     if ($stamped -ne 1) { throw ("the correlation evidence of collection {0} could not be stamped" -f $CollectionId) }
-    if ($built.Skipped -gt 0) { & $Log 'WARN' ("  {0} correlation key(s) are longer than the evidence columns and were not stored" -f $built.Skipped) }
+    if ($skippedKeys -gt 0) { & $Log 'WARN' ("  {0} correlation key(s) are longer than the evidence columns and were not stored" -f $skippedKeys) }
 
-    $multi = @($built.Correlation | Where-Object { $_.SourceCount -ge 2 }).Count
-    $weak = @($built.Correlation | Where-Object { $_.Confidence -eq 'weak' }).Count
-    $withConflict = @($built.Correlation | Where-Object { $_.Conflicts -gt 0 }).Count
-    $dups = @($built.Correlation | Where-Object { $_.PossibleDuplicateOf }).Count
     & $Log 'OK' ("  correlation : {0} CI(s), {1} seen by two or more sources, {2} weak match(es), {3} with a conflict, {4} possible duplicate(s); id changes found: {5} alias, {6} re-key, {7} merge" -f `
         $nCo, $multi, $weak, $withConflict, $dups, $count.alias, $count.rekey, $count.merge)
-    [pscustomobject]@{ Evidence = $nEv; History = $hist.Count; Aliases = $count.alias; Rekeys = $count.rekey; Merges = $count.merge; Conflicts = $nCf; Correlation = $nCo; Skipped = $built.Skipped }
+    [pscustomobject]@{ Evidence = $nEv; History = $hist.Count; Aliases = $count.alias; Rekeys = $count.rekey; Merges = $count.merge; Conflicts = $nCf; Correlation = $nCo; Skipped = $skippedKeys }
 }
+
+# one small object per asset (SI-DataModel.ps1, SIDataIdentity: why)
+class SIDataEvidenceProfile { [string]$Kind; [string]$SI_AssetId; [object]$CollectionTime; [string]$EntityIds; [string]$Hostname; [string]$OsPlatform; [string]$OnPremDomainName; [string]$OnPremSid
+    [string]$OnPremObjectGuid; [string]$MdeLastSeen; [string]$EgLastSeen; [string]$CmdbId; [string]$CmdbSource; [string]$CmdbMatchState; [string]$CmdbMatchPhase }
 
 function Read-SIDataEvidenceProfiles {
     <#
         Reads the evidence columns of every profile table once per run (-ReadOrSkip: the sync's reader that turns a missing
-        table into $null). Returns lower(SI_AssetId) -> row (+ Kind).
+        table into $null). Returns lower(SI_AssetId) -> row (+ Kind). Each table is read whole or not at all, in parts when
+        one answer cannot carry it (Read-SIDataWhole). -WindowEnd: the window of the profile reads; -KnownRows: table -> the
+        rows its profile read gave in that window (the same filter, one row per asset: the same count).
     #>
-    param([Parameter(Mandatory)][scriptblock]$ReadOrSkip)
+    param([Parameter(Mandatory)][scriptblock]$ReadOrSkip, [AllowNull()][Nullable[datetime]]$WindowEnd = $null, [hashtable]$KnownRows = @{}, [scriptblock]$Log)
     $out = @{}
     foreach ($pair in @(@('endpoint', 'SI_Endpoint_Profile_CL'), @('identity', 'SI_Identity_Profile_CL'), @('azure', 'SI_Azure_Profile_CL'), @('publicip', 'SI_PublicIP_Profile_CL'))) {
-        $rows = & $ReadOrSkip (Get-SIDataEvidenceProfileKql -TableName $pair[1]) $pair[1]
-        foreach ($r in @($rows)) {
+        $evKind = $pair[0]
+        $known = -1L; if ($KnownRows.ContainsKey($pair[1])) { $known = [long]$KnownRows[$pair[1]] }
+        $null = Read-SIDataWhole -ReadOrSkip $ReadOrSkip -Table $pair[1] -Kql (Get-SIDataEvidenceProfileKql -TableName $pair[1] -WindowEnd $WindowEnd) -KnownRows $known -What 'the correlation evidence' -Log $Log -OnRows {
+          param($evRows)
+          foreach ($r in $evRows) {
             if ($null -eq $r -or -not [string]$r.SI_AssetId) { continue }
-            $o = [pscustomobject]@{ Kind = $pair[0]; SI_AssetId = [string]$r.SI_AssetId; CollectionTime = $r.CollectionTime; EntityIds = [string]$r.EntityIds
-                Hostname = [string]$r.Hostname; OsPlatform = [string]$r.OsPlatform; OnPremDomainName = [string]$r.OnPremDomainName; OnPremSid = [string]$r.OnPremSid
-                OnPremObjectGuid = [string]$r.OnPremObjectGuid; MdeLastSeen = [string]$r.MdeLastSeen; EgLastSeen = [string]$r.EgLastSeen; CmdbId = [string]$r.CmdbId
-                CmdbSource = [string]$r.CmdbSource; CmdbMatchState = [string]$r.CmdbMatchState; CmdbMatchPhase = [string]$r.CmdbMatchPhase }
+            $o = [SIDataEvidenceProfile]::new()
+            $o.Kind = $evKind; $o.SI_AssetId = [string]$r.SI_AssetId; $o.CollectionTime = $r.CollectionTime; $o.EntityIds = [string]$r.EntityIds
+            $o.Hostname = [string]$r.Hostname; $o.OsPlatform = [string]::Intern([string]$r.OsPlatform); $o.OnPremDomainName = [string]::Intern([string]$r.OnPremDomainName); $o.OnPremSid = [string]$r.OnPremSid
+            $o.OnPremObjectGuid = [string]$r.OnPremObjectGuid; $o.MdeLastSeen = [string]$r.MdeLastSeen; $o.EgLastSeen = [string]$r.EgLastSeen; $o.CmdbId = [string]$r.CmdbId
+            $o.CmdbSource = [string]$r.CmdbSource; $o.CmdbMatchState = [string]$r.CmdbMatchState; $o.CmdbMatchPhase = [string]$r.CmdbMatchPhase
             $out[([string]$r.SI_AssetId).ToLowerInvariant()] = $o
+          }
         }
     }
     $out

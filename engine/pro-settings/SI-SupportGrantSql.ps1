@@ -63,6 +63,8 @@ $script:SISupportGrant = [ordered]@{
     ReadRole     = 'si_support_read'
     Procedures   = @('cfg.SupportGrantOpen', 'cfg.SupportGrantClose', 'cfg.SupportGrantSweep', 'cfg.SupportGrantStatus')
     Tables       = @('cfg.SupportConsent', 'cfg.SupportGrant', 'cfg.SupportJitMarker')
+    # the claim of a signed open (sql\si-pro-settings.sql; the Pro database only)
+    Claim        = 'cfg.SupportChangeClaim'
     # the role each level grants -- the ONLY roles a grant ever adds or removes
     LevelRole    = [ordered]@{ troubleshoot = 'db_datareader'; setup = 'db_owner' }
     # who may EXECUTE what (the engine through SI-EngineGrants, the web app through SI-ManagementGrants -- the admin step
@@ -482,6 +484,9 @@ SELECT CONVERT(nvarchar(10), COUNT(*)) AS Value FROM @want AS w WHERE EXISTS (SE
     foreach ($role in $c.Execute.Keys) {
         foreach ($p in $c.Execute[$role]) { $g.Add("IF DATABASE_PRINCIPAL_ID(N'$role') IS NOT NULL GRANT EXECUTE ON OBJECT::$p TO [$role];") }
     }
+    # 3.1.99 (owner decision a916bd92): the claim of a signed open, made by the Pro schema (no table or procedure of these steps) --
+    # its EXECUTE for the engine is given here too, so an install without the signed grant procedure has it from this step
+    $g.Add("IF OBJECT_ID(N'$($c.Claim)') IS NOT NULL AND DATABASE_PRINCIPAL_ID(N'si_engine') IS NOT NULL GRANT EXECUTE ON OBJECT::$($c.Claim) TO [si_engine];")
     foreach ($t in $c.Tables) { foreach ($role in 'si_engine', 'si_web', 'si_mcp', 'si_tagging', 'si_templates') { $g.Add("IF DATABASE_PRINCIPAL_ID(N'$role') IS NOT NULL DENY INSERT, UPDATE, DELETE ON OBJECT::$t TO [$role];") } }
     foreach ($p in $c.Procedures) { $g.Add("IF DATABASE_PRINCIPAL_ID(N'si_updater') IS NOT NULL DENY ALTER ON OBJECT::$p TO [si_updater];") }
     $g.Add("SELECT N'grants' AS Value;")
@@ -494,7 +499,7 @@ function Get-SISupportGrantStateSql {
         PURE. READ ONLY, one row -- the read-back of the admin steps (the caller's own catalog view; the admin sees all):
         the tables, the procedures (there / this release's text / signed / private key gone / signer in db_owner), the
         Support app's user and its read-only role, the read-only role's SHOWPLAN (owner 2026-11-27), the consent, si_engine's
-        EXECUTE on the four procedures.
+        EXECUTE on the four procedures and on the claim of a signed open (Pro database only).
     #>
     param([Parameter(Mandatory)][string]$ClientId)
     $sid = ConvertTo-SISupportGrantSid -ClientId $ClientId
@@ -519,7 +524,10 @@ SELECT DB_NAME() AS [Database],
            AND rp.permission_name = N'SHOWPLAN' AND rp.[state] IN ('G', 'W')) THEN 1 ELSE 0 END AS ReadRolePlan,
        CASE WHEN OBJECT_ID(N'cfg.SupportConsent') IS NULL THEN NULL ELSE (SELECT [Level] + N'|' + Source FROM cfg.SupportConsent WHERE Id = 1) END AS Consent,
        (SELECT COUNT(*) FROM @want AS w JOIN sys.database_permissions AS dp ON dp.class = 1 AND dp.major_id = OBJECT_ID(w.Name)
-         WHERE dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'si_engine') AND dp.permission_name = N'EXECUTE' AND dp.[state] IN ('G', 'W')) AS EngineExecute;
+         WHERE dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'si_engine') AND dp.permission_name = N'EXECUTE' AND dp.[state] IN ('G', 'W')) AS EngineExecute,
+       CASE WHEN OBJECT_ID(N'$($c.Claim)') IS NULL THEN NULL WHEN EXISTS (SELECT 1 FROM sys.database_permissions AS dp WHERE dp.class = 1 AND dp.major_id = OBJECT_ID(N'$($c.Claim)')
+         AND dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'si_engine') AND dp.permission_name = N'EXECUTE' AND dp.[state] IN ('G', 'W')) THEN 1 ELSE 0 END AS ClaimExecute,
+       CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN 0 ELSE 1 END AS ProDatabase;
 "@
 }
 
@@ -537,7 +545,7 @@ function ConvertFrom-SISupportGrantState {
     $o = [ordered]@{ Database = (& $s 'Database'); Tables = (& $i 'Tables'); Procedures = (& $i 'Procedures'); Current = (& $i 'Current'); Signed = (& $i 'Signed')
                      SignerOwner = (& $b 'SignerOwner'); UserPresent = (& $b 'UserPresent'); ReadOnlyHeld = (& $b 'ReadOnlyHeld'); Consent = (& $s 'Consent')
                      ReadRolePlan = $(switch (& $s 'ReadRolePlan') { { $_ -in '1', 'True' } { $true; break } { $_ -in '0', 'False' } { $false; break } default { $null } })
-                     EngineExecute = (& $i 'EngineExecute'); Ok = $false; Lines = @(); Notes = @() }
+                     EngineExecute = (& $i 'EngineExecute'); ClaimExecute = $(switch (& $s 'ClaimExecute') { '1' { $true } '0' { $false } default { $null } }); Ok = $false; Lines = @(); Notes = @() }
     $l = New-Object System.Collections.Generic.List[string]
     if ($o.Tables -lt 3) { $l.Add(('{0} of the 3 support grant tables are there' -f $o.Tables)) }
     if ($o.Procedures -lt 4) { $l.Add(('{0} of the 4 support grant procedures are there' -f $o.Procedures)) }
@@ -548,8 +556,12 @@ function ConvertFrom-SISupportGrantState {
     elseif (-not $o.ReadOnlyHeld) { $l.Add(('the Support app is not in the read-only role {0}' -f $script:SISupportGrant.ReadRole)) }
     if (-not $o.Consent) { $l.Add('no consent is recorded here') }
     if ($o.EngineExecute -lt 4) { $l.Add(('the engine (si_engine) may EXECUTE {0} of the 4 procedures' -f $o.EngineExecute)) }
+    if ($o.ClaimExecute -eq $false) { $l.Add('the engine (si_engine) may not run cfg.SupportChangeClaim -- the claim of a signed support request is not in place') }
     $o.Lines = $l.ToArray(); $o.Ok = ($l.Count -eq 0)
-    if ($o.ReadRolePlan -eq $false) { $o.Notes = @('the read-only support role cannot read query plans yet') }
+    $nt = @()
+    if ($o.ReadRolePlan -eq $false) { $nt += 'the read-only support role cannot read query plans yet' }
+    if ($null -eq $o.ClaimExecute -and (& $b 'ProDatabase')) { $nt += 'the claim of signed support requests (cfg.SupportChangeClaim) is not made here yet -- the update to 3.1.99 or later makes it' }
+    $o.Notes = $nt
     [pscustomobject]$o
 }
 

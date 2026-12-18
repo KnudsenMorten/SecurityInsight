@@ -22,6 +22,14 @@
     run that builds nothing never scales the pool. Only the OUTERMOST close scales back to 0, and only when the session
     scaled (or tried to scale) the pool up. Without an open session nothing here touches the pool.
 
+    SHARED WITH THE IMAGE UPDATE JOB (caj-si-image-update, Invardia's tool from 0.2.21: it scales the same pool 0 -> 2 -> 0
+    around its own builds, and notes that on its job -- tag invardia-iu-pool). The two keep out of each other's way:
+      * SecurityInsight never lowers a pool while that note is there (the tool lowers it itself once no build runs), nor while
+        a build that is not its own is queued or runs on it (waited for, up to OthersWaitMinutes);
+      * after its own step down it looks again, and puts the pool back up for a build that appeared in between;
+      * a build of its own that waits in the queue of a pool somebody set to 0 gets the pool back up (Confirm-SIBuildPoolUp).
+    No right is added: SecurityInsight reads what the updater identity reads already.
+
     Every call goes through -Arm { param([string]$Method, [string]$Path, $Body) } (parsed answer, $null for not found, throws
     otherwise -- the seam of SI-PrivateNetwork.ps1) or, when no -Arm is given, -Rest (setup\_shared\SI-UpdateRest.ps1,
     Invoke-SIRestJson). No module, no az. Values live in Get-SIBuildPoolSettings (a function, not a script variable: a script
@@ -39,6 +47,11 @@ function Get-SIBuildPoolSettings {
         PauseSeconds    = 15
         ActiveRunStates = @('Queued', 'Started', 'Running')
         RunsRead        = 20
+        ImageJob        = 'caj-si-image-update'   # the job that shares the pool, its note on it, and how long that note counts
+        ImageJobTag     = 'invardia-iu-pool'
+        ImageJobApi     = '2025-01-01'
+        ImageJobHours   = 6
+        OthersWaitMinutes = 20
     }
 }
 
@@ -128,7 +141,7 @@ function Open-SIBuildPoolSession {
     <# Opens (or joins) the build-pool session of this process. Returns the depth after it (1 = this caller is the outermost). #>
     $s = $global:SI_BuildPoolSession
     if (-not ($s -is [hashtable])) {
-        $s = @{ Depth = 0; Touched = $false; Up = $false; PoolId = ''; Arm = $null; Rest = $null; Tier = ''; Line = '' }
+        $s = @{ Depth = 0; Touched = $false; Up = $false; PoolId = ''; Arm = $null; Rest = $null; Tier = ''; Line = ''; Runs = [System.Collections.Generic.List[string]]::new(); LookedUtc = [datetime]::MinValue }
         $global:SI_BuildPoolSession = $s
     }
     $s.Depth = [int]$s.Depth + 1
@@ -160,6 +173,61 @@ function Request-SIBuildPoolUp {
     @{ Ok = $false; Acted = $true; Line = ('the build pool could not be scaled up, so the image cannot be built: {0}' -f $r.Line) }
 }
 
+function Add-SIBuildPoolRun {
+    <# The build run -RunId this process queued on the pool it holds: its own, never somebody else's (Get-SIBuildPoolOthers). #>
+    param([AllowEmptyString()][string]$RunId)
+    $s = $global:SI_BuildPoolSession
+    if ($RunId -and $s -is [hashtable] -and $null -ne $s.Runs) { $s.Runs.Add($RunId) }   # (an empty list is $false in PowerShell)
+}
+
+function Confirm-SIBuildPoolUp {
+    <#
+        A build of this process waits in the queue: does its pool still have agents? Somebody else sharing the pool may have set
+        it to 0 between the scale-up and the build. Read at most once a minute; at 0 it is put back to the build size (read
+        back). Anything else, or a pool that cannot be read = nothing. $true = put back up. Never throws.
+    #>
+    param([scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Now = { [datetime]::UtcNow }, [int]$EverySeconds = 60)
+    try {
+        $s = $global:SI_BuildPoolSession
+        if (-not ($s -is [hashtable]) -or -not $s.Up -or -not $s.PoolId) { return $false }
+        $t = [datetime](& $Now)
+        if (($t - [datetime]$s.LookedUtc).TotalSeconds -lt $EverySeconds) { return $false }
+        $s.LookedUtc = $t
+        $st = ConvertTo-SIBuildPoolState (Invoke-SIBuildPoolCall -Arm $s.Arm -Rest $s.Rest -Method 'GET' -Path (Get-SIBuildPoolPath -PoolId ([string]$s.PoolId)))
+        if ($st.Count -ne 0) { return $false }
+        [bool](Set-SIBuildPoolCount -Arm $s.Arm -Rest $s.Rest -PoolId ([string]$s.PoolId) -Count (Get-SIBuildPoolSettings).BuildCount -Sleep $Sleep -Now $Now).Ok
+    } catch { $false }
+}
+
+function Get-SIBuildPoolOthers {
+    <#
+        Who else uses the pool -PoolId now: @{ Known; Runs (builds queued or running on it that are not in -Own; one that names
+        no pool counts); Noted (the image update job says it scaled this pool up, less than ImageJobHours ago: it lowers it
+        itself) }. Known = $false: the builds could not be read. Never throws.
+    #>
+    param([scriptblock]$Arm, [scriptblock]$Rest, [Parameter(Mandatory)][string]$PoolId, [string[]]$Own = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $cfg = Get-SIBuildPoolSettings
+    $reg = ($PoolId -replace '(?i)/agentPools/[^/]+/?$', ''); $pool = ($PoolId.TrimEnd('/') -split '/')[-1]
+    $out = @{ Known = $false; Runs = 0; Noted = $false }
+    try {
+        $page = Invoke-SIBuildPoolCall -Arm $Arm -Rest $Rest -Method 'GET' -Path ('{0}/runs?api-version={1}&$top={2}' -f $reg, $cfg.Api, $cfg.RunsRead)
+        foreach ($r in @(Get-SIBuildPoolProp $page @('value'))) {
+            if (-not $r) { continue }
+            $x = Get-SIBuildPoolProp $r @('properties'); if (-not $x) { $x = $r }
+            $on = [string](Get-SIBuildPoolProp $x @('agentPoolName'))
+            if (@($cfg.ActiveRunStates) -contains [string](Get-SIBuildPoolProp $x @('status')) -and (-not $on -or $on -ieq $pool) -and @($Own) -notcontains [string](Get-SIBuildPoolProp $x @('runId'))) { $out.Runs++ }
+        }
+        $out.Known = [bool]$page
+    } catch { $out.Known = $false }
+    try {
+        $job = Invoke-SIBuildPoolCall -Arm $Arm -Rest $Rest -Method 'GET' -Path ('{0}/providers/Microsoft.App/jobs/{1}?api-version={2}' -f ($reg -replace '(?i)/providers/Microsoft\.ContainerRegistry/.*$', ''), $cfg.ImageJob, $cfg.ImageJobApi)
+        $note = ([string](Get-SIBuildPoolProp $job @('tags', $cfg.ImageJobTag))) -split '\|'
+        $at = [datetime]::MinValue
+        if ($note.Count -ge 3 -and $note[0] -ieq $pool -and [datetime]::TryParse($note[2], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$at)) { $out.Noted = (($NowUtc.ToUniversalTime() - $at).TotalHours -lt $cfg.ImageJobHours) }
+    } catch { }
+    $out
+}
+
 function Test-SIBuildPoolOldUpdater {
     <#
         Is this update run by an updater image from BEFORE rule 11g? Such an image runs the newer release's update script but
@@ -189,9 +257,32 @@ function Close-SIBuildPoolSession {
     if (-not $s.Touched) { return @{ Closed = $true; Touched = $false; Ok = $true; Line = '' } }
     $name = ([string]$s.PoolId -split '/')[-1]
     if ($KeepUp) { return @{ Closed = $true; Touched = $true; Ok = $true; Line = ('the build pool {0} keeps its build size for the rest of this update (this updater image builds without scaling the pool); the next update brings it back to 0' -f $name) } }
+    $cfg = Get-SIBuildPoolSettings
+    $others = { Get-SIBuildPoolOthers -Arm $s.Arm -Rest $s.Rest -PoolId ([string]$s.PoolId) -Own @($s.Runs) -NowUtc ([datetime](& $Now)) }
+    $left = { param($why) @{ Closed = $true; Touched = $true; Ok = $true; Line = ('the build pool {0} keeps its agents: {1}' -f $name, $why) } }
+    $noted = 'the security image update scaled it up too and brings it back to 0 itself when its build has ended'
+    $o = & $others
+    if ($o.Noted) { return (& $left $noted) }
+    # a build of somebody else on the agents this run scaled up: let it end, then go down. The count of tries ends it, whatever the clock says
+    for ($i = 0; $o.Known -and $o.Runs -gt 0 -and $i -lt [int]($cfg.OthersWaitMinutes * 60 / $cfg.PauseSeconds); $i++) {
+        if (Get-Command -Name Invoke-SIUpdaterLockBeat -ErrorAction SilentlyContinue) { try { $null = Invoke-SIUpdaterLockBeat -What 'waiting for another image build on the build pool' } catch { } }
+        & $Sleep $cfg.PauseSeconds
+        $o = & $others
+        if ($o.Noted) { return (& $left $noted) }
+    }
+    if ($o.Known -and $o.Runs -gt 0) { return (& $left ('{0} other build(s) still run on it after {1} min -- the next update brings it back to 0' -f $o.Runs, $cfg.OthersWaitMinutes)) }
     $r = $null
-    try { $r = Set-SIBuildPoolCount -Arm $s.Arm -Rest $s.Rest -PoolId ([string]$s.PoolId) -Count (Get-SIBuildPoolSettings).IdleCount -Sleep $Sleep -Now $Now }
+    try { $r = Set-SIBuildPoolCount -Arm $s.Arm -Rest $s.Rest -PoolId ([string]$s.PoolId) -Count $cfg.IdleCount -Sleep $Sleep -Now $Now }
     catch { $r = @{ Ok = $false; Line = $_.Exception.Message } }
+    if ($r.Ok) {
+        # a build queued between the look and the step down would never start on a pool at 0
+        $o = & $others
+        if ($o.Known -and $o.Runs -gt 0) {
+            $b = Set-SIBuildPoolCount -Arm $s.Arm -Rest $s.Rest -PoolId ([string]$s.PoolId) -Count $cfg.BuildCount -Sleep $Sleep -Now $Now
+            if ($b.Ok) { return (& $left 'another build was queued on it just as it went down, so it is up again -- the next update brings it back to 0') }
+            return @{ Closed = $true; Touched = $true; Ok = $false; Line = ('the build pool {0} is at 0 agents while another build waits on it, and could not be scaled up again: {1}' -f $name, $b.Line) }
+        }
+    }
     if ($r.Ok) { return @{ Closed = $true; Touched = $true; Ok = $true; Line = ('the build pool {0} is back at 0 agents (read back)' -f $name) } }
     @{ Closed = $true; Touched = $true; Ok = $false
        Line = ('the build pool {0} could NOT be scaled back to 0 agents after the build -- it keeps its agents (and their cost) until it is; the next update scales it down: {1}' -f $name, $r.Line) }
@@ -252,6 +343,7 @@ function Invoke-SIBuildPoolConverge {
     catch { return (& $res 'skip' $true $false ('the build pool {0} could not be read ({1}) -- it is left as it is' -f $Pool, $_.Exception.Message)) }
     if (-not $p) { return (& $res 'none' $true $false '') }
     $cur = ConvertTo-SIBuildPoolState $p
+    if ($cur.Count -ne $cfg.IdleCount -and (Get-SIBuildPoolOthers -Arm $Arm -Rest $Rest -PoolId $poolId -NowUtc ([datetime](& $Now))).Noted) { return (& $res 'skip' $true $false ('the build pool {0} was scaled up by the security image update, which brings it back to 0 itself -- it is left as it is' -f $Pool)) }
     if ($cur.State -ne 'Succeeded') { return (& $res 'skip' $true $false ('the build pool {0} reads {1} -- it is left as it is' -f $Pool, $(if ($cur.State) { $cur.State } else { 'no state' }))) }
     $needTier = $cur.Tier -ne $cfg.Tier
     $needCount = $cur.Count -ne $cfg.IdleCount

@@ -1493,8 +1493,17 @@ function Get-SIDataCiDisabledOwners {
         }
         if ($ids.Count -eq 0) { return [pscustomobject]@{ Owners = @(); Known = $true } }
         if (-not (Get-Command -Name Get-SIDataObjectMapKql -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-DataKql.ps1') }
-        $m = & $ReadOrSkip (Get-SIDataObjectMapKql) 'SI_ObjectMap_CL'
-        $owners = @(Get-SIDataDisabledOwnerKeys -AssetIds $ids.ToArray() -MapRows @($m | Where-Object { $_ }))
+        if (-not (Get-Command -Name ConvertTo-SIDataNumber -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'data-sql', 'SI-DataModel.ps1')) }
+        if (-not (Get-Command -Name Read-SIDataWhole -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-DataSync.ps1') }
+        # the map whole or not at all, in parts when one answer cannot carry it; only the disabled assets' rows are kept
+        $disabledIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($i in $ids) { [void]$disabledIds.Add($i.Trim()) }
+        $disabledMap = New-Object System.Collections.Generic.List[object]
+        $null = Read-SIDataWhole -ReadOrSkip $ReadOrSkip -Table 'SI_ObjectMap_CL' -Kql (Get-SIDataObjectMapKql -WindowEnd ([datetime]::UtcNow)) -PinLet 'snap' -What 'the correlation map' -Log $Log -OnRows {
+            param($mapPart)
+            foreach ($r in $mapPart) { if ($r -and $disabledIds.Contains(([string]$r.SI_AssetId).Trim())) { $disabledMap.Add($r) } }
+        }
+        $owners = @(Get-SIDataDisabledOwnerKeys -AssetIds $ids.ToArray() -MapRows $disabledMap.ToArray())
         return [pscustomobject]@{ Owners = $owners; Known = $true }
     } catch {
         if ($Log) { & $Log 'WARN' ("v3 model    : which accounts are disabled could not be read ({0}) -- no finding is closed this run (unknown never closes)" -f $_.Exception.Message) }

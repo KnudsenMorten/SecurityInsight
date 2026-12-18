@@ -4,7 +4,7 @@
 
     An install whose support access was set up before the record existed has the Support app's own database user, but no
     cfg.InstallState 'SupportApp' -- so the heartbeat's support SQL access reads "not known", and Invardia's setup step
-    support-arm reads 'unknown'. The steps that write the record (Grant-SISupportAccess, Grant-SISupportAppDatabase, the
+    support-arm reads 'unknown'. The steps that write the record (Grant-SISupportAccess, the
     database setup job's support-user step) also ADD db_owner and the SQL admin group membership back, which would undo the
     just-in-time cut-over (#1021). So the update records the Support app here, and NOTHING ELSE:
       * the client id is READ from the install's own Support app database user in the Pro database: a contained Entra user

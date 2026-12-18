@@ -23,22 +23,23 @@
 
     TWO NEW OPTIONAL FIELDS -- BUILT, TESTED, AND OFF BY DEFAULT. Invardia's validator REFUSES a record with a field it does not
     know (a 4xx = the heartbeat is lost), so each goes out only where its switch says so (Resolve-SIUplinkFieldSwitch):
-      runProgress   what the pipeline is doing: { state: running | idle | stalled, runId, stage, step, stepSinceUtc,
+      RunProgress   what the pipeline is doing: { state: running | idle | stalled, runId, stage, step, stepSinceUtc,
                     runSinceUtc } (Get-SIHeartbeatRunProgress, from the run record cfg.FlowRun / cfg.FlowStepRun).
-                    Switch: SI_Uplink_SendRunProgress (job variable SI_UPLINK_SENDRUNPROGRESS).
+                    No switch since 3.1.97: sent on every identified heartbeat as the top-level RunProgress (framework
+                    HEARTBEAT-FIELDS v15, live at Invardia 2026-12-16), every key checked first (ConvertTo-SIHeartbeatRunProgressWire).
       Collections   one entry per collection kind -- the schema agreed with Invardia 2026-10-16 (Test-SIHeartbeatCollection):
                     { kind, state, lastCompleteUtc, lastAttemptUtc, expected, collected, note } (ConvertTo-SIHeartbeatCollections).
                     Switch: SI_Uplink_SendCollections (job variable SI_UPLINK_SENDCOLLECTIONS).
     Each switch: on / off / a ring list ("0" or "0,1": on for those rings) / auto (the default: on only for the rings in the
     field's ConfirmedRings below). Collections: ring 0 CONFIRMED 2026-10-16 (Invardia 1.0.498, its validator takes the
-    field; owner: "collection state must be enabled when ready"). runProgress: none yet (Invardia does not take it).
+    field; owner: "collection state must be enabled when ready"). RunProgress: every heartbeat since 3.1.97 (no switch).
     REMOVE-ME (#718): rings 1 and 2 follow for Collections as the release moves through the rings (one edit per ring); put
     runProgress's rings in once Invardia confirms it; finally drop the switches.
     #719 adds EIGHT more optional fields -- Pipeline, Jobs, Sources, Database, Update, Mail, Warnings, Security -- built in
     SI-HeartbeatFields.ps1 (New-SIHeartbeatFields), each behind its own switch SI_Uplink_Send<Field> (ring 0 confirmed:
     Invardia 1.0.500 validates the final schema); the record is kept under 48 KB (Limit-SIHeartbeatRecordSize).
     And even when on: a heartbeat Invardia does not take WITH them is sent again ONCE without them
-    (Send-SITelemetryRecordWithFallback -- 'Collections' and 'runProgress' are in Get-SITelemetryOptionalFields), said once,
+    (Send-SITelemetryRecordWithFallback -- 'Collections' and 'RunProgress' are in Get-SITelemetryOptionalFields), said once,
     so a heartbeat is never lost to a new field.
 
     CHEAP BY DESIGN: the collection state is ONE batch of small reads -- sidata.SourceState (a row per source),
@@ -76,9 +77,15 @@ $script:SIHeartbeatJob = @{
     RunStates      = @('running', 'idle', 'stalled')
     # REMOVE-ME (#718): the rings whose heartbeat carries the field while its switch is 'auto'. Collections: EVERY ring since
     # 2026-10-17 (Invardia 1.0.498 validates it; owner: "i want data"); SI_Uplink_SendCollections 'off' still turns it off.
-    # runProgress: OFF -- Invardia does not take it yet.
+    # RunProgress: no switch since 3.1.97 -- LIVE at Invardia (framework HEARTBEAT-FIELDS v15, SI-RUN-PROGRESS-STORE-1,
+    # 2026-12-16T19:26:49Z): on every identified heartbeat, as the top-level RunProgress, every key checked first
+    # (ConvertTo-SIHeartbeatRunProgressWire: a bad value is never sent).
     CollectionsConfirmedRings = @(0, 1, 2, 3)
-    RunProgressConfirmedRings = @()
+    # framework HEARTBEAT-FIELDS v15: RunProgress' closed list and caps, as Invardia's validator takes them
+    RunProgressRunIdPattern = '^[A-Za-z0-9._:-]{1,64}$'
+    RunProgressStagePattern = '^[\p{L}\p{Nd} ._()/-]{1,40}$'
+    RunProgressStepPattern  = '^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$'
+    RunProgressFields       = @('state', 'runId', 'stage', 'step', 'stepSinceUtc', 'runSinceUtc')
     # supportSqlAccess readOnly / jitOpen / jitUntil: EVERY ring since 2026-11-08 (Invardia: its closed heartbeat contract takes
     # them since 2026-11-01 and its support-SQL check expects no standing admin where readOnly is true);
     # SI_Uplink_SendSupportSqlAccessJit 'off' still turns them off.
@@ -90,6 +97,10 @@ $script:SIHeartbeatJob = @{
     # (the heartbeat then says 'none' and sends no GraceUntil, as before). A record refused with a new word goes again ONCE
     # with 'none' (Send-SITelemetryRecordWithFallback)
     LicenceWordsConfirmedRings = @(0, 1, 2, 3)
+    # owner 2026-12-16 (the support add-person action): SupportChanges -- the support change requests this install carried out
+    # (cfg.InstallState 'SupportChanges', the updater's record). OFF on every ring until Invardia says its closed wire contract
+    # takes it (coordinator 2026-12-16); SI_Uplink_SendSupportChanges / SI_UPLINK_SENDSUPPORTCHANGES 'on' (or a ring list) turns it on
+    SupportChangesConfirmedRings = @()
     # a run record whose runner has not beaten for this long is not "running" -- its runner stopped (the next wake-up resumes it)
     StaleRunMinutes = 30
     ClaimRow       = 'HeartbeatJob'
@@ -164,10 +175,53 @@ function Resolve-SIUplinkSignedRequestsSwitch {
           [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.SignedRequestsConfirmedRings), [switch]$RingUnknownOn)
     Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendSignedRequests' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
 }
-function Resolve-SIUplinkRunProgressSwitch {
-    param([AllowNull()]$Value = $global:SI_Uplink_SendRunProgress, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPLINK_SENDRUNPROGRESS, [AllowNull()]$Ring,
-          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.RunProgressConfirmedRings), [switch]$RingUnknownOn)
-    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendRunProgress' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
+function Resolve-SIUplinkSupportChangesSwitch {
+    <# Owner 2026-12-16: does the heartbeat carry SupportChanges (the support change requests carried out, newest first, at most 20)?
+       SI_Uplink_SendSupportChanges / SI_UPLINK_SENDSUPPORTCHANGES; 'auto' = the confirmed rings -- NONE until Invardia's wire
+       contract takes the field (a closed contract drops an unknown key). #>
+    param([AllowNull()]$Value = $global:SI_Uplink_SendSupportChanges, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPLINK_SENDSUPPORTCHANGES, [AllowNull()]$Ring,
+          [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.SupportChangesConfirmedRings), [switch]$RingUnknownOn)
+    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendSupportChanges' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
+}
+
+function Get-SISupportChangesField {
+    <# Owner 2026-12-16: the SupportChanges field from the updater's record (cfg.InstallState 'SupportChanges', read with -Invoke in
+       mode 'reader'), or -Value (tests): { count24h, last: { at, kind, ticket } } (framework SUPPORT-ADD-PERSON-1 point 8). $null = no
+       record or not readable (the field is then left out). Loads the add-person library only here. #>
+    param([scriptblock]$Invoke, [AllowNull()][AllowEmptyString()][string]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not (Get-Command -Name ConvertTo-SISupportChangesWire -ErrorAction SilentlyContinue)) {
+        if ($PSVersionTable.PSVersion -lt [version]'7.2') { return $null }
+        . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-SupportAccessAdd.ps1'))
+    }
+    if (-not $PSBoundParameters.ContainsKey('Value')) {
+        if (-not $Invoke) { return $null }
+        $rows = @(& $Invoke "SELECT ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'SupportChanges'), N'') AS Value;" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        $Value = if ($rows.Count) { [string](Get-SISupportAccessAddValue $rows[0] 'Value') } else { '' }
+    }
+    ConvertTo-SISupportChangesWire -Value $Value -NowUtc $NowUtc
+}
+
+function ConvertTo-SIHeartbeatRunProgressWire {
+    <# PURE. 3.1.97 (framework HEARTBEAT-FIELDS v15): Get-SIHeartbeatRunProgress' value as Invardia takes RunProgress -- the six
+       keys in order; state of the closed list (required: without it $null, nothing is sent); runId 1..64 of [A-Za-z0-9._:-];
+       stage 1..40 letters, digits, spaces, . _ ( ) / -; step ^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$; the two times ISO UTC.
+       A key that does not pass is sent as null (never a bad value); idle = every other key null. #>
+    param($Progress)
+    if ($null -eq $Progress) { return $null }
+    $c = $script:SIHeartbeatJob
+    $st = [string]$Progress.state
+    if (@($c.RunStates) -cnotcontains $st) { return $null }
+    $ok = { param($v, $rx) if ($v -is [string] -and $v -cmatch $rx) { $v } else { $null } }
+    $utc = { param($v) if ($v -is [string] -and $v -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { $v } else { $null } }
+    $o = [ordered]@{ state = $st; runId = $null; stage = $null; step = $null; stepSinceUtc = $null; runSinceUtc = $null }
+    if ($st -ne 'idle') {
+        $o.runId = & $ok $Progress.runId $c.RunProgressRunIdPattern
+        $o.stage = & $ok $Progress.stage $c.RunProgressStagePattern
+        $o.step = & $ok $Progress.step $c.RunProgressStepPattern
+        $o.stepSinceUtc = & $utc $Progress.stepSinceUtc
+        $o.runSinceUtc = & $utc $Progress.runSinceUtc
+    }
+    [pscustomobject]$o
 }
 
 function Resolve-SIUplinkLicenceWordsSwitch {
@@ -388,7 +442,7 @@ function Get-SIHeartbeatRunProgress {
     [pscustomobject][ordered]@{
         state        = $(if ($stale) { 'stalled' } else { 'running' })
         runId        = (& $txt (Get-SIHeartbeatRowValue $State 'FlowRunId') 64)
-        stage        = $(if ($step) { & $txt (Get-SIHeartbeatRowValue $step 'Stage') 32 } else { $null })
+        stage        = $(if ($step) { & $txt (Get-SIHeartbeatRowValue $step 'Stage') 40 } else { $null })
         step         = $(if ($step) { & $txt (Get-SIJobFlowStepId (Get-SIHeartbeatRowValue $step 'Job')) 60 } else { $null })
         stepSinceUtc = $(if ($step) { ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatRowValue $step 'StartedUtc') } else { $null })
         runSinceUtc  = (ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatRowValue $State 'StartedUtc'))
@@ -876,7 +930,9 @@ function Get-SIHeartbeatSetupPlan {
             $gsSteps = ConvertTo-SISetupGetStarted -Steps @(Get-SISetupSteps -StateRows @(Read-SISetupStepRows -Invoke $ClaimInvoke) -NowUtc $NowUtc) -Catalog $cat
         } catch { $gsSteps = $null }
     }
-    $rep = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $NowUtc -Permissions $permSet -GetStarted $gsSteps
+    # 3.1.97 (framework HEARTBEAT-FIELDS v14): the install's own resource group, the heartbeat's ARM scope (behind SendResourceGroup)
+    $rgName = ''; try { if (Get-Command -Name Get-SIHeartbeatArmScope -ErrorAction SilentlyContinue) { $rgName = [string](Get-SIHeartbeatArmScope).Rg } } catch { $rgName = '' }
+    $rep = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $NowUtc -Permissions $permSet -GetStarted $gsSteps -ResourceGroup $rgName
     if (-not $rep) { return $null }
     [pscustomobject]@{ Report = $rep; Minimum = $(if ($scope -eq 'all') { New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope 'minimum' -Now $NowUtc } else { $null })
                        States = $states; Line = (ConvertTo-SISetupControlLine -States $states) }
@@ -914,7 +970,7 @@ function Send-SIHeartbeatTick {
           -CollectionRows  the rows of Get-SIHeartbeatCollectionsSql, or -DataInvoke { param($Sql, $Params, $Mode) } to read them
           -ExpectedUsers   the tenant's users (default: one Graph $count, only when Collections go out)
           -ClaimInvoke     the Pro database seam for the hour's claim (and the release fields)
-          -Collections / -RunProgress   force the switch (tests); default Resolve-SIUplinkCollectionsSwitch / ...RunProgressSwitch
+          -Collections / -RunProgress   force the switch (tests); default Resolve-SIUplinkCollectionsSwitch / on (RunProgress, 3.1.97)
           #719 (SI-HeartbeatFields.ps1, New-SIHeartbeatFields): -FieldSwitch @{ <Field> = $true/$false } forces a field's switch;
           -CfgRows / -SecurityRows / -SourceRows / -Arm / -RunQuery / -Installed are its seams (the settings database is read
           through -ClaimInvoke, the data database through -DataInvoke)
@@ -952,6 +1008,8 @@ function Send-SIHeartbeatTick {
           [object[]]$LastRunRows, [object[]]$LastRunPublishedRows,
           # #1540: the session record's row (tests; default: read through -ClaimInvoke, the Pro database)
           [AllowNull()][object[]]$SupportSessionRows,
+          # owner 2026-12-16: the updater's SupportChanges record (tests; default: read through -ClaimInvoke when the switch is on)
+          [AllowNull()][AllowEmptyString()][string]$SupportChangesValue,
           # framework HEARTBEAT-FIELDS / LICENCE-REQUEST (2026-12-07): the held licence rows (cfg.InstallState 'Licence' and
           # 'LicenceRequest'; tests; default: ONE read through -ClaimInvoke) and the licence words' switch (tests)
           [AllowNull()][object[]]$LicenceRows, [AllowNull()]$LicenceWords,
@@ -1078,6 +1136,14 @@ function Send-SIHeartbeatTick {
                 if ($null -eq $ssa2.Wire -and -not $quiet) { if ($saLine) { $saLine = $saLine + '; ' + $ssa2.Line } else { $saLine = $ssa2.Line } }
             }
         } catch { if ($w.PSObject.Properties['SupportSessions']) { $w.PSObject.Properties.Remove('SupportSessions') } }
+        # owner 2026-12-16 (the support add-person action): SupportChanges -- ONLY behind its switch, OFF on every ring until
+        # Invardia's closed wire contract takes the field (coordinator 2026-12-16). Left out when it could not be read.
+        try {
+            if ((Resolve-SIUplinkSupportChangesSwitch -Ring $ring).On) {
+                $scw = if ($PSBoundParameters.ContainsKey('SupportChangesValue')) { Get-SISupportChangesField -Value $SupportChangesValue -NowUtc $nowUtc } else { Get-SISupportChangesField -Invoke $ClaimInvoke -NowUtc $nowUtc }
+                if ($null -ne $scw) { $w | Add-Member -NotePropertyName 'SupportChanges' -NotePropertyValue $scw -Force }
+            }
+        } catch { if ($w.PSObject.Properties['SupportChanges']) { $w.PSObject.Properties.Remove('SupportChanges') } }
 
         # #1065 (3.0.30, Invardia's alignment gap no-setup-steps): every one-time step this install can check, with its state
         # -- the updater's record of its last run (cfg.InstallState) and this tick's support grant read. Identified only (this
@@ -1107,7 +1173,8 @@ function Send-SIHeartbeatTick {
             }
         } catch { if ($w.PSObject.Properties['SignedRequests']) { $w.PSObject.Properties.Remove('SignedRequests') } }
         # the two new optional fields -- each only where its switch says so (default: off until Invardia confirms them)
-        $sendProgress = if ($null -ne $RunProgress) { [bool]$RunProgress } else { (Resolve-SIUplinkRunProgressSwitch -Ring $ring -RingUnknownOn).On }
+        # RunProgress: on every identified heartbeat since 3.1.97 (framework HEARTBEAT-FIELDS v15, live); -RunProgress $false: tests
+        $sendProgress = if ($null -ne $RunProgress) { [bool]$RunProgress } else { $true }
         $sendCollections = if ($null -ne $Collections) { [bool]$Collections } else { (Resolve-SIUplinkCollectionsSwitch -Ring $ring -RingUnknownOn).On }
         $progress = $null
         if ($sendProgress -or $sendCollections) {
@@ -1116,7 +1183,8 @@ function Send-SIHeartbeatTick {
                 $progress = Get-SIHeartbeatRunProgress -State $RunState -NowUtc $nowUtc
             } catch { $progress = $null }
         }
-        if ($sendProgress -and $progress) { $w | Add-Member -NotePropertyName 'runProgress' -NotePropertyValue $progress -Force }
+        $rpWire = $null; try { $rpWire = ConvertTo-SIHeartbeatRunProgressWire $progress } catch { $rpWire = $null }
+        if ($sendProgress -and $rpWire) { $w | Add-Member -NotePropertyName 'RunProgress' -NotePropertyValue $rpWire -Force }
         if ($sendCollections) {
             try {
                 if ($null -eq $CollectionRows -and $DataInvoke) { $CollectionRows = @(& $DataInvoke (Get-SIHeartbeatCollectionsSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
@@ -1161,7 +1229,7 @@ function Send-SIHeartbeatTick {
             $lim = Limit-SIHeartbeatRecordSize -Record $w
             if (@($lim.Dropped).Count) { $sizeNote = ('over 48 KB: sent without {0}' -f (@($lim.Dropped) -join ', ')) }
         } catch { foreach ($k in (Get-SIHeartbeatFieldsContract).Names) { if ($w.PSObject.Properties[$k]) { $w.PSObject.Properties.Remove($k) } } }
-        $had = @(@('guardMode', 'wave', 'releaseMode', 'components', 'evidence', 'Collections', 'runProgress', 'supportSqlAccess', 'SupportAccess', 'SupportLevels', 'SupportSessions') + @((Get-SIHeartbeatFieldsContract).Names) + @('setupSteps', 'docsVersion', 'SignedRequests') | Where-Object { $w.PSObject.Properties[$_] })
+        $had = @(@('guardMode', 'wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'supportSqlAccess', 'SupportAccess', 'SupportLevels', 'SupportSessions') + @((Get-SIHeartbeatFieldsContract).Names) + @('setupSteps', 'docsVersion', 'SignedRequests') | Where-Object { $w.PSObject.Properties[$_] })
 
         # the pipeline's progress and estimated end are newer than the rest of Pipeline: a heartbeat Invardia refuses (4xx)
         # WITH them is sent again with Pipeline WITHOUT them first -- never the rest of the record lost to them (the same for
@@ -1196,7 +1264,7 @@ function Send-SIHeartbeatTick {
         $sentFields = @($had | Where-Object { $s.Record.PSObject.Properties[$_] })
         $dropped = @($had | Where-Object { -not $s.Record.PSObject.Properties[$_] })
         $etaNote = if ($etaState.Dropped -and $s.Record.PSObject.Properties['Pipeline']) { 'Invardia did not take the pipeline estimate -- sent again without it' } else { '' }
-        $note = @($sizeNote, $etaNote, $(if ($dropped.Count) { 'Invardia did not take ' + ($dropped -join ', ') + ' -- sent again without them' } else { '' }), $(if ($progress -and $s.Record.PSObject.Properties['runProgress']) { 'pipeline ' + $progress.state } else { '' }), $(if ($ssa) { [string]$ssa.Text } else { '' }), $(if ($sgs) { [string]$sgs.Text } else { '' }), $saLine, $(if ($Extra) { switch ("$ExtraReason") { 'run-start' { 'the extra heartbeat at the run''s start' } 'run-end' { 'the extra heartbeat at the run''s end' } 'findings-stored' { 'the extra heartbeat after Risk Analysis Detailed stored its findings' } default { 'the extra heartbeat after a support access change' } } } else { '' }), $setupLine) | Where-Object { $_ }
+        $note = @($sizeNote, $etaNote, $(if ($dropped.Count) { 'Invardia did not take ' + ($dropped -join ', ') + ' -- sent again without them' } else { '' }), $(if ($progress -and $s.Record.PSObject.Properties['RunProgress']) { 'pipeline ' + $progress.state } else { '' }), $(if ($ssa) { [string]$ssa.Text } else { '' }), $(if ($sgs) { [string]$sgs.Text } else { '' }), $saLine, $(if ($Extra) { switch ("$ExtraReason") { 'run-start' { 'the extra heartbeat at the run''s start' } 'run-end' { 'the extra heartbeat at the run''s end' } 'findings-stored' { 'the extra heartbeat after Risk Analysis Detailed stored its findings' } default { 'the extra heartbeat after a support access change' } } } else { '' }), $setupLine) | Where-Object { $_ }
         $sentRes = & $out 'sent' (Get-SIHeartbeatTickLine -Status 'sent' -Context $Context -Answer $answer -Fields $sentFields -Note ($note -join '; ')) $s.Record $true
         # #1540: what Invardia's answer said about support (support.state, supportConsent.level) -- the heartbeat script closes
         # an open support grant at once when it went down; '' = not said

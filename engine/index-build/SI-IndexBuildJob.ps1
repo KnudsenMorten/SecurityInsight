@@ -1107,6 +1107,11 @@ function Invoke-SIIndexBuildJobEnsure {
         if ($cur -and (Test-SIIndexBuildJobReadBack -Job $cur -Body $body).Ok) { return (& $res $true 'kept' ('the index build job {0} is there as it must be (read back)' -f $n.Job)) }
         # an existing job keeps the image the roll gave it (the fingerprint leaves the image out)
         if ($cur) { $img = [string](Get-SIIndexBuildJobProp (@(Get-SIIndexBuildJobProp $cur @('properties', 'template', 'containers'))[0]) @('image')); if ($img -match '/si-orchestrator[:@]') { $body.properties.template.containers[0].image = $img } }
+        # the marks of that image stay with it (the version it was built from, its digest)
+        if (Get-Command -Name Set-SIBodyImageMarks -ErrorAction SilentlyContinue) {
+            $from = if ($cur) { $cur } else { @($jobs | Where-Object { [string](Get-SIIndexBuildJobProp $_ @('name')) -eq $tpl.Name })[0] }
+            Set-SIBodyImageMarks -Body $body -CodeVersion (Get-SIResourceTag -Resource $from -Name (Get-SIImageMarkNames).Code)
+        }
         $null = & $Arm 'PUT' $path $body
         $rb = $null; $job = $null
         for ($i = 0; $i -lt [Math]::Max(1, $Polls); $i++) {

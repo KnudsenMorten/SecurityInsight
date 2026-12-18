@@ -22,7 +22,7 @@ it is `ca-si-management` at every install, so its address stays the one your peo
 |---|---|
 | The web app's sign-in application (app registration and enterprise application) | **SecurityInsight** |
 | SecurityInsight's engine application, where the install has one | **SecurityInsight Engine** |
-| The SQL admin group's display name | **SecurityInsight SQL admins** |
+| The SQL admin group's display name | **grp-si-sql-admins** (a group's name is its standard name) |
 | The mail sender's display name | **SecurityInsight** |
 | The product in every page, mail subject and report | **SecurityInsight** |
 | The Support app | **Invardia Support** |
@@ -35,9 +35,13 @@ Azure cannot rename a container app, a job, a managed identity, a SQL server, a 
   standard name, one install at a time: it creates the new identity, gives it the same rights, switches over, and removes
   the earlier identity only once the new one is proven.
 - **Display names are renamed by the update** on every install: the engine application first, then the sign-in
-  application, and the SQL admin group's display name - only from SecurityInsight's earlier name; a name you chose is kept.
-  Each is renamed once, read back, and put back if it does not take. Where the update may not rename them, an
-  administrator runs `Set-SIDisplayNames.ps1`. The mail sender's display name has always been *SecurityInsight*.
+  application - only from SecurityInsight's earlier name; a name you chose is kept. Each is renamed once, read back, and
+  put back if it does not take. **The SQL admin group keeps its standard name grp-si-sql-admins:** where an earlier update
+  renamed it to *SecurityInsight SQL admins*, the update renames it back if it may change the group; usually it may not, and
+  then Invardia support does it. The group, its members and its rights stay the same, and a name you chose yourself is left
+  as it is. A Community installation's own group likewise gets its standard name grp-si-community-sql-admins back. Where the
+  update may not rename an object, it says so in one line, and an administrator can also do it with
+  `Set-SIDisplayNames.ps1`. The mail sender's display name has always been *SecurityInsight*.
 - **Never renamed:** the mail sender's address and the Exchange scope that limits sending to it, because your own mail
   rules may refer to them.
 - **An install is never half-renamed.** When an install's resource group already holds any component under the earlier
@@ -55,7 +59,7 @@ with, and every part of SecurityInsight reads them from that record, so earlier 
 | The asset tagging job | `caj-si-asset-tagging` | - | `id-si-tagging` (earlier: `uami-securityinsight-tagging`) |
 | The web app | `ca-si-management` | - (unchanged: the web app keeps its name and address at every install) | `id-si-web` (earlier: `uami-si-management`) |
 | The MCP server | `ca-si-mcp` | - | `id-si-mcp` (earlier: `uami-si-mcp`) |
-| The SQL admin group | `grp-si-sql-admins`, shown as *SecurityInsight SQL admins* | - | - |
+| The SQL admin group | `grp-si-sql-admins` | - | - |
 | The sign-in application | *SecurityInsight* | *SecurityInsight Management* (until the update renames it) | - |
 | The engine application, where the install has one | *SecurityInsight Engine* | *SecurityInsight* (until the update renames it) | - |
 <!-- /naming-table -->

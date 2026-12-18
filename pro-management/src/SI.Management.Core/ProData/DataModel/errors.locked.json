@@ -193,7 +193,7 @@
       "licences": []
     },
     "customerText": "One collection needed more memory than its job has and stopped before it finished. It is marked not complete, so nothing in it is read as removed and the last complete collection stays in use until the next run finishes.",
-    "internalNote": "Identity producer at customer B 2026-10-15 (3.0.0.202610151701, 1,195 subscriptions): the Azure RBAC read kept the whole role-definition list per subscription; OutOfMemoryException from the 6th minute, both identity sources then threw and were \"continued with 0\". Fixed: role names only (built-ins once per run), the Exposure Graph identity nodes / service principal index / MFA registration read page by page, a failed source stops the collection (NOT COMPLETE), class out-of-memory (#702). The job-size rule raises the job one band after an out-of-memory run at the next update.",
+    "internalNote": "Identity producer at customer B 2026-10-15 (build 2026-10-15 17:01, 1,195 subscriptions): the Azure RBAC read kept the whole role-definition list per subscription; OutOfMemoryException from the 6th minute, both identity sources then threw and were \"continued with 0\". Fixed: role names only (built-ins once per run), the Exposure Graph identity nodes / service principal index / MFA registration read page by page, a failed source stops the collection (NOT COMPLETE), class out-of-memory (#702). The job-size rule raises the job one band after an out-of-memory run at the next update.",
     "whoActs": "nobody",
     "priority": "P2",
     "opensTicket": false,
@@ -320,7 +320,7 @@
       "licences": []
     },
     "customerText": "An update added columns to a SecurityInsight table in Log Analytics, and Azure had not finished taking them in this run. The rows are there; only the values of the new columns are missing for this run (or a read of the table waited for them and gave up). The next run stores and reads them.",
-    "internalNote": "SI-LogIngest.ps1 ingest note 'not-stored' (the data collection rule was changed in this run and the new columns were not stored yet), or Invoke-SICorrelationSettledRead that waited SI_CorrelationFreshnessWaitSec for a new column and gave up (SI-CorrelationIngest.ps1). Run error class column-not-ready. Seen on the first run of a release that adds columns (3.1.16.1, 3.1.18: SI_Endpoint_Profile_CL PrivilegedLogon*). On runs after that it is a real problem: compare the DCR's stream columns with the table.",
+    "internalNote": "SI-LogIngest.ps1 ingest note 'not-stored' (the data collection rule was changed in this run and the new columns were not stored yet), or Invoke-SICorrelationSettledRead that waited SI_CorrelationFreshnessWaitSec for a new column and gave up (SI-CorrelationIngest.ps1). Run error class column-not-ready. Seen on the first run of a release that adds columns (SI's 2026-11-14 patch release, 3.1.18: SI_Endpoint_Profile_CL PrivilegedLogon*). On runs after that it is a real problem: compare the DCR's stream columns with the table.",
     "whoActs": "nobody",
     "priority": "P4",
     "opensTicket": false,
@@ -1225,24 +1225,24 @@
   },
   {
     "code": "si-upd-0811",
-    "title": "Security: the engine identity holds more than it may on a wake queue",
+    "title": "Security: check the engine's rights on the update queues",
     "causeClass": "permission",
     "appliesTo": {
       "capabilities": [],
       "licences": []
     },
-    "customerText": "SecurityInsight's own check found that its engine identity holds more rights than it may on one of the queues that start the updater, the image check or dbinit (si-wake-*). Only a 'send' right is allowed there. Nothing was changed by SecurityInsight; your support partner will look at it with you.",
-    "internalNote": "cfg.UpdaterWakeState 'UpdaterWakeRights' (written only by the updater; the engine may not write it) state 'finding' (the updater's read-back, checked within 3 days; setup\\_shared\\SI-UpdaterWakeSetup.ps1 Get-SIUpdaterWakeFindings): the engine principal holds a queue data role on a wake queue other than Storage Queue Data Message Sender -- a role at the queue itself, a Message Processor anywhere, or an account / resource-group / subscription Storage Queue Data Contributor or Reader WITHOUT the wake condition (Get-SIEngineQueueCondition). State 'not-checked' (raised the same): the read-back could not run (caj-si-flow unreadable, no engine identity or storage account known, a wake queue not readable). The engine identity and storage account are PINNED in that record (engine, account) at the first check -- caj-si-flow is the engine's own job; a later difference is a finding and the checks keep the pinned values (after a confirmed identity move, support removes the record and the next update pins the new values). Owner decision d9d532f5, framework RIGHTS-1 7b. Also a finding: a custom role with queue message dataActions reaching a wake queue, and a role that reads the account keys (Owner, Contributor, Storage Account Contributor, any listKeys) at the account or above. Not-checked also when a role definition cannot be read, a GROUP holds a queue data role reaching a wake queue (its members are not read), the engine is not held off cfg.UpdaterWakeState (DENY / role membership: nothing recorded is trusted then), or -- in the heartbeat -- a record is missing a day after the table was made, older than 3 days, or dated in the future. The updater never removes it; the run report carries the same code and the items. KNOWN RESIDUAL (not raised as a finding): the engine's account-wide Storage Queue Data Contributor keeps its control-plane queue actions (queues/write, queues/delete) on si-wake-* and si-support-query -- an ABAC condition cannot narrow control-plane actions; 3.1.92 moves the engine to queue-scoped data roles.",
-    "whoActs": "support",
+    "customerText": "SecurityInsight checks that its engine holds no more rights than it needs on its own update queues (si-wake-*): only a 'send' right is allowed there. This warning means that the check found a right that should not be there; in an older version it can also mean that the check was not completed. Nothing was changed by SecurityInsight; your support partner reads which of the two it is.",
+    "internalNote": "opensTicket stays false until every install runs a version that raises si-upd-0816 for a check that was not completed; it goes back to true in the release after that (older versions raise this code for such a check too, and Invardia shows the newest catalogue for every install). cfg.UpdaterWakeState 'UpdaterWakeRights' (written only by the updater; the engine may not write it) state 'finding' (the updater's read-back, checked within 3 days; setup\\_shared\\SI-UpdaterWakeSetup.ps1 Get-SIUpdaterWakeFindings): the engine principal holds a queue data role on a wake queue other than Storage Queue Data Message Sender -- a role at the queue itself, a Message Processor anywhere, or an account / resource-group / subscription Storage Queue Data Contributor or Reader WITHOUT the wake condition (Get-SIEngineQueueCondition). Raised ONLY for such a PROVEN right (state 'finding'), in the run report and the heartbeat. State 'not-checked' is NOT raised: the read-back could not decide (caj-si-flow unreadable, no engine identity or storage account known, a wake queue or a role definition not readable, a GROUP holds a queue data role reaching a wake queue, the SQL server's Entra admin cannot be read or is the engine) -- an info line in the updater log; or the trust check DECLINED the queue start (the engine is not held off cfg.UpdaterWakeState, or the SQL server's Entra admin is a group) -- the designed fail-safe, the engine starts the updater directly, a warning line with the reason, never a failed stage (Start-SIUpdater.ps1 Invoke-SIUpdaterWakeStep). The engine identity and storage account are PINNED in that record (engine, account) at the first check -- caj-si-flow is the engine's own job; a later difference is a finding and the checks keep the pinned values (after a confirmed identity move, support removes the record and the next update pins the new values). Owner decision d9d532f5, framework RIGHTS-1 7b. Also a finding: a custom role with queue message dataActions reaching a wake queue, and a role that reads the account keys (Owner, Contributor, Storage Account Contributor, any listKeys) at the account or above. A check that could not be completed, or whose record is missing, older than 3 days or dated in the future, is si-upd-0816, never this code. The updater never removes it; the run report carries the same code and the items. KNOWN RESIDUAL (not raised as a finding): the engine's account-wide Storage Queue Data Contributor keeps its control-plane queue actions (queues/write, queues/delete) on si-wake-* and si-support-query -- an ABAC condition cannot narrow control-plane actions; 3.1.92 moves the engine to queue-scoped data roles.",
+    "whoActs": "product",
     "priority": "P1",
-    "opensTicket": true,
-    "action": "support",
-    "fixedIn": null,
-    "waitForFix": false,
+    "opensTicket": false,
+    "action": "fixed-in",
+    "fixedIn": "3.1.96",
+    "waitForFix": true,
     "steps": [
       {
         "who": "support",
-        "text": "Read the updater's log lines 'SECURITY si-upd-0811: ...' (they name the role, its scope and the queue) and the role assignments of the engine identity in the customer's subscription. Remove the extra assignment, or give the engine's storage account role the wake condition (the next update does that itself when it may), and confirm with the next update's read-back."
+        "text": "Tell the two apart first: read the updater's log line 'SECURITY si-upd-0811'. When it says 'could not be checked' or 'cannot be proven', nothing was found: this is the known limit of an older version, and the version named here as the fix ends it -- no right is removed. When it names a role, its scope and the queue, it is a real finding, on every version: open a ticket by hand, remove the extra assignment or give the engine's storage account role the wake condition (the next update does that itself when it may), and confirm with the next update's read-back."
       }
     ],
     "lesson": null,
@@ -1310,8 +1310,116 @@
       "capabilities": [],
       "licences": []
     },
-    "customerText": "After the update, SecurityInsight runs its database setup once more on the new version. That run did not finish this time. The new version is installed and keeps running; the database setup is tried again at the updater's next run, by itself.",
-    "internalNote": "3.1.92: the post-roll run (SI_UPDATER_MODE = post-roll, the release's own updater image, #1262) starts caj-si-dbinit again on the release's own si-orchestrator image pinned by its registry digest and with the new code's settings (container/updater/_shared/SI-UpdaterDatabase.ps1 Invoke-SIUpdaterPostRollDbInit over Invoke-SIUpdaterDbJob). Raised in the run report (step post-roll) when that run did not complete: the release's image digest could not be read, the run gate answered WAIT (a pipeline run), an execution of caj-si-dbinit still ran after the wait, or the run failed / recorded no result of its own (the updater log names the execution; the job's own lines are in the install's workspace). Never a rollback: the release stays installed; the mark cfg.UpdaterWakeState DbJobPostRoll stays pending and the updater's next run (of any kind) tries the job again until it reads back. Executions of caj-si-dbinit that cannot be read count as busy (nothing started).",
+    "customerText": "After an update, SecurityInsight runs its database setup once more on the new version. This warning means that the run has not finished yet: the new version is installed and keeps running, and the setup is tried again by itself at the updater's next run. In an older version the warning can also come although the setup has run; a newer version corrects that, and you need to do nothing.",
+    "internalNote": "3.1.92: the post-roll run (SI_UPDATER_MODE = post-roll, the release's own updater image, #1262) starts caj-si-dbinit again on the image the engine jobs run -- read back, all of them on this release and on one image the registry names as a build of it (before the version in fixedIn, the run looked for an image name that could not exist and warned although the setup had run) and with the new code's settings (container/updater/_shared/SI-UpdaterDatabase.ps1 Invoke-SIUpdaterPostRollDbInit over Invoke-SIUpdaterDbJob). Raised in the run report (step post-roll) when that run did not complete: the engine jobs run another release, different images or could not be read (the line says what was found and what was expected), the run gate answered WAIT (a pipeline run), an execution of caj-si-dbinit still ran after the wait, or the run failed / recorded no result of its own (the updater log names the execution; the job's own lines are in the install's workspace). Never a rollback: the release stays installed; the mark cfg.UpdaterWakeState DbJobPostRoll stays pending and the updater's next run (of any kind) tries the job again until it reads back. Executions of caj-si-dbinit that cannot be read count as busy (nothing started).",
+    "whoActs": "product",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "fixed-in",
+    "fixedIn": "3.1.96",
+    "waitForFix": true,
+    "steps": [
+      {
+        "who": "support",
+        "text": "At an install older than the version named here as the fix: read the newest execution of the job caj-si-dbinit. Succeeded on the image of the installed version = the known false warning. On that version or newer, or when it failed or never ran on that version: read the updater's 'WARNING: si-upd-0814' line (it names why, with what was found and what was expected, and the execution), then the job's own lines. Fix the cause, start the job again with setup\\Start-SIDbInitJob.ps1 through the Support app, and read its result row back."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0815",
+    "title": "The container registry uses repository permissions, so security image updates may not read it",
+    "causeClass": "permission",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Your SecurityInsight container registry is set to repository permissions. The automatic security image update may then be unable to read the images it checks. Your installation keeps running and updates as before; your support partner will look at it with you.",
+    "internalNote": "3.1.94: the updater keeps the shared image-update job caj-si-image-update (setup/_shared/SI-ImageUpdateJob.ps1). It reads the install registry's properties.roleAssignmentMode; 'AbacRepositoryPermissions' means the updater identity's Contributor + AcrPull give no data-plane read, so the job's manifest / config / tag reads would fail and each run ends 'retry'. A WARNING line only: the update is never failed and no right is added (a data-plane role there is a new right and needs the owner's yes).",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the updater's 'WARNING: si-upd-0815' line and the registry's Role assignment permissions mode in the customer's resource group. Either switch the registry back to RBAC registry permissions, or raise the repository-reader right for the updater identity as a new right for the owner's decision."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0816",
+    "title": "A check of the update queues could not be completed",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight checks its own update queues with every update. At this install the last check could not be completed. Nothing wrong was found; updates go on as before, and the next update tries the check again by itself.",
+    "internalNote": "The updater's read-back of the wake queues (setup\\_shared\\SI-UpdaterWakeSetup.ps1) did not give an answer. Raised (1) in the updater's run report when the whole step threw (Start-SIUpdater.ps1 Invoke-SIUpdaterWakeStep), or when Azure or the database did not answer a part of it (the engine's storage account, its role assignments, the read-back after a write, the engine identity, a queue proven before): what was proven last -- the switch, the ready queues, the recorded engine and account -- stays, and the next update checks again; and (2) in the heartbeat when a record of it (cfg.UpdaterWakeState 'UpdaterWakeRights' / 'UpdaterWakeDrift') is missing a day after the table was made, older than 3 days or dated in the future, or the table itself is missing. A FRESH record with state 'not-checked' is not raised at all: the reason is a line in the updater log. Older versions raised these cases as si-upd-0811. A right that was really found is si-upd-0811.",
+    "whoActs": "support",
+    "priority": "P4",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Only when it stays for more than 3 days: read the updater's log lines that start with 'updater wake:' -- they say what could not be read -- and correct that. No right needs to be removed for this code."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0817",
+    "title": "SecurityInsight cannot start some of its own jobs",
+    "causeClass": "permission",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight starts some of its own jobs (the updater, the image check, the database setup, the index build and asset tagging) by putting a request on a queue. At this install that way is switched off for one or more of them, so SecurityInsight cannot start those jobs when it needs them; those with their own schedule still run at their time. Your data is not affected. Your support partner puts it right, and this message then ends by itself.",
+    "internalNote": "Raised by the updater (Start-SIUpdater.ps1 Invoke-SIUpdaterWakeStep) when a queue start is off or not ready (setup\\_shared\\SI-UpdaterWakeSetup.ps1, cfg.UpdaterWakeState 'UpdaterWakeQueue' / 'UpdaterWakeRights'.ready) AND Get-SIEngineJobRgRightState says that the engine's right on the resource group is gone: the direct start, the way back, is refused by Azure then. On the run report once per cause (the set of jobs), in the heartbeat's Warnings while it lasts, with its start (the updater's own record 'UpdaterWakeOff', checked within 3 days). It ends by itself at the first update that reads the queue start back as on, or when the engine holds the right again. Something that only could not be READ never switches a start off (that is si-upd-0816): this code means a PROVEN problem, named in the record's 'why'.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the newest update's log lines that start with 'updater wake:' and the line with si-upd-0817: they name the jobs and what is not right -- most often the updater identity's two roles on a si-wake-* queue (Storage Queue Data Message Processor and Storage Queue Data Reader), a limit missing on the engine's queue role, or the engine identity being a member or owner of the SQL admin group."
+      },
+      {
+        "who": "support",
+        "text": "Correct exactly that, through the Support app, and start the updater once. It reads the queues back by itself: the WAKE-REPORT lines of its log no longer say that the queue start is not on, and this message ends."
+      },
+      {
+        "who": "support",
+        "text": "Only when that cannot be done soon, as the last way: give the engine identity 'Container Apps Jobs Contributor' on the install's resource group back, so it starts the jobs itself, and take it off again once the queue starts are on."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0820",
+    "title": "Support cannot open a support session: the install's Invardia ids are not recorded",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Invardia support asks for access only with a signed request, and SecurityInsight checks it against this install's own Invardia ids. Those ids are not recorded yet, so a support session cannot be opened. They are recorded by SecurityInsight's next update; nothing is needed from you unless support asks.",
+    "internalNote": "3.1.99 (SUPPORT-CHANGE-SIGNED-1): the support grant job verifies a signed support-session open against cfg.SupportQueryInstall (InstallId, EnvironmentId -- written only by the updater's support-query step from Invardia's registration, setup/_shared/SI-SupportQuerySetup.ps1). Raised by the heartbeat (engine/_shared/SI-HeartbeatFields.ps1) when a Support app has been recorded on the install (cfg.InstallState 'SupportApp') for more than a day while that row is missing or its ids are not GUIDs. Until it holds, every signed open is refused 'refused-install' with the remedy in its reason.",
     "whoActs": "support",
     "priority": "P2",
     "opensTicket": false,
@@ -1321,7 +1429,7 @@
     "steps": [
       {
         "who": "support",
-        "text": "Read the updater's 'WARNING: si-upd-0814' line of the post-roll run (it names why and the execution), then the job's own lines for that execution. When the job failed, start it again after the cause is fixed with setup\\Start-SIDbInitJob.ps1 through the Support app, and read its result row back."
+        "text": "Check that Invardia has registered the install for support queries (PUT /api/support/securityinsight/query-identity), then run the update once (Update now, or start caj-si-updater) and read cfg.SupportQueryInstall back through the Support app."
       }
     ],
     "lesson": null,
@@ -2348,6 +2456,56 @@
     "since": null
   },
   {
+    "code": "si-la-1702",
+    "title": "One asset has more rows than one answer of Log Analytics can hold",
+    "causeClass": "too-large",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight could not finish storing the results of this run: one asset has more rows than one answer of Log Analytics can hold. Nothing was left out silently: the data that could not be read whole was not used at all. If earlier results are shown, they stay as they are. Running it again gives the same result. SecurityInsight support has been told and has to look into it; which asset it is stands in the log of this run in your own environment.",
+    "internalNote": "The data sync reads the tables with a row per asset (the correlation map, the profiles, the evidence, the tags) in parts cut on the asset id (engine/pro-data/_shared/SI-DataSync.ps1 Read-SIDataWhole). A part is cut in two until it fits; a part with ONE asset cannot be cut. The read fails whole: no part of it is stored. The error names the table, the rows, the size and the limit, never the asset -- the asset id is only in the job's own log (the WARN line just before the error).",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Do not repeat the run: it ends the same way. Read which table and how many rows in the error, and which asset in the data sync's own log. Find out why one asset carries so many identifiers: a source that writes them wrongly is corrected there; if they are real, the read has to be cut on more than the asset id."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-la-1703",
+    "title": "A read of Log Analytics was larger than one answer can hold",
+    "causeClass": "too-large",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight could not finish this step: one of its reads of Log Analytics was larger than one answer of Log Analytics can hold. Nothing was left out silently: the answer that was cut was not used at all. If earlier results are shown, they stay as they are. Running it again gives the same result. SecurityInsight support has been told and has to look into it.",
+    "internalNote": "3.1.97. Log Analytics refused an answer for its SIZE (E_QUERY_RESULT_SET_TOO_LARGE, 0x80DA0003: more than 64,000,000 bytes, or more than 500,000 rows) and the read that got it was not one SecurityInsight reads in parts -- the readers in parts cut such a part in two and never let it reach the step's end (the data sync: Read-SIDataWhole / Read-SIDataPages, SI-DataSync.ps1; Risk Analysis: its buckets). Seen 2026-12-13..16 at a large install: the data sync read the correlation map (SI_ObjectMap_CL, about 606,000 rows, about 96 MB) in one answer every day; before 3.1.97 the refusal also carried Log Analytics' words for a failure on its own side and was retried 3 x 3 times as a platform failure (si-la-1701). Error class too-large (Get-SIErrorClass, LaAnswerTooLarge): never retried, also not on a first collection. One asset too large for one answer has its own code, si-la-1702.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Do not repeat the run: it ends the same way. The step's own log names the read just before the error. That read has to be read in parts (the readers the data sync and Risk Analysis already use); a fix release is needed."
+      }
+    ],
+    "lesson": "A refusal for the size of an answer is never the platform's: asked again unchanged it is refused again. Only a smaller read helps.",
+    "since": "3.1.97"
+  },
+  {
     "code": "si-trust-1801",
     "title": "The customer CA certificate expires within 30 days",
     "causeClass": "customer-config",
@@ -2471,5 +2629,30 @@
     ],
     "lesson": null,
     "since": "3.1.93"
+  },
+  {
+    "code": "si-flow-1223",
+    "title": "Azure stopped a step's container while it ran",
+    "causeClass": "platform-5xx",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Azure stopped the container of one pipeline step while it was running (Azure moved it off the machine it ran on). This is a problem on Azure's side, not in your environment. SecurityInsight starts such a step again once in the same run when that is safe; the step carries on from what it finished. Nothing has to be done in your environment.",
+    "internalNote": "3.1.97. Container Apps EVICTED the step's replica (ContainerAppSystemLogs: Reason 'Evicted By Legion' -- 'Pod ... has a failed container ... reason: Evicted By Legion' -- next to the job's BackoffLimitExceeded and PodDeletion; seen 2026-12-16 01:04-05:24Z at five installs). The ARM execution only says Failed (no reason), and the engine wrote no run log (it was killed), so before 3.1.97 the step was si-flow-1208 (step-unclassified, a ticket). The pipeline runner reads the eviction from the platform's events of THIS execution's replica (Get-SIJobFlowContainerStartQuery Evicted, New-SIJobFlowStartEvidence HasEviction), waiting at most StartDecideMaxMinutes for the events; the step is started again ONCE in the run when it is safe to run again (Test-SIPipelineFirstRunRestartStep: a collection, the correlation, a step that runs on what is stored -- never one that writes to the customer's systems, a ticket or a mail) and SI_FLOW_START_RETRIES is not 0. Evicted again, or not safe: step ErrorClass 'evicted', run error class platform-evicted, this code as FailureCode; the item's class is platform-5xx (as si-flow-1210: Invardia's transient list, never a fix request), so opensTicket is false.",
+    "whoActs": "nobody",
+    "priority": "P4",
+    "opensTicket": false,
+    "action": "none",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "nobody",
+        "text": "Nothing to do for a single run. If steps are stopped by Azure on many runs in a row, look at the Container Apps environment's health and its workload profile in Azure."
+      }
+    ],
+    "lesson": "Azure stopping a running container is the platform's interruption, not an unknown fault of the product: it is read from the platform's events and the step is started again once.",
+    "since": "3.1.97"
   }
 ]

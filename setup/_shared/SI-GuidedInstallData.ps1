@@ -227,8 +227,7 @@ function Set-SIInstallSupportAppDatabase {
 }
 function Get-SIInstallSupportAppDatabaseCommand {
     <# PURE apart from reading $Ctx. The repair command (#1374, SECAUDIT-1a): the just-in-time support grant's install step --
-       the Support app's read-only database user, the signed procedures and the consent -- never standing admin (the earlier
-       Grant-SISupportAppDatabase.ps1 refuses without -LegacyStandingAccess). In a Support session Invardia support runs
+       the Support app's read-only database user, the signed procedures and the consent -- never standing admin. In a Support session Invardia support runs
        setup\Install-SISupportGrantProcedure.ps1 instead. #>
     param([Parameter(Mandatory)]$Ctx)
     $lvl = if ([string]$Ctx.Values['supportAccess']) { [string]$Ctx.Values['supportAccess'] } else { 'troubleshoot' }
@@ -492,6 +491,44 @@ function Invoke-SIInstallInvardiaKey {
     }
 }
 
+function Invoke-SIInstallSupportQueryRegister {
+    <#
+        3.1.99 (framework PRIVATE-SUPPORT-READ-1, SUPPORT-QUERY): THE SETUP'S registration of the read identity at Invardia
+        (Register-SISupportQueryIdentity, setup\_shared\SI-SupportQuerySetup.ps1), right after the identity is read back. The
+        install key: the one from the installation page (in memory), else the one stored in the install's Key Vault
+        (SI-Invardia-InstallKey, as the key claim reads it); the install's lasting id: SI-InstallId, read only. Never fails the
+        install, never says the key; the next update registers it again. -Ctx.Seams (tests): SupportQueryReadSecret
+        { param($Name) }, SupportQueryHttp (Register-SISupportQueryIdentity's -Http). Returns its result, or $null.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [AllowEmptyString()][string]$ObjectId = '')
+    try {
+        if (-not (Get-Command -Name Register-SISupportQueryIdentity -ErrorAction SilentlyContinue)) { return $null }
+        $c = $Ctx
+        $read = $Ctx.Seams['SupportQueryReadSecret']
+        if (-not $read) {
+            $vault = [string]$Ctx.Names.KeyVault
+            $read = {
+                param([string]$Name)
+                $sec = Invoke-SIInstallAz -Ctx $c -Command 'Get-SIAzKeyVaultSecret' -Arguments ([ordered]@{ VaultName = $vault; Name = $Name; ErrorAction = 'SilentlyContinue' })
+                $v = Get-SIInstallProp $sec 'SecretValue'
+                if ($v -is [System.Security.SecureString]) { return (New-Object System.Net.NetworkCredential('', $v)).Password }
+                $null
+            }   # no GetNewClosure(): a closure cannot see the install's dot-sourced helpers (SetupLessons564); $c/$vault are read from this function's scope
+        }
+        $key = ([string]$Ctx.InstallKey).Trim()
+        if (-not $key) { try { $key = ([string](& $read 'SI-Invardia-InstallKey')).Trim() } catch { $key = '' } }
+        if (-not (Get-Command -Name Get-SIInvardiaInstallId -ErrorAction SilentlyContinue)) {
+            $idLib = [IO.Path]::Combine($Ctx.SIRoot, 'engine', '_shared', 'SI-InvardiaInstallId.ps1'); if (Test-Path -LiteralPath $idLib) { . $idLib }
+        }
+        $iid = if (Get-Command -Name Get-SIInvardiaInstallId -ErrorAction SilentlyContinue) { Get-SIInvardiaInstallId -ReadSecret $read } else { '' }
+        $a = @{ ObjectId = $ObjectId; InstallKey = $key; InstallId = $iid }
+        if ($Ctx.Seams['SupportQueryHttp']) { $a.Http = $Ctx.Seams['SupportQueryHttp'] }
+        $r = Register-SISupportQueryIdentity @a
+        $key = $null
+        $r
+    } catch { [pscustomobject]@{ Ok = $false; Warn = $true; Line = ('support query: the read identity is not registered at Invardia ({0}) -- the next update registers it again (si-upd-0820)' -f $_.Exception.GetType().Name) } }
+}
+
 function Get-SIInstallUpdateSource {
     <# The updater job's -Source: ONE update client for both editions (framework PRO-COMMUNITY-SAME) -- the package carries it
        (container\updater\_shared\SI-UpdaterInvardia.ps1, Test-Path only, never loaded here) and -Edition only records which
@@ -665,6 +702,9 @@ function Set-SIInstallSqlAppAdmin {
     if (-not (Test-SIInstallSignedInAsApp -Ctx $Ctx)) { return }
     $acct = [string]$Ctx.Facts['account']
     if ($acct -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return }
+    # (the sign-in step refused it already: this holds it for every other way here)
+    $supNo = Get-SIInstallSupportAppRefusal -Ctx $Ctx
+    if ($supNo) { throw (New-SIInstallFailure -Message $supNo -ActionText 'Run the same command signed in as a person who has the rights at the customer (Owner of the subscription):' -Command $Ctx.ResumeCommand) }
     $n = $Ctx.Names
     $cur = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Get-SISqlServerEntraAdmin' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; Name = $n.SqlServer })
     if (-not $cur.Ok) {
@@ -777,6 +817,26 @@ function Remove-SIInstallSqlAzureServicesRule {
     } catch { [string]$_.Exception.Message }
 }
 
+function Add-SIInstallSqlAdminGroupTrust {
+    <# SQLADMIN-SUPPORT-NEVER-1 (H1): what setup/Set-SISqlAdminGroup.ps1 needs to tell the Support app apart at THIS install -- the
+       Support app id the answers record (-SupportAppId) and, when the install runs as its OWN application (never the Support
+       app), that application confirmed as the current administrator it set itself (-ConfirmCurrentAdmin = its client id, the
+       sid the server records). -Arguments is changed and returned. #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][System.Collections.IDictionary]$Arguments)
+    $sup = ''; try { $sup = ([string]$Ctx.Values['supportAppId']).Trim() } catch { }
+    if ($sup) { $Arguments['SupportAppId'] = @($sup) }
+    $asApp = $false; try { $asApp = (Test-SIInstallSignedInAsApp -Ctx $Ctx) -and -not (Test-SIInstallRunsAsSupportApp -Ctx $Ctx) } catch { $asApp = $false }
+    $acct = ''; try { $acct = ([string]$Ctx.Facts['account']).Trim() } catch { }
+    # its client id (the sid the server records) -- never 'MSI' (a system-assigned identity whose id could not be read): then the
+    # login name this install gave the server's administrator (its UPN, else its object id), which the script takes too
+    $confirm = if ($acct -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { $acct } else {
+        $upn = ''; try { $upn = ([string]$Ctx.Facts['userPrincipalName']).Trim() } catch { }
+        $oid = ''; try { $oid = ([string]$Ctx.Facts['userObjectId']).Trim() } catch { }
+        if ($upn) { $upn } else { $oid } }
+    if ($asApp -and $confirm) { $Arguments['ConfirmCurrentAdmin'] = $confirm }
+    $Arguments
+}
+
 function Get-SIInstallSqlAdminGroupArgs {
     <# The arguments of setup/Set-SISqlAdminGroup.ps1 for this install: the admin group (grp-si-sql-admins, or the
        customer's own group by its id) with the installing identity as a member. Throws when a named group is not found. #>
@@ -797,7 +857,7 @@ function Get-SIInstallSqlAdminGroupArgs {
         if ($gn -cne 'grp-si-sql-admins') { $ga.GroupName = $gn }
         if ($n.Contains('SqlAdminGroupDisplayName') -and [string]$n['SqlAdminGroupDisplayName'] -and [string]$n['SqlAdminGroupDisplayName'] -cne $gn) { $ga.DisplayName = [string]$n['SqlAdminGroupDisplayName'] }
     }
-    $ga
+    Add-SIInstallSqlAdminGroupTrust -Ctx $Ctx -Arguments $ga
 }
 
 function Get-SIInstallSqlAdminGroupName {
@@ -843,6 +903,22 @@ function Test-SIInstallRunsAsSupportApp {
         $sup = ''; try { $sup = ([string]$Ctx.Values['supportAppId']).Trim() } catch { }
         [bool](($acct -and $sup -and $acct -ieq $sup) -or ([string]$Ctx.Facts['signInMethod'] -ieq 'Support'))
     } catch { $false }
+}
+
+function Get-SIInstallSupportAppRefusal {
+    <#
+        framework SQLADMIN-SUPPORT-NEVER-1 (decisions 2e3e8e43 / d533f910; agreed with Invardia 2026-12-17): an install -- new, or run
+        again on an install that is there -- never runs AS the Invardia Support app: its database step makes whoever runs it a member
+        of the SQL admin group, and the steps after it the server's administrator for a while. The Support app may be neither, at no
+        time. Returns '' (not the Support app) or the one plain line. Asked right after the sign-in, before anything is created, and
+        again where the server's administrator would be set. (Until the install does its database steps through its own database
+        setup job. The tests of that path open it with the seam SupportAppInstall -- in a test session only.)
+    #>
+    param([Parameter(Mandatory)]$Ctx)
+    if (-not (Test-SIInstallRunsAsSupportApp -Ctx $Ctx)) { return '' }
+    $seams = $null; try { $seams = $Ctx.Seams } catch { }
+    if ((Get-Module -Name Pester) -and $seams -is [System.Collections.IDictionary] -and $seams.Contains('SupportAppInstall') -and $seams['SupportAppInstall']) { return '' }
+    'SecurityInsight cannot be installed as the Invardia Support app, because the database steps need rights the Support app never gets. Nothing was created or changed.'
 }
 
 function Exit-SIInstallSupportAppAdminGroup {
@@ -1247,7 +1323,12 @@ function Invoke-SIInstallDbJob {
             try {
                 . $sqLib
                 $sqMi = Set-SISupportQueryIdentity -Arm $arm -SubscriptionId $sub -ResourceGroup $rg -Location $tpl.Location -Sleep $sleep
-                if ($sqMi.Ok) { $sqExtra['SI_DBINIT_SUPPORT_READ'] = $sqMi.ClientId }
+                if ($sqMi.Ok) {
+                    $sqExtra['SI_DBINIT_SUPPORT_READ'] = $sqMi.ClientId
+                    # 3.1.99 (PRIVATE-SUPPORT-READ-1): registered at Invardia at setup (a refusal is a line, never a failed install)
+                    $sqReg = Invoke-SIInstallSupportQueryRegister -Ctx $Ctx -ObjectId $sqMi.PrincipalId
+                    if ($sqReg -and $sqReg.Line) { Write-SIInstallConsole -Ctx $Ctx -Text ('   ' + $sqReg.Line) -Color $(if ($sqReg.Warn) { 'Yellow' } else { 'DarkGray' }) }
+                }
                 else { Write-SIInstallConsole -Ctx $Ctx -Text ('   support query: {0} -- the next update makes it' -f $sqMi.Problem) -Color 'Yellow' }
             } catch { Write-SIInstallConsole -Ctx $Ctx -Text ('   support query: not set up ({0}) -- the next update makes it' -f $_.Exception.Message) -Color 'Yellow' }
         }
@@ -1453,6 +1534,7 @@ function Get-SIInstallDataStepTable {
                 if ([string]$n['SqlAdminGroupDisplayName'] -and [string]$n['SqlAdminGroupDisplayName'] -cne $gn) { $ga.DisplayName = [string]$n['SqlAdminGroupDisplayName'] }
             }
         }
+        $ga = Add-SIInstallSqlAdminGroupTrust -Ctx $ctx -Arguments $ga
         $r = Invoke-SIInstallScript -Ctx $ctx -RelativePath 'setup/Set-SISqlAdminGroup.ps1' -Arguments $ga
         # A group created seconds ago is not yet known everywhere: a "not found" (404) is waited for and tried again -- the
         # script is idempotent (customer H 2026-10-08: 404 on the first try, set without trouble on the resume).
@@ -1476,7 +1558,7 @@ function Get-SIInstallDataStepTable {
             $msg += $(if ($au.Ok -and $au.Value -and $au.Value.Ok) { ' SQL auditing is on to the install''s workspace.' } else { (' SQL auditing is NOT on yet ({0}).' -f $(if ($au.Ok -and $au.Value) { @($au.Value.Lines) -join '; ' } else { $au.Error })) })
         }
         if ($r.Error) {
-            $cmd = './setup/Set-SISqlAdminGroup.ps1 -SqlServerName {0} -ResourceGroupName {1} -SubscriptionId {2} -MemberObjectIds {3}{4}' -f $n.SqlServer, $n.ResourceGroup, $sub, $oid, $(if ($ga.Contains('GroupName')) { " -GroupName '" + $ga.GroupName + "'" } else { '' })
+            $cmd = './setup/Set-SISqlAdminGroup.ps1 -SqlServerName {0} -ResourceGroupName {1} -SubscriptionId {2} -MemberObjectIds {3}{4}' -f $n.SqlServer, $n.ResourceGroup, $sub, $oid, ($(if ($ga.Contains('GroupName')) { " -GroupName '" + $ga.GroupName + "'" } else { '' }) + $(if ($ga.Contains('SupportAppId')) { " -SupportAppId " + (@($ga.SupportAppId) -join ',') } else { '' }) + $(if ($ga.Contains('ConfirmCurrentAdmin')) { " -ConfirmCurrentAdmin '" + $ga.ConfirmCurrentAdmin + "'" } else { '' }))
             return (New-SIInstallResult -State 'warning' -Message ($msg + (' Until the admin group is set, {0} the database''s administrator: {1}' -f $(if (Test-SIInstallSignedInAsApp -Ctx $ctx) { 'the application this install runs as ({0}) is' -f $(if ($upn) { $upn } else { $oid }) } else { 'you are' }), $r.Error)) `
                 -Action ([ordered]@{ text = 'Ask a Privileged Role Administrator to run, in Azure Cloud Shell in this install''s folder:'; command = $cmd }) -Detail @{ log = (Get-SIInstallTail $r.Text) })
         }

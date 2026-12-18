@@ -462,6 +462,9 @@ Describe 'the SQL admin group is role-assignable (a Graph fake)' {
                 $id = $Matches[1]; if ($global:SINamingFake.Objects.ContainsKey($id)) { return $global:SINamingFake.Objects[$id] }; throw '404'
             }
             if ($Method -eq 'Get' -and $Uri -match '/v1\.0/servicePrincipals\?') { return [pscustomobject]@{ value = @() } }
+            # 3.1.99 (SQLADMIN-SUPPORT-NEVER-1): who the Support app is, asked per object over /beta -- a person or a group is no service principal (404);
+            # a member named here (spn-*) is an application of the customer's own (Get-SISupportAppPrincipalState: unknown-sp, a named member is added)
+            if ($Method -eq 'Get' -and $Uri -match '/beta/servicePrincipals/([^/?]+)\?') { $sp = $Matches[1]; if ($sp -like 'spn-*') { return [pscustomobject]@{ id = $sp; appId = $(if ($sp -eq 'spn-own') { 'aaaaaaaa-1111-2222-3333-444444444444' } else { 'app-' + $sp }); displayName = $sp } }; throw "Request_ResourceNotFound: Resource '$sp' does not exist (404)" }
             if ($Method -eq 'Post' -and $Uri -match '/checkMemberGroups$') { return [pscustomobject]@{ value = @() } }
             if ($Method -eq 'Post' -and $Uri -match '/members/\$ref$') { $global:SINamingFake.Added.Add((($Body | ConvertFrom-Json).'@odata.id' -split '/')[-1]); return $null }
             throw "unexpected Graph call: $Method $Uri"
@@ -523,6 +526,45 @@ Describe 'the SQL admin group is role-assignable (a Graph fake)' {
         @($global:SINamingFake.Added) | Should -Be @('spn-1', 'user-2')
         @($global:SINamingFake.Added) | Should -Not -Contain 'grp-legacy'
         $global:SINamingFake.AdminSid | Should -BeExactly 'grp-new'
+    }
+    It 're-review M2: an APPLICATION as the current admin is carried over only when it is known not to be the Support app -- else refused, unless confirmed by name' {
+        New-Fake -AdminSid 'spn-9' -AdminLogin 'app-x' -Objects @{ 'spn-9' = [pscustomobject]@{ id = 'spn-9'; '@odata.type' = '#microsoft.graph.servicePrincipal' } }
+        { & $script:Tool -SqlServerName 's' -ResourceGroupName 'r' } | Should -Throw '*-ConfirmCurrentAdmin*'
+        $global:SINamingFake.Puts.Count | Should -Be 0; @($global:SINamingFake.Added).Count | Should -Be 0
+        New-Fake -AdminSid 'spn-9' -AdminLogin 'app-x' -Objects @{ 'spn-9' = [pscustomobject]@{ id = 'spn-9'; '@odata.type' = '#microsoft.graph.servicePrincipal' } }
+        & $script:Tool -SqlServerName 's' -ResourceGroupName 'r' -ConfirmCurrentAdmin 'app-x'
+        @($global:SINamingFake.Added) | Should -Contain 'spn-9'
+        New-Fake -AdminSid 'spn-9' -AdminLogin 'app-x' -Objects @{ 'spn-9' = [pscustomobject]@{ id = 'spn-9'; '@odata.type' = '#microsoft.graph.servicePrincipal' } }
+        & $script:Tool -SqlServerName 's' -ResourceGroupName 'r' -SupportAppId 'some-other-app'
+        @($global:SINamingFake.Added) | Should -Contain 'spn-9' -Because 'its id is known and is not the Support app''s'
+        New-Fake -AdminSid 'spn-9' -AdminLogin 'app-x' -Objects @{ 'spn-9' = [pscustomobject]@{ id = 'spn-9'; '@odata.type' = '#microsoft.graph.servicePrincipal' } }
+        { & $script:Tool -SqlServerName 's' -ResourceGroupName 'r' -SupportAppId 'app-spn-9' } | Should -Throw '*-MemberObjectIds*' -Because 'the Support app is never carried over, and someone else must administer the database'
+        @($global:SINamingFake.Added) | Should -Not -Contain 'spn-9'
+    }
+    It 'H1: the current admin is the application THIS run is signed in as (an install as its own app, not Support): carried over; in a Support session: refused' {
+        $own = @{ 'aaaaaaaa-1111-2222-3333-444444444444' = [pscustomobject]@{ id = 'spn-own'; '@odata.type' = '#microsoft.graph.servicePrincipal' } }
+        function Get-SISetupAzureContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-1' }; Tenant = [pscustomobject]@{ Id = 'tid-1' }; Account = [pscustomobject]@{ Id = 'aaaaaaaa-1111-2222-3333-444444444444'; Type = 'ServicePrincipal' }; SignInMethod = 'ServicePrincipal' } }
+        New-Fake -AdminSid 'aaaaaaaa-1111-2222-3333-444444444444' -AdminLogin 'own-app' -Objects $own
+        & $script:Tool -SqlServerName 's' -ResourceGroupName 'r'
+        @($global:SINamingFake.Added) | Should -Contain 'spn-own'
+        $global:SINamingFake.AdminSid | Should -BeExactly 'grp-new'
+        function Get-SISetupAzureContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-1' }; Tenant = [pscustomobject]@{ Id = 'tid-1' }; Account = [pscustomobject]@{ Id = 'aaaaaaaa-1111-2222-3333-444444444444'; Type = 'ServicePrincipal' }; SignInMethod = 'Support' } }
+        New-Fake -AdminSid 'aaaaaaaa-1111-2222-3333-444444444444' -AdminLogin 'own-app' -Objects $own
+        { & $script:Tool -SqlServerName 's' -ResourceGroupName 'r' } | Should -Throw '*-MemberObjectIds*' -Because 'in a Support session the signed-in app IS the Support app: never carried over'
+        @($global:SINamingFake.Added).Count | Should -Be 0
+        # LOW-2: a person's sign-in never makes the current admin 'its own application' (its Account.Id is the sign-in client's id)
+        function Get-SISetupAzureContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-1' }; Tenant = [pscustomobject]@{ Id = 'tid-1' }; Account = [pscustomobject]@{ Id = 'aaaaaaaa-1111-2222-3333-444444444444'; Type = 'User' }; SignInMethod = 'User' } }
+        New-Fake -AdminSid 'aaaaaaaa-1111-2222-3333-444444444444' -AdminLogin 'own-app' -Objects $own
+        { & $script:Tool -SqlServerName 's' -ResourceGroupName 'r' } | Should -Throw '*-ConfirmCurrentAdmin*'
+        # LOW-3: 'MSI' (a system-assigned identity whose id could not be read) is never taken as an id
+        function Get-SISetupAzureContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-1' }; Tenant = [pscustomobject]@{ Id = 'tid-1' }; Account = [pscustomobject]@{ Id = 'MSI'; Type = 'ManagedService' }; SignInMethod = 'ManagedIdentity' } }
+        New-Fake -AdminSid 'aaaaaaaa-1111-2222-3333-444444444444' -AdminLogin 'own-app' -Objects $own
+        { & $script:Tool -SqlServerName 's' -ResourceGroupName 'r' } | Should -Throw '*-ConfirmCurrentAdmin*'
+        # the guided install's confirmation by the client id the server records
+        function Get-SISetupAzureContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-1' }; Tenant = [pscustomobject]@{ Id = 'tid-1' } } }
+        New-Fake -AdminSid 'aaaaaaaa-1111-2222-3333-444444444444' -AdminLogin 'other-name' -Objects $own
+        & $script:Tool -SqlServerName 's' -ResourceGroupName 'r' -ConfirmCurrentAdmin 'aaaaaaaa-1111-2222-3333-444444444444'
+        @($global:SINamingFake.Added) | Should -Contain 'spn-own'
     }
     AfterAll { Remove-Variable -Name SINamingFake, SINamingSaid -Scope Global -ErrorAction SilentlyContinue }
     It 'the help says which rights a role-assignable group needs' {

@@ -3,7 +3,7 @@
 @{
     ViewData["Title"] = "Signed requests";
 }
-@* #1375: only an adoption that could not be sent lands here; the state itself is one line on Operations > Guards *@
+@* #1375: only an adoption that could not be sent lands here; the state itself is one line on the Guards page *@
 <h1>Signed requests</h1>
 @if (Model.Problem is not null) { <div class="notice error" role="alert" data-problem>@Model.Problem</div> }
-<p><a href="@SI.Management.Web.Pages.Admin.SignedRequestsModel.Place" data-signed-place>Back to the signed-request state (Operations &gt; Guards)</a></p>
+<p><a href="@SI.Management.Web.Pages.Admin.SignedRequestsModel.Place" data-signed-place>Back to the signed-request state (<nav-ref page="/Admin/Guards" link="false" />)</a></p>

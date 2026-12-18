@@ -14,6 +14,11 @@
         SI_SUPPORT_REASON    the ticket / session reason, 1-200 characters        required
         SI_SUPPORT_TICKET    the ticket number, at most 64 characters             optional
         SI_AUDIT_STARTED_BY  who started it, at most 256 characters               optional
+    SUPPORT-CHANGE-SIGNED-1 (#1667, owner decision 500b88c4): an OPEN comes ONLY in Invardia's signed queue form
+    { requestB64 (these keys), signed: { envelopeB64, signature, keyId } }, verified by THIS job before anything opens
+    (SI-SupportChangeVerify.ps1: pinned support-change key, install binding, the queue's insertion time, the body hash, the
+    ticket; the nonce once, in the open's own transaction). An open in raw JSON is refused (refused-unsigned); a CLOSE stays
+    raw and unsigned -- it only removes access.
     No field is ever run or used as a name, path, principal or SQL text: they travel as SQL PARAMETERS to the signed
     procedures (engine\pro-settings\SI-SupportGrantSql.ps1), which take the principal from the customer's consent record
     and grant the LOWER of the asked and the consented level.
@@ -48,8 +53,15 @@
 if (-not (Get-Command -Name Get-SISupportGrantCallSql -ErrorAction SilentlyContinue)) {
     . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1'))
 }
+# SUPPORT-CHANGE-SIGNED-1 (#1667): the gate -- an open runs only on Invardia's signature (the helper itself is loaded by the job script)
+if (-not (Get-Command -Name Test-SISupportGrantGate -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-SupportChangeVerify.ps1') }
 # the database seams (New-SIRecordSqlInvoke -> Invoke-SIRecordSqlDb) are loaded here, never assumed from the job (SUP-2026-00687)
 if (-not (Get-Command -Name Invoke-SIRecordSqlDb -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'data-model', 'SI-RecordSql.ps1')) }
+# owner 2026-12-16 (SUPPORT-CHANGE-SIGNED-1): a support CHANGE request on the same queue ({ requestB64, signed }) -- its own
+# file; PowerShell 7.2+ (Invardia's signature helper). Without it a change request is refused like any unknown message.
+if ($PSVersionTable.PSVersion -ge [version]'7.2' -and -not (Get-Command -Name Invoke-SISupportAccessAddIntake -ErrorAction SilentlyContinue)) {
+    try { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SupportAccessAddIntake.ps1')) } catch { }
+}
 
 $script:SISupportGrantJob = [ordered]@{
     Job            = 'caj-si-support-grant'
@@ -69,9 +81,11 @@ $script:SISupportGrantJob = [ordered]@{
 function Get-SISupportGrantJobContract { $script:SISupportGrantJob }
 
 function Get-SISupportGrantExitCode {
-    <# PURE. The exit code of a result word (anything unknown = 2, "could not"). #>
+    <# PURE. The exit code of a result word (anything unknown = 2, "could not"); a refused signed open (refused-<code>,
+       SUPPORT-CHANGE-SIGNED-1) is a bad request = 4. #>
     param([AllowEmptyString()][string]$Result)
     if ($script:SISupportGrantJob.Exit.Contains($Result)) { return [int]$script:SISupportGrantJob.Exit[$Result] }
+    if ($Result -cmatch '^refused-[a-z]+$') { return 4 }
     2
 }
 
@@ -136,10 +150,27 @@ function ConvertFrom-SISupportGrantMessage {
         if (-not $p.Ok) { return (& $no ('{0} must be text' -f $p.Name)) }
         $vals[$p.Name] = $p.Text
     }
-    foreach ($k in $c.Required) { if (-not $vals.ContainsKey($k) -or -not $vals[$k].Trim()) { return (& $no ('{0} is missing' -f $k)) } }
+    # SUPPORT-CHANGE-SIGNED-1 point 1 (security review S2): a CLOSE only ends access -- it needs its action and reason only; a
+    # level / maxUntil it carries (Invardia's sender sends them) is accepted and IGNORED, never checked or used
+    $isClose = ($vals.ContainsKey('SI_SUPPORT_ACTION') -and $vals['SI_SUPPORT_ACTION'].Trim().ToLowerInvariant() -eq 'close')
+    foreach ($k in $c.Required) {
+        if ($isClose -and $k -in 'SI_SUPPORT_LEVEL', 'SI_SUPPORT_MAXUNTIL') { continue }
+        if (-not $vals.ContainsKey($k) -or -not $vals[$k].Trim()) { return (& $no ('{0} is missing' -f $k)) }
+    }
     $ctl = '[\x00-\x1F\x7F]'
     $action = $vals['SI_SUPPORT_ACTION'].Trim().ToLowerInvariant()
     if ($action -notin 'open', 'close') { return (& $no 'SI_SUPPORT_ACTION must be open or close') }
+    if ($isClose) {
+        $reason = $vals['SI_SUPPORT_REASON'].Trim()
+        if ($reason.Length -gt 200 -or $reason -match $ctl) { return (& $no 'SI_SUPPORT_REASON must be 1-200 characters of text') }
+        $ticket = if ($vals.ContainsKey('SI_SUPPORT_TICKET')) { $vals['SI_SUPPORT_TICKET'].Trim() } else { '' }
+        if ($ticket.Length -gt 64 -or $ticket -match $ctl) { return (& $no 'SI_SUPPORT_TICKET must be at most 64 characters of text') }
+        $by = if ($vals.ContainsKey('SI_AUDIT_STARTED_BY')) { $vals['SI_AUDIT_STARTED_BY'].Trim() } else { '' }
+        if ($by.Length -gt 256 -or $by -match $ctl) { return (& $no 'SI_AUDIT_STARTED_BY must be at most 256 characters of text') }
+        # the level a close names is kept for the log line only (it changes nothing a close does)
+        $lv = if ($vals.ContainsKey('SI_SUPPORT_LEVEL') -and $vals['SI_SUPPORT_LEVEL'].Trim().ToLowerInvariant() -in 'troubleshoot', 'setup') { $vals['SI_SUPPORT_LEVEL'].Trim().ToLowerInvariant() } else { '' }
+        return [pscustomobject]@{ Ok = $true; Why = ''; Action = 'close'; Level = $lv; MaxUntilUtc = $null; Reason = $reason; Ticket = $ticket; StartedBy = $by }
+    }
     $level = $vals['SI_SUPPORT_LEVEL'].Trim().ToLowerInvariant()
     if ($level -notin 'troubleshoot', 'setup') { return (& $no 'SI_SUPPORT_LEVEL must be troubleshoot or setup') }
     $mu = $vals['SI_SUPPORT_MAXUNTIL'].Trim()
@@ -201,6 +232,25 @@ function ConvertTo-SISupportGrantMessageList {
     , $out.ToArray()
 }
 
+function Split-SISupportGrantChangeMessages {
+    <#
+        PURE. Owner 2026-12-16 (SUPPORT-CHANGE-SIGNED-1): the messages read -> @{ Changes = @(@{ Message; Change }); Rest =
+        @(<message>) }. A message shaped { requestB64, signed } (ConvertFrom-SISupportAccessAddMessage) is a support CHANGE request
+        and never an open / close; every other message stays for the open / close selection exactly as before. Without the
+        change file (PowerShell below 7.2) nothing is a change request: the old parser refuses such a message as before.
+    #>
+    param([AllowEmptyCollection()][object[]]$Messages = @())
+    $ch = [System.Collections.Generic.List[object]]::new(); $rest = [System.Collections.Generic.List[object]]::new()
+    $can = [bool](Get-Command -Name ConvertFrom-SISupportAccessAddMessage -ErrorAction SilentlyContinue)
+    foreach ($m in @($Messages)) {
+        if ($null -eq $m) { continue }
+        $c = $null
+        if ($can) { try { $c = ConvertFrom-SISupportAccessAddMessage -Text ([string]$m.Text) } catch { $c = $null } }
+        if ($c) { $ch.Add([pscustomobject]@{ Message = $m; Change = $c }) } else { $rest.Add($m) }
+    }
+    [pscustomobject]@{ Changes = $ch.ToArray(); Rest = $rest.ToArray() }
+}
+
 function Get-SISupportGrantSessionKey {
     <#
         PURE. #1368: which Support session a request belongs to -- the session id the Invardia Support tools put in
@@ -226,10 +276,14 @@ function Select-SISupportGrantRequest {
           * every request of ANOTHER session (and a further open when no close is waiting) is LATER: it stays on the queue
             and is answered, oldest first, by the next executions (#1368: Invardia 2026-11-25, SEC-CHANGE-1 item 4 -- 3.1.46
             dropped another session's open at internal 08:51 and 09:11Z). One request per execution, one SUPPORT-GRANT line.
-        Returns @{ Message; Request (ConvertFrom-SISupportGrantMessage's answer) -- both $null when none is valid; Session;
-                   Dropped = @(@{ Id; Why }); Refused = @(@{ Id; Why }); Later = @(<message>) }.
+        SUPPORT-CHANGE-SIGNED-1 (#1667): each message passes THE GATE first (-Gate { param($Text, $InsertedUtc, $NowUtc) };
+        default Test-SISupportGrantGate with -Install): an open only in the signed form, verified; a close raw as today.
+        Returns @{ Message; Request (ConvertFrom-SISupportGrantMessage's answer) -- both $null when none is valid; Signed (the
+        gate's signed facts of the picked open, else $null); Session; Dropped = @(@{ Id; Why }); Refused = @(@{ Id; Why;
+        Code }); Later = @(<message>) }.
     #>
-    param([AllowEmptyCollection()][object[]]$Messages = @(), [Parameter(Mandatory)][datetime]$NowUtc)
+    param([AllowEmptyCollection()][object[]]$Messages = @(), [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Gate, [scriptblock]$Install)
+    # (no .GetNewClosure() here: a closure cannot see the gate the job script dot-sourced -- the default gate is called directly)
     $c = $script:SISupportGrantJob
     $limit = $NowUtc.ToUniversalTime().AddMinutes(-$c.StaleMinutes)
     $at = { param($m) try { ([datetime]$m.Inserted).ToUniversalTime() } catch { [datetime]::MinValue } }
@@ -239,10 +293,11 @@ function Select-SISupportGrantRequest {
     foreach ($m in $all) {
         $when = & $at $m
         if ($when -lt $limit) { $dropped.Add([pscustomobject]@{ Id = [string]$m.Id; Why = ('older than {0} minutes (put on the queue {1})' -f $c.StaleMinutes, $(if ($when -eq [datetime]::MinValue) { 'at an unknown time' } else { Format-SISupportGrantUtc $when })) }); continue }
-        $r = $null
-        try { $r = ConvertFrom-SISupportGrantMessage -Text ([string]$m.Text) -NowUtc $NowUtc } catch { $r = [pscustomobject]@{ Ok = $false; Why = 'the message could not be read' } }
-        if (-not $r.Ok) { $refused.Add([pscustomobject]@{ Id = [string]$m.Id; Why = [string]$r.Why }); continue }
-        $valid.Add([pscustomobject]@{ Index = $valid.Count; Message = $m; Request = $r; Session = (Get-SISupportGrantSessionKey -StartedBy ([string]$r.StartedBy) -MessageId ([string]$m.Id)) })
+        $g = $null
+        try { $g = if ($Gate) { & $Gate ([string]$m.Text) $when $NowUtc } else { Test-SISupportGrantGate -Text ([string]$m.Text) -InsertedUtc $when -NowUtc $NowUtc -Install $Install } } catch { $g = [pscustomobject]@{ Ok = $false; Code = 'shape'; Why = 'the message could not be read'; Request = $null; Signed = $null } }
+        if ($null -eq $g -or -not $g.Ok) { $refused.Add([pscustomobject]@{ Id = [string]$m.Id; Why = $(if ($g) { [string]$g.Why } else { 'the message could not be read' }); Code = $(if ($g) { [string]$g.Code } else { 'shape' }); ClaimedId = $(if ($g -and $g.PSObject.Properties['ClaimedId']) { [string]$g.ClaimedId } else { '' }) }); continue }
+        $r = $g.Request
+        $valid.Add([pscustomobject]@{ Index = $valid.Count; Message = $m; Request = $r; Signed = $g.Signed; Session = (Get-SISupportGrantSessionKey -StartedBy ([string]$r.StartedBy) -MessageId ([string]$m.Id)) })
     }
     $closes = @($valid | Where-Object { $_.Request.Action -eq 'close' })
     $pick = $null
@@ -255,7 +310,7 @@ function Select-SISupportGrantRequest {
         }
         $later.Add($v.Message)
     }
-    [pscustomobject]@{ Message = $(if ($pick) { $pick.Message } else { $null }); Request = $(if ($pick) { $pick.Request } else { $null }); Session = $(if ($pick) { $pick.Session } else { '' })
+    [pscustomobject]@{ Message = $(if ($pick) { $pick.Message } else { $null }); Request = $(if ($pick) { $pick.Request } else { $null }); Signed = $(if ($pick) { $pick.Signed } else { $null }); Session = $(if ($pick) { $pick.Session } else { '' })
                        Dropped = $dropped.ToArray(); Refused = $refused.ToArray(); Later = $later.ToArray() }
 }
 
@@ -294,7 +349,9 @@ function ConvertFrom-SISupportGrantQueueXml {
     # selected as nodes: none = @(), one or more = each of them
     foreach ($m in @($x.SelectNodes('/QueueMessagesList/QueueMessage'))) {
         if ($null -eq $m) { continue }
-        $ins = [datetime]::UtcNow
+        # SUPPORT-CHANGE-SIGNED-1 point 4: the receipt time is the QUEUE's InsertionTime only -- not readable = unknown (MinValue:
+        # the message is then too old to use), never this job's clock
+        $ins = [datetime]::MinValue
         try { $ins = [datetime]::Parse([string]$m.InsertionTime, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal') } catch { }
         $out.Add([pscustomobject]@{ Id = [string]$m.MessageId; PopReceipt = [string]$m.PopReceipt; Inserted = $ins; Text = [string]$m.MessageText })
     }
@@ -493,23 +550,45 @@ function Invoke-SISupportGrantJob {
           -Say        { param([string]$Level, [string]$Text) }
           -Report     { param($Event) } -- called once after an open or a close (whatever its result; never for an empty queue
                       or a bad request): the job script starts the extra SupportAccess heartbeat from it. Never throws upward.
-        Returns @{ ExitCode; Result; Action; Level; Until; Line; Databases = @(rows) }. NEVER throws.
+          -Change     { param($Message, $Change) } -> @{ Result; Line } -- ONE support CHANGE request (owner 2026-12-16, the
+                      add-person action; SI-SupportAccessAddIntake.ps1). A message shaped { requestB64, signed } whose envelope
+                      names action access-add never reaches the open / close selection: it is deleted, handed to -Change and
+                      answered with its own SUPPORT-CHANGE line (ChangeLines). No -Change = each is refused 'not-prepared'. A
+                      queue holding only change requests writes NO SUPPORT-GRANT line (nothing was opened or closed).
+          -Gate       { param($Text, $InsertedUtc, $NowUtc) } -- SUPPORT-CHANGE-SIGNED-1; default: Test-SISupportGrantGate
+                      (an open only signed and verified -- envelope action support-session; the install's own ids read from the
+                      Pro database when a signed message comes). An open without the gate's signed facts is never run; any
+                      other signed action reaching the gate is refused ('target').
+        Returns @{ ExitCode; Result; Action; Level; Until; Line; Databases = @(rows); ChangeLines = @() }. NEVER throws.
     #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Databases, [Parameter(Mandatory)][scriptblock]$Receive, [scriptblock]$Remove,
-          [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Say, [scriptblock]$Report)
+          [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Say, [scriptblock]$Report, [scriptblock]$Change, [scriptblock]$Gate)
     if (-not $Say) { $Say = { param($l, $t) } }
-    $res = [ordered]@{ ExitCode = 2; Result = 'failed'; Action = ''; Level = ''; Until = $null; Line = ''; Databases = @() }
+    # the install's own Invardia environment + install id: the updater's record in the Pro database (read only when a signed
+    # message comes; not readable = '' -- every signed open is then refused 'install')
+    $proSeam = @($Databases.Values)[0]
+    # a PLAIN block (never .GetNewClosure(): a closure cannot see the functions the job script dot-sourced); it runs in the gate's scope chain
+    $installRead = { try { ConvertFrom-SISupportChangeInstallRow (Read-SISupportGrantRow -Invoke $proSeam -Sql (Get-SISupportChangeInstallSql)) } catch { ConvertFrom-SISupportChangeInstallRow $null } }
+    $res = [ordered]@{ ExitCode = 2; Result = 'failed'; Action = ''; Level = ''; Until = $null; Line = ''; Databases = @(); ChangeLines = @(); RequestLines = @() }
+    # SUPPORT-CHANGE-SIGNED-1: one SUPPORT-GRANT-REQUEST line per signed request this execution answered or refused, so the
+    # sender finds the answer to ITS request by its requestId when several requests were on the queue
+    $reqLines = New-Object System.Collections.Generic.List[string]
     $req = $null
+    $signedNow = $null
     $finish = {
         param($result)
         $res.Result = $result; $res.ExitCode = Get-SISupportGrantExitCode $result
         $res.Line = Get-SISupportGrantLogLine -Action $res.Action -Level $res.Level -Until $res.Until -Result $result
+        if ($signedNow -and "$($signedNow.RequestId)") { $reqLines.Add((Get-SISupportGrantRequestLine -RequestId ([string]$signedNow.RequestId) -Result $result -Verified $true)) }
+        $res.RequestLines = $reqLines.ToArray()
         if ($Report -and $res.Action) {
             $ev = if ($result -eq 'ok' -and $res.Action -eq 'open') { 'support.granted' } elseif ($result -eq 'ok') { 'support.revoked' } else { 'support.grant-failed' }
             # #1540: the request's reason / ticket / who -- the session record (SupportSessions) keeps them with the open
             $rq = $req
+            # SUPPORT-CHANGE-SIGNED-1 point 7: a signed open is recorded as opened by the Invardia staff person who asked (requestedBy)
+            $who = if ($signedNow -and "$($signedNow.RequestedBy)") { [string]$signedNow.RequestedBy } elseif ($rq) { [string]$rq.StartedBy } else { '' }
             try { & $Report ([pscustomobject][ordered]@{ event = $ev; action = $res.Action; level = $(if ($res.Level) { $res.Level } else { $null }); untilUtc = $(if ($res.Until) { Format-SISupportGrantUtc $res.Until } else { $null }); result = $result; atUtc = (Format-SISupportGrantUtc $NowUtc)
-                                                         reason = $(if ($rq) { [string]$rq.Reason } else { '' }); ticket = $(if ($rq) { [string]$rq.Ticket } else { '' }); openedBy = $(if ($rq) { [string]$rq.StartedBy } else { '' }) }) } catch { }
+                                                         reason = $(if ($rq) { [string]$rq.Reason } else { '' }); ticket = $(if ($rq) { [string]$rq.Ticket } else { '' }); openedBy = $who }) } catch { }
         }
         [pscustomobject]$res
     }
@@ -530,9 +609,32 @@ function Invoke-SISupportGrantJob {
             $res.Result = 'empty'; $res.ExitCode = 0; $res.Line = ''
             return [pscustomobject]$res
         }
+        # owner 2026-12-16: the support CHANGE requests first, each on its own (deleted = answered once); never an open / close
+        $cr = Split-SISupportGrantChangeMessages -Messages $msgs
+        if (@($cr.Changes).Count) {
+            $worst = 0; $cl = [System.Collections.Generic.List[string]]::new()
+            foreach ($x in @($cr.Changes)) {
+                if ($Remove) { try { & $Remove $x.Message } catch { & $Say 'WARN' ('a support change request could not be deleted from the queue ({0}) -- it is refused as a replay if read again' -f $_.Exception.Message) } }
+                $a = $null
+                if ($Change) { try { $a = & $Change $x.Message $x.Change } catch { $a = $null } }
+                if (-not $a) {
+                    $a = [pscustomobject]@{ Result = $(if ($Change) { 'failed' } else { 'not-prepared' }); Line = '' }
+                    if (Get-Command -Name Get-SISupportAccessAddLine -ErrorAction SilentlyContinue) { $a.Line = Get-SISupportAccessAddLine -Stage intake -RequestId ([string]$x.Change.RequestId) -Result $a.Result -Principal '' -Role '' -ChangeId $null }
+                    else { $a.Line = 'SUPPORT-CHANGE stage=intake action=access requestId=none result={0} principal=none role=none changeId=none' -f $a.Result }
+                }
+                $cl.Add([string]$a.Line)
+                $code = switch ([string]$a.Result) { 'queued' { 0 } 'consent' { 3 } { $_ -in 'failed', 'not-prepared' } { 2 } default { 4 } }
+                if ($code -gt $worst) { $worst = $code }
+            }
+            $res.ChangeLines = $cl.ToArray()
+            $msgs = @($cr.Rest)
+            if (-not $msgs.Count) { $res.Result = 'change'; $res.ExitCode = $worst; $res.Line = ''; return [pscustomobject]$res }
+        }
         # #1356 / #1368: every request read on its own, oldest first; a bad one is refused alone; a close is answered first and
         # wins only over its OWN session's waiting open; another session's request stays on the queue for the next execution
-        $pick = Select-SISupportGrantRequest -Messages $msgs -NowUtc $NowUtc
+        $sel = @{ Messages = $msgs; NowUtc = $NowUtc; Install = $installRead }
+        if ($Gate) { $sel.Gate = $Gate }
+        $pick = Select-SISupportGrantRequest @sel
         $keep = @{}; foreach ($l in @($pick.Later)) { $keep[[string]$l.Id] = $true }
         foreach ($m in $msgs) {
             if ($keep.ContainsKey([string]$m.Id)) { continue }
@@ -541,16 +643,35 @@ function Invoke-SISupportGrantJob {
         if (@($pick.Later).Count) { & $Say 'INFO' ('{0} more support request(s) stay on the queue -- each is answered by its own next execution, oldest first' -f @($pick.Later).Count) }
         foreach ($d in $pick.Dropped) { & $Say 'INFO' ('a support request was not used: {0}' -f $d.Why) }
         # what a request asked is told only when it could be read -- never a value of a refused one
-        foreach ($d in $pick.Refused) { & $Say 'WARN' ('the support request was refused: {0}' -f $d.Why) }
+        foreach ($d in $pick.Refused) {
+            & $Say 'WARN' ('the support request was refused: {0}' -f $d.Why)
+            if ($d.PSObject.Properties['ClaimedId'] -and "$($d.ClaimedId)") { $reqLines.Add((Get-SISupportGrantRequestLine -RequestId ([string]$d.ClaimedId) -Result $(if ($d.Code -and (Get-SISupportChangeContract).Codes -ccontains [string]$d.Code) { 'refused-' + $d.Code } else { 'bad-request' }))) }
+        }
         if (-not $pick.Message) {
-            if (@($pick.Refused).Count) { return (& $finish 'bad-request') }
+            if (@($pick.Refused).Count) {
+                # SUPPORT-CHANGE-SIGNED-1: a refused signed / unsigned open says WHICH check refused it (refused-<code>, exit 4)
+                $code = [string]@($pick.Refused)[0].Code
+                if ($code -and (Get-SISupportChangeContract).Codes -ccontains $code) { return (& $finish ('refused-' + $code)) }
+                return (& $finish 'bad-request')
+            }
             & $Say 'WARN' 'no support request on the queue (a start without a fresh request does nothing)'; return (& $finish 'no-request')
         }
         $req = $pick.Request
+        $signedNow = $pick.Signed
         $res.Action = $req.Action
+        # defence in depth: an open is never run without the gate's signed facts (SUPPORT-CHANGE-SIGNED-1, every mode)
+        if ($req.Action -eq 'open' -and ($null -eq $signedNow -or -not "$($signedNow.Nonce)")) {
+            & $Say 'WARN' 'the support request was refused: a support-session open must carry Invardia''s signature'
+            return (& $finish 'refused-unsigned')
+        }
         $rid = [guid]::Empty
-        if (-not [guid]::TryParse([string]$pick.Message.Id, [ref]$rid)) { $rid = [guid]::NewGuid() }
+        if ($signedNow -and [guid]::TryParse([string]$signedNow.RequestId, [ref]$rid)) { }   # the signed requestId is the grant's id (Invardia's journal shares it)
+        elseif (-not [guid]::TryParse([string]$pick.Message.Id, [ref]$rid)) { $rid = [guid]::NewGuid() }
+        if ($signedNow) { & $Say 'INFO' ('signed by Invardia: request {0}, ticket {1}, asked by {2}, key {3}' -f $rid, $signedNow.Ticket, $signedNow.RequestedBy, $signedNow.KeyId) }
         $p = @{ RequestId = $rid.ToString(); Reason = $req.Reason; StartedBy = $req.StartedBy }
+        # SUPPORT-CHANGE-SIGNED-1 point 7: a signed open's journal names the Invardia staff person who asked; the session id
+        # (#1368) stays in it, so a close of that session still finds the open
+        if ($signedNow -and "$($signedNow.RequestedBy)") { $p['StartedBy'] = Get-SISupportGrantSignedStartedBy -RequestedBy ([string]$signedNow.RequestedBy) -StartedBy ([string]$req.StartedBy) }
         & $Say 'INFO' ('support request: {0} at level {1} until {2} -- {3}{4}' -f $req.Action, $req.Level, (Format-SISupportGrantUtc $req.MaxUntilUtc), $req.Reason, $(if ($req.Ticket) { ' (ticket ' + $req.Ticket + ')' } else { '' }))
 
         $rows = [System.Collections.Generic.List[object]]::new()
@@ -558,13 +679,31 @@ function Invoke-SISupportGrantJob {
             $p['Level'] = $req.Level; $p['MaxUntilUtc'] = (Format-SISupportGrantUtc $req.MaxUntilUtc); $p['Ticket'] = $req.Ticket
             $opened = New-Object System.Collections.Generic.List[string]
             $fail = ''
+            $isFirst = $true
             foreach ($db in @($Databases.Keys)) {
                 try {
-                    $row = Read-SISupportGrantRow -Invoke $Databases[$db] -Sql (Get-SISupportGrantCallSql -Name Open) -Params $p
+                    # SUPPORT-CHANGE-SIGNED-1 point 6 (d): on the Pro database (first: it holds the consent) the nonce is recorded
+                    # ONCE in the SAME transaction as the open -- a nonce seen before rolls the open back ('replay')
+                    if ($isFirst) {
+                        $sp = @{}; foreach ($k in $p.Keys) { $sp[$k] = $p[$k] }
+                        $sp['Nonce'] = [string]$signedNow.Nonce; $sp['RequestedBy'] = [string]$signedNow.RequestedBy; $sp['KeyId'] = [string]$signedNow.KeyId
+                        $sp['IssuedUtc'] = (Format-SISupportGrantUtc $signedNow.IssuedUtc); $sp['ExpiresUtc'] = (Format-SISupportGrantUtc $signedNow.ExpiresUtc); $sp['ReceivedUtc'] = (Format-SISupportGrantUtc $signedNow.ReceivedUtc)
+                        # the claim in the add-person journal (cfg.SupportChangeClaim): the signed hours and the signed reason
+                        $sp['Hours'] = [int]$signedNow.Hours; $sp['ClaimReason'] = [string]$signedNow.Reason
+                        $isFirst = $false
+                        # the claim's right not in place yet: said plainly -- the open is still signed and used once (SupportOpenOnce)
+                        $ready = ''; try { $ready = [string](& $Databases[$db] (Get-SISupportChangeClaimReadySql) @{} 'scalar') } catch { $ready = '' }
+                        if ($ready -eq '0') { & $Say 'WARN' ('the claim of signed requests (cfg.SupportChangeClaim) is not in place here yet -- this signed request is kept as used in the install''s own record instead (cfg.InstallState SupportOpenOnce); {0}' -f (Get-SISupportChangeClaimHowText)) }
+                        $row = Read-SISupportGrantRow -Invoke $Databases[$db] -Sql (Get-SISupportChangeOpenSql) -Params $sp
+                    } else {
+                        $row = Read-SISupportGrantRow -Invoke $Databases[$db] -Sql (Get-SISupportGrantCallSql -Name Open) -Params $p
+                    }
                     $rows.Add($row); $opened.Add([string]$db)
                     if ((Get-SISupportGrantRowValue $row 'RoleHeld') -ne '1') { $fail = 'failed'; & $Say 'WARN' ('{0}: the grant does not read back (the role is not held)' -f $db); break }
                     & $Say 'INFO' ('{0}: {1} ({2}) until {3}, read back' -f $db, (Get-SISupportGrantRowValue $row 'LevelGranted'), (Get-SISupportGrantRowValue $row 'RoleName'), (Get-SISupportGrantRowValue $row 'UntilUtc'))
                 } catch {
+                    if (Test-SISupportChangeReplayError $_) { $fail = 'refused-replay'; & $Say 'WARN' 'the support request was refused: this signed request was used before -- nothing was granted'; break }
+                    if (Test-SISupportChangeStoreError $_) { $fail = 'refused-store'; & $Say 'WARN' ('the support request was refused: {0}' -f (Get-SISupportChangeStoreText)); break }
                     $fail = Get-SISupportGrantErrorResult $_
                     & $Say 'WARN' ('{0}: the support grant could not be opened -- {1}' -f $db, $_.Exception.Message)
                     break

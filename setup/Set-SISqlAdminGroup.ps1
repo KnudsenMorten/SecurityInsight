@@ -48,12 +48,21 @@ param(
     [string]$SubscriptionId,
     [string[]]$MemberObjectIds = @(),
     [string]$GroupName = 'grp-si-sql-admins',
-    # the display name a NEW group is created with (default: -GroupName). CR5: a new install passes 'SecurityInsight SQL admins';
+    # the display name a NEW group is created with (default: -GroupName). Framework NAMING (groups): a group's display name IS
+    # grp-<code>-<purpose> -- the earlier product phrases "SecurityInsight SQL admins" / "SecurityInsight Community SQL admins" are
+    # never given (-GroupName is used instead);
     # the mailNickname always follows -GroupName, so every later run finds the group under either name.
     [string]$DisplayName = '',
     # The server's current admin is ANOTHER group (for example the group this one replaces). A role-assignable group
     # cannot contain it, so its members must be in -MemberObjectIds; this switch confirms that they are.
-    [switch]$ReplaceCurrentAdminGroup
+    [switch]$ReplaceCurrentAdminGroup,
+    # SQLADMIN-SUPPORT-NEVER-1: the application id(s) of the Invardia Support app recorded at this install (cfg.InstallState
+    # 'SupportApp' / cfg.SupportQueryInstall.SupportAppId) -- with the open Support session's own, what the Support app is known by
+    [string[]]$SupportAppId = @(),
+    # SQLADMIN-SUPPORT-NEVER-1: the server's CURRENT administrator is an application and no Support app id is known here
+    # (-SupportAppId, the session's own): it is carried into the group ONLY when you confirm it by giving its login name (or its
+    # client id) here -- unless it is the application this run is signed in as (outside a Support session)
+    [string]$ConfirmCurrentAdmin = ''
 )
 
 #Requires -Version 7.0   # after the help and the param block: before the help, it hides the help from Get-Help
@@ -74,6 +83,14 @@ if (-not (Get-Command -Name Invoke-SIRestMethod -ErrorAction SilentlyContinue)) 
 $azCtx = Get-SISetupAzureContext
 if (-not $azCtx) { $azCtx = Connect-SISetupAzure -SubscriptionId $SubscriptionId }
 if (-not $SubscriptionId) { $SubscriptionId = [string]$azCtx.Subscription.Id }
+# in an Invardia Support session: the session's own application ('' otherwise)
+$siSupApp = if ("$($azCtx.SignInMethod)" -eq 'Support') { "$($azCtx.Account.Id)".Trim() } else { '' }
+# the Support app is known by its application id ONLY: the session's own and the install's recorded one(s)
+$siSupIds = @(@($siSupApp) + @($SupportAppId) | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+# the application THIS run is signed in as (never in a Support session): an install signed in as its own application made itself
+# the server's administrator for its database steps (#616) -- that administrator is the caller itself, not the Support app
+# (an application or a managed identity only -- a person's Account.Id is the sign-in client's id -- and only by a real id, never 'MSI')
+$siOwnApp = if ("$($azCtx.SignInMethod)" -ne 'Support' -and "$($azCtx.Account.Type)" -and "$($azCtx.Account.Type)" -ne 'User' -and "$($azCtx.Account.Id)".Trim() -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { "$($azCtx.Account.Id)".Trim() } else { '' }
 $t = [string](Get-SIAzureToken -Audience Graph)
 $hdr = @{ Authorization = 'Bearer ' + $t }
 function Graph([string]$Method, [string]$Url, $Body) {
@@ -136,7 +153,7 @@ if ($grp) { Write-Host ('  [present ] group {0} ({1}), role-assignable' -f $Grou
 elseif ($PSCmdlet.ShouldProcess($GroupName, 'create role-assignable security group')) {
     $nick = ($GroupName -replace '[^A-Za-z0-9]', '')
     try {
-        $grp = Graph Post 'https://graph.microsoft.com/v1.0/groups' @{ displayName = $(if ("$DisplayName".Trim()) { "$DisplayName".Trim() } else { $GroupName }); mailEnabled = $false; mailNickname = $nick; securityEnabled = $true
+        $grp = Graph Post 'https://graph.microsoft.com/v1.0/groups' @{ displayName = $(if ("$DisplayName".Trim() -and "$DisplayName".Trim() -cne (Get-SISqlAdminGroupNames).Earlier -and "$DisplayName".Trim() -cne (Get-SICommunitySqlAdminGroupNames).Earlier) { "$DisplayName".Trim() } else { $GroupName }); mailEnabled = $false; mailNickname = $nick; securityEnabled = $true
             isAssignableToRole = $true
             description = 'SecurityInsight Pro: the Entra admin of the SecurityInsight SQL server(s). Members administer the Pro database. Role-assignable: only Privileged Role Administrators change its members.' }
     } catch {
@@ -180,10 +197,33 @@ if ($curSid -and (-not $grp -or $curSid -ne [string]$grp.id)) {
             Write-Host ('  [member  ] the database setup job''s identity {0} ({1}) is made a member of {2} too' -f $dbn.Identity, $jobPid, $GroupName)
         }
         $siMoveFrom = 'group'
+    } elseif ($curObj -and ($siCurSt = Get-SISupportAppPrincipalState -Graph { param($m, $u, $b) Graph $m $u $b } -ObjectId ([string]$curObj) -SupportAppId $siSupIds) -notin 'not-sp', 'not-support') {
+        if ($siCurSt -eq 'unreadable') { throw ('whether the current admin ({0}) is the Invardia Support app could not be read -- nothing was changed; run this again' -f $cur.properties.login) }
+        # an application whose id is not KNOWN not to be the Support app: never carried over on a guess (fails closed)
+        if ($siCurSt -eq 'unknown-sp' -and $siOwnApp -and "$curSid".Trim() -ieq $siOwnApp) {
+            # the caller's own signed-in application (not a Support session): known not to be the Support app
+            Write-Host ('  [member  ] the current admin {0} is this run''s own application -- carried over' -f $cur.properties.login); $want.Add([string]$curObj)
+        } elseif ($siCurSt -eq 'unknown-sp') {
+            # confirmed by its login name or by its id (the client id the server records for an application)
+            if ("$ConfirmCurrentAdmin".Trim() -and ("$ConfirmCurrentAdmin".Trim() -ieq "$($cur.properties.login)".Trim() -or "$ConfirmCurrentAdmin".Trim() -ieq "$curSid".Trim())) { Write-Host ('  [member  ] the current admin {0} is carried over (confirmed by name)' -f $cur.properties.login); $want.Add([string]$curObj) }
+            else { throw ('the server''s current administrator ({0}) is an application, and no Invardia Support app id is known here to tell whether it is the Support app -- nothing was changed. Run this again with -SupportAppId <the Support app''s application id> (cfg.InstallState SupportApp), or confirm it with -ConfirmCurrentAdmin ''{0}''' -f $cur.properties.login) }
+        } else {
+        # SQLADMIN-SUPPORT-NEVER-1: an earlier release's install could leave the Support app as the server's administrator -- it is
+        # replaced by the group here and NOT carried over into it
+        Write-Warning ('the current admin ({0}) is the Invardia Support app -- it is never a member of {1}, so it is not carried over' -f $cur.properties.login, $GroupName)
+        if (-not @($MemberObjectIds | Where-Object { $_ }).Count) { throw 'Name at least one other member with -MemberObjectIds (who administers the database from now on): the server''s administrator today is the Invardia Support app, which is not carried over. Nothing was changed on the server.' }
+        }
     } elseif ($curObj) { $want.Add([string]$curObj) }
     else { Write-Warning "the current admin ($($cur.properties.login)) could not be resolved -- add it to the group by hand before switching" }
 }
 foreach ($m in $MemberObjectIds) { if ($m -and -not $want.Contains($m)) { $want.Add($m) } }
+# SQLADMIN-SUPPORT-NEVER-1 (3.1.99): the Support app is never made a member, whoever asks for it
+foreach ($m in @($want)) {
+    $isSup = Test-SISupportAppPrincipal -Graph { param($mm, $u, $b) Graph $mm $u $b } -ObjectId ([string]$m) -SupportAppId $siSupIds
+    # REFUSED also when it cannot be read: never a member added that might be the Support app
+    if ($null -eq $isSup) { throw ('whether {0} is the Invardia Support app could not be read -- no member was added and the server was not changed; run this again' -f $m) }
+    if ($isSup -eq $true) { throw ('{0} is the Invardia Support app{1}: it is never a member of the SQL admin group. Run this with the members that administer the database. No member was added and the server was not changed.' -f $m, $(if ($null -eq $isSup) { ' (or could not be told from it)' } else { '' })) }
+}
 foreach ($m in $want) {
     # asked from the MEMBER's side: a plain /members listing leaves service principals out for many callers (seen live
     # 2026-10-03), so a real member read as missing and the re-add failed

@@ -671,7 +671,7 @@ function Get-SIDbInitPlan {
             }
         }
         # #1374 SECAUDIT-1a (owner 2026-11-25): the Support app's own user in the READ-ONLY role si_support_read -- NEVER
-        # db_owner (the earlier Get-SISupportAppDatabaseAccessSql is not used here any more), never the SQL admin group. Admin
+        # db_owner, never the SQL admin group. Admin
         # comes only just in time through the signed support grant procedures (the support-grant-* steps below). A db_owner
         # of an earlier release is not changed by this step: the updater's run takes it off where the just-in-time path reads
         # back (SI_DBINIT_SUPPORT_STANDING_OFF), and never after a deliberate rollback.
@@ -1929,8 +1929,8 @@ function Set-SIDbInitJob {
 
 # ---------------------------------------------------------------------------------------------------------------------
 #  (live 2026-11-07, install-a): a support start of the job BESIDE a running update overwrote the result the update waited for,
-#  and its grants met the update's in a deadlock. Every support start of the job (setup\Start-SIDbInitJob.ps1, its
-#  grants-only run, and Grant-SISupportAppDatabase.ps1 which sends the same kind of grants itself) REFUSES while the updater
+#  and its grants met the update's in a deadlock. Every support start of the job (setup\Start-SIDbInitJob.ps1, also its
+#  grants-only run) REFUSES while the updater
 #  runs -- a running execution of the updater job, or a lock row the updater beats -- and says to start it after the update.
 # ---------------------------------------------------------------------------------------------------------------------
 

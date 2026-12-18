@@ -73,9 +73,20 @@ public sealed class PerformanceModel : PageModel
 
     public static string DatabaseLabel(string name) => name switch { "pro" => "Main database", "data" => "Data database", "identity" => "Identity database", _ => name };
 
+    /// RIGHTS-1 7b: when the person asked for the updater's start (Unix seconds; this page's own address after Apply) -- followed here.
+    [BindProperty(SupportsGet = true)] public long? Asked { get; set; }
+    public StartFollow? Follow { get; private set; }
+
     public async Task OnGetAsync(CancellationToken ct)
     {
         NowUtc = DateTime.UtcNow;
+        if (StartFollow.From(UpdaterJob, Asked, null, DateTimeOffset.UtcNow) is { } unread)
+        {
+            Follow = unread;
+            try { Follow = StartFollow.From(UpdaterJob, Asked, await _jobs.ExecutionsAsync(UpdaterJob, 15, ct), DateTimeOffset.UtcNow); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the updater's runs could not be read after a start was asked for"); }
+            if (Follow?.State == StartFollow.Waiting) Response.Headers["Refresh"] = StartFollow.RefreshSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
         Prices = PerfPrices.Shipped();
         try { Data = await _store.ReadAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -213,6 +224,12 @@ public sealed class PerformanceModel : PageModel
         try
         {
             var exec = await _jobs.StartAsync(UpdaterJob, ct);
+            if (QueuedStartJobsClient.IsRequested(exec))
+            {
+                TempData["toast"] = "The updater was asked to start. It applies the sizes asked for; this page shows them as applied once it is done.";
+                TempData["toastKind"] = "ok";
+                return RedirectToPage(new { asked = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
+            }
             return Toast(true, $"The updater started ({exec}). It applies the sizes asked for; this page shows them as applied once it is done.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

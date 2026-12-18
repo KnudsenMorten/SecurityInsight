@@ -109,8 +109,9 @@ function Get-SISizingJobClass {
     <# PURE. tiny | heavy | light for an engine job, $null for the updater and anything that is not a caj-si-* job. #>
     param([AllowEmptyString()][string]$JobName)
     $n = "$JobName".Trim().ToLowerInvariant()
+    # 3.1.94: so does caj-si-image-update (setup\_shared\SI-ImageUpdateJob.ps1 writes its size and limits, compared every 15 minutes)
     # #1637: caj-si-support-query keeps its own size and run limit (its converge writes the whole job on every update)
-    if (-not $n.StartsWith('caj-si-') -or $n -eq 'caj-si-updater' -or $n -eq 'caj-si-support-query') { return $null }
+    if (-not $n.StartsWith('caj-si-') -or $n -eq 'caj-si-updater' -or $n -in 'caj-si-support-query', 'caj-si-image-update') { return $null }
     if (@($script:SISizing.TinyJobs) -contains $n) { return 'tiny' }
     if ($n -match '^caj-si-raworker-') { return 'heavy' }
     if ((Get-Command -Name Get-SIJobSizingEngine -ErrorAction SilentlyContinue) -and (Get-SIJobSizingEngine -JobName $n)) { return 'heavy' }
@@ -653,7 +654,9 @@ function Invoke-SISizingRule {
     #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
           [object[]]$Jobs = @(), [string]$Band = 'unknown', [hashtable]$Globals = @{}, [string[]]$OomExecutions = @(), $State, [switch]$RaiseOnly,
-          [switch]$WhatIf, [int]$BudgetSeconds = 0, [string]$UpdaterName = '', [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Failures = @{})
+          [switch]$WhatIf, [int]$BudgetSeconds = 0, [string]$UpdaterName = '', [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Failures = @{},
+          # asked right before a size is written (the job's whole template goes back with it): $false = nothing is written this time
+          [scriptblock]$BeforeWrite)
     $results = New-Object System.Collections.Generic.List[object]
     $lines = New-Object System.Collections.Generic.List[string]
     $items = New-Object System.Collections.Generic.List[object]
@@ -704,6 +707,9 @@ function Invoke-SISizingRule {
                     $nowOv = if ($now) { ConvertFrom-SISizingOverride -Value (Get-SISizingTag -Resource $now -Name $script:SISizing.OverrideTag) } else { $null }
                     if (-not $now) {
                         $l = 'WARNING: sizing: {0} could not be read right before the change -- nothing is written over a size that is not known; the next update tries again' -f $name
+                        $results.Add([pscustomobject]@{ Job = $name; Action = 'failed'; Line = $l }); $lines.Add($l)
+                    } elseif ($BeforeWrite -and -not (& $BeforeWrite)) {
+                        $l = 'sizing: {0} keeps its size for now -- its image may be changing; the next tick tries again' -f $name
                         $results.Add([pscustomobject]@{ Job = $name; Action = 'failed'; Line = $l }); $lines.Add($l)
                     } elseif (-not $ch.RewriteOverride -and $nowOv -and $nowOv.Ok) {
                         $l = 'sizing: {0} keeps its size -- its override tag {1} was set meanwhile; the updater never changes it' -f $name, $script:SISizing.OverrideTag

@@ -191,14 +191,9 @@ Describe 'WIRING -- every host decides once, before any engine runs' {
         $c | Should -Match 'SupportsShouldProcess' -Because '-WhatIf shows the plan and changes nothing'
         $c | Should -Match "ValidateSet\('troubleshoot', 'setup'\)"
         $c | Should -Match "'Key Vault Reader'" ; $c | Should -Match "'Key Vault Secrets Officer'"
-        # framework 4.1b (owner 2026-10-18, superseding "group only"): BOTH parts at both levels -- the admin GROUP and its
-        # own database user from the SID of its client id with db_owner; never FROM EXTERNAL PROVIDER (SIv3-SupportAppDatabase)
-        $c | Should -Match 'CREATE USER \[\$un\] WITH SID = \$sid, TYPE = E' -Because 'the Support app gets its own database user (part b)'
-        $c | Should -Match 'ALTER ROLE db_owner ADD MEMBER' -Because 'with the owner role the setup scripts need'
-        $c | Should -Not -Match 'FROM EXTERNAL PROVIDER' -Because 'never FROM EXTERNAL PROVIDER'
-        $c | Should -Not -Match 'GRANT VIEW DEFINITION|db_datawriter|db_ddladmin' -Because 'db_owner is the one role'
-        $c | Should -Match '\$should = \$LegacyStandingAccess -and -not \$Remove' -Because '#1151 SEC-01: the membership is added only with the legacy switch (off) and taken away only by -Remove'
-        $c | Should -Match '/owners/`\$ref' ; $c | Should -Match '/members/`\$ref'
+        # 3.1.99 (SQLADMIN-SUPPORT-NEVER-1): no standing admin at any level -- only what is still there is taken away
+        $c | Should -Not -Match 'FROM EXTERNAL PROVIDER|ADD MEMBER|GRANT VIEW DEFINITION|db_datawriter|db_ddladmin' -Because 'its read-only user comes from the support grant''s own steps'
+        $c | Should -Not -Match 'Invoke-Graph Post "https://graph\.microsoft\.com/v1\.0/(groups|applications)/' -Because 'it never adds a member or an owner'
         foreach ($w in 'DROP USER', 'Remove-SIRoleAssignment', 'Invoke-Graph Delete') { $c | Should -Match ([regex]::Escape($w)) -Because "-Remove undoes it ($w)" }
         $c | Should -Match 'exit 1' -Because 'anything not done is reported and fails the run'
     }

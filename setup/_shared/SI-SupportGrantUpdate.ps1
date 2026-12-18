@@ -372,3 +372,83 @@ function Invoke-SISupportGrantQueueTrigger {
         & $done
     }
 }
+
+function Test-SISupportGrantQueueSenders {
+    <#
+        SUPPORT-CHANGE-SIGNED-1 point 4 (#1667): THE READ-BACK of who may PUT a message on si-support-requests -- the caller
+        allow-list of the queue path is RBAC: only the registered Invardia Support app should hold "Storage Queue Data Message
+        Sender" (or "Storage Queue Data Contributor") on that queue -- assigned AT the queue or INHERITED from the storage
+        account, the resource group, the subscription, a management group or the root. And the account's shared key must be off
+        (allowSharedKeyAccess false): with it on, anyone holding the account key can put a request there. READ ONLY: each
+        finding is a WARNING line (an open from such a sender is still refused -- it carries no Invardia signature), nothing is
+        ever removed or changed here (SEC-CHANGE-1). The install's own engine identity is never named: it reads the same storage
+        account's queues (the job caj-si-support-grant runs as it), so its role is needed. The account comes from the support grant job's SI_STORAGE_ACCOUNT.
+        -Arm: the ARM seam. -SupportPrincipalId: the Support app's object id ('' = not known: every holder is named).
+        Returns @{ State (only-support | others | none | no-job | unread); Others = @(@{ PrincipalId; Role; Scope; Level });
+        SharedKey (off | on | unread); Lines }. NEVER throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [AllowEmptyString()][string]$SupportPrincipalId = '', [AllowEmptyString()][string]$StorageAccount = '')
+    $c = $script:SISupportGrantUpdate
+    $lines = New-Object System.Collections.Generic.List[object]
+    $shared = 'unread'
+    $out = { param($s, $o) [pscustomobject]@{ State = $s; Others = @($o); SharedKey = $shared; Lines = $lines.ToArray() } }
+    $senders = [ordered]@{ 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a' = 'Storage Queue Data Message Sender'; '974c5e8b-45b9-4653-ba55-5f855dd0fb88' = 'Storage Queue Data Contributor' }
+    try {
+        $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
+        $acct = "$StorageAccount".Trim()
+        $job = $null; try { $job = & $Arm 'GET' ('{0}/providers/Microsoft.App/jobs/{1}?api-version={2}' -f $rg, $c.Job, $c.JobsApi) $null } catch { $job = $null }
+        # the identities the support grant job itself runs as (the engine's)
+        $own = New-Object System.Collections.Generic.List[string]
+        $uai = Get-SISupportGrantProp $job @('identity', 'userAssignedIdentities')
+        foreach ($u in @($(if ($uai -is [System.Collections.IDictionary]) { $uai.Values } elseif ($uai) { $uai.PSObject.Properties | ForEach-Object { $_.Value } }))) { $o = [string](Get-SISupportGrantProp $u @('principalId')); if ($o) { $own.Add($o.ToLowerInvariant()) } }
+        if (-not $acct) {
+            if (-not $job) { return (& $out 'no-job' @()) }
+            $acct = Get-SISupportGrantJobEnvValue -Job $job -Name 'SI_STORAGE_ACCOUNT'
+        }
+        if ($acct -notmatch '^[a-z0-9]{3,24}$') { $lines.Add([pscustomobject]@{ Level = 'warn'; Text = 'support requests: who may put a request on the support queue was not checked (the install names no storage account)' }); return (& $out 'unread' @()) }
+        $acctId = '{0}/providers/Microsoft.Storage/storageAccounts/{1}' -f $rg, $acct
+        $scope = '{0}/queueServices/default/queues/{1}' -f $acctId, $c.Queue
+        # the account's shared key (a key bypasses every role)
+        try {
+            $a = & $Arm 'GET' ('{0}?api-version={1}' -f $acctId, $c.StorageApi) $null
+            $ask = Get-SISupportGrantProp $a @('properties', 'allowSharedKeyAccess')
+            $shared = if ($null -ne $a -and $ask -eq $false) { 'off' } elseif ($null -ne $a) { 'on' } else { 'unread' }
+        } catch { $shared = 'unread' }
+        if ($shared -eq 'on') { $lines.Add([pscustomobject]@{ Level = 'warn'; Text = ('support requests: shared key access is on for the storage account {0} -- anyone holding its key can put a request on the support queue (it is still refused without Invardia''s signature). Turn it off with setup\Set-SIStorageSharedKey.ps1.' -f $acct) }) }
+        elseif ($shared -eq 'unread') { $lines.Add([pscustomobject]@{ Level = 'info'; Text = ('support requests: whether shared key access is off for the storage account {0} was not read -- the next update reads it again' -f $acct) }) }
+        $page = $null
+        try { $page = & $Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}' -f $scope, $c.AuthApi) $null }
+        catch { $lines.Add([pscustomobject]@{ Level = 'warn'; Text = ('support requests: who may put a request on the queue {0} was not read ({1}) -- the next update reads it again' -f $c.Queue, (($_.Exception.Message -split "`n")[0])) }); return (& $out 'unread' @()) }
+        # at the queue, or inherited from above it (the account, the group, the subscription, a management group, the root)
+        $levelOf = {
+            param([string]$s)
+            $s = $s.TrimEnd('/')
+            if ($s -ieq $scope) { return 'the queue' }
+            if ($s -ieq $acctId) { return 'the storage account' }
+            if ($s -ieq $rg) { return 'the resource group' }
+            if ($s -ieq ('/subscriptions/{0}' -f $SubscriptionId)) { return 'the subscription' }
+            if ($s -like '/providers/Microsoft.Management/managementGroups/*') { return 'a management group' }
+            if ($s -eq '') { return 'the tenant root' }
+            ''
+        }
+        $hold = @(@(Get-SISupportGrantProp $page @('value')) | Where-Object {
+            $_ -and $senders.Contains(([string](Get-SISupportGrantProp $_ @('properties', 'roleDefinitionId')) -split '/')[-1].ToLowerInvariant()) -and (& $levelOf ([string](Get-SISupportGrantProp $_ @('properties', 'scope'))))
+        })
+        if (-not $hold.Count) { return (& $out 'none' @()) }
+        $sp = "$SupportPrincipalId".Trim()
+        $others = @($hold | Where-Object { -not $sp -or [string](Get-SISupportGrantProp $_ @('properties', 'principalId')) -ine $sp } |
+            Where-Object { -not $own.Contains(([string](Get-SISupportGrantProp $_ @('properties', 'principalId'))).ToLowerInvariant()) } | ForEach-Object {
+            $sc = [string](Get-SISupportGrantProp $_ @('properties', 'scope'))
+            [pscustomobject]@{ PrincipalId = [string](Get-SISupportGrantProp $_ @('properties', 'principalId')); Role = [string]$senders[(([string](Get-SISupportGrantProp $_ @('properties', 'roleDefinitionId')) -split '/')[-1].ToLowerInvariant())]
+                               Scope = $sc; Level = (& $levelOf $sc) } })
+        if (-not $others.Count) { return (& $out 'only-support' @()) }
+        foreach ($o in $others) {
+            $lines.Add([pscustomobject]@{ Level = 'warn'; Text = ('support requests: {0} may also put a request on the support queue -- it holds "{1}" on {2}. Such a request is still refused without Invardia''s signature; remove the role if it is not needed.' -f $o.PrincipalId, $o.Role, $o.Level) })
+        }
+        & $out 'others' $others
+    } catch {
+        $lines.Add([pscustomobject]@{ Level = 'warn'; Text = ('support requests: who may put a request on the support queue was not checked ({0})' -f (($_.Exception.Message -split "`n")[0])) })
+        & $out 'unread' @()
+    }
+}

@@ -13,20 +13,20 @@ without any contact.
 | Microsoft Graph | Read-only application permissions | The read permissions, plus what the setup scripts need to create and repair SecurityInsight's own app registrations and groups |
 | SecurityInsight's resource group | Reader and Log Analytics Reader | Contributor, and role assignment limited to the roles SecurityInsight's own identities use, to service principals only |
 | SecurityInsight's Key Vault | Key Vault Reader: the vault's metadata, never a secret value | Key Vault Secrets Officer: can repair a secret |
-| SecurityInsight's databases | Its own database user in a read-only role (metadata, health and query plans; no table data); read access to data only just in time | Its own database user in a read-only role; database admin only just in time |
+| SecurityInsight's databases | Its own database user in a read-only role (metadata, health and query plans; no table data); read access to data just in time | Its own database user in a read-only role; database admin just in time |
 | SecurityInsight's sign-in app registration | None | None: the install's own updater owns it |
 
 The exact list of the Support app's permissions per level is on the page of Invardia's script that creates it (below).
 SecurityInsight adds only its own part: the Key Vault role and the database access.
 
-The Support app has **no standing admin** in SecurityInsight's databases. It keeps only its own database user in a
+The Support app has its own database user in a
 read-only role (metadata, health and query plans; no table data). When a support session you asked for needs more, SecurityInsight's
 support grant opens it **just in time**: at most the level you chose, for at most 8 hours, recorded, and closed again by
 three independent checks. An install that still gives the Support app standing admin from an earlier release loses it
 through its updates and one recorded support step; your own administrators keep the database admin group. See
 [SQL access](sql-access). The Support app is never the engine's identity and never runs your pipeline.
 
-![Who signs in to what: people through Entra sign-in to the web app only; the engine jobs, the web app, the MCP server, the updater and asset tagging each with their own managed identity and only the rights of their job; the optional Invardia Support app with its own read-only database user, more only just in time, and the Key Vault role of its level](images/identities-access.png)
+![Who signs in to what: people through Entra sign-in to the web app only; the engine jobs, the web app, the MCP server, the updater and asset tagging each with their own managed identity and only the rights of their job; the optional Invardia Support app with its own read-only database user, more just in time, and the Key Vault role of its level](images/identities-access.png)
 
 ## How you give and remove it
 

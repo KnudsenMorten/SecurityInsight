@@ -859,6 +859,19 @@ function Invoke-SIUpdaterFromInvardia {
                     $dec = [pscustomobject]@{ Act = $false }
                 }
             }
+            # 3.1.94: SecurityInsight's own roll is about to change images -- Invardia's shared image update (caj-si-image-update)
+            # waits while the updater's phase mark says so; the end of the updater's run sets it back to idle (Invoke-SIUpdater).
+            # A mark that does not read back = NO roll: two writers of the same images never run at once. Said, and a failure.
+            if ($dec.Act) {
+                $mark = $true
+                if ($s['ImageUpdatePhase']) { $mark = & $s.ImageUpdatePhase 'rolling' }
+                elseif ($real -and (Get-Command -Name Invoke-SIUpdaterImageUpdatePhase -ErrorAction SilentlyContinue)) { $mark = Invoke-SIUpdaterImageUpdatePhase -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob (& $nameOf 'updater') -Phase 'rolling' }
+                if ($mark -is [bool] -and -not $mark) {
+                    $why = '{0} -- nothing was rolled; the next update run tries again' -f $(if ("$global:SI_UpdaterImageWritesWhy".Trim()) { "$global:SI_UpdaterImageWritesWhy" } else { 'the mark that keeps the security image update away while SecurityInsight changes its images could not be written and read back' })
+                    $state.code.lastAction = 'refused'; $state.code.lastReason = $why; $state.lastError = "code: $why"
+                    Write-UpdLog ("code: {0}" -f $why); & $fail 'roll' $why; & $save; return 1
+                }
+            }
             if ($dec.Act -and $imageOnly) {
                 # ---- framework SEC-LANE-1: THE SHORT IMAGE-ONLY PATH (SI-UpdaterImageOnly.ps1). NO run gate (a running
                 # pipeline is never waited for, held or stopped -- a running execution keeps its image), NO database, schema,
@@ -962,6 +975,8 @@ function Invoke-SIUpdaterFromInvardia {
                 # the moment the install is decided (below), before the run's long tail (old images, sizes, templates).
                 if (Get-Command -Name Set-SIInvardiaUpdateInProgress -ErrorAction SilentlyContinue) { Set-SIInvardiaUpdateInProgress -State $state -Version "$($code.Version)" -NowUtc $now; & $save }
                 # #405: ring 1 (internal) gets the release's templates installed directly, exactly as on the ring channel
+                # what the run holds already (an earlier release's pending item, a check): none of it is a failure of this roll
+                $failsBefore = if (Get-Command -Name Get-SIUpdaterFailures -ErrorAction SilentlyContinue) { @(Get-SIUpdaterFailures).Count } else { 0 }
                 $roll = Invoke-SIUpdaterRoll -SIRoot $si -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -Store $Store `
                             -AcceptFingerprint $AcceptFingerprint -TemplatesFollowChannel:$channel -InstallTemplatesDirect:($ringPick.Ring -eq 1) `
                             -Version "$($code.Version)" -Commit $relCommit `
@@ -1031,8 +1046,9 @@ function Invoke-SIUpdaterFromInvardia {
                 }
                 else {
                     $rc = [int]$roll.Code; $state.lastError = $(if ($roll.Reason) { "code: $($roll.Reason)" } else { "code: the roll failed (exit $($roll.Code)); the jobs were restored" })
-                    # the database / templates / build / roll step recorded its own failure (Invoke-SIUpdaterRoll); this only when none did
-                    if ((Get-Command -Name Get-SIUpdaterFailures -ErrorAction SilentlyContinue) -and -not @(Get-SIUpdaterFailures).Count) { & $fail 'roll' $state.lastError }
+                    # the database / templates / build / roll step recorded its own failure (Invoke-SIUpdaterRoll); this only when none
+                    # of THIS roll did -- a warning, or anything recorded before the roll began, never counts
+                    if ((Get-Command -Name Get-SIUpdaterFailures -ErrorAction SilentlyContinue) -and -not @(Get-SIUpdaterRollFailures -Failures @(Get-SIUpdaterFailures) -Skip $failsBefore).Count) { & $fail 'roll' $state.lastError }
                     if ($resumeTries -ge 2) { & $fail 'resume' ('the update to {0} did not finish {1} times (the install still records {2})' -f $code.Version, $resumeTries, $global:SI_UpdaterRecordedVersion) }
                     # FLEET-STATUS-1: the failed install is in the state row at once (the jobs were restored)
                     & $saveResult
@@ -1195,6 +1211,23 @@ function Invoke-SIUpdaterFromInvardia {
             & $readTag
             if ($gate.Tag) { & $writeTag ''; Write-UpdLog 'the update''s wait mark is taken away: this update run ended before it reached its install step (see above)' }
         }
+        # 3.1.94 (SHARED-METHOD-1 pick 1, IMAGE-NO-VERSION-1 v3): Invardia's shared image-update job caj-si-image-update kept
+        # right -- compared in full, the ring this run resolved (IU_STAGE), the version each resource's image was built from (the
+        # tags the tool reads). On every way out of this function: nothing new, a code update that waits for a pipeline run, a
+        # failed one. Never fails the run (Invoke-SIUpdaterImageUpdateJob never throws).
+        try {
+            $iuRuns = [string](Get-Variable -Name runs -ValueOnly -ErrorAction SilentlyContinue); if (-not $iuRuns.Trim()) { $iuRuns = "$Deployed" }
+            $iuClaim = Get-Variable -Name claim -ValueOnly -ErrorAction SilentlyContinue
+            # ($null = this run ended before it knew whether the install has its key: no reason is recorded from that)
+            $iuKey = if ($iuClaim -and $iuClaim.PSObject.Properties['HasKey']) { [bool]$iuClaim.HasKey } else { $null }
+            $iuRing = if ($ringPick) { $ringPick.Ring } else { $null }
+            $iuChannel = if ($route -eq 'community') { 'community' } else { 'pro' }
+            if ($s['ImageUpdateJob']) { $null = & $s.ImageUpdateJob $iuRing $iuChannel $iuRuns.Trim() $iuKey }
+            elseif ($real -and (Get-Command -Name Invoke-SIUpdaterImageUpdateJob -ErrorAction SilentlyContinue)) {
+                $null = Invoke-SIUpdaterImageUpdateJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -AcrName $AcrName -UpdaterJob $updaterJob `
+                            -Ring $iuRing -Channel $iuChannel -Version $iuRuns.Trim() -HasInstallKey $iuKey -Store $Store -Quiet
+            }
+        } catch { Write-UpdLog ('WARNING: the image update job was not checked ({0}) -- the next update tries again' -f $_.Exception.Message) }
         # #1262 THE POST-ROLL RUN: after an update that moved the updater onto the release's image (the full path or the
         # image-only path), the updater job is started ONCE more with SI_UPDATER_MODE = post-roll -- it waits for this run to
         # end, then runs the post-roll steps in the release's own code (Invoke-SIUpdaterPostRollRun) and starts nothing.

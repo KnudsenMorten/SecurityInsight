@@ -988,6 +988,26 @@ Describe '#277 live (ring 1 2026-10-05): a flow wake-up during a flow run is NOT
         $script:Rows.Count | Should -Be 1; $script:Rows[0].Exit | Should -Be 'skipped'
         $r.Lines[0] | Should -Match '^\[guard\] skipped: previous still running'
     }
+    It 'SUPPORT-CHANGE-SIGNED-1: the support grant job started twice goes on (reads its own request); were the guard to skip it, the start ends exit 2 with its busy line, never exit 0' {
+        $ex = @($script:Running | ForEach-Object { [pscustomobject]@{ name = ($_.name -replace 'flow', 'support-grant'); properties = $_.properties } })
+        # today's decision: Run -- the block does not end the start
+        $r = Invoke-GuardBlock -Engine 'support-grant' -Job 'caj-si-support-grant' -Self 'caj-si-support-grant-29853040' -Executions $ex
+        $r.Exited | Should -BeFalse
+        $script:GuardEvents.Count | Should -Be 0
+        # the backstop: a Skip decision for the support grant job -- the block's own exit (made visible here, never run)
+        $keep = $script:GuardBlock
+        try {
+            $script:GuardBlock = $keep -replace '\bexit \$gse\.Exit\b', 'return (''exited-'' + $gse.Exit)'
+            function Get-SIExecutionGuardDecision { param($Engine, $Job, $Other, $Self, [switch]$FlowRequest, [switch]$FlowCancel) [pscustomobject]@{ Action = 'Skip'; Message = '[guard] skipped: previous still running' } }
+            $s = Invoke-GuardBlock -Engine 'support-grant' -Job 'caj-si-support-grant' -Self 'caj-si-support-grant-29853040' -Executions $ex
+            $s.Out | Should -Contain 'exited-2'
+            $s.Exited | Should -BeFalse -Because 'never the exit 0 Invardia reads as granted'
+            ($s.Lines -join "`n") | Should -Match '(?m)^SUPPORT-GRANT action=none level=none until=none result=busy$'
+            # any other job skipped the same way still ends exit 0
+            $o = Invoke-GuardBlock -Engine 'endpoint' -Job 'caj-si-endpoint' -Self 'caj-si-endpoint-29853040' -Executions $ex
+            $o.Exited | Should -BeTrue; $o.Out | Should -Not -Contain 'exited-2'
+        } finally { $script:GuardBlock = $keep }   # the stub above is this It's own (it ends with it)
+    }
     It 'Community rehearsal 2026-10-06: a flow execution that CARRIES a request (Run the pipeline now) is never dropped -- it goes on, saying so, and the runner''s lock queues it; a plain wake-up still does nothing' {
         $d = Get-SIExecutionGuardDecision -Engine 'flow' -Job 'caj-si-flow' -Other $script:Running[0] -Self 'caj-si-flow-29853040' -FlowRequest
         $d.Action | Should -Be 'Run'

@@ -183,6 +183,32 @@ $global:LASTEXITCODE = 1
         $f[0].Step | Should -Be 'roll'
         $f[0].Text | Should -Match 'imageType'
     }
+    It 'the engine roll: a first warning that only says the update goes on is not named as why it failed; only the build pool recorded = the roll is still reported' {
+        $root = Join-Path $TestDrive 'rel2'; New-Item -ItemType Directory -Force -Path (Join-Path $root 'setup') | Out-Null
+        Mock Start-SIUpdaterPrebuilds { }
+        $go = { param($Body) $global:SI_UpdaterFailures = New-Object System.Collections.Generic.List[object]
+            Set-Content -LiteralPath (Join-Path $root 'setup\Invoke-SIContainerUpdate.ps1') -Encoding ascii -Value ("param([switch]`$Apply, `$ResourceGroupName, `$AcrName, `$SubscriptionId)`n`$global:SI_UpdateStage = '3. ROLL (all jobs at once)'`n" + $Body + "`n`$global:LASTEXITCODE = 1")
+            $null = Invoke-SIUpdaterRoll -SIRoot $root -ResourceGroup 'rg' -AcrName 'acr' -SubscriptionId 'sub' -TemplatesFollowChannel 6>$null; , @(Get-SIUpdaterFailures) }
+        $f = & $go "`$global:SI_UpdateFirstWarn = 'private registry: not checked (HTTP 503) -- the update goes on; the next update tries again.'"
+        $f.Count | Should -Be 1; $f[0].Step | Should -Be 'roll'; $f[0].Text | Should -Match 'ended with exit code 1'; $f[0].Text | Should -Not -Match 'private registry'
+        $f = & $go "`$global:SI_UpdateFailures = New-Object System.Collections.Generic.List[object]; `$global:SI_UpdateFailures.Add([pscustomobject]@{ Step = 'build-pool'; Code = ''; Text = 'not back at 0' })"
+        @($f | ForEach-Object Step) | Should -Be @('build-pool', 'roll')
+        # a job the release recorded as failed (its list made exactly as setup/Invoke-SIContainerUpdate.ps1 makes it) is reported as it is
+        $f = & $go "`$global:SI_UpdateFailures = New-Object System.Collections.Generic.List[object]; `$global:SI_UpdateFailures.Add([pscustomobject]@{ Step = 'roll'; Code = 'si-upd-0803'; Text = 'caj-si-flow: HTTP 400' })"
+        $f.Count | Should -Be 1; $f[0].Code | Should -Be 'si-upd-0803'; $f[0].Text | Should -Be 'caj-si-flow: HTTP 400'
+        $global:SI_UpdateFailures = $null
+    }
+    It 'reports: what failed goes first -- warnings never push it out of the five sent; a failed run with only warnings says so itself' {
+        $sent = New-Object System.Collections.Generic.List[object]
+        $send = { param($Step, $Text) $sent.Add("$Step|$Text"); [pscustomobject]@{ Status = 'ok' } }.GetNewClosure()
+        foreach ($i in 1..6) { Add-SIUpdaterFailure -Step 'updater-wake' -Text "w$i" }
+        Add-SIUpdaterFailure -Step 'roll' -Text 'the roll'
+        $null = Send-SIUpdaterFailureReports -ExitCode 1 -On $true -Send $send
+        $sent.Count | Should -Be 5; $sent[0] | Should -Be 'roll|the roll'
+        $sent.Clear(); $global:SI_UpdaterFailures.Clear(); Add-SIUpdaterFailure -Step 'post-roll' -Text 'pending' -Code 'si-upd-0814'
+        $null = Send-SIUpdaterFailureReports -ExitCode 1 -On $true -Send $send
+        $sent.Count | Should -Be 2; $sent[0] | Should -Match 'ended with exit code 1'; $sent[1] | Should -Be 'post-roll|pending'
+    }
     It 'reports: each recorded failure once (the same twice = once), at most 5; switched off = none' {
         $sent = New-Object System.Collections.Generic.List[object]
         $send = { param($Step, $Text) $sent.Add("$Step|$Text"); [pscustomobject]@{ Status = 'ok' } }.GetNewClosure()

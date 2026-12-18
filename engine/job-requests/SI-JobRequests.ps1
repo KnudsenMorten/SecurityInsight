@@ -26,7 +26,7 @@
     ITS OWN, oldest first (#1356: never a batch as one item; one bad message never blocks the others). ONE log line per
     message -- exactly
         JOB-REQUEST id=<request id|message id> job=<job|none> by=<who|unknown> result=<started|refused|failed> detail=<words>
-    An empty queue (another execution the scaler started took the messages) ends ok with no line. Exit 0; 2 = the queue could
+    An empty queue (another execution the scaler started took the messages) ends ok with no line. Exit 0; 4 = a start could not be made; 2 = the queue could
     not be read. PURE except the seams. Strict-mode safe; PS 5.1 and 7.
 #>
 
@@ -287,7 +287,9 @@ function Invoke-SIJobRequestsJob {
             & $answer $kid $kjob $kby 'failed' ('the request (kind {0}, {1}, queue message {2}) could not be answered -- SecurityInsight broke while {3}: {4}. Nothing was started; ask again, and if it repeats this is a SecurityInsight fault' -f $kind, $vals, $mid, $at, $err)
         }
     }
-    & $done 0
+    # a start this install allows that could not be made: the execution ends as failed, so it is not only a log line -- the
+    # updater's daily report names it (setup\_shared\SI-WakeReport.ps1). A refused request is answered, not failed.
+    & $done $(if (@($results | Where-Object { $_.Result -eq 'failed' }).Count) { 4 } else { 0 })
 }
 
 function ConvertFrom-SIJobRequestQueueXml {

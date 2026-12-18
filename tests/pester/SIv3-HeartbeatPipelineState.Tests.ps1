@@ -81,7 +81,9 @@ Describe 'a closed run while an update holds the install (the fault of 2026-11-1
     It 'the seven agreed keys alone (no estimate) say the same' {
         $p = Get-SIHeartbeatPipeline -Rows (Cfg) -NowUtc $script:Now
         $p.state | Should -Be 'succeeded'
-        @($p.PSObject.Properties.Name) | Should -Be @((Get-SIHeartbeatFieldsContract).Fields.Pipeline)
+        # 3.1.97 (HEARTBEAT-FIELDS v15): + normalRunMinutes, the one key after them, when a successful full run is read
+        @($p.PSObject.Properties.Name | Where-Object { $_ -ne 'normalRunMinutes' }) | Should -Be @((Get-SIHeartbeatFieldsContract).Fields.Pipeline)
+        if ($p.PSObject.Properties['normalRunMinutes']) { @($p.PSObject.Properties.Name)[-1] | Should -Be 'normalRunMinutes' }
     }
     It 'Failed / Stopped / Cancelled with the copies written: their own state, never running' {
         (Beat (Cfg -State 'Failed')).state | Should -Be 'failed'

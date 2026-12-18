@@ -21,7 +21,7 @@ review pack for your CISO is published at https://invardia.com/products/security
 6. **Damage is stopped, not cleaned up afterwards.** Safety checks hold large or sudden changes before they reach your
    CMDB, ServiceNow or tickets. See [Guards and guard modes](guards) and [Data health](data-health).
 
-![Who signs in to what: people through Entra sign-in to the web app only; the engine jobs, the web app, the MCP server, the updater and asset tagging each with their own managed identity and only the rights of their job; the optional Invardia Support app with its own read-only database user, more only just in time, and the Key Vault role of its level](images/identities-access.png)
+![Who signs in to what: people through Entra sign-in to the web app only; the engine jobs, the web app, the MCP server, the updater and asset tagging each with their own managed identity and only the rights of their job; the optional Invardia Support app with its own read-only database user, more just in time, and the Key Vault role of its level](images/identities-access.png)
 
 ## Sign-in and roles
 
@@ -59,7 +59,7 @@ control; the only difference by design is that an unconnected Community install 
 | Browser hardening: HSTS, Content Security Policy, framing refused, anti-forgery on every change | Yes | Yes |
 | Signed updates: the release verified against keys shipped inside SecurityInsight, then by size and SHA-256 | Yes | Yes |
 | An audit trail the database protects from change, and its viewer (Operations > Audit trail) | Yes | Yes |
-| Signed requests: the engine checks the signed sign-in of the person behind every web app change (Configuration > Signed requests) | Yes | Yes |
+| Signed requests: the engine checks the signed sign-in of the person behind configuration changes made in the web app (Configuration > Signed requests) | Yes | Yes |
 | Second-person approval of a restore or a guard release (optional setting) | Yes | Yes |
 | Support access by the Invardia Support app: optional, off until you create it, at the level you choose | Yes | Yes |
 
@@ -95,7 +95,8 @@ trail cannot be changed or deleted, enforced by the database itself. See [SQL ac
   version reaches either only after SecurityInsight has built, tested and verified it and a recorded release approval,
   and it is held while installs that took it report unhealthy data. See
   [Releases, rings and waves](releases).
-- For 24 hours after a release that changed engine code, every numbered safety check is twice as strict.
+- For 24 hours after a release that changed engine code, the safety checks warn earlier: when a run reaches half of a limit.
+  Your limits stay as you set them, and nothing is held because of the warning.
 - The licence is signed and verified offline, bound to the tenant of the identity's own token. A licence copied to
   another tenant does not unlock Pro.
 
@@ -103,11 +104,12 @@ trail cannot be changed or deleted, enforced by the database itself. See [SQL ac
 
 - Changes in the web app are staged and written only on *Review & commit*, each in one transaction with an audit row.
 - A change a job carries out names the person who asked for it, and the approver.
-- **Signed requests.** Every change made in the web app carries the signed sign-in of the person who made it, and the
-  engine checks that sign-in (signature, issuer, audience, time and person) before it acts on the change. At first
-  SecurityInsight only observes and reports what it would hold. Once a SuperAdmin adopts the recorded configuration on
-  *Configuration > Signed requests*, a change without a verified signed request is held and explained: new pipeline runs
-  wait until the change is undone or made again by a signed-in person. A run that is going is never stopped.
+- **Signed requests.** Configuration changes made in the web app, such as settings, exemptions and connectors, carry the signed
+  sign-in of the person who made them, and the engine checks that sign-in (signature, issuer, audience, time and person) before
+  a new pipeline run. At first SecurityInsight only observes and reports what it would hold. Once a SuperAdmin adopts the recorded
+  configuration on *Configuration > Signed requests*, a configuration change without a verified signed request is held and
+  explained: new pipeline runs wait until the change is undone or made again by a signed-in person. A run that is going is never
+  stopped.
 - Exemptions are requested, approved by the domain's owners, reviewed monthly and ended, never deleted.
 - One deviation report lists every override, exemption, exclusion, disabled detection and changed setting.
 

@@ -543,7 +543,7 @@ function Format-SIGuardSummary {
     # CR4 (#654): the stricter period after a release, in one calm clause
     if ($Event.PSObject.Properties['Strict'] -and $Event.Strict) {
         $sv = "$($Event.Strict.Version)".Trim(); $su = if (Get-Command -Name Format-SIGuardStrictUntil -ErrorAction SilentlyContinue) { Format-SIGuardStrictUntil $Event.Strict.Until } else { '' }
-        $out.Add(('Stricter period{0}{1}: the limit is halved for 24 hours after a release that changed the engine, as planned.' -f $(if ($sv) { ' after release ' + $sv } else { ' after a release' }), $(if ($su) { ' until ' + $su } else { '' })))
+        $out.Add(('Stricter period{0}{1}: extra warnings only for 24 hours after a release that changed the engine; the limit is unchanged.' -f $(if ($sv) { ' after release ' + $sv } else { ' after a release' }), $(if ($su) { ' until ' + $su } else { '' })))
     }
     $def = $null; try { $def = Get-SIGuardDefinition -Id ([string]$Event.GuardId) } catch { }
     $own = $def -and "$($Event.Action)".Trim() -and [string]$Event.Action -ne [string]$def.action

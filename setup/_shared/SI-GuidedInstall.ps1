@@ -2534,6 +2534,9 @@ function Get-SIInstallStepTable {
         # 'Support', app + tenant read from the token) -- an app is fine here: the operator chose that session on purpose.
         # #524: an existing Azure session of the process (the old 'AzContext' mode) is never used; any other app is refused.
         $ctx.Facts['signInMethod'] = [string](Get-SIInstallProp $c 'SignInMethod')
+        # SQLADMIN-SUPPORT-NEVER-1 (3.1.99): never as the Invardia Support app -- said here, before anything is created
+        $supNo = if (Get-Command -Name Get-SIInstallSupportAppRefusal -ErrorAction SilentlyContinue) { Get-SIInstallSupportAppRefusal -Ctx $ctx } else { '' }
+        if ($supNo) { throw (New-SIInstallFailure -Message $supNo -ActionText 'Run the same command signed in as a person who has the rights at the customer (Owner of the subscription), outside the Invardia Support session. This opens again when the install does its database steps through its own job.' -Command $ctx.ResumeCommand) }
         $sessionText = $null
         if ($ctx.Facts['signInMethod'] -eq 'Handoff') {
             # #876: the sign-in the installation page handed over (SI_HANDOFF_TOKENS) -- nothing was signed in here. Every

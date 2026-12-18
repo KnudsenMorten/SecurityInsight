@@ -92,7 +92,7 @@ Describe 'a whole-job PUT (a setup re-run) carries the layer the live job has' {
         $b.tags.ContainsKey('other') | Should -BeFalse -Because 'only the layer''s own tags are carried'
     }
     It 'B-S1: the checks hold where this file''s $script: state is not there (a function defined by another script''s dot-source)' {
-        $m = New-Module -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function * } -ArgumentList (Join-Path $script:SIRoot 'setup/_shared/SI-CustomerTrustCarry.ps1')
+        $m = New-Module -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function @() } -ArgumentList (Join-Path $script:SIRoot 'setup/_shared/SI-CustomerTrustCarry.ps1')
         try {
             & $m { Test-SICustomerTrustLayerSecret ([pscustomobject]@{ name = 'customer-trust-ca'; value = 'x' }) -ValueOnly } | Should -BeTrue
             & $m { Test-SICustomerTrustLayerEnv ([pscustomobject]@{ name = 'SSL_CERT_DIR'; value = '/etc/ssl/certs:/mnt/customer-trust' }) } | Should -BeTrue

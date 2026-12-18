@@ -181,6 +181,22 @@ function ConvertTo-SISecureString {
     return $s
 }
 
+function Get-SISetupMsiAppId {
+    <# A SYSTEM-assigned managed identity has no client id in its configuration (the sign-in asks the platform without one): its
+       application id is read once from its own ARM token (the appid / azp claim) -- the id the database server records for it.
+       'MSI' when it cannot be read (never a guess). Cached in the REST state. #>
+    $st = Get-SIAzRestState
+    if ($st.Cache.ContainsKey('msi|appid')) { return [string]$st.Cache['msi|appid'] }
+    $id = ''
+    try {
+        $claims = ConvertFrom-SIJwtPayload -Token ([string](Get-SIAzureToken -Audience Arm))
+        foreach ($k in 'appid', 'azp') { if ($claims -and $claims.PSObject.Properties[$k] -and "$($claims.$k)" -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { $id = "$($claims.$k)"; break } }
+    } catch { $id = '' }
+    if (-not $id) { return 'MSI' }
+    $st.Cache['msi|appid'] = $id
+    $id
+}
+
 function Get-SISetupAzureContext {
     <#
         Who this process is signed in as -- the shape setup read from Get-AzContext: Account.Id / .Type ('User',
@@ -209,7 +225,8 @@ function Get-SISetupAzureContext {
         $st.SubscriptionId = $SubscriptionId
     }
     $type = switch ([string]$c.Mode) { 'User' { $(if ($c['IsApp']) { 'ServicePrincipal' } else { 'User' }) } 'ManagedIdentity' { 'ManagedService' } default { 'ServicePrincipal' } }
-    $id = switch ([string]$c.Mode) { 'ManagedIdentity' { $(if ($c.ClientId) { [string]$c.ClientId } else { 'MSI' }) } default { [string]$c.AppId } }
+    # a system-assigned managed identity: its application id from its own token (Get-SISetupMsiAppId), 'MSI' only when unreadable
+    $id = switch ([string]$c.Mode) { 'ManagedIdentity' { $(if ($c.ClientId) { [string]$c.ClientId } else { Get-SISetupMsiAppId }) } default { [string]$c.AppId } }
     $tid = [string]$st.TenantId
     if (-not $tid) { $tid = [string]$c.TenantId }
     if (-not $tid -and $c.Mode -ne 'User') { try { $tid = Get-SIAzRestTenantId } catch { } }

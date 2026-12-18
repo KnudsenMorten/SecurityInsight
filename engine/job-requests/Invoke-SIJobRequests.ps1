@@ -64,16 +64,22 @@ $installed = {
 # updater marks its receiver caj-si-updater-wake with the tag si-wake-queue = the account (this job has no database). The
 # receiver starts the job as the updater identity, with its stored template; only the values its allow-list names pass
 # (the updater: SI_UPDATER_MODE apply-settings; the image check and dbinit: none). Off = the start below, as before.
-$wakeTargets = @{ 'caj-si-updater' = 'updater'; 'caj-si-image-check' = 'image-check'; 'caj-si-dbinit' = 'dbinit' }
-$wakeRead = @{ Done = $false; Account = '' }
+# Part B: the index build and asset tagging too (a Run now; no value passes for them) -- each only when the receiver is
+# started by that job's own queue (its queue rule, written by the updater once the rights on the queue read back).
+$wakeTargets = @{ 'caj-si-updater' = 'updater'; 'caj-si-image-check' = 'image-check'; 'caj-si-dbinit' = 'dbinit'
+                  'caj-si-index-build' = 'index-build'; 'caj-si-asset-tagging' = 'asset-tagging' }
+$wakeRead = @{ Done = $false; Account = ''; Queues = @() }
 $wakeAccount = {
     if (-not $wakeRead.Done) {
         $wakeRead.Done = $true
         try {
             $wj = Invoke-SIArm -Method GET -Path ('{0}/caj-si-updater-wake' -f (& $jobsPath)) -ApiVersion $armApi -AllowNotFound
             $wt = if ($wj -and $wj.PSObject.Properties['tags'] -and $wj.tags -and $wj.tags.PSObject.Properties['si-wake-queue']) { "$($wj.tags.'si-wake-queue')".Trim().ToLowerInvariant() } else { '' }
-            if ($wt -match '^[a-z0-9]{3,24}$') { $wakeRead.Account = $wt }
-        } catch { $wakeRead.Account = '' }
+            if ($wt -match '^[a-z0-9]{3,24}$') {
+                $wakeRead.Queues = @($wj.properties.configuration.eventTriggerConfig.scale.rules | ForEach-Object { if ($_ -and $_.metadata) { [string]$_.metadata.queueName } } | Where-Object { $_ })
+                $wakeRead.Account = $wt
+            }
+        } catch { $wakeRead.Account = ''; $wakeRead.Queues = @() }
     }
     [string]$wakeRead.Account
 }
@@ -82,7 +88,7 @@ $start = {
     param([string]$Job, [System.Collections.IDictionary]$Env)
     if ($wakeTargets.ContainsKey($Job) -and (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) {
         $wa = & $wakeAccount
-        if ($wa) {
+        if ($wa -and @($wakeRead.Queues) -ccontains [string](Get-SIWakeSendContract).Queues[$wakeTargets[$Job]]) {
             $tgt = $wakeTargets[$Job]; $mode = ''; $who = 'caj-si-job-requests'
             foreach ($k in @($Env.Keys)) {
                 if ($tgt -eq 'updater' -and [string]$k -ceq 'SI_UPDATER_MODE') { $mode = [string]$Env[$k]; continue }

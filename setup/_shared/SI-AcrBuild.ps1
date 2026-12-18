@@ -340,6 +340,7 @@ function Invoke-SIAcrQueueBuild {
         $bytes = Send-SIAcrBuildContext -Rest $Rest -UploadUrl ([string]$slot.uploadUrl) -Path $tgz
         $body = New-SIAcrDockerBuildRequest -SourceLocation ([string]$slot.relativePath) -Image $Image -DockerfilePath $dfRel -LoginServer $reg.LoginServer -TimeoutSeconds $TimeoutSeconds -AgentPoolName $pool
         $run = Invoke-SIRestJson -Rest $Rest -Method POST -Uri (Get-SIArmUri -Path ($reg.Id + '/scheduleRun') -ApiVersion $script:SIAcrTasksApi) -Body (ConvertTo-Json -InputObject $body -Depth 10 -Compress) -What ('the build of {0}' -f $Image)
+        if ($pool -and (Get-Command -Name Add-SIBuildPoolRun -ErrorAction SilentlyContinue)) { Add-SIBuildPoolRun -RunId (Get-SIAcrRunId -Run $run) }
         [pscustomobject]@{ RunId = (Get-SIAcrRunId -Run $run); Image = $body.imageNames[0]; Bytes = $bytes; Files = @($pack.Files).Count; Writer = $pack.Writer; Registry = $reg }
     } finally { if ($own) { Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue } }
 }
@@ -352,6 +353,8 @@ function Get-SIAcrRunStatus {
         $s = ''
         if ($r -and $r.PSObject.Properties['properties'] -and $r.properties) { $s = "$($r.properties.status)".Trim() }
         if (-not $s -and $r -and $r.PSObject.Properties['status']) { $s = "$($r.status)".Trim() }
+        # still waiting for an agent: the pool is shared, it may have been set to 0 meanwhile
+        if ($s -eq 'Queued' -and (Get-Command -Name Confirm-SIBuildPoolUp -ErrorAction SilentlyContinue)) { $null = Confirm-SIBuildPoolUp }
         $s
     } catch { '' }
 }
@@ -397,7 +400,9 @@ function Get-SIAcrPullToken {
     # BEFORE a token is made. Every host must be an Azure Container Registry (<name>.azurecr.io): the identity's ARM token is
     # never sent anywhere else, whatever a job or a record names. SI v3 runs in the Azure PUBLIC cloud only (owner decision,
     # review L-e), so a sovereign cloud's registry host is refused here on purpose.
-    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$LoginServer, [Parameter(Mandatory)][string]$Repo, [scriptblock]$Token, [string]$ExpectedLoginServer = '')
+    # -Access: what the registry token is for -- the default pull, or pull,metadata_read (an image's tags); never more
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$LoginServer, [Parameter(Mandatory)][string]$Repo, [scriptblock]$Token, [string]$ExpectedLoginServer = '',
+          [ValidateSet('pull', 'pull,metadata_read')][string]$Access = 'pull')
     if ($LoginServer -cnotmatch '^[a-z0-9]+\.azurecr\.io$') { throw ('the registry host {0} is not an Azure Container Registry (<name>.azurecr.io) -- no token is sent to it' -f ($LoginServer -replace '[^\w.:-]', '?')) }
     if ("$ExpectedLoginServer".Trim() -and $LoginServer -cne "$ExpectedLoginServer".Trim().ToLowerInvariant()) { throw ('the registry host {0} is not the install''s own registry -- no token is sent to it' -f $LoginServer) }
     if (-not $Token) { $Token = { param($Resource) Get-SIAzureToken -Resource $Resource } }
@@ -407,7 +412,7 @@ function Get-SIAcrPullToken {
     $ex = & $Rest 'POST' ('https://{0}/oauth2/exchange' -f $LoginServer) ('grant_type=access_token&service={0}&access_token={1}' -f [uri]::EscapeDataString($LoginServer), [uri]::EscapeDataString($aad)) '' $form
     if ([int]$ex.Status -lt 200 -or [int]$ex.Status -ge 300) { throw ('the registry refused the token exchange: {0}' -f (Format-SIRestFailure -Response $ex)) }
     $refresh = [string](("$($ex.Body)" | ConvertFrom-Json).refresh_token)
-    $tk = & $Rest 'POST' ('https://{0}/oauth2/token' -f $LoginServer) ('grant_type=refresh_token&service={0}&scope={1}&refresh_token={2}' -f [uri]::EscapeDataString($LoginServer), [uri]::EscapeDataString(('repository:{0}:pull' -f $Repo)), [uri]::EscapeDataString($refresh)) '' $form
+    $tk = & $Rest 'POST' ('https://{0}/oauth2/token' -f $LoginServer) ('grant_type=refresh_token&service={0}&scope={1}&refresh_token={2}' -f [uri]::EscapeDataString($LoginServer), [uri]::EscapeDataString(('repository:{0}:{1}' -f $Repo, $Access)), [uri]::EscapeDataString($refresh)) '' $form
     if ([int]$tk.Status -lt 200 -or [int]$tk.Status -ge 300) { throw ('the registry refused a pull token for {0}: {1}' -f $Repo, (Format-SIRestFailure -Response $tk)) }
     [string](("$($tk.Body)" | ConvertFrom-Json).access_token)
 }
@@ -440,4 +445,76 @@ function Get-SIAcrManifestDigest {
     }
     if ($d -notmatch '^sha256:[0-9a-f]{64}$') { throw ('the registry gave no digest for {0}:{1}' -f $Repo, $Tag) }
     $d
+}
+
+# ---- an image the shared image update put on ---------------------------------------------------------------------------
+function Get-SIAcrDigestTags {
+    <#
+        The tags <login>/<repo>@<-Digest> carries in the registry: the registry's own manifest list (the one the image clean-up
+        reads: /acr/v1/<repo>/_manifests, page by page), with a pull + metadata_read token. Returns @{ Found; Tags }. THROWS when
+        the registry does not answer. Who may PUSH to the registry decides a tag there -- not who may change a job.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$LoginServer, [Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Digest,
+          [scriptblock]$Token, [string]$ExpectedLoginServer = '')
+    if ($Digest -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'not an image digest' }
+    $b = Get-SIAcrPullToken -Rest $Rest -LoginServer $LoginServer -Repo $Repo -Token $Token -ExpectedLoginServer $ExpectedLoginServer -Access 'pull,metadata_read'
+    $url = 'https://{0}/acr/v1/{1}/_manifests?n=1000' -f $LoginServer, $Repo
+    for ($p = 0; $url -and $p -lt 50; $p++) {
+        $r = & $Rest 'GET' $url $null '' @{ Authorization = ('Bearer ' + $b); Accept = 'application/json' }
+        if ([int]$r.Status -eq 404) { return [pscustomobject]@{ Found = $false; Tags = @() } }
+        if ([int]$r.Status -lt 200 -or [int]$r.Status -ge 300) { throw ('the registry could not list the images of {0}: {1}' -f $Repo, (Format-SIRestFailure -Response $r)) }
+        $j = $null; if ("$($r.Body)".Trim()) { $j = "$($r.Body)" | ConvertFrom-Json }
+        foreach ($m in @(if ($j -and $j.PSObject.Properties['manifests']) { $j.manifests })) {
+            if ($m -and ([string]$m.digest) -ceq $Digest) { return [pscustomobject]@{ Found = $true; Tags = @(@(if ($m.PSObject.Properties['tags']) { $m.tags }) | Where-Object { "$_" } | ForEach-Object { [string]$_ }) } }
+        }
+        $url = ''
+        $lk = $null; try { if ($r.Headers) { $lk = $r.Headers['Link'] } } catch { $lk = $null }
+        if (((@($lk) | Where-Object { $_ }) -join ',') -match '<([^>]+)>\s*;\s*rel="?next"?') { $nx = $Matches[1]; $url = if ($nx -match '^https://') { $nx } else { 'https://{0}{1}' -f $LoginServer, $nx } }
+        if ($url -and -not $url.StartsWith(('https://{0}/' -f $LoginServer), [StringComparison]::OrdinalIgnoreCase)) { throw 'the registry''s image list points outside the registry' }
+    }
+    if ($url) { throw 'the registry''s image list did not end' }
+    [pscustomobject]@{ Found = $false; Tags = @() }
+}
+
+function Get-SISharedImageState {
+    <#
+        Is the image -Resource (a job or app, ARM shape) runs ONE INVARDIA'S SHARED IMAGE UPDATE PUT THERE for the SecurityInsight
+        version -CodeVersion -- so a step that keeps the resource right keeps THAT image, and reports no change? Accepted only when
+          1. the resource is as the shared update leaves it (Test-SISharedImageMark: -Repo of the install's own registry, by digest,
+             IU_IMAGE_DIGEST = that digest);
+          2. THE REGISTRY says what the digest is: it carries the shared update's own build tag '<CodeVersion>-iu<set>' -- or the
+             way-back tag 'iuprev-<this resource>' (the image it ran before an update that was taken back; then the resource's own
+             invardia-code-version must be -CodeVersion). The job's and the resource's tags alone never accept an image;
+          3. -BaseCheck { param($Image) } -> @{ Known; Ok; Why } (when given): the image does not sit on a Microsoft base outside
+             Invardia's signed set. Not readable this run = said in Why, 1 and 2 decide.
+        Only the image and IU_IMAGE_DIGEST are judged here: every other difference stays the caller's finding.
+        -Cache: the registry's answers of this run, by digest. Returns @{ Ok; Known ($false = the registry was not read); Image;
+        Digest; Kind (build | previous | ''); Why }. Never throws.
+    #>
+    param([AllowNull()]$Resource, [AllowEmptyString()][string]$LoginServer, [Parameter(Mandatory)][string]$Repo, [AllowEmptyString()][string]$CodeVersion,
+          [scriptblock]$Rest, [scriptblock]$Token, [scriptblock]$TagsOf, [scriptblock]$BaseCheck, [hashtable]$Cache = @{})
+    $out = { param($ok, $known, $kind, $why, $m) [pscustomobject]@{ Ok = [bool]$ok; Known = [bool]$known; Kind = $kind; Image = $(if ($m) { $m.Image } else { '' }); Digest = $(if ($m) { $m.Digest } else { '' }); Why = [string]$why } }
+    $v = "$CodeVersion".Trim()
+    if (-not "$LoginServer".Trim()) { return (& $out $false $true '' 'the install''s registry is not known' $null) }
+    if ($v -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { return (& $out $false $true '' 'the version the install runs is not known' $null) }
+    $login = $LoginServer.Trim().ToLowerInvariant()
+    $m = Test-SISharedImageMark -Resource $Resource -LoginServer $login -Repo $Repo
+    if (-not $m.Ok) { return (& $out $false $true '' $m.Why $null) }
+    $key = '{0}@{1}' -f $Repo, $m.Digest
+    if (-not $Cache.ContainsKey($key)) {
+        try { $Cache[$key] = if ($TagsOf) { & $TagsOf $Repo $m.Digest } else { Get-SIAcrDigestTags -Rest $Rest -LoginServer $login -Repo $Repo -Digest $m.Digest -Token $Token -ExpectedLoginServer $login } }
+        catch { return (& $out $false $false '' ('the registry could not say which image it is ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]) $m) }
+    }
+    $t = $Cache[$key]
+    if (-not $t -or -not $t.Found) { return (& $out $false $true '' 'the install''s registry does not hold the image it names' $m) }
+    $kind = ''
+    if (@($t.Tags | Where-Object { [string]$_ -cmatch ('^' + [regex]::Escape($v) + '-iu\d+$') }).Count) { $kind = 'build' }
+    elseif (@($t.Tags) -ccontains ('iuprev-' + [string]$Resource.name) -and (Get-SIResourceTag -Resource $Resource -Name (Get-SIImageMarkNames).Code) -ceq $v) { $kind = 'previous' }
+    if (-not $kind) { return (& $out $false $true '' ('the registry does not name it as the shared image update''s build of {0}' -f $v) $m) }
+    if ($BaseCheck) {
+        $b = $null; try { $b = & $BaseCheck $m.Image } catch { $b = $null }
+        if ($b -and $b.Known -and -not $b.Ok) { return (& $out $false $true '' ('it is not built on a Microsoft base of Invardia''s signed set ({0})' -f $b.Why) $m) }
+        if (-not $b -or -not $b.Known) { return (& $out $true $true $kind ('its Microsoft base could not be read this run{0}' -f $(if ($b -and $b.Why) { " ($($b.Why))" } else { '' })) $m) }
+    }
+    & $out $true $true $kind '' $m
 }

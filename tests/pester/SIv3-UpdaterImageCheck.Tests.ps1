@@ -292,6 +292,14 @@ Describe 'an image check run against Invardia (Invoke-SIUpdaterFromInvardia, SI_
         $r.Code | Should -Be 1
         $r.State.lastError | Should -Match 'digest read-back did not prove it -- 1 of 2 job\(s\)'
     }
+    It 'the 15-minute check itself makes the image update job where it may be made: asked with the ring, the edition, the version that runs and the install key -- no run gate' {
+        $z = New-ICZip -Version '3.0.2' -WhatsNewType 'feature'
+        $w = New-ICWorld -Zip $z.Zip -Version '3.0.2'
+        $script:IuAsk = New-Object System.Collections.Generic.List[string]
+        $w.Seams.ImageUpdateJob = { param($Ring, $Channel, $Runs, $Key) $script:IuAsk.Add("$Ring|$Channel|$Runs|$Key") }
+        $null = Invoke-ICRun -World $w -Store (New-ICStore $z.EngineHash)
+        @($script:IuAsk) | Should -Be @('1|pro|3.0.1|True'); $w.Gate.Count | Should -Be 0
+    }
     It 'NEGATIVE: a CODE release is NOT applied -- not downloaded, nothing rolled, nothing saved, one INFO line' {
         $z = New-ICZip -Version '3.0.2' -WhatsNewType 'feature'
         $w = New-ICWorld -Zip $z.Zip -Version '3.0.2'

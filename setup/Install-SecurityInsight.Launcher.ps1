@@ -53,6 +53,8 @@
 .PARAMETER Hosting
     Where SecurityInsight runs: container (Azure Container Apps jobs; the only choice).
 .PARAMETER ViaSupportApp
+    NOT AVAILABLE in this release (refused): the Invardia Support app never administers the database, so it cannot run an
+    install or an install again. Run it signed in as a person. What it was:
     Invardia staff only: the same install, run inside a Connect-InvardiaSupport session for this tenant -- it signs in with
     the session (no browser, no person), so the web app's administrators come from -WebAppAdmins. Refused outside such a
     session or for another tenant, before anything is downloaded.
@@ -727,7 +729,7 @@ function Connect-SILauncherAzure {
         if ($ctx.PSObject.Properties['Tenant'] -and $ctx.Tenant) { $tid = [string]$ctx.Tenant.Id }
         if ($ctx.PSObject.Properties['Account'] -and $ctx.Account) { $acct = [string]$ctx.Account.Id }
     }
-    [pscustomobject]@{ TenantId = $tid; Account = $acct; Token = $tok }
+    [pscustomobject]@{ TenantId = $tid; Account = $acct; Token = $tok; SignInMethod = $(if ($ctx -and $ctx.PSObject.Properties['SignInMethod']) { [string]$ctx.SignInMethod } else { '' }) }
 }
 
 function Test-SILauncherPackage {
@@ -813,6 +815,10 @@ $script:SILauncherRecordedRing = $null   # 3.1.83: the ring Invardia answered on
 if ($Resume -and -not "$SupportAppId".Trim()) { $SupportAppId = Get-SILauncherSavedSupportAppId -StatePath $StatePath -InstallId $InstallId }
 try {
 do {
+    # ---- SQLADMIN-SUPPORT-NEVER-1 (3.1.99): never as the Invardia Support app -- refused before anything is read or downloaded ----
+    $supOpen = (Get-Module -Name Pester) -and [bool]$seam['SupportAppInstall']   # (the tests of the path that is closed)
+    $supNo = 'SecurityInsight cannot be installed as the Invardia Support app, because the database steps need rights the Support app never gets. Run it signed in as a person who has the rights at the customer (Owner of the subscription), without -ViaSupportApp. This opens again when the install does its database steps through its own job. Nothing was downloaded or installed.'
+    if (($ViaSupportApp -or $SupportGrantsSubscription) -and -not $supOpen) { Write-Host $supNo -ForegroundColor Red; $code = 3; break }
     # ---- -ViaSupportApp needs the support session for THIS tenant: refused before anything is downloaded ----
     if ($ViaSupportApp) {
         $supState = Get-Variable -Scope Global -Name InvardiaSupportState -ValueOnly -ErrorAction Ignore
@@ -903,6 +909,9 @@ do {
             Write-Host ('The Azure sign-in did not complete{0}. Nothing was downloaded or installed. Run the same command again and complete the sign-in (in Azure Cloud Shell it is automatic; on a workstation a browser window opens).' -f $(if ($signInWhy) { ': ' + $signInWhy } else { '' })) -ForegroundColor Red
             $code = 3; break
         }
+        # also without -ViaSupportApp: a sign-in that turns out to be the Support app's (an open support session, a hand-over)
+        $isSup = ($who.PSObject.Properties['SignInMethod'] -and "$($who.SignInMethod)" -eq 'Support') -or ("$SupportAppId".Trim() -and "$($who.Account)".Trim() -ieq "$SupportAppId".Trim())
+        if ($isSup -and -not $supOpen) { Write-Host $supNo -ForegroundColor Red; $code = 3; break }
         $tid = if ("$TenantId".Trim()) { "$TenantId".Trim() } else { "$($who.TenantId)".Trim() }
         if ($tid -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { Write-Host 'The tenant is not known: give -TenantId (the tenant id, a GUID). Nothing was downloaded or installed.' -ForegroundColor Red; $code = 3; break }
         if ("$($who.Account)".Trim()) { Write-Host ('  signed in as {0} (tenant {1})' -f "$($who.Account)".Trim(), $tid) }

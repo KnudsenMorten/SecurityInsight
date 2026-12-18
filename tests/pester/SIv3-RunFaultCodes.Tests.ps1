@@ -39,6 +39,7 @@ BeforeAll {
         @($script:Posts | Where-Object { "$($_.Kind)" -eq 'run' })[0]
     }
     $script:Texts = @{
+        OneAsset    = 'the correlation map (SI_ObjectMap_CL) cannot be read: one asset has more rows than one answer of Log Analytics can hold (612,000 row(s), too large to read in one answer). it holds 700,000 row(s), about 110 MB; planned in 9 part(s), 8 read. One Log Analytics answer carries at most 500,000 rows and 64,000,000 bytes. The read is not whole and nothing of it is used.'
         RaUpstream  = "built on incomplete profile data: the newest endpoint profile run ended 'success-partial' -- findings missing from this run are unknown, not resolved"
         CmdbPartial = "partial snapshot -- endpoint: the endpoint run that produced the snapshot ended 'success-partial'. The CIs in the snapshot were created and updated; none of its CIs was counted absent or retired this run (a CI missing from a snapshot that is not complete is unknown, never absent). No action needed: the next complete snapshot counts absences again."
         NotStored   = "SI_Endpoint_Profile_CL: the data collection rule was changed in this run and Azure was not yet storing every column when the rows arrived: this run's values for PrivilegedLogonStatus, Computer are missing. The rows are there; the next run stores these columns."
@@ -63,6 +64,7 @@ Describe 'the run-fault rules: each fault text -> its catalogue code' {
         @{ Key = 'Settings'; Code = 'si-set-0401' }
         @{ Key = 'TokenExp'; Code = 'si-data-1406' }
         @{ Key = 'LaServer'; Code = 'si-la-1701' }
+        @{ Key = 'OneAsset'; Code = 'si-la-1702' }
     ) {
         Resolve-SIRunFaultCode -Text $script:Texts[$Key] | Should -Be $Code
         Get-SIErrorClass -Message $script:Texts[$Key] | Should -Not -Be 'unknown'
@@ -81,6 +83,37 @@ Describe 'the run-fault rules: each fault text -> its catalogue code' {
         }
         @(Get-SIRunFaultRules).Count | Should -BeGreaterOrEqual 6 -Because 'the rules were read, or this test checks nothing'
         (Get-FileHash (Join-Path $script:SIRoot 'data-model\errors.locked.json')).Hash | Should -Be (Get-FileHash (Join-Path $script:SIRoot 'pro-management\src\SI.Management.Core\ProData\DataModel\errors.locked.json')).Hash
+    }
+}
+
+Describe 'si-la-1702: one asset has more rows than one answer of Log Analytics can hold' {
+    It 'the catalogue says what happened, that nothing was left out silently, that repeating does not help, and that support looks; it opens a ticket' {
+        $e = @($script:Catalogue | Where-Object code -eq 'si-la-1702')[0]
+        $e.causeClass | Should -Be 'too-large'; $e.whoActs | Should -Be 'support'; $e.priority | Should -Be 'P2'; $e.opensTicket | Should -BeTrue; $e.action | Should -Be 'support'; $e.waitForFix | Should -BeFalse
+        $e.customerText | Should -Match 'one asset has more rows than one answer of Log Analytics can hold'
+        $e.customerText | Should -Match 'Nothing was left out silently'
+        $e.customerText | Should -Match 'Running it again gives the same result'
+        $e.customerText | Should -Match 'support has been told and has to look into it'
+        $e.customerText | Should -Not -Match '(?i)next run'
+    }
+    It 'its class is too-large -- never the platform family, so never its generic code si-flow-1213, also with the service''s words for a failure on its side' {
+        foreach ($t in $script:Texts.OneAsset, ($script:Texts.OneAsset + ' ' + $script:Texts.LaServer)) {
+            Get-SIErrorClass -Message $t | Should -Be 'too-large'
+            Get-SIRunGenericCode -ErrorClass (Get-SIErrorClass -Message $t) -Text $t | Should -Be ''
+            Resolve-SIRunFaultCode -Text $t | Should -Be 'si-la-1702'
+            @(Get-SIRunFaultCodes -Text $t) | Should -Not -Contain 'si-flow-1213'
+        }
+        @(Get-SIErrorClasses) | Should -Contain 'too-large'
+        (@($script:Catalogue | Where-Object code -eq 'si-la-1702')[0]).causeClass | Should -Be 'too-large'
+        $r = Send-Fault -Engine 'asset-datasync' -Text $script:Texts.OneAsset
+        $r.ErrorClass | Should -Be 'too-large'
+        @($r.Reports | ForEach-Object Code) | Should -Not -Contain 'si-flow-1213'
+    }
+    It 'on the uplink: the code in front, also when the service''s own words for a failure on its side are in the text' {
+        $r = Send-Fault -Engine 'asset-datasync' -Text $script:Texts.OneAsset
+        @($r.Reports | ForEach-Object Code)[0] | Should -Be 'si-la-1702'
+        ([regex]::Match([string]$r.ErrorText, '\bsi-[a-z]+-[0-9]{4}\b')).Value | Should -Be 'si-la-1702'
+        Resolve-SIRunFaultCode -Text ($script:Texts.OneAsset + ' ' + $script:Texts.LaServer) | Should -Be 'si-la-1702'
     }
 }
 

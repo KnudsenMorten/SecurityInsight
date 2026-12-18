@@ -53,6 +53,8 @@
 .PARAMETER Hosting
     Where SecurityInsight runs: container (Azure Container Apps jobs; the only choice).
 .PARAMETER ViaSupportApp
+    NOT AVAILABLE in this release (refused): the Invardia Support app never administers the database, so it cannot run an
+    install or an install again. Run it signed in as a person. What it was:
     Invardia staff only: the same install, run inside a Connect-InvardiaSupport session for this tenant -- it signs in with
     the session (no browser, no person), so the web app's administrators come from -WebAppAdmins. Refused outside such a
     session or for another tenant, before anything is downloaded.
@@ -337,14 +339,14 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.95'
+$__siLauncherVersion = '3.1.99'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
 # Invardia, and release\Publish-SICommunityInstaller.ps1 in the copy on the public release -- readable, each file SHA-256 checked when it is written out -- so the published launcher stays ONE file.
 # Empty in the repository: there the launcher uses the files of the package it stands in.
 $__siLauncherFiles = [ordered]@{}
-$__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = 'a7fe233de519ba85f888fc18873cb58b21ec6ffb873870d291e1fc16491a40c1'; Text = @'
+$__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = 'fc93f4affc6601ca1a002a3732d4935289849dec16544a7c77d9a62507fbfae6'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight SETUP -- Azure with NO PowerShell modules: native REST, ARM and .NET only.
@@ -528,6 +530,22 @@ $__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = 'a7fe233de51
 |    return $s
 |}
 |
+|function Get-SISetupMsiAppId {
+|    <# A SYSTEM-assigned managed identity has no client id in its configuration (the sign-in asks the platform without one): its
+|       application id is read once from its own ARM token (the appid / azp claim) -- the id the database server records for it.
+|       'MSI' when it cannot be read (never a guess). Cached in the REST state. #>
+|    $st = Get-SIAzRestState
+|    if ($st.Cache.ContainsKey('msi|appid')) { return [string]$st.Cache['msi|appid'] }
+|    $id = ''
+|    try {
+|        $claims = ConvertFrom-SIJwtPayload -Token ([string](Get-SIAzureToken -Audience Arm))
+|        foreach ($k in 'appid', 'azp') { if ($claims -and $claims.PSObject.Properties[$k] -and "$($claims.$k)" -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { $id = "$($claims.$k)"; break } }
+|    } catch { $id = '' }
+|    if (-not $id) { return 'MSI' }
+|    $st.Cache['msi|appid'] = $id
+|    $id
+|}
+|
 |function Get-SISetupAzureContext {
 |    <#
 |        Who this process is signed in as -- the shape setup read from Get-AzContext: Account.Id / .Type ('User',
@@ -556,7 +574,8 @@ $__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = 'a7fe233de51
 |        $st.SubscriptionId = $SubscriptionId
 |    }
 |    $type = switch ([string]$c.Mode) { 'User' { $(if ($c['IsApp']) { 'ServicePrincipal' } else { 'User' }) } 'ManagedIdentity' { 'ManagedService' } default { 'ServicePrincipal' } }
-|    $id = switch ([string]$c.Mode) { 'ManagedIdentity' { $(if ($c.ClientId) { [string]$c.ClientId } else { 'MSI' }) } default { [string]$c.AppId } }
+|    # a system-assigned managed identity: its application id from its own token (Get-SISetupMsiAppId), 'MSI' only when unreadable
+|    $id = switch ([string]$c.Mode) { 'ManagedIdentity' { $(if ($c.ClientId) { [string]$c.ClientId } else { Get-SISetupMsiAppId }) } default { [string]$c.AppId } }
 |    $tid = [string]$st.TenantId
 |    if (-not $tid) { $tid = [string]$c.TenantId }
 |    if (-not $tid -and $c.Mode -ne 'User') { try { $tid = Get-SIAzRestTenantId } catch { } }
@@ -1425,7 +1444,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = 'a7fe233de51
 |    return [pscustomobject]@{ NameAvailable = [bool]$r.nameAvailable; Reason = [string]$r.reason; Message = [string]$r.message }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '83a43795c87d7adcba1fd449c947b1ee80f78a2fb1c1dbf4e74984f72e72d51c'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '1f9773edf0362a3214cdf611e5763681c4d422dee393197dc9a5e0026647abf0'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- Azure over plain REST, without the Az.* PowerShell modules (REQUIREMENTS 9.3, decision 2:
@@ -1498,7 +1517,7 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '83a43795c87d7a
 |        $null when there is none (Disconnect-InvardiaSupport empties the state). Never guessed: a state WITHOUT the
 |        recording command is said and stops the caller -- nothing could be recorded.
 |        Returns TenantId, AppId, Environment (the handle), EnvironmentId, SessionId, Subscriptions (lower case; the ones the
-|        environment names), SubscriptionId (the first of them, '' when it names none), SubscriptionName.
+|        environment names), SubscriptionId (the first of them, '' when it names none), SubscriptionName, Ticket ('' when none).
 |    #>
 |    $s = Get-Variable -Scope Global -Name InvardiaSupportState -ValueOnly -ErrorAction Ignore
 |    if (-not ($s -is [hashtable])) { return $null }
@@ -1513,6 +1532,7 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '83a43795c87d7a
 |    return [pscustomobject]@{
 |        TenantId = $tid.Trim(); AppId = [string]$s['AppId']; Environment = [string]$s['Environment']; EnvironmentId = [string]$s['EnvironmentId']
 |        SessionId = [string]$s['SessionId']; Subscriptions = [string[]]$subs; SubscriptionId = $first; SubscriptionName = [string]$s['SubscriptionName']
+|        Ticket = ([string]$s['Ticket']).Trim()
 |    }
 |}
 |
@@ -3203,10 +3223,12 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '83a43795c87d7a
 |}
 |
 |function Send-SIQueueMessage {
-|    <# Put one message. The text is sent as-is (XML-escaped), the encoding the Az.Storage 9 queue client uses. #>
-|    param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Queue, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+|    <# Put one message. The text is sent as-is (XML-escaped), the encoding the Az.Storage 9 queue client uses. -TtlSeconds: the
+|       message's time to live (Azure removes it after that when nobody took it); 0 = the queue's own (7 days). #>
+|    param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Queue, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [int]$TtlSeconds = 0)
+|    $sa = @{}; if ($TtlSeconds -gt 0) { $sa.Query = 'messagettl={0}' -f $TtlSeconds }
 |    $body = '<QueueMessage><MessageText>{0}</MessageText></QueueMessage>' -f [System.Security.SecurityElement]::Escape($Text)
-|    $r = Invoke-SIStorageRequest -Method POST -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages")) -Body $body -ContentType 'application/xml' -What ("Send to queue '{0}'" -f $Queue)
+|    $r = Invoke-SIStorageRequest -Method POST -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages") @sa) -Body $body -ContentType 'application/xml' -What ("Send to queue '{0}'" -f $Queue)
 |    $x = [xml]($r.Content -replace '^\uFEFF', '')
 |    return [pscustomobject]@{ MessageId = [string]$x.QueueMessagesList.QueueMessage.MessageId; PopReceipt = [string]$x.QueueMessagesList.QueueMessage.PopReceipt }
 |}
@@ -8177,7 +8199,7 @@ $__siLauncherFiles['auth/Find-SICertificate.ps1'] = @{ Sha256 = '3778fc328c239b4
 |    return [pscustomobject]@{ Thumbprint = [string]$cert.Thumbprint; PfxPath = $pfxPath }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '30cfa348168ab54e7c43992d9a584d5c6168f64bb1203bad8840edcc52e19900'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '1ee0692088716d412e070417a4c3467b891ef387abd63b30e051ef32f31c1ca8'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- WHAT KIND OF FAILURE WAS IT: one error class per failed run, for the telemetry `run` record.
@@ -8195,10 +8217,12 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '30cfa34816
 |        defect), then syntax / semantic / type errors = query defect, then throttle, then timeout / 5xx.
 |
 |    The order of the checks is the contract (first match wins):
-|      settings-error > guard-refused > out-of-memory > Risk Analysis' "all data paths failed" (its last non-lake attempt,
+|      settings-error > guard-refused > out-of-memory > one asset too large (too-large) > a step Azure evicted
+|      (platform-evicted) > Risk Analysis' "all data paths failed" (its last non-lake attempt,
 |      Get-SIDataPathAttemptClass) > database-full > licence-invalid > mi-unavailable > sql-login > config-missing > ingest-short-count >
 |      table-missing > platform prefix (timeout / 5xx) > kql-query-defect > throttled > ingest-4xx >
-|      401 / 403 by service > ai-error > 413 (platform-5xx) > platform-timeout > platform-5xx > unknown.
+|      401 / 403 by service > ai-error > an answer Log Analytics refused for its size (too-large) > 413 (platform-5xx) >
+|      platform-timeout > platform-5xx > unknown.
 |    A 401 from Microsoft Graph is graph-401; a 401 from another service means the same thing as its 403 there (access
 |    refused) and gets that service's -403 class.
 |
@@ -8256,6 +8280,16 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '30cfa34816
 |    # with no error line, or one whose error no rule recognises. SecurityInsight's own to find (product-defect, a ticket,
 |    # catalogue code si-flow-1208). Set by the pipeline's step report (Get-SIJobFlowStepFailure), never derived from a text.
 |    'step-unclassified',
+|    # the data sync's read that stops at ONE asset with more rows than one answer of Log Analytics holds (si-la-1702): SecurityInsight's
+|    # own to look at, never repeated -- not the platform family (platform-5xx: retried, and its generic code is si-flow-1213).
+|    # Its code comes from the text (Get-SIRunFaultRules); the class has no generic code of its own (RunGenericCodes).
+|    # 3.1.97: also Log Analytics' own refusal of an answer for its SIZE (E_QUERY_RESULT_SET_TOO_LARGE) that reached the end of
+|    # a step (si-la-1703) -- permanent: asked again unchanged it is refused again, so never the platform family.
+|    'too-large',
+|    # 3.1.97: Azure stopped a step's container while it ran (Container Apps evicted its replica). The platform's interruption:
+|    # the pipeline starts the step again once when that is safe. Catalogue code si-flow-1223, its item class platform-5xx (as
+|    # si-flow-1210, a container Azure never started: Invardia's transient list, never a fix request). Set by the pipeline's step report (Get-SIJobFlowStepFailure) or read from its own sentence (StepEvicted).
+|    'platform-evicted',
 |    'unknown'
 |) }
 |    , $script:SIErrorClasses
@@ -8418,7 +8452,9 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '30cfa34816
 |        $keep.Add($l.Trim())
 |    }
 |    if (-not $keep.Count) { return '' }
-|    $err = '(?i)\[(ERROR|FAIL(ED)?|FATAL)\]|\bERROR\b|Exception|\bfailed\b|could not|cannot|refused|denied|Forbidden|Unauthorized|Login failed|\b(40[0-9]|429|50[0-4])\b|throttl|timed? ?out'
+|    # 3.1.97: the container entry's own last words for an engine that THREW ('WARNING: <engine> threw: ...', Start-SIInContainer.ps1)
+|    # are an error line -- a weak one (a WARNING: line): a step whose log has no other error line is named by them, never by its last line
+|    $err = '(?i)\[(ERROR|FAIL(ED)?|FATAL)\]|\bERROR\b|Exception|\bfailed\b|could not|cannot|refused|denied|Forbidden|Unauthorized|Login failed|\b(40[0-9]|429|50[0-4])\b|throttl|timed? ?out|^\s*WARNING:\s*[a-z0-9][a-z0-9-]* threw:'
 |    # The error that ENDED the run, not the first one in the log: every error-looking line is a candidate; the
 |    # transcript's own "PS>TerminatingError(...)" / ">> TerminatingError(...)" markers (written for an error the code
 |    # CAUGHT and went on after) and WARNING: lines count only when the log has no other error line. The LAST such line
@@ -8515,6 +8551,12 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '30cfa34816
 |    # "... parameter 'TimeoutSec'. Exception of type 'System.OutOfMemoryException' was thrown" read as platform-timeout)
 |    if ((Test-SIOutOfMemoryText $t) -or ($null -ne $ErrorRecord -and (Test-SIOutOfMemoryText $ErrorRecord))) { return 'out-of-memory' }
 |    if ([string]::IsNullOrWhiteSpace($t)) { return 'unknown' }
+|    # SecurityInsight's own sentence for ONE asset too large for one answer (si-la-1702), before every platform word: its text
+|    # names the service's limits ("500,000 rows" reads as an HTTP 500) and can carry the service's words for a failure on its side
+|    if ($t -match (Get-SIOwnWarningPatternsState).OneAssetTooLarge) { return 'too-large' }
+|    # 3.1.97: the pipeline's own sentence for a step whose container Azure stopped while it ran (SI-JobFlow.ps1
+|    # Get-SIJobFlowEvictedText) -- its words name Azure and a container, never a service failure of the run
+|    if ($t -match (Get-SIOwnWarningPatternsState).StepEvicted) { return 'platform-evicted' }
 |    # SUP-2026-00496: Risk Analysis' ONE warning when every data path of a query failed -- the class is the LAST real attempt's
 |    $__paths = Get-SIDataPathAttemptClass -Text $t
 |    if ($__paths) { return $__paths }
@@ -8595,6 +8637,12 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '30cfa34816
 |    # ---- AI ---------------------------------------------------------------------------------------------------------
 |    if ($svc -eq 'ai') { return 'ai-error' }
 |
+|    # 3.1.97 (a large install 2026-12-13..16: the data sync's map read, every day): Log Analytics refused an ANSWER for its size
+|    # (E_QUERY_RESULT_SET_TOO_LARGE, 0x80DA0003). The same answer carries "Something went wrong processing your query on the
+|    # server" -- read as platform-5xx and retried 3 x 3 times for nothing. Asked again unchanged it is refused again: too-large
+|    # (si-la-1703), before the platform words below. (A reader in parts cuts such a part itself; this is what reached a step's end.)
+|    if ($t -match (Get-SIOwnWarningPatternsState).LaAnswerTooLarge) { return 'too-large' }
+|
 |    # SUP-2026-00496: a request the service refused for its SIZE (413, the advanced-hunting front end's 1 MB cap). The
 |    # engine answers it itself (smaller slices, a count in parts) -- the platform family the too-large 502 is in, never a
 |    # query defect and never the customer's. (Ingestion's own 4xx keeps its class above.)
@@ -8632,6 +8680,10 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '30cfa34816
 |                                  that gave up (Invoke-SICorrelationSettledRead, SI-CorrelationIngest.ps1)
 |          ReportsIncomplete       Format-RAIncompleteReports (RA-RowCountGuard.ps1)
 |          LogAnalyticsServerSide  the Log Analytics answer for a failure on its own side
+|          OneAssetTooLarge        the data sync's read that stops at one asset (Read-SIDataWhole, SI-DataSync.ps1)
+|          LaAnswerTooLarge        Log Analytics' own refusal of an answer for its size (not SI's sentence: the service's code,
+|                                  kept here so the classifier, the run fault codes and the data sync's retry read ONE pattern)
+|          StepEvicted             the pipeline's sentence for a step whose container Azure stopped (Get-SIJobFlowEvictedText)
 |    #>
 |    if ($null -eq $script:SIOwnWarningPatterns) { $script:SIOwnWarningPatterns = [pscustomobject]@{
 |        UpstreamPartial        = '(?i)\bbuilt on incomplete profile data\b|\bpartial snapshot -- '
@@ -8640,6 +8692,9 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '30cfa34816
 |        ColumnNotReady         = '(?i)Azure was not yet storing every column when the rows arrived|Log Analytics has not finished adding the new column'
 |        ReportsIncomplete      = '(?i)\breport\(s\) incomplete -- their findings are unknown'
 |        LogAnalyticsServerSide = '(?i)Something went wrong processing your query on the server|ExecuteRemoteSubQuery failure'
+|        OneAssetTooLarge       = '(?i)\bone asset has more rows than one answer of Log Analytics can hold\b'
+|        LaAnswerTooLarge       = '(?i)E_QUERY_RESULT_SET_TOO_LARGE|\b0x80DA0003\b'
+|        StepEvicted            = '(?i)\bAzure stopped the step''s container while it ran\b'
 |    } }
 |    $script:SIOwnWarningPatterns
 |}
@@ -12876,7 +12931,7 @@ function Connect-SILauncherAzure {
         if ($ctx.PSObject.Properties['Tenant'] -and $ctx.Tenant) { $tid = [string]$ctx.Tenant.Id }
         if ($ctx.PSObject.Properties['Account'] -and $ctx.Account) { $acct = [string]$ctx.Account.Id }
     }
-    [pscustomobject]@{ TenantId = $tid; Account = $acct; Token = $tok }
+    [pscustomobject]@{ TenantId = $tid; Account = $acct; Token = $tok; SignInMethod = $(if ($ctx -and $ctx.PSObject.Properties['SignInMethod']) { [string]$ctx.SignInMethod } else { '' }) }
 }
 
 function Test-SILauncherPackage {
@@ -12962,6 +13017,10 @@ $script:SILauncherRecordedRing = $null   # 3.1.83: the ring Invardia answered on
 if ($Resume -and -not "$SupportAppId".Trim()) { $SupportAppId = Get-SILauncherSavedSupportAppId -StatePath $StatePath -InstallId $InstallId }
 try {
 do {
+    # ---- SQLADMIN-SUPPORT-NEVER-1 (3.1.99): never as the Invardia Support app -- refused before anything is read or downloaded ----
+    $supOpen = (Get-Module -Name Pester) -and [bool]$seam['SupportAppInstall']   # (the tests of the path that is closed)
+    $supNo = 'SecurityInsight cannot be installed as the Invardia Support app, because the database steps need rights the Support app never gets. Run it signed in as a person who has the rights at the customer (Owner of the subscription), without -ViaSupportApp. This opens again when the install does its database steps through its own job. Nothing was downloaded or installed.'
+    if (($ViaSupportApp -or $SupportGrantsSubscription) -and -not $supOpen) { Write-Host $supNo -ForegroundColor Red; $code = 3; break }
     # ---- -ViaSupportApp needs the support session for THIS tenant: refused before anything is downloaded ----
     if ($ViaSupportApp) {
         $supState = Get-Variable -Scope Global -Name InvardiaSupportState -ValueOnly -ErrorAction Ignore
@@ -13052,6 +13111,9 @@ do {
             Write-Host ('The Azure sign-in did not complete{0}. Nothing was downloaded or installed. Run the same command again and complete the sign-in (in Azure Cloud Shell it is automatic; on a workstation a browser window opens).' -f $(if ($signInWhy) { ': ' + $signInWhy } else { '' })) -ForegroundColor Red
             $code = 3; break
         }
+        # also without -ViaSupportApp: a sign-in that turns out to be the Support app's (an open support session, a hand-over)
+        $isSup = ($who.PSObject.Properties['SignInMethod'] -and "$($who.SignInMethod)" -eq 'Support') -or ("$SupportAppId".Trim() -and "$($who.Account)".Trim() -ieq "$SupportAppId".Trim())
+        if ($isSup -and -not $supOpen) { Write-Host $supNo -ForegroundColor Red; $code = 3; break }
         $tid = if ("$TenantId".Trim()) { "$TenantId".Trim() } else { "$($who.TenantId)".Trim() }
         if ($tid -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { Write-Host 'The tenant is not known: give -TenantId (the tenant id, a GUID). Nothing was downloaded or installed.' -ForegroundColor Red; $code = 3; break }
         if ("$($who.Account)".Trim()) { Write-Host ('  signed in as {0} (tenant {1})' -f "$($who.Account)".Trim(), $tid) }

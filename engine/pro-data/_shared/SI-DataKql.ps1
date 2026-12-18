@@ -174,6 +174,15 @@ $part
 "@
 }
 
+function Get-SIDataWindowKql {
+    <# PURE. The time window of a read of the identity tables: the last -LookbackDays days. -WindowEnd: the window as two fixed
+       times instead of ago() -- every part of one read, and every read of one load, then sees the same window. #>
+    param([int]$LookbackDays = 8, [AllowNull()][Nullable[datetime]]$WindowEnd = $null)
+    if ($null -eq $WindowEnd) { return ('TimeGenerated > ago({0}d)' -f $LookbackDays) }
+    $e = ([datetime]$WindowEnd).ToUniversalTime()
+    'TimeGenerated > {0} and TimeGenerated <= {1}' -f (ConvertTo-SIDataKqlTime -Time $e.AddDays(-$LookbackDays)), (ConvertTo-SIDataKqlTime -Time $e)
+}
+
 function Get-SIDataProfileKql {
     <#
         PURE. Each v3 asset's NEWEST profile row in the window (name, tier, when it was last profiled, and WHO SET
@@ -183,14 +192,15 @@ function Get-SIDataProfileKql {
         The attribution columns go through column_ifexists: a table written before a profiler recorded them reads
         them as empty, and an empty source is shown as "not recorded", never invented.
     #>
-    param([Parameter(Mandatory)][string]$TableName, [int]$LookbackDays = 8,
+    param([Parameter(Mandatory)][string]$TableName, [int]$LookbackDays = 8, [AllowNull()][Nullable[datetime]]$WindowEnd = $null,
           # #533: also each asset's AccountEnabled on its newest row (the identity column, else an endpoint row's Entra
           # device state in Properties.collect.entra) -- '' = not said. For the connectors that leave disabled assets out.
           [switch]$WithAccountEnabled)
+    $window = Get-SIDataWindowKql -LookbackDays $LookbackDays -WindowEnd $WindowEnd
     if ($WithAccountEnabled) {
         return @"
 $TableName
-| where TimeGenerated > ago($($LookbackDays)d)
+| where $window
 | extend SI_AssetId = tostring(column_ifexists("SI_AssetId", ""))
 | where isnotempty(SI_AssetId)
 | extend _en = tostring(column_ifexists("AccountEnabled", ""))
@@ -203,7 +213,7 @@ $TableName
     }
     @"
 $TableName
-| where TimeGenerated > ago($($LookbackDays)d)
+| where $window
 | extend SI_AssetId = tostring(column_ifexists("SI_AssetId", ""))
 | where isnotempty(SI_AssetId)
 | project SI_AssetId, SI_AssetName = tostring(column_ifexists("SI_AssetName", "")), Tier = toint(tostring(column_ifexists("Tier", ""))), CollectionTime,
@@ -218,9 +228,10 @@ function Get-SIDataObjectMapKql {
         PURE. The newest correlation map: per SI_AssetId its SI_CorrelationId, whether that id is the ledger's
         (durable) or derived (provisional), and every identifier of the member.
     #>
-    param([int]$LookbackDays = 8)
+    param([int]$LookbackDays = 8, [AllowNull()][Nullable[datetime]]$WindowEnd = $null)
+    $window = Get-SIDataWindowKql -LookbackDays $LookbackDays -WindowEnd $WindowEnd
     @"
-let src = SI_ObjectMap_CL | where TimeGenerated > ago($($LookbackDays)d);
+let src = SI_ObjectMap_CL | where $window;
 let snap = toscalar(src | summarize max(CollectionTime));
 src
 | where CollectionTime == snap
@@ -247,10 +258,11 @@ function Get-SIDataEvidenceProfileKql {
         A separate read from Get-SIDataProfileKql on purpose: that one is shared with the SQL CMDB connector, and the
         evidence must never change what it reads.
     #>
-    param([Parameter(Mandatory)][string]$TableName, [int]$LookbackDays = 8)
+    param([Parameter(Mandatory)][string]$TableName, [int]$LookbackDays = 8, [AllowNull()][Nullable[datetime]]$WindowEnd = $null)
+    $window = Get-SIDataWindowKql -LookbackDays $LookbackDays -WindowEnd $WindowEnd
     @"
 $TableName
-| where TimeGenerated > ago($($LookbackDays)d)
+| where $window
 | extend SI_AssetId = tostring(column_ifexists("SI_AssetId", ""))
 | where isnotempty(SI_AssetId)
 | project SI_AssetId, CollectionTime,

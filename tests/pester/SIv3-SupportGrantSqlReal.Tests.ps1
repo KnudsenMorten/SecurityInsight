@@ -98,6 +98,13 @@ Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Ski
 
     It 'the setup ran (database, roles, users, every admin step)' { $script:SetupError | Should -BeNullOrEmpty }
 
+    It 'the consent script takes a missing right of the engine on the claim as a note, never as its own failure (a signed open works without it)' {
+        $src = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'setup/Grant-SISupportAccess.ps1'))
+        $rx = [regex]::Match($src, "-notmatch '(\^the engine [^']+)'").Groups[1].Value; $rx | Should -Not -BeNullOrEmpty
+        'the engine (si_engine) may not run cfg.SupportChangeClaim -- the claim of a signed support request is not in place' | Should -Match $rx
+        'the engine (si_engine) may EXECUTE 2 of 4 support grant procedures' | Should -Match $rx
+        'the Support app has no user' | Should -Not -Match $rx
+    }
     It 'the admin steps read back: tables, 4 procedures of this release, signed (2099, key removed), signer in db_owner, the read-only role, the consent, the engine may EXECUTE' {
         $st = ConvertFrom-SISupportGrantState -Row (@(& $script:A (Get-SISupportGrantStateSql -ClientId $script:App) @{} 'rows')[0])
         ($st.Lines -join '; ') | Should -BeNullOrEmpty

@@ -36,6 +36,18 @@ try {
     Write-Host 'SUPPORT-GRANT action=none level=none until=none result=failed'
     exit 2
 }
+# SUPPORT-CHANGE-SIGNED-1 (#1667): Invardia's shared helper (vendored byte for byte) pins the support-change key and checks the
+# signature. Not loaded = no key pinned: every signed open is refused 'keyid' -- a close still works (it only removes access).
+try { . (Join-Path $siRoot 'engine/_shared/vendor/support-query/SupportQuery.ps1') }
+catch { & $say 'WARN' ('the signature helper could not be loaded ({0}) -- every support-session open is refused until it loads' -f $_.Exception.Message) }
+if (Get-Command -Name Get-SupportQueryPinnedKey -ErrorAction SilentlyContinue) {
+    try { $pk = Get-SupportQueryPinnedKey; if ($pk.KeyFileProblem) { & $say 'WARN' ('the pinned support keys are not usable ({0}) -- every support-session open is refused' -f $pk.KeyFileProblem) } } catch { }
+}
+try { $null = Get-Command -Name Test-SISupportGrantGate -ErrorAction Stop } catch {
+    & $say 'WARN' ('the support grant could not be loaded ({0})' -f $_.Exception.Message)
+    Write-Host 'SUPPORT-GRANT action=none level=none until=none result=failed'
+    exit 2
+}
 
 $nowUtc = [datetime]::UtcNow
 $dbs = [ordered]@{}
@@ -79,7 +91,17 @@ $report = {
     } catch { & $say 'INFO' ('support access: the extra heartbeat was not started ({0}) -- the next half-hourly heartbeat carries the change' -f $_.Exception.Message) }
 }
 
-$r = Invoke-SISupportGrantJob -Databases $dbs -Receive $receive -Remove $remove -NowUtc $nowUtc -Say $say -Report $report
+# owner 2026-12-16 (SUPPORT-CHANGE-SIGNED-1): a support CHANGE request -- checked here and handed over to the updater
+# (SI-SupportAccessAddIntake.ps1); the Pro database is the first one
+$change = $null
+if (Get-Command -Name Invoke-SISupportAccessAddIntake -ErrorAction SilentlyContinue) {
+    $change = { param($Message, $Change) Invoke-SISupportAccessAddIntake -Message $Message -Change $Change -Invoke (@($dbs.Values)[0]) -NowUtc ([datetime]::UtcNow) -Say $say }
+}
+$r = Invoke-SISupportGrantJob -Databases $dbs -Receive $receive -Remove $remove -NowUtc $nowUtc -Say $say -Report $report -Change $change
+# one SUPPORT-CHANGE line per change request (the line Invardia reads for it)
+foreach ($l in @($r.ChangeLines)) { if ($l) { Write-Host $l } }
 # THE line Invardia reads (ARM may not report the exit code) -- none for an empty queue (#1154: no request to answer)
+# SUPPORT-CHANGE-SIGNED-1: the answer to each signed request by its requestId (the sender matches its own), then THE line
+foreach ($rl in @($r.RequestLines)) { if ($rl) { Write-Host $rl } }
 if ($r.Line) { Write-Host $r.Line }
 exit $r.ExitCode

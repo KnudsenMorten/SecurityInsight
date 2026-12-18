@@ -472,7 +472,7 @@ function ConvertTo-SITelemetryWire {
 # the fields a record carries that Invardia may refuse; a refused record goes again ONCE without them (#657 release fields,
 # #709 report causes and the capability probe; #718 the hourly heartbeat's collection state and pipeline progress; #719 the
 # hourly heartbeat's eight further fields, SI-HeartbeatFields.ps1)
-function Get-SITelemetryOptionalFields { @('wave', 'releaseMode', 'components', 'evidence', 'Reports', 'Capabilities', 'CiColumns', 'Licences', 'Collections', 'runProgress',
+function Get-SITelemetryOptionalFields { @('wave', 'releaseMode', 'components', 'evidence', 'Reports', 'Capabilities', 'CiColumns', 'Licences', 'Collections', 'RunProgress',
                                           'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'DataOut', 'supportSqlAccess', 'build',
                                           # #1065 (3.0.30): in Invardia's closed list and taken leniently -- here only so a refusal never costs the record
                                           'setupSteps',
@@ -491,7 +491,9 @@ function Get-SITelemetryOptionalFields { @('wave', 'releaseMode', 'components', 
                                           # OPEN-04: the shared any-product SignedRequests (PIM's shape + SI's soft adoptedUtc / waitingSince) -- behind its own switch
                                           'SignedRequests',
                                           # framework HEARTBEAT-FIELDS (2026-12-07): the last day of the grace period -- behind SI_Uplink_SendLicenceWords
-                                          'GraceUntil') }
+                                          'GraceUntil',
+                                          # 3.1.97 (framework HEARTBEAT-FIELDS v14): the install's own resource group -- live at Invardia; here only so a refusal never costs the record
+                                          'ResourceGroup') }
 
 # framework HEARTBEAT-FIELDS (2026-12-07): the two LicenceState words added to the closed list. A validator without them
 # refuses the WHOLE record, so a record carrying one that is not taken goes again ONCE with 'none' (Send-SITelemetryRecordWithFallback)
@@ -692,7 +694,7 @@ function Send-SITelemetryRecordWithFallback {
     if ($newWord) { $Record.LicenceState = 'none' }
     $r2 = & $Transport $Record $Context.Endpoint $Context.AccessCode $TimeoutSec
     if ("$($r2.Status)" -ne 'ok') { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }
-    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'runProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests', 'ScopedDirectory', 'GraceUntil') }).Count) {
+    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests', 'ScopedDirectory', 'GraceUntil') }).Count) {
         if (-not $global:SI_UplinkCausesWarned) { $global:SI_UplinkCausesWarned = $true; Write-SIUplinkDiag ("Invardia did not take the Invardia support link's report with the report causes / capability fields ({0}) -- it was sent without them" -f (ConvertTo-AitUplinkRedacted -Text $first)) }
     }
     if (-not $hadRelease) { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }
@@ -1702,7 +1704,9 @@ function Send-SITelemetryRunEnd {
                             $gsSteps = ConvertTo-SISetupGetStarted -Steps @(Get-SISetupSteps -StateRows @(Read-SISetupStepRows -Invoke $obInvoke) -NowUtc $nowUtc) -Catalog $cat
                         } catch { $gsSteps = $null }
                     }
-                    $setup = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $nowUtc -Permissions $permSet -GetStarted $gsSteps
+                    # 3.1.97 (framework HEARTBEAT-FIELDS v14): the install's own resource group, when the heartbeat's scope reader is loaded
+                    $rgName = ''; try { if (Get-Command -Name Get-SIHeartbeatArmScope -ErrorAction SilentlyContinue) { $rgName = [string](Get-SIHeartbeatArmScope).Rg } } catch { $rgName = '' }
+                    $setup = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $nowUtc -Permissions $permSet -GetStarted $gsSteps -ResourceGroup $rgName
                     if ($setup) { $queue.Add($setup) }
                     # 'all' (the default) refused by Invardia goes again ONCE with only the minimum list (below)
                     if ($setup -and $scope -eq 'all') { $setupMinimum = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope 'minimum' -Now $nowUtc }

@@ -49,8 +49,8 @@ if (-not (Get-Command -Name Resolve-SIGuardLimit -ErrorAction SilentlyContinue))
     if ([System.IO.File]::Exists($sgs)) { . $sgs }
 }
 function Get-SIAssetPropertiesChangeGuardPercent {
-    <# SI_AssetProperties_ChangeGuardPercent (default 10, at least 1) -- halved for 24 hours after a release that changed
-       engine code (CR4, Resolve-SIGuardLimit; -Configured leaves the stricter period out: the configured value as such). #>
+    <# SI_AssetProperties_ChangeGuardPercent (default 10, at least 1) -- the configured value always (GUARD-STRICT v2: the
+       stricter period only adds a warning at half of it, Resolve-SIGuardLimit remembers it; -Configured skips that). #>
     param([System.Collections.IDictionary]$Globals, [switch]$Configured)
     $c = Get-SIAssetPropertiesIntSetting -Name 'SI_AssetProperties_ChangeGuardPercent' -Default 10 -Min 1 -Globals $Globals
     if ($Configured -or -not (Get-Command -Name Resolve-SIGuardLimit -ErrorAction SilentlyContinue)) { return $c }
@@ -310,6 +310,10 @@ function Resolve-SIAssetPropertiesGuard {
     param([AllowEmptyCollection()][object[]]$Verdicts = @(), $Store, [Parameter(Mandatory)][string]$RunId, [switch]$DryRun, [scriptblock]$Log, [string]$Engine = '')
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     foreach ($v in @($Verdicts)) {
+        # GUARD-STRICT v2: in the stricter period a change of half the configured limit or more is a warning, never a hold
+        if ($null -ne $v -and -not [bool]$v.Trip -and -not [bool]$v.Baseline -and -not $DryRun -and (Get-Command -Name Test-SIGuardStrictReach -ErrorAction SilentlyContinue)) {
+            $null = Test-SIGuardStrictReach -GuardId $script:SIAssetPropertiesGuardId -Name 'changePercent' -Measured $v.ChangePercent -Subject ([string]$v.SourceSystem) -Engine $Engine -Log $Log
+        }
         if ($null -eq $v -or $null -eq $Store) { continue }
         $conn = Get-SIAssetPropertiesReleaseConnector -SourceSystem ([string]$v.SourceSystem) -Engine $Engine
         # #448 ONLY CURRENT HOLDS: a run back within the limit ends every older hold of this source (closed, audited)

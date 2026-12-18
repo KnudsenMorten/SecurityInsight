@@ -47,6 +47,8 @@
 .PARAMETER Hosting
     Where SecurityInsight runs: container (Azure Container Apps jobs; the only choice).
 .PARAMETER ViaSupportApp
+    NOT AVAILABLE in this release (refused): the Invardia Support app never administers the database, so it cannot run an
+    install or an install again. Run it signed in as a person. What it was:
     Invardia staff only: the same install, run inside a Connect-InvardiaSupport session for this tenant -- it signs in with
     the session (no browser, no person), so the web app's administrators come from -WebAppAdmins. Refused outside such a
     session or for another tenant.
@@ -320,6 +322,10 @@ if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) {
 $proSteps = Join-SIProPartPath -Root $siRoot -Name 'install.pro'
 if (Test-Path -LiteralPath $proSteps) { . $proSteps }
 
+# SQLADMIN-SUPPORT-NEVER-1 (3.1.99): -ViaSupportApp is refused, for a new install and for one that is there -- before anything is read
+if ($ViaSupportApp -and -not ((Get-Module -Name Pester) -and $Seams -and $Seams['SupportAppInstall'])) {
+    Write-Host 'SecurityInsight cannot be installed as the Invardia Support app, because the database steps need rights the Support app never gets. Run it signed in as a person who has the rights at the customer (Owner of the subscription), without -ViaSupportApp. This opens again when the install does its database steps through its own job. Nothing was created or changed.' -ForegroundColor Red; exit 3
+}
 if ($ViaSupportApp) {
     $supState = Get-Variable -Scope Global -Name InvardiaSupportState -ValueOnly -ErrorAction Ignore
     if (-not $supState) { Write-Host 'With -ViaSupportApp, run the install inside a Connect-InvardiaSupport session for this tenant.' -ForegroundColor Red; exit 3 }

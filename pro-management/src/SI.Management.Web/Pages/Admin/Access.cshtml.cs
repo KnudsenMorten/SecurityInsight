@@ -152,6 +152,9 @@ public sealed class AccessModel : PageModel
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the Entra role holders could not be read"); }
         People = rows.OrderByDescending(r => RoleDefinitions.RankOf(r.Assignment.Role)).ThenBy(r => r.Assignment.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+        // owner 2026-12-16: who Invardia Support added or raised (the journal the updater alone writes) -- the "Support" mark
+        try { if (TableExists) SupportAdds = await _store.SupportAddsAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the support additions could not be read"); }
         // #1659: each person's sign-in name (UPN), from SecurityInsight's own names -- one read for the whole table
         try { SignInNames = await _names.SignInNamesAsync(People.Select(p => p.Assignment.PrincipalId).ToList(), ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the sign-in names could not be read"); }
@@ -159,6 +162,15 @@ public sealed class AccessModel : PageModel
         if (Editing is null && Edit is not null && People.FirstOrDefault(p => p.FromEntraOnly && string.Equals(p.Assignment.PrincipalId, Edit, StringComparison.OrdinalIgnoreCase)) is { } e)
         { Editing = e.Assignment; EditingIsNew = true; }
     }
+
+    /// Owner 2026-12-16: the rows whose newest change Invardia Support made (a signed support change request), by object id.
+    public IReadOnlyDictionary<string, SupportAdd> SupportAdds { get; private set; } = new Dictionary<string, SupportAdd>(StringComparer.OrdinalIgnoreCase);
+
+    /// Owner 2026-12-16: the "Support" mark's text for a row -- the ticket, the reason, who at Invardia asked and when; null = none.
+    public string? SupportMark(AccessAssignment a) =>
+        SupportAdds.TryGetValue(a.PrincipalId, out var s)
+            ? $"Added by Invardia Support -- ticket {s.Ticket}; asked by {s.RequestedBy}" + (s.AtUtc is { } t ? $" at {t:yyyy-MM-dd HH:mm} UTC" : "") + $"; reason: {s.Reason}"
+            : null;
 
     /// #1659: the sign-in names SecurityInsight's engine read, by object id (absent = not read yet).
     public IReadOnlyDictionary<string, DirectorySignInName> SignInNames { get; private set; } = new Dictionary<string, DirectorySignInName>(StringComparer.OrdinalIgnoreCase);

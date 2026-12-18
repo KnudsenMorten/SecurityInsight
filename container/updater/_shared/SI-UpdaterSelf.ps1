@@ -18,7 +18,8 @@
     archive when the registry does not have it yet). SI_UPDATER_SELF_UPDATE = 0 switches the step off (visible in every run).
 
     What is recorded on the job (tags, a merge: no new job revision): si-updater-image (the tag it now runs),
-    si-updater-previous (the tag it ran before -- the image to point it back at by hand if the new one cannot start),
+    si-updater-previous (the tag it ran before, for the record: the clean-up of old images keeps only what runs, so that image may be
+    gone from the registry -- build it again from its release before the job is pointed back at it by hand),
     si-updater-pending (empty when nothing is owed).
 #>
 
@@ -123,7 +124,22 @@ function Invoke-SIUpdaterSelfRoll {
     $target = '{0}/si-updater:{1}' -f $LoginServer, $Tag
     $prevTag = if ($CurrentImage) { ($CurrentImage -split ':')[-1] } else { '' }
     $res = { param($a, $why) [pscustomobject]@{ Action = $a; Image = $target; Previous = $CurrentImage; Reason = $why } }
+    # the version this image is built from (v<version>-<commit>): the job's invardia-code-version, in the same write as the image
+    $code = if ($Tag -match '^v(\d+(?:\.\d+){2,3})-([0-9a-f]{1,12}|build)$') { $Matches[1] } else { '' }
+    $mark = @{}; if ($code) { $mark.CodeVersion = $code }
     try {
+        # Invardia's shared image update put Microsoft's newest base under THIS version already: that image stays (nothing older is
+        # put back), and nothing is owed any more
+        if ($code -and -not $Disabled -and $CurrentImage -match '/si-updater@sha256:[0-9a-f]{64}$' -and (Get-Command -Name Get-SIUpdaterSharedImage -ErrorAction SilentlyContinue)) {
+            $jobNow = Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/jobs/' + $JobName))
+            $st = Get-SIUpdaterSharedImage -Resource $jobNow -LoginServer $LoginServer -Repo 'si-updater' -CodeVersion $code
+            if ($st.Ok) {
+                $why = 'the updater runs {0} already, on the newer Microsoft base the security image update put in -- kept' -f $code
+                Write-UpdLog ("updater: {0}" -f $why)
+                if (Get-SIUpdaterJobMark -Job $jobNow -Name 'si-updater-pending') { $null = Save-SIUpdaterSelfRecord -ResourceId $JobId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-pending' = ''; 'invardia-updater-pending' = '' } }
+                return [pscustomobject]@{ Action = 'current'; Image = $CurrentImage; Previous = $CurrentImage; Reason = $why }
+            }
+        }
         $inReg = $false
         if (-not $Disabled -and $CurrentImage -ine $target) {
             $inReg = Test-SIUpdaterImageTag -LoginServer $LoginServer -Repo 'si-updater' -Tag $Tag
@@ -144,21 +160,23 @@ function Invoke-SIUpdaterSelfRoll {
             try {
                 # one read-modify-write ARM PATCH of the job's template (#521: was `az containerapp job update --image`)
                 # and its size: at least 4 CPU / 8 GiB (owner 2026-10-10: the image build ran out of memory on 0.5 / 1 GiB)
-                Set-SIUpdaterImage -Kind jobs -Name $JobName -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Image $target -MinCpu 4 -MinMemoryGi 8
+                Set-SIUpdaterImage -Kind jobs -Name $JobName -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Image $target -MinCpu 4 -MinMemoryGi 8 @mark
                 $ok = $true; break
             } catch { $err = $_.Exception.Message; if ($err -notmatch '(?i)OperationInProgress|active provisioning operation|in progress|\b409\b') { break } }
         }
         # read back: the job must now carry the image (an update that reported a failure but landed counts as landed)
-        $now = ''
-        try { $now = [string](Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/jobs/' + $JobName))).properties.template.containers[0].image } catch { $now = '' }
+        $now = ''; $back = $null
+        try { $back = Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/jobs/' + $JobName)); $now = [string]$back.properties.template.containers[0].image } catch { $now = '' }
         if ($now -ine $target) { throw $(if ($err) { "the updater job could not be pointed at {0}: {1}" -f $Tag, $err } else { "the updater job reads back '{0}', expected {1}" -f $now, $Tag }) }
-        $null = Save-SIUpdaterSelfRecord -ResourceId $JobId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-image' = $Tag; 'si-updater-previous' = $prevTag; 'si-updater-pending' = '' }
+        # the version mark went in the same write: one that does not read back is said (the shared image update rebuilds the code it names)
+        if ($code -and (Get-SIUpdaterJobMark -Job $back -Name 'invardia-code-version') -cne $code) { throw ("the updater job runs {0}, but its version mark (invardia-code-version) does not read back as {1}" -f $Tag, $code) }
+        $null = Save-SIUpdaterSelfRecord -ResourceId $JobId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-image' = $Tag; 'si-updater-previous' = $prevTag; 'si-updater-pending' = ''; 'invardia-updater-pending' = '' }
         $why = "the updater moves to {0} from its next run (this run finishes on {1})" -f $Tag, $(if ($prevTag) { $prevTag } else { 'its current image' })
         Write-UpdLog ("updater: {0}" -f $why)
         return (& $res 'rolled' $why)
     } catch {
         $msg = $_.Exception.Message
-        $null = Save-SIUpdaterSelfRecord -ResourceId $JobId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-pending' = $Tag }
+        $null = Save-SIUpdaterSelfRecord -ResourceId $JobId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-pending' = $Tag; 'invardia-updater-pending' = $target }
         $why = "{0} -- SecurityInsight IS updated; the updater keeps {1} and tries again on its next run" -f $msg, $(if ($prevTag) { $prevTag } else { 'its current image' })
         Write-UpdLog ("NOTE: updater: {0}" -f $why)
         return (& $res 'failed' $why)

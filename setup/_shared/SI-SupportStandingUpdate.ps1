@@ -168,13 +168,18 @@ function Resolve-SISupportStandingState {
           # 3.1.82 review A4/B4: whether the Support app's PIM-for-Groups hold (assignments, eligibilities, pending requests) was
           # READ. The update reads the owners only (it holds no PIM read) -- then the verdict is NEVER 'ok' / "No standing admin":
           # it says the PIM part was not read (hold 'owners-ok, pim-unread'); the Support-app step reads it
-          [AllowNull()][object]$PimRead = $true)
+          [AllowNull()][object]$PimRead = $true,
+          # 3.1.99 (SQLADMIN-SUPPORT-NEVER-1 point 5): the Support app ITSELF the server's Entra administrator; what it holds through PIM
+          # for Groups where that could be read (Get-SISupportGroupStanding's lines)
+          [bool]$ServerAdmin = $false, [AllowEmptyCollection()][string[]]$PimStanding = @())
     $n = Get-SISupportStandingNames
     $lines = New-Object System.Collections.Generic.List[string]
     $db = if ($Job) { [string]$Job.State } else { 'unknown' }
-    $grp = if ($Member -eq $true -or $Owner -eq $true) { 'member' } elseif ($Member -eq $false -and $Owner -eq $false) { 'not-member' } else { 'unknown' }
+    $grp = if ($Member -eq $true -or $Owner -eq $true -or $ServerAdmin -or @($PimStanding).Count) { 'member' } elseif ($Member -eq $false -and $Owner -eq $false) { 'not-member' } else { 'unknown' }
     if ($Owner -eq $true) { $lines.Add(('support standing access: the Invardia Support app is a direct OWNER of {0} -- it could add itself back. The update may not change that group (least privilege) -- Invardia support removes the ownership in the install''s Support session: {1} -ResourceGroup {2} (plan first, then -Apply)' -f $GroupName, $n.Step, $ResourceGroup)) }
-    elseif ($null -eq $Owner) { $lines.Add('support standing access: the SQL admin group''s owners could not be read -- checked again at the next update (never read as "not an owner")') }
+    if ($ServerAdmin) { $lines.Add(('support standing access: the Invardia Support app ITSELF is the database server''s Entra administrator -- an install that was stopped left it there. Run setup\Set-SISqlAdminGroup.ps1 signed in as a person, naming the members: the admin group is the administrator again')) }
+    foreach ($x in @($PimStanding)) { $lines.Add(('support standing access: {0} -- Invardia support removes it in the install''s Support session (Remove-SISupportStandingAccess -ResourceGroup {1})' -f $x, $ResourceGroup)) }
+    if ($null -eq $Owner -and -not $ServerAdmin) { $lines.Add('support standing access: the SQL admin group''s owners could not be read -- checked again at the next update (never read as "not an owner")') }
     $state = if ($db -eq 'off' -and $grp -eq 'not-member') { 'ok' } elseif ($db -eq 'kept' -or $grp -eq 'member') { 'missing' } else { 'unknown' }
     $hold = ''
     if ($state -eq 'ok' -and $PimRead -ne $true) {
@@ -186,7 +191,7 @@ function Resolve-SISupportStandingState {
         'kept'  { $lines.Add(('support standing access: db_owner KEPT where the just-in-time path does not read back yet ({0}) -- it is put in place by the database setup job''s support run, or the support grant install step (Install-SISupportGrantProcedure) in a Support session; the next update takes db_owner off once it reads back' -f $(if ($Job.Why) { $Job.Why } else { 'no reason recorded' }))) }
         default { $lines.Add('support standing access: the database setup job recorded no standing-off result for this run -- checked again at the next update') }
     }
-    if ($grp -eq 'member') {
+    if ($Member -eq $true -or $Owner -eq $true) {
         $lines.Add(('support standing access: the Invardia Support app is still a STANDING member of {0}. The update may not remove a member of that role-assignable group (least privilege) -- Invardia support removes it in the install''s Support session: {1} -ResourceGroup {2} (plan first, then -Apply; it refuses unless the group stays the server''s Entra admin with another member){3}' -f $GroupName, $n.Step, $ResourceGroup, $(if ($db -ne 'off') { '. It runs after db_owner is off.' } else { '' })))
     } elseif ($grp -eq 'unknown') { $lines.Add('support standing access: the Invardia Support app''s membership of the SQL admin group could not be read -- checked again at the next update') }
     $detail = switch ($state) {
@@ -270,7 +275,9 @@ function Invoke-SISupportStandingCheck {
         read, nothing written); a verdict of 'unknown' never replaces a state row that is already there.
     #>
     param([Parameter(Mandatory)]$Store, [scriptblock]$Graph, [Parameter(Mandatory)][string]$ClientId, [string]$Run = '', [AllowEmptyString()][string]$GroupId = '',
-          [string]$GroupName = 'the SQL admin group', [string]$ResourceGroup = '<resource group>', [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Recheck)
+          [string]$GroupName = 'the SQL admin group', [string]$ResourceGroup = '<resource group>', [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Recheck,
+          # 3.1.99: the sid the server names as its Entra administrator ('' = not read): the Support app itself there is standing admin
+          [AllowEmptyString()][string]$ServerAdminSid = '')
     $n = Get-SISupportStandingNames
     $val = { param($r, $k) if ($null -eq $r) { '' } elseif ($r -is [System.Collections.IDictionary]) { [string]$r[$k] } elseif ($r -is [System.Data.DataRow]) { $x = $r[$k]; if ($x -is [System.DBNull]) { '' } else { [string]$x } } elseif ($r.PSObject.Properties[$k]) { [string]$r.$k } else { '' } }
     try {
@@ -288,9 +295,9 @@ function Invoke-SISupportStandingCheck {
             if ($job -and $Run -and $job.Run -ne $Run) { $job = $null }   # a row of another run is never taken
         }
         $member = if ($Graph) { Test-SISupportStandingMember -Graph $Graph -ClientId $ClientId -GroupId $GroupId } else { $null }
-        # SUPPORT-SQL-JIT-1 (3.1.82): the group's direct owners (the update reads them; the PIM-for-Groups part needs a read the
-        # update does not hold -- the Support-app step reads and removes it)
-        $owner = $null
+        # SUPPORT-SQL-JIT-1 (3.1.82): the group's direct owners. 3.1.99: the PIM-for-Groups part is ASKED too (read only); the update
+        # holds no right for it at most installs -- then Graph refuses, and that is said as not read, never as nothing held
+        $owner = $null; $pimRead = $false; $pimStanding = @(); $spId0 = ''
         if ($Graph -and "$GroupId".Trim() -and (Get-Command -Name Get-SISupportGroupStanding -ErrorAction SilentlyContinue)) {
             try {
                 $r = & $Graph 'GET' ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id" -f ([guid]$ClientId).ToString()) $null
@@ -298,12 +305,15 @@ function Invoke-SISupportStandingCheck {
                 if (-not $sp0) { $owner = $false }
                 else {
                     $spId0 = if ($sp0 -is [System.Collections.IDictionary]) { [string]$sp0['id'] } else { [string]$sp0.id }
-                    $gs = Get-SISupportGroupStanding -Graph $Graph -GroupId $GroupId -SpId $spId0 -OwnersOnly
-                    $owner = if ($gs.Known) { [bool]$gs.Owner } else { $null }
+                    $gs = Get-SISupportGroupStanding -Graph $Graph -GroupId $GroupId -SpId $spId0 -NowUtc $NowUtc
+                    $owner = $gs.Owner   # ($null = the owners were not read)
+                    $pimRead = -not @($gs.Unread | Where-Object { $_ -match '^PIM for Groups' }).Count
+                    $pimStanding = @($gs.Standing | Where-Object { $_.Kind -ne 'owner' } | ForEach-Object { 'the Invardia Support app holds a PIM-for-Groups {0} as {1} of {2}' -f $_.Kind, $_.AccessId, $GroupName })
                 }
             } catch { $owner = $null }
         } elseif (-not $Graph -or -not "$GroupId".Trim()) { $owner = $null }
-        $v = Resolve-SISupportStandingState -Job $job -Member $member -Owner $owner -PimRead $false -Prior (& $val $row 'Cutover') -GroupName $GroupName -ResourceGroup $ResourceGroup
+        $serverAdmin = [bool]("$ServerAdminSid".Trim() -and ("$ServerAdminSid".Trim() -ieq ([guid]$ClientId).ToString() -or ($spId0 -and "$ServerAdminSid".Trim() -ieq $spId0)))
+        $v = Resolve-SISupportStandingState -Job $job -Member $member -Owner $owner -PimRead $pimRead -PimStanding $pimStanding -ServerAdmin $serverAdmin -Prior (& $val $row 'Cutover') -GroupName $GroupName -ResourceGroup $ResourceGroup
         if ($pre.Count) { $v.Lines = @($pre.ToArray()) + @($v.Lines) }
         $written = New-Object System.Collections.Generic.List[string]
         # 3.1.82 review: the update's partial read (owners + membership, no PIM read) never says ok. A row the Support-app step

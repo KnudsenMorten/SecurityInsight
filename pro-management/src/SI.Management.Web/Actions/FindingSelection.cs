@@ -152,8 +152,8 @@ public sealed class FindingSelectionResolver
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "exemption settings"); return ExemptionSettings.Values.Defaults.BulkMax; }
     }
 
-    /// SIWeb_Exemption_BulkMax (the #264 guard of every "all matching") -- halved for 24 hours after a release that changed
-    /// engine code (CR4, GuardModeRules: the configured value x 0.5, at least 1).
+    /// SIWeb_Exemption_BulkMax (the #264 guard of every "all matching") -- the configured value, also in the stricter period
+    /// after an engine release (GUARD-STRICT v2: GuardModeRules.Effective never halves a limit).
     public async Task<int> BulkMaxAsync(CancellationToken ct)
     {
         var configured = await ConfiguredBulkMaxAsync(ct);

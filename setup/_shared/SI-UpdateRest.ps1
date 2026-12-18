@@ -240,11 +240,13 @@ function New-SITemplateImagePatchBody {
         default imageType and the read-only ephemeralStorage are left out (the live 400 of 2026-10-06). Returns the JSON text.
         -MinCpu / -MinMemoryGi (both or neither): the first container is RAISED to at least that size; a bigger one is kept.
     #>
-    param([Parameter(Mandatory)]$Resource, [Parameter(Mandatory)][string]$Image, [double]$MinCpu = 0, [double]$MinMemoryGi = 0)
+    # -CodeVersion (given at all): the SecurityInsight version -Image was built from -- the resource's tags go in the SAME write
+    # (every tag as read, with invardia-image / invardia-code-version = this image's; Get-SIImageMarkTags). Not given = no tag sent.
+    param([Parameter(Mandatory)]$Resource, [Parameter(Mandatory)][string]$Image, [double]$MinCpu = 0, [double]$MinMemoryGi = 0, [AllowEmptyString()][string]$CodeVersion)
     $tpl = ConvertTo-Json -InputObject $Resource.properties.template -Depth 60 | ConvertFrom-Json
     $first = @($tpl.containers | Where-Object { $_ }) | Select-Object -First 1
     if (-not $first) { throw 'the resource has no container to point at the image' }
-    $first.image = $Image
+    $first.image = $Image; Update-SIContainerImageDigestEnv -Container $first
     if ($MinCpu -gt 0 -and $MinMemoryGi -gt 0) {
         $inv = [Globalization.CultureInfo]::InvariantCulture
         $cpuNow = 0.0; $memNow = 0.0
@@ -265,5 +267,152 @@ function New-SITemplateImagePatchBody {
         if ($c.PSObject.Properties['imageType'] -and ([string]$c.imageType -in '', 'ContainerImage')) { $c.PSObject.Properties.Remove('imageType') }
         if ($c.PSObject.Properties['resources'] -and $c.resources -and $c.resources.PSObject.Properties['ephemeralStorage']) { $c.resources.PSObject.Properties.Remove('ephemeralStorage') }
     }
-    ConvertTo-Json -InputObject ([ordered]@{ properties = [ordered]@{ template = $tpl } }) -Depth 60 -Compress
+    $out = [ordered]@{}
+    if ($PSBoundParameters.ContainsKey('CodeVersion')) { $out.tags = Get-SIImageMarkTags -Tags $(if ($Resource.PSObject.Properties['tags']) { $Resource.tags } else { $null }) -Image $Image -CodeVersion $CodeVersion }
+    $out.properties = [ordered]@{ template = $tpl }
+    ConvertTo-Json -InputObject $out -Depth 60 -Compress
+}
+
+<# (3.1.94: here, beside the image writes, so every caller -- and every stripped test copy of the update path -- has it)
+    SecurityInsight -- IU_IMAGE_DIGEST ON EVERY IMAGE SECURITYINSIGHT WRITES (3.1.94; framework UPDATE-NOTICE-1 v3, Invardia's
+    shared image-update job 0.2.17, IMAGE-NO-VERSION-1 v3).
+
+    Invardia's shared image-update job (engine\_shared\vendor\image-update) sets the env var IU_IMAGE_DIGEST of a container to
+    the digest of the image it puts on, in the same write, and reads both back. SecurityInsight's OWN image writes (the code
+    roll, the image-only swap, the updater's moves of the web app, the MCP server and itself) keep the same env true, so a page
+    never reads a digest the container does not run:
+      * the image written is named by its digest (<registry>/<repo>@sha256:<64 hex>, optionally with a tag before the @) ->
+        IU_IMAGE_DIGEST = that digest: an entry already there is replaced IN PLACE, none = appended;
+      * the image is named by a tag only -> IU_IMAGE_DIGEST is REMOVED (SecurityInsight never guesses a digest for a tag);
+      * every other env entry stays exactly as read, in its order (a secretRef stays a secretRef); duplicates of
+        IU_IMAGE_DIGEST are reduced to the one entry.
+    PURE. PS 5.1 and 7. No module.
+#>
+
+function Get-SIImageDigestEnvName { 'IU_IMAGE_DIGEST' }
+
+function Get-SIImageRefDigest {
+    <# PURE. The digest an image reference is named by ('sha256:<64 hex>', lower case), '' when it is named by a tag only. #>
+    param([AllowNull()][AllowEmptyString()][string]$Image)
+    $m = [regex]::Match("$Image".Trim(), '@(sha256:[0-9a-fA-F]{64})$')
+    if ($m.Success) { $m.Groups[1].Value.ToLowerInvariant() } else { '' }
+}
+
+function Get-SIImageDigestEnvList {
+    <#
+        PURE. The env list of a container that runs -Image: -Env as read (PSCustomObjects or dictionaries), with IU_IMAGE_DIGEST
+        set to the image's digest (replaced in place, else appended) or removed when the image has no digest. Returns an array
+        (empty array when nothing is left).
+    #>
+    param([AllowNull()][object[]]$Env, [AllowNull()][AllowEmptyString()][string]$Image)
+    $name = Get-SIImageDigestEnvName
+    $digest = Get-SIImageRefDigest -Image $Image
+    $out = [System.Collections.Generic.List[object]]::new()
+    $placed = $false
+    foreach ($e in @($Env)) {
+        if ($null -eq $e) { continue }
+        $en = if ($e -is [System.Collections.IDictionary]) { [string]$e['name'] } else { [string]$e.name }
+        if ($en -ne $name) { $out.Add($e); continue }
+        if ($placed -or -not $digest) { continue }
+        $out.Add([pscustomobject][ordered]@{ name = $name; value = $digest }); $placed = $true
+    }
+    if ($digest -and -not $placed) { $out.Add([pscustomobject][ordered]@{ name = $name; value = $digest }) }
+    , $out.ToArray()
+}
+
+function Update-SIContainerImageDigestEnv {
+    <# PURE (it changes only -Container): the container's env made to match its image (Get-SIImageDigestEnvList). #>
+    param([Parameter(Mandatory)]$Container)
+    $list = Get-SIImageDigestEnvList -Env @($(if ($Container.PSObject.Properties['env']) { $Container.env } else { @() })) -Image ([string]$Container.image)
+    if ($Container.PSObject.Properties['env']) { $Container.env = $list }
+    elseif ($list.Count) { $Container | Add-Member -NotePropertyName env -NotePropertyValue $list }
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# THE MARKS OF AN IMAGE ON ITS RESOURCE (the names Invardia's shared image update reads): invardia-image = which SecurityInsight
+# image it is, invardia-code-version = the SecurityInsight version that image was built from. Written in the SAME write as the
+# image (New-SITemplateImagePatchBody / New-SIJobImagePatchBody -CodeVersion), per resource, with the version that resource got.
+# An image the shared update put on is named by its digest only -- then these marks, not a tag in the image name, say what it is.
+# ---------------------------------------------------------------------------------------------------------------------------
+function Get-SIImageMarkNames { [pscustomobject]@{ Image = 'invardia-image'; Code = 'invardia-code-version' } }
+
+function Get-SIImageRepository {
+    <# PURE. THE ONE way SecurityInsight reads the REPOSITORY of an image reference (lower case): a trailing @sha256:<64 hex> is
+       taken off FIRST, then a trailing :tag -- never the registry's :port (a ':' before the last '/' stays). repo, repo:tag,
+       repo@digest, repo:tag@digest and registry:port/repo:tag@digest all give the same repository. #>
+    param([AllowNull()][AllowEmptyString()][string]$Image)
+    ((("$Image").Trim() -replace '@sha256:[0-9a-fA-F]{64}$', '') -replace ':[^:/]+$', '').ToLowerInvariant()
+}
+
+function Get-SIImageMarkComponent {
+    <# PURE. The component of a SecurityInsight image reference by its repository (engine | updater | web | mcp), '' = not one of SI's. #>
+    param([AllowNull()][AllowEmptyString()][string]$Image)
+    $r = Get-SIImageRepository -Image $Image
+    switch -CaseSensitive ((($r -split '/')[-1]).ToLowerInvariant()) { 'si-orchestrator' { 'engine' } 'si-updater' { 'updater' } 'si-management' { 'web' } 'si-management-mcp' { 'mcp' } default { '' } }
+}
+
+function ConvertTo-SITagText {
+    <# PURE. A tag value as the text Azure holds: ConvertFrom-Json turns an ISO time into a DateTime -- it goes back as ISO UTC, never in a culture's format. #>
+    param([AllowNull()]$Value)
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.FFFFFFFZ', [Globalization.CultureInfo]::InvariantCulture) }
+    if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.FFFFFFFZ', [Globalization.CultureInfo]::InvariantCulture) }
+    [string]$Value
+}
+
+function Get-SIResourceTag {
+    <# PURE. One tag of an ARM resource as text, '' when it has none. #>
+    param([AllowNull()]$Resource, [Parameter(Mandatory)][string]$Name)
+    $t = $null
+    if ($Resource -is [System.Collections.IDictionary]) { $t = $Resource['tags'] } elseif ($null -ne $Resource -and $Resource.PSObject.Properties['tags']) { $t = $Resource.tags }
+    if ($null -eq $t) { return '' }
+    if ($t -is [System.Collections.IDictionary]) { if ($t.Contains($Name)) { return (ConvertTo-SITagText $t[$Name]) }; return '' }
+    if ($t.PSObject.Properties[$Name]) { return (ConvertTo-SITagText $t.$Name) }
+    ''
+}
+
+function Get-SIImageMarkTags {
+    <# PURE. Every tag of -Tags (as read) with the two marks for -Image: its component, and -CodeVersion ('' = the version is
+       not known: the mark is emptied, never left naming another image's version). A foreign image: the tags as they are. #>
+    param([AllowNull()]$Tags, [AllowNull()][AllowEmptyString()][string]$Image, [AllowNull()][AllowEmptyString()][string]$CodeVersion)
+    $o = [ordered]@{}
+    if ($Tags -is [System.Collections.IDictionary]) { foreach ($k in @($Tags.Keys)) { $o[[string]$k] = ConvertTo-SITagText $Tags[$k] } }
+    elseif ($null -ne $Tags) { foreach ($p in @($Tags.PSObject.Properties)) { $o[$p.Name] = ConvertTo-SITagText $p.Value } }
+    $comp = Get-SIImageMarkComponent -Image $Image
+    if ($comp) { $n = Get-SIImageMarkNames; $o[$n.Image] = $comp; $o[$n.Code] = "$CodeVersion".Trim() }
+    $o
+}
+
+function Set-SIBodyImageMarks {
+    <# PURE (it changes only -Body, a whole job about to be PUT): the marks of the image it names -- its tags invardia-image /
+       invardia-code-version (-CodeVersion, '' = left out) and IU_IMAGE_DIGEST in step with its first container's image. #>
+    param([Parameter(Mandatory)]$Body, [AllowNull()][AllowEmptyString()][string]$CodeVersion)
+    $get = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($null -ne $o -and $o.PSObject.Properties[$k]) { $o.$k } else { $null } }
+    $set = { param($o, $k, $v) if ($o -is [System.Collections.IDictionary]) { $o[$k] = $v } elseif ($o.PSObject.Properties[$k]) { $o.$k = $v } else { $o | Add-Member -NotePropertyName $k -NotePropertyValue $v } }
+    $c = @(& $get (& $get (& $get $Body 'properties') 'template') 'containers')[0]
+    if ($null -eq $c) { return }
+    $img = [string](& $get $c 'image')
+    & $set $c 'env' ([object[]]@(Get-SIImageDigestEnvList -Env @(& $get $c 'env') -Image $img | ForEach-Object { $_ }))
+    if ("$CodeVersion".Trim() -and (Get-SIImageMarkComponent -Image $img)) { & $set $Body 'tags' (Get-SIImageMarkTags -Tags (& $get $Body 'tags') -Image $img -CodeVersion $CodeVersion) }
+}
+
+function Test-SISharedImageMark {
+    <#
+        PURE. Does -Resource's first container LOOK like one the shared image update changed: its image named ONLY by a digest of
+        -Repo in -LoginServer (no tag, no other registry or repository), and exactly one plain IU_IMAGE_DIGEST = that digest?
+        Returns @{ Ok; Image; Digest; Why }. This alone accepts nothing: whoever may change the job could write both. The caller
+        asks the registry which image the digest is (SI-AcrBuild.ps1 Get-SISharedImageState).
+    #>
+    param([AllowNull()]$Resource, [Parameter(Mandatory)][string]$LoginServer, [Parameter(Mandatory)][string]$Repo)
+    $no = { param($w) [pscustomobject]@{ Ok = $false; Image = ''; Digest = ''; Why = $w } }
+    $c = $null; try { $c = @($Resource.properties.template.containers | Where-Object { $_ })[0] } catch { $c = $null }
+    if (-not $c) { return (& $no 'it has no container') }
+    $img = [string]$c.image
+    $m = [regex]::Match($img, '^' + [regex]::Escape($LoginServer.Trim().ToLowerInvariant()) + '/' + [regex]::Escape($Repo) + '@(sha256:[0-9a-f]{64})$')
+    if (-not $m.Success) { return (& $no ('its image is not named by a digest of {0} in the install''s registry' -f $Repo)) }
+    $dg = $m.Groups[1].Value
+    $name = Get-SIImageDigestEnvName
+    $e = @(@($c.env) | Where-Object { $_ -and [string]$_.name -ceq $name })
+    $sr = if ($e.Count -eq 1) { if ($e[0] -is [System.Collections.IDictionary]) { [string]$e[0]['secretRef'] } elseif ($e[0].PSObject.Properties['secretRef']) { [string]$e[0].secretRef } else { '' } } else { '' }
+    if ($e.Count -ne 1 -or $sr -or [string]$e[0].value -cne $dg) { return (& $no 'its recorded image digest is not the digest it runs') }
+    [pscustomobject]@{ Ok = $true; Image = $img; Digest = $dg; Why = '' }
 }

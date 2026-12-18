@@ -8,15 +8,27 @@
     is a REQUEST from the engine identity (which holds only "Storage Queue Data Message Sender" on these queues), never an
     instruction: it may only ask that ONE fixed job -- the queue's own -- is STARTED with its stored template. Nothing in a
     message ever becomes an image, a command, an argument, a variable name or a free value: "values" may only PICK one of the
-    FIXED choices listed below for that job. Anything else is refused (said, one line per message, by the receiver).
+    FIXED choices listed below for that job, or (part B, framework RIGHTS-1 7b "bounded fields") be a BOUNDED value: a whole
+    number in a fixed range, or a name that matches a fixed, anchored pattern (letters, digits, '_', '.', '-' only -- never a
+    space, a quote, a ';' or a path). Anything else is refused (said, one line per message, by the receiver).
 
     THE ALLOW-LIST (the one data table; the release notes' reviewer section prints it as it is here):
-      queue                 job (target)   action   values (name: the ONLY choices)
-      si-wake-updater       updater        start    SI_UPDATER_MODE: '' (a plain run, the template as stored), update-now,
-                                                    pending-update, image-only, apply-settings
-      si-wake-image-check   image-check    start    (none)
-      si-wake-dbinit        dbinit         start    (none)
-    (Part B -- the flow's index-build and asset-tagging starts -- adds its queues here, with enumerated choices only.)
+      queue                  job (target)    action   values (name: the ONLY choices / the bound)
+      si-wake-updater        updater         start    SI_UPDATER_MODE: '' (a plain run, the template as stored), update-now,
+                                                      pending-update, image-only, apply-settings
+      si-wake-image-check    image-check     start    (none)
+      si-wake-dbinit         dbinit          start    (none)
+      si-wake-index-build    index-build     start    SI_INDEXBUILD_FORCE / _PARTITIONS / _PARTITIONSWITCH / _CAP / _CLEAR: '', 0, 1
+      (part B)                                        SI_INDEXBUILD_MINUTES: a whole number 0..1440; SI_INDEXBUILD_KEEP: 2..999
+                                                      SI_INDEXBUILD_TABLE: '' or <schema>.<table> (^[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$)
+                                                      SI_INDEXBUILD_INDEX: '' or an index name (^[A-Za-z0-9_]{1,128}$)
+                                                      SI_INDEXBUILD_CLEARTABLES: '', sidata.*
+                                                      SI_INDEXBUILD_CLEARFOR: '', the data sync, this data sync, the data sync's idle work
+                                                      (the job itself builds only what its own cfg.IndexBuild row holds)
+      si-wake-asset-tagging  asset-tagging   start    (none)
+      (part B)                               stop     EXECUTION (REQUIRED): an execution of caj-si-asset-tagging
+                                                      (^caj-si-asset-tagging-[a-z0-9]{1,16}$; the receiver stops it only when
+                                                      Azure lists it as an execution of that job)
 
     THE MESSAGE: raw JSON, at most 4096 bytes, one object with ONLY these keys (case-sensitive), each at most once:
       v        the number 1                                           required
@@ -37,6 +49,46 @@ $script:SIWakeAllowList = [ordered]@{
                                         Actions = [ordered]@{ start = [ordered]@{ SI_UPDATER_MODE = @('', 'update-now', 'pending-update', 'image-only', 'apply-settings') } } }
     'si-wake-image-check' = [ordered]@{ Target = 'image-check'; Actions = [ordered]@{ start = [ordered]@{} } }
     'si-wake-dbinit'      = [ordered]@{ Target = 'dbinit';      Actions = [ordered]@{ start = [ordered]@{} } }
+    # part B: a value is a list of fixed choices, or ONE bound: @{ Min; Max } (a whole number) / @{ Pattern } (anchored)
+    'si-wake-index-build' = [ordered]@{ Target = 'index-build'
+                                        Actions = [ordered]@{ start = [ordered]@{
+                                            SI_INDEXBUILD_TABLE           = [ordered]@{ Pattern = '^([A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128})?$' }
+                                            SI_INDEXBUILD_INDEX           = [ordered]@{ Pattern = '^([A-Za-z0-9_]{1,128})?$' }
+                                            SI_INDEXBUILD_MINUTES         = [ordered]@{ Min = 0; Max = 1440 }
+                                            SI_INDEXBUILD_KEEP            = [ordered]@{ Min = 2; Max = 999 }
+                                            SI_INDEXBUILD_FORCE           = @('', '0', '1')
+                                            SI_INDEXBUILD_PARTITIONS      = @('', '0', '1')
+                                            SI_INDEXBUILD_PARTITIONSWITCH = @('', '0', '1')
+                                            SI_INDEXBUILD_CAP             = @('', '0', '1')
+                                            SI_INDEXBUILD_CLEAR           = @('', '0', '1')
+                                            SI_INDEXBUILD_CLEARTABLES     = @('', 'sidata.*')
+                                            SI_INDEXBUILD_CLEARFOR        = @('', 'the data sync', 'this data sync', 'the data sync''s idle work') } } }
+    'si-wake-asset-tagging' = [ordered]@{ Target = 'asset-tagging'
+                                          Actions = [ordered]@{ start = [ordered]@{}
+                                                                stop  = [ordered]@{ EXECUTION = [ordered]@{ Pattern = '^caj-si-asset-tagging-[a-z0-9]{1,16}$' } } }
+                                          # the values an action cannot go without
+                                          Required = [ordered]@{ stop = @('EXECUTION') } }
+}
+
+function Test-SIWakeValueBound {
+    <# PURE. Does text -Value meet ONE allow-list entry -Spec (a list of fixed choices, @{ Min; Max } or @{ Pattern })? Returns
+       @{ Ok; Canon (the value as passed on); Why }. Case-sensitive; a number is digits only (no sign, no space, no leading 0s). #>
+    param([AllowEmptyString()][string]$Value, $Spec)
+    if ($Spec -is [System.Collections.IDictionary]) {
+        if ($Spec.Contains('Pattern')) {
+            if ($Value -cmatch [string]$Spec['Pattern']) { return @{ Ok = $true; Canon = $Value; Why = '' } }
+            return @{ Ok = $false; Canon = ''; Why = ('must match {0}' -f $Spec['Pattern']) }
+        }
+        if ($Spec.Contains('Min')) {
+            $n = 0
+            if ($Value -cmatch '^(0|[1-9][0-9]{0,5})$' -and [int]::TryParse($Value, [ref]$n) -and $n -ge [int]$Spec['Min'] -and $n -le [int]$Spec['Max']) { return @{ Ok = $true; Canon = [string]$n; Why = '' } }
+            return @{ Ok = $false; Canon = ''; Why = ('must be a whole number {0}..{1}' -f $Spec['Min'], $Spec['Max']) }
+        }
+        return @{ Ok = $false; Canon = ''; Why = 'has no bound' }
+    }
+    $canon = @(@($Spec) | Where-Object { [string]$_ -ceq $Value })
+    if ($canon.Count) { return @{ Ok = $true; Canon = [string]$canon[0]; Why = '' } }
+    @{ Ok = $false; Canon = ''; Why = ('must be one of: {0}' -f ((@($Spec) | ForEach-Object { if ($_ -eq '') { "''" } else { $_ } }) -join ', ')) }
 }
 
 $script:SIWakeMessage = [ordered]@{
@@ -119,11 +171,14 @@ function ConvertFrom-SIWakeMessage {
                 $vSeen[$vn] = $true
                 if ($q.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::String) { return (& $no ('the value of {0} must be text' -f $vn)) }
                 $vv = $q.Value.GetString()
-                if (@($choices[$vKey]) -cnotcontains $vv) { return (& $no ('{0} must be one of: {1}' -f $vKey, ((@($choices[$vKey]) | ForEach-Object { if ($_ -eq '') { "''" } else { $_ } }) -join ', '))) }
-                $canon = @(@($choices[$vKey]) | Where-Object { [string]$_ -ceq $vv })[0]
-                if ($canon -ne '') { $r.Values[[string]$vKey] = [string]$canon }
+                $bound = Test-SIWakeValueBound -Value $vv -Spec $choices[$vKey]
+                if (-not $bound.Ok) { return (& $no ('{0} {1}' -f $vKey, $bound.Why)) }
+                if ($bound.Canon -ne '') { $r.Values[[string]$vKey] = [string]$bound.Canon }
             }
         }
+        # part B: the values an action cannot go without (asset tagging's stop names its execution)
+        $req = if ($entry.Contains('Required') -and $entry['Required'].Contains([string]$aKey)) { @($entry['Required'][[string]$aKey]) } else { @() }
+        foreach ($n in $req) { if (-not $r.Values.Contains([string]$n)) { return (& $no ('{0} {1} needs {2}' -f $entry.Target, $aKey, $n)) } }
         $r.Ok = $true
         $r
     } finally { if ($doc) { $doc.Dispose() } }

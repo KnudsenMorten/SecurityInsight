@@ -7,7 +7,13 @@
     WHAT IS RENAMED (Get-SIDisplayNameRenames) -- directory objects only, and only from SecurityInsight's own earlier default:
       the web app's sign-in application (app registration + enterprise application)  "SecurityInsight Management" -> "SecurityInsight"
       SecurityInsight's engine application (app registration + enterprise application) "SecurityInsight" -> "SecurityInsight Engine"
-      the SQL admin group (display name only; mailNickname grpsisqladmins kept)        "grp-si-sql-admins" -> "SecurityInsight SQL admins"
+    THE SQL ADMIN GROUP IS NEVER RENAMED -- its display name IS its standard name grp-si-sql-admins (framework NAMING, the
+    groups clause: "a group's display name IS grp-<code>-<purpose> ... not a product phrase like 'SecurityInsight SQL admins'";
+    Invardia 2026-11-04, citing the owner -- later than CR5's rename of 2026-10-18, so it wins). Where an earlier update renamed
+    it to "SecurityInsight SQL admins", the update RESTORES grp-si-sql-admins (Action 'restore'): only SecurityInsight's own
+    group -- its mailNickname grpsisqladmins, or SecurityInsight's record of that rename (-Done) -- READ BACK; and the SQL
+    server's Entra admin login text follows the group's name (Action 'restore-login', through -SetSqlAdminLogin). A name the
+    customer chose is left as it is. Find-SISqlAdminGroup keeps finding the group under both names (Get-SISqlAdminGroupNames).
     NEVER renamed: an Azure resource (container app, job, managed identity, SQL server, Key Vault, registry -- Azure cannot), a
     name the customer chose (anything but the earlier default is left exactly as it is), the mail sender's ADDRESS and the
     Exchange scope (customers' mail rules). The mail sender's DISPLAY name has always been "SecurityInsight" (setup\Set-SIMail.ps1):
@@ -41,9 +47,15 @@ function Get-SIDisplayNameRenames {
                                            What = 'SecurityInsight''s engine application' }
         WebSignInApp  = [pscustomobject]@{ Role = 'WebSignInApp'; Kind = 'application'; Old = 'SecurityInsight Management'; New = 'SecurityInsight'; Nick = ''
                                            What = 'the web app''s sign-in application' }
-        SqlAdminGroup = [pscustomobject]@{ Role = 'SqlAdminGroup'; Kind = 'group'; Old = 'grp-si-sql-admins'; New = 'SecurityInsight SQL admins'; Nick = 'grpsisqladmins'
-                                           What = 'the SQL admin group' }
     }
+}
+
+function Get-SISqlAdminGroupNames {
+    <# PURE. The SQL admin group's names (framework NAMING, groups clause): its STANDARD name -- the display name it always has
+       -- the name an earlier update gave it (CR5, 2026-10-18; restored by the update, never given again) and its mailNickname
+       (which never changed). NOT in the rename list: the group is never renamed to a display name. #>
+    [pscustomobject]@{ Role = 'SqlAdminGroup'; Kind = 'group'; Standard = 'grp-si-sql-admins'; Earlier = 'SecurityInsight SQL admins'; Nick = 'grpsisqladmins'
+                       What = 'the SQL admin group' }
 }
 
 function Get-SIWebSignInRoleIds {
@@ -65,7 +77,8 @@ function Get-SIDisplayNameAliases {
     <# PURE. Every display name the object of -Role may carry, the name asked for first: today's earlier default and the new
        one. -Name: the name a caller looks for (a customer's own name has no aliases: just itself). #>
     param([Parameter(Mandatory)][ValidateSet('EngineApp', 'WebSignInApp', 'SqlAdminGroup')][string]$Role, [AllowEmptyString()][string]$Name = '')
-    $r = (Get-SIDisplayNameRenames)[$Role]
+    # the SQL admin group: its standard name and the name an earlier update gave it (both found; only the standard one is given)
+    $r = if ($Role -eq 'SqlAdminGroup') { $g = Get-SISqlAdminGroupNames; [pscustomobject]@{ Old = $g.Standard; New = $g.Earlier } } else { (Get-SIDisplayNameRenames)[$Role] }
     $n = "$Name".Trim()
     if ($n -and $n -cne $r.Old -and $n -cne $r.New) { return @($n) }
     if ($n -ceq $r.New) { return @($r.New, $r.Old) }
@@ -114,18 +127,21 @@ function Get-SISqlAdminGroupFilter {
     if ("$GroupName".Trim() -ceq $c.Old -or "$GroupName".Trim() -ceq $c.New) {
         return (@(("displayName eq '{0}'" -f $c.Old), ("displayName eq '{0}'" -f $c.New), ("mailNickname eq '{0}'" -f $c.Nick)) -join ' or ')
     }
-    $r = (Get-SIDisplayNameRenames)['SqlAdminGroup']
+    $r = Get-SISqlAdminGroupNames
     $names = @(Get-SIDisplayNameAliases -Role SqlAdminGroup -Name $GroupName)
     $parts = @($names | ForEach-Object { "displayName eq '{0}'" -f $_.Replace("'", "''") })
-    if ($names -ccontains $r.Old) { $parts += ("mailNickname eq '{0}'" -f $r.Nick) }
+    if ($names -ccontains $r.Standard) { $parts += ("mailNickname eq '{0}'" -f $r.Nick) }
     $parts -join ' or '
 }
 
 function Get-SICommunitySqlAdminGroupNames {
     <# PURE. The Community edition install's SQL admin group (SI #750, side by side with a Pro install in one tenant): the name it
        is created and looked up by, the name people read, and its mailNickname (Set-SISqlAdminGroup.ps1: -GroupName without
-       its separators). Not renamed by the update: it has had its final display name from the start. #>
-    [pscustomobject]@{ Old = 'grp-si-community-sql-admins'; New = 'SecurityInsight Community SQL admins'; Nick = 'grpsicommunitysqladmins' }
+       its separators). Framework NAMING (groups): its display name IS its standard name grp-si-community-sql-admins (Standard);
+       the product phrase it was shown as (Earlier) is never given again and the update restores the standard name where it
+       is still shown (Get-SIDisplayNamePlan, the same rules as the Pro group). Old / New: the two names it is FOUND by. #>
+    [pscustomobject]@{ Role = 'SqlAdminGroup'; Kind = 'group'; Old = 'grp-si-community-sql-admins'; New = 'SecurityInsight Community SQL admins'; Nick = 'grpsicommunitysqladmins'
+                       Standard = 'grp-si-community-sql-admins'; Earlier = 'SecurityInsight Community SQL admins'; What = 'the Community SQL admin group' }
 }
 
 function Find-SISqlAdminGroup {
@@ -169,10 +185,13 @@ function Get-SIDisplayNamePlan {
         Action: rename | present (already the new name) | kept (a name of the customer's own, or named back after an earlier
         rename -- never twice) | held (another application already carries the new name) | not-found | unchecked (could not
         be read). -WebAppId / -EngineAppId: client ids ('' = not known, no item); -SqlAdminSid: the SQL server's Entra admin
-        ('' = no item). -Done: object id -> UTC of an earlier rename by SecurityInsight (the install's record).
+        ('' = no item); -SqlAdminLogin: its login text ('' = not known). -Done: object id -> UTC of an earlier rename by
+        SecurityInsight (the install's record). The SQL admin group (framework NAMING, groups clause) is NEVER renamed to a
+        display name: 'restore' = SecurityInsight's own group named "SecurityInsight SQL admins" by an earlier update gets its
+        standard name back; 'restore-login' = the group has it, the SQL server's admin login text still reads the earlier name.
     #>
     param([Parameter(Mandatory)][scriptblock]$Graph, [AllowEmptyString()][string]$WebAppId = '', [AllowEmptyString()][string]$EngineAppId = '',
-          [AllowEmptyString()][string]$SqlAdminSid = '', [hashtable]$Done = @{})
+          [AllowEmptyString()][string]$SqlAdminSid = '', [AllowEmptyString()][string]$SqlAdminLogin = '', [hashtable]$Done = @{})
     $map = Get-SIDisplayNameRenames
     $items = New-Object System.Collections.Generic.List[object]
     $new = { param($r) [pscustomobject]@{ Role = $r.Role; Kind = $r.Kind; What = $r.What; Id = ''; AppId = ''; SpId = ''; SpName = ''; Old = $r.Old; New = $r.New; Current = ''; Action = ''; Line = '' } }
@@ -223,21 +242,30 @@ function Get-SIDisplayNamePlan {
         $items.Add($web)
     }
     if ("$SqlAdminSid".Trim()) {
-        $r = $map['SqlAdminGroup']; $it = & $new $r
+        $gn = Get-SISqlAdminGroupNames
+        $it = [pscustomobject]@{ Role = $gn.Role; Kind = $gn.Kind; What = $gn.What; Id = ''; AppId = ''; SpId = ''; SpName = ''; Old = $gn.Earlier; New = $gn.Standard; Current = ''; Action = ''; Line = ''; Login = "$SqlAdminLogin".Trim() }
         try {
             $g = & $Graph 'GET' ("https://graph.microsoft.com/v1.0/groups/{0}?`$select=id,displayName,mailNickname" -f "$SqlAdminSid".Trim()) $null
             if (-not $g -or -not [string](Get-SIDisplayNameProp $g 'id')) { $it.Action = 'not-found'; $it.Line = 'the SQL server''s Entra admin is not a group -- no admin group to rename' }
             else {
                 $it.Id = [string](Get-SIDisplayNameProp $g 'id'); $it.Current = [string](Get-SIDisplayNameProp $g 'displayName')
                 $nick = [string](Get-SIDisplayNameProp $g 'mailNickname')
-                # only SecurityInsight's own group (its mailNickname, or one of its two names): a customer's own admin group is never touched
-                if ($nick -cne $r.Nick -and $it.Current -cne $r.Old -and $it.Current -cne $r.New) { $it.Action = 'kept'; $it.Line = ('the SQL server''s admin group is "{0}", a group of your own -- kept as it is' -f $it.Current) }
-                # framework §5.5 / §12.11c (Invardia, 2026-11-07): the SQL admin group's name is its STANDARD name
-                # grp-si-sql-admins, not a display name -- this step never renames it any more (it would undo the update's
-                # identity-names step, setup\_shared\SI-IdentityNamesStep.ps1, which renames it back in place with the SQL
-                # server's admin login)
-                elseif ($it.Current -ceq $r.Old) { $it.Action = 'present'; $it.Line = ('the SQL admin group has its standard name "{0}"' -f $r.Old) }
-                else { $it.Action = 'kept'; $it.Line = ('the SQL admin group is "{0}" -- the update''s identity-names step gives it its standard name "{1}" (not this step)' -f $it.Current, $r.Old) }
+                # a Community install's own group (SI #750): the same rules, its own standard name and mailNickname
+                $cg = Get-SICommunitySqlAdminGroupNames
+                if ($nick -ceq $cg.Nick -or $it.Current -ceq $cg.Earlier -or $it.Current -ceq $cg.Standard) { $gn = $cg; $it.What = $cg.What; $it.Old = $cg.Earlier; $it.New = $cg.Standard }
+                # framework NAMING, groups clause (Invardia 2026-11-04, citing the owner): the group's display name IS grp-si-sql-admins
+                # and the SQL server's admin login text follows it. Restored only on SecurityInsight's OWN group -- its mailNickname, or
+                # SecurityInsight's record of the earlier rename; any other name (the customer's own) is left as it is.
+                $ours = ($nick -ceq $gn.Nick) -or ($it.Id -and $Done.ContainsKey($it.Id))
+                $again = $it.Id -and $Done.ContainsKey('restore:' + $it.Id)
+                if ($it.Current -ceq $gn.Standard) {
+                    if ($it.Login -ceq $gn.Earlier) { $it.Action = 'restore-login'; $it.Line = ('the SQL server''s Entra admin login reads "{0}" -- it follows the group''s standard name "{1}"' -f $gn.Earlier, $gn.Standard) }
+                    else { $it.Action = 'present'; $it.Line = ('the SQL admin group has its standard name "{0}"' -f $gn.Standard) }
+                }
+                elseif ($it.Current -ceq $gn.Earlier -and $ours -and $again) { $it.Action = 'kept'; $it.Line = ('the SQL admin group got its standard name back on {0} and has been named "{1}" again since -- left as it is (never twice)' -f $Done['restore:' + $it.Id], $gn.Earlier) }
+                elseif ($it.Current -ceq $gn.Earlier -and $ours) { $it.Action = 'restore'; $it.Line = ('the SQL admin group: "{0}" -> "{1}" (its standard name back; the same group, its members and rights unchanged)' -f $gn.Earlier, $gn.Standard) }
+                elseif ($it.Current -ceq $gn.Earlier) { $it.Action = 'kept'; $it.Line = ('the SQL server''s admin group is named "{0}", but SecurityInsight did not give it that name -- kept as it is' -f $it.Current) }
+                else { $it.Action = 'kept'; $it.Line = ('the SQL server''s admin group is "{0}", a group of your own -- kept as it is' -f $it.Current) }
             }
         } catch {
             # a 404 = the admin is not a group (a person, an application)
@@ -248,6 +276,22 @@ function Get-SIDisplayNamePlan {
     }
     # one item per object, enumerated (callers wrap the call in @())
     $items.ToArray()
+}
+
+function Set-SISqlAdminLoginText {
+    <# The SQL server's Entra administrator's LOGIN TEXT set to -Name with the SAME sid, tenant and type (ARM
+       administrators/ActiveDirectory, the PUT the update's identity-names step makes too -- SI-IdentityMove.ps1), then READ BACK
+       (a few tries). -Arm: { param([string]$Method, [string]$Path, $Body) } answers the parsed body and THROWS when refused.
+       $true = it reads back with -Name and the same sid. Never a member, never another admin: only the text people read. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$AdminPath, [Parameter(Mandatory)][string]$Sid,
+          [AllowEmptyString()][string]$TenantId = '', [Parameter(Mandatory)][string]$Name, [scriptblock]$Sleep, [int[]]$Waits = @(0, 5, 10, 20))
+    $p = [ordered]@{ administratorType = 'ActiveDirectory'; login = $Name; sid = $Sid }; if ("$TenantId".Trim()) { $p.tenantId = "$TenantId".Trim() }
+    $null = & $Arm 'PUT' $AdminPath ([ordered]@{ properties = $p })
+    foreach ($w in $Waits) {
+        if ($w) { if ($Sleep) { & $Sleep $w } else { Start-Sleep -Seconds $w } }
+        try { $a = & $Arm 'GET' $AdminPath $null; if ([string](Get-SIDisplayNameProp (Get-SIDisplayNameProp $a 'properties') 'login') -ceq $Name -and [string](Get-SIDisplayNameProp (Get-SIDisplayNameProp $a 'properties') 'sid') -ieq $Sid) { return $true } } catch { }
+    }
+    $false
 }
 
 function Set-SIDisplayNameOnObject {
@@ -269,16 +313,51 @@ function Invoke-SIDisplayNameRenames {
         group: its display name (mailNickname never). Each change READ BACK; a change that does not read back -- or an
         application whose enterprise application could not follow -- is PUT BACK to the earlier name and read back again.
         A refusal names the rights it needs and the setup script that does it. Never throws.
+        The SQL admin group: Action 'restore' / 'restore-login' (framework NAMING) -> State restored | planned | failed | no-rights;
+        a restore is recorded as 'restore:<object id>' (never twice) and counted in Renamed.
         Returns @{ Items (each + State: renamed | planned | failed | no-rights | put-back-failed, and Line); Lines; Done
         (object id -> UTC for what was renamed now); Renamed (count) }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Graph, [AllowEmptyCollection()][object[]]$Plan = @(), [switch]$Apply, [scriptblock]$Sleep,
-          [string]$SetupCommand = '.\setup\Set-SIDisplayNames.ps1 -Apply', [datetime]$NowUtc = [datetime]::UtcNow)
+          [string]$SetupCommand = '.\setup\Set-SIDisplayNames.ps1 -Apply', [datetime]$NowUtc = [datetime]::UtcNow,
+          # the SQL admin group's restore (framework NAMING): { param([string]$Name) } sets the SQL server's Entra admin LOGIN TEXT
+          # to -Name (the same sid) and answers $true when it reads back; throws when refused. Not given = the login is not changed (said).
+          [scriptblock]$SetSqlAdminLogin)
     $lines = New-Object System.Collections.Generic.List[string]; $done = @{}; $n = 0
     $stamp = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
     $out = foreach ($it in @($Plan)) {
         if (-not $it) { continue }
         $o = [pscustomobject]@{ Role = $it.Role; Kind = $it.Kind; Id = $it.Id; Old = $it.Old; New = $it.New; Action = $it.Action; State = $it.Action; Line = $it.Line }
+        if ($it.Action -in 'restore', 'restore-login') {
+            if (-not $Apply) { $o.State = 'planned'; $o.Line = 'would restore ' + $it.Line; $lines.Add($o.Line); $o; continue }
+            try {
+                if ($it.Action -eq 'restore' -and -not (Set-SIDisplayNameOnObject -Graph $Graph -Path ('groups/' + $it.Id) -Name $it.New -Sleep $Sleep)) {
+                    throw ('it does not read back as "{0}" yet -- the next update checks it' -f $it.New)
+                }
+                if ($it.Action -eq 'restore') { $done['restore:' + $it.Id] = $stamp; $n++ }
+                # the SQL server's Entra admin login text follows the group's name -- only where it reads SecurityInsight's earlier
+                # text (the same sid; a login of the customer's own, or one not read, is left as it is)
+                $tail = ''; $loginOk = $true
+                if ($it.Login -ceq $it.Old) {
+                    $loginOk = $false
+                    # not given (setup\Set-SIDisplayNames.ps1, Reader on Azure only): said; the product's update makes it follow
+                    if (-not $SetSqlAdminLogin) { $loginOk = $true; $tail = (' -- the SQL server''s Entra admin login still reads "{0}"; the product''s update makes it follow' -f $it.Login) }
+                    else {
+                        try {
+                            if (& $SetSqlAdminLogin $it.New) { $loginOk = $true; $tail = ('; the SQL server''s Entra admin login follows: "{0}", read back' -f $it.New) }
+                            else { $tail = ' -- the SQL server''s Entra admin login does not read back with the standard name yet (the next update checks it)' }
+                        } catch { $tail = (' -- the SQL server''s Entra admin login still reads "{0}" ({1})' -f $it.Login, $_.Exception.Message) }
+                    }
+                }
+                $o.State = $(if ($it.Action -eq 'restore-login' -and -not $loginOk) { 'failed' } else { 'restored' })
+                $o.Line = $(if ($o.State -eq 'failed') { 'NOT restored: ' } else { 'restored ' }) + $it.Line + $(if ($it.Action -eq 'restore') { ', read back' } else { '' }) + $tail
+            } catch {
+                $why = [string]$_.Exception.Message
+                if ((Get-SIDisplayNameErrorKind $why) -eq 'rights') { $o.State = 'no-rights'; $o.Line = ('{0} keeps "{1}" for now: this identity may not change it. It needs {2}. An administrator restores it with: {3}' -f $it.What, $it.Old, (Get-SIDisplayNameRightsText -Kind group), $SetupCommand) }
+                else { $o.State = 'failed'; $o.Line = ('{0} is NOT restored to "{1}" ({2})' -f $it.What, $it.New, $why) }
+            }
+            $lines.Add($o.Line); $o; continue
+        }
         if ($it.Action -ne 'rename') { $o; continue }
         if (-not $Apply) { $o.State = 'planned'; $o.Line = 'would rename ' + $it.Line; $lines.Add($o.Line); $o; continue }
         $root = if ($it.Kind -eq 'application') { 'applications/' + $it.Id } else { 'groups/' + $it.Id }

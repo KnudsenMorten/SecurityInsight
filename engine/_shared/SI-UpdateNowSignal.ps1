@@ -638,6 +638,7 @@ function Invoke-SIUpdateNowCheck {
             if ($wq) { if ($wq.Ok) { $exec = $wq.Line } else { throw $wq.Why } }
             else {
             $body = New-SIUpdateNowStartTemplate -Job $upd
+            $null = Add-SIDirectStartMark -Invoke $Invoke -Target 'updater' -LimitSeconds ((Get-SIWakeSendSeconds -Name NoteSeconds))
             $r = & $Arm 'POST' ('{0}/{1}/start?api-version={2}' -f $base, $upd.name, $script:SIUpdateNow.ArmApi) $body
             if ($r) { $exec = [string]$r.name; if (-not $exec -and $r.PSObject.Properties['id'] -and $r.id) { $exec = ([string]$r.id -split '/')[-1] } }
             if (-not $exec) { $exec = '(started)' }
@@ -792,6 +793,7 @@ function Invoke-SIUpdatePreRunCheck {
             $wq = Invoke-SIUpdateNowWakeStart -Invoke $Invoke -Mode 'update-now' -Reason ('update check before the {0} run' -f $d.Slot) -WakeSend $WakeSend
             if ($wq) { if ($wq.Ok) { $exec = $wq.Line } else { throw $wq.Why } }
             else {
+            $null = Add-SIDirectStartMark -Invoke $Invoke -Target 'updater' -LimitSeconds ((Get-SIWakeSendSeconds -Name NoteSeconds))
             $r = & $Arm 'POST' ('{0}/{1}/start?api-version={2}' -f $base, $upd.name, $script:SIUpdateNow.ArmApi) (New-SIUpdateNowStartTemplate -Job $upd)
             if ($r) { $exec = [string]$r.name; if (-not $exec -and $r.PSObject.Properties['id'] -and $r.id) { $exec = ([string]$r.id -split '/')[-1] } }
             if (-not $exec) { $exec = '(started)' }

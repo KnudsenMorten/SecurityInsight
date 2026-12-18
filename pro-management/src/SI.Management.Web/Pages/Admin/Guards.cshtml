@@ -45,7 +45,7 @@
                         <li data-strict-limit="@name">@label <strong>@eff.ToString("0.##", SI.Management.Core.ProData.ScoreFormat.Culture)</strong> @unit @if (GuardModeRules.LimitText(c, gm, "%") is { Length: > 0 } lt) { <span class="hint">(@lt)</span> }</li>
                     }
                 }
-                <li class="hint">Every other limit of a safety check is halved the same way (at least 1). A limit of 1 stays 1.</li>
+                <li class="hint">Every other limit stays as you configured it too. These checks warn from half of their limit (at least 1): the vulnerability close limit, the asset-properties change limit, the CMDB hand-off change limit and the asset drop of a source.</li>
             </ul>
             @if (Model.MayEndStrict)
             {

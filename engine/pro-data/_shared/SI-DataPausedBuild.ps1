@@ -34,6 +34,12 @@ if (-not (Get-Command -Name Get-SIResumableOrphanPlan -ErrorAction SilentlyConti
     if (Test-Path -LiteralPath $siPbShared) { . $siPbShared }
 }
 
+# RIGHTS-1 7b part B: the queue start of the index build job (engine\_shared\SI-WakeSend.ps1)
+if (-not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) {
+    $siPbWake = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-WakeSend.ps1')
+    if (Test-Path -LiteralPath $siPbWake) { . $siPbWake }
+}
+
 function Get-SIDataPausedBuildContract { $script:SIDataPausedBuild }
 
 function Get-SIDataPausedBuildTarget {
@@ -103,9 +109,20 @@ function Get-SIDataPausedBuildStartEnv {
 
 function Start-SIDataPausedBuildClear {
     <# The index build job started to clear (Get-SIDataPausedBuildStartEnv): @{ Started; Execution; Why }. -Arm { param($Method,
-       $Path, $Body) } (tests). Never throws. #>
-    param($Target, [string[]]$Tables = @('sidata.*'), [string]$For = 'the data sync', [scriptblock]$Arm)
+       $Path, $Body) } (tests). Never throws.
+       RIGHTS-1 7b part B: the index build job runs as the UPDATER identity -- with -WakeAccount (the install's queue
+       start is on: Get-SIWakeAccount) it is ONE request on si-wake-index-build (the same values, bounded by the receiver's
+       allow-list; -WakeSend { param($Queue, $Text) }, default Send-SIQueueMessage as the engine identity) and Execution is the
+       request's line; '' = the ARM start below, as before -- written into the running pipeline run's record first (-RecordInvoke,
+       the Pro database: SI-WakeSend.ps1 Add-SIDirectStartMark). #>
+    param($Target, [string[]]$Tables = @('sidata.*'), [string]$For = 'the data sync', [scriptblock]$Arm, [string]$WakeAccount = '', [scriptblock]$WakeSend, [scriptblock]$RecordInvoke)
     try {
+        if ("$WakeAccount".Trim() -and (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) {
+            $wa = "$WakeAccount".Trim()
+            if (-not $WakeSend) { $WakeSend = { param($wq, $wt) $null = Send-SIQueueMessage -Account $wa -Queue $wq -Text $wt } }
+            $w = Send-SIWakeRequest -Account $wa -Target 'index-build' -By 'caj-si-asset-datasync' -Reason ('clear a paused build for ' + $For) -Values (Get-SIDataPausedBuildStartEnv -Tables $Tables -For $For) -Send $WakeSend
+            return [pscustomobject]@{ Started = [bool]$w.Ok; Execution = $(if ($w.Ok) { [string]$w.Line } else { '' }); Why = [string]$w.Why }
+        }
         if (-not $Target -or -not [string]$Target.Base) { return [pscustomobject]@{ Started = $false; Execution = ''; Why = 'where the install''s jobs are is not known (SI_JOBS_SUBSCRIPTIONID / SI_JOBS_RESOURCEGROUP)' } }
         if (-not $Arm) {
             if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Started = $false; Execution = ''; Why = 'Azure Resource Manager is not reachable from this run' } }
@@ -120,6 +137,7 @@ function Start-SIDataPausedBuildClear {
         $C = $script:SIDataPausedBuild
         $job = & $Arm 'GET' ('{0}/{1}' -f $Target.Base, $C.Job) $null
         if (-not $job) { return [pscustomobject]@{ Started = $false; Execution = ''; Why = ('the index build job {0} is not there yet (the next update makes it)' -f $C.Job) } }
+        if (Get-Command -Name Add-SIDirectStartMark -ErrorAction SilentlyContinue) { $null = Add-SIDirectStartMark -Invoke $RecordInvoke -Target 'index-build' -LimitSeconds ((Get-SIWakeSendSeconds -Name NoteSeconds)) }
         $r = & $Arm 'POST' ('{0}/{1}/start' -f $Target.Base, $C.Job) (New-SIJobStartTemplate -Job $job -Env (Get-SIDataPausedBuildStartEnv -Tables $Tables -For $For) -What 'the index build job')
         $n = ''; if ($r) { if ($r.PSObject.Properties['name']) { $n = [string]$r.name }; if (-not $n -and $r.PSObject.Properties['id'] -and $r.id) { $n = ([string]$r.id -split '/')[-1] } }
         [pscustomobject]@{ Started = $true; Execution = $n; Why = '' }
@@ -192,7 +210,10 @@ function Invoke-SIDataPausedBuildGuard {
             $res.Status = 'not-cleared'; return $res
         }
         $rq = & $seam 'Request'
-        $st = if ($rq) { & $rq $Tables $For } else { Start-SIDataPausedBuildClear -Target (Get-SIDataPausedBuildTarget) -Tables $Tables -For $For }
+        # part B: the queue start's switch is read from the Pro database (WakeInvoke; else this seam) -- off / unreadable = as before
+        $wkAcct = ''; $wi = $null
+        if (-not $rq -and (Get-Command -Name Get-SIWakeAccount -ErrorAction SilentlyContinue)) { $wi = & $seam 'WakeInvoke'; $wkAcct = Get-SIWakeAccount -Invoke $(if ($wi) { $wi } else { $Invoke }) -Target 'index-build' }
+        $st = if ($rq) { & $rq $Tables $For } else { Start-SIDataPausedBuildClear -Target (Get-SIDataPausedBuildTarget) -Tables $Tables -For $For -WakeAccount $wkAcct -RecordInvoke $(if ($wi) { $wi } else { $Invoke }) }
         $left = $orphans; $lastOps = $ops.Ops
         if ($st -and $st.Started) {
             $an = & $seam 'Answer'

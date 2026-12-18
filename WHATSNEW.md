@@ -1,5 +1,92 @@
 # What's new in SecurityInsight
 
+## 3.1.99 · 2026-12-17 · Security
+
+Security update: Microsoft's .NET 10.0.405 SDK image of 17 December 2026; new Microsoft images arrive within 15 minutes.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Microsoft's newest .NET images** - SecurityInsight is rebuilt with Microsoft's .NET 10.0.405 SDK image of 17 December 2026.
+- **Security images arrive within 15 minutes** - Your installation checks for a new Microsoft image every 15 minutes and moves to it without waiting for a SecurityInsight release. A failed try is repeated within minutes, never hours later.
+- **Support access only on Invardia's signed request** - Invardia support access opens only on a request signed by Invardia for your ticket. Each request works once.
+- **Database administration only in a support session** - The Invardia Support app never runs the installation and is never a database administrator outside a support session you consented to. A person with the rights at your company runs the installation.
+- **A waiting update starts again** - At some installations an update that waited for a running job did not start. It starts again.
+
+## Microsoft .NET 10.0.16 base images (2026-12-17) · 2026-12-17 · Security
+
+Security update of the base images: Microsoft .NET 10.0.16 base images (2026-12-17).
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security updates for the base images** - Every installation moves to Microsoft's .NET SDK 10.0.405 image (Ubuntu 24.04) of 17 December 2026, on the code version it runs. Microsoft published security fixes for this image; nothing for you to do.
+
+## 3.1.98 · 2026-12-17 · Fix-only
+
+The options you choose when you start a job from the web app are used again.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Options chosen for a start are used** - At some installations a job you started from the web app since 3.1.96 ran with its normal settings instead of the options you chose. It uses your options again.
+- **Verify on the ServiceNow connector page works** - The check starts, runs as a check only and shows its result again.
+- **A start without its options stops** - If a job cannot read the options you chose, it stops and says so. Scheduled runs are not affected.
+
+## 3.1.97 · 2026-12-17 · Feature update
+
+Invardia support can add a person at your request, and the data sync of a large installation completes again.
+
+### New features
+
+- **Invardia support can add a person** - At your request and where your support level allows it, Invardia support can give an existing account of your tenant a role. Each change is signed, logged, shown on the Access page and mailed to your SuperAdmins.
+
+### Fixes
+
+- **The SQL admin group keeps its standard name** - Where an earlier update renamed the group, it gets its standard name back: by this update where it may change the group, otherwise by Invardia support. Its members and rights stay the same; a name you chose is kept.
+- **The data sync of a large installation completes** - It reads the asset tables in parts when one answer of Log Analytics cannot hold them, and it no longer asks again for an answer refused for its size.
+- **A step Azure stopped is started again** - When Azure stops a pipeline step while it runs, SecurityInsight starts it again once where that is safe, and reports it as an Azure interruption.
+- **The updater's wake-up job is created** - An installation with one container registry can create the updater's wake-up job again.
+- **Smaller fixes and changes** - Verify on the ServiceNow connector page starts its check again, and a retired updater setting is no longer reported as a change. The health report to Invardia carries the resource group, normal run length and pipeline progress.
+
+## 3.1.96 · 2026-12-17 · Feature update
+
+The safety checks warn earlier after an update and no longer lower your limits.
+
+### New features
+
+- **Safety checks warn earlier** - For 24 hours after an update that changed engine code, they warn when a run reaches half of a limit. Your limits stay as you set them, and nothing is held because of the warning.
+- **Microsoft's security images between updates** - SecurityInsight can take Microsoft's newest security images by itself, without a new version. Invardia support switches this on for each installation after this update.
+
+### Fixes
+
+- **A start that did not happen is said** - When you press Run now and the job does not start, the Jobs page tells you so.
+- **Failed updates are reported in full** - The report to Invardia support names every job that failed, with its reason.
+- **Updates Invardia support starts at once arrive** - An update Invardia support starts at once reaches your installation, also during a run, unless you turned updates off: the run is stopped, the update installed and the run started again. "Forced updates only when named" is retired.
+- **Smaller fixes** - Marking a software detection as a false positive on one server, and undoing it, is now saved. Data health counts an Entra app that its publisher or Microsoft deactivated as disabled.
+- **Smaller changes** - Schedule changes for five jobs are applied by the updater, usually within minutes, else with the next daily update run. An update can wait up to an hour for an image update that is running.
+
+## Microsoft .NET 10.0.16 base images (2026-12-17) · 2026-12-17 · Security
+
+Security update of the base images: Microsoft .NET 10.0.16 base images (2026-12-17).
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security updates for the base images** - Every installation moves to Microsoft's .NET SDK 10.0.405 image (Ubuntu 24.04) of 17 December 2026, on the code version it runs. Microsoft published security fixes for this image; nothing for you to do.
+
 ## 3.1.95 · 2026-12-16 · Security
 
 Security update: Microsoft's ASP.NET Core image of 15 December 2026.

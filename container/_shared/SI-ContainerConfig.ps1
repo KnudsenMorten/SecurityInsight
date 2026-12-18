@@ -148,6 +148,8 @@ $script:SIRetiredSettings += @('SI_ServiceNow_DirectWrite', 'SI_ServiceNow_Impor
 # #1361 (owner 2026-11-25, "Yes, this model"): the protection score is the tier-share score of the assets' health -- the tier
 # weights and the severities that took an asset out of good standing no longer drive it
 $script:SIRetiredSettings += @('SI_ProtectionScore_Severities', 'SI_ProtectionScore_TierWeights')
+# 3.1.96 (owner 2026-12-16): a forced update reaches every install -- the large-install switch is gone
+$script:SIRetiredSettings += @('SI_Update_ForceNamedOnly')
 
 function Get-SIRetiredSettingNames {
     <# PURE. The settings that no longer exist (see $script:SIRetiredSettings). #>
@@ -801,11 +803,12 @@ function Get-SITimerJobNames {
     <# PURE. #1618 (framework JOB-RUN-LIMIT timer exception, Invardia 2026-12-08): the TIMER JOBS -- each on a fixed short timer
        (<= 1 h) and doing no customer-data processing -- keep a run limit of their own (under their interval) instead of 7 days,
        and each reports a stopped run (the heartbeat's Jobs block: lastResult 'stopped'). Every other SecurityInsight job
-       carries Get-SIJobRunLimit. The setup report's run-limits control names the same three (SI-SetupUplink.ps1 TimerJobs).
+       carries Get-SIJobRunLimit. The setup report's run-limits control names the same jobs (SI-SetupUplink.ps1 TimerJobs).
        caj-si-image-check BUILDS and applies image-only security patches: it keeps a build-length limit (7,200 s, SI-ImageCheckJob.ps1
        RunLimit) and steps aside at once when an earlier run or an update still runs (SI-UpdaterImageCheck.ps1) -- the framework's
-       build-length clause (Invardia 1.0.1672). #>
-    @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check')
+       build-length clause (Invardia 1.0.1672). caj-si-image-update, Invardia's shared image update, builds too: 3,600 s, above
+       the tool's own 55-minute stop, and it waits at once when an earlier run still goes. #>
+    @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check', 'caj-si-image-update')
 }
 
 function Get-SITickPartBudget {
@@ -2402,4 +2405,35 @@ function Initialize-SIContainerIngestGlobals {
     } catch { Write-Warning ('[ingest] the Log Analytics target could not be fully resolved: {0}' -f $_.Exception.Message) }
     [pscustomobject]@{ SubscriptionId = [string]$global:SI_AzSubscriptionId; DceName = [string]$global:SI_DceName
                        DcrResourceGroup = [string]$global:SI_DcrResourceGroup; DceResourceGroup = [string]$global:SI_DceResourceGroup }
+}
+
+function Get-SIContainerSettingsFailureAction {
+    <#
+        PURE. What the container entry does when the Pro settings could not be loaded -- @{ Action (continue | exit); Exit; Line }:
+          * the support grant job (SUPPORT-CHANGE-SIGNED-1): CONTINUE -- it needs no settings and answers the request on its
+            queue itself (a refusal ends non-zero). Never an early exit 0: Invardia reads a Succeeded execution as granted, and
+            a request left on the queue could open later with nobody waiting for it;
+          * #1063 a flow wake-up that only does the housekeeping: exit 0 (the next wake-up tries again);
+          * UPLINK-FIX the install is not finished: exit 0 (nothing ran, a warning was recorded);
+          * asset tagging's identity without a Pro database user: exit 0 (a warning);
+          * anything else: exit 1.
+    #>
+    param([string]$Engine, [switch]$HousekeepingOnly, [switch]$InstallPending, [switch]$TaggingNoAccess)
+    if ($Engine -eq 'support-grant') { return [pscustomobject]@{ Action = 'continue'; Exit = 0; Line = '[pro-settings] not loaded -- the support grant job goes on without them and answers the request on its queue itself.' } }
+    if ($HousekeepingOnly) { return [pscustomobject]@{ Action = 'exit'; Exit = 0; Line = '[flow] the housekeeping is not done in this wake-up (the settings could not be loaded) -- the next wake-up tries again.' } }
+    if ($InstallPending) { return [pscustomobject]@{ Action = 'exit'; Exit = 0; Line = '[pro-settings] the install is not finished yet -- this run did nothing; the next one after the install runs normally.' } }
+    if ($TaggingNoAccess) { return [pscustomobject]@{ Action = 'exit'; Exit = 0; Line = '[pro-settings] asset tagging cannot read its settings yet -- this run did nothing; the run record above says how to give its identity read access (once, as the SQL server''s Entra admin).' } }
+    [pscustomobject]@{ Action = 'exit'; Exit = 1; Line = '' }
+}
+
+function Get-SIContainerGuardSkipExit {
+    <#
+        PURE. The exit of a start the execution guard SKIPPED (an earlier execution of the same job still runs) -- @{ Exit; Line }.
+        Every job: 0 (nothing to do; the guard row says why). The support grant job: 2, with its own result line -- Invardia reads
+        a Succeeded execution as "granted", and this one read nothing: its request stays on the queue for the execution that
+        runs, which answers it. (Get-SIExecutionGuardDecision gives the support grant job Run today; this is the backstop.)
+    #>
+    param([string]$Engine)
+    if ($Engine -eq 'support-grant') { return [pscustomobject]@{ Exit = 2; Line = '[support-grant] another execution of the support grant job is running -- this start read nothing; the request stays on the queue for the running execution, which answers it.' + "`n" + 'SUPPORT-GRANT action=none level=none until=none result=busy' } }
+    [pscustomobject]@{ Exit = 0; Line = '' }
 }

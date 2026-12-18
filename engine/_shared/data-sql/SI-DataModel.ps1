@@ -484,6 +484,15 @@ function Set-SIDataGuardOffPlan {
     }
 }
 
+# ONE SMALL OBJECT PER ASSET / IDENTIFIER. The load holds these for every asset of the install at once (a large install: 230,000
+# assets, 600,000 identifiers). As [pscustomobject] / @{} each cost 1-2 KB whatever it carried -- about 10 KB per asset together,
+# which ran the job out of memory; a class holds its values and nothing else. The same names, read the same way.
+class SIDataIdentifier { [string]$Type; [string]$Value; [bool]$IsJoinBasis }
+class SIDataIdentity { [string]$SIAssetId = ''; [string]$CorrelationId = ''; [string]$IdSource = ''; [string]$Engine = ''; [string]$JoinConfidence = ''; [object]$Identifiers; [hashtable]$Seen }
+class SIDataMember { [string]$SIAssetId; [string]$Kind = ''; [string]$Name = ''; [object]$Tier; [object]$LastSeen; [object]$Attr; [object]$Profiled; [object]$Hint }
+class SIDataTierAttribution { [string]$SetBy; [string]$Reason; [string]$Claims }
+class SIDataAssetRow { [string]$AssetKey; [string]$AssetName; [string]$AssetKind; [string]$AssetKinds; [object]$Tier; [string]$KeySource; [object]$LastSeen; [object]$PropertiesJson }
+
 function New-SIDataIdentityIndex {
     <#
         PURE. The correlation map rows -> lower(SI_AssetId) -> @{ SIAssetId; CorrelationId; IdSource; Engine; Identifiers }.
@@ -491,28 +500,38 @@ function New-SIDataIdentityIndex {
         engine's own verdict travels too -- JoinConfidence (single-source | deterministic | graph-inferred, the group's)
         and, per identifier, IsJoinBasis (it is the key that actually held two records together) -- so the evidence a CI
         page shows is the engine's reasoning, not a second guess. A map written before these columns reads them empty.
+        -Into: an index to go on filling (the map read in parts: one call per part, so no part's rows are kept).
     #>
-    param([AllowEmptyCollection()][object[]]$MapRows = @())
-    $idx = @{}
+    param([AllowEmptyCollection()][object[]]$MapRows = @(), [AllowNull()][hashtable]$Into = $null)
+    $idx = @{}; if ($null -ne $Into) { $idx = $Into }
     foreach ($r in @($MapRows)) {
         if ($null -eq $r) { continue }
         $aid = ([string]$r.SI_AssetId).Trim()
         if (-not $aid) { continue }
         $k = $aid.ToLowerInvariant()
         if (-not $idx.ContainsKey($k)) {
-            $idx[$k] = @{ SIAssetId = $aid; CorrelationId = ''; IdSource = ''; Engine = ''; JoinConfidence = ''; Identifiers = ([System.Collections.Generic.List[object]]::new()); Seen = @{} }
+            $new = [SIDataIdentity]::new(); $new.SIAssetId = $aid; $new.Identifiers = [System.Collections.Generic.List[object]]::new(3)
+            $idx[$k] = $new
         }
         $e = $idx[$k]
-        if (-not $e.CorrelationId -and [string]$r.SI_CorrelationId) { $e.CorrelationId = ([string]$r.SI_CorrelationId).Trim(); $e.IdSource = ([string]$r.SI_IdSource).Trim() }
-        if (-not $e.Engine -and [string]$r.SI_MemberEngine) { $e.Engine = ([string]$r.SI_MemberEngine).Trim().ToLowerInvariant() }
-        if (-not $e.JoinConfidence -and $r.PSObject.Properties['SI_JoinConfidence'] -and [string]$r.SI_JoinConfidence) { $e.JoinConfidence = ([string]$r.SI_JoinConfidence).Trim().ToLowerInvariant() }
+        if (-not $e.CorrelationId -and [string]$r.SI_CorrelationId) { $e.CorrelationId = ([string]$r.SI_CorrelationId).Trim(); $e.IdSource = [string]::Intern(([string]$r.SI_IdSource).Trim()) }
+        if (-not $e.Engine -and [string]$r.SI_MemberEngine) { $e.Engine = [string]::Intern(([string]$r.SI_MemberEngine).Trim().ToLowerInvariant()) }
+        if (-not $e.JoinConfidence -and $r.PSObject.Properties['SI_JoinConfidence'] -and [string]$r.SI_JoinConfidence) { $e.JoinConfidence = [string]::Intern(([string]$r.SI_JoinConfidence).Trim().ToLowerInvariant()) }
         $basis = $false
         if ($r.PSObject.Properties['SI_IsJoinBasis']) { $bv = [string]$r.SI_IsJoinBasis; $basis = ($bv -eq 'true' -or $bv -eq 'True' -or $bv -eq '1') }
         $t = ([string]$r.SI_IdentifierType).Trim(); $v = ([string]$r.SI_IdentifierValue).Trim().ToLowerInvariant()
         if ($t -and $v) {
-            $ik = $t.ToLowerInvariant() + '|' + $v
-            if (-not $e.Seen.ContainsKey($ik)) { $e.Seen[$ik] = $true; $e.Identifiers.Add([pscustomobject]@{ Type = $t; Value = $v; IsJoinBasis = $basis }) }
-            elseif ($basis) { foreach ($x in $e.Identifiers) { if (($x.Type.ToLowerInvariant() + '|' + $x.Value) -eq $ik) { $x.IsJoinBasis = $true } } }
+            # an asset has a few identifiers: looked through; one with many gets a lookup (Seen) at its 17th
+            $hit = $null
+            if ($null -ne $e.Seen) { $hit = $e.Seen[($t.ToLowerInvariant() + '|' + $v)] }
+            else { foreach ($x in $e.Identifiers) { if ($x.Value -eq $v -and $x.Type -eq $t) { $hit = $x; break } } }
+            if ($null -eq $hit) {
+                $hit = [SIDataIdentifier]::new(); $hit.Type = [string]::Intern($t); $hit.Value = $v; $hit.IsJoinBasis = $basis
+                $e.Identifiers.Add($hit)
+                if ($null -ne $e.Seen) { $e.Seen[($t.ToLowerInvariant() + '|' + $v)] = $hit }
+                elseif ($e.Identifiers.Count -gt 16) { $many = @{}; foreach ($x in $e.Identifiers) { $many[($x.Type.ToLowerInvariant() + '|' + $x.Value)] = $x }; $e.Seen = $many }
+            }
+            elseif ($basis) { $hit.IsJoinBasis = $true }
         }
     }
     $idx
@@ -571,7 +590,7 @@ function Get-SIDataKindCoverage {
     foreach ($f in @($FindingAssets)) {
         if ($null -eq $f) { continue }
         $aid = ([string]$f.SI_AssetId).Trim(); if (-not $aid) { continue }
-        $sd = ''; if ($f.PSObject.Properties['SecurityDomain']) { $sd = [string]$f.SecurityDomain }
+        $sd = ''; if ($f -isnot [System.Management.Automation.PSCustomObject] -or $f.PSObject.Properties['SecurityDomain']) { $sd = [string]$f.SecurityDomain }
         $h = Get-SIDataKindHint -SIAssetId $aid -SecurityDomain $sd
         if ($h -and $implied.Contains($h)) { $implied[$h]++ }
         $ck = [string]$Set.KeyOf[$aid.ToLowerInvariant()]; if (-not $ck) { $ck = $aid }
@@ -611,6 +630,8 @@ function Build-SIDataAssets {
         Returns @{ Assets; Identifiers; KeyOf (lower SI_AssetId -> AssetKey); TierOf (AssetKey -> tier); Skipped; Members
         (AssetKey -> the CI's members, most descriptive first -- the correlation evidence's source records, #299) }.
         Skipped counts identifiers too long for the column (256): reported, never silently cut.
+        -NoIdentifiers: Identifiers stays empty and Skipped 0 -- the load writes them a batch of CIs at a time
+        (Get-SIDataCiIdentifiers, the same rows), never holding the identifiers of every CI.
     #>
     param(
         [AllowEmptyCollection()][object[]]$Profiles = @(),
@@ -618,14 +639,15 @@ function Build-SIDataAssets {
         [hashtable]$Index = @{},
         [hashtable]$Properties = @{},
         [Parameter(Mandatory)][datetime]$SeenAt,
-        [int]$MaxIdentifierLength = 256
+        [int]$MaxIdentifierLength = 256,
+        [switch]$NoIdentifiers
     )
     $members = @{}   # lower SI_AssetId -> member
     $add = {
         param([string]$aid, [string]$kind, [string]$name, $tier, $seen, $attr)
         $aid = $aid.Trim(); if (-not $aid) { return }
         $k = $aid.ToLowerInvariant()
-        if (-not $members.ContainsKey($k)) { $members[$k] = @{ SIAssetId = $aid; Kind = ''; Name = ''; Tier = $null; LastSeen = $null; Attr = $null } }
+        if (-not $members.ContainsKey($k)) { $mNew = [SIDataMember]::new(); $mNew.SIAssetId = $aid; $members[$k] = $mNew }
         $m = $members[$k]
         if ($kind -and -not $m.Kind) { $m.Kind = $kind }
         if ($name -and -not $m.Name) { $m.Name = $name }
@@ -645,13 +667,14 @@ function Build-SIDataAssets {
         $pk = ([string]$p.SI_AssetId).Trim().ToLowerInvariant()
         if ($pk -and $members.ContainsKey($pk)) { $members[$pk].Profiled = $true }
     }
+    # (a typed row is read directly, as in Get-SIDataTierAttribution: .PSObject would leave about 4 KB on each)
     foreach ($f in @($FindingAssets)) {
         if ($null -eq $f) { continue }
         & $add ([string]$f.SI_AssetId) '' ([string]$f.AssetName) (ConvertTo-SIDataTier $f.Tier) $SeenAt.ToUniversalTime()
         # #428: the kind the finding implies -- applied below only when neither a profile nor the map names one
         $fk = ([string]$f.SI_AssetId).Trim().ToLowerInvariant()
         if ($fk -and $members.ContainsKey($fk) -and -not $members[$fk].Hint) {
-            $sd = ''; if ($f.PSObject.Properties['SecurityDomain']) { $sd = [string]$f.SecurityDomain }
+            $sd = ''; if ($f -isnot [System.Management.Automation.PSCustomObject] -or $f.PSObject.Properties['SecurityDomain']) { $sd = [string]$f.SecurityDomain }
             $members[$fk].Hint = Get-SIDataKindHint -SIAssetId $fk -SecurityDomain $sd
         }
     }
@@ -668,12 +691,11 @@ function Build-SIDataAssets {
         $cis[$ck].Members.Add($m)
     }
     $assets = [System.Collections.Generic.List[object]]::new()
-    $ids = [System.Collections.Generic.List[object]]::new()
     $tierOf = @{}
     $ciMembers = @{}   # #299: AssetKey -> the CI's members (SIAssetId, Kind, Name, LastSeen, Profiled), most descriptive first
-    $skipped = 0
     foreach ($ck in @($cis.Keys | Sort-Object)) {
         $ci = $cis[$ck]
+        $cis.Remove($ck)
         $ordered = @($ci.Members | Sort-Object { $i = [array]::IndexOf($script:SIDataKindPriority, [string]$_.Kind); if ($i -lt 0) { 99 } else { $i } }, { [string]$_.SIAssetId })
         $ciMembers[$ci.Key] = $ordered
         $primary = $ordered[0]
@@ -695,10 +717,24 @@ function Build-SIDataAssets {
         # The web app's asset-kind filter matches any of them (a tier-0 Azure VM correlated into its MDE endpoint shows
         # under endpoint AND azure); AssetKind stays the one most descriptive kind, for display.
         $kinds = @($ordered | ForEach-Object { ([string]$_.Kind).ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
-        $assets.Add([pscustomobject]@{ AssetKey = $ci.Key; AssetName = $name; AssetKind = [string]$primary.Kind; AssetKinds = ($kinds -join ';'); Tier = $tier
-                                       KeySource = $ci.Source; LastSeen = $last; PropertiesJson = $props })
+        $row = [SIDataAssetRow]::new()
+        $row.AssetKey = $ci.Key; $row.AssetName = $name; $row.AssetKind = [string]$primary.Kind; $row.AssetKinds = [string]::Intern(($kinds -join ';')); $row.Tier = $tier
+        $row.KeySource = $ci.Source; $row.LastSeen = $last; $row.PropertiesJson = $props
+        $assets.Add($row)
+    }
+    $set = [pscustomobject]@{ Assets = $assets.ToArray(); Identifiers = @(); KeyOf = $keyOf; TierOf = $tierOf; Skipped = 0; Members = $ciMembers }
+    if (-not $NoIdentifiers) { $own = Get-SIDataCiIdentifiers -Assets $set.Assets -Members $ciMembers -Index $Index -MaxIdentifierLength $MaxIdentifierLength; $set.Identifiers = $own.Rows; $set.Skipped = $own.Skipped }
+    $set
+}
+
+function Get-SIDataCiIdentifiers {
+    <# PURE. The identifier rows of these CIs (-Assets and -Members: Build-SIDataAssets' Assets / Members): per member its asset id
+       and every identifier of the map (-Index), each once per CI, in the CIs' order. @{ Rows; Skipped (too long for the column) }. #>
+    param([AllowEmptyCollection()][object[]]$Assets = @(), [hashtable]$Members = @{}, [hashtable]$Index = @{}, [int]$MaxIdentifierLength = 256)
+    $ids = [System.Collections.Generic.List[object]]::new(); $skipped = 0
+    foreach ($a in $Assets) {
         $seenIds = @{}
-        foreach ($m in $ordered) {
+        foreach ($m in @($Members[[string]$a.AssetKey])) {
             $pairs = [System.Collections.Generic.List[object]]::new()
             $pairs.Add([pscustomobject]@{ Type = 'SI_AssetId'; Value = ([string]$m.SIAssetId).ToLowerInvariant() })
             $e = $Index[([string]$m.SIAssetId).ToLowerInvariant()]
@@ -708,11 +744,11 @@ function Build-SIDataAssets {
                 if ($seenIds.ContainsKey($ik)) { continue }
                 $seenIds[$ik] = $true
                 if (([string]$p.Value).Length -gt $MaxIdentifierLength -or ([string]$p.Type).Length -gt 64) { $skipped++; continue }
-                $ids.Add([pscustomobject]@{ AssetKey = $ci.Key; IdentifierType = [string]$p.Type; IdentifierValue = [string]$p.Value; SeenAt = $last })
+                $ids.Add([pscustomobject]@{ AssetKey = $a.AssetKey; IdentifierType = [string]$p.Type; IdentifierValue = [string]$p.Value; SeenAt = $a.LastSeen })
             }
         }
     }
-    [pscustomobject]@{ Assets = $assets.ToArray(); Identifiers = $ids.ToArray(); KeyOf = $keyOf; TierOf = $tierOf; Skipped = $skipped; Members = $ciMembers }
+    [pscustomobject]@{ Rows = $ids.ToArray(); Skipped = $skipped }
 }
 
 function Get-SIDataTierAttribution {
@@ -723,10 +759,14 @@ function Get-SIDataTierAttribution {
     #>
     param([AllowNull()]$Profile)
     if ($null -eq $Profile) { return $null }
-    $get = { param($n) $pp = $Profile.PSObject.Properties[$n]; if ($pp -and $null -ne $pp.Value) { ([string]$pp.Value).Trim() } else { '' } }
+    # a typed row (the data sync's profiles) is read directly: .PSObject on one leaves about 4 KB on it for as long as it is held --
+    # 1 GB over the assets of a large install
+    $get = if ($Profile -is [System.Management.Automation.PSCustomObject]) { { param($n) $pp = $Profile.PSObject.Properties[$n]; if ($pp -and $null -ne $pp.Value) { ([string]$pp.Value).Trim() } else { '' } } }
+           else { { param($n) $pv = $Profile.$n; if ($null -ne $pv) { ([string]$pv).Trim() } else { '' } } }
     $setBy = & $get 'SI_TierSetBy'
     if (-not $setBy) { return $null }
-    [pscustomobject]@{ SetBy = $setBy; Reason = (& $get 'SI_TierReason'); Claims = (& $get 'SI_TierClaims') }
+    $attr = [SIDataTierAttribution]::new(); $attr.SetBy = $setBy; $attr.Reason = (& $get 'SI_TierReason'); $attr.Claims = (& $get 'SI_TierClaims')
+    $attr
 }
 
 function Merge-SIDataTierAttribution {

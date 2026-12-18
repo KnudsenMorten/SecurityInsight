@@ -757,6 +757,8 @@ function Invoke-SIUpdaterLockBeat {
     #>
     param([string]$What = 'an update step', [int]$MinSeconds = 60, [switch]$Force, $NowUtc)
     $now = if ($NowUtc) { ([datetime]$NowUtc).ToUniversalTime() } else { [datetime]::UtcNow }
+    # the mark that keeps the shared image update away is alive as long as this update is (its time is written again)
+    if ($global:SI_UpdaterImageWrites -is [hashtable] -and (Get-Command -Name Update-SIUpdaterImageMark -ErrorAction SilentlyContinue)) { $null = Update-SIUpdaterImageMark }
     # NO FRESH BEAT = DEAD: the update's own sign of life (its 'updater' lock row) is beaten too -- from its first moment,
     # also before (and without) the install lock
     $x = $global:SI_UpdaterExecBeat

@@ -5,8 +5,7 @@
     What these tests keep true:
       * the signal: force only from an ENVIRONMENT signal and only as the JSON boolean true; forceReason kept; the heartbeat
         starts NOTHING for a forced signal (the image check's);
-      * the decision: no force / expired / done once per raisedAt / an off-switch (each of the three) / a large install not
-        named (named, or "all", follows) / already current / gave up after 3 starts / start;
+      * the decision: no force / expired / done once per raisedAt / an off-switch (each of the three) / already current / gave up (a force reaches every install: no large-install rule since 3.1.96);
       * the 15-minute image check reads the force BEFORE its updates-off return, starts caj-si-updater in force-update mode
         once (claimed), reports a refusal once;
       * THE FORCED RUN, in order: hold -> queue clear -> the product's cancel (marked forced) -> leftovers -> queue clear ->
@@ -100,14 +99,6 @@ Describe 'the signal: force only from an environment signal, as the JSON boolean
 }
 
 Describe 'who a force is for (pure)' {
-    It 'names: a whole word of the handle, the name or the resource group, or "all"; never part of a word' {
-        (Test-SIForceNamesInstall -Reason 'owner: update big-at-prod now' -Names @('big-at-prod')).Named | Should -BeTrue
-        (Test-SIForceNamesInstall -Reason 'owner: update ALL installs' -Names @('x')).Named | Should -BeTrue
-        (Test-SIForceNamesInstall -Reason 'owner: update big-at-prod-2' -Names @('big-at-prod')).Named | Should -BeFalse
-        (Test-SIForceNamesInstall -Reason 'install them all' -Names @()).Named | Should -BeTrue
-        (Test-SIForceNamesInstall -Reason 'overall fix' -Names @('x')).Named | Should -BeFalse
-        (Test-SIForceNamesInstall -Reason '' -Names @('x')).Named | Should -BeFalse
-    }
     It 'the off-switches: updates-enabled off, update-now off, the updater blocking code updates -- each named; none = $null' {
         (Get-SIForceOffSwitch -UpdatesSwitch ([pscustomobject]@{ On = $false })).Line | Should -Be 'NOT updated: updates are switched off at this install (SI_InvardiaUpdate_Enabled = off)'
         (Get-SIForceOffSwitch -UpdateNowValue $false).Setting | Should -Be 'SI_UpdateNow_Enabled = off'
@@ -115,7 +106,7 @@ Describe 'who a force is for (pure)' {
         (Get-SIForceOffSwitch -Blocked @('engine-image')).Setting | Should -Be 'SI_UPDATER_BLOCK = engine-image'
         Get-SIForceOffSwitch -UpdatesSwitch ([pscustomobject]@{ On = $true }) -UpdateNowValue '0,1' -Blocked @('templates') | Should -BeNullOrEmpty
     }
-    It 'the decision: none, expired, start, done once per raisedAt, off, large not named / named, already current, gave up' {
+    It 'the decision: none, expired, start, done once per raisedAt, off, already current, gave up' {
         (Get-SIForceDecision -Signal (Sig -Force $false) -Installed '3.1.59' -NowUtc $script:Now).Action | Should -Be 'none'
         (Get-SIForceDecision -Signal (Sig -RaisedAt '2026-11-28T05:00:00Z') -Installed '3.1.59' -NowUtc $script:Now).Action | Should -Be 'expired'
         $start = Get-SIForceDecision -Signal (Sig) -Installed '3.1.59' -NowUtc $script:Now
@@ -126,10 +117,6 @@ Describe 'who a force is for (pure)' {
         (Get-SIForceDecision -Signal (Sig) -Installed '3.1.59' -State $rep -NowUtc $script:Now).Action | Should -Be 'done'
         $off = Get-SIForceDecision -Signal (Sig) -Installed '3.1.59' -OffSwitch (Get-SIForceOffSwitch -UpdatesSwitch ([pscustomobject]@{ On = $false })) -NowUtc $script:Now
         $off.Action | Should -Be 'report'; $off.Line | Should -Match '^NOT updated: updates are switched off at this install \(SI_InvardiaUpdate_Enabled = off\)$'
-        $big = Get-SIForceDecision -Signal (Sig -Reason 'owner: fix the small ones') -Installed '3.1.59' -NamedOnly $true -Names @('big-at-prod') -NowUtc $script:Now
-        $big.Action | Should -Be 'report'; $big.Line | Should -Match '^NOT updated: this is a large install \(SI_Update_ForceNamedOnly is on\)'
-        (Get-SIForceDecision -Signal (Sig -Reason 'owner: big-at-prod now') -Installed '3.1.59' -NamedOnly $true -Names @('big-at-prod') -NowUtc $script:Now).Action | Should -Be 'start'
-        (Get-SIForceDecision -Signal (Sig -Reason 'all') -Installed '3.1.59' -NamedOnly $true -Names @('big-at-prod') -NowUtc $script:Now).Action | Should -Be 'start'
         $cur = Get-SIForceDecision -Signal (Sig) -Installed '3.1.60' -NowUtc $script:Now
         $cur.Action | Should -Be 'report'; $cur.Line | Should -Match 'already runs 3\.1\.60'
         $tried = New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'started' -Attempts 3 | ConvertFrom-Json
@@ -187,15 +174,94 @@ Describe 'the 15-minute image check reads the force' {
         (Invoke-SIUpdaterForceCheck -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -Switches $sw -Seams $seams -NowUtc $script:Now).Action | Should -Be 'done'
         $rep.Count | Should -Be 1
     }
-    It 'a large install (SI_Update_ForceNamedOnly on) not named: reported once, nothing started; named by its environment handle: started' {
-        $st = New-ForceStore -Settings @{ SI_Update_ForceNamedOnly = $true } -EnvRow '{"handle":"big-at-prod","name":"At"}'
-        $rep = New-Object System.Collections.Generic.List[string]
-        $seams = @{ Signal = { Sig -Reason 'owner: fix the others' }; InstallKey = { 'inv-x' }; Deployed = { '3.1.59' }; Start = { throw 'must not start' }; Report = { param($l, $f, $t) $rep.Add($l) }.GetNewClosure() }
-        (Invoke-SIUpdaterForceCheck -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -Seams $seams -NowUtc $script:Now).Action | Should -Be 'report'
-        $rep[0] | Should -Match 'large install'
-        $st2 = New-ForceStore -Settings @{ SI_Update_ForceNamedOnly = $true } -EnvRow '{"handle":"big-at-prod","name":"At"}'
-        $seams2 = @{ Signal = { Sig -Reason 'owner: big-at-prod now' }; InstallKey = { 'inv-x' }; Deployed = { '3.1.59' }; Start = { 'caj-si-updater-f2' } }
-        (Invoke-SIUpdaterForceCheck -Store $st2 -SubscriptionId 's' -ResourceGroup 'rg' -Seams $seams2 -NowUtc $script:Now).Action | Should -Be 'started'
+    It '3.1.96: the 15-minute check reads the install key ITSELF (the update client is not loaded yet) and acts on a force' {
+        # the image check runs before the update client (and its New-SIInvardiaUpdateSeams) is loaded: that function is taken away here
+        $saved = ${function:New-SIInvardiaUpdateSeams}; if ($saved) { Remove-Item -Path 'function:New-SIInvardiaUpdateSeams' }
+        $script:SIFTKeyReads = New-Object System.Collections.Generic.List[string]
+        if (-not (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) { function global:Get-SIKeyVaultSecretValue { param([string]$VaultName, [string]$Name) } }
+        Mock Get-SIKeyVaultSecretValue { $script:SIFTKeyReads.Add("$VaultName|$Name"); if ($Name -eq 'SI-Invardia-InstallKey') { 'inv-TESTKEY0123456789abcdefghij' } }
+        Mock Read-SIUpdaterForceSignal { if ("$InstallKey" -match '^inv-') { [pscustomobject]@{ Signal = (Sig); Why = '' } } else { [pscustomobject]@{ Signal = $null; Why = 'no install key' } } }
+        try {
+            Get-Command -Name New-SIInvardiaUpdateSeams -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+            $st = New-ForceStore; $script:SIFTStarted = New-Object System.Collections.Generic.List[object]
+            $r = Invoke-SIUpdaterForceCheck -Env @{ SI_UPDATER_KEY_VAULT = 'kv-si-test'; SI_UPDATER_RING = '1' } -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now `
+                     -Seams @{ Deployed = { '3.1.59' }; Start = { param($Ev) $script:SIFTStarted.Add($Ev); 'caj-si-updater-f9' } }
+            @($script:SIFTKeyReads) | Should -Contain 'kv-si-test|SI-Invardia-InstallKey'
+            Should -Invoke Read-SIUpdaterForceSignal -Times 1 -ParameterFilter { $InstallKey -eq 'inv-TESTKEY0123456789abcdefghij' -and $Ring -eq 1 }
+            $r.Action | Should -Be 'started' -Because 'a force is never missed because the key was not read'
+            $script:SIFTStarted[0]['SI_UPDATER_MODE'] | Should -Be 'force-update'
+        } finally {
+            if ($saved) { Set-Item -Path 'function:global:New-SIInvardiaUpdateSeams' -Value $saved }
+            Remove-Variable -Name SIFTKeyReads -Scope Script -ErrorAction SilentlyContinue
+        }
+    }
+    It '3.1.96: a signal that could not be read is said in one warning line -- never a silent none' {
+        $script:SIFTSaid = New-Object System.Collections.Generic.List[string]; $said = $script:SIFTSaid
+        Mock Write-UpdLog { $script:SIFTSaid.Add([string]$m) }
+        Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = 'HTTP 503' } }
+        $r = Invoke-SIUpdaterForceCheck -Env @{ SI_UPDATER_RING = '1' } -Store (New-ForceStore) -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ InstallKey = { 'inv-x' } }
+        $r.Action | Should -Be 'none'
+        @($said | Where-Object { $_ -like 'WARNING: forced update: not checked -- *' }) | Should -Be @('WARNING: forced update: not checked -- HTTP 503')
+        Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = '' } }
+        $said.Clear(); $null = Invoke-SIUpdaterForceCheck -Env @{ SI_UPDATER_RING = '1' } -Store (New-ForceStore) -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ InstallKey = { 'inv-x' } }
+        @($said | Where-Object { $_ -like 'WARNING: forced update*' }).Count | Should -Be 0 -Because 'no signal (and nothing failed) says nothing'
+    }
+    It '3.1.96: no install key BY DESIGN (Community, no licence) says nothing; a Pro install without its key warns' {
+        # the route rule as it ships (only this function, from the update client's syntax tree: the file's load-time code does not run here)
+        $ra = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1'), [ref]$null, [ref]$null)
+        $rf = $ra.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-SIUpdaterUpdateRoute' }, $true)
+        $rf | Should -Not -BeNullOrEmpty
+        . ([scriptblock]::Create($rf.Extent.Text))
+        $script:SIFTSaid = New-Object System.Collections.Generic.List[string]; $said = $script:SIFTSaid
+        Mock Write-UpdLog { $script:SIFTSaid.Add([string]$m) }
+        Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = 'no install key' } }
+        $run = { param($Seams, $Env = @{ SI_UPDATER_RING = '1' }) $said.Clear(); $null = Invoke-SIUpdaterForceCheck -Env $Env -Store (New-ForceStore) -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams $Seams; @($said | Where-Object { $_ -like 'WARNING: forced update: not checked*' }).Count }
+        (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { 'community' } }) | Should -Be 0 -Because 'the Community edition has no key by design'
+        (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { '' } } @{ SI_UPDATER_RING = '1'; SI_UPDATER_SOURCE = 'community' }) | Should -Be 0 -Because 'an install made before the edition tag says so in its job'
+        (& $run @{ InstallKey = { '' }; HasLicence = { $true }; Edition = { 'community' } }) | Should -Be 1 -Because 'a licence is installed: its key must be there'
+        (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { 'pro' } }) | Should -Be 1 -Because 'a Pro install without its key warns'
+        (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { '' } }) | Should -Be 1 -Because 'an edition that is not known is not Community'
+    }
+    It '3.1.96: at an install the check finds the route rule -- the update client is dot-sourced in the scope that runs the image check, before it' {
+        $P = [System.Management.Automation.Language.Parser]
+        $scopeOf = { param($n) $p = $n.Parent; while ($p -and $p -isnot [System.Management.Automation.Language.ScriptBlockAst]) { $p = $p.Parent }; $p }
+        $fnOf = { param($n) $p = $n.Parent; while ($p -and $p -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $p = $p.Parent }; if ($p) { $p.Name } else { '' } }
+        $sa = $P::ParseFile((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'), [ref]$null, [ref]$null)
+        # the one place the update client is loaded: $hook = ... 'SI-UpdaterInvardia.ps1', then ". $hook"
+        $sets = @($sa.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$hook' }, $true))
+        $sets.Count | Should -Be 1; $sets[0].Right.Extent.Text | Should -Match "_shared/SI-UpdaterInvardia\.ps1'"
+        $dots = @($sa.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -eq 'Dot' -and $n.CommandElements[0].Extent.Text -eq '$hook' }, $true))
+        $dots.Count | Should -Be 1
+        $calls = @($sa.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-SIUpdaterImageCheckRun' }, $true))
+        $calls.Count | Should -Be 1
+        $dotScope = & $scopeOf $dots[0]; $callScope = & $scopeOf $calls[0]
+        (& $scopeOf $sets[0]) | Should -Be $dotScope -Because 'the path and the load are in one scope'
+        $sets[0].Extent.StartOffset | Should -BeLessThan $dots[0].Extent.StartOffset
+        (& $fnOf $dots[0]) | Should -Be 'Invoke-SIUpdaterCore'; (& $fnOf $calls[0]) | Should -Be 'Invoke-SIUpdaterCore'
+        $up = $callScope; $found = $false; while ($up) { if ($up -eq $dotScope) { $found = $true; break }; $up = & $scopeOf $up }
+        $found | Should -BeTrue -Because 'the image check runs in the scope the update client was loaded into (or one below it)'
+        $dots[0].Extent.StartOffset | Should -BeLessThan $calls[0].Extent.StartOffset -Because 'the update client is loaded before the image check'
+        # nothing between the load and its scope makes it conditional
+        $up = $dots[0].Parent; while ($up -and $up -ne $dotScope) { $up | Should -Not -BeOfType ([System.Management.Automation.Language.IfStatementAst]); $up | Should -Not -BeOfType ([System.Management.Automation.Language.LoopStatementAst]); $up | Should -Not -BeOfType ([System.Management.Automation.Language.SwitchStatementAst]); $up = $up.Parent }
+        # the route rule is in that client, and the force check is reached from the image check run
+        $ra = $P::ParseFile((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1'), [ref]$null, [ref]$null)
+        @($ra.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-SIUpdaterUpdateRoute' -and -not ($n.Parent -and (& $fnOf $n)) }, $true)).Count | Should -Be 1
+        $ia = $P::ParseFile((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterImageCheck.ps1'), [ref]$null, [ref]$null)
+        $fc = @($ia.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-SIUpdaterForceCheck' }, $true))
+        $fc.Count | Should -BeGreaterThan 0
+        foreach ($c in $fc) { (& $fnOf $c) | Should -Be 'Invoke-SIUpdaterImageCheckRun' }
+    }
+    It '3.1.96: the large-install switch is gone -- a force reaches every install' {
+        (Get-Command -Name Get-SIForceDecision).Parameters.Keys | Should -Not -Contain 'NamedOnly'
+        Get-Command -Name Test-SIForceNamesInstall -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+        (Get-SIForceUpdateContract).Contains('NamedOnlySetting') | Should -BeFalse
+        foreach ($p in 'container\updater\_shared\SI-UpdaterForce.ps1', 'engine\_shared\SI-ForceUpdate.ps1', 'config\SecurityInsight.custom.sample.reference.ps1') { [IO.File]::ReadAllText((Join-Path $script:SIRoot $p)) | Should -Not -Match 'SI_Update_ForceNamedOnly' -Because $p }
+        $cat = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'config\settings.catalog.locked.json')) | ConvertFrom-Json
+        @($cat.settings | Where-Object { $_.name -eq 'SI_Update_ForceNamedOnly' }).Count | Should -Be 0
+        @($cat.retired) | Should -Contain 'SI_Update_ForceNamedOnly'
+        # a large install that still has the switch set is forced like any other
+        $st = New-ForceStore -Settings @{ SI_Update_ForceNamedOnly = $true } -EnvRow '{"handle":"big-at-prod"}'
+        (Invoke-SIUpdaterForceCheck -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ Signal = { Sig -Reason 'owner: the others' }; InstallKey = { 'inv-x' }; Deployed = { '3.1.59' }; Start = { 'caj-si-updater-f3' } }).Action | Should -Be 'started'
     }
     It 'no force: nothing, nothing said; the image check reads the force BEFORE its updates-off return and ends when it started one' {
         $st = New-ForceStore
@@ -243,14 +309,6 @@ Describe 'THE FORCED RUN: hold, clear, cancel, leftovers, clear, update, read ba
             @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Be ('report:NOT updated: updates are switched off at this install ({0})' -f $case.Want)
             $r.Row.phase | Should -Be 'not-updated'
         }
-    }
-    It 'a large install the force does not name: NOT updated, nothing held or cancelled; named: it goes on' {
-        $st = New-ForceStore -Settings @{ SI_Update_ForceNamedOnly = $true } -EnvRow '{"handle":"big-a-prod"}'
-        $r = Invoke-Force -Store $st -Reason 'owner: the private one'
-        @($r.Log | Where-Object { $_ -like 'stop:*' }).Count | Should -Be 0
-        @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match '^report:NOT updated: this is a large install'
-        $st2 = New-ForceStore -Settings @{ SI_Update_ForceNamedOnly = $true } -EnvRow '{"handle":"big-a-prod"}'
-        (Invoke-Force -Store $st2 -Reason 'owner: big-a-prod and the rest').Rc | Should -Be 0
     }
     It 'after the cancel''s grace (timeout): the leftovers are stopped here, then the product''s cancel once more closes the record -- then the update' {
         $st = New-ForceStore

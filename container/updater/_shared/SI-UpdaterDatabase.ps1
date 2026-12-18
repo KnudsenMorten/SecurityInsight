@@ -948,6 +948,38 @@ function Get-SIUpdaterDbJobOtherRunText {
     'the last result recorded is of another run of the job ({0}{1})' -f $run, $by
 }
 
+function Invoke-SIUpdaterSupportQueryRegister {
+    <#
+        3.1.99 (framework PRIVATE-SUPPORT-READ-1, SUPPORT-QUERY): THE UPDATE'S registration of the read identity at Invardia
+        (Register-SISupportQueryIdentity, setup\_shared\SI-SupportQuerySetup.ps1), right after the identity is read back. The
+        install key and the install's lasting id are read from the install's Key Vault (SI_UPDATER_KEY_VAULT) the same way the
+        updater's other Invardia calls read them (SI-Invardia-InstallKey; SI-InstallId, read only); the base is
+        SI_UPDATER_INVARDIA_BASE_URL (only Invardia's own is taken). Returns the line to log (WARNING: when it is one). Never
+        throws, never fails the update, never says the key.
+        -Seams (tests): ReadSecret { param($Name) }, Http (Register-SISupportQueryIdentity's).
+    #>
+    param([AllowEmptyString()][string]$ObjectId = '', [string]$SIRoot = '', [hashtable]$Env = @{}, [hashtable]$Seams = @{})
+    try {
+        if (-not (Get-Command -Name Register-SISupportQueryIdentity -ErrorAction SilentlyContinue)) { return '' }
+        $get = { param($n) if ($Env -and $Env.ContainsKey($n)) { [string]$Env[$n] } else { [string][Environment]::GetEnvironmentVariable($n) } }
+        $read = $Seams['ReadSecret']
+        if (-not $read) {
+            $vault = & $get 'SI_UPDATER_KEY_VAULT'
+            $read = { param([string]$Name) if ($vault -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) { [string](Get-SIKeyVaultSecretValue -VaultName $vault -Name $Name) } else { '' } }.GetNewClosure()
+        }
+        $key = ''; try { $key = ([string](& $read 'SI-Invardia-InstallKey')).Trim() } catch { $key = '' }
+        if (-not (Get-Command -Name Get-SIInvardiaInstallId -ErrorAction SilentlyContinue) -and $SIRoot) {
+            $idLib = [IO.Path]::Combine($SIRoot, 'engine', '_shared', 'SI-InvardiaInstallId.ps1'); if (Test-Path -LiteralPath $idLib) { . $idLib }
+        }
+        $iid = if (Get-Command -Name Get-SIInvardiaInstallId -ErrorAction SilentlyContinue) { Get-SIInvardiaInstallId -ReadSecret $read } else { '' }
+        $a = @{ ObjectId = $ObjectId; InstallKey = $key; InstallId = $iid; BaseUrl = (& $get 'SI_UPDATER_INVARDIA_BASE_URL') }
+        if ($Seams['Http']) { $a.Http = $Seams['Http'] }
+        $r = Register-SISupportQueryIdentity @a
+        $key = $null
+        if ($r.Warn) { 'WARNING: ' + $r.Line } else { $r.Line }
+    } catch { 'WARNING: support query: the read identity is not registered at Invardia ({0}) -- the next update registers it again (si-upd-0820)' -f $_.Exception.GetType().Name }
+}
+
 function Invoke-SIUpdaterDbJob {
     <#
         Framework SEC-08 (Invardia DESIGN ch 12, points 2, 5, 7, 9, 10) and §4.5 SQL-ADMIN-GROUP G2-G5: THE DATABASE SETUP JOB
@@ -985,7 +1017,9 @@ function Invoke-SIUpdaterDbJob {
           [int]$LateResultSeconds = 300, [int]$LateResultPollSeconds = 15,
           # 3.1.92 (the post-roll run, Invoke-SIUpdaterPostRollDbInit): the image the job runs, pinned by its registry digest
           # ('' = the engine jobs' image, as before the roll)
-          [string]$Image = '')
+          [string]$Image = '',
+          # 3.1.99: the support-query registration's seams (Invoke-SIUpdaterSupportQueryRegister -Seams: ReadSecret, Http)
+          [hashtable]$SupportQuerySeams = @{})
     $res = { param($ok, $a, $why) [pscustomobject]@{ Ok = $ok; Action = $a; Reason = $why } }
     try {
         if (-not $Store -or -not $Store.Invoke) { return (& $res $true 'skipped' 'no Pro database on this install') }
@@ -1034,6 +1068,12 @@ function Invoke-SIUpdaterDbJob {
         if (Get-Command -Name Set-SIDbInitEnvironmentLogs -ErrorAction SilentlyContinue) { Write-UpdLog ((Set-SIDbInitEnvironmentLogs -Arm $Arm -EnvironmentId $tpl.EnvironmentId -WorkspaceResourceId $tpl.WorkspaceResourceId).Line) }
         $body = Get-SIDbInitJobBody -Location $tpl.Location -EnvironmentId $tpl.EnvironmentId -Image $(if ("$Image".Trim()) { "$Image".Trim() } else { $tpl.Image }) -RegistryServer $tpl.RegistryServer -PullIdentityId $tpl.PullIdentityId `
                     -IdentityId $mi.Id -IdentityClientId $mi.ClientId -Server $server -Database $db -LedgerDatabase $n.LedgerDatabase -Principals $principals -SignedGrants $signed -EngineRoleOnly $roleOnly
+        # the marks of the image it runs (which version it was built from): this release's when its own image is named, else the
+        # version of the engine job whose image it takes
+        if (Get-Command -Name Set-SIBodyImageMarks -ErrorAction SilentlyContinue) {
+            $cv = if ("$Image".Trim()) { [string](Get-SIUpdaterReleaseVersion -SIRoot $SIRoot) } else { Get-SIResourceTag -Resource (@($jobs | Where-Object { [string](Get-SIDbInitProp $_ @('name')) -eq $tpl.Name })[0]) -Name (Get-SIImageMarkNames).Code }
+            Set-SIBodyImageMarks -Body $body -CodeVersion $cv
+        }
         $job = Set-SIDbInitJob -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Body $body -Sleep $Sleep
         if (-not $job.Ok) { $why = 'WARNING: the database setup job: {0} -- checked again at the next update' -f $job.Problem; Write-UpdLog $why; return (& $res $true 'not-ready' $why) }
         # ---- 1b. G5: the updater's own Graph permissions, checked (never granted here; never a hold); G5a: the retired
@@ -1089,7 +1129,12 @@ function Invoke-SIUpdaterDbJob {
             try {
                 . $sqLib
                 $sqMi = Set-SISupportQueryIdentity -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Location $tpl.Location -Sleep $Sleep
-                if ($sqMi.Ok) { $extra['SI_DBINIT_SUPPORT_READ'] = $sqMi.ClientId; if ($sqMi.Made) { Write-UpdLog ('support query: the read identity {0} was made, and read back' -f (Get-SISupportQueryNames).Identity) } }
+                if ($sqMi.Ok) {
+                    $extra['SI_DBINIT_SUPPORT_READ'] = $sqMi.ClientId; if ($sqMi.Made) { Write-UpdLog ('support query: the read identity {0} was made, and read back' -f (Get-SISupportQueryNames).Identity) }
+                    # 3.1.99 (PRIVATE-SUPPORT-READ-1): registered at Invardia on every update (a refusal is a warning, never a hold)
+                    $sqReg = Invoke-SIUpdaterSupportQueryRegister -ObjectId $sqMi.PrincipalId -SIRoot $SIRoot -Env $Env -Seams $SupportQuerySeams
+                    if ($sqReg) { Write-UpdLog $sqReg }
+                }
                 else { Write-UpdLog ('WARNING: support query: {0} -- the database setup job leaves the support read out this time; the next update tries again' -f $sqMi.Problem) }
             } catch { Write-UpdLog ('WARNING: support query: the read identity was not checked ({0}) -- the next update tries again' -f $_.Exception.Message) }
         }
@@ -1194,33 +1239,78 @@ $script:SIUpdaterPostRollDbInit = @{ Code = 'si-upd-0814'; Repo = 'si-orchestrat
 
 function Get-SIUpdaterReleaseOrchestratorImage {
     <#
-        The release's OWN engine image, pinned by its registry digest: <-RegistryServer>/si-orchestrator@sha256:<digest of the
-        release's tag>. The tag is the one the roll builds (setup\_shared\SI-ContainerUpdate.ps1 Get-SIContainerImageTag over
-        -SIRoot's VERSION and content hash -- kept in $global:SI_UpdaterSupportQueryTag, which the support query step reuses).
-        -Tag / -Digest { param($LoginServer, $Repo, $Tag) } are test seams (default: Get-SIAcrManifestDigest). Never throws.
-        Returns @{ Ok; Image; Tag; Digest; Why }.
+        The release's engine image for the jobs the updater writes beside the roll (the database setup job, the support query
+        job): THE IMAGE THE ENGINE JOBS RUN NOW, read back, pinned by its digest -- <login>/si-orchestrator@sha256:<...>. Never worked
+        out from the files here: the updater's own container holds only a part of the release, so a hash over them never names
+        the image the update built.
+        FAIL CLOSED -- Ok only when ALL of this holds, else Why says both values and nothing may be started:
+          1. the install's jobs are read, and every engine job (Test-SIUpdaterEngineJob; not the two jobs above and not a one-off
+             support job -- their image is written by other steps) names si-orchestrator in the install's OWN registry;
+          2. each one is THIS release (-Version): its tag v<version>-<hash> says so -- or, for an image named by its digest alone, its
+             mark invardia-code-version (a mark beside a tag is not asked: an updater from before the mark leaves it behind);
+          3. they all run the SAME image (digest);
+          4. THE REGISTRY says so too: it names that digest by a tag v<version>-<hash>, or as the security image update's build of this
+             version (Get-SISharedImageState). A job's own image and tags alone are never enough -- whoever may change an engine
+             job could write them, and these jobs run as other identities.
+        -Jobs: the jobs, ARM shape (else read: -ResourceGroup, -SubscriptionId). Seams: -Digest { param($LoginServer, $Repo, $Tag) },
+        -TagsOf { param($Repo, $Digest) } -> @{ Found; Tags }, -BaseCheck. Returns @{ Ok; Image; Digest; Why }. Never throws.
     #>
-    param([Parameter(Mandatory)][string]$SIRoot, [AllowEmptyString()][string]$RegistryServer, [string]$Tag = '', [scriptblock]$Digest)
-    $no = { param($w, $t = '') [pscustomobject]@{ Ok = $false; Image = ''; Tag = [string]$t; Digest = ''; Why = [string]$w } }
+    param([AllowEmptyString()][string]$RegistryServer, [AllowEmptyString()][string]$Version, [AllowNull()][object[]]$Jobs, [string]$ResourceGroup = '', [string]$SubscriptionId = '',
+          [scriptblock]$Digest, [scriptblock]$TagsOf, [scriptblock]$BaseCheck)
+    $no = { param($w) [pscustomobject]@{ Ok = $false; Image = ''; Digest = ''; Why = [string]$w } }
+    $short = { param($e) (("$($e.Exception.Message)") -split "`n")[0] }
     try {
-        if (-not "$RegistryServer".Trim()) { return (& $no 'the install''s registry is not known to this run') }
-        $t = "$Tag".Trim()
-        if (-not $t) { $t = "$global:SI_UpdaterSupportQueryTag".Trim() }
-        if (-not $t) {
-            if (-not (Get-Command -Name Get-SIContainerImageTag -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-ContainerUpdate.ps1')) }
-            $ver = ([IO.File]::ReadAllText([IO.Path]::Combine($SIRoot, 'VERSION'))).Trim()
-            $t = Get-SIContainerImageTag -Version $ver -ContentHash (Get-SIContainerContentHash -SolutionRoot $SIRoot)
-            $global:SI_UpdaterSupportQueryTag = $t
+        $login = "$RegistryServer".Trim().ToLowerInvariant(); $ver = "$Version".Trim(); $repo = [string]$script:SIUpdaterPostRollDbInit.Repo
+        if (-not $login) { return (& $no 'the install''s registry is not known to this run') }
+        if ($ver -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { return (& $no 'the version of this release is not known to this run') }
+        if (-not $PSBoundParameters.ContainsKey('Jobs')) {
+            try { $Jobs = @(Get-SIUpdaterJobs -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId) } catch { return (& $no ('the engine jobs could not be read ({0})' -f (& $short $_))) }
         }
-        if (-not $Digest) {
-            if (-not (Get-Command -Name Get-SIAcrManifestDigest -ErrorAction SilentlyContinue)) { return (& $no 'this updater cannot read the registry''s digest' $t) }
-            $Digest = { param($LoginServer, $Repo, $ImageTag) Get-SIAcrManifestDigest -Rest (Get-SIUpdaterRest) -LoginServer $LoginServer -Repo $Repo -Tag $ImageTag -ExpectedLoginServer $LoginServer }
+        $isBuild = { param($v) $v -ceq $ver -or $v -cmatch ('^' + [regex]::Escape($ver) + '\.\d{8,}$') }   # (a mark may name the build: 3.0.0.202610142040)
+        $tagRx = '^v' + [regex]::Escape($ver) + '-[0-9a-f]{12}$'
+        $rx = '^' + [regex]::Escape($login) + '/' + [regex]::Escape($repo) + '(?::(?<t>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(?:@(?<d>sha256:[0-9a-f]{64}))?$'
+        $rows = New-Object System.Collections.Generic.List[object]; $tagDigest = @{}
+        foreach ($j in @($Jobs | Where-Object { $_ })) {
+            $name = [string]$j.name
+            if ($name -in 'caj-si-dbinit', 'caj-si-support-query', 'caj-si-supportsql', 'caj-si-supportread') { continue }
+            $img = ''; try { $img = ([string]@($j.properties.template.containers | Where-Object { $_ })[0].image).Trim() } catch { $img = '' }
+            if (-not $img -and $name -like 'caj-si-*') { return (& $no ('the image of {0} could not be read' -f $(if ($name) { $name } else { 'a job' }))) }
+            if (-not (Test-SIUpdaterEngineJob -Name $name -Image $img -ImageMark (Get-SIUpdaterJobMark -Job $j -Name 'invardia-image') -LoginServer $login)) { continue }
+            $m = [regex]::Match($img, $rx)
+            if (-not $m.Success -or (-not $m.Groups['t'].Success -and -not $m.Groups['d'].Success)) { return (& $no ('{0} runs {1}, which is not an image of {2}/{3}' -f $name, $img, $login, $repo)) }
+            $tag = [string]$m.Groups['t'].Value; $dg = [string]$m.Groups['d'].Value
+            $mark = (Get-SIUpdaterJobMark -Job $j -Name 'invardia-code-version').Trim()
+            $tv = if ($tag -match '^v(\d+(?:\.\d+){1,3})-') { $Matches[1] } else { '' }
+            if (-not $tag -and $mark -and -not (& $isBuild $mark)) { return (& $no ('{0} runs SecurityInsight {1} ({2}), this release is {3}' -f $name, $mark, $img, $ver)) }
+            if ($tag -and $tag -cnotmatch $tagRx) { return (& $no ('{0} runs {1}{2}, this release is {3}' -f $name, $(if ($tv) { "SecurityInsight $tv, " } else { '' }), $img, $ver)) }
+            if (-not $mark -and -not $tag) { return (& $no ('which version {0} runs is not known ({1}), this release is {2}' -f $name, $img, $ver)) }
+            if (-not $dg) {
+                if (-not $tagDigest.ContainsKey($tag)) {
+                    if (-not $Digest) { $Digest = { param($LoginServer, $Repo, $ImageTag) Get-SIAcrManifestDigest -Rest (Get-SIUpdaterRest) -LoginServer $LoginServer -Repo $Repo -Tag $ImageTag -ExpectedLoginServer $LoginServer } }
+                    $x = ''; try { $x = ([string](& $Digest $login $repo $tag)).Trim().ToLowerInvariant() } catch { return (& $no ('the registry''s digest of {0}:{1}, which {2} runs, could not be read ({3})' -f $repo, $tag, $name, (& $short $_))) }
+                    if ($x -cnotmatch '^sha256:[0-9a-f]{64}$') { return (& $no ('the registry has no digest for {0}:{1}, which {2} runs' -f $repo, $tag, $name)) }
+                    $tagDigest[$tag] = $x
+                }
+                $dg = $tagDigest[$tag]
+            }
+            $rows.Add([pscustomobject]@{ Name = $name; Job = $j; Image = $img; Digest = $dg; Mark = $(if ($mark -and -not $tag) { $mark } else { $ver }) })
         }
-        $d = ''
-        try { $d = ([string](& $Digest $RegistryServer.Trim() $script:SIUpdaterPostRollDbInit.Repo $t)).Trim().ToLowerInvariant() } catch { return (& $no ('the registry''s digest of {0}:{1} could not be read ({2})' -f $script:SIUpdaterPostRollDbInit.Repo, $t, $_.Exception.Message) $t) }
-        if ($d -notmatch '^sha256:[0-9a-f]{64}$') { return (& $no ('the registry has no digest for {0}:{1}' -f $script:SIUpdaterPostRollDbInit.Repo, $t) $t) }
-        [pscustomobject]@{ Ok = $true; Image = ('{0}/{1}@{2}' -f $RegistryServer.Trim(), $script:SIUpdaterPostRollDbInit.Repo, $d); Tag = $t; Digest = $d; Why = '' }
-    } catch { & $no ('the release''s image could not be found ({0})' -f $_.Exception.Message) }
+        if (-not $rows.Count) { return (& $no ('no engine job of {0}/{1} was found at this install' -f $login, $repo)) }
+        $first = $rows[0]
+        $other = @($rows | Where-Object { $_.Digest -cne $first.Digest })[0]
+        if ($other) { return (& $no ('the engine jobs run different images: {0} runs {1}, {2} runs {3}' -f $first.Name, $first.Image, $other.Name, $other.Image)) }
+        # the registry's own word for that digest (a tag read there above is that already)
+        if (@($tagDigest.Values) -cnotcontains $first.Digest) {
+            if (-not $TagsOf) { $TagsOf = { param($Repo, $ImageDigest) Get-SIAcrDigestTags -Rest (Get-SIUpdaterRest) -LoginServer $login -Repo $Repo -Digest $ImageDigest -ExpectedLoginServer $login } }
+            $t = $null; try { $t = & $TagsOf $repo $first.Digest } catch { return (& $no ('the registry could not say which image {0} runs ({1})' -f $first.Name, (& $short $_))) }
+            if (-not @(@($t.Tags) | Where-Object { [string]$_ -cmatch $tagRx }).Count) {
+                $sa = @{ Resource = $first.Job; LoginServer = $login; Repo = $repo; CodeVersion = $first.Mark; TagsOf = $TagsOf }; if ($BaseCheck) { $sa.BaseCheck = $BaseCheck }
+                $st = if (Get-Command -Name Get-SIUpdaterSharedImage -ErrorAction SilentlyContinue) { Get-SIUpdaterSharedImage @sa } else { $null }
+                if (-not $st -or -not $st.Ok) { return (& $no ('{0} runs {1}, and the registry does not name it as a build of {2}{3}' -f $first.Name, $first.Image, $ver, $(if ($st -and $st.Why) { " ($($st.Why))" } else { '' }))) }
+            }
+        }
+        [pscustomobject]@{ Ok = $true; Image = ('{0}/{1}@{2}' -f $login, $repo, $first.Digest); Digest = $first.Digest; Why = '' }
+    } catch { & $no ('the image the engine jobs run could not be told ({0})' -f (& $short $_)) }
 }
 
 function Get-SIUpdaterDbInitRunning {
@@ -1368,8 +1458,9 @@ function Invoke-SIUpdaterPostRollDbInitOnce {
         On a version change the RUNNING (old) updater runs the database setup job before the roll -- on the engine jobs' image
         of that moment (the old one) and with the settings its own (old) code hands the job. So THE POST-ROLL RUN (the
         release's own updater image, #1262) starts caj-si-dbinit ONCE MORE, on every post-roll run (no version compare):
-          * on the release's OWN engine image, pinned by its registry digest as read (Get-SIUpdaterReleaseOrchestratorImage);
-            not readable = not started (a warning, si-upd-0814) -- never another image;
+          * on the release's engine image: the one the engine jobs run now, read back, all of them on this release and on one
+            digest the registry names (Get-SIUpdaterReleaseOrchestratorImage); anything else = not started (a warning,
+            si-upd-0814, with both values) -- never another image;
           * with the settings THIS code hands it (the same Invoke-SIUpdaterDbJob the update runs: the principals, the switches,
             the support read identity, least privilege, the sign-in store drop) -- so a grant or DENY new in the release lands
             in the SAME update; with the signed grant procedure off, the engine's grants (its role, its read right on the
@@ -1381,14 +1472,14 @@ function Invoke-SIUpdaterPostRollDbInitOnce {
             LOUD warning (the run report, step post-roll, si-upd-0814) -- never a silent pass, never a rollback of the release
             (it is installed; the job is tried again at the updater's next run -- the pending mark).
         The job is idempotent (every batch reads first and changes only what differs). Never throws.
-        Seams (tests): -Arm, -Lists, -Graph, -GraphRoles, -Sleep, -Now, -Env, -Image (the pinned image), -RegistryServer, -Tag,
+        Seams (tests): -Arm, -Lists, -Graph, -GraphRoles, -Sleep, -Now, -Env, -Image (the pinned image), -RegistryServer, -TagsOf,
         -Digest, -Gate { param($Holder) } -> the gate's answer, -ExitGate { param($Holder) }, -SettleWaits, -LateResultSeconds.
         Returns @{ Ok; Action = skipped | no-image | waits | busy | ok | waiting | not-ready | failed; Reason; Image }.
     #>
     param([Parameter(Mandatory)][string]$SIRoot, $Store, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$SubscriptionId,
           [hashtable]$Env = @{}, [scriptblock]$Arm, [scriptblock]$Lists, [scriptblock]$Graph, [scriptblock]$GraphRoles,
           [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Now = { [datetime]::UtcNow }, [int]$TimeoutSeconds = 1500,
-          [string]$Image = '', [AllowNull()]$RegistryServer = $null, [string]$Tag = '', [scriptblock]$Digest,
+          [string]$Image = '', [AllowNull()]$RegistryServer = $null, [scriptblock]$Digest, [scriptblock]$TagsOf,
           [scriptblock]$Gate, [scriptblock]$ExitGate, [int[]]$SettleWaits = @(300, 600, 900), [int]$LateResultSeconds = 300)
     $c = $script:SIUpdaterPostRollDbInit
     $res = { param($ok, $a, $why, $img = '') [pscustomobject]@{ Ok = [bool]$ok; Action = $a; Reason = [string]$why; Image = [string]$img } }
@@ -1414,8 +1505,13 @@ function Invoke-SIUpdaterPostRollDbInitOnce {
                 $acr = if ($Env.ContainsKey('SI_UPDATER_ACR')) { [string]$Env['SI_UPDATER_ACR'] } else { [string][Environment]::GetEnvironmentVariable('SI_UPDATER_ACR') }
                 if ("$acr".Trim() -and (Get-Command -Name Get-SIUpdaterRegistry -ErrorAction SilentlyContinue)) { try { $RegistryServer = [string](Get-SIUpdaterRegistry -AcrName $acr.Trim() -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup).loginServer } catch { $RegistryServer = '' } }
             }
-            $ri = Get-SIUpdaterReleaseOrchestratorImage -SIRoot $SIRoot -RegistryServer ([string]$RegistryServer) -Tag $Tag -Digest $Digest
-            if (-not $ri.Ok) { $why = 'the database setup job {0} was not started in the post-roll run: {1} -- the job last ran on the previous image; it is tried again at the updater''s next run' -f $n.Job, $ri.Why; & $loud $why; return (& $res $false 'no-image' $why) }
+            # the image the engine jobs RUN, read back, when they all run THIS release (Get-SIUpdaterReleaseOrchestratorImage)
+            $ra = @{ RegistryServer = [string]$RegistryServer; Version = $ver; ResourceGroup = $ResourceGroup; SubscriptionId = $SubscriptionId }
+            if ($Digest) { $ra.Digest = $Digest }; if ($TagsOf) { $ra.TagsOf = $TagsOf }
+            $ri = $null
+            if ($Lists) { try { $ra.Jobs = @(& $Lists 'jobs' | ForEach-Object { $_ }) } catch { $ri = [pscustomobject]@{ Ok = $false; Image = ''; Why = ('the engine jobs could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]) } } }
+            if (-not $ri) { $ri = Get-SIUpdaterReleaseOrchestratorImage @ra }
+            if (-not $ri.Ok) { $why = 'the database setup job {0} was not started in the post-roll run: {1} -- it is never started on another image; it is tried again at the updater''s next run' -f $n.Job, $ri.Why; & $loud $why; return (& $res $false 'no-image' $why) }
             $img = $ri.Image
         }
         if ($img -notmatch '@sha256:[0-9a-f]{64}$') { $why = 'the database setup job {0} was not started in the post-roll run: the image {1} is not pinned by its digest' -f $n.Job, $img; & $loud $why; return (& $res $false 'no-image' $why) }
@@ -1449,6 +1545,11 @@ function Invoke-SIUpdaterPostRollDbInitOnce {
                 $why = 'the database setup job {0} was not started in the post-roll run: execution {1} still runs after {2} s -- a second run is never started beside it; it is tried again at the updater''s next run' -f $n.Job, $running, $w.Seconds
                 & $loud $why; return (& $res $false 'busy' $why $img)
             }
+        }
+        # (the job is written whole, its image with it: only while the shared image update is kept away)
+        if ((Get-Command -Name Test-SIUpdaterMayWriteImages -ErrorAction SilentlyContinue) -and -not (Test-SIUpdaterMayWriteImages -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -What 'the database setup job')) {
+            $why = 'the database setup job {0} was not started in the post-roll run: the mark that keeps the security image update away could not be written -- it is tried again at the updater''s next run' -f $n.Job
+            & $loud $why; return (& $res $false 'busy' $why $img)
         }
         # ---- 4. the run, in THIS code, on the release's image, read back ----
         Write-UpdLog ('post-roll run: the database setup job {0} runs once more in {1}''s own code, on its image {2}' -f $n.Job, $what, $img)
@@ -1512,16 +1613,17 @@ function Invoke-SIUpdaterSupportStanding {
         $lib =if ($SIRoot) { [IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-SupportStandingUpdate.ps1') } else { '' }
         if ($lib -and (Test-Path -LiteralPath $lib)) { . $lib }
         if (-not (Get-Command -Name Invoke-SISupportStandingCheck -ErrorAction SilentlyContinue)) { return $null }
-        $gid = ''; $gname = 'the SQL admin group'
+        $gid = ''; $gname = 'the SQL admin group'; $asid = ''
         try {
             $name = (($Server -split '\.')[0]).Trim()
             if ($Arm -and $name -match '^[a-z0-9][a-z0-9-]{0,62}$') {
                 $srv = & $Arm 'GET' ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.Sql/servers/{2}?api-version={3}' -f $SubscriptionId, $ResourceGroup, $name, (Get-SIDbInitNames).SqlApi) $null
                 $gid = [string](Get-SIDbInitAdminGroupId -Server $srv)
                 $login = [string](Get-SIDbInitProp $srv @('properties', 'administrators', 'login')); if ($login) { $gname = $login }
+                $asid = [string](Get-SIDbInitProp $srv @('properties', 'administrators', 'sid'))
             }
         } catch { $gid = '' }
-        $v = Invoke-SISupportStandingCheck -Store $Store -Graph $Graph -ClientId $ClientId -Run $Run -GroupId $gid -GroupName $gname -ResourceGroup $ResourceGroup -NowUtc $NowUtc -Recheck:$Recheck
+        $v = Invoke-SISupportStandingCheck -Store $Store -Graph $Graph -ClientId $ClientId -Run $Run -GroupId $gid -GroupName $gname -ResourceGroup $ResourceGroup -NowUtc $NowUtc -Recheck:$Recheck -ServerAdminSid $asid
         foreach ($l in @($v.Lines)) { Write-UpdLog $l }
         $v
     } catch { Write-UpdLog ('support standing access: not checked ({0}) -- checked again at the next update' -f $_.Exception.Message); $null }

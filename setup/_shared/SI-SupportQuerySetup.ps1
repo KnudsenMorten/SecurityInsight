@@ -66,6 +66,8 @@ $script:SISupportQuery = [ordered]@{
     DriftRow      = 'SupportQueryDrift'
 }
 
+# 3.1.94: the marks of the image a job is written with (its digest, its version) -- a job written without them would not be known again
+if (-not (Get-Command -Name Set-SIBodyImageMarks -ErrorAction SilentlyContinue) -or -not (Get-Command -Name Get-SIImageRepository -ErrorAction SilentlyContinue)) { $__siSqUr = Join-Path $PSScriptRoot 'SI-UpdateRest.ps1'; if (Test-Path -LiteralPath $__siSqUr) { . $__siSqUr } }
 function Get-SISupportQueryNames { $script:SISupportQuery }
 
 # #1639 (framework CUSTOMER-TRUST-LAYER-1, coordinator 2026-12-11: the value route for this job): the customer CA layer's OWN
@@ -328,7 +330,8 @@ function Compare-SISupportQueryJob {
     if ((& $s (& $p $Job @('properties', 'environmentId'))) -ine (& $s (& $p $want @('properties', 'environmentId')))) { $d.Add('it runs in another Container Apps environment') }
     $hw = & $s (& $p $Job @('properties', 'workloadProfileName')); $ww = & $s (& $p $want @('properties', 'workloadProfileName'))
     if ($hw -ine $ww -and -not (-not $ww -and $hw -ieq 'Consumption')) { $d.Add(('its workload profile is {0}, SI writes {1}' -f $(if ($hw) { $hw } else { 'none' }), $(if ($ww) { $ww } else { 'none' }))) }
-    foreach ($k in @((& $p $want @('tags')).Keys)) { if ((& $s (& $p $Job @('tags', $k))) -cne (& $s (& $p $want @('tags', $k)))) { $d.Add(('its tag {0} is not the value SI writes' -f $k)) } }
+    # (the marks of its image, invardia-image / invardia-code-version, are written with it -- what the job RUNS is judged below)
+    foreach ($k in @(@((& $p $want @('tags')).Keys) | Where-Object { $_ -notin 'invardia-image', 'invardia-code-version' })) { if ((& $s (& $p $Job @('tags', $k))) -cne (& $s (& $p $want @('tags', $k)))) { $d.Add(('its tag {0} is not the value SI writes' -f $k)) } }
     foreach ($k in 'triggerType', 'replicaTimeout', 'replicaRetryLimit') { if ((& $s (& $p $hc @($k))) -ne (& $s (& $p $wc @($k)))) { $d.Add(('{0} is {1}, SI writes {2}' -f $k, (& $s (& $p $hc @($k))), (& $s (& $p $wc @($k))))) } }
     foreach ($k in @(@('parallelism'), @('replicaCompletionCount'), @('scale', 'minExecutions'), @('scale', 'maxExecutions'), @('scale', 'pollingInterval'))) {
         $hv = & $s (& $p $hc (@('eventTriggerConfig') + $k)); $wv = & $s (& $p $wc (@('eventTriggerConfig') + $k))
@@ -385,14 +388,21 @@ function Compare-SISupportQueryContainers {
     if ($mnt.Count) { $d.Add(('its container mounts {0} volume(s), SI mounts none' -f $mnt.Count)) }
     if ((& $s (& $p $h0 @('name'))) -ne (& $s (& $p $wcs @('name')))) { $d.Add('its container''s name differs') }
     $hi = & $s (& $p $h0 @('image')); $wi = & $s (& $p $wcs @('image'))
-    $repo = { param($i) ("$i" -replace '(@sha256:[0-9a-f]{64}|:[A-Za-z0-9._-]+)$', '').ToLowerInvariant() }
+    # F2 (live 3.1.98.1): an image-only update writes repository:tag@digest -- the repository is read by the ONE helper (digest
+    # first, then the tag; never the registry's port), so the release's own image is never "changed outside SecurityInsight"
+    $repo = { param($i) Get-SIImageRepository -Image $i }
     if ($ImageRepoOnly) { if ((& $repo $hi) -ne (& $repo $wi)) { $d.Add(('its image is {0}, not the release''s repository {1}' -f $(if ($hi) { $hi } else { 'none' }), (& $repo $wi))) } }
     elseif ($hi -ne $wi) { $d.Add(('its image is {0}, SI writes {1}' -f $hi, $wi)) }
     $hcmd = @(@(& $p $h0 @('command')) | Where-Object { $null -ne $_ -and "$_" -ne '' })
     if (-not ($InheritedCommandOk -and -not $hcmd.Count) -and (($hcmd -join ' ') -cne (@(& $p $wcs @('command')) -join ' '))) { $d.Add('its command is not the fixed one') }
     if (@(@(& $p $h0 @('args')) | Where-Object { $_ }).Count) { $d.Add('it carries arguments') }
-    $he = @{}; foreach ($e in @(@(& $p $h0 @('env')) | Where-Object { $_ -and -not (Test-SISupportQueryTrustLayerEntry $_ -Kind env -Accept $AcceptTrustLayer) })) { $he[[string](& $p $e @('name'))] = $e }
-    $we = @{}; foreach ($e in @(& $p $wcs @('env'))) { $we[[string](& $p $e @('name'))] = [string](& $p $e @('value')) }
+    # IU_IMAGE_DIGEST (SecurityInsight's image writes and Invardia's shared image update keep it): one plain value, exactly the
+    # digest of the image this template runs -- then it is no difference; none = a job made before 3.1.96
+    $dgs = @(@(& $p $h0 @('env')) | Where-Object { $_ -and [string](& $p $_ @('name')) -ceq 'IU_IMAGE_DIGEST' })
+    $dgOk = $dgs.Count -eq 1 -and -not (& $p $dgs[0] @('secretRef')) -and [string](& $p $dgs[0] @('value')) -cmatch '^sha256:[0-9a-f]{64}$' -and $hi.EndsWith('@' + [string](& $p $dgs[0] @('value')), [StringComparison]::Ordinal)
+    if ($dgs.Count -and -not $dgOk) { $d.Add('its recorded image digest (IU_IMAGE_DIGEST) is not the digest it runs') }
+    $he = @{}; foreach ($e in @(@(& $p $h0 @('env')) | Where-Object { $_ -and [string](& $p $_ @('name')) -cne 'IU_IMAGE_DIGEST' -and -not (Test-SISupportQueryTrustLayerEntry $_ -Kind env -Accept $AcceptTrustLayer) })) { $he[[string](& $p $e @('name'))] = $e }
+    $we = @{}; foreach ($e in @(@(& $p $wcs @('env')) | Where-Object { [string](& $p $_ @('name')) -cne 'IU_IMAGE_DIGEST' })) { $we[[string](& $p $e @('name'))] = [string](& $p $e @('value')) }
     foreach ($k in @($we.Keys | Sort-Object)) {
         if (-not $he.ContainsKey($k)) { $d.Add(('the env {0} is missing' -f $k)); continue }
         if (& $p $he[$k] @('secretRef')) { $d.Add(('the env {0} is a secret reference' -f $k)); continue }
@@ -470,6 +480,76 @@ function Set-SISupportQueryIdentity {
     } catch { & $no ('the identity {0} could not be made or read ({1})' -f $c.Identity, $(if ("$($_.Exception.Message)" -match 'HTTP (\d{3})') { 'HTTP ' + $Matches[1] } else { 'an unexpected error ({0})' -f $_.Exception.GetType().Name })) }
 }
 
+function Register-SISupportQueryIdentity {
+    <#
+        3.1.99 (framework PRIVATE-SUPPORT-READ-1, SUPPORT-QUERY): the read identity id-si-support-read REGISTERED at Invardia, at
+        SETUP and at every UPDATE, right after Set-SISupportQueryIdentity read it back -- Invardia takes the support-query
+        job's results only from the object id registered for the install:
+            PUT <base>/api/support/securityinsight/query-identity
+                headers x-invardia-install-key: <the install key>, x-invardia-install-id: <the install's lasting id>
+                body    { "objectId": "<the identity's object (principal) id>" }   -- nothing else (an extra key is refused 422)
+            -> 200 { registered, replaced } · 401 key · 403 otherProduct · 404 product · 422 invalid
+        Read back by the answer: only 200 with registered = true counts. A refusal or no answer is one warning line (si-upd-0820:
+        until the install is registered, its ids are not recorded and support cannot open a session) and the step goes on;
+        the next update registers it again. No install key (a Community install not connected to Invardia) = nothing sent.
+        The key is NEVER said: a line names only the HTTP status. -BaseUrl: only https://invardia.com is taken (exact match),
+        anything else is ignored. -Http { param([string]$Method, [string]$Uri, [hashtable]$Headers, [string]$Body) } ->
+        @{ Status = <int>; Body = <the parsed answer or $null> } (a test seam). Returns @{ Ok; Sent; Registered; Replaced;
+        Status; Warn; Line }. NEVER throws.
+    #>
+    param([AllowEmptyString()][string]$ObjectId = '', [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$InstallId = '',
+          [AllowEmptyString()][string]$BaseUrl = '', [scriptblock]$Http)
+    $guid = '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$'
+    $code = 'si-upd-0820'
+    $out = { param($ok, $sent, $st, $warn, $line, $rep = $false) [pscustomobject]@{ Ok = $ok; Sent = $sent; Registered = [bool]$ok; Replaced = [bool]$rep; Status = $st; Warn = $warn; Line = $line } }
+    $later = '-- the next update registers it again ({0})' -f $code
+    $oid = "$ObjectId".Trim().ToLowerInvariant(); $key = "$InstallKey".Trim(); $iid = "$InstallId".Trim().ToLowerInvariant()
+    if (-not $key) { return (& $out $false $false 0 $false 'support query: the read identity is not registered at Invardia: this install has no Invardia install key (not connected) -- nothing was sent') }
+    if ($oid -notmatch $guid) { return (& $out $false $false 0 $true ('support query: the read identity is not registered at Invardia: its object id is not known yet {0}' -f $later)) }
+    if ($iid -notmatch $guid) { return (& $out $false $false 0 $true ('support query: the read identity is not registered at Invardia: the install''s lasting id (SI-InstallId) could not be read {0}' -f $later)) }
+    $cand = "$BaseUrl".Trim().TrimEnd('/')
+    $base = if ($cand -and @('https://invardia.com') -ccontains $cand) { $cand } else { 'https://invardia.com' }
+    $uri = $base + '/api/support/securityinsight/query-identity'
+    $headers = @{ 'x-invardia-install-key' = $key; 'x-invardia-install-id' = $iid }
+    $body = ([ordered]@{ objectId = $oid } | ConvertTo-Json -Compress)
+    if (-not $Http) {
+        # the shared REST seam (engine/_shared/SI-AzRest.ps1 Invoke-SIRestMethod; the raw-call ratchet): it throws on HTTP >= 400,
+        # so a refusal's status is read from the exception -- never its text, which is not said
+        $Http = {
+            param([string]$Method, [string]$Uri, [hashtable]$Headers, [string]$Body)
+            if (-not (Get-Command -Name Invoke-SIRestMethod -ErrorAction SilentlyContinue)) { return @{ Status = 0; Body = $null } }
+            try {
+                $p = Invoke-SIRestMethod -Method $Method -Uri $Uri -Headers $Headers -Body $Body -ContentType 'application/json' -TimeoutSec 20
+                @{ Status = 200; Body = $p }
+            } catch {
+                $st = 0
+                try { if ($_.Exception.Response -and $_.Exception.Response.StatusCode) { $st = [int]$_.Exception.Response.StatusCode } } catch { $st = 0 }
+                if (-not $st -and "$($_.Exception.Message)" -match 'HTTP Status: (\d{3})|HTTP (\d{3})') { $st = [int]$(if ($Matches[1]) { $Matches[1] } else { $Matches[2] }) }
+                @{ Status = $st; Body = $null }
+            }
+        }
+    }
+    $ans = $null
+    try { $ans = & $Http 'PUT' $uri $headers $body } catch { $ans = $null }
+    $st = 0; try { $st = [int]$ans.Status } catch { $st = 0 }
+    $b = $null; try { $b = $ans.Body } catch { $b = $null }
+    $prop = { param($o, $n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { $o[$n] } else { $null } } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    if ($st -eq 200 -and (& $prop $b 'registered') -eq $true) {
+        $rep = [bool]((& $prop $b 'replaced') -eq $true)
+        return (& $out $true $true 200 $false ('support query: the read identity is registered at Invardia{0}' -f $(if ($rep) { ' (it replaced the earlier one of this install)' } else { '' })) $rep)
+    }
+    $why = switch ($st) {
+        0       { 'Invardia did not answer' }
+        200     { 'Invardia''s answer did not say registered' }
+        401     { 'Invardia refused the install key (HTTP 401)' }
+        403     { 'Invardia says the install key is another product''s (HTTP 403)' }
+        404     { 'Invardia does not know the product (HTTP 404)' }
+        422     { 'Invardia refused the request as invalid (HTTP 422)' }
+        default { 'Invardia answered HTTP {0}' -f $st }
+    }
+    & $out $false $true $st $true ('support query: the read identity is not registered at Invardia: {0} {1}' -f $why, $later)
+}
+
 function Find-SISupportQueryRegistry {
     <# The install's registry by its login server, across the SUBSCRIPTION (the same way the updater finds its own,
        Get-SIUpdaterRegistry): the ARM resource, or $null. #>
@@ -502,7 +582,10 @@ function Invoke-SISupportQueryConverge {
           [switch]$ExpectJob,
           [switch]$SkipJob, [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep,
           # #1639: the customer CA layer's state as Azure says it this run (Get-SISupportQueryTrustLayerState; $null = not known)
-          $TrustLayer = $null)
+          $TrustLayer = $null,
+          # 3.1.94: the version -Image was built from (its mark on the job), and { param($Resource, $LoginServer, $Repo, $CodeVersion) }
+          # -> @{ Ok; Known; Image; Why }: is the image the job runs one Invardia's shared image update put there for that version?
+          [AllowEmptyString()][string]$CodeVersion = '', [scriptblock]$SharedImage)
     if ($null -eq $TrustLayer) { $TrustLayer = @{ Accept = $false; Unknown = $true; Sha256 = '' } }
     $tlAccept = [bool]($TrustLayer.Accept -or $TrustLayer.Unknown)
     # what is said about an error: its HTTP status only, else its type -- never its text or a body (Invardia 2026-12-11)
@@ -611,6 +694,18 @@ function Invoke-SISupportQueryConverge {
         $body = Get-SISupportQueryJobBody -Location $Location -EnvironmentId $EnvironmentId -Image $Image -RegistryServer $RegistryServer -IdentityId $mi.Id -StorageAccount $StorageAccount.Trim() -Env $envList -WorkloadProfileName $WorkloadProfileName
         $existing = $null; $jobRead = $false
         try { $existing = & $Arm 'GET' $jPath $null; $jobRead = $true } catch { & $say 'info' ('support query: the job could not be read ({0}) -- not compared this run' -f (& $safe $_)) }
+        # 3.1.94: the job runs THIS release on the newer Microsoft base the shared image update put in (the install's registry says
+        # so): that image is the one it is written with -- never the release's first one again. Could not be asked = the job is
+        # compared, and not written over this run.
+        if ($existing -and $SharedImage -and "$CodeVersion".Trim()) {
+            $sw = $null; try { $sw = & $SharedImage $existing $RegistryServer.Trim().ToLowerInvariant() $c.Repo "$CodeVersion".Trim() } catch { $sw = $null }
+            if ($sw -and $sw.Ok -and [string]$sw.Image -cne $Image) {
+                $Image = [string]$sw.Image; $SkipJob = $false
+                $body = Get-SISupportQueryJobBody -Location $Location -EnvironmentId $EnvironmentId -Image $Image -RegistryServer $RegistryServer -IdentityId $mi.Id -StorageAccount $StorageAccount.Trim() -Env $envList -WorkloadProfileName $WorkloadProfileName
+                & $say 'info' ('support query: {0} runs {1} on the newer Microsoft base the security image update put in -- kept' -f $c.Job, "$CodeVersion".Trim())
+            } elseif ($sw -and -not $sw.Known) { $SkipJob = $true; & $say 'info' ('support query: the image {0} runs could not be checked ({1}) -- the job is not written this run' -f $c.Job, $sw.Why) }
+        }
+        if (Get-Command -Name Set-SIBodyImageMarks -ErrorAction SilentlyContinue) { Set-SIBodyImageMarks -Body $body -CodeVersion $CodeVersion }
         # #1639: the layer's value read back (listSecrets -- never printed, compared by SHA-256 only) when the job carries it
         $sqVals = @{}
         if ($existing -and @(@(Get-SISupportQueryProp $existing @('properties', 'configuration', 'secrets')) | Where-Object { $_ -and [string](Get-SISupportQueryProp $_ @('name')) -ceq 'customer-trust-ca' }).Count) {

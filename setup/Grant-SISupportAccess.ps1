@@ -36,9 +36,8 @@
     membership with setup\Remove-SISupportStandingAccess.ps1 (it keeps the server's own admin group and its other members).
     This script says what is still there; it does not add it again.
 
-    -LegacyStandingAccess (OFF; the earlier model, kept only for an install that cannot use the just-in-time grant yet):
-    ALSO gives the standing admin of earlier releases -- db_owner for its own user, membership of the SQL admin group, and
-    ownership of SI's app registrations. Do not use it unless Invardia support asks for it.
+    The standing admin of earlier releases (db_owner for its own user, membership of the SQL admin group, ownership of SI's app
+    registrations) is gone from this script: the Support app never administers the database. -LegacyStandingAccess is refused.
 
     -Remove takes every one of these away again (the group membership, its own database users, the consent and the
     ownership): the CUSTOMER's off-switch for the Support app (framework section 4.1a).
@@ -47,7 +46,7 @@
 
     Signs in without any PowerShell module (Azure Cloud Shell or the browser; an existing sign-in is reused) as an account
     that may assign roles on the vault and the resource group, and sign in to the Pro SQL server as an Entra admin (a member
-    of its SQL admin group). Only -Remove and -LegacyStandingAccess change a group member or an app owner: the SQL admin
+    of its SQL admin group). Only -Remove changes a group member or an app owner: the SQL admin
     group is role-assignable, so that needs Privileged Role Administrator; an app owner needs Application Administrator.
 
 .EXAMPLE
@@ -63,7 +62,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$AppId,
     [ValidateSet('troubleshoot', 'setup')][string]$Level = 'troubleshoot',
     [switch]$Remove,
-    # the earlier model: ALSO standing db_owner + SQL admin group membership + app ownership. OFF; only on Invardia's word.
+    # refused since 3.1.99 (framework SQLADMIN-SUPPORT-NEVER-1): kept only so an old command gets a plain answer
     [switch]$LegacyStandingAccess,
     [string]$ConfigPath,
     [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$ManagementAppId = ''
@@ -74,15 +73,17 @@ param(
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
 $siRun = Start-SIScriptRun -Script 'Grant-SISupportAccess' -Quiet:($false)
 try {
+if ($LegacyStandingAccess) {
+    Write-Host 'Refused: -LegacyStandingAccess is gone -- the Invardia Support app never administers the database; run this without it (admin comes just in time, in a support session). Nothing was changed.' -ForegroundColor Red
+    exit 3
+}
 $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 # Azure over native REST, no PowerShell module (#305). An existing sign-in in this process (the guided install) is reused;
 # otherwise a person signs in here (Azure Cloud Shell, or the browser).
 if (-not (Get-Command -Name Get-SISetupAzureContext -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupAzure.ps1')) }
 if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure }
-# #1092: a member added right after its group was made waits out Entra replication, then is read back;
-# #1093: the support grant's statements compile in a database without the consent table (both free files)
-. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-GroupMemberAdd.ps1'))
+# #1093: the support grant's statements compile in a database without the consent table (a free file, loaded below)
 # SUPPORT-SQL-JIT-1 (3.1.82): the Support app's hold on the SQL admin group beyond a membership (owner / PIM for Groups)
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportGroupStanding.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportConsentSql.ps1'))
@@ -147,36 +148,9 @@ if ($sqlServer -and $dbs.Count) {
     $admin = $null
     if ($srv) { try { $admin = (Invoke-SIAzRestMethod -Method GET -Path ($srv.ResourceId + '/administrators/ActiveDirectory?api-version=2021-11-01')).Content | ConvertFrom-Json } catch { } }
     $sid = '0x' + ((([guid]$AppId).ToByteArray() | ForEach-Object { $_.ToString('X2') }) -join '')
-    # #1151 SEC-01 (framework SECAUDIT-1a, superseding section 4.1b's standing parts): NO standing db_owner by default. Only
-    # -LegacyStandingAccess (OFF) still gives its OWN database user db_owner in each product database, the earlier model.
+    # #1151 SEC-01 (framework SECAUDIT-1a) and SQLADMIN-SUPPORT-NEVER-1: NO standing db_owner, for nobody's word.
     # The user itself (WITHOUT db_owner) and its read-only role come from the support grant's admin steps in 2b below.
     # The DROP below runs ONLY with -Remove: the customer's own off-switch.
-    if ($LegacyStandingAccess -and -not $Remove) {
-        Show 'note' 'LEGACY: standing admin as in earlier releases (db_owner, the SQL admin group, app ownership) -- only on Invardia''s word'
-        # the same statements as setup\_shared\SI-SupportAppDatabase.ps1 (Get-SISupportAppDatabaseAccessSql), written out here:
-        # that file is Pro-only and this script is a free one. Each statement runs only when its result is not there; it only ADDS.
-        $un = ([string]$sp.displayName).Replace(']', ']]'); $uq = ([string]$sp.displayName).Replace("'", "''")
-        $sql = ("DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = $sid AND principal_id > 4); " +
-                "IF @n IS NULL BEGIN CREATE USER [$un] WITH SID = $sid, TYPE = E; SET @n = N'$uq'; END " +
-                "IF NOT EXISTS (SELECT 1 FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE r.name = N'db_owner' AND u.sid = $sid AND u.principal_id > 4) " +
-                "BEGIN DECLARE @s nvarchar(400) = N'ALTER ROLE db_owner ADD MEMBER ' + QUOTENAME(@n); EXEC (@s); END " +
-                "SELECT ISNULL((SELECT TOP (1) u.name + N'|' + CAST(ISNULL(IS_ROLEMEMBER(N'db_owner', u.name), 0) AS nvarchar(4)) FROM sys.database_principals u WHERE u.sid = $sid AND u.principal_id > 4), N'');")
-        $sqlTok = Get-Token 'https://database.windows.net/'
-        foreach ($db in $dbs) {
-            if (-not $PSCmdlet.ShouldProcess("$db on $sqlServer", 'its own database user + db_owner, where it is not there')) { Show 'plan' ("{0}: its own database user (WITH SID, TYPE = E) + db_owner, where it is not there" -f $db); continue }
-            try {
-                $cn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServer,1433;Database=$db;Encrypt=True;Connect Timeout=30;")
-                $cn.AccessToken = $sqlTok; $cn.Open()
-                $got = $null
-                try { $c = $cn.CreateCommand(); $c.CommandText = $sql; $got = ([string]$c.ExecuteScalar()).Trim() } finally { $cn.Dispose() }
-                if ($got -match '\|1$') { Show 'present' ("{0}: its own database user {1}, with db_owner (read back)" -f $db, $got.Substring(0, $got.Length - 2)) }
-                else { $failed++; Show 'FAILED' ("{0}: its own database user with db_owner is not there when read back" -f $db); $tasks.Add(("-- as the SQL Entra admin, in database {0}:`n{1}" -f $db, $sql)) }
-            } catch {
-                $failed++; Show 'FAILED' ("{0}: {1}" -f $db, $_.Exception.Message)
-                $tasks.Add(("-- as the SQL Entra admin, in database {0}:`n{1}" -f $db, $sql))
-            }
-        }
-    }
     if ($Remove) {
         $sqlTok = Get-Token 'https://database.windows.net/'
         foreach ($db in $dbs) {
@@ -192,43 +166,28 @@ if ($sqlServer -and $dbs.Count) {
             }
         }
     }
-    # (a) membership of the server's Entra admin GROUP: ADDED only with -LegacyStandingAccess (OFF -- the earlier model), taken
-    # away ONLY by -Remove. By default (#1151 SEC-01) it is only READ: a standing membership still there is said, with who
+    # (a) membership of the server's Entra admin GROUP: NEVER added (SQLADMIN-SUPPORT-NEVER-1), taken
+    # away ONLY by -Remove. Without it, it is only READ: a standing membership still there is said, with who
     # removes it (the update never adds it; Invardia support's Remove-SISupportStandingAccess takes it away). The server's
     # own Entra admin (the group) is never changed here.
     if ($admin -and $admin.properties) {
         $isGroup = ([string]$admin.properties.administratorType -eq 'ActiveDirectory') -and $admin.properties.sid
         $grpId = [string]$admin.properties.sid
         $grp = $null; if ($isGroup) { try { $grp = Invoke-Graph Get "https://graph.microsoft.com/v1.0/groups/${grpId}?`$select=id,displayName" $null } catch { } }
-        if (-not $grp) {
-            if ($LegacyStandingAccess -and $Level -eq 'setup' -and -not $Remove) { $failed++; Show 'WARN' 'the SQL server''s Entra admin is not a group -- make it a group, then re-run (database access = membership of that group)' }
-            elseif ($LegacyStandingAccess -and -not $Remove) { Show 'note' 'the SQL server''s Entra admin is not a group at this moment -- make the admin group the server''s Entra admin first (Set-SISqlAdminGroup), then run this again' }
-        } else {
+        if ($grp) {
             # asked from the MEMBER's side: a plain /members listing leaves service principals out for many callers
             # (seen live 2026-10-03), which would read a real member as missing
             $member = $false; try { $member = @((Invoke-Graph Post "https://graph.microsoft.com/v1.0/directoryObjects/$($sp.id)/checkMemberGroups" @{ groupIds = @([string]$grp.id) }).value) -contains [string]$grp.id } catch { }
-            $should = $LegacyStandingAccess -and -not $Remove
-            if (-not $LegacyStandingAccess -and -not $Remove) {
+            if (-not $Remove) {
                 if ($member) { Show 'standing' ("still a STANDING member of the SQL admin group {0} (an earlier release) -- not added again; Invardia support removes it (Remove-SISupportStandingAccess) once the just-in-time grant reads back" -f $grp.displayName) }
                 else { Show 'ok' ("not a member of the SQL admin group {0} -- admin only just in time" -f $grp.displayName) }
             }
-            elseif ($should -and -not $member) {
-                if ($PSCmdlet.ShouldProcess("group $($grp.displayName)", 'add member')) {
-                    # #1092: the group may have been made minutes ago (the install's database steps) -- a 404 on it is Entra
-                    # replication: waited for and tried again for up to 5 minutes (said in the log), then READ BACK
-                    $gmAdd = Invoke-SIGroupMemberAddRetry -What 'the Support app' -LimitSeconds 300 `
-                        -Add { Invoke-Graph Post "https://graph.microsoft.com/v1.0/groups/$($grp.id)/members/`$ref" @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$($sp.id)" } | Out-Null } `
-                        -Test { @((Invoke-Graph Post "https://graph.microsoft.com/v1.0/directoryObjects/$($sp.id)/checkMemberGroups" @{ groupIds = @([string]$grp.id) }).value) -contains [string]$grp.id }
-                    if ($gmAdd.State -eq 'added') { Show 'granted' "member of the SQL admin group $($grp.displayName) (read back)" }
-                    elseif ($gmAdd.State -eq 'unchecked') { Show 'granted' ("member of the SQL admin group {0} -- {1}" -f $grp.displayName, $gmAdd.Detail) }
-                    else { $failed++; Show 'FAILED' ("member of {0} -- {1}" -f $grp.displayName, $gmAdd.Detail); $tasks.Add(("# Entra admin center: Groups -> {0} -> Members -> add '{1}'" -f $grp.displayName, $sp.displayName)) }
-                } else { Show 'plan' "add to the SQL admin group $($grp.displayName)" }
-            } elseif ($Remove -and $member) {
+            elseif ($Remove -and $member) {
                 if ($PSCmdlet.ShouldProcess("group $($grp.displayName)", 'remove member')) {
                     try { Invoke-Graph Delete "https://graph.microsoft.com/v1.0/groups/$($grp.id)/members/$($sp.id)/`$ref" $null | Out-Null; Show 'removed' "member of $($grp.displayName)" }
                     catch { $failed++; Show 'FAILED' "remove from $($grp.displayName)"; $tasks.Add(("# Entra admin center: Groups -> {0} -> Members -> remove '{1}'" -f $grp.displayName, $sp.displayName)) }
                 } else { Show 'plan' "remove from the SQL admin group $($grp.displayName)" }
-            } elseif ($member) { Show $(if ($should) { 'present' } else { 'kept' }) "member of the SQL admin group $($grp.displayName)" }
+            }
             # SUPPORT-SQL-JIT-1 (3.1.82, PIM's security review): the APPLICATION owners are checked below -- the SQL admin GROUP's
             # owners and the Support app's PIM-for-Groups assignments / eligibilities on it are checked HERE: a Support app that
             # owns the group, or may activate itself into it, could add itself back. Read always; taken off (read back) with
@@ -251,7 +210,7 @@ if ($sqlServer -and $dbs.Count) {
                 } else { Show 'standing' ("the Support app holds {0} on the SQL admin group {1} -- it could add itself back; run this with -Remove, or Invardia support removes it (Remove-SISupportStandingAccess)" -f $names, $grp.displayName) }
             } elseif ($gs.Known) { Show 'ok' ("no owner, no PIM-for-Groups assignment or eligibility of the Support app on {0}" -f $grp.displayName) }
         }
-    } elseif ($LegacyStandingAccess -and $Level -eq 'setup' -and -not $Remove) { $failed++; Show 'WARN' "could not read the Entra admin of $sqlServer" }
+    }
 } else { Show 'skipped' 'no Pro database in this install' }
 
 # ---- 2b. THE JUST-IN-TIME SUPPORT GRANT (#1021; framework SECAUDIT-1a) ----
@@ -315,9 +274,9 @@ if ($sqlServer -and $dbs.Count) {
         # removed, signer in db_owner), the Support app's own user in the read-only role, the consent, the engine may run them
         try {
             $sgState = ConvertFrom-SISupportGrantState -Row (& $sgRun $db (Get-SISupportGrantStateSql -ClientId $AppId) -Row)
-            # the engine's EXECUTE in a database other than the Pro one comes from the database setup job's next run (its role
-            # si_engine there) -- said, not a failure of this script
-            $hard = @($sgState.Lines | Where-Object { $_ -notmatch '^the engine \(si_engine\) may EXECUTE' })
+            # the engine's EXECUTE in a database other than the Pro one, and its right on the claim of a signed request, come from the
+            # database setup job's next run (its role si_engine there) -- said, not a failure of this script (a signed open works without)
+            $hard = @($sgState.Lines | Where-Object { $_ -notmatch '^the engine \(si_engine\) (may EXECUTE|may not run cfg\.SupportChangeClaim)' })
             if ($sgState.Ok) { Show 'ok' ("{0}: the just-in-time support grant is in place (read back: 4 procedures signed, the read-only role, consent {1})" -f $db, $sgState.Consent) }
             elseif (-not $hard.Count) { Show 'note' ("{0}: the just-in-time support grant is in place; {1} -- the database setup job grants it on its next run" -f $db, ($sgState.Lines -join '; ')) }
             else { $failed++; Show 'FAILED' ("{0}: the just-in-time support grant does not read back -- {1}" -f $db, ($sgState.Lines -join '; ')) }
@@ -372,28 +331,22 @@ if (-not $apps.Count) { Show 'skipped' 'no SI app registration in this install (
 foreach ($a in $apps) {
     $app = $null; try { $app = Invoke-Graph Get "https://graph.microsoft.com/v1.0/applications(appId='$a')?`$select=id,displayName" $null } catch { }
     if (-not $app) {
-        if ($Remove -or $LegacyStandingAccess) { $failed++; Show 'MISSING' "app registration $a (not found, or this account cannot read it)" }
+        if ($Remove) { $failed++; Show 'MISSING' "app registration $a (not found, or this account cannot read it)" }
         else { Show 'skipped' "app registration $a could not be read -- its owners are not checked (nothing is added by default)" }
         continue
     }
     $owner = $false; try { $owner = @((Invoke-Graph Get "https://graph.microsoft.com/v1.0/applications/$($app.id)/owners?`$select=id" $null).value | Where-Object { $_.id -eq $sp.id }).Count -gt 0 } catch { }
-    # #1022 / #1151 SEC-01 (owner 2026-10-31): the Support app is never made an owner by default -- only -LegacyStandingAccess
-    # (OFF) adds it; -Remove takes it away; the updater's owner step moves the sign-in app to the install's own updater
-    if (-not $Remove -and -not $LegacyStandingAccess) {
+    # #1022 / #1151 SEC-01 (owner 2026-10-31): the Support app is never made an owner; -Remove takes it away; the updater's owner step moves the sign-in app to the install's own updater
+    if (-not $Remove) {
         if ($owner) { Show 'standing' ("still an OWNER of {0} (an earlier release) -- not added again; -Remove, or the update's owner step, takes it away" -f $app.displayName) }
         else { Show 'ok' ("not an owner of {0}" -f $app.displayName) }
     }
-    elseif (-not $Remove -and -not $owner) {
-        if ($PSCmdlet.ShouldProcess("app $($app.displayName)", 'add owner')) {
-            try { Invoke-Graph Post "https://graph.microsoft.com/v1.0/applications/$($app.id)/owners/`$ref" @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$($sp.id)" } | Out-Null; Show 'granted' "owner of $($app.displayName)" }
-            catch { $failed++; Show 'FAILED' "owner of $($app.displayName)"; $tasks.Add(("# Entra admin center: App registrations -> {0} -> Owners -> add '{1}'" -f $app.displayName, $sp.displayName)) }
-        } else { Show 'plan' "add as owner of $($app.displayName)" }
-    } elseif ($Remove -and $owner) {
+    elseif ($Remove -and $owner) {
         if ($PSCmdlet.ShouldProcess("app $($app.displayName)", 'remove owner')) {
             try { Invoke-Graph Delete "https://graph.microsoft.com/v1.0/applications/$($app.id)/owners/$($sp.id)/`$ref" $null | Out-Null; Show 'removed' "owner of $($app.displayName)" }
             catch { $failed++; Show 'FAILED' "remove owner of $($app.displayName)"; $tasks.Add(("# Entra admin center: App registrations -> {0} -> Owners -> remove '{1}'" -f $app.displayName, $sp.displayName)) }
         } else { Show 'plan' "remove as owner of $($app.displayName)" }
-    } elseif (-not $Remove) { Show 'present' "owner of $($app.displayName)" }
+    }
 }
 
 if ($failed) {

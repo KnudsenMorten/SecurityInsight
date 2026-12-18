@@ -189,6 +189,6 @@ Describe 'wired into every standing-access check' {
         $c = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-SupportCutover.ps1'))
         $c | Should -Match 'AdminGroupHold'; $c | Should -Match 'Get-SISupportGroupMembershipExpiry'
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-SupportStandingUpdate.ps1'))
-        $u | Should -Match 'Get-SISupportGroupStanding -Graph \$Graph -GroupId \$GroupId -SpId \$spId0 -OwnersOnly'
+        $u | Should -Match 'Get-SISupportGroupStanding -Graph \$Graph -GroupId \$GroupId -SpId \$spId0 -NowUtc \$NowUtc'
     }
 }

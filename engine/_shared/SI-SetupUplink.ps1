@@ -87,12 +87,15 @@ function Get-SISetupUplinkState {
     # job (Invardia's resource group) and the sizing probe (a name, never a job) -- never judged.
     RunLimitSec     = 604800
     JobPrefix       = 'caj-si-'
-    TimerJobs       = @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check')
+    TimerJobs       = @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check', 'caj-si-image-update')
     OwnLimitJobs    = @('caj-si-image-patch', 'caj-si-sizing-probe')
     # #1618 reasonClass (Invardia 2026-12-08, closed list): why a control is 'unknown'. >>> THE SWITCH SendReasonClass: ON since
     # 3.1.87 -- Invardia confirmed its schema takes the key. The ONLY place to change. $false = built and logged, never sent.
     ReasonClasses   = @('no-access', 'not-applicable', 'not-run-yet', 'read-failed', 'not-measured')
     SendReasonClass = $true
+    # 3.1.97 (framework HEARTBEAT-FIELDS v14 / ENDPOINTS 8.9): ResourceGroup -- the install's own resource group name, beside the
+    # controls. LIVE at Invardia 2026-12-16 (d4d596334, migration 284; it takes it on the setup report too): always sent when
+    # known and an Azure resource group name -- no switch.
     # backup-configured: the daily configuration backup job and how old its last good run may be
     BackupJob       = 'caj-si-config-backup'
     BackupMaxDays   = 2
@@ -600,20 +603,29 @@ function ConvertTo-SISetupGetStarted {
     , $out.ToArray()
 }
 
+function Test-SISetupResourceGroupName {
+    <# PURE. 3.1.97 (framework HEARTBEAT-FIELDS v14): is -Value an Azure resource group name (1..90 letters, digits, . _ - ( ), not
+       ending in .)? The same rule as the heartbeat's (Test-SIHeartbeatResourceGroupName); a test holds the two together. #>
+    param($Value)
+    [bool]($Value -is [string] -and $Value -cmatch '^[\p{L}\p{Nd}._\-()]{1,90}$' -and -not $Value.EndsWith('.'))
+}
+
 function New-SISetupReport {
     <#
         PURE. The Kind=setup record for the uplink, or $null when nothing is to be sent (not identified, or -Scope off).
         Every control of -Scope is in it (Get-SISetupControlIds); a control without a state in -States is 'unknown'. A state
         outside the closed list becomes 'unknown'; a value is kept only for a control declared with an enum and only when
         it is one of the enum's values. Ids in -States outside the scope are NOT sent (an unknown id rejects the report).
-        Fields: Schema, Kind, Product, Version, Ring, Edition, LastSeenUtc, [GetStarted], [Permissions, MissingIds], Controls --
+        Fields: Schema, Kind, Product, Version, Ring, Edition, LastSeenUtc, [GetStarted], [Permissions, MissingIds], [ResourceGroup], Controls --
         nothing else (Invardia refuses any other field on a setup report).
         #1569: -Permissions (ConvertTo-SISetupPermissions) adds Permissions { expected, missing } + MissingIds only while
         SendPermissions is on (ON since #1624: the aggregate of every engine's newest check, ConvertTo-SISetupPermissionsFromRuns); -GetStarted (ConvertTo-SISetupGetStarted) adds GetStarted only while
         SendGetStarted is on (ON since 3.1.87: Invardia imported the hand-over's step ids).
     #>
     param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$Catalog, [System.Collections.IDictionary]$States = @{},
-          [ValidateSet('minimum', 'all', 'off')][string]$Scope = 'minimum', $Now, $Permissions, [object[]]$GetStarted)
+          [ValidateSet('minimum', 'all', 'off')][string]$Scope = 'minimum', $Now, $Permissions, [object[]]$GetStarted,
+          # 3.1.97: the install's own resource group (sent when it is an Azure resource group name; '' = not known, left out)
+          [AllowEmptyString()][AllowNull()][string]$ResourceGroup = '')
     if ($Scope -eq 'off') { return $null }
     if ("$($Context.Mode)" -ne 'identified') { return $null }
     $ts = if ($Now) { ([datetime]$Now).ToUniversalTime() } else { [datetime]::UtcNow }
@@ -643,6 +655,7 @@ function New-SISetupReport {
         $o['Permissions'] = $Permissions.Permissions
         $o['MissingIds'] = [string[]]@($Permissions.MissingIds)
     }
+    if (Test-SISetupResourceGroupName $ResourceGroup) { $o['ResourceGroup'] = $ResourceGroup }
     $o['Controls'] = $controls.ToArray()
     [pscustomobject]$o
 }

@@ -161,7 +161,9 @@ function Invoke-SIUpdaterInvardiaPostRoll {
     if (-not $Environment -or -not (Get-Command -Name New-SIUpdaterBuildTag -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Code = 0; Text = 'no environment record -- the web app and the updater itself were not rolled' } }
     $tag = New-SIUpdaterBuildTag -Version $Version -Commit $Commit
     $apps = if (Get-Command -Name Invoke-SIUpdaterAppRoll -ErrorAction SilentlyContinue) {
-        Invoke-SIUpdaterAppRoll -SIRoot $SIRoot -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -LoginServer $Environment.LoginServer -Tag $tag -WebApp $WebApp -McpApp $McpApp
+        $ar = @{ SIRoot = $SIRoot; ResourceGroup = $ResourceGroup; AcrName = $AcrName; SubscriptionId = $SubscriptionId; LoginServer = $Environment.LoginServer; Tag = $tag; WebApp = $WebApp; McpApp = $McpApp }
+        if ((Get-Command -Name Invoke-SIUpdaterAppRoll).Parameters.ContainsKey('CodeVersion')) { $ar['CodeVersion'] = $Version }
+        Invoke-SIUpdaterAppRoll @ar
     } else { [pscustomobject]@{ Code = 0; Text = 'no web app in this edition' } }
     Write-UpdLog ("web app: {0}" -f $apps.Text)
     if ($apps.Code -ne 0) { return [pscustomobject]@{ Code = 1; Text = ("the engine jobs run {0}, but the web app was NOT updated: {1}" -f $Version, $apps.Text) } }
@@ -241,8 +243,11 @@ function Invoke-SIUpdaterInvardiaSelfRetry {
         $pending = "$($envNow.SelfPending)".Trim()
         if (-not $pending) { return $null }
         Write-UpdLog ("updater: an earlier run could not move the updater to {0} -- trying again" -f $pending)
-        Invoke-SIUpdaterSelfRoll -SIRoot '' -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -LoginServer $envNow.LoginServer `
+        $sr = Invoke-SIUpdaterSelfRoll -SIRoot '' -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -LoginServer $envNow.LoginServer `
             -Tag $pending -JobName $UpdaterJob -JobId $envNow.UpdaterId -CurrentImage $envNow.UpdaterImage
+        # the updater runs what it owed already: nothing is owed any more
+        if ($sr -and [string]$sr.Action -eq 'current' -and (Get-Command -Name Save-SIUpdaterSelfRecord -ErrorAction SilentlyContinue)) { $null = Save-SIUpdaterSelfRecord -ResourceId $envNow.UpdaterId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-pending' = ''; 'invardia-updater-pending' = '' } }
+        $sr
     } catch { Write-UpdLog ("NOTE: updater: the pending self-update could not be retried ({0}) -- next run" -f $_.Exception.Message); $null }
 }
 

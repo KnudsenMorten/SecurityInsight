@@ -118,6 +118,46 @@ function Get-SIUpdaterFailures {
     @($global:SI_UpdaterFailures.ToArray())
 }
 
+# a record of these is never why an update failed: a check of something beside the roll, or work an earlier release left pending
+$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817'); Steps = @('updater-wake', 'build-pool') }
+# the steps of the roll itself (its database, templates, build, roll and restore)
+$script:SIUpdaterRollSteps = @('database', 'templates', 'build', 'roll', 'restore')
+
+function Test-SIUpdaterFailureWarning {
+    <# PURE. Is a recorded failure a WARNING -- reported, but never the cause of a failed update? #>
+    param([AllowNull()]$Failure)
+    if (-not $Failure) { return $true }
+    $w = $script:SIUpdaterWarningRecords
+    $c = if ($Failure.PSObject.Properties['Code']) { "$($Failure.Code)".Trim() } else { '' }
+    ($c -and $w.Codes -contains $c) -or $w.Steps -contains "$($Failure.Step)"
+}
+
+function Get-SIUpdaterRollFailures {
+    <# PURE. The failures of THIS roll among -Failures: recorded after the first -Skip ones (what the run held before the roll began), of
+       one of the roll's own steps, and no warning. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Failures = @(), [int]$Skip = 0)
+    @(@($Failures | Where-Object { $_ }) | Select-Object -Skip $Skip | Where-Object { $script:SIUpdaterRollSteps -contains "$($_.Step)" -and -not (Test-SIUpdaterFailureWarning $_) })
+}
+
+function Get-SIUpdaterFailureCause {
+    <#
+        PURE. The ONE recorded failure that explains a run that failed: the roll's own (its last one; a restore only when the roll
+        recorded nothing else), else the last other failure, a check of the start (sign-in, licence, settings, manifest) after
+        those, a customer action last. A warning is never the cause: only warnings = $null (the caller says the exit code).
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Failures = @())
+    $real = @(@($Failures | Where-Object { $_ }) | Where-Object { -not (Test-SIUpdaterFailureWarning $_) })
+    $act = { param($f) $f.PSObject.Properties['Kind'] -and "$($f.Kind)" -eq 'customer-action' }
+    $roll = @($real | Where-Object { $script:SIUpdaterRollSteps -contains "$($_.Step)" })
+    foreach ($set in @(
+        , @($roll | Where-Object { "$($_.Step)" -ne 'restore' })
+        , $roll
+        , @($real | Where-Object { -not (& $act $_) -and "$($_.Step)" -notin 'licence', 'claim', 'signin', 'settings', 'manifest', 'updater' })
+        , @($real | Where-Object { -not (& $act $_) })
+        , $real)) { if (@($set).Count) { return @($set)[-1] } }
+    $null
+}
+
 function ConvertTo-SIUpdaterRollStep {
     <#
         PURE. The step a failed engine roll stopped in, from the stage the release's setup/Invoke-SIContainerUpdate.ps1 last
@@ -211,10 +251,13 @@ function Send-SIUpdaterFailureReports {
             New-SIUpdaterRetry -Cause $cause -PriorVersion (Get-SIUpdaterReportedVersion) -PriorHealthy $hs.Value
         }
         $fails = @(Get-SIUpdaterFailures)
-        if (-not $fails.Count -and $ExitCode -ne 0) {
+        # what failed first, the warnings after it (at most Max are sent); a failed run that holds only warnings says so itself
+        $real = @($fails | Where-Object { -not (Test-SIUpdaterFailureWarning $_) }); $warn = @($fails | Where-Object { Test-SIUpdaterFailureWarning $_ })
+        if (-not $real.Count -and $ExitCode -ne 0) {
             $step = if ("$global:SI_UpdaterStep".Trim()) { "$global:SI_UpdaterStep".Trim() } else { 'updater' }
-            $fails = @([pscustomobject]@{ Step = $step; Text = ("the update run ended with exit code {0}" -f $ExitCode) })
+            $real = @([pscustomobject]@{ Step = $step; Text = ("the update run ended with exit code {0}" -f $ExitCode) })
         }
+        $fails = @($real) + @($warn)
         if ($OnlyCodes.Count) { $fails = @($fails | Where-Object { $_.PSObject.Properties['Code'] -and $OnlyCodes -contains "$($_.Code)" }) }
         if (-not $fails.Count) { return @() }
         if (-not $On) { & $Log ("{0} failure(s) of this run are not reported to Invardia: telemetry is switched off (SI_Telemetry_Enabled)" -f $fails.Count); return @() }

@@ -660,7 +660,7 @@ function Get-SIRecordFeedDrops {
         if ((Get-Command -Name Test-SIGuardOn -ErrorAction SilentlyContinue) -and -not (Test-SIGuardOn -GuardId $script:SIRecordDropGuardId)) { return }
         if (-not $Settings) {
             $Settings = Get-SIRecordDropSettings
-            # CR4 (#654): halved for 24 hours after a release that changed engine code (the configured share x 0.5, at least 1)
+            # GUARD-STRICT v2: the configured share always; the stricter period only adds a warning at half of it
             if (-not (Get-Command -Name Resolve-SIGuardLimit -ErrorAction SilentlyContinue)) {
                 $sgs = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-GuardStrict.ps1')
                 if ([IO.File]::Exists($sgs)) { . $sgs }
@@ -695,7 +695,13 @@ function Get-SIRecordFeedDrops {
             }
             $v = Get-SIRecordFeedDropVerdict -Now $f.Now -History $f.History.ToArray() -Percent $Settings.Percent -MinRecords $Settings.MinRecords -Action $Settings.Action
             if ($null -ne $Checks) { $ck = Get-SIRecordFeedDropCheck -Feed $f -Verdict $v -Percent $Settings.Percent; if ($ck) { $Checks.Add($ck) } }
-            if (-not $v.Drop) { continue }
+            if (-not $v.Drop) {
+                # GUARD-STRICT v2: in the stricter period a drop of half the configured share or more is a warning, never a hold
+                if ($null -ne $v.ChangePercent -and [double]$v.ChangePercent -lt 0 -and (Get-Command -Name Test-SIGuardStrictReach -ErrorAction SilentlyContinue)) {
+                    $null = Test-SIGuardStrictReach -GuardId $script:SIRecordDropGuardId -Name 'changePercent' -Measured $v.ChangePercent -Subject (Get-SIRecordFeedPlainName -Provider $f.Provider -RecordType $f.RecordType) -Engine $Engine
+                }
+                continue
+            }
             # owner 2026-11-16 ("Customers dont understand this mail"): plain words, the real numbers first --
             # "Defender for Endpoint devices: 697 now, 990 last time (-29.6 %). SecurityInsight keeps the last good data ..."
             $what = '{0}: {1} now, {2} last time ({3} %)' -f (Get-SIRecordFeedPlainName -Provider $f.Provider -RecordType $f.RecordType), $f.Now, $v.Baseline, $v.ChangePercent
@@ -817,7 +823,7 @@ function Send-SIRecordShortReadEvents {
        episode -- the Guards page, run health and the identified report to Invardia see them. Never throws; the run goes on.
        Not on a close that is one of several processes publishing the same collection (its starter's close reports it). #>
     param([Parameter(Mandatory)]$Close, [Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$CollectionTime,
-          # the check's limit and minimum (Get-SIRecordDropSettings, halved in the stricter period after a release); tests hand one in
+          # the check's limit and minimum (Get-SIRecordDropSettings, as configured); tests hand one in
           $Settings)
     try {
         if ($Close.PSObject.Properties['Judge'] -and -not $Close.Judge) { return }

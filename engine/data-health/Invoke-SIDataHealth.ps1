@@ -56,6 +56,8 @@ if (-not (Get-Command -Name Invoke-SIPagedRest -ErrorAction SilentlyContinue)) {
 if (-not (Get-Command -Name Get-SIGraphToken -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'auth\Get-SIGraphToken.ps1') }
 if (-not (Get-Command -Name Resolve-SIAzurePlacement -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\data-model\SI-AzureChildren.ps1') }
 if (-not (Get-Command -Name Get-SIMdcAssessmentRows -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\asset-profiling\discovery\Get-SIMdcAssessmentSources.ps1') }
+# the one rule for "is this app enabled" (Get-SIServicePrincipalEnabled), the collection's own
+if (-not (Get-Command -Name Get-SIServicePrincipalEnabled -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\_shared\SI-DisabledAssets.ps1') }
 # RUN-WEIGHT-1: the advanced hunting count (one number) of the Defender devices
 if (-not (Get-Command -Name Get-SIHuntingCount -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\asset-profiling\shared\SI-DiscoverStream.ps1') }
 
@@ -198,11 +200,26 @@ $sources = @{
         # the same scope as the collection: Microsoft's own service principals only when SI_IncludeFirstPartySpns is on
         Count = { param($nc) $n = & $graphCount 'servicePrincipals/$count'; if (-not $includeFirstParty) { $n -= (& $firstPartyCount) }; $n }
         AdjustProducer = { param([long]$n) if ($includeFirstParty) { $n } else { $n - (& $firstPartyCount) } }
-        ById  = { param([string[]]$Keys) & $eachBatch $Keys 'entra:' '/servicePrincipals/{0}?$select=id,appId,displayName,accountEnabled,appOwnerOrganizationId' {
-            param($sp)
-            if (-not $includeFirstParty -and [string]$sp.appOwnerOrganizationId -eq $firstParty) { return $null }
-            [pscustomobject]@{ Key = 'entra:' + ([string]$sp.id).ToLowerInvariant(); Name = [string]$sp.displayName; Created = $null
-                               Values = @{ appId = $sp.appId; accountEnabled = $sp.accountEnabled } } } }
+        ById  = { param([string[]]$Keys)
+            $ans = & $eachBatch $Keys 'entra:' '/servicePrincipals/{0}?$select=id,appId,displayName,accountEnabled,appOwnerOrganizationId' {
+                param($sp)
+                if (-not $includeFirstParty -and [string]$sp.appOwnerOrganizationId -eq $firstParty) { return $null }
+                [pscustomobject]@{ Key = 'entra:' + ([string]$sp.id).ToLowerInvariant(); Name = [string]$sp.displayName; Created = $null
+                                   Values = @{ appId = $sp.appId; accountEnabled = $sp.accountEnabled } } }
+            # the collection stores a DEACTIVATED app as disabled too (#1515): the same rule here, the two flags read by id (beta
+            # only) for the sampled apps that are not off already. Flags not read = the enabled state is unknown: not compared.
+            $on = @($ans.Rows | Where-Object { (ConvertTo-SIEnabledFlag $_.Values.accountEnabled) -ne $false })
+            if ($on.Count -eq 0) { return $ans }
+            [string[]]$urls = foreach ($r in $on) { '/servicePrincipals/{0}?$select=id,isDisabled,disabledByMicrosoftStatus' -f $r.Key.Substring(6) }
+            $flags = Invoke-SIDataHealthGraphBatch -Urls $urls -Send { param($Requests) Send-SIDataHealthGraphBatch -Requests $Requests -Token (Get-SIGraphToken -Resource Graph) -ApiVersion beta }
+            $unread = 0
+            for ($n = 0; $n -lt $on.Count; $n++) {
+                $f = $flags[$n]; $v = $on[$n].Values
+                if ($f.Status -eq 'ok' -and $null -ne $f.Body) { $v.accountEnabled = Get-SIServicePrincipalEnabled -AccountEnabled $v.accountEnabled -IsDisabled $f.Body.isDisabled -DisabledByMicrosoftStatus $f.Body.disabledByMicrosoftStatus }
+                else { $v.accountEnabled = $null; $unread++ }
+            }
+            if ($unread -gt 0) { & $log 'WARN' ('Entra apps: whether the app is deactivated could not be read for {0} of {1} sampled app(s) -- their enabled state is not compared, their other fields are' -f $unread, @($ans.Rows).Count) }
+            $ans }
     }
     'devices' = @{
         # Defender has no count of its machine list: the devices advanced hunting saw in the 30 days before the collection

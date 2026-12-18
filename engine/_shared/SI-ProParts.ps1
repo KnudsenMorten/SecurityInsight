@@ -59,7 +59,6 @@ function Get-SIProPartTable {
         'release.productinfo'    = 'release/product-info'
         'release.supportscripts' = 'release/Build-SISupportScripts.ps1'
         'release.payload'        = 'setup/_shared/SI-ReleasePayload.ps1'
-        'release.imagepatch'     = 'setup/Release-SIImagePatch.ps1'
         'release.communitypublish' = 'setup/Publish-SICommunityRelease.ps1'
         'ops.reportcert'         = 'ops/report-certification'
         'vendor.jobdeploy'       = 'vendor/jobs/SI-VendorJobDeploy.ps1'

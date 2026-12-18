@@ -12,6 +12,26 @@
     extract of one ref, so a container can never carry a mixed tree (RING-5 cannot happen here).
 #>
 
+function Test-SIUpdaterEngineJob {
+    <#
+        PURE. Is the job (-Name, its first container's -Image, its tag -ImageMark = invardia-image) one of SecurityInsight's ENGINE
+        jobs? By the mark 'engine' on a job of SI's own name, or by its image being this registry's si-orchestrator repository --
+        named by a tag OR by a digest alone (Invardia's shared image update names an image by its digest only). A job marked as
+        another SI image is not one, whatever its name.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Name, [AllowNull()][AllowEmptyString()][string]$Image, [AllowNull()][AllowEmptyString()][string]$ImageMark, [AllowEmptyString()][string]$LoginServer = '')
+    $i = "$Image".Trim().ToLowerInvariant(); $repo = ('{0}/si-orchestrator' -f "$LoginServer".Trim()).ToLowerInvariant()
+    if ($i.StartsWith($repo + ':') -or $i.StartsWith($repo + '@')) { return $true }
+    ("$ImageMark".Trim() -ceq 'engine') -and ("$Name".Trim() -match '^(?i)caj-si-')
+}
+
+function Get-SIUpdaterJobMark {
+    <# PURE. One tag of a job (ARM shape), '' when it has none. #>
+    param([AllowNull()]$Job, [Parameter(Mandatory)][string]$Name)
+    try { $t = $Job.tags; if ($t -is [System.Collections.IDictionary]) { return [string]$t[$Name] }; if ($t -and $t.PSObject.Properties[$Name]) { return [string]$t.$Name } } catch { }
+    ''
+}
+
 function Get-SIDeployedVersionFromJobs {
     <#
         The version the jobs run now, from their image tags (v<VERSION>-<hash>, as Invoke-SIContainerUpdate
@@ -23,6 +43,8 @@ function Get-SIDeployedVersionFromJobs {
         (v3.0.0-<hash>), so the tag alone only knows the base version -- the update record then read "3.0.0 -> ..." for an
         install that ran a later build of 3.0.0. The record wins when it is a version and not older than the tags say;
         the image tag is the fallback (no record, or a record older than what the images carry).
+        An image named by its digest alone has no tag: the job's own invardia-code-version (-Jobs CodeVersion, with ImageMark =
+        invardia-image) says which version it was built from.
     #>
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Jobs,     # @{ Name; Image }
@@ -31,12 +53,15 @@ function Get-SIDeployedVersionFromJobs {
     )
     $repo = ('{0}/si-orchestrator:' -f $LoginServer).ToLowerInvariant()
     $best = ''
+    $opt = { param($o, $n) if ($o -and $o.PSObject.Properties[$n]) { [string]$o.$n } else { '' } }
     foreach ($j in $Jobs) {
         $img = ([string]$j.Image).ToLowerInvariant()
-        if (-not $img.StartsWith($repo)) { continue }
-        $tag = $img.Substring($repo.Length)
-        if ($tag -notmatch '^v(\d+(?:\.\d+){1,3})-[0-9a-f]{12}$') { continue }
-        $v = $Matches[1]
+        if (-not (Test-SIUpdaterEngineJob -Name (& $opt $j 'Name') -Image $img -ImageMark (& $opt $j 'ImageMark') -LoginServer $LoginServer)) { continue }
+        $tag = if ($img.StartsWith($repo)) { $img.Substring($repo.Length) -replace '@sha256:[0-9a-f]{64}$', '' } else { '' }
+        $v = ''
+        if ($tag -match '^v(\d+(?:\.\d+){1,3})-[0-9a-f]{12}$') { $v = $Matches[1] }
+        elseif (-not $tag -and (& $opt $j 'CodeVersion').Trim() -match '^\d+(?:\.\d+){1,3}$') { $v = (& $opt $j 'CodeVersion').Trim() }
+        if (-not $v) { continue }
         if (-not $best -or (Compare-SIUpdaterVersionText $v $best) -gt 0) { $best = $v }
     }
     $rec = "$Recorded".Trim()

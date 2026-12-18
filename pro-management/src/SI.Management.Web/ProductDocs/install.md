@@ -162,7 +162,7 @@ Then it installs, one step at a time:
 The database server's Entra administrator is a role-assignable group. The person installing is a member only for the
 length of the install. After it, the group holds the database setup job's identity (and, on a private network install,
 the identity of SecurityInsight's one-time support jobs). The Invardia Support app is never a standing member: it has its
-own read-only database user, and more only just in time. Nothing routine needs the group: every update applies its schema and grants through the updater's own database user and
+own read-only database user, and more just in time. Nothing routine needs the group: every update applies its schema and grants through the updater's own database user and
 the signed grant procedure. Your own administrators reach the database just in time, for example through Privileged
 Identity Management for Groups. See [SQL access](sql-access).
 

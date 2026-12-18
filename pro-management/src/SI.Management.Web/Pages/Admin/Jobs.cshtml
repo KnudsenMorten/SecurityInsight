@@ -18,6 +18,7 @@
     <div class="notice warn" role="status">@NotConfiguredJobsClient.Why Set them in the app's configuration (Jobs__SubscriptionId, Jobs__ResourceGroup); the deploy script does when given -JobsResourceGroup.</div>
 }
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
+@if (Model.Follow is { } follow) { <div class="notice @follow.Kind" role="@(follow.State == SI.Management.Web.Jobs.StartFollow.NotStarted ? "alert" : "status")" data-start-follow="@follow.State">@follow.Text</div> }
 
 @if (Model.Configured && Model.Error is null)
 {

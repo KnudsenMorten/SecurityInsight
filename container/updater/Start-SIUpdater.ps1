@@ -86,6 +86,10 @@ if (Test-Path -LiteralPath $siHungStep) { . $siHungStep }
 # caj-si-image-check) -- image-only releases of the ring only, applied at once; the job kept present by every run
 $siImgChk = Join-Path $PSScriptRoot '_shared/SI-UpdaterImageCheck.ps1'
 if (Test-Path -LiteralPath $siImgChk) { . $siImgChk }
+# 3.1.94 (SHARED-METHOD-1 pick 1, IMAGE-NO-VERSION-1 v3): Invardia's shared image-update job caj-si-image-update, kept present
+# by every update run (SI-UpdaterInvardia.ps1)
+$siImgUpd = Join-Path $PSScriptRoot '_shared/SI-UpdaterImageUpdate.ps1'
+if (Test-Path -LiteralPath $siImgUpd) { . $siImgUpd }
 # the web app + MCP server roll (both editions have the web app)
 $siWebRoll = Join-Path $PSScriptRoot '_shared/SI-UpdaterWebApp.ps1'
 if (Test-Path -LiteralPath $siWebRoll) { . $siWebRoll }
@@ -377,6 +381,11 @@ function Invoke-SIUpdaterSupportTrigger {
         $r = Invoke-SISupportGrantQueueTrigger -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SupportPrincipalId ([string]$SupportPrincipalId) -Sleep $Sleep `
                  -KeepJobRights -LeftoverSaid $said
         foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l.Level -eq 'warn') { 'WARNING: ' + $l.Text } else { $l.Text }) }
+        # SUPPORT-CHANGE-SIGNED-1 point 4 (#1667): read back that only the Support app may put a request on the queue (a WARNING otherwise; nothing removed)
+        if (Get-Command -Name Test-SISupportGrantQueueSenders -ErrorAction SilentlyContinue) {
+            $qs = Test-SISupportGrantQueueSenders -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SupportPrincipalId ([string]$SupportPrincipalId)
+            foreach ($l in @($qs.Lines)) { Write-UpdLog $(if ($l.Level -eq 'warn') { 'WARNING: ' + $l.Text } else { $l.Text }) }
+        }
         # the leftover set is said ONCE: its key recorded when it changed (cfg.InstallState 'SupportLeftoverRights')
         if ($Store -and $Store.Invoke -and $r.LeftoverKey -and $r.LeftoverKey -ne $said) {
             try { $null = & $Store.Invoke (Get-SISupportGrantLeftoverSql) @{ Value = [string]$r.LeftoverKey } 'nonquery' } catch { }
@@ -620,6 +629,28 @@ function Invoke-SIUpdaterEngineJobGrantsStep {
     } catch { Write-UpdLog ('WARNING: engine job rights: not checked ({0}) -- the next run tries again' -f $_.Exception.Message); $null }
 }
 
+function Invoke-SIUpdaterJobTriggerRunStep {
+    <#
+        RIGHTS-1 7b part B: the waiting cfg.JobTriggerRequest rows of the jobs of another identity applied as the
+        updater identity (setup\_shared\SI-UpdaterJobTrigger.ps1: the runner's own decision and write, -OnlyJobs). No Pro
+        database = nothing to do. NEVER throws, never fails or holds the update. Seams (tests): -Arm, -Lib.
+    #>
+    param($Store, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Arm, [string]$Lib = '')
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return $null }
+        $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-UpdaterJobTrigger.ps1') } else { '' }
+        if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
+        . $file
+        if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) Invoke-SIUpdaterArm -Method $Method -Path $Path -Body $Body -AllowNotFound:($Method -eq 'GET') } }
+        $base = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $SubscriptionId, $ResourceGroup
+        $installed = @()
+        try { $installed = @(Invoke-SIUpdaterArm -Method GET -Path $base -List | ForEach-Object { [string]$_.name } | Where-Object { $_ -like 'caj-si-*' }) } catch { $installed = @() }
+        $global:SI_UpdaterStep = 'job-trigger-requests'
+        $root = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($file)))
+        Invoke-SIUpdaterJobTriggerStep -Root $root -Invoke $Store.Invoke -Arm $Arm -Base $base -Installed $installed -Log { param($l, $m) Write-UpdLog $(if ($l -eq 'WARN') { 'WARNING: ' + $m } else { $m }) }
+    } catch { Write-UpdLog ('WARNING: job trigger requests of the jobs of another identity: not applied ({0}) -- the next run tries again' -f $_.Exception.Message); $null }
+}
+
 function Invoke-SIUpdaterWakeStep {
     <#
         Owner decision d9d532f5 (framework RIGHTS-1 7b; Invardia's conditions 2026-12-11): THE QUEUE START of the updater, the
@@ -633,7 +664,7 @@ function Invoke-SIUpdaterWakeStep {
         fails or holds the update. Seams (tests): -Arm, -Lib, -Sleep.
     #>
     param([hashtable]$Env = @{}, $Store, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
-          [scriptblock]$Arm, [string]$Lib = '', [scriptblock]$Sleep)
+          [scriptblock]$Arm, [string]$Lib = '', [scriptblock]$Sleep, [scriptblock]$Graph)
     try {
         $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-UpdaterWakeSetup.ps1') } else { '' }
         if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
@@ -649,20 +680,118 @@ function Invoke-SIUpdaterWakeStep {
         # N1 / F4: this updater's OWN release (its image's VERSION) -- the release record is written from it when there is none yet
         if ($siAutoRoot -and (Get-Command -Name Invoke-SIUpdaterWakeConverge).Parameters.ContainsKey('OwnVersion')) { try { $a.OwnVersion = ([IO.File]::ReadAllText([IO.Path]::Combine($siAutoRoot, 'VERSION'))).Trim() } catch { } }
         if ($Sleep) { $a.Sleep = $Sleep }
+        # 3.1.94: an image Invardia's shared image update put on the receiver is kept (the registry names it; SI-UpdaterImageUpdate.ps1)
+        if ((Get-Command -Name Get-SIUpdaterSharedImage -ErrorAction SilentlyContinue) -and (Get-Command -Name Invoke-SIUpdaterWakeConverge).Parameters.ContainsKey('SharedImage')) { $a.SharedImage = { param($Resource, $LoginServer, $Repo, $CodeVersion) Get-SIUpdaterSharedImage -Resource $Resource -LoginServer $LoginServer -Repo $Repo -CodeVersion $CodeVersion } }
+        # bda69249: the updater's own Graph sign-in (GroupMember.Read.All, held) -- reads whether the engine is in / owns the SQL admin group
+        if (-not $Graph -and (Get-Command -Name Get-SIUpdaterRest -ErrorAction SilentlyContinue)) {
+            $Graph = { param([string]$Method, [string]$Uri, $Body)
+                $b = if ($null -ne $Body -and -not ($Body -is [string])) { ConvertTo-Json -InputObject $Body -Depth 30 -Compress } else { $Body }
+                Invoke-SIRestJson -Rest (Get-SIUpdaterRest) -Method $Method -Uri $Uri -Body $b -Resource 'https://graph.microsoft.com/' -Headers @{ 'Content-Type' = 'application/json' } }
+        }
+        if ($Graph -and (Get-Command -Name Invoke-SIUpdaterWakeConverge).Parameters.ContainsKey('Graph')) { $a.Graph = $Graph }
+        # the engine's queue roles are written only while no pipeline run goes: the run gate, asked by the step right before its first
+        # write, takes the install's lock (no run starts meanwhile) and it is let go right after the read-back. A lock this update holds
+        # already is used as it is. This step runs before the update's own gate, and in runs that never ask it (apply-settings, post-roll)
+        $wkGate = @{ Holder = ''; Taken = $false }
+        $a.Enter = {
+            if ($global:SI_UpdaterLockBeat) { return [pscustomobject]@{ Go = $true; Reason = 'the install''s lock is held by this update' } }
+            if (-not (Get-Command -Name Invoke-SIUpdaterRunGate -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Go = $false; Reason = 'this updater image carries no run gate' } }
+            $wkGate.Holder = Get-SIUpdaterRunGateHolder -Env $Env
+            $wkArgs = @{ Store = $Store; Holder = $wkGate.Holder; What = 'an update of SecurityInsight: the limit of the engine''s queue roles'; SubscriptionId = $SubscriptionId }
+            if ($wkSleep) { $wkArgs.Sleep = $wkSleep }
+            # (-TakeFrom '': an index build that runs is never interrupted for this -- it waits for the next update)
+            $wkRes = Invoke-SIUpdaterRunGate @wkArgs -TakeFrom '' -BusyJobs { throw 'this install has no state store' }
+            $wkGate.Taken = [bool]$wkRes.LockTaken
+            $wkRes
+        }
+        # the lock is beaten while the step waits for a read-back (a lock without a beat for 15 minutes is taken over)
+        $wkSleep = $Sleep
+        $a.Sleep = { param($s) if ($wkSleep) { & $wkSleep $s } elseif ($s -gt 0) { Start-Sleep -Seconds $s }; if ($wkGate.Taken) { $null = Update-SIUpdaterRunGateBeat -Store $Store -Holder $wkGate.Holder -What 'an update of SecurityInsight: the limit of the engine''s queue roles' } }
+        $a.Leave = { if ($wkGate.Taken) { $wkGate.Taken = $false; $null = Exit-SIUpdaterRunGate -Store $Store -Holder $wkGate.Holder } }
         $global:SI_UpdaterStep = 'updater-wake'
+
         $r = Invoke-SIUpdaterWakeConverge @a
         foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l.Level -eq 'warn') { 'WARNING: ' + $l.Text } else { $l.Text }) }
         $wc = Get-SIUpdaterWakeSetupContract
-        if ("$($r.Checked)" -eq 'not-checked') { Add-SIUpdaterFailureIf 'updater-wake' 'SECURITY: the engine identity''s rights on the wake queues could not be checked (recorded as not-checked; the heartbeat raises it)' $wc.FindingCode }
-        elseif (@($r.Findings).Count) { Add-SIUpdaterFailureIf 'updater-wake' ('SECURITY: the engine identity holds more than "Storage Queue Data Message Sender" on a wake queue: {0}' -f (@($r.Findings) -join '; ')) $wc.FindingCode }
+        # si-upd-0811 = a failed stage ONLY for a PROVEN extra right; a declined queue start (fail-safe) is a warning line above, "could not be checked" an info line
+        if (@($r.Findings).Count) { Add-SIUpdaterFailureIf 'updater-wake' ('SECURITY: the engine identity holds more than "Storage Queue Data Message Sender" on a wake queue: {0}' -f (@($r.Findings) -join '; ')) $wc.FindingCode }
+        # ... and what Azure did not answer about the engine's own queue roles is said too: a check not completed (si-upd-0816), nothing found
+        if ($r.PSObject.Properties['Unchecked'] -and @($r.Unchecked).Count) { Add-SIUpdaterFailureIf 'updater-wake' ('the check of the update queues could not be completed: {0} -- the next update tries again' -f (@($r.Unchecked) -join '; ')) $wc.NotDoneCode }
+        # OFF WHILE THE ENGINE'S OLD RIGHT IS GONE (si-upd-0817): then nothing can start these jobs by itself -- the one state a person must
+        # solve. Recorded with its start (cfg.UpdaterWakeState 'UpdaterWakeOff'; the heartbeat carries the code while it lasts), on the run
+        # report once per cause, in the log of every run; on again, or the engine able to start them itself = it ends
+        $wkOff = @(@($wc.Queues) | Where-Object { [string]$r.State -ne 'on' -or @($r.Ready) -cnotcontains $_ } | ForEach-Object { $_ -replace '^si-wake-', 'caj-si-' })
+        $wkRow = { param($v) if ($sql) { try { if ($null -ne $v) { $null = & $sql (Get-SIUpdaterWakeRowSql -Name $wc.OffRow) @{ Value = $v } 'nonquery' } else { [string](@(& $sql (Get-SIUpdaterWakeRowSql -Name $wc.OffRow -Read) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ })[0].Value) } } catch { $null } } }
+        $wkPrev = $null; try { $wkT = [string](& $wkRow $null); if ($wkT.Trim()) { $wkPrev = $wkT | ConvertFrom-Json -ErrorAction Stop } } catch { $wkPrev = $null }
+        $wkWas = [bool]($wkPrev -and "$($wkPrev.state)" -eq 'off')
+        $wkNow = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        $wkGone = ''
+        if ($wkOff.Count -and [string]$r.State -ne 'no-job') {
+            $gf = [IO.Path]::Combine((Split-Path -Parent $file), 'SI-EngineJobGrants.ps1')
+            if (-not (Get-Command -Name Get-SIEngineJobRgRightState -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $gf)) { . $gf }
+            $wkGone = 'unknown'
+            if (Get-Command -Name Get-SIEngineJobRgRightState -ErrorAction SilentlyContinue) { $wkGone = [string](Get-SIEngineJobRgRightState -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Sql $sql).Gone }
+        }
+        if ($wkGone -ceq 'yes') {
+            $wkWhy = "$($r.Declined)".Trim()
+            if (-not $wkWhy) { $wkWhy = (([string](@($r.Lines | Where-Object { $_.Text -match 'is not ready|waiting for Invardia|the engine starts the jobs of another identity as before' } | ForEach-Object Text)[0])) -replace '^updater wake: ', '').Trim() }
+            if ($wkWhy.Length -gt 300) { $wkWhy = $wkWhy.Substring(0, 297) + '...' }
+            $wkJobs = $wkOff -join ', '
+            $wkSame = $wkWas -and ((@($wkPrev.jobs) -join ', ') -ceq $wkJobs)
+            $wkSince = if ($wkWas -and $wkPrev.PSObject.Properties['sinceUtc'] -and $wkPrev.sinceUtc) { if ($wkPrev.sinceUtc -is [datetime]) { $wkPrev.sinceUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { [string]$wkPrev.sinceUtc } } else { $wkNow }
+            $null = & $wkRow (ConvertTo-Json -Compress -InputObject ([ordered]@{ state = 'off'; sinceUtc = $wkSince; checkedUtc = $wkNow; jobs = @($wkOff); why = $wkWhy }))
+            $wkSay = ('SecurityInsight cannot start {0}: the start through their queue is off at this install, and the engine no longer holds the right to start them itself. They run on their own schedule only, until the queue start is on again{1}' -f $wkJobs, $(if ($wkWhy) { " ($wkWhy)" } else { '' }))
+            Write-UpdLog ('WARNING: {0} ({1})' -f $wkSay, $wc.OffCode)
+            if (-not $wkSame) { Add-SIUpdaterFailureIf 'updater-wake' $wkSay $wc.OffCode }
+        } elseif ($wkWas -and $wkGone -cne 'unknown') {
+            $null = & $wkRow (ConvertTo-Json -Compress -InputObject ([ordered]@{ state = 'on'; sinceUtc = $wkNow; checkedUtc = $wkNow; jobs = @(); why = '' }))
+            Write-UpdLog 'updater wake: SecurityInsight can start every one of these jobs again'
+        }
         if (@($r.Drift).Count) { Add-SIUpdaterFailureIf 'updater-wake' ('the wake job {0} differed from the updater''s image / command or from what SecurityInsight writes (written back): {1}' -f $wc.Job, (@($r.Drift) -join '; ')) $wc.DriftCode }
         $r
     } catch {
-        Write-UpdLog ('WARNING: updater wake: not checked ({0}) -- the engine starts the updater as before; the next run tries again' -f $_.Exception.Message)
-        # B-L3: a step that could not run is on the run report (the rights code), never only a log line
-        Add-SIUpdaterFailureIf 'updater-wake' ('SECURITY: the queue start''s checks could not run ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]) 'si-upd-0811'
+        Write-UpdLog ('WARNING: updater wake: not checked ({0}) -- the queue starts stay as they were; the next run tries again' -f $_.Exception.Message)
+        # B-L3: a step that could not run is on the run report, never only a log line -- as what it is: a check not completed (si-upd-0816)
+        Add-SIUpdaterFailureIf 'updater-wake' ('the check of the update queues could not be completed ({0}) -- nothing was found; the next update tries again' -f (("$($_.Exception.Message)") -split "`n")[0]) 'si-upd-0816'
         $null
     }
+}
+
+function Invoke-SIUpdaterWakeReportStep {
+    <#
+        RIGHTS-1 7b: what the queue starts have shown at this install (setup\_shared\SI-WakeReport.ps1), READ ONLY: WAKE-REPORT lines in
+        this log on every run. A start that did not happen, or a receiver that broke, since the last daily update goes on the
+        run report. NEVER throws, never fails or holds the update. Seams (tests): -Arm, -Lib, -Now.
+    #>
+    param([hashtable]$Env = @{}, $Store, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Arm, [string]$Lib = '', [datetime]$Now = [datetime]::UtcNow)
+    try {
+        $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-WakeReport.ps1') } else { '' }
+        if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
+        . $file
+        if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) if ($Method -ne 'GET') { throw 'the report only reads' }; Invoke-SIUpdaterArm -Method $Method -Path $Path -AllowNotFound } }
+        $sql = $null
+        if ($Store -and $Store.Invoke) { $sql = { param($Query, $Params, $Mode) & $Store.Invoke $Query $Params $Mode | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } } }
+        $upd = if (Get-Command -Name Get-SIUpdaterInstallName -ErrorAction SilentlyContinue) { [string](Get-SIUpdaterInstallName -Role updater -Env $Env) } else { 'caj-si-updater' }
+        $r = Invoke-SIWakeReport -Arm $Arm -Sql $sql -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob $upd -NowUtc $Now
+        foreach ($l in @($r.Lines)) { Write-UpdLog $l }
+        $global:SI_UpdaterStep = 'updater-wake'
+        # one that stays true for a day is in the log of every run, and on the run report once a day (cfg.InstallState 'WakeFailuresSaid')
+        $said = @{}; $nowF = $Now.ToUniversalTime()
+        if (@($r.Failures).Count -and $sql) {
+            try { $sv = [string](@(& $sql "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'WakeFailuresSaid';" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ })[0].Value); if ($sv.Trim()) { foreach ($sp in ($sv | ConvertFrom-Json -ErrorAction Stop).PSObject.Properties) { $said[$sp.Name] = [string]$sp.Value } } } catch { $said = @{} }
+        }
+        $new = [ordered]@{}; $inv = [Globalization.CultureInfo]::InvariantCulture
+        foreach ($f in @($r.Failures)) {
+            Write-UpdLog ('WARNING: {0}' -f $f)
+            # the same failure: its text without the count and the times
+            $fk = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes((([string]$f) -replace '\d{4}-\d\d-\d\dT[\d:]+Z', '' -replace ' failed \d+ time', ' failed')))) -replace '-', '').Substring(0, 16).ToLowerInvariant()
+            $fu = [datetime]::MinValue
+            $recent = $said.ContainsKey($fk) -and [datetime]::TryParse($said[$fk], $inv, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$fu) -and $fu -le $nowF -and ($nowF - $fu).TotalHours -lt 22
+            if ($recent) { $new[$fk] = $said[$fk] } else { Add-SIUpdaterFailureIf 'updater-wake' $f; $new[$fk] = $nowF.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) }
+        }
+        if ($new.Count -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) { $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'WakeFailuresSaid' -Value (ConvertTo-Json -Compress -InputObject $new) }
+        $r
+    } catch { Write-UpdLog ('WARNING: WAKE-REPORT not written ({0}) -- nothing is proven by this run' -f $_.Exception.Message); $null }
 }
 
 function Invoke-SIUpdaterWakeEntry {
@@ -676,6 +805,7 @@ function Invoke-SIUpdaterWakeEntry {
     $sub = & $get 'SI_UPDATER_SUBSCRIPTION_ID'
     if (-not $sub) { Write-Host '[WARN] the wake job does not name its subscription (SI_UPDATER_SUBSCRIPTION_ID)'; return 2 }
     . (Join-Path $PSScriptRoot '_shared/SI-UpdaterWake.ps1')
+    if ($siAutoRoot) { $wrf = [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-WakeReport.ps1'); if (Test-Path -LiteralPath $wrf) { . $wrf } }
     $wakeWho = Connect-SIUpdaterRest -Env $Env -SubscriptionId $sub
     Write-Host ('[INFO] updater wake: signed in as {0}' -f $wakeWho)
     $rest = Get-SIUpdaterRest
@@ -759,18 +889,12 @@ function Invoke-SIUpdaterSupportQueryStep {
         if (-not $RegistryServer) { Write-UpdLog 'WARNING: support query: the install''s registry is not known to this run -- checked again at the next update'; return $null }
         $skipJob = $false
         if ($null -eq $Image) {
+            # the image the engine jobs RUN, read back, when they all run this release and the registry names it (as the database
+            # setup job: Get-SIUpdaterReleaseOrchestratorImage) -- anything else = the job is not written in this run, and why is said
             $Image = ''
-            try {
-                if (-not $global:SI_UpdaterSupportQueryTag) {
-                    $cu = [IO.Path]::Combine($dir, 'SI-ContainerUpdate.ps1'); if (-not (Get-Command -Name Get-SIContainerImageTag -ErrorAction SilentlyContinue)) { . $cu }
-                    $solRoot = Split-Path -Parent (Split-Path -Parent $dir)
-                    $ver = ([IO.File]::ReadAllText([IO.Path]::Combine($solRoot, 'VERSION'))).Trim()
-                    $global:SI_UpdaterSupportQueryTag = Get-SIContainerImageTag -Version $ver -ContentHash (Get-SIContainerContentHash -SolutionRoot $solRoot)
-                }
-                $dg = ''; try { $dg = [string](Get-SIAcrManifestDigest -Rest (Get-SIUpdaterRest) -LoginServer $RegistryServer -Repo 'si-orchestrator' -Tag $global:SI_UpdaterSupportQueryTag) } catch { $dg = '' }
-                if ($dg -match '^sha256:[0-9a-f]{64}$') { $Image = '{0}/si-orchestrator@{1}' -f $RegistryServer, $dg }
-            } catch { $Image = '' }
-            if (-not $Image) { $skipJob = $true; $Image = '{0}/si-orchestrator:{1}' -f $RegistryServer, $(if ($global:SI_UpdaterSupportQueryTag) { $global:SI_UpdaterSupportQueryTag } else { 'pending' }) }
+            $ri = Get-SIUpdaterReleaseOrchestratorImage -RegistryServer $RegistryServer -Version (Get-SIUpdaterReleaseVersion -SIRoot (Split-Path -Parent (Split-Path -Parent $dir))) -Jobs $Jobs
+            if ($ri.Ok) { $Image = [string]$ri.Image }
+            else { $skipJob = $true; $Image = '{0}/si-orchestrator:pending' -f $RegistryServer; Write-UpdLog ('support query: its job is not written in this run: {0} -- the next run tries again' -f $ri.Why) }
         }
         # Invardia's own answer this run (the support-consent step); the recorded state only as the fallback for the level
         if ($null -eq $InvardiaAppId) { $InvardiaAppId = [string](Get-Variable -Scope Global -Name SI_UpdaterInvardiaSupportAppId -ValueOnly -ErrorAction SilentlyContinue) }
@@ -845,6 +969,15 @@ function Invoke-SIUpdaterSupportQueryStep {
         # read by the updater's own identity -- never from cfg.InstallState (engine-writable); any other value is a difference (si-upd-0808)
         if (($TrustState -or (Get-Command -Name Get-SIUpdaterCustomerTrustSupportQueryState -ErrorAction SilentlyContinue)) -and (Get-Command -Name Get-SISupportQueryTrustLayerState -ErrorAction SilentlyContinue)) {
             $a.TrustLayer = Get-SISupportQueryTrustLayerState -Record $(if ($TrustState) { & $TrustState } else { Get-SIUpdaterCustomerTrustSupportQueryState -Env $Env -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup })
+        }
+        # 3.1.94: the version the release's image was built from, and the image the shared image update may have put on the job
+        if ((Get-Command -Name Invoke-SISupportQueryConverge).Parameters.ContainsKey('SharedImage')) {
+            $sqVer = ''; try { $sqVer = ([IO.File]::ReadAllText([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $dir)), 'VERSION'))).Trim() } catch { $sqVer = '' }
+            # (the release the updater recorded, when it is a build of that VERSION: what every mark names)
+            $sqRec = if ($ownJob) { Get-SIUpdaterJobMark -Job $ownJob -Name 'si-installed' } else { '' }
+            if ($sqVer -and $sqRec.StartsWith($sqVer + '.', [StringComparison]::Ordinal)) { $sqVer = $sqRec }
+            $a.CodeVersion = $sqVer
+            if (Get-Command -Name Get-SIUpdaterSharedImage -ErrorAction SilentlyContinue) { $a.SharedImage = { param($Resource, $LoginServer, $Repo, $CodeVersion) Get-SIUpdaterSharedImage -Resource $Resource -LoginServer $LoginServer -Repo $Repo -CodeVersion $CodeVersion } }
         }
         $r = Invoke-SISupportQueryConverge @a
         foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l.Level -eq 'warn') { 'WARNING: ' + $l.Text } else { $l.Text }) }
@@ -1013,6 +1146,36 @@ function Invoke-SIUpdaterControlPlaneStep {
     } catch { Write-UpdLog ('WARNING: control-plane values: not applied ({0}) -- the next update tries again' -f $_.Exception.Message); $null }
 }
 
+function Invoke-SIUpdaterSupportChangeStep {
+    <#
+        THE SUPPORT ADD-PERSON ACTION (owner 2026-12-16: "build the support add-person action"; framework SUPPORT-CHANGE-SIGNED-1
+        + SUPPORT-SETTABLE-1): every Invardia-signed support change request the support grant job checked and handed over
+        (cfg.InstallState 'SupportChange:<id>') is checked AGAIN, claimed once and carried out through the Access page's own
+        statement -- add or raise only -- as THIS job's identity, read back, mailed to the SuperAdmins
+        (setup\_shared\SI-SupportAccessAddApply.ps1). Every run, the apply-settings run the grant job asks for included. One
+        SUPPORT-CHANGE line per request. The library is dot-sourced and called HERE (never from a .GetNewClosure() block).
+        NEVER throws; never fails the update. -Lib / -Graph / -Mail: test seams.
+    #>
+    param($Store, [hashtable]$Env = @{}, [string]$Lib = '', [scriptblock]$Graph, [scriptblock]$Mail)
+    try {
+        if (-not $Store) { return $null }
+        $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-SupportAccessAddApply.ps1') } else { '' }
+        if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
+        # (no step name of its own: it adds no failure; 'settings' is a name the uplink knows)
+        $global:SI_UpdaterStep = 'settings'
+        . $file
+        $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $file))
+        if (-not $Graph) { $Graph = { param([string]$Uri) Invoke-SIRestJson -Rest (Get-SIUpdaterRest) -Method GET -Uri $Uri -Resource 'https://graph.microsoft.com/' -AllowNotFound } }
+        if (-not $Mail) {
+            $kv = if ($Env.ContainsKey('SI_UPDATER_KEY_VAULT')) { [string]$Env['SI_UPDATER_KEY_VAULT'] } else { [string][Environment]::GetEnvironmentVariable('SI_UPDATER_KEY_VAULT') }
+            $rs = if ($kv -and (Get-Command -Name New-SIUpdaterTrustSecretReader -ErrorAction SilentlyContinue)) { New-SIUpdaterTrustSecretReader -VaultName $kv } else { $null }
+            $Mail = { param($Notice) Send-SISupportAccessAddMail -Notice $Notice -Store $Store -ReadSecret $rs -SIRoot $root }
+        }
+        $r = Invoke-SISupportAccessAddApply -Store $Store -Graph $Graph -NowUtc ([datetime]::UtcNow) -Mail $Mail -Log { param($m) Write-UpdLog $m }
+        $r
+    } catch { Write-UpdLog ('WARNING: support change: not carried out ({0}) -- the request stays and the next run tries again' -f $_.Exception.Message); $null }
+}
+
 function Invoke-SIUpdaterVulnViewStep {
     <#
         THE VULNERABLE-ITEM VIEW (snowstage.vImportVulnerableItem) as the output map in force wants it: today's columns + the
@@ -1119,12 +1282,15 @@ function Set-SIUpdaterImage {
         (New-SITemplateImagePatchBody); never the configuration. Throws with what Azure said (a 409 = an operation in flight).
     #>
     param([Parameter(Mandatory)][ValidateSet('jobs', 'containerApps')][string]$Kind, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$ResourceGroup,
-          [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$Image, [double]$MinCpu = 0, [double]$MinMemoryGi = 0)
+          [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$Image, [double]$MinCpu = 0, [double]$MinMemoryGi = 0,
+          # the version -Image was built from: the resource's invardia-code-version in the SAME write (given at all; '' = not known)
+          [AllowEmptyString()][string]$CodeVersion)
+    $mark = @{}; if ($PSBoundParameters.ContainsKey('CodeVersion')) { $mark.CodeVersion = $CodeVersion }
     $path = Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/{0}/{1}' -f $Kind, $Name)
     # #911 (b): a 409 "an operation is in progress" is WAITED OUT -- the resource's provisioningState polled (bounded: at most
     # $script:SIUpdaterBusyWaitMinutes) and the PATCH sent again on a fresh read; never a failure at the first refusal
     Invoke-SIUpdaterPatchWhenFree -Name $Name -Read { Invoke-SIUpdaterArm -Path $path } `
-        -Patch { param($now) $null = Invoke-SIUpdaterArm -Method PATCH -Path $path -Body (New-SITemplateImagePatchBody -Resource $now -Image $Image -MinCpu $MinCpu -MinMemoryGi $MinMemoryGi) }
+        -Patch { param($now) $null = Invoke-SIUpdaterArm -Method PATCH -Path $path -Body (New-SITemplateImagePatchBody -Resource $now -Image $Image -MinCpu $MinCpu -MinMemoryGi $MinMemoryGi @mark) }
 }
 
 $script:SIUpdaterBusyWaitMinutes = 10
@@ -1443,7 +1609,7 @@ function ConvertTo-SIUpdaterPipelineScheduleValue {
 
 function Save-SIUpdaterInstallStateValue {
     <# One cfg.InstallState row (-Name, -Value) written by the updater. Never throws: $true written, $false not. #>
-    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail')][string]$Name, [AllowEmptyString()][string]$Value)
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases')][string]$Name, [AllowEmptyString()][string]$Value)
     if (-not "$Value".Trim()) { return $false }
     $sql = @'
 IF OBJECT_ID('cfg.InstallState') IS NOT NULL
@@ -1499,7 +1665,7 @@ function Save-SIUpdaterEngineFingerprint {
         $ok = Save-SIUpdaterInstallStateValue -Store $Store -Name 'EngineFingerprint' -Value ($r.Record | ConvertTo-Json -Compress)
         $short = $hash.Substring(0, 12)
         Write-UpdLog $(if ($r.First) { "engine fingerprint $short recorded (the first one: no stricter period)" }
-                       elseif ($r.Changed) { "engine fingerprint $short -- the engine code changed: the safety checks are stricter for 24 hours (their limits halved)" }
+                       elseif ($r.Changed) { "engine fingerprint $short -- the engine code changed: for 24 hours the safety checks warn earlier, at half of a limit; their limits stay as set" }
                        else { "engine fingerprint $short -- the engine code is unchanged" + $(if ($r.Record['strictFrom']) { ' (a stricter period that is open stays open: it started {0} with release {1})' -f $r.Record['strictFrom'], $r.Record['strictVersion'] } else { '' }) })
         return [bool]$ok
     } catch { Write-UpdLog ("WARNING: the engine fingerprint could not be recorded: {0}" -f $_.Exception.Message); return $false }
@@ -1678,7 +1844,9 @@ function Invoke-SIUpdaterRoll {
     if ($code -eq 0 -and $Store) { $null = Save-SIUpdaterReleaseScopes -Store $Store -SIRoot $SIRoot -Version $Version }
     # SUP-2026-00198: a release that records its failures (step + catalogue code) is reported as it recorded them -- the
     # roll as 'roll', ONLY a job that could not be put back as 'restore'. An older release: the stage it stopped in, as before.
-    $recorded = @(if ($code -ne 0 -and $global:SI_UpdateFailures) { @($global:SI_UpdateFailures) | Where-Object { $_ -and "$($_.Step)".Trim() } })
+    # (piped, never @($list): PowerShell 7 refuses @() around a list made with New-Object -- "Argument types do not match" -- and
+    # the recorded failures, and why the roll failed, were lost)
+    $recorded = @(if ($code -ne 0 -and $global:SI_UpdateFailures) { $global:SI_UpdateFailures | Where-Object { $_ -and "$($_.Step)".Trim() } })
     $notRestored = @($recorded | Where-Object { "$($_.Step)" -eq 'restore' })
     Write-UpdLog $(if ($code -eq 0) { 'engine jobs are on the approved version' }
                    elseif ($notRestored.Count) { "the update FAILED (exit $code) -- $($notRestored.Count) job restore(s) failed: see the update log, restore them by hand" }
@@ -1686,14 +1854,16 @@ function Invoke-SIUpdaterRoll {
     # framework rule 11g: a build pool the release could not bring back to 0 agents (or removed and could not make again) is
     # reported as its own failure line ALSO when the update succeeded -- it never changes the update's result
     if ($code -eq 0 -and $global:SI_UpdateFailures) {
-        foreach ($f in @(@($global:SI_UpdateFailures) | Where-Object { $_ -and "$($_.Step)" -eq 'build-pool' })) { Write-UpdLog ('WARNING: ' + [string]$f.Text); Add-SIUpdaterFailureIf 'build-pool' ([string]$f.Text) }
+        foreach ($f in @($global:SI_UpdateFailures | Where-Object { $_ -and "$($_.Step)" -eq 'build-pool' })) { Write-UpdLog ('WARNING: ' + [string]$f.Text); Add-SIUpdaterFailureIf 'build-pool' ([string]$f.Text) }
     }
     if ($code -ne 0) {
         if ($recorded.Count) {
             foreach ($f in $recorded) { Add-SIUpdaterFailureIf ([string]$f.Step) ([string]$f.Text) ([string]$f.Code) }
-        } else {
+        }
+        # (only the build pool recorded: that is a line of its own, never why the roll failed)
+        if (-not @($recorded | Where-Object { "$($_.Step)" -ne 'build-pool' }).Count) {
             $rollStep = if (Get-Command -Name ConvertTo-SIUpdaterRollStep -ErrorAction SilentlyContinue) { ConvertTo-SIUpdaterRollStep -Stage ([string]$global:SI_UpdateStage) } else { 'roll' }
-            Add-SIUpdaterFailureIf $rollStep $(if ("$global:SI_UpdateFirstWarn".Trim()) { [string]$global:SI_UpdateFirstWarn } elseif (Test-SIUpdaterSelfMovedEarly) { "the engine update ended with exit code $code after the engine jobs and the updater moved to the new release; the failed step is tried again by the next run" } else { "the engine update ended with exit code $code; every changed job was restored" })
+            Add-SIUpdaterFailureIf $rollStep $(if ("$global:SI_UpdateFirstWarn".Trim() -and "$global:SI_UpdateFirstWarn" -notmatch '(?i)the update goes on|the next (update|run)\b.*\b(tries|checks|looks) again|its next run tries again') { [string]$global:SI_UpdateFirstWarn } elseif (Test-SIUpdaterSelfMovedEarly) { "the engine update ended with exit code $code after the engine jobs and the updater moved to the new release; the failed step is tried again by the next run" } else { "the engine update ended with exit code $code; every changed job was restored" })
         }
     }
     $global:SI_UpdaterStep = 'post-roll'
@@ -1767,7 +1937,8 @@ function Get-SIUpdaterDeployed {
     $jobs = $all | ForEach-Object {
         if ([string]$_.name -eq $updName) { try { if ($_.tags -and $_.tags.PSObject.Properties['si-installed']) { $recorded = ([string]$_.tags.'si-installed').Trim() } } catch { } }
         $img = $null; try { $img = [string]$_.properties.template.containers[0].image } catch { }
-        [pscustomobject]@{ Name = [string]$_.name; Image = $img }
+        # (an image named by its digest alone carries its version in the job's own marks)
+        [pscustomobject]@{ Name = [string]$_.name; Image = $img; ImageMark = (Get-SIUpdaterJobMark -Job $_ -Name 'invardia-image'); CodeVersion = (Get-SIUpdaterJobMark -Job $_ -Name 'invardia-code-version') }
     }
     # #1406: the record itself, for the decision (jobs on a version the record does not reach = an update stopped part-way)
     $global:SI_UpdaterRecordedVersion = $recorded
@@ -1896,7 +2067,10 @@ function Get-SIUpdaterOwnExecutionStart {
 function Invoke-SIUpdater {
     <# The run. (#521: the sign-in leaves no key file behind -- the certificate's temporary PFX is removed as it is read.) #>
     param([hashtable]$Env = @{})
-    Invoke-SIUpdaterCore -Env $Env
+    # (the mark that keeps Invardia's shared image update away is let go at the very end of the run, on every way out)
+    $global:SI_UpdaterImageWritesRefused = ''
+    try { Invoke-SIUpdaterCore -Env $Env }
+    finally { if (Get-Command -Name Exit-SIUpdaterImageWrites -ErrorAction SilentlyContinue) { Exit-SIUpdaterImageWrites } }
 }
 
 function Get-SIUpdaterFeedRetiredReason {
@@ -1972,6 +2146,23 @@ function Invoke-SIUpdaterCore {
         if (Get-Command -Name Invoke-SIUpdaterCustomerTrustStep -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterCustomerTrustStep -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg -MinMinutesSinceLast 55 }
         return (Invoke-SIUpdaterImageCheckRun -Env $Env -Store $proStore -StoreError $proStoreError -SubscriptionId $sub -ResourceGroup $rg -AcrName $acrName -Blocked $blocked)
     }
+    $execs = $null
+    # NO FRESH BEAT = DEAD (d): this update's own sign of life, from BEFORE it waits for an image check or an image update -- its 'updater' lock row, beaten at once and with
+    # every log line (Invoke-SIUpdaterLockBeat), released at the end of the run
+    $signOfLife = {
+        if (-not $proStore -or $global:SI_UpdaterExecBeat -or -not (Get-Command -Name Register-SIUpdaterExecutionBeat -ErrorAction SilentlyContinue)) { return }
+        # #1406 (review): the other executions Azure still runs -- a row one of them holds is never taken over (every mode:
+        # apply-settings and the second pass skip the overlap check above, so they read the executions here)
+        $busyNames = @()
+        try {
+            $bx = $execs
+            if ($null -eq $bx) { $bx = @(Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $sub -ResourceGroup $rg -Provider ('Microsoft.App/jobs/{0}/executions' -f (Get-SIUpdaterInstallName -Role updater -Env $Env))) -List) }
+            if (Get-Command -Name Get-SIUpdaterBusyExecutions -ErrorAction SilentlyContinue) { $busyNames = @(Get-SIUpdaterBusyExecutions -Executions @($bx) -Self (& $get 'CONTAINER_APP_JOB_EXECUTION_NAME')) }
+            # (one the overlap check just stopped as dead may still read Running for a moment: never a reason to hold back)
+            if ($global:SI_ExecutionStopped) { $busyNames = @($busyNames | Where-Object { -not $global:SI_ExecutionStopped.Contains([string]$_) }) }
+        } catch { $busyNames = @() }
+        try { $null = Register-SIUpdaterExecutionBeat -Store (New-SIUpdaterProStore -Server $proSql -Database $proDb -SubscriptionId $sub -FreshToken) -Holder (Get-SIUpdaterRunGateHolder -Env $Env) -Busy $busyNames } catch { }
+    }
     if ((& $get 'SI_UPDATER_MODE') -in @('second-pass', 'post-roll')) {
         $selfExec = & $get 'CONTAINER_APP_JOB_EXECUTION_NAME'
         $updJobName = Get-SIUpdaterInstallName -Role updater -Env $Env
@@ -1993,25 +2184,19 @@ function Invoke-SIUpdaterCore {
         } catch { Write-UpdLog ("WARNING: whether an earlier update still runs could not be read ({0}) -- this update goes on" -f $_.Exception.Message) }
         # #1344: an image check that runs now ends first (it steps aside at this update's own slot: seconds; or it finishes
         # a swap) -- two runs never change the install at once; nothing is stopped
+        & $signOfLife
         if (Get-Command -Name Wait-SIUpdaterImageCheckEnded -ErrorAction SilentlyContinue) {
-            $icLine = Wait-SIUpdaterImageCheckEnded -Executions { @(Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $sub -ResourceGroup $rg -Provider ('Microsoft.App/jobs/{0}/executions' -f (Get-SIImageCheckJobNames).Job)) -List) }
+            $icLine = Wait-SIUpdaterImageCheckEnded -Executions { @(Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $sub -ResourceGroup $rg -Provider ('Microsoft.App/jobs/{0}/executions' -f (Get-SIImageCheckJobNames).Job)) -List) } `
+                          -Sleep { param($s) if (Get-Command -Name Invoke-SIUpdaterBeatingSleep -ErrorAction SilentlyContinue) { Invoke-SIUpdaterBeatingSleep -Seconds ([int]$s) -What 'waiting for the image check to end' } else { Start-Sleep -Seconds $s } }
             if ($icLine) { Write-UpdLog $icLine }
         }
     }
-    # NO FRESH BEAT = DEAD (d): this update's own sign of life from here on -- its 'updater' lock row, beaten at once and with
-    # every log line (Invoke-SIUpdaterLockBeat), released at the end of the run
-    if ($proStore -and (Get-Command -Name Register-SIUpdaterExecutionBeat -ErrorAction SilentlyContinue)) {
-        # #1406 (review): the other executions Azure still runs -- a row one of them holds is never taken over (every mode:
-        # apply-settings and the second pass skip the overlap check above, so they read the executions here)
-        $busyNames = @()
-        try {
-            $bx = $null; if (Get-Variable -Name execs -Scope Local -ErrorAction SilentlyContinue) { $bx = $execs }
-            if ($null -eq $bx) { $bx = @(Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $sub -ResourceGroup $rg -Provider ('Microsoft.App/jobs/{0}/executions' -f (Get-SIUpdaterInstallName -Role updater -Env $Env))) -List) }
-            if (Get-Command -Name Get-SIUpdaterBusyExecutions -ErrorAction SilentlyContinue) { $busyNames = @(Get-SIUpdaterBusyExecutions -Executions @($bx) -Self (& $get 'CONTAINER_APP_JOB_EXECUTION_NAME')) }
-            # (one the overlap check just stopped as dead may still read Running for a moment: never a reason to hold back)
-            if ($global:SI_ExecutionStopped) { $busyNames = @($busyNames | Where-Object { -not $global:SI_ExecutionStopped.Contains([string]$_) }) }
-        } catch { $busyNames = @() }
-        try { $null = Register-SIUpdaterExecutionBeat -Store (New-SIUpdaterProStore -Server $proSql -Database $proDb -SubscriptionId $sub -FreshToken) -Holder (Get-SIUpdaterRunGateHolder -Env $Env) -Busy $busyNames } catch { }
+    & $signOfLife
+    # 3.1.94: from here on the run writes jobs and apps whole (its ensures, the roll, the steps after it) -- Invardia's shared image
+    # update is kept away for all of it (Enter-SIUpdaterImageWrites: the mark is read back). Not possible = nothing is changed.
+    if ((Get-Command -Name Test-SIUpdaterMayWriteImages -ErrorAction SilentlyContinue) -and -not (Test-SIUpdaterMayWriteImages -SubscriptionId $sub -ResourceGroup $rg -UpdaterJob (Get-SIUpdaterInstallName -Role updater -Env $Env) -What 'this update run')) {
+        Add-SIUpdaterFailureIf 'settings' ('{0} -- nothing was changed; the next update run tries again' -f $(if ("$global:SI_UpdaterImageWritesWhy".Trim()) { "$global:SI_UpdaterImageWritesWhy" } else { 'the mark that keeps the security image update away while SecurityInsight changes its jobs could not be written and read back' }))
+        return 1
     }
     $script:SIUpdaterProStore = $proStore   # #427: the telemetry switch on the Settings page, read when a failure is reported
     # CR5 step 1 (#655): the names this install runs with, recorded -- every lookup below reads them (Get-SIUpdaterInstallName)
@@ -2141,10 +2326,12 @@ function Invoke-SIUpdaterCore {
     $null = Invoke-SIUpdaterWebJobRightsStep -SubscriptionId $sub -ResourceGroup $rg
     # #1252: the web app's job buttons through the queue si-job-requests (queue, trigger, the web app's one right, the switch), read back
     $null = Invoke-SIUpdaterJobRequestsStep -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
+    # d9d532f5: the queue start of the jobs of another identity (caj-si-updater-wake), read back
+    $null = Invoke-SIUpdaterWakeStep -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
     # #1672: the engine identity's job right per engine-own job (stable names, read back, recorded) -- every run
     $null = Invoke-SIUpdaterEngineJobGrantsStep -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
-    # d9d532f5: the queue start of the updater, the image check and dbinit (caj-si-updater-wake), read back
-    $null = Invoke-SIUpdaterWakeStep -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
+    # RIGHTS-1 7b: what the queue starts have shown at this install, read only (WAKE-REPORT lines)
+    $null = Invoke-SIUpdaterWakeReportStep -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
     # #1639 re-check S1: the customer CA layer converged BEFORE the support query step (a renewed bundle is on the job before it
     # is compared); once more after the job ensures below
     if (Get-Command -Name Invoke-SIUpdaterCustomerTrustStep -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterCustomerTrustStep -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg }
@@ -2159,6 +2346,14 @@ function Invoke-SIUpdaterCore {
     # the vulnerable-item view as the output map in force wants it (after the control-plane values above; also in an
     # apply-settings run -- an Admin's column switch arrives there). Never fails or holds the update.
     $null = Invoke-SIUpdaterVulnViewStep -Store $proStore
+    # RIGHTS-1 7b part B: the schedule changes of the jobs of another identity (the updater, image-check, index-build,
+    # dbinit, asset-tagging), left by the pipeline runner -- applied here as the updater identity, read back, recorded. Every
+    # run, the apply-settings run the runner asks for included. Never fails or holds the update.
+    $null = Invoke-SIUpdaterJobTriggerRunStep -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
+    # owner 2026-12-16: the support add-person action -- the signed requests the support grant job handed over, checked again
+    # and carried out through the Access page's own statement (add or raise only), read back. Every run, the apply-settings
+    # run the grant job asks for included. Never fails or holds the update.
+    $null = Invoke-SIUpdaterSupportChangeStep -Store $proStore -Env $Env
     if ($updMode -eq 'apply-settings') {
         if ($proSql -and $proDb -and -not $proStore) { throw "the Pro settings database could not be opened: $proStoreError" }
         Write-UpdLog 'apply-settings run: the settings handed over in the web app were applied -- nothing else runs'
@@ -2302,6 +2497,8 @@ function Invoke-SIUpdaterPostRollRun {
     if (Get-Command -Name Invoke-SIUpdaterSingleRevisionStep -ErrorAction SilentlyContinue) {
         $rv = Invoke-SIUpdaterSingleRevisionStep -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Apps @((Get-SIUpdaterInstallName -Role web -Env $Env), (Get-SIUpdaterInstallName -Role mcp -Env $Env))
     }
+    # 3.1.94: caj-si-image-update in the release's own code, in the SAME update -- an install gets it from this update, not the next one
+    if (Get-Command -Name Invoke-SIUpdaterPostRollImageJob -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterPostRollImageJob -Env $Env -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
     Write-UpdLog 'post-roll run: done'
     if ($rv -and -not $rv.Ok) { return 1 }
     0
@@ -2334,10 +2531,10 @@ function Invoke-SIUpdaterWebAppStepsAfter {
     # #1252: once more after the update (and in the post-roll run, in the release's own code): the missing-jobs step of this
     # update has just made caj-si-job-requests, so the queue switch can be set in this same update
     $null = Invoke-SIUpdaterJobRequestsStep -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
-    # #1672: once more after the update: a job this update made (a missing job, a worker) gets its per-job right now
-    $null = Invoke-SIUpdaterEngineJobGrantsStep -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
     # d9d532f5: the receiver follows the updater's new image at once (caj-si-updater-wake)
     $null = Invoke-SIUpdaterWakeStep -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+    # #1672: once more after the update: a job this update made (a missing job, a worker) gets its per-job right now
+    $null = Invoke-SIUpdaterEngineJobGrantsStep -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
     # #1639: once more after the update: the roll's own job writes (missing jobs, workers, the wake job) are put back on the
     # customer CA layer, read back -- BEFORE the support query step (re-check S1: that job is compared against the layer as just converged)
     if (Get-Command -Name Invoke-SIUpdaterCustomerTrustStep -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterCustomerTrustStep -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
@@ -2604,7 +2801,7 @@ function Invoke-SIUpdaterFailureReport {
         # #918: in a Pester session the process-wide value is the test gate's (SI_TEST_GATE=1), not the test's
         if (-not $Env.ContainsKey('SI_TELEMETRY_ENABLED') -and "$env:SI_TEST_GATE" -eq '1' -and (Get-Module -Name Pester)) { $tev = '' }
         $on = Test-SIUpdaterTelemetryOn -Settings $settings -EnvValue $tev
-        # B-M2 / F2 (owner, relayed by Invardia: "consent comes first"): the queue start's SECURITY codes (si-upd-0811 / 0812) reach
+        # B-M2 / F2 (owner, relayed by Invardia: "consent comes first"): the queue start's codes (si-upd-0811 / 0812 / 0816) reach
         # Invardia on THIS path -- the updater's own run report, independent of the engine (the heartbeat's copy also reports
         # them). The customer's opt-out wins, the Settings switch OR the job's SI_TELEMETRY_ENABLED: then they are not sent here.
         # Documented residual: the engine could set the job variable to off (a value on a job template it can still change);

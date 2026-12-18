@@ -9,7 +9,11 @@
 
       SecurityInsight's engine application        "SecurityInsight"            -> "SecurityInsight Engine"
       the web app's sign-in application           "SecurityInsight Management" -> "SecurityInsight"
-      the SQL admin group (display name only)     "grp-si-sql-admins"          -> "SecurityInsight SQL admins"
+
+    The SQL admin group is NEVER given a product phrase: its display name IS its standard name grp-si-sql-admins (framework
+    NAMING, groups). Where an earlier update renamed it to "SecurityInsight SQL admins", this script gives it its standard
+    name back -- only SecurityInsight's own group (its mailNickname grpsisqladmins, or the record of that rename); the product's
+    update then makes the SQL server's Entra admin login text follow (the same sid). A name you chose yourself is left as it is.
 
     Each is found by its id -- the sign-in application by the client id the web app signs in with, the engine's by
     -EngineAppId, the group as the SQL server's Entra admin -- never by its name. The engine's application is renamed first:
@@ -93,7 +97,7 @@ if (-not $WebAppId) {
     if (-not $WebAppId) { Write-Host '  no web app found in the resource group (or it cannot be read) -- the sign-in application is not looked at; name it with -WebAppId' -ForegroundColor DarkGray }
 }
 # the SQL admin group: the Pro SQL server's Entra admin
-$adminSid = ''
+$adminSid = ''; $adminLogin = ''; $adminTid = ''
 if (-not $SqlServerName) {
     $list = & $arm ('{0}/Microsoft.Sql/servers?api-version=2021-11-01' -f $rgPath)
     $si = @(@($(if ($list) { $list.value })) | Where-Object { $_ -and [string]$_.name -match '^sql-si-' })
@@ -102,16 +106,18 @@ if (-not $SqlServerName) {
 }
 if ($SqlServerName) {
     $srv = & $arm ('{0}/Microsoft.Sql/servers/{1}?api-version=2021-11-01' -f $rgPath, $SqlServerName)
-    if ($srv -and $srv.properties -and $srv.properties.PSObject.Properties['administrators'] -and $srv.properties.administrators) { $adminSid = [string]$srv.properties.administrators.sid }
+    if ($srv -and $srv.properties -and $srv.properties.PSObject.Properties['administrators'] -and $srv.properties.administrators) { $adminSid = [string]$srv.properties.administrators.sid; $adminLogin = [string]$srv.properties.administrators.login; $adminTid = [string]$srv.properties.administrators.tenantId }
     if (-not $adminSid) { Write-Host ('  the SQL server {0} has no Entra admin that could be read -- the admin group is not looked at' -f $SqlServerName) -ForegroundColor DarkGray }
 }
 
-$plan = @(Get-SIDisplayNamePlan -Graph $graph -WebAppId $WebAppId -EngineAppId $EngineAppId -SqlAdminSid $adminSid)
+$plan = @(Get-SIDisplayNamePlan -Graph $graph -WebAppId $WebAppId -EngineAppId $EngineAppId -SqlAdminSid $adminSid -SqlAdminLogin $adminLogin)
 if (-not $plan.Count) { Write-Host '  nothing to look at.'; return }
-foreach ($it in @($plan | Where-Object { $_.Action -ne 'rename' })) { Write-Host ('  [{0,-9}] {1}' -f $it.Action, $it.Line) }
+foreach ($it in @($plan | Where-Object { $_.Action -notin 'rename', 'restore', 'restore-login' })) { Write-Host ('  [{0,-9}] {1}' -f $it.Action, $it.Line) }
+# the SQL server's Entra admin login text is not changed here (Reader is all this script needs on Azure): the product's update
+# makes it follow the group's name, with the same sid
 $r = Invoke-SIDisplayNameRenames -Graph $graph -Plan $plan -Apply:$Apply -SetupCommand ('.\setup\Set-SIDisplayNames.ps1 -ResourceGroupName {0} -SubscriptionId {1} -Apply (signed in with the rights named above)' -f $ResourceGroupName, $SubscriptionId)
-foreach ($it in @($r.Items | Where-Object { $_.Action -eq 'rename' })) {
-    Write-Host ('  [{0,-9}] {1}' -f $it.State, $it.Line) -ForegroundColor $(if ($it.State -in 'renamed', 'planned') { 'Green' } else { 'Yellow' })
+foreach ($it in @($r.Items | Where-Object { $_.Action -in 'rename', 'restore', 'restore-login' })) {
+    Write-Host ('  [{0,-9}] {1}' -f $it.State, $it.Line) -ForegroundColor $(if ($it.State -in 'renamed', 'restored', 'planned') { 'Green' } else { 'Yellow' })
 }
 if ($Apply -and $r.Renamed) { Write-Host ('  {0} renamed. The product''s update sees the new names on its next run and leaves them.' -f $r.Renamed) }
 if (@($r.Items | Where-Object { $_.State -in 'failed', 'put-back-failed', 'no-rights' }).Count) { throw 'not every display name was renamed -- see the lines above.' }

@@ -8,6 +8,9 @@
     (The ring-channel run this file used to hold -- channel.json in SI's own storage feed -- is RETIRED, 2026-10-06.)
 #>
 
+# which job is an engine job (by its image repository, tag or digest, and by its mark): SI-UpdaterCore.ps1
+if (-not (Get-Command -Name Test-SIUpdaterEngineJob -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-UpdaterCore.ps1')) }
+
 function Get-SIUpdaterEnvironment {
     <# The SI jobs and container apps of the resource group: @{ LoginServer; Images; Record; Apps }. One ARM read per kind. #>
     param([Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$AcrName, [Parameter(Mandatory)][string]$SubscriptionId,
@@ -25,7 +28,7 @@ function Get-SIUpdaterEnvironment {
             if ($t) { $record = [pscustomobject]@{ Version = "$($t.'si-installed')"; Commit = "$($t.'si-installed-commit')" }; $deployLock = "$($t.'si-deploy-running')"; $selfPending = "$($t.'si-updater-pending')".Trim() }
             continue
         }
-        if ($img -and $img.ToLowerInvariant().StartsWith(("{0}/si-orchestrator:" -f $acr.loginServer).ToLowerInvariant())) { $images.Add($img); $names.Add([string]$j.name) }
+        if (Test-SIUpdaterEngineJob -Name ([string]$j.name) -Image $img -ImageMark (Get-SIUpdaterJobMark -Job $j -Name 'invardia-image') -LoginServer ([string]$acr.loginServer)) { $images.Add($img); $names.Add([string]$j.name) }
     }
     [pscustomobject]@{ LoginServer = [string]$acr.loginServer; Images = $images.ToArray(); JobNames = $names.ToArray(); Record = $record; UpdaterId = $updaterId; DeployLock = $deployLock
         UpdaterImage = $updaterImage; SelfPending = $selfPending }

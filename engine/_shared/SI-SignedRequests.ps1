@@ -5,7 +5,7 @@
 
     The pipeline runner's first wake-up on this version RECORDS the existing configuration (per kind the row count + a
     SHA-256 over the rows; cfg.SignedRequestEnforcement + one audit row). Until a SuperAdmin of the install signs the
-    adoption of EXACTLY that recorded set (the details under the Signed requests line on Operations > Guards; verified by the runner like any signed request)
+    adoption of EXACTLY that recorded set (the details under the Signed requests line on Operations > Guards (safety checks); verified by the runner like any signed request)
     the install is OBSERVE ONLY: it reports what it would refuse (signedrequest.change.would-refuse, counts per kind, one
     run-log line) and holds / refuses nothing. #1375 (owner 2026-11-25, "Automatic, hide details"): SecurityInsight ADOPTS BY
     ITSELF once the install has been observe only for 14 days, nothing would have been refused in the last 14 days (the audit
@@ -643,6 +643,56 @@ function Get-SISignedRequestAutoDecision {
     [pscustomobject]$o
 }
 
+function Read-SISignedRequestCut {
+    <# The install's recorded set (cfg.SignedRequestEnforcement), $null = none recorded yet. THROWS when it cannot be read. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    @(& $Invoke 'SELECT Id, FromJournalId, FromRequestId, FromCollectionSendId, StartedUtc, Version, RecordedHash, AdoptedUtc, AdoptedBy FROM cfg.SignedRequestEnforcement WHERE Id = 1' @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+}
+
+function Read-SISignedRequestChanges {
+    <# The web-written changes after journal id -From without a verified signed request that are not resolved. THROWS when they cannot be read. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [long]$From, [datetime]$NowUtc = ([datetime]::UtcNow))
+    $get = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
+    foreach ($r in @(& $Invoke (Get-SISignedRequestRefusedChangeSql) @{ From = $From } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+        $x = [pscustomobject]@{ JournalId = & $get $r 'JournalId'; CommitId = [string](& $get $r 'CommitId'); Entity = [string](& $get $r 'Entity'); EntityKey = [string](& $get $r 'EntityKey')
+                                Op = [string](& $get $r 'Op'); InitiatedBy = [string](& $get $r 'InitiatedBy'); CommittedUtc = & $get $r 'CommittedUtc'; Signed = [string](& $get $r 'Signed') }
+        # the web app writes the signed request right AFTER the change: a change of the last minutes with none yet is waited for
+        if (-not "$($x.Signed)".Trim() -and $x.CommittedUtc -and (ConvertTo-SISignedUtc $x.CommittedUtc).AddMinutes($script:SISignedSendGraceMinutes) -gt $NowUtc.ToUniversalTime()) { $x.Signed = 'not verified yet: its signed request has not arrived yet' }
+        $x
+    }
+}
+
+function Read-SISignedRequestSends {
+    <# The waiting resends into a connector after send id -From without a verified signed request; Waits = its signed request may still be verified. THROWS when they cannot be read. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [long]$From, [datetime]$NowUtc = ([datetime]::UtcNow))
+    $get = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
+    foreach ($r in @(& $Invoke (Get-SISignedRequestSendSql) @{ From = $From } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+        $x = [pscustomobject]@{ SendId = & $get $r 'SendId'; Kind = [string](& $get $r 'Kind'); Connector = [string](& $get $r 'Connector'); RequestedBy = [string](& $get $r 'RequestedBy')
+                                RequestedUtc = & $get $r 'RequestedUtc'; CorrelationId = [string](& $get $r 'CorrelationId'); Signed = [string](& $get $r 'Signed'); Waits = $false }
+        $young = $x.RequestedUtc -and ((ConvertTo-SISignedUtc $x.RequestedUtc).AddMinutes($script:SISignedSendGraceMinutes) -gt $NowUtc.ToUniversalTime())
+        $x.Waits = [bool]((-not "$($x.Signed)".Trim() -and $young) -or (Test-SISignedRequestPending -Signed $x.Signed))
+        $x
+    }
+}
+
+function Get-SISignedRequestHold {
+    <#
+        READ ONLY. The question behind the pipeline runner's hold, for another component: is this install enforced, and does anything
+        hold now? The same reads and the same sentence as Invoke-SISignedRequestEnforcement's hold (which stays the only one that
+        verifies, adopts, refuses or records). Returns @{ Known; Enforced; Hold ('' = nothing); Why }. Known $false = it could not be
+        read: the caller acts as if it were held. NEVER throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [datetime]$NowUtc = ([datetime]::UtcNow))
+    $get = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
+    try {
+        $cut = Read-SISignedRequestCut -Invoke $Invoke
+        if (-not $cut -or "$(& $get $cut 'AdoptedUtc')" -eq '') { return [pscustomobject]@{ Known = $true; Enforced = $false; Hold = ''; Why = '' } }
+        $ch = @(Read-SISignedRequestChanges -Invoke $Invoke -From ([long](& $get $cut 'FromJournalId')) -NowUtc $NowUtc)
+        $se = @(Read-SISignedRequestSends -Invoke $Invoke -From ([long](& $get $cut 'FromCollectionSendId')) -NowUtc $NowUtc | Where-Object Waits)
+        [pscustomobject]@{ Known = $true; Enforced = $true; Hold = [string](Get-SISignedRequestHoldText -Changes $ch -Sends $se); Why = '' }
+    } catch { [pscustomobject]@{ Known = $false; Enforced = $false; Hold = ''; Why = (([string]$_.Exception.Message) -split "`n")[0] } }
+}
+
 function Invoke-SISignedRequestEnforcement {
     <#
         THE pipeline runner's call at every wake-up, BEFORE anything acts (framework 12.11f item 2; owner 2026-11-04,
@@ -680,7 +730,7 @@ function Invoke-SISignedRequestEnforcement {
             elseif (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue) { $null = Write-SIAuditEvent -Invoke $Invoke -NoAttribution -Actor 'SecurityInsight engine (signed requests)' -Log $Log @rec }
         } catch { & $Log 'WARN' ('signed requests: {0} could not be written to the audit trail ({1})' -f $rec.Action, (& $first $_)) }
     }
-    $readCut = { @(& $Invoke 'SELECT Id, FromJournalId, FromRequestId, FromCollectionSendId, StartedUtc, Version, RecordedHash, AdoptedUtc, AdoptedBy FROM cfg.SignedRequestEnforcement WHERE Id = 1' @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1 }
+    $readCut = { Read-SISignedRequestCut -Invoke $Invoke }
     # 1. the record
     $cut = $null
     # the configuration as it is now: per kind the row count + SHA-256, the recorded hash over them (the record, and #1375 the
@@ -841,22 +891,13 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
     }
     $res.Enforced = [bool]$adopted; $res.Mode = $(if ($adopted) { 'enforce' } else { 'observe' })
     # 4. the changes after the record
-    try { $res.Changes = @(& $Invoke (Get-SISignedRequestRefusedChangeSql) @{ From = [long](& $get $cut 'FromJournalId') } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object {
-            [pscustomobject]@{ JournalId = & $get $_ 'JournalId'; CommitId = [string](& $get $_ 'CommitId'); Entity = [string](& $get $_ 'Entity'); EntityKey = [string](& $get $_ 'EntityKey')
-                               Op = [string](& $get $_ 'Op'); InitiatedBy = [string](& $get $_ 'InitiatedBy'); CommittedUtc = & $get $_ 'CommittedUtc'; Signed = [string](& $get $_ 'Signed') } }) }
+    try { $res.Changes = @(Read-SISignedRequestChanges -Invoke $Invoke -From ([long](& $get $cut 'FromJournalId')) -NowUtc $NowUtc) }
     catch { & $Log 'WARN' ('signed requests: the changes made in the web app could not be checked in this wake-up ({0}) -- nothing is held for it' -f (& $first $_)); $res.Changes = @() }
-    # the web app writes the signed request right AFTER the change: a change of the last minutes with none yet is waited for
-    foreach ($x in @($res.Changes)) {
-        if (-not "$($x.Signed)".Trim() -and $x.CommittedUtc -and (ConvertTo-SISignedUtc $x.CommittedUtc).AddMinutes($script:SISignedSendGraceMinutes) -gt $NowUtc.ToUniversalTime()) { $x.Signed = 'not verified yet: its signed request has not arrived yet' }
-    }
     # the resends into a connector after the record
     $wait = New-Object System.Collections.Generic.List[object]; $refused = New-Object System.Collections.Generic.List[object]; $would = New-Object System.Collections.Generic.List[object]
     try {
-        foreach ($r in @(& $Invoke (Get-SISignedRequestSendSql) @{ From = [long](& $get $cut 'FromCollectionSendId') } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
-            $x = [pscustomobject]@{ SendId = & $get $r 'SendId'; Kind = [string](& $get $r 'Kind'); Connector = [string](& $get $r 'Connector'); RequestedBy = [string](& $get $r 'RequestedBy')
-                                    RequestedUtc = & $get $r 'RequestedUtc'; CorrelationId = [string](& $get $r 'CorrelationId'); Signed = [string](& $get $r 'Signed') }
-            $young = $x.RequestedUtc -and ((ConvertTo-SISignedUtc $x.RequestedUtc).AddMinutes($script:SISignedSendGraceMinutes) -gt $NowUtc.ToUniversalTime())
-            if ((-not "$($x.Signed)".Trim() -and $young) -or (Test-SISignedRequestPending -Signed $x.Signed)) { if ($adopted) { $wait.Add($x) }; continue }
+        foreach ($x in @(Read-SISignedRequestSends -Invoke $Invoke -From ([long](& $get $cut 'FromCollectionSendId')) -NowUtc $NowUtc)) {
+            if ($x.Waits) { if ($adopted) { $wait.Add($x) }; continue }
             # #1653: in observe a hash-only (not verifiable) resend is never a would-refuse
             if (-not $adopted) { if (-not (Test-SISignedRequestNotVerifiable -Signed $x.Signed)) { $would.Add($x) }; continue }
             $why = ('Refused: the request carries no verified signed request - {0}. Ask for it again signed in.' -f (Get-SISignedRequestWhy -Signed $x.Signed))

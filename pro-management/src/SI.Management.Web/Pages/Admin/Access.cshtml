@@ -142,7 +142,7 @@ else
                                     else if (fwd is not null) { @((a.AccountMail ?? a.DisplayName) + " → " + fwd) }
                                     else if (dest is not null) { @dest }
                                     else { <span class="hint">their own mail</span> }</td>
-                                <td class="wrap">@p.Source</td>
+                                <td class="wrap">@p.Source @if (Model.SupportMark(a) is { } sm) { <span class="badge" data-support-add title="@sm">Support</span><br /><span class="hint">@sm</span> }</td>
                                 <td class="wrap" data-changed>@if (!p.FromEntraOnly) {<text>@a.UpdatedBy, @Fmt.Time(a.UpdatedAt)</text>}</td>
                                 <td>
                                     <a href="/Admin/Access?edit=@Uri.EscapeDataString(a.PrincipalId)">Change</a>

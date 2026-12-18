@@ -239,7 +239,9 @@ Describe 'a step stopped at its job''s own run limit: the limit is raised and th
     It 'WIRING: the pipeline runner loads the update''s sizing code, keeps the customer''s own run limits and writes one run-health row per action' {
         $run = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
         $run | Should -Match ([regex]::Escape("Join-Path `$siRoot 'setup/_shared/SI-JobSizing.ps1'"))
-        $run | Should -Match ([regex]::Escape('$retry.RaiseLimit = { param($Hit) Invoke-SIJobRunLimitHeal -Rest $healRest -SubscriptionId $sub -ResourceGroup $rg'))
+        # RIGHTS-1 7b part B: a job of another identity is skipped first (SIv3-WakePartB), every other job healed as before
+        $run | Should -Match ([regex]::Escape('$retry.RaiseLimit = { param($Hit)'))
+        $run | Should -Match ([regex]::Escape('Invoke-SIJobRunLimitHeal -Rest $healRest -SubscriptionId $sub -ResourceGroup $rg'))
         $run | Should -Match ([regex]::Escape("'^SI_Bootstrap_ReplicaTimeout_'"))
         $run | Should -Match "elseif \(\`$Phase -eq 'Heal'\) \{ Send-SIRunHealthRow -RunContext \`$ctx -Phase Guard -ExitReason 'self-healed'"
     }

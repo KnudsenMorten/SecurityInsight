@@ -1729,6 +1729,18 @@ There is no limit on the number of parts or on the size of a tenant. If the serv
 of memory at the end, the report is said to be not complete because the service was temporarily unavailable, not because it
 is too large, and the next run reads it again.
 
+**The data sync reads every table of assets whole, in parts when one answer cannot carry it (3.1.97).** One Log Analytics
+answer carries at most 500,000 rows and 64,000,000 bytes; a large install's correlation map is more than both (about
+606,000 rows, about 96 MB), and the data sync asked for it in one answer and stopped there every day. The map, the asset
+profiles, the evidence and the tags are now read by `Read-SIDataWhole`: measured first (rows and size, one small answer);
+well under both limits it is ONE read, the query as it is; otherwise planned parts cut on a hash of the asset id (all rows
+of one asset in one part, the window and the map's snapshot fixed for every part), a part refused for its size cut in two
+-- never asked again unchanged -- and the parts proven to be exactly the rows counted, or the read fails whole and nothing
+of it is used. No fixed number of parts or rows: the plan follows what was measured. One asset with more rows than one
+answer can hold cannot be cut: the read stops (si-la-1702; the asset is named in the job's own log only). Log Analytics'
+refusal of an answer for its size carries the service's words for a failure on its own side too; it is never read again as
+one, and when such a refusal still reaches the end of a step it is class too-large, si-la-1703 -- never the platform's.
+
 **A temporary answer from SecurityInsight's own database is the platform's.** A report that failed on one is reported as a
 temporary service failure, also when the answer did not pass through the retry that normally labels it. A database failure
 SecurityInsight does not recognise stays reported as not recognised.
@@ -2667,7 +2679,7 @@ Assets (CIs) > Software detection exceptions): a software tier rule matches by n
 user's WordPress copy on a file server) can tier a server as a CMS. An Admin marks THAT detection a false positive on THAT
 server with a mandatory reason: one row in `sidata.CiSoftwareException` (CI, rule id, vendor, product, reason, who, when;
 undone softly with who, when and why -- the same pattern as the manual CI overrides `sidata.CiOverride`), written through
-Review & commit in one transaction with its `cfg.ChangeLog` row (Scope `ci`, Kind `cisoftwareexception`). Only the web app writes the table;
+Review & commit in one transaction with its `cfg.ChangeLog` row (Scope `ci`, Kind `cisoftexception`). Only the web app writes the table;
 the engine role reads it and is denied INSERT, UPDATE and DELETE on it, like the manual CI overrides. Applied in both
 tier computations, before the MIN of the tier sources:
 - the CI build (`Invoke-SICiRules`): the rule the exception names is evaluated on the CI WITHOUT the excepted software in
@@ -5744,6 +5756,23 @@ either fails as before (`never-started`) and trips the guard `flow.step.start-fa
 were skipped, else skipped). The VM flow has no such failure: a launcher process that cannot start throws at once
 (`start-failed`), and any exit code is the engine's -- the VM runner gets no probe and retries nothing.
 
+**A container Azure stopped while it ran is the platform's too (3.1.97; seen 2026-12-16 at five installs).** Container
+Apps can evict a running replica (its system log: the job's `BackoffLimitExceeded`, then for the replica `PodDeletion`
+and *"... has a failed container ... reason: Evicted By Legion"*). The execution then only says Failed, the engine had
+recorded its START (so it is not a start failure) and wrote no run log (it was killed) -- before 3.1.97 such a step was
+reported as a failure nobody could name (si-flow-1208). The same probe now also reads whether THIS execution's replica was
+evicted (`Get-SIJobFlowContainerStartQuery`: `Evicted`, `PodEndAt`; `Read-SIJobFlowEvictionRows`), asked only for a failed
+step whose own log names no error. The eviction event arrives together with the pod's end, minutes after the job's end:
+until that end is in (and 2 minutes old) the answer is "not known yet" and the step is held as above (neither failed nor
+started again, at most `StartDecideMaxMinutes`). An evicted step is started again ONCE in the same run when that is safe
+-- a step that collects, correlates or runs on what is stored (the data sync carries on from what it finished and
+publishes nothing half); never a step that writes to the customer's systems, a ticket or a mail, and never with
+`SI_Flow_StartRetries` 0. Evicted again, or not safe: the step ends class `evicted`, the run report says
+`platform-evicted` with code si-flow-1223 (Azure's, no ticket) and the plain words *"Azure stopped the step's container
+while it ran (an Azure platform interruption, not a fault of the step) ..."*. The step's failure is seen within minutes of
+its end; the run's report still goes out when the whole run ends (one report per run), so a long step after it (the
+verification) delays only that report.
+
 **The execution guard (every container job, both modes).** A job's own cron fires on the clock whatever its last run is
 doing; the container entry asks ARM for the job's executions (`SI_JOBS_SUBSCRIPTIONID` / `SI_JOBS_RESOURCEGROUP`, set by
 Bootstrap) and an execution that finds an EARLIER one still running starts nothing ("skipped: previous still running",
@@ -6259,6 +6288,7 @@ EXISTING install to the same state, read back.
 | What | Size | Rule |
 |---|---|---|
 | Tiny 5- / 15-minute jobs: the tick `caj-si-heartbeat` (heartbeat + sign-in methods), `caj-si-image-check`, the runner `caj-si-flow` | **0.5 CPU / 1 GiB** start and minimum | auto-raise on an out-of-memory run |
+| The security image update `caj-si-image-update` | **2 CPU / 4 GiB** | its own, kept by the 15-minute check where the install has the job (made once its conditions are met, section 12f); no size step changes it |
 | Heavy jobs: collections, CI build, Risk Analysis (+ workers), data sync, vulnerabilities | **minimum 2 / 4**; start small tenant 2 / 4, medium / large / not known 4 / 8 | measured: memory >= 2 x the 7-run peak; a large tenant's never lowered |
 | Light jobs (mail, verification, support grant, job requests, ...) | **2 / 4** start and minimum | unchanged by the owner's list |
 | Web app | **1 CPU / 2 GiB**; minimum replicas by `WebAppAlwaysOn` (24 x 7 by default in this build) | tag `invardia-webapp-alwayson` records it |
@@ -6918,7 +6948,8 @@ groups + service principals, endpoint = devices, the CI build (`asset-correlatio
   record. After that the step stays failed, and the run ends as every run that went on after a failed step: with the
   warning that names the step, what is missing and who must act, reported as a warning that opens a fix request. Only
   the steps that collect, correlate and load the web app are started again; a step that Microsoft only throttled is
-  not.
+  not, nor (3.1.97) a step whose own log says Log Analytics refused an answer for its size (class too-large): started again
+  it reads the same and is refused the same.
   *Whole collections only.* What reaches the web app is a whole collection, marked with what is still missing.
   **What the first run never compromises** -- the rules towards a CMDB and ServiceNow hold on the first run and on
   every run after it: the delivery at once tells the data sync that it runs on what is stored, so nothing goes to an
@@ -7363,10 +7394,9 @@ verified (an unsigned change holds every new run); and while a hold is on, the j
 too, so none of them can make the engine act on an unverified change.
 ### A4b. Time-limited support access
 
-Invardia support has no standing administrator right in your databases. Its Support app is an app registration you create
-in your own tenant, and you choose its level.
+Its Support app is an app registration you create in your own tenant, and you choose its level.
 
-- **What it holds at all times.** A read-only database role (`si_support_read`: metadata, health and query plans; no table data) in each
+- **Its read-only role.** A read-only database role (`si_support_read`: metadata, health and query plans; no table data) in each
   product database, and the right to put a message on one storage queue. It holds no right on any job.
 - **The levels you consent to.** *troubleshoot*: read access to the database while a session is open
   (`db_datareader`), and Key Vault names and metadata without secret values. *setup*: database owner while a session is open
@@ -7387,6 +7417,100 @@ in your own tenant, and you choose its level.
 - **A private database** is reached from inside your network only: see *Support access to a private database* in
   [A3b](#a3b-private-networking----an-option-setup-builds).
 - **Your off-switch.** `setup\Grant-SISupportAccess.ps1 -Remove` takes the access away again.
+
+#### Support adds a person (a signed request)
+
+Invardia support can give an EXISTING Entra user or security group of your tenant access to SecurityInsight -- the same
+row an administrator's save on *Configuration > Access (roles + scopes)* writes -- without asking your administrator to do it. It can
+only ADD a person or RAISE their role (Reader, Admin or SuperAdmin, everywhere); it never removes anyone, never lowers a
+role and never changes a scope (a scoped role is set on the Access page).
+
+- **The request is signed by Invardia.** One message on the support queue `si-support-requests`:
+  `{ requestB64, signed: { envelopeB64, signature, keyId } }`. The envelope (`invardia.support-change/1`) names the action
+  `access-add` and the target `{ principal, principalType, role, scope }`: the person or group (object id or sign-in name),
+  User or Group, the role and the scope `all`. **The role map** (the framework's role -> SecurityInsight's): Reader -> Reader, Admin -> Admin,
+  SuperAdmin -> SuperAdmin; the scope `all` -> a row with no scope (the role applies everywhere). The body
+  is the same object as the target. The envelope binds it to this install, one ticket, at most 15 minutes and one use, and carries
+  the SHA-256 of the body. The same message shape also carries a signed session open (action `support-session`): only an
+  envelope that names `access-add` is taken by this path. It is signed with Invardia's support-change key, whose public half ships in
+  the product (`engine\_shared\vendor\support-query`); the update key and the support-query key are refused.
+- **Checked where it arrives.** The support grant job `caj-si-support-grant` deletes the message (answered once) and checks,
+  in this order: the key and the signature, the field set, this install, the time window (the queue's own insertion time),
+  the body's hash and shape, the target, an OPEN support session of this install with the SAME ticket, and that both your
+  consent and the recorded support level are *setup*. A request that passes is handed over unchanged to the updater (one
+  `cfg.InstallState` row `SupportChange:<request id>`, its time set by the database) and the updater is asked for a short
+  run. Nothing about access is written by this job.
+- **Carried out by the updater.** On its next run (every run, the short apply-settings run included) the updater checks the
+  same things again from the stored bytes, then CLAIMS the request once in `cfg.SupportChangeJournal` (the request id and its
+  nonce are unique: the same request again is a replay and changes nothing). It looks the person up in your own tenant
+  (an enabled user of your own tenant or a security group -- a GUEST from another tenant is refused: a guest user type, a `#EXT#`
+  sign-in name, an invited account or one with an invitation state; the name and mail come from Entra, never from the request) and
+  writes through the Access page's own statement (the row, its change history and the carried-over marks in one
+  transaction, never the last SuperAdmin). The same role already = nothing written, said; a higher role = refused. A row
+  changed while it is written is read again once.
+- **Why the claim comes before the write.** The Access page's statement commits by itself, so the claim and the write cannot
+  share one transaction. If the updater stops between the two, the request is used up and Invardia signs a new one; the
+  write is idempotent, so the new request is safe.
+- **What you see.** The person's row on the Access page shows *changed by* "Invardia Support: <who> (<ticket>, request ...)"
+  and a **Support** mark with the ticket, the reason, who at Invardia asked and when (from the journal, which only the
+  updater writes; a later save on the page takes the mark away). The change is in the change history and the audit trail,
+  and every SuperAdmin gets one mail naming the person, the role, the ticket and the reason, with "remove the person on
+  Configuration > Access (roles + scopes) if this is not wanted".
+- **What Invardia gets back.** One line per request from each stage:
+  `SUPPORT-CHANGE stage=<intake|apply> action=access-add requestId=<id> result=<queued|added|raised|already|refusal> principal=<id> role=<role> changeId=<n> row=<base64|none>`
+  (`row` = the row as stored, base64 of its JSON), and the journal row (the outcome, the change-history id, the row as read
+  back). The heartbeat field `SupportChanges { count24h, last: { at, kind, ticket } }` is sent only where
+  `SI_Uplink_SendSupportChanges` is on; it is off until Invardia takes the field.
+- **A private-only install** cannot be reached on its queue from outside; there a person is added on the Access page from
+  inside your network.
+- **Rights.** None new: the support grant job reads what it already reads and writes `cfg.InstallState`, which it already
+  may; the updater writes with its own database rights and reads Entra with its own directory read right. The engine is
+  denied every write on `cfg.AccessAssignment` and `cfg.SupportChangeJournal` (a signed session open claims its request in
+  that journal only through one procedure -- next section).
+
+#### Support access opens only on a signed request
+
+Invardia's support asks for just-in-time database access by putting ONE message on the install's queue
+`si-support-requests`; the support grant job `caj-si-support-grant` answers it. An OPEN is carried out only when Invardia
+signed it (framework SUPPORT-CHANGE-SIGNED-1); a CLOSE stays unsigned, because it only removes access.
+
+- **What arrives.** `{ "requestB64": <base64 of the request>, "signed": { "envelopeB64", "signature", "keyId" } }` -- one
+  compact JSON message, at most 8 KB. The request is today's open (`SI_SUPPORT_ACTION open`, the level, maxUntil, the reason,
+  the ticket, who started it) as exact UTF-8 bytes; the envelope (`invardia.support-change/1`, action `support-session`,
+  target `{ op: open, hours: 1-8 }`) binds it to this install, one ticket, at most 15 minutes and one use, and carries the
+  SHA-256 of those bytes. Invardia's support tool builds exactly this from its signer's answer.
+- **Routed by the envelope's action.** `access-add` is the add-person request (previous section); `support-session` is a
+  session open (this section); any other action, or an open in plain JSON, is refused and nothing changes. A refusal is one
+  log line `SUPPORT-GRANT action=none level=none until=none result=refused-<check>` and exit code 4, so the execution never
+  ends as if it had granted.
+- **The checks, in order, the first failure stops:** the signature with the pinned support-change key only (the update key
+  and the support-query key are refused); the envelope's closed field set; product `si` and this install's own environment
+  and install id (`cfg.SupportQueryInstall`, written only by the updater); the queue's own insertion time inside issuedAt ..
+  expiresAt, and never more than 24 hours past expiry; the action and hours; the hash over the exact request bytes (never
+  re-serialised); the request itself by today's rules; maxUntil at most issuedAt + hours (+2 minutes); the request's ticket
+  equals the envelope's. The level granted is still the LOWER of the asked and your consented one (the signed procedure).
+- **Used once.** The request id and its nonce are claimed in `cfg.SupportChangeJournal` -- the same journal the add-person
+  action claims in, so there is one replay store -- in ONE transaction with the open: `BEGIN TRAN; EXEC
+  cfg.SupportChangeClaim; EXEC cfg.SupportGrantOpen; COMMIT`. A request id or nonce seen before breaks the journal's unique
+  keys and the whole open is rolled back (`refused-replay`); an open refused for any other reason leaves no claim.
+- **The one right it needs.** `cfg.SupportChangeClaim` is owned by the database owner, made by the schema step and not
+  signed; it inserts exactly one journal row (action `support-session`, outcome `opened`, the target from the signed hours)
+  from its parameters only, checks that its caller is the engine's role, and never updates or deletes. The engine holds
+  EXECUTE on that one procedure and keeps its DENY on every write to the journal table itself. Until an update has made and
+  granted it, a signed open still opens (3.1.99): it is signed, checked by the same gate and used ONCE -- its request id and nonce
+  are kept in the install's own record `cfg.InstallState` `SupportOpenOnce`, in the open's transaction; the job's log says it and
+  who puts the claim in place. That record is read on every signed open, so a request used before the claim is a replay after it.
+  `refused-store` only when the request cannot be recorded at all. An unsigned open is never accepted. The claim's EXECUTE is
+  also given and read back by the support grant's own admin steps (`Install-SISupportGrantProcedure`, the database setup job);
+  while that job's identity is not in the SQL admin group the post-roll setup stays pending (`si-upd-0814`), tried every hour.
+  The way in that needs no database access: `setup/Start-SIDbInitJob.ps1 -Apply` in a support session.
+- **What Invardia gets back.** One `SUPPORT-GRANT-REQUEST request=<id> result=<word> verified=<yes|no>` line per signed
+  request the execution read (`verified=no`: the id came from an envelope whose signature did not verify), then THE
+  `SUPPORT-GRANT` line. A start the guard skips because an earlier execution still runs exits 2 and leaves the request
+  for that execution; a start whose settings cannot load still answers its request.
+- **Who may send.** Setup and every update read back who may put a message on the queue; anyone besides the Invardia
+  Support app is a warning (an open from them is refused anyway -- it carries no signature). SecurityInsight's own support
+  tools send the open signed to an install that takes only signed opens.
 
 ### A5. Change control and approvals
 
@@ -7909,16 +8033,16 @@ tooling does not know, no answer -- stops the tool before that call and prints t
 version is checked once it is registered (the check refuses a version the platform does not hold yet), so a publish checks its
 ring call right after the upload; a refused check leaves the version registered and released to no ring.
 
-**A code release to the first rings is built on Microsoft's newest base image (#1621, framework RELEASE-BASE-GATE-1).**
-The first time a code version goes to ring 0 or ring 1, every base image it pins must be the newest digest Microsoft
-publishes for that tag. The release tool checks this itself before any gate runs (pre-check 0i): it reads each tag's
-newest digest from Microsoft's registry and stops when a pin is behind, naming the image, the pinned and the newest
-digest and the fix (`release\Update-SIBaseImageDigests.ps1 -Refresh -Apply`, commit, release that commit). When the
-newest digest cannot be read, the release stops too -- it is never judged current. A base image update, a release to the
-customer rings and a second try of the version the ring already runs are not held to this, exactly as the update platform
-does not judge them; for those, 0i keeps its earlier rule (never older than what a ring runs). The update platform makes
-the same judgement on the ring call and its check. Its four answers are handled by their exact names: `baseImageOutdated`
-and `basePinsNotJudgeable` stop the release with the reason and the fix, and nothing is sent again; `baseNotYetSeen` (the
+**A code release to the first rings is built on the base image its ring already runs (framework RELEASE-BASE-GATE-1).**
+Microsoft's newer base images reach a ring in their own security updates, never inside a code release. The first time a code
+version goes to ring 0 or ring 1, the release tool compares every base image it pins with what the rings serve, before any gate
+runs (pre-check 0i): one that differs from the ring's and is not Microsoft's newest stops the release, with both digests and the ring; when they differ and Microsoft's registry
+cannot be read, the release stops too. A newer one than the ring runs is said: the security update ships it first. A base image
+update, a release to the customer rings and a second try of the version the ring already runs keep the rule "never older than
+what a ring runs". The update platform makes the judgement on the ring call and its check, from its own record of what was
+shipped. Its answers are handled by their exact names: `baseImageOutdated`
+and `basePinsNotJudgeable` stop the release with the reason and the fix, and nothing is sent again; `securityLaneFirst` (the
+security update ships this base to the ring first), `baseNotYetSeen` (the
 platform's image watch has not seen the digest yet) and `checkUnavailable` (the platform cannot read the release archive
 right now) are asked again after the wait the platform names (15 minutes when it names none), at most twice, and then
 end as "try again later" -- never as a success. The check answers the same in its own form (a `base:` problem, or the
@@ -10520,7 +10644,10 @@ Invardia, the Community release asset from the public release (framework section
 
 1. Signs the admin in for `-TenantId` with SecurityInsight's OWN setup sign-in (`Connect-SISetupAzure`,
    `setup/_shared/SI-SetupAzure.ps1`): Cloud Shell's token endpoint with no prompt, else the browser (authorization code +
-   PKCE on localhost; never device code), or the Support session's tokens with `-ViaSupportApp`.
+   PKCE on localhost; never device code). `-ViaSupportApp` (the Support session's tokens) is **refused since 3.1.99**
+   (SQLADMIN-SUPPORT-NEVER-1): every install run, also on an install that is there, makes whoever runs it a member of the SQL
+   admin group and for a while the server's administrator, which the Support app never is. Refused in the launcher, the
+   installer and the sign-in step, before anything is created: run it signed in as a person. `Set-SISqlAdminGroup` never adds it.
 2. `GET https://invardia.com/api/install/securityinsight/package?tenantId=<tid>[&ring=<-UpdateRing>]` with
    `Authorization: Bearer <the admin's ARM token>` (no `ring` without `-UpdateRing`: Invardia answers the installation's RECORDED ring, `ring` in its answer -- 3.1.83, INSTALL-1 point 4; an answer naming none is refused). Any
    refusal (`401 notSignedIn`, `403 wrongTenant`, `404 noEnvironment / nothingReleased / notFound`, `422`, `503`, no
@@ -10971,8 +11098,29 @@ earlier names below; nothing has to be set.
 - **The web app deploy** (`pro-management/deploy/Deploy-SIManagement.ps1 -UpdaterJobName`) sets `Jobs__UpdaterJob` when
   it is given (the guided install always gives the install's updater job); the release command's ring defaults read
   today's names from the same table.
-- **Display names of existing installs** (the sign-in app, the engine application, the SQL admin group) are aligned by the
-  update (`setup/_shared/SI-DisplayNames.ps1`, or `setup/Set-SIDisplayNames.ps1` where the update may not rename them).
+- **Display names of existing installs** (the sign-in app, the engine application) are aligned by the update
+  (`setup/_shared/SI-DisplayNames.ps1`, or `setup/Set-SIDisplayNames.ps1` where the update may not rename them).
+- **The SQL admin group is never given a product phrase** (framework **NAMING**, the groups clause, Invardia 2026-11-04 on the
+  owner's alignment order of that day -- later than CR5's rename of 2026-10-18, so it wins: *"a group's display name IS
+  grp-<code>-<purpose> ... not a product phrase like 'SecurityInsight SQL admins' ... The SQL server's Entra admin login text
+  follows the group's name"*). Every install, new or updated, names it `grp-si-sql-admins`: it is not in the rename list
+  (`Get-SIDisplayNameRenames`), a new install's names give it its standard name, and `Set-SISqlAdminGroup.ps1` never
+  creates it under the earlier phrase. Where an earlier update renamed it to "SecurityInsight SQL admins", the update's step
+  12 RESTORES `grp-si-sql-admins` (`Get-SIDisplayNamePlan` action `restore`), only on SecurityInsight's OWN group -- its
+  mailNickname `grpsisqladmins`, or SecurityInsight's record of that rename (`cfg.InstallState 'DisplayNames'`) -- by object
+  id, read back, recorded as `restore:<object id>` (never twice); the SQL server's Entra admin login text follows with the same
+  sid (`Set-SISqlAdminLoginText`, the PUT the identity-names step makes too; `restore-login` when only the login still reads
+  the earlier phrase). Changing the group needs Microsoft Graph Group.ReadWrite.All, which the updater does NOT hold as
+  standard (a support step on demand, `setup/_shared/si-identity-rights.json`): without it the update changes nothing, says so
+  in one line, and Invardia support gives the group its name (`Move-SIIdentity -Step sql-admin-group`), or an administrator
+  does with `Set-SIDisplayNames.ps1`. A name the customer chose is left as it is -- also a group of their own that happens to carry the
+  earlier phrase without SecurityInsight's mailNickname (the identity-names step's own-group check follows the same rule).
+  `Find-SISqlAdminGroup` keeps finding the group under both names and its mailNickname. A Community install's OWN group (SI #750,
+  made 2026-10-27..2026-11-11 beside a Pro install in the same tenant) follows the same rules to ITS standard name:
+  "SecurityInsight Community SQL admins" -> `grp-si-community-sql-admins` (mailNickname `grpsicommunitysqladmins` or the record),
+  never `grp-si-sql-admins`: a Pro install in the same tenant is found by that name, and two groups of one name make
+  `Set-SISqlAdminGroup` refuse; the identity-names step names the same standard. A new install of either edition creates
+  `grp-si-sql-admins` (PRO-COMMUNITY-SAME).
   Resources Azure cannot rename keep their names on existing installs.
 
 ### 12f. Every ring updates itself daily -- from Invardia, the ring SecurityInsight released to
@@ -11300,6 +11448,61 @@ A security fix in a base image must not wait for the nightly update. Next to `ca
   and the update state in the Key Vault (the nightly update's last check and last error) is not written.
 * A nightly update that starts while a check runs waits for it to end (`Wait-SIUpdaterImageCheckEnded`, bounded).
 
+#### Microsoft's newest base image on the running version -- `caj-si-image-update`
+
+An install gets `caj-si-image-update` too once its conditions are met (not with the update itself), on `'*/15 * * * *'` UTC: Invardia's shared image update, the same tool in every
+product (`engine/_shared/vendor/image-update`, carried byte for byte). **When it is made:** by a SecurityInsight update, once the
+engine identity holds its job right on each of its own jobs and no longer on the whole resource group. SecurityInsight gives the rights
+per job and reads them back; Invardia's support then takes the one on the resource group off, once per install (SecurityInsight never
+removes it), and the next update makes the job. While an install does not have the job, the heartbeat says why
+(`Update.imageUpdateWarning`). Until then Microsoft's newest base image comes with the SecurityInsight updates. It takes Microsoft's newest base image on the version the
+install runs: it builds that version again in the install's own registry, points each job and app at the new image by its
+digest, proves it and goes back by itself when a step fails. A running execution keeps the image it started with.
+
+* **The job** (`setup/_shared/SI-ImageUpdateJob.ps1`) is made from the updater job: its image, identity and registry pull
+  identity, no secret of its own, 2 CPU / 4 GiB (it packs the release for the build in memory), one run at a time, 3,600 seconds
+  at most. Its size and limits are its own: no size step changes them. Whether it may be made at an install is decided in one
+  place, `Test-SIImageUpdateJobMayBeMade`: among its conditions, the engine identity's job right on the resource group reads as
+  gone (`Get-SIEngineJobRgRightState` = `yes`); a job that is there is kept right. On a private registry its builds run on the install's build pool, which it scales up
+  and back to 0 itself. The pool is shared: an update never takes the agents from a build of the other, and leaves a pool the
+  image update scaled up to it.
+* **An app that runs on demand** gets 120 seconds to wake before the image update judges it.
+* **Kept right: the job is compared in full every 15 minutes** -- by every image check, before anything else in that check, and
+  once more at the end of every update run -- with the job SecurityInsight writes: image, command, arguments, every variable,
+  containers, volumes, secrets, registries, identity, timer, limits and size (`Compare-SIImageUpdateJob`). So a change made
+  outside SecurityInsight is seen at the next check, at most 15 minutes later, also while an update waits for a pipeline run or
+  is being installed (the update ring and the edition are compared in each check that has asked Invardia for them). It is said in the update log, reported, and put back in the same check -- or, when the job is running at
+  that moment, in the first check after that run. Every start of the job is compared with the job too, with the nightly
+  update. The customer's own certificate layer on the job is kept.
+* **The image's marks.** Each job and app carries `invardia-image` (which SecurityInsight image it runs) and
+  `invardia-code-version` (the version that image was built from), written in the same write as the image and read back, per
+  job and app. A resource whose version is not known is left out of the image update until the next SecurityInsight update.
+* **One writer at a time.** While an update run changes jobs and apps it holds a mark on the updater job
+  (`invardia-updater-phase = rolling|<time>`, read back before anything is written, its time renewed while the update goes on;
+  `idle` at the end of the run), and the image update waits. Without the mark nothing is rolled. With the mark taken, the update
+  first waits for an image update that is already running to end (up to an hour; 10 minutes in the 15-minute check and when a
+  person applies settings); its own sign of life goes on meanwhile. When it does not end, or that cannot be read, nothing is
+  changed, the run does not wait a second time, and the next run tries again. An execution older than its run limit and 10
+  minutes is a leftover and is not waited for; its age is its start time, else the minute in its name, else the first time
+  SecurityInsight saw it (kept in the tag `si-image-update-seen` on the updater job). One exception: when the image update has to go
+  back to the images from before its own change and has waited an hour for the mark, it goes back anyway -- only on jobs and apps
+  that still run an image it put there itself. The two never wait for each other: an image update that finds the mark ends, and
+  goes on at its next start. From version 0.2.22 of the image update its clean-up of old images waits for the mark too.
+* **After a SecurityInsight update** the image update looks at the signed set again, so the new version gets Microsoft's newest
+  base image too.
+* **Its images in the registry are its own to clean up**: SecurityInsight's clean-up of old images leaves its newest build and the
+  images it can go back to.
+* **An image it put on is kept.** The steps that keep SecurityInsight's jobs right accept such an image only when the install's
+  own registry names that digest as the image update's build of the version the install runs, and its Microsoft base is one of
+  the set Invardia signed. Only the image and its recorded digest may differ: everything else is compared as always.
+* **The database setup job and the support query job run the engine's image**: after an update they take the image the engine
+  jobs run, read back, when all of them run this release on one image and the install's registry names that image as a build of
+  it (`Get-SIUpdaterReleaseOrchestratorImage`). Otherwise they are not started or written in that run, and the log says what was
+  found and what was expected.
+* **In the heartbeat**: the step, the last result, the number of the signed set, an error or a warning, and the tool's version
+  (`Update.imageUpdatePhase`, `imageUpdateResult`, `imageUpdateSequence`, `imageUpdateError`, `imageUpdateWarning`,
+  `imageUpdateTool`).
+
 #### Old images leave the install's registry -- only the images the install runs are kept
 
 Microsoft Defender for Cloud scans every image STORED in a container registry, not only the images that run. Old images
@@ -11484,13 +11687,13 @@ The database work that needs the SQL server's admin group is done by the install
 - **The heartbeat** reports the row as the setup step `db-job` (ok; missing with the reason; missing "not run yet" while
   `waiting`).
 - **The person-run scripts stay as fallbacks** (`Grant-SIUpdaterDatabase`, `Install-SIGrantProcedure`,
-  `Install-SISupportGrantProcedure`, `Move-SIEngineToLeastPrivilege`, `Grant-SISupportAppDatabase`, `Grant-SISupportAccess`,
+  `Install-SISupportGrantProcedure`, `Move-SIEngineToLeastPrivilege`, `Grant-SISupportAccess`,
   `Set-SISigninFront`, `Install-SIUpdaterJob -GrantSql`, `Deploy-SIManagement -GrantSql`); their help says the product does
   it now. `Initialize-SIDataSql` and `Initialize-SIVulnTargetSql` are not needed for the Pro database: the install and every
   update apply those schema files.
 - **Never beside a running update.** A support start of the job (`Start-SIDbInitJob.ps1`, also with
-  `-Steps grants`) and `Grant-SISupportAppDatabase.ps1 -Apply` (which sends the same kind of grants itself) REFUSE while the
-  updater runs and say to start them after the update: a running execution of the updater job (ARM, both scripts; a
+  `-Steps grants`) REFUSES while the
+  updater runs and says to start it after the update: a running execution of the updater job (ARM; a
   Running execution older than the job's run limit + 15 minutes is a leftover) or an updater lock row in `cfg.PipelineLock`
   with a beat younger than 15 minutes (`Get-SIDbInitUpdaterLockSql`, read only; the scripts that open the database). A part
   that cannot be read is said and never blocks. `Start-SIDbInitRun -By support` checks once more right before the start
@@ -11722,17 +11925,17 @@ above (plan by default; `-Apply`; `-Rollback <record> -Apply`), one install at a
   just in time (not a member, the read-only role in every database) and a membership read after it is named "standing
   admin is back". The heartbeat's four fields keep their meaning: `group` = a member (as read), `dbUser` = its own user
   with the state's role in every database.
-#### No standing support admin by default -- the update takes it away once the just-in-time grant reads back
+#### The update takes the Support app's standing admin away once the just-in-time grant reads back
 
-Framework SECAUDIT-1a: the Invardia Support app keeps ONLY its read-only role standing; db_owner comes just in time through
+Framework SECAUDIT-1a: db_owner comes just in time through
 the signed support grant procedures (at most the consented level, at most 8 hours). Three parts, one model:
 - **`setup/Grant-SISupportAccess.ps1`, the default** -- the Key Vault role of its level, then in each product database the
   support grant's own admin steps (`Get-SISupportGrantAdminSteps`: schema, the Support app's own user WITHOUT db_owner in
   `si_support_read`, sign, grants -- the steps the database setup job and the guided install run), the consent, and the
   READ-BACK (`Get-SISupportGrantStateSql`); the two Azure roles of the support grant. It adds NO db_owner, NO SQL admin group
   membership, NO app ownership; a standing membership or ownership still there from an earlier release is SAID. The earlier
-  model only with `-LegacyStandingAccess` (off). `-Remove` unchanged. A group member or app owner changes only with `-Remove`
-  / the legacy switch: Privileged Role Administrator (the group is role-assignable), Application Administrator.
+  model is gone (3.1.99, SQLADMIN-SUPPORT-NEVER-1): `-LegacyStandingAccess` and `Remove-SISupportStandingAccess -Rollback` are
+  refused, and the library functions behind them are removed. A group member or app owner changes only with `-Remove`: Privileged Role Administrator (the group is role-assignable), Application Administrator.
 - **The database setup job** (`caj-si-dbinit`, a member of the SQL admin group) -- when the updater names the recorded Support
   app (`SI_DBINIT_SUPPORT_STANDING_OFF`), per product database ONE batch (`Get-SISupportStandingOffSql`): the read-back
   (read-only role held, the four procedures this release's text and signed with the key removed, signer in db_owner, the
@@ -11742,7 +11945,8 @@ the signed support grant procedures (at most the consented level, at most 8 hour
 - **The updater** (`setup/_shared/SI-SupportStandingUpdate.ps1`, called from `Invoke-SIUpdaterDbJob`) -- names the Support app
   recorded on the install, never after a ROLLBACK record (standing access put back on purpose stays); after a run that read
   back ok it reads the job's row (this run's only), the Support app's membership of the server's admin group from the
-  MEMBER's side (its read-only Graph rights, §4.5 G5), and writes `cfg.InstallState 'SupportStanding'` { state ok | missing |
+  MEMBER's side (its read-only Graph rights, §4.5 G5), since 3.1.99 also whether the app ITSELF is the server's Entra administrator and what it
+  holds through PIM for Groups (asked; without the right it is said as not read, no right is added), and writes `cfg.InstallState 'SupportStanding'` { state ok | missing |
   unknown, dbOwner, group, checkedUtc, why } and ADDS to the cut-over record `SupportStandingAccess` what is now read back as
   gone (`db-owner`, `admin-group`; the heartbeat's supportSqlAccess then expects the just-in-time state). The update NEVER
   removes a member (it holds no right to change a role-assignable group) and never touches the server's Entra admin: while
@@ -11751,7 +11955,7 @@ the signed support grant procedures (at most the consented level, at most 8 hour
 - **The record of WHICH Support app** (`cfg.InstallState 'SupportApp'`, agreed with Invardia 2026-11-10) -- an install whose
   support access was set up before the record existed has the Support app's own database user but no record, so the heartbeat's
   support SQL access and Invardia's setup step support-arm read "not known". The steps that write the record (Grant-SISupportAccess,
-  Grant-SISupportAppDatabase, the database setup job's support-user step) also add db_owner and the admin group membership
+  the database setup job's support-user step) could, in earlier releases, also add db_owner and the admin group membership
   back, which would undo the cut-over -- so the UPDATER records it itself (`setup/_shared/SI-SupportAppRecordUpdate.ps1`,
   `Invoke-SIUpdaterSupportAppRecord`; every run of a Pro install, step `support-app-record`, before the standing re-check that
   reads the record; Pro only, a Community install does nothing), through its own Pro database seam (the same seam that writes
@@ -11809,6 +12013,94 @@ The Support app holds no right on any container job. A support request reaches t
   scaler may start a second execution while the first reads) is no request -- exit 0 and NO SUPPORT-GRANT line, so the only
   line Invardia reads is the one answering its request. Only stale or bad messages still answer `result=no-request` /
   `bad-request` (exit 4).
+
+#### The jobs of another identity are started through their queue; their schedule is changed by the updater (framework RIGHTS-1 7b)
+
+Five jobs run as another identity than the engine: `caj-si-updater`, `caj-si-image-check`, `caj-si-index-build` (the updater
+identity), `caj-si-dbinit` and `caj-si-asset-tagging` (the tagging identity) -- `QueueStart` in
+`engine/_shared/SI-EngineJobScope.ps1`. The engine asks for them; it does not start, stop or change them itself once the
+job's queue is ready.
+- **The queues** -- one per job: `si-wake-updater`, `si-wake-image-check`, `si-wake-dbinit`, `si-wake-index-build`,
+  `si-wake-asset-tagging`. The updater keeps all five the same way on every run (`setup/_shared/SI-UpdaterWakeSetup.ps1`): the
+  queue, the engine's Storage Queue Data Message Sender on it, the receiver's Processor + Reader read back (Invardia's Support
+  app grants them per install, the installer at a new one; the updater never grants itself a data role), the read-back of every
+  assignment that reaches it, one azure-queue rule per ready queue on `caj-si-updater-wake`.
+- **Conditions on role assignments** -- the engine's queue roles on the storage account never apply to these queues or to
+  `si-support-query`. A condition names only actions of the role it sits on, each role its own text; it is written on every update and
+  read back, also when another part of this check cannot be done and after a write that ended in an error; a role that reads back
+  without it is reported, and what cannot be read is reported as a check not completed (`si-upd-0816`). A storage account in another
+  resource group is read at its own place. The text is written only while no pipeline run goes: the step takes the install's lock
+  for the write and its read-back, else it waits for the next update. The wake queues, the rights on them and the receiver are made
+  only after every one of these roles of the recorded engine identity, at the recorded storage account, has read back with its text;
+  queues that are there already are read back in every case. When one such
+  text is corrected, every place with the same text is read the same day.
+- **When a start goes through the queue** -- the switch `cfg.UpdaterWakeState 'UpdaterWakeQueue'` is on when the first three
+  queues read back. The index build's and asset tagging's queues are each proven on their own: the read-back record
+  `UpdaterWakeRights` names the ready queues in `ready`, and a start of those two goes through its queue only when it is named
+  there. Any other start is the direct Azure start, made by the engine with its job right on the resource group.
+- **What an update could not read changes nothing.** The switch, the ready queues and the recorded engine, account and registry are
+  cleared only by what Azure or the database answered. When a read fails, the last proven ones stay, nothing new is recorded, and the
+  update's run report says that the check was not completed (`si-upd-0816`). When a queue start is off at an install where the engine
+  no longer holds the right on the resource group, that is `si-upd-0817`: once per cause on the run report, in the heartbeat while it
+  lasts (the updater's record `UpdaterWakeOff`), and it ends by itself.
+- **The SQL server's Entra admin** -- when it is a group, the updater reads in the directory, with the `GroupMember.Read.All` it
+  holds, that the engine identity is neither a member (directly or through another group) nor an owner of it; then the check
+  goes on. Otherwise, or when the directory cannot be read, the queue start stays off in that run and the log says why.
+- **What a request may ask** (`container/updater/_shared/SI-WakeValidate.ps1`, the reviewed table): the index build's start
+  with its window's values, each BOUNDED -- 0/1 switches, `SI_INDEXBUILD_MINUTES` 0..1440, `SI_INDEXBUILD_KEEP` 2..999, the
+  table and index names by an anchored pattern, the clear's two fixed choices; the job builds only what its own
+  `cfg.IndexBuild` row holds. Asset tagging: a start with no value, and a `stop` that MUST name `EXECUTION`
+  (`^caj-si-asset-tagging-[a-z0-9]{1,16}$`); the receiver stops it only when Azure lists it as an execution of that job.
+- **Who sends** -- the pipeline runner (the index build's idle window; asset tagging as a step: after the request it reads the
+  job's executions every 5 s and takes the first NEW one as the step's execution; the request lives 6 minutes on its queue (its time
+  to live), the runner looks 2 minutes longer, asks one more time, and then the start has failed -- a request given up never starts
+  the job later; a read that fails is read again, and the install's lock is beaten meanwhile; the step's stop on cancel), the data sync (the clear of an orphaned paused build,
+  the switch read from the Pro database), the job request job (Run now).
+- **Schedule changes** (applied under the same conditions as the runner's own: they wait while a change without a verified signed
+  request, or a forced update, holds the pipeline) -- the web app's rows in `cfg.JobTriggerRequest` for the five jobs are LEFT by the runner
+  (`-ExceptJobs`); a row asked for in the last 10 minutes makes the runner ask the updater for an `apply-settings` run
+  (through `si-wake-updater`; the switch off = the updater started directly). The updater applies exactly those rows on every run
+  (`setup/_shared/SI-UpdaterJobTrigger.ps1`, `-OnlyJobs`): the runner's own decision and write -- trigger and tags only, a
+  5-field cron, read back, a day's expiry, each row recorded.
+- **The run-limit heal** never changes a job of another identity: the step is not started again in that run; the next
+  update raises its run limit.
+
+#### The engine's job right is per job (RIGHTS-1 7b)
+
+The engine identity holds "Container Apps Jobs Contributor" on each job that runs as the engine, one assignment per job, kept by
+the updater on every run and read back (`setup/_shared/SI-EngineJobGrants.ps1`). A new install also gets the role on its
+resource group: until the updater has proven the five queues, the engine starts those jobs directly. Invardia's Support app
+takes that one assignment off once per install, after the per-job ones read back; SecurityInsight never removes it. Setup run
+again (`Bootstrap-ContainerAppJob.ps1`, `Grant-SIIdentity.ps1`) does not put it back (`Get-SIEngineJobRgGrantDecision`); only
+the switch `-RestoreEngineGroupJobRight` gives it on purpose.
+
+`Get-SIEngineJobRgRightState` answers live from Azure whether the engine can still change every job of the resource group:
+`Gone` = `yes`, `no` or `unknown` (something could not be read). It looks at every role the engine identity holds at the
+resource group or above it, a custom role by its definition. A step that needs the right gone goes on only with `yes`.
+
+**A run records the starts it made itself.** When the engine starts a job of another identity directly (its queue start is off or not
+ready), it first writes into the record of the run that goes on that it asks for the start (`cfg.FlowRun.DirectStarts`). `WAKE-REPORT last-full-run`
+reads it from there: a start that was asked for and failed counts as well. So it answers also for a run that lasts longer than Azure's list of a job's last 100 runs reaches back. A
+person's Run now in the web app is made by the request job, which has no database; it is seen in Azure's list only.
+
+**A waiting update is handed over.** When the pipeline run an update waited for has ended, the runner releases the install's lock and
+asks for the updater, through its queue or with the direct start. Everything that can fail or wait is done before the release;
+after it one call is left, 60 seconds for all its tries together. If it does not go through, the runner ends without starting a run
+and the next wake-up asks again. Until the updater itself holds the lock, its wait mark (`si-update-waits`) keeps new runs back; an
+updater that runs does the same; and the updater takes the same lock before it changes anything. An update that never starts does
+not hold the pipeline back for ever: two hours after the last run ended, when no updater has started since the mark, the runner asks
+once more and one run goes first. The update waits for that run, and the two hours count anew from its end.
+
+**What each install shows** -- the updater writes one line per queue start to its log on every run (`WAKE-REPORT`,
+`setup/_shared/SI-WakeReport.ps1`), read only:
+- `worked` with the time: a request that went through the queue started the job, and the started run was read back. The
+  receiver notes each such start on its own job (the tags `si-wake-started-*`); a run started by a schedule, by the updater or by
+  hand in Azure is never noted.
+- `ready, not used here`: the queue, the engine's send right and the receiver's two roles read back, the receiver is started by
+  that queue, the receiver has handled a real request at this install, and the line names why no request is expected.
+- `not proven`: anything else, with the reason.
+Two more lines say whether the receiver has handled a request at this install at all, and whether the last normal full run
+ended with no start of the five jobs outside their queue or their own schedule.
 
 #### Alignment with the Invardia platform: the head call, the environment name, purge protection at existing installs, the updater's rights in the security pack
 
@@ -12055,7 +12347,7 @@ run starts on the new one. The post-roll then only reports the move. A release w
 (a release from before it -- for example a rollback to the release before) is moved by the post-roll, last, as before, so a
 rollback from the moved updater moves it back too. An operation still in flight on the
 job (409) is waited out (0, 10, 20, 40, 60 s), as PIM's self-stamp. Recorded on the job as tags (a merge, no new
-revision): `si-updater-image`, `si-updater-previous` (the image to point it back at by hand if the new one cannot start)
+revision): `si-updater-image`, `si-updater-previous` (the image it ran before, for the record: the clean-up of old images keeps only what runs, so that image may have to be built again from its release before the job is pointed back at it by hand)
 and `si-updater-pending`. **A failed self-roll never fails the update:** the product IS updated and healthy, the job keeps
 its image, `si-updater-pending` names the wanted tag, the run's `UpdateState` carries `updater: {action, image, previous,
 reason}`, and the exit code stays 0. The next run that rolls nothing tries again with the image in the registry
@@ -13996,11 +14288,10 @@ with `data-default-sort="off"` (the flow's steps on Admin > Jobs) or names the c
 (`data-default-sort="<header>"`, `data-default-dir="asc"`). The server-side grids of Guards and the audit trail default to
 *When* descending.
 
-### Stricter safety checks for 24 hours after a release that changed engine code (CR4, #654)
-**Why.** A defect in new engine code is most likely to do mass damage in the first day after it is installed. For that day
-every numbered safety check is stricter, so a broken release is stopped earlier -- and a release that changed only templates,
-texts or the web app changes nothing.
-
+### Earlier safety-check warnings for 24 hours after a release that changed engine code (GUARD-STRICT v2)
+**Why.** A fault in new engine code shows most often in the first day after it is installed. For that day the safety checks warn
+earlier: when a run reaches half of a limit. The limits stay as configured and nothing is held because of the warning. A release
+that changed only templates, texts or the web app changes nothing.
 **The trigger -- the engine fingerprint.** The updater computes a SHA-256 fingerprint over the engine folders of the release it
 has just installed (`engine/`, `launcher/`, `risk-analysis-detection/` -- the same folders the publish call judges
 `engineChanged` by): one line pair per file, `<path relative to the solution, '/' separators>\n<sha256 of the file's
@@ -14010,34 +14301,28 @@ bytes>\n`, the list sorted ordinally, and SHA-256 over that text (`engine/_share
 starts the stricter period (strictFrom = now, the release); the same fingerprint keeps the record; the **first** fingerprint
 an install records starts nothing -- an install that never recorded one behaves exactly as before.
 
-**The rule.** While the period lasts every numbered damage brake is halved from the value the customer **configured**:
-`effective = max(1, floor(configured x 0.5))`, never above the configured value (a limit of 1 stays 1; 0 = "no limit" stays
-0), never below a limit a SuperAdmin approved for one run. One helper (`Resolve-SIGuardLimit`) at each brake:
+**The rule.** Every numbered brake keeps the limit the customer **configured** (`Resolve-SIGuardLimit` returns it always, also while a
+period lasts that an earlier version started). While the period lasts a change that reaches `max(1, floor(configured x 0.5))` -- 0 =
+"no limit" warns at nothing -- and does not trip the brake is recorded as a guard event with the outcome `warning`
+(`Test-SIGuardStrictReach`): one plain line and what to check. The run goes on and writes everything; no mail, no ticket. The brakes:
 
-| Safety check | Limit | Normally -> strict (defaults) |
+| Safety check | Limit | Warns from (defaults) |
 |---|---|---|
-| `vuln.connector.close-ceiling` | close at most % of the open vulnerability records (`SI_VulnSync_MaxClosePercent`) and, when set, at most N records (`SI_VulnSync_MaxCloseAbsolute`) | 10 % -> 5 %; 0 (no absolute limit) stays 0 |
+| `vuln.connector.close-ceiling` | close at most % of the open vulnerability records (`SI_VulnSync_MaxClosePercent`) and, when set, at most N records (`SI_VulnSync_MaxCloseAbsolute`) | 10 % -> 5 %; 0 (no absolute limit) never |
 | `asset.properties.collection-change` | change at most % of a source's records (`SI_AssetProperties_ChangeGuardPercent`) | 10 % -> 5 % |
 | `cmdb.handoff.mass-change` | the CMDB hand-off connector's change limit (default the setting above) | 10 % -> 5 % |
 | `collection.source.asset-drop` | asset drop of a source (`SI_Pro_DataQuality_AssetDropPercent`) | 30 % -> 15 % |
-| `exemption.bulk.refused` | most findings in one bulk exemption request (`SIWeb_Exemption_BulkMax`, the web app) | 500 -> 250 |
 
-Floors (the share of the records that must still be seen: `SI_VulnSync_CollapseFloor`, the CMDB SQL table's collapse floor)
-are not halved -- halving a floor would loosen it. Data-quality warnings and warn-only checks have no damage limit and are
-unchanged.
-
+The bulk exemption limit (`SIWeb_Exemption_BulkMax`, the web app) is the configured one too.
 **Duration and early end.** 24 hours from the time the updater recorded the changed fingerprint. A SuperAdmin may end it early
 with a reason on Operations > Guards (audit action `guard.strict.end-early`); the web app writes only the one row
 `cfg.InstallState` `GuardStrictEnd` through `cfg.GuardStrictEndSet`, and the end names the period it ends (fingerprint and
 start), so it never ends a later one.
 
-**What a person sees.** A strict trip is a normal trip: it holds, refuses and mails exactly as always. Its numbers say
-"limit 5 % in the stricter period after a release, normally 10 %", and the mail adds one calm sentence ("This safety check is
-in its stricter period after release X until <time>: its limit is halved for 24 hours after a release that changed the engine,
-as planned."). Operations > Guards shows the period, the limits "configured -> effective while strict" and, to a SuperAdmin,
+**What a person sees.** A trip in this period is a normal trip at the configured limit: it holds, refuses and mails exactly as always.
+Operations > Guards shows the period, the point each limit warns from, the warnings and, to a SuperAdmin,
 *End the stricter period now*; the header shows **Guard mode** to SuperAdmins while it is strict (or was ended early).
-
-**To Invardia.** A strict trip's guard report carries `Strict`, `ConfiguredLimit` and `EffectiveLimit` (whole numbers), and on
+**To Invardia.** A strict trip's guard report carries `Strict`, `ConfiguredLimit` and `EffectiveLimit` (whole numbers, the same), and on
 an identified install the guard mode. The identified heartbeat carries `guardMode`: `{ mode ('strict' | 'normal'), until,
 startedBy (the release), version (the same), endedEarlyAt, endedBy (a role, never a person) }` -- left out while no
 fingerprint is recorded and on an anonymous heartbeat. Anything that cannot be read means normal: the limits as configured.
@@ -15817,7 +16102,7 @@ which is stripped from every public publish.*
   run-limits follows JOB-RUN-LIMIT as Invardia decided it 2026-12-08: EVERY SI job carries 604 800 s -- caj-si-updater,
   -dbinit, -index-build and -supportsql are defined so (new installs) and raised by the update (Invoke-SIJobFloor; the
   updater by step 8b), each READ BACK, never lowered. THE TIMER EXCEPTION (Get-SITimerJobNames): caj-si-heartbeat (840 s),
-  caj-si-signin-methods (840 s) and caj-si-image-check (7 200 s: it BUILDS image-only security patches -- the framework's build-length clause -- and steps aside when an earlier run or an update runs, SI-UpdaterImageCheck.ps1) -- a fixed short timer, no customer-data processing -- keep
+  caj-si-signin-methods (840 s) and caj-si-image-check (7 200 s: it BUILDS image-only security patches -- the framework's build-length clause -- and steps aside when an earlier run or an update runs, SI-UpdaterImageCheck.ps1) and caj-si-image-update (3 600 s: it builds too, above its tool's own 55-minute stop) -- a fixed short timer, no customer-data processing -- keep
   their own limit, count as ok and are named in the setup catalogue; each reports a stopped run in the heartbeat's Jobs block
   (the heartbeat reads the image check's executions too). The image patch job (Invardia's resource group) and the sizing probe
   (a name only) are never judged. Any other SI job below 604 800 s = wrong, named. reasonClass (closed: no-access |

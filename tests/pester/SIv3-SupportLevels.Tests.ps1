@@ -15,6 +15,15 @@ BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . (Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatJob.ps1')
     if (-not (Get-Command -Name Get-SISupportSessionsField -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\support-grant\SI-SupportGrant.ps1') }
+    # SUPPORT-CHANGE-SIGNED-1 (#1667): these suites test what the job does AFTER the gate (the gate itself, with real
+    # signatures, is SIv3-SupportChangeSigned.Tests.ps1) -- a script-scope stand-in that treats a valid raw request as verified
+    function Test-SISupportGrantGate {
+        param([AllowNull()][AllowEmptyString()][string]$Text, [datetime]$InsertedUtc = [datetime]::MinValue, [datetime]$NowUtc, [scriptblock]$Install, [scriptblock]$Signature)
+        $r = ConvertFrom-SISupportGrantMessage -Text $Text -NowUtc $NowUtc
+        if (-not $r.Ok) { return [pscustomobject]@{ Ok = $false; Code = ''; Why = $r.Why; Request = $null; Signed = $null } }
+        $s = if ($r.Action -eq 'open') { [pscustomobject]@{ RequestId = ''; Nonce = ([guid]::NewGuid().ToString('N')); Ticket = $r.Ticket; RequestedBy = ''; KeyId = 'test-key'; IssuedUtc = $NowUtc; ExpiresUtc = $NowUtc.AddMinutes(15); ReceivedUtc = $InsertedUtc; Hours = 8 } } else { $null }
+        [pscustomobject]@{ Ok = $true; Code = ''; Why = ''; Request = $r; Signed = $s }
+    }
     . (Join-Path $script:SIRoot 'setup\_shared\SI-SupportPortalConsent.ps1')
     $script:Now = [datetime]::SpecifyKind([datetime]'2026-12-04T10:07:00', [DateTimeKind]::Utc)
     function script:New-Ctx {

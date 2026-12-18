@@ -116,6 +116,8 @@ if ($HostKind -eq 'Container') {
     $seams = New-SIJobFlowArmSeams -SubscriptionId $sub -ResourceGroup $rg
     # the plain ARM seams, kept: collecting in parts wraps $seams below, and the wrapper has no Arm / Base of its own
     $armSeams = $seams
+    # RIGHTS-1 7b: which jobs are the engine's own / started through their queue (loaded at this file's scope)
+    if (-not (Get-Command -Name Test-SIEngineJobQueueStart -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-EngineJobScope.ps1') }
     # framework UPDATE-NOW point 8: an execution started WITHOUT the job's own settings (an ARM start whose template named only
     # SI_FLOW_FORCE / SI_FLOW_TRIGGER replaced the environment) would keep its run outside cfg.FlowRun -- invisible to the
     # heartbeat and the web app. The job's own settings are read; one it carries that this execution lacks = nothing is run.
@@ -209,7 +211,32 @@ if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $housekeep
         $jtr = Join-Path $siRoot 'engine/_shared/SI-JobTriggerRequests.ps1'
         if (Test-Path -LiteralPath $jtr) {
             . $jtr
-            $null = Invoke-SIJobTriggerRequests -Invoke $proStore.Invoke -Arm $armSeams.Arm -Base $armSeams.Base -Installed @($armSeams.List() | Where-Object { $_ -like 'caj-si-*' }) -Log $say
+            # RIGHTS-1 7b part B: the rows of the jobs of another identity are LEFT for the updater (it holds the job
+            # rights); a fresh one asks it for an apply-settings run -- through si-wake-updater when the queue start is on,
+            # else the updater started as before
+            $qsJobs = @((Get-SIEngineJobScopeContract).QueueStart)
+            $null = Invoke-SIJobTriggerRequests -Invoke $proStore.Invoke -Arm $armSeams.Arm -Base $armSeams.Base -Installed @($armSeams.List() | Where-Object { $_ -like 'caj-si-*' }) -Log $say -ExceptJobs $qsJobs
+            try {
+                $left = [int](@(& $proStore.Invoke (Get-SIJobTriggerLeftSql -Jobs $qsJobs) @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['N'] } elseif ($_ -and $_.PSObject.Properties['N']) { $_.N } })[0])
+                if ($left -gt 0) {
+                    if (-not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-WakeSend.ps1') }
+                    $jtAcct = Get-SIWakeAccount -Invoke $proStore.Invoke
+                    if ($jtAcct) {
+                        $jtW = Send-SIWakeRequest -Account $jtAcct -Target 'updater' -Mode 'apply-settings' -By 'caj-si-flow' -Reason 'job schedule changes wait for the updater' -Send { param($wq, $wt) $null = Send-SIQueueMessage -Account $jtAcct -Queue $wq -Text $wt }
+                        if ($jtW.Ok) { & $say 'INFO' ('job trigger requests: {0} change(s) of a job of another identity -- the updater applies them ({1})' -f $left, $jtW.Line) }
+                        else { & $say 'WARN' ('job trigger requests: the updater could not be asked ({0}) -- its next run applies them' -f $jtW.Why) }
+                    } else {
+                        if (-not (Get-Command -Name New-SIUpdateNowStartTemplate -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
+                        if (-not (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallNames.ps1') }
+                        $jtUpd = Get-SIInstallName -Role updater -Record (Read-SIInstallNamesRecord -Store $proStore)
+                        if (-not "$jtUpd".Trim()) { $jtUpd = 'caj-si-updater' }
+                        $jtJob = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $jtUpd) $null
+                        $null = Add-SIDirectStartMark -Invoke $proStore.Invoke -Target 'updater' -LimitSeconds ((Get-SIWakeSendSeconds -Name NoteSeconds))
+                        $null = & $armSeams.Arm 'POST' ('{0}/{1}/start' -f $armSeams.Base, $jtUpd) (New-SIUpdateNowStartTemplate -Job $jtJob -Mode 'apply-settings')
+                        & $say 'INFO' ('job trigger requests: {0} change(s) of a job of another identity -- the updater was started to apply them' -f $left)
+                    }
+                }
+            } catch { & $say 'WARN' ('job trigger requests: the updater could not be asked for the changes of the jobs of another identity ({0}) -- its next run applies them' -f $_.Exception.Message) }
         }
     } catch { & $say 'WARN' ('job trigger requests: not applied in this wake-up ({0})' -f $_.Exception.Message) }
 }
@@ -217,7 +244,7 @@ if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $housekeep
 # today the connector page's ServiceNow check. Started here as this job's own identity with a plain start (no override)
 # and bound to the request, so the job takes its values (engine\_shared\SI-JobStartRequest.ps1). ALSO in a wake-up during a
 # run: the check is the mail job outbox-only, it sends nothing and never touches the running run; while the mail job itself
-# runs, the request waits for a later wake-up.
+# runs, the request waits for a later wake-up. A request names the FULL job name; the seam's Start takes the plain key (3.1.97, #1695).
 if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $signedHold.Text) {
     try {
         $jsr = Join-Path $siRoot 'engine/_shared/SI-JobStartRequest.ps1'
@@ -225,7 +252,7 @@ if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $signedHol
             if (-not (Get-Command -Name Invoke-SIJobRunnerStarts -ErrorAction SilentlyContinue)) { . $jsr }
             $rsSeams = $armSeams
             $null = Invoke-SIJobRunnerStarts -Invoke $proStore.Invoke -Installed @($armSeams.List() | Where-Object { $_ -like 'caj-si-*' }) -Log $say `
-                -Start { param($j) $rsSeams.Start($j) } `
+                -Start { param($j) $rsSeams.Start((Get-SIJobFlowKey $j)) } `
                 -Running { param($j) $ex = & $rsSeams.Arm 'GET' ('{0}/{1}/executions' -f $rsSeams.Base, $j) $null
                            [bool]@(@($ex.value) | Where-Object { $_ -and [string]$_.properties.status -in 'Running', 'Processing' }).Count }
         }
@@ -441,18 +468,35 @@ $upkeepCleanup = {
 # si-wake-updater (the engine's only right there: Sender); caj-si-updater-wake starts it as the updater identity. Off or not
 # readable = the start below, as before. Loaded at this file's scope (a load inside a block would not outlive the block).
 if (-not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-WakeSend.ps1') }
-$siWakeState = @{ Read = $false; Account = '' }
+$siWakeState = @{ Read = $false; Account = ''; Ready = @{}; Slept = 0 }
 # a dead updater execution: the updater's start is asked for again after this many minutes while it still shows as running
 $siWakeDeadAskMinutes = 15
 $siWakeSend = {
     # -> $null = the queue start is OFF here (the caller starts as before); else Send-SIWakeRequest's answer
-    param([string]$Target, [string]$Mode, [string]$Reason)
+    # part B: -Values (the index build's window values; asset tagging's EXECUTION) and -Action (start | stop)
+    # -WithinSeconds: one time limit for all tries of the send together (0 = the storage calls' own retries)
+    param([string]$Target, [string]$Mode, [string]$Reason, [System.Collections.IDictionary]$Values, [string]$Action = 'start', [int]$WithinSeconds = 0)
     if ($HostKind -ne 'Container' -or -not $proStore -or -not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { return $null }
     if (-not $siWakeState.Read) { $siWakeState.Read = $true; $siWakeState.Account = Get-SIWakeAccount -Invoke $proStore.Invoke }
     if (-not $siWakeState.Account) { return $null }
+    # part B: this target's own queue must be proven ready (the updater's read-back); else the caller starts it as before
+    if (-not $siWakeState.Ready.ContainsKey($Target)) { $siWakeState.Ready[$Target] = [bool](Test-SIWakeTargetReady -Invoke $proStore.Invoke -Target $Target) }
+    if (-not $siWakeState.Ready[$Target]) { return $null }
     $wAcct = [string]$siWakeState.Account
-    Send-SIWakeRequest -Account $wAcct -Target $Target -Mode $Mode -By 'caj-si-flow' -Reason $Reason -Send { param($wq, $wt) $null = Send-SIQueueMessage -Account $wAcct -Queue $wq -Text $wt }
+    # the step's own start is taken back by Azure when nobody took it while the runner waits for it (SI-JobFlow.ps1 WakeWaitSeconds)
+    $wTtl = if ($Target -ceq 'asset-tagging' -and $Action -ne 'stop') { (Get-SIWakeSendSeconds -Name StepTtlSeconds) } else { 0 }
+    Send-SIWakeRequest -Account $wAcct -Target $Target -Mode $Mode -By 'caj-si-flow' -Reason $Reason -Action $(if ($Action) { $Action } else { 'start' }) -Values $Values -Send { param($wq, $wt) if ($WithinSeconds -gt 0) { $null = Send-SIWakeMessageWithin -Account $wAcct -Queue $wq -Text $wt -LimitSeconds $WithinSeconds } else { $null = Send-SIQueueMessage -Account $wAcct -Queue $wq -Text $wt -TtlSeconds $wTtl } }
 }
+# part B: the pipeline's step of a job of another identity (asset tagging) is started / stopped through its queue too
+if ($armSeams -and $armSeams.PSObject.Properties['WakeSend']) {
+    $armSeams.WakeSend = { param([string]$WTarget, [string]$WAction, [System.Collections.IDictionary]$WValues, [string]$WReason) & $siWakeSend $WTarget '' $WReason $WValues $WAction }
+    # the wait for the started job can last many minutes: the install's lock is beaten meanwhile
+    $armSeams.WakeBeat = New-SIJobFlowWaitBeat -Beat { if ($siStepStats.Control -and "$($siStepStats.Holder)".Trim()) { $null = $siStepStats.Control.HeartbeatLock([string]$siStepStats.Holder, '', 'waiting for a step started through its queue') } }
+    $armSeams.WakeNote = { param([string]$WTarget) $null = & $siDirectStart $WTarget }
+}
+# a job of another identity this runner starts ITSELF (its queue start off or not ready) is written into the run's record first,
+# each try within the note's own limit (SI-WakeSend.ps1 NoteSeconds)
+$siDirectStart = { param([string]$Target) if ($proStore -and -not (Add-SIDirectStartMark -Invoke $proStore.Invoke -Target $Target -LimitSeconds ((Get-SIWakeSendSeconds -Name NoteSeconds)))) { & $say 'WARN' ('the direct start of {0} could not be written into the run''s record' -f $Target) } }
 $siWakeOn = {
     if ($HostKind -ne 'Container' -or -not $proStore -or -not (Get-Command -Name Get-SIWakeAccount -ErrorAction SilentlyContinue)) { return $false }
     if (-not $siWakeState.Read) { $siWakeState.Read = $true; $siWakeState.Account = Get-SIWakeAccount -Invoke $proStore.Invoke }
@@ -485,6 +529,7 @@ $imageOnlyWake = {
             -Start { $wq = & $siWakeSend 'updater' 'image-only' 'an image-only security release waits for this install'
                      if ($wq) { if ($wq.Ok) { return $wq.Line }; throw $wq.Why }
                      $uj = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $iwJob) $null
+                     $null = Add-SIDirectStartMark -Invoke $proStore.Invoke -Target 'updater' -LimitSeconds ((Get-SIWakeSendSeconds -Name NoteSeconds))
                      $ur = & $armSeams.Arm 'POST' ('{0}/{1}/start' -f $armSeams.Base, $iwJob) (New-SIUpdateNowStartTemplate -Job $uj -Mode 'image-only')
                      if ($ur -and $ur.PSObject.Properties['name']) { [string]$ur.name } else { '' } }
         if ($iw.Line) { & $say $(if ($iw.Status -in @('start-failed', 'error')) { 'WARN' } else { 'INFO' }) $iw.Line }
@@ -816,7 +861,16 @@ if ($HostKind -eq 'Container') {
             $healRest = New-SIUpdateRestSeam
             $healGlobals = @{}
             foreach ($gvar in @(Get-Variable -Scope Global -ErrorAction Ignore | Where-Object { $_.Name -match '^SI_Bootstrap_ReplicaTimeout_' })) { if ($null -ne $gvar.Value) { $healGlobals[$gvar.Name] = $gvar.Value } }
-            $retry.RaiseLimit = { param($Hit) Invoke-SIJobRunLimitHeal -Rest $healRest -SubscriptionId $sub -ResourceGroup $rg -JobName ([string]$Hit.JobName) -HitLimitSeconds ([int]$Hit.LimitSeconds) -Globals $healGlobals }
+            # RIGHTS-1 7b part B: a job of ANOTHER identity (asset tagging as a step) is never changed by the engine --
+            # its run limit is the update's to raise (its sizing step); the step is not started again in this run
+            $retry.RaiseLimit = { param($Hit)
+                $hj = [string]$Hit.JobName; if ($hj -and $hj -notlike 'caj-si-*') { $hj = 'caj-si-' + $hj }
+                if ((Get-Command -Name Test-SIEngineJobQueueStart -ErrorAction SilentlyContinue) -and (Test-SIEngineJobQueueStart -Job $hj)) {
+                    return [pscustomobject]@{ Restart = $false; Raised = $false; OldSeconds = [int]$Hit.LimitSeconds; NewSeconds = 0; Lines = @()
+                                              Why = ('{0} runs as another identity -- the engine never changes it; the next update raises its run limit' -f $hj) }
+                }
+                Invoke-SIJobRunLimitHeal -Rest $healRest -SubscriptionId $sub -ResourceGroup $rg -JobName ([string]$Hit.JobName) -HitLimitSeconds ([int]$Hit.LimitSeconds) -Globals $healGlobals
+            }
         }
     } catch { & $say 'WARN' ('a step stopped at its run limit is not started again in this run: the job sizing could not be loaded ({0})' -f $_.Exception.Message) }
 }
@@ -1092,20 +1146,31 @@ if ($HostKind -eq 'Container' -and $updaterJobName) {
         param($W, $BeforeStart)
         $ex = & $armSeams.Arm 'GET' ('{0}/{1}/executions' -f $armSeams.Base, $updaterJobName) $null
         $may = Get-SIPipelineUpdateStart -Waits $W -Executions @($ex.value)
-        if ($may.Running) { return [pscustomobject]@{ Started = $true; Text = $may.Text } }
-        if (-not $may.Start) { return [pscustomobject]@{ Started = $false; Text = $may.Text } }
-        # d9d532f5: the queue start is on -- ONE request on si-wake-updater instead of the start (the lock is released first, as below)
+        if ($may.Running) { return [pscustomobject]@{ Started = $true; Text = $may.Text; Seen = $true } }
+        if (-not $may.Start) { return [pscustomobject]@{ Started = $false; Text = $may.Text; Seen = $true } }
+        # #1129: the install's lock is released right before the updater is asked for -- the update's run gate then finds the install free.
+        # EVERYTHING THAT CAN FAIL OR WAIT IS DONE BEFORE THE RELEASE; after it ONE call is left, with one time limit for all its
+        # tries. It fails or runs out of time = this wake-up ends and takes nothing more (Invoke-SIPipelineDrain), the next one tries again.
+        $within = (Get-SIWakeSendSeconds -Name HandOffSeconds)
+        # d9d532f5: the queue start is on -- ONE request on si-wake-updater instead of the start
         if (& $siWakeOn) {
+            # no sign-in to the storage account = nothing can be sent: the lock is given up and this wake-up ends, as after a failed send
+            $noToken = ''; try { $null = Get-SIAzureToken -Audience Storage } catch { $noToken = (([string]$_.Exception.Message) -split "`n")[0] }
             if ($BeforeStart) { & $BeforeStart }
-            $wq = & $siWakeSend 'updater' 'pending-update' 'an update waits for the pipeline'
+            if ($noToken) { throw ('the updater could not be asked to start: no sign-in to the storage account ({0})' -f $noToken) }
+            $wq = & $siWakeSend 'updater' 'pending-update' 'an update waits for the pipeline' $null 'start' $within
             if (-not $wq -or -not $wq.Ok) { throw ('the updater could not be asked to start: {0}' -f $(if ($wq) { $wq.Why } else { 'the queue start is off' })) }
             return [pscustomobject]@{ Started = $true; Text = ('{0} ({1})' -f $updaterJobName, $wq.Line) }
         }
         $job = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $updaterJobName) $null
-        # #1129: the install's lock is released right before the start -- the update's run gate then finds the install free
+        $startBody = New-SIUpdateNowStartTemplate -Job $job -Mode 'pending-update' | ConvertTo-Json -Depth 50 -Compress
+        if ($proStore) { $null = Add-SIDirectStartMark -Invoke $proStore.Invoke -Target 'updater' -LimitSeconds ((Get-SIWakeSendSeconds -Name NoteSeconds)) }
+        $startUri = 'https://management.azure.com{0}/{1}/start?api-version={2}' -f $armSeams.Base, $updaterJobName, $script:SIJobFlow.ArmApi
         if ($BeforeStart) { & $BeforeStart }
-        $r = & $armSeams.Arm 'POST' ('{0}/{1}/start' -f $armSeams.Base, $updaterJobName) (New-SIUpdateNowStartTemplate -Job $job -Mode 'pending-update')
-        [pscustomobject]@{ Started = $true; Text = ('{0} execution {1}' -f $updaterJobName, $(if ($r -and $r.PSObject.Properties['name']) { [string]$r.name } else { '(started)' })) }
+        $ra = Invoke-SIWithinLimit -LimitSeconds $within -Call { param([int]$TimeoutSec) Invoke-SIAzRestRequest -Method POST -Uri $startUri -Body $startBody -TimeoutSec $TimeoutSec -MaxAttempts 1 -What 'the start of the updater' }
+        $r = $null; if ($ra -and "$($ra.Content)".Trim()) { try { $r = $ra.Content | ConvertFrom-Json } catch { $r = $null } }
+        # (Seen: Azure named the execution it started -- a request on the queue is no start yet)
+        [pscustomobject]@{ Started = $true; Seen = [bool]($r -and $r.PSObject.Properties['name'] -and $r.name); Text = ('{0} execution {1}' -f $updaterJobName, $(if ($r -and $r.PSObject.Properties['name']) { [string]$r.name } else { '(started)' })) }
     }
 }
 
@@ -1178,6 +1243,18 @@ if ($HostKind -eq 'Container' -and $updaterJobName -and $proStore -and $runStore
             $ixWaits = ''; if ($updateWaits) { try { $ixW = & $updateWaits; if ($ixW) { $ixWaits = $(if ([string]$ixW.Reason) { [string]$ixW.Reason } else { 'the updater''s wait mark is set' }) } } catch { $ixWaits = 'whether an update waits could not be read' } }
             if (-not (Get-Command -Name New-SIJobStartTemplate -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
             $ixJobName = (Get-SIIndexBuildContract).Job
+            # RIGHTS-1 7b part B: the index build job runs as the UPDATER identity -- once the queue start is on it is
+            # started by ONE request on si-wake-index-build (its window's values, each bounded by the receiver's allow-list);
+            # off = the start below, as before. Returns the words the line says ('execution <name>' / 'queued <id> on ...').
+            $ixStart = {
+                param([System.Collections.IDictionary]$IxEnv, [string]$IxWhat)
+                $ixW = & $siWakeSend 'index-build' '' ('idle window: ' + $IxWhat) $IxEnv
+                if ($ixW) { if (-not $ixW.Ok) { throw $ixW.Why }; return [string]$ixW.Line }
+                $ixJob = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $ixJobName) $null
+                $null = Add-SIDirectStartMark -Invoke $proStore.Invoke -Target 'index-build' -LimitSeconds ((Get-SIWakeSendSeconds -Name NoteSeconds))
+                $ixR = & $armSeams.Arm 'POST' ('{0}/{1}/start' -f $armSeams.Base, $ixJobName) (New-SIJobStartTemplate -Job $ixJob -Env $IxEnv -What 'the index build job')
+                'execution {0}' -f $(if ($ixR -and $ixR.PSObject.Properties['name']) { [string]$ixR.name } else { '(started)' })
+            }
             $ixJobRunning = ''; $ixJobThere = $true; $ixRecent = $true
             try {
                 $ixEx = & $armSeams.Arm 'GET' ('{0}/{1}/executions' -f $armSeams.Base, $ixJobName) $null; $ixJobRunning = [string](Test-SIUpdateNowUpdaterRunning -Executions @($ixEx.value) -NowUtc $ixNow -RunLimitSeconds 86400)
@@ -1199,16 +1276,14 @@ if ($HostKind -eq 'Container' -and $updaterJobName -and $proStore -and $runStore
             if ($ixDec.Start -and -not $ixJobThere) {
                 & $say 'WARN' ('index {0} on {1} waits: the index build job {2} is not there yet -- the next update makes it' -f $ixDec.Index.Name, $ixDec.Index.Table, $ixJobName)
             } elseif ($ixDec.Start -and $ptStart) {
-                $ixJob = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $ixJobName) $null
                 $ptKeep = Get-SIDataKeepCollectionsSetting -Globals @{ SI_Data_KeepCollections = $global:SI_Data_KeepCollections }
                 $ixEnv = [ordered]@{ SI_INDEXBUILD_TABLE = ''; SI_INDEXBUILD_INDEX = ''; SI_INDEXBUILD_MINUTES = [string][int]$ixDec.Minutes; SI_INDEXBUILD_FORCE = '0'; SI_INDEXBUILD_PARTITIONS = '1'; SI_INDEXBUILD_KEEP = [string][int]$ptKeep }
-                $ixR = & $armSeams.Arm 'POST' ('{0}/{1}/start' -f $armSeams.Base, $ixJobName) (New-SIJobStartTemplate -Job $ixJob -Env $ixEnv -What 'the index build job')
-                & $say 'INFO' ('the collection partitions: the index build job works on them now ({0}) -- execution {1}' -f $ixDec.Why, $(if ($ixR -and $ixR.PSObject.Properties['name']) { [string]$ixR.name } else { '(started)' }))
+                $ixExec = & $ixStart $ixEnv 'the collection partitions'
+                & $say 'INFO' ('the collection partitions: the index build job works on them now ({0}) -- {1}' -f $ixDec.Why, $ixExec)
             } elseif ($ixDec.Start) {
-                $ixJob = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $ixJobName) $null
                 $ixEnv = [ordered]@{ SI_INDEXBUILD_TABLE = [string]$ixDec.Index.Table; SI_INDEXBUILD_INDEX = [string]$ixDec.Index.Name; SI_INDEXBUILD_MINUTES = [string][int]$ixDec.Minutes; SI_INDEXBUILD_FORCE = $(if ($ixDec.Force) { '1' } else { '0' }); SI_INDEXBUILD_PARTITIONSWITCH = $(if ($ptSwitch) { '1' } else { '0' }); SI_INDEXBUILD_CAP = $(if ($ixDec.PSObject.Properties['Cap'] -and $ixDec.Cap) { '1' } else { '0' }) }
-                $ixR = & $armSeams.Arm 'POST' ('{0}/{1}/start' -f $armSeams.Base, $ixJobName) (New-SIJobStartTemplate -Job $ixJob -Env $ixEnv -What 'the index build job')
-                & $say 'INFO' ('index {0} on {1}: the index build job builds it now ({2}) -- execution {3}' -f $ixDec.Index.Name, $ixDec.Index.Table, $ixDec.Why, $(if ($ixR -and $ixR.PSObject.Properties['name']) { [string]$ixR.name } else { '(started)' }))
+                $ixExec = & $ixStart $ixEnv ('index ' + [string]$ixDec.Index.Name)
+                & $say 'INFO' ('index {0} on {1}: the index build job builds it now ({2}) -- {3}' -f $ixDec.Index.Name, $ixDec.Index.Table, $ixDec.Why, $ixExec)
                 # the gap before a scheduled run: THIS wake-up starts no run (the job takes the install's lock in its first
                 # minute; the next wake-up finds it held and the run waits -- never cancelled), said once here
                 if ($ixDec.HoldsRun) {

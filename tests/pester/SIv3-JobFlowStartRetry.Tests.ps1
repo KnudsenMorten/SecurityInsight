@@ -495,7 +495,7 @@ Describe 'the platform''s word must be SETTLED: Azure''s events arrive late (rev
     }
     It 'RESTART SAFETY WIRING: no restart path calls the start seam directly any more' {
         $src = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-JobFlow.ps1'))
-        @([regex]::Matches($src, [regex]::Escape('. $startAgain $st'))).Count | Should -Be 3 -Because 'never-started, run limit, first collection'
+        @([regex]::Matches($src, [regex]::Escape('. $startAgain $st'))).Count | Should -Be 4 -Because 'never-started, run limit, first collection, and (3.1.97) a container Azure stopped while it ran'
         @([regex]::Matches($src, [regex]::Escape('$st.Execution = [string](& $Start $st.Job)'))).Count | Should -Be 1 -Because 'only inside the restart helper'
     }
 }

@@ -317,8 +317,8 @@ function Set-SIUpdateTrackForceLine {
 function Stop-SIUpdateTrack {
     <#
         Closes the open run at the end of the update run. Returns the stage events it posted (or @()). NEVER throws.
-          a non-zero -ExitCode   the stage the run failed in = failed, with the ErrorClass and one scrubbed line of the last
-                                 failure recorded (-Failures, default Get-SIUpdaterFailures) after the check; when the engine
+          a non-zero -ExitCode   the stage the run failed in = failed, with the ErrorClass and one scrubbed line of the
+                                 failure that ended it (-Failures, default Get-SIUpdaterFailures) after the check; when the engine
                                  roll restored the previous images: rollback + completed ("rolled back")
           outcome waiting        the current stage = waiting, with the reason (held for an Admin, or deferred to the next run)
           outcome applied        the current stage ok, then done + completed
@@ -336,10 +336,10 @@ function Stop-SIUpdateTrack {
         $dur = if ($t.StageAt) { [long][Math]::Max(0, ($now - [datetime]$t.StageAt).TotalMilliseconds) } else { $null }
         $send = { param($st, $state, $d, $msg, $cls, $fk) if (Send-SIUpdateTrackEvent -Stage $st -State $state -DurationMs $d -Message $msg -ErrorClass $cls -At $now -FixKind "$fk") { $posted.Add("$st/$state") } }
         if ($ExitCode -ne 0) {
-            # the failure that ended it: the last one recorded outside the check (a refused licence request does not stop an update)
+            # the failure that ended it (Get-SIUpdaterFailureCause): the roll's own, never a warning or an older pending item
             $fails = @($Failures | Where-Object { $_ })
-            $last = @($fails | Where-Object { "$($_.Step)" -notin @('licence', 'claim', 'signin', 'settings', 'manifest', 'updater') } | Select-Object -Last 1)
-            if (-not $last.Count) { $last = @($fails | Select-Object -Last 1) }
+            if (-not (Get-Command -Name Get-SIUpdaterFailureCause -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-UpdaterTelemetry.ps1')) }
+            $last = @(Get-SIUpdaterFailureCause -Failures $fails | Where-Object { $_ })
             $text = if ($last.Count) { "$($last[0].Text)" } else { ("the update run ended with exit code {0}" -f $ExitCode) }
             # round 2: who acts is judged on the REAL failure text, never on the forced update's outcome line that replaces it
             $failText = $text

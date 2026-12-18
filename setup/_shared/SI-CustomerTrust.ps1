@@ -69,7 +69,7 @@ $script:SICustomerTrust = [ordered]@{
     ResourceRe   = '^(caj|ca)-si-[a-z0-9-]+$'
     # by name always the value route: the web app, the MCP app, the updater (their standard names; an install's own names come
     # in -Names), the image check and the support query job
-    ValueNames   = @('ca-si-management', 'ca-si-mcp', 'caj-si-updater', 'caj-si-image-check', 'caj-si-support-query')
+    ValueNames   = @('ca-si-management', 'ca-si-mcp', 'caj-si-updater', 'caj-si-image-check', 'caj-si-image-update', 'caj-si-support-query')
     # the engine identity, by its standard name and its earlier ones (si-identity-rights.json engine.oldNames)
     EngineIdentityRe = '^(id-si-engine|id-si-(r0|r1|r2|prod)-(community|pro)-(ca|vm)|uami-securityinsight)$'
     # an execution that failed this fast after the reference was applied did not start: the reference did not resolve

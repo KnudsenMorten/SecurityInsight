@@ -117,7 +117,8 @@ function New-SISetupStep {
     if ($Key -notmatch $c.KeyRx -or -not $c.Steps.Contains($Key) -or $State -notin $c.States) { return $null }
     $def = $c.Steps[$Key]
     $e = [ordered]@{ key = $Key; title = ([string]$def.Title).Substring(0, [Math]::Min(([string]$def.Title).Length, $c.TitleMax)); state = $State }
-    if ("$Since".Trim() -and "$Since".Trim().Length -le 20) { $e.since = "$Since".Trim() }
+    # since = the VERSION the step exists since (framework 0.1 A) -- never a time; not known = left out (no caller knows one today)
+    if ("$Since".Trim() -cmatch '^\d{1,4}(\.\d{1,6}){1,3}$' -and "$Since".Trim().Length -le 20) { $e.since = "$Since".Trim() }
     if ($def.How -in $c.Hows) { $e.how = $def.How }
     if ("$CheckedAt".Trim()) { $e.checkedAt = "$CheckedAt".Trim() }
     # a command is judged on the text as given (a line break is one of its signs), then the text is made plain
@@ -257,7 +258,6 @@ function Get-SISetupSteps {
         $dj = ConvertFrom-SISetupStepJson ([string](Get-SISetupStepRowValue $StateRows 'DbJob'))
         if ($dj -and $dj.PSObject.Properties['state']) {
             $at = ConvertTo-SISetupStepUtc $(if ($dj.PSObject.Properties['at']) { $dj.at } else { Get-SISetupStepRowValue $StateRows 'DbJob' 'UpdatedAt' })
-            $since = ConvertTo-SISetupStepUtc (Get-SISetupStepRowValue $StateRows 'DbJob' 'UpdatedAt')
             $why = if ($dj.PSObject.Properties['why']) { "$($dj.why)".Trim() } else { '' }
             # framework §4.5 SQL-ADMIN-GROUP G4: the updater's own check of the job identity's membership (its own row)
             $mb = ConvertFrom-SISetupStepJson ([string](Get-SISetupStepRowValue $StateRows 'DbJobMembership'))
@@ -265,15 +265,15 @@ function Get-SISetupSteps {
             $mbEnd = if ($mb -and $mb.PSObject.Properties['end']) { ConvertTo-SISetupStepUtc $mb.end } else { '' }
             $mbAt = if ($mb -and $mb.PSObject.Properties['at']) { ConvertTo-SISetupStepUtc $mb.at } else { '' }
             if ($mbState -eq 'gone') {
-                & $add (New-SISetupStep -Key 'db-job' -State 'missing' -CheckedAt $(if ($mbAt) { $mbAt } else { $at }) -Since $since -Detail 'Its identity is no longer a member of the SQL admin group; updates are held until it is again.')
+                & $add (New-SISetupStep -Key 'db-job' -State 'missing' -CheckedAt $(if ($mbAt) { $mbAt } else { $at }) -Detail 'Its identity is no longer a member of the SQL admin group; updates are held until it is again.')
             }
             else { switch ("$($dj.state)".Trim().ToLowerInvariant()) {
                 'ok'      {
-                    if ($mbState -eq 'renewal-failed') { & $add (New-SISetupStep -Key 'db-job' -State 'ok' -CheckedAt $at -Since $since -Detail ('Its last run read back every database user. Its SQL admin group membership{0} could not be renewed yet; the updater tries again.' -f $(if ($mbEnd) { ' ends ' + $mbEnd.Substring(0, 10) + ' and' } else { '' }))) }
-                    else { & $add (New-SISetupStep -Key 'db-job' -State 'ok' -CheckedAt $at -Since $since -Detail 'Its last run read back every database user of the install.') }
+                    if ($mbState -eq 'renewal-failed') { & $add (New-SISetupStep -Key 'db-job' -State 'ok' -CheckedAt $at -Detail ('Its last run read back every database user. Its SQL admin group membership{0} could not be renewed yet; the updater tries again.' -f $(if ($mbEnd) { ' ends ' + $mbEnd.Substring(0, 10) + ' and' } else { '' }))) }
+                    else { & $add (New-SISetupStep -Key 'db-job' -State 'ok' -CheckedAt $at -Detail 'Its last run read back every database user of the install.') }
                 }
-                'failed'  { & $add (New-SISetupStep -Key 'db-job' -State 'missing' -CheckedAt $at -Since $since -Detail ('Its last run failed' + $(if ($why) { ': ' + $why } else { '.' }))) }
-                'waiting' { & $add (New-SISetupStep -Key 'db-job' -State 'missing' -CheckedAt $at -Since $since -Detail 'Not run yet: its identity must be added once to the SQL admin group.') }
+                'failed'  { & $add (New-SISetupStep -Key 'db-job' -State 'missing' -CheckedAt $at -Detail ('Its last run failed' + $(if ($why) { ': ' + $why } else { '.' }))) }
+                'waiting' { & $add (New-SISetupStep -Key 'db-job' -State 'missing' -CheckedAt $at -Detail 'Not run yet: its identity must be added once to the SQL admin group.') }
             } }
         }
     } catch { }

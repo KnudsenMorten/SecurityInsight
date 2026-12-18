@@ -118,7 +118,8 @@ function Get-SIDataAssetTagKql {
         Columns a table does not have read as empty (column_ifexists). Filtered to v3 rows BEFORE arg_max (#83).
     #>
     param([Parameter(Mandatory)][ValidateSet('endpoint', 'identity', 'azure')][string]$Kind,
-          [Parameter(Mandatory)][string]$TableName, [int]$LookbackDays = 8)
+          [Parameter(Mandatory)][string]$TableName, [int]$LookbackDays = 8, [AllowNull()][Nullable[datetime]]$WindowEnd = $null)
+    $window = Get-SIDataWindowKql -LookbackDays $LookbackDays -WindowEnd $WindowEnd
     $cols = @($script:SIDataTagColumns[$Kind].Keys)
     $proj = foreach ($c in $cols) {
         switch ($c) {
@@ -129,7 +130,7 @@ function Get-SIDataAssetTagKql {
     }
     @"
 $TableName
-| where TimeGenerated > ago($($LookbackDays)d)
+| where $window
 | extend SI_AssetId = tostring(column_ifexists("SI_AssetId", ""))
 | where isnotempty(SI_AssetId)
 | project SI_AssetId, CollectionTime, $($proj -join ', ')
@@ -194,32 +195,46 @@ function ConvertFrom-SIDataTagRow {
     $out.ToArray()
 }
 
-function Get-SIDataAssetTagItems {
-    <#
-        PURE. Tags of profile rows -> one JSON item PER CI ({ AssetKey, SeenAt, Tags: [...] }), the members of one CI
-        merged, each tag once. A CI whose profile carries no tag still gets an item (its old tags are replaced by none).
-        -Rows: @{ Kind; Row } pairs. Returns string[].
-    #>
-    param([AllowEmptyCollection()][object[]]$Rows = @(), [hashtable]$Index = @{}, [Parameter(Mandatory)][datetime]$SeenAt)
-    $byKey = @{}
-    $order = New-Object System.Collections.Generic.List[string]
-    foreach ($r in @($Rows)) {
-        if ($null -eq $r) { continue }
-        $aid = "$($r.Row.SI_AssetId)".Trim()
+function New-SIDataAssetTagSet {
+    <# PURE. The CIs and their tags as they are collected: Order (the CI keys as they came), ByKey (key -> its tags; $null = none). #>
+    @{ ByKey = @{}; Order = (New-Object System.Collections.Generic.List[string]) }
+}
+
+function Add-SIDataAssetTagRows {
+    <# PURE. Profile rows of one kind -> the CIs of -Into (New-SIDataAssetTagSet): each tag once per CI. Only the CI and its tags
+       are kept, never a row -- every asset of a large install has one, and most carry no tag. #>
+    param([Parameter(Mandatory)][hashtable]$Into, [Parameter(Mandatory)][string]$Kind, [AllowEmptyCollection()][object[]]$Rows = @(), [hashtable]$Index = @{})
+    $byKey = $Into.ByKey
+    foreach ($row in $Rows) {
+        if ($null -eq $row) { continue }
+        $aid = "$($row.SI_AssetId)".Trim()
         if (-not $aid) { continue }
         $key = (Get-SIDataAssetKey -SIAssetId $aid -Index $Index).Key
-        if (-not $byKey.ContainsKey($key)) { $byKey[$key] = @{ Seen = @{}; Tags = (New-Object System.Collections.Generic.List[object]) }; $order.Add($key) }
-        foreach ($t in @(ConvertFrom-SIDataTagRow -Kind $r.Kind -Row $r.Row)) {
+        if (-not $byKey.ContainsKey($key)) { $byKey[$key] = $null; $Into.Order.Add($key) }
+        foreach ($t in @(ConvertFrom-SIDataTagRow -Kind $Kind -Row $row)) {
             if ($null -eq $t) { continue }
+            if ($null -eq $byKey[$key]) { $byKey[$key] = @{ Seen = @{}; Tags = (New-Object System.Collections.Generic.List[object]) } }
             $sig = ('{0}|{1}|{2}' -f $t.Source, $t.TagName, $t.TagValue).ToLowerInvariant()
             if ($byKey[$key].Seen.ContainsKey($sig)) { continue }
             $byKey[$key].Seen[$sig] = $true
             $byKey[$key].Tags.Add($t)
         }
     }
+}
+
+function Get-SIDataAssetTagItems {
+    <#
+        PURE. Tags of profile rows -> one JSON item PER CI ({ AssetKey, SeenAt, Tags: [...] }), the members of one CI
+        merged, each tag once. A CI whose profile carries no tag still gets an item (its old tags are replaced by none).
+        -Rows: @{ Kind; Row } pairs. Returns string[].
+        -Into: the CIs collected so far (Add-SIDataAssetTagRows) instead of -Rows -- the tables read in parts.
+    #>
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [hashtable]$Index = @{}, [Parameter(Mandatory)][datetime]$SeenAt, [AllowNull()][hashtable]$Into = $null)
+    if ($null -eq $Into) { $Into = New-SIDataAssetTagSet; foreach ($r in @($Rows)) { if ($null -ne $r) { Add-SIDataAssetTagRows -Into $Into -Kind $r.Kind -Rows @($r.Row) -Index $Index } } }
     $seen = Format-SIDataSqlTime -Time $SeenAt
-    $items = foreach ($k in $order) {
-        $tags = @($byKey[$k].Tags | ForEach-Object { ConvertTo-SIDataJsonObject -Values ([ordered]@{ Source = $_.Source; TagName = $_.TagName; TagValue = $_.TagValue }) })
+    $items = foreach ($k in $Into.Order) {
+        $own = $Into.ByKey[$k]
+        $tags = @($(if ($null -ne $own) { $own.Tags }) | ForEach-Object { ConvertTo-SIDataJsonObject -Values ([ordered]@{ Source = $_.Source; TagName = $_.TagName; TagValue = $_.TagValue }) })
         '{"AssetKey":' + (ConvertTo-SIDataJsonString -Value $k) + ',"SeenAt":' + (ConvertTo-SIDataJsonString -Value $seen) + ',"Tags":[' + ($tags -join ',') + ']}'
     }
     @($items)
@@ -526,18 +541,23 @@ SELECT @n;
     [int](& $Invoke $null $null 'session' $onSession)
 }
 
-function Read-SIDataAssetTagRows {
+function Read-SIDataAssetTagSet {
     <#
         Reads the responsibility columns of every profile table (one query each). A table that does not exist yet is
-        skipped (-ReadOrSkip). Returns @{ Kind; Row } pairs.
+        skipped (-ReadOrSkip). Returns the CIs with their tags (New-SIDataAssetTagSet), for Get-SIDataAssetTagItems -Into. Each table is read whole or not at all, in parts when one answer
+        cannot carry it (Read-SIDataWhole); -WindowEnd / -KnownRows as Read-SIDataEvidenceProfiles.
     #>
-    param([Parameter(Mandatory)][scriptblock]$ReadOrSkip)
-    $out = New-Object System.Collections.Generic.List[object]
+    param([Parameter(Mandatory)][scriptblock]$ReadOrSkip, [hashtable]$Index = @{}, [AllowNull()][Nullable[datetime]]$WindowEnd = $null, [hashtable]$KnownRows = @{}, [scriptblock]$Log)
+    $tagSet = New-SIDataAssetTagSet; $tagIndex = $Index
     foreach ($pair in @(@('endpoint', 'SI_Endpoint_Profile_CL'), @('identity', 'SI_Identity_Profile_CL'), @('azure', 'SI_Azure_Profile_CL'))) {
-        $rows = & $ReadOrSkip (Get-SIDataAssetTagKql -Kind $pair[0] -TableName $pair[1]) $pair[1]
-        foreach ($r in @($rows)) { if ($r) { $out.Add([pscustomobject]@{ Kind = $pair[0]; Row = $r }) } }
+        $tagKind = $pair[0]
+        $known = -1L; if ($KnownRows.ContainsKey($pair[1])) { $known = [long]$KnownRows[$pair[1]] }
+        $null = Read-SIDataWhole -ReadOrSkip $ReadOrSkip -Table $pair[1] -Kql (Get-SIDataAssetTagKql -Kind $tagKind -TableName $pair[1] -WindowEnd $WindowEnd) -KnownRows $known -What 'the asset tags' -Log $Log -OnRows {
+            param($tagRowsOfPart)
+            Add-SIDataAssetTagRows -Into $tagSet -Kind $tagKind -Rows $tagRowsOfPart -Index $tagIndex
+        }
     }
-    , $out.ToArray()
+    $tagSet
 }
 
 function Write-SIDataAssetTags {

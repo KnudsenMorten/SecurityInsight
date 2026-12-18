@@ -54,6 +54,11 @@ $script:SIJobFlow = @{
     StartDecideMaxMinutes      = 30
     StartDecideRecheckSeconds  = 120
     EndedGraceMinutes          = 35
+    # 3.1.97 AZURE STOPPED A RUNNING CONTAINER (Container Apps evicted the replica, live 2026-12-16 at five installs): the
+    # eviction event arrives together with the pod's own end event (PodDeletion), minutes after the job's end. A pod end at least
+    # EvictionSettleMinutes old without an eviction event = not evicted; before that "not known yet" (held as above, at most
+    # StartDecideMaxMinutes). Only asked for a failed step whose own log names no error (an evicted engine writes no run log).
+    EvictionSettleMinutes      = 2
     # A RUNNING step that shows no sign of progress is REPORTED, never stopped (owner 2026-10-12: "Warn only"): no new log
     # line and no run-health record for SilentAfterMinutes -> ONE warning for that step in that run. Asked for at most
     # every ProgressCheckMinutes, and only once the step has run that long.
@@ -175,7 +180,13 @@ function Get-SIJobFlowStepKey {
     $k
 }
 
-function Get-SIJobFlowJobName { param([Parameter(Mandatory)][string]$Key) 'caj-si-' + $Key }
+function Get-SIJobFlowJobName {
+    <# PURE. 'endpoint' -> 'caj-si-endpoint' (the job's name in Azure). A name that has the prefix already is returned as it is
+       (3.1.97, #1695: the prefix was put on twice, and Azure answered 404). #>
+    param([Parameter(Mandatory)][string]$Key)
+    if ($Key -like 'caj-si-*') { return $Key }
+    'caj-si-' + $Key
+}
 
 function Get-SIJobFlowWorkerJobs {
     <#
@@ -1242,7 +1253,12 @@ function Get-SIJobFlowContainerStartQuery {
      "Started = countif(Reason == 'ContainerStarted' and ReplicaName startswith '$Execution-'), " +
      "OwnEnd = countif(Reason == 'PodDeletion' and ReplicaName startswith '$Execution-'), " +
      "JobEnd = countif(Reason == 'BackoffLimitExceeded' and JobName == '$job' and Ex == '$Execution'), " +
-     "EndAt = maxif(TimeGenerated, $endCond) " +
+     "EndAt = maxif(TimeGenerated, $endCond), " +
+     # 3.1.97: Azure EVICTED this execution's replica while it ran ("Evicted By Legion": "Pod - <replica> has a failed container
+     # ... reason: Evicted By Legion", live 2026-12-16 at five installs) -- and when its own pod's end arrived (PodEndAt): the
+     # eviction event comes with it, so a pod end without one says the replica was not evicted
+     "Evicted = countif(ReplicaName startswith '$Execution-' and (Reason startswith 'Evicted' or Log has 'reason: Evicted')), " +
+     "PodEndAt = maxif(TimeGenerated, Reason == 'PodDeletion' and ReplicaName startswith '$Execution-') " +
      "| extend Ended = iff(OwnEnd > 0 or JobEnd > 0, 1, 0)")
 }
 
@@ -1274,6 +1290,51 @@ function Read-SIJobFlowContainerStartRows {
     [pscustomobject]@{ Started = $null; Pending = $true }
 }
 
+function Read-SIJobFlowEvictionRows {
+    <# PURE. 3.1.97: Get-SIJobFlowContainerStartQuery's answer, read at -NowUtc -> @{ Evicted; Pending }: was THIS execution's
+       replica EVICTED by Azure while it ran?
+         Evicted $true  = an eviction event of this execution's replica arrived (Evicted > 0);
+         Evicted $false = SETTLED "not evicted": the replica's own pod end (PodEndAt) arrived, at least -SettleMinutes old, and
+                          no eviction event with it (the two are written together);
+         Evicted $null  = not told. Pending $true when it may still be told (the replica was scheduled, its pod end has not
+                          arrived yet or is younger than -SettleMinutes, or its time cannot be read); $false when there is no
+                          event of the execution at all, or an answer without the columns (nothing to wait for). #>
+    param([AllowNull()][object[]]$Rows, [datetime]$NowUtc = [datetime]::UtcNow, [int]$SettleMinutes = $script:SIJobFlow.EvictionSettleMinutes)
+    $no = [pscustomobject]@{ Evicted = $null; Pending = $false }
+    $r = @(@($Rows) | Where-Object { $_ })
+    if (-not $r.Count -or -not $r[0].PSObject.Properties['Evicted']) { return $no }
+    $ev = 0L; $sc = 0L
+    try { $ev = [long]$r[0].Evicted; if ($r[0].PSObject.Properties['Scheduled']) { $sc = [long]$r[0].Scheduled } } catch { return $no }
+    if ($ev -gt 0) { return [pscustomobject]@{ Evicted = $true; Pending = $false } }
+    if ($sc -le 0) { return $no }
+    $podEnd = $null
+    if ($r[0].PSObject.Properties['PodEndAt'] -and $null -ne $r[0].PodEndAt -and "$($r[0].PodEndAt)".Trim()) {
+        try {
+            $podEnd = if ($r[0].PodEndAt -is [datetime]) { ([datetime]$r[0].PodEndAt).ToUniversalTime() }
+                      else { [datetime]::Parse([string]$r[0].PodEndAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) }
+        } catch { $podEnd = $null }
+    }
+    if ($podEnd -and ($NowUtc.ToUniversalTime() - $podEnd).TotalMinutes -ge $SettleMinutes) { return [pscustomobject]@{ Evicted = $false; Pending = $false } }
+    [pscustomobject]@{ Evicted = $null; Pending = $true }
+}
+
+function Get-SIJobFlowEvictedText {
+    <# PURE. 3.1.97: the plain words for a step whose container Azure stopped while it ran (the log, the step record, the run
+       report). Every one starts with the sentence the classifier knows (Get-SIOwnWarningPatternsState StepEvicted).
+         retried     it was started again once in this run (-Execution: the stopped execution)
+         gave-up     stopped again after that one start again
+         not-safe    the step writes to the customer's systems, a ticket or a mail: never started a second time in one run
+         no-retries  SI_FLOW_START_RETRIES = 0 #>
+    param([Parameter(Mandatory)][ValidateSet('retried', 'gave-up', 'not-safe', 'no-retries')][string]$Kind, [string]$Execution)
+    $head = "Azure stopped the step's container while it ran (an Azure platform interruption, not a fault of the step)"
+    switch ($Kind) {
+        'retried'    { return ('{0}; it was started again once in this run and carries on from what it finished{1}' -f $head, $(if ($Execution) { " (the stopped execution: $Execution)" } else { '' })) }
+        'gave-up'    { return ('{0}, also after it was started again once in this run -- the next run starts it as usual' -f $head) }
+        'not-safe'   { return ('{0}; it is not started again in this run, because it writes to your systems, a ticket or a mail -- the next run starts it as usual' -f $head) }
+        'no-retries' { return ('{0}; it is not started again in this run (no retries are set) -- the next run starts it as usual' -f $head) }
+    }
+}
+
 function ConvertFrom-SIJobFlowContainerStartRows {
     <# PURE. Read-SIJobFlowContainerStartRows' Started only: $true (the container started); $false (SETTLED: scheduled,
        never started, and this execution's own end is at least -LagMinutes old); $null otherwise (no event of the
@@ -1288,6 +1349,7 @@ function New-SIJobFlowStartEvidence {
         @{ HasStartRecord; HasTranscript; EndReason } -- each $true / $false, or $null when it cannot be told (never throws).
         EndReason (#532): 'throttled' when the engine of THIS execution recorded END 'throttled' and nothing else, 'failed'
         when it recorded another failure, $null when no END record of it was found (yet).
+        3.1.97: HasEviction / EvictionPending -- Azure evicted the execution's replica while it ran (Read-SIJobFlowEvictionRows).
         Seams (tests): -Query { param($Kql) } -> rows with Mine / Stamped; -ListBlobs { param($Prefix) } -> blob names.
         Default: Log Analytics as the job's identity (Invoke-SILogLaQuery, -WorkspaceResourceId) and the install's
         storage (Get-SIBlobList, -StorageAccount, container sistaging, prefix run-logs/).
@@ -1339,6 +1401,8 @@ function New-SIJobFlowStartEvidence {
             # the platform's own events of THIS execution: was its container ever started? ($null when they cannot be read)
             # ($false only on SETTLED events; Pending = not known yet, the runner asks again later)
             $cs = $null; $csPending = $false
+            # 3.1.97: and did Azure EVICT its replica while it ran? (the same events; $null when they cannot be read)
+            $evicted = $null; $evPending = $false
             if (($this.Query -or $this.Workspace) -and $StartedUtc -and $EndedUtc -and $Execution) {
                 try {
                     $ckql = Get-SIJobFlowContainerStartQuery -Execution ([string]$Execution) -StartedUtc ([datetime]$StartedUtc) -EndedUtc ([datetime]$EndedUtc)
@@ -1347,10 +1411,13 @@ function New-SIJobFlowStartEvidence {
                         $csNow = if ($NowUtc) { ([datetime]$NowUtc).ToUniversalTime() } else { [datetime]::UtcNow }
                         $csr = Read-SIJobFlowContainerStartRows -Rows @($cr) -NowUtc $csNow
                         $cs = $csr.Started; $csPending = [bool]$csr.Pending
+                        $evr = Read-SIJobFlowEvictionRows -Rows @($cr) -NowUtc $csNow
+                        $evicted = $evr.Evicted; $evPending = [bool]$evr.Pending
                     }
-                } catch { $cs = $null; $csPending = $false }
+                } catch { $cs = $null; $csPending = $false; $evicted = $null; $evPending = $false }
             }
-            [pscustomobject]@{ HasStartRecord = $row; HasTranscript = $tr; EndReason = $endReason; HasContainerStarted = $cs; ContainerStartPending = $csPending }
+            [pscustomobject]@{ HasStartRecord = $row; HasTranscript = $tr; EndReason = $endReason; HasContainerStarted = $cs; ContainerStartPending = $csPending
+                               HasEviction = $evicted; EvictionPending = $evPending }
         }
     }
 }
@@ -1539,10 +1606,14 @@ function Get-SIJobFlowStepFailure {
     #   the step ran out of memory                                -> out-of-memory (kept), si-flow-1209
     #   the step's job failed and nothing names why               -> step-unclassified, si-flow-1208 (a ticket)
     #   the step ran until its job's own run limit                -> platform-timeout (kept), si-flow-1220 (a ticket)
+    #   3.1.97: Azure stopped its container while it ran (evicted) -> platform-evicted, si-flow-1223 (Azure's, no ticket)
     # A step a cancel closed, and every other class, stay as they were (no code here).
     $code = ''
     if (-not $byCancel) {
         if ([string]$Step.ErrorClass -eq 'never-started') { $cls = 'platform-5xx'; $code = 'si-flow-1210' }
+        # 3.1.97: Azure stopped the step's container while it ran (evicted), also after the one start again -- the platform's
+        # interruption, never step-unclassified (si-flow-1208)
+        elseif ([string]$Step.ErrorClass -eq 'evicted') { $cls = 'platform-evicted'; $code = 'si-flow-1223' }
         elseif ($cls -eq 'out-of-memory') { $code = 'si-flow-1209' }
         # review round 2: a step that ran until its job's OWN run limit (the pipeline's own sentence on the step record, or
         # the self-healing's "was stopped at its run limit again") has its own code -- class platform-timeout (Get-SIErrorClass)
@@ -2923,6 +2994,40 @@ function Invoke-SIJobFlow {
                         }
                     }
                 }
+                # 3.1.97 AZURE STOPPED THE CONTAINER WHILE IT RAN (Container Apps evicted the replica; live 2026-12-16 at five
+                # installs, reported si-flow-1208 "step-unclassified"): the engine ran, so it is not a start failure, and it was
+                # killed, so its log names nothing. The platform's own events of THIS execution say it (HasEviction). Asked only
+                # for a failure nothing else named. Not settled yet: held as "not known yet" (as above, at most
+                # StartDecideMaxMinutes after the end). Evicted: the step is started again ONCE in this run when that is safe
+                # (Test-SIPipelineFirstRunRestartStep: a collection, the correlation, a step that runs on what is stored --
+                # it carries on from what it finished; never one that writes to the customer's systems, a ticket or a mail).
+                if ([string]$st.ErrorClass -eq 'job-failed' -and $cls.Class -in @('engine-failed', 'unknown') -and $ev -and $ev.PSObject.Properties['HasEviction']) {
+                    $evHit = $ev.HasEviction
+                    if ($null -eq $evHit -and [bool]$ev.EvictionPending -and -not $pastBound) {
+                        if (-not $dHeld) { & $Log 'INFO' ('step {0} {1}: its execution {2} ended failed and its log names no error; whether Azure stopped its container is not known yet (its events arrive late) -- the pipeline waits for them (at most {3} minutes)' -f $st.Order, $st.Job, $st.Execution, $StartDecideMaxMinutes) }
+                        $deciding[$dk] = @{ Execution = [string]$st.Execution; EndSeenUtc = $endSeen; AskedUtc = $evNow }
+                        $st.State = 'Running'; $st.ErrorClass = ''; $st.Error = ''; $ended = $false
+                    } else {
+                        if ($deciding.ContainsKey($dk)) { $deciding.Remove($dk) }
+                        if ($evHit -eq $true) {
+                            $evSafe = $false; try { $evSafe = [bool](Test-SIPipelineFirstRunRestartStep -Step $st -Map $Map) } catch { $evSafe = $false }
+                            $evAgain = [string]$st.RetryReason -match (Get-SIOwnWarningPatternsState).StepEvicted
+                            if ($evSafe -and -not $evAgain -and $StartRetries -gt 0) {
+                                $evLine = Get-SIJobFlowEvictedText -Kind retried -Execution ([string]$st.Execution)
+                                & $Log 'WARN' ('step {0} {1}: {2}' -f $st.Order, $st.Job, $evLine)
+                                $st.RetryReason = (@([string]$st.RetryReason, $evLine) | Where-Object { $_ }) -join ' | '
+                                try {
+                                    . $startAgain $st; $ended = $false
+                                } catch {
+                                    $st.State = 'Failed'; $st.ErrorClass = 'start-failed'; $st.Error = [string]$_.Exception.Message; $tNow = ([datetime](& $Now)).ToUniversalTime()
+                                }
+                            } else {
+                                $st.ErrorClass = 'evicted'
+                                $st.Error = Get-SIJobFlowEvictedText -Kind $(if ($evAgain) { 'gave-up' } elseif (-not $evSafe) { 'not-safe' } else { 'no-retries' })
+                            }
+                        }
+                    }
+                }
             }
         }
         # A NEW INSTALL'S FIRST COLLECTION -- "two restarts" (owner 2026-10-13): a step that failed or was stopped is
@@ -2932,7 +3037,9 @@ function Invoke-SIJobFlow {
         # only throttled; never after the first complete collection.
         # #700 (owner 2026-10-15: "Stop is final"): never a step whose execution was STOPPED on purpose -- also not on a first
         # collection; a platform failure is still started again
-        if ($ended -and $FirstRun -and $FirstRunRestarts -gt 0 -and $st.State -in @('Failed', 'TimedOut') -and [string]$st.ErrorClass -notin @('throttled', 'stopped') -and [string]$state.Scope -ne 'step') {
+        # 3.1.97: never a step its own log names too-large (one answer of Log Analytics refused for its size, si-la-1702 /
+        # si-la-1703): started again it reads the same and is refused the same -- the first collection waits for the fix
+        if ($ended -and $FirstRun -and $FirstRunRestarts -gt 0 -and $st.State -in @('Failed', 'TimedOut') -and [string]$st.ErrorClass -notin @('throttled', 'stopped', 'too-large') -and [string]$state.Scope -ne 'step') {
             $mayAgain = $false; try { $mayAgain = Test-SIPipelineFirstRunRestartStep -Step $st -Map $Map } catch { $mayAgain = $false }
             if ($mayAgain) {
                 . $askFirstRun
@@ -3183,6 +3290,14 @@ function Test-SIJobFlowStopAlreadyEnded {
     [bool]("$Message" -match '(?is)\bexecution\b.{0,300}\bnot\s+found\b|ExecutionNotFound|JobExecutionNotFound')
 }
 
+function New-SIJobFlowWaitBeat {
+    <# A beat by the CLOCK (never by the sleeps): the returned block calls -Beat when -EverySeconds have passed since the last
+       call that beat (the first call beats). -Clock: test seam. A failing beat is tried again at the next call. #>
+    param([Parameter(Mandatory)][scriptblock]$Beat, [int]$EverySeconds = 60, [scriptblock]$Clock = { [datetime]::UtcNow })
+    $st = @{ Last = [datetime]::MinValue }
+    { $n = & $Clock; if (($n - $st.Last).TotalSeconds -ge $EverySeconds) { try { $null = & $Beat; $st.Last = $n } catch { } } }.GetNewClosure()
+}
+
 function New-SIJobFlowArmSeams {
     <#
         Start / Poll / Stop / List over Azure Resource Manager (Container Apps jobs), as the job's own identity
@@ -3191,8 +3306,43 @@ function New-SIJobFlowArmSeams {
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Arm, [string]$ApiVersion = $script:SIJobFlow.ArmApi)
     if (-not $Arm) { $Arm = { param($Method, $Path, $Body) Invoke-SIArm -Method $Method -Path $Path -ApiVersion $script:SIJobFlow.ArmApi -Body $Body } }
-    New-SIJobFlowSeams -Fields @{ Arm = $Arm; Base = ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $SubscriptionId, $ResourceGroup) } -Methods @{
-        Start = { param($Job) $r = & $this.Arm 'POST' ('{0}/{1}/start' -f $this.Base, (Get-SIJobFlowJobName $Job)) @{}
+    # RIGHTS-1 7b part B: a STEP whose job runs as another identity (asset tagging) is started and stopped through its
+    # queue once the runner sets WakeSend { param($Target, $Action, $Values, $Reason) } -> $null (the queue start is off: the
+    # ARM start / stop below, as before) or Send-SIWakeRequest's answer. A queued start returns no execution name: the job's
+    # executions are read before the request and then every WakeSleepSeconds -- the first NEW one is the step's execution. The request
+    # itself lives WakeWaitSeconds on its queue (the engine may only send, so Azure takes it back: its time to live), and the executions
+    # are looked at WakeGraceSeconds longer, for a receiver that took it at the last moment. None by then = asked ONE more time; none
+    # again = the start fails. So a start given up never runs later on its own. A read that fails while waiting is read again.
+    # WakeNote { param($Target) }: a direct start of such a job is written into the run's record first (SI-WakeSend.ps1).
+    # The wait is measured by WakeClock (the sleeps or the clock, whichever is longer); each read of the runs is WakeRead (one try, its
+    # own time limit, every page); WakeBeat { } is called after each page and each sleep (the runner beats the lock by the clock).
+    New-SIJobFlowSeams -Fields @{ Arm = $Arm; Base = ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $SubscriptionId, $ResourceGroup)
+                                  WakeSend = $null; WakeTargets = @('asset-tagging', 'index-build', 'image-check', 'dbinit', 'updater')
+                                  WakeWaitSeconds = 360; WakeGraceSeconds = 120; WakeAsks = 2; WakeNote = $null; WakeSleepSeconds = 5; WakeSleep = { param($s) Start-Sleep -Seconds $s }
+                                  WakeClock = { [datetime]::UtcNow }; WakeBeat = $null; WakeRead = $(if ($PSBoundParameters.ContainsKey('Arm')) { $null } else { { param($Method, $Path, $Body) $u = if ($Path -match '^https://') { $Path } else { 'https://management.azure.com' + $Path + '?api-version=' + $script:SIJobFlow.ArmApi }
+                                      $x = Invoke-SIAzRestRequest -Method GET -Uri $u -TimeoutSec 25 -MaxAttempts 1 -What 'the runs of a step started through its queue'; if ($x -and "$($x.Content)".Trim()) { $x.Content | ConvertFrom-Json } } }) } -Methods @{
+        Start = { param($Job)
+                  $wk = Get-SIJobFlowKey $Job
+                  if ($this.WakeSend -and @($this.WakeTargets) -ccontains $wk) {
+                      $before = @{}
+                      for ($t = 1; ; $t++) { try { foreach ($e in @($this.Executions($Job, $true))) { if ($e -and [string]$e.name) { $before[[string]$e.name] = $true } }; break } catch { if ($t -ge 3) { throw }; & $this.WakeSleep ([int]$this.WakeSleepSeconds) } }
+                      for ($ask = 1; $ask -le [int]$this.WakeAsks; $ask++) {
+                          $w = & $this.WakeSend $wk 'start' $null 'a step of the pipeline'
+                          if (-not $w) { break }
+                          if (-not $w.Ok) { throw ('{0} could not be asked for through its queue: {1}' -f (Get-SIJobFlowJobName $Job), $w.Why) }
+                          $waited = 0; $unread = ''; $t0 = & $this.WakeClock
+                          while ($true) {
+                              $new = @(); try { $new = @(@($this.Executions($Job, $true)) | Where-Object { $_ -and [string]$_.name -and -not $before.ContainsKey([string]$_.name) }); $unread = '' } catch { $unread = ([string]$_.Exception.Message -split "`n")[0] }
+                              if ($new.Count) { return [string]$new[0].name }
+                              if ([Math]::Max($waited, ((& $this.WakeClock) - $t0).TotalSeconds) -ge ([int]$this.WakeWaitSeconds + [int]$this.WakeGraceSeconds)) { break }
+                              & $this.WakeSleep ([int]$this.WakeSleepSeconds); $waited += [int]$this.WakeSleepSeconds; if ($this.WakeBeat) { & $this.WakeBeat }
+                          }
+                      }
+                      if ($w) { throw ('{0}: {1} -- no execution was seen after {2} requests, {3} minutes each{4}' -f (Get-SIJobFlowJobName $Job), $w.Line, [int]$this.WakeAsks, [int](([int]$this.WakeWaitSeconds + [int]$this.WakeGraceSeconds) / 60), $(if ($unread) { " (its runs could not be read: $unread)" } else { '' })) }
+                      if ($ask -gt 1) { throw ('{0}: the start through its queue was not seen, and the queue start is off now' -f (Get-SIJobFlowJobName $Job)) }
+                  }
+                  if ($this.WakeNote -and @($this.WakeTargets) -ccontains $wk) { & $this.WakeNote $wk }
+                  $r = & $this.Arm 'POST' ('{0}/{1}/start' -f $this.Base, (Get-SIJobFlowJobName $Job)) @{}
                   $n = [string]$r.name; if (-not $n -and $r.id) { $n = ([string]$r.id -split '/')[-1] }
                   if (-not $n) { throw 'the start returned no execution name' }; $n }
         # #945: when the read of the one execution fails or says nothing, its status is taken from the job's execution LIST
@@ -3210,16 +3360,24 @@ function New-SIJobFlowArmSeams {
                   if ($first) { throw $first }
                   '' }
         # #945: the job's executions, every page (at most 5; Azure lists the newest first)
-        Executions = { param($Job)
+        Executions = { param($Job, [bool]$Waiting = $false)
                   $all = New-Object System.Collections.Generic.List[object]; $path = '{0}/{1}/executions' -f $this.Base, (Get-SIJobFlowJobName $Job); $pg = 0
                   while ($path -and $pg -lt 5) {
-                      $r = & $this.Arm 'GET' $path $null; $pg++
+                      $r = if ($Waiting -and $this.WakeRead) { & $this.WakeRead 'GET' $path $null } else { & $this.Arm 'GET' $path $null }; $pg++
+                      if ($Waiting -and $this.WakeBeat) { & $this.WakeBeat }
                       foreach ($v in @($r.value)) { if ($v) { $all.Add($v) } }
                       $path = if ($r -and $r.PSObject.Properties['nextLink'] -and $r.nextLink) { [string]$r.nextLink } else { $null }
                   }
                   $all.ToArray() }
         # an execution that already ended answers 400 "job execution ... not found": it is already stopped, not a failure
-        Stop  = { param($Job, $Execution) try { $null = & $this.Arm 'POST' ('{0}/{1}/stop/{2}' -f $this.Base, (Get-SIJobFlowJobName $Job), $Execution) @{} } catch { if (-not (Test-SIJobFlowStopAlreadyEnded -Message ([string]$_.Exception.Message))) { throw } } }
+        Stop  = { param($Job, $Execution)
+                  # part B: asset tagging's execution is stopped by the receiver (it checks the execution is that job's own)
+                  $wk = Get-SIJobFlowKey $Job
+                  if ($this.WakeSend -and $wk -ceq 'asset-tagging') {
+                      $w = & $this.WakeSend $wk 'stop' ([ordered]@{ EXECUTION = [string]$Execution }) 'the pipeline ends its step'
+                      if ($w) { if (-not $w.Ok) { throw ('{0} {1} could not be stopped through its queue: {2}' -f (Get-SIJobFlowJobName $Job), $Execution, $w.Why) }; return }
+                  }
+                  try { $null = & $this.Arm 'POST' ('{0}/{1}/stop/{2}' -f $this.Base, (Get-SIJobFlowJobName $Job), $Execution) @{} } catch { if (-not (Test-SIJobFlowStopAlreadyEnded -Message ([string]$_.Exception.Message))) { throw } } }
         # the job's own run limit (its replica timeout) in seconds / in whole minutes; 0 when the job does not say
         LimitSeconds = { param($Job) $r = & $this.Arm 'GET' ('{0}/{1}' -f $this.Base, (Get-SIJobFlowJobName $Job)) $null
                   $sec = 0; $cfg = if ($r -and $r.PSObject.Properties['properties'] -and $r.properties -and $r.properties.PSObject.Properties['configuration']) { $r.properties.configuration } else { $null }
@@ -3645,6 +3803,9 @@ IF COL_LENGTH(N'cfg.FlowRun', N'Scope') IS NOT NULL AND COL_LENGTH(N'cfg.FlowRun
 IF COL_LENGTH(N'cfg.FlowRun', N'Version') IS NOT NULL AND COL_LENGTH(N'cfg.FlowRun', N'CancelledBy') IS NOT NULL
     EXEC sp_executesql N'UPDATE cfg.FlowRun SET Version = COALESCE(Version, NULLIF(@V, N'''')), CancelledBy = COALESCE(CancelledBy, NULLIF(@C, N'''')) WHERE FlowRunId = @F;',
          N'@V nvarchar(32), @C nvarchar(256), @F nvarchar(64)', @V = @Version, @C = @CancelledBy, @F = @FlowRunId;
+-- RIGHTS-1 7b: from its start on this run's direct starts of another identity's job are written down (SI-WakeSend.ps1 Add-SIDirectStartMark)
+IF COL_LENGTH(N'cfg.FlowRun', N'DirectStarts') IS NOT NULL
+    EXEC sp_executesql N'UPDATE cfg.FlowRun SET DirectStarts = N'''' WHERE FlowRunId = @F AND DirectStarts IS NULL AND EndedUtc IS NULL AND StartedUtc >= DATEADD(MINUTE, -15, SYSUTCDATETIME());', N'@F nvarchar(64)', @F = @FlowRunId;
 '@ }
         # #700: is this run cancelled? (the runner asks at every poll; SELECT *: CancelledBy exists once the schema is applied again)
         # live 2026-10-19: a run written back to Running after its cancel (CancelledBy kept) is cancelled all the same

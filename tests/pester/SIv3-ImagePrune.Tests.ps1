@@ -111,6 +111,12 @@ Describe 'IMAGE-PRUNE: only what runs is kept -- no previous release, in any rep
         @($f.Repos['si-base'] | ForEach-Object { $_.Name }) | Should -Be @('base-h1') -Because 'the base a running image is built FROM stays'
         @($f.Repos['si-management'] | ForEach-Object { $_.Name }) | Should -Be @('web-s2')
     }
+    It 'the shared image update''s newest build (not swapped in yet) and its rollback anchors are left to it; its older builds go' {
+        $f = New-StandardRegistry
+        foreach ($m in (M 'iu-new' @('3.1.94-iu50') @('L0', 'N1')), (M 'iu-old' @('3.1.94-iu49') @('L0', 'N2')), (M 'anchor' @('iuprev-caj-si-flow') @('L0', 'N3')), (M 'lookalike' @('x-3.1.94-iu51') @('L0', 'N4'))) { $null = $f.Repos['si-orchestrator'].Add($m) }
+        $null = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true
+        @($f.Repos['si-orchestrator'] | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('anchor', 'iu-new', 'orch-v4')
+    }
     It 'the previous release (the read before the roll) is deleted -- nothing of it is kept' {
         $f = New-StandardRegistry
         $null = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true
@@ -1010,7 +1016,7 @@ Describe 'SEC-LANE-1: after a PROVEN image-only swap only what runs stays (owner
         $null = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true -RegistryResourceGroup 'rg-other' -InstallResourceGroup 'rg-si'
         $f.Deleted.Count | Should -Be 0
     }
-    It 'the running executions: only Running / Processing ones without an end, from the install''s registry' {
+    It 'the running executions: every one that is not Succeeded, Failed or Stopped, from the install''s registry' {
         $jobs = @([pscustomobject]@{ name = 'caj-si-flow' })
         $ex = { param($n) @(
             [pscustomobject]@{ name = 'e1'; properties = [pscustomobject]@{ status = 'Running'; template = [pscustomobject]@{ containers = @([pscustomobject]@{ image = 'acrsi.azurecr.io/si-orchestrator:v3-bbb' }) } } }
@@ -1018,6 +1024,10 @@ Describe 'SEC-LANE-1: after a PROVEN image-only swap only what runs stays (owner
             [pscustomobject]@{ name = 'e2'; properties = [pscustomobject]@{ status = 'Running'; template = [pscustomobject]@{ containers = @([pscustomobject]@{ image = 'mcr.microsoft.com/x:y' }) } } }) }
         $r = @(Get-SIUpdaterRunningExecutionRefs -Jobs $jobs -Executions $ex -LoginServer 'acrsi.azurecr.io')
         $r.Count | Should -Be 1; $r[0].Tag | Should -Be 'v3-bbb'; $r[0].From | Should -Match 'running execution e1'
+        # a status that is not known to be an end, or none at all, is in use (also with an end time) -- and its image survives the clean-up
+        $at = { param($Status, $More = @{}) $q = @{ template = [pscustomobject]@{ containers = @([pscustomobject]@{ image = 'acrsi.azurecr.io/si-orchestrator:v2-ccc' }) } } + $More; if ($null -ne $Status) { $q.status = $Status }; $e = [pscustomobject]@{ name = 'e9'; properties = [pscustomobject]$q }; @(Get-SIUpdaterRunningExecutionRefs -Jobs $jobs -Executions { $e }.GetNewClosure() -LoginServer 'acrsi.azurecr.io') }
+        foreach ($s in 'Running', 'Processing', 'Degraded', 'Unknown', 'SomethingNew', '', $null) { @(& $at $s).Count | Should -Be 1 -Because "status '$s'"; @(& $at $s @{ endTime = '2026-11-14T01:00:00Z' }).Count | Should -Be 1 -Because "status '$s' with an end time" }
+        foreach ($s in 'Succeeded', 'Failed', 'Stopped') { @(& $at $s).Count | Should -Be 0 -Because $s }
     }
     It 'WIRING: the short path asks for it only when every part read back healthy' {
         $u = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')

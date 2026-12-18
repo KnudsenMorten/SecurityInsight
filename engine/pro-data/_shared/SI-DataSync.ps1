@@ -82,7 +82,9 @@ function Test-SIDataLaServerSideFailure {
     <# PURE. Did Log Analytics fail on ITS OWN side ("Something went wrong processing your query on the server",
        "ExecuteRemoteSubQuery failure ... Unavailable" -- a PartialError / EngineError answer)? -ErrorRecord: an ErrorRecord, an
        exception or a text; its message, response body and error details are read. The pattern is SI-ErrorClass.ps1's
-       (Get-SIOwnWarningPatternsState), the one place it is written. #>
+       (Get-SIOwnWarningPatternsState), the one place it is written.
+       NOT an answer refused for its SIZE: Log Analytics says "Something went wrong ..." there too, beside
+       E_QUERY_RESULT_SET_TOO_LARGE -- asked again unchanged it is refused again, after every pause; only a smaller read helps. #>
     param([AllowNull()]$ErrorRecord)
     if ($null -eq $ErrorRecord) { return $false }
     if (-not (Get-Command -Name Get-SIOwnWarningPatternsState -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', '_shared', 'SI-ErrorClass.ps1')) }
@@ -90,7 +92,9 @@ function Test-SIDataLaServerSideFailure {
     $parts.Add([string]$(if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception.Message } elseif ($ErrorRecord -is [System.Exception]) { $ErrorRecord.Message } else { $ErrorRecord }))
     try { if ($ErrorRecord -is [System.Management.Automation.ErrorRecord] -and $ErrorRecord.ErrorDetails) { $parts.Add([string]$ErrorRecord.ErrorDetails.Message) } } catch { }
     try { if (Get-Command -Name Get-SIKqlErrorText -ErrorAction SilentlyContinue) { $parts.Add([string](Get-SIKqlErrorText -ErrorRecord $ErrorRecord)) } } catch { }
-    [bool](($parts -join ' | ') -match (Get-SIOwnWarningPatternsState).LogAnalyticsServerSide)
+    $all = $parts -join ' | '
+    if ($all -match (Get-SIOwnWarningPatternsState).LaAnswerTooLarge) { return $false }
+    [bool]($all -match (Get-SIOwnWarningPatternsState).LogAnalyticsServerSide)
 }
 
 function Invoke-SIDataLaReadRetry {
@@ -305,9 +309,11 @@ function Invoke-SIDataSyncCore {
     }
 
     # A table that does not exist yet reads as $null (said once); every other failure is rethrown.
+    # ($syncLaRead, not $Query: called from inside a function with a -Query of its own -- the page reader -- it would find that one)
+    $syncLaRead = $Query
     $readOrSkip = {
         param([string]$kql, [string]$table)
-        try { , @(& $Query $kql) }
+        try { , @(& $syncLaRead $kql) }
         catch {
             if (Test-SIKqlTableMissing -ErrorRecord $_ -TableName $table) { & $warn ("{0} does not exist in this workspace yet -- skipped." -f $table); return $null }
             throw
@@ -465,6 +471,8 @@ function Invoke-SIDataSyncCore {
     $adopt = @(@(& $Invoke (Get-SIDataRaPendingSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] -and $null -ne $_['CollectionId'] } | ForEach-Object {
         [pscustomobject]@{ CollectionId = [int]$_['CollectionId']; CollectionTime = (ConvertTo-SIDataUtc $_['CollectionTime']); RaPartialReason = $(if ($_['RaPartialReason'] -is [System.DBNull]) { '' } else { [string]$_['RaPartialReason'] })
                            SolutionVersion = $(if ($_['SolutionVersion'] -is [System.DBNull]) { '' } else { [string]$_['SolutionVersion'] }) } })
+    # an install that never showed data: ONE waiting collection is completed, the best one (Select-SIDataFirstCollection)
+    if ($adopt.Count) { $first = Select-SIDataFirstCollection -Adopt $adopt -Invoke $Invoke -Log $Log; $adopt = @($first.Adopt); $result['NotFirst'] = @($first.Skipped) }
     if ($adopt.Count) { & $info ("risk analysis: {0} collection(s) Risk Analysis wrote itself are completed here (not read from Log Analytics)" -f $adopt.Count) }
     $result['Adopted'] = @()
 
@@ -481,21 +489,27 @@ function Invoke-SIDataSyncCore {
             # collection). The data-quality step takes these counts (.HeldSources) instead of reading Log Analytics again.
             # A table that does not exist is left out (as before: the data-quality step reads a missing source as nothing).
             $heldSources = [ordered]@{}
+            # every table of identities below is read whole or not at all, in parts when one answer cannot carry it
+            # (Read-SIDataWhole), and all of them in ONE window: its end is fixed here
+            $idWindowEnd = [datetime]::UtcNow
+            $profiledRows = @{}   # table -> its rows in that window: the evidence and the tags read the same assets
             foreach ($pair in @(@('endpoint', 'SI_Endpoint_Profile_CL'), @('identity', 'SI_Identity_Profile_CL'), @('azure', 'SI_Azure_Profile_CL'), @('publicip', 'SI_PublicIP_Profile_CL'))) {
-                $rows = & $readOrSkip (Get-SIDataProfileKql -TableName $pair[1]) $pair[1]
-                $byTime = @{}; $timeOf = @{}; $nRows = [long]0
-                foreach ($r in @($rows)) { if ($r) { $profiles.Add([pscustomobject]@{ Kind = $pair[0]; SI_AssetId = [string]$r.SI_AssetId; SI_AssetName = [string]$r.SI_AssetName; Tier = $r.Tier; CollectionTime = $r.CollectionTime
-                    SI_TierSetBy = [string]$r.SI_TierSetBy; SI_TierReason = [string]$r.SI_TierReason; SI_TierClaims = [string]$r.SI_TierClaims })
-                    $nRows++; $tk = [string]$r.CollectionTime; if ($byTime.ContainsKey($tk)) { $byTime[$tk]++ } else { $byTime[$tk] = [long]1; $timeOf[$tk] = $r.CollectionTime } } }
-                if ($null -ne $rows) {
+                $idKind = $pair[0]; $byTime = @{}; $timeOf = @{}
+                $idRead = Read-SIDataWhole -ReadOrSkip $readOrSkip -Table $pair[1] -Kql (Get-SIDataProfileKql -TableName $pair[1] -WindowEnd $idWindowEnd) -What 'the asset profiles' -Log $Log -OnRows {
+                  param($idRows)
+                  foreach ($r in $idRows) { if ($r) { $pr = [SIDataProfile]::new(); $pr.Kind = $idKind; $pr.SI_AssetId = [string]$r.SI_AssetId; $pr.SI_AssetName = [string]$r.SI_AssetName; $pr.Tier = $r.Tier; $pr.CollectionTime = $r.CollectionTime
+                    $pr.SI_TierSetBy = [string]::Intern([string]$r.SI_TierSetBy); $pr.SI_TierReason = [string]$r.SI_TierReason; $pr.SI_TierClaims = [string]$r.SI_TierClaims; $profiles.Add($pr)
+                    $tk = [string]$r.CollectionTime; if ($byTime.ContainsKey($tk)) { $byTime[$tk]++ } else { $byTime[$tk] = [long]1; $timeOf[$tk] = $r.CollectionTime } } }
+                }
+                if ($idRead.Exists) {
+                    $profiledRows[$pair[1]] = [long]$idRead.Rows
                     $newest = $null; $atNewest = [long]0
                     foreach ($tk in @($byTime.Keys)) { $t = $null; try { $t = ConvertTo-SIDataUtc $timeOf[$tk] } catch { $t = $null }; if ($null -eq $t) { continue }; if ($null -eq $newest -or $t -gt $newest) { $newest = $t; $atNewest = [long]$byTime[$tk] } elseif ($t -eq $newest) { $atNewest += [long]$byTime[$tk] } }
-                    $heldSources[$pair[0]] = [pscustomobject]@{ Source = $pair[0]; Rows = $nRows; Newest = $newest; Assets = $atNewest }
+                    $heldSources[$pair[0]] = [pscustomobject]@{ Source = $pair[0]; Rows = [long]$idRead.Rows; Newest = $newest; Assets = $atNewest }
                 }
             }
             $result['HeldSources'] = $heldSources
-            $mapRows = & $readOrSkip (Get-SIDataObjectMapKql) 'SI_ObjectMap_CL'
-            $index = New-SIDataIdentityIndex -MapRows @($mapRows)
+            $index = Read-SIDataIdentityIndex -ReadOrSkip $readOrSkip -WindowEnd $idWindowEnd -Log $Log
             # #297/#298: an asset id that is only an IDENTIFIER of one asset (an Entra or Defender device id) is that asset
             $owners = New-SIDataIdentifierOwners -Index $index -Profiles $profiles.ToArray()
             # #408: the full asset metadata (SI_AssetProperties_CL) is NOT folded into sidata.Asset.PropertiesJson any more --
@@ -513,7 +527,7 @@ function Invoke-SIDataSyncCore {
             $evidenceReady = $false; $evidenceProfiles = @{}
             if (Get-Command -Name Get-SIDataEvidenceSchemaCheckSql -ErrorAction SilentlyContinue) {
                 $evidenceReady = ([int](& $Invoke (Get-SIDataEvidenceSchemaCheckSql) @{} 'scalar')) -eq 1
-                if ($evidenceReady) { $evidenceProfiles = Read-SIDataEvidenceProfiles -ReadOrSkip $readOrSkip }
+                if ($evidenceReady) { $evidenceProfiles = Read-SIDataEvidenceProfiles -ReadOrSkip $readOrSkip -WindowEnd $idWindowEnd -KnownRows $profiledRows -Log $Log }
                 else { & $warn 'correlation : the database does not have the correlation evidence tables yet -- run setup\Initialize-SIDataSql.ps1 again to add them; the asset page''s evidence and the correlation quality report stay empty until then.' }
             }
 
@@ -547,11 +561,13 @@ function Invoke-SIDataSyncCore {
                 $result['Adopted'] += $one
                 Clear-SIDataMemory
             }
+            # nothing below reads these: their memory is free before the tags of every asset are read
+            $evidenceProfiles = $null; $profiles = $null; $profileRows = $null; $owners = $null; $assetOfId = $null; Clear-SIDataMemory
             # ---- 4c (a). the CIs' platform tags and groupings (current state), for the responsibility policy --------
-            if (Get-Command -Name Read-SIDataAssetTagRows -ErrorAction SilentlyContinue) {
-                $tagRows = Read-SIDataAssetTagRows -ReadOrSkip $readOrSkip
+            if (Get-Command -Name Read-SIDataAssetTagSet -ErrorAction SilentlyContinue) {
+                $tagSet = Read-SIDataAssetTagSet -ReadOrSkip $readOrSkip -Index $index -WindowEnd $idWindowEnd -KnownRows $profiledRows -Log $Log
                 $newest = (@(@($todo) + @($adopt) | Sort-Object CollectionTime) | Select-Object -Last 1).CollectionTime
-                $tagItems = Get-SIDataAssetTagItems -Rows $tagRows -Index $index -SeenAt $newest
+                $tagItems = Get-SIDataAssetTagItems -Into $tagSet -SeenAt $newest
                 $result.Tags = Write-SIDataAssetTags -Invoke $Invoke -Items $tagItems -ChunkChars ([ref]$chunk)
                 if ($result.Tags -lt 0) { & $warn 'tags        : the database does not have the asset tag table yet -- run setup\Initialize-SIDataSql.ps1 again to add it.' }
                 else { & $ok ("tags        : the platform tags of {0} CI(s) stored" -f $result.Tags) }
@@ -1012,7 +1028,7 @@ function Invoke-SIDataSyncCore {
     if (Get-Command -Name Invoke-SIDataAssetMetadataSync -ErrorAction SilentlyContinue) {
         $amMode = 'security'; if ($Settings.PSObject.Properties['AssetPropertiesMode'] -and [string]$Settings.AssetPropertiesMode) { $amMode = [string]$Settings.AssetPropertiesMode }
         $amDays = 3; if ($Settings.PSObject.Properties['AssetPropertiesRetentionDays'] -and [int]$Settings.AssetPropertiesRetentionDays -ge 1) { $amDays = [int]$Settings.AssetPropertiesRetentionDays }
-        $amRead = { New-SIDataIdentityIndex -MapRows @(& $readOrSkip (Get-SIDataObjectMapKql) 'SI_ObjectMap_CL') }
+        $amRead = { Read-SIDataIdentityIndex -ReadOrSkip $readOrSkip -Log $Log }
         try {
             $result['AssetMetadata'] = Invoke-SIDataAssetMetadataSync -Query $Query -Invoke $Invoke -ReadOrSkip $readOrSkip -Mode $amMode -Index $index -ReadIndex $amRead `
                 -LookbackDays ([Math]::Max($lookback, $amDays) + 1) -RetentionDays $amDays -Now $Now -DryRun:$DryRun -Log $Log
@@ -1776,10 +1792,15 @@ function Read-SIDataPages {
           * -OnRows returns the measured size of the page it stored (characters). A page more than twice -TargetChars
             cuts every page still to read by the measured factor: the size of a page follows what was measured, not a
             fixed number (working rule 5).
+          * -TooLargeText { param($Held, $OneKey, $Why, $CountRow) text }: the words of "cannot be cut" (none = the page's own).
+            -MaxRefusedInRow: so many pages refused one after the other with none read between them stop the read -- smaller
+            pages do not help there (0 = no such stop).
         Returns @{ Pages; Rows; Cuts }. Any other failure throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Query, [Parameter(Mandatory)][scriptblock]$KqlOf, [long]$Pages = 1,
-          [Parameter(Mandatory)][scriptblock]$OnRows, [long]$TargetChars = 16MB, [string]$What = 'rows', [scriptblock]$Log)
+          [Parameter(Mandatory)][scriptblock]$OnRows, [long]$TargetChars = 16MB, [string]$What = 'rows', [scriptblock]$Log,
+          [scriptblock]$TooLargeText, [int]$MaxRefusedInRow = 0)
+    $refusedInRow = 0
     if ($Pages -lt 1) { $Pages = 1 }
     $pageQueue = New-Object 'System.Collections.Generic.Queue[object]'
     for ($pageNo = [long]0; $pageNo -lt $Pages; $pageNo++) { $pageQueue.Enqueue([pscustomobject]@{ Cuts = @([pscustomobject]@{ Parts = $Pages; Part = $pageNo }) }) }
@@ -1805,7 +1826,9 @@ function Read-SIDataPages {
                 $oneKey = ([string]$countRow.OneKey) -match '^(?i:true|1)$'
             }
             if ($held -eq 0) { continue }   # nothing in this page: nothing to read
-            if ($held -eq 1 -or ($held -gt 1 -and $oneKey) -or @($page.Cuts).Count -gt 64) {
+            $refusedInRow++
+            if ($held -eq 1 -or ($held -gt 1 -and $oneKey) -or @($page.Cuts).Count -gt 64 -or ($MaxRefusedInRow -gt 0 -and $refusedInRow -ge $MaxRefusedInRow)) {
+                if ($TooLargeText) { throw ([string](& $TooLargeText $held ($held -eq 1 -or $oneKey) $tooLarge $countRow)) }
                 throw ("{0}: one row is {1} -- it cannot be read, so nothing of this load is shown." -f $What, $tooLarge)
             }
             foreach ($half in 0, 1) { $pageQueue.Enqueue([pscustomobject]@{ Cuts = @($page.Cuts) + @([pscustomobject]@{ Parts = [long]2; Part = [long]$half }) }) }
@@ -1813,6 +1836,7 @@ function Read-SIDataPages {
             if ($Log) { & $Log 'INFO' ("  {0}: a part was {1} -- it is read again in two smaller parts" -f $What, $tooLarge) }
             continue
         }
+        $refusedInRow = 0
         $pageCount = $pageRows.Count
         $pageChars = 0L
         $stored = @(& $OnRows $pageRows)
@@ -1832,6 +1856,113 @@ function Read-SIDataPages {
         }
     }
     [pscustomobject]@{ Pages = $pagesRead; Rows = $rowsRead; Cuts = $cutsMade }
+}
+
+function Read-SIDataWhole {
+    <#
+        ONE result read WHOLE OR NOT AT ALL, however large: the asset map, the profile rows, the evidence and the tags of every
+        asset (one or more rows per SI_AssetId). One Log Analytics answer carries at most 64,000,000 bytes and 500,000 rows; a
+        large install's map is over both (about 605,000 rows), and the data sync stopped there on every run.
+          1. MEASURED first: the rows and the size of the result, and the snapshot it is read at (-PinLet), one small answer. Well
+             under both limits: ONE read, the query as it is. Else it is read in planned parts. -KnownRows: the count a read of the
+             same assets in the same window gave already; while that is small nothing is measured.
+          2. A PART is the query's own RESULT filtered on a hash of its asset id (tolower: two spellings of one id stay
+             together). `distinct` and `arg_max ... by SI_AssetId` are therefore done before the filter, by the same query. And
+             they stay right across parts: the hash is a function of a column of the row, so two equal rows always fall in the
+             same part -- no row is in two parts, none is in no part.
+             A part that is refused for its size is cut in two, alone (Read-SIDataPages) -- never asked again as it was.
+          3. WHOLE: the rows of the parts together must be exactly the rows counted, and no asset may be in two parts. A row that
+             reached Log Analytics between the count and the last part makes the two differ: then the same window is counted once
+             more. The window only ever gains rows and the parts do not overlap, so parts that together hold exactly the later
+             count hold exactly those rows. Anything else THROWS: what was handed to -OnRows is not the result.
+        -OnRows { param($Rows) } gets each part's rows as it is read; nothing of a part is kept here. The caller uses what it built
+        only when this call returned. The order of the rows is not defined (it is not in one answer either), but the rows of one
+        asset always come in one part.
+        -ReadOrSkip { param($kql, $table) }: the reader; $null = the table does not exist. Returns @{ Exists; Rows; Parts }.
+        Its variables start with wr: the blocks it calls find their own names through this function's scope.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$ReadOrSkip, [Parameter(Mandatory)][string]$Kql, [Parameter(Mandatory)][string]$Table,
+          [Parameter(Mandatory)][scriptblock]$OnRows, [string]$PinLet = '', [long]$KnownRows = -1, [string]$What = 'the rows', [scriptblock]$Log)
+    if (-not (Get-Command -Name Get-SILaPartFilter -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', '_shared', 'SI-LaParts.ps1')) }
+    $wrSkip = $ReadOrSkip; $wrTable = $Table; $wrOnRows = $OnRows; $wrName = ('{0} ({1})' -f $What, $Table)
+    $wr = @{ Kql = $Kql; Missing = $false; Rows = 0L; Parts = 0L; Count = $KnownRows; Bytes = -1.0; Pinned = (-not $PinLet); Seen = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)) }
+    $wrInv = [Globalization.CultureInfo]::InvariantCulture
+    $wrRead = { param([string]$wrK) $wrA = & $wrSkip $wrK $wrTable; if ($null -eq $wrA) { $wr.Missing = $true } else { $wrA } }
+    # one answer's own limits; a read near them (80 %) is planned in parts. The data's size is the service's estimate, the answer is
+    # JSON: 2.5 times the data at most (Get-SILaPartPlan) -- so a planned part's answer is at most half of what one may carry
+    $wrRowLimit = 500000L; if (Get-Command -Name Get-SILaServiceRowLimit -ErrorAction SilentlyContinue) { $wrRowLimit = [long](Get-SILaServiceRowLimit) }
+    $wrByteLimit = 64000000L
+    $wrPages = 1L
+    if ($KnownRows -lt 0 -or $KnownRows -gt 20000) {
+        $wrM = Get-SILaMeasured -Read $wrRead -Query $wr.Kql -PinLet $PinLet
+        if ($wr.Missing) { return [pscustomobject]@{ Exists = $false; Rows = 0L; Parts = 0L } }
+        if ($wrM.Rows -ge 0) { $wr.Count = [long]$wrM.Rows; $wr.Bytes = [double]$wrM.Bytes }
+        if ($PinLet -and (Test-SILaPinValue $wrM.Pin)) { $wr.Kql = Set-SILaPinnedLet -Query $wr.Kql -Name $PinLet -Value $wrM.Pin; $wr.Pinned = $true }
+        if ($wrM.Rows -gt (0.8 * $wrRowLimit) -or ($wrM.Bytes * 2.5) -gt (0.8 * $wrByteLimit)) {
+            $wrPages = Get-SILaPartPlan -Rows $wrM.Rows -Bytes $wrM.Bytes -TargetBytes ($wrByteLimit / 2)
+            if ($Log) { & $Log 'INFO' ([string]::Format($wrInv, '  {0}: {1:N0} row(s), about {2:N0} MB -- more than one Log Analytics answer carries safely, read in {3} parts', $wrName, $wrM.Rows, ($wrM.Bytes / 1e6), $wrPages)) }
+        }
+    }
+    $wrKqlOf = {
+        param($wrCuts, $wrCountOnly)
+        $wrQ = Get-SILaPartQuery -Query $wr.Kql -Filter (Get-SILaPartFilter -Cuts @($wrCuts) -Key 'tolower(SI_AssetId)')
+        if ($wrCountOnly) { $wrQ = Get-SILaPartQuery -Query $wrQ -Filter "| summarize PageRows = count(), KeyMin = min(tolower(SI_AssetId)), KeyMax = max(tolower(SI_AssetId))`n| project PageRows, OneKey = (KeyMin == KeyMax), KeyMin" }
+        $wrQ
+    }
+    $wrOnPart = {
+        param($wrRows)
+        $wrKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($wrR in $wrRows) {
+            if ($null -eq $wrR) { continue }
+            $wrId = [string]$wrR.SI_AssetId
+            if ($wrKeys.Add($wrId) -and $wrId -and $wr.Seen.Contains($wrId)) { throw ('{0}: the rows of one asset came in two parts -- the read is not whole and nothing of it is used' -f $wrName) }
+            $wr.Rows++
+        }
+        $wr.Seen.UnionWith($wrKeys); $wr.Parts++
+        $null = & $wrOnRows $wrRows
+        0L
+    }
+    $wrTooLarge = {
+        param([long]$wrHeld, [bool]$wrOne, [string]$wrWhy, $wrCount)
+        # WHICH asset: in this job's own log only -- the error's text goes to support (si-la-1702), and names no asset
+        if ($wrOne -and $Log -and $wrCount -and $wrCount.PSObject.Properties['KeyMin']) { & $Log 'WARN' ([string]::Format($wrInv, '  {0}: the asset whose {1:N0} row(s) do not fit in one answer is {2}', $wrName, $wrHeld, $wrCount.KeyMin)) }
+        $wrSize = 'its size is not known'
+        if ($wr.Count -ge 0) { $wrSize = [string]::Format($wrInv, 'it holds {0:N0} row(s){1}', $wr.Count, $(if ($wr.Bytes -ge 0) { [string]::Format($wrInv, ', about {0:N0} MB', ($wr.Bytes / 1e6)) } else { '' })) }
+        # (the words of one asset are recognised: Get-SIOwnWarningPatternsState, OneAssetTooLarge)
+        $wrPart = if ($wrOne) { 'one asset has more rows than one answer of Log Analytics can hold' } else { 'a part that was made smaller again and again does not fit' }
+        [string]::Format($wrInv, '{0} cannot be read: {1} ({2:N0} row(s), {3}). {4}; planned in {5} part(s), {6} read. One Log Analytics answer carries at most {7:N0} rows and {8:N0} bytes. The read is not whole and nothing of it is used.',
+            $wrName, $wrPart, $wrHeld, $wrWhy, $wrSize, $wrPages, $wr.Parts, $wrRowLimit, $wrByteLimit)
+    }
+    $wrDone = Read-SIDataPages -Query $wrRead -KqlOf $wrKqlOf -Pages $wrPages -OnRows $wrOnPart -What $wrName -Log $Log -TooLargeText $wrTooLarge -MaxRefusedInRow ([int](3 * $wrPages + 16))
+    if ($wr.Missing) {
+        if ($wr.Rows -gt 0 -or $wr.Count -gt 0) { throw ('{0}: the table answered at first and was not found in a later part -- the read is not whole and nothing of it is used' -f $wrName) }
+        return [pscustomobject]@{ Exists = $false; Rows = 0L; Parts = 0L }
+    }
+    # one answer, not cut: whole, as it always was. Parts: whole only when proven (3. above)
+    if ($wrPages -gt 1 -or $wrDone.Cuts -gt 0) {
+        if (-not $wr.Pinned) { throw ('{0}: it was read in parts, but the snapshot it is read at could not be fixed first -- parts of two snapshots are not one result, and nothing of it is used' -f $wrName) }
+        if ($wr.Rows -ne $wr.Count) {
+            $wrM = Get-SILaMeasured -Read $wrRead -Query $wr.Kql
+            if ($wr.Rows -ne [long]$wrM.Rows) {
+                throw ([string]::Format($wrInv, '{0}: {1:N0} row(s) were read in {2} part(s), but Log Analytics holds {3} -- the read is not whole and nothing of it is used', $wrName, $wr.Rows, $wr.Parts,
+                    $(if ($wrM.Rows -ge 0) { [string]::Format($wrInv, '{0:N0}', $wrM.Rows) } elseif ($wr.Count -ge 0) { [string]::Format($wrInv, '{0:N0} (counted before; not countable after)', $wr.Count) } else { 'a number that could not be counted' })))
+            }
+        }
+        if ($Log) { & $Log 'INFO' ([string]::Format($wrInv, '  {0}: read whole in {1} part(s), {2:N0} row(s), as counted', $wrName, $wr.Parts, $wr.Rows)) }
+    }
+    [pscustomobject]@{ Exists = $true; Rows = $wr.Rows; Parts = $wr.Parts }
+}
+
+function Read-SIDataIdentityIndex {
+    <# The newest asset map as the identity index (New-SIDataIdentityIndex), built part by part: no more than one part's rows are
+       held beside it. A map that does not exist yet = an empty index; a map that cannot be read whole throws. #>
+    param([Parameter(Mandatory)][scriptblock]$ReadOrSkip, [datetime]$WindowEnd = [datetime]::UtcNow, [scriptblock]$Log)
+    $mapIndex = @{}
+    $null = Read-SIDataWhole -ReadOrSkip $ReadOrSkip -Table 'SI_ObjectMap_CL' -Kql (Get-SIDataObjectMapKql -WindowEnd $WindowEnd) -PinLet 'snap' -What 'the correlation map' -Log $Log -OnRows {
+        param($mapPart)
+        $null = New-SIDataIdentityIndex -MapRows $mapPart -Into $mapIndex
+    }
+    $mapIndex
 }
 
 function Invoke-SIDataLoadRecommendations {
@@ -2443,6 +2574,79 @@ ELSE EXEC sp_executesql N'SELECT CollectionId, CollectionTime, RaPartialReason, 
 '@
 }
 
+function Get-SIDataFirstCollectionSql {
+    <#
+        READS ONLY. What Select-SIDataFirstCollection judges by: one row per live Detailed collection Risk Analysis wrote that is
+        waiting for the data sync or is complete -- Shown (1 = this install has shown data: a collection was ever ready, or a run
+        ever published; a complete collection the retention removed was ready), Waiting, Trusted (0 = recorded not trusted),
+        Verdicts (its reports with a verdict -- Risk Analysis writes one for every report switched on), NotComplete.
+        No rows on a database without one of the columns or tables: nothing is judged.
+    #>
+    @"
+SET NOCOUNT ON;
+IF COL_LENGTH('sidata.Collection', 'RaCompletedAt') IS NULL OR COL_LENGTH('sidata.Collection', 'RetiredAt') IS NULL OR COL_LENGTH('sidata.Collection', 'ViewsReadyAt') IS NULL
+   OR OBJECT_ID('sidata.RaReportStatus') IS NULL OR OBJECT_ID('sidata.PublishedRun') IS NULL OR OBJECT_ID('sidata.CollectionTrust') IS NULL
+BEGIN SELECT TOP (0) CAST(0 AS int) AS CollectionId; RETURN; END
+EXEC sp_executesql N'
+DECLARE @shown int = CASE WHEN EXISTS (SELECT 1 FROM sidata.PublishedRun WHERE Name = N''current'' AND DetailedCollectionId IS NOT NULL)
+    OR EXISTS (SELECT 1 FROM sidata.Collection WHERE Kind = N''Detailed'' AND (ViewsReadyAt IS NOT NULL OR (Status = N''Complete'' AND RetiredAt IS NOT NULL))) THEN 1 ELSE 0 END;
+SELECT c.CollectionId, c.CollectionTime, @shown AS Shown, CASE WHEN c.Status = N''Loading'' THEN 1 ELSE 0 END AS Waiting,
+       CASE WHEN EXISTS (SELECT 1 FROM sidata.CollectionTrust AS t WHERE t.CollectionTime = c.CollectionTime AND t.Grain = N''Detailed'' AND t.Trusted = 0) THEN 0 ELSE 1 END AS Trusted,
+       (SELECT COUNT(*) FROM sidata.RaReportStatus AS s WHERE s.CollectionTime = c.CollectionTime AND s.Grain = N''Detailed'') AS Verdicts,
+       (SELECT COUNT(*) FROM sidata.RaReportStatus AS s WHERE s.CollectionTime = c.CollectionTime AND s.Grain = N''Detailed'' AND s.State = N''NotComplete'') AS NotComplete
+FROM sidata.Collection AS c
+WHERE c.Kind = N''Detailed'' AND c.RetiredAt IS NULL AND (c.Status = N''Complete'' OR (c.Status = N''Loading'' AND c.Source = N''risk-analysis'' AND c.RaCompletedAt IS NOT NULL))
+ORDER BY c.CollectionTime;';
+"@
+}
+
+function Select-SIDataFirstCollection {
+    <#
+        THE FIRST DATA A NEW INSTALL SHOWS IS ITS BEST. While nothing is published, the web app shows the newest complete collection:
+        with several waiting (the data sync failed for days) each would be completed, oldest first, and shown in turn -- also one
+        whose run could not finish many reports. So ONLY at an install that never showed data (Shown = 0), ONE is completed: the one
+        with the fewest reports that are not complete, the newest of equals; one without verdicts comes after any with them, one
+        recorded not trusted is never it. A collection an earlier data sync completed but did not get ready is judged with them: when
+        that is the best, none of the waiting ones is taken. The others stay as they are -- the retention sets the older ones aside
+        once the chosen one is complete, and the next data sync takes a newer one (its reports that are not complete then show
+        the chosen one's rows, Invoke-SIDataCarryReports).
+        Every other install, a question that cannot be answered, and no collection that can be judged: -Adopt unchanged.
+        Returns @{ Adopt; Skipped = @(@{ CollectionId; CollectionTime; Why }) }. Never throws.
+    #>
+    param([AllowEmptyCollection()][object[]]$Adopt = @(), [Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log)
+    if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Host ('[{0}] {1}' -f $level, $msg) } }
+    $same = [pscustomobject]@{ Adopt = @($Adopt); Skipped = @() }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    try {
+        $rows = @(@(& $Invoke (Get-SIDataFirstCollectionSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] -and $null -ne $_['CollectionId'] -and $null -ne $_['Shown'] })
+        if ($rows.Count -eq 0 -or [int]$rows[0]['Shown'] -ne 0) { return $same }
+        $usable = @($rows | Where-Object { [int]$_['Trusted'] -eq 1 -and [int]$_['Verdicts'] -gt 0 })
+        if ($usable.Count -eq 0) {
+            if (@($Adopt).Count -gt 1) { & $Log 'INFO' ('risk analysis: this install has not shown data yet and {0} collections wait, but none of them can be judged (no report verdicts, or not trusted) -- they are completed in their order' -f @($Adopt).Count) }
+            return $same
+        }
+        $best = @($usable | Sort-Object { [int]$_['NotComplete'] }, @{ Expression = { [datetime]$_['CollectionTime'] }; Descending = $true })[0]
+        $bestId = [int]$best['CollectionId']
+        $bestText = [string]::Format($inv, '{0:yyyy-MM-dd HH:mm} UTC ({1} of {2} report(s) not complete)', [datetime]$best['CollectionTime'], [int]$best['NotComplete'], [int]$best['Verdicts'])
+        $byId = @{}; foreach ($r in $rows) { $byId[[int]$r['CollectionId']] = $r }
+        $take = @($Adopt | Where-Object { [int]$_.CollectionId -eq $bestId }); $skipped = New-Object System.Collections.Generic.List[object]
+        foreach ($a in @($Adopt | Where-Object { [int]$_.CollectionId -ne $bestId })) {
+            $r = $byId[[int]$a.CollectionId]
+            $why = if ($null -eq $r) { 'it could not be judged' } elseif ([int]$r['Trusted'] -ne 1) { 'it is recorded not trusted' } elseif ([int]$r['Verdicts'] -eq 0) { 'it has no report verdicts' }
+                   elseif ([int]$r['NotComplete'] -gt [int]$best['NotComplete']) { '{0} of {1} report(s) not complete' -f [int]$r['NotComplete'], [int]$r['Verdicts'] } else { 'as complete, but older' }
+            $skipped.Add([pscustomobject]@{ CollectionId = [int]$a.CollectionId; CollectionTime = $a.CollectionTime; Why = $why })
+        }
+        if ($skipped.Count) {
+            & $Log 'WARN' ([string]::Format($inv, 'risk analysis: this install has not shown data yet, so it starts with its best collection, {0}{1}; not completed this run: {2}', $bestText, $(if ($take.Count) { '' } else { ' -- completed before, not ready yet' }),
+                ((@($skipped | ForEach-Object { [string]::Format($inv, '{0:yyyy-MM-dd HH:mm} ({1})', $_.CollectionTime, $_.Why) })) -join '; ')))
+        }
+        [pscustomobject]@{ Adopt = $take; Skipped = $skipped.ToArray() }
+    } catch {
+        & $Log 'WARN' ('risk analysis: whether this install has shown data yet could not be read ({0}) -- the waiting collections are completed in their order' -f $_.Exception.Message)
+        $same
+    }
+}
+
 function Get-SIDataRaAssetsSql {
     <# The assets of one Risk Analysis collection's findings: the asset id Risk Analysis wrote, a name, the tier the rows tell about the ASSET. #>
     'SELECT RaAssetId, MIN(AssetName) AS AssetName, MIN(RaAssetTier) AS Tier, MIN(SecurityDomain) AS SecurityDomain FROM sidata.Finding WHERE CollectionId = CONVERT(int, @CollectionId) AND RaAssetId IS NOT NULL GROUP BY RaAssetId;'
@@ -2539,6 +2743,25 @@ function New-SIDataDeferredLoad {
                        Deferred = $(if ($Why) { $Why } else { 'a paused index build' }) }
 }
 
+# one small object per asset (SI-DataModel.ps1, SIDataIdentity: why)
+class SIDataProfile { [string]$Kind; [string]$SI_AssetId; [string]$SI_AssetName; [object]$Tier; [object]$CollectionTime; [string]$SI_TierSetBy; [string]$SI_TierReason; [string]$SI_TierClaims }
+class SIDataFindingAsset { [string]$SI_AssetId; [string]$AssetName; [object]$Tier; [string]$SecurityDomain }
+
+function Write-SIDataCiIdentifiers {
+    <# The identifiers of one load's CIs (-Set: Build-SIDataAssets -NoIdentifiers), built and written -BatchCis CIs at a time: the
+       same rows in the same order as one list of them all, which is never held. Returns the identifiers too long to store. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$Set, [hashtable]$Index = @{}, [ref]$ChunkChars, [int]$BatchCis = 2000)
+    $tooLong = 0
+    for ($at = 0; $at -lt $Set.Assets.Count; $at += $BatchCis) {
+        $part = Get-SIDataCiIdentifiers -Assets $Set.Assets[$at..([Math]::Min($at + $BatchCis, $Set.Assets.Count) - 1)] -Members $Set.Members -Index $Index
+        $tooLong += $part.Skipped
+        [void](Write-SIDataJsonRowsFrom -Invoke $Invoke -Sql (Get-SIDataUpsertIdentifierSql) -Source $part.Rows -ChunkChars $ChunkChars -What 'asset identifiers' -Convert {
+            param($x) ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $x.AssetKey; IdentifierType = $x.IdentifierType
+            IdentifierValue = $x.IdentifierValue; SeenAt = $x.SeenAt }) })
+    }
+    $tooLong
+}
+
 function Invoke-SIDataAdoptRaCollection {
     <# One collection Risk Analysis wrote: the rest of its load (see above), then 'Complete'. Returns the shape Invoke-SIDataLoadCollection returns. #>
     param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)][scriptblock]$Query, [Parameter(Mandatory)][scriptblock]$Invoke,
@@ -2570,7 +2793,7 @@ function Invoke-SIDataAdoptRaCollection {
             $l = $aid.ToLowerInvariant()
             $nm = $(if ($null -eq $h['AssetName'] -or $h['AssetName'] -is [System.DBNull]) { '' } else { [string]$h['AssetName'] })
             $sd = $(if ($null -eq $h['SecurityDomain'] -or $h['SecurityDomain'] -is [System.DBNull]) { '' } else { [string]$h['SecurityDomain'] })
-            if (-not $byAsset.ContainsKey($l)) { $byAsset[$l] = [pscustomobject]@{ SI_AssetId = $aid; AssetName = $nm; Tier = $tier; SecurityDomain = $sd } }
+            if (-not $byAsset.ContainsKey($l)) { $fa = [SIDataFindingAsset]::new(); $fa.SI_AssetId = $aid; $fa.AssetName = $nm; $fa.Tier = $tier; $fa.SecurityDomain = [string]::Intern($sd); $byAsset[$l] = $fa }
             elseif ($null -ne $tier -and ($null -eq $byAsset[$l].Tier -or $tier -lt $byAsset[$l].Tier)) { $byAsset[$l].Tier = $tier }
         }
     }
@@ -2582,16 +2805,14 @@ function Invoke-SIDataAdoptRaCollection {
     if ($resolved -gt 0) { & $Log 'INFO' ("  {0} asset id(s) Risk Analysis wrote are another asset's identifier -- their findings are kept on that asset" -f $resolved) }
     # ---- the CIs ------------------------------------------------------------------------------------------------
     & $part 'the CIs'
-    $set = Build-SIDataAssets -Profiles $Profiles -FindingAssets @($byAsset.Values) -Index $Index -Properties $Properties -SeenAt $Item.CollectionTime
+    $set = Build-SIDataAssets -Profiles $Profiles -FindingAssets @($byAsset.Values) -Index $Index -Properties $Properties -SeenAt $Item.CollectionTime -NoIdentifiers
     $kindCoverage = Get-SIDataKindCoverage -FindingAssets @($byAsset.Values) -Set $set
     foreach ($dk in @($kindCoverage.Dropped)) { & $Log 'WARN' ("  {0}: findings on {1} {2} asset(s), but 0 CIs of kind {2} were stored -- the web app's '{2}' filter shows none of them" -f $tText, $kindCoverage.Implied[$dk], $dk) }
     # #1399 the CIs and their identifiers written in asset chunks (Write-SIDataJsonRowsFrom) -- the JSON of every asset is never held at once
     $nAssets = Write-SIDataJsonRowsFrom -Invoke $Invoke -Sql (Get-SIDataUpsertAssetSql) -Source @($set.Assets) -ChunkChars $ChunkChars -What 'assets' -Convert {
         param($x) ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $x.AssetKey; AssetName = $x.AssetName; AssetKind = $x.AssetKind
         AssetKinds = $x.AssetKinds; Tier = $x.Tier; KeySource = $x.KeySource; LastSeen = $x.LastSeen; PropertiesJson = $x.PropertiesJson }) }
-    [void](Write-SIDataJsonRowsFrom -Invoke $Invoke -Sql (Get-SIDataUpsertIdentifierSql) -Source @($set.Identifiers) -ChunkChars $ChunkChars -What 'asset identifiers' -Convert {
-        param($x) ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $x.AssetKey; IdentifierType = $x.IdentifierType
-        IdentifierValue = $x.IdentifierValue; SeenAt = $x.SeenAt }) })
+    $set.Skipped = Write-SIDataCiIdentifiers -Invoke $Invoke -Set $set -Index $Index -ChunkChars $ChunkChars
     $tierFilled = [int](& $Invoke (Get-SIDataFindingTierFromAssetSql) @{ CollectionId = $cid } 'scalar')
     if ($tierFilled -gt 0) { & $Log 'INFO' ("  {0} finding(s) without a tier took the tier of their asset" -f $tierFilled) }
     $evidence = $null
@@ -2751,7 +2972,7 @@ function Invoke-SIDataLoadCollection {
     }
 
     # ---- the CIs ------------------------------------------------------------------------------------------------
-    $set = Build-SIDataAssets -Profiles $Profiles -FindingAssets @($findingAssets.Values) -Index $Index -Properties $Properties -SeenAt $Item.CollectionTime
+    $set = Build-SIDataAssets -Profiles $Profiles -FindingAssets @($findingAssets.Values) -Index $Index -Properties $Properties -SeenAt $Item.CollectionTime -NoIdentifiers
     # #428: every asset kind the findings imply must arrive as CIs of that kind -- else the web app's kind filter shows 0
     $kindCoverage = Get-SIDataKindCoverage -FindingAssets @($findingAssets.Values) -Set $set
     foreach ($dk in @($kindCoverage.Dropped)) { & $Log 'WARN' ("  {0}: findings on {1} {2} asset(s), but 0 CIs of kind {2} were stored -- the web app's '{2}' filter shows none of them" -f $tText, $kindCoverage.Implied[$dk], $dk) }
@@ -2760,9 +2981,7 @@ function Invoke-SIDataLoadCollection {
     $nAssets = Write-SIDataJsonRowsFrom -Invoke $Invoke -Sql (Get-SIDataUpsertAssetSql) -Source @($set.Assets) -ChunkChars $ChunkChars -What 'assets' -Convert {
         param($x) ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $x.AssetKey; AssetName = $x.AssetName; AssetKind = $x.AssetKind
         AssetKinds = $x.AssetKinds; Tier = $x.Tier; KeySource = $x.KeySource; LastSeen = $x.LastSeen; PropertiesJson = $x.PropertiesJson }) }
-    [void](Write-SIDataJsonRowsFrom -Invoke $Invoke -Sql (Get-SIDataUpsertIdentifierSql) -Source @($set.Identifiers) -ChunkChars $ChunkChars -What 'asset identifiers' -Convert {
-        param($x) ConvertTo-SIDataJsonObject -Values ([ordered]@{ AssetKey = $x.AssetKey; IdentifierType = $x.IdentifierType
-        IdentifierValue = $x.IdentifierValue; SeenAt = $x.SeenAt }) })
+    $set.Skipped = Write-SIDataCiIdentifiers -Invoke $Invoke -Set $set -Index $Index -ChunkChars $ChunkChars
     if ($set.Skipped -gt 0) { & $Log 'WARN' ("  {0} identifier(s) are longer than 256 characters and were not stored" -f $set.Skipped) }
     # A finding without a tier on an asset that has one takes the asset's tier -- the pages never show a finding as
     # Unclassified while the Tier board shows its asset in a tier.

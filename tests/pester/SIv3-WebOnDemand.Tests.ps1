@@ -281,6 +281,7 @@ Describe 'WEBAPP-ONDEMAND-1 point 8: a wake only for a due item, at most once pe
             'engine/_shared/vendor/image-update/Invoke-SharedImageUpdate.ps1' = 'after an image roll only (vendored)'
             'container/updater/_shared/SI-UpdaterWebApp.ps1'                  = 'after a roll / a name move only (the updater: nightly at most)'
             'container/updater/_shared/SI-UpdaterImagePrune.ps1'              = 'the registry, not the web app (a next-page link)'
+            'setup/_shared/SI-AcrBuild.ps1'                                   = 'the registry, not the web app (a next-page link)'
             'setup/_shared/SI-BuiltInAuth.ps1'                                = 'the sign-in converge: once per update run / install'
             'setup/_shared/SI-BuiltInAuthStandard.ps1'                        = 'the MCP sign-in step: once per update run / install'
             'setup/Test-SIBuiltInAuthStandard.ps1'                            = 'a support script a person runs'

@@ -272,26 +272,8 @@ Describe 'one connect path: SI''s own REST client, with the Invardia support ses
         It 'engine/_shared/SI-AzSession.ps1 is gone' {
             Test-Path -LiteralPath (Join-Path $script:SIRoot 'engine\_shared\SI-AzSession.ps1') | Should -BeFalse
         }
-        It 'no shipped script calls a session command; the support session''s state is read in ONE file (SI-AzRest.ps1, Get-SISupportSession)' {
-            $files = @(foreach ($d in 'engine', 'launcher', 'container', 'auth', 'setup') { Get-ChildItem -LiteralPath (Join-Path $script:SIRoot $d) -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' } })
-            $files += @(Get-ChildItem -LiteralPath $script:SIRoot -File | Where-Object { $_.Extension -in '.ps1', '.psm1' })
-            $hits = @(foreach ($fi in $files) {
-                $ast = [System.Management.Automation.Language.Parser]::ParseFile($fi.FullName, [ref]$null, [ref]$null)
-                $calls = @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -in 'Get-AzAccessToken', 'Get-AzContext', 'Connect-AzAccount', 'Connect-MgGraph', 'Get-MgContext', 'Connect-InvardiaSupport', 'Get-SIAzSessionAuth', 'Get-SIAzSessionToken' }, $true))
-                $vars = @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.VariableExpressionAst] -and $args[0].VariablePath.UserPath -match '^(global:)?InvardiaSupportState$' }, $true))
-                if ($calls.Count -or ($vars.Count -and $fi.Name -ne 'SI-AzRest.ps1')) { $fi.FullName.Substring($script:SIRoot.Length + 1) }
-            })
-            $hits | Should -BeNullOrEmpty
-            # and in that file by NAME only, inside Get-SISupportSession (Get-Variable -Name InvardiaSupportState): one read
-            $azRest = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-AzRest.ps1'))
-            @([regex]::Matches($azRest, '-Name InvardiaSupportState\b')).Count | Should -Be 1
-            # the token source is used in exactly one place: SI-AzRest.ps1's Get-SISupportToken
-            $users = @(foreach ($fi in $files) {
-                $ast = [System.Management.Automation.Language.Parser]::ParseFile($fi.FullName, [ref]$null, [ref]$null)
-                if (@($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq 'Get-InvardiaSupportToken' }, $true)).Count) { $fi.Name }
-            })
-            $users | Should -Be @('SI-AzRest.ps1')
-        }
+        # that no shipped script calls a session command, and that the support session's state is read in one file only, is checked in
+        # SIv3-SetupLessons564.Tests.ps1 ('#548 GUARD'), over the same files as it was here
     }
 }
 

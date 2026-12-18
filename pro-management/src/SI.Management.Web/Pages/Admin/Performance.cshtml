@@ -21,6 +21,7 @@
     <p>A recommendation needs at least a day of measurements. The prices are approximate monthly list prices, before discounts (as of @prices.AsOf). An Admin can ask for another size here; SecurityInsight's updater makes the change -- this web app has no right to change Azure itself.</p>
 </details>
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
+@if (Model.Follow is { } follow) { <div class="notice @follow.Kind" role="@(follow.State == SI.Management.Web.Jobs.StartFollow.NotStarted ? "alert" : "status")" data-start-follow="@follow.State">@follow.Text</div> }
 
 @* ---------------------------------------------------------------- 1. the pipeline -------------------------------------------- *@
 <section class="card" aria-labelledby="h-runs" data-perf-runs>

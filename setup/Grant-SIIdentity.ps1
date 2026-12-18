@@ -98,6 +98,9 @@ param(
     # SI #1268: a CONTAINER install's resource group (default: -IdentityResourceGroup). When SecurityInsight's jobs (caj-si-*)
     # are there, the engine plan adds Container Apps Jobs Contributor on it (the daily flow starts the jobs), read back.
     [string]$JobsResourceGroup,
+    # ON PURPOSE ONLY: the engine's "Container Apps Jobs Contributor" on the whole resource group given again at an install where
+    # it was taken off. A normal run never gives it back.
+    [switch]$RestoreEngineGroupJobRight,
     [switch]$Apply
 )
 
@@ -212,12 +215,16 @@ $plan = if ($Tagging) {
     if ($jobsRg -and -not $OnlyAppPermissions) {
         $jobsList = @()
         try { $jobsList = @(Get-SIContainerAppJobList -ResourceGroupName $jobsRg -SubscriptionId $sub) } catch { Write-Host ('  the jobs of resource group {0} could not be read ({1}) -- Container Apps Jobs Contributor is not checked here' -f $jobsRg, (Get-SIGrantShortError $_)) -ForegroundColor Yellow }
-        @(Get-SIEngineJobsGrant -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $sub, $jobsRg) -Jobs $jobsList)
+        . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-EngineJobGrants.ps1'))
+        # RIGHTS-1 7b (owner decision 3ef43d9b): the resource-group-wide row is never put back where Invardia took it off --
+        # only -RestoreEngineGroupJobRight gives it on purpose (Get-SIEngineJobRgGrantDecision)
+        $rgArm = { param([string]$Method, [string]$Path, $Body) if ($Method -ne 'GET') { throw 'read only' }; Invoke-SIArm -Path $Path -AllowNotFound }
+        $rgGive = Get-SIEngineJobRgGrantDecision -Arm $rgArm -SubscriptionId $sub -ResourceGroup $jobsRg -Restore:$RestoreEngineGroupJobRight
+        if ($rgGive.Give) { @(Get-SIEngineJobsGrant -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $sub, $jobsRg) -Jobs $jobsList) }
+        else { Write-Host ('  the engine''s right on the resource group: {0}' -f $rgGive.Why) -ForegroundColor DarkGray }
         # #1672 (owner decision 3ef43d9b): the same right PER ENGINE-OWN JOB too (stable names, read back; never caj-si-updater,
-        # caj-si-support-query or a job that runs as another identity). The resource-group-wide row above stays until the
-        # owner's design for the updater / tagging starts is in -- Invardia's Support app removes it after the per-job read-back.
+        # caj-si-support-query or a job that runs as another identity).
         if ($principal -and @($jobsList).Count) {
-            . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-EngineJobGrants.ps1'))
             @((Get-SIEngineJobGrantPlan -Jobs $jobsList -PrincipalId ([string]$principal)).Rows)
         }
     }

@@ -10,9 +10,14 @@
     web-only release) keeps it as it is. The FIRST fingerprint an install records starts nothing: an install that never
     recorded one (every install before this) behaves exactly as before -- no stricter period is invented.
 
-    THE RULE -- every numbered damage brake (the limit a customer configures) is halved while the period lasts:
-    effective = max(1, floor(configured x 0.5)), never above the configured value (a limit of 1 stays 1; 0 = "no limit"
-    stays 0). Never lower than a limit a SuperAdmin approved for one run. The brakes (Resolve-SIGuardLimit at each one):
+    THE RULE (GUARD-STRICT v2, owner 2026-12-09: "Kill these guards that block my business") -- Strict WATCHES, it never
+    blocks: every numbered damage brake keeps the limit the customer CONFIGURED (no halving, no extra hold, no stop). What
+    Strict adds is a WARNING: a change that reaches half of a configured limit -- WarnAt = max(1, floor(configured x 0.5)),
+    never above the configured value; 0 = "no limit" warns at nothing -- while the period lasts is recorded as a guard event
+    with outcome 'warning' (Test-SIGuardStrictReach): one plain line (what moved, how much, against what limit, after which
+    release) and what to check. The run goes on and writes everything it would write in Normal; a warning never mails
+    (Test-SIGuardOutcomeMails) and opens no ticket. The 2026-10-14 halving is RETIRED. The brakes (Resolve-SIGuardLimit at
+    each one, Test-SIGuardStrictReach where the brake measured and did not trip):
       vuln.connector.close-ceiling       SI_VulnSync_MaxClosePercent, SI_VulnSync_MaxCloseAbsolute
       asset.properties.collection-change SI_AssetProperties_ChangeGuardPercent
       cmdb.handoff.mass-change           the hand-off connector's changeGuardPercent (default the same setting)
@@ -22,9 +27,9 @@
     THE PERIOD -- 24 hours from the time the updater recorded the changed fingerprint. A SuperAdmin may end it early with
     a reason (the web app, Operations > Guards (safety checks); audited guard.strict.end-early) -- cfg.InstallState 'GuardStrictEnd'.
 
-    A STRICT TRIP is a normal trip: it holds as always and mails when its check mails (a check the catalog marks "mail": "never" does not); its numbers say the limit is halved, worded calmly
-    ("stricter period after release X until <time>"), and its report to Invardia carries Strict, ConfiguredLimit and
-    EffectiveLimit. The identified heartbeat carries guardMode { mode, until, startedBy, version, endedEarlyAt, endedBy }.
+    A TRIP DURING STRICT is a normal trip at the CONFIGURED limit (Strict adds no hold and lowers no limit); its report to
+    Invardia carries Strict, ConfiguredLimit and EffectiveLimit (the same number). The identified heartbeat carries
+    guardMode { mode, until, startedBy, version, endedEarlyAt, endedBy }.
 
     NEVER THROWS where a job calls it: anything that cannot be read means Normal (the limits as configured -- as today).
     PS 5.1 and 7.
@@ -216,25 +221,24 @@ function ConvertTo-SIGuardModeWire {
 # =====================================================================================================================
 function Get-SIGuardStrictLimit {
     <#
-        PURE. One numbered limit while -Strict: effective = max(1, floor(-Configured x 0.5)), never above -Configured (a
-        limit of 1 stays 1; 0 or less = "no limit" stays as it is); never below -ApprovedForRun (a limit a SuperAdmin
-        approved for one run). Not strict = the configured value. Returns @{ Configured; Effective; Halved; Text }.
+        PURE. One numbered limit (GUARD-STRICT v2): the EFFECTIVE limit is ALWAYS the configured one -- Strict never halves
+        it. While -Strict, WarnAt = max(1, floor(-Configured x 0.5)), never above -Configured (0 or less = "no limit" warns
+        at nothing: $null); not strict = no WarnAt. -ApprovedForRun is accepted and changes nothing (there is no lowered
+        limit left to raise). Returns @{ Configured; Effective; Halved ($false, always); WarnAt; Text ('') }.
     #>
     param([AllowNull()]$Configured, [bool]$Strict, [AllowNull()]$ApprovedForRun)
     $c = 0.0
     $ok = ($null -ne $Configured) -and [double]::TryParse(("$Configured").Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$c) -and -not [double]::IsNaN($c) -and -not [double]::IsInfinity($c)
-    if (-not $ok) { return [pscustomobject]@{ Configured = $Configured; Effective = $Configured; Halved = $false; Text = '' } }
-    $e = $c
-    if ($Strict -and $c -gt 0) {
-        $e = [Math]::Max(1.0, [Math]::Floor($c * 0.5))
-        if ($e -gt $c) { $e = $c }
-        $a = 0.0
-        if ($null -ne $ApprovedForRun -and [double]::TryParse(("$ApprovedForRun").Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$a) -and $a -gt $e) { $e = $a }
-    }
+    if (-not $ok) { return [pscustomobject]@{ Configured = $Configured; Effective = $Configured; Halved = $false; WarnAt = $null; Text = '' } }
     $num = { param($d) if ($d -eq [Math]::Floor($d) -and [Math]::Abs($d) -lt 9e15) { [long]$d } else { [Math]::Round($d, 4) } }
-    $cv = & $num $c; $ev = & $num $e
-    $halved = ($ev -ne $cv)
-    [pscustomobject]@{ Configured = $cv; Effective = $ev; Halved = [bool]$halved; Text = $(if ($halved) { '{0} -> {1} while strict' -f $cv, $ev } else { '' }) }
+    $w = $null
+    if ($Strict -and $c -gt 0) {
+        $wd = [Math]::Max(1.0, [Math]::Floor($c * 0.5))
+        if ($wd -gt $c) { $wd = $c }
+        $w = & $num $wd
+    }
+    $cv = & $num $c
+    [pscustomobject]@{ Configured = $cv; Effective = $cv; Halved = $false; WarnAt = $w; Text = '' }
 }
 
 # =====================================================================================================================
@@ -294,18 +298,73 @@ function Format-SIGuardStrictSentence {
     $after = if ("$($Strict.Version)".Trim()) { ' after release ' + "$($Strict.Version)".Trim() } else { ' after a recent release' }
     $until = Format-SIGuardStrictUntil $Strict.Until
     $u = if ("$($Strict.Unit)".Trim()) { ' ' + "$($Strict.Unit)".Trim() } else { '' }
-    $nums = if ($null -ne $Strict.Effective -and $null -ne $Strict.Configured) { (' Here the limit is {0}{2} (normally {1}{2}).' -f $Strict.Effective, $Strict.Configured, $u) } else { '' }
-    ('This safety check is in its stricter period{0}{1}: its limit is halved for 24 hours after a release that changed the engine, as planned.{2} After the period the normal limit applies again by itself.' -f `
+    $nums = if ($null -ne $Strict.Configured) { (' The limit is your configured {0}{1}, unchanged.' -f $Strict.Configured, $u) } else { '' }
+    ('The safety checks are in their stricter period{0}{1}: for 24 hours after a release that changed the engine they add extra warnings only, as planned.{2}' -f `
         $after, $(if ($until) { ' until ' + $until } else { '' }), $nums)
+}
+
+function Format-SIGuardStrictReachLine {
+    <# PURE. GUARD-STRICT v2 point 2: the ONE plain line of a Strict warning -- what moved, how much, against what limit,
+       after which release -- and what to check. Customer text. #>
+    param([Parameter(Mandatory)]$Entry, [Parameter(Mandatory)][double]$Measured, [string]$Subject)
+    $u = if ("$($Entry.Unit)".Trim()) { ' ' + "$($Entry.Unit)".Trim() } else { '' }
+    $fmt = { param($d) if ($d -eq [Math]::Floor($d) -and [Math]::Abs($d) -lt 9e15) { ([long]$d).ToString([Globalization.CultureInfo]::InvariantCulture) } else { ([Math]::Round($d, 1)).ToString([Globalization.CultureInfo]::InvariantCulture) } }
+    $rel = if ("$($Entry.Version)".Trim()) { 'release ' + "$($Entry.Version)".Trim() } else { 'a recent release' }
+    $where = if ("$Subject".Trim()) { ' (' + "$Subject".Trim() + ')' } else { '' }
+    ('{0}{1}: {2}{3}, at least half of your limit of {4}{3}, within 24 hours after {5}. Nothing was held: the run went on as usual. What to check: whether this change is expected -- the release notes of {5} and the recent settings changes for this source.' -f `
+        $Entry.Label, $where, (& $fmt ([Math]::Abs($Measured))), $u, (& $fmt ([Math]::Abs([double]$Entry.Configured))), $rel)
+}
+
+function Test-SIGuardStrictReach {
+    <#
+        GUARD-STRICT v2 point 2. A brake that measured and did NOT trip asks: in the stricter period, did the change reach
+        half of the configured limit (the WarnAt Resolve-SIGuardLimit remembered for -GuardId / -Name)? Yes = ONE guard event
+        with outcome 'warning' (Send-SIGuardEvent: the Guards page, the run report, a 'warning' report to Invardia -- no
+        mail, no ticket, nothing held), once per process and guard / value / subject. The run goes on either way.
+        -Measured: the brake's own number (a share of a negative limit, the asset drop, is compared by its size).
+        -Send: the event seam (tests); default Send-SIGuardEvent. Never throws. Returns @{ Reached; Line; Sent } or $null
+        (not strict / nothing remembered / not a number).
+    #>
+    param([Parameter(Mandatory)][string]$GuardId, [Parameter(Mandatory)][string]$Name, [AllowNull()]$Measured, [string]$Subject,
+          [string]$Engine, [scriptblock]$Send, [scriptblock]$Log)
+    try {
+        $applied = $global:SI_GuardStrictApplied
+        $k = '{0}|{1}' -f $GuardId, $Name
+        if (-not $applied -or -not $applied.Contains($k)) { return $null }
+        $e = $applied[$k]
+        if ($null -eq $e.WarnAt) { return $null }
+        $m = 0.0
+        if ($null -eq $Measured -or -not [double]::TryParse(("$Measured").Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$m)) { return $null }
+        $a = [Math]::Abs($m)
+        if ($a -lt [double]$e.WarnAt) { return [pscustomobject]@{ Reached = $false; Line = ''; Sent = $false } }
+        $line = Format-SIGuardStrictReachLine -Entry $e -Measured $m -Subject $Subject
+        if ($null -eq $global:SI_GuardStrictReached) { $global:SI_GuardStrictReached = @{} }
+        $once = '{0}|{1}' -f $k, "$Subject".Trim().ToLowerInvariant()
+        if ($global:SI_GuardStrictReached.ContainsKey($once)) { return [pscustomobject]@{ Reached = $true; Line = $line; Sent = $false } }
+        $global:SI_GuardStrictReached[$once] = $line
+        try { if ($Log) { & $Log 'INFO' ('stricter period: ' + $line) } else { Write-Host (' [INFO] stricter period: ' + $line) } } catch { }
+        $vals = @(@{ Name = $Name; Label = [string]$e.Label; Measured = $m; Limit = $(if ($m -lt 0) { -1 * [double]$e.Configured } else { [double]$e.Configured }); Unit = [string]$e.Unit })
+        $sent = $false
+        if ($Send) { $null = & $Send $GuardId $Subject $line $vals; $sent = $true }
+        elseif (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) {
+            $p = @{ GuardId = $GuardId; Outcome = 'warning'; Subject = $Subject; Detail = $line; Values = $vals; HeldCount = 0; NoMail = $true
+                    CauseKeys = @(('strict-reach|{0}|{1}|{2}|{3}' -f $GuardId, $Name, "$Subject".Trim().ToLowerInvariant(), "$($e.Version)".Trim())) }
+            if ($Engine) { $p.Engine = $Engine }
+            if ($Log) { $p.Log = $Log }
+            $null = Send-SIGuardEvent @p; $sent = $true
+        }
+        return [pscustomobject]@{ Reached = $true; Line = $line; Sent = $sent }
+    } catch { return $null }
 }
 
 function Resolve-SIGuardLimit {
     <#
-        The limit a brake uses NOW: the configured value, halved while the install is in its stricter period
-        (Get-SIGuardStrictLimit over Get-SIGuardModeNow). A halved limit is remembered for the guard's event
-        ($global:SI_GuardStrictApplied[<guard id>]: the trip's report then carries strict + configured + effective) and
-        said once per process and guard in one calm line. -Mode: a mode handed in (tests). Never throws: the configured
-        value on any problem. Returns @{ Configured; Effective; Halved; Text; Strict (the remembered entry or $null) }.
+        The limit a brake uses NOW: ALWAYS the configured value (GUARD-STRICT v2 -- Strict never halves a limit). While the
+        install is in its stricter period the brake is WATCHED: its WarnAt (half the configured limit) is remembered
+        ($global:SI_GuardStrictApplied[<guard id>|<name>] and [<guard id>]: Test-SIGuardStrictReach reads it, and a trip's
+        report carries strict + configured + effective, the same number) and said once per process and guard in one calm
+        line. -Mode: a mode handed in (tests). Never throws: the configured value on any problem.
+        Returns @{ Configured; Effective; Halved ($false); WarnAt; Text; Strict (the remembered entry or $null) }.
     #>
     param([Parameter(Mandatory)][string]$GuardId, [string]$Name, [string]$Label, [AllowNull()]$Configured, [string]$Unit, [AllowNull()]$ApprovedForRun, $Mode, [scriptblock]$Log)
     try {
@@ -313,25 +372,24 @@ function Resolve-SIGuardLimit {
         $strict = [string]$m.Mode -eq 'strict'
         $l = Get-SIGuardStrictLimit -Configured $Configured -Strict $strict -ApprovedForRun $ApprovedForRun
         $entry = $null
-        if ($l.Halved) {
+        if ($null -ne $l.WarnAt) {
             $entry = [pscustomobject]@{ GuardId = $GuardId; Name = $Name; Label = $(if ($Label) { $Label } else { $Name }); Configured = $l.Configured; Effective = $l.Effective
-                                        Unit = $Unit; Until = $m.Until; Version = [string]$m.Version }
+                                        WarnAt = $l.WarnAt; Unit = $Unit; Until = $m.Until; Version = [string]$m.Version }
             if ($null -eq $global:SI_GuardStrictApplied) { $global:SI_GuardStrictApplied = @{} }
             $first = -not $global:SI_GuardStrictApplied.ContainsKey(('{0}|{1}' -f $GuardId, $Name))
             $global:SI_GuardStrictApplied[('{0}|{1}' -f $GuardId, $Name)] = $entry
             $global:SI_GuardStrictApplied[$GuardId] = $entry
             if ($first) {
                 $u = if ($Unit) { ' ' + $Unit } else { '' }
-                $line = 'stricter period{0}{1}: {2} {3}{5} -> {4}{5} while it lasts (safety check {6})' -f `
+                $line = 'stricter period{0}{1}: {2} stays {3}{5}; a change of {4}{5} or more is reported as a warning (safety check {6}, nothing is held for it)' -f `
                     $(if ("$($m.Version)".Trim()) { ' after release ' + "$($m.Version)".Trim() } else { '' }), $(if ($m.Until) { ' until ' + (Format-SIGuardStrictUntil $m.Until) } else { '' }),
-                    $entry.Label, $l.Configured, $l.Effective, $u, $GuardId
-                # the caller's -Log failing never drops the halved limit (it was caught below: the configured value)
+                    $entry.Label, $l.Configured, $l.WarnAt, $u, $GuardId
                 try { if ($Log) { & $Log 'INFO' $line } else { Write-Host (' [INFO] ' + $line) } } catch { Write-Host (' [INFO] ' + $line) }
             }
         }
-        return [pscustomobject]@{ Configured = $l.Configured; Effective = $l.Effective; Halved = $l.Halved; Text = $l.Text; Strict = $entry }
+        return [pscustomobject]@{ Configured = $l.Configured; Effective = $l.Effective; Halved = $false; WarnAt = $l.WarnAt; Text = ''; Strict = $entry }
     } catch {
-        return [pscustomobject]@{ Configured = $Configured; Effective = $Configured; Halved = $false; Text = ''; Strict = $null }
+        return [pscustomobject]@{ Configured = $Configured; Effective = $Configured; Halved = $false; WarnAt = $null; Text = ''; Strict = $null }
     }
 }
 

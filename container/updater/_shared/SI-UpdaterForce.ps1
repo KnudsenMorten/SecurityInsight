@@ -7,10 +7,10 @@
     pulls security updates, inside the install's own network): Invoke-SIUpdaterForceCheck asks Invardia's update-now signal
     (GET /api/updates/securityinsight/signal?ring=N, the install key in X-Ait-Uplink-Code -- the heartbeat's own ask) and acts
     on force:true of an ENVIRONMENT signal only (engine\_shared\SI-ForceUpdate.ps1 Get-SIForceDecision):
-      * the customer's own off-switch, or a large install the force does not name -> reported ONCE: "NOT updated: <why>";
+      * the customer's own off-switch -> reported ONCE: "NOT updated: <why>" (a force reaches every install: owner 2026-12-16);
       * otherwise claimed ONCE per raisedAt and caj-si-updater started with SI_UPDATER_MODE = force-update.
     THE FORCED RUN (Invoke-SIUpdaterForceRun, SI_UPDATER_MODE = force-update), in this order, each step read back:
-      a. the off-switches and the large-install rule read again (a switch set since the check wins);
+      a. the off-switches read again (a switch set since the check wins);
       b. HOLD new runs (cfg.InstallState 'UpdateForce' phase holding -- the pipeline runner honours it; never for ever);
       c. clear the queue (the product's own statements);
       d. cancel the running run the product's way (setup\_shared\SI-StopRunAndUpdate.ps1, -SkipUpdate, the cancel marked
@@ -37,33 +37,16 @@ function Get-SIUpdaterForceGet {
     { param($k) $v = if ($Env.ContainsKey($k)) { $Env[$k] } else { [Environment]::GetEnvironmentVariable($k) }; if ([string]::IsNullOrWhiteSpace($v)) { '' } else { "$v".Trim() } }.GetNewClosure()
 }
 
-function Get-SIUpdaterForceNames {
-    <# This install's names a forceReason may name: its Invardia environment handle and name (cfg.InstallState
-       'InvardiaEnvironment', the heartbeat keeps the last good one) and its resource group. Never throws. #>
-    param($Store, [string]$ResourceGroup = '')
-    $n = New-Object System.Collections.Generic.List[string]
-    if ("$ResourceGroup".Trim()) { $n.Add("$ResourceGroup".Trim()) }
-    if ($Store -and $Store.Invoke) {
-        try {
-            $a = & $Store.Invoke "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'InvardiaEnvironment';" @{} 'reader'
-            $v = Get-SIForceRowValue $a 'Value'
-            if ("$v".Trim()) { $o = "$v" | ConvertFrom-Json -ErrorAction Stop; foreach ($k in 'handle', 'name', 'displayName') { if ($o.PSObject.Properties[$k] -and "$($o.$k)".Trim()) { $n.Add("$($o.$k)".Trim()) } } }
-        } catch { }
-    }
-    [string[]]@($n | Select-Object -Unique)
-}
-
 function Get-SIUpdaterForceSettings {
     <# The settings the forced path reads: @{ UpdatesSwitch (Get-SIProAutoSwitches' SI_InvardiaUpdate_Enabled); UpdateNow (the
-       SI_UpdateNow_Enabled value); NamedOnly (SI_Update_ForceNamedOnly on) }. The Pro database first, then the job's values. #>
+       SI_UpdateNow_Enabled value) }. The Pro database first, then the job's values. #>
     param([hashtable]$Env = @{}, $Store, $Switches)
     $get = Get-SIUpdaterForceGet -Env $Env
     $vals = @{}
     if ($Store -and (Get-Command -Name Read-SIProSolutionSettings -ErrorAction SilentlyContinue)) { try { $vals = (Read-SIProSolutionSettings -Store $Store).Values } catch { $vals = @{} } }
     $pick = { param($name, $envName) if ($vals -and $vals.ContainsKey($name) -and $null -ne $vals[$name] -and "$($vals[$name])".Trim()) { $vals[$name] } else { $e = & $get $envName; if ($e) { $e } else { $null } } }
     $un = & $pick 'SI_UpdateNow_Enabled' 'SI_UPDATENOW_ENABLED'
-    $no = & $pick 'SI_Update_ForceNamedOnly' 'SI_UPDATE_FORCENAMEDONLY'
-    [pscustomobject]@{ UpdatesSwitch = $(if ($Switches) { $Switches['SI_InvardiaUpdate_Enabled'] } else { $null }); UpdateNow = $un; NamedOnly = ((Test-SIForceSwitchOn $no) -eq $true) }
+    [pscustomobject]@{ UpdatesSwitch = $(if ($Switches) { $Switches['SI_InvardiaUpdate_Enabled'] } else { $null }); UpdateNow = $un }
 }
 
 function Read-SIUpdaterForceSignal {
@@ -136,7 +119,8 @@ function Invoke-SIUpdaterForceCheck {
         if (-not (Get-Command -Name Get-SIForceDecision -ErrorAction SilentlyContinue)) { return (& $out 'none' '') }
         $key = ''
         if ($Seams['InstallKey']) { $key = [string](& $Seams.InstallKey) }
-        elseif (Get-Command -Name New-SIInvardiaUpdateSeams -ErrorAction SilentlyContinue) { try { $ks = New-SIInvardiaUpdateSeams -VaultName (& $get 'SI_UPDATER_KEY_VAULT') -Mode Rest -SubscriptionId $SubscriptionId; $key = "$(& $ks.ReadSecret 'SI-Invardia-InstallKey')".Trim() } catch { $key = '' } }
+        elseif ((& $get 'SI_UPDATER_KEY_VAULT') -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) { try { $key = ([string](Get-SIKeyVaultSecretValue -VaultName (& $get 'SI_UPDATER_KEY_VAULT') -Name 'SI-Invardia-InstallKey')).Trim() } catch { $key = '' } }
+        if (-not $key -and -not $Seams['InstallKey'] -and (Get-Command -Name New-SIInvardiaUpdateSeams -ErrorAction SilentlyContinue)) { try { $ks = New-SIInvardiaUpdateSeams -VaultName (& $get 'SI_UPDATER_KEY_VAULT') -Mode Rest -SubscriptionId $SubscriptionId; $key = "$(& $ks.ReadSecret 'SI-Invardia-InstallKey')".Trim() } catch { $key = '' } }
         $ring = $null; $er = & $get 'SI_UPDATER_RING'
         if ($er -match '^[0-3]$') { $ring = [int]$er } elseif ($Store -and (Get-Command -Name Read-SIInstallRing -ErrorAction SilentlyContinue)) { try { $rr = Read-SIInstallRing -Store $Store; if ($rr -and $null -ne $rr.Ring) { $ring = [int]$rr.Ring } } catch { } }
         # review 3.1.60: A FORCED UPDATER THAT DIED (replica timeout, out of memory, a stop) left its hold -- found here: a hold in
@@ -149,6 +133,19 @@ function Invoke-SIUpdaterForceCheck {
         }
         $sg = if ($Seams.ContainsKey('Signal')) { [pscustomobject]@{ Signal = (& $Seams.Signal); Why = '' } } else { Read-SIUpdaterForceSignal -InstallKey $key -Ring $ring -BaseUrl (& $get 'SI_UPDATER_INVARDIA_BASE_URL') }
         $sig = $sg.Signal
+        if (-not $sig -and "$($sg.Why)".Trim()) {
+            # a check that could not be made is said, every time: a forced update is never missed in silence -- except where there is
+            # no install key BY DESIGN: the Community edition with no licence installed (the same rule as the update's route)
+            if (-not $key) {
+                $lic = $false
+                if ($Seams.ContainsKey('HasLicence')) { $lic = [bool](& $Seams.HasLicence) }
+                elseif ((& $get 'SI_UPDATER_KEY_VAULT') -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) { try { $lic = [bool]"$(Get-SIKeyVaultSecretValue -VaultName (& $get 'SI_UPDATER_KEY_VAULT') -Name 'SI-License')".Trim() } catch { $lic = $false } }
+                $ed = if ($Seams.ContainsKey('Edition')) { [string](& $Seams.Edition) } elseif (-not (Get-Module -Name Pester) -and (Get-Command -Name Get-SIUpdaterInstallEdition -ErrorAction SilentlyContinue)) { Get-SIUpdaterInstallEdition -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } else { '' }
+                if ((Get-Command -Name Resolve-SIUpdaterUpdateRoute -ErrorAction SilentlyContinue) -and (Resolve-SIUpdaterUpdateRoute -HasLicence $lic -Edition $ed -Source (& $get 'SI_UPDATER_SOURCE')).Route -eq 'community') { return (& $out 'none' '') }
+            }
+            if ($global:SI_UpdaterQuiet -and (Get-Command -Name Stop-SIUpdaterQuiet -ErrorAction SilentlyContinue)) { Stop-SIUpdaterQuiet -Flush }
+            $wl = 'WARNING: forced update: not checked -- {0}' -f "$($sg.Why)".Trim(); Write-UpdLog $wl; return (& $out 'none' $wl)
+        }
         if (-not $sig -or -not ($sig.PSObject.Properties['Force'] -and $sig.Force)) { return (& $out 'none' '') }
         # from here the check acts: its held lines are written (the image check holds them until it has work)
         if ($global:SI_UpdaterQuiet -and (Get-Command -Name Stop-SIUpdaterQuiet -ErrorAction SilentlyContinue)) { Stop-SIUpdaterQuiet -Flush }
@@ -156,7 +153,7 @@ function Invoke-SIUpdaterForceCheck {
         $st = Read-SIForceState -Invoke $(if ($Store) { $Store.Invoke } else { $null })
         $set = Get-SIUpdaterForceSettings -Env $Env -Store $Store -Switches $Switches
         $off = Get-SIForceOffSwitch -UpdatesSwitch $set.UpdatesSwitch -UpdateNowValue $set.UpdateNow -Blocked $Blocked
-        $dec = Get-SIForceDecision -Signal $sig -Installed $dep -State $st -OffSwitch $off -NamedOnly $set.NamedOnly -Names (Get-SIUpdaterForceNames -Store $Store -ResourceGroup $ResourceGroup) -NowUtc $NowUtc
+        $dec = Get-SIForceDecision -Signal $sig -Installed $dep -State $st -OffSwitch $off -NowUtc $NowUtc
         if ($dec.Action -in @('none', 'done')) { return (& $out $dec.Action $dec.Line) }
         if ($dec.Action -in @('expired', 'wait')) { Write-UpdLog $dec.Line; return (& $out $dec.Action $dec.Line) }
         $inv = if ($Store) { $Store.Invoke } else { $null }
@@ -488,20 +485,17 @@ function Invoke-SIUpdaterForceRun {
             if ($row.PSObject.Properties['attempts']) { $state.Attempts = [int]$row.attempts }
         }
         if ($Seams['InstallKey']) { $state.Key = [string](& $Seams.InstallKey) }
-        elseif (Get-Command -Name New-SIInvardiaUpdateSeams -ErrorAction SilentlyContinue) { try { $ks = New-SIInvardiaUpdateSeams -VaultName (& $get 'SI_UPDATER_KEY_VAULT') -Mode Rest -SubscriptionId $SubscriptionId; $state.Key = "$(& $ks.ReadSecret 'SI-Invardia-InstallKey')".Trim() } catch { } }
+        elseif ((& $get 'SI_UPDATER_KEY_VAULT') -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) { try { $state.Key = ([string](Get-SIKeyVaultSecretValue -VaultName (& $get 'SI_UPDATER_KEY_VAULT') -Name 'SI-Invardia-InstallKey')).Trim() } catch { } }
+        if (-not $state.Key -and -not $Seams['InstallKey'] -and (Get-Command -Name New-SIInvardiaUpdateSeams -ErrorAction SilentlyContinue)) { try { $ks = New-SIInvardiaUpdateSeams -VaultName (& $get 'SI_UPDATER_KEY_VAULT') -Mode Rest -SubscriptionId $SubscriptionId; $state.Key = "$(& $ks.ReadSecret 'SI-Invardia-InstallKey')".Trim() } catch { } }
         $er = & $get 'SI_UPDATER_RING'; if ($er -match '^[0-3]$') { $state.Ring = [int]$er } elseif ($Store -and (Get-Command -Name Read-SIInstallRing -ErrorAction SilentlyContinue)) { try { $rr = Read-SIInstallRing -Store $Store; if ($rr) { $state.Ring = $rr.Ring } } catch { } }
         $depOf = { if ($Seams['Deployed']) { [string](& $Seams.Deployed) } else { [string](Get-SIUpdaterDeployed -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -Env $Env) } }
         $state.From = & $depOf
         Write-UpdLog ('forced update to {0} (raised {1}; reason: {2}) -- this install runs {3}' -f $ver, $raised, $(if ($why) { $why } else { 'none given' }), $(if ($state.From) { $state.From } else { 'an unknown release' }))
 
-        # a. the off-switches and the large-install rule, read again
+        # a. the off-switches, read again
         $set = Get-SIUpdaterForceSettings -Env $Env -Store $Store -Switches $Switches
         $off = Get-SIForceOffSwitch -UpdatesSwitch $set.UpdatesSwitch -UpdateNowValue $set.UpdateNow -Blocked $Blocked
         if ($off) { return (& $finish $off.Line $false 0) }
-        if ($set.NamedOnly) {
-            $nm = Test-SIForceNamesInstall -Reason $why -Names (Get-SIUpdaterForceNames -Store $Store -ResourceGroup $ResourceGroup)
-            if (-not $nm.Named) { return (& $finish ('NOT updated: this is a large install ({0} is on) and {1}' -f $c.NamedOnlySetting, $nm.Why) $false 0) }
-        }
         $cmp = Compare-SIForceVersion -A $ver -B $state.From
         if ($null -ne $cmp -and $cmp -le 0) { return (& $finish ('NOT updated: this install already runs {0} (the force names {1}) -- nothing was cancelled, no run was started' -f $state.From, $ver) $false 0) }
 

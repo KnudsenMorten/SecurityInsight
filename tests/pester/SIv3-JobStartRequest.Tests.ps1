@@ -170,6 +170,58 @@ Describe 'SIv3-JobStartRequest: the pipeline runner starts what a person asked f
         (Get-SIJobStartRequestClaimSql) | Should -Match 'q\.ExecutionName = @Exec'
     }
 
+    Context 'the REAL start path (#1695): the runner''s own call and the real Azure seam -- only Azure itself is a stand-in' {
+        BeforeAll {
+            . (Join-Path $script:SIRoot 'engine\_shared\SI-JobFlow.ps1')
+            # the call exactly as engine\flow\Invoke-SIJobFlowRun.ps1 makes it (its -Start and -Running included), read from the script
+            $tok = $null; $perr = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'), [ref]$tok, [ref]$perr)
+            $script:RunnerCalls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-SIJobRunnerStarts' }, $true))
+            # Azure: the install's jobs, no execution running, a start answers its execution; a job that is not there = 404
+            function New-FakeAzure {
+                $az = [pscustomobject]@{ Posts = New-Object System.Collections.Generic.List[string]; Jobs = $script:Jobs }
+                $arm = { param($Method, $Path, $Body)
+                    if ($Method -eq 'POST') { $az.Posts.Add([string]$Path) }
+                    if ($Path -notmatch '/providers/Microsoft\.App/jobs(?:/([^/]+)(/.*)?)?$') { throw "unexpected path $Path" }
+                    $job = [string]$Matches[1]
+                    if (-not $job) { return [pscustomobject]@{ value = @($az.Jobs | ForEach-Object { [pscustomobject]@{ name = $_ } }) } }
+                    if ($az.Jobs -notcontains $job) { throw "ARM $Method returned HTTP 404 (ResourceNotFound): $job" }
+                    if ($Method -eq 'POST') { return [pscustomobject]@{ name = ($job + '-x1') } }
+                    [pscustomobject]@{ value = @() } }.GetNewClosure()
+                $az | Add-Member -NotePropertyName Arm -NotePropertyValue $arm
+                $az
+            }
+            $script:StartUrl = '/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-close-loop-mail/start'
+        }
+        It 'a request with the full job name: the start goes to .../jobs/caj-si-close-loop-mail/start, once, and is bound' {
+            $script:RunnerCalls.Count | Should -Be 1
+            $db = New-RunnerDb -Pending @(Ask 61); $az = New-FakeAzure
+            $proStore = [pscustomobject]@{ Invoke = $db.Invoke }; $say = { param($l, $m) }
+            $armSeams = New-SIJobFlowArmSeams -SubscriptionId 'sub' -ResourceGroup 'rg' -Arm $az.Arm; $rsSeams = $armSeams
+            $r = @(. ([scriptblock]::Create($script:RunnerCalls[0].Extent.Text)))
+            @($az.Posts) | Should -Be @($script:StartUrl)
+            $r[0].Outcome | Should -Be 'started' -Because $r[0].Detail
+            $r[0].Detail | Should -Be 'caj-si-close-loop-mail-x1'
+            @($db.Calls | Where-Object { $_.Sql -match 'SET ExecutionName = @Exec, Outcome = NULL' })[0].P.Exec | Should -Be 'caj-si-close-loop-mail-x1'
+        }
+        It 'the runner''s own -Start given the plain key: the same URL' {
+            $el = @($script:RunnerCalls[0].CommandElements)
+            $at = [array]::FindIndex($el, [Predicate[object]] { param($e) $e -is [System.Management.Automation.Language.CommandParameterAst] -and $e.ParameterName -eq 'Start' })
+            $az = New-FakeAzure; $rsSeams = New-SIJobFlowArmSeams -SubscriptionId 'sub' -ResourceGroup 'rg' -Arm $az.Arm
+            $start = . ([scriptblock]::Create($el[$at + 1].Extent.Text))
+            (& $start 'close-loop-mail') | Should -Be 'caj-si-close-loop-mail-x1'
+            @($az.Posts) | Should -Be @($script:StartUrl)
+        }
+        It 'the seam itself never puts the prefix on twice: a full name and a plain key are the same job' {
+            foreach ($n in 'caj-si-close-loop-mail', 'close-loop-mail') {
+                $az = New-FakeAzure; $seam = New-SIJobFlowArmSeams -SubscriptionId 'sub' -ResourceGroup 'rg' -Arm $az.Arm
+                $seam.Start($n) | Should -Be 'caj-si-close-loop-mail-x1' -Because $n
+                @($az.Posts) | Should -Be @($script:StartUrl) -Because $n
+                Get-SIJobFlowJobName $n | Should -BeExactly 'caj-si-close-loop-mail'
+            }
+        }
+    }
+
     It 'only waiting runner-start rows are read; old or half-started ones are closed as expired first' {
         $sql = Get-SIJobRunnerStartPendingSql
         $sql | Should -Match "Outcome = N'expired'"

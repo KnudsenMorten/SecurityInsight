@@ -156,7 +156,7 @@ function Invoke-SIUpdaterImageOnly {
             try { & (Join-Path $SIRoot 'setup/Invoke-SIContainerUpdate.ps1') -Apply -ImageOnly -ResourceGroupName $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId | Out-Host }
             catch { $err = $_.Exception.Message }
             $eng = [pscustomobject]@{ Code = $(if ($LASTEXITCODE) { [int]$LASTEXITCODE } elseif ($err) { 1 } else { 0 }); Stage = [string]$global:SI_UpdateStage
-                                      Failures = @(if ($global:SI_UpdateFailures) { @($global:SI_UpdateFailures) }); Error = $err }
+                                      Failures = @(if ($global:SI_UpdateFailures) { $global:SI_UpdateFailures | ForEach-Object { $_ } }); Error = $err }
         }
         $er = Get-SIUpdaterImageOnlyEngineResult -Code ([int]$eng.Code) -Stage ([string]$eng.Stage) -Failures @($eng.Failures) -Thrown ([string]$eng.Error)
         if (-not $er.Ok) {
@@ -174,6 +174,7 @@ function Invoke-SIUpdaterImageOnly {
                 elseif (Get-Command -Name Invoke-SIUpdaterAppRoll -ErrorAction SilentlyContinue) {
                     $ar = @{ SIRoot = $SIRoot; ResourceGroup = $ResourceGroup; AcrName = $AcrName; SubscriptionId = $SubscriptionId; LoginServer = $login; Tag = $tag; WebApp = $WebApp; McpApp = $McpApp }
                     if ((Get-Command -Name Invoke-SIUpdaterAppRoll).Parameters.ContainsKey('ImagesOnly')) { $ar['ImagesOnly'] = $true }
+                    if ((Get-Command -Name Invoke-SIUpdaterAppRoll).Parameters.ContainsKey('CodeVersion')) { $ar['CodeVersion'] = $Version }
                     Invoke-SIUpdaterAppRoll @ar
                 } else { [pscustomobject]@{ Code = 0; Text = 'no web app in this edition' } }
         Write-UpdLog ('image-only update: web app: {0}' -f $apps.Text)

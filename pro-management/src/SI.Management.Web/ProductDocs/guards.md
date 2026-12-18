@@ -68,35 +68,37 @@ same event. Acknowledging does not release anything.
 
 ## Guard modes: Normal and Strict
 
-A defect in new engine code is most likely to do mass damage in the first day after it is installed. So for **24 hours
-after a release that changed engine code**, every numbered safety check is stricter. A release that changed only
-templates, texts or the web app changes nothing.
+A fault in new engine code shows most often in the first day after it is installed. So for **24 hours after a release that
+changed engine code**, the safety checks warn earlier: when a run reaches **half of a limit**. Your limits stay as you set them,
+and nothing is held because of the warning.
 
 | | Normal | Strict |
 |---|---|---|
-| When | Always, except the period below | 24 hours from the moment the updater installed a release whose engine fingerprint differs from the one it recorded before |
-| Limits | As you configured them | Halved from the value **you configured**: `max(1, floor(configured x 0.5))`. A limit of 1 stays 1; 0 (no limit) stays 0; never below a limit a SuperAdmin approved for one run. |
-| What a trip does | Holds, refuses or stops | Exactly the same; the event and mail add one calm sentence that the check is in its stricter period, until when, and why |
+| When | Always, except the period below | 24 hours from the moment the updater installed a release that changed engine code |
+| Limits | As you configured them | The same: as you configured them |
+| What happens at half of a limit | Nothing | A warning is recorded. The run goes on and writes everything, as in Normal |
+| What happens at the limit | The check holds, refuses or stops | Exactly the same, at the same limit |
 
-**The engine fingerprint** is a SHA-256 over the engine's code folders, computed by the updater after a successful
-roll. The first fingerprint an install records starts nothing.
+**What triggers it.** The updater compares the engine's code folders of the release it has just installed with those of the
+release before (a SHA-256 fingerprint). When they differ, the period starts. A release that changed only templates, texts or the
+web app starts nothing, and neither does the first release an install records.
 
-**Which limits are halved:**
+**What the warning says.** One plain line: what moved, how much, against which limit, and after which release, with what to check.
+It is never mailed and opens no ticket. These checks can give it:
 
-| Safety check | Limit | Default -> strict |
+| Safety check | Limit | Warns from (default) |
 |---|---|---|
-| Vulnerability close limit | Close at most this share of the open vulnerability records in one run (and, when set, at most this many) | 10 % -> 5 % |
-| Asset-properties change limit | Change at most this share of a source's records | 10 % -> 5 % |
-| CMDB hand-off change limit | Change at most this share of the handed-over CIs | 10 % -> 5 % |
-| Far fewer assets from one source | Asset drop of a source | 30 % -> 15 % |
-| Bulk exemption | Most findings in one bulk exemption request | 500 -> 250 |
+| Vulnerability close limit | Close at most 10 % of the open vulnerability records in one run (and, when set, at most a number of them) | 5 % |
+| Asset-properties change limit | Change at most 10 % of a source's records | 5 % |
+| CMDB hand-off change limit | Change at most 10 % of the handed-over CIs | 5 % |
+| Far fewer assets from one source | Asset drop of a source, at most 30 % | 15 % |
 
-Floors (the share of records that must still be seen) are not halved: halving a floor would loosen it. Warnings that
-hold nothing are unchanged.
+Half is rounded down and is at least 1. A limit of 0 means no limit, so it gives no warning.
 
-**Where you see it.** *Operations > Guards* shows the period, its end, the release that started it, and each limit as
-"configured -> effective while strict". The header shows **Guard mode: Strict** to SuperAdmins. The Invardia support link
-carries the guard mode, so Invardia knows which installs are in their stricter period.
+**Nothing is held because of it.** No limit is lowered, no run is stopped and no change is kept back for the warning.
 
-**Ending it early.** A SuperAdmin may end the stricter period early on *Operations > Guards*, with a reason. It is
+**Where you see it.** *Operations > Guards* shows the period, its end, the release that started it, each limit with the point it
+warns from, and the warnings among the events. The header shows **Guard mode: Strict** to SuperAdmins. The Invardia support link
+carries the guard mode, so Invardia knows which installs are in this period.
+**Ending it early.** A SuperAdmin may end the period early on *Operations > Guards*, with a reason. It is
 recorded on the audit trail, and the header shows who ended it (by role) and when. Ending it never ends a later period.

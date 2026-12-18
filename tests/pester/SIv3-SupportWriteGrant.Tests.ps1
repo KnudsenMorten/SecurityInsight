@@ -298,3 +298,163 @@ Describe 'setup\Set-SIProSetting.ps1 from a Support session (a fake store)' {
         $W.Opens.Count | Should -Be 0; $W.Writes.Count | Should -Be 0
     }
 }
+
+Describe 'SUPPORT-CHANGE-SIGNED-1 (#1667): the tools open the grant SIGNED at an install on 3.1.99 or later' {
+    BeforeAll {
+        # two fake openers: Invardia's current one (with -Signed) and an older one (without); each records what it was given
+        function script:Open-FakeSignedGrant {
+            param([string]$Product, [string]$Level, [string]$Reason, [string]$Ticket, [int]$Hours, [switch]$Signed, [string]$AccessToken, [switch]$AzLogin,
+                  [string]$SubscriptionId, [string]$ResourceGroup, [string]$StorageAccount)
+            $script:FakeCalls.Add([pscustomobject]@{ Kind = 'signed-capable'; Args = $($h = @{}; foreach ($k in $PSBoundParameters.Keys) { $h[$k] = $PSBoundParameters[$k] }; $h) })
+            if ($script:FakeThrow) { throw $script:FakeThrow }
+            if ($script:FakeThrowUnsignedOnly -and -not $Signed) { throw 'The grant job caj-si-support-grant execution x ended ''Failed'' (exit 4 = bad request). The install may already be on 3.1.99 -- run again with -Signed.' }
+            [pscustomobject]@{ Level = $Level; MaxUntil = '2026-12-14T09:00:00Z' }
+        }
+        function script:Open-FakeOldGrant {
+            param([string]$Product, [string]$Level, [string]$Reason, [string]$Ticket, [int]$Hours, [string]$SubscriptionId, [string]$ResourceGroup, [string]$StorageAccount)
+            $script:FakeCalls.Add([pscustomobject]@{ Kind = 'old'; Args = $($h = @{}; foreach ($k in $PSBoundParameters.Keys) { $h[$k] = $PSBoundParameters[$k] }; $h) })
+            if ($script:FakeThrow) { throw $script:FakeThrow }
+            [pscustomobject]@{ Level = $Level }
+        }
+        $script:Seams = {
+            param([string]$Opener, [string]$Installed, [string]$Ticket = '', [string]$AccessToken = '', [string]$OpenMode = '')
+            $script:FakeCalls = [System.Collections.Generic.List[object]]::new(); $script:Warned = [System.Collections.Generic.List[string]]::new()
+            New-SISupportGrantSeams -SubscriptionId 's1' -ResourceGroup 'rg1' -Ticket $Ticket -AccessToken $AccessToken -OpenMode $OpenMode -InstalledVersion $Installed -ReadInstalled { '' } -Opener (Get-Command -Name $Opener) -Say { param($t) $script:Warned.Add($t) }
+        }
+        $script:WasState = $global:InvardiaSupportState
+        # an open session has Invardia's recording command (Get-SISupportSession, the one reader, asks for both)
+        $script:MadeRecorder = -not (Test-Path -LiteralPath 'Function:\Invoke-InvardiaSupportRequest')
+        if ($script:MadeRecorder) { function global:Invoke-InvardiaSupportRequest { throw 'nothing is sent in this suite' } }
+    }
+    AfterAll { $global:InvardiaSupportState = $script:WasState; if ($script:MadeRecorder) { Remove-Item -LiteralPath 'Function:\Invoke-InvardiaSupportRequest' -Force -ErrorAction SilentlyContinue } }
+    BeforeEach { $script:FakeThrow = $null; $script:FakeThrowUnsignedOnly = $false; $global:InvardiaSupportState = @{ TenantId = 't1'; Ticket = 'SUP-2026-00812' } }
+
+    It 'the threshold is ONE named constant: 3.1.99' {
+        (Get-SISupportWriteContract).SignedFrom | Should -BeExactly '3.1.99'
+        (ConvertTo-SISupportVersion '3.1.99.202612170800') | Should -Be ([version]'3.1.99')
+        ConvertTo-SISupportVersion 'not a version' | Should -BeNullOrEmpty
+    }
+    It 'signed for a new-version install when the opener has -Signed: the session''s ticket, Invardia''s own sign-in' {
+        $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.99'
+        $s.Mode.Mode | Should -Be 'signed'
+        $null = & $s.Open 'setup' 'SecurityInsight Set-SIProSetting: X'
+        $a = $script:FakeCalls[0].Args
+        $a.Signed | Should -BeTrue; $a.Ticket | Should -Be 'SUP-2026-00812'; $a.AzLogin | Should -BeTrue; $a.ContainsKey('AccessToken') | Should -BeFalse
+        $a.Product | Should -Be 'si'; $a.Hours | Should -Be 1; $a.SubscriptionId | Should -Be 's1'
+        # a later version and the caller's token: -AccessToken passed through, no browser sign-in
+        $s2 = & $script:Seams 'Open-FakeSignedGrant' '3.2.0' -AccessToken 'tok'
+        $null = & $s2.Open 'troubleshoot' 'r'
+        $script:FakeCalls[0].Args.AccessToken | Should -Be 'tok'; $script:FakeCalls[0].Args.ContainsKey('AzLogin') | Should -BeFalse
+    }
+    It 'the session has no SUP ticket: the tool''s -Ticket is used' {
+        $global:InvardiaSupportState = @{ TenantId = 't1'; Ticket = 'INV-77' }
+        $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.99' -Ticket 'SUP-2026-00900'
+        $null = & $s.Open 'setup' 'r'
+        $script:FakeCalls[0].Args.Ticket | Should -Be 'SUP-2026-00900'
+    }
+    It 'raw for an old-version install: the open is sent exactly as before (no -Signed, no ticket, no sign-in)' {
+        $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.93'
+        $s.Mode.Mode | Should -Be 'raw'
+        $null = & $s.Open 'setup' 'r'
+        $a = $script:FakeCalls[0].Args
+        $a.ContainsKey('Signed') | Should -BeFalse; $a.ContainsKey('Ticket') | Should -BeFalse; $a.ContainsKey('AzLogin') | Should -BeFalse
+        @($script:Warned).Count | Should -Be 0
+    }
+    It 'no ticket: refused BEFORE anything is sent, saying what to do' {
+        $global:InvardiaSupportState = @{ TenantId = 't1' }
+        $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.99'
+        $s.Mode.Mode | Should -Be 'refuse'
+        { & $s.Open 'setup' 'r' } | Should -Throw '*needs a ticket*-Ticket SUP-*Nothing was sent*'
+        $script:FakeCalls.Count | Should -Be 0
+    }
+    It 'an opener without -Signed: the raw open plus a WARNING (an install on 3.1.99 or later refuses it)' {
+        $s = & $script:Seams 'Open-FakeOldGrant' '3.1.99'
+        $s.Mode.Mode | Should -Be 'raw'
+        @($script:Warned).Count | Should -Be 1; $script:Warned[0] | Should -Match 'has no -Signed\)\. An install on 3\.1\.99 or later refuses an unsigned open'
+        $null = & $s.Open 'setup' 'r'
+        $script:FakeCalls[0].Kind | Should -Be 'old'
+    }
+    It 'the version cannot be read: signed when the opener can; refused-unsigned from the install is said plainly' {
+        (& $script:Seams 'Open-FakeSignedGrant' '').Mode.Mode | Should -Be 'signed'
+        $s = & $script:Seams 'Open-FakeOldGrant' ''
+        $script:FakeThrow = 'The grant job caj-si-support-grant execution x ended ''Failed'' (exit 4 = bad request).'
+        { & $s.Open 'setup' 'r' } | Should -Throw '*refused the unsigned open*3.1.99 or later*-Signed*'
+    }
+    It 'a STALE version tag (3.1.93) at an install that refuses the unsigned open: tried ONCE more, signed, and it opens' {
+        $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.93'
+        $s.Mode.Mode | Should -Be 'raw'
+        # the fake install: an unsigned open is refused-unsigned, a signed one opens
+        $script:FakeThrowUnsignedOnly = $true
+        try { $a = & $s.Open 'setup' 'r' } finally { $script:FakeThrowUnsignedOnly = $false }
+        $script:FakeCalls.Count | Should -Be 2
+        $script:FakeCalls[0].Args.ContainsKey('Signed') | Should -BeFalse
+        $script:FakeCalls[1].Args.Signed | Should -BeTrue; $script:FakeCalls[1].Args.Ticket | Should -Be 'SUP-2026-00812'
+        $a.Level | Should -Be 'setup'
+        ($script:Warned -join "`n") | Should -Match 'exit 4\)\. It may already run SecurityInsight 3\.1\.99 or later although its version tag says 3\.1\.93, so it is tried once more, signed'
+    }
+    It 'refused-unsigned and no way to sign (-Unsigned asked, or no ticket): one plain error with what to do, no second try' {
+        $script:FakeThrowUnsignedOnly = $true
+        try {
+            $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.99' -OpenMode 'unsigned'
+            { & $s.Open 'setup' 'r' } | Should -Throw '*refused the unsigned open (exit 4)*Run this again with -Signed and -Ticket SUP-*'
+            $script:FakeCalls.Count | Should -Be 1
+            $global:InvardiaSupportState = @{ TenantId = 't1' }
+            $s2 = & $script:Seams 'Open-FakeSignedGrant' '3.1.93'
+            { & $s2.Open 'setup' 'r' } | Should -Throw '*refused the unsigned open*'
+            $script:FakeCalls.Count | Should -Be 1
+        } finally { $script:FakeThrowUnsignedOnly = $false }
+    }
+    It 'the one retry fires ONLY on exit 4 after an unsigned open: another failure of the unsigned open is thrown as it came, no second try' {
+        $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.93'
+        $s.Mode.Mode | Should -Be 'raw'
+        foreach ($m in 'The grant job caj-si-support-grant execution x ended ''Failed'' (exit 1).', 'The grant job did not end within 10 minutes.', 'refused-unsigned') {
+            $script:FakeCalls.Clear(); $script:Warned.Clear(); $script:FakeThrow = $m
+            $err = $null; try { $null = & $s.Open 'setup' 'r' } catch { $err = $_ }
+            "$($err.Exception.Message)" | Should -BeExactly $m
+            $script:FakeCalls.Count | Should -Be 1 -Because "no signed retry after: $m"
+            @($script:Warned).Count | Should -Be 0
+        }
+    }
+    It 'a SIGNED open refused with exit 4: thrown as it came, never sent again' {
+        $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.99'
+        $s.Mode.Mode | Should -Be 'signed'
+        $script:FakeThrow = 'The grant job caj-si-support-grant execution x ended ''Failed'' (exit 4 = bad request).'
+        $err = $null; try { $null = & $s.Open 'setup' 'r' } catch { $err = $_ }
+        "$($err.Exception.Message)" | Should -BeExactly $script:FakeThrow
+        $script:FakeCalls.Count | Should -Be 1
+        $script:FakeCalls[0].Args.Signed | Should -BeTrue
+    }
+    It 'exit 4 after an EXPLICIT -Unsigned, with a signing opener and a ticket: no signed try; the error keeps what the install said' {
+        $script:FakeThrowUnsignedOnly = $true
+        try {
+            $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.93' -OpenMode 'unsigned'
+            $err = $null; try { $null = & $s.Open 'setup' 'r' } catch { $err = $_ }
+            $script:FakeCalls.Count | Should -Be 1
+            $script:FakeCalls[0].Args.ContainsKey('Signed') | Should -BeFalse
+            "$($err.Exception.Message)" | Should -Match 'The install said: The grant job caj-si-support-grant execution x ended .Failed. \(exit 4'
+        } finally { $script:FakeThrowUnsignedOnly = $false }
+    }
+    It 'the overrides: -Signed sends signed whatever the tag says; -Unsigned sends unsigned; -Signed with an opener that cannot sign is refused before sending' {
+        $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.80' -OpenMode 'signed'
+        $null = & $s.Open 'setup' 'r'; $script:FakeCalls[0].Args.Signed | Should -BeTrue
+        $u = & $script:Seams 'Open-FakeSignedGrant' '3.1.99' -OpenMode 'unsigned'
+        $null = & $u.Open 'setup' 'r'; $script:FakeCalls[0].Args.ContainsKey('Signed') | Should -BeFalse
+        $x = & $script:Seams 'Open-FakeOldGrant' '3.1.99' -OpenMode 'signed'
+        { & $x.Open 'setup' 'r' } | Should -Throw '*cannot sign*Nothing was sent*'
+        $script:FakeCalls.Count | Should -Be 0
+    }
+    It 'an explicit -Ticket wins over the Support session''s ticket' {
+        $s = & $script:Seams 'Open-FakeSignedGrant' '3.1.99' -Ticket 'SUP-2026-00999'
+        $null = & $s.Open 'setup' 'r'
+        $script:FakeCalls[0].Args.Ticket | Should -Be 'SUP-2026-00999'
+    }
+    It 'WIRING: every tool that opens a grant passes its -Ticket (the Pro identity move: checked in its own Pro suite)' {
+        foreach ($f in 'setup/Set-SIProSetting.ps1', 'setup/Stop-SIRunAndUpdate.ps1', 'setup/Install-SISupportGrantProcedure.ps1', 'setup/Remove-SISupportStandingAccess.ps1') {
+            $t = [IO.File]::ReadAllText((Join-Path $script:SIRoot $f))
+            $calls = @([regex]::Matches($t, 'New-SISupportGrantSeams [^\r\n]+'))
+            $calls.Count | Should -BeGreaterThan 0 -Because $f
+            foreach ($c in $calls) { $c.Value | Should -Match '-Ticket \$Ticket' -Because $f }
+            $t | Should -Match '\[string\]\$Ticket = ''''' -Because $f
+        }
+    }
+}

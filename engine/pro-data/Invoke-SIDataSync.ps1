@@ -193,7 +193,7 @@ if ($siIdleReq.Idle -and -not $DryRun) {
         }
     }
     # 3.1.83: the idle work writes the same tables -- an orphaned paused build there is aborted first, as before the run's core
-    if (Get-Command -Name Invoke-SIDataPausedBuildGuard -ErrorAction SilentlyContinue) { $null = Invoke-SIDataPausedBuildGuard -Invoke $invoke -Log $log -For 'the data sync''s idle work' }
+    if (Get-Command -Name Invoke-SIDataPausedBuildGuard -ErrorAction SilentlyContinue) { $null = Invoke-SIDataPausedBuildGuard -Invoke $invoke -Log $log -For 'the data sync''s idle work' -Seams @{ WakeInvoke = $guardCommon.Invoke } }
     $siIdleCode = Invoke-SIDataSyncIdleEntry -Invoke $invoke -SettingsInvoke $siIdleSettings -Settings $settings -Responsibility $responsibility -Minutes $siIdleReq.Minutes -Slice:$siIdleReq.Slice -Log $log -Audit $siIdleAudit
     exit $siIdleCode
 }
@@ -324,7 +324,7 @@ if (-not $DryRun -and (Get-Command -Name Wait-SIDataSyncInsideStep -ErrorAction 
 # the job's pick resumes between two windows, never the finding history's members) is aborted by
 # the index build job (the updater's identity; this job has no DDL right), on the audit trail -- one WARN line per index, at
 # most a few minutes' wait; never fails the data sync (_shared\SI-DataPausedBuild.ps1). A dry run writes nothing, asks nothing.
-if (-not $DryRun -and (Get-Command -Name Invoke-SIDataPausedBuildGuard -ErrorAction SilentlyContinue)) { $null = Invoke-SIDataPausedBuildGuard -Invoke $invoke -Log $log }
+if (-not $DryRun -and (Get-Command -Name Invoke-SIDataPausedBuildGuard -ErrorAction SilentlyContinue)) { $null = Invoke-SIDataPausedBuildGuard -Invoke $invoke -Log $log -Seams @{ WakeInvoke = $guardCommon.Invoke } }
 # 2026-12-01 (3.1.66) owner "i want both": the data sync's load and build work gives way to a busy database only while people
 # use the web app (SI-SqlPacing.ps1, Set-SISqlPacingUserAware); its deletes, the housekeeping and every other job keep the
 # pacing as before. Off again when the data sync's work is done.

@@ -227,9 +227,9 @@ function Get-SICommunityPublishDispatch {
     <#
         PURE. COMMUNITY-IMAGE-PATCH-2 (owner 2026-12-07, replaces the interim -1) + PUBLISH-DISPATCH-1 point 3: a four-part
         version is an image-only patch, and it IS published to Community -- after the Pro ring 0/1 proof, ONE publish-release
-        dispatch with the four-part version, sent by the image-patch Community step (setup\Release-SIImagePatch.ps1
-        -CommunityPatch <v>, through the one shared client), followed by the zip check and the register. This helper never
-        dispatches itself: it names that step. Returns @{ Needed ($true for a four-part version); Tag; Args (@()); Command (the
+        dispatch with the four-part version, sent by Invardia's shared image update (SHARED-METHOD-1;
+        3.1.97: no SecurityInsight tool is named any more), followed by the zip check and the register. This helper never
+        dispatches itself and names no command (Command ''). Returns @{ Needed ($true for a four-part version); Tag; Args (@()); Command (the
         step to run, '' when none); Api ($null -- never a direct API call); Why }. A three-part version: its Community
         publish is the release's own dispatch (Needed $false here). -TagTriggerFourPart is still taken and changes nothing.
     #>
@@ -237,9 +237,11 @@ function Get-SICommunityPublishDispatch {
     $v = "$Version".Trim()
     $tag = '{0}-v{1}' -f $Solution, $v
     if ($v -notmatch '^\d{1,6}(\.\d{1,12}){3}$') { return [pscustomobject]@{ Needed = $false; Tag = $tag; Args = @(); Command = ''; Api = $null; Why = ('{0} is not a 4-part version -- its Community publish is the release''s own publish-release dispatch' -f $v) } }
-    $cmd = '{0} -CommunityPatch {1} -Apply' -f (Get-SIProPartRelative -Name 'release.imagepatch' -Windows), $v
-    [pscustomobject]@{ Needed = $true; Tag = $tag; Args = @(); Command = $cmd; Api = $null
-        Why = ('image-only patch {0} goes to Community after the Pro ring 0/1 proof: {1} sends its ONE publish-release dispatch, checks the zip and registers it (COMMUNITY-IMAGE-PATCH-2)' -f $v, $cmd) }
+    # 3.1.94: the tool is deleted from this tree (SHARED-METHOD-1 pick 1 -- Invardia's shared image update at every install); a
+    # four-part patch the still-running central job cuts for an OLDER ring is stepped from that release's own tree until it is held
+    # 3.1.97: no SecurityInsight command is named any more -- the step is Invardia's shared image update
+    [pscustomobject]@{ Needed = $true; Tag = $tag; Args = @(); Command = ''; Api = $null
+        Why = ('image-only patch {0} goes to Community after the Pro ring 0/1 proof: Invardia''s shared image update carries it (SHARED-METHOD-1) -- nothing for SecurityInsight to run; it sends its ONE publish-release dispatch, checks the zip and registers it (COMMUNITY-IMAGE-PATCH-2)' -f $v) }
 }
 
 function Invoke-SICommunityPublishDispatch {

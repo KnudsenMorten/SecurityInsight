@@ -29,7 +29,7 @@ Describe 'the closed list' {
     It 'is exactly the agreed list, in order, with unknown as the fallback' {
         @(Get-SIErrorClasses) | Should -Be @('graph-401', 'graph-403', 'defender-403', 'arm-403', 'kv-403', 'storage-403', 'sql-login', 'mi-unavailable',
             'throttled', 'platform-timeout', 'platform-5xx', 'kql-query-defect', 'table-missing', 'ingest-4xx', 'ingest-short-count', 'settings-error',
-            'config-missing', 'licence-invalid', 'ai-error', 'guard-refused', 'report-incomplete', 'out-of-memory', 'database-full', 'transient-sql', 'grant-missing', 'upstream-partial', 'column-not-ready', 'force-cancelled', 'step-unclassified', 'unknown')
+            'config-missing', 'licence-invalid', 'ai-error', 'guard-refused', 'report-incomplete', 'out-of-memory', 'database-full', 'transient-sql', 'grant-missing', 'upstream-partial', 'column-not-ready', 'force-cancelled', 'step-unclassified', 'too-large', 'platform-evicted', 'unknown')
         Get-SIErrorClass -Message 'something nobody has seen before' | Should -Be 'unknown'
         Get-SIErrorClass -Message '' | Should -Be 'unknown'
         Get-SIErrorClass | Should -Be 'unknown'
@@ -289,5 +289,22 @@ Describe 'the builders send nothing' {
         @($hbAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } |
             Where-Object { $_ -match '^(Invoke-RestMethod|Invoke-WebRequest|Send-AitUplink|Invoke-AzRestMethod)$' }) | Should -BeNullOrEmpty
         $hb | Should -Match "PSObject\.Properties\['Connected'\] -and -not \[bool\]\`$Context\.Connected"
+    }
+}
+
+Describe '3.1.97 the container''s "<engine> threw:" line is the step''s error line (Get-SIErrorLines)' {
+    It 'a log whose only error is that line is named by it -- not by its last line' {
+        $threw = 'WARNING: asset-datasync threw: Log Analytics returned a PARTIAL answer (PartialError/EngineError/-2133196797: The results of this query exceed the set limit of 64000000 bytes, so not all records were returned (E_QUERY_RESULT_SET_TOO_LARGE, 0x80DA0003).) -- Query execution has exceeded the allowed limits'
+        $lines = @('[INFO] risk analysis: 8 collection(s) Risk Analysis wrote itself are completed here', $threw, '[run-log] transcript published -> sistaging/run-logs/asset-datasync/x_20261216T111415Z.log')
+        (Get-SIErrorLines -Lines $lines -Max 1) | Should -BeExactly $threw
+        Get-SIErrorClass -Message (Get-SIErrorLines -Lines $lines -Max 1) | Should -Be 'too-large'
+    }
+    It 'it is a WEAK line: a real error line elsewhere in the log still wins' {
+        $lines = @('[ERROR] Login failed for user ''x''', 'WARNING: asset-datasync threw: something')
+        (Get-SIErrorLines -Lines $lines -Max 1) | Should -BeExactly '[ERROR] Login failed for user ''x'''
+    }
+    It 'counter-case: a WARNING line without "<engine> threw:" is still not an error line' {
+        $lines = @('WARNING: the setting X is not set, the default is used', '[run-log] transcript published')
+        (Get-SIErrorLines -Lines $lines -Max 1) | Should -BeExactly '[run-log] transcript published'
     }
 }

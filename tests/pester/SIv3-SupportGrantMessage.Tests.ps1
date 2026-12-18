@@ -14,6 +14,15 @@
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     . (Join-Path $script:SIRoot 'engine\support-grant\SI-SupportGrant.ps1')
+    # SUPPORT-CHANGE-SIGNED-1 (#1667): these suites test what the job does AFTER the gate (the gate itself, with real
+    # signatures, is SIv3-SupportChangeSigned.Tests.ps1) -- a script-scope stand-in that treats a valid raw request as verified
+    function Test-SISupportGrantGate {
+        param([AllowNull()][AllowEmptyString()][string]$Text, [datetime]$InsertedUtc = [datetime]::MinValue, [datetime]$NowUtc, [scriptblock]$Install, [scriptblock]$Signature)
+        $r = ConvertFrom-SISupportGrantMessage -Text $Text -NowUtc $NowUtc
+        if (-not $r.Ok) { return [pscustomobject]@{ Ok = $false; Code = ''; Why = $r.Why; Request = $null; Signed = $null } }
+        $s = if ($r.Action -eq 'open') { [pscustomobject]@{ RequestId = ''; Nonce = ([guid]::NewGuid().ToString('N')); Ticket = $r.Ticket; RequestedBy = ''; KeyId = 'test-key'; IssuedUtc = $NowUtc; ExpiresUtc = $NowUtc.AddMinutes(15); ReceivedUtc = $InsertedUtc; Hours = 8 } } else { $null }
+        [pscustomobject]@{ Ok = $true; Code = ''; Why = ''; Request = $r; Signed = $s }
+    }
     $script:Now = [datetime]::SpecifyKind([datetime]'2026-11-01T10:00:00', 'Utc')
     $script:Iso = { param([int]$Minutes) $script:Now.AddMinutes($Minutes).ToString('yyyy-MM-ddTHH:mm:ssZ') }
     $script:Msg = {
@@ -59,9 +68,15 @@ Describe 'the request is a REQUEST: every value checked, nothing in it ever run'
         $r.Ok | Should -BeTrue; $r.Action | Should -Be 'open'; $r.Level | Should -Be 'setup'; $r.Ticket | Should -Be 'SUP-2026-00042'
         $r.MaxUntilUtc | Should -Be $script:Now.AddMinutes(120)
     }
-    It 'a close carries a valid level and maxUntil too (agreed with Invardia)' {
+    It 'a close needs only its action and reason: a level / maxUntil it carries is accepted and IGNORED; a key outside the list is refused (SUPPORT-CHANGE-SIGNED-1 S2)' {
         (ConvertFrom-SISupportGrantMessage -Text (& $script:Msg @{ SI_SUPPORT_ACTION = 'close' }) -NowUtc $script:Now).Ok | Should -BeTrue
-        (ConvertFrom-SISupportGrantMessage -Text (& $script:Msg @{ SI_SUPPORT_ACTION = 'close' } -Drop 'SI_SUPPORT_LEVEL') -NowUtc $script:Now).Ok | Should -BeFalse
+        (ConvertFrom-SISupportGrantMessage -Text (& $script:Msg @{ SI_SUPPORT_ACTION = 'close' } -Drop 'SI_SUPPORT_LEVEL', 'SI_SUPPORT_MAXUNTIL') -NowUtc $script:Now).Ok | Should -BeTrue
+        $r = ConvertFrom-SISupportGrantMessage -Text (& $script:Msg @{ SI_SUPPORT_ACTION = 'close'; SI_SUPPORT_LEVEL = 'admin'; SI_SUPPORT_MAXUNTIL = 'whenever' }) -NowUtc $script:Now
+        $r.Ok | Should -BeTrue; $r.MaxUntilUtc | Should -BeNullOrEmpty; $r.Level | Should -Be ''
+        (ConvertFrom-SISupportGrantMessage -Text (& $script:Msg @{ SI_SUPPORT_ACTION = 'close'; SI_SUPPORT_PRINCIPAL = 'x' }) -NowUtc $script:Now).Ok | Should -BeFalse
+        (ConvertFrom-SISupportGrantMessage -Text (& $script:Msg @{ SI_SUPPORT_ACTION = 'close' } -Drop 'SI_SUPPORT_REASON') -NowUtc $script:Now).Ok | Should -BeFalse
+        # an open still needs both
+        (ConvertFrom-SISupportGrantMessage -Text (& $script:Msg -Drop 'SI_SUPPORT_LEVEL') -NowUtc $script:Now).Ok | Should -BeFalse
     }
     It 'refused: <Case>' -ForEach @(
         @{ Case = 'an unknown key';            Over = @{ SI_SUPPORT_PRINCIPAL = 'x' }; Drop = @() }
@@ -70,7 +85,6 @@ Describe 'the request is a REQUEST: every value checked, nothing in it ever run'
         @{ Case = 'maxUntil in the past';      Over = @{ SI_SUPPORT_MAXUNTIL = '2026-11-01T09:59:00Z' }; Drop = @() }
         @{ Case = 'maxUntil over 24 hours';    Over = @{ SI_SUPPORT_MAXUNTIL = '2026-11-02T10:01:00Z' }; Drop = @() }
         @{ Case = 'maxUntil over 8 hours (a support session is at most 8 hours)'; Over = @{ SI_SUPPORT_MAXUNTIL = '2026-11-01T18:03:00Z' }; Drop = @() }
-        @{ Case = 'a close with maxUntil over 8 hours'; Over = @{ SI_SUPPORT_ACTION = 'close'; SI_SUPPORT_MAXUNTIL = '2026-11-01T20:00:00Z' }; Drop = @() }
         @{ Case = 'maxUntil without UTC';      Over = @{ SI_SUPPORT_MAXUNTIL = '2026-11-01T12:00:00' }; Drop = @() }
         @{ Case = 'maxUntil not a time';       Over = @{ SI_SUPPORT_MAXUNTIL = 'tomorrow' }; Drop = @() }
         @{ Case = 'no reason';                 Over = @{}; Drop = @('SI_SUPPORT_REASON') }
@@ -166,11 +180,12 @@ Describe 'THE JOB (fake databases)' {
         $x.R.ExitCode | Should -Be 0; $x.R.Result | Should -Be 'ok'
         $x.R.Line | Should -BeExactly ('SUPPORT-GRANT action=open level=setup until={0} result=ok' -f (& $script:Iso 120))
         $x.Removed | Should -Be @('A', 'B')
-        @($pro.State.Calls)[0].Sql | Should -Match 'SupportGrantSweep'; @($pro.State.Calls)[1].Sql | Should -Match 'SupportGrantOpen'
+        @($pro.State.Calls)[0].Sql | Should -Match 'SupportGrantSweep'; @($pro.State.Calls)[1].Sql | Should -Match '^SELECT .*HAS_PERMS_BY_NAME' -Because 'whether the claim''s right is in place is read before the open'
+        @($pro.State.Calls)[2].Sql | Should -Match 'SupportGrantOpen'
         @($led.State.Calls | Where-Object { $_.Sql -match 'SupportGrantOpen' }).Count | Should -Be 1
         # nothing of the request is in the statement text -- it travels as parameters
         foreach ($c in @($pro.State.Calls.ToArray()) + @($led.State.Calls.ToArray())) { $c.Sql | Should -Not -Match 'ticket 42|SUP-2026|agent@invardia' }
-        @($pro.State.Calls)[1].Params.Reason | Should -Be 'ticket 42: the pipeline stops'
+        @($pro.State.Calls)[2].Params.Reason | Should -Be 'ticket 42: the pipeline stops'
         $x.Events[0].event | Should -Be 'support.granted'
     }
     It 'the customer consented to less: the read-back''s level is what the line says' {

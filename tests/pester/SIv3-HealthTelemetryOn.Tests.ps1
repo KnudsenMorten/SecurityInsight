@@ -6,7 +6,7 @@
       * THE UNKNOWN RING: a field Invardia takes from every ring (its ConfirmedRings = 0, 1, 2, 3) is ON in 'auto' for an
         identified caller also when the install's ring is not known (-RingUnknownOn) -- the heartbeat fields, Collections,
         supportSqlAccess's JIT keys, SignedRequests, Pipeline's progress / 'stopped', the hold fields, the release fields and
-        the guard-heal outcomes; a field still waiting for Invardia (runProgress) stays off; 'off' still turns any of it off;
+        the guard-heal outcomes; no field waits for Invardia any more (ResourceGroup, normalRunMinutes, RunProgress: live in 3.1.97); 'off' still turns any of it off;
         without -RingUnknownOn (the anonymous paths) nothing changes;
       * the identified callers pass it (executed: New-SIHeartbeatFields with no ring carries ScopedDirectory); the heartbeat
         job sends nothing for an anonymous install; the release fields are never read for one;
@@ -83,7 +83,7 @@ Describe '#1624 the unknown ring: an identified caller''s every-ring field is ON
         (Resolve-SIUplinkHoldFieldsSwitch -Ring $null -Value $null -EnvValue '' -RingUnknownOn).On | Should -BeTrue
         (Resolve-SIReleaseControlSwitch -Value $null -EnvValue '' -Ring $null -RingUnknownOn).On | Should -BeTrue
         (Resolve-SIGuardHealOutcomesSwitch -Value $null -EnvValue '' -Ring $null -RingUnknownOn).On | Should -BeTrue
-        (Resolve-SIUplinkRunProgressSwitch -Value $null -EnvValue '' -Ring $null -RingUnknownOn).On | Should -BeFalse -Because 'runProgress: Invardia does not take it (no ring confirmed)'
+        Get-Command -Name Resolve-SIUplinkRunProgressSwitch -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because 'RunProgress: live at Invardia since 3.1.97 (HEARTBEAT-FIELDS v15) -- sent on every heartbeat, no switch'
     }
     It 'without -RingUnknownOn (anonymous / not identified) the unknown ring still sends nothing' {
         (Resolve-SIUplinkHoldFieldsSwitch -Ring $null -Value $null -EnvValue '').On | Should -BeFalse
@@ -115,7 +115,7 @@ Describe '#1624 the identified callers pass it; an anonymous install sends none 
     }
     It 'the source: every identified caller passes -RingUnknownOn; the run report''s hold fields only when not anonymous' {
         $hj = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatJob.ps1'))
-        foreach ($fn in 'SupportSqlAccessJit', 'SignedRequests', 'RunProgress', 'Collections') { $hj | Should -Match ([regex]::Escape("(Resolve-SIUplink$($fn)Switch -Ring `$ring -RingUnknownOn)")) -Because $fn }
+        foreach ($fn in 'SupportSqlAccessJit', 'SignedRequests', 'Collections') { $hj | Should -Match ([regex]::Escape("(Resolve-SIUplink$($fn)Switch -Ring `$ring -RingUnknownOn)")) -Because $fn }
         $hf = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatFields.ps1'))
         $hf | Should -Match ([regex]::Escape('(Resolve-SIUplinkHeartbeatFieldSwitch -Field $n -Ring $Ring -RingUnknownOn).On'))
         $ts = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-TelemetrySend.ps1'))

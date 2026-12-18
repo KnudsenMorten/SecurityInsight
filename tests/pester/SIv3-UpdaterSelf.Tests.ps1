@@ -183,10 +183,10 @@ Describe 'the updater rolls ITSELF (Invoke-SIUpdaterSelfRoll), against a fake AR
                 if ($Method -eq 'PATCH') {
                     if ($script:Conflicts -gt 0) { $script:Conflicts--; throw 'the job failed: HTTP 409: ContainerAppsJobOperationInProgress: Cannot modify a container apps job' }
                     if ($script:JobUpdateFails) { throw 'the job failed: HTTP 403: AuthorizationFailed: no rights' }
-                    $script:SelfPatch = [string]$Body
+                    $script:SelfPatch = [string]$Body; $script:SelfTags = ($script:SelfPatch | ConvertFrom-Json).tags
                     $script:UpdaterImage = [string](([string]$Body | ConvertFrom-Json).properties.template.containers[0].image); return $null
                 }
-                return [pscustomobject]@{ properties = [pscustomobject]@{ configuration = [pscustomobject]@{ triggerType = 'Schedule'; secrets = @([pscustomobject]@{ name = 'cert-pfx'; keyVaultUrl = 'https://kv/secrets/x' }) }
+                return [pscustomobject]@{ tags = $script:SelfTags; properties = [pscustomobject]@{ configuration = [pscustomobject]@{ triggerType = 'Schedule'; secrets = @([pscustomobject]@{ name = 'cert-pfx'; keyVaultUrl = 'https://kv/secrets/x' }) }
                     template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'caj-si-updater'; image = $script:UpdaterImage; env = @([pscustomobject]@{ name = 'SI_UPDATER_ACR'; value = 'acr' }) }) } } }
             }
             if ($Method -eq 'PATCH' -and $Path -like '*/providers/Microsoft.Resources/tags/default') {

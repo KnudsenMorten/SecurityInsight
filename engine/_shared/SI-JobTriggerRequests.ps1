@@ -14,6 +14,10 @@
       * every row gets AppliedUtc + Outcome (applied | failed | refused | expired) + Detail -- one line in the run's log each.
       * a start-env row (#931, a job start's own values) is not a trigger change: the job itself takes it
         (SI-JobStartRequest.ps1), so this pass never reads it.
+      * RIGHTS-1 7b part B: a row for a job of ANOTHER identity (SI-EngineJobScope.ps1 QueueStart: the updater,
+        image-check, index-build, dbinit, asset-tagging) is never applied by the runner: it is LEFT waiting (-ExceptJobs)
+        and the updater applies it in its own step (setup\_shared\SI-UpdaterJobTrigger.ps1, -OnlyJobs), on its
+        daily run and on the apply-settings run the runner asks for through si-wake-updater.
     NEVER THROWS: a request that fails is recorded and the pipeline runs on. PS 5.1 safe.
 #>
 
@@ -21,8 +25,29 @@ $script:SIJobTriggerMaxAgeHours = 24
 
 function Get-SIJobTriggerPendingSql {
     # #931: a start request (start-env) is never applied here; one no execution took within the day is closed as expired
+    # RIGHTS-1 7b part B: -OnlyJobs (the updater's step: the jobs of another identity) / -ExceptJobs (the runner: the
+    # same jobs are LEFT for the updater) -- job names only (caj-si-*, checked), written into the statement as literals
+    param([string[]]$OnlyJobs = @(), [string[]]$ExceptJobs = @())
+    $lit = { param($names) (@($names | Where-Object { [string]$_ -match '^caj-si-[a-z0-9\-]{1,56}$' } | ForEach-Object { "N'{0}'" -f [string]$_ }) -join ', ') }
+    $filter = ''
+    $o = & $lit $OnlyJobs; $x = & $lit $ExceptJobs
+    if (@($OnlyJobs).Count) { $filter += $(if ($o) { ' AND JobName IN ({0})' -f $o } else { ' AND 1 = 0' }) }
+    if ($x) { $filter += ' AND JobName NOT IN ({0})' -f $x }
     'UPDATE cfg.JobTriggerRequest SET AppliedUtc = SYSUTCDATETIME(), Outcome = N''expired'', Detail = N''no execution of the job took it'' WHERE Action = N''start-env'' AND AppliedUtc IS NULL AND RequestedUtc < DATEADD(HOUR, -24, SYSUTCDATETIME()); ' +
-    'SELECT TOP (50) RequestId, JobName, Action, Cron, RequestedBy, RequestedUtc, DATEDIFF(MINUTE, RequestedUtc, SYSUTCDATETIME()) AS AgeMinutes FROM cfg.JobTriggerRequest WHERE AppliedUtc IS NULL AND Action <> N''start-env'' ORDER BY RequestId'
+    # 3.1.96: a change of a job of another identity that the updater did not carry out within the day (its timer off, the ask lost) is
+    # never silently gone: the runner closes it as expired, as every other late change, and the Jobs page shows it
+    $(if ($x) { ('UPDATE cfg.JobTriggerRequest SET AppliedUtc = SYSUTCDATETIME(), Outcome = N''expired'', Detail = N''older than {0} h, not applied late -- the updater did not carry it out in time; ask again on Operations > Jobs'' WHERE AppliedUtc IS NULL AND Action <> N''start-env'' AND JobName IN ({1}) AND RequestedUtc < DATEADD(HOUR, -{0}, SYSUTCDATETIME()); ' -f $script:SIJobTriggerMaxAgeHours, $x) } else { '' }) +
+    ('SELECT TOP (50) RequestId, JobName, Action, Cron, RequestedBy, RequestedUtc, DATEDIFF(MINUTE, RequestedUtc, SYSUTCDATETIME()) AS AgeMinutes FROM cfg.JobTriggerRequest WHERE AppliedUtc IS NULL AND Action <> N''start-env''{0} ORDER BY RequestId' -f $filter)
+}
+
+function Get-SIJobTriggerLeftSql {
+    <# PURE. RIGHTS-1 7b part B: how many waiting trigger rows of -Jobs (left for the updater) were asked for in the last
+       -FreshMinutes -- the runner asks the updater for an apply-settings run only for those (the updater's daily run takes any
+       other). One row: N. #>
+    param([Parameter(Mandatory)][string[]]$Jobs, [int]$FreshMinutes = 10)
+    $o = (@($Jobs | Where-Object { [string]$_ -match '^caj-si-[a-z0-9\-]{1,56}$' } | ForEach-Object { "N'{0}'" -f [string]$_ }) -join ', ')
+    if (-not $o) { return 'SELECT 0 AS N;' }
+    ('SELECT COUNT(*) AS N FROM cfg.JobTriggerRequest WHERE AppliedUtc IS NULL AND Action <> N''start-env'' AND JobName IN ({0}) AND RequestedUtc >= DATEADD(MINUTE, -{1}, SYSUTCDATETIME());' -f $o, [Math]::Max(1, $FreshMinutes))
 }
 
 function Get-SIJobTriggerRecordSql {
@@ -75,11 +100,14 @@ function Invoke-SIJobTriggerRequests {
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$Base,
           [AllowEmptyCollection()][string[]]$Installed = @(), [scriptblock]$Log, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
           # #1672: the runner's own job (it runs as the engine identity) -- the jobs that carry exactly its identity are the engine's own
-          [string]$OwnJob = 'caj-si-flow')
+          [string]$OwnJob = 'caj-si-flow',
+          # RIGHTS-1 7b part B: -OnlyJobs = only these jobs' rows (the updater's step; no engine scope read -- the updater holds
+          # the job rights); -ExceptJobs = these jobs' rows are LEFT waiting, never applied or recorded here (the runner)
+          [string[]]$OnlyJobs = @(), [string[]]$ExceptJobs = @())
     if (-not $Log) { $Log = { param($l, $m) } }
     $out = New-Object System.Collections.Generic.List[object]
     $rows = @()
-    try { $rows = @(& $Invoke (Get-SIJobTriggerPendingSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
+    try { $rows = @(& $Invoke (Get-SIJobTriggerPendingSql -OnlyJobs $OnlyJobs -ExceptJobs $ExceptJobs) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
     catch {
         # a database without the table (the schema not yet applied) or without the right: nothing to do, said once
         & $Log 'INFO' ('job trigger requests: not read ({0})' -f (([string]$_.Exception.Message) -split "`n")[0])
@@ -87,11 +115,14 @@ function Invoke-SIJobTriggerRequests {
     }
     # #1672: the engine's job scope, read ONCE and only when a request would be applied (a refused or expired request makes no
     # ARM call at all) -- a list that cannot be read in full refuses nothing (as before)
-    $scope = $null; $scopeRead = $false
+    $scope = $null; $scopeRead = [bool]@($OnlyJobs).Count
     foreach ($r in $rows) {
         $get = { param($n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
         $req = [pscustomobject]@{ RequestId = & $get 'RequestId'; JobName = [string](& $get 'JobName'); Action = [string](& $get 'Action'); Cron = [string](& $get 'Cron')
                                   RequestedBy = [string](& $get 'RequestedBy'); AgeMinutes = & $get 'AgeMinutes' }
+        # (the statement filters already; checked again here -- a left row is never applied nor recorded by this caller)
+        if (@($ExceptJobs) -contains $req.JobName) { continue }
+        if (@($OnlyJobs).Count -and @($OnlyJobs) -notcontains $req.JobName) { continue }
         $d = Get-SIJobTriggerDecision -Request $req -Installed $Installed -Scope $scope
         if ($d.Ok -and -not $scopeRead) {
             $scopeRead = $true

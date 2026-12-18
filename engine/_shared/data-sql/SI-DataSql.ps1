@@ -180,7 +180,7 @@ function New-SIDataSqlInvoke {
         $attemptOnce = {
             $cn = $null
             try { $cn = $(if ($connectFn) { & $openSql -Server $srv -Database $db -Token $tok -Connect $connectFn } else { & $openSql -Server $srv -Database $db -Token $tok }) }
-            catch { $state.OpenFailed = $true; throw }
+            catch { $state.OpenFailed = $true; try { $_.Exception.Data['SIOpenFailed'] = $true } catch { }; throw }   # (marked: nothing was sent)
             try {
                 # mode 'session' (no fixed limits, owner 2026-10-22): ONE connection for several plain batches, so #temp tables
                 # live from one step to the next and each step is its own command -- the caller says its progress between them.

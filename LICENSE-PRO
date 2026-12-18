@@ -88,7 +88,6 @@ These paths are delivered only to licensed customers through the private Automat
   setup/Publish-SICommunityRelease.ps1
   setup/_shared/SI-ReleaseGateProof.ps1
   setup/Release-SI.ps1
-  setup/Release-SIImagePatch.ps1
   setup/_shared/SI-ImagePatch.ps1
   vendor
   setup/Get-SIFixRequests.ps1

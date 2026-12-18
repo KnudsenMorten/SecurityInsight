@@ -367,13 +367,16 @@ Describe '3.1.92 the post-roll run starts the database setup job again -- the re
         $script:OldImg = 'acr.azurecr.io/si-orchestrator@sha256:' + ('a' * 64)
         $script:NewDigest = 'sha256:' + ('b' * 64)
         $script:NewImg = 'acr.azurecr.io/si-orchestrator@' + $script:NewDigest
+        # what the engine jobs run after the roll: this release under the tag the BUILD gave it -- no hash over the files here gives it
+        $script:RunTag = 'v{0}-7a5e4cf960f1' -f ([IO.File]::ReadAllText((Join-Path $script:SIRoot 'VERSION'))).Trim()
+        $script:RunDigest = { param($l, $r, $t) if ($l -eq 'acr.azurecr.io' -and $r -eq 'si-orchestrator' -and $t -eq $script:RunTag) { $script:NewDigest } else { '' } }
         $script:EngCid = '22222222-0000-0000-0000-000000000001'; $script:TagCid = '22222222-0000-0000-0000-000000000005'; $script:SrCid = '22222222-0000-0000-0000-0000000000aa'
         # ONE fake install ($script:PD): ARM (the job, its executions, the identities) and the Pro database's result rows. The job's
         # run is MODELLED: every image applies the grants it was built with; only release N's image (-NewImg) knows the support
         # read, and applies it only when the run's settings name its identity (SI_DBINIT_SUPPORT_READ) -- a grant only dbinit gives.
         function script:New-PdWorld([hashtable]$Opt = @{}) {
             $script:PD = @{ Opt = $Opt; Arm = (New-Object System.Collections.Generic.List[string]); Starts = (New-Object System.Collections.Generic.List[object]); Job = $null
-                            Rows = @{ DbJob = (New-SIDbInitRecordValue -State ok -Run 'installer1' -By installer) }; Grants = (New-Object System.Collections.Generic.HashSet[string]); Exits = 0 }
+                            Rows = @{ DbJob = (New-SIDbInitRecordValue -State ok -Run 'installer1' -By installer) }; Grants = (New-Object System.Collections.Generic.HashSet[string]); Exits = 0; EngineImage = $script:OldImg }
             $script:PD.ArmSeam = {
                 param($Method, $Path, $Body)
                 $W = $script:PD
@@ -405,7 +408,7 @@ Describe '3.1.92 the post-roll run starts the database setup job again -- the re
             $script:PD.Lists = { param($Kind) switch ($Kind) {
                 'jobs' { @([pscustomobject]@{ name = 'caj-si-flow'; location = 'westeurope'; properties = [pscustomobject]@{ environmentId = 'env'
                             configuration = [pscustomobject]@{ registries = @([pscustomobject]@{ server = 'acr.azurecr.io'; identity = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-si-engine' }) }
-                            template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'flow'; image = $script:OldImg; env = @([pscustomobject]@{ name = 'SI_UAMI_ClientId'; value = $script:EngCid }) }) } } }) }
+                            template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'flow'; image = $script:PD.EngineImage; env = @([pscustomobject]@{ name = 'SI_UAMI_ClientId'; value = $script:EngCid }) }) } } }) }
                 'apps' { @() }
                 default { @([pscustomobject]@{ name = 'id-si-engine'; id = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-si-engine'; properties = [pscustomobject]@{ clientId = $script:EngCid } }
                             [pscustomobject]@{ name = 'uami-securityinsight-tagging'; id = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uami-securityinsight-tagging'; properties = [pscustomobject]@{ clientId = $script:TagCid } }) } } }
@@ -420,9 +423,11 @@ Describe '3.1.92 the post-roll run starts the database setup job again -- the re
         function script:Invoke-PostRollDbInit($W, [hashtable]$Env = @{}, [hashtable]$More = @{}) {
             $a = @{ SIRoot = $script:SIRoot; Store = $W.Store; ResourceGroup = 'rg'; SubscriptionId = 's'; Env = $Env; Arm = $W.ArmSeam; Lists = $W.Lists
                     Graph = { param($m, $u, $b) throw 'no Graph in this test' }; GraphRoles = { $null }; Sleep = { param($s) }; TimeoutSeconds = 60; LateResultSeconds = 0; SettleWaits = @()
-                    RegistryServer = 'acr.azurecr.io'; Tag = 'v3.1.92-abcdef123456'; Digest = { param($l, $r, $t) if ($l -eq 'acr.azurecr.io' -and $r -eq 'si-orchestrator' -and $t -eq 'v3.1.92-abcdef123456') { $script:NewDigest } else { '' } }
+                    RegistryServer = 'acr.azurecr.io'; Digest = $script:RunDigest
                     Gate = { param($h) [pscustomobject]@{ Go = $true; LockTaken = $true; Reason = 'no pipeline run is going (test)' } }; ExitGate = { param($h) $script:PD.Exits++ } }
-            foreach ($k in $More.Keys) { $a[$k] = $More[$k] }
+            # the roll has ended: the engine jobs run the release (-More EngineImage: another one)
+            $W.EngineImage = 'acr.azurecr.io/si-orchestrator:' + $script:RunTag
+            foreach ($k in $More.Keys) { if ($k -eq 'EngineImage') { $W.EngineImage = $More[$k] } else { $a[$k] = $More[$k] } }
             Invoke-SIUpdaterPostRollDbInit @a
         }
     }
@@ -452,6 +457,16 @@ Describe '3.1.92 the post-roll run starts the database setup job again -- the re
         $post['SI_DBINIT_SUPPORT_READ'] | Should -Be $script:SrCid
         $w.Exits | Should -Be 1 -Because 'the install''s lock is let go after the run'
         $script:PF.Count | Should -Be 0
+    }
+    It 'engine jobs on the release before, or not readable: nothing is started, si-upd-0814 says both values, and it stays pending' {
+        $w = New-PdWorld
+        $r = Invoke-PostRollDbInit $w -More @{ EngineImage = 'acr.azurecr.io/si-orchestrator:v3.1.1-0123456789ab' }
+        $r.Action | Should -Be 'no-image'; $w.Starts.Count | Should -Be 0; $w.Job | Should -BeNullOrEmpty -Because 'the job is not even written'
+        @($script:PF | Where-Object { $_ -match 'si-upd-0814\|.*caj-si-flow runs SecurityInsight 3\.1\.1, .*this release is ' }).Count | Should -Be 1
+        ($w.Rows['DbJobPostRoll'] | ConvertFrom-Json).state | Should -Be 'pending'
+        $w2 = New-PdWorld
+        $r2 = Invoke-PostRollDbInit $w2 -More @{ Lists = { param($k) throw 'HTTP 503' } }
+        $r2.Action | Should -Be 'no-image'; $w2.Starts.Count | Should -Be 0; $r2.Reason | Should -Match 'the engine jobs could not be read \(HTTP 503\)'
     }
     It 'it runs again when the version did not change (every post-roll run; no version compare)' {
         $w = New-PdWorld
@@ -562,7 +577,7 @@ Describe '3.1.92 the post-roll run starts the database setup job again -- the re
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\pro-settings\SI-EngineGrants.ps1')) | Should -Match ([regex]::Escape("@{ Object = 'cfg.UpdaterWakeState';   Verbs = 'INSERT, UPDATE, DELETE' }"))
         @($script:PF | Where-Object { $_ -like 'post-roll|si-upd-0814|*' }).Count | Should -Be 1
         $seams = @{ Arm = $w.ArmSeam; Lists = $w.Lists; Graph = { param($m, $u, $b) throw 'x' }; GraphRoles = { $null }; Sleep = { param($s) }; TimeoutSeconds = 60; LateResultSeconds = 0; SettleWaits = @()
-                    RegistryServer = 'acr.azurecr.io'; Tag = 'v3.1.92-abcdef123456'; Digest = { param($l, $r, $t) $script:NewDigest }; ExitGate = { param($h) $script:PD.Exits++ } }
+                    RegistryServer = 'acr.azurecr.io'; Digest = $script:RunDigest; ExitGate = { param($h) $script:PD.Exits++ } }
         # the NEXT UPDATER RUN (an image check, minutes later; no new release): the run gate is still WAIT -- still pending, warned again
         $s1 = $seams.Clone(); $s1.Gate = { param($h) [pscustomobject]@{ Go = $false; LockTaken = $false; Reason = 'still a pipeline run (test)' } }
         $r2 = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $script:SIRoot -Store $w.Store -ResourceGroup 'rg' -SubscriptionId 's' -Seams $s1

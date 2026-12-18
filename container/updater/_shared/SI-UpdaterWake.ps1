@@ -14,8 +14,9 @@
         WAKE queue=<queue> id=<id|message id> job=<target|none> action=<action|none> by=<who|unknown> result=<started|collapsed|refused|failed> detail=<words>
     A request whose message could not be deleted is refused (not started; it comes back and is answered then). The same
     start (job + mode) asked twice in one execution is made once ("collapsed").
-    It never stops, changes or removes anything: stopping a dead updater execution is the UPDATER's own start's work (its
-    overlap check, Get-SIUpdaterEarlierLiveness), which a plain start of the updater runs.
+    It never changes or removes anything (it notes what it started as tags on its OWN job): stopping a dead updater execution is the UPDATER's own start's work (its
+    overlap check, Get-SIUpdaterEarlierLiveness), which a plain start of the updater runs. The ONE stop it makes (part B): asset tagging's action 'stop' -- the pipeline's cancel of its step -- stops exactly the named execution, and only
+    when Azure lists it as an execution of caj-si-asset-tagging (-Stop seam).
     Exit 0 (every message answered, refused ones too); 2 = no queue could be read. Seams for the tests. PS 5.1 and 7.
 #>
 
@@ -28,7 +29,9 @@ $script:SIUpdaterWake = [ordered]@{
     Visibility   = 120          # seconds a read message is hidden before it is deleted (it is deleted at once)
     AccountEnv   = 'SI_UPDATER_WAKE_ACCOUNT'
     # the target -> the job it names (the updater's own name comes from SI_UPDATER_JOB_NAME, as for the image check)
-    Jobs         = [ordered]@{ updater = 'caj-si-updater'; 'image-check' = 'caj-si-image-check'; dbinit = 'caj-si-dbinit' }
+    Jobs         = [ordered]@{ updater = 'caj-si-updater'; 'image-check' = 'caj-si-image-check'; dbinit = 'caj-si-dbinit'
+                               # part B
+                               'index-build' = 'caj-si-index-build'; 'asset-tagging' = 'caj-si-asset-tagging' }
     ArmApi       = '2025-07-01'
     StorageApi   = '2021-12-02'
 }
@@ -64,11 +67,15 @@ function Invoke-SIUpdaterWakeJob {
           -Receive { param([string]$Queue, [int]$Max) } -> @(@{ Id; PopReceipt; Inserted; Text }) (read, not yet deleted)
           -Remove  { param([string]$Queue, $Message) }   -- deletes one; a failure is said (the message then ages out)
           -Start   { param([string]$Target, [System.Collections.IDictionary]$Values) } -> the execution name
+          -Stop    { param([string]$Target, [string]$Execution) } -> the execution stopped (part B: asset tagging only)
+          -ReadBack { param([string]$Target, [string]$Execution) } -> $true when Azure shows that execution of the target's job
+          -Mark    { param([object[]]$Marks) }   -- @(@{ Target; Execution; Started }): each start read back, and each request that
+                   could not be started, noted once at the end (setup\_shared\SI-WakeReport.ps1); a failure is one line, nothing else
           -Say     { param([string]$Level, [string]$Text) }
         Returns @{ ExitCode; Results = @(@{ Queue; Id; Target; Action; By; Result; Detail }); Lines }. NEVER throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Receive, [scriptblock]$Remove, [Parameter(Mandatory)][scriptblock]$Start,
-          [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Say)
+          [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Say, [scriptblock]$Stop, [scriptblock]$ReadBack, [scriptblock]$Mark)
     if (-not $Say) { $Say = { param($l, $t) } }
     $c = $script:SIUpdaterWake
     $results = [System.Collections.Generic.List[object]]::new(); $lines = [System.Collections.Generic.List[string]]::new()
@@ -81,7 +88,7 @@ function Invoke-SIUpdaterWakeJob {
     }
     $left = [int]$c.MaxMessages; $read = 0; $failedReads = 0
     $queues = @((Get-SIWakeAllowList).Keys | ForEach-Object { [string]$_ })
-    $seen = @{}; $started = @{}
+    $seen = @{}; $started = @{}; $noted = [System.Collections.Generic.List[object]]::new()
     # (the loop variable has a name no caller's block uses: a -Receive / -Start block sees this scope)
     foreach ($wkQueue in $queues) {
         if ($left -le 0) { break }
@@ -108,13 +115,28 @@ function Invoke-SIUpdaterWakeJob {
                 $key = '{0}|{1}' -f $wkQueue, $req.Id
                 if ($req.Id -and $seen.ContainsKey($key)) { & $answer $wkQueue $id $req.Target $req.Action $req.By 'refused' 'the same request id was answered already in this execution'; continue }
                 if ($req.Id) { $seen[$key] = $true }
+                # part B: asset tagging's stop -- exactly the named execution of the queue's own job (never a start)
+                if ($req.Action -ceq 'stop') {
+                    $ex = [string]$req.Values['EXECUTION']
+                    $sk = '{0}|stop|{1}' -f $req.Target, $ex
+                    if ($started.ContainsKey($sk)) { & $answer $wkQueue $id $req.Target $req.Action $req.By 'collapsed' ('the same stop was made already in this execution ({0})' -f $ex); continue }
+                    if (-not $Stop) { & $answer $wkQueue $id $req.Target $req.Action $req.By 'refused' 'this receiver makes no stop'; continue }
+                    try { $null = & $Stop $req.Target $ex }
+                    catch { & $answer $wkQueue $id $req.Target $req.Action $req.By 'failed' ('{0} {1} could not be stopped: {2}' -f $req.Target, $ex, (([string]$_.Exception.Message) -split "`n")[0]); continue }
+                    $started[$sk] = $ex
+                    & $answer $wkQueue $id $req.Target $req.Action $req.By 'started' ('stop of execution {0} asked{1}' -f $ex, $(if ($req.Reason) { '; reason: ' + $req.Reason } else { '' }))
+                    continue
+                }
                 # review 3.1.91 item 12: ONE start per job and mode per execution -- a second request for the same start is collapsed
                 $sk = '{0}|{1}' -f $req.Target, $(if ($req.Values.Count) { (@($req.Values.Keys) | ForEach-Object { '{0}={1}' -f $_, $req.Values[$_] }) -join ',' } else { '' })
                 if ($started.ContainsKey($sk)) { & $answer $wkQueue $id $req.Target $req.Action $req.By 'collapsed' ('the same start was made already in this execution ({0})' -f $started[$sk]); continue }
                 $exec = ''
                 try { $exec = [string](& $Start $req.Target $req.Values) }
-                catch { & $answer $wkQueue $id $req.Target $req.Action $req.By 'failed' ('{0} could not be started: {1}' -f $req.Target, (([string]$_.Exception.Message) -split "`n")[0]); continue }
+                catch { $noted.Add([pscustomobject]@{ Target = $req.Target; Execution = ''; Started = $false }); & $answer $wkQueue $id $req.Target $req.Action $req.By 'failed' ('{0} could not be started: {1}' -f $req.Target, (([string]$_.Exception.Message) -split "`n")[0]); continue }
                 $started[$sk] = $(if ($exec) { $exec } else { 'started' })
+                # noted as worked only when Azure shows the run (an unread one is neither worked nor failed)
+                $shown = $false; if ($exec -and $ReadBack) { try { $shown = [bool](& $ReadBack $req.Target $exec) } catch { $shown = $false } }
+                if ($shown) { $noted.Add([pscustomobject]@{ Target = $req.Target; Execution = $exec; Started = $true }) }
                 $what = if ($req.Values.Count) { (@($req.Values.Keys) | ForEach-Object { '{0}={1}' -f $_, $req.Values[$_] }) -join ', ' } else { 'as stored' }
                 $why = if ($req.Reason) { '; reason: ' + $req.Reason } else { '' }
                 & $answer $wkQueue $id $req.Target $req.Action $req.By 'started' ('execution {0} ({1}){2}' -f $(if ($exec) { $exec } else { 'started' }), $what, $why)
@@ -123,6 +145,7 @@ function Invoke-SIUpdaterWakeJob {
             }
         }
     }
+    if ($Mark -and $noted.Count) { try { $null = & $Mark $noted.ToArray() } catch { & $Say 'WARN' ('what was started could not be noted on the wake job ({0}) -- the starts themselves stand' -f (([string]$_.Exception.Message) -split "`n")[0]) } }
     $code = if ($read -eq 0 -and $failedReads -gt 0) { 2 } else { 0 }
     if (-not $results.Count -and $code -eq 0) { & $Say 'INFO' 'no wake request on the queues -- another execution has answered them; nothing to do' }
     [pscustomobject]@{ ExitCode = $code; Results = $results.ToArray(); Lines = $lines.ToArray() }
@@ -175,6 +198,34 @@ function Invoke-SIUpdaterWakeRun {
         if ($r) { if ($r.PSObject.Properties['name']) { $n = [string]$r.name }; if (-not $n -and $r.PSObject.Properties['id'] -and $r.id) { $n = ([string]$r.id -split '/')[-1] } }
         $n
     }
-    $res = Invoke-SIUpdaterWakeJob -Receive $receive -Remove $remove -Start $start -NowUtc ([datetime]::UtcNow) -Say $Say
+    $stop = {
+        param([string]$Target, [string]$Execution)
+        # part B: only asset tagging, only an execution Azure lists for THAT job
+        if ($Target -cne 'asset-tagging' -or -not $jobs.Contains($Target)) { throw ('{0} is never stopped through its queue' -f $Target) }
+        $path = '{0}/{1}' -f $base, $jobs[$Target]
+        $list = & $Arm 'GET' ($path + '/executions') $null
+        $mine = @(@($(if ($list -and $list.PSObject.Properties['value']) { $list.value } else { @() })) | Where-Object { $_ -and [string]$_.name -ceq $Execution })
+        if (-not $mine.Count) { throw ('{0} is not an execution of {1}' -f $Execution, $jobs[$Target]) }
+        $null = & $Arm 'POST' ('{0}/stop/{1}' -f $path, $Execution) ([ordered]@{})
+        $Execution
+    }
+    $readBack = {
+        param([string]$Target, [string]$Execution)
+        for ($i = 0; $i -lt 4; $i++) {
+            if ($i) { Start-Sleep -Seconds 2 }
+            $x = $null; try { $x = & $Arm 'GET' ('{0}/{1}/executions/{2}' -f $base, $jobs[$Target], $Execution) $null } catch { $x = $null }
+            if ($x -and [string]$x.name -ceq $Execution) { return $true }
+        }
+        $false
+    }
+    $mark = {
+        param([object[]]$Marks)
+        $wm = @($Marks | ForEach-Object { [pscustomobject]@{ Target = $_.Target; Job = $jobs[$_.Target]; Execution = $_.Execution; Started = $_.Started } })
+        Save-SIWakeMarks -Arm $Arm -JobId ('{0}/{1}' -f $base, (Get-SIWakeReportContract).Receiver) -Marks $wm -NowUtc ([datetime]::UtcNow)
+    }
+    $wa = @{ Receive = $receive; Remove = $remove; Start = $start; Stop = $stop; NowUtc = [datetime]::UtcNow; Say = $Say }
+    # an image without the report file notes nothing (the starts are the same)
+    if (Get-Command -Name Save-SIWakeMarks -ErrorAction SilentlyContinue) { $wa.ReadBack = $readBack; $wa.Mark = $mark }
+    $res = Invoke-SIUpdaterWakeJob @wa
     $res.ExitCode
 }

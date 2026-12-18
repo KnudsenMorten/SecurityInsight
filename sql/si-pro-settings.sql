@@ -1911,6 +1911,11 @@ ALTER TABLE cfg.FlowRun ADD Version NVARCHAR(32) NULL;
 IF COL_LENGTH('cfg.FlowRun', 'CancelledBy') IS NULL
 ALTER TABLE cfg.FlowRun ADD CancelledBy NVARCHAR(256) NULL;
 
+-- RIGHTS-1 7b: the starts of another identity's job that SecurityInsight made itself in this run, not through the job's queue
+-- ('<job>@<UTC time>;' per start). NULL = the run was not recorded by a release that writes it; '' = none.
+IF COL_LENGTH('cfg.FlowRun', 'DirectStarts') IS NULL
+ALTER TABLE cfg.FlowRun ADD DirectStarts NVARCHAR(1000) NULL;
+
 -- #700 CANCEL FROM THE WEB APP (Operations > Jobs): the web app cancels the RUNNING run only through this procedure -- one
 -- run, never the table. It holds no right on cfg.FlowRun / cfg.PipelineLock / cfg.PipelineQueue for this (the runner keeps
 -- writing its run records itself). One transaction: the run (Cancelled, who, why, the end), its queue request (Done,
@@ -1976,13 +1981,19 @@ END');
 -- and setup only. The engine's role (si_engine) writes other rows of the table; a change to these three by a member of
 -- si_engine that is not db_owner is refused (the statement fails, nothing is written) -- an insert, an update, a delete, and
 -- a rename of one of them (the row's old name counts as much as its new one).
+-- 3.1.99 (security lane): 'ImageBases' too -- the base of each running image the shared image update measured, which the
+-- heartbeat sends to Invardia as runningImages[].baseRepo / .baseDigest (the updater writes it; the engine only reads it).
+-- And 'SupportClaimSeen' (the claim of signed support requests was in place once): the support grant job, as the engine,
+-- only ever ADDS it; a change or a removal of it by the engine is refused (it would reopen the fallback of a signed open).
 EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_InstallState_UpdaterRows ON cfg.InstallState AFTER INSERT, UPDATE, DELETE AS
 BEGIN
     SET NOCOUNT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) = 0 OR ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
     IF (SELECT COUNT(*) FROM (SELECT Name FROM inserted UNION ALL SELECT Name FROM deleted) AS x
-        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'')) = 0 RETURN;
-    IF ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) = 1 AND ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 0
+        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'', N''ImageBases'')) > 0
         THROW 51463, N''cfg.InstallState: the update ring and the update state are written by the updater only'', 1;
+    IF EXISTS (SELECT 1 FROM deleted WHERE Name = N''SupportClaimSeen'')
+        THROW 51465, N''cfg.InstallState: the record that the claim of signed support requests was in place is only ever added'', 1;
 END');
 
 -- A STAGED TEMPLATE PACK NEVER CHANGES ONCE STAGED: its version, origin, SHA-256 and text stay as staged, and the signed
@@ -2042,6 +2053,20 @@ ALTER TABLE cfg.JobTriggerRequest NOCHECK CONSTRAINT CK_JobTriggerRequest_Action
 IF COL_LENGTH('cfg.JobTriggerRequest', 'Action') IS NOT NULL AND (SELECT COUNT(*) FROM sys.check_constraints WHERE name = 'CK_JobTriggerRequest_Actions'
            AND parent_object_id = OBJECT_ID('cfg.JobTriggerRequest')) = 0
 ALTER TABLE cfg.JobTriggerRequest ADD CONSTRAINT CK_JobTriggerRequest_Actions CHECK (Action IN (N'to-manual', N'to-schedule', N'start-env'));
+
+-- A REQUEST IS NEVER REWRITTEN (3.1.96, security review): the updater carries out the trigger changes of its own job and of the other
+-- jobs that run as the updater identity, so what a request asks for -- its job, action, cron, values, who asked and when -- is never
+-- changed after the row is written, by any writer; and a trigger change that was carried out stays carried out (its AppliedUtc,
+-- Outcome and Detail are written once, from nothing). A job start's request (start-env) may still be handed back, as before.
+-- The updater carries out a row only while this guard is in force (setup\_shared\SI-UpdaterJobTrigger.ps1).
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_JobTriggerRequest_Guard ON cfg.JobTriggerRequest AFTER UPDATE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM inserted i JOIN deleted d ON d.RequestId = i.RequestId
+               WHERE EXISTS (SELECT i.JobName, i.Action, i.Cron, i.RequestedBy, i.RequestedUtc, i.EnvJson EXCEPT SELECT d.JobName, d.Action, d.Cron, d.RequestedBy, d.RequestedUtc, d.EnvJson)
+                  OR (d.Action <> N''start-env'' AND d.AppliedUtc IS NOT NULL AND EXISTS (SELECT i.AppliedUtc, i.Outcome, i.Detail EXCEPT SELECT d.AppliedUtc, d.Outcome, d.Detail)))
+        THROW 51462, N''cfg.JobTriggerRequest: what a request asks for is never changed, and a trigger change that was carried out stays carried out'', 1;
+END');
 
 -- CR8 step 2, OBSERVE ONLY (framework 12.11f item 2, SI #659): every change a person makes in the web app is recorded with
 -- the person's signed Entra token as the web app received it (Token, TokenSource bearer | session | none) and the time it
@@ -2448,7 +2473,7 @@ CREATE TABLE cfg.SignedRequestEnforcement (
     AdoptionId           BIGINT          NULL
 );
 
--- A SuperAdmin's request to adopt the recorded set (Configuration > Signed requests): the hash they saw, who, and the
+-- A SuperAdmin's request to adopt the recorded set (the Signed requests line on Operations > Guards (safety checks)): the hash they saw, who, and the
 -- request's correlation id -- its cfg.SignedRequest row carries their signed token. The pipeline runner decides it:
 -- adopted (verified token, a SuperAdmin, the hash = RecordedHash) or refused (the reason in plain words). The web app inserts.
 IF OBJECT_ID('cfg.SignedRequestAdoption') IS NULL
@@ -2674,8 +2699,8 @@ END');
 IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
 GRANT EXECUTE ON OBJECT::cfg.WebAppSignedInRecord TO public;
 
--- CR4 (#654) THE STRICTER PERIOD, ENDED EARLY: for 24 hours after a release that changed engine code the safety checks'
--- limits are halved (cfg.InstallState 'EngineFingerprint', written by the updater). A SuperAdmin may end that period early,
+-- CR4 (#654) THE STRICTER PERIOD, ENDED EARLY: for 24 hours after a release that changed engine code the safety checks
+-- warn at half of a limit; the limit stays as configured (cfg.InstallState 'EngineFingerprint', written by the updater). A SuperAdmin may end that period early,
 -- with a reason, on Operations > Guards (safety checks) (audited guard.strict.end-early). The web app writes only this one row of
 -- cfg.InstallState ('GuardStrictEnd': { hash, strictFrom, endedAt, by, role, reason } -- it names the period it ends, so it
 -- never ends a later one), only through this procedure; it holds no write right on the table.
@@ -3538,6 +3563,63 @@ CREATE TABLE cfg.SupportQueryInstall (
     UpdatedBy     NVARCHAR(256)  NOT NULL CONSTRAINT DF_SupportQueryInstall_UpdatedBy DEFAULT N''
 );
 
+-- Owner 2026-12-16 ("build the support add-person action"; framework SUPPORT-CHANGE-SIGNED-1 + SUPPORT-SETTABLE-1): the
+-- journal of every Invardia-signed support CHANGE request the updater checked. ONE row per request, written when the updater
+-- CLAIMS it (the request id and the nonce are unique: a second claim is a replay, nothing applied) and completed with the
+-- outcome, the change-history row (ChangeId) and the row as read back. Written ONLY by the updater (setup\_shared\
+-- SI-SupportAccessAddApply.ps1); the engine is DENIED every write here (SI-EngineGrants.ps1). The Access page reads it for its
+-- "Support" mark. Kept (a few rows a year); never configuration, never backed up or restored.
+IF OBJECT_ID(N'cfg.SupportChangeJournal') IS NULL
+CREATE TABLE cfg.SupportChangeJournal (
+    RequestId    NVARCHAR(36)   NOT NULL CONSTRAINT PK_SupportChangeJournal PRIMARY KEY,
+    Nonce        CHAR(32)       NOT NULL CONSTRAINT UQ_SupportChangeJournal_Nonce UNIQUE,
+    KeyId        NVARCHAR(400)  NOT NULL,
+    Action       NVARCHAR(32)   NOT NULL,
+    TargetJson   NVARCHAR(1000) NOT NULL,
+    Ticket       NVARCHAR(64)   NOT NULL,
+    RequestedBy  NVARCHAR(256)  NOT NULL,
+    Reason       NVARCHAR(400)  NOT NULL,
+    IssuedUtc    DATETIME2(0)   NOT NULL,
+    ExpiresUtc   DATETIME2(0)   NOT NULL,
+    ReceivedUtc  DATETIME2(0)   NOT NULL,
+    ClaimedUtc   DATETIME2(0)   NOT NULL CONSTRAINT DF_SupportChangeJournal_ClaimedUtc DEFAULT SYSUTCDATETIME(),
+    Outcome      NVARCHAR(32)   NOT NULL CONSTRAINT DF_SupportChangeJournal_Outcome DEFAULT N'claimed',
+    PrincipalId  NVARCHAR(64)   NULL,
+    ChangeId     BIGINT         NULL,
+    RowAfterJson NVARCHAR(4000) NULL,
+    MailSent     BIT            NULL,
+    Detail       NVARCHAR(400)  NULL,
+    DoneUtc      DATETIME2(0)   NULL
+);
+
+-- Owner decision a916bd92 (2026-12-16, "A) Yes: give the engine EXECUTE on that one procedure"; framework SUPPORT-CHANGE-SIGNED-1
+-- point 6 (d)): THE CLAIM OF A SIGNED SUPPORT-SESSION OPEN. The support grant job (the engine) records the open's request id and
+-- nonce ONCE in the same journal as the add-person action -- ONE replay store -- in the SAME transaction as the signed open
+-- (engine\support-grant\SI-SupportChangeVerify.ps1 Get-SISupportChangeOpenSql: BEGIN TRAN; EXEC cfg.SupportChangeClaim;
+-- EXEC cfg.SupportGrantOpen; COMMIT). A request id or nonce seen before breaks the journal's unique keys and rolls the open
+-- back (replay). It inserts EXACTLY ONE row, Action fixed 'support-session', Outcome 'opened', from its parameters only; it
+-- never updates or deletes. dbo-owned and unsigned: its one INSERT runs by ownership chaining, so the engine keeps its DENY on
+-- every write to the journal table itself. EXECUTE only for the role si_engine (SI-EngineGrants.ps1), never to public.
+EXEC (N'CREATE OR ALTER PROCEDURE cfg.SupportChangeClaim @RequestId NVARCHAR(36), @Nonce CHAR(32), @KeyId NVARCHAR(400), @Hours INT,
+    @Ticket NVARCHAR(64), @RequestedBy NVARCHAR(256), @Reason NVARCHAR(400), @IssuedUtc DATETIME2(0), @ExpiresUtc DATETIME2(0), @ReceivedUtc DATETIME2(0)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) <> 1
+        THROW 51960, N''only the support grant job may claim a signed support request -- nothing was written'', 1;
+    IF @RequestId IS NULL OR TRY_CONVERT(uniqueidentifier, @RequestId) IS NULL OR LEN(@RequestId) <> 36 OR @RequestId COLLATE Latin1_General_BIN2 <> LOWER(@RequestId) COLLATE Latin1_General_BIN2
+        THROW 51961, N''the signed request names no request id -- nothing was written'', 1;
+    IF @Nonce IS NULL OR LEN(@Nonce) <> 32 OR @Nonce COLLATE Latin1_General_BIN2 LIKE N''%[^0-9a-f]%''
+        THROW 51962, N''the signed request names no nonce -- nothing was written'', 1;
+    IF @Hours IS NULL OR @Hours < 1 OR @Hours > 8 OR @KeyId IS NULL OR LEN(@KeyId) = 0 OR @Ticket IS NULL OR LEN(@Ticket) = 0
+       OR @RequestedBy IS NULL OR LEN(@RequestedBy) = 0 OR @Reason IS NULL OR LEN(@Reason) = 0
+       OR @IssuedUtc IS NULL OR @ExpiresUtc IS NULL OR @ReceivedUtc IS NULL
+        THROW 51963, N''the signed request is not complete -- nothing was written'', 1;
+    INSERT cfg.SupportChangeJournal (RequestId, Nonce, KeyId, Action, TargetJson, Ticket, RequestedBy, Reason, IssuedUtc, ExpiresUtc, ReceivedUtc, Outcome)
+    VALUES (@RequestId, @Nonce, @KeyId, N''support-session'', N''{"op":"open","hours":'' + CONVERT(NVARCHAR(2), @Hours) + N''}'',
+            @Ticket, @RequestedBy, @Reason, @IssuedUtc, @ExpiresUtc, @ReceivedUtc, N''opened'');
+END');
+
 -- d9d532f5 (framework RIGHTS-1 7b, review 3.1.91 item 2): THE QUEUE START's own state -- the switch the engine reads
 -- (UpdaterWakeQueue: the account, only when the queues, the rights and the receiver read back), the updater's read-back of the
 -- wake queues (UpdaterWakeRights, SECURITY si-upd-0811), its check of the receiver (UpdaterWakeDrift, si-upd-0812) and the
@@ -3548,7 +3630,7 @@ CREATE TABLE cfg.SupportQueryInstall (
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL
 CREATE TABLE cfg.UpdaterWakeState (
     Name      NVARCHAR(64)   NOT NULL CONSTRAINT PK_UpdaterWakeState PRIMARY KEY
-                             CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll')),
+                             CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff')),
     Value     NVARCHAR(4000) NOT NULL CONSTRAINT DF_UpdaterWakeState_Value DEFAULT N'',
     UpdatedAt DATETIME2(0)   NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedAt DEFAULT SYSUTCDATETIME(),
     UpdatedBy NVARCHAR(256)  NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedBy DEFAULT N''
@@ -3573,6 +3655,21 @@ ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_Names;
 
 IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition LIKE '%DbJobPostRoll%')
 ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_List CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll'));
+
+-- since when the limit of the engine's queue roles waits (UpdaterWakeLimit) and since when the queue starts are off while the engine
+-- cannot start the jobs itself (UpdaterWakeOff, si-upd-0817) are the updater's own rows too. The list grows the same
+-- additive way: every name check that does not carry it yet is switched off, then the full list is added once (CK_UpdaterWakeState_All).
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Name' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%UpdaterWakeOff%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_Name;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Names' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%UpdaterWakeOff%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_Names;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_List' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%UpdaterWakeOff%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_List;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition LIKE '%UpdaterWakeOff%')
+ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_All CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff'));
 
 -- >>> GENERATED SUPPORT GRANT (engine\pro-settings\SI-SupportGrantSql.ps1, Get-SISupportGrantSchemaSql) -- do not edit by hand
 

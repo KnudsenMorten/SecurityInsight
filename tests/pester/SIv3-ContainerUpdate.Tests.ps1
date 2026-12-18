@@ -23,7 +23,7 @@ BeforeAll {
         $j = { param($o) [pscustomobject]@{ Status = 200; Content = (ConvertTo-Json -InputObject $o -Depth 10 -Compress) } }
         $jobList = { @($global:FakeAz.Jobs.GetEnumerator() | ForEach-Object {
                         $img = if ($global:FakeAz.VerifyLies -and $global:FakeAz.Patched) { 'regexample.azurecr.io/si-orchestrator:wrong' } else { $_.Value }
-                        @{ name = $_.Key; properties = @{ provisioningState = 'Succeeded'; template = @{ containers = @(@{ name = 'c'; image = $img; imageType = 'ContainerImage'; env = @(@{ name = 'X'; value = '1' }) }) } } } }) }
+                        @{ name = $_.Key; tags = $(if ($global:FakeAz.JobTags -and $global:FakeAz.JobTags[$_.Key]) { $global:FakeAz.JobTags[$_.Key] } else { @{} }); properties = @{ provisioningState = 'Succeeded'; template = @{ containers = @(@{ name = 'c'; image = $img; imageType = 'ContainerImage'; env = @(@{ name = 'X'; value = '1' }; if ($img -match '@(sha256:[0-9a-f]{64})$') { @{ name = 'IU_IMAGE_DIGEST'; value = $Matches[1] } }) }) } } } }) }
         # regexes, not -like: in -like '?' is ANY one character, so '.../registries/acrx?*' also matched '.../registries/acrx/runs/<id>?...'
         # and answered the run-status poll with the registry (found on the test VM, 2026-10-09: the poll then waited out its 30 min)
         if ($Method -eq 'GET' -and $Uri -match '/resourceGroups/rg-x/providers/Microsoft\.ContainerRegistry/registries/acrx\?api-version=') { return (& $j @{ id = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-x/providers/Microsoft.ContainerRegistry/registries/acrx'; name = 'acrx'; properties = @{ loginServer = 'regexample.azurecr.io'; publicNetworkAccess = 'Enabled' } }) }
@@ -46,12 +46,15 @@ BeforeAll {
             if ($global:FakeAz.FailOn -eq $n) { $global:FakeAz.FailOn = ''; return [pscustomobject]@{ Status = 400; Content = ('{"error":{"code":"InvalidParameterValue","message":"the job ''' + $n + ''' refused the change"}}') } }
             $global:FakeAz.Patched = $true
             $global:FakeAz.Jobs[$n] = [string]$b.properties.template.containers[0].image
+            if ($b.PSObject.Properties['tags']) { $global:FakeAz.JobTags[$n] = $b.tags }
             return [pscustomobject]@{ Status = 200; Content = '' }
         }
         # the tag check: the registry's own token exchange, then the manifest
         if ($Uri -eq 'https://regexample.azurecr.io/oauth2/exchange') { return (& $j @{ refresh_token = 'r' }) }
         if ($Uri -eq 'https://regexample.azurecr.io/oauth2/token') { return (& $j @{ access_token = 'a' }) }
         if ($Method -eq 'HEAD' -and $Uri -match '^https://regexample\.azurecr\.io/v2/[^/]+/manifests/(.+)$') { return [pscustomobject]@{ Status = $(if (@($global:FakeAz.Tags) -contains $Matches[1]) { 200 } else { 404 }); Content = '' } }
+        # which image a digest is: the registry's own manifest list
+        if ($Method -eq 'GET' -and $Uri -like 'https://regexample.azurecr.io/acr/v1/si-orchestrator/_manifests*') { return (& $j @{ manifests = @($global:FakeAz.Manifests | Where-Object { $_ }) }) }
         # NO test here expects a build. One that happens anyway (the tree's tag moved under the suite -- the test VM,
         # 2026-10-07: the gate's dotnet build wrote into pro-management\ beside it) FAILS AT ONCE: it used to get no run
         # id, and Wait-SIAcrBuilds polled every 15 s of real time for 30 minutes -- the batch passed its 1,200 s timeout
@@ -83,7 +86,7 @@ BeforeAll {
     function global:Invoke-SIArm { throw 'the update does not use Invoke-SIArm' }
     function script:New-FakeState([hashtable]$Jobs, [string[]]$Tags = @(), [switch]$VerifyLies, [string]$FailOn = '', [string]$SqlObjective = '') {
         $global:AzCalls = New-Object System.Collections.Generic.List[string]
-        $global:FakeAz = @{ Jobs = $Jobs; Tags = $Tags; VerifyLies = [bool]$VerifyLies; FailOn = $FailOn; Bodies = @{}; Patched = $false; SqlObjective = $SqlObjective; SqlPatches = @{} }
+        $global:FakeAz = @{ Jobs = $Jobs; JobTags = @{}; Tags = $Tags; VerifyLies = [bool]$VerifyLies; FailOn = $FailOn; Bodies = @{}; Patched = $false; SqlObjective = $SqlObjective; SqlPatches = @{} }
     }
     # every ARM call names the install's subscription in its URL (never a default context)
     function script:Get-ArmCallsOutsideSubscription { @($global:AzCalls | Where-Object { $_ -match ' https://management\.azure\.com/' -and $_ -notmatch '/subscriptions/00000000-0000-0000-0000-000000000001/' }) }
@@ -229,6 +232,20 @@ Describe 'the updater, end to end against a fake az' {
         $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be $script:NewImage
         $global:FakeAz.Jobs['caj-si-risk-analysis'] | Should -Be $script:NewImage
         @(Get-ArmCallsOutsideSubscription).Count | Should -Be 0
+    }
+    It 'the version mark goes with the image, read back; a job the shared image update moved for THIS version keeps its newer base -- one it did not is rolled' {
+        $ver = (Get-Content -Raw (Join-Path $script:SIRoot 'VERSION')).Trim()
+        $new = 'regexample.azurecr.io/si-orchestrator@sha256:' + ('b' * 64); $odd = 'regexample.azurecr.io/si-orchestrator@sha256:' + ('e' * 64)
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = $new; 'caj-si-azure' = $odd; 'caj-si-identity' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($script:Tag)
+        $global:FakeAz.JobTags['caj-si-azure'] = @{ 'invardia-code-version' = $ver; 'invardia-image' = 'engine' }   # its own marks say the same -- they are not asked
+        $global:FakeAz.Manifests = @(@{ digest = 'sha256:' + ('b' * 64); tags = @("$ver-iu49") }, @{ digest = 'sha256:' + ('e' * 64); tags = @('something-else') })
+        & $script:Updater @script:Common -Apply *> $null
+        $LASTEXITCODE | Should -Be 0
+        $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be $new -Because 'an older base is never put back under the same version'
+        $global:FakeAz.Jobs['caj-si-azure'] | Should -Be $script:NewImage
+        $global:FakeAz.Jobs['caj-si-identity'] | Should -Be $script:NewImage
+        $global:FakeAz.Bodies['caj-si-identity'].tags.'invardia-code-version' | Should -Be $ver
+        $global:FakeAz.Bodies['caj-si-identity'].tags.'invardia-image' | Should -Be 'engine'
     }
     It 'a re-run with nothing changed is a no-op' {
         New-FakeState -Jobs @{ 'caj-si-endpoint' = $script:NewImage } -Tags @($script:Tag)

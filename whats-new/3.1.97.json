@@ -1,0 +1,34 @@
+{
+  "version": "3.1.97",
+  "date": "2026-12-17",
+  "type": "feature",
+  "summary": "Invardia support can add a person at your request, and the data sync of a large installation completes again.",
+  "new": [
+    {
+      "title": "Invardia support can add a person",
+      "text": "At your request and where your support level allows it, Invardia support can give an existing account of your tenant a role. Each change is signed, logged, shown on the Access page and mailed to your SuperAdmins."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The SQL admin group keeps its standard name",
+      "text": "Where an earlier update renamed the group, it gets its standard name back: by this update where it may change the group, otherwise by Invardia support. Its members and rights stay the same; a name you chose is kept."
+    },
+    {
+      "title": "The data sync of a large installation completes",
+      "text": "It reads the asset tables in parts when one answer of Log Analytics cannot hold them, and it no longer asks again for an answer refused for its size."
+    },
+    {
+      "title": "A step Azure stopped is started again",
+      "text": "When Azure stops a pipeline step while it runs, SecurityInsight starts it again once where that is safe, and reports it as an Azure interruption."
+    },
+    {
+      "title": "The updater's wake-up job is created",
+      "text": "An installation with one container registry can create the updater's wake-up job again."
+    },
+    {
+      "title": "Smaller fixes and changes",
+      "text": "Verify on the ServiceNow connector page starts its check again, and a retired updater setting is no longer reported as a change. The health report to Invardia carries the resource group, normal run length and pipeline progress."
+    }
+  ]
+}

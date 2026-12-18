@@ -11,8 +11,8 @@
     yet), and the step ended as a warning that sent the customer to Invardia support.
 
     Invoke-SIGroupMemberAddRetry is the ONE policy for every place SecurityInsight adds a group member right after the
-    group (or the member) was created -- Set-SISqlAdminGroup.ps1, the private-network step's SQL identity and the Support
-    app's membership (Set-SISupportAppGroupMember), Grant-SISupportAccess.ps1:
+    group (or the member) was created -- Set-SISqlAdminGroup.ps1, the private-network step's SQL identity and an install's
+    own identities (Set-SISqlAdminGroupMember):
       * the add is tried; ONLY a "not found" answer (404 / Request_ResourceNotFound / does not exist) is waited for and
         tried again, with a growing wait (5, 10, 20, 40, then 60 seconds), up to -LimitSeconds in all (default 300 =
         5 minutes, said in the log line);
@@ -30,6 +30,41 @@
         notfound   the directory still did not know the group (or the member) when the limit was reached
     (A file loaded from inside a function: nothing here depends on a value of its own script scope.)
 #>
+
+function Get-SISupportAppPrincipalState {
+    <#
+        framework SQLADMIN-SUPPORT-NEVER-1: what this directory object is, as far as the Invardia Support app goes (Microsoft Graph /beta,
+        GRAPH-BETA-1). READ ONLY; never throws. -> one word:
+          support      its application id is one of -SupportAppId (the session's own, the install's recorded one) -- or, as an
+                       EXTRA refuse-only signal, its display name is Invardia's (invardia-support-app, "Invardia Support")
+          not-support  a service principal, -SupportAppId given, its id is none of them and its name is not Invardia's
+          unknown-sp   a service principal, but no Support app id is known here to compare with (its name is not Invardia's)
+          not-sp       no such service principal (a person, a group)
+          unreadable   the directory did not answer, or gave a service principal without an application id
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$ObjectId, [AllowEmptyCollection()][AllowEmptyString()][string[]]$SupportAppId = @())
+    $ids = @(@($SupportAppId) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    try { $o = & $Graph 'GET' ('https://graph.microsoft.com/beta/servicePrincipals/{0}?$select=id,appId,displayName' -f $ObjectId) $null }
+    catch { if (Test-SIGroupMemberAddNotYet -Message $_.Exception.Message) { return 'not-sp' }; return 'unreadable' }   # (a person or a group: no such service principal)
+    if (-not $o) { return 'not-sp' }
+    if (-not "$($o.appId)".Trim()) { return 'unreadable' }
+    if ($ids -contains "$($o.appId)".Trim().ToLowerInvariant()) { return 'support' }
+    if ("$($o.displayName)".Trim() -match '^(?i)invardia[ -]support(\b|-)') { return 'support' }
+    if (-not $ids.Count) { return 'unknown-sp' }
+    'not-support'
+}
+
+function Test-SISupportAppPrincipal {
+    <#
+        framework SQLADMIN-SUPPORT-NEVER-1: is this directory object the Invardia Support app's service principal? By its APPLICATION ID
+        (-SupportAppId: the open Support session's own application and the Support app recorded at the install -- cfg.InstallState
+        'SupportApp' / cfg.SupportQueryInstall.SupportAppId); Invardia's display name is an extra REFUSE-only signal, never a way
+        to be let in (Get-SISupportAppPrincipalState). $true | $false | $null (could not be read -- the caller REFUSES then).
+        -Graph { param($Method, $Uri, $Body) }. READ ONLY; never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$ObjectId, [AllowEmptyCollection()][AllowEmptyString()][string[]]$SupportAppId = @())
+    switch (Get-SISupportAppPrincipalState -Graph $Graph -ObjectId $ObjectId -SupportAppId $SupportAppId) { 'support' { $true } 'unreadable' { $null } default { $false } }
+}
 
 function Get-SIGroupMemberAddWaits {
     <# PURE. The waits between the tries of an add that answered "not found": 5, 10, 20, 40, then 60 seconds each, the last

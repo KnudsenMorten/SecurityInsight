@@ -597,3 +597,36 @@ Describe 'never weaker TLS, no module, no az, no secret value in logs' {
         $t | Should -Not -Match '(?im)^\s*(Import-Module|#Requires\s+-Modules)|\baz\s+(login|account|rest|keyvault|containerapp)\b|Connect-(Az|MgGraph)\b'
     }
 }
+
+Describe 'the notice mails read their secret: the ReadSecret block finds the reader after the closure is made' {
+    # A .GetNewClosure() block cannot see a dot-sourced function by its name (SIv3-RaSnapshotReaderScope): the old block
+    # { Get-SIKeyVaultSecretValue ... }.GetNewClosure() could never read the mail secret. The file is loaded the way the
+    # updater loads it -- dot-sourced into a SCRIPT scope (a harness run with &), the reader stubbed in that same scope.
+    BeforeAll {
+        $script:SavedGlobalKv = $null
+        if (Test-Path -LiteralPath 'function:global:Get-SIKeyVaultSecretValue') {
+            $script:SavedGlobalKv = (Get-Item -LiteralPath 'function:global:Get-SIKeyVaultSecretValue').ScriptBlock
+            Remove-Item -LiteralPath 'function:global:Get-SIKeyVaultSecretValue'
+        }
+        $script:KvHarness = Join-Path $TestDrive 'CtSecretHarness.ps1'
+        $h = @'
+param([string]$SIRoot, [string]$Vault)
+. (Join-Path $SIRoot 'container/updater/_shared/SI-UpdaterCustomerTrust.ps1')
+function Get-SIKeyVaultSecretValue { param([string]$VaultName, [string]$Name) "value-of-$Name-in-$VaultName" }
+$rs = New-SIUpdaterTrustSecretReader -VaultName $Vault
+[pscustomobject]@{ Reader = $rs; Value = $(if ($rs) { & $rs 'smtp-password' } else { $null }) }
+'@
+        [IO.File]::WriteAllText($script:KvHarness, $h)
+    }
+    AfterAll {
+        if ($script:SavedGlobalKv) { Set-Item -LiteralPath 'function:global:Get-SIKeyVaultSecretValue' -Value $script:SavedGlobalKv }
+    }
+    It 'the block made in a script scope returns the secret''s value when it is called later' {
+        $r = & $script:KvHarness -SIRoot $script:SIRoot -Vault 'kv-si-test'
+        $r.Reader | Should -BeOfType [scriptblock]
+        $r.Value | Should -Be 'value-of-smtp-password-in-kv-si-test'
+    }
+    It 'no vault named = no reader (the mail says it cannot read the secret)' {
+        (& $script:KvHarness -SIRoot $script:SIRoot -Vault '').Reader | Should -BeNullOrEmpty
+    }
+}

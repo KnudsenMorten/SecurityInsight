@@ -33,6 +33,9 @@
 #>
 
 if (-not (Get-Command -Name Invoke-SIAcrQueueBuild -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-AcrBuild.ps1')) }
+# 3.1.94 (UPDATE-NOTICE-1 v3, shared image-update 0.2.17): every image this roll writes keeps IU_IMAGE_DIGEST true
+# (Update-SIContainerImageDigestEnv lives in SI-UpdateRest.ps1, loaded through SI-AcrBuild.ps1; loaded here when a caller brought an older copy)
+if (-not (Get-Command -Name Get-SIImageMarkTags -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-UpdateRest.ps1')) }
 
 # ONE api-version for the read AND the PATCH (live 2026-10-06, ring 1, first fast roll: all 16 PATCHes at 2024-03-01 were
 # refused 400 "Unknown properties imageType in ContainerAppContainer are not supported" -- the template had been read by
@@ -315,7 +318,8 @@ function Get-SIJobFingerprint {
     <# PURE. What an image swap must NOT change on a Container Apps job (ARM shape), as comparable strings. #>
     param([Parameter(Mandatory)]$Job)
     $c = $Job.properties.configuration; $t = $Job.properties.template
-    $tags = @(); if ($Job.tags) { $tags = @($Job.tags.PSObject.Properties | Sort-Object Name | ForEach-Object { '{0}={1}' -f $_.Name, $_.Value }) }
+    # (the image's own marks, invardia-image / invardia-code-version, move WITH the image -- the roll reads them back on their own)
+    $tags = @(); if ($Job.tags) { $tags = @($Job.tags.PSObject.Properties | Where-Object { $_.Name -notin 'invardia-image', 'invardia-code-version' } | Sort-Object Name | ForEach-Object { '{0}={1}' -f $_.Name, $_.Value }) }
     $js = { param($o) if ($null -eq $o) { '' } else { ConvertTo-Json -InputObject $o -Depth 20 -Compress } }
     [ordered]@{
         Trigger    = [string]$c.triggerType
@@ -328,7 +332,7 @@ function Get-SIJobFingerprint {
         Registries = (& $js $c.registries)
         Identity   = $(if ($Job.identity -and $Job.identity.userAssignedIdentities) { (@($Job.identity.userAssignedIdentities.PSObject.Properties | ForEach-Object { $_.Name }) | Sort-Object) -join ';' } else { '' })
         Tags       = ($tags -join ';')
-        Env        = (@(@($t.containers) | Where-Object { $_ } | ForEach-Object { $cn = $_.name; @(@($_.env) | Where-Object { $_ } | ForEach-Object { '{0}/{1}={2}{3}' -f $cn, $_.name, $_.value, $(if ($_.secretRef) { ' secretref:' + $_.secretRef } else { '' }) }) }) | Sort-Object) -join "`n"
+        Env        = (@(@($t.containers) | Where-Object { $_ } | ForEach-Object { $cn = $_.name; @(@($_.env) | Where-Object { $_ -and [string]$_.name -ne 'IU_IMAGE_DIGEST' } | ForEach-Object { '{0}/{1}={2}{3}' -f $cn, $_.name, $_.value, $(if ($_.secretRef) { ' secretref:' + $_.secretRef } else { '' }) }) }) | Sort-Object) -join "`n"
         Command    = (@(@($t.containers) | Where-Object { $_ } | ForEach-Object { '{0}: {1} | {2}' -f $_.name, (@($_.command) -join ' '), (@($_.args) -join ' ') })) -join ';'
         Resources  = (@(@($t.containers) | Where-Object { $_ } | ForEach-Object { '{0}: {1}/{2}' -f $_.name, $_.resources.cpu, $_.resources.memory })) -join ';'
         Volumes    = (& $js $t.volumes)
@@ -349,18 +353,22 @@ function New-SIJobImagePatchBody {
         configuration (secrets come back from ARM without values; sending them would drop them). Read-only fields removed.
         Returns the JSON text.
     #>
-    param([Parameter(Mandatory)]$Job, [Parameter(Mandatory)][string]$Image, [string]$RepoPrefix = '')
+    # -CodeVersion (given at all): the version -Image was built from -- the job's tags in the SAME write (Get-SIImageMarkTags)
+    param([Parameter(Mandatory)]$Job, [Parameter(Mandatory)][string]$Image, [string]$RepoPrefix = '', [AllowEmptyString()][string]$CodeVersion)
     $tpl = ConvertTo-Json -InputObject $Job.properties.template -Depth 60 | ConvertFrom-Json
     foreach ($c in @($tpl.containers)) {
         if (-not $c) { continue }
-        if (-not $RepoPrefix -or ([string]$c.image).ToLowerInvariant().StartsWith($RepoPrefix.ToLowerInvariant())) { $c.image = $Image }
+        if (-not $RepoPrefix -or ([string]$c.image).ToLowerInvariant().StartsWith($RepoPrefix.ToLowerInvariant())) { $c.image = $Image; Update-SIContainerImageDigestEnv -Container $c }
         if ($c.resources -and $c.resources.PSObject.Properties['ephemeralStorage']) { $c.resources.PSObject.Properties.Remove('ephemeralStorage') }
     }
     # imageType = ContainerImage is the default and is unknown to older api-versions (the live 400 of 2026-10-06): never sent
     foreach ($c in (@($tpl.containers) + @($tpl.initContainers))) {
         if ($c -and $c.PSObject.Properties['imageType'] -and ([string]$c.imageType -in '', 'ContainerImage')) { $c.PSObject.Properties.Remove('imageType') }
     }
-    ConvertTo-Json -InputObject ([ordered]@{ properties = [ordered]@{ template = $tpl } }) -Depth 60 -Compress
+    $out = [ordered]@{}
+    if ($PSBoundParameters.ContainsKey('CodeVersion')) { $out.tags = Get-SIImageMarkTags -Tags $(if ($Job.PSObject.Properties['tags']) { $Job.tags } else { $null }) -Image $Image -CodeVersion $CodeVersion }
+    $out.properties = [ordered]@{ template = $tpl }
+    ConvertTo-Json -InputObject $out -Depth 60 -Compress
 }
 
 function Test-SIArmRetryable {
@@ -422,7 +430,9 @@ function Get-SIArmJobList {
 
 function Invoke-SIJobImageRoll {
     <#
-        THE PARALLEL SWAP. -Targets: @{ Name; Image } (the image each job must run). The jobs are read ONCE with
+        THE PARALLEL SWAP. -Targets: @{ Name; Image; CodeVersion } (the image each job must run; CodeVersion, when the target names
+        one: the version that image was built from, written as the job's invardia-code-version in the SAME PATCH and read back -- a
+        job whose mark does not read back is a failed job, as one whose image does not). The jobs are read ONCE with
         Get-SIArmJobList (the PATCH's own api-version) -- the template each PATCH carries and the fingerprint before;
         -Jobs (ARM shape) is used only when that read fails. One ARM PATCH per job, sent back to back in this one process
         (409 / throttled = sent again in the next pass, max -MaxPasses), then ONE job list per poll (Get-SIArmJobList)
@@ -438,7 +448,7 @@ function Invoke-SIJobImageRoll {
     if ($null -ne $armJobs -and $armJobs.Count) { $Jobs = $armJobs }
     $byName = @{}; foreach ($j in $Jobs) { if ($j) { $byName[[string]$j.name] = $j } }
     $res = @{}
-    foreach ($t in $Targets) { $res[$t.Name] = [pscustomobject]@{ Name = $t.Name; Ok = $false; Sent = $false; Image = ''; Changed = @(); Error = ''; Want = $t.Image; Before = $null } }
+    foreach ($t in $Targets) { $res[$t.Name] = [pscustomobject]@{ Name = $t.Name; Ok = $false; Sent = $false; Image = ''; Changed = @(); Error = ''; Want = $t.Image; Before = $null; Code = $(if ($t.PSObject.Properties['CodeVersion']) { [string]$t.CodeVersion } else { $null }) } }
     try {
         # 1. every PATCH, back to back
         $pending = @($Targets | ForEach-Object { $_.Name })
@@ -452,7 +462,8 @@ function Invoke-SIJobImageRoll {
                 $url = Get-SIArmUri -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $SubscriptionId, $ResourceGroup, $name) -ApiVersion $script:SIFastRollArmApi
                 $m = ''; $raw = ''
                 try {
-                    $ans = & $Rest 'PATCH' $url (New-SIJobImagePatchBody -Job $job -Image $r.Want -RepoPrefix $RepoPrefix) 'https://management.azure.com/' @{ 'Content-Type' = 'application/json' }
+                    $pb = @{ Job = $job; Image = $r.Want; RepoPrefix = $RepoPrefix }; if ($null -ne $r.Code) { $pb.CodeVersion = $r.Code }
+                    $ans = & $Rest 'PATCH' $url (New-SIJobImagePatchBody @pb) 'https://management.azure.com/' @{ 'Content-Type' = 'application/json' }
                     if ([int]$ans.Status -ge 200 -and [int]$ans.Status -lt 300) { $r.Sent = $true; $r.Error = '' } else { $m = Format-SIRestFailure -Response $ans; $raw = "$($ans.Body)" }
                 } catch { $m = $_.Exception.Message }
                 # the whole answer is classified, not the 400-character line (the registry's words come at its end)
@@ -485,6 +496,7 @@ function Invoke-SIJobImageRoll {
                 $r.Changed = @(Compare-SIJobFingerprint -Before $r.Before -After (Get-SIJobFingerprint -Job $j))
                 if ($state -eq 'Failed') { $r.Error = 'provisioning failed' }
                 elseif ($r.Image -ne $r.Want) { $r.Error = ("reads back '{0}', expected '{1}'" -f $r.Image, $r.Want) }
+                elseif ($null -ne $r.Code -and (Get-SIResourceTag -Resource $j -Name (Get-SIImageMarkNames).Code) -cne $r.Code) { $r.Error = ("its version mark (invardia-code-version) reads back '{0}', expected '{1}'" -f (Get-SIResourceTag -Resource $j -Name (Get-SIImageMarkNames).Code), $r.Code) }
                 elseif ($r.Changed.Count) { $r.Error = ('more than the image changed: {0}' -f ($r.Changed -join ', ')) }
                 else { $r.Ok = $true }
             }

@@ -12,12 +12,15 @@
       * NEVER the engine's: caj-si-updater, caj-si-image-check, caj-si-index-build (the updater identity), caj-si-dbinit (the
         dbinit identity), caj-si-support-query (the support read identity), caj-si-supportsql / caj-si-supportread (the SQL
         identity, one-off), caj-si-asset-tagging (the tagging identity), caj-si-signin-methods (retired), and the vendor jobs
-        caj-si-image-patch / caj-si-watch.
-      * KEPT FOR NOW on the two request paths (the owner decides their design -- framework decision asked by Invardia
-        2026-12-11): the updater, image-check, index-build, dbinit and asset-tagging. Refusing them today would remove what a
-        person uses (Operations > Jobs: Run now and the schedule change of each; the orchestration switch of asset tagging; a
-        manual index rebuild; a database setup run again; "apply settings" on the updater). Every OTHER job that is not the
-        engine's own is refused there.
+        caj-si-image-patch / caj-si-watch, and Invardia's shared image-update job caj-si-image-update (the updater identity).
+      * STARTED THROUGH ITS QUEUE (framework RIGHTS-1 7b, decision d9d532f5): the updater, image-check, index-build, dbinit and
+        asset-tagging. The request paths accept them (Run now, a schedule change). A start (or asset tagging's stop) is ONE
+        request on the job's own si-wake-* queue, answered by caj-si-updater-wake as the updater identity; a schedule change is
+        left in cfg.JobTriggerRequest for the updater's own step (Invoke-SIUpdaterJobTriggerStep, -OnlyJobs = this list), which
+        the runner asks for with an apply-settings request. While a job's queue is not proven ready at the install
+        (engine\_shared\SI-WakeSend.ps1 Get-SIWakeAccount -Target), a start falls back to the direct start, made with the engine's
+        right on the resource group until Invardia takes that off. SIv3-EngineDirectStarts names every such place.
+      * KEPT (the engine can only start or change the job itself): NONE. Every OTHER job that is not the engine's own is refused.
     PURE. PS 5.1 and 7.
 #>
 
@@ -25,8 +28,23 @@ $script:SIEngineJobScope = [ordered]@{
     Never = @('caj-si-updater', 'caj-si-image-check', 'caj-si-index-build', 'caj-si-dbinit', 'caj-si-support-query', 'caj-si-supportsql',
               'caj-si-supportread', 'caj-si-asset-tagging', 'caj-si-signin-methods', 'caj-si-image-patch', 'caj-si-watch',
               # d9d532f5: the wake receiver runs as the UPDATER identity -- never the engine's, never touched by its requests
-              'caj-si-updater-wake')
-    Kept  = @('caj-si-updater', 'caj-si-image-check', 'caj-si-index-build', 'caj-si-dbinit', 'caj-si-asset-tagging')
+              'caj-si-updater-wake',
+              # 3.1.94: Invardia's shared image-update job runs as the UPDATER identity -- never the engine's, and no queue starts it
+              'caj-si-image-update')
+    # the jobs of another identity the engine asks for through their queue (and the updater changes the schedule of)
+    QueueStart = @('caj-si-updater', 'caj-si-image-check', 'caj-si-index-build', 'caj-si-dbinit', 'caj-si-asset-tagging')
+    # WHO MAKES THE START: 'si' = SecurityInsight by itself (the pipeline, the heartbeat, the data sync); 'person' = only a person's Run
+    # now in the web app (engine\job-requests). The per-install report uses it (setup\_shared\SI-WakeReport.ps1);
+    # SIv3-EngineDirectStarts checks it against the code.
+    StartedBy = [ordered]@{ 'caj-si-updater' = 'si'; 'caj-si-image-check' = 'person'; 'caj-si-index-build' = 'si'; 'caj-si-dbinit' = 'person'; 'caj-si-asset-tagging' = 'si' }
+    # EMPTY: no job of another identity is left that the engine can only start or change itself
+    Kept  = @()
+}
+
+function Test-SIEngineJobQueueStart {
+    <# PURE. Is -Job one of the jobs of another identity that are started through their queue (and changed by the updater)? #>
+    param([string]$Job)
+    @($script:SIEngineJobScope.QueueStart) -contains ([string]$Job).Trim().ToLowerInvariant()
 }
 
 function Get-SIEngineJobScopeContract { $script:SIEngineJobScope }
@@ -92,6 +110,7 @@ function Test-SIEngineJobInScope {
     param([Parameter(Mandatory)][string]$Job, $Scope)
     if (-not $Scope -or -not $Scope.Ok) { return @{ Ok = $true; Why = '' } }
     if (@($Scope.Own) -contains $Job) { return @{ Ok = $true; Why = '' } }
-    if ($script:SIEngineJobScope.Kept -contains $Job) { return @{ Ok = $true; Why = ('{0} runs as another identity; it is still started here until the owner decides its design (#1672)' -f $Job) } }
+    if (@($script:SIEngineJobScope.Kept) -contains $Job) { return @{ Ok = $true; Why = ('{0} runs as another identity; it is still started here until the owner decides its design (#1672)' -f $Job) } }
+    if (@($script:SIEngineJobScope.QueueStart) -contains $Job) { return @{ Ok = $true; Why = ('{0} runs as another identity; it is started through its queue and its schedule is changed by the updater (RIGHTS-1 7b)' -f $Job) } }
     @{ Ok = $false; Why = ('{0} does not run as the engine identity -- the engine acts only on its own jobs (#1672)' -f $Job) }
 }

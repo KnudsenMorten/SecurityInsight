@@ -44,6 +44,8 @@ $script:SIPipeline = @{
     DefaultId       = 'daily'
     DefaultName     = 'Daily pipeline'
     LockStaleMinutes = 15
+    # an update that waits and never starts holds new runs back for this long after the last run ended, then one run goes first
+    UpdateStartHours = 2
     # a RUN that has ended (#700: Cancelled = ended on purpose by a person or by the updater -- never resumed)
     RunFinished     = @('Succeeded', 'Failed', 'Stopped', 'Cancelled')
     # THE SOURCES: the Collect steps that each read one family of sources and write its records. A failed one is a DROPOUT
@@ -1791,7 +1793,11 @@ function Invoke-SIPipelineDrain {
              ended without taking it away (or that it could not be started) is said, and the queue runs. #1129: the
              install's lock is released BEFORE the updater is started (-StartUpdate { param($Waits, $BeforeStart) } calls
              $BeforeStart right before its start), so the update's run gate finds the install free and installs instead of
-             deferring on this runner's lock; a start that fails after that release ends the wake-up (the next one runs the queue);
+             deferring on this runner's lock; a start that fails after that release ends the wake-up (the next one asks for the updater
+             again: the wait mark stays until the updater itself holds the lock, so no new run starts in between). NEVER A
+             STANDSTILL: the mark was set and the last run ended more than UpdateStartHours ago, and no updater has been seen since the
+             mark (-StartUpdate's answer without Seen) -- it is asked for once more under the lock, and ONE run goes first whatever
+             the sending said; the update waits for that run, and the hours count anew from its end;
           then the queued requests run one after the other, oldest first, until the queue is empty; the lock is beaten
              on every save;
           5. the lock is released.
@@ -1800,7 +1806,7 @@ function Invoke-SIPipelineDrain {
         runs, else why; a failing check never stops the pipeline), -CodeCurrent { } ($false once an update has replaced the
         code this runner runs; a failing check counts as current), -UpdateWaits { } ($null = no update waits, else
         @{ Kind run | store; SinceUtc; SetUtc; Reason }; a failing check holds nothing back), -StartUpdate { param($Waits, $BeforeStart) }
-        (@{ Started; Text }), -Now, -Log.
+        (@{ Started; Text; Seen = an execution of the updater started since the mark }), -Now, -Log.
         A RUNNER NEVER STARTS A NEW RUN ON REPLACED CODE: one execution drains the queue, and a long run outlives an update
         (the update never stops a running pipeline; since 2026-10-23 it waits for it). Before it takes ANOTHER request after a run it did, it asks -CodeCurrent;
         replaced = it ends here and the next wake-up -- a new execution, on the installed version -- takes the queue (live
@@ -1941,7 +1947,7 @@ function Invoke-SIPipelineDrain {
         $handOff = {
             if (-not $UpdateWaits) { return $false }
             $wt = $null
-            try { $wt = & $UpdateWaits } catch { & $Log 'WARN' ('whether an update waits for the pipeline could not be read ({0}) -- the queue runs' -f $_.Exception.Message); return $false }
+            try { $wt = & $UpdateWaits } catch { & $Log 'WARN' ('whether an update waits for the pipeline could not be read ({0}) -- the queue runs. An update may be waiting: it is then installed after this run' -f $_.Exception.Message); return $false }
             if (-not $wt) { return $false }
             if ($null -ne $hand.Mark -and $wt.SetUtc -and ([datetime]$wt.SetUtc).ToUniversalTime() -eq $hand.Mark) { return $hand.Hold }
             $hand.Mark = $(if ($wt.SetUtc) { ([datetime]$wt.SetUtc).ToUniversalTime() } else { [datetime]::MinValue }); $hand.Hold = $false
@@ -1952,7 +1958,13 @@ function Invoke-SIPipelineDrain {
             # of kind 'store' holds no run back, so its lock is kept (the queue may still run under it).
             $relCtl = $Control; $relHolder = $Holder; $relHand = $hand; $relLog = $Log
             $releaseFirst = $null
-            if ([string]$wt.Kind -ne 'store') {
+            # judged by the outcome: hours after the mark and after the last run's end no updater has started (below) = one run goes first
+            $late = $false
+            try {
+                $lr = & $LoadLast; $cut = ([datetime](& $Now)).ToUniversalTime().AddHours(-$script:SIPipeline.UpdateStartHours)
+                $late = [bool]([string]$wt.Kind -ne 'store' -and $wt.SetUtc -and $lr -and $lr.EndedUtc -and ([datetime]$wt.SetUtc).ToUniversalTime() -le $cut -and ([datetime]$lr.EndedUtc).ToUniversalTime() -le $cut)
+            } catch { $late = $false }
+            if ([string]$wt.Kind -ne 'store' -and -not $late) {
                 $releaseFirst = {
                     try { $relCtl.ReleaseLock($relHolder); $relHand.Released = $true; & $relLog 'INFO' 'the install''s lock is released before the updater is started -- the update finds the install free' }
                     catch { & $relLog 'WARN' ('the install''s lock could not be released before the updater is started ({0}) -- it frees itself when its heartbeat is old' -f $_.Exception.Message) }
@@ -1962,6 +1974,11 @@ function Invoke-SIPipelineDrain {
             if ($StartUpdate) {
                 try { $st = & $StartUpdate $wt $releaseFirst } catch { $st = [pscustomobject]@{ Started = $false; Text = ('the updater could not be started ({0})' -f $_.Exception.Message) } }
             } else { $st = [pscustomobject]@{ Started = $false; Text = 'this runner cannot start the updater' } }
+            if ($late -and -not ($st -and $st.PSObject.Properties['Seen'] -and $st.Seen)) {
+                & $Log 'WARN' ('an update of SecurityInsight has waited since {0:yyyy-MM-dd HH:mm}Z and did not start ({1}) -- a run goes first, and the update follows it' -f ([datetime]$wt.SinceUtc).ToUniversalTime(), $(if ($st -and $st.Text) { $st.Text } else { 'the updater was not started' }))
+                $hand.Mark = $null   # asked again after that run: the hours count anew from its end
+                return $false
+            }
             if ($hand.Released -and -not ($st -and $st.Started)) {
                 # the lock is given up already: this runner takes nothing more -- the next wake-up runs the queue (or starts the updater)
                 & $Log 'WARN' ('an update of SecurityInsight waits for the pipeline, but {0} -- the install''s lock was released for it, so what waits in the queue starts on the next wake-up' -f $(if ($st -and $st.Text) { $st.Text } else { 'the updater was not started' }))

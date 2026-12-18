@@ -32,11 +32,11 @@
     and the queue are read from the install's OWN jobs (never a name pattern); -Server / -Databases / -StorageAccount
     override them.
 
-    -Apply makes the steps (all, or the ones named in -Steps), each READ BACK, and writes ONE rollback record with what was
+    -Apply makes the steps (all, or the ones named in -Steps), each READ BACK, and writes ONE record with what was
     there before: a JSON file on this machine (the path is printed) and a short row in the install's database
     (cfg.InstallState 'SupportStandingAccess' -- the heartbeat reads it and reports the new state as expected). Then it
     waits -ObserveMinutes and counts the install's runs since the change and the failures. One install at a time.
-    -Rollback <record> -Apply puts back exactly what the record says was there: the group membership first, then db_owner.
+    Nothing puts the two rights back (framework SQLADMIN-SUPPORT-NEVER-1): -Rollback is refused. The record says what was there.
 
     Afterwards: a support session opens admin through the support grant job (just in time) and closes it again; the
     heartbeat reports "just in time" as the expected state and names it when a standing right comes back. The record's
@@ -47,9 +47,9 @@
     THE STATE ROW (cfg.InstallState 'SupportStanding', what the heartbeat's setup step support-grant-jit reads; the same row
     and shape the updater writes, setup\_shared\SI-SupportStandingUpdate.ps1): -Apply writes it 'ok' ONLY when every step
     completed AND this run's own read-back proves the end state -- no db_owner in any product database AND not a member of
-    the SQL admin group. When the plan already reads that end state, -Apply changes nothing (no rollback record) and writes
-    only the row. A read-back that does not prove it writes no row (said). -Rollback -Apply writes it 'missing' (put back on
-    purpose), in the same statement as the record's row. Under the support grant like the record's row (live 2026-11-09:
+    the SQL admin group. When the plan already reads that end state, -Apply changes nothing (no record) and writes
+    only the row. A read-back that does not prove it writes no row (said).
+    Under the support grant like the record's row (live 2026-11-09:
     without it the heartbeat kept "standing admin remains" from an old updater row until the next release).
 
     THE READS once the Support app is read-only (si_support_read: no data): the install's records (cfg.InstallState), the
@@ -64,10 +64,7 @@
     precondition, and exactly what -Apply would change. Nothing is changed.
 .EXAMPLE
     .\setup\Remove-SISupportStandingAccess.ps1 -ResourceGroup <rg> -Apply
-    Removes db_owner in every product database, then the admin group membership; reads each back; writes the rollback record.
-.EXAMPLE
-    .\setup\Remove-SISupportStandingAccess.ps1 -ResourceGroup <rg> -Rollback <record.json> -Apply
-    Puts back what the record says was there (without -Apply: shows what it would put back).
+    Removes db_owner in every product database, then the admin group membership; reads each back; writes the record.
 
 .LINK
     https://invardia.com/docs/si/scripts/Remove-SISupportStandingAccess/
@@ -80,7 +77,7 @@ param(
     [switch]$Apply,
     # db-owner, admin-group (default: both, in that order)
     [string[]]$Steps = @(),
-    # a rollback record (the JSON file an -Apply run printed)
+    # refused since 3.1.99 (SQLADMIN-SUPPORT-NEVER-1): kept only so an old command gets a plain answer
     [string]$Rollback = '',
     # overrides (an install whose jobs do not name them); never guessed
     [string]$Server,
@@ -99,7 +96,12 @@ param(
     [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
     [switch]$PassThru,
     # TEST SEAM: the support grant's open / close (the Support session's Open- / Close-InvardiaSupportGrant)
-    [System.Collections.IDictionary]$SupportGrant
+    [System.Collections.IDictionary]$SupportGrant,
+    # SUPPORT-CHANGE-SIGNED-1 (#1667): the SUP ticket a signed support grant open needs at an install on 3.1.99 or later (else the Support session's)
+    [string]$Ticket = '',
+    # SUPPORT-CHANGE-SIGNED-1: open the support grant signed (-Signed) or unsigned (-Unsigned) whatever the install's version tag says
+    [switch]$Signed,
+    [switch]$Unsigned
 )
 #Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
 # framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
@@ -108,6 +110,7 @@ $siRun = Start-SIScriptRun -Script 'Remove-SISupportStandingAccess' -Quiet:([boo
 if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
 try {
 $ErrorActionPreference = 'Stop'
+if ($Rollback) { throw 'Refused: -Rollback is gone -- the Invardia Support app never administers the database, so its standing admin is not put back (admin comes just in time, in a support session). Nothing was changed.' }
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1'))
@@ -122,7 +125,7 @@ $stateName = 'SupportStandingAccess'
 # the state row the heartbeat's setup step support-grant-jit reads -- the SAME row and shape the updater writes
 # (setup\_shared\SI-SupportStandingUpdate.ps1: New-SISupportStandingStateValue)
 $standingRow = [string](Get-SISupportStandingNames).StateRow
-$savePurpose = 'the rollback record''s row in the install (cfg.InstallState)'
+$savePurpose = 'the record''s row in the install (cfg.InstallState)'
 $known = @('db-owner', 'admin-group')
 $readRole = [string](Get-SISupportGrantContract).ReadRole
 
@@ -145,14 +148,14 @@ function Invoke-Db([string]$Database, [string]$Purpose, [string]$Query, [switch]
     @(& $S $Server $Database $Query ('SI support standing access{0}: {1}' -f $who, $Purpose) ([bool]$ReadOnly) | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
 }
 function Write-Line([string]$Text, [string]$Color = 'Gray') { Write-Host ('  ' + $Text) -ForegroundColor $Color }
-# THE RECORD'S ROW in the install (cfg.InstallState): once the Support app is read-only there (after this change, or a
-# rollback whose admin group membership has not reached the database yet), the row is written under the support grant --
+# THE RECORD'S ROW in the install (cfg.InstallState): once the Support app is read-only there (after this
+# change), the row is written under the support grant --
 # opened for it and closed again. A grant that cannot be opened leaves the row unwritten: Save-SICutoverRecord says so
 # (a warning; the local file is the record), the change itself is never undone for it.
 $saveSql = {
     param([string]$Server, [string]$Database, [string]$Query, [string]$Reason, [bool]$ReadOnly)
     $sg = $SupportGrant
-    if (-not $sg) { $sg = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount }
+    if (-not $sg) { $sg = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount -Ticket $Ticket -OpenMode $(if ($Signed) { 'signed' } elseif ($Unsigned) { 'unsigned' } else { '' }) }
     $ga = Get-SISupportGrantArgs -SupportGrant $sg -Say { param([string]$t, [string]$c) Write-Host ('  ' + $t) -ForegroundColor $(if ($c) { $c } else { 'Gray' }) }
     $ga['Purpose'] = $savePurpose; $ga['Tool'] = $scriptName; $ga['GrantLevel'] = 'setup'; $ga['WriteKind'] = 'audit'
     $ga['Do'] = { & $S $Server $Database $Query $Reason $ReadOnly }
@@ -162,10 +165,10 @@ $saveSql = {
     $g.Value
 }
 # THE STATE ROW (cfg.InstallState 'SupportStanding'): the statement that writes it -- -Outcome ok only after this run's OWN
-# read-back proved the end state (Test-StandingEndState), rollback = 'missing' with its reason. Literal values (Invardia's
+# read-back proved the end state (Test-StandingEndState). Literal values (Invardia's
 # audited SQL call takes no parameters); the value is the updater's shape, never a second format.
-function Get-StandingRowSql([ValidateSet('ok', 'rollback')][string]$Outcome, [string]$DbOwner = 'kept', [string]$Group = 'member') {
-    $verdict = if ($Outcome -eq 'ok') { New-SISupportStandingStepVerdict -Outcome ok } else { New-SISupportStandingStepVerdict -Outcome rollback -DbOwner $DbOwner -Group $Group }
+function Get-StandingRowSql {
+    $verdict = New-SISupportStandingStepVerdict -Outcome ok
     Get-SICutoverInstallStateSql -Name $standingRow -Value (New-SISupportStandingStateValue -Verdict $verdict -NowUtc ([datetime]::UtcNow)) -By $scriptName
 }
 # writes the 'ok' row in the Pro database under the support grant (the Support app is read-only by now: opened for the row,
@@ -173,10 +176,10 @@ function Get-StandingRowSql([ValidateSet('ok', 'rollback')][string]$Outcome, [st
 function Save-StandingRow {
     $script:savePurpose = 'the support standing state row in the install (cfg.InstallState SupportStanding)'
     try {
-        $null = & $saveSql $Server $proDb (Get-StandingRowSql -Outcome ok) ('SI support standing access{0}: the state row (no standing admin, read back)' -f $who) $false
+        $null = & $saveSql $Server $proDb (Get-StandingRowSql) ('SI support standing access{0}: the state row (no standing admin, read back)' -f $who) $false
         'state row: no standing admin recorded for the heartbeat (cfg.InstallState SupportStanding, ok)'
     } catch { 'state row: NOT written ({0}) -- the heartbeat names the standing admin until the row is written: run -Apply again' -f (($_.Exception.Message -split "`n")[0]) }
-    finally { $script:savePurpose = 'the rollback record''s row in the install (cfg.InstallState)' }
+    finally { $script:savePurpose = 'the record''s row in the install (cfg.InstallState)' }
 }
 
 # ---------------------------------------------------------------------------------------------------- THE STATEMENTS
@@ -208,17 +211,13 @@ SELECT CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN N'-' ELSE ISNULL((S
        CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'$stateName'), N'') END AS Record;
 "@
 }
-function Get-DbOwnerChangeSql([string]$AppId, [ValidateSet('remove', 'restore')][string]$Change) {
-    # ONE transaction: only db_owner, only the Support app's own user; the user and its read-only role stay
+function Get-DbOwnerChangeSql([string]$AppId) {
+    # ONE transaction: only db_owner, taken OFF, only the Support app's own user; the user and its read-only role stay
     $sid = ConvertTo-SISupportGrantSid -ClientId $AppId
-    $guard = if ($Change -eq 'remove') {
+    $guard =
         "IF NOT EXISTS (SELECT 1 FROM sys.database_role_members WHERE role_principal_id = DATABASE_PRINCIPAL_ID(N'$readRole') AND member_principal_id = DATABASE_PRINCIPAL_ID(@n)) THROW 51674, N'the Support app is not in the read-only role $readRole here -- nothing was changed', 1;"
-    } else { '' }
-    $act = if ($Change -eq 'remove') {
+    $act =
         "IF EXISTS (SELECT 1 FROM sys.database_role_members WHERE role_principal_id = DATABASE_PRINCIPAL_ID(N'db_owner') AND member_principal_id = DATABASE_PRINCIPAL_ID(@n)) BEGIN SET @s = N'ALTER ROLE db_owner DROP MEMBER ' + QUOTENAME(@n) + N';'; EXEC (@s); END"
-    } else {
-        "IF NOT EXISTS (SELECT 1 FROM sys.database_role_members WHERE role_principal_id = DATABASE_PRINCIPAL_ID(N'db_owner') AND member_principal_id = DATABASE_PRINCIPAL_ID(@n)) BEGIN SET @s = N'ALTER ROLE db_owner ADD MEMBER ' + QUOTENAME(@n) + N';'; EXEC (@s); END"
-    }
 @"
 SET XACT_ABORT ON;
 DECLARE @s nvarchar(400);
@@ -262,79 +261,12 @@ function Wait-Member([string]$SpId, [string]$GroupId, [bool]$Want) {
     $false
 }
 
-$result = [ordered]@{ Action = $(if ($Rollback) { 'rollback' } elseif ($Apply) { 'apply' } else { 'plan' }); Ok = $false; Ready = $false; Refused = $false
+$result = [ordered]@{ Action = $(if ($Apply) { 'apply' } else { 'plan' }); Ok = $false; Ready = $false; Refused = $false
                       Server = ''; Databases = @(); Preconditions = @(); Plan = @(); Lines = @(); RolesAfter = [ordered]@{}; MemberAfter = $null
                       SignInAfter = ''; RecordPath = $null; InstallLine = ''; Observation = $null; ReadGrant = '' }
 function Complete-Run([int]$Code) {
     if ($PassThru) { return [pscustomobject]$result }
     if ($Code) { exit $Code }
-}
-
-# ---------------------------------------------------------------------------------------------------- ROLLBACK
-if ($Rollback) {
-    if (-not (Test-Path -LiteralPath $Rollback)) { throw ('Refused: the rollback record {0} is not there. Nothing was changed.' -f $Rollback) }
-    $rec = Get-Content -LiteralPath $Rollback -Raw | ConvertFrom-Json
-    if ([string]$rec.script -ne $scriptName) { throw ('Refused: {0} is a record of {1}, not of {2}. Nothing was changed.' -f $Rollback, [string]$rec.script, $scriptName) }
-    if ([string]$rec.resourceGroup -and [string]$rec.resourceGroup -ne $ResourceGroup) { throw ('Refused: the record is for resource group {0}, not {1}. Nothing was changed.' -f [string]$rec.resourceGroup, $ResourceGroup) }
-    $Server = [string]$rec.sqlServer; $result.Server = $Server
-    $grp = Get-SICutoverProp $rec @('before', 'admin-group')
-    $dbo = Get-SICutoverProp $rec @('before', 'db-owner')
-    $app = [string](Get-SICutoverProp $rec @('supportAppId'))
-    $dbsBefore = @(@(Get-SICutoverProp $dbo @('databases')) | Where-Object { $_ -and (@([string](Get-SICutoverProp $_ @('roles')) -split ',') -contains 'db_owner') })
-    $wantGroup = $grp -and [bool](Get-SICutoverProp $grp @('member'))
-    Write-Host ('SecurityInsight -- put the Support app''s standing admin back{0}: {1}{2}' -f $who, $Server, $(if ($Apply) { '' } else { ' -- PLAN (nothing is changed; add -Apply)' })) -ForegroundColor Cyan
-    $result.Plan = @(
-        $(if ($wantGroup) { 'admin-group: the Support app back into {0} (it was a member)' -f [string](Get-SICutoverProp $grp @('groupName')) } else { 'admin-group: nothing to put back (it was not a member)' })
-        $(if ($dbsBefore.Count) { 'db-owner: the Support app''s user back into db_owner in {0}' -f ((@($dbsBefore | ForEach-Object { [string](Get-SICutoverProp $_ @('database')) })) -join ', ') } else { 'db-owner: nothing to put back' })
-    )
-    foreach ($l in $result.Plan) { Write-Line $l 'White' }
-    if (-not $Apply) { Write-Line 'PLAN ONLY -- nothing was changed. Add -Apply to put it back.' 'Yellow'; $result.Ok = $true; return (Complete-Run 0) }
-    $started = [datetime]::UtcNow
-    $record = New-SICutoverRecord -Script $scriptName -Environment $Environment -Shape ([pscustomobject]@{ SubscriptionId = [string]$rec.subscriptionId; ResourceGroup = $ResourceGroup; SqlFqdn = $Server; Database = [string]$rec.database }) -Now $started
-    $record['supportAppId'] = $app; $record['rollbackOf'] = (Split-Path -Leaf $Rollback)
-    $recPath = Get-SICutoverRecordPath -Directory $RecordDirectory -Script $scriptName -Environment $Environment -Now $started
-    $ok = $true; $lines = New-Object System.Collections.Generic.List[string]
-    # ADD in the reverse order of the removal: the group first (it gives the right to put db_owner back)
-    if ($wantGroup) {
-        $gid = [string](Get-SICutoverProp $grp @('groupId')); $spId = [string](Get-SICutoverProp $grp @('servicePrincipalId'))
-        try {
-            if (-not (Test-Member -SpId $spId -GroupId $gid)) {
-                $null = & $G 'POST' ('https://graph.microsoft.com/v1.0/groups/{0}/members/$ref' -f $gid) @{ '@odata.id' = ('https://graph.microsoft.com/v1.0/directoryObjects/{0}' -f $spId) }
-            }
-            $back = Wait-Member -SpId $spId -GroupId $gid -Want $true
-            $result.MemberAfter = $back
-            $record.applied = @($record.applied) + @('rollback-admin-group')
-            if ($back) { $lines.Add('admin-group: the Support app is a member again (read back from its side, checkMemberGroups)') } else { $ok = $false; $lines.Add('admin-group: sent, but not read back as a member yet -- run the rollback again in a few minutes') }
-        } catch { $ok = $false; $lines.Add(('admin-group: NOT put back ({0})' -f $_.Exception.Message)) }
-    }
-    foreach ($d in $dbsBefore) {
-        $db = [string](Get-SICutoverProp $d @('database'))
-        $done = $false; $why = ''
-        for ($i = 1; $i -le $ReadBackTries -and -not $done; $i++) {
-            try {
-                $r = @(Invoke-Db -Database $db -Purpose 'rollback -- the Support app''s user back into db_owner (one transaction)' -Query (Get-DbOwnerChangeSql -AppId $app -Change 'restore'))[0]
-                $roles = @((Get-Val $r 'Roles') -split ',' | Where-Object { $_ })
-                $result.RolesAfter[$db] = $roles
-                $done = $roles -contains 'db_owner'
-            } catch { $why = $_.Exception.Message }
-            # the restored group membership reaches the database's sign-in after a few minutes: tried again
-            if (-not $done -and $i -lt $ReadBackTries) { & $Sleep $ReadBackSeconds }
-        }
-        if ($done) { $lines.Add(('{0}: db_owner again (read back: {1})' -f $db, (@($result.RolesAfter[$db]) -join ', '))) } else { $ok = $false; $lines.Add(('{0}: db_owner NOT put back{1}' -f $db, $(if ($why) { " ($why)" } else { '' }))) }
-    }
-    if ($dbsBefore.Count) { $record.applied = @($record.applied) + @('rollback-db-owner') }
-    # the state row goes with the record's row, in the SAME statement (one support grant at most): 'missing', put back on
-    # purpose -- never 'ok' after a rollback; the updater does not re-check or take it again after a rollback
-    $rbDb = if (@($result.RolesAfter.Keys | Where-Object { @($result.RolesAfter[$_]) -contains 'db_owner' }).Count) { 'kept' } else { 'unknown' }
-    $rbGroup = if ($result.MemberAfter -eq $true) { 'member' } else { 'unknown' }
-    $rbRowSql = Get-StandingRowSql -Outcome rollback -DbOwner $rbDb -Group $rbGroup
-    $rbSql = { param([string]$Server, [string]$Database, [string]$Query, [string]$Reason, [bool]$ReadOnly) & $saveSql $Server $Database ($Query + "`n" + $rbRowSql) $Reason $ReadOnly }
-    $sv = Save-SICutoverRecord -Record $record -Path $recPath -Sql $rbSql -StateName $stateName
-    $result.RecordPath = $recPath; $result.InstallLine = [string]$sv.InstallLine
-    $result.Lines = $lines.ToArray(); $result.Ok = $ok
-    foreach ($l in $result.Lines) { Write-Line $l $(if ($ok) { 'Green' } else { 'Yellow' }) }
-    Write-Line ('record: {0}{1}' -f $recPath, $(if ($sv.InstallLine) { ' -- ' + $sv.InstallLine } else { '' })) 'Cyan'
-    return (Complete-Run $(if ($ok) { 0 } else { 1 }))
 }
 
 # ---------------------------------------------------------------------------------------------------- SHAPE
@@ -420,7 +352,7 @@ if ($WhatIfPreference) {
     $rg = [pscustomobject]@{ Asked = $false; Opened = $false; Closed = $false; Why = '-WhatIf asks no support grant' }
 } else {
 $rsg = $SupportGrant
-if (-not $rsg) { $rsg = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount }
+if (-not $rsg) { $rsg = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount -Ticket $Ticket -OpenMode $(if ($Signed) { 'signed' } elseif ($Unsigned) { 'unsigned' } else { '' }) }
 $rga = Get-SISupportGrantArgs -SupportGrant $rsg -Say { param([string]$t, [string]$c) Write-Host ('  ' + $t) -ForegroundColor $(if ($c) { $c } else { 'Gray' }) }
 $rga['Purpose'] = 'read the install''s records, the support grant and the Support app''s roles (plan and preconditions; nothing written)'
 $rga['Tool'] = $scriptName; $rga['GrantLevel'] = 'troubleshoot'; $rga['WriteKind'] = 'audit'
@@ -522,7 +454,7 @@ if ($gid) { Write-Line ('admin group      : {0} -- the Support app is {1}a membe
 foreach ($p in $pre) { Write-Line ('{0} {1}: {2}' -f $(if ($p.Ok) { '[ok]     ' } else { '[NOT OK] ' }), $p.Name, $p.Detail) $(if ($p.Ok) { 'Gray' } else { 'Yellow' }) }
 foreach ($k in $want) { Write-Line ('{0,-12}: {1}' -f $k, $planLines[$k]) $(if ($planLines[$k] -match '^nothing|^not known') { 'DarkGray' } else { 'White' }) }
 $result.Plan = @($want | ForEach-Object { '{0}: {1}' -f $_, $planLines[$_] })
-Write-Line 'No SecurityInsight install, update, repair or private-network step adds either right again (#1374): only Grant-SISupportAccess / Grant-SISupportAppDatabase -LegacyStandingAccess (on Invardia''s word) and -Rollback do -- after the change the heartbeat names it when a standing right is back.' 'DarkGray'
+Write-Line 'No SecurityInsight install, update, repair or private-network step adds either right again (#1374): nothing SecurityInsight ships does -- after the change the heartbeat names it when a standing right is back.' 'DarkGray'
 
 if (-not $endBefore) { Write-Line 'already in the end state (read in this run): no db_owner in any product database, not a member of the SQL admin group -- -Apply changes nothing and records it for the heartbeat (cfg.InstallState SupportStanding)' 'White' }
 
@@ -568,7 +500,7 @@ foreach ($k in $want) {
         'db-owner' {
             foreach ($db in $dbs) {
                 try {
-                    $r = @(Invoke-Db -Database $db -Purpose 'db-owner -- the Support app''s user out of db_owner (one transaction; its user and the read-only role stay)' -Query (Get-DbOwnerChangeSql -AppId $SupportAppId -Change 'remove'))[0]
+                    $r = @(Invoke-Db -Database $db -Purpose 'db-owner -- the Support app''s user out of db_owner (one transaction; its user and the read-only role stay)' -Query (Get-DbOwnerChangeSql -AppId $SupportAppId))[0]
                     $now = @(Get-Roles -Database $db -AppId $SupportAppId)
                     $result.RolesAfter[$db] = $now
                     if (($now -contains 'db_owner') -or ($now -notcontains $readRole)) { $ok = $false; $lines.Add(('{0}: read back {1} -- NOT as intended' -f $db, ($now -join ', '))) }
@@ -589,7 +521,7 @@ foreach ($k in $want) {
                     $gone = Wait-Member -SpId $sp.Id -GroupId $gid -Want $false
                     $result.MemberAfter = -not $gone
                     if ($gone) { $lines.Add(('admin-group: the Support app is no longer a member of {0} (read back from its side, checkMemberGroups)' -f [string]$shape.AdminGroup.displayName)) }
-                    else { $ok = $false; $lines.Add('admin-group: removed, but still read back as a member -- run the plan again in a few minutes; -Rollback puts it back') }
+                    else { $ok = $false; $lines.Add('admin-group: removed, but still read back as a member -- run the plan again in a few minutes') }
                 } catch { $ok = $false; $result.MemberAfter = $true; $lines.Add(('admin-group: NOT removed ({0})' -f $_.Exception.Message)) }
             }
             if ($groupStanding -and @($groupStanding.Standing).Count) {
@@ -635,8 +567,7 @@ if ($ok) {
 } else { $lines.Add('state row: not written -- not every step completed') }
 $result.Lines = $lines.ToArray(); $result.Ok = $ok
 foreach ($l in $result.Lines) { Write-Line $l $(if ($ok) { 'Green' } else { 'Yellow' }) }
-Write-Line ('rollback record: {0}{1}' -f $recPath, $(if ($result.InstallLine) { ' -- ' + $result.InstallLine } else { '' })) 'Cyan'
-Write-Line ('rollback: .\setup\{0}.ps1 -ResourceGroup {1} -Rollback ''{2}'' -Apply' -f $scriptName, $ResourceGroup, $recPath) 'DarkGray'
+Write-Line ('record: {0}{1}' -f $recPath, $(if ($result.InstallLine) { ' -- ' + $result.InstallLine } else { '' })) 'Cyan'
 if (@($shape.Jobs).Count) {
     Write-Line ('waiting {0} minute(s), then counting the runs since the change ...' -f $ObserveMinutes) 'DarkGray'
     $obs = Wait-SICutoverObservation -Arm $seams.Arm -Shape $shape -Since $started -Minutes $ObserveMinutes -Sleep $Sleep

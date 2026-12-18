@@ -1,0 +1,29 @@
+{
+  "version": "3.1.99",
+  "date": "2026-12-17",
+  "type": "security",
+  "summary": "Security update: Microsoft's .NET 10.0.405 SDK image of 17 December 2026; new Microsoft images arrive within 15 minutes.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Microsoft's newest .NET images",
+      "text": "SecurityInsight is rebuilt with Microsoft's .NET 10.0.405 SDK image of 17 December 2026."
+    },
+    {
+      "title": "Security images arrive within 15 minutes",
+      "text": "Your installation checks for a new Microsoft image every 15 minutes and moves to it without waiting for a SecurityInsight release. A failed try is repeated within minutes, never hours later."
+    },
+    {
+      "title": "Support access only on Invardia's signed request",
+      "text": "Invardia support access opens only on a request signed by Invardia for your ticket. Each request works once."
+    },
+    {
+      "title": "Database administration only in a support session",
+      "text": "The Invardia Support app never runs the installation and is never a database administrator outside a support session you consented to. A person with the rights at your company runs the installation."
+    },
+    {
+      "title": "A waiting update starts again",
+      "text": "At some installations an update that waited for a running job did not start. It starts again."
+    }
+  ]
+}

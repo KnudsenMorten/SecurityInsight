@@ -126,12 +126,15 @@ Write-Host ('[auth] signing in as {0}' -f $siAuth.Reason)
 $raJob = [Environment]::GetEnvironmentVariable('CONTAINER_APP_JOB_NAME'); $raExec = [Environment]::GetEnvironmentVariable('CONTAINER_APP_JOB_EXECUTION_NAME')
 if ($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase -and $raJob -and $raExec -and (Get-OptionalEnv 'SI_TRIGGER_FROM_QUEUE' '0') -ne '1' -and
     (Get-OptionalEnv 'SI_RA_SCALEOUT_ROLE' '').Trim().ToLowerInvariant() -ne 'worker') {
+    $raStartRequest = @{ Stop = $false }
     try {
         . (Join-Path $PSScriptRoot '../engine/_shared/SI-JobStartRequest.ps1')
         # the database seam is loaded inside the call only: nothing it brings may reach the risk analysis
         $raStartRequest = Invoke-SIJobStartRequestIsolated -GuardPath (Join-Path $PSScriptRoot '../engine/_shared/SI-Guard.ps1') -Job ([string]$raJob) -Execution ([string]$raExec)
         if ($raStartRequest.Line) { Write-Host $raStartRequest.Line }
     } catch { Write-Warning ('[start-request] the start request could not be read ({0}) -- the run goes on as configured' -f $_.Exception.Message) }
+    # #1696: a person's start whose options could not be read ends here, before anything runs (the line above says why)
+    if ($raStartRequest['Stop']) { exit 1 }
 }
 
 # Aliases the RA script reads in some code paths.

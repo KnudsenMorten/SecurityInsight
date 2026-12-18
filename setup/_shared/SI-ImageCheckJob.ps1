@@ -164,16 +164,19 @@ function Get-SIImageCheckJobBody {
         template = [ordered]@{ containers = @([ordered]@{ name = $n.Container; image = $image; resources = [ordered]@{ cpu = $sizeCpu; memory = $sizeMem }; env = $env.ToArray() }) }
     }
     $tags[$n.SpecTag] = Get-SIImageCheckJobFingerprint -Body $body
+    # the marks of the updater's image it runs (a PUT replaces the tags; Invardia's shared image update reads them)
+    foreach ($mk in 'invardia-image', 'invardia-code-version') { $mv = [string](Get-SIImageCheckProp $UpdaterJob @('tags', $mk)); if ($mv) { $tags[$mk] = $mv } }
     [pscustomobject]@{ Ok = $true; Body = $body; Image = $image; Problem = ''; IdentityLines = [string[]]$idLines }
 }
 
 function Get-SIImageCheckJobFingerprint {
     <# PURE. What the job must be, as one short hash: its identities, environment, secrets, registries, timer, run limit and
-       size -- NOT its image (it follows the updater's image; Test-SIImageCheckJobReadBack compares that on its own). #>
+       size -- NOT its image, nor IU_IMAGE_DIGEST, the digest of that image (they follow the updater's image;
+       Test-SIImageCheckJobReadBack compares the image on its own). #>
     param([Parameter(Mandatory)]$Body)
     $ids = @(Get-SIImageCheckKeys (Get-SIImageCheckProp $Body @('identity', 'userAssignedIdentities')) | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object)
     $c0 = @(Get-SIImageCheckProp $Body @('properties', 'template', 'containers'))[0]
-    $env = @(@(Get-SIImageCheckProp $c0 @('env')) | Where-Object { $_ } | ForEach-Object {
+    $env = @(@(Get-SIImageCheckProp $c0 @('env')) | Where-Object { $_ -and [string](Get-SIImageCheckProp $_ @('name')) -cne 'IU_IMAGE_DIGEST' } | ForEach-Object {
         $sr = [string](Get-SIImageCheckProp $_ @('secretRef'))
         '{0}={1}' -f [string](Get-SIImageCheckProp $_ @('name')), $(if ($sr) { 'secretref:' + $sr } else { [string](Get-SIImageCheckProp $_ @('value')) }) } | Sort-Object)
     $cfg = Get-SIImageCheckProp $Body @('properties', 'configuration')

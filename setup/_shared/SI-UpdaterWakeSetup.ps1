@@ -2,10 +2,12 @@
 <#
     SecurityInsight -- THE QUEUE START of the jobs that run as another identity, its Azure side (owner decision d9d532f5
     "A) Queue start - the existing wake pattern"; framework RIGHTS-1 7b, SECURE-WEB-1 wake pattern; Invardia's three
-    conditions 2026-12-11). Part A (3.1.91): the updater, the image check and dbinit. Kept by the updater on EVERY run and
+    conditions 2026-12-11). Part A (3.1.91): the updater, the image check and dbinit; part B: the index build and asset
+    tagging -- the same steps, each of the two queues proven on its own (7). Kept by the updater on EVERY run and
     made by the installer (setup\Install-SIUpdaterJob.ps1), each step READ BACK:
 
-      1. THE QUEUES si-wake-updater, si-wake-image-check, si-wake-dbinit in the install's storage account (ARM).
+      1. THE QUEUES si-wake-updater, si-wake-image-check, si-wake-dbinit, si-wake-index-build, si-wake-asset-tagging in the
+         install's storage account (ARM).
       2. THE ENGINE'S ONE RIGHT on each: "Storage Queue Data Message Sender" (c6a89b2d) at the queue -- never Processor, never
          Reader, never a right on a job (stable names, read back).
       3. THE RECEIVER'S RIGHTS, READ BACK ONLY: the updater identity's "Storage Queue Data Message Processor" (8a0f0c08) and
@@ -24,7 +26,7 @@
          and the update's run report. Never removed here (a support step). The engine identity and the storage account come
          from caj-si-flow (the engine's OWN job) only at the first check: they are PINNED in that record (engine, account) and
          every later check runs against the pinned values -- a difference on caj-si-flow is a finding. A check that cannot run
-         is recorded as 'not-checked' (raised the same by the heartbeat), never a silent off.
+         is recorded as 'not-checked' (its own code si-upd-0816: nothing was found), never a silent off.
       6. THE JOB caj-si-updater-wake, made ONLY from checked values: Get-SIUpdaterExpectedJob builds it from what SecurityInsight's
          setup writes, every value compared with a TRUSTED source -- the install's registry, Key Vaults and SQL servers read
          through ARM in its resource group (the registry pinned in the read-back record), the updater identity, the job's own
@@ -32,7 +34,8 @@
          from the updater's own record cfg.InstallState 'UpdateState', the job's tag must name the same version; the digest
          asked from the install's registry on every run -- a recorded pin that differs is reported; resolved pin recorded in
          cfg.UpdaterWakeState 'UpdaterWakeImage'); no pin = the receiver is not WRITTEN, the compares below still run. Started by
-         the three queues (event trigger, the queues read as the updater identity), SI_UPDATER_MODE = wake,
+         its queues (event trigger, the queues read as the updater identity: the three of part A, and each part-B queue
+         once its roles read back), SI_UPDATER_MODE = wake,
          SI_UPDATER_WAKE_ACCOUNT = the account, 0.5 CPU / 1 GiB, 5 minutes, one execution at a time.
          WHAT IS SEEN (si-upd-0812, cfg.UpdaterWakeState 'UpdaterWakeDrift'):
            * caj-si-updater's WHOLE template against what SI writes: one container, no init container, no volume / mount but
@@ -44,11 +47,16 @@
            * every new EXECUTION of the receiver, the updater and the image check that ran with a start override
              (Compare-SIUpdaterWakeExecutions: the full image, command, arguments, containers, a variable outside the allowed
              modes / force fields).
-         RESIDUAL RISK until the engine's resource-group-wide job right is removed (after part B): the engine can still change
+         RESIDUAL RISK until the engine's resource-group-wide job right is removed (by Invardia, once per install): the engine can still change
          these jobs or start the updater with its own command, i.e. run code as the updater -- the checks above SEE it, they
          cannot prevent it. Documented residuals: the executions allow-list accepts the force fields (a legitimate force
          exists, B-L5); review items B-L6 and A-L8 stand as recorded; a GROUP's members are not read (reported not-checked).      7. THE SWITCH the engine reads: cfg.UpdaterWakeState 'UpdaterWakeQueue' (the engine may not write it) = the account, only when 1, 2, 3 and 6 read back;
-         '' otherwise (the engine then starts as before -- it keeps its resource-group-wide job right until part B).
+         '' otherwise (the engine then starts as before, with its right on the resource group). The
+         switch answers for the THREE queues of part A, as before part B. Each PART-B queue is proven on its own: the read-back
+         record 'UpdaterWakeRights' names in "ready" every queue that is there with the engine's Sender and the receiver's two
+         roles read back; the receiver gets that queue's rule, and the engine asks through a part-B queue only when it is
+         named there. So an install whose roles on the part-B queues are not given yet keeps part A on, starts the index build
+         and asset tagging directly as before.
 
     Seams: -Arm { param([string]$Method, [string]$Path, $Body) } (a path WITH its api-version; the parsed answer; $null for a
     GET that is 404; throws otherwise), -Sql { param($Query, $Params, $Mode) }, -Sleep. PS 5.1 and 7. NEVER throws.
@@ -57,13 +65,17 @@
 if (-not (Get-Command -Name Get-SIEngineJobScope -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-EngineJobScope.ps1')) }
 if (-not (Get-Command -Name Get-SIImageCheckJobBody -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-ImageCheckJob.ps1') }
 if (-not (Get-Command -Name Test-SICustomerTrustLayerVolume -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-CustomerTrustCarry.ps1') }
+# the ONE reader of an image's repository (Get-SIImageRepository)
+if (-not (Get-Command -Name Get-SIImageRepository -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-UpdateRest.ps1') }
 
 $script:SIUpdaterWakeSetup = [ordered]@{
     Job          = 'caj-si-updater-wake'
     Container    = 'updater-wake'
     Mode         = 'wake'
     AccountEnv   = 'SI_UPDATER_WAKE_ACCOUNT'
-    Queues       = @('si-wake-updater', 'si-wake-image-check', 'si-wake-dbinit')
+    # part B adds the index build's and asset tagging's queues, each proven on its own (7)
+    Queues       = @('si-wake-updater', 'si-wake-image-check', 'si-wake-dbinit', 'si-wake-index-build', 'si-wake-asset-tagging')
+    QueuesPartB  = @('si-wake-index-build', 'si-wake-asset-tagging')
     TagName      = 'si-component'
     TagValue     = 'updater-wake'
     RunLimit     = 300
@@ -88,9 +100,13 @@ $script:SIUpdaterWakeSetup = [ordered]@{
     ExcludeNames  = @('si-support-query')
     Row          = 'UpdaterWakeQueue'
     OnTag        = 'si-wake-queue'      # on the wake job: the account, only while the switch is on (caj-si-job-requests reads it; it has no database)
+    LimitRow     = 'UpdaterWakeLimit'   # since when the limit of the engine's queue roles waits for a running pipeline run ('' = nothing waits)
     FindingRow   = 'UpdaterWakeRights'
     DriftRow     = 'UpdaterWakeDrift'
     FindingCode  = 'si-upd-0811'
+    OffRow       = 'UpdaterWakeOff'   # { state off | on, sinceUtc, checkedUtc, jobs, why }: the queue starts off while the engine's old right is gone
+    OffCode      = 'si-upd-0817'
+    NotDoneCode  = 'si-upd-0816'     # the check could not be completed: nothing was found, no ticket
     # review 3.1.91 item 4: the KNOWN RESIDUAL, carried in every read-back record (the heartbeat and Invardia read it there)
     Residual     = "The engine's Storage Queue Data Contributor keeps its control-plane queue actions (queues/write, queues/delete) on every queue of the account -- si-wake-* and si-support-query too; a condition cannot narrow them (known residual, review 3.1.91 item 4). 3.1.92 (with part B) moves the engine to queue-scoped data roles."
     DriftCode    = 'si-upd-0812'
@@ -110,13 +126,22 @@ $script:SIUpdaterWakeSetup = [ordered]@{
         'SI_UPDATER_GITHUB_TOKEN', 'SI_UPDATER_REPO', 'SI_UPDATER_SOURCE_REF', 'SI_UPDATER_SOURCE_URL', 'SI_TELEMETRY_ENABLED',
         # the two install switches the updater reads from its own job (container\updater\_shared\SI-UpdaterDatabase.ps1 Get-SIUpdaterSqlLpEnv)
         'SI_Setup_EngineLeastPrivilege', 'SI_Setup_SignedGrantProcedure')
+    # 3.1.97 (fix request 'update-failure: unknown in si-updater / updater-wake'): the RETIRED settings SecurityInsight once read from
+    # (and put on) caj-si-updater's template, exact casing, from the code's history. An install may still carry them; the updater
+    # ignores them. The wake check accepts them as 'retired, ignored': never drift, never copied into the receiver, one note line.
+    #   SI_Updater_BuiltInAuth            the built-in sign-in switch (off / plan / redirect / apply), no longer read since 3.1.82
+    #                                     (Start-SIUpdater.ps1 Invoke-SIUpdaterBuiltInAuthStep, SI-BuiltInAuth.ps1)
+    #   SI_UPDATER_HOLD                   the update feed's hold flag -- the feed was retired in 3.0 (one update source, Invardia)
+    #   SI_UPDATER_ALLOW_DOWNGRADE        the update feed's rollback flag -- retired with the feed
+    #   SI_UPDATER_COMMUNITY_CHANNEL_URL  the Community channel override (3.0.x) -- replaced by SI_UPDATER_COMMUNITY_BASE_URL
+    UpdaterEnvRetired = @('SI_Updater_BuiltInAuth', 'SI_UPDATER_HOLD', 'SI_UPDATER_ALLOW_DOWNGRADE', 'SI_UPDATER_COMMUNITY_CHANNEL_URL')
     # the variables that are ONLY secret references, the ones every updater carries, and the ONLY ones the receiver gets (checked)
     UpdaterEnvSecret   = @('SI_UPDATER_CERT_PFX_B64', 'SI_UPDATER_CERT_PASSWORD', 'SI_UPDATER_GITHUB_TOKEN')
     UpdaterEnvRequired = @('SI_UPDATER_TENANT_ID', 'SI_UPDATER_CLIENT_ID', 'SI_UPDATER_SUBSCRIPTION_ID', 'SI_UPDATER_RESOURCE_GROUP', 'SI_UPDATER_ACR', 'SI_UPDATER_KEY_VAULT')
     ReceiverEnv        = @('SI_UPDATER_TENANT_ID', 'SI_UPDATER_CLIENT_ID', 'SI_UPDATER_SUBSCRIPTION_ID', 'SI_UPDATER_RESOURCE_GROUP', 'SI_UPDATER_ACR', 'SI_UPDATER_KEY_VAULT', 'SI_UPDATER_AUTH', 'SI_UPDATER_CERT_PFX_B64', 'SI_UPDATER_CERT_PASSWORD')
     UpdaterEnvStartOnly = @('SI_UPDATER_FORCE_RAISEDAT', 'SI_UPDATER_FORCE_VERSION', 'SI_UPDATER_FORCE_REASON', 'SI_UPDATER_WAKE_ACCOUNT', 'SI_AUDIT_CID', 'SI_AUDIT_STARTED_BY')
     # B-L4: built-in roles that reach a storage account's keys (listKeys) or its queue messages without being a queue data role
-    KeyRoles     = @('8e3af657-a8ff-443c-a75c-2fe8c4bcd635', 'b24988ac-6180-42a0-ab88-20f7382dd24c', '17d1049b-9a84-46fb-8f53-869881c3d3ab')   # Owner, Contributor, Storage Account Contributor
+    KeyRoles     = @('8e3af657-a8ff-443c-a75c-2fe8c4bcb635', 'b24988ac-6180-42a0-ab88-20f7382dd24c', '17d1049b-9a84-46fb-8f53-869881c3d3ab')   # Owner, Contributor, Storage Account Contributor
     # the key-reading action a role of the engine must NOT carry -- DETECTION ONLY, never called (SIv3-NoStorageKey allows this one line)
     KeyReadAction = 'Microsoft.Storage/storageAccounts/listKeys/action'
     # built-in roles of the engine with neither (no role definition read is needed for them)
@@ -263,6 +288,11 @@ function Get-SIUpdaterExpectedJob {
         $sr = [string](& $p $e @('secretRef')); $v = [string](& $p $e @('value'))
         if (@($c.UpdaterEnvStartOnly) -ccontains $n) { $drift.Add(('its variable {0} is on the template -- it belongs to one execution''s start only' -f $nShow)); continue }
         if ($n -ceq 'SI_UPDATER_MODE') { if ($v.Trim() -or $sr) { $drift.Add('its variable SI_UPDATER_MODE is set on the template') }; continue }
+        # the digest of the image the updater runs (SecurityInsight's own image writes and Invardia's shared image update keep it):
+        # exactly that value, else it is drift like any other variable
+        if ($n -ceq 'IU_IMAGE_DIGEST') { if ($sr -or $v -cnotmatch '^sha256:[0-9a-f]{64}$' -or -not $img.EndsWith('@' + $v, [StringComparison]::Ordinal)) { $drift.Add('its variable IU_IMAGE_DIGEST is not the digest of the image it runs') }; continue }
+        # 3.1.97: a retired setting SecurityInsight once wrote -- ignored (the updater does not read it), never drift, never copied
+        if (@($c.UpdaterEnvRetired) -ccontains $n) { $notes.Add(('retired: the variable {0} is a setting SecurityInsight no longer reads -- ignored, not copied to the receiver' -f $nShow)); continue }
         if (@($c.UpdaterEnvKnown) -cnotcontains $n) { $drift.Add(('its variable {0} is not one SecurityInsight writes' -f $nShow)); continue }
         $secretOnly = @($c.UpdaterEnvSecret) -ccontains $n
         if ($sr) {
@@ -421,9 +451,16 @@ function Get-SIEngineQueueCondition {
         PURE. THE CONDITION on the engine's account-wide queue roles (Storage Queue Data Contributor / Reader): every queue
         MESSAGE action is allowed only on a queue whose name does NOT start with 'si-wake-' and is NOT 'si-support-query'
         (ABAC version 2.0, the queue name attribute). Any other action of the role is not touched by it.
+        -RoleId names the role the condition is for -- it names ONLY that role's queue message data actions (Azure
+        refuses a condition naming an action the role does not have: 400 InvalidRoleAssignmentCondition). Storage Queue Data
+        Reader (19e7f393): messages/read only; Storage Queue Data Contributor (974c5e8b): read, write, delete, process (its write
+        covers putting a message; messages/add is not one of its actions); no / any other role: those and add.
     #>
+    param([string]$RoleId = '')
     $c = $script:SIUpdaterWakeSetup
-    $acts = @('read', 'write', 'delete', 'add/action', 'process/action') | ForEach-Object { "  !(ActionMatches{'Microsoft.Storage/storageAccounts/queueServices/queues/messages/$_'})" }
+    $rid = "$RoleId".Trim().ToLowerInvariant()
+    $verbs = if ($rid -eq $c.Roles.Reader) { @('read') } elseif ($rid -eq $c.Roles.QueueContributor) { @('read', 'write', 'delete', 'process/action') } else { @('read', 'write', 'delete', 'add/action', 'process/action') }
+    $acts = $verbs | ForEach-Object { "  !(ActionMatches{'Microsoft.Storage/storageAccounts/queueServices/queues/messages/$_'})" }
     $attr = '@Resource[Microsoft.Storage/storageAccounts/queueServices/queues:name]'
     $not = @(("  {0} StringNotStartsWithIgnoreCase '{1}'" -f $attr, $c.ExcludePrefix)) + @($c.ExcludeNames | ForEach-Object { "  {0} StringNotEqualsIgnoreCase '{1}'" -f $attr, $_ })
     @('(', ' (', ($acts -join "`n  AND`n"), ' )', ' OR', ' (', ($not -join "`n  AND`n"), ' )', ')') -join "`n"
@@ -438,10 +475,125 @@ function Test-SIEngineQueueConditionExcludes {
 }
 
 function Test-SIEngineQueueConditionIsOurs {
-    <# PURE. Is -Condition (as Azure returns it) exactly Get-SIEngineQueueCondition (white space not counted)? #>
-    param([AllowNull()][AllowEmptyString()][string]$Condition)
+    <# PURE. Is -Condition (as Azure returns it) exactly Get-SIEngineQueueCondition -RoleId (white space not counted)? Without
+       -RoleId (or for a role other than the Reader) the full condition is required -- a Reader's read-only text never passes
+       for a role that can also write. The Contributor's may also be the full text: it names one action more, so it holds off no less. #>
+    param([AllowNull()][AllowEmptyString()][string]$Condition, [string]$RoleId = '')
     $n = { param($s) ([string]$s -replace '\s+', '') }
-    (& $n $Condition) -ceq (& $n (Get-SIEngineQueueCondition))
+    $have = & $n $Condition
+    ($have -ceq (& $n (Get-SIEngineQueueCondition -RoleId $RoleId))) -or
+    ("$RoleId".Trim() -ieq $script:SIUpdaterWakeSetup.Roles.QueueContributor -and $have -ceq (& $n (Get-SIEngineQueueCondition)))
+}
+
+function Invoke-SIEngineQueueConditionStep {
+    <#
+        (Owner decision d9d532f5, a NARROWING of an existing right -- no new right): the engine's account-wide queue roles
+        (Storage Queue Data Contributor / Reader at the install's storage account or its resource group) get the wake condition
+        for THEIR role (Get-SIEngineQueueCondition -RoleId), each read back. It trusts nothing in cfg.UpdaterWakeState, so it runs
+        on EVERY update -- before the wake setup's trust check and whatever the wake switch is (behind them it never ran where
+        they declined or stopped first). FAIL SAFE: only the assignment's condition is written, under its own
+        name -- the role stays; a refused write leaves it exactly as it was. The engine keeps every other queue (shard queues,
+        si-job-requests, si-ra-detailed-items, si-support-requests). An assignment that carries another condition is left as it
+        is and reported. -Engines / -Accounts: the engine principal(s) and storage account(s) (caj-si-flow's and the recorded
+        ones -- narrowing only). Returns @{ State (present | set | refused | other | not-checked); Findings; Lines }. Findings: each
+        such role that Azure ANSWERED without the wake condition after this step (the write refused, it did not read back, another
+        condition, or given above the resource group) -- proven by that answer, whatever else of the wake setup cannot be checked.
+        Unchecked: what Azure did NOT answer (the account, the list, an assignment after a write) -- never called refused, never silent.
+        An account that is not in -ResourceGroup is looked up by its name in the subscription and read at its own scope.
+        A RIGHT IS NEVER CHANGED UNDER A RUNNING RUN: -Enter { } -> @{ Go; Reason } is asked once, right before the first write (the
+        updater's run gate: it takes the install's lock, so no pipeline run goes or starts), -Leave { } right after the last read-back.
+        No Go = nothing is written: State 'waits', Waiting = each role that waits, one line. Nothing to write = never asked. Without
+        -Enter (the installer, at a new install) there is no run to wait for.
+        Limited: '<account>|<engine>' = $true for each pair whose roles were all read and carry the condition (no such role = nothing to limit).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [AllowEmptyCollection()][string[]]$Engines = @(), [AllowEmptyCollection()][string[]]$Accounts = @(), [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep,
+          [scriptblock]$Enter, [scriptblock]$Leave)
+    $c = $script:SIUpdaterWakeSetup
+    if (-not $Sleep) { $Sleep = { param($s) if ($s -gt 0) { Start-Sleep -Seconds $s } } }
+    $lines = New-Object System.Collections.Generic.List[object]
+    $say = { param($lv, $t) $lines.Add([pscustomobject]@{ Level = $lv; Text = $t }) }
+    $bad = New-Object System.Collections.Generic.List[string]; $open = New-Object System.Collections.Generic.List[string]
+    $short = { param($e) (("$($e.Exception.Message)") -split "`n")[0] }
+    $notRead = { param($t0) $open.Add($t0); & $say 'warn' ('updater wake: {0}' -f $t0) }
+    $proven = { param($r0, $s0, $w0) $bad.Add(('the engine holds role {0} at {1} without the wake condition -- it reaches the wake queues ({2})' -f $r0, $s0, $w0)) }
+    $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
+    $engs = @($Engines | Where-Object { "$_" -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+    $accts = @($Accounts | Where-Object { "$_" -cmatch '^[a-z0-9]{3,24}$' } | Select-Object -Unique)
+    if (-not $engs.Count -or -not $accts.Count) { return [pscustomobject]@{ State = 'not-checked'; Findings = @(); Unchecked = @(); Waiting = @(); Limited = @{}; Lines = @([pscustomobject]@{ Level = 'info'; Text = 'updater wake: the engine''s queue roles were not conditioned -- the engine identity or its storage account is not known from caj-si-flow' }) } }
+    $state = 'present'
+    $seen = @{}; $limited = @{}; $gate = $null; $waits = New-Object System.Collections.Generic.List[string]
+    try {
+    foreach ($acct in $accts) {
+        # the account: in the install's resource group, else where the subscription has it
+        $acctScope = ''
+        try {
+            $own = '{0}/providers/Microsoft.Storage/storageAccounts/{1}' -f $rg, $acct
+            if (& $Arm 'GET' ('{0}?api-version=2023-05-01' -f $own) $null) { $acctScope = $own }
+            else {
+                $next = '/subscriptions/{0}/providers/Microsoft.Storage/storageAccounts?api-version=2023-05-01' -f $SubscriptionId
+                for ($pg = 0; $next -and -not $acctScope -and $pg -lt 50; $pg++) {
+                    $page = & $Arm 'GET' $next $null
+                    $hit = @(@(Get-SIUpdaterWakeProp $page @('value')) | Where-Object { $_ -and ([string](Get-SIUpdaterWakeProp $_ @('name'))) -ieq $acct })[0]
+                    if ($hit) { $acctScope = ([string](Get-SIUpdaterWakeProp $hit @('id'))).TrimEnd('/') }
+                    $next = [string](Get-SIUpdaterWakeProp $page @('nextLink')); if ($next -match '^https://management\.azure\.com(/.*)$') { $next = $Matches[1] } elseif ($next -notlike '/*') { $next = '' }
+                }
+            }
+        } catch { $state = 'not-checked'; & $notRead ('the engine''s storage account {0} could not be read ({1}) -- its queue roles were not checked' -f $acct, (& $short $_)); continue }
+        if (-not $acctScope) { $state = 'not-checked'; & $notRead ('the engine''s storage account {0} was not found in the subscription -- its queue roles were not checked' -f $acct); continue }
+        $acctRg = $acctScope.Substring(0, [Math]::Max(0, $acctScope.IndexOf('/providers/', [StringComparison]::OrdinalIgnoreCase)))
+        foreach ($engine in $engs) {
+            $list = @()
+            try {
+                $f = '&$filter=' + [uri]::EscapeDataString("principalId eq '$engine'")
+                $ans = & $Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}{2}' -f $acctScope, $c.AuthApi, $f) $null
+                if ($null -eq $ans) { throw 'no answer' }
+                $list = @(Get-SIUpdaterWakeProp $ans @('value') | Where-Object { $_ })
+            } catch { $state = 'not-checked'; & $notRead ('the engine''s queue roles could not be read ({0})' -f (& $short $_)); continue }
+            $mine = New-Object System.Collections.Generic.List[string]   # this engine's queue roles here; each is 'open' until it is known to carry the condition
+            foreach ($a in $list) {
+                if (([string](Get-SIUpdaterWakeProp $a @('properties', 'principalId'))).ToLowerInvariant() -ne $engine) { continue }
+                $role = (([string](Get-SIUpdaterWakeProp $a @('properties', 'roleDefinitionId'))) -split '/')[-1].ToLowerInvariant()
+                if (@($c.EngineConditionRoles) -notcontains $role) { continue }
+                $sc = ([string](Get-SIUpdaterWakeProp $a @('properties', 'scope'))).TrimEnd('/')
+                $name = [string](Get-SIUpdaterWakeProp $a @('name'))
+                $sk = "$sc|$name"; $mine.Add($sk)
+                if ($seen.ContainsKey($sk)) { continue }; $seen[$sk] = 'open'
+                $have = [string](Get-SIUpdaterWakeProp $a @('properties', 'condition'))
+                if (Test-SIEngineQueueConditionIsOurs -Condition $have -RoleId $role) { $seen[$sk] = 'limited'; continue }
+                # above the resource group: never written from here, reported (below the account -- one queue -- is the read-back's)
+                if ($sc -ine $acctScope -and $sc -ine $acctRg) {
+                    if ($sc -eq '' -or $sc -like '/providers/Microsoft.Management/managementGroups/*' -or $acctRg.StartsWith($sc + '/', [StringComparison]::OrdinalIgnoreCase)) { & $proven $role $sc 'given above the resource group' } else { $seen[$sk] = 'limited' }
+                    continue
+                }
+                # review 3.1.91 item 3: ONLY an assignment WITHOUT a condition is rewritten; another condition is left and reported
+                if ($have.Trim()) { $state = 'other'; & $say 'warn' ('updater wake: the engine''s queue role {0} at {1} carries another condition -- left as it is; the read-back reports it' -f $role, $sc); & $proven $role $sc 'it carries another condition'; continue }
+                if ($Enter -and $null -eq $gate) {
+                    try { $gate = & $Enter } catch { $gate = [pscustomobject]@{ Go = $false; Reason = ('whether a pipeline run is going could not be read ({0})' -f (& $short $_)) } }
+                    if ($null -eq $gate) { $gate = [pscustomobject]@{ Go = $false; Reason = 'whether a pipeline run is going could not be read' } }
+                    if (-not $gate.Go) { & $say 'info' ('updater wake: the wake condition is not written to the engine''s queue roles now -- a right is never changed while a pipeline run is going: {0}; the next update does it' -f $gate.Reason) }
+                }
+                if ($gate -and -not $gate.Go) { $state = 'waits'; $waits.Add(('the engine holds role {0} at {1} without the wake condition -- it waits for an update without a running pipeline run' -f $role, $sc)); continue }
+                $aPath = '{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version={2}' -f $sc, $name, $c.AuthApi
+                $body = [ordered]@{ properties = [ordered]@{ roleDefinitionId = [string](Get-SIUpdaterWakeProp $a @('properties', 'roleDefinitionId')); principalId = $engine; principalType = 'ServicePrincipal'; condition = (Get-SIEngineQueueCondition -RoleId $role); conditionVersion = '2.0' } }
+                $werr = ''; try { $null = & $Arm 'PUT' $aPath $body } catch { $werr = & $short $_; if (-not $werr.Trim()) { $werr = 'no reason given' } }
+                # read back -- also after an error of the write: the answer may have been lost on the way, the condition be there
+                $ok = $false; $read = $false; $rerr = 'no answer'; $max = [Math]::Max(1, $(if ($werr) { [Math]::Min(3, $Tries) } else { $Tries }))
+                for ($i = 1; $i -le $max; $i++) {
+                    $b2 = $null; try { $b2 = & $Arm 'GET' $aPath $null } catch { $b2 = $null; $rerr = & $short $_ }
+                    if ($b2) { $read = $true; if (Test-SIEngineQueueConditionIsOurs -Condition ([string](Get-SIUpdaterWakeProp $b2 @('properties', 'condition'))) -RoleId $role) { $ok = $true; break } }
+                    if ($i -lt $max) { & $Sleep $WaitSeconds }
+                }
+                if ($ok) { $seen[$sk] = 'limited'; if ($state -eq 'present') { $state = 'set' }; & $say 'info' ('updater wake: the engine''s queue role {0} at {1} now never applies to si-wake-* or si-support-query (condition read back)' -f $role, $sc) }
+                elseif (-not $read) { if ($state -in 'present', 'set') { $state = 'not-checked' }; & $notRead ('whether the engine''s queue role {0} at {1} has the wake condition could not be read back ({2}){3}' -f $role, $sc, $rerr, $(if ($werr) { '; the write answered: {0}' -f $werr } else { '' })) }
+                elseif ($werr) { $state = 'refused'; & $say 'warn' ('updater wake: the engine''s queue role {0} at {1} could not get the wake condition ({2}) -- the role is kept as it was; it is reported' -f $role, $sc, $werr); & $proven $role $sc ('Azure answered: {0}' -f $werr) }
+                else { $state = 'refused'; & $say 'warn' ('updater wake: the engine''s queue role {0} at {1} was given the wake condition but it does not read back yet' -f $role, $sc); & $proven $role $sc 'the condition was written but does not read back' }
+            }
+            $limited["$acct|$engine"] = -not @($mine | Where-Object { $seen[$_] -ne 'limited' }).Count
+        }
+    }
+    } finally { if ($gate -and $gate.Go -and $Leave) { try { $null = & $Leave } catch { } } }
+    [pscustomobject]@{ State = $state; Findings = $bad.ToArray(); Unchecked = $open.ToArray(); Waiting = $waits.ToArray(); Limited = $limited; Lines = $lines.ToArray() }
 }
 
 function Get-SIUpdaterWakeIdentity {
@@ -464,9 +616,10 @@ function Get-SIUpdaterWakeIdentity {
 
 function Get-SIUpdaterWakeTriggerConfig {
     <# PURE. The receiver's eventTriggerConfig: one execution at a time, an azure-queue rule per wake queue, as the updater identity. #>
-    param([Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$IdentityId)
+    # -Queues: the queues that start it (default all five; the converge leaves out a part-B queue that is not ready yet)
+    param([Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$IdentityId, [string[]]$Queues = @($script:SIUpdaterWakeSetup.Queues))
     $c = $script:SIUpdaterWakeSetup
-    $rules = @(foreach ($q in $c.Queues) { [ordered]@{ name = $q; type = 'azure-queue'; metadata = [ordered]@{ queueName = $q; accountName = $StorageAccount.Trim(); queueLength = '1'; queueLengthStrategy = 'visibleonly' }; identity = $IdentityId.Trim() } })
+    $rules = @(foreach ($q in $Queues) { [ordered]@{ name = $q; type = 'azure-queue'; metadata = [ordered]@{ queueName = $q; accountName = $StorageAccount.Trim(); queueLength = '1'; queueLengthStrategy = 'visibleonly' }; identity = $IdentityId.Trim() } })
     [ordered]@{ parallelism = 1; replicaCompletionCount = 1; scale = [ordered]@{ minExecutions = 0; maxExecutions = 1; pollingInterval = [int]$c.PollingInterval; rules = $rules } }
 }
 
@@ -478,7 +631,7 @@ function Get-SIUpdaterWakeJobBody {
     #>
     # -Image (review 3.1.91 item 1): the release's updater image PINNED by digest (Resolve: Get-SIUpdaterWakeRelease) -- the receiver
     # runs that, never whatever caj-si-updater runs now; '' = the updater job's image (tests of the body alone)
-    param($UpdaterJob, [string]$UpdaterName = 'caj-si-updater', [Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$IdentityId, $LiveIdentities = $null, [switch]$On, [string]$Image = '')
+    param($UpdaterJob, [string]$UpdaterName = 'caj-si-updater', [Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$IdentityId, $LiveIdentities = $null, [switch]$On, [string]$Image = '', [AllowEmptyString()][string]$CodeVersion = '', [string[]]$Queues = @($script:SIUpdaterWakeSetup.Queues))
     $c = $script:SIUpdaterWakeSetup
     $plan = Get-SIImageCheckJobBody -UpdaterJob $UpdaterJob -UpdaterName $UpdaterName -LiveIdentities $LiveIdentities
     if (-not $plan.Ok) { return [pscustomobject]@{ Ok = $false; Body = $null; Image = ''; Problem = $plan.Problem } }
@@ -489,21 +642,27 @@ function Get-SIUpdaterWakeJobBody {
         if (-not $e) { continue }
         $n = [string](Get-SIUpdaterWakeProp $e @('name'))
         if ($n -eq 'SI_UPDATER_MODE') { $env.Add([ordered]@{ name = 'SI_UPDATER_MODE'; value = $c.Mode }); continue }
-        if ($n -eq $c.AccountEnv) { continue }
+        if ($n -eq $c.AccountEnv -or $n -ceq 'IU_IMAGE_DIGEST') { continue }   # (the digest of ITS image, below)
         $env.Add($e)
     }
     $env.Add([ordered]@{ name = $c.AccountEnv; value = $StorageAccount.Trim().ToLowerInvariant() })
     $img = if ("$Image".Trim()) { "$Image".Trim() } else { $plan.Image }
+    if ($img -cmatch '@(sha256:[0-9a-f]{64})$') { $env.Add([ordered]@{ name = 'IU_IMAGE_DIGEST'; value = $Matches[1] }) }
     $ct = [ordered]@{ name = $c.Container; image = $img }
     $cmd = @(Get-SIUpdaterWakeProp $u0 @('command') | Where-Object { $null -ne $_ }); if ($cmd.Count) { $ct.command = @($cmd | ForEach-Object { [string]$_ }) }
     $arg = @(Get-SIUpdaterWakeProp $u0 @('args') | Where-Object { $null -ne $_ }); if ($arg.Count) { $ct.args = @($arg | ForEach-Object { [string]$_ }) }
     $ct.resources = [ordered]@{ cpu = $c.Cpu; memory = $c.Memory }
     $ct.env = $env.ToArray()
-    $cfg = [ordered]@{ triggerType = 'Event'; replicaTimeout = [int]$c.RunLimit; replicaRetryLimit = 0; eventTriggerConfig = (Get-SIUpdaterWakeTriggerConfig -StorageAccount $StorageAccount -IdentityId $IdentityId) }
+    $cfg = [ordered]@{ triggerType = 'Event'; replicaTimeout = [int]$c.RunLimit; replicaRetryLimit = 0; eventTriggerConfig = (Get-SIUpdaterWakeTriggerConfig -StorageAccount $StorageAccount -IdentityId $IdentityId -Queues $Queues) }
     $src = Get-SIUpdaterWakeProp $b @('properties', 'configuration')
-    foreach ($k in 'registries', 'secrets') { $v = Get-SIUpdaterWakeProp $src @($k); if ($v) { $cfg[$k] = $v } }
+    # 3.1.97 (live at internal 2026-12-16 21:33Z / 21:35Z: ARM 400 "could not be converted to ...ContainerAppRegistryCredentialsCollection"):
+    # ARM takes registries / secrets ONLY as arrays. A function's answer of ONE item comes back unrolled -- a single object -- so the
+    # list is rebuilt as an array here: one registry (or one secret) goes as [ { ... } ], never { ... }
+    foreach ($k in 'registries', 'secrets') { $v = [object[]]@(@(Get-SIUpdaterWakeProp $src @($k)) | Where-Object { $null -ne $_ }); if ($v.Count) { $cfg[$k] = $v } }
     $tags = [ordered]@{ product = 'securityinsight' }; $tags[$c.TagName] = $c.TagValue
     if ($On) { $tags[$c.OnTag] = $StorageAccount.Trim().ToLowerInvariant() }
+    # which SecurityInsight image it runs and the version that was built from (-CodeVersion): Invardia's shared image update reads them
+    if ("$CodeVersion".Trim()) { $tags['invardia-image'] = 'updater'; $tags['invardia-code-version'] = "$CodeVersion".Trim() }
     $body = [ordered]@{ location = [string](Get-SIUpdaterWakeProp $b @('location')); tags = $tags }
     if (Get-SIUpdaterWakeProp $b @('identity')) { $body.identity = Get-SIUpdaterWakeProp $b @('identity') }
     $body.properties = [ordered]@{ environmentId = [string](Get-SIUpdaterWakeProp $b @('properties', 'environmentId')); configuration = $cfg; template = [ordered]@{ containers = @($ct) } }
@@ -534,6 +693,10 @@ function Compare-SIUpdaterWakeJob {
     $isLayer = { param($kind, $x) (Get-Command -Name ('Test-SICustomerTrustLayer' + $kind) -ErrorAction SilentlyContinue) -and (& ('Test-SICustomerTrustLayer' + $kind) $x) }
     $envOf = { param($ct) $h = [ordered]@{}; foreach ($e in @(Get-SIUpdaterWakeProp $ct @('env'))) { if ($e -and -not (& $isLayer 'Env' $e)) { $sr = [string](Get-SIUpdaterWakeProp $e @('secretRef')); $h[[string](Get-SIUpdaterWakeProp $e @('name'))] = $(if ($sr) { 'secretref:' + $sr } else { [string](Get-SIUpdaterWakeProp $e @('value')) }) } }; $h }
     $je = & $envOf $j0; $be = & $envOf $b0
+    # IU_IMAGE_DIGEST: one value, the digest of the image the job runs (judged above) -- or none (a job made before 3.1.96)
+    $dgs = @(@(Get-SIUpdaterWakeProp $j0 @('env')) | Where-Object { $_ -and [string](Get-SIUpdaterWakeProp $_ @('name')) -ceq 'IU_IMAGE_DIGEST' })
+    if ($dgs.Count -gt 1 -or ($dgs.Count -eq 1 -and -not ([string]$je['IU_IMAGE_DIGEST'] -cmatch '^sha256:[0-9a-f]{64}$' -and $img.EndsWith('@' + [string]$je['IU_IMAGE_DIGEST'], [StringComparison]::Ordinal)))) { $out.Add('its recorded image digest is not the digest it runs') }
+    $je.Remove('IU_IMAGE_DIGEST'); $be.Remove('IU_IMAGE_DIGEST')
     $names = @(@($je.Keys) + @($be.Keys) | ForEach-Object { [string]$_ } | Sort-Object -Unique)
     foreach ($n in $names) { if (-not $je.Contains($n) -or -not $be.Contains($n) -or [string]$je[$n] -cne [string]$be[$n]) { $out.Add(('its variable {0} is not what SecurityInsight writes' -f $n)) } }
     # B-H1: the WHOLE template against the body SI writes -- volumes, mounts, probes, resources, the secrets and the registries
@@ -614,14 +777,16 @@ function Compare-SIUpdaterWakeExecutions {
         check of a job (no image recorded at an earlier check) compares the repository only -- executions of an earlier release
         are not an override.
     #>
-    param([object[]]$Executions = @(), [Parameter(Mandatory)]$Job, [hashtable]$Allow = @{}, [AllowNull()]$SinceUtc = $null, [string[]]$Images = @(), [switch]$RepoOnly)
+    param([object[]]$Executions = @(), [Parameter(Mandatory)]$Job, [hashtable]$Allow = @{}, [AllowNull()]$SinceUtc = $null, [string[]]$Images = @(), [switch]$RepoOnly,
+          # { param($ExecutionContainerImage) } -> $true: an image the shared image update put on this job meanwhile (asked only for one not in -Images)
+          [scriptblock]$ImageOk)
     $out = New-Object System.Collections.Generic.List[string]
     $t = { param($x) $v = [string](Get-SIUpdaterWakeProp $x @('properties', 'startTime')); $d = [datetime]::MinValue
            if ([datetime]::TryParse($v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { $d } else { $null } }
     $j0 = @(Get-SIUpdaterWakeProp $Job @('properties', 'template', 'containers'))[0]
     $full = { param($img) $s = ([string]$img).Trim(); $at = $s.IndexOf('@'); $sl = $s.LastIndexOf('/'); $co = $s.LastIndexOf(':')
               if ($at -ge 0) { $s.Substring(0, $at).ToLowerInvariant() + $s.Substring($at) } elseif ($co -gt $sl) { $s.Substring(0, $co).ToLowerInvariant() + $s.Substring($co) } else { $s.ToLowerInvariant() } }
-    $repo = { param($img) (([string]$img).Trim() -replace '@sha256:[0-9a-fA-F]{64}$', '' -replace ':[^:/]+$', '').ToLowerInvariant() }
+    $repo = { param($img) Get-SIImageRepository -Image $img }
     $okImages = @(@($Images) + @(if (-not @($Images | Where-Object { "$_".Trim() }).Count) { [string](Get-SIUpdaterWakeProp $j0 @('image')) }) | Where-Object { "$_".Trim() } | ForEach-Object { & $full $_ })
     $seq = { param($a) (@($a | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ }) -join [string][char]31) }
     $jenv = @{}; foreach ($e in @(Get-SIUpdaterWakeProp $j0 @('env'))) { if ($e) { $sr = [string](Get-SIUpdaterWakeProp $e @('secretRef')); $jenv[[string](Get-SIUpdaterWakeProp $e @('name'))] = $(if ($sr) { 'secretref:' + $sr } else { [string](Get-SIUpdaterWakeProp $e @('value')) }) } }
@@ -639,6 +804,7 @@ function Compare-SIUpdaterWakeExecutions {
         foreach ($x0 in @($cs | Select-Object -First 1)) {
             $xi = [string](Get-SIUpdaterWakeProp $x0 @('image'))
             $imgOk = if ($RepoOnly) { @($okImages | ForEach-Object { & $repo $_ }) -ccontains (& $repo $xi) } else { @($okImages) -ccontains (& $full $xi) }
+            if ($xi -and -not $imgOk -and $ImageOk) { try { $imgOk = [bool](& $ImageOk $xi) } catch { $imgOk = $false } }
             if ($xi -and -not $imgOk) { $why.Add(('the image {0}' -f $xi)) }
             $xc = Get-SIUpdaterWakeProp $x0 @('command'); if ($null -ne $xc -and (& $seq $xc) -cne (& $seq (Get-SIUpdaterWakeProp $j0 @('command')))) { $why.Add('another command') }
             $xa = Get-SIUpdaterWakeProp $x0 @('args'); if ($null -ne $xa -and (& $seq $xa) -cne (& $seq (Get-SIUpdaterWakeProp $j0 @('args')))) { $why.Add('other arguments') }
@@ -647,6 +813,8 @@ function Compare-SIUpdaterWakeExecutions {
                 $en = [string](Get-SIUpdaterWakeProp $e @('name')); $sr = [string](Get-SIUpdaterWakeProp $e @('secretRef'))
                 $ev = if ($sr) { 'secretref:' + $sr } else { [string](Get-SIUpdaterWakeProp $e @('value')) }
                 if ($jenv.ContainsKey($en) -and [string]$jenv[$en] -ceq $ev) { continue }
+                # the digest of the image THIS execution runs (its image is judged above)
+                if ($en -ceq 'IU_IMAGE_DIGEST' -and -not $sr -and $ev -cmatch '^sha256:[0-9a-f]{64}$' -and $xi.EndsWith('@' + $ev, [StringComparison]::Ordinal)) { continue }
                 $ok = @($Allow.Keys | Where-Object { [string]$_ -ceq $en } | ForEach-Object { $Allow[$_] })
                 if ($ok.Count -and (@($ok) -ccontains '*' -or @($ok) -ccontains $ev)) { continue }
                 $why.Add(('the variable {0}' -f ($en -replace '[^\w.-]', '?')))
@@ -663,7 +831,7 @@ function Get-SIUpdaterWakeRowSql {
         pattern as cfg.SupportQueryInstall). -Read: row -Name's value ('' when none, or when the row was not written by the
         updater); else the ONE write of that row (@Value), marked as the updater's.
     #>
-    param([Parameter(Mandatory)][ValidateSet('UpdaterWakeQueue', 'UpdaterWakeRights', 'UpdaterWakeDrift', 'UpdaterWakeImage', 'UpdaterWakeExecutions', 'EngineJobGrants', 'UpdaterRelease')][string]$Name, [switch]$Read)
+    param([Parameter(Mandatory)][ValidateSet('UpdaterWakeQueue', 'UpdaterWakeRights', 'UpdaterWakeDrift', 'UpdaterWakeImage', 'UpdaterWakeExecutions', 'EngineJobGrants', 'UpdaterRelease', 'UpdaterWakeLimit', 'UpdaterWakeOff')][string]$Name, [switch]$Read)
     if ($Read) { return "SELECT CASE WHEN OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.UpdaterWakeState WHERE Name = N'$Name' AND UpdatedBy = N'caj-si-updater'), N'') END AS Value;" }
     @"
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
@@ -695,17 +863,61 @@ function Get-SIUpdaterWakeFindings {
         if ($at) { $out.Add(('the engine holds role {0} on the queue {1} itself -- only Storage Queue Data Message Sender is allowed there' -f $role, $q)); continue }
         if (@($c.QueueDataRoles) -notcontains $role) { continue }
         $cond = [string](Get-SIUpdaterWakeProp $a @('properties', 'condition'))
-        if ($role -in $c.EngineConditionRoles -and (Test-SIEngineQueueConditionIsOurs -Condition $cond)) { continue }
+        if ($role -in $c.EngineConditionRoles -and (Test-SIEngineQueueConditionIsOurs -Condition $cond -RoleId $role)) { continue }
         $out.Add(('the engine holds role {0} at {1} without the wake condition -- it reaches the queue {2}' -f $role, $sc, $q))
     }
     # the items one by one (a caller collects them with @(); a returned array would count as ONE item)
     $out.ToArray()
 }
 
+function Test-SIUpdaterWakeAdminGroup {
+    <#
+        Owner decision bda69249 (2026-12-14, "B) Give SI the Graph right to read the group"): the SQL server's Entra admin is a
+        GROUP -- is the engine in it, or can it put itself in it? Read with the updater's own GroupMember.Read.All (already held,
+        updater.graph.GroupMember.Read.All -- no new right), READ ONLY:
+          * membership, TRANSITIVE, from each engine principal's side: POST /directoryObjects/{id}/checkMemberGroups (a nested
+            group counts; an active PIM-for-Groups member counts);
+          * OWNERSHIP: GET /groups/{id}/owners -- an owner could add itself. A group's owners are users or service principals
+            only (never a group), so the direct list is the whole list.
+        Returns @{ State = clear | member | owner | unread; Detail }. 'unread' (no Graph, a 403 because the right is missing, a
+        group id that is not an object id, any error) keeps the safe decline. Never throws. -Graph { param($Method, $Uri, $Body) }.
+    #>
+    param([scriptblock]$Graph, [string]$GroupId, [string[]]$Principals)
+    $guid = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    $gid = "$GroupId".Trim().ToLowerInvariant()
+    $ps = @($Principals | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ -match $guid } | Select-Object -Unique)
+    if (-not $Graph) { return @{ State = 'unread'; Detail = 'the directory was not asked (no Graph sign-in in this run)' } }
+    if ($gid -notmatch $guid) { return @{ State = 'unread'; Detail = 'the group''s object id is not known' } }
+    if (-not $ps.Count) { return @{ State = 'unread'; Detail = 'the engine identity is not known' } }
+    try {
+        foreach ($p in $ps) {
+            $r = & $Graph 'POST' ('https://graph.microsoft.com/v1.0/directoryObjects/{0}/checkMemberGroups' -f $p) ([ordered]@{ groupIds = @($gid) })
+            if ($null -eq $r -or -not $r.PSObject.Properties['value']) { return @{ State = 'unread'; Detail = 'the directory''s answer about the membership holds no list' } }
+            $hit = @(Get-SIUpdaterWakeProp $r @('value') | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() })
+            if ($hit -contains $gid) { return @{ State = 'member'; Detail = ('the engine identity {0} is a member of the group (directly or through a nested group)' -f $p) } }
+        }
+        $next = 'https://graph.microsoft.com/v1.0/groups/{0}/owners?$select=id' -f $gid
+        for ($i = 0; $next -and $i -lt 50; $i++) {
+            $page = & $Graph 'GET' $next $null
+            if ($null -eq $page -or -not $page.PSObject.Properties['value']) { return @{ State = 'unread'; Detail = 'the directory''s answer about the owners holds no list' } }
+            foreach ($o in @(Get-SIUpdaterWakeProp $page @('value'))) {
+                $oid = ([string](Get-SIUpdaterWakeProp $o @('id'))).ToLowerInvariant()
+                if ($oid -and $ps -contains $oid) { return @{ State = 'owner'; Detail = ('the engine identity {0} owns the group -- it could add itself' -f $oid) } }
+            }
+            $next = [string](Get-SIUpdaterWakeProp $page @('@odata.nextLink'))
+        }
+        if ($next) { return @{ State = 'unread'; Detail = 'the group''s owners did not end within 50 pages' } }
+    } catch {
+        return @{ State = 'unread'; Detail = ('the directory could not be read ({0})' -f ((("$($_.Exception.Message)") -split "`n")[0])) }
+    }
+    @{ State = 'clear'; Detail = 'the engine identity is neither a member (transitive) nor an owner of the group' }
+}
+
 function Invoke-SIUpdaterWakeConverge {
     <#
         THE STEP (see the header). Returns @{ State (on | off | no-job); Queues; Sender; Receiver; Condition; Job; Drift
-        (@items); Findings (@items); Row; Lines = @(@{ Level (info | warn | note); Text }) }. NEVER throws.
+        (@items); Findings (@items); Row; Checked; Declined (the trust check's reason when it declined the queue start,
+        else ''); Ready (the queues proven ready; all five only when State is on too); Lines = @(@{ Level (info | warn | note); Text }) }. NEVER throws.
         -UpdaterJob: the updater job's name. -Now: a test seam for the record's time.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Sql, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
@@ -715,7 +927,15 @@ function Invoke-SIUpdaterWakeConverge {
           # the registry's digest of <login>/<repo>:<tag> ('sha256:...' or ''): the updater passes Get-SIAcrManifestDigest
           [scriptblock]$ImageDigest,
           # N1 / F4: the updater's OWN release (its image's VERSION) -- writes the release record when there is none yet
-          [string]$OwnVersion = '')
+          [string]$OwnVersion = '',
+          # { param($Resource, $LoginServer, $Repo, $CodeVersion) } -> @{ Ok; Known; Image; Why }: is the image a job runs one the
+          # shared image update put there (the registry says so; SI-AcrBuild.ps1 Get-SISharedImageState)? Not given = never
+          [scriptblock]$SharedImage,
+          # the updater's run gate, asked only right before the engine's queue roles are written (Invoke-SIEngineQueueConditionStep)
+          [scriptblock]$Enter, [scriptblock]$Leave,
+          # bda69249: the updater's Graph caller { param($Method, $Uri, $Body) } -- reads whether the engine is in (or owns) the
+          # SQL admin GROUP (Test-SIUpdaterWakeAdminGroup); without it a group admin stays the safe decline
+          [scriptblock]$Graph)
     $c = $script:SIUpdaterWakeSetup
     if (-not $Sleep) { $Sleep = { param($s) if ($s -gt 0) { Start-Sleep -Seconds $s } } }
     if (-not $Now) { $Now = { [datetime]::UtcNow } }
@@ -739,10 +959,11 @@ function Invoke-SIUpdaterWakeConverge {
     $queueMsgActions = @('read', 'write', 'delete', 'add/action', 'process/action') | ForEach-Object { "Microsoft.Storage/storageAccounts/queueServices/queues/messages/$_" }
     $hasQueueData = { param($perms) foreach ($p in @($perms)) { foreach ($qa in $queueMsgActions) { if (Test-SIUpdaterWakeActionMatch -Allow @(Get-SIUpdaterWakeProp $p @('dataActions')) -Deny @(Get-SIUpdaterWakeProp $p @('notDataActions')) -Action $qa) { return $true } } }; $false }
     $hasListKeys = { param($perms) foreach ($p in @($perms)) { if (Test-SIUpdaterWakeActionMatch -Allow @(Get-SIUpdaterWakeProp $p @('actions')) -Deny @(Get-SIUpdaterWakeProp $p @('notActions')) -Action $c.KeyReadAction) { return $true } }; $false }
-    $res = [ordered]@{ State = 'off'; Queues = 'none'; Sender = 'none'; Receiver = 'none'; Condition = 'none'; Job = 'none'; Row = 'none'; Checked = 'none' }
+    $res = [ordered]@{ State = 'off'; Queues = 'none'; Sender = 'none'; Receiver = 'none'; Condition = 'none'; Job = 'none'; Row = 'none'; Checked = 'none'; Declined = ''; Ready = @() }
+    $openList = New-Object System.Collections.Generic.List[string]   # what step 0 could not check (si-upd-0816, never silent)
     $say = { param($lv, $t) $lineList.Add([pscustomobject]@{ Level = $lv; Text = $t }) }
-    $done = { [pscustomobject]@{ State = $res.State; Queues = $res.Queues; Sender = $res.Sender; Receiver = $res.Receiver; Condition = $res.Condition; Job = $res.Job; Row = $res.Row; Checked = $res.Checked
-                                 Drift = $driftList.ToArray(); Findings = $findList.ToArray(); Lines = $lineList.ToArray() } }
+    $done = { [pscustomobject]@{ State = $res.State; Queues = $res.Queues; Sender = $res.Sender; Receiver = $res.Receiver; Condition = $res.Condition; Job = $res.Job; Row = $res.Row; Checked = $res.Checked; Declined = $res.Declined; Ready = @(if ($res.State -eq 'on') { $res.Ready })
+                                 Drift = $driftList.ToArray(); Findings = $findList.ToArray(); Unchecked = $openList.ToArray(); Lines = $lineList.ToArray() } }
     $readRow = { param($n) if (-not $Sql) { return '' }; [string](@(& $Sql (Get-SIUpdaterWakeRowSql -Name $n -Read) @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_ -and $_.PSObject.Properties['Value']) { $_.Value } })[0]) }
     $writeRow = {
         param($n, [string]$value)
@@ -759,16 +980,18 @@ function Invoke-SIUpdaterWakeConverge {
         $res.Row = & $writeRow $c.Row $value
         if ($res.Row -eq 'failed') { & $say 'warn' ('updater wake: cfg.UpdaterWakeState ''{0}'' could not be written -- the next update tries again' -f $c.Row) }
     }
-    $off = { param($why) & $say 'warn' ('updater wake: {0} -- the engine starts the updater, the image check and dbinit as before; the next update tries again' -f $why); & $setSwitch ''; $res.State = 'off'; & $done }
+    $off = { param($why, $lv = 'warn') & $say $lv ('updater wake: {0} -- the engine starts the jobs of another identity as before; the next update tries again' -f $why); & $setSwitch ''; $res.State = 'off'; & $done }
     $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
     $roleDef = { param($id) '/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/{1}' -f $SubscriptionId, $id }
     $listAt = { param($scope, $principal) $f = if ($principal) { '&$filter=' + [uri]::EscapeDataString("principalId eq '$principal'") } else { '&$filter=' + [uri]::EscapeDataString('atScope()') }
-                @(Get-SIUpdaterWakeProp (& $Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}{2}' -f $scope, $c.AuthApi, $f) $null) @('value') | Where-Object { $_ }) }
+                $la = & $Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}{2}' -f $scope, $c.AuthApi, $f) $null; if ($null -eq $la) { throw ('no answer about the role assignments at {0}' -f $scope) }
+                @(Get-SIUpdaterWakeProp $la @('value') | Where-Object { $_ }) }
     $grant = {
         # one role at one queue for one principal under its stable name; @{ Ok; State (present | granted | refused | no-read) }
         param($scope, $principal, $role)
         $have = @(& $listAt $scope $principal | Where-Object { ([string](Get-SIUpdaterWakeProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $role) -and ([string](Get-SIUpdaterWakeProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $scope })
         if ($have.Count) { return @{ Ok = $true; State = 'present' } }
+        if (-not $limitOk) { return @{ Ok = $false; State = 'not given'; Why = $limitWhy } }
         $aPath = '{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version={2}' -f $scope, (Get-SIUpdaterWakeAssignmentName -Scope $scope -PrincipalId $principal -RoleId $role), $c.AuthApi
         try { $null = & $Arm 'PUT' $aPath ([ordered]@{ properties = [ordered]@{ roleDefinitionId = (& $roleDef $role); principalId = $principal; principalType = 'ServicePrincipal' } }) }
         catch { return @{ Ok = $false; State = 'refused'; Why = (("$($_.Exception.Message)") -split "`n")[0] } }
@@ -782,41 +1005,101 @@ function Invoke-SIUpdaterWakeConverge {
     $pinReg = if ($prevF -and $prevF.PSObject.Properties['registry'] -and "$($prevF.registry)" -cmatch '^[a-z0-9]+\.azurecr\.io$') { [string]$prevF.registry } else { '' }
     $pinEngine = if ($prevF -and $prevF.PSObject.Properties['engine'] -and "$($prevF.engine)" -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { "$($prevF.engine)".ToLowerInvariant() } else { '' }
     $pinAcct = if ($prevF -and $prevF.PSObject.Properties['account'] -and "$($prevF.account)" -cmatch '^[a-z0-9]{3,24}$') { [string]$prevF.account } else { '' }
-    $notChecked = {
-        # M1: the read-back could not run -- recorded as 'not-checked' (the heartbeat raises it with the rights code), the pins kept
+    # WHAT ONLY COULD NOT BE READ KEEPS WHAT WAS PROVEN LAST: once the engine's old right on the resource group is gone it can start the
+    # five jobs through their queues only -- a switch or a ready queue taken away because Azure or the database did not answer for a moment
+    # would leave it without any way to start them. So the last proven switch, ready list and recorded engine / account / registry stay,
+    # nothing new is trusted or recorded in that run, and it is said (Unchecked, si-upd-0816). Only a PROVEN problem clears them
+    $pin0 = @{ engine = $pinEngine; account = $pinAcct; registry = $pinReg }
+    $ready0 = @(if ($prevF -and $prevF.PSObject.Properties['ready']) { @($prevF.ready) | ForEach-Object { [string]$_ } | Where-Object { @($c.Queues) -ccontains $_ } })
+    $switch0 = ''; $switchUnread = $false; try { $switch0 = ([string](& $readRow $c.Row)).Trim() } catch { $switchUnread = $true }
+    $keepSwitch = {
+        # -> the step's answer with the last proven state kept
         param($why)
+        $openList.Add([string]$why)
+        & $say 'warn' ('updater wake: {0} -- what was proven last stays: the queue starts of {1}; the next update checks again' -f $why, $(if ($ready0.Count) { $ready0 -join ', ' } else { 'the last check' }))
+        $res.State = 'on'; $res.Ready = $ready0; $res.Row = 'kept'
+        & $done
+    }
+    # what step 0 proved (an engine queue role without the wake condition): a finding on EVERY way out, also where the rest of the
+    # read-back cannot run -- whether the records can be trusted says nothing about what Azure answered
+    $condFind = New-Object System.Collections.Generic.List[string]
+    $takeCondFind = { foreach ($cf in $condFind) { if (-not $findList.Contains($cf)) { $findList.Add($cf); & $say 'warn' ('SECURITY {0}: {1}' -f $c.FindingCode, $cf) } } }
+    $notChecked = {
+        # M1: the read-back could not run -- recorded as 'not-checked', the pins kept. NOT a finding -- si-upd-0811 is raised
+        # only for a PROVEN extra right (state 'finding'); this is an info line. -Declined: the trust check declined the queue start
+        # (the designed fail-safe: the engine starts the updater directly) -- a warning with its reason, never a failed stage.
+        # -Unread: the reason is something that could not be READ -- with a switch that was on, everything proven last is kept
+        param($why, [bool]$declined = $false, [bool]$unread = $false)
+        & $takeCondFind
+        $keep0 = $unread -and ($switch0 -or $switchUnread)
         $nowNc = (& $Now).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
         $psNc = if ($prevF -and "$($prevF.state)" -in @('finding', 'not-checked') -and $prevF.PSObject.Properties['sinceUtc']) { ConvertTo-SIUpdaterWakeUtc -Value ([string]$prevF.sinceUtc) -NowUtc ((& $Now).ToUniversalTime()) } else { $null }
         $sinceNc = if ($psNc) { $psNc.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { $nowNc }
-        $null = & $writeRow $c.FindingRow (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ state = 'not-checked'; code = $c.FindingCode; checkedUtc = $nowNc; sinceUtc = $sinceNc; items = @(@($why) + @($findList.ToArray())); residual = $c.Residual; engine = $pinEngine; account = $pinAcct; registry = $pinReg }))
-        & $say 'warn' ('SECURITY {0}: the engine''s rights on the wake queues could not be checked: {1}' -f $c.FindingCode, $why)
+        # (the earlier record itself unreadable: it is not written over)
+        if (-not ($keep0 -and $prevFailed)) {
+        $kp = if ($unread) { $pin0 } else { @{ engine = $pinEngine; account = $pinAcct; registry = $pinReg } }
+        $null = & $writeRow $c.FindingRow (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ state = $(if ($condFind.Count) { 'finding' } else { 'not-checked' }); code = $(if ($condFind.Count) { $c.FindingCode } else { $c.NotDoneCode }); checkedUtc = $nowNc; sinceUtc = $sinceNc; items = @(@($why) + @($findList.ToArray())); residual = $c.Residual; engine = $kp.engine; account = $kp.account; registry = $kp.registry; ready = @(if ($keep0) { $ready0 }) }))
+        }
         $res.Checked = 'not-checked'
-        & $off $why
+        if ($keep0) { if ($declined) { $res.Declined = [string]$why }; return (& $keepSwitch $why) }
+        if ($declined) { $res.Declined = [string]$why; & $off ('the queue start is declined: {0}' -f $why) 'warn' }
+        else { & $off ('the engine''s rights on the wake queues could not be checked: {0}' -f $why) 'info' }
     }
     $notApplicable = {
         # B-L3: no queue start at this install (certificate mode, no pipeline runner) -- both records say so, fresh, so the
         # heartbeat can tell "not applicable" from a record that is missing or old (that is raised)
         param($why)
         $nowNa = (& $Now).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
-        foreach ($row in @($c.FindingRow, $c.DriftRow)) { $null = & $writeRow $row (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ state = 'not-applicable'; checkedUtc = $nowNa; items = @([string]$why) })) }
+        & $takeCondFind
+        if ($condFind.Count) { $null = & $writeRow $c.FindingRow (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ state = 'finding'; code = $c.FindingCode; checkedUtc = $nowNa; sinceUtc = $nowNa; items = @($condFind.ToArray()); residual = $c.Residual; engine = $pinEngine; account = $pinAcct; registry = $pinReg })) }
+        foreach ($row in @($(if (-not $condFind.Count) { $c.FindingRow }), $c.DriftRow | Where-Object { $_ })) { $null = & $writeRow $row (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ state = 'not-applicable'; checkedUtc = $nowNa; items = @([string]$why) })) }
         $res.Checked = 'not-applicable'
     }
     try {
+        # ---- 0. the engine's account-wide queue roles get the wake condition FIRST, on every update: it trusts nothing
+        # recorded (a narrowing only), so it never waits for the trust check, the receiver or the wake switch below ----
+        $flow0 = $null; try { $flow0 = & $Arm 'GET' ('{0}/providers/Microsoft.App/jobs/{1}?api-version={2}' -f $rg, $c.FlowJob, $c.JobsApi) $null } catch { $flow0 = $null; $openList.Add(('the engine''s queue roles were not checked: {0} could not be read ({1})' -f $c.FlowJob, (("$($_.Exception.Message)") -split "`n")[0])) }
+        $ep0 = @(if ($flow0) { Get-SIJobIdentityPrincipals -Job $flow0 })
+        # caj-si-flow's identity counts as the engine only when it is the ONE identity there; with two or more (or none) only
+        # the PINNED engine principal gets the condition -- another identity on the job is never narrowed as the engine
+        # (no identity on it at all: said below, once the updater is known to run as one -- certificate mode has no queue start)
+        if ($ep0.Count -gt 1 -and -not $pinEngine) { $openList.Add(('the engine''s queue roles were not checked: {0} carries {1} identities and none is recorded as the engine''s' -f $c.FlowJob, $ep0.Count)) }
+        $engineKnown = $ep0.Count -eq 1 -or $pinEngine
+        if ($ep0.Count -ne 1) { $ep0 = @() }
+        $acct0 = ''
+        foreach ($ct in @(Get-SIUpdaterWakeProp $flow0 @('properties', 'template', 'containers'))) { foreach ($e in @(Get-SIUpdaterWakeProp $ct @('env'))) { if ($e -and [string](Get-SIUpdaterWakeProp $e @('name')) -ieq 'SI_STORAGE_ACCOUNT' -and "$(Get-SIUpdaterWakeProp $e @('value'))".Trim()) { $acct0 = "$(Get-SIUpdaterWakeProp $e @('value'))".Trim().ToLowerInvariant() } } }
+        if ($flow0 -and $engineKnown -and $acct0 -cnotmatch '^[a-z0-9]{3,24}$' -and -not $pinAcct) { $openList.Add(('the engine''s queue roles were not checked: {0} names no storage account' -f $c.FlowJob)) }
+        $cq = Invoke-SIEngineQueueConditionStep -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Engines @(@($ep0) + @($pinEngine)) -Accounts @($acct0, $pinAcct) -Tries $Tries -WaitSeconds $WaitSeconds -Sleep $Sleep -Enter $Enter -Leave $Leave
+        foreach ($l in @($cq.Lines)) { $lineList.Add($l) }
+        $res.Condition = [string]$cq.State
+        foreach ($cf in @($cq.Findings)) { $condFind.Add([string]$cf) }
+        foreach ($co in @($cq.Unchecked)) { $openList.Add([string]$co) }
+        # a limit that waits for a running run is no finding -- one that still waits 20 hours after it first did is (every update since then
+        # met a run): since when is the updater's own row
+        if (@($cq.Waiting).Count) {
+            $nowL = (& $Now).ToUniversalTime(); $sinceL = $null
+            try { $sinceL = ConvertTo-SIUpdaterWakeUtc -Value ([string](& $readRow $c.LimitRow)) -NowUtc $nowL } catch { $sinceL = $null }
+            if (-not $sinceL) { $sinceL = $nowL; if ((& $writeRow $c.LimitRow ($nowL.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture))) -notin 'written', 'unchanged') { $openList.Add('since when the limit of the engine''s queue roles waits could not be recorded') } }
+            if (($nowL - $sinceL).TotalHours -ge 20) { foreach ($lw in @($cq.Waiting)) { $condFind.Add(('{0} (since {1:yyyy-MM-dd HH:mm} UTC)' -f $lw, $sinceL)) } }
+        } elseif ($cq.State -in 'present', 'set') { $null = & $writeRow $c.LimitRow '' }
         # ---- the updater job, its identity; the engine identity and the install's storage account (caj-si-flow) ----
         $jobs = '{0}/providers/Microsoft.App/jobs' -f $rg
-        $upd = $null; try { $upd = & $Arm 'GET' ('{0}/{1}?api-version={2}' -f $jobs, $UpdaterJob, $c.JobsApi) $null } catch { return (& $notChecked ('the updater job {0} could not be read ({1})' -f $UpdaterJob, $_.Exception.Message)) }
-        if (-not $upd) { return (& $notChecked ('the updater job {0} is not there' -f $UpdaterJob)) }
+        $upd = $null; try { $upd = & $Arm 'GET' ('{0}/{1}?api-version={2}' -f $jobs, $UpdaterJob, $c.JobsApi) $null } catch { return (& $notChecked ('the updater job {0} could not be read ({1})' -f $UpdaterJob, $_.Exception.Message) $false $true) }
+        if (-not $upd) { return (& $notChecked ('the updater job {0} is not there' -f $UpdaterJob) $false $true) }
         $uid = Get-SIUpdaterWakeIdentity -UpdaterJob $upd
         if (-not $uid -or -not $uid.PrincipalId) { & $notApplicable 'the updater job runs as no user-assigned identity (certificate mode)'; return (& $off 'the updater job runs as no user-assigned identity it can be told by (certificate mode keeps the direct starts)') }
+        if ($flow0 -and -not $engineKnown -and -not @(Get-SIJobIdentityPrincipals -Job $flow0).Count) { $openList.Add(('the engine''s queue roles were not checked: {0} carries no identity' -f $c.FlowJob)) }
         # B-M1: the updater job's OWN template against what SecurityInsight writes -- a value planted there is drift (si-upd-0812),
         # and the receiver and every compare below use the EXPECTED template, never the live one
-        if ($prevFailed) { return (& $notChecked ('the read-back''s own record could not be read ({0}) -- nothing recorded there is used' -f $prevFailed)) }
+        if ($prevFailed) { return (& $notChecked ('the read-back''s own record could not be read ({0}) -- nothing recorded there is used' -f $prevFailed) $false $true) }
         # A-H1: the TRUSTED values the updater job is compared with -- read through ARM in the install's resource group, never
         # from the job: its registry (pinned in the read-back record at the first check), its Key Vaults, its SQL servers
         $listRg = { param($prov, $api) @(Get-SIUpdaterWakeProp (& $Arm 'GET' ('{0}/providers/{1}?api-version={2}' -f $rg, $prov, $api) $null) @('value') | Where-Object { $_ }) }
-        $regsRg = @(); try { $regsRg = @(& $listRg 'Microsoft.ContainerRegistry/registries' '2023-07-01') } catch { $driftList.Add(('the registries of the resource group could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0])) }
-        $vaultsRg = @(); try { $vaultsRg = @(& $listRg 'Microsoft.KeyVault/vaults' '2023-07-01' | ForEach-Object { [pscustomobject]@{ name = [string]$_.name; uri = [string](Get-SIUpdaterWakeProp $_ @('properties', 'vaultUri')) } }) } catch { $driftList.Add(('the Key Vaults of the resource group could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0])) }
-        $sqlRg = @(); try { $sqlRg = @(& $listRg 'Microsoft.Sql/servers' '2021-11-01' | ForEach-Object { [pscustomobject]@{ name = [string]$_.name; fqdn = [string](Get-SIUpdaterWakeProp $_ @('properties', 'fullyQualifiedDomainName')); id = [string]$_.id } }) } catch { $driftList.Add(('the SQL servers of the resource group could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0])) }
+        $trustErr = ''
+        $regsRg = @(); try { $regsRg = @(& $listRg 'Microsoft.ContainerRegistry/registries' '2023-07-01') } catch { $trustErr = ('the registries of the resource group could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]); $driftList.Add($trustErr) }
+        $vaultsRg = @(); try { $vaultsRg = @(& $listRg 'Microsoft.KeyVault/vaults' '2023-07-01' | ForEach-Object { [pscustomobject]@{ name = [string]$_.name; uri = [string](Get-SIUpdaterWakeProp $_ @('properties', 'vaultUri')) } }) } catch { $trustErr = ('the Key Vaults of the resource group could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]); $driftList.Add($trustErr) }
+        $sqlRg = @(); try { $sqlRg = @(& $listRg 'Microsoft.Sql/servers' '2021-11-01' | ForEach-Object { [pscustomobject]@{ name = [string]$_.name; fqdn = [string](Get-SIUpdaterWakeProp $_ @('properties', 'fullyQualifiedDomainName')); id = [string]$_.id } }) } catch { $trustErr = ('the SQL servers of the resource group could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]); $driftList.Add($trustErr) }
+        if ($trustErr -and ($switch0 -or $switchUnread)) { $driftList.Clear(); return (& $notChecked $trustErr $false $true) }
         $regObjs = @($regsRg | ForEach-Object { [pscustomobject]@{ name = [string]$_.name; login = ([string](Get-SIUpdaterWakeProp $_ @('properties', 'loginServer'))).ToLowerInvariant() } } | Where-Object { $_.login -cmatch '^[a-z0-9]+\.azurecr\.io$' })
         $envAcr = ''; foreach ($e0 in @(Get-SIUpdaterWakeProp @(Get-SIUpdaterWakeProp $upd @('properties', 'template', 'containers'))[0] @('env'))) { if ($e0 -and [string](Get-SIUpdaterWakeProp $e0 @('name')) -ceq 'SI_UPDATER_ACR') { $envAcr = [string](Get-SIUpdaterWakeProp $e0 @('value')) } }
         $trustReg = $null
@@ -832,9 +1115,9 @@ function Invoke-SIUpdaterWakeConverge {
         # M1: caj-si-flow is the ENGINE's own job (it may change it) -- the engine identity and the storage account read from it
         # are PINNED in the updater's own record (cfg.UpdaterWakeState 'UpdaterWakeRights': engine, account; written only by the
         # updater) at the first check and compared on every later one. The checks run against the PINNED values; a difference
-        # is a finding. A check that cannot run writes state 'not-checked' (the heartbeat raises it as si-upd-0811), never a
+        # is a finding. A check that cannot run writes state 'not-checked' (its own code, si-upd-0816), never a
         # silent off.
-        $flow = $null; try { $flow = & $Arm 'GET' ('{0}/{1}?api-version={2}' -f $jobs, $c.FlowJob, $c.JobsApi) $null } catch { return (& $notChecked ('{0} could not be read ({1})' -f $c.FlowJob, $_.Exception.Message)) }
+        $flow = $null; try { $flow = & $Arm 'GET' ('{0}/{1}?api-version={2}' -f $jobs, $c.FlowJob, $c.JobsApi) $null } catch { return (& $notChecked ('{0} could not be read ({1})' -f $c.FlowJob, $_.Exception.Message) $false $true) }
         if (-not $flow -and -not $pinEngine -and -not $pinAcct) { $res.State = 'no-job'; & $say 'info' ('updater wake: {0} is not at this install -- nothing to wake' -f $c.FlowJob); & $notApplicable ('{0} is not at this install' -f $c.FlowJob); & $setSwitch ''; return (& $done) }
         $ep = @(if ($flow) { Get-SIJobIdentityPrincipals -Job $flow })
         $curEngine = if ($ep.Count -eq 1 -and "$($ep[0])".Trim()) { "$($ep[0])".Trim().ToLowerInvariant() } else { '' }
@@ -852,9 +1135,10 @@ function Invoke-SIUpdaterWakeConverge {
                     if ($pp -and ($pp -eq $pinEngine -or $pp -eq $curEngine)) { $engCid = [string](Get-SIUpdaterWakeProp $p.Value @('clientId')); if ($pp -eq $pinEngine) { break } }
                 }
             }
-            $denyRows = @(); try { $denyRows = @(& $Sql (Get-SIUpdaterWakeDenySql -EngineClientId $engCid) @{} 'reader') } catch { $denyRows = @() }
+            $denyRows = @(); $denyErr = ''; try { $denyRows = @(& $Sql (Get-SIUpdaterWakeDenySql -EngineClientId $engCid) @{} 'reader') } catch { $denyRows = @(); $denyErr = (("$($_.Exception.Message)") -split "`n")[0] }
+            if ($denyErr -and ($switch0 -or $switchUnread)) { return (& $notChecked ('whether the engine is held off cfg.UpdaterWakeState could not be read ({0})' -f $denyErr) $false $true) }
             $denyBad = @(Test-SIUpdaterWakeDenies -Rows $denyRows)
-            if ($denyBad.Count) { $pinEngine = ''; $pinAcct = ''; $prevF = $null; return (& $notChecked ('the engine is not held off cfg.UpdaterWakeState ({0}) -- nothing recorded there is trusted' -f ($denyBad -join '; '))) }
+            if ($denyBad.Count) { $pinEngine = ''; $pinAcct = ''; $prevF = $null; return (& $notChecked ('the engine is not held off cfg.UpdaterWakeState ({0}) -- nothing recorded there is trusted' -f ($denyBad -join '; ')) $true) }
             # A-M2: the engine must not be the SQL server's Entra admin (an admin is above every DENY) -- read through ARM
             $sqlName = ''; foreach ($e0 in @(Get-SIUpdaterWakeProp @(Get-SIUpdaterWakeProp $upd @('properties', 'template', 'containers'))[0] @('env'))) { if ($e0 -and [string](Get-SIUpdaterWakeProp $e0 @('name')) -ceq 'SI_UPDATER_PRO_SQL_SERVER') { $sqlName = [string](Get-SIUpdaterWakeProp $e0 @('value')) } }
             $srv = @($sqlRg | Where-Object { $sqlName -and ($_.name -ieq $sqlName.Trim() -or $_.fqdn -ieq $sqlName.Trim()) })
@@ -868,10 +1152,17 @@ function Invoke-SIUpdaterWakeConverge {
                     if ($sa) { $admList = @([pscustomobject]@{ properties = [pscustomobject]@{ sid = [string](Get-SIUpdaterWakeProp $sa @('sid')); principalType = [string](Get-SIUpdaterWakeProp $sa @('principalType')); login = [string](Get-SIUpdaterWakeProp $sa @('login')) } }) }
                     else { $adm = & $Arm 'GET' ('{0}/administrators?api-version=2021-11-01' -f $srv[0].id) $null; $admList = @(Get-SIUpdaterWakeProp $adm @('value') | Where-Object { $_ }) }
                 } catch { $admErr = (("$($_.Exception.Message)") -split "`n")[0] }
-                if ($admErr) { $pinEngine = ''; $pinAcct = ''; $prevF = $null; return (& $notChecked ('the SQL server''s Entra admin could not be read ({0}) -- nothing recorded there is trusted' -f $admErr)) }
+                if ($admErr) { return (& $notChecked ('the SQL server''s Entra admin could not be read ({0}) -- nothing new is trusted in this run' -f $admErr) $false $true) }
                 foreach ($a in $admList) {
-                    # L-d: a GROUP as admin -- whether the engine is in it cannot be proven here: not-checked
-                    if ([string](Get-SIUpdaterWakeProp $a @('properties', 'principalType')) -eq 'Group') { $pinEngine = ''; $pinAcct = ''; $prevF = $null; return (& $notChecked ('the SQL server''s Entra admin is the group {0} -- whether the engine is a member cannot be proven; nothing recorded there is trusted' -f ([string](Get-SIUpdaterWakeProp $a @('properties', 'login')) -replace '[^\w .@-]', '?'))) }
+                    # L-d / bda69249: a GROUP as admin -- read (GroupMember.Read.All, held) whether the engine is in it (transitive)
+                    # or owns it; member / owner / not readable = not-checked, nothing recorded there trusted; clear = go on
+                    if ([string](Get-SIUpdaterWakeProp $a @('properties', 'principalType')) -eq 'Group') {
+                        $gName = [string](Get-SIUpdaterWakeProp $a @('properties', 'login')) -replace '[^\w .@-]', '?'
+                        $gChk = Test-SIUpdaterWakeAdminGroup -Graph $Graph -GroupId ([string](Get-SIUpdaterWakeProp $a @('properties', 'sid'))) -Principals @($pinEngine, $curEngine)
+                        if ($gChk.State -eq 'clear') { & $say 'info' ('updater wake: the SQL server''s Entra admin is the group {0} -- {1} (read in this run)' -f $gName, $gChk.Detail); continue }
+                        if ($gChk.State -in @('member', 'owner')) { $pinEngine = ''; $pinAcct = ''; $prevF = $null; return (& $notChecked ('the SQL server''s Entra admin is the group {0} and {1} -- it is above every DENY; nothing recorded there is trusted' -f $gName, $gChk.Detail) $true) }
+                        return (& $notChecked ('the SQL server''s Entra admin is the group {0} -- whether the engine is a member cannot be proven ({1}); nothing new is trusted in this run' -f $gName, $gChk.Detail) $true $true)
+                    }
                     $sid = ([string](Get-SIUpdaterWakeProp $a @('properties', 'sid'))).ToLowerInvariant()
                     if ($sid -and (($engCid -and $sid -eq $engCid.ToLowerInvariant()) -or $sid -eq $pinEngine -or $sid -eq $curEngine)) { $pinEngine = ''; $pinAcct = ''; $prevF = $null; return (& $notChecked 'the engine identity is the SQL server''s Entra admin -- it is above every DENY; nothing recorded there is trusted') }
                 }
@@ -887,54 +1178,55 @@ function Invoke-SIUpdaterWakeConverge {
         $engines = @(@($engine, $curEngine) | Where-Object { $_ } | Select-Object -Unique)
         $acctScope = '{0}/providers/Microsoft.Storage/storageAccounts/{1}' -f $rg, $acct
 
+        # NO LIMIT, NO QUEUE: until every queue role of the engine (the recorded one, and the one caj-si-flow runs as) at the install's
+        # storage account reads back with the condition, no wake queue, no right on one and no receiver is MADE. What another account or
+        # identity named on caj-si-flow says does not decide it. Queues that are there already are read back all the same
+        $limitOk = -not @($engines | Where-Object { -not ($cq.Limited.ContainsKey("$acct|$_") -and $cq.Limited["$acct|$_"]) }).Count
+        $limitWhy = 'the engine''s queue roles do not all read back with the wake condition -- no wake queue, no right on one and no receiver is made before they do'
         # ---- 1. the queues ----
-        $made = 0
+        # a part-B queue that cannot be read, made or proven is NOT READY (said; the engine starts that job as before) -- it never
+        # takes the other queues down; a part-A queue that cannot = the whole queue start is not checked, as before
+        $made = 0; $notReady = [ordered]@{}
+        $keptB = New-Object System.Collections.Generic.List[string]   # part-B queues only not read in this run, proven before: they stay ready
+        $unreadB = { param($q0, $why0) if (($switch0 -or $switchUnread) -and $ready0 -ccontains $q0) { if (-not $keptB.Contains($q0)) { $keptB.Add($q0); $openList.Add(('the queue {0}: {1}' -f $q0, $why0)); & $say 'warn' ('updater wake: the queue {0}: {1} -- it was proven ready and stays so; the next update checks again' -f $q0, $why0) }; $true } else { $false } }
+        $partB = { param($q0, $why0) if (@($c.QueuesPartB) -cnotcontains $q0) { return $false }; if (-not $notReady.Contains($q0)) { $notReady[$q0] = [string]$why0 }; $true }
         foreach ($q in $c.Queues) {
             $qPath = '{0}/queueServices/default/queues/{1}?api-version={2}' -f $acctScope, $q, $c.StorageApi
-            $have = $null; try { $have = & $Arm 'GET' $qPath $null } catch { return (& $notChecked ('the queue {0} could not be read ({1})' -f $q, $_.Exception.Message)) }
+            $have = $null; try { $have = & $Arm 'GET' $qPath $null } catch { $qe = ('the queue could not be read ({0})' -f ((("$($_.Exception.Message)") -split "`n")[0])); if (& $unreadB $q $qe) { continue }; if (& $partB $q ('the queue could not be read ({0})' -f ((("$($_.Exception.Message)") -split "`n")[0]))) { continue }; return (& $notChecked ('the queue {0} could not be read ({1})' -f $q, $_.Exception.Message) $false $true) }
             if ($have) { continue }
-            try { $null = & $Arm 'PUT' $qPath ([ordered]@{ properties = [ordered]@{} }) } catch { return (& $notChecked ('the queue {0} was not made in {1} ({2})' -f $q, $acct, $_.Exception.Message)) }
+            if (-not $limitOk) { if (& $partB $q $limitWhy) { continue }; return (& $notChecked $limitWhy) }
+            try { $null = & $Arm 'PUT' $qPath ([ordered]@{ properties = [ordered]@{} }) } catch { if (& $partB $q ('the queue was not made ({0})' -f ((("$($_.Exception.Message)") -split "`n")[0]))) { continue }; return (& $notChecked ('the queue {0} was not made in {1} ({2})' -f $q, $acct, $_.Exception.Message)) }
             $back = $null; for ($i = 1; $i -le [Math]::Max(1, $Tries) -and -not $back; $i++) { try { $back = & $Arm 'GET' $qPath $null } catch { $back = $null }; if (-not $back -and $i -lt $Tries) { & $Sleep $WaitSeconds } }
-            if (-not $back) { return (& $notChecked ('the queue {0} was made but does not read back yet' -f $q)) }
+            if (-not $back) { if (& $partB $q 'the queue was made but does not read back yet') { continue }; return (& $notChecked ('the queue {0} was made but does not read back yet' -f $q)) }
             $made++
         }
         $res.Queues = if ($made) { 'created' } else { 'present' }
         if ($made) { & $say 'info' ('updater wake: {0} queue(s) made in {1} and read back ({2})' -f $made, $acct, ($c.Queues -join ', ')) }
 
-        # ---- 4. the engine's account-wide queue roles get the wake condition (before the read-back of 5) ----
-        $condText = Get-SIEngineQueueCondition
-        $condState = 'present'
-        try {
-            foreach ($a in @(& $listAt $acctScope $engine)) {
-                $role = (([string](Get-SIUpdaterWakeProp $a @('properties', 'roleDefinitionId'))) -split '/')[-1].ToLowerInvariant()
-                if (@($c.EngineConditionRoles) -notcontains $role) { continue }
-                $sc = ([string](Get-SIUpdaterWakeProp $a @('properties', 'scope'))).TrimEnd('/')
-                if ($sc -ine $acctScope -and $sc -ine $rg) { continue }    # above the resource group: left, and reported by 5
-                $have = [string](Get-SIUpdaterWakeProp $a @('properties', 'condition'))
-                if (Test-SIEngineQueueConditionIsOurs -Condition $have) { continue }
-                # review 3.1.91 item 3: ONLY an assignment WITHOUT a condition is rewritten; one that carries another condition is
-                # left exactly as it is and reported (its condition was set by someone -- SI never replaces it; the read-back
-                # below names it as a finding while it can reach a wake queue)
-                if ($have.Trim()) { $condState = 'other'; & $say 'warn' ('updater wake: the engine''s queue role {0} at {1} carries another condition -- left as it is; the read-back reports it' -f $role, $sc); continue }
-                $name = [string](Get-SIUpdaterWakeProp $a @('name'))
-                $aPath = '{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version={2}' -f $sc, $name, $c.AuthApi
-                $body = [ordered]@{ properties = [ordered]@{ roleDefinitionId = [string](Get-SIUpdaterWakeProp $a @('properties', 'roleDefinitionId')); principalId = $engine; principalType = 'ServicePrincipal'; condition = $condText; conditionVersion = '2.0' } }
-                try { $null = & $Arm 'PUT' $aPath $body }
-                catch { $condState = 'refused'; & $say 'warn' ('updater wake: the engine''s queue role {0} at {1} could not get the wake condition ({2}) -- the updater''s own role assignment condition may not allow it; the read-back reports it' -f $role, $sc, (("$($_.Exception.Message)") -split "`n")[0]); continue }
-                $ok = $false
-                for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) { $b2 = $null; try { $b2 = & $Arm 'GET' $aPath $null } catch { $b2 = $null }; if ($b2 -and (Test-SIEngineQueueConditionIsOurs -Condition ([string](Get-SIUpdaterWakeProp $b2 @('properties', 'condition'))))) { $ok = $true; break }; if ($i -lt $Tries) { & $Sleep $WaitSeconds } }
-                if ($ok) { if ($condState -notin @('refused', 'other')) { $condState = 'set' }; & $say 'info' ('updater wake: the engine''s queue role {0} at {1} now never applies to si-wake-* or si-support-query (condition read back)' -f $role, $sc) }
-                else { $condState = 'refused'; & $say 'warn' ('updater wake: the engine''s queue role {0} at {1} was given the wake condition but it does not read back yet' -f $role, $sc) }
-            }
-        } catch { $condState = 'not-checked'; & $say 'warn' ('updater wake: the engine''s queue roles could not be read ({0})' -f $_.Exception.Message) }
-        $res.Condition = $condState
+        # ---- 4. the engine's account-wide queue roles got the wake condition at the top (Invoke-SIEngineQueueConditionStep): it
+        # trusts nothing recorded, so it runs on every update, before the trust check and whatever the wake switch is ----
 
         # ---- 2. the engine's Sender, 3. the receiver's Processor + Reader, on each queue ----
         # the receiver's two roles: Invardia's Support app grants them once per install (task 3d3bea20) and the installer at a new
         # install (-GrantReceiver: it runs as the installing person). The UPDATER NEVER GRANTS ITSELF a data role (Invardia
         # 2026-12-11): here they are only READ BACK; missing = a neutral note and the switch stays off.
         $senderOk = $true; $recvOk = $true; $recvRefused = $false
-        foreach ($q in $c.Queues) {
+        # the queues that are there (a part-B queue that is not has no role to read)
+        $queuesHere = @($c.Queues | Where-Object { -not $notReady.Contains($_) })
+        # PART B, each queue on its own: the same roles, the same names; what does not read back leaves only THAT queue not ready
+        foreach ($q in @($c.QueuesPartB | Where-Object { $queuesHere -ccontains $_ -and -not $keptB.Contains($_) })) {
+            try {
+                $qs = Get-SIUpdaterWakeQueueScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $acct -Queue $q
+                $g = & $grant $qs $engine $c.Roles.Sender
+                if (-not $g.Ok) { $null = & $partB $q ('the engine''s "Storage Queue Data Message Sender": {0} ({1})' -f $g.State, $g.Why) }
+                foreach ($r in @($c.Roles.Processor, $c.Roles.Reader)) {
+                    if ($GrantReceiver) { $g2 = & $grant $qs $uid.PrincipalId $r; if (-not $g2.Ok) { $null = & $partB $q ('the updater identity''s role {0}: {1}' -f $r, $g2.State) } }
+                    elseif (-not @(& $listAt $qs $uid.PrincipalId | Where-Object { ([string](Get-SIUpdaterWakeProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $r) -and ([string](Get-SIUpdaterWakeProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $qs }).Count) { $null = & $partB $q 'waiting for Invardia''s grant of "Storage Queue Data Message Processor" and "Storage Queue Data Reader" to the updater identity' }
+                }
+            } catch { $re = ('its roles could not be read ({0})' -f ((("$($_.Exception.Message)") -split "`n")[0])); if (-not (& $unreadB $q $re)) { $null = & $partB $q $re } }
+        }
+        foreach ($q in $notReady.Keys) { & $say 'note' ('updater wake: the queue {0} is not ready: {1} -- the engine starts that job as before; the next update checks again' -f $q, $notReady[$q]) }
+        foreach ($q in @($c.Queues | Where-Object { @($c.QueuesPartB) -cnotcontains $_ })) {
             $qs = Get-SIUpdaterWakeQueueScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $acct -Queue $q
             $g = & $grant $qs $engine $c.Roles.Sender
             if (-not $g.Ok) { $senderOk = $false; & $say 'warn' ('updater wake: the engine''s "Storage Queue Data Message Sender" on {0}: {1} ({2})' -f $q, $g.State, $g.Why) }
@@ -953,7 +1245,9 @@ function Invoke-SIUpdaterWakeConverge {
         if (-not $recvOk -and -not $GrantReceiver) { & $say 'note' 'updater wake: waiting for Invardia''s grant of "Storage Queue Data Message Processor" and "Storage Queue Data Reader" on the wake queues to the updater identity (task 3d3bea20) -- until they read back, the engine starts the updater, the image check and dbinit as before' }
         if ($GrantReceiver -and $recvRefused) { & $say 'warn' 'updater wake: the receiver''s queue roles could not be given by this sign-in -- Invardia''s Support app gives them (task 3d3bea20); until then the engine starts as before' }
         # ---- 5. THE READ-BACK of every assignment that reaches each wake queue (Invardia condition 3) ----
-        foreach ($q in $c.Queues) {
+        $readyB = @($c.QueuesPartB | Where-Object { -not $notReady.Contains($_) })
+        $res.Ready = @(@(if ($senderOk -and $recvOk) { $c.Queues | Where-Object { @($c.QueuesPartB) -cnotcontains $_ } }) + $readyB)
+        foreach ($q in $queuesHere) {
             $qs = Get-SIUpdaterWakeQueueScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $acct -Queue $q
             foreach ($en in $engines) {
                 $all = @(); try { $all = @(& $listAt $qs $en) } catch { $findList.Add(('the engine''s rights on {0} could not be read ({1})' -f $q, (("$($_.Exception.Message)") -split "`n")[0])); continue }
@@ -1009,16 +1303,18 @@ function Invoke-SIUpdaterWakeConverge {
         $prevSince = if ($prevF -and $prevF.PSObject.Properties['sinceUtc']) { ConvertTo-SIUpdaterWakeUtc -Value ([string]$prevF.sinceUtc) -NowUtc $nowD } else { $null }
         $since = if ($fState -ne 'ok' -and $prevF -and "$($prevF.state)" -in @('finding', 'not-checked') -and $prevSince) { $prevSince.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } elseif ($fState -ne 'ok') { $nowUtc } else { '' }
         # the record carries the PINNED engine identity and storage account (the first check pins them; never replaced here)
-        $null = & $writeRow $c.FindingRow (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ state = $fState; code = $c.FindingCode; checkedUtc = $nowUtc; sinceUtc = $since; items = @(@($findList.ToArray()) + @($uncheckList.ToArray())); residual = $c.Residual; engine = $engine; account = $acct; registry = $(if ($pinReg) { $pinReg } else { [string]$trusted.LoginServer }); others = @($otherList.ToArray()) }))
+        $null = & $writeRow $c.FindingRow (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ state = $fState; code = $(if ($fState -eq 'not-checked') { $c.NotDoneCode } else { $c.FindingCode }); checkedUtc = $nowUtc; sinceUtc = $since; items = @(@($findList.ToArray()) + @($uncheckList.ToArray())); residual = $c.Residual; engine = $engine; account = $acct; registry = $(if ($pinReg) { $pinReg } else { [string]$trusted.LoginServer }); others = @($otherList.ToArray()); ready = @($res.Ready) }))
         $res.Checked = if ($fState -eq 'not-checked') { 'not-checked' } else { 'checked' }
         foreach ($f in $findList) { & $say 'warn' ('SECURITY {0}: {1}' -f $c.FindingCode, $f) }
-        foreach ($f in $uncheckList) { & $say 'warn' ('SECURITY {0}: not checked: {1}' -f $c.FindingCode, $f) }
+        foreach ($f in $uncheckList) { & $say 'info' ('updater wake: not checked: {0}' -f $f) }
         foreach ($f in $otherList) { & $say 'warn' ('updater wake: {0} -- another identity than the engine and the updater with a queue data right on a wake queue' -f $f) }
 
         # ---- 6a. the receiver's image (review 3.1.91 item 1): the release's own updater image PINNED by digest -- resolved
         # ONCE per release (the updater's record of what it installed) and recorded where the engine may not write
         # (cfg.UpdaterWakeState 'UpdaterWakeImage'); never whatever caj-si-updater runs now
         $pin = ''
+        # F1 (live 3.1.98.1): the image the receiver was pinned to BEFORE this run's record (the previous release's updater image)
+        $prevWakeImage = ''
         # N1 / A-H1 / A-L1: the release from the UPDATER's own record cfg.UpdaterWakeState 'UpdaterRelease' ({version, commit},
         # written by the updater when it records what it installed -- SI-UpdaterChannel.ps1 Save-SIUpdaterReleaseRow; the engine
         # is denied every write there). F4: no record yet (the first run of this code after the update that brought it, which
@@ -1042,6 +1338,8 @@ function Invoke-SIUpdaterWakeConverge {
         $rel = Get-SIUpdaterWakeRelease -UpdaterJob $updX -LoginServer ([string]$trusted.LoginServer) -Version $recVer -Commit $recCom -RequireRecord:([bool]$Sql)
         if ($rel.Ok) {
             $recI = $null; try { $tI = & $readRow 'UpdaterWakeImage'; if ($tI) { $recI = $tI | ConvertFrom-Json -ErrorAction Stop } } catch { $recI = $null }
+            # (only a record of the receiver's own shape: <the install's registry>/si-updater@sha256:<64> -- anything else is no own roll)
+            if ($recI -and $recI.PSObject.Properties['image'] -and "$($recI.image)" -cmatch ('^' + [regex]::Escape([string]$rel.LoginServer) + '/si-updater@sha256:[0-9a-f]{64}$')) { $prevWakeImage = [string]$recI.image }
             $recPin = if ($recI -and "$($recI.release)" -ceq $rel.Key -and "$($recI.image)" -cmatch ('^' + [regex]::Escape($rel.LoginServer) + '/si-updater@sha256:[0-9a-f]{64}$')) { [string]$recI.image } else { '' }
             # A-L7 / B-L2: the registry is asked on EVERY run when it can be (the recorded pin is a row; the registry is the source) --
             # a recorded pin that differs from the registry's digest is reported (si-upd-0812) and the registry's digest is used
@@ -1060,36 +1358,75 @@ function Invoke-SIUpdaterWakeConverge {
         }
         # M2: the pin decides only whether the receiver may be WRITTEN -- its compare (6) and the executions check (6b) run and
         # the drift record is written in every case (an unknown pin never makes the checks silent)
-        $jobOff = ''
+        $jobOff = ''; $jobUnread = $false   # -> the receiver is there and only could not be read, checked or written in this run
         $jPath = '{0}/{1}?api-version={2}' -f $jobs, $c.Job, $c.JobsApi
         $recImage = ''; try { $tR = & $readRow 'UpdaterWakeImage'; if ($tR) { $oR = $tR | ConvertFrom-Json -ErrorAction Stop; if ("$($oR.image)" -cmatch '^[a-z0-9][a-z0-9.-]{2,120}/si-updater@sha256:[0-9a-f]{64}$') { $recImage = [string]$oR.image } } } catch { $recImage = '' }
         if (-not $pin) { & $say 'note' ('updater wake: the release''s updater image digest is not known yet ({0}) -- the receiver is not written; the engine starts as before' -f $(if ($rel.Ok) { 'si-updater:' + $rel.Tag + ' not read from the registry' } else { $rel.Why })); $res.Job = 'waiting-image'; $jobOff = 'waiting-image' }
 
         # ---- 6. the job ----
         $wantOn = ($senderOk -and $recvOk)
-        $plan = Get-SIUpdaterWakeJobBody -UpdaterJob $updX -UpdaterName $UpdaterJob -StorageAccount $acct -IdentityId $uid.Id -On:$wantOn -Image $(if ($pin) { $pin } else { $recImage })
-        $cur = $null; $curRead = $true; try { $cur = & $Arm 'GET' $jPath $null } catch { $curRead = $false; $driftList.Add(('{0} could not be read ({1})' -f $c.Job, (("$($_.Exception.Message)") -split "`n")[0])); if (-not $jobOff) { $jobOff = ('{0} could not be read' -f $c.Job) } }
+        $cur = $null; $curRead = $true; try { $cur = & $Arm 'GET' $jPath $null } catch { $curRead = $false; $jobUnread = $true; $driftList.Add(('{0} could not be read ({1})' -f $c.Job, (("$($_.Exception.Message)") -split "`n")[0])); if (-not $jobOff) { $jobOff = ('{0} could not be read' -f $c.Job) } }
+        # 3.1.94: THE IMAGE THE SHARED IMAGE UPDATE PUT ON IT (Microsoft's newest base under the SAME release) is the image it
+        # must run: kept, and no change -- only when the install's registry names that digest as the shared update's build of this
+        # release; every other part of the job is compared as always. The recorded pin stays the release's own image. A digest the
+        # registry could not be asked about is reported like any other image, and the job is NOT written over this run.
+        $relCode = if ($rel.Ok) { ([string]$rel.Key -split '\|')[0] } else { '' }
+        $swapUnread = ''
+        $curImg = [string](Get-SIUpdaterWakeProp @(Get-SIUpdaterWakeProp $cur @('properties', 'template', 'containers'))[0] @('image'))
+        if ($SharedImage -and $rel.Ok -and $cur -and $curImg -cne $(if ($pin) { $pin } else { $recImage })) {
+            $sw = $null; try { $sw = & $SharedImage $cur $rel.LoginServer 'si-updater' $relCode } catch { $sw = $null }
+            if ($sw -and $sw.Ok) { $pin = [string]$sw.Image; if ($jobOff -eq 'waiting-image') { $jobOff = ''; $res.Job = 'none' }; & $say 'note' ('updater wake: {0} runs {1} on the newer Microsoft base the security image update put in -- kept{2}' -f $c.Job, $relCode, $(if ($sw.Why) { " ($($sw.Why))" } else { '' })) }
+            elseif ($sw -and -not $sw.Known) { $swapUnread = [string]$sw.Why }
+        }
+        $partA = @($c.Queues | Where-Object { @($c.QueuesPartB) -cnotcontains $_ })
+        $jobQueues = @($partA + $readyB)
+        $planArgs = @{ UpdaterJob = $updX; UpdaterName = $UpdaterJob; StorageAccount = $acct; IdentityId = $uid.Id; On = $wantOn; Image = $(if ($pin) { $pin } else { $recImage }); CodeVersion = $relCode }
+        $plan = Get-SIUpdaterWakeJobBody @planArgs -Queues $jobQueues
+        # a part-B queue that became ready (or stopped being so) since the last check changes the receiver's queue rules: that is
+        # SecurityInsight's own change, not drift -- what the receiver is compared with for drift has the queues recorded last time
+        $prevReady = @(if ($prevF -and $prevF.PSObject.Properties['ready']) { @($prevF.ready) | Where-Object { @($c.QueuesPartB) -ccontains [string]$_ } })
+        $planPrev = if ((@($prevReady | Sort-Object) -join ',') -cne (@($readyB | Sort-Object) -join ',')) { Get-SIUpdaterWakeJobBody @planArgs -Queues @($partA + $prevReady) } else { $null }
+        if (-not $limitOk -and -not $cur -and -not $jobOff) { $jobOff = $limitWhy }
         if (-not $plan.Ok) { if (-not $jobOff) { $jobOff = ('the wake job cannot be made: {0}' -f $plan.Problem) } }
         elseif ($curRead) {
             # no pin: the receiver is compared with the last pinned image recorded (none recorded = its image is not compared)
             $diff = @(Compare-SIUpdaterWakeJob -Job $cur -Body $plan.Body -UpdaterJob $updX -Image $(if ($pin) { $pin } else { $recImage }))
             if (-not $pin -and -not $recImage) { $diff = @($diff | Where-Object { $_ -notlike 'its image *' }) }
-            if ($cur -and $diff.Count) { foreach ($d in $diff) { $driftList.Add($d) } }
-            if ($pin) {
+            $diffSaid = $diff
+            if ($cur -and $diff.Count -and $planPrev -and $planPrev.Ok -and @($diff) -ccontains 'its queue rules are not what SecurityInsight writes' -and
+                @(Compare-SIUpdaterWakeJob -Job $cur -Body $planPrev.Body -UpdaterJob $updX -Image $(if ($pin) { $pin } else { $recImage })) -cnotcontains 'its queue rules are not what SecurityInsight writes') { $diffSaid = @($diff | Where-Object { $_ -cne 'its queue rules are not what SecurityInsight writes' }) }
+            # F1 (live 3.1.98.1, an image-only update): SecurityInsight's OWN roll moved the updater, and the receiver still runs the
+            # image it was pinned to before (the previous release's updater image) -- the ONLY difference. That is no drift: it is
+            # written back to the new pin below and said as INFO; reported only when the write-back does not read back.
+            $ownRoll = [bool](-not $swapUnread -and $cur -and $pin -and @($diffSaid).Count -eq 1 -and "$(@($diffSaid)[0])" -like 'its image *' -and $prevWakeImage -and $curImg -ceq $prevWakeImage -and $curImg -cne $pin)
+            if ($cur -and $diffSaid.Count -and -not $ownRoll) { foreach ($d in $diffSaid) { $driftList.Add($d) } }
+            if ($swapUnread) { $jobUnread = $true; if (-not $jobOff) { $jobOff = ('the image {0} runs could not be checked ({1})' -f $c.Job, $swapUnread) } }
+            elseif ($pin -and ($limitOk -or $cur)) {
                 $tagNow = [string](Get-SIUpdaterWakeProp $cur @('tags', $c.OnTag)); $tagWant = [string](Get-SIUpdaterWakeProp $plan.Body @('tags', $c.OnTag))
-                if ($diff.Count -or $tagNow -cne $tagWant) {
+                # (the marks of its image missing or of another version = written with the job; no difference of the job itself)
+                $marksOk = -not @('invardia-image', 'invardia-code-version' | Where-Object { [string](Get-SIUpdaterWakeProp $plan.Body @('tags', $_)) -cne [string](Get-SIUpdaterWakeProp $cur @('tags', $_)) }).Count
+                if ($diff.Count -or $tagNow -cne $tagWant -or -not $marksOk) {
                     # #1639: the customer CA layer the live receiver carries goes with the write (Invardia's layer step owns it)
                     if ($cur -and (Get-Command -Name Copy-SICustomerTrustLayer -ErrorAction SilentlyContinue)) { $null = Copy-SICustomerTrustLayer -From $cur -To $plan.Body }
-                    $wrote = $true; try { $null = & $Arm 'PUT' $jPath $plan.Body } catch { $wrote = $false; $jobOff = ('{0} was not written ({1})' -f $c.Job, $_.Exception.Message) }
+                    # the receiver's own notes of what it started (SI-WakeReport.ps1) go with the write
+                    # -- as they are NOW: the registry was asked in between, and the receiver may have noted a start meanwhile
+                    $curNow = $null; if ($cur) { try { $curNow = & $Arm 'GET' $jPath $null } catch { $curNow = $null } }
+                    $tgc = Get-SIUpdaterWakeProp $(if ($curNow) { $curNow } else { $cur }) @('tags')
+                    if ($tgc) { foreach ($tn in @($tgc.PSObject.Properties | Where-Object { $_.Name -cmatch '^si-wake-(started|failed)-[a-z-]{1,20}$' })) { $plan.Body.tags[$tn.Name] = [string]$tn.Value } }
+                    $wrote = $true; try { $null = & $Arm 'PUT' $jPath $plan.Body } catch { $wrote = $false; $jobUnread = [bool]$cur; $jobOff = ('{0} was not written ({1})' -f $c.Job, $_.Exception.Message) }
                     if ($wrote) {
                         $after = @('not read')
                         for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) { $j2 = $null; try { $j2 = & $Arm 'GET' $jPath $null } catch { $j2 = $null }; $after = @(Compare-SIUpdaterWakeJob -Job $j2 -Body $plan.Body -UpdaterJob $updX -Image $pin); if ([string](Get-SIUpdaterWakeProp $j2 @('tags', $c.OnTag)) -cne $tagWant) { $after += 'its on-mark is not what SecurityInsight writes' }; if (-not $after.Count) { break }; if ($i -lt $Tries) { & $Sleep $WaitSeconds } }
+                        if ($after.Count -and -not $j2 -and $cur) { $jobUnread = $true }
                         if ($after.Count) { $jobOff = ('{0} does not read back as written ({1})' -f $c.Job, ($after -join '; ')) }
                         else {
                             $res.Job = if (-not $cur) { 'made' } elseif ($diff.Count) { 'updated' } else { 'marked' }
-                            & $say 'info' ('updater wake: {0} {1} and read back -- the updater''s image and command, started by {2} as the updater identity' -f $c.Job, $res.Job, ($c.Queues -join ', '))
+                            if ($ownRoll) { & $say 'info' ('updater wake: {0} follows the updater image of the release just applied ({1}, was {2}) -- written and read back' -f $c.Job, $pin, $curImg) }
+                            else { & $say 'info' ('updater wake: {0} {1} and read back -- the updater''s image and command, started by {2} as the updater identity' -f $c.Job, $res.Job, ($jobQueues -join ', ')) }
                         }
                     }
+                    # the write-back of SecurityInsight's own roll that did not go through or read back IS reported, as any difference
+                    if ($ownRoll -and $jobOff) { foreach ($d in $diffSaid) { $driftList.Add($d) } }
                 } else { $res.Job = 'present' }
             }
         }
@@ -1101,10 +1438,12 @@ function Invoke-SIUpdaterWakeConverge {
         # job right it could start the updater with its own command) is REPORTED with the receiver's drift (si-upd-0812)
         $exAllow = @{ updater = @{ SI_UPDATER_MODE = @('', 'update-now', 'pending-update', 'image-only', 'apply-settings', 'force-update', 'second-pass', 'post-roll')
                                    SI_UPDATER_FORCE_RAISEDAT = @('*'); SI_UPDATER_FORCE_VERSION = @('*'); SI_UPDATER_FORCE_REASON = @('*'); SI_AUDIT_CID = @('*'); SI_AUDIT_STARTED_BY = @('*') }
-                      'image-check' = @{ SI_AUDIT_CID = @('*'); SI_AUDIT_STARTED_BY = @('*') }; wake = @{} }
+                      'image-check' = @{ SI_AUDIT_CID = @('*'); SI_AUDIT_STARTED_BY = @('*') }; wake = @{}
+                      # caj-si-image-update starts on its timer only, always as the job says: any override is reported
+                      'image-update' = @{} }
         $exRec = @{}; try { $tX = & $readRow 'UpdaterWakeExecutions'; if ($tX) { $o = $tX | ConvertFrom-Json -ErrorAction Stop; foreach ($p in $o.PSObject.Properties) { $exRec[$p.Name] = [string]$p.Value } } } catch { $exRec = @{} }
         $exNew = [ordered]@{}
-        foreach ($pair in @(@('wake', $c.Job), @('updater', $UpdaterJob), @('image-check', 'caj-si-image-check'))) {
+        foreach ($pair in @(@('wake', $c.Job), @('updater', $UpdaterJob), @('image-check', 'caj-si-image-check'), @('image-update', 'caj-si-image-update'))) {
             $k = $pair[0]; $jn = $pair[1]
             try {
                 $jx = if ($jn -eq $c.Job) { & $Arm 'GET' $jPath $null } elseif ($jn -eq $UpdaterJob) { $upd } else { & $Arm 'GET' ('{0}/{1}?api-version={2}' -f $jobs, $jn, $c.JobsApi) $null }
@@ -1123,7 +1462,14 @@ function Invoke-SIUpdaterWakeConverge {
                 $imNow = if ($k -eq 'wake' -and $pin) { $pin } else { [string](Get-SIUpdaterWakeProp @(Get-SIUpdaterWakeProp $jx @('properties', 'template', 'containers'))[0] @('image')) }
                 $imKey = $k + '@image'
                 $imPrev = if ($exRec.ContainsKey($imKey)) { [string]$exRec[$imKey] } else { '' }
-                $cmp = Compare-SIUpdaterWakeExecutions -Executions $ex.ToArray() -Job $jx -Allow $exAllow[$k] -SinceUtc $since -Images @(@($imNow, $imPrev) | Where-Object { "$_".Trim() }) -RepoOnly:(-not $imPrev)
+                $cmp = Compare-SIUpdaterWakeExecutions -Executions $ex.ToArray() -Job $jx -Allow $exAllow[$k] -SinceUtc $since -Images @(@($imNow, $imPrev) | Where-Object { "$_".Trim() }) -RepoOnly:(-not $imPrev) -ImageOk $(if ($SharedImage -and $rel.Ok) { {
+                    param($xImg)
+                    # an execution that started on an image of the shared image update the job no longer names (a newer one, or one taken back)
+                    if ($xImg -cnotmatch '@(sha256:[0-9a-f]{64})$') { return $false }
+                    $fake = [pscustomobject]@{ name = $jn; tags = $jx.tags; properties = [pscustomobject]@{ template = [pscustomobject]@{ containers = @([pscustomobject]@{ image = $xImg; env = @([pscustomobject]@{ name = 'IU_IMAGE_DIGEST'; value = $Matches[1] }) }) } } }
+                    $xs = & $SharedImage $fake $rel.LoginServer 'si-updater' $relCode
+                    [bool]($xs -and $xs.Ok)
+                } } else { $null })
                 foreach ($it in @($cmp.Items)) { $driftList.Add(('{0} execution {1}' -f $jn, $it)); & $say 'warn' ('updater wake: {0} ran with a start override: {1} ({2})' -f $jn, $it, $c.DriftCode) }
                 if ($cmp.NewestUtc) { $exNew[$k] = $(if (([datetime]$cmp.NewestUtc).ToUniversalTime() -gt $nowX) { $nowX } else { ([datetime]$cmp.NewestUtc).ToUniversalTime() }).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } elseif ($exRec.ContainsKey($k)) { $kept = ConvertTo-SIUpdaterWakeUtc -Value ([string]$exRec[$k]) -NowUtc $nowX; if ($kept) { $exNew[$k] = $kept.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } }
                 if ($imNow) { $exNew[$imKey] = $imNow }
@@ -1149,14 +1495,19 @@ function Invoke-SIUpdaterWakeConverge {
         }
         foreach ($nt in @($exp.Notes)) { & $say 'note' ('updater wake: {0}' -f $nt) }
         $null = & $writeRow $c.DriftRow (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ state = $dState; code = $c.DriftCode; checkedUtc = $nowUtc; sinceUtc = $dSince; items = @($driftList.ToArray()); notes = @($exp.Notes); telemetry = $telRec }))
+        if ($jobOff -and ($jobUnread -or ($jobOff -eq 'waiting-image' -and $cur)) -and $senderOk -and $recvOk -and ($switch0 -or $switchUnread)) {
+            # (the ready list of this run stands: the queues and the rights on them read back)
+            $ready0 = @($res.Ready); return (& $keepSwitch $(if ($jobOff -eq 'waiting-image') { 'the image the receiver must run could not be told' } else { $jobOff }))
+        }
         if ($jobOff -eq 'waiting-image') { & $setSwitch ''; $res.State = 'off'; return (& $done) }
         if ($jobOff) { return (& $off $jobOff) }
 
         # ---- 7. the switch ----
         if (-not $senderOk -or -not $recvOk) { & $setSwitch ''; $res.State = 'off'; return (& $done) }
         & $setSwitch $acct
-        $res.State = if ($res.Row -in 'written', 'unchanged') { 'on' } else { 'off' }
-        if ($res.Row -eq 'written') { & $say 'info' ('updater wake: the engine now starts the updater, the image check and dbinit through their queues (cfg.UpdaterWakeState ''{0}'', read back)' -f $c.Row) }
+        # (not written, and it said the same before: it is on)
+        $res.State = if ($res.Row -in 'written', 'unchanged' -or $switch0 -ceq $acct) { 'on' } else { 'off' }
+        if ($res.Row -eq 'written') { & $say 'info' ('updater wake: the engine now starts these jobs through their queues: {1} (cfg.UpdaterWakeState ''{0}'', read back)' -f $c.Row, (@($res.Ready) -join ', ')) }
         & $done
-    } catch { & $notChecked ('not checked ({0})' -f $_.Exception.Message) }
+    } catch { & $notChecked ('not checked ({0})' -f $_.Exception.Message) $false $true }
 }

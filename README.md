@@ -472,7 +472,7 @@ SecurityInsight Pro (Pro Business and Pro Enterprise) adds the ServiceNow CMDB c
 services and its connectors, the vulnerability close-loop to ServiceNow, a SQL table or a REST system, departments
 and governed exemptions with governance mails and follow-up tasks, Ask SecurityInsight and the MCP server, managed
 updates from Invardia and support from Invardia. Support works only through an Invardia Support app you create, at
-the level you set in the Invardia portal, and gets database access only while a support session you allow is open.
+the level you set in the Invardia portal.
 Pro Business and Pro Enterprise have the same features; Pro Business carries a device limit in its signed licence.
 
 - Product page and editions: [invardia.com/products/securityinsight](https://invardia.com/products/securityinsight/)

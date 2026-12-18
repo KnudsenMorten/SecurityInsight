@@ -21,7 +21,7 @@
                 Pipeline WITHOUT them (Send-SIHeartbeatTick), so they never cost the rest of the record.
                 + housekeepingRowsLeft (the LAST key when known, agreed with Invardia 2026-10-24): the rows of retired
                 collections still waiting to be removed, index reads only (Get-SIHeartbeatHousekeepingSql); unknown = absent.
-      Jobs      [<= 30] { name, lastStartUtc, lastEndUtc, lastResult, durationMin, prevDurationMin, cpu, memoryGi, timeoutHours }
+      Jobs      [<= 30] { name, lastStartUtc, lastEndUtc, lastResult?, durationMin, prevDurationMin, cpu, memoryGi, timeoutHours }
                 lastResult succeeded | failed | stopped | running -- the pipeline's steps from the last 10 run records; the jobs
                 that are never a step (updater, heartbeat, config backup) from their Container Apps executions; cpu / memory /
                 run limit from ONE list of the install's jobs
@@ -154,7 +154,7 @@ $script:SIHeartbeatFields = @{
     # #1567: SignIn (framework HEARTBEAT-FIELDS, Invardia's any-product SIGNIN_STATE_CONTRACT, soft) after Sizing
     # 3.1.86: WebApp (framework WEBAPP-HEALTH-SIGNAL-1 + HEARTBEAT-FIELDS, Invardia's any-product WEBAPP_STATE_CONTRACT) last
     # #1639: TrustLayer (framework CUSTOMER-TRUST-LAYER-1 + HEARTBEAT-FIELDS, soft; LIVE at Invardia since 2026-12-09) after WebApp
-    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp', 'TrustLayer')
+    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup')
     # REMOVE-ME (#719): the rings whose heartbeat carries each field while its switch is 'auto' -- EVERY ring since 2026-10-17
     # (Invardia's validator has taken the eight fields since its migration 118; owner: "i want data" / "i need to see it in my
     # backend via telemetry"). SI_Uplink_Send<Field> 'off' still turns a field off per install; then drop the switches.
@@ -197,16 +197,22 @@ $script:SIHeartbeatFields = @{
                          WebApp = @(0, 1, 2, 3)
                          # #1639 (framework CUSTOMER-TRUST-LAYER-1; Invardia 2026-12-11: TrustLayer is LIVE in its heartbeat
                          # contract, soft -- a bad block drops alone): every ring; job variable SI_UPLINK_SENDTRUSTLAYER 'off' turns it off
-                         TrustLayer = @(0, 1, 2, 3) }
+                         TrustLayer = @(0, 1, 2, 3)
+                         # 3.1.97 (framework HEARTBEAT-FIELDS v14 / ENDPOINTS 8.9): ResourceGroup -- the install's own resource group name,
+                         # a top-level SOFT string. LIVE at Invardia 2026-12-16 (d4d596334, migration 284): every install sends it --
+                         # it is in AlwaysSentFields, so it has no switch
+                         ResourceGroup = @(0, 1, 2, 3) }
     # #1548: the fields EVERY install sends on every heartbeat, whatever their SI_Uplink_Send<Field> says (the owner wants them
     # daily from every install; a test's -Switch still overrides)
-    AlwaysSentFields = @('Sizing')
+    # 3.1.97: ResourceGroup too (framework HEARTBEAT-FIELDS v14, live at Invardia: "Send resourceGroup from 3.1.97")
+    AlwaysSentFields = @('Sizing', 'ResourceGroup')
     # over the size limit the fields go in THIS order (the least needed first); Collections (#718) is in the list too.
-    # #1540: SupportSessions (up to 20 sessions, Invardia keeps its own record of them too) goes early
+    # #1540: SupportSessions (up to 20 sessions, Invardia keeps its own record of them too) goes early, and SupportChanges
+    # (owner 2026-12-16, behind its switch) right after it
     # #1548: Sizing (at most 12 000 bytes, Invardia's SIZING_MAX_BYTES) goes after Database -- never the first field dropped
     # 3.1.86: WebApp (six small keys) goes late -- the web app restart control reads "not known" without it
     # #1639: TrustLayer (at most ~2.5 KB: 10 certificates, 40 names) goes late -- the trust layer control reads "not known" without it
-    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'TrustLayer', 'Warnings', 'Pipeline')
+    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'SupportChanges', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
@@ -345,11 +351,10 @@ $script:SIHeartbeatFields = @{
     # #1491 (Invardia 2026-11-28): normalRunMinutes -- the longest recent successful FULL run in whole minutes
     # (Get-SIPipelineNormalRunMinutes), so a source is judged "behind" against the install's own schedule + run length, never
     # a flat number of hours. A framework key, optional, after the progress keys and before stalledSteps / housekeepingRowsLeft.
-    # REMOVE-ME (#1491): Invardia's wire contract is CLOSED and does not name the key yet -- the value is built and tested but
-    # NOT SENT while PipelineSendNormalRun is $false. Set it $true (the ONLY place) once Invardia says the key is live; then
-    # drop this switch.
+    # 3.1.97: LIVE at Invardia (framework HEARTBEAT-FIELDS v15, SI-RUN-PROGRESS-STORE-1, 2026-12-16T19:26:49Z) -- sent whenever it
+    # is known; its switch is gone. Whole minutes 1..PipelineNormalRunMax; a value outside that is never sent (left out = not known).
     PipelineNormalRunField = 'normalRunMinutes'
-    PipelineSendNormalRun  = $false
+    PipelineNormalRunMax   = 10080
     # 2026-10-29 (owner): the running steps far past their last run's time with no progress -- an optional key of Pipeline after
     # the progress keys and before housekeepingRowsLeft, present only when there is one; a refusal resends Pipeline without it
     PipelineStalledField = 'stalledSteps'
@@ -448,7 +453,7 @@ $script:SIHeartbeatFields = @{
     ArmMetricsApi    = '2023-10-01'
     MailJob          = 'caj-si-close-loop-mail'
     # #1618: the timer jobs (framework JOB-RUN-LIMIT timer exception; Get-SITimerJobNames) -- each reports its newest run in Jobs
-    TimerJobKeys     = @('heartbeat', 'signin-methods', 'image-check')
+    TimerJobKeys     = @('heartbeat', 'signin-methods', 'image-check', 'image-update')
     # a metric minute at or above this is "at the limit"
     LimitPct         = 99
     # which collection engine reads which source (run health names the engine, not the source)
@@ -465,7 +470,7 @@ $script:SIHeartbeatFields = @{
     # the report families of each security domain (Attack_Paths_* reports cross domains -- they are Counts.attackPaths)
     DomainPrefixes   = [ordered]@{ endpoint = @('Device_', 'Endpoint_'); identity = @('Identity_'); azure = @('Azure_'); publicip = @('PublicIP_') }
     # the customer-action codes of data-model/errors.locked.json this file can raise
-    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; WakeRightsFinding = 'si-upd-0811'; WakeJobChanged = 'si-upd-0812'; VaultForeignRoles = 'si-upd-0813'; PostRollDbInitPending = 'si-upd-0814'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
+    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; SupportQueryIdsMissing = 'si-upd-0820'; WakeRightsFinding = 'si-upd-0811'; WakeCheckNotDone = 'si-upd-0816'; WakeStartsOff = 'si-upd-0817'; WakeJobChanged = 'si-upd-0812'; VaultForeignRoles = 'si-upd-0813'; PostRollDbInitPending = 'si-upd-0814'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
                           AzurePermission = 'si-perm-1003'; ScoresPermission = 'si-perm-1004'; MailUnrestricted = 'si-mail-1101'; MailNotGranted = 'si-mail-1102'; MailNotVerified = 'si-mail-1103'
                           # #732: the pipeline runner (caj-si-flow) has no timer -- the pipeline never starts by itself
                           FlowRunnerNotScheduled = 'si-flow-1201'
@@ -598,6 +603,20 @@ $script:SIHeartbeatFields = @{
     # >>> THE SWITCH: UpdateSendRunningImages. $false = the agreed five only.
     UpdateRunningImagesField = 'runningImages'
     UpdateSendRunningImages  = $true
+    # SEC-LANE-1 (Invardia's contract: Update.runningImages[].baseDigest, soft; its base watch reads it as "Installed"): each
+    # entry carries baseDigest when the shared image update job measured the base of THAT image digest (cfg.InstallState
+    # 'ImageBases', written by the updater). >>> THE SWITCH: UpdateSendRunningImageBases. $false = the five keys only.
+    UpdateSendRunningImageBases = $true
+    # 3.1.94 (framework SHARED-METHOD-1 / HEARTBEAT-FIELDS; Invardia's contract heartbeatstate.ts, each key SOFT): what Invardia's
+    # shared image update at this install (the job caj-si-image-update) last did -- EXACTLY Invardia's own six keys, from the
+    # job's own state tags (invardia-iu-*, written by the tool itself), each sent only when the job has it and it passes the
+    # contract's closed list. Sent after runningImages, before imagePrune. No job = none of them.
+    # >>> THE SWITCH: UpdateSendImageUpdate. $false = never sent.
+    UpdateImageUpdateFields  = @('imageUpdatePhase', 'imageUpdateResult', 'imageUpdateSequence', 'imageUpdateError', 'imageUpdateTool', 'imageUpdateWarning')
+    UpdateSendImageUpdate    = $true
+    UpdateImageUpdateJob     = 'caj-si-image-update'
+    UpdateImageUpdatePhases  = @('building', 'swapping', 'proving', 'rollingback', 'done')
+    UpdateImageUpdateResults = @('applied', 'building', 'waiting', 'nothing-new', 'nothing-to-move', 'rolled-back', 'dropped', 'retry', 'failed', 'auth-failed', 'not-listed')
     # SI #1414 (framework SEC-PATCH-PIPELINE-1 point 6; Invardia's accepted shape 2026-11-26, the same for every product, SOFT,
     # no app names): Update carries ONE more key, the LAST, revisions { single, activeRevisions, apps, readUtc } -- read LIVE
     # from ARM (ONE list of the container apps, ONE revision list per internet-facing app): single = every internet-facing
@@ -889,14 +908,14 @@ function Test-SIHeartbeatField {
             $withHk = [bool]($Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$hkName])
             $snName = [string]$c.PipelineStalledField
             $withSt = [bool]($Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$snName])
-            # #1491: normalRunMinutes only while its switch is on (Invardia's contract does not name it yet)
+            # #1491 / 3.1.97 (framework HEARTBEAT-FIELDS v15): normalRunMinutes when it is known
             $nrName = [string]$c.PipelineNormalRunField
-            $withNr = [bool]($c.PipelineSendNormalRun -and $Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$nrName])
+            $withNr = [bool]($Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$nrName])
             $names = @($c.Fields.Pipeline); if ($withEta) { $names += @($c.PipelineEtaFields) }; if ($withNr) { $names += $nrName }; if ($withSt) { $names += $snName }; if ($withHk) { $names += $hkName }
             $w = & $exact $Value $names 'Pipeline'; if ($w) { return $w }
             if ($withNr) {
                 $nr = $Value.$nrName
-                if (-not (($nr -is [int] -or $nr -is [long]) -and $nr -ge 0)) { return "Pipeline.$nrName is not a whole number >= 0" }
+                if (-not (($nr -is [int] -or $nr -is [long]) -and $nr -ge 1 -and $nr -le [long]$c.PipelineNormalRunMax)) { return ("Pipeline.{0} is not a whole number 1..{1}" -f $nrName, $c.PipelineNormalRunMax) }
             }
             if ($withHk) {
                 $hk = $Value.$hkName
@@ -948,7 +967,10 @@ function Test-SIHeartbeatField {
             $w = & $array $Value $c.MaxJobs 'Jobs'; if ($w) { return $w }
             $seen = @{}
             foreach ($j in @($Value)) {
-                $w = & $exact $j $c.Fields.Jobs 'a Jobs entry'; if ($w) { return $w }
+                # 3.1.99: lastResult is not sent for a job without a result (Invardia refuses null there); every other key is always there
+                $has = ($null -ne $j -and $j.PSObject.Properties['lastResult'])
+                $w = & $exact $j @($c.Fields.Jobs | Where-Object { $has -or $_ -cne 'lastResult' }) 'a Jobs entry'; if ($w) { return $w }
+                if ($has -and $null -eq $j.lastResult) { return 'Jobs.lastResult is null (left out when the job has no result)' }
                 if (-not ($j.name -is [string] -and $j.name -cmatch '^[a-z0-9][a-z0-9-]{0,59}$')) { return ("Jobs.name '{0}' is not a job key" -f $j.name) }
                 if ($seen.ContainsKey($j.name)) { return ("job {0} appears more than once" -f $j.name) }; $seen[$j.name] = 1
                 if (-not (& $inList $j.lastResult $c.JobResults $true)) { return ("Jobs.lastResult '{0}' is not in the list" -f $j.lastResult) }
@@ -1043,9 +1065,16 @@ function Test-SIHeartbeatField {
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateRingSourceField]) { $upNames += $c.UpdateRingSourceField }
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateSignalField]) { $upNames += $c.UpdateSignalField }
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateRunningImagesField]) { $upNames += $c.UpdateRunningImagesField }
+            if ($isObj) { foreach ($iu in @($c.UpdateImageUpdateFields)) { if ($Value.PSObject.Properties[$iu]) { $upNames += $iu } } }
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateImagePruneField]) { $upNames += $c.UpdateImagePruneField }
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateRevisionsField]) { $upNames += $c.UpdateRevisionsField }
             $w = & $exact $Value $upNames 'Update'; if ($w) { return $w }
+            # 3.1.94: what the shared image update did -- Invardia's closed lists and limits, per key
+            if ($Value.PSObject.Properties['imageUpdatePhase'] -and -not (& $inList $Value.imageUpdatePhase $c.UpdateImageUpdatePhases $false)) { return ("Update.imageUpdatePhase '{0}' is not in the list" -f $Value.imageUpdatePhase) }
+            if ($Value.PSObject.Properties['imageUpdateResult'] -and -not (& $inList $Value.imageUpdateResult $c.UpdateImageUpdateResults $false)) { return ("Update.imageUpdateResult '{0}' is not in the list" -f $Value.imageUpdateResult) }
+            if ($Value.PSObject.Properties['imageUpdateSequence'] -and ($null -eq $Value.imageUpdateSequence -or -not (& $isInt $Value.imageUpdateSequence) -or $Value.imageUpdateSequence -gt 2147483647)) { return 'Update.imageUpdateSequence is not a whole number >= 0' }
+            foreach ($iu in 'imageUpdateError', 'imageUpdateWarning') { if ($Value.PSObject.Properties[$iu] -and -not ($Value.$iu -is [string] -and $Value.$iu -cmatch '^[^\x00-\x1f<>]{1,200}$')) { return "Update.$iu is not plain text of at most 200 characters" } }
+            if ($Value.PSObject.Properties['imageUpdateTool'] -and -not ($Value.imageUpdateTool -is [string] -and $Value.imageUpdateTool -cmatch '^\d+\.\d+\.\d+$')) { return 'Update.imageUpdateTool is not a version' }
             # #1424: imagePrune -- Invardia's shape, each value only when known
             if ($Value.PSObject.Properties[$c.UpdateImagePruneField]) {
                 $ip = $Value.($c.UpdateImagePruneField)
@@ -1280,6 +1309,11 @@ function Test-SIHeartbeatField {
             if ($null -eq $Value.checkedUtc -or -not (& $isTime $Value.checkedUtc)) { return 'UplinkBacklog.checkedUtc is not ISO-8601 UTC (required)' }
             return ''
         }
+        'ResourceGroup' {
+            # 3.1.97 (framework HEARTBEAT-FIELDS v14): a string of 1..90 letters, digits, . _ - ( ), not ending in . (Azure's rule)
+            if (-not (Test-SIHeartbeatResourceGroupName $Value)) { return 'ResourceGroup is not an Azure resource group name' }
+            return ''
+        }
         'TrustLayer' {
             # #1639 (framework HEARTBEAT-FIELDS TrustLayer, strict inside -- a bad block drops alone at Invardia): enabled
             # (bool, required); certs [<= 10, unique thumbprint] { subject 1..256, thumbprint 64 lower-case hex, notAfter ISO UTC };
@@ -1408,14 +1442,18 @@ IF OBJECT_ID(N'cfg.JobFlow') IS NOT NULL
     INSERT @r (K, Name, Txt) SELECT TOP (1) N'def', Mode, DefinitionJson FROM cfg.JobFlow WHERE FlowId = N'daily';
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState
-    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'SecretHandover', N'RgOwnerTag', N'VaultForeignRoles', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing');
+    WHERE Name IN (N'UpdateState', N'UpdateSignal', N'ImagePrune', N'ImageUpdateJob', N'SecretHandover', N'RgOwnerTag', N'VaultForeignRoles', N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed', N'LinkedFindings', N'CollectionHeld', N'OutsidePipeline', N'Housekeeping', N'StatisticsRefresh', N'StatisticsStaleRead', N'Sizing');
+-- SEC-LANE-1: the base of each running image, ONLY as the updater wrote it (Update.runningImages[].baseDigest)
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'ImageBases' AND UpdatedBy = N'caj-si-updater';
 -- d9d532f5: the updater's read-back of the wake queues (si-upd-0811) and its check of the receiver (si-upd-0812) -- kept where
 -- the engine may not write (cfg.UpdaterWakeState), only rows the updater wrote
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.UpdaterWakeState WHERE Name IN (N'UpdaterWakeRights', N'UpdaterWakeDrift') AND UpdatedBy = N'caj-si-updater';
--- 3.1.92: the post-roll run's database setup still pending for the installed release (si-upd-0814) -- the updater's own rows
+-- ... and the post-roll run's database setup still pending for the installed release (si-upd-0814), and the queue starts off while the
+-- engine cannot start the jobs itself (si-upd-0817) -- the updater's own rows
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
-    INSERT @r (K, Name, T1, Txt) SELECT N'state', N'UpdaterWake.' + Name, UpdatedAt, Value FROM cfg.UpdaterWakeState WHERE Name IN (N'DbJobPostRoll', N'UpdaterRelease') AND UpdatedBy = N'caj-si-updater';
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', N'UpdaterWake.' + Name, UpdatedAt, Value FROM cfg.UpdaterWakeState WHERE Name IN (N'DbJobPostRoll', N'UpdaterRelease', N'UpdaterWakeOff') AND UpdatedBy = N'caj-si-updater';
 -- B-L3: when the table was made (a record missing a day after that is raised, never silence)
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', N'UpdaterWakeTable', o.create_date, N'' FROM sys.objects AS o WHERE o.object_id = OBJECT_ID(N'cfg.UpdaterWakeState');
@@ -1425,6 +1463,16 @@ IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL AND OBJECT_ID(N'cfg.Setting') IS N
 -- #1637: the updater's check of the support query job (si-upd-0808) -- kept where the engine may not write (cfg.SupportQueryInstall)
 IF OBJECT_ID(N'cfg.SupportQueryInstall') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', N'SupportQueryDrift', UpdatedAt, DriftJson FROM cfg.SupportQueryInstall WHERE Id = 1 AND DriftJson IS NOT NULL;
+-- SUPPORT-CHANGE-SIGNED-1 (si-upd-0820): a Support app is recorded here for more than a day, but the install's own Invardia ids
+-- (cfg.SupportQueryInstall, written by the updater's support-query step) are not -- every signed support-session open is refused
+-- (the two questions are nested: a database without the table must never reach the statement that names it)
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND OBJECT_ID(N'cfg.SupportQueryInstall') IS NULL
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportApp' AND LEN(LTRIM(RTRIM(Value))) > 0 AND UpdatedAt < DATEADD(DAY, -1, SYSUTCDATETIME()))
+    INSERT @r (K, Name, T1, Txt) VALUES (N'state', N'SupportQueryIdsMissing', SYSUTCDATETIME(), N'');
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND OBJECT_ID(N'cfg.SupportQueryInstall') IS NOT NULL
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportApp' AND LEN(LTRIM(RTRIM(Value))) > 0 AND UpdatedAt < DATEADD(DAY, -1, SYSUTCDATETIME()))
+   AND NOT EXISTS (SELECT 1 FROM cfg.SupportQueryInstall WHERE Id = 1 AND TRY_CONVERT(uniqueidentifier, InstallId) IS NOT NULL AND TRY_CONVERT(uniqueidentifier, EnvironmentId) IS NOT NULL)
+    INSERT @r (K, Name, T1, Txt) VALUES (N'state', N'SupportQueryIdsMissing', SYSUTCDATETIME(), N'');
 -- 3.1.85: the failed statistics refreshes (Database.statsRefreshFailed; SI-DataStatistics.ps1 Save-SIDataStatisticsFailure)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'StatisticsRefreshFailed';
@@ -2130,9 +2178,11 @@ function Get-SIHeartbeatPipeline {
             }
         } catch { }
     }
-    # #1491: normalRunMinutes -- built always, SENT only while PipelineSendNormalRun is on (REMOVE-ME there)
-    $nrOn = [bool]$script:SIHeartbeatFields.PipelineSendNormalRun
-    $nrMin = if ($nrOn) { Get-SIPipelineNormalRunMinutes -Rows $Rows } else { $null }
+    # #1491 / 3.1.97 (framework HEARTBEAT-FIELDS v15, live): normalRunMinutes whenever it is known and in 1..PipelineNormalRunMax
+    # (a value outside it is never sent: left out = not known)
+    $nrMin = Get-SIPipelineNormalRunMinutes -Rows $Rows
+    if ($null -ne $nrMin -and ($nrMin -lt 1 -or $nrMin -gt [long]$script:SIHeartbeatFields.PipelineNormalRunMax)) { $nrMin = $null }
+    $nrOn = ($null -ne $nrMin)
     if (-not $Eta) {
         $o = New-SIHeartbeatOrdered -Names $script:SIHeartbeatFields.Fields.Pipeline -Values $v
         if ($nrOn -and $null -ne $nrMin) { $o = Add-SIPipelineNormalRun -Pipeline $o -Minutes $nrMin }
@@ -2487,9 +2537,11 @@ function Get-SIHeartbeatJobs {
     $out = New-Object System.Collections.Generic.List[object]
     $mk = { param($k, $start, $end, $res, $dur, $prev)
         $a = $arm[$k]
-        New-SIHeartbeatOrdered -Names $script:SIHeartbeatFields.Fields.Jobs -Values @{ name = $k; lastStartUtc = (ConvertTo-SIHeartbeatUtc $start); lastEndUtc = (ConvertTo-SIHeartbeatUtc $end)
+        $o = New-SIHeartbeatOrdered -Names $script:SIHeartbeatFields.Fields.Jobs -Values @{ name = $k; lastStartUtc = (ConvertTo-SIHeartbeatUtc $start); lastEndUtc = (ConvertTo-SIHeartbeatUtc $end)
             lastResult = $res; durationMin = $dur; prevDurationMin = $prev
-            cpu = $(if ($a) { $a.Cpu } else { $null }); memoryGi = $(if ($a) { $a.MemoryGi } else { $null }); timeoutHours = $(if ($a) { $a.TimeoutHours } else { $null }) } }
+            cpu = $(if ($a) { $a.Cpu } else { $null }); memoryGi = $(if ($a) { $a.MemoryGi } else { $null }); timeoutHours = $(if ($a) { $a.TimeoutHours } else { $null }) }
+        if ($null -eq $o.lastResult) { $o.PSObject.Properties.Remove('lastResult') }
+        $o }
     foreach ($k in @($byJob.Keys)) {
         # .ToArray(): @() around a List[object] throws "Argument types do not match"
         $recs = $byJob[$k].ToArray()
@@ -3142,6 +3194,65 @@ function Add-SIHeartbeatUpdateRunningImages {
     [pscustomobject]$o
 }
 
+function ConvertTo-SIHeartbeatImageUpdate {
+    <#
+        PURE. 3.1.94: Invardia's six Update keys from the state tags of the job caj-si-image-update (-Job, ARM shape): the phase,
+        the last result, the base set's sequence, the error and the warning (plain text, at most 200 characters), and the tool's
+        version. A tag that is missing, empty or outside the contract's list is left out -- never replaced. $null = nothing known.
+        The warning is put together as the tool's own heartbeat does: an own execution without a start time, a mark it ignored, the
+        build pool, and a way back that could not check every resource.
+    #>
+    param([AllowNull()]$Job)
+    $c = $script:SIHeartbeatFields
+    $t = if ($Job -and $Job.PSObject.Properties['tags']) { $Job.tags } else { $null }
+    if (-not $t) { return $null }
+    $tag = { param($n) if ($t.PSObject.Properties[$n]) { ([string]$t.$n).Trim() } else { '' } }
+    $txt = { param($v) $s = ([regex]::Replace("$v", '[\x00-\x1f<>]+', ' ') -replace '\s+', ' ').Trim(); if ($s.Length -gt 200) { $s.Substring(0, 200).Trim() } else { $s } }
+    $o = [ordered]@{}
+    $ph = & $tag 'invardia-iu-phase'; if (@($c.UpdateImageUpdatePhases) -ccontains $ph) { $o.imageUpdatePhase = $ph }
+    $rs = & $tag 'invardia-iu-result'; if (@($c.UpdateImageUpdateResults) -ccontains $rs) { $o.imageUpdateResult = $rs }
+    $sq = 0; if ([int]::TryParse((& $tag 'invardia-iu-seq'), [ref]$sq) -and $sq -gt 0) { $o.imageUpdateSequence = $sq }
+    $er = & $txt (& $tag 'invardia-iu-error'); if ($er) { $o.imageUpdateError = $er }
+    $tv = & $tag 'invardia-iu-tool'; if ($tv -cmatch '^\d+\.\d+\.\d+$') { $o.imageUpdateTool = $tv }
+    $us = if ($t.PSObject.Properties['invardia-iu-updstale'] -and $t.'invardia-iu-updstale' -is [datetime]) { $t.'invardia-iu-updstale'.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { & $tag 'invardia-iu-updstale' }; if ($us) { $us = 'updater marker stale since {0}, ignored' -f $us }
+    $wa = & $txt (@((& $tag 'invardia-iu-warning'), (& $tag 'invardia-iu-stuck'), $us, (& $tag 'invardia-iu-poolwarn'), (& $tag 'invardia-iu-rbwarn'), (& $tag 'invardia-iu-basewarn'), (& $tag 'invardia-iu-prunewarn') | Where-Object { $_ }) -join ' | '); if ($wa) { $o.imageUpdateWarning = $wa }
+    if (-not $o.Count) { return $null }
+    [pscustomobject]$o
+}
+
+function Get-SIHeartbeatImageUpdateNotMade {
+    <#
+        PURE. The job caj-si-image-update is not at this install yet: why, as Update.imageUpdateWarning -- no phase, no result, no
+        ticket. From the updater's record cfg.InstallState 'ImageUpdateJob' { state, why } (SI-UpdaterImageUpdate.ps1), made to fit the
+        contract: one line, no control character, no < or >, at most 200 characters. $null = nothing recorded, or not 'not-ready'.
+        The caller asks only when the jobs were read and this one is not among them.
+    #>
+    param([AllowNull()][object[]]$Rows)
+    $row = @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'ImageUpdateJob' })[0]
+    if (-not $row) { return $null }
+    $o = $null; try { $o = [string](Get-SIHeartbeatRowValue $row 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ($null -eq $o -or -not $o.PSObject.Properties['state'] -or "$($o.state)" -cne 'not-ready') { return $null }
+    $w = if ($o.PSObject.Properties['why']) { "$($o.why)" } else { '' }
+    # (what happens next is left out: the name of the right that is still held must fit)
+    $w = (($w -replace '^the image update job \S+: ', '') -replace ' -- checked again at the next update$', '') -replace '; the job is made once that right is gone', ''
+    $t = ([regex]::Replace(('not at this install yet: {0}' -f $(if ($w.Trim()) { $w } else { 'the reason was not recorded' })), '[\p{C}\p{Zl}\p{Zp}<>]+', ' ') -replace '\s+', ' ').Trim()
+    if ($t.Length -gt 200) { $t = $t.Substring(0, 197).Trim() + '...' }
+    [pscustomobject]@{ imageUpdateWarning = $t }
+}
+
+function Add-SIHeartbeatUpdateImageUpdate {
+    <# PURE. 3.1.94: Update with the image-update keys of -Values after runningImages and BEFORE imagePrune and revisions, in the contract's order. #>
+    param([Parameter(Mandatory)]$Update, [AllowNull()]$Values)
+    if ($null -eq $Values) { return $Update }
+    $c = $script:SIHeartbeatFields
+    $late = @($c.UpdateImagePruneField, $c.UpdateRevisionsField)
+    $o = [ordered]@{}
+    foreach ($pp in @($Update.PSObject.Properties)) { if ($pp.Name -notin $late -and $pp.Name -notin @($c.UpdateImageUpdateFields)) { $o[$pp.Name] = $pp.Value } }
+    foreach ($n in @($c.UpdateImageUpdateFields)) { if ($Values.PSObject.Properties[$n]) { $o[$n] = $Values.$n } }
+    foreach ($n in $late) { if ($Update.PSObject.Properties[$n]) { $o[$n] = $Update.$n } }
+    [pscustomobject]$o
+}
+
 function Get-SIHeartbeatImagePrune {
     <#
         PURE. #1424: Update.imagePrune from cfg.InstallState 'ImagePrune' -- the record the updater's clean-up step writes
@@ -3621,8 +3732,10 @@ function Get-SIHeartbeatWarnings {
           si-upd-0808   #1637: the support query job (caj-si-support-query) was changed outside SecurityInsight, or one of its
                         recent executions ran with an override (cfg.SupportQueryInstall's DriftJson state changed, checked within 3 days
                         -- the updater's compare, setup\_shared\SI-SupportQuerySetup.ps1); since = when it was first seen
+          si-upd-0820   SUPPORT-CHANGE-SIGNED-1: a Support app is recorded for more than a day but the install's own Invardia ids
+                        (cfg.SupportQueryInstall) are not -- every signed support-session open is refused until the update records them
           si-upd-0811   d9d532f5: SECURITY -- the engine identity holds more than "Storage Queue Data Message Sender" on a wake queue
-                        (si-wake-*; cfg.UpdaterWakeState 'UpdaterWakeRights' state finding or not-checked, the updater's read-back within 3 days,
+                        (si-wake-*; cfg.UpdaterWakeState 'UpdaterWakeRights' state finding (proven only), the updater's read-back within 3 days,
                         setup\_shared\SI-UpdaterWakeSetup.ps1); since = when first found
           si-upd-0812   d9d532f5: the receiver caj-si-updater-wake differed from the updater's image / command or from what
                         SecurityInsight writes, and was written back (cfg.UpdaterWakeState 'UpdaterWakeDrift' state changed, within 3 days)
@@ -3701,35 +3814,51 @@ function Get-SIHeartbeatWarnings {
         $sqAt = ConvertTo-SIHeartbeatTime $(if ($sqd.PSObject.Properties['checkedUtc']) { $sqd.checkedUtc } else { $null })
         if ($sqAt -and ($NowUtc - $sqAt).TotalDays -le 3) { & $add $c.WarningCodes.SupportQueryChanged $(if ($sqd.PSObject.Properties['sinceUtc'] -and $sqd.sinceUtc) { $sqd.sinceUtc } else { $sqAt }) }
     }
+    # SUPPORT-CHANGE-SIGNED-1: the install's own Invardia ids are not recorded -- every signed support-session open is refused
+    if (& $stateRow 'SupportQueryIdsMissing') { & $add $c.WarningCodes.SupportQueryIdsMissing $NowUtc }
     # B-M2 / F2: THIS copy is computed by the engine -- a CONVENIENCE only (it also reports when the customer switched the run
     # report's telemetry off on the job). The authoritative report of si-upd-0811 / 0812 is the
     # updater's own run report to Invardia (container\updater\Start-SIUpdater.ps1 Invoke-SIUpdaterFailureReport), independent of the engine.
     # d9d532f5 (framework RIGHTS-1 7b): the updater's read-back of the wake queues -- the engine holding more than "Storage
     # Queue Data Message Sender" on one is a SECURITY finding (si-upd-0811) -- and of its receiver caj-si-updater-wake
     # differing from the updater's image / command (si-upd-0812); cfg.UpdaterWakeState 'UpdaterWakeRights' / 'UpdaterWakeDrift' (the engine may not write it),
-    # checked within 3 days; since = when first found. 'not-checked' (the read-back could not run -- caj-si-flow unreadable, no
-    # engine identity or storage account known, a queue not readable) is raised the same: a check that cannot run is never silent
+    # checked within 3 days; since = when first found. A record MISSING or OLD is still raised below (B-L3: the check did not run).
+    # Only a PROVEN extra right (state 'finding') raises si-upd-0811; a fresh 'not-checked' record (the read-back could not
+    # decide, or the trust check declined the queue start -- direct starts, the designed fail-safe) is not a finding
     $wkr = & $json (& $stateRow 'UpdaterWakeRights')
-    if ($wkr -and "$($wkr.state)" -in @('finding', 'not-checked')) {
+    if ($wkr -and "$($wkr.state)" -eq 'finding') {
         $wkAt = ConvertTo-SIHeartbeatTime $(if ($wkr.PSObject.Properties['checkedUtc']) { $wkr.checkedUtc } else { $null })
         if ($wkAt -and ($NowUtc - $wkAt).TotalDays -le 3) { & $add $c.WarningCodes.WakeRightsFinding $(if ($wkr.PSObject.Properties['sinceUtc'] -and $wkr.sinceUtc -and (ConvertTo-SIHeartbeatTime $wkr.sinceUtc) -and (ConvertTo-SIHeartbeatTime $wkr.sinceUtc) -le $NowUtc) { $wkr.sinceUtc } else { $wkAt }) }
     }
     # B-L3: a record that is MISSING (a day after the table was made), OLDER than 3 days, or dated in the future is raised as
-    # not-checked with the rights code -- never silence. 'not-applicable' (no queue start at this install) is fresh like any record.
-    if (& $stateRow 'UpdaterWakeTableMissing') { & $add $c.WarningCodes.WakeRightsFinding $NowUtc }
+    # "the check could not be completed" (si-upd-0816, no finding and no ticket) -- never silence. 'not-applicable' (no queue start at this install) is fresh like any record.
+    if (& $stateRow 'UpdaterWakeTableMissing') { & $add $c.WarningCodes.WakeCheckNotDone $NowUtc }
     $wkTable = & $stateRow 'UpdaterWakeTable'
     $wkTableAt = if ($wkTable) { ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $wkTable 'T1') } else { $null }
     if ($wkTableAt -and ($NowUtc - $wkTableAt).TotalDays -ge 1) {
+        # A FRESH 'not-checked' rights record means the check ran and stopped before the receiver (declined or could not
+        # decide) -- the receiver's record is then not written, and its age is not raised
+        $wkrAt = if ($wkr -and "$($wkr.state)" -eq 'not-checked' -and $wkr.PSObject.Properties['checkedUtc']) { ConvertTo-SIHeartbeatTime $wkr.checkedUtc } else { $null }
+        $wkrFreshNc = [bool]($wkrAt -and ($NowUtc - $wkrAt).TotalDays -le 3 -and $wkrAt -le $NowUtc.AddMinutes(10))
         foreach ($wn in 'UpdaterWakeRights', 'UpdaterWakeDrift') {
+            if ($wn -eq 'UpdaterWakeDrift' -and $wkrFreshNc) { continue }
             $wo = & $json (& $stateRow $wn)
             $wAt = if ($wo -and $wo.PSObject.Properties['checkedUtc']) { ConvertTo-SIHeartbeatTime $wo.checkedUtc } else { $null }
-            if (-not $wAt -or ($NowUtc - $wAt).TotalDays -gt 3 -or $wAt -gt $NowUtc.AddMinutes(10)) { & $add $c.WarningCodes.WakeRightsFinding $(if ($wAt -and $wAt -le $NowUtc) { $wAt } else { $NowUtc }) }
+            if (-not $wAt -or ($NowUtc - $wAt).TotalDays -gt 3 -or $wAt -gt $NowUtc.AddMinutes(10)) { & $add $c.WarningCodes.WakeCheckNotDone $(if ($wAt -and $wAt -le $NowUtc) { $wAt } else { $NowUtc }) }
         }
     }
     $wkd = & $json (& $stateRow 'UpdaterWakeDrift')
     if ($wkd -and "$($wkd.state)" -eq 'changed') {
         $wdAt = ConvertTo-SIHeartbeatTime $(if ($wkd.PSObject.Properties['checkedUtc']) { $wkd.checkedUtc } else { $null })
         if ($wdAt -and ($NowUtc - $wdAt).TotalDays -le 3) { & $add $c.WarningCodes.WakeJobChanged $(if ($wkd.PSObject.Properties['sinceUtc'] -and $wkd.sinceUtc) { $wkd.sinceUtc } else { $wdAt }) }
+    }
+    # si-upd-0817: the queue starts are off and the engine's old right is gone -- jobs SecurityInsight cannot start; while the updater's record
+    # says so (checked within 3 days), since it began
+    $wkf = & $json (& $stateRow 'UpdaterWake.UpdaterWakeOff')
+    if ($wkf -and "$($wkf.state)" -eq 'off') {
+        $wfAt = ConvertTo-SIHeartbeatTime $(if ($wkf.PSObject.Properties['checkedUtc']) { $wkf.checkedUtc } else { $null })
+        $wfSince = ConvertTo-SIHeartbeatTime $(if ($wkf.PSObject.Properties['sinceUtc']) { $wkf.sinceUtc } else { $null })
+        if ($wfAt -and ($NowUtc - $wfAt).TotalDays -le 3) { & $add $c.WarningCodes.WakeStartsOff $(if ($wfSince -and $wfSince -le $NowUtc) { $wfSince } else { $wfAt }) }
     }
     # 3.1.92: the post-roll run's database setup did not run in the release's own code yet (cfg.UpdaterWakeState
     # 'DbJobPostRoll' state pending -- the updater's own row, the engine may not write it) for the release the updater recorded
@@ -4697,6 +4826,13 @@ function Limit-SIHeartbeatRecordSize {
 # =====================================================================================================================
 #  The readers (seams) and the one call the tick makes
 # =====================================================================================================================
+function Test-SIHeartbeatResourceGroupName {
+    <# PURE. 3.1.97 (framework HEARTBEAT-FIELDS v14): is -Value an Azure resource group name -- a string of 1..90 letters, digits,
+       . _ - ( ), not ending in . -- as Invardia's validator takes it? #>
+    param($Value)
+    [bool]($Value -is [string] -and $Value -cmatch '^[\p{L}\p{Nd}._\-()]{1,90}$' -and -not $Value.EndsWith('.'))
+}
+
 function Get-SIHeartbeatArmScope {
     <# The install's subscription and resource group (the jobs, the Pro database): SI_FLOW_* (the runner's), else the run's
        settings. @{ Sub; Rg } -- '' when not known. #>
@@ -5106,11 +5242,40 @@ function New-SIHeartbeatFields {
                               elseif (-not $testSession -and $Arm -and $scope.Sub -and $scope.Rg) { @(Get-SIHeartbeatRunningImages -Arm $armApps -Scope $scope -NowUtc $NowUtc) }
                               else { $null }
                         if ($null -ne $ri -and @($ri).Count) {
+                            # SEC-LANE-1: + baseDigest, the base the shared image update job measured for each image digest (the
+                            # updater's record cfg.InstallState 'ImageBases'). No record = sent without it, never a guess
+                            if ($c.UpdateSendRunningImageBases -and $null -ne $CfgRows) {
+                                $ibRow = @(Get-SIHeartbeatRowsOf @($CfgRows) 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'ImageBases' })[0]
+                                if ($ibRow) { $ri = @(Add-SIRunningImageBases -Images @($ri) -Bases (ConvertFrom-SIImageBasesRecord -Text ([string](Get-SIHeartbeatRowValue $ibRow 'Txt')))) }
+                            }
                             $ux = Add-SIHeartbeatUpdateRunningImages -Update $uv -Images @($ri)
                             $why = Test-SIHeartbeatField -Name 'Update' -Value $ux
                             if (-not $why) { $uv = $ux } else { $problems.Add(('the running images were left out: {0}' -f $why)) }
                         }
                     } catch { $problems.Add(('the running images could not be read ({0}) -- Update goes without them' -f $_.Exception.Message)) }
+                }
+                # 3.1.94: what Invardia's shared image update last did here (its own state on its job, ONE read) -- in its own try:
+                # no job, a read or a value that does not pass leaves the keys out, never the rest of Update
+                if ($null -ne $uv -and $c.UpdateSendImageUpdate -and -not $testSession -and $Arm -and $scope.Sub -and $scope.Rg -and @($armJobs | Where-Object { $_.Key -eq 'image-update' }).Count) {
+                    try {
+                        $iuv = ConvertTo-SIHeartbeatImageUpdate -Job (& $Arm ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}?api-version={3}' -f $scope.Sub, $scope.Rg, $c.UpdateImageUpdateJob, $c.ArmJobsApi))
+                        if ($null -ne $iuv) {
+                            $uy = Add-SIHeartbeatUpdateImageUpdate -Update $uv -Values $iuv
+                            $why = Test-SIHeartbeatField -Name 'Update' -Value $uy
+                            if (-not $why) { $uv = $uy } else { $problems.Add(('the security image update''s state was left out: {0}' -f $why)) }
+                        }
+                    } catch { $problems.Add(('the security image update''s state could not be read ({0}) -- Update goes without it' -f $_.Exception.Message)) }
+                }
+                # the job is not at this install yet (the job list was read, it is not in it): why, from the updater's own record
+                if ($null -ne $uv -and $c.UpdateSendImageUpdate -and $null -ne $CfgRows -and $null -ne $armJobs -and -not @($armJobs | Where-Object { $_.Key -eq 'image-update' }).Count) {
+                    try {
+                        $iun = Get-SIHeartbeatImageUpdateNotMade -Rows @($CfgRows)
+                        if ($null -ne $iun) {
+                            $uz = Add-SIHeartbeatUpdateImageUpdate -Update $uv -Values $iun
+                            $why = Test-SIHeartbeatField -Name 'Update' -Value $uz
+                            if (-not $why) { $uv = $uz } else { $problems.Add(('why the security image update is not here yet was left out: {0}' -f $why)) }
+                        }
+                    } catch { $problems.Add(('why the security image update is not here yet could not be read ({0}) -- Update goes without it' -f $_.Exception.Message)) }
                 }
                 # #1424: the last update's clean-up of old images (imagePrune, before revisions) -- from the settings read already
                 # made (cfg.InstallState 'ImagePrune'); in its own try: no record or a value that does not pass leaves the key out
@@ -5367,6 +5532,13 @@ function New-SIHeartbeatFields {
             }
             # #1639 (framework CUSTOMER-TRUST-LAYER-1 + HEARTBEAT-FIELDS TrustLayer): the customer CA layer as the updater read it
             # (cfg.InstallState 'TrustLayer', this tick's ONE settings read) -- never the PEM; not read / older than 24 h = left out
+            # 3.1.97 (framework HEARTBEAT-FIELDS v14 / ENDPOINTS 8.9): the install's own resource group -- the scope this tick
+            # reads ARM in (Get-SIHeartbeatArmScope); not known = left out
+            ResourceGroup = {
+                $rgName = [string]$scope.Rg
+                if (-not $rgName) { return }
+                $rgName
+            }
             TrustLayer = {
                 if ($null -eq $CfgRows) { return }
                 $tr = @(Get-SIHeartbeatRowsOf @($CfgRows) 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'TrustLayer' })[0]

@@ -1,0 +1,21 @@
+{
+  "version": "3.1.98",
+  "date": "2026-12-17",
+  "type": "fix-only",
+  "summary": "The options you choose when you start a job from the web app are used again.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Options chosen for a start are used",
+      "text": "At some installations a job you started from the web app since 3.1.96 ran with its normal settings instead of the options you chose. It uses your options again."
+    },
+    {
+      "title": "Verify on the ServiceNow connector page works",
+      "text": "The check starts, runs as a check only and shows its result again."
+    },
+    {
+      "title": "A start without its options stops",
+      "text": "If a job cannot read the options you chose, it stops and says so. Scheduled runs are not affected."
+    }
+  ]
+}

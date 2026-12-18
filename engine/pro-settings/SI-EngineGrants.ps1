@@ -81,6 +81,9 @@ $script:SIEngineDenies = @(
     # d9d532f5 (review 3.1.91 item 2): the queue start's switch, the read-back finding and the receiver's check -- written ONLY by
     # the updater (a value the engine could write would let it hide what it holds on the wake queues)
     @{ Object = 'cfg.UpdaterWakeState';   Verbs = 'INSERT, UPDATE, DELETE' }
+    # owner 2026-12-16 (support add-person): the journal of the signed support change requests -- written ONLY by the updater
+    # (its claim of a request's nonce is the replay guard; a journal the engine could write would let it consume a request)
+    @{ Object = 'cfg.SupportChangeJournal'; Verbs = 'INSERT, UPDATE, DELETE' }
 )
 
 # Object-level grants: every cfg table / view / procedure the engine touches, with exactly the verbs its code uses
@@ -180,6 +183,10 @@ $script:SIEngineObjectGrants = @(
     @{ Object = 'cfg.SupportGrantClose';       Verbs = 'EXECUTE' }
     @{ Object = 'cfg.SupportGrantSweep';       Verbs = 'EXECUTE' }
     @{ Object = 'cfg.SupportGrantStatus';      Verbs = 'EXECUTE' }
+    # owner decision a916bd92 (2026-12-16, SUPPORT-CHANGE-SIGNED-1 point 6 (d)): a signed support-session open claims its request
+    # id + nonce ONCE in the add-person journal, in the open's own transaction -- ONLY through this one procedure (one INSERT,
+    # Action 'support-session', never an update or delete); the DENY on every write to cfg.SupportChangeJournal stays
+    @{ Object = 'cfg.SupportChangeClaim';      Verbs = 'EXECUTE' }
     # ---- caj-si-templates (setup\Publish-SITemplates.ps1 -FromStaged / -RollbackToVersion, started by the web app after an
     #      Admin accepted a template release) runs as the ENGINE identity today: it installs the accepted templates ----
     @{ Object = 'cfg.Template';                Verbs = 'SELECT, INSERT, UPDATE' }
@@ -218,6 +225,7 @@ $script:SIEngineNeverGranted = @(
     @{ Object = 'cfg.PendingSecret';     Verbs = 'SELECT, INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.SecretHandoverKey'; Verbs = 'SELECT, INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.AccessAssignment';  Verbs = 'INSERT, UPDATE, DELETE' }
+    @{ Object = 'cfg.SupportChangeJournal'; Verbs = 'INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.AuditEvent';        Verbs = 'UPDATE, DELETE' }
     @{ Object = 'cfg.ChangeLog';         Verbs = 'UPDATE, DELETE' }
     @{ Object = 'cfg.ConfigJournal';     Verbs = 'INSERT, UPDATE, DELETE' }

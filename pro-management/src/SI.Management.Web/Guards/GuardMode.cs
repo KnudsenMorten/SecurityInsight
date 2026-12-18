@@ -29,9 +29,9 @@ public sealed record GuardModeState(string Mode, bool Recorded, DateTime? Until,
 /// STRICTER SAFETY CHECKS FOR 24 HOURS AFTER A RELEASE THAT CHANGED ENGINE CODE -- the same rules as the engines
 /// (engine\_shared\SI-GuardStrict.ps1). The updater records the engine fingerprint of the code it installed in
 /// cfg.InstallState 'EngineFingerprint' { hash, version, since, strictFrom, strictVersion }; a changed fingerprint sets
-/// strictFrom and starts the period; the first fingerprint an install records starts nothing. While it lasts every
-/// numbered limit is halved from the CONFIGURED value: max(1, floor(configured x 0.5)), never above it (1 stays 1, 0 = no
-/// limit stays 0). A SuperAdmin may end the period early with a reason (cfg.InstallState 'GuardStrictEnd', written only
+/// strictFrom and starts the period; the first fingerprint an install records starts nothing. GUARD-STRICT v2 (owner
+/// 2026-12-09): while it lasts every limit stays the CONFIGURED value -- Strict never halves a limit and never holds; the
+/// engines only add a warning at half of it (max(1, floor(configured x 0.5)), WarnAt). A SuperAdmin may end the period early with a reason (cfg.InstallState 'GuardStrictEnd', written only
 /// through cfg.GuardStrictEndSet; audited guard.strict.end-early); an end names the period it ends, so it never ends a
 /// later one.
 /// </summary>
@@ -61,23 +61,23 @@ public static class GuardModeRules
         return new GuardModeState("strict", true, until, version, from, hash, null, null, null, null);
     }
 
-    /// PURE. One limit while strict: max(1, floor(configured x 0.5)), never above the configured value; 0 or less stays.
-    public static double Halve(double configured)
+    /// PURE. Where a Strict WARNING starts for one limit: max(1, floor(configured x 0.5)), never above the configured value;
+    /// 0 or less (no limit) stays as it is. Never a limit: the limit in force is <see cref="Effective"/>.
+    public static double WarnAt(double configured)
     {
         if (double.IsNaN(configured) || configured <= 0) return configured;
         return Math.Min(configured, Math.Max(1, Math.Floor(configured * 0.5)));
     }
 
-    /// PURE. The limit in force: halved while strict, else as configured.
-    public static double Effective(double configured, GuardModeState? mode) => mode?.IsStrict == true ? Halve(configured) : configured;
+    /// PURE. The limit in force: ALWAYS the configured value (GUARD-STRICT v2 -- Strict never halves a limit).
+    public static double Effective(double configured, GuardModeState? mode) => configured;
 
-    /// PURE. "10 -> 5 while strict" ('' when the limit is not halved).
+    /// PURE. "warns from 5 % while strict" ('' when not strict or no limit).
     public static string LimitText(double configured, GuardModeState? mode, string unit = "")
     {
-        var e = Effective(configured, mode);
-        if (e == configured) return "";
+        if (mode?.IsStrict != true || double.IsNaN(configured) || configured <= 0) return "";
         var u = string.IsNullOrEmpty(unit) ? "" : " " + unit;
-        return string.Create(CultureInfo.InvariantCulture, $"{configured:0.##}{u} -> {e:0.##}{u} while strict");
+        return string.Create(CultureInfo.InvariantCulture, $"warns from {WarnAt(configured):0.##}{u} while strict");
     }
 
     /// PURE. The header's words: "Strict until 2026-10-15 14:00 UTC (release 3.0.1)", "Normal (ended early by SuperAdmin
@@ -98,7 +98,7 @@ public static class GuardModeRules
     /// PURE. The calm sentence for the Guards page.
     public static string Sentence(GuardModeState m) =>
         "Stricter period" + (string.IsNullOrWhiteSpace(m.Version) ? " after a recent release" : " after release " + m.Version) + " until " + GuardReleaseText.When(m.Until)
-        + ": the safety checks' limits are halved for 24 hours after a release that changed the engine, as planned. After the period the normal limits apply again by themselves.";
+        + ": extra warnings only, limits unchanged. For 24 hours after a release that changed the engine, a change of half a limit or more is reported as a warning; nothing is held for it and the run goes on.";
 
     /// PURE. The row a SuperAdmin's early end writes (at most 400 characters: the reason is shortened, the audit keeps it whole).
     public static string EndJson(GuardModeState m, DateTime endedAtUtc, string by, string role, string reason)

@@ -125,6 +125,9 @@ SELECT N'Saved' AS Outcome;
     [BindProperty(SupportsGet = true)] public string? Execution { get; set; }
     [BindProperty(SupportsGet = true)] public string? Contains { get; set; }
     [BindProperty] public string? Cron { get; set; }
+    /// RIGHTS-1 7b: when the person asked for the start of Job (Unix seconds; the page's own address after Run now) -- followed here.
+    [BindProperty(SupportsGet = true)] public long? Asked { get; set; }
+    public StartFollow? Follow { get; private set; }
 
     public bool Configured => _jobs.IsConfigured;
     public IReadOnlyList<JobInfo> List { get; private set; } = Array.Empty<JobInfo>();
@@ -185,7 +188,10 @@ SELECT N'Saved' AS Outcome;
             await LoadSupportLinkAsync(ct);
             if (Job is not null && List.Any(j => j.Name == Job))
             {
-                Executions = await _jobs.ExecutionsAsync(Job, 15, ct);
+                try { Executions = await _jobs.ExecutionsAsync(Job, 15, ct); }
+                catch (Exception ex) when (Asked is not null && ex is not OperationCanceledException) { _log.LogWarning(ex, "the runs of {Job} could not be read after a start was asked for", Job); Follow = StartFollow.From(Job, Asked, null, DateTimeOffset.UtcNow); throw; }
+                Follow = StartFollow.From(Job, Asked, Executions, DateTimeOffset.UtcNow);
+                if (Follow?.State == StartFollow.Waiting) Response.Headers["Refresh"] = StartFollow.RefreshSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 if (Execution is not null || Executions.Count > 0)
                     Log = await _logs.ReadAsync(Job, Execution ?? Executions[0].Name, 24 * 7, 500, Contains, ct);
             }
@@ -479,6 +485,7 @@ SELECT N'Saved' AS Outcome;
     {
         if (!User.IsAdmin()) return Forbid();
         var job = Job ?? "";
+        long? asked = null;
         // the updater and the template release job are the install's lifecycle: SuperAdmin (#253)
         if (AccessLifecycle.IsLifecycleJob(job, JobOpts) && !User.IsSuperAdmin())
             return AccessResults.Refused(Request, AccessDecision.No($"{job} runs the install's updates / template releases -- that needs SuperAdmin"));
@@ -495,6 +502,7 @@ SELECT N'Saved' AS Outcome;
                     throw new InvalidOperationException($"it is step {n} of the pipeline and has no timer of its own -- take it out of the pipeline first (it then gets its own schedule)");
             }
             var result = await action(job);
+            asked = QueuedStartJobsClient.IsRequested(result) ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : (long?)null;
             var audited = await AuditAsync(job, what, $"{before.TriggerType} {before.Cron ?? before.DisabledCron}", result, ct);
             TempData["toast"] = $"{job}: {result}{RequestedTriggerJobsClient.Note(_jobs.RequestedTriggerChanges)}." + (audited ? "" : " (The change log row could not be written -- see the application log.)");
             TempData["toastKind"] = audited ? "ok" : "warn";
@@ -505,7 +513,7 @@ SELECT N'Saved' AS Outcome;
             TempData["toast"] = $"{job}: {what} failed -- {ViewerError.Text(ex)}";
             TempData["toastKind"] = "error";
         }
-        return RedirectToPage(new { job });
+        return RedirectToPage(new { job, asked });
     }
 
     private async Task<bool> AuditAsync(string job, string what, string old, string @new, CancellationToken ct)

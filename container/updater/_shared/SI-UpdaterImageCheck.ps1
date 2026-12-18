@@ -70,7 +70,9 @@ function Invoke-SIUpdaterSizingGuard {
             } catch { $state = $null }
         }
         $upd = if (Get-Command -Name Get-SIUpdaterInstallName -ErrorAction SilentlyContinue) { [string](Get-SIUpdaterInstallName -Role updater -Env $Env) } else { 'caj-si-updater' }
-        $g = Invoke-SISizingRule -Rest $rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Jobs $jobs -OomExecutions $oom -State $state -RaiseOnly -BudgetSeconds $BudgetSeconds -UpdaterName $upd -NowUtc $now
+        # (a size write sends the job's template back, its image with it: only while the shared image update is kept away)
+        $may = if (Get-Command -Name Test-SIUpdaterMayWriteImages -ErrorAction SilentlyContinue) { { Test-SIUpdaterMayWriteImages -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob $upd -What 'sizing guard' } } else { $null }
+        $g = Invoke-SISizingRule -Rest $rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Jobs $jobs -OomExecutions $oom -State $state -RaiseOnly -BudgetSeconds $BudgetSeconds -UpdaterName $upd -NowUtc $now -BeforeWrite $may
         foreach ($l in @($g.Lines)) { $lines.Add($l) }
         # a raise is recorded at once (the nightly update keeps the history): the item of each raised job replaced in the record
         if ([int]$g.Raised -gt 0 -and $Store -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) {
@@ -238,6 +240,11 @@ function Get-SIImageCheckDigestProof {
         if ("$LoginServer".Trim() -and $r.Registry -and $r.Registry -ne "$LoginServer".Trim().ToLowerInvariant()) { continue }
         if ($repos -notcontains $r.Repo) { continue }
         $checked++
+        # an image named by its digest alone: that digest must be one a build of -Version produced
+        if (-not $r.Tag -and $r.Digest) {
+            $hit = @($ok | Where-Object { "$($_.Repository)" -eq $r.Repo -and "$($_.Digest)".ToLowerInvariant() -eq $r.Digest -and "$($_.Tag)" -cmatch ('^v?' + [regex]::Escape("$Version".Trim()) + '($|[-_+])') })
+            if ($hit.Count) { $lines.Add(('{0}: {1}@{2} = the digest a build of {3} produced (run {4}) -- OK' -f $j.name, $r.Repo, $r.Digest.Substring(0, 19), $Version, "$($hit[0].Run)")); continue }
+        }
         if ($r.Tag -cnotmatch $vrx) { $bad.Add(('{0} runs {1}, not the build of {2}' -f $j.name, $r.Name, $Version)); $lines.Add(('{0}: {1} -- MISMATCH (not a build of {2})' -f $j.name, $r.Name, $Version)); continue }
         $mine = [object[]]@($ok | Where-Object { "$($_.Repository)" -eq $r.Repo -and "$($_.Tag)" -ceq $r.Tag } | ForEach-Object { [pscustomobject]@{ Digest = $_.Digest; Run = $_.Run } })
         $dg = Test-SIImageCheckBuildDigest -Name $r.Name -RunningDigest $r.Digest -Builds $mine
@@ -332,6 +339,13 @@ function Invoke-SIUpdaterImageCheckRun {
     $idle = { param($line) Stop-SIUpdaterQuiet; $global:SI_ImageCheckIdle = $true; Write-UpdLog $line; 0 }
     $global:SI_UpdaterStep = 'image-check'
     try {
+        # 0. THE IMAGE UPDATE JOB, compared in full with what SecurityInsight writes on EVERY image check -- before anything makes
+        # this check step aside (an update that runs or waits, updates switched off): every 15 minutes
+        # ($script:SIUpdaterImageJobCheckMinutes; docs/DESIGN.md). Only that job is written here, and never while it runs
+        if ($Seams['ImageJob']) { $null = & $Seams.ImageJob }
+        elseif (-not (Get-Module -Name Pester) -and (Get-Command -Name Invoke-SIUpdaterImageUpdateJob -ErrorAction SilentlyContinue)) {
+            $null = Invoke-SIUpdaterImageUpdateJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -AcrName $AcrName -UpdaterJob $updJob -Channel '' -OnlyExisting -JobOnly -Quiet
+        }
         # 1. the nightly update starts now, an update runs, or an earlier check runs: step aside (nothing is stopped)
         $cron = if ($Seams['UpdaterCron']) { [string](& $Seams.UpdaterCron) } elseif (Get-Command -Name Get-SIUpdaterOwnTimer -ErrorAction SilentlyContinue) { [string](Get-SIUpdaterOwnTimer -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $updJob).Cron } else { '' }
         if (Test-SIImageCheckAtUpdaterSlot -NowUtc $NowUtc -Cron $cron) { return (& $idle ('image check: the nightly update starts now (''{0}'' UTC) -- it installs what is new; nothing checked here' -f $cron)) }
@@ -342,6 +356,18 @@ function Invoke-SIUpdaterImageCheckRun {
         $ownEx = if ($Seams['OwnExecutions']) { @(& $Seams.OwnExecutions) } else { @(& $execOf $n.Job) }
         $run = Get-SIImageCheckRunningOther -Executions $ownEx -Self (& $get 'CONTAINER_APP_JOB_EXECUTION_NAME') -NowUtc $NowUtc
         if ($run) { return (& $idle ('image check: the earlier check {0} still runs -- nothing checked here; it was not stopped' -f $run)) }
+        # 1b. SEC-LANE-1: the base of each running image as the shared job measures it, for the heartbeat (Update.runningImages[]
+        # .baseRepo / .baseDigest) -- only now that no update or other check runs, and only for an image digest not measured yet (M2)
+        if ($Seams['ImageBases']) { $null = & $Seams.ImageBases }
+        elseif (-not (Get-Module -Name Pester) -and $Store -and (Get-Command -Name Save-SIUpdaterImageBases -ErrorAction SilentlyContinue)) {
+            # only the images of the install's OWN registry count (a Microsoft image another job runs is never measured) -- by the
+            # registry's real login server, as the digest proof reads it (a registry whose name is not its login server too)
+            $ibLogin = ''; try { $ibLogin = [string](Get-SIUpdaterRegistry -AcrName $AcrName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup).loginServer } catch { $ibLogin = '' }
+            if (-not "$ibLogin".Trim()) { $ibLogin = '{0}.azurecr.io' -f "$AcrName".Trim().ToLowerInvariant() }
+            $null = Save-SIUpdaterImageBases -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Store $Store -NowUtc $NowUtc -LoginServer $ibLogin
+        }
+        # 1a. no update runs: a rolling mark a stopped one left is set back, so the security image update goes on
+        if (-not (Get-Module -Name Pester) -and (Get-Command -Name Clear-SIUpdaterStaleImageMark -ErrorAction SilentlyContinue)) { $null = Clear-SIUpdaterStaleImageMark -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob $updJob }
         # 1b. #1510 THE AUTO-RAISE GUARD (its own time budget; a raise is a WARNING line, said even when the check finds nothing)
         if (-not $Seams.ContainsKey('NoSizingGuard') -and (Get-Command -Name Invoke-SIUpdaterSizingGuard -ErrorAction SilentlyContinue)) {
             $sg = Invoke-SIUpdaterSizingGuard -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Store $Store -Env $Env -Seams $(if ($Seams['Sizing']) { $Seams['Sizing'] } else { @{} })

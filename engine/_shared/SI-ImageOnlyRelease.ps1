@@ -30,7 +30,13 @@ $script:SIImageOnly = @{
     # the heartbeat contract (Invardia 2e20fb60): at most 40 components, the keys in this order
     RunningImagesMax    = 40
     RunningImageFields  = @('component', 'repo', 'digest', 'dotnet', 'readUtc')
-    ComponentRx         = '^[a-z0-9][a-z0-9._-]{0,79}$'
+    # the TWO keys the contract takes after them, in this order (Update.runningImages.baseRepo / .baseDigest, soft; Invardia's
+    # consumers use them TOGETHER -- packages/core securitymodel / baseset): the Microsoft base the running image is built on, as
+    # Invardia's shared image update job measured it (the updater's record, container\updater\_shared\SI-UpdaterImageUpdate.ps1
+    # Save-SIUpdaterImageBases). Only when known, and then both.
+    RunningImageBaseFields = @('baseRepo', 'baseDigest')
+    BaseRepoRx          = '^(mcr\.microsoft\.com\/)?[a-z0-9][a-z0-9._/-]{0,150}(:[A-Za-z0-9._-]{1,128})?$'
+    ComponentRx        = '^[a-z0-9][a-z0-9._-]{0,79}$'
     RepoRx              = '^[a-z0-9][a-z0-9._/-]{0,79}$'
     DigestRx            = '^sha256:[0-9a-f]{64}$'
     DotnetRx            = '^\d+\.\d+\.\d+(\.\d+)?$'
@@ -318,6 +324,40 @@ function Get-SIRunningImages {
     $out.ToArray()
 }
 
+function ConvertFrom-SIImageBasesRecord {
+    <# PURE. The updater's record of the bases (cfg.InstallState 'ImageBases', JSON { readUtc, bases { <image digest> = { r =
+       baseRepo, d = baseDigest } } }) -> a hashtable image digest -> @{ Repo; Digest }, only entries with BOTH well-formed. @{}
+       when none or not readable. #>
+    param([AllowEmptyString()][string]$Text)
+    $out = @{}
+    if (-not "$Text".Trim()) { return $out }
+    $o = $null; try { $o = $Text | ConvertFrom-Json -ErrorAction Stop } catch { return $out }
+    if ($null -eq $o -or -not $o.PSObject.Properties['bases'] -or $null -eq $o.bases) { return $out }
+    foreach ($p in @($o.bases.PSObject.Properties)) {
+        $v = $p.Value
+        if ($p.Name -cmatch $script:SIImageOnly.DigestRx -and $v -and $v.PSObject.Properties['r'] -and $v.PSObject.Properties['d'] -and "$($v.d)" -cmatch $script:SIImageOnly.DigestRx -and "$($v.r)".Length -le 200 -and "$($v.r)" -cmatch $script:SIImageOnly.BaseRepoRx) {
+            $out[$p.Name] = [pscustomobject]@{ Repo = "$($v.r)"; Digest = "$($v.d)" }
+        }
+    }
+    $out
+}
+
+function Add-SIRunningImageBases {
+    <# PURE. framework SEC-LANE-1 / HEARTBEAT-FIELDS: each running image (-Images, Get-SIRunningImages) gets baseRepo + baseDigest -- the
+       Microsoft base Invardia's shared image update job measured for THAT image digest (-Bases, ConvertFrom-SIImageBasesRecord).
+       An image digest always has the same base, so the record never goes stale for it; an image without a digest, or one the
+       job has not measured, is sent without baseDigest (never a guess). Returns new entries; the input is not changed. #>
+    param([object[]]$Images = @(), [hashtable]$Bases = @{})
+    @(foreach ($x in @($Images)) {
+        if ($null -eq $x) { continue }
+        $e = [ordered]@{}
+        foreach ($k in $script:SIImageOnly.RunningImageFields) { $e[$k] = if ($x -is [System.Collections.IDictionary]) { $x[$k] } else { $x.$k } }
+        $dg = [string]$e['digest']
+        if ($dg -and $Bases -and $Bases.ContainsKey($dg) -and $Bases[$dg]) { $e['baseRepo'] = [string]$Bases[$dg].Repo; $e['baseDigest'] = [string]$Bases[$dg].Digest }
+        $e
+    })
+}
+
 function Test-SIRunningImagesValue {
     <# PURE. Is -Value what the contract takes for Update.runningImages? '' = yes, else why not (the field is then left out). #>
     param($Value)
@@ -329,7 +369,10 @@ function Test-SIRunningImagesValue {
     foreach ($x in $items) {
         if ($null -eq $x) { return 'runningImages has an empty entry' }
         $names = if ($x -is [System.Collections.IDictionary]) { @($x.Keys | ForEach-Object { [string]$_ }) } else { @($x.PSObject.Properties | ForEach-Object { $_.Name }) }
-        if (($names -join ',') -cne ($c.RunningImageFields -join ',')) { return ('a runningImages entry has the keys {0}, not {1}' -f ($names -join ','), ($c.RunningImageFields -join ',')) }
+        # the five keys in their order
+        $five = @($names | Select-Object -First $c.RunningImageFields.Count); $more = @($names | Select-Object -Skip $c.RunningImageFields.Count)
+        # after the five: nothing, or baseRepo and baseDigest together, in that order
+        if (($five -join ',') -cne ($c.RunningImageFields -join ',') -or ($more.Count -and ($more -join ',') -cne ($c.RunningImageBaseFields -join ','))) { return ('a runningImages entry has the keys {0}, not {1}' -f ($names -join ','), ($c.RunningImageFields -join ',')) }
         $get = { param($n) if ($x -is [System.Collections.IDictionary]) { $x[$n] } else { $x.$n } }
         $comp = & $get 'component'
         if (-not ($comp -is [string] -and $comp -cmatch $c.ComponentRx)) { return ("runningImages.component '{0}' is not a component name" -f $comp) }
@@ -338,6 +381,8 @@ function Test-SIRunningImagesValue {
         $dg = & $get 'digest'; if ($null -ne $dg -and -not ($dg -is [string] -and $dg -cmatch $c.DigestRx)) { return ("runningImages.digest '{0}' is not a sha256 digest" -f $dg) }
         $dn = & $get 'dotnet'; if ($null -ne $dn -and -not ($dn -is [string] -and $dn -cmatch $c.DotnetRx)) { return ("runningImages.dotnet '{0}' is not a version" -f $dn) }
         $ru = & $get 'readUtc'; if (-not ($ru -is [string] -and $ru -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$')) { return 'runningImages.readUtc is not ISO-8601 UTC' }
+        if ($more.Count) { $br = & $get 'baseRepo'; if (-not ($br -is [string] -and $br.Length -le 200 -and $br -cmatch $c.BaseRepoRx)) { return ("runningImages.baseRepo '{0}' is not a base image repository" -f $br) } }
+        if ($more.Count) { $bd = & $get 'baseDigest'; if (-not ($bd -is [string] -and $bd -cmatch $c.DigestRx)) { return ("runningImages.baseDigest '{0}' is not a sha256 digest" -f $bd) } }
     }
     ''
 }

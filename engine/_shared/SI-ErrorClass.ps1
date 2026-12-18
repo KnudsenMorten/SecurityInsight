@@ -15,10 +15,12 @@
         defect), then syntax / semantic / type errors = query defect, then throttle, then timeout / 5xx.
 
     The order of the checks is the contract (first match wins):
-      settings-error > guard-refused > out-of-memory > Risk Analysis' "all data paths failed" (its last non-lake attempt,
+      settings-error > guard-refused > out-of-memory > one asset too large (too-large) > a step Azure evicted
+      (platform-evicted) > Risk Analysis' "all data paths failed" (its last non-lake attempt,
       Get-SIDataPathAttemptClass) > database-full > licence-invalid > mi-unavailable > sql-login > config-missing > ingest-short-count >
       table-missing > platform prefix (timeout / 5xx) > kql-query-defect > throttled > ingest-4xx >
-      401 / 403 by service > ai-error > 413 (platform-5xx) > platform-timeout > platform-5xx > unknown.
+      401 / 403 by service > ai-error > an answer Log Analytics refused for its size (too-large) > 413 (platform-5xx) >
+      platform-timeout > platform-5xx > unknown.
     A 401 from Microsoft Graph is graph-401; a 401 from another service means the same thing as its 403 there (access
     refused) and gets that service's -403 class.
 
@@ -76,6 +78,16 @@ function Get-SIErrorClassesState {
     # with no error line, or one whose error no rule recognises. SecurityInsight's own to find (product-defect, a ticket,
     # catalogue code si-flow-1208). Set by the pipeline's step report (Get-SIJobFlowStepFailure), never derived from a text.
     'step-unclassified',
+    # the data sync's read that stops at ONE asset with more rows than one answer of Log Analytics holds (si-la-1702): SecurityInsight's
+    # own to look at, never repeated -- not the platform family (platform-5xx: retried, and its generic code is si-flow-1213).
+    # Its code comes from the text (Get-SIRunFaultRules); the class has no generic code of its own (RunGenericCodes).
+    # 3.1.97: also Log Analytics' own refusal of an answer for its SIZE (E_QUERY_RESULT_SET_TOO_LARGE) that reached the end of
+    # a step (si-la-1703) -- permanent: asked again unchanged it is refused again, so never the platform family.
+    'too-large',
+    # 3.1.97: Azure stopped a step's container while it ran (Container Apps evicted its replica). The platform's interruption:
+    # the pipeline starts the step again once when that is safe. Catalogue code si-flow-1223, its item class platform-5xx (as
+    # si-flow-1210, a container Azure never started: Invardia's transient list, never a fix request). Set by the pipeline's step report (Get-SIJobFlowStepFailure) or read from its own sentence (StepEvicted).
+    'platform-evicted',
     'unknown'
 ) }
     , $script:SIErrorClasses
@@ -238,7 +250,9 @@ function Get-SIErrorLines {
         $keep.Add($l.Trim())
     }
     if (-not $keep.Count) { return '' }
-    $err = '(?i)\[(ERROR|FAIL(ED)?|FATAL)\]|\bERROR\b|Exception|\bfailed\b|could not|cannot|refused|denied|Forbidden|Unauthorized|Login failed|\b(40[0-9]|429|50[0-4])\b|throttl|timed? ?out'
+    # 3.1.97: the container entry's own last words for an engine that THREW ('WARNING: <engine> threw: ...', Start-SIInContainer.ps1)
+    # are an error line -- a weak one (a WARNING: line): a step whose log has no other error line is named by them, never by its last line
+    $err = '(?i)\[(ERROR|FAIL(ED)?|FATAL)\]|\bERROR\b|Exception|\bfailed\b|could not|cannot|refused|denied|Forbidden|Unauthorized|Login failed|\b(40[0-9]|429|50[0-4])\b|throttl|timed? ?out|^\s*WARNING:\s*[a-z0-9][a-z0-9-]* threw:'
     # The error that ENDED the run, not the first one in the log: every error-looking line is a candidate; the
     # transcript's own "PS>TerminatingError(...)" / ">> TerminatingError(...)" markers (written for an error the code
     # CAUGHT and went on after) and WARNING: lines count only when the log has no other error line. The LAST such line
@@ -335,6 +349,12 @@ function Get-SIErrorClass {
     # "... parameter 'TimeoutSec'. Exception of type 'System.OutOfMemoryException' was thrown" read as platform-timeout)
     if ((Test-SIOutOfMemoryText $t) -or ($null -ne $ErrorRecord -and (Test-SIOutOfMemoryText $ErrorRecord))) { return 'out-of-memory' }
     if ([string]::IsNullOrWhiteSpace($t)) { return 'unknown' }
+    # SecurityInsight's own sentence for ONE asset too large for one answer (si-la-1702), before every platform word: its text
+    # names the service's limits ("500,000 rows" reads as an HTTP 500) and can carry the service's words for a failure on its side
+    if ($t -match (Get-SIOwnWarningPatternsState).OneAssetTooLarge) { return 'too-large' }
+    # 3.1.97: the pipeline's own sentence for a step whose container Azure stopped while it ran (SI-JobFlow.ps1
+    # Get-SIJobFlowEvictedText) -- its words name Azure and a container, never a service failure of the run
+    if ($t -match (Get-SIOwnWarningPatternsState).StepEvicted) { return 'platform-evicted' }
     # SUP-2026-00496: Risk Analysis' ONE warning when every data path of a query failed -- the class is the LAST real attempt's
     $__paths = Get-SIDataPathAttemptClass -Text $t
     if ($__paths) { return $__paths }
@@ -415,6 +435,12 @@ function Get-SIErrorClass {
     # ---- AI ---------------------------------------------------------------------------------------------------------
     if ($svc -eq 'ai') { return 'ai-error' }
 
+    # 3.1.97 (a large install 2026-12-13..16: the data sync's map read, every day): Log Analytics refused an ANSWER for its size
+    # (E_QUERY_RESULT_SET_TOO_LARGE, 0x80DA0003). The same answer carries "Something went wrong processing your query on the
+    # server" -- read as platform-5xx and retried 3 x 3 times for nothing. Asked again unchanged it is refused again: too-large
+    # (si-la-1703), before the platform words below. (A reader in parts cuts such a part itself; this is what reached a step's end.)
+    if ($t -match (Get-SIOwnWarningPatternsState).LaAnswerTooLarge) { return 'too-large' }
+
     # SUP-2026-00496: a request the service refused for its SIZE (413, the advanced-hunting front end's 1 MB cap). The
     # engine answers it itself (smaller slices, a count in parts) -- the platform family the too-large 502 is in, never a
     # query defect and never the customer's. (Ingestion's own 4xx keeps its class above.)
@@ -452,6 +478,10 @@ function Get-SIOwnWarningPatternsState {
                                   that gave up (Invoke-SICorrelationSettledRead, SI-CorrelationIngest.ps1)
           ReportsIncomplete       Format-RAIncompleteReports (RA-RowCountGuard.ps1)
           LogAnalyticsServerSide  the Log Analytics answer for a failure on its own side
+          OneAssetTooLarge        the data sync's read that stops at one asset (Read-SIDataWhole, SI-DataSync.ps1)
+          LaAnswerTooLarge        Log Analytics' own refusal of an answer for its size (not SI's sentence: the service's code,
+                                  kept here so the classifier, the run fault codes and the data sync's retry read ONE pattern)
+          StepEvicted             the pipeline's sentence for a step whose container Azure stopped (Get-SIJobFlowEvictedText)
     #>
     if ($null -eq $script:SIOwnWarningPatterns) { $script:SIOwnWarningPatterns = [pscustomobject]@{
         UpstreamPartial        = '(?i)\bbuilt on incomplete profile data\b|\bpartial snapshot -- '
@@ -460,6 +490,9 @@ function Get-SIOwnWarningPatternsState {
         ColumnNotReady         = '(?i)Azure was not yet storing every column when the rows arrived|Log Analytics has not finished adding the new column'
         ReportsIncomplete      = '(?i)\breport\(s\) incomplete -- their findings are unknown'
         LogAnalyticsServerSide = '(?i)Something went wrong processing your query on the server|ExecuteRemoteSubQuery failure'
+        OneAssetTooLarge       = '(?i)\bone asset has more rows than one answer of Log Analytics can hold\b'
+        LaAnswerTooLarge       = '(?i)E_QUERY_RESULT_SET_TOO_LARGE|\b0x80DA0003\b'
+        StepEvicted            = '(?i)\bAzure stopped the step''s container while it ran\b'
     } }
     $script:SIOwnWarningPatterns
 }

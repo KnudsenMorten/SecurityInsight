@@ -82,7 +82,7 @@ Invardia step for that run.
 
 When a release changed engine code (not only templates, texts or the web app), two things happen for a limited time:
 
-- **Stricter safety checks for 24 hours.** Every numbered safety check is halved from the value you configured. See
+- **Earlier warnings for 24 hours.** The safety checks warn when a run reaches half of a limit. Your limits do not change. See
   [Guards and guard modes](guards).
 - **Release mode for 12 hours (Pro).** The install reports counts to Invardia every 30 minutes instead of once a day, so
   a problem in a new release is seen early. See [Releases, rings and waves](releases).

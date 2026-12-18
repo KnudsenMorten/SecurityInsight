@@ -177,7 +177,13 @@ Describe '(a) the updater''s own step-aside' {
         $c.IndexOf('$proStore = New-SIUpdaterProStore -Server $proSql') | Should -BeLessThan $c.IndexOf('Get-SIUpdaterEarlierLiveness -Executions $execs')
         $c | Should -Match 'Get-SIUpdaterEarlierLiveness -Executions \$execs .{0,200}-Store \$proStore'
         $c | Should -Match 'Invoke-SIUpdaterArm -Method POST -Path \(Get-SIExecutionStopPath'
-        $c.IndexOf('Register-SIUpdaterExecutionBeat -Store (New-SIUpdaterProStore') | Should -BeGreaterThan $c.IndexOf('Get-SIUpdaterStepAsideText -Earlier $earlier')
+        # the sign of life starts after the overlap check (never the row of an update that runs) and BEFORE every wait of the run:
+        # the image check that runs now (up to 2 hours), the security image update that runs now (up to an hour)
+        $c | Should -Match '(?s)\$signOfLife = \{.{0,1800}Register-SIUpdaterExecutionBeat -Store \(New-SIUpdaterProStore'
+        $first = $c.IndexOf('& $signOfLife'); $first | Should -BeGreaterThan $c.IndexOf('Get-SIUpdaterStepAsideText -Earlier $earlier')
+        $first | Should -BeLessThan $c.IndexOf('Wait-SIUpdaterImageCheckEnded -Executions')
+        $last = $c.LastIndexOf('& $signOfLife'); $last | Should -BeGreaterThan $first; $last | Should -BeLessThan $c.IndexOf("-What 'this update run'")
+        $c | Should -Match '(?s)Wait-SIUpdaterImageCheckEnded -Executions.{0,700}Invoke-SIUpdaterBeatingSleep -Seconds \(\[int\]\$s\)' -Because 'it beats while it waits'
         $c.IndexOf('Register-SIUpdaterExecutionBeat -Store') | Should -BeLessThan $c.IndexOf('Invoke-SIUpdaterSecretHandover -Rest')
         $c | Should -Match '-SubscriptionId \$sub -FreshToken'
         # the beat ends last; only the end line and the end-of-output flush (the outer finally) sit before the exit

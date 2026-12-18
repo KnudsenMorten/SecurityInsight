@@ -640,6 +640,23 @@ Describe 'the audit rows where vendor support holds no standing database admin (
         $t = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'setup', 'Stop-SIRunAndUpdate.ps1'))
         $t | Should -Match ([regex]::Escape('if ($support -and -not $SupportGrant -and (Get-Command -Name Invoke-InvardiaSupportSql -ErrorAction SilentlyContinue))'))
         $t | Should -Match ([regex]::Escape('$SupportGrant = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroupName'))
+        # 3.1.99 SUPPORT-CHANGE-SIGNED-1: the ticket and the staff token reach the opener, and a missing ticket is said before the stop
+        $t | Should -Match ([regex]::Escape('-Ticket $Ticket -AccessToken $(if ($AccessToken) {'))
+        $t.IndexOf('$SupportGrant.Mode.Why') | Should -BeGreaterThan 0
+        $t.IndexOf('$SupportGrant.Mode.Why') | Should -BeLessThan $t.IndexOf('$r = Invoke-SIStopRunAndUpdate @a')
+    }
+    It '3.1.99 the PUBLISHED single file can send the signed open: it carries the grant seams, the signed mode and the parameters' {
+        $b = [IO.Path]::Combine($script:SIRoot, 'release', 'Build-SISupportScripts.ps1')
+        $out = Join-Path $TestDrive 'pub'
+        $null = & $b -OutDir $out -Name 'Stop-SIRunAndUpdate' -Version '9.9.9' -Commit 'abcdef0123456789abcdef0123456789abcdef01' -SkipExternalParse 3>$null 6>$null
+        $f = @(Get-ChildItem -LiteralPath $out -Recurse -Filter 'Stop-SIRunAndUpdate.ps1')[0]
+        $f | Should -Not -BeNullOrEmpty
+        $x = [IO.File]::ReadAllText($f.FullName)
+        $x | Should -Match 'function New-SISupportGrantSeams'
+        $x | Should -Match "SignedFrom\s+= '3\.1\.99'"
+        $x | Should -Match ([regex]::Escape('$signedArgs[''Signed''] = $true'))
+        $x | Should -Match '\[securestring\]\$AccessToken'
+        (Get-Command -Name $f.FullName).Parameters.Keys | Should -Contain 'Ticket'
     }
 }
 

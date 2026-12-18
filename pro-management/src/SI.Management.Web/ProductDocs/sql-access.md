@@ -14,8 +14,8 @@ asset). This page describes who can reach them and with which rights. The model 
    component never deletes.
 4. **No standing security or DDL right on a runtime identity**, except the updater's right to apply a release's schema.
    Grants after a release go through one certificate-signed procedure (below).
-5. **The Invardia Support app has no standing admin.** When you create it, it gets its own database user in a read-only
-   role (metadata, health and query plans; no table data) in each database; more comes only just in time, through the signed support grant,
+5. **The Invardia Support app.** When you create it, it gets its own database user in a read-only
+   role (metadata, health and query plans; no table data) in each database; more comes just in time, through the signed support grant,
    at most at the level you chose and for at most 8 hours. `Grant-SISupportAccess -Remove` takes it away. An install that
    still has the Support app in the admin group from an earlier release loses that through its updates and one recorded
    support step, which keeps the group as the server's administrator with your own members. The updater is not a member. People get in just in
@@ -26,7 +26,7 @@ asset). This page describes who can reach them and with which rights. The model 
 
 ## The roles
 
-![Who signs in to what: people through Entra sign-in to the web app only; the engine jobs, the web app, the MCP server, the updater and asset tagging each with their own managed identity and only the rights of their job; the optional Invardia Support app with its own read-only database user, more only just in time, and the Key Vault role of its level](images/identities-access.png)
+![Who signs in to what: people through Entra sign-in to the web app only; the engine jobs, the web app, the MCP server, the updater and asset tagging each with their own managed identity and only the rights of their job; the optional Invardia Support app with its own read-only database user, more just in time, and the Key Vault role of its level](images/identities-access.png)
 
 | Role | Component | What it may do |
 |---|---|---|
@@ -43,10 +43,9 @@ The templates job has its own identity and role, so the engine role carries no w
 The audit trail and the change history it is built from refuse UPDATE and DELETE to every database user, enforced by
 the database (`DENY ... TO public`). Because no runtime identity holds DDL or ownership, the DENY binds all of them,
 including an identity added later under any name. The one way rows leave the trail is the retention procedure, which
-refuses anything younger than 13 months and records itself. Database administration is just in time only, and every
-statement is recorded by SQL auditing in your workspace: the admin group holds only setup identities, the Support app
-exists only when you create it and holds admin only just in time, and every statement it runs goes through Invardia's
-audited SQL call.
+refuses anything younger than 13 months and records itself. Every
+statement is recorded by SQL auditing in your workspace: the Support app exists only when you create it, and every
+statement it runs goes through Invardia's audited SQL call.
 
 ## Grants after a release: the signed grant procedure
 
@@ -92,4 +91,4 @@ Most installs run for years with no Support app and no contact with Invardia. Th
 |---|---|
 | Query the database as a person | Become a member of the SQL admin group for the time you need, through PIM for Groups, or ask an administrator to add you |
 | See who did what | The SQL audit in your Log Analytics workspace (`SQLSecurityAuditEvents`) and the product's own audit trail in the web app |
-| Allow Invardia to help | Create the Invardia Support app; it gets its own database user in a read-only role in each database, and admin only just in time. See [Support access](support-access). |
+| Allow Invardia to help | Create the Invardia Support app; it gets its own database user in a read-only role in each database, and admin just in time. See [Support access](support-access). |

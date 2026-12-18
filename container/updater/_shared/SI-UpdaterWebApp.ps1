@@ -567,7 +567,11 @@ function Invoke-SIUpdaterAppRoll {
           # SEC-LANE-1 (the short image-only path, SI-UpdaterImageOnly.ps1): the IMAGES only -- the web app, the MCP server and
           # the sign-in front a front-ed web app runs get their new revision; nothing of the sign-in (the front's adoption,
           # the consent check, the enterprise application's assignment setting) is looked at or changed
-          [switch]$ImagesOnly)
+          [switch]$ImagesOnly,
+          # the release's version: each app's invardia-code-version, in the SAME write as its image, read back ('' = not given)
+          [AllowEmptyString()][string]$CodeVersion = '')
+    $code = "$CodeVersion".Trim()
+    $markOf = { param($a) $v = ''; try { if ($a.tags -and $a.tags.PSObject.Properties['invardia-code-version']) { $v = [string]$a.tags.'invardia-code-version' } } catch { }; $v }
     $plan = @(
         [pscustomobject]@{ App = $WebApp; Repo = 'si-management';     File = 'pro-management/Dockerfile';     Health = $true }
         [pscustomobject]@{ App = $McpApp; Repo = 'si-management-mcp'; File = 'pro-management/Dockerfile.mcp'; Health = $false }
@@ -588,21 +592,34 @@ function Invoke-SIUpdaterAppRoll {
         if (-not $appTag) { $appTag = $Tag }
         $prev = [string]$app.properties.template.containers[0].image
         $new = '{0}/{1}:{2}' -f $LoginServer, $p.Repo, $appTag
-        if ($prev -eq $new) { $done.Add(("{0} already runs {1}" -f $p.App, $appTag)); continue }
+        if ($prev -eq $new) {
+            # the same sources, so the same image is right for this release too: only its version mark moves (loud when it does not)
+            if ($code -and (& $markOf $app) -cne $code) {
+                try { Update-SIUpdaterTags -ResourceId ([string]$app.id) -Tags @{ 'invardia-image' = $(if ($p.Repo -eq 'si-management') { 'web' } else { 'mcp' }); 'invardia-code-version' = $code } }
+                catch { return [pscustomobject]@{ Code = 1; Text = ("{0}: its version mark could not be written ({1}) -- its image is right; the next update run tries again" -f $p.App, $_.Exception.Message) } }
+            }
+            $done.Add(("{0} already runs {1}" -f $p.App, $appTag)); continue
+        }
+        # Invardia's shared image update put Microsoft's newest base under THIS version already: that image stays
+        if ($code -and $prev -match '@sha256:[0-9a-f]{64}$' -and (Get-Command -Name Get-SIUpdaterSharedImage -ErrorAction SilentlyContinue)) {
+            $st = Get-SIUpdaterSharedImage -Resource $app -LoginServer $LoginServer -Repo $p.Repo -CodeVersion $code
+            if ($st.Ok) { $done.Add(("{0} already runs {1} on the newer Microsoft base the security image update put in" -f $p.App, $code)); continue }
+        }
         if (-not (Test-SIUpdaterImageTag -LoginServer $LoginServer -Repo $p.Repo -Tag $appTag)) {
             Write-UpdLog ("building {0}:{1}" -f $p.Repo, $appTag)
             # the release's own build context (a short copy on a deep Windows path, #350) -- _shared/SI-UpdaterSelf.ps1
             try { Invoke-SIUpdaterAcrBuild -SIRoot $SIRoot -AcrName $AcrName -SubscriptionId $SubscriptionId -Image ('{0}:{1}' -f $p.Repo, $appTag) -File $p.File -LoginServer $LoginServer }
             catch { return [pscustomobject]@{ Code = 1; Text = ("{0}: the image build failed -- nothing changed: {1}" -f $p.App, $_.Exception.Message) } }
         }
-        $todo.Add([pscustomobject]@{ App = $p.App; Health = $p.Health; Prev = $prev; New = $new; Tag = $appTag; Ok = $false; State = ''; Error = ''; Fqdn = ''; Rev = '' })
+        $todo.Add([pscustomobject]@{ App = $p.App; Health = $p.Health; Prev = $prev; PrevCode = (& $markOf $app); New = $new; Tag = $appTag; Ok = $false; State = ''; Error = ''; Fqdn = ''; Rev = '' })
     }
     # 2. every app updated at once, then waited for together
     foreach ($t in $todo) {
         Write-UpdLog ("{0}: {1} -> {2}" -f $t.App, ($t.Prev -split '/')[-1], ($t.New -split '/')[-1])
         # one read-modify-write ARM PATCH of the app's template (#521: was `az containerapp update --image --no-wait`); ARM
         # answers at once and provisions the new revision asynchronously -- waited for below
-        try { Set-SIUpdaterImage -Kind containerApps -Name $t.App -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Image $t.New }
+        $cm = @{}; if ($code) { $cm.CodeVersion = $code }
+        try { Set-SIUpdaterImage -Kind containerApps -Name $t.App -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Image $t.New @cm }
         catch { $t.Error = $_.Exception.Message }
     }
     $deadline = [datetime]::UtcNow.AddMinutes($TimeoutMinutes)
@@ -619,6 +636,8 @@ function Invoke-SIUpdaterAppRoll {
                 $t.State = '{0}/{1}/{2}' -f $r.properties.provisioningState, $r.properties.healthState, $r.properties.runningState
                 if ("$($r.properties.provisioningState)" -eq 'Failed') { $t.Error = ("revision {0} failed" -f $rev); continue }
                 $t.Ok = ([string]$a.properties.latestReadyRevisionName -eq $rev) -and ("$($r.properties.healthState)" -eq 'Healthy') -and ([string]$r.properties.template.containers[0].image -eq $t.New)
+                # the version mark went in the same write: one that does not read back is a failed update of this app, said
+                if ($t.Ok -and $code -and (& $markOf $a) -cne $code) { $t.Ok = $false; $t.Error = ("its version mark (invardia-code-version) does not read back as {0}" -f $code); continue }
                 if ($t.Ok) { $t.Rev = $rev; try { $t.Fqdn = [string]$a.properties.configuration.ingress.fqdn } catch { } }
             } catch {
                 # ONE read that failed (the new revision not readable yet, a server error) is "not yet", never "the update
@@ -645,7 +664,8 @@ function Invoke-SIUpdaterAppRoll {
     $failed = @($todo | Where-Object { -not $_.Ok })
     foreach ($t in $failed) {
         Write-UpdLog ("{0}: the update FAILED ({1}) -- restoring {2}" -f $t.App, $t.Error, ($t.Prev -split '/')[-1])
-        try { Set-SIUpdaterImage -Kind containerApps -Name $t.App -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Image $t.Prev }
+        $cm = @{}; if ($code) { $cm.CodeVersion = [string]$t.PrevCode }
+        try { Set-SIUpdaterImage -Kind containerApps -Name $t.App -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Image $t.Prev @cm }
         catch { Write-UpdLog ("{0}: could NOT be restored to {1}: {2} -- restore it by hand" -f $t.App, $t.Prev, $_.Exception.Message) }
     }
     if ($failed.Count) { return [pscustomobject]@{ Code = 1; Text = (($failed | ForEach-Object { '{0}: {1}' -f $_.App, $_.Error }) -join '; ') } }

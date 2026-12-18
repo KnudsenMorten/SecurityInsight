@@ -46,6 +46,17 @@
 .PARAMETER TimeoutMinutes
     How long the stop may take to be confirmed (default 30, said in the log). Past it nothing more is started.
 
+.PARAMETER Ticket
+
+    The Invardia ticket (SUP-...) for the support grant: an install on SecurityInsight 3.1.99 or later opens the grant only on
+
+    Invardia's signed request, which needs a ticket. Default: the ticket of the open Support session.
+
+.PARAMETER AccessToken
+    Only in an Invardia Support session at an install on SecurityInsight 3.1.99 or later: your own Invardia back-office token
+    (a SecureString: it never reaches the run's log),
+    which signs the support grant. Without it each of the two audit rows asks you to sign in once. Give it for an unattended run.
+
 .EXAMPLE
     .\setup\Stop-SIRunAndUpdate.ps1 -ResourceGroupName <rg> -SubscriptionId <sub> -Reason 'the run hangs on the old release'
     The plan only: what runs, the versions, what would happen.
@@ -53,6 +64,9 @@
     .\setup\Stop-SIRunAndUpdate.ps1 -ResourceGroupName <rg> -SubscriptionId <sub> -Reason 'the run hangs on the old release' -Apply
 .EXAMPLE
     .\setup\Stop-SIRunAndUpdate.ps1 -ResourceGroupName <rg> -SubscriptionId <sub> -Reason 'stop the stuck run' -SkipUpdate -Apply
+.EXAMPLE
+    .\setup\Stop-SIRunAndUpdate.ps1 -ResourceGroupName <rg> -SubscriptionId <sub> -Reason 'the run hangs on the old release' -Ticket SUP-2026-00123 -Apply
+    In an Invardia Support session at an install on 3.1.99 or later: the support grant is opened signed, with this ticket.
 
 .LINK
     https://invardia.com/docs/si/scripts/Stop-SIRunAndUpdate/
@@ -77,7 +91,14 @@ param(
     [Parameter(DontShow)][scriptblock]$Now,
     [Parameter(DontShow)][string]$By = '',
     # TEST SEAM: the support grant's open / close (a Support session passes Invardia's Open- / Close-InvardiaSupportGrant)
-    [Parameter(DontShow)][System.Collections.IDictionary]$SupportGrant
+    [Parameter(DontShow)][System.Collections.IDictionary]$SupportGrant,
+    # SUPPORT-CHANGE-SIGNED-1 (#1667): the SUP ticket a signed support grant open needs at an install on 3.1.99 or later (else the Support session's)
+    [string]$Ticket = '',
+    # SUPPORT-CHANGE-SIGNED-1: open the support grant signed (-Signed) or unsigned (-Unsigned) whatever the install's version tag says
+    [switch]$Signed,
+    [switch]$Unsigned,
+    # SUPPORT-CHANGE-SIGNED-1: the staff person's back-office token of a signed open (none = Invardia's own sign-in, once per open)
+    [securestring]$AccessToken
 )
 
 #Requires -Version 7.0   # after the help and the param block: before the help, it hides the help from Get-Help
@@ -135,7 +156,13 @@ if (-not $Arm) {
                 # where the Support app is read-only in the database (just-in-time support access), each audit row opens
                 # the support grant first and closes it again (Invardia's Open- / Close-InvardiaSupportGrant)
                 if ($support -and -not $SupportGrant -and (Get-Command -Name Invoke-InvardiaSupportSql -ErrorAction SilentlyContinue)) {
-                    $SupportGrant = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroupName
+                    $SupportGrant = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroupName -Ticket $Ticket -AccessToken $(if ($AccessToken) { [System.Net.NetworkCredential]::new('', $AccessToken).Password } else { '' }) -OpenMode $(if ($Signed) { 'signed' } elseif ($Unsigned) { 'unsigned' } else { '' })
+                    # said BEFORE anything is stopped: how the grant will be opened, and that no audit row can be written without a ticket
+                    if ($SupportGrant.Mode) {
+                        $grantBad = [string]$SupportGrant.Mode.Mode -eq 'refuse'
+                        Write-Host ('  support grant: {0}' -f $SupportGrant.Mode.Why) -ForegroundColor $(if ($grantBad) { 'Yellow' } else { 'DarkGray' })
+                        if ($grantBad) { Write-Warning 'The two audit rows of this run cannot be written without the signed support grant. Stop here and run again with -Ticket SUP-... if they are needed.' }
+                    }
                 }
             } catch { $sqlWhy = ('the database {0} does not answer from here ({1}) -- it is not opened for this' -f $db.Server, ($_.Exception.Message -split "`n")[0]) }
         }

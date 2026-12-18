@@ -70,7 +70,7 @@ function Get-SISupportSession {
         $null when there is none (Disconnect-InvardiaSupport empties the state). Never guessed: a state WITHOUT the
         recording command is said and stops the caller -- nothing could be recorded.
         Returns TenantId, AppId, Environment (the handle), EnvironmentId, SessionId, Subscriptions (lower case; the ones the
-        environment names), SubscriptionId (the first of them, '' when it names none), SubscriptionName.
+        environment names), SubscriptionId (the first of them, '' when it names none), SubscriptionName, Ticket ('' when none).
     #>
     $s = Get-Variable -Scope Global -Name InvardiaSupportState -ValueOnly -ErrorAction Ignore
     if (-not ($s -is [hashtable])) { return $null }
@@ -85,6 +85,7 @@ function Get-SISupportSession {
     return [pscustomobject]@{
         TenantId = $tid.Trim(); AppId = [string]$s['AppId']; Environment = [string]$s['Environment']; EnvironmentId = [string]$s['EnvironmentId']
         SessionId = [string]$s['SessionId']; Subscriptions = [string[]]$subs; SubscriptionId = $first; SubscriptionName = [string]$s['SubscriptionName']
+        Ticket = ([string]$s['Ticket']).Trim()
     }
 }
 
@@ -1775,10 +1776,12 @@ function New-SIQueue {
 }
 
 function Send-SIQueueMessage {
-    <# Put one message. The text is sent as-is (XML-escaped), the encoding the Az.Storage 9 queue client uses. #>
-    param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Queue, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    <# Put one message. The text is sent as-is (XML-escaped), the encoding the Az.Storage 9 queue client uses. -TtlSeconds: the
+       message's time to live (Azure removes it after that when nobody took it); 0 = the queue's own (7 days). #>
+    param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Queue, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [int]$TtlSeconds = 0)
+    $sa = @{}; if ($TtlSeconds -gt 0) { $sa.Query = 'messagettl={0}' -f $TtlSeconds }
     $body = '<QueueMessage><MessageText>{0}</MessageText></QueueMessage>' -f [System.Security.SecurityElement]::Escape($Text)
-    $r = Invoke-SIStorageRequest -Method POST -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages")) -Body $body -ContentType 'application/xml' -What ("Send to queue '{0}'" -f $Queue)
+    $r = Invoke-SIStorageRequest -Method POST -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages") @sa) -Body $body -ContentType 'application/xml' -What ("Send to queue '{0}'" -f $Queue)
     $x = [xml]($r.Content -replace '^\uFEFF', '')
     return [pscustomobject]@{ MessageId = [string]$x.QueueMessagesList.QueueMessage.MessageId; PopReceipt = [string]$x.QueueMessagesList.QueueMessage.PopReceipt }
 }

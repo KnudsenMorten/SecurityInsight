@@ -951,7 +951,7 @@ Describe '#1618 framework JOB-RUN-LIMIT (Invardia 2026-12-08): every SI job at 7
     It 'NEVER LOWERS; the timer jobs keep their own run limit (heartbeat 840 s, image check 2 h, sign-in methods) -- the same three as the setup report''s run-limits' {
         $jobs = @((New-Job 'caj-si-heartbeat' '0.5' '1.0Gi' 840), (New-Job 'caj-si-image-check' '0.5' '1.0Gi' 7200), (New-Job 'caj-si-signin-methods' '0.5' '1.0Gi' 840))
         foreach ($j in $jobs) { $c = Get-SIJobFloorChange -Job $j; $c.ReplicaTimeout | Should -Be ([int]$j.properties.configuration.replicaTimeout) -Because "$($j.name) is a timer job" }
-        @(Get-SITimerJobNames) | Should -Be @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check')
+        @(Get-SITimerJobNames) | Should -Be @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check', 'caj-si-image-update')
         . (Join-Path $script:SIRoot 'engine\_shared\SI-SetupUplink.ps1')
         @((Get-SISetupUplinkState).TimerJobs) | Should -Be @(Get-SITimerJobNames) -Because 'the update and the setup report name the same timer jobs'
         # a job above the limit (never set by SI) is not touched

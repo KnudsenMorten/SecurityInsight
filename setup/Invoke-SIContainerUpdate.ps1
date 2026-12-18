@@ -158,8 +158,10 @@
                      Invardia repairs a missing part (owner 2026-10-18).
      12. DISPLAY NAMES -- (setup/_shared/SI-DisplayNames.ps1) the names people read, as a new install has them: the engine's
                      application "SecurityInsight" -> "SecurityInsight Engine", the web app's sign-in application "SecurityInsight
-                     Management" -> "SecurityInsight", the SQL admin group shown as "SecurityInsight SQL admins" -- only from
-                     SecurityInsight's earlier default, found by id, read back, put back on failure, never twice. Azure resources
+                     Management" -> "SecurityInsight" -- only from SecurityInsight's earlier default, found by id, read back, put
+                     back on failure, never twice. The SQL admin group keeps its standard name grp-si-sql-admins (framework
+                     NAMING, groups): where an earlier update renamed it, it gets that name back, and the SQL server's Entra
+                     admin login text follows (the same sid); a name the customer chose is left as it is. Azure resources
                      keep their names. SI_Update_RenameDisplayNames (ON by default; the Pro setting first): off = the plan only.
                      Without the rights: one line, and setup\Set-SIDisplayNames.ps1 for an administrator. Never fails the update.
      13. ONE ACTIVE REVISION -- (SI #1414, setup/_shared/SI-SingleRevision.ps1; framework SEC-PATCH-PIPELINE-1 point 6) near the
@@ -1755,11 +1757,14 @@ function Invoke-SIUpdateDisplayNames {
         # the SQL admin group = the Pro SQL server's Entra admin (its sid)
         $proSrv = & $envOr 'SI_UPDATER_PRO_SQL_SERVER'; if (-not $proSrv) { $proSrv = & $gv 'SI_ProSqlServer' }
         $proDb = & $envOr 'SI_UPDATER_PRO_SQL_DATABASE'; if (-not $proDb) { $proDb = & $gv 'SI_ProSqlDatabase' }
-        $adminSid = ''
+        $adminSid = ''; $adminLogin = ''; $adminTid = ''; $adminPath = ''
         if ($proSrv) {
             try {
                 $srv = Invoke-SIRestJson -Rest $rest -Uri (Get-SIArmUri -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.Sql/servers/{2}' -f $sub, $rg, $proSrv.Split('.')[0]) -ApiVersion '2021-11-01') -AllowNotFound -What 'reading the database server'
-                if ($srv -and $srv.properties -and $srv.properties.PSObject.Properties['administrators'] -and $srv.properties.administrators) { $adminSid = [string]$srv.properties.administrators.sid }
+                if ($srv -and $srv.properties -and $srv.properties.PSObject.Properties['administrators'] -and $srv.properties.administrators) {
+                    $adminSid = [string]$srv.properties.administrators.sid; $adminLogin = [string]$srv.properties.administrators.login; $adminTid = [string]$srv.properties.administrators.tenantId
+                    $adminPath = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.Sql/servers/{2}/administrators/ActiveDirectory' -f $sub, $rg, $proSrv.Split('.')[0]
+                }
             } catch { }
         }
         if (-not $webAppId -and -not $engineAppId -and -not $adminSid) { return }
@@ -1794,9 +1799,10 @@ function Invoke-SIUpdateDisplayNames {
         $wi = (-not $Apply -or $DetectOnly -or -not $on)
         $record = @{}; $recordRead = $false
         if ($on -and $proSrv -and $proDb) { try { $record = ConvertFrom-SIDisplayNamesRecord -Value ([string](& $sql (Get-SIDisplayNamesRecordSql -Read) $null 'scalar')); $recordRead = $true } catch { $record = @{} } }
-        $plan = @(Get-SIDisplayNamePlan -Graph $graph -WebAppId $webAppId -EngineAppId $engineAppId -SqlAdminSid $adminSid -Done $record)
-        # off: only what it WOULD rename (and what is held); a read this identity may not make is said only when the switch is on
-        $shown = @('rename', 'held'); if ($on) { $shown += 'unchecked' }
+        $plan = @(Get-SIDisplayNamePlan -Graph $graph -WebAppId $webAppId -EngineAppId $engineAppId -SqlAdminSid $adminSid -SqlAdminLogin $adminLogin -Done $record)
+        # off: only what it WOULD rename (and what is held); a read this identity may not make is said only when the switch is on.
+        # framework NAMING (groups): the SQL admin group's standard name restored where an earlier update renamed it
+        $shown = @('rename', 'held', 'restore', 'restore-login'); if ($on) { $shown += 'unchecked' }
         $todo = @($plan | Where-Object { $shown -contains $_.Action })
         if (-not $todo.Count) { return }
         Step '12. DISPLAY NAMES'
@@ -1805,10 +1811,13 @@ function Invoke-SIUpdateDisplayNames {
         if (-not $wi -and $proSrv -and $proDb -and -not $recordRead) { $wi = $true; Info 'the record of earlier renames could not be read from the Pro database -- nothing is renamed in this run.' }
         # no Pro database = no record: the update could rename an object twice, so it only says what it would rename
         if (-not $wi -and -not ($proSrv -and $proDb)) { $wi = $true; Info 'this install has no Pro database to record renames in -- nothing is renamed by the update; an administrator renames with setup\Set-SIDisplayNames.ps1 -Apply.' }
-        $r = Invoke-SIDisplayNameRenames -Graph $graph -Plan $plan -Apply:(-not $wi)
-        foreach ($it in @($r.Items | Where-Object { $_.Action -ne 'rename' -and $shown -contains $_.Action })) { Info $it.Line }
+        # the SQL server's Entra admin login text follows the group's name: the same PUT (same sid) the identity-names step makes
+        $armCall = { param([string]$Method, [string]$Path, $Body) Invoke-SIRestJson -Rest $rest -Method $Method -Uri (Get-SIArmUri -Path $Path -ApiVersion '2021-11-01') -Body $Body -What 'the SQL server''s Entra admin' }
+        $setLogin = if ($adminPath) { { param([string]$Name) Set-SISqlAdminLoginText -Arm $armCall -AdminPath $adminPath -Sid $adminSid -TenantId $adminTid -Name $Name } } else { $null }
+        $r = Invoke-SIDisplayNameRenames -Graph $graph -Plan $plan -Apply:(-not $wi) -SetSqlAdminLogin $setLogin
+        foreach ($it in @($r.Items | Where-Object { $_.Action -notin 'rename', 'restore', 'restore-login' -and $shown -contains $_.Action })) { Info $it.Line }
         # a missing right is the customer's action (one plain line), not a warning of the update
-        foreach ($it in @($r.Items | Where-Object { $_.Action -eq 'rename' })) { if ($it.State -in 'failed', 'put-back-failed') { Warn $it.Line } else { Info $it.Line } }
+        foreach ($it in @($r.Items | Where-Object { $_.Action -in 'rename', 'restore', 'restore-login' })) { if ($it.State -in 'failed', 'put-back-failed') { Warn $it.Line } else { Info $it.Line } }
         if ($r.Renamed -gt 0 -and $proSrv -and $proDb) {
             try { $null = & $sql (Get-SIDisplayNamesRecordSql) @{ Value = (Merge-SIDisplayNamesRecord -Current $record -Done $r.Done); By = 'update' } 'nonquery' }
             catch { Warn ("display names: renamed, but the record could not be written ({0}) -- the next update reads the new names and leaves them." -f $_.Exception.Message) }
@@ -2062,6 +2071,24 @@ if ($plan.Count -eq 0) {
     exit 0
 }
 $toUpdate = @($plan | Where-Object { $_.Action -eq 'update' })
+# THE VERSION MARK (invardia-code-version): the release being rolled -- the build the updater names when it is a build of this
+# tree's VERSION, else that VERSION. Written on each job in the same PATCH as its image, and read back (Invoke-SIJobImageRoll)
+$codeVersion = $version
+$planned = if ($global:SI_UpdaterSelfMove -and $global:SI_UpdaterSelfMove.PSObject.Properties['Version']) { "$($global:SI_UpdaterSelfMove.Version)".Trim() } else { '' }
+if ($planned -match '^\d+(\.\d+){2,3}$' -and $planned.StartsWith($version + '.', [StringComparison]::Ordinal)) { $codeVersion = $planned }
+$codeBefore = @{}; $rawByName = @{}; foreach ($j in $jobsRaw) { $rawByName[[string]$j.name] = $j; $codeBefore[[string]$j.name] = Get-SIResourceTag -Resource $j -Name (Get-SIImageMarkNames).Code }
+# A job Invardia's shared image update moved onto Microsoft's newest base for THIS version runs this code already: it is current
+# (an update that is finished again never puts the older base back). Only when the registry says so (Get-SISharedImageState).
+if (-not $ImageOnly -and @($toUpdate | Where-Object { [string]$_.PreviousImage -match '/si-orchestrator@sha256:' }).Count) {
+    $siCache = @{}
+    $baseCheck = if (Get-Command -Name Get-SIUpdaterSignedBaseCheck -ErrorAction SilentlyContinue) { Get-SIUpdaterSignedBaseCheck } else { $null }
+    $kept = @(foreach ($u in $toUpdate) {
+        if ([string]$u.PreviousImage -notmatch '/si-orchestrator@sha256:') { continue }
+        $st = Get-SISharedImageState -Resource $rawByName[[string]$u.Name] -LoginServer $acr.LoginServer -Repo 'si-orchestrator' -CodeVersion $codeVersion -Rest $rest -BaseCheck $baseCheck -Cache $siCache
+        if ($st.Ok) { [string]$u.Name }
+    })
+    if ($kept.Count) { $toUpdate = @($toUpdate | Where-Object { $kept -notcontains [string]$_.Name }); Info ("{0} job(s) run {1} on the newer Microsoft base the security image update put in -- kept: {2}" -f $kept.Count, $codeVersion, ($kept -join ', ')) }
+}
 # SEC-LANE-1 -ImageOnly: a job that already runs this tree's image pinned by its digest (<image>@sha256:...) is current
 if ($ImageOnly) { $toUpdate = @($toUpdate | Where-Object { -not ([string]$_.PreviousImage).ToLowerInvariant().StartsWith($newImage.ToLowerInvariant() + '@sha256:') }) }
 foreach ($p in $plan) { Info ("{0,-40} {1}  ({2})" -f $p.Name, $(if ($ImageOnly -and $p.Action -eq 'update' -and -not @($toUpdate | Where-Object { $_.Name -eq $p.Name }).Count) { 'current' } else { $p.Action }), $p.PreviousImage) }
@@ -2174,7 +2201,7 @@ if ($ImageOnly) {
     $newImage = '{0}@{1}' -f $newImage, $dg
     Info ("image-only update: every engine job is pointed at {0}" -f ($newImage -split '/')[-1])
 }
-$targets = @($toUpdate | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Image = $newImage } })
+$targets = @($toUpdate | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Image = $newImage; CodeVersion = $codeVersion } })
 $results = @(Invoke-SIJobImageRoll -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Targets $targets -Jobs $jobsRaw -RepoPrefix $repoPrefix -Log $rollLog)
 Step '4. VERIFY'
 foreach ($r in $results) { if ($r.Ok) { Info ("{0} verified: {1}; nothing else changed" -f $r.Name, $tag) } else { Warn ("{0}: {1}" -f $r.Name, $r.Error) } }
@@ -2208,7 +2235,7 @@ if ($failed.Count) {
     $back = New-Object System.Collections.Generic.List[object]
     foreach ($r in @(Get-SIContainerRollbackPlan -Updated $updated -NewImage $newImage -Current $nowImages)) {
         if ($r.Action -eq 'skip') { Info ("{0} now runs {1} (changed by someone else since) -- left as it is" -f $r.Name, $r.Now); continue }
-        $back.Add([pscustomobject]@{ Name = $r.Name; Image = $r.Image })
+        $back.Add([pscustomobject]@{ Name = $r.Name; Image = $r.Image; CodeVersion = [string]$codeBefore[[string]$r.Name] })
     }
     if ($back.Count) {
         foreach ($r in @(Invoke-SIJobImageRoll -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Targets $back.ToArray() -Jobs $nowList -RepoPrefix $repoPrefix -Log $rollLog)) {

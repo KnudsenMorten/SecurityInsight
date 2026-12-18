@@ -1947,8 +1947,11 @@ function Get-SIIdentityMoveSqlAdminGroupNames {
     <# PURE. Which SecurityInsight SQL admin group this is (by either of its names or its mailNickname) and its standard name:
        @{ Ours; Edition pro | community; Standard; Nick }. A group of the customer's own: Ours $false. #>
     param([AllowEmptyString()][string]$DisplayName = '', [AllowEmptyString()][string]$MailNickname = '')
-    $c = @{ Edition = 'community'; Standard = 'grp-si-community-sql-admins'; Nick = 'grpsicommunitysqladmins'; Names = @('grp-si-community-sql-admins', 'SecurityInsight Community SQL admins') }
-    $p = @{ Edition = 'pro'; Standard = 'grp-si-sql-admins'; Nick = 'grpsisqladmins'; Names = @('grp-si-sql-admins', 'SecurityInsight SQL admins') }
+    $c = @{ Edition = 'community'; Standard = 'grp-si-community-sql-admins'; Nick = 'grpsicommunitysqladmins'; Names = @('grp-si-community-sql-admins') }
+    # framework NAMING (groups): "SecurityInsight SQL admins" / "SecurityInsight Community SQL admins" are SecurityInsight's only
+    # with its mailNickname -- a group of that
+    # name without it is the customer's own and is never renamed
+    $p = @{ Edition = 'pro'; Standard = 'grp-si-sql-admins'; Nick = 'grpsisqladmins'; Names = @('grp-si-sql-admins') }
     foreach ($x in $c, $p) {
         if ($x.Names -ccontains "$DisplayName".Trim() -or "$MailNickname".Trim() -ceq $x.Nick) { return [pscustomobject]@{ Ours = $true; Edition = $x.Edition; Standard = $x.Standard; Nick = $x.Nick } }
     }

@@ -373,6 +373,8 @@ if ($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase -and $guardJob -and $
         $startRequest = Invoke-SIJobStartRequestIsolated -GuardPath $startRequestGuard -Job ([string]$guardJob) -Execution ([string]$guardExec)
         if ($startRequest.Line) { Write-Host $startRequest.Line }
     } catch { Write-Warning ('[start-request] the start request could not be read ({0}) -- the run goes on as configured' -f $_.Exception.Message) }
+    # #1696: a person's start whose options could not be read ends here, before anything runs (the line above says why)
+    if ($startRequest['Stop']) { exit 1 }
 }
 function Undo-SIStartRequestClaim {
     if ($script:startRequest.Claimed) { $null = Invoke-SIJobStartRequestIsolated -GuardPath $script:startRequestGuard -RequestId $script:startRequest.RequestId -Execution ([string]$script:guardExec) }
@@ -452,6 +454,11 @@ if ($guardJob -and $guardExec -and $guardSub -and $guardRg -and (Get-OptionalEnv
             # #277: mailed and reported (once a day while it keeps happening)
             if (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) { $null = Send-SIGuardEvent -GuardId 'job.execution.previous-running' -Outcome 'skipped' -Engine $engine -Subject $guardJob -RunId $guardExec -Detail ('{0} was started while its previous run ({1}, started {2}) was still running, so this run did nothing.' -f $guardJob, $guardOther.name, $guardOther.properties.startTime) }
         } catch { }
+        # SUPPORT-CHANGE-SIGNED-1: for the support grant job a skipped start is never Succeeded (Invardia reads that as granted);
+        # its request stays on the queue for the execution that runs (Get-SIContainerGuardSkipExit)
+        $gse = Get-SIContainerGuardSkipExit -Engine $engine
+        if ($gse.Line) { Write-Host $gse.Line }
+        if ($gse.Exit -ne 0) { exit $gse.Exit }
         exit 0
     }
 }
@@ -479,15 +486,15 @@ if ((Test-Path -LiteralPath $proSettingsModule) -and $global:SI_ProSqlServer -an
         if (@($global:SI_ProSettingsSkipped).Count) { Write-Host ('[pro-settings] not applied here (container-owned): {0}' -f (@($global:SI_ProSettingsSkipped) -join ', ')) }
     } catch {
         Write-Host ('[pro-settings] {0}' -f $_.Exception.Message) -ForegroundColor Red
-        Publish-SILauncherTranscript -Engine $engine -Context (New-SIRunLogStorageContext) | Out-Null
-        # #1063: a flow wake-up during a run that only does the housekeeping never fails on it -- the next one tries again
-        if ($flowHousekeepingOnly) { Write-Host '[flow] the housekeeping is not done in this wake-up (the settings could not be loaded) -- the next wake-up tries again.'; exit 0 }
-        # UPLINK-FIX (customer G 2026-10-07): the install is not finished (the jobs exist before the identity's database
-        # user) -- nothing ran, a warning was recorded; the execution is not a failure
-        if ($global:SI_ProSettingsInstallPending) { Write-Host '[pro-settings] the install is not finished yet -- this run did nothing; the next one after the install runs normally.'; exit 0 }
-        # asset tagging's own identity has no Pro database user (installs before the fix): a warning, never a failed run
-        if ($global:SI_ProSettingsTaggingNoAccess) { Write-Host '[pro-settings] asset tagging cannot read its settings yet -- this run did nothing; the run record above says how to give its identity read access (once, as the SQL server''s Entra admin).'; exit 0 }
-        exit 1
+        # SUPPORT-CHANGE-SIGNED-1: the support grant job needs no settings -- it goes on and answers the request on its queue
+        # itself (a refusal ends non-zero), so a request is never left there to open later with nobody waiting for it
+        $sfa = Get-SIContainerSettingsFailureAction -Engine $engine -HousekeepingOnly:([bool]$flowHousekeepingOnly) -InstallPending:([bool]$global:SI_ProSettingsInstallPending) -TaggingNoAccess:([bool]$global:SI_ProSettingsTaggingNoAccess)
+        if ($sfa.Action -eq 'continue') { Write-Host $sfa.Line }
+        else {
+            Publish-SILauncherTranscript -Engine $engine -Context (New-SIRunLogStorageContext) | Out-Null
+            if ($sfa.Line) { Write-Host $sfa.Line }
+            exit $sfa.Exit
+        }
     }
 } else {
     # No settings database: the install's customisation files (CMDB.csv, enrichment rules, schema overlays, decision

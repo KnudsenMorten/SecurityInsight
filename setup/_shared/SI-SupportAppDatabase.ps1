@@ -23,14 +23,11 @@
     to, and it closes by itself. The Support app is NEVER made a member of the SQL admin group and NEVER put in db_owner
     by an install, an update, a repair or the private-network move.
 
-    THE STANDING-ADMIN FUNCTIONS of earlier releases (Get-SISupportAppDatabaseAccessSql = db_owner, Set-SISupportAppGroupMember
-    = the SQL admin group, Invoke-SISupportAppDatabaseAccess -Apply, Invoke-SISupportAppDatabaseEnsure -Apply) stay ONLY for
-    the two deliberate ways back: setup\Remove-SISupportStandingAccess.ps1 -Rollback (puts back what its record says) and
-    -LegacyStandingAccess (OFF; only on Invardia's word: setup\Grant-SISupportAccess.ps1, setup\Grant-SISupportAppDatabase.ps1).
-    Without -LegacyStandingAccess each of them REFUSES to write (said, nothing changed). A source scan test holds every
-    other path to that (tests\pester\SIv3-SupportStandingGuards.Tests.ps1).
-    This SUPERSEDES framework section 4.1b's "both parts, permanently, never removed" (owner 2026-10-18), which SECAUDIT-1a
-    replaced. The generic add of a managed identity to the SQL admin group (id-si-sql, id-si-dbinit) is
+    THE STANDING-ADMIN FUNCTIONS of earlier releases (db_owner for its user, the SQL admin group, "ensure both") are GONE since
+    3.1.99 (framework SQLADMIN-SUPPORT-NEVER-1: never a member, on nobody's word), with Grant-SISupportAccess
+    -LegacyStandingAccess and Remove-SISupportStandingAccess -Rollback. A source scan test holds every path to that
+    (tests\pester\SIv3-SupportStandingGuards.Tests.ps1).
+    The generic add of a managed identity to the SQL admin group (id-si-sql, id-si-dbinit) is
     Set-SISqlAdminGroupMember -- never called for the Support app.
 
     The UPDATE never adds anything for the Support app; it only takes the standing db_owner of an earlier release off where
@@ -53,12 +50,6 @@
 # ======================================================================================================================
 # THE STANDING ACCESS EVERY PATH GIVES (SECAUDIT-1a): its own user in the read-only role si_support_read -- nothing more.
 # ======================================================================================================================
-
-function Get-SISupportStandingRefusalText {
-    <# PURE. The one sentence a refused standing grant says (SECAUDIT-1a, #1374). -What: what would have been given. #>
-    param([string]$What = 'standing admin (db_owner, the SQL admin group)')
-    ('refused: {0} is not given to the Invardia Support app -- it holds only its read-only database user (si_support_read); admin comes only just in time, through the signed support grant procedures (max 8 h, at the consented level). Only -LegacyStandingAccess (on Invardia''s word) or setup\Remove-SISupportStandingAccess.ps1 -Rollback puts standing admin back' -f $What)
-}
 
 function Get-SISupportAppReadOnlyAccessSql {
     <# PURE, SELF-CONTAINED (the support SQL job carries it word for word). The statements that give the Support app its
@@ -148,28 +139,6 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + CASE WHEN
     }
 }
 
-# ======================================================================================================================
-# STANDING ADMIN OF EARLIER RELEASES -- ONLY for -LegacyStandingAccess (on Invardia's word). Every write below REFUSES
-# without it. (setup\Remove-SISupportStandingAccess.ps1 -Rollback writes its own statements from its record.)
-# ======================================================================================================================
-
-function Get-SISupportAppDatabaseAccessSql {
-    <# PURE. The statements that give the Support app its own database user (by SID -- no directory lookup, no FROM
-       EXTERNAL PROVIDER; an existing user with that SID is reused whatever its name) and db_owner. Safe to repeat: each
-       statement runs only when its result is not there. It only ADDS. Ends with the same scalar as the check. #>
-    param([Parameter(Mandatory)][string]$UserName, [Parameter(Mandatory)][string]$ClientId)
-    $sid = ConvertTo-SISqlSidFromClientId -ClientId $ClientId
-    $n = $UserName.Replace(']', ']]'); $q = $UserName.Replace("'", "''")
-    @"
-DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = $sid AND principal_id > 4);
-IF @n IS NULL BEGIN CREATE USER [$n] WITH SID = $sid, TYPE = E; SET @n = N'$q'; END
-IF NOT EXISTS (SELECT 1 FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id
-               JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE r.name = N'db_owner' AND u.sid = $sid AND u.principal_id > 4)
-BEGIN DECLARE @s nvarchar(400) = N'ALTER ROLE db_owner ADD MEMBER ' + QUOTENAME(@n); EXEC (@s); END
-$(Get-SISupportAppDatabaseCheckSql -ClientId $ClientId)
-"@
-}
-
 function Get-SISupportAppWhoAmISql {
     <# PURE. READS ONLY. Who this connection is in the database, and whether it has the owner role: '<user>|1' or '<user>|0'. #>
     "SELECT USER_NAME() + N'|' + CAST(ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) AS nvarchar(4))"
@@ -213,21 +182,6 @@ function Get-SISupportAppRightHint {
     ' -- making a database user and adding it to a database role needs the database owner role (or membership of the server''s admin group), which this identity does not hold'
 }
 
-function Set-SISupportAppGroupMember {
-    <#
-        STANDING ADMIN (earlier releases) -- the Support app's service principal as a member of the database server's admin
-        group. ONLY with -LegacyStandingAccess (OFF; on Invardia's word); without it -Apply is REFUSED (State 'refused',
-        nothing changed) and a plan only READS. A managed identity of the install (id-si-sql, id-si-dbinit) is added with
-        Set-SISqlAdminGroupMember, never through this function. Returns Set-SISqlAdminGroupMember's @{ State; Detail }.
-    #>
-    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$GroupId, [Parameter(Mandatory)][string]$ServicePrincipalId,
-          [switch]$Apply, [switch]$LegacyStandingAccess, [scriptblock]$Sleep, [int[]]$Waits = @(5, 10, 15, 30), [int]$LimitSeconds = 300, [scriptblock]$Print)
-    if ($Apply -and -not $LegacyStandingAccess) {
-        return [pscustomobject]@{ State = 'refused'; Detail = (Get-SISupportStandingRefusalText -What 'membership of the SQL admin group') }
-    }
-    Set-SISqlAdminGroupMember -Graph $Graph -GroupId $GroupId -ServicePrincipalId $ServicePrincipalId -Apply:$Apply -Sleep $Sleep -Waits $Waits -LimitSeconds $LimitSeconds -Print $Print
-}
-
 function Set-SISqlAdminGroupMember {
     <#
         A service principal (an install's OWN managed identity: id-si-sql, id-si-dbinit -- never the Invardia Support app,
@@ -260,236 +214,3 @@ function Set-SISqlAdminGroupMember {
     }
 }
 
-function Invoke-SISupportAppDatabaseAccess {
-    <#
-        STANDING ADMIN (earlier releases): the Support app's own database user with db_owner, in each of -Databases. READ
-        FIRST: a database that already has it gets no statement at all. -Apply writes ONLY with -LegacyStandingAccess (OFF;
-        on Invardia's word) -- without it every database answers 'refused' and NO statement is sent. It only adds. Never throws.
-        Returns one @{ Database; State; User; Detail } per database:
-          present   it was there                      granted   made now, and read back
-          missing   not there (-Apply not given, or made but not there when read back)
-          failed    the statements were refused ("its own database user could not be made: ...")
-          unchecked the database could not be read, or hides its users from this connection ("could not be checked: ...")
-          refused   -Apply without -LegacyStandingAccess (SECAUDIT-1a): nothing sent
-    #>
-    param([Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][string[]]$Databases, [Parameter(Mandatory)][string]$ClientId,
-          [string]$UserName, [switch]$Apply, [switch]$LegacyStandingAccess, [scriptblock]$Retry)
-    $null = [guid]$ClientId
-    if (-not $UserName) { $UserName = 'invardia-support-app' }
-    if ($Apply -and -not $LegacyStandingAccess) {
-        $why = Get-SISupportStandingRefusalText -What 'db_owner'
-        foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) { [pscustomobject]@{ Database = $db; State = 'refused'; User = ''; Detail = $why } }
-        return
-    }
-    $check = Get-SISupportAppDatabaseCheckSql -ClientId $ClientId
-    foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) {
-        $row = { param($s, $u, $d) [pscustomobject]@{ Database = $db; State = $s; User = [string]$u; Detail = [string]$d } }
-        $have = $null; $readWhy = ''
-        try { $have = ConvertFrom-SISupportAppDatabaseAnswer ([string](& $Sql $db $check)) }
-        catch {
-            $readWhy = [string]$_.Exception.Message
-            # a sign-in that was refused a moment after this run changed the group is tried once more, waiting (-Retry)
-            if ($Retry) { try { $have = ConvertFrom-SISupportAppDatabaseAnswer ([string](& $Retry $db $check)); $readWhy = '' } catch { $readWhy = [string]$_.Exception.Message } }
-        }
-        if ($readWhy) { & $row 'unchecked' '' ('could not be checked: {0}' -f $readWhy); continue }
-        if ($have.User -and $have.Owner) { & $row 'present' $have.User 'its own database user is there, with the owner role'; continue }
-        if (-not $Apply) {
-            if ($have.Hidden) { & $row 'unchecked' '' 'could not be checked: this connection cannot see the database''s users (no VIEW DEFINITION)'; continue }
-            & $row 'missing' $have.User $(if ($have.User) { 'its own database user is there, but without the owner role' } else { 'it has no database user of its own' })
-            continue
-        }
-        try {
-            $now = ConvertFrom-SISupportAppDatabaseAnswer ([string](& $Sql $db (Get-SISupportAppDatabaseAccessSql -UserName $UserName -ClientId $ClientId)))
-            if ($now.User -and $now.Owner) { & $row 'granted' $now.User 'its own database user was made with the owner role, and read back' }
-            elseif ($now.Hidden) { & $row 'unchecked' '' 'could not be checked: the statements ran, but this connection cannot see the database''s users to read it back' }
-            else { & $row 'missing' $now.User 'the statements ran, but its own database user with the owner role is not there when read back' }
-        } catch { & $row 'failed' '' ('its own database user could not be made: {0}{1}' -f $_.Exception.Message, (Get-SISupportAppRightHint -Message $_.Exception.Message -Kind database)) }
-    }
-}
-
-function Get-SISupportAppAdminGroupRefusal {
-    <# PURE. '' when -Group (Find-SISqlAdminGroup's Group: IsAssignableToRole, SecurityEnabled) may be used as the database
-       server's admin group, else why not. $null = '' (nothing found is not a refusal). #>
-    param([AllowNull()]$Group)
-    if ($null -eq $Group) { return '' }
-    $why = @()
-    if (-not [bool]$Group.IsAssignableToRole) { $why += 'it is not role-assignable' }
-    if (-not [bool]$Group.SecurityEnabled) { $why += 'it is not a security group' }
-    if (-not $why.Count) { return '' }
-    ('{0} -- the admin group setup makes is a role-assignable security group (setup\Set-SISqlAdminGroup.ps1 makes or fixes it)' -f ($why -join ' and '))
-}
-
-function Invoke-SISupportAppDatabaseEnsure {
-    <#
-        STANDING ADMIN OF EARLIER RELEASES (section 4.1b, superseded by SECAUDIT-1a) -- ONLY with -LegacyStandingAccess
-        (OFF; on Invardia's word). -Apply WITHOUT it is REFUSED before anything is read or written: Refused = the reason,
-        Ok = $false, nothing changed. The plan (no -Apply) still reads and says what the earlier model would do.
-        With -LegacyStandingAccess -- added where missing, read back, never removed. In order:
-          1. READ: the Support app's service principal, the server's administrator (and the kind the server records it
-             as) and the admin group -- the group the server names, else the group by any of its names (-GroupName);
-          2. (a) THE SUPPORT APP IS A MEMBER of the admin group: added when it is not (-Apply), read back;
-          3. THE SERVER'S ADMINISTRATOR IS THAT GROUP, RECORDED AS A GROUP. When the server names the group under another
-             kind, or the Support app itself is still the administrator (a hand-back that failed), a run that was given
-             -SetAdmin puts the group there as a group (-Apply) and READS IT BACK. Any other administrator (a person,
-             another application) is never replaced here: the run says so, with the command;
-          4. (b) ITS OWN DATABASE USER with db_owner in each database (Invoke-SISupportAppDatabaseAccess, -Apply): made
-             where it is not there, read back;
-          5. the client id is recorded in -RecordDatabase;
-          6. THE PROOF, where it can be made: a run signed in as the Support app signs in to each database again and says
-             who it is there (dbo through the group, or its own user -- either with the owner role). Otherwise "not proven".
-        Without -Apply nothing is written and NO database connection is opened (the plan).
-        Seams:  -GetAdmin { } -> @{ Sid; Login; PrincipalType } / $null (none set); throws when the server cannot be read
-                -SetAdmin { param([string]$Name, [string]$Sid, [string]$Type) }   throws when it does not change
-                -Sql      { param([string]$Database, [string]$Query, [bool]$NoWait) } -> one scalar
-                -Say      { param([string]$State, [string]$Text) }
-        Never throws. Returns @{ Ok; Applied; ServicePrincipal; Group; Admin; Member; Databases; GroupOk; DbUserOk; Added;
-          Proof; Problems }.  Member / Admin = @{ State; Detail }; Databases = Invoke-SISupportAppDatabaseAccess's rows;
-          GroupOk = (a) read back; DbUserOk = (b) read back in every database; Added = what this run added
-          ('group', '<database>'); Ok = GroupOk and DbUserOk.
-    #>
-    param([Parameter(Mandatory)][string]$ClientId, [Parameter(Mandatory)][string[]]$Databases, [string]$RecordDatabase,
-          [Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][scriptblock]$GetAdmin, [scriptblock]$SetAdmin,
-          [string]$CallerAppId, [string]$GroupName = 'grp-si-sql-admins', [switch]$Apply, [switch]$LegacyStandingAccess, [scriptblock]$Sleep, [scriptblock]$Say, [string]$By = 'setup',
-          # how long a run signed in as the Support app waits for a database to let it in through the group, after THIS
-          # run added the member or changed the administrator (seconds, one try after each)
-          [int[]]$GroupWaits = @(30, 60))
-    $null = [guid]$ClientId
-    $problems = New-Object System.Collections.Generic.List[string]
-    $tell = { param($s, $t) if ($Say) { try { & $Say ([string]$s) ([string]$t) } catch { } } }
-    $prop = { param($o, $k) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($o.PSObject.Properties[$k]) { $o.$k } else { $null } }
-    $st = { param($s, $d) [pscustomobject]@{ State = [string]$s; Detail = [string]$d } }
-    $nap = { param($n) if ($Sleep) { & $Sleep $n } else { Start-Sleep -Seconds $n } }
-    $out = [ordered]@{ Ok = $false; Applied = [bool]$Apply; ServicePrincipal = $null; Group = $null; Admin = $null; Member = $null; Databases = @()
-                       GroupOk = $false; DbUserOk = $false; Added = @(); Proof = ''; Problems = @(); Refused = '' }
-    # SECAUDIT-1a (#1374): no standing admin without -LegacyStandingAccess -- refused before anything is read or written
-    if ($Apply -and -not $LegacyStandingAccess) {
-        $out.Applied = $false; $out.Refused = Get-SISupportStandingRefusalText
-        $out.Problems = @($out.Refused); & $tell 'refused' $out.Refused
-        return [pscustomobject]$out
-    }
-    $added = New-Object System.Collections.Generic.List[string]
-    $dbs = @($Databases | Where-Object { $_ } | Select-Object -Unique)
-    $callerIsSupportApp = [bool](([string]$CallerAppId).Trim() -and ($CallerAppId -ieq $ClientId))
-
-    # ---- 1. read: the application, the server's administrator, the admin group ----
-    $sp = $null; $spWhy = ''
-    try { $sp = Get-SISupportAppServicePrincipal -Graph $Graph -ClientId $ClientId; if (-not $sp) { $problems.Add(('the tenant has no service principal for the application {0} -- the customer creates the Invardia Support app first' -f $ClientId)) } }
-    catch { $spWhy = [string]$_.Exception.Message; $problems.Add(('the Support app''s service principal could not be checked: {0}' -f $spWhy)) }
-    $out.ServicePrincipal = $sp
-    if ($sp) { & $tell 'present' ('the Support app in this tenant: "{0}" (client id {1})' -f $sp.DisplayName, $ClientId) }
-    $admin = $null; $adminRead = $false; $adminWhy = ''
-    try { $admin = & $GetAdmin; $adminRead = $true } catch { $adminWhy = [string]$_.Exception.Message }
-    $adminSid = [string](& $prop $admin 'Sid'); $adminLogin = [string](& $prop $admin 'Login'); $adminKind = [string](& $prop $admin 'PrincipalType')
-    $group = $null; $adminIsTheGroup = $false
-    if ($adminSid) {
-        try {
-            $g = & $Graph 'GET' ("https://graph.microsoft.com/v1.0/groups/${adminSid}?`$select=id,displayName") $null
-            if ($g -and [string](& $prop $g 'id')) { $group = [pscustomobject]@{ Id = [string](& $prop $g 'id'); DisplayName = [string](& $prop $g 'displayName') }; $adminIsTheGroup = $true }
-        } catch { }
-    }
-    if (-not $group) {
-        # the administrator is not a group at this moment (an application, a person): the admin group by ANY of its names
-        # (CR5 #655: grp-si-sql-admins, "SecurityInsight SQL admins" after the rename, its mailNickname -- SI-DisplayNames.ps1)
-        try {
-            if (-not (Get-Command -Name Find-SISqlAdminGroup -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-DisplayNames.ps1')) }
-            $fg = Find-SISqlAdminGroup -Graph $Graph -GroupName $GroupName
-            # a group found BY NAME is taken only when it is the kind setup makes (as setup\Set-SISqlAdminGroup.ps1 refuses
-            # any other): role-assignable (only a Privileged Role Administrator can create one or change its members) and
-            # a security group. Any user who can create groups could make a plain group with the same name.
-            $rgWhy = Get-SISupportAppAdminGroupRefusal -Group $fg.Group
-            if ($fg.Group -and -not $rgWhy) { $group = [pscustomobject]@{ Id = [string]$fg.Group.Id; DisplayName = [string]$fg.Group.DisplayName } }
-            elseif ($fg.Group) { $problems.Add(('the group {0} found by its name is not used as the admin group: {1}' -f [string]$fg.Group.DisplayName, $rgWhy)) }
-        } catch { $problems.Add(('the admin group could not be checked: {0}' -f $_.Exception.Message)) }
-    }
-    $out.Group = $group
-    if ($adminRead) { & $tell 'present' ('the database server''s administrator: {0}{1}' -f $(if ($adminLogin) { $adminLogin } else { '(none)' }), $(if ($adminKind) { ' (recorded as ' + $adminKind + ')' } else { '' })) }
-
-    # ---- 2. (a) a member of the admin group -- before the administrator is touched, so nobody is ever shut out ----
-    if ($sp -and $group) { $out.Member = Set-SISupportAppGroupMember -Graph $Graph -GroupId $group.Id -ServicePrincipalId $sp.Id -Apply:$Apply -LegacyStandingAccess:$LegacyStandingAccess -Sleep $Sleep }
-    elseif (-not $group) { $out.Member = & $st 'unchecked' ('could not be checked: the admin group was not found (the server''s administrator is not a group and no single group is named {0})' -f $GroupName) }
-    elseif ($spWhy) { $out.Member = & $st 'unchecked' ('could not be checked: the Support app''s service principal could not be read ({0})' -f $spWhy) }
-    else { $out.Member = & $st 'failed' 'the tenant has no service principal for the Support app to add' }
-    & $tell $out.Member.State ('(a) member of the admin group{0}: {1}' -f $(if ($group) { ' ' + $group.DisplayName } else { '' }), $out.Member.Detail)
-    $out.GroupOk = [bool]($out.Member.State -in 'present', 'added')
-    if ($out.Member.State -eq 'added') { $added.Add('group') }
-
-    # ---- 3. the server's administrator is that group, recorded as a group ----
-    $changed = ($out.Member.State -eq 'added')
-    if (-not $adminRead) { $out.Admin = & $st 'unchecked' ('could not be checked: the database server''s administrator could not be read ({0})' -f $adminWhy) }
-    elseif (-not $group) { $out.Admin = & $st 'not' ('the server''s administrator is {0}, and the admin group was not found' -f $(if ($adminLogin) { $adminLogin } else { 'not set' })) }
-    elseif ($adminIsTheGroup -and $adminKind -ieq 'Group') { $out.Admin = & $st 'present' ('the admin group {0}, recorded as a group' -f $group.DisplayName) }
-    else {
-        # what is wrong, and whether THIS run may put it right: only a group the server names under another kind, or the
-        # Support app itself still being the administrator. A person or another application is never replaced here --
-        # setup\Set-SISqlAdminGroup.ps1 does that, and keeps that administrator as a member of the group.
-        $what = $(if ($adminIsTheGroup) { 'the server names the admin group {0} as "{1}", not as a group' -f $group.DisplayName, $(if ($adminKind) { $adminKind } else { 'no kind' }) }
-                  elseif (-not $adminSid) { 'the server has no Entra administrator' }
-                  else { 'the server''s administrator is {0}{1}, not the admin group {2}' -f $adminLogin, $(if ($adminKind) { ' (' + $adminKind + ')' } else { '' }), $group.DisplayName })
-        $mayFix = $adminIsTheGroup -or ($adminSid -and ($adminSid -ieq $ClientId) -and $out.GroupOk)
-        if (-not $mayFix) { $out.Admin = & $st 'not' ($what + ' -- make the group the administrator with setup\Set-SISqlAdminGroup.ps1 (it keeps today''s administrator as a member), then run this again') }
-        elseif (-not $Apply) { $out.Admin = & $st 'planned' ($what + ' -- the group would be made the administrator, as a group') }
-        elseif (-not $SetAdmin) { $out.Admin = & $st 'not' ($what + ' -- this run cannot change the database server''s administrator') }
-        else {
-            try {
-                & $SetAdmin $group.DisplayName $group.Id 'Group'
-                $back = & $GetAdmin   # READ BACK from the server, not taken from the request
-                if ([string](& $prop $back 'Sid') -ieq $group.Id -and [string](& $prop $back 'PrincipalType') -ieq 'Group') {
-                    $out.Admin = & $st 'set' ('the admin group {0} was made the administrator as a group ({1}), and read back' -f $group.DisplayName, $what); $changed = $true
-                } else { $out.Admin = & $st 'not' ('the group was sent as the administrator, but the server shows {0} as {1} when read back' -f [string](& $prop $back 'Login'), [string](& $prop $back 'PrincipalType')) }
-            } catch { $out.Admin = & $st 'not' ($what + (' -- and it could not be changed: {0}' -f $_.Exception.Message)) }
-        }
-    }
-    & $tell $out.Admin.State ('the database server''s administrator is the admin group, as a group: {0}' -f $out.Admin.Detail)
-
-    # ---- 4. (b) its own database user with db_owner, in every product database ----
-    $name = $(if ($sp -and $sp.DisplayName) { $sp.DisplayName } else { 'invardia-support-app' })
-    if (-not $Apply) {
-        $out.Databases = @($dbs | ForEach-Object { [pscustomobject]@{ Database = $_; State = 'planned'; User = $name; Detail = 'its own database user with the owner role would be made if it is not there (the plan opens no database connection)' } })
-        foreach ($d in $out.Databases) { & $tell 'planned' ('(b) {0}: {1}' -f $d.Database, $d.Detail) }
-        $out.Proof = 'not proven: the plan opens no database connection'
-        $out.Problems = $problems.ToArray()
-        return [pscustomobject]$out
-    }
-    $__siSupSqlSeam = $Sql; $__siSupNap = $nap; $__siSupWaits = $GroupWaits
-    $quick = { param([string]$Database, [string]$Query) & $__siSupSqlSeam $Database $Query $true }
-    $slow  = { param([string]$Database, [string]$Query) & $__siSupSqlSeam $Database $Query $false }
-    # a run signed in AS the Support app, that changed the group / administrator a moment ago: the database may let it in
-    # only after some minutes (bounded waits); any other run is retried once the slow way (a new token, the server's waits)
-    $retry = $(if ($callerIsSupportApp -and $changed) {
-        { param([string]$Database, [string]$Query) $last = $null
-          foreach ($w in @($__siSupWaits)) { & $__siSupNap $w; try { return (& $__siSupSqlSeam $Database $Query $false) } catch { $last = $_ } }
-          throw $last }
-    } else { $slow })
-    $res = @(Invoke-SISupportAppDatabaseAccess -Sql $quick -Retry $retry -Databases $dbs -ClientId $ClientId -UserName $name -Apply -LegacyStandingAccess:$LegacyStandingAccess)
-    $out.Databases = $res
-    foreach ($d in $res) { & $tell $d.State ('(b) {0}: {1}' -f $d.Database, $d.Detail); if ($d.State -eq 'granted') { $added.Add([string]$d.Database) } }
-    $out.DbUserOk = [bool]($dbs.Count -gt 0 -and @($res | Where-Object { $_.State -in 'present', 'granted' }).Count -eq $dbs.Count)
-    $out.Added = $added.ToArray()
-    $out.Ok = [bool]($out.GroupOk -and $out.DbUserOk)
-
-    # ---- 5. the record (written only when it is missing or names another application) ----
-    if ($RecordDatabase) {
-        try { $null = & $quick $RecordDatabase (Get-SISupportAppRecordSql -ClientId $ClientId -By $By) }
-        catch { & $tell 'note' ('the Support app''s client id could not be recorded in {0} ({1})' -f $RecordDatabase, $_.Exception.Message) }
-    }
-
-    # ---- 6. the proof ----
-    if (-not $callerIsSupportApp) {
-        $out.Proof = 'not proven: this run is not signed in as the Support app, so it cannot sign in to the databases as it' +
-            $(if ($out.Ok) { '; its membership of the admin group and its own database user in each database were read back' } else { '' })
-    } else {
-        $said = New-Object System.Collections.Generic.List[string]; $all = $true
-        $who = Get-SISupportAppWhoAmISql
-        foreach ($db in $dbs) {
-            try {
-                $p = ConvertFrom-SISupportAppDatabaseAnswer ([string](& $slow $db $who))
-                if ($p.User -and $p.Owner) { $said.Add(('{0}: signed in as {1}, with the owner role' -f $db, (Get-SISupportAppSignedInName $p.User))) }
-                else { $all = $false; $said.Add(('{0}: signed in as {1}, WITHOUT the owner role' -f $db, (Get-SISupportAppSignedInName $p.User))) }
-            } catch { $all = $false; $said.Add(('{0}: could not be checked: {1}' -f $db, $_.Exception.Message)) }
-        }
-        $out.Proof = $(if ($all -and $dbs.Count) { 'proven: ' } else { 'not proven: ' }) + ($said.ToArray() -join '; ')
-    }
-    & $tell $(if ($out.Proof -like 'proven:*') { 'proven' } else { 'note' }) ('a database sign-in as the Support app -- {0}' -f $out.Proof)
-    $out.Problems = $problems.ToArray()
-    [pscustomobject]$out
-}

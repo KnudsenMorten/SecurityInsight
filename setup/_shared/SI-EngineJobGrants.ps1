@@ -27,6 +27,12 @@ $script:SIEngineJobGrants = [ordered]@{
     JobsApi  = '2025-01-01'
     Row      = 'EngineJobGrants'
     OwnJob   = 'caj-si-flow'                            # every container install has it; it runs as the engine identity
+    # built-in roles that let their holder change Container Apps jobs (Get-SIEngineJobRgRightState; any other role: its definition is read)
+    JobRoles = [ordered]@{ '4e3d2b60-56ae-4dc6-a233-09c8e5a82e68' = 'Container Apps Jobs Contributor'; 'b24988ac-6180-42a0-ab88-20f7382dd24c' = 'Contributor'; '8e3af657-a8ff-443c-a75c-2fe8c4bcb635' = 'Owner' }
+    # built-in roles that do not, by their id (no definition is read for them): Reader, the storage data roles the engine holds, and
+    # (the last two) Monitoring Contributor and Monitoring Metrics Publisher, which the engine holds on the resource group
+    NoJobRoles = @('acdd72a7-3385-48ef-bd42-f606fba81ae7', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe', '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3', '974c5e8b-45b9-4653-ba55-5f855dd0fb88', '19e7f393-937e-4f77-808e-94535e297925',
+                   '749f88d5-cbae-40b8-bcfc-e573ddc772fa', '3913510d-42f4-4e42-8a64-420c390055eb')
 }
 
 function Get-SIEngineJobGrantsContract { $script:SIEngineJobGrants }
@@ -93,6 +99,151 @@ function Test-SIEngineJobGrantMatches {
     ("$(Get-SIEngineJobField $p 'scope')").TrimEnd('/') -ieq $Scope.TrimEnd('/')
 }
 
+function Read-SIEngineJobRowValue {
+    <# The one Value of reader statement -Query through -Sql ('' = no row). THROWS when the read fails. #>
+    param([Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][string]$Query)
+    [string](@(& $Sql $Query @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_ -and $_.PSObject.Properties['Value']) { $_.Value } })[0])
+}
+
+function Get-SIEngineJobArmList {
+    <# Every item of ARM list -Path through -Arm, every page (nextLink). THROWS when a page cannot be read or the list does not
+       end within -MaxPages: a part of a list is never taken for the list. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$Path, [int]$MaxPages = 20)
+    $out = [System.Collections.Generic.List[object]]::new(); $next = $Path; $pages = 0
+    while ($next) {
+        if ($pages -ge $MaxPages) { throw ('the list did not end within {0} pages' -f $MaxPages) }
+        $pages++
+        $pg = & $Arm 'GET' $next $null
+        if ($null -eq $pg) { throw 'no answer' }
+        foreach ($x in @(Get-SIEngineJobField $pg 'value')) { if ($x) { $out.Add($x) } }
+        $next = "$(Get-SIEngineJobField $pg 'nextLink')".Trim()
+        if ($next -match '^https://management\.azure\.com(/.*)$') { $next = $Matches[1] } elseif ($next -and $next -notlike '/*') { throw 'the next page is not at Azure Resource Manager' }
+    }
+    $out.ToArray()
+}
+
+function Get-SIEngineJobScopeKind {
+    <# PURE. Where an assignment at -Scope sits for the resource group -RgId: 'group' (the resource group itself), 'above' (its
+       subscription, a management group, the root) or 'below' (one resource, or another place). #>
+    param([AllowEmptyString()][string]$Scope, [Parameter(Mandatory)][string]$RgId)
+    $s = "$Scope".Trim().TrimEnd('/'); $rg = $RgId.TrimEnd('/')
+    if ($s -ieq $rg) { return 'group' }
+    if ($s -eq '' -or $s -like '/providers/Microsoft.Management/managementGroups/*' -or $rg.StartsWith($s + '/', [StringComparison]::OrdinalIgnoreCase)) { return 'above' }
+    'below'
+}
+
+function Test-SIEngineJobRoleChangesJobs {
+    <# PURE. Do role definition permissions -Permissions (ARM: actions / notActions) let their holder write, delete, start or
+       stop a Container Apps job? #>
+    param([AllowEmptyCollection()][object[]]$Permissions = @())
+    $hit = { param($list, $act) @(@($list) | Where-Object { $_ -and $act -like [string]$_ }).Count -gt 0 }
+    foreach ($p in @($Permissions)) {
+        foreach ($act in 'Microsoft.App/jobs/write', 'Microsoft.App/jobs/delete', 'Microsoft.App/jobs/start/action', 'Microsoft.App/jobs/stop/action') {
+            if ((& $hit (Get-SIEngineJobField $p 'actions') $act) -and -not (& $hit (Get-SIEngineJobField $p 'notActions') $act)) { return $true }
+        }
+    }
+    $false
+}
+
+function Get-SIEngineJobRgRightState {
+    <#
+        THE READ-BACK: is the engine's resource-group-wide job right GONE at this install? READ ONLY, live from Azure (never from
+        a record). Returns @{ Gone = 'yes' | 'no' | 'unknown'; Why; PrincipalIds; Assignments (the ids that still give it) }.
+          yes      every role assignment of the engine identity that reaches the resource group was read, and none of them, at
+                   the resource group or above it, lets it write, start, stop or delete a Container Apps job (so also at an
+                   install that never had the right);
+          no       at least one does: "Container Apps Jobs Contributor", Contributor, Owner or any other role with such an action;
+          unknown  something could not be read (the engine identity, the assignments, a role's definition) -- never guessed.
+        A caller that needs the right gone goes on ONLY with 'yes'.
+        The engine identity: caj-si-flow's own identity AND the one the queue start pinned (with -Sql) AND -PrincipalId: each one
+        known is checked. An assignment given to a GROUP the engine is a member of is not seen here (no directory read).
+        -Arm { param([string]$Method, [string]$Path, $Body) } -> the parsed answer ($null for a GET that is 404; paths carry
+        their api-version; throws otherwise). -Sql { param($Query, $Params, $Mode) } (optional). NEVER throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [string]$PrincipalId = '', [scriptblock]$Sql)
+    $c = $script:SIEngineJobGrants
+    $guid = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    $ids = [System.Collections.Generic.List[string]]::new()
+    $add = { param($x) $y = "$x".Trim().ToLowerInvariant(); if ($y -and -not $ids.Contains($y)) { $ids.Add($y) } }
+    $short = { param($e) (("$($e.Exception.Message)") -split "`n")[0] }
+    $fin = { param($g, $w, $a = @()) [pscustomobject]@{ Gone = $g; Why = $w; PrincipalIds = $ids.ToArray(); Assignments = @($a) } }
+    try {
+        $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
+        & $add $PrincipalId
+        $flow = $null
+        try { $flow = & $Arm 'GET' ('{0}/providers/Microsoft.App/jobs/{1}?api-version={2}' -f $rg, $c.OwnJob, $c.JobsApi) $null }
+        catch { return (& $fin 'unknown' ('{0} could not be read ({1})' -f $c.OwnJob, (& $short $_))) }
+        if ($flow) {
+            $live = @(Get-SIJobIdentityPrincipals -Job $flow)
+            if (-not $live.Count) { return (& $fin 'unknown' ('the identity of {0} could not be read' -f $c.OwnJob)) }
+            foreach ($p in $live) { & $add $p }
+        }
+        if ($Sql) {
+            try { $pv = Read-SIEngineJobRowValue -Sql $Sql -Query (Get-SIEngineJobPinnedSql); if ($pv) { $po = $pv | ConvertFrom-Json -ErrorAction Stop; if ($po.PSObject.Properties['engine'] -and "$($po.engine)" -match $guid) { & $add $po.engine } } }
+            catch { return (& $fin 'unknown' ('the recorded engine identity could not be read ({0})' -f (& $short $_))) }
+        }
+        if (-not $ids.Count) { return (& $fin 'unknown' 'the engine identity is not known at this install') }
+        $still = [System.Collections.Generic.List[string]]::new(); $names = [System.Collections.Generic.List[string]]::new(); $defs = @{}
+        $unread = ''
+        foreach ($p in $ids.ToArray()) {
+            $all = @()
+            try { $all = @(Get-SIEngineJobArmList -Arm $Arm -Path ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&$filter={2}' -f $rg, $c.AuthApi, [uri]::EscapeDataString("principalId eq '$p'"))) }
+            catch { $unread = ('the engine''s role assignments could not be read ({0})' -f (& $short $_)); continue }
+            foreach ($a in $all) {
+                $pr = Get-SIEngineJobField $a 'properties'
+                if ("$(Get-SIEngineJobField $pr 'principalId')".Trim() -ine $p) { continue }
+                if ((Get-SIEngineJobScopeKind -Scope "$(Get-SIEngineJobField $pr 'scope')" -RgId $rg) -eq 'below') { continue }
+                $role = (("$(Get-SIEngineJobField $pr 'roleDefinitionId')") -split '/')[-1].ToLowerInvariant()
+                if (@($c.NoJobRoles) -contains $role) { continue }
+                if (-not $c.JobRoles.Contains($role)) {
+                    if (-not $defs.ContainsKey($role)) {
+                        $perm = $null
+                        try { $d = & $Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleDefinitions/{1}?api-version={2}' -f $rg, $role, $c.AuthApi) $null; $perm = Get-SIEngineJobField (Get-SIEngineJobField $d 'properties') 'permissions' } catch { $perm = $null }
+                        $defs[$role] = if (-not @($perm | Where-Object { $_ }).Count) { 'unknown' } elseif (Test-SIEngineJobRoleChangesJobs -Permissions @($perm)) { 'yes' } else { 'no' }
+                    }
+                    if ($defs[$role] -eq 'no') { continue }
+                    if ($defs[$role] -eq 'unknown') { $unread = ('what the role {0} of the engine allows could not be read' -f $role); continue }
+                }
+                $still.Add("$(Get-SIEngineJobField $a 'id')")
+                $names.Add(('"{0}" at {1}' -f $(if ($c.JobRoles.Contains($role)) { $c.JobRoles[$role] } else { $role }), "$(Get-SIEngineJobField $pr 'scope')"))
+            }
+        }
+        if ($still.Count) { return (& $fin 'no' ('the engine identity still holds {0}' -f ($names -join ', ')) $still.ToArray()) }
+        if ($unread) { return (& $fin 'unknown' $unread) }
+        & $fin 'yes' 'no role assignment of the engine identity at the resource group or above lets it change a Container Apps job'
+    } catch { & $fin 'unknown' ('not read ({0})' -f (& $short $_)) }
+}
+
+function Get-SIEngineJobRgGrantDecision {
+    <#
+        MAY SETUP GIVE the engine "Container Apps Jobs Contributor" on the install's RESOURCE GROUP? Read only. Invardia's Support
+        app takes that assignment off once per install, after the per-job read-back; a normal run of setup never puts it back.
+        Returns @{ Give; Why }:
+          * -Restore (the named switch -RestoreEngineGroupJobRight of Bootstrap-ContainerAppJob.ps1 / setup\Grant-SIIdentity.ps1): yes;
+          * caj-si-flow is not there (a NEW install, its jobs are made after this): yes -- until the updater has proven the install's
+            wake queues the engine starts the jobs of another identity itself, which needs it;
+          * caj-si-flow has no per-job assignment yet (an install set up before the per-job right, or setup that stopped half-way): yes;
+          * caj-si-flow has one (whoever holds it): NO -- the install is past that point; missing = taken off on purpose;
+          * anything that cannot be read: NO, said.
+        -Arm as below. NEVER throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [switch]$Restore)
+    $c = $script:SIEngineJobGrants
+    $out = { param($g, $w) [pscustomobject]@{ Give = [bool]$g; Why = $w } }
+    if ($Restore) { return (& $out $true 'asked for with -RestoreEngineGroupJobRight') }
+    $how = 'run setup with -RestoreEngineGroupJobRight to give it on purpose'
+    try {
+        $job = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $SubscriptionId, $ResourceGroup, $c.OwnJob
+        $flow = & $Arm 'GET' ('{0}?api-version={1}' -f $job, $c.JobsApi) $null
+        if (-not $flow) { return (& $out $true ('{0} is not there yet: a new install' -f $c.OwnJob)) }
+        $at = @(Get-SIEngineJobArmList -Arm $Arm -Path ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&$filter={2}' -f $job, $c.AuthApi, [uri]::EscapeDataString('atScope()')) | Where-Object {
+            $p = Get-SIEngineJobField $_ 'properties'
+            "$(Get-SIEngineJobField $p 'scope')".TrimEnd('/') -ieq $job -and "$(Get-SIEngineJobField $p 'roleDefinitionId')".ToLowerInvariant().EndsWith('/' + $c.Role) })
+        if ($at.Count) { return (& $out $false ('the engine holds "{0}" per job here; on the resource group it is not given again ({1})' -f $c.RoleName, $how)) }
+        & $out $true ('{0} has no per-job assignment yet' -f $c.OwnJob)
+    } catch { & $out $false ('whether "{0}" on the resource group was taken off here could not be read ({1}) -- not given; {2}' -f $c.RoleName, (("$($_.Exception.Message)") -split "`n")[0], $how) }
+}
 function Invoke-SIEngineJobGrants {
     <#
         THE STEP (see the header). -Arm { param([string]$Method, [string]$Path, $Body) } -> the parsed answer ($null for a 404 on

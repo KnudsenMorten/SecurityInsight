@@ -339,16 +339,28 @@ Describe 'on real SQL: the deploy, then the read identity' {
         Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'UpdaterRelease', N'x', N'probe'); DELETE FROM cfg.UpdaterWakeState WHERE Name = N'UpdaterRelease';"
         { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'SomethingElse', N'x', N'probe')" } | Should -Throw -Because 'the full list still holds'
     }
+    It 'ON REAL SQL: a run''s own record of its direct starts -- empty from its first save, each start added, none to a run that ended; the report reads it' -Skip:(-not $script:HasSql) {
+        . (Join-Path $script:Root 'engine\_shared\SI-WakeSend.ps1'); . (Join-Path $script:Root 'setup\_shared\SI-WakeReport.ps1')
+        Invoke-On $script:DbName "INSERT cfg.FlowRun (FlowRunId, FlowId, Day, Trg, State, StartedUtc, DirectStarts) VALUES (N'probe-ds', N'daily', N'2099-01-01', N'schedule', N'Running', DATEADD(YEAR, 5, SYSUTCDATETIME()), N'');"
+        try {
+            foreach ($t in 'updater@2026-12-15T10:00:00Z;', 'index-build@2026-12-15T11:00:00Z;') { Invoke-On $script:DbName ("DECLARE @Mark nvarchar(120) = N'$t'; " + (Get-SIDirectStartMarkSql)) }
+            $get = { [string](@(Invoke-On $script:DbName "SELECT DirectStarts AS Value FROM cfg.FlowRun WHERE FlowRunId = N'probe-ds'" -Rows)[0].Value) }
+            & $get | Should -Be 'updater@2026-12-15T10:00:00Z;index-build@2026-12-15T11:00:00Z;'
+            Invoke-On $script:DbName "UPDATE cfg.FlowRun SET State = N'Succeeded', EndedUtc = DATEADD(YEAR, 6, SYSUTCDATETIME()) WHERE FlowRunId = N'probe-ds'"
+            Invoke-On $script:DbName ("DECLARE @Mark nvarchar(120) = N'dbinit@x;'; " + (Get-SIDirectStartMarkSql)); & $get | Should -Not -Match 'dbinit'
+            $row = @(Invoke-On $script:DbName (Get-SIWakeReportRunSql) -Rows)[0]; [string]$row.FlowRunId | Should -Be 'probe-ds'; [string]$row.DirectStarts | Should -Match '^updater@'
+        } finally { Invoke-On $script:DbName "DELETE FROM cfg.FlowRun WHERE FlowRunId = N'probe-ds'" }
+    }
     It 'ON REAL SQL (3.1.92): the post-roll dbinit mark DbJobPostRoll is the updater''s own row -- every table shape takes it after the schema runs again, and the ENGINE identity cannot write it' -Skip:(-not $script:HasSql) {
         $all = Split-SIProSchemaBatches -Sql ([IO.File]::ReadAllText((Join-Path $script:Root 'sql\si-pro-settings.sql'))) -Split 'blank'
-        $mig = @($all | Where-Object { $_ -match "CK_UpdaterWakeState_(Name|Names|List)\b" -and $_ -match '(NOCHECK|ADD) CONSTRAINT' })
-        $mig.Count | Should -Be 5 -Because 'L-a (2) and the DbJobPostRoll growth (3)'
+        $mig = @($all | Where-Object { $_ -match "CK_UpdaterWakeState_(Name|Names|List|All)\b" -and $_ -match '(NOCHECK|ADD) CONSTRAINT' })
+        $mig.Count | Should -Be 9 -Because 'L-a (2), the DbJobPostRoll growth (3) and the UpdaterWakeLimit / UpdaterWakeOff growth (4)'
         # every earlier shape: the short 3.1.91 list, the 3.1.91 full list -- then the schema twice (repeatable)
-        foreach ($shape in @("N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions'", "N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease'")) {
+        foreach ($shape in @("N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions'", "N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease'", "N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll'")) {
             Invoke-On $script:DbName ("DELETE FROM cfg.UpdaterWakeState WHERE Name IN (N'UpdaterRelease', N'EngineJobGrants', N'DbJobPostRoll'); DECLARE @s nvarchar(400); WHILE EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState')) BEGIN SELECT TOP (1) @s = N'ALTER TABLE cfg.UpdaterWakeState DROP CONSTRAINT ' + QUOTENAME(name) FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState'); EXEC (@s); END; ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN ({0}));" -f $shape)
-            { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'DbJobPostRoll', N'x', N'probe')" } | Should -Throw
+            { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'UpdaterWakeLimit', N'x', N'probe')" } | Should -Throw
             foreach ($round in 1, 2) { foreach ($b in $mig) { Invoke-On $script:DbName $b } }
-            Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'DbJobPostRoll', N'x', N'probe'); DELETE FROM cfg.UpdaterWakeState WHERE Name = N'DbJobPostRoll';"
+            Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'DbJobPostRoll', N'x', N'probe'), (N'UpdaterWakeLimit', N'x', N'probe'), (N'UpdaterWakeOff', N'x', N'probe'); DELETE FROM cfg.UpdaterWakeState WHERE Name IN (N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff');"
             { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'SomethingElse', N'x', N'probe')" } | Should -Throw -Because 'the full list still holds'
         }
         # the updater writes the mark (its own write SQL); the ENGINE identity may read it, never write, change or remove it

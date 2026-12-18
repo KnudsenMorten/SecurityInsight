@@ -147,6 +147,9 @@ param(
     [Parameter()][string]$CertificateSecretName    = '',
     [Parameter()][string[]]$IdentityReaderScopes   = @(),        # default: the current subscription
     [Parameter()][switch]$GrantIdentityRoles,
+    # ON PURPOSE ONLY (with -GrantIdentityRoles): the engine identity's "Container Apps Jobs Contributor" on the whole resource
+    # group given again at an install where it was taken off. A normal run never gives it back.
+    [Parameter()][switch]$RestoreEngineGroupJobRight,
     # #236: the asset-tagging job runs under its OWN user-assigned identity, never the collection identity above
     # (which stays read only). Created here when the job is deployed. Its write grants (Defender Machine.ReadWrite.All,
     # Tag Contributor at -TaggingScopes, Entra custom security attribute assignment) are OPT-IN: printed as a plan, and
@@ -934,7 +937,17 @@ if ($authMode -ne 'Secret') {
     # #269: the daily job flow (caj-si-flow) runs as this identity and STARTS the other jobs -- the web app's grant on the
     # jobs' resource group, nothing wider. It starts jobs and reads their executions; the one thing it changes is the run
     # limit of a job that was stopped at that limit, so the step can be started again in the same run (self-healing).
+    # RIGHTS-1 7b (owner decision 3ef43d9b): only at a new install (the engine starts the jobs of another identity itself until
+    # the updater has proven their queues) -- never put back where Invardia took it off, unless -RestoreEngineGroupJobRight asks
+    # for it (setup\_shared\SI-EngineJobGrants.ps1 Get-SIEngineJobRgGrantDecision).
+    . (Join-Path $PSScriptRoot 'setup\_shared\SI-EngineJobGrants.ps1')
+    $rgGive = $null
     if (@($Engines) -contains 'flow') {
+        $rgArm = { param([string]$Method, [string]$Path, $Body) if ($Method -ne 'GET') { throw 'read only' }; Invoke-SIArm -Path $Path -AllowNotFound }
+        $rgGive = Get-SIEngineJobRgGrantDecision -Arm $rgArm -SubscriptionId $subId -ResourceGroup $ResourceGroupName -Restore:$RestoreEngineGroupJobRight
+        if (-not $rgGive.Give) { Write-Host ('       the pipeline''s right on the resource group: {0}' -f $rgGive.Why) }
+    }
+    if ($rgGive -and $rgGive.Give) {
         $grantPlan = @($grantPlan) + @([pscustomobject]@{ Kind = 'AzureRole'; Role = 'Container Apps Jobs Contributor'
             Scope = ('/subscriptions/{0}/resourceGroups/{1}' -f $subId, $ResourceGroupName); Why = 'the daily job flow (caj-si-flow) starts each job of the flow and follows it to its end' })
     }
@@ -1689,8 +1702,8 @@ if ($orch.Mode -eq 'flow' -and @($Engines) -contains 'flow') {
 # #1672 (owner decision 3ef43d9b, framework RIGHTS-1): the engine identity's "Container Apps Jobs Contributor" as ONE assignment
 # PER ENGINE-OWN JOB -- now, after every job is made (stable names, read back; setup\_shared\SI-EngineJobGrants.ps1). Never on
 # caj-si-updater, caj-si-support-query or a job that runs as another identity. The resource-group-wide grant above stays until
-# the owner's design for the updater / tagging starts is in (Invardia's Support app removes it once per install after the
-# per-job ones read back). Only with -GrantIdentityRoles and jobs that sign in with the managed identity. Never fails setup.
+# Invardia's Support app removes it once per install, after the per-job ones read back; SI never removes it.
+# Only with -GrantIdentityRoles and jobs that sign in with the managed identity. Never fails setup.
 if ($GrantIdentityRoles -and $authMode -eq 'ManagedIdentity') {
     try {
         . (Join-Path $PSScriptRoot 'setup\_shared\SI-EngineJobGrants.ps1')

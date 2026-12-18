@@ -38,7 +38,9 @@ BeforeAll {
                        # #1569: the Get Started steps (the heartbeat's setup-step keys), handed over from 3.1.83
                        @('updater-keyvault', 'updater-database', 'support-grant-jit', 'mail-send-right', 'identity-names', 'db-job', 'signin-app-owner', 'web-app-name', 'sql-least-privilege',
                          # 3.1.92 RIGHTS-1.8: the live rights read (framework step keys)
-                         'live-rights', 'live-rights-engine', 'live-rights-web', 'live-rights-mcp', 'live-rights-updater', 'live-rights-tagging', 'live-rights-dbinit', 'live-rights-sql', 'live-rights-keys', 'live-rights-support-read')
+                         'live-rights', 'live-rights-engine', 'live-rights-web', 'live-rights-mcp', 'live-rights-updater', 'live-rights-tagging', 'live-rights-dbinit', 'live-rights-sql', 'live-rights-keys', 'live-rights-support-read',
+                         # the shared image-update job's adoption: the registry uses repository permissions (a finding)
+                         'si-upd-0815')
     # Invardia's validator (packages/core/src/uplink.ts SETUP_FIELDS): the only fields a setup report may carry.
     $script:SetupFields = @('Schema', 'Kind', 'Product', 'Version', 'Ring', 'Edition', 'LastSeenUtc', 'GetStarted', 'Findings', 'Permissions', 'MissingIds', 'Controls')
     $script:Catalog = Get-SISetupCatalog -SIRoot $script:SIRoot

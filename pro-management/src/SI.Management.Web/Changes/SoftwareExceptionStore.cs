@@ -114,14 +114,15 @@ public static partial class SoftwareExceptionValidator
 /// #1219 (4) PER-SERVER EXCEPTIONS of a software detection (owner 2026-11-16: "fine tune on a per server so i can exempt a
 /// wrong detection of wordpress"). Reads and writes sidata.CiSoftwareException the way the manual CI overrides do
 /// (<see cref="CiOverrideStore"/>): every write is ONE transaction with its cfg.ChangeLog row (Name '&lt;ci&gt;|&lt;rule&gt;|&lt;software&gt;',
-/// Scope 'ci', Kind 'cisoftwareexception'); an undo is SOFT (Removed, RemovedBy, RemovedAt, RemovedReason). The CI build and the
+/// Scope 'ci', Kind 'cisoftexception'); an undo is SOFT (Removed, RemovedBy, RemovedAt, RemovedReason). The CI build and the
 /// profiler apply the exceptions in force (engine\_shared\SI-SoftwareException.ps1). Also reads the software evidence of a CI
 /// (sidata.SoftwareEvidence -- Community: the CI page shows it in both editions) and the candidates for an exception.
 /// Nothing here is written except through Review &amp; commit (<see cref="SoftwareExceptionChanges"/>).
 /// </summary>
 public sealed class SoftwareExceptionStore
 {
-    public const string Kind = "cisoftwareexception";
+    /// The change log's kind of an exception (cfg.ChangeLog.Kind holds 16 characters).
+    public const string Kind = "cisoftexception";
     public const string MissingTableMessage = "This database has no table for per-server software exceptions yet (sidata.CiSoftwareException) -- it arrives with the next update of the database schema.";
     public const int UndoneListDays = 90;
     public const int SuggestionPage = 200;
@@ -167,7 +168,7 @@ END;
 INSERT sidata.CiSoftwareException (CiId, RuleId, Vendor, Product, Reason, SetBy) VALUES (@CiId, @RuleId, @Vendor, @Product, @Reason, @By);
 DECLARE @new bigint = SCOPE_IDENTITY();
 INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, Reason)
-VALUES (LEFT(@CiId + N'|' + @RuleId + N'|' + @Vendor + N'/' + @Product, 128), N'ci', N'cisoftwareexception', N'Set', N'(the rule uses this software on this server)',
+VALUES (LEFT(@CiId + N'|' + @RuleId + N'|' + @Vendor + N'/' + @Product, 128), N'ci', N'cisoftexception', N'Set', N'(the rule uses this software on this server)',
         N'false positive on this server: rule ' + @RuleId + N' does not use ' + @Vendor + N'/' + @Product, @By, LEFT(@Reason, 400));
 COMMIT;
 SELECT N'Saved' AS Outcome, @new AS ExceptionId;
@@ -192,7 +193,7 @@ BEGIN
 END;
 UPDATE sidata.CiSoftwareException SET Removed = 1, RemovedBy = @By, RemovedAt = SYSUTCDATETIME(), RemovedReason = @Reason WHERE ExceptionId = @Id;
 INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, Reason)
-VALUES (LEFT(@ci + N'|' + @rule + N'|' + @sw, 128), N'ci', N'cisoftwareexception', N'Reset', @old, N'(undone -- the rule uses this software on this server again)', @By, LEFT(@Reason, 400));
+VALUES (LEFT(@ci + N'|' + @rule + N'|' + @sw, 128), N'ci', N'cisoftexception', N'Reset', @old, N'(undone -- the rule uses this software on this server again)', @By, LEFT(@Reason, 400));
 COMMIT;
 SELECT N'Saved' AS Outcome;
 """;

@@ -5,11 +5,11 @@
     supportSqlAccess (framework DOCS/REQUIREMENTS.md section 4.1b; owner 2026-10-18).
 
 .DESCRIPTION
-    Section 4.1b: on every install the Support app holds BOTH (a) membership of the install's SQL admin group (the SQL
-    server's Entra administrator, kind Group) and (b) its own contained user, with db_owner, in each product database.
-    SecurityInsight makes them (the guided install, setup\Grant-SISupportAccess.ps1, setup\Grant-SISupportAppDatabase.ps1)
-    and never removes them; INVARDIA repairs a missing part itself (owner 2026-10-18) -- so SI never heals, and this file
-    only CHECKS and REPORTS:
+    THE RULE (framework SQLADMIN-SUPPORT-NEVER-1, SECAUDIT-1a): the Support app is NEVER a member or an owner of the install's
+    SQL admin group (the SQL server's Entra administrator). Standing, it holds only its own contained user in the read-only
+    role si_support_read in each product database; more comes just in time, through the signed support grant, at most 8 hours.
+    Section 4.1b's earlier model (a standing member of the admin group, its own user with db_owner) is replaced: an install
+    that still has it is REPORTED here, never repaired back to it. This file only CHECKS and REPORTS:
         "supportSqlAccess": { "group": true|false|null, "dbUser": true|false|null, "checkedUtc": "<ISO>", "healedUtc": null }
       group      the Support app's service principal is a member of the group the database server names as its Entra
                  administrator -- asked from the MEMBER's side (checkMemberGroups: a group's /members listing hides
@@ -20,7 +20,8 @@
     No Support app recorded on the install (cfg.InstallState 'SupportApp') = the field is left out (not known).
 
     TWO STATES, each named in the job's line (#1021, owner decision 2026-10-31: the Support app's admin becomes just in time):
-      standing admin   (no cut-over record) the state above: a member of the admin group, its own user with db_owner.
+      standing admin   (no cut-over record) the earlier model, to be taken off: a member of the admin group, its own user
+                       with db_owner.
       just in time     (cfg.InstallState 'SupportStandingAccess' names the steps setup\Remove-SISupportStandingAccess.ps1
                        made: db-owner, admin-group) the EXPECTED state is NOT a member and its own user in the read-only
                        role si_support_read in every product database; db_owner comes only with an open support grant.

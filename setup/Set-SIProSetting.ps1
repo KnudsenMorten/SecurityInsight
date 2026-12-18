@@ -70,7 +70,12 @@ param(
     $Store,
     [switch]$PassThru,
     # TEST SEAM: the support grant's open / close (with -SupportSql the Support session's Open- / Close-InvardiaSupportGrant)
-    [Parameter(DontShow)][System.Collections.IDictionary]$SupportGrant
+    [Parameter(DontShow)][System.Collections.IDictionary]$SupportGrant,
+    # SUPPORT-CHANGE-SIGNED-1 (#1667): the SUP ticket a signed support grant open needs at an install on 3.1.99 or later (else the Support session's)
+    [string]$Ticket = '',
+    # SUPPORT-CHANGE-SIGNED-1: open the support grant signed (-Signed) or unsigned (-Unsigned) whatever the install's version tag says
+    [switch]$Signed,
+    [switch]$Unsigned
 )
 
 #Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
@@ -130,7 +135,7 @@ if (-not $Store) {
     }
 }
 $write = { Set-SIProSetting -Store $Store -Catalog $catalog -Name $Name -Scope $Scope -Action $action -Value $typed -KeyVaultSecretName $KeyVaultSecretName -ChangedBy $by -Reason $why -ParityConfirm $ParityConfirm }
-if ($SupportSql -and -not $SupportGrant) { $SupportGrant = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroupName }
+if ($SupportSql -and -not $SupportGrant) { $SupportGrant = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroupName -Ticket $Ticket -OpenMode $(if ($Signed) { 'signed' } elseif ($Unsigned) { 'unsigned' } else { '' }) }
 if ($SupportGrant) {
     # the Support session: where the Support app is read-only in the database, the support grant is opened for this write
     # and closed again; a grant that cannot be opened FAILS the script (a setting asked for and not written is no success)

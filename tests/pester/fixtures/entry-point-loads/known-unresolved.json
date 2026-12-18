@@ -84,6 +84,8 @@
     "Get-SICollectRunReport",
     "Get-SIContainerEngineDefaultsPath",
     "Get-SIContainerEngineDispatch",
+    "Get-SIContainerGuardSkipExit",
+    "Get-SIContainerSettingsFailureAction",
     "Get-SIDataChangedSetSafeError",
     "Get-SIDataNextSize",
     "Get-SIDataRetentionCutoff",

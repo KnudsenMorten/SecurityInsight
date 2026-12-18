@@ -1,0 +1,38 @@
+{
+  "version": "3.1.96",
+  "date": "2026-12-17",
+  "type": "feature",
+  "summary": "The safety checks warn earlier after an update and no longer lower your limits.",
+  "new": [
+    {
+      "title": "Safety checks warn earlier",
+      "text": "For 24 hours after an update that changed engine code, they warn when a run reaches half of a limit. Your limits stay as you set them, and nothing is held because of the warning."
+    },
+    {
+      "title": "Microsoft's security images between updates",
+      "text": "SecurityInsight can take Microsoft's newest security images by itself, without a new version. Invardia support switches this on for each installation after this update."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A start that did not happen is said",
+      "text": "When you press Run now and the job does not start, the Jobs page tells you so."
+    },
+    {
+      "title": "Failed updates are reported in full",
+      "text": "The report to Invardia support names every job that failed, with its reason."
+    },
+    {
+      "title": "Updates Invardia support starts at once arrive",
+      "text": "An update Invardia support starts at once reaches your installation, also during a run, unless you turned updates off: the run is stopped, the update installed and the run started again. \"Forced updates only when named\" is retired."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Marking a software detection as a false positive on one server, and undoing it, is now saved. Data health counts an Entra app that its publisher or Microsoft deactivated as disabled."
+    },
+    {
+      "title": "Smaller changes",
+      "text": "Schedule changes for five jobs are applied by the updater, usually within minutes, else with the next daily update run. An update can wait up to an hour for an image update that is running."
+    }
+  ]
+}

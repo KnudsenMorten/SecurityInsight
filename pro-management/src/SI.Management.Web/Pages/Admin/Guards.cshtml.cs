@@ -53,7 +53,7 @@ public sealed class GuardsModel : PageModel
     private readonly GuardModeReader? _guardMode;
 
     /// CR4 (#654): the stricter period after a release that changed engine code -- shown read-only with the limits
-    /// "configured -> effective while strict"; a SuperAdmin may end it early with a reason (audited guard.strict.end-early).
+    /// each limit as configured, with the point it warns from; a SuperAdmin may end it early with a reason (audited guard.strict.end-early).
     public GuardModeState Mode { get; private set; } = GuardModeState.Normal;
     public bool MayEndStrict => User.IsSuperAdmin() && Mode.IsStrict;
 
@@ -65,10 +65,10 @@ public sealed class GuardsModel : PageModel
         return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : null;
     }
 
-    /// "5 while strict" beside a limit in Control; '' when not strict.
+    /// "warns from 5 while strict" beside a limit in Control (GUARD-STRICT v2: the limit itself is unchanged); '' when not strict.
     public string StrictHint(string name) =>
-        Mode.IsStrict && ConfiguredOf(name) is { } c && GuardModeRules.Effective(c, Mode) is var e && e != c
-            ? string.Create(CultureInfo.InvariantCulture, $"{e:0.##} while strict") : "";
+        Mode.IsStrict && ConfiguredOf(name) is { } c && c > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"warns from {GuardModeRules.WarnAt(c):0.##} while strict") : "";
 
     [BindProperty] public string? StrictReason { get; set; }
 

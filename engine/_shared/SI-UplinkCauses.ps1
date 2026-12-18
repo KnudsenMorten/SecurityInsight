@@ -112,7 +112,8 @@ function Get-SIUplinkCausesState {
     # graph-401 (a token Graph did not take -- not a missing permission, and not the customer's to fix), platform-timeout
     # (review round 2: a timeout stays a fix request, as the report's si-ra-0904 -- the platform-5xx code 1213 would make it
     # none; a step stopped at its job's own run limit has its own code, si-flow-1220), report-incomplete / upstream-partial /
-    # column-not-ready / force-cancelled / step-unclassified (they carry their own codes), unknown (not path g).
+    # column-not-ready / force-cancelled / step-unclassified / too-large / platform-evicted (they carry their own codes),
+    # unknown (not path g).
     # table-missing is split by the table: one of SecurityInsight's OWN tables (SI_*_CL, OwnTablePattern) is si-flow-1221
     # (missing-column, a fix request); any other (a Microsoft source table) si-flow-1214 (no-data-source).
     # Every code here is marked "generic": true in the catalogue (Invardia splits a generic code's fix request and fleet
@@ -428,6 +429,13 @@ function Get-SIRunFaultRules {
     # Azure SQL refused the run's sign-in because its access token had expired during the run
     $rules.Add([pscustomobject]@{ Key = 'sql-token-expired'; Code = 'si-data-1406'; Pattern = '(?i)Login failed for user[^|]*Token is expired' })
     if ($p) {
+        # one asset alone is more than one answer holds: before the next rule, whose words the same refusal can carry
+        $rules.Add([pscustomobject]@{ Key = 'la-one-asset'; Code = 'si-la-1702'; Pattern = [string]$p.OneAssetTooLarge })
+        # 3.1.97: Log Analytics refused an answer for its size and the read was not one in parts -- before the next rule: the
+        # same refusal carries the service's words for a failure on its own side
+        $rules.Add([pscustomobject]@{ Key = 'la-answer-too-large'; Code = 'si-la-1703'; Pattern = [string]$p.LaAnswerTooLarge })
+        # 3.1.97: Azure stopped a step's container while it ran (the pipeline's own sentence)
+        $rules.Add([pscustomobject]@{ Key = 'step-evicted'; Code = 'si-flow-1223'; Pattern = [string]$p.StepEvicted })
         # Log Analytics failed on its own side (PartialError / EngineError)
         $rules.Add([pscustomobject]@{ Key = 'la-server-side'; Code = 'si-la-1701'; Pattern = [string]$p.LogAnalyticsServerSide })
         # Log Analytics had not finished taking a column change made in the same run

@@ -1,0 +1,14 @@
+{
+  "version": "3.1.95.1",
+  "date": "2026-12-17",
+  "type": "security",
+  "imageLabel": "Microsoft .NET 10.0.16 base images (2026-12-17)",
+  "summary": "Security update of the base images: Microsoft .NET 10.0.16 base images (2026-12-17).",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Security updates for the base images",
+      "text": "Every installation moves to Microsoft's .NET SDK 10.0.405 image (Ubuntu 24.04) of 17 December 2026, on the code version it runs. Microsoft published security fixes for this image; nothing for you to do."
+    }
+  ]
+}

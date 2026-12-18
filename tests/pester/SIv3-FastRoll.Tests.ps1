@@ -41,6 +41,7 @@ BeforeAll {
             $b = $bodyText | ConvertFrom-Json
             $w.Bodies[$n] = $b
             $w.Jobs[$n].properties.template = $b.properties.template
+            if ($b.PSObject.Properties['tags']) { $w.Jobs[$n] | Add-Member -NotePropertyName tags -NotePropertyValue $b.tags -Force }
             if ($w.Mutate -eq $n) { $w.Jobs[$n].properties.configuration.triggerType = 'Manual' }
             return [pscustomobject]@{ Status = 200; Body = '' }
         }
@@ -75,6 +76,17 @@ Describe 'two-layer images: the cached base and the thin code layer' {
         $p.AppDockerfile | Should -Match 'COPY container/updater/Start-SIUpdater.ps1'
         $p.AppDockerfile | Should -Match 'ENTRYPOINT'
         $p.AppDockerfile | Should -Not -Match 'apt-get'
+    }
+    It 'both Dockerfiles: the base-packages label is in the cached base, before the OS packages, and moves the base''s hash; a comment does not' {
+        foreach ($f in 'container/Dockerfile', 'container/updater/Dockerfile') {
+            $t = [IO.File]::ReadAllText((Join-Path $script:SIRoot $f)) -replace "`r`n", "`n"
+            $plan = { param($x) New-SIImageLayerPlan -DockerfileText $x -BaseRepo 'b' -LoginServer 'reg.io' -Week '2026-W51' }
+            $p = & $plan $t
+            $p.BaseDockerfile | Should -Match '(?s)LABEL org\.securityinsight\.base-packages="[0-9-]{10}".*apt-get upgrade' -Because $f
+            $p.AppDockerfile | Should -Not -Match 'base-packages' -Because $f
+            (& $plan ($t -replace '(?m)^LABEL org\.securityinsight\.base-packages=.*\n', '')).BaseTag | Should -Not -Be $p.BaseTag -Because $f
+            (& $plan ($t -replace '(?m)^(LABEL org\.securityinsight)', "# a comment`n`$1")).BaseTag | Should -Be $p.BaseTag -Because $f
+        }
     }
     It 'a FROM pinned to a digest: built as pinned, the base hash moves with the pin and not with a live digest' {
         $pa = 'sha256:' + ('a' * 64); $pb = 'sha256:' + ('b' * 64)

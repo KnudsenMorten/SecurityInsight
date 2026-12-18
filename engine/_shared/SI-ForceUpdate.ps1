@@ -14,8 +14,8 @@
       * THE QUEUE CLEAR: the product's own statements, one batch -- cfg.PipelineQueue Queued -> Cancelled (CancelledBy,
         EndedUtc), and the waiting caj-si-flow start requests of cfg.JobTriggerRequest closed (AppliedUtc, Outcome
         'cancelled', Detail). Nothing running is touched, nothing is deleted.
-      * WHO A FORCE IS FOR: never past the customer's own off-switches; an install with SI_Update_ForceNamedOnly on (the
-        large installs) only when forceReason names it or says "all".
+      * WHO A FORCE IS FOR: every install (owner 2026-12-16: the large installs are no longer left out), never past the
+        customer's own off-switches.
       * THE RUN RECORD of a run a forced update cancelled (Invardia UPDATE-NOW point 7 + 8.16): Outcome warning, ErrorClass
         force-cancelled, one Reports item si-flow-1207 / force-cancelled.
     PURE apart from the functions that take an -Invoke seam. Never throws where a job calls it. PS 5.1 and 7. No module.
@@ -40,7 +40,6 @@ $script:SIForceUpdate = @{
     ErrorClass     = 'force-cancelled'
     CauseClass     = 'force-cancelled'
     Code           = 'si-flow-1207'
-    NamedOnlySetting = 'SI_Update_ForceNamedOnly'
 }
 
 function Get-SIForceUpdateContract { $script:SIForceUpdate }
@@ -75,22 +74,6 @@ function Compare-SIForceVersion {
     0
 }
 
-function Test-SIForceNamesInstall {
-    <#
-        PURE. Does -Reason (the owner's words Invardia sends as forceReason) name this install -- one of -Names (its Invardia
-        environment handle and name, its resource group) as a whole word -- or say "all"? Case does not matter. An empty
-        reason names nothing. Returns @{ Named; Why }.
-    #>
-    param([AllowNull()][AllowEmptyString()][string]$Reason, [AllowEmptyCollection()][string[]]$Names = @())
-    $r = "$Reason".Trim()
-    if (-not $r) { return [pscustomobject]@{ Named = $false; Why = 'the forced update gives no reason' } }
-    if ($r -match '(?i)(^|[^a-z0-9-])all([^a-z0-9-]|$)') { return [pscustomobject]@{ Named = $true; Why = 'the forced update says all' } }
-    foreach ($n in @($Names | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() } | Select-Object -Unique)) {
-        if ($r -match ('(?i)(^|[^a-z0-9-]){0}([^a-z0-9-]|$)' -f [regex]::Escape($n))) { return [pscustomobject]@{ Named = $true; Why = ('the forced update names {0}' -f $n) } }
-    }
-    [pscustomobject]@{ Named = $false; Why = 'the forced update does not name this install or say all' }
-}
-
 function Test-SIForceSwitchOn {
     <# PURE. A setting value as on / off / not set ($null): bool, or text on|true|yes|1|enabled / off|false|no|0|disabled. #>
     param($Value)
@@ -123,7 +106,7 @@ function Get-SIForceDecision {
     <#
         PURE. What the 15-minute check does with ONE signal (-Signal: ConvertFrom-SIUpdateNowSignal's shape with Force /
         ForceReason) for an install that runs -Installed, with the stored -State (the UpdateForce row, parsed; $null = none),
-        -OffSwitch (Get-SIForceOffSwitch), -NamedOnly (SI_Update_ForceNamedOnly on), -Names (this install's names),
+        -OffSwitch (Get-SIForceOffSwitch),
         -UpdaterRunning (an execution of the updater runs: its name), -NowUtc. Returns @{ Action; Line; Version; RaisedAt;
         Reason; Attempts }. Action:
           none        no force (or not for this install's scope) -- nothing said
@@ -134,8 +117,8 @@ function Get-SIForceDecision {
           gave-up     the forced updater was started MaxAttempts times and never finished -- reported once
           start       start caj-si-updater in force-update mode (claimed first)
     #>
-    param($Signal, [AllowNull()][AllowEmptyString()][string]$Installed, $State, $OffSwitch, [bool]$NamedOnly = $false,
-          [AllowEmptyCollection()][string[]]$Names = @(), [AllowNull()][AllowEmptyString()][string]$UpdaterRunning = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    param($Signal, [AllowNull()][AllowEmptyString()][string]$Installed, $State, $OffSwitch,
+          [AllowNull()][AllowEmptyString()][string]$UpdaterRunning = '', [datetime]$NowUtc = [datetime]::UtcNow)
     $c = $script:SIForceUpdate
     $o = { param($a, $l, [int]$att = 0) [pscustomobject]@{ Action = $a; Line = $l; Version = $(if ($Signal) { [string]$Signal.Version } else { '' }); RaisedAt = $(if ($Signal) { [string]$Signal.RaisedAt } else { '' }); Reason = $(if ($Signal -and $Signal.PSObject.Properties['ForceReason']) { [string]$Signal.ForceReason } else { '' }); Attempts = $att } }
     if (-not $Signal -or -not ($Signal.PSObject.Properties['Force'] -and [bool]$Signal.Force)) { return (& $o 'none' '') }
@@ -147,10 +130,6 @@ function Get-SIForceDecision {
     if ($same -and ("$($State.phase)" -in $c.FinalPhases -or "$($State.reportedUtc)".Trim())) { return (& $o 'done' '' $att) }
     $tgt = ('forced update to {0} (raised {1})' -f $Signal.Version, $Signal.RaisedAt)
     if ($OffSwitch) { return (& $o 'report' $OffSwitch.Line $att) }
-    if ($NamedOnly) {
-        $nm = Test-SIForceNamesInstall -Reason $(if ($Signal.PSObject.Properties['ForceReason']) { [string]$Signal.ForceReason } else { '' }) -Names $Names
-        if (-not $nm.Named) { return (& $o 'report' ('NOT updated: this is a large install ({0} is on) and {1}' -f $c.NamedOnlySetting, $nm.Why) $att) }
-    }
     $cmp = $null
     $cmp = Compare-SIForceVersion -A ([string]$Signal.Version) -B $Installed
     if ($null -ne $cmp -and $cmp -le 0) { return (& $o 'report' ('NOT updated: this install already runs {0} (the force names {1}) -- nothing was cancelled, no run was started' -f $(if ("$Installed".Trim()) { $Installed } else { 'an unknown release' }), $Signal.Version) $att) }

@@ -1,0 +1,23 @@
+{
+  "schema": "invardia.image-map/1",
+  "product": "securityinsight",
+  "job": { "name": "caj-si-image-update", "identity": "id-si-updater" },
+  "tool": { "version": "1.0.0" },
+  "archive": { "name": "securityinsight-src-{version}.zip", "root": "securityinsight-src-{version}/SOLUTIONS/SecurityInsight" },
+  "components": [
+    { "component": "engine", "kind": "job", "dockerfile": "container/Dockerfile", "context": ".",
+      "resources": [ { "name": "caj-si-heartbeat", "kind": "job" } ] },
+    { "component": "updater", "kind": "job", "dockerfile": "container/updater/Dockerfile", "context": ".",
+      "resources": [ { "name": "caj-si-updater", "kind": "job" } ] },
+    { "component": "web", "kind": "app", "dockerfile": "pro-management/Dockerfile", "context": ".",
+      "health": { "path": "/healthz", "ok": [200, 302, 401] }, "wakeSeconds": 120,
+      "resources": [ { "name": "ca-si-management", "kind": "app" } ] },
+    { "component": "mcp", "kind": "app", "dockerfile": "pro-management/Dockerfile.mcp", "context": ".",
+      "health": { "path": "/healthz", "ok": [200] }, "wakeSeconds": 120,
+      "resources": [ { "name": "ca-si-mcp", "kind": "app" } ] }
+  ],
+  "proofJobMayStart": false,
+  "proofMaxMinutes": 25,
+  "updaterComponent": "updater",
+  "pruneUntagged": false
+}

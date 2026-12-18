@@ -31,6 +31,11 @@ public sealed record AccessAssignment(string PrincipalId, string PrincipalType, 
     public bool CarriedOver => string.Equals(UpdatedBy, SqlAccessStore.CarryOverBy, StringComparison.Ordinal);
 }
 
+/// Owner 2026-12-16 (the support add-person action): a person or group Invardia Support added (or raised) through a signed
+/// support change request -- the ticket, the reason, who at Invardia asked and when. Read from cfg.SupportChangeJournal
+/// (written by the updater only), for the Access page's "Support" mark.
+public sealed record SupportAdd(string PrincipalId, string Ticket, string Reason, string RequestedBy, DateTime? AtUtc, long ChangeId);
+
 /// One app role to carry over (#765): who, the ladder role their Entra app role gives, and whether a row already gives at
 /// least that much (then only the "carried over" mark is written -- nothing changes for the person).
 public sealed record CarryOver(string PrincipalId, string PrincipalType, string DisplayName, string? AccountMail, SiRole Role, bool MarkOnly);
@@ -52,6 +57,10 @@ public interface IAccessStore
     /// #765: carries one Entra app role over into this table, once (idempotent). Refused = nothing written (the schema has no
     /// carry-over table yet): the app role keeps counting.
     Task<WriteResult> CarryOverAsync(CarryOver c, CancellationToken ct) => Task.FromResult(new WriteResult(WriteStatus.Refused, "not supported"));
+    /// Owner 2026-12-16: the rows whose NEWEST change Invardia Support made (a signed support change request), by object id
+    /// (lower-case). Empty = none known (also a database without the journal yet).
+    Task<IReadOnlyDictionary<string, SupportAdd>> SupportAddsAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<string, SupportAdd>>(new Dictionary<string, SupportAdd>(StringComparer.OrdinalIgnoreCase));
 }
 
 /// <summary>
@@ -247,6 +256,35 @@ VALUES (LEFT(N'access/' + @PrincipalId, 128), N'access', N'access', N'Set',
 COMMIT;
 SELECT N'Saved' AS Outcome;
 """;
+
+    /// <summary>
+    /// Owner 2026-12-16 (the support add-person action): the people Invardia Support added or raised, where that is still the
+    /// row's NEWEST change (its change-history id is the journal's): a later save on this page takes the mark away. Read only;
+    /// no journal yet = none. The mark comes from the journal the updater alone writes -- never from the "changed by" text.
+    /// </summary>
+    public const string SupportAddsSql = """
+IF OBJECT_ID(N'cfg.SupportChangeJournal') IS NULL OR OBJECT_ID(N'cfg.ChangeLog') IS NULL
+    SELECT CAST(NULL AS nvarchar(64)) AS PrincipalId, CAST(NULL AS nvarchar(64)) AS Ticket, CAST(NULL AS nvarchar(400)) AS Reason,
+           CAST(NULL AS nvarchar(256)) AS RequestedBy, CAST(NULL AS datetime2(0)) AS AtUtc, CAST(NULL AS bigint) AS ChangeId WHERE 1 = 0;
+ELSE
+    SELECT j.PrincipalId, j.Ticket, j.Reason, j.RequestedBy, j.DoneUtc AS AtUtc, j.ChangeId
+    FROM cfg.SupportChangeJournal AS j
+    WHERE j.Outcome IN (N'added', N'raised') AND j.PrincipalId IS NOT NULL AND j.ChangeId IS NOT NULL
+      AND j.ChangeId = (SELECT MAX(c.ChangeId) FROM cfg.ChangeLog AS c WHERE c.Name = LEFT(N'access/' + j.PrincipalId, 128));
+""";
+
+    public async Task<IReadOnlyDictionary<string, SupportAdd>> SupportAddsAsync(CancellationToken ct)
+    {
+        var rows = await _sql.QueryAsync(SupportAddsSql, new Dictionary<string, object?>(), ct);
+        var d = new Dictionary<string, SupportAdd>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in rows)
+        {
+            var id = r.Str("PrincipalId");
+            if (string.IsNullOrWhiteSpace(id)) continue;
+            d[id.Trim().ToLowerInvariant()] = new SupportAdd(id.Trim().ToLowerInvariant(), r.Str("Ticket") ?? "", r.Str("Reason") ?? "", r.Str("RequestedBy") ?? "", r.Date("AtUtc"), r.Long("ChangeId") ?? 0);
+        }
+        return d;
+    }
 
     public const string MissingTableMessage = "this database has no cfg.AccessAssignment table yet -- roles can be assigned here after the Pro settings schema is updated (until then everyone has exactly their Entra app role)";
     public const string LastSuperAdminMessage = "SecurityInsight always keeps at least one SuperAdmin -- make someone else SuperAdmin first";

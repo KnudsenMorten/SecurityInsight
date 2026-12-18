@@ -152,6 +152,7 @@
     "WorkspaceResourceGroup": "Resource group of the Log Analytics workspace used when risk-analysis results are sent to Log Analytics; a risk-analysis-specific override takes precedence when set."
   },
   "retired": {
+    "SI_Update_ForceNamedOnly": "A forced update from Invardia reaches every installation; there is no setting that leaves one out.",
     "SI_ServiceNow_DirectWrite": "The older ServiceNow push was removed: SecurityInsight never writes ServiceNow configuration items itself. The ServiceNow data-out connector sends them to an Import Set table; a value left here is ignored.",
     "SI_VulnSync_ServiceNowDirectWrite": "The older ServiceNow push was removed: SecurityInsight never writes ServiceNow vulnerable items itself. The ServiceNow data-out connector sends them to an Import Set table; a value left here is ignored.",
     "SI_ServiceNow_ImportSetTable": "The older ServiceNow push was removed: the ServiceNow data-out connector sends the CIs (Data out: ServiceNow CI Import Set table). A value left here is ignored.",
@@ -2270,18 +2271,9 @@
       "advanced": false,
       "group": "Sign-in & Azure resources"
     },
-    "SI_Update_ForceNamedOnly": {
-      "label": "Forced updates only when named",
-      "purpose": "Whether this installation follows a forced update from Invardia only when the update's reason names this installation or says all. A forced update cancels the pipeline run that is going, installs the version at once and starts a full run; for the largest installations, whose runs take a day, that is done only when they are named.",
-      "defaultText": "Off: a forced update is followed (it never overrides Pro updates from Invardia when that is off).",
-      "effect": "On: a forced update that does not name this installation (or say all) is not followed; the updater job reports that it was not updated and why, and the installation takes the version with its next normal update.",
-      "whenToChange": "Turn it on for an installation whose pipeline run takes most of a day, so a forced update never cancels it unless it is named.",
-      "advanced": true,
-      "group": "Sign-in & Azure resources"
-    },
     "SI_Update_RenameDisplayNames": {
       "label": "Rename to the agreed names",
-      "purpose": "Whether the update gives this installation's directory objects the names a new installation gets: the engine's application \"SecurityInsight Engine\", the web app's sign-in application \"SecurityInsight\" and the SQL admin group shown as \"SecurityInsight SQL admins\". Only SecurityInsight's earlier names are renamed; a name you chose is kept. Each object is renamed once, read back, and put back if the rename does not take. Azure resources keep their names.",
+      "purpose": "Whether the update gives this installation's directory objects the names a new installation gets: the engine's application \"SecurityInsight Engine\" and the web app's sign-in application \"SecurityInsight\". Only SecurityInsight's earlier names are renamed; a name you chose is kept. Each object is renamed once, read back, and put back if the rename does not take. The SQL admin group keeps its standard name grp-si-sql-admins: where an earlier update renamed it, the update gives it that name back if its identity may change the group, otherwise Invardia support does. Azure resources keep their names.",
       "defaultText": "On",
       "effect": "Off: the update renames nothing and only says, one line each, what it would rename. Where the updater's identity may not rename an application or the SQL admin group, the update says so in one line and an administrator renames with setup\\Set-SIDisplayNames.ps1.",
       "whenToChange": "Turn it off only when your own processes still look for SecurityInsight's applications or the SQL admin group by their earlier names; turn it on again once they use the new names.",
@@ -6396,7 +6388,6 @@
         "SI_LicenseRequest_ContactEmail",
         "SI_InvardiaUpdate_Enabled",
         "SI_InvardiaUpdate_HoldMicrosoftContent",
-        "SI_Update_ForceNamedOnly",
         "SI_Update_RenameDisplayNames",
         "SI_UpdateRing",
         "SI_Telemetry_Enabled",

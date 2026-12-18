@@ -15,6 +15,17 @@
     It needs PowerShell 7.2 (the helper does); a public install is never touched. NEVER throws, never fails or holds the update.
 #>
 
+function New-SIUpdaterTrustSecretReader {
+    <# The -ReadSecret block of the customer CA notice mails: { param($s) <the secret's value> } read from -VaultName, or $null
+       when no vault is named or the reader is not loaded. A .GetNewClosure() block cannot see a dot-sourced function by its
+       name (SIv3-RaSnapshotReaderScope), so the reader is captured first and called through & $kvRead. #>
+    param([AllowEmptyString()][string]$VaultName)
+    $kvRead = ${function:Get-SIKeyVaultSecretValue}
+    if (-not "$VaultName".Trim() -or -not $kvRead) { return $null }
+    $kv = "$VaultName".Trim()
+    { param($s) & $kvRead -VaultName $kv -Name $s }.GetNewClosure()
+}
+
 function Read-SIUpdaterCustomerTrustState {
     <# One cfg.InstallState value (-Name TrustLayer | TrustLayerMail) parsed; $null when there is NONE (no row, an empty value).
        -Strict (re-check nit): a read or parse that FAILS throws 'the record <Name> could not be read' -- told apart from none, so
@@ -96,6 +107,8 @@ function Invoke-SIUpdaterCustomerTrustStep {
                 }
             } catch { $busy = $true }
             if ($busy) { return $null }
+            # its writes send whole templates back: only while the shared image update is kept away
+            if ((Get-Command -Name Test-SIUpdaterMayWriteImages -ErrorAction SilentlyContinue) -and -not (Test-SIUpdaterMayWriteImages -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob $(if ($names['updater']) { [string]$names['updater'] } else { 'caj-si-updater' }) -What 'customer CA certificate')) { return $null }
         }
         $a = @{ Rest = $Rest; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; VaultName = (& $get 'SI_UPDATER_KEY_VAULT'); Names = $names; Previous = $prev; Now = $Now }
         if ($Sleep) { $a['Sleep'] = $Sleep }
@@ -121,7 +134,7 @@ function Invoke-SIUpdaterCustomerTrustStep {
                 if ($Mail) { try { $ok = [bool](& $Mail $n) } catch { $ok = $false } }
                 elseif (Get-Command -Name Send-SIUpdaterNoticeMail -ErrorAction SilentlyContinue) {
                     $kv = & $get 'SI_UPDATER_KEY_VAULT'
-                    $rs = if ($kv -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) { { param($s) Get-SIKeyVaultSecretValue -VaultName $kv -Name $s }.GetNewClosure() } else { $null }
+                    $rs = New-SIUpdaterTrustSecretReader -VaultName $kv
                     $m = Send-SIUpdaterNoticeMail -Notice $n -Store $Store -ReadSecret $rs -SIRoot $root
                     $ok = [bool]$m.Sent
                     if (-not $ok) { Write-UpdLog ('customer CA certificate: the mail ''{0}'' was not sent: {1}' -f $n.Subject, $m.Why) }

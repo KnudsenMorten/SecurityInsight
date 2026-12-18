@@ -51,7 +51,7 @@ function Test-SISetupNewInstallNames {
         the process). ON BY DEFAULT since 2026-10-18 (owner: CR1-CR8 delivered; framework 12.11c -- a NEW install gets the
         new names): only 'false' / '0' / 'no' / 'off' turns it off.
           ON   a NEW install gets the CR5 names (Get-SISetupComponentNames -New, the engine identity id-si-engine, the sign-in
-               app "SecurityInsight", the SQL admin group shown as "SecurityInsight SQL admins");
+               app "SecurityInsight"; the SQL admin group is grp-si-sql-admins in every install -- framework NAMING, groups);
           OFF  a new install gets TODAY's names (ca-si-management, uami-si-*, id-si-<ring>-<edition>-<hosting>, the sign-in
                app "SecurityInsight Management") -- exactly as before step 2.
         An EXISTING install keeps today's resource names either way (Resolve-SIInstallExistingNames): Azure cannot rename them.

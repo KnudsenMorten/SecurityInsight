@@ -23,7 +23,9 @@
 # (installed as a .NET tool under /usr/share/powershell, /usr/bin/pwsh links to it) on the .NET 10 runtime. The old
 # powershell:lts-ubuntu-22.04 image carried PowerShell 7.4 on .NET 8, both out of support on 2026-11-10. Runs as root,
 # as the old base did (no USER is set). Pinned by digest (release\Update-SIBaseImageDigests.ps1).
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:8e275ae10c1e25bad09a33afd15ae38a96fb8c7b7183b3a158a35d58e4dd46da
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:1c547a334138af68cb39bc40ac7cb312d805818994691ac7bd4548340947a0fa
+# so that the base's packages are built anew once
+LABEL org.securityinsight.base-packages="2026-12-17"
 
 # NO POWERSHELL MODULES. SecurityInsight reaches Azure, Log Analytics, storage, Key
 # Vault, Resource Graph, Microsoft Graph and the Log Ingestion API over plain REST

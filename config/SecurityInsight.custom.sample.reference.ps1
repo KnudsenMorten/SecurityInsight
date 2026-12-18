@@ -951,10 +951,6 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # SecurityInsight Pro: the updater job checks Invardia every night for a release approved for this install's ring and
 # applies it (signed, verified, restored on failure). On by default; $false never checks or applies anything.
 # $global:SI_InvardiaUpdate_Enabled = $true
-# SecurityInsight Pro: a forced update from Invardia (it cancels the running pipeline run, installs the version at once and
-# starts a full run) is followed only when its reason names this install or says "all" -- for the largest installs, whose
-# runs take a day. Off by default: a forced update is followed (never past the switch above).
-# $global:SI_Update_ForceNamedOnly = $false
 # SecurityInsight Pro: template packs (new Microsoft content and template updates between releases) wait on Template
 # releases for a manual Install instead of being installed automatically by the updater job. Off by default.
 # $global:SI_InvardiaUpdate_HoldMicrosoftContent = $false
@@ -962,9 +958,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # install so the web app shows it before the updater has run. Not set = the ring in the resource-group name.
 # $global:SI_UpdateRing = 3
 # SecurityInsight Pro: the update gives this install's directory objects the names a new install gets -- the engine's
-# application "SecurityInsight Engine", the web app's sign-in application "SecurityInsight", the SQL admin group shown as
-# "SecurityInsight SQL admins" -- only from SecurityInsight's earlier names (a name you chose is kept), each once, read back
-# and put back if it does not take. On by default; $false leaves the names as they are (the update only says what it would do).
+# application "SecurityInsight Engine", the web app's sign-in application "SecurityInsight" -- only from SecurityInsight's
+# earlier names (a name you chose is kept), each once, read back and put back if it does not take. The SQL admin group keeps
+# its standard name grp-si-sql-admins: where an earlier update renamed it, the update gives it that name back if its identity
+# may change the group, otherwise Invardia support does. On by default; $false leaves the names as they are (the update only says what it would do).
 # $global:SI_Update_RenameDisplayNames = $true
 
 # ---- Invardia support link (telemetry) ----------------------------------------
@@ -8121,10 +8118,12 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #
 # Rename to the agreed names  [SI_Update_RenameDisplayNames]
 #   What it is for:   Whether the update gives this installation's directory objects the names a new installation
-#                     gets: the engine's application "SecurityInsight Engine", the web app's sign-in application
-#                     "SecurityInsight" and the SQL admin group shown as "SecurityInsight SQL admins". Only
-#                     SecurityInsight's earlier names are renamed; a name you chose is kept. Each object is renamed
-#                     once, read back, and put back if the rename does not take. Azure resources keep their names.
+#                     gets: the engine's application "SecurityInsight Engine" and the web app's sign-in application
+#                     "SecurityInsight". Only SecurityInsight's earlier names are renamed; a name you chose is kept.
+#                     Each object is renamed once, read back, and put back if the rename does not take. The SQL admin
+#                     group keeps its standard name grp-si-sql-admins: where an earlier update renamed it, the update
+#                     gives it that name back if its identity may change the group, otherwise Invardia support does.
+#                     Azure resources keep their names.
 #   Default:          On
 #   If you change it: Off: the update renames nothing and only says, one line each, what it would rename. Where the
 #                     updater's identity may not rename an application or the SQL admin group, the update says so in
@@ -8479,25 +8478,6 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     jobs more access than they need. Reversible: correct it and run again.
 #   Recommended:      Keep the default. Change it when: Only if you renamed the destination table.
 #   More info:        https://invardia.com/docs/si/settings/SI_Endpoint_TableName/
-#
-# Forced updates only when named  [SI_Update_ForceNamedOnly]  (advanced)
-#   What it is for:   Whether this installation follows a forced update from Invardia only when the update's reason
-#                     names this installation or says all. A forced update cancels the pipeline run that is going,
-#                     installs the version at once and starts a full run; for the largest installations, whose runs
-#                     take a day, that is done only when they are named.
-#   Default:          Off: a forced update is followed (it never overrides Pro updates from Invardia when that is
-#                     off).
-#   If you change it: On: a forced update that does not name this installation (or say all) is not followed; the
-#                     updater job reports that it was not updated and why, and the installation takes the version with
-#                     its next normal update.
-#   When to change:   Turn it on for an installation whose pipeline run takes most of a day, so a forced update never
-#                     cancels it unless it is named.
-#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
-#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
-#                     jobs more access than they need. Reversible: correct it and run again.
-#   Recommended:      Keep the default. Change it when: Turn it on for an installation whose pipeline run takes most
-#                     of a day, so a forced update never cancels it unless it is named.
-#   More info:        https://invardia.com/docs/si/settings/SI_Update_ForceNamedOnly/
 #
 # Identity data collection rule name  [SI_Identity_DcrName]  (advanced)
 #   What it is for:   The name of the data collection rule the identity engine sends its rows through to Log

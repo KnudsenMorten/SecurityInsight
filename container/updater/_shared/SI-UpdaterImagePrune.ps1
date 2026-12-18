@@ -415,6 +415,14 @@ function Invoke-SIUpdaterImagePrune {
             if ("$($r.Digest)") { $kd = ([string]$r.Digest).ToLowerInvariant(); $null = $keep.Add($kd); if (-not $keepWhy.ContainsKey($kd)) { $keepWhy[$kd] = $rw } }
             if ("$($r.Tag)") { if ($byTag.ContainsKey([string]$r.Tag)) { $kd = [string]$byTag[[string]$r.Tag]; $null = $keep.Add($kd); if (-not $keepWhy.ContainsKey($kd)) { $keepWhy[$kd] = $rw } } elseif (-not "$($r.Digest)") { $missing++ } }
         }
+        # 3.1.94: the rollback anchors of Invardia's shared image update (<repo>:iuprev-<resource>) are ITS to prune -- it rolls
+        # back onto them by digest while a swap is being proven, so SecurityInsight's own clean-up never deletes them
+        foreach ($t in @($byTag.Keys | Where-Object { "$_" -like 'iuprev-*' })) { $kd = [string]$byTag[$t]; if ($keep.Add($kd)) { $keepWhy[$kd] = ('the shared image update''s rollback anchor {0}' -f $t) } }
+        # ... and so are its builds of the newest signed set (<repo>:<version>-iu<set>): one may be built and not swapped in yet
+        # (it builds, waits for an update, then swaps by digest). Its builds of older sets go like every image that does not run.
+        $iuN = @{}; foreach ($t in @($byTag.Keys)) { if ("$t" -cmatch '^\d+\.\d+\.\d+(?:\.\d+)?-iu(\d{1,9})$') { $iuN[[string]$t] = [int]$Matches[1] } }
+        $iuTop = if ($iuN.Count) { [int](@($iuN.Values) | Measure-Object -Maximum).Maximum } else { 0 }
+        foreach ($t in @($iuN.Keys | Where-Object { $iuN[$_] -eq $iuTop })) { $kd = [string]$byTag[$t]; if ($keep.Add($kd)) { $keepWhy[$kd] = ('the shared image update''s newest build {0}' -f $t) } }
         # every kept image read: a multi-platform one keeps its children; its layers feed the base check. Unreadable = keep the repository.
         $unreadable = $false
         $children = New-Object 'System.Collections.Generic.HashSet[string]'   # contract point 5: kept images and child manifests apart
@@ -850,8 +858,8 @@ function Invoke-SIUpdaterPruneSwitchClear {
 
 function Get-SIUpdaterRunningExecutionRefs {
     <# The images RUNNING executions of the install's jobs started with (-Jobs: ARM shape; -Executions { param($JobName) } ->
-       the job's executions, ARM shape) as refs of -LoginServer's registry (@{ Repo; Tag; Digest; From }). Running = status
-       Running / Processing with no end. A job whose executions cannot be read: THROWS (nothing may be deleted then). #>
+       the job's executions, ARM shape) as refs of -LoginServer's registry (@{ Repo; Tag; Digest; From }). Running = every execution
+       that is not Succeeded, Failed or Stopped. A job whose executions cannot be read: THROWS (nothing may be deleted then). #>
     param([object[]]$Jobs = @(), [Parameter(Mandatory)][scriptblock]$Executions, [Parameter(Mandatory)][string]$LoginServer)
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($j in @($Jobs)) {
@@ -859,8 +867,8 @@ function Get-SIUpdaterRunningExecutionRefs {
         foreach ($e in @(& $Executions ([string]$j.name))) {
             if (-not $e) { continue }
             $p = if ($e.PSObject.Properties['properties']) { $e.properties } else { $e }
-            if ("$($p.status)" -notin @('Running', 'Processing')) { continue }
-            if ($p.PSObject.Properties['endTime'] -and "$($p.endTime)".Trim()) { continue }
+            # finished = Succeeded, Failed or Stopped, nothing else (the same rule as the shared image update's): any other status, or none, counts as in use
+            if ("$($p.status)" -in @('Succeeded', 'Failed', 'Stopped')) { continue }
             foreach ($img in @(Get-SIUpdaterResourceImages -Resource $e)) {
                 $r = ConvertTo-SIUpdaterImageRef -Image $img -LoginServer $LoginServer
                 if ($r) { $r | Add-Member -NotePropertyName From -NotePropertyValue ('{0} (running execution {1})' -f $j.name, $e.name) -Force; $out.Add($r) }

@@ -103,7 +103,7 @@ public sealed class SignedRequestStatus
         }
         if (s.WouldRefuse > 0)
             return (LineState.WouldRefuse, string.Create(CultureInfo.InvariantCulture,
-                $"Signed requests: {s.WouldRefuse} change(s) would be refused -- not adopted. Observing since {D(s.RecordedUtc)}; SecurityInsight adopts by itself once {Days} days in a row show none (Operations > Audit trail lists them: signedrequest.change.would-refuse)."));
+                $"Signed requests: {s.WouldRefuse} change(s) would be refused -- not adopted. Observing since {D(s.RecordedUtc)}; SecurityInsight adopts by itself once {Days} days in a row show none ({SI.Management.Web.Navigation.NavModel.PathOf("/Admin/History")} lists them: signedrequest.change.would-refuse)."));
         var on = s.RecordedUtc?.AddDays(Days);
         // #1375: a SuperAdmin switched it back -- said as a warning, with who, when and why; the 14 days start again
         if (s.Reverted is not null && !(on is { } r && r <= nowUtc))

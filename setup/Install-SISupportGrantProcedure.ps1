@@ -69,7 +69,12 @@ param(
     [scriptblock]$Arm, [scriptblock]$Graph, [scriptblock]$Sql,
     [switch]$PassThru,
     # TEST SEAM: the support grant's open / close (the Support session's Open- / Close-InvardiaSupportGrant)
-    [System.Collections.IDictionary]$SupportGrant
+    [System.Collections.IDictionary]$SupportGrant,
+    # SUPPORT-CHANGE-SIGNED-1 (#1667): the SUP ticket a signed support grant open needs at an install on 3.1.99 or later (else the Support session's)
+    [string]$Ticket = '',
+    # SUPPORT-CHANGE-SIGNED-1: open the support grant signed (-Signed) or unsigned (-Unsigned) whatever the install's version tag says
+    [switch]$Signed,
+    [switch]$Unsigned
 )
 #Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
 # framework section 12.7 / 12.10 (SCRIPT-DOC-1): the documentation link first, a transcript of the run, -WhatIf writes nothing
@@ -147,7 +152,7 @@ else {
     # A grant that cannot be opened = no step made, said plainly (an install without the signed procedures cannot open
     # one: there the database setup job caj-si-dbinit, or the customer's admin, runs this).
     $sg = $SupportGrant
-    if (-not $sg) { $sg = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount }
+    if (-not $sg) { $sg = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount -Ticket $Ticket -OpenMode $(if ($Signed) { 'signed' } elseif ($Unsigned) { 'unsigned' } else { '' }) }
     $ga = Get-SISupportGrantArgs -SupportGrant $sg -Say { param([string]$t, [string]$c) Write-Host ('  ' + $t) -ForegroundColor $(if ($c) { $c } else { 'Gray' }) }
     $ga['Purpose'] = ('the support grant''s database steps ({0}) in {1}' -f ($dbSteps -join ', '), ($dbs -join ', ')); $ga['Tool'] = 'Install-SISupportGrantProcedure'
     $ga['GrantLevel'] = 'setup'; $ga['WriteKind'] = 'setting'; $ga['Do'] = $runSteps
@@ -199,6 +204,9 @@ if ($chosen -contains 'roles') {
               -SupportPrincipalId $(if ($sp) { [string]$sp.Id } else { '' }) -WhatIf:(-not $Apply) `
               -RemoveHow 'for the customer''s admin: Azure portal > the job > Access control (IAM) > Role assignments > remove the Invardia Support app'
     foreach ($l in @($tr.Lines)) { if ($l.Level -eq 'warn') { $result.Lines.Add(('roles: {0}' -f $l.Text)) } else { & $say $(if ($Apply) { 'Green' } else { 'Cyan' }) $(if ($Apply) { $l.Text } else { 'PLAN ' + $l.Text }) } }
+    # SUPPORT-CHANGE-SIGNED-1 point 4 (#1667): read back that only the Support app may put a request on the queue (setup AND update)
+    $qs = Test-SISupportGrantQueueSenders -Arm $seams.Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount -SupportPrincipalId $(if ($sp) { [string]$sp.Id } else { '' })
+    foreach ($l in @($qs.Lines)) { $result.Lines.Add(('roles: {0}' -f $l.Text)) }
 }
 
 # ---- THE READ-BACK ----
@@ -207,7 +215,7 @@ foreach ($db in $dbs) {
     try {
         $st = ConvertFrom-SISupportGrantState -Row (@(& $call $db 'read-back (read-only)' (Get-SISupportGrantStateSql -ClientId $SupportAppId) $true)[0])
         $result.Databases += $st
-        if ($st.Ok) { & $say 'Green' ('{0}: in place -- 4 procedures signed (2099, key removed), the read-only role, consent {1}, the engine may EXECUTE them' -f $db, $st.Consent) }
+        if ($st.Ok) { & $say 'Green' ('{0}: in place -- 4 procedures signed (2099, key removed), the read-only role, consent {1}, the engine may EXECUTE them{2}' -f $db, $st.Consent, $(if ($st.ClaimExecute -eq $true) { ' and the claim of signed requests' } else { '' })) }
         else { $all = $false; foreach ($l in $st.Lines) { & $say 'Yellow' ('{0}: {1}' -f $db, $l) } }
         # SHOWPLAN on the read-only role (owner 2026-11-27): a note only, never a failure
         foreach ($nt in @($(if ($st -and $st.PSObject.Properties['Notes']) { $st.Notes }) | Where-Object { $_ })) { & $say 'Gray' ('{0}: note -- {1}' -f $db, $nt) }

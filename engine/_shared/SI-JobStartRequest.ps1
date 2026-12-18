@@ -10,7 +10,7 @@
       3. it binds the row to the execution the start returned (ExecutionName) -- or, when the start failed, closes it as
          failed, so no later execution ever runs a start the person was told did not happen.
     This file is the job's side, run by the container entrypoint before the execution guard:
-      * Invoke-SIJobStartRequestClaim claims the row bound to THIS execution (one UPDATE ... OUTPUT). A scheduled execution
+      * Invoke-SIJobStartRequestClaim claims the row bound to THIS execution (one UPDATE ... OUTPUT INTO). A scheduled execution
         never takes a person's request. When the web app has written a row for this job but not yet bound it (the few
         seconds between the start and the bind), the claim waits for the bind, at most $script:SIJobStartRequestBindWaitSeconds;
       * only the names allowed for this job are set (Get-SIJobStartRequestAllowed) -- anything else is said and dropped,
@@ -26,7 +26,13 @@
     (Invoke-SIJobRunnerStarts). Only the jobs and values in $script:SIJobRunnerStartAllowed: today the connector page's
     ServiceNow check (the mail job with SI_SNOW_VERIFY). Never while that job runs (the row waits for the next wake-up);
     one nobody started within $script:SIJobRunnerStartMaxAgeMinutes is closed as expired.
-    NEVER THROWS: no database, an older schema or a read that fails = the run goes on as configured. PS 5.1 safe.
+    NEVER THROWS: no database, an older schema or a read that fails = the run goes on as configured -- EXCEPT a start that a
+    request with an option the person CHOSE is bound to, while it cannot be taken (#1696): the answer then says Stop, and the
+    container entrypoint ends the run before its engine (it would send the mail they switched off, or run every report). A
+    request that only says who started the run never stops it -- nor any run of a job without options of its own: asset tagging
+    signs in as its own identity, which may read this table but not write it, so its claim is always refused.
+    cfg.JobTriggerRequest HAS A TRIGGER (TR_JobTriggerRequest_Guard, AFTER UPDATE): SQL Server refuses an UPDATE ... OUTPUT on it
+    without INTO, so every statement here that answers rows puts them in a table variable first. PS 5.1 safe.
 #>
 
 # #1391 (owner's click test on internal 3.1.50, 2026-11-25: "we cannot have that admins cannot use the gui"): THE LISTS ARE
@@ -79,19 +85,64 @@ function Get-SIJobStartRequestAllowed {
     $names
 }
 
+function Get-SIJobStartRequestOwnOptions {
+    <# PURE. The options a person can choose for job -Job: its allowed names without those every job has (who started it). #>
+    param([string]$Job)
+    @(Get-SIJobStartRequestAllowed -Job $Job | Where-Object { @($script:SIJobStartRequestAllowed['*']) -cnotcontains $_ })
+}
+
 function Get-SIJobStartRequestClaimSql {
     # the row bound to this execution, else (oldest first) one handed back by a skipped execution of the same job
+    # (OUTPUT INTO: the table has an UPDATE trigger -- without INTO SQL Server refuses the statement, #1696)
     @"
+SET NOCOUNT ON;
+DECLARE @taken TABLE (RequestId bigint NOT NULL, EnvJson nvarchar(4000) NULL, RequestedBy nvarchar(256) NULL, BoundTo nvarchar(128) NULL);
 UPDATE r SET AppliedUtc = SYSUTCDATETIME(), Outcome = N'applied', ExecutionName = @Exec, Detail = N'taken by execution ' + @Exec
-OUTPUT inserted.RequestId, inserted.EnvJson, inserted.RequestedBy, deleted.ExecutionName AS BoundTo
+OUTPUT inserted.RequestId, inserted.EnvJson, inserted.RequestedBy, deleted.ExecutionName INTO @taken (RequestId, EnvJson, RequestedBy, BoundTo)
 FROM cfg.JobTriggerRequest r
 WHERE r.RequestId = (SELECT TOP (1) q.RequestId FROM cfg.JobTriggerRequest q WITH (UPDLOCK, READPAST)
                      WHERE q.JobName = @Job AND q.Action = N'start-env' AND q.AppliedUtc IS NULL
                        AND q.RequestedUtc >= DATEADD(MINUTE, -@MaxAge, SYSUTCDATETIME())
                        AND (q.ExecutionName = @Exec OR (q.ExecutionName IS NULL AND q.Outcome = N'handed-back'))
                      ORDER BY CASE WHEN q.ExecutionName = @Exec THEN 0 ELSE 1 END, q.RequestId)
-  AND r.AppliedUtc IS NULL
+  AND r.AppliedUtc IS NULL;
+SELECT RequestId, EnvJson, RequestedBy, BoundTo FROM @taken;
 "@
+}
+
+function Get-SIJobStartRequestBoundSql {
+    # #1696: is a person's start bound to THIS execution and not taken yet? (read only)
+    'SELECT COUNT(*) FROM cfg.JobTriggerRequest WHERE JobName = @Job AND Action = N''start-env'' AND AppliedUtc IS NULL AND ExecutionName = @Exec'
+}
+
+function Get-SIJobStartRequestBoundValuesSql {
+    # #1696: the values of that request (read only: nothing is taken)
+    'SELECT TOP (1) EnvJson FROM cfg.JobTriggerRequest WHERE JobName = @Job AND Action = N''start-env'' AND AppliedUtc IS NULL AND ExecutionName = @Exec ORDER BY RequestId'
+}
+
+function Test-SIJobStartRequestStops {
+    <#
+        #1696: the claim was refused -- does a request bound to THIS execution carry an option the person chose? $true also when
+        one is bound and its values cannot be read. Only for a job with options of its own (the caller checks). Waits for a start
+        being bound right now, as the claim does (-Waited: the seconds it waited already). Throws what the database throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$Job, [string]$Execution, [string[]]$Own, [int]$Waited, [int]$BindWaitSeconds, [scriptblock]$Sleep)
+    while ($true) {
+        $n = 0; [void][int]::TryParse([string](& $Invoke (Get-SIJobStartRequestBoundSql) @{ Job = $Job; Exec = $Execution } 'scalar'), [ref]$n)
+        if ($n -gt 0) {
+            $json = $null
+            try { $row = @(& $Invoke (Get-SIJobStartRequestBoundValuesSql) @{ Job = $Job; Exec = $Execution } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0] } catch { return $true }
+            if ($null -eq $row) { return $true }
+            $json = [string]$(if ($row -is [System.Collections.IDictionary]) { $row['EnvJson'] } else { $row.EnvJson })
+            if (-not $json.Trim()) { return $false }
+            $o = $null; try { $o = $json | ConvertFrom-Json -ErrorAction Stop } catch { return $true }
+            if ($null -eq $o -or $o -isnot [System.Management.Automation.PSCustomObject]) { return $true }
+            return [bool]@($o.PSObject.Properties | Where-Object { $Own -ccontains [string]$_.Name }).Count
+        }
+        $n = 0; [void][int]::TryParse([string](& $Invoke (Get-SIJobStartRequestUnboundSql) @{ Job = $Job } 'scalar'), [ref]$n)
+        if ($n -le 0 -or $Waited -ge $BindWaitSeconds) { return $false }
+        & $Sleep 3; $Waited += 3
+    }
 }
 
 function Get-SIJobStartRequestUnboundSql {
@@ -109,7 +160,10 @@ function Get-SIJobRunnerStartPendingSql {
 
 function Get-SIJobRunnerStartTakeSql {
     # one wake-up only: the row is taken before the start, so two wake-ups never start it twice
-    "UPDATE cfg.JobTriggerRequest SET Outcome = N'runner-starting' OUTPUT inserted.RequestId WHERE RequestId = @Id AND Outcome = N'runner-start' AND AppliedUtc IS NULL AND ExecutionName IS NULL"
+    # (OUTPUT INTO: the table has an UPDATE trigger, #1696)
+    "SET NOCOUNT ON; DECLARE @taken TABLE (RequestId bigint NOT NULL); " +
+    "UPDATE cfg.JobTriggerRequest SET Outcome = N'runner-starting' OUTPUT inserted.RequestId INTO @taken (RequestId) WHERE RequestId = @Id AND Outcome = N'runner-start' AND AppliedUtc IS NULL AND ExecutionName IS NULL; " +
+    "SELECT RequestId FROM @taken;"
 }
 
 function Get-SIJobRunnerStartBindSql {
@@ -171,7 +225,7 @@ function Invoke-SIJobRunnerStarts {
             $out.Add([pscustomobject]@{ RequestId = $req.RequestId; Job = $req.JobName; Outcome = 'waiting'; Detail = 'the job runs now' }); continue
         }
         $taken = @()
-        try { $taken = @(& $Invoke (Get-SIJobRunnerStartTakeSql) @{ Id = $req.RequestId } 'reader' | Where-Object { $null -ne $_ }) } catch { $taken = @() }
+        try { $taken = @(& $Invoke (Get-SIJobRunnerStartTakeSql) @{ Id = $req.RequestId } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) } catch { $taken = @() }
         if (-not $taken.Count) { $out.Add([pscustomobject]@{ RequestId = $req.RequestId; Job = $req.JobName; Outcome = 'taken-elsewhere'; Detail = '' }); continue }
         $exec = ''
         try { $exec = [string](& $Start $req.JobName) } catch {
@@ -219,18 +273,19 @@ function ConvertFrom-SIJobStartRequestEnv {
 function Invoke-SIJobStartRequestClaim {
     <#
         Claims this execution's start request and sets its allowed values in the process environment. -Invoke: the Pro
-        database seam (sql, params, mode). @{ Claimed; RequestId; Names; Line }. Never throws.
+        database seam (sql, params, mode). @{ Claimed; RequestId; Names; Line; Stop }. Stop: a person's start with an option
+        they chose is bound to this execution, but could not be taken -- the caller ends the run (#1696). Never throws.
     #>
     param([scriptblock]$Invoke, [string]$Job, [string]$Execution, [int]$MaxAgeMinutes = (Initialize-SIJobStartRequestLists).MaxAgeMinutes,
           [int]$BindWaitSeconds = (Initialize-SIJobStartRequestLists).BindWaitSeconds, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
     $null = Initialize-SIJobStartRequestLists
-    $none =@{ Claimed = $false; RequestId = $null; Names = @(); Line = '' }
+    $none = @{ Claimed = $false; RequestId = $null; Names = @(); Line = ''; Stop = $false }
     if (-not $Invoke -or -not $Job -or -not $Execution) { return $none }
     $p = @{ Job = $Job; Exec = $Execution; MaxAge = $MaxAgeMinutes }
     $rows = @(); $waited = 0
     try {
         while ($true) {
-            $rows = @(& $Invoke (Get-SIJobStartRequestClaimSql) $p 'reader' | Where-Object { $null -ne $_ })
+            $rows = @(& $Invoke (Get-SIJobStartRequestClaimSql) $p 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })   # (the seam answers ONE list: an empty one is no row)
             if ($rows.Count -or $waited -ge $BindWaitSeconds) { break }
             # nothing bound to this execution: wait only while a start of this job is in flight (written, not yet bound)
             $inFlight = 0; [void][int]::TryParse([string](& $Invoke (Get-SIJobStartRequestUnboundSql) @{ Job = $Job } 'scalar'), [ref]$inFlight)
@@ -238,8 +293,23 @@ function Invoke-SIJobStartRequestClaim {
             & $Sleep 3; $waited += 3
         }
     } catch {
-        # an older schema (no start-env yet) or no read right: the run goes on as configured
-        $none.Line = ('[start-request] the start request could not be read ({0}) -- the run goes on as configured' -f (([string]$_.Exception.Message) -split "`n")[0])
+        $why = (([string]$_.Exception.Message) -split "`n")[0]
+        # #1696: a start with an option the person chose never runs without it. The row is left as it is: nothing is taken,
+        # nothing is closed. Not asked when the job has no options of its own, or when the database did not open at all (asking
+        # again would only wait the same time once more, and nothing could be told).
+        $own = @(Get-SIJobStartRequestOwnOptions -Job $Job)
+        $opened = $true; for ($x = $_.Exception; $x; $x = $x.InnerException) { if ($x.Data -and $x.Data['SIOpenFailed']) { $opened = $false; break } }
+        if ($own.Count -and $opened) {
+            $stop = $false
+            try { $stop = [bool](Test-SIJobStartRequestStops -Invoke $Invoke -Job $Job -Execution $Execution -Own $own -Waited $waited -BindWaitSeconds $BindWaitSeconds -Sleep $Sleep) } catch { $stop = $false }
+            if ($stop) {
+                $none.Stop = $true
+                $none.Line = ('[start-request] a person started this run, but the options they chose could not be read ({0}) -- the run stops here and nothing was done; start it again' -f $why)
+                return $none
+            }
+        }
+        # no option of a person at stake (a scheduled run, only who started it), an older schema or no read right: as configured
+        $none.Line = ('[start-request] the start request could not be read ({0}) -- the run goes on as configured' -f $why)
         return $none
     }
     if (-not $rows.Count) { return $none }
@@ -254,7 +324,7 @@ function Invoke-SIJobStartRequestClaim {
     if ($handedBack -and @($c.Dropped | Where-Object { $script:SIJobStartRequestBoundOnly -ccontains $_ }).Count) {
         $line += ' -- the request was handed back by another execution: it never changes this run''s report, Log Analytics or mail'
     }
-    @{ Claimed = $true; RequestId = (& $get 'RequestId'); Names = @($c.Env.Keys); Line = $line }
+    @{ Claimed = $true; RequestId = (& $get 'RequestId'); Names = @($c.Env.Keys); Line = $line; Stop = $false }
 }
 
 function Invoke-SIJobStartRequestRelease {
@@ -273,7 +343,7 @@ function Invoke-SIJobStartRequestIsolated {
         were never set -- the half-hourly status report stopped ("'pro' is not a valid Edition ()", no endpoint). Here
         nothing the guard file defines outlives the call, and the process-wide database seam it remembers is put back as it
         was, so the engine starts exactly as before. -Invoke: the database seam itself (tests); no guard file is loaded then.
-        Claim: @{ Claimed; RequestId; Names; Line }. Hand-back: $true / $false. Never throws.
+        Claim: @{ Claimed; RequestId; Names; Line; Stop }. Hand-back: $true / $false. Never throws.
     #>
     param([string]$GuardPath, [string]$Job, [string]$Execution, $RequestId, [scriptblock]$Invoke, [scriptblock]$Sleep)
     $keep = @{}; foreach ($n in 'SI_GuardProInvoke', 'SI_GuardInvoke') { $keep[$n] = Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
@@ -287,7 +357,7 @@ function Invoke-SIJobStartRequestIsolated {
         return (Invoke-SIJobStartRequestClaim @a)
     } catch {
         if ($PSBoundParameters.ContainsKey('RequestId')) { return $false }
-        return @{ Claimed = $false; RequestId = $null; Names = @(); Line = ('[start-request] the start request could not be read ({0}) -- the run goes on as configured' -f (([string]$_.Exception.Message) -split "`n")[0]) }
+        return @{ Claimed = $false; RequestId = $null; Names = @(); Stop = $false; Line = ('[start-request] the start request could not be read ({0}) -- the run goes on as configured' -f (([string]$_.Exception.Message) -split "`n")[0]) }
     } finally {
         foreach ($n in $keep.Keys) { Set-Variable -Name $n -Scope Global -Value $keep[$n] }
     }

@@ -102,13 +102,15 @@ function Invoke-SIDataHealthGraphBatch {
 
 function Send-SIDataHealthGraphBatch {
     <# The real batch transport: ONE POST to Graph's $batch endpoint carrying only GETs (read-only); a refused batch (429 /
-       5xx) is tried 3 times, after its Retry-After (else 5 s then 10 s); any other failure throws. #>
-    param([Parameter(Mandatory)][object[]]$Requests, [Parameter(Mandatory)][string]$Token, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+       5xx) is tried 3 times, after its Retry-After (else 5 s then 10 s); any other failure throws. -ApiVersion beta: only
+       for a property v1.0 does not have (a batch's urls are relative to its endpoint's version). #>
+    param([Parameter(Mandatory)][object[]]$Requests, [Parameter(Mandatory)][string]$Token, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
+          [ValidateSet('v1.0', 'beta')][string]$ApiVersion = 'v1.0')
     foreach ($q in $Requests) { if ([string]$q.method -ne 'GET') { throw 'the data health check sends only reads' } }
     $body = ConvertTo-Json -InputObject @{ requests = @($Requests) } -Depth 5 -Compress
     $h = @{ Authorization = ('Bearer ' + $Token) }
     for ($a = 1; $a -le 3; $a++) {
-        try { return (Invoke-RestMethod -Uri 'https://graph.microsoft.com/v1.0/$batch' -Method Post -Headers $h -Body $body -ContentType 'application/json' -ErrorAction Stop) }
+        try { return (Invoke-RestMethod -Uri ('https://graph.microsoft.com/{0}/$batch' -f $ApiVersion) -Method Post -Headers $h -Body $body -ContentType 'application/json' -ErrorAction Stop) }
         catch {
             $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }
             if ($a -lt 3 -and ($code -eq 429 -or $code -ge 500)) {

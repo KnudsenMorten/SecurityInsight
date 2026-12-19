@@ -1181,7 +1181,7 @@
       "capabilities": [],
       "licences": []
     },
-    "customerText": "Invardia offered an older SecurityInsight version than the one this installation runs, without marking it as a planned rollback. SecurityInsight stayed on its current version and changed nothing. Nothing to do; SecurityInsight's support team looks at it.",
+    "customerText": "Invardia offered an older SecurityInsight version than the one this installation runs, and it was not a valid planned rollback. SecurityInsight stayed on its current version and changed nothing. Nothing to do; SecurityInsight's support team looks at it.",
     "internalNote": "Framework UPDATE-1.2 / ROLLBACK-MARK-1, SI #1677: the updater (container/updater/_shared/SI-UpdaterInvardia.ps1 Get-SIUpdaterInvardiaCodeDecision, the template pack step, and the Community route) installs a version LOWER than the highest it knows the install runs (the jobs, the release it last applied, the install's record; none known = nothing is installed) only when the SIGNED manifest carries \"rollback\": true (a JSON boolean, read from the verified manifestB64 bytes only). Without it: one 'code REFUSED' / 'templates REFUSED' line in the update log, this code on the run report (step manifest / template-pack), cfg update state lastAction 'refused'; nothing downloaded, rolled or recorded as applied; the next scheduled check reads the manifest again.",
     "whoActs": "support",
     "priority": "P3",
@@ -1411,6 +1411,93 @@
     "since": null
   },
   {
+    "code": "si-upd-0825",
+    "title": "This installation has no job for Microsoft's security images",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "The job that installs Microsoft's newest security images cannot run at this installation, because the update job signs in with a certificate and not with its managed identity. Everything keeps working, but Microsoft's newest images reach this installation only when a new SecurityInsight version is installed. Support helps you switch the update job to its managed identity.",
+    "internalNote": "SI 3.1.105 (independent review 2026-12-19): caj-si-image-update runs only as the updater's managed identity; an updater with SI_UPDATER_AUTH not ManagedIdentity (setup/Install-SIUpdaterJob.ps1 without -UseManagedIdentity) gets no such job (setup/_shared/SI-ImageUpdateJob.ps1 Test-SIImageUpdateJobMayBeMade). Until 3.1.105 that was one log line. Raised on the run report at the end of every update until the job is made.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read SI_UPDATER_AUTH on caj-si-updater: anything but ManagedIdentity is the cause. Agree a time with the customer and move the updater to its managed identity with the published update-job setup script."
+      },
+      {
+        "who": "support",
+        "text": "After the next update, check that caj-si-image-update is there and that its next 15-minute execution ended well. This message then ends by itself."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0824",
+    "title": "The security image job was put back on its earlier image",
+    "causeClass": "held-last-good",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "The job that installs Microsoft's security images gave itself a new image that did not work. SecurityInsight put it back on the earlier image, and it runs again. Your other jobs and the web app are not affected. Nothing is needed from you.",
+    "internalNote": "SI #1712 (e) (framework IMAGE-NO-VERSION-1 point 5): the updater's fallback Invoke-SIImageUpdateJobPutBack (setup/_shared/SI-ImageUpdateJob.ps1) put caj-si-image-update back on the released image by digest, read back: its own record said broken, or its last three executions after its swap failed. Before 3.1.104 the same event came without a code. The job moves its own image again with the next base set.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the line with si-upd-0824 and the failed executions of caj-si-image-update before it: they say why the new image did not start. Nothing is changed at the install by hand."
+      },
+      {
+        "who": "support",
+        "text": "Check that the next 15-minute execution of caj-si-image-update ended well. If it did not, hand the case to Invardia: the image tool is Invardia's."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0823",
+    "title": "A security release waits because the update job could not be started",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "A security release of SecurityInsight is ready for this installation, but Azure refused to start the update job three times or more. Your installation keeps running on its current version. SecurityInsight tries again by itself, and at every normal update time, until the release is installed. Check that the job caj-si-updater is not disabled in your SecurityInsight resource group.",
+    "internalNote": "SI #1722 (framework UPDATE-1.6 (g)): the 15-minute image check (container/updater/_shared/SI-UpdaterImageCheck.ps1 Invoke-SIUpdaterSecurityStart) found a release whose signed manifest says lane 'security' and could not start caj-si-updater. Raised on the run report from the third refused start in a row on. The tries go on (1, 2, then every 4 hours) and the daily runs try too; it ends when a start succeeds, the release is installed or a newer one replaces it. State: cfg.InstallState 'SecurityReleaseStart'. Invardia ruling 2026-12-19: a security release is never given up.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the newest image check's line with si-upd-0823: it names Azure's own reason for the refusal. Ask the customer whether caj-si-updater was disabled on purpose; nothing is enabled or started by hand at the install without the customer's yes."
+      },
+      {
+        "who": "support",
+        "text": "Once Azure accepts the start, the next check starts the updater by itself and this message ends."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
     "code": "si-upd-0822",
     "title": "The update job waits for its rights on the queues that start it",
     "causeClass": "permission",
@@ -1447,7 +1534,7 @@
       "capabilities": [],
       "licences": []
     },
-    "customerText": "SecurityInsight narrows the right its engine has on its own jobs: from the whole resource group to each of its own jobs. At this install the broader right is still there, or the narrower right could not be confirmed on every job, so the broader right is kept for now. Everything keeps working, and Microsoft's newest security images are still applied automatically. SecurityInsight tries again at every update; nothing is needed from you unless support asks.",
+    "customerText": "SecurityInsight narrows the right its engine has on its own jobs: from the whole resource group to each of its own jobs. At this install the broader right is still there, or the narrower right could not be confirmed on every job, so the broader right is kept for now. The same message comes when the engine holds such a right from outside the resource group, or one that SecurityInsight did not give: SecurityInsight cannot take that one away itself, and support does it with you. Everything keeps working, and Microsoft's newest security images are still applied automatically. SecurityInsight tries again at every update; nothing is needed from you unless support asks.",
     "internalNote": "Framework RIGHTS-1 7b (Invardia agreed 2026-12-18). The updater (Start-SIUpdater.ps1 Invoke-SIUpdaterEngineJobGrantsStep -> setup\\_shared\\SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove) removes the engine identity's 'Container Apps Jobs Contributor' on the install's resource group only when every per-job assignment (one per engine-own job, stable name) reads back again right before the removal, the queue starts of the jobs of another identity are ready (cfg.UpdaterWakeState 'UpdaterWakeQueue' + 'UpdaterWakeRights'.ready names all five si-wake-* queues) and (owner 2026-12-18, relayed by Invardia: 'it is blocking rollouts more than it protects') Invardia's shared image-update job caj-si-image-update has run green at the install at least once (its tag invardia-iu-result applied / nothing-new / nothing-to-move, first seen kept as rgRight.imageGreenUtc; not yet = kept, no code). Raised when a per-job assignment did not read back (the resource-group right is KEPT, nothing else changed) or the removal did not read back as gone; also a WARNING line on the run report when caj-si-image-update is made while that right is still there or cannot be read (setup\\_shared\\SI-ImageUpdateJob.ps1 Test-SIImageUpdateJobMayBeMade). Record: cfg.UpdaterWakeState 'EngineJobGrants'.rgRight {state, code, sinceUtc, imageGreenUtc} (the updater's own row); raised by the heartbeat within 3 days of that record and on the updater's run report (step engine-job-rights, a warning, never a failed update). A rights check only warns: it never holds the image-update job, an image update or a release.",
     "whoActs": "support",
     "priority": "P2",
@@ -1459,6 +1546,10 @@
       {
         "who": "support",
         "text": "Read the newest update's log lines that start with 'engine job rights:': they name the job whose per-job right did not read back, or the removal that did not read back. Nothing is changed at the install for it: the next update (pulled by the install itself) grants, reads back and removes again by itself, and this message ends."
+      },
+      {
+        "who": "support",
+        "text": "If the line names a right above the resource group, or one that SecurityInsight did not give: the updater cannot remove it. Invardia removes exactly that role assignment by hand, once, after the per-job rights read back."
       },
       {
         "who": "support",

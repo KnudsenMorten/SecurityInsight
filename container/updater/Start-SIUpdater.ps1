@@ -52,7 +52,8 @@
     THE CUSTOMER'S SWITCHES (owner decision 2026-10-05; engine/_shared/SI-ProAutomation.ps1), both ON by default:
       SI_LicenseRequest_Auto    (job: SI_LICENSE_REQUEST_AUTO)    the licence request step; off = Invardia is not asked.
       SI_InvardiaUpdate_Enabled (job: SI_INVARDIA_UPDATE_ENABLED) the Invardia pull; off = no install key claim, no
-                                manifest, nothing applied -- the run says so and ends.
+                                manifest, nothing applied -- the run says so and ends. (#1722: a SECURITY release passes
+                                the switch only once SI-ProAutomation.ps1 SecurityPassesSwitch is on; it is off.)
       The Pro settings database (the Settings page) wins over the job's environment; a database that cannot be read
       skips both steps for that run.
 #>
@@ -366,7 +367,7 @@ function Invoke-SIUpdaterSupportTrigger {
         # #1163: the leftover rights said before -- read only from the Pro database (no consent is read: nothing is judged)
         $said = ''
         $sqlSeam = $null
-        if ($Store -and $Store.Invoke) { $sqlSeam = { param($Query, $Params, $Mode) & $Store.Invoke $Query $null 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } } }
+        if ($Store -and $Store.Invoke) { $sqlSeam = { param($Query, $Params, $Mode) & $Store.Invoke $Query $null 'reader' | ForEach-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } } }
         if ($sqlSeam) {
             try { $row = @(& $sqlSeam (Get-SISupportGrantLeftoverSql -Read) $null 'reader' | Where-Object { $null -ne $_ })[0]; if ($row -and $row.PSObject.Properties['Value']) { $said = [string]$row.Value } } catch { $said = '' }
         }
@@ -925,7 +926,7 @@ function Invoke-SIUpdaterSupportQueryStep {
         # THE TRUSTED ROW (cfg.SupportQueryInstall: written only by the updater, the engine DENIED every write) -- the ONLY
         # recorded state the Sender logic uses: the level when Invardia was not read, and the recorded app. Nothing from
         # cfg.InstallState (an engine-writable table) feeds it.
-        $readRow = { @(& $Store.Invoke (Get-SISupportQueryInstallSql -Read) @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } | Where-Object { $null -ne $_ })[0] }
+        $readRow = { @(& $Store.Invoke (Get-SISupportQueryInstallSql -Read) @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } | Where-Object { $null -ne $_ })[0] }
         $have = $null; try { $have = & $readRow } catch { $have = $null }
         # a row there that the UPDATER did not write is NOT trusted: no fallback, no recorded app; rewritten in full below
         $trusted = -not ($have -and [int]$have.RowThere -eq 1 -and [string]$have.UpdatedBy -ne 'caj-si-updater')
@@ -1625,7 +1626,7 @@ function ConvertTo-SIUpdaterPipelineScheduleValue {
 
 function Save-SIUpdaterInstallStateValue {
     <# One cfg.InstallState row (-Name, -Value) written by the updater. Never throws: $true written, $false not. #>
-    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases')][string]$Name, [AllowEmptyString()][string]$Value)
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases', 'SecurityReleaseStart')][string]$Name, [AllowEmptyString()][string]$Value)
     if (-not "$Value".Trim()) { return $false }
     $sql = @'
 IF OBJECT_ID('cfg.InstallState') IS NOT NULL
@@ -2151,6 +2152,9 @@ function Invoke-SIUpdaterCore {
         $null = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $siAutoRoot -Store $proStore -ResourceGroup $rg -SubscriptionId $sub -Env $Env -Seams @{ Sleep = $pdSleep }
         $global:SI_UpdaterStep = 'settings'
     }
+    # every install's 15-minute check runs on the same quarter hour: each starts at its own second of the first minute -- HERE, before
+    # the first call this run makes to Invardia (the registration below)
+    if ((& $get 'SI_UPDATER_MODE') -ieq 'image-check' -and (Get-Command -Name Wait-SIStartOffset -ErrorAction SilentlyContinue)) { $null = Wait-SIStartOffset }
     # 3.1.100 (framework PRIVATE-SUPPORT-READ-1): the read identity id-si-support-read REGISTERED at Invardia on EVERY run --
     # the 15-minute image check, a nightly run with nothing to roll, the post-roll / forced / apply-settings runs -- in THIS
     # code, once per run (the roll no longer registers: it runs in the OLD updater's code). The identity is read only; one
@@ -2480,10 +2484,16 @@ function Invoke-SIUpdaterCore {
     # Pro updates from Invardia: off when the customer switched SI_InvardiaUpdate_Enabled off (it is ON by default).
     $updSwitch = if ($switches) { $switches['SI_InvardiaUpdate_Enabled'] } else { $null }
     if ($updSwitch) { Write-UpdLog ("Pro updates: {0}" -f $updSwitch.Text) }
-    if ($updSwitch -and -not $updSwitch.On) { return 0 }
+    # #1722 (framework UPDATE-1.6 (g)): switched off = NOTHING is installed -- unless the owner decided that a release whose SIGNED
+    # manifest says lane "security" passes the switch (Test-SIProSecurityPassesSwitch; off). A switch that could not be read: nothing
+    $secOnly = [bool]($updSwitch -and -not $updSwitch.On)
+    if ($secOnly -and ("$($updSwitch.Source)" -eq 'unreadable' -or -not (Test-SIProSecurityPassesSwitch))) { return 0 }
     if ($proSql -and $proDb -and -not $proStore) { throw "the Pro settings database could not be opened: $proStoreError" }
-    $rcInvardia = (Invoke-SIUpdaterFromInvardia -Env $Env -SubscriptionId $sub -ResourceGroup $rg -AcrName $acrName -Blocked $blocked -Store $proStore `
+    $secArg = @{}; if ($secOnly) { $secArg.SecurityOnly = $true }
+    $rcInvardia = (Invoke-SIUpdaterFromInvardia -Env $Env @secArg -SubscriptionId $sub -ResourceGroup $rg -AcrName $acrName -Blocked $blocked -Store $proStore `
                 -Deployed (Get-SIUpdaterDeployed -ResourceGroup $rg -AcrName $acrName -SubscriptionId $sub -Env $Env) -AcceptFingerprint (& $get 'SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT'))
+    # (updates off and no security release installed: none of the steps that follow an update)
+    if ($secOnly -and -not $global:SI_UpdaterSecurityRelease) { return $rcInvardia }
     Invoke-SIUpdaterWebAppStepsAfter -Rc $rcInvardia -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
     # after a roll that ended well: the schema step may have re-stated the vulnerable-item view (idempotent: unchanged = nothing)
     if ("$(@($rcInvardia)[-1])".Trim() -eq '0') { $null = Invoke-SIUpdaterVulnViewStep -Store $proStore }

@@ -74,6 +74,7 @@ function Get-SIImageUpdateJobNames {
         Memory      = '4Gi'
         WriteWait   = 300                 # seconds a write of the job waits for its own execution to end before it is left to the next check
         Entry       = '/si/engine/_shared/vendor/image-update/Invoke-SharedImageUpdate.ps1'
+        ReportHook  = '/si/engine/_shared/SI-ImageJobReportAnswer.ps1'   # #1713: may the job send its status? the customer's setting, read at every run
         MapFile     = 'si-image-map.json'
         SpecTag     = 'si-imageupdate-spec'
         TagName     = 'si-component'
@@ -278,7 +279,7 @@ function Get-SIImageUpdateJobBody {
     param($UpdaterJob, [Parameter(Mandatory)][string]$MapEnvValue, [AllowEmptyString()][string]$Stage = '', [ValidateSet('pro', 'community')][string]$Channel = 'pro',
           [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Registry,
           $CurrentJob = $null, $LiveIdentities = $null, [string]$UpdaterName = 'caj-si-updater', [AllowEmptyString()][string]$AgentPool = '',
-          [AllowEmptyString()][string]$Image = '', [ValidateSet('', 'on', 'off')][string]$Report = '')
+          [AllowEmptyString()][string]$Image = '', [ValidateSet('', 'on', 'off', 'hook')][string]$Report = '')
     # -Image (tool 1.1.0): the image the job keeps instead of the updater's -- the one the shared update gave it itself, or the
     # released one the updater put back (Invoke-SIImageUpdateJobEnsure decides); named by its digest, IU_IMAGE_DIGEST goes with it
     $n = Get-SIImageUpdateJobNames
@@ -320,7 +321,16 @@ function Get-SIImageUpdateJobBody {
         # a private registry builds on its own pool (its shared agents are refused): the tool names it on every build it starts
         if ("$AgentPool".Trim()) { [ordered]@{ name = 'IU_ACR_AGENT_POOL'; value = "$AgentPool".Trim() } }
         # may the job report its status to Invardia (the customer's setting)? Only 'on' sends; off or not there = images are updated as before, no report
-        if ($Report) { [ordered]@{ name = 'IU_REPORT'; value = $Report } }
+        if ($Report) { [ordered]@{ name = 'IU_REPORT'; value = $(if ($Report -eq 'on') { 'on' } else { 'off' }) } }
+        # 'hook' (tool 1.2.5, SI #1713): the tool asks SecurityInsight's own script at every run, which reads the customer's setting itself --
+        # so an "off" always arrives. IU_REPORT stays off beside it: 1.2.5 ignores it then, and an older tool (after a put-back) knows no hook
+        # and must not send. The script needs the database the updater names and the updater's own SI_TELEMETRY_ENABLED (names, no secret)
+        if ($Report -eq 'hook') {
+            [ordered]@{ name = 'IU_REPORT_HOOK'; value = $n.ReportHook }
+            foreach ($x in 'SI_UPDATER_PRO_SQL_SERVER', 'SI_UPDATER_PRO_SQL_DATABASE', 'SI_TELEMETRY_ENABLED', 'SI_CFG_SI_Invardia_Connect', 'SI_INVARDIA_CONNECT') { if ("$($uenv[$x])".Trim()) { [ordered]@{ name = $x; value = "$($uenv[$x])".Trim() } } }
+        }
+        # the random start of its run (tool 1.2.4; not there = the tool's own 0-60 s): a value set on the job is kept
+        if ("$(Get-SIImageUpdateStartJitter -Job $CurrentJob)") { [ordered]@{ name = 'IU_START_JITTER_SEC'; value = (Get-SIImageUpdateStartJitter -Job $CurrentJob) } }
         # an image named by its digest carries it (as the tool and every other SecurityInsight write leave it)
         if ((Get-Command -Name Get-SIImageRefDigest -ErrorAction SilentlyContinue) -and (Get-SIImageRefDigest -Image $image)) { [ordered]@{ name = 'IU_IMAGE_DIGEST'; value = (Get-SIImageRefDigest -Image $image) } }
     )
@@ -358,6 +368,16 @@ function Get-SIImageUpdateJobBody {
     [pscustomobject]@{ Ok = $true; Body = $body; Image = $image; Problem = ''; IdentityLines = [string[]]$idLines }
 }
 
+function Get-SIImageUpdateStartJitter {
+    <# PURE. IU_START_JITTER_SEC as the job has it (one plain whole number the tool takes: 0 = no wait, at most 120 seconds); anything else = ''. #>
+    param($Job)
+    $c0 = @(Get-SIIuProp $Job @('properties', 'template', 'containers'))[0]
+    $e = @(@(Get-SIIuProp $c0 @('env')) | Where-Object { $_ -and [string](Get-SIIuProp $_ @('name')) -ceq 'IU_START_JITTER_SEC' })
+    if ($e.Count -ne 1 -or [string](Get-SIIuProp $e[0] @('secretRef'))) { return '' }
+    $v = [string](Get-SIIuProp $e[0] @('value'))
+    if ($v -match '^\d{1,3}\z' -and [int]$v -le 120) { $v } else { '' }
+}
+
 function Get-SIImageUpdateLayerKind {
     <# PURE. Is -Entry (a secret / volume / env / mount of the job) the customer CA layer's own -- never a difference here. #>
     param([Parameter(Mandatory)][ValidateSet('Secret', 'Volume', 'Env', 'Mount')][string]$Kind, $Entry)
@@ -383,8 +403,8 @@ function Get-SIImageUpdateJobFingerprint {
     param([Parameter(Mandatory)]$Body)
     $ids = @(Get-SIIuKeys (Get-SIIuProp $Body @('identity', 'userAssignedIdentities')) | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object)
     $c0 = @(Get-SIIuProp $Body @('properties', 'template', 'containers'))[0]
-    # (IU_IMAGE_DIGEST follows the image, which is not part of the fingerprint either)
-    $env = @(@(Get-SIIuProp $c0 @('env')) | Where-Object { $_ -and -not (Get-SIImageUpdateLayerKind -Kind Env -Entry $_) -and [string](Get-SIIuProp $_ @('name')) -cne 'IU_IMAGE_DIGEST' } | ForEach-Object { '{0}={1}' -f [string](Get-SIIuProp $_ @('name')), [string](Get-SIIuProp $_ @('value')) } | Sort-Object)
+    # (IU_IMAGE_DIGEST follows the image, which is not part of the fingerprint either; IU_START_JITTER_SEC is the job's own, never SecurityInsight's)
+    $env = @(@(Get-SIIuProp $c0 @('env')) | Where-Object { $_ -and -not (Get-SIImageUpdateLayerKind -Kind Env -Entry $_) -and [string](Get-SIIuProp $_ @('name')) -cnotin 'IU_IMAGE_DIGEST', 'IU_START_JITTER_SEC' } | ForEach-Object { '{0}={1}' -f [string](Get-SIIuProp $_ @('name')), [string](Get-SIIuProp $_ @('value')) } | Sort-Object)
     $cfg = Get-SIIuProp $Body @('properties', 'configuration')
     $reg = @(@(Get-SIIuProp $cfg @('registries')) | Where-Object { $_ } | ForEach-Object { '{0}>{1}' -f [string](Get-SIIuProp $_ @('server')), ([string](Get-SIIuProp $_ @('identity'))).ToLowerInvariant() } | Sort-Object)
     $txt = 'ids:{0}|env:{1}|reg:{2}|cmd:{3}|cron:{4}|limit:{5}|cpu:{6}|mem:{7}' -f ($ids -join ','), ($env -join ';'), ($reg -join ','), (@(Get-SIIuProp $c0 @('command')) -join ' '),
@@ -426,7 +446,8 @@ function Compare-SIImageUpdateJob {
     $num = { param($v) $d = 0.0; if ([double]::TryParse([string]$v, [Globalization.NumberStyles]::Float, $inv, [ref]$d)) { $d } else { -1.0 } }
     if ((& $num (& $p $jc @('resources', 'cpu'))) -ne (& $num (& $p $bc @('resources', 'cpu'))) -or [string](& $p $jc @('resources', 'memory')) -ne [string](& $p $bc @('resources', 'memory'))) { & $add ('its size is {0} CPU / {1}' -f (& $safe (& $p $jc @('resources', 'cpu'))), (& $safe (& $p $jc @('resources', 'memory')))) $true }
     # the environment: every name once, every value and kind
-    $ownEnv = @('IU_IMAGE_MAP', 'IU_STAGE', 'IU_CHANNEL', 'IU_ACR_AGENT_POOL', 'IU_IMAGE_DIGEST', 'IU_REPORT')
+    $ownEnv = @('IU_IMAGE_MAP', 'IU_STAGE', 'IU_CHANNEL', 'IU_ACR_AGENT_POOL', 'IU_IMAGE_DIGEST', 'IU_REPORT', 'IU_START_JITTER_SEC',
+        'IU_REPORT_HOOK', 'SI_UPDATER_PRO_SQL_SERVER', 'SI_UPDATER_PRO_SQL_DATABASE', 'SI_TELEMETRY_ENABLED', 'SI_CFG_SI_Invardia_Connect', 'SI_INVARDIA_CONNECT')
     $want = [ordered]@{}; foreach ($e in @(& $lst $bc @('env'))) { if (-not (Get-SIImageUpdateLayerKind -Kind Env -Entry $e)) { $want[[string](& $p $e @('name'))] = [string](& $p $e @('value')) } }
     $seen = @{}
     foreach ($e in @(& $lst $jc @('env'))) {
@@ -436,7 +457,7 @@ function Compare-SIImageUpdateJob {
         $seen[$en] = 1
         if (-not $want.Contains($en)) { & $add ('it has the variable {0}' -f (& $safe $en)) ($ownEnv -ccontains $en) }
         elseif ([string](& $p $e @('secretRef'))) { & $add ('its variable {0} is a secret reference' -f $en) }
-        elseif ([string](& $p $e @('value')) -cne $want[$en]) { & $add ('its variable {0} has another value' -f $en) ($ownEnv -ccontains $en) }
+        elseif ([string](& $p $e @('value')) -cne $want[$en]) { & $add ('its variable {0} has another value' -f $en) ($ownEnv -ccontains $en -and $en -cne 'IU_REPORT_HOOK') }   # another script path is never SecurityInsight's own change
     }
     foreach ($en in @($want.Keys)) { if (-not $seen.ContainsKey($en)) { & $add ('its variable {0} is missing' -f $en) ($ownEnv -ccontains $en) } }
     $jf = & $p $Job @('properties', 'configuration'); $bf = & $p $Body @('properties', 'configuration')
@@ -762,10 +783,11 @@ function Invoke-SIImageUpdateJobEnsure {
           [ValidateSet('pro', 'community', '')][string]$Channel = 'pro', [AllowEmptyString()][string]$Version = '', [AllowNull()][object]$HasInstallKey = $true,
           [string]$MapJson, [switch]$WhatIf, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$Polls = 30, $LiveIdentities = $null,
           [ValidateSet('idle', '')][string]$Phase = 'idle', [switch]$OnlyExisting, [switch]$JobOnly, [int]$WaitSeconds = (Get-SIImageUpdateJobNames).WriteWait, [scriptblock]$Now = { [datetime]::UtcNow }, [scriptblock]$Sql,
-          [scriptblock]$SharedImage, [scriptblock]$Digest, [ValidateSet('', 'on', 'off', 'unknown')][string]$Report = '')
+          [scriptblock]$SharedImage, [scriptblock]$Digest, [ValidateSet('', 'on', 'off', 'unknown', 'hook')][string]$Report = '')
     # -Report (tool 1.2.2, Invardia ruling 2026-12-18): does the customer let the job report its status to Invardia (the setting
     # SI_Telemetry_Enabled)? on / off = IU_REPORT on the job; unknown (the setting could not be read now) or '' (not asked) = the job keeps
-    # the value it has. The tool sends only on 'on': no value = no report, never one against the customer's choice
+    # the value it has. The tool sends only on 'on': no value = no report, never one against the customer's choice. 'hook' (tool 1.2.5) =
+    # IU_REPORT off and the tool asks SI-ImageJobReportAnswer.ps1 at every run (IU_REPORT_HOOK), and that script reads the setting itself
     # tool 1.1.0 (IMAGE-JOB-SELF-SWAP-1): the job's OWN image is kept when it is not the updater's but one of these, each read
     # from the registry: -SharedImage { param($Job, $LoginServer, $Repo) } -> @{ Ok } (the shared update's own build / way back
     # of it, SI-AcrBuild.ps1 Get-SISharedImageState), or the released image the updater put back (Invoke-SIImageUpdateJobPutBack:
@@ -840,7 +862,7 @@ function Invoke-SIImageUpdateJobEnsure {
         }
         $pool = Resolve-SIImageUpdateAgentPool -Arm $Arm -Registry $reg -UpdaterJob $upd
         if ($pool.Line) { $lines.Add($pool.Line); if ($curEnv['IU_ACR_AGENT_POOL'] -match '^[A-Za-z0-9-]{3,50}$') { $pool.Pool = $curEnv['IU_ACR_AGENT_POOL'] } }
-        $repVal = if ($Report -in 'on', 'off') { $Report } elseif ($cur -and $curEnv.ContainsKey('IU_REPORT')) { if ("$($curEnv['IU_REPORT'])" -ceq 'on') { 'on' } else { 'off' } } else { '' }
+        $repVal = if ($Report -in 'on', 'off', 'hook') { $Report } elseif ($cur -and $curEnv.ContainsKey('IU_REPORT')) { if ("$($curEnv['IU_REPORT'])" -ceq 'on') { 'on' } else { 'off' } } else { '' }
         $keepImg = Get-SIImageUpdateJobKeptImage -Job $cur -UpdaterJob $upd -LoginServer $login -SharedImage $SharedImage -Digest $Digest
         $make = { param($now0) Get-SIImageUpdateJobBody -UpdaterJob $upd -UpdaterName $UpdaterJob -MapEnvValue (ConvertTo-SIImageMapEnvValue -Json $map.Json) -Stage $Stage -Channel $chan `
                     -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Registry $AcrName -CurrentJob $now0 -LiveIdentities $LiveIdentities -AgentPool $pool.Pool -Image $keepImg -Report $repVal }

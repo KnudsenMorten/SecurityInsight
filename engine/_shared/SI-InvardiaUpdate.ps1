@@ -498,6 +498,14 @@ function Get-SIInvardiaManifestWave {
     $v
 }
 
+function Get-SIInvardiaManifestLane {
+    <# PURE. #1722 (framework UPDATE-1.6 (g)): 'security' when the SIGNED manifest's lane is exactly that text; everything else --
+       no lane, another value, another type -- is a feature release: ''. #>
+    param([AllowNull()]$Manifest)
+    if ($null -eq $Manifest -or -not $Manifest.PSObject.Properties['lane'] -or -not ($Manifest.lane -is [string])) { return '' }
+    if ($Manifest.lane -ceq 'security') { 'security' } else { '' }
+}
+
 function New-SIInvardiaManifestResult {
     param([string]$Kind, [string]$Action, [string]$Reason, [int]$StatusCode = 0, [int]$RetryAfter = 0, $Manifest = $null, [string]$KeyId = '',
           [string]$DownloadUrl = '', [long]$Sequence = -1, [string]$ManualStep = '', [string[]]$Fields = @(),
@@ -511,6 +519,8 @@ function New-SIInvardiaManifestResult {
         Ring = $(if ($Manifest -and $Manifest.PSObject.Properties['ring']) { $Manifest.ring } else { $null })
         # CR3 (#657): the pre-release wave Invardia served this manifest for ('' = the ring's own release)
         Wave = (Get-SIInvardiaManifestWave $Manifest)
+        # #1722: 'security' = a security release (started at the next 15-minute check where updates are on); '' = a feature release
+        Lane = (Get-SIInvardiaManifestLane $Manifest)
         # the 15-minute download link: used by Save-SIInvardiaUpdateFile, never printed (Hide-SIInvardiaSecret drops its token)
         DownloadUrl = $DownloadUrl
     }
@@ -892,7 +902,65 @@ function New-SIInvardiaKindState {
                 resumeVersion = ''; resumeTries = ''
                 # (code) #1677 (ROLLBACK-MARK-1): the version a SIGNED rollback took this install back FROM, written with
                 # appliedVersion in the same save ('' = the applied release was no rollback)
-                rolledBackFrom = '' }
+                rolledBackFrom = ''
+                # #1726: the sequence applied per update ring ('2:917;3:918') and the highest applied on ANY ring of this manifest
+                # address -- appliedSequence stays the last applied one, of appliedRing
+                ringSequences = ''; highestSequence = -1 }
+}
+
+function Get-SIInvardiaRingSequence {
+    <#
+        PURE (#1726). What this install applied for -Ring, from one kind's state. Invardia counts one number line per product and
+        kind over ALL rings, so the newest release of one ring may carry a lower number than the last one of another ring. Returns
+        @{ Other; Sequence; Highest }: Other = the last applied release was of ANOTHER ring than -Ring; Sequence = the last one
+        applied of -Ring (-1 = none); Highest = the highest applied on any ring. The ring asked for, or the ring of the applied
+        release, not known = Other $false and the last applied sequence (the rule before #1726: the strict one).
+    #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$KindState, [AllowNull()]$Ring = $null)
+    $last = [long]$KindState.appliedSequence; $map = @{}
+    if ($KindState.Contains('ringSequences')) {
+        foreach ($m in [regex]::Matches("$($KindState.ringSequences)", '(?:^|;)([0-3]):(\d{1,18})(?=;|$)')) { $map[[int]$m.Groups[1].Value] = [long]$m.Groups[2].Value }
+    }
+    $high = $last; if ($KindState.Contains('highestSequence') -and [long]$KindState.highestSequence -gt $high) { $high = [long]$KindState.highestSequence }
+    foreach ($x in $map.Values) { if ($x -gt $high) { $high = $x } }
+    $r = -1; $a = -1
+    $known = ("$Ring" -match '^[0-3]$' -and "$($KindState.appliedRing)" -match '^[0-3]$' -and $last -ge 0)
+    if ($known) { $r = [int]"$Ring"; $a = [int]"$($KindState.appliedRing)" }
+    if (-not $known -or $r -eq $a) { return [pscustomobject]@{ Other = $false; Sequence = $last; Highest = $high; Map = $map } }
+    [pscustomobject]@{ Other = $true; Sequence = $(if ($map.ContainsKey($r)) { [long]$map[$r] } else { [long]-1 }); Highest = $high; Map = $map }
+}
+
+function Get-SIInvardiaOtherRingVerdict {
+    <#
+        PURE (#1726). A VERIFIED manifest of a ring this install was MOVED to (Get-SIInvardiaRingSequence: Other), or of its own ring
+        after an earlier ring applied a higher number (only the last rule below counts then). Returns @{ Action; Reason }; Action
+        '' = the normal rules go on. -Rollback: the signed manifest says "rollback": true.
+          * a sequence LOWER than the last one applied of THIS ring        -> refused (replay, as on an unchanged ring);
+          * the same or a newer version than this install has              -> '' (taken, or recorded as applied);
+          * an OLDER version without the signed rollback mark              -> current: the install keeps its version and follows the
+            ring again once the ring reaches it (never moved back by a ring change);
+          * an OLDER version WITH the mark: only with a sequence HIGHER than the highest ever applied on any ring -- a real rollback
+            always gets a new, higher number (Invardia, 2026-12-19); else refused: an old rollback played back.
+        The version this install has = the higher of -RunningVersion and -AppliedVersion; neither known = refused unless the
+        sequence is higher than the highest applied (fail closed).
+    #>
+    param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][long]$Sequence, [bool]$Rollback = $false, [Parameter(Mandatory)]$RingSequence,
+          [AllowEmptyString()][AllowNull()][string]$RunningVersion = '', [AllowEmptyString()][AllowNull()][string]$AppliedVersion = '', [int]$Ring = -1)
+    $out = { param($a, $why) [pscustomobject]@{ Action = $a; Reason = $why } }
+    if ($RingSequence.Other -and [long]$RingSequence.Sequence -ge 0 -and $Sequence -lt [long]$RingSequence.Sequence) {
+        return (& $out 'refused' ("the manifest's sequence {0} is LOWER than the {1} this install applied from ring {2} -- an old manifest is never applied again" -f $Sequence, $RingSequence.Sequence, $Ring))
+    }
+    $have = ''
+    foreach ($x in "$RunningVersion".Trim(), "$AppliedVersion".Trim()) { if ($x -match '^\d+(\.\d+)+' -and (-not $have -or (Compare-SIInvardiaVersion $x $have) -gt 0)) { $have = $x } }
+    if (-not $have) {
+        if ($Sequence -gt [long]$RingSequence.Highest) { return (& $out '' '') }
+        return (& $out 'refused' ("ring {0} names {1} (sequence {2}), the install was moved to this ring and the version it has is not known -- nothing is installed" -f $Ring, $Version, $Sequence))
+    }
+    if ((Compare-SIInvardiaVersion $Version $have) -ge 0) { return (& $out '' '') }
+    if (-not $Rollback -and -not $RingSequence.Other) { return (& $out '' '') }   # the ring did not change: the normal rule refuses it (ROLLBACK-MARK-1)
+    if (-not $Rollback) { return (& $out 'current' ("this install was moved to ring {0}, which names {1} (sequence {2}); it keeps {3} -- an install is never moved back by a ring change, it follows its ring again once the ring reaches {3}" -f $Ring, $Version, $Sequence, $have)) }
+    if ($Sequence -gt [long]$RingSequence.Highest) { return (& $out '' '') }
+    & $out 'refused' ("ring {0} names a rollback to {1} (sequence {2}), not newer than the highest sequence {3} this install applied -- an old rollback is never applied after a ring change; the install stays on {4}" -f $Ring, $Version, $Sequence, $RingSequence.Highest, $have)
 }
 
 function ConvertTo-SIInvardiaUtc {
@@ -1061,7 +1129,17 @@ function Set-SIInvardiaUpdateApplied {
     if ([long]$Result.Sequence -lt [long]$k.appliedSequence) {
         $waveEnd = ("$($k.appliedWave)".Trim() -and -not $wave -and "$($k.appliedVersion)".Trim() -and "$($Result.Version)".Trim() -and
                     (Compare-SIInvardiaVersion ([string]$Result.Version) ([string]$k.appliedVersion)) -ge 0)
-        if (-not $waveEnd) { return }
+        # #1726: a release of ANOTHER ring than the last applied one is recorded under its own (lower) number
+        $otherRing = (Get-SIInvardiaRingSequence -KindState $k -Ring $Result.Ring).Other
+        if (-not $waveEnd -and -not $otherRing) { return }
+    }
+    # #1726: the sequence per ring (the last applied release's ring is carried from before this field existed) and the highest of all
+    if ($k.Contains('ringSequences')) {
+        $rs = Get-SIInvardiaRingSequence -KindState $k; $map = $rs.Map
+        if ("$($k.appliedRing)" -match '^[0-3]$' -and [long]$k.appliedSequence -ge 0) { $map[[int]"$($k.appliedRing)"] = [long]$k.appliedSequence }
+        if ("$($Result.Ring)" -match '^[0-3]$') { $map[[int]"$($Result.Ring)"] = [long]$Result.Sequence }
+        $k.ringSequences = (@($map.Keys | Sort-Object | ForEach-Object { '{0}:{1}' -f $_, $map[$_] }) -join ';')
+        $k.highestSequence = [Math]::Max([long]$rs.Highest, [long]$Result.Sequence)
     }
     # #1677: a rollback apply writes where it came from; another release clears it; the same release again keeps it
     $sameRel = ("$($k.appliedVersion)" -ceq [string]$Result.Version)

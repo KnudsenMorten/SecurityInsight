@@ -49,10 +49,11 @@ BeforeAll {
         Remove-Item -LiteralPath $src -Recurse -Force
         [pscustomobject]@{ Zip = $zip; EngineHash = $hash }
     }
-    function script:New-ICAnswer([string]$Version, [string]$File, [long]$Sequence = 7) {
+    function script:New-ICAnswer([string]$Version, [string]$File, [long]$Sequence = 7, [string]$Lane = '') {
         $m = [ordered]@{ product = 'securityinsight'; kind = 'code'; ring = 1; sequence = $Sequence; version = $Version; archive = "securityinsight-src-$Version.zip"
                          sha256 = (Get-SIInvardiaFileSha256 -Path $File); size = (Get-Item -LiteralPath $File).Length; image = $null; minFromVersion = $null
                          notes = 'test'; manualStep = $null; releasedAt = '2026-11-24T08:00:00Z' }
+        if ($Lane) { $m.lane = $Lane }
         $raw = [Text.Encoding]::UTF8.GetBytes(($m | ConvertTo-Json -Compress))
         $sig = $script:Rsa.SignData($raw, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
         $body = ([ordered]@{ manifest = $m; manifestB64 = [Convert]::ToBase64String($raw); signature = [Convert]::ToBase64String($sig); keyId = 'test-update-key-1'
@@ -370,6 +371,81 @@ Describe 'an image check run against Invardia (Invoke-SIUpdaterFromInvardia, SI_
         $r.Log | Should -Match 'must be installed while no SecurityInsight job runs .* caj-si-flow run\(s\) now and are not stopped; it waits'
         @($global:ICOrder | Where-Object { $_ -notlike 'arm *' }).Count | Should -Be 0
         @($global:ICOrder | Where-Object { $_ -like 'arm POST*' }).Count | Should -Be 0
+    }
+}
+
+Describe '#1722: a SECURITY code release is started by the 15-minute check' {
+    BeforeEach {
+        $global:SI_UpdaterQuiet = $null; $global:SI_ImageCheckIdle = $null; $global:SI_UpdaterFailures = $null
+        $script:SecStarts = New-Object System.Collections.Generic.List[string]; $script:SecRefuse = $false
+        # a database that keeps the state row
+        $script:SecRow = @{ Value = '' }
+        $script:SecStore = [pscustomobject]@{ Name = 'fake'; Server = ''; Database = ''; Invoke = {
+                param($q, $p, $m)
+                if ($m -eq 'reader' -and "$q" -like "*N'SecurityReleaseStart'*") { if ($script:SecRow.Value) { return , @(@{ Value = $script:SecRow.Value }) }; return , @() }
+                if ($m -eq 'nonquery' -and "$($p['Name'])" -eq 'SecurityReleaseStart') { $script:SecRow.Value = [string]$p['Value'] }
+                , @() } }
+        $script:SecRun = { param([datetime]$At, [long]$Sequence = 7, [string]$Version = '3.0.2')
+            $global:SI_UpdaterQuiet = $null; $global:SI_ImageCheckIdle = $null
+            $res = [pscustomobject]@{ Action = 'update'; Version = $Version; Sequence = $Sequence; Lane = 'security'; Reason = '' }
+            Invoke-SIUpdaterSecurityStart -Result $res -Line 'x' -Store $script:SecStore -SubscriptionId 'sub' -ResourceGroup 'rg' -NowUtc $At `
+                -Seams @{ SecurityStart = { param($mode) if ($script:SecRefuse) { throw 'Azure said no' }; $script:SecStarts.Add($mode); 'exec-1' } } 6>$null }
+    }
+    It 'the candidate: lane security = the updater is started; no lane or another one = the normal update times; an image-only release goes on as before' {
+        $act = [pscustomobject]@{ Act = $true }
+        $c = Get-SIImageCheckCandidate -Result ([pscustomobject]@{ Action = 'update'; Version = '3.1.44'; Reason = ''; Lane = 'security' }) -Decision $act -Deployed '3.1.43' -Ring 2
+        $c.Go | Should -BeFalse; $c.Start | Should -BeTrue; $c.Line | Should -Match 'a security release'
+        foreach ($l in '', 'feature') { $c = Get-SIImageCheckCandidate -Result ([pscustomobject]@{ Action = 'update'; Version = '3.1.44'; Reason = ''; Lane = $l }) -Decision $act -Deployed '3.1.43' -Ring 2; $c.Go | Should -BeFalse; $c.Start | Should -BeFalse }
+        $h = Get-SIImageCheckCandidate -Result ([pscustomobject]@{ Action = 'update'; Version = '3.1.44'; Reason = ''; Lane = 'security' }) -Decision ([pscustomobject]@{ Act = $false; Hold = 'HELD: a manual step' }) -Deployed '3.1.43' -Ring 2
+        $h.Start | Should -BeFalse -Because 'a hold holds a security release too'
+    }
+    It 'the signed lane reaches the check: the updater is started once, nothing is downloaded or rolled by the check itself' {
+        $z = New-ICZip -Version '3.0.2' -WhatsNewType 'security'
+        $w = New-ICWorld -Zip $z.Zip -Version '3.0.2'
+        $m = New-ICAnswer -Version '3.0.2' -File $z.Zip -Lane 'security'
+        $w.Seams.Http = { param($u, $b, $k, $h) $m }.GetNewClosure()
+        $starts = $script:SecStarts; $w.Seams.SecurityStart = { param($mode) $starts.Add($mode); 'exec-1' }.GetNewClosure()
+        $r = Invoke-ICRun -World $w -Store $script:SecStore
+        $r.Code | Should -Be 0; @($script:SecStarts) | Should -Be @('update-now'); $w.Downloads.Count | Should -Be 0; $w.Vault.ContainsKey('SI-Update-State') | Should -BeFalse
+        ($script:SecRow.Value | ConvertFrom-Json).result | Should -Be 'started'
+    }
+    It 'one start per release: the next checks wait 1, 2 and then 4 hours while it is not installed; a newer release starts at once' {
+        $t = [datetime]::SpecifyKind([datetime]'2026-12-19T10:00:00', 'Utc')
+        (& $script:SecRun $t).Action | Should -Be 'started'
+        (& $script:SecRun $t.AddMinutes(15)).Action | Should -Be 'wait'; (& $script:SecRun $t.AddMinutes(59)).Action | Should -Be 'wait'; $global:SI_ImageCheckIdle | Should -BeTrue
+        (& $script:SecRun $t.AddMinutes(60)).Action | Should -Be 'started'
+        (& $script:SecRun $t.AddMinutes(179)).Action | Should -Be 'wait'; (& $script:SecRun $t.AddMinutes(180)).Action | Should -Be 'started'
+        (& $script:SecRun $t.AddMinutes(419)).Action | Should -Be 'wait'; (& $script:SecRun $t.AddMinutes(420)).Action | Should -Be 'started'
+        (& $script:SecRun $t.AddMinutes(421) 8 '3.0.3').Action | Should -Be 'started'
+    }
+    It 'Azure refuses the start: tried again at the next check, from the third refusal on later and reported as si-upd-0823 -- never given up' {
+        $script:SecRefuse = $true; $t = [datetime]::SpecifyKind([datetime]'2026-12-19T10:00:00', 'Utc')
+        (& $script:SecRun $t).Action | Should -Be 'refused'; (& $script:SecRun $t.AddMinutes(15)).Action | Should -Be 'refused'
+        @($global:SI_UpdaterFailures | Where-Object { $_.Code -eq 'si-upd-0823' }).Count | Should -Be 0
+        (& $script:SecRun $t.AddMinutes(30)).Action | Should -Be 'refused'
+        @($global:SI_UpdaterFailures | Where-Object { $_.Code -eq 'si-upd-0823' }).Count | Should -Be 1
+        (& $script:SecRun $t.AddMinutes(45)).Action | Should -Be 'wait'
+        $at = $t.AddMinutes(30); foreach ($w in 60, 120, 240, 240, 240) { $at = $at.AddMinutes($w); (& $script:SecRun $at.AddMinutes(-1)).Action | Should -Be 'wait' -Because "$w"; (& $script:SecRun $at).Action | Should -Be 'refused' -Because "$w" }
+        $script:SecRefuse = $false; $at = $at.AddMinutes(240); (& $script:SecRun $at).Action | Should -Be 'started'; ($script:SecRow.Value | ConvertFrom-Json).refused | Should -Be 0
+    }
+    It 'no database: not started, one line; a damaged row or a time in the future never holds it' {
+        $res = [pscustomobject]@{ Version = '3.0.2'; Sequence = 7 }
+        (Invoke-SIUpdaterSecurityStart -Result $res -Store $null -SubscriptionId 'sub' -ResourceGroup 'rg' 6>$null).Action | Should -Be 'no-store'
+        $t = [datetime]::SpecifyKind([datetime]'2026-12-19T10:00:00', 'Utc')
+        $script:SecRow.Value = '{not json'; (& $script:SecRun $t).Action | Should -Be 'started'
+        $script:SecRow.Value = '{"version":"3.0.2","sequence":7,"lastUtc":"2030-01-01T00:00:00Z","result":"started","starts":1,"refused":0}'; (& $script:SecRun $t).Action | Should -Be 'started'
+    }
+    It 'updates switched off: NOTHING is asked (the customer''s choice); only with the owner''s switch on, a security release only; a switch that could not be read asks nothing' {
+        Mock Invoke-SIUpdaterArm { @() }
+        Mock Invoke-SIUpdaterFromInvardia { $global:SI_ICSec = [bool]$SecurityOnly; 0 }
+        $run = { param($sw) $global:SI_ICSec = $null; Mock Get-SIUpdaterAutoSwitches { @{ SI_InvardiaUpdate_Enabled = $sw } }.GetNewClosure()
+            $null = Invoke-SIUpdaterImageCheckRun -Env @{ SI_UPDATER_MODE = 'image-check' } -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -NowUtc ([datetime]'2026-11-24T10:00:00Z') `
+                        -Seams @{ UpdaterCron = { '30 16,17 * * *' }; UpdaterExecutions = { @() }; OwnExecutions = { @() }; Deployed = { '3.0.1' }; Force = { $null } } 6>$null; $global:SI_ICSec }
+        & $run ([pscustomobject]@{ On = $true; Source = 'default'; Text = 'on' }) | Should -BeFalse
+        & $run ([pscustomobject]@{ On = $false; Source = 'setting'; Text = 'off' }) | Should -BeNullOrEmpty -Because 'off means off until the owner decides otherwise'
+        Mock Test-SIProSecurityPassesSwitch { $true }
+        & $run ([pscustomobject]@{ On = $false; Source = 'setting'; Text = 'off' }) | Should -BeTrue
+        & $run ([pscustomobject]@{ On = $false; Source = 'unreadable'; Text = 'skipped' }) | Should -BeNullOrEmpty
     }
 }
 

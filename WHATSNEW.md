@@ -1,5 +1,36 @@
 # What's new in SecurityInsight
 
+## 3.1.105 · 2026-12-19 · Feature update
+
+An update that waits for a running pipeline starts when the pipeline has ended.
+
+### New features
+
+- **The image update job reports its own status** - The job that installs Microsoft's newest images tells Invardia every 15 minutes that it works. It follows your setting for reports to Invardia, read at every run: switched off, it sends nothing.
+
+### Fixes
+
+- **Waiting updates start after the pipeline** - An update that waited for a running pipeline did not always start when it ended, and came first at the next update time. It now starts within about five minutes.
+- **Image updates try again by themselves** - A short download failure, or one failed job run, no longer ends an image update. SecurityInsight tries again.
+- **Updates after a change of update ring** - An installation that is moved to another update ring now takes that ring's newest release. It is never moved back to an older version by the change.
+- **A warning when image updates cannot run** - An installation whose update job cannot run the image updates now shows a warning. Support helps you change it.
+
+## 3.1.104 · 2026-12-19 · Security
+
+Security releases install within about 15 minutes, and the web app's sign-in library is up to date.
+
+### New features
+
+- **Security releases do not wait** - A release marked as a security release starts at the next 15-minute check. It never stops a running pipeline, and other releases keep 08:30 and 18:30.
+
+### Fixes
+
+- **Newer sign-in library in the web app** - The web app uses a newer version of Microsoft's sign-in library, with Microsoft's security fix. Nothing for you to do.
+- **No false warning about missing assets** - The check for far fewer assets than usual now compares with what the last complete run saw. Short-lived resources that are already gone no longer trigger it.
+- **More complete status reports** - A slow answer from Invardia no longer removes details from the status report. The report also says when updates are held at your installation, and why.
+- **Safer clean-up of old images** - The clean-up checks once more what runs right before it deletes an old image.
+- **Smaller fixes** - A support request that is refused on arrival is in the audit trail too. The support access page in the web app says again that a person in your company runs the installer.
+
 ## 3.1.103 · 2026-12-18 · Security
 
 Security image updates are no longer undone while a check waits, and a rights check only warns.

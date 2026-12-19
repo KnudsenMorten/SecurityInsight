@@ -89,6 +89,8 @@ function New-SITelemetrySendState {
     @{
     SIRoot         = (Split-Path -Parent (Split-Path -Parent $dir))
     TimeoutSec     = 5
+    # #1719: the half-hourly heartbeat is the largest record, and nobody waits for it -- a slow answer is not a refusal
+    HeartbeatTimeoutSec = 30
     InstallKeyName = 'SI-Invardia-InstallKey'
     # Engine name (run-health Engine / launcher folder) -> the stable Job id agreed with the receiver (#226).
     Jobs           = @{
@@ -658,7 +660,10 @@ function Send-SITelemetryRecordWithFallback {
         cfg.InstallState 'ReleaseControlHold') and said once. Returns @{ Result; Record; Held }. Never throws past the transport.
     #>
     param([Parameter(Mandatory)]$Record, [Parameter(Mandatory)][scriptblock]$Transport, [Parameter(Mandatory)]$Context, [int]$TimeoutSec = 5,
-          [scriptblock]$Invoke, [datetime]$NowUtc = [datetime]::UtcNow)
+          [scriptblock]$Invoke, [datetime]$NowUtc = [datetime]::UtcNow,
+          # the heartbeat's second try (Get-SIHeartbeatRetryPause): it ends before this time. Only the heartbeat job gives one -- a
+          # heartbeat an engine or the pipeline runner sends is tried once, so it never slows a run; -RetrySleep = tests
+          [AllowNull()]$RetryUntilUtc, [scriptblock]$RetrySleep = { param($s) Start-Sleep -Seconds $s })
     # framework PRO-COMMUNITY-SAME (opt-in): never a record from an install that is not connected (every sender comes here)
     if ($Context -and $Context.PSObject.Properties['Connected'] -and -not [bool]$Context.Connected) {
         return [pscustomobject]@{ Result = [pscustomobject]@{ Status = 'skipped'; Reason = (Get-SIInvardiaConnectSkipText -What 'no record') }; Record = $Record; Held = $false }
@@ -669,6 +674,15 @@ function Send-SITelemetryRecordWithFallback {
         $Record = Add-SIUplinkInstallId -Record $Record -InstallId ([string]$Context.LastingInstallId)
     }
     $r = & $Transport $Record $Context.Endpoint $Context.AccessCode $TimeoutSec
+    # #1719: not taken and NOT refused (a timeout, no answer, 5xx, 429) -- the fields are not the reason, so none is dropped: the same WHOLE
+    # record goes once more when it is the heartbeat (the next one is half an hour away); any other record stays as it is for its own retry
+    if ("$($r.Status)" -ne 'ok' -and -not (Test-SIUplinkRefused -Result $r)) {
+        if ("$($Record.Kind)" -eq 'heartbeat' -and "$($r.Status)" -eq 'failed' -and $null -ne $RetryUntilUtc) {
+            $pause = Get-SIHeartbeatRetryPause -Result $r -UntilUtc $RetryUntilUtc -TimeoutSec $TimeoutSec
+            if ($pause -ge 0) { & $RetrySleep $pause; $r = & $Transport $Record $Context.Endpoint $Context.AccessCode $TimeoutSec }
+        }
+        if ("$($r.Status)" -eq 'ok' -or -not (Test-SIUplinkRefused -Result $r)) { return [pscustomobject]@{ Result = $r; Record = $Record; Held = $false } }
+    }
     # #902: a record with HOLD items (class held-last-good / held-too-long, or the hold fields) that is NOT taken goes again
     # first WITHOUT those items only -- a validator that does not know the hold contract yet never costs the real failures
     if ("$($r.Status)" -ne 'ok' -and $Record -and $Record.PSObject.Properties['Reports'] -and (Get-Command -Name Get-SIUplinkCausesContract -ErrorAction SilentlyContinue)) {
@@ -687,6 +701,15 @@ function Send-SITelemetryRecordWithFallback {
     $newWord = [bool]($Record -and $Record.PSObject.Properties['LicenceState'] -and (Get-SITelemetryNewLicenceWords) -contains "$($Record.LicenceState)")
     if ("$($r.Status)" -eq 'ok' -or (-not $opt.Count -and -not $newWord)) { return [pscustomobject]@{ Result = $r; Record = $Record; Held = $false } }
     $first = "$($r.Reason)"
+    # #1719: a refusal that NAMES fields costs only those -- the record goes again without them; refused again, the rule below (all optional ones)
+    $named = @(if ($r.PSObject.Properties['RefusedFields']) { $r.RefusedFields | ForEach-Object { ("$_" -split '[.\[]')[0] } | Where-Object { $opt -ccontains $_ } | Select-Object -Unique })
+    # (a release field among them: the rule below, which also holds them back for 24 hours)
+    if ($named.Count -and $named.Count -lt $opt.Count -and -not $newWord -and -not @($named | Where-Object { $_ -in 'wave', 'releaseMode', 'components', 'evidence' }).Count) {
+        foreach ($n in $named) { $Record.PSObject.Properties.Remove($n) }
+        $rn = & $Transport $Record $Context.Endpoint $Context.AccessCode $TimeoutSec
+        if ("$($rn.Status)" -eq 'ok' -or -not (Test-SIUplinkRefused -Result $rn)) { return [pscustomobject]@{ Result = $rn; Record = $Record; Held = $false } }
+        $opt = @($opt | Where-Object { $named -cnotcontains $_ })
+    }
     $hadRelease = [bool](Test-SITelemetryHasReleaseFields $Record)
     # #709: a record with Reports[] / the capability probe that is NOT taken goes again without them -- the run record matters
     # more than its causes (framework 8.16: send without Reports rather than fail)
@@ -1220,7 +1243,8 @@ function Send-SITelemetryUplink {
         X-Ait-Uplink-Code header, one attempt, never throws) -- and it keeps Invardia's answer: a 202 {"supersededBy": "<id>"}
         (framework §12.6b) comes back as SupersededBy, and (#710, Invardia 1.0.488) a 202 {"environmentId": "<id>"} as
         EnvironmentId. Refusals without a network call are Send-AitUplink's own.
-        Returns @{ Status; Reason; Sent; SupersededBy; EnvironmentId }.
+        Returns @{ Status; Reason; Sent; SupersededBy; EnvironmentId }; a failed one also HttpStatus (0 = no answer: a timeout, the network)
+        and RefusedFields (the field names a refusal carries: { error, fields: [...] }).
     #>
     param([Parameter(Mandatory)][object]$Record, [AllowNull()][string]$Endpoint, [AllowNull()][string]$AccessCode, [int]$TimeoutSec = 5)
     # #918: a build that is not a RELEASE never sends to the PUBLIC community uplink (identified installs are unchanged)
@@ -1237,8 +1261,62 @@ function Send-SITelemetryUplink {
         [pscustomobject]@{ Status = 'ok'; Reason = 'uplink accepted'; Sent = $true; SupersededBy = (Get-SILicenceSupersededFromAnswer $answer); EnvironmentId = (Get-SIInvardiaEnvironmentIdFromAnswer $answer)
                            SupportState = $sup.State; SupportLevel = $sup.Level; SupportSessionId = $sup.SessionId; SupportSessionOpenedUtc = $sup.SessionOpenedUtc }
     } catch {
-        [pscustomobject]@{ Status = 'failed'; Reason = "uplink POST failed: $($_.Exception.Message)"; Sent = $false; SupersededBy = ''; EnvironmentId = '' }
+        $x = Get-SIUplinkRefusal -ErrorRecord $_
+        [pscustomobject]@{ Status = 'failed'; Reason = "uplink POST failed: $($_.Exception.Message)"; Sent = $false; SupersededBy = ''; EnvironmentId = ''; HttpStatus = $x.HttpStatus; RefusedFields = $x.Fields; RetryAfterSeconds = $x.RetryAfterSeconds }
     }
+}
+
+function Wait-SIStartOffset {
+    <# A 15-minute job starts at a random second of its first minute (Invardia 2026-12-19: every install called in the same second).
+       Waits 0..-MaxSeconds and returns the seconds; 0 and no wait outside a container job (no CONTAINER_APP_JOB_EXECUTION_NAME),
+       or with -Skip (an execution somebody waits for). Never throws. #>
+    param([int]$MaxSeconds = 60, [switch]$Skip, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
+          [string]$Execution = [Environment]::GetEnvironmentVariable('CONTAINER_APP_JOB_EXECUTION_NAME'))
+    if ($Skip -or $MaxSeconds -le 0 -or -not "$Execution".Trim()) { return 0 }
+    try { $n = Get-Random -Minimum 0 -Maximum ($MaxSeconds + 1); if ($n -gt 0) { & $Sleep $n }; $n } catch { 0 }
+}
+
+function Get-SIUplinkRefusal {
+    <# PURE. #1719: what a failed post was -- @{ HttpStatus (0 = no answer); Fields (the names a { "error": "...", "fields": [...] } body
+       carries, else none); RetryAfterSeconds (the answer's Retry-After, 0 = none) }. Never throws. #>
+    param([AllowNull()]$ErrorRecord)
+    $ra = 0
+    try {
+        $h = $ErrorRecord.Exception.Response.Headers.RetryAfter
+        if ($h -and $null -ne $h.Delta) { $ra = [int][Math]::Ceiling($h.Delta.TotalSeconds) } elseif ($h -and $null -ne $h.Date) { $ra = [int][Math]::Ceiling(($h.Date - [DateTimeOffset]::UtcNow).TotalSeconds) }
+        if ($ra -lt 0) { $ra = 0 }
+    } catch { $ra = 0 }
+    $code = 0; $names = @()
+    try { if ($ErrorRecord.Exception.PSObject.Properties['Response'] -and $ErrorRecord.Exception.Response) { $code = [int]$ErrorRecord.Exception.Response.StatusCode } } catch { $code = 0 }
+    try {
+        if ($ErrorRecord.ErrorDetails -and "$($ErrorRecord.ErrorDetails.Message)".Trim()) {
+            $b = "$($ErrorRecord.ErrorDetails.Message)" | ConvertFrom-Json -ErrorAction Stop
+            if ($b -and $b.PSObject.Properties['fields']) { $names = @($b.fields | Where-Object { $_ -is [string] -and $_ -match '^[A-Za-z][A-Za-z0-9_.\[\]]{0,127}$' }) }
+        }
+    } catch { $names = @() }
+    [pscustomobject]@{ HttpStatus = $code; Fields = $names; RetryAfterSeconds = $ra }
+}
+
+function Get-SIHeartbeatRetryPause {
+    <# PURE. The seconds before a heartbeat's ONE second try (Invardia 2026-12-19): 30 plus 0-30 random (-Extra), or the Retry-After of a
+       429 / 503 when that is longer, at most 5 minutes. -1 = no second try: it would not end before -UntilUtc (no -UntilUtc: a pause of
+       more than a minute is not taken). #>
+    param([AllowNull()]$Result, [int]$Extra = (Get-Random -Minimum 0 -Maximum 31), [AllowNull()]$UntilUtc, [datetime]$NowUtc = [datetime]::UtcNow, [int]$TimeoutSec = 30)
+    $p = 30 + $Extra
+    if ($Result -and $Result.PSObject.Properties['RetryAfterSeconds'] -and [int]$Result.HttpStatus -in 429, 503) { $p = [Math]::Max($p, [int]$Result.RetryAfterSeconds) }
+    $p = [Math]::Min(300, $p)
+    if ($null -eq $UntilUtc) { if ($p -gt 60) { return -1 } }
+    elseif ($NowUtc.AddSeconds($p + $TimeoutSec) -gt [datetime]$UntilUtc) { return -1 }
+    $p
+}
+function Test-SIUplinkRefused {
+    <# PURE. #1719: did Invardia REFUSE the record (a 4xx that is not 408 / 429)? A timeout, no answer, a 5xx and "too many requests" say
+       nothing about the record's fields. An answer without HttpStatus (a transport of a test) counts as a refusal, as before. #>
+    param([AllowNull()]$Result)
+    if (-not $Result -or "$($Result.Status)" -eq 'ok') { return $false }
+    if (-not $Result.PSObject.Properties['HttpStatus']) { return $true }
+    $c = [int]$Result.HttpStatus
+    $c -ge 400 -and $c -le 499 -and $c -notin 408, 429
 }
 
 function Get-SISupportFromAnswer {

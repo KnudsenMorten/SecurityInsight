@@ -33,7 +33,11 @@ public sealed record UpdateKindState(string Kind, string? Version, long? Sequenc
 public sealed record UpdateState(string Source, DateTime? LastCheckUtc, UpdateKindState? Code, UpdateKindState? Templates,
                                  string? Claim, string? Error, DateTime? UpdatedAt, string? ClaimAgain = null, DateTime? ClaimAgainUtc = null)
 {
-    public IEnumerable<string> Holds => new[] { Code, Templates }.Where(k => k is not null && !string.IsNullOrEmpty(k.Hold)).Select(k => $"{k!.Kind}: {k.Hold}");
+    public IEnumerable<string> Holds => new[] { Code, Templates }.Where(k => k is not null && !string.IsNullOrEmpty(k.Hold)).Select(k => $"{k!.Kind}: {HoldText(k.Hold!)}");
+    /// <summary>#1722: the customer's block (SI_UPDATER_BLOCK = engine-image), recorded by the updater in short, as the sentence a person reads.</summary>
+    public static string HoldText(string hold) => hold.StartsWith("BLOCK: engine-image", StringComparison.Ordinal)
+        ? "this installation takes its images through your own pipeline (SI_UPDATER_BLOCK = engine-image on the updater job). SecurityInsight installs no release here, and security releases are not installed either: your pipeline has to install them."
+        : hold;
     public bool Refused => new[] { Code, Templates }.Any(k => k?.Action == "refused");
     public string SourceText => Source switch
     {

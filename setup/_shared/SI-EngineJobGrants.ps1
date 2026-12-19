@@ -276,6 +276,19 @@ function Get-SIEngineJobWakeReadyState {
     } catch { [pscustomobject]@{ Ok = $false; Why = ('the queue starts could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]) } }
 }
 
+function Test-SIEngineJobPipelineIdle {
+    <# #1712 (b): does NO pipeline run go now (cfg.FlowRun)? The engine's resource-group right is never taken away under a running
+       run: a step of it could lose a start half way. @{ Idle; Why }; not readable = not idle (kept, the next update looks again). Never throws. #>
+    param([scriptblock]$Sql)
+    try {
+        if (-not $Sql) { throw 'the install''s database is not reachable in this run' }
+        $n = "$(Read-SIEngineJobRowValue -Sql $Sql -Query "SELECT CASE WHEN OBJECT_ID(N'cfg.FlowRun') IS NULL THEN N'0' ELSE (SELECT CAST(COUNT(*) AS NVARCHAR(20)) FROM cfg.FlowRun WHERE State IN (N'Running', N'Starting')) END AS Value;")".Trim()
+        if ($n -notmatch '^\d+$') { throw 'no answer' }
+        if ([long]$n -gt 0) { return [pscustomobject]@{ Idle = $false; Why = 'a pipeline run is going now' } }
+        [pscustomobject]@{ Idle = $true; Why = '' }
+    } catch { [pscustomobject]@{ Idle = $false; Why = ('whether a pipeline run is going could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]) } }
+}
+
 function Get-SIEngineJobImageGreen {
     <#
         Owner 2026-12-18 (relayed by Invardia: "it is blocking rollouts more than it protects"): has Invardia's shared image-update
@@ -384,6 +397,13 @@ function Invoke-SIEngineJobRgRightRemove {
             if ("$(Get-SIEngineJobField $p 'principalId')".Trim() -ieq $principal -and $c.JobRoles.Contains($rl) -and (Get-SIEngineJobScopeKind -Scope $sc -RgId $rg) -eq 'above') {
                 '"{0}" at {1}' -f $c.JobRoles[$rl], $(if ($sc) { $sc } else { '/' }) } })
         if ($above.Count) { $aboveTxt = ('the engine identity also holds {0} (above the resource group): the updater cannot remove it -- Invardia removes it by hand' -f ($above -join ', ')) }
+        # #1712 (f): another built-in role AT the resource group that changes jobs too (Contributor, Owner): the updater takes away only
+        # the one role SecurityInsight gave -- the other is NAMED the same way, so "per job only" is never said while it is there
+        $other = @(foreach ($x in $all) {
+            $p = Get-SIEngineJobField $x 'properties'
+            $rl = (("$(Get-SIEngineJobField $p 'roleDefinitionId')") -split '/')[-1].ToLowerInvariant()
+            if ("$(Get-SIEngineJobField $p 'principalId')".Trim() -ieq $principal -and $rl -ne $c.Role -and $c.JobRoles.Contains($rl) -and "$(Get-SIEngineJobField $p 'scope')".TrimEnd('/') -ieq $rg) { '"{0}"' -f $c.JobRoles[$rl] } })
+        if ($other.Count) { $aboveTxt = @($aboveTxt, ('the engine identity also holds {0} on the resource group, which SecurityInsight did not give -- Invardia removes it by hand' -f ((@($other) | Select-Object -Unique) -join ', ')) | Where-Object { $_ }) -join '; ' }
         $rgOnes = @($all | Where-Object {
             $p = Get-SIEngineJobField $_ 'properties'
             "$(Get-SIEngineJobField $p 'principalId')".Trim() -ieq $principal -and "$(Get-SIEngineJobField $p 'scope')".TrimEnd('/') -ieq $rg -and
@@ -391,6 +411,9 @@ function Invoke-SIEngineJobRgRightRemove {
         if (-not $rgOnes.Count) { return (& $out 'absent' ('the engine identity holds no "{0}" on the resource group (per job only)' -f $c.RoleName)) }
         # 4. only after Invardia's shared image-update job has run green at this install (never before; no code: nothing failed)
         if (-not $img.Green) { return (& $out 'kept' ($kept -f $c.RoleName, ('{0} has not run green at this install yet ({1})' -f $c.ImageJob, $img.Why))) }
+        # 5. never under a running pipeline (no code: nothing failed, the next update looks again)
+        $pi = Test-SIEngineJobPipelineIdle -Sql $Sql
+        if (-not $pi.Idle) { return (& $out 'kept' ($kept -f $c.RoleName, $pi.Why)) }
         foreach ($a in $rgOnes) {
             $id = "$(Get-SIEngineJobField $a 'id')".Trim()
             if ($id -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Authorization/roleAssignments/[0-9a-fA-F-]{36}$') { return (& $out 'failed' ('the resource-group assignment has an id that is not one ({0}) -- nothing removed' -f $id) $c.RgRightCode) }

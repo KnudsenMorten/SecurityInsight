@@ -12,7 +12,9 @@
          manifest, the same ring, the same install key) and acts ONLY on an image-only release of what runs: a fourth version
          part on the running release (Get-SIImageCheckCandidate), then the image-only proof of the downloaded release
          (Get-SIUpdaterImageOnlyDecision: the patch's own What's new of type security, the same engine code). A code
-         release is never applied here -- it stays on the nightly update. Nothing new = ONE INFO line, nothing saved;
+         release is never applied here: a feature release stays on the normal update times (08:30 and 18:30 local time);
+         a SECURITY release (the signed manifest's lane, #1722) starts the updater at once
+         (Invoke-SIUpdaterSecurityStart) where updates are on. Nothing new = ONE INFO line, nothing saved;
       3. applies it AT ONCE by the updater's own image-only path (Invoke-SIUpdaterImageOnly): the images built in the
          install's registry, the engine jobs moved by digest, the web app / MCP server, the updater last -- a running
          execution keeps the image it started with (image-only is code-identical: the next execution takes the new one),
@@ -133,11 +135,12 @@ function Get-SIImageCheckCandidate {
         PURE. Does this image check act on the code manifest result -Result (Request-SIInvardiaManifest; $null = not asked)
         with the decision -Decision (Get-SIUpdaterInvardiaCodeDecision) for an install that runs -Deployed on ring -Ring?
         Only an IMAGE-ONLY release of what runs (Test-SIImageOnlyVersion: a fourth version part on the running release) goes on;
-        everything else is one plain INFO line. @{ Go; Line }.
+        everything else is one plain INFO line. Start = $true: a SECURITY code release (#1722) -- not applied here, the updater is
+        started for it. @{ Go; Start; Line }.
     #>
     param($Result, $Decision, [AllowEmptyString()][string]$Deployed = '', $Ring = $null)
     $rt = if ($null -ne $Ring -and "$Ring".Trim()) { 'ring {0}' -f "$Ring".Trim() } else { 'its ring' }
-    $no = { param($l) [pscustomobject]@{ Go = $false; Line = ('image check: ' + $l) } }
+    $no = { param($l, [bool]$start = $false) [pscustomobject]@{ Go = $false; Start = $start; Line = ('image check: ' + $l) } }
     if (-not $Result) { return (& $no ('Invardia was not asked this time -- the next check asks again')) }
     $act = "$($Result.Action)"
     if ($act -notin @('update', 'current')) { return (& $no ('nothing to install from {0} ({1}: {2})' -f $rt, $act, "$($Result.Reason)".Trim())) }
@@ -147,8 +150,101 @@ function Get-SIImageCheckCandidate {
     if (-not $Decision -or -not $Decision.Act) { return (& $no ('nothing new -- this install runs the release of {0} ({1})' -f $rt, $(if ("$Deployed".Trim()) { "$Deployed".Trim() } else { "$($Result.Version)" }))) }
     $v = "$($Result.Version)".Trim()
     $io = if (Get-Command -Name Test-SIImageOnlyVersion -ErrorAction SilentlyContinue) { Test-SIImageOnlyVersion -Version $v -Running $Deployed } else { [pscustomobject]@{ Ok = $false; Why = 'this updater cannot tell an image-only release' } }
+    if (-not $io.Ok -and $Result.PSObject.Properties['Lane'] -and "$($Result.Lane)" -ceq 'security') { return (& $no ('{0} has {1}, a security release (this install runs {2}) -- the updater installs it now' -f $rt, $v, "$Deployed".Trim()) $true) }
     if (-not $io.Ok) { return (& $no ('{0} has {1}, not an image-only release of the {2} this install runs ({3}) -- the nightly update installs it, this check does not' -f $rt, $v, "$Deployed".Trim(), $io.Why)) }
-    [pscustomobject]@{ Go = $true; Line = ('image check: {0} has {1}, an image-only (security) release of the {2} this install runs -- it is installed now' -f $rt, $v, "$Deployed".Trim()) }
+    [pscustomobject]@{ Go = $true; Start = $false; Line = ('image check: {0} has {1}, an image-only (security) release of the {2} this install runs -- it is installed now' -f $rt, $v, "$Deployed".Trim()) }
+}
+
+# #1722: the waits between the starts for ONE security release. A refused start (nothing ran) is tried again at the next check, three
+# times; after that, and after a start whose update did not install it (it waits for a pipeline run, or failed), the wait grows to 4
+# hours and stays there: a security release is never given up, until it is installed or a newer one takes its place
+$script:SISecurityStart = @{ Row = 'SecurityReleaseStart'; RefusedQuick = 3; NextCheckMin = 10; WaitMin = @(60, 120, 240); Code = 'si-upd-0823' }
+
+function Get-SISecurityStartDecision {
+    <#
+        PURE. Does this check start the updater for the security release -Version (sequence -Sequence)? -State: the state row
+        { version, sequence, lastUtc, result (starting | started | refused), starts, refused } or $null. Another sequence or version =
+        a new release: at once. @{ Go; Starts; Refused (so far, of this release); WaitMinutes; NextUtc }.
+    #>
+    param($State, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][long]$Sequence, [Parameter(Mandatory)][datetime]$NowUtc)
+    $c = $script:SISecurityStart
+    $new = [pscustomobject]@{ Go = $true; Starts = 0; Refused = 0; WaitMinutes = 0; NextUtc = $null }
+    if (-not $State) { return $new }
+    $val = { param($n) if ($State.PSObject.Properties[$n]) { $State.$n } else { $null } }
+    $seq = [long]-1; if (-not [long]::TryParse("$(& $val 'sequence')", [ref]$seq) -or $seq -ne $Sequence -or "$(& $val 'version')" -ne $Version) { return $new }
+    $starts = 0; $null = [int]::TryParse("$(& $val 'starts')", [ref]$starts); $refused = 0; $null = [int]::TryParse("$(& $val 'refused')", [ref]$refused)
+    $raw = & $val 'lastUtc'; $last = [datetime]::MinValue
+    if ($raw -is [datetime]) { $last = ([datetime]$raw).ToUniversalTime() }
+    elseif (-not [datetime]::TryParse("$raw", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$last)) { $last = [datetime]::MinValue }
+    $step = if ("$(& $val 'result')" -eq 'refused') { $refused - $c.RefusedQuick } else { $starts - 1 }
+    $wait = if ("$(& $val 'result')" -eq 'refused' -and $refused -lt $c.RefusedQuick) { $c.NextCheckMin } else { $c.WaitMin[[math]::Min([math]::Max($step, 0), $c.WaitMin.Count - 1)] }
+    $now = $NowUtc.ToUniversalTime()
+    # (a time in the future or none: the clock moved or the row is damaged -- never a reason to wait)
+    $go = ($last -eq [datetime]::MinValue) -or ($last -gt $now.AddMinutes(5)) -or ($now -ge $last.AddMinutes($wait))
+    [pscustomobject]@{ Go = $go; Starts = $starts; Refused = $refused; WaitMinutes = $wait; NextUtc = $(if ($last -eq [datetime]::MinValue) { $null } else { $last.AddMinutes($wait) }) }
+}
+
+function Invoke-SIUpdaterSecurityStart {
+    <#
+        #1722 (framework UPDATE-1.6 (g), SEC-LANE-1; Invardia rulings 2026-12-19): starts caj-si-updater for a SECURITY code release the
+        15-minute check found (SI_UPDATER_MODE = update-now: a normal update run -- it waits for a running pipeline and installs
+        between two runs, never cancels one). Recorded before the start (cfg.InstallState 'SecurityReleaseStart'), so one check after
+        the other never starts it again and again (Get-SISecurityStartDecision). No database = not started here: the next normal
+        update time installs it. From the third refused start in a row on it is a failure on the run report (si-upd-0823), and the tries go on.
+        -Seams (tests): SecurityStart { param($Mode) } -> the execution's name; throws = refused. Never throws.
+        @{ Action = started | refused | wait | no-store | error; Line; Execution }.
+    #>
+    param([Parameter(Mandatory)]$Result, [AllowEmptyString()][string]$Line = '', $Store, [hashtable]$Env = @{}, [Parameter(Mandatory)][string]$SubscriptionId,
+          [Parameter(Mandatory)][string]$ResourceGroup, [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Seams = @{})
+    $c = $script:SISecurityStart; $v = "$($Result.Version)".Trim(); $seq = [long]$Result.Sequence
+    $out = { param($a, $l, $x = '') [pscustomobject]@{ Action = $a; Line = $l; Execution = $x } }
+    # one line and nothing else (the check found nothing it may do now)
+    $quiet = { param($l) if (Get-Command -Name Stop-SIUpdaterQuiet -ErrorAction SilentlyContinue) { Stop-SIUpdaterQuiet }; $global:SI_ImageCheckIdle = $true; Write-UpdLog $l }
+    try {
+        if (-not $Store) { $l = 'image check: {0} is a security release -- not started by this check: the database is not open here; the next normal update installs it' -f $v; & $quiet $l; return (& $out 'no-store' $l) }
+        $row = $null; $raw = ''
+        foreach ($r in @(& $Store.Invoke "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'SecurityReleaseStart';" ([ordered]@{}) 'reader' | ForEach-Object { $_ })) {
+            if ($r -is [System.Collections.IDictionary]) { $raw = [string]$r['Value'] } elseif ($r -and $r.PSObject.Properties['Value']) { $raw = [string]$r.Value } elseif ($r -is [System.Data.DataRow]) { $raw = [string]$r['Value'] }
+        }
+        if ("$raw".Trim()) { try { $row = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $row = $null } }
+        $d = Get-SISecurityStartDecision -State $row -Version $v -Sequence $seq -NowUtc $NowUtc
+        if (-not $d.Go) {
+            $l = 'image check: {0} is a security release and waits to be installed -- the updater was started for it {1} time(s), {2} refused; started again after {3:yyyy-MM-dd HH:mm}Z' -f $v, $d.Starts, $d.Refused, $d.NextUtc
+            & $quiet $l; return (& $out 'wait' $l)
+        }
+        if (Get-Command -Name Stop-SIUpdaterQuiet -ErrorAction SilentlyContinue) { Stop-SIUpdaterQuiet -Flush }
+        $global:SI_ImageCheckIdle = $false
+        if ("$Line".Trim()) { Write-UpdLog $Line }
+        $value = { param($res, $starts, $ref, $x) ConvertTo-Json -Compress -InputObject ([ordered]@{ version = $v; sequence = $seq; lastUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); result = $res; starts = [int]$starts; refused = [int]$ref; execution = [string]$x }) }
+        if (-not (Save-SIUpdaterInstallStateValue -Store $Store -Name $c.Row -Value (& $value 'starting' ($d.Starts + 1) $d.Refused ''))) {
+            $l = 'WARNING: the security release {0}: the updater was not started -- its start could not be recorded; the next check tries again' -f $v
+            Write-UpdLog $l; return (& $out 'error' $l)
+        }
+        $exec = ''
+        try {
+            if ($Seams['SecurityStart']) { $exec = [string](& $Seams.SecurityStart 'update-now') }
+            elseif (Get-Module -Name Pester) { throw 'a test session never starts a job' }
+            else {
+                $updJob = if (Get-Command -Name Get-SIUpdaterInstallName -ErrorAction SilentlyContinue) { Get-SIUpdaterInstallName -Role updater -Env $Env } else { 'caj-si-updater' }
+                $jp = Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/jobs/' + $updJob)
+                $r = Invoke-SIUpdaterArm -Method POST -Path ($jp + '/start') -Body (New-SIJobStartTemplate -Job (Invoke-SIUpdaterArm -Path $jp) -Env ([ordered]@{ SI_UPDATER_MODE = 'update-now' }) -What 'the updater job')
+                $exec = if ($r -and $r.PSObject.Properties['name'] -and $r.name) { [string]$r.name } elseif ($r -and $r.PSObject.Properties['id'] -and $r.id) { ([string]$r.id -split '/')[-1] } else { '(started)' }
+            }
+        } catch {
+            $n = $d.Refused + 1
+            $null = Save-SIUpdaterInstallStateValue -Store $Store -Name $c.Row -Value (& $value 'refused' $d.Starts $n '')
+            $l = 'WARNING: the security release {0}: the updater could not be started ({1}; refused {2} time(s) in a row) -- tried again by the 15-minute check and at every normal update time until it is installed' -f $v, (("$($_.Exception.Message)") -split "`n")[0], $n
+            Write-UpdLog $l
+            if ($n -ge $c.RefusedQuick -and (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue)) { Add-SIUpdaterFailure -Step 'updater' -Text $l -Code $c.Code }
+            return (& $out 'refused' $l)
+        }
+        $null = Save-SIUpdaterInstallStateValue -Store $Store -Name $c.Row -Value (& $value 'started' ($d.Starts + 1) 0 $exec)
+        $l = 'the security release {0}: the updater was started for it -- execution {1}' -f $v, $exec
+        Write-UpdLog $l; & $out 'started' $l $exec
+    } catch {
+        $l = 'WARNING: the security release {0}: not started this time ({1}) -- the next check tries again' -f $v, (("$($_.Exception.Message)") -split "`n")[0]
+        Write-UpdLog $l; & $out 'error' $l
+    }
 }
 
 function Test-SIImageCheckAtUpdaterSlot {
@@ -391,10 +487,14 @@ function Invoke-SIUpdaterImageCheckRun {
             $fc = if ($Seams['Force']) { & $Seams.Force $sw } else { Invoke-SIUpdaterForceCheck -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -AcrName $AcrName -Switches $sw -Blocked $Blocked -NowUtc $NowUtc }
             if ($fc -and [string]$fc.Action -eq 'started') { Stop-SIUpdaterQuiet -Flush; $global:SI_ImageCheckIdle = $false; return 0 }
         }
-        if ($sw -and $sw['SI_InvardiaUpdate_Enabled'] -and -not $sw['SI_InvardiaUpdate_Enabled'].On) { return (& $idle ('image check: updates from Invardia are off on this install -- nothing checked ({0})' -f $sw['SI_InvardiaUpdate_Enabled'].Text)) }
+        # #1722: switched off by the customer = nothing is checked, as before (only a SECURITY release is looked for once the owner decided
+        # that it passes the switch: Test-SIProSecurityPassesSwitch); a switch that could not be read = nothing
+        $offHere = [bool]($sw -and $sw['SI_InvardiaUpdate_Enabled'] -and -not $sw['SI_InvardiaUpdate_Enabled'].On)
+        if ($offHere -and ("$($sw['SI_InvardiaUpdate_Enabled'].Source)" -eq 'unreadable' -or -not (Test-SIProSecurityPassesSwitch))) { return (& $idle ('image check: updates from Invardia are off on this install -- nothing checked ({0})' -f $sw['SI_InvardiaUpdate_Enabled'].Text)) }
         # 3-5. the one update client, in its image-check mode (it says the one line itself when there is nothing to do)
         $dep = if ($Seams['Deployed']) { [string](& $Seams.Deployed) } else { Get-SIUpdaterDeployed -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -Env $Env }
         $fa = @{ Env = $Env; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; AcrName = $AcrName; Blocked = $Blocked; Store = $Store; Deployed = $dep }
+        if ($offHere) { $fa.SecurityOnly = $true }
         if ($Seams['Invardia']) { $fa.Seams = $Seams['Invardia'] }
         if ($Seams['SIRoot']) { $fa.SIRoot = [string]$Seams['SIRoot'] }
         if ($Seams['Work']) { $fa.Work = [string]$Seams['Work'] }

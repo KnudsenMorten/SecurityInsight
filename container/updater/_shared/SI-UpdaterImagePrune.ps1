@@ -356,7 +356,11 @@ function Invoke-SIUpdaterImagePrune {
           [scriptblock]$Beat, [scriptblock]$Log, [int]$BeatSeconds = 15, [scriptblock]$Sleep,
           # the images RUNNING executions started with (Get-SIUpdaterRunningExecutionRefs) and whether they were read:
           # not read = nothing is deleted (a running pipeline's image cannot be told apart from an old one)
-          [object[]]$RunningRefs = @(), [bool]$RunningKnown = $false)
+          [object[]]$RunningRefs = @(), [bool]$RunningKnown = $false,
+          # what the install runs, read AGAIN right before each repository's deletes ({ } -> @{ Ok; Refs }, as -Current): reading a large
+          # registry takes minutes, and a job may move onto another image meanwhile (the shared image update moves its own job too).
+          # Not readable, or an image that was not known at the start = nothing more is deleted this time
+          [scriptblock]$Recheck)
     # the read-back's pauses while the registry completes its deletes: three re-reads at most, 30 seconds in all per
     # repository (-Sleep { param($Seconds) } is the test seam)
     $settleWaits = @(5, 10, 15)
@@ -543,7 +547,21 @@ function Invoke-SIUpdaterImagePrune {
         $plan.Add([pscustomobject]@{ Repo = $repo; Base = $true; Before = $mans.Count; Keep = @($mans | Where-Object { $keep.Contains($_.Digest) } | ForEach-Object { $_.Digest }); Delete = $del; Missing = 0; Children = 0; Abandoned = $abandoned.Contains($repo) })
     }
 
+    $refKey = { param($r) ('{0}|{1}|{2}' -f $r.Repo, $r.Tag, $r.Digest).ToLowerInvariant() }
+    $known = @{}; foreach ($r in $keepRefs) { $known[(& $refKey $r)] = $true }
     foreach ($p in $plan) {
+        if ($Recheck -and @($p.Delete).Count) {
+            & $tick ('reading what runs now, before the deletes of ' + $p.Repo)
+            $again = $null; $stop = ''
+            try { $again = & $Recheck } catch { $again = $null; $stop = [string]$_.Exception.Message }
+            if (-not $again -or -not $again.Ok -or -not @($again.Refs).Count) { $stop = 'what the install runs now could not be read again{0}' -f $(if ($stop) { ' ({0})' -f $stop } elseif ($again -and "$($again.Reason)") { ' ({0})' -f $again.Reason } else { '' }) }
+            else {
+                $stop = ''
+                $new = @(@($again.Refs) | Where-Object { $_ -and $_.Repo -and -not $known.ContainsKey((& $refKey $_)) })
+                if ($new.Count) { $stop = '{0} moved onto another image meanwhile ({1})' -f $(if ($new[0].PSObject.Properties['From'] -and "$($new[0].From)") { [string]$new[0].From } else { 'the install' }), (Format-SIUpdaterImageRef -Ref $new[0]) }
+            }
+            if ($stop) { & $say ('{0}: not cleaned up -- {1}; nothing more is deleted this time, the next update tries again' -f $p.Repo, $stop); break }
+        }
         $deleted = 0; $failed = 0; $locked = 0; $why = ''
         $okDel = New-Object System.Collections.Generic.List[string]   # the digests the registry took as deleted
         # the plan, said BEFORE the deletes (written at once through -Log; not one of the result lines)
@@ -725,6 +743,8 @@ function Invoke-SIUpdaterImagePruneStep {
         if (-not $Healthy) { Write-UpdLog 'old images: not cleaned up -- the update did not end healthy, so every image is kept'; return $null }
         $acr = Get-SIUpdaterRegistry -AcrName $AcrName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
         $login = [string]$acr.loginServer
+        # ... and read again right before each repository's deletes (never with a test's own -After)
+        $Recheck = if ($After) { $null } else { { Get-SIUpdaterImageSnapshot -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -LoginServer $login -UpdaterJob $UpdaterJob } }
         if (-not $After) { $After = Get-SIUpdaterImageSnapshot -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -LoginServer $login -UpdaterJob $UpdaterJob }
         $runKnown = $true
         if ($null -eq $RunningRefs) {
@@ -765,7 +785,7 @@ function Invoke-SIUpdaterImagePruneStep {
             # (what runs now not read back, or the runs in progress not read: the clean-up itself refuses and says so --
             # nothing is deleted)
             $res = Invoke-SIUpdaterImagePrune -On $true -Healthy $Healthy -Registry $Registry -Current $After `
-                       -RegistryResourceGroup ([string]$acr.resourceGroup) -InstallResourceGroup $ResourceGroup -Beat $Beat -Log $logLine -RunningRefs @($RunningRefs) -RunningKnown $runKnown
+                       -RegistryResourceGroup ([string]$acr.resourceGroup) -InstallResourceGroup $ResourceGroup -Beat $Beat -Log $logLine -RunningRefs @($RunningRefs) -RunningKnown $runKnown -Recheck $Recheck
             if ($res.Done) { Write-UpdLog $res.Reason }
             # the record again, now with what the clean-up did (best effort: the record before the deletes is already there)
             if ($recWritten) {
@@ -903,6 +923,8 @@ function Invoke-SIUpdaterImageOnlyCleanup {
             $acr = Get-SIUpdaterRegistry -AcrName $AcrName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
             $login = [string]$acr.loginServer; $regRg = [string]$acr.resourceGroup
         }
+        # ... and read again right before each repository's deletes (never with a test's own -After)
+        $Recheck = if ($After) { $null } else { { Get-SIUpdaterImageSnapshot -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -LoginServer $login -UpdaterJob $UpdaterJob } }
         if (-not $After) { $After = Get-SIUpdaterImageSnapshot -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -LoginServer $login -UpdaterJob $UpdaterJob }
         # the runs in progress: not readable = nothing is deleted (the clean-up itself refuses and says so)
         $runKnown = $true
@@ -931,7 +953,7 @@ function Invoke-SIUpdaterImageOnlyCleanup {
             }
         }
         if ($runKnown) { Write-UpdLog ('old images: the image-only swap is proven (a job succeeded on the new image) -- only what runs is kept ({0} image(s) of runs in progress among it)' -f @($RunningRefs).Count) }
-        $res = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $Registry -Current $After -RunningRefs @($RunningRefs) -RunningKnown $runKnown `
+        $res = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $Registry -Current $After -RunningRefs @($RunningRefs) -RunningKnown $runKnown -Recheck $Recheck `
                    -RegistryResourceGroup $regRg -InstallResourceGroup $ResourceGroup -Beat $Beat -Log { param($l) Write-UpdLog $l }
         if ($res.Done) { Write-UpdLog $res.Reason }
         if ($Store -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) { $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'ImagePrune' -Value (ConvertTo-SIUpdaterImagePruneValue -Result $res -Version $Version -Log { param($l) Write-UpdLog $l }) }

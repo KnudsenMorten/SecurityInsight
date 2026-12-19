@@ -1250,7 +1250,7 @@ function Send-SIGuardEvent {
                 # still the fallback when the normal recipients are empty (Source '')
                 $rcp = Get-SIGuardMailRecipients -Globals $Globals -GuardId $ev.GuardId
                 if (-not [string]$rcp.Source -and $hasTables) {
-                    try { $admins = @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { [string]$_.Mail }) } catch { }
+                    try { $admins = @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_.Mail }) } catch { }
                     $rcp = Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails $admins -GuardId $ev.GuardId
                 }
                 $mailTo = @($rcp.To)
@@ -1470,7 +1470,7 @@ function Invoke-SIGuardOutbox {
                     elseif (-not $trip.Mail) { $mailState = 'deduped' }
                     elseif ($DryRun) { $mailState = 'pending' }
                     else {
-                        $rcp = Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { [string]$_.Mail }) -GuardId ([string]$ev.GuardId)
+                        $rcp = Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_.Mail }) -GuardId ([string]$ev.GuardId)
                         $to = @($rcp.To)
                         if (-not $to.Count) { $mailState = 'no-recipients' }
                         else {

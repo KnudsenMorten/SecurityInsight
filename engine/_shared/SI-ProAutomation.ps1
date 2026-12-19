@@ -28,8 +28,12 @@
 $script:SIProAuto = @{
     Switches = [ordered]@{
         SI_LicenseRequest_Auto    = @{ Env = 'SI_LICENSE_REQUEST_AUTO';    Label = 'automatic licence request';  OffText = 'automatic licence request is off' }
-        SI_InvardiaUpdate_Enabled = @{ Env = 'SI_INVARDIA_UPDATE_ENABLED'; Label = 'Pro updates from Invardia'; OffText = 'Pro updates from Invardia are off' }
+        SI_InvardiaUpdate_Enabled = @{ Env = 'SI_INVARDIA_UPDATE_ENABLED'; Label = 'Pro updates from Invardia'; OffText = 'Pro updates from Invardia are off'; OffWhat = 'only security releases are installed' }
     }
+    # >>> THE SWITCH (#1722): does a SECURITY release install although the customer switched updates off? $false = NO: off means nothing is
+    # installed, as the setting's text promises. It overrides a customer's own choice, so only the owner's decision turns it on (asked
+    # 2026-12-19, decision 6d1ec645-6afb-f111-98e5-000d3abb1c90) -- together with the setting's text.
+    SecurityPassesSwitch = $false
     RemailDays   = 7
     NoticeSecret = 'SI-LicenceRequest-Notice'
 }
@@ -63,8 +67,13 @@ function Resolve-SIProAutoSwitch {
         if ($null -ne $e) { $on = $e; $src = 'environment' }
     }
     $how = switch ($src) { 'setting' { "the setting $Name" } 'environment' { "the job setting $($def.Env)" } default { 'the default' } }
-    $text = if ($on) { '{0} is on ({1})' -f $def.Label, $how } else { '{0} ({1}) -- nothing is asked from Invardia for it' -f $def.OffText, $how }
+    $text = if ($on) { '{0} is on ({1})' -f $def.Label, $how } else { '{0} ({1}) -- {2}' -f $def.OffText, $how, $(if ($def.ContainsKey('OffWhat') -and (Test-SIProSecurityPassesSwitch)) { $def.OffWhat } else { 'nothing is asked from Invardia for it' }) }
     [pscustomobject]@{ Name = $Name; On = [bool]$on; Source = $src; Text = $text }
+}
+
+function Test-SIProSecurityPassesSwitch {
+    <# PURE. #1722: does a security release install although updates are switched off ($script:SIProAuto.SecurityPassesSwitch)? #>
+    [bool]$script:SIProAuto.SecurityPassesSwitch
 }
 
 function Read-SIProSolutionSettings {

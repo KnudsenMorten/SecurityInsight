@@ -999,6 +999,8 @@ function Send-SIHeartbeatTick {
           [AllowNull()][AllowEmptyString()][string]$DocsVersion,
           # Invardia 2026-11-20: the extra heartbeat after a support grant changed -- no half-hour claim (see above)
           [switch]$Extra,
+          # a second try after a slow answer ends before this time (the job's own run limit, less what follows the send)
+          [AllowNull()]$RetryUntilUtc,
           # #1567 HB-EDGE-1: why this extra heartbeat goes -- support-access (default) | run-start | run-end | findings-stored
           # (3.1.85, after Risk Analysis Detailed stored its findings) -- the tick's line
           [AllowEmptyString()][string]$ExtraReason = '',
@@ -1242,7 +1244,7 @@ function Send-SIHeartbeatTick {
             $sendWith = {
                 param($Record, $Endpoint, $AccessCode, $TimeoutSec)
                 $a = & $etaSend $Record $Endpoint $AccessCode $TimeoutSec
-                if ("$($a.Status)" -ne 'ok' -and "$($a.Reason)" -match '\b4\d\d\b' -and $Record.PSObject.Properties['Pipeline'] -and (Test-SIPipelineHasExtras $Record.Pipeline)) {
+                if ("$($a.Status)" -ne 'ok' -and $(if ($a.PSObject.Properties['HttpStatus']) { Test-SIUplinkRefused -Result $a } else { "$($a.Reason)" -match '\b4\d\d\b' }) -and $Record.PSObject.Properties['Pipeline'] -and (Test-SIPipelineHasExtras $Record.Pipeline)) {
                     $Record.Pipeline = Remove-SIPipelineEta $Record.Pipeline
                     $etaState.Dropped = $true
                     $a = & $etaSend $Record $Endpoint $AccessCode $TimeoutSec
@@ -1250,7 +1252,7 @@ function Send-SIHeartbeatTick {
                 $a
             }
         }
-        $s = Send-SITelemetryRecordWithFallback -Record $w -Transport $sendWith -Context $Context -TimeoutSec (Get-SITelemetrySendState).TimeoutSec -Invoke $(if ($relF) { $relF.Invoke } else { $ClaimInvoke }) -NowUtc $nowUtc
+        $s = Send-SITelemetryRecordWithFallback -Record $w -Transport $sendWith -Context $Context -TimeoutSec (Get-SITelemetrySendState).HeartbeatTimeoutSec -RetryUntilUtc $RetryUntilUtc -Invoke $(if ($relF) { $relF.Invoke } else { $ClaimInvoke }) -NowUtc $nowUtc
         $answer = if ($null -eq $s -or $null -eq $s.Result) { 'no answer' } else { "$($s.Result.Reason)" }
         if ($null -eq $s -or $null -eq $s.Result -or "$($s.Result.Status)" -ne 'ok') {
             $failWhy = ConvertTo-AitUplinkRedacted -Text $(if ("$answer".Trim()) { $answer } else { 'the uplink gave no answer' })

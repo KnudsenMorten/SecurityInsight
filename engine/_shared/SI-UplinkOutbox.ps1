@@ -341,12 +341,15 @@ function Invoke-SIUplinkOutboxDrain {
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][scriptblock]$Send, [Parameter(Mandatory)][datetime]$NowUtc,
           [scriptblock]$Sleep, [int]$RoundSize = $script:SIUplinkOutbox.RoundSize, [int]$RoundWaitSec = $script:SIUplinkOutbox.RoundWaitSec,
-          [int]$MaxRounds = $script:SIUplinkOutbox.MaxRounds, [scriptblock]$Clock)
+          [int]$MaxRounds = $script:SIUplinkOutbox.MaxRounds, [scriptblock]$Clock,
+          # no new round -- its wait included -- starts when it could not end before this time (the job's own run limit); what is left stays kept
+          [AllowNull()]$UntilUtc)
     if ($RoundWaitSec -lt 65) { $RoundWaitSec = 65 }
     if (-not $Sleep) { $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds } }
     if (-not $Clock) { $Clock = { [datetime]::UtcNow } }
     $out = [pscustomobject]@{ Sent = 0; Rounds = 0; Stopped = $false; Why = ''; Order = (New-Object System.Collections.Generic.List[long]) }
     while ($out.Rounds -lt $MaxRounds) {
+        if ($null -ne $UntilUtc -and ([datetime](& $Clock)).ToUniversalTime().AddSeconds($(if ($out.Rounds -gt 0) { $RoundWaitSec + 60 } else { 60 })) -gt ([datetime]$UntilUtc).ToUniversalTime()) { break }
         $rows = @(ConvertTo-SIUplinkOutboxRows (& $Invoke (Get-SIUplinkOutboxReadSql) ([ordered]@{ Take = [int]$RoundSize }) 'reader'))
         if (-not $rows.Count) { break }
         # the rounds keep Invardia's rate limit: a wait BEFORE every round but the first, and only when there is more to send
@@ -391,7 +394,7 @@ function Invoke-SIUplinkOutboxTick {
     #>
     [CmdletBinding()]
     param([scriptblock]$Invoke, [AllowEmptyString()][string]$HeartbeatStatus = '', $Context, [scriptblock]$Transport, [scriptblock]$Send,
-          [scriptblock]$Sleep, $Now, [hashtable]$Rounds = @{})
+          [scriptblock]$Sleep, $Now, [hashtable]$Rounds = @{}, [AllowNull()]$UntilUtc)
     $lines = New-Object System.Collections.Generic.List[string]
     $out = { param($s, $sent, $left, $dropped) [pscustomobject]@{ Status = $s; Sent = [int]$sent; Left = $left; Dropped = [long]$dropped; Lines = $lines.ToArray() } }
     $nowUtc = if ($Now) { ([datetime]$Now).ToUniversalTime() } else { [datetime]::UtcNow }
@@ -431,6 +434,7 @@ function Invoke-SIUplinkOutboxTick {
         }
         $da = @{ Invoke = $Invoke; Send = $Send; NowUtc = $nowUtc; Sleep = $Sleep }
         foreach ($k in 'RoundSize', 'RoundWaitSec', 'MaxRounds') { if ($Rounds.ContainsKey($k)) { $da[$k] = [int]$Rounds[$k] } }
+        if ($null -ne $UntilUtc) { $da.UntilUtc = $UntilUtc }
         $d = Invoke-SIUplinkOutboxDrain @da
         $left = Get-SIUplinkOutboxBacklog -Invoke $Invoke -NowUtc $nowUtc
         $leftN = if ($left) { $left.pending } else { $null }

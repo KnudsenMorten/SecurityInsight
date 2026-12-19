@@ -341,6 +341,8 @@ function Get-SIErrorClass {
     param([AllowNull()]$ErrorRecord, [AllowEmptyString()][AllowNull()][string]$Message, [AllowEmptyString()][string]$ExitReason, [AllowEmptyString()][string]$Service)
     if ($ExitReason -eq 'settings-error') { return 'settings-error' }
     if ("$Message" -match '^[a-z0-9][a-z0-9.-]{0,99} refused: ') { return 'guard-refused' }
+    # #1718: the CMDB sync's collapse brake held the retires (Get-SICmdbSqlRunOutcome's text) -- by design, never 'unknown'
+    if ("$Message" -match '(^|\| )far fewer assets than usual -- ') { return 'guard-refused' }
     $parts = New-Object System.Collections.Generic.List[string]
     if ($null -ne $ErrorRecord) { $parts.Add((Get-SIKqlErrorText -ErrorRecord $ErrorRecord)) }
     if ($Message) { $parts.Add($Message) }

@@ -112,8 +112,8 @@ BeforeAll {
         }
         $w
     }
-    function script:Invoke-Run($World, [string]$Deployed = '3.0.0', [hashtable]$Env = @{}, [string[]]$Blocked = @()) {
-        $log = @(Invoke-SIUpdaterFromInvardia -Env $Env -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -Blocked $Blocked -Store $null -Deployed $Deployed `
+    function script:Invoke-Run($World, [string]$Deployed = '3.0.0', [hashtable]$Env = @{}, [string[]]$Blocked = @(), [switch]$SecurityOnly) {
+        $log = @(Invoke-SIUpdaterFromInvardia -SecurityOnly:$SecurityOnly -Env $Env -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -Blocked $Blocked -Store $null -Deployed $Deployed `
                     -SIRoot $script:SIRoot -Seams $World.Seams -Work (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 6>&1 | ForEach-Object { $_ })
         $rc = @($log | Where-Object { $_ -is [int] }) | Select-Object -Last 1
         [pscustomobject]@{ Code = $rc; Log = (@($log | Where-Object { $_ -isnot [int] } | ForEach-Object { "$_" }) -join "`n")
@@ -277,7 +277,17 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
         $script:Rolls.Count | Should -Be 1
         $r.State.code.appliedSequence | Should -Be 10; $r.State.code.appliedVersion | Should -Be '3.0.1'
     }
+    It '#1722: the signed mark of a security release reaches a Community install: installed with updates switched off; a feature release, another case, or a mark outside the signed manifest is not' {
+        $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 10 -Extra @{ lane = 'security' }) }) @{ (Url '3.0.1') = $script:Z301 }
+        $r = Invoke-Run $w -SecurityOnly; $r.Code | Should -Be 0; $r.Log | Should -Match '3\.0\.1 is a security release: it is installed although updates are switched off'
+        $unsigned = New-Entry $script:Z301 '3.0.1' 3 10; $unsigned['lane'] = 'security'
+        foreach ($e in (New-Entry $script:Z301 '3.0.1' 3 10), (New-Entry $script:Z301 '3.0.1' 3 10 -Extra @{ lane = 'Security' }), (New-Entry $script:Z301 '3.0.1' 3 10 -Extra @{ lane = $true }), $unsigned) {
+            $w = New-World (New-Channel @{ 3 = $e }) @{ (Url '3.0.1') = $script:Z301 }
+            $r = Invoke-Run $w -SecurityOnly; $r.Log | Should -Match '3\.0\.1 is a feature release and is not installed'
+        }
+    }
     It 'the customer blocks engine-image: the route is not read at all' {
+
         $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 }
         $null = Invoke-Run $w -Blocked @('engine-image')
         $w.ChannelReads.Count | Should -Be 0; $script:Rolls.Count | Should -Be 0
@@ -299,11 +309,24 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
         $r.Code | Should -Be 1
         $r.State.code.appliedSequence | Should -Be -1
         $w.PostRolls.Count | Should -Be 0
+        # #1722: the same for a security release installed with updates switched off
+        $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7 -Extra @{ lane = 'security' }) }) @{ (Url '3.0.1') = $script:Z301 }
+        $r = Invoke-Run $w -SecurityOnly; $r.Code | Should -Be 1; $r.State.code.appliedSequence | Should -Be -1; $w.PostRolls.Count | Should -Be 0
     }
 }
 
 Describe 'COMPAT: an existing Community install keeps what its earlier updater applied' {
     BeforeEach { Mock Invoke-SIUpdaterRoll { [pscustomobject]@{ Code = 0; Held = $false; Reason = '' } } }
+    It '#1726: a Community install moved from ring 3 to ring 2 takes that ring''s newer release under a lower number; an old signed rollback of it never' {
+        $old = '{"seq":9,"ver":"3.0.0","ring":3,"at":"2026-10-20T18:30:00Z"}'
+        $w = New-World (New-Channel @{ 2 = (New-Entry $script:Z301 '3.0.1' 2 7) }) @{ (Url '3.0.1') = $script:Z301 } -OldRow $old
+        $r = Invoke-Run $w -Deployed '3.0.0' -Env @{ SI_UPDATER_RING = '2' }
+        $r.State.code.appliedVersion | Should -Be '3.0.1'; $r.State.code.ringSequences | Should -Be '2:7;3:9'
+        $old2 = '{"seq":9,"ver":"3.0.2","ring":3,"at":"2026-10-20T18:30:00Z"}'
+        $w2 = New-World (New-Channel @{ 2 = (New-Entry $script:Z301 '3.0.1' 2 7 -Extra @{ rollback = $true }) }) @{ (Url '3.0.1') = $script:Z301 } -OldRow $old2
+        $r2 = Invoke-Run $w2 -Deployed '3.0.2' -Env @{ SI_UPDATER_RING = '2' }
+        $r2.State.code.lastAction | Should -Be 'refused'; $r2.State.code.lastReason | Should -Match 'old rollback is never applied'; $r2.State.code.appliedVersion | Should -Be '3.0.2'
+    }
     It 'the CommunityUpdateState row is carried into the one state when it has no applied code: a REPLAYED (lower) sequence is refused, nothing downloaded' {
         $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 } -OldRow '{"seq":9,"ver":"3.0.2","ring":3,"at":"2026-10-20T18:30:00Z"}'
         $r = Invoke-Run $w -Deployed '3.0.2'

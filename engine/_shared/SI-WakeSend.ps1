@@ -90,7 +90,7 @@ function Test-SIWakeTargetReady {
     if (@((Get-SIWakeSendContract).ReadyTargets) -cnotcontains $Target) { return $true }
     if (-not $Invoke) { return $false }
     try {
-        $v = [string](@(& $Invoke (Get-SIWakeReadySql) @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_ -and $_.PSObject.Properties['Value']) { $_.Value } })[0])
+        $v = [string](@(& $Invoke (Get-SIWakeReadySql) @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_ -and $_.PSObject.Properties['Value']) { $_.Value } })[0])
         if (-not $v.Trim()) { return $false }
         $o = $v | ConvertFrom-Json -ErrorAction Stop
         return [bool]($o -and $o.PSObject.Properties['ready'] -and @($o.ready) -ccontains [string](Get-SIWakeSendContract).Queues[$Target])
@@ -103,7 +103,7 @@ function Get-SIWakeAccount {
     param([scriptblock]$Invoke, [string]$Target = '')
     if (-not $Invoke) { return '' }
     try {
-        $v = [string](@(& $Invoke (Get-SIWakeSwitchSql) @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_ -and $_.PSObject.Properties['Value']) { $_.Value } })[0])
+        $v = [string](@(& $Invoke (Get-SIWakeSwitchSql) @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_ -and $_.PSObject.Properties['Value']) { $_.Value } })[0])
         $v = $v.Trim().ToLowerInvariant()
         if ($v -match '^[a-z0-9]{3,24}$') { if ($Target -and -not (Test-SIWakeTargetReady -Invoke $Invoke -Target $Target)) { return '' }; return $v }
     } catch { }

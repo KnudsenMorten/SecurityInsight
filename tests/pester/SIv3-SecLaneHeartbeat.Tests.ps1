@@ -50,7 +50,7 @@ BeforeAll {
     function script:New-Img([string]$Component, $Digest) { [ordered]@{ component = $Component; repo = 'si-orchestrator'; digest = $Digest; dotnet = '10.0.1'; readUtc = '2026-12-17T20:00:00Z' } }
     function script:New-Store {
         $w = @{ Saved = @{}; Value = '' }
-        $w.Invoke = { param($q, $p, $m) if ($m -eq 'reader') { return @(@{ Value = $w.Value }) } }.GetNewClosure()
+        $w.Invoke = { param($q, $p, $m) if ($m -eq 'reader') { return , @(@{ Value = $w.Value }) } }.GetNewClosure()
         $w
     }
 }

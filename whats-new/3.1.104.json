@@ -1,0 +1,34 @@
+{
+  "version": "3.1.104",
+  "date": "2026-12-19",
+  "type": "security",
+  "summary": "Security releases install within about 15 minutes, and the web app's sign-in library is up to date.",
+  "new": [
+    {
+      "title": "Security releases do not wait",
+      "text": "A release marked as a security release starts at the next 15-minute check. It never stops a running pipeline, and other releases keep 08:30 and 18:30."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Newer sign-in library in the web app",
+      "text": "The web app uses a newer version of Microsoft's sign-in library, with Microsoft's security fix. Nothing for you to do."
+    },
+    {
+      "title": "No false warning about missing assets",
+      "text": "The check for far fewer assets than usual now compares with what the last complete run saw. Short-lived resources that are already gone no longer trigger it."
+    },
+    {
+      "title": "More complete status reports",
+      "text": "A slow answer from Invardia no longer removes details from the status report. The report also says when updates are held at your installation, and why."
+    },
+    {
+      "title": "Safer clean-up of old images",
+      "text": "The clean-up checks once more what runs right before it deletes an old image."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "A support request that is refused on arrival is in the audit trail too. The support access page in the web app says again that a person in your company runs the installer."
+    }
+  ]
+}

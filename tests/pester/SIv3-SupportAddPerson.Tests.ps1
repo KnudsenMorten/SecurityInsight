@@ -504,13 +504,14 @@ Describe 'the support grant job: a change request is its own request, handed ove
             if ($Sql -match 'FROM cfg\.SupportQueryInstall') { return , @(@{ InstallId = $script:Install.InstallId; EnvironmentId = $script:Install.EnvironmentId; SupportLevel = $st.Level }) }
             if ($Sql -match 'SupportGrantStatus') { return , @(@{ Database = 'pro'; Signed = 1; Consent = $st.Consent }) }
             if ($Sql -match "Name = N'SupportSessions'") { return (ConvertTo-SITestJsonArray @([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-5)); untilUtc = (& $script:Iso $script:Now.AddHours(3)); closedUtc = $null; level = 'setup'; ticket = $script:Ticket })) }
+            if ($Sql -match 'INSERT cfg\.AuditEvent') { $st.Audit.Add((($Params.Values | ForEach-Object { "$_" }) -join '|')); return 1 }
             if ($Sql -match 'INSERT cfg\.InstallState') { if ($st.Handed.ContainsKey($Params.Name)) { return 0 }; $st.Handed[$Params.Name] = $Params.Value; return 1 }
             , @()
         }
         $script:ChangeSeam = { param($M, $C) Invoke-SISupportAccessAddIntake -Message $M -Change $C -Invoke $script:FakePro -NowUtc $script:Now -Wake { param($rid) $script:Job.Woken.Add($rid); 'asked' } }
         $script:RunJob = {
             param([object[]]$Messages, [string]$Consent = 'setup', [switch]$NoChange)
-            $script:Job = @{ Calls = [System.Collections.Generic.List[object]]::new(); Handed = @{}; Level = 'setup'; Consent = $Consent; Woken = [System.Collections.Generic.List[string]]::new()
+            $script:Job = @{ Calls = [System.Collections.Generic.List[object]]::new(); Audit = [System.Collections.Generic.List[string]]::new(); Handed = @{}; Level = 'setup'; Consent = $Consent; Woken = [System.Collections.Generic.List[string]]::new()
                              Messages = @($Messages); Removed = [System.Collections.Generic.List[string]]::new(); Said = [System.Collections.Generic.List[string]]::new() }
             $r = Invoke-SISupportGrantJob -Databases ([ordered]@{ pro = $script:FakePro }) -Receive { foreach ($m in $script:Job.Messages) { $m } } -Remove { param($m) $script:Job.Removed.Add([string]$m.Id) } `
                     -NowUtc $script:Now -Say { param($l, $t) $script:Job.Said.Add("[$l] $t") } -Change $(if ($NoChange) { $null } else { $script:ChangeSeam })
@@ -544,6 +545,7 @@ Describe 'the support grant job: a change request is its own request, handed ove
         $x = & $script:RunJob @(& $script:QM (New-ChangeRequest -Key stranger).Text)
         $x.State.Handed.Count | Should -Be 0
         $x.R.ChangeLines[0] | Should -Match 'result=keyid'
+        @($x.State.Audit | Where-Object { $_ -match 'support\.change\.refuse' -and $_ -match 'keyid' }).Count | Should -Be 1 -Because '#1712 (a): a refusal at intake is on the audit trail'
         $x.R.ExitCode | Should -Be 4
     }
     It 'the same request twice: handed over once, the second is a replay' {
@@ -552,6 +554,7 @@ Describe 'the support grant job: a change request is its own request, handed ove
         $x.State.Handed.Count | Should -Be 1
         @($x.R.ChangeLines | Where-Object { $_ -match 'result=queued' }).Count | Should -Be 1
         @($x.R.ChangeLines | Where-Object { $_ -match 'result=replay' }).Count | Should -Be 1
+        @($x.State.Audit | Where-Object { $_ -match 'support\.change\.refuse' }).Count | Should -Be 1 -Because 'the replay is recorded; the accepted one is no refusal'
     }
     It 'no change seam (an image without the change file): refused not-prepared, still deleted' {
         $m = & $script:QM (New-ChangeRequest).Text

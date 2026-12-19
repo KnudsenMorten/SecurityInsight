@@ -12,6 +12,9 @@
     right there); with the queue start off at this install, the updater's next run applies it. NOTHING about who may sign
     in is written here: the engine is DENIED every write on cfg.AccessAssignment.
 
+    #1712 (a): a request refused HERE (schema, signature, expired, replay, consent ...) is on the audit trail too, as
+    support.change.refuse -- the same action the updater writes for one it refuses.
+
     ONE line per request:  SUPPORT-CHANGE stage=intake action=access requestId=<id> result=<queued|code> principal=.. role=..
     Seams: -Invoke (the Pro database, mode 'rows' / 'scalar'), -Wake { param($RequestId) } (a line or ''), -Verify (tests).
     PS 7.2+; strict-mode safe; no module.
@@ -53,6 +56,17 @@ function Invoke-SISupportAccessAddIntake {
         param($result, $why, $body)
         $line = Get-SISupportAccessAddLine -Stage intake -RequestId $rid -Result $result -Principal $(if ($body) { $body.Principal } else { '' }) -Role $(if ($body) { $body.Role } else { '' }) -ChangeId $null
         if ($why) { & $Say $(if ($result -eq 'queued') { 'INFO' } else { 'WARN' }) ('support change request {0}: {1}' -f $(if ($rid) { $rid } else { '(no id)' }), $why) }
+        if ($result -ne 'queued' -and $Invoke) {
+            $sayNot = { param($t) & $Say 'WARN' ('support change request {0}: its refusal could not be written to the audit trail{1}' -f $(if ($rid) { $rid } else { '(no id)' }), $t) }
+            try {
+                if (-not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) { $af = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'pro-settings', 'SI-Audit.ps1'); if (Test-Path -LiteralPath $af) { . $af } }
+                # (nothing of an unverified request is taken as a fact: its id and the result only, the person it names only when its body was read)
+                $aw = @{ Invoke = $Invoke; Action = 'support.change.refuse'; ActorSource = 'job'; Outcome = $(if ($result -eq 'failed') { 'error' } else { 'refused' }); CorrelationId = $rid
+                         Target = $(if ($body -and "$($body.Principal)") { [string]$body.Principal } else { 'access-add' }); Reason = $(if ($why) { '{0}: {1}' -f $result, $why } else { [string]$result })
+                         After = [ordered]@{ requestId = $rid; result = [string]$result; stage = 'intake'; role = $(if ($body) { [string]$body.Role } else { '' }); claimed = $false }; NoAttribution = $true; Log = { param($l, $m) } }
+                if (-not (Write-SIAuditEvent @aw)) { & $sayNot '' }
+            } catch { & $sayNot (' ({0})' -f ("$($_.Exception.Message)" -split "`n")[0]) }
+        }
         [pscustomobject]@{ Result = $result; RequestId = $rid; Line = $line; Why = [string]$why }
     }
     try {

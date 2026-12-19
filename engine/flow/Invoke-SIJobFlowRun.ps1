@@ -217,7 +217,7 @@ if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $housekeep
             $qsJobs = @((Get-SIEngineJobScopeContract).QueueStart)
             $null = Invoke-SIJobTriggerRequests -Invoke $proStore.Invoke -Arm $armSeams.Arm -Base $armSeams.Base -Installed @($armSeams.List() | Where-Object { $_ -like 'caj-si-*' }) -Log $say -ExceptJobs $qsJobs
             try {
-                $left = [int](@(& $proStore.Invoke (Get-SIJobTriggerLeftSql -Jobs $qsJobs) @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['N'] } elseif ($_ -and $_.PSObject.Properties['N']) { $_.N } })[0])
+                $left = [int](@(& $proStore.Invoke (Get-SIJobTriggerLeftSql -Jobs $qsJobs) @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['N'] } elseif ($_ -and $_.PSObject.Properties['N']) { $_.N } })[0])
                 if ($left -gt 0) {
                     if (-not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-WakeSend.ps1') }
                     $jtAcct = Get-SIWakeAccount -Invoke $proStore.Invoke
@@ -1277,11 +1277,11 @@ if ($HostKind -eq 'Container' -and $updaterJobName -and $proStore -and $runStore
                 & $say 'WARN' ('index {0} on {1} waits: the index build job {2} is not there yet -- the next update makes it' -f $ixDec.Index.Name, $ixDec.Index.Table, $ixJobName)
             } elseif ($ixDec.Start -and $ptStart) {
                 $ptKeep = Get-SIDataKeepCollectionsSetting -Globals @{ SI_Data_KeepCollections = $global:SI_Data_KeepCollections }
-                $ixEnv = [ordered]@{ SI_INDEXBUILD_TABLE = ''; SI_INDEXBUILD_INDEX = ''; SI_INDEXBUILD_MINUTES = [string][int]$ixDec.Minutes; SI_INDEXBUILD_FORCE = '0'; SI_INDEXBUILD_PARTITIONS = '1'; SI_INDEXBUILD_KEEP = [string][int]$ptKeep }
+                $ixEnv = [ordered]@{ SI_INDEXBUILD_TABLE = ''; SI_INDEXBUILD_INDEX = ''; SI_INDEXBUILD_MINUTES = [string][Math]::Min(1440, [int]$ixDec.Minutes); SI_INDEXBUILD_FORCE = '0'; SI_INDEXBUILD_PARTITIONS = '1'; SI_INDEXBUILD_KEEP = [string][int]$ptKeep }
                 $ixExec = & $ixStart $ixEnv 'the collection partitions'
                 & $say 'INFO' ('the collection partitions: the index build job works on them now ({0}) -- {1}' -f $ixDec.Why, $ixExec)
             } elseif ($ixDec.Start) {
-                $ixEnv = [ordered]@{ SI_INDEXBUILD_TABLE = [string]$ixDec.Index.Table; SI_INDEXBUILD_INDEX = [string]$ixDec.Index.Name; SI_INDEXBUILD_MINUTES = [string][int]$ixDec.Minutes; SI_INDEXBUILD_FORCE = $(if ($ixDec.Force) { '1' } else { '0' }); SI_INDEXBUILD_PARTITIONSWITCH = $(if ($ptSwitch) { '1' } else { '0' }); SI_INDEXBUILD_CAP = $(if ($ixDec.PSObject.Properties['Cap'] -and $ixDec.Cap) { '1' } else { '0' }) }
+                $ixEnv = [ordered]@{ SI_INDEXBUILD_TABLE = [string]$ixDec.Index.Table; SI_INDEXBUILD_INDEX = [string]$ixDec.Index.Name; SI_INDEXBUILD_MINUTES = [string][Math]::Min(1440, [int]$ixDec.Minutes); SI_INDEXBUILD_FORCE = $(if ($ixDec.Force) { '1' } else { '0' }); SI_INDEXBUILD_PARTITIONSWITCH = $(if ($ptSwitch) { '1' } else { '0' }); SI_INDEXBUILD_CAP = $(if ($ixDec.PSObject.Properties['Cap'] -and $ixDec.Cap) { '1' } else { '0' }) }
                 $ixExec = & $ixStart $ixEnv ('index ' + [string]$ixDec.Index.Name)
                 & $say 'INFO' ('index {0} on {1}: the index build job builds it now ({2}) -- {3}' -f $ixDec.Index.Name, $ixDec.Index.Table, $ixDec.Why, $ixExec)
                 # the gap before a scheduled run: THIS wake-up starts no run (the job takes the install's lock in its first

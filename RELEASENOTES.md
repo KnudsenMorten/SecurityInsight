@@ -13,6 +13,40 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.105 — An update that waits for a running pipeline starts when the pipeline has ended
+
+### Fixes
+- **fix: an update that waited for a running pipeline starts within about five minutes after the pipeline has ended.** It could
+  stay waiting until the next update time, 08:30 or 18:30 local time.
+- **fix: a short download failure, or one failed job run, no longer ends an image update for good.** The job tries again by
+  itself and goes back to the previous image only when the new one fails again.
+- **fix: an installation that is moved to another update ring takes that ring's newest release.** It keeps its version when the
+  ring is still on an older one, and it is never moved back by the change.
+- **fix: an installation whose update job cannot run the image updates shows a warning** (si-upd-0825), with what to do.
+
+### Changed
+- **The job that installs Microsoft's newest images reports its own status to Invardia**, every 15 minutes. It reads the setting
+  for reports to Invardia at every run: switched off, or not readable, it sends nothing.
+## v3.1.104 — Security releases install within about 15 minutes, and the web app's sign-in library is up to date
+
+### Security
+- **security: a release marked as a security release is installed at the next 15-minute check.** It waits for a pipeline that
+  runs and installs between two runs; a release on hold stays on hold. Every other release keeps its update times, 08:30 and
+  18:30 local time. Where you switched *Pro updates from Invardia* off, nothing is installed, as before.
+- **security: the web app's sign-in library (Microsoft.Identity.Web) has Microsoft's latest security fix**, and every release is
+  checked for packages with a known security finding before it ships.
+- **security: a support request that is refused when it arrives is written to the audit trail**, with the reason.
+
+### Fixes
+- **fix: the check for far fewer assets than usual compares with the assets the last complete run saw.** Short-lived
+  resources that are already gone no longer hold the clean-up of old assets back.
+- **fix: a slow answer from Invardia no longer removes details from the status report.** The report waits longer, is sent
+  again in full, and says when updates are held at the installation and why.
+- **fix: paused index builds are in the status report again.**
+- **fix: the clean-up of old images reads what runs once more right before it deletes.**
+- **fix: the 15-minute jobs start at a random second of the first minute**, so not every installation asks at once.
+- **fix: the support access page in the web app says what the website says:** a person in your company runs the installer.
+
 ## v3.1.103 — Security image updates are no longer undone while a check waits, and rights checks only warn
 
 ### Security

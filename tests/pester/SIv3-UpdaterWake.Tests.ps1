@@ -1303,6 +1303,18 @@ Describe '(4) the sender agrees with the receiver' {
         Get-SIWakeAccount -Invoke { param($q, $p, $m) @([pscustomobject]@{ Value = 'x;drop' }) } | Should -Be ''
         Get-SIWakeAccount -Invoke { throw 'no db' } | Should -Be ''
     }
+    It '3.1.105 (live 2026-12-19): the engine''s store answers its rows as ONE array object -- the switch and the ready list are read through it, so a waiting update is asked for through the queue' {
+        # until 3.1.104 the switch read '' here: the runner started the updater itself, Azure refused it (403), the update waited for ever
+        $one = { param($q, $p, $m) , @(@{ Value = $(if ($q -match 'UpdaterWakeRights') { '{"ready":["si-wake-index-build"]}' } else { 'stsi01' }) }) }
+        Get-SIWakeAccount -Invoke $one | Should -Be 'stsi01'; Get-SIWakeAccount -Invoke $one -Target 'index-build' | Should -Be 'stsi01'; Get-SIWakeAccount -Invoke $one -Target 'asset-tagging' | Should -Be ''
+        Get-SIWakeAccount -Invoke { param($q, $p, $m) , @() } | Should -Be ''
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine/pro-settings/SI-ProSettings.ps1')) | Should -Match '\$rd\.Close\(\); , \$out\.ToArray\(\)' -Because 'this is the shape the test above stands for'
+    }
+    It '3.1.105: no engine or updater script takes a store''s rows straight into an "if" -- every such read unrolls them first (ForEach-Object { $_ })' {
+        $bad = foreach ($f in Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'engine'), (Join-Path $script:SIRoot 'container/updater') -Recurse -File -Filter '*.ps1') {
+            $i = 0; foreach ($l in [IO.File]::ReadAllLines($f.FullName)) { $i++; if ($l -match "'reader'\s*\|\s*ForEach-Object\s*\{\s*(if\b|\[string\]\s*\`$_\.)") { '{0}:{1}' -f $f.Name, $i } } }
+        @($bad) -join ', ' | Should -Be ''
+    }
 }
 
 Describe '(5) the wiring' {
@@ -1661,7 +1673,8 @@ Describe 'si-upd-0811 only for a PROVEN extra right; a declined queue start is a
                 $w
             }
             # what a pipeline run that starts now does: is each of the five asked for through its queue?
-            $script:Asked = { param($W) (@($script:Targets | Where-Object { (Get-SIWakeAccount -Invoke $W.Sql -Target $_) -eq $script:Acct }) -join ',') }
+            # (3.1.105) in the shape the engine's store answers: the rows as ONE array object (New-SIProSettingsStore: ', $out.ToArray()')
+            $script:Asked = { param($W) $rdW = { param($q, $p, $m) , @(& $W.Sql $q $p $m | ForEach-Object { @{ Value = $_.Value } }) }.GetNewClosure(); (@($script:Targets | Where-Object { (Get-SIWakeAccount -Invoke $rdW -Target $_) -eq $script:Acct }) -join ',') }
         }
         It 'EVERY single read of the update fails once, one by one (Azure, the database, the directory): all five starts still go through their queues afterwards, and the recorded engine and account stay' {
             $all = $script:Targets -join ','

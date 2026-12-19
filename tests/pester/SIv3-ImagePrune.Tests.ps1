@@ -226,8 +226,37 @@ Describe 'IMAGE-PRUNE NEGATIVE: never before a healthy read-back; a failed or un
     }
 }
 
-Describe 'IMAGE-PRUNE NEGATIVE: never another registry, never anything else' {
-    It 'a registry outside the install''s own resource group is never pruned' {
+Describe 'IMAGE-PRUNE: what runs is read AGAIN right before the deletes (a job may move while a large registry is read)' {
+    It 'the same images run: every delete as before, read again before each repository that has something to delete' {
+        $f = New-StandardRegistry; $script:Again = 0
+        $r = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true -Recheck { $script:Again++; & $script:Cur }
+        $r.Done | Should -BeTrue; $f.Deleted.Count | Should -Be 6; $script:Again | Should -Be 3
+    }
+    It 'a job moved meanwhile onto an image named only by its digest: nothing is deleted, and it says who moved' {
+        $f = New-StandardRegistry; $script:Moved = 'si-orchestrator@' + (D 'orch-v2')
+        $r = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true -Recheck { $s = Snap @('si-orchestrator:v4-aaa', 'si-management:src-2', $script:Moved); $s.Refs[2] | Add-Member From 'caj-si-image-update'; $s }
+        $f.Deleted.Count | Should -Be 0; ($r.Lines -join '|') | Should -Match 'caj-si-image-update moved onto another image meanwhile'
+    }
+    It 'it moved after the first repository was cleaned up: the rest is kept' {
+        $f = New-StandardRegistry; $script:Again = 0; $script:Moved = 'si-orchestrator@' + (D 'orch-v2')   # (si-management is cleaned first: by name)
+        $null = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true -Recheck { if (++$script:Again -eq 1) { & $script:Cur } else { Snap @('si-orchestrator:v4-aaa', 'si-management:src-2', $script:Moved) } }
+        @($f.Repos['si-management']).Count | Should -Be 1; @($f.Repos['si-orchestrator']).Count | Should -Be 4 -Because 'the job on orch-v2 keeps its image'; $script:Again | Should -Be 2
+    }
+    It 'what runs cannot be read again (<name>): nothing is deleted, said in one line' -TestCases @(
+        @{ name = 'it throws'; re = { throw 'HTTP 503' } }, @{ name = 'not ok'; re = { [pscustomobject]@{ Ok = $false; Refs = @(); Reason = 'HTTP 503' } } }, @{ name = 'no answer'; re = { $null } }) {
+        $f = New-StandardRegistry
+        $r = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true -Recheck $re
+        $f.Deleted.Count | Should -Be 0; @($r.Lines | Where-Object { $_ -match 'could not be read again' }).Count | Should -Be 1
+    }
+    It 'WIRING: both clean-ups of the updater pass it' {
+        $t = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container/updater/_shared/SI-UpdaterImagePrune.ps1'))
+        [regex]::Matches($t, '= Invoke-SIUpdaterImagePrune ').Count | Should -Be 2
+        [regex]::Matches($t, '-RunningKnown \$runKnown -Recheck \$Recheck').Count | Should -Be 2
+        [regex]::Matches($t, '\$Recheck = if \(\$After\) \{ \$null \} else \{ \{ Get-SIUpdaterImageSnapshot ').Count | Should -Be 2
+    }
+}
+
+Describe 'IMAGE-PRUNE NEGATIVE: never another registry, never anything else' {    It 'a registry outside the install''s own resource group is never pruned' {
         $f = New-StandardRegistry
         $r = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true -RegistryResourceGroup 'rg-shared' -InstallResourceGroup 'rg-si'
         $r.Done | Should -BeFalse

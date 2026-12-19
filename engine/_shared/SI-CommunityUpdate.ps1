@@ -225,7 +225,7 @@ function Test-SICommunityChannelEntry {
     <#
         PURE (given the keys). Everything about one ring's entry, BEFORE anything is downloaded.
         Returns @{ Action; Reason; Version; Sequence; Sha256; Size; DownloadUrl; IsRollback; ManualStep; Rollback (the signed
-        "rollback": true mark, #1677) }, Action:
+        "rollback": true mark, #1677); Lane ('security' = the signed mark of a security release, #1722; else '') }, Action:
           update   -- verified, newer sequence, nothing holds it
           current  -- this sequence is applied already (or this install already runs the version the ring names)
           hold     -- verified, but manualStep (not accepted) or minFromVersion (this install is older) holds it
@@ -245,7 +245,9 @@ function Test-SICommunityChannelEntry {
             ManualStep = $(if ($v -and $v.manifest) { "$($v.manifest.manualStep)".Trim() } else { '' })
             # #1677 (ROLLBACK-MARK-1): "rollback": true read from the SIGNED manifest only -- the key exactly "rollback" (case-
             # sensitive) and a JSON boolean true; anything else = none
-            Rollback = [bool]($v -and $v.manifest -and @($v.manifest.PSObject.Properties | Where-Object { [string]::Equals($_.Name, 'rollback', [StringComparison]::Ordinal) -and ($_.Value -is [bool]) -and $_.Value }).Count) } }
+            Rollback = [bool]($v -and $v.manifest -and @($v.manifest.PSObject.Properties | Where-Object { [string]::Equals($_.Name, 'rollback', [StringComparison]::Ordinal) -and ($_.Value -is [bool]) -and $_.Value }).Count)
+            # #1722: "lane": "security" read from the SIGNED manifest only, key and value exactly so -- the rule of the install route
+            Lane = $(if ($v -and $v.manifest -and @($v.manifest.PSObject.Properties | Where-Object { [string]::Equals($_.Name, 'lane', [StringComparison]::Ordinal) -and ($_.Value -is [string]) -and $_.Value -ceq 'security' }).Count) { 'security' } else { '' }) } }
     $keys = @($TrustedKeys | Where-Object { $_ })
     $v = Test-InvardiaManifest -Response $Entry -TrustedKeys $keys -Kind $script:SICommunityUpdateKind -AppliedSequence ([int][Math]::Min([long][int]::MaxValue, [Math]::Max([long]0, $AppliedSequence))) `
             -RunningVersion $RunningVersion -Product $script:SICommunityUpdateProduct

@@ -165,7 +165,10 @@ function Get-SIUpdaterInvardiaCodeDecision {
           [AllowEmptyString()][AllowNull()][string]$AppliedVersion = '',
           # #1677: the jobs' image-tag version alone (never via the record) and the version a signed rollback came from
           # (state.code.rolledBackFrom) -- together the only proof that a higher record is stale
-          [AllowEmptyString()][AllowNull()][string]$TagVersion = '', [AllowEmptyString()][AllowNull()][string]$RolledBackFrom = '')
+          [AllowEmptyString()][AllowNull()][string]$TagVersion = '', [AllowEmptyString()][AllowNull()][string]$RolledBackFrom = '',
+          # #1726: the number applied OF THE RING the manifest is for (-1 = none); not given = -AppliedSequence. Only "was this very release
+          # applied already" reads it: after a ring change the last applied number is another ring's and may be higher
+          [AllowNull()]$RingAppliedSequence = $null)
     $no ={ param($why, $applied = $false, $hold = '') [pscustomobject]@{ Act = $false; Applied = $applied; Hold = $hold; Reason = $why } }
     if ($Result.Action -notin @('update', 'current')) { return (& $no $Result.Reason) }
     $v = [string]$Result.Version
@@ -178,7 +181,7 @@ function Get-SIUpdaterInvardiaCodeDecision {
             $imageOnlyDiff = (@("$v".Split('.')).Count -ge 4) -and ((& $p3 $v) -eq (& $p3 $rec))
             # (review) finished at most ONCE per sequence: a sequence already applied whose record still lags (the record /
             # tag write failed) is never rolled again and again -- said as a problem instead (never silent)
-            $done = ($AppliedSequence -ge [long]$Result.Sequence)
+            $done = ($(if ($null -ne $RingAppliedSequence) { [long]$RingAppliedSequence } else { $AppliedSequence }) -ge [long]$Result.Sequence)
             if (-not $imageOnlyDiff -and -not $done) {
                 return [pscustomobject]@{ Act = $true; Applied = $false; Hold = ''; Resume = $true; RecordLags = $false
                                           Reason = ("the jobs run {0} but the update to it did not finish (the install records {1} as installed) -- the update is finished now: the steps after the roll run again and {0} is recorded" -f $v, $rec) }
@@ -370,7 +373,11 @@ function Invoke-SIUpdaterFromInvardia {
     #>
     param([hashtable]$Env = @{}, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
           [Parameter(Mandatory)][string]$AcrName, [string[]]$Blocked = @(), $Store, [AllowEmptyString()][string]$Deployed,
-          [string]$AcceptFingerprint, [string]$SIRoot, [hashtable]$Seams, [string]$Work)
+          [string]$AcceptFingerprint, [string]$SIRoot, [hashtable]$Seams, [string]$Work,
+          # #1722 (framework UPDATE-1.6 (g)): the customer switched updates off -- only a release whose SIGNED manifest says lane
+          # "security" goes on; nothing is claimed, no template pack is asked for, a feature release is not touched
+          [switch]$SecurityOnly)
+    $global:SI_UpdaterSecurityRelease = $false
     $get = { param($k) $v = if ($Env.ContainsKey($k)) { $Env[$k] } else { [Environment]::GetEnvironmentVariable($k) }; if ([string]::IsNullOrWhiteSpace($v)) { '' } else { "$v".Trim() } }
     # #1344 THE IMAGE CHECK (SI_UPDATER_MODE = image-check, caj-si-image-check every 15 minutes; SI-UpdaterImageCheck.ps1): the
     # same client asks the same question, and acts ONLY on an image-only release of what runs. Nothing to do = one INFO line,
@@ -432,6 +439,7 @@ function Invoke-SIUpdaterFromInvardia {
     if ("$($state.channel)".Trim() -and "$($state.channel)" -ne $route) {
         Write-UpdLog ("update state: the manifest address moved from {0} to {1} -- the applied sequence starts again from the version this install runs" -f $state.channel, $route)
         $state.code.appliedSequence = [long]-1; $state.code.appliedWave = ''
+        $state.code.ringSequences = ''; $state.code.highestSequence = [long]-1   # #1726: counted per address as well
     }
     $state.channel = $route
     $state.source = $route; if (-not $imgCheck) { $state.lastCheckUtc = $now; $state.lastError = '' }
@@ -579,11 +587,12 @@ function Invoke-SIUpdaterFromInvardia {
         # ---- 1. the install key: stored, or claimed (never in a loop after a 409) ----
         # 'claim it again' (one-shot): the request is taken away BEFORE the claim, so it is used once whatever the answer
         $global:SI_UpdaterStep = 'claim'
-        $again = if ($imgCheck) { [pscustomobject]@{ Asked = $false; Reason = ''; By = '' } } else { Receive-SIUpdaterClaimAgain -EnvValue (& $get 'SI_UPDATER_CLAIM_AGAIN') -Store $Store }
+        $again = if ($imgCheck -or $SecurityOnly) { [pscustomobject]@{ Asked = $false; Reason = ''; By = '' } } else { Receive-SIUpdaterClaimAgain -EnvValue (& $get 'SI_UPDATER_CLAIM_AGAIN') -Store $Store }
         if ($again.Reason) { Write-UpdLog ("install key, claim again: {0}" -f $again.Reason) }
         $force = [bool]($again.Asked -and $state.claimResult -eq 'conflict')
         if ($again.Asked -and -not $force) { Write-UpdLog ("install key, claim again: the claim is not held (last claim: {0}) -- nothing to claim again" -f $(if ($state.claimResult) { $state.claimResult } else { 'none' })) }
-        $claim = if ($imgCheck) { $icKey = ''; try { $icKey = "$(& $s.ReadSecret $script:SIInvardiaUpdateSecretKey)".Trim() } catch { $icKey = '' }; [pscustomobject]@{ Action = 'present'; Reason = 'the image check reads the stored install key only (it never claims one)'; HasKey = [bool]$icKey } }
+        $icUnread = ''   # why the stored install key could not be read ('' = it was read): never the same as "none is stored"
+        $claim = if ($imgCheck -or $SecurityOnly) { $icKey = ''; try { $icKey = "$(& $s.ReadSecret $script:SIInvardiaUpdateSecretKey)".Trim() } catch { $icKey = ''; $icUnread = "$($_.Exception.Message)" }; [pscustomobject]@{ Action = $(if ($icKey -or $imgCheck) { 'present' } else { 'off' }); Reason = $(if ($imgCheck) { 'the image check reads the stored install key only (it never claims one)' } elseif ($icKey -or $route -eq 'community') { 'updates are switched off: the stored install key is read only, never claimed' } elseif ($icUnread) { 'updates are switched off, and the stored install key could not be read ({0}) -- the next check reads it again' -f (Hide-SIInvardiaSecret $icUnread) } else { 'updates are switched off and NO install key is stored: none is claimed, so a security release cannot be checked here until updates are switched on once' }); HasKey = [bool]$icKey } }
                   elseif ($connected) { Request-SIInvardiaInstallKey -State $state -Seams $s -BaseUrl $base -NowUtc $now -Force:$force -Community:($route -eq 'community') }
                   else { [pscustomobject]@{ Action = 'off'; Reason = (Get-SIInvardiaConnectSkipText -What 'no install key claim'); HasKey = $false } }
         if ($force) {
@@ -598,10 +607,10 @@ function Invoke-SIUpdaterFromInvardia {
             if (-not $al.Assigned) { Write-UpdLog ('{0} ({1})' -f $script:SIAwaitLicenceText, $al.Reason) }
         }
         # the install route needs the key; the Community route is anonymous and goes on without one (the same steps follow)
-        if (-not $claim.HasKey -and $route -ne 'community') { if ($imgCheck) { & $icIdle 'image check: this install has no Invardia install key yet -- the nightly update claims it; nothing checked'; return 0 }; & $save; return 0 }
+        if (-not $claim.HasKey -and $route -ne 'community') { if ($imgCheck) { & $icIdle 'image check: this install has no Invardia install key yet -- the nightly update claims it; nothing checked'; return 0 }; if ($SecurityOnly -and $icUnread) { return 0 }; if ($SecurityOnly) { $state.lastError = 'security releases cannot be checked: updates are switched off and no install key is stored' }; & $save; return 0 }
         # framework INSTALL-1: the licence is assigned and the key claimed -- the jobs the install parked go on now (only those
         # marked si-awaits-licence; a job an administrator disabled stays disabled). Never fails the run: the next run tries again.
-        if (-not $imgCheck -and $claim.HasKey -and (Get-Command -Name Resume-SIAwaitingLicenceJobs -ErrorAction SilentlyContinue)) {
+        if (-not $imgCheck -and -not $SecurityOnly -and $claim.HasKey -and (Get-Command -Name Resume-SIAwaitingLicenceJobs -ErrorAction SilentlyContinue)) {
             try {
                 $parkedNow = if ($s['ListJobs']) { @(& $s.ListJobs) } elseif ($real) { @(Get-SIUpdaterJobs -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId) } else { @() }
                 $patchJob = if ($s['PatchJob']) { $s['PatchJob'] } else { { param($j, $b) $null = Invoke-SIUpdaterArm -Method PATCH -Path ([string]$j.id) -Body $b; $true } }
@@ -668,20 +677,33 @@ function Invoke-SIUpdaterFromInvardia {
             }
             # (round 2 of 3.1.83, UPDATE-RETRY-AFTER-1: no stored wait -- a nextTryUtc an older updater left is ignored and cleared;
             # every scheduled check asks)
+            # #1726: the sequence this install applied is the one OF THE RING it asks for. Moved to another ring since the last
+            # applied release: the manifest is verified without a sequence, and the ring-change rule below decides (both routes)
+            $askRing = if ($null -ne $ringPick.Ring) { $ringPick.Ring } else { & $get 'SI_UPDATER_RING' }
+            $ringSeq = Get-SIInvardiaRingSequence -KindState $k -Ring $askRing
+            $askSeq = if ($ringSeq.Other) { [long]-1 } else { [long]$k.appliedSequence }
             $r = if ($route -eq 'community') {
                      # the Community route (anonymous, per ring): the same signed-manifest checks, answered in the same shape
                      if ($null -eq $ringPick.Ring) { New-SIInvardiaManifestResult -Kind $kind -Action 'off' -Reason $ringPick.Reason }
                      else {
                          $cb = Get-SIUpdaterCommunityBase -Override (& $get 'SI_UPDATER_COMMUNITY_BASE_URL')
                          if ($cb.Note) { Write-UpdLog $cb.Note }
-                         Request-SIUpdaterCommunityCode -Ring ([int]$ringPick.Ring) -AppliedSequence $k.appliedSequence -RunningVersion "$Deployed" -AcceptManualStepSequence $accept[$kind] -BaseUrl $cb.Base -Seams $s
+                         Request-SIUpdaterCommunityCode -Ring ([int]$ringPick.Ring) -AppliedSequence $askSeq -RunningVersion "$Deployed" -AcceptManualStepSequence $accept[$kind] -BaseUrl $cb.Base -Seams $s
                      }
                  } else {
-                     Request-SIInvardiaManifest -Kind $kind -Seams $s -BaseUrl $base -AppliedSequence $k.appliedSequence -AcceptManualStepSequence $accept[$kind] `
+                     Request-SIInvardiaManifest -Kind $kind -Seams $s -BaseUrl $base -AppliedSequence $askSeq -AcceptManualStepSequence $accept[$kind] `
                          -ManifestUri $ep.ManifestUri -KeyHeader $ep.KeyHeader -RunningVersion $(if ($kind -eq 'code') { "$Deployed" } else { '' }) `
                          -Ring $(if ($null -ne $ringPick.Ring) { $ringPick.Ring } else { (& $get 'SI_UPDATER_RING') }) `
                          -AppliedWave $(if ($k.Contains('appliedWave')) { [string]$k.appliedWave } else { '' }) -AppliedVersion ([string]$k.appliedVersion) -InstallId $installId
                  }
+            if (($ringSeq.Other -or $ringSeq.Highest -gt [long]$k.appliedSequence) -and $r -and $r.Action -in 'update', 'hold' -and $r.Manifest) {
+                $mark = [bool](Test-SIUpdaterSignedRollbackMark -Manifest $r.Manifest)
+                $rv = Get-SIInvardiaOtherRingVerdict -Version ([string]$r.Version) -Sequence ([long]$r.Sequence) -Rollback $mark -RingSequence $ringSeq `
+                          -RunningVersion $(if ($kind -eq 'code') { "$Deployed" } else { '' }) -AppliedVersion ([string]$k.appliedVersion) -Ring $(if ("$askRing" -match '^[0-3]$') { [int]"$askRing" } else { -1 })
+                if ($rv.Action) { $r.Action = $rv.Action; $r.Reason = $rv.Reason; $r.Ok = ($rv.Action -eq 'current') }
+                # an old rollback that was refused is never silent (Invardia 2026-12-19): on the run report of every update run, as any refused older version (the 15-minute check only logs it)
+                if ($rv.Action -eq 'refused' -and $mark -and -not $imgCheck -and (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue)) { Add-SIUpdaterFailure -Step 'manifest' -Text ([string]$rv.Reason) -Code 'si-upd-0809' }
+            }
             Set-SIInvardiaUpdateCheck -State $state -Result $r -NowUtc $now
             # a 204 (nothing released for the ring) carries no manifest: the ring asked for is still the ring this install is on
             if ($r -and "$($r.Action)" -eq 'none' -and $null -ne $ringPick.Ring) { try { $k.lastRing = [int]$ringPick.Ring } catch { } }
@@ -694,7 +716,7 @@ function Invoke-SIUpdaterFromInvardia {
         # ---- 2. templates: is a pack released for this ring at all? (the template channel is a licensed feature: asked on
         # the install route only; a Community install takes the release's own templates through the template gate) ----
         $tpl = $null; $channel = $false
-        if ($Store -and $route -ne 'community' -and -not $imgCheck) { $tpl = & $ask 'templates'; $channel = [bool]($tpl -and $tpl.Action -in @('update', 'current', 'hold')) }
+        if ($Store -and $route -ne 'community' -and -not $imgCheck -and -not $SecurityOnly) { $tpl = & $ask 'templates'; $channel = [bool]($tpl -and $tpl.Action -in @('update', 'current', 'hold')) }
 
         # the release package of a verified code result, by the route's package source: @{ Ok; Reason; Root; Commit; Version }
         # (the install route: the Pro package, size + SHA-256, its shape and VERSION; the Community route: the public zip)
@@ -718,11 +740,40 @@ function Invoke-SIUpdaterFromInvardia {
 
         # ---- 3. code ----
         $code = $null; $siNow = $null; $runs = $Deployed; $dec = $null; $roll = $null; $relCommit = ''; $imageOnly = $false; $imageOnlyRan = $false
-        if ($Blocked -contains 'engine-image') { Write-UpdLog 'code: the customer blocks engine-image updates -- not asked' }
+        if ($Blocked -contains 'engine-image') {
+            Write-UpdLog 'code: the customer blocks engine-image updates -- not asked'
+            # #1722: recorded as the hold it is -- the web app says that security releases are not installed here either, and the heartbeat
+            # names the block (Update.hold). The short text is turned into the page's sentence (UpdateStateReader.cs); cleared by the next check
+            $state.code.hold = 'BLOCK: engine-image (SI_UPDATER_BLOCK)'; if (-not "$($state.code.lastAction)".Trim()) { $state.code.lastAction = 'off' }   # (an earlier run's own result stays)
+            if ($SecurityOnly -and -not $imgCheck) { $state.waitsSinceUtc = $null; $state.waitsReason = ''; $state.waitsKind = ''; & $save }   # (nothing waits for a pipeline run here)
+        }
         else {
             # #1677: the hold of the run before (cleared by the check below), for the count of version-unknown holds in a row
             $prevCodeHold = [string]$state.code.hold
             $code = & $ask 'code'
+        }
+        # #1722: updates are switched off -- a feature release (no lane in the signed manifest, or another one) stops here:
+        # nothing downloaded. A security release goes on, with every hold, the run gate and the rollback as ever
+        if ($SecurityOnly -and ("$($code.Lane)" -cne 'security' -or $code.Action -notin @('update', 'current', 'hold'))) {
+            $read = [bool]($code -and "$($code.Action)" -in @('update', 'current', 'hold', 'none'))
+            $line = 'updates are switched off on this install -- {0}' -f $(
+                if (-not $code) { 'Invardia was not asked' }
+                elseif (-not $read) { 'whether a security release waits could NOT be checked: {0}' -f "$($code.Reason)".Trim() }
+                elseif ("$($code.Action)" -in @('update', 'hold') -and "$($code.Version)".Trim()) { '{0} is a feature release and is not installed (only a security release is)' -f $code.Version }
+                else { 'no security release waits' })
+            if ($imgCheck) { & $icIdle ('image check: ' + $line); return 0 }
+            Write-UpdLog $line
+            if ($read) {
+                # the state says so: a hold of a feature release, or a block that was taken away, is none any more while updates are off
+                $state.code.hold = ''; $state.code.lastAction = 'off'; $state.code.lastReason = $line
+                # (nor does anything wait for a pipeline run: an earlier deferral is over)
+                $state.waitsSinceUtc = $null; $state.waitsReason = ''; $state.waitsKind = ''; & $save
+            } elseif ($code -and "$($code.Action)" -in @('refused', 'error', 'unauthorized', 'forbidden', 'notfound', 'invalid', 'off')) {
+                # a check that FAILED is a failure here too, and one this install's own setup stops ('off': no licence, key or ring) is said on
+                # the page (a passing fault -- no answer, busy -- is asked again at the next check)
+                $state.lastError = "code: $($code.Reason)"; if (-not $ringStop -and "$($code.Action)" -ne 'off') { & $fail 'manifest' ([string]$code.Reason) }; & $save
+            }
+            return 0
         }
         if ($imgCheck -and -not $code) { & $icIdle (Get-SIImageCheckCandidate -Result $null).Line; return 0 }
         # framework UPDATE-NOW: a FORCED update installs the signal's version from this ring's signed manifest ONLY -- a
@@ -739,12 +790,18 @@ function Invoke-SIUpdaterFromInvardia {
         }
         if ($code) {
             $dec = Get-SIUpdaterInvardiaCodeDecision -Result $code -Deployed $Deployed -AppliedSequence $state.code.appliedSequence -AppliedWave ([string]$state.code.appliedWave) -Recorded ([string]$global:SI_UpdaterRecordedVersion) -AppliedVersion ([string]$state.code.appliedVersion) `
-                       -TagVersion ([string]$global:SI_UpdaterTagVersion) -RolledBackFrom ([string]$state.code.rolledBackFrom)
+                       -TagVersion ([string]$global:SI_UpdaterTagVersion) -RolledBackFrom ([string]$state.code.rolledBackFrom) `
+                       -RingAppliedSequence (Get-SIInvardiaRingSequence -KindState $state.code -Ring $code.Ring).Sequence
             # #1677: a signed rollback's from-version goes into the state with the applied release (same save)
             $rbArg = @{}; if ($dec.PSObject.Properties['RolledBackFrom'] -and "$($dec.RolledBackFrom)".Trim()) { $rbArg['RolledBackFrom'] = [string]$dec.RolledBackFrom }
             if ($imgCheck) {
                 # #1344: only an image-only release of what runs goes on -- a code release stays on the nightly update
                 $cand = Get-SIImageCheckCandidate -Result $code -Decision $dec -Deployed "$Deployed" -Ring $ringPick.Ring
+                if (-not $cand.Go -and $cand.Start) {
+                    # #1722: a SECURITY code release -- the updater is started for it now; it installs between two pipeline runs, as ever
+                    $null = Invoke-SIUpdaterSecurityStart -Result $code -Line $cand.Line -Store $Store -Env $Env -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -NowUtc $now -Seams $s
+                    return 0
+                }
                 if (-not $cand.Go) { & $icIdle $cand.Line; return 0 }
                 Stop-SIUpdaterQuiet -Flush
                 Write-UpdLog $cand.Line
@@ -781,6 +838,16 @@ function Invoke-SIUpdaterFromInvardia {
                 if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step 'manifest' -Text ([string]$dec.Reason) -Code ([string]$dec.Code) }
             } else { Write-UpdLog ("code: {0}" -f $dec.Reason) }
             & $track 'open' $code $dec
+            if ($SecurityOnly) {
+                # #1722: nothing to install (it runs already, or it is held): the state says so and the run ends -- none of the steps of
+                # a normal update. The second pass of a security release that was just installed finishes its steps
+                if (-not $dec.Act -and (& $get 'SI_UPDATER_MODE') -ine 'second-pass') {
+                    if ("$($dec.Hold)".Trim()) { Write-UpdLog ('a security release waits: {0}' -f "$($dec.Hold)".Trim()) }
+                    & $save; return 0
+                }
+                $global:SI_UpdaterSecurityRelease = $true
+                if ($dec.Act) { Write-UpdLog ('{0} is a security release: it is installed although updates are switched off on this install' -f $code.Version) }
+            }
             # #1493 (live 2026-11-28: an update reported "failed" while the install's run was going): a pipeline run that is
             # going decides FIRST -- before the download and the check of the package, so nothing that can fail runs while the
             # update only waits. Not for an image check (it never touches the wait mark) and not for a version that CAN be an

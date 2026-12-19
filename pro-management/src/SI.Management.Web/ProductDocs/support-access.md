@@ -9,7 +9,7 @@ without any contact.
 
 | | Troubleshoot | Setup |
 |---|---|---|
-| Purpose | Read what is wrong | Read, and run SecurityInsight's setup scripts to install, repair and upgrade |
+| Purpose | Read what is wrong | Read, and run SecurityInsight's setup scripts to repair |
 | Microsoft Graph | Read-only application permissions | The read permissions, plus what the setup scripts need to create and repair SecurityInsight's own app registrations and groups |
 | SecurityInsight's resource group | Reader and Log Analytics Reader | Contributor, and role assignment limited to the roles SecurityInsight's own identities use, to service principals only |
 | SecurityInsight's Key Vault | Key Vault Reader: the vault's metadata, never a secret value | Key Vault Secrets Officer: can repair a secret |
@@ -25,6 +25,11 @@ support grant opens it **just in time**: at most the level you chose, for at mos
 three independent checks. An install that still gives the Support app standing admin from an earlier release loses it
 through its updates and one recorded support step; your own administrators keep the database admin group. See
 [SQL access](sql-access). The Support app is never the engine's identity and never runs your pipeline.
+
+**The installer is run by a person at your company, never by the Support app.** An installation, and running the installer
+again, needs administration of the database, which the Support app never gets. The person needs *Owner* (or *Contributor* +
+*User Access Administrator*) on the subscription. Installing through the Support app opens again when the installer does its
+database steps through SecurityInsight's own database setup job.
 
 ![Who signs in to what: people through Entra sign-in to the web app only; the engine jobs, the web app, the MCP server, the updater and asset tagging each with their own managed identity and only the rights of their job; the optional Invardia Support app with its own read-only database user, more just in time, and the Key Vault role of its level](images/identities-access.png)
 

@@ -416,7 +416,7 @@ Describe '#1111 the wiring: the container, the runner, the grants list, the rele
         $block | Should -Match ([regex]::Escape("('{0}/{1}/start' -f `$armSeams.Base, `$ixJobName)"))
         $block | Should -Not -Match ([regex]::Escape("/start' -f `$armSeams.Base, `$updaterJobName"))
         $block | Should -Not -Match 'New-SIUpdateNowStartTemplate'
-        $block | Should -Match 'SI_INDEXBUILD_MINUTES = \[string\]\[int\]\$ixDec\.Minutes'
+        $block | Should -Match 'SI_INDEXBUILD_MINUTES = \[string\]\[Math\]::Min\(1440, \[int\]\$ixDec\.Minutes\)'
         $block | Should -Match 'is not there yet -- the next update makes it'
     }
     It 'the job''s files run as the updater''s identity (left out of the engine''s least-privilege inventory); its code is no release component' {

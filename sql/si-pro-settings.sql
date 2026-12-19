@@ -1987,12 +1987,14 @@ END');
 -- only ever ADDS it; a change or a removal of it by the engine is refused (it would reopen the fallback of a signed open).
 -- 3.1.100: 'SupportQueryRegister' too -- the updater's registration of the support read identity at Invardia, written on
 -- every updater run; the heartbeat raises si-upd-0820 from it (the engine may never clear it).
+-- 3.1.104: 'ImageResultHeartbeat' (the last security image result already reported) and 'SecurityReleaseStart' (the starts for a
+-- security release) too: an engine that could write them could keep a result or a security release quiet.
 EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_InstallState_UpdaterRows ON cfg.InstallState AFTER INSERT, UPDATE, DELETE AS
 BEGIN
     SET NOCOUNT ON;
     IF ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) = 0 OR ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
     IF (SELECT COUNT(*) FROM (SELECT Name FROM inserted UNION ALL SELECT Name FROM deleted) AS x
-        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'', N''ImageBases'', N''SupportQueryRegister'')) > 0
+        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'', N''ImageBases'', N''SupportQueryRegister'', N''ImageResultHeartbeat'', N''SecurityReleaseStart'')) > 0
         THROW 51463, N''cfg.InstallState: the update ring and the update state are written by the updater only'', 1;
     IF EXISTS (SELECT 1 FROM deleted WHERE Name = N''SupportClaimSeen'')
         THROW 51465, N''cfg.InstallState: the record that the claim of signed support requests was in place is only ever added'', 1;

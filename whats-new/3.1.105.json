@@ -1,0 +1,30 @@
+{
+  "version": "3.1.105",
+  "date": "2026-12-19",
+  "type": "feature",
+  "summary": "An update that waits for a running pipeline starts when the pipeline has ended.",
+  "new": [
+    {
+      "title": "The image update job reports its own status",
+      "text": "The job that installs Microsoft's newest images tells Invardia every 15 minutes that it works. It follows your setting for reports to Invardia, read at every run: switched off, it sends nothing."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Waiting updates start after the pipeline",
+      "text": "An update that waited for a running pipeline did not always start when it ended, and came first at the next update time. It now starts within about five minutes."
+    },
+    {
+      "title": "Image updates try again by themselves",
+      "text": "A short download failure, or one failed job run, no longer ends an image update. SecurityInsight tries again."
+    },
+    {
+      "title": "Updates after a change of update ring",
+      "text": "An installation that is moved to another update ring now takes that ring's newest release. It is never moved back to an older version by the change."
+    },
+    {
+      "title": "A warning when image updates cannot run",
+      "text": "An installation whose update job cannot run the image updates now shows a warning. Support helps you change it."
+    }
+  ]
+}

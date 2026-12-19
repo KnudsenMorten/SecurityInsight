@@ -42,6 +42,9 @@ try {
     exit 0
 }
 
+# a regular tick starts at a random second of its minute; an extra heartbeat (a run started or ended, support access) goes at once
+if (Get-Command -Name Wait-SIStartOffset -ErrorAction SilentlyContinue) { $null = Wait-SIStartOffset -Skip:([bool]"$([Environment]::GetEnvironmentVariable('SI_HEARTBEAT_EXTRA'))".Trim()) }
+
 # the Pro database: the half hour's claim, the release fields and the run record
 $proInvoke = $null; $runStore = $null; $dataInvoke = $null
 if ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase) {
@@ -121,7 +124,7 @@ if ($proInvoke -and $extraWhy -in @('run-start', 'run-end', 'findings-stored') -
 }
 # HB-EDGE-1: when this tick's heartbeat is BUILT (an owed edge raised before it is not carried by it)
 $tickBuiltUtc = [datetime]::UtcNow
-$r = Send-SIHeartbeatTick -RunStore $runStore -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra:$extra -ExtraReason $(if ($extra) { $extraWhy } else { '' })
+$r = Send-SIHeartbeatTick -RunStore $runStore -RetryUntilUtc ($script:SITickStartedUtc.AddSeconds(660)) -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra:$extra -ExtraReason $(if ($extra) { $extraWhy } else { '' })
 # ONE plain line per tick (live 2026-10-16: a tick that sent nothing must never be silent): what happened, the endpoint's
 # host, the mode, Invardia's answer or the error, and which optional fields rode along (Get-SIHeartbeatTickLine)
 & $say $(if ($r.Status -in @('failed', 'error')) { 'WARN' } else { 'INFO' }) ('Invardia support link: {0}' -f $(if ("$($r.Reason)".StartsWith("$($r.Status)")) { $r.Reason } else { '{0} -- {1}' -f $r.Status, $r.Reason }))
@@ -148,7 +151,7 @@ try {
             elseif ($od.Action -eq 'send') {
                 $og = Request-SIHeartbeatEdge -Invoke $proInvoke -Edge ([string]$edgeOwed.edge) -NowUtc ([datetime]::UtcNow) -RunId ([string]$edgeOwed.runId)
                 if ($og.Send) {
-                    $r2 = Send-SIHeartbeatTick -RunStore $runStore -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra -ExtraReason ([string]$edgeOwed.edge)
+                    $r2 = Send-SIHeartbeatTick -RunStore $runStore -RetryUntilUtc ($script:SITickStartedUtc.AddSeconds(660)) -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra -ExtraReason ([string]$edgeOwed.edge)
                     & $say $(if ($r2.Status -in @('failed', 'error')) { 'WARN' } else { 'INFO' }) ('Invardia support link (the owed {0} heartbeat): {1}' -f $edgeOwed.edge, $(if ("$($r2.Reason)".StartsWith("$($r2.Status)")) { $r2.Reason } else { '{0} -- {1}' -f $r2.Status, $r2.Reason }))
                     Complete-SIHeartbeatEdge -Invoke $proInvoke -ClaimId $og.ClaimId -Sent ($r2.Status -eq 'sent') -Owed $og.PreviousOwed
                 } elseif ($og.Line) { & $say 'INFO' ('Invardia support link: {0}' -f $og.Line) }
@@ -208,7 +211,7 @@ try {
                 }
             } catch { & $say 'WARN' ('support access: the close when support went down could not run ({0}) -- the next tick tries again' -f $_.Exception.Message) }
             if ([int]$sg.Closed -gt 0 -or ($cn -and [int]$cn.Closed -gt 0)) {
-                $rx = Send-SIHeartbeatTick -RunStore $runStore -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra
+                $rx = Send-SIHeartbeatTick -RunStore $runStore -RetryUntilUtc ($script:SITickStartedUtc.AddSeconds(660)) -DataInvoke $dataInvoke -ClaimInvoke $proInvoke -Extra
                 & $say $(if ($rx.Status -in @('failed', 'error')) { 'WARN' } else { 'INFO' }) ('Invardia support link (support access changed): {0}' -f $(if ("$($rx.Reason)".StartsWith("$($rx.Status)")) { $rx.Reason } else { '{0} -- {1}' -f $rx.Status, $rx.Reason }))
             }
         }
@@ -264,7 +267,7 @@ try {
 # taken. The kept rows are bounded (7 days, 5,000) and a drop is said once (engine\_shared\SI-UplinkOutbox.ps1). Never fails the job.
 try {
     if ($proInvoke -and (Get-Command -Name Invoke-SIUplinkOutboxTick -ErrorAction SilentlyContinue)) {
-        $ob = Invoke-SIUplinkOutboxTick -Invoke $proInvoke -HeartbeatStatus ([string]$r.Status)
+        $ob = Invoke-SIUplinkOutboxTick -Invoke $proInvoke -HeartbeatStatus ([string]$r.Status) -UntilUtc ($script:SITickStartedUtc.AddSeconds(720))
         foreach ($l in @($ob.Lines)) { & $say $(if ($ob.Status -in @('stopped', 'error')) { 'WARN' } else { 'INFO' }) $l }
     }
 } catch { & $say 'INFO' ('Invardia support link, run results: not sent this tick ({0})' -f $_.Exception.Message) }

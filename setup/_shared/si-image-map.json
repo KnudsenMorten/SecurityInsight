@@ -2,7 +2,7 @@
   "schema": "invardia.image-map/1",
   "product": "securityinsight",
   "job": { "name": "caj-si-image-update", "identity": "id-si-updater" },
-  "tool": { "version": "1.2.2" },
+  "tool": { "version": "1.2.5" },
   "archive": { "name": "securityinsight-src-{version}.zip", "root": "securityinsight-src-{version}/SOLUTIONS/SecurityInsight" },
   "components": [
     { "component": "engine", "kind": "job", "dockerfile": "container/Dockerfile", "context": ".",

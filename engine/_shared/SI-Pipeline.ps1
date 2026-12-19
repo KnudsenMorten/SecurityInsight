@@ -1474,7 +1474,10 @@ function Get-SIPipelineUpdateStart {
     <#
         PURE. 2026-10-23: may the runner start the updater for this wait mark (-Waits)? Once per mark: an execution of the
         updater that started at or after the mark was last written (SetUtc) has run for it already -- running: not again;
-        ended (and the mark is still there): not again, said (the queue then runs -- never a block). -Executions: the
+        ended (and the mark is still there): not again, said (the queue then runs -- never a block). 3.1.105: an ENDED one counts only
+        when it was the start for a waiting update (SI_UPDATER_MODE = pending-update in its own template) -- a settings run, a timer start
+        that had nothing to do at its hour or a run that stepped aside installs nothing and must not use the mark up; an execution whose
+        template is not in the answer counts, as before. One pending-update start per mark, so never a loop. -Executions: the
         updater job's executions (ARM shape). Returns @{ Start; Running (an execution for it runs now: hold, start nothing); Text }.
     #>
     param([Parameter(Mandatory)]$Waits, [AllowEmptyCollection()][object[]]$Executions = @())
@@ -1487,6 +1490,11 @@ function Get-SIPipelineUpdateStart {
         $st = [string]$p.status
         if ($st -in @('Running', 'Processing') -and -not ($p.PSObject.Properties['endTime'] -and "$($p.endTime)".Trim())) {
             return [pscustomobject]@{ Start = $false; Running = $true; Text = ('the updater is already running for it ({0})' -f [string]$e.name) }
+        }
+        $tpl = if ($p.PSObject.Properties['template']) { $p.template } else { $null }
+        if ($tpl -and $tpl.PSObject.Properties['containers'] -and @($tpl.containers | Where-Object { $_ }).Count) {
+            $mode = @(@($tpl.containers)[0].env | Where-Object { $_ -and [string]$_.name -ceq 'SI_UPDATER_MODE' } | ForEach-Object { [string]$_.value })[0]
+            if ("$mode".Trim() -ine 'pending-update') { continue }
         }
         return [pscustomobject]@{ Start = $false; Running = $false; Text = ('the updater ran for it ({0}, {1}) and left it -- its log says why' -f [string]$e.name, $(if ($st) { $st.ToLowerInvariant() } else { 'ended' })) }
     }

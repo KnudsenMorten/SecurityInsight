@@ -175,6 +175,6 @@ Describe 'WIRING' {
         $script:Hb | Should -Match ([regex]::Escape('-ClaimInvoke $proInvoke -Extra:$extra'))
         $script:Hb | Should -Match ([regex]::Escape('if ($extra) { exit 0 }'))
         # #1540 (b): the close-at-once block sits between the sweep and the extra tick
-        $script:Hb | Should -Match '(?s)Invoke-SISupportGrantSweep.{0,4500}\[int\]\$sg\.Closed -gt 0.{0,200}Send-SIHeartbeatTick .{0,120}-Extra'
+        $script:Hb | Should -Match '(?s)Invoke-SISupportGrantSweep.{0,4500}\[int\]\$sg\.Closed -gt 0.{0,200}Send-SIHeartbeatTick .{0,200}-Extra'
     }
 }

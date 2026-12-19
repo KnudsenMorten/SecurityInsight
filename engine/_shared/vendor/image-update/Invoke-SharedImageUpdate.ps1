@@ -22,7 +22,7 @@
 
     Every run (ONE AT A TIME - 0.2.19: a run that finds an EARLIER execution of its own job still running exits "waiting" and
     writes nothing; a process hard stop ends a hung one) does the NEXT step, recorded first, so a crash resumes:
-      0. SELF        the map pins another tool version: a WARNING (heartbeat) until Invardia's signed tool release exists.
+      0. SELF        the map pins another tool version: said in the heartbeat warning.
       1. RESUME      phase building (poll the recorded ACR runs), swapping, proving or rollingback is finished first.
       2. BASE SET    signed for product + channel + stage, verified with the key BAKED INTO this tool. LOUD (non-zero exit +
                      the heartbeat error): 401 / 403, a bad signature, a wrong keyId, a set older than 72 h, an install
@@ -57,6 +57,29 @@
                      (audited: a log line + invardia-iu-reset). NEW RIGHTS: Microsoft.App/jobs/executions/read on its
                      OWN job; Microsoft.ContainerRegistry/registries/runs/listLogSasUrl/action (a Failed build's log).
       9. DONE        IMAGE-PRUNE (the ONE pruner of the registry), the step hook, the state.
+    1.2.5 (2026-12-19; no person in the loop): (a) a build that ended Failed is tried three times per set and image group (25, then 50 min
+    apart), then failed for good with its step; a download in the build that failed on the network is temporary. (b) A job's FIRST failed
+    run on the new image is no proof: its second one is (or none in 30 h); failed once and then completed = fine. An unhealthy web
+    component rolls back as before. (c) Only the image group that failed is marked ("<set>:<component>~<code>"), the others are planned
+    again. (d) Invardia's retry { sequence, number 1..3 } only clears the failed marks of this set, once per new number, at most three
+    times. (e) The set read and the archive download are asked again within a minute (429 / 5xx / network). (f)
+    IU_REPORT_HOOK: the product's script reads the customer's report setting at every run; only the answer "on" sends. (g) The code archive
+    is never in memory: the plan unpacks only the Dockerfiles, a build is streamed from the zip to a file and up. (h) Out of memory in this job
+    is its own reason, tried again, never counted and never a failed mark.
+    1.2.4 (2026-12-19; two changes, and from their reviews the put-back rule and the kept rollback anchor for such a job): (a) a job that is the ONLY resource of its image entry is moved again when its own last write failed
+    or met the updater mid-roll: the next run, then at the check after next while it keeps failing, with the image already built and
+    proven for this set and code (found by its build tag <code>-iu<set>, checked against the recorded digest) - built again only when
+    that is gone. "broken" and "back" stay out; a job that shares its entry is moved as in 1.2.3. A "failed" record goes, with its
+    warning, once the job runs what it should after all (alone: a base the set names; shared: its group's image). A put-back of a job
+    alone in its entry is told by the digest in its record ("back") - before, it was built, moved and put back again and again - and its
+    rollback anchor iuprev-<job> is kept for as long as it runs an image it gave itself. (b) a random start: a normal run waits 0-60 s
+    before anything is called (IU_START_JITTER_SEC: 0 = none, at most 120), so the installs' calls are spread.
+    1.2.3 (2026-12-19; four fixes): (a) a failed run on the new image is not counted when the SAME job completed a run on it
+    before (after the swap; kept per job in its group's build run tag) - a failure of any other job, or before the job's first
+    completed run, rolls back as before; web apps are judged as before. (b) invardia-iu-self names the digest the job gave itself
+    (12 hex): the CATCH-UP says "back" only when that is the image its group runs. The self-check is unchanged: a code release
+    between the job's own swap and its next execution can still give "back" until the next set. (c) "the proof of the new image cannot be read" goes on the
+    first good read. (d) two more optional tags (missing, updwait) for the 50-tag limit.
     1.2.2 (2026-12-18; two findings of a product's review): (a) IU_REPORT - an install whose customer has switched the reports to
     Invardia OFF sends no status report either: the product's updater sets the env IU_REPORT on this job from the customer's own
     setting. ONLY 'on' sends; off, NOT SET and any other value send nothing (one line says so) - nothing is sent before the
@@ -135,7 +158,7 @@
 param([switch]$Library, [string]$ResetFailed = '')
 $ErrorActionPreference = 'Stop'
 
-$script:IuVersion = '1.2.2'          # products pin one version (map tool.version); keep in step with ./VERSION
+$script:IuVersion = '1.2.5'          # products pin one version (map tool.version); keep in step with ./VERSION
 $script:IuApi = '2025-01-01'              # Container Apps reads AND writes (ACA-WRITE-API-1)
 $script:IuAcrTasksApi = '2019-06-01-preview'
 $script:IuAcrApi = '2023-07-01'
@@ -211,8 +234,12 @@ $script:IuTag = @{
     Self = 'invardia-iu-self'; SelfWarn = 'invardia-iu-selfwarn'                              # 1.1.0: this job's own swap "<seq>|<state>|<time>"; its warning
 }
 # 1.1.0 (IMAGE-JOB-SELF-SWAP-1): the states of invardia-iu-self - swapped (written, the next execution checks itself), ok (it did),
-# failed (the write failed: a warning), broken (the new image failed its self-check), back (put back after broken)
-$script:IuSelfStates = @('swapped', 'ok', 'failed', 'broken', 'back')
+# failed (the write failed: a warning), broken (the new image failed its self-check), back (put back after broken); 1.2.4: waiting
+# (ONLY for a job alone in its image entry: the updater was mid-roll at its write - moved as soon as it is idle)
+$script:IuSelfStates = @('swapped', 'ok', 'failed', 'broken', 'back', 'waiting')
+$script:IuSelfHold = $false                # 1.2.4: this run could not read the job's own built image: left out of this run's plan (no new build)
+# 1.2.4: the random start of a normal run (Get-IuStartJitter): the default and the most IU_START_JITTER_SEC may say, in seconds
+$script:IuJitterDefaultSec = 60; $script:IuJitterMaxSec = 120
 $script:IuSelfOut = $false                 # 1.1.0: this job's own entry is left out of the plan (its swap failed / broke on this set)
 $script:IuSelfDir = $PSScriptRoot          # 1.1.0: where this tool's own files are (the self-check reads VERSION / SHA256SUMS.txt)
 # 0.2.20 (IMAGE-UPDATE-0220-1 (1)): a web component's ACTIVE revision must be Healthy and Running before its health check counts
@@ -231,8 +258,17 @@ $script:IuDropCap = 4                      # round 8 (6): a set dropped this oft
 # 15-minute schedule: a run less than this long after the last try waits; the one after it goes). Never an hour, never 24 h.
 $script:IuBackoffMinutes = 25
 $script:IuUnreadWarnMinutes = 120          # round 8 (5): a proof that cannot be read this long after the swap = imageUpdateError
+$script:IuUnreadHead = 'the proof of the new image cannot be read: '   # 1.2.3: that error's first and last words - cleared on the first good read
+$script:IuUnreadTail = ' UTC, not rolled back, read again every run)'
+$script:IuOneFailHours = 30                # 1.2.5: a job failed ONCE on the new image and has not run again this long after = red (a daily job's second run comes before it)
+$script:IuManyFailHours = 2                # 1.2.5 (review A): ... and when two or more jobs of the group failed once and none completed a run
+$script:IuBuildTries = 3                   # 1.2.5: an image build that ended Failed is tried this often per (set, group), then failed for good
+$script:IuAgainWaits = @(10, 30)           # 1.2.5: the set read and the archive download are asked again after these seconds (429 / 5xx / network)
+$script:IuReportHookSec = 30               # 1.2.5: the product's report hook must answer within this
 $script:IuNoRunCeilingHours = 24          # 1.1.1 (IU-NO-RUN-WAITS-1): no proof run this long after the swap = accepted, said (never a rollback)
 $script:IuTempCap = 6                      # 0.2.19: at most 2 cycles of 3 temporary failures per (set, code), then failed for good
+$script:IuRolledBackText = 'rolled back to the previous image'   # CONTRACT: how imageUpdateError of EVERY rollback begins (products and Invardia's server compare it)
+$script:IuMemoryReason = 'OUT OF MEMORY in the image-update job itself (not the image)'   # 1.2.5: the fixed start of imageUpdateError
 $script:IuTempMinHours = 3                 # 1.0.0 (review): ... and only once the set's first temporary failure is this old
 # 1.0.0 (review): a set dropped $script:IuDropCap times and more waits 25 min, doubling per drop, at most this long, before a new try
 $script:IuDropWaitMaxMinutes = 120
@@ -246,7 +282,11 @@ $script:IuPoolBuildCount = 2             # 0.2.21: the agent pool size while thi
 $script:IuPoolAction = 'Microsoft.ContainerRegistry/registries/agentPools/write'
 $script:IuWakeWaitSec = 30                # 0.2.21 (final review N3): the wait after waking a scaled-to-zero app
 $script:IuMaxTags = 50                   # round 5 (3): Azure's tag limit per resource
-$script:IuOptionalTags = @('invardia-iu-ghcr', 'invardia-iu-stuck', 'invardia-iu-poolwarn', 'invardia-iu-updstale', 'invardia-iu-warning', 'invardia-iu-reset', 'invardia-iu-updval', 'invardia-iu-rbwarn', 'invardia-iu-prune', 'invardia-iu-basewarn', 'invardia-iu-prunewarn', 'invardia-iu-selfwarn')   # dropped first when over it
+# dropped in this order, only when the job is over the limit: warnings, reports and probes - never what the update itself goes by. Two
+# decide something small: without 'ghcr' the package probe runs again, without 'prune' an unfinished clean-up is not run again until
+# the next applied set - so 'prune' goes last of all. 1.2.3: 'missing' (retired, read by nothing) first; 'updwait' (the clock of the
+# "updater has been mid-roll" warning: while the job stays over the limit that warning can stay away) last but one
+$script:IuOptionalTags = @('invardia-iu-missing', 'invardia-iu-ghcr', 'invardia-iu-stuck', 'invardia-iu-poolwarn', 'invardia-iu-updstale', 'invardia-iu-warning', 'invardia-iu-reset', 'invardia-iu-updval', 'invardia-iu-rbwarn', 'invardia-iu-basewarn', 'invardia-iu-prunewarn', 'invardia-iu-selfwarn', 'invardia-iu-updwait', 'invardia-iu-prune')
 $script:IuHangCap = 3                      # 0.2.20: checks in a row with no answer from the NEW image only (the old answered) = red
 $script:IuHealthSeen = @{}                 # the last health reason logged per app (a line only when it changes)
 $script:IuMarkerStaleMinutes = 360      # 0.2.21: an updater mid-roll marker older than 6 h is stale (ignored, warned)
@@ -260,7 +300,7 @@ $script:IuMistagged = [System.Collections.Generic.List[object]]::new()   # Get-I
 $script:IuPatternTaken = [System.Collections.Generic.List[object]]::new()   # 0.2.21 delta F2: the names a namePattern took (kind + name)
 $script:IuIdsChecked = $false     # Initialize-IuConfig sets it once the ARM ids passed their checks
 $script:IuInvardiaUrl = 'https://invardia.com'   # the ONLY host the install key is sent to (IU_INVARDIA_URL may only repeat it)
-$script:IuAllowOtherInvardiaUrl = $false         # a TEST switch (set only by the tests after -Library); never from the environment
+$script:IuAllowOtherInvardiaUrl = $false         # set only by this tool's own tests
 $script:IuLines = [System.Collections.Generic.List[string]]::new()
 $script:IuPruneResult = $null              # 1.0.0: the last Invoke-IuPrune's result (Format-IuPruneTag -> invardia-iu-prune)
 # 1.2.0 (IMAGE-STATUS-15MIN-1): the job's OWN status report to Invardia (Send-IuReport) - at every change and at the end of every run
@@ -502,8 +542,8 @@ function ConvertFrom-IuBaseSetEnvelope {
 function ConvertFrom-IuVendorEnvelope {
     <# PURE (crypto). VENDOR-ONLY-PART-1 (0.2.16): Invardia's 200 answer to the vendor pull { manifestB64, signature, keyId,
        downloadUrl } -> @{ Sha256; Size; Archive; DownloadUrl }, or THROWS. The SAME trust as the base set: the keyId is the
-       baked key and the signature verifies over the exact signed bytes (Assert-IuSignedBytes). Only the SIGNED bytes are read,
-       never the answer's unsigned 'manifest' copy: the line 'invardia-vendor-part/1', then the vendor-part/1 JSON with exactly
+       baked key and the signature verifies over the exact signed bytes (Assert-IuSignedBytes). Only the SIGNED bytes are read:
+       the line 'invardia-vendor-part/1', then the vendor-part/1 JSON with exactly
        its closed field list, part 'vendor', THIS -Product and THIS -Version, a SHA-256 and a size. The download link is
        Invardia's own vendor route of this product + version (-InvardiaUrl). #>
     param([Parameter(Mandatory)]$Envelope, [Parameter(Mandatory)][string]$Product, [Parameter(Mandatory)][string]$Version,
@@ -535,7 +575,7 @@ function Get-IuVendorZipProblem {
        no control character), no two entries share a name (also not by case), and the files declare at most
        $script:IuVendorMaxUnpacked bytes together. -> '' = fine, else the problem. #>
     param([Parameter(Mandatory)][string]$Path)
-    $z = try { [IO.Compression.ZipFile]::OpenRead($Path) } catch { return 'the vendor zip cannot be opened' }
+    $z = try { [IO.Compression.ZipFile]::OpenRead($Path) } catch { if (Test-IuMemoryText "$($_.Exception.Message)") { throw }; return 'the vendor zip cannot be opened' }
     try {
         $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $total = 0L
         foreach ($e in $z.Entries) {
@@ -551,26 +591,25 @@ function Get-IuVendorZipProblem {
 }
 
 function Read-IuVendorEntries {
-    <# The vendor zip's files: name -> bytes, read with a running byte count - more than $script:IuVendorMaxUnpacked bytes
-       together THROWS (whatever the entries declare). Directory entries are skipped. Run Get-IuVendorZipProblem first. #>
+    <# The names of the vendor zip's files, every file READ THROUGH with a running byte count - more than $script:IuVendorMaxUnpacked bytes
+       together THROWS (whatever the entries declare). 1.2.5: nothing is kept in memory. Directory entries are skipped. Run
+       Get-IuVendorZipProblem first. #>
     param([Parameter(Mandatory)][string]$Path)
-    $out = [ordered]@{}; $total = 0L; $buf = [byte[]]::new(81920)
+    $total = 0L; $buf = [byte[]]::new(81920)
     $z = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
         foreach ($e in $z.Entries) {
             $n = "$($e.FullName)".Replace('\', '/'); if ($n.EndsWith('/')) { continue }
-            $ms = [IO.MemoryStream]::new(); $s = $e.Open()
+            $s = $e.Open()
             try {
                 while (($k = $s.Read($buf, 0, $buf.Length)) -gt 0) {
                     $total += $k
                     if ($total -gt $script:IuVendorMaxUnpacked) { throw "the vendor zip unpacks to more than $($script:IuVendorMaxUnpacked) bytes" }
-                    $ms.Write($buf, 0, $k)
                 }
             } finally { $s.Dispose() }
-            $out[$n] = $ms.ToArray()
+            $n
         }
     } finally { $z.Dispose() }
-    $out
 }
 
 function Test-IuNotFoundAnswer {
@@ -673,8 +712,7 @@ function ConvertFrom-IuImageRef {
 }
 
 function Test-IuImageRefPlain {
-    <# PURE. A plain registry image reference: login/repo with a tag and / or a digest - no whitespace, no newline, nothing
-       that could carry a second Dockerfile line into an anchor build. #>
+    <# PURE. A plain registry image reference: login/repo with a tag and / or a digest - no whitespace, no newline. #>
     param([AllowEmptyString()][string]$Image)
     $Image -cmatch '^[a-z0-9.-]{1,253}(:[0-9]{1,5})?/[a-z0-9._/-]{1,200}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?\z' -and $Image -match '(:[A-Za-z0-9._-]{1,128}|@sha256:[0-9a-f]{64})\z'
 }
@@ -796,14 +834,28 @@ function Get-IuProofVerdict {
           PENDING  an execution on the new image is still Running / Processing (no failure, no step yet): kept, read again; a
                    hang is ended by the job's own replica timeout as Failed (= red); still running -CeilingHours after
                    ITS OWN start (the swap, when it has none) = red;
+        1.2.3, PER JOB: a failure is not counted (Late) when the SAME job COMPLETED (Succeeded) a run on the new image that started after the
+        swap and ended before that failure did - read now, or by an earlier run of this set (-DoneBefore, whose run counts as the proof
+        too); a run that only finished its first step is no completed run. Done = the jobs to remember.
+        1.2.5, the job's FIRST failed run is no proof of a bad image (a throttled call, a customer's own data - and Azure's API says only
+        "Failed", never why): RED needs a SECOND failed run of the SAME job on the new image. Failed once, then completed = not counted.
+        Failed once and nothing after it = ONCE: the group is not proven whatever its other jobs did, the swap is kept, the next run
+        reads it again; $script:IuOneFailHours after that failure with no other ended run = red (evidence against it, none for it) -
+        $script:IuManyFailHours when two or more jobs failed so and no job of the group completed a run (an image that breaks every job).
+        A run still going holds this back only while it is younger than -CeilingHours (its own start, else the swap).
           red      as before for everything else (an execution on the new image that ended with no step: Stopped, or failed
                    as before the swap) - worded "no execution on the new image completed a step", never the 1.1.0 text.
     #>
-    param([hashtable]$Executions = @{}, [hashtable]$NewImages = @{}, [string[]]$StepDone = @(), [datetime]$SwappedUtc, [datetime]$NowUtc, [int]$MaxMinutes = 25, [bool]$AppsHealthy = $true, [string]$AppsWhy = '', [AllowEmptyCollection()][string[]]$FailedBefore = @(), [int]$CeilingHours = $script:IuNoRunCeilingHours)
-    $failed = [System.Collections.Generic.List[string]]::new(); $proven = ''; $notCounted = [System.Collections.Generic.List[string]]::new(); $onNewN = 0; $otherN = 0; $pending = [System.Collections.Generic.List[string]]::new(); $pendFrom = $null
+    param([hashtable]$Executions = @{}, [hashtable]$NewImages = @{}, [string[]]$StepDone = @(), [datetime]$SwappedUtc, [datetime]$NowUtc, [int]$MaxMinutes = 25, [bool]$AppsHealthy = $true, [string]$AppsWhy = '', [AllowEmptyCollection()][string[]]$FailedBefore = @(), [int]$CeilingHours = $script:IuNoRunCeilingHours, [AllowEmptyCollection()][string[]]$DoneBefore = @())
+    $once = [System.Collections.Generic.List[object]]::new(); $lateRuns = [System.Collections.Generic.List[object]]::new(); $done = [System.Collections.Generic.List[string]]::new()
+    $endOf = { param($e) $x = ConvertTo-IuUtc $e.properties.endTime; if ($x) { $x } else { ConvertTo-IuUtc $e.properties.startTime } }
+    $failed = [System.Collections.Generic.List[string]]::new(); $proven = ''; $notCounted = [System.Collections.Generic.List[string]]::new(); $busyJobs = @{}; $onNewN = 0; $otherN = 0; $pending = [System.Collections.Generic.List[string]]::new(); $pendFrom = $null
     $onNew = { param($e, $new) $i = "$(@($e.properties.template.containers | Where-Object { $_ })[0].image)"; $s = ConvertTo-IuUtc $e.properties.startTime
         [bool]$(if ($i) { $i -eq $new } else { $s -and $s -ge $SwappedUtc }) }
     foreach ($j in $NewImages.Keys) {
+        # 1.2.3: when this job first completed a run on the new image (started after the swap); none = $null
+        $was = $DoneBefore -contains $j; $failed0 = $failed.Count; $mineF = [System.Collections.Generic.List[object]]::new()
+        $okAt = @(foreach ($e in @($Executions[$j] | Where-Object { $_ -and "$($_.properties.status)" -eq 'Succeeded' })) { $s0 = ConvertTo-IuUtc $e.properties.startTime; if ($s0 -and $s0 -ge $SwappedUtc -and (& $onNew $e $NewImages[$j])) { & $endOf $e } }) | Sort-Object | Select-Object -First 1
         foreach ($e in @($Executions[$j] | Where-Object { $_ })) {
             $st = ConvertTo-IuUtc $e.properties.startTime
             # review 2 (1.1.1): an execution that started after the swap but is not read as the new image (another first
@@ -817,16 +869,33 @@ function Get-IuProofVerdict {
             if ("$($e.properties.status)" -in 'Running', 'Processing', 'Unknown' -and $StepDone -notcontains "$($e.name)") {
                 $pending.Add("$j execution $($e.name)")
                 # review (1.1.1): the hang ceiling counts from the execution's OWN start (never before the swap; none = the swap)
-                $ps = if ($st -and $st -gt $SwappedUtc) { $st } else { $SwappedUtc }; if (-not $pendFrom -or $ps -lt $pendFrom) { $pendFrom = $ps } }
+                $ps = if ($st -and $st -gt $SwappedUtc) { $st } else { $SwappedUtc }; if (-not $pendFrom -or $ps -lt $pendFrom) { $pendFrom = $ps }
+                if (($NowUtc - $ps).TotalHours -lt $CeilingHours) { $busyJobs[$j] = $true } }
             if ("$($e.properties.status)" -in 'Failed', 'Degraded') {
                 if ($FailedBefore -contains $j) { if (-not $notCounted.Contains($j)) { $notCounted.Add($j) } }
-                else { $failed.Add("$j execution $($e.name) $($e.properties.status) on the new image") }
+                else {
+                    $fa = & $endOf $e; $txt = "$j execution $($e.name) $($e.properties.status) on the new image"
+                    if ($was -or ($okAt -and $fa -and $fa -gt $okAt)) { $lateRuns.Add([pscustomobject]@{ Job = $j; Why = $txt; First = $false }) } else { $mineF.Add([pscustomobject]@{ Why = $txt; At = $fa }) }
+                }
                 continue }
             if ($st -and $st -ge $SwappedUtc -and ("$($e.properties.status)" -eq 'Succeeded' -or $StepDone -contains "$($e.name)") -and -not $proven) { $proven = "$j execution $($e.name)" }
         }
+        if ($mineF.Count -ge 2) { foreach ($x in $mineF) { $failed.Add($x.Why) } }
+        elseif ($mineF.Count -and $okAt) { $lateRuns.Add([pscustomobject]@{ Job = $j; Why = $mineF[0].Why; First = $true }) }
+        elseif ($mineF.Count) { $once.Add([pscustomobject]@{ Job = $j; Why = $mineF[0].Why; At = $(if ($mineF[0].At -and $mineF[0].At -gt $SwappedUtc) { $mineF[0].At } else { $SwappedUtc }); Busy = [bool]$busyJobs[$j] }) }
+        if (($was -or $okAt) -and $failed.Count -eq $failed0) { $done.Add($j); if (-not $proven) { $proven = "$j (it completed a run on this image)" } }
     }
-    $out = { param($s, $w) [pscustomobject]@{ State = $s; Why = $w; NotCounted = @($notCounted) } }
+    $out = { param($s, $w) [pscustomobject]@{ State = $s; Why = $w; NotCounted = @($notCounted); Late = @($lateRuns); Done = @($done); Once = @($once | Where-Object { -not $_.Busy } | ForEach-Object Job) } }
     if ($failed.Count) { return (& $out 'red' ($failed -join '; ')) }
+    # 1.2.5: one failed run and nothing after it - never green, red only once that job had time for another run (one still going decides)
+    if ($once.Count) {
+        $o1 = @($once | Sort-Object Busy, At)[0]; $oh = ($NowUtc - $o1.At).TotalHours
+        # (review A) an image that breaks EVERY job: each failed once, none completed, none is running - not 30 h
+        if ($once.Count -ge 2 -and -not $done.Count -and -not @($once | Where-Object Busy).Count -and $oh -ge $script:IuManyFailHours) { return (& $out 'red' "$(@($once | ForEach-Object Why) -join '; ') - $($once.Count) jobs failed on it and none has completed a run in the $([int][math]::Floor($oh)) h since") }
+        if ($oh -ge $script:IuOneFailHours -and -not $o1.Busy) { return (& $out 'red' "$($o1.Why) and has not completed a run in the $([int][math]::Floor($oh)) h since") }
+        if (($NowUtc - $SwappedUtc).TotalMinutes -ge $MaxMinutes) { return (& $out 'once' "$($o1.Why) - one failed run is no proof of a bad image, its next run decides; the swap is kept") }
+        return (& $out 'wait' '')
+    }
     if ($proven -and $AppsHealthy) { return (& $out 'green' $proven) }
     if (($NowUtc - $SwappedUtc).TotalMinutes -ge $MaxMinutes) {
         if ($proven) { return (& $out 'red' "a web component is not healthy after $MaxMinutes min: $AppsWhy") }
@@ -941,11 +1010,13 @@ function Assert-IuSecurityText {
 function Join-IuFailed {
     <# PURE. The invardia-iu-failed tag value: ONLY the current sequence's "<seq>:<code>" pairs (an older set's pairs can never
        matter again), unique, within the 256-character tag limit. A pair that does not fit is NEVER dropped silently: the
-       value then carries "<seq>:*" - every code of this set counts as failed (0.2.9). #>
+       value then carries "<seq>:*" - every code of this set counts as failed (0.2.9). 1.2.5: the used retry number of Invardia
+       ("<seq>:~r<n>", only in invardia-iu-failedpast) always stays, first. #>
     param([AllowEmptyString()][string]$Existing = '', [AllowEmptyCollection()][string[]]$Add = @(), [Parameter(Mandatory)][long]$Seq)
     $all = @(@("$Existing" -split ',') + @($Add) | Where-Object { $_ -and $_ -like "$($Seq):*" } | Select-Object -Unique)
     $star = "$($Seq):*"
-    if ($all -contains $star) { return $star }
+    $mk = @($all | Where-Object { $_ -match '^\d+:~r[1-3]\z' } | Sort-Object | Select-Object -Last 1); $all = @($mk) + @($all | Where-Object { $_ -notmatch '^\d+:~r[1-3]\z' })
+    if ($all -contains $star) { return (@($mk) + $star) -join ',' }
     $v = $all -join ','
     if ($v.Length -le 250) { return $v }
     # does not fit: whole pairs that fit next to the "<seq>:*" marker, then the marker
@@ -956,12 +1027,41 @@ function Join-IuFailed {
 }
 function Get-IuLiveFailed {
     <# PURE. This set's failed pairs whose code an install resource STILL runs ("<seq>:*" = every code) - a failed code that
-       was replaced by a new code version no longer counts (0.2.11). #>
+       was replaced by a new code version no longer counts (0.2.11). 1.2.5: "<seq>:<component>~<code>" = that one image group. #>
     param([AllowEmptyString()][string]$Failed = '', [long]$Seq, [AllowEmptyCollection()][object[]]$Components = @())
     $codes = @($Components | ForEach-Object { "$($_.CodeVersion)" } | Where-Object { $_ } | Select-Object -Unique)
+    $codes = @($codes) + @($Components | ForEach-Object { Get-IuFailedMark $_.Component $_.CodeVersion } | Select-Object -Unique)
     @("$Failed" -split ',' | Where-Object { $_ -like "$($Seq):*" } | Where-Object { $_ -eq "$($Seq):*" -or $codes -contains $_.Substring("$Seq".Length + 1) })
 }
-function Test-IuFailedPair { param([AllowEmptyString()][string]$List, [long]$Sequence, [string]$Version) $l = @("$List" -split ',' | Where-Object { $_ }); ($l -contains "$($Sequence):$Version") -or ($l -contains "$($Sequence):*") }
+function Get-IuRetryUsed {
+    <# PURE (1.2.5). The highest retry number of Invardia this install already used on set -Seq (0 = none): "<seq>:~r<n>" in
+       invardia-iu-failedpast - no tag of its own; it goes with the set. #>
+    param([AllowEmptyString()][string]$Value, [long]$Seq)
+    $n = 0; foreach ($p in @("$Value" -split ',')) { if ($p -match '^(\d{1,18}):~r([1-3])\z' -and [long]$Matches[1] -eq $Seq) { $n = [math]::Max($n, [int]$Matches[2]) } }
+    $n
+}
+function Read-IuRetry {
+    <# PURE (1.2.5). Invardia's `retry` in the answer to the base-set read: an object of exactly
+       { sequence, number }, whole numbers, sequence = the served set's, number 1..3 -> @{ Number; Why }. No field = 0 and no reason; anything
+       else = 0 with the reason (one log line), never an error. It only clears the failed marks of this set, at most
+       three times (Invoke-IuRunCore): no image, no version and no proof rule depends on it. #>
+    param($Answer, [long]$Seq)
+    $get = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($o -and $o.PSObject.Properties[$k]) { $o.$k } else { $null } }
+    $no = { param($w) [pscustomobject]@{ Number = 0; Why = $w } }
+    $r = & $get $Answer 'retry'
+    if ($null -eq $r) { return (& $no '') }
+    $keys = @(if ($r -is [System.Collections.IDictionary]) { $r.Keys } elseif ($r -is [System.Management.Automation.PSCustomObject]) { $r.PSObject.Properties.Name })
+    if ((@($keys | Sort-Object) -join ',') -cne 'number,sequence') { return (& $no 'it is not an object of sequence and number') }
+    $sq = & $get $r 'sequence'; $n = & $get $r 'number'
+    foreach ($x in $sq, $n) { if ($x -isnot [int] -and $x -isnot [long]) { return (& $no 'its sequence and number are not whole numbers') } }
+    if ([long]$sq -ne $Seq) { return (& $no "it is for set $sq, not for the served set $Seq") }
+    if ($n -lt 1 -or $n -gt 3) { return (& $no 'its number is not 1, 2 or 3') }
+    [pscustomobject]@{ Number = [int]$n; Why = '' }
+}
+function Get-IuFailedMark([string]$Component, [string]$Code) { <# PURE (1.2.5). One image group in a failed pair: "<component>~<code>". #> if ($Component) { "$Component~$Code" } else { $Code } }
+function Get-IuBuildKey([string]$Component, [string]$Code) { <# PURE (1.2.5). The key of a group's Failed builds in invardia-iu-temp ("b~" + 6 hex: never a code version). #> "b~$(Get-IuGroupHash (Get-IuFailedMark $Component $Code))" }
+
+function Test-IuFailedPair { param([AllowEmptyString()][string]$List, [long]$Sequence, [string]$Version, [string]$Component = '') $l = @("$List" -split ',' | Where-Object { $_ }); ($l -contains "$($Sequence):$Version") -or ($Component -and $l -contains "$($Sequence):$(Get-IuFailedMark $Component $Version)") -or ($l -contains "$($Sequence):*") }
 function Get-IuGroupKey([string]$Component, [string]$Code) { "$Component-$Code" }
 function Get-IuOsDone {
     <# The groups whose OS refresh <os> was applied: 6-hex group hashes, fixed width, in up to THREE tags of 40 each
@@ -991,6 +1091,27 @@ function Get-IuCompSignature {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s))).Substring(0, 16).ToLowerInvariant()
 }
 function Get-IuGroupHash([string]$Key) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Key))).Substring(0, 6).ToLowerInvariant() }
+
+function Get-IuDoneJobs {
+    <# PURE (1.2.3). The jobs of -Jobs an earlier read of set -Seq saw COMPLETE a run on the new image: the 7th field of the group's
+       build run tag, "ok:<seq>:<hash>,<hash>", each a 6-hex hash of group key (component + code version) + image by digest + job - so
+       it never counts for another set, code version, image or job; malformed = none. Needed because Azure keeps only the 100 most
+       recent executions of a job: the completed run may be gone from the list while the set still waits (up to 24 h). #>
+    param([AllowEmptyString()][string]$Mark, [long]$Seq, [string]$Key, [string]$Image, [AllowEmptyCollection()][string[]]$Jobs = @())
+    if ("$Mark" -cnotmatch '^ok:(\d{1,18}):([0-9a-f]{6}(?:,[0-9a-f]{6})*)\z' -or [long]$Matches[1] -ne $Seq) { return }
+    $hs = @($Matches[2] -split ',')
+    @($Jobs | Where-Object { $hs -contains (Get-IuGroupHash "$Key=$Image=$_") })
+}
+
+function Add-IuDoneMark {
+    <# PURE (1.2.3). A build run tag value with the 7th field for -Jobs (Get-IuDoneJobs), within 250 characters: a job that does not fit
+       (about 28 per group do) is left out = judged by the executions Azure still lists. '' = not a run tag of six fields. #>
+    param([AllowEmptyString()][string]$Tag, [long]$Seq, [string]$Key, [string]$Image, [AllowEmptyCollection()][string[]]$Jobs = @())
+    $f = @("$Tag" -split '\|' | Select-Object -First 6); if ($f.Count -ne 6 -or -not $Jobs.Count) { return '' }
+    $v = "$($f -join '|')|ok:$($Seq):"; $sep = ''
+    foreach ($h in @($Jobs | ForEach-Object { Get-IuGroupHash "$Key=$Image=$_" } | Select-Object -Unique)) { if ("$v$sep$h".Length -gt 250) { break }; $v = "$v$sep$h"; $sep = ',' }
+    if ($sep) { $v } else { '' }
+}
 
 function Get-IuTries {
     <# PURE. The temporary-failure tries of set -Seq so far (invardia-iu-tries "<seq>:<n>"; the 0.2.10 form "<n>" counts for the
@@ -1029,7 +1150,7 @@ function Add-IuDrop {
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Set, [hashtable]$Tags = @{}, [Parameter(Mandatory)][long]$Seq)
     $n = 1; if ("$($Tags[$script:IuTag.Drops])" -match '^(\d{1,18}):(\d{1,6}):' -and [long]$Matches[1] -eq $Seq) { $n = [int]$Matches[2] + 1 }
     $Set[$script:IuTag.Drops] = "$($Seq):$($n):$((& $script:IuNow).ToString('o'))"
-    if ($n -ge $script:IuDropCap) { $Set[$script:IuTag.Error] = "the image update was dropped $n times on this base set: the resources changed while it built or swapped - tried again after a wait that doubles per drop (at most 2 h), at once with a newer set" }
+    if ($n -ge $script:IuDropCap -and -not (Test-IuReasonKept -Tags $Tags -Seq $Seq)) { $Set[$script:IuTag.Error] = "the image update was dropped $n times on this base set: the resources changed while it built or swapped - tried again after a wait that doubles per drop (at most 2 h), at once with a newer set" }
 }
 
 function Get-IuDropWaitMinutes {
@@ -1038,6 +1159,13 @@ function Get-IuDropWaitMinutes {
     param([int]$Drops)
     if ($Drops -lt $script:IuDropCap) { return 0 }
     [int][math]::Min($script:IuDropWaitMaxMinutes, $script:IuBackoffMinutes * [math]::Pow(2, [math]::Min(10, $Drops - $script:IuDropCap)))
+}
+function Get-IuPlanWaitMinutes {
+    <# PURE (1.2.5). The wait behind invardia-iu-plantries "<seq>:<n>:<time>": n = 3 the short backoff (25 min), doubling from there, at
+       most 2 h - only Failed builds count past 3 (Step-IuBuilds). #>
+    param([int]$N)
+    if ($N -lt 3) { return 0 }
+    [int][math]::Min(120, $script:IuBackoffMinutes * [math]::Pow(2, [math]::Min(10, $N - 3)))
 }
 function Test-IuBackoff {
     <# PURE (1.0.0, IMAGE-TOOL-NO-HOLD-1). Does a run at -NowUtc still wait the short backoff after the last try at -At? True only
@@ -1081,7 +1209,7 @@ function New-IuTransientTry {
        (invardia-iu-tempwhy) - a staff -ResetFailed or a newer set; never an endless build or swap / rollback loop.
        -> @{ Tags (Error included); GaveUp; Capped; N; First } #>
     param([hashtable]$Tags = @{}, [Parameter(Mandatory)][long]$Seq, [AllowEmptyCollection()][string[]]$Codes = @(), [Parameter(Mandatory)][string]$What,
-        [AllowEmptyString()][string]$Why = '', [AllowEmptyString()][string]$Failed = '', [Parameter(Mandatory)][datetime]$NowUtc, [switch]$NoAnswer)
+        [AllowEmptyString()][string]$Why = '', [AllowEmptyString()][string]$Failed = '', [Parameter(Mandatory)][datetime]$NowUtc, [switch]$NoAnswer, [switch]$AfterSwap)
     $codes = @($Codes | Where-Object { "$_" } | Select-Object -Unique); if (-not $codes.Count) { $codes = @('*') }
     if ($NoAnswer) {
         # round 8 (7, SI): ONLY "no answer", and no app that was not swapped answered = nobody can say it is the image: counted on
@@ -1096,6 +1224,15 @@ function New-IuTransientTry {
         $sfx = if ($held) { $script:IuHeldText } elseif ($n -ge 3) { " (temporary: try $n of 3 - tried again at the check after next)" } else { " (temporary: try $n of 3 - tried again)" }
         $t[$script:IuTag.Error] = ConvertTo-IuReasonText -Text "$What$(if ($Why) { ": $Why" })" -Suffix $sfx
         return [pscustomobject]@{ GaveUp = ($n -ge 3 -and -not $held); Capped = $false; Held = $held; N = $n; First = ''; Tags = $t }
+    }
+    # 1.2.5 (review A): AFTER a swap (-AfterSwap: a rollback) it counts like every temporary failure - else it builds, swaps and rolls back without end
+    if ($AfterSwap -and (Test-IuMemoryText "$What $Why")) { $Why = $script:IuMemoryReason }   # (a rollback's text always BEGINS with $script:IuRolledBackText: readers compare the beginning)
+    elseif (Test-IuMemoryText "$What $Why") {
+        # 1.2.5: this job itself ran out of memory before anything was swapped: tried again (two next runs, then the check after next), NEVER counted, so never failed for good
+        $n = (Get-IuTries -Tags $Tags -Seq $Seq) + 1; $up = $n -ge 3
+        return [pscustomobject]@{ GaveUp = $up; Capped = $false; N = $n; First = ''; Tags = @{
+                $script:IuTag.Tries = $(if ($up) { $null } else { "$($Seq):$n" }); $script:IuTag.PlanTries = $(if ($up) { "$($Seq):$($n):$($NowUtc.ToString('o'))" } else { $null })
+                $script:IuTag.Error = (ConvertTo-IuReasonText -Text "$($script:IuMemoryReason): $(if (Test-IuMemoryText $What) { 'the run stopped' } else { $What })" -Suffix " (try $n of 3 - tried again$(if ($up) { ' at the check after next' }))") } }
     }
     $counts = Get-IuTempCounts -Tags $Tags -Seq $Seq
     foreach ($cd in $codes) { $counts[$cd] = (Get-IuTempCount $counts $cd) + 1 }
@@ -1112,7 +1249,7 @@ function New-IuTransientTry {
     if ($hit.Count) {
         $t[$script:IuTag.Tries] = $null; $t[$script:IuTag.PlanTries] = $null
         $t[$script:IuTag.Failed] = Join-IuFailed -Existing $Failed -Add @($hit | ForEach-Object { "$($Seq):$_" }) -Seq $Seq
-        $t[$script:IuTag.Error] = ConvertTo-IuReasonText -Text $first -Suffix " (failed for good: $($script:IuTempCap) temporary failures on this base set - a staff reset or a newer set)"
+        $t[$script:IuTag.Error] = ConvertTo-IuReasonText -Text $first -Suffix " (failed for good: $($script:IuTempCap) temporary failures on this base set - a staff reset, a newer set or Invardia's retry)"
         return [pscustomobject]@{ GaveUp = $false; Capped = $true; N = $n; First = $first; Tags = $t }
     }
     if ($n -ge 3) {
@@ -1125,6 +1262,12 @@ function New-IuTransientTry {
     [pscustomobject]@{ GaveUp = $false; Capped = $false; N = $n; First = $first; Tags = $t }
 }
 
+function Set-IuTryTags {
+    <# 1.2.5. The tags of one more temporary failure (New-IuTransientTry) into -Set; its error text not over the reason of a group that is
+       failed for good on this set (Test-IuReasonKept). #>
+    param([Parameter(Mandatory)][hashtable]$Set, [Parameter(Mandatory)]$Try, [hashtable]$Tags = @{}, [long]$Seq)
+    foreach ($k in $Try.Tags.Keys) { if ($k -eq $script:IuTag.Error -and -not $Try.Capped -and (Test-IuReasonKept -Tags $Tags -Seq $Seq)) { continue }; $Set[$k] = $Try.Tags[$k] }
+}
 function Get-IuSetHashes {
     <# PURE (1.0.0). "<seq>|<hash>,<hash>" -> the hashes of set -Seq (another set's or a malformed value = none). #>
     param([AllowEmptyString()][string]$Value, [long]$Seq)
@@ -1146,6 +1289,12 @@ function Get-IuHeldCodes {
     $na = Get-IuNoAnswer -Tags $Tags -Seq $Seq
     @($Components | ForEach-Object { "$($_.CodeVersion)" } | Where-Object { $_ } | Select-Object -Unique | Where-Object { (Get-IuTempCount $na.Counts $_) -ge $script:IuTempCap })
 }
+function Test-IuMemoryText {
+    <# PURE (1.2.5). Is this failure text .NET's own "out of memory" IN THIS JOB? Says nothing about the image: temporary, never counted toward
+       the total cap, reported as its own reason ($script:IuMemoryReason). #>
+    param([AllowEmptyString()][string]$Text)
+    "$Text" -match 'OutOfMemoryException|Insufficient memory to continue'
+}
 function Test-IuTransientError {
     <# PURE (0.2.19). Is -Exception (or one it wraps) a TEMPORARY platform failure? ARM / a registry answered 429 or 5xx, the
        network or DNS failed, a call timed out, or the thrower marked it Transient. A check's own verdict (a thrown string, a
@@ -1153,7 +1302,7 @@ function Test-IuTransientError {
     param($Exception)
     for ($e = $Exception; $e; $e = $e.InnerException) {
         if ($e.Data -and $e.Data['Permanent']) { return $false }
-        if ($e.Data -and $e.Data['Transient']) { return $true }
+        if (($e.Data -and $e.Data['Transient']) -or $e -is [System.OutOfMemoryException]) { return $true }
         $s = 0; if ($e.Data -and $e.Data['Status'] -and [int]::TryParse("$($e.Data['Status'])", [ref]$s) -and ($s -eq 429 -or $s -ge 500)) { return $true }
         if ($e -is [System.Net.Http.HttpRequestException] -or $e -is [System.Net.Sockets.SocketException] -or $e -is [System.TimeoutException] -or
             $e -is [System.OperationCanceledException] -or $e -is [System.IO.IOException] -or $e -is [System.Security.Authentication.AuthenticationException]) { return $true }
@@ -1177,35 +1326,49 @@ function ConvertTo-IuReasonText {
 # =====================================================================================================================
 #  the archive (zip-of-zips; the map says where)
 # =====================================================================================================================
-function Get-IuArchiveEntries {
-    <# The archive's files under -Root: name (relative to -Root) -> bytes. NESTED (the map's archive.inner, a pattern with
-       {version}, names an inner zip that is there) or FLAT (no inner, or the outer zip holds the code itself). Root may carry
-       {version} too. .NET only. 0.2.21 (PIM A5): -Mount (the map's archive.mount for the install's channel) is put IN FRONT of
-       every name - a Community zip that holds the product's tree at its root reads as the tree its Dockerfile copies. #>
-    param([Parameter(Mandatory)][string]$Path, [string]$Inner = '', [string]$Root = '', [string]$Version = '', [string]$Mount = '')
+function Open-IuArchive {
+    <# 1.2.5. The archive's files under -Root: name (relative to -Root) -> its OPEN zip entry, nothing unpacked yet (a build streams them one by
+       one into the packed context). NESTED (the map's archive.inner, a pattern with {version}, names an inner zip that is there - it goes to a
+       temporary file that deletes itself, never into memory) or FLAT (no inner, or the outer zip holds the code itself). Root may carry
+       {version} too. .NET only. 0.2.21 (PIM A5): -Mount (the map's archive.mount for the install's channel) is put IN FRONT of every name - a
+       Community zip that holds the product's tree at its root reads as the tree its Dockerfile copies.
+       -Under = only the names that start with it, -Match = only the names this regex matches (both as the caller sees them: root off, mount on).
+       Plain values on purpose: a script block handed in here would read THIS function's $prefix, not its caller's.
+       -> @{ Files; Close } - the caller disposes every item of Close, in order. #>
+    param([Parameter(Mandatory)][string]$Path, [string]$Inner = '', [string]$Root = '', [string]$Version = '', [string]$Mount = '', [string]$Under = '', [string]$Match = '')
     $Inner = Resolve-IuArchivePattern $Inner $Version; $Root = Resolve-IuArchivePattern $Root $Version
-    $out = [ordered]@{}
-    $outer = [IO.Compression.ZipFile]::OpenRead($Path)
-    $nested = $false
+    $out = [ordered]@{}; $close = [System.Collections.Generic.List[object]]::new()
     try {
-        $zip = $outer; $ms = $null
+        $zip = [IO.Compression.ZipFile]::OpenRead($Path); $close.Insert(0, $zip)
         if ($Inner) {
-            $e = @($outer.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq $Inner })[0]
+            $e = @($zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq $Inner })[0]
             if ($e) {
-                $ms = [IO.MemoryStream]::new(); $s = $e.Open(); try { $s.CopyTo($ms) } finally { $s.Dispose() }; $ms.Position = 0
-                $zip = [IO.Compression.ZipArchive]::new($ms, [IO.Compression.ZipArchiveMode]::Read); $nested = $true
+                $fs = New-IuTempStream; $close.Insert(0, $fs)
+                $s = $e.Open(); try { $s.CopyTo($fs) } finally { $s.Dispose() }; $fs.Position = 0
+                $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read, $true); $close.Insert(0, $zip)
             }
             # no such inner zip: a FLAT archive (the code is in the outer zip itself)
         }
-        try {
-            $prefix = if ($Root) { $Root.TrimEnd('/') + '/' } else { '' }
-            foreach ($en in $zip.Entries) {
-                $n = $en.FullName.Replace('\', '/'); if ($n.EndsWith('/') -or -not $n.StartsWith($prefix)) { continue }
-                $b = [IO.MemoryStream]::new(); $s = $en.Open(); try { $s.CopyTo($b) } finally { $s.Dispose() }
-                $out["$(if ($Mount) { $Mount.Trim('/') + '/' })$($n.Substring($prefix.Length))"] = $b.ToArray()
-            }
-        } finally { if ($nested) { $zip.Dispose(); $ms.Dispose() } }
-    } finally { $outer.Dispose() }
+        $prefix = if ($Root) { $Root.TrimEnd('/') + '/' } else { '' }
+        foreach ($en in $zip.Entries) {
+            $n = $en.FullName.Replace('\', '/'); if ($n.EndsWith('/') -or -not $n.StartsWith($prefix)) { continue }
+            $as = "$(if ($Mount) { $Mount.Trim('/') + '/' })$($n.Substring($prefix.Length))"
+            if (($Under -and -not $as.StartsWith($Under, [StringComparison]::Ordinal)) -or ($Match -and $as -notmatch $Match)) { continue }
+            $out[$as] = $en
+        }
+    } catch { foreach ($x in $close) { $x.Dispose() }; throw }
+    @{ Files = $out; Close = $close }
+}
+function New-IuTempStream {
+    <# 1.2.5. A temporary file that is gone when the stream is closed (also when the process ends). #>
+    [IO.FileStream]::new((Join-Path ([IO.Path]::GetTempPath()) "iu-tmp-$([guid]::NewGuid().ToString('N'))"), [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 81920, [IO.FileOptions]::DeleteOnClose)
+}
+function Get-IuArchiveEntries {
+    <# The archive's files (Open-IuArchive) unpacked into memory: name -> bytes. 1.2.5: only for the few small files the plan reads (-Match). #>
+    param([Parameter(Mandatory)][string]$Path, [string]$Inner = '', [string]$Root = '', [string]$Version = '', [string]$Mount = '', [string]$Under = '', [string]$Match = '')
+    $out = [ordered]@{}
+    $a = Open-IuArchive @PSBoundParameters
+    try { foreach ($n in @($a.Files.Keys)) { $b = [IO.MemoryStream]::new(); $s = $a.Files[$n].Open(); try { $s.CopyTo($b) } finally { $s.Dispose() }; $out[$n] = $b.ToArray() } } finally { foreach ($x in $a.Close) { $x.Dispose() } }
     $out
 }
 
@@ -1419,19 +1582,70 @@ function Test-IuSelfRow($Row) {
 }
 
 function ConvertFrom-IuSelfTag {
-    <# PURE (1.1.0). invardia-iu-self "<seq>|<state>|<time>" -> @{ Seq; State; At } or $null (none / malformed). #>
+    <# PURE (1.1.0). invardia-iu-self "<seq>|<state>|<time>" -> @{ Seq; State; At; Digest } or $null (none / malformed). 1.2.3: Digest =
+       the first 12 hex of the digest the job gave itself ('' = a record of an older version, or not known). #>
     param([AllowEmptyString()][string]$Value)
-    # (1.1.0) optional, after a swap: "|<base repo>|<Microsoft's build time of that base>" from the live read right after the write
-    if ("$Value" -notmatch '^(\d{1,18})\|([a-z]+)\|([^|]+)(?:\|([a-z0-9._/-]{0,80})\|([0-9TZ:.-]{0,30}))?\z' -or $Matches[2] -notin $script:IuSelfStates) { return $null }
-    [pscustomobject]@{ Seq = [long]$Matches[1]; State = $Matches[2]; At = (ConvertTo-IuUtc $Matches[3]); BaseRepo = "$($Matches[4])"; BaseBuilt = (ConvertTo-IuUtc "$($Matches[5])") }
+    # (1.1.0) optional, after a swap: "|<base repo>|<Microsoft's build time of that base>" from the live read right after the write;
+    # (1.2.3) then "|<12 hex of the digest>" (both fields before it may be empty)
+    # (1.2.4) then "|<tries>" - only on "failed" / "waiting" of a job alone in its entry; there the digest is the image it was to get
+    if ("$Value" -notmatch '^(\d{1,18})\|([a-z]+)\|([^|]+)(?:\|([a-z0-9._/-]{0,80})\|([0-9TZ:.-]{0,30})(?:\|([0-9a-f]{12})(?:\|(\d{1,4}))?)?)?\z' -or $Matches[2] -notin $script:IuSelfStates) { return $null }
+    [pscustomobject]@{ Seq = [long]$Matches[1]; State = $Matches[2]; At = (ConvertTo-IuUtc $Matches[3]); BaseRepo = "$($Matches[4])"; BaseBuilt = (ConvertTo-IuUtc "$($Matches[5])"); Digest = "$($Matches[6])"; Tries = $(if ("$($Matches[7])") { [int]$Matches[7] } else { 0 }) }
+}
+
+function Get-IuSelfDigestMark([string]$Digest) {
+    <# PURE (1.2.3). The first 12 hex of a digest - what invardia-iu-self carries of it (a tag never holds a digest); '' = no digest. #>
+    if ($Digest -cmatch $script:IuDigestRx) { $Digest.Substring(7, 12) } else { '' }
 }
 
 function Test-IuSelfOut {
     <# PURE (1.1.0). Is this job's own entry left out of the plan for set -Seq? Only while its own swap FAILED, its new image
-       BROKE its self-check, or it was put BACK after that - on THAT set (a new set tries again). #>
-    param([AllowEmptyString()][string]$Value, [long]$Seq)
+       BROKE its self-check, or it was put BACK after that - on THAT set (a new set tries again).
+       1.2.4, -Own (the job is alone in its entry: no other resource brings it along later): "failed" is not out - the next run tries
+       again; from the second failure on it waits the tool's short backoff (Test-IuBackoff: the check after next). #>
+    param([AllowEmptyString()][string]$Value, [long]$Seq, [switch]$Own, [datetime]$NowUtc = [datetime]::UtcNow)
     $s = ConvertFrom-IuSelfTag $Value
+    if ($Own -and $s -and $s.Seq -eq $Seq -and $s.State -eq 'failed') { return ($s.Tries -ge 2 -and (Test-IuBackoff -At $s.At -NowUtc $NowUtc)) }
     [bool]($s -and $s.Seq -eq $Seq -and $s.State -in 'failed', 'broken', 'back')
+}
+
+function Test-IuSelfOwnEntry {
+    <# 1.2.4. Is THIS job the ONLY resource of its image entry in the deployed map (no other name, no namePattern)? #>
+    foreach ($e in @($script:IuCfg.Map.components)) {
+        $rs = @($e.resources); $mine = @($rs | Where-Object { -not ($_ -is [System.Collections.IDictionary] -and $_.Contains('namePattern')) -and "$($_.name)" -eq "$($script:IuCfg.SelfJob)" })
+        if ($mine.Count) { return ($rs.Count -eq 1) }
+    }
+    $false
+}
+
+function Test-IuSelfAnchorKept {
+    <# PURE (1.2.4). Must the rollback anchor iuprev-<job> of THIS job (alone in its entry) stay past the 24 h? Yes while its move is still
+       owed ("failed" / "waiting"), or it runs the image it gave itself ("swapped" / "ok" / "broken" whose digest is the one it runs; no
+       digest in the record = cannot be told = kept), and for a record that does not read. No once it runs a released image: no record,
+       "back", or another image than its record names. #>
+    param([AllowEmptyString()][string]$Value, [AllowEmptyString()][string]$Image)
+    if (-not "$Value") { return $false }
+    $s = ConvertFrom-IuSelfTag $Value
+    if (-not $s -or $s.State -in 'failed', 'waiting') { return $true }
+    if ($s.State -eq 'back') { return $false }
+    (-not $s.Digest) -or (Get-IuSelfDigestMark (ConvertFrom-IuImageRef $Image).Digest) -ceq $s.Digest
+}
+
+function Get-IuSelfBuiltImage {
+    <# 1.2.4. The image this set already BUILT for this job's own code - and proved, as far as anything could be: its record "failed" /
+       "waiting" is only ever written after every other resource of the sequence was proven. Found by the tag its build gave it,
+       <repo>:<code>-iu<set>, in the repository the job runs, and used BY DIGEST only when that digest is the recorded one (-Mark) - a
+       tag moved meanwhile is never taken. (For a "swapped" / "ok" record: is the image it gave itself still the one THIS code was built to -
+       then running another one means it was put back.) -> @{ Image; Hold }: Image '' = not there any more (the plan builds it again); Hold =
+       the registry could not be read now (nothing this run: neither moved nor built). #>
+    param([Parameter(Mandatory)]$Row, [Parameter(Mandatory)][long]$Seq, [AllowEmptyString()][string]$Mark)
+    $ref = ConvertFrom-IuImageRef "$($Row.Image)"; $tag = "$($Row.CodeVersion)-iu$Seq"; $login = Get-IuLoginServer
+    $none = [pscustomobject]@{ Image = ''; Hold = $false }
+    if (-not $Mark -or -not $ref.Repo -or $ref.Login -ne $login -or $tag -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\z') { return $none }
+    $info = try { & $script:IuImageInfo "$login/$($ref.Repo):$tag" } catch {
+        if ("$($_.Exception.Message)" -match 'HTTP 404\b') { return $none }
+        return [pscustomobject]@{ Image = ''; Hold = $true } }
+    if (-not $info -or (Get-IuSelfDigestMark "$($info.Digest)") -cne $Mark) { return $none }
+    [pscustomobject]@{ Image = "$login/$($ref.Repo)@$($info.Digest)"; Hold = $false }
 }
 
 function Get-IuOwnRunLimits {
@@ -1490,8 +1704,8 @@ function Get-IuRollbackRowsByName {
 function Read-IuState {
     $r = Get-IuResource 'jobs' $script:IuCfg.SelfJob; $t = ConvertTo-IuTags $r
     $seq = 0L; [void][long]::TryParse("$($t[$script:IuTag.Seq])", [ref]$seq)
-    # a run tag: <runId>|<code>|<component>|<osRefresh>|<build|anchor>|<group fingerprint>
-    $runs = @(foreach ($k in $t.Keys) { if ($k.StartsWith($script:IuTag.Run)) { $p = "$($t[$k])" -split '\|'; [pscustomobject]@{ Key = $k.Substring($script:IuTag.Run.Length); RunId = $p[0]; Code = "$($p[1])"; Component = "$($p[2])"; Os = "$($p[3])"; Kind = $(if ("$($p[4])") { "$($p[4])" } else { 'build' }); Fp = "$($p[5])" } } })
+    # a run tag: <runId>|<code>|<component>|<osRefresh>|<build|anchor>|<group fingerprint>[|<jobs that completed a run>] (1.2.3: Get-IuDoneJobs)
+    $runs = @(foreach ($k in $t.Keys) { if ($k.StartsWith($script:IuTag.Run)) { $p = "$($t[$k])" -split '\|'; [pscustomobject]@{ Key = $k.Substring($script:IuTag.Run.Length); RunId = $p[0]; Code = "$($p[1])"; Component = "$($p[2])"; Os = "$($p[3])"; Kind = $(if ("$($p[4])") { "$($p[4])" } else { 'build' }); Fp = "$($p[5])"; Mark = "$($p[6])" } } })
     # every run id read back from a tag is re-checked (A2, 0.2.7): it goes into an ARM URI
     foreach ($x in $runs) { if ("$($x.RunId)" -cnotmatch '^[A-Za-z0-9-]{1,64}\z') { throw "a recorded run id ($($x.Key)) is malformed - nothing is read with it" } }
     $os = 0; [void][int]::TryParse("$($t[$script:IuTag.Os])", [ref]$os)
@@ -1499,6 +1713,13 @@ function Read-IuState {
         Failed = "$($t[$script:IuTag.Failed])"; Os = $os; Runs = @($runs | Sort-Object Key); Tags = $t; Resource = $r }
 }
 
+function Test-IuReasonKept {
+    <# PURE (1.2.5, review B). Does imageUpdateError say why an image group of set -Seq is FAILED for good? Then a later error (a plan that could
+       not be read, out of memory, a refused set, the hard stop) is only logged: it never takes that reason's place. -Seq 0 = the set on record. #>
+    param([hashtable]$Tags = @{}, [long]$Seq = 0)
+    if (-not $Seq) { [void][long]::TryParse("$($Tags[$script:IuTag.Seq])", [ref]$Seq) }
+    [bool]("$($Tags[$script:IuTag.Error])" -and @("$($Tags[$script:IuTag.Failed])" -split ',' | Where-Object { $_ -like "$($Seq):*" }).Count)
+}
 function Write-IuState {
     <# The job's own invardia-iu-* tags (every other tag kept; only tags are sent). A digest never goes into a tag. #>
     param([Parameter(Mandatory)][hashtable]$Set)
@@ -1556,8 +1777,8 @@ function Set-IuResourceImage {
     # EVERY resource write - mid-roll = THROWS marked UpdaterBusy, nothing written (the run ends "waiting", no failure)
     # (-IgnoreUpdater: ONLY a rollback that has waited $script:IuRollbackWaitMinutes - review A M1 / B M4)
     if (-not $IgnoreUpdater) { Assert-IuUpdaterIdle -Before "the write of $($C.Name)" }
-    # 0.2.21 (final review N1): never a template PATCH from a stale GET - re-read right before the write (Container Apps gives
-    # no ETag to send as If-Match [TO CONFIRM]): any change of the template since the body was built = nothing written
+    # 0.2.21 (final review N1): never a template PATCH from a stale GET - re-read right before the write: any change of
+    # the template since the body was built = nothing written
     $r2 = Get-IuResource $C.Kind $C.Name
     if (($r2.properties.template | ConvertTo-Json -Depth 40 -Compress) -cne ($r.properties.template | ConvertTo-Json -Depth 40 -Compress)) { throw (& $changed "$($C.Name) changed meanwhile (re-read right before the write) - nothing written") }
     [void](Invoke-IuArmCall PATCH "$(Get-IuResourceUri $C.Kind $C.Name)?api-version=$($script:IuApi)" $body)
@@ -1597,6 +1818,13 @@ function Invoke-IuSelfSwap {
        rollback of anything, never a failed run: the rest stays done. -> 'swapped' | 'same' | 'waiting' | 'failed' #>
     param([Parameter(Mandatory)]$Row, [Parameter(Mandatory)][string]$Image, [long]$Seq = 0, $Set = $null)
     if ("$($Row.Image)" -eq $Image) { return 'same' }
+    # 1.2.4: a job ALONE in its image entry has no other resource to follow later: its record also says which image it was to get and
+    # how often the write failed on this set, so a later run moves it onto that same image (Invoke-IuSelfCatchUp)
+    $own = Test-IuSelfOwnEntry
+    $ownRec = { param($st, $add)
+        $o = try { ConvertFrom-IuSelfTag "$((Read-IuState).Tags[$script:IuTag.Self])" } catch { $null }
+        $n = $(if ($o -and $o.Seq -eq $Seq -and $o.State -in 'failed', 'waiting') { $o.Tries } else { 0 }) + $add
+        "$($Seq)|$st|$((& $script:IuNow).ToString('o'))|||$(Get-IuSelfDigestMark (ConvertFrom-IuImageRef $Image).Digest)|$([math]::Min(9999, $n))" }
     try {
         $rl = Get-IuOwnRunLimits (Get-IuResource 'jobs' $Row.Name)
         Set-IuResourceImage -C $Row -Image $Image -Expect "$($Row.Image)" -RunLimits $rl
@@ -1605,38 +1833,40 @@ function Invoke-IuSelfSwap {
             Write-IuLine "$($Row.Name) (this job itself) not moved yet: the product updater is mid-roll - a later run moves it"
             # 1.2.2: an older record of this set ("ok" from before a code release) is not about THIS image - it goes, so the catch-up
             # moves the job later instead of taking it for one the product put back
-            try { Write-IuState @{ $script:IuTag.Self = $null } } catch { }
+            # (1.2.4: alone in its entry = "waiting", with the image it was to get)
+            try { Write-IuState @{ $script:IuTag.Self = $(if ($own) { & $ownRec 'waiting' 0 } else { $null }) } } catch { }
             return 'waiting'
         }
         $m = (("$($_.Exception.Message)") -split "`n")[0]
         Write-IuLine "WARNING: $($Row.Name) (this job itself) could not be moved to the new image ($m) - every other resource stays on it; tried again"
-        try { Write-IuState @{ $script:IuTag.Self = "$($Seq)|failed|$((& $script:IuNow).ToString('o'))"; $script:IuTag.SelfWarn = (ConvertTo-IuReasonText -Text "its own image was not moved: $m" -Suffix ' - the other resources are on the new image') } } catch { }
+        try { Write-IuState @{ $script:IuTag.Self = $(if ($own) { & $ownRec 'failed' 1 } else { "$($Seq)|failed|$((& $script:IuNow).ToString('o'))" }); $script:IuTag.SelfWarn = (ConvertTo-IuReasonText -Text "its own image was not moved: $m" -Suffix ' - the other resources are on the new image') } } catch { }
         return 'failed'
     }
     $Row.Image = $Image
     Write-IuLine "$($Row.Name) (this job itself) swapped LAST to the new Microsoft image (read back) - its NEXT execution runs it; this execution is not cancelled and finishes on its own image"
     # PIM 2026-12-18: the record is rewritten from a LIVE read of what the job runs now (its base by diff ids, Get-IuRunningImages)
     # at once - telemetry never waits for a later read. No digest in a tag: the base's repository and Microsoft's build time.
-    Write-IuState @{ $script:IuTag.Self = (Get-IuSelfRecord -Seq $Seq -State 'swapped' -Set $Set); $script:IuTag.SelfWarn = $null }
+    Write-IuState @{ $script:IuTag.Self = (Get-IuSelfRecord -Seq $Seq -State 'swapped' -Set $Set -Digest (ConvertFrom-IuImageRef $Image).Digest); $script:IuTag.SelfWarn = $null }
     'swapped'
 }
 
 function Get-IuSelfRecord {
     <# 1.1.0. invardia-iu-self "<seq>|<state>|<now>" + "|<base repo>|<Microsoft's build time of it>" from a LIVE read of this job's
-       running image (Get-IuRunningImages: the base by diff ids) against -Set; a read that does not tell the base = the short form. #>
-    param([long]$Seq, [Parameter(Mandatory)][string]$State, $Set = $null)
-    $rec = "$($Seq)|$State|$((& $script:IuNow).ToString('o'))"
-    if (-not $Set) { return $rec }
-    try {
+       running image (Get-IuRunningImages: the base by diff ids) against -Set; a read that does not tell the base = the short form.
+       1.2.3: + "|<12 hex of -Digest>", the image the job gave itself (the base fields empty when not known). #>
+    param([long]$Seq, [Parameter(Mandatory)][string]$State, $Set = $null, [string]$Digest = '')
+    $rec = "$($Seq)|$State|$((& $script:IuNow).ToString('o'))"; $base = ''
+    if ($Set) { try {
         $e = @(Get-IuRunningImages -Set $Set | Where-Object { "$($_.component)" -eq "$($script:IuCfg.SelfJob)".ToLowerInvariant() })[0]
         if ($e -and $e.Contains('baseDigest')) {
             $c = @(@((Get-IuBaseCandidates -Set $Set).List) | Where-Object { "$($_.Digest)" -eq "$($e['baseDigest'])" })[0]
             $repo = ("$($e['baseRepo'])" -replace '^mcr\.microsoft\.com/', '')
             $built = if ($c -and $c.Created) { $c.Created.ToUniversalTime().ToString('yyyy-MM-ddTHH:mmZ', [Globalization.CultureInfo]::InvariantCulture) } else { '' }
-            if ($repo -cmatch '^[a-z0-9._/-]{1,80}\z') { $rec += "|$repo|$built" }
+            if ($repo -cmatch '^[a-z0-9._/-]{1,80}\z') { $base = "|$repo|$built" }
         }
-    } catch { }
-    $rec
+    } catch { } }
+    $dm = Get-IuSelfDigestMark $Digest
+    if ($dm) { "$rec$(if ($base) { $base } else { '||' })|$dm" } else { "$rec$base" }
 }
 
 function Invoke-IuSelfRollback {
@@ -1662,33 +1892,72 @@ function Invoke-IuSelfCatchUp {
     <# 1.1.0. THIS job lags behind its own image entry (its own swap failed, a crash between the proof and its swap, an install that
        adopted the self-swap after its group moved): every OTHER resource of its (entry, code version) runs ONE image of the install's
        registry, by digest, in the job's own repository, on a Microsoft base the signed set names NOW, while the job runs an older
-       (or unknown) base - then it follows them (Invoke-IuSelfSwap). Only at idle (no sequence in flight), never after its new image
+       (or unknown) base - then it follows them (Invoke-IuSelfSwap). 1.2.4: ALONE in its entry it has nobody to follow: after a "failed"
+       or "waiting" write of this set it is moved onto the image that set built for it (Get-IuSelfBuiltImage). Only at idle (no sequence in flight), never after its new image
        broke its self-check on this set. Best effort: never fails the run. #>
     param([Parameter(Mandatory)]$Set, [long]$Seq = 0, [hashtable]$Tags = @{})
     $s = ConvertFrom-IuSelfTag "$($Tags[$script:IuTag.Self])"
-    if ($s -and $s.Seq -eq $Seq -and $s.State -in 'broken', 'back') { return }
+    # (1.2.4: alone in its entry, "broken" with its digest is judged below: put back, or a code release)
+    if ($s -and $s.Seq -eq $Seq -and $s.State -in 'broken', 'back' -and -not ($s.State -eq 'broken' -and $s.Digest -and (Test-IuSelfOwnEntry))) { return }
     try {
         $comps = @(Get-IuComponents -IncludeSelf)
         $me = @($comps | Where-Object { Test-IuSelfRow $_ })[0]; if (-not $me) { return }
         $key = Get-IuGroupKey $me.Component $me.CodeVersion
         $sib = @($comps | Where-Object { -not (Test-IuSelfRow $_) -and (Get-IuGroupKey $_.Component $_.CodeVersion) -eq $key })
-        if (-not $sib.Count) { return }
-        $imgs = @($sib | ForEach-Object { "$($_.Image)" } | Select-Object -Unique)
+        $own = -not $sib.Count -and (Test-IuSelfOwnEntry)
+        # 1.2.4: the job runs what it should after all (e.g. a code release gave it an image on the new base): a "failed"
+        # (or "waiting") record goes, with the warning that belongs to it - never "broken" / "back", never another warning
+        $over = { $w = @{ $script:IuTag.Self = $null }; if ("$($Tags[$script:IuTag.SelfWarn])".StartsWith('its own image was not moved', [StringComparison]::Ordinal)) { $w[$script:IuTag.SelfWarn] = $null }
+            Write-IuLine "$($me.Name) (this job itself) runs the image it should for this set - its earlier failed move is over"; Write-IuState $w }
+        $cache = @{}
+        if ($own) {
+            # 1.2.4: PUT BACK, alone: it swapped itself on this set ("swapped" / "ok" / "broken"), that image is still the one built for the code it runs
+            # (a code release has another tag), and it runs another one: "back" - else it would be built, moved and put back for ever
+            if ($s -and $s.State -in 'swapped', 'ok', 'broken' -and $s.Seq -eq $Seq -and $s.Digest -and (Get-IuSelfDigestMark (ConvertFrom-IuImageRef "$($me.Image)").Digest) -cne $s.Digest) {
+                $t = Get-IuSelfBuiltImage -Row $me -Seq $Seq -Mark $s.Digest
+                if (-not $t.Hold -and -not $t.Image) { Write-IuLine "$($me.Name) (this job itself) was re-pointed by the product (a code release) - its record is over"; Write-IuState @{ $script:IuTag.Self = $null }; return }
+                $script:IuSelfHold = $true   # neither moved nor built in this run, whatever happens below
+                $waited = $script:IuUpdaterWaited; $mid = Test-IuUpdaterMidRoll -Components $comps; $script:IuUpdaterWaited = $waited
+                if ($t.Hold -or $mid) { Write-IuLine "$($me.Name) (this job itself) runs another image than it gave itself; whether it was put back cannot be told now ($(if ($mid) { 'the product updater is mid-roll' } else { 'the registry could not be read' })) - the next run looks again"; return }
+                Write-IuLine 'this job was put back by the product after its own swap on this set - its own image is moved again only with a newer set'
+                Write-IuState @{ $script:IuTag.Self = "$($Seq)|back|$((& $script:IuNow).ToString('o'))"; $script:IuTag.SelfWarn = (ConvertTo-IuReasonText 'its own new image was put back by the product - it runs the released image; moved again with the next set') }
+                return
+            }
+            if (-not $s -or $s.State -notin 'failed', 'waiting') { return }
+            $t = if ($s.Seq -eq $Seq) { Get-IuSelfBuiltImage -Row $me -Seq $Seq -Mark $s.Digest } else { [pscustomobject]@{ Image = ''; Hold = $false } }
+            if ($t.Hold) { $script:IuSelfHold = $true; Write-IuLine "$($me.Name) (this job itself): the image built for it could not be read - the next run tries again"; return }
+            # nothing built for it waits: on a base the set names NOW (read by its layers; not read / not known = the record stays) it is current
+            if (-not $t.Image) {
+                $cb = Get-IuRunningBase -Image "$($me.Image)" -Set $Set -Cache $cache
+                if ($cb.Base -and @(@($Set.bases) | ForEach-Object { "$($_.digest)" }) -contains "$($cb.Base.Digest)") { & $over; return }
+            }
+            if ($s.Seq -ne $Seq) { return }
+            if (Test-IuSelfOut -Value "$($Tags[$script:IuTag.Self])" -Seq $Seq -Own -NowUtc (& $script:IuNow)) { Write-IuLine "$($me.Name) (this job itself) could not be moved $($s.Tries) times on this set - tried again at the check after next"; return }
+            if (-not $t.Image) { Write-IuLine "$($me.Name) (this job itself): the image built for it on this set is not there any more - it is planned again"; return }
+            # the failed write did land after all (e.g. only its read-back failed): recorded as its own swap - the next execution checks itself
+            if ($t.Image -eq "$($me.Image)") { if ("$($me.Resource.properties.provisioningState)" -eq 'Succeeded') { Write-IuState @{ $script:IuTag.Self = (Get-IuSelfRecord -Seq $Seq -State 'swapped' -Set $Set -Digest (ConvertFrom-IuImageRef $t.Image).Digest); $script:IuTag.SelfWarn = $null } }; return }
+            $imgs = @($t.Image)
+        } else {
+            if (-not $sib.Count) { return }
+            $imgs = @($sib | ForEach-Object { "$($_.Image)" } | Select-Object -Unique)
+        }
         if ($imgs.Count -ne 1) { return }
         if ($imgs[0] -eq "$($me.Image)") {
+            if ($s -and $s.State -eq 'failed') { & $over; return }   # 1.2.4: it runs its group's image
             # 1.2.2: the job runs its group's image again (a code release): a warning about an earlier put-back is over
             if ("$($Tags[$script:IuTag.SelfWarn])" -and $s -and $s.State -eq 'back') { Write-IuState @{ $script:IuTag.SelfWarn = $null } }
             return
         }
         $to = ConvertFrom-IuImageRef $imgs[0]; $from = ConvertFrom-IuImageRef "$($me.Image)"
         if ("$($to.Digest)" -cnotmatch $script:IuDigestRx -or -not (Test-IuImageRefPlain $imgs[0]) -or $to.Login -ne (Get-IuLoginServer) -or $to.Repo -ne $from.Repo) { return }
-        $cache = @{}
         $sb = Get-IuRunningBase -Image $imgs[0] -Set $Set -Cache $cache
+        if ($own -and $sb.Transient) { $script:IuSelfHold = $true; return }
         if (-not $sb.Base -or @(@($Set.bases) | ForEach-Object { "$($_.digest)" }) -notcontains "$($sb.Base.Digest)") { return }
         $mb = Get-IuRunningBase -Image "$($me.Image)" -Set $Set -Cache $cache
         if ($mb.Base) {
-            if ($mb.Base.Digest -eq $sb.Base.Digest -or $mb.Base.Repo -ne $sb.Base.Repo) { return }
-            if ($mb.Base.Created -and $sb.Base.Created -and $mb.Base.Created -ge $sb.Base.Created) { return }   # never older
+            # (1.2.4: alone in its entry, the same base is no reason to stop: the image built for it may be the set's OS refresh)
+            if ((-not $own -and $mb.Base.Digest -eq $sb.Base.Digest) -or $mb.Base.Repo -ne $sb.Base.Repo) { return }
+            if ($mb.Base.Digest -ne $sb.Base.Digest -and $mb.Base.Created -and $sb.Base.Created -and $mb.Base.Created -ge $sb.Base.Created) { return }   # never older
         } elseif ($mb.Transient) { return }
         # 1.2.2 (review A): on THIS set the job already had that image (its own swap; "ok" = it even passed its self-check) and runs
         # another one now: the product put the released image back, e.g. after runs that failed later. Never onto the same image again
@@ -1696,13 +1965,18 @@ function Invoke-IuSelfCatchUp {
             # the product's updater is mid-roll: the group is moving, the job may only be first - no verdict now
             $waited = $script:IuUpdaterWaited; $mid = Test-IuUpdaterMidRoll -Components $comps; $script:IuUpdaterWaited = $waited
             if ($mid) { return }
-            Write-IuLine 'this job was put back by the product after its own swap on this set - its own image is moved again only with a newer set'
-            Write-IuState @{ $script:IuTag.Self = "$($Seq)|back|$((& $script:IuNow).ToString('o'))"; $script:IuTag.SelfWarn = (ConvertTo-IuReasonText 'its own new image was put back by the product - it runs the released image; moved again with the next set') }
-            return
+            # 1.2.3: "that image" is the one the record names. The group runs ANOTHER one now (a code release on the same set) = the job never
+            # had it, nothing was put back: it follows. A record without a digest (1.2.2) cannot tell: judged as before, never a loop
+            if (-not $s.Digest -or $s.Digest -ceq (Get-IuSelfDigestMark $to.Digest)) {
+                Write-IuLine 'this job was put back by the product after its own swap on this set - its own image is moved again only with a newer set'
+                Write-IuState @{ $script:IuTag.Self = "$($Seq)|back|$((& $script:IuNow).ToString('o'))"; $script:IuTag.SelfWarn = (ConvertTo-IuReasonText 'its own new image was put back by the product - it runs the released image; moved again with the next set') }
+                return
+            }
         }
-        Write-IuLine "$($me.Name) (this job itself) runs an older Microsoft base than the other resources of $($me.Component) - it follows them"
-        [void](Invoke-IuSelfSwap -Row $me -Image $imgs[0] -Seq $Seq -Set $Set)
-    } catch { Write-IuLine "WARNING: whether this job itself lags behind could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run reads it again" }
+        Write-IuLine $(if ($own) { "$($me.Name) (this job itself) was not moved on this set yet ($($s.State)) - moved now onto the image already built for it (no new build)" } else { "$($me.Name) (this job itself) runs an older Microsoft base than the other resources of $($me.Component) - it follows them" })
+        $moved = Invoke-IuSelfSwap -Row $me -Image $imgs[0] -Seq $Seq -Set $Set
+        if ($own -and $moved -ne 'swapped') { $script:IuSelfHold = $true }   # 1.2.4: its built image waits for the next try - never a new build in this run
+    } catch { if (Test-IuSelfOwnEntry) { $script:IuSelfHold = $true }; Write-IuLine "WARNING: whether this job itself lags behind could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run reads it again" }
 }
 
 function Get-IuSelfGroupDigest {
@@ -1734,13 +2008,21 @@ function Invoke-IuSelfCheck {
        -> $null (go on) or the run's result. #>
     param([Parameter(Mandatory)]$State)
     $s = ConvertFrom-IuSelfTag "$($State.Tags[$script:IuTag.Self])"
-    if (-not $s -or $s.State -notin 'swapped', 'broken') { return $null }
-    $now = (& $script:IuNow).ToString('o')
     $mine = "$(& $script:IuSelfDigest)".Trim()
+    # 1.2.4: a "failed" write that landed all the same: this execution runs the very image that record names = it checks itself too
+    $landed = $s -and $s.State -eq 'failed' -and $s.Digest -and (Get-IuSelfDigestMark $mine) -ceq $s.Digest
+    if (-not $s -or ($s.State -notin 'swapped', 'broken' -and -not $landed)) { return $null }
+    $now = (& $script:IuNow).ToString('o')
+    $own = Test-IuSelfOwnEntry
     $ours = @(foreach ($c in @($State.Resource.properties.template.containers | Where-Object { $_ })) {
             $d = (ConvertFrom-IuImageRef "$($c.image)").Digest
             $e = @($c.env | Where-Object { $_ -and "$($_.name)" -ceq $script:IuDigestEnv })
             if ($d -and $e.Count -eq 1 -and "$($e[0].value)" -ceq $d) { $d } })
+    # 1.2.4: ALONE in its entry there is no group to compare with: the record's digest says whether the job still runs its own write. Another
+    # image (also after "broken") = Invoke-IuSelfCatchUp tells a put-back from a code release, in this same run
+    if ($own -and $s.Digest -and (Get-IuSelfDigestMark (ConvertFrom-IuImageRef "$(@($State.Resource.properties.template.containers)[(Get-IuSelfContainerIndex $State.Resource)].image)").Digest) -cne $s.Digest) {
+        Write-IuLine 'this job runs another image than it gave itself - put back or a code release, judged next'; return $null
+    }
     if (-not $ours.Count) {
         if ($s.State -eq 'broken') { Write-IuLine 'this job was put back after its new image failed its self-check - its own image is moved again only with a newer set'; Write-IuState @{ $script:IuTag.Self = "$($s.Seq)|back|$now"; $script:IuTag.SelfWarn = (ConvertTo-IuReasonText 'its own new image failed its self-check and was put back - moved again with the next set') } }
         elseif ($null -eq ($grp = Get-IuSelfGroupDigest)) { Write-IuLine 'this job runs another image than it gave itself, and what the rest of its group runs cannot be told now - the next run looks again' }
@@ -1766,7 +2048,10 @@ function Invoke-IuSelfCheck {
             return $null
         }
         Write-IuLine 'this job runs the new image it gave itself and passed its self-check'
-        $w = @{ $script:IuTag.Self = "$($s.Seq)|ok|$now"; $script:IuTag.SelfWarn = $null }
+        # 1.2.3: the digest stays in the record: this execution's own when its group runs it too, else the one of the job's own swap
+        # (not compared with the group = it may be an image the product put on)
+        $dm = if ($grp -and $grp -ceq $mine) { Get-IuSelfDigestMark $mine } else { $s.Digest }
+        $w = @{ $script:IuTag.Self = "$($s.Seq)|ok|$now$(if ($dm) { "|||$dm" })"; $script:IuTag.SelfWarn = $null }
         if ($s.State -eq 'broken') { $w[$script:IuTag.Error] = $null }   # its own earlier "failed its self-check" goes
         Write-IuState $w
         return $null
@@ -1781,7 +2066,7 @@ function Invoke-IuSelfCheck {
         return [pscustomobject]@{ Exit = 5; Result = 'failed' }
     }
     Write-IuLine "FAILED: $m - nothing done; the product's updater puts the job back on its released image"
-    Write-IuState @{ $script:IuTag.Self = "$($s.Seq)|broken|$now"; $script:IuTag.Error = (ConvertTo-IuReasonText -Text $m -Suffix ' - the product updater puts it back') }
+    Write-IuState @{ $script:IuTag.Self = "$($s.Seq)|broken|$now$(if ($own -and $s.Digest) { "|||$($s.Digest)" })"; $script:IuTag.Error = (ConvertTo-IuReasonText -Text $m -Suffix ' - the product updater puts it back') }
     [pscustomobject]@{ Exit = 5; Result = 'failed' }
 }
 
@@ -1821,6 +2106,26 @@ function Test-IuPullError {
     $last = -1; for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i] -match '^\s*Step \d+/\d+ :') { $last = $i } }
     $cand = if ($last -ge 0) { @($all[$last..($all.Count - 1)]) } else { @($all | Where-Object { $_ -match '(?i)\bFROM\b|\bpull(ing|ed)?\b|resolve source metadata' }) }
     [bool]@($cand | Where-Object { $_ -match $platform -and $_ -match $pull }).Count
+}
+
+function Test-IuBuildNetError {
+    <# PURE (1.2.5). Does the FAILING step of an ACR run's log show that a download inside the build failed on the network or the other
+       side (apt, NuGet, npm / pip, curl: DNS, TLS, a reset, a timeout, 429 / 5xx)? Then the build is TEMPORARY. Only in the words those
+       tools use for it - a bare "503" or a compile error is not it. An empty / unread log = no. #>
+    param([AllowEmptyString()][string]$Log)
+    if (-not "$Log".Trim()) { return $false }
+    $all = @("$Log" -split "`r?`n"); $last = -1; for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i] -match '^\s*Step \d+/\d+ :') { $last = $i } }
+    if ($last -lt 0) { return $false }
+    $rx = '(?i)(temporary failure (resolving|in name resolution)|could not resolve (host|''|")|name or service not known|no such host|network is unreachable|could not connect to|unable to connect to|connection (timed out|reset by peer|refused)|i/o timeout|tls handshake timeout|ssl connection could not be established|gnutls_handshake|hash sum mismatch|failed to fetch .*(\b429\b|\b50[0234]\b|timed out|timeout)|\bNU1301\b|unable to load the service index|response status code does not indicate success: (429|50[0234])|the http request to .* has timed out|requested url returned error: (429|50[0234])|\b(ETIMEDOUT|ECONNRESET|EAI_AGAIN)\b|toomanyrequests|too many requests)'
+    [bool]@($all[$last..($all.Count - 1)] | Where-Object { $_ -match $rx }).Count
+}
+
+function Get-IuFailedStep {
+    <# PURE (1.2.5). The failing step of an ACR run's log ("Step 5/9 : RUN dotnet publish ..."), at most 80 characters; '' = not told. #>
+    param([AllowEmptyString()][string]$Log)
+    $s = @("$Log" -split "`r?`n" | Where-Object { $_ -match '^\s*Step \d+/\d+ :' } | Select-Object -Last 1)
+    if (-not $s.Count) { return '' }
+    $t = (Hide-IuRegistry $s[0]).Trim(); if ($t.Length -gt 80) { $t.Substring(0, 79) + '~' } else { $t }
 }
 
 function Get-IuBuildLog {
@@ -1882,6 +2187,21 @@ function Get-IuAnchorImages {
     $h
 }
 
+function Invoke-IuAgain {
+    <# 1.2.5. ONE read of Invardia (-Call -> @{ Status }) asked again inside the run when it answers 429 / 5xx or the network fails: after
+       10 s, then 30 s, and never once a minute has passed since the first try. The last answer (or exception) is the caller's. #>
+    param([Parameter(Mandatory)][scriptblock]$Call, [Parameter(Mandatory)][string]$What)
+    # (-Call reads its caller's variables through THIS scope: every name here starts with "again", so none can hide one of the caller's)
+    $againFrom = & $script:IuNow
+    for ($againN = 0; ; $againN++) {
+        $againR = $null; $againErr = $null
+        try { $againR = & $Call } catch { $againErr = $_; if (-not (Test-IuTransientError $_.Exception)) { throw } }
+        if (-not $againErr -and [int]$againR.Status -ne 429 -and [int]$againR.Status -lt 500) { return $againR }
+        if ($againN -ge $script:IuAgainWaits.Count -or ((& $script:IuNow) - $againFrom).TotalSeconds + $script:IuAgainWaits[$againN] -ge 60) { if ($againErr) { throw $againErr }; return $againR }
+        Write-IuLine "$What $(if ($againErr) { 'could not be reached' } else { "answered HTTP $([int]$againR.Status)" }) - asked again in $($script:IuAgainWaits[$againN]) s"
+        & $script:IuSleep $script:IuAgainWaits[$againN]
+    }
+}
 function Get-IuBaseSet {
     <# The signed set: GET /api/updates/<product>/base-set?channel&stage with the install key (the manifest / head path).
        -> @{ Ok; Set; Why; Auth; None }. 401 (bad key) / 403 (ring, installKeyBound) = Auth: LOUD. 204 = None: nothing signed
@@ -1889,7 +2209,7 @@ function Get-IuBaseSet {
     $c = $script:IuCfg
     $k = Get-IuInstallKey
     if (-not $k.Ok) { return [pscustomobject]@{ Ok = $false; Auth = $true; None = $false; Why = $k.Why } }
-    $r = & $script:IuInvardia GET "/api/updates/$($c.Product)/base-set?channel=$($c.Channel)&stage=$($c.Stage)" $null $k.Key
+    $r = Invoke-IuAgain -What 'the base set read' -Call { & $script:IuInvardia GET "/api/updates/$($c.Product)/base-set?channel=$($c.Channel)&stage=$($c.Stage)" $null $k.Key }
     if ([int]$r.Status -in 401, 403) {
         $err = "$(if ($r.Body -and $r.Body.PSObject.Properties['error']) { $r.Body.error })" -replace '[^A-Za-z0-9 -]', ''
         return [pscustomobject]@{ Ok = $false; Auth = $true; None = $false; Why = "Invardia refused the base set (HTTP $($r.Status)$(if ($err) { " $err" }))" } }
@@ -1900,7 +2220,9 @@ function Get-IuBaseSet {
     $t = Test-IuBaseSet -Set $set -Product $c.Product -Channel $c.Channel -Stage $c.Stage -NowUtc (& $script:IuNow)
     if (-not $t.Ok) { return [pscustomobject]@{ Ok = $false; Auth = $false; Refused = $true; Why = "the base set is refused: $($t.Why)" } }
     $script:IuRunSet = $set   # 1.2.0: the base of each image in the job's own report
-    [pscustomobject]@{ Ok = $true; Auth = $false; Refused = $false; Set = $set; Why = '' }
+    $rt = Read-IuRetry -Answer $r.Body -Seq ([long]$set.sequence)   # 1.2.5: it only clears the failed marks of this set
+    if ($rt.Why) { Write-IuLine "Invardia's retry is ignored: $($rt.Why)" }
+    [pscustomobject]@{ Ok = $true; Auth = $false; Refused = $false; Set = $set; Why = ''; Retry = $rt.Number }
 }
 
 function Test-IuInstallKeyBinding {
@@ -1952,7 +2274,9 @@ function Save-IuArchive {
     $kind = if ($script:IuCfg.Channel -eq 'community') { 'community' } else { 'code' }
     $uri = "$($script:IuCfg.InvardiaUrl)/api/updates/$($script:IuCfg.Product)/$kind/$([uri]::EscapeDataString($Version))/archive"
     for ($try = 1; ; $try++) {
-        $r = & $script:IuArchiveHttp $uri @{ 'X-Invardia-Install-Key' = $k.Key } $OutFile
+        # 1.2.5: a 5xx or a network failure is asked again inside the run; a 429 keeps its own wait below (Retry-After)
+        $r = Invoke-IuAgain -What 'the archive download' -Call { $a = & $script:IuArchiveHttp $uri @{ 'X-Invardia-Install-Key' = $k.Key } $OutFile; if ([int]$a.Status -eq 429) { @{ Status = 399; Real = $a } } else { $a } }
+        if ([int]$r.Status -eq 399) { $r = $r.Real }
         $st = [int]$r.Status
         $h = { param($n) if ($r.Headers) { $v = $r.Headers[$n]; if ($null -eq $v) { foreach ($x in @($r.Headers.Keys)) { if ("$x" -ieq $n) { $v = $r.Headers[$x] } } }; "$(@($v)[0])".Trim() } else { '' } }
         if ($st -eq 200) {
@@ -2021,14 +2345,22 @@ function Get-IuVendorPart {
     if ($got -ne $v.Sha256 -or $len -ne $v.Size) { Stop-IuPermanent "the vendor part of $Version does not match the SHA-256 and size its signed manifest names - nothing built, nothing swapped" $Version }
     $p = Get-IuVendorZipProblem -Path $f
     if ($p) { Stop-IuPermanent "the vendor part of $Version cannot be read ($p) - nothing built, nothing swapped" $Version }
-    $n = try { @((Read-IuVendorEntries -Path $f).Keys).Count } catch { Stop-IuPermanent "the vendor part of $Version cannot be read ($((("$($_.Exception.Message)") -split "`n")[0])) - nothing built, nothing swapped" $Version }
+    $n = try { @(Read-IuVendorEntries -Path $f).Count } catch { Stop-IuPermanent "the vendor part of $Version cannot be read ($((("$($_.Exception.Message)") -split "`n")[0])) - nothing built, nothing swapped" $Version }
     [pscustomobject]@{ State = 'ok'; Path = $f; Files = $n; Sha256 = $v.Sha256; Size = $v.Size }
 }
 
-function Format-IuHbText {
-    <# PURE. A heartbeat text field as Invardia accepts it: no control character / newline, no markup (< >), at most 200 chars. #>
+function Hide-IuRegistry {
+    <# PURE over the job's own settings (1.2.5). A text without the install's registry: its host (any *.azurecr.io / .cn / .us) and its name. #>
     param([AllowEmptyString()][string]$Text)
-    $t = ($Text -replace '[\u0000-\u001f\u007f]+', ' ' -replace '[<>]', '' -replace '\s{2,}', ' ').Trim()
+    $t = "$Text" -replace '(?i)\b[a-z0-9]{5,50}(\.[a-z0-9-]+)*\.azurecr\.(io|cn|us)\b', 'the registry'
+    $n = "$($script:IuCfg.Registry)"; if ($n.Length -ge 5) { $t = $t -replace "(?i)\b$([regex]::Escape($n))\b", 'the registry' }
+    $t
+}
+function Format-IuHbText {
+    <# PURE. A heartbeat text field as Invardia accepts it: no control character / newline, no markup (< >), at most 200 chars; 1.2.5: never the
+       install's registry (Hide-IuRegistry). #>
+    param([AllowEmptyString()][string]$Text)
+    $t = ((Hide-IuRegistry $Text) -replace '[\u0000-\u001f\u007f]+', ' ' -replace '[<>]', '' -replace '\s{2,}', ' ').Trim()
     if ($t.Length -gt 200) { $t = $t.Substring(0, 199) + '~' }
     $t
 }
@@ -2091,7 +2423,7 @@ function Get-IuMarkerState {
     <# 0.2.21 (owner rule: a security image never waits forever for a crashed code update): the product updater's phase marker
        -Value ("<phase>" or "<phase>|<the time it was set>") -> @{ Busy; Stale; Since }. idle / done / empty = not busy. A
        mid-roll marker older than $script:IuMarkerStaleMinutes - its own set time, else the FIRST time this tool saw the updater
-       mid-roll (invardia-iu-updwait) - is STALE: not busy (the write goes ahead), a line once per run, and the heartbeat
+       mid-roll (invardia-iu-updseen) - is STALE: not busy (the write goes ahead), a line once per run, and the heartbeat
        warning "updater marker stale since <time>, ignored" (invardia-iu-updstale). Within that time it waits as before. #>
     param([AllowEmptyString()][string]$Value, [string]$Name = 'the updater')
     $parts = "$Value" -split '\|', 2
@@ -2146,6 +2478,7 @@ function Stop-IuPermanent {
        rebuild-safe or changed beyond digests, no build time from Microsoft): the run ends FAILED (exit 3 + imageUpdateError) and
        the (set, code) pair is not tried again - never a silent "retry". -Code = the code version it concerns. #>
     param([Parameter(Mandatory)][string]$Message, [string]$Code = '')
+    if (Test-IuMemoryText $Message) { throw $Message }   # 1.2.5: this job ran out of memory while it checked - never the code's or the image's fault
     $e = [Exception]::new($Message); $e.Data['Permanent'] = $true; $e.Data['Code'] = $Code
     throw $e
 }
@@ -2246,7 +2579,7 @@ function Get-IuPlan {
         $first = $g.Group[0]; $code = $first.CodeVersion
         $v = @(@($Set.versions) | Where-Object { "$($_.version)" -eq $code })[0]
         if (-not $v) { foreach ($x in $g.Group) { $notListed.Add($x.Name) }; continue }
-        if (Test-IuFailedPair -List $FailedList -Sequence ([long]$Set.sequence) -Version $code) { $lines.Add("$($first.Component): this base set failed on its code before - not tried again"); $failedBefore.Add($first.Component); continue }
+        if (Test-IuFailedPair -List $FailedList -Sequence ([long]$Set.sequence) -Version $code -Component $first.Component) { $lines.Add("$($first.Component): this base set failed on its code before - not tried again"); $failedBefore.Add($first.Component); continue }
         if (-not $archives.ContainsKey($code)) {
             $a = & $script:IuArchive $code
             if ("$($a.Sha256)" -ne "$($v.sha256)") { Stop-IuPermanent "$($first.Component): the code archive does not match the SHA-256 the signed set names - nothing built, nothing swapped" $code }
@@ -2437,14 +2770,18 @@ function Invoke-IuRollback {
        0.2.20 (review A M1 / B M4): while the product's updater is mid-roll the rollback waits (nothing written, the first
        pause recorded in invardia-iu-rbwait) - but never longer than $script:IuRollbackWaitMinutes: then it goes ahead for
        the resources that still run this set's image (each re-read right before its write). #>
-    param([Parameter(Mandatory)][long]$Seq, [Parameter(Mandatory)][string]$Why, [switch]$Transient, [switch]$Dropped, [switch]$NoAnswer)
+    # 1.2.5: -Group "<component>~<code>" = the ONE image group that failed: only it is marked failed, the others of the sequence go back
+    # too but are planned again by the next run. None known = every group of the sequence. Kept with the reason for a resumed rollback
+    param([Parameter(Mandatory)][long]$Seq, [Parameter(Mandatory)][string]$Why, [switch]$Transient, [switch]$Dropped, [switch]$NoAnswer, [AllowEmptyString()][string]$Group = '')
     $st0 = Read-IuState
     $kept = "$($st0.Tags[$script:IuTag.RbWhy])"
-    if ($st0.Phase -eq 'rollingback' -and $kept -match '^([TPDN]):(.+)\z') {
-        $Transient = ($Matches[1] -in 'T', 'N'); $NoAnswer = ($Matches[1] -eq 'N'); $Dropped = ($Matches[1] -eq 'D'); $Why = $Matches[2]
+    if ($st0.Phase -eq 'rollingback' -and $kept -match '^([TPDN])(?:\[([^\]|]{1,110})\])?:(.+)\z') {
+        $Transient = ($Matches[1] -in 'T', 'N'); $NoAnswer = ($Matches[1] -eq 'N'); $Dropped = ($Matches[1] -eq 'D'); $Why = $Matches[3]; $Group = "$($Matches[2])"
         Write-IuLine "finishing the rollback an earlier run left (its reason: $Why)"
     } else {
-        Write-IuState @{ $script:IuTag.Phase = 'rollingback'; $script:IuTag.RbWhy = "$(if ($Dropped) { 'D' } elseif ($Transient -and $NoAnswer) { 'N' } elseif ($Transient) { 'T' } else { 'P' }):$(ConvertTo-IuReasonText $Why)" }
+        if ($Group.Length -gt 110) { $Group = '' }
+        $rw = "$(if ($Dropped) { 'D' } elseif ($Transient -and $NoAnswer) { 'N' } elseif ($Transient) { 'T' } else { 'P' })$(if ($Group) { "[$Group]" }):$(ConvertTo-IuReasonText $Why)"
+        Write-IuState @{ $script:IuTag.Phase = 'rollingback'; $script:IuTag.RbWhy = $rw.Substring(0, [math]::Min(250, $rw.Length)) }
     }
     $st = Read-IuState
     $since = ConvertTo-IuUtc "$($st.Tags[$script:IuTag.RbWait])"
@@ -2497,7 +2834,7 @@ function Invoke-IuRollback {
     # not (re-tagged, renamed, no longer matched by a namePattern) - for a resource still running ANY image of this set (a
     # by-digest reference unique to this base set) and takes it back to its anchor (round 7 (1b): else its group's)
     # round 7 (1a): the identity may not LIST the group (403, e.g. roles on single resources only) = the resources the map names
-    # are read by name instead and the heartbeat warns that the others were not checked; any other failure still THROWS
+    # are read by name instead and the heartbeat warning says so; any other failure still THROWS
     $done = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($x in $out) { [void]$done.Add(($x -split ' ')[0]) }
     $sweep = @{ Denied = $false }
@@ -2555,15 +2892,15 @@ function Invoke-IuRollback {
     } elseif ($Transient) {
         # TEMPORARY (0.2.19): the set stays OPEN and is planned again (three tries, then at the check after next) - until the total cap per
         # (set, code), which marks the pair failed with the FIRST reason kept
-        $t = New-IuTransientTry -Tags $st.Tags -Seq $Seq -Codes @($st.Runs | ForEach-Object { "$($_.Code)" }) -What 'rolled back to the previous image' -Why $Why -Failed "$($st.Failed)" -NowUtc (& $script:IuNow) -NoAnswer:$NoAnswer
-        foreach ($k in $t.Tags.Keys) { $s[$k] = $t.Tags[$k] }
+        $t = New-IuTransientTry -Tags $st.Tags -Seq $Seq -Codes @($st.Runs | ForEach-Object { "$($_.Code)" }) -What $script:IuRolledBackText -Why $Why -Failed "$($st.Failed)" -NowUtc (& $script:IuNow) -NoAnswer:$NoAnswer -AfterSwap
+        Set-IuTryTags -Set $s -Try $t -Tags $st.Tags -Seq $Seq
         if (-not $t.Capped) { $s[$script:IuTag.Open] = "$Seq" }
         Write-IuLine $(if ($t.PSObject.Properties['Held'] -and $t.Held) { "no answer for the $($script:IuTempCap)th time or more on this base set, and no other app could tell why - the pair is HELD: tried again at the check after next, or at once on a new set or code" } elseif ($t.Capped) { "a temporary failure again: $($script:IuTempCap) on this base set - the pair is FAILED for good (first reason: $($t.First))" } else { "a temporary failure (try $($t.N)): no (set, code) pair is marked failed - $(if ($t.GaveUp) { 'the set is tried again at the check after next' } else { 'the next run plans the set again' })" })
     } else {
-        $s[$script:IuTag.Failed] = Join-IuFailed -Existing "$($st.Failed)" -Add @($st.Runs | ForEach-Object { "$($Seq):$($_.Code)" }) -Seq $Seq
+        $s[$script:IuTag.Failed] = Join-IuFailed -Existing "$($st.Failed)" -Add @($(if ($Group) { $Group } else { $st.Runs | ForEach-Object { Get-IuFailedMark $_.Component $_.Code } }) | ForEach-Object { "$($Seq):$_" }) -Seq $Seq
         # the heartbeat says it (0.2.10): the set stays failed for these codes until a new set comes (or a staff -ResetFailed)
         $sfx = if ($lost.Count) { " - NOT taken back (no previous image recorded, or no right): $(@($lost | Select-Object -First 3) -join ', ')$(if ($lost.Count -gt 3) { " +$($lost.Count - 3) more" })" } else { '' }
-        $s[$script:IuTag.Error] = ConvertTo-IuReasonText -Text "rolled back to the previous image - $Why" -Suffix $sfx
+        $s[$script:IuTag.Error] = ConvertTo-IuReasonText -Text "$($script:IuRolledBackText) - $Why" -Suffix $sfx
     }
     Write-IuState $s
     Invoke-IuStepHook 'rolledback' $Why
@@ -2596,8 +2933,7 @@ function Invoke-IuSwapAll {
     $noAnchor = @(foreach ($c in $comps) { $k = Get-IuGroupKey $c.Component $c.CodeVersion; if (-not (Test-IuSelfRow $c) -and $imgs.ContainsKey($k) -and $c.Image -ne $imgs[$k] -and -not $anchors.ContainsKey($c.Name)) { $c.Name } })
     # before the FIRST swap: what the group runs must still be what the anchors were made of (a redeploy meanwhile = drop).
     # 0.2.20 (review B M2): a RESUMED swap checks it EVERY time too - against what the sequence ran after its LAST recorded
-    # write (invardia-iu-swapfp, written with the phase and after each resource's swap); none recorded (a 0.2.19 state) = not
-    # checked
+    # write (invardia-iu-swapfp, written with the phase and after each resource's swap)
     $seqComps = { param($list) @($list | Where-Object { $imgs.ContainsKey((Get-IuGroupKey $_.Component $_.CodeVersion)) }) }
     $moved = if ($State.Phase -ne 'swapping') { @(foreach ($r in $builds) { if ($r.Fp -and (Get-IuGroupFingerprint @($comps | Where-Object { (Get-IuGroupKey $_.Component $_.CodeVersion) -eq $r.Key })) -ne $r.Fp) { $r } }) }
              else {
@@ -2661,7 +2997,7 @@ function Invoke-IuSwapAll {
         # 0.2.19: a platform failure (429 / 5xx, network, DNS, a timeout) is TEMPORARY - never a pair failed for good
         # round 7 (6): somebody else changed a resource just before its write = DROPPED (no pair failed, the next run plans again)
         $dropped = [bool]$_.Exception.Data['Changed']
-        Invoke-IuRollback -Seq $State.Seq -Why "the swap failed: $((("$($_.Exception.Message)") -split "`n")[0])" -Transient:(Test-IuTransientError $_.Exception) -Dropped:$dropped
+        Invoke-IuRollback -Seq $State.Seq -Why "the swap failed: $((("$($_.Exception.Message)") -split "`n")[0])" -Transient:(Test-IuTransientError $_.Exception) -Dropped:$dropped -Group $(if ($c) { Get-IuFailedMark $c.Component $c.CodeVersion } else { '' })
         return $(if ($dropped) { 'dropped' } else { 'rolled-back' })
     }
     # 0.2.20 (review B H1): the proof clock starts NOW - after the last swap write
@@ -2708,30 +3044,55 @@ function Step-IuBuilds {
         # TEMPORARY; any other Failed run (or an unreadable log) stays permanent
         foreach ($b in @($bad | Where-Object { $_.Status -eq 'Failed' })) {
             $log = try { "$(& $script:IuBuildLog $b.Run.RunId)" } catch { '' }
-            if (Test-IuPullError $log) { $b | Add-Member -NotePropertyName PullError -NotePropertyValue $true -Force; Write-IuLine "the build of $($b.Run.Component) ended Failed on a base-image pull error (its log) - a temporary failure" }
+            $b | Add-Member -NotePropertyName Step -NotePropertyValue (Get-IuFailedStep $log) -Force
+            # 1.2.5: so is a download inside the build (apt, NuGet ...) that failed on DNS, TLS, a timeout or 429 / 5xx
+            if (-not (Test-IuPullError $log) -and (Test-IuBuildNetError $log)) { $b | Add-Member -NotePropertyName PullError -NotePropertyValue $true -Force; Write-IuLine "the build of $($b.Run.Component) ended Failed on a download in the build (its log: $($b.Step)) - a temporary failure" }
+            elseif (Test-IuPullError $log) { $b | Add-Member -NotePropertyName PullError -NotePropertyValue $true -Force; Write-IuLine "the build of $($b.Run.Component) ended Failed on a base-image pull error (its log) - a temporary failure" }
         }
         $perm = @($bad | Where-Object { $_.Status -notin 'Error', 'Timeout' -and -not ($_.PSObject.Properties['PullError'] -and $_.PullError) -and -not ($_.PSObject.Properties['PoolLost'] -and $_.PoolLost) })
         if ($perm.Count) {
-            $why = "the image build of $(@($perm.Run.Component | Select-Object -Unique) -join ', ') ended $($perm[0].Status)"
+            # 1.2.5: any other build that ended FAILED is tried again in a later run: $script:IuBuildTries tries per (set, image group), the wait
+            # growing (25, 50 min - Get-IuPlanWaitMinutes), then that group is failed for good. Cancelled (a person) = for good at once
+            $tc = Get-IuTempCounts -Tags $State.Tags -Seq $seq; $final = [System.Collections.Generic.List[object]]::new(); $most = 0
+            foreach ($g in @($perm | Group-Object { Get-IuFailedMark $_.Run.Component $_.Run.Code })) {
+                $x = $g.Group[0]
+                if (@($g.Group | Where-Object Status -ne 'Failed').Count) { foreach ($y in $g.Group) { $final.Add($y) }; continue }
+                $bk = Get-IuBuildKey $x.Run.Component $x.Run.Code; $tc[$bk] = (Get-IuTempCount $tc $bk) + 1; $most = [math]::Max($most, $tc[$bk])
+                if ($tc[$bk] -ge $script:IuBuildTries) { foreach ($y in $g.Group) { $final.Add($y) } }
+            }
+            $s[$script:IuTag.Temp] = Format-IuTempCounts $tc $seq
+            $step = "$(@($perm | Where-Object { $_.PSObject.Properties['Step'] -and $_.Step } | ForEach-Object Step)[0])"
+            if (-not $final.Count) {
+                $pn = 2 + $most; $pw = Get-IuPlanWaitMinutes $pn
+                $why = "the image build of $(@($perm.Run.Component | Select-Object -Unique) -join ', ') ended Failed$(if ($step) { " at $step" })"
+                $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Seq] = "$seq"; $s[$script:IuTag.Open] = "$seq"; $s[$script:IuTag.Tries] = $null
+                $s[$script:IuTag.PlanTries] = "$($seq):$($pn):$((& $script:IuNow).ToString('o'))"
+                if (-not (Test-IuReasonKept -Tags $State.Tags -Seq $seq)) { $s[$script:IuTag.Error] = ConvertTo-IuReasonText -Text $why -Suffix " (try $most of $($script:IuBuildTries) - tried again in $pw min)" }
+                Write-IuState $s
+                Write-IuLine "$why - nothing swapped; try $most of $($script:IuBuildTries), built again in $pw min"
+                return 'failed'
+            }
+            $perm = @($final)
+            $why = "the image build of $(@($perm.Run.Component | Select-Object -Unique) -join ', ') ended $($perm[0].Status)$(if ($perm[0].Status -eq 'Failed') { " $($script:IuBuildTries) times" })$(if ($step) { " at $step" })"
             $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Seq] = "$seq"; $s[$script:IuTag.Open] = "$seq"; $s[$script:IuTag.Result] = 'failed'; $s[$script:IuTag.Tries] = $null
-            $s[$script:IuTag.Failed] = Join-IuFailed -Existing "$($State.Failed)" -Add @($perm | ForEach-Object { "$($seq):$($_.Run.Code)" }) -Seq $seq
-            $s[$script:IuTag.Error] = ConvertTo-IuReasonText -Text $why -Suffix ' - not tried again on this base set (a staff reset or a newer set)'
+            $s[$script:IuTag.Failed] = Join-IuFailed -Existing "$($State.Failed)" -Add @($perm | ForEach-Object { "$($seq):$(Get-IuFailedMark $_.Run.Component $_.Run.Code)" }) -Seq $seq
+            $s[$script:IuTag.Error] = ConvertTo-IuReasonText -Text $why -Suffix ' - not tried again on this base set (a staff reset, a newer set or Invardia''s retry)'
             Write-IuState $s
-            Write-IuLine "$why - nothing swapped; that (set, code) is FAILED for good"
+            Write-IuLine "$why - nothing swapped; that image group is FAILED for good on this set"
             return 'gaveup'
         }
         # TEMPORARY: the tries count PER SET ("<seq>:<n>", 0.2.11; the 0.2.10 form "<n>" counts for the CURRENT set) - the third
         # waits the short backoff (the planning step's rule; 1.0.0: never 1 h), the total cap per (set, code) ends it for good
         $t = New-IuTransientTry -Tags $State.Tags -Seq $seq -Codes @($bad | ForEach-Object { "$($_.Run.Code)" }) -What "the image build ended $($bad[0].Status)" -Failed "$($State.Failed)" -NowUtc (& $script:IuNow)
-        foreach ($k in $t.Tags.Keys) { $s[$k] = $t.Tags[$k] }
+        Set-IuTryTags -Set $s -Try $t -Tags $State.Tags -Seq $seq
         if ($t.Capped -or $t.GaveUp) {
             # review B 3: a give-up keeps Seq at the set with phase done (as 0.2.18); the set stays OPEN so it is planned again
             # after the backoff (a capped pair is reported by the failed-before check)
-            $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Seq] = "$seq"; $s[$script:IuTag.Open] = "$seq"; $s[$script:IuTag.Result] = 'failed'
+            $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Seq] = "$seq"; $s[$script:IuTag.Open] = "$seq"; $s[$script:IuTag.Result] = $(if ($t.Capped) { 'failed' } else { 'retry' })
         } else { $s[$script:IuTag.Phase] = ''; $s[$script:IuTag.Seq] = "$($seq - 1)" }
         Write-IuState $s
         Write-IuLine "the image build ended $($bad[0].Status) - nothing swapped ($(if ($t.Capped) { "a temporary failure $($script:IuTempCap) times on this base set: FAILED for good" } elseif ($t.GaveUp) { 'third try: a temporary failure - this base set is tried again at the check after next' } else { 'the next run builds again' }))"
-        return $(if ($t.Capped -or $t.GaveUp) { 'gaveup' } else { 'failed' })
+        return $(if ($t.Capped) { 'gaveup' } else { 'failed' })   # 1.2.5: 'failed' = built again by itself (recorded "retry"), 'gaveup' = for good
     }
     Invoke-IuStepHook 'built' ''
     'done'
@@ -2747,6 +3108,15 @@ function Get-IuKeepRefs {
         $r = $x.Resource; $t = ConvertTo-IuTags $r
         foreach ($c in @($r.properties.template.containers | Where-Object { $_ })) { $refs.Add("$($c.image)"); if ($Anchors -and $x.Component) { $refs.Add("$login/$((ConvertFrom-IuImageRef $c.image).Repo):iuprev-$($x.Name)") } }
         $pend = Get-IuTagValue -Tags $t -Key 'updaterPending' -NewName $script:IuTag.UpdaterPending; if ($pend) { $refs.Add($pend) }
+        # 1.2.4: this job alone in its entry: its rollback anchor is kept for as long as it runs an image it gave itself (Test-IuSelfAnchorKept),
+        # and the image built for it while its own move is still owed - both past the 24 h
+        if ("$($x.Name)" -eq "$($script:IuCfg.SelfJob)" -and -not $x.Component -and (Test-IuSelfOwnEntry)) {
+            $mine = "$(@($r.properties.template.containers)[(Get-IuSelfContainerIndex $r)].image)"; $repo = "$login/$((ConvertFrom-IuImageRef $mine).Repo)"; $sv = "$($t[$script:IuTag.Self])"
+            if (Test-IuSelfAnchorKept -Value $sv -Image $mine) { $refs.Add("$($repo):iuprev-$($x.Name)") }
+            $o = ConvertFrom-IuSelfTag $sv
+            # (its code version as everywhere: its own tag, else the one the others run - Get-IuComponents)
+            if ($o -and $o.State -in 'failed', 'waiting') { $refs.Add("$($repo):$(@(Get-IuComponents -IncludeSelf | Where-Object { Test-IuSelfRow $_ })[0].CodeVersion)-iu$($o.Seq)") }
+        }
     }
     # ANY job or app of the install's resource group, mapped or not (the PRUNE's only listing - a read, paged): its template
     # (containers + init containers), every execution NOT finished (Running, Processing, any state not Succeeded / Failed /
@@ -3174,8 +3544,8 @@ function Get-IuRedirectProblem {
        any one - relative included - to an error page (a path segment error / errors / exception / oops / unavailable). The
        text names the host and path only (never a query). #>
     param([AllowEmptyString()][string]$Location, [AllowEmptyString()][string]$AppHost, [AllowEmptyCollection()][string[]]$Allowed = @())
-    # round 4: a backslash or ANY control character (a tab included) anywhere = cannot be read, BEFORE the join - browsers
-    # read "\\evil.com/x", "/\evil.com", "\/evil.com" and "/<TAB>/evil.com" as another host
+    # round 4: a backslash or ANY control character (a tab included) anywhere = cannot be read = not healthy,
+    # judged BEFORE the join
     if ("$Location" -match '[\\\x00-\x1f\x7f]') { return 'to a Location that cannot be read (a backslash or a control character)' }
     $loc = "$Location".Trim()
     if (-not $loc) { return 'with no Location' }
@@ -3531,18 +3901,19 @@ function Test-IuRevisionProof {
 
 function Get-IuGroupProof {
     <# PURE over its inputs. THE PROOF OF ONE IMAGE GROUP: its jobs (an execution started after the swap completed a step with
-       no failure - Get-IuProofVerdict) AND its web components (revision + health) - each group needs its own green. #>
-    param([hashtable]$Executions = @{}, [hashtable]$NewImages = @{}, [string[]]$StepDone = @(), [datetime]$SwappedUtc, [datetime]$NowUtc, [int]$MaxMinutes = 25, [bool]$HasJobs, [bool]$AppsOk = $true, [string]$AppsWhy = '', [bool]$AppsTransient = $false, [AllowEmptyCollection()][string[]]$FailedBefore = @())
-    $j = if ($HasJobs) { Get-IuProofVerdict -Executions $Executions -NewImages $NewImages -StepDone $StepDone -SwappedUtc $SwappedUtc -NowUtc $NowUtc -MaxMinutes $MaxMinutes -FailedBefore $FailedBefore } else { [pscustomobject]@{ State = 'green'; Why = 'no job'; NotCounted = @() } }
-    $nc = @($j.NotCounted)
+       no failure - Get-IuProofVerdict) AND its web components (revision + health) - each group needs its own green.
+       1.2.3: -DoneBefore / Late / Done = per job, as Get-IuProofVerdict says; the web components are judged as ever. #>
+    param([hashtable]$Executions = @{}, [hashtable]$NewImages = @{}, [string[]]$StepDone = @(), [datetime]$SwappedUtc, [datetime]$NowUtc, [int]$MaxMinutes = 25, [bool]$HasJobs, [bool]$AppsOk = $true, [string]$AppsWhy = '', [bool]$AppsTransient = $false, [AllowEmptyCollection()][string[]]$FailedBefore = @(), [AllowEmptyCollection()][string[]]$DoneBefore = @())
+    $j = if ($HasJobs) { Get-IuProofVerdict -Executions $Executions -NewImages $NewImages -StepDone $StepDone -SwappedUtc $SwappedUtc -NowUtc $NowUtc -MaxMinutes $MaxMinutes -FailedBefore $FailedBefore -DoneBefore $DoneBefore } else { [pscustomobject]@{ State = 'green'; Why = 'no job'; NotCounted = @(); Late = @(); Done = @() } }
+    $nc = @($j.NotCounted); $late = @($j.Late); $done = @($j.Done)
     if ($j.State -eq 'red') { return [pscustomobject]@{ State = 'red'; Why = $j.Why; Transient = $false; NotCounted = $nc } }
-    if ($j.State -eq 'green' -and $AppsOk) { return [pscustomobject]@{ State = 'green'; Why = $j.Why; Transient = $false; NotCounted = $nc } }
+    if ($j.State -eq 'green' -and $AppsOk) { return [pscustomobject]@{ State = 'green'; Why = $j.Why; Transient = $false; NotCounted = $nc; Late = $late; Done = $done } }
     # 1.1.1 (IU-NO-RUN-WAITS-1): jobs with NO evidence (norun / pending / unproven) and healthy web components = that state (the
     # swap kept); a web component that is not healthy past the window is judged below exactly as before (never hidden by it)
-    if ($j.State -in 'norun', 'pending', 'unproven' -and $AppsOk) { return [pscustomobject]@{ State = $j.State; Why = $j.Why; Transient = $false; NotCounted = $nc } }
+    if ($j.State -in 'norun', 'pending', 'unproven', 'once' -and $AppsOk) { return [pscustomobject]@{ State = $j.State; Why = $j.Why; Transient = $false; NotCounted = $nc; Late = $late; Done = $done; Once = @($j.Once) } }
     # 0.2.19: red ONLY because a web component's health check got NO answer (its jobs green) = a TEMPORARY failure
-    if (($NowUtc - $SwappedUtc).TotalMinutes -ge $MaxMinutes) { return [pscustomobject]@{ State = 'red'; Why = $(if (-not $AppsOk) { "after $MaxMinutes min: $AppsWhy" } else { $j.Why }); Transient = ((-not $AppsOk) -and $AppsTransient -and $j.State -in 'green', 'norun', 'pending', 'unproven'); NotCounted = $nc } }
-    [pscustomobject]@{ State = 'wait'; Why = ''; Transient = $false; NotCounted = $nc }
+    if (($NowUtc - $SwappedUtc).TotalMinutes -ge $MaxMinutes) { return [pscustomobject]@{ State = 'red'; Why = $(if (-not $AppsOk) { "after $MaxMinutes min: $AppsWhy" } else { $j.Why }); Transient = ((-not $AppsOk) -and $AppsTransient -and $j.State -in 'green', 'norun', 'pending', 'unproven', 'once'); NotCounted = $nc } }
+    [pscustomobject]@{ State = 'wait'; Why = ''; Transient = $false; NotCounted = $nc; Late = $late; Done = $done; Once = @($j.Once) }
 }
 
 function Step-IuProof {
@@ -3585,7 +3956,10 @@ function Step-IuProof {
         # 0.2.20: per app, the checks in a row where only the new image gave no answer, and when its new revision first passed
         # (review B M6) - round 4 (2): KEPT across runs (invardia-iu-hang), so an outage between runs never resets them
         $hs0 = ConvertFrom-IuHangState -Value "$($State.Tags[$script:IuTag.HangState])" -Seq ([long]$State.Seq) -Names @($mine | Where-Object Kind -eq 'containerApps' | ForEach-Object Name)
-        $hang = $hs0.Hang; $healthySince = $hs0.Since; $woken = @{}; $noted = @{}; $idle = @{}; $unproven = @{}; $noEvidence = @{}
+        $hang = $hs0.Hang; $healthySince = $hs0.Since; $woken = @{}; $noted = @{}; $restarted = @{}; $idle = @{}; $unproven = @{}; $noEvidence = @{}
+        # 1.2.3: per group, the jobs an earlier run of this set saw complete a run on this very image (kept in its build run tag)
+        $doneJobs = @{}
+        foreach ($g in $groups) { $doneJobs[$g.Name] = @(Get-IuDoneJobs -Mark "$(@($State.Runs | Where-Object { $_.Kind -eq 'build' -and $_.Key -eq $g.Name })[0].Mark)" -Seq ([long]$State.Seq) -Key $g.Name -Image $imgs[$g.Name] -Jobs @($g.Group | Where-Object Kind -eq 'jobs' | ForEach-Object { "$($_.Name)" })) }
         # round 7 (7): the counters are a help for the NEXT run - a failed write of them is logged, never a rollback
         $hangTag = @{ Saved = "$($State.Tags[$script:IuTag.HangState])" }
         $saveHang = {
@@ -3652,7 +4026,7 @@ function Step-IuProof {
                             $ctl = $ctlCache.V
                             # round 7 (2): ONLY an answering control proves it is the image. No control, or an unknown one = it cannot
                             # be told = TEMPORARY too; an image that really hangs ends at the total cap ($script:IuTempCap)
-                            if ($ctl -eq $true) { $e = [Exception]::new("$($g.Group[0].Component): $hw ($($hang[$a.Name]) checks in a row; an app that was not swapped answers)"); $e.Data['Permanent'] = $true; throw $e }
+                            if ($ctl -eq $true) { $e = [Exception]::new("$($g.Group[0].Component): $hw ($($hang[$a.Name]) checks in a row; an app that was not swapped answers)"); $e.Data['Permanent'] = $true; $e.Data['Group'] = (Get-IuFailedMark $g.Group[0].Component $g.Group[0].CodeVersion); throw $e }
                             $hw = "$($h.Why) - $(if ($ctl -eq $false) { 'an app that was not swapped gives no answer either (the path)' } else { 'no app that was not swapped could tell whether it is the image' })"
                             $h = [pscustomobject]@{ Ok = $false; Why = $hw; Transient = $true; NoAnswer = $true }; $tr = $true
                         } else { $h = [pscustomobject]@{ Ok = $false; Why = $hw; Transient = $true; NoAnswer = $true }; $tr = $true }   # round 8 (4): only an answering control makes it permanent
@@ -3669,26 +4043,53 @@ function Step-IuProof {
                     else { $idle[$g.Name] = "$($g.Group[0].Component)" }
                 }
                 $before = @($newImg.Keys | Where-Object { Test-IuAnsweredBeforeSwap -Tags $State.Tags -Seq ([long]$State.Seq) -App "failed:$_" -Key $script:IuTag.Before })
-                $v = Get-IuGroupProof -Executions $ex -NewImages $newImg -StepDone @($steps) -SwappedUtc $State.At -NowUtc $now -MaxMinutes $max -HasJobs ([bool]$newImg.Count) -AppsOk $appsOk -AppsWhy $why -AppsTransient ([bool]$appsTransient) -FailedBefore $before
+                $v = Get-IuGroupProof -Executions $ex -NewImages $newImg -StepDone @($steps) -SwappedUtc $State.At -NowUtc $now -MaxMinutes $max -HasJobs ([bool]$newImg.Count) -AppsOk $appsOk -AppsWhy $why -AppsTransient ([bool]$appsTransient) -FailedBefore $before -DoneBefore @($doneJobs[$g.Name])
                 foreach ($nj in @($v.NotCounted | Where-Object { $_ -and -not $noted[$_] })) { $noted[$nj] = $true; Write-IuLine "$($nj) failed on the new image, but its last finished run on the image it ran before the swap failed too - not counted against the image, and no proof either" }
-                if ($v.State -eq 'red') { $e = [Exception]::new("$($g.Group[0].Component): $($v.Why)"); if ($v.Transient) { $e.Data['Transient'] = $true; if ($appsNoAns) { $e.Data['NoAnswer'] = $true } }; throw $e }
+                if ($v.State -eq 'red') { $e = [Exception]::new("$($g.Group[0].Component): $($v.Why)"); $e.Data['Group'] = (Get-IuFailedMark $g.Group[0].Component $g.Group[0].CodeVersion); if ($v.Transient) { $e.Data['Transient'] = $true; if ($appsNoAns) { $e.Data['NoAnswer'] = $true } }; throw $e }
+                # 1.2.5 (review A): proofJobMayStart - the proof job failed ONCE (a short error, a kill): started one more time, so its second run
+                # decides now and not at its next schedule. "One more" is told by its runs on the new image: more than one there = never again
+                foreach ($pj in @($g.Group | Where-Object { $map.proofJobMayStart -eq $true -and $_.PSObject.Properties['Proof'] -and $_.Proof -eq $true -and @($v.Once) -contains "$($_.Name)" -and -not $restarted["$($_.Name)"] })) {
+                    $since = @($ex[$pj.Name] | Where-Object { $_ -and "$(@($_.properties.template.containers | Where-Object { $_ })[0].image)" -eq $img -and (-not $State.At -or -not (ConvertTo-IuUtc $_.properties.startTime) -or (ConvertTo-IuUtc $_.properties.startTime) -ge $State.At) })
+                    if ($since.Count -gt 1) { continue }
+                    try {
+                        $s2 = Invoke-IuArmCall POST "$(Get-IuResourceUri 'jobs' $pj.Name)/start?api-version=$($script:IuApi)" @{}; $restarted["$($pj.Name)"] = $true
+                        Write-IuLine "$($pj.Name) failed once on the new image - started one more time ($($s2.name)): its second run decides"
+                    } catch { Write-IuLine "$($pj.Name) could not be started a second time ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again" }
+                }
+                if ($v.State -eq 'once' -and @($g.Group | Where-Object { $restarted["$($_.Name)"] }).Count) { $v.State = 'wait' }   # its second run was started in this run: waited for here, within the run's budget
+                foreach ($lf in @($v.Late | Where-Object { $_ -and -not $noted["late|$($_.Job)"] })) { $noted["late|$($lf.Job)"] = $true; Write-IuLine $(if ($lf.First) { "$($lf.Job) failed once on the new image and then completed a run on it - not counted against the image: $($lf.Why)" } else { "$($lf.Job) completed a run on the new image before - its later failure is not counted against the image: $($lf.Why)" }) }
+                # 1.2.3: a job that completed a run on this image is remembered for the next runs, in the group's own build run tag (no tag
+                # more; it goes with the sequence). A failed write is a line - this run still knows it
+                $fresh = @($v.Done | Where-Object { $_ -and $doneJobs[$g.Name] -notcontains $_ })
+                if ($fresh.Count) {
+                    $doneJobs[$g.Name] = @(@($doneJobs[$g.Name]) + $fresh | Where-Object { $_ }); $rk = "$($script:IuTag.Run)$($g.Name)"
+                    $rv = Add-IuDoneMark -Tag "$($State.Tags[$rk])" -Seq ([long]$State.Seq) -Key $g.Name -Image $img -Jobs $doneJobs[$g.Name]
+                    if ($rv -and $rv -cne "$($State.Tags[$rk])") { try { Write-IuState @{ $rk = $rv }; $State.Tags[$rk] = $rv } catch { Write-IuLine "the completed run of $($fresh -join ', ') could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run reads the executions again" } }
+                }
                 # 1.1.1 (IU-NO-RUN-WAITS-1): no evidence = never red for lack of time - waiting (the swap kept) or, past the ceiling
                 # with no run at all, accepted with a warning
                 if ($v.State -eq 'unproven') { $unproven[$g.Name] = "$($g.Group[0].Component)" }
-                if ($v.State -in 'norun', 'pending') { $noEvidence[$g.Name] = "$($g.Group[0].Component): $($v.Why)" }
+                if ($v.State -in 'norun', 'pending', 'once') { $noEvidence[$g.Name] = "$($g.Group[0].Component): $($v.Why)" }
                 $states += $v.State
             }
             # round 4 (2): the counters kept for the next run (written only when they changed)
             & $saveHang
+            # 1.2.3: the whole proof was read: the error of an earlier run that could not read it goes - exactly that text, read again
+            # right before the write (never another error)
+            $unread = { param($x) ("$x".StartsWith($script:IuUnreadHead, [StringComparison]::Ordinal) -and "$x".EndsWith($script:IuUnreadTail, [StringComparison]::Ordinal)) -or "$x".StartsWith($script:IuMemoryReason, [StringComparison]::Ordinal) }
+            if (& $unread $State.Tags[$script:IuTag.Error]) {
+                try { if (& $unread (Read-IuState).Tags[$script:IuTag.Error]) { Write-IuState @{ $script:IuTag.Error = $null } }; $State.Tags.Remove($script:IuTag.Error) }
+                catch { Write-IuLine "the old read error could not be cleared ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again" }
+            }
             if (@($states | Where-Object { $_ -notin 'green', 'unproven' }).Count -eq 0) { Write-IuLine "proven: every image group ($($groups.Count)) completed a step on its new image$(if ($unproven.Count) { " - $($unproven.Count) of them accepted with no proof run (see the warning)" })"; break }
             # 1.1.1: every group left has NO evidence yet (no run on the new image, or one still running) - nothing to wait for in
             # this run: it ends "waiting", the phase stays proving with the swap kept, the next run (15 min) reads it again
-            if (@($states | Where-Object { $_ -notin 'green', 'unproven', 'norun', 'pending' }).Count -eq 0) {
+            if (@($states | Where-Object { $_ -notin 'green', 'unproven', 'norun', 'pending', 'once' }).Count -eq 0) {
                 foreach ($w in @($noEvidence.Values | Sort-Object)) { Write-IuLine "proof waiting - $w; the next run reads it again" }
                 # review (1.1.1): a wait this long is SAID (imageUpdateWarning, hourly at most) - never silent until the ceiling
                 $waited = if ($State.At) { (& $script:IuNow) - $State.At } else { [timespan]::Zero }
                 if ($waited.TotalMinutes -ge $script:IuUnreadWarnMinutes) {
-                    $wt = ConvertTo-IuReasonText -Text "no proof yet: $(@($noEvidence.Values | Sort-Object)[0] -replace ' \(\d+ min\)', '')" -Suffix " (swapped $([int][math]::Floor($waited.TotalHours)) h ago; the image stays, no rollback for lack of a run)"
+                    $wt = ConvertTo-IuReasonText -Text "no proof yet: $(@($noEvidence.Values | Sort-Object)[0] -replace ' \(\d+ min\)', '')" -Suffix " (swapped $([int][math]::Floor($waited.TotalHours)) h ago; the image stays, $(if ($states -contains 'once') { 'the next run of that job decides' } else { 'no rollback for lack of a run' }))"
                     if ("$($State.Tags[$script:IuTag.RbWarn])" -ne $wt) { try { Write-IuState @{ $script:IuTag.RbWarn = $wt } } catch { Write-IuLine "the waiting warning could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
                 }
                 return [pscustomobject]@{ Exit = 0; Result = 'waiting' }
@@ -3702,15 +4103,16 @@ function Step-IuProof {
         # (a verdict of the proof itself carries Data Transient / Permanent or neither a status nor a network error)
         if (-not $_.Exception.Data['Transient'] -and (Test-IuTransientError $_.Exception)) {
             Write-IuLine "the proof could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - nothing rolled back, the next run reads it again"
+            if (Test-IuMemoryText "$($_.Exception.Message)") { if (-not (Test-IuReasonKept -Tags $State.Tags -Seq ([long]$State.Seq))) { try { Write-IuState @{ $script:IuTag.Error = "$($script:IuMemoryReason): the proof was not read - the new image stays, read again by the next run" } } catch { } } }   # 1.2.5: said at once
             # round 8 (5): this long after the swap it is SAID (still no rollback, the phase is kept)
-            if ($State.At -and ((& $script:IuNow) - $State.At).TotalMinutes -ge $script:IuUnreadWarnMinutes) {
-                $et = ConvertTo-IuReasonText -Text "the proof of the new image cannot be read: $((("$($_.Exception.Message)") -split "`n")[0])" -Suffix " (swapped $($State.At.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) UTC, not rolled back, read again every run)"
+            elseif ($State.At -and ((& $script:IuNow) - $State.At).TotalMinutes -ge $script:IuUnreadWarnMinutes) {
+                $et = ConvertTo-IuReasonText -Text "$($script:IuUnreadHead)$((("$($_.Exception.Message)") -split "`n")[0])" -Suffix " (swapped $($State.At.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))$($script:IuUnreadTail)"
                 if ("$($State.Tags[$script:IuTag.Error])" -ne $et) { try { Write-IuState @{ $script:IuTag.Error = $et } } catch { } }
             }
             return [pscustomobject]@{ Exit = 0; Result = 'waiting' }
         }
         # 0.2.19: a health check with NO answer = TEMPORARY; a wrong status code or a job failing its own check stays permanent
-        Invoke-IuRollback -Seq $State.Seq -Why "the proof failed: $((("$($_.Exception.Message)") -split "`n")[0])" -Transient:(Test-IuTransientError $_.Exception) -NoAnswer:([bool]$_.Exception.Data['NoAnswer']) -Dropped:([bool]$_.Exception.Data['Dropped'])
+        Invoke-IuRollback -Seq $State.Seq -Why "the proof failed: $((("$($_.Exception.Message)") -split "`n")[0])" -Transient:(Test-IuTransientError $_.Exception) -NoAnswer:([bool]$_.Exception.Data['NoAnswer']) -Dropped:([bool]$_.Exception.Data['Dropped']) -Group "$($_.Exception.Data['Group'])"
         return [pscustomobject]@{ Exit = 4; Result = $(if ([bool]$_.Exception.Data['Dropped']) { 'dropped' } else { 'rolled-back' }) }
     }
     Invoke-IuStepHook 'proven' ''
@@ -3722,6 +4124,9 @@ function Step-IuProof {
     foreach ($me in @($comps | Where-Object { Test-IuSelfRow $_ })) {
         $k = Get-IuGroupKey $me.Component $me.CodeVersion
         if (-not $imgs.ContainsKey($k)) { continue }
+        # 1.2.4: alone in its entry and, on this set, put back / broken, or in the backoff after a failed write (a run that died before
+        # "done"): its own write is left out here, the rest is finished
+        if ((Test-IuSelfOwnEntry) -and (Test-IuSelfOut -Value "$($State.Tags[$script:IuTag.Self])" -Seq ([long]$State.Seq) -Own -NowUtc (& $script:IuNow))) { Write-IuLine "$($me.Name) (this job itself) is not moved now - see its record on this set"; continue }
         # the signed set again, for the live read of the job's new base its record is rewritten from (none = the short record)
         $selfSet = try { $b0 = Get-IuBaseSet; if ($b0.Ok) { $b0.Set } else { $null } } catch { $null }
         if ((Invoke-IuSelfSwap -Row $me -Image $imgs[$k] -Seq ([long]$State.Seq) -Set $selfSet) -eq 'swapped') { $selfRepos += (ConvertFrom-IuImageRef $imgs[$k]).Repo }
@@ -3752,7 +4157,7 @@ function Step-IuProof {
     # the shared overflow count "*" is kept - it cannot be split)
     $tc = Get-IuTempCounts -Tags $State.Tags -Seq ([long]$State.Seq)
     if ($tc.Count) {
-        foreach ($cd in @($State.Runs | Where-Object Kind -eq 'build' | ForEach-Object { "$($_.Code)" } | Select-Object -Unique)) { $tc.Remove($cd) }
+        foreach ($cd in @($State.Runs | Where-Object Kind -eq 'build' | ForEach-Object { "$($_.Code)"; Get-IuBuildKey "$($_.Component)" "$($_.Code)" } | Select-Object -Unique)) { $tc.Remove($cd) }
         $s[$script:IuTag.Temp] = Format-IuTempCounts $tc ([long]$State.Seq)
         if (-not $tc.Count) { $s[$script:IuTag.TempWhy] = $null; $s[$script:IuTag.TempAt] = $null }   # 1.0.0 review: a later outage gets its own 3 h
     }
@@ -3864,8 +4269,7 @@ function Get-IuExecutionTrigger {
     <# 0.2.20 (IMAGE-UPDATE-0220-1 (e)): how THIS execution was started -> @{ Type = 'Manual' | 'Schedule' | 'Unknown'; Why }.
        A job execution carries no trigger type (REST 2025-01-01), so MANUAL is proven, never assumed: this execution is
        listed by its own name, its name is not a scheduled one (Get-IuExecutionCreated), its OWN container command / args
-       carry -ResetFailed, and the JOB's template carries none (a scheduled execution runs the job's template - a -ResetFailed
-       put into the template would make every scheduled run a reset). Anything else is not Manual. #>
+       carry -ResetFailed, and the JOB's template carries none. Anything else is not Manual. #>
     $c = $script:IuCfg
     $mine = "$(& $script:IuSelfExecution)".Trim()
     if (-not $mine) { return [pscustomobject]@{ Type = 'Unknown'; Why = 'this execution''s name is not known (CONTAINER_APP_JOB_EXECUTION_NAME)' } }
@@ -3875,9 +4279,9 @@ function Get-IuExecutionTrigger {
     $words = { param($t) @(foreach ($k in @($t.containers) + @($t.initContainers)) { if ($k) { @($k.command) + @($k.args) | Where-Object { $_ } | ForEach-Object { "$_" } } }) }
     # review A L4 / final review N6: -ResetFailed and ONLY its real abbreviations (any prefix PowerShell accepts: -R, -Re ...
     # -ResetF ..., optionally -Name:value) - per WORD, never a substring of another word (-Run, -Remote are not it)
-    # (review A L9: PowerShell also takes an en / em dash or a horizontal bar as the parameter dash; a word may end in ;)
+    # (review A L9: every form of the parameter PowerShell accepts is read)
     $resetWord = '(?i)^[-\u2013\u2014\u2015]R(e(s(e(t(F(a(i(l(e(d)?)?)?)?)?)?)?)?)?)?(:.*)?\z'
-    # review A L4: a template that SETS CONTAINER_APP_JOB_EXECUTION_NAME itself could name another execution as "this one"
+    # review A L4: no template may set CONTAINER_APP_JOB_EXECUTION_NAME itself - only Azure does
     $setsName = { param($t) @(foreach ($k in @($t.containers) + @($t.initContainers)) { if ($k) { @($k.env) | Where-Object { $_ -and "$($_.name)" -ieq 'CONTAINER_APP_JOB_EXECUTION_NAME' } } }).Count -gt 0 }
     if (& $setsName $me.properties.template) { return [pscustomobject]@{ Type = 'Unknown'; Why = "$mine sets CONTAINER_APP_JOB_EXECUTION_NAME itself - refused" } }
     $hasReset = { param($list) [bool]@(@($list) | ForEach-Object { "$_" -split '\s+' } | ForEach-Object { "$_".TrimEnd(';') } | Where-Object { $_ -match $resetWord }).Count }
@@ -3934,7 +4338,11 @@ function Invoke-IuResetFailed {
     if ($counts.Count) {
         # 0.2.20 (IMAGE-UPDATE-0220-1 (d)): a specific code clears ITS count only - the set's shared overflow count "*" (every
         # code's) is kept; ONLY '<seq>:*' clears it (round 3's F5 cleared it with any pair: one code's reset reopened them all)
-        if ($code -eq '*') { $counts.Clear() } else { $counts.Remove($code) }
+        # 1.2.5: the pair's Failed builds go too (one group; a bare code = every entry of the map on it)
+        if ($code -eq '*') { $counts.Clear() } else {
+            $counts.Remove($code)
+            if ($code -match '^([^~]+)~(.+)\z') { $counts.Remove((Get-IuBuildKey $Matches[1] $Matches[2])) } else { foreach ($e in @($script:IuCfg.Map.components)) { $counts.Remove((Get-IuBuildKey "$($e.component)" $code)) } }
+        }
         $s[$script:IuTag.Temp] = Format-IuTempCounts $counts $seq
         if (-not $counts.Count) { $s[$script:IuTag.TempWhy] = $null; $s[$script:IuTag.TempAt] = $null }
     }
@@ -3960,7 +4368,7 @@ function Invoke-IuRun {
         # 0.2.20: the product updater went mid-roll right before a resource write - nothing was written: WAITING, never a failure
         if (Test-IuUpdaterBusy $_.Exception) { $script:IuUpdaterWaited = $true; Write-IuLine "$((("$($_.Exception.Message)") -split "`n")[0]) - this run waits"; $r = [pscustomobject]@{ Exit = 0; Result = 'waiting' } }
         else {
-            try { Write-IuState @{ $script:IuTag.Result = 'failed' } } catch { }
+            try { Write-IuState @{ $script:IuTag.Result = $(if (Test-IuTransientError $_.Exception) { 'retry' } else { 'failed' }) } } catch { }   # 1.2.5: the next run goes on by itself
             # 0.2.21 (PIM A1): a failure with no ACR run in flight scales the pool this job raised back down
             try { if ((Read-IuState).Phase -ne 'building') { Invoke-IuPoolDown } } catch { }
             throw
@@ -4029,7 +4437,10 @@ function Invoke-IuRunCore {
         if ($sc) { return $sc }
         $st = Read-IuState
     }
-    $script:IuSelfOut = Test-IuSelfOut -Value "$($st.Tags[$script:IuTag.Self])" -Seq $st.Seq
+    $script:IuSelfHold = $false
+    # (1.2.4: alone in its entry it is never left out while a sequence is in flight - its group would be missing from the proof and the
+    # proven groups rolled back; Step-IuProof leaves its own write out instead)
+    $script:IuSelfOut = -not ($st.Phase -notin '', 'done' -and (Test-IuSelfOwnEntry)) -and (Test-IuSelfOut -Value "$($st.Tags[$script:IuTag.Self])" -Seq $st.Seq -Own:(Test-IuSelfOwnEntry) -NowUtc (& $script:IuNow))
     # 0.2.20 (IMAGE-UPDATE-0220-1 (3)): an own execution "Running" with NO start time that was aged out by its creation time is
     # NAMED (invardia-iu-stuck -> the heartbeat warning) - and the name goes again once none is left
     $stuck = if ($script:IuAgedOut.Count) {
@@ -4042,8 +4453,7 @@ function Invoke-IuRunCore {
     if ("$($st.Tags[$script:IuTag.Pool])" -and ($st.Phase -in '', 'done' -or (Test-IuPoolRecordOld -Tags $st.Tags))) { Invoke-IuPoolDown }
     Set-IuStepContext -Sequence $st.Seq
     Invoke-IuStepHook 'started' "phase '$($st.Phase)'"
-    # 0. self-update: the map pins the tool version. Until Invardia's signed tool release exists a mismatch only WARNS (a
-    #    heartbeat field) - the run goes on with this version, it never fails for it.
+    # 0. the map names the tool version: another one is said in the heartbeat warning
     if ("$($c.Map.tool.version)" -ne $script:IuVersion) {
         & $script:IuSelfUpdate "$($c.Map.tool.version)"
         $warn = "the product pins tool $($c.Map.tool.version), this is $($script:IuVersion): self-update waits for Invardia's signed tool release"
@@ -4069,24 +4479,30 @@ function Invoke-IuRunCore {
     $bs = Get-IuBaseSet
     if ($bs.Auth) { Write-IuLine "FAILED: $($bs.Why)"; Write-IuState @{ $script:IuTag.Error = $bs.Why }; return [pscustomobject]@{ Exit = 2; Result = 'auth-failed' } }
     # a bad signature, a wrong keyId, a stale or malformed set: LOUD (exit 3 + the heartbeat error), never 'waiting'
-    if ($bs.Refused) { Write-IuLine "FAILED: $($bs.Why)"; Write-IuState @{ $script:IuTag.Error = $bs.Why.Substring(0, [math]::Min(200, $bs.Why.Length)) }; return [pscustomobject]@{ Exit = 3; Result = 'failed' } }
+    if ($bs.Refused) { Write-IuLine "FAILED: $($bs.Why)"; if (-not (Test-IuReasonKept -Tags $st.Tags)) { Write-IuState @{ $script:IuTag.Error = $bs.Why.Substring(0, [math]::Min(200, $bs.Why.Length)) } }; return [pscustomobject]@{ Exit = 3; Result = 'failed' } }
     if (-not $bs.Ok) { Write-IuLine "nothing to do: $($bs.Why)"; Invoke-IuStepHook 'nothing' $bs.Why; return [pscustomobject]@{ Exit = 0; Result = $(if ($bs.None) { 'nothing-new' } else { 'waiting' }) } }
     $set = $bs.Set; $seq = [long]$set.sequence
     Set-IuStepContext -Sequence $seq
     # 1.1.0 (IMAGE-JOB-SELF-SWAP-1): no sequence in flight - THIS job follows its image entry when it lags behind it (its own swap
-    # failed or never came); then its entry is left out of THIS set's plan only while its own swap failed / broke on this set
+    # failed or never came); then its entry is left out of THIS set's plan only while its own swap failed / broke on this set (1.2.4:
+    # alone in its entry, "failed" leaves it out only for the short backoff - Test-IuSelfOut -Own - or while its image cannot be read)
     if ($st.Phase -in '', 'done' -and (Test-IuMapNamesSelf)) {
         Invoke-IuSelfCatchUp -Set $set -Seq $seq -Tags $st.Tags
         $st = Read-IuState
     }
-    $script:IuSelfOut = Test-IuSelfOut -Value "$($st.Tags[$script:IuTag.Self])" -Seq $seq
+    $script:IuSelfOut = $script:IuSelfHold -or (Test-IuSelfOut -Value "$($st.Tags[$script:IuTag.Self])" -Seq $seq -Own:(Test-IuSelfOwnEntry) -NowUtc (& $script:IuNow))
     # TRANSIENT CAP (0.2.8): the THIRD transient failure on this set made that run FAILED; a run within the short backoff
     # reports it again (the error kept), the check after next tries the set again - an outage never kills a security set
     # (1.0.0, IMAGE-TOOL-NO-HOLD-1 / SEC-NO-LIMITS-1: the backoff, never 1 h)
+    # 1.2.5 (review B H1): a set that is tried again BY ITSELF is recorded "retry", never "failed" (Invardia counts "failed" on a set's
+    # sequence as a bad image and holds it for the next rings); "failed" = a group of this set is failed for good. The exit code stays 3
+    $again = if (@("$($st.Failed)" -split ',' | Where-Object { $_ -like "$($seq):*" }).Count) { 'failed' } else { 'retry' }
     $pt = "$($st.Tags[$script:IuTag.PlanTries])"
     if ($pt -match '^(\d+):(\d+):(.+)\z' -and [long]$Matches[1] -eq $seq -and [int]$Matches[2] -ge 3) {
         $at = ConvertTo-IuUtc $Matches[3]
-        if ((Test-IuBackoff -At $at -NowUtc (& $script:IuNow)) -and ((& $script:IuNow) - $at).TotalMinutes -ge 0) { Write-IuLine 'FAILED: this base set failed 3 times in a row on a temporary error - tried again at the check after next'; return [pscustomobject]@{ Exit = 3; Result = 'failed' } }
+        $pw = Get-IuPlanWaitMinutes ([int]$pt.Split(':')[1]); $pa = if ($at) { ((& $script:IuNow) - $at).TotalMinutes } else { -1 }
+        if ($pa -ge 0 -and $pa -lt $pw -and @((Get-IuTempCounts -Tags $st.Tags -Seq $seq).Keys | Where-Object { $_ -like 'b~*' }).Count) { Write-IuLine "waiting: an image build of this base set failed - built again $pw min after the last try"; return [pscustomobject]@{ Exit = 3; Result = $again } }
+        if ($pa -ge 0 -and $pa -lt $pw) { Write-IuLine 'waiting: this base set failed 3 times in a row on a temporary error - tried again at the check after next'; return [pscustomobject]@{ Exit = 3; Result = $again } }
         Write-IuState @{ $script:IuTag.PlanTries = $null }; $st.Tags.Remove($script:IuTag.PlanTries)
     }
     # round 8 (6): a set dropped $script:IuDropCap times (what runs kept changing under it) waits the short backoff before each
@@ -4094,9 +4510,18 @@ function Invoke-IuRunCore {
     if ("$($st.Tags[$script:IuTag.Drops])" -match '^(\d{1,18}):(\d{1,6}):(.+)\z' -and [long]$Matches[1] -eq $seq -and [int]$Matches[2] -ge $script:IuDropCap) {
         $dn = $Matches[2]; $da = ConvertTo-IuUtc $Matches[3]
         $dw = Get-IuDropWaitMinutes -Drops ([int]$dn)
-        if ($da -and ((& $script:IuNow) - $da).TotalMinutes -ge 0 -and ((& $script:IuNow) - $da).TotalMinutes -lt $dw) { Write-IuLine "FAILED: this base set was dropped $dn times (the resources kept changing) - tried again $dw min after the last drop"; return [pscustomobject]@{ Exit = 3; Result = 'failed' } }
+        if ($da -and ((& $script:IuNow) - $da).TotalMinutes -ge 0 -and ((& $script:IuNow) - $da).TotalMinutes -lt $dw) { Write-IuLine "FAILED: this base set was dropped $dn times (the resources kept changing) - tried again $dw min after the last drop"; return [pscustomobject]@{ Exit = 3; Result = $again } }
     }
     $failedNow = @("$($st.Failed)" -split ',' | Where-Object { $_ -like "$($seq):*" })
+    # 1.2.5: RETRY FROM INVARDIA (Read-IuRetry), at most three times per set: a number above the one used here on this set clears the failed marks of this
+    # set ONCE - the used number is recorded in the same write. Only here, after every wait above, and nothing else is touched: no
+    # wait, no held pair, no record of the job's own image, no count of tries (so a group that fails again is marked again at once), no
+    # image, version or proof rule. Nothing marked = nothing done, the number not used
+    if ($failedNow.Count -and $bs.PSObject.Properties['Retry'] -and $bs.Retry -gt (Get-IuRetryUsed -Value "$($st.Tags[$script:IuTag.FailedPast])" -Seq $seq)) {
+        Write-IuLine "Invardia asks for another try of base set $seq (retry $($bs.Retry) of 3) - the failed marks of this set are cleared once: $($failedNow -join ', ')"
+        Write-IuState @{ $script:IuTag.Failed = $null; $script:IuTag.FailedPast = "$($seq):~r$($bs.Retry)"; $script:IuTag.Open = "$seq" }
+        $st = Read-IuState; $failedNow = @()
+    }
     # a set is DONE only when nothing of it is left open (0.2.8): an OPEN set (a group blocked last time) is planned again
     $open = "$($st.Tags[$script:IuTag.Open])" -eq "$seq"
     # code the set does not list (0.2.11): the set stays open, but it is re-planned (archives downloaded again) at the check
@@ -4138,13 +4563,16 @@ function Invoke-IuRunCore {
     # after next (1.0.0: the short backoff, never 1 h).
     # Never a (set, code) pair marked failed, never the set closed.
     $transient = { param($m)
+        $mem = Test-IuMemoryText $m; if ($mem) { Clear-IuMemory; $m = "$($script:IuMemoryReason): the plan stopped" }   # 1.2.5: its own reason, said at the first try
         $n = 0; $p = "$($st.Tags[$script:IuTag.PlanTries])"; if ($p -match '^(\d+):(\d+)(:.*)?\z' -and [long]$Matches[1] -eq $seq) { $n = [int]$Matches[2] }; $n++
         if ($n -ge 3) {
-            $why = "the plan failed $n times on this base set ($m) - tried again at the check after next"
-            Write-IuLine "FAILED: $why"; Write-IuState @{ $script:IuTag.PlanTries = "$($seq):$($n):$((& $script:IuNow).ToString('o'))"; $script:IuTag.Error = (Format-IuHbText $why) }
-            return [pscustomobject]@{ Exit = 3; Result = 'failed' }
+            $why = if ($mem) { ConvertTo-IuReasonText -Text $m -Suffix " (try $n of 3 - tried again at the check after next)" } else { "the plan failed $n times on this base set ($m) - tried again at the check after next" }
+            $pe = @{ $script:IuTag.PlanTries = "$($seq):$($n):$((& $script:IuNow).ToString('o'))" }; if (-not (Test-IuReasonKept -Tags $st.Tags -Seq $seq)) { $pe[$script:IuTag.Error] = Format-IuHbText $why }
+            Write-IuLine "FAILED: $why"; Write-IuState $pe
+            return [pscustomobject]@{ Exit = 3; Result = $again }
         }
-        Write-IuState @{ $script:IuTag.PlanTries = "$($seq):$n" }
+        $ps = @{ $script:IuTag.PlanTries = "$($seq):$n" }; if ($mem -and -not (Test-IuReasonKept -Tags $st.Tags -Seq $seq)) { $ps[$script:IuTag.Error] = ConvertTo-IuReasonText -Text $m -Suffix " (try $n of 3 - tried again)" }
+        Write-IuState $ps
         Write-IuLine "will retry: $m"; [pscustomobject]@{ Exit = 4; Result = 'retry' } }
     # 3. plan (reads only)
     $comps = @(Get-IuComponents)
@@ -4157,7 +4585,7 @@ function Invoke-IuRunCore {
         $past = @("$past" -split ',' | Where-Object { $_ -and $back -notcontains $_ }) -join ','
         Write-IuLine 'code that failed on this base set before runs again - not tried again on it'
         Write-IuState @{ $script:IuTag.Failed = $st.Failed; $script:IuTag.FailedPast = $(if ($past) { $past } else { $null })
-            $script:IuTag.Error = 'code that failed on this base set before runs again - not tried again on it (a staff reset or a newer set)' }
+            $script:IuTag.Error = 'code that failed on this base set before runs again - not tried again on it (a staff reset, a newer set or Invardia''s retry)' }
     }
     # a failed code no resource runs any more (replaced by a new code version in this set): its pairs + error are cleared (the
     # pairs are remembered in invardia-iu-failedpast, above)
@@ -4248,7 +4676,7 @@ function Invoke-IuRunCore {
             $ex = @($comps | ForEach-Object { Get-IuGroupHash (Get-IuGroupKey $_.Component $_.CodeVersion) } | Select-Object -Unique)
             if (-not $script:IuMistagged.Count -and $ex.Count -and @($ex | Where-Object { $osDone -notcontains $_ }).Count -eq 0) { $close[$script:IuTag.Os] = "$osWantedNow"; $od = Set-IuOsDone -Os $osWantedNow -Hashes @(); foreach ($k in $od.Keys) { $close[$k] = $od[$k] } }
         }
-        # TOCTOU (0.2.14): the plan took minutes (archives, registry reads). Just before closing, the resources are read
+        # 0.2.14: the plan took minutes (archives, registry reads). Just before closing, the resources are read
         # AGAIN and the updater re-checked: any difference in name, image, code version or the mistagged count = the set
         # stays OPEN ("waiting") and the next run judges what is there now
         $sigPlanned = Get-IuCompSignature -Components $comps -Mistagged $mistaggedPlanned
@@ -4284,14 +4712,14 @@ function Invoke-IuRunCore {
         $retry = { param($what, $e)
             $m = (("$($e.Exception.Message)") -split "`n")[0]
             $t = New-IuTransientTry -Tags $st.Tags -Seq $seq -Codes @("$($g.Code)") -What "the $what of $($g.Component) could not start" -Why $m -Failed "$($st.Failed)" -NowUtc (& $script:IuNow)
-            foreach ($k in $t.Tags.Keys) { $s[$k] = $t.Tags[$k] }
+            Set-IuTryTags -Set $s -Try $t -Tags $st.Tags -Seq $seq
             if ($t.Capped -or $t.GaveUp) {
                 foreach ($k in @($s.Keys | Where-Object { $_.StartsWith($script:IuTag.Run) })) { $s[$k] = $null }
                 $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Seq] = "$seq"; $s[$script:IuTag.Open] = "$seq"
                 Invoke-IuPoolDown   # 0.2.21
                 Write-IuLine "FAILED: the $what of $($g.Component) could not start ($m) - $(if ($t.Capped) { "$($script:IuTempCap) temporary failures on this base set: FAILED for good" } else { 'third try: tried again at the check after next' }) - nothing swapped"
                 Write-IuState $s
-                return [pscustomobject]@{ Exit = 3; Result = 'failed' }
+                return [pscustomobject]@{ Exit = 3; Result = $(if ($t.Capped) { 'failed' } else { $again }) }
             }
             Invoke-IuPoolDown   # 0.2.21: nothing runs on it now
             Write-IuLine "will retry: the $what of $($g.Component) could not start ($m) - nothing swapped (try $($t.N) of 3)"
@@ -4459,7 +4887,7 @@ function Get-IuHeartbeat {
         $res = "$($st.Tags[$script:IuTag.Result])"; if ($res -in $script:IuHbResults) { $h.imageUpdateResult = $res }
         if ($st.Seq -gt 0) { $h.imageUpdateSequence = [int]$st.Seq }
         $err = Format-IuHbText "$($st.Tags[$script:IuTag.Error])"; if ($err) { $h.imageUpdateError = $err }
-        # the pinned tool version differs and self-update is not possible yet: a WARNING, never a failure (Invardia accepts
+        # the map names another tool version: said as a warning (Invardia accepts
         # Update.imageUpdateWarning: at most 200 characters, no markup, no newline)
         # 0.2.20: an own execution aged out (Running with no start time) is NAMED here too
         # 0.2.20 (review B M4): the product's updater mid-roll for $script:IuUpdaterWarnMinutes or more = a warning
@@ -4576,52 +5004,79 @@ function Test-IuDockerfileNamesVendor {
     $false
 }
 
+function Clear-IuMemory {
+    <# 1.2.5. The unpacked archive and the packed context of a build are garbage once it is queued: handed back NOW, before the next build and
+       the swap - a small job (0.5 GiB) is killed at the limit. Never throws. #>
+    try { [Runtime.GCSettings]::LargeObjectHeapCompactionMode = [Runtime.GCLargeObjectHeapCompactionMode]::CompactOnce; [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect() } catch { }
+}
 function New-IuBuildContext {
     <# The build context: every archive file under the map's root + the group's context, the archive's Dockerfile replaced by
        the staged one (only its FROM digests moved - plus, from 0.2.18, the one revision LABEL line below), packed as .tar.gz
-       (System.Formats.Tar). -> the bytes.
+       (System.Formats.Tar). 1.2.5: STREAMED from the zip into a temporary file, one file at a time - never the whole archive in memory (an
+       install's job of 1 GiB ran out of memory here). -> the path of the packed file; the caller deletes it.
        VENDOR-ONLY-PART-1 (0.2.16): with -Req.VendorPath (a vendor part Get-IuVendorPart verified) its files are vendor/<name>
        under the map's root (the product's source root) - replacing any vendor/ the code archive carries, as the product's own
        updater unpacks it - so a context that holds vendor/ carries it into the image.
        HEARTBEAT-FIELDS v10 (0.2.18): with -Req.Revision (the label read from the running image's own config) the staged
        Dockerfile in the context ends with LABEL org.opencontainers.image.revision="<it>" (Add-IuRevisionLabel). #>
     param([Parameter(Mandatory)]$Req)
-    $files = Get-IuArchiveEntries -Path $Req.ArchivePath -Inner "$($Req.Inner)" -Root "$($Req.Root)" -Version "$($Req.Version)" -Mount "$(if ($Req.PSObject.Properties['Mount']) { $Req.Mount })"
-    if ("$($Req.VendorPath)") {
-        $vp = "$($Req.VendorPath)"
-        if ("$($Req.Context)".TrimEnd('/') -ne '.') { throw 'vendor/ is outside the build context - nothing built' }
-        # checked AGAIN right before it is unpacked: the SHA-256 and size its signed manifest names, then the entries
-        if (-not (Test-Path -LiteralPath $vp) -or (Get-FileHash -LiteralPath $vp -Algorithm SHA256).Hash.ToLowerInvariant() -cne "$($Req.VendorSha256)" -or (Get-Item -LiteralPath $vp).Length -ne [long]$Req.VendorSize) { throw 'the vendor part no longer matches its signed SHA-256 and size - nothing built' }
-        if (Get-IuVendorZipProblem -Path $vp) { throw 'the vendor part is not readable at build time - nothing built' }
-        $old = @($files.Keys | Where-Object { $_ -like 'vendor/*' })     # case-insensitive: vendor/ and Vendor/
-        foreach ($n in $old) { $files.Remove($n) }
-        if ($old.Count) { Write-IuLine "WARNING: the code archive of $($Req.Version) carries $($old.Count) file(s) under vendor/ - replaced by the signed vendor part" }
-        $vf = Read-IuVendorEntries -Path $vp
-        foreach ($n in @($vf.Keys)) { $files["vendor/$n"] = $vf[$n] }
-    }
     $prefix = if ($Req.Context -eq '.') { '' } else { "$($Req.Context)/" }
-    $ctx = [ordered]@{}
-    foreach ($n in @($files.Keys | Sort-Object)) { if ($n.StartsWith($prefix) -and $n -ne $Req.ArchiveDockerfile) { $ctx[$n.Substring($prefix.Length)] = $files[$n] } }
-    # 0.2.18: the staged Dockerfile + the running image's revision label (Add-IuRevisionLabel; none / invalid = unchanged)
-    $df = if ($Req.PSObject.Properties['Revision']) { Add-IuRevisionLabel -Dockerfile "$($Req.Dockerfile)" -Revision "$($Req.Revision)" } else { "$($Req.Dockerfile)" }
-    $ctx[$Req.DockerfilePath] = [Text.Encoding]::UTF8.GetBytes($df)
-    New-IuTarGz -Files $ctx
+    $a = Open-IuArchive -Path $Req.ArchivePath -Inner "$($Req.Inner)" -Root "$($Req.Root)" -Version "$($Req.Version)" -Mount "$(if ($Req.PSObject.Properties['Mount']) { $Req.Mount })" -Under $prefix
+    try {
+        $files = $a.Files
+        if ("$($Req.VendorPath)") {
+            $vp = "$($Req.VendorPath)"
+            if ("$($Req.Context)".TrimEnd('/') -ne '.') { throw 'vendor/ is outside the build context - nothing built' }
+            # checked AGAIN right before it is unpacked: the SHA-256 and size its signed manifest names, then the entries
+            if (-not (Test-Path -LiteralPath $vp) -or (Get-FileHash -LiteralPath $vp -Algorithm SHA256).Hash.ToLowerInvariant() -cne "$($Req.VendorSha256)" -or (Get-Item -LiteralPath $vp).Length -ne [long]$Req.VendorSize) { throw 'the vendor part no longer matches its signed SHA-256 and size - nothing built' }
+            if (Get-IuVendorZipProblem -Path $vp) { throw 'the vendor part is not readable at build time - nothing built' }
+            $old = @($files.Keys | Where-Object { $_ -like 'vendor/*' })     # case-insensitive: vendor/ and Vendor/
+            foreach ($n in $old) { $files.Remove($n) }
+            if ($old.Count) { Write-IuLine "WARNING: the code archive of $($Req.Version) carries $($old.Count) file(s) under vendor/ - replaced by the signed vendor part" }
+            [void](Read-IuVendorEntries -Path $vp)   # the byte count, before anything of it is packed
+            $vz = [IO.Compression.ZipFile]::OpenRead($vp); $a.Close.Insert(0, $vz)
+            foreach ($e in $vz.Entries) { $n = "$($e.FullName)".Replace('\', '/'); if (-not $n.EndsWith('/')) { $files["vendor/$n"] = $e } }
+        }
+        $ctx = [ordered]@{}
+        foreach ($n in @($files.Keys | Sort-Object)) { if ($n.StartsWith($prefix) -and $n -ne $Req.ArchiveDockerfile) { $ctx[$n.Substring($prefix.Length)] = $files[$n] } }
+        # 0.2.18: the staged Dockerfile + the running image's revision label (Add-IuRevisionLabel; none / invalid = unchanged)
+        $df = if ($Req.PSObject.Properties['Revision']) { Add-IuRevisionLabel -Dockerfile "$($Req.Dockerfile)" -Revision "$($Req.Revision)" } else { "$($Req.Dockerfile)" }
+        # 1.2.5: nothing but the Dockerfile to send, though it copies from the context = this job's own fault or a wrong map, never the image's
+        if (-not $ctx.Count -and $df -match '(?im)^\s*(COPY|ADD)\s+(?!--from=)') { $e = [Exception]::new("the build context of $($Req.ArchiveDockerfile) is empty (archive root '$($Req.Root)', context '$($Req.Context)') - nothing built"); throw $e }
+        $ctx[$Req.DockerfilePath] = [Text.Encoding]::UTF8.GetBytes($df)
+        New-IuTarGz -Files $ctx
+    } finally { foreach ($x in $a.Close) { $x.Dispose() } }
 }
 
 function New-IuTarGz {
-    <# name -> bytes packed as .tar.gz (System.Formats.Tar; fixed times, mode 0644 - a stable archive). #>
+    <# name -> bytes or an open zip entry, packed as .tar.gz into a temporary file (System.Formats.Tar; fixed times, mode 0644 - a stable
+       archive). 1.2.5: one file at a time (above 4 MB through a temporary file) and the packed file on disk, nothing of it kept in memory.
+       -> its path; the caller deletes it. #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Files)
     if (-not ('System.Formats.Tar.TarWriter' -as [type])) { throw 'this PowerShell has no System.Formats.Tar (PowerShell 7.4+ needed)' }
-    $ms = [IO.MemoryStream]::new()
-    $gz = [IO.Compression.GZipStream]::new($ms, [IO.Compression.CompressionLevel]::Optimal, $true)
-    $tw = [System.Formats.Tar.TarWriter]::new($gz, [System.Formats.Tar.TarEntryFormat]::Pax, $true)
+    $path = Join-Path ([IO.Path]::GetTempPath()) "iu-ctx-$([guid]::NewGuid().ToString('N')).tar.gz"
+    $out = $gz = $tw = $null; $ok = $false; $buf = [IO.MemoryStream]::new()
     try {
+        $out = [IO.File]::Create($path)
+        $gz = [IO.Compression.GZipStream]::new($out, [IO.Compression.CompressionLevel]::Optimal, $true)
+        $tw = [System.Formats.Tar.TarWriter]::new($gz, [System.Formats.Tar.TarEntryFormat]::Pax, $true)
         foreach ($n in @($Files.Keys)) {
-            $e = [System.Formats.Tar.PaxTarEntry]::new([System.Formats.Tar.TarEntryType]::RegularFile, $n); $e.Mode = [IO.UnixFileMode]420
-            $e.ModificationTime = [DateTimeOffset]::FromUnixTimeSeconds(1577836800); $e.DataStream = [IO.MemoryStream]::new([byte[]]$Files[$n]); $tw.WriteEntry($e)
+            $v = $Files[$n]; $d = $null
+            try {
+                if ($v -is [IO.Compression.ZipArchiveEntry]) {
+                    $d = if ($v.Length -gt 4MB) { New-IuTempStream } else { $buf.SetLength(0); $buf }   # one buffer, used again for every small file
+                    $s = $v.Open(); try { $s.CopyTo($d) } finally { $s.Dispose() }; $d.Position = 0
+                } else { $d = [IO.MemoryStream]::new([byte[]]$v) }
+                $e = [System.Formats.Tar.PaxTarEntry]::new([System.Formats.Tar.TarEntryType]::RegularFile, $n); $e.Mode = [IO.UnixFileMode]420
+                $e.ModificationTime = [DateTimeOffset]::FromUnixTimeSeconds(1577836800); $e.DataStream = $d; $tw.WriteEntry($e)
+            } finally { if ($d -and -not [object]::ReferenceEquals($d, $buf)) { $d.Dispose() } }
         }
-    } finally { $tw.Dispose(); $gz.Dispose() }
-    $ms.ToArray()
+        $ok = $true
+    } finally {
+        foreach ($x in $tw, $gz, $out, $buf) { if ($x) { $x.Dispose() } }
+        if (-not $ok) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    }
+    $path
 }
 
 function Invoke-IuAcrAnchorStart {
@@ -4631,23 +5086,25 @@ function Invoke-IuAcrAnchorStart {
     if (-not (Test-IuImageRefPlain "$($Req.Source)")) { throw 'the anchor source is not a plain image reference (whitespace / newline refused)' }
     foreach ($t in @($Req.Tags)) { if ("$t" -cnotmatch '^[a-z0-9][a-z0-9._/-]{0,200}:iuprev-[A-Za-z0-9._-]{1,120}\z') { throw 'an anchor tag is not plain' } }
     $ctx = [ordered]@{ 'Dockerfile' =[Text.Encoding]::UTF8.GetBytes("FROM $($Req.Source)`n") }
-    Invoke-IuAcrDockerRun -Bytes (New-IuTarGz -Files $ctx) -DockerfilePath 'Dockerfile' -ImageNames @($Req.Tags) -NoCache $false
+    Invoke-IuAcrDockerRun -File (New-IuTarGz -Files $ctx) -DockerfilePath 'Dockerfile' -ImageNames @($Req.Tags) -NoCache $false
 }
 
 function Invoke-IuAcrBuildStart {
     <# ONE build queued in the install's own registry (noCache on an osRefresh). Does NOT wait. -> run id #>
     param([Parameter(Mandatory)]$Req)
-    Invoke-IuAcrDockerRun -Bytes (New-IuBuildContext -Req $Req) -DockerfilePath $Req.DockerfilePath -ImageNames @("$($Req.Repo):$($Req.Tag)") -NoCache ([bool]$Req.NoCache)
+    Invoke-IuAcrDockerRun -File (New-IuBuildContext -Req $Req) -DockerfilePath $Req.DockerfilePath -ImageNames @("$($Req.Repo):$($Req.Tag)") -NoCache ([bool]$Req.NoCache)
 }
 
 function Invoke-IuAcrDockerRun {
     <# The context uploaded (listBuildSourceUploadUrl + a PUT to its SAS, no bearer), then scheduleRun (DockerBuildRequest,
-       Linux/amd64, push on). -> run id #>
-    param([Parameter(Mandatory)][byte[]]$Bytes, [Parameter(Mandatory)][string]$DockerfilePath, [Parameter(Mandatory)][string[]]$ImageNames, [bool]$NoCache)
-    $regId = Get-IuRegistryId
-    $slot = Invoke-IuArmCall POST "https://management.azure.com$regId/listBuildSourceUploadUrl?api-version=$($script:IuAcrTasksApi)" @{}
-    if (-not "$($slot.uploadUrl)") { throw 'the registry gave no upload URL' }
-    $up = & $script:IuBlobPut "$($slot.uploadUrl)" $Bytes
+       Linux/amd64, push on). 1.2.5: -File = the packed context on disk, streamed up and deleted here in every case. -> run id #>
+    param([Parameter(Mandatory)][string]$File, [Parameter(Mandatory)][string]$DockerfilePath, [Parameter(Mandatory)][string[]]$ImageNames, [bool]$NoCache)
+    try {
+        $regId = Get-IuRegistryId
+        $slot = Invoke-IuArmCall POST "https://management.azure.com$regId/listBuildSourceUploadUrl?api-version=$($script:IuAcrTasksApi)" @{}
+        if (-not "$($slot.uploadUrl)") { throw 'the registry gave no upload URL' }
+        $up = & $script:IuBlobPut "$($slot.uploadUrl)" $File
+    } finally { Remove-Item -LiteralPath $File -Force -ErrorAction SilentlyContinue }
     if ([int]$up -lt 200 -or [int]$up -ge 300) { throw "the build context upload answered HTTP $up" }
     $body = [ordered]@{ type = 'DockerBuildRequest'; isPushEnabled = $true; noCache = $NoCache; dockerFilePath = $DockerfilePath; imageNames = @($ImageNames)
         sourceLocation = "$($slot.relativePath)"; platform = [ordered]@{ os = 'Linux'; architecture = 'amd64' }; timeout = 5400 }
@@ -4680,6 +5137,7 @@ function Invoke-IuRest([string]$Method, [string]$Uri, $Body, [hashtable]$Headers
 }
 $script:IuNow = { [datetime]::UtcNow }
 $script:IuSleep = { param($Seconds) Start-Sleep -Seconds $Seconds }
+$script:IuRandom = { param($Max) Get-Random -Minimum 0 -Maximum ([int]$Max + 1) }   # 1.2.4: a whole number 0..Max
 $script:IuBeforeSwap = { param($C) }   # a test seam only
 $script:IuArm = { param($Method, $Uri, $Body) Invoke-IuRest $Method $Uri $Body @{ Authorization = "Bearer $(Get-IuMiToken 'https://management.azure.com/')" } }
 $script:IuKeyVaultGet = {
@@ -4698,13 +5156,13 @@ $script:IuReportPost = { param($Path, $Body, $Key)
         -ContentType 'application/json; charset=utf-8' -SkipHttpErrorCheck -MaximumRedirection 0 -TimeoutSec $script:IuReportTimeoutSec
     @{ Status = [int]$r.StatusCode } }
 $script:IuVerifySet = { param($Envelope) ConvertFrom-IuBaseSetEnvelope -Envelope $Envelope }
-# SELF-UPDATE IS A STUB: Invardia's signed tool release "invardia-image-update" does not exist yet. Until it does, a pinned
-# version other than this one is only WARNED (the run goes on with this version); nothing is downloaded, built or
-# re-pointed. When it exists, its write is Set-IuSelfImage (the template image only - the job's secrets survive).
+# the map names another tool version: one line, nothing is downloaded, built or re-pointed. The product's release brings a new
+# tool; Set-IuSelfImage is kept for Invardia's own tool release (the template image only - the job's secrets survive).
 $script:IuSelfUpdate = { param($Version) Write-IuLine "self-update to the pinned tool is not possible yet: Invardia's signed tool release does not exist" }
 $script:IuStepHook = { param($Step, $Detail, $Sequence, $SetId) if ($script:IuCfg.StepHook -and (Test-Path -LiteralPath $script:IuCfg.StepHook)) { & $script:IuCfg.StepHook -Step $Step -Detail $Detail -Sequence $Sequence -SetId $SetId | Out-Null } }
-$script:IuBlobPut = { param($Url, $Bytes) (Invoke-IuRest PUT $Url $Bytes @{ 'x-ms-blob-type' = 'BlockBlob' }).Status }   # the build-source SAS upload (a blob, not ARM)
-$script:IuBuildStart = { param($Req) Invoke-IuAcrBuildStart -Req $Req }
+# the build-source SAS upload (a blob, not ARM): the FILE streamed up (1.2.5), never a redirect, no bearer
+$script:IuBlobPut = { param($Url, $File) [int](Invoke-WebRequest -Method PUT -Uri $Url -InFile $File -Headers @{ 'x-ms-blob-type' = 'BlockBlob' } -SkipHttpErrorCheck -TimeoutSec 120 -MaximumRedirection 0).StatusCode }
+$script:IuBuildStart = { param($Req) try { Invoke-IuAcrBuildStart -Req $Req } finally { Clear-IuMemory } }
 $script:IuAnchorStart = { param($Req) Invoke-IuAcrAnchorStart -Req $Req }
 $script:IuPurgeStart = { param($Req) Invoke-IuAcrTaskRun -Yaml (New-IuPurgeYaml $Req) }
 $script:IuStepDone = { param($JobRow, $Execution) (Get-IuTagValue -Tags $JobRow.Tags -Key 'proofStep' -NewName $script:IuTag.ProofStep) -eq "$($Execution.name)" }
@@ -4718,8 +5176,8 @@ $script:IuSelfDigest = { "$env:IU_IMAGE_DIGEST" }
 # an ACR run's log (round 3, F4): the run id -> its text ('' = not read); the blob GET is anonymous (the SAS link only)
 $script:IuBuildLog = { param($RunId) Get-IuBuildLog -RunId $RunId }
 $script:IuBuildLogHttp = { param($Url) Read-IuTail -Url $Url -MaxBytes 262144 }   # streamed: only the last 256 KB are held (round 4)
-# anonymous mcr, one GET (a seam): the URL -> the answer's RAW BYTES (a failed read THROWS; redirects followed - anonymous,
-# and .NET never follows https -> http; at most $script:IuHttpMaxBytes buffered, more = a failed read)
+# anonymous mcr, one GET (a seam): the URL -> the answer's RAW BYTES (a failed read THROWS; https only, every answer is
+# checked against its digest by the caller; at most $script:IuHttpMaxBytes buffered, more = a failed read)
 $script:IuMcrHttp = {
     param($Uri, $Accept)
     $h = [System.Net.Http.HttpClientHandler]::new()
@@ -4882,10 +5340,11 @@ $script:IuImageInfo = {
     @{ Digest = $top.Digest; Layers = $ld; DiffIds = $ids; Why = ''; Revision = (Get-IuRevisionLabel $cfg); Created = $(if (& $has $cfg 'created') { "$($cfg.created)" } else { '' }) }
 }
 $script:IuArchiveHttp = {
-    # one GET of the archive into -OutFile -> @{ Status; Headers }
+    # one GET of the archive into -OutFile -> @{ Status; Headers }. 1.2.5: streamed to the file (-PassThru kept the whole zip in memory twice)
     param($Uri, $Headers, $OutFile)
-    $r = Invoke-WebRequest -Uri $Uri -Headers $Headers -OutFile $OutFile -PassThru -SkipHttpErrorCheck -TimeoutSec 600 -MaximumRedirection 0   # the install key never follows a redirect
-    @{ Status = [int]$r.StatusCode; Headers = $r.Headers }
+    $iuSt = 0; $iuHd = $null
+    Invoke-RestMethod -Uri $Uri -Headers $Headers -OutFile $OutFile -StatusCodeVariable iuSt -ResponseHeadersVariable iuHd -SkipHttpErrorCheck -TimeoutSec 600 -MaximumRedirection 0   # the install key never follows a redirect
+    @{ Status = [int]$iuSt; Headers = $iuHd }
 }
 $script:IuArchiveDownload = { param($Version, $OutFile) Save-IuArchive -Version $Version -OutFile $OutFile }
 # the signed vendor part of a code version (VENDOR-ONLY-PART-1, 0.2.16) - over $script:IuInvardia + $script:IuArchiveHttp
@@ -4916,7 +5375,7 @@ $script:IuArchive = {
     $sha = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
     # 0.2.21 (review B B2): the archive's own map is found by its name BEFORE the channel's mount; the Dockerfiles get the mount
     # in front (the map's dockerfile paths name the mounted tree)
-    $e = Get-IuArchiveEntries -Path $f -Inner "$($script:IuCfg.Map.archive.inner)" -Root "$($script:IuCfg.Map.archive.root)" -Version $Version
+    $e = Get-IuArchiveEntries -Path $f -Inner "$($script:IuCfg.Map.archive.inner)" -Root "$($script:IuCfg.Map.archive.root)" -Version $Version -Match '^invardia-image-map\.json$|(^|/)(Dockerfile[^/]*|[^/]+\.dockerfile)$'   # 1.2.5: only what the plan reads
     $mnt = Get-IuArchiveMount; $pre = if ($mnt) { "$mnt/" } else { '' }
     $files = @{}; foreach ($n in $e.Keys) {
         if ($n -eq 'invardia-image-map.json') { $files[$n] = [Text.Encoding]::UTF8.GetString($e[$n]) }
@@ -4931,13 +5390,16 @@ function Initialize-IuConfig {
     # other value send nothing - a typo or a missing value never sends against the customer's choice
     $rep = "$env:IU_REPORT".Trim()
     $script:IuReportOn = $rep -eq 'on'
-    if (-not $rep) { Write-IuLine 'IU_REPORT is not set - no status report is sent to Invardia until the product sets it on' }
+    # 1.2.5: IU_REPORT_HOOK (the product's own script) reads the customer's setting at EVERY run (Read-IuReportHook, at the run's start) and
+    # then decides alone - until it said on, nothing is sent, whatever IU_REPORT says
+    if ("$env:IU_REPORT_HOOK".Trim()) { $script:IuReportOn = $false }
+    elseif (-not $rep) { Write-IuLine 'IU_REPORT is not set - no status report is sent to Invardia until the product sets it on' }
     elseif ($rep -notin 'on', 'off') { Write-IuLine 'IU_REPORT is neither on nor off - no status report is sent to Invardia' }
     $mapJson = if ("$env:IU_IMAGE_MAP") { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("$env:IU_IMAGE_MAP")) } else { throw 'IU_IMAGE_MAP is not set' }
     $script:IuCfg = [pscustomobject]@{
         Map = (ConvertFrom-IuImageMap -Json $mapJson); Product = ''; Channel = $(if ($env:IU_CHANNEL) { $env:IU_CHANNEL } else { 'pro' }); Stage = "$env:IU_STAGE"
         Subscription = "$env:IU_SUBSCRIPTION"; ResourceGroup = "$env:IU_RESOURCE_GROUP"; SelfJob = "$env:IU_SELF_JOB"; ClientId = "$env:IU_CLIENT_ID"
-        Registry = "$env:IU_REGISTRY"; AgentPool = "$env:IU_ACR_AGENT_POOL"; ArchiveHook = "$env:IU_ARCHIVE_HOOK"; StepHook = "$env:IU_STEP_HOOK"
+        Registry = "$env:IU_REGISTRY"; AgentPool = "$env:IU_ACR_AGENT_POOL"; ArchiveHook = "$env:IU_ARCHIVE_HOOK"; StepHook = "$env:IU_STEP_HOOK"; ReportHook = "$env:IU_REPORT_HOOK".Trim()
         InstallKey = "$env:IU_INSTALL_KEY"; InstallKeySecret = "$env:IU_INSTALL_KEY_SECRET"; InvardiaUrl = $(if ($env:IU_INVARDIA_URL) { $env:IU_INVARDIA_URL } else { 'https://invardia.com' })
         RunBudgetMinutes = 40; BuildWaitMinutes = 10; HardStopMinutes = $(if ("$env:IU_HARD_STOP_MINUTES" -match '^\d+$') { [int]$env:IU_HARD_STOP_MINUTES } else { 55 })
     }
@@ -4958,8 +5420,8 @@ function Initialize-IuConfig {
     if ($script:IuCfg.Stage -notin $script:IuStages) { throw "IU_STAGE must be one of $($script:IuStages -join ', ') (the install's ring)" }
     if ($script:IuCfg.Channel -notin 'pro', 'community') { throw 'IU_CHANNEL must be pro or community' }
     if ($script:IuCfg.HardStopMinutes -le $script:IuCfg.RunBudgetMinutes) { throw 'IU_HARD_STOP_MINUTES must be above the run budget (40)' }
-    # the install key only ever goes to Invardia: IU_INVARDIA_URL is https://invardia.com (another host only through the
-    # test switch $script:IuAllowOtherInvardiaUrl, which nothing in production sets - never an environment variable)
+    # the install key only ever goes to Invardia: IU_INVARDIA_URL is https://invardia.com, anything else
+    # is refused
     if ($script:IuCfg.InvardiaUrl.TrimEnd('/') -cne $script:IuInvardiaUrl -and -not $script:IuAllowOtherInvardiaUrl) { throw "IU_INVARDIA_URL must be $($script:IuInvardiaUrl)" }
     $script:IuCfg.InvardiaUrl = $script:IuCfg.InvardiaUrl.TrimEnd('/')
 }
@@ -4998,17 +5460,50 @@ public static class InvardiaIuHardStop2 {
 
 function New-IuFailPatch {
     <# PURE. The hard stop's best-effort write: an ARM tag MERGE on the job itself (Microsoft.Resources/tags/default,
-       operation Merge - only these two tags change) saying result = failed. -> @{ Uri; Body } #>
-    param([Parameter(Mandatory)][string]$Why)
+       operation Merge - only these two tags change) saying result = retry (1.2.5: the next run goes on where this one was). -> @{ Uri; Body } #>
+    param([Parameter(Mandatory)][string]$Why, [hashtable]$Tags = @{})
     $c = $script:IuCfg
+    $ft = if (Test-IuReasonKept -Tags $Tags) { @{ $script:IuTag.Result = 'failed' } } else { @{ $script:IuTag.Result = 'retry'; $script:IuTag.Error = (Format-IuHbText $Why) } }
     @{ Uri = "https://management.azure.com/subscriptions/$($c.Subscription)/resourceGroups/$($c.ResourceGroup)/providers/Microsoft.App/jobs/$($c.SelfJob)/providers/Microsoft.Resources/tags/default?api-version=2021-04-01"
-        Body = (@{ operation = 'Merge'; properties = @{ tags = @{ $script:IuTag.Result = 'failed'; $script:IuTag.Error = (Format-IuHbText $Why) } } } | ConvertTo-Json -Depth 5 -Compress) }
+        Body = (@{ operation = 'Merge'; properties = @{ tags = $ft } } | ConvertTo-Json -Depth 5 -Compress) }
 }
 
 function Write-IuFailedBestEffort {
     <# An init failure / any failure outside Invoke-IuRun: result = failed on the job, best effort (never throws). #>
-    param([string]$Why)
-    try { if ($script:IuCfg -and $script:IuIdsChecked) { Write-IuState @{ $script:IuTag.Result = 'failed'; $script:IuTag.Error = (Format-IuHbText $Why) } } } catch { }
+    param([string]$Why, [string]$Result = 'failed')
+    if (Test-IuMemoryText $Why) { $Why = "$($script:IuMemoryReason): the run stopped (tried again by the next run)"; $Result = 'retry' }   # 1.2.5
+    try { if ($script:IuCfg -and $script:IuIdsChecked) {
+            if (Test-IuReasonKept -Tags $(try { (Read-IuState).Tags } catch { @{} })) { Write-IuState @{ $script:IuTag.Result = 'failed' } }   # a group's own reason stays
+            else { Write-IuState @{ $script:IuTag.Result = $Result; $script:IuTag.Error = (Format-IuHbText $Why) } } } } catch { }
+}
+
+function Read-IuReportHook {
+    <# 1.2.5. THE CUSTOMER'S OWN SWITCH, read at this run: the product's script -Path (IU_REPORT_HOOK) is run with no arguments and must
+       answer exactly ONE value, the word on. -> $true only then. off, nothing, anything else, more than one value, an error, a missing
+       script or no answer within $script:IuReportHookSec = $false: nothing is sent in this run. Never throws, never stops the update. #>
+    param([Parameter(Mandatory)][string]$Path)
+    $ps = $null
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { Write-IuLine 'the report hook (IU_REPORT_HOOK) is not there - no status report in this run'; return $false }
+        $ps = [powershell]::Create(); [void]$ps.AddCommand((Resolve-Path -LiteralPath $Path).ProviderPath)
+        $h = $ps.BeginInvoke()
+        if (-not $h.AsyncWaitHandle.WaitOne([int]($script:IuReportHookSec * 1000))) { [void]$ps.BeginStop($null, $null); $ps = $null; Write-IuLine "the report hook gave no answer within $($script:IuReportHookSec) s - no status report in this run"; return $false }
+        $o = @($ps.EndInvoke($h) | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        if ($ps.HadErrors) { Write-IuLine 'the customer''s report setting could not be read (the report hook failed) - no status report in this run'; return $false }
+        if ($o.Count -eq 1 -and $o[0] -eq 'on') { return $true }
+        Write-IuLine $(if ($o.Count -eq 1 -and $o[0] -eq 'off') { 'the customer has switched the reports off - no status report in this run' } else { 'the report hook answered neither on nor off - no status report in this run' })
+        $false
+    } catch { Write-IuLine 'the customer''s report setting could not be read (the report hook failed) - no status report in this run'; $false } finally { if ($ps) { $ps.Dispose() } }
+}
+
+function Get-IuStartJitter {
+    <# 1.2.4. How many seconds a normal run waits at its start: a random whole number from 0 to -Setting (IU_START_JITTER_SEC; 0 = no
+       wait, at most $script:IuJitterMaxSec); not set or anything else = $script:IuJitterDefaultSec. #>
+    param([AllowEmptyString()][string]$Setting = '')
+    $max = $script:IuJitterDefaultSec
+    if ("$Setting".Trim() -match '^\d{1,3}\z' -and [int]"$Setting".Trim() -le $script:IuJitterMaxSec) { $max = [int]"$Setting".Trim() }
+    if ($max -le 0) { return 0 }
+    [math]::Min($max, [math]::Max(0, [int](& $script:IuRandom $max)))
 }
 
 $script:IuInit = { Initialize-IuConfig }   # the environment read (a test seam)
@@ -5026,11 +5521,21 @@ function Invoke-IuEntry {
     }
     try {
         & $script:IuInit
+        # 1.2.4: THE RANDOM START spreads the installs' calls. HERE, before anything is called (no token, no ARM, no
+        # Invardia): (1) the check for an earlier run and every state read come after it, so nothing read before the wait is used after
+        # it; two runs are ordered by the start times Azure recorded, which a wait does not change; (2) the swap clock and every proof
+        # time are taken later, from the clock, and only OTHER jobs' executions are judged by them; (3) the hard stop and the proof's
+        # budget are shortened by the wait (rounded up to a minute), so the process ends no later than before - the job's replica
+        # timeout and the "hard stop + 10 min" rule hold - and the time between budget and hard stop stays the same. Never
+        # for -Library (it returns before this) or -ResetFailed (above)
+        $wait = Get-IuStartJitter -Setting "$env:IU_START_JITTER_SEC"; $waitMin = [int][math]::Ceiling($wait / 60.0)
+        if ($wait -gt 0) { Write-IuLine "random start: this run waits $wait s before its first call"; & $script:IuSleep $wait; $script:IuCfg.RunBudgetMinutes -= $waitMin }
         $fp = $null
-        try { $fp = New-IuFailPatch -Why 'the run hit the hard stop'; $fp.Token = Get-IuMiToken 'https://management.azure.com/' } catch { $fp = $null }
-        $script:IuStop = Start-IuHardStop -Minutes $script:IuCfg.HardStopMinutes -FailPatch $fp
+        try { $fp = New-IuFailPatch -Why 'the run hit the hard stop' -Tags $(try { (Read-IuState).Tags } catch { @{} }); $fp.Token = Get-IuMiToken 'https://management.azure.com/' } catch { $fp = $null }
+        $script:IuStop = Start-IuHardStop -Minutes ($script:IuCfg.HardStopMinutes - $waitMin) -FailPatch $fp
         Write-IuLine "Invardia shared image update $($script:IuVersion) ($($script:IuCfg.Channel), $($script:IuCfg.Stage))"
         $script:IuInRun = $true
+        if ($script:IuCfg.PSObject.Properties['ReportHook'] -and $script:IuCfg.ReportHook) { $script:IuReportOn = Read-IuReportHook -Path $script:IuCfg.ReportHook }   # 1.2.5
         # the state this run starts from: a change report goes only when the run moves it (never one for a state Invardia has)
         if ($script:IuReportOn) { try { $script:IuReportLast = Get-IuReportFingerprint -Tags (Read-IuState).Tags } catch { $script:IuReportLast = '' } }
         $r = Invoke-IuRun
@@ -5042,14 +5547,12 @@ function Invoke-IuEntry {
     } catch {
         $m = (("$($_.Exception.Message)") -split "`n")[0]
         Write-IuLine "FAILED: $m"
-        Write-IuFailedBestEffort -Why $m
+        Write-IuFailedBestEffort -Why $m -Result $(if (Test-IuTransientError $_.Exception) { 'retry' } else { 'failed' })
         if ($script:IuReportOn -and $script:IuInRun) { [void](Send-IuReport -Reason 'run') }   # the failure is reported too (best effort)
         return 1
     } finally { $script:IuInRun = $false; $script:IuReportKey = '' }
 }
 
 if ($Library) { return }
-# A-L6 (0.2.6): Set-StrictMode -Version 3.0 is NOT used - the suite run under it failed 108 of 128 (optional map / set fields
-# such as archive are read as absent properties by design), so strict mode would break a live run. Revisit with explicit
-# property checks first.
+# A-L6 (0.2.6): no Set-StrictMode here: optional map / set fields are read as absent properties by design.
 exit ([int]@(Invoke-IuEntry -ResetFailed $ResetFailed)[-1])

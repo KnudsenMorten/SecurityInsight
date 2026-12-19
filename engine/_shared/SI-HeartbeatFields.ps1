@@ -624,6 +624,14 @@ $script:SIHeartbeatFields = @{
     # active-revision count on any one of them (1 = good); apps = the apps read. A read that fails leaves the key out (never a
     # made-up value). >>> THE SWITCH: UpdateSendRevisions -- ON (Invardia has the key). $false = left out.
     UpdateRevisionsField = 'revisions'
+    # #1722 (Invardia 2026-12-19; its contract heartbeatstate.ts Update.hold = true / false, Update.lastResultReason = plain text of at
+    # most 200 characters, each SOFT): are this install's updates held, and by what -- the LAST two keys. The reason starts with one
+    # of three fixed beginnings, so Invardia can tell them apart (Get-SIHeartbeatUpdateHold). Not read = left out, never false. The
+    # updates switch is NO hold but the customer's own choice: hold false, with its reason.
+    # >>> THE SWITCH: UpdateSendHold. $false = never sent.
+    UpdateHoldFields     = @('hold', 'lastResultReason')
+    UpdateHoldReasons    = @('held by the customer''s block: ', 'updates switched off: ', 'held release: ')
+    UpdateSendHold       = $true
     UpdateSendRevisions  = $true
     # #1424 (framework IMAGE-PRUNE CONTRACT point 5; Invardia's core block Update.imagePrune, SOFT: a bad value drops this key
     # alone): the last update's clean-up of old images -- { done, deleted, atUtc, version, repos[<= 20] { repo, before, kept,
@@ -1068,7 +1076,10 @@ function Test-SIHeartbeatField {
             if ($isObj) { foreach ($iu in @($c.UpdateImageUpdateFields)) { if ($Value.PSObject.Properties[$iu]) { $upNames += $iu } } }
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateImagePruneField]) { $upNames += $c.UpdateImagePruneField }
             if ($isObj -and $Value.PSObject.Properties[$c.UpdateRevisionsField]) { $upNames += $c.UpdateRevisionsField }
+            if ($isObj) { foreach ($hf in @($c.UpdateHoldFields)) { if ($Value.PSObject.Properties[$hf]) { $upNames += $hf } } }
             $w = & $exact $Value $upNames 'Update'; if ($w) { return $w }
+            if ($Value.PSObject.Properties['hold'] -and -not ($Value.hold -is [bool])) { return 'Update.hold is not true / false' }
+            if ($Value.PSObject.Properties['lastResultReason'] -and -not ($Value.lastResultReason -is [string] -and $Value.lastResultReason -cmatch '^[^\x00-\x1f<>]{1,200}$')) { return 'Update.lastResultReason is not plain text of at most 200 characters' }
             # 3.1.94: what the shared image update did -- Invardia's closed lists and limits, per key
             if ($Value.PSObject.Properties['imageUpdatePhase'] -and -not (& $inList $Value.imageUpdatePhase $c.UpdateImageUpdatePhases $false)) { return ("Update.imageUpdatePhase '{0}' is not in the list" -f $Value.imageUpdatePhase) }
             if ($Value.PSObject.Properties['imageUpdateResult'] -and -not (& $inList $Value.imageUpdateResult $c.UpdateImageUpdateResults $false)) { return ("Update.imageUpdateResult '{0}' is not in the list" -f $Value.imageUpdateResult) }
@@ -1499,6 +1510,9 @@ IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
 -- #1548 WEBAPP-ONDEMAND-1: the web app's 24 x 7 setting (Sizing.webAppAlwaysOn, read live on every heartbeat)
 IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
     INSERT @r (K, Name, Txt) SELECT N'setting', Name, LEFT(ValueJson, 200) FROM cfg.Setting WHERE Name = N'WebAppAlwaysOn' AND Scope = N'solution';
+-- #1722: the customer's updates switch (Update.hold)
+IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
+    INSERT @r (K, Name, Txt) SELECT N'setting', Name, LEFT(ValueJson, 200) FROM cfg.Setting WHERE Name = N'SI_InvardiaUpdate_Enabled' AND Scope = N'solution';
 IF OBJECT_ID(N'cfg.ExemptionMail') IS NOT NULL
     INSERT @r (K, Name, T1, N1, Txt, T2)
     SELECT N'mail', N'ExemptionMail', (SELECT MAX(SentAt) FROM cfg.ExemptionMail), (SELECT COUNT_BIG(*) FROM cfg.ExemptionMail WHERE SentAt IS NULL),
@@ -2499,7 +2513,10 @@ function ConvertFrom-SIHeartbeatArmJob {
     $cron = ''; try { if ($cfg.scheduleTriggerConfig.cronExpression) { $cron = [string]$cfg.scheduleTriggerConfig.cronExpression } } catch { }
     # #732: when the job was last changed (ARM systemData) -- since when a trigger it has now holds
     $mod = $null; try { if ($Job.PSObject.Properties['systemData'] -and $Job.systemData -and $Job.systemData.PSObject.Properties['lastModifiedAt']) { $mod = $Job.systemData.lastModifiedAt } } catch { }
-    [pscustomobject]@{ Name = [string]$Job.name; Key = (ConvertTo-SIHeartbeatJobName $Job.name); Modified = $mod
+    # #1722: the updater's own two variables that hold its updates (no other job's, no other variable) -- never on the wire as they are
+    $hv = @{}
+    if ((ConvertTo-SIHeartbeatJobName $Job.name) -eq 'updater') { try { foreach ($ev in @(@($p.template.containers)[0].env)) { if ($ev -and "$($ev.name)" -cin 'SI_UPDATER_BLOCK', 'SI_INVARDIA_UPDATE_ENABLED') { $hv["$($ev.name)"] = "$($ev.value)".Trim() } } } catch { $hv = @{} } }
+    [pscustomobject]@{ Name = [string]$Job.name; Key = (ConvertTo-SIHeartbeatJobName $Job.name); Modified = $mod; HoldVars = $hv
         Cpu = $(if ($res -and $res.PSObject.Properties['cpu']) { ConvertTo-SIHeartbeatNumber $res.cpu } else { $null }); MemoryGi = $mem; TimeoutHours = $to
         Cron = $cron; Trigger = $(if ($cfg -and $cfg.PSObject.Properties['triggerType']) { [string]$cfg.triggerType } else { '' }); ReplicaTimeoutSec = $toSec }
 }
@@ -2988,14 +3005,15 @@ function Add-SIHeartbeatDatabaseLoad {
 function Get-SIHeartbeatPausedIndexSql {
     <# 3.1.85 ONE catalog read of the resumable index builds (ONE result set): T 'schema.table', I the index, S PAUSED / RUNNING,
        P percent done, SinceUtc (UTC: a paused one since its last pause, a running one since it started), Over (1 = a RUNNING build
-       never paused, running longer than DatabasePausedRunningMinutes). Where the view does not exist: no rows. Read only. #>
+       never paused, running longer than DatabasePausedRunningMinutes). Where the view does not exist: no rows. Read only.
+       (OVER is a reserved word of T-SQL: the column is always written [Over].) #>
     $m = [int]$script:SIHeartbeatFields.DatabasePausedRunningMinutes
 @"
 SET NOCOUNT ON;
-DECLARE @b TABLE (T nvarchar(300) NOT NULL, I nvarchar(300) NOT NULL, S nvarchar(60) NOT NULL, P float NOT NULL, SinceUtc datetime2(0) NULL, Over int NOT NULL);
+DECLARE @b TABLE (T nvarchar(300) NOT NULL, I nvarchar(300) NOT NULL, S nvarchar(60) NOT NULL, P float NOT NULL, SinceUtc datetime2(0) NULL, [Over] int NOT NULL);
 IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
-  INSERT @b (T, I, S, P, SinceUtc, Over) EXEC (N'SELECT OBJECT_SCHEMA_NAME(r.object_id) COLLATE DATABASE_DEFAULT + N''.'' + OBJECT_NAME(r.object_id) COLLATE DATABASE_DEFAULT, r.name COLLATE DATABASE_DEFAULT, r.state_desc COLLATE DATABASE_DEFAULT, CONVERT(float, ISNULL(r.percent_complete, 0)), DATEADD(MINUTE, DATEDIFF(MINUTE, SYSDATETIME(), SYSUTCDATETIME()), CASE WHEN r.state_desc = N''PAUSED'' THEN ISNULL(r.last_pause_time, r.start_time) ELSE r.start_time END), CASE WHEN r.state_desc = N''RUNNING'' AND r.last_pause_time IS NULL AND DATEDIFF(MINUTE, r.start_time, SYSDATETIME()) > $m THEN 1 ELSE 0 END FROM sys.index_resumable_operations AS r WHERE OBJECT_SCHEMA_NAME(r.object_id) IS NOT NULL');
-SELECT T, I, S, P, SinceUtc, Over FROM @b;
+  INSERT @b (T, I, S, P, SinceUtc, [Over]) EXEC (N'SELECT OBJECT_SCHEMA_NAME(r.object_id) COLLATE DATABASE_DEFAULT + N''.'' + OBJECT_NAME(r.object_id) COLLATE DATABASE_DEFAULT, r.name COLLATE DATABASE_DEFAULT, r.state_desc COLLATE DATABASE_DEFAULT, CONVERT(float, ISNULL(r.percent_complete, 0)), DATEADD(MINUTE, DATEDIFF(MINUTE, SYSDATETIME(), SYSUTCDATETIME()), CASE WHEN r.state_desc = N''PAUSED'' THEN ISNULL(r.last_pause_time, r.start_time) ELSE r.start_time END), CASE WHEN r.state_desc = N''RUNNING'' AND r.last_pause_time IS NULL AND DATEDIFF(MINUTE, r.start_time, SYSDATETIME()) > $m THEN 1 ELSE 0 END FROM sys.index_resumable_operations AS r WHERE OBJECT_SCHEMA_NAME(r.object_id) IS NOT NULL');
+SELECT T, I, S, P, SinceUtc, [Over] FROM @b;
 "@
 }
 
@@ -3220,7 +3238,7 @@ function ConvertTo-SIHeartbeatImageUpdate {
     $er = & $txt (& $tag 'invardia-iu-error'); if ($er) { $o.imageUpdateError = $er }
     $tv = & $tag 'invardia-iu-tool'; if ($tv -cmatch '^\d+\.\d+\.\d+$') { $o.imageUpdateTool = $tv }
     $us = if ($t.PSObject.Properties['invardia-iu-updstale'] -and $t.'invardia-iu-updstale' -is [datetime]) { $t.'invardia-iu-updstale'.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { & $tag 'invardia-iu-updstale' }; if ($us) { $us = 'updater marker stale since {0}, ignored' -f $us }
-    $wa = & $txt (@((& $tag 'invardia-iu-warning'), (& $tag 'invardia-iu-stuck'), $us, (& $tag 'invardia-iu-poolwarn'), (& $tag 'invardia-iu-rbwarn'), (& $tag 'invardia-iu-basewarn'), (& $tag 'invardia-iu-prunewarn') | Where-Object { $_ }) -join ' | '); if ($wa) { $o.imageUpdateWarning = $wa }
+    $wa = & $txt (@((& $tag 'invardia-iu-warning'), (& $tag 'invardia-iu-stuck'), $us, (& $tag 'invardia-iu-poolwarn'), (& $tag 'invardia-iu-rbwarn'), (& $tag 'invardia-iu-basewarn'), (& $tag 'invardia-iu-prunewarn'), (& $tag 'invardia-iu-selfwarn') | Where-Object { $_ }) -join ' | '); if ($wa) { $o.imageUpdateWarning = $wa }
     if (-not $o.Count) { return $null }
     [pscustomobject]$o
 }
@@ -3392,6 +3410,41 @@ function Add-SIHeartbeatUpdateRevisions {
     foreach ($pp in @($Update.PSObject.Properties)) { if ($pp.Name -ne $script:SIHeartbeatFields.UpdateRevisionsField) { $o[$pp.Name] = $pp.Value } }
     $o[$script:SIHeartbeatFields.UpdateRevisionsField] = $Revisions
     [pscustomobject]$o
+}
+
+function Get-SIHeartbeatUpdateHold {
+    <#
+        PURE. #1722: are this install's updates held, and by what? @{ hold; lastResultReason } -- in this order the first that holds:
+          * the customer's block on the updater job (SI_UPDATER_BLOCK names engine-image: the images come from the customer's own
+            pipeline)  -> "held by the customer's block: ..." (no release at all, a security release neither);
+          * the last release the updater found is on hold (a manual step, a minimum version, ...) -> "held release: ...";
+          * the updates switch is off (SI_InvardiaUpdate_Enabled, the Settings page first, else the job's variable)
+            -> hold FALSE with "updates switched off: ..." (and whether a security release is installed all the same).
+        None = hold false, no reason. -Updater: ConvertFrom-SIHeartbeatArmJob of the updater job; $null (the jobs were not read) or
+        no settings rows = $null: never a "not held" that was not read.
+    #>
+    param([AllowNull()][object[]]$Rows, [AllowNull()]$Updater)
+    if ($null -eq $Rows -or $null -eq $Updater -or -not $Updater.PSObject.Properties['HoldVars']) { return $null }
+    $b = @($script:SIHeartbeatFields.UpdateHoldReasons)
+    $txt = { param($t) $s = ([regex]::Replace("$t", '[\p{C}\p{Zl}\p{Zp}<>]+', ' ') -replace '\s+', ' ' -replace '(?i)\bdied\b', 'ended').Trim(); if ($s.Length -gt 200) { $s.Substring(0, 197).Trim() + '...' } else { $s } }   # (Invardia reads the word "died" in this key in a special way)
+    $held = { param($t) [pscustomobject][ordered]@{ hold = $true; lastResultReason = (& $txt $t) } }
+    $blk = @("$($Updater.HoldVars['SI_UPDATER_BLOCK'])" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($blk -contains 'engine-image') { return (& $held ($b[0] + 'engine-image (SI_UPDATER_BLOCK) -- the images come from the customer''s own pipeline, no release is installed here, a security release neither')) }
+    # the updates switch: the Settings page first, else the job's variable
+    $set = @(Get-SIHeartbeatRowsOf $Rows 'setting' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'SI_InvardiaUpdate_Enabled' })[0]
+    $v = if ($set) { [string](Get-SIHeartbeatRowValue $set 'Txt') } else { '' }
+    if (-not $v.Trim().Trim('"').Trim()) { $v = "$($Updater.HoldVars['SI_INVARDIA_UPDATE_ENABLED'])" }
+    $off = $v.Trim().Trim('"').Trim() -match '^(?i)(false|off|no|0)$'
+    $passes = (Get-Command -Name Test-SIProSecurityPassesSwitch -ErrorAction SilentlyContinue) -and (Test-SIProSecurityPassesSwitch)
+    # nothing is asked or installed while updates are off, so an earlier hold of a release says nothing any more (and is never cleared)
+    if ($off -and -not $passes) { return [pscustomobject][ordered]@{ hold = $false; lastResultReason = ($b[1] + 'no release is installed, a security release neither') } }
+    $row = @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'UpdateState' })[0]
+    $o = $null; if ($row) { try { $o = [string](Get-SIHeartbeatRowValue $row 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { $o = $null } }
+    $h = if ($o -and $o.PSObject.Properties['code'] -and $o.code -and $o.code.PSObject.Properties['hold']) { "$($o.code.hold)".Trim() } else { '' }
+    # (a block that was taken away since the updater's last run is no hold any more)
+    if ($h -and $h -notlike 'BLOCK: *') { return (& $held ($b[2] + ($h -replace '^HELD:\s*', ''))) }
+    if ($off) { return [pscustomobject][ordered]@{ hold = $false; lastResultReason = ($b[1] + 'feature releases wait, security releases are installed') } }
+    [pscustomobject][ordered]@{ hold = $false }
 }
 
 function Get-SIHeartbeatRunningImages {
@@ -5328,6 +5381,17 @@ function New-SIHeartbeatFields {
                             if (-not $why) { $uv = $ur } else { $problems.Add(('the revisions were left out: {0}' -f $why)) }
                         }
                     } catch { $problems.Add(('the revisions could not be read ({0}) -- Update goes without them' -f $_.Exception.Message)) }
+                }
+                # #1722: are the updates held here, and by what (the LAST keys) -- from the two reads already made, in its own try
+                if ($null -ne $uv -and $c.UpdateSendHold -and $null -ne $CfgRows -and $null -ne $armJobs) {
+                    try {
+                        $hd = Get-SIHeartbeatUpdateHold -Rows @($CfgRows) -Updater @($armJobs | Where-Object { $_.Key -eq 'updater' })[0]
+                        if ($null -ne $hd) {
+                            $uh = [ordered]@{}; foreach ($pp in @($uv.PSObject.Properties) + @($hd.PSObject.Properties)) { $uh[$pp.Name] = $pp.Value }; $uh = [pscustomobject]$uh
+                            $why = Test-SIHeartbeatField -Name 'Update' -Value $uh
+                            if (-not $why) { $uv = $uh } else { $problems.Add(('whether the updates are held was left out: {0}' -f $why)) }
+                        }
+                    } catch { $problems.Add(('whether the updates are held could not be told ({0}) -- Update goes without it' -f $_.Exception.Message)) }
                 }
                 $uv }
             Mail     = {

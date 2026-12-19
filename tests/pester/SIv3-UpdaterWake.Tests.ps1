@@ -1410,6 +1410,21 @@ Describe 'si-upd-0811 only for a PROVEN extra right; a declined queue start is a
         @($script:WkLog | Where-Object { $_ -match '^WARNING: updater wake: the queue start is declined: the SQL server''s Entra admin is the group' }).Count | Should -Be 1
         & $script:Hb $w | Should -Not -Contain 'si-upd-0811'
     }
+    It 'the updater identity''s roles on the queues are not there: a WARNING with si-upd-0822 that names the queues, never given by the updater itself; there again = nothing' {
+        $c = Get-SIUpdaterWakeSetupContract
+        $w = New-WKArm
+        $r = & $script:RunWakeStep $w
+        @($r.Waiting | Sort-Object) | Should -Be @($c.Queues | Sort-Object)
+        $g = @($script:WkFails | Where-Object Code -eq 'si-upd-0822')
+        $g.Count | Should -Be 1; $g[0].Step | Should -Be 'updater-wake'
+        foreach ($q in $c.Queues) { $g[0].Text | Should -Match ([regex]::Escape($q)) }
+        @($script:WkLog | Where-Object { $_ -match '^WARNING: updater wake: .*\(si-upd-0822\)' }).Count | Should -Be 1
+        @($w.Assign | Where-Object { "$($_.properties.principalId)" -eq $script:Upd -and "$($_.properties.roleDefinitionId)" -match "$($c.Roles.Processor)|$($c.Roles.Reader)" }).Count | Should -Be 0 -Because 'the updater never gives itself a data role'
+        $w2 = New-WKArm -Assignments (Get-WKReceiverGrants)
+        $r2 = & $script:RunWakeStep $w2
+        @($r2.Waiting).Count | Should -Be 0
+        @($script:WkFails | Where-Object Code -eq 'si-upd-0822').Count | Should -Be 0
+    }
     It 'could not be checked (caj-si-flow names no storage account): a check not completed (si-upd-0816), never 0811' {
         $w = New-WKArm -Assignments (Get-WKReceiverGrants)
         $w.Jobs['caj-si-flow'].properties.template.containers[0].env = @()
@@ -1574,7 +1589,7 @@ Describe 'si-upd-0811 only for a PROVEN extra right; a declined queue start is a
     }
     It 'the limit is there already, set by the Support app: nothing is written, the lock is not asked for, nothing is reported' {
         $c = Get-SIUpdaterWakeSetupContract; $gid = '77777777-0000-0000-0000-000000000007'
-        $w = New-WKArm -Assignments (@((New-WKAssign $script:AcctScope $script:Engine $c.Roles.QueueContributor 'eeeeeeee-0000-0000-0000-0000000000b1' (Get-SIEngineQueueCondition -RoleId $c.Roles.QueueContributor)), (New-WKAssign $script:AcctScope $script:Engine $c.Roles.Reader 'eeeeeeee-0000-0000-0000-0000000000b2' (Get-SIEngineQueueCondition -RoleId $c.Roles.Reader))))
+        $w = New-WKArm -Assignments (@((New-WKAssign $script:AcctScope $script:Engine $c.Roles.QueueContributor 'eeeeeeee-0000-0000-0000-0000000000b1' (Get-SIEngineQueueCondition -RoleId $c.Roles.QueueContributor)), (New-WKAssign $script:AcctScope $script:Engine $c.Roles.Reader 'eeeeeeee-0000-0000-0000-0000000000b2' (Get-SIEngineQueueCondition -RoleId $c.Roles.Reader))) + @(Get-WKReceiverGrants))
         foreach ($mode in 'nothing open', 'the SQL admin group cannot be read') {
             if ($mode -ne 'nothing open') {
                 $w.Jobs['caj-si-updater'].properties.template.containers[0].env = @($w.Jobs['caj-si-updater'].properties.template.containers[0].env) + @([pscustomobject]@{ name = 'SI_UPDATER_PRO_SQL_SERVER'; value = 'sql-si' })

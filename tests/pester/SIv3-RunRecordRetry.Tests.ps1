@@ -281,7 +281,7 @@ Describe 'the updater''s failure reports: Retry only where nothing changed' {
         (Get-Command -Name Send-SITelemetryFailure).Parameters.ContainsKey('Retry') | Should -BeTrue
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterTelemetry.ps1'))
         $src | Should -Match "\`$sc\.Parameters\.ContainsKey\('Retry'\)\) \{ \`$codeArgs\.Retry = \`$retry \}"
-        $src | Should -Match 'else \{ Send-SITelemetryFailure -Job updater -Step \$f\.Step -ErrorMessage \$f\.Text -Context \$ctx -StartedAt \$StartedAt @codeArgs \}'
+        $src | Should -Match 'else \{ Send-SITelemetryFailure -Job updater -Step \$f\.Step -ErrorMessage \$txt -Context \$ctx -StartedAt \$StartedAt @codeArgs \}'
         $upd = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
         $upd | Should -Match '\$PriorHealth = \{ Read-SIUpdaterPriorHealth \}'
         $upd | Should -Match "Add-SIUpdaterFailureIf 'post-roll' \(\(@\(\`$k\.Lines\) \| Select-Object -Last 1\) -join ''\) '' \`$kt"

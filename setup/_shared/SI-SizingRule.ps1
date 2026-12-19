@@ -111,7 +111,9 @@ function Get-SISizingJobClass {
     $n = "$JobName".Trim().ToLowerInvariant()
     # 3.1.94: so does caj-si-image-update (setup\_shared\SI-ImageUpdateJob.ps1 writes its size and limits, compared every 15 minutes)
     # #1637: caj-si-support-query keeps its own size and run limit (its converge writes the whole job on every update)
-    if (-not $n.StartsWith('caj-si-') -or $n -eq 'caj-si-updater' -or $n -in 'caj-si-support-query', 'caj-si-image-update') { return $null }
+    # 3.1.103: and caj-si-updater-wake (setup\_shared\SI-UpdaterWakeSetup.ps1 writes its size): raised here, it was written back and reported
+    # as changed (si-upd-0812) on every update
+    if (-not $n.StartsWith('caj-si-') -or $n -eq 'caj-si-updater' -or $n -in 'caj-si-support-query', 'caj-si-image-update', 'caj-si-updater-wake') { return $null }
     if (@($script:SISizing.TinyJobs) -contains $n) { return 'tiny' }
     if ($n -match '^caj-si-raworker-') { return 'heavy' }
     if ((Get-Command -Name Get-SIJobSizingEngine -ErrorAction SilentlyContinue) -and (Get-SIJobSizingEngine -JobName $n)) { return 'heavy' }

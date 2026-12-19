@@ -404,7 +404,7 @@ Step '3b. The image check (every 15 minutes)'
 . (Join-Path $PSScriptRoot '_shared/SI-ImageCheckJob.ps1')
 $icArm = { param([string]$Method, [string]$Path, $Body) Invoke-SIArm -Method $Method -Path $Path -ApiVersion (Get-SIImageCheckJobNames).AppApi -Body $Body -AllowNotFound:($Method -eq 'GET') }
 $ic = Invoke-SIImageCheckJobEnsure -Arm $icArm -SubscriptionId $sub -ResourceGroup $ResourceGroupName -UpdaterJob $JobName
-if ($ic.Ok) { Info $ic.Reason } else { Write-Warning $ic.Reason }
+if ($ic.Ok -and $ic.Reason -notmatch 'WARNING:') { Info $ic.Reason } else { Write-Warning $ic.Reason }
 # d9d532f5 (framework RIGHTS-1 7b): THE QUEUE START -- caj-si-updater-wake (the updater's own image and command, started by
 # the queues si-wake-updater / si-wake-image-check / si-wake-dbinit as the updater identity), the engine's ONE right on them
 # (Sender), the receiver's Processor + Reader, and the engine's account-wide queue roles narrowed so they never reach a wake

@@ -82,13 +82,12 @@ Describe 'the rendered map names every job and app SecurityInsight makes, the re
     It 'the code names the jobs this lane is about (the scan reads something)' {
         foreach ($n in 'caj-si-heartbeat', 'caj-si-updater', 'caj-si-updater-wake', 'caj-si-flow', 'caj-si-image-check', 'ca-si-management', 'ca-si-mcp') { $script:Names | Should -Contain $n }
     }
-    It 'every one of them is in the map the job gets -- the job itself and a resource on another image never are' {
+    It 'every one of them is in the map the job gets -- the job itself too (tool 1.1.0, by name, under the updater), a resource on another image never' {
         $script:Rendered.Ok | Should -BeTrue
-        foreach ($n in $script:Names) {
-            if ($n -eq $script:N.Job) { continue }
-            $script:InMap | Should -Contain $n -Because "$n runs an image SecurityInsight builds"
-        }
-        $script:InMap | Should -Not -Contain $script:N.Job
+        foreach ($n in $script:Names) { $script:InMap | Should -Contain $n -Because "$n runs an image SecurityInsight builds" }
+        @($script:InMap | Where-Object { $_ -eq $script:N.Job }).Count | Should -Be 1 -Because 'IMAGE-JOB-SELF-SWAP-1: the job names itself once'
+        $u = @($script:Rendered.Map.components | Where-Object { $_.component -eq 'updater' })[0]
+        @($u.resources | Where-Object { $_.name -eq $script:N.Job -and $_.kind -eq 'job' }).Count | Should -Be 1
         $script:InMap | Should -Not -Contain 'caj-other'
     }
     It 'each under the component of its image: the receiver with the updater, the web app and the MCP server under their own' {

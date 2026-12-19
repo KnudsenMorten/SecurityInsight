@@ -106,6 +106,7 @@ $script:SIUpdaterWakeSetup = [ordered]@{
     FindingCode  = 'si-upd-0811'
     OffRow       = 'UpdaterWakeOff'   # { state off | on, sinceUtc, checkedUtc, jobs, why }: the queue starts off while the engine's old right is gone
     OffCode      = 'si-upd-0817'
+    GrantCode    = 'si-upd-0822'     # the updater identity's two roles on a wake queue are not there: Invardia gives them, the updater never itself
     NotDoneCode  = 'si-upd-0816'     # the check could not be completed: nothing was found, no ticket
     # review 3.1.91 item 4: the KNOWN RESIDUAL, carried in every read-back record (the heartbeat and Invardia read it there)
     Residual     = "The engine's Storage Queue Data Contributor keeps its control-plane queue actions (queues/write, queues/delete) on every queue of the account -- si-wake-* and si-support-query too; a condition cannot narrow them (known residual, review 3.1.91 item 4). 3.1.92 (with part B) moves the engine to queue-scoped data roles."
@@ -959,10 +960,10 @@ function Invoke-SIUpdaterWakeConverge {
     $queueMsgActions = @('read', 'write', 'delete', 'add/action', 'process/action') | ForEach-Object { "Microsoft.Storage/storageAccounts/queueServices/queues/messages/$_" }
     $hasQueueData = { param($perms) foreach ($p in @($perms)) { foreach ($qa in $queueMsgActions) { if (Test-SIUpdaterWakeActionMatch -Allow @(Get-SIUpdaterWakeProp $p @('dataActions')) -Deny @(Get-SIUpdaterWakeProp $p @('notDataActions')) -Action $qa) { return $true } } }; $false }
     $hasListKeys = { param($perms) foreach ($p in @($perms)) { if (Test-SIUpdaterWakeActionMatch -Allow @(Get-SIUpdaterWakeProp $p @('actions')) -Deny @(Get-SIUpdaterWakeProp $p @('notActions')) -Action $c.KeyReadAction) { return $true } }; $false }
-    $res = [ordered]@{ State = 'off'; Queues = 'none'; Sender = 'none'; Receiver = 'none'; Condition = 'none'; Job = 'none'; Row = 'none'; Checked = 'none'; Declined = ''; Ready = @() }
+    $res = [ordered]@{ State = 'off'; Queues = 'none'; Sender = 'none'; Receiver = 'none'; Condition = 'none'; Job = 'none'; Row = 'none'; Checked = 'none'; Declined = ''; Ready = @(); Waiting = @() }
     $openList = New-Object System.Collections.Generic.List[string]   # what step 0 could not check (si-upd-0816, never silent)
     $say = { param($lv, $t) $lineList.Add([pscustomobject]@{ Level = $lv; Text = $t }) }
-    $done = { [pscustomobject]@{ State = $res.State; Queues = $res.Queues; Sender = $res.Sender; Receiver = $res.Receiver; Condition = $res.Condition; Job = $res.Job; Row = $res.Row; Checked = $res.Checked; Declined = $res.Declined; Ready = @(if ($res.State -eq 'on') { $res.Ready })
+    $done = { [pscustomobject]@{ State = $res.State; Queues = $res.Queues; Sender = $res.Sender; Receiver = $res.Receiver; Condition = $res.Condition; Job = $res.Job; Row = $res.Row; Checked = $res.Checked; Declined = $res.Declined; Ready = @(if ($res.State -eq 'on') { $res.Ready }); Waiting = @($res.Waiting)
                                  Drift = $driftList.ToArray(); Findings = $findList.ToArray(); Unchecked = $openList.ToArray(); Lines = $lineList.ToArray() } }
     $readRow = { param($n) if (-not $Sql) { return '' }; [string](@(& $Sql (Get-SIUpdaterWakeRowSql -Name $n -Read) @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_ -and $_.PSObject.Properties['Value']) { $_.Value } })[0]) }
     $writeRow = {
@@ -1211,6 +1212,7 @@ function Invoke-SIUpdaterWakeConverge {
         # install (-GrantReceiver: it runs as the installing person). The UPDATER NEVER GRANTS ITSELF a data role (Invardia
         # 2026-12-11): here they are only READ BACK; missing = a neutral note and the switch stays off.
         $senderOk = $true; $recvOk = $true; $recvRefused = $false
+        $waitList = New-Object System.Collections.Generic.List[string]   # the queues READ without the updater identity's roles (Waiting); a failed read is never one
         # the queues that are there (a part-B queue that is not has no role to read)
         $queuesHere = @($c.Queues | Where-Object { -not $notReady.Contains($_) })
         # PART B, each queue on its own: the same roles, the same names; what does not read back leaves only THAT queue not ready
@@ -1221,7 +1223,7 @@ function Invoke-SIUpdaterWakeConverge {
                 if (-not $g.Ok) { $null = & $partB $q ('the engine''s "Storage Queue Data Message Sender": {0} ({1})' -f $g.State, $g.Why) }
                 foreach ($r in @($c.Roles.Processor, $c.Roles.Reader)) {
                     if ($GrantReceiver) { $g2 = & $grant $qs $uid.PrincipalId $r; if (-not $g2.Ok) { $null = & $partB $q ('the updater identity''s role {0}: {1}' -f $r, $g2.State) } }
-                    elseif (-not @(& $listAt $qs $uid.PrincipalId | Where-Object { ([string](Get-SIUpdaterWakeProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $r) -and ([string](Get-SIUpdaterWakeProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $qs }).Count) { $null = & $partB $q 'waiting for Invardia''s grant of "Storage Queue Data Message Processor" and "Storage Queue Data Reader" to the updater identity' }
+                    elseif (-not @(& $listAt $qs $uid.PrincipalId | Where-Object { ([string](Get-SIUpdaterWakeProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $r) -and ([string](Get-SIUpdaterWakeProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $qs }).Count) { if (-not $waitList.Contains($q)) { $waitList.Add($q) }; $null = & $partB $q 'waiting for Invardia''s grant of "Storage Queue Data Message Processor" and "Storage Queue Data Reader" to the updater identity' }
                 }
             } catch { $re = ('its roles could not be read ({0})' -f ((("$($_.Exception.Message)") -split "`n")[0])); if (-not (& $unreadB $q $re)) { $null = & $partB $q $re } }
         }
@@ -1236,10 +1238,11 @@ function Invoke-SIUpdaterWakeConverge {
                     if (-not $g2.Ok) { $recvOk = $false; if ($g2.State -eq 'refused') { $recvRefused = $true } else { & $say 'warn' ('updater wake: the updater identity''s role {0} on {1}: {2}' -f $r, $q, $g2.State) } }
                 } else {
                     $there = @(& $listAt $qs $uid.PrincipalId | Where-Object { ([string](Get-SIUpdaterWakeProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $r) -and ([string](Get-SIUpdaterWakeProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $qs })
-                    if (-not $there.Count) { $recvOk = $false }
+                    if (-not $there.Count) { $recvOk = $false; if (-not $waitList.Contains($q)) { $waitList.Add($q) } }
                 }
             }
         }
+        $res.Waiting = @($waitList.ToArray())
         $res.Sender = if ($senderOk) { 'present' } else { 'missing' }
         $res.Receiver = if ($recvOk) { 'present' } elseif ($GrantReceiver -and $recvRefused) { 'refused' } elseif ($GrantReceiver) { 'missing' } else { 'waiting' }
         if (-not $recvOk -and -not $GrantReceiver) { & $say 'note' 'updater wake: waiting for Invardia''s grant of "Storage Queue Data Message Processor" and "Storage Queue Data Reader" on the wake queues to the updater identity (task 3d3bea20) -- until they read back, the engine starts the updater, the image check and dbinit as before' }

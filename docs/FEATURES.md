@@ -337,6 +337,7 @@ feature here working normally.
 - **Get Started leads the menu.** ✅ 2026-12-04 (3.1.81) -- For admins, Get Started is the first menu entry and shows how many required setup steps are still open.
 - **A first install sets up what Azure needs.** ✅ 2026-11-30 (3.1.60) -- When an Azure resource provider is not registered in your subscription yet, SecurityInsight registers it, waits until it is ready and goes on.
 - **An installation keeps its update ring.** ✅ 2026-12-07 (3.1.83) -- Running the install again keeps the update ring on record instead of a default, and a Pro installation takes the ring Invardia has on record for it.
+- **Know which hosts your firewall must let through.** ✅ 2026-12-13 (3.1.92) -- Before a private installation creates anything, it lists the internet hosts your firewall must not inspect, and its network check names any of them your firewall inspects or blocks.
 
 ## 11. Hosting & scheduling
 
@@ -413,6 +414,10 @@ feature here working normally.
 - **Updates are checked twice a day.** ✅ 2026-11-28 (3.1.57) -- SecurityInsight looks for its update at 18:30 and at 08:30 in the installation's Azure region, so an update released in the evening is installed the next morning. A running pipeline run is never stopped: the update is shown as waiting and installs between runs.
 - **An urgent update is applied at once.** ✅ 2026-11-30 (3.1.60) -- When an update is marked urgent for your installation, the next 15-minute check ends the running run, installs the update, reads the new version back and starts a full run; an installation whose updates are switched off is not updated and says so.
 - **A run you asked for starts first.** ✅ 2026-12-02 (3.1.70) -- While a run waits, no background clean-up starts, and clean-up that is going stops at the end of its current piece, so the waiting run starts at the next check.
+- **The web app runs only when someone uses it.** ✅ 2026-12-13 (3.1.93) -- The web app stops when nobody uses it and starts on the first visit, which lowers your Azure cost; the first page after a quiet time can take some seconds. The setting *Web app runs around the clock* keeps it running all the time, and an installation that chose that keeps it. Report and reminder mails still go out within about 15 minutes of their time, and install, update and health checks give the web app time to start before they report a problem.
+- **Rights are checked at every update.** ✅ 2026-12-13 (3.1.92) -- Every update compares the rights of SecurityInsight's own identities with the approved list and reports any extra right; nothing is removed silently.
+- **Database setup runs from the new version.** ✅ 2026-12-13 (3.1.92) -- At the end of every update the database setup runs again with the new version's code; if it cannot run then, the updater keeps trying until it has, and the status report shows it until then.
+- **The MCP server answers only at its own address.** ✅ 2026-12-13 (3.1.92) -- The MCP server accepts requests only for its own address and records every tool call with who made it.
 - **SecurityInsight sizes itself to what it uses.** ✅ 2026-11-30 (3.1.60) -- Jobs are sized to your tenant, grow one step by themselves after a run that came close to its memory limit and shrink only after seven quiet runs; at a small installation a database that stayed quiet for a full week is lowered one tier. A size you set yourself always stays.
 
 ## 12. Performance & scale
@@ -621,6 +626,11 @@ These run only with a Pro licence ([invardia.com/pricing](https://invardia.com/p
 - **The support level Read only.** ✅ 2026-12-04 (3.1.81) -- Read only opens no support session and gives no admin rights in the database. When you lower the support level or close support, an open support session is closed at the next half-hourly report and recorded.
 - **No tenant writes after a v2.2 import until an admin confirms.** ✅ 2026-12-05 (3.1.82) -- Settings imported from v2.2 bring asset tagging writes in switched off and a ServiceNow close-loop in what-if mode; an admin confirms the differences by name before they go live.
 - **The header shows your environment's name.** ✅ 2026-12-07 (3.1.83) -- When Invardia has a name for this environment, the web app's header shows it; you rename it in the Invardia customer portal.
+- **A timeline of every security image update.** ✅ 2026-12-13 (3.1.92) -- A page under Operations shows each security image update: when it was found, when work started, when each update ring got it and how long each step took.
+- **Signed-change protection switches itself on.** ✅ 2026-12-13 (3.1.92) -- Protection by signed change requests switches on by itself after 14 days in which it would have refused nothing. A SuperAdmin can switch it back, with a reason, and Operations > Guards shows its state in one line.
+- **System Documentation lists only SecurityInsight's own identities.** ✅ 2026-12-13 (3.1.92) -- The identities shown are the ones SecurityInsight itself uses, nothing else of your tenant.
+- **Support rights on your subscription only while the install needs them.** ✅ 2026-12-13 (3.1.92) -- Support can be given rights on the installation's subscription just in time for the install, and they are removed when the install ends.
+- **The MCP server works with a Pro licence again.** ✅ 2026-12-13 (3.1.92) -- A Pro installation's MCP server recognises its Pro licence again.
 
 ---
 

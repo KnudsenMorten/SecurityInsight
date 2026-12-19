@@ -608,8 +608,12 @@ function Invoke-SIUpdaterEngineJobGrantsStep {
         assignment PER ENGINE-OWN JOB, on every update run (both editions; a job the update made -- a missing job, a Risk
         Analysis worker, a queue worker -- gets its assignment here): stable names, read back, recorded in cfg.InstallState
         'EngineJobGrants' (setup\_shared\SI-EngineJobGrants.ps1). Never on caj-si-updater, caj-si-support-query or any job that
-        runs as another identity. The resource-group-wide assignment is NOT removed (Invardia's Support app does that once per
-        install after the read-back). NEVER throws, never fails or holds the update. Seams (tests): -Arm, -Lib, -Sleep.
+        runs as another identity. Framework RIGHTS-1 7b (Invardia agreed 2026-12-18): then the engine's resource-group-wide
+        "Container Apps Jobs Contributor" is REMOVED -- only when every per-job assignment reads back, the queue starts of the
+        jobs of another identity are ready and (owner 2026-12-18) Invardia's shared image-update job has run green at the
+        install at least once (Invoke-SIEngineJobRgRightRemove); otherwise it is kept and nothing more changes; a
+        per-job right that does not read back is a warning on the run report (si-upd-0821). NEVER throws, never fails or holds
+        the update. Seams (tests): -Arm, -Lib, -Sleep.
     #>
     param($Store, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Arm, [string]$Lib = '', [scriptblock]$Sleep)
     try {
@@ -622,9 +626,12 @@ function Invoke-SIUpdaterEngineJobGrantsStep {
         if ($Store -and $Store.Invoke) { $sql = { param($Query, $Params, $Mode) & $Store.Invoke $Query $Params $Mode | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } } }
         $a = @{ Arm = $Arm; Sql = $sql; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Apply = $true }
         if ($Sleep) { $a.Sleep = $Sleep }
+        if ((Get-Command -Name Invoke-SIEngineJobGrants).Parameters.ContainsKey('RemoveRgRight')) { $a.RemoveRgRight = $true }
         $global:SI_UpdaterStep = 'engine-job-rights'
         $r = Invoke-SIEngineJobGrants @a
         foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l.Level -eq 'warn') { 'WARNING: ' + $l.Text } else { $l.Text }) }
+        # the run report: the resource-group right kept because a per-job right did not read back (a warning, never a failed update)
+        if ($r -and $r.PSObject.Properties['RgRight'] -and $r.RgRight -and "$($r.RgRight.Code)") { Add-SIUpdaterFailureIf 'engine-job-rights' ([string]$r.RgRight.Why) ([string]$r.RgRight.Code) }
         $r
     } catch { Write-UpdLog ('WARNING: engine job rights: not checked ({0}) -- the next run tries again' -f $_.Exception.Message); $null }
 }
@@ -746,6 +753,15 @@ function Invoke-SIUpdaterWakeStep {
         } elseif ($wkWas -and $wkGone -cne 'unknown') {
             $null = & $wkRow (ConvertTo-Json -Compress -InputObject ([ordered]@{ state = 'on'; sinceUtc = $wkNow; checkedUtc = $wkNow; jobs = @(); why = '' }))
             Write-UpdLog 'updater wake: SecurityInsight can start every one of these jobs again'
+        }
+        # THE UPDATER IDENTITY'S ROLES ON A WAKE QUEUE ARE NOT THERE (si-upd-0822, Invardia ruling 2026-12-18): a warning on the run report, so
+        # Invardia gives them -- the updater never gives itself a data role. Nothing stands still meanwhile (the engine starts these jobs
+        # itself); where it cannot, si-upd-0817 above says it and this one stays quiet
+        $wkWait = @(if ($r.PSObject.Properties['Waiting']) { $r.Waiting })
+        if ($wkWait.Count -and $wkGone -cne 'yes') {
+            $wkGrant = ('the updater identity does not hold "Storage Queue Data Message Processor" and "Storage Queue Data Reader" on {0}: Invardia gives them. Until then the engine starts these jobs itself, as before' -f ($wkWait -join ', '))
+            Write-UpdLog ('WARNING: updater wake: {0} ({1})' -f $wkGrant, $wc.GrantCode)
+            Add-SIUpdaterFailureIf 'updater-wake' $wkGrant $wc.GrantCode
         }
         if (@($r.Drift).Count) { Add-SIUpdaterFailureIf 'updater-wake' ('the wake job {0} differed from the updater''s image / command or from what SecurityInsight writes (written back): {1}' -f $wc.Job, (@($r.Drift) -join '; ')) $wc.DriftCode }
         $r
@@ -2135,6 +2151,15 @@ function Invoke-SIUpdaterCore {
         $null = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $siAutoRoot -Store $proStore -ResourceGroup $rg -SubscriptionId $sub -Env $Env -Seams @{ Sleep = $pdSleep }
         $global:SI_UpdaterStep = 'settings'
     }
+    # 3.1.100 (framework PRIVATE-SUPPORT-READ-1): the read identity id-si-support-read REGISTERED at Invardia on EVERY run --
+    # the 15-minute image check, a nightly run with nothing to roll, the post-roll / forced / apply-settings runs -- in THIS
+    # code, once per run (the roll no longer registers: it runs in the OLD updater's code). The identity is read only; one
+    # log line per outcome; not registered = si-upd-0820 in the heartbeat (cfg.InstallState 'SupportQueryRegister')
+    if (Get-Command -Name Invoke-SIUpdaterSupportQueryRegisterStep -ErrorAction SilentlyContinue) {
+        $global:SI_UpdaterStep = 'support-query'
+        $null = Invoke-SIUpdaterSupportQueryRegisterStep -SIRoot "$siAutoRoot" -Store $proStore -SubscriptionId $sub -ResourceGroup $rg -Env $Env
+        $global:SI_UpdaterStep = 'settings'
+    }
     # 2026-10-23: the second update (SI_UPDATER_MODE = second-pass, started by the update that installed the release) waits
     # for that update to end first -- two updates never change the install at once. #1262: the post-roll run (SI_UPDATER_MODE
     # = post-roll, started by an update that moved the updater onto the release's image) waits the same way.
@@ -2498,7 +2523,7 @@ function Invoke-SIUpdaterPostRollRun {
         $rv = Invoke-SIUpdaterSingleRevisionStep -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Apps @((Get-SIUpdaterInstallName -Role web -Env $Env), (Get-SIUpdaterInstallName -Role mcp -Env $Env))
     }
     # 3.1.94: caj-si-image-update in the release's own code, in the SAME update -- an install gets it from this update, not the next one
-    if (Get-Command -Name Invoke-SIUpdaterPostRollImageJob -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterPostRollImageJob -Env $Env -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
+    if (Get-Command -Name Invoke-SIUpdaterPostRollImageJob -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterPostRollImageJob -Env $Env -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SettingsStore $Store }
     Write-UpdLog 'post-roll run: done'
     if ($rv -and -not $rv.Ok) { return 1 }
     0

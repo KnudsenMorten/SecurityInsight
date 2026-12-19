@@ -344,7 +344,12 @@ function Invoke-SIUpdaterImageCheckRun {
         # ($script:SIUpdaterImageJobCheckMinutes; docs/DESIGN.md). Only that job is written here, and never while it runs
         if ($Seams['ImageJob']) { $null = & $Seams.ImageJob }
         elseif (-not (Get-Module -Name Pester) -and (Get-Command -Name Invoke-SIUpdaterImageUpdateJob -ErrorAction SilentlyContinue)) {
-            $null = Invoke-SIUpdaterImageUpdateJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -AcrName $AcrName -UpdaterJob $updJob -Channel '' -OnlyExisting -JobOnly -Quiet
+            $null = Invoke-SIUpdaterImageUpdateJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -AcrName $AcrName -UpdaterJob $updJob -Channel '' -OnlyExisting -JobOnly -Quiet -SettingsStore $Store
+            # Invardia ruling 2026-12-18 (security): a NEW result of the image update job sends the full heartbeat at once
+            # (with this run's own store; a send that did not happen is said, and tried again at the next check)
+            if ($Store -and (Get-Command -Name Invoke-SIUpdaterImageResultHeartbeat -ErrorAction SilentlyContinue)) {
+                try { if ((Invoke-SIUpdaterImageResultHeartbeat -Arm (Get-SIUpdaterImageUpdateArm) -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Store $Store).Action -eq 'failed') { Write-UpdLog 'WARNING: the new result of the security image update was not sent at once -- the next check tries again' } }
+                catch { Write-UpdLog ('WARNING: the new result of the security image update was not sent at once ({0}) -- the next check tries again' -f (("$($_.Exception.Message)") -split "`n")[0]) }            }
         }
         # 1. the nightly update starts now, an update runs, or an earlier check runs: step aside (nothing is stopped)
         $cron = if ($Seams['UpdaterCron']) { [string](& $Seams.UpdaterCron) } elseif (Get-Command -Name Get-SIUpdaterOwnTimer -ErrorAction SilentlyContinue) { [string](Get-SIUpdaterOwnTimer -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $updJob).Cron } else { '' }

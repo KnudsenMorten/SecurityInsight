@@ -21,7 +21,9 @@
     the web app's old Key Vault Secrets Officer, a tenant-wide Mail.Send, a Graph permission of the web identity the list does not
     name, an installer's own temporary vault role, an app-registration owner that is not the updater); the identity move's
     clean-up of OLD identities (SI-IdentityMove proves them unused by its own checklist); a setup script undoing its own change
-    in the same run. tests\pester\SIv3-RightRemoval.Tests.ps1 holds the list of removal sites and fails on a new one.
+    in the same run; the engine's resource-group "Container Apps Jobs Contributor" once the same right reads back on every
+    engine-own job (setup\_shared\SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove, framework RIGHTS-1 7b: a narrowing of
+    the row engine.azure.ContainerAppsJobsContributor, not its removal). tests\pester\SIv3-RightRemoval.Tests.ps1 holds the list of removal sites and fails on a new one.
 
     PURE apart from Read-SIRightsList (one file read, cached). PS 5.1 + pwsh 7, no module.
 #>

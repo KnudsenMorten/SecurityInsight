@@ -156,7 +156,11 @@ Describe '#1296: the UPDATER STEP -- the record for the heartbeat''s Warnings, t
         @($rec.missing) | Should -Be @('owner')
         @(Get-SIUpdaterFailures).Count | Should -Be 0 -Because 'never a failure (Invardia: a partial result is not-normal and breaks the clean-run count)'
         Get-Command -Name Add-SIUpdaterNote -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because 'no partial-report path is left'
-        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterTelemetry.ps1')) | Should -Not -Match 'si-upd-0807|-Partial'
+        # (fix requests 922d624b / 2f73f655, Invardia 2026-12-18: a WARNING record goes out as a warning -- -Partial on that path
+        # only; the owner tag is never a record at all)
+        $tl = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterTelemetry.ps1'))
+        $tl | Should -Not -Match 'si-upd-0807'
+        $tl | Should -Match ([regex]::Escape('if (-not $Send -and (Test-SIUpdaterFailureWarning $f))'))
         # the next nightly update: since kept, checked moves
         $script:UpdLog.Clear()
         $null = & $script:Step (New-FakeArm) $store -Now ([datetime]'2026-12-11T22:00:00Z')

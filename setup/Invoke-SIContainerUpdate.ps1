@@ -1182,7 +1182,7 @@ function Invoke-SIUpdateNightlySchedule {
                 if (Get-Command -Name Invoke-SIImageCheckJobEnsure -ErrorAction SilentlyContinue) {
                     $icArm = { param([string]$Method, [string]$Path, $Body) Invoke-SIRestJson -Rest $rest -Method $Method -Uri (Get-SIArmUri -Path $Path -ApiVersion (Get-SIImageCheckJobNames).AppApi) -Body $(if ($null -ne $Body) { ConvertTo-Json -InputObject $Body -Depth 30 -Compress } else { $null }) -Headers @{ 'Content-Type' = 'application/json' } -AllowNotFound:($Method -eq 'GET') }
                     $ic = Invoke-SIImageCheckJobEnsure -Arm $icArm -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -UpdaterJob $name.Trim() -WhatIf:$wi -Rest $rest
-                    if ($ic.Action -ne 'kept') { Step '9n. IMAGE CHECK (every 15 minutes)'; if ($ic.Ok) { Info $ic.Reason } else { Warn $ic.Reason } }
+                    if ($ic.Action -ne 'kept') { Step '9n. IMAGE CHECK (every 15 minutes)'; if ($ic.Ok -and $ic.Reason -notmatch 'WARNING:') { Info $ic.Reason } else { Warn $ic.Reason } }
                 }
             }
         }
@@ -2086,6 +2086,10 @@ if (-not $ImageOnly -and @($toUpdate | Where-Object { [string]$_.PreviousImage -
         if ([string]$u.PreviousImage -notmatch '/si-orchestrator@sha256:') { continue }
         $st = Get-SISharedImageState -Resource $rawByName[[string]$u.Name] -LoginServer $acr.LoginServer -Repo 'si-orchestrator' -CodeVersion $codeVersion -Rest $rest -BaseCheck $baseCheck -Cache $siCache
         if ($st.Ok) { [string]$u.Name }
+        # the registry could not say which image it is (Known = $false): what runs is KEPT, never rolled blind -- said. ONLY a job whose own
+        # version mark is the version being rolled: one on an earlier version (or with no mark) is rolled, or the update would be recorded as
+        # done with that job still on the old code
+        elseif (-not $st.Known -and [string]$codeBefore[[string]$u.Name] -ceq $codeVersion) { $null = Warn ("{0} runs an image the security image update may have put in, and the registry could not say which ({1}) -- it keeps the image it runs; the next update checks again" -f [string]$u.Name, $st.Why); [string]$u.Name }
     })
     if ($kept.Count) { $toUpdate = @($toUpdate | Where-Object { $kept -notcontains [string]$_.Name }); Info ("{0} job(s) run {1} on the newer Microsoft base the security image update put in -- kept: {2}" -f $kept.Count, $codeVersion, ($kept -join ', ')) }
 }

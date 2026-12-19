@@ -119,7 +119,7 @@ function Get-SIUpdaterFailures {
 }
 
 # a record of these is never why an update failed: a check of something beside the roll, or work an earlier release left pending
-$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817'); Steps = @('updater-wake', 'build-pool') }
+$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817', 'si-upd-0821', 'si-upd-0822'); Steps = @('updater-wake', 'build-pool') }
 # the steps of the roll itself (its database, templates, build, roll and restore)
 $script:SIUpdaterRollSteps = @('database', 'templates', 'build', 'roll', 'restore')
 
@@ -231,7 +231,9 @@ function Send-SIUpdaterFailureReports {
     param([int]$ExitCode = 0, [bool]$On = $true, [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$TenantId = '',
           $StartedAt, [scriptblock]$Send, [scriptblock]$Log, [AllowEmptyString()][string]$InstallId = '', [scriptblock]$PriorHealth,
           # B-M2: only the failures with these codes (the queue start's security codes when the job's switch alone is off)
-          [string[]]$OnlyCodes = @())
+          [string[]]$OnlyCodes = @(),
+          # test seams of the real sender (Send-SITelemetryFailure): its -Transport, and the context it is given
+          [scriptblock]$Transport, $Context)
     $out = New-Object System.Collections.Generic.List[object]
     try {
         if (-not $Log) { $Log = { param($m) } }
@@ -263,8 +265,9 @@ function Send-SIUpdaterFailureReports {
         if (-not $On) { & $Log ("{0} failure(s) of this run are not reported to Invardia: telemetry is switched off (SI_Telemetry_Enabled)" -f $fails.Count); return @() }
         $fails = @($fails | Select-Object -First $script:SIUpdaterTelemetry.Max)
         $ctx = $null
-        if (-not $Send) {
-            if (Get-Module -Name Pester) { return @() }   # a test session never sends without its seam
+        if ($Context) { $ctx = $Context }
+        if (-not $Send -and -not $ctx) {
+            if ((Get-Module -Name Pester) -and -not $Transport) { return @() }   # a test session never sends without its seam
             # loaded by Start-SIUpdater.ps1 from the code the image carries (/si/engine/_shared/SI-TelemetrySend.ps1)
             if (-not (Get-Command -Name Send-SITelemetryFailure -ErrorAction SilentlyContinue)) { & $Log 'failures are not reported to Invardia: this image carries no telemetry client'; return @() }
             $global:SI_Telemetry_Enabled = $true   # the switch was decided above (Settings page, then the job)
@@ -296,9 +299,17 @@ function Send-SIUpdaterFailureReports {
                 $retry = & $retryOf $f
                 if ($retry) { & $Log ("{0}: a transient failure ({1}) -- nothing was changed, the next update tries again; reported with Retry" -f $f.Step, $retry.cause) }
                 if ($retry -and -not $Send) { $sc = Get-Command -Name Send-SITelemetryFailure -ErrorAction SilentlyContinue; if ($sc -and $sc.Parameters.ContainsKey('Retry')) { $codeArgs.Retry = $retry } }
+                # fix requests 922d624b / 2f73f655: a WARNING record (Test-SIUpdaterFailureWarning: never why an update failed) is sent
+                # as one -- -Partial: ExitReason success-partial, Outcome warning -- never as a failure; and its code goes in front of
+                # its text when the text names none (Invardia takes the first code in the text)
+                $txt = [string]$f.Text
+                if ($fc -and $txt -notmatch '\bsi-[a-z]{2,8}-\d{4}\b') { $txt = '{0}: {1}' -f $fc, $txt }
+                if (-not $Send -and (Test-SIUpdaterFailureWarning $f)) { $sc = Get-Command -Name Send-SITelemetryFailure -ErrorAction SilentlyContinue; if ($sc -and $sc.Parameters.ContainsKey('Partial')) { $codeArgs.Partial = $true } }
+                if ($Transport -and -not $Send) { $codeArgs.Transport = $Transport }
+                $caArgs = @{}; if ($Transport -and -not $Send) { $caArgs.Transport = $Transport }
                 $r = if ($Send) { & $Send $f.Step $f.Text $f $retry }
-                     elseif ($ca) { Send-SITelemetryFailure -Job updater -Step $f.Step -ErrorMessage $f.Text -Context $ctx -StartedAt $StartedAt -ErrorClass ([string]$f.Class) -CustomerAction }
-                     else { Send-SITelemetryFailure -Job updater -Step $f.Step -ErrorMessage $f.Text -Context $ctx -StartedAt $StartedAt @codeArgs }
+                     elseif ($ca) { Send-SITelemetryFailure -Job updater -Step $f.Step -ErrorMessage $txt -Context $ctx -StartedAt $StartedAt -ErrorClass ([string]$f.Class) -CustomerAction @caArgs }
+                     else { Send-SITelemetryFailure -Job updater -Step $f.Step -ErrorMessage $txt -Context $ctx -StartedAt $StartedAt @codeArgs }
             } catch { $r = [pscustomobject]@{ Status = 'error'; Reason = $_.Exception.Message } }
             $out.Add([pscustomobject]@{ Step = $f.Step; Status = $(if ($r) { "$($r.Status)" } else { '' }) })
         }

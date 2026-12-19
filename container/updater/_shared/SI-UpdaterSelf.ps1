@@ -139,6 +139,14 @@ function Invoke-SIUpdaterSelfRoll {
                 if (Get-SIUpdaterJobMark -Job $jobNow -Name 'si-updater-pending') { $null = Save-SIUpdaterSelfRecord -ResourceId $JobId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-pending' = ''; 'invardia-updater-pending' = '' } }
                 return [pscustomobject]@{ Action = 'current'; Image = $CurrentImage; Previous = $CurrentImage; Reason = $why }
             }
+            # the registry could not say which image it is (Known = $false): what runs is KEPT, never rolled blind over an image
+            # the shared update may have put in -- said, and the move stays owed (pending) for the next run
+            if (-not $st.Known) {
+                $why = 'WARNING: the updater runs an image the security image update may have put in, and the registry could not say which ({0}) -- it keeps the image it runs; the move to {1} is tried again on the next run' -f $st.Why, $Tag
+                Write-UpdLog ("updater: {0}" -f $why)
+                $null = Save-SIUpdaterSelfRecord -ResourceId $JobId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-pending' = $Tag; 'invardia-updater-pending' = $target }
+                return [pscustomobject]@{ Action = 'skipped'; Image = $CurrentImage; Previous = $CurrentImage; Reason = $why }
+            }
         }
         $inReg = $false
         if (-not $Disabled -and $CurrentImage -ine $target) {

@@ -470,7 +470,7 @@ $script:SIHeartbeatFields = @{
     # the report families of each security domain (Attack_Paths_* reports cross domains -- they are Counts.attackPaths)
     DomainPrefixes   = [ordered]@{ endpoint = @('Device_', 'Endpoint_'); identity = @('Identity_'); azure = @('Azure_'); publicip = @('PublicIP_') }
     # the customer-action codes of data-model/errors.locked.json this file can raise
-    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; SupportQueryIdsMissing = 'si-upd-0820'; WakeRightsFinding = 'si-upd-0811'; WakeCheckNotDone = 'si-upd-0816'; WakeStartsOff = 'si-upd-0817'; WakeJobChanged = 'si-upd-0812'; VaultForeignRoles = 'si-upd-0813'; PostRollDbInitPending = 'si-upd-0814'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
+    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; SupportQueryIdsMissing = 'si-upd-0820'; WakeRightsFinding = 'si-upd-0811'; WakeCheckNotDone = 'si-upd-0816'; WakeStartsOff = 'si-upd-0817'; EngineRgRightKept = 'si-upd-0821'; WakeJobChanged = 'si-upd-0812'; VaultForeignRoles = 'si-upd-0813'; PostRollDbInitPending = 'si-upd-0814'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
                           AzurePermission = 'si-perm-1003'; ScoresPermission = 'si-perm-1004'; MailUnrestricted = 'si-mail-1101'; MailNotGranted = 'si-mail-1102'; MailNotVerified = 'si-mail-1103'
                           # #732: the pipeline runner (caj-si-flow) has no timer -- the pipeline never starts by itself
                           FlowRunnerNotScheduled = 'si-flow-1201'
@@ -1451,9 +1451,10 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.UpdaterWakeState WHERE Name IN (N'UpdaterWakeRights', N'UpdaterWakeDrift') AND UpdatedBy = N'caj-si-updater';
 -- ... and the post-roll run's database setup still pending for the installed release (si-upd-0814), and the queue starts off while the
--- engine cannot start the jobs itself (si-upd-0817) -- the updater's own rows
+-- engine cannot start the jobs itself (si-upd-0817), and the engine's resource-group job right kept because a per-job right did not
+-- read back (si-upd-0821, 'EngineJobGrants'.rgRight) -- the updater's own rows
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
-    INSERT @r (K, Name, T1, Txt) SELECT N'state', N'UpdaterWake.' + Name, UpdatedAt, Value FROM cfg.UpdaterWakeState WHERE Name IN (N'DbJobPostRoll', N'UpdaterRelease', N'UpdaterWakeOff') AND UpdatedBy = N'caj-si-updater';
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', N'UpdaterWake.' + Name, UpdatedAt, Value FROM cfg.UpdaterWakeState WHERE Name IN (N'DbJobPostRoll', N'UpdaterRelease', N'UpdaterWakeOff', N'EngineJobGrants') AND UpdatedBy = N'caj-si-updater';
 -- B-L3: when the table was made (a record missing a day after that is raised, never silence)
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', N'UpdaterWakeTable', o.create_date, N'' FROM sys.objects AS o WHERE o.object_id = OBJECT_ID(N'cfg.UpdaterWakeState');
@@ -1473,6 +1474,10 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND OBJECT_ID(N'cfg.SupportQueryIn
     IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportApp' AND LEN(LTRIM(RTRIM(Value))) > 0 AND UpdatedAt < DATEADD(DAY, -1, SYSUTCDATETIME()))
    AND NOT EXISTS (SELECT 1 FROM cfg.SupportQueryInstall WHERE Id = 1 AND TRY_CONVERT(uniqueidentifier, InstallId) IS NOT NULL AND TRY_CONVERT(uniqueidentifier, EnvironmentId) IS NOT NULL)
     INSERT @r (K, Name, T1, Txt) VALUES (N'state', N'SupportQueryIdsMissing', SYSUTCDATETIME(), N'');
+-- 3.1.100 (si-upd-0820): the updater's registration of the support read identity at Invardia, on every updater run -- its
+-- own row (the engine is refused every change of it: cfg.TR_InstallState_UpdaterRows)
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', N'SupportQueryRegister', UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'SupportQueryRegister' AND UpdatedBy = N'caj-si-updater';
 -- 3.1.85: the failed statistics refreshes (Database.statsRefreshFailed; SI-DataStatistics.ps1 Save-SIDataStatisticsFailure)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'StatisticsRefreshFailed';
@@ -3733,7 +3738,9 @@ function Get-SIHeartbeatWarnings {
                         recent executions ran with an override (cfg.SupportQueryInstall's DriftJson state changed, checked within 3 days
                         -- the updater's compare, setup\_shared\SI-SupportQuerySetup.ps1); since = when it was first seen
           si-upd-0820   SUPPORT-CHANGE-SIGNED-1: a Support app is recorded for more than a day but the install's own Invardia ids
-                        (cfg.SupportQueryInstall) are not -- every signed support-session open is refused until the update records them
+                        (cfg.SupportQueryInstall) are not -- every signed support-session open is refused until the update records them;
+                        3.1.100: also while the updater's last registration of the support read identity at Invardia did not
+                        succeed (cfg.InstallState 'SupportQueryRegister' state not-registered, within 3 days; since = its first)
           si-upd-0811   d9d532f5: SECURITY -- the engine identity holds more than "Storage Queue Data Message Sender" on a wake queue
                         (si-wake-*; cfg.UpdaterWakeState 'UpdaterWakeRights' state finding (proven only), the updater's read-back within 3 days,
                         setup\_shared\SI-UpdaterWakeSetup.ps1); since = when first found
@@ -3816,6 +3823,15 @@ function Get-SIHeartbeatWarnings {
     }
     # SUPPORT-CHANGE-SIGNED-1: the install's own Invardia ids are not recorded -- every signed support-session open is refused
     if (& $stateRow 'SupportQueryIdsMissing') { & $add $c.WarningCodes.SupportQueryIdsMissing $NowUtc }
+    # 3.1.100: the updater's registration of the support read identity at Invardia did not succeed on its last run (no key, no
+    # install id, no identity, a refusal, no answer -- cfg.InstallState 'SupportQueryRegister', written on EVERY updater run,
+    # checked within 3 days); since = when it first was not registered. The same code, no new wire key
+    $sqg = & $json (& $stateRow 'SupportQueryRegister')
+    if ($sqg -and "$($sqg.state)" -eq 'not-registered') {
+        $sgAt = ConvertTo-SIHeartbeatTime $(if ($sqg.PSObject.Properties['checkedUtc']) { $sqg.checkedUtc } else { $null })
+        $sgSince = ConvertTo-SIHeartbeatTime $(if ($sqg.PSObject.Properties['sinceUtc']) { $sqg.sinceUtc } else { $null })
+        if ($sgAt -and ($NowUtc - $sgAt).TotalDays -le 3 -and ($NowUtc - $sgAt).TotalHours -ge -1) { & $add $c.WarningCodes.SupportQueryIdsMissing $(if ($sgSince -and $sgSince -le $NowUtc) { $sgSince } else { $sgAt }) }
+    }
     # B-M2 / F2: THIS copy is computed by the engine -- a CONVENIENCE only (it also reports when the customer switched the run
     # report's telemetry off on the job). The authoritative report of si-upd-0811 / 0812 is the
     # updater's own run report to Invardia (container\updater\Start-SIUpdater.ps1 Invoke-SIUpdaterFailureReport), independent of the engine.
@@ -3859,6 +3875,14 @@ function Get-SIHeartbeatWarnings {
         $wfAt = ConvertTo-SIHeartbeatTime $(if ($wkf.PSObject.Properties['checkedUtc']) { $wkf.checkedUtc } else { $null })
         $wfSince = ConvertTo-SIHeartbeatTime $(if ($wkf.PSObject.Properties['sinceUtc']) { $wkf.sinceUtc } else { $null })
         if ($wfAt -and ($NowUtc - $wfAt).TotalDays -le 3) { & $add $c.WarningCodes.WakeStartsOff $(if ($wfSince -and $wfSince -le $NowUtc) { $wfSince } else { $wfAt }) }
+    }
+    # framework RIGHTS-1 7b (si-upd-0821): the updater KEPT the engine's resource-group job right because a per-job right did not
+    # read back (or the removal did not read back) -- its record 'EngineJobGrants'.rgRight (checked within 3 days), since it began
+    $ejg = & $json (& $stateRow 'UpdaterWake.EngineJobGrants')
+    if ($ejg -and $ejg.PSObject.Properties['rgRight'] -and $ejg.rgRight -and "$($ejg.rgRight.code)" -eq $c.WarningCodes.EngineRgRightKept) {
+        $egAt = ConvertTo-SIHeartbeatTime $(if ($ejg.PSObject.Properties['checkedUtc']) { $ejg.checkedUtc } else { $null })
+        $egSince = ConvertTo-SIHeartbeatTime $(if ($ejg.rgRight.PSObject.Properties['sinceUtc']) { $ejg.rgRight.sinceUtc } else { $null })
+        if ($egAt -and ($NowUtc - $egAt).TotalDays -le 3) { & $add $c.WarningCodes.EngineRgRightKept $(if ($egSince -and $egSince -le $NowUtc) { $egSince } else { $egAt }) }
     }
     # 3.1.92: the post-roll run's database setup did not run in the release's own code yet (cfg.UpdaterWakeState
     # 'DbJobPostRoll' state pending -- the updater's own row, the engine may not write it) for the release the updater recorded

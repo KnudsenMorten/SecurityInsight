@@ -257,3 +257,77 @@ $global:LASTEXITCODE = 1
         $su | Should -Match "Get-SIKeyVaultSecretValue -VaultName \(& \`$get 'SI_UPDATER_KEY_VAULT'\) -Name 'SI-Invardia-InstallKey'"
     }
 }
+Describe 'Invardia fix requests 922d624b / 2f73f655: the updater''s WARNINGS reach Invardia as warnings, with their code' {
+    BeforeEach {
+        $global:SI_UpdaterFailures = New-Object System.Collections.Generic.List[object]; $global:SI_UpdaterStep = ''
+        $global:SI_TelemetryHalted = $false; $global:SI_Telemetry_Enabled = $null
+    }
+    It 'si-upd-0814 (post-roll) and si-upd-0816 (updater-wake) in a run that ended 0: Outcome warning (success-partial), the code in front of the text, on the record and in Reports[]' {
+        Add-SIUpdaterFailure -Step 'post-roll' -Text 'the post-roll database setup is still pending (a pipeline run)' -Code 'si-upd-0814'
+        Add-SIUpdaterFailure -Step 'updater-wake' -Text 'the check of the update queues could not be completed (HTTP 503)' -Code 'si-upd-0816'
+        $c = New-Capture
+        $r = @(Send-SIUpdaterFailureReports -ExitCode 0 -On $true -InstallKey 'inv-TESTKEY-0123456789' -Context $script:Id -Transport $c.Transport)
+        $r.Count | Should -Be 2
+        $c.List.Count | Should -Be 2
+        $pr = @($c.List | Where-Object { $_.FailedStep -eq 'post-roll' })[0]
+        $pr.Outcome | Should -Be 'warning' -Because 'a warning record is never a failed update (ExitReason success-partial)'
+        $pr.ErrorText | Should -Match '^si-upd-0814: the post-roll database setup'
+        $pr.Code | Should -Be 'si-upd-0814'
+        @($pr.Reports | ForEach-Object Code) | Should -Contain 'si-upd-0814'
+        $wk = @($c.List | Where-Object { $_.FailedStep -eq 'updater-wake' })[0]
+        $wk.Outcome | Should -Be 'warning'
+        $wk.ErrorText | Should -Match '^si-upd-0816: '
+        $wk.Code | Should -Be 'si-upd-0816'
+        @($wk.Reports | ForEach-Object Code) | Should -Contain 'si-upd-0816'
+    }
+    It 'a text that already names its code is not prefixed twice' {
+        Add-SIUpdaterFailure -Step 'post-roll' -Text 'si-upd-0814: still pending' -Code 'si-upd-0814'
+        $c = New-Capture
+        $null = Send-SIUpdaterFailureReports -ExitCode 0 -On $true -InstallKey 'inv-TESTKEY-0123456789' -Context $script:Id -Transport $c.Transport
+        $c.List[0].ErrorText | Should -Be 'si-upd-0814: still pending'
+    }
+    It 'a si-upd-0803 roll failure stays a FAILURE (Outcome failed, ExitReason error), with its code on the record' {
+        Add-SIUpdaterFailure -Step 'roll' -Text 'si-upd-0803: 2 of 22 job(s) not rolled' -Code 'si-upd-0803'
+        Add-SIUpdaterFailure -Step 'post-roll' -Text 'pending' -Code 'si-upd-0814'
+        $c = New-Capture
+        $null = Send-SIUpdaterFailureReports -ExitCode 1 -On $true -InstallKey 'inv-TESTKEY-0123456789' -Context $script:Id -Transport $c.Transport
+        $roll = @($c.List | Where-Object { $_.FailedStep -eq 'roll' })[0]
+        $roll.Outcome | Should -Be 'failed'
+        $roll.Code | Should -Be 'si-upd-0803'
+        @($c.List | Where-Object { $_.FailedStep -eq 'post-roll' })[0].Outcome | Should -Be 'warning'
+    }
+    It 'Send-SITelemetryFailure puts -Code on the record itself (Code), as a report''s head code is' {
+        $c = New-Capture
+        $null = Send-SITelemetryFailure -Job updater -Step 'post-roll' -ErrorMessage 'x' -Code 'si-upd-0814' -Partial -Context $script:Id -Transport $c.Transport
+        $c.List[0].Code | Should -Be 'si-upd-0814'
+        $c.List[0].Outcome | Should -Be 'warning'
+        $c2 = New-Capture
+        $null = Send-SITelemetryFailure -Job updater -Step 'roll' -ErrorMessage 'x' -Context $script:Id -Transport $c2.Transport
+        $c2.List[0].PSObject.Properties['Code'] | Should -BeNullOrEmpty -Because 'no code known = none made up'
+    }
+    It 'si-upd-0811 is ONLY a proven finding of the queue check; "not checked" stays the info line + si-upd-0816' {
+        $wl = Join-Path $script:SIRoot 'setup\_shared\SI-UpdaterWakeSetup.ps1'
+        . $wl
+        $script:WkAns = $null
+        Mock Invoke-SIUpdaterWakeConverge { $script:WkAns }
+        $script:Rec = [System.Collections.Generic.List[string]]::new()
+        Mock Add-SIUpdaterFailureIf { $script:Rec.Add(('{0}|{1}' -f $Step, $Code)) }
+        $q = @((Get-SIUpdaterWakeSetupContract).Queues)
+        # not checked: nothing proven
+        $script:WkAns = [pscustomobject]@{ State = 'on'; Ready = $q; Findings = @(); Unchecked = @('the roles of the account could not be read (HTTP 503)'); Drift = @(); Declined = ''
+                                           Lines = @([pscustomobject]@{ Level = 'info'; Text = 'updater wake: the roles could not be read -- not checked' }) }
+        $null = Invoke-SIUpdaterWakeStep -SubscriptionId 's' -ResourceGroup 'rg' -Arm { param($m, $p, $b) $null } -Lib $wl -Sleep { param($s) }
+        @($script:Rec | Where-Object { $_ -like '*|si-upd-0811' }).Count | Should -Be 0 -Because 'a check not completed is never a security finding'
+        @($script:Rec | Where-Object { $_ -eq 'updater-wake|si-upd-0816' }).Count | Should -Be 1
+        # a proven finding: si-upd-0811
+        $script:Rec.Clear()
+        $script:WkAns = [pscustomobject]@{ State = 'on'; Ready = $q; Findings = @('the engine holds Storage Queue Data Contributor on si-wake-updater'); Unchecked = @(); Drift = @(); Declined = ''; Lines = @() }
+        $null = Invoke-SIUpdaterWakeStep -SubscriptionId 's' -ResourceGroup 'rg' -Arm { param($m, $p, $b) $null } -Lib $wl -Sleep { param($s) }
+        @($script:Rec | Where-Object { $_ -eq 'updater-wake|si-upd-0811' }).Count | Should -Be 1
+        @($script:Rec | Where-Object { $_ -like '*|si-upd-0816' }).Count | Should -Be 0
+        # and in the code: the only place that raises the finding code is the Findings line
+        $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
+        @([regex]::Matches($u, '\$wc\.FindingCode')).Count | Should -Be 1
+        $u | Should -Match ([regex]::Escape('if (@($r.Findings).Count) { Add-SIUpdaterFailureIf ''updater-wake'''))
+    }
+}

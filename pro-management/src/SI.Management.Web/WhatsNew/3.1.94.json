@@ -2,12 +2,12 @@
   "version": "3.1.94",
   "date": "2026-12-15",
   "type": "security",
-  "summary": "Security update: rebuilt with Microsoft's .NET 10.0.405 SDK image (15 December 2026).",
+  "summary": "Security update: SecurityInsight now runs on Microsoft's newest security fixes of 15 December 2026, with nothing for you to do.",
   "new": [],
   "fixes": [
     {
-      "title": "Security updates for the base images",
-      "text": "SecurityInsight's containers are rebuilt with Microsoft's .NET 10.0.405 SDK image of 15 December 2026. The web app and MCP server run on Microsoft's newest ASP.NET Core image, which is from 8 December."
+      "title": "Microsoft's newest security fixes",
+      "text": "Every part of SecurityInsight is rebuilt on Microsoft's .NET 10.0.405 of 15 December 2026, which carries Microsoft's latest security fixes. The web app uses Microsoft's newest web image, from 8 December."
     }
   ]
 }

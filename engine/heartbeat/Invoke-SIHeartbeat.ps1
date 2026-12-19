@@ -93,7 +93,7 @@ try {
 # 3.1.85: and when the Detailed Risk Analysis step has stored its findings (findings-stored) -- Invardia's release gate
 # (RELEASE-KPI-GATE-1) reads "Findings intact" from Security.domains[] right after it.
 $extraWhy = "$([Environment]::GetEnvironmentVariable('SI_HEARTBEAT_EXTRA'))".Trim().ToLowerInvariant()
-$extra = ($extraWhy -in @('support-access', 'run-start', 'run-end', 'findings-stored'))
+$extra = ($extraWhy -in @('support-access', 'run-start', 'run-end', 'findings-stored', 'image-result'))
 # HB-EDGE-1 cap (framework HEARTBEAT-FIELDS, 2026-12-08): at most ONE edge heartbeat per 15 min per install
 # (engine\_shared\SI-HeartbeatEdgeCap.ps1, row cfg.InstallState 'HeartbeatEdge'). No database = every edge goes, as before.
 $edgeGate = $null; $edgeRunId = ''

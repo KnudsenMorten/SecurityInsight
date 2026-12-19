@@ -604,6 +604,12 @@ function Invoke-SIUpdaterAppRoll {
         if ($code -and $prev -match '@sha256:[0-9a-f]{64}$' -and (Get-Command -Name Get-SIUpdaterSharedImage -ErrorAction SilentlyContinue)) {
             $st = Get-SIUpdaterSharedImage -Resource $app -LoginServer $LoginServer -Repo $p.Repo -CodeVersion $code
             if ($st.Ok) { $done.Add(("{0} already runs {1} on the newer Microsoft base the security image update put in" -f $p.App, $code)); continue }
+            # the registry could not say which image it is (Known = $false): what runs is KEPT, never rolled blind -- said. ONLY when its own
+            # version mark is this version: an app on an earlier version is rolled, never recorded as updated on the old code
+            if (-not $st.Known -and (& $markOf $app) -ceq $code) {
+                $kw = 'WARNING: {0} runs an image the security image update may have put in, and the registry could not say which ({1}) -- it keeps the image it runs; the next update checks again' -f $p.App, $st.Why
+                Write-UpdLog $kw; $done.Add($kw); continue
+            }
         }
         if (-not (Test-SIUpdaterImageTag -LoginServer $LoginServer -Repo $p.Repo -Tag $appTag)) {
             Write-UpdLog ("building {0}:{1}" -f $p.Repo, $appTag)

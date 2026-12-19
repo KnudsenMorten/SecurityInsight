@@ -562,6 +562,25 @@ Describe '3.1.92 the post-roll run starts the database setup job again -- the re
         $w.Starts[1].Env['SI_DBINIT_SUPPORT_READ'] | Should -Be $script:SrCid
         $w.Grants.Contains('support-read') | Should -BeTrue -Because 'N''s grant is applied within the update that installed N'
     }
+    It 'fix request 922d624b (d): a pending mark of an IMAGE-ONLY version of the running release is closed (skipped: image-only, code-identical) -- the job is not started, never tried for ever' {
+        $w = New-PdWorld
+        $ver = Get-SIUpdaterReleaseVersion -SIRoot $script:SIRoot
+        $ver | Should -Match '^\d+\.\d+\.\d+$' -Because 'the release this code is'
+        $w.Rows['DbJobPostRoll'] = ('{{"version":"{0}.7","state":"pending","at":"2026-12-13T00:00:00Z","lastTry":"2026-12-13T00:00:00Z","tries":4,"why":"skipped: waits"}}' -f $ver)
+        $seams = @{ Arm = $w.ArmSeam; Lists = $w.Lists; Graph = { param($m, $u, $b) throw 'x' }; GraphRoles = { $null }; Sleep = { param($s) }; TimeoutSeconds = 60; LateResultSeconds = 0; SettleWaits = @()
+                    RegistryServer = 'acr.azurecr.io'; Digest = $script:RunDigest; ExitGate = { param($h) }; Gate = { param($h) [pscustomobject]@{ Go = $true; LockTaken = $true; Reason = 'test' } } }
+        $r = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $script:SIRoot -Store $w.Store -ResourceGroup 'rg' -SubscriptionId 's' -Seams $seams
+        $w.Starts.Count | Should -Be 0 -Because 'the same code already ran its database setup'
+        $m = $w.Rows['DbJobPostRoll'] | ConvertFrom-Json
+        $m.state | Should -Be 'done'
+        $m.why | Should -Be 'skipped: image-only (code-identical)'
+        $m.version | Should -Be "$ver.7"
+        $r.Action | Should -Be 'skipped'
+        # a pending mark of ANOTHER code version (not an image-only one of this release) is still left alone
+        $w.Rows['DbJobPostRoll'] = '{"version":"0.0.1.3","state":"pending","at":"2026-12-13T00:00:00Z","lastTry":"2026-12-13T00:00:00Z","tries":1,"why":"skipped: waits"}'
+        $null = Invoke-SIUpdaterPostRollDbInitPending -SIRoot $script:SIRoot -Store $w.Store -ResourceGroup 'rg' -SubscriptionId 's' -Seams $seams
+        ($w.Rows['DbJobPostRoll'] | ConvertFrom-Json).state | Should -Be 'pending'; $w.Starts.Count | Should -Be 0
+    }
     It 'a skipped post-roll dbinit stays pending and runs at the next updater run, not the next update' {
         $w = New-PdWorld
         $ver = Get-SIUpdaterReleaseVersion -SIRoot $script:SIRoot

@@ -13,6 +13,24 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.103 — Security image updates are no longer undone while a check waits, and rights checks only warn
+
+### Security
+- **security: a new result of an image update is in the status report to Invardia within about 15 minutes**, no longer only
+  at the next half hour.
+- **security: a new image is not undone only because no run has finished on it yet.** The new image stays, and the next
+  check reads it again.
+- **security: the image update job also moves its own image to Microsoft's newest one**, last, after every other part; if
+  its new image fails, it goes back to the released one.
+- **security: a rights check only warns.** It never holds an image update or a release.
+- **security: your installation registers its support read access with Invardia on every update run**, not only when a new
+  version is installed.
+- **security: a support change request that the update refuses to carry out is written to the audit trail**, with the
+  reason.
+
+### Fixes
+- **fix: warnings from an update reach Invardia as warnings with their code**, not as failed updates.
+
 ## v3.1.102 — Invardia Support can add a person again when earlier support sessions are on record
 
 ### Fixes

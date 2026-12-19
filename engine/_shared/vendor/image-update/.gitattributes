@@ -1,2 +1,2 @@
-# SHARED-METHOD-1 pick 1: Invardia's shared image-update job (shared/image-update, 1.0.0, commit 9d5837908a95be8dd26f6c51c281bf5fd218713e), vendored BYTE FOR BYTE (SHA256SUMS.txt is checked by tests/pester/SIv3-SharedImageVendor.Tests.ps1) -- never convert line ends. Run at every install as caj-si-image-update.
+# SHARED-METHOD-1 pick 1: Invardia's shared image-update job (shared/image-update, 1.2.2, commit 0c9f097e9fb62159fad907df020c08c881821eb9), vendored BYTE FOR BYTE (SHA256SUMS.txt is checked by tests/pester/SIv3-SharedImageVendor.Tests.ps1) -- never convert line ends. Run at every install as caj-si-image-update.
 * -text

@@ -288,6 +288,20 @@ function Invoke-SISupportAccessAddApply {
                 ticket = $(if ($envObj) { [string]$envObj['ticket'] } else { '' }); principal = $res.PrincipalId; role = $res.Role })
             try { $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name RemoveHandover) @{ Name = $name } 'nonquery' }
             catch { & $say ('support change {0}: the hand-over row could not be removed ({1}) -- read again, it is refused as a replay' -f $res.RequestId, (& $err $_)) }
+            # Invardia security ruling 2026-12-18: a request NOT carried out is on the audit trail too (support.change.refuse) --
+            # also one refused before its claim (schema / expired / session / consent / ...), which has no journal row; a write
+            # that fails is said, never a reason to stop
+            if ($res.Result -notin 'added', 'raised', 'already') {
+                try {
+                    if (-not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) { $af = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', 'pro-settings', 'SI-Audit.ps1'); if (Test-Path -LiteralPath $af) { . $af } }
+                    $aw = @{ Invoke = $Store.Invoke; Action = 'support.change.refuse'; ActorSource = 'job'; Outcome = $(if ($res.Result -eq 'failed') { 'error' } else { 'refused' })
+                             CorrelationId = [string]$res.RequestId; Target = $(if ($res.PrincipalId) { [string]$res.PrincipalId } else { 'access-add' })
+                             Reason = $(if ($res.Why) { '{0}: {1}' -f $res.Result, $res.Why } else { [string]$res.Result })
+                             After = [ordered]@{ requestId = [string]$res.RequestId; result = [string]$res.Result; ticket = $(if ($envObj) { [string]$envObj['ticket'] } else { '' }); role = [string]$res.Role; claimed = [bool]$claimed }
+                             NoAttribution = $true; Log = { param($l, $m) } }
+                    if (-not (Write-SIAuditEvent @aw)) { & $say ('support change {0}: its refusal could not be written to the audit trail' -f $res.RequestId) }
+                } catch { & $say ('support change {0}: its refusal could not be written to the audit trail ({1})' -f $res.RequestId, (& $err $_)) }
+            }
             if ($res.Why) { & $say ('support change {0}: {1} -- {2}' -f $res.RequestId, $res.Result, $res.Why) }
             elseif ($res.Result -in 'added', 'raised') { & $say ('support change {0}: {1} {2} as {3}, read back (change {4})' -f $res.RequestId, $res.Result, $res.PrincipalId, $res.Role, $res.ChangeId) }
             & $say (Get-SISupportAccessAddLine -Stage apply -RequestId $res.RequestId -Result $res.Result -Principal $res.PrincipalId -Role $res.Role -ChangeId $res.ChangeId -Row $(if ($res.Contains('RowAfter')) { [string]$res.RowAfter } else { '' }))

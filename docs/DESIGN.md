@@ -11453,10 +11453,10 @@ A security fix in a base image must not wait for the nightly update. Next to `ca
 #### Microsoft's newest base image on the running version -- `caj-si-image-update`
 
 An install gets `caj-si-image-update` too once its conditions are met (not with the update itself), on `'*/15 * * * *'` UTC: Invardia's shared image update, the same tool in every
-product (`engine/_shared/vendor/image-update`, carried byte for byte). **When it is made:** by a SecurityInsight update, once the
-engine identity holds its job right on each of its own jobs and no longer on the whole resource group. SecurityInsight gives the rights
-per job and reads them back; Invardia's support then takes the one on the resource group off, once per install (SecurityInsight never
-removes it), and the next update makes the job. While an install does not have the job, the heartbeat says why
+product (`engine/_shared/vendor/image-update`, carried byte for byte). **When it is made:** by a SecurityInsight update or the
+image check, once the updater signs in as its managed identity and the install has its install key and its ring. The engine
+identity's job right on the whole resource group only warns (si-upd-0821); the updater takes it off once this job has run green
+at the install (see "The engine's job right is per job"). While an install does not have the job, the heartbeat says why
 (`Update.imageUpdateWarning`). Until then Microsoft's newest base image comes with the SecurityInsight updates. It takes Microsoft's newest base image on the version the
 install runs: it builds that version again in the install's own registry, points each job and app at the new image by its
 digest, proves it and goes back by itself when a step fails. A running execution keeps the image it started with.
@@ -11464,10 +11464,21 @@ digest, proves it and goes back by itself when a step fails. A running execution
 * **The job** (`setup/_shared/SI-ImageUpdateJob.ps1`) is made from the updater job: its image, identity and registry pull
   identity, no secret of its own, 2 CPU / 4 GiB (it packs the release for the build in memory), one run at a time, 3,600 seconds
   at most. Its size and limits are its own: no size step changes them. Whether it may be made at an install is decided in one
-  place, `Test-SIImageUpdateJobMayBeMade`: among its conditions, the engine identity's job right on the resource group reads as
-  gone (`Get-SIEngineJobRgRightState` = `yes`); a job that is there is kept right. On a private registry its builds run on the install's build pool, which it scales up
+  place, `Test-SIImageUpdateJobMayBeMade`. The engine identity's job right on the resource group (`Get-SIEngineJobRgRightState`)
+  is NOT one of its conditions: any answer but `yes` is a warning (si-upd-0821) and the job is made all the same (owner
+  2026-12-18, relayed by Invardia: *"it is blocking rollouts more than it protects"* -- a rights check may warn, never block an
+  image update or a release); a job that is there is kept right. On a private registry its builds run on the install's build pool, which it scales up
   and back to 0 itself. The pool is shared: an update never takes the agents from a build of the other, and leaves a pool the
   image update scaled up to it.
+* **Its own image moves too (tool 1.1.0, IMAGE-JOB-SELF-SWAP-1, framework IMAGE-NO-VERSION-1 point 5).** The map names
+  `caj-si-image-update` by name, as a `job` (never the proof job) of the entry whose image it runs -- the updater's -- with its
+  `invardia-code-version` tag like the others. The tool swaps it LAST, for its next execution. The keeper keeps that image when
+  the registry names it the shared update's build (or its way back); anything else goes back to the updater's image, without a
+  SECURITY finding. **The updater's put-back** (`Invoke-SIImageUpdateJobPutBack`, every image check and every update end, before
+  the keeper): when the job's image is not the released one (the release tag the updater runs, `si-updater-image`, by the
+  registry's digest) AND its record `invardia-iu-self` says `broken` or its last 3 executions since that change failed, the
+  released image is written back by digest -- one template PATCH, tags merged, mark `si-image-update-putback`, read back, never
+  while it runs; it goes on the run report.
 * **An app that runs on demand** gets 120 seconds to wake before the image update judges it.
 * **Kept right: the job is compared in full every 15 minutes** -- by every image check, before anything else in that check, and
   once more at the end of every update run -- with the job SecurityInsight writes: image, command, arguments, every variable,
@@ -12075,8 +12086,11 @@ job's queue is ready.
 
 The engine identity holds "Container Apps Jobs Contributor" on each job that runs as the engine, one assignment per job, kept by
 the updater on every run and read back (`setup/_shared/SI-EngineJobGrants.ps1`). A new install also gets the role on its
-resource group: until the updater has proven the five queues, the engine starts those jobs directly. Invardia's Support app
-takes that one assignment off once per install, after the per-job ones read back; SecurityInsight never removes it. Setup run
+resource group: until the updater has proven the five queues, the engine starts those jobs directly. The updater takes that one
+assignment off (`Invoke-SIEngineJobRgRightRemove`, framework RIGHTS-1 7b) only when every per-job one reads back again, the
+five queues are ready, and Invardia's shared image-update job has run green at the install at least once (its own result tag
+`invardia-iu-result` = `applied`, `nothing-new` or `nothing-to-move`; the first green run is kept in the record as
+`rgRight.imageGreenUtc`) -- never before (owner 2026-12-18). Setup never removes it. Setup run
 again (`Bootstrap-ContainerAppJob.ps1`, `Grant-SIIdentity.ps1`) does not put it back (`Get-SIEngineJobRgGrantDecision`); only
 the switch `-RestoreEngineGroupJobRight` gives it on purpose.
 
@@ -13935,6 +13949,10 @@ timeout; a failure is said once and the job still ends well.
 (outside the half hour's claim, the same record and send rule) when a run starts, when the Detailed Risk Analysis step has
 stored its findings (since 3.1.85 -- the figures Invardia's release gate reads arrive within minutes), and when the run ends;
 at most once per run and edge, and a start that fails is one line, never a failed step.
+2026-12-18 (Invardia ruling, security): a new image-update result (phase done, result or sequence changed) sends the full heartbeat at once, not on the hourly cycle.
+The 15-minute image check reads `caj-si-image-update`'s own result and starts one extra execution (`SI_HEARTBEAT_EXTRA` =
+`image-result`, outside the half hour's claim) per new sequence + result (`Invoke-SIUpdaterImageResultHeartbeat`; the last one
+sent is the updater's row `cfg.InstallState` `ImageResultHeartbeat`).
 
 **The licence on the heartbeat (framework LICENCE-REQUEST + HEARTBEAT-FIELDS, 3.1.86, #1616).** `LicenceId`, `LicenceState`
 and `GraceUntil` come from `Get-SIHeartbeatLicenceFields` (pure): the job's OWN read of `SI-License` when it found a licence

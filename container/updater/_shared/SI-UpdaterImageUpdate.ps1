@@ -251,12 +251,12 @@ function Invoke-SIUpdaterPostRollImageJob {
     <# The image update job at the end of a post-roll run: made / kept right by the code of the release just installed. That run
        reads no manifest, so the ring is not known to it: a job that is there keeps its ring; one that is not is made by the next
        image check (at most 15 minutes later), which reads the ring. -Arm: test seam. Never throws. #>
-    param([hashtable]$Env = @{}, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Arm)
+    param([hashtable]$Env = @{}, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Arm, $SettingsStore)
     if (-not $Arm -and (Get-Module -Name Pester)) { return $null }
     $get = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])".Trim() } else { "$([Environment]::GetEnvironmentVariable($k))".Trim() } }
     $acr = & $get 'SI_UPDATER_ACR'; if (-not $acr) { return $null }
     $upd = 'caj-si-updater'; try { $upd = [string](Get-SIUpdaterInstallName -Role updater -Env $Env) } catch { }
-    $a = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; AcrName = $acr; UpdaterJob = $upd; Channel = ''; HasInstallKey = $null; Quiet = $true }; if ($Arm) { $a.Arm = $Arm }
+    $a = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; AcrName = $acr; UpdaterJob = $upd; Channel = ''; HasInstallKey = $null; Quiet = $true; SettingsStore = $SettingsStore }; if ($Arm) { $a.Arm = $Arm }
     Invoke-SIUpdaterImageUpdateJob @a
 }
 
@@ -494,19 +494,79 @@ function Save-SIUpdaterImageBases {
     } catch { & $log ('WARNING: the base images of the running images could not be recorded ({0}) -- the heartbeat sends what it knew' -f $_.Exception.Message); 'failed' }
 }
 
+$script:SIImageJobOwnReport = $false   # SI #1713: the image update job's own status report (IU_REPORT) is never switched on yet
+
+function Get-SIUpdaterImageJobReport {
+    <# May the image update job report its status to Invardia? The customer's setting SI_Telemetry_Enabled (the Settings page, then the
+       updater job's SI_TELEMETRY_ENABLED, else on) -> 'on' | 'off'. 'unknown' = the setting could not be read in this run (the job then
+       keeps what it has) -- never taken for "on". Never throws. #>
+    param($Store, [hashtable]$Env = @{})
+    try {
+        $get = { param($k) if ($Env.ContainsKey($k)) { [string]$Env[$k] } else { [string][Environment]::GetEnvironmentVariable($k) } }
+        $settings = $null
+        if ($Store -and $Store.Invoke) {
+            if (-not (Get-Command -Name Read-SIProSolutionSettings -ErrorAction SilentlyContinue)) { return 'unknown' }
+            $settings = Read-SIProSolutionSettings -Store $Store
+            if (-not $settings -or -not $settings.Ok) { return 'unknown' }
+        } elseif ((& $get 'SI_UPDATER_PRO_SQL_SERVER').Trim()) { return 'unknown' }
+        if (-not (Get-Command -Name Test-SIUpdaterTelemetryOn -ErrorAction SilentlyContinue)) { return 'unknown' }
+        if (Test-SIUpdaterTelemetryOn -Settings $settings -EnvValue (& $get 'SI_TELEMETRY_ENABLED')) { 'on' } else { 'off' }
+    } catch { 'unknown' }
+}
+
+function Get-SIUpdaterRunningCodeVersion {
+    <# The SecurityInsight version of the code that runs NOW: the VERSION file of this image (/si; the repository root in a test), never a
+       tag -- a tag on a job can be written by whoever may write the job. '' = not readable. Never throws. #>
+    param([string[]]$Candidates)
+    if (-not $Candidates) { $Candidates = @('/si', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..')) }
+    foreach ($root in $Candidates) {
+        try { $v = ([IO.File]::ReadAllText([IO.Path]::Combine($root, 'VERSION'))).Trim().TrimStart([char]0xFEFF); if ($v -match '^\d+\.\d+\.\d+(\.\d+)?$') { return $v } } catch { }
+    }
+    ''
+}
+
 function Invoke-SIUpdaterImageUpdateJob {
     <# caj-si-image-update compared in full and kept right (Invoke-SIImageUpdateJobEnsure). Quiet when it is as it must be; a change
        made outside SecurityInsight is a WARNING line and goes to the run's failure report. The rolling mark is not touched here.
        -OnlyExisting: the check between two updates (never makes the job, never waits for its run). Never throws. #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$AcrName,
           [string]$UpdaterJob = 'caj-si-updater', $Ring = $null, [ValidateSet('pro', 'community', '')][string]$Channel = 'pro',
-          [AllowEmptyString()][string]$Version = '', [AllowNull()][object]$HasInstallKey = $true, [scriptblock]$Arm, [switch]$Quiet, [switch]$OnlyExisting, [switch]$JobOnly, [scriptblock]$Now, $Store)
+          [AllowEmptyString()][string]$Version = '', [AllowNull()][object]$HasInstallKey = $true, [scriptblock]$Arm, [switch]$Quiet, [switch]$OnlyExisting, [switch]$JobOnly, [scriptblock]$Now, $Store,
+          [scriptblock]$Digest, [scriptblock]$SharedImage, $SettingsStore)
     $log = { param($m) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog $m } }
     try {
         if (-not (Get-Command -Name Invoke-SIImageUpdateJobEnsure -ErrorAction SilentlyContinue)) { & $log 'the image update job: not in this updater image (setup\_shared\SI-ImageUpdateJob.ps1 not loaded) -- nothing checked'; return $null }
         if (-not $Arm) { $Arm = Get-SIUpdaterImageUpdateArm }
+        # tool 1.1.0 (IMAGE-JOB-SELF-SWAP-1): the registry's answers -- the digest of a release tag, and whether the job's own image is
+        # the shared update's build of it -- through the updater's own REST (seams: -Digest, -SharedImage)
+        if (-not $Digest -and (Get-Command -Name Get-SIAcrManifestDigest -ErrorAction SilentlyContinue)) {
+            $Digest = { param($LoginServer, $Repo, $Tag) Get-SIAcrManifestDigest -Rest (Get-SIUpdaterRest) -LoginServer $LoginServer -Repo $Repo -Tag $Tag -ExpectedLoginServer $LoginServer } }
+        if (-not $SharedImage) {
+            # ... a build of the version THIS code is (IMAGE-NO-VERSION-1 pt 7): a build of an earlier version is not kept, so the job follows a
+            # code release. Never the job's own version tag: it says what the job ran, not what the install runs
+            # The registry could not say (Known = $false): the image stays when the job's own mark is this version -- never written over blind
+            $SharedImage = { param($Job, $LoginServer, $Repo)
+                $rv = Get-SIUpdaterRunningCodeVersion
+                $st = Get-SIUpdaterSharedImage -Resource $Job -LoginServer $LoginServer -Repo $Repo -CodeVersion $rv
+                if ($st -and -not $st.Ok -and -not $st.Known -and $rv -and [string](Get-SIIuProp $Job @('tags', (Get-SIImageMarkNames).Code)) -ceq $rv) { return [pscustomobject]@{ Ok = $true; Known = $false; Why = $st.Why } }
+                $st } }
+        # the updater's FALLBACK, BEFORE the keeper: the job's own new image broke and it could not roll itself back -> the released
+        # image by digest (framework IMAGE-NO-VERSION-1 pt 5)
+        if (Get-Command -Name Invoke-SIImageUpdateJobPutBack -ErrorAction SilentlyContinue) {
+            $pa = @{ Arm = $Arm; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; AcrName = $AcrName; UpdaterJob = $UpdaterJob }
+            if ($Digest) { $pa.Digest = $Digest }; if ($Now) { $pa.Now = $Now }
+            $pb = Invoke-SIImageUpdateJobPutBack @pa
+            foreach ($l in @($pb.Lines)) { & $log $l }
+            if ($pb.Action -in 'put-back', 'waiting') { & $log $pb.Reason }
+            if ($pb.Action -eq 'put-back' -and (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue)) { Add-SIUpdaterFailureIf 'settings' ([string]$pb.Reason) }
+        }
         $a = @{ Arm = $Arm; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; AcrName = $AcrName; UpdaterJob = $UpdaterJob; Phase = ''
-                Stage = (ConvertTo-SIUpdaterImageUpdateStage $Ring); Channel = $Channel; Version = $Version; HasInstallKey = $HasInstallKey }
+                Stage = (ConvertTo-SIUpdaterImageUpdateStage $Ring); Channel = $Channel; Version = $Version; HasInstallKey = $HasInstallKey; SharedImage = $SharedImage }
+        if ($Digest) { $a.Digest = $Digest }
+        # the job's OWN status report to Invardia stays OFF (Invardia 2026-12-19, as in the other products): the customer's setting reaches the
+        # job only through this check, so a customer's "off" would not reach it while the check is stopped or disabled. The heartbeat, which
+        # follows the setting itself, carries a new result at once. On again only when an "off" is proven to reach the job always (SI #1713)
+        $a.Report = if ($script:SIImageJobOwnReport) { Get-SIUpdaterImageJobReport -Store $(if ($SettingsStore) { $SettingsStore } else { $Store }) } else { 'off' }
         if ($OnlyExisting) { $a.OnlyExisting = $true; $a.WaitSeconds = 0 }
         if ($JobOnly) { $a.JobOnly = $true }
         if ($Now) { $a.Now = $Now }
@@ -524,7 +584,48 @@ function Invoke-SIUpdaterImageUpdateJob {
         if (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue) {
             if (@($r.Changed).Count) { Add-SIUpdaterFailureIf 'settings' ('SECURITY: the image update job caj-si-image-update was changed outside SecurityInsight ({0}): {1}' -f $(if ($r.Action -eq 'updated') { 'put back' } else { $r.Action }), (@($r.Changed) -join '; ')) }
             foreach ($l in @($r.Lines | Where-Object { $_ -match 'image update tags of' })) { Add-SIUpdaterFailureIf 'settings' ($l -replace '^WARNING: ', '') }
+            # owner 2026-12-18: the engine's job right on the resource group only WARNS -- the job was made all the same (si-upd-0821, a warning record)
+            foreach ($l in @($r.Lines | Where-Object { $_ -match '^WARNING: the image update job .*\(si-upd-0821\)' })) { Add-SIUpdaterFailureIf 'engine-job-rights' ($l -replace '^WARNING: ', '') 'si-upd-0821' }
         }
         $r
     } catch { & $log ('WARNING: the image update job could not be checked ({0}) -- the next update tries again' -f $_.Exception.Message); $null }
+}
+function Invoke-SIUpdaterImageResultHeartbeat {
+    <#
+        Invardia ruling 2026-12-18 (security): an image-update result never waits for the half-hour heartbeat. Every image check
+        reads caj-si-image-update's OWN result (its tags invardia-iu-phase / -result / -seq, written by Invardia's tool); when a
+        run has ENDED (phase '' or done) with a result or sequence this updater has not had sent yet, ONE extra execution of the
+        heartbeat job goes at once (SI_HEARTBEAT_EXTRA = image-result: the full heartbeat, outside the half hour's claim). The
+        sequence + result sent are recorded (cfg.InstallState 'ImageResultHeartbeat', the updater's own row) only when the start
+        was taken -- one extra send per new result, never a loop; a start that did not happen is tried at the next check.
+        -Arm as Invoke-SIImageUpdateJobEnsure's; -Store.Invoke the Pro database; -Start { param($Base) } -> @{ Started } (test
+        seam; default Start-SIHeartbeatEdge -Edge image-result). Returns @{ Action = none | running | known | sent | failed; Key }.
+        Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, $Store, [scriptblock]$Start)
+    $out = { param($a, $k) [pscustomobject]@{ Action = $a; Key = [string]$k } }
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return (& $out 'none' '') }
+        $n = Get-SIImageUpdateJobNames
+        $base = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $SubscriptionId, $ResourceGroup
+        $job = & $Arm 'GET' ('{0}/{1}' -f $base, $n.Job) $null $n.AppApi
+        if (-not $job) { return (& $out 'none' '') }
+        $tag = { param($k) "$(ConvertTo-SITagText (Get-SIIuProp $job @('tags', $k)))".Trim() }
+        $phase = & $tag 'invardia-iu-phase'; $result = & $tag 'invardia-iu-result'; $seq = & $tag 'invardia-iu-seq'
+        if (-not $result -and -not $seq) { return (& $out 'none' '') }
+        if ($phase -and $phase -ne 'done') { return (& $out 'running' '') }
+        $key = '{0}|{1}' -f $seq, $result
+        $row = 'ImageResultHeartbeat'
+        $last = [string](@(& $Store.Invoke ("SELECT CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'$row' AND UpdatedBy = N'caj-si-updater'), N'') END AS Value;") @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_ -and $_.PSObject.Properties['Value']) { $_.Value } })[0])
+        if ($last -ceq $key) { return (& $out 'known' $key) }
+        if (-not $Start) {
+            if (-not (Get-Command -Name Start-SIHeartbeatEdge -ErrorAction SilentlyContinue)) { return (& $out 'failed' $key) }
+            $Start = { param($B) Start-SIHeartbeatEdge -Base $B -Edge 'image-result' -Arm { param($m, $p, $b) Invoke-SIUpdaterArm -Method $m -Path $p -Body $b -ApiVersion '2025-07-01' -AllowNotFound:($m -eq 'GET') } }
+        }
+        $s = $null; try { $s = & $Start $base } catch { $s = $null }
+        if (-not $s -or -not $s.Started) { return (& $out 'failed' $key) }
+        $null = & $Store.Invoke "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL BEGIN IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = @Name) UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = @Name; ELSE INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (@Name, @Value, N'caj-si-updater'); END" @{ Name = $row; Value = $key } 'nonquery'
+        if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog ('the security image update has a new result ({0}, run {1}) -- the heartbeat was sent at once' -f $result, $seq) }
+        & $out 'sent' $key
+    } catch { & $out 'failed' '' }
 }

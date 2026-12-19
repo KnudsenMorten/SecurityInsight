@@ -1,5 +1,21 @@
 # What's new in SecurityInsight
 
+## 3.1.103 · 2026-12-18 · Security
+
+Security image updates are no longer undone while a check waits, and a rights check only warns.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Image update results are reported sooner** - A new result of a security image update is in the status report to Invardia within about 15 minutes. Nothing for you to do.
+- **New images stay while their check waits** - A new image is not undone only because no run has finished on it yet. It stays, and the next check reads it again.
+- **The image update job updates itself too** - The job now also moves its own image to Microsoft's newest one, last, after every other part. If its new image fails, it goes back to the released one.
+- **Rights checks only warn** - A missing or extra right gives a warning. It never holds a security image update.
+- **Smaller fixes** - Support read access is registered on every update run, and support change requests that the update refuses are in the audit trail. Warnings from an update reach Invardia as warnings.
+
 ## 3.1.102 · 2026-12-18 · Fix-only
 
 Invardia Support can again add a person to SecurityInsight when earlier support sessions are on record.
@@ -113,7 +129,7 @@ None in this version.
 
 ## 3.1.95 · 2026-12-16 · Security
 
-Security update: Microsoft's ASP.NET Core image of 15 December 2026.
+Security update: the web app now runs on Microsoft's newest security fixes of 15 December 2026.
 
 ### New features
 
@@ -121,11 +137,11 @@ None in this version.
 
 ### Fixes
 
-- **Security update for the web app's base image** - The web app and the MCP server run on Microsoft's newest ASP.NET Core image, which is from 15 December 2026.
+- **Newest security fixes for the web app** - The web app and the MCP server, which AI assistants connect to, now run on Microsoft's newest web image of 15 December 2026, with its latest security fixes.
 
 ## 3.1.94 · 2026-12-15 · Security
 
-Security update: rebuilt with Microsoft's .NET 10.0.405 SDK image (15 December 2026).
+Security update: SecurityInsight now runs on Microsoft's newest security fixes of 15 December 2026, with nothing for you to do.
 
 ### New features
 
@@ -133,7 +149,7 @@ None in this version.
 
 ### Fixes
 
-- **Security updates for the base images** - SecurityInsight's containers are rebuilt with Microsoft's .NET 10.0.405 SDK image of 15 December 2026. The web app and MCP server run on Microsoft's newest ASP.NET Core image, which is from 8 December.
+- **Microsoft's newest security fixes** - Every part of SecurityInsight is rebuilt on Microsoft's .NET 10.0.405 of 15 December 2026, which carries Microsoft's latest security fixes. The web app uses Microsoft's newest web image, from 8 December.
 
 ## 3.1.93 · 2026-12-13 · Feature update
 

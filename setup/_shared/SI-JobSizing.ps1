@@ -784,7 +784,7 @@ function Invoke-SIJobFloor {
     # #1637: never caj-si-support-query -- its run limit is the framework's 900 s (PRIVATE-SUPPORT-READ-1), its size its own;
     # its converge (setup\_shared\SI-SupportQuerySetup.ps1) writes the whole job on every update. 3.1.94: nor caj-si-image-update
     # (its size and limits are its own, setup\_shared\SI-ImageUpdateJob.ps1, compared every 15 minutes)
-    $mine = @(@($Jobs) | Where-Object { $_ -and [string]$_.name -like 'caj-si-*' -and [string]$_.name -ne 'caj-si-updater' -and [string]$_.name -notin @('caj-si-support-query', 'caj-si-image-update') -and (-not $UpdaterName -or [string]$_.name -ne $UpdaterName) })
+    $mine = @(@($Jobs) | Where-Object { $_ -and [string]$_.name -like 'caj-si-*' -and [string]$_.name -ne 'caj-si-updater' -and [string]$_.name -notin @('caj-si-support-query', 'caj-si-image-update', 'caj-si-updater-wake') -and (-not $UpdaterName -or [string]$_.name -ne $UpdaterName) })
     $add = { param($job, $action, $line) $results.Add([pscustomobject]@{ Job = $job; Action = $action; Line = $line }); $lines.Add($line) }
     foreach ($j in $mine) {
         $name = [string]$j.name

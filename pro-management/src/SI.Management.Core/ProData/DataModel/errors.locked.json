@@ -1411,6 +1411,64 @@
     "since": null
   },
   {
+    "code": "si-upd-0822",
+    "title": "The update job waits for its rights on the queues that start it",
+    "causeClass": "permission",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight starts some of its own jobs by putting a request on a queue, and the update job needs two rights to read those queues. At this install Invardia has not given them yet. Everything keeps working: those jobs are started the earlier way until then. Nothing is needed from you, and this message ends by itself.",
+    "internalNote": "Raised by the updater (Start-SIUpdater.ps1 Invoke-SIUpdaterWakeStep) as a warning on its run report, on every update while it lasts: the updater identity's 'Storage Queue Data Message Processor' or 'Storage Queue Data Reader' at one or more si-wake-* queues was READ and is not there (setup\\\\_shared\\\\SI-UpdaterWakeSetup.ps1, the result's Waiting). A role that could not be read is si-upd-0816, never this code; where the engine no longer holds the right to start the jobs itself, si-upd-0817 is raised instead. The updater never gives itself a data role (framework RIGHTS-1): Invardia's Support app gives the two roles, at each queue named, once per install. Invardia ruling 2026-12-18.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the queues named in the newest update's line with si-upd-0822. Invardia gives the updater identity the two roles at exactly those queues, through the Support app."
+      },
+      {
+        "who": "support",
+        "text": "The next update reads them back by itself and this message ends. Nothing else is changed at the install."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-upd-0821",
+    "title": "SecurityInsight keeps a broader job right because a narrower one did not read back",
+    "causeClass": "permission",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight narrows the right its engine has on its own jobs: from the whole resource group to each of its own jobs. At this install the broader right is still there, or the narrower right could not be confirmed on every job, so the broader right is kept for now. Everything keeps working, and Microsoft's newest security images are still applied automatically. SecurityInsight tries again at every update; nothing is needed from you unless support asks.",
+    "internalNote": "Framework RIGHTS-1 7b (Invardia agreed 2026-12-18). The updater (Start-SIUpdater.ps1 Invoke-SIUpdaterEngineJobGrantsStep -> setup\\_shared\\SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove) removes the engine identity's 'Container Apps Jobs Contributor' on the install's resource group only when every per-job assignment (one per engine-own job, stable name) reads back again right before the removal, the queue starts of the jobs of another identity are ready (cfg.UpdaterWakeState 'UpdaterWakeQueue' + 'UpdaterWakeRights'.ready names all five si-wake-* queues) and (owner 2026-12-18, relayed by Invardia: 'it is blocking rollouts more than it protects') Invardia's shared image-update job caj-si-image-update has run green at the install at least once (its tag invardia-iu-result applied / nothing-new / nothing-to-move, first seen kept as rgRight.imageGreenUtc; not yet = kept, no code). Raised when a per-job assignment did not read back (the resource-group right is KEPT, nothing else changed) or the removal did not read back as gone; also a WARNING line on the run report when caj-si-image-update is made while that right is still there or cannot be read (setup\\_shared\\SI-ImageUpdateJob.ps1 Test-SIImageUpdateJobMayBeMade). Record: cfg.UpdaterWakeState 'EngineJobGrants'.rgRight {state, code, sinceUtc, imageGreenUtc} (the updater's own row); raised by the heartbeat within 3 days of that record and on the updater's run report (step engine-job-rights, a warning, never a failed update). A rights check only warns: it never holds the image-update job, an image update or a release.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the newest update's log lines that start with 'engine job rights:': they name the job whose per-job right did not read back, or the removal that did not read back. Nothing is changed at the install for it: the next update (pulled by the install itself) grants, reads back and removes again by itself, and this message ends."
+      },
+      {
+        "who": "support",
+        "text": "If it is still raised after three updates, send those log lines to SecurityInsight: the fix comes in a release that the install pulls. Rights are never granted or removed by hand at the install unless the owner orders it."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
     "code": "si-upd-0820",
     "title": "Support cannot open a support session: the install's Invardia ids are not recorded",
     "causeClass": "unclassified",
@@ -1429,7 +1487,7 @@
     "steps": [
       {
         "who": "support",
-        "text": "Check that Invardia has registered the install for support queries (PUT /api/support/securityinsight/query-identity), then run the update once (Update now, or start caj-si-updater) and read cfg.SupportQueryInstall back through the Support app."
+        "text": "Nothing is changed at the install for it: SecurityInsight registers the install at Invardia on its next update run (pulled by the install itself) and records the ids, and this message ends. If it is still raised after three update runs, send the update log lines that start with 'support query:' to SecurityInsight: the fix comes in a release that the install pulls."
       }
     ],
     "lesson": null,

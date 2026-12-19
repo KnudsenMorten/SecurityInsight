@@ -8,8 +8,13 @@
       * every assignment is READ BACK (by its name; an equal assignment Azure already holds under another name counts);
       * the result is recorded in cfg.UpdaterWakeState 'EngineJobGrants' (when a database seam is given; written by the
         updater only -- the engine is DENIED every write there, B-M3; until 3.1.91 it was cfg.InstallState 'EngineJobGrants',
-        which the engine could write) -- the signal Invardia's Support app reads before it removes the old resource-group-wide
-        assignment ONCE per install. SI NEVER removes it.
+        which the engine could write);
+      * framework RIGHTS-1 7b (Invardia agreed 2026-12-18): the UPDATER removes the old resource-group-wide assignment itself
+        (Invoke-SIEngineJobRgRightRemove, -RemoveRgRight) -- only when every per-job assignment reads back again, the queue
+        starts of the jobs of another identity are ready AND (owner 2026-12-18) Invardia's shared image-update job has run green
+        at the install at least once (Get-SIEngineJobImageGreen); otherwise it is kept and nothing more changes (si-upd-0821 when a
+        per-job right did not read back). Its outcome is in the record ('EngineJobGrants'.rgRight). Setup never removes it.
+        That right never holds the image-update job itself: it only warns there (SI-ImageUpdateJob.ps1, si-upd-0821).
       * the engine identity is the one the queue start PINNED (cfg.UpdaterWakeState 'UpdaterWakeRights'.engine, B-M3) -- caj-si-flow's
         live identity only before the first pin; a caj-si-flow that runs as another identity gets nothing and is said.
     Run by Bootstrap-ContainerAppJob.ps1 (after its jobs are made), setup\Grant-SIIdentity.ps1 (its plan rows) and the updater on
@@ -27,6 +32,15 @@ $script:SIEngineJobGrants = [ordered]@{
     JobsApi  = '2025-01-01'
     Row      = 'EngineJobGrants'
     OwnJob   = 'caj-si-flow'                            # every container install has it; it runs as the engine identity
+    # the queues the engine starts the jobs of another identity through (setup\_shared\SI-UpdaterWakeSetup.ps1 Queues): all of
+    # them ready (cfg.UpdaterWakeState 'UpdaterWakeRights'.ready) before the resource-group right goes (Invoke-SIEngineJobRgRightRemove)
+    WakeQueues = @('si-wake-updater', 'si-wake-image-check', 'si-wake-dbinit', 'si-wake-index-build', 'si-wake-asset-tagging')
+    RgRightCode = 'si-upd-0821'                         # the resource-group right kept because a per-job right did not read back
+    # owner 2026-12-18: the resource-group right goes only after Invardia's shared image-update job has run green at the install
+    # (Get-SIEngineJobImageGreen): its own recorded result (the tool's tag) is one of these
+    ImageJob       = 'caj-si-image-update'
+    ImageResultTag = 'invardia-iu-result'
+    ImageGreen     = @('applied', 'nothing-new', 'nothing-to-move')
     # built-in roles that let their holder change Container Apps jobs (Get-SIEngineJobRgRightState; any other role: its definition is read)
     JobRoles = [ordered]@{ '4e3d2b60-56ae-4dc6-a233-09c8e5a82e68' = 'Container Apps Jobs Contributor'; 'b24988ac-6180-42a0-ab88-20f7382dd24c' = 'Contributor'; '8e3af657-a8ff-443c-a75c-2fe8c4bcb635' = 'Owner' }
     # built-in roles that do not, by their id (no definition is read for them): Reader, the storage data roles the engine holds, and
@@ -244,24 +258,178 @@ function Get-SIEngineJobRgGrantDecision {
         & $out $true ('{0} has no per-job assignment yet' -f $c.OwnJob)
     } catch { & $out $false ('whether "{0}" on the resource group was taken off here could not be read ({1}) -- not given; {2}' -f $c.RoleName, (("$($_.Exception.Message)") -split "`n")[0], $how) }
 }
+function Get-SIEngineJobWakeReadyState {
+    <# Are the queue starts of the jobs of ANOTHER identity on and ready at this install (the updater's own rows: cfg.UpdaterWakeState
+       'UpdaterWakeQueue' names the storage account, and 'UpdaterWakeRights'.ready names every queue the engine starts through)?
+       Then the engine needs no job right beyond its own jobs (.ops seclane-engine-job-rights section 2). @{ Ok; Why }. Never throws. #>
+    param([scriptblock]$Sql)
+    if (-not $Sql) { return [pscustomobject]@{ Ok = $false; Why = 'the install''s database is not reachable in this run, so the queue starts cannot be read' } }
+    try {
+        $row = { param($n) Read-SIEngineJobRowValue -Sql $Sql -Query ("SELECT CASE WHEN OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.UpdaterWakeState WHERE Name = N'$n' AND UpdatedBy = N'caj-si-updater'), N'') END AS Value;") }
+        if (-not "$(& $row 'UpdaterWakeQueue')".Trim()) { return [pscustomobject]@{ Ok = $false; Why = 'the queue start of the jobs of another identity is not on yet' } }
+        $rv = "$(& $row 'UpdaterWakeRights')".Trim()
+        $ready = @(); if ($rv) { $o = $rv | ConvertFrom-Json -ErrorAction Stop; if ($o -and $o.PSObject.Properties['ready']) { $ready = @($o.ready | ForEach-Object { [string]$_ }) } }
+        $want = @($script:SIEngineJobGrants.WakeQueues)
+        $miss = @($want | Where-Object { $ready -cnotcontains $_ })
+        if ($miss.Count) { return [pscustomobject]@{ Ok = $false; Why = ('the queue start is not proven ready for {0}' -f ($miss -join ', ')) } }
+        [pscustomobject]@{ Ok = $true; Why = '' }
+    } catch { [pscustomobject]@{ Ok = $false; Why = ('the queue starts could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]) } }
+}
+
+function Get-SIEngineJobImageGreen {
+    <#
+        Owner 2026-12-18 (relayed by Invardia: "it is blocking rollouts more than it protects"): has Invardia's shared image-update
+        job (caj-si-image-update) run GREEN at least once at this install? Read from what the job itself records -- its tag
+        invardia-iu-result, written by the tool at the end of each execution -- and kept: the first time it is seen green is
+        carried in the updater's record (cfg.UpdaterWakeState 'EngineJobGrants'.rgRight.imageGreenUtc), so a later red run does not
+        undo it. Green = exactly 'applied', 'nothing-new' or 'nothing-to-move'. Returns @{ Green; SinceUtc ('' = never); Why }.
+        -Arm as Invoke-SIEngineJobGrants; -Sql optional; -NowText the time written when it is first seen. NEVER throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Sql, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [string]$NowText = ([datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)))
+    $c = $script:SIEngineJobGrants
+    $out = { param($g, $s, $w) [pscustomobject]@{ Green = [bool]$g; SinceUtc = "$s"; Why = $w } }
+    # 1. the record: green once already
+    if ($Sql) {
+        try {
+            $pv = Read-SIEngineJobRowValue -Sql $Sql -Query (Get-SIEngineJobGrantsRowSql -Read)
+            if ($pv) {
+                $po = $pv | ConvertFrom-Json -ErrorAction Stop
+                if ($po.PSObject.Properties['rgRight'] -and $po.rgRight -and $po.rgRight.PSObject.Properties['imageGreenUtc']) {
+                    $ps = $po.rgRight.imageGreenUtc
+                    $t = if ($ps -is [datetime]) { $ps.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } elseif ("$ps" -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') { "$ps" } else { '' }
+                    if ($t) { return (& $out $true $t ('{0} ran green at this install ({1})' -f $c.ImageJob, $t)) }
+                }
+            }
+        } catch { }
+    }
+    # 2. the job's own recorded result, read live
+    try {
+        $j = & $Arm 'GET' ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}?api-version={3}' -f $SubscriptionId, $ResourceGroup, $c.ImageJob, $c.JobsApi) $null
+        if (-not $j) { return (& $out $false '' ('{0} is not at this install' -f $c.ImageJob)) }
+        $tags = Get-SIEngineJobField $j 'tags'
+        $res = "$(Get-SIEngineJobField $tags $c.ImageResultTag)".Trim()
+        if (@($c.ImageGreen) -ccontains $res) { return (& $out $true $NowText ('{0} ran green at this install (its result: {1})' -f $c.ImageJob, $res)) }
+        & $out $false '' ('its last result is {0}' -f $(if ($res) { $res } else { 'not there yet' }))
+    } catch { & $out $false '' ('{0} could not be read ({1})' -f $c.ImageJob, (("$($_.Exception.Message)") -split "`n")[0]) }
+}
+
+function Invoke-SIEngineJobRgRightRemove {
+    <#
+        Framework RIGHTS-1 point 7b (Invardia agreed 2026-12-18; owner decision 3ef43d9b "A) Narrow it to the engine's own jobs"):
+        The ENGINE identity's "Container Apps Jobs Contributor" on the install's RESOURCE GROUP is narrowed to its own jobs. The
+        updater (Role Based Access Control Administrator on the resource group: no new right) takes that ONE assignment off -- the
+        same right stays held per engine-own job -- ONLY when ALL of these read back right now:
+          1. the per-job step (-Grants, Invoke-SIEngineJobGrants -Apply) is 'done': every engine-own job has its assignment;
+          2. each of those assignments, read again by name just before the removal, is there (role, principal, scope);
+          3. the queue starts of the jobs of another identity are on and ready (Get-SIEngineJobWakeReadyState) -- else the
+             engine's direct starts of those jobs, its way back, would fail;
+          4. (owner 2026-12-18, relayed by Invardia: "it is blocking rollouts more than it protects") Invardia's shared
+             image-update job has run GREEN at this install at least once (Get-SIEngineJobImageGreen: its own recorded result,
+             kept in the record as rgRight.imageGreenUtc) -- never before. Not yet = kept, no code (nothing failed).
+        The right never holds that job: it is made and runs while the right is still there (a warning, si-upd-0821).
+        Anything not proven = the resource-group assignment is KEPT, nothing more is changed (never a half state). A per-job
+        right that does not read back is a WARNING (si-upd-0821). Only an assignment of that role at EXACTLY the resource group
+        is removed (never one above it, never another role); each removal is read back (gone). Idempotent: none there = 'absent'.
+        Returns @{ State = removed | absent | kept | failed | not-applicable; Code ('' or si-upd-0821); Removed (ids); Why;
+        Lines = @(@{ Level; Text }) }. -Arm as Invoke-SIEngineJobGrants (DELETE too). NEVER throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Sql, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          $Grants, [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep, [string]$NowText = '')
+    $c = $script:SIEngineJobGrants
+    if (-not $Sleep) { $Sleep = { param($s) if ($s -gt 0) { Start-Sleep -Seconds $s } } }
+    if (-not $NowText) { $NowText = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    $lines = New-Object System.Collections.Generic.List[object]
+    $removed = New-Object System.Collections.Generic.List[string]
+    $img = [pscustomobject]@{ Green = $false; SinceUtc = ''; Why = '' }
+    # (Invardia 2026-12-18) the engine's job right at a scope ABOVE the resource group (its subscription, a management group): not the
+    # updater's to remove (its right is the resource group's, and it gets no new one) -- NAMED with its scope on every outcome after
+    # the read, as a warning (si-upd-0821), so Invardia removes it by hand; never removed here, never a failed update
+    $aboveTxt = ''
+    $out = { param($st, $why, $code = '') if ($aboveTxt) { $why = '{0}; {1}' -f $why, $aboveTxt; if (-not $code) { $code = $c.RgRightCode } }; $lines.Add([pscustomobject]@{ Level = $(if ($code -or $st -eq 'failed') { 'warn' } else { 'info' }); Text = ('engine job rights: {0}{1}' -f $why, $(if ($code) { " ($code)" } else { '' })) })
+             [pscustomobject]@{ State = $st; Code = $code; Removed = $removed.ToArray(); Why = $why; ImageGreenUtc = "$($img.SinceUtc)"; Lines = $lines.ToArray() } }
+    $kept = 'the "{0}" of the engine identity on the resource group is KEPT -- {1}; nothing else was changed, the next update checks again'
+    try {
+        $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
+        if (-not $Grants -or "$($Grants.State)" -in 'none', 'off', '' -or -not "$($Grants.PrincipalId)".Trim()) { return (& $out 'not-applicable' 'no engine-own job here -- the resource-group right is not looked at') }
+        # 4. (owner 2026-12-18) has the shared image-update job run green here? Read FIRST, so a green run is recorded whatever
+        #    else holds the removal back; it is a condition only for the DELETE below
+        $img = Get-SIEngineJobImageGreen -Arm $Arm -Sql $Sql -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -NowText $NowText
+        $principal = "$($Grants.PrincipalId)".Trim()
+        $rows = @($Grants.Jobs | Where-Object { $_ })
+        if ("$($Grants.State)" -ne 'done' -or -not $rows.Count) {
+            $bad = @($rows | Where-Object { "$($_.State)" -notin 'present', 'granted' } | ForEach-Object { $_.Job })
+            return (& $out 'kept' ($kept -f $c.RoleName, ('the per-job right does not read back on {0}' -f $(if ($bad.Count) { $bad -join ', ' } else { 'every engine-own job' }))) $c.RgRightCode)
+        }
+        # 2. every per-job assignment read AGAIN, by name, right before anything is removed
+        foreach ($r in $rows) {
+            $a = $null
+            try { $a = & $Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version={2}' -f "$($r.Scope)".TrimEnd('/'), $r.Assignment, $c.AuthApi) $null } catch { $a = $null }
+            if (-not $a -or -not (Test-SIEngineJobGrantMatches -Assignment $a -PrincipalId $principal -Scope "$($r.Scope)")) {
+                return (& $out 'kept' ($kept -f $c.RoleName, ('the per-job right on {0} does not read back' -f $r.Job)) $c.RgRightCode)
+            }
+        }
+        # 3. the queue starts of the jobs of another identity
+        $wk = Get-SIEngineJobWakeReadyState -Sql $Sql
+        if (-not $wk.Ok) { return (& $out 'kept' ($kept -f $c.RoleName, $wk.Why)) }
+        # the assignments of that role at EXACTLY the resource group
+        $all = @()
+        try { $all = @(Get-SIEngineJobArmList -Arm $Arm -Path ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&$filter={2}' -f $rg, $c.AuthApi, [uri]::EscapeDataString("principalId eq '$principal'"))) }
+        catch { return (& $out 'kept' ($kept -f $c.RoleName, ('the engine''s role assignments could not be read ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]))) }
+        # only an assignment AT a scope above the group, of a built-in role that changes jobs (never one on a single job, never Reader)
+        $above = @(foreach ($x in $all) {
+            $p = Get-SIEngineJobField $x 'properties'
+            $rl = (("$(Get-SIEngineJobField $p 'roleDefinitionId')") -split '/')[-1].ToLowerInvariant()
+            $sc = "$(Get-SIEngineJobField $p 'scope')".TrimEnd('/')
+            if ("$(Get-SIEngineJobField $p 'principalId')".Trim() -ieq $principal -and $c.JobRoles.Contains($rl) -and (Get-SIEngineJobScopeKind -Scope $sc -RgId $rg) -eq 'above') {
+                '"{0}" at {1}' -f $c.JobRoles[$rl], $(if ($sc) { $sc } else { '/' }) } })
+        if ($above.Count) { $aboveTxt = ('the engine identity also holds {0} (above the resource group): the updater cannot remove it -- Invardia removes it by hand' -f ($above -join ', ')) }
+        $rgOnes = @($all | Where-Object {
+            $p = Get-SIEngineJobField $_ 'properties'
+            "$(Get-SIEngineJobField $p 'principalId')".Trim() -ieq $principal -and "$(Get-SIEngineJobField $p 'scope')".TrimEnd('/') -ieq $rg -and
+            "$(Get-SIEngineJobField $p 'roleDefinitionId')".ToLowerInvariant().EndsWith('/' + $c.Role) })
+        if (-not $rgOnes.Count) { return (& $out 'absent' ('the engine identity holds no "{0}" on the resource group (per job only)' -f $c.RoleName)) }
+        # 4. only after Invardia's shared image-update job has run green at this install (never before; no code: nothing failed)
+        if (-not $img.Green) { return (& $out 'kept' ($kept -f $c.RoleName, ('{0} has not run green at this install yet ({1})' -f $c.ImageJob, $img.Why))) }
+        foreach ($a in $rgOnes) {
+            $id = "$(Get-SIEngineJobField $a 'id')".Trim()
+            if ($id -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Authorization/roleAssignments/[0-9a-fA-F-]{36}$') { return (& $out 'failed' ('the resource-group assignment has an id that is not one ({0}) -- nothing removed' -f $id) $c.RgRightCode) }
+            try { $null = & $Arm 'DELETE' ('{0}?api-version={1}' -f $id, $c.AuthApi) $null }
+            catch { if ("$($_.Exception.Message)" -notmatch '(?i)\b404\b|NotFound') { return (& $out 'failed' ('the "{0}" of the engine identity on the resource group could not be removed ({1}) -- the per-job rights stay; the next update tries again' -f $c.RoleName, (("$($_.Exception.Message)") -split "`n")[0]) $c.RgRightCode) } }
+            # READ BACK: gone
+            $gone = $false
+            for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) {
+                $b = 'x'; try { $b = & $Arm 'GET' ('{0}?api-version={1}' -f $id, $c.AuthApi) $null } catch { $b = 'x' }
+                if ($null -eq $b) { $gone = $true; break }
+                if ($i -lt $Tries) { & $Sleep $WaitSeconds }
+            }
+            if (-not $gone) { return (& $out 'failed' ('the "{0}" of the engine identity on the resource group was removed but still reads back -- the next update checks again' -f $c.RoleName) $c.RgRightCode) }
+            $removed.Add($id)
+        }
+        & $out 'removed' ('removed "{0}" of the engine identity {1} on the resource group {2} (read back: gone) -- it keeps the same right per job on its {3} own job(s), each read back (framework RIGHTS-1 7b)' -f $c.RoleName, $principal, $ResourceGroup, $rows.Count)
+    } catch { & $out 'failed' ('the resource-group right was not checked ({0}) -- kept; the next update tries again' -f (("$($_.Exception.Message)") -split "`n")[0]) $c.RgRightCode }
+}
+
 function Invoke-SIEngineJobGrants {
     <#
         THE STEP (see the header). -Arm { param([string]$Method, [string]$Path, $Body) } -> the parsed answer ($null for a 404 on
         a GET; paths carry their api-version). -Sql { param($Query, $Params, $Mode) } (optional): the record. -Apply: without it
         nothing is written (the plan, read only). Returns @{ State (done | partial | none | off); PrincipalId; Jobs = @(@{ Job;
         Assignment; State = present | granted | refused | no-read | planned }); Skipped; Record; Lines = @(@{ Level; Text }) }.
-        NEVER throws; a refusal is a line and the next run tries again. The resource-group-wide assignment is never touched.
+        NEVER throws; a refusal is a line and the next run tries again. The resource-group-wide assignment is touched ONLY with
+        -RemoveRgRight (the updater, framework RIGHTS-1 7b): Invoke-SIEngineJobRgRightRemove after every per-job right read back;
+        its outcome is RgRight (@{ State; Code; Removed; Why }) and goes into the record (rgRight).
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Sql, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
-          [switch]$Apply, [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep, [scriptblock]$Now)
+          [switch]$Apply, [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep, [scriptblock]$Now, [switch]$RemoveRgRight)
     $c = $script:SIEngineJobGrants
     if (-not $Sleep) { $Sleep = { param($s) if ($s -gt 0) { Start-Sleep -Seconds $s } } }
     if (-not $Now) { $Now = { [datetime]::UtcNow } }
     # the rows live in a plain list (an @() over a generic list held in the ordered dictionary throws "Argument types do not match")
     $jobRows = New-Object System.Collections.Generic.List[object]
-    $res = [ordered]@{ State = 'off'; PrincipalId = ''; Skipped = @(); Record = 'none'; Lines = (New-Object System.Collections.Generic.List[object]) }
+    $res = [ordered]@{ State = 'off'; PrincipalId = ''; Skipped = @(); Record = 'none'; RgRight = $null; Lines = (New-Object System.Collections.Generic.List[object]) }
     $say = { param($lv, $t) $res.Lines.Add([pscustomobject]@{ Level = $lv; Text = $t }) }
-    $done = { [pscustomobject]@{ State = $res.State; PrincipalId = $res.PrincipalId; Jobs = $jobRows.ToArray(); Skipped = $res.Skipped; Record = $res.Record; Lines = $res.Lines.ToArray() } }
+    $done = { [pscustomobject]@{ State = $res.State; PrincipalId = $res.PrincipalId; Jobs = $jobRows.ToArray(); Skipped = $res.Skipped; Record = $res.Record; RgRight = $res.RgRight; Lines = $res.Lines.ToArray() } }
     try {
         $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
         # ---- the jobs (every page) ----
@@ -334,12 +502,35 @@ function Invoke-SIEngineJobGrants {
         $n = $jobRows.Count
         $good = @($jobRows.ToArray() | Where-Object { $_.State -in 'present', 'granted' }).Count
         $res.State = if (-not $Apply) { 'planned' } elseif ($good -eq $n) { 'done' } else { 'partial' }
-        & $say 'info' ('engine job rights: "{0}" per job on {1} of the engine''s {2} own job(s){3}; {4} other job(s) get none (they run as another identity); the resource-group-wide assignment is left as it is' -f `
-            $c.RoleName, $good, $n, $(if ($Apply) { ', read back' } else { ' (planned, nothing written)' }), @($res.Skipped).Count)
+        & $say 'info' ('engine job rights: "{0}" per job on {1} of the engine''s {2} own job(s){3}; {4} other job(s) get none (they run as another identity){5}' -f `
+            $c.RoleName, $good, $n, $(if ($Apply) { ', read back' } else { ' (planned, nothing written)' }), @($res.Skipped).Count, $(if ($Apply -and $RemoveRgRight) { '' } else { '; the resource-group-wide assignment is left as it is' }))
+        # ---- framework RIGHTS-1 7b: the resource-group-wide assignment, only after every per-job right read back ----
+        if ($Apply -and $RemoveRgRight) {
+            $rr = Invoke-SIEngineJobRgRightRemove -Arm $Arm -Sql $Sql -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Grants (& $done) -Tries $Tries -WaitSeconds $WaitSeconds -Sleep $Sleep `
+                    -NowText ((& $Now).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture))
+            $res.RgRight = $rr
+            foreach ($l in @($rr.Lines)) { $res.Lines.Add($l) }
+        }
         # ---- the record Invardia's Support app reads ----
         if ($Sql -and $Apply) {
             $rec = [ordered]@{ checkedUtc = (& $Now).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); principalId = $res.PrincipalId; role = $c.RoleName
                                readBack = ($res.State -eq 'done'); jobs = @($jobRows.ToArray() | ForEach-Object { [ordered]@{ job = $_.Job; assignment = $_.Assignment; state = $_.State } }) }
+            if ($res.RgRight) {
+                # since: when the resource-group right was first KEPT with its code (si-upd-0821) -- carried from the record before
+                $nowTxt = $rec.checkedUtc; $since = ''
+                if ($res.RgRight.Code) {
+                    try { $pv = Read-SIEngineJobRowValue -Sql $Sql -Query (Get-SIEngineJobGrantsRowSql -Read); if ($pv) { $po = $pv | ConvertFrom-Json -ErrorAction Stop; if ($po.PSObject.Properties['rgRight'] -and $po.rgRight -and "$($po.rgRight.code)" -eq $res.RgRight.Code) {
+                        # pwsh 7 reads an ISO time as a DateTime: written back in the record's own form, never as local text
+                        $ps = $po.rgRight.sinceUtc
+                        if ($ps -is [datetime]) { $since = $ps.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+                        elseif ("$ps" -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') { $since = "$ps" } } } } catch { $since = '' }
+                    if (-not $since) { $since = $nowTxt }
+                }
+                # imageGreenUtc: when the shared image-update job was first seen green here (owner 2026-12-18; kept once set)
+                $ig = if ($res.RgRight.PSObject.Properties['ImageGreenUtc']) { "$($res.RgRight.ImageGreenUtc)".Trim() } else { '' }
+                $rec.rgRight = [ordered]@{ state = $res.RgRight.State; code = $res.RgRight.Code; sinceUtc = $(if ($since) { $since } else { $null }); removed = @($res.RgRight.Removed).Count; why = $res.RgRight.Why
+                                           imageGreenUtc = $(if ($ig) { $ig } else { $null }) }
+            }
             $value = ConvertTo-Json -InputObject $rec -Depth 5 -Compress
             try {
                 $null = & $Sql (Get-SIEngineJobGrantsRowSql) @{ Value = $value } 'nonquery'

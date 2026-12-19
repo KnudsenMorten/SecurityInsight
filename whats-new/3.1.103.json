@@ -1,0 +1,29 @@
+{
+  "version": "3.1.103",
+  "date": "2026-12-18",
+  "type": "security",
+  "summary": "Security image updates are no longer undone while a check waits, and a rights check only warns.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Image update results are reported sooner",
+      "text": "A new result of a security image update is in the status report to Invardia within about 15 minutes. Nothing for you to do."
+    },
+    {
+      "title": "New images stay while their check waits",
+      "text": "A new image is not undone only because no run has finished on it yet. It stays, and the next check reads it again."
+    },
+    {
+      "title": "The image update job updates itself too",
+      "text": "The job now also moves its own image to Microsoft's newest one, last, after every other part. If its new image fails, it goes back to the released one."
+    },
+    {
+      "title": "Rights checks only warn",
+      "text": "A missing or extra right gives a warning. It never holds a security image update."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Support read access is registered on every update run, and support change requests that the update refuses are in the audit trail. Warnings from an update reach Invardia as warnings."
+    }
+  ]
+}

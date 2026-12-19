@@ -54,7 +54,9 @@ BeforeAll {
         if ($Uri -eq 'https://regexample.azurecr.io/oauth2/token') { return (& $j @{ access_token = 'a' }) }
         if ($Method -eq 'HEAD' -and $Uri -match '^https://regexample\.azurecr\.io/v2/[^/]+/manifests/(.+)$') { return [pscustomobject]@{ Status = $(if (@($global:FakeAz.Tags) -contains $Matches[1]) { 200 } else { 404 }); Content = '' } }
         # which image a digest is: the registry's own manifest list
-        if ($Method -eq 'GET' -and $Uri -like 'https://regexample.azurecr.io/acr/v1/si-orchestrator/_manifests*') { return (& $j @{ manifests = @($global:FakeAz.Manifests | Where-Object { $_ }) }) }
+        if ($Method -eq 'GET' -and $Uri -like 'https://regexample.azurecr.io/acr/v1/si-orchestrator/_manifests*') {
+            if ($global:FakeAz.ManifestsFail) { return [pscustomobject]@{ Status = 503; Content = '{"errors":[{"code":"UNAVAILABLE","message":"the registry is not available"}]}' } }
+            return (& $j @{ manifests = @($global:FakeAz.Manifests | Where-Object { $_ }) }) }
         # NO test here expects a build. One that happens anyway (the tree's tag moved under the suite -- the test VM,
         # 2026-10-07: the gate's dotnet build wrote into pro-management\ beside it) FAILS AT ONCE: it used to get no run
         # id, and Wait-SIAcrBuilds polled every 15 s of real time for 30 minutes -- the batch passed its 1,200 s timeout
@@ -246,6 +248,20 @@ Describe 'the updater, end to end against a fake az' {
         $global:FakeAz.Jobs['caj-si-identity'] | Should -Be $script:NewImage
         $global:FakeAz.Bodies['caj-si-identity'].tags.'invardia-code-version' | Should -Be $ver
         $global:FakeAz.Bodies['caj-si-identity'].tags.'invardia-image' | Should -Be 'engine'
+    }
+    It 'the registry cannot say which image a digest-pinned job runs (an outage): that job KEEPS what runs when its mark is this version, it is said; one on an EARLIER version and the others roll' {
+        $ver = (Get-Content -Raw (Join-Path $script:SIRoot 'VERSION')).Trim()
+        $new = 'regexample.azurecr.io/si-orchestrator@sha256:' + ('b' * 64)
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = $new; 'caj-si-azure' = $new; 'caj-si-identity' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($script:Tag)
+        $global:FakeAz.JobTags['caj-si-endpoint'] = @{ 'invardia-code-version' = $ver; 'invardia-image' = 'engine' }
+        $global:FakeAz.JobTags['caj-si-azure'] = @{ 'invardia-code-version' = '3.1.1'; 'invardia-image' = 'engine' }
+        $global:FakeAz.ManifestsFail = $true
+        $out = & $script:Updater @script:Common -Apply *>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0
+        $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be $new -Because 'never rolled blind over an image the shared image update may have put in'
+        $global:FakeAz.Jobs['caj-si-identity'] | Should -Be $script:NewImage
+        $global:FakeAz.Jobs['caj-si-azure'] | Should -Be $script:NewImage -Because 'old code is never recorded as updated'
+        $out | Should -Match 'caj-si-endpoint runs an image the security image update may have put in, and the registry could not say which'
     }
     It 'a re-run with nothing changed is a no-op' {
         New-FakeState -Jobs @{ 'caj-si-endpoint' = $script:NewImage } -Tags @($script:Tag)

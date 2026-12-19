@@ -99,7 +99,7 @@ function Start-SIHeartbeatEdge {
     #>
     # 3.1.85: a third edge, findings-stored -- the Detailed Risk Analysis step ended with Success (Test-SIHeartbeatFindingsEdge),
     # for Invardia's release gate (RELEASE-KPI-GATE-1 reads "Findings intact" from Security.domains[]); the same rate rule
-    param([scriptblock]$Arm, [Parameter(Mandatory)][string]$Base, [Parameter(Mandatory)][ValidateSet('run-start', 'run-end', 'findings-stored')][string]$Edge,
+    param([scriptblock]$Arm, [Parameter(Mandatory)][string]$Base, [Parameter(Mandatory)][ValidateSet('run-start', 'run-end', 'findings-stored', 'image-result')][string]$Edge,
           [AllowEmptyString()][string]$FlowRunId = '', [System.Collections.IDictionary]$Sent, [string]$Job = 'caj-si-heartbeat',
           [string]$ApiVersion = '2025-07-01')
     $res = { param($ok, $ex, $why) [pscustomobject]@{ Started = [bool]$ok; Execution = [string]$ex; Why = [string]$why } }

@@ -957,15 +957,23 @@ function Invoke-SIUpdaterSupportQueryRegister {
         SI_UPDATER_INVARDIA_BASE_URL (only Invardia's own is taken). Returns the line to log (WARNING: when it is one). Never
         throws, never fails the update, never says the key.
         -Seams (tests): ReadSecret { param($Name) }, Http (Register-SISupportQueryIdentity's).
+        -PassThru: Register-SISupportQueryIdentity's result ({ Ok; Warn; Status; Line }) instead of the line (the line then
+        carries 'WARNING: ' when it is one).
     #>
-    param([AllowEmptyString()][string]$ObjectId = '', [string]$SIRoot = '', [hashtable]$Env = @{}, [hashtable]$Seams = @{})
+    param([AllowEmptyString()][string]$ObjectId = '', [string]$SIRoot = '', [hashtable]$Env = @{}, [hashtable]$Seams = @{}, [switch]$PassThru)
     try {
-        if (-not (Get-Command -Name Register-SISupportQueryIdentity -ErrorAction SilentlyContinue)) { return '' }
+        if (-not (Get-Command -Name Register-SISupportQueryIdentity -ErrorAction SilentlyContinue)) {
+            $no = 'WARNING: support query: the read identity is not registered at Invardia: this release carries no registration -- the next update registers it again (si-upd-0820)'
+            if ($PassThru) { return [pscustomobject]@{ Ok = $false; Warn = $true; Status = 0; Line = $no } }; return $no
+        }
         $get = { param($n) if ($Env -and $Env.ContainsKey($n)) { [string]$Env[$n] } else { [string][Environment]::GetEnvironmentVariable($n) } }
         $read = $Seams['ReadSecret']
         if (-not $read) {
-            $vault = & $get 'SI_UPDATER_KEY_VAULT'
-            $read = { param([string]$Name) if ($vault -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) { [string](Get-SIKeyVaultSecretValue -VaultName $vault -Name $Name) } else { '' } }.GetNewClosure()
+            $sqVault = & $get 'SI_UPDATER_KEY_VAULT'
+            # no GetNewClosure(): a closure is bound to its own module scope and cannot see helpers loaded in the caller's
+            # scope (Get-SIKeyVaultSecretValue, dot-sourced by the updater) -- the same fault 6044a3ac07 fixed for setup;
+            # $sqVault is read from this function's scope when the block runs
+            $read = { param([string]$Name) if ($sqVault -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) { [string](Get-SIKeyVaultSecretValue -VaultName $sqVault -Name $Name) } else { '' } }
         }
         $key = ''; try { $key = ([string](& $read 'SI-Invardia-InstallKey')).Trim() } catch { $key = '' }
         if (-not (Get-Command -Name Get-SIInvardiaInstallId -ErrorAction SilentlyContinue) -and $SIRoot) {
@@ -976,8 +984,113 @@ function Invoke-SIUpdaterSupportQueryRegister {
         if ($Seams['Http']) { $a.Http = $Seams['Http'] }
         $r = Register-SISupportQueryIdentity @a
         $key = $null
-        if ($r.Warn) { 'WARNING: ' + $r.Line } else { $r.Line }
-    } catch { 'WARNING: support query: the read identity is not registered at Invardia ({0}) -- the next update registers it again (si-upd-0820)' -f $_.Exception.GetType().Name }
+        $line = if ($r.Warn) { 'WARNING: ' + $r.Line } else { [string]$r.Line }
+        if ($PassThru) { [pscustomobject]@{ Ok = [bool]$r.Ok; Warn = [bool]$r.Warn; Status = $r.Status; Line = $line } } else { $line }
+    } catch {
+        $line = 'WARNING: support query: the read identity is not registered at Invardia ({0}) -- the next update registers it again (si-upd-0820)' -f $_.Exception.GetType().Name
+        if ($PassThru) { [pscustomobject]@{ Ok = $false; Warn = $true; Status = 0; Line = $line } } else { $line }
+    }
+}
+
+function Get-SIUpdaterSupportQueryRegisterSql {
+    <# PURE. The registration's record in cfg.InstallState 'SupportQueryRegister' -- written by the updater only (the engine is
+       refused every change of it: cfg.TR_InstallState_UpdaterRows), read by the heartbeat (si-upd-0820). -Read: one row,
+       Value ('' = none / no table). Else the ONE write (@Value). #>
+    param([switch]$Read)
+    if ($Read) { return "SELECT CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'SupportQueryRegister' AND UpdatedBy = N'caj-si-updater'), N'') END AS Value;" }
+@'
+IF OBJECT_ID('cfg.InstallState') IS NOT NULL
+BEGIN
+    SET XACT_ABORT ON;
+    BEGIN TRAN;
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'SupportQueryRegister')
+        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = N'SupportQueryRegister';
+    ELSE
+        INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'SupportQueryRegister', @Value, NULL, N'caj-si-updater');
+    COMMIT;
+END
+'@
+}
+
+function Invoke-SIUpdaterSupportQueryRegisterStep {
+    <#
+        3.1.100 (framework PRIVATE-SUPPORT-READ-1): the read identity's registration at Invardia on EVERY updater run -- the
+        15-minute image check, the nightly run with nothing to roll, the post-roll / second-pass / forced / apply-settings runs
+        -- never only inside a version roll (the roll that installs a version runs in the OLD updater's code, so a freshly
+        updated install was not registered until its next roll). ONE registration per run (the roll no longer registers).
+          * the identity id-si-support-read is READ ONLY here (the same ARM GET Set-SISupportQueryIdentity reads it with) --
+            never made or changed outside the roll; not there yet / no object id = not registered, said;
+          * Invoke-SIUpdaterSupportQueryRegister: the key and the install's lasting id from the install's Key Vault, the PUT;
+          * every outcome is ONE updater log line (Write-UpdLog); the key is never said;
+          * the outcome is recorded in cfg.InstallState 'SupportQueryRegister' ({ state = registered | not-registered;
+            code; sinceUtc; checkedUtc; status }) -- not registered (no key, no install id, no identity, a refusal, no answer)
+            puts si-upd-0820 in the heartbeat's Warnings (engine\_shared\SI-HeartbeatFields.ps1) until a run registers it.
+        NEVER throws, never fails or holds the run. Seams (tests): -Arm { param($Method, $Path, $Body) }, -Seams (ReadSecret,
+        Http: Invoke-SIUpdaterSupportQueryRegister's), -Log { param($Line) } (default Write-UpdLog), -NowUtc.
+        Returns @{ Ok; State; Status; Line; Recorded }.
+    #>
+    param([string]$SIRoot = '', $Store, [string]$SubscriptionId = '', [string]$ResourceGroup = '', [hashtable]$Env = @{},
+          [scriptblock]$Arm, [hashtable]$Seams = @{}, [scriptblock]$Log, [Nullable[datetime]]$NowUtc = $null)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $now = if ($null -ne $NowUtc) { ([datetime]$NowUtc).ToUniversalTime() } else { [datetime]::UtcNow }
+    $say = { param($l) if ($Log) { & $Log $l } elseif (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog $l } else { Write-Host $l } }
+    $res = $null
+    try {
+        if ($SIRoot -and -not (Get-Command -Name Register-SISupportQueryIdentity -ErrorAction SilentlyContinue)) {
+            $sqLib = [IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-SupportQuerySetup.ps1'); if (Test-Path -LiteralPath $sqLib) { . $sqLib }
+        }
+        # the identity, READ ONLY (never made or changed here)
+        $oid = ''; $why = ''
+        if (Get-Command -Name Get-SISupportQueryNames -ErrorAction SilentlyContinue) {
+            $c = Get-SISupportQueryNames
+            if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) Invoke-SIUpdaterArm -Method $Method -Path $Path -Body $Body -AllowNotFound:($Method -eq 'GET') } }
+            if ($SubscriptionId -and $ResourceGroup) {
+                $path = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{2}?api-version={3}' -f $SubscriptionId, $ResourceGroup, $c.Identity, $c.MiApi
+                try {
+                    $mi = & $Arm 'GET' $path $null
+                    if ($mi) { $oid = [string](Get-SISupportQueryProp $mi @('properties', 'principalId')) } else { $why = 'the identity {0} is not there yet' -f $c.Identity }
+                } catch { $why = 'the identity {0} could not be read ({1})' -f $c.Identity, $(if ("$($_.Exception.Message)" -match 'HTTP (\d{3})') { 'HTTP ' + $Matches[1] } else { $_.Exception.GetType().Name }) }
+            } else { $why = 'the install''s subscription / resource group is not known to this run' }
+        }
+        if ($why) {
+            $res = [pscustomobject]@{ Ok = $false; Warn = $true; Status = 0; Line = ('WARNING: support query: the read identity is not registered at Invardia: {0} -- the next update registers it again (si-upd-0820)' -f $why) }
+        } else {
+            $res = Invoke-SIUpdaterSupportQueryRegister -ObjectId $oid -SIRoot $SIRoot -Env $Env -Seams $Seams -PassThru
+        }
+    } catch {
+        $res = [pscustomobject]@{ Ok = $false; Warn = $true; Status = 0; Line = ('WARNING: support query: the read identity is not registered at Invardia ({0}) -- the next update registers it again (si-upd-0820)' -f $_.Exception.GetType().Name) }
+    }
+    $ok = [bool]$res.Ok
+    $line = [string]$res.Line
+    # the record the heartbeat reads (si-upd-0820 while not registered); since = when it first was not registered
+    $recorded = $false
+    if ($Store -and $Store.Invoke) {
+        try {
+            $prev = $null
+            try {
+                $row = @(& $Store.Invoke (Get-SIUpdaterSupportQueryRegisterSql -Read) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                $pv = if ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } elseif ($row -and $row.PSObject.Properties['Value']) { [string]$row.Value } else { '' }
+                if ($pv.Trim()) { $prev = $pv | ConvertFrom-Json -ErrorAction Stop }
+            } catch { $prev = $null }
+            $stamp = $now.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv)
+            $rec = if ($ok) { [ordered]@{ state = 'registered'; checkedUtc = $stamp; status = 200 } } else {
+                $since = $stamp
+                if ($prev -and "$($prev.state)" -eq 'not-registered' -and $prev.PSObject.Properties['sinceUtc'] -and "$($prev.sinceUtc)".Trim()) {
+                    # PowerShell 7's ConvertFrom-Json reads the ISO time as a date already: written back in the same ISO form
+                    $ps = $prev.sinceUtc
+                    $since = if ($ps -is [datetime]) { $(if ($ps.Kind -eq 'Unspecified') { [datetime]::SpecifyKind($ps, 'Utc') } else { $ps.ToUniversalTime() }).ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) } else { "$ps".Trim() }
+                }
+                [ordered]@{ state = 'not-registered'; code = 'si-upd-0820'; sinceUtc = $since; checkedUtc = $stamp; status = [int]$res.Status }
+            }
+            $null = & $Store.Invoke (Get-SIUpdaterSupportQueryRegisterSql) @{ Value = (ConvertTo-Json -Compress -InputObject $rec) } 'nonquery'
+            $recorded = $true
+        } catch { $line = $line + (' (not recorded in the database: {0})' -f $_.Exception.GetType().Name) }
+    }
+    # the 15-minute image check HOLDS its lines and drops them when it finds nothing (#1344): a registration that did NOT
+    # succeed is said even then (as the auto-raise guard's WARNING); a registered one stays with the held lines
+    if (-not $Log -and -not $ok -and $global:SI_UpdaterQuiet -is [System.Collections.Generic.List[string]]) { Write-Host ("[{0:u}] {1}" -f [datetime]::UtcNow, $line) }
+    else { & $say $line }
+    [pscustomobject]@{ Ok = $ok; State = $(if ($ok) { 'registered' } else { 'not-registered' }); Status = $res.Status; Line = $line; Recorded = $recorded }
 }
 
 function Invoke-SIUpdaterDbJob {
@@ -1018,7 +1131,8 @@ function Invoke-SIUpdaterDbJob {
           # 3.1.92 (the post-roll run, Invoke-SIUpdaterPostRollDbInit): the image the job runs, pinned by its registry digest
           # ('' = the engine jobs' image, as before the roll)
           [string]$Image = '',
-          # 3.1.99: the support-query registration's seams (Invoke-SIUpdaterSupportQueryRegister -Seams: ReadSecret, Http)
+          # 3.1.99: the support-query registration's seams -- kept so callers bind; unused since 3.1.100 (the registration runs
+          # on every updater run, Invoke-SIUpdaterSupportQueryRegisterStep)
           [hashtable]$SupportQuerySeams = @{})
     $res = { param($ok, $a, $why) [pscustomobject]@{ Ok = $ok; Action = $a; Reason = $why } }
     try {
@@ -1131,9 +1245,8 @@ function Invoke-SIUpdaterDbJob {
                 $sqMi = Set-SISupportQueryIdentity -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Location $tpl.Location -Sleep $Sleep
                 if ($sqMi.Ok) {
                     $extra['SI_DBINIT_SUPPORT_READ'] = $sqMi.ClientId; if ($sqMi.Made) { Write-UpdLog ('support query: the read identity {0} was made, and read back' -f (Get-SISupportQueryNames).Identity) }
-                    # 3.1.99 (PRIVATE-SUPPORT-READ-1): registered at Invardia on every update (a refusal is a warning, never a hold)
-                    $sqReg = Invoke-SIUpdaterSupportQueryRegister -ObjectId $sqMi.PrincipalId -SIRoot $SIRoot -Env $Env -Seams $SupportQuerySeams
-                    if ($sqReg) { Write-UpdLog $sqReg }
+                    # 3.1.100: the registration at Invardia is NOT made here -- it runs once on EVERY updater run
+                    # (Invoke-SIUpdaterSupportQueryRegisterStep, Start-SIUpdater.ps1 Invoke-SIUpdaterCore), roll or not
                 }
                 else { Write-UpdLog ('WARNING: support query: {0} -- the database setup job leaves the support read out this time; the next update tries again' -f $sqMi.Problem) }
             } catch { Write-UpdLog ('WARNING: support query: the read identity was not checked ({0}) -- the next update tries again' -f $_.Exception.Message) }
@@ -1391,6 +1504,15 @@ function Invoke-SIUpdaterPostRollDbInitPending {
         $m = Get-SIUpdaterPostRollDbInitMark -Store $Store
         if (-not $m -or [string]$m.state -ne 'pending') { return $null }
         $ver = Get-SIUpdaterReleaseVersion -SIRoot $SIRoot
+        # fix request 922d624b (d): a mark of an IMAGE-ONLY version of the release this code is (<ver>.<n>: the same code, only
+        # Microsoft's image moved) is closed -- the database setup of this code is the same one; it is never started for it, and
+        # never tried for ever (each try raised si-upd-0814 again)
+        if ($ver -and $ver -match '^\d+\.\d+\.\d+$' -and "$($m.version)" -match ('^' + [regex]::Escape($ver) + '\.\d{1,9}$')) {
+            $nowC = ([datetime](& $Now)).ToUniversalTime()
+            $null = Save-SIUpdaterPostRollDbInitMark -Store $Store -State done -Version ([string]$m.version) -Why 'skipped: image-only (code-identical)' -Tries ([int]$m.tries) -NowUtc $nowC
+            Write-UpdLog ('the post-roll database setup pending for {0} is closed: an image-only version of SecurityInsight {1} (the same code) -- not started' -f [string]$m.version, $ver)
+            return [pscustomobject]@{ Ok = $true; Action = 'skipped'; Reason = 'image-only (code-identical)'; Image = '' }
+        }
         if (-not $ver -or [string]$m.version -ne $ver) { return $null }
         $last = [datetime]::MinValue
         if ($m.PSObject.Properties['lastTry']) { $raw = $m.lastTry; if ($raw -is [datetime]) { $last = $raw.ToUniversalTime() } else { $null = [datetime]::TryParse("$raw", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$last) } }

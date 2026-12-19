@@ -1526,6 +1526,9 @@ function Send-SITelemetryRunEnd {
         $runRec = New-SITelemetryRunRecord @runArgs
         # #1664 / review B S2: the run's own Code (Invardia's noCodeGap reads it) -- the code only, never text, in both modes
         if ($headCode) { $runRec | Add-Member -NotePropertyName 'Code' -NotePropertyValue $headCode -Force }
+        # fix requests 922d624b / 2f73f655: a failure sent with its catalogue code (Send-SITelemetryFailure -Code) carries it as the
+        # record's own Code too -- the code only, never text (as the head code above)
+        elseif ($RunContext.PSObject.Properties['RecordCode'] -and "$($RunContext.RecordCode)" -match '^si-[a-z]{2,8}-\d{4}$') { $runRec | Add-Member -NotePropertyName 'Code' -NotePropertyValue ([string]$RunContext.RecordCode) -Force }
         # #709 / framework 8.16: every report that failed, did not apply or deviated, with its code and cause (Risk Analysis
         # puts the facts on its run context as ReportCauses). Built here, never fatal: nothing = no Reports.
         $causeItems = @()
@@ -1835,6 +1838,8 @@ function Send-SITelemetryFailure {
         if ($null -ne $Retry -and -not $CustomerAction) { $rc | Add-Member -NotePropertyName Retry -NotePropertyValue $Retry }
         if ("$Code".Trim()) {
             $rc | Add-Member -NotePropertyName FailureCode -NotePropertyValue "$Code".Trim().ToLowerInvariant()
+            # fix requests 922d624b / 2f73f655: the record's own Code as well (Send-SITelemetryRunEnd sets it as it does a report's head code)
+            $rc | Add-Member -NotePropertyName RecordCode -NotePropertyValue "$Code".Trim().ToLowerInvariant()
             # a registry / platform that did not answer Azure is the platform's, not 'unknown' (the 400 of 2026-10-19)
             if (-not "$ErrorClass".Trim() -and "$ErrorMessage" -match '(?i)connection refused|connection reset|i/o timeout|TLS handshake timeout|no such host|context deadline exceeded|Service Unavailable|Bad Gateway') { $ErrorClass = 'platform-5xx' }
         }

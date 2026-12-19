@@ -286,7 +286,7 @@ Describe '#1567 HB-EDGE-1: a heartbeat at each run''s start and end' {
         $cb | Should -Match "\`$cxEdge = Start-SIHeartbeatEdge -Base \(\[string\]\`$armSeams\.Base\) -Edge 'run-end' -FlowRunId \(\[string\]\`$cx\.FlowRunId\)"
         $cb.IndexOf('Start-SIHeartbeatEdge') | Should -BeGreaterThan $cb.IndexOf('Send-SIForceCancelledRunRecord') -Because 'the forced cancel''s run record goes first'
         $hb = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\heartbeat\Invoke-SIHeartbeat.ps1'))
-        $hb | Should -Match "\`$extraWhy -in @\('support-access', 'run-start', 'run-end', 'findings-stored'\)"
+        $hb | Should -Match "\`$extraWhy -in @\('support-access', 'run-start', 'run-end', 'findings-stored', 'image-result'\)"
         $hb | Should -Match '-Extra:\$extra -ExtraReason'
     }
     It '3.1.85: the findings edge is the Detailed Risk Analysis step ending with Success -- nothing else' {

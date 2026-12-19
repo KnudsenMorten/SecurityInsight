@@ -843,3 +843,44 @@ Describe 'ON THE TEST SQL SERVER (TEST_SQL_*): the updater carries it out' -Skip
         (@(& $script:S "SELECT COUNT(*) AS N FROM cfg.InstallState WHERE Name LIKE N'SupportChange:%';" @{} 'reader')[0].N) | Should -Be 0
     }
 }
+Describe 'Invardia security ruling 2026-12-18: every request REFUSED at apply time is on the audit trail (support.change.refuse)' {
+    BeforeAll {
+        . (Join-Path $script:Root 'engine/pro-settings/SI-Audit.ps1')
+        # a fake Pro database: one hand-over row (-Value), the journal and access table there; every other read answers nothing
+        function script:New-RefStore([string]$Value, [string]$UpdatedAt = '2026-12-18T10:00:00Z') {
+            $script:RefCalls = [System.Collections.Generic.List[string]]::new()
+            [pscustomobject]@{ Invoke = {
+                param($Sql, $P, $Mode)
+                $script:RefCalls.Add([string]$Sql)
+                if ("$Sql" -match "LIKE N'SupportChange:%'") { return @([pscustomobject]@{ Name = 'SupportChange:req-0001'; Value = $Value; UpdatedAt = $UpdatedAt; UpdatedBy = 'caj-si-support-grant' }) }
+                if ("$Sql" -match 'AS Ready') { return @([pscustomobject]@{ Ready = 1 }) }
+                @() } }
+        }
+    }
+    It 'a refusal BEFORE the claim (<Case>) writes ONE audit row: support.change.refuse, outcome refused, the request id, why -- and still no journal row' -ForEach @(
+        @{ Case = 'schema: not a hand-over value'; Value = 'not json'; Code = 'schema' }
+        @{ Case = 'schema: no change request in it'; Value = '{"text":"x","insertedUtc":"2026-12-18T10:00:00Z"}'; Code = 'schema' }
+    ) {
+        $script:Aud = [System.Collections.Generic.List[object]]::new()
+        Mock Write-SIAuditEvent { $script:Aud.Add([pscustomobject]@{ Action = $Action; Outcome = $Outcome; CorrelationId = $CorrelationId; Reason = $Reason; ActorSource = $ActorSource; Target = $Target }); $true }
+        $st = New-RefStore -Value $Value
+        $r = Invoke-SISupportAccessAddApply -Store $st -NowUtc ([datetime]'2026-12-18T10:05:00Z')
+        @($r.Results).Count | Should -Be 1
+        $r.Results[0].Result | Should -Be $Code
+        $script:Aud.Count | Should -Be 1
+        $script:Aud[0].Action | Should -Be 'support.change.refuse'
+        $script:Aud[0].Outcome | Should -Be 'refused'
+        $script:Aud[0].ActorSource | Should -Be 'job'
+        $script:Aud[0].CorrelationId | Should -Be 'req-0001'
+        $script:Aud[0].Reason | Should -Match "^$Code"
+        @($script:RefCalls | Where-Object { $_ -match 'INSERT cfg\.SupportChangeJournal' }).Count | Should -Be 0 -Because 'a refused request is never claimed'
+    }
+    It 'the action is on the closed list of audit actions (source job)' {
+        $l = Get-Content -Raw (Join-Path $script:Root 'config/audit-actions.locked.json') | ConvertFrom-Json
+        @($l.actions | Where-Object { $_.action -eq 'support.change.refuse' -and $_.source -eq 'job' }).Count | Should -Be 1
+    }
+    It 'a request carried out (added / raised) or already there writes no refusal row (the journal and the Access page''s own trail hold it)' {
+        $src = [IO.File]::ReadAllText((Join-Path $script:Root 'setup/_shared/SI-SupportAccessAddApply.ps1'))
+        $src | Should -Match ([regex]::Escape("if (`$res.Result -notin 'added', 'raised', 'already')"))
+    }
+}

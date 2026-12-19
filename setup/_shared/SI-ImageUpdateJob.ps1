@@ -33,9 +33,11 @@
         never a failed update, never a right added.
 
     WHETHER IT MAY BE MADE is decided in ONE place, Test-SIImageUpdateJobMayBeMade: the updater signs in as its managed identity
-    (SI_UPDATER_AUTH = ManagedIdentity), the install has its Invardia install key, its ring is known, and the engine identity
-    holds no job right on the resource group (read live, Get-SIEngineJobRgRightState = yes). Otherwise one line says
-    why and nothing is made. A job that is there is compared and kept right all the same.
+    (SI_UPDATER_AUTH = ManagedIdentity), the install has its Invardia install key and its ring is known. Otherwise one line
+    says why and nothing is made. The engine identity's job right on the resource group (read live, Get-SIEngineJobRgRightState)
+    only WARNS (si-upd-0821; owner 2026-12-18, relayed by Invardia: "it is blocking rollouts more than it protects"): the job
+    is made all the same, and the updater takes that right off once this job has run green at the install
+    (SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove). A job that is there is compared and kept right all the same.
     KEPT RIGHT (every 15 minutes, by the image check, and at the end of every update): the whole job as Azure has it is compared
     with the job written here (Compare-SIImageUpdateJob) -- its image, command, arguments, environment, containers, volumes,
     secrets, registries, identity, timer, limits and size. A difference is said and put back. The job is never written while
@@ -51,7 +53,7 @@ if (-not (Get-Command -Name Get-SIImageMarkNames -ErrorAction SilentlyContinue))
 if (-not (Get-Command -Name Resolve-SIAcrAgentPool -ErrorAction SilentlyContinue)) { $__siIuAb = Join-Path $PSScriptRoot 'SI-AcrBuild.ps1'; if (Test-Path -LiteralPath $__siIuAb) { . $__siIuAb } }
 if (-not (Get-Command -Name Select-SILiveIdentityKeys -ErrorAction SilentlyContinue)) { $__siIuLi = Join-Path $PSScriptRoot 'SI-LiveIdentities.ps1'; if (Test-Path -LiteralPath $__siIuLi) { . $__siIuLi } }
 
-# the live read-back of the engine's job right on the resource group (Get-SIEngineJobRgRightState): the job is made only where that right is gone
+# the live read-back of the engine's job right on the resource group (Get-SIEngineJobRgRightState): a WARNING when it is not gone (si-upd-0821), never a hold
 if (-not (Get-Command -Name Get-SIEngineJobRgRightState -ErrorAction SilentlyContinue)) { $__siIuEg = Join-Path $PSScriptRoot 'SI-EngineJobGrants.ps1'; if (Test-Path -LiteralPath $__siIuEg) { . $__siIuEg } }
 
 function Get-SIImageUpdateJobNames {
@@ -85,6 +87,8 @@ function Get-SIImageUpdateJobNames {
         TagPhase    = 'invardia-updater-phase'
         TagSeen     = 'si-image-update-seen'   # on the updater job: when SecurityInsight first saw an execution that has no time of its own
         TagPending  = 'invardia-updater-pending'
+        TagSelf     = 'invardia-iu-self'          # tool 1.1.0: the job's own swap "<seq>|<state>|<time>[|...]" (written by the tool)
+        TagPutBack  = 'si-image-update-putback'   # tool 1.1.0: the updater put the released image back: "<release tag>|<digest>"
     }
 }
 
@@ -130,7 +134,9 @@ function Get-SIImageRefRepo {
 function Get-SIImageUpdateResources {
     <#
         PURE. -Jobs / -Apps (ARM shape): every job and app whose FIRST container runs a repository SecurityInsight builds, in the
-        install's own registry -> @{ Name; Kind (job | app); Component; Repo; Image; Id; Tags }. -SelfJob is never listed.
+        install's own registry -> @{ Name; Kind (job | app); Component; Repo; Image; Id; Tags }. The image update job ITSELF
+        (-SelfJob) is listed too, as a job of the entry whose image it runs (tool 1.1.0, IMAGE-JOB-SELF-SWAP-1: the tool swaps its
+        own image last, by name only).
     #>
     param([AllowEmptyCollection()][object[]]$Jobs = @(), [AllowEmptyCollection()][object[]]$Apps = @(), [Parameter(Mandatory)][string]$LoginServer, [string]$SelfJob = (Get-SIImageUpdateJobNames).Job)
     $n = Get-SIImageUpdateJobNames
@@ -139,7 +145,7 @@ function Get-SIImageUpdateResources {
         foreach ($r in @($pair.List)) {
             if (-not $r) { continue }
             $name = [string](Get-SIIuProp $r @('name'))
-            if (-not $name -or $name -eq $SelfJob) { continue }
+            if (-not $name -or ($name -eq $SelfJob -and $pair.Kind -ne 'job')) { continue }
             $c0 = @(Get-SIIuProp $r @('properties', 'template', 'containers'))[0]
             $img = [string](Get-SIIuProp $c0 @('image'))
             $repo = Get-SIImageRefRepo -Image $img -LoginServer $LoginServer
@@ -271,12 +277,17 @@ function Get-SIImageUpdateJobBody {
     #>
     param($UpdaterJob, [Parameter(Mandatory)][string]$MapEnvValue, [AllowEmptyString()][string]$Stage = '', [ValidateSet('pro', 'community')][string]$Channel = 'pro',
           [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Registry,
-          $CurrentJob = $null, $LiveIdentities = $null, [string]$UpdaterName = 'caj-si-updater', [AllowEmptyString()][string]$AgentPool = '')
+          $CurrentJob = $null, $LiveIdentities = $null, [string]$UpdaterName = 'caj-si-updater', [AllowEmptyString()][string]$AgentPool = '',
+          [AllowEmptyString()][string]$Image = '', [ValidateSet('', 'on', 'off')][string]$Report = '')
+    # -Image (tool 1.1.0): the image the job keeps instead of the updater's -- the one the shared update gave it itself, or the
+    # released one the updater put back (Invoke-SIImageUpdateJobEnsure decides); named by its digest, IU_IMAGE_DIGEST goes with it
     $n = Get-SIImageUpdateJobNames
     $no = { param($p) [pscustomobject]@{ Ok = $false; Body = $null; Image = ''; Problem = $p; IdentityLines = @() } }
     if (-not $UpdaterJob) { return (& $no ('the updater job {0} is not there' -f $UpdaterName)) }
     $c0 = @(Get-SIIuProp $UpdaterJob @('properties', 'template', 'containers'))[0]
-    $image = [string](Get-SIIuProp $c0 @('image'))
+    # (PowerShell names ignore case: $image below IS the parameter -Image, so whether one was given is kept first)
+    $keepsOwnImage = [bool]"$Image".Trim()
+    $image = if ("$Image".Trim()) { "$Image".Trim() } else { [string](Get-SIIuProp $c0 @('image')) }
     if (-not $image.Trim()) { return (& $no 'the updater job has no image') }
     $envId = [string](Get-SIIuProp $UpdaterJob @('properties', 'environmentId'))
     if (-not $envId.Trim()) { $envId = [string](Get-SIIuProp $UpdaterJob @('properties', 'managedEnvironmentId')) }
@@ -308,6 +319,10 @@ function Get-SIImageUpdateJobBody {
         [ordered]@{ name = 'IU_INSTALL_KEY_SECRET'; value = ('https://{0}.vault.azure.net/secrets/{1}' -f $vault, $n.KeySecret) }
         # a private registry builds on its own pool (its shared agents are refused): the tool names it on every build it starts
         if ("$AgentPool".Trim()) { [ordered]@{ name = 'IU_ACR_AGENT_POOL'; value = "$AgentPool".Trim() } }
+        # may the job report its status to Invardia (the customer's setting)? Only 'on' sends; off or not there = images are updated as before, no report
+        if ($Report) { [ordered]@{ name = 'IU_REPORT'; value = $Report } }
+        # an image named by its digest carries it (as the tool and every other SecurityInsight write leave it)
+        if ((Get-Command -Name Get-SIImageRefDigest -ErrorAction SilentlyContinue) -and (Get-SIImageRefDigest -Image $image)) { [ordered]@{ name = 'IU_IMAGE_DIGEST'; value = (Get-SIImageRefDigest -Image $image) } }
     )
     $ident = Get-SIIuProp $UpdaterJob @('identity')
     $uaKeys = @(Get-SIIuKeys (Get-SIIuProp $ident @('userAssignedIdentities')))
@@ -318,7 +333,12 @@ function Get-SIImageUpdateJobBody {
     $tags = [ordered]@{}
     foreach ($k in @(Get-SIIuKeys (Get-SIIuProp $CurrentJob @('tags')))) { if ($k -ne $n.SpecTag) { $tags[$k] = ConvertTo-SITagText (Get-SIIuProp $CurrentJob @('tags', $k)) } }
     $tags['product'] = 'securityinsight'; $tags[$n.TagName] = $n.TagValue
-    $ua = [ordered]@{}; foreach ($k in $uaKeys) { $ua[$k] = [ordered]@{} }
+    # on the updater's image (no -Image: none is kept) the version mark is the updater's too -- the mark of the image before would group the job
+    # under the earlier version, and the shared update could build that old code again
+    if (-not $keepsOwnImage) {
+        $uv = if ($image -match ':v(\d+(?:\.\d+){2,3})-[0-9A-Za-z]+$') { $Matches[1] } else { ConvertTo-SITagText (Get-SIIuProp $UpdaterJob @('tags', 'invardia-code-version')) }
+        if ("$uv" -match '^\d+(\.\d+){2,3}$') { $tags['invardia-code-version'] = "$uv"; $tags['invardia-image'] = 'updater' }
+    }    $ua = [ordered]@{}; foreach ($k in $uaKeys) { $ua[$k] = [ordered]@{} }
     $cfg = [ordered]@{
         triggerType = 'Schedule'; replicaTimeout = $n.RunLimit; replicaRetryLimit = 0
         scheduleTriggerConfig = [ordered]@{ cronExpression = $n.Cron; parallelism = 1; replicaCompletionCount = 1 }
@@ -363,7 +383,8 @@ function Get-SIImageUpdateJobFingerprint {
     param([Parameter(Mandatory)]$Body)
     $ids = @(Get-SIIuKeys (Get-SIIuProp $Body @('identity', 'userAssignedIdentities')) | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object)
     $c0 = @(Get-SIIuProp $Body @('properties', 'template', 'containers'))[0]
-    $env = @(@(Get-SIIuProp $c0 @('env')) | Where-Object { $_ -and -not (Get-SIImageUpdateLayerKind -Kind Env -Entry $_) } | ForEach-Object { '{0}={1}' -f [string](Get-SIIuProp $_ @('name')), [string](Get-SIIuProp $_ @('value')) } | Sort-Object)
+    # (IU_IMAGE_DIGEST follows the image, which is not part of the fingerprint either)
+    $env = @(@(Get-SIIuProp $c0 @('env')) | Where-Object { $_ -and -not (Get-SIImageUpdateLayerKind -Kind Env -Entry $_) -and [string](Get-SIIuProp $_ @('name')) -cne 'IU_IMAGE_DIGEST' } | ForEach-Object { '{0}={1}' -f [string](Get-SIIuProp $_ @('name')), [string](Get-SIIuProp $_ @('value')) } | Sort-Object)
     $cfg = Get-SIIuProp $Body @('properties', 'configuration')
     $reg = @(@(Get-SIIuProp $cfg @('registries')) | Where-Object { $_ } | ForEach-Object { '{0}>{1}' -f [string](Get-SIIuProp $_ @('server')), ([string](Get-SIIuProp $_ @('identity'))).ToLowerInvariant() } | Sort-Object)
     $txt = 'ids:{0}|env:{1}|reg:{2}|cmd:{3}|cron:{4}|limit:{5}|cpu:{6}|mem:{7}' -f ($ids -join ','), ($env -join ';'), ($reg -join ','), (@(Get-SIIuProp $c0 @('command')) -join ' '),
@@ -405,7 +426,7 @@ function Compare-SIImageUpdateJob {
     $num = { param($v) $d = 0.0; if ([double]::TryParse([string]$v, [Globalization.NumberStyles]::Float, $inv, [ref]$d)) { $d } else { -1.0 } }
     if ((& $num (& $p $jc @('resources', 'cpu'))) -ne (& $num (& $p $bc @('resources', 'cpu'))) -or [string](& $p $jc @('resources', 'memory')) -ne [string](& $p $bc @('resources', 'memory'))) { & $add ('its size is {0} CPU / {1}' -f (& $safe (& $p $jc @('resources', 'cpu'))), (& $safe (& $p $jc @('resources', 'memory')))) $true }
     # the environment: every name once, every value and kind
-    $ownEnv = @('IU_IMAGE_MAP', 'IU_STAGE', 'IU_CHANNEL', 'IU_ACR_AGENT_POOL')
+    $ownEnv = @('IU_IMAGE_MAP', 'IU_STAGE', 'IU_CHANNEL', 'IU_ACR_AGENT_POOL', 'IU_IMAGE_DIGEST', 'IU_REPORT')
     $want = [ordered]@{}; foreach ($e in @(& $lst $bc @('env'))) { if (-not (Get-SIImageUpdateLayerKind -Kind Env -Entry $e)) { $want[[string](& $p $e @('name'))] = [string](& $p $e @('value')) } }
     $seen = @{}
     foreach ($e in @(& $lst $jc @('env'))) {
@@ -449,24 +470,30 @@ function Test-SIImageUpdateJobReadBack {
 function Test-SIImageUpdateJobMayBeMade {
     <#
         THE ONE DECISION whether caj-si-image-update may be MADE at this install (a job that is there already is kept right
-        without it): the updater job is there and signs in as its managed identity, the install has its Invardia install key, its
-        update ring is known, and the engine identity's job right on the whole resource group is GONE -- read live from Azure
-        (Get-SIEngineJobRgRightState, SI-EngineJobGrants.ps1): only its answer 'yes' counts; 'no', 'unknown', any other answer, an
-        error, or an image without that function = not made. Asked last, so nothing is read where another condition fails.
+        without it): the updater job is there and signs in as its managed identity, the install has its Invardia install key and
+        its update ring is known. The engine identity's job right on the whole resource group is read live from Azure
+        (Get-SIEngineJobRgRightState, SI-EngineJobGrants.ps1) and is a WARNING only (owner 2026-12-18: a rights check may warn
+        but never blocks an image update): any answer but 'yes' -- 'no', 'unknown', another answer, an error, an image without
+        that function -- = Ok with Warn (si-upd-0821). Asked last, so nothing is read where another condition fails.
         Every further condition for making the job belongs here, and nowhere else. Reads only (-Arm, as the ensure's; -Sql: the
-        recorded engine identity is checked too). @{ Ok; Why }. Never throws.
+        recorded engine identity is checked too). @{ Ok; Why; Warn }. Never throws.
     #>
     param([AllowNull()]$UpdaterJob, [AllowEmptyString()][string]$Stage = '', [bool]$HasInstallKey = $false, [string]$UpdaterName = 'caj-si-updater',
           [scriptblock]$Arm, [string]$SubscriptionId = '', [string]$ResourceGroup = '', [scriptblock]$Sql)
-    $no = { param($w) [pscustomobject]@{ Ok = $false; Why = $w } }
+    $no = { param($w) [pscustomobject]@{ Ok = $false; Why = $w; Warn = '' } }
     if (-not $UpdaterJob) { return (& $no ('the updater job {0} is not there' -f $UpdaterName)) }
     if (-not $HasInstallKey) { return (& $no 'this install has no Invardia install key yet -- made once it has one') }
     $c0 = @(Get-SIIuProp $UpdaterJob @('properties', 'template', 'containers'))[0]
     $auth = [string](@(@(Get-SIIuProp $c0 @('env')) | Where-Object { $_ -and [string](Get-SIIuProp $_ @('name')) -ceq 'SI_UPDATER_AUTH' } | ForEach-Object { [string](Get-SIIuProp $_ @('value')) })[0])
     if ($auth -cne 'ManagedIdentity') { return (& $no 'the updater signs in with a certificate, not its managed identity -- the image update job runs only as the managed identity') }
     if ("$Stage" -notin 'ring0', 'ring1', 'ring2', 'ring3') { return (& $no 'the install''s update ring is not known yet') }
-    if (-not (Get-Command -Name Get-SIEngineJobRgRightState -ErrorAction SilentlyContinue)) { return (& $no 'whether the engine identity can still change every job of the resource group cannot be checked in this image') }
-    if (-not $Arm) { return (& $no 'whether the engine identity can still change every job of the resource group was not checked (no sign-in to Azure)') }
+    # owner 2026-12-18 (relayed by Invardia: "it is blocking rollouts more than it protects"): the engine's job right on the
+    # resource group is a WARNING (si-upd-0821), never a reason not to make the job. The updater takes that right off only after
+    # this job has run green at the install (SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove).
+    $code = 'si-upd-0821'
+    $warn = { param($head) [pscustomobject]@{ Ok = $true; Why = ''; Warn = ('{0} ({1}) -- the image update job is made all the same; the engine''s right on the whole resource group is taken off once this job has run green' -f $head, $code) } }
+    if (-not (Get-Command -Name Get-SIEngineJobRgRightState -ErrorAction SilentlyContinue)) { return (& $warn 'whether the engine identity can still change every job of the resource group cannot be checked in this image') }
+    if (-not $Arm) { return (& $warn 'whether the engine identity can still change every job of the resource group was not checked (no sign-in to Azure)') }
     $gone = ''; $why = ''
     try {
         # (its -Arm carries the api-version in the path; the ensure's takes it on its own -- another name: the callee has an $Arm too)
@@ -478,10 +505,10 @@ function Test-SIImageUpdateJobMayBeMade {
         if ($st.Count -eq 1 -and $st[0]) { if ($st[0].Gone -is [string]) { $gone = $st[0].Gone }; $why = "$($st[0].Why)" }
     } catch { $gone = ''; $why = (("$($_.Exception.Message)") -split "`n")[0] }
     if ($gone -cne 'yes') {
-        $head = if ($gone -ceq 'no') { 'the engine identity can still change every job of the resource group; the job is made once that right is gone' } else { 'it could not be read that the engine identity''s job right on the resource group is gone' }
-        return (& $no ('{0}{1}' -f $head, $(if ($why.Trim()) { ' ({0})' -f $why.Trim() } else { '' })))
+        $head = if ($gone -ceq 'no') { 'the engine identity can still change every job of the resource group' } else { 'it could not be read that the engine identity''s job right on the resource group is gone' }
+        return (& $warn ('{0}{1}' -f $head, $(if ($why.Trim()) { ' ({0})' -f (($why.Trim() -split "`n")[0]) } else { '' })))
     }
-    [pscustomobject]@{ Ok = $true; Why = '' }
+    [pscustomobject]@{ Ok = $true; Why = ''; Warn = '' }
 }
 
 function Resolve-SIImageUpdateAgentPool {
@@ -591,6 +618,128 @@ function Set-SIImageUpdatePhase {
     } catch { $false }
 }
 
+function Get-SIImageUpdateJobKeptImage {
+    <#
+        Tool 1.1.0 (IMAGE-JOB-SELF-SWAP-1): the image caj-si-image-update KEEPS although it is not the updater's -- '' = it runs the
+        updater's image (as before). Kept only when its first container is named by a digest of the updater's repository in the
+        install's registry with IU_IMAGE_DIGEST = that digest (Test-SISharedImageMark), AND the registry says what it is:
+          * the released image the updater put back (Invoke-SIImageUpdateJobPutBack): its mark si-image-update-putback names the
+            release tag the updater runs (si-updater-image) and that digest, and -Digest gives exactly that digest for the tag; or
+          * the shared update's own build of it, or its way back (-SharedImage -> Ok; SI-AcrBuild.ps1 Get-SISharedImageState).
+        Anything not proven = '' (the updater's image is written, as before). Never throws.
+    #>
+    param([AllowNull()]$Job, [AllowNull()]$UpdaterJob, [AllowEmptyString()][string]$LoginServer, [scriptblock]$SharedImage, [scriptblock]$Digest)
+    try {
+        if (-not $Job -or -not $UpdaterJob -or -not "$LoginServer".Trim()) { return '' }
+        $n = Get-SIImageUpdateJobNames
+        $ji = [string](Get-SIIuProp (@(Get-SIIuProp $Job @('properties', 'template', 'containers'))[0]) @('image'))
+        $ui = [string](Get-SIIuProp (@(Get-SIIuProp $UpdaterJob @('properties', 'template', 'containers'))[0]) @('image'))
+        if (-not $ji -or $ji -ceq $ui) { return '' }
+        $repo = Get-SIImageRefRepo -Image $ui -LoginServer $LoginServer
+        if (-not $repo -or -not (Get-Command -Name Test-SISharedImageMark -ErrorAction SilentlyContinue)) { return '' }
+        $mk = Test-SISharedImageMark -Resource $Job -LoginServer $LoginServer -Repo $repo
+        if (-not $mk.Ok) { return '' }
+        $rt = ConvertTo-SITagText (Get-SIIuProp $UpdaterJob @('tags', 'si-updater-image'))
+        $pb = ConvertTo-SITagText (Get-SIIuProp $Job @('tags', $n.TagPutBack))
+        if ($Digest -and $rt -and $pb -and $pb -ceq ('{0}|{1}' -f $rt, $mk.Digest)) {
+            $d = ''; try { $d = "$(& $Digest $LoginServer.Trim().ToLowerInvariant() $repo $rt)".Trim().ToLowerInvariant() } catch { $d = '' }
+            if ($d -ceq $mk.Digest) { return $ji }
+        }
+        if ($SharedImage) { $s = $null; try { $s = & $SharedImage $Job $LoginServer.Trim().ToLowerInvariant() $repo } catch { $s = $null }; if ($s -and $s.Ok) { return $ji } }
+        ''
+    } catch { '' }
+}
+
+function Invoke-SIImageUpdateJobPutBack {
+    <#
+        Tool 1.1.0 (IMAGE-JOB-SELF-SWAP-1, framework IMAGE-NO-VERSION-1 pt 5): THE UPDATER'S FALLBACK for the job's own image. The
+        job rolls itself back to its anchor when its new image breaks; this is for when it cannot. When caj-si-image-update's
+        image is NOT the released one (the release the updater runs: its tag si-updater-image, resolved by the registry to a
+        digest through -Digest { param($LoginServer, $Repo, $Tag) }) AND
+          * its own record invardia-iu-self says broken, OR
+          * that record still says swapped (the new image has not passed its own check yet) and its last 3 executions since that record's
+            time (the change) all failed. After ok a failed execution is about something else (a group that failed on this set, the sign-in),
+            never about the job's own image,
+        the released image is written back BY DIGEST: ONE template PATCH of the job's own template (its image, IU_IMAGE_DIGEST),
+        tags MERGED (every tag kept; the marks invardia-image / invardia-code-version of the released image, and
+        si-image-update-putback = <release tag>|<digest>, so the keeper keeps it), read back. Never while one of its executions
+        runs. No new right (the updater already writes this job). Returns @{ Ok; Action = absent | healthy | released | unknown |
+        waiting | put-back | failed; Reason; Lines }. -Arm as Invoke-SIImageUpdateJobEnsure. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [Parameter(Mandatory)][string]$AcrName, [string]$UpdaterJob = 'caj-si-updater', [scriptblock]$Digest, [scriptblock]$Now = { [datetime]::UtcNow })
+    $n = Get-SIImageUpdateJobNames
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $res = { param($ok, $a, $why) [pscustomobject]@{ Ok = [bool]$ok; Action = $a; Reason = $why; Lines = $lines.ToArray() } }
+    $short = { param($e) (("$($e.Exception.Message)") -split "`n")[0] }
+    $utc = { param($v) $t = [datetime]::MinValue; if ($v -is [datetime]) { return $v.ToUniversalTime() }; if ([datetime]::TryParse((ConvertTo-SITagText $v), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$t)) { $t } else { $null } }
+    try {
+        $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
+        $path = '{0}/providers/Microsoft.App/jobs/{1}' -f $rg, $n.Job
+        $job = & $Arm 'GET' $path $null $n.AppApi
+        if (-not $job) { return (& $res $true 'absent' ('the image update job {0} is not at this install' -f $n.Job)) }
+        # 1. does anything say its own image broke? (its record, or its last 3 executions since the change)
+        $self = ConvertTo-SITagText (Get-SIIuProp $job @('tags', $n.TagSelf))
+        $m = [regex]::Match("$self", '^(\d{1,18})\|([a-z]+)\|([^|]+)')
+        $state = if ($m.Success) { $m.Groups[2].Value } else { '' }
+        $since = if ($m.Success) { & $utc $m.Groups[3].Value } else { $null }
+        $why = ''
+        if ($state -ceq 'broken') { $why = 'its own record says its new image is broken' }
+        elseif ($state -ceq 'swapped' -and $since) {
+            $ex = $null; try { $ex = & $Arm 'GET' ($path + '/executions') $null $n.AppApi } catch { $ex = $null }
+            $after = @(@(Get-SIIuProp $ex @('value')) | Where-Object { $_ } | ForEach-Object {
+                $st = & $utc (Get-SIIuProp $_ @('properties', 'startTime'))
+                if ($st -and $st -ge $since) { [pscustomobject]@{ At = $st; Status = [string](Get-SIIuProp $_ @('properties', 'status')) } } } | Sort-Object At -Descending | Select-Object -First 3)
+            if ($after.Count -eq 3 -and @($after | Where-Object { $_.Status -in 'Failed', 'Degraded' }).Count -eq 3) { $why = 'its last 3 executions since its image changed failed' }
+        }
+        if (-not $why) { return (& $res $true 'healthy' ('the image update job {0}: nothing says its own image is broken' -f $n.Job)) }
+        # 2. the released image: the release tag the updater runs, by the registry's digest
+        $reg = & $Arm 'GET' ('{0}/providers/Microsoft.ContainerRegistry/registries/{1}' -f $rg, $AcrName) $null $n.AcrApi
+        $login = [string](Get-SIIuProp $reg @('properties', 'loginServer')); if (-not $login) { $login = ('{0}.azurecr.io' -f $AcrName.ToLowerInvariant()) }
+        $login = $login.Trim().ToLowerInvariant()
+        $upd = & $Arm 'GET' ('{0}/providers/Microsoft.App/jobs/{1}' -f $rg, $UpdaterJob) $null $n.AppApi
+        $rt = ConvertTo-SITagText (Get-SIIuProp $upd @('tags', 'si-updater-image'))
+        $ji = [string](Get-SIIuProp (@(Get-SIIuProp $job @('properties', 'template', 'containers'))[0]) @('image'))
+        $repo = Get-SIImageRefRepo -Image ([string](Get-SIIuProp (@(Get-SIIuProp $upd @('properties', 'template', 'containers'))[0]) @('image'))) -LoginServer $login
+        if (-not $repo) { $repo = Get-SIImageRefRepo -Image $ji -LoginServer $login }
+        $unk = { param($w) $lines.Add(('WARNING: the image update job {0}: {1} and the released image could not be told ({2}) -- not put back; the next check tries again' -f $n.Job, $why, $w)); & $res $false 'unknown' $lines[$lines.Count - 1] }
+        if ($rt -notmatch '^v(\d+(?:\.\d+){2,3})-[A-Za-z0-9]+$') { return (& $unk 'the updater names no release tag') }
+        $ver = $Matches[1]
+        if (-not $repo) { return (& $unk 'the updater''s repository is not in the install''s registry') }
+        if (-not $Digest) { return (& $unk 'the registry is not read in this run') }
+        $dg = ''; try { $dg = "$(& $Digest $login $repo $rt)".Trim().ToLowerInvariant() } catch { return (& $unk (& $short $_)) }
+        if ($dg -notmatch '^sha256:[0-9a-f]{64}$') { return (& $unk ('the registry gives no digest for {0}:{1}' -f $repo, $rt)) }
+        $rel = '{0}/{1}@{2}' -f $login, $repo, $dg
+        if ($ji -ceq $rel -or $ji -ceq ('{0}/{1}:{2}' -f $login, $repo, $rt) -or ((Get-SIImageRefDigest -Image $ji) -ceq $dg -and (Get-SIImageRefRepo -Image $ji -LoginServer $login) -ceq $repo)) {
+            return (& $res $true 'released' ('the image update job {0} runs the released image {1}:{2}' -f $n.Job, $repo, $rt)) }
+        # 3. never while it runs
+        $run = Get-SIImageUpdateJobRunning -Arm $Arm -JobPath $path -NowUtc ([datetime](& $Now)) -UpdaterJob $UpdaterJob
+        if ($run) { return (& $res $true 'waiting' ('the image update job {0}: {1}; it is put back on the released image when it does not run ({2})' -f $n.Job, $why, $run)) }
+        # 4. ONE template PATCH by digest, tags merged
+        $tpl = ConvertTo-Json -InputObject (Get-SIIuProp $job @('properties', 'template')) -Depth 60 | ConvertFrom-Json
+        $c0 = @($tpl.containers)[0]
+        $c0.image = $rel
+        Update-SIContainerImageDigestEnv -Container $c0
+        foreach ($c in (@($tpl.containers) + @($tpl.initContainers))) {
+            if (-not $c) { continue }
+            if ($c.PSObject.Properties['resources'] -and $c.resources -and $c.resources.PSObject.Properties['ephemeralStorage']) { $c.resources.PSObject.Properties.Remove('ephemeralStorage') }
+            if ($c.PSObject.Properties['imageType'] -and ([string]$c.imageType -in '', 'ContainerImage')) { $c.PSObject.Properties.Remove('imageType') }
+        }
+        $tags = Get-SIImageMarkTags -Tags (Get-SIIuProp $job @('tags')) -Image $rel -CodeVersion $ver
+        $tags[$n.TagPutBack] = '{0}|{1}' -f $rt, $dg
+        $body = [ordered]@{ tags = $tags; properties = [ordered]@{ template = $tpl } }
+        try { $null = & $Arm 'PATCH' $path $body $n.AppApi }
+        catch { $lines.Add(('WARNING: the image update job {0}: {1}; putting the released image back was refused ({2}) -- the next check tries again' -f $n.Job, $why, (& $short $_))); return (& $res $false 'failed' $lines[$lines.Count - 1]) }
+        # READ BACK
+        $back = & $Arm 'GET' $path $null $n.AppApi
+        $bc = @(Get-SIIuProp $back @('properties', 'template', 'containers'))[0]
+        $bd = @(@(Get-SIIuProp $bc @('env')) | Where-Object { $_ -and [string](Get-SIIuProp $_ @('name')) -ceq 'IU_IMAGE_DIGEST' } | ForEach-Object { [string](Get-SIIuProp $_ @('value')) })
+        if ([string](Get-SIIuProp $bc @('image')) -cne $rel -or $bd.Count -ne 1 -or $bd[0] -cne $dg) {
+            $lines.Add(('WARNING: the image update job {0}: {1}; the released image was written back but does not read back -- the next check tries again' -f $n.Job, $why)); return (& $res $false 'failed' $lines[$lines.Count - 1]) }
+        & $res $true 'put-back' ('the image update job {0} was put back on the released image {1}:{2} by its digest ({3}; read back) -- its next execution runs it' -f $n.Job, $repo, $rt, $why)
+    } catch { $lines.Add(('WARNING: the image update job could not be checked for a put-back ({0}) -- the next check tries again' -f (& $short $_))); & $res $false 'failed' $lines[$lines.Count - 1] }
+}
+
 function Invoke-SIImageUpdateJobEnsure {
     <#
         KEEPS caj-si-image-update RIGHT and its inputs true (the file header). Never throws; nothing here holds or fails an update.
@@ -612,7 +761,15 @@ function Invoke-SIImageUpdateJobEnsure {
           [Parameter(Mandatory)][string]$AcrName, [string]$UpdaterJob = 'caj-si-updater', [AllowEmptyString()][string]$Stage = '',
           [ValidateSet('pro', 'community', '')][string]$Channel = 'pro', [AllowEmptyString()][string]$Version = '', [AllowNull()][object]$HasInstallKey = $true,
           [string]$MapJson, [switch]$WhatIf, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$Polls = 30, $LiveIdentities = $null,
-          [ValidateSet('idle', '')][string]$Phase = 'idle', [switch]$OnlyExisting, [switch]$JobOnly, [int]$WaitSeconds = (Get-SIImageUpdateJobNames).WriteWait, [scriptblock]$Now = { [datetime]::UtcNow }, [scriptblock]$Sql)
+          [ValidateSet('idle', '')][string]$Phase = 'idle', [switch]$OnlyExisting, [switch]$JobOnly, [int]$WaitSeconds = (Get-SIImageUpdateJobNames).WriteWait, [scriptblock]$Now = { [datetime]::UtcNow }, [scriptblock]$Sql,
+          [scriptblock]$SharedImage, [scriptblock]$Digest, [ValidateSet('', 'on', 'off', 'unknown')][string]$Report = '')
+    # -Report (tool 1.2.2, Invardia ruling 2026-12-18): does the customer let the job report its status to Invardia (the setting
+    # SI_Telemetry_Enabled)? on / off = IU_REPORT on the job; unknown (the setting could not be read now) or '' (not asked) = the job keeps
+    # the value it has. The tool sends only on 'on': no value = no report, never one against the customer's choice
+    # tool 1.1.0 (IMAGE-JOB-SELF-SWAP-1): the job's OWN image is kept when it is not the updater's but one of these, each read
+    # from the registry: -SharedImage { param($Job, $LoginServer, $Repo) } -> @{ Ok } (the shared update's own build / way back
+    # of it, SI-AcrBuild.ps1 Get-SISharedImageState), or the released image the updater put back (Invoke-SIImageUpdateJobPutBack:
+    # its mark names the release the updater runs, and -Digest { param($LoginServer, $Repo, $Tag) } gives that release's digest)
     $n = Get-SIImageUpdateJobNames
     $lines = [System.Collections.Generic.List[string]]::new(); $changed = [System.Collections.Generic.List[string]]::new()
     $res = { param($ok, $a, $why) [pscustomobject]@{ Ok = $ok; Action = $a; Reason = $why; Lines = $lines.ToArray(); Changed = $changed.ToArray() } }
@@ -621,8 +778,13 @@ function Invoke-SIImageUpdateJobEnsure {
         $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
         $base = '{0}/providers/Microsoft.App/jobs' -f $rg
         $path = '{0}/{1}' -f $base, $n.Job
-        $cur = & $Arm 'GET' $path $null $n.AppApi
-        if ($OnlyExisting -and -not $cur) { return (& $res $true 'absent' ('the image update job {0} is not at this install' -f $n.Job)) }
+        # its read: a job Azure answers 404 for is not there ($null); any other failure of the read THROWS and is said with its own
+        # reason below (never taken for "not there") -- so a line says which of the two it was
+        $cur = $null
+        try { $cur = & $Arm 'GET' $path $null $n.AppApi }
+        catch { return (& $res $false 'failed' ('WARNING: the image update job {0} could not be read ({1}) -- nothing was written; the next check tries again' -f $n.Job, (("$($_.Exception.Message)") -split "`n")[0])) }
+        if ($OnlyExisting -and -not $cur) { return (& $res $true 'absent' ('the image update job {0} is not at this install (its read answered not found)' -f $n.Job)) }
+        if (-not $cur) { $lines.Add(('the image update job {0}: its read answered not found (404) -- it is made' -f $n.Job)) }
         # 1. the registry: its login server, and the mode warning (si-upd-0815; never a failure)
         $reg = & $Arm 'GET' ('{0}/providers/Microsoft.ContainerRegistry/registries/{1}' -f $rg, $AcrName) $null $n.AcrApi
         if (-not $reg) { return (& $res $true 'not-ready' ('the image update job {0}: the registry {1} was not found -- checked again at the next update' -f $n.Job, $AcrName)) }
@@ -644,6 +806,12 @@ function Invoke-SIImageUpdateJobEnsure {
         $apps = @(& $list ('{0}/providers/Microsoft.App/containerApps' -f $rg))
         $upd = & $Arm 'GET' ('{0}/{1}' -f $base, $UpdaterJob) $null $n.AppApi
         $resources = @(Resolve-SIImageUpdateCodeVersions -Resources @(Get-SIImageUpdateResources -Jobs $jobs -Apps $apps -LoginServer $login) -Installed (ConvertTo-SITagText (Get-SIIuProp $upd @('tags', 'si-installed'))) -Version $Version)
+        # tool 1.1.0: the job names ITSELF in the entry whose image it runs -- the updater's. Not made yet: listed as the job it will
+        # be (the updater's image and version; no id, so no tag is written to it before it is there)
+        if ($upd -and -not @($resources | Where-Object { $_.Name -eq $n.Job }).Count) {
+            $u0 = @($resources | Where-Object { $_.Name -eq $UpdaterJob -and $_.Kind -eq 'job' })[0]
+            if ($u0) { $resources = @(@($resources) + @([pscustomobject]@{ Name = $n.Job; Kind = 'job'; Component = $u0.Component; Repo = $u0.Repo; Image = $u0.Image; Id = ''; Tags = $null; CodeVersion = $u0.CodeVersion }) | Sort-Object Kind, Name) }
+        }
         # 3. the tags the tool reads, then the updater's phase marker. A mark that cannot be written is a WARNING, and the resource
         #    is left out of the map: the tool never rebuilds a resource from a version its image was not built from
         if (-not $WhatIf -and -not $JobOnly) {
@@ -667,11 +835,15 @@ function Invoke-SIImageUpdateJobEnsure {
             if ($null -eq $HasInstallKey) { return (& $res $true 'not-known' ('the image update job {0} is not at this install yet; whether it may be made is decided by the next image check (every 15 minutes)' -f $n.Job)) }
             $may = Test-SIImageUpdateJobMayBeMade -UpdaterJob $upd -Stage $Stage -HasInstallKey ([bool]$HasInstallKey) -UpdaterName $UpdaterJob -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Sql $Sql
             if (-not $may.Ok) { return (& $res $true 'not-ready' ('the image update job {0}: {1} -- checked again at the next update' -f $n.Job, $may.Why)) }
+            # a rights finding only WARNS (si-upd-0821, owner 2026-12-18): the job is made all the same
+            if ($may.PSObject.Properties['Warn'] -and "$($may.Warn)".Trim()) { $lines.Add(('WARNING: the image update job {0}: {1}' -f $n.Job, "$($may.Warn)".Trim())) }
         }
         $pool = Resolve-SIImageUpdateAgentPool -Arm $Arm -Registry $reg -UpdaterJob $upd
         if ($pool.Line) { $lines.Add($pool.Line); if ($curEnv['IU_ACR_AGENT_POOL'] -match '^[A-Za-z0-9-]{3,50}$') { $pool.Pool = $curEnv['IU_ACR_AGENT_POOL'] } }
+        $repVal = if ($Report -in 'on', 'off') { $Report } elseif ($cur -and $curEnv.ContainsKey('IU_REPORT')) { if ("$($curEnv['IU_REPORT'])" -ceq 'on') { 'on' } else { 'off' } } else { '' }
+        $keepImg = Get-SIImageUpdateJobKeptImage -Job $cur -UpdaterJob $upd -LoginServer $login -SharedImage $SharedImage -Digest $Digest
         $make = { param($now0) Get-SIImageUpdateJobBody -UpdaterJob $upd -UpdaterName $UpdaterJob -MapEnvValue (ConvertTo-SIImageMapEnvValue -Json $map.Json) -Stage $Stage -Channel $chan `
-                    -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Registry $AcrName -CurrentJob $now0 -LiveIdentities $LiveIdentities -AgentPool $pool.Pool }
+                    -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Registry $AcrName -CurrentJob $now0 -LiveIdentities $LiveIdentities -AgentPool $pool.Pool -Image $keepImg -Report $repVal }
         $plan = & $make $cur
         if (-not $plan.Ok) { return (& $res $true 'not-ready' ('the image update job {0}: {1} -- checked again at the next update' -f $n.Job, $plan.Problem)) }
         $what = ''

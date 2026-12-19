@@ -163,6 +163,46 @@ Describe 'the job caj-si-image-check (Invoke-SIImageCheckJobEnsure): made with '
         (Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { }).Action | Should -Be 'updated'
         $a.Job.properties.template.containers[0].image | Should -Be 'reg.example.io/si-updater:v3.0.1.1-def'
     }
+    It 'framework: an image the shared image update put on is KEPT (never the updater''s older image over it); the registry not read = kept and said; SecurityInsight''s own version change still moves it' {
+        $dN = 'sha256:' + ('b' * 64); $dX = 'sha256:' + ('e' * 64)
+        $a = New-ICArm (New-ICUpdaterJob -Image 'reg.example.io/si-updater:v3.0.1-abcdef012345')
+        $null = Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { }
+        # the shared image update swaps the image check (by digest, with IU_IMAGE_DIGEST); the updater's own swap is still pending
+        $swap = { param($d) $c = $a.Job.properties.template.containers[0]; $c.image = "reg.example.io/si-updater@$d"
+                  $c.env = @(@($c.env | Where-Object { $_.name -ne 'IU_IMAGE_DIGEST' }) + [pscustomobject]@{ name = 'IU_IMAGE_DIGEST'; value = $d })
+                  $a.Job.tags | Add-Member -NotePropertyName 'invardia-code-version' -NotePropertyValue '3.0.1' -Force }
+        $tags = { param($Repo, $Digest) [pscustomobject]@{ Found = $true; Tags = @(if ($Digest -eq $dN) { '3.0.1-iu7' } else { 'something-else' }) } }
+        $base = { param($Image) [pscustomobject]@{ Known = $true; Ok = $true; Why = '' } }
+        $puts = { @($a.Calls | Where-Object { $_ -like 'PUT *' }).Count }
+        $img = { [string]$a.Job.properties.template.containers[0].image }
+        & $swap $dN
+        # 1. no registry reader in this run (the installer) / the registry does not answer: what runs is kept, a WARNING says so
+        $a.Calls.Clear()
+        $r = Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { }
+        & $puts | Should -Be 0 -Because 'an image the shared update may have put in is never rolled blind'
+        & $img | Should -Be "reg.example.io/si-updater@$dN"
+        $r.Action | Should -Be 'kept-unchecked'; $r.Reason | Should -Match 'WARNING: .*registry could not say which'
+        $r = Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { } -TagsOf { param($Repo, $Digest) throw 'HTTP 503' } -BaseCheck $base
+        & $puts | Should -Be 0; $r.Action | Should -Be 'kept-unchecked'
+        # 2. the registry names it the shared update's build of the version the updater runs: kept, nothing written
+        $r = Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { } -TagsOf $tags -BaseCheck $base
+        $r.Action | Should -Be 'kept'; & $puts | Should -Be 0; & $img | Should -Be "reg.example.io/si-updater@$dN"
+        # 3. another difference is put right -- with the kept image, ITS digest record and ITS version mark
+        $a.Job.properties.configuration.scheduleTriggerConfig.cronExpression = '0 * * * *'
+        $r = Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { } -TagsOf $tags -BaseCheck $base
+        $r.Action | Should -Be 'updated'; & $puts | Should -Be 1
+        & $img | Should -Be "reg.example.io/si-updater@$dN"
+        @($a.Job.properties.template.containers[0].env | Where-Object { $_.name -eq 'IU_IMAGE_DIGEST' }).value | Should -Be $dN
+        $a.Job.tags.'invardia-code-version' | Should -Be '3.0.1'
+        # 4. NEGATIVE: a digest the registry does not name as the shared update's build (forged marks) -> the updater's image
+        & $swap $dX
+        (Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { } -TagsOf $tags -BaseCheck $base).Action | Should -Be 'updated'
+        & $img | Should -Be 'reg.example.io/si-updater:v3.0.1-abcdef012345'
+        # 5. SecurityInsight's own version change: the updater on 3.0.2 -> the check follows it (the build is of 3.0.1)
+        & $swap $dN; $a.Updater = New-ICUpdaterJob -Image 'reg.example.io/si-updater:v3.0.2-abcdef012345'
+        (Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { } -TagsOf $tags -BaseCheck $base).Action | Should -Be 'updated'
+        & $img | Should -Be 'reg.example.io/si-updater:v3.0.2-abcdef012345'
+    }
     It 'NEGATIVE: a secret that is not a Key Vault reference is never copied (not-ready, no write); -WhatIf writes nothing; no updater = not-ready' {
         $a = New-ICArm (New-ICUpdaterJob -PlainSecret)
         $r = Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { }

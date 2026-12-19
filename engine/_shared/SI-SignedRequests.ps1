@@ -421,7 +421,7 @@ function Get-SISignedRequestKindCounts {
 function Get-SISignedRequestAuditRecords {
     <# PURE. One audit record per commit without a verified signed request (Write-SIAuditEvent arguments; CorrelationId = the
        commit id, so it is written once), with its records counted per kind. -Observe: signedrequest.change.would-refuse
-       (outcome warning, nothing held); else signedrequest.change.refuse (outcome refused). Waiting changes get none. #>
+       (outcome ok: recorded, nothing held -- the trail takes ok / error / refused / held only); else signedrequest.change.refuse (outcome refused). Waiting changes get none. #>
     param([object[]]$Changes = @(), [switch]$Observe)
     $out = New-Object System.Collections.Generic.List[object]
     # #1653: in observe a hash-only (not verifiable) change is never written as a would-refuse
@@ -432,7 +432,7 @@ function Get-SISignedRequestAuditRecords {
         $why = Get-SISignedRequestWhy -Signed ([string]$f.Signed)
         $text = if ($Observe) { '{0} changed {1} at {2:yyyy-MM-dd HH:mm}Z in the web app; the change carries no verified signed request ({3}). It would be refused once this install is adopted -- nothing is held now.' -f $who, $what, (ConvertTo-SISignedUtc $f.CommittedUtc), $why }
                 else { '{0} changed {1} at {2:yyyy-MM-dd HH:mm}Z in the web app; the change carries no verified signed request ({3}), so no new pipeline run starts until it is undone on Operations > Commits (undo) or made again signed in.' -f $who, $what, (ConvertTo-SISignedUtc $f.CommittedUtc), $why }
-        $out.Add(@{ Action = $(if ($Observe) { $script:SISignedWouldAuditAction } else { $script:SISignedAuditAction }); ActorSource = 'engine'; Outcome = $(if ($Observe) { 'warning' } else { 'refused' }); CorrelationId = [string]$g.Name
+        $out.Add(@{ Action = $(if ($Observe) { $script:SISignedWouldAuditAction } else { $script:SISignedAuditAction }); ActorSource = 'engine'; Outcome = $(if ($Observe) { 'ok' } else { 'refused' }); CorrelationId = [string]$g.Name
                     Target = ('{0}' -f $what); Reason = $why; OutcomeText = $text
                     After = [ordered]@{ commitId = [string]$g.Name; changedBy = $who; counts = (Get-SISignedRequestKindCounts -Changes $g.Group); records = @($g.Group | ForEach-Object { '{0} {1} ({2})' -f $_.Entity, $_.EntityKey, $_.Op }) } })
     }
@@ -883,7 +883,7 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
                 try { $seen = @(& $Invoke 'SELECT TOP (1) 1 AS Seen FROM cfg.AuditEvent WHERE Action = @Action AND CorrelationId = @Cid' @{ Action = $script:SISignedAutoWaitAction; Cid = $cid } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }).Count } catch { $seen = 0 }
                 if (-not $seen) {
                     & $Log 'WARN' ('signed requests: {0}' -f $d.Why)
-                    & $writeAudit @{ Action = $script:SISignedAutoWaitAction; ActorSource = 'engine'; Outcome = 'warning'; CorrelationId = $cid; Target = 'the recorded configuration'; Reason = $d.Why
+                    & $writeAudit @{ Action = $script:SISignedAutoWaitAction; ActorSource = 'engine'; Outcome = 'held'; CorrelationId = $cid; Target = 'the recorded configuration'; Reason = $d.Why
                                      After = [ordered]@{ state = $d.State; wouldRefuse = [int]$d.Would; notVerifiable = [int]$d.NotVerifiable; productWritersRefused = @($problems) } } -Once
                 }
             }
@@ -910,7 +910,7 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
     $recs = @(Get-SISignedRequestAuditRecords -Changes $res.Changes -Observe:(-not $adopted))
     if (-not $adopted) {
         # OBSERVE: reported, nothing held, nothing refused
-        foreach ($x in $would) { $recs += @{ Action = $script:SISignedWouldAuditAction; ActorSource = 'engine'; Outcome = 'warning'; CorrelationId = $x.CorrelationId; Target = ('{0} into {1}' -f $x.Kind, $x.Connector)
+        foreach ($x in $would) { $recs += @{ Action = $script:SISignedWouldAuditAction; ActorSource = 'engine'; Outcome = 'ok'; CorrelationId = $x.CorrelationId; Target = ('{0} into {1}' -f $x.Kind, $x.Connector)
                                                 Reason = (Get-SISignedRequestWhy -Signed $x.Signed); OutcomeText = ('{0} asked for a {1} into {2}; it carries no verified signed request and would be refused once this install is adopted (nothing is refused now).' -f $x.RequestedBy, $x.Kind, $x.Connector)
                                                 After = [ordered]@{ counts = [ordered]@{ resend = 1 } } } }
         $line = Get-SISignedRequestObserveText -Changes $res.Changes -Sends $would.ToArray()

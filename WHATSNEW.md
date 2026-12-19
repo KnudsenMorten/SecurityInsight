@@ -1,5 +1,29 @@
 # What's new in SecurityInsight
 
+## 3.1.102 · 2026-12-18 · Fix-only
+
+Invardia Support can again add a person to SecurityInsight when earlier support sessions are on record.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Support can add a person again** - At installations with more than one support session on record, the update did not see the open support session and refused to add the person. It finds the open session again, so the person is added.
+
+## 3.1.101 · 2026-12-18 · Security
+
+Microsoft's security image updates are now confirmed reliably at every installation, so they are no longer undone.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security images are no longer undone** - At some installations a new Microsoft image was put back to the earlier one because the 15-minute check waited for the image update to end. The check no longer waits, so the new image is confirmed within minutes.
+
 ## 3.1.99 · 2026-12-17 · Security
 
 Security update: Microsoft's .NET 10.0.405 SDK image of 17 December 2026; new Microsoft images arrive within 15 minutes.

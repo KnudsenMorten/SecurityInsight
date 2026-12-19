@@ -333,6 +333,72 @@ Describe 'the signed request: every check, in the rule''s order' {
     }
 }
 
+Describe 'the session record as the grant job writes it, with many sessions on record (3.1.102: the updater saw none)' {
+    BeforeAll {
+        # the grant job's writer shape (SI-SupportGrant.ps1: newest first; openedUtc, untilUtc, closedUtc, level, ticket,
+        # sessionId): the newest one OPEN for the request's ticket, 14 older ones closed, for other tickets
+        $list = [System.Collections.Generic.List[object]]::new()
+        $list.Add([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-10)); untilUtc = (& $script:Iso $script:Now.AddHours(2)); closedUtc = $null; level = 'setup'
+                              ticket = $script:Ticket; sessionId = [guid]::NewGuid().ToString('D') })
+        for ($i = 1; $i -le 14; $i++) {
+            $o = $script:Now.AddDays(-$i)
+            $list.Add([ordered]@{ openedUtc = (& $script:Iso $o); untilUtc = (& $script:Iso $o.AddHours(4)); closedUtc = (& $script:Iso $o.AddHours(1)); level = 'setup'
+                                  ticket = ('SUP-2026-{0:d5}' -f (100 + $i)); sessionId = [guid]::NewGuid().ToString('D') })
+        }
+        $script:Rec15 = ConvertTo-SITestJsonArray $list.ToArray()
+        # a fake store for the updater's step: the install's records, ONE hand-over row, the claim taken (no Entra seam,
+        # so a request that passes every check ends 'failed: Entra cannot be asked from this run')
+        $script:FakeApply = [pscustomobject]@{ Pending = @(); Sessions = '' }
+        $script:FakeStore = [pscustomobject]@{ Invoke = {
+            param($Sql, $Params, $Mode)
+            if ($Sql -match 'AS Ready') { return , @(@{ Ready = 1 }) }
+            if ($Sql -match "WHERE Name LIKE N'SupportChange:") { return , @($script:FakeApply.Pending) }
+            if ($Sql -match 'FROM cfg\.SupportQueryInstall') { return , @(@{ InstallId = $script:Install.InstallId; EnvironmentId = $script:Install.EnvironmentId; SupportLevel = 'setup' }) }
+            if ($Sql -match 'AS Consent') { return , @(@{ Consent = 'setup' }) }
+            if ($Sql -match "Name = N'SupportSessions'") { return , @(@{ Value = $script:FakeApply.Sessions }) }
+            if ($Sql -match 'AS Value') { return , @(@{ Value = '' }) }
+            if ($Mode -eq 'reader') { return , @() }
+            return 1
+        } }
+        function script:Invoke-FakeApply {
+            param([Parameter(Mandatory)]$Request, [Parameter(Mandatory)][string]$Sessions)
+            $script:FakeApply.Sessions = $Sessions
+            $script:FakeApply.Pending = @(@{ Name = 'SupportChange:' + $Request.RequestId; Value = (ConvertTo-SISupportAccessAddHandoverValue -Text $Request.Text -InsertedUtc $script:Now)
+                                             UpdatedAt = (& $script:Iso $script:Now); UpdatedBy = 'caj-si-support-grant' })
+            Invoke-SISupportAccessAddApply -Store $script:FakeStore -NowUtc $script:Now
+        }
+    }
+    It 'the record reads as 15 entries, one of them open for the ticket' {
+        $s = @(ConvertFrom-SISupportAccessAddSessions -Value $script:Rec15 | ForEach-Object { $_ })
+        $s.Count | Should -Be 15
+        @($s | Where-Object { -not $_.Closed -and $_.UntilUtc -gt $script:Now -and $_.Ticket -eq $script:Ticket }).Count | Should -Be 1
+    }
+    It 'the check finds the open session also when handed the record one array level deeper' {
+        $nested = @(ConvertFrom-SISupportAccessAddSessions -Value $script:Rec15)
+        (Test-Request -Request (New-ChangeRequest) -Sessions $nested).Ok | Should -BeTrue
+        $flat = @(ConvertFrom-SISupportAccessAddSessions -Value $script:Rec15 | ForEach-Object { $_ })
+        (Test-Request -Request (New-ChangeRequest) -Sessions $flat).Ok | Should -BeTrue
+        # and still refused when that one is closed / for another ticket, whatever the shape
+        $closed = @(, @($flat | ForEach-Object { [pscustomobject]@{ Ticket = $_.Ticket; UntilUtc = $_.UntilUtc; Closed = $true } }))
+        (Test-Request -Request (New-ChangeRequest) -Sessions $closed).Code | Should -Be 'session'
+        (Test-Request -Request (New-ChangeRequest -Ticket 'SUP-2026-00999') -Sessions $nested).Code | Should -Be 'ticket'
+    }
+    It 'the updater''s step: a request inside the open session passes every check (never refused session) with 15 sessions on record' {
+        $q = New-ChangeRequest
+        $r = Invoke-FakeApply -Request $q -Sessions $script:Rec15
+        @($r.Results).Count | Should -Be 1
+        $r.Results[0].Result | Should -Not -Be 'session' -Because ($r.Lines -join ' | ')
+        $r.Results[0].Result | Should -Be 'failed' -Because 'past every check and the claim, this fake has no Entra seam'
+        ($r.Lines -join "`n") | Should -Match 'Entra cannot be asked from this run'
+    }
+    It 'the updater''s step with ONE session on record, and with none open (the guard still holds)' {
+        $one = ConvertTo-SITestJsonArray @([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-5)); untilUtc = (& $script:Iso $script:Now.AddHours(2)); closedUtc = $null; level = 'setup'; ticket = $script:Ticket })
+        (Invoke-FakeApply -Request (New-ChangeRequest) -Sessions $one).Results[0].Result | Should -Be 'failed'
+        $none = $script:Rec15 -replace '"closedUtc":null', ('"closedUtc":"{0}"' -f (& $script:Iso $script:Now.AddMinutes(-1)))
+        (Invoke-FakeApply -Request (New-ChangeRequest) -Sessions $none).Results[0].Result | Should -Be 'session'
+    }
+}
+
 Describe 'a counter-proof per guard: taken out of a copy of the code, its bad request is no longer refused for that reason' {
     It 'the key / signature guard' {
         $mut = New-Mutant -Function 'Test-SISupportAccessAddRequest' -Remove @('if (-not $sig -or -not $sig.Ok)')
@@ -585,7 +651,10 @@ Describe 'ON THE TEST SQL SERVER (TEST_SQL_*): the updater carries it out' -Skip
         # the install's own records: its ids and level (the updater writes them), the customer's consent, an open session
         [void](& $script:S "INSERT cfg.SupportQueryInstall (Id, InstallId, EnvironmentId, SupportLevel, UpdatedBy) VALUES (1, @i, @e, N'setup', N'caj-si-updater');" @{ i = $script:Install.InstallId; e = $script:Install.EnvironmentId } 'nonquery')
         [void](& $script:S "INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, NEWID(), N'setup', N'customer', N'admin@contoso.example');" @{} 'nonquery')
-        $sess = ConvertTo-SITestJsonArray @([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-10)); untilUtc = (& $script:Iso $script:Now.AddHours(6)); closedUtc = $null; level = 'setup'; ticket = $script:Ticket })
+        # more than one session on record, as at a real install (3.1.102: with 2+ entries the updater saw none open)
+        $sess = ConvertTo-SITestJsonArray @([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-10)); untilUtc = (& $script:Iso $script:Now.AddHours(6)); closedUtc = $null; level = 'setup'; ticket = $script:Ticket }
+                                            [ordered]@{ openedUtc = (& $script:Iso $script:Now.AddDays(-2)); untilUtc = (& $script:Iso $script:Now.AddDays(-2).AddHours(4)); closedUtc = (& $script:Iso $script:Now.AddDays(-2).AddHours(1)); level = 'setup'; ticket = 'SUP-2026-00101' }
+                                            [ordered]@{ openedUtc = (& $script:Iso $script:Now.AddDays(-5)); untilUtc = (& $script:Iso $script:Now.AddDays(-5).AddHours(4)); closedUtc = (& $script:Iso $script:Now.AddDays(-5).AddHours(1)); level = 'troubleshoot'; ticket = 'SUP-2026-00102' })
         [void](& $script:S "INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'SupportSessions', @v, N'caj-si-support-grant');" @{ v = $sess } 'nonquery')
         # the install's one SuperAdmin, saved on the Access page (the same statement)
         $o = @(& $script:S (Get-SIAccessWriteSql) ([ordered]@{ PrincipalId = $script:Admin; PrincipalType = 'User'; DisplayName = 'Admin One'; Role = 'SuperAdmin'; ScopeJson = $null; AccountMail = 'admin@contoso.example'; ForwardTo = $null; Expected = $null; By = 'admin@contoso.example'; Reason = 'the first SuperAdmin' }) 'reader')[0]

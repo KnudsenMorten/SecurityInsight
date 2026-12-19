@@ -7437,7 +7437,9 @@ role and never changes a scope (a scoped role is set on the Access page).
 - **Checked where it arrives.** The support grant job `caj-si-support-grant` deletes the message (answered once) and checks,
   in this order: the key and the signature, the field set, this install, the time window (the queue's own insertion time),
   the body's hash and shape, the target, an OPEN support session of this install with the SAME ticket, and that both your
-  consent and the recorded support level are *setup*. A request that passes is handed over unchanged to the updater (one
+  consent and the recorded support level are *setup*. (2026-12-18, 3.1.102: the updater read the grant job's session record
+  one array level too deep, so with 2+ sessions on record it saw none open and refused every request; it reads it flat now,
+  and the session check takes the entries whatever the array shape.) A request that passes is handed over unchanged to the updater (one
   `cfg.InstallState` row `SupportChange:<request id>`, its time set by the database) and the updater is asked for a short
   run. Nothing about access is written by this job.
 - **Carried out by the updater.** On its next run (every run, the short apply-settings run included) the updater checks the
@@ -11480,8 +11482,12 @@ digest, proves it and goes back by itself when a step fails. A running execution
 * **One writer at a time.** While an update run changes jobs and apps it holds a mark on the updater job
   (`invardia-updater-phase = rolling|<time>`, read back before anything is written, its time renewed while the update goes on;
   `idle` at the end of the run), and the image update waits. Without the mark nothing is rolled. With the mark taken, the update
-  first waits for an image update that is already running to end (up to an hour; 10 minutes in the 15-minute check and when a
-  person applies settings); its own sign of life goes on meanwhile. When it does not end, or that cannot be read, nothing is
+  first waits for an image update that is already running to end (up to an hour; 10 minutes when a person applies settings);
+  its own sign of life goes on meanwhile. The 15-minute check never waits (3.1.101): while the image update proves a new
+  Microsoft image it waits for an execution of the updater's image to end, and the check is that execution -- a check that
+  waited ended after the proof window and the new image was rolled back. It writes nothing then, an image-only roll is
+  deferred (never a failed run), and the next check writes it. The proof window is 60 minutes (`proofMaxMinutes`), so two
+  checks fit in it. When it does not end, or that cannot be read, nothing is
   changed, the run does not wait a second time, and the next run tries again. An execution older than its run limit and 10
   minutes is a leftover and is not waited for; its age is its start time, else the minute in its name, else the first time
   SecurityInsight saw it (kept in the tag `si-image-update-seen` on the updater job). One exception: when the image update has to go

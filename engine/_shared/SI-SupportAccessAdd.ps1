@@ -273,7 +273,8 @@ function Test-SISupportAccessAddRequest {
     if ($tp -cne $body.Principal -or $t['principalType'] -cne $body.PrincipalType -or $t['role'] -cne $body.Role -or $t['scope'] -cne $body.Scope) { return (& $no 'target' 'the signed target is not what the body asks') }
 
     # ---- an open session with the same ticket
-    $open = @(@($Sessions) | Where-Object { $_ -and -not $_.Closed -and $_.UntilUtc -gt $now })
+    # the entries, whatever array shape the caller handed (an array nested one level deeper is never one entry -- 3.1.102)
+    $open = @(@($Sessions) | ForEach-Object { $_ } | Where-Object { $_ -and -not $_.Closed -and $_.UntilUtc -gt $now })
     if (-not $open.Count) { return (& $no 'session' 'no support session is open at this install -- a support change is made only inside an open session') }
     if (-not @($open | Where-Object { [string]::Equals([string]$_.Ticket, $e['ticket'], [StringComparison]::OrdinalIgnoreCase) }).Count) { return (& $no 'ticket' 'the open support session is for another ticket') }
 

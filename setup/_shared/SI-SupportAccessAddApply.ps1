@@ -186,7 +186,9 @@ function Invoke-SISupportAccessAddApply {
         $install = @{ EnvironmentId = [string](Get-SISupportAccessAddValue $ir 'EnvironmentId'); InstallId = [string](Get-SISupportAccessAddValue $ir 'InstallId') }
         $level = [string](Get-SISupportAccessAddValue $ir 'SupportLevel')
         $consent = [string](Get-SISupportAccessAddValue (& $one (Get-SISupportAccessAddApplySql -Name Consent) @{}) 'Consent')
-        $sessions = @(ConvertFrom-SISupportAccessAddSessions -Value ([string](Get-SISupportAccessAddValue (& $one (Get-SISupportAccessAddHandoverSql -Name Sessions) @{}) 'Value')))
+        # NO @( ): the reader already answers ONE array (', $out.ToArray()'); @( ) around it nested it one level deeper and,
+        # with 2+ sessions on record, no session was seen open (3.1.102). As the grant job's intake reads it.
+        $sessions = (ConvertFrom-SISupportAccessAddSessions -Value ([string](Get-SISupportAccessAddValue (& $one (Get-SISupportAccessAddHandoverSql -Name Sessions) @{}) 'Value')))
     } catch { & $say ('support change: this install''s own records could not be read ({0}) -- the next run tries again' -f (& $err $_)); return [pscustomobject]@{ Lines = $lines.ToArray(); Results = @() } }
 
     foreach ($row in $pending) {

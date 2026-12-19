@@ -35,9 +35,13 @@ function ConvertTo-SIUpdaterImageUpdateStage {
 function Wait-SIUpdaterImageUpdateEnded {
     <# The rolling mark keeps an execution of caj-si-image-update from its next write, but one that started before the mark may be past its
        own look at it (it swaps, or cleans up old images): wait until none runs. Bounded: -Polls x 15 s. Returns '' = none runs, else
-       why nothing may be written now: still running, or Azure did not say three times in a row. Nothing is stopped. Never throws. #>
+       why nothing may be written now: still running, or Azure did not say three times in a row. Nothing is stopped. Never throws.
+       -NoWait (3.1.101, the 15-minute image check): one that runs is NOT waited for -- the answer at once (its name in
+       $global:SI_UpdaterImageUpdateRunsNow). Why: while it proves a new Microsoft image it waits for an execution of the
+       updater's image to end, and the image check is that execution -- a check that waited for it ended after its proof
+       window, and the new image was rolled back. The next check, 15 minutes later, writes what this one did not. #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
-          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$Polls = 240, [string]$UpdaterJob = 'caj-si-updater')
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$Polls = 240, [string]$UpdaterJob = 'caj-si-updater', [switch]$NoWait)
     $log = { param($m) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog $m } }
     $path = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $SubscriptionId, $ResourceGroup, (Get-SIImageUpdateJobNames).Job
     $first = ''; $unread = 0
@@ -45,6 +49,7 @@ function Wait-SIUpdaterImageUpdateEnded {
         $run = 'unknown'; try { $run = [string](Get-SIImageUpdateJobRunning -Arm $Arm -JobPath $path -UpdaterJob $UpdaterJob) } catch { $run = 'unknown' }
         if (-not $run) { if ($first) { & $log ('the security image update {0} has ended -- the update goes on' -f $first) }; return '' }
         if ($run -eq 'unknown') { $unread++; if ($unread -ge 3) { return 'whether the security image update (caj-si-image-update) runs now could not be read' } } else { $unread = 0 }
+        if ($NoWait -and $run -ne 'unknown') { $global:SI_UpdaterImageUpdateRunsNow = $run; return ('the security image update {0} runs now -- the image check does not wait for it (it may be proving a new image with this very check)' -f $run) }
         if ($i -ge $Polls) { return ('the security image update {0} still runs after {1} min' -f $run, [int][Math]::Floor($Polls / 4)) }
         if ($run -ne 'unknown' -and -not $first) { $first = $run }
         # the update's own sign of life goes on while it waits (at most once a minute; the mark's time with it)
@@ -61,8 +66,8 @@ function Enter-SIUpdaterImageWrites {
         Takes the rolling mark (read back, tried up to 3 times). $true = SecurityInsight may write images now. Held already by
         this run = $true at once. It could not be taken: $true only when the image update job is read as NOT at this install
         (nothing to keep apart from); else $false -- the caller writes nothing. With the mark taken, an execution of the image
-        update that runs now is waited for (Wait-SIUpdaterImageUpdateEnded: up to an hour, 10 minutes in the 15-minute image check
-        and in an apply-settings run); it does not end, or cannot be read = the mark is let go and $false, for the rest of this run. Why: $global:SI_UpdaterImageWritesWhy.
+        update that runs now is waited for (Wait-SIUpdaterImageUpdateEnded: up to an hour, 10 minutes in an apply-settings run,
+        NOT AT ALL in the 15-minute image check -- 3.1.101, -NoWait); it does not end, or cannot be read = the mark is let go and $false, for the rest of this run. Why: $global:SI_UpdaterImageWritesWhy.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$UpdaterJob = 'caj-si-updater',
           [scriptblock]$Arm, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
@@ -77,11 +82,11 @@ function Enter-SIUpdaterImageWrites {
     for ($i = 1; $i -le 3; $i++) {
         if (Set-SIImageUpdatePhase @a -Phase 'rolling' -ReadBack) {
             $global:SI_UpdaterImageWrites = @{ Held = $true; Args = $a; AtUtc = [datetime]::UtcNow }
-            $busy = Wait-SIUpdaterImageUpdateEnded -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Sleep $Sleep -UpdaterJob $UpdaterJob -Polls $(if ("$env:SI_UPDATER_MODE".Trim() -in 'image-check', 'apply-settings') { 40 } else { 240 })
+            $busy = Wait-SIUpdaterImageUpdateEnded -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Sleep $Sleep -UpdaterJob $UpdaterJob -Polls $(if ("$env:SI_UPDATER_MODE".Trim() -eq 'apply-settings') { 40 } else { 240 }) -NoWait:("$env:SI_UPDATER_MODE".Trim() -eq 'image-check')
             if (-not $busy) { return $true }
             Exit-SIUpdaterImageWrites
             $global:SI_UpdaterImageWritesWhy = $busy; $global:SI_UpdaterImageWritesRefused = $busy
-            & $log ('WARNING: {0} -- no image is changed now; the next run tries again' -f $busy)
+            & $log ('{0}{1} -- no image is changed now; the next run tries again' -f $(if ("$global:SI_UpdaterImageUpdateRunsNow".Trim()) { '' } else { 'WARNING: ' }), $busy)
             return $false
         }
         if ($i -lt 3) { & $Sleep 5 }

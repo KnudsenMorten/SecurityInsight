@@ -1,0 +1,13 @@
+{
+  "version": "3.1.101",
+  "date": "2026-12-18",
+  "type": "security",
+  "summary": "Microsoft's security image updates are now confirmed reliably at every installation, so they are no longer undone.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Security images are no longer undone",
+      "text": "At some installations a new Microsoft image was put back to the earlier one because the 15-minute check waited for the image update to end. The check no longer waits, so the new image is confirmed within minutes."
+    }
+  ]
+}

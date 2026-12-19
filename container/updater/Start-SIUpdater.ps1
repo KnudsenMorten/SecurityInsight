@@ -2068,7 +2068,7 @@ function Invoke-SIUpdater {
     <# The run. (#521: the sign-in leaves no key file behind -- the certificate's temporary PFX is removed as it is read.) #>
     param([hashtable]$Env = @{})
     # (the mark that keeps Invardia's shared image update away is let go at the very end of the run, on every way out)
-    $global:SI_UpdaterImageWritesRefused = ''
+    $global:SI_UpdaterImageUpdateRunsNow = ''; $global:SI_UpdaterImageWritesRefused = ''
     try { Invoke-SIUpdaterCore -Env $Env }
     finally { if (Get-Command -Name Exit-SIUpdaterImageWrites -ErrorAction SilentlyContinue) { Exit-SIUpdaterImageWrites } }
 }

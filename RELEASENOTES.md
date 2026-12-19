@@ -13,6 +13,20 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.102 — Invardia Support can add a person again when earlier support sessions are on record
+
+### Fixes
+- **fix: a support add-person request inside an open support session is carried out again.** At installations with more
+  than one support session on record, the update read the session record one level too deep, saw no open session and
+  refused the request. It now finds the open session; the checks themselves are unchanged.
+
+## v3.1.101 — Microsoft's security image updates are confirmed reliably and no longer undone
+
+### Security
+- **security: a new Microsoft image is no longer put back to the earlier one.** At some installations the 15-minute check
+  waited for the image update to end, so the new image was not confirmed in time and was undone. The check no longer waits,
+  and the image update now allows 60 minutes to confirm a new image.
+
 ## v3.1.99 — Security update: Microsoft's .NET 10.0.405 SDK image of 17 December 2026; new Microsoft images within 15 minutes
 
 ### Security

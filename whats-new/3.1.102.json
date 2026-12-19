@@ -1,0 +1,13 @@
+{
+  "version": "3.1.102",
+  "date": "2026-12-18",
+  "type": "fix-only",
+  "summary": "Invardia Support can again add a person to SecurityInsight when earlier support sessions are on record.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Support can add a person again",
+      "text": "At installations with more than one support session on record, the update did not see the open support session and refused to add the person. It finds the open session again, so the person is added."
+    }
+  ]
+}

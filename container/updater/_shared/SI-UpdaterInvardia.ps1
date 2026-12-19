@@ -866,8 +866,15 @@ function Invoke-SIUpdaterFromInvardia {
                 $mark = $true
                 if ($s['ImageUpdatePhase']) { $mark = & $s.ImageUpdatePhase 'rolling' }
                 elseif ($real -and (Get-Command -Name Invoke-SIUpdaterImageUpdatePhase -ErrorAction SilentlyContinue)) { $mark = Invoke-SIUpdaterImageUpdatePhase -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob (& $nameOf 'updater') -Phase 'rolling' }
+                if ($mark -is [bool] -and -not $mark -and $imgCheck -and "$global:SI_UpdaterImageUpdateRunsNow".Trim()) {
+                    # 3.1.101: the image check never waits for the security image update, and never fails because it runs (it may be
+                    # proving a new Microsoft image with this very execution: a failed one rolls that image back) -- deferred, said
+                    $why = 'the security image update {0} runs now -- nothing was rolled; the next image check in 15 minutes tries again' -f "$global:SI_UpdaterImageUpdateRunsNow".Trim()
+                    $gate.CodeDeferred = $true; $state.code.lastAction = 'deferred'; $state.code.lastReason = $why
+                    & $track 'waiting' $why; Write-UpdLog ("code: deferred -- {0}" -f $why); & $save; return 0
+                }
                 if ($mark -is [bool] -and -not $mark) {
-                    $why = '{0} -- nothing was rolled; the next update run tries again' -f $(if ("$global:SI_UpdaterImageWritesWhy".Trim()) { "$global:SI_UpdaterImageWritesWhy" } else { 'the mark that keeps the security image update away while SecurityInsight changes its images could not be written and read back' })
+                    $why ='{0} -- nothing was rolled; the next update run tries again' -f $(if ("$global:SI_UpdaterImageWritesWhy".Trim()) { "$global:SI_UpdaterImageWritesWhy" } else { 'the mark that keeps the security image update away while SecurityInsight changes its images could not be written and read back' })
                     $state.code.lastAction = 'refused'; $state.code.lastReason = $why; $state.lastError = "code: $why"
                     Write-UpdLog ("code: {0}" -f $why); & $fail 'roll' $why; & $save; return 1
                 }

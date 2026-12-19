@@ -17,7 +17,7 @@
       "resources": [ { "name": "ca-si-mcp", "kind": "app" } ] }
   ],
   "proofJobMayStart": false,
-  "proofMaxMinutes": 25,
+  "proofMaxMinutes": 60,
   "updaterComponent": "updater",
   "pruneUntagged": false
 }

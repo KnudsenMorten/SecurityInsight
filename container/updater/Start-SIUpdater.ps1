@@ -230,6 +230,8 @@ function Write-UpdLog([string]$m) {
     # #911 (e) / (d): the watch hears the line; the install's lock (when this update holds it) is beaten with the step
     if (Get-Command -Name Set-SIUpdateWatchLine -ErrorAction SilentlyContinue) { Set-SIUpdateWatchLine -Step ("$global:SI_UpdaterStep") }
     if (Get-Command -Name Invoke-SIUpdaterLockBeat -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterLockBeat -What ("$global:SI_UpdaterStep") }
+    # #1735: the steps this run went through -- its ok report names them (SI-UpdaterTelemetry.ps1 Get-SIUpdaterOkReport)
+    if ($global:SI_UpdaterStepsSeen -is [System.Collections.Generic.List[string]] -and "$global:SI_UpdaterStep".Trim() -and -not $global:SI_UpdaterStepsSeen.Contains("$global:SI_UpdaterStep")) { $global:SI_UpdaterStepsSeen.Add("$global:SI_UpdaterStep") }
 }
 # The end of an update's output reaches the log (found 2026-11-13: the last minutes of a finished update never arrived in
 # Log Analytics -- the container ended before its last lines were shipped). At the very end of the execution, on every
@@ -804,7 +806,7 @@ function Invoke-SIUpdaterWakeReportStep {
             $fk = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes((([string]$f) -replace '\d{4}-\d\d-\d\dT[\d:]+Z', '' -replace ' failed \d+ time', ' failed')))) -replace '-', '').Substring(0, 16).ToLowerInvariant()
             $fu = [datetime]::MinValue
             $recent = $said.ContainsKey($fk) -and [datetime]::TryParse($said[$fk], $inv, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$fu) -and $fu -le $nowF -and ($nowF - $fu).TotalHours -lt 22
-            if ($recent) { $new[$fk] = $said[$fk] } else { Add-SIUpdaterFailureIf 'updater-wake' $f; $new[$fk] = $nowF.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) }
+            if ($recent) { $new[$fk] = $said[$fk]; if (Get-Command -Name Add-SIUpdaterStanding -ErrorAction SilentlyContinue) { Add-SIUpdaterStanding -Step 'updater-wake' } } else { Add-SIUpdaterFailureIf 'updater-wake' $f; $new[$fk] = $nowF.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) }
         }
         if ($new.Count -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) { $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'WakeFailuresSaid' -Value (ConvertTo-Json -Compress -InputObject $new) }
         $r
@@ -1626,7 +1628,7 @@ function ConvertTo-SIUpdaterPipelineScheduleValue {
 
 function Save-SIUpdaterInstallStateValue {
     <# One cfg.InstallState row (-Name, -Value) written by the updater. Never throws: $true written, $false not. #>
-    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases', 'SecurityReleaseStart')][string]$Name, [AllowEmptyString()][string]$Value)
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('UpdaterReport', 'PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases', 'SecurityReleaseStart')][string]$Name, [AllowEmptyString()][string]$Value)
     if (-not "$Value".Trim()) { return $false }
     $sql = @'
 IF OBJECT_ID('cfg.InstallState') IS NOT NULL
@@ -2084,6 +2086,7 @@ function Get-SIUpdaterOwnExecutionStart {
 function Invoke-SIUpdater {
     <# The run. (#521: the sign-in leaves no key file behind -- the certificate's temporary PFX is removed as it is read.) #>
     param([hashtable]$Env = @{})
+    if (Get-Command -Name Initialize-SIUpdaterRunFacts -ErrorAction SilentlyContinue) { Initialize-SIUpdaterRunFacts }
     # (the mark that keeps Invardia's shared image update away is let go at the very end of the run, on every way out)
     $global:SI_UpdaterImageUpdateRunsNow = ''; $global:SI_UpdaterImageWritesRefused = ''
     try { Invoke-SIUpdaterCore -Env $Env }
@@ -2144,6 +2147,9 @@ function Invoke-SIUpdaterCore {
         try { $proStore = New-SIUpdaterProStore -Server $proSql -Database $proDb -SubscriptionId $sub }
         catch { $proStoreError = $_.Exception.Message; Write-UpdLog ("WARNING: the Pro settings database could not be opened: {0}" -f $proStoreError) }
     }
+    # #427 / #1735: the telemetry switch on the Settings page and what earlier reports said, read when this run is reported -- the
+    # 15-minute check included (it ends before the steps below)
+    $script:SIUpdaterProStore = $proStore
     # 3.1.92: a post-roll database setup that did not run (pending for THIS code's version) is run by the updater's NEXT run
     # of any kind -- the image check, a plain or scheduled run -- never only by the next update (the post-roll run does its
     # own). Under the install's lock, never beside a run of the job; read back; still pending = si-upd-0814 again
@@ -2227,7 +2233,6 @@ function Invoke-SIUpdaterCore {
         Add-SIUpdaterFailureIf 'settings' ('{0} -- nothing was changed; the next update run tries again' -f $(if ("$global:SI_UpdaterImageWritesWhy".Trim()) { "$global:SI_UpdaterImageWritesWhy" } else { 'the mark that keeps the security image update away while SecurityInsight changes its jobs could not be written and read back' }))
         return 1
     }
-    $script:SIUpdaterProStore = $proStore   # #427: the telemetry switch on the Settings page, read when a failure is reported
     # CR5 step 1 (#655): the names this install runs with, recorded -- every lookup below reads them (Get-SIUpdaterInstallName)
     $null = Invoke-SIUpdaterInstallNames -Env $Env -Store $proStore
     # THE SECRET HAND-OVER (Pro): the hand-over key, every secret the web app handed over (it never writes one itself), and
@@ -2535,7 +2540,9 @@ function Invoke-SIUpdaterPostRollRun {
     # 3.1.94: caj-si-image-update in the release's own code, in the SAME update -- an install gets it from this update, not the next one
     if (Get-Command -Name Invoke-SIUpdaterPostRollImageJob -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterPostRollImageJob -Env $Env -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SettingsStore $Store }
     Write-UpdLog 'post-roll run: done'
-    if ($rv -and -not $rv.Ok) { return 1 }
+    # #1735: not proven that only the newest revision answers = a failed run, never "installed, a step did not finish"
+    if ($rv -and -not $rv.Ok) { $global:SI_UpdaterNotProven = $true; return 1 }
+    $global:SI_UpdaterCompleted = $true
     0
 }
 
@@ -2814,8 +2821,36 @@ function Read-SIUpdaterPriorHealth {
     } catch { $null }
 }
 
+function Get-SIUpdaterReportMemory {
+    <#
+        #1735: where the updater keeps what it said about itself -- @{ Read; Write; CausesOnly }: cfg.InstallState 'UpdaterReport'.
+        Without the database the 15-minute check keeps only its causes, in the tag si-updater-report on the updater job (the same
+        tag write, with the same right, as the wait mark si-update-waits). $null = nothing is kept. Never throws.
+        -Store / -Arm / -SetTags are the test seams.
+    #>
+    param($Store, [AllowEmptyString()][string]$Mode = '', [hashtable]$Env = @{}, [scriptblock]$Arm, [scriptblock]$SetTags)
+    $row = $script:SIUpdaterReportMemory
+    if (-not $row) { return $null }
+    if ($Store) {
+        # (a plain block: a closure runs in its own scope and cannot see the functions of this script)
+        $put = { param($St, $Name, $Value) Save-SIUpdaterInstallStateValue -Store $St -Name $Name -Value $Value }
+        return @{ CausesOnly = $false
+                  Read  = { $x = @(& $Store.Invoke "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'UpdaterReport' AND UpdatedBy = N'caj-si-updater';" ([ordered]@{}) 'reader' | ForEach-Object { $_ } | Where-Object { $_ })[0]; if ($x) { [string]$x.Value } else { '' } }.GetNewClosure()
+                  Write = { param($Value) & $put $Store $row.Row $Value }.GetNewClosure() }
+    }
+    if ($Mode -ine 'image-check' -or (-not $Arm -and (Get-Module -Name Pester))) { return $null }
+    $get = { param($k) $v = if ($Env.ContainsKey($k)) { $Env[$k] } else { [Environment]::GetEnvironmentVariable($k) }; "$v".Trim() }
+    $path = Get-SIUpdaterRgPath -SubscriptionId (& $get 'SI_UPDATER_SUBSCRIPTION_ID') -ResourceGroup (& $get 'SI_UPDATER_RESOURCE_GROUP') -Provider ('Microsoft.App/jobs/' + (Get-SIUpdaterInstallName -Role updater -Env $Env))
+    if (-not $Arm) { $Arm = { param($Path) Invoke-SIUpdaterArm -Path $Path -AllowNotFound } }
+    if (-not $SetTags) { $SetTags = { param($Id, $Tags) Update-SIUpdaterTags -ResourceId $Id -Tags $Tags } }
+    @{ CausesOnly = $true
+       Read  = { $j = & $Arm $path; if ($j -and $j.PSObject.Properties['tags'] -and $j.tags -and $j.tags.PSObject.Properties[$row.Tag]) { [string]$j.tags.($row.Tag) } else { '' } }.GetNewClosure()
+       Write = { param($Value) & $SetTags $path @{ $row.Tag = "$Value" } }.GetNewClosure() }
+}
+
 function Invoke-SIUpdaterFailureReport {
     <#
+        #1735: the ONE report of this run, and the ok report of an update that ended well (Send-SIUpdaterFailureReports).
         #427: at the end of the run, every failure it recorded (and a non-zero exit with none recorded) goes to Invardia's
         uplink: the telemetry switch (the Settings page, then SI_TELEMETRY_ENABLED on the job), identified with the install
         key from the Key Vault when there is one, anonymous otherwise. Never throws, never changes the exit code.
@@ -2825,13 +2860,24 @@ function Invoke-SIUpdaterFailureReport {
     param([int]$ExitCode, $StartedAt, [hashtable]$Env = @{}, [scriptblock]$ReadKey, [scriptblock]$Send,
           # #1266: { } -> $true / $false / $null, the web app read back for a transient failure's priorHealthy (default:
           # Read-SIUpdaterPriorHealth over ARM; never in a test session) -- the test seam
-          [scriptblock]$PriorHealth)
+          [scriptblock]$PriorHealth,
+          # #1735: @{ Read; Write } -- the test seam of Get-SIUpdaterReportMemory
+          [System.Collections.IDictionary]$Memory)
     try {
         if (-not (Get-Command -Name Send-SIUpdaterFailureReports -ErrorAction SilentlyContinue)) { return @() }
-        if (-not @(Get-SIUpdaterFailures).Count -and $ExitCode -eq 0) { return @() }
+        $clean = (-not @(Get-SIUpdaterFailures).Count -and $ExitCode -eq 0)
+        if ($clean -and -not $global:SI_UpdaterCompleted) { return @() }
         $get = { param($k) $v = if ($Env.ContainsKey($k)) { $Env[$k] } else { [Environment]::GetEnvironmentVariable($k) }; if ([string]::IsNullOrWhiteSpace($v)) { '' } else { "$v".Trim() } }
         $settings = $null
         if ($script:SIUpdaterProStore -and (Get-Command -Name Read-SIProSolutionSettings -ErrorAction SilentlyContinue)) { try { $settings = Read-SIProSolutionSettings -Store $script:SIUpdaterProStore } catch { $settings = $null } }
+        $mode = & $get 'SI_UPDATER_MODE'
+        if (-not $Memory) { try { $Memory = Get-SIUpdaterReportMemory -Store $script:SIUpdaterProStore -Mode $mode -Env $Env } catch { $Memory = $null } }
+        # nothing installed, nothing recorded, and nothing said earlier that is still open: no report, and nothing more is read
+        if ($clean -and -not "$global:SI_UpdaterApplied".Trim() -and $mode -notin 'post-roll', 'second-pass') {
+            $keptNow = ''; if ($Memory) { try { $keptNow = [string](& $Memory.Read) } catch { $keptNow = '' } }
+            $m0 = ConvertFrom-SIUpdaterReportMemory $keptNow
+            if (-not $m0.Failed -and -not $m0.Steps.Count) { return @() }
+        }
         $tev = & $get 'SI_TELEMETRY_ENABLED'
         # #918: in a Pester session the process-wide value is the test gate's (SI_TEST_GATE=1), not the test's
         if (-not $Env.ContainsKey('SI_TELEMETRY_ENABLED') -and "$env:SI_TEST_GATE" -eq '1' -and (Get-Module -Name Pester)) { $tev = '' }
@@ -2851,7 +2897,7 @@ function Invoke-SIUpdaterFailureReport {
                 if ($key) { try { $iid = ([string](Get-SIKeyVaultSecretValue -VaultName (& $get 'SI_UPDATER_KEY_VAULT') -Name 'SI-InstallId')).Trim() } catch { $iid = '' } }
             }
         }
-        $a = @{ ExitCode = $ExitCode; On = $on; InstallKey = $key; InstallId = $iid; TenantId = (& $get 'SI_UPDATER_TENANT_ID'); StartedAt = $StartedAt; Log = { param($m) Write-UpdLog $m } }
+        $a = @{ ExitCode = $ExitCode; On = $on; InstallKey = $key; InstallId = $iid; TenantId = (& $get 'SI_UPDATER_TENANT_ID'); StartedAt = $StartedAt; Mode = $mode; Memory = $Memory; Log = { param($m) Write-UpdLog $m } }
         if ($Send) { $a.Send = $Send }
         if ($onlyCodes.Count -and (Get-Command -Name Send-SIUpdaterFailureReports).Parameters.ContainsKey('OnlyCodes')) { $a.OnlyCodes = $onlyCodes }
         # (the job's own variables: this report is made at the end of the run, called without -Env)

@@ -181,6 +181,20 @@ Describe '#1406 a RESUMED update (the jobs on 3.0.1, the record on 3.0.0) -- the
         $r.Tries | Should -Be ''; $r.ResumeVersion | Should -Be ''
         $r.Failures | Should -Not -Contain 'resume'
     }
+    It '#1735 what the run says about itself: installed + a failed post-roll is unfinished; an older revision that answers is not proven; a good update reached its end' {
+        $go = { param($w) Initialize-SIUpdaterRunFacts; $r = Invoke-Update $w; [pscustomobject]@{ Code = $r.Code; State = (ConvertFrom-SIInvardiaUpdateState -Json ([string]$w.Vault['SI-Update-State'])).code } }
+        try {
+            $w = New-World -SelfAction 'current'; $r = & $go $w
+            $r.Code | Should -Be 0; $global:SI_UpdaterApplied | Should -Be '3.0.1'; $global:SI_UpdaterCompleted | Should -BeTrue; $r.State.unfinished | Should -Be ''
+            $w = New-World -SelfAction 'current'; $w.Seams.PostRoll = { param($si, $v, $c) [pscustomobject]@{ Code = 1; Text = 'the web app did not answer (test)'; SelfAction = 'current' } }; $r = & $go $w
+            $r.Code | Should -Be 1; Test-SIUpdaterInstalledOnly -ExitCode 1 | Should -BeTrue; $global:SI_UpdaterCompleted | Should -BeFalse; $r.State.unfinished | Should -Be 'post-roll+unchecked' -Because 'the run never got to the check of what answers'
+            $w = New-World -SelfAction 'current'; $w.Seams.PostRoll = { param($si, $v, $c) [pscustomobject]@{ Code = 0; Text = 'ok'; SelfAction = 'current'; RevisionsOk = $false; RevisionsText = 'an older revision still answers (test)' } }; $r = & $go $w
+            $r.Code | Should -Be 1; Test-SIUpdaterInstalledOnly -ExitCode 1 | Should -BeFalse; $r.State.unfinished | Should -Be ''
+            # an update that only waits did not reach its end
+            $w = New-World -SelfAction 'current'; $w.Seams.RunGate = { param($h) [pscustomobject]@{ Go = $false; Verdict = 'Wait'; Kind = 'run'; Reason = 'a run is going (test)'; RunId = 'r'; LockTaken = $false; Holder = '' } }; $r = & $go $w
+            $r.Code | Should -Be 0; $global:SI_UpdaterCompleted | Should -BeFalse; $global:SI_UpdaterApplied | Should -Be ''
+        } finally { Initialize-SIUpdaterRunFacts }
+    }
     It 'a resume whose post-roll FAILED with the updater moved: NO second pass (as before), post-roll failed; the 2nd+ try raises resume' {
         $w = New-World -SelfAction 'rolled'
         $w.Seams.PostRoll = { param($si, $v, $c) [pscustomobject]@{ Code = 1; Text = "post-roll $v failed (test)"; SelfAction = 'rolled' } }

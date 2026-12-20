@@ -94,7 +94,10 @@ function Get-SIDataPublishEligibility {
     param([Parameter(Mandatory)]$State, $Map, $Previous)
     $no = { param($why) [pscustomobject]@{ Eligible = $false; Why = $why; Grains = ''; NeedCiBuild = $false; StartedUtc = $null; ContinuesRunId = '' } }
     $scope = if ($State.PSObject.Properties['Scope'] -and $State.Scope) { [string]$State.Scope } else { 'pipeline' }
-    if ($scope -ne 'pipeline') { return (& $no ('a run of one {0} is not a whole run' -f $(if ($scope -eq 'from-step') { 'part of the pipeline' } else { $scope }))) }
+    # #1738: the runner writes a re-run from a step with Scope 'from-step' (New-SIJobFlowRunState) -- it is judged by the rule of
+    # a continued run below (Get-SIDataPublishContinuedSteps), never refused for its scope (refused here, no re-run was ever shown)
+    $rerun = $scope -eq 'from-step' -and $State.PSObject.Properties['FromStep'] -and [string]$State.FromStep
+    if ($scope -ne 'pipeline' -and -not $rerun) { return (& $no ('a run of one {0} is not a whole run' -f $(if ($scope -eq 'from-step') { 'part of the pipeline' } else { $scope }))) }
     if ([string]$State.State -ne 'Succeeded') { return (& $no ('the run ended {0}' -f ([string]$State.State).ToLowerInvariant())) }
     $steps = @($State.Steps | Where-Object { $_ })
     $from = $null; $contId = ''

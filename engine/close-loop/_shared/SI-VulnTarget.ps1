@@ -663,7 +663,7 @@ function ConvertFrom-SIVulnSqlOpenAnswer {
 function New-SIVulnTargetSql {
     <#
         Azure SQL / SQL Server target (#195). Tables from sql/si-vulnerability-target.sql.
-        -Invoke is the ONE seam to the database: a scriptblock (sql, params-hashtable, mode 'reader'|'nonquery'|'scalar')
+        -Invoke is the ONE seam to the database: a scriptblock (sql, params-hashtable, mode 'reader'|'rows'|'nonquery'|'scalar')
         that tests replace with a fake. The default opens a connection per call with an Entra token, so there is no
         long-lived connection to lose mid-run: on a VM for the engine SPN (certificate); in a container that signs in
         as the job's managed identity (#209), from the identity endpoint -- Pro is container-only, and a container
@@ -758,7 +758,8 @@ function New-SIVulnTargetSql {
                     $cmd = $cn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = 0
                     if ($p) { foreach ($k in $p.Keys) { [void]$cmd.Parameters.AddWithValue('@' + $k, $(if ($null -eq $p[$k]) { [System.DBNull]::Value } else { $p[$k] })) } }
                     switch ($mode) {
-                        'reader' {
+                        # 'rows' is the same read (as in New-SIDataSqlInvoke): unanswered, the statement ran and nothing came back
+                        { $_ -in 'reader', 'rows' } {
                             $rd = $cmd.ExecuteReader()
                             $out = New-Object System.Collections.Generic.List[object]
                             while ($rd.Read()) { $h = @{}; for ($i = 0; $i -lt $rd.FieldCount; $i++) { $h[$rd.GetName($i)] = $rd.GetValue($i) }; $out.Add($h) }

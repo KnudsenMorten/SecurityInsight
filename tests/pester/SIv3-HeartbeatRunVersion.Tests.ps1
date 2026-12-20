@@ -415,12 +415,14 @@ Describe 'the updater run against seams: the state is saved before the roll and 
             $last | Should -Match 'ARM answered 500'
             (& $script:HbOf $last).lastUpdaterResult | Should -BeExactly 'failed'
         }
-        It 'the post-roll THROWS: the same -- no mark, failed' {
+        It 'the post-roll THROWS after the release was installed: no mark, and (#1735) installed with a step that did not finish -- not a failed update' {
             Mock Invoke-SIUpdaterRoll { [pscustomobject]@{ Code = 0; Held = $false; Reason = '' } }
             & $script:RunWithRow (& $script:MkSeams -Post { param($r, $v, $c) throw 'the web app did not answer' }) 'rowC'
             $last = @($script:W.Rows)[-1]
             $last | Should -Not -Match '"updating"'
-            (& $script:HbOf $last).lastUpdaterResult | Should -BeExactly 'failed'
+            $last | Should -Match 'the web app did not answer' -Because 'the Settings page still says what went wrong'
+            ($last | ConvertFrom-Json).code.unfinished | Should -Not -BeNullOrEmpty
+            (& $script:HbOf $last).lastUpdaterResult | Should -BeExactly 'succeeded'
         }
         It 'the source: the mark is cleared before the run''s final save, after its catch' {
             $inv = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1'))

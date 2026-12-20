@@ -6,8 +6,9 @@
     the 16 PATCH 400 "imageType" roll and the byte[] SID database step were seen only in the job's console.
 
     During the run each failure is RECORDED with the step it happened in (Add-SIUpdaterFailure); at the end of the run
-    (Send-SIUpdaterFailureReports, from Start-SIUpdater.ps1) each recorded failure is one `run` report (Job si-updater,
-    Outcome failed, FailedStep = the step, ErrorClass + the error text) through the release's SI-TelemetrySend.ps1
+    (Send-SIUpdaterFailureReports, from Start-SIUpdater.ps1) they are ONE `run` report (#1735; Job si-updater, Outcome failed,
+    warning or held, FailedStep = the step, ErrorClass + the error text, the other records as its items), and an update that
+    ended well is one ok report through the release's SI-TelemetrySend.ps1
     (Send-SITelemetryFailure). The same rules as every SI report: the telemetry switch is honoured (the Pro Settings page's
     SI_Telemetry_Enabled first, then the job's SI_TELEMETRY_ENABLED); identified with the install key when the Key Vault has
     one, anonymous otherwise (no tenant, no host, no text); no heartbeat. NOTHING HERE EVER FAILS OR SLOWS THE UPDATE.
@@ -217,53 +218,259 @@ function Get-SIUpdaterReportedVersion {
     ''
 }
 
+function Get-SIUpdaterBuildErrorClass {
+    <#
+        PURE. #1735: the error class of a failed image build (step build) that the general classifier calls 'unknown', from the
+        words Azure and the registry really used; '' = the text says nothing it knows (the class then stays 'unknown').
+          arm-403         Azure or the registry refuses: no right, sign-in refused (HTTP 401 / 403, 'denied: requested access',
+                          'unauthorized: authentication required'), registry builds not permitted in the subscription
+                          (TasksOperationsNotAllowed), a policy or a lock
+          mi-unavailable  no access token for the registry
+          platform-timeout the build ran past its time, or the registry did not answer in time
+          platform-5xx    the registry ended the build itself (status Error), its build pool is not ready, a name that does not
+                          resolve, a connection that broke off
+        A used-up quota has no class in the closed list: it stays 'unknown', and its own words are in the text
+        (#1735: class 'platform-quota' once it is live at Invardia -- the first line below returns it).
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    $t = "$Text"
+    if ($t -match '(?i)\bquota\b|QuotaExceeded') { return '' }
+    if ($t -match '(?i)\bno access token for the registry\b') { return 'mi-unavailable' }
+    if ($t -match '(?i)TasksOperationsNotAllowed|\bACR Tasks requests\b.*\bnot permitted\b|RequestDisallowedByPolicy|\bScopeLocked\b|\bHTTP 40[13]\b|\bdenied: requested access\b|\bunauthorized: authentication required\b|\bAuthorizationFailed\b|\bor this identity cannot read it\b') { return 'arm-403' }
+    if ($t -match '(?i)\bdid not succeed \(Timeout\b|\bcontext deadline exceeded\b') { return 'platform-timeout' }
+    if ($t -match '(?i)\bdid not succeed \(Error\b|\bHTTP 5\d\d\b|\bbuild pool could not be scaled up\b|\bagent pool\b.*\bnot (ready|available)\b|Temporary failure in name resolution|\bno such host\b|\bno answer: |\bunexpected EOF\b|\bUnable to load the service index\b') { return 'platform-5xx' }
+    ''
+}
+
+function Get-SIUpdaterFailureCode {
+    <# PURE. The catalogue code of a recorded failure: its own, else the first one its text names, else ''. #>
+    param([AllowNull()]$Failure)
+    if (-not $Failure) { return '' }
+    $c = if ($Failure.PSObject.Properties['Code']) { "$($Failure.Code)".Trim().ToLowerInvariant() } else { '' }
+    if ($c) { return $c }
+    $m = [regex]::Match("$($Failure.Text)", '(?i)\bsi-[a-z]{2,8}-\d{4}\b')
+    if ($m.Success) { return $m.Value.ToLowerInvariant() }
+    ''
+}
+
+# an older version that was not installed, or updates that wait because the installed version is not known: a hold, never a failure
+$script:SIUpdaterHoldCodes = @('si-upd-0809', 'si-upd-0810')
+
+function Test-SIUpdaterInstalledOnly {
+    <#
+        PURE. #1735: the release IS installed (this run applied it) and a later step did not finish -- never a failed update.
+        NOT when the run could not prove what answers now (-NotProven: an older revision still answers, an image digest that did
+        not read back): that stays a failure.
+    #>
+    param([int]$ExitCode, [AllowEmptyString()][AllowNull()][string]$Applied = $global:SI_UpdaterApplied, [bool]$NotProven = [bool]$global:SI_UpdaterNotProven)
+    $ExitCode -ne 0 -and [bool]"$Applied".Trim() -and -not $NotProven
+}
+
+function Get-SIUpdaterUncheckedText {
+    <# PURE. #1735: a release that is installed with a step not finished, in a run that never got to the check that only the new
+       version answers: that must be SAID -- a thing nobody checked may not read like a thing that is fine. '' = it was checked.
+       (An older version that is PROVEN to answer is a failed run, never this text.) #>
+    param([bool]$Checked = [bool]$global:SI_UpdaterRevisionsChecked)
+    if ($Checked) { '' } else { '; it was not checked that only the new version answers -- the next update run checks it' }
+}
+
+function New-SIUpdaterRunReport {
+    <#
+        PURE. #1735: the ONE run report of an update run, from what it recorded (-Failures) and how it ended (-ExitCode):
+        @{ Main; Others; Outcome } or $null (it ended well and recorded nothing).
+          Outcome failed   the run failed -- ALWAYS, also when it recorded only warnings or customer actions (Main then says the
+                           exit code); Main = the failure that explains it (Get-SIUpdaterFailureCause, as the tracked run says it);
+                  warning  the run ended 0 -- whatever the records are: the update did not fail; or the release is installed and a
+                           later step did not finish (-InstalledOnly);
+                  held     the run ended 0 and everything it recorded is a hold (an older version not installed).
+        -Step: the step the run was in (a failed run that recorded no cause).
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Failures = @(), [int]$ExitCode = 0, [bool]$InstalledOnly = $false, [AllowEmptyString()][string]$Step = '')
+    $all = @($Failures | Where-Object { $_ })
+    $isAct = { param($f) $f.PSObject.Properties['Kind'] -and "$($f.Kind)" -eq 'customer-action' }
+    $isHold = { param($f) $script:SIUpdaterHoldCodes -contains (Get-SIUpdaterFailureCode $f) }
+    $notAct = @($all | Where-Object { -not (& $isAct $_) })
+    $main = $null; $outcome = 'warning'
+    if ($ExitCode -ne 0) {
+        $main = Get-SIUpdaterFailureCause -Failures $notAct
+        if (-not $main) {
+            $st = if ("$Step".Trim()) { "$Step".Trim() } else { 'updater' }
+            $main = [pscustomobject]@{ Step = $st; Text = $(if ($InstalledOnly) { 'the release is installed, but the step {0} did not finish (exit code {1})' -f $st, $ExitCode } else { 'the update run ended with exit code {0}' -f $ExitCode }) }
+        }
+        if (-not $InstalledOnly) { $outcome = 'failed' }
+    } else {
+        if (-not $all.Count) { return $null }
+        # a record with a code of its own first (the report is filed under it), a customer action last
+        $plain = @($notAct | Where-Object { -not (& $isHold $_) })
+        $coded = @($plain | Where-Object { Get-SIUpdaterFailureCode $_ })
+        $main = if ($coded.Count) { $coded[0] } elseif ($plain.Count) { $plain[0] } elseif ($notAct.Count) { $notAct[0] } else { $all[0] }
+        if (-not @($all | Where-Object { -not (& $isHold $_) }).Count) { $outcome = 'held' }
+    }
+    [pscustomobject]@{ Main = $main; Others = @($all | Where-Object { -not [object]::ReferenceEquals($_, $main) }); Outcome = $outcome }
+}
+
+# ---- #1735: what the updater keeps between its runs about its own reports (cfg.InstallState 'UpdaterReport') ------------
+$script:SIUpdaterReportMemory = @{ Row = 'UpdaterReport'; Tag = 'si-updater-report'; RepeatHours = 22; GoneMinutes = 60; MaxCauses = 6; MaxSteps = 8
+                                   Epoch = [datetime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) }
+
+function ConvertFrom-SIUpdaterReportMemory {
+    <#
+        PURE. The kept value -> @{ Failed; Steps; Causes }: Failed = a run was reported as failed and no ok since; Steps = the steps
+        reported as failed or as a warning since the last ok that named them; Causes = cause -> @{ Said; Seen } (minutes since
+        2026-01-01). Shape: <0|1>;<step,step>;<cause:said:seen,...>. Anything else = nothing kept.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    $o = [pscustomobject]@{ Failed = $false; Steps = (New-Object System.Collections.Generic.List[string]); Causes = @{} }
+    $p = "$Value".Trim().Split(';')
+    if ($p.Count -ne 3 -or $p[0] -notin '0', '1') { return $o }
+    $o.Failed = ($p[0] -eq '1')
+    foreach ($s in $p[1].Split(',')) { if ($s -cmatch '^[a-z][a-z0-9\-]{0,31}$' -and -not $o.Steps.Contains($s)) { $o.Steps.Add($s) } }
+    foreach ($c in $p[2].Split(',')) { if ($c -cmatch '^([0-9a-f]{8}):(\d{1,8}):(\d{1,8})$') { $o.Causes[$Matches[1]] = [pscustomobject]@{ Said = [int]$Matches[2]; Seen = [int]$Matches[3] } } }
+    $o
+}
+
+function ConvertTo-SIUpdaterReportMemory {
+    <# PURE. The value to keep (at most 400 characters; -CausesOnly: at most 256, a tag's length). #>
+    param([Parameter(Mandatory)]$Memory, [switch]$CausesOnly)
+    $m = $script:SIUpdaterReportMemory
+    $causes = @($Memory.Causes.GetEnumerator() | Sort-Object { $_.Value.Seen } -Descending | Select-Object -First $m.MaxCauses | ForEach-Object { '{0}:{1}:{2}' -f $_.Key, $_.Value.Said, $_.Value.Seen })
+    $steps = if ($CausesOnly) { @() } else { @($Memory.Steps | Select-Object -Last $m.MaxSteps | Where-Object { $_.Length -le 22 }) }
+    '{0};{1};{2}' -f $(if ($Memory.Failed -and -not $CausesOnly) { 1 } else { 0 }), ($steps -join ','), ($causes -join ',')
+}
+
+function Get-SIUpdaterCauseKey {
+    <# PURE. The key of one cause: its step, its code and its text without what differs from check to check (ids, times, counts,
+       execution names) -- and whether it failed the run (a warning that becomes a failure is said at once). #>
+    param([Parameter(Mandatory)]$Failure, [bool]$Failed = $false)
+    $t = "$($Failure.Text)".ToLowerInvariant() -replace '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', '#' -replace '\b(ca?j?-[a-z0-9-]+?)-(?=[a-z0-9]*\d)[a-z0-9]{6,12}\b', '$1' -replace '\d+', '#' -replace '\s+', ' '
+    $h = [Security.Cryptography.SHA256]::Create()
+    try { ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes(('{0}|{1}|{2}|{3}' -f [int]$Failed, $Failure.Step, (Get-SIUpdaterFailureCode $Failure), $t.Trim()))), 0, 4) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
+}
+
+function Select-SIUpdaterNewCauses {
+    <#
+        PURE but for -Memory, which it brings up to date. #1735 gap 14: a lasting fault of the 15-minute check is reported once per
+        cause per 22 hours; the first time always at once; a cause not seen for an hour is gone, and new when it comes back.
+        Returns the causes to report now.
+    #>
+    param([AllowEmptyCollection()][object[]]$Failures = @(), [Parameter(Mandatory)]$Memory, [bool]$Failed = $false, [Parameter(Mandatory)][datetime]$NowUtc)
+    $m = $script:SIUpdaterReportMemory
+    $now = [int][Math]::Floor(($NowUtc.ToUniversalTime() - $m.Epoch).TotalMinutes)
+    foreach ($k in @($Memory.Causes.Keys)) { $c = $Memory.Causes[$k]; if ($now - $c.Seen -gt $m.GoneMinutes -and $now - $c.Said -ge 0) { $Memory.Causes.Remove($k) } elseif ($c.Said -gt $now + 5) { $Memory.Causes.Remove($k) } }
+    foreach ($f in @($Failures | Where-Object { $_ })) {
+        $k = Get-SIUpdaterCauseKey -Failure $f -Failed $Failed
+        if ($Memory.Causes.ContainsKey($k) -and ($now - $Memory.Causes[$k].Said) -lt $m.RepeatHours * 60) { $Memory.Causes[$k].Seen = $now }
+        else { $Memory.Causes[$k] = [pscustomobject]@{ Said = $now; Seen = $now }; $f }
+    }
+}
+
+function Add-SIUpdaterStanding {
+    <# A step whose fault still stands although this run does not report it again: the run's ok never names it. #>
+    param([Parameter(Mandatory)][string]$Step)
+    if ($null -eq $global:SI_UpdaterStanding) { $global:SI_UpdaterStanding = New-Object System.Collections.Generic.List[string] }
+    if (-not $global:SI_UpdaterStanding.Contains($Step)) { $global:SI_UpdaterStanding.Add($Step) }
+}
+
+function Initialize-SIUpdaterRunFacts {
+    <# What this run did, for its own report: nothing yet. Called at the start of every run. #>
+    $global:SI_UpdaterApplied = ''; $global:SI_UpdaterNotProven = $false; $global:SI_UpdaterCompleted = $false
+    $global:SI_UpdaterRevisionsChecked = $false   # set by Invoke-SIUpdaterSingleRevisionStep when it proved that only the newest revision answers
+    $global:SI_UpdaterStepsSeen = New-Object System.Collections.Generic.List[string]
+    $global:SI_UpdaterStanding = New-Object System.Collections.Generic.List[string]
+}
+
+function Get-SIUpdaterOkReport {
+    <#
+        PURE. #1735 gap 1: is an ok report due, and which steps does it name? $null = none.
+          due      the run ended 0 and reached its end (-Completed), was not the 15-minute check nor an apply-settings run, and
+                     - installed a release, or did the steps that finish one (the post-roll run, the second pass), or
+                     - an earlier failed run was reported and no ok since, or a step reported earlier is right again.
+                   Nothing to do and nothing to close = none.
+          StepsOk  the steps this run went through, and the steps reported earlier that a whole run looked at again and found right;
+                   the steps of the roll only when this run installed a release. Never a step that warned in this run, nor one
+                   whose fault still stands.
+    #>
+    param([int]$ExitCode, [AllowEmptyString()][string]$Mode = '', [bool]$Completed = $false, [AllowEmptyString()][string]$Applied = '', [Parameter(Mandatory)]$Memory,
+          [AllowNull()][AllowEmptyCollection()][string[]]$Seen = @(), [AllowNull()][AllowEmptyCollection()][string[]]$NotOk = @())
+    $md = "$Mode".Trim().ToLowerInvariant()
+    if ($ExitCode -ne 0 -or -not $Completed -or $md -in 'image-check', 'apply-settings', 'wake') { return $null }
+    $finish = $md -in 'post-roll', 'second-pass'
+    $roll = @($script:SIUpdaterRollSteps) + @('download', 'verify', 'resume', 'record')
+    $bad = @($NotOk | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() })
+    $ok = New-Object System.Collections.Generic.List[string]
+    $add = { param($s) $s = "$s".Trim().ToLowerInvariant(); if ($s -cmatch '^[a-z][a-z0-9\-]{0,31}$' -and $bad -notcontains $s -and -not $ok.Contains($s)) { $ok.Add($s) } }
+    foreach ($s in @($Seen)) { if ("$Applied".Trim() -or $roll -notcontains "$s") { & $add $s } }
+    if ("$Applied".Trim()) { foreach ($s in $roll) { & $add $s } }
+    if ($md -ne 'post-roll') { foreach ($s in @($Memory.Steps)) { if ("$Applied".Trim() -or $roll -notcontains "$s") { & $add $s } } }
+    $closes = @($Memory.Steps | Where-Object { $ok.Contains($_) })
+    if (-not ("$Applied".Trim() -or $finish -or $Memory.Failed -or $closes.Count)) { return $null }
+    [pscustomobject]@{ StepsOk = [string[]]$ok.ToArray() }
+}
+
 function Send-SIUpdaterFailureReports {
     <#
-        Sends each recorded failure of this run (at most 5) as one `run` report. -ExitCode not 0 with nothing recorded is
-        reported as step 'updater'. Returns the results. NEVER throws.
+        Sends this run's ONE report to Invardia (#1735; until 3.1.105 one per failure, at most 5, so one failed update was counted and
+        mailed several times): New-SIUpdaterRunReport's main record, with the other records as its items. Then, when the run
+        ended well and Get-SIUpdaterOkReport says so, the ok report with the steps that are right -- both with the same end time.
+        Returns the results. NEVER throws.
           -On           the telemetry switch (Test-SIUpdaterTelemetryOn)
           -InstallKey / -TenantId   identified mode (the key from the Key Vault); '' = anonymous
           -InstallId     Invardia S16: the install's LASTING id (SI-InstallId) -- InstallId on the identified reports; '' = none
-          -Send          { param($Step, $Text, $Failure, $Retry) } -- the test seam (no context, no network)
+          -Send          { param($Step, $Text, $Failure, $Retry, $Report) } -- the test seam (no context, no network); the ok report
+                         is asked of it as Step 'ok' with the steps as its text
           -PriorHealth   { } -> $true / $false / $null: the web app read back (Test-SIUpdaterPriorHealthy) -- asked at most once,
-                         and only when a failure is transient (#1266); $null or none = priorHealthy is left out
+                         and only when the main failure is transient (#1266); $null or none = priorHealthy is left out
+          -Mode          SI_UPDATER_MODE of this run
+          -Memory        @{ Read = { } -> the kept value; Write = { param($Value) } } ($null = nothing is kept)
     #>
     param([int]$ExitCode = 0, [bool]$On = $true, [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$TenantId = '',
           $StartedAt, [scriptblock]$Send, [scriptblock]$Log, [AllowEmptyString()][string]$InstallId = '', [scriptblock]$PriorHealth,
           # B-M2: only the failures with these codes (the queue start's security codes when the job's switch alone is off)
-          [string[]]$OnlyCodes = @(),
+          [string[]]$OnlyCodes = @(), [AllowEmptyString()][string]$Mode = '', [AllowNull()][System.Collections.IDictionary]$Memory, $NowUtc,
           # test seams of the real sender (Send-SITelemetryFailure): its -Transport, and the context it is given
           [scriptblock]$Transport, $Context)
     $out = New-Object System.Collections.Generic.List[object]
     try {
         if (-not $Log) { $Log = { param($m) } }
-        # #1266 / framework TRANSIENT-RETRY-1: the Retry object of a failure that changed nothing (its cause named by the caller,
-        # or the build step's own "No job was changed" with a registry / queue timeout) -- never for a customer action, never
-        # for anything else. priorHealthy only from the read-back, read once for the run.
-        $hs = @{ Read = $false; Value = $null }   # (a hashtable: the scriptblock below writes into it, not into its own scope)
-        $retryOf = {
-            param($f)
-            if ($f.PSObject.Properties['Kind'] -and "$($f.Kind)" -eq 'customer-action') { return $null }
-            $cause = if ($f.PSObject.Properties['Transient'] -and "$($f.Transient)".Trim()) { "$($f.Transient)".Trim() } else { Get-SIUpdaterTransientCause -Step ([string]$f.Step) -Text ([string]$f.Text) }
-            if (-not $cause) { return $null }
-            if (-not $hs.Read) {
-                $hs.Read = $true
-                if ($PriorHealth) { try { $h = & $PriorHealth; $hs.Value = if ($h -is [bool]) { [bool]$h } else { $null } } catch { $hs.Value = $null } }
-            }
-            New-SIUpdaterRetry -Cause $cause -PriorVersion (Get-SIUpdaterReportedVersion) -PriorHealthy $hs.Value
-        }
+        $now = if ($NowUtc) { ([datetime]$NowUtc).ToUniversalTime() } else { [datetime]::UtcNow }
+        $installedOnly = Test-SIUpdaterInstalledOnly -ExitCode $ExitCode
+        $failed = $ExitCode -ne 0 -and -not $installedOnly
         $fails = @(Get-SIUpdaterFailures)
-        # what failed first, the warnings after it (at most Max are sent); a failed run that holds only warnings says so itself
-        $real = @($fails | Where-Object { -not (Test-SIUpdaterFailureWarning $_) }); $warn = @($fails | Where-Object { Test-SIUpdaterFailureWarning $_ })
-        if (-not $real.Count -and $ExitCode -ne 0) {
-            $step = if ("$global:SI_UpdaterStep".Trim()) { "$global:SI_UpdaterStep".Trim() } else { 'updater' }
-            $real = @([pscustomobject]@{ Step = $step; Text = ("the update run ended with exit code {0}" -f $ExitCode) })
-        }
-        $fails = @($real) + @($warn)
         if ($OnlyCodes.Count) { $fails = @($fails | Where-Object { $_.PSObject.Properties['Code'] -and $OnlyCodes -contains "$($_.Code)" }) }
-        if (-not $fails.Count) { return @() }
-        if (-not $On) { & $Log ("{0} failure(s) of this run are not reported to Invardia: telemetry is switched off (SI_Telemetry_Enabled)" -f $fails.Count); return @() }
-        $fails = @($fails | Select-Object -First $script:SIUpdaterTelemetry.Max)
+        $rep = if ($OnlyCodes.Count -and -not $fails.Count) { $null } else { New-SIUpdaterRunReport -Failures $fails -ExitCode $ExitCode -InstalledOnly $installedOnly -Step "$global:SI_UpdaterStep" }
+        if (-not $On) {
+            if ($rep) { & $Log ("{0} finding(s) of this run are not reported to Invardia: telemetry is switched off (SI_Telemetry_Enabled)" -f (1 + @($rep.Others).Count)) }
+            return @()
+        }
+        $isCheck = "$Mode".Trim() -ieq 'image-check'
+        if (-not $rep -and ($isCheck -or $ExitCode -ne 0 -or -not $global:SI_UpdaterCompleted)) { return @() }
+        $kept = ''; if ($Memory -and $Memory['Read']) { try { $kept = [string](& $Memory.Read) } catch { $kept = '' } }
+        $mem = ConvertFrom-SIUpdaterReportMemory $kept
+
+        # the steps of this run that are not right, whether they are reported now or not
+        $notOk = @(@($fails | ForEach-Object { "$($_.Step)" }) + @($global:SI_UpdaterStanding | Where-Object { $_ }))
+        if ($rep) {
+            $mine = @(@($rep.Main) + @($rep.Others))
+            $new = @(Select-SIUpdaterNewCauses -Failures $mine -Memory $mem -Failed $failed -NowUtc $now)
+            # only the 15-minute check keeps quiet about a fault it said already; every other run is asked for or comes once a day
+            if ($isCheck) {
+                if (-not $new.Count) { & $Log ('{0} finding(s) of this check were reported to Invardia less than {1} hours ago and still stand: not sent again' -f $mine.Count, $script:SIUpdaterReportMemory.RepeatHours); $rep = $null }
+                elseif ($new.Count -lt $mine.Count) {
+                    $rest = @($new | Where-Object { -not [object]::ReferenceEquals($_, $rep.Main) })
+                    $rep = if ($rest.Count -lt $new.Count) { [pscustomobject]@{ Main = $rep.Main; Others = $rest; Outcome = $rep.Outcome } }
+                           elseif ($failed) { [pscustomobject]@{ Main = $rep.Main; Others = $new; Outcome = $rep.Outcome } }
+                           else { New-SIUpdaterRunReport -Failures $new -ExitCode 0 }
+                }
+            }
+        }
+        $okr = Get-SIUpdaterOkReport -ExitCode $ExitCode -Mode $Mode -Completed ([bool]$global:SI_UpdaterCompleted) -Applied "$global:SI_UpdaterApplied" -Memory $mem -Seen @($global:SI_UpdaterStepsSeen) -NotOk $notOk
+        $save = {
+            if (-not $Memory -or -not $Memory['Write']) { return }
+            $v = ConvertTo-SIUpdaterReportMemory -Memory $mem -CausesOnly:([bool]$Memory['CausesOnly'])
+            if ($v -cne "$kept" -and -not ($v -eq '0;;' -and -not "$kept".Trim())) { try { $null = & $Memory.Write $v } catch { } }
+        }
+        if (-not $rep -and -not $okr) { & $save; return @() }
+
         $ctx = $null
         if ($Context) { $ctx = $Context }
         if (-not $Send -and -not $ctx) {
@@ -285,35 +492,59 @@ function Send-SIUpdaterFailureReports {
             if ($engineVer) { $ctxArgs.Version = $engineVer }
             $ctx = Get-SITelemetryContext @ctxArgs
         }
-        foreach ($f in $fails) {
-            $r = $null
+        if ($rep) {
+            $f = $rep.Main; $r = $null
             try {
                 # a customer action: Outcome warning (the update did not fail), its own class (FixKind customer-config)
                 $ca = ($f.PSObject.Properties['Kind'] -and "$($f.Kind)" -eq 'customer-action')
-                # SUP-2026-00198: a failure with its catalogue code is sent with it (Reports[] Code) -- only when the
-                # release's telemetry client takes -Code (an older one would refuse the call and lose the report)
-                $fc = if ($f.PSObject.Properties['Code']) { "$($f.Code)".Trim() } else { '' }
-                $codeArgs = @{}
-                if ($fc -and -not $Send) { $sc = Get-Command -Name Send-SITelemetryFailure -ErrorAction SilentlyContinue; if ($sc -and $sc.Parameters.ContainsKey('Code')) { $codeArgs.Code = $fc } }
-                # #1266: the Retry object of a failure that changed nothing -- only to a telemetry client that takes -Retry
-                $retry = & $retryOf $f
-                if ($retry) { & $Log ("{0}: a transient failure ({1}) -- nothing was changed, the next update tries again; reported with Retry" -f $f.Step, $retry.cause) }
-                if ($retry -and -not $Send) { $sc = Get-Command -Name Send-SITelemetryFailure -ErrorAction SilentlyContinue; if ($sc -and $sc.Parameters.ContainsKey('Retry')) { $codeArgs.Retry = $retry } }
-                # fix requests 922d624b / 2f73f655: a WARNING record (Test-SIUpdaterFailureWarning: never why an update failed) is sent
-                # as one -- -Partial: ExitReason success-partial, Outcome warning -- never as a failure; and its code goes in front of
-                # its text when the text names none (Invardia takes the first code in the text)
+                $codeArgs = @{ EndedUtc = $now }
+                $fc = Get-SIUpdaterFailureCode $f
+                if ($fc) { $codeArgs.Code = $fc }
+                # #1266: the Retry object of a failure that changed nothing (its cause named by the caller, or the build step's own "No
+                # job was changed" with a registry / queue timeout) -- never for a customer action, never for anything else.
+                # priorHealthy only from the read-back.
+                $retry = $null
+                $cause = if ($ca) { '' } elseif ($f.PSObject.Properties['Transient'] -and "$($f.Transient)".Trim()) { "$($f.Transient)".Trim() } else { Get-SIUpdaterTransientCause -Step ([string]$f.Step) -Text ([string]$f.Text) }
+                if ($cause) {
+                    $health = $null; if ($PriorHealth) { try { $h = & $PriorHealth; if ($h -is [bool]) { $health = [bool]$h } } catch { $health = $null } }
+                    $retry = New-SIUpdaterRetry -Cause $cause -PriorVersion (Get-SIUpdaterReportedVersion) -PriorHealthy $health
+                    $codeArgs.Retry = $retry
+                    & $Log ("{0}: a transient failure ({1}) -- nothing was changed, the next update tries again; reported with Retry" -f $f.Step, $cause)
+                }
+                # the code in front of the text when the text names none (Invardia takes the first code in the text)
                 $txt = [string]$f.Text
                 if ($fc -and $txt -notmatch '\bsi-[a-z]{2,8}-\d{4}\b') { $txt = '{0}: {1}' -f $fc, $txt }
-                if (-not $Send -and (Test-SIUpdaterFailureWarning $f)) { $sc = Get-Command -Name Send-SITelemetryFailure -ErrorAction SilentlyContinue; if ($sc -and $sc.Parameters.ContainsKey('Partial')) { $codeArgs.Partial = $true } }
+                if ($installedOnly) { $txt = '{0} -- the release is installed; the step {1} did not finish and is tried again by the next update{2}' -f $txt, $f.Step, (Get-SIUpdaterUncheckedText) }
+                if ($rep.Outcome -ne 'failed' -and -not $ca) { $codeArgs.Partial = $true }
+                if ($rep.Outcome -eq 'held') { $codeArgs.Held = $true }
+                if (@($rep.Others).Count) { $codeArgs.Others = @($rep.Others | Select-Object -First 19 | ForEach-Object { [pscustomobject]@{ Step = [string]$_.Step; Text = [string]$_.Text; Code = (Get-SIUpdaterFailureCode $_) } }) }
+                if ($ca) { $codeArgs.CustomerAction = $true; $codeArgs.ErrorClass = [string]$f.Class }
+                elseif ("$($f.Step)" -eq 'build' -and (Get-Command -Name Get-SIErrorClass -ErrorAction SilentlyContinue) -and [string](Get-SIErrorClass -Message ([string]$f.Text)) -in 'unknown', 'graph-401') {
+                    $bc = Get-SIUpdaterBuildErrorClass -Text ([string]$f.Text); if ($bc) { $codeArgs.ErrorClass = $bc }
+                }
                 if ($Transport -and -not $Send) { $codeArgs.Transport = $Transport }
-                $caArgs = @{}; if ($Transport -and -not $Send) { $caArgs.Transport = $Transport }
-                $r = if ($Send) { & $Send $f.Step $f.Text $f $retry }
-                     elseif ($ca) { Send-SITelemetryFailure -Job updater -Step $f.Step -ErrorMessage $txt -Context $ctx -StartedAt $StartedAt -ErrorClass ([string]$f.Class) -CustomerAction @caArgs }
+                $r = if ($Send) { & $Send $f.Step $f.Text $f $retry $rep }
                      else { Send-SITelemetryFailure -Job updater -Step $f.Step -ErrorMessage $txt -Context $ctx -StartedAt $StartedAt @codeArgs }
             } catch { $r = [pscustomobject]@{ Status = 'error'; Reason = $_.Exception.Message } }
-            $out.Add([pscustomobject]@{ Step = $f.Step; Status = $(if ($r) { "$($r.Status)" } else { '' }) })
+            $out.Add([pscustomobject]@{ Step = $f.Step; Status = $(if ($r) { "$($r.Status)" } else { '' }); Outcome = $rep.Outcome })
+            # a hold opens nothing at Invardia, so there is nothing to close
+            if ($rep.Outcome -eq 'failed') { $mem.Failed = $true }
+            if ($rep.Outcome -ne 'held') { foreach ($s in @(@($rep.Main) + @($rep.Others) | ForEach-Object { "$($_.Step)".Trim().ToLowerInvariant() })) { if ($s) { $null = $mem.Steps.Remove($s); $mem.Steps.Add($s) } } }
         }
-        & $Log ("failures reported to Invardia: {0}" -f ((@($out | ForEach-Object { '{0} ({1})' -f $_.Step, $_.Status })) -join ', '))
+        if ($okr) {
+            $r = $null
+            try {
+                $okArgs = @{}; if ($Transport -and -not $Send) { $okArgs.Transport = $Transport }
+                $r = if ($Send) { & $Send 'ok' ($okr.StepsOk -join ',') $null $null $okr }
+                     else { Send-SITelemetryJobOk -Job updater -StepsOk $okr.StepsOk -Context $ctx -StartedAt $StartedAt -EndedUtc $now @okArgs }
+            } catch { $r = [pscustomobject]@{ Status = 'error'; Reason = $_.Exception.Message } }
+            $out.Add([pscustomobject]@{ Step = 'ok'; Status = $(if ($r) { "$($r.Status)" } else { '' }); Outcome = 'ok' })
+            # (not taken: it stays owed, and the next run that ends well sends it)
+            if ($r -and "$($r.Status)" -in 'ok', 'sent') { $mem.Failed = $false; foreach ($s in @($okr.StepsOk)) { $null = $mem.Steps.Remove($s) } }
+            else { $mem.Failed = $true }
+        }
+        & $save
+        & $Log ("this run reported to Invardia: {0}" -f ((@($out | ForEach-Object { '{0} {1} ({2})' -f $_.Outcome, $(if ($_.Step -eq 'ok') { '' } else { $_.Step }), $_.Status })) -join ', '))
     } catch { }
     $out.ToArray()
 }

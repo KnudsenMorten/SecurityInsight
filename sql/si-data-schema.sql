@@ -3555,6 +3555,10 @@ CREATE TABLE sidata.PublishedRun (
 -- data sync failed -- is published PARTIAL, and this says as of when the findings per CI are (the CI pages say so)
 IF COL_LENGTH('sidata.PublishedRun', 'CiFindingTime') IS NULL
     ALTER TABLE sidata.PublishedRun ADD CiFindingTime DATETIME2(3) NULL;
+-- #1736 the licence's device number of the last COMPLETE published state (sidata.vLicensedDeviceCount, at the end of this file),
+-- kept by sidata.PublishedCopyCatchUp when it claims the copies: shown while the next run's copies are refreshed. One row: no rewrite.
+IF COL_LENGTH('sidata.PublishedRun', 'LicensedDevices') IS NULL
+    ALTER TABLE sidata.PublishedRun ADD LicensedDevices BIGINT NULL;
 
 IF OBJECT_ID('sidata.RiskExecViewSnapshot') IS NULL
 CREATE TABLE sidata.RiskExecViewSnapshot (
@@ -4079,6 +4083,20 @@ BEGIN
             IF @@ROWCOUNT > 0 SELECT @Refreshed = 1, @Stale = 0;
         END
         IF @own = 1 COMMIT TRANSACTION;
+        -- #1736 the licence''s device number of this complete state, kept for the time the next run''s copies are refreshed.
+        -- After the claim, outside its lock, and only while the state counted is still the shown one; a count that fails
+        -- changes nothing (the earlier number stays). Not inside a caller''s transaction (an error there would undo its work).
+        IF @own = 1 AND @Refreshed = 1 AND @@TRANCOUNT = 0 AND OBJECT_ID(N''sidata.vLicensedDeviceCount'') IS NOT NULL
+        BEGIN
+        BEGIN TRY
+            DECLARE @lic bigint;
+            SELECT @lic = MAX(Devices) FROM sidata.vLicensedDeviceCount;
+            UPDATE sidata.PublishedRun SET LicensedDevices = @lic WHERE Name = N''current'' AND PublishedAt = @for AND CopiedAt >= PublishedAt;
+        END TRY
+        BEGIN CATCH
+            IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        END CATCH
+        END
     END
 END');
 -- the copies made / brought up to date by the schema apply itself: the same body as sidata.PublishedCopyEnsureAll, run without
@@ -7462,16 +7480,30 @@ IF COL_LENGTH('sidata.RemediationTaskRowStage', 'CtxHash') IS NULL
 -- THE DEVICES A LICENCE COUNTS (#1652; owner decision 2026-12-09: "Only managed devices: onboarded to Defender or managed by
 -- Intune/Entra, seen in the last 30 days"). THE ONE RULE, held once in @SILicensedDeviceRule and made into two views from that
 -- one text: sidata.vLicensedDeviceBuild over the CIs being built (sidata.Ci / sidata.CiLink) and sidata.vLicensedDevicePub over
--- the published copies (sidata.CiPub / sidata.CiLinkPub). sidata.vLicensedDevice is what EVERY reader counts -- the web app's
--- licence banner, Get Started, the Licence card, the heartbeat's devices key and the endpoint run's licence line: the published
--- copy once one is published (sidata.PublishedRun 'current' CopiedAt, the pages' own rule), the CIs being built before that.
+-- the published copies (sidata.CiPub / sidata.CiLinkPub). sidata.vLicensedDevice = the published devices, row by row.
+-- sidata.vLicensedDeviceCount is what EVERY reader reads -- the web app's licence banner, Get Started, the Licence card, the
+-- heartbeat's devices key and the endpoint run's licence line -- ONE row (Devices) or NONE (#1736):
+--   * the shown run's copies are complete (sidata.PublishedRun 'current', CopiedAt >= PublishedAt) and hold CIs: counted now;
+--   * the next run is published and its copies are being refreshed: the number of the last complete state (LicensedDevices);
+--   * no complete state yet: NO row -- never 0, never the CIs being built;
+--   * onboarded devices, but no complete read of Defender's machine list in the last 8 days: Devices NULL and Reason
+--     'defender-not-read' -- a number from Intune and Entra alone would look like the whole estate. A read that was refused and one
+--     that found no machine leave the same trace (none); what tells them apart is an onboarded device Exposure Graph or an
+--     earlier read named. Without any, the number from Intune and Entra stays.
+-- LAST SEEN IS THE SOURCE RECORD'S (#1736; sidata.CiRecord.SourceLastSeen, key = provider:native id, moved by every collection).
+-- The link's own LastSeen is the date the CI was last REWRITTEN (its content changed), so a device in daily use aged out 30 days
+-- after its last change; it is read only where the link has no record. Two dates are NOT the device's own and never keep it counted:
+--   * a record whose source gave no date carries its collection time (SI-FieldMapper.ps1: SourceLastSeen = CollectionTime);
+--   * Exposure Graph's date follows its own refresh, so an Exposure Graph link alone never counts a device. Defender's machine
+--     list (read by every endpoint collection, Machine.Read.All) holds the onboarded devices with their own last seen; a CI that
+--     only Exposure Graph links is a device without a known last seen, or a second CI of one Defender lists already.
 -- A device counts when ALL hold:
 --   * a device CI (Class device) that is not retired;
 --   * not IoT, a network device or a printer: asset type IoT / Network device / Printer, or asset subtype Switch, Router,
 --     Firewall, Wireless access point, Printer, Multifunction printer, Smart TV, Speaker, Media streamer, Smart home device,
 --     Camera (the classification's own values);
 --   * MANAGED, and seen in the last 30 days BY WHAT MANAGES IT:
---       Defender for Endpoint  onboarding status onboarded, and a Defender (mde) or Exposure Graph (eg) link seen in 30 days;
+--       Defender for Endpoint  onboarding status onboarded, and its Defender (mde) link seen in 30 days;
 --       Intune                 an Intune link (Intune's managed devices) seen in 30 days (its last sync);
 --       Microsoft Entra        an Entra device link seen in 30 days, and joined or hybrid joined (registered never counts).
 --   A link a source proved deleted (State gone) never counts. Discovered-only devices never count.
@@ -7483,10 +7515,11 @@ DECLARE @SILicensedDeviceRule nvarchar(max) = N'SELECT c.CiId, c.Name, c.AssetTy
        CONVERT(bit, CASE WHEN k.EntraLastSeen >= w.Since AND j.JoinType IN (N''entra_joined'', N''hybrid_joined'') THEN 1 ELSE 0 END) AS ByEntra
 FROM {CI} AS c
 CROSS APPLY (SELECT DATEADD(day, -30, SYSUTCDATETIME()) AS Since) AS w
-OUTER APPLY (SELECT MAX(CASE WHEN l.Provider IN (N''mde'', N''eg'') THEN l.LastSeen END) AS DefenderLastSeen,
-                    MAX(CASE WHEN l.Provider = N''intune'' THEN l.LastSeen END) AS IntuneLastSeen,
-                    MAX(CASE WHEN l.Provider = N''entra'' AND l.RecordType = N''device'' THEN l.LastSeen END) AS EntraLastSeen
-             FROM {LINK} AS l WHERE l.CiId = c.CiId AND ISNULL(l.State, N'''') <> N''gone'') AS k
+OUTER APPLY (SELECT MAX(CASE WHEN l.Provider = N''mde'' THEN s.Seen END) AS DefenderLastSeen,
+                    MAX(CASE WHEN l.Provider = N''intune'' THEN s.Seen END) AS IntuneLastSeen,
+                    MAX(CASE WHEN l.Provider = N''entra'' AND l.RecordType = N''device'' THEN s.Seen END) AS EntraLastSeen
+             FROM {LINK} AS l {SEEN}
+             WHERE l.CiId = c.CiId AND l.Provider IN (N''mde'', N''intune'', N''entra'') AND ISNULL(l.State, N'''') <> N''gone'') AS k
 OUTER APPLY (SELECT CASE WHEN k.EntraLastSeen >= w.Since AND ISJSON(c.DocJson) = 1 THEN CONVERT(nvarchar(64), JSON_VALUE(c.DocJson, ''$.si_join_type'')) END AS JoinType) AS j
 WHERE c.Class = N''device''
   AND ISNULL(c.Lifecycle, N'''') <> N''retired''
@@ -7498,24 +7531,49 @@ WHERE c.Class = N''device''
        OR (k.EntraLastSeen >= w.Since AND j.JoinType IN (N''entra_joined'', N''hybrid_joined'')))';
 DECLARE @SILicensedDeviceCols nvarchar(400) = N'CiId, Name, AssetType, AssetSubtype, OsPlatform, OnboardingStatus, LastSeen, ByDefender, ByIntune, ByEntra';
 DECLARE @SILicensedDeviceSql nvarchar(max);
+-- the date a link was last seen: its record's (by the record's key), else the link's own -- and the link's own alone in a
+-- database whose records (or their published copy) are not there
+DECLARE @SILicensedDeviceLinkSeen nvarchar(400) = N'CROSS APPLY (SELECT l.LastSeen AS Seen) AS s';
+DECLARE @SILicensedDeviceRecordSeen nvarchar(800) = N'LEFT JOIN {RECORD} AS r ON r.RecordKey = l.Provider + N'':'' + l.NativeId
+             CROSS APPLY (SELECT CASE WHEN r.RecordKey IS NULL THEN l.LastSeen WHEN r.SourceLastSeen <> r.CollectionTime THEN r.SourceLastSeen END AS Seen) AS s';
+DECLARE @SILicensedDeviceSeen nvarchar(800);
 IF OBJECT_ID(N'sidata.Ci') IS NOT NULL AND OBJECT_ID(N'sidata.CiLink') IS NOT NULL
 BEGIN
-    SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDeviceBuild AS ' + REPLACE(REPLACE(@SILicensedDeviceRule, N'{CI}', N'sidata.Ci'), N'{LINK}', N'sidata.CiLink');
+    SET @SILicensedDeviceSeen = CASE WHEN COL_LENGTH(N'sidata.CiRecord', N'SourceLastSeen') IS NULL THEN @SILicensedDeviceLinkSeen ELSE REPLACE(@SILicensedDeviceRecordSeen, N'{RECORD}', N'sidata.CiRecord') END;
+    SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDeviceBuild AS ' + REPLACE(REPLACE(REPLACE(@SILicensedDeviceRule, N'{SEEN}', @SILicensedDeviceSeen), N'{CI}', N'sidata.Ci'), N'{LINK}', N'sidata.CiLink');
     EXEC (@SILicensedDeviceSql);
-    IF OBJECT_ID(N'sidata.CiPub') IS NOT NULL AND OBJECT_ID(N'sidata.CiLinkPub') IS NOT NULL AND COL_LENGTH(N'sidata.PublishedRun', N'CopiedAt') IS NOT NULL
-    BEGIN
-        SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDevicePub AS ' + REPLACE(REPLACE(@SILicensedDeviceRule, N'{CI}', N'sidata.CiPub'), N'{LINK}', N'sidata.CiLinkPub');
-        EXEC (@SILicensedDeviceSql);
-        SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDevice AS
+END
+IF OBJECT_ID(N'sidata.CiPub') IS NOT NULL AND OBJECT_ID(N'sidata.CiLinkPub') IS NOT NULL AND COL_LENGTH(N'sidata.PublishedRun', N'LicensedDevices') IS NOT NULL
+BEGIN
+    SET @SILicensedDeviceSeen = CASE WHEN COL_LENGTH(N'sidata.CiRecordPub', N'SourceLastSeen') IS NULL THEN @SILicensedDeviceLinkSeen ELSE REPLACE(@SILicensedDeviceRecordSeen, N'{RECORD}', N'sidata.CiRecordPub') END;
+    SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDevicePub AS ' + REPLACE(REPLACE(REPLACE(@SILicensedDeviceRule, N'{SEEN}', @SILicensedDeviceSeen), N'{CI}', N'sidata.CiPub'), N'{LINK}', N'sidata.CiLinkPub');
+    EXEC (@SILicensedDeviceSql);
+    SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDevice AS
 SELECT ' + @SILicensedDeviceCols + N' FROM sidata.vLicensedDevicePub
-WHERE EXISTS (SELECT 1 FROM sidata.PublishedRun WHERE Name = N''current'' AND CopiedAt IS NOT NULL)
+WHERE EXISTS (SELECT 1 FROM sidata.PublishedRun WHERE Name = N''current'' AND CopiedAt IS NOT NULL)';
+    -- over the published view made just above (one guard per EXEC, as every statement of this file)
+    IF OBJECT_ID(N'sidata.vLicensedDevicePub') IS NOT NULL
+        EXEC (@SILicensedDeviceSql);
+    -- DEFENDER COULD NOT BE READ (#1736): the shown run holds onboarded devices, and no complete read of Defender's machine list
+    -- of the last 8 days is in it (the record writer registers a complete read only: sidata.RecordCollection mde / device, good)
+    DECLARE @SILicensedDeviceGap nvarchar(max) = CASE WHEN OBJECT_ID(N'sidata.RecordCollection') IS NULL THEN N'(SELECT 0 AS Gap)' ELSE N'(SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM sidata.RecordCollection AS x WHERE x.Provider = N''mde'' AND x.RecordType = N''device'' AND x.State = N''good''
+                 AND x.CollectionTime >= DATEADD(day, -8, SYSUTCDATETIME()) AND x.CollectionTime <= p.PublishedAt) THEN 0
+    WHEN EXISTS (SELECT 1 FROM sidata.CiPub AS c WHERE c.Class = N''device'' AND c.OnboardingStatus = N''onboarded'' AND ISNULL(c.Lifecycle, N'''') <> N''retired'') THEN 1
+    ELSE 0 END AS Gap)' END;
+    SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDeviceCount AS
+SELECT d.Devices, CONVERT(nvarchar(32), NULL) AS Reason
+FROM sidata.PublishedRun AS p CROSS APPLY ' + @SILicensedDeviceGap + N' AS g CROSS APPLY (SELECT COUNT_BIG(*) AS Devices FROM sidata.vLicensedDevicePub) AS d
+WHERE p.Name = N''current'' AND p.CopiedAt >= p.PublishedAt AND g.Gap = 0 AND EXISTS (SELECT 1 FROM sidata.CiPub)
 UNION ALL
-SELECT ' + @SILicensedDeviceCols + N' FROM sidata.vLicensedDeviceBuild
-WHERE NOT EXISTS (SELECT 1 FROM sidata.PublishedRun WHERE Name = N''current'' AND CopiedAt IS NOT NULL)';
-    END
-    ELSE
-        SET @SILicensedDeviceSql = N'CREATE OR ALTER VIEW sidata.vLicensedDevice AS SELECT ' + @SILicensedDeviceCols + N' FROM sidata.vLicensedDeviceBuild';
-    -- the view the licence reads, over the build view made just above (one guard per EXEC, as every statement of this file)
-    IF OBJECT_ID(N'sidata.vLicensedDeviceBuild') IS NOT NULL
-    EXEC (@SILicensedDeviceSql);
+SELECT p.LicensedDevices, NULL
+FROM sidata.PublishedRun AS p CROSS APPLY ' + @SILicensedDeviceGap + N' AS g
+WHERE p.Name = N''current'' AND (p.CopiedAt IS NULL OR p.CopiedAt < p.PublishedAt) AND g.Gap = 0 AND p.LicensedDevices IS NOT NULL
+UNION ALL
+SELECT NULL, N''defender-not-read''
+FROM sidata.PublishedRun AS p CROSS APPLY ' + @SILicensedDeviceGap + N' AS g
+WHERE p.Name = N''current'' AND p.CopiedAt IS NOT NULL AND g.Gap = 1';
+    -- over the published view made just above (one guard per EXEC, as every statement of this file)
+    IF OBJECT_ID(N'sidata.vLicensedDevicePub') IS NOT NULL
+        EXEC (@SILicensedDeviceSql);
 END

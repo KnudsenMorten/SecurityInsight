@@ -1051,6 +1051,14 @@ $pipeRunOne = {
         Send-SIRunHealthRow -RunContext $pipeCtx -Phase End -AssetCount @($pipeResult.Steps).Count -ExitReason (Get-SIJobFlowRunExitReason -State $pipeResult) `
             -ErrorMessage ('{0}{1}; {2}{3}{4}{5}{6}{7}' -f $pipeStepLine, $pipeText, $pipeSummary, $(if ($pipeResult.StopReason) { '; ' + $pipeResult.StopReason } else { '' }), $(if ($pipeHeld) { '; ' + $pipeHeld } else { '' }), $(if ($pipeSources) { '; ' + $pipeSources } else { '' }), $(if ($pipeCadence) { '; ' + $pipeCadence } else { '' }), $(if ($pipePartial) { '; ' + $pipePartial } else { '' }))
     }
+    # #1735: a run whose only failures are steps stopped from outside is no error (its run-health row above says interrupted and
+    # sends nothing) -- it is said once, as a warning with its own code si-flow-1224. A run cancelled on purpose says nothing.
+    try {
+        $pipeStopped = Get-SIJobFlowStoppedStep -State $pipeResult
+        if ($pipeStopped -and (Get-SIJobFlowRunExitReason -State $pipeResult) -eq 'interrupted' -and (Get-Command -Name Send-SITelemetryStoppedRun -ErrorAction SilentlyContinue)) {
+            $null = Send-SITelemetryStoppedRun -RunContext $pipeCtx -Step $pipeStopped -RunId ([string]$pipeResult.FlowRunId) -EndedUtc $pipeResult.EndedUtc
+        }
+    } catch { & $say 'WARN' ('the report of the stopped run was not sent ({0})' -f $_.Exception.Message) }
     if ($proStore -and (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) {
         # #302 (AUDIT-1.1) + #306: the run names what was run (pipeline / stage / step) and who asked for it; a scheduled
         # run keeps the job as the actor and names who last set the pipeline.
@@ -1489,7 +1497,18 @@ try {
     }    & $say 'ERROR' ('the pipeline could not run: {0}' -f $_.Exception.Message)
     if (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue) {
         $failCtx = [pscustomobject]@{ RunId = [guid]::NewGuid().ToString(); Engine = 'flow'; ShardIndex = 0; ShardCount = 1; CollectionTime = [datetime]::UtcNow; StartedAt = [datetime]::UtcNow; FailedStep = '' }
-        Send-SIRunHealthRow -RunContext $failCtx -Phase End -ExitReason 'error' -ErrorMessage $_.Exception.Message
+        # #1735: the same fault at the next wake-up, 5 minutes later, is not reported again for 22 hours (the first time always at
+        # once; a fault after a run was started always). The run-health row is written every time.
+        $wakeSaid = @{}
+        if (-not $wake.RunStarted) {
+            $wakeErr = [string]$_.Exception.Message
+            try {
+                $wakeDue = Test-SIFlowWakeFailureDue -Invoke $(if ($proStore) { $proStore.Invoke } else { $null }) -Self "$env:CONTAINER_APP_JOB_EXECUTION_NAME" -Text $wakeErr -NowUtc ([datetime]::UtcNow) `
+                                -Executions $(if ($armSeams -and "$($armSeams.Base)".Trim() -and "$env:CONTAINER_APP_JOB_NAME".Trim()) { { $wr = & $armSeams.Arm 'GET' ('{0}/{1}/executions' -f $armSeams.Base, "$env:CONTAINER_APP_JOB_NAME") $null; @($wr.value) } } else { $null })
+                if (-not $wakeDue.Due) { $wakeSaid.NoTelemetry = $true; & $say 'INFO' 'this fault was reported to Invardia less than 22 hours ago and still stands: not sent again' }
+            } catch { $wakeSaid = @{} }
+        }
+        Send-SIRunHealthRow -RunContext $failCtx -Phase End -ExitReason 'error' -ErrorMessage $_.Exception.Message @wakeSaid
     }
     exit 1
 }

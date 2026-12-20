@@ -106,7 +106,8 @@ WHERE r.CollectionTime < DATEADD(day, -7, SYSUTCDATETIME())
 UNION ALL
 SELECT N'c Exposure Graph links still active, last seen 7+ days ago', COUNT_BIG(*)
 FROM sidata.CiLink l JOIN sidata.Ci c ON c.CiId = l.CiId AND ISNULL(c.Lifecycle, N'active') = N'active'
-WHERE l.Provider = N'eg' AND ISNULL(l.State, N'active') = N'active' AND l.LastSeen < DATEADD(day, -7, SYSUTCDATETIME());
+LEFT JOIN sidata.CiRecord r ON r.RecordKey = l.Provider + N':' + l.NativeId
+WHERE l.Provider = N'eg' AND ISNULL(l.State, N'active') = N'active' AND COALESCE(r.SourceLastSeen, l.LastSeen) < DATEADD(day, -7, SYSUTCDATETIME());
 
 -- Q7. What an Exposure Graph DEVICE record carries (is the node label / an AD id kept on the record?) -- key counts over at most
 --     2,000 records (a sample of the document keys, not of the data)

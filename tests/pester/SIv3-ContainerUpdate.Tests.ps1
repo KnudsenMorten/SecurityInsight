@@ -216,7 +216,8 @@ Describe 'the updater, end to end against a fake az' {
         $global:FakeAz.BuildLog = "Step 5/9 : RUN pwsh -File /si/build.ps1`nerror: the build script failed with exit code 1"
         $err = $null
         try { & $script:Updater @script:Common -Apply *> $null } catch { $err = $_ }
-        "$err" | Should -Match 'build did not succeed \(Failed\)\. No job was changed'
+        # #1735 B (3.1.106): a failed build says why from its log (Get-SIAcrBuildWhy), also when the log names no registry timeout
+        "$err" | Should -Match 'build did not succeed \(Failed: error: the build script failed with exit code 1\)\. No job was changed'
         . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterTelemetry.ps1')
         Get-SIUpdaterTransientCause -Step 'build' -Text "$err" | Should -Be ''
     }

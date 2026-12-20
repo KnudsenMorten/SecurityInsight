@@ -10852,6 +10852,9 @@ it waits as long as asked.
 on hold and the last problem are kept in the install's Key Vault (`SI-Update-State`; never the key) and, on a Pro
 install, shown in the web app's **Settings** under **Updates**. `diagnostics/Test-SIInstall.ps1` reports them too: a
 refused manifest, or an install key that could not be claimed, counts as wrong; a hold is a note.
+While an update is open at Invardia (it waits for a pipeline run, or it stopped before its end), the updater also keeps that
+run's id and its one-run token in the same vault (`SI-Invardia-UpdateRun`), so its next run goes on with it instead of
+opening a second one. The token can only report on that one run; the value is replaced by `-` when the run ends.
 
 **Configuration.** `setup/Install-SIUpdaterJob.ps1` installs the job with the ONLY source, Invardia (SecurityInsight's
 own update feed is retired, 2026-10-06: `-Source feed` / `-SourceUrlSecretName` are refused, a leftover feed link is
@@ -12946,17 +12949,28 @@ unsigned `limits` on the outer document is ignored; only whole numbers count), a
 `cfg.InstallState` 'Licence' for the web app. **Shown** wherever the edition is shown: the header (*Licence*), the
 Licence card on Settings, Get Started's licence step and Help's support facts ("Pro Business (250 devices)").
 **Which devices count (one rule, defined once):** only MANAGED devices seen in the last 30 days -- onboarded to
-Defender for Endpoint (a Defender or Exposure Graph link seen in 30 days), managed by Intune (an Intune link, its last
+Defender for Endpoint (its Defender link seen in 30 days), managed by Intune (an Intune link, its last
 sync within 30 days), or joined / hybrid joined to Microsoft Entra (an Entra device link seen in 30 days; a registered,
 personal device never counts); a device that is retired, IoT, a network device or a printer (asset type IoT / Network
 device / Printer, or asset subtype Switch, Router, Firewall, Wireless access point, Printer, Multifunction printer,
 Smart TV, Speaker, Media streamer, Smart home device, Camera), or that Defender only discovered on the network, never
 counts; a device several sources manage counts once. The rule is ONE text in `sql\si-data-schema.sql`, made into
 `sidata.vLicensedDeviceBuild` (the CIs being built) and `sidata.vLicensedDevicePub` (the published copies);
-`sidata.vLicensedDevice` serves the published copy once one is published, the CIs being built before that. EVERY reader
-runs the same statement (`SELECT COUNT_BIG(*) FROM sidata.vLicensedDevice`): the banner, Get Started, the Licence card
-(which says in one line what counts), the heartbeat's `devices` key and the endpoint run's licence line -- so they can
-never differ. No view yet (a database before the update's schema) = no count and no banner, never another rule.
+`sidata.vLicensedDevice` is the published devices row by row. EVERY reader runs the same statement
+(`SELECT Devices, Reason FROM sidata.vLicensedDeviceCount`): the banner, Get Started, the Licence card (which says in one line what
+counts), the heartbeat's `devices` key and the endpoint run's licence line -- so they can never differ. **One row or none
+(#1736, 3.1.106):** the shown run's copies are complete (`sidata.PublishedRun` `CopiedAt >= PublishedAt`) = counted now; the
+next run is published and its copies are being refreshed = the number of the last complete state, kept in
+`sidata.PublishedRun.LicensedDevices` by `sidata.PublishedCopyCatchUp` when it claims the copies; no complete state yet (or no
+view) = NO row -- the heartbeat leaves the key out, the Licence card says "not counted yet", nothing is warned. **Defender
+could not be read:** the shown run holds onboarded devices and no good `mde` / `device` collection of the last 8 days
+(`sidata.RecordCollection`) = `Devices` NULL with `Reason` `defender-not-read`: the card says why, the heartbeat leaves the key out
+with one log line. A refused read and one that found no machine leave the same trace, so an install without any onboarded
+device keeps its number from Intune and Entra. **Last seen is the
+source record's** (`sidata.CiRecord.SourceLastSeen`, key `provider:native id`, a seek on its primary key): the CI build rewrites
+a link only when the CI's content changed, so the link's own date is the fallback where no record exists. A record whose source
+gave no date carries its collection time and is not taken as seen; Exposure Graph's date follows its own refresh, so a
+device only Exposure Graph links never counts (Defender's machine list holds the onboarded devices with their own last seen).
 **A warning, never a stop:** the count is kept 5 minutes by the web app;
 from 90 % of the limit every page shows a banner, above the limit + 10 % in the alarm colour -- nothing is refused,
 switched off or skipped, no feature gate reads the limit, every collection and every run goes on. SecurityInsight adds
@@ -13388,7 +13402,8 @@ by the parity test.
   finding in this run) changes nothing. SecurityInsight never closes on the target's word.
 - **(i) full resync.** The setting `SI_DataOut_ServiceNowRequest` = `resync:<token>` (an Admin button on the connector
   page; staged, Review & commit, change-logged): the next sync treats every base as none (every in-scope record `new`,
-  every closed one `close`), mode `resync`, and records the token as done.
+  every closed one `close`), mode `resync`, and records the token as done -- also without a staging
+  status table. When it cannot be read whether the token is done, the request waits for the next run.
 - **(j) test batch.** `test:<token>`: the next sync first sends one batch per output with at most 5 rows each, mode
   `test`; it never touches the state. The importer ignores every `test` batch.
 

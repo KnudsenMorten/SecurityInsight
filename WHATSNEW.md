@@ -1,5 +1,20 @@
 # What's new in SecurityInsight
 
+## 3.1.106 · 2026-12-19 · Fix-only
+
+SecurityInsight reports to Invardia what really happened, and the licence counts devices right.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **True reports about updates** - An update that went well is reported as ended well, and a note made along the way is a warning, never a failed update. One update gives one report.
+- **A steady device count** - The number of devices your licence counts no longer moves from day to day. A device counts when Defender, Intune or Entra saw it in the last 30 days, counted from a complete run.
+- **ServiceNow and disabled accounts** - Vulnerable items and tasks of disabled accounts and devices are no longer created or changed in ServiceNow. Those already there stay as they are.
+- **Runs started again are shown** - A pipeline run started again from one of its steps is shown in the web app when it completes the run before it.
+
 ## 3.1.105 · 2026-12-19 · Feature update
 
 An update that waits for a running pipeline starts when the pipeline has ended.

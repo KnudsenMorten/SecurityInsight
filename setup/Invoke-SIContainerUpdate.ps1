@@ -2160,7 +2160,7 @@ if (Test-SIAcrTag @bArgs -Repo 'si-orchestrator' -Tag $tag -LoginServer $acr.Log
                 $b = @(Wait-SIAcrBuilds @bArgs -Builds @($b) -TimeoutMinutes $BuildTimeoutMinutes -Log { param($m) Info $m })[0]
                 # #1266: the log line that says a registry did not answer in time rides in the failure (the updater reports it as
                 # transient: nothing was changed, the next update builds again)
-                $why = if (Get-Command -Name Get-SIAcrBuildFailureLine -ErrorAction SilentlyContinue) { Get-SIAcrBuildFailureLine -Build $b } else { '' }
+                $why = if (Get-Command -Name Get-SIAcrBuildWhy -ErrorAction SilentlyContinue) { Get-SIAcrBuildWhy -Build $b } else { '' }
                 if ($b.Status -ne 'Succeeded') { throw ("The base image build did not succeed ({0}{1}). No job was changed." -f $b.Status, $(if ($why) { ': ' + $why } else { '' })) }
             }
         } else { Info $layer.Reason }
@@ -2172,7 +2172,7 @@ if (Test-SIAcrTag @bArgs -Repo 'si-orchestrator' -Tag $tag -LoginServer $acr.Log
             }
         } catch { throw ("The image build could not be queued ({0}). No job was changed." -f $_.Exception.Message) }
         $eb = @(Wait-SIAcrBuilds @bArgs -Builds @($script:EngineBuild) -TimeoutMinutes $BuildTimeoutMinutes -Log { param($m) Info $m })[0]
-        $why = if (Get-Command -Name Get-SIAcrBuildFailureLine -ErrorAction SilentlyContinue) { Get-SIAcrBuildFailureLine -Build $eb } else { '' }
+        $why = if (Get-Command -Name Get-SIAcrBuildWhy -ErrorAction SilentlyContinue) { Get-SIAcrBuildWhy -Build $eb } else { '' }
         if ($eb.Status -ne 'Succeeded') { throw ("The image build did not succeed ({0}{1}). No job was changed." -f $eb.Status, $(if ($why) { ': ' + $why } else { '' })) }
     } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }

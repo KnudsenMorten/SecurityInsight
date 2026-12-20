@@ -1679,6 +1679,22 @@ function Send-SITelemetryRunEnd {
                                                    -Text ([string]$n.Text) -Identified:(-not $anon) -Version (Get-SITelemetryReleaseVersion) -Region (Get-SIUplinkRegion))
             }
         } catch { }
+        # #1735: the OTHER records of this run (Send-SITelemetryFailure -Others). One with a catalogue code is an item beside the
+        # run's own -- but only when the run's own failure has an item too: Invardia takes the one code it finds as the run's,
+        # so another record's code must never stand for a failure that has none. The rest go into the text, without their codes.
+        # Identified only for the text. Never fatal.
+        try {
+            if ($RunContext.PSObject.Properties['OtherRecords'] -and $RunContext.OtherRecords) {
+                $hasOwn = [bool]@($causeItems | Where-Object { $_ }).Count
+                $also = New-Object System.Collections.Generic.List[string]
+                foreach ($o in @($RunContext.OtherRecords | Where-Object { $_ })) {
+                    $oi = @(); if ($hasOwn -and "$($o.Code)".Trim()) { $oi = @(ConvertTo-SIUplinkFailureItem -Code ([string]$o.Code) -Job ([string]$RunContext.Engine) -Step ([string]$o.Step) -Text ([string]$o.Text) -Identified:(-not $anon) -Version (Get-SITelemetryReleaseVersion) -Region (Get-SIUplinkRegion)) }
+                    if ($oi.Count) { if (-not @($causeItems | Where-Object { $_ -and [string]$_.Code -eq [string]$oi[0].Code -and [string]$_.Report -eq [string]$oi[0].Report }).Count) { $causeItems = @($causeItems) + $oi } }
+                    else { $ot = ((([string]$o.Text) -replace '(?i)\bsi-[a-z]{2,8}-\d{4}\b:?', '') -replace '\s+', ' ').Trim(); if ($ot.Length -gt 300) { $ot = $ot.Substring(0, 297) + '...' }; $also.Add(('{0}: {1}' -f $o.Step, $ot)) }
+                }
+                if ($also.Count -and -not $anon -and $runRec.PSObject.Properties['ErrorText'] -and "$($runRec.ErrorText)".Trim()) { $runRec.ErrorText = '{0} | Also in this run: {1}' -f [string]$runRec.ErrorText, ((ConvertTo-AitUplinkRedacted -Text (@($also | Select-Object -First 8) -join ' | '))) }
+            }
+        } catch { }
         # a COMPLETE report with more rows than the source counted is a note, not a failure: never in Reports, kept on the
         # run's own record (RunContext.ReportNotes) and said once in the run log
         try {
@@ -1726,6 +1742,12 @@ function Send-SITelemetryRunEnd {
         $endedIn = $nowUtc
         foreach ($en in 'EndedUtc', 'EndedAt') { if ($RunContext.PSObject.Properties[$en] -and $RunContext.$en) { $endedIn = $RunContext.$en; break } }
         $runWire = ConvertTo-SITelemetryWire -Record $runRec -Mode $Context.Mode -Counts $counts -Now $nowUtc -Link $runLink -LicenceId $lid -EnvironmentName $envName -Reports $causeItems -Build $(if ($Context.PSObject.Properties['Build']) { [string]$Context.Build } else { '' }) -Retry $retryIn -EndedUtc $endedIn
+        # #1735: a report that is information only (a run stopped from outside) names no error class and no item
+        if ($runWire -and $exit -eq 'success-partial' -and $RunContext.PSObject.Properties['InformationOnly'] -and $RunContext.InformationOnly -eq $true) {
+            foreach ($dropName in 'ErrorClass', 'FixKind', 'Reports') { if ($runWire.PSObject.Properties[$dropName]) { $runWire.PSObject.Properties.Remove($dropName) } }
+        }
+        # #1735: everything this run recorded is a hold -- the outcome 'held', which Invardia keeps as information
+        if ($runWire -and $exit -eq 'success-partial' -and $RunContext.PSObject.Properties['Held'] -and $RunContext.Held -eq $true) { $runWire.Outcome = 'held' }
         $queue.Add($runWire)
         # framework 8.4: the run record as it would be sent, taken BEFORE the send (a refused send may strip fields from it) --
         # kept in the outbox when it is not taken. Only where an outbox applies (identified, the Pro database open).
@@ -1908,12 +1930,21 @@ function Send-SITelemetryFailure {
           # #1266 / framework TRANSIENT-RETRY-1: the failure changed nothing, the install stays on the version it ran and SI's
           # own code tries again -- { transient; priorVersion; priorHealthy; willRetry; cause; attempt } (ConvertTo-SITelemetryRetryWire
           # shapes it). Only the caller that KNOWS this passes it; a real failure never does.
-          [AllowNull()]$Retry)
+          [AllowNull()]$Retry,
+          # #1735: the other records of the same run (@{ Step; Text; Code }) -- one run report, each with a code as an item of it
+          [AllowNull()][object[]]$Others = @(),
+          # #1735: everything the run recorded is a hold (an older version not installed): Outcome held (Invardia opens nothing for it)
+          [switch]$Held,
+          # the run's own end, when the caller sends more than one report of it
+          $EndedUtc)
     try {
         $st = ("$Step".Trim().ToLowerInvariant() -replace '[^a-z0-9\-]', '-') -replace '^[^a-z]+', ''
         if (-not $st) { $st = 'unknown' }
         $rc = [pscustomobject]@{ Engine = $Job; ShardIndex = 0; StartedAt = $StartedAt; FailedStep = $st }
         if ($null -ne $Retry -and -not $CustomerAction) { $rc | Add-Member -NotePropertyName Retry -NotePropertyValue $Retry }
+        if (@($Others | Where-Object { $_ }).Count) { $rc | Add-Member -NotePropertyName OtherRecords -NotePropertyValue @($Others | Where-Object { $_ }) }
+        if ($Held) { $rc | Add-Member -NotePropertyName Held -NotePropertyValue $true }
+        if ($EndedUtc) { $rc | Add-Member -NotePropertyName EndedUtc -NotePropertyValue $EndedUtc }
         if ("$Code".Trim()) {
             $rc | Add-Member -NotePropertyName FailureCode -NotePropertyValue "$Code".Trim().ToLowerInvariant()
             # fix requests 922d624b / 2f73f655: the record's own Code as well (Send-SITelemetryRunEnd sets it as it does a report's head code)
@@ -1923,6 +1954,48 @@ function Send-SITelemetryFailure {
         }
         if ("$ErrorClass".Trim()) { $rc | Add-Member -NotePropertyName FailedStepError -NotePropertyValue "$ErrorMessage"; $rc | Add-Member -NotePropertyName FailedStepErrorClass -NotePropertyValue "$ErrorClass".Trim() }
         $a = @{ RunContext = $rc; ExitReason = $(if ($CustomerAction -or $Partial) { 'success-partial' } else { 'error' }); ErrorMessage = "$ErrorMessage"; NoHeartbeat = $true }
+        if ($Context) { $a.Context = $Context }
+        if ($Transport) { $a.Transport = $Transport }
+        if ($Now) { $a.Now = $Now }
+        Send-SITelemetryRunEnd @a
+    } catch { [pscustomobject]@{ Status = 'error'; Sent = @(); Reason = "$($_.Exception.Message)" } }
+}
+
+function Send-SITelemetryStoppedRun {
+    <#
+        #1735: ONE report of a pipeline run that was stopped from outside (a person, an update or Azure stopped a step's execution):
+        Outcome warning, its own code si-flow-1224 on the record and in front of the text, the step, the run's own end. It carries
+        no error class: nothing failed in SecurityInsight, so Invardia keeps it as information and opens no ticket and no fix
+        request for it. Until 3.1.105 such a run sent nothing. NEVER throws.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$RunContext, [Parameter(Mandatory)][AllowEmptyString()][string]$Step, [AllowEmptyString()][string]$RunId = '', $EndedUtc, $Context, [scriptblock]$Transport, $Now)
+    try {
+        $st = ("$Step".Trim().ToLowerInvariant() -replace '[^a-z0-9\-]', '-') -replace '^[^a-z]+', ''; if (-not $st) { $st = 'run' }
+        $txt = 'si-flow-1224: the pipeline run {0}ended because the step {1} was stopped from outside the pipeline (an update, a person or Azure stopped its execution) -- nothing failed in the step itself' -f $(if ("$RunId".Trim()) { "$RunId".Trim() + ' ' } else { '' }), $st
+        $rc = [pscustomobject]@{ Engine = 'flow'; ShardIndex = 0; StartedAt = $RunContext.StartedAt; FailedStep = $st; FailedStepError = $txt; RecordCode = 'si-flow-1224'; InformationOnly = $true
+                                 StepsOk = [string[]]@(if ($RunContext.PSObject.Properties['StepsOk']) { $RunContext.StepsOk }) }
+        if ($EndedUtc) { $rc | Add-Member -NotePropertyName EndedUtc -NotePropertyValue $EndedUtc }
+        $a = @{ RunContext = $rc; ExitReason = 'success-partial'; ErrorMessage = $txt; NoHeartbeat = $true }
+        if ($Context) { $a.Context = $Context }
+        if ($Transport) { $a.Transport = $Transport }
+        if ($Now) { $a.Now = $Now }
+        Send-SITelemetryRunEnd @a
+    } catch { [pscustomobject]@{ Status = 'error'; Sent = @(); Reason = "$($_.Exception.Message)" } }
+}
+
+function Send-SITelemetryJobOk {
+    <#
+        #1735: ONE ok report of a job outside an engine run (the updater, after an update that ended well): Outcome ok, the steps
+        that are right (-StepsOk), the run's own end; no heartbeat. Invardia closes the job's open failure with it, and the
+        tickets of the steps it names. The same rules as Send-SITelemetryFailure. NEVER throws.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateSet('updater')][string]$Job, [AllowNull()][string[]]$StepsOk = @(), $StartedAt, $EndedUtc, $Context, [scriptblock]$Transport, $Now)
+    try {
+        $rc = [pscustomobject]@{ Engine = $Job; ShardIndex = 0; StartedAt = $StartedAt; FailedStep = ''; StepsOk = [string[]]@($StepsOk | Where-Object { $_ }) }
+        if ($EndedUtc) { $rc | Add-Member -NotePropertyName EndedUtc -NotePropertyValue $EndedUtc }
+        $a = @{ RunContext = $rc; ExitReason = 'success'; ErrorMessage = ''; NoHeartbeat = $true }
         if ($Context) { $a.Context = $Context }
         if ($Transport) { $a.Transport = $Transport }
         if ($Now) { $a.Now = $Now }

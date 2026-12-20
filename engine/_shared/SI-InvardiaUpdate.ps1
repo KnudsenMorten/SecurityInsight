@@ -899,6 +899,8 @@ function New-SIInvardiaKindState {
                 # (templates) the fingerprint of a release's template change that waits for an Admin while its code rolled ('' = none)
                 pendingFingerprint = ''
                 # (code) #1406: the version an update stopped part-way is finished for, and how many runs tried it ('' = none)
+                # #1735: the release is installed, this later step of its update did not finish ('' = all done)
+                unfinished = ''
                 resumeVersion = ''; resumeTries = ''
                 # (code) #1677 (ROLLBACK-MARK-1): the version a SIGNED rollback took this install back FROM, written with
                 # appliedVersion in the same save ('' = the applied release was no rollback)
@@ -1035,6 +1037,7 @@ function ConvertTo-SIInvardiaUpdateStateJson {
             $k = $State[$kind]
             if (-not $k.lastAction -and $k.appliedSequence -lt 0) { continue }
             $c[$kind] = [ordered]@{ version = $k.lastVersion; sequence = $k.lastSequence; ring = $k.lastRing; action = $k.lastAction; applied = $k.appliedSequence; hold = (& $short $k.hold) }
+            if ($k.Contains('unfinished') -and "$($k.unfinished)".Trim()) { $c[$kind]['unfinished'] = "$($k.unfinished)".Trim() }
             # CR3 (#657): the pre-release wave of the code the jobs run -- the web app's header and the heartbeat read it here
             if ("$($k.appliedWave)".Trim()) { $c[$kind]['wave'] = [ordered]@{ name = "$($k.appliedWave)"; version = $k.appliedVersion; ring = $k.appliedRing } }
         }

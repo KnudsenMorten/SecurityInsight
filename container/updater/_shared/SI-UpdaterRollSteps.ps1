@@ -219,7 +219,7 @@ function Invoke-SIUpdaterSingleRevisionStep {
         $r = [pscustomobject]@{ Ok = $false; Text = ('one active revision NOT proven: the step stopped ({0}) -- an older revision may still answer' -f $_.Exception.Message); Apps = @(); Failures = @($_.Exception.Message); Changed = @() }
     }
     if (-not $r) { return $null }
-    if ($r.Ok) { Write-UpdLog ([string]$r.Text) }
+    if ($r.Ok) { $global:SI_UpdaterRevisionsChecked = $true; Write-UpdLog ([string]$r.Text) }
     else {
         Write-UpdLog ('WARNING: ' + [string]$r.Text)
         if (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue) { Add-SIUpdaterFailureIf 'post-roll' ([string]$r.Text) }

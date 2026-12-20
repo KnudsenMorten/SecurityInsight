@@ -62,10 +62,10 @@ function Get-SIKbKeysFromText {
 }
 
 function ConvertTo-SIMsrcDate {
-    <# PURE. A CVRF date (ISO text or a parsed datetime) as a UTC date, or $null. #>
+    <# PURE. A CVRF date (ISO text or a parsed datetime) as a UTC date, or $null. A time without a zone (a database date) IS UTC. #>
     param($Value)
     if ($null -eq $Value) { return $null }
-    if ($Value -is [datetime]) { return ([datetime]$Value).ToUniversalTime().Date }
+    if ($Value -is [datetime]) { $u = [datetime]$Value; if ($u.Kind -eq [System.DateTimeKind]::Unspecified) { $u = [datetime]::SpecifyKind($u, [System.DateTimeKind]::Utc) }; return $u.ToUniversalTime().Date }
     $o = [datetime]::MinValue
     if ([datetime]::TryParse(([string]$Value), [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal), [ref]$o)) { return [datetime]::SpecifyKind($o.Date, [System.DateTimeKind]::Utc) }
     $null
@@ -168,10 +168,10 @@ function New-SIKbDateFileStore {
 }
 
 function ConvertTo-SIMsrcDateTime {
-    <# PURE. A date-time (ISO text or a datetime) as UTC, or $null. #>
+    <# PURE. A date-time (ISO text or a datetime; without a zone = UTC) as UTC, or $null. #>
     param($Value)
     if ($null -eq $Value) { return $null }
-    if ($Value -is [datetime]) { return ([datetime]$Value).ToUniversalTime() }
+    if ($Value -is [datetime]) { $u = [datetime]$Value; if ($u.Kind -eq [System.DateTimeKind]::Unspecified) { $u = [datetime]::SpecifyKind($u, [System.DateTimeKind]::Utc) }; return $u.ToUniversalTime() }
     $o = [datetime]::MinValue
     if ([datetime]::TryParse(([string]$Value), [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal), [ref]$o)) { return [datetime]::SpecifyKind($o, [System.DateTimeKind]::Utc) }
     $null
@@ -206,12 +206,20 @@ function New-SIKbDateSqlStore {
     $s = [pscustomobject]@{ Kind = 'sql'; Invoke = $Invoke }
     $s | Add-Member -MemberType ScriptMethod -Name Load -Value {
         $c = @{ FetchedAt = $null; Documents = @{}; Kbs = @{} }
-        foreach ($r in @(& $this.Invoke (Get-SIKbDateSqlReadSql) @{} 'reader')) {
+        foreach ($r in @(& $this.Invoke (Get-SIKbDateSqlReadSql) @{} 'reader' | ForEach-Object { $_ })) {
             if ($null -eq $r) { continue }
             $kb = [string]$r.Kb
             if ($kb -eq '$state') {
-                $c.FetchedAt = ConvertTo-SIMsrcDateTime ([string]$r.UpdatedAt)
-                try { $j = ([string]$r.Detail) | ConvertFrom-Json; foreach ($p in $j.PSObject.Properties) { $c.Documents[$p.Name] = ConvertTo-SIMsrcStamp $p.Value } } catch { }
+                # the fetch time is kept beside the documents ('$fetchedAt'): the row's own time is when it was SAVED, and a run
+                # that could not read every document asks for an earlier one, so the next run reads those again
+                $c.FetchedAt = ConvertTo-SIMsrcDateTime $r.UpdatedAt
+                try {
+                    $j = ([string]$r.Detail) | ConvertFrom-Json
+                    foreach ($p in $j.PSObject.Properties) {
+                        if ($p.Name -eq '$fetchedAt') { $f = ConvertTo-SIMsrcDateTime $p.Value; if ($f) { $c.FetchedAt = $f }; continue }
+                        $c.Documents[$p.Name] = ConvertTo-SIMsrcStamp $p.Value
+                    }
+                } catch { }
                 continue
             }
             $d = ConvertTo-SIMsrcDate $r.ReleaseDate; if ($kb -and $d) { $c.Kbs[$kb] = $d }
@@ -222,7 +230,8 @@ function New-SIKbDateSqlStore {
         param($c)
         $rows = [System.Collections.Generic.List[object]]::new()
         foreach ($k in @($c.Kbs.Keys)) { $rows.Add([ordered]@{ Kb = [string]$k; ReleaseDate = ([datetime]$c.Kbs[$k]).ToString('yyyy-MM-dd'); Detail = $null }) }
-        $rows.Add([ordered]@{ Kb = '$state'; ReleaseDate = ([datetime]$c.FetchedAt).ToString('yyyy-MM-dd'); Detail = ($c.Documents | ConvertTo-Json -Compress -Depth 3) })
+        $state = [ordered]@{ '$fetchedAt' = ([datetime]$c.FetchedAt).ToUniversalTime().ToString('o') }; foreach ($k in @($c.Documents.Keys)) { $state[[string]$k] = $c.Documents[$k] }
+        $rows.Add([ordered]@{ Kb = '$state'; ReleaseDate = ([datetime]$c.FetchedAt).ToString('yyyy-MM-dd'); Detail = ($state | ConvertTo-Json -Compress -Depth 3) })
         $null = & $this.Invoke (Get-SIKbDateSqlWriteSql) @{ j = (ConvertTo-Json -InputObject $rows.ToArray() -Compress -Depth 3) } 'scalar'
     }
     $s

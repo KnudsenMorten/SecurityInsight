@@ -160,7 +160,7 @@ Describe '#1296: the UPDATER STEP -- the record for the heartbeat''s Warnings, t
         # only; the owner tag is never a record at all)
         $tl = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterTelemetry.ps1'))
         $tl | Should -Not -Match 'si-upd-0807'
-        $tl | Should -Match ([regex]::Escape('if (-not $Send -and (Test-SIUpdaterFailureWarning $f))'))
+        $tl | Should -Match ([regex]::Escape('if ($rep.Outcome -ne ''failed'' -and -not $ca) { $codeArgs.Partial = $true }'))
         # the next nightly update: since kept, checked moves
         $script:UpdLog.Clear()
         $null = & $script:Step (New-FakeArm) $store -Now ([datetime]'2026-12-11T22:00:00Z')

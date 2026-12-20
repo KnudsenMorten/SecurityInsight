@@ -376,6 +376,36 @@ Describe '(3) the setup: the condition, the read-back, the pin, the executions, 
         ($w.Rows['UpdaterWakeExecutions'] | ConvertFrom-Json).updater | Should -Not -BeNullOrEmpty
         ($w.Rows['UpdaterWakeExecutions'] | ConvertFrom-Json).'updater@image' | Should -Be $u.properties.template.containers[0].image
     }
+    It '#1731 an execution that started BEFORE SecurityInsight wrote the job itself is compared with the job as it was then -- not a start override; anything else still is' {
+        $job = { param($map, $extra = @{}) $e = @([pscustomobject]@{ name = 'IU_MAP'; value = $map }, [pscustomobject]@{ name = 'IU_IMAGE_DIGEST'; value = 'sha256:' + ('a' * 64) }); foreach ($k in $extra.Keys) { $e += [pscustomobject]@{ name = $k; value = $extra[$k] } }
+                        [pscustomobject]@{ name = 'caj-si-image-update'; properties = [pscustomobject]@{ template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'iu'; image = 'crsi.azurecr.io/si-updater:v1'; command = @('pwsh', '-File', '/iu.ps1'); env = $e }) } } } }
+        $x = { param($n, $t, $j) $c = $j | ConvertTo-Json -Depth 20 | ConvertFrom-Json; $c.name = $n; $c.properties | Add-Member -NotePropertyName startTime -NotePropertyValue $t; $c }
+        $old = & $job 'map-1'; $now = & $job 'map-2'
+        $was = Add-SIUpdaterWakeOwnWrite -Value '' -Hash (Get-SIUpdaterWakeSpecFingerprint -Resource $old) -AtUtc ([datetime]::SpecifyKind([datetime]'2026-12-19T07:46:00', 'Utc'))
+        $ow = @(ConvertFrom-SIUpdaterWakeOwnWrites $was); $ow.Count | Should -Be 1
+        $cmp = { param($e, $o = $ow) (Compare-SIUpdaterWakeExecutions -Executions @($e) -Job $now -OwnWrites $o).Items }
+        @(& $cmp (& $x 'e1' '2026-12-19T07:45:00Z' $old)).Count | Should -Be 0 -Because 'the run from 07:45 ran what the job said until 07:46'
+        @(& $cmp (& $x 'e1' '2026-12-19T07:45:00Z' $old) @()) | Should -Be @('e1: the variable IU_MAP') -Because 'without the record it is the false finding of 2026-12-19'
+        @(& $cmp (& $x 'e2' '2026-12-19T07:50:00Z' $old)) | Should -Be @('e2: the variable IU_MAP') -Because 'it started after the write'
+        @(& $cmp (& $x 'e3' '2026-12-19T07:45:00Z' (& $job 'map-1' @{ EXTRA = '1' }))).Count | Should -Be 1 -Because 'one value more than the job had'
+        $cmd = & $x 'e4' '2026-12-19T07:45:00Z' $old; $cmd.properties.template.containers[0].command = @('sh', '-c', 'x'); @(& $cmp $cmd).Count | Should -Be 1
+        $img = & $x 'e5' '2026-12-19T07:45:00Z' $old; $img.properties.template.containers[0].image = 'crsi.azurecr.io/evil:v1'; @(& $cmp $img) | Should -Be @('e5: the image crsi.azurecr.io/evil:v1') -Because 'the image is always judged'
+        # kept short: the newest 12, none older than 7 days; garbage is nothing
+        $d0 = [datetime]::SpecifyKind([datetime]'2026-12-19T00:00:00', 'Utc')
+        $v = ''; foreach ($i in 1..20) { $v = Add-SIUpdaterWakeOwnWrite -Value $v -Hash ('{0:x40}' -f $i) -AtUtc $d0.AddHours($i) }
+        @(ConvertFrom-SIUpdaterWakeOwnWrites $v).Count | Should -Be 12; @(ConvertFrom-SIUpdaterWakeOwnWrites 'x@1,,').Count | Should -Be 0
+        @(ConvertFrom-SIUpdaterWakeOwnWrites (Add-SIUpdaterWakeOwnWrite -Value $v -Hash ('f' * 40) -AtUtc $d0.AddDays(11))).Count | Should -Be 1
+    }
+    It '#1731 the updater records its own write beside what is there, and the check keeps it' {
+        . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterImageUpdate.ps1')
+        $w = New-WKArm -Assignments (Get-WKReceiverGrants)
+        $null = Invoke-WKConverge $w
+        Save-SIUpdaterImageJobOwnWrite -Store ([pscustomobject]@{ Invoke = $w.Sql }) -Before (New-WKUpdaterJob) -NowUtc $script:Now | Should -BeTrue
+        $rec = $w.Rows['UpdaterWakeExecutions'] | ConvertFrom-Json; $rec.'image-update@was' | Should -Match '^[0-9a-f]{40}@\d{14}$'; $rec.'updater@image' | Should -Not -BeNullOrEmpty
+        $null = Invoke-WKConverge $w
+        ($w.Rows['UpdaterWakeExecutions'] | ConvertFrom-Json).'image-update@was' | Should -Be $rec.'image-update@was'
+        Save-SIUpdaterImageJobOwnWrite -Store $null -Before (New-WKUpdaterJob) -NowUtc $script:Now | Should -BeFalse
+    }
     It 'L1: the FULL image is compared -- the same repository with another tag or digest is an override; the receiver against its pinned digest; the first check compares the repository only' {
         $u = New-WKUpdaterJob
         $x = { param($n, $img) [pscustomobject]@{ name = $n; properties = [pscustomobject]@{ startTime = '2026-12-11T11:00:00Z'; template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'updater'; image = $img }) } } } }

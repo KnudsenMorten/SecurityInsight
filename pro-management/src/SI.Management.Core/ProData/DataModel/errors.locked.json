@@ -2803,5 +2803,80 @@
     ],
     "lesson": "Azure stopping a running container is the platform's interruption, not an unknown fault of the product: it is read from the platform's events and the step is started again once.",
     "since": "3.1.97"
+  },
+  {
+    "code": "si-flow-1224",
+    "title": "A pipeline run was stopped from outside",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "The pipeline run ended early because one of its steps was stopped from outside SecurityInsight: by an update, by a person, or by Azure. Nothing failed in the step itself, and the pages keep showing the newest complete data. This run does not continue by itself. When the pipeline has a schedule, the next run starts at its normal time and brings the data up to date; without a schedule, start the pipeline on Operations > Jobs.",
+    "internalNote": "#1735 (3.1.106). A run whose only failures are steps stopped from outside (step ErrorClass 'stopped', at least one; a run that was only cancelled on purpose is not this) ends 'interrupted' in run health and sent nothing to Invardia until 3.1.105. Sent once by the pipeline runner (engine/_shared/SI-TelemetrySend.ps1 Send-SITelemetryStoppedRun): Outcome warning, FailedStep, this code, NO error class and no item, so it opens no ticket and no fix request. The stopped run is not resumed: the next start is the schedule's; in schedules mode or without a schedule a person starts it.",
+    "whoActs": "nobody",
+    "priority": "P4",
+    "opensTicket": false,
+    "action": "none",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Nothing to do for a single stop. When it happens on several runs, look at who or what stopped the step's execution in the Azure activity log."
+      }
+    ],
+    "lesson": "A run that ended early must say so, also when nobody has to fix anything.",
+    "since": "3.1.106"
+  },
+  {
+    "code": "si-upd-0826",
+    "title": "An update waits although the pipeline run it waited for has ended",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "A new SecurityInsight version is installed between two pipeline runs. The run this update waited for ended more than 30 minutes ago, and the update has still not started. SecurityInsight keeps working on the version it runs, and the update is tried again at the next normal update time.",
+    "internalNote": "#1728 (3.1.106). cfg.InstallState 'UpdateState' waits (kind run) is still there, no run is going, and the newest run that ended since the wait began ended more than 30 minutes ago (engine/_shared/SI-HeartbeatFields.ps1 Get-SIHeartbeatUpdateWait; since = that end). Update.lastResultReason names the run and both times. Since 3.1.105 the pipeline runner starts the waiting update itself when a run ends, so this should be rare; a hand-over within minutes never raises it.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Look at the last executions of the update job and of the pipeline runner: the runner starts the update when a run ends. Start the update from Invardia (Update now) when no run is going."
+      }
+    ],
+    "lesson": "A waiting update must say for which run it waits and when that run ended.",
+    "since": "3.1.106"
+  },
+  {
+    "code": "si-data-1408",
+    "title": "The daily copy of the settings has not succeeded for two days",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight takes a copy of its own settings every day (the job caj-si-config-backup). The newest copy is more than two days old. Nothing is lost and everything keeps working, but a setting changed since then cannot be brought back from a copy. The warning shows when the newest copy was taken.",
+    "internalNote": "#1735 (3.1.106). Heartbeat warning, since = the newest scheduled copy in cfg.ConfigBackup (TakenUtc), or when the job was last changed when it never took one; only where caj-si-config-backup is there on its timer. Until 3.1.105 a backup that failed every day was said nowhere but in the heartbeat's Jobs.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Open the last executions of caj-si-config-backup on Operations > Jobs and read why they ended; after the fix, start the job once and check that a new copy is listed."
+      }
+    ],
+    "lesson": "A job whose result nobody looks at needs an age of its last good result.",
+    "since": "3.1.106"
   }
 ]

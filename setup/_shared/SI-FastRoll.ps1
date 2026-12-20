@@ -298,6 +298,27 @@ function Get-SIAcrBuildFailureLine {
     ''
 }
 
+function Get-SIAcrBuildWhy {
+    <#
+        PURE. #1735: why a build failed, for its failure text -- the registry timeout line when there is one
+        (Get-SIAcrBuildFailureLine), else the FIRST line of the log's end that states an error, at most 300 characters. Addresses
+        lose their query, and a value after a secret's name is taken out. '' when the log says nothing of the kind.
+    #>
+    param($Build)
+    $l = Get-SIAcrBuildFailureLine -Build $Build
+    if ($l) { return $l }
+    if (-not $Build -or -not $Build.PSObject.Properties['LogTail']) { return '' }
+    foreach ($x in @($Build.LogTail)) {
+        $t = ("$x" -replace '\x1b\[[0-9;]*m', '' -replace '\s+', ' ').Trim()
+        if ($t -match '(?i)\b(error|denied|unauthorized|failed|failure|cannot|unable to|not found|no space left|exceeded)\b' -and $t -notmatch '(?i)\b0 (error|failed)') {
+            $t = $t -replace '(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@"'']+@', '$1' -replace '(https?://[^\s?"'']+)\?[^\s"'']*', '$1' -replace '(?i)\b(password|secret|token|key|sig|bearer)\b(\s*[=:]\s*|\s+)\S+', '$1 (hidden)'
+            if ($t.Length -gt 300) { $t = $t.Substring(0, 297) + '...' }
+            return $t
+        }
+    }
+    ''
+}
+
 function Test-SIAcrTag {
     <#
         Is repo:tag in the registry? The registry's own data plane (Test-SIAcrManifest: HEAD of the manifest with a pull

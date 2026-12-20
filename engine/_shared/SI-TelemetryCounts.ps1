@@ -37,7 +37,7 @@
                last 30 days"): the MANAGED devices seen in the last 30 days by what manages them -- Defender for Endpoint
                (onboarded), Intune, or Microsoft Entra (joined / hybrid joined) -- one per CI, not retired, never IoT, a
                network device or a printer, never a device Defender only discovered. Counted NOW from the Pro database's
-               sidata.vLicensedDevice (THE ONE RULE, sql\si-data-schema.sql) -- the same number the licence banner shows and
+               sidata.vLicensedDeviceCount (THE ONE RULE, sql\si-data-schema.sql) -- the same number the licence banner shows and
                the endpoint run's licence line says (Get-SIDeviceCount is the one reader here). SI's own key: PIM sends no
                devices. Until 3.1.89 this was the 7-day maximum of correlated endpoints from Log Analytics (a one-time step
                down on the update, told to Invardia).
@@ -46,7 +46,7 @@
       users / guests  the latest collection in SI_Identity_Profile_CL (AccountEnabled, UserType, IdentityType = User,
                       OnPremSid); users' AD part from ExposureGraphNodes over Advanced Hunting -- the same read the
                       identity engine's Exposure Graph discovery already makes with the same Graph identity
-      devices         the Pro database: sidata.vLicensedDevice (the CIs and their source links)
+      devices         the Pro database: sidata.vLicensedDeviceCount (the published CIs, their source links and records)
 
     A COUNT THAT CANNOT BE COMPUTED IS OMITTED, never sent as 0 by guess: no table, no rows, a failed query, no UserType
     column filled at all, no correlation run in the last 7 days -- each leaves its key out.
@@ -78,6 +78,20 @@ function Get-SITelemetryCountNamesState {
 }
 $script:SITelemetryCountNames = $null; $null = Get-SITelemetryCountNamesState
 
+function Get-SITelemetryPreparedCountNames {
+    <#
+        #1736 C: numbers that are READY AND NOT SENT. Invardia takes at most 40 Counts keys (SI sends 40) and refuses a record
+        with more, and neither key is accepted there yet. A name goes out only when it is MOVED from here to
+        Get-SITelemetryCountNamesState (and its "sent": false leaves data-model/telemetry-counts.locked.json) -- after Invardia
+        says its limit is raised and the key is accepted. Until then they are not put in the counts and not read.
+          usersAdOnly   the enabled accounts that exist only in the on-prem AD: the part 'users' holds on top of Entra's
+                        enabled members (users itself keeps its meaning -- the licence uses it -- and can exceed usersTotal,
+                        which counts Entra users only)
+          entraDevices  every device object of the Entra directory (GET /beta/devices/$count)
+    #>
+    @('usersAdOnly', 'entraDevices')
+}
+
 # #719: Invardia refuses the WHOLE record above 40 Counts keys (packages/core uplink.ts COUNTS_MAX_KEYS = 40: more than 40
 # is refused, 40 is taken); every value a whole number >= 0. SI kept two spare (38) until #1387 used them for usersTotal /
 # groups: SI now sends at most 40 -- the limit, never above it. The framework client (AitUplink.ps1, byte-identical to sync/)
@@ -102,8 +116,18 @@ $script:SITelemetryCountMaxKeys = $null; $null = Get-SITelemetryCountMaxKeysStat
     KQL), OSPlatform only as a fallback: reading only 'OSPlatform' made the OS fallback dead, so an endpoint collection
     whose rows carried no DeviceType counted 0 servers and 0 clients (a large school 2026-10-18 / 10-19: "servers fell to
     0", "client devices fell to 0" while 1,977 devices were profiled).
-    A table with no collection in the last 8 days leaves its keys OUT (never a guessed 0).
+    A table with no collection in the last 8 days leaves its keys OUT (never a guessed 0). #1736 A: servers / clientDevices are 0
+    when the database says the endpoint collection ended well in these 8 days and found no device (Test-SIEndpointCollectedNone).
 #>
+function Get-SICountTableKql {
+    <# PURE. #1736 A: one profile table's last 8 days for the counts, or NO ROW when this workspace does not have the table (two
+       installs without any device, live 2026-12-19: SI_Endpoint_Profile_CL did not exist, the whole inventory query was refused
+       (SEM0100) and the service principals and Azure resources were not sent either). A union with an empty table of the columns
+       the query names. _ing = when the row arrived, read inside the table's own leg: a union's rows do not carry it. #>
+    param([Parameter(Mandatory)][ValidatePattern('^SI_\w+_CL$')][string]$Table)
+    'union isfuzzy=true ({0} | where TimeGenerated > ago(8d) | extend CollectionTime = todatetime(CollectionTime), _ing = ingestion_time()), (datatable(TimeGenerated:datetime, CollectionTime:datetime, _ing:datetime)[])' -f $Table
+}
+
 function Get-SIInventoryCountQuery {
     # #712 (Invardia watcher 2026-10-16, customer C: clientDevices 26 -> 618, servers 0 -> 23 between two heartbeats
     # while the collection itself was identical): the NEWEST collection was counted while Log Analytics was still taking it
@@ -114,12 +138,12 @@ function Get-SIInventoryCountQuery {
     # collected COMPLETELY (sidata.SourceState, Get-SICountCompleteBy), a newer collection is never counted.
     param([System.Collections.IDictionary]$CompleteBy = (Get-SICountCompleteByState))
     $q = @'
-let idt = SI_Identity_Profile_CL | where TimeGenerated > ago(8d);
-let idl = toscalar(idt{{IDB}} | summarize _in = max(ingestion_time()) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
-let azt = SI_Azure_Profile_CL | where TimeGenerated > ago(8d);
-let azl = toscalar(azt{{AZB}} | summarize _in = max(ingestion_time()) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
-let ept = SI_Endpoint_Profile_CL | where TimeGenerated > ago(8d);
-let epl = toscalar(ept{{EPB}} | summarize _in = max(ingestion_time()) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
+let idt = {{IDT}};
+let idl = toscalar(idt{{IDB}} | summarize _in = max(_ing) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
+let azt = {{AZT}};
+let azl = toscalar(azt{{AZB}} | summarize _in = max(_ing) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
+let ept = {{EPT}};
+let epl = toscalar(ept{{EPB}} | summarize _in = max(_ing) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
 union isfuzzy=true
  (idt | where CollectionTime == idl | extend _id = tostring(column_ifexists("SI_AssetId", "")), _t = tostring(column_ifexists("IdentityType", ""))
       | where isnotempty(_id) | summarize Spns = dcountif(_id, _t in~ ("ServicePrincipal", "ManagedIdentity")), IdRows = count()),
@@ -133,6 +157,7 @@ union isfuzzy=true
       | summarize Servers = countif(_srv), Clients = countif(_cli), EpRows = count())
 | summarize Spns = max(Spns), IdRows = max(IdRows), Azure = max(Azure), AzRows = max(AzRows), Servers = max(Servers), Clients = max(Clients), EpRows = max(EpRows)
 '@
+    $q = $q.Replace('{{IDT}}', (Get-SICountTableKql 'SI_Identity_Profile_CL')).Replace('{{AZT}}', (Get-SICountTableKql 'SI_Azure_Profile_CL')).Replace('{{EPT}}', (Get-SICountTableKql 'SI_Endpoint_Profile_CL'))
     $q.Replace('{{IDB}}', (Get-SICountCompleteFilter -Source identity -CompleteBy $CompleteBy)).Replace('{{AZB}}', (Get-SICountCompleteFilter -Source azure -CompleteBy $CompleteBy)).Replace('{{EPB}}', (Get-SICountCompleteFilter -Source endpoint -CompleteBy $CompleteBy))
 }
 
@@ -194,9 +219,46 @@ function Get-SICountCompleteBy {
     $out
 }
 
+function Get-SIEndpointNoneSql {
+    <# READS ONLY. #1736 A: one row (EndpointNone) when the newest endpoint collection ended well in the last 8 days
+       (sidata.SourceState) and none of its feeds of those days holds a record (sidata.RecordCollection: Records 0; NULL = how
+       many is not known = no row). No row in every other case, also without the tables. #>
+    @'
+IF OBJECT_ID(N'sidata.SourceState') IS NULL OR OBJECT_ID(N'sidata.RecordCollection') IS NULL SELECT 1 AS EndpointNone WHERE 1 = 0;
+ELSE SELECT 1 AS EndpointNone FROM sidata.SourceState AS s
+WHERE s.Source = N'endpoint' AND s.LastAttemptOk = 1 AND s.LastGoodAt >= DATEADD(day, -8, SYSUTCDATETIME())
+  AND NOT EXISTS (SELECT 1 FROM sidata.RecordCollection AS c WHERE c.Engine = N'endpoint' AND c.CollectionTime >= DATEADD(day, -8, SYSUTCDATETIME()) AND ISNULL(c.Records, 1) > 0);
+'@
+}
+
+function Test-SIEndpointCollectedNone {
+    <# Did the endpoint collection run, end well and find no device (Get-SIEndpointNoneSql)? $false when that is not known. Never throws. #>
+    param([scriptblock]$SqlRows)
+    if (-not $SqlRows) { $SqlRows = { param($Sql) Invoke-SITelemetrySqlRows -Sql $Sql } }
+    try {
+        $rows = & $SqlRows (Get-SIEndpointNoneSql)
+        foreach ($r in @($rows)) {
+            if ($null -eq $r) { continue }
+            $v = if ($r -is [System.Collections.IDictionary]) { $r['EndpointNone'] } elseif ($r.PSObject.Properties['EndpointNone']) { $r.EndpointNone } else { $null }
+            if ("$v" -eq '1') { return $true }
+        }
+    } catch { }
+    $false
+}
+
+function Format-SITelemetryCountError {
+    <# PURE. Why a count could not be read, for one log line: one line, at most 160 characters, no address, resource path, id or token. #>
+    param([AllowNull()][AllowEmptyString()][string]$Message)
+    $m = "$Message" -replace '(?i)bearer\s+\S+', '(token)' -replace '\beyJ[\w.-]+', '(token)' -replace '(?i)https?://\S+', '(address)' -replace '(?i)/subscriptions/\S+', '(resource)' -replace '(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '(id)' -replace '\s+', ' '
+    $m = $m.Trim()
+    if ($m.Length -gt 160) { $m = $m.Substring(0, 160) + '...' }
+    if ($m) { $m } else { 'no reason was given' }
+}
+
 function Get-SIInventoryCounts {
-    <# PURE. The inventory query's one row -> the keys whose table HAD a collection (its row count > 0). #>
-    param([AllowNull()]$Row)
+    <# PURE. The inventory query's one row -> the keys whose table HAD a collection (its row count > 0). -EndpointNone: the
+       endpoint collection ran and found no device, so no endpoint row is a true 0 (Test-SIEndpointCollectedNone). #>
+    param([AllowNull()]$Row, [bool]$EndpointNone = $false)
     $out = [ordered]@{}
     if ($null -eq $Row) { return $out }
     $has = { param($n) $v = ConvertTo-SITelemetryCount $Row.$n; $null -ne $v -and $v -gt 0 }
@@ -205,7 +267,7 @@ function Get-SIInventoryCounts {
     if (& $has 'EpRows') {
         $v = ConvertTo-SITelemetryCount $Row.Servers; if ($null -ne $v) { $out['servers'] = $v }
         $v = ConvertTo-SITelemetryCount $Row.Clients; if ($null -ne $v) { $out['clientDevices'] = $v }
-    }
+    } elseif ($EndpointNone) { $out['servers'] = [long]0; $out['clientDevices'] = [long]0 }
     $out
 }
 
@@ -558,8 +620,8 @@ function Get-SIIdentityCountQuery {
        a UserType at all -- 0 means the column is not filled, and then nothing is reported. #>
     param([System.Collections.IDictionary]$CompleteBy = (Get-SICountCompleteByState))
     $q = @'
-let t = SI_Identity_Profile_CL | where TimeGenerated > ago(8d);
-let lastColl = toscalar(t{{IDB}} | summarize _in = max(ingestion_time()) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
+let t = {{IDT}};
+let lastColl = toscalar(t{{IDB}} | summarize _in = max(_ing) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
 t
 | where CollectionTime == lastColl
 | extend _id = tostring(column_ifexists("SI_AssetId", "")), _type = tostring(column_ifexists("IdentityType", "")), _ut = tostring(column_ifexists("UserType", "")), _en = tostring(column_ifexists("AccountEnabled", "")), _del = tostring(column_ifexists("DeletedDateTime", ""))
@@ -567,7 +629,7 @@ t
 | summarize _ut = take_any(_ut), _en = take_any(_en) by _id
 | summarize Users = countif(_ut =~ "Member" and _en =~ "true"), Guests = countif(_ut =~ "Guest"), Typed = countif(isnotempty(_ut)), Total = count()
 '@
-    $q.Replace('{{IDB}}', (Get-SICountCompleteFilter -Source identity -CompleteBy $CompleteBy))
+    $q.Replace('{{IDT}}', (Get-SICountTableKql 'SI_Identity_Profile_CL')).Replace('{{IDB}}', (Get-SICountCompleteFilter -Source identity -CompleteBy $CompleteBy))
 }
 
 function Get-SIAdOnlyUserHuntingQuery {
@@ -591,15 +653,15 @@ function Get-SIEntraOnPremSidQuery {
        when disabled in Entra), so it is never added again from AD. #>
     param([System.Collections.IDictionary]$CompleteBy = (Get-SICountCompleteByState))
     $q = @'
-let t = SI_Identity_Profile_CL | where TimeGenerated > ago(8d);
-let lastColl = toscalar(t{{IDB}} | summarize _in = max(ingestion_time()) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
+let t = {{IDT}};
+let lastColl = toscalar(t{{IDB}} | summarize _in = max(_ing) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
 t
 | where CollectionTime == lastColl
 | extend _type = tostring(column_ifexists("IdentityType", "")), _sid = toupper(tostring(column_ifexists("OnPremSid", "")))
 | where _type =~ "User" and isnotempty(_sid)
 | distinct OnPremSid = _sid
 '@
-    $q.Replace('{{IDB}}', (Get-SICountCompleteFilter -Source identity -CompleteBy $CompleteBy))
+    $q.Replace('{{IDT}}', (Get-SICountTableKql 'SI_Identity_Profile_CL')).Replace('{{IDB}}', (Get-SICountCompleteFilter -Source identity -CompleteBy $CompleteBy))
 }
 
 function Get-SIEntraSyncedUserCountQuery {
@@ -608,15 +670,15 @@ function Get-SIEntraSyncedUserCountQuery {
        there yet -- then an AD number would count every synced user twice. #>
     param([System.Collections.IDictionary]$CompleteBy = (Get-SICountCompleteByState))
     $q = @'
-let t = SI_Identity_Profile_CL | where TimeGenerated > ago(8d);
-let lastColl = toscalar(t{{IDB}} | summarize _in = max(ingestion_time()) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
+let t = {{IDT}};
+let lastColl = toscalar(t{{IDB}} | summarize _in = max(_ing) by CollectionTime | where _in < ago(30m) | summarize max(CollectionTime));
 t
 | where CollectionTime == lastColl
 | extend _type = tostring(column_ifexists("IdentityType", "")), _sync = tostring(column_ifexists("OnPremisesSyncEnabled", "")), _del = tostring(column_ifexists("DeletedDateTime", ""))
 | where _type =~ "User" and _sync =~ "true" and isempty(_del)
 | summarize Synced = count()
 '@
-    $q.Replace('{{IDB}}', (Get-SICountCompleteFilter -Source identity -CompleteBy $CompleteBy))
+    $q.Replace('{{IDT}}', (Get-SICountTableKql 'SI_Identity_Profile_CL')).Replace('{{IDB}}', (Get-SICountCompleteFilter -Source identity -CompleteBy $CompleteBy))
 }
 
 function Get-SIAdOnlyUserCountFromRows {
@@ -708,11 +770,12 @@ function Get-SIAdOnlyUserCount {
 }
 
 function Get-SIDeviceCountSql {
-    <# #1652 READS ONLY. The devices a licence counts: the rows of sidata.vLicensedDevice -- THE ONE RULE (sql\si-data-schema.sql,
+    <# #1652 READS ONLY. The devices a licence counts: sidata.vLicensedDeviceCount, one row or none -- THE ONE RULE (sql\si-data-schema.sql,
        owner 2026-12-09: "Only managed devices: onboarded to Defender or managed by Intune/Entra, seen in the last 30 days").
        The SAME text the web app's licence banner runs (pro-management LicenceUsageReader.DevicesSql; a test holds the two equal).
-       No view (a database before the update's schema) = no row = no count, never another rule. #>
-    "IF OBJECT_ID(N'sidata.vLicensedDevice') IS NOT NULL SELECT COUNT_BIG(*) AS Devices FROM sidata.vLicensedDevice;"
+       #1736: counted over a COMPLETE published state only; none yet (or no view: a database before the update's schema) =
+       no row = no count -- never 0, never another rule. #>
+    "IF OBJECT_ID(N'sidata.vLicensedDeviceCount') IS NOT NULL SELECT Devices, Reason FROM sidata.vLicensedDeviceCount;"
 }
 
 function ConvertTo-SITelemetryCount {
@@ -779,29 +842,38 @@ function Invoke-SITelemetryLaQuery {
     , $rows.ToArray()
 }
 
-function Get-SIDeviceCount {
-    <#
-        THE device count of this install (#1652): the managed devices seen in the last 30 days, counted NOW from the Pro
-        database's sidata.vLicensedDevice (Get-SIDeviceCountSql) -- the same number the web app's licence banner shows, the
-        heartbeat's devices key carries and the endpoint run's licence line says. $null when it cannot be read (no database,
-        no view yet, a failed read) -- never 0 by guess, never another rule. -SqlRows { param($Sql) rows } is the seam
-        (default: Invoke-SITelemetrySqlRows, which never connects in a test session). Never throws.
-    #>
+function Get-SIDeviceCountRead {
+    <# #1736: the device count with why there is none: @{ Count; Reason } -- Reason 'defender-not-read' (sidata.vLicensedDeviceCount),
+       else ''. Seams and rules as Get-SIDeviceCount. Never throws. #>
     param([scriptblock]$SqlRows)
     if (-not $SqlRows) { $SqlRows = { param($Sql) Invoke-SITelemetrySqlRows -Sql $Sql } }
+    $o = @{ Count = $null; Reason = '' }
     try {
         # assigned first: a reader that returns its rows as ONE array (, @(...)) and one that streams them read the same
         $rows = & $SqlRows (Get-SIDeviceCountSql)
         foreach ($r in @($rows)) {
             if ($null -eq $r) { continue }
-            $v = if ($r -is [System.Collections.IDictionary]) { $(if ($r.Contains('Devices')) { $r['Devices'] } else { $null }) }
-                 elseif ($r.PSObject.Properties['Devices']) { $r.Devices } else { $null }
+            $get = { param($n) if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($n)) { $r[$n] } } elseif ($r.PSObject.Properties[$n]) { $r.$n } }
+            $v = & $get 'Devices'; $why = & $get 'Reason'
+            if ($null -ne $why -and $why -isnot [System.DBNull]) { $o.Reason = [string]$why }
             if ($v -is [System.DBNull]) { continue }
             $n = ConvertTo-SITelemetryCount $v
-            if ($null -ne $n) { return $n }
+            if ($null -ne $n) { $o['Count'] = $n; break }
         }
-        return $null
-    } catch { return $null }
+    } catch { $o = @{ Count = $null; Reason = '' } }
+    $o
+}
+
+function Get-SIDeviceCount {
+    <#
+        THE device count of this install (#1652): the managed devices seen in the last 30 days, counted NOW from the Pro
+        database's sidata.vLicensedDeviceCount (Get-SIDeviceCountSql) -- the same number the web app's licence banner shows, the
+        heartbeat's devices key carries and the endpoint run's licence line says. $null when it cannot be read (no database,
+        no view yet, no complete published state yet, Defender could not be read, a failed read) -- never 0 by guess, never another rule. -SqlRows { param($Sql) rows } is the seam
+        (default: Invoke-SITelemetrySqlRows, which never connects in a test session). Never throws.
+    #>
+    param([scriptblock]$SqlRows)
+    (Get-SIDeviceCountRead -SqlRows $SqlRows)['Count']   # (the key: .Count of a hashtable is its size)
 }
 
 <#
@@ -1001,6 +1073,46 @@ function Get-SIDirectoryCounts {
     [ordered]@{}
 }
 
+function Get-SIEntraDeviceCount {
+    <#
+        #1736 C (prepared): every device object of the Entra directory -- ONE GET /beta/devices/$count (ConsistencyLevel:
+        eventual) with the collection identity's Device.Read.All (config/permissions.locked.json: every install holds it).
+        $null when it cannot be read. -Token / -Invoke { param($Uri, $Headers) } are the seams; a test session without them
+        never calls out. Never throws.
+    #>
+    param([string]$Token, [scriptblock]$Invoke)
+    try {
+        if (-not $Invoke) {
+            if (Get-Module -Name Pester) { return $null }
+            # through the shared Graph helper (SI-GraphRest.ps1: its retry of Graph's temporary answers; it sends
+            # ConsistencyLevel: eventual itself) -- the raw-call ratchet allows this file no second direct call
+            if (-not (Get-Command -Name Invoke-SIGraphRest -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-GraphRest.ps1')) }
+            $Invoke = { param($Uri, $Headers) Invoke-SIGraphRest -Uri $Uri -Token (([string]$Headers['Authorization']) -replace '^Bearer ', '') -TimeoutSec 60 -MaxAttempts 3 }
+        }
+        if (-not $Token) {
+            if (-not (Get-Command -Name Get-SIGraphToken -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'auth', 'Get-SIGraphToken.ps1')) }
+            $Token = [string](Get-SIGraphToken -Resource Graph)
+        }
+        if ([string]::IsNullOrWhiteSpace($Token)) { return $null }
+        ConvertTo-SITelemetryCount ([string](& $Invoke 'https://graph.microsoft.com/beta/devices/$count' @{ Authorization = ('Bearer ' + $Token); ConsistencyLevel = 'eventual' })).Trim()
+    } catch { $null }
+}
+
+function Get-SITelemetryPreparedCounts {
+    <# #1736 C: the prepared numbers (Get-SITelemetryPreparedCountNames), each only when it was read. -AdOnly: the AD-only users
+       already counted for 'users' ($null = not read); -EntraDevices: the read (default Get-SIEntraDeviceCount). -Only: the
+       names wanted -- nothing is read for another. Never throws. #>
+    param([AllowNull()]$AdOnly, [scriptblock]$EntraDevices, [string[]]$Only = (Get-SITelemetryPreparedCountNames))
+    $o = [ordered]@{}
+    if ($Only -contains 'usersAdOnly') { $v = ConvertTo-SITelemetryCount $AdOnly; if ($null -ne $v) { $o['usersAdOnly'] = [long]$v } }
+    if ($Only -contains 'entraDevices') {
+        if (-not $EntraDevices) { $EntraDevices = { Get-SIEntraDeviceCount } }
+        $v = $null; try { $v = ConvertTo-SITelemetryCount (& $EntraDevices) } catch { $v = $null }
+        if ($null -ne $v) { $o['entraDevices'] = [long]$v }
+    }
+    $o
+}
+
 function Get-SITelemetryHeartbeatCounts {
     <#
         The Counts of an identified heartbeat: users, guests, usersTotal, groups, devices, ... -- each only when it could be computed. Returns a
@@ -1011,40 +1123,59 @@ function Get-SITelemetryHeartbeatCounts {
     # -WithScores: read the security scores (default: only in the hourly status report job, SI_ENGINE heartbeat -- an engine's
     # end-of-run heartbeat never calls the score APIs); -GraphGet / -DefenderGet: their seams (Get-SISecurityScoreCounts)
     param([scriptblock]$RunQuery, [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$SqlScalar, [scriptblock]$RunHunting, [scriptblock]$Log, [scriptblock]$SqlRows,
-          [AllowNull()]$WithScores, [scriptblock]$GraphGet, [scriptblock]$DefenderGet)
+          [AllowNull()]$WithScores, [scriptblock]$GraphGet, [scriptblock]$DefenderGet, [scriptblock]$EntraDevices)
     if (-not $RunQuery) { $RunQuery = { param($Kql) Invoke-SITelemetryLaQuery -Query $Kql } }
     $c = @{}
     $s = Get-SISqlSpaceCounts -Scalar $SqlScalar
     foreach ($k in @($s.Keys)) { $c[$k] = $s[$k] }
     # #712: a collection newer than its source's last COMPLETE one (a collection in parts, still running) is never counted
     $script:SICountCompleteBy = Get-SICountCompleteBy -SqlRows $SqlRows
+    # #1736 A: a Log Analytics count that fails is said -- one line per heartbeat, for both queries together
+    $lost = New-Object System.Collections.Generic.List[string]; $lostWhy = ''
     try {
         $rows = & $RunQuery (Get-SIIdentityCountQuery)
         if ($null -ne $rows) {
             $ic = Get-SIIdentityCounts -Row (@($rows) | Select-Object -First 1)
             foreach ($k in @($ic.Keys)) { $c[$k] = $ic[$k] }
         }
-    } catch { }
+    } catch { $lost.Add('users, guests'); $lostWhy = Format-SITelemetryCountError $_.Exception.Message }
     # #1387: usersTotal / groups -- the identity collection's own directory $counts (PIM's definitions), recorded in the Pro database
     try { $dc = Get-SIDirectoryCounts -SqlRows $SqlRows -NowUtc $NowUtc; foreach ($k in @($dc.Keys)) { $c[$k] = $dc[$k] } } catch { }
+    $adOnly = $null
     if ($c.ContainsKey('users')) {
         # users' AD part (AD-only enabled user accounts from the Exposure Graph); unreadable = Entra only + one plain line
         $ad = $null
         try { $ad = Get-SIAdOnlyUserCount -RunHunting $RunHunting -RunQuery $RunQuery } catch { $ad = $null }
-        if ($null -ne $ad -and $null -ne $ad.Count) { $c['users'] = [long]$c['users'] + [long]$ad.Count }
+        if ($null -ne $ad -and $null -ne $ad.Count) { $adOnly = [long]$ad.Count; $c['users'] = [long]$c['users'] + $adOnly }
         else {
             $why = if ($ad -and $ad.Reason) { $ad.Reason } else { 'the Exposure Graph could not be read' }
             $line = (" [INFO] Today's status report counts Entra users only -- on-prem AD users are not included ({0})." -f $why)
             try { if ($Log) { & $Log $line } else { Write-Host $line } } catch { }
         }
     }
-    # #1652: devices = the ONE rule's count in the Pro database (sidata.vLicensedDevice), the licence banner's number
-    $d = Get-SIDeviceCount -SqlRows $SqlRows
-    if ($null -ne $d) { $c['devices'] = $d }
+    # #1736 C: a prepared number is read and sent only once its name is an agreed one (none is today)
+    $agreed = @(Get-SITelemetryPreparedCountNames | Where-Object { (Get-SITelemetryCountNamesState) -ccontains $_ })
+    if ($agreed.Count -gt 0) { $pc = Get-SITelemetryPreparedCounts -AdOnly $adOnly -EntraDevices $EntraDevices -Only $agreed; foreach ($k in @($pc.Keys)) { $c[$k] = $pc[$k] } }
+    # #1652: devices = the ONE rule's count in the Pro database (sidata.vLicensedDeviceCount), the licence banner's number
+    $d = Get-SIDeviceCountRead -SqlRows $SqlRows
+    if ($null -ne $d['Count']) { $c['devices'] = $d['Count'] }
+    elseif ($d['Reason'] -eq 'defender-not-read') {
+        $line = " [WARN] Today's status report goes without devices: Defender could not be read (no complete answer in the last 8 days), so the number would not be the whole estate."
+        try { if ($Log) { & $Log $line } else { Write-Host $line } } catch { }
+    }
     try {
         $inv = & $RunQuery (Get-SIInventoryCountQuery)
-        if ($null -ne $inv) { $ic = Get-SIInventoryCounts -Row (@($inv) | Select-Object -First 1); foreach ($k in @($ic.Keys)) { $c[$k] = $ic[$k] } }
-    } catch { }
+        if ($null -ne $inv) {
+            $row = @($inv) | Select-Object -First 1
+            $none = $false
+            if ($null -ne $row -and (ConvertTo-SITelemetryCount $row.EpRows) -eq 0) { $none = Test-SIEndpointCollectedNone -SqlRows $SqlRows }
+            $ic = Get-SIInventoryCounts -Row $row -EndpointNone $none; foreach ($k in @($ic.Keys)) { $c[$k] = $ic[$k] }
+        }
+    } catch { $lost.Add('servicePrincipals, azureResources, servers, clientDevices'); if (-not $lostWhy) { $lostWhy = Format-SITelemetryCountError $_.Exception.Message } }
+    if ($lost.Count -gt 0) {
+        $line = (" [WARN] Today's status report goes without {0}: Log Analytics could not be read ({1})." -f ($lost -join ', '), $lostWhy)
+        try { if ($Log) { & $Log $line } else { Write-Host $line } } catch { }
+    }
     try { $ra = Get-SIRaTelemetryCounts -SqlRows $SqlRows -Log $Log; foreach ($k in @($ra.Keys)) { $c[$k] = $ra[$k] } } catch { }
     $scores = if ($null -ne $WithScores) { [bool]$WithScores } else { "$([Environment]::GetEnvironmentVariable('SI_ENGINE'))".Trim() -eq 'heartbeat' }
     if ($scores) {

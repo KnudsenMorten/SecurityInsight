@@ -69,16 +69,18 @@ public static class LicenceDimension
     /// The label for a place that may have no record at all: "being checked" for none, else <see cref="Text"/>.
     public static string TextOrBeingChecked(InstalledLicence? l, DateTime todayUtc) => l is null ? BeingChecked : Text(l, todayUtc);
 
-    public static LicenceUsage Usage(InstalledLicence? l, DateTime todayUtc, long? devices)
+    public static LicenceUsage Usage(InstalledLicence? l, DateTime todayUtc, long? devices, string? notCountedReason = null)
     {
         // nothing on record: said as that (neutral, no banner) -- the dimension is not worked out from nothing
         if (l is null) return new(BeingChecked, BeingChecked, null, devices, null, LicenceUsage.None, BeingCheckedDetail);
         var dim = Of(l, todayUtc);
         var text = Text(l, todayUtc);
         var cap = DeviceCap(l, todayUtc);
-        if (cap is not { } c || devices is not { } n) return new(dim, text, cap, devices, null, LicenceUsage.None, "");
-        var pct = c == 0 ? (n > 0 ? double.PositiveInfinity : 0) : (double)n / c;
+        if (cap is not { } c) return new(dim, text, cap, devices, null, LicenceUsage.None, "");
         var covers = "Your Pro Business licence covers " + Fmt.Int(c) + " device" + (c == 1 ? "" : "s");
+        // #1736: no complete published state yet -- said, never warned about, never shown as 0
+        if (devices is not { } n) return new(dim, text, c, null, null, LicenceUsage.None, covers + ". " + (notCountedReason == DefenderNotRead ? DefenderNotReadText : NotCountedYet));
+        var pct = c == 0 ? (n > 0 ? double.PositiveInfinity : 0) : (double)n / c;
         var goesOn = " Nothing is stopped or switched off: every collection and every run goes on.";
         var how = " Ask Invardia for a higher limit or Pro Enterprise." + InstalledLicence.LicenceRoute;
         if (n > c)
@@ -89,6 +91,13 @@ public static class LicenceDimension
         return new(dim, text, c, n, pct, LicenceUsage.Ok, covers + "; " + Managed(n) + " " + (n == 1 ? "is" : "are") + " in use (" + Percent(pct) + ").");
     }
 
+    /// #1736: what stands where the number would, until the first complete run is shown.
+    public const string NotCountedYet = "The managed devices are not counted yet: the number comes with the first complete run.";
+
+    /// The Reason sidata.vLicensedDeviceCount gives when the shown run holds onboarded devices and no complete Defender read of 8 days.
+    public const string DefenderNotRead = "defender-not-read";
+    public const string DefenderNotReadText = "The managed devices are not counted yet: Defender could not be read (no complete answer in the last 8 days). The number comes back with the first complete run that reads it.";
+
     /// #1652: which devices a licence counts, in plain words (the Licence card says it under the device use).
     public const string WhatCounts = "A device counts when Defender for Endpoint, Intune or Microsoft Entra (joined or hybrid joined) manages it and it was seen in the last 30 days. Devices Defender only discovered on the network, IoT and network devices, and printers never count.";
 
@@ -97,7 +106,7 @@ public static class LicenceDimension
     private static string Percent(double p) => Fmt.Num(Math.Floor(p * 100), 0) + " %";
 }
 
-/// <param name="State">none (no limit) | ok | near (from 90 %) | over (above the limit) | alarm (above the limit + 10 %)</param>
+/// <param name="State">none (no limit, or the devices are not counted yet) | ok | near (from 90 %) | over (above the limit) | alarm (above the limit + 10 %)</param>
 public sealed record LicenceUsage(string Dimension, string DimensionText, int? Cap, long? Devices, double? Share, string State, string Message)
 {
     public const string None = "none", Ok = "ok", Near = "near", Over = "over", Alarm = "alarm";
@@ -109,10 +118,10 @@ public sealed record LicenceUsage(string Dimension, string DimensionText, int? C
 /// <summary>
 /// The licence's dimension and the devices SecurityInsight sees, for the header, the banner, Get Started and the Licence
 /// card. #1652 (owner 2026-12-09: "Only managed devices: onboarded to Defender or managed by Intune/Entra, seen in the last 30
-/// days"): the devices are the rows of sidata.vLicensedDevice -- THE ONE RULE, made by sql/si-data-schema.sql and counted the
+/// days"): the devices are sidata.vLicensedDeviceCount -- THE ONE RULE, made by sql/si-data-schema.sql and read the
 /// same way by the heartbeat's devices key and the endpoint run's licence line (Get-SIDeviceCountSql, a test holds the two
-/// texts equal). Counted only for a Business licence with a device limit; no view (before the update's schema) = no count,
-/// never another rule. The view reads the published copy itself, so the statement names no table the published-copy rewrite
+/// texts equal). Counted only for a Business licence with a device limit; no row (no complete published state yet, or
+/// no view: before the update's schema) = no count, never 0 and never another rule. The view reads the published copy itself, so the statement names no table the published-copy rewrite
 /// changes. Kept for five minutes (the licence is verified nightly, the CIs change with a data sync). Never fails a page:
 /// what cannot be read is no usage.
 /// </summary>
@@ -125,7 +134,7 @@ public interface ILicenceUsageSource
 public sealed class LicenceUsageReader(InstalledLicenceReader licence, ISqlExecutor sql, IMemoryCache cache, ILogger<LicenceUsageReader> log) : ILicenceUsageSource
 {
     public const string DevicesSql = """
-IF OBJECT_ID(N'sidata.vLicensedDevice') IS NOT NULL SELECT COUNT_BIG(*) AS Devices FROM sidata.vLicensedDevice;
+IF OBJECT_ID(N'sidata.vLicensedDeviceCount') IS NOT NULL SELECT Devices, Reason FROM sidata.vLicensedDeviceCount;
 """;
     private const string Key = "si-licence-usage";
 
@@ -134,15 +143,23 @@ IF OBJECT_ID(N'sidata.vLicensedDevice') IS NOT NULL SELECT COUNT_BIG(*) AS Devic
         if (cache.TryGetValue(Key, out LicenceUsage? hit) && hit is not null) return hit;
         InstalledLicence? l = null;
         long? devices = null;
+        string? why = null;
+        var failed = false;
         try
         {
             l = await licence.ReadAsync(ct);
             if (LicenceDimension.DeviceCap(l, DateTime.UtcNow) is not null)
-                devices = (await sql.QueryAsync(DevicesSql, new Dictionary<string, object?>(), ct)).FirstOrDefault()?.Long("Devices");
+            {
+                var row = (await sql.QueryAsync(DevicesSql, new Dictionary<string, object?>(), ct)).FirstOrDefault();
+                devices = row?.Long("Devices");
+                why = row?.Str("Reason");
+            }
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception ex) { log.LogDebug(ex, "the licence usage could not be read"); }
-        var u = LicenceDimension.Usage(l, DateTime.UtcNow, devices);
+        catch (Exception ex) { failed = true; log.LogDebug(ex, "the licence usage could not be read"); }
+        var u = LicenceDimension.Usage(l, DateTime.UtcNow, devices, why);
+        // a count that could not be READ is not "not counted yet": nothing is said
+        if (failed && l is not null) u = u with { Message = "" };
         // "being checked" (nothing on record, or the read failed) is asked again soon: it turns into the licence by itself
         cache.Set(Key, u, l is null ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(5));
         return u;

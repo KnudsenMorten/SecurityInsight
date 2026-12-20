@@ -4,10 +4,10 @@
 
     A Pro Business licence carries a signed `limits` object -- SecurityInsight reads `devices` (e.g. 250). The endpoint
     collection checks the devices the licence counts against it. #1652 (owner 2026-12-09: "Only managed devices: onboarded to
-    Defender or managed by Intune/Entra, seen in the last 30 days"): the count is THE ONE RULE's -- sidata.vLicensedDevice in
+    Defender or managed by Intune/Entra, seen in the last 30 days"): the count is THE ONE RULE's -- sidata.vLicensedDeviceCount in
     the Pro database, read by Get-SIDeviceCount (SI-TelemetryCounts.ps1), the same number the web app's banner shows and the
-    heartbeat's devices key carries; never the run's own discovered assets. No count (no database, no view yet) = nothing
-    said. A limit is a WARNING, never a stop (#448): every device is
+    heartbeat's devices key carries; never the run's own discovered assets. No count (no database, no view, no
+    complete published state yet, Defender could not be read) = nothing said. A limit is a WARNING, never a stop (#448): every device is
     collected, nothing is left out, no run is failed. From 90 % of the limit the run says so; above the limit it says how
     many devices are above it; above the limit + 10 % it is the alarm (the same thresholds as the web app's banner,
     pro-management LicenceDimension.Usage). Pro Enterprise (no limits), Community and an unlicensed install: nothing.
@@ -63,8 +63,8 @@ function Invoke-SILicenceLimitCheck {
     <#
         After the endpoint collection's discovery: count the devices against a Pro Business licence. NEVER throws, never
         stops or shortens the run. Returns the state (Get-SILicenceLimitState) or $null when there is nothing to check.
-        #1652: the count is THE ONE RULE's (-CountDevices, default Get-SIDeviceCount: sidata.vLicensedDevice); $null (no
-        database, no view yet) = nothing checked, nothing said. -DeviceCount gives the number directly (tests).
+        #1652: the count is THE ONE RULE's (-CountDevices, default Get-SIDeviceCount: sidata.vLicensedDeviceCount); $null (no
+        database, no view, no complete published state yet) = nothing checked, nothing said. -DeviceCount gives the number directly (tests).
         -License / -Log are seams for tests; by default the install's licence (Get-SILicense) and Write-Warning / Write-Host.
     #>
     param([Parameter(Mandatory)][string]$Engine, [long]$DeviceCount = -1, $License, [scriptblock]$Log, [scriptblock]$CountDevices)

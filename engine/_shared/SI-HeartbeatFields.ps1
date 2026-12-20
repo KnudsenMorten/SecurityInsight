@@ -483,6 +483,10 @@ $script:SIHeartbeatFields = @{
                           FiguresFromEarlierCollection = 'si-data-1402'
                           # 2026-10-23: an update has waited more than 24 hours for a pipeline run to end (warning only)
                           UpdateWaitsLong = 'si-upd-0806'
+                          # #1728: the run an update waited for ended more than 30 minutes ago and the update has not started
+                          UpdateWaitsRunEnded = 'si-upd-0826'
+                          # #1735: the daily copy of the settings has not succeeded for more than 48 hours
+                          ConfigBackupOld = 'si-data-1408'
                           # 2026-10-25: a scheduled collection waited for or skipped a pipeline run (information only)
                           CollectionHeld = 'si-flow-1202'
                           # 2026-10-26: the run going on, or one of its steps, has run much longer than usual here (warning only)
@@ -662,6 +666,10 @@ $script:SIHeartbeatFields = @{
     UpdateSignalHours = 24
     # 2026-10-23: an update that waits for a pipeline run longer than this is a warning (it never cancels and never blocks)
     UpdateWaitsWarnHours = 24
+    # #1728: ... and one that has still not started this long after the run it waited for ENDED is a warning of its own
+    UpdateWaitsEndedMinutes = 30
+    # #1735: the newest copy of the settings the daily job took is older than this
+    ConfigBackupMaxHours = 48
     # 2026-10-25: a scheduled collection held back by a pipeline run is said for this long after it (cfg.InstallState 'CollectionHeld')
     CollectionHeldHours = 24
     # #1096: the verification job's pipeline check (cfg.InstallState 'OutsidePipeline') is said while it is at most this old
@@ -1495,6 +1503,8 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
 -- WEBAPP-ONDEMAND-1 v3 point 9: the Support app's sizing record (Sizing.webAppAlwaysOnSource 'support' when it set the tag)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'SizingSupport';
+-- #1735 item 9: from 3.1.107 the backup job reports its own last good copy (heartbeat Backup field, Invardia live 2026-12-19).
+-- 3.1.106 reads no backup age here: the engine role may not read the backup table, and this release adds no database right
 -- #1639: the customer CA layer as the updater read it (TrustLayer: the heartbeat's block and si-trust-1801..1804)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'TrustLayer';
@@ -3146,7 +3156,10 @@ function Get-SIHeartbeatUpdate {
                     { $_ -in @('refused', 'error', 'unauthorized', 'forbidden', 'notfound', 'invalid') } { 'failed' }
                     default { $null }
                 }
-                if ($err -and $v.lastUpdaterResult -ne 'failed') { $v.lastUpdaterResult = 'failed' }
+                # #1735: the release IS installed and only a later step of its update did not finish (code.unfinished): not a failed
+                # update -- the reason goes beside it (Get-SIHeartbeatUpdateReason)
+                $unfinished = $v.lastUpdaterResult -eq 'succeeded' -and $code.PSObject.Properties['unfinished'] -and "$($code.unfinished)".Trim()
+                if ($err -and $v.lastUpdaterResult -ne 'failed' -and -not $unfinished) { $v.lastUpdaterResult = 'failed' }
             } elseif ($err) { $v.lastUpdaterResult = 'failed' }
             # FLEET-STATUS-1 (Invardia 2026-11-27): an update is being installed NOW (the updater's mark, written BEFORE its
             # roll swaps the jobs) -- the result is not known yet: lastUpdaterResult null (Invardia's contract has no "in
@@ -3410,6 +3423,63 @@ function Add-SIHeartbeatUpdateRevisions {
     foreach ($pp in @($Update.PSObject.Properties)) { if ($pp.Name -ne $script:SIHeartbeatFields.UpdateRevisionsField) { $o[$pp.Name] = $pp.Value } }
     $o[$script:SIHeartbeatFields.UpdateRevisionsField] = $Revisions
     [pscustomobject]$o
+}
+
+function Get-SIHeartbeatUpdateWait {
+    <#
+        PURE. #1728: the update that waits for a pipeline run, from the updater's own record (cfg.InstallState 'UpdateState' waits) and
+        the run records. $null = no update waits (or it is being installed now). @{ Since; RunId; EndedUtc; Going; Overdue }:
+          Going    a run is going now (RunId = that run): the update waits as it should;
+          EndedUtc when the newest run that ended since the update began to wait ended (RunId = that run);
+          Overdue  the update waited for a run, none is going, and that end is more than UpdateWaitsEndedMinutes ago -- counted from
+                   the END of the run, never from when the wait began. A hand-over within a few minutes is never overdue.
+    #>
+    param([AllowNull()][object[]]$Rows, [Parameter(Mandatory)][datetime]$NowUtc)
+    $row = @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'UpdateState' })[0]
+    $o = $null; if ($row) { try { $o = [string](Get-SIHeartbeatRowValue $row 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { $o = $null } }
+    if (-not $o -or -not $o.PSObject.Properties['waits'] -or -not $o.waits -or -not $o.waits.PSObject.Properties['since']) { return $null }
+    if ($o.PSObject.Properties['updating'] -and $o.updating) { return $null }
+    $since = ConvertTo-SIHeartbeatTime $o.waits.since
+    if ($null -eq $since) { return $null }
+    $kind = if ($o.waits.PSObject.Properties['kind']) { "$($o.waits.kind)" } else { '' }
+    $w = [pscustomobject]@{ Since = $since; RunId = ''; EndedUtc = $null; Going = $false; Overdue = $false }
+    $runs = @(Get-SIHeartbeatRowsOf $Rows 'run')
+    $going = @($runs | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'S') -in @('Running', 'Starting') -and $null -eq (Test-SIHeartbeatRunKilled -State ([string](Get-SIHeartbeatRowValue $_ 'S')) -BeatUtc (Get-SIHeartbeatRowValue $_ 'T3') -NowUtc $NowUtc) })
+    if ($going.Count) { $w.Going = $true; $w.RunId = [string](Get-SIHeartbeatRowValue $going[0] 'Name'); return $w }
+    $ended = @($runs | Where-Object { $e = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $_ 'T2'); $null -ne $e -and $e -ge $since } | Sort-Object { ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $_ 'T2') } -Descending)
+    if ($ended.Count) {
+        $w.RunId = [string](Get-SIHeartbeatRowValue $ended[0] 'Name'); $w.EndedUtc = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $ended[0] 'T2')
+        $w.Overdue = $kind -ne 'store' -and ($NowUtc.ToUniversalTime() - $w.EndedUtc).TotalMinutes -gt [double]$script:SIHeartbeatFields.UpdateWaitsEndedMinutes
+    }
+    $w
+}
+
+function Get-SIHeartbeatUpdateReason {
+    <#
+        PURE. #1728 / #1735: why the last update is not simply done, in plain words for Update.lastResultReason (at most 200
+        characters), '' = nothing to say: it waits (since when, for which run; that run has ended and the update has not started),
+        or the release is installed and a later step did not finish.
+    #>
+    param([AllowNull()][object[]]$Rows, [Parameter(Mandatory)][datetime]$NowUtc)
+    $f = { param($d) ([datetime]$d).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' }
+    $t = ''
+    $w = Get-SIHeartbeatUpdateWait -Rows $Rows -NowUtc $NowUtc
+    if ($w) {
+        $run = if ("$($w.RunId)" -cmatch '^[A-Za-z0-9._:-]{1,64}$') { 'pipeline run ' + $w.RunId } else { 'the pipeline run' }
+        $t = if ($w.Going) { 'the update waits since {0} for {1}' -f (& $f $w.Since), $run }
+             elseif ($w.EndedUtc) { 'the update waits since {0}; {1} ended {2}, the update has not started yet' -f (& $f $w.Since), $run, (& $f $w.EndedUtc) }
+             else { 'the update waits since {0} until no pipeline run is going' -f (& $f $w.Since) }
+    } else {
+        $row = @(Get-SIHeartbeatRowsOf $Rows 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'UpdateState' })[0]
+        $o = $null; if ($row) { try { $o = [string](Get-SIHeartbeatRowValue $row 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { $o = $null } }
+        $u = if ($o -and $o.PSObject.Properties['code'] -and $o.code -and $o.code.PSObject.Properties['unfinished']) { "$($o.code.unfinished)".Trim() } else { '' }
+        # ('+unchecked': that run never checked that only the new version answers -- said, never left to look fine)
+        if ($u -cmatch '^([a-z][a-z0-9-]{0,31})(\+unchecked)?$') {
+            $t = if ($Matches[2]) { 'the release is installed; the step {0} did not finish; it was not checked that only the new version answers -- the next update run checks it' -f $Matches[1] }
+                 else { 'the release is installed; the step {0} did not finish and is tried again by the next update' -f $Matches[1] }
+        }
+    }
+    if ($t.Length -gt 200) { $t.Substring(0, 197) + '...' } else { $t }
 }
 
 function Get-SIHeartbeatUpdateHold {
@@ -3807,6 +3877,11 @@ function Get-SIHeartbeatWarnings {
                         retries it on its next run); since = when that release first became pending
           si-upd-0806   2026-10-23: an update has waited more than 24 hours for a pipeline run to end (cfg.InstallState
                         'UpdateState' waits.since, the updater's run gate) -- a warning only; since = when it began to wait
+          si-upd-0826   #1728: the run an update waited for ended more than 30 minutes ago, no other run is going, and the update has
+                        still not started (Get-SIHeartbeatUpdateWait) -- a warning only; since = when that run ended
+          si-data-1408  #1735: the daily job caj-si-config-backup is there on its timer and its newest copy of the settings is older
+                        than 48 hours (cfg.ConfigBackup, TriggerKind scheduled); since = that copy's time, or when the job was last
+                        changed when it never took one. Never from an install without the job
           si-flow-1202  2026-10-25: a scheduled collection found a pipeline run going and skipped or waited (cfg.InstallState
                         'CollectionHeld' atUtc within 24 hours, engine/_shared/SI-CollectionRunGate.ps1) -- information only;
                         since = that collection's time
@@ -3978,6 +4053,20 @@ function Get-SIHeartbeatWarnings {
     if ($uo -and $uo.PSObject.Properties['waits'] -and $uo.waits -and $uo.waits.PSObject.Properties['since']) {
         $ws = ConvertTo-SIHeartbeatTime $uo.waits.since
         if ($null -ne $ws -and ($NowUtc - $ws).TotalHours -gt [double]$c.UpdateWaitsWarnHours) { & $add $c.WarningCodes.UpdateWaitsLong $ws }
+    }
+    # #1728: ... or the run it waited for has ended and the update has still not started
+    try { $uw = Get-SIHeartbeatUpdateWait -Rows $Rows -NowUtc $NowUtc; if ($uw -and $uw.Overdue) { & $add $c.WarningCodes.UpdateWaitsRunEnded $uw.EndedUtc } } catch { }
+    # (#1735: the heartbeat field Backup carries the same once it is live at Invardia; its ticket comes from there, not from this code)
+    # #1735 item 9: from 3.1.107 the backup job reports its own last good copy (heartbeat Backup field, Invardia live 2026-12-19).
+    # In 3.1.106 the heartbeat's read sends no 'ConfigBackupLast' row (no new database right), so si-data-1408 is not sent; the
+    # check below stays for the rows a later release sends.
+    # #1735: the daily copy of the settings -- only where the job is there on its timer, and only when its copies could be read
+    $bj = @(@($ArmJobs) | Where-Object { $_ -and [string]$_.Key -eq 'config-backup' -and [string]$_.Trigger -eq 'Schedule' })[0]
+    $br = & $stateRow 'ConfigBackupLast'
+    if ($bj -and $br) {
+        $last = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $br 'T1')
+        if ($null -eq $last) { $last = ConvertTo-SIHeartbeatTime $bj.Modified }
+        if ($null -ne $last -and ($NowUtc - $last).TotalHours -gt [double]$c.ConfigBackupMaxHours) { & $add $c.WarningCodes.ConfigBackupOld $last }
     }
     # 2026-10-25: a scheduled collection held back by a pipeline run (skipped / waiting / waited / limit) in the last 24 hours
     $ch = & $stateRow 'CollectionHeld'; $cho = & $json $ch
@@ -5382,16 +5471,26 @@ function New-SIHeartbeatFields {
                         }
                     } catch { $problems.Add(('the revisions could not be read ({0}) -- Update goes without them' -f $_.Exception.Message)) }
                 }
+                # #1728 / #1735: why the update is not done (it waits, or a later step did not finish) -- in Update.lastResultReason, unless
+                # a hold or a switched-off update says why there (below)
+                $updWhy = ''
+                if ($null -ne $uv -and $c.UpdateSendHold -and $null -ne $CfgRows) { try { $updWhy = Get-SIHeartbeatUpdateReason -Rows @($CfgRows) -NowUtc $NowUtc } catch { $problems.Add(('why the update is not done could not be told ({0}) -- Update goes without it' -f $_.Exception.Message)) } }
                 # #1722: are the updates held here, and by what (the LAST keys) -- from the two reads already made, in its own try
                 if ($null -ne $uv -and $c.UpdateSendHold -and $null -ne $CfgRows -and $null -ne $armJobs) {
                     try {
                         $hd = Get-SIHeartbeatUpdateHold -Rows @($CfgRows) -Updater @($armJobs | Where-Object { $_.Key -eq 'updater' })[0]
                         if ($null -ne $hd) {
+                            if ($hd.PSObject.Properties['lastResultReason']) { $updWhy = '' }
                             $uh = [ordered]@{}; foreach ($pp in @($uv.PSObject.Properties) + @($hd.PSObject.Properties)) { $uh[$pp.Name] = $pp.Value }; $uh = [pscustomobject]$uh
                             $why = Test-SIHeartbeatField -Name 'Update' -Value $uh
                             if (-not $why) { $uv = $uh } else { $problems.Add(('whether the updates are held was left out: {0}' -f $why)) }
                         }
                     } catch { $problems.Add(('whether the updates are held could not be told ({0}) -- Update goes without it' -f $_.Exception.Message)) }
+                }
+                if ($updWhy) {
+                    $ux = [ordered]@{}; foreach ($pp in @($uv.PSObject.Properties)) { $ux[$pp.Name] = $pp.Value }; $ux['lastResultReason'] = $updWhy; $ux = [pscustomobject]$ux
+                    $why = Test-SIHeartbeatField -Name 'Update' -Value $ux
+                    if (-not $why) { $uv = $ux } else { $problems.Add(('why the update is not done was left out: {0}' -f $why)) }
                 }
                 $uv }
             Mail     = {

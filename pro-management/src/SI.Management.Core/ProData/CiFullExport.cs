@@ -96,10 +96,12 @@ SELECT d.Owner, d.CiId, d.Name, d.DocJson FROM d;
 
     /// The linked objects of the CIs asked for (keys = CI ids): one row per CI and linked object, by key (CX_CiLink). The
     /// name is the source record's own (sidata.CiRecord, whose key is "provider:native id" -- a seek on its primary key);
-    /// a database without the records leaves it empty.
+    /// a database without the records leaves it empty. Last seen is the record's too (#1736: the link's own date is the date
+    /// the CI was last rewritten).
     public static string Links(CiExportSchema s) => "WITH " + Ids + $"""
 
-SELECT i.Owner, l.Provider, l.RecordType, l.NativeId, CONVERT(int, l.IsPrimary) AS IsPrimary, l.State, l.LastSeen,
+SELECT i.Owner, l.Provider, l.RecordType, l.NativeId, CONVERT(int, l.IsPrimary) AS IsPrimary, l.State,
+       {(s.Records ? "COALESCE(r.SourceLastSeen, l.LastSeen)" : "l.LastSeen")} AS LastSeen,
        {(s.Records ? "r.Name" : "CAST(NULL AS nvarchar(400))")} AS Name
 FROM ids AS i
 JOIN sidata.CiLink AS l ON l.CiId = i.Owner{(s.Records ? "\nLEFT JOIN sidata.CiRecord AS r ON r.RecordKey = l.Provider + N':' + l.NativeId" : "")}

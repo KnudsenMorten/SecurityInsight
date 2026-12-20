@@ -333,7 +333,7 @@ function New-SIDataOutItemCursor {
         and never kept for another output.
           -Invoke   the data database (mode 'reader' | 'scalar' | 'nonquery'), the grain read in key pages
           -Items    an item list already in hand (tests; the CI build) -- handed out in pages of -PageSize
-          -Disabled SI_DisabledAssets_Connectors: @{ Cis; Include }, $null = keep all -- a disabled account's items are left
+          -Disabled SI_DisabledAssets_Connectors: @{ Cis; Include; Set (the CIs as a set, built once: New-SIDataOutDisabled) }, $null = keep all -- a disabled account's items are left
                     out of the page, their keys handed on as Frozen (what was sent for them stays as it was)
           -Stage    the summary grain: the data database's staging of the summary (Test-SIDataOutStageReady), so only one page
                     of findings and one page of groups is held; $null = the groups are built in memory (a database without
@@ -350,6 +350,7 @@ function New-SIDataOutItemCursor {
           [scriptblock]$Source, [hashtable]$SourceState)
     if ($PageSize -lt 1) { $PageSize = 5000 }
     $c = @{ Grain = $Grain; Invoke = $Invoke; Disabled = $Disabled; PageSize = $PageSize; Phase = 'start'; Rows = 0L; Stage = $Stage
+            ByList = 0L; ByFlag = 0L   # #1729 the items left out as disabled: because a source record of their CI says so, or the item itself
             After = ''; AfterId = 0L; AfterOwner = ''; AfterKey = ''; HasState = $null; Items = $null; At = 0; Inner = $null; Groups = $null; StageId = ''; Seq = 0L; AfterSeq = 0L
             Generator = $Generator; Total = $Total; Source = $Source; SourceState = $SourceState }
     if ($Generator) { $c.Phase = 'gen' }
@@ -364,8 +365,10 @@ function Select-SIDataOutCursorPage {
     param([Parameter(Mandatory)][hashtable]$Cursor, [AllowEmptyCollection()][object[]]$Items = @(), [string]$Grain)
     if (-not $Grain) { $Grain = $Cursor.Grain }
     if ($null -ne $Cursor.Disabled -and $Grain -ne 'finding_summary') {
-        $sel = Select-SIDataOutEnabledItems -Grain $Grain -Items @($Items) -DisabledCis @($Cursor.Disabled.Cis) -Include ([bool]$Cursor.Disabled.Include)
-        return @{ Items = @($sel.Kept); Frozen = [string[]]@($sel.FrozenKeys) }
+        $dset = $null; if ($Cursor.Disabled.PSObject.Properties['Set']) { $dset = $Cursor.Disabled.Set }
+        $sel = Select-SIDataOutEnabledItems -Grain $Grain -Items @($Items) -DisabledCis $(if ($null -eq $dset) { [string[]]@($Cursor.Disabled.Cis) } else { [string[]]@() }) -DisabledSet $dset -Include ([bool]$Cursor.Disabled.Include)
+        $Cursor.ByList += [long]@($sel.ListKeys).Count; $Cursor.ByFlag += [long]($sel.Count - @($sel.ListKeys).Count)
+        return @{ Items = @($sel.Kept); Frozen = [string[]]@($sel.FrozenKeys); FrozenByList = [string[]]@($sel.ListKeys) }
     }
     @{ Items = @($Items); Frozen = [string[]]@() }
 }
@@ -492,7 +495,7 @@ function Get-SIDataOutNextPage {
                         else { Add-SIDataOutSummaryItems -Groups $c.Groups -Items @($pg.Items) }
                         $pg = $null
                     }
-                    $c.Rows = $inner.Rows
+                    $c.Rows = $inner.Rows; $c.ByList = $inner.ByList; $c.ByFlag = $inner.ByFlag
                     if ($c.Stage) { [void](& $c.Stage (Get-SIDataOutSummaryGroupSql) @{ StageId = $c.StageId } 'nonquery') }
                 } catch {
                     if ($c.Stage) { Clear-SIDataOutSummaryStage -Cursor $c }
@@ -1448,12 +1451,45 @@ function ConvertFrom-SIDataOutSummaryGroups {
 }
 
 function Get-SIDataOutDisabledCiSql {
-    <# The CIs whose account a provider record says is disabled in its own directory (records are kept every run, so current). #>
+    <#
+        The CIs whose account a provider record says is disabled in its own directory, and Itself = 1 when the CI's own document
+        says so too. Only records the CI build still counts as current (collected within @LookbackDays, the build's own
+        look-back): a record a source stopped giving -- a deleted duplicate that was disabled -- never keeps a CI left out.
+    #>
     @'
-IF OBJECT_ID('sidata.CiRecord') IS NULL SELECT CAST(NULL AS NVARCHAR(64)) AS CiId WHERE 1 = 0;
-ELSE SELECT DISTINCT r.CiId FROM sidata.CiRecord AS r
-WHERE r.CiId IS NOT NULL AND r.Provider IN (N'entra', N'ad', N'eg', N'mdi') AND LOWER(JSON_VALUE(r.DocJson, '$.si_account_enabled')) = N'false';
+IF OBJECT_ID('sidata.CiRecord') IS NULL OR OBJECT_ID('sidata.Ci') IS NULL SELECT CAST(NULL AS NVARCHAR(64)) AS CiId, CAST(NULL AS INT) AS Itself WHERE 1 = 0;
+ELSE SELECT d.CiId, CASE WHEN LOWER(JSON_VALUE(c.DocJson, '$.si_account_enabled')) = N'false' THEN 1 ELSE 0 END AS Itself
+FROM (SELECT DISTINCT r.CiId FROM sidata.CiRecord AS r
+      WHERE r.CiId IS NOT NULL AND r.Provider IN (N'entra', N'ad', N'eg', N'mdi') AND r.CollectionTime >= DATEADD(day, -CONVERT(int, @LookbackDays), SYSUTCDATETIME())
+        AND LOWER(JSON_VALUE(r.DocJson, '$.si_account_enabled')) = N'false') AS d
+LEFT JOIN sidata.Ci AS c ON c.CiId = d.CiId;
 '@
+}
+
+function Read-SIDataOutDisabledCis {
+    <#
+        Get-SIDataOutDisabledCiSql through the data database's seam: @{ Cis (string[]); Itself (how many of them say so in their own
+        document) }. The look-back is the CI build's (SI_ActiveStaleDays, default 30). THROWS when it cannot be read: the caller
+        decides -- never "nobody is disabled".
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    $days = 30; $x = 0; if ([int]::TryParse([string](Get-Variable -Name SI_ActiveStaleDays -Scope Global -ValueOnly -ErrorAction SilentlyContinue), [ref]$x) -and $x -gt 0) { $days = $x }
+    # the seam answers its rows as ONE array object: unrolled first (#1729 -- until 3.1.105 this list was always empty)
+    $rows = @(& $Invoke (Get-SIDataOutDisabledCiSql) @{ LookbackDays = [string]$days } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+    $cis = New-Object System.Collections.Generic.List[string]; $self = 0
+    foreach ($r in $rows) {
+        $id = [string](Get-SIItemValue $r 'CiId'); if (-not $id) { continue }
+        $cis.Add($id); if ([string](Get-SIItemValue $r 'Itself') -eq '1') { $self++ }
+    }
+    [pscustomobject]@{ Cis = [string[]]$cis.ToArray(); Itself = $self }
+}
+
+function New-SIDataOutDisabled {
+    <# PURE. The SI_DisabledAssets_Connectors decision the cursors carry: the CIs, and the same as a set -- built once, not per page. #>
+    param([AllowEmptyCollection()][string[]]$Cis = @())
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($c in @($Cis)) { if ($c) { [void]$set.Add([string]$c) } }
+    [pscustomobject]@{ Cis = [string[]]@($Cis); Include = $false; Set = $set }
 }
 
 function Select-SIDataOutEnabledItems {
@@ -1462,22 +1498,51 @@ function Select-SIDataOutEnabledItems {
                -DisabledCis, or the item itself says si_account_enabled = false) is left out of what is sent, and its key
                is returned in FrozenKeys -- the writer keeps what it sent before for it (never "no longer sent").
                -Include (the setting on, or collection off) keeps everything. A summary is made from kept findings only.
-    .OUTPUTS   @{ Kept; FrozenKeys (string[]); Count }
+               -DisabledSet: the CIs as a set (New-SIDataOutDisabled), instead of -DisabledCis.
+    .OUTPUTS   @{ Kept; FrozenKeys (string[]); Count; ListKeys (those left out only because of their CI, not by what they say themselves) }
     #>
-    param([Parameter(Mandatory)][string]$Grain, [AllowEmptyCollection()][object[]]$Items = @(), [AllowEmptyCollection()][string[]]$DisabledCis = @(), [bool]$Include = $false)
-    if ($Include -or $Grain -eq 'finding_summary') { return [pscustomobject]@{ Kept = @($Items); FrozenKeys = [string[]]@(); Count = 0 } }
-    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($c in @($DisabledCis)) { if ($c) { [void]$set.Add([string]$c) } }
+    param([Parameter(Mandatory)][string]$Grain, [AllowEmptyCollection()][object[]]$Items = @(), [AllowEmptyCollection()][string[]]$DisabledCis = @(), [bool]$Include = $false, $DisabledSet)
+    if ($Include -or $Grain -eq 'finding_summary') { return [pscustomobject]@{ Kept = @($Items); FrozenKeys = [string[]]@(); Count = 0; ListKeys = [string[]]@() } }
+    $set = $DisabledSet; if ($null -eq $set) { $set = (New-SIDataOutDisabled -Cis $DisabledCis).Set }
     $kept = New-Object System.Collections.Generic.List[object]; $frozen = New-Object System.Collections.Generic.List[string]
+    $listed = New-Object System.Collections.Generic.List[string]
     foreach ($it in @($Items)) {
         if ($null -eq $it) { continue }
         $ci = [string](Get-SIItemValue $it 'si_ci_id')
-        if (($ci -and $set.Contains($ci)) -or (Test-SIAssetDisabled -Asset $it)) { $frozen.Add((Get-SIDataOutItemKey -Grain $Grain -Item $it)) } else { $kept.Add($it) }
+        $byCi = ($ci -and $set.Contains($ci)); $itself = (Test-SIAssetDisabled -Asset $it)
+        if (-not $byCi -and -not $itself) { $kept.Add($it); continue }
+        $fk = Get-SIDataOutItemKey -Grain $Grain -Item $it
+        $frozen.Add($fk); if (-not $itself) { $listed.Add($fk) }
     }
-    [pscustomobject]@{ Kept = $kept.ToArray(); FrozenKeys = $frozen.ToArray(); Count = $frozen.Count }
+    [pscustomobject]@{ Kept = $kept.ToArray(); FrozenKeys = $frozen.ToArray(); Count = $frozen.Count; ListKeys = $listed.ToArray() }
+}
+
+function Format-SIDataOutByListLine {
+    <# PURE. The line of one output about the rows left out only because a source record of their CI says the account or device is
+       disabled (the rows do not say so themselves); '' when there is none. #>
+    param([long]$ByList, [long]$NewlyHeld, [long]$KeptBefore, [switch]$Contract)
+    if ($ByList -le 0) { return '' }
+    $t = 'disabled accounts: {0} row(s) read are left out only because a source record of their CI says the account or device is disabled (the rows do not say so themselves)' -f $ByList
+    if ($Contract) { $t += '; {0} of them are in ServiceNow and held for the first time in this run' -f $NewlyHeld } elseif ($KeptBefore -gt 0) { $t += '; {0} row(s) of disabled accounts sent before get no more changes' -f $KeptBefore }
+    $t + ' -- what was sent before stays as it is: nothing is closed, resolved or deleted because of this'
+}
+
+function Format-SIDataOutDisabledCiLine {
+    <#
+        PURE. The step's line about the disabled CIs: @{ Level; Text }, $null when there is none. A WARN when the CIs only a source
+        record names are more than those that say so themselves (and at least 20): a stale or duplicate directory record may
+        then keep devices in use out of what is sent -- someone should look.
+    #>
+    param([int]$Total, [int]$Itself)
+    if ($Total -le 0) { return $null }
+    $only = [Math]::Max(0, $Total - $Itself)
+    $t = 'data out  : {0} CI(s) are disabled in a directory: {1} say so themselves, {2} only through one of their source records' -f $Total, $Itself, $only
+    if ($only -ge 20 -and $only -gt $Itself) { return [pscustomobject]@{ Level = 'WARN'; Text = ($t + ' -- that is many: a duplicate or old directory record that is disabled also leaves a device in use out. Check some of them; nothing is closed, resolved or deleted because of this, the records are kept as they are') } }
+    [pscustomobject]@{ Level = 'INFO'; Text = $t }
 }
 
 function Read-SIDataOutItems {
+
     <#
         The items of one grain from the database, WHOLE (-Invoke: the data database, mode 'reader' | 'scalar') -- the pages
         of Read-SIDataOutItemPages collected, for a caller that needs the set at once. The data-out step never does: it hands
@@ -2713,6 +2778,7 @@ function Invoke-SIDataOutContractGonePage {
     $keys = [string[]]@($rs | ForEach-Object { [string]$_['ItemKey'] })
     $seen = Find-SIDataOutKeys -Set $W.Seen -Keys $keys
     $frz = Find-SIDataOutKeys -Set $W.FrozenSet -Keys $keys
+    $frzL = $null; if ($W.ContainsKey('FrozenByList') -and $W.FrozenByList.Count) { $frzL = Find-SIDataOutKeys -Set $W.FrozenByList -Keys $keys }
     $car = Find-SIDataOutKeys -Set $W.CarrySet -Keys $keys
     $rows = New-Object System.Collections.Generic.List[object]; $state = New-Object System.Collections.Generic.List[object]; $gone = New-Object System.Collections.Generic.List[string]
     $chs = New-Object System.Collections.Generic.List[object]; $counts = New-SIDataOutActionCounts
@@ -2752,6 +2818,8 @@ function Invoke-SIDataOutContractGonePage {
             if (($meta.Base -eq 'none' -and $now -eq 'gone') -or (-not $isCi -and $meta.Class -eq 'gone' -and $meta.Delivered)) { $gone.Add($k) }
             continue
         }
+        # held now, and not by the last complete batch: said once, in the output's line
+        if ($now -eq 'held' -and $null -ne $frzL -and $frzL.Contains($k) -and -not ($meta.Delivered -and [string]$r['RowJson'] -match '"__a":"held"')) { $W.NewlyHeld = [long]$W.NewlyHeld + 1 }
         $row = ConvertTo-SIDataOutOrderedRow $meta.Cells
         if ($ciRetire) { if ($row.Contains($script:SIDataOutCiStateColumn)) { $row[$script:SIDataOutCiStateColumn] = 'retired' } }
         $null = Set-SIDataOutEnvelope -Row $row -Output $W.OutputId -Action $dec.Action -BatchId ([string]$W.BatchId) -Reason $reason
@@ -2850,7 +2918,16 @@ function Invoke-SIDataOutSnowContract {
     if ($req.Problem) { & $W.Log 'WARN' ('{0}: {1}' -f $W.Label, $req.Problem) }
     $reqDone = $false
     if ($req.Kind -and $W.Store) {
-        try { $reqDone = [int](@(@(& $W.Store.Invoke (Get-SIDataOutRequestDoneSql) @{ OutputId = $out; Token = $req.Token } 'reader') | Where-Object { $_ -is [System.Collections.IDictionary] } | ForEach-Object { $_['Done'] }) | Select-Object -First 1) -eq 1 } catch { $reqDone = $false }
+        # #1729: the store answers its rows as ONE array object -- unrolled first (until 3.1.105 the answer was never seen, and a
+        # finished request was carried out at every run). Not readable = not carried out THIS run: never everything again on a guess.
+        try {
+            $ra = @(& $W.Store.Invoke (Get-SIDataOutRequestDoneSql) @{ OutputId = $out; Token = $req.Token } 'reader' | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] }) | Select-Object -First 1
+            if ($null -eq $ra) { throw 'the settings database gave no answer' }
+            $reqDone = ([int]$ra['Done'] -eq 1)
+        } catch {
+            $reqDone = $true
+            & $W.Log 'WARN' ('{0}: whether the request {1} ({2}) was carried out already could not be read ({3}) -- it is not carried out this run; the next run asks again' -f $W.Label, $req.Kind, $req.Token, $_.Exception.Message)
+        }
     } elseif ($req.Kind) { & $W.Log 'WARN' ('{0}: the request {1} needs the settings database -- not carried out' -f $W.Label, $req.Kind); $reqDone = $true }
     $W.Resync = ($req.Kind -eq 'resync' -and -not $reqDone)
     $wantTest = ($req.Kind -eq 'test' -and -not $reqDone)
@@ -2978,6 +3055,7 @@ function Invoke-SIDataOutSnowContract {
             if ($null -eq $pgIn) { break }
         }
         Step-SIDataOutProgress -Progress $prog -Phase build -RowsRead (@($pgIn.Items).Count)
+        if ($pgIn.ContainsKey('FrozenByList') -and @($pgIn.FrozenByList).Count -and $W.ContainsKey('FrozenByList')) { $null = Add-SIDataOutKeys -Set $W.FrozenByList -Keys ([string[]]@($pgIn.FrozenByList)) }
         $r = Invoke-SIDataOutContractPage -W $W -Items @($pgIn.Items) -Frozen ([string[]]@($pgIn.Frozen)); $pgIn = $null
         if ($prog -and $null -ne $r) { Step-SIDataOutProgress -Progress $prog -ItemsBuilt (@($r.Rows).Count) }
         if ($null -ne $r) { $nPages++ }
@@ -3002,6 +3080,10 @@ function Invoke-SIDataOutSnowContract {
     # a run in which every row landed)
     $whole = ($sn.BatchState -eq 'complete') -or (-not $sn.StatusTable -and -not $sn.Failed -and -not $sn.Held -and $sn.Errors.Count -eq 0 -and $sn.NotAccepted -eq 0)
     if ($whole -and $W.Store -and -not $W.WhatIf) { foreach ($g2 in $W.ContractGone) { $W.GoneBuf.Add($g2) } }
+    # #1729 a full resync that went through WITHOUT a staging status table has no batch row: the request is recorded as carried out
+    # all the same (the batch id, the mode and the token -- no counts, no end time: nothing reads it as a batch of rows), else
+    # every later run would send everything as new again
+    if ($whole -and $W.Resync -and -not $sn.StatusTable -and -not $sn.Unavailable -and $W.Store -and -not $W.WhatIf) { Write-SIDataOutBatchRecord -Session $sn -State complete }
     # #928: the CI push is THE route into the ServiceNow CMDB -- its result feeds the ServiceNow CMDB guard (instance not
     # reachable = halted, rows not accepted = held); a complete batch clears them
     if ($out -eq 'servicenow-ci' -and -not $W.WhatIf) { $null = Invoke-SIDataOutSnowGuards -Session $sn -Complete ([bool]$whole) -Log $W.Log }
@@ -3240,7 +3322,7 @@ function Invoke-SIDataOutWriter {
                 Volatile = @($Map.columns | Where-Object { $script:SIDataOutVolatile -contains [string]$_.from } | ForEach-Object { Get-SIOutputColumnName $_ })
                 NameCol = $nameCol; Grain = [string]$Map.grain; Store = $Store; OutputId = $id; RunId = $RunId; WhatIf = [bool]$WhatIf; Log = $Log; Label = [string]$Entry.label
                 Res = $res; KeepDelta = ([string]$Entry.kind -ne 'excel'); Cursor = $cur; PageSize = $PageSize
-                Seen = (New-SIDataOutKeySet -Stage $Stage); FrozenSet = (New-SIDataOutKeySet -Stage $Stage); CarrySet = $CarrySet; OwnCarry = $false
+                Seen = (New-SIDataOutKeySet -Stage $Stage); FrozenSet = (New-SIDataOutKeySet -Stage $Stage); FrozenByList = (New-SIDataOutKeySet -Stage $Stage); NewlyHeld = 0L; CarrySet = $CarrySet; OwnCarry = $false
                 CarryPrefixes = @($CarryPrefixes | Where-Object { $_ }); StateBuf = (New-Object System.Collections.Generic.List[object]); GoneBuf = (New-Object System.Collections.Generic.List[string])
                 ChangeBuf = (New-Object System.Collections.Generic.List[object]); ChangeWarned = $false; Target = ''; Phase = 'items'; PrevAfter = ''; PrevDone = $false; FrozenGone = 0L; HasCarry = $false; SheetColumns = $null }
         if ($null -eq $W.CarrySet) {
@@ -3415,6 +3497,9 @@ function Invoke-SIDataOutWriter {
         if (-not ($W.ContainsKey('Contract') -and $W.Contract)) { Invoke-SIDataOutGonePass -W $W -Apply:$apply -ApplyState:($apply -and $res.Errors -eq 0) }
         if ($res.Carried) { & $Log 'INFO' ('{0}: {1} item(s) of report(s) the newest run could not complete are kept as last sent (not "no longer sent")' -f $Entry.label, $res.Carried) }
         if ($W.FrozenSet.Count) { & $Log 'INFO' ('{0}: {1}' -f $Entry.label, (Format-SIDisabledStageLine -Stage Connectors -Count ([int]$W.FrozenSet.Count) -Where 'data out')) }
+        # #1729 of those, the ones only their CI's source records name -- so a first run can be judged from its log
+        $lo = Format-SIDataOutByListLine -ByList ([long]$cur.ByList) -NewlyHeld ([long]$W.NewlyHeld) -KeptBefore ([long]$W.FrozenGone) -Contract:([bool]($W.ContainsKey('Contract') -and $W.Contract))
+        if ($lo) { & $Log 'INFO' ('{0}: {1}' -f $Entry.label, $lo) }
         Write-SIDataOutCommits -W $W -State -Changes
         # #912 A BATCH THAT DID NOT END COMPLETE IS SENT AGAIN WHOLE: ServiceNow's importer never imports it, so every row this
         # run recorded as sent for this output is marked to go again (its hash cleared) -- the next complete batch carries it.
@@ -3436,7 +3521,7 @@ function Invoke-SIDataOutWriter {
         $res.Outcome = 'failed'; $res.Why = $_.Exception.Message
     } finally {
         if ($W) {
-            Clear-SIDataOutKeySet -Set $W.Seen; Clear-SIDataOutKeySet -Set $W.FrozenSet
+            Clear-SIDataOutKeySet -Set $W.Seen; Clear-SIDataOutKeySet -Set $W.FrozenSet; Clear-SIDataOutKeySet -Set $W.FrozenByList
             if ($W.OwnCarry) { Clear-SIDataOutKeySet -Set $W.CarrySet }
         }
     }
@@ -3579,9 +3664,9 @@ function Get-SIDataOutConnectorsThatRan {
 function Write-SIDataOutStateRun {
     <#
         One cfg.ConnectorRun row for an output that wrote nothing this run: -Outcome held (why: the hold's reason), off
-        (switched off) or source-empty (its findings are not stored yet). Never throws; a failure to record is logged.
+        (switched off), source-empty (its findings are not stored yet) or failed (what it needs could not be read). Never throws; a failure to record is logged.
     #>
-    param($Store, [Parameter(Mandatory)]$Entry, [Parameter(Mandatory)][string]$RunId, [Parameter(Mandatory)][ValidateSet('held', 'off', 'source-empty')][string]$Outcome,
+    param($Store, [Parameter(Mandatory)]$Entry, [Parameter(Mandatory)][string]$RunId, [Parameter(Mandatory)][ValidateSet('held', 'off', 'source-empty', 'failed')][string]$Outcome,
           [string]$Why = '', [scriptblock]$Log)
     if (-not $Store) { return }
     if (-not (Get-Command -Name Write-SIConnectorRun -ErrorAction SilentlyContinue)) { if ($Log) { & $Log 'WARN' ('{0}: the run is not recorded -- the connector helper is not installed' -f $Entry.label) }; return }
@@ -3667,8 +3752,8 @@ function Measure-SIDataOutSnowLengths {
         if (-not (Test-SIDisabledIncluded -Stage Connectors -Policy $DisabledPolicy)) {
             $dcis = @()
             if ($null -ne $DisabledCis) { $dcis = @($DisabledCis) }
-            else { try { $dcis = @(@(& $Invoke (Get-SIDataOutDisabledCiSql) @{} 'reader') | Where-Object { $_ } | ForEach-Object { [string]$_['CiId'] } | Where-Object { $_ }) } catch { } }
-            $doDisabled = [pscustomobject]@{ Cis = [string[]]@($dcis); Include = $false }
+            else { try { $dcis = @((Read-SIDataOutDisabledCis -Invoke $Invoke).Cis) } catch { & $Log 'WARN' ('data out  : the disabled accounts could not be read ({0}) -- their rows are measured too' -f $_.Exception.Message) } }
+            $doDisabled = New-SIDataOutDisabled -Cis ([string[]]@($dcis))
         }
         $dataRun = Get-SIDataOutDataRun -Store $Store
         $cur = New-SIDataOutItemCursor -Invoke $Invoke -Grain ([string]$map.grain) -Disabled $doDisabled -PageSize $PageSize
@@ -3767,15 +3852,24 @@ function Invoke-SIDataOut {
         if (-not $Model) { $Model = Get-SIDataModel }
         $vm = $null; if ($Model['value-maps']) { $vm = $Model['value-maps'].maps }
         # SI_DisabledAssets_Connectors: off (the default) leaves disabled accounts and devices out of every output, frozen
-        $doDisabled = $null
+        # A LIST THAT CANNOT BE READ IS NOT AN EMPTY LIST (#1729): the ServiceNow outputs are not sent this run -- sending would
+        # create records for accounts the setting leaves out. A file output goes on with what the rows say themselves.
+        $doDisabled = $null; $disabledWhy = ''
         if (-not (Test-SIDisabledIncluded -Stage Connectors -Policy $DisabledPolicy)) {
             $dcis = @()
             if ($null -ne $DisabledCis) { $dcis = @($DisabledCis) }
             else {
-                try { $dcis = @(@(& $Invoke (Get-SIDataOutDisabledCiSql) @{} 'reader') | Where-Object { $_ } | ForEach-Object { [string]$_['CiId'] } | Where-Object { $_ }) }
-                catch { & $Log 'WARN' ("data out  : the disabled accounts could not be read ({0}) -- only items that say so themselves are left out" -f $_.Exception.Message) }
+                try {
+                    $rd = Read-SIDataOutDisabledCis -Invoke $Invoke; $dcis = @($rd.Cis)
+                    $dl = Format-SIDataOutDisabledCiLine -Total @($rd.Cis).Count -Itself ([int]$rd.Itself)
+                    if ($dl) { & $Log $dl.Level $dl.Text }
+                }
+                catch {
+                    $disabledWhy = ('which accounts and devices are disabled could not be read ({0}) -- nothing is sent to ServiceNow without it (SI_DisabledAssets_Connectors is off); the next run sends it' -f $_.Exception.Message)
+                    & $Log 'WARN' ("data out  : the disabled accounts could not be read ({0}) -- the ServiceNow outputs are not sent this run; in a file output only items that say so themselves are left out" -f $_.Exception.Message)
+                }
             }
-            $doDisabled = [pscustomobject]@{ Cis = [string[]]@($dcis); Include = $false }
+            $doDisabled = New-SIDataOutDisabled -Cis ([string[]]@($dcis))
         }
         # per report: the findings of reports the newest run could not complete that this run does not have (their open
         # lifecycle rows) -- kept as last sent in every findings output; the summary keeps those reports' groups
@@ -3842,6 +3936,11 @@ function Invoke-SIDataOut {
                     Write-SIDataOutStateRun -Store $Store -Entry $e -RunId $RunId -Outcome held -Why ('held -- {0}' -f [string]$hold.Reason) -Log $Log
                     continue
                 }
+            }
+            if ($disabledWhy -and [string]$e.kind -eq 'servicenow-importset') {
+                $results.Add([pscustomobject]@{ Output = [string]$e.output; Connector = [string]$e.connector; Outcome = 'failed'; Rows = 0; Written = 0; Updated = 0; Removed = 0; Unchanged = 0; Errors = 0; Why = $disabledWhy; Target = '' })
+                if (-not $WhatIf) { Write-SIDataOutStateRun -Store $Store -Entry $e -RunId $RunId -Outcome failed -Why $disabledWhy -Log $Log }
+                continue
             }
             $doGrain = [string]$map.grain
             # THE FINDINGS ARE NOT STORED YET: the published collection has findings, the findings per CI hold none -- this

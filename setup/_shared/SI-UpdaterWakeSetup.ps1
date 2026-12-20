@@ -764,6 +764,43 @@ function Get-SIUpdaterWakeRelease {
     [pscustomobject]@{ Ok = $true; Key = ('{0}|{1}' -f $ver, $com); Tag = $tag; LoginServer = $login; Why = '' }
 }
 
+function Get-SIUpdaterWakeSpecFingerprint {
+    <#
+        PURE. #1731: what a job (or an execution of it) runs with -- its first container's command, arguments and variables, not its
+        image -- as one hash ('' = no container). -Skip: the variables left out (the ones a legitimate start may set, and the digest
+        of the image itself), so an execution and the job it was started from give the same hash.
+    #>
+    param([AllowNull()]$Resource, [string[]]$Skip = @())
+    $c0 = @(Get-SIUpdaterWakeProp $Resource @('properties', 'template', 'containers') | Where-Object { $_ })[0]
+    if (-not $c0) { return '' }
+    $seq = { param($a) (@($a | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ }) -join [string][char]31) }
+    $vars = @(@(Get-SIUpdaterWakeProp $c0 @('env')) | Where-Object { $_ } | ForEach-Object {
+        $n = [string](Get-SIUpdaterWakeProp $_ @('name')); $sr = [string](Get-SIUpdaterWakeProp $_ @('secretRef'))
+        if ($n -cne 'IU_IMAGE_DIGEST' -and $Skip -cnotcontains $n) { '{0}={1}' -f $n, $(if ($sr) { 'secretref:' + $sr } else { [string](Get-SIUpdaterWakeProp $_ @('value')) }) } })
+    [Array]::Sort($vars, [StringComparer]::Ordinal)
+    $text = ((& $seq (Get-SIUpdaterWakeProp $c0 @('command'))), (& $seq (Get-SIUpdaterWakeProp $c0 @('args'))), ($vars -join [string][char]30)) -join [string][char]29
+    $h = [Security.Cryptography.SHA256]::Create()
+    try { ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').Substring(0, 40).ToLowerInvariant() } finally { $h.Dispose() }
+}
+
+function ConvertFrom-SIUpdaterWakeOwnWrites {
+    <# PURE. #1731: the recorded own writes of a job, '<hash>@<yyyyMMddHHmmss>,...' -> @{ Hash; AtUtc } -- what the job ran with BEFORE
+       SecurityInsight wrote it, and when it wrote. Anything else is left out. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    foreach ($p in "$Value".Split(',')) {
+        $d = [datetime]::MinValue
+        if ($p -cmatch '^([0-9a-f]{40})@(\d{14})$' -and [datetime]::TryParseExact($Matches[2], 'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$d)) { [pscustomobject]@{ Hash = $p.Substring(0, 40); AtUtc = $d } }
+    }
+}
+
+function Add-SIUpdaterWakeOwnWrite {
+    <# PURE. #1731: one own write added (the newest 12, none older than 7 days). #>
+    param([AllowNull()][AllowEmptyString()][string]$Value, [Parameter(Mandatory)][string]$Hash, [Parameter(Mandatory)][datetime]$AtUtc)
+    $at = $AtUtc.ToUniversalTime()
+    $all = @([pscustomobject]@{ Hash = $Hash; AtUtc = $at }) + @(ConvertFrom-SIUpdaterWakeOwnWrites $Value | Where-Object { $_.AtUtc -gt $at.AddDays(-7) })
+    @($all | Sort-Object AtUtc -Descending | Select-Object -First 12 | ForEach-Object { '{0}@{1}' -f $_.Hash, $_.AtUtc.ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture) }) -join ','
+}
+
 function Compare-SIUpdaterWakeExecutions {
     <#
         PURE. Review 3.1.91 item 1 (as SI-SupportQuerySetup.ps1 Compare-SISupportQueryExecutions): every execution of -Job started
@@ -780,7 +817,10 @@ function Compare-SIUpdaterWakeExecutions {
     #>
     param([object[]]$Executions = @(), [Parameter(Mandatory)]$Job, [hashtable]$Allow = @{}, [AllowNull()]$SinceUtc = $null, [string[]]$Images = @(), [switch]$RepoOnly,
           # { param($ExecutionContainerImage) } -> $true: an image the shared image update put on this job meanwhile (asked only for one not in -Images)
-          [scriptblock]$ImageOk)
+          [scriptblock]$ImageOk,
+          # #1731: what the job ran with before SecurityInsight itself wrote it (ConvertFrom-SIUpdaterWakeOwnWrites). An execution that
+          # STARTED BEFORE such a write is compared with those values too -- exactly, all of them; one that started after it never is
+          [AllowNull()][object[]]$OwnWrites = @())
     $out = New-Object System.Collections.Generic.List[string]
     $t = { param($x) $v = [string](Get-SIUpdaterWakeProp $x @('properties', 'startTime')); $d = [datetime]::MinValue
            if ([datetime]::TryParse($v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { $d } else { $null } }
@@ -802,11 +842,14 @@ function Compare-SIUpdaterWakeExecutions {
         $why = New-Object System.Collections.Generic.List[string]
         if ($cs.Count -gt 1) { $why.Add('an extra container') }
         if (@(Get-SIUpdaterWakeProp $tpl @('initContainers') | Where-Object { $_ }).Count) { $why.Add('an init container') }
+        $asBefore = $false
+        if ($xt) { foreach ($ow in @($OwnWrites | Where-Object { $_ -and $xt -le $_.AtUtc })) { if ((Get-SIUpdaterWakeSpecFingerprint -Resource $x) -ceq [string]$ow.Hash) { $asBefore = $true; break } } }
         foreach ($x0 in @($cs | Select-Object -First 1)) {
             $xi = [string](Get-SIUpdaterWakeProp $x0 @('image'))
             $imgOk = if ($RepoOnly) { @($okImages | ForEach-Object { & $repo $_ }) -ccontains (& $repo $xi) } else { @($okImages) -ccontains (& $full $xi) }
             if ($xi -and -not $imgOk -and $ImageOk) { try { $imgOk = [bool](& $ImageOk $xi) } catch { $imgOk = $false } }
             if ($xi -and -not $imgOk) { $why.Add(('the image {0}' -f $xi)) }
+            if ($asBefore) { continue }
             $xc = Get-SIUpdaterWakeProp $x0 @('command'); if ($null -ne $xc -and (& $seq $xc) -cne (& $seq (Get-SIUpdaterWakeProp $j0 @('command')))) { $why.Add('another command') }
             $xa = Get-SIUpdaterWakeProp $x0 @('args'); if ($null -ne $xa -and (& $seq $xa) -cne (& $seq (Get-SIUpdaterWakeProp $j0 @('args')))) { $why.Add('other arguments') }
             foreach ($e in @(Get-SIUpdaterWakeProp $x0 @('env'))) {
@@ -1465,7 +1508,7 @@ function Invoke-SIUpdaterWakeConverge {
                 $imNow = if ($k -eq 'wake' -and $pin) { $pin } else { [string](Get-SIUpdaterWakeProp @(Get-SIUpdaterWakeProp $jx @('properties', 'template', 'containers'))[0] @('image')) }
                 $imKey = $k + '@image'
                 $imPrev = if ($exRec.ContainsKey($imKey)) { [string]$exRec[$imKey] } else { '' }
-                $cmp = Compare-SIUpdaterWakeExecutions -Executions $ex.ToArray() -Job $jx -Allow $exAllow[$k] -SinceUtc $since -Images @(@($imNow, $imPrev) | Where-Object { "$_".Trim() }) -RepoOnly:(-not $imPrev) -ImageOk $(if ($SharedImage -and $rel.Ok) { {
+                $cmp = Compare-SIUpdaterWakeExecutions -Executions $ex.ToArray() -Job $jx -Allow $exAllow[$k] -SinceUtc $since -Images @(@($imNow, $imPrev) | Where-Object { "$_".Trim() }) -RepoOnly:(-not $imPrev) -OwnWrites @(ConvertFrom-SIUpdaterWakeOwnWrites $(if ($exRec.ContainsKey($k + '@was')) { [string]$exRec[$k + '@was'] } else { '' })) -ImageOk $(if ($SharedImage -and $rel.Ok) { {
                     param($xImg)
                     # an execution that started on an image of the shared image update the job no longer names (a newer one, or one taken back)
                     if ($xImg -cnotmatch '@(sha256:[0-9a-f]{64})$') { return $false }
@@ -1482,6 +1525,7 @@ function Invoke-SIUpdaterWakeConverge {
                 foreach ($kk in @($k, ($k + '@image'))) { if ($exRec.ContainsKey($kk)) { $exNew[$kk] = $exRec[$kk] } }
             }
         }
+        foreach ($wasKey in @($exRec.Keys | Where-Object { $_ -like '*@was' })) { $exNew[$wasKey] = $exRec[$wasKey] }   # #1731: the own writes stay (the 15-minute check adds them)
         if ($exNew.Count) { $null = & $writeRow 'UpdaterWakeExecutions' (ConvertTo-Json -Compress -InputObject $exNew) }
         $prevD = $null; try { $t2 = & $readRow $c.DriftRow; if ($t2) { $prevD = $t2 | ConvertFrom-Json -ErrorAction Stop } } catch { $prevD = $null }
         $dState = if ($driftList.Count) { 'changed' } else { 'same' }

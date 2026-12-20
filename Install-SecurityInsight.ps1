@@ -339,7 +339,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.105'
+$__siLauncherVersion = '3.1.106'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -10146,7 +10146,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f833df3adb
 |    Clear-SISetupHandoff
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'ab226bcd4c38d8636136446ec969e538f134ae836c1d9aaa7ab6d15440d2fe78'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '2847f0c79df89093c9b0634cd4d024282b6bf616bca4e50ae340ad28d83a5de1'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- UPDATES FROM INVARDIA (#240). The client side of Invardia's frozen update contract v1 (owner
@@ -11048,6 +11048,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'ab226b
 |                # (templates) the fingerprint of a release's template change that waits for an Admin while its code rolled ('' = none)
 |                pendingFingerprint = ''
 |                # (code) #1406: the version an update stopped part-way is finished for, and how many runs tried it ('' = none)
+|                # #1735: the release is installed, this later step of its update did not finish ('' = all done)
+|                unfinished = ''
 |                resumeVersion = ''; resumeTries = ''
 |                # (code) #1677 (ROLLBACK-MARK-1): the version a SIGNED rollback took this install back FROM, written with
 |                # appliedVersion in the same save ('' = the applied release was no rollback)
@@ -11184,6 +11186,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'ab226b
 |            $k = $State[$kind]
 |            if (-not $k.lastAction -and $k.appliedSequence -lt 0) { continue }
 |            $c[$kind] = [ordered]@{ version = $k.lastVersion; sequence = $k.lastSequence; ring = $k.lastRing; action = $k.lastAction; applied = $k.appliedSequence; hold = (& $short $k.hold) }
+|            if ($k.Contains('unfinished') -and "$($k.unfinished)".Trim()) { $c[$kind]['unfinished'] = "$($k.unfinished)".Trim() }
 |            # CR3 (#657): the pre-release wave of the code the jobs run -- the web app's header and the heartbeat read it here
 |            if ("$($k.appliedWave)".Trim()) { $c[$kind]['wave'] = [ordered]@{ name = "$($k.appliedWave)"; version = $k.appliedVersion; ring = $k.appliedRing } }
 |        }

@@ -184,8 +184,8 @@ Describe 'the updater: which failure is transient' {
     }
     It 'the release''s build step puts that line into its failure, and says "could not be queued" for a queue failure (wiring)' {
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))
-        $src | Should -Match 'Get-SIAcrBuildFailureLine -Build \$eb'
-        $src | Should -Match 'Get-SIAcrBuildFailureLine -Build \$b\b'
+        $src | Should -Match 'Get-SIAcrBuildWhy -Build \$eb'
+        $src | Should -Match 'Get-SIAcrBuildWhy -Build \$b\b'
         $src | Should -Match 'The image build could not be queued \(\{0\}\)\. No job was changed\.'
     }
 }
@@ -261,7 +261,7 @@ Describe 'the updater''s failure reports: Retry only where nothing changed' {
         Add-SIUpdaterFailure -Step 'roll' -Text 'si-upd-0803: 2 of 22 job(s) not rolled' -Code 'si-upd-0803'
         Add-SIUpdaterFailure -Step 'build' -Text 'The image build did not succeed (Failed). No job was changed.'
         $null = Send-SIUpdaterFailureReports -ExitCode 1 -Send $script:send -PriorHealth { $script:healthAsked++; $true }
-        $script:sent.Count | Should -Be 2
+        $script:sent.Count | Should -Be 1 -Because '#1735: one run is one report'
         @($script:sent | Where-Object { $_.Retry }).Count | Should -Be 0
         $script:healthAsked | Should -Be 0
     }
@@ -270,17 +270,17 @@ Describe 'the updater''s failure reports: Retry only where nothing changed' {
         $null = Send-SIUpdaterFailureReports -ExitCode 0 -Send $script:send -PriorHealth { $true }
         $script:sent[0].Retry | Should -BeNullOrEmpty
     }
-    It 'two transient failures in one run: the web app is read once' {
+    It 'two transient failures in one run: one report with Retry, the web app is read once' {
         Add-SIUpdaterFailure -Step 'build' -Text $script:PullTimeout
         Add-SIUpdaterFailure -Step 'post-roll' -Text 'busy' -Transient 'arm-409'
         $null = Send-SIUpdaterFailureReports -ExitCode 1 -Send $script:send -PriorHealth { $script:healthAsked++; $true }
-        @($script:sent | Where-Object { $_.Retry }).Count | Should -Be 2
+        @($script:sent | Where-Object { $_.Retry }).Count | Should -Be 1
         $script:healthAsked | Should -Be 1
     }
     It 'the real path hands Retry to Send-SITelemetryFailure only when it takes -Retry (wiring)' {
         (Get-Command -Name Send-SITelemetryFailure).Parameters.ContainsKey('Retry') | Should -BeTrue
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterTelemetry.ps1'))
-        $src | Should -Match "\`$sc\.Parameters\.ContainsKey\('Retry'\)\) \{ \`$codeArgs\.Retry = \`$retry \}"
+        $src | Should -Match '\$codeArgs\.Retry = \$retry'
         $src | Should -Match 'else \{ Send-SITelemetryFailure -Job updater -Step \$f\.Step -ErrorMessage \$txt -Context \$ctx -StartedAt \$StartedAt @codeArgs \}'
         $upd = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
         $upd | Should -Match '\$PriorHealth = \{ Read-SIUpdaterPriorHealth \}'

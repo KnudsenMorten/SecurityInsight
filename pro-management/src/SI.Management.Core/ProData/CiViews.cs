@@ -263,6 +263,16 @@ WHERE l.CiId = @CiId
 ORDER BY l.IsPrimary DESC, l.Provider, l.RecordType, l.NativeId;
 """;
 
+    /// The same with each source's own last-seen date (#1736): the link's is the date the CI was last rewritten, the source
+    /// record's (key "provider:native id", a seek on its primary key) is moved by every collection.
+    public const string LinksWithRecords = """
+SELECT l.Provider, l.RecordType, l.NativeId, l.IsPrimary, l.State, COALESCE(r.SourceLastSeen, l.LastSeen) AS LastSeen
+FROM sidata.CiLink AS l
+LEFT JOIN sidata.CiRecord AS r ON r.RecordKey = l.Provider + N':' + l.NativeId
+WHERE l.CiId = @CiId
+ORDER BY l.IsPrimary DESC, l.Provider, l.RecordType, l.NativeId;
+""";
+
     /// One page of the CI's findings (@Skip, @Take): the highest weighted risk first.
     public const string Findings = """
 SELECT f.FindingKey, f.FindingType, f.Title, f.Severity, f.Tier, f.RiskScore, f.WeightedRiskScore, f.RiskRating, f.SecurityDomain,
@@ -804,7 +814,7 @@ public sealed class CiViews : ICiViews
         IReadOnlyList<CiLinkRow> links = [];
         if (schema.Links)
         {
-            var (lr, lt) = await Run(new SqlQuery(CiSql.Links, P(("CiId", id))), ct).ConfigureAwait(false);
+            var (lr, lt) = await Run(new SqlQuery(schema.Records ? CiSql.LinksWithRecords : CiSql.Links, P(("CiId", id))), ct).ConfigureAwait(false);
             links = lr.Select(r => new CiLinkRow(ProDataQueries.S(r, "Provider"), ProDataQueries.S(r, "RecordType"), ProDataQueries.S(r, "NativeId"), Flag(r, "IsPrimary"),
                 ProDataQueries.SN(r, "State"), ProDataQueries.T(r, "LastSeen"))).ToList();
             texts.Add(lt);

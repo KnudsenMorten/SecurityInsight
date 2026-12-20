@@ -1107,6 +1107,61 @@ function Get-SIJobFlowStoppedText {
     'stopped from outside the pipeline (an update, a roll or a person stopped its execution) -- not a failure of the step; nothing has to be fixed'
 }
 
+function Get-SIJobFlowStoppedStep {
+    <# PURE. #1735: the step that was stopped from outside the pipeline (class 'stopped') in a run whose only failures are such
+       stops or a cancel; '' = none -- a run that was only cancelled on purpose is none. #>
+    param([Parameter(Mandatory)]$State)
+    if (-not (Test-SIJobFlowStoppedOnly -State $State)) { return '' }
+    $s = @(@($State.Steps) | Where-Object { $script:SIJobFlow.Failures -contains [string]$_.State -and [string]$_.ErrorClass -eq 'stopped' })
+    if ($s.Count) { Get-SIJobFlowKey ([string]$s[0].Job) } else { '' }
+}
+
+function Test-SIFlowWakeFailureDue {
+    <#
+        #1735 (gap 14): is a wake-up that could not run reported NOW? The runner wakes every 5 minutes, so a lasting fault was one
+        failed report every 5 minutes. Once per cause per 22 hours; the first time always at once; a cause not seen for an hour is
+        gone, and new when it comes back. @{ Due; Via }:
+          database    the causes said are kept in cfg.InstallState 'WakeUpFailureSaid' (-Invoke);
+          executions  no database: the job's previous execution (-Executions { } -> Azure's list; -Self this one): it ended well = a
+                      new fault, due; it failed too = said already, due again when a new 22-hour period has begun;
+          unknown     neither can be read: due (the engine holds no right to keep a mark on its own job). Never throws.
+    #>
+    param([AllowNull()][scriptblock]$Invoke, [AllowNull()][scriptblock]$Executions, [AllowEmptyString()][string]$Self = '', [AllowEmptyString()][string]$Text = '', [Parameter(Mandatory)][datetime]$NowUtc)
+    $out = { param($d, $v) [pscustomobject]@{ Due = [bool]$d; Via = $v } }
+    $repeat = 22 * 60; $epoch = [datetime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    $now = [long][Math]::Floor(($NowUtc.ToUniversalTime() - $epoch).TotalMinutes)
+    if ($Invoke) {
+        try {
+            $row = @(& $Invoke "IF OBJECT_ID(N'cfg.InstallState') IS NULL THROW 50000, N'no state table', 1; SELECT Value FROM cfg.InstallState WHERE Name = N'WakeUpFailureSaid';" ([ordered]@{}) 'reader' | ForEach-Object { $_ } | Where-Object { $_ })[0]
+            $v = if ($row) { [string]$row.Value } else { '' }
+            $said = @{}
+            foreach ($p in $v.Split(',')) { if ($p -cmatch '^([0-9a-f]{8}):(\d{1,8}):(\d{1,8})$' -and ($now - [long]$Matches[3]) -le 60 -and [long]$Matches[2] -le $now + 5) { $said[$Matches[1]] = @([long]$Matches[2], [long]$Matches[3]) } }
+            $t = "$Text".ToLowerInvariant() -replace '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', '#' -replace '\d+', '#' -replace '\s+', ' '
+            $h = [Security.Cryptography.SHA256]::Create()
+            try { $k = ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($t.Trim())), 0, 4) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
+            $due = -not ($said.ContainsKey($k) -and ($now - $said[$k][0]) -lt $repeat)
+            $first = if ($due) { $now } else { $said[$k][0] }
+            $said[$k] = @($first, $now)
+            $new = @($said.GetEnumerator() | Sort-Object { $_.Value[1] } -Descending | Select-Object -First 6 | ForEach-Object { '{0}:{1}:{2}' -f $_.Key, $_.Value[0], $_.Value[1] }) -join ','
+            $null = & $Invoke "UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-flow' WHERE Name = N'WakeUpFailureSaid'; IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'WakeUpFailureSaid', @Value, NULL, N'caj-si-flow');" ([ordered]@{ Value = $new }) 'nonquery'
+            return (& $out $due 'database')
+        } catch { }
+    }
+    if ($Executions) {
+        try {
+            $list = @(& $Executions | Where-Object { $_ -and [string]$_.name -ne $Self -and $_.PSObject.Properties['properties'] -and $_.properties.startTime } |
+                      ForEach-Object { [pscustomobject]@{ Start = ([datetime]$_.properties.startTime).ToUniversalTime(); Status = [string]$_.properties.status } } |
+                      Where-Object { $_.Status -notin 'Running', 'Processing' } | Sort-Object Start -Descending)
+            if ($list.Count) {
+                if ($list[0].Status -ne 'Failed') { return (& $out $true 'executions') }
+                $prev = [long][Math]::Floor(($list[0].Start - $epoch).TotalMinutes)
+                return (& $out ([Math]::Floor($now / $repeat) -ne [Math]::Floor($prev / $repeat)) 'executions')
+            }
+        } catch { }
+    }
+    & $out $true 'unknown'
+}
+
 function Test-SIJobFlowStoppedOnly {
     <# PURE. The run did not succeed, and EVERY step that failed (Failed / TimedOut / Interrupted) was stopped from outside
        the pipeline (class 'stopped') or cancelled on purpose (class 'cancelled'): nothing failed by itself. #>

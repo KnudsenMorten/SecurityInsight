@@ -13,6 +13,28 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.106 — SecurityInsight reports what really happened, and counts devices right
+
+### Fixes
+- **fix: an update that ended well is reported to Invardia as ended well, every time**, and every report of an update is sent,
+  also the ones after the first.
+- **fix: a note made during an update that went well is reported as a warning, never as a failed update.** One update gives
+  one report, also when it noted several things, and "rolled back" is said only when the previous version really runs again.
+- **fix: a report to Invardia that gets no answer is tried again, at most two minutes per update**, and the end of an update is
+  reported also when a report in between was lost; the next update run closes one that could not be reported.
+- **fix: an update that waits says so, since when and for which pipeline run**, and warns when it has not started 30 minutes
+  after that run ended (si-upd-0826).
+- **fix: a pipeline run stopped from outside is reported** (si-flow-1224), and a lasting problem is reported once a day instead
+  of at every check.
+- **fix: the licence device count counts each device on the date Defender, Intune or Entra last saw it**, only from a complete
+  run, so a device seen in the last 30 days stays counted and the number is steady from day to day. Until the first
+  complete run, and when Defender could not be read, the number is shown as not counted yet, with the reason.
+- **fix: the counts of service principals and Azure resources are sent also by an installation without Defender devices.**
+- **fix: ServiceNow: vulnerable items and tasks of disabled accounts and devices are no longer created or changed**; those
+  already in ServiceNow stay as they are. When SecurityInsight cannot read which accounts are disabled, it sends nothing to
+  ServiceNow in that run and says so. A full resend runs once, not at every run.
+- **fix: a pipeline run started again from one of its steps is shown in the web app when it completes the run before it.**
+
 ## v3.1.105 — An update that waits for a running pipeline starts when the pipeline has ended
 
 ### Fixes

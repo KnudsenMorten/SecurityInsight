@@ -507,6 +507,31 @@ function Get-SIUpdaterRunningCodeVersion {
     ''
 }
 
+function Save-SIUpdaterImageJobOwnWrite {
+    <#
+        #1731: SecurityInsight wrote caj-si-image-update itself (a new image map): what the job ran with BEFORE that write goes into the
+        updater's own record (cfg.UpdaterWakeState 'UpdaterWakeExecutions', key image-update@was; the engine may not write it), so
+        an execution that started before the write is not read as one with a start override. -Before: the job as it was. Never throws.
+    #>
+    param($Store, [Parameter(Mandatory)]$Before, [Parameter(Mandatory)][datetime]$NowUtc, [string]$Lib = '')
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return $false }
+        if (-not (Get-Command -Name Add-SIUpdaterWakeOwnWrite -ErrorAction SilentlyContinue)) {
+            if (-not $Lib -and $siAutoRoot) { $Lib = [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-UpdaterWakeSetup.ps1') }
+            if (-not $Lib -or -not (Test-Path -LiteralPath $Lib)) { return $false }
+            . $Lib
+        }
+        $hash = Get-SIUpdaterWakeSpecFingerprint -Resource $Before
+        if (-not $hash) { return $false }
+        $row = @(& $Store.Invoke (Get-SIUpdaterWakeRowSql -Name 'UpdaterWakeExecutions' -Read) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ })[0]
+        $o = [ordered]@{}; $txt = if ($row) { [string]$row.Value } else { '' }
+        if ($txt.Trim()) { foreach ($p in ($txt | ConvertFrom-Json -ErrorAction Stop).PSObject.Properties) { $o[$p.Name] = $(if ($p.Value -is [datetime]) { $p.Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { [string]$p.Value }) } }
+        $o['image-update@was'] = Add-SIUpdaterWakeOwnWrite -Value $(if ($o.Contains('image-update@was')) { [string]$o['image-update@was'] } else { '' }) -Hash $hash -AtUtc $NowUtc
+        $null = & $Store.Invoke (Get-SIUpdaterWakeRowSql -Name 'UpdaterWakeExecutions') ([ordered]@{ Value = (ConvertTo-Json -Compress -InputObject $o) }) 'nonquery'
+        $true
+    } catch { $false }
+}
+
 function Invoke-SIUpdaterImageUpdateJob {
     <# caj-si-image-update compared in full and kept right (Invoke-SIImageUpdateJobEnsure). Quiet when it is as it must be; a change
        made outside SecurityInsight is a WARNING line and goes to the run's failure report. The rolling mark is not touched here.
@@ -553,7 +578,20 @@ function Invoke-SIUpdaterImageUpdateJob {
         if ($JobOnly) { $a.JobOnly = $true }
         if ($Now) { $a.Now = $Now }
         if ($Store -and $Store.Invoke) { $a.Sql = { param($Query, $Params, $Mode) & $Store.Invoke $Query $Params $Mode | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } } }
+        # #1731: the job as it was read right before SecurityInsight's own write of it
+        $armAsked = $a.Arm; $ownWrite = @{ Read = $null; Before = $null; AtUtc = $null }
+        $a.Arm = { param([string]$Method, [string]$Path, $Body, [string]$Api)
+            $ans = & $armAsked $Method $Path $Body $Api
+            if ($Path -match '/jobs/caj-si-image-update(\?|$)') {
+                if ($Method -eq 'GET') { $ownWrite.Read = $ans } elseif ($Method -in 'PUT', 'PATCH' -and $ownWrite.Read -and -not $ownWrite.Before) { $ownWrite.Before = $ownWrite.Read; $ownWrite.AtUtc = [datetime]::UtcNow }
+            }
+            $ans }
         $r = Invoke-SIImageUpdateJobEnsure @a
+        # (a job that was changed outside SecurityInsight is never recorded as its own earlier values)
+        if ($r -and $ownWrite.Before -and $r.Action -eq 'updated' -and -not @($r.Changed).Count) {
+            $ownStore = if ($SettingsStore) { $SettingsStore } else { $Store }
+            $null = Save-SIUpdaterImageJobOwnWrite -Store $ownStore -Before $ownWrite.Before -NowUtc $ownWrite.AtUtc
+        }
         # not made at this install yet: why, for the heartbeat (cfg.InstallState 'ImageUpdateJob'; it sends it only while the job is not there)
         if ($Store -and $r.Action -in 'not-ready', 'made', 'updated', 'kept', 'waiting' -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) {
             $nr = $r.Action -eq 'not-ready'

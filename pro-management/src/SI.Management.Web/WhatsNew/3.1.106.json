@@ -1,0 +1,25 @@
+{
+  "version": "3.1.106",
+  "date": "2026-12-19",
+  "type": "fix-only",
+  "summary": "SecurityInsight reports to Invardia what really happened, and the licence counts devices right.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "True reports about updates",
+      "text": "An update that went well is reported as ended well, and a note made along the way is a warning, never a failed update. One update gives one report."
+    },
+    {
+      "title": "A steady device count",
+      "text": "The number of devices your licence counts no longer moves from day to day. A device counts when Defender, Intune or Entra saw it in the last 30 days, counted from a complete run."
+    },
+    {
+      "title": "ServiceNow and disabled accounts",
+      "text": "Vulnerable items and tasks of disabled accounts and devices are no longer created or changed in ServiceNow. Those already there stay as they are."
+    },
+    {
+      "title": "Runs started again are shown",
+      "text": "A pipeline run started again from one of its steps is shown in the web app when it completes the run before it."
+    }
+  ]
+}

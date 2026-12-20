@@ -442,13 +442,15 @@ function Invoke-SIUpdaterFromInvardia {
         $state.code.ringSequences = ''; $state.code.highestSequence = [long]-1   # #1726: counted per address as well
     }
     $state.channel = $route
-    $state.source = $route; if (-not $imgCheck) { $state.lastCheckUtc = $now; $state.lastError = '' }
+    $state.source = $route; if (-not $imgCheck) { $state.lastCheckUtc = $now; $state.lastError = ''; $state.code['unfinished'] = '' }
     # The from-version: what this updater recorded when it last applied a release (state.code.appliedVersion) when the
     # jobs' image tags know only its base version (images are tagged by content: v3.0.0-<hash>) -- never anything else
     $Deployed = Resolve-SIUpdaterRunningRelease -Deployed $Deployed -AppliedVersion ([string]$state.code.appliedVersion)
     # what this install runs, for the reports this run sends (the updater's own image release rides as its build)
     $global:SI_UpdaterEngineVersion = "$Deployed".Trim()
     $rc = 0
+    # #1735: beside the step that did not finish, whether this run got to the check that only the new version answers
+    $unchecked = { if ($global:SI_UpdaterRevisionsChecked) { '' } else { '+unchecked' } }
     $save = {
         try { & $s.WriteSecret 'SI-Update-State' (ConvertTo-SIInvardiaUpdateStateJson -State $state) } catch { Write-UpdLog ("WARNING: the update state could not be saved in the Key Vault: {0}" -f $_.Exception.Message) }
         if ($Store) { try { Save-SIUpdaterInvardiaStateRow -Store $Store -Json (ConvertTo-SIInvardiaUpdateStateJson -State $state -Compact) } catch { Write-UpdLog ("WARNING: the update state could not be shown in the Pro database: {0}" -f $_.Exception.Message) } }
@@ -966,9 +968,11 @@ function Invoke-SIUpdaterFromInvardia {
                     Set-SIInvardiaUpdateApplied -State $state -Result $code -NowUtc $now @rbArg; $siNow = $si; $runs = $code.Version
                     $global:SI_UpdaterEngineVersion = "$($code.Version)".Trim()
                     & $track 'applied' $code.Version
-                    if ("$($ioRes.Result)" -ne 'done') { $state.lastError = ("code: image-only update {0}: {1}" -f $code.Version, $ioRes.Why) }
+                    $global:SI_UpdaterApplied = $global:SI_UpdaterEngineVersion   # #1735: this run installed it (its own report)
+                    if ("$($ioRes.Result)" -ne 'done') { $state.lastError = ("code: image-only update {0}: {1}" -f $code.Version, $ioRes.Why); if ("$($ioRes.Component)" -ne 'revisions') { $state.code['unfinished'] = 'post-roll' + (& $unchecked) } }
                     # SI #1414: the images run, but it is NOT proven that only the newest revision answers -- the run FAILS
                     if ("$($ioRes.Component)" -eq 'revisions') { $rc = 1 }
+                    if ("$($ioRes.Component)" -eq 'revisions') { $global:SI_UpdaterNotProven = $true }
                     # #1262: the updater moved itself LAST onto the release's image -- its post-roll steps run in that code in
                     # the post-roll run, started at the end of this run (as after the full update)
                     if ($ioRes.PSObject.Properties['SelfAction'] -and [string]$ioRes.SelfAction -eq 'rolled') { $gate.SecondPass = $true }
@@ -997,7 +1001,7 @@ function Invoke-SIUpdaterFromInvardia {
                     if ($proof) {
                         foreach ($pl in @($proof.Lines)) { Write-UpdLog ('digest read-back: ' + $pl) }
                         Write-UpdLog ('image check: digest read-back -- ' + $proof.Why)
-                        if (-not $proof.Ok) { $rc = 1; $state.lastError = ('code: image-only update {0}: the digest read-back did not prove it -- {1}' -f $code.Version, $proof.Why); & $fail 'post-roll' $state.lastError }
+                        if (-not $proof.Ok) { $rc = 1; $global:SI_UpdaterNotProven = $true; $state.lastError = ('code: image-only update {0}: the digest read-back did not prove it -- {1}' -f $code.Version, $proof.Why); & $fail 'post-roll' $state.lastError }
                     }
                 }
                 $roll = [pscustomobject]@{ Code = [int]$ioRes.Code; Held = $false; Reason = ''; ImageOnly = $true }
@@ -1076,6 +1080,7 @@ function Invoke-SIUpdaterFromInvardia {
                     # the engine version this install runs from now on -- reported by THIS run, not only from the next one
                     $global:SI_UpdaterEngineVersion = "$($code.Version)".Trim()
                     & $track 'applied' $code.Version
+                    $global:SI_UpdaterApplied = $global:SI_UpdaterEngineVersion   # #1735: this run installed it (its own report)
                     # owner 2026-11-09: the code rolled; a template change of this release that waits for an Admin is recorded
                     # as pending (the Settings page shows it; an accept by fingerprint publishes it on a later run, below)
                     $pendLine = if ($roll.PSObject.Properties['TemplatesPending']) { "$($roll.TemplatesPending)".Trim() } else { '' }
@@ -1093,6 +1098,8 @@ function Invoke-SIUpdaterFromInvardia {
                     # (one decision, Get-SIUpdaterPostRollOutcome: the post-roll check and the second pass exactly as before;
                     # #1406's resume count is its own outcome beside them)
                     $pro = Get-SIUpdaterPostRollOutcome -PostCode ([int]$post.Code) -SelfAction $(if ($post.PSObject.Properties['SelfAction']) { [string]$post.SelfAction } else { '' }) -ResumeTries $resumeTries
+                    # #1735: the release IS installed -- a later step did not finish ($state.code.unfinished), never a failed update
+                    if ($pro.PostRollFailed) { $state.code['unfinished'] = 'post-roll' + (& $unchecked) }
                     if ($pro.PostRollFailed) { $rc = 1; $state.lastError = "code: $($post.Text)"; & $fail 'post-roll' ([string]$post.Text) }
                     # the updater moved onto this release: its update steps run in the second update, started at the end of this run
                     elseif ($pro.SecondPass) { $gate.SecondPass = $true }
@@ -1102,7 +1109,7 @@ function Invoke-SIUpdaterFromInvardia {
                     # SI #1414: the update's last step did not prove that only the newest revision answers -- the run FAILS (the
                     # release IS installed and is not installed again; the step wrote its own failure report, the post-roll run
                     # checks once more, and the heartbeat's Update.revisions + Invardia's daily check show it until it is fixed)
-                    if ($post.Code -eq 0 -and $post.PSObject.Properties['RevisionsOk'] -and -not $post.RevisionsOk) { $rc = 1; $state.lastError = ('code: {0}' -f $post.RevisionsText) }
+                    if ($post.Code -eq 0 -and $post.PSObject.Properties['RevisionsOk'] -and -not $post.RevisionsOk) { $rc = 1; $state.lastError = ('code: {0}' -f $post.RevisionsText); $global:SI_UpdaterNotProven = $true; $state.code['unfinished'] = '' }
                     # FLEET-STATUS-1: the install is decided -- its result (applied, or the post-roll's error) is in the state row now
                     & $saveResult
                     # IMAGE-PRUNE (owner 2026-11-16, current only): ONLY after the update AND its read-back ended well (the engine roll
@@ -1153,7 +1160,7 @@ function Invoke-SIUpdaterFromInvardia {
             $rvn = if ($s['Revisions']) { & $s.Revisions }
                    elseif (Get-Command -Name Invoke-SIUpdaterSingleRevisionStep -ErrorAction SilentlyContinue) { Invoke-SIUpdaterSingleRevisionStep -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Apps @((& $nameOf 'web'), (& $nameOf 'mcp')) }
                    else { $null }
-            if ($rvn -and -not $rvn.Ok) { $rc = 1; $state.lastError = ('code: {0}' -f $rvn.Text) }
+            if ($rvn -and -not $rvn.Ok) { $rc = 1; $state.lastError = ('code: {0}' -f $rvn.Text); $global:SI_UpdaterNotProven = $true }
         }
         # #350 (c): nothing rolled this run, but an earlier run could not move the updater itself -- try that again (the image
         # in the registry; a failed build is rebuilt with the next release). A failure here never fails the run.
@@ -1267,6 +1274,10 @@ function Invoke-SIUpdaterFromInvardia {
     # skipped its own result save: cleared here, the row then carries the error alone and the heartbeat reads 'failed' at
     # once (never null for up to UpdateInProgressMaxHours)
     if (Get-Command -Name Set-SIInvardiaUpdateInProgress -ErrorAction SilentlyContinue) { Set-SIInvardiaUpdateInProgress -State $state -Clear }
+    # #1735: what this run's own report says -- the release is installed and a later step threw; or the run reached its end
+    if ($global:SI_UpdaterNotProven) { $state.code['unfinished'] = '' }
+    elseif ($rc -ne 0 -and "$global:SI_UpdaterApplied".Trim() -and -not "$($state.code['unfinished'])".Trim()) { $state.code['unfinished'] = $(if ("$global:SI_UpdaterStep" -cmatch '^[a-z][a-z0-9-]{0,21}$') { "$global:SI_UpdaterStep" } else { 'post-roll' }) + (& $unchecked) }
+    if ($rc -eq 0 -and -not $gate.Deferred -and $code -and "$($code.Action)" -in 'update', 'current', 'hold') { $global:SI_UpdaterCompleted = $true }
     & $save
     $rc
     } finally {

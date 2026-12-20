@@ -4731,6 +4731,23 @@ foreach ($includeItem in $script:RALoopList) {
     # `[exclude]` and `[weight]` log lines emitted by those helpers visually attach to the
     # correct report instead of trailing under the previous report's section.
     Write-Phase -Title ("REPORT :: {0}" -f $ReportName) -Subtitle $ReportPurpose
+    # #1742: a report whose rows come only from Defender vulnerability management, while every Defender vulnerability table it
+    # reads and DeviceInfo counted 0 rows this run (the source counts above): advanced hunting answers its query with HTTP 500,
+    # not with an empty result -- it has no data source here. It finishes as "no data source" and its query is NOT sent (never
+    # a lost slice, never an 'unreadable-slices' hold). A source that had rows before is still held as silent at the run's end.
+    $__nvWhy = ''
+    if ($null -ne $script:RASourceCounts -and $null -ne $script:RASourceMap -and (Get-Command -Name Get-RANoVulnSourceWhy -ErrorAction SilentlyContinue)) {
+        try { $__nvWhy = [string](Get-RANoVulnSourceWhy -Report ([string]$ReportName) -Map $script:RASourceMap.Reports -Counts $script:RASourceCounts) } catch { $__nvWhy = '' }
+    }
+    if ($__nvWhy) {
+        Write-Info ("report '{0}' does not apply in this tenant: {1}" -f $ReportName, $__nvWhy)
+        $script:RANotApplicableWhy = $__nvWhy
+        if ($null -ne $global:RA_RowCountsThisRun) { $global:RA_RowCountsThisRun[[string]$ReportName] = 0 }
+        $script:RAReportStatusDone[[string]$ReportName] = 'Complete'
+        Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ EndedUtc = [datetime]::UtcNow; State = 'NotApplicable'; Why = $__nvWhy; Rows = 0; QueryHash = [string]$script:RAReportQueryHash[[string]$ReportName] }
+        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason 'not applicable in this tenant (no data source)' -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { } }
+        continue
+    }
 
     # -----------------------------------------------------------------------------------------
     # FULL FIX: make the KQL AssetName-safe BEFORE we decide bucketing and BEFORE execution

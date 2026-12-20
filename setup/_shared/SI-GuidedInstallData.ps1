@@ -1061,6 +1061,60 @@ function Start-SIInstallUpdaterOnce {
     } catch { return $false }
 }
 
+function Wait-SIInstallQueueStartOn {
+    <#
+        3.1.107 (owner decision 3ef43d9b; Invardia's option 2): a new install gives the engine NO job right on the resource group, so
+        it starts a job of ANOTHER identity (the updater, the image check, dbinit, the index build, asset tagging) only through that
+        job's queue -- and the queue start is switched on by the UPDATER's own run (setup\_shared\SI-UpdaterWakeSetup.ps1, the
+        switch cfg.UpdaterWakeState 'UpdaterWakeQueue', written by the updater only). So BEFORE the first pipeline run the install
+        starts the updater ONCE (Start-SIInstallUpdaterOnce: the same single start the end of the install made until now, never a
+        second) and WAITS for that run to end (at most -MaxMinutes), then reads the switch back.
+        (Option 1 -- the converge of setup\Install-SIUpdaterJob.ps1 step 3c with the database -- cannot turn it on: the switch needs
+        the updater's release record, the registry digest of its image and its run gate, which only an updater run has.)
+        Returns @{ On (bool); Started (bool); Why }. Never throws, never fails the install: a switch that is not on after the wait
+        is said; the pipeline still starts (its default steps are all the engine's own jobs).
+        Seams (tests): -ReadSwitch { } -> the switch value ('' = off); -Start { } -> $true when the updater was started now;
+        -State { } -> the execution's status ('Running', 'Succeeded', 'Failed', ...; '' = not known); -Sleep { param($s) }.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [scriptblock]$ReadSwitch, [scriptblock]$Start, [scriptblock]$State, [scriptblock]$Sleep,
+          [ValidateRange(1, 120)][int]$MaxMinutes = 30, [ValidateRange(1, 300)][int]$PollSeconds = 20)
+    $out = { param([bool]$on, [bool]$st, [string]$why) [pscustomobject]@{ On = $on; Started = $st; Why = $why } }
+    try {
+        if (-not $ReadSwitch) {
+            if (-not (Get-Command -Name Get-SIWakeSwitchSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($Ctx.SIRoot, 'engine', '_shared', 'SI-WakeSend.ps1')) }
+            $ReadSwitch = { [string](Invoke-SIInstallSql -Ctx $Ctx -Server (Get-SIInstallSqlFqdn -Ctx $Ctx) -Database $script:SIInstallProDatabase -Mode 'scalar' -Query (Get-SIWakeSwitchSql)) }
+        }
+        if (-not $Start) { $Start = { Start-SIInstallUpdaterOnce -Ctx $Ctx } }
+        if (-not $State) {
+            $State = {
+                $exec = [string]$Ctx.Facts['updaterStarted']; $job = [string]$Ctx.Facts['updaterJob']
+                if (-not $exec -or $exec -eq $job) { return '' }
+                $path = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}/executions/{3}?api-version=2025-01-01' -f [string]$Ctx.Values['subscriptionId'], [string]$Ctx.Names.ResourceGroup, $job, $exec
+                $r = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Method = 'GET'; Path = $path; AllowNotFound = $true })
+                if (-not $r.Ok -or -not $r.Value) { return '' }
+                [string](Get-SIInstallProp (Get-SIInstallProp $r.Value 'properties') 'status')
+            }
+        }
+        if (-not $Sleep) { $Sleep = { param($s) if ($Ctx.Seams -and $Ctx.Seams.Sleep) { & $Ctx.Seams.Sleep $s } else { Start-Sleep -Seconds $s } } }
+        $sw0 = ''; try { $sw0 = ([string](& $ReadSwitch)).Trim() } catch { $sw0 = '' }
+        if ($sw0) { return (& $out $true $false 'the queue start is on already') }
+        if (-not [string]$Ctx.Facts['updaterJob']) { return (& $out $false $false 'no updater job at this install') }
+        # (an install run again after the updater was started once: that run is waited for, never a second start)
+        $started = if ([string]$Ctx.Facts['updaterStarted']) { $true } else { [bool](& $Start) }
+        if (-not $started) { return (& $out $false $false 'the updater could not be started now') }
+        Write-SIInstallConsole -Ctx $Ctx -Text ('   the updater runs once before the first pipeline run (it switches on the queue start of the jobs of another identity) -- waiting for it, at most {0} minutes' -f $MaxMinutes) -Color 'DarkGray'
+        $waited = 0; $st = ''
+        while ($waited -lt ($MaxMinutes * 60)) {
+            try { $st = ([string](& $State)).Trim() } catch { $st = '' }
+            if ($st -and $st -notin 'Running', 'Processing', 'Pending', 'Starting') { break }
+            & $Sleep $PollSeconds; $waited += $PollSeconds
+        }
+        $sw1 = ''; try { $sw1 = ([string](& $ReadSwitch)).Trim() } catch { $sw1 = '' }
+        if ($sw1) { return (& $out $true $true ('the updater''s run ({0}) switched on the queue start' -f $(if ($st) { $st } else { 'its state not read' }))) }
+        & $out $false $true ('the updater''s run ({0}) has not switched on the queue start yet -- the pipeline starts; a job of another identity waits for the queue start' -f $(if (-not $st -or $st -in 'Running', 'Processing', 'Pending', 'Starting') { 'still running after {0} minutes' -f $MaxMinutes } else { $st }))
+    } catch { & $out $false $false ('the queue start was not checked ({0})' -f (("$($_.Exception.Message)") -split "`n")[0]) }
+}
+
 function Complete-SIInstallSqlAdmin {
     <# THE END OF THE RUN (a finished install AND a failed step): an install that ran as an application hands the database
        server's administration back to the admin group -- whichever database step ran last. A hand-back that fails is a

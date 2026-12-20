@@ -73,33 +73,34 @@ function Get-SITelemetryCountNamesState {
     'secureScore', 'secureScoreMax', 'exposureScore',
     # owner 2026-10-13 ("si must send objects for each of the security domains"; Invardia's adoption dashboard): the current
     # CIs per security domain and the close-loop's real remediations -- same read (Get-SIRaTelemetryCountSql)
-    'domainEndpoint', 'domainIdentity', 'domainAzure', 'domainPublicIp', 'fixedLast30Days') }
+    'domainEndpoint', 'domainIdentity', 'domainAzure', 'domainPublicIp', 'fixedLast30Days',
+    # #1743 (6), Invardia live 2026-12-19 (60 Counts, both keys labelled): the AD-only users and the Entra device objects (#1736 C)
+    'usersAdOnly', 'entraDevices') }
     , $script:SITelemetryCountNames
 }
 $script:SITelemetryCountNames = $null; $null = Get-SITelemetryCountNamesState
 
 function Get-SITelemetryPreparedCountNames {
     <#
-        #1736 C: numbers that are READY AND NOT SENT. Invardia takes at most 40 Counts keys (SI sends 40) and refuses a record
-        with more, and neither key is accepted there yet. A name goes out only when it is MOVED from here to
+        #1736 C: numbers that are READY AND NOT SENT (none today). A name goes out only when it is MOVED from here to
         Get-SITelemetryCountNamesState (and its "sent": false leaves data-model/telemetry-counts.locked.json) -- after Invardia
-        says its limit is raised and the key is accepted. Until then they are not put in the counts and not read.
+        says the key is accepted. #1743 (6) moved both below on Invardia's "live" of 2026-12-19 (60 Counts keys):
           usersAdOnly   the enabled accounts that exist only in the on-prem AD: the part 'users' holds on top of Entra's
                         enabled members (users itself keeps its meaning -- the licence uses it -- and can exceed usersTotal,
                         which counts Entra users only)
           entraDevices  every device object of the Entra directory (GET /beta/devices/$count)
     #>
-    @('usersAdOnly', 'entraDevices')
+    @()
 }
 
-# #719: Invardia refuses the WHOLE record above 40 Counts keys (packages/core uplink.ts COUNTS_MAX_KEYS = 40: more than 40
-# is refused, 40 is taken); every value a whole number >= 0. SI kept two spare (38) until #1387 used them for usersTotal /
-# groups: SI now sends at most 40 -- the limit, never above it. The framework client (AitUplink.ps1, byte-identical to sync/)
-# keeps the first 40 keys by name -- SI still shapes the heartbeat's Counts itself, by priority, at most 40
-# (ConvertTo-SITelemetryCountsWire, called by ConvertTo-SITelemetryWire) -- the safe path. A NEW key needs an old one out.
+# #719 / #1743: Invardia refuses the WHOLE record above 60 Counts keys (raised from 40, live 2026-12-19, ADOPTION-TRUTH-1);
+# every value a whole number >= 0. The framework client (AitUplink.ps1, byte-identical to main's sync/_AitUplink.ps1, which
+# SI does not change) still keeps the first 40 keys by name -- so SI shapes the heartbeat's Counts itself, by priority, at
+# most 60 (ConvertTo-SITelemetryCountsWire, called by ConvertTo-SITelemetryWire) and puts them on the report in place of
+# the client's: the safe path, and the only one that carries more than 40.
 function Get-SITelemetryCountMaxKeysState {
     <# The value of $script:SITelemetryCountMaxKeys, made on first use in the scope that reads it: a function loaded by an outer script and called from an engine's script finds it set (the lists never depend on the caller's scope). #>
-    if ($null -eq $script:SITelemetryCountMaxKeys) { $script:SITelemetryCountMaxKeys = 40 }
+    if ($null -eq $script:SITelemetryCountMaxKeys) { $script:SITelemetryCountMaxKeys = 60 }
     , $script:SITelemetryCountMaxKeys
 }
 $script:SITelemetryCountMaxKeys = $null; $null = Get-SITelemetryCountMaxKeysState
@@ -278,7 +279,7 @@ function Get-SITelemetryCountMaxKeys { (Get-SITelemetryCountMaxKeysState) }
 function ConvertTo-SITelemetryCountsWire {
     <#
         PURE. The heartbeat's Counts as they go on the wire (#719): only the agreed names, each key ^[a-z][A-Za-z0-9]{0,30}$,
-        each value a whole number >= 0 ([long]), at most 40 keys (the agreed order). $null when nothing is left.
+        each value a whole number >= 0 ([long]), at most 60 keys (the agreed order). $null when nothing is left.
     #>
     param([AllowNull()][System.Collections.IDictionary]$Counts)
     if ($null -eq $Counts -or $Counts.Count -eq 0) { return $null }
@@ -1075,12 +1076,13 @@ function Get-SIDirectoryCounts {
 
 function Get-SIEntraDeviceCount {
     <#
-        #1736 C (prepared): every device object of the Entra directory -- ONE GET /beta/devices/$count (ConsistencyLevel:
-        eventual) with the collection identity's Device.Read.All (config/permissions.locked.json: every install holds it).
-        $null when it cannot be read. -Token / -Invoke { param($Uri, $Headers) } are the seams; a test session without them
-        never calls out. Never throws.
+        #1736 C / #1743 (6): every device object of the Entra directory -- ONE GET /beta/devices/$count (ConsistencyLevel:
+        eventual) with the collection identity's Device.Read.All (config/permissions.locked.json). An install whose identity
+        cannot read devices yet (401 / 403) leaves the number OUT -- never 0 -- and says so in ONE plain line (-Log, default
+        Write-Host); any other failure leaves it out too. -Token / -Invoke { param($Uri, $Headers) } are the seams; a test
+        session without them never calls out. Never throws.
     #>
-    param([string]$Token, [scriptblock]$Invoke)
+    param([string]$Token, [scriptblock]$Invoke, [scriptblock]$Log)
     try {
         if (-not $Invoke) {
             if (Get-Module -Name Pester) { return $null }
@@ -1095,18 +1097,24 @@ function Get-SIEntraDeviceCount {
         }
         if ([string]::IsNullOrWhiteSpace($Token)) { return $null }
         ConvertTo-SITelemetryCount ([string](& $Invoke 'https://graph.microsoft.com/beta/devices/$count' @{ Authorization = ('Bearer ' + $Token); ConsistencyLevel = 'eventual' })).Trim()
-    } catch { $null }
+    } catch {
+        if ("$($_.Exception.Message)" -match '\b40[13]\b|Forbidden|Unauthorized|Authorization_RequestDenied') {
+            $line = " [INFO] Today's status report goes without the number of Entra devices: SecurityInsight's identity may not read Entra devices yet (Microsoft Graph Device.Read.All)."
+            try { if ($Log) { & $Log $line } else { Write-Host $line } } catch { }
+        }
+        $null
+    }
 }
 
 function Get-SITelemetryPreparedCounts {
     <# #1736 C: the prepared numbers (Get-SITelemetryPreparedCountNames), each only when it was read. -AdOnly: the AD-only users
        already counted for 'users' ($null = not read); -EntraDevices: the read (default Get-SIEntraDeviceCount). -Only: the
-       names wanted -- nothing is read for another. Never throws. #>
-    param([AllowNull()]$AdOnly, [scriptblock]$EntraDevices, [string[]]$Only = (Get-SITelemetryPreparedCountNames))
+       names wanted -- nothing is read for another; -Log gets the one line of a refused devices read. Never throws. #>
+    param([AllowNull()]$AdOnly, [scriptblock]$EntraDevices, [string[]]$Only = @('usersAdOnly', 'entraDevices'), [scriptblock]$Log)
     $o = [ordered]@{}
     if ($Only -contains 'usersAdOnly') { $v = ConvertTo-SITelemetryCount $AdOnly; if ($null -ne $v) { $o['usersAdOnly'] = [long]$v } }
     if ($Only -contains 'entraDevices') {
-        if (-not $EntraDevices) { $EntraDevices = { Get-SIEntraDeviceCount } }
+        if (-not $EntraDevices) { $EntraDevices = { Get-SIEntraDeviceCount -Log $Log } }
         $v = $null; try { $v = ConvertTo-SITelemetryCount (& $EntraDevices) } catch { $v = $null }
         if ($null -ne $v) { $o['entraDevices'] = [long]$v }
     }
@@ -1153,9 +1161,9 @@ function Get-SITelemetryHeartbeatCounts {
             try { if ($Log) { & $Log $line } else { Write-Host $line } } catch { }
         }
     }
-    # #1736 C: a prepared number is read and sent only once its name is an agreed one (none is today)
-    $agreed = @(Get-SITelemetryPreparedCountNames | Where-Object { (Get-SITelemetryCountNamesState) -ccontains $_ })
-    if ($agreed.Count -gt 0) { $pc = Get-SITelemetryPreparedCounts -AdOnly $adOnly -EntraDevices $EntraDevices -Only $agreed; foreach ($k in @($pc.Keys)) { $c[$k] = $pc[$k] } }
+    # #1743 (6): usersAdOnly (the AD part 'users' already read) and entraDevices (one Graph $count), each only when read
+    $agreed = @('usersAdOnly', 'entraDevices' | Where-Object { (Get-SITelemetryCountNamesState) -ccontains $_ })
+    if ($agreed.Count -gt 0) { $pc = Get-SITelemetryPreparedCounts -AdOnly $adOnly -EntraDevices $EntraDevices -Only $agreed -Log $Log; foreach ($k in @($pc.Keys)) { $c[$k] = $pc[$k] } }
     # #1652: devices = the ONE rule's count in the Pro database (sidata.vLicensedDeviceCount), the licence banner's number
     $d = Get-SIDeviceCountRead -SqlRows $SqlRows
     if ($null -ne $d['Count']) { $c['devices'] = $d['Count'] }

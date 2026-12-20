@@ -154,7 +154,8 @@ $script:SIHeartbeatFields = @{
     # #1567: SignIn (framework HEARTBEAT-FIELDS, Invardia's any-product SIGNIN_STATE_CONTRACT, soft) after Sizing
     # 3.1.86: WebApp (framework WEBAPP-HEALTH-SIGNAL-1 + HEARTBEAT-FIELDS, Invardia's any-product WEBAPP_STATE_CONTRACT) last
     # #1639: TrustLayer (framework CUSTOMER-TRUST-LAYER-1 + HEARTBEAT-FIELDS, soft; LIVE at Invardia since 2026-12-09) after WebApp
-    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup')
+    # 3.1.107 (framework HEARTBEAT-FIELDS v17, live at Invardia 2026-12-19): Backup and SettingsChanged last
+    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Backup', 'SettingsChanged')
     # REMOVE-ME (#719): the rings whose heartbeat carries each field while its switch is 'auto' -- EVERY ring since 2026-10-17
     # (Invardia's validator has taken the eight fields since its migration 118; owner: "i want data" / "i need to see it in my
     # backend via telemetry"). SI_Uplink_Send<Field> 'off' still turns a field off per install; then drop the switches.
@@ -201,7 +202,12 @@ $script:SIHeartbeatFields = @{
                          # 3.1.97 (framework HEARTBEAT-FIELDS v14 / ENDPOINTS 8.9): ResourceGroup -- the install's own resource group name,
                          # a top-level SOFT string. LIVE at Invardia 2026-12-16 (d4d596334, migration 284): every install sends it --
                          # it is in AlwaysSentFields, so it has no switch
-                         ResourceGroup = @(0, 1, 2, 3) }
+                         ResourceGroup = @(0, 1, 2, 3)
+                         # 3.1.107 (framework HEARTBEAT-FIELDS v17, Invardia LIVE 2026-12-19 18:36Z, heartbeatstate.ts
+                         # BACKUP_STATE_CONTRACT, soft: a bad block drops alone): every ring; SI_Uplink_SendBackup /
+                         # SI_Uplink_SendSettingsChanged 'off' still turns one off per install
+                         Backup = @(0, 1, 2, 3)
+                         SettingsChanged = @(0, 1, 2, 3) }
     # #1548: the fields EVERY install sends on every heartbeat, whatever their SI_Uplink_Send<Field> says (the owner wants them
     # daily from every install; a test's -Switch still overrides)
     # 3.1.97: ResourceGroup too (framework HEARTBEAT-FIELDS v14, live at Invardia: "Send resourceGroup from 3.1.97")
@@ -212,7 +218,8 @@ $script:SIHeartbeatFields = @{
     # #1548: Sizing (at most 12 000 bytes, Invardia's SIZING_MAX_BYTES) goes after Database -- never the first field dropped
     # 3.1.86: WebApp (six small keys) goes late -- the web app restart control reads "not known" without it
     # #1639: TrustLayer (at most ~2.5 KB: 10 certificates, 40 names) goes late -- the trust layer control reads "not known" without it
-    DropOrder        = @('Jobs', 'ScopedDirectory', 'SupportSessions', 'SupportChanges', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Warnings', 'Pipeline')
+    # 3.1.107: SettingsChanged and Backup (two small blocks) go early, right after Jobs -- Invardia reads "not told" without them
+    DropOrder        = @('Jobs', 'SettingsChanged', 'Backup', 'ScopedDirectory', 'SupportSessions', 'SupportChanges', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
@@ -395,6 +402,11 @@ $script:SIHeartbeatFields = @{
         # keys in this order, each only when known; enabled and readUtc required. NEVER the PEM.
         TrustLayer = @('enabled', 'certs', 'notMounted', 'invalidBlocks', 'state', 'reason', 'readUtc')
         TrustCert  = @('subject', 'thumbprint', 'notAfter')
+        # 3.1.107 (framework HEARTBEAT-FIELDS v17; Invardia heartbeatstate.ts BACKUP_STATE_CONTRACT): EXACTLY these keys in this
+        # order, every one always there (a time not known is null); what = plain words, never a server, account or file name
+        Backup          = @('lastGoodUtc', 'lastTriedUtc', 'result', 'what')
+        # a count only -- no names, no values: not which setting, not who changed it, not what it was or is
+        SettingsChanged = @('count24h', 'lastUtc')
         # #1548: EXACTLY Invardia's sizingItem fields (heartbeatstate.ts:106-114, the order SI sends them in) -- an item's
         # 'alwaysOn' is NOT one (an unknown key dropped the whole block; WEBAPP-ONDEMAND-1 point 4 reports the choice ONLY as
         # Sizing.webAppAlwaysOn). dtuAvgPct7d / cpuAvgPct7d / cpuMaxPct7d: an sql item only (SIZING_SQL_LOAD, :105)
@@ -670,6 +682,8 @@ $script:SIHeartbeatFields = @{
     UpdateWaitsEndedMinutes = 30
     # #1735: the newest copy of the settings the daily job took is older than this
     ConfigBackupMaxHours = 48
+    # 3.1.107 Backup.what: what the backup holds, in plain words (never a server, account or file name)
+    BackupWhat = 'configuration'
     # 2026-10-25: a scheduled collection held back by a pipeline run is said for this long after it (cfg.InstallState 'CollectionHeld')
     CollectionHeldHours = 24
     # #1096: the verification job's pipeline check (cfg.InstallState 'OutsidePipeline') is said while it is at most this old
@@ -1381,6 +1395,31 @@ function Test-SIHeartbeatField {
             if ($Value.complete -and ($Value.groupsFresh -ne $Value.groupsNamed -or $Value.appState -ne 'fresh')) { return 'ScopedDirectory.complete is true while a group or the application is not fresh' }
             return ''
         }
+        'Backup' {
+            # 3.1.107 (framework HEARTBEAT-FIELDS v17; heartbeatstate.ts BACKUP_STATE_CONTRACT): EXACTLY { lastGoodUtc, lastTriedUtc,
+            # result, what } -- the two times ISO-8601 UTC or null, result ok | failed | none (required), what plain words
+            # (^[A-Za-z][A-Za-z ,()-]{0,59}$: no dot, slash, @, colon or digit -- a server, an account or a file name does not fit).
+            # 'ok' needs a good copy; a good copy is never newer than the last try. Not known = the field is left out.
+            if ($null -eq $Value) { return 'Backup is null (left out when the backup''s record was not read)' }
+            $w = & $exact $Value $c.Fields.Backup 'Backup'; if ($w) { return $w }
+            foreach ($k in 'lastGoodUtc', 'lastTriedUtc') { if (-not (& $isTime $Value.$k)) { return ("Backup.{0} is not ISO-8601 UTC or null" -f $k) } }
+            if (-not (& $inList $Value.result @('ok', 'failed', 'none') $false)) { return ("Backup.result '{0}' is not ok / failed / none" -f $Value.result) }
+            if (-not ($Value.what -is [string] -and $Value.what -cmatch '^[A-Za-z][A-Za-z ,()-]{0,59}$')) { return 'Backup.what is not plain words (letters, spaces and , ( ) - only, at most 60)' }
+            if ($Value.result -eq 'ok' -and $null -eq $Value.lastGoodUtc) { return 'Backup.result is ok without a good copy' }
+            if ($Value.result -eq 'none' -and ($null -ne $Value.lastGoodUtc -or $null -ne $Value.lastTriedUtc)) { return 'Backup.result is none while a try is recorded' }
+            if ($null -ne $Value.lastGoodUtc -and $null -ne $Value.lastTriedUtc -and [string]::CompareOrdinal([string]$Value.lastGoodUtc, [string]$Value.lastTriedUtc) -gt 0) { return 'Backup.lastGoodUtc is after lastTriedUtc' }
+            return ''
+        }
+        'SettingsChanged' {
+            # 3.1.107 (framework HEARTBEAT-FIELDS v17): EXACTLY { count24h (whole 0..1000000, required), lastUtc (ISO-8601 UTC or
+            # null) } -- no names and no values
+            if ($null -eq $Value) { return 'SettingsChanged is null (left out when the change record was not read)' }
+            $w = & $exact $Value $c.Fields.SettingsChanged 'SettingsChanged'; if ($w) { return $w }
+            if ($null -eq $Value.count24h -or -not (& $isInt $Value.count24h) -or $Value.count24h -gt 1000000) { return 'SettingsChanged.count24h is not a whole number 0..1000000' }
+            if (-not (& $isTime $Value.lastUtc)) { return 'SettingsChanged.lastUtc is not ISO-8601 UTC or null' }
+            if ($Value.count24h -gt 0 -and $null -eq $Value.lastUtc) { return 'SettingsChanged.lastUtc is missing while changes are counted' }
+            return ''
+        }
         default { return "not a heartbeat field: $Name" }
     }
 }
@@ -1503,8 +1542,18 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
 -- WEBAPP-ONDEMAND-1 v3 point 9: the Support app's sizing record (Sizing.webAppAlwaysOnSource 'support' when it set the tag)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'SizingSupport';
--- #1735 item 9: from 3.1.107 the backup job reports its own last good copy (heartbeat Backup field, Invardia live 2026-12-19).
--- 3.1.106 reads no backup age here: the engine role may not read the backup table, and this release adds no database right
+-- 3.1.107 (#1735 item 9, HEARTBEAT-FIELDS v17 Backup + si-data-1408): the backup job's OWN record of its last try and its last
+-- good copy (Save-SIConfigBackupState: the job runs as the engine and writes it here). Never the backup table itself -- the engine
+-- role may not read it -- so no new database right
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'ConfigBackupState';
+-- 3.1.107 (HEARTBEAT-FIELDS v17 SettingsChanged): how many settings were changed in the last 24 hours and when the last change
+-- was -- from the change journal the engine role already reads (one journal row per changed setting); a count only, no names
+IF OBJECT_ID(N'cfg.ConfigJournal') IS NOT NULL
+    INSERT @r (K, Name, T1, N1)
+    SELECT N'setchg', N'SettingsChanged',
+           (SELECT MAX(j.CommittedUtc) FROM cfg.ConfigJournal AS j WHERE j.Entity = N'setting'),
+           (SELECT COUNT_BIG(*) FROM cfg.ConfigJournal AS j WHERE j.Entity = N'setting' AND j.CommittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME()));
 -- #1639: the customer CA layer as the updater read it (TrustLayer: the heartbeat's block and si-trust-1801..1804)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'TrustLayer';
@@ -3513,7 +3562,14 @@ function Get-SIHeartbeatUpdateHold {
     $h = if ($o -and $o.PSObject.Properties['code'] -and $o.code -and $o.code.PSObject.Properties['hold']) { "$($o.code.hold)".Trim() } else { '' }
     # (a block that was taken away since the updater's last run is no hold any more)
     if ($h -and $h -notlike 'BLOCK: *') { return (& $held ($b[2] + ($h -replace '^HELD:\s*', ''))) }
-    if ($off) { return [pscustomobject][ordered]@{ hold = $false; lastResultReason = ($b[1] + 'feature releases wait, security releases are installed') } }
+    # #1722 (framework UPDATE-1.6 (g)): said plainly what the install waits for -- only rings 2 and 3 carry the security mark, so an install
+    # on ring 0 or 1 waits for nothing
+    if ($off) {
+        $ringNow = if ($o -and $o.PSObject.Properties['code'] -and $o.code -and $o.code.PSObject.Properties['ring'] -and "$($o.code.ring)" -match '^[0-3]$') { [int]"$($o.code.ring)" } else { -1 }
+        $what = if ($ringNow -in 0, 1) { "nothing is installed: on ring $ringNow no release is marked as a security release, and feature releases are not installed until updates are on" }
+                else { 'it waits only for a security release from Invardia; feature releases are not installed until updates are on' }
+        return [pscustomobject][ordered]@{ hold = $false; lastResultReason = (& $txt ($b[1] + $what)) }
+    }
     [pscustomobject][ordered]@{ hold = $false }
 }
 
@@ -3774,6 +3830,52 @@ function Test-SIHeartbeatDatabaseNearFull {
     return ([double]$u -ge ([double]$m * $Pct / 100.0))
 }
 
+function ConvertTo-SIHeartbeatBackupRecord {
+    <# PURE. 3.1.107: the backup job's own record (the cfg.InstallState row 'ConfigBackupState' of the heartbeat's settings read:
+       Txt = { lastGoodUtc, lastTriedUtc, result }) as @{ LastGood; LastTried ([datetime] UTC or $null); Result }, or $null when
+       there is no row or it does not read. #>
+    param($Row)
+    if ($null -eq $Row) { return $null }
+    $o = $null
+    try { $o = [string](Get-SIHeartbeatRowValue $Row 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ($null -eq $o -or -not $o.PSObject.Properties['result'] -or "$($o.result)" -notin @('ok', 'failed')) { return $null }
+    $good = if ($o.PSObject.Properties['lastGoodUtc']) { ConvertTo-SIHeartbeatTime $o.lastGoodUtc } else { $null }
+    $tried = if ($o.PSObject.Properties['lastTriedUtc']) { ConvertTo-SIHeartbeatTime $o.lastTriedUtc } else { $null }
+    if ($null -eq $tried) { return $null }
+    [pscustomobject]@{ LastGood = $good; LastTried = $tried; Result = [string]$o.result }
+}
+
+function ConvertTo-SIHeartbeatBackup {
+    <# PURE. 3.1.107 (framework HEARTBEAT-FIELDS v17 Backup): the field from the backup job's own record -- { lastGoodUtc,
+       lastTriedUtc, result ok | failed, what 'configuration' }; $null (left out: "not told") when there is no record yet or it
+       does not read. 'none' is never sent: an install without a record may still have copies from before 3.1.107. #>
+    param($Row)
+    $b = ConvertTo-SIHeartbeatBackupRecord $Row
+    if ($null -eq $b) { return $null }
+    $res = $b.Result
+    if ($res -eq 'ok' -and $null -eq $b.LastGood) { return $null }
+    [pscustomobject][ordered]@{
+        lastGoodUtc = $(if ($null -ne $b.LastGood) { ConvertTo-SIHeartbeatUtc $b.LastGood } else { $null })
+        lastTriedUtc = (ConvertTo-SIHeartbeatUtc $b.LastTried)
+        result = $res
+        what = [string]$script:SIHeartbeatFields.BackupWhat
+    }
+}
+
+function ConvertTo-SIHeartbeatSettingsChanged {
+    <# PURE. 3.1.107 (framework HEARTBEAT-FIELDS v17 SettingsChanged): { count24h, lastUtc } from the heartbeat's 'setchg' row
+       (N1 = the setting changes of the last 24 hours in the change journal, T1 = the newest); $null when the journal was not
+       read (no row). No names and no values -- there are none to send. #>
+    param($Row)
+    if ($null -eq $Row) { return $null }
+    $n = ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $Row 'N1')
+    if ($null -eq $n) { $n = 0 }
+    if ($n -gt 1000000) { $n = 1000000 }
+    $last = ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatRowValue $Row 'T1')
+    if ($n -gt 0 -and $null -eq $last) { return $null }
+    [pscustomobject][ordered]@{ count24h = [int]$n; lastUtc = $last }
+}
+
 function ConvertTo-SIHeartbeatTrustLayer {
     <#
         PURE. #1639: the heartbeat's TrustLayer from the updater's record (cfg.InstallState 'TrustLayer' -- { block, decision,
@@ -3880,8 +3982,9 @@ function Get-SIHeartbeatWarnings {
           si-upd-0826   #1728: the run an update waited for ended more than 30 minutes ago, no other run is going, and the update has
                         still not started (Get-SIHeartbeatUpdateWait) -- a warning only; since = when that run ended
           si-data-1408  #1735: the daily job caj-si-config-backup is there on its timer and its newest copy of the settings is older
-                        than 48 hours (cfg.ConfigBackup, TriggerKind scheduled); since = that copy's time, or when the job was last
-                        changed when it never took one. Never from an install without the job
+                        than 48 hours (3.1.107: the job's own record cfg.InstallState 'ConfigBackupState' lastGoodUtc); since =
+                        that copy's time, or when the job was last changed when it never took one. Never from an install without
+                        the job, nor before the job wrote its record (a heartbeat warning only: Invardia's ticket is the Backup field's)
           si-flow-1202  2026-10-25: a scheduled collection found a pipeline run going and skipped or waited (cfg.InstallState
                         'CollectionHeld' atUtc within 24 hours, engine/_shared/SI-CollectionRunGate.ps1) -- information only;
                         since = that collection's time
@@ -4056,15 +4159,13 @@ function Get-SIHeartbeatWarnings {
     }
     # #1728: ... or the run it waited for has ended and the update has still not started
     try { $uw = Get-SIHeartbeatUpdateWait -Rows $Rows -NowUtc $NowUtc; if ($uw -and $uw.Overdue) { & $add $c.WarningCodes.UpdateWaitsRunEnded $uw.EndedUtc } } catch { }
-    # (#1735: the heartbeat field Backup carries the same once it is live at Invardia; its ticket comes from there, not from this code)
-    # #1735 item 9: from 3.1.107 the backup job reports its own last good copy (heartbeat Backup field, Invardia live 2026-12-19).
-    # In 3.1.106 the heartbeat's read sends no 'ConfigBackupLast' row (no new database right), so si-data-1408 is not sent; the
-    # check below stays for the rows a later release sends.
-    # #1735: the daily copy of the settings -- only where the job is there on its timer, and only when its copies could be read
+    # #1735 / 3.1.107: the daily copy of the settings -- only where the job is there on its timer, and only from the backup job's
+    # OWN record (cfg.InstallState 'ConfigBackupState': its last try and last good copy; no record = nothing said). A warning of
+    # the heartbeat only: at Invardia the ticket comes from the Backup field (its own condition), never from this code.
     $bj = @(@($ArmJobs) | Where-Object { $_ -and [string]$_.Key -eq 'config-backup' -and [string]$_.Trigger -eq 'Schedule' })[0]
-    $br = & $stateRow 'ConfigBackupLast'
-    if ($bj -and $br) {
-        $last = ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $br 'T1')
+    $brec = ConvertTo-SIHeartbeatBackupRecord (& $stateRow 'ConfigBackupState')
+    if ($bj -and $brec) {
+        $last = $brec.LastGood
         if ($null -eq $last) { $last = ConvertTo-SIHeartbeatTime $bj.Modified }
         if ($null -ne $last -and ($NowUtc - $last).TotalHours -gt [double]$c.ConfigBackupMaxHours) { & $add $c.WarningCodes.ConfigBackupOld $last }
     }
@@ -5103,7 +5204,7 @@ function New-SIHeartbeatFields {
 
         # the settings database: Pipeline, Jobs, Update, Mail, Warnings
         $cfgRead = $(if ($null -ne $CfgRows) { 'ok' } else { '' })
-        if ($null -eq $CfgRows -and $CfgInvoke -and (& $want @('Pipeline', 'Jobs', 'Update', 'Mail', 'Warnings', 'Sizing', 'TrustLayer'))) {
+        if ($null -eq $CfgRows -and $CfgInvoke -and (& $want @('Pipeline', 'Jobs', 'Update', 'Mail', 'Warnings', 'Sizing', 'TrustLayer', 'Backup', 'SettingsChanged'))) {
             try { $CfgRows = @(& $CfgInvoke (Get-SIHeartbeatFieldsCfgSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }); $cfgRead = 'ok' }
             catch { $CfgRows = $null; $cfgRead = 'failed'; $problems.Add(('the settings database could not be read ({0})' -f $_.Exception.Message)) }
         }
@@ -5733,6 +5834,17 @@ function New-SIHeartbeatFields {
                 $tro = $null; try { $tro = [string](Get-SIHeartbeatRowValue $tr 'Txt') | ConvertFrom-Json -ErrorAction Stop } catch { $tro = $null }
                 if ($null -eq $tro) { $problems.Add('the customer CA record could not be read -- TrustLayer is left out'); return }
                 ConvertTo-SIHeartbeatTrustLayer -Record $tro -NowUtc $NowUtc
+            }
+            # 3.1.107 (framework HEARTBEAT-FIELDS v17): the backup job's own record (cfg.InstallState 'ConfigBackupState', this
+            # tick's ONE settings read) -- no record yet = left out ("not told"), never a made-up "no backup"
+            Backup = {
+                if ($null -eq $CfgRows) { return }
+                ConvertTo-SIHeartbeatBackup -Row @(Get-SIHeartbeatRowsOf @($CfgRows) 'state' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'ConfigBackupState' })[0]
+            }
+            # 3.1.107: the count of changed settings in the last 24 hours and the last change (the change journal, same read)
+            SettingsChanged = {
+                if ($null -eq $CfgRows) { return }
+                ConvertTo-SIHeartbeatSettingsChanged -Row @(Get-SIHeartbeatRowsOf @($CfgRows) 'setchg')[0]
             }
         }
         foreach ($n in $c.Names) {

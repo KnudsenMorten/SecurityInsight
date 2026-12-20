@@ -168,9 +168,18 @@ function Request-SIUpdaterCommunityCode {
         trusts); DownloadPrefix (default https://).
     #>
     param([Parameter(Mandatory)][ValidateRange(0, 3)][int]$Ring, [long]$AppliedSequence = -1, [AllowEmptyString()][string]$RunningVersion = '',
-          [long]$AcceptManualStepSequence = -1, [AllowEmptyString()][string]$BaseUrl = '', [System.Collections.IDictionary]$Seams = @{})
+          [long]$AcceptManualStepSequence = -1, [AllowEmptyString()][string]$BaseUrl = '', [System.Collections.IDictionary]$Seams = @{},
+          # #1722 (framework UPDATE-1.6 (g)): updates switched off -- GET .../community/<ring>?featureUpdatesOff=true&runningVersion=<v>;
+          # Invardia answers only with this ring's security release newer than <v> (or the signed rollback from one), else 204.
+          # No readable running version = no call: Action 'off', said in one line, nothing installed
+          [switch]$FeatureUpdatesOff)
     $res = { param($a, $why, $m = $null, $seq = -1, $dl = '', $ms = '', $code = 0)
         New-SIInvardiaManifestResult -Kind 'code' -Action $a -Reason $why -Manifest $m -Sequence $seq -DownloadUrl $dl -ManualStep $ms -StatusCode $code }
+    $offRv = ''
+    if ($FeatureUpdatesOff) {
+        $offRv = ConvertTo-SIInvardiaRunningVersion "$RunningVersion"
+        if (-not $offRv) { return (& $res 'off' 'updates are switched off and the version this install runs could not be read -- Invardia is not asked for a security release, and nothing is installed; the next run reads it again') }
+    }
     try {
         if (-not (Get-Command -Name Test-SICommunityChannelEntry -ErrorAction SilentlyContinue)) {
             $root = Find-SIUpdaterCommunityRoot
@@ -179,6 +188,7 @@ function Request-SIUpdaterCommunityCode {
         }
         $base = if ("$BaseUrl".Trim()) { "$BaseUrl".Trim() } else { $script:SIUpdaterCommunityBaseUrl }
         $url = Get-SIUpdaterCommunityManifestUri -BaseUrl $base -Ring $Ring
+        if ($FeatureUpdatesOff) { $url = '{0}?featureUpdatesOff=true&runningVersion={1}' -f $url, [uri]::EscapeDataString($offRv) }
         $get = if ($Seams -and $Seams['GetManifest']) { $Seams['GetManifest'] } else { { param($u) Invoke-SIUpdaterCommunityManifestHttp -Url $u } }
         $ans = $null
         # 503 / 429: asked again after Retry-After (at most 120 s, 30 s without one), at most 3 attempts (engine/_shared/
@@ -187,7 +197,7 @@ function Request-SIUpdaterCommunityCode {
         $onWait = { param($st, $s, $n) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog ("the Community manifest answered {0} -- asked again in {1} s (attempt {2} of 3)" -f $st, $s, ($n + 1)) } }
         try { $ans = Invoke-SIInvardiaRetry -Call { & $get $url } -Sleep $sleep -OnWait $onWait } catch { return (& $res 'network' ("the Community manifest could not be read: {0}" -f $_.Exception.Message)) }
         $st = [int]$ans.Status
-        if ($st -eq 204) { return (& $res 'none' ("nothing is released for ring {0} (code)" -f $Ring) $null -1 '' '' 204) }
+        if ($st -eq 204) { return (& $res 'none' $(if ($FeatureUpdatesOff) { "no security release from Invardia for this install (ring {0}; it runs {1}) -- nothing to install" -f $Ring, $offRv } else { "nothing is released for ring {0} (code)" -f $Ring }) $null -1 '' '' 204) }
         if ($st -eq 404) { return (& $res 'notfound' ("Invardia knows no Community ring {0} (404)" -f $Ring) $null -1 '' '' 404) }
         # #1493 (Invardia's rule): only a PASSING fault is 'network' -- no answer, 429 (slow down) or 5xx; nothing changed and
         # the next run asks again (the heartbeat reads nothing-to-do). Any other answer (403, 410, ...) lasts until someone

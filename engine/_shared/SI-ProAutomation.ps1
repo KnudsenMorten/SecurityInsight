@@ -28,12 +28,14 @@
 $script:SIProAuto = @{
     Switches = [ordered]@{
         SI_LicenseRequest_Auto    = @{ Env = 'SI_LICENSE_REQUEST_AUTO';    Label = 'automatic licence request';  OffText = 'automatic licence request is off' }
-        SI_InvardiaUpdate_Enabled = @{ Env = 'SI_INVARDIA_UPDATE_ENABLED'; Label = 'Pro updates from Invardia'; OffText = 'Pro updates from Invardia are off'; OffWhat = 'only security releases are installed' }
+        SI_InvardiaUpdate_Enabled = @{ Env = 'SI_INVARDIA_UPDATE_ENABLED'; Label = 'Pro updates from Invardia'; OffText = 'Pro updates from Invardia are off'; OffWhat = 'only security releases from Invardia are installed; feature releases wait until updates are on again' }
     }
-    # >>> THE SWITCH (#1722): does a SECURITY release install although the customer switched updates off? $false = NO: off means nothing is
-    # installed, as the setting's text promises. It overrides a customer's own choice, so only the owner's decision turns it on (asked
-    # 2026-12-19, decision 6d1ec645-6afb-f111-98e5-000d3abb1c90) -- together with the setting's text.
-    SecurityPassesSwitch = $false
+    # >>> THE SWITCH (#1722, framework UPDATE-1.6 (g)): does a SECURITY release install although the customer switched updates off?
+    # ON by the owner's decision 6d1ec645-6afb-f111-98e5-000d3abb1c90 (by mail 2026-12-19, to "may our own security releases install
+    # where a customer has switched updates off?": "Yes, security releases install anyway"). Only a release whose SIGNED manifest says
+    # lane "security" (or the signed rollback from one the install took) passes; a hold, a manual step, a minimum version and a stopped
+    # updater still win. The setting's text says so everywhere it is described. $false = off means nothing is installed.
+    SecurityPassesSwitch = $true
     RemailDays   = 7
     NoticeSecret = 'SI-LicenceRequest-Notice'
 }

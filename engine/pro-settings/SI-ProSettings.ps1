@@ -152,17 +152,27 @@ function New-SIProSettingsStore {
                 if ($openErr) {
                     $sx = $openErr.Exception; while ($sx -and -not ($sx -is [System.Data.SqlClient.SqlException]) -and $sx.InnerException) { $sx = $sx.InnerException }
                     if (-not ($sx -is [System.Data.SqlClient.SqlException]) -or [int]$sx.Number -ne 18456) { throw $openErr }
-                    $cn.Dispose()
-                    Start-Sleep -Seconds 3
-                    $tokenCache.Token = & $getToken -Fresh
-                    $tokenCache.Until = & $untilOf -Token $tokenCache.Token -Now ([datetime]::UtcNow)
-                    $cn = & $newCn $cs $tokenCache.Token
-                    # refused again with a fresh token: say WHICH identity needs the grant, in plain words (rc.465, MarkDone)
-                    try { $cn.Open() }
-                    catch {
-                        $sx2 = $_.Exception; while ($sx2 -and -not ($sx2 -is [System.Data.SqlClient.SqlException]) -and $sx2.InnerException) { $sx2 = $sx2.InnerException }
-                        if (-not ($sx2 -is [System.Data.SqlClient.SqlException]) -or [int]$sx2.Number -ne 18456) { throw }
-                        throw (& $loginText -Token $tokenCache.Token -Server $srv -Database $db -ServerText $sx2.Message)
+                    # 3.1.107 (a customer install 2026-12-19, run 71db26e5): one refused sign-in, and the sign-in a few seconds
+                    # later worked -- a refused sign-in is tried again with a FRESH token after 3, 5 and 10 s; refused every time
+                    # is the answer (which identity needs the grant)
+                    $loginWaits = @(3, 5, 10)
+                    for ($li = 0; $li -lt $loginWaits.Count; $li++) {
+                        $cn.Dispose()
+                        Start-Sleep -Seconds ([int]$loginWaits[$li])
+                        $tokenCache.Token = & $getToken -Fresh
+                        $tokenCache.Until = & $untilOf -Token $tokenCache.Token -Now ([datetime]::UtcNow)
+                        $cn = & $newCn $cs $tokenCache.Token
+                        # refused again with a fresh token: say WHICH identity needs the grant, in plain words (rc.465, MarkDone)
+                        $loginErr = $null
+                        try { $cn.Open() }
+                        catch {
+                            $sx2 = $_.Exception; while ($sx2 -and -not ($sx2 -is [System.Data.SqlClient.SqlException]) -and $sx2.InnerException) { $sx2 = $sx2.InnerException }
+                            if (-not ($sx2 -is [System.Data.SqlClient.SqlException]) -or [int]$sx2.Number -ne 18456) { throw }
+                            $loginErr = $sx2
+                        }
+                        if (-not $loginErr) { break }
+                        if ($li + 1 -ge $loginWaits.Count) { $cn.Dispose(); throw (& $loginText -Token $tokenCache.Token -Server $srv -Database $db -ServerText $loginErr.Message) }
+                        Write-Host ('       the database {0} refused the sign-in again -- trying once more with a fresh token in {1} s ({2}/{3})' -f $db, [int]$loginWaits[$li + 1], ($li + 2), $loginWaits.Count) -ForegroundColor DarkYellow
                     }
                 }
                 # mode 'transaction' (-p = { param($TxInvoke) }): ONE connection, ONE transaction for everything the body sends

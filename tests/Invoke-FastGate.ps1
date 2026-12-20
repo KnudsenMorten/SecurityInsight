@@ -185,6 +185,8 @@ function Get-SIFastGateMap {
         Hubs     = @($j.hubs | Where-Object { $_ } | ForEach-Object { [string]$_.path })
         # RELEASE-FLOW-2: the suites never in a quick gate, each with its reason (Remove-SIFastGateNotInGate)
         NotInGate = @($(if ($j.PSObject.Properties['notInGate']) { $j.notInGate }) | Where-Object { $_ -and "$($_.suite)".Trim() } | ForEach-Object { [pscustomobject]@{ Suite = [string]$_.suite; Why = [string]$_.why } })
+        # framework SCRIPT-PARSE-1: the tracked scripts the parse step leaves out, each with its reason (tests\_SIGateScriptParse.ps1)
+        ParseExclude = @($(if ($j.PSObject.Properties['scriptParse'] -and $j.scriptParse -and $j.scriptParse.PSObject.Properties['exclude']) { $j.scriptParse.exclude }) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ path = [string]$_.path; why = [string]$_.why } })
         Quick    = [pscustomobject]@{
             BroadOver = $(if ($j.quick -and $j.quick.broadOver) { [int]$j.quick.broadOver } else { 3 })
             NamedMax  = $(if ($j.quick -and $j.quick.namedMax) { [int]$j.quick.namedMax } else { 3 })
@@ -1405,6 +1407,16 @@ if ($SelectionFile) {
 }
 if ($ListOnly) { exit 0 }
 
+# ---- 3b. framework SCRIPT-PARSE-1: EVERY gate run parses EVERY *.ps1 tracked in git (whatever was selected, a lane's share and
+# -NoPester included) -- "parsed N scripts, 0 errors", red on any error or when N is not the tracked count minus the listed,
+# reasoned exclusions (fast-gate.map.json scriptParse.exclude). In parallel: seconds, not minutes.
+. (Join-Path $PSScriptRoot '_SIGateScriptParse.ps1')
+$parseSw = [Diagnostics.Stopwatch]::StartNew()
+$scriptParse = Invoke-SIGateScriptParse -SIRoot $siRoot -Exclude @($map.ParseExclude) -Throttle ([Math]::Max(2, [Environment]::ProcessorCount))
+$parseSw.Stop(); $phase['script parse'] = [Math]::Round($parseSw.Elapsed.TotalSeconds, 1)
+Write-Host ('  ' + $scriptParse.Line) -ForegroundColor $(if ($scriptParse.Ok) { 'DarkGray' } else { 'Red' })
+foreach ($pp in @($scriptParse.Problems)) { Write-Host ('    PARSE ' + $pp) -ForegroundColor Red }
+
 # ---- 4. THE RUN: every selected suite in its own process, in parallel -- the quick gate AND a full run, the same way ------
 # TEST-FAST (owner 2026-11-02: "redesign the tests so all do it the same way and we remove these limits"): no clock ends a
 # suite or the gate; a suite that prints NOTHING for -HangSeconds (5 min) is ended, red, by name; the others carry on
@@ -1505,13 +1517,16 @@ $runRes = @(Invoke-SIQuickGateRun -Items $items.ToArray() -Work $work -Throttle 
 $runSw.Stop()
 $outs = @($runRes | ForEach-Object { Get-SIQuickGateItemOutcome -Result $_ })
 $verdict = Get-SIQuickGateStatus -Outcomes $outs
+# SCRIPT-PARSE-1: a script that does not parse (or a count that differs) makes the gate red, whatever the suites say
+if (-not $scriptParse.Ok) { $verdict.Status = 'FAIL'; $verdict.Text = ('FAIL -- {0}; the suites: {1}' -f $scriptParse.Line, $verdict.Text) }
 $summary = [ordered]@{ Mode = $(if ($Full) { 'full' } else { 'quick' }); Base = "$Base"; Commit = "$(& git -C $repoRoot rev-parse HEAD 2>$null)".Trim(); Started = $started.ToString('o'); Seconds = 0; Status = $verdict.Status
                        Changed = $changed.Count; Suites = $reasons.Count; Runtimes = [ordered]@{}; Dotnet = @(); Unmapped = $unmapped; OverBudget = @($overBudget.Keys); Phases = $phase; Budget = $null
                        Stopped = @($verdict.Stopped); Hung = @($verdict.Hung); TimedOut = @(); NotRun = @(); StatusText = $verdict.Text
                        Limits = [ordered]@{ HangSeconds = $qHang; TargetSeconds = $map.Quick.TargetSeconds; Throttle = $qThrottle }
                        Only = @($onlyList)
                        CoreSet = $(if ($quickSel) { [bool]$quickSel.Core } else { $false }); Broad = $(if ($quickSel) { $quickSel.Broad } else { [ordered]@{} }); Hubs = $(if ($quickSel) { @($quickSel.Hubs) } else { @() })
-                       SuiteResults = @(); OwnerWords = [string]$fullRun.Words; NotInGate = $notInGate }
+                       SuiteResults = @(); OwnerWords = [string]$fullRun.Words; NotInGate = $notInGate
+                       ScriptParse = [ordered]@{ Ok = [bool]$scriptParse.Ok; Parsed = $scriptParse.Parsed; Errors = $scriptParse.Errors; Tracked = $scriptParse.Tracked; Excluded = $scriptParse.Excluded; Line = $scriptParse.Line; Problems = @($scriptParse.Problems) } }
 $global:LASTEXITCODE = 0
 $newDurations = @{ pwsh = @{}; ps51 = @{} }
 foreach ($rt in $qRuntimes) {
@@ -1572,6 +1587,7 @@ if ($summary.Budget) { Write-Host ('    {0}' -f $summary.Budget.Text) -Foregroun
 foreach ($n in @($verdict.Hung)) { $tn = @($runRes | Where-Object { $_.Name -eq $n })[0]; Write-Host ('  {0} HUNG: {1} -- printed nothing for {2:N0} min (after {3:N1} min), ended; red' -f $gateName, $n, ($qHang / 60.0), ($tn.Seconds / 60.0)) -ForegroundColor Red }
 foreach ($n in @($verdict.Skipped)) { Write-Host ('  {0} NOT GREEN (skipped tests are not passes): {1}' -f $gateName, $n) -ForegroundColor Red }
 Write-Host ('  {0} RESULT: {1} of {2} green -- {3}' -f $gateName, @($outs | Where-Object { $_.Ok -and -not $_.ScaleOnly }).Count, ($outs.Count - @($verdict.ScaleOnly).Count), $verdict.Text)
+Write-Host ('  ' + $scriptParse.Line) -ForegroundColor $(if ($scriptParse.Ok) { 'Green' } else { 'Red' })
 $bad = $verdict.Status -ne 'PASS'
 Write-Host ('  GATE: {0}   in {1} min' -f $summary.Status, [int][Math]::Ceiling(((Get-Date) - $started).TotalMinutes)) -BackgroundColor $(if ($bad) { 'DarkRed' } else { 'DarkGreen' }) -ForegroundColor White
 Write-Host ''

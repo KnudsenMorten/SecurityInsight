@@ -15,6 +15,11 @@
              customer-config | product-defect -- Get-SIUpdateTrackFixKind.
       ENDS   done + completed | the failed stage as the last event (failed) | rollback + completed ("rolled back").
              A run that only checked (check / done only, or from = to) is closed by Invardia and not listed by default.
+      LATER  #1743 (3), UPDATE-END-BY-KEY-1 (live 2026-12-19): POST <base>/api/install/runs/<run id>/end with the INSTALL KEY,
+             { product, outcome done|failed|rolledback|superseded, message, time, step?, errorClass?, fixKind? } -- the end of a run
+             whose own end did not get through, or that an earlier updater run left open, sent at the next start BEFORE a new run is
+             opened. Only the run id is kept (the update state SI-Update-State, code.trackRun); the token never leaves the process.
+      WHEN   #1745: a run is opened only when there is something to do (a newer version, one tried again, or one held).
 
     SI'S STEPS -> THE STAGES (the updater's own step names, $global:SI_UpdaterStep, and the release's
     setup/Invoke-SIContainerUpdate.ps1 stage, $global:SI_UpdateStage):
@@ -164,23 +169,45 @@ function Get-SIUpdateTrackFixKind {
 }
 
 function Send-SIUpdateTrackHttp {
-    <# The default transport: one POST. Returns @{ Status (0 = no answer); Body }. Never throws. #>
+    <# The default transport: one POST. Returns @{ Status (0 = no answer); Body; RetryAfter (seconds the server asked to wait, 0 = not said) }. Never throws. #>
     param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][hashtable]$Headers, [Parameter(Mandatory)][string]$Body, [int]$TimeoutSec = 10)
     try {
         $r = Invoke-WebRequest -Method Post -Uri $Uri -Headers $Headers -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($Body)) -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
         $c = $r.Content; if ($c -is [byte[]]) { $c = [Text.Encoding]::UTF8.GetString($c) }
-        [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$c }
+        [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$c; RetryAfter = 0 }
     } catch {
         $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
-        [pscustomobject]@{ Status = $code; Body = '' }
+        # #1745: Retry-After in seconds -- PS 7 (HttpResponseMessage: Headers.RetryAfter.Delta) and PS 5.1 (WebResponse: Headers['Retry-After'])
+        $ra = 0
+        try {
+            $resp = $_.Exception.Response
+            if ($resp -and $resp.PSObject.Properties['Headers'] -and $resp.Headers) {
+                $raw = $null
+                try { if ($resp.Headers.RetryAfter -and $resp.Headers.RetryAfter.Delta) { $raw = [int]$resp.Headers.RetryAfter.Delta.TotalSeconds } } catch { }
+                if ($null -eq $raw) { try { $raw = [string]$resp.Headers['Retry-After'] } catch { } }
+                $n = 0; if ($null -ne $raw -and [int]::TryParse("$raw".Trim(), [ref]$n) -and $n -gt 0) { $ra = $n }
+            }
+        } catch { $ra = 0 }
+        [pscustomobject]@{ Status = $code; Body = ''; RetryAfter = $ra }
     }
+}
+
+function Get-SIUpdateTrackRetryWait {
+    <# PURE. #1745: the wait before the next try -- the server's Retry-After first (at most -Max seconds; more = $null: not within
+       this run), else a random wait between the configured bounds. #>
+    param($Answer, [int]$Max = 60)
+    $ra = 0
+    if ($Answer -and $Answer.PSObject.Properties['RetryAfter']) { $n = 0; if ([int]::TryParse("$($Answer.RetryAfter)", [ref]$n)) { $ra = $n } }
+    if ($ra -gt $Max) { return $null }
+    if ($ra -gt 0) { return [double]$ra }
+    Get-Random -Minimum ([double]$script:SIUpdateTrackRetry.WaitMin) -Maximum ([double]$script:SIUpdateTrackRetry.WaitMax)
 }
 
 function Get-SIUpdateTrack {
     <# The tracking state of this process ($global:SI_UpdateTrack), created empty. #>
     if ($null -eq $global:SI_UpdateTrack) {
         $global:SI_UpdateTrack = @{ Open = $false; Broken = $false; Closed = $false; RunId = ''; Token = ''; EventsUrl = ''; Seq = 0; Stage = ''; StageAt = $null
-                                    Outcome = ''; OutcomeText = ''; ForceLine = ''; ToVersion = ''; FromVersion = ''; Ring = ''; Write = $null; Kept = ''; Began = $false; Refused = $false; Spent = [double]0; Lean = $false; EndLost = $false; LimitSaid = $false; Watch = $null; Tick = $null; Sleep = $null; Transport = $null; Now = $null; Log = $null; Posted = (New-Object System.Collections.Generic.List[object]) }
+                                    Outcome = ''; OutcomeText = ''; ForceLine = ''; ToVersion = ''; FromVersion = ''; Ring = ''; Write = $null; Kept = ''; Began = $false; Refused = $false; Spent = [double]0; EndLost = $false; EndInfo = $null; LimitSaid = $false; Watch = $null; Tick = $null; Sleep = $null; Transport = $null; Now = $null; Log = $null; Posted = (New-Object System.Collections.Generic.List[object]) }
     }
     $global:SI_UpdateTrack
 }
@@ -194,8 +221,10 @@ function Get-SIUpdateTrackNow {
 }
 
 # #1735 (Invardia's rule for every product; its server answered in 6 to 19 seconds or with 5xx for minutes on 2026-12-15): how long the
-# reports of one update run may wait. LimitSeconds: all stage reports together; the end of the run has its own tries beside it.
-$script:SIUpdateTrackRetry = @{ Tries = 3; WaitMin = 10; WaitMax = 20; LimitSeconds = 120 }
+# reports of one update run may wait. #1745 (framework UPDATE-TRACK 2026-12-19): EACH stage report gets its full 3 tries over about a
+# minute (Retry-After first); LimitSeconds is only the backstop for a server that never answers (all stage reports together, 10
+# minutes); the end of the run has its own tries beside it.
+$script:SIUpdateTrackRetry = @{ Tries = 3; WaitMin = 10; WaitMax = 20; LimitSeconds = 600 }
 
 function Get-SIUpdateTrackSeconds {
     <# Seconds on a clock that only goes forward (the test seam: $t.Tick). #>
@@ -208,12 +237,12 @@ function Get-SIUpdateTrackSeconds {
 function Send-SIUpdateTrackEvent {
     <#
         One event of the open run. $true when Invardia took it. NEVER throws.
-          no answer (a timeout, 408, 429, 5xx)  tried again: 3 tries with a random wait between them, about a minute; the same event
-                       with the same number, which Invardia stores once. A stage that is lost never stops the rest, but the next
-                       ones get ONE try each until one is answered
+          no answer (a timeout, 408, 429, 5xx)  tried again: 3 tries with a wait between them (the server's Retry-After first, else
+                       a random one), about a minute; the same event with the same number, which Invardia stores once. A stage that
+                       is lost never stops the rest: #1745, EVERY stage gets its full 3 tries
           refused (any other 4xx)  not tried again, and nothing more of this run is reported ($t.Refused)
-        REPORTING NEVER SLOWS AN UPDATE DOWN: all stage reports of a run wait LimitSeconds together at most; after that only the end
-        is sent. -End: an event that ends the run (completed / failed / waiting): its 3 tries are its own, whatever was used before.
+        A server that never answers: all stage reports of a run wait LimitSeconds together at most (the backstop); after that only
+        the end is sent. -End: an event that ends the run (completed / failed / waiting): its 3 tries are its own.
     #>
     param([Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$State, [AllowNull()]$DurationMs, [string]$Message, [string]$ErrorClass, $At, [string]$FixKind, [switch]$End)
     $t = Get-SIUpdateTrack
@@ -228,20 +257,21 @@ function Send-SIUpdateTrackEvent {
         }
         $body = New-SIUpdateRunEventBody -Seq $t.Seq -Stage $Stage -State $State -At $when -DurationMs $DurationMs -Message $Message -ErrorClass $ErrorClass -FixKind $FixKind
         $h = @{ Accept = 'application/json' }; $h[$script:SIUpdateTrackConfig.TokenHeader] = $t.Token
-        $tries = if ($End) { if ($t.EndLost) { 1 } else { $c.Tries } } elseif ($t.Lean) { 1 } else { $c.Tries }
+        $tries = if ($End -and $t.EndLost) { 1 } else { $c.Tries }
         $why = ''
         for ($n = 1; $n -le $tries; $n++) {
             $from = Get-SIUpdateTrackSeconds
-            $code = 0; try { $r = & $t.Transport $t.EventsUrl $h $body; $code = [int]$r.Status; $why = "HTTP $code" } catch { $why = ConvertTo-SIUpdateTrackMessage $_.Exception.Message }
+            $r = $null; $code = 0; try { $r = & $t.Transport $t.EventsUrl $h $body; $code = [int]$r.Status; $why = "HTTP $code" } catch { $why = ConvertTo-SIUpdateTrackMessage $_.Exception.Message }
             if (-not $End) { $t.Spent += [Math]::Max([double]0, (Get-SIUpdateTrackSeconds) - $from) }
-            if ($code -ge 200 -and $code -lt 300) { $t.Lean = $false; $t.Posted.Add([pscustomobject]@{ Stage = $Stage; State = $State }); return $true }
+            if ($code -ge 200 -and $code -lt 300) { $t.Posted.Add([pscustomobject]@{ Stage = $Stage; State = $State }); return $true }
             if ($code -ge 400 -and $code -lt 500 -and $code -notin 408, 429) {
                 $t.Broken = $true; $t.Refused = $true
                 if ($t.Log) { & $t.Log ("update tracking: Invardia answered {0} to a stage report -- the rest of this run is not reported (the update is not affected)" -f $code) }
                 return $false
             }
             if ($n -lt $tries) {
-                $wait = Get-Random -Minimum ([double]$c.WaitMin) -Maximum ([double]$c.WaitMax)
+                $wait = Get-SIUpdateTrackRetryWait -Answer $r
+                if ($null -eq $wait) { break }   # (a Retry-After longer than a minute: not within this run)
                 if (-not $End -and $t.Spent + $wait + $one -gt $c.LimitSeconds) { break }
                 $from = Get-SIUpdateTrackSeconds
                 if ($t.Sleep) { & $t.Sleep $wait } elseif (-not (Get-Module -Name Pester)) { Start-Sleep -Milliseconds ([int]($wait * 1000)) }
@@ -249,8 +279,7 @@ function Send-SIUpdateTrackEvent {
             }
         }
         if ($End) { $t.EndLost = $true }
-        if (-not $t.Lean -or $End) { if ($t.Log) { & $t.Log ('update tracking: no answer to the report "{0} {1}" ({2}) -- {3} (the update is not affected)' -f $Stage, $State, $why, $(if ($End) { 'the next updater run reports it' } else { 'the next ones are still sent' })) } }
-        $t.Lean = $true
+        if ($t.Log) { & $t.Log ('update tracking: no answer to the report "{0} {1}" ({2}) -- {3} (the update is not affected)' -f $Stage, $State, $why, $(if ($End) { 'the next updater run reports it' } else { 'the next ones are still sent' })) }
     } catch {
         if ($End) { $t.EndLost = $true }
         if ($t.Log) { & $t.Log ("update tracking: a report was not sent: {0} (the update is not affected)" -f (ConvertTo-SIUpdateTrackMessage $_.Exception.Message)) }
@@ -258,56 +287,155 @@ function Send-SIUpdateTrackEvent {
     $false
 }
 function ConvertTo-SIUpdateTrackRecord {
-    <# PURE. What is kept of the open run ($Track, Get-SIUpdateTrack) for the next updater run: its id and token, its last number and
-       stage, and from / to / ring. It holds the run's token, so it is kept in the Key Vault only -- never in a tag or the database. #>
+    <# PURE. What is kept of the open run ($Track, Get-SIUpdateTrack) for the next updater run: its RUN ID -- never its token (framework
+       UPDATE-END-BY-KEY-1: the end is sent later with the install key) -- from / to / ring, whether it began or waits, the stage it was
+       in, and, when its end did not get through, that end. #1743 (3): kept in the updater's own state (SI-Update-State, code.trackRun),
+       no secret of its own. #>
     param([Parameter(Mandatory)]$Track)
-    # (began = it got past its check, or may have: then its "completed" would read as an installed version at Invardia)
-    [ordered]@{ id = [string]$Track.RunId; token = [string]$Track.Token; url = [string]$Track.EventsUrl; seq = [int]$Track.Seq; at = (Get-SIUpdateTrackNow).ToString('yyyyMMddHHmm', [Globalization.CultureInfo]::InvariantCulture)
-                from = [string]$Track.FromVersion; to = [string]$Track.ToVersion; ring = [string]$Track.Ring; began = [bool]$Track.Began; waits = ([string]$Track.Outcome -eq 'waiting') } | ConvertTo-Json -Compress
+    # (began = it got past its check, or may have: an end that is not known then is a failure, never "done")
+    $o = [ordered]@{ id = [string]$Track.RunId; at = (Get-SIUpdateTrackNow).ToString('yyyyMMddHHmm', [Globalization.CultureInfo]::InvariantCulture)
+                     from = [string]$Track.FromVersion; to = [string]$Track.ToVersion; ring = [string]$Track.Ring; began = [bool]$Track.Began
+                     waits = ([string]$Track.Outcome -eq 'waiting'); stage = [string]$Track.Stage }
+    if ($Track.EndInfo) { $o['end'] = $Track.EndInfo }
+    $o | ConvertTo-Json -Compress -Depth 4
 }
 
 function ConvertFrom-SIUpdateTrackRecord {
-    <# PURE. The kept run, or $null (none, '-' = closed, or not this shape). #>
+    <# PURE. The kept run, or $null (none, '' / '-' = nothing kept, or not this shape). A record of 3.1.106 and before (it carried the
+       token) is read by its id the same way; its token is never used again. #>
     param([AllowNull()][AllowEmptyString()][string]$Value)
     if ("$Value".Trim() -notlike '{*') { return $null }
     try { $o = $Value | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
-    foreach ($n in 'id', 'token', 'url', 'seq', 'at', 'from', 'to', 'ring', 'began', 'waits') { if (-not $o.PSObject.Properties[$n]) { return $null } }
-    if ("$($o.token)" -notmatch '^it-[A-Za-z0-9_-]{20,}$' -or "$($o.url)" -notmatch '^https://[^/\s]+/' -or "$($o.seq)" -notmatch '^\d{1,5}$' -or "$($o.at)" -notmatch '^\d{12}$') { return $null }
+    foreach ($n in 'id', 'from', 'to', 'ring', 'began', 'waits') { if (-not $o.PSObject.Properties[$n]) { return $null } }
+    if ("$($o.id)" -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { return $null }
     $o
 }
 
 function Get-SIUpdateTrackLeftover {
     <#
-        PURE. #1735: an earlier updater run was left open at Invardia -- it ended as waiting, or its process died -- and this run
-        starts (-From / -To / -Ring as it would open; -Deployed: what runs now). @{ Do; Text }:
-          continue   the same update goes on: this run reports into the earlier one, no second one is opened
-          close      it will not go on: closed with what became of it. Only where 'completed' is TRUE at Invardia, which reads a
-                     completed run as a successful update unless it only checked: the version it was for runs now; or the run
-                     never got past its check, or was no update at all (from = to)
-          leave      it had begun (download or later) and another version replaced it: Invardia has no end for that today
-                     (#1735: once Invardia's end state 'superseded' is live, this becomes an end of its own)
+        PURE. #1735 / #1743 (3): the END of the run an earlier updater run left open, as it is sent now with the install key
+        (Send-SIUpdateRunEnd), BEFORE a new run is opened (framework UPDATE-TRACK). -To: the version this run is for ('' = nothing to
+        install now); -Deployed: what runs now. @{ Outcome; Step; ErrorClass; FixKind; Message; Time }:
+          its own end that did not get through   sent as it was (done / failed / rolledback)
+          done         the version it was for runs now
+          failed       it had begun (download or later) and its process ended without an end: errorClass ended-unknown, at its stage
+          superseded   it never got past its check, or it waited: replaced by this run / a newer version, never installed
     #>
-    param([Parameter(Mandatory)]$Record, [string]$From, [string]$To, [string]$Ring, [string]$Deployed)
-    $r = { param($d, $t) [pscustomobject]@{ Do = $d; Text = $t } }
-    if ("$($Record.to)" -ceq $To -and "$($Record.from)" -ceq $From -and "$($Record.ring)" -ceq $Ring) {
-        $waited = $Record.PSObject.Properties['waits'] -and $Record.waits
-        return (& $r 'continue' $(if ($waited) { 'the update goes on after it waited' } else { 'the earlier run stopped before its end; the update goes on' }))
+    param([Parameter(Mandatory)]$Record, [AllowEmptyString()][string]$To, [AllowEmptyString()][string]$Deployed)
+    $mk = { param($o, $st, $cls, $fk, $msg, $tm) [pscustomobject]@{ Outcome = $o; Step = $st; ErrorClass = $cls; FixKind = $fk; Message = $msg; Time = $tm } }
+    $e = if ($Record.PSObject.Properties['end']) { $Record.end } else { $null }
+    if ($e -and "$($e.outcome)" -in @('done', 'failed', 'rolledback')) {
+        $g = { param($n) if ($e.PSObject.Properties[$n]) { [string]$e.$n } else { '' } }
+        return (& $mk "$($e.outcome)" (& $g 'step') (& $g 'errorClass') (& $g 'fixKind') (& $g 'message') $(if ($e.PSObject.Properties['time']) { $e.time } else { '' }))   # (a time PS 7 read as a date stays one)
     }
-    if ($Deployed -and "$($Record.to)" -ceq $Deployed) { return (& $r 'close' $(if ("$($Record.to)" -ceq "$($Record.from)") { 'closed: a later run goes on' } else { '{0} is installed (by another run of the updater)' -f $Deployed })) }
-    if (-not $Record.began -or "$($Record.to)" -ceq "$($Record.from)") { return (& $r 'close' $(if ($To -ceq $From) { 'closed: {0} was not installed, nothing is left to install' -f $Record.to } else { 'closed: {0} was not installed, {1} takes its place' -f $Record.to, $To })) }
-    & $r 'leave' ('an earlier update run to {0} stays open at Invardia: it had begun, and {1} takes its place' -f $Record.to, $To)
+    $rto = "$($Record.to)"; $rfrom = "$($Record.from)"
+    if ($Deployed -and $rto -ceq $Deployed -and $rto -cne $rfrom) { return (& $mk 'done' '' '' '' ('{0} is installed (by another run of the updater)' -f $rto) '') }
+    if ([bool]$Record.began -and -not [bool]$Record.waits) {
+        $st = if ($Record.PSObject.Properties['stage'] -and $script:SIUpdateTrackStages -contains "$($Record.stage)" -and "$($Record.stage)" -notin @('check', 'done', 'failed', 'rollback')) { "$($Record.stage)" } else { '' }
+        return (& $mk 'failed' $st 'ended-unknown' '' ('the update run to {0} ended without an end of its own{1}; the next update run tries it again' -f $rto, $(if ($st) { " at the stage $st" } else { '' })) '')
+    }
+    $why = if (-not $To) { '{0} was not installed: nothing is left to install' -f $rto } elseif ($To -cne $rto) { '{0} was not installed: {1} takes its place' -f $rto, $To } else { 'the update to {0} goes on in a new run' -f $rto }
+    & $mk 'superseded' '' '' '' $why ''
+}
+
+function New-SIUpdateRunEndBody {
+    <# PURE. UPDATE-END-BY-KEY-1: { product, outcome, message?, time, step? (failed only), errorClass?, fixKind? (failed only) }. #>
+    param([Parameter(Mandatory)][ValidateSet('done', 'failed', 'rolledback', 'superseded')][string]$Outcome, [AllowEmptyString()][AllowNull()][string]$Message,
+          [AllowEmptyString()][AllowNull()][string]$Step, [AllowEmptyString()][AllowNull()][string]$ErrorClass, [AllowEmptyString()][AllowNull()][string]$FixKind, $Time)
+    $when = $null
+    if ($Time -is [datetime]) { $when = $Time.ToUniversalTime() }
+    elseif ("$Time".Trim()) { $d = [datetime]::MinValue; if ([datetime]::TryParse("$Time", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$d)) { $when = $d } }
+    if (-not $when) { $when = Get-SIUpdateTrackNow }
+    $b = [ordered]@{ product = $script:SIUpdateTrackConfig.Product; outcome = $Outcome }
+    $m = ConvertTo-SIUpdateTrackMessage $Message; if ($m) { $b['message'] = $m }
+    $b['time'] = $when.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    $st = "$Step".Trim()
+    if ($Outcome -eq 'failed' -and $script:SIUpdateTrackStages -contains $st -and $st -notin @('done', 'rollback')) { $b['step'] = $st }
+    $c = "$ErrorClass".Trim(); if ($c -match '^[A-Za-z][A-Za-z0-9._-]{0,39}$') { $b['errorClass'] = $c }
+    $fk = "$FixKind".Trim(); if ($Outcome -eq 'failed' -and $script:SIUpdateTrackFixKinds -ccontains $fk) { $b['fixKind'] = $fk }
+    $b | ConvertTo-Json -Compress
+}
+
+function Send-SIUpdateRunEnd {
+    <#
+        UPDATE-END-BY-KEY-1 (framework UPDATE-TRACK, Invardia live 2026-12-19): the END of a tracked update run by its id, with the
+        install key -- POST <base>/api/install/runs/<run id>/end, header X-Invardia-Install-Key. Returns what to do with the kept run:
+          taken   202 (any 2xx): sent once, forget it
+          forget  404 / 409 (not known, or closed already / too old): nothing more to do; 422 (the body is wrong) or another 4xx:
+                  one log line, then forget it (the same body would be refused again)
+          keep    401 / 403 (the key was refused): one log line, try at the next start; 503 / 429 / 408 / no answer after 3 tries
+                  (Retry-After first; a Retry-After above a minute = later): try at the next start
+        -End: Get-SIUpdateTrackLeftover's answer. NEVER throws.
+    #>
+    param([Parameter(Mandatory)][string]$RunId, [Parameter(Mandatory)]$End, [Parameter(Mandatory)][string]$InstallKey, [Parameter(Mandatory)][string]$BaseUrl,
+          [Parameter(Mandatory)][scriptblock]$Transport, [scriptblock]$Log, [scriptblock]$Sleep)
+    try {
+        $body = New-SIUpdateRunEndBody -Outcome ([string]$End.Outcome) -Message ([string]$End.Message) -Step ([string]$End.Step) -ErrorClass ([string]$End.ErrorClass) -FixKind ([string]$End.FixKind) -Time $End.Time
+        $h = @{ Accept = 'application/json' }; $h[$script:SIUpdateTrackConfig.KeyHeader] = $InstallKey
+        $uri = '{0}/api/install/runs/{1}/end' -f $BaseUrl.TrimEnd('/'), [uri]::EscapeDataString($RunId)
+        $why = ''
+        for ($n = 1; $n -le $script:SIUpdateTrackRetry.Tries; $n++) {
+            $r = $null; $code = 0
+            try { $r = & $Transport $uri $h $body; $code = [int]$r.Status; $why = "HTTP $code" } catch { $why = ConvertTo-SIUpdateTrackMessage $_.Exception.Message }
+            if ($code -ge 200 -and $code -lt 300) { return 'taken' }
+            if ($code -in 404, 409) { return 'forget' }
+            if ($code -in 401, 403) { if ($Log) { & $Log ('update tracking: Invardia refused the install key for the end of the earlier run {0} (HTTP {1}) -- it is tried again at the next start' -f $RunId, $code) }; return 'keep' }
+            if ($code -ge 400 -and $code -lt 500 -and $code -notin 408, 429) { if ($Log) { & $Log ('update tracking: Invardia did not take the end of the earlier run {0} (HTTP {1}) -- it is not sent again' -f $RunId, $code) }; return 'forget' }
+            if ($n -lt $script:SIUpdateTrackRetry.Tries) {
+                $wait = Get-SIUpdateTrackRetryWait -Answer $r
+                if ($null -eq $wait) { break }
+                if ($Sleep) { & $Sleep $wait } elseif (-not (Get-Module -Name Pester)) { Start-Sleep -Milliseconds ([int]($wait * 1000)) }
+            }
+        }
+        if ($Log) { & $Log ('update tracking: no answer to the end of the earlier run {0} ({1}) -- it is tried again at the next start' -f $RunId, $why) }
+        'keep'
+    } catch { 'keep' }
 }
 
 function Save-SIUpdateTrackRecord {
-    <# The open run kept for the next one (-Clear: nothing is open any more; the value is then '-'). Written ONLY when a run is opened,
-       begins to install, is held, or ends -- a run that still waits at the next 15-minute check is not written again (each write is a
-       new version of the secret). The first write that is refused is one line, and the last one of this process. Never throws. #>
+    <# The open run kept for the next one (-Clear: nothing is open any more; the value is then ''). Written ONLY when a run is opened,
+       moves to another stage, is held, or ends without its end getting through -- nothing else writes it. The first
+       write that is refused is one line, and the last one of this process. Never throws. #>
     param([switch]$Clear)
     $t = Get-SIUpdateTrack
-    $mark = if ($Clear) { '' } else { '{0}|{1}|{2}' -f $t.RunId, [bool]$t.Began, ([string]$t.Outcome -eq 'waiting') }
+    $mark = if ($Clear) { '' } else { '{0}|{1}|{2}|{3}|{4}' -f $t.RunId, [bool]$t.Began, ([string]$t.Outcome -eq 'waiting'), $(if ($t.EndInfo) { [string]$t.EndInfo.outcome } else { '' }), $t.Stage }
     if (-not $t.Write -or $mark -ceq "$($t.Kept)") { return }
-    try { $null = & $t.Write $(if ($Clear) { '-' } else { ConvertTo-SIUpdateTrackRecord -Track $t }); $t.Kept = $mark }
+    try { $null = & $t.Write $(if ($Clear) { '' } else { ConvertTo-SIUpdateTrackRecord -Track $t }); $t.Kept = $mark }
     catch { $t.Write = $null; if ($t.Log) { & $t.Log ('update tracking: the open run could not be kept for the next one ({0}) -- the update is not affected' -f (ConvertTo-SIUpdateTrackMessage $_.Exception.Message)) } }
+}
+
+function Get-SIUpdateTrackTransport {
+    <# The default transport (Send-SIUpdateTrackHttp), or $null in a test session. The sender is CAPTURED and called through & $fn:
+       the transport is kept for the whole run and called from other functions, and a .GetNewClosure() block cannot see a function
+       dot-sourced into the updater's script scope. #>
+    if (Get-Module -Name Pester) { return $null }
+    $to = $script:SIUpdateTrackConfig.TimeoutSec
+    $sendFn = Get-Command -Name Send-SIUpdateTrackHttp -CommandType Function -ErrorAction Stop
+    { param($u, $h, $b) & $sendFn -Uri $u -Headers $h -Body $b -TimeoutSec $to }.GetNewClosure()
+}
+
+function Close-SIUpdateTrackLeftover {
+    <#
+        #1743 (3): the run an earlier updater run left open (-Saved: its record) is ENDED now with the install key (Send-SIUpdateRunEnd),
+        before anything new is opened. Its record is emptied (-Write '') unless Invardia should be asked again (keep). Returns
+        'none' | 'taken' | 'forget' | 'keep'. NEVER throws.
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Saved, [AllowEmptyString()][AllowNull()][string]$To, [AllowEmptyString()][AllowNull()][string]$Deployed,
+          [Parameter(Mandatory)][string]$InstallKey, [Parameter(Mandatory)][string]$BaseUrl, [Parameter(Mandatory)][scriptblock]$Transport,
+          [scriptblock]$Write, [scriptblock]$Log, [scriptblock]$Sleep)
+    try {
+        $left = ConvertFrom-SIUpdateTrackRecord $Saved
+        if (-not $left) {
+            # (a value that is not a run any more -- e.g. '-' of 3.1.106 -- is emptied once)
+            if ("$Saved".Trim() -and $Write) { try { $null = & $Write '' } catch { } }
+            return 'none'
+        }
+        $end = Get-SIUpdateTrackLeftover -Record $left -To "$To" -Deployed "$Deployed"
+        $res = Send-SIUpdateRunEnd -RunId ([string]$left.id) -End $end -InstallKey $InstallKey -BaseUrl $BaseUrl -Transport $Transport -Log $Log -Sleep $Sleep
+        if ($res -eq 'taken' -and $Log) { & $Log ('update tracking: the earlier run {0} ended as {1} -- {2}' -f $left.id, $end.Outcome, $end.Message) }
+        if ($res -ne 'keep' -and $Write) { try { $null = & $Write '' } catch { if ($Log) { & $Log ('update tracking: the earlier run could not be forgotten ({0})' -f (ConvertTo-SIUpdateTrackMessage $_.Exception.Message)) } } }
+        $res
+    } catch { 'keep' }
 }
 
 function Start-SIUpdateTrack {
@@ -316,15 +444,18 @@ function Start-SIUpdateTrack {
         Returns @{ Opened; Reason; RunId }. NEVER throws.
           -On          the telemetry switch for this run
           -InstallKey  the install's key (inv-...); none = not opened
-          -Transport   { param($Uri, $Headers, $Body) } -> @{ Status; Body }   (default Send-SIUpdateTrackHttp; the test seam)
+          -Transport   { param($Uri, $Headers, $Body) } -> @{ Status; Body; RetryAfter }   (default Send-SIUpdateTrackHttp; the test seam)
           -Now         { } -> [datetime] UTC (tests)
           -Log         { param($Text) }
+        The caller opens a run ONLY when there is something to do (#1745, framework UPDATE-TRACK 2026-12-15: a newer version to
+        install or one that is held / tried again) -- a check that finds nothing calls Close-SIUpdateTrackLeftover only.
     #>
     param([bool]$On = $true, [AllowEmptyString()][AllowNull()][string]$InstallKey, [AllowEmptyString()][string]$BaseUrl, [AllowNull()]$Ring,
           [AllowEmptyString()][AllowNull()][string]$FromVersion, [AllowEmptyString()][AllowNull()][string]$ToVersion, $CheckStartedUtc,
           [scriptblock]$Transport, [scriptblock]$Now, [scriptblock]$Log,
-          # #1735: the run an earlier updater run left open (-Saved: its record), what runs now (-Deployed), where the open run is
-          # kept (-Write { param($Value) }), and whether this one may stay open (-Keep: it installs, or it is held)
+          # #1735 / #1743 (3): the run an earlier updater run left open (-Saved: its record, ended first with the install key), what runs
+          # now (-Deployed), where the open run's id is kept (-Write { param($Value) }), and whether this one is kept (-Keep: it installs,
+          # or it is held)
           [AllowEmptyString()][AllowNull()][string]$Saved, [AllowEmptyString()][AllowNull()][string]$Deployed, [scriptblock]$Write, [switch]$Keep,
           # test seams: -Sleep { param($Seconds) }, -Tick { } -> seconds
           [scriptblock]$Sleep, [scriptblock]$Tick)
@@ -338,37 +469,16 @@ function Start-SIUpdateTrack {
         $body = New-SIUpdateRunOpenBody -Ring $Ring -FromVersion $FromVersion -ToVersion $ToVersion
         if (-not $body) { return (& $out $false 'no update ring 0-3 -- the update run is not reported') }
         if (-not $Transport) {
-            if (Get-Module -Name Pester) { return (& $out $false 'a test session never posts without its own transport') }
-            $to = $script:SIUpdateTrackConfig.TimeoutSec
-            # the sender CAPTURED and called through & $fn: the transport is kept for the whole run and called from other
-            # functions, and a .GetNewClosure() block cannot see a function dot-sourced into the updater's script scope
-            $sendFn = Get-Command -Name Send-SIUpdateTrackHttp -CommandType Function -ErrorAction Stop
-            $Transport = { param($u, $h, $b) & $sendFn -Uri $u -Headers $h -Body $b -TimeoutSec $to }.GetNewClosure()
+            $Transport = Get-SIUpdateTrackTransport
+            if (-not $Transport) { return (& $out $false 'a test session never posts without its own transport') }
         }
         $base = "$BaseUrl".Trim().TrimEnd('/')
         if (-not $base) { $base = $script:SIUpdateTrackConfig.DefaultBase }
         if ($base -notmatch '^https://[^/\s]+') { return (& $out $false ("the Invardia address must be https, not '{0}'" -f $base)) }
         $t.Transport = $Transport; $t.Now = $Now; $t.Log = $Log; $t.Write = $Write; $t.Sleep = $Sleep; $t.Tick = $Tick
         $t.FromVersion = (ConvertTo-SIUpdateTrackVersion $FromVersion); $t.Ring = "$Ring"
-        # #1735: a run left open is continued or closed first -- never a second open one beside it
-        $left = ConvertFrom-SIUpdateTrackRecord $Saved
-        if ($left) {
-            $t.Kept = '{0}|{1}|{2}' -f $left.id, [bool]$left.began, [bool]$left.waits
-            $what = Get-SIUpdateTrackLeftover -Record $left -From $t.FromVersion -To (ConvertTo-SIUpdateTrackVersion $ToVersion) -Ring "$Ring" -Deployed "$Deployed"
-            # (its number goes on above anything sent since the record was written: two per minute, as nothing is written while it only waits)
-            $leftAt = [datetime]::MinValue; $null = [datetime]::TryParseExact([string]$left.at, 'yyyyMMddHHmm', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$leftAt)
-            $leftSeq = [int][Math]::Min(99000, [int]$left.seq + 100 + 2 * [Math]::Max(0, [Math]::Min(45000, ((Get-SIUpdateTrackNow) - $leftAt).TotalMinutes)))
-            $t.RunId = [string]$left.id; $t.Token = [string]$left.token; $t.EventsUrl = [string]$left.url; $t.Seq = $leftSeq; $t.ToVersion = [string]$left.to; $t.Open = $true
-            $taken = $false
-            if ($what.Do -eq 'continue') { $t.Stage = 'check'; $t.StageAt = Get-SIUpdateTrackNow; $taken = (Send-SIUpdateTrackEvent -Stage 'check' -State 'started' -Message $what.Text) -or -not $t.Refused }   # (no answer: still that run)
-            elseif ($what.Do -eq 'close') { $null = Send-SIUpdateTrackEvent -Stage 'done' -State 'completed' -Message $what.Text }
-            if ($Log) { & $Log ('update tracking: {0}' -f $what.Text) }
-            # (a run that waited is written again only when it goes past its check, Step-SIUpdateTrack; one whose process died may have begun)
-            if ($taken) { $t.Began = [bool]$left.began -or -not [bool]$left.waits; return (& $out $true 'continued') }
-            # closed, left, or not taken any more (a token lives 24 hours after its last report): a run of its own, below
-            $t.Open = $false; $t.Broken = $false; $t.Refused = $false; $t.RunId = ''; $t.Token = ''; $t.EventsUrl = ''; $t.Seq = 0; $t.Stage = ''; $t.StageAt = $null; $t.ToVersion = ''
-            Save-SIUpdateTrackRecord -Clear
-        }
+        # #1743 (3): the END of an older open run goes first -- never a second open one beside it (Invardia also closes it at the open)
+        $leftRes = Close-SIUpdateTrackLeftover -Saved $Saved -To (ConvertTo-SIUpdateTrackVersion $ToVersion) -Deployed "$Deployed" -InstallKey $key -BaseUrl $base -Transport $Transport -Write $Write -Log $Log -Sleep $Sleep
         # (asked ONCE: an open without an answer may have made a run already, and a second one would stay open beside it)
         $h = @{ Accept = 'application/json' }; $h[$script:SIUpdateTrackConfig.KeyHeader] = $key
         $from = Get-SIUpdateTrackSeconds
@@ -387,12 +497,15 @@ function Start-SIUpdateTrack {
         }
         $ev = "$($j.eventsUrl)".Trim()
         if ($ev -notmatch '^https://[^/\s]+/') { $ev = $base + '/api/install/events' }
+        # (the token lives in this process only -- never kept: the end of a run that did not get through goes with the install key)
         $t.Open = $true; $t.RunId = [string]$j.runId; $t.Token = [string]$j.token; $t.EventsUrl = $ev; $t.ToVersion = (ConvertTo-SIUpdateTrackVersion $ToVersion)
         $startAt = if ($CheckStartedUtc) { ([datetime]$CheckStartedUtc).ToUniversalTime() } else { Get-SIUpdateTrackNow }
         $t.Stage = 'check'; $t.StageAt = $startAt
         $null = Send-SIUpdateTrackEvent -Stage 'check' -State 'started' -At $startAt
+        # (an older run Invardia did not answer for is closed by this open at Invardia: its record is replaced)
+        if ($leftRes -eq 'keep') { $t.Kept = 'left' }
         $t.Began = [bool]$Keep
-        if ($Keep) { Save-SIUpdateTrackRecord }
+        if ($Keep) { Save-SIUpdateTrackRecord } elseif ($leftRes -eq 'keep') { Save-SIUpdateTrackRecord -Clear }
         $t.Began = $false
         if ($Log) { & $Log ("update tracking: run {0} opened at Invardia ({1} -> {2})" -f $t.RunId, (ConvertTo-SIUpdateTrackVersion $FromVersion), $t.ToVersion) }
         return (& $out $true 'opened')
@@ -422,7 +535,9 @@ function Step-SIUpdateTrack {
             $dur = if ($t.StageAt) { [long][Math]::Max(0, ($now - [datetime]$t.StageAt).TotalMilliseconds) } else { $null }
             if ($t.Stage) { $null = Send-SIUpdateTrackEvent -Stage $t.Stage -State 'ok' -DurationMs $dur -At $now }
             $t.Stage = $n; $t.StageAt = $now
-            if ($n -ne 'check' -and -not $t.Began) { $t.Began = $true; if ($t.Kept -and "$($t.Kept)" -notlike '*|True|*') { Save-SIUpdateTrackRecord } }
+            if ($n -ne 'check' -and -not $t.Began) { $t.Began = $true }
+            # #1743 (3): a kept run is written again when its stage moves -- the end a later start sends for it names that stage
+            if ($t.Kept) { Save-SIUpdateTrackRecord }
             $null = Send-SIUpdateTrackEvent -Stage $n -State 'started' -At $now
         }
     } catch { }
@@ -455,13 +570,21 @@ function Stop-SIUpdateTrack {
     $posted = New-Object System.Collections.Generic.List[string]
     try {
         $t = Get-SIUpdateTrack
-        if (-not $t.Open -or $t.Broken -or $t.Closed) { return @() }
+        # (#1743 (3): a run whose token Invardia refused still keeps its end -- sent later with the install key)
+        if (-not $t.Open -or ($t.Broken -and -not $t.Refused) -or $t.Closed) { return @() }
         if ($PSBoundParameters.ContainsKey('Failures') -eq $false) {
             $Failures = if (Get-Command -Name Get-SIUpdaterFailures -ErrorAction SilentlyContinue) { @(Get-SIUpdaterFailures) } else { @() }
         }
         $now = Get-SIUpdateTrackNow
         $dur = if ($t.StageAt) { [long][Math]::Max(0, ($now - [datetime]$t.StageAt).TotalMilliseconds) } else { $null }
-        $send = { param($st, $state, $d, $msg, $cls, $fk) if (Send-SIUpdateTrackEvent -Stage $st -State $state -DurationMs $d -Message $msg -ErrorClass $cls -At $now -FixKind "$fk" -End:($state -in 'completed', 'failed', 'waiting')) { $posted.Add("$st/$state") } }
+        # #1743 (3): every end is also kept as an END the install key can send later (UPDATE-END-BY-KEY-1), used only when it did not get through
+        $send = { param($st, $state, $d, $msg, $cls, $fk)
+            if ($state -in 'completed', 'failed') {
+                $oc = if ($st -eq 'rollback') { 'rolledback' } elseif ($state -eq 'failed') { 'failed' } else { 'done' }
+                $t.EndInfo = [ordered]@{ outcome = $oc; step = $(if ($oc -eq 'failed') { [string]$st } else { '' }); errorClass = [string]$cls; fixKind = [string]$fk
+                                         message = (ConvertTo-SIUpdateTrackMessage $msg); time = $now.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+            }
+            if (Send-SIUpdateTrackEvent -Stage $st -State $state -DurationMs $d -Message $msg -ErrorClass $cls -At $now -FixKind "$fk" -End:($state -in 'completed', 'failed', 'waiting')) { $posted.Add("$st/$state") } }
         $installedOnly = $false
         if ($ExitCode -ne 0) {
             if (-not (Get-Command -Name Test-SIUpdaterInstalledOnly -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-UpdaterTelemetry.ps1')) }
@@ -519,7 +642,7 @@ function Stop-SIUpdateTrack {
         }
         # #1735: a run that waits stays open and is kept; any other end is an end
         # (an end that did not get through either: the next updater run closes it)
-        if (($t.EndLost -and -not $t.Refused) -or ($ExitCode -eq 0 -and $t.Outcome -eq 'waiting' -and -not "$($t.ForceLine)".Trim())) { Save-SIUpdateTrackRecord } else { Save-SIUpdateTrackRecord -Clear }
+        if ((($t.EndLost -or $t.Refused) -and $t.EndInfo) -or ($ExitCode -eq 0 -and $t.Outcome -eq 'waiting' -and -not "$($t.ForceLine)".Trim())) { Save-SIUpdateTrackRecord } else { Save-SIUpdateTrackRecord -Clear }
         $t.Closed = $true
     } catch { }
     $posted.ToArray()
@@ -549,11 +672,12 @@ function Invoke-SIUpdaterTrackHook {
           -What waiting   -A = the reason (deferred / held)
           -What applied   -A = the version now running
           -What current   -A = the reason (nothing to apply)
-        -Seams: the update client's (ReadSecret reads the install key, SI-Invardia-InstallKey); -Transport / -Now: tests.
+        -Seams: the update client's (ReadSecret reads the install key, SI-Invardia-InstallKey); -KeptRun / -KeepRun: the open run's record
+        in the update state and how it is written there (#1743 (3)); -Transport / -Now: tests.
     #>
     param([Parameter(Mandatory)][ValidateSet('open', 'waiting', 'applied', 'current')][string]$What, $A, $B, [System.Collections.IDictionary]$Seams, $Store,
           [hashtable]$Env = @{}, [AllowEmptyString()][AllowNull()][string]$Deployed, [AllowNull()]$Ring, [AllowEmptyString()][AllowNull()][string]$BaseUrl,
-          [scriptblock]$Transport, [scriptblock]$Now, $StartedUtc)
+          [scriptblock]$Transport, [scriptblock]$Now, $StartedUtc, [AllowEmptyString()][AllowNull()][string]$KeptRun, [scriptblock]$KeepRun)
     try {
         switch ($What) {
             'open' {
@@ -567,21 +691,40 @@ function Invoke-SIUpdaterTrackHook {
                         CheckStartedUtc = $started; Log = $log }
                 if ($Transport) { $a.Transport = $Transport }
                 if ($Now) { $a.Now = $Now }
-                # #1735: the run an earlier updater run left open (Key Vault SI-Invardia-UpdateRun; its token lives there only)
-                if ($key -and $a.On) {
-                    try { $a.Saved = "$(& $Seams.ReadSecret 'SI-Invardia-UpdateRun')" } catch { $a.Saved = '' }
-                    $a.Deployed = "$Deployed"; $a.Keep = [bool]($dec -and ($dec.Act -or "$($dec.Hold)".Trim()))
-                    if ($Seams['WriteSecret']) { $keepIn = $Seams['WriteSecret']; $a.Write = { param($Value) & $keepIn 'SI-Invardia-UpdateRun' $Value }.GetNewClosure() }
-                } elseif (-not $a.On -and $Seams -and $Seams['ReadSecret'] -and $Seams['WriteSecret']) {
-                    # review B (3.1.106): telemetry switched off -- a run an earlier updater run kept is emptied once, so its token
-                    # does not stay in the vault; nothing is sent. Only when something is kept (no new secret version at every check).
-                    try { $kept = "$(& $Seams.ReadSecret 'SI-Invardia-UpdateRun')".Trim(); if ($kept -and $kept -ne '-') { $null = & $Seams.WriteSecret 'SI-Invardia-UpdateRun' '-' } } catch { }
+                # #1743 (3): the run an earlier updater run left open is kept by its ID only, in the updater's own state (SI-Update-State
+                # code.trackRun: -KeptRun / -KeepRun { param($Value) }) -- never its token, never a secret of its own. The old secret
+                # SI-Invardia-UpdateRun (3.1.106 and before; it held the token) is read one last time, emptied once and never written again.
+                $saved = "$KeptRun"
+                if ($Seams -and $Seams['ReadSecret'] -and $Seams['WriteSecret']) {
+                    try {
+                        $old = "$(& $Seams.ReadSecret 'SI-Invardia-UpdateRun')".Trim()
+                        if ($old -and $old -ne '-') { if (-not "$saved".Trim()) { $saved = $old }; $null = & $Seams.WriteSecret 'SI-Invardia-UpdateRun' '-' }
+                    } catch { }
                 }
+                if (-not $a.On) {
+                    # review B (3.1.106): telemetry switched off -- a kept run is forgotten once; nothing is sent
+                    if ("$saved".Trim() -and $KeepRun) { try { $null = & $KeepRun '' } catch { } }
+                    return (Start-SIUpdateTrack @a)
+                }
+                if ($key) { $a.Saved = $saved; $a.Deployed = "$Deployed"; if ($KeepRun) { $a.Write = $KeepRun } }
+                # #1745 (framework UPDATE-TRACK 2026-12-15): a run is opened ONLY when there is something to do -- a newer version to
+                # install (or one tried again), or one that is held. A check that finds nothing opens none; it only sends the END of a
+                # run an earlier updater run left open (its sign of life is the heartbeat's Update.lastUpdaterRunUtc).
+                $todo = [bool]($dec -and ($dec.Act -or "$($dec.Hold)".Trim()))
+                if (-not $todo) {
+                    $res = 'none'
+                    if ($key -and "$saved".Trim()) {
+                        $tr = if ($Transport) { $Transport } else { Get-SIUpdateTrackTransport }
+                        $bu = "$BaseUrl".Trim().TrimEnd('/'); if (-not $bu) { $bu = $script:SIUpdateTrackConfig.DefaultBase }
+                        if ($tr -and $bu -match '^https://[^/\s]+') { $res = Close-SIUpdateTrackLeftover -Saved $saved -To '' -Deployed "$Deployed" -InstallKey $key -BaseUrl $bu -Transport $tr -Write $KeepRun -Log $log }
+                    }
+                    return [pscustomobject]@{ Opened = $false; Reason = 'nothing to do -- no update run is opened'; RunId = ''; Leftover = $res }
+                }
+                $a.Keep = $true
                 $r = Start-SIUpdateTrack @a
                 if ($r.Opened -and $dec -and -not $dec.Act -and "$($dec.Hold)".Trim()) { Set-SIUpdateTrackOutcome -Outcome waiting -Text ([string]$dec.Hold) }
                 return $r
-            }
-            'waiting' { Set-SIUpdateTrackOutcome -Outcome waiting -Text ([string]$A) }
+            }            'waiting' { Set-SIUpdateTrackOutcome -Outcome waiting -Text ([string]$A) }
             'applied' { Set-SIUpdateTrackOutcome -Outcome applied -Text ([string]$A) }
             'current' { Set-SIUpdateTrackOutcome -Outcome current -Text ([string]$A) }
         }

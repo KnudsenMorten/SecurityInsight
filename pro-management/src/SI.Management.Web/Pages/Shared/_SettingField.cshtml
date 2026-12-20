@@ -148,6 +148,12 @@ var info = s.MoreInfo;
     }
     @if (Model.Unavailable is { } unavailable) { <p class="set-hint set-unavailable" data-unavailable>@(DetailedWorkbookLimit.IsOn(f.Text) ? "On, but not applied. " : "")@unavailable</p> }
     @if (!string.IsNullOrWhiteSpace(s.Hint)) { <p class="set-hint">@s.Hint</p> }
+    @* #1739 (framework UPDATE-1.4): the sentence beside the reports switch, word for word; without its last sentence where
+       the Pro updates from Invardia are off *@
+    @if (string.Equals(n, SI.Management.Web.Changes.TelemetrySwitchText.Setting, StringComparison.Ordinal))
+    {
+        <p class="set-hint" data-telemetry-off-note>@SI.Management.Web.Changes.TelemetrySwitchText.For(Model.InvardiaUpdatesOn)</p>
+    }
     @if (f.Needs is { } nd)
     {
         <p class="set-needs@(nd.Met ? "" : " unmet")" data-needs="@nd.Other.Name">Needs <a href="#s-@nd.Other.Name">@nd.Other.Title</a> @(nd.WantOn ? "on" : "off")@(nd.Met ? "" : " -- it is " + (nd.WantOn ? "off" : "on") + " now").</p>

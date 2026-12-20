@@ -1,0 +1,106 @@
+{
+  "_about": "TEST ONLY. Four answers of POST /api/updates/<product>/manifest for the products' own tests (SEC-RELEASE-UPDATES-OFF-1, framework UPDATE-1.6 g). Signed with a throwaway key made for this file; its private half was never stored. Never add this key to a product's trusted keys: give it to the verifier in the test only. example-product does not exist.",
+  "_expect": {
+    "security": "Valid. With updates switched off and 9.0.4 running: install. A hold, a manual step or a minimum version in the way: do not install, say why.",
+    "rollback": "Valid. With updates switched off and 9.0.5 running, taken as a security release: go back to 9.0.4.",
+    "normal": "Valid. With updates switched off: never install.",
+    "tampered": "INVALID signature: the normal release with the mark added afterwards. Never install."
+  },
+  "testKey": {
+    "keyId": "TEST-ONLY-security-lane-example",
+    "jwk": {
+      "kty": "RSA",
+      "n": "qfQpkU0SDZiXuE2jv1MvYLhXIJqx3e510m0i0tyebcfgOvgXn81vEc-IcKoeU9BvJHGQGKT8cgbsYuh5uoElWQFMnD_Ci2MTISSZG8qqNhZBdv6doSyjm4v-6mu7xU4tWlF6pjwO3KSahRG_02jKITo7HUngJ4VaZN7KgcXgn1zaHf8t7SS8MTlbO8imjU-kFfPNIP0c8jc2fVRly8UBYptCQG7fHunG5Dr3T6H0ppVUvUkisYu7Mmk__ZH16Z3jXnjY6c6oxvMklhfWWtkLg6NtjasO-FYAT_f2bzIRwgZfFt3KlgSfBzVvkZ5Ep1-QuT5_4MYC4kT6wndoxEFyfonrTgzuvNc4hSJW6GEFAQqnl9jnVPLGqw7BSt8-c_nBR2s45S8o9zHOEAuOyVoGRmBcfha5p91Oafa3mO5hD3bL2Ojzs42E2PIygVtoledQACmMA_6UyeBOI-VgKEgIXV2e-FWiQCn2ERhkD6LENE7dbZW0m_QNJ4qKOONbdbwj",
+      "e": "AQAB"
+    }
+  },
+  "answers": {
+    "security": {
+      "manifest": {
+        "product": "example-product",
+        "kind": "code",
+        "ring": 3,
+        "sequence": 105,
+        "version": "9.0.5",
+        "archive": "example-product-9.0.5.zip",
+        "sha256": "abababababababababababababababababababababababababababababababab",
+        "size": 1234567,
+        "image": null,
+        "minFromVersion": null,
+        "notes": "TEST example, not a release",
+        "manualStep": null,
+        "releasedAt": "2026-12-19T12:00:00.000Z",
+        "lane": "security"
+      },
+      "manifestB64": "eyJwcm9kdWN0IjoiZXhhbXBsZS1wcm9kdWN0Iiwia2luZCI6ImNvZGUiLCJyaW5nIjozLCJzZXF1ZW5jZSI6MTA1LCJ2ZXJzaW9uIjoiOS4wLjUiLCJhcmNoaXZlIjoiZXhhbXBsZS1wcm9kdWN0LTkuMC41LnppcCIsInNoYTI1NiI6ImFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIiLCJzaXplIjoxMjM0NTY3LCJpbWFnZSI6bnVsbCwibWluRnJvbVZlcnNpb24iOm51bGwsIm5vdGVzIjoiVEVTVCBleGFtcGxlLCBub3QgYSByZWxlYXNlIiwibWFudWFsU3RlcCI6bnVsbCwicmVsZWFzZWRBdCI6IjIwMjYtMTItMTlUMTI6MDA6MDAuMDAwWiIsImxhbmUiOiJzZWN1cml0eSJ9",
+      "signature": "LhwKBgxjkvuxYO9T2BuJ6xxRYrHz3fIrlx6SbpZRw51GICvBXaBZYSGAHXF+D063pPwglanIJJFobDQQqZwOIdM9VzP/XQhZfyPQ3nyWQV+i2PlM7epmSPbL1rjF/fG5SH+VfAbeZxQKz0w9bnRiQgGtq/yA6kSE1o+EdPqMwG2DKtoWcQrBhkPt7I/jhn+PmtLlnM39gMl+m2o8HsKPeJHwbOoE3qIYZL8nwLkdSdWV9edwZyvDUm3xngKN1NpSl0E9s9cFwnAempb0XB5MkRB1YupheSCVcNAH2A7HYmzj2+hzVhqqcIStmVtCmc6Nay1mfgQmSdNwF5q2SVRmR3XPsQjx+ROTFsupEM4+AqWk2q6Wu+oUVnLjiUPy5bHMAmFYHlNlqRDW69YulM7lzItW7/TgpXJn0W6YnQI8yW1lV5FMG3WUTvpdPSKLsgZ+w5ts1GxVYwOL74WIUs5FsloWUNhRltDV4U41M5blnEMXj9h1OtFq+THugH3aX+DS",
+      "keyId": "TEST-ONLY-security-lane-example",
+      "downloadUrl": "https://example.invalid/example-product-9.0.5.zip"
+    },
+    "rollback": {
+      "manifest": {
+        "product": "example-product",
+        "kind": "code",
+        "ring": 3,
+        "sequence": 107,
+        "version": "9.0.4",
+        "archive": "example-product-9.0.4.zip",
+        "sha256": "abababababababababababababababababababababababababababababababab",
+        "size": 1234567,
+        "image": null,
+        "minFromVersion": null,
+        "notes": "TEST example, not a release",
+        "manualStep": null,
+        "releasedAt": "2026-12-19T12:00:00.000Z",
+        "rollback": true
+      },
+      "manifestB64": "eyJwcm9kdWN0IjoiZXhhbXBsZS1wcm9kdWN0Iiwia2luZCI6ImNvZGUiLCJyaW5nIjozLCJzZXF1ZW5jZSI6MTA3LCJ2ZXJzaW9uIjoiOS4wLjQiLCJhcmNoaXZlIjoiZXhhbXBsZS1wcm9kdWN0LTkuMC40LnppcCIsInNoYTI1NiI6ImFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIiLCJzaXplIjoxMjM0NTY3LCJpbWFnZSI6bnVsbCwibWluRnJvbVZlcnNpb24iOm51bGwsIm5vdGVzIjoiVEVTVCBleGFtcGxlLCBub3QgYSByZWxlYXNlIiwibWFudWFsU3RlcCI6bnVsbCwicmVsZWFzZWRBdCI6IjIwMjYtMTItMTlUMTI6MDA6MDAuMDAwWiIsInJvbGxiYWNrIjp0cnVlfQ==",
+      "signature": "J2cpSakFU1nfZYGteLkbKkgVTz38uhCSUjEAMSJSxTwh7ACgpcozkT2dnl7o3MUUpdrN3QIMjm9GKHk7d3eWgQCotpt2LRwsG68uK+rvWpPIZlJq7GPsICUyH3R9ZQ2QsI51Dz+wedRsWnsAdcetJrWZIxtQdWRSRiX4Q8I2FppRbbYyRDRKx+azL9kI08YDYWjWMaoxvWQtDOPLXErN/1OhGAhsneAaT1loo56MuAuh0xXNbQHlbehggHnvn6iEsnwFbMSwEUzBxH/rN+0r8oYJ2BhtxvyPbyHjC5Wnr1Eegpp0sLiSda4ynfUPswyI40bCKFypno6qDXIrk/lmUehlvtxJ0R8q83Ahb7wqtQY3u0SGejUQARYuThBYNTI/snd8+mnPocF2wZyTNbr8yuOY+9H8otka1wZ6640JAgevVUZaVN6agUL0drx3YVmFp/18hboBfSC3zyr1Qn/EZfsCN7cR0sYpVEueO62pM/dt7yuERPE5557E+bJTIHKc",
+      "keyId": "TEST-ONLY-security-lane-example",
+      "downloadUrl": "https://example.invalid/example-product-9.0.4.zip"
+    },
+    "normal": {
+      "manifest": {
+        "product": "example-product",
+        "kind": "code",
+        "ring": 3,
+        "sequence": 106,
+        "version": "9.0.6",
+        "archive": "example-product-9.0.6.zip",
+        "sha256": "abababababababababababababababababababababababababababababababab",
+        "size": 1234567,
+        "image": null,
+        "minFromVersion": null,
+        "notes": "TEST example, not a release",
+        "manualStep": null,
+        "releasedAt": "2026-12-19T12:00:00.000Z"
+      },
+      "manifestB64": "eyJwcm9kdWN0IjoiZXhhbXBsZS1wcm9kdWN0Iiwia2luZCI6ImNvZGUiLCJyaW5nIjozLCJzZXF1ZW5jZSI6MTA2LCJ2ZXJzaW9uIjoiOS4wLjYiLCJhcmNoaXZlIjoiZXhhbXBsZS1wcm9kdWN0LTkuMC42LnppcCIsInNoYTI1NiI6ImFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIiLCJzaXplIjoxMjM0NTY3LCJpbWFnZSI6bnVsbCwibWluRnJvbVZlcnNpb24iOm51bGwsIm5vdGVzIjoiVEVTVCBleGFtcGxlLCBub3QgYSByZWxlYXNlIiwibWFudWFsU3RlcCI6bnVsbCwicmVsZWFzZWRBdCI6IjIwMjYtMTItMTlUMTI6MDA6MDAuMDAwWiJ9",
+      "signature": "Zt0w5nw2f8axR/8nyZ57qFxNQgP+2lBoS8AYKtMiyVAyTMFyksQkXtNYzX5ejmAfHCjkQual7z6gPPMgNcx245k4chJr8pSVuNmIBo32T+I1zW+9taDU/+UAQnzymyfOZ27x/7yr1S83GOJokYeuvFdCc5lcAgEhZ2phRitzTKBqfICa2SNbyb6hPeDTMDooBgYTU2W6NBvMuargd27/nhr6A9clZwJpAiF9/fZcQUdhS8qVpzE8QHdY4+oB1C6Ner2VdbUr9G8/dbbxh3iGp5N5Rnhj1UWy8BwEEF8a62/KgpsPF6wV/MI5rDf0GLr0/KimRFdlD2N8FaHOL2RG86mPeaf3t8Ia6LKD5HCeIgCXa00d1WchKyvs36th9IQ3fSjI0Eeb9FVckj5Lo73aaygiM78k1Q2SKxmX1MwVZxB2QuFYNOYrtj/+SmxdUAmuiz9Iojf7UGF4NqqyvvAXL6e3ir7lLhqhPYSjF3zpzrk5cLIcqF+NC/yFSaoMcfyS",
+      "keyId": "TEST-ONLY-security-lane-example",
+      "downloadUrl": "https://example.invalid/example-product-9.0.6.zip"
+    },
+    "tampered": {
+      "manifest": {
+        "product": "example-product",
+        "kind": "code",
+        "ring": 3,
+        "sequence": 106,
+        "version": "9.0.6",
+        "archive": "example-product-9.0.6.zip",
+        "sha256": "abababababababababababababababababababababababababababababababab",
+        "size": 1234567,
+        "image": null,
+        "minFromVersion": null,
+        "notes": "TEST example, not a release",
+        "manualStep": null,
+        "releasedAt": "2026-12-19T12:00:00.000Z",
+        "lane": "security"
+      },
+      "manifestB64": "eyJwcm9kdWN0IjoiZXhhbXBsZS1wcm9kdWN0Iiwia2luZCI6ImNvZGUiLCJyaW5nIjozLCJzZXF1ZW5jZSI6MTA2LCJ2ZXJzaW9uIjoiOS4wLjYiLCJhcmNoaXZlIjoiZXhhbXBsZS1wcm9kdWN0LTkuMC42LnppcCIsInNoYTI1NiI6ImFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIiLCJzaXplIjoxMjM0NTY3LCJpbWFnZSI6bnVsbCwibWluRnJvbVZlcnNpb24iOm51bGwsIm5vdGVzIjoiVEVTVCBleGFtcGxlLCBub3QgYSByZWxlYXNlIiwibWFudWFsU3RlcCI6bnVsbCwicmVsZWFzZWRBdCI6IjIwMjYtMTItMTlUMTI6MDA6MDAuMDAwWiIsImxhbmUiOiJzZWN1cml0eSJ9",
+      "signature": "Zt0w5nw2f8axR/8nyZ57qFxNQgP+2lBoS8AYKtMiyVAyTMFyksQkXtNYzX5ejmAfHCjkQual7z6gPPMgNcx245k4chJr8pSVuNmIBo32T+I1zW+9taDU/+UAQnzymyfOZ27x/7yr1S83GOJokYeuvFdCc5lcAgEhZ2phRitzTKBqfICa2SNbyb6hPeDTMDooBgYTU2W6NBvMuargd27/nhr6A9clZwJpAiF9/fZcQUdhS8qVpzE8QHdY4+oB1C6Ner2VdbUr9G8/dbbxh3iGp5N5Rnhj1UWy8BwEEF8a62/KgpsPF6wV/MI5rDf0GLr0/KimRFdlD2N8FaHOL2RG86mPeaf3t8Ia6LKD5HCeIgCXa00d1WchKyvs36th9IQ3fSjI0Eeb9FVckj5Lo73aaygiM78k1Q2SKxmX1MwVZxB2QuFYNOYrtj/+SmxdUAmuiz9Iojf7UGF4NqqyvvAXL6e3ir7lLhqhPYSjF3zpzrk5cLIcqF+NC/yFSaoMcfyS",
+      "keyId": "TEST-ONLY-security-lane-example",
+      "downloadUrl": "https://example.invalid/example-product-9.0.6.zip"
+    }
+  }
+}

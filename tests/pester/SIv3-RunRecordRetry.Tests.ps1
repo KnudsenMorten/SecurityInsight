@@ -69,7 +69,7 @@ Describe 'the real send path carries Retry (wiring)' {
         $r.Status | Should -Be 'ok'
         $c.List.Count | Should -Be 1
         $w = $c.List[0]
-        $w.Kind | Should -Be 'run'; $w.Outcome | Should -Be 'failed'; $w.FailedStep | Should -Be 'build'
+        $w.Kind | Should -Be 'run'; $w.Outcome | Should -Be 'warning' -Because '#1743 (1): a try that is tried again is a warning; only the last one is failed'; $w.FailedStep | Should -Be 'build'
         @($w.Retry.PSObject.Properties.Name) | Should -Be @('transient', 'priorVersion', 'priorHealthy', 'willRetry', 'cause')
         $w.Retry.transient | Should -BeTrue
         $w.Retry.cause | Should -Be 'image-pull-timeout'
@@ -285,5 +285,111 @@ Describe 'the updater''s failure reports: Retry only where nothing changed' {
         $upd = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
         $upd | Should -Match '\$PriorHealth = \{ Read-SIUpdaterPriorHealth \}'
         $upd | Should -Match "Add-SIUpdaterFailureIf 'post-roll' \(\(@\(\`$k\.Lines\) \| Select-Object -Last 1\) -join ''\) '' \`$kt"
+    }
+}
+
+Describe '#1743 (1) + (5): the run classes Invardia names for every product (framework UPLINK-CAUSES, live 2026-12-19)' {
+    BeforeAll {
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ErrorClass.ps1')
+        . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterTelemetry.ps1')
+        $script:RunLimit = 'the execution ended failed after 239 minutes -- it ran until its job''s own run limit (240 minutes). Every update gives every step''s job the longest run limit Azure takes'
+        $script:Quota = 'The image build could not be queued (QuotaExceeded: Operation could not be completed as it results in exceeding approved Total Regional Cores quota). No job was changed.'
+        $script:Oom = "Exception of type 'System.OutOfMemoryException' was thrown."
+        $script:LaSize = 'Query result set has exceeded the internal data size limit 64000000 (E_QUERY_RESULT_SET_TOO_LARGE)'
+        $script:Catalogue = @(Get-Content -Raw (Join-Path $script:SIRoot 'data-model\errors.locked.json') | ConvertFrom-Json | ForEach-Object { $_ })
+    }
+    # job-time-limit (a step's job ran until its own run limit; SI keeps platform-timeout inside), platform-quota (the customer's
+    # own Azure quota; never the SQL size quota), too-large ONLY for Azure's out of memory (SI's own too-large = kql-query-defect),
+    # ended-unknown (a pipeline run stopped from outside), a retried try = warning with Retry (only the last one failed),
+    # nextTryUtc as Invardia reads it; (5) the build pool not scaled back is never an update's cause; a failed run stays failed.
+    Describe 'the closed list and the classes on the run record' {
+        It 'the three classes are on SI''s closed list; job-time-limit and platform-quota are the customer''s, ended-unknown the product''s' {
+            foreach ($c in 'job-time-limit', 'platform-quota', 'ended-unknown') { Get-SIErrorClasses | Should -Contain $c; $c | Should -MatchExactly '^[a-z0-9-]{1,40}$' }
+            Get-SIErrorFixKind -ErrorClass 'job-time-limit' | Should -Be 'customer-config'
+            Get-SIErrorFixKind -ErrorClass 'platform-quota' | Should -Be 'customer-config'
+            Get-SIErrorFixKind -ErrorClass 'ended-unknown' | Should -Be 'product-defect'
+        }
+        It 'the run record''s class: <In> + <What> -> <Out>' -ForEach @(
+            @{ In = 'out-of-memory'; What = 'oom'; Out = 'too-large' }
+            @{ In = 'too-large'; What = 'lasize'; Out = 'kql-query-defect' }
+            @{ In = 'platform-timeout'; What = 'runlimit'; Out = 'job-time-limit' }
+            @{ In = 'platform-timeout'; What = 'plain'; Out = 'platform-timeout' }
+            @{ In = 'unknown'; What = 'quota'; Out = 'platform-quota' }
+            @{ In = 'platform-5xx'; What = 'quota'; Out = 'platform-quota' }
+            @{ In = 'unknown'; What = 'sqlquota'; Out = 'unknown' }
+            @{ In = 'graph-403'; What = 'quota'; Out = 'graph-403' }
+            @{ In = ''; What = 'plain'; Out = '' }) {
+            $text = @{ oom = $script:Oom; lasize = $script:LaSize; runlimit = $script:RunLimit; plain = 'the request timed out'; quota = $script:Quota
+                       sqlquota = 'The database has reached its size quota. Partition or delete data (40544)' }[$What]
+            ConvertTo-SIUplinkRunClass -ErrorClass $In -Text $text | Should -Be $Out
+        }
+        It 'the updater''s image build names a used-up quota platform-quota (was '''' = unknown in 3.1.106)' {
+            Get-SIUpdaterBuildErrorClass -Text $script:Quota | Should -Be 'platform-quota'
+        }
+        It 'on the wire: a run-limit stop is job-time-limit, out of memory is too-large, the size refusal is kql-query-defect, a quota is platform-quota' {
+            foreach ($x in @(@{ T = $script:RunLimit; C = 'platform-timeout'; W = 'job-time-limit' }, @{ T = $script:Oom; C = ''; W = 'too-large' }, @{ T = $script:LaSize; C = ''; W = 'kql-query-defect' }, @{ T = $script:Quota; C = ''; W = 'platform-quota' })) {
+                $global:SI_TelemetryHalted = $false; $global:SI_Telemetry_Enabled = $null
+                $c = New-Capture; $a = @{}; if ($x.C) { $a.ErrorClass = $x.C }
+                $null = Send-SITelemetryFailure -Job updater -Step 'build' -ErrorMessage $x.T -Context $script:Id -Transport $c.Transport @a
+                $c.List[0].ErrorClass | Should -Be $x.W -Because $x.T
+            }
+        }
+    }
+
+    Describe 'ended-unknown: a pipeline run stopped from outside' {
+        BeforeEach { $global:SI_TelemetryHalted = $false; $global:SI_Telemetry_Enabled = $null }
+        It 'Outcome failed, ErrorClass ended-unknown, si-flow-1224 as its code and its item; sent once' {
+            $c = New-Capture
+            $null = Send-SITelemetryStoppedRun -RunContext ([pscustomobject]@{ StartedAt = [datetime]::SpecifyKind([datetime]'2026-12-19T01:00:00', 'Utc'); StepsOk = @('identity') }) -Step 'asset-datasync' -RunId 'run-9' -EndedUtc ([datetime]::SpecifyKind([datetime]'2026-12-19T03:00:00', 'Utc')) -Context $script:Id -Transport $c.Transport
+            $c.List.Count | Should -Be 1
+            $w = $c.List[0]; $w.Outcome | Should -Be 'failed'; $w.ErrorClass | Should -Be 'ended-unknown'; $w.Code | Should -Be 'si-flow-1224'; $w.FailedStep | Should -Be 'asset-datasync'
+            @($w.Reports | ForEach-Object Code) | Should -Contain 'si-flow-1224'
+            $e = @($script:Catalogue | Where-Object code -eq 'si-flow-1224')[0]
+            $e.causeClass | Should -Be 'ended-unknown'; $e.action | Should -Be 'support'; $e.opensTicket | Should -BeTrue
+            (@($script:Catalogue | Where-Object code -eq 'si-flow-1220')[0]).causeClass | Should -Be 'job-time-limit'
+        }
+    }
+
+    Describe 'a try that is tried again is a warning; only the last one is failed' {
+        BeforeEach { $global:SI_TelemetryHalted = $false; $global:SI_Telemetry_Enabled = $null }
+        It 'willRetry true = Outcome warning with its Retry; willRetry false = failed' {
+            $c = New-Capture
+            $null = Send-SITelemetryFailure -Job updater -Step 'build' -ErrorMessage 'x. No job was changed.' -Context $script:Id -Transport $c.Transport -Retry ([pscustomobject]@{ transient = $true; willRetry = $true; cause = 'image-pull-timeout'; attempt = 2 })
+            $c.List[0].Outcome | Should -Be 'warning'; $c.List[0].Retry.willRetry | Should -BeTrue; $c.List[0].Retry.attempt | Should -Be 2
+            $c = New-Capture
+            $null = Send-SITelemetryFailure -Job updater -Step 'build' -ErrorMessage 'x. No job was changed.' -Context $script:Id -Transport $c.Transport -Retry ([pscustomobject]@{ transient = $true; willRetry = $false; cause = 'image-pull-timeout'; attempt = 3 })
+            $c.List[0].Outcome | Should -Be 'failed'
+        }
+        It 'nextTryUtc: ISO UTC with Z within 7 days ahead / 1 day back, else left out alone; attempt 1..1000' {
+            $now = [datetime]::SpecifyKind([datetime]'2026-12-19T10:00:00', 'Utc')
+            $w = ConvertTo-SITelemetryRetryWire @{ transient = $true; cause = 'arm-409'; nextTryUtc = '2026-12-19T10:15:00Z'; attempt = 1001 } -Now $now
+            $w.nextTryUtc | Should -Be '2026-12-19T10:15:00Z'; $w.PSObject.Properties['attempt'] | Should -BeNullOrEmpty
+            (ConvertTo-SITelemetryRetryWire @{ transient = $true; cause = 'arm-409'; nextTryUtc = ([datetime]::SpecifyKind([datetime]'2026-12-20T10:00:00', 'Utc')) } -Now $now).nextTryUtc | Should -Be '2026-12-20T10:00:00Z'
+            foreach ($bad in '2026-12-19T10:15:00+01:00', '2026-12-30T10:00:00Z', '2026-12-17T10:00:00Z', 'soon') {
+                (ConvertTo-SITelemetryRetryWire @{ transient = $true; cause = 'arm-409'; nextTryUtc = $bad } -Now $now).PSObject.Properties['nextTryUtc'] | Should -BeNullOrEmpty -Because $bad
+            }
+            (New-SIUpdaterRetry -Cause 'arm-409' -NextTryUtc $now.AddMinutes(15)).nextTryUtc | Should -Be '2026-12-19T10:15:00Z'
+            (New-SIUpdaterRetry -Cause 'arm-409').PSObject.Properties['nextTryUtc'] | Should -BeNullOrEmpty
+        }
+    }
+
+    Describe '#1743 (5): the updater''s run report' {
+        BeforeEach { $global:SI_UpdaterFailures = $null; $global:SI_TelemetryHalted = $false; $global:SI_Telemetry_Enabled = $null; Initialize-SIUpdaterRunFacts; $global:SI_UpdaterStep = 'secret-handover' }
+        It 'the build pool that could not be scaled back is a warning, never the cause -- whatever step recorded it' {
+            $pool = [pscustomobject]@{ Step = 'build'; Text = 'the build pool crsi-pool could NOT be scaled back to 0 agents after the build -- it keeps its agents (and their cost) until it is; the next update scales it down: HTTP 409' }
+            Test-SIUpdaterFailureWarning $pool | Should -BeTrue
+            $real = [pscustomobject]@{ Step = 'roll'; Text = 'si-upd-0803: 2 of 22 job(s) not rolled' }
+            (Get-SIUpdaterFailureCause -Failures @($real, $pool)).Step | Should -Be 'roll'
+            Get-SIUpdaterFailureCause -Failures @($pool) | Should -BeNullOrEmpty
+            $rep = New-SIUpdaterRunReport -Failures @($pool) -ExitCode 1 -Step 'roll'
+            $rep.Outcome | Should -Be 'failed'; $rep.Main.Text | Should -Not -Match 'scaled back'
+        }
+        It 'a failed run whose record is a customer action stays failed on the wire' {
+            Add-SIUpdaterCustomerAction -Step 'secret-handover' -Text 'grant the role with the Support step' -Class 'kv-403'
+            $c = New-Capture
+            $sent = Send-SIUpdaterFailureReports -ExitCode 1 -On $true -InstallKey 'inv-TESTKEYabcdefghijklmnopqrstuvwxyz' -TenantId 't' -Transport $c.Transport -Context $script:Id -Mode 'nightly'
+            $run = @($c.List | Where-Object { "$($_.Kind)" -eq 'run' })[0]
+            $run.Outcome | Should -Be 'failed'
+        }
     }
 }

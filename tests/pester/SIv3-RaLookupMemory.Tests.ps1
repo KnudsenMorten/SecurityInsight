@@ -37,6 +37,7 @@ BeforeAll {
         param($WorkspaceResourceId, $Query, $TimeoutSec)
         $script:Reads.Add([string]$Query)
         $script:SeenFlag = $global:SI_LaCompactRows
+        if ($script:BreakRead) { $none = $null; $none[0] = 1 }
         $tag = [regex]::Match([string]$Query, 'lookup-(\w+)').Groups[1].Value
         $rows = New-Object System.Collections.Generic.List[object]
         for ($i = 0; $i -lt $script:RowsPer; $i++) {
@@ -49,6 +50,7 @@ BeforeAll {
         foreach ($n in 'Rows', 'Snapshot', 'ColumnTypes', 'BucketGroups', 'BucketGroupsWhole', 'KeyIndex') { Set-Variable -Scope Script -Name ('_Hybrid{0}Cache' -f $n) -Value @{} }
         $script:_HybridBucketGroupsWhole = @{}
         $script:_HybridCacheLastUse = @{}; $script:_HybridCacheReport = 0
+        $script:_RALookupOomRetriedReport = $null
         $script:_CrossDomainBucketCoalesce = @()
         $script:Reads = New-Object System.Collections.Generic.List[string]
         $script:Errs = @()
@@ -94,12 +96,14 @@ Describe 'a lookup is kept for the reports that use it, never for the whole run'
     It 'a lookup shared by reports in a row is read ONCE; one the previous report did not use is let go with everything built from it' {
         $null = Start-RALookupCacheReport          # report 1: A + B
         $a = Use-Lookup 'A'; $null = Use-Lookup 'B'
-        $null = Start-RALookupCacheReport          # report 2: B + C -- A and B kept (report 1 used both), B not read again
+        $null = Start-RALookupCacheReport          # report 2: B + C -- A and B kept at its top (report 1 used both), B not read again
+        $script:_HybridRowsCache.ContainsKey($a.CacheKey) | Should -BeTrue
         $null = Use-Lookup 'B'; $null = Use-Lookup 'C'
         @($script:Reads | Where-Object { $_ -match 'lookup-B' }).Count | Should -Be 1
-        $script:_HybridRowsCache.ContainsKey($a.CacheKey) | Should -BeTrue
-        $s = Start-RALookupCacheReport             # report 3: A was not used by report 2 -> let go
-        $s.Released | Should -Be 1
+        # 3.1.107: under pressure A (not used by report 2) is let go already before C is read
+        $script:_HybridRowsCache.ContainsKey($a.CacheKey) | Should -BeFalse
+        $s = Start-RALookupCacheReport             # report 3: B and C (report 2's) kept
+        $s.Released | Should -Be 0
         $s.Kept | Should -Be 2
         $script:_HybridRowsCache.ContainsKey($a.CacheKey) | Should -BeFalse
         $script:_HybridSnapshotCache.ContainsKey($a.CacheKey) | Should -BeFalse
@@ -166,11 +170,15 @@ Describe '3.1.66 the lookups are let go only under memory pressure (a stated sha
         foreach ($probe in @({ @{ Used = 60L; Limit = 100L } }, { @{ Used = 95L; Limit = 100L } }, { $null })) {
             Reset-State
             $script:RALookupMemoryProbe = $probe
-            $null = Start-RALookupCacheReport; $null = Use-Lookup 'A'
-            $null = Start-RALookupCacheReport; $null = Use-Lookup 'B'
+            $null = Start-RALookupCacheReport; $a = Use-Lookup 'A'
+            $null = Start-RALookupCacheReport
+            $script:_HybridRowsCache.ContainsKey($a.CacheKey) | Should -BeTrue -Because 'kept at the top: the report before used it'
+            $null = Use-Lookup 'B'
             $s = Start-RALookupCacheReport
             $s.Pressure | Should -BeTrue
-            $s.Released | Should -Be 1
+            # 3.1.107: A (not used by report 2) was let go before B was read, not only at the top of report 3
+            $script:_HybridRowsCache.ContainsKey($a.CacheKey) | Should -BeFalse
+            Get-CachedLookups | Should -Be 1
         }
     }
     It 'the decision follows the setting (the measured share against the stated threshold)' {
@@ -297,6 +305,96 @@ Describe 'an out-of-memory reading a lookup is its own cause (si-ra-0303) and fr
         $thrown | Should -Not -BeNullOrEmpty
         $thrown.Exception.Data['SIRACode'] | Should -Be 'si-ra-0303'
         $thrown.Exception.Message | Should -Match '\(its lookups\): Risk Analysis ran out of memory'
+    }
+}
+
+Describe '3.1.107 a report''s lookups are never built beside the previous report''s; an out-of-memory is tried once more with the memory free' {
+    # a large install, 3.1.99, 19 Dec: Device_EndOfSupport_Software_Detailed ran out of memory building its lookups
+    # (si-ra-0303) while the worker still held the PREVIOUS report's _ciLink (540,929 rows) and _ciPeer (288,381 rows): the top
+    # of the report keeps what the report before used, and below 60 % nothing at all is let go.
+    BeforeEach { Reset-State }
+
+    It 'REPRODUCED -> FIXED: under pressure, the previous report''s lookups are let go BEFORE this report reads a new one' {
+        $script:RALookupMemoryProbe = { @{ Used = 90L; Limit = 100L } }
+        $null = Start-RALookupCacheReport                       # the previous report: _ciLink + _ciPeer
+        $link = Use-Lookup 'link'; $peer = Use-Lookup 'peer'
+        $null = Start-RALookupCacheReport                       # this report: kept at its top (the report before used both)
+        $script:_HybridRowsCache.ContainsKey($link.CacheKey) | Should -BeTrue -Because 'what the top of the report keeps (unchanged)'
+        $own = Use-Lookup 'eos'                                  # this report reads its own lookup
+        $script:_HybridRowsCache.ContainsKey($link.CacheKey) | Should -BeFalse -Because 'let go before the new read: this report does not use it'
+        $script:_HybridRowsCache.ContainsKey($peer.CacheKey) | Should -BeFalse
+        $script:_HybridSnapshotCache.ContainsKey($link.CacheKey) | Should -BeFalse
+        @($script:_HybridBucketGroupsCache.Keys | Where-Object { ([string]$_).StartsWith($link.CacheKey + '::') }).Count | Should -Be 0
+        $script:_HybridRowsCache.ContainsKey($own.CacheKey) | Should -BeTrue
+        @($own.Rows).Count | Should -Be $script:RowsPer -Because 'nothing is cut'
+    }
+
+    It 'a lookup THIS report already used is kept when it reads the next one (it is not read twice)' {
+        $script:RALookupMemoryProbe = { @{ Used = 90L; Limit = 100L } }
+        $null = Start-RALookupCacheReport; $null = Use-Lookup 'link'; $null = Use-Lookup 'peer'
+        $null = Start-RALookupCacheReport
+        $null = Use-Lookup 'peer'                               # used by this report too (served from memory)
+        $null = Use-Lookup 'eos'
+        @($script:Reads | Where-Object { $_ -match 'lookup-peer' }).Count | Should -Be 1
+        @($script:_HybridRowsCache.Keys).Count | Should -Be 2 -Because 'peer (this report''s) and eos; link let go'
+    }
+
+    It 'BELOW the threshold nothing is let go before a read (the 3.1.66 rule stands)' {
+        $script:RALookupMemoryProbe = { @{ Used = 30L; Limit = 100L } }
+        $null = Start-RALookupCacheReport; $null = Use-Lookup 'link'
+        $null = Start-RALookupCacheReport; $null = Use-Lookup 'eos'
+        Get-CachedLookups | Should -Be 2
+    }
+
+    It 'a memory reading that cannot be made counts as pressure (as at the top of a report)' {
+        $script:RALookupMemoryProbe = { $null }
+        $null = Start-RALookupCacheReport; $null = Use-Lookup 'link'
+        $null = Start-RALookupCacheReport; $null = Use-Lookup 'eos'
+        Get-CachedLookups | Should -Be 1
+    }
+
+    It 'after si-ra-0303 the lookups are built ONCE more with the memory freed -- and the report goes on with them' {
+        $null = Use-Lookup 'A'
+        $script:Calls = 0
+        $q = Invoke-RAResolveLookups -Query 'let _ciPeer = SI_CI_CL | project a; T' -WorkspaceResourceId '/ws' -Resolve {
+            param($q) $script:Calls++
+            if ($script:Calls -eq 1) { throw (New-Object System.OutOfMemoryException) }
+            $script:HeldAtRetry = Get-CachedLookups
+            'resolved'
+        } -Shadow { param($q) $q }
+        $q | Should -Be 'resolved'
+        $script:Calls | Should -Be 2
+        $script:HeldAtRetry | Should -Be 0 -Because 'every held lookup was let go before the second try'
+    }
+
+    It 'ONCE per report: a second out-of-memory in the same report ends it (si-ra-0303); the next report gets its own retry' {
+        $script:Calls = 0
+        $oom = { param($q) $script:Calls++; throw (New-Object System.OutOfMemoryException) }
+        { Invoke-RAResolveLookups -Query 'q' -WorkspaceResourceId '/ws' -Resolve $oom -Shadow { param($q) $q } } | Should -Throw '*si-ra-0303*'
+        $script:Calls | Should -Be 2
+        $script:Calls = 0
+        { Invoke-RAResolveLookups -Query 'q' -WorkspaceResourceId '/ws' -Resolve $oom -Shadow { param($q) $q } } | Should -Throw '*si-ra-0303*'
+        $script:Calls | Should -Be 1 -Because 'the report''s one retry is spent'
+        $null = Start-RALookupCacheReport
+        $script:Calls = 0
+        { Invoke-RAResolveLookups -Query 'q' -WorkspaceResourceId '/ws' -Resolve $oom -Shadow { param($q) $q } } | Should -Throw '*si-ra-0303*'
+        $script:Calls | Should -Be 2
+    }
+
+    It 'a PowerShell fault while a lookup is read ("Cannot index into a null array", live 19 Dec) says WHERE it broke' {
+        $script:BreakRead = $true
+        try {
+            { Get-SIHybridLetRows -VarName '_ciLink' -BodyKql 'SI_CI_CL | where tag == ''lookup-broken''' -WorkspaceResourceId '/ws' } | Should -Throw '*null array*'
+        } finally { $script:BreakRead = $false }
+        $line = @($script:Errs | Where-Object { $_ -match "CL snapshot fetch failed for '_ciLink'" })[0]
+        $line | Should -Match 'Cannot index into a null array'
+        $line | Should -Match '\(at SIv3-RaLookupMemory\.Tests\.ps1:\d+\)'
+    }
+
+    It 'NEGATIVE: any other failed lookup read is not tried again here' {
+        $script:Calls = 0
+        { Invoke-RAResolveLookups -Query 'q' -WorkspaceResourceId '/ws' -Resolve { param($q) $script:Calls++; throw 'Response status code does not indicate success: 503' } -Shadow { param($q) $q } } | Should -Throw
+        $script:Calls | Should -Be 1
     }
 }
 

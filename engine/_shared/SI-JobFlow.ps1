@@ -2044,6 +2044,31 @@ function Select-SIJobFlowRunningExecution {
     [pscustomobject]@{ Execution = [string]$pick.name; StartedUtc = $started; Idle = (-not $steps.Count); IdleExecution = $(if ($idles.Count) { [string]$idles[0].name } else { '' }) }
 }
 
+function Select-SIJobFlowLaunchedExecution {
+    <#
+        PURE. 3.1.107 (a customer install 2026-12-19, run 71db26e5): a resumed run finds a step still 'Starting' -- its runner
+        stopped between "starting" and writing down the execution. Did the job start? Of the job's executions (Azure's list, any
+        status), the EARLIEST one that started at or after the step's start (-SinceUtc, less -SlackMinutes for the clocks): the
+        step's own start comes first, a later one is somebody else's. Never one that started before that (an older run's), never
+        one named in -Exclude (an execution this run already follows or followed), never the data sync's idle pass. The job does
+        not record which run started an execution (the start sends no override), so the time is the test.
+        @{ Execution; StartedUtc; Status } or $null.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Executions = @(), [Parameter(Mandatory)][datetime]$SinceUtc,
+          [AllowNull()][AllowEmptyCollection()][string[]]$Exclude = @(), [int]$SlackMinutes = 2)
+    $from = $SinceUtc.ToUniversalTime().AddMinutes(-[Math]::Abs($SlackMinutes))
+    $skip = @{}; foreach ($x in @($Exclude)) { if ("$x".Trim()) { $skip["$x".Trim()] = $true } }
+    $hits = foreach ($e in @($Executions)) {
+        if (-not $e -or -not [string]$e.name -or $skip.ContainsKey([string]$e.name)) { continue }
+        if (-not $e.PSObject.Properties['properties'] -or -not $e.properties -or -not $e.properties.startTime) { continue }
+        $at = $null; try { $at = ([datetime]$e.properties.startTime).ToUniversalTime() } catch { $at = $null }
+        if (-not $at -or $at -lt $from) { continue }
+        if (Test-SIJobFlowIdleExecution -Execution $e) { continue }
+        [pscustomobject]@{ Execution = [string]$e.name; StartedUtc = $at; Status = [string]$e.properties.status }
+    }
+    @(@($hits) | Where-Object { $_ } | Sort-Object StartedUtc)[0]
+}
+
 function Get-SIJobFlowExecutionStatusOf {
     <#
         PURE (#945). The status Azure's execution LIST gives one execution (-Execution, by name), or '' when it is not in the
@@ -2233,6 +2258,11 @@ function Invoke-SIJobFlow {
         # Interrupted (then also its job's execution that runs now and started since the step did is stopped: nobody
         # follows it any more). A stop that fails is said; it never fails the run.
         [scriptblock]$StopWorkers,
+        # 3.1.107: a resumed run's step left 'Starting' -- did its job start? -Launched { param($Job, $SinceUtc, $Exclude) } ->
+        # @{ Execution; StartedUtc } of the execution it started (Select-SIJobFlowLaunchedExecution), or $null. Found = the step
+        # follows it (Running; the normal status check records how it ended); none / not readable = Interrupted, as before.
+        # From -Seams .Launched() when not given; without it a step left 'Starting' is closed Interrupted as before.
+        [scriptblock]$Launched,
         # THE RUN GOES ON WITHOUT ONE SOURCE. -SourceState (New-SISourceStateStore, engine\_shared\SI-SourceState.ps1; none
         # on an install without its database): told when a COLLECTION step ended for good -- Good($Job, $SinceUtc, $NowUtc)
         # or Dropped($Job, $SinceUtc, $NowUtc, $Why) -> when that source last collected completely (or $null). Dropped also
@@ -2274,6 +2304,11 @@ function Invoke-SIJobFlow {
         # a run-record store (New-SIJobFlowFileStore / -BlobStore / -SqlStore): its Save() is used when -Save is not given
         $Store,
         [scriptblock]$Save,
+        # 3.1.107 (a customer install 2026-12-19, run 71db26e5): ONE refused database sign-in at a save threw out of the run --
+        # every step had succeeded, the run ended "failed (1 interrupted)". A save that fails is tried again after these waits
+        # (the SQL store signs in anew each time, with a fresh token on a refused sign-in); one that still fails is a WARNING
+        # and the run goes on -- the next save writes the whole record again.
+        [int[]]$SaveRetryWaits = @(3, 10, 30),
         [scriptblock]$OnStep,
         [scriptblock]$Now = { [datetime]::UtcNow },
         [scriptblock]$Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
@@ -2336,6 +2371,7 @@ function Invoke-SIJobFlow {
         if (-not $LimitHit -and $Seams.PSObject.Methods['LimitHit']) { $LimitHit = { param($j, $e, $since) $Seams.LimitHit($j, $e, $since) } }
         if (-not $Running -and $Seams.PSObject.Methods['Running']) { $Running = { param($j) $Seams.Running($j) } }
         if (-not $StopWorkers -and $Seams.PSObject.Methods['StopWorkers']) { $StopWorkers = { param($j, $s, $e) $Seams.StopWorkers($j, $s, $e) } }
+        if (-not $Launched -and $Seams.PSObject.Methods['Launched']) { $Launched = { param($j, $s, $x) $Seams.Launched($j, $s, $x) } }
     }
     if (-not $Start -or -not $Poll) { throw 'Invoke-SIJobFlow needs -Seams, or -Start and -Poll' }
     # #882: what worked for a step that ended without success, was cancelled or was closed Interrupted is stopped -- its
@@ -2394,6 +2430,22 @@ function Invoke-SIJobFlow {
         & $Log 'WARN' ('resuming flow run {0} (its runner stopped) -- finished steps are kept, a running step is followed, nothing is started twice' -f $state.FlowRunId)
         foreach ($st in @($state.Steps)) {
             if ($st.State -eq 'Starting') {
+                # 3.1.107 (a customer install 2026-12-19, run 71db26e5): the runner may have stopped AFTER the job started. Its
+                # execution since the step's start (never an older one, never one this run already follows) is taken and
+                # followed -- the status check records how it ended. Nothing is started again; only when none is found (or
+                # the job's executions cannot be read) is the step closed Interrupted, as before.
+                $lx = $null
+                if ($Launched -and $st.StartedUtc) {
+                    $lxKnown = @(@($state.Steps) | ForEach-Object { [string]$_.Execution } | Where-Object { $_ })
+                    try { $lx = & $Launched ([string]$st.Job) (([datetime]$st.StartedUtc).ToUniversalTime()) $lxKnown }
+                    catch { $lx = $null; & $Log 'WARN' ('step {0} {1}: whether its job started before the runner stopped could not be read ({2})' -f $st.Order, $st.Job, (([string]$_.Exception.Message) -split "`n")[0]) }
+                }
+                if ($lx -and [string]$lx.Execution) {
+                    $st.Execution = [string]$lx.Execution; $st.State = 'Running'; $st.ErrorClass = ''; $st.Error = ''; $st.EndedUtc = $null
+                    if ($st.PSObject.Properties['Attempts'] -and [int]$st.Attempts -lt 1) { $st.Attempts = 1 }
+                    & $Log 'WARN' ('step {0} {1}: the runner stopped while starting it, but its job did start ({2}, started {3:u}) -- that execution is followed; nothing is started again' -f $st.Order, $st.Job, $st.Execution, ([datetime]$lx.StartedUtc).ToUniversalTime())
+                    continue
+                }
                 $st.State = 'Interrupted'; $st.ErrorClass = 'interrupted'; $st.EndedUtc = $t0
                 $st.Error = 'the flow runner stopped while starting this step; it is not started again (it may or may not have run) -- see the job''s executions'
                 # #882: what it may have started is not followed by anyone -- stopped, its workers too
@@ -2448,7 +2500,20 @@ function Invoke-SIJobFlow {
         }
     }
     $saveNow = {
-        $state.HeartbeatUtc = ([datetime](& $Now)).ToUniversalTime(); & $Save $state
+        $state.HeartbeatUtc = ([datetime](& $Now)).ToUniversalTime()
+        $svWaits = @($SaveRetryWaits | Where-Object { $null -ne $_ })
+        for ($svTry = 0; ; $svTry++) {
+            $svErr = $null
+            try { & $Save $state } catch { $svErr = $_ }
+            if (-not $svErr) { break }
+            $svWhy = (([string]$svErr.Exception.Message) -split "`n")[0].Trim()
+            if ($svTry -ge $svWaits.Count) {
+                & $Log 'WARN' ('the run record could not be saved, also after {0} more tries ({1}) -- the run goes on, and its next save writes the whole record' -f $svWaits.Count, $svWhy)
+                break
+            }
+            & $Log 'WARN' ('the run record could not be saved ({0}) -- trying again in {1} s ({2}/{3})' -f $svWhy, [int]$svWaits[$svTry], ($svTry + 1), $svWaits.Count)
+            & $Sleep ([int]$svWaits[$svTry])
+        }
         if ($Heartbeat) { try { & $Heartbeat $state } catch { & $Log 'WARN' ('the pipeline lock could not be beaten ({0})' -f $_.Exception.Message) } }
     }
     & $saveNow
@@ -3371,7 +3436,10 @@ function New-SIJobFlowArmSeams {
     # WakeNote { param($Target) }: a direct start of such a job is written into the run's record first (SI-WakeSend.ps1).
     # The wait is measured by WakeClock (the sleeps or the clock, whichever is longer); each read of the runs is WakeRead (one try, its
     # own time limit, every page); WakeBeat { } is called after each page and each sleep (the runner beats the lock by the clock).
-    New-SIJobFlowSeams -Fields @{ Arm = $Arm; Base = ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $SubscriptionId, $ResourceGroup)
+    # ArmFind { param($Path) }: a GET that answers $null for a 404 (the job is not there) and throws every other failure --
+    # the alarm re-measure (New-SIGuardFlowRemeasure) needs "not there" as an answer, not as "could not check". A test's -Arm: none.
+    $armFind = if ($PSBoundParameters.ContainsKey('Arm')) { $null } else { { param([string]$Path) Invoke-SIArm -Method GET -Path $Path -ApiVersion $script:SIJobFlow.ArmApi -AllowNotFound } }
+    New-SIJobFlowSeams -Fields @{ Arm = $Arm; ArmFind = $armFind; Base = ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $SubscriptionId, $ResourceGroup)
                                   WakeSend = $null; WakeTargets = @('asset-tagging', 'index-build', 'image-check', 'dbinit', 'updater')
                                   WakeWaitSeconds = 360; WakeGraceSeconds = 120; WakeAsks = 2; WakeNote = $null; WakeSleepSeconds = 5; WakeSleep = { param($s) Start-Sleep -Seconds $s }
                                   WakeClock = { [datetime]::UtcNow }; WakeBeat = $null; WakeRead = $(if ($PSBoundParameters.ContainsKey('Arm')) { $null } else { { param($Method, $Path, $Body) $u = if ($Path -match '^https://') { $Path } else { 'https://management.azure.com' + $Path + '?api-version=' + $script:SIJobFlow.ArmApi }
@@ -3456,6 +3524,9 @@ function New-SIJobFlowArmSeams {
         # an execution of this job that is running NOW (somebody else started it): @{ Execution; StartedUtc } or $null
         Running = { param($Job) $r = & $this.Arm 'GET' ('{0}/{1}/executions' -f $this.Base, (Get-SIJobFlowJobName $Job)) $null
                   Select-SIJobFlowRunningExecution -Executions @($r.value) }
+        # 3.1.107: the execution a step left 'Starting' started (every page of the job's executions): @{ Execution; StartedUtc; Status } or $null
+        Launched = { param($Job, $SinceUtc, $Exclude)
+                  Select-SIJobFlowLaunchedExecution -Executions @($this.Executions($Job)) -SinceUtc ([datetime]$SinceUtc) -Exclude @($Exclude) }
         # EVERY page: Azure lists 20 jobs a page. Reading only the first one left a job on page 2 out of the default pipeline
         # (internal 2026-10-20: 26 jobs, caj-si-verification on page 2 -- no verification step, every run refused at publish,
         # the data health check never ran). -Arm takes a nextLink as its path (Invoke-SIArm: a full URL, api-version kept).
@@ -3520,6 +3591,10 @@ function Add-SIJobFlowCollectParts {
         Running = { param($Job)
             if (-not $this.Inner.PSObject.Methods['Running']) { return $null }
             if ($this.IsParts($Job)) { $this.Inner.Running((Get-SIJobFlowKey $Job) + '-producer') } else { $this.Inner.Running($Job) } }
+        # 3.1.107: a resumed step left 'Starting' -- for a collection in parts its PRODUCER's execution (the step's run id)
+        Launched = { param($Job, $SinceUtc, $Exclude)
+            if (-not $this.Inner.PSObject.Methods['Launched']) { return $null }
+            if ($this.IsParts($Job)) { $this.Inner.Launched((Get-SIJobFlowKey $Job) + '-producer', $SinceUtc, $Exclude) } else { $this.Inner.Launched($Job, $SinceUtc, $Exclude) } }
         Start = { param($Job) if ($this.IsParts($Job)) { $this.Inner.Start((Get-SIJobFlowKey $Job) + '-producer') } else { $this.Inner.Start($Job) } }
         Stop  = { param($Job, $Execution) if ($this.IsParts($Job)) { $this.Inner.Stop((Get-SIJobFlowKey $Job) + '-producer', $Execution) } else { $this.Inner.Stop($Job, $Execution) } }
         List  = { $this.Inner.List() }

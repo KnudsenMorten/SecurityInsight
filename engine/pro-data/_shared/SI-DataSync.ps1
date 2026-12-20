@@ -2034,7 +2034,8 @@ function Invoke-SIDataLoadRecommendations {
 #    * the rows of its LAST COMPLETE collection that this run did not return are CARRIED into this collection, each marked
 #      with the time of that collection (sidata.Finding.CarriedFrom) -- shown "from <date>", never as current, never
 #      dropped: what is missing from a report that could not be completed is UNKNOWN, not resolved;
-#    * no complete earlier result: this run's rows are shown, marked as not complete;
+#    * no complete earlier result: #1746 (owner 2026-12-19) the report shows NO rows -- this run's rows of it are removed --
+#      marked "not complete in this run -- no result yet" (before: this run's rows were shown, marked as not complete);
 #    * per report, what was done is stored (sidata.CollectionReportCarry) and said on the collection (sidata.CollectionPartial,
 #      by 'per report' when every cause of the run's incompleteness is a named report -- the run's own judgement,
 #      sidata.Collection.RaPartialScope; anything else keeps the whole-collection partial mark as before).
@@ -2164,6 +2165,20 @@ BEGIN
     INSERT @exact (ReportName) EXEC sp_executesql @xq, N'@t datetime2(3)', @t = @t;
     UPDATE s SET Exact = 1 FROM @src s WHERE s.FromId IS NOT NULL AND s.ReportName IN (SELECT e.ReportName FROM @exact e);
 END
+-- #1746 (owner 2026-12-19: "when we excempt reports then run must be trusted"): a run whose every cause is a named report
+-- (RaPartialScope 'reports') may be published as the trusted run -- so EVERY report of it that is not complete shows exactly
+-- its last complete result (no mix inside a report), and one with no complete earlier result shows no rows (Scope, below:
+-- the caller removes this run's rows of it). Any other run (scope 'run' / not recorded) is carried as before. A carry this
+-- release finds BEGUN the old way (ranges carried already, this run's rows still there) is finished the old way: its
+-- read-back must match what it began with.
+DECLARE @scope NVARCHAR(16) = N'';
+IF COL_LENGTH('sidata.Collection', 'RaPartialScope') IS NOT NULL
+    EXEC sp_executesql N'SELECT @s = ISNULL(RaPartialScope, N'''') FROM sidata.Collection WHERE CollectionId = @c', N'@c int, @s nvarchar(16) OUTPUT', @c = @c, @s = @scope OUTPUT;
+IF @scope = N'reports'
+    UPDATE s SET Exact = 1 FROM @src s
+    WHERE s.FromId IS NOT NULL
+      AND NOT (ISNULL((SELECT TRY_CONVERT(bigint, SUBSTRING(v.Value, CHARINDEX(N';l=', v.Value) + 3, 30)) FROM sidata.ViewState v WHERE v.Name = s.Mark), 0) > 0
+               AND EXISTS (SELECT 1 FROM sidata.Finding f WHERE f.CollectionId = @c AND f.ReportName = s.ReportName AND f.CarriedFrom IS NULL));
 DECLARE @done BIT = CASE WHEN NOT EXISTS (SELECT 1 FROM sidata.ViewState WHERE Name = @pend) AND EXISTS (SELECT 1 FROM sidata.CollectionReportCarry WHERE CollectionId = @c) THEN 1 ELSE 0 END;
 IF @done = 0 AND EXISTS (SELECT 1 FROM @src WHERE FromId IS NOT NULL)
 BEGIN
@@ -2175,7 +2190,7 @@ BEGIN
     WHERE s.FromId IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sidata.ViewState v WHERE v.Name = s.Mark);
     COMMIT TRANSACTION;
 END
-SELECT s.ReportName, s.FromId, s.FromTime, s.Reason, s.TooOldTime, @max AS MaxDays, s.Exact, s.Mark, @done AS Done,
+SELECT s.ReportName, s.FromId, s.FromTime, s.Reason, s.TooOldTime, @max AS MaxDays, s.Exact, s.Mark, @done AS Done, ISNULL(@scope, N'') AS Scope,
        CASE WHEN s.ReportName IN (SELECT l.ReportName FROM @pinLost l) THEN 1 ELSE 0 END AS PinLost,
        ISNULL((SELECT TRY_CONVERT(bigint, SUBSTRING(v.Value, CHARINDEX(N';l=', v.Value) + 3, 30)) FROM sidata.ViewState v WHERE v.Name = s.Mark), 0) AS Last,
        ISNULL((SELECT MAX(f.FindingId) FROM sidata.Finding f WHERE f.CollectionId = s.FromId AND f.ReportName = s.ReportName), 0) AS SrcMax,
@@ -2186,7 +2201,8 @@ FROM @src s ORDER BY s.ReportName;
 
 function Get-SIDataCarryClearSql {
     <# #1323 review: ONE batch of this run's rows of a report held for 'unreadable-slices' (Invoke-SIDataBatchedDelete; a
-       carried row is never removed). Only after the plan wrote the intent mark. #>
+       carried row is never removed). Only after the plan wrote the intent mark. #1746: also of a report not complete with NO
+       earlier complete result (it shows no rows). #>
     "DELETE TOP (@Batch) FROM sidata.Finding WHERE CollectionId = CONVERT(int, @CollectionId) AND ReportName = @ReportName AND CarriedFrom IS NULL; SELECT @@ROWCOUNT;"
 }
 
@@ -2331,8 +2347,13 @@ function Format-SIDataCarryText {
             $ot = ConvertTo-SIDataUtc (& $g $r 'TooOldTime'); $md = [int](& $g $r 'MaxDays')
             $p = [string]::Format($inv, "{0}: this run's report could not be completed; its last complete result (from {1:yyyy-MM-dd HH:mm} UTC) is older than {2} day(s) and is not shown -- the {3} row(s) this run did return are shown, not complete", $name, $ot, $md, $own)
             $l = $p + '; nothing of it is closed'
-        } else {
+        } elseif ($own -gt 0) {
+            # (a record from before #1746: this run's rows of it were kept and shown)
             $p = [string]::Format($inv, "{0}: this run's report could not be completed and no complete earlier result exists -- the {1} row(s) it did return are shown, not complete", $name, $own)
+            $l = $p + '; nothing of it is closed'
+        } else {
+            # #1746: no complete earlier result -- the report shows no rows until a run completes it
+            $p = [string]::Format($inv, "{0}: not complete in this run and no complete earlier result exists -- no result yet, it shows no rows", $name)
             $l = $p + '; nothing of it is closed'
         }
         if ($why) { $p += ' (' + $why + ')'; $l += ' (' + $why + ')' }
@@ -2397,7 +2418,22 @@ function Invoke-SIDataCarryRanged {
     if (-not $done) {
         foreach ($r in $plan) {
             $name = [string]$r['ReportName']; $added[$name] = 0L
-            $fromId = & $v $r 'FromId'; if ($null -eq $fromId) { continue }
+            $fromId = & $v $r 'FromId'
+            if ($null -eq $fromId -and [string](& $v $r 'Scope') -ne 'reports') { continue }
+            if ($null -eq $fromId) {
+                # #1746 (owner 2026-12-19: "when we excempt reports then run must be trusted"): in a run whose every cause is a
+                # named report (scope 'reports': it may be the trusted run), a report not complete with NO earlier complete
+                # result shows NO rows -- never a part of a report as if it were the report. This run's rows of it are removed
+                # (batched; a removal deferred beside an index build is finished by the next data sync -- the collection is
+                # not marked complete before). It shows "not complete in this run -- no result yet" and closes nothing; the run
+                # may then be the trusted run (sidata.CollectionHeldOnly). Any other run keeps them, shown, as before.
+                $b = [long]5000
+                $cst = $false; $csw = ''
+                $gone = Invoke-SIDataBatchedDelete -Invoke $Invoke -Sql (Get-SIDataCarryClearSql) -Params @{ CollectionId = [string]$CollectionId; ReportName = $name } -BatchSize ([ref]$b) -Stopped ([ref]$cst) -StopWhy ([ref]$csw)
+                if ($cst) { & $defer $csw; return @() }
+                if ($gone -gt 0 -and $Log) { & $Log 'INFO' ("  per report  : {0}: {1} row(s) of this run removed -- not complete in this run and no complete earlier result: it shows no rows (no result yet)" -f $name, $gone) }
+                continue
+            }
             $exact = [int](& $v $r 'Exact') -eq 1
             if ($exact) {
                 $b = [long]5000

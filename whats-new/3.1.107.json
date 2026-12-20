@@ -1,0 +1,30 @@
+{
+  "version": "3.1.107",
+  "date": "2026-12-20",
+  "type": "feature",
+  "summary": "Runs finish and are shown, and every report is true.",
+  "new": [
+    {
+      "title": "Security releases install although updates are off",
+      "text": "A security release from Invardia is now installed also when Pro updates from Invardia are switched off. Feature and fix releases still wait until you switch updates on again."
+    },
+    {
+      "title": "Support sessions on the Access page",
+      "text": "The Access page lists every support session that was opened, with who asked, when, the level and the ticket."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Runs are not called failed while they finish",
+      "text": "A run that is still preparing the pages is no longer reported as failed, and the last steps of a run no longer wait for it."
+    },
+    {
+      "title": "Incomplete reports do not hold back a run",
+      "text": "A run whose only shortfall is reports that could not be completed is shown. Those reports say so plainly and close nothing."
+    },
+    {
+      "title": "Steadier runs at large installations",
+      "text": "A short database sign-in problem no longer stops a run, and reports no longer run out of memory because of the report before them."
+    }
+  ]
+}

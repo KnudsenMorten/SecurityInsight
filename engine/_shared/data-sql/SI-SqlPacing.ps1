@@ -86,6 +86,16 @@ $script:SISqlPacingUsersWindowSeconds = 300
 # engine\pro-data\Invoke-SIDataSync.ps1 around its work): Risk Analysis, every other job, the deletes of retention
 # (-AlwaysPace) and the housekeeping keep the pacing as before -- on a small database the data sync's log writes must still
 # give way to Risk Analysis' stream at night (coordinator review 2026-12-01)
+# #1741 (3.1.107, Invardia's yes 2026-12-19): THE PUBLISHED-COPY WRITER follows the people too (Invoke-SIPublishedCopyRefresh
+# switches it on around its work). The 2026-12-01 review kept every other writer out because on a small database the data
+# sync's log writes must give way to Risk Analysis' stream at night. That reason does not hold for the copy writer any more:
+# it now runs at the run's END, after every step (Risk Analysis ended long before), inside the install's lock (no run, so no
+# Risk Analysis, can start beside it); only copies a stopped writer left stale are caught up later by a wake-up's upkeep, and
+# a Risk Analysis then running beside it is covered by the waiting-job rule below. What it still gives way to: a person on the web app, a statement that timed out or was
+# throttled (Get-SISqlPacingDistress), and -- its own extra rule -- another job of the install (the heartbeat, the updater,
+# the image job) that has waited a minute or more for the database (the users read's Starved, -Pacer.WatchStarved): then the
+# rule as before, exactly as for a person. Measured live before: the writer paced against its own load (85 % reached by its
+# own four ranges), ~29 s pause per ~7 s wave = ~20 % of the time writing.
 $script:SISqlPacingUserAware = $false
 # Seen = sessions other than the caller's own (none = the database does not show them: not known); People = a person's
 # session of THIS database that runs or asked something within the window. Catalog views only, no table data.
@@ -97,8 +107,20 @@ SELECT (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE session_id <> @@SPID) AS
            AND (s.program_name = @Web OR (s.program_name = @Unnamed AND s.login_name <> SUSER_SNAME()))
            AND (s.status = N'running'
                 OR s.last_request_start_time >= DATEADD(second, -@WindowSeconds, GETDATE())
-                OR s.last_request_end_time >= DATEADD(second, -@WindowSeconds, GETDATE()))) AS People;
+                OR s.last_request_end_time >= DATEADD(second, -@WindowSeconds, GETDATE()))) AS People,
+       -- #1741: Starved = a request of ANOTHER session of this database (not the published-copy writer's own connections) that
+       -- has waited @StarvedSeconds or more -- one wait that long (a lock, a blocked session), or a request that long that is
+       -- waiting now (the log-rate limit's many short waits). The install's own small jobs (the heartbeat, the updater, the
+       -- image job) are seen this way, whatever their connection is called. Read only where the caller watches for it.
+       (SELECT COUNT(*) FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id
+         WHERE r.session_id <> @@SPID AND s.is_user_process = 1 AND r.database_id = DB_ID()
+           AND ISNULL(s.program_name, N'') <> @Copy
+           AND (r.wait_time >= @StarvedSeconds * 1000 OR (r.wait_type IS NOT NULL AND r.total_elapsed_time >= @StarvedSeconds * 1000))) AS Starved;
 '@
+# #1741: the name the published-copy writer's own connections carry (SI-DataPublishedRun.ps1 Invoke-SIPublishedCopyRangeWave --
+# the same text, a test checks both) and how long another job may wait for the database before the writer gives way to it
+$script:SISqlPacingCopyApp = 'SecurityInsight published copy'
+$script:SISqlPacingStarvedSeconds = 60
 
 # the step's progress mark (Write-SIStepProgress) -- a written batch is progress (Invoke-SISqlPacing)
 if (-not (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue)) { $__spf = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'SI-StepPhase.ps1'); if ([System.IO.File]::Exists($__spf)) { . $__spf } }
@@ -269,12 +291,15 @@ function ConvertFrom-SISqlPacingUsersRow {
         app within the window), 'none' (the database shows its sessions and none is a person's) or 'unknown' (no row, or the
         database shows the caller only its own session -- VIEW DATABASE STATE not granted: today's behaviour).
     #>
-    param($Row)
+    param($Row, [switch]$WatchStarved)
     if ($null -eq $Row) { return 'unknown' }
     $get = { param($k) $v = $null; if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains($k)) { $v = $Row[$k] } } elseif ($Row.PSObject.Properties[$k]) { $v = $Row.$k }; if ($v -is [System.DBNull]) { $null } else { $v } }
     $seen = & $get 'Seen'; $people = & $get 'People'
     if ($null -eq $seen -or $null -eq $people) { return 'unknown' }
     if ([long]$people -gt 0) { return 'active' }
+    # #1741 (-WatchStarved: the published-copy writer only): another job has waited a minute or more for the database --
+    # 'waiting': the writer gives way to it exactly as to a person
+    if ($WatchStarved) { $st = & $get 'Starved'; if ($null -ne $st -and [long]$st -gt 0) { return 'waiting' } }
     if ([long]$seen -le 0) { return 'unknown' }
     'none'
 }
@@ -283,6 +308,7 @@ function Format-SISqlPacingUsersLine {
     <# PURE. The one plain line when the pacing switches on or off because of people (-Users: active | none | unknown). #>
     param([Parameter(Mandatory)][string]$Users)
     switch ($Users) {
+        'waiting' { return 'pacing: another job of this install has waited a minute or more for the database -- the batches give way to it while the database is busy' }
         'none'   { return 'pacing: no one is using the web app -- the writes go at full pace (the database''s own limits still apply)' }
         'active' { return 'pacing: people are using the web app -- the batches give way to them while the database is busy' }
         default  { return 'pacing: whether people are using the web app is not visible to the engine -- the batches give way while the database is busy, as before' }
@@ -297,14 +323,16 @@ function New-SISqlPacingUsersReader {
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][hashtable]$Pacer)
     $sql = $script:SISqlPacingUsersSql
-    $par = @{ Web = $script:SISqlPacingWebApp; Unnamed = $script:SISqlPacingWebUnnamed; WindowSeconds = [int]$script:SISqlPacingUsersWindowSeconds }
+    $par = @{ Web = $script:SISqlPacingWebApp; Unnamed = $script:SISqlPacingWebUnnamed; WindowSeconds = [int]$script:SISqlPacingUsersWindowSeconds
+              Copy = $script:SISqlPacingCopyApp; StarvedSeconds = [int]$script:SISqlPacingStarvedSeconds }
     $fromRow = ${function:ConvertFrom-SISqlPacingUsersRow}
     {
         if ($Pacer.UsersOff) { return 'unknown' }
         try {
             $rows = @(& $Invoke $sql $par.Clone() 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
             if ($rows.Count -eq 0) { return 'unknown' }
-            return (& $fromRow -Row $rows[0])
+            # #1741: the published-copy writer watches for another job's wait (-Pacer.WatchStarved, set around its work only)
+            return (& $fromRow -Row $rows[0] -WatchStarved:([bool]$Pacer.WatchStarved))
         } catch {
             if ([string]$_.Exception.Message -match '(?i)permission|denied|VIEW DATABASE|VIEW SERVER') { $Pacer.UsersOff = $true }
             return 'unknown'
@@ -397,15 +425,18 @@ function Update-SISqlPacingUsers {
         $P.UsersAt = $Now
         $u = 'unknown'
         try { $u = [string](& $P.Users) } catch { $u = 'unknown' }
-        if ($u -notin @('active', 'none')) { $u = 'unknown' }
+        if ($u -notin @('active', 'none', 'waiting')) { $u = 'unknown' }
         $was = [string]$P.UsersState
-        # the pacing is on for 'active' and 'unknown' alike: only a switch to or from 'none' (or the first reading) is said
-        if ($was -eq 'unset' -or (($was -eq 'none') -ne ($u -eq 'none'))) {
+        # the pacing is on for 'active' and 'unknown' alike: only a switch to or from 'none' (or the first reading) is said;
+        # #1741 a switch to or from 'waiting' (another job waits for the database) is said too
+        if ($was -eq 'unset' -or (($was -eq 'none') -ne ($u -eq 'none')) -or (($was -eq 'waiting') -ne ($u -eq 'waiting'))) {
             $line = Format-SISqlPacingUsersLine -Users $u
             if ($P.Log) { try { & $P.Log 'INFO' $line } catch { } } else { Write-Host ('[INFO] ' + $line) }
         }
         $P.UsersState = $u
     }
+    # #1741 another job waiting = exactly as a person (the rule as before)
+    if ([string]$P.UsersState -eq 'waiting') { return 'active' }
     if ([string]$P.UsersState -in @('active', 'none')) { return [string]$P.UsersState }
     'unknown'
 }
@@ -449,6 +480,8 @@ function Get-SISqlPacer {
                 DmvOff = $false; ArmOff = $false; ArmFails = 0; ArmAt = [double]::NegativeInfinity
                 # 2026-12-01 (3.1.66) who uses the web app: the reader, its last answer and when it was read
                 Users = $null; UsersState = 'unset'; UsersAt = [double]::NegativeInfinity; UsersEvery = 20.0; UsersOff = $false
+                # #1741 the published-copy writer watches for another job's wait (set around its work only)
+                WatchStarved = $false
                 Times = (New-Object 'System.Collections.Generic.List[long]') }
         $t = $null
         if ($Invoke.PSObject.Properties['SISqlTarget']) { $t = $Invoke.SISqlTarget }

@@ -969,7 +969,8 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # out: the install's health and one short report per engine run (which engine, ok / warning / failed, how long, the
 # stage and the kind of error). Community: anonymous -- a random install id, no tenant, no host name, no error text,
 # counts only as ranges. Pro: identified by the install key, with the error text shortened and secrets removed.
-# On by default; $false stops ALL reports to Invardia support (health, run results and what update rollout relies on).
+# On by default; $false stops ALL reports to Invardia support (health, run results and what update rollout relies on):
+# Invardia is told once that reports are off for this installation, and no reports are sent after that.
 # $global:SI_Telemetry_Enabled = $true
 # Which controls the daily setup report to Invardia carries (Pro, with an install key): 'all' (default) = the framework's
 # minimum control list and SecurityInsight's own controls (when Invardia does not take that report, it goes again once
@@ -7135,10 +7136,13 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     random install id; no tenant, host name or error text; counts only as ranges). Pro reports are
 #                     identified by the install key and carry the error text with secrets removed.
 #   Default:          On
-#   If you change it: Off stops ALL reports to Invardia support -- the health reports, the run results and what update
-#                     rollout relies on: no report is built, no file is written and Invardia is never contacted for
-#                     this. Invardia support then cannot see failed or silent runs and warn you about them, and cannot
-#                     see that a new release works at your install before it rolls out further.
+#   If you change it: When you switch this off, Invardia is told once that reports are off for this installation. No
+#                     reports are sent after that -- not the health reports, not the run results and not what update
+#                     rollout relies on. Asking for updates is not part of this switch: while Pro updates from
+#                     Invardia are on, the installation still asks for updates. An installation whose reports were
+#                     already off before this version sends nothing at all, not that one report either. Invardia
+#                     support then cannot see failed or silent runs and warn you about them, and cannot see that a new
+#                     release works at your install before it rolls out further.
 #   When to change:   Turn it off only if your organisation does not allow these reports to leave the environment.
 #   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
 #                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
@@ -8106,13 +8110,19 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     needs a manual step first, or a newer version than this installation can move to directly, is
 #                     held and shown on this page.
 #   Default:          On
-#   If you change it: Off: the updater job never asks Invardia for updates and applies nothing; the Settings page and
-#                     the job's log say that Pro updates from Invardia are off. The installation stays on its current
-#                     version until you turn it on again.
-#   When to change:   Turn it off only to hold an installation on its current version for a while, for example during
-#                     an audit or a change freeze; turn it on again afterwards.
-#   Risk:             No updates are applied any more -- including security fixes -- until it is turned on again.
-#                     Reversible at once.
+#   If you change it: Off: the updater job installs no feature release and no template pack; the Settings page and the
+#                     job's log say that Pro updates from Invardia are off. Security releases from Invardia are
+#                     installed also when this is off; a security release brings everything released before it, also
+#                     features that were held back. A hold, a release that needs a manual step and a stopped updater
+#                     always win. Microsoft's security images are not part of this switch: they install in any case.
+#                     Only update rings 2 and 3 get releases marked as security releases, so an installation on ring 0
+#                     or 1 gets nothing while this is off.
+#   When to change:   Turn it off only to keep feature releases away for a while, for example during an audit or a
+#                     change freeze (security releases still install); turn it on again afterwards.
+#   Risk:             No feature release is applied any more until it is turned on again; security releases from
+#                     Invardia still install (a security release brings everything released before it, also features
+#                     that were held back), and a hold, a manual step or a stopped updater still wins. Microsoft's
+#                     security images install in any case. Reversible at once.
 #   Recommended:      On.
 #   More info:        https://invardia.com/docs/si/settings/SI_InvardiaUpdate_Enabled/
 #

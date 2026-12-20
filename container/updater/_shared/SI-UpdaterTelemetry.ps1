@@ -87,13 +87,15 @@ function Test-SIUpdaterPriorHealthy {
 function New-SIUpdaterRetry {
     <# PURE. #1266: the Retry object of a transient updater failure: transient, the version that stays (-PriorVersion; '' = left
        out), priorHealthy ONLY when it was read back (-PriorHealthy $true / $false; $null = left out), willRetry (the next
-       scheduled update tries again), the cause. No attempt: Invardia counts the attempts of a job + step itself. #>
-    param([Parameter(Mandatory)][string]$Cause, [AllowEmptyString()][AllowNull()][string]$PriorVersion, [AllowNull()]$PriorHealthy)
+       scheduled update tries again), the cause. No attempt: Invardia counts the attempts of a job + step itself. -NextTryUtc
+       (#1743 (1), RETRY-NEXTTRY-1): when the next try is due, when it is known. #>
+    param([Parameter(Mandatory)][string]$Cause, [AllowEmptyString()][AllowNull()][string]$PriorVersion, [AllowNull()]$PriorHealthy, $NextTryUtc)
     $o = [ordered]@{ transient = $true }
     if ("$PriorVersion".Trim()) { $o['priorVersion'] = "$PriorVersion".Trim() }
     if ($PriorHealthy -is [bool]) { $o['priorHealthy'] = [bool]$PriorHealthy }
     $o['willRetry'] = $true
     $o['cause'] = $Cause
+    if ($NextTryUtc -is [datetime]) { $o['nextTryUtc'] = $NextTryUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
     [pscustomobject]$o
 }
 
@@ -130,7 +132,9 @@ function Test-SIUpdaterFailureWarning {
     if (-not $Failure) { return $true }
     $w = $script:SIUpdaterWarningRecords
     $c = if ($Failure.PSObject.Properties['Code']) { "$($Failure.Code)".Trim() } else { '' }
-    ($c -and $w.Codes -contains $c) -or $w.Steps -contains "$($Failure.Step)"
+    # #1735 / #1743 (5): the build pool that could not be scaled back after the build is a note about its cost, whatever step
+    # recorded it -- never the cause of a failed update
+    ($c -and $w.Codes -contains $c) -or $w.Steps -contains "$($Failure.Step)" -or "$($Failure.Text)" -match '(?i)\bcould not be scaled back\b'
 }
 
 function Get-SIUpdaterRollFailures {
@@ -229,12 +233,12 @@ function Get-SIUpdaterBuildErrorClass {
           platform-timeout the build ran past its time, or the registry did not answer in time
           platform-5xx    the registry ended the build itself (status Error), its build pool is not ready, a name that does not
                           resolve, a connection that broke off
-        A used-up quota has no class in the closed list: it stays 'unknown', and its own words are in the text
-        (#1735: class 'platform-quota' once it is live at Invardia -- the first line below returns it).
+          platform-quota  #1735 / #1743 (1): the Azure quota of the customer's own subscription is used up (live at Invardia
+                          2026-12-19; until 3.1.106 it stayed 'unknown') -- the customer acts
     #>
     param([AllowEmptyString()][AllowNull()][string]$Text)
     $t = "$Text"
-    if ($t -match '(?i)\bquota\b|QuotaExceeded') { return '' }
+    if ($t -match '(?i)\bquota\b|QuotaExceeded') { return 'platform-quota' }
     if ($t -match '(?i)\bno access token for the registry\b') { return 'mi-unavailable' }
     if ($t -match '(?i)TasksOperationsNotAllowed|\bACR Tasks requests\b.*\bnot permitted\b|RequestDisallowedByPolicy|\bScopeLocked\b|\bHTTP 40[13]\b|\bdenied: requested access\b|\bunauthorized: authentication required\b|\bAuthorizationFailed\b|\bor this identity cannot read it\b') { return 'arm-403' }
     if ($t -match '(?i)\bdid not succeed \(Timeout\b|\bcontext deadline exceeded\b') { return 'platform-timeout' }
@@ -496,7 +500,8 @@ function Send-SIUpdaterFailureReports {
             $f = $rep.Main; $r = $null
             try {
                 # a customer action: Outcome warning (the update did not fail), its own class (FixKind customer-config)
-                $ca = ($f.PSObject.Properties['Kind'] -and "$($f.Kind)" -eq 'customer-action')
+                # (#1735 / #1743 (5): a FAILED run stays failed -- also when what it recorded is a customer action)
+                $ca = ($f.PSObject.Properties['Kind'] -and "$($f.Kind)" -eq 'customer-action') -and $rep.Outcome -ne 'failed'
                 $codeArgs = @{ EndedUtc = $now }
                 $fc = Get-SIUpdaterFailureCode $f
                 if ($fc) { $codeArgs.Code = $fc }
@@ -507,7 +512,9 @@ function Send-SIUpdaterFailureReports {
                 $cause = if ($ca) { '' } elseif ($f.PSObject.Properties['Transient'] -and "$($f.Transient)".Trim()) { "$($f.Transient)".Trim() } else { Get-SIUpdaterTransientCause -Step ([string]$f.Step) -Text ([string]$f.Text) }
                 if ($cause) {
                     $health = $null; if ($PriorHealth) { try { $h = & $PriorHealth; if ($h -is [bool]) { $health = [bool]$h } } catch { $health = $null } }
-                    $retry = New-SIUpdaterRetry -Cause $cause -PriorVersion (Get-SIUpdaterReportedVersion) -PriorHealthy $health
+                    # #1743 (1): the 15-minute check tries again in 15 minutes -- its next try is known; a nightly update's is not said
+                    $nextTry = if ($isCheck) { $now.AddMinutes(15) } else { $null }
+                    $retry = New-SIUpdaterRetry -Cause $cause -PriorVersion (Get-SIUpdaterReportedVersion) -PriorHealthy $health -NextTryUtc $nextTry
                     $codeArgs.Retry = $retry
                     & $Log ("{0}: a transient failure ({1}) -- nothing was changed, the next update tries again; reported with Retry" -f $f.Step, $cause)
                 }
@@ -519,6 +526,7 @@ function Send-SIUpdaterFailureReports {
                 if ($rep.Outcome -eq 'held') { $codeArgs.Held = $true }
                 if (@($rep.Others).Count) { $codeArgs.Others = @($rep.Others | Select-Object -First 19 | ForEach-Object { [pscustomobject]@{ Step = [string]$_.Step; Text = [string]$_.Text; Code = (Get-SIUpdaterFailureCode $_) } }) }
                 if ($ca) { $codeArgs.CustomerAction = $true; $codeArgs.ErrorClass = [string]$f.Class }
+                elseif ($f.PSObject.Properties['Kind'] -and "$($f.Kind)" -eq 'customer-action' -and "$($f.Class)".Trim()) { $codeArgs.ErrorClass = [string]$f.Class }
                 elseif ("$($f.Step)" -eq 'build' -and (Get-Command -Name Get-SIErrorClass -ErrorAction SilentlyContinue) -and [string](Get-SIErrorClass -Message ([string]$f.Text)) -in 'unknown', 'graph-401') {
                     $bc = Get-SIUpdaterBuildErrorClass -Text ([string]$f.Text); if ($bc) { $codeArgs.ErrorClass = $bc }
                 }

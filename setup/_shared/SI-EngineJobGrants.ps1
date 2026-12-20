@@ -231,32 +231,19 @@ function Get-SIEngineJobRgRightState {
 
 function Get-SIEngineJobRgGrantDecision {
     <#
-        MAY SETUP GIVE the engine "Container Apps Jobs Contributor" on the install's RESOURCE GROUP? Read only. Invardia's Support
-        app takes that assignment off once per install, after the per-job read-back; a normal run of setup never puts it back.
-        Returns @{ Give; Why }:
-          * -Restore (the named switch -RestoreEngineGroupJobRight of Bootstrap-ContainerAppJob.ps1 / setup\Grant-SIIdentity.ps1): yes;
-          * caj-si-flow is not there (a NEW install, its jobs are made after this): yes -- until the updater has proven the install's
-            wake queues the engine starts the jobs of another identity itself, which needs it;
-          * caj-si-flow has no per-job assignment yet (an install set up before the per-job right, or setup that stopped half-way): yes;
-          * caj-si-flow has one (whoever holds it): NO -- the install is past that point; missing = taken off on purpose;
-          * anything that cannot be read: NO, said.
-        -Arm as below. NEVER throws.
+        MAY SETUP GIVE the engine "Container Apps Jobs Contributor" on the install's RESOURCE GROUP? Returns @{ Give; Why }:
+          * -Restore (the named switch -RestoreEngineGroupJobRight of Bootstrap-ContainerAppJob.ps1 / setup\Grant-SIIdentity.ps1): yes,
+            on purpose only;
+          * otherwise NO -- at every install, a new one included (3.1.107, owner decision 3ef43d9b "A) Narrow it to the engine's own
+            jobs"; until 3.1.106 a new install got it until the updater had proven its queues). A new install starts per job only:
+            the per-job grants (Get-SIEngineJobGrantPlan / Invoke-SIEngineJobGrants, after the jobs are made) and the engine's
+            Sender per wake queue (setup\Install-SIUpdaterJob.ps1 step 3c, Invoke-SIUpdaterWakeConverge) -- so it never carries
+            si-upd-0821. Nothing is read (-Arm, -SubscriptionId and -ResourceGroup are kept for the callers). NEVER throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [switch]$Restore)
     $c = $script:SIEngineJobGrants
-    $out = { param($g, $w) [pscustomobject]@{ Give = [bool]$g; Why = $w } }
-    if ($Restore) { return (& $out $true 'asked for with -RestoreEngineGroupJobRight') }
-    $how = 'run setup with -RestoreEngineGroupJobRight to give it on purpose'
-    try {
-        $job = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $SubscriptionId, $ResourceGroup, $c.OwnJob
-        $flow = & $Arm 'GET' ('{0}?api-version={1}' -f $job, $c.JobsApi) $null
-        if (-not $flow) { return (& $out $true ('{0} is not there yet: a new install' -f $c.OwnJob)) }
-        $at = @(Get-SIEngineJobArmList -Arm $Arm -Path ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&$filter={2}' -f $job, $c.AuthApi, [uri]::EscapeDataString('atScope()')) | Where-Object {
-            $p = Get-SIEngineJobField $_ 'properties'
-            "$(Get-SIEngineJobField $p 'scope')".TrimEnd('/') -ieq $job -and "$(Get-SIEngineJobField $p 'roleDefinitionId')".ToLowerInvariant().EndsWith('/' + $c.Role) })
-        if ($at.Count) { return (& $out $false ('the engine holds "{0}" per job here; on the resource group it is not given again ({1})' -f $c.RoleName, $how)) }
-        & $out $true ('{0} has no per-job assignment yet' -f $c.OwnJob)
-    } catch { & $out $false ('whether "{0}" on the resource group was taken off here could not be read ({1}) -- not given; {2}' -f $c.RoleName, (("$($_.Exception.Message)") -split "`n")[0], $how) }
+    if ($Restore) { return [pscustomobject]@{ Give = $true; Why = 'asked for with -RestoreEngineGroupJobRight' } }
+    [pscustomobject]@{ Give = $false; Why = ('not given: the engine holds "{0}" per job on its own jobs only, also at a new install (owner decision 3ef43d9b); run setup with -RestoreEngineGroupJobRight to give it on purpose' -f $c.RoleName) }
 }
 function Get-SIEngineJobWakeReadyState {
     <# Are the queue starts of the jobs of ANOTHER identity on and ready at this install (the updater's own rows: cfg.UpdaterWakeState
@@ -382,9 +369,6 @@ function Invoke-SIEngineJobRgRightRemove {
                 return (& $out 'kept' ($kept -f $c.RoleName, ('the per-job right on {0} does not read back' -f $r.Job)) $c.RgRightCode)
             }
         }
-        # 3. the queue starts of the jobs of another identity
-        $wk = Get-SIEngineJobWakeReadyState -Sql $Sql
-        if (-not $wk.Ok) { return (& $out 'kept' ($kept -f $c.RoleName, $wk.Why)) }
         # the assignments of that role at EXACTLY the resource group
         $all = @()
         try { $all = @(Get-SIEngineJobArmList -Arm $Arm -Path ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&$filter={2}' -f $rg, $c.AuthApi, [uri]::EscapeDataString("principalId eq '$principal'"))) }
@@ -409,11 +393,17 @@ function Invoke-SIEngineJobRgRightRemove {
             "$(Get-SIEngineJobField $p 'principalId')".Trim() -ieq $principal -and "$(Get-SIEngineJobField $p 'scope')".TrimEnd('/') -ieq $rg -and
             "$(Get-SIEngineJobField $p 'roleDefinitionId')".ToLowerInvariant().EndsWith('/' + $c.Role) })
         if (-not $rgOnes.Count) { return (& $out 'absent' ('the engine identity holds no "{0}" on the resource group (per job only)' -f $c.RoleName)) }
-        # 4. only after Invardia's shared image-update job has run green at this install (never before; no code: nothing failed)
-        if (-not $img.Green) { return (& $out 'kept' ($kept -f $c.RoleName, ('{0} has not run green at this install yet ({1})' -f $c.ImageJob, $img.Why))) }
-        # 5. never under a running pipeline (no code: nothing failed, the next update looks again)
+        # 3.1.107 (owner decision 3ef43d9b "A) Narrow it to the engine's own jobs"; SI conformance): the declared scope is PER JOB
+        # (si-identity-rights.json engine.azure.ContainerAppsJobsContributor: engine-jobs). The resource-group assignment READ here is
+        # BROADER than that -- whatever holds its removal back below, it is a FINDING with its code (si-upd-0821), never said as fine
+        # 3. the queue starts of the jobs of another identity
+        $wk = Get-SIEngineJobWakeReadyState -Sql $Sql
+        if (-not $wk.Ok) { return (& $out 'kept' ($kept -f $c.RoleName, $wk.Why) $c.RgRightCode) }
+        # 4. only after Invardia's shared image-update job has run green at this install (never before)
+        if (-not $img.Green) { return (& $out 'kept' ($kept -f $c.RoleName, ('{0} has not run green at this install yet ({1})' -f $c.ImageJob, $img.Why)) $c.RgRightCode) }
+        # 5. never under a running pipeline (the next update looks again)
         $pi = Test-SIEngineJobPipelineIdle -Sql $Sql
-        if (-not $pi.Idle) { return (& $out 'kept' ($kept -f $c.RoleName, $pi.Why)) }
+        if (-not $pi.Idle) { return (& $out 'kept' ($kept -f $c.RoleName, $pi.Why) $c.RgRightCode) }
         foreach ($a in $rgOnes) {
             $id = "$(Get-SIEngineJobField $a 'id')".Trim()
             if ($id -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Authorization/roleAssignments/[0-9a-fA-F-]{36}$') { return (& $out 'failed' ('the resource-group assignment has an id that is not one ({0}) -- nothing removed' -f $id) $c.RgRightCode) }

@@ -957,6 +957,123 @@ function Send-SIHeartbeatSetupPlan {
 }
 
 # =====================================================================================================================
+#  THE REPORTS SWITCH (#1739, framework UPDATE-1.4 + HEARTBEAT-FIELDS v17 Telemetry; Invardia live 2026-12-19)
+# =====================================================================================================================
+# Switching the reports off (SI_Telemetry_Enabled) sends ONE last report with Telemetry { enabled: false, changedUtc }, then
+# nothing more. An install whose reports were ALREADY off when it got this version sends nothing at all -- not this report
+# either. The heartbeat job keeps what it last saw in its own record, cfg.InstallState 'TelemetrySwitch' { enabled,
+# changedUtc, offSentUtc } (the engine identity reads and writes cfg.InstallState already: no new right). The update calls are
+# not part of this switch.
+$script:SIHeartbeatTelemetrySwitchName = 'TelemetrySwitch'
+function Get-SIHeartbeatTelemetrySwitchReadSql {
+    <# PURE. ONE read: the heartbeat job's own record (K 'record') and the switch's setting row and when it was set (K 'setting'). #>
+    $n = $script:SIHeartbeatTelemetrySwitchName
+@"
+SET NOCOUNT ON;
+DECLARE @r TABLE (K NVARCHAR(16) NOT NULL, Value NVARCHAR(MAX) NULL, At DATETIME2(3) NULL);
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, Value, At) SELECT N'record', Value, UpdatedAt FROM cfg.InstallState WHERE Name = N'$n';
+IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
+    INSERT @r (K, Value, At) SELECT N'setting', LEFT(ValueJson, 200), UpdatedAt FROM cfg.Setting WHERE Name = N'SI_Telemetry_Enabled' AND Scope = N'solution';
+SELECT K, Value, At FROM @r;
+"@
+}
+function Get-SIHeartbeatTelemetrySwitchWriteSql {
+    <# PURE. Replace the heartbeat job's record (@Value, @By). No table: nothing. #>
+    $n = $script:SIHeartbeatTelemetrySwitchName
+@"
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'$n')
+        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'$n';
+    ELSE
+        INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'$n', @Value, NULL, LEFT(@By, 256));
+END
+"@
+}
+function Read-SIHeartbeatTelemetrySwitch {
+    <# The record and the setting's time through -Invoke (the Pro database seam). NEVER throws: @{ Read; Record; SettingUtc } --
+       Read $false when there is no seam or the read failed (then the tick decides as if it knew nothing: off = nothing sent). #>
+    param([scriptblock]$Invoke)
+    $out = [pscustomobject]@{ Read = $false; Record = $null; SettingUtc = $null }
+    if (-not $Invoke) { return $out }
+    try {
+        $rows = @(& $Invoke (Get-SIHeartbeatTelemetrySwitchReadSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        foreach ($r in $rows) {
+            $k = [string](Get-SIHeartbeatRowValue $r 'K')
+            if ($k -eq 'record') {
+                try { $o = [string](Get-SIHeartbeatRowValue $r 'Value') | ConvertFrom-Json -ErrorAction Stop; if ($o -and $o.PSObject.Properties['enabled'] -and $o.enabled -is [bool]) { $out.Record = $o } } catch { }
+            } elseif ($k -eq 'setting') { $out.SettingUtc = ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatRowValue $r 'At') }
+        }
+        $out.Read = $true
+    } catch { $out.Read = $false }
+    $out
+}
+function Resolve-SIHeartbeatTelemetrySwitch {
+    <#
+        PURE. What this tick does with the reports switch. -Enabled: Test-SITelemetryEnabled; -State: Read-SIHeartbeatTelemetrySwitch.
+        Returns @{ Action; Wire; Write; WriteAfterSend; Why }:
+          Action   send (on) | last-off (just switched off: ONE last report) | silent (off: nothing at all)
+          Wire     the heartbeat's Telemetry { enabled, changedUtc }, or $null (not known: left out)
+          Write    the record to store now ($null = none); WriteAfterSend: the record once Invardia took the last report
+        Off and the record says on (seen on by this version)        -> last-off, then the record says off: nothing more
+        Off and no record (off before this version) or not read      -> silent: nothing at all, not this report either
+        Off and the record says off                                  -> silent
+        On: Telemetry { true, changedUtc } when changedUtc is known; a switch back on is recorded with its time
+        changedUtc = when the setting row was written, when that is newer than the record's; else the time this job saw it.
+    #>
+    param([bool]$Enabled, [AllowNull()]$State, [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = ConvertTo-SIHeartbeatUtc $NowUtc
+    $read = [bool]($State -and $State.Read)
+    $rec = if ($read) { $State.Record } else { $null }
+    $set = if ($read) { [string]$State.SettingUtc } else { '' }
+    $recAt = if ($rec -and $rec.PSObject.Properties['changedUtc']) { ConvertTo-SIHeartbeatUtc $rec.changedUtc } else { $null }
+    # the time of THIS change: the setting row's own time when it is newer than what the record holds (and not ahead of now)
+    $changeAt = { if ($set -and [string]::CompareOrdinal($set, $now) -le 0 -and (-not $recAt -or [string]::CompareOrdinal($set, $recAt) -gt 0)) { $set } else { $now } }
+    $o = [ordered]@{ Action = 'send'; Wire = $null; Write = $null; WriteAfterSend = $null; Why = '' }
+    $json = { param($e, $c, $s) ([ordered]@{ enabled = [bool]$e; changedUtc = $c; offSentUtc = $s } | ConvertTo-Json -Compress) }
+    if ($Enabled) {
+        if (-not $read) { $o.Why = 'the reports switch record was not read'; return [pscustomobject]$o }
+        if ($null -eq $rec) {
+            $c = if ($set -and [string]::CompareOrdinal($set, $now) -le 0) { $set } else { $null }
+            $o.Write = & $json $true $c $null
+            if ($c) { $o.Wire = [pscustomobject][ordered]@{ enabled = $true; changedUtc = $c } }
+            $o.Why = 'reports on (first seen by this version)'
+        } elseif (-not [bool]$rec.enabled) {
+            $c = & $changeAt
+            $o.Write = & $json $true $c $null
+            $o.Wire = [pscustomobject][ordered]@{ enabled = $true; changedUtc = $c }
+            $o.Why = 'reports switched on again'
+        } else {
+            if ($recAt) { $o.Wire = [pscustomobject][ordered]@{ enabled = $true; changedUtc = $recAt } }
+            $o.Why = 'reports on'
+        }
+        return [pscustomobject]$o
+    }
+    $o.Action = 'silent'
+    if (-not $read) { $o.Why = 'reports are switched off (SI_Telemetry_Enabled) -- nothing is sent'; return [pscustomobject]$o }
+    if ($null -eq $rec) {
+        $o.Write = & $json $false $(if ($set -and [string]::CompareOrdinal($set, $now) -le 0) { $set } else { $null }) $null
+        $o.Why = 'reports were already off when this version came -- nothing is sent, not even a last report'
+    } elseif ([bool]$rec.enabled) {
+        $c = & $changeAt
+        $o.Action = 'last-off'
+        $o.Wire = [pscustomobject][ordered]@{ enabled = $false; changedUtc = $c }
+        $o.WriteAfterSend = & $json $false $c $now
+        $o.Why = 'reports were switched off -- Invardia is told once; nothing is sent after that'
+    } else {
+        $o.Why = 'reports are switched off (SI_Telemetry_Enabled) -- Invardia was told once; nothing is sent'
+    }
+    [pscustomobject]$o
+}
+function Save-SIHeartbeatTelemetrySwitch {
+    <# Stores the record (-Value: JSON) through -Invoke. NEVER throws: $true = stored. #>
+    param([scriptblock]$Invoke, [string]$Value)
+    if (-not $Invoke -or -not $Value) { return $false }
+    try { $null = & $Invoke (Get-SIHeartbeatTelemetrySwitchWriteSql) ([ordered]@{ Value = $Value; By = 'caj-si-heartbeat' }) 'nonquery'; $true } catch { $false }
+}
+
+# =====================================================================================================================
 #  THE TICK
 # =====================================================================================================================
 function Send-SIHeartbeatTick {
@@ -1029,9 +1146,19 @@ function Send-SIHeartbeatTick {
     # records it FAILED (with why), so the next execution takes the hour again -- never a claimed hour that sent nothing
     $claimed = $false; $completed = $false; $failWhy = 'the tick ended before the heartbeat was sent'; $nowUtc = [datetime]::UtcNow
     try {
-        if (-not (Test-SITelemetryEnabled)) { return (& $out 'disabled' 'telemetry is switched off (SI_Telemetry_Enabled)' $null $false) }
-        if (-not $Transport -and (Get-Module -Name Pester)) { return (& $out 'skipped' 'a test session (Pester is loaded) never sends; pass -Transport to test the sender' $null $false) }
         $nowUtc = if ($Now) { ([datetime]$Now).ToUniversalTime() } else { [datetime]::UtcNow }
+        # #1739 (framework UPDATE-1.4, HEARTBEAT-FIELDS v17): switched off = ONE last report with Telemetry { enabled: false },
+        # then nothing; already off when this version came = nothing at all (Resolve-SIHeartbeatTelemetrySwitch)
+        # (switched on, the record is read after the half hour's claim, below)
+        $telOn = [bool](Test-SITelemetryEnabled)
+        $tsw = $null; $lastOff = $false
+        if (-not $telOn) {
+            $tsw = Resolve-SIHeartbeatTelemetrySwitch -Enabled $false -State (Read-SIHeartbeatTelemetrySwitch -Invoke $ClaimInvoke) -NowUtc $nowUtc
+            if ($tsw.Write) { $null = Save-SIHeartbeatTelemetrySwitch -Invoke $ClaimInvoke -Value $tsw.Write }
+            $lastOff = ($tsw.Action -eq 'last-off')
+            if (-not $lastOff) { return (& $out 'disabled' ('telemetry is switched off (SI_Telemetry_Enabled): ' + $tsw.Why) $null $false) }
+        }
+        if (-not $Transport -and (Get-Module -Name Pester)) { return (& $out 'skipped' 'a test session (Pester is loaded) never sends; pass -Transport to test the sender' $null $false) }
         if (-not $Context) { $Context = Get-SITelemetryContext }
         # framework PRO-COMMUNITY-SAME (opt-in): an install that did not say yes to "Connect this install to Invardia" sends no report
         if ($Context.PSObject.Properties['Connected'] -and -not [bool]$Context.Connected) {
@@ -1045,6 +1172,11 @@ function Send-SIHeartbeatTick {
                 return (& $out 'not-due' (Get-SIHeartbeatTickLine -Status 'not-due' -Context $Context -Note 'the heartbeat of this half hour was sent already (or another execution is sending it)') $null $false)
             }
             $claimed = $true
+        }
+        # #1739: switched on -- the record is read (and a switch back on recorded) here, after the claim
+        if ($telOn) {
+            $tsw = Resolve-SIHeartbeatTelemetrySwitch -Enabled $true -State (Read-SIHeartbeatTelemetrySwitch -Invoke $ClaimInvoke) -NowUtc $nowUtc
+            if ($tsw.Write) { $null = Save-SIHeartbeatTelemetrySwitch -Invoke $ClaimInvoke -Value $tsw.Write }
         }
         # Invardia S16: the uplink job makes the install's lasting id ONCE when it is missing (the knock's code; never rewritten;
         # a vault it cannot write = no id this tick, never a failure) -- the heartbeat then carries it as InstallId
@@ -1105,6 +1237,9 @@ function Send-SIHeartbeatTick {
                 -Components $(if ($relF) { $relF.Components } else { $null }) -Evidence $(if ($relF) { $relF.Evidence } else { $null }) -SupportSqlAccess $(if ($ssa) { $ssa.Wire } else { $null }) -Build $(if ($Context.PSObject.Properties['Build']) { [string]$Context.Build } else { '' })
         if ($null -eq $w) { $failWhy = 'the heartbeat could not be built'; return (& $out 'error' (Get-SIHeartbeatTickLine -Status 'error' -Context $Context -Note $failWhy) $null $false) }
         if ($licF) { $w = Set-SIHeartbeatLicenceWire -Wire $w -Fields $licF }
+        # #1739 (framework HEARTBEAT-FIELDS v17 Telemetry, SOFT): the reports switch -- { enabled: false, changedUtc } on the ONE
+        # last report after it was switched off; { enabled: true, changedUtc } while on and the change time is known
+        if ($tsw -and $tsw.Wire) { $w | Add-Member -NotePropertyName 'Telemetry' -NotePropertyValue $tsw.Wire -Force }
 
         # Invardia 2026-11-20 (OPEN-01): SupportAccess -- what the Support app holds NOW, read from the install (the same read
         # as above). On every heartbeat, every ring, no switch; left out (and said) when it could not be read. Invardia takes
@@ -1207,6 +1342,8 @@ function Send-SIHeartbeatTick {
         $sizeNote = ''
         $setupPlan = $null; $setupLine = ''
         $wantSetup = if ($null -ne $SetupReport) { [bool]$SetupReport } else { -not (Get-Module -Name Pester) }
+        # #1739: the last report after the switch went off is that ONE report -- no setup report with it
+        if ($lastOff) { $wantSetup = $false }
         try {
             $hbFacts = @{}
             $fa = @{ Ring = $ring; NowUtc = $nowUtc; Switch = $FieldSwitch; CfgInvoke = $ClaimInvoke; DataInvoke = $DataInvoke; Facts = $hbFacts
@@ -1231,7 +1368,7 @@ function Send-SIHeartbeatTick {
             $lim = Limit-SIHeartbeatRecordSize -Record $w
             if (@($lim.Dropped).Count) { $sizeNote = ('over 48 KB: sent without {0}' -f (@($lim.Dropped) -join ', ')) }
         } catch { foreach ($k in (Get-SIHeartbeatFieldsContract).Names) { if ($w.PSObject.Properties[$k]) { $w.PSObject.Properties.Remove($k) } } }
-        $had = @(@('guardMode', 'wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'supportSqlAccess', 'SupportAccess', 'SupportLevels', 'SupportSessions') + @((Get-SIHeartbeatFieldsContract).Names) + @('setupSteps', 'docsVersion', 'SignedRequests') | Where-Object { $w.PSObject.Properties[$_] })
+        $had = @(@('guardMode', 'wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'supportSqlAccess', 'SupportAccess', 'SupportLevels', 'SupportSessions') + @((Get-SIHeartbeatFieldsContract).Names) + @('setupSteps', 'docsVersion', 'SignedRequests', 'Telemetry') | Where-Object { $w.PSObject.Properties[$_] })
 
         # the pipeline's progress and estimated end are newer than the rest of Pipeline: a heartbeat Invardia refuses (4xx)
         # WITH them is sent again with Pipeline WITHOUT them first -- never the rest of the record lost to them (the same for
@@ -1261,6 +1398,8 @@ function Send-SIHeartbeatTick {
         }
         if ($claimed) { $null = Complete-SIHeartbeatClaim -Invoke $ClaimInvoke -NowUtc $nowUtc -Status 'sent' -Reason $answer }
         $completed = $true
+        # #1739: Invardia took the last report -- recorded, so nothing more is sent (a send that failed is tried again next tick)
+        if ($lastOff -and $tsw.WriteAfterSend) { $null = Save-SIHeartbeatTelemetrySwitch -Invoke $ClaimInvoke -Value $tsw.WriteAfterSend }
         # #1618: the setup report goes AFTER the heartbeat was taken (a refused one never costs the heartbeat)
         if ($setupPlan) { $setupLine = Send-SIHeartbeatSetupPlan -Plan $setupPlan -Transport $Transport -Context $Context -ClaimInvoke $ClaimInvoke -NowUtc $nowUtc }
         $sentFields = @($had | Where-Object { $s.Record.PSObject.Properties[$_] })

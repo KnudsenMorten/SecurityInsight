@@ -692,6 +692,33 @@ function Start-RALookupCacheReport {
     return @{ Released = [int]$released; Kept = [int]$keep.Count; Pressure = [bool]$pressure; Percent = [double]$pct }
 }
 
+function Invoke-RALookupReleaseBeforeRead {
+    <# 3.1.107 (a large install, 3.1.99, 19 Dec: Device_EndOfSupport_Software_Detailed ran out of memory building its lookups
+       while the worker still held the PREVIOUS report's _ciLink (540,929 rows) and _ciPeer (288,381) -- the top of the
+       report keeps the lookups the report before used, and below the threshold nothing is let go at all).
+       Called just before a NEW lookup is read: when the memory in use is at or above Get-RALookupMemoryReleasePercent (or
+       cannot be read), every lookup the CURRENT report has not used is let go (and collected) first. Nothing is cut: a
+       lookup let go is read again, whole, by the next report that needs it. Returns @{ Released; Pressure; Percent }.
+       -Memory: the reading (tests), else $script:RALookupMemoryProbe / Get-RAMemoryUse. #>
+    param($Memory = $(if ($script:RALookupMemoryProbe) { & $script:RALookupMemoryProbe } else { Get-RAMemoryUse }))
+    $pct = -1.0
+    if ($Memory -and [double]$Memory.Limit -gt 0) { $pct = 100.0 * [double]$Memory.Used / [double]$Memory.Limit }
+    $pressure = ($pct -lt 0 -or $pct -ge (Get-RALookupMemoryReleasePercent))
+    $released = 0
+    if ($pressure) {
+        $cur = [int]$script:_HybridCacheReport
+        $keep = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        if ($script:_HybridCacheLastUse) {
+            foreach ($k in @($script:_HybridCacheLastUse.Keys)) { if ([int]$script:_HybridCacheLastUse[$k] -ge $cur) { [void]$keep.Add([string]$k) } }
+        }
+        $released = Remove-RALookupCacheEntries -Keep $keep
+        if ($released -gt 0 -and (Get-Command -Name Write-Diag -ErrorAction SilentlyContinue)) {
+            Write-Diag ("lookups: {0} lookup(s) this report does not use were let go before the next one is read ({1})" -f $released, $(if ($pct -lt 0) { 'memory use unknown' } else { 'memory at {0:N0} % of the limit' -f $pct }))
+        }
+    }
+    return @{ Released = [int]$released; Pressure = [bool]$pressure; Percent = [double]$pct }
+}
+
 function Clear-RALookupCaches {
     <# #711. Lets go of EVERY cached lookup (after an out-of-memory: the run goes on with the memory free). #>
     $n = Remove-RALookupCacheEntries -Keep $null
@@ -728,6 +755,8 @@ function Get-SIHybridLetRows {
         # padding -- a 66-row tenant tested bucketing on 11/66 rows instead of
         # the intended 15000-row stress test.
         if (-not $script:_HybridRowsCache.ContainsKey($cacheKey)) {
+            # 3.1.107: under memory pressure the lookups this report does not use are let go BEFORE a new one is read
+            $null = Invoke-RALookupReleaseBeforeRead
             Write-Info ("[hybrid] pre-fetching CL snapshot for let-binding '{0}' from LA workspace ..." -f $varName)
             # #711: the rows are kept while reports use them -- read as COMPACT rows (one small object per row, the same
             # columns and values; SI-AzRest.ps1 Get-SILaCompactRowType). Not while the simulation knob below clones rows.
@@ -740,7 +769,13 @@ function Get-SIHybridLetRows {
                 # read: the snapshot is fetched whole once and cut per slice here)
                 $clRows = Invoke-LogAnalyticsKqlQueryParted -WorkspaceResourceId $WorkspaceResourceId -Query $bodyKql -What ("the lookup '{0}'" -f $varName)
             } catch {
-                Write-Err2 ("[hybrid] CL snapshot fetch failed for '{0}': {1}" -f $varName, $_.Exception.Message)
+                # 3.1.107: a PowerShell fault (not a service answer) also says WHERE it broke -- the live "Cannot index into a
+                # null array" (a large install, 19 Dec) could not be placed from its message alone
+                $__where = ''
+                if ($_.Exception -is [System.Management.Automation.RuntimeException] -and $_.InvocationInfo -and $_.InvocationInfo.ScriptName) {
+                    $__where = ' (at {0}:{1})' -f [System.IO.Path]::GetFileName([string]$_.InvocationInfo.ScriptName), [int]$_.InvocationInfo.ScriptLineNumber
+                }
+                Write-Err2 ("[hybrid] CL snapshot fetch failed for '{0}': {1}{2}" -f $varName, $_.Exception.Message, $__where)
                 throw
             } finally { $global:SI_LaCompactRows = $__compactBefore }
             $rowCount = if ($clRows) { @($clRows).Count } else { 0 }
@@ -1006,6 +1041,19 @@ function Test-RAOutOfMemoryError {
     }
     $msg = if ($Err -is [System.Management.Automation.ErrorRecord]) { [string]$Err.Exception.Message } elseif ($Err -is [System.Exception]) { [string]$Err.Message } else { [string]$Err }
     return [bool]($msg -match '(?i)OutOfMemoryException|\bOOMKilled\b|\bout of memory\b')
+}
+
+function Test-RALookupOomCode {
+    <# PURE. 3.1.107: is this the lookups' own out-of-memory (si-ra-0303: New-RALookupOutOfMemoryError /
+       New-RASliceGroupOutOfMemoryError, an ErrorRecord or an exception, also wrapped)? #>
+    param([AllowNull()][object]$Err)
+    $ex = $null
+    if ($Err -is [System.Management.Automation.ErrorRecord]) { $ex = $Err.Exception } elseif ($Err -is [System.Exception]) { $ex = $Err }
+    while ($null -ne $ex) {
+        if ($ex.Data -and $ex.Data.Contains('SIRACode') -and [string]$ex.Data['SIRACode'] -eq 'si-ra-0303') { return $true }
+        $ex = $ex.InnerException
+    }
+    return $false
 }
 
 function New-RALookupOutOfMemoryError {

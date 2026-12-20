@@ -155,6 +155,9 @@ public sealed class AccessModel : PageModel
         // owner 2026-12-16: who Invardia Support added or raised (the journal the updater alone writes) -- the "Support" mark
         try { if (TableExists) SupportAdds = await _store.SupportAddsAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the support additions could not be read"); }
+        // 3.1.107 (SUPPORT-CHANGE-SIGNED-1 point 7): every support session Invardia Support opened here -- shown to the customer
+        try { SupportOpens = await _store.SupportOpensAsync(ct); SupportOpensRead = true; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the support sessions could not be read"); }
         // #1659: each person's sign-in name (UPN), from SecurityInsight's own names -- one read for the whole table
         try { SignInNames = await _names.SignInNamesAsync(People.Select(p => p.Assignment.PrincipalId).ToList(), ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the sign-in names could not be read"); }
@@ -165,6 +168,20 @@ public sealed class AccessModel : PageModel
 
     /// Owner 2026-12-16: the rows whose newest change Invardia Support made (a signed support change request), by object id.
     public IReadOnlyDictionary<string, SupportAdd> SupportAdds { get; private set; } = new Dictionary<string, SupportAdd>(StringComparer.OrdinalIgnoreCase);
+
+    /// 3.1.107 (SUPPORT-CHANGE-SIGNED-1 point 7): the support sessions Invardia Support opened here, newest first.
+    public IReadOnlyList<SupportOpen> SupportOpens { get; private set; } = Array.Empty<SupportOpen>();
+    /// false = they could not be read (said on the page, never shown as "none").
+    public bool SupportOpensRead { get; private set; }
+
+    /// 3.1.107: the plain words of a support session's level.
+    public static string SupportLevelText(string level) => level switch
+    {
+        "setup" => "setup (may change the install)",
+        "troubleshoot" => "troubleshoot (may read and fix)",
+        "" => "not recorded",
+        _ => level,
+    };
 
     /// Owner 2026-12-16: the "Support" mark's text for a row -- the ticket, the reason, who at Invardia asked and when; null = none.
     public string? SupportMark(AccessAssignment a) =>

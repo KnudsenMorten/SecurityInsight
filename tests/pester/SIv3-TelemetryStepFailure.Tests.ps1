@@ -163,7 +163,7 @@ Describe '3.1.83: a step failure with its own code (si-flow-1208 / 1209 / 1210),
     }
     It 'end to end: out of memory -> out-of-memory + ONE item si-flow-1209; never started -> platform-5xx + ONE item si-flow-1210' {
         $oom = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep) -LogLines @('[ERROR] asset-correlation: Exception of type ''System.OutOfMemoryException'' was thrown.'))
-        $oom.ErrorClass | Should -Be 'out-of-memory'
+        $oom.ErrorClass | Should -Be 'too-large' -Because '#1743 (1): on the wire too-large is Azure''s out of memory (SI keeps out-of-memory inside)'
         @($oom.Reports | ForEach-Object Code) | Should -Be @('si-flow-1209')
         $ns = Send-StepRun (Get-SIJobFlowStepFailure -Step (New-FailedStep -Class 'never-started' -Err (Get-SIJobFlowRetryText -Kind gave-up -Attempts 3)) -LogLines $null)
         $ns.ErrorClass | Should -Be 'platform-5xx'
@@ -190,9 +190,9 @@ Describe '3.1.83: a step failure with its own code (si-flow-1208 / 1209 / 1210),
         $again = Get-SIJobFlowStepFailure -Step (New-FailedStep -State 'Failed' -Class 'timeout' -Err 'caj-si-identity was stopped at its run limit again (7 days), after the limit was raised and the step was started again once in this run -- it is not started a third time') -LogLines $null
         $again.ErrorClass | Should -Be 'platform-timeout'; $again.Code | Should -Be 'si-flow-1220'
         $run = Send-StepRun $f
-        $run.ErrorClass | Should -Be 'platform-timeout'
+        $run.ErrorClass | Should -Be 'job-time-limit' -Because '#1743 (1): on the wire (SI keeps platform-timeout inside)'
         @($run.Reports | ForEach-Object Code) | Should -Be @('si-flow-1220')
-        @($run.Reports)[0].CauseClass | Should -Be 'too-large'
+        @($run.Reports)[0].CauseClass | Should -Be 'job-time-limit'
     }
     It 'path g for a step (switch ON): a step whose log names graph-403 carries the generic permission code si-flow-1211 (one item); switch OFF: none' {
         $c = Get-SIUplinkCausesContract; $was = $c.SendRunGenericCodes

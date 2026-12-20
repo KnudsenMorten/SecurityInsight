@@ -1938,7 +1938,8 @@ is loaded as soon as it is in; every report that IS complete is current. Per rep
   twice, and the earlier collection is never touched. A carried result has no age limit: a report that could not be
   completed always carries its last complete result, however old, and says from when it is. With no complete earlier
   result at all, this run's rows are
-  shown, marked as not complete -- and nothing of the report is closed either way. What was done is kept per collection and report (`sidata.CollectionReportCarry`: from which collection, rows
+  shown, marked as not complete (since #1746, in a run of scope `reports`: no rows, "no result yet", and a report with a
+  last complete result shows exactly that -- see the owner decision below) -- and nothing of the report is closed either way. What was done is kept per collection and report (`sidata.CollectionReportCarry`: from which collection, rows
   carried, rows this run stored, the reason). With scope `reports` the collection is marked `per report` and the web app says
   which reports show their last complete result ("from <date> -- this run's report could not be completed"; badge "some
   reports earlier"); with any other scope it is marked partial as a whole, as before. The data sync's run carries a warning
@@ -1957,7 +1958,7 @@ is loaded as soon as it is in; every report that IS complete is current. Per rep
   a query defect (a 400, "Fix syntax" / "Fix semantic", "Failed to resolve"), a result SI could not convert or a short answer
   is never held -- the report stays a real failure and the query must be fixed. The kind is written on the report's own
   verdict row with the date of its kept result. A report with NO earlier complete result keeps the run unpublished, as
-  before. For such a held report the data sync REMOVES this run's rows of it (the slices that did answer, in batches)
+  before (REPLACED 2026-12-19 by the owner decision below, #1746). For such a held report the data sync REMOVES this run's rows of it (the slices that did answer, in batches)
   before it carries, so the report shows EXACTLY its last complete result, row for row -- never part of today mixed in, never
   fewer rows than that result; every other not-complete report keeps this run's rows as before. The carry is never one
   large statement (a held report can be ~1 M rows with their documents): the data sync first records the INTENT
@@ -1975,6 +1976,31 @@ is loaded as soon as it is in; every report that IS complete is current. Per rep
   last complete result from <date> (this run could not finish it): name" -- the date in the viewer's own format; no
   warning box and no "older data" badge (owner 2026-11-19). Run health > Reports shows it as Held with "Kept result from
   <date>".
+- *OWNER DECISION 2026-12-19 (#1746), verbatim: "when we excempt reports then run must be trusted".* It REPLACES, for this
+  case, the rules of the bullet above that only a report HELD ON PURPOSE (#901 / #1323) lets the run publish, and the
+  owner's rule of 23 Nov that a report with NO earlier complete result keeps the run unpublished. Now:
+  - A run that ended well in every step whose ONLY shortfall is that named Risk Analysis reports are not complete --
+    whatever made them so: out of memory, slices that could not be read, a report that failed, a hold-back, a deliberate
+    hold -- is the TRUSTED run: published, not partial. The database decides it in one function
+    (`sidata.CollectionHeldOnly`): Risk Analysis judged every cause a named report (scope `reports`), the data sync took
+    every such report in (its per-report record), every record is such a report, a report with no earlier result shows no
+    rows of this run, and the collection carries no whole-collection partial mark.
+  - Each such report, in such a run: its last complete result is shown EXACTLY (this run's rows of it removed -- no mix
+    inside a report, the #1323 path now for every reason); with no complete earlier result it shows NO rows. Nothing of it
+    is closed (the per-report freeze, as before).
+  - The publish note names them, never a silent publish: "N report(s) not complete in this run, shown at their last
+    complete result: name (from <date> UTC), ...; N report(s) not complete in this run, no result yet (no rows shown):
+    name"; a not-complete Summary report is named too ("N Summary report(s) not complete in this run"). The pages mark
+    them where their rows would be: "1 report shows its last complete result from <date> (this run could not finish it):
+    name" as before, and now "1 report is not complete in this run and has no result yet: name"; several of both kinds:
+    "N reports are not complete in this run:" with each one's date or "not complete in this run, no result yet".
+  - The run's report to Invardia is unchanged: a report that is not complete is still report-incomplete there (published
+    does not mean silent).
+  - Still unpublished, as before: a failed, stopped or cancelled step, a collection that is not complete, a data sync that
+    did not finish or did not take the run in, a missing summary or executive view, the merged assets not built, and every
+    run whose shortfall is not only named reports (scope `run`). `SI_Pro_PublishPartialRun` is unchanged (off by default)
+    and still decides only those other partial causes; a run of scope `run` is carried as before (this run's rows kept,
+    and with no earlier result shown, marked).
 - *The closes*: the vulnerability close-loop and the finding lifecycle read the verdicts of the collection
   (`Resolve-SIReportScopedComplete`). A run that ended `success-partial` with scope `reports` is complete for every other
   report: what is gone from them closes as usual. An open record or finding that an incomplete report found -- or that names
@@ -10902,7 +10928,7 @@ opt-in -- and each has one switch:
 | Setting (Settings page, category *Licence & updates*, Pro) | On the updater job | Off means |
 |---|---|---|
 | `SI_LicenseRequest_Auto` -- *Automatic licence request* | `SI_LICENSE_REQUEST_AUTO` | the updater's licence step makes no call to Invardia; the log, and the Settings page's Licence panel, say "automatic licence request is off" |
-| `SI_InvardiaUpdate_Enabled` -- *Pro updates from Invardia* | `SI_INVARDIA_UPDATE_ENABLED` | nothing is installed and Invardia is not asked: the run says "Pro updates from Invardia are off" and ends with 0; the Settings page's Updates panel says so. BUILT BUT OFF (#1722, framework UPDATE-1.6 (g); `Test-SIProSecurityPassesSwitch`, waits for the owner's decision 6d1ec645): only a SECURITY release is installed then -- the signed manifest's `lane` is exactly `security`. The updater then claims no install key and asks for no template pack; a feature release (no `lane`, or another value) is not downloaded and the run ends with 0. A hold, a manual step, the minimum version and the run gate hold a security release as ever. The 15-minute check starts the updater for a security release at once where updates are on (`Invoke-SIUpdaterSecurityStart`, state row `SecurityReleaseStart`; a refused start is tried again at every check, from the third on after 1, 2 and then every 4 hours, reported as `si-upd-0823`, never given up). A feature release keeps 08:30 / 18:30. A switch that could not be read: nothing this run |
+| `SI_InvardiaUpdate_Enabled` -- *Pro updates from Invardia* | `SI_INVARDIA_UPDATE_ENABLED` | no feature release and no template pack is installed: the run says "Pro updates from Invardia are off" and the Settings page's Updates panel says so. Security releases from Invardia are installed also when this is off (#1722, framework UPDATE-1.6 (g); the owner's decision of 2026-12-19, `Test-SIProSecurityPassesSwitch`): every update call says so -- `featureUpdatesOff: true` and `runningVersion` in the body of `POST /manifest` and `/head`, `?featureUpdatesOff=true&runningVersion=` on the Community route; the field is left out when the switch is on, and with no readable running version no call is made (one line, nothing installed). The updater checks the signed bytes itself: only a manifest whose `lane` is exactly `security` goes on, or a signed `rollback: true` while the install runs the version it took as a security release (or an image patch of it; recorded as `code.securityVersion` in the update state). Its sequence mark is the last sequence it applied, never one it only saw. A 204 or `/head` `version: null` = nothing to install, the run ends with 0. The updater claims no install key and asks for no template pack; a feature release is not downloaded and the run ends with 0. A security release brings everything released before it. A hold, a manual step, the minimum version, a stopped updater and the run gate hold a security release as ever. Only rings 2 and 3 carry the security mark: an install on ring 0 or 1 with the switch off gets nothing. The 15-minute check starts the updater for a security release at once where updates are on (`Invoke-SIUpdaterSecurityStart`, state row `SecurityReleaseStart`; a refused start is tried again at every check, from the third on after 1, 2 and then every 4 hours, reported as `si-upd-0823`, never given up). A feature release keeps 08:30 / 18:30. A switch that could not be read: nothing this run |
 
 **Where a switch is read** (`engine/_shared/SI-ProAutomation.ps1`, `Get-SIProAutoSwitches`): the Pro settings database
 first (`cfg.Setting`, scope `solution` -- what the Settings page writes), then the job's environment, else **on**. The

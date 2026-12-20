@@ -29,8 +29,10 @@ BeforeAll {
         # -Running: job key -> the name of an execution of it that SOMEBODY ELSE started and that is running now (it runs for
         # the job's -Polls and ends with its -Outcome, like an execution the pipeline started); -ListFails: the jobs whose
         # executions cannot be listed
-        param([hashtable]$Outcome = @{}, [hashtable]$Polls = @{}, [string[]]$StartFails = @(), [hashtable]$Running = @{}, [string[]]$ListFails = @())
-        $script:Arm = @{ Outcome = $Outcome; Polls = $Polls; StartFails = $StartFails; Starts = (New-Object System.Collections.Generic.List[string]); Exec = @{}; Stops = (New-Object System.Collections.Generic.List[string]); Calls = (New-Object System.Collections.Generic.List[string]); Running = $Running; ListFails = $ListFails }
+        # -Listed (3.1.107): job key -> executions Azure lists for it that have ENDED, @(@{ name; status; start }) -- their own read answers the status
+        param([hashtable]$Outcome = @{}, [hashtable]$Polls = @{}, [string[]]$StartFails = @(), [hashtable]$Running = @{}, [string[]]$ListFails = @(), [hashtable]$Listed = @{})
+        $script:Arm = @{ Outcome = $Outcome; Polls = $Polls; StartFails = $StartFails; Starts = (New-Object System.Collections.Generic.List[string]); Exec = @{}; Stops = (New-Object System.Collections.Generic.List[string]); Calls = (New-Object System.Collections.Generic.List[string]); Running = $Running; ListFails = $ListFails; Listed = $Listed }
+        foreach ($lk in @($Listed.Keys)) { foreach ($le in @($Listed[$lk])) { $script:Arm.Exec[[string]$le.name] = @{ Left = 0; End = [string]$le.status } } }
         foreach ($rk in @($Running.Keys)) {
             $n = 1; if ($Polls.ContainsKey($rk)) { $n = [int]$Polls[$rk] }
             $script:Arm.Exec[[string]$Running[$rk]] = @{ Left = $n; End = $(if ($Outcome.ContainsKey($rk)) { $Outcome[$rk] } else { 'Succeeded' }) }
@@ -46,6 +48,7 @@ BeforeAll {
                 if ($script:Arm.Running.ContainsKey($k) -and $script:Arm.Exec[[string]$script:Arm.Running[$k]].Left -gt 0) {
                     $v = @([pscustomobject]@{ name = [string]$script:Arm.Running[$k]; properties = [pscustomobject]@{ status = 'Running'; startTime = '2026-10-05T00:40:00Z' } })
                 }
+                if ($script:Arm.Listed.ContainsKey($k)) { $v = @($v) + @(@($script:Arm.Listed[$k]) | ForEach-Object { [pscustomobject]@{ name = [string]$_.name; properties = [pscustomobject]@{ status = [string]$_.status; startTime = [string]$_.start } } }) }
                 return [pscustomobject]@{ value = $v }
             }
             if ($Method -eq 'POST' -and $Path -match '/jobs/caj-si-([a-z0-9\-]+)/start$') {
@@ -74,9 +77,10 @@ BeforeAll {
     $script:SleepSb = { param($s) $script:Clock = $script:Clock.AddSeconds($s) }
     $script:Quiet = { param($l, $m) }
     function Invoke-Flow {
-        param($Definition, $Arm, $Previous, [string]$FromStep, [switch]$Force, [scriptblock]$Save)
+        param($Definition, $Arm, $Previous, [string]$FromStep, [switch]$Force, [scriptblock]$Save, [scriptblock]$Sleep)
         if (-not $Save) { $Save = { param($s) $script:Saved = (ConvertTo-SIJobFlowRunJson -State $s) } }
-        $p = @{ Definition = $Definition; Seams = (New-Seams $Arm); Save = $Save; Now = $script:NowSb; Sleep = $script:SleepSb; Log = $script:Quiet; Map = $script:Map; PollSeconds = 60; Previous = $Previous }
+        if (-not $Sleep) { $Sleep = $script:SleepSb }
+        $p = @{ Definition = $Definition; Seams = (New-Seams $Arm); Save = $Save; Now = $script:NowSb; Sleep = $Sleep; Log = $script:Quiet; Map = $script:Map; PollSeconds = 60; Previous = $Previous }
         if ($FromStep) { $p.FromStep = $FromStep }
         if ($Force) { $p.Force = $true }
         Invoke-SIJobFlow @p
@@ -462,9 +466,11 @@ Describe 'the runner: re-run from a step, and a crash mid-run' {
     It 'a crash mid-run: the restart RESUMES -- the running step is followed, not started again; finished steps are kept' {
         $arm = New-FakeArm -Polls @{ identity = 3 }
         $d = New-SIDefaultJobFlow -Installed @('ptc', 'identity', 'azure') -Map $script:Map
-        # run until identity is Running, then "crash" (the save seam throws)
-        $script:Crash = { param($s) $script:Saved = (ConvertTo-SIJobFlowRunJson -State $s); if (@($s.Steps | Where-Object { $_.Job -eq 'identity' -and $_.State -eq 'Running' }).Count) { throw 'container killed' } }
-        { Invoke-Flow -Definition $d -Arm $arm -Save $script:Crash } | Should -Throw '*container killed*'
+        # run until identity is Running (saved), then "crash" while the runner waits (3.1.107: a save that fails is tried
+        # again and then only said -- a crash is the process going away, here the wait seam throwing)
+        $script:Saved = $null
+        $script:Crash = { param($sec) if ($script:Saved -and @((ConvertFrom-SIJobFlowRunJson -Json $script:Saved).Steps | Where-Object { $_.Job -eq 'identity' -and $_.State -eq 'Running' }).Count) { throw 'container killed' }; $script:Clock = $script:Clock.AddSeconds($sec) }
+        { Invoke-Flow -Definition $d -Arm $arm -Sleep $script:Crash } | Should -Throw '*container killed*'
         $prev = ConvertFrom-SIJobFlowRunJson -Json $script:Saved
         (Get-StepState $prev 'identity') | Should -Be 'Running'
         $script:Clock = $script:Clock.AddMinutes(30)   # the heartbeat is now stale
@@ -486,6 +492,81 @@ Describe 'the runner: re-run from a step, and a crash mid-run' {
         @($script:Arm.Starts) | Should -Not -Contain 'ptc'
         (Get-StepState $r 'azure') | Should -Be 'Success'
         (Get-StepState $r 'asset-correlation') | Should -Be 'Success' -Because 'another collection succeeded: the run goes on with the last good identity collection'
+    }
+    It '3.1.107 a resumed step left "Starting" whose job DID start (and succeeded) is followed: its execution is taken, the step ends Success, the run succeeds -- nothing is started twice' {
+        # a customer install 2026-12-19, run 71db26e5: every step succeeded, the run ended "failed (1 interrupted)"
+        $t = $script:Clock
+        $arm = New-FakeArm -Listed @{ identity = @(@{ name = 'identity-z1'; status = 'Succeeded'; start = $t.AddSeconds(8).ToString('o') }) }
+        $d = New-SIDefaultJobFlow -Installed @('ptc', 'identity', 'asset-correlation', 'azure') -Map $script:Map
+        $prev = New-SIJobFlowRunState -Definition $d -NowUtc $t
+        $prev.Steps[0].State = 'Success'; $prev.Steps[1].State = 'Starting'; $prev.Steps[1].StartedUtc = $t
+        $script:Clock = $t.AddMinutes(20)
+        $logs = New-Object System.Collections.Generic.List[string]
+        $r = Invoke-SIJobFlow -Definition $d -Seams (New-Seams $arm) -Save { param($s) } -Now $script:NowSb -Sleep $script:SleepSb -Log { param($l, $m) $logs.Add([string]$m) }.GetNewClosure() -Map $script:Map -PollSeconds 60 -Previous $prev
+        $r.Outcome | Should -Be 'Resume'
+        $id = @($r.Steps | Where-Object Job -eq 'identity')[0]
+        $id.State | Should -Be 'Success'
+        $id.Execution | Should -Be 'identity-z1'
+        $id.ErrorClass | Should -BeNullOrEmpty
+        @($script:Arm.Starts) | Should -Not -Contain 'identity' -Because 'it had started before the runner stopped'
+        @($script:Arm.Stops) | Should -BeNullOrEmpty
+        $r.State | Should -Be 'Succeeded'
+        ($logs -join "`n") | Should -Match 'step 2 identity: the runner stopped while starting it, but its job did start \(identity-z1, started 2026-10-05 01:00:08Z\) -- that execution is followed; nothing is started again'
+    }
+    It '3.1.107 counter-cases: no execution since the step''s start -> Interrupted as before; an execution of an OLDER run is never taken; the list cannot be read -> Interrupted' {
+        $d = New-SIDefaultJobFlow -Installed @('ptc', 'identity', 'asset-correlation', 'azure') -Map $script:Map
+        $resume = {
+            param($Arm)
+            Reset-Clock; $t = $script:Clock
+            $prev = New-SIJobFlowRunState -Definition $d -NowUtc $t
+            $prev.Steps[0].State = 'Success'; $prev.Steps[1].State = 'Starting'; $prev.Steps[1].StartedUtc = $t
+            $script:Clock = $t.AddMinutes(20)
+            Invoke-Flow -Definition $d -Arm $Arm -Previous $prev
+        }
+        # nothing listed for the job
+        $r = & $resume (New-FakeArm)
+        (Get-StepState $r 'identity') | Should -Be 'Interrupted'
+        @($script:Arm.Starts) | Should -Not -Contain 'identity'
+        # only an execution that started 30 minutes BEFORE the step did (another, older run's)
+        $r = & $resume (New-FakeArm -Listed @{ identity = @(@{ name = 'identity-old'; status = 'Succeeded'; start = $script:T0.AddMinutes(-30).ToString('o') }) })
+        (Get-StepState $r 'identity') | Should -Be 'Interrupted'
+        @($r.Steps | Where-Object Job -eq 'identity')[0].Execution | Should -Not -Be 'identity-old'
+        @($script:Arm.Starts) | Should -Not -Contain 'identity'
+        # the job's executions cannot be read
+        $r = & $resume (New-FakeArm -ListFails @('identity'))
+        (Get-StepState $r 'identity') | Should -Be 'Interrupted'
+        @($script:Arm.Starts) | Should -Not -Contain 'identity'
+        # PURE: the slack is 2 minutes, the earliest after the start is taken, an idle pass and a known execution never
+        $s0 = $script:T0
+        $ex = @([pscustomobject]@{ name = 'a-late'; properties = [pscustomobject]@{ status = 'Succeeded'; startTime = $s0.AddMinutes(9).ToString('o') } },
+                [pscustomobject]@{ name = 'a-own'; properties = [pscustomobject]@{ status = 'Running'; startTime = $s0.AddSeconds(-50).ToString('o') } },
+                [pscustomobject]@{ name = 'a-older'; properties = [pscustomobject]@{ status = 'Succeeded'; startTime = $s0.AddMinutes(-3).ToString('o') } })
+        (Select-SIJobFlowLaunchedExecution -Executions $ex -SinceUtc $s0).Execution | Should -Be 'a-own'
+        (Select-SIJobFlowLaunchedExecution -Executions $ex -SinceUtc $s0 -Exclude @('a-own')).Execution | Should -Be 'a-late'
+        Select-SIJobFlowLaunchedExecution -Executions @($ex[2]) -SinceUtc $s0 | Should -BeNullOrEmpty
+        $idle = [pscustomobject]@{ name = 'a-idle'; properties = [pscustomobject]@{ status = 'Running'; startTime = $s0.AddSeconds(5).ToString('o'); template = [pscustomobject]@{ containers = @([pscustomobject]@{ env = @([pscustomobject]@{ name = 'SI_DATASYNC_MODE'; value = 'idle' }) }) } } }
+        Select-SIJobFlowLaunchedExecution -Executions @($idle) -SinceUtc $s0 | Should -BeNullOrEmpty
+    }
+    It '3.1.107 a save that fails once right after a step starts (one refused database sign-in) is tried again -- the run goes on and the step ends Success' {
+        $arm = New-FakeArm -Polls @{ identity = 2 }
+        $d = New-SIDefaultJobFlow -Installed @('ptc', 'identity', 'azure') -Map $script:Map
+        $script:SaveFailed = 0; $script:SaveCalls = 0
+        $flaky = { param($s) $script:SaveCalls++
+                   if ($script:SaveFailed -eq 0 -and @($s.Steps | Where-Object { $_.Job -eq 'identity' -and $_.State -eq 'Starting' }).Count) { $script:SaveFailed++; throw "Login failed for user '<token-identified principal>'." }
+                   $script:Saved = (ConvertTo-SIJobFlowRunJson -State $s) }
+        $logs = New-Object System.Collections.Generic.List[string]
+        $r = Invoke-SIJobFlow -Definition $d -Seams (New-Seams $arm) -Save $flaky -Now $script:NowSb -Sleep $script:SleepSb -Log { param($l, $m) $logs.Add(('{0} {1}' -f $l, $m)) }.GetNewClosure() -Map $script:Map -PollSeconds 60 -Previous $null -Force
+        $script:SaveFailed | Should -Be 1
+        (Get-StepState $r 'identity') | Should -Be 'Success'
+        $r.State | Should -Be 'Succeeded'
+        @($script:Arm.Starts) | Should -Be @('ptc', 'identity', 'azure')
+        ($logs -join "`n") | Should -Match "WARN the run record could not be saved \(Login failed for user '<token-identified principal>'\.\) -- trying again in 3 s \(1/3\)"
+        # a save that fails EVERY time: each try said, then one warning -- the run still goes on and ends as its steps did
+        Reset-Clock; $arm = New-FakeArm
+        $logs2 = New-Object System.Collections.Generic.List[string]
+        $r2 = Invoke-SIJobFlow -Definition $d -Seams (New-Seams $arm) -Save { param($s) throw 'the database is gone' } -SaveRetryWaits @(1, 2) -Now $script:NowSb -Sleep $script:SleepSb -Log { param($l, $m) $logs2.Add([string]$m) }.GetNewClosure() -Map $script:Map -PollSeconds 60 -Previous $null -Force
+        $r2.State | Should -Be 'Succeeded'
+        @($logs2 | Where-Object { $_ -eq 'the run record could not be saved, also after 2 more tries (the database is gone) -- the run goes on, and its next save writes the whole record' }).Count | Should -BeGreaterThan 0
     }
     It 'a second runner while the first is alive (fresh heartbeat) does nothing' {
         $arm = New-FakeArm

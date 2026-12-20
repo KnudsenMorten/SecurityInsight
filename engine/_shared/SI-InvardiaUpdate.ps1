@@ -111,13 +111,33 @@ function New-SIInvardiaManifestBody {
        for kind code, only a release version (x.y.z or x.y.z.n), only when the caller passes it (Test-SIInvardiaSendRunningVersion:
        SI_UPDATER_SEND_RUNNING_VERSION, default ON since 3.1.87 -- framework IMAGE-PATCH-FOR-RUNNING-CODE-1 names the field
        and Invardia confirmed its manifest side serves it; 'off' turns it off). Not given = the body is exactly
-       { kind, licence, ring } as before. #>
+       { kind, licence, ring } as before.
+       -FeatureUpdatesOff (#1722, framework UPDATE-1.6 (g); owner decision 6d1ec645): the customer switched updates off -- the body
+       carries featureUpdatesOff: true (a JSON boolean) and runningVersion (ConvertTo-SIInvardiaRunningVersion), whatever
+       SI_UPDATER_SEND_RUNNING_VERSION says. Without a readable running version it THROWS: such a call is never made. Not given =
+       the field is LEFT OUT (never false). #>
     param([Parameter(Mandatory)][ValidateSet('code', 'templates')][string]$Kind, [Parameter(Mandatory)][string]$Licence,
-          [Parameter(Mandatory)][ValidateRange(0, 3)][int]$Ring, [AllowEmptyString()][string]$RunningVersion = '')
+          [Parameter(Mandatory)][ValidateRange(0, 3)][int]$Ring, [AllowEmptyString()][string]$RunningVersion = '', [switch]$FeatureUpdatesOff)
     $b = [ordered]@{ kind = $Kind; licence = $Licence; ring = $Ring }
     $rv = "$RunningVersion".Trim()
-    if ($Kind -eq 'code' -and $rv -match '^\d{1,12}(\.\d{1,12}){2,3}$') { $b['runningVersion'] = $rv }
+    if ($FeatureUpdatesOff) {
+        $offRv = ConvertTo-SIInvardiaRunningVersion $RunningVersion
+        if (-not $offRv) { throw 'updates are switched off and the version this install runs could not be read: no update call is made' }
+        $b['featureUpdatesOff'] = $true; $b['runningVersion'] = $offRv
+    } elseif ($Kind -eq 'code' -and $rv -match '^\d{1,12}(\.\d{1,12}){2,3}$') { $b['runningVersion'] = $rv }
     $b | ConvertTo-Json -Compress
+}
+
+function ConvertTo-SIInvardiaRunningVersion {
+    <# PURE. #1722 (framework UPDATE-1.6 (g)): the version this install runs as an update call with updates switched off sends it:
+       the release it names ('3.1.106', an image patch '3.1.106.2', 'v3.1.106', '3.1.106-dev' -> 3.1.106) in the shape Invardia
+       reads (x.y.z or x.y.z.N; the parts no longer than Invardia takes). '' = none readable: no call is made with the field. #>
+    param([AllowNull()][AllowEmptyString()][string]$Version)
+    $m = [regex]::Match("$Version".Trim(), '^v?([0-9]+(?:\.[0-9]+){2,3})(?![0-9.])')
+    if (-not $m.Success) { return '' }
+    $v = $m.Groups[1].Value
+    if ($v -notmatch '^\d{1,4}\.\d{1,4}\.\d{1,6}(\.\d{1,9})?$') { return '' }
+    $v
 }
 
 function Test-SIInvardiaSendRunningVersion {
@@ -506,6 +526,26 @@ function Get-SIInvardiaManifestLane {
     if ($Manifest.lane -ceq 'security') { 'security' } else { '' }
 }
 
+function Get-SIInvardiaCodeOf {
+    <# PURE. #1722: the code version a release names -- its first three parts ('3.1.107.2', an image patch, -> '3.1.107'); '' = none. #>
+    param([AllowNull()][AllowEmptyString()][string]$Version)
+    $m = [regex]::Match("$Version".Trim(), '^v?([0-9]+\.[0-9]+\.[0-9]+)(?:\.[0-9]+)?(?![0-9.])')
+    if ($m.Success) { $m.Groups[1].Value } else { '' }
+}
+
+function Get-SIInvardiaSecurityVersionAfter {
+    <# PURE. #1722 (framework UPDATE-1.6 (g)): the kind state's securityVersion once -Result is APPLIED. A release whose SIGNED manifest
+       says lane "security" = its version; an image patch of the version taken as a security release (the same x.y.z) keeps it;
+       any other release = '' (the install no longer runs a security release it took). #>
+    param([Parameter(Mandatory)]$Result, [AllowEmptyString()][AllowNull()][string]$Before = '')
+    $v = "$($Result.Version)".Trim()
+    $lane = if ($Result.PSObject.Properties['Lane']) { "$($Result.Lane)" } elseif ($Result.PSObject.Properties['Manifest']) { Get-SIInvardiaManifestLane $Result.Manifest } else { '' }
+    if ($lane -ceq 'security' -and $v) { return $v }
+    $b = "$Before".Trim()
+    if ($b -and $v -and (Get-SIInvardiaCodeOf $v) -and (Get-SIInvardiaCodeOf $v) -eq (Get-SIInvardiaCodeOf $b)) { return $b }
+    ''
+}
+
 function New-SIInvardiaManifestResult {
     param([string]$Kind, [string]$Action, [string]$Reason, [int]$StatusCode = 0, [int]$RetryAfter = 0, $Manifest = $null, [string]$KeyId = '',
           [string]$DownloadUrl = '', [long]$Sequence = -1, [string]$ManualStep = '', [string[]]$Fields = @(),
@@ -569,9 +609,18 @@ function Request-SIInvardiaManifest {
         [AllowNull()][AllowEmptyString()][string]$InstallId,
         # the attempts on a 503 / 429 (Invoke-SIInvardiaRetry; 1-3): 1 = asked once -- the pipeline runner's wake-up, which
         # must not wait before its run (its next wake-up asks again)
-        [ValidateRange(1, 3)][int]$MaxAttempts = 3
+        [ValidateRange(1, 3)][int]$MaxAttempts = 3,
+        # #1722 (framework UPDATE-1.6 (g)): the customer switched updates off -- the pull carries featureUpdatesOff: true and the
+        # runningVersion; Invardia answers only with this ring's security release newer than it (or the signed rollback from one),
+        # else 204. No readable running version = NO call: Action 'off', said in one line, nothing installed.
+        [switch]$FeatureUpdatesOff
     )
     $key = $InstallKey
+    if ($FeatureUpdatesOff -and ($Kind -ne 'code' -or -not (ConvertTo-SIInvardiaRunningVersion $RunningVersion))) {
+        $why = if ($Kind -ne 'code') { 'updates are switched off: no template pack is asked for (only a security release of the code is installed)' }
+               else { 'updates are switched off and the version this install runs could not be read -- Invardia is not asked for a security release, and nothing is installed; the next run reads it again' }
+        return (New-SIInvardiaManifestResult -Kind $Kind -Action 'off' -Reason $why)
+    }
     try {
         $base = Get-SIInvardiaUpdateBaseUrl -BaseUrl $BaseUrl
         if (-not "$KeyHeader".Trim()) { $KeyHeader = $script:SIInvardiaUpdateKeyHeader }
@@ -601,7 +650,9 @@ function Request-SIInvardiaManifest {
         # changes nothing for it -- so asking again doubles nothing.
         # the running code version goes unless SI_UPDATER_SEND_RUNNING_VERSION is off (default ON since 3.1.87; -Seams.SendRunningVersion: tests)
         $sendRv = if ($Seams.Contains('SendRunningVersion')) { [bool](& $Seams.SendRunningVersion) } else { Test-SIInvardiaSendRunningVersion -Value $env:SI_UPDATER_SEND_RUNNING_VERSION }
-        $body0 = New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN -RunningVersion $(if ($sendRv) { $RunningVersion } else { '' })
+        # (#1722: with updates off the running version always goes, with featureUpdatesOff: true -- the contract needs both)
+        $body0 = if ($FeatureUpdatesOff) { New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN -RunningVersion $RunningVersion -FeatureUpdatesOff }
+                 else { New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN -RunningVersion $(if ($sendRv) { $RunningVersion } else { '' }) }
         $onWait = { param($st, $s, $n) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog ("{0} manifest: Invardia answered {1} -- asked again in {2} s (attempt {3} of {4})" -f $Kind, $st, $s, ($n + 1), $MaxAttempts) } }
         $r = Invoke-SIInvardiaRetry -Call { & $http $ManifestUri $body0 $key $KeyHeader $iid } -Sleep $Seams['RetrySleep'] -OnWait $onWait -MaxAttempts $MaxAttempts
         $code = [int]$r.Status
@@ -611,7 +662,7 @@ function Request-SIInvardiaManifest {
         $why = { $t = ''; if ($j) { foreach ($n in 'reason', 'error', 'message') { if ($j.PSObject.Properties[$n] -and "$($j.$n)".Trim()) { $t = "$($j.$n)".Trim(); break } } }; if ($t.Length -gt 300) { $t = $t.Substring(0, 297) + '...' }; Hide-SIInvardiaSecret $t -Secret $key }
         switch ($code) {
             200 { break }
-            204 { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'none' -StatusCode 204 -Reason ("nothing is released for ring {0} ({1})" -f $ringN, $Kind)) }
+            204 { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'none' -StatusCode 204 -Reason $(if ($FeatureUpdatesOff) { "no security release from Invardia for this install (ring {0}; it runs {1}) -- nothing to install" -f $ringN, (ConvertTo-SIInvardiaRunningVersion $RunningVersion) } else { "nothing is released for ring {0} ({1})" -f $ringN, $Kind })) }
             401 { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'unauthorized' -StatusCode 401 -Reason ("Invardia did not accept the install key{0} -- check {1} in the install's Key Vault, or ask Invardia support for a new one" -f $(if (& $why) { " ($(& $why))" } else { '' }), $script:SIInvardiaUpdateSecretKey)) }
             403 { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'forbidden' -StatusCode 403 -Reason ("Invardia refused the licence: {0}" -f $(if (& $why) { & $why } else { 'no reason given' }))) }
             404 { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'notfound' -StatusCode 404 -Reason 'Invardia does not know this product (404)') }
@@ -703,10 +754,27 @@ function Resolve-SIInvardiaRingAuthority {
     param([System.Collections.IDictionary]$Seams = @{}, [Parameter(Mandatory)][string]$HeadUri, [string]$KeyHeader,
           [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$Licence = '',
           [AllowNull()][AllowEmptyString()][string]$InstallId = '', [AllowNull()]$OwnRing = $null, [int]$TimeoutSec = 30,
-          [ValidateRange(1, 3)][int]$MaxAttempts = 3)
+          [ValidateRange(1, 3)][int]$MaxAttempts = 3,
+          # #1722 (framework UPDATE-1.6 (g)): updates switched off -- both head bodies carry featureUpdatesOff: true and -RunningVersion;
+          # Invardia then answers version null when no security release waits (NothingToInstall). No readable running version = no
+          # call at all (Refused, NotAsked, said in one line)
+          [switch]$FeatureUpdatesOff, [AllowEmptyString()][AllowNull()][string]$RunningVersion = '')
     $own = ConvertTo-SIInvardiaPullRing $OwnRing
     $ownTxt = if ($own -ge 0) { "this installation's own update ring setting ($own)" } else { "this installation's own update ring setting (none is set)" }
-    $res = [ordered]@{ Ring = $null; RingSource = ''; Refused = $false; Malformed = $false; Busy = $false; RetryAfter = 0; Calls = 0; Asked = $false; Line = '' }
+    $res = [ordered]@{ Ring = $null; RingSource = ''; Refused = $false; Malformed = $false; Busy = $false; RetryAfter = 0; Calls = 0; Asked = $false; Line = ''
+                       NotAsked = $false; NothingToInstall = $false }
+    $offRv = ConvertTo-SIInvardiaRunningVersion $RunningVersion
+    if ($FeatureUpdatesOff -and -not $offRv) {
+        $res.Refused = $true; $res.NotAsked = $true
+        $res.Line = 'update ring: Invardia was not asked -- updates are switched off and the version this install runs could not be read, so no security release can be asked for; nothing is installed this run'
+        return [pscustomobject]$res
+    }
+    # the head body: { kind, licence [, ring] } -- with updates off also { featureUpdatesOff: true, runningVersion }
+    $headBody = { param($withRing)
+        $hb = [ordered]@{ kind = 'code'; licence = [string]$lic }
+        if ($null -ne $withRing) { $hb['ring'] = [int]$withRing }
+        if ($FeatureUpdatesOff) { $hb['featureUpdatesOff'] = $true; $hb['runningVersion'] = $offRv }
+        $hb | ConvertTo-Json -Compress }
     $useOwn = { param($why) $res.RingSource = 'own'; $res.Ring = $(if ($own -ge 0) { $own } else { $null }); $res.Line = "update ring: $why -- this run uses $ownTxt" }
     $noUpd = 'no update this run; it is checked again on the next run'
     # the Retry-After Invardia SENT with the answer given up on, in seconds; 0 = none sent -- never a guessed default
@@ -746,7 +814,7 @@ function Resolve-SIInvardiaRingAuthority {
         # the reason text Invardia sent, scrubbed and at most 300 characters (as Request-SIInvardiaManifest)
         $errOf = { param($jj) $t = ''; if ($jj -and -not ($jj -is [string]) -and -not ($jj -is [ValueType]) -and $jj.PSObject.Properties['error']) { $t = "$($jj.error)".Trim() }; $t = Hide-SIInvardiaSecret $t -Secret $key; if ($t.Length -gt 300) { $t = $t.Substring(0, 297) + '...' }; $t }
         $res.Asked = $true
-        $h = & $call (([ordered]@{ kind = 'code'; licence = [string]$lic }) | ConvertTo-Json -Compress)
+        $h = & $call (& $headBody $null)
         $res.Calls = $siHeadCount.N
         $st = [int]$h.Status
         $j = $null; if ("$($h.Body)".Trim()) { try { $j = "$($h.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
@@ -767,6 +835,8 @@ function Resolve-SIInvardiaRingAuthority {
             if ($p.Ring -ge 0) {
                 $res.Ring = $p.Ring; $res.RingSource = 'record'
                 $res.Line = "update ring: $($p.Ring), as Invardia records it for this installation$(if ($own -ge 0 -and $own -ne $p.Ring) { " (this installation's own setting says $own; Invardia's record is used)" })"
+                # #1722: updates off and "version": null = no security release waits for this install: nothing to install
+                if ($FeatureUpdatesOff -and $j -and $j.PSObject.Properties['version'] -and $null -eq $j.version) { $res.NothingToInstall = $true }
                 return [pscustomobject]$res
             }
             $res.Malformed = $true
@@ -789,7 +859,7 @@ function Resolve-SIInvardiaRingAuthority {
         }
         # 409 noRingOnRecord / 422 [ring]: asked again WITH the own ring (the older contract) -- none set = nothing to ask with
         if ($own -lt 0) { & $useOwn $why; return [pscustomobject]$res }
-        $h2 = & $call (([ordered]@{ kind = 'code'; licence = [string]$lic; ring = $own }) | ConvertTo-Json -Compress)
+        $h2 = & $call (& $headBody $own)
         $res.Calls = $siHeadCount.N
         $st2 = [int]$h2.Status
         if ($siHeadCount.Busy -and -not ($st2 -ge 200 -and $st2 -lt 300)) {
@@ -806,6 +876,10 @@ function Resolve-SIInvardiaRingAuthority {
             return [pscustomobject]$res
         }
         & $useOwn $why
+        if ($FeatureUpdatesOff -and $st2 -eq 200) {
+            $j2 = $null; try { $j2 = "$($h2.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { $j2 = $null }
+            if ($j2 -and -not ($j2 -is [ValueType]) -and -not ($j2 -is [string]) -and $j2.PSObject.Properties['version'] -and $null -eq $j2.version) { $res.NothingToInstall = $true }
+        }
         [pscustomobject]$res
     } catch {
         # a fault inside this check is doubt: nothing ring-dependent changes this run (never the own ring)
@@ -902,12 +976,19 @@ function New-SIInvardiaKindState {
                 # #1735: the release is installed, this later step of its update did not finish ('' = all done)
                 unfinished = ''
                 resumeVersion = ''; resumeTries = ''
+                # (code) #1743 (3): the update run tracked at Invardia that is still open -- its id and versions only, never its
+                # token (SI-UpdaterRunTrack.ps1 ConvertTo-SIUpdateTrackRecord; '' = none)
+                trackRun = ''
                 # (code) #1677 (ROLLBACK-MARK-1): the version a SIGNED rollback took this install back FROM, written with
                 # appliedVersion in the same save ('' = the applied release was no rollback)
                 rolledBackFrom = ''
                 # #1726: the sequence applied per update ring ('2:917;3:918') and the highest applied on ANY ring of this manifest
                 # address -- appliedSequence stays the last applied one, of appliedRing
-                ringSequences = ''; highestSequence = -1 }
+                ringSequences = ''; highestSequence = -1
+                # (code) #1722 (framework UPDATE-1.6 (g)): the version this install took AS A SECURITY RELEASE (its signed manifest said
+                # lane "security") and still runs -- an image patch of it keeps it; any other release clears it ('' = none). With
+                # updates off, a signed rollback is installed only while the install runs this version
+                securityVersion = '' }
 }
 
 function Get-SIInvardiaRingSequence {
@@ -1147,6 +1228,8 @@ function Set-SIInvardiaUpdateApplied {
     # #1677: a rollback apply writes where it came from; another release clears it; the same release again keeps it
     $sameRel = ("$($k.appliedVersion)" -ceq [string]$Result.Version)
     if ($k.Contains('rolledBackFrom')) { $k.rolledBackFrom = $(if ($PSBoundParameters.ContainsKey('RolledBackFrom')) { "$RolledBackFrom".Trim() } elseif ($sameRel) { [string]$k.rolledBackFrom } else { '' }) }
+    # #1722: which version was taken as a security release -- the signed lane says so; an image patch of it (the same x.y.z) keeps it
+    if ($k.Contains('securityVersion')) { $k.securityVersion = Get-SIInvardiaSecurityVersionAfter -Result $Result -Before ([string]$k.securityVersion) }
     $k.appliedSequence = [long]$Result.Sequence; $k.appliedVersion = [string]$Result.Version
     $k.appliedRing = $(if ($null -ne $Result.Ring) { [int]$Result.Ring } else { $null }); $k.appliedUtc = $NowUtc; $k.hold = ''
     $k.appliedWave = $wave

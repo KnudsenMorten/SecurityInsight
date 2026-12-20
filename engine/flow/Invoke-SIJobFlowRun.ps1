@@ -392,7 +392,7 @@ $statsOwedRead = { if (-not ($publishSql -and $statsOn -and $statsRecord)) { ret
 # failed after it started) refreshes the stale tables at once, before the next step starts: one table per call, a tenth of the
 # build's own time as its budget (at least a minute; the rest goes to the full pass), the run's lock beaten after every table.
 # Never fails a step (the step hook catches everything). The run block fills in the lock's control and holder (Control / Holder).
-$siStepStats = @{ Map = $null; Control = $null; Holder = '' }
+$siStepStats = @{ Map = $null; Control = $null; Holder = ''; RunStore = $null }
 # #1650 (3.1.88): the runs this process has decided the early publish for (published, already shown, or never eligible)
 $siEarlyPub = @{ Done = @{} }
 try { $siStepStats.Map = Get-SIJobFlowMap } catch { $siStepStats.Map = $null }
@@ -790,7 +790,7 @@ $onStep = {
                 $sbEnd = if ($StepRec.EndedUtc) { ([datetime]$StepRec.EndedUtc).ToUniversalTime() } else { [datetime]::UtcNow }
                 $sbSecs = [Math]::Max(0.0, ($sbEnd - ([datetime]$StepRec.StartedUtc).ToUniversalTime()).TotalSeconds)
                 $sbBeat = $null
-                if ($siStepStats.Control -and "$($siStepStats.Holder)".Trim()) { $sbBeat = New-SIPipelineLockBeat -Control $siStepStats.Control -Holder ([string]$siStepStats.Holder) -FlowRunId ([string]$State.FlowRunId) -What ('run {0}: the database''s statistics after the asset build' -f $State.FlowRunId) -Log $say }
+                if ($siStepStats.Control -and "$($siStepStats.Holder)".Trim()) { $sbBeat = New-SIPipelineLockBeat -Control $siStepStats.Control -Holder ([string]$siStepStats.Holder) -FlowRunId ([string]$State.FlowRunId) -What ('run {0}: the database''s statistics after the asset build' -f $State.FlowRunId) -Log $say -RunStore $siStepStats.RunStore -RunState $State }
                 # (review of 3.1.88, B3) a tenth of the build's time, at least a minute, AT MOST 10 minutes (the next step waits for it);
                 # timed as its own phase (cfg.StepPhaseTime, Job 'flow')
                 $sbBudget = [Math]::Min((Get-SIDataStatisticsRewrittenBudget -SyncSeconds $sbSecs), 600.0)
@@ -817,9 +817,12 @@ $onStep = {
                 if (Test-SIDataPublishShowsRun -Invoke $publishSql -FlowRunId $epRun) { & $say 'INFO' ('the web app already shows run {0}' -f $epRun) }
                 else {
                     $epBeat = $null
-                    if ($siStepStats.Control -and "$($siStepStats.Holder)".Trim()) { $epBeat = New-SIPipelineLockBeat -Control $siStepStats.Control -Holder ([string]$siStepStats.Holder) -FlowRunId $epRun -What ('run {0}: showing its data (its data sync has finished)' -f $epRun) -Log $say }
+                    if ($siStepStats.Control -and "$($siStepStats.Holder)".Trim()) { $epBeat = New-SIPipelineLockBeat -Control $siStepStats.Control -Holder ([string]$siStepStats.Holder) -FlowRunId $epRun -What ('run {0}: showing its data (its data sync has finished)' -f $epRun) -Log $say -RunStore $siStepStats.RunStore -RunState $State }
                     if ($epBeat) { $null = & $epBeat }
-                    $null = Invoke-SIDataPublishRun -Invoke $publishSql -State $State -Map $siStepStats.Map -Early -SolutionVersion $siVersion -Log $say -Beat $epBeat @upkeepPhaseArgs
+                    # #1741 (Invardia's yes 2026-12-19): ONLY THE POINTER moves here -- the copies the CI and asset pages read are
+                    # written at the run's END, after its record closed, inside the install's lock (below, $pipeRunOne): the daily
+                    # mail and the verification no longer wait for them, and no new run can rewrite their source tables meanwhile
+                    $null = Invoke-SIDataPublishRun -Invoke $publishSql -State $State -Map $siStepStats.Map -Early -SolutionVersion $siVersion -Log $say -Beat $epBeat -SkipCopyCatchUp @upkeepPhaseArgs
                 }
             } elseif (-not $epEl.Later) { $siEarlyPub.Done[$epRun] = $true }
         } catch { & $say 'WARN' ('the web app keeps showing the last complete run until this run ends ({0})' -f $_.Exception.Message) }
@@ -944,6 +947,8 @@ $pipeRunOne = {
     }
     # #1640: the step hook beats this lock while it refreshes the statistics after the asset build (New-SIPipelineLockBeat)
     $siStepStats.Control = $control; $siStepStats.Holder = [string]$lockHolder
+    # #1741: and the run's own record (the run store the poll loop beats with) -- the hook's work beats the run as well as the lock
+    $siStepStats.RunStore = $runStore
     $pipeStart = [datetime]::UtcNow
     $pipeCtx = [pscustomobject]@{ RunId = ''; Engine = 'flow'; ShardIndex = 0; ShardCount = 1; CollectionTime = $pipeStart; StartedAt = $pipeStart; FailedStep = '' }
     $pipeResult = Invoke-SIJobFlow @pArgs
@@ -974,7 +979,20 @@ $pipeRunOne = {
     # is left to the next wake-up.
     # #277: the run's guards (a missed scheduled start, skipped / interrupted steps) mail and report themselves. A start that
     # was late ONLY because the previous run was still going is not one of them: the run's note says it, no guard event
-    if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) { $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForFlow -Result $pipeResult) -Common @{ Engine = 'flow'; RunId = [string]$pipeResult.FlowRunId; Invoke = $(if ($proStore) { $proStore.Invoke } else { $null }) } }
+    # MAIL-TRUE-BEFORE-SENT-1 (Invardia ruling 2026-12-19): a job that did not start or was interrupted can run again within
+    # minutes, so its customer mail waits ONE re-measure of 60-120 s over Azure's execution list; it runs only when that mail
+    # is about to leave (the lock is beaten first). The jobs run now, or ran successfully since the flow ended = not mailed.
+    # 3.1.107 review: read by the jobs' Azure names (and a collection in parts' producer), a 404 = "the job is not there" --
+    # New-SIGuardFlowRemeasure / Invoke-SIGuardFlowRemeasure (SI-Guard.ps1); the read is the seam's ArmFind (-AllowNotFound).
+    $flowRemeasure = $null
+    if ((Get-Command -Name New-SIGuardFlowRemeasure -ErrorAction SilentlyContinue) -and $armSeams -and $armSeams.Arm) {
+        $rmFind = if ($armSeams.PSObject.Properties['ArmFind'] -and $armSeams.ArmFind) { $armSeams.ArmFind } else {
+            $rmArmCall = $armSeams.Arm
+            { param([string]$Path) try { & $rmArmCall 'GET' $Path $null } catch { if ("$($_.Exception.Message)" -match '\b404\b|ResourceNotFound') { $null } else { throw } } }.GetNewClosure()
+        }
+        $flowRemeasure = New-SIGuardFlowRemeasure -Read $rmFind -Base ([string]$armSeams.Base) -SinceUtc ([datetime]::UtcNow) -Beat $pipeBeat
+    }
+    if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) { $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForFlow -Result $pipeResult -Remeasure $flowRemeasure) -Common @{ Engine = 'flow'; RunId = [string]$pipeResult.FlowRunId; Invoke = $(if ($proStore) { $proStore.Invoke } else { $null }) } }
     $pipeSummary = Get-SIJobFlowSummary -State $pipeResult
     $pipeText = Get-SIPipelineStatusText -State $pipeResult -Definition $pipeDefinition
     # #1392: a step a person's CANCEL closed (Interrupted, class 'cancelled') did not fail -- on 3.1.50 the cancel closed ptc,
@@ -1073,6 +1091,24 @@ $pipeRunOne = {
             -Reason $(if ($pipeResult.RequestedBy) { 'run now by ' + $pipeResult.RequestedBy } else { '' }) `
             -Outcome $(if ($pipeResult.State -eq 'Succeeded') { 'ok' } elseif ($pipeResult.State -eq 'Cancelled' -or (Test-SIJobFlowThrottledOnly -State $pipeResult)) { 'held' } else { 'error' }) -OutcomeText ('{0}: {1}' -f $pipeText, $pipeSummary) -CorrelationId $pipeResult.FlowRunId -JobRun $pipeResult.FlowRunId `
             -After $pipeAfter
+    }
+    # #1741 (Invardia's yes 2026-12-19) THE COPIES THE CI AND ASSET PAGES READ, AT THE RUN'S END: the run record is closed, its
+    # report sent -- and the install's lock is still this runner's (the drain releases it after this block), so no new run can
+    # start and rewrite the copies' source tables while they are written. The pointer moved before (early, or at the end
+    # above); until the copies are done the web app says the CI pages are being updated (PublishedRun CopiedAt < PublishedAt).
+    # Copies already current = one cheap read. The lock is beaten while they are written (also while a wave waits); THE STALL RULE of the run's steps (Get-SIPipelineStallRule QuietMinutes): nothing written for that long = the
+    # writing is stopped and reported (a warning row, as a silent step), the lock is released and the next run starts.
+    # A CANCELLED run is skipped: the cancel released the lock (#700) -- the next wake-up's upkeep catches the copies up.
+    if ($publishSql -and [string]$pipeResult.State -ne 'Cancelled') {
+        try {
+            $cpBeat = New-SIPipelineLockBeat -Control $control -Holder $lockHolder -FlowRunId ([string]$pipeResult.FlowRunId) -What ('run {0}: the CI and asset pages are updated to the run shown' -f $pipeResult.FlowRunId) -Log $say
+            $null = & $cpBeat
+            $cpStall = [int](Get-SIPipelineStallRule).QuietMinutes * 60
+            $cpOut = Invoke-SIPublishedCopyRunEnd -Invoke $publishSql -Beat $cpBeat -Log $say -StallSeconds $cpStall @upkeepPhaseArgs
+            if ($cpOut.Stopped -and (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue)) {
+                Send-SIRunHealthRow -RunContext $pipeCtx -Phase Guard -ExitReason 'warning' -ErrorMessage ([string]$cpOut.Reason) -NoTelemetry
+            }
+        } catch { & $say 'WARN' ('the CI and asset pages were not updated at the run''s end ({0}) -- the next wake-up does it' -f $_.Exception.Message) }
     }
     $pipeResult
 }

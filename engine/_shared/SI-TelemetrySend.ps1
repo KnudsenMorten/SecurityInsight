@@ -367,9 +367,9 @@ function ConvertTo-SITelemetryWire {
     }
     Initialize-SIAitUplinkScope
     $w = New-AitUplinkReport @a
-    # #719: the framework client keeps the first 40 Counts keys by name (10 before main's 2026-10-13 copy); Invardia takes up
-    # to 40 per record -- SI still shapes the identified
-    # heartbeat's Counts itself (SI-TelemetryCounts.ps1: the agreed names, whole numbers >= 0, at most 40 -- #1387)
+    # #719 / #1743: the framework client keeps the first 40 Counts keys by name; Invardia takes up to 60 per record (live
+    # 2026-12-19) -- SI shapes the identified heartbeat's Counts itself and puts them here in place of the client's
+    # (SI-TelemetryCounts.ps1: the agreed names, whole numbers >= 0, at most 60)
     if ($w -and $a.ContainsKey('Counts') -and $Record.Kind -eq 'heartbeat' -and (Get-Command -Name ConvertTo-SITelemetryCountsWire -ErrorAction SilentlyContinue)) {
         $cw = ConvertTo-SITelemetryCountsWire -Counts $a.Counts
         if ($cw) { $w | Add-Member -NotePropertyName 'Counts' -NotePropertyValue $cw -Force }
@@ -397,7 +397,7 @@ function ConvertTo-SITelemetryWire {
     # report only; identified and anonymous alike (a version and an enum identify nobody). Anything outside the closed shape
     # is left out, never sent.
     if ($w -and $Record.Kind -eq 'run' -and "$($w.Outcome)" -ne 'ok' -and $null -ne $Retry) {
-        $rw = ConvertTo-SITelemetryRetryWire $Retry
+        $rw = ConvertTo-SITelemetryRetryWire $Retry -Now $Now
         if ($rw) { $w | Add-Member -NotePropertyName 'Retry' -NotePropertyValue $rw -Force }
     }
     # RUN-MONITOR-STALE-1: EndedUtc on every run record (ok or not, identified or anonymous -- a time identifies nobody)
@@ -534,10 +534,12 @@ function ConvertTo-SITelemetryRetryWire {
           willRetry    bool (SI's own code tries again: the next scheduled update)
           cause        arm-409 | image-pull-timeout | queue-start-timeout | request-timeout | throttled | server-error | other
                        (a value outside the list = other)
-          attempt      whole number >= 1, else left out
+          attempt      whole number >= 1 (at most 1000), else left out
+          nextTryUtc   RETRY-NEXTTRY-1 (live): when the next try is due -- ISO 8601 UTC ending in Z, at most 7 days ahead and 1
+                       day back of -Now; anything else left out alone
         -Value: a hashtable or an object with those keys. Any other key is dropped.
     #>
-    param([AllowNull()]$Value)
+    param([AllowNull()]$Value, $Now)
     if ($null -eq $Value) { return $null }
     $get = { param($k) if ($Value -is [System.Collections.IDictionary]) { if ($Value.Contains($k)) { $Value[$k] } else { $null } } elseif ($Value.PSObject.Properties[$k]) { $Value.$k } else { $null } }
     $t = & $get 'transient'
@@ -549,7 +551,15 @@ function ConvertTo-SITelemetryRetryWire {
     $c = "$(& $get 'cause')".Trim().ToLowerInvariant()
     $o['cause'] = if ((Get-SITelemetryRetryCauses) -contains $c) { $c } else { 'other' }
     $at = & $get 'attempt'; $n = 0
-    if ($null -ne $at -and -not ($at -is [bool]) -and [int]::TryParse("$at", [ref]$n) -and $n -ge 1) { $o['attempt'] = $n }
+    if ($null -ne $at -and -not ($at -is [bool]) -and [int]::TryParse("$at", [ref]$n) -and $n -ge 1 -and $n -le 1000) { $o['attempt'] = $n }
+    $nt = & $get 'nextTryUtc'
+    if ($null -ne $nt) {
+        $d = [datetime]::MinValue; $ok = $false
+        if ($nt -is [datetime]) { $d = $nt.ToUniversalTime(); $ok = $true }
+        elseif ("$nt" -match '^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,9})?)?Z$') { $ok = [datetime]::TryParse("$nt", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$d) }
+        $ref = if ($Now) { ([datetime]$Now).ToUniversalTime() } else { [datetime]::UtcNow }
+        if ($ok -and $d -le $ref.AddDays(7) -and $d -ge $ref.AddDays(-1)) { $o['nextTryUtc'] = $d.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    }
     [pscustomobject]$o
 }
 
@@ -1602,6 +1612,12 @@ function Send-SITelemetryRunEnd {
         $sok = @(Get-SITelemetryStepsOk -RunContext $RunContext -ExitReason $exit -FailedStep $(if ($runArgs.ContainsKey('FailedStep')) { [string]$runArgs.FailedStep } else { '' }))
         if ($sok.Count) { $runArgs.StepsOk = [string[]]$sok }
         $runRec = New-SITelemetryRunRecord @runArgs
+        # #1743 (1), framework UPLINK-CAUSES: the record's class as Invardia's closed list names it (ConvertTo-SIUplinkRunClass) --
+        # decided from the failure's own words here, where they are known (an anonymous record never carries them)
+        if ($runRec.PSObject.Properties['ErrorClass'] -and "$($runRec.ErrorClass)".Trim() -and (Get-Command -Name ConvertTo-SIUplinkRunClass -ErrorAction SilentlyContinue)) {
+            $rcText = '{0} {1}' -f "$msg", $(if ($RunContext.PSObject.Properties['FailedStepError']) { [string]$RunContext.FailedStepError } else { '' })
+            try { $runRec.ErrorClass = ConvertTo-SIUplinkRunClass -ErrorClass ([string]$runRec.ErrorClass) -Text $rcText } catch { }
+        }
         # #1664 / review B S2: the run's own Code (Invardia's noCodeGap reads it) -- the code only, never text, in both modes
         if ($headCode) { $runRec | Add-Member -NotePropertyName 'Code' -NotePropertyValue $headCode -Force }
         # fix requests 922d624b / 2f73f655: a failure sent with its catalogue code (Send-SITelemetryFailure -Code) carries it as the
@@ -1748,6 +1764,9 @@ function Send-SITelemetryRunEnd {
         }
         # #1735: everything this run recorded is a hold -- the outcome 'held', which Invardia keeps as information
         if ($runWire -and $exit -eq 'success-partial' -and $RunContext.PSObject.Properties['Held'] -and $RunContext.Held -eq $true) { $runWire.Outcome = 'held' }
+        # #1743 (1), framework UPLINK-CAUSES: a try that SecurityInsight tries again is a WARNING with its Retry; only the last one
+        # (willRetry false, or no Retry) is failed
+        if ($runWire -and "$($runWire.Outcome)" -eq 'failed' -and $runWire.PSObject.Properties['Retry'] -and $runWire.Retry -and $runWire.Retry.PSObject.Properties['willRetry'] -and $runWire.Retry.willRetry -eq $true) { $runWire.Outcome = 'warning' }
         $queue.Add($runWire)
         # framework 8.4: the run record as it would be sent, taken BEFORE the send (a refused send may strip fields from it) --
         # kept in the outbox when it is not taken. Only where an outbox applies (identified, the Pro database open).
@@ -1963,20 +1982,20 @@ function Send-SITelemetryFailure {
 
 function Send-SITelemetryStoppedRun {
     <#
-        #1735: ONE report of a pipeline run that was stopped from outside (a person, an update or Azure stopped a step's execution):
-        Outcome warning, its own code si-flow-1224 on the record and in front of the text, the step, the run's own end. It carries
-        no error class: nothing failed in SecurityInsight, so Invardia keeps it as information and opens no ticket and no fix
-        request for it. Until 3.1.105 such a run sent nothing. NEVER throws.
+        #1735 / #1743 (1): ONE report of a pipeline run that was stopped from outside -- nobody known stopped it (a run a person
+        cancelled on purpose is not this one and sends no class): framework UPLINK-CAUSES (Invardia 2026-12-19) names such a run
+        ended-unknown, the product acts. Outcome failed, ErrorClass ended-unknown, its own code si-flow-1224 on the record and in
+        front of the text, the step, the run's own end; sent ONCE, by the pipeline runner that saw the run end. NEVER throws.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)]$RunContext, [Parameter(Mandatory)][AllowEmptyString()][string]$Step, [AllowEmptyString()][string]$RunId = '', $EndedUtc, $Context, [scriptblock]$Transport, $Now)
     try {
         $st = ("$Step".Trim().ToLowerInvariant() -replace '[^a-z0-9\-]', '-') -replace '^[^a-z]+', ''; if (-not $st) { $st = 'run' }
         $txt = 'si-flow-1224: the pipeline run {0}ended because the step {1} was stopped from outside the pipeline (an update, a person or Azure stopped its execution) -- nothing failed in the step itself' -f $(if ("$RunId".Trim()) { "$RunId".Trim() + ' ' } else { '' }), $st
-        $rc = [pscustomobject]@{ Engine = 'flow'; ShardIndex = 0; StartedAt = $RunContext.StartedAt; FailedStep = $st; FailedStepError = $txt; RecordCode = 'si-flow-1224'; InformationOnly = $true
+        $rc = [pscustomobject]@{ Engine = 'flow'; ShardIndex = 0; StartedAt = $RunContext.StartedAt; FailedStep = $st; FailedStepError = $txt; FailedStepErrorClass = 'ended-unknown'; RecordCode = 'si-flow-1224'; FailureCode = 'si-flow-1224'
                                  StepsOk = [string[]]@(if ($RunContext.PSObject.Properties['StepsOk']) { $RunContext.StepsOk }) }
         if ($EndedUtc) { $rc | Add-Member -NotePropertyName EndedUtc -NotePropertyValue $EndedUtc }
-        $a = @{ RunContext = $rc; ExitReason = 'success-partial'; ErrorMessage = $txt; NoHeartbeat = $true }
+        $a = @{ RunContext = $rc; ExitReason = 'error'; ErrorMessage = $txt; NoHeartbeat = $true }
         if ($Context) { $a.Context = $Context }
         if ($Transport) { $a.Transport = $Transport }
         if ($Now) { $a.Now = $Now }

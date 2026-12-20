@@ -435,7 +435,17 @@ Describe '#1722: a SECURITY code release is started by the 15-minute check' {
         $script:SecRow.Value = '{not json'; (& $script:SecRun $t).Action | Should -Be 'started'
         $script:SecRow.Value = '{"version":"3.0.2","sequence":7,"lastUtc":"2030-01-01T00:00:00Z","result":"started","starts":1,"refused":0}'; (& $script:SecRun $t).Action | Should -Be 'started'
     }
-    It 'updates switched off: NOTHING is asked (the customer''s choice); only with the owner''s switch on, a security release only; a switch that could not be read asks nothing' {
+    It '#1722 updates switched off: the owner''s switch is ON (decision 6d1ec645) -- a security release only is looked for; a switch that could not be read asks nothing' {
+        Mock Invoke-SIUpdaterArm { @() }
+        Mock Invoke-SIUpdaterFromInvardia { $global:SI_ICSec = [bool]$SecurityOnly; 0 }
+        $run = { param($sw) $global:SI_ICSec = $null; Mock Get-SIUpdaterAutoSwitches { @{ SI_InvardiaUpdate_Enabled = $sw } }.GetNewClosure()
+            $null = Invoke-SIUpdaterImageCheckRun -Env @{ SI_UPDATER_MODE = 'image-check' } -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -NowUtc ([datetime]'2026-11-24T10:00:00Z') `
+                        -Seams @{ UpdaterCron = { '30 16,17 * * *' }; UpdaterExecutions = { @() }; OwnExecutions = { @() }; Deployed = { '3.0.1' }; Force = { $null } } 6>$null; $global:SI_ICSec }
+        & $run ([pscustomobject]@{ On = $false; Source = 'setting'; Text = 'off' }) | Should -BeTrue -Because 'the shipped switch is on: security releases install anyway'
+        & $run ([pscustomobject]@{ On = $false; Source = 'unreadable'; Text = 'skipped' }) | Should -BeNullOrEmpty
+    }
+    It 'the OFF case of the owner''s switch: updates switched off = NOTHING is asked; with the switch on, a security release only; a switch that could not be read asks nothing' {
+        Mock Test-SIProSecurityPassesSwitch { $false }
         Mock Invoke-SIUpdaterArm { @() }
         Mock Invoke-SIUpdaterFromInvardia { $global:SI_ICSec = [bool]$SecurityOnly; 0 }
         $run = { param($sw) $global:SI_ICSec = $null; Mock Get-SIUpdaterAutoSwitches { @{ SI_InvardiaUpdate_Enabled = $sw } }.GetNewClosure()

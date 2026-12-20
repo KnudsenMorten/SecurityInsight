@@ -1535,7 +1535,7 @@
       "licences": []
     },
     "customerText": "SecurityInsight narrows the right its engine has on its own jobs: from the whole resource group to each of its own jobs. At this install the broader right is still there, or the narrower right could not be confirmed on every job, so the broader right is kept for now. The same message comes when the engine holds such a right from outside the resource group, or one that SecurityInsight did not give: SecurityInsight cannot take that one away itself, and support does it with you. Everything keeps working, and Microsoft's newest security images are still applied automatically. SecurityInsight tries again at every update; nothing is needed from you unless support asks.",
-    "internalNote": "Framework RIGHTS-1 7b (Invardia agreed 2026-12-18). The updater (Start-SIUpdater.ps1 Invoke-SIUpdaterEngineJobGrantsStep -> setup\\_shared\\SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove) removes the engine identity's 'Container Apps Jobs Contributor' on the install's resource group only when every per-job assignment (one per engine-own job, stable name) reads back again right before the removal, the queue starts of the jobs of another identity are ready (cfg.UpdaterWakeState 'UpdaterWakeQueue' + 'UpdaterWakeRights'.ready names all five si-wake-* queues) and (owner 2026-12-18, relayed by Invardia: 'it is blocking rollouts more than it protects') Invardia's shared image-update job caj-si-image-update has run green at the install at least once (its tag invardia-iu-result applied / nothing-new / nothing-to-move, first seen kept as rgRight.imageGreenUtc; not yet = kept, no code). Raised when a per-job assignment did not read back (the resource-group right is KEPT, nothing else changed) or the removal did not read back as gone; also a WARNING line on the run report when caj-si-image-update is made while that right is still there or cannot be read (setup\\_shared\\SI-ImageUpdateJob.ps1 Test-SIImageUpdateJobMayBeMade). Record: cfg.UpdaterWakeState 'EngineJobGrants'.rgRight {state, code, sinceUtc, imageGreenUtc} (the updater's own row); raised by the heartbeat within 3 days of that record and on the updater's run report (step engine-job-rights, a warning, never a failed update). A rights check only warns: it never holds the image-update job, an image update or a release.",
+    "internalNote": "Framework RIGHTS-1 7b (Invardia agreed 2026-12-18). The updater (Start-SIUpdater.ps1 Invoke-SIUpdaterEngineJobGrantsStep -> setup\\_shared\\SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove) removes the engine identity's 'Container Apps Jobs Contributor' on the install's resource group only when every per-job assignment (one per engine-own job, stable name) reads back again right before the removal, the queue starts of the jobs of another identity are ready (cfg.UpdaterWakeState 'UpdaterWakeQueue' + 'UpdaterWakeRights'.ready names all five si-wake-* queues) and (owner 2026-12-18, relayed by Invardia: 'it is blocking rollouts more than it protects') Invardia's shared image-update job caj-si-image-update has run green at the install at least once (its tag invardia-iu-result applied / nothing-new / nothing-to-move, first seen kept as rgRight.imageGreenUtc). 3.1.107 (owner decision 3ef43d9b; the declared scope is engine-jobs only): raised WHENEVER the resource-group assignment is read and not removed in that run -- also while the queue starts are not ready, the image-update job has not run green or a pipeline runs (the broader right is a finding, never fine); and when a per-job assignment did not read back (the resource-group right is KEPT, nothing else changed) or the removal did not read back as gone; also a WARNING line on the run report when caj-si-image-update is made while that right is still there or cannot be read (setup\\_shared\\SI-ImageUpdateJob.ps1 Test-SIImageUpdateJobMayBeMade). Record: cfg.UpdaterWakeState 'EngineJobGrants'.rgRight {state, code, sinceUtc, imageGreenUtc} (the updater's own row); raised by the heartbeat within 3 days of that record and on the updater's run report (step engine-job-rights, a warning, never a failed update). A rights check only warns: it never holds the image-update job, an image update or a release.",
     "whoActs": "support",
     "priority": "P2",
     "opensTicket": true,
@@ -2302,13 +2302,13 @@
   {
     "code": "si-flow-1220",
     "title": "A step ran until its job's run limit",
-    "causeClass": "too-large",
+    "causeClass": "job-time-limit",
     "appliesTo": {
       "capabilities": [],
       "licences": []
     },
     "customerText": "One step of the pipeline ran until the longest time its job may run, and Azure stopped it before it finished. SecurityInsight support has been told and looks into it; nothing has to be done in your environment.",
-    "internalNote": "3.1.83 review round 2. Get-SIJobFlowStepFailure: the step's record says it ran until its job's own run limit (SI-JobFlow.ps1: '... it ran until its job's own run limit (N minutes)', or the self-healing's '... was stopped at its run limit again ...') -- the run record's ErrorClass is platform-timeout (Get-SIErrorClass), this code its FailureCode: ONE Reports[] item, class too-large (a fix request). THE LIMIT: every update sets every engine job's run limit to Get-SIJobRunLimit, 7 days (container/_shared/SI-ContainerConfig.ps1: the longest Azure is proven to take -- Microsoft documents no maximum), unless the customer set a shorter one (SI_Bootstrap_ReplicaTimeout_<Engine>) or Azure refused it (the update then sets 24 hours and says so); the self-healing raises a step's limit once per run.",
+    "internalNote": "3.1.83 review round 2. Get-SIJobFlowStepFailure: the step's record says it ran until its job's own run limit (SI-JobFlow.ps1: '... it ran until its job's own run limit (N minutes)', or the self-healing's '... was stopped at its run limit again ...') -- the run record's ErrorClass is platform-timeout inside SI (Get-SIErrorClass) and job-time-limit on the wire (#1743, ConvertTo-SIUplinkRunClass; framework UPLINK-CAUSES 2026-12-19), this code its FailureCode: ONE Reports[] item, class job-time-limit. THE LIMIT: every update sets every engine job's run limit to Get-SIJobRunLimit, 7 days (container/_shared/SI-ContainerConfig.ps1: the longest Azure is proven to take -- Microsoft documents no maximum), unless the customer set a shorter one (SI_Bootstrap_ReplicaTimeout_<Engine>) or Azure refused it (the update then sets 24 hours and says so); the self-healing raises a step's limit once per run.",
     "whoActs": "support",
     "priority": "P2",
     "opensTicket": true,
@@ -2807,17 +2807,17 @@
   {
     "code": "si-flow-1224",
     "title": "A pipeline run was stopped from outside",
-    "causeClass": "unclassified",
+    "causeClass": "ended-unknown",
     "appliesTo": {
       "capabilities": [],
       "licences": []
     },
     "customerText": "The pipeline run ended early because one of its steps was stopped from outside SecurityInsight: by an update, by a person, or by Azure. Nothing failed in the step itself, and the pages keep showing the newest complete data. This run does not continue by itself. When the pipeline has a schedule, the next run starts at its normal time and brings the data up to date; without a schedule, start the pipeline on Operations > Jobs.",
-    "internalNote": "#1735 (3.1.106). A run whose only failures are steps stopped from outside (step ErrorClass 'stopped', at least one; a run that was only cancelled on purpose is not this) ends 'interrupted' in run health and sent nothing to Invardia until 3.1.105. Sent once by the pipeline runner (engine/_shared/SI-TelemetrySend.ps1 Send-SITelemetryStoppedRun): Outcome warning, FailedStep, this code, NO error class and no item, so it opens no ticket and no fix request. The stopped run is not resumed: the next start is the schedule's; in schedules mode or without a schedule a person starts it.",
-    "whoActs": "nobody",
-    "priority": "P4",
-    "opensTicket": false,
-    "action": "none",
+    "internalNote": "#1735 (3.1.106). A run whose only failures are steps stopped from outside (step ErrorClass 'stopped', at least one; a run that was only cancelled on purpose is not this) ends 'interrupted' in run health and sent nothing to Invardia until 3.1.105. Sent once by the pipeline runner (engine/_shared/SI-TelemetrySend.ps1 Send-SITelemetryStoppedRun). #1743 (3.1.107, framework UPLINK-CAUSES 2026-12-19): a run that ended without a reason from Azure is ended-unknown, the product acts -- Outcome failed, FailedStep, ErrorClass ended-unknown, this code as its item (until 3.1.106: Outcome warning, no class, no item). The stopped run is not resumed: the next start is the schedule's; in schedules mode or without a schedule a person starts it.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": true,
+    "action": "support",
     "fixedIn": null,
     "waitForFix": false,
     "steps": [
@@ -2863,7 +2863,7 @@
       "licences": []
     },
     "customerText": "SecurityInsight takes a copy of its own settings every day (the job caj-si-config-backup). The newest copy is more than two days old. Nothing is lost and everything keeps working, but a setting changed since then cannot be brought back from a copy. The warning shows when the newest copy was taken.",
-    "internalNote": "#1735 (3.1.106). Heartbeat warning, since = the newest scheduled copy in cfg.ConfigBackup (TakenUtc), or when the job was last changed when it never took one; only where caj-si-config-backup is there on its timer. Until 3.1.105 a backup that failed every day was said nowhere but in the heartbeat's Jobs.",
+    "internalNote": "#1735 (3.1.106; 3.1.107: from the backup job's own record cfg.InstallState ConfigBackupState, the engine role may not read cfg.ConfigBackup). Heartbeat warning only (Invardia raises its ticket from the Backup field), since = the last good copy (lastGoodUtc), or when the job was last changed when it never took one; only where caj-si-config-backup is there on its timer. Until 3.1.105 a backup that failed every day was said nowhere but in the heartbeat's Jobs.",
     "whoActs": "support",
     "priority": "P3",
     "opensTicket": false,

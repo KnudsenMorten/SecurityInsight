@@ -26,10 +26,15 @@ public static class PublishedRunNoticeText
     /// ... and when those last steps then did not complete, its data is still what the pages show: said plainly, not as a warning.
     public const string LastStepsIncomplete = " · the last steps of this run (the daily mail and the checks) did not complete";
 
+    /// 3.1.107 (#1741): the pointer moved to the run shown, and the copies the CI and asset pages read are still being written
+    /// (sidata.PublishedRun CopiedAt older than PublishedAt) -- said plainly until they are done.
+    public const string CiCopiesUpdating = " · CI pages are being updated to the newest run";
+
     /// PURE. What follows the time ("" = nothing): a run going now wins over a run that did not complete.
     public static string Tail(PublishedRunState s) =>
         (s.Running ? (s.ShownRunFinishing ? Finishing : Running)
-         : s.RefusedAt is not null ? (s.ShownRunIncomplete ? LastStepsIncomplete : NotComplete) : "") + (s.Partial ? Partial : "");
+         : s.RefusedAt is not null ? (s.ShownRunIncomplete ? LastStepsIncomplete : NotComplete) : "") + (s.Partial ? Partial : "")
+        + (s.CiCopiesUpdating ? CiCopiesUpdating : "");
 
     /// PURE. Whether the line is a warning: the newest run did not complete and the pages show an earlier one. Not when the
     /// run that did not complete is the one shown (its data is complete; only its last steps did not finish).

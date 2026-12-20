@@ -487,8 +487,8 @@ function Invoke-SIUpdaterImageCheckRun {
             $fc = if ($Seams['Force']) { & $Seams.Force $sw } else { Invoke-SIUpdaterForceCheck -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -AcrName $AcrName -Switches $sw -Blocked $Blocked -NowUtc $NowUtc }
             if ($fc -and [string]$fc.Action -eq 'started') { Stop-SIUpdaterQuiet -Flush; $global:SI_ImageCheckIdle = $false; return 0 }
         }
-        # #1722: switched off by the customer = nothing is checked, as before (only a SECURITY release is looked for once the owner decided
-        # that it passes the switch: Test-SIProSecurityPassesSwitch); a switch that could not be read = nothing
+        # #1722: switched off by the customer = only a SECURITY release is looked for (the owner's decision 6d1ec645: it passes the switch;
+        # Test-SIProSecurityPassesSwitch, on) -- the client then asks with featureUpdatesOff: true; a switch that could not be read = nothing
         $offHere = [bool]($sw -and $sw['SI_InvardiaUpdate_Enabled'] -and -not $sw['SI_InvardiaUpdate_Enabled'].On)
         if ($offHere -and ("$($sw['SI_InvardiaUpdate_Enabled'].Source)" -eq 'unreadable' -or -not (Test-SIProSecurityPassesSwitch))) { return (& $idle ('image check: updates from Invardia are off on this install -- nothing checked ({0})' -f $sw['SI_InvardiaUpdate_Enabled'].Text)) }
         # 3-5. the one update client, in its image-check mode (it says the one line itself when there is nothing to do)

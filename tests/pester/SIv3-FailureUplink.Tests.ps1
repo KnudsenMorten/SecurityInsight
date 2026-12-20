@@ -494,15 +494,15 @@ Describe '#1735 a pipeline run that was stopped from outside, and a wake-up that
         Get-SIJobFlowStoppedStep -State (& $run @(& $step 'asset-datasync' 'Interrupted' 'cancelled')) | Should -Be ''
         Get-SIJobFlowStoppedStep -State (& $run @((& $step 'asset-datasync' 'Interrupted' 'stopped'), (& $step 'identity' 'Failed' 'job-failed'))) | Should -Be ''
     }
-    It 'the report: a warning with si-flow-1224, no error class and no item (nothing for Invardia to ticket), the run''s own end, no heartbeat' {
+    It 'the report: #1743 (1) ended-unknown -- failed with si-flow-1224 as its code and item, the run''s own end, no heartbeat' {
         $c = New-Capture
         $r = Send-SITelemetryStoppedRun -RunContext ([pscustomobject]@{ StartedAt = [datetime]::SpecifyKind([datetime]'2026-12-19T01:00:00', 'Utc'); StepsOk = @('identity') }) -Step 'asset-datasync' -RunId 'run-9' -EndedUtc ([datetime]::SpecifyKind([datetime]'2026-12-19T03:00:00', 'Utc')) -Context $script:Id -Transport $c.Transport
         $r.Status | Should -Be 'ok'; $c.List.Count | Should -Be 1
-        $w = $c.List[0]; $w.Job | Should -Be 'si-flow'; $w.Outcome | Should -Be 'warning'; $w.Code | Should -Be 'si-flow-1224'; $w.FailedStep | Should -Be 'asset-datasync'
+        $w = $c.List[0]; $w.Job | Should -Be 'si-flow'; $w.Outcome | Should -Be 'failed'; $w.ErrorClass | Should -Be 'ended-unknown'; $w.Code | Should -Be 'si-flow-1224'; $w.FailedStep | Should -Be 'asset-datasync'
         $w.ErrorText | Should -Match '^si-flow-1224: the pipeline run run-9 ended because'; $w.EndedUtc | Should -Match '^2026-12-19T03:00:00'
-        foreach ($n in 'ErrorClass', 'FixKind', 'Reports') { $w.PSObject.Properties[$n] | Should -BeNullOrEmpty }
+        @($w.Reports | ForEach-Object Code) | Should -Contain 'si-flow-1224'
         $e = @(Get-Content -Raw (Join-Path $script:SIRoot 'data-model\errors.locked.json') | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object code -eq 'si-flow-1224')
-        $e.Count | Should -Be 1; $e[0].opensTicket | Should -BeFalse; $e[0].customerText | Should -Match 'does not continue by itself'
+        $e.Count | Should -Be 1; $e[0].opensTicket | Should -BeTrue; $e[0].causeClass | Should -Be 'ended-unknown'; $e[0].customerText | Should -Match 'does not continue by itself'
     }
     It 'a wake-up that cannot run: once per cause per 22 hours from the database' {
         $script:Wk = ''

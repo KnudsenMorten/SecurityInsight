@@ -3554,6 +3554,14 @@ function Get-SIInstallStepTable {
             return (New-SIInstallResult -State 'skipped' -Message ('The first run waits for the grants above; the daily schedule ({0:00}:00 UTC) runs it once they are made.' -f $hour))
         }
         $rg = $ctx.Names.ResourceGroup; $subId = [string]$ctx.Values['subscriptionId']
+        # 3.1.107 (owner decision 3ef43d9b): the engine holds no job right on the resource group -- a job of another identity is
+        # started only through its queue, which the updater's own run switches on. That run goes FIRST, waited for (once; the
+        # end of the install then starts it no more). Never fails the step; a switch still off is said.
+        $qs = $null
+        if (($ctx.Data -or $ctx.Pro) -and (Get-Command -Name Wait-SIInstallQueueStartOn -ErrorAction SilentlyContinue)) {
+            $qs = Wait-SIInstallQueueStartOn -Ctx $ctx
+            Write-SIInstallConsole -Ctx $ctx -Text ('   the queue start of the jobs of another identity: {0}' -f $qs.Why) -Color $(if ($qs.On) { 'DarkGray' } else { 'Yellow' })
+        }
         # A new install runs as ONE pipeline (caj-si-flow): the first run is "Run the pipeline now" -- the flow job started
         # once with SI_FLOW_FORCE=1 on top of its own environment (Collect, Correlate, Deliver, one after the other). The
         # start goes through ARM /start with the job's full container template: 'az containerapp job start --env-vars'

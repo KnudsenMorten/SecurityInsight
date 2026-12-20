@@ -354,7 +354,7 @@ else if (st is not null)
                                         <div class="colfilter-list" role="group" aria-label="@HeadOf(c) values">
                                             @foreach (var o in Model.Options(c).Union(chosen).Take(200))
                                             {
-                                                <label><input form="guards-f" type="checkbox" name="f.@c.Key" value="@o" checked="@chosen.Contains(o)" /> @o</label>
+                                                <label><input form="guards-f" type="checkbox" name="f.@c.Key" value="@o" checked="@chosen.Contains(o)" /> @GuardsModel.OptionLabel(c.Key, o)</label>
                                             }
                                         </div>
                                         <button form="guards-f" type="submit" class="small">Apply</button>

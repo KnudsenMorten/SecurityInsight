@@ -768,6 +768,10 @@ try {
 $csIssue = ''; if ($global:SI_CorrelationSuspectsResult) { $csIssue = [string]$global:SI_CorrelationSuspectsResult.Issue }
 if ($csIssue) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text $csIssue }
 
+# MAIL-TRUE-BEFORE-SENT-1 point 5: an alarm mail of this run whose claim could not be read again went to no person -- the run's
+# report to Invardia carries it as a WARNING naming the kind ("could not be checked again"), so it is never silent
+foreach ($anc in @($global:SI_AlarmNotChecked | Where-Object { "$_".Trim() } | Select-Object -Unique)) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ([string]$anc) }
+
 # ---- #639: THE RUN'S VERDICT -- what every step above caught, on the END record; a FAILED issue fails the job ----------
 $issueOut = Get-SIRunIssueOutcome -Issues $runIssues.ToArray()
 if ($issueOut.ExitReason -ne 'success') {

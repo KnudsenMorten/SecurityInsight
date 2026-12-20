@@ -245,6 +245,57 @@ function Resolve-SIConfigJournalRetentionDays {
 
 function Get-SIConfigBackupTakeSql { "IF OBJECT_ID(N'cfg.ConfigBackupTake') IS NULL SELECT CAST(-1 AS BIGINT) AS BackupId; ELSE EXEC cfg.ConfigBackupTake @TakenBy = @TakenBy, @Trigger = @Trigger, @Note = @Note, @CommitId = @CommitId, @ProductVersion = @ProductVersion;" }
 function Get-SIConfigBackupPruneSql { "IF OBJECT_ID(N'cfg.ConfigBackupPrune') IS NULL SELECT CAST(-1 AS BIGINT) AS BackupId, CAST(NULL AS DATETIME2(3)) AS TakenUtc; ELSE EXEC cfg.ConfigBackupPrune @Days = @Days;" }
+
+# 3.1.107 (framework HEARTBEAT-FIELDS v17 Backup): the backup's OWN record of its last try and its last good copy, kept where the
+# heartbeat may read it -- cfg.InstallState, which the engine identity (role si_engine: the backup job and the heartbeat job run
+# as it) already reads and writes. The heartbeat never reads the backup table itself (the engine role may not), so no new
+# database right. JSON { lastGoodUtc, lastTriedUtc, result ok | failed } -- no name of a person, a server or a file.
+$script:SIConfigBackupStateName = 'ConfigBackupState'
+function Get-SIConfigBackupStateReadSql { "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'$($script:SIConfigBackupStateName)';" }
+function Get-SIConfigBackupStateWriteSql {
+    <# PURE. Replace the record (@Value, @By) -- one row, the way the engine's other records are written. No table: nothing. #>
+    $n = $script:SIConfigBackupStateName
+@"
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'$n')
+        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'$n';
+    ELSE
+        INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'$n', @Value, NULL, LEFT(@By, 256));
+END
+"@
+}
+function Get-SIConfigBackupStateNext {
+    <# PURE. The record after one try: -Old (the stored JSON, '' / bad = none), -Ok (the copy was taken or recorded "no change"),
+       -NowUtc. lastTriedUtc = now; lastGoodUtc = now when it went well, else the stored one (null when there was none). #>
+    param([AllowNull()][AllowEmptyString()][string]$Old, [bool]$Ok, [datetime]$NowUtc = [datetime]::UtcNow)
+    $u = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    $good = $null
+    if ("$Old".Trim()) {
+        try {
+            $o = $Old | ConvertFrom-Json -ErrorAction Stop
+            if ($o -and $o.PSObject.Properties['lastGoodUtc'] -and "$($o.lastGoodUtc)" -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { $good = [string]$o.lastGoodUtc }
+            elseif ($o -and $o.PSObject.Properties['lastGoodUtc'] -and $o.lastGoodUtc -is [datetime]) { $good = ([datetime]$o.lastGoodUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+        } catch { $good = $null }
+    }
+    if ($Ok) { $good = $u }
+    ([ordered]@{ lastGoodUtc = $good; lastTriedUtc = $u; result = $(if ($Ok) { 'ok' } else { 'failed' }) } | ConvertTo-Json -Compress)
+}
+function Save-SIConfigBackupState {
+    <# Records ONE try through -Invoke (the Pro database seam). NEVER throws: $true = recorded, $false = no seam / the write failed
+       (the backup itself is never failed by its record). #>
+    param([scriptblock]$Invoke, [bool]$Ok, [datetime]$NowUtc = [datetime]::UtcNow, [string]$By = 'caj-si-config-backup')
+    if (-not $Invoke) { return $false }
+    try {
+        $old = ''
+        try {
+            $rows = @(& $Invoke (Get-SIConfigBackupStateReadSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+            if ($rows.Count) { $v = Get-SIConfigRowValue $rows[0] 'Value'; if ($null -ne $v) { $old = [string]$v } }
+        } catch { $old = '' }
+        $null = & $Invoke (Get-SIConfigBackupStateWriteSql) ([ordered]@{ Value = (Get-SIConfigBackupStateNext -Old $old -Ok $Ok -NowUtc $NowUtc); By = $By }) 'nonquery'
+        $true
+    } catch { $false }
+}
 function Get-SIConfigJournalPruneSql { "IF OBJECT_ID(N'cfg.ConfigJournalRetentionApply') IS NULL SELECT -1 AS N; ELSE EXEC cfg.ConfigJournalRetentionApply @Days = @Days, @Batch = @Batch;" }
 
 function Invoke-SIConfigBackup {
@@ -258,7 +309,9 @@ function Invoke-SIConfigBackup {
         [Parameter(Mandatory)][scriptblock]$Invoke,
         [ValidateSet('scheduled', 'manual')][string]$Trigger = 'scheduled',
         [string]$Actor, [string]$CorrelationId, [string]$ProductVersion, [string]$Note,
-        $RetentionDays, $JournalRetentionDays, [switch]$NoPrune, [scriptblock]$Log
+        $RetentionDays, $JournalRetentionDays, [switch]$NoPrune, [scriptblock]$Log,
+        # 3.1.107: leave the backup's own record (cfg.InstallState 'ConfigBackupState', Save-SIConfigBackupState) untouched
+        [switch]$NoStateRecord
     )
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Host ('[{0}] {1}' -f $level, $msg) } }
     if (-not $CorrelationId) { $CorrelationId = [guid]::NewGuid().ToString('N') }
@@ -279,8 +332,11 @@ function Invoke-SIConfigBackup {
     } catch {
         $res.Problem = $_.Exception.Message
         & $audit 'config.backup.take' 'error' $res.Problem ([ordered]@{ trigger = $Trigger })
+        # 3.1.107 (HEARTBEAT-FIELDS v17 Backup): the try is recorded where the heartbeat reads it (never fails the backup)
+        if (-not $NoStateRecord) { $null = Save-SIConfigBackupState -Invoke $Invoke -Ok $false }
         throw
     }
+    if (-not $NoStateRecord) { $null = Save-SIConfigBackupState -Invoke $Invoke -Ok $true }
     if ($NoPrune) { return [pscustomobject]$res }
     $ret = Resolve-SIConfigBackupRetentionDays -Value $RetentionDays
     if ($ret.Problem) { & $Log 'WARN' ('backup    : ' + $ret.Problem) }

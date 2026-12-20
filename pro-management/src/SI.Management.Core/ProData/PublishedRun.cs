@@ -72,21 +72,26 @@ IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL
 IF OBJECT_ID(N'sidata.PublishedRun') IS NULL OR OBJECT_ID(N'sidata.vPublishedCollection') IS NULL
     SELECT TOP (0) CAST(NULL AS nvarchar(16)) AS Name, CAST(NULL AS datetime2(3)) AS ShownTime, CAST(NULL AS datetime2(0)) AS At,
            CONVERT(bit, 0) AS [Partial], CAST(NULL AS nvarchar(400)) AS Note, CONVERT(bit, 0) AS Running, CAST(NULL AS datetime2(3)) AS CiFindingsTime,
-           CAST(NULL AS datetime2(0)) AS ShownCompletedTime, CAST(NULL AS nvarchar(64)) AS FlowRunId, CAST(NULL AS nvarchar(64)) AS RunningId;
+           CAST(NULL AS datetime2(0)) AS ShownCompletedTime, CAST(NULL AS nvarchar(64)) AS FlowRunId, CAST(NULL AS nvarchar(64)) AS RunningId,
+           CONVERT(bit, 0) AS CopiesBehind;
 ELSE
     SELECT x.Name, (SELECT TOP (1) pc.CollectionTime FROM sidata.vPublishedCollection AS pc WHERE pc.Kind = N'Detailed') AS ShownTime,
            x.PublishedAt AS At, x.[Partial], x.Note, @running AS Running, x.CiFindingsTime,
            -- #1396: when the shown collection became Complete (its own LoadedAt -- a later republish of it never resets it)
            (SELECT TOP (1) pc.LoadedAt FROM sidata.vPublishedCollection AS pc WHERE pc.Kind = N'Detailed') AS ShownCompletedTime,
-           x.FlowRunId, @runningId AS RunningId
-    FROM (SELECT pr.Name, pr.PublishedAt, pr.[Partial], pr.Note, pr.CiFindingsTime, pr.FlowRunId
+           x.FlowRunId, @runningId AS RunningId, x.CopiesBehind
+    FROM (SELECT pr.Name, pr.PublishedAt, pr.[Partial], pr.Note, pr.CiFindingsTime, pr.FlowRunId, pr.CopiesBehind
           -- review S2: as of when the findings per CI are, when they are NOT the published run's -- the STORED column
           -- sidata.PublishedRun.CiFindingTime. A database the update has not given the column yet answers NULL instead of
           -- failing: the unqualified CiFindingTime binds to the table's column when it exists, else to the outer NULL default.
-          FROM (SELECT CAST(NULL AS datetime2(3)) AS CiFindingTime) AS dflt
-          CROSS APPLY (SELECT p.Name, p.PublishedAt, p.[Partial], p.Note, CONVERT(nvarchar(64), p.FlowRunId) AS FlowRunId, CiFindingTime AS CiFindingsTime FROM sidata.PublishedRun AS p) AS pr
+          -- #1741: CopiesBehind = the copies the CI and asset pages read are older than the run shown (CopiedAt < PublishedAt;
+          -- NULL = never filled: those pages read the sources, nothing to say) -- the same binding for CopiedAt.
+          FROM (SELECT CAST(NULL AS datetime2(3)) AS CiFindingTime, CAST(NULL AS datetime2(0)) AS CopiedAt) AS dflt
+          CROSS APPLY (SELECT p.Name, p.PublishedAt, p.[Partial], p.Note, CONVERT(nvarchar(64), p.FlowRunId) AS FlowRunId, CiFindingTime AS CiFindingsTime,
+                              CONVERT(bit, CASE WHEN CopiedAt IS NOT NULL AND CopiedAt < p.PublishedAt THEN 1 ELSE 0 END) AS CopiesBehind
+                       FROM sidata.PublishedRun AS p) AS pr
           UNION ALL
-          SELECT N'none', NULL, CONVERT(bit, 0), NULL, NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p2 WHERE p2.Name = N'current')) AS x;
+          SELECT N'none', NULL, CONVERT(bit, 0), NULL, NULL, NULL, CONVERT(bit, 0) WHERE NOT EXISTS (SELECT 1 FROM sidata.PublishedRun AS p2 WHERE p2.Name = N'current')) AS x;
 """;
 }
 
@@ -101,7 +106,8 @@ public sealed record PublishedRunState(
     DateTime? CiFindingsTime = null,  // review S2: the findings per CI are NOT the shown run's -- they are as of this time (UTC)
     DateTime? ShownCompletedTime = null,  // #1396: when the shown collection became Complete (UTC; null = not known: its collection time counts)
     bool ShownRunFinishing = false,       // #1650: the shown data is the run going now (shown when its data sync finished): its last steps still run
-    bool ShownRunIncomplete = false)      // #1650: the newest run that did not publish IS the shown one: its data is shown, its last steps did not complete
+    bool ShownRunIncomplete = false,      // #1650: the newest run that did not publish IS the shown one: its data is shown, its last steps did not complete
+    bool CiCopiesUpdating = false)        // #1741: the copies the CI and asset pages read are older than the run shown (CopiedAt < PublishedAt): being written
 {
     public static readonly PublishedRunState None = new(null, null, false, null, "", false);
 
@@ -132,6 +138,7 @@ public sealed record PublishedRunState(
         }
         var finishing = running && shownRun.Length > 0 && string.Equals(S(rows[0], "RunningId"), shownRun, StringComparison.Ordinal);
         return new PublishedRunState(T(rows[0], "ShownTime"), published, running, refusedAt, why, cur is not null && B(cur, "Partial"),
-                                     cur is null ? null : T(cur, "CiFindingsTime"), T(rows[0], "ShownCompletedTime"), finishing, incomplete);
+                                     cur is null ? null : T(cur, "CiFindingsTime"), T(rows[0], "ShownCompletedTime"), finishing, incomplete,
+                                     cur is not null && B(cur, "CopiesBehind"));
     }
 }

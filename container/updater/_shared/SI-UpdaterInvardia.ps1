@@ -256,6 +256,30 @@ function Test-SIUpdaterSignedRollbackMark {
     (($p -is [bool]) -and $p)
 }
 
+function Test-SIUpdaterSecurityPass {
+    <#
+        PURE. #1722 (framework UPDATE-1.6 (g); owner decision 6d1ec645-6afb-f111-98e5-000d3abb1c90, 2026-12-19: "Yes, security releases
+        install anyway"). With updates switched off, may the VERIFIED code result -Result go on? The updater checks this itself, on the
+        signed bytes, whatever Invardia served:
+          * the signed manifest says lane "security" (exactly; Get-SIInvardiaManifestLane)                  -> Pass, Kind 'security';
+          * the signed manifest carries "rollback": true (Test-SIUpdaterSignedRollbackMark) AND the install runs the version it took
+            as a security release (-SecurityVersion, the state's code.securityVersion), or an image patch of it (the same x.y.z)
+                                                                                                          -> Pass, Kind 'rollback';
+          * anything else (no mark, a rollback while it runs a version it did not take as a security release) -> no Pass.
+        Holds (a manual step, a minimum version, a customer's block) are decided after this, as always. Returns @{ Pass; Kind; Why }.
+    #>
+    param([AllowNull()]$Result, [AllowEmptyString()][AllowNull()][string]$Running = '', [AllowEmptyString()][AllowNull()][string]$SecurityVersion = '')
+    $no = { param($w) [pscustomobject]@{ Pass = $false; Kind = ''; Why = $w } }
+    if ($null -eq $Result -or -not $Result.PSObject.Properties['Manifest'] -or $null -eq $Result.Manifest) { return (& $no 'no signed manifest') }
+    if ((Get-SIInvardiaManifestLane $Result.Manifest) -ceq 'security') { return [pscustomobject]@{ Pass = $true; Kind = 'security'; Why = ('{0} is a security release (its signed manifest says so)' -f $Result.Version) } }
+    if (-not (Test-SIUpdaterSignedRollbackMark -Manifest $Result.Manifest)) { return (& $no ('{0} is a feature release' -f $Result.Version)) }
+    $sec = "$SecurityVersion".Trim(); $runCode = Get-SIInvardiaCodeOf $Running
+    if ($sec -and $runCode -and $runCode -eq (Get-SIInvardiaCodeOf $sec)) {
+        return [pscustomobject]@{ Pass = $true; Kind = 'rollback'; Why = ('{0} is the signed rollback from the security release {1} this install took' -f $Result.Version, $sec) }
+    }
+    & $no ('{0} is a rollback, and this install does not run a version it took as a security release{1}' -f $Result.Version, $(if ($Running) { " (it runs $Running)" } else { '' }))
+}
+
 function Get-SIUpdaterUnknownHoldCount {
     <# PURE. #1677: the number of this version-unknown hold in a row -- the count in the run before's hold ('HELD (check N in a
        row): ...') plus one; 1 when the run before held for anything else or not at all. #>
@@ -410,9 +434,14 @@ function Invoke-SIUpdaterFromInvardia {
     # #427: every failure of this run is recorded for Invardia's uplink (SI-UpdaterTelemetry.ps1; absent = nothing recorded)
     $fail = { param($step, $text) if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step $step -Text $text } }
     # #506: the run's stages to Invardia (SI-UpdaterRunTrack.ps1; absent = not tracked, never a failed update)
-    $track = { param($what, $a, $b) if (Get-Command -Name Invoke-SIUpdaterTrackHook -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterTrackHook -What $what -A $a -B $b -Seams $s -Store $Store -Env $Env -Deployed $Deployed -Ring $ringPick.Ring -BaseUrl $base } }
+    $track = { param($what, $a, $b) if (Get-Command -Name Invoke-SIUpdaterTrackHook -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterTrackHook -What $what -A $a -B $b -Seams $s -Store $Store -Env $Env -Deployed $Deployed -Ring $ringPick.Ring -BaseUrl $base -KeptRun ([string]$state.code['trackRun']) -KeepRun $keepTrack } }
     $stateJson = $null; try { $stateJson = & $s.ReadSecret 'SI-Update-State' } catch { Write-UpdLog ("updates from Invardia: the update state could not be read ({0}) -- starting from none" -f $_.Exception.Message) }
     $state = ConvertFrom-SIInvardiaUpdateState -Json $stateJson
+    # #1743 (3): the tracked update run's id is kept in THIS state (code.trackRun) -- written at once, also by the run's end after this
+    # function returned (Stop-SIUpdateTrack in Start-SIUpdater.ps1): the closure holds the same state object every later save writes
+    $keepTrack = $null
+    $wsTrack = $s['WriteSecret']; $toJsonTrack = Get-Command -Name ConvertTo-SIInvardiaUpdateStateJson -CommandType Function -ErrorAction SilentlyContinue
+    if ($wsTrack -and $toJsonTrack -and $state.code.Contains('trackRun')) { $keepTrack = { param($Value) $state.code['trackRun'] = "$Value"; $null = & $wsTrack 'SI-Update-State' (& $toJsonTrack -State $state) }.GetNewClosure() }
 
     # ---- THE MANIFEST ADDRESS (PRO-COMMUNITY-SAME): the only thing that differs between the editions. The licence decides
     # (an installed licence = the install route); without one, the install's recorded edition (the resource group's tag, else
@@ -635,6 +664,17 @@ function Invoke-SIUpdaterFromInvardia {
         # resolved above only on the fallbacks. A refused / malformed / 429 answer: nothing ring-dependent this run. The head is
         # asked with the real HTTP client, or a test's HeadHttp seam -- a test that stubs only the manifest (Http) is not asked. ----
         $ringStop = $null
+        # #1722 (framework UPDATE-1.6 (g)): updates switched off -- every update call says so (featureUpdatesOff: true) with the version
+        # this install runs. Not readable = no call at all: said in one line, nothing installed (never a call without the field)
+        $offRunning = if ($SecurityOnly) { ConvertTo-SIInvardiaRunningVersion "$Deployed" } else { '' }
+        if ($SecurityOnly -and -not $offRunning -and $Blocked -notcontains 'engine-image') {   # (a customer's block is said below, as ever)
+            $line = 'updates are switched off on this install and the version it runs could not be read{0} -- Invardia is not asked for a security release, and nothing is installed; the next run reads it again' -f $(if ("$Deployed".Trim()) { " ('$("$Deployed".Trim())')" } else { '' })
+            if ($imgCheck) { & $icIdle ('image check: ' + $line); return 0 }
+            Write-UpdLog $line
+            $state.code.lastAction = 'off'; $state.code.lastReason = $line; $state.lastError = "code: $line"; & $save
+            return 0
+        }
+        $headNothing = $false
         # the anonymous Community route never asks Invardia's record: no source is reported ('' -- as PIM records for a run
         # that never asked; Update.ringSource is then left out of the heartbeat)
         $global:SI_UpdaterRingSource = ''
@@ -644,8 +684,11 @@ function Invoke-SIUpdaterFromInvardia {
             if ($headSeams) {
                 # every scheduled check asks /head (UPDATE-RETRY-AFTER-1: no stored wait may skip or delay the nightly run, the
                 # wake-up after a pipeline run or an Update now)
-                $ra = Resolve-SIInvardiaRingAuthority -Seams $headSeams -HeadUri (Get-SIInvardiaHeadUri -ManifestUri $ep.ManifestUri) -KeyHeader $ep.KeyHeader -InstallId $installId -OwnRing $ringPick.Ring
+                $offArg = @{}; if ($SecurityOnly) { $offArg = @{ FeatureUpdatesOff = $true; RunningVersion = $offRunning } }
+                $ra = Resolve-SIInvardiaRingAuthority -Seams $headSeams -HeadUri (Get-SIInvardiaHeadUri -ManifestUri $ep.ManifestUri) -KeyHeader $ep.KeyHeader -InstallId $installId -OwnRing $ringPick.Ring @offArg
                 Write-UpdLog $ra.Line
+                # #1722: updates off and Invardia's head names no version = no security release waits: no manifest is pulled
+                if ($SecurityOnly -and $ra.PSObject.Properties['NothingToInstall'] -and $ra.NothingToInstall) { $headNothing = $true }
                 if ($ra.Refused -or $ra.Malformed -or $ra.Busy) {
                     $ringStop = $ra
                     $ringPick = [pscustomobject]@{ Ring = $null; Source = ''; Reason = $ra.Line }
@@ -656,7 +699,7 @@ function Invoke-SIUpdaterFromInvardia {
                     try { if ($null -ne $state.code.lastRing -and "$($state.code.lastRing)".Trim() -match '^[0-3]$') { $global:SI_UpdaterResolvedRing = [int]"$($state.code.lastRing)".Trim() } } catch { $global:SI_UpdaterResolvedRing = $null }
                     # said ONCE in the run record, as the manifest step (the agreed FailedStep list); a 429 / 503 is a retry --
                     # never the update's error; the 15-minute image check says nothing (the nightly run reports it)
-                    if (-not $ra.Busy -and -not $imgCheck) { & $fail 'manifest' ([string]$ra.Line) }
+                    if (-not $ra.Busy -and -not $imgCheck -and -not ($ra.PSObject.Properties['NotAsked'] -and $ra.NotAsked)) { & $fail 'manifest' ([string]$ra.Line) }
                 } else {
                     $ringPick = [pscustomobject]@{ Ring = $ra.Ring; Source = $(if ($ra.RingSource -eq 'record') { 'record' } else { $ringPick.Source }); Reason = $ra.Line }
                     $global:SI_UpdaterRingSource = [string]$ra.RingSource
@@ -690,10 +733,10 @@ function Invoke-SIUpdaterFromInvardia {
                      else {
                          $cb = Get-SIUpdaterCommunityBase -Override (& $get 'SI_UPDATER_COMMUNITY_BASE_URL')
                          if ($cb.Note) { Write-UpdLog $cb.Note }
-                         Request-SIUpdaterCommunityCode -Ring ([int]$ringPick.Ring) -AppliedSequence $askSeq -RunningVersion "$Deployed" -AcceptManualStepSequence $accept[$kind] -BaseUrl $cb.Base -Seams $s
+                         Request-SIUpdaterCommunityCode -Ring ([int]$ringPick.Ring) -AppliedSequence $askSeq -RunningVersion "$Deployed" -AcceptManualStepSequence $accept[$kind] -BaseUrl $cb.Base -Seams $s -FeatureUpdatesOff:$SecurityOnly
                      }
                  } else {
-                     Request-SIInvardiaManifest -Kind $kind -Seams $s -BaseUrl $base -AppliedSequence $askSeq -AcceptManualStepSequence $accept[$kind] `
+                     Request-SIInvardiaManifest -Kind $kind -Seams $s -BaseUrl $base -AppliedSequence $askSeq -AcceptManualStepSequence $accept[$kind] -FeatureUpdatesOff:$SecurityOnly `
                          -ManifestUri $ep.ManifestUri -KeyHeader $ep.KeyHeader -RunningVersion $(if ($kind -eq 'code') { "$Deployed" } else { '' }) `
                          -Ring $(if ($null -ne $ringPick.Ring) { $ringPick.Ring } else { (& $get 'SI_UPDATER_RING') }) `
                          -AppliedWave $(if ($k.Contains('appliedWave')) { [string]$k.appliedWave } else { '' }) -AppliedVersion ([string]$k.appliedVersion) -InstallId $installId
@@ -752,17 +795,25 @@ function Invoke-SIUpdaterFromInvardia {
         else {
             # #1677: the hold of the run before (cleared by the check below), for the count of version-unknown holds in a row
             $prevCodeHold = [string]$state.code.hold
-            $code = & $ask 'code'
+            if ($headNothing) {
+                # #1722: updates off and Invardia's head answered version null -- no security release waits; the manifest is not pulled
+                $code = New-SIInvardiaManifestResult -Kind 'code' -Action 'none' -StatusCode 204 -Reason ('no security release from Invardia for this install (it runs {0}) -- nothing to install' -f $offRunning)
+                Set-SIInvardiaUpdateCheck -State $state -Result $code -NowUtc $now
+                Write-UpdLog ('code manifest: not pulled -- {0}' -f $code.Reason)
+            } else { $code = & $ask 'code' }
         }
-        # #1722: updates are switched off -- a feature release (no lane in the signed manifest, or another one) stops here:
-        # nothing downloaded. A security release goes on, with every hold, the run gate and the rollback as ever
-        if ($SecurityOnly -and ("$($code.Lane)" -cne 'security' -or $code.Action -notin @('update', 'current', 'hold'))) {
+        # #1722 (framework UPDATE-1.6 (g)): updates are switched off -- the updater checks the SIGNED bytes itself: only a manifest with
+        # lane "security", or a signed rollback while this install runs the version it took as a security release (or an image patch
+        # of it), goes on (Test-SIUpdaterSecurityPass). A feature release stops here: nothing downloaded. What goes on meets every
+        # hold, the run gate and the rollback rules as ever
+        $secPass = if ($SecurityOnly -and $code) { Test-SIUpdaterSecurityPass -Result $code -Running "$Deployed" -SecurityVersion ([string]$state.code.securityVersion) } else { $null }
+        if ($SecurityOnly -and (-not $secPass -or -not $secPass.Pass -or $code.Action -notin @('update', 'current', 'hold'))) {
             $read = [bool]($code -and "$($code.Action)" -in @('update', 'current', 'hold', 'none'))
             $line = 'updates are switched off on this install -- {0}' -f $(
                 if (-not $code) { 'Invardia was not asked' }
                 elseif (-not $read) { 'whether a security release waits could NOT be checked: {0}' -f "$($code.Reason)".Trim() }
-                elseif ("$($code.Action)" -in @('update', 'hold') -and "$($code.Version)".Trim()) { '{0} is a feature release and is not installed (only a security release is)' -f $code.Version }
-                else { 'no security release waits' })
+                elseif ("$($code.Action)" -in @('update', 'hold') -and "$($code.Version)".Trim()) { '{0} -- it is not installed (only a security release from Invardia is)' -f $secPass.Why }
+                else { 'no security release from Invardia waits for it (it runs {0}); nothing to install' -f $offRunning })
             if ($imgCheck) { & $icIdle ('image check: ' + $line); return 0 }
             Write-UpdLog $line
             if ($read) {
@@ -839,7 +890,8 @@ function Invoke-SIUpdaterFromInvardia {
                 Write-UpdLog ("code REFUSED: {0} -- nothing was changed" -f $dec.Reason)
                 if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step 'manifest' -Text ([string]$dec.Reason) -Code ([string]$dec.Code) }
             } else { Write-UpdLog ("code: {0}" -f $dec.Reason) }
-            & $track 'open' $code $dec
+            # #1745: the 15-minute image check opens a tracked run only once it acts (an image-only release of what runs, below)
+            if (-not $imgCheck) { & $track 'open' $code $dec }
             if ($SecurityOnly) {
                 # #1722: nothing to install (it runs already, or it is held): the state says so and the run ends -- none of the steps of
                 # a normal update. The second pass of a security release that was just installed finishes its steps
@@ -848,7 +900,7 @@ function Invoke-SIUpdaterFromInvardia {
                     & $save; return 0
                 }
                 $global:SI_UpdaterSecurityRelease = $true
-                if ($dec.Act) { Write-UpdLog ('{0} is a security release: it is installed although updates are switched off on this install' -f $code.Version) }
+                if ($dec.Act) { Write-UpdLog $(if ($secPass -and $secPass.Kind -eq 'rollback') { '{0}: it is installed although updates are switched off on this install' -f $secPass.Why } else { '{0} is a security release: it is installed although updates are switched off on this install' -f $code.Version }) }
             }
             # #1493 (live 2026-11-28: an update reported "failed" while the install's run was going): a pipeline run that is
             # going decides FIRST -- before the download and the check of the package, so nothing that can fail runs while the
@@ -898,6 +950,7 @@ function Invoke-SIUpdaterFromInvardia {
                 $imageOnly = [bool]($io -and $io.ImageOnly)
                 if ($io) { Write-UpdLog ("image-only: {0} -- {1}" -f $(if ($imageOnly) { 'yes, the short image-only update path' } else { 'no, the full update' }), $io.Why) }
                 if ($imgCheck -and -not $imageOnly) { Write-UpdLog ('image check: {0} is not an image-only release of what runs ({1}) -- not installed by this check; the nightly update installs it' -f $code.Version, $(if ($io) { $io.Why } else { 'not decided' })); return 0 }
+                if ($imgCheck) { & $track 'open' $code $dec }
                 # never roll under a manual deploy; a running pipeline run holds the update (owner 2026-10-23, the run gate
                 # below -- replaces the 2026-10-12 rule); a release that says it must be installed while no SI job runs at
                 # all still waits for them here (SI_UPDATER_WAIT_MINUTES is that wait) -- never an image-only one

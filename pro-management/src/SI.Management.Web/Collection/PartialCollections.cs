@@ -7,12 +7,17 @@ using SI.Management.Web.Data;
 namespace SI.Management.Web.Collection;
 
 /// One report of a collection that its run could not finish (sidata.CollectionReportCarry, written by the data sync): it
-/// shows its last complete result from <see cref="FromUtc"/> (null = no complete earlier result exists -- it shows only
-/// what this run found). Reason is the technical cause (support / Admin only, never in the customer line).
+/// shows its last complete result from <see cref="FromUtc"/> (null = no complete earlier result exists: #1746 it shows NO
+/// rows -- "not complete in this run", no result yet; a record from before #1746 with rows of this run showed only what this
+/// run found). Reason is the technical cause (support / Admin only, never in the customer line).
 public sealed record CarriedReport(string ReportName, DateTime? FromUtc, long CarriedRows, long ThisRunRows, string? Reason)
 {
     /// The report as a person reads it ("Admin sign-ins to lower-tier devices"), never its template id.
     public string DisplayName => ReportNames.Display(ReportName);
+
+    /// #1746 (owner 2026-12-19: "when we excempt reports then run must be trusted"): not complete in this run and no complete
+    /// earlier result -- no rows of it are shown (no result yet).
+    public bool NoResult => FromUtc is null && ThisRunRows == 0;
 }
 
 /// A collection an Admin released although its Risk Analysis run was not shown complete: loaded once and MARKED PARTIAL
@@ -64,9 +69,10 @@ public sealed record PartialNotice(PartialMark Mark, IReadOnlyList<CarriedReport
     /// The one customer line (owner 2026-10-19), in words around the date -- the view renders the date in the viewer's own
     /// format. Every report from the same day: "1 report shows its last complete result from [date] (this run could not
     /// finish it): Admin sign-ins to lower-tier devices." (#1323, owner 2026-11-23: the words "last complete result from
-    /// [date]"). None with an earlier result: "1 report could not be finished in this run and shows only what it found:
-    /// ...". Mixed: Lead "2 reports could not be finished in this run:" and <see cref="Items"/> = true (each report then
-    /// says "last complete result from [date]", or "only what this run found").
+    /// [date]"). #1746 none with an earlier result: "1 report is not complete in this run and has no result yet: ..." (no
+    /// rows of it are shown). A record from before #1746 that kept this run's rows: "... shows only what it found: ...".
+    /// Mixed: Lead "2 reports are not complete in this run:" and <see cref="Items"/> = true (each report then says "last
+    /// complete result from [date]", "no result yet", or "only what this run found").
     /// </summary>
     public (string Lead, DateTime? Date, string Tail, bool Items) Line()
     {
@@ -76,9 +82,11 @@ public sealed record PartialNotice(PartialMark Mark, IReadOnlyList<CarriedReport
         var days = Reports.Select(r => r.FromUtc?.Date).Distinct().ToList();
         if (days.Count == 1 && Reports[0].FromUtc is { } from)
             return (count + (n == 1 ? " shows its" : " show their") + " last complete result from", from, "(this run could not finish " + (n == 1 ? "it" : "them") + "): " + names, false);
-        if (days.Count == 1)
+        if (days.Count == 1 && Reports.All(r => r.NoResult))
+            return (count + (n == 1 ? " is" : " are") + " not complete in this run and " + (n == 1 ? "has" : "have") + " no result yet: " + names, null, "", false);
+        if (days.Count == 1 && Reports.All(r => !r.NoResult))
             return (count + " could not be finished in this run and " + (n == 1 ? "shows" : "show") + " only what it found: " + names, null, "", false);
-        return (count + " could not be finished in this run:", null, "", true);
+        return (count + " are not complete in this run:", null, "", true);
     }
 }
 

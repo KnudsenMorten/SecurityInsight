@@ -61,10 +61,11 @@ BeforeAll {
     $script:SleepSb = { param($s) $script:Clock = $script:Clock.AddSeconds($s) }
     $script:Quiet = { param($l, $m) }
     function Invoke-Flow {
-        param($Definition, $Arm, $Previous, [scriptblock]$Save)
+        param($Definition, $Arm, $Previous, [scriptblock]$Save, [scriptblock]$Sleep)
         if (-not $Save) { $Save = { param($s) $script:Saved = (ConvertTo-SIJobFlowRunJson -State $s) } }
+        if (-not $Sleep) { $Sleep = $script:SleepSb }
         Invoke-SIJobFlow -Definition $Definition -Seams (New-SIJobFlowArmSeams -SubscriptionId 'sub' -ResourceGroup 'rg' -Arm $Arm) -Save $Save `
-            -Now $script:NowSb -Sleep $script:SleepSb -Log $script:Quiet -Map $script:Map -PollSeconds 60 -Previous $Previous
+            -Now $script:NowSb -Sleep $Sleep -Log $script:Quiet -Map $script:Map -PollSeconds 60 -Previous $Previous
     }
     function Get-Step { param($State, [string]$Job) @($State.Steps | Where-Object { $_.Job -eq $Job })[0] }
     # what a stored pipeline looked like before layout levels: the shipped order, every step one after the other, no 'defaults'
@@ -170,8 +171,10 @@ Describe 'the runner over the default layout' {
     It 'a crash while the group runs: the restart follows both running steps -- neither is started again' {
         $arm = New-FakeArm -Polls @{ azure = 4; endpoint = 4 }
         $d = New-SIDefaultJobFlow -Installed $script:Collect -Map $script:Map
-        $script:Crash = { param($s) $script:Saved = (ConvertTo-SIJobFlowRunJson -State $s); if ((Get-Step $s 'azure').State -eq 'Running' -and (Get-Step $s 'endpoint').State -eq 'Running') { throw 'container killed' } }
-        { Invoke-Flow -Definition $d -Arm $arm -Save $script:Crash } | Should -Throw '*container killed*'
+        # (3.1.107: a save that fails is tried again and then only said -- the crash is the runner going away while it waits)
+        $script:Saved = $null
+        $script:Crash = { param($sec) if ($script:Saved) { $sv = ConvertFrom-SIJobFlowRunJson -Json $script:Saved; if ((Get-Step $sv 'azure').State -eq 'Running' -and (Get-Step $sv 'endpoint').State -eq 'Running') { throw 'container killed' } }; $script:Clock = $script:Clock.AddSeconds($sec) }
+        { Invoke-Flow -Definition $d -Arm $arm -Sleep $script:Crash } | Should -Throw '*container killed*'
         $prev = ConvertFrom-SIJobFlowRunJson -Json $script:Saved
         (Get-Step $prev 'azure').State | Should -Be 'Running'; (Get-Step $prev 'endpoint').State | Should -Be 'Running'
         $script:Clock = $script:Clock.AddMinutes(30)

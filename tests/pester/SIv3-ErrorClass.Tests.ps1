@@ -29,7 +29,7 @@ Describe 'the closed list' {
     It 'is exactly the agreed list, in order, with unknown as the fallback' {
         @(Get-SIErrorClasses) | Should -Be @('graph-401', 'graph-403', 'defender-403', 'arm-403', 'kv-403', 'storage-403', 'sql-login', 'mi-unavailable',
             'throttled', 'platform-timeout', 'platform-5xx', 'kql-query-defect', 'table-missing', 'ingest-4xx', 'ingest-short-count', 'settings-error',
-            'config-missing', 'licence-invalid', 'ai-error', 'guard-refused', 'report-incomplete', 'out-of-memory', 'database-full', 'transient-sql', 'grant-missing', 'upstream-partial', 'column-not-ready', 'force-cancelled', 'step-unclassified', 'too-large', 'platform-evicted', 'unknown')
+            'config-missing', 'licence-invalid', 'ai-error', 'guard-refused', 'report-incomplete', 'out-of-memory', 'database-full', 'transient-sql', 'grant-missing', 'upstream-partial', 'column-not-ready', 'force-cancelled', 'step-unclassified', 'too-large', 'platform-evicted', 'job-time-limit', 'platform-quota', 'ended-unknown', 'unknown')
         Get-SIErrorClass -Message 'something nobody has seen before' | Should -Be 'unknown'
         Get-SIErrorClass -Message '' | Should -Be 'unknown'
         Get-SIErrorClass | Should -Be 'unknown'
@@ -306,5 +306,25 @@ Describe '3.1.97 the container''s "<engine> threw:" line is the step''s error li
     It 'counter-case: a WARNING line without "<engine> threw:" is still not an error line' {
         $lines = @('WARNING: the setting X is not set, the default is used', '[run-log] transcript published')
         (Get-SIErrorLines -Lines $lines -Max 1) | Should -BeExactly '[run-log] transcript published'
+    }
+}
+
+Describe '3.1.107 a line the log marks [OK], [INFO] or [SKIP] is never the error (a customer install 2026-12-19: the run report''s error was an [OK] line)' {
+    It 'an [OK] line that says "refused" is not taken as the error' {
+        $t = Get-SIErrorLines -Lines @('[OK] mail : the relay for a.example is refused', 'done')
+        $t | Should -Not -Match '\[OK\]'
+        $t | Should -BeExactly 'done'
+    }
+    It '[INFO] and [SKIP] lines with failed / denied words, also behind a time stamp, are not taken either' {
+        $t = Get-SIErrorLines -Lines @('2026-12-19 02:00:01 [INFO] 0 of 3 sources failed before; all good now', '[SKIP] ServiceNow: access denied is not checked here (not configured)', 'the run ended')
+        $t | Should -BeExactly 'the run ended'
+    }
+    It 'a real [ERROR] line later in the same log is still picked' {
+        $lines = @('[OK] mail : the relay for a.example is refused', 'step 2', '[ERROR] Login failed for user ''x''', 'the run stops')
+        (Get-SIErrorLines -Lines $lines -Max 1) | Should -BeExactly '[ERROR] Login failed for user ''x'''
+        (Get-SIErrorLines -Lines $lines) | Should -BeExactly ("[ERROR] Login failed for user 'x'`nthe run stops")
+    }
+    It 'counter-case: a log of nothing but marked lines still gives its last lines (never empty for a log with text)' {
+        Get-SIErrorLines -Lines @('[OK] a', '[INFO] b') | Should -BeExactly ("[OK] a`n[INFO] b")
     }
 }

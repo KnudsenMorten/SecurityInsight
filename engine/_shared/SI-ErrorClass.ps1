@@ -88,6 +88,15 @@ function Get-SIErrorClassesState {
     # the pipeline starts the step again once when that is safe. Catalogue code si-flow-1223, its item class platform-5xx (as
     # si-flow-1210, a container Azure never started: Invardia's transient list, never a fix request). Set by the pipeline's step report (Get-SIJobFlowStepFailure) or read from its own sentence (StepEvicted).
     'platform-evicted',
+    # #1743 (1), framework UPLINK-CAUSES (Invardia 2026-12-19, live): three run classes Invardia names for every product. SI's
+    # own classifier never returns them; they are the RUN RECORD's class on the wire (ConvertTo-SIUplinkRunClass) and the
+    # pipeline's stopped-run report (ended-unknown):
+    #   job-time-limit  a step's job ran until its job's own run limit (the pipeline's own sentence)
+    #   platform-quota  the Azure quota of the customer's own subscription is used up (QuotaExceeded, cores / regional quota)
+    #   ended-unknown   a run that ended without a reason from Azure (a step stopped from outside, nobody known to have stopped it)
+    'job-time-limit',
+    'platform-quota',
+    'ended-unknown',
     'unknown'
 ) }
     , $script:SIErrorClasses
@@ -112,6 +121,7 @@ function Get-SIErrorPlatformPrefixesState {
     @{ Pattern = 'Query cancelled on creation'; Class = 'platform-timeout' }
     @{ Pattern = 'ScalarEvaluator\.Evaluate failed'; Class = 'platform-timeout' }
     @{ Pattern = 'Errors occurred while resolving remote entities'; Class = 'platform-5xx' }
+    @{ Pattern = 'Query execution lacks memory resources|\(80DA0007\)'; Class = 'platform-5xx' }
 ) }
     , $script:SIErrorPlatformPrefixes
 }
@@ -185,7 +195,7 @@ function Test-SIOutOfMemoryText {
 # product defect: a class is put here only when its own definition above says the customer's configuration is the cause.
 function Get-SICustomerConfigClassesState {
     <# The value of $script:SICustomerConfigClasses, made on first use in the scope that reads it: a function loaded by an outer script and called from an engine's script finds it set (the lists never depend on the caller's scope). #>
-    if ($null -eq $script:SICustomerConfigClasses) { $script:SICustomerConfigClasses = @('graph-403', 'defender-403', 'arm-403', 'kv-403', 'storage-403', 'licence-invalid', 'config-missing', 'settings-error', 'grant-missing') }
+    if ($null -eq $script:SICustomerConfigClasses) { $script:SICustomerConfigClasses = @('graph-403', 'defender-403', 'arm-403', 'kv-403', 'storage-403', 'licence-invalid', 'config-missing', 'settings-error', 'grant-missing', 'job-time-limit', 'platform-quota') }
     , $script:SICustomerConfigClasses
 }
 $script:SICustomerConfigClasses = $null; $null = Get-SICustomerConfigClassesState
@@ -211,6 +221,33 @@ function Get-SIErrorFixKind {
     if ((Get-SINoFixClassesState) -contains $c) { return '' }
     if ((Get-SICustomerConfigClassesState) -contains $c) { return 'customer-config' }
     'product-defect'
+}
+
+# #1743 (1): the Azure quota of the customer's OWN subscription is used up -- Azure's words (ARM QuotaExceeded, the cores / regional
+# quota sentence, ACR's 'exceeds the quota'). Never the SQL database's size quota (database-full is decided before it).
+function Get-SIAzureQuotaRx { '(?i)\bQuotaExceeded\b|\bexceed(s|ing)?\b[^.;\n]{0,80}\bquota\b|\bquota\b[^.;\n]{0,60}\b(exceeded|reached|used up)\b|\bOperationNotAllowed\b[^.;\n]{0,120}\bquota\b' }
+
+function ConvertTo-SIUplinkRunClass {
+    <#
+        PURE. #1743 (1), framework UPLINK-CAUSES (Invardia 2026-12-19): the class a RUN RECORD carries to Invardia, as its closed
+        list names it -- SI's own classes stay as they are inside SI (the job sizing, the generic run codes and the pipeline read
+        them). -Text: the run's failure text (the step's own words), used only to tell the cases below apart; never sent here.
+          out-of-memory        -> too-large          too-large is ONLY Azure's "out of memory"
+          too-large            -> kql-query-defect   SI's read asked Log Analytics for more than one answer holds (si-la-1702 /
+                                                     1703): SecurityInsight's own query to fix, never Azure's out of memory
+          a run-limit sentence -> job-time-limit     the step's job ran until its job's own run limit
+          an Azure quota       -> platform-quota     the customer's own subscription quota (was 'unknown' until 3.1.106)
+          ''                   -> ''                 no class (a person's stop: no class, no ticket)
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$ErrorClass, [AllowEmptyString()][AllowNull()][string]$Text)
+    $c = "$ErrorClass".Trim().ToLowerInvariant()
+    if (-not $c) { return '' }
+    if ($c -eq 'out-of-memory') { return 'too-large' }
+    if ($c -eq 'too-large') { return 'kql-query-defect' }
+    $t = "$Text"
+    if ($c -in @('platform-timeout', 'unknown', 'step-unclassified') -and $t -match "(?i)\bran until its job's own run limit\b|\bwas stopped at its run limit\b") { return 'job-time-limit' }
+    if ($c -in @('unknown', 'platform-5xx', 'step-unclassified') -and $t -match (Get-SIAzureQuotaRx) -and -not (Test-SIDatabaseFullError $t)) { return 'platform-quota' }
+    $c
 }
 
 function Get-SIErrorService {
@@ -257,7 +294,10 @@ function Get-SIErrorLines {
     # transcript's own "PS>TerminatingError(...)" / ">> TerminatingError(...)" markers (written for an error the code
     # CAUGHT and went on after) and WARNING: lines count only when the log has no other error line. The LAST such line
     # is taken, from the start of its block (the error lines right before it), and the lines after it up to -Max.
-    $isErr = { param($s) $s -match $err -and $s -notmatch '(?i)^\s*(VERBOSE|DEBUG)\b|\b0 (failed|errors?)\b' }
+    # 3.1.107 (a customer install 2026-12-19: the run report's error was "[OK] mail : ... is refused"): a line the log itself
+    # marks [OK], [INFO] or [SKIP] (also behind a time stamp) is never an error line, and never the fallback's while other lines exist
+    $marked = '(?i)^\s*(?:[0-9][0-9:\-\./TZ,]*\s+){0,2}\[(OK|INFO|SKIP)\]'
+    $isErr = { param($s) $s -match $err -and $s -notmatch '(?i)^\s*(VERBOSE|DEBUG)\b|\b0 (failed|errors?)\b' -and $s -notmatch $marked }
     $isWeak = { param($s) $s -match '(?i)^\s*(PS>|>>\s*)TerminatingError\(|^\s*WARNING:' }
     $strong = -1; $weak = -1
     for ($i = 0; $i -lt $keep.Count; $i++) {
@@ -269,7 +309,12 @@ function Get-SIErrorLines {
         $wantWeak = ($strong -lt 0)
         while ($first -gt 0 -and (& $isErr $keep[$first - 1]) -and ($wantWeak -or -not (& $isWeak $keep[$first - 1]))) { $first-- }
     }
-    $pick = if ($first -ge 0) { @($keep.GetRange($first, [Math]::Min($Max, $keep.Count - $first))) } else { @($keep.GetRange([Math]::Max(0, $keep.Count - $Max), [Math]::Min($Max, $keep.Count))) }
+    $tail = $keep
+    if ($first -lt 0) {
+        $plain = @($keep | Where-Object { $_ -notmatch $marked })
+        if ($plain.Count) { $tail = New-Object System.Collections.Generic.List[string]; foreach ($p in $plain) { $tail.Add([string]$p) } }
+    }
+    $pick = if ($first -ge 0) { @($keep.GetRange($first, [Math]::Min($Max, $keep.Count - $first))) } else { @($tail.GetRange([Math]::Max(0, $tail.Count - $Max), [Math]::Min($Max, $tail.Count))) }
     $t = ($pick -join "`n")
     if ($t.Length -gt $MaxChars) { $t = $t.Substring(0, $MaxChars) }
     $t

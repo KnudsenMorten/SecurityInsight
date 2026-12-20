@@ -106,7 +106,7 @@ Describe 'si-la-1702: one asset has more rows than one answer of Log Analytics c
         @(Get-SIErrorClasses) | Should -Contain 'too-large'
         (@($script:Catalogue | Where-Object code -eq 'si-la-1702')[0]).causeClass | Should -Be 'too-large'
         $r = Send-Fault -Engine 'asset-datasync' -Text $script:Texts.OneAsset
-        $r.ErrorClass | Should -Be 'too-large'
+        $r.ErrorClass | Should -Be 'kql-query-defect' -Because '#1743 (1): on the wire too-large is only Azure''s out of memory; SI''s own read that asked too much is its query to fix'
         @($r.Reports | ForEach-Object Code) | Should -Not -Contain 'si-flow-1213'
     }
     It 'on the uplink: the code in front, also when the service''s own words for a failure on its side are in the text' {
@@ -135,7 +135,7 @@ Describe '3.1.83: the step-failure, run-generic and discovery codes in the catal
             'si-flow-1217' = @{ Class = 'too-large'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $true }
             'si-flow-1218' = @{ Class = 'too-large'; Who = 'support'; Pri = 'P1'; Ticket = $true; Action = 'support'; Generic = $true }
             'si-flow-1219' = @{ Class = 'customer-config'; Who = 'customer'; Pri = 'P2'; Ticket = $false; Action = 'customer'; Generic = $true }
-            'si-flow-1220' = @{ Class = 'too-large'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $false }
+            'si-flow-1220' = @{ Class = 'job-time-limit'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $false }
             'si-flow-1221' = @{ Class = 'missing-column'; Who = 'support'; Pri = 'P2'; Ticket = $true; Action = 'support'; Generic = $true }
             'si-mail-1105' = @{ Class = 'customer-config'; Who = 'customer'; Pri = 'P2'; Ticket = $false; Action = 'customer'; Generic = $false }
         }

@@ -13,6 +13,32 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.107 — Runs finish and are shown, and every report is true
+
+### Fixes
+- **fix: a run that is still writing the pages' data is no longer reported as failed**, and the daily mail and the
+  verification no longer wait for that writing. The writing itself is up to about five times faster while nobody uses the
+  web app; it still gives way to people and to SecurityInsight's own small jobs.
+- **fix: a run whose only shortfall is reports that could not be completed is shown as the trusted run.** Each such report
+  says plainly that it is not complete in this run and shows its last complete result where one exists; nothing of it is closed.
+- **fix: one refused database sign-in no longer stops a run.** The run's record is saved again, and a run that is picked up
+  again reads how each step really ended.
+- **fix: a report no longer runs out of memory because of the report before it,** and is tried once more when it does.
+  A Microsoft service that is short of memory is tried again and reported as such, never as a fault in the report.
+- **fix: two reports about missing CVEs no longer fail every night for a new customer whose Defender has no devices yet;**
+  they say that there is no data yet.
+- **fix: the update job no longer reports "changed outside SecurityInsight" right after its own update.**
+- **fix: every update is reported to Invardia to its end**, also when Invardia's server is slow, without storing any token.
+
+### Changed
+- **Security releases from Invardia install also where Pro updates from Invardia are switched off.** Feature and fix
+  releases still wait while the switch is off; a hold, a release that needs a manual step and a stopped update job always
+  win; Microsoft's security images install in any case.
+- **SecurityInsight's own alarm mails are checked again right before they are sent** and are not sent when no longer true.
+- **The heartbeat tells Invardia the age of the last settings backup and how many settings changed**, and a customer who
+  switches reports to Invardia off sends one last report, then nothing; the setting says so beside the switch.
+- **The numbers sent to Invardia include users that exist only in the local Active Directory and all Entra devices.**
+- **The Access page lists every support session that was opened**, with who asked, when, the level and the ticket.
 ## v3.1.106 — SecurityInsight reports what really happened, and counts devices right
 
 ### Fixes

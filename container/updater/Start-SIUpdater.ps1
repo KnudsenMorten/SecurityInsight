@@ -51,9 +51,14 @@
       [SI_UPDATER_ACCEPT_MANUAL_STEP], [SI_UPDATER_WAIT_MINUTES], [SI_UPDATER_SELF_UPDATE], [SI_UPDATER_INVARDIA_BASE_URL].
     THE CUSTOMER'S SWITCHES (owner decision 2026-10-05; engine/_shared/SI-ProAutomation.ps1), both ON by default:
       SI_LicenseRequest_Auto    (job: SI_LICENSE_REQUEST_AUTO)    the licence request step; off = Invardia is not asked.
-      SI_InvardiaUpdate_Enabled (job: SI_INVARDIA_UPDATE_ENABLED) the Invardia pull; off = no install key claim, no
-                                manifest, nothing applied -- the run says so and ends. (#1722: a SECURITY release passes
-                                the switch only once SI-ProAutomation.ps1 SecurityPassesSwitch is on; it is off.)
+      SI_InvardiaUpdate_Enabled (job: SI_INVARDIA_UPDATE_ENABLED) the Invardia pull; off = no install key claim, no template
+                                pack, no feature release -- but security releases from Invardia are installed also when this
+                                is off (#1722, framework UPDATE-1.6 (g), owner decision 6d1ec645: "Yes, security releases install
+                                anyway"; SI-ProAutomation.ps1 SecurityPassesSwitch). Every update call then carries
+                                featureUpdatesOff: true and runningVersion. A security release brings everything released
+                                before it, also features that were held back. A hold, a release that needs a manual step and a
+                                stopped updater always win. Microsoft's security images are not part of this switch: they
+                                install in any case. Rings 0 and 1 carry no security mark: an install there gets nothing.
       The Pro settings database (the Settings page) wins over the job's environment; a database that cannot be read
       skips both steps for that run.
 #>
@@ -2489,8 +2494,9 @@ function Invoke-SIUpdaterCore {
     # Pro updates from Invardia: off when the customer switched SI_InvardiaUpdate_Enabled off (it is ON by default).
     $updSwitch = if ($switches) { $switches['SI_InvardiaUpdate_Enabled'] } else { $null }
     if ($updSwitch) { Write-UpdLog ("Pro updates: {0}" -f $updSwitch.Text) }
-    # #1722 (framework UPDATE-1.6 (g)): switched off = NOTHING is installed -- unless the owner decided that a release whose SIGNED
-    # manifest says lane "security" passes the switch (Test-SIProSecurityPassesSwitch; off). A switch that could not be read: nothing
+    # #1722 (framework UPDATE-1.6 (g)): switched off = only a SECURITY release goes on -- the owner's decision 6d1ec645 ("Yes, security
+    # releases install anyway"; Test-SIProSecurityPassesSwitch, on): a release whose SIGNED manifest says lane "security", or the signed
+    # rollback from one this install took. A switch that could not be read: nothing
     $secOnly = [bool]($updSwitch -and -not $updSwitch.On)
     if ($secOnly -and ("$($updSwitch.Source)" -eq 'unreadable' -or -not (Test-SIProSecurityPassesSwitch))) { return 0 }
     if ($proSql -and $proDb -and -not $proStore) { throw "the Pro settings database could not be opened: $proStoreError" }

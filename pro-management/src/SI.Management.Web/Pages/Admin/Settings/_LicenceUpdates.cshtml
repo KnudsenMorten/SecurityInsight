@@ -78,7 +78,7 @@
     <h3>Updates</h3>
     @if (!Model.InvardiaUpdatesOn)
     {
-        <p class="notice warn" role="status" data-auto="off">Pro updates from Invardia are off -- the updater job does not check Invardia or apply anything, and this installation stays on its current version. Turn <a href="#s-SI_InvardiaUpdate_Enabled">Pro updates from Invardia</a> on again to receive updates.</p>
+        <p class="notice warn" role="status" data-auto="off">Pro updates from Invardia are off -- the updater job installs no feature release and no template pack. Security releases from Invardia are installed also when this is off; a security release brings everything released before it, also features that were held back. A hold, a release that needs a manual step and a stopped updater always win. Microsoft's security images are not part of this switch: they install in any case. On update ring 0 or 1 no release is marked as a security release, so nothing is installed there while this is off. Turn <a href="#s-SI_InvardiaUpdate_Enabled">Pro updates from Invardia</a> on again to receive every update.</p>
     }
     @if (Model.UpdatesError is not null)
     {

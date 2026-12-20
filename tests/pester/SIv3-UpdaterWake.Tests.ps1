@@ -1084,6 +1084,8 @@ Describe '(3) the setup: the condition, the read-back, the pin, the executions, 
     }
     It 'B-M2 / F2: the security codes go on the updater''s own run report; the customer''s telemetry opt-out wins (consent first)' {
         . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterTelemetry.ps1')
+        # a failure run: no run end or install left over from an earlier test (else the #1735 ok report goes out too)
+        $global:SI_UpdaterCompleted = $false; $global:SI_UpdaterApplied = ''; $global:SI_UpdaterStepsSeen = @()
         $global:SI_UpdaterFailures = [System.Collections.Generic.List[object]]::new()
         Add-SIUpdaterFailure -Step 'updater-wake' -Text 'SECURITY: x' -Code 'si-upd-0811'
         $sent = [System.Collections.Generic.List[string]]::new()
@@ -1853,5 +1855,101 @@ Describe 'F1 (live 3.1.98.1): SecurityInsight''s own roll moved the updater -- t
         $w.Jobs['caj-si-updater-wake'].properties.template.containers[0] | Add-Member -NotePropertyName command -NotePropertyValue @('pwsh', '-c', 'evil') -Force
         $w.Rows['UpdaterWakeImage'] = '{"release":"3.1.90|0000000000000000aa","tag":"v3.1.90-000000000000","image":"' + $old + '"}'
         (@((Invoke-WKConverge $w).Drift) -join ';') | Should -Match 'its image'
+    }
+}
+
+Describe '3.1.107 (fix request 5ee2ed0c): a receiver one roll behind on an image SecurityInsight itself had there is SI''s own step -- quiet, written, no si-upd-0812' {
+    BeforeAll {
+        function script:Set-WKReceiverImage($W, [string]$Image) {
+            $c0 = $W.Jobs['caj-si-updater-wake'].properties.template.containers[0]
+            $c0.image = $Image
+            $e = @($c0.env | Where-Object { $_.name -eq 'IU_IMAGE_DIGEST' })
+            if ($e.Count) { $e[0].value = ($Image -replace '^.*@', '') } else { $c0.env = @(@($c0.env) + [pscustomobject]@{ name = 'IU_IMAGE_DIGEST'; value = ($Image -replace '^.*@', '') }) }
+        }
+        # the install as the update found it: the previous release pinned (c), the last check found nothing ('same'), the receiver and
+        # the updater then on the images named here (the updater's own rows, cfg.UpdaterWakeState)
+        function script:New-WKRolled([string]$WakeAt = '', [string]$UpdaterAt = '', [string]$DriftState = 'same', [string]$Previous = '') {
+            $w = New-WKArm -Assignments (Get-WKReceiverGrants)
+            $null = Invoke-WKConverge $w
+            $w.Rows['UpdaterWakeImage'] = '{"release":"3.1.90|0000000000000000aa","tag":"v3.1.90-000000000000","image":"crsi.azurecr.io/si-updater@sha256:' + ('c' * 64) + '"' + $(if ($Previous) { ',"previous":"' + $Previous + '"' } else { '' }) + '}'
+            $x = [ordered]@{}; if ($WakeAt) { $x['wake@image'] = $WakeAt }; if ($UpdaterAt) { $x['updater@image'] = $UpdaterAt }
+            $w.Rows['UpdaterWakeExecutions'] = (ConvertTo-Json -Compress -InputObject $x)
+            $w.Rows['UpdaterWakeDrift'] = '{"state":"' + $DriftState + '","code":"si-upd-0812","items":[]}'
+            $w
+        }
+        function script:Get-WKSaid($R, [string]$Level) { (@($R.Lines | Where-Object { $_.Level -eq $Level } | ForEach-Object Text) -join "`n") }
+        $script:SharedOld = 'crsi.azurecr.io/si-updater@sha256:' + ('e' * 64)
+    }
+    It 'the receiver on the previous release''s image the shared image update put there (recorded at the last check): no drift, written, read back, one INFO line' {
+        $w = New-WKRolled -WakeAt $script:SharedOld -UpdaterAt $script:SharedOld
+        Set-WKReceiverImage $w $script:SharedOld
+        $r = Invoke-WKConverge $w
+        @($r.Drift) | Should -BeNullOrEmpty -Because 'SecurityInsight''s own roll is no change outside SecurityInsight'
+        $w.Jobs['caj-si-updater-wake'].properties.template.containers[0].image | Should -Be $script:Pinned
+        @($r.Lines | Where-Object { $_.Text -match 'follows the updater image of the release just applied' }).Count | Should -Be 1
+        (Get-WKSaid $r 'info') | Should -Match 'follows the updater image of the release just applied'
+        (Get-WKSaid $r 'warn') | Should -Not -Match 'differed from what SecurityInsight writes'
+        ($w.Rows['UpdaterWakeDrift'] | ConvertFrom-Json).state | Should -Be 'same'
+    }
+    It 'the receiver on the image the updater itself ran at the last check (it has moved since): no drift, written' {
+        $w = New-WKRolled -UpdaterAt $script:SharedOld
+        Set-WKReceiverImage $w $script:SharedOld
+        $r = Invoke-WKConverge $w
+        @($r.Drift) | Should -BeNullOrEmpty
+        $w.Jobs['caj-si-updater-wake'].properties.template.containers[0].image | Should -Be $script:Pinned
+    }
+    It 'the record moved by an earlier run that could not write the receiver keeps the pin it moved from (''previous''): no drift, written' {
+        $w = New-WKRolled
+        $old = 'crsi.azurecr.io/si-updater@sha256:' + ('c' * 64)
+        Set-WKReceiverImage $w $old
+        # an earlier run moved the record to this release but did not write the receiver
+        $w.Rows['UpdaterWakeImage'] = '{"release":"3.1.91|abcdef1234567890aa","tag":"v3.1.91-abcdef123456","image":"' + $script:Pinned + '","previous":"' + $old + '"}'
+        $r = Invoke-WKConverge $w
+        @($r.Drift) | Should -BeNullOrEmpty
+        $w.Jobs['caj-si-updater-wake'].properties.template.containers[0].image | Should -Be $script:Pinned
+    }
+    It 'the record of a release move carries the pin it moved from' {
+        $w = New-WKRolled
+        Set-WKReceiverImage $w ('crsi.azurecr.io/si-updater@sha256:' + ('c' * 64))
+        $null = Invoke-WKConverge $w
+        $rec = $w.Rows['UpdaterWakeImage'] | ConvertFrom-Json
+        $rec.image | Should -Be $script:Pinned
+        $rec.previous | Should -Be ('crsi.azurecr.io/si-updater@sha256:' + ('c' * 64))
+    }
+    It 'an image of ANOTHER registry or ANOTHER repository stays si-upd-0812, even when a record names it' {
+        foreach ($img in @(('evil.azurecr.io/si-updater@sha256:' + ('e' * 64)), ('crsi.azurecr.io/si-other@sha256:' + ('e' * 64)))) {
+            $w = New-WKRolled -WakeAt $img -UpdaterAt $img -Previous $img
+            Set-WKReceiverImage $w $img
+            $r = Invoke-WKConverge $w
+            (@($r.Drift) -join ';') | Should -Match 'its image' -Because "$img is no image SecurityInsight writes"
+            ($w.Rows['UpdaterWakeDrift'] | ConvertFrom-Json).state | Should -Be 'changed'
+            (Get-WKSaid $r 'info') | Should -Not -Match 'follows the updater image of the release just applied'
+        }
+    }
+    It 'an image SecurityInsight never had there stays si-upd-0812' {
+        $w = New-WKRolled -WakeAt $script:SharedOld
+        Set-WKReceiverImage $w ('crsi.azurecr.io/si-updater@sha256:' + ('9' * 64))
+        (@((Invoke-WKConverge $w).Drift) -join ';') | Should -Match 'its image'
+    }
+    It 'the last check that found a difference is no record of an own image: si-upd-0812 as today' {
+        $w = New-WKRolled -WakeAt $script:SharedOld -UpdaterAt $script:SharedOld -DriftState 'changed'
+        Set-WKReceiverImage $w $script:SharedOld
+        (@((Invoke-WKConverge $w).Drift) -join ';') | Should -Match 'its image'
+    }
+    It 'an own image with ANY other field changed (command, a variable, the identity) stays si-upd-0812, written back' {
+        $cases = @(
+            { param($c0, $j) $c0 | Add-Member -NotePropertyName command -NotePropertyValue @('pwsh', '-c', 'evil') -Force },
+            { param($c0, $j) $c0.env = @(@($c0.env) + [pscustomobject]@{ name = 'SI_UPDATER_EXTRA'; value = 'x' }) },
+            { param($c0, $j) $ua = [ordered]@{}; $ua["$($script:RgId)/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-other"] = [pscustomobject]@{ principalId = 'p'; clientId = 'c' }; $j.identity = [pscustomobject]@{ type = 'UserAssigned'; userAssignedIdentities = [pscustomobject]$ua } })
+        foreach ($k in $cases) {
+            $w = New-WKRolled -WakeAt $script:SharedOld -UpdaterAt $script:SharedOld
+            Set-WKReceiverImage $w $script:SharedOld
+            $j = $w.Jobs['caj-si-updater-wake']; & $k $j.properties.template.containers[0] $j
+            $r = Invoke-WKConverge $w
+            (@($r.Drift) -join ';') | Should -Match 'its image'
+            @($r.Drift).Count | Should -BeGreaterThan 1
+            ($w.Rows['UpdaterWakeDrift'] | ConvertFrom-Json).code | Should -Be 'si-upd-0812'
+            (Get-WKSaid $r 'warn') | Should -Match 'written back'
+        }
     }
 }

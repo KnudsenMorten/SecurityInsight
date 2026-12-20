@@ -1528,15 +1528,36 @@ function New-SIPipelineLockBeat {
         which the callers swallow. Live: the lock kept its 20:14:03Z heartbeat through 14+ minutes of statistics refresh and
         publish, and would have lapsed (15 minutes) under a runner still publishing. Here every value is a parameter of this
         function, so the closure always holds them. A failing beat is said ONCE per beat (-Log), never thrown.
+        #1741 (live 2026-12-19, three installs): the run's OWN record is beaten too (-RunStore / -RunState). The early publish
+        refreshes the copies the pages show inside the runner's step hook -- the poll loop, which beats cfg.FlowRun.HeartbeatUtc,
+        waits for it -- and after KilledRunMinutes (30) the heartbeat called a live run killed ("run failed" at Invardia).
+        With -RunStore (the run store: its Save, the one the poll loop beats with) and -RunState (the run record the runner
+        holds), every beat also sets the record's HeartbeatUtc and saves it -- ONLY while that record says Running / Starting
+        and has no end (a run that has ended is never beaten again). The same moments as the lock (only progress beats: a
+        refresh that dies stops beating, and the run is called killed 30 minutes after its last beat, as before); the same
+        never-throws rule (said ONCE, its own line). Answers whether the LOCK is still held, as before.
     #>
-    param([Parameter(Mandatory)]$Control, [Parameter(Mandatory)][string]$Holder, [string]$FlowRunId = '', [string]$What = '', [scriptblock]$Log)
-    $beatState = @{ Said = $false }
+    param([Parameter(Mandatory)]$Control, [Parameter(Mandatory)][string]$Holder, [string]$FlowRunId = '', [string]$What = '', [scriptblock]$Log,
+          $RunStore, $RunState)
+    $beatState = @{ Said = $false; RunSaid = $false }
     {
-        try { [bool]$Control.HeartbeatLock($Holder, $FlowRunId, $What) }
+        $held = $false
+        try { $held = [bool]$Control.HeartbeatLock($Holder, $FlowRunId, $What) }
         catch {
             if (-not $beatState.Said -and $Log) { $beatState.Said = $true; try { & $Log 'WARN' ('the install''s lock could not be renewed ({0}) -- the work goes on; the lock lapses 15 minutes after its last renewal' -f $_.Exception.Message) } catch { } }
-            $false
+            $held = $false
         }
+        if ($null -ne $RunStore -and $null -ne $RunState) {
+            try {
+                if ([string]$RunState.State -in @('Running', 'Starting') -and -not $RunState.EndedUtc) {
+                    $RunState.HeartbeatUtc = [datetime]::UtcNow
+                    $null = $RunStore.Save($RunState)
+                }
+            } catch {
+                if (-not $beatState.RunSaid -and $Log) { $beatState.RunSaid = $true; try { & $Log 'WARN' ('the run''s own record could not be beaten ({0}) -- the work goes on; the run is reported stopped 30 minutes after its last beat' -f $_.Exception.Message) } catch { } }
+            }
+        }
+        $held
     }.GetNewClosure()
 }
 

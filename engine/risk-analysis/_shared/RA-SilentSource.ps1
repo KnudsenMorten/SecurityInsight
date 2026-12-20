@@ -140,6 +140,38 @@ function Invoke-RASourceCounts {
     $out
 }
 
+# #1742 (live 2026-12-19, an install without Defender vulnerability management data): the reports whose rows come ONLY from
+# Defender vulnerability management. When every Defender vulnerability table such a report reads (DeviceTvm*) and DeviceInfo
+# counted 0 rows this run, Defender's advanced hunting answers its query with HTTP 500 (not with an empty result): the
+# slices were lost as a platform failure and the report was held as 'unreadable-slices' run after run (si-ra-0917). Such a
+# report has no data source here -- it finishes as "no data source" and its query is not sent.
+$script:RAVulnOnlyReports = @('Device_Missing_CVEs_Detailed', 'Device_Missing_CVEs_Summary')
+
+function Get-RANoVulnSourceWhy {
+    <#
+        PURE. #1742: why -Report finishes as "no data source" without sending its query, or '' (send it as usual).
+          -Map     report -> tables (Get-RASourceTableMap .Reports)
+          -Counts  this run's source counts (Invoke-RASourceCounts: Counts, Failed, Routes)
+        Only a report of $script:RAVulnOnlyReports; only when it reads at least one DeviceTvm* table and EVERY DeviceTvm*
+        table and DeviceInfo it reads was COUNTED this run (its route did not fail) with 0 rows. Anything not known = ''.
+        A table that had rows before and counts 0 now is still judged silent at the end of the run (Invoke-RASilentSourceCheck)
+        and holds the report there -- this only keeps a query that cannot answer from being sent.
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Report, [hashtable]$Map = @{}, $Counts)
+    if (-not $Report -or $script:RAVulnOnlyReports -notcontains $Report) { return '' }
+    if ($null -eq $Counts -or $null -eq $Map -or -not $Map.ContainsKey($Report)) { return '' }
+    $vuln = @(@($Map[$Report]) | Where-Object { [string]$_ -match '^DeviceTvm' -or [string]$_ -eq 'DeviceInfo' } | Sort-Object -Unique)
+    if (-not @($vuln | Where-Object { [string]$_ -match '^DeviceTvm' }).Count) { return '' }
+    $cnt = $Counts.Counts; $failed = $Counts.Failed; $routes = $Counts.Routes
+    if ($null -eq $cnt) { return '' }
+    foreach ($t in $vuln) {
+        if ($null -ne $failed -and $null -ne $routes -and $failed.ContainsKey([string]$routes[$t])) { return '' }
+        if (-not $cnt.ContainsKey($t)) { return '' }
+        if ([long]$cnt[$t] -ne 0) { return '' }
+    }
+    ('no data source: Defender vulnerability management has no data in this tenant -- {0} have no rows this run, so the query was not sent' -f ($vuln -join ', '))
+}
+
 function Format-RASourceCountLine {
     <# PURE. The run's one line about the counts: queries, tables, seconds per route, the silent tables. #>
     param($Counts)

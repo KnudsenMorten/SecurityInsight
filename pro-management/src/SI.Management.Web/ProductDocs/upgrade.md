@@ -19,7 +19,7 @@ asks every 15 minutes whether your ring has a newer security update of the base 
 once, without stopping a run that is going. A release that changes SecurityInsight's code is never applied by this
 check; it waits for the twice-daily update. Only an update marked urgent for your installation is different: the 15-minute
 check cancels the run that is going, installs the update, reads the new version back and starts a full run. An
-installation whose updates are switched off is not updated and says so.
+installation whose updates are switched off takes only a security release from Invardia and says so; Microsoft's security images reach it in any case.
 
 | | Community | Pro |
 |---|---|---|
@@ -70,7 +70,7 @@ through the signed procedure, and checks the rest for drift (a warning, never a 
 | See what the install runs and waits for | *Settings > Updates* in the web app: the last manifest per kind, the last check, anything on hold, the last problem and the components still in testing after a release. The header shows the update ring. |
 | Hold a release that needs a manual step | It is held by itself and shown. It is applied only after you accept it on the updater job (`SI_UPDATER_ACCEPT_MANUAL_STEP`). |
 | Review template changes first | A template pack that would change templates in force is staged and waits until an Admin releases it on *Template releases*, per detection method. Your own overrides are never changed. |
-| Stop updates (Pro) | Switch *Pro updates from Invardia* off (`SI_InvardiaUpdate_Enabled`). The updater then asks for nothing and applies nothing. |
+| Stop feature updates (Pro) | Switch *Pro updates from Invardia* off (`SI_InvardiaUpdate_Enabled`). The updater then installs no feature release and no template pack. Security releases from Invardia are installed also when this is off; a security release brings everything released before it, also features that were held back. A hold, a release that needs a manual step and a stopped updater always win. Microsoft's security images are not part of this switch: they install in any case. Only update rings 2 and 3 get releases marked as security releases, so an install on ring 0 or 1 gets nothing while this is off. |
 | Stop the automatic licence request (Pro) | Switch *Automatic licence request* off (`SI_LicenseRequest_Auto`). |
 | Choose how early you get releases | Your install's ring (*Settings > Update ring*, or `Set-SIInstallRing`). Community: ring 2 or 3. Most installs are on ring 3 (Broad). |
 | Update by hand instead | Available from SecurityInsight 3.0.2, for both editions: one published script that you run yourself. It reads the same signed manifest, makes the same checks and applies the same steps as the updater. You can then leave the updater job switched off. |

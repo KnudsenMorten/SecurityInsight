@@ -148,7 +148,7 @@ param(
     [Parameter()][string[]]$IdentityReaderScopes   = @(),        # default: the current subscription
     [Parameter()][switch]$GrantIdentityRoles,
     # ON PURPOSE ONLY (with -GrantIdentityRoles): the engine identity's "Container Apps Jobs Contributor" on the whole resource
-    # group given again at an install where it was taken off. A normal run never gives it back.
+    # group. A normal run -- a new install included (3.1.107, owner decision 3ef43d9b) -- never gives it.
     [Parameter()][switch]$RestoreEngineGroupJobRight,
     # #236: the asset-tagging job runs under its OWN user-assigned identity, never the collection identity above
     # (which stays read only). Created here when the job is deployed. Its write grants (Defender Machine.ReadWrite.All,
@@ -937,9 +937,10 @@ if ($authMode -ne 'Secret') {
     # #269: the daily job flow (caj-si-flow) runs as this identity and STARTS the other jobs -- the web app's grant on the
     # jobs' resource group, nothing wider. It starts jobs and reads their executions; the one thing it changes is the run
     # limit of a job that was stopped at that limit, so the step can be started again in the same run (self-healing).
-    # RIGHTS-1 7b (owner decision 3ef43d9b): only at a new install (the engine starts the jobs of another identity itself until
-    # the updater has proven their queues) -- never put back where Invardia took it off, unless -RestoreEngineGroupJobRight asks
-    # for it (setup\_shared\SI-EngineJobGrants.ps1 Get-SIEngineJobRgGrantDecision).
+    # RIGHTS-1 7b (owner decision 3ef43d9b; 3.1.107): NEVER on the resource group, a new install included -- the engine gets the
+    # same right PER JOB on its own jobs after they are made (below, Invoke-SIEngineJobGrants) and its Sender per wake queue from
+    # setup\Install-SIUpdaterJob.ps1 step 3c; only -RestoreEngineGroupJobRight gives the resource-group one on purpose
+    # (setup\_shared\SI-EngineJobGrants.ps1 Get-SIEngineJobRgGrantDecision).
     . (Join-Path $PSScriptRoot 'setup\_shared\SI-EngineJobGrants.ps1')
     $rgGive = $null
     if (@($Engines) -contains 'flow') {
@@ -1701,8 +1702,9 @@ if ($orch.Mode -eq 'flow' -and @($Engines) -contains 'flow') {
 
 # #1672 (owner decision 3ef43d9b, framework RIGHTS-1): the engine identity's "Container Apps Jobs Contributor" as ONE assignment
 # PER ENGINE-OWN JOB -- now, after every job is made (stable names, read back; setup\_shared\SI-EngineJobGrants.ps1). Never on
-# caj-si-updater, caj-si-support-query or a job that runs as another identity. The resource-group-wide grant above stays until
-# Invardia's Support app removes it once per install, after the per-job ones read back; SI never removes it.
+# caj-si-updater, caj-si-support-query or a job that runs as another identity. 3.1.107: this is the engine's ONLY job right at a
+# new install (no resource-group-wide grant above); an older install's resource-group one is removed by the updater, said as
+# si-upd-0821 while it is there.
 # Only with -GrantIdentityRoles and jobs that sign in with the managed identity. Never fails setup.
 if ($GrantIdentityRoles -and $authMode -eq 'ManagedIdentity') {
     try {

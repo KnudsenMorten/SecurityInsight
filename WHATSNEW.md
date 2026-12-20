@@ -1,5 +1,20 @@
 # What's new in SecurityInsight
 
+## 3.1.107 · 2026-12-20 · Feature update
+
+Runs finish and are shown, and every report is true.
+
+### New features
+
+- **Security releases install although updates are off** - A security release from Invardia is now installed also when Pro updates from Invardia are switched off. Feature and fix releases still wait until you switch updates on again.
+- **Support sessions on the Access page** - The Access page lists every support session that was opened, with who asked, when, the level and the ticket.
+
+### Fixes
+
+- **Runs are not called failed while they finish** - A run that is still preparing the pages is no longer reported as failed, and the last steps of a run no longer wait for it.
+- **Incomplete reports do not hold back a run** - A run whose only shortfall is reports that could not be completed is shown. Those reports say so plainly and close nothing.
+- **Steadier runs at large installations** - A short database sign-in problem no longer stops a run, and reports no longer run out of memory because of the report before them.
+
 ## 3.1.106 · 2026-12-19 · Fix-only
 
 SecurityInsight reports to Invardia what really happened, and the licence counts devices right.

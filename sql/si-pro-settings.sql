@@ -3593,8 +3593,16 @@ CREATE TABLE cfg.SupportChangeJournal (
     RowAfterJson NVARCHAR(4000) NULL,
     MailSent     BIT            NULL,
     Detail       NVARCHAR(400)  NULL,
-    DoneUtc      DATETIME2(0)   NULL
+    DoneUtc      DATETIME2(0)   NULL,
+    AppId        NVARCHAR(64)   NULL
 );
+
+-- 3.1.107 (framework SUPPORT-CHANGE-SIGNED-1 point 7): every journal row names the Invardia Support app (its appId) the signed
+-- request came through -- the app Invardia names for this install (cfg.SupportQueryInstall.SupportAppId, the updater's own row),
+-- else the app the customer consented to (cfg.SupportConsent.AppId). Written by the claim itself (cfg.SupportChangeClaim, the
+-- add-person claim), never by a caller. A journal made by an earlier version gets the column here; its older rows stay NULL.
+IF COL_LENGTH(N'cfg.SupportChangeJournal', N'AppId') IS NULL AND OBJECT_ID(N'cfg.SupportChangeJournal') IS NOT NULL
+ALTER TABLE cfg.SupportChangeJournal ADD AppId NVARCHAR(64) NULL;
 
 -- Owner decision a916bd92 (2026-12-16, "A) Yes: give the engine EXECUTE on that one procedure"; framework SUPPORT-CHANGE-SIGNED-1
 -- point 6 (d)): THE CLAIM OF A SIGNED SUPPORT-SESSION OPEN. The support grant job (the engine) records the open's request id and
@@ -3619,9 +3627,16 @@ BEGIN
        OR @RequestedBy IS NULL OR LEN(@RequestedBy) = 0 OR @Reason IS NULL OR LEN(@Reason) = 0
        OR @IssuedUtc IS NULL OR @ExpiresUtc IS NULL OR @ReceivedUtc IS NULL
         THROW 51963, N''the signed request is not complete -- nothing was written'', 1;
-    INSERT cfg.SupportChangeJournal (RequestId, Nonce, KeyId, Action, TargetJson, Ticket, RequestedBy, Reason, IssuedUtc, ExpiresUtc, ReceivedUtc, Outcome)
+    -- 3.1.107 (SUPPORT-CHANGE-SIGNED-1 point 7): the row names the Support app the request came through -- the app Invardia names
+    -- for this install (the updater''s own row), else the app the customer consented to; never a value from the caller. Both
+    -- tables are made by this same schema file; no OBJECT_ID() guard: run as the engine it would read NULL (the engine has no
+    -- right on them, so it cannot see them) -- the SELECTs themselves run by ownership chaining
+    DECLARE @AppId NVARCHAR(64) = NULL;
+    SELECT @AppId = NULLIF(LTRIM(RTRIM(SupportAppId)), N'''') FROM cfg.SupportQueryInstall WHERE Id = 1;
+    IF @AppId IS NULL SELECT @AppId = LOWER(CONVERT(NVARCHAR(64), AppId)) FROM cfg.SupportConsent WHERE Id = 1;
+    INSERT cfg.SupportChangeJournal (RequestId, Nonce, KeyId, Action, TargetJson, Ticket, RequestedBy, Reason, IssuedUtc, ExpiresUtc, ReceivedUtc, AppId, Outcome)
     VALUES (@RequestId, @Nonce, @KeyId, N''support-session'', N''{"op":"open","hours":'' + CONVERT(NVARCHAR(2), @Hours) + N''}'',
-            @Ticket, @RequestedBy, @Reason, @IssuedUtc, @ExpiresUtc, @ReceivedUtc, N''opened'');
+            @Ticket, @RequestedBy, @Reason, @IssuedUtc, @ExpiresUtc, @ReceivedUtc, @AppId, N''opened'');
 END');
 
 -- d9d532f5 (framework RIGHTS-1 7b, review 3.1.91 item 2): THE QUEUE START's own state -- the switch the engine reads

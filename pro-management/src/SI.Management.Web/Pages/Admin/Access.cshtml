@@ -164,4 +164,34 @@ else
             </div>
         }
     </section>
+
+    @* 3.1.107 (framework SUPPORT-CHANGE-SIGNED-1 point 7): every support session Invardia Support opened at this install *@
+    <section class="card" aria-labelledby="h-support-opens" data-support-opens>
+        <h2 id="h-support-opens">Support sessions opened by Invardia Support <span class="badge">@Fmt.Int(Model.SupportOpens.Count)</span></h2>
+        <p class="hint">Each time Invardia Support was given access to this install's databases: when, who at Invardia asked, how much access, until when, the ticket and the Invardia Support app it came through. Access ends by itself at the time shown. The newest 50 are listed.</p>
+        @if (!Model.SupportOpensRead) { <p class="notice warn" role="status" data-support-opens-unread>The support sessions could not be read just now. Try again in a minute.</p> }
+        else if (Model.SupportOpens.Count == 0) { <p class="hint" data-support-opens-none>Invardia Support has not opened a support session at this install.</p> }
+        else
+        {
+            <div class="table-wrap">
+                <table data-sortable>
+                    <thead><tr><th>Opened</th><th>Who asked</th><th>Access</th><th>Until</th><th>Ticket</th><th>Reason</th><th>Invardia Support app</th></tr></thead>
+                    <tbody>
+                        @foreach (var o in Model.SupportOpens)
+                        {
+                            <tr data-support-open="@o.RequestId">
+                                <td class="nowrap">@Fmt.Time(o.AtUtc)</td>
+                                <td class="wrap">@(string.IsNullOrEmpty(o.Who) ? "not recorded" : o.Who)</td>
+                                <td>@SI.Management.Web.Pages.Admin.AccessModel.SupportLevelText(o.Level)</td>
+                                <td class="nowrap">@Fmt.Time(o.UntilUtc)</td>
+                                <td>@(string.IsNullOrEmpty(o.Ticket) ? "none" : o.Ticket)</td>
+                                <td class="wrap">@o.Reason</td>
+                                <td class="nowrap" data-support-app>@(string.IsNullOrEmpty(o.AppId) ? "not recorded (an older version)" : o.AppId)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
 }

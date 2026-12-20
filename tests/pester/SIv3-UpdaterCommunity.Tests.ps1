@@ -84,7 +84,8 @@ BeforeAll {
                             if ($w.Status) { return [pscustomobject]@{ Status = [int]$w.Status; Body = '' } }
                             $c = $null; try { $c = $w.Channel | ConvertFrom-Json -ErrorAction Stop } catch { $c = $null }
                             if (-not $c -or -not $c.PSObject.Properties['rings']) { return [pscustomobject]@{ Status = 200; Body = [string]$w.Channel } }
-                            $ringNo = ($u -split '/')[-1]
+                            # (#1722: the query of a call with updates off -- ?featureUpdatesOff=true&runningVersion=... -- is not the ring)
+                            $ringNo = (([string]$u -split '\?')[0] -split '/')[-1]
                             $e = $c.rings.PSObject.Properties[$ringNo]
                             if (-not $e) { return [pscustomobject]@{ Status = 204; Body = '' } }
                             [pscustomobject]@{ Status = 200; Body = ($e.Value | ConvertTo-Json -Depth 6) } }.GetNewClosure()
@@ -283,8 +284,50 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
         $unsigned = New-Entry $script:Z301 '3.0.1' 3 10; $unsigned['lane'] = 'security'
         foreach ($e in (New-Entry $script:Z301 '3.0.1' 3 10), (New-Entry $script:Z301 '3.0.1' 3 10 -Extra @{ lane = 'Security' }), (New-Entry $script:Z301 '3.0.1' 3 10 -Extra @{ lane = $true }), $unsigned) {
             $w = New-World (New-Channel @{ 3 = $e }) @{ (Url '3.0.1') = $script:Z301 }
-            $r = Invoke-Run $w -SecurityOnly; $r.Log | Should -Match '3\.0\.1 is a feature release and is not installed'
+            $r = Invoke-Run $w -SecurityOnly; $r.Log | Should -Match '3\.0\.1 is a feature release -- it is not installed \(only a security release from Invardia is\)'
         }
+    }
+    It '#1722 (framework UPDATE-1.6 (g)) the Community call, switch off: GET .../community/<ring>?featureUpdatesOff=true&runningVersion=<v>; switch on: no query; no readable running version: no call, said, nothing installed' {
+        $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 10 -Extra @{ lane = 'security' }) }) @{ (Url '3.0.1') = $script:Z301 }
+        $null = Invoke-Run $w -SecurityOnly -Deployed '3.0.0'
+        $w.ChannelReads.Count | Should -Be 1
+        $w.ChannelReads[0] | Should -BeExactly 'https://invardia.com/api/updates/securityinsight/community/3?featureUpdatesOff=true&runningVersion=3.0.0'
+        # an image patch x.y.z.N is sent as it runs (Invardia counts it as x.y.z)
+        $w = New-World (New-Channel @{}) @{}
+        $null = Invoke-Run $w -SecurityOnly -Deployed '3.0.0.4'
+        $w.ChannelReads[0] | Should -Match '\?featureUpdatesOff=true&runningVersion=3\.0\.0\.4$'
+        # switch on: the fields are LEFT OUT (never false)
+        $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 10) }) @{ (Url '3.0.1') = $script:Z301 }
+        $null = Invoke-Run $w
+        $w.ChannelReads[0] | Should -BeExactly 'https://invardia.com/api/updates/securityinsight/community/3'
+        # no readable running version: no call at all, one line, nothing installed
+        $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 10 -Extra @{ lane = 'security' }) }) @{ (Url '3.0.1') = $script:Z301 }
+        $rollsBefore = $script:Rolls.Count; $r = Invoke-Run $w -SecurityOnly -Deployed ''
+        $w.ChannelReads.Count | Should -Be 0; $script:Rolls.Count | Should -Be $rollsBefore -Because 'nothing is installed (the runs above rolled)'; $r.Code | Should -Be 0
+        $r.Log | Should -Match 'the version it runs could not be read'
+        (Request-SIUpdaterCommunityCode -Ring 3 -RunningVersion 'unknown' -FeatureUpdatesOff -Seams $w.Seams).Action | Should -Be 'off'
+        $w.ChannelReads.Count | Should -Be 0
+    }
+    It '#1722: switch off and a 204 (no security release for this install) = nothing to install; the run ends well and says so' {
+        $w = New-World (New-Channel @{}) @{}
+        $r = Invoke-Run $w -SecurityOnly
+        $r.Code | Should -Be 0; $script:Rolls.Count | Should -Be 0
+        $r.Log | Should -Match 'no security release from Invardia'
+        $r.State.lastError | Should -BeNullOrEmpty
+    }
+    It '#1722: switch off, a signed rollback goes on only while the install runs the version it took as a security release' {
+        $old = '{"seq":10,"ver":"3.0.2","ring":3,"at":"2026-10-26T18:30:00Z"}'
+        $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 11 -Extra @{ rollback = $true }) }) @{ (Url '3.0.1') = $script:Z301 } -OldRow $old
+        $r = Invoke-Run $w -Deployed '3.0.2' -SecurityOnly
+        $script:Rolls.Count | Should -Be 0 -Because '3.0.2 was not taken as a security release here'
+        $r.Log | Should -Match 'does not run a version it took as a security release'
+        $st = ConvertFrom-SIInvardiaUpdateState -Json $null; $st.channel = 'community'; $st.source = 'community'
+        $st.code.appliedSequence = [long]10; $st.code.appliedVersion = '3.0.2'; $st.code.appliedRing = 3; $st.code.securityVersion = '3.0.2'
+        $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 11 -Extra @{ rollback = $true }) }) @{ (Url '3.0.1') = $script:Z301 }
+        $w.Vault['SI-Update-State'] = ConvertTo-SIInvardiaUpdateStateJson -State $st
+        $r = Invoke-Run $w -Deployed '3.0.2' -SecurityOnly
+        $script:Rolls.Count | Should -Be 1; $r.State.code.appliedVersion | Should -Be '3.0.1'
+        $r.Log | Should -Match 'signed rollback from the security release 3\.0\.2'
     }
     It 'the customer blocks engine-image: the route is not read at all' {
 

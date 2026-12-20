@@ -891,23 +891,39 @@ function Get-SIUpdaterWakeFindings {
         PURE. Invardia condition 3: the role assignments that reach one wake queue (-Assignments, ARM shape: at the queue and
         above it) -> the SECURITY findings: the ENGINE principal holding a queue data role there other than Sender -- an
         account / resource-group / subscription Contributor or Reader WITHOUT the exact wake condition, a Message Processor
-        anywhere, or ANY role other than Sender at the queue itself. @(plain items).
+        anywhere, or ANY role other than Sender at the queue itself.
+        3.1.107 (owner decisions 3ef43d9b + d9d532f5, framework RIGHTS-1 7b: the scope is PER QUEUE): a BROADER assignment is a
+        finding too, never fine -- the engine's Sender anywhere above the queue (the storage account, the resource group, the
+        subscription: it would reach every queue, si-support-query included), and the conditioned Contributor / Reader anywhere
+        above the install's STORAGE ACCOUNT (the approved scope is that account, with the wake condition). @(plain items).
     #>
     param([AllowEmptyCollection()][object[]]$Assignments = @(), [Parameter(Mandatory)][string]$EnginePrincipalId, [Parameter(Mandatory)][string]$QueueScope)
     $c = $script:SIUpdaterWakeSetup
     $out = New-Object System.Collections.Generic.List[string]
     $q = ($QueueScope.TrimEnd('/') -split '/')[-1]
+    # the install's storage account: the queue's scope up to storageAccounts/<name> ('' = not of that shape: nothing is above-account)
+    $acctM = [regex]::Match($QueueScope.TrimEnd('/'), '(?i)^(?<a>/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Storage/storageAccounts/[^/]+)(/|$)')
+    $acctScope = if ($acctM.Success) { $acctM.Groups['a'].Value } else { '' }
     foreach ($a in @($Assignments)) {
         if (-not $a) { continue }
         if (([string](Get-SIUpdaterWakeProp $a @('properties', 'principalId'))).Trim() -ine $EnginePrincipalId.Trim()) { continue }
         $role = (([string](Get-SIUpdaterWakeProp $a @('properties', 'roleDefinitionId'))) -split '/')[-1].ToLowerInvariant()
         $sc = ([string](Get-SIUpdaterWakeProp $a @('properties', 'scope'))).TrimEnd('/')
         $at = $sc -ieq $QueueScope.TrimEnd('/')
-        if ($role -eq $c.Roles.Sender) { continue }
+        if ($role -eq $c.Roles.Sender) {
+            if (-not $at) { $out.Add(('the engine holds Storage Queue Data Message Sender at {0} -- broader than the queue {1}: it is allowed only on each si-wake-* queue itself' -f $(if ($sc) { $sc } else { '/' }), $q)) }
+            continue
+        }
         if ($at) { $out.Add(('the engine holds role {0} on the queue {1} itself -- only Storage Queue Data Message Sender is allowed there' -f $role, $q)); continue }
         if (@($c.QueueDataRoles) -notcontains $role) { continue }
         $cond = [string](Get-SIUpdaterWakeProp $a @('properties', 'condition'))
-        if ($role -in $c.EngineConditionRoles -and (Test-SIEngineQueueConditionIsOurs -Condition $cond -RoleId $role)) { continue }
+        if ($role -in $c.EngineConditionRoles -and (Test-SIEngineQueueConditionIsOurs -Condition $cond -RoleId $role)) {
+            # the conditioned role is approved at the install's storage account ONLY -- above it (the resource group, the
+            # subscription) it reaches other accounts' queues: a finding
+            if (-not $acctScope -or $sc -ieq $acctScope -or $sc.StartsWith($acctScope + '/', [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $out.Add(('the engine holds role {0} with the wake condition at {1} -- broader than the install''s storage account: it is approved on that account only' -f $role, $(if ($sc) { $sc } else { '/' })))
+            continue
+        }
         $out.Add(('the engine holds role {0} at {1} without the wake condition -- it reaches the queue {2}' -f $role, $sc, $q))
     }
     # the items one by one (a caller collects them with @(); a returned array would count as ONE item)
@@ -1367,6 +1383,11 @@ function Invoke-SIUpdaterWakeConverge {
         # ran in the OLDER updater code) = written here first, from the updater's OWN release (-OwnVersion: the image's VERSION)
         # and the job tag's commit ONLY when the tag names that same version. No database (the installer) = the job's tags.
         $recVer = ''; $recCom = ''
+        # 3.1.107 (fix request 5ee2ed0c): the images SecurityInsight ITSELF ran here before this run -- the receiver's previous pin, the
+        # pin it moved from at the last release (the record's 'previous'), and from the last check that found nothing (the drift record
+        # 'same'): the image the receiver ran then and the image the updater ran then, when the updater has moved since. Only these,
+        # all from the updater's own rows (the engine is denied every write there), make a receiver that lags one roll behind SI's own step
+        $recI = $null; $ownImages = New-Object System.Collections.Generic.List[string]
         if ($Sql) {
             $relRow = ''; try { $relRow = & $readRow 'UpdaterRelease' } catch { $relRow = '' }
             # A-L1: a manual / fast deploy changes only the job tags -- when this updater's OWN release names the tag's version and
@@ -1385,7 +1406,21 @@ function Invoke-SIUpdaterWakeConverge {
         if ($rel.Ok) {
             $recI = $null; try { $tI = & $readRow 'UpdaterWakeImage'; if ($tI) { $recI = $tI | ConvertFrom-Json -ErrorAction Stop } } catch { $recI = $null }
             # (only a record of the receiver's own shape: <the install's registry>/si-updater@sha256:<64> -- anything else is no own roll)
-            if ($recI -and $recI.PSObject.Properties['image'] -and "$($recI.image)" -cmatch ('^' + [regex]::Escape([string]$rel.LoginServer) + '/si-updater@sha256:[0-9a-f]{64}$')) { $prevWakeImage = [string]$recI.image }
+            $ownShape = '^' + [regex]::Escape([string]$rel.LoginServer) + '/si-updater@sha256:[0-9a-f]{64}$'
+            if ($recI -and $recI.PSObject.Properties['image'] -and "$($recI.image)" -cmatch $ownShape) { $prevWakeImage = [string]$recI.image }
+            # the pin the receiver moved FROM at this release ('previous', kept with the record until the next release)
+            $prevPrev = if ($recI -and $recI.PSObject.Properties['previous'] -and "$($recI.previous)" -cmatch $ownShape) { [string]$recI.previous } else { '' }
+            foreach ($oi in @($prevWakeImage, $prevPrev)) { if ($oi) { $ownImages.Add($oi) } }
+            # the last check's own record: only when it found nothing (a receiver or an updater that differed then is no own image)
+            try {
+                $dS = & $readRow $c.DriftRow; $xS = & $readRow 'UpdaterWakeExecutions'
+                if ($dS -and $xS -and "$(($dS | ConvertFrom-Json -ErrorAction Stop).state)" -ceq 'same') {
+                    $xO = $xS | ConvertFrom-Json -ErrorAction Stop
+                    $updNow = [string](Get-SIUpdaterWakeProp @(Get-SIUpdaterWakeProp $upd @('properties', 'template', 'containers'))[0] @('image'))
+                    if ($xO.PSObject.Properties['wake@image'] -and "$($xO.'wake@image')" -cmatch $ownShape) { $ownImages.Add([string]$xO.'wake@image') }
+                    if ($xO.PSObject.Properties['updater@image'] -and "$($xO.'updater@image')" -cmatch $ownShape -and "$($xO.'updater@image')" -cne $updNow) { $ownImages.Add([string]$xO.'updater@image') }
+                }
+            } catch { }
             $recPin = if ($recI -and "$($recI.release)" -ceq $rel.Key -and "$($recI.image)" -cmatch ('^' + [regex]::Escape($rel.LoginServer) + '/si-updater@sha256:[0-9a-f]{64}$')) { [string]$recI.image } else { '' }
             # A-L7 / B-L2: the registry is asked on EVERY run when it can be (the recorded pin is a row; the registry is the source) --
             # a recorded pin that differs from the registry's digest is reported (si-upd-0812) and the registry's digest is used
@@ -1396,7 +1431,12 @@ function Invoke-SIUpdaterWakeConverge {
                 if ($recPin -and $dg) { $driftList.Add(('the recorded receiver image {0} is not the registry''s digest of si-updater:{1} ({2})' -f $recPin, $rel.Tag, $dg)) }
                 if ($dg) {
                     $cand = '{0}/si-updater@{1}' -f $rel.LoginServer, $dg
-                    $wI = & $writeRow 'UpdaterWakeImage' (ConvertTo-Json -Compress -InputObject ([ordered]@{ release = $rel.Key; tag = $rel.Tag; image = $cand }))
+                    # 3.1.107: the pin the receiver moves FROM is kept with the new record ('previous') -- a run that moves the record but
+                    # cannot write the receiver leaves the next run the image SecurityInsight itself had it on
+                    $recNew = [ordered]@{ release = $rel.Key; tag = $rel.Tag; image = $cand }
+                    $movedFrom = if ($recI -and "$($recI.release)" -cne $rel.Key -and $prevWakeImage) { $prevWakeImage } else { $prevPrev }
+                    if ($movedFrom -and $movedFrom -cne $cand) { $recNew.previous = $movedFrom }
+                    $wI = & $writeRow 'UpdaterWakeImage' (ConvertTo-Json -Compress -InputObject $recNew)
                     if ($wI -in 'written', 'unchanged') { $pin = $cand; & $say 'info' ('updater wake: the receiver runs the release''s updater image {0} (si-updater:{1}, pinned, recorded)' -f $cand, $rel.Tag) }
                     else { & $say 'warn' 'updater wake: the receiver''s pinned image could not be recorded -- the next update tries again' }
                 }
@@ -1444,7 +1484,10 @@ function Invoke-SIUpdaterWakeConverge {
             # F1 (live 3.1.98.1, an image-only update): SecurityInsight's OWN roll moved the updater, and the receiver still runs the
             # image it was pinned to before (the previous release's updater image) -- the ONLY difference. That is no drift: it is
             # written back to the new pin below and said as INFO; reported only when the write-back does not read back.
-            $ownRoll = [bool](-not $swapUnread -and $cur -and $pin -and @($diffSaid).Count -eq 1 -and "$(@($diffSaid)[0])" -like 'its image *' -and $prevWakeImage -and $curImg -ceq $prevWakeImage -and $curImg -cne $pin)
+            # 3.1.107 (fix request 5ee2ed0c): ANY image SecurityInsight itself had here before ($ownImages: the install's registry,
+            # si-updater, by digest -- from the updater's own rows), never only the last pin: a receiver on the previous release's
+            # shared-update image, or one a run before could not write, is the same own step. Every other difference stays si-upd-0812
+            $ownRoll = [bool](-not $swapUnread -and $cur -and $pin -and @($diffSaid).Count -eq 1 -and "$(@($diffSaid)[0])" -like 'its image *' -and $curImg -cne $pin -and @($ownImages) -ccontains $curImg)
             if ($cur -and $diffSaid.Count -and -not $ownRoll) { foreach ($d in $diffSaid) { $driftList.Add($d) } }
             if ($swapUnread) { $jobUnread = $true; if (-not $jobOff) { $jobOff = ('the image {0} runs could not be checked ({1})' -f $c.Job, $swapUnread) } }
             elseif ($pin -and ($limitOk -or $cur)) {

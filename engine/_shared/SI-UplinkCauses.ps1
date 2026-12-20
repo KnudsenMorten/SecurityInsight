@@ -51,7 +51,10 @@ function Get-SIUplinkCausesState {
                        'platform-5xx',
                        # 3.1.83 review round 2: a setting of the install that is missing or not valid (si-flow-1219) -- the
                        # customer's configuration; Invardia's NOT_A_DEFECT_CLASSES lists it: never a fix request
-                       'customer-config')
+                       'customer-config',
+                       # #1743 (1), framework UPLINK-CAUSES (Invardia 2026-12-19, KNOWN_CAUSE_CLASSES): a step's job ran until its own run
+                       # limit (si-flow-1220, the customer's) and a run that ended without a reason from Azure (si-flow-1224, the product's)
+                       'job-time-limit', 'ended-unknown')
     Actions    = @('none', 'fixed-in', 'support', 'customer')
     # most severe first: a run that could not read its settings, rows that are missing, SecurityInsight's own defects, a
     # permission, the platform; then what does not apply (licence, data source) and last a count that was only higher
@@ -65,7 +68,9 @@ function Get-SIUplinkCausesState {
                         # 3.1.83: Azure's platform, ranked with the platform's timeouts
                         'platform-5xx' = 6
                         # 3.1.83: the customer's configuration, ranked with a missing permission
-                        'customer-config' = 5 }
+                        'customer-config' = 5
+                        # #1743 (1): a run that ended without a reason ranks with SI's own defects; a job's own time limit with the platform
+                        'ended-unknown' = 4; 'job-time-limit' = 6 }
     # 3.1.88: out of memory = class too-large + this MissingName (framework 8.16: "too-large (incl. out of memory)")
     MemoryMissingName = 'memory'
     MemorySeverity    = 3
@@ -98,7 +103,9 @@ function Get-SIUplinkCausesState {
                         # 3.1.83: a step's container Azure never started (the class's first code)
                         'platform-5xx' = 'si-flow-1210'
                         # 3.1.83: a setting of the install missing or not valid
-                        'customer-config' = 'si-flow-1219' }
+                        'customer-config' = 'si-flow-1219'
+                        # #1743 (1): a step's job ran until its own run limit; a pipeline run that ended without a reason from Azure
+                        'job-time-limit' = 'si-flow-1220'; 'ended-unknown' = 'si-flow-1224' }
     # a failure whose cause is not recognised at all (the support worker escalates these for a human)
     UnknownCode    = 'si-ra-0900'
     # =================================================================================================================

@@ -2266,8 +2266,8 @@
       "label": "Pro updates from Invardia",
       "purpose": "Whether SecurityInsight Pro takes its updates from Invardia by itself. Every night the updater job asks Invardia for the release approved for this installation's ring, checks its signature and contents, and applies it; if anything fails the previous version is restored. A release that needs a manual step first, or a newer version than this installation can move to directly, is held and shown on this page.",
       "defaultText": "On",
-      "effect": "Off: the updater job never asks Invardia for updates and applies nothing; the Settings page and the job's log say that Pro updates from Invardia are off. The installation stays on its current version until you turn it on again.",
-      "whenToChange": "Turn it off only to hold an installation on its current version for a while, for example during an audit or a change freeze; turn it on again afterwards.",
+      "effect": "Off: the updater job installs no feature release and no template pack; the Settings page and the job's log say that Pro updates from Invardia are off. Security releases from Invardia are installed also when this is off; a security release brings everything released before it, also features that were held back. A hold, a release that needs a manual step and a stopped updater always win. Microsoft's security images are not part of this switch: they install in any case. Only update rings 2 and 3 get releases marked as security releases, so an installation on ring 0 or 1 gets nothing while this is off.",
+      "whenToChange": "Turn it off only to keep feature releases away for a while, for example during an audit or a change freeze (security releases still install); turn it on again afterwards.",
       "advanced": false,
       "group": "Sign-in & Azure resources"
     },
@@ -4116,7 +4116,7 @@
       "label": "Invardia support link",
       "purpose": "Sends SecurityInsight's health and run results to Invardia support, so support can see problems and updates can roll out: the install's health (every half hour on Pro, once a day on Community) and one short report per engine run -- which engine ran, whether it ended ok, with warnings or failed, how long it took, the stage and the kind of error. Community reports are anonymous (a random install id; no tenant, host name or error text; counts only as ranges). Pro reports are identified by the install key and carry the error text with secrets removed.",
       "defaultText": "On",
-      "effect": "Off stops ALL reports to Invardia support -- the health reports, the run results and what update rollout relies on: no report is built, no file is written and Invardia is never contacted for this. Invardia support then cannot see failed or silent runs and warn you about them, and cannot see that a new release works at your install before it rolls out further.",
+      "effect": "When you switch this off, Invardia is told once that reports are off for this installation. No reports are sent after that -- not the health reports, not the run results and not what update rollout relies on. Asking for updates is not part of this switch: while Pro updates from Invardia are on, the installation still asks for updates. An installation whose reports were already off before this version sends nothing at all, not that one report either. Invardia support then cannot see failed or silent runs and warn you about them, and cannot see that a new release works at your install before it rolls out further.",
       "whenToChange": "Turn it off only if your organisation does not allow these reports to leave the environment.",
       "advanced": false,
       "group": "Data & retention"

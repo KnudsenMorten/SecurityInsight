@@ -41,6 +41,10 @@ if (-not (Get-Command -Name Get-SITelemetryContext -ErrorAction SilentlyContinue
 }
 # MAIL-1: the one mail transport (SI_Mail_Mode: sharedMailbox | smtp | none)
 if (-not (Get-Command -Name Send-SIMail -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-MailTransport.ps1')) }
+# MAIL-TRUE-BEFORE-SENT-1: an alarm mail is read again at its source right before it leaves (config\alarm-mails.locked.json)
+if (-not (Get-Command -Name Invoke-SIAlarmRecheck -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath ([System.IO.Path]::Combine($PSScriptRoot, 'SI-AlarmMail.ps1')))) {
+    try { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-AlarmMail.ps1')) } catch { }
+}
 # CR4 (#654): the stricter period after a release that changed engine code -- halved limits, the guard mode
 if (-not (Get-Command -Name Resolve-SIGuardLimit -ErrorAction SilentlyContinue)) {
     $sgs = [System.IO.Path]::Combine($PSScriptRoot, 'SI-GuardStrict.ps1')
@@ -689,7 +693,7 @@ function New-SIGuardFileStateStore {
 
 function Get-SIGuardSql {
     <# The guard statements against the Pro database (sql\si-pro-settings.sql: cfg.GuardEvent, cfg.GuardState). #>
-    param([Parameter(Mandatory)][ValidateSet('Exists', 'StateGet', 'StateSet', 'Insert', 'SuperAdmins', 'OutboxRead', 'OutboxMark')][string]$Name)
+    param([Parameter(Mandatory)][ValidateSet('Exists', 'StateGet', 'StateSet', 'Insert', 'SuperAdmins', 'OutboxRead', 'OutboxMark', 'ClearedSince')][string]$Name)
     switch ($Name) {
         'Exists' { "SELECT CASE WHEN OBJECT_ID(N'cfg.GuardEvent') IS NOT NULL AND OBJECT_ID(N'cfg.GuardState') IS NOT NULL THEN 1 ELSE 0 END AS HasGuards;" }
         # every column: the episode's four, and the version / clear columns where the database has them (SI-GuardHeal.ps1)
@@ -710,6 +714,8 @@ SELECT CAST(SCOPE_IDENTITY() AS BIGINT) AS Id;
 '@ }
         'SuperAdmins' { "IF OBJECT_ID(N'cfg.AccessAssignment') IS NULL SELECT CAST(NULL AS NVARCHAR(256)) AS Mail WHERE 1 = 0; ELSE SELECT DisplayName AS Mail FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin' AND PrincipalType = N'User' AND DisplayName LIKE N'%_@_%';" }
         'OutboxRead' { "SELECT TOP (50) Id, TsUtc, GuardId, GuardKey, Area, Job, Engine, Source, Outcome, Severity, Subject, Detail, ValuesJson, HeldCount, ActionText, Link, RunId, MailState, TelemetryState FROM cfg.GuardEvent WHERE MailState = N'pending' OR TelemetryState = N'pending' ORDER BY Id;" }
+        # MAIL-TRUE-BEFORE-SENT-1: read again right before a web app event is mailed -- a clear of the same guard key after it
+        'ClearedSince' { "SELECT COUNT_BIG(*) AS N FROM cfg.GuardEvent WHERE GuardKey = @GuardKey AND Outcome = N'cleared' AND Id > @Id;" }
         'OutboxMark' { "UPDATE cfg.GuardEvent SET MailState = @MailState, MailTo = COALESCE(@MailTo, MailTo), TelemetryState = @TelemetryState, TripCount = COALESCE(@TripCount, TripCount), FirstSeenUtc = COALESCE(@FirstSeenUtc, FirstSeenUtc) WHERE Id = @Id;" }
     }
 }
@@ -1125,7 +1131,10 @@ function Send-SIGuardEvent {
         # the SecurityInsight version this run is on (default: Get-SIGuardRunVersion) -- tests hand one in
         [string]$Version,
         # #1602: a short sentence for the identified report's ActionText (New-SIGuardEvent -ReportNote)
-        [string]$ReportNote
+        [string]$ReportNote,
+        # MAIL-TRUE-BEFORE-SENT-1: a guard that can measure again hands the fresh read here ($true still holds, $false no
+        # longer holds, a throw = could not be checked); read right before the mail. None: the claim was measured in this call.
+        [scriptblock]$Recheck
     )
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) if ($level -eq 'WARN') { Write-Warning $msg } else { Write-Host (' [{0}] {1}' -f $level, $msg) } } }
     $res = [ordered]@{ Status = 'error'; Event = $null; Trip = $null; Mail = [pscustomobject]@{ State = 'not-tried'; To = @(); Subject = '' }
@@ -1240,7 +1249,7 @@ function Send-SIGuardEvent {
         $res.Trip = $trip
 
         # ---- (c) MAIL ----
-        $mailState = 'off'; $mailTo = @(); $mailSubject = ''
+        $mailState = 'off'; $mailTo = @(); $mailSubject = ''; $alarmReport = ''
         if (-not $mailOn) { $mailState = 'off' }
         elseif (-not $trip.Mail) { $mailState = 'deduped' }
         else {
@@ -1269,8 +1278,16 @@ function Send-SIGuardEvent {
                     if (-not $MailTransport -and $smtp.Off) { $mailState = 'off' }
                     elseif (-not $MailTransport -and @($smtp.Problems).Count) { $mailState = 'no-relay'; & $Log 'WARN' ('the guard mail could not be sent: ' + (@($smtp.Problems) -join '; ')) }
                     else {
-                        $ok = if ($MailTransport) { & $MailTransport $mailTo $m.Subject $m.Html $prio } else { Send-SIGuardMailDefault -Smtp $smtp -To $mailTo -Subject $m.Subject -Html $m.Html -Priority $prio }
-                        $mailState = if (@($ok | Where-Object { $_ -is [bool] } | Select-Object -Last 1) -contains $false) { 'failed' } else { 'sent' }
+                        # MAIL-TRUE-BEFORE-SENT-1: read again right before it leaves; no longer true = not sent ('not-true',
+                        # the counter); the read failing = not mailed to a person ('not-checked'), the report to Invardia
+                        # carries the line (below) -- never silent
+                        $rc = $null
+                        if (Get-Command -Name Invoke-SIAlarmRecheck -ErrorAction SilentlyContinue) { $rc = Invoke-SIAlarmRecheck -Kind 'guard' -Check $Recheck -FoundUtc $nowUtc -Log $Log }
+                        if ($rc -and -not $rc.Send) { $mailState = [string]$rc.MailState; $alarmReport = [string]$rc.Report }
+                        else {
+                            $ok = if ($MailTransport) { & $MailTransport $mailTo $m.Subject $m.Html $prio } else { Send-SIGuardMailDefault -Smtp $smtp -To $mailTo -Subject $m.Subject -Html $m.Html -Priority $prio }
+                            $mailState = if (@($ok | Where-Object { $_ -is [bool] } | Select-Object -Last 1) -contains $false) { 'failed' } else { 'sent' }
+                        }
                     }
                 }
             } catch {
@@ -1295,6 +1312,8 @@ function Send-SIGuardEvent {
             else {
                 $ctx = if ($TelemetryContext) { $TelemetryContext } else { Get-SITelemetryContext }
                 $rec = New-SIGuardTelemetryRecord -Event $ev -Trip $trip -Context $ctx -Now $nowUtc
+                # MAIL-TRUE-BEFORE-SENT-1: a mail that could not be checked again goes to the team -- this report names it
+                if ($alarmReport -and (Get-Command -Name Add-SIAlarmNotCheckedToRecord -ErrorAction SilentlyContinue)) { Add-SIAlarmNotCheckedToRecord -Record $rec -Line $alarmReport -Mode ([string]$ctx.Mode) }
                 # a trip that held inside a range the owner accepted says so to Invardia (identified: its words) -- only with
                 # SI_Uplink_SendGuardHealOutcomes on (off: the report keeps its earlier shape)
                 if ($acceptedHold -and $rec.PSObject.Properties['ActionText'] -and (Resolve-SIGuardHealOutcomesSwitch -Ring $ctx.Ring -Globals $Globals -RingUnknownOn:([string]$ctx.Mode -eq 'identified')).On) {
@@ -1356,6 +1375,7 @@ function Send-SIGuardEvent {
             $msg = '{0}: {1}' -f $ev.GuardId, $summary
             if ($attr -and [string]$attr.Text) { $msg += ' ' + [string]$attr.Text }
             if ($mailState -eq 'no-recipients') { $msg += ' | mail: no recipients' }
+            if ($alarmReport) { $msg += ' | ' + $alarmReport }
             if ($accepted) { $msg += ' | accepted by the owner for this version' }
             if ($RunHealth) { $null = & $RunHealth $ctxRh ('guard-' + $ev.Outcome) $msg ([long]$ev.HeldCount); $res.RunHealth = 'written' }
             elseif (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue) {
@@ -1464,7 +1484,7 @@ function Invoke-SIGuardOutbox {
                 $prev = $null; try { $prev = & $StateStore.Get $ev.GuardKey } catch { }
                 $mailOn = (Test-SIGuardMailEnabled -Globals $Globals) -and (Test-SIGuardMailOn -GuardId $ev.GuardId -Globals $Globals) -and (Test-SIGuardOutcomeMails -Event $ev)
                 $trip =Get-SIGuardTripState -Previous $prev -NowUtc $nowUtc -MailEnabled $mailOn
-                $mailState = [string]$row.MailState; $telState = [string]$row.TelemetryState; $to = $null
+                $mailState = [string]$row.MailState; $telState = [string]$row.TelemetryState; $to = $null; $alarmReport = ''
                 if ($mailState -eq 'pending') {
                     if (-not $mailOn) { $mailState = 'off' }
                     elseif (-not $trip.Mail) { $mailState = 'deduped' }
@@ -1480,8 +1500,28 @@ function Invoke-SIGuardOutbox {
                             else {
                                 $m = ConvertTo-SIGuardMail -Event $ev -Trip $trip -Culture (Get-SIGuardCulture -Globals $Globals)
                                 $prio = if ($ev.Severity -eq 'critical') { 'High' } else { 'Normal' }
-                                try { if ($MailTransport) { $null = & $MailTransport $to $m.Subject $m.Html $prio } else { $null = Send-SIGuardMailDefault -Smtp $smtp -To $to -Subject $m.Subject -Html $m.Html -Priority $prio }; $mailState = 'sent'; $out.Mailed++ }
-                                catch { $mailState = 'failed'; $out.Failed++; & $Log 'WARN' ('guards    : the mail about {0} was not sent: {1}' -f $ev.GuardId, $_.Exception.Message) }
+                                # MAIL-TRUE-BEFORE-SENT-1: the web app wrote this event earlier -- read again right before it
+                                # leaves: a clear of the same guard key after it (cfg.GuardEvent), or its episode cleared after
+                                # it (cfg.GuardState) = no longer true, not mailed ('not-true'); the read failing = not mailed to
+                                # a person ('not-checked'), the report to Invardia names it (below)
+                                $rc = $null
+                                if (Get-Command -Name Invoke-SIAlarmRecheck -ErrorAction SilentlyContinue) {
+                                    $evTs = ConvertTo-SIGuardUtc $row.TsUtc; if (-not $evTs) { $evTs = $ev.TimeUtc }; $rowId = [long]$row.Id; $gk = [string]$ev.GuardKey; $stPrev = $prev; $invR = $Invoke; $clSql = Get-SIGuardSql 'ClearedSince'
+                                    $rc = Invoke-SIAlarmRecheck -Kind 'guard-web' -FoundUtc $evTs -Log $Log -Check {
+                                        $n = & $invR $clSql @{ GuardKey = $gk; Id = $rowId } 'scalar'
+                                        $n = @($n) | Select-Object -Last 1
+                                        if ($n -is [System.Data.DataRow]) { $n = $n[0] }
+                                        if ($null -ne $n -and -not ($n -is [System.DBNull]) -and [long]$n -gt 0) { return @{ True = $false; Why = 'a clear of this check was recorded after it' } }
+                                        $cu = if ($stPrev -and $stPrev.PSObject.Properties['ClearedUtc']) { $stPrev.ClearedUtc } else { $null }
+                                        if ($cu -and -not ($cu -is [System.DBNull]) -and $evTs -and (ConvertTo-SIGuardUtc $cu) -gt $evTs) { return @{ True = $false; Why = 'the episode was cleared after it' } }
+                                        $true
+                                    }
+                                }
+                                if ($rc -and -not $rc.Send) { $mailState = [string]$rc.MailState; $alarmReport = [string]$rc.Report }
+                                else {
+                                    try { if ($MailTransport) { $null = & $MailTransport $to $m.Subject $m.Html $prio } else { $null = Send-SIGuardMailDefault -Smtp $smtp -To $to -Subject $m.Subject -Html $m.Html -Priority $prio }; $mailState = 'sent'; $out.Mailed++ }
+                                    catch { $mailState = 'failed'; $out.Failed++; & $Log 'WARN' ('guards    : the mail about {0} was not sent: {1}' -f $ev.GuardId, $_.Exception.Message) }
+                                }
                             }
                         }
                     }
@@ -1494,6 +1534,7 @@ function Invoke-SIGuardOutbox {
                     else {
                         $ctx = if ($TelemetryContext) { $TelemetryContext } else { Get-SITelemetryContext }
                         $rec = New-SIGuardTelemetryRecord -Event $ev -Trip $trip -Context $ctx -Now $nowUtc
+                        if ($alarmReport -and (Get-Command -Name Add-SIAlarmNotCheckedToRecord -ErrorAction SilentlyContinue)) { Add-SIAlarmNotCheckedToRecord -Record $rec -Line $alarmReport -Mode ([string]$ctx.Mode) }
                         $wire = ConvertTo-SIGuardWire -Record $rec -Context $ctx
                         if ($null -eq $wire.Record) { $telState = 'no-install-id' }
                         else {
@@ -1797,7 +1838,11 @@ function Get-SIGuardCallsForFlow {
        STILL a trip: a scheduled start missed for any other reason (the note says 'scheduled start was missed': no run
        was going and it started late all the same, or it did not start when the previous run ended), and a catch-up
        whose note does not say why (a record written before the note said it). #>
-    param([Parameter(Mandatory)]$Result)
+    param([Parameter(Mandatory)]$Result,
+          # Invardia ruling 2026-12-19 (MAIL-TRUE-BEFORE-SENT-1): a job that did not start or was interrupted can be running within
+          # minutes -- its customer mail waits ONE short re-measure: { param($GuardId, [string[]]$Jobs) } -> $true while it still
+          # holds (the runner: Wait-SIAlarmRemeasure over Azure's execution list). None: measured in this call, as before.
+          [scriptblock]$Remeasure)
     $calls = New-Object System.Collections.Generic.List[object]
     if ($Result.PSObject.Properties['Outcome'] -and [string]$Result.Outcome -in @('Busy', 'Wait', 'Done')) { return @() }
     # #700: a run CANCELLED on purpose (a person, the updater) is not a trip -- the cancel is on the audit trail with who and why
@@ -1850,14 +1895,104 @@ function Get-SIGuardCallsForFlow {
         $calls.Add(@{ GuardId = 'flow.step.start-failed'; Outcome = $(if ($after.Count) { 'halted' } else { 'skipped' }); HeldCount = $never.Count; Subject = ($jobs -join ', ')
                       Detail = ('{0} job(s) did not start, also not when started again: {1}{2}' -f $never.Count, ((@($never | ForEach-Object { '{0} ({1} attempts)' -f $_.Job, $(if ($_.PSObject.Properties['Attempts']) { [int]$_.Attempts } else { 1 }) })) -join '; '), $(if ($after.Count) { ('; {0} job(s) after it were skipped' -f $after.Count) } else { '' }))
                       Values = @(@{ Name = 'stepsNotStarted'; Label = 'Jobs that did not start'; Measured = $never.Count }, @{ Name = 'stepsSkipped'; Label = 'Jobs skipped because of it'; Measured = $after.Count }) })
+        if ($Remeasure) { $rmx = $Remeasure; $jx = @($jobs); $calls[$calls.Count - 1]['Recheck'] = { & $rmx 'flow.step.start-failed' $jx }.GetNewClosure() }
     }
     $int = @($steps | Where-Object { [string]$_.State -eq 'Interrupted' -and [string]$_.ErrorClass -ne 'stopped' })
     if ($int.Count) {
         $calls.Add(@{ GuardId = 'flow.step.interrupted'; Outcome = 'held'; HeldCount = $int.Count
                       Detail = ('{0} job(s) were interrupted and not started again: {1}' -f $int.Count, ((@($int | ForEach-Object { [string]$_.Job })) -join ', '))
                       Values = @(@{ Name = 'stepsInterrupted'; Label = 'Jobs interrupted'; Measured = $int.Count }) })
+        if ($Remeasure) { $rmi = $Remeasure; $ji = @($int | ForEach-Object { [string]$_.Job }); $calls[$calls.Count - 1]['Recheck'] = { & $rmi 'flow.step.interrupted' $ji }.GetNewClosure() }
     }
     $calls.ToArray()
+}
+
+function Test-SIGuardFlowJobsRecovered {
+    <#
+        PURE (MAIL-TRUE-BEFORE-SENT-1, Invardia ruling 2026-12-19). The re-measure of a flow guard about jobs that did not
+        start or were interrupted: $true when EVERY named job runs now (Running / Processing) or has a run that started at or
+        after -SinceUtc and Succeeded -- the mail would no longer be true. -Executions: job name -> Azure's execution list.
+    #>
+    param([AllowNull()][System.Collections.IDictionary]$Executions, [AllowNull()][AllowEmptyCollection()][string[]]$Jobs, [Parameter(Mandatory)][datetime]$SinceUtc)
+    $js = @(@($Jobs) | Where-Object { "$_".Trim() })
+    if (-not $js.Count -or -not $Executions) { return $false }
+    $since = $SinceUtc.ToUniversalTime()
+    foreach ($j in $js) {
+        $ok = $false
+        foreach ($e in @($Executions[$j])) {
+            if (-not $e -or -not $e.PSObject.Properties['properties'] -or -not $e.properties) { continue }
+            $st = [string]$e.properties.status
+            if ($st -in @('Running', 'Processing')) { $ok = $true; break }
+            if ($st -eq 'Succeeded' -and $e.properties.startTime) {
+                # no other function here: the flow runner calls this from a closure
+                $sv = $e.properties.startTime; $u = $null
+                if ($sv -is [datetime]) { $u = $sv.ToUniversalTime() } else { $d = [datetime]::MinValue; if ([datetime]::TryParse([string]$sv, [Globalization.CultureInfo]::InvariantCulture, ([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$d)) { $u = $d } }
+                if ($u -and $u -ge $since) { $ok = $true; break }
+            }
+        }
+        if (-not $ok) { return $false }
+    }
+    $true
+}
+
+function Invoke-SIGuardFlowRemeasure {
+    <#
+        MAIL-TRUE-BEFORE-SENT-1 (3.1.107 review). ONE re-measure of a flow guard about steps that did not start or were
+        interrupted, over Azure's execution lists, read by the jobs' AZURE names -- the same names every other execution read
+        uses (Get-SIJobFlowJobName: 'identity' -> 'caj-si-identity'; the bare step key is no job and answered 404, so every such
+        mail went team-only). A collection in parts runs as caj-si-<key>-producer: its executions are read too and count as
+        the step's. -Read { param($Path) }: the GET; $null = 404 (the job is not there); a throw = could not be read.
+        Returns @{ True; Why }: True = the mail still holds. Every name of a step not there = a DEFINITE answer: it did not run
+        again (still true). A failed read throws (the caller's recheck says "could not be checked").
+        -JobName / -Recovered: the function blocks (the runner calls this from a closure, which sees no function by name).
+    #>
+    param([AllowNull()][AllowEmptyCollection()][string[]]$Jobs, [Parameter(Mandatory)][datetime]$SinceUtc,
+          [Parameter(Mandatory)][scriptblock]$Read, [Parameter(Mandatory)][string]$Base,
+          [scriptblock]$JobName, [scriptblock]$Recovered)
+    if (-not $JobName) { $JobName = ${function:Get-SIJobFlowJobName} }
+    if (-not $JobName) { $JobName = { param([string]$Key) if ($Key -like 'caj-si-*') { $Key } else { 'caj-si-' + $Key } } }
+    if (-not $Recovered) { $Recovered = ${function:Test-SIGuardFlowJobsRecovered} }
+    $js = @(@($Jobs) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() })
+    if (-not $js.Count) { return [pscustomobject]@{ True = $true; Why = 'no job named: nothing to read again' } }
+    $exByJob = @{}; $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($j in $js) {
+        $name = [string](& $JobName $j)
+        $all = New-Object System.Collections.Generic.List[object]; $found = $false
+        foreach ($n in @($name, ($name + '-producer'))) {
+            $r = & $Read ('{0}/{1}/executions' -f $Base, $n)
+            if ($null -eq $r) { continue }
+            $found = $true
+            foreach ($v in @($r.value)) { if ($v) { $all.Add($v) } }
+        }
+        if (-not $found) { $missing.Add($name) }
+        $exByJob[$j] = $all.ToArray()
+    }
+    if ($missing.Count) {
+        return [pscustomobject]@{ True = $true; Why = ('read again: the job {0} is not there, so it did not run again -- still true' -f ($missing -join ', ')) }
+    }
+    if (& $Recovered -Executions $exByJob -Jobs $js -SinceUtc $SinceUtc) {
+        return [pscustomobject]@{ True = $false; Why = 'read again: the job runs now or ran successfully since -- no longer true' }
+    }
+    [pscustomobject]@{ True = $true; Why = 'read again: the job did not run again -- still true' }
+}
+
+function New-SIGuardFlowRemeasure {
+    <#
+        The runner's re-measure for Get-SIGuardCallsForFlow -Remeasure: { param($GuardId, [string[]]$Jobs) } -> @{ True; Why }.
+        It beats the lock (-Beat), waits ONE 60-120 s (-Sleep, seconds), then Invoke-SIGuardFlowRemeasure over -Read.
+        Built here, with every function it needs taken as a block now: the closure sees no function by name.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Read, [Parameter(Mandatory)][string]$Base, [Parameter(Mandatory)][datetime]$SinceUtc,
+          [scriptblock]$Beat, [scriptblock]$Sleep)
+    if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
+    $rmFn = ${function:Invoke-SIGuardFlowRemeasure}; $rmName = ${function:Get-SIJobFlowJobName}; $rmOk = ${function:Test-SIGuardFlowJobsRecovered}
+    $rmRead = $Read; $rmBase = $Base; $rmSince = $SinceUtc; $rmBeat = $Beat; $rmSleep = $Sleep
+    {
+        param([string]$GuardId, [string[]]$Jobs)
+        if ($rmBeat) { try { $null = & $rmBeat } catch { } }
+        & $rmSleep (Get-Random -Minimum 60 -Maximum 121)
+        & $rmFn -Jobs $Jobs -SinceUtc $rmSince -Read $rmRead -Base $rmBase -JobName $rmName -Recovered $rmOk
+    }.GetNewClosure()
 }
 
 function Get-SIGuardHealth {

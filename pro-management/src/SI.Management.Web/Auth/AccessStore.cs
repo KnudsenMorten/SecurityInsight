@@ -36,6 +36,14 @@ public sealed record AccessAssignment(string PrincipalId, string PrincipalType, 
 /// (written by the updater only), for the Access page's "Support" mark.
 public sealed record SupportAdd(string PrincipalId, string Ticket, string Reason, string RequestedBy, DateTime? AtUtc, long ChangeId);
 
+/// <summary>
+/// 3.1.107 (framework SUPPORT-CHANGE-SIGNED-1 point 7): one time Invardia Support opened a support session at this install --
+/// when, who asked (the person at Invardia; else what the session was started by), the level it got, until when, the ticket,
+/// the reason and the Invardia Support app it came through. Read from cfg.SupportGrant (the signed procedures' own journal) and
+/// cfg.SupportChangeJournal (the signed request's claim), for the Access page.
+/// </summary>
+public sealed record SupportOpen(string RequestId, DateTime? AtUtc, string Who, string Level, DateTime? UntilUtc, string Ticket, string Reason, string AppId);
+
 /// One app role to carry over (#765): who, the ladder role their Entra app role gives, and whether a row already gives at
 /// least that much (then only the "carried over" mark is written -- nothing changes for the person).
 public sealed record CarryOver(string PrincipalId, string PrincipalType, string DisplayName, string? AccountMail, SiRole Role, bool MarkOnly);
@@ -61,6 +69,8 @@ public interface IAccessStore
     /// (lower-case). Empty = none known (also a database without the journal yet).
     Task<IReadOnlyDictionary<string, SupportAdd>> SupportAddsAsync(CancellationToken ct) =>
         Task.FromResult<IReadOnlyDictionary<string, SupportAdd>>(new Dictionary<string, SupportAdd>(StringComparer.OrdinalIgnoreCase));
+    /// 3.1.107 (SUPPORT-CHANGE-SIGNED-1 point 7): the support sessions Invardia Support opened here, newest first (at most 50).
+    Task<IReadOnlyList<SupportOpen>> SupportOpensAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<SupportOpen>>(Array.Empty<SupportOpen>());
 }
 
 /// <summary>
@@ -286,7 +296,47 @@ ELSE
         return d;
     }
 
-    public const string MissingTableMessage = "this database has no cfg.AccessAssignment table yet -- roles can be assigned here after the Pro settings schema is updated (until then everyone has exactly their Entra app role)";
+    /// <summary>
+    /// 3.1.107 (framework SUPPORT-CHANGE-SIGNED-1 point 7): every support session Invardia Support OPENED here, newest first (at
+    /// most 50) -- from the signed procedures' own journal cfg.SupportGrant (open rows), joined to the signed request's claim in
+    /// cfg.SupportChangeJournal for who at Invardia asked and the Support app it came through (a journal from before 3.1.107 has
+    /// no AppId column: then those two are empty, read without it). Read only; no journal = none.
+    /// </summary>
+    public const string SupportOpensSql = """
+IF OBJECT_ID(N'cfg.SupportGrant') IS NULL
+    SELECT CAST(NULL AS nvarchar(36)) AS RequestId, CAST(NULL AS datetime2(0)) AS AtUtc, CAST(NULL AS nvarchar(16)) AS LevelGranted, CAST(NULL AS datetime2(0)) AS UntilUtc,
+           CAST(NULL AS nvarchar(64)) AS Ticket, CAST(NULL AS nvarchar(200)) AS Reason, CAST(NULL AS nvarchar(256)) AS StartedBy, CAST(NULL AS nvarchar(256)) AS RequestedBy, CAST(NULL AS nvarchar(64)) AS AppId WHERE 1 = 0;
+ELSE IF OBJECT_ID(N'cfg.SupportChangeJournal') IS NOT NULL AND COL_LENGTH(N'cfg.SupportChangeJournal', N'AppId') IS NOT NULL
+    EXEC sp_executesql N'SELECT TOP (50) LOWER(CONVERT(nvarchar(36), g.GrantId)) AS RequestId, g.AtUtc, g.LevelGranted, g.MaxUntilUtc AS UntilUtc, g.Ticket, g.Reason, g.StartedBy, j.RequestedBy, j.AppId
+    FROM cfg.SupportGrant AS g
+    LEFT JOIN cfg.SupportChangeJournal AS j ON j.RequestId = LOWER(CONVERT(nvarchar(36), g.GrantId)) AND j.Action = N''support-session''
+    WHERE g.Action = N''open'' AND g.Outcome = N''granted''
+    ORDER BY g.AtUtc DESC, g.EntryId DESC;';
+ELSE
+    SELECT TOP (50) LOWER(CONVERT(nvarchar(36), g.GrantId)) AS RequestId, g.AtUtc, g.LevelGranted, g.MaxUntilUtc AS UntilUtc, g.Ticket, g.Reason, g.StartedBy,
+           CAST(NULL AS nvarchar(256)) AS RequestedBy, CAST(NULL AS nvarchar(64)) AS AppId
+    FROM cfg.SupportGrant AS g
+    WHERE g.Action = N'open' AND g.Outcome = N'granted'
+    ORDER BY g.AtUtc DESC, g.EntryId DESC;
+""";
+
+    public async Task<IReadOnlyList<SupportOpen>> SupportOpensAsync(CancellationToken ct)
+    {
+        var rows = await _sql.QueryAsync(SupportOpensSql, new Dictionary<string, object?>(), ct);
+        var list = new List<SupportOpen>();
+        foreach (var r in rows)
+        {
+            var id = r.Str("RequestId");
+            if (string.IsNullOrWhiteSpace(id)) continue;
+            var asked = r.Str("RequestedBy");
+            var who = !string.IsNullOrWhiteSpace(asked) ? asked.Trim() : (r.Str("StartedBy") ?? "").Trim();
+            list.Add(new SupportOpen(id.Trim(), r.Date("AtUtc"), who, (r.Str("LevelGranted") ?? "").Trim(), r.Date("UntilUtc"),
+                (r.Str("Ticket") ?? "").Trim(), (r.Str("Reason") ?? "").Trim(), (r.Str("AppId") ?? "").Trim()));
+        }
+        return list;
+    }
+
+    public const string MissingTableMessage ="this database has no cfg.AccessAssignment table yet -- roles can be assigned here after the Pro settings schema is updated (until then everyone has exactly their Entra app role)";
     public const string LastSuperAdminMessage = "SecurityInsight always keeps at least one SuperAdmin -- make someone else SuperAdmin first";
 
     private readonly ISqlExecutor _sql;

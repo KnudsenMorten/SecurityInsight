@@ -259,7 +259,16 @@ public sealed class GuardsModel : PageModel
     }
 
     public static readonly (string Value, string Label)[] Windows = [("1", "Last day"), ("7", "Last 7 days"), ("30", "Last 30 days"), ("90", "Last 90 days"), ("all", "All time")];
-    public static readonly IReadOnlyList<string> MailStates = ["sent", "deduped", "pending", "off", "no-recipients", "no-relay", "failed", "accepted"];
+    public static readonly IReadOnlyList<string> MailStates = ["sent", "deduped", "pending", "off", "no-recipients", "no-relay", "failed", "accepted", "not-true", "not-checked"];
+
+    /// framework MAIL-TRUE-BEFORE-SENT-1: the two mail states of an alarm read again right before it was sent, in plain words
+    /// (the value stays what the filter sends); every other choice is shown as it is.
+    public static string OptionLabel(string column, string value) => column == "Mail" ? value switch
+    {
+        "not-true" => "not-true (no longer true when checked again - not sent)",
+        "not-checked" => "not-checked (could not be checked again - not sent, our team looks at it)",
+        _ => value,
+    } : value;
     public static readonly IReadOnlyList<string> TelemetryStates = ["sent", "pending", "off", "halted", "failed", "no-install-id", "test-session", "accepted"];
     public static readonly IReadOnlyList<string> Severities = ["critical", "warning", "info"];
     public static readonly IReadOnlyList<string> AckStates = ["open", "acknowledged", "cleared", "taken", "accepted"];

@@ -48,6 +48,11 @@ $script:RAPlatformFailurePrefixes = @(
     'Query cancelled on creation'                       # audit #99  -- a cancellation, not a defect
     'ScalarEvaluator\.Evaluate failed'                  # audit #99  -- its companion form
     'Errors occurred while resolving remote entities'   # audit #106 -- service-side entity resolution
+    # 3.1.107 (a large install, 19 Dec, Identity_TooManyGlobalAdmins_Detailed): "SyntaxError: PartialQueryEvaluator: Query execution lacks
+    # memory resources to complete (80DA0007): Partial query failure: Low memory condition" -- advanced hunting ran out of
+    # memory on Microsoft's side; its "SyntaxError" word is the service's wrapper, the query is fine. A service failure:
+    # asked again in smaller parts, never "the query must be fixed".
+    'Query execution lacks memory resources|\(80DA0007\)'
 )
 
 function Get-RAPlatformFailurePrefixPattern {
@@ -289,13 +294,34 @@ function Invoke-RAResolveLookups {
     #>
     param([Parameter(Mandatory)][string]$Query, [Parameter(Mandatory)][string]$WorkspaceResourceId, [int]$BucketCount = 0, [int]$BucketIndex = 0,
           [scriptblock]$Resolve, [scriptblock]$Shadow)
-    try {
-        $Query = if ($Resolve) { & $Resolve $Query } else { Resolve-ProfileCLLetBlocks -Query $Query -WorkspaceResourceId $WorkspaceResourceId -BucketCount $BucketCount -BucketIndex $BucketIndex }
-    } catch {
-        $e = ConvertTo-RALookupUnavailableError -What 'its lookups' -Err $_
-        if ($e) { Write-Err2 ("[scope] {0}" -f $e.Message); throw $e }
-        throw
+    # 3.1.107 (a large install, 19 Dec: Device_EndOfSupport_Software_Detailed ended si-ra-0303 on the FIRST out-of-memory building its
+    # lookups, the memory already let go): after a si-ra-0303 the report's lookups are built ONCE more, now with the memory
+    # free (ConvertTo-RALookupUnavailableError let go of every held lookup and collected) -- once per report, never a loop.
+    # A second out-of-memory in the same report ends it as before (not complete, si-ra-0303). Nothing is cut.
+    $resolved = $null
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        try {
+            $resolved = if ($Resolve) { & $Resolve $Query } else { Resolve-ProfileCLLetBlocks -Query $Query -WorkspaceResourceId $WorkspaceResourceId -BucketCount $BucketCount -BucketIndex $BucketIndex }
+            break
+        } catch {
+            $orig = $_
+            $e = ConvertTo-RALookupUnavailableError -What 'its lookups' -Err $orig
+            $isOom = Test-RALookupOomCode -Err $(if ($e) { $e } else { $orig })
+            $report = [int]$script:_HybridCacheReport
+            if ($isOom -and $attempt -eq 1 -and $script:_RALookupOomRetriedReport -ne $report) {
+                $script:_RALookupOomRetriedReport = $report
+                if ($null -eq $e) { try { $null = Clear-RALookupCaches } catch { } }
+                try { [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers() } catch { }
+                Write-Warn2 'the lookups of this report ran out of memory while they were built (si-ra-0303) -- every lookup held in memory was let go; they are built once more, read again whole'
+                continue
+            }
+            if ($e) { Write-Err2 ("[scope] {0}" -f $e.Message); throw $e }
+            throw
+        }
     }
+    $Query = $resolved
     try {
         $Query = if ($Shadow) { & $Shadow $Query } else { Add-CLSnapshotShadows -Query $Query -WorkspaceResourceId $WorkspaceResourceId }
     } catch {

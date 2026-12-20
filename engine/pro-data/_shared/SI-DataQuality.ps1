@@ -80,6 +80,8 @@ $__siDqEngine = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $script:SIDataQualityEngineRoot = $__siDqEngine
 if (-not (Get-Command -Name New-SIMailLayout -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($__siDqEngine, '_shared', 'SI-MailLayout.ps1')) }
 # #636: the Risk Analysis Summary step is optional and off by default -- no Summary numbers and no Summary warnings while it is off
+# MAIL-TRUE-BEFORE-SENT-1: the mail is read again at its source right before it leaves (config\alarm-mails.locked.json)
+if (-not (Get-Command -Name Invoke-SIAlarmRecheck -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath ([System.IO.Path]::Combine($__siDqEngine, '_shared', 'SI-AlarmMail.ps1')))) { . ([System.IO.Path]::Combine($__siDqEngine, '_shared', 'SI-AlarmMail.ps1')) }
 if (-not (Get-Command -Name Get-SISummaryStepState -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath ([System.IO.Path]::Combine($__siDqEngine, '_shared', 'SI-SummaryStep.ps1')))) { . ([System.IO.Path]::Combine($__siDqEngine, '_shared', 'SI-SummaryStep.ps1')) }
 if (-not (Get-Command -Name Get-RAThresholdReportNames -ErrorAction SilentlyContinue)) {
     $__siDqRc = [System.IO.Path]::Combine($__siDqEngine, 'risk-analysis', '_shared', 'RA-RowCountGuard.ps1')
@@ -578,6 +580,22 @@ function Get-SIDataQualityValue {
     else { $p = $Row.PSObject.Properties[$Name]; if (-not $p) { return $null }; $v = $p.Value }
     if ($v -is [System.DBNull]) { return $null }
     $v
+}
+
+function Test-SIDataQualityStillNewest {
+    <#
+        MAIL-TRUE-BEFORE-SENT-1: the data-quality mail's claim read again at its source (sidata.DataQualityRun) right before
+        it leaves. $true = this run's numbers are still the install's newest; $false = a newer run was measured since (the
+        mail would no longer be about the current numbers); $null = this run's row is not there (cannot be checked).
+        THROWS when the read fails (the caller then does NOT send; the failed re-check goes to the run report for the team).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$RunId)
+    $n = @(& $Invoke (Get-SIDataQualitySql 'Newer') @{ RunId = $RunId } 'scalar') | Select-Object -Last 1
+    if ($n -is [System.Data.DataRow]) { $n = $n[0] }
+    if ($null -eq $n -or $n -is [System.DBNull]) { return $null }
+    $c = [long]$n
+    if ($c -lt 0) { return $null }
+    $c -eq 0
 }
 
 function Read-SIDataQualityRows {
@@ -1430,7 +1448,7 @@ function Compare-SIDataQualityMailSet {
 # =====================================================================================================================
 function Get-SIDataQualitySql {
     param([Parameter(Mandatory)][ValidateSet('Exists', 'History', 'MailedToday', 'InsertRun', 'InsertMetrics', 'InsertAnomalies', 'MarkMailed', 'CauseTables', 'LastGood', 'InsertChanges', 'InsertCauses',
-                                             'LastMailed', 'MarkNotMailed', 'FieldTable', 'InsertFields')][string]$Name)
+                                             'LastMailed', 'MarkNotMailed', 'FieldTable', 'InsertFields', 'Newer')][string]$Name)
     switch ($Name) {
         # the last run a data-quality mail went out for, with the warnings it was about (one row per warning; a mailed run
         # without warnings -- "back to normal" -- is one row without a key). The mail goes out only when this run differs.
@@ -1477,6 +1495,12 @@ SELECT r.RunId, r.CollectionTime, r.ComputedAt, m.MetricKey, m.Kind, m.Label, m.
 FROM (SELECT TOP (@Runs) RunId, CollectionTime, ComputedAt FROM sidata.DataQualityRun ORDER BY ComputedAt DESC, RunId DESC) AS r
 LEFT JOIN sidata.DataQualityMetric AS m ON m.RunId = r.RunId
 ORDER BY r.ComputedAt DESC, r.RunId DESC;
+'@ }
+        # MAIL-TRUE-BEFORE-SENT-1: read again right before the mail -- -1 = this run's row is not there (cannot be checked),
+        # else how many runs were measured after this one (0 = this run's numbers are still the install's newest)
+        'Newer' { @'
+IF NOT EXISTS (SELECT 1 FROM sidata.DataQualityRun WHERE RunId = @RunId) SELECT CAST(-1 AS BIGINT) AS N;
+ELSE SELECT COUNT_BIG(*) AS N FROM sidata.DataQualityRun AS n WHERE n.ComputedAt > (SELECT TOP (1) r.ComputedAt FROM sidata.DataQualityRun AS r WHERE r.RunId = @RunId);
 '@ }
         'MailedToday' { "SELECT COUNT_BIG(*) AS N FROM sidata.DataQualityRun WHERE MailState = N'sent' AND MailedAt >= @DayStart AND MailedAt < DATEADD(day, 1, @DayStart);" }
         'InsertRun' { @'
@@ -1747,6 +1771,20 @@ function Invoke-SIDataQuality {
                 -Entered @($diff.Entered) -Left @($diff.Left) -LastMail $lastAt
         } else {
             ConvertTo-SIDataQualityNormalMail -Left @($diff.Left) -CollectionTime $fp.CollectionTime -LastMail $lastAt -WebBaseUrl $settings.WebBaseUrl -TenantTag $tag -RunId $RunId
+        }
+        # MAIL-TRUE-BEFORE-SENT-1: read again right before it leaves -- a newer run measured since = no longer the install's
+        # numbers: not mailed ('not-true', the counter); this run's row missing or the read failing = not mailed to a person
+        # ('not-checked'): the run's report to Invardia carries the line (the data sync adds $global:SI_AlarmNotChecked)
+        if (Get-Command -Name Invoke-SIAlarmRecheck -ErrorAction SilentlyContinue) {
+            $dqInv = $Invoke; $dqRun = $RunId
+            $rc = Invoke-SIAlarmRecheck -Kind 'data-quality' -FoundUtc $Now -Log $Log -Check {
+                $s = Test-SIDataQualityStillNewest -Invoke $dqInv -RunId $dqRun
+                if ($null -eq $s) { return @{ True = $null; Why = 'this run''s numbers are not in the database' } }
+                if (-not $s) { return @{ True = $false; Why = 'a newer run was measured since' } }
+                $true
+            }
+            if ($rc.MailState -eq 'not-true') { & $skip 'not-true' ('no longer true when read again ({0}) -- not mailed; the panel shows the newer run' -f $rc.Why); return [pscustomobject]$res }
+            if ($rc.MailState -eq 'not-checked') { $res.AlarmReport = [string]$rc.Report; & $skip 'not-checked' ([string]$rc.Report) 'WARN'; return [pscustomobject]$res }
         }
         $ok = $false
         try { $ok = [bool](& $Send @($rcp.To) $mail.Subject $mail.Html) } catch { & $Log 'WARN' ('data quality: the mail was not sent -- {0}' -f $_.Exception.Message) }

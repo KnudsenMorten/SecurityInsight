@@ -96,10 +96,10 @@ param(
     # A name that is not in the plan stops the run: nothing outside the plan is ever granted.
     [string[]]$Only,
     # SI #1268: a CONTAINER install's resource group (default: -IdentityResourceGroup). When SecurityInsight's jobs (caj-si-*)
-    # are there, the engine plan adds Container Apps Jobs Contributor on it (the daily flow starts the jobs), read back.
+    # are there, the engine plan adds Container Apps Jobs Contributor on EACH engine-own job (the daily flow starts the jobs), read back.
     [string]$JobsResourceGroup,
-    # ON PURPOSE ONLY: the engine's "Container Apps Jobs Contributor" on the whole resource group given again at an install where
-    # it was taken off. A normal run never gives it back.
+    # ON PURPOSE ONLY: the engine's "Container Apps Jobs Contributor" on the whole resource group. A normal run -- a new install
+    # included (3.1.107, owner decision 3ef43d9b) -- never gives it.
     [switch]$RestoreEngineGroupJobRight,
     [switch]$Apply
 )
@@ -209,15 +209,15 @@ $plan = if ($Tagging) {
     @(Get-SIContainerIdentityGrantPlan -Mode ManagedIdentity -ReaderScopes $ReaderScopes -DcrResourceGroupId $dcrRgId `
         -WorkspaceResourceId $ws -DefenderWorkspaceResourceId ([string]$global:SI_DefenderWorkspaceResourceId) -StorageAccountId $stgId `
         -OpenAIKeyVaultId $kvId)
-    # SI #1268: a container install's engine identity starts the jobs (the daily flow) -- Container Apps Jobs Contributor on
-    # the install's resource group, the grant Bootstrap makes, read back below; a VM / Arc identity (no SI job there) gets none
+    # SI #1268: a container install's engine identity starts the jobs (the daily flow) -- Container Apps Jobs Contributor PER
+    # ENGINE-OWN JOB (owner decision 3ef43d9b), read back below; a VM / Arc identity (no SI job there) gets none
     $jobsRg = if ("$JobsResourceGroup".Trim()) { "$JobsResourceGroup".Trim() } elseif ("$IdentityResourceGroup".Trim()) { "$IdentityResourceGroup".Trim() } else { '' }
     if ($jobsRg -and -not $OnlyAppPermissions) {
         $jobsList = @()
         try { $jobsList = @(Get-SIContainerAppJobList -ResourceGroupName $jobsRg -SubscriptionId $sub) } catch { Write-Host ('  the jobs of resource group {0} could not be read ({1}) -- Container Apps Jobs Contributor is not checked here' -f $jobsRg, (Get-SIGrantShortError $_)) -ForegroundColor Yellow }
         . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-EngineJobGrants.ps1'))
-        # RIGHTS-1 7b (owner decision 3ef43d9b): the resource-group-wide row is never put back where Invardia took it off --
-        # only -RestoreEngineGroupJobRight gives it on purpose (Get-SIEngineJobRgGrantDecision)
+        # RIGHTS-1 7b (owner decision 3ef43d9b; 3.1.107): the resource-group-wide row is never given, a new install included --
+        # only -RestoreEngineGroupJobRight gives it on purpose (Get-SIEngineJobRgGrantDecision); the per-job rows below are the right
         $rgArm = { param([string]$Method, [string]$Path, $Body) if ($Method -ne 'GET') { throw 'read only' }; Invoke-SIArm -Path $Path -AllowNotFound }
         $rgGive = Get-SIEngineJobRgGrantDecision -Arm $rgArm -SubscriptionId $sub -ResourceGroup $jobsRg -Restore:$RestoreEngineGroupJobRight
         if ($rgGive.Give) { @(Get-SIEngineJobsGrant -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $sub, $jobsRg) -Jobs $jobsList) }

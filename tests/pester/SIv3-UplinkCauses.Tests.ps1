@@ -491,7 +491,9 @@ Describe '3.1.88: the cause classes are exactly the framework''s closed list; ou
         # platform-5xx is on Invardia's own not-a-defect list (2026-12-05) -- nothing else
         $script:FrameworkClasses = @('no-data-source', 'missing-column', 'query-defect', 'platform-timeout', 'too-large', 'count-more', 'count-less',
             'settings-unreachable', 'permission', 'missing-licence', 'unclassified', 'customer-config', 'target-missing', 'replication-delay',
-            'throttled', 'upstream-error', 'held-for-approval', 'not-converged', 'held-last-good', 'held-too-long', 'force-cancelled', 'platform-5xx')
+            'throttled', 'upstream-error', 'held-for-approval', 'not-converged', 'held-last-good', 'held-too-long', 'force-cancelled', 'platform-5xx',
+            # Invardia KNOWN_CAUSE_CLASSES 2026-12-19 (framework UPLINK-CAUSES, #1743)
+            'job-time-limit', 'ended-unknown', 'request-failed', 'platform-quota')
     }
     It 'every class SecurityInsight can send is on the framework''s list; out-of-memory is not' {
         $c = Get-SIUplinkCausesContract

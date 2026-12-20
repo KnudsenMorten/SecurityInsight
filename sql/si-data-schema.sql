@@ -2931,7 +2931,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SummaryRow_RaTrace' AN
 --   sidata.Finding.CarriedFrom: set on a row the data sync CARRIED into this collection from the last collection in which
 --     its report was complete (the time of that collection). NULL = this run's own row.
 --   sidata.CollectionReportCarry: per collection and incomplete report, what was done -- the rows carried and from which
---     collection, or that no complete earlier result exists (this run's rows are shown, marked). No foreign key: the
+--     collection, or that no complete earlier result exists (#1746: the report then shows no rows -- ThisRunRows 0; a
+--     record from before it kept this run's rows, shown, marked). No foreign key: the
 --     data sync clears the rows of collections that are gone (as sidata.CollectionPartial).
 -- ---------------------------------------------------------------------------------------------
 IF COL_LENGTH('sidata.Collection', 'RaPartialScope') IS NULL ALTER TABLE sidata.Collection ADD RaPartialScope NVARCHAR(16) NULL;
@@ -4190,6 +4191,22 @@ WHERE m.CollectionTime <= ISNULL((SELECT CONVERT(datetime2(3), p.CopiedAt) FROM 
 -- failed), every such report was carried by the data sync, and each carry has a last complete result (FromCollectionId:
 -- a report with NO earlier complete result keeps the run unpublished). Anything else -- or an older schema without the
 -- column -- is 0: partial as before.
+-- #1746 OWNER DECISION 2026-12-19 (verbatim: "when we excempt reports then run must be trusted") -- REPLACES the rule above
+-- for this case (#901's "deliberately held" only, #1323's "unreadable slices" only, and the 23 Nov reading "a report with NO
+-- earlier complete result keeps the run unpublished"): 1 when the run's ONLY shortfall is named Risk Analysis reports that are
+-- not complete -- whatever made them so (out of memory, slices that could not be read, a report that failed, a #877
+-- hold-back, a deliberate hold):
+--   * Risk Analysis judged it per report (RaPartialScope 'reports': every cause is a named report -- a cause that is not
+--     one report, 'run', is never this);
+--   * every NotComplete Detailed report was taken in by the data sync (its sidata.CollectionReportCarry record: its last
+--     complete result carried -- FromCollectionId -- or none exists), and every record is such a report;
+--   * a report with NO earlier complete result shows NO rows of this run (ThisRunRows 0: the data sync removed them --
+--     never a part of a report shown as if it were the report);
+--   * no whole-collection partial mark (only the data sync's 'per report' mark).
+-- The run is then the TRUSTED run (published, Partial 0); each such report is named in the publish note and marked on the
+-- pages ("not complete in this run", with the date of the result it shows, or "no result yet"), and closes nothing. Any
+-- other shortfall (a failed step, an incomplete collection, the data sync not done, a missing summary) is decided by the
+-- publisher as before. SI_Pro_PublishPartialRun is unchanged: it still decides only the other partial causes.
 IF COL_LENGTH('sidata.RaReportStatus', 'HoldKind') IS NOT NULL
 EXEC (N'CREATE OR ALTER FUNCTION sidata.CollectionHeldOnly (@cid INT) RETURNS BIT
 AS
@@ -4198,13 +4215,13 @@ BEGIN
     SELECT @t = CollectionTime, @scope = RaPartialScope FROM sidata.Collection WHERE CollectionId = @cid;
     IF @t IS NULL OR ISNULL(@scope, N'''') <> N''reports'' RETURN 0;
     IF NOT EXISTS (SELECT 1 FROM sidata.RaReportStatus WHERE CollectionTime = @t AND Grain = N''Detailed'' AND State = N''NotComplete'') RETURN 0;
-    IF EXISTS (SELECT 1 FROM sidata.RaReportStatus WHERE CollectionTime = @t AND Grain = N''Detailed'' AND State = N''NotComplete''
-               AND (NULLIF(HoldKind, N'''') IS NULL OR HeldRaReport IS NOT NULL)) RETURN 0;
     IF EXISTS (SELECT 1 FROM sidata.RaReportStatus AS s WHERE s.CollectionTime = @t AND s.Grain = N''Detailed'' AND s.State = N''NotComplete''
-               AND NOT EXISTS (SELECT 1 FROM sidata.CollectionReportCarry AS rc WHERE rc.CollectionId = @cid AND rc.ReportName = s.ReportName AND rc.FromCollectionId IS NOT NULL)) RETURN 0;
+               AND NOT EXISTS (SELECT 1 FROM sidata.CollectionReportCarry AS rc WHERE rc.CollectionId = @cid AND rc.ReportName = s.ReportName)) RETURN 0;
     IF EXISTS (SELECT 1 FROM sidata.CollectionReportCarry AS rc WHERE rc.CollectionId = @cid
                AND NOT EXISTS (SELECT 1 FROM sidata.RaReportStatus AS s WHERE s.CollectionTime = @t AND s.Grain = N''Detailed'' AND s.ReportName = rc.ReportName
-                               AND s.State = N''NotComplete'' AND NULLIF(s.HoldKind, N'''') IS NOT NULL)) RETURN 0;
+                               AND s.State = N''NotComplete'')) RETURN 0;
+    IF EXISTS (SELECT 1 FROM sidata.CollectionReportCarry AS rc WHERE rc.CollectionId = @cid AND rc.FromCollectionId IS NULL AND rc.ThisRunRows > 0) RETURN 0;
+    IF EXISTS (SELECT 1 FROM sidata.CollectionPartial AS p WHERE p.CollectionId = @cid AND ISNULL(p.ReleasedBy, N'''') <> N''per report'') RETURN 0;
     RETURN 1;
 END');
 
@@ -4291,19 +4308,29 @@ BEGIN
             SELECT @cid = NULL, @ct = NULL, @loaded = NULL,
                    @why = N''the newest data is still being prepared by the data sync. It is shown once the data sync has finished, and until then the pages keep showing the data they show now'';
     END
-    -- a report that fell back to an earlier result: the run is partial (strict unless @AllowPartial) -- #901: unless EVERY
-    -- such report was DELIBERATELY held at its last complete result (sidata.CollectionHeldOnly): then the run publishes, and
-    -- the note names the held reports (never a silent publish)
+    -- a report that fell back to an earlier result: the run is partial (strict unless @AllowPartial) -- #1746 (owner
+    -- 2026-12-19: "when we excempt reports then run must be trusted"): unless the run''s ONLY shortfall is named reports that
+    -- are not complete (sidata.CollectionHeldOnly): then it is the trusted run, and the note names each such report -- the
+    -- date of the last complete result it shows, or that it has no result yet (never a silent publish)
     IF @why IS NULL AND (EXISTS (SELECT 1 FROM sidata.CollectionPartial WHERE CollectionId = @cid)
                          OR EXISTS (SELECT 1 FROM sidata.CollectionReportCarry WHERE CollectionId = @cid)
                          OR EXISTS (SELECT 1 FROM sidata.Collection WHERE CollectionId = @cid AND RaPartialScope IS NOT NULL))
     BEGIN
         DECLARE @inc NVARCHAR(400) = NULL, @incN INT = 0;
+        DECLARE @kept NVARCHAR(400) = NULL, @none NVARCHAR(400) = NULL;
         SELECT @incN = COUNT(*), @inc = LEFT(STRING_AGG(CONVERT(NVARCHAR(MAX), s.ReportName), N'', '') WITHIN GROUP (ORDER BY s.ReportName), 300)
         FROM sidata.RaReportStatus AS s JOIN sidata.Collection AS c ON c.CollectionTime = s.CollectionTime AND c.CollectionId = @cid
         WHERE s.Grain = N''Detailed'' AND s.State = N''NotComplete'';
+        -- #1746 each such report by name: the date of the last complete result it shows, or that it has no result yet
+        SELECT @kept = CONVERT(NVARCHAR(10), COUNT(*)) + N'' report(s) not complete in this run, shown at their last complete result: ''
+                       + LEFT(STRING_AGG(CONVERT(NVARCHAR(MAX), rc.ReportName + ISNULL(N'' (from '' + CONVERT(NVARCHAR(16), rc.FromTime, 120) + N'' UTC)'', N'''')), N'', '')
+                                         WITHIN GROUP (ORDER BY rc.ReportName), 300)
+        FROM sidata.CollectionReportCarry AS rc WHERE rc.CollectionId = @cid AND rc.FromCollectionId IS NOT NULL HAVING COUNT(*) > 0;
+        SELECT @none = CONVERT(NVARCHAR(10), COUNT(*)) + N'' report(s) not complete in this run, no result yet (no rows shown): ''
+                       + LEFT(STRING_AGG(CONVERT(NVARCHAR(MAX), rc.ReportName), N'', '') WITHIN GROUP (ORDER BY rc.ReportName), 300)
+        FROM sidata.CollectionReportCarry AS rc WHERE rc.CollectionId = @cid AND rc.FromCollectionId IS NULL HAVING COUNT(*) > 0;
         IF sidata.CollectionHeldOnly(@cid) = 1
-            SET @note = @note + CONVERT(NVARCHAR(10), @incN) + N'' report(s) held at their last complete result: '' + ISNULL(@inc, N'''') + N''; '';
+            SET @note = @note + ISNULL(CONCAT_WS(N''; '', @kept, @none), N'''') + N''; '';
         ELSE
         BEGIN
             SET @partial = 1;
@@ -4332,6 +4359,14 @@ BEGIN
         BEGIN
             IF @Source = N''run'' SET @why = N''the run wrote no executive view (Summary)'';
             ELSE SET @note = @note + N''no executive view (Summary) of this run; '';
+        END
+        -- #1746: a Summary report that is not complete never held the publish (its summary is loaded whole) -- it is named
+        IF @why IS NULL AND @sct IS NOT NULL
+        BEGIN
+            DECLARE @sInc NVARCHAR(400) = NULL, @sIncN INT = 0;
+            SELECT @sIncN = COUNT(*), @sInc = LEFT(STRING_AGG(CONVERT(NVARCHAR(MAX), s.ReportName), N'', '') WITHIN GROUP (ORDER BY s.ReportName), 300)
+            FROM sidata.RaReportStatus AS s WHERE s.CollectionTime = @sct AND s.Grain = N''Summary'' AND s.State = N''NotComplete'';
+            IF @sIncN > 0 SET @note = @note + CONVERT(NVARCHAR(10), @sIncN) + N'' Summary report(s) not complete in this run: '' + ISNULL(@sInc, N'''') + N''; '';
         END
     END
     -- the build of the merged assets of this run

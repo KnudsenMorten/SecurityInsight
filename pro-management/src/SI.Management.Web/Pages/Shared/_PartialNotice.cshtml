@@ -12,7 +12,9 @@
 @* owner 2026-11-19 ("get rid of it", asked many times): a per-report mark shows no warning box and no "older data" badge.
    #1323 (owner 2026-11-23): a report held at its last complete result IS marked, quietly, on the pages that show its rows
    (PartialNotice.For: only where the report feeds the page) -- "... last complete result from [date]", the date in the
-   viewer's own format. A whole-collection partial mark (the run did not finish at all) still shows as a warning. *@
+   viewer's own format. A whole-collection partial mark (the run did not finish at all) still shows as a warning.
+   #1746 (owner 2026-12-19: "when we excempt reports then run must be trusted"): a report with no complete earlier result
+   shows no rows -- marked here, where its rows would be: "not complete in this run ... no result yet". *@
 @Html.Raw(perReport ? "<div class=\"notice\" role=\"status\" data-held-reports=\"" + System.Net.WebUtility.HtmlEncode(mark.CollectionId) + "\">" : "<div class=\"notice warn\" role=\"status\" data-partial-collection=\"" + System.Net.WebUtility.HtmlEncode(mark.CollectionId) + "\">")@if (!perReport) {<span class="badge warn">@mark.Badge</span>}
 @if (!perReport)
 {
@@ -31,6 +33,7 @@ else
             @foreach (var r in reports)
             {
                 if (r.FromUtc is { } f) { <li data-held-report="@r.ReportName">@r.DisplayName (last complete result from @Fmt.Time(f, "date"))</li> }
+                else if (r.NoResult) { <li data-no-result-report="@r.ReportName">@r.DisplayName (not complete in this run, no result yet)</li> }
                 else { <li>@r.DisplayName (only what this run found)</li> }
             }
         </ul>
@@ -45,6 +48,7 @@ else
                 {
                     <li class="wrap" data-partial-report="@r.ReportName"><strong>@r.DisplayName</strong> (<code>@r.ReportName</code>):
                         @if (r.FromUtc is { } f2) {<text> @Fmt.Int(r.CarriedRows) finding(s) from the run of @Fmt.Time(f2), @Fmt.Int(r.ThisRunRows) found by this run.</text>}
+                        else if (r.NoResult) {<text> not complete in this run and no complete earlier result -- none of its findings are shown until a run completes it (no result yet).</text>}
                         else {<text> no complete earlier result -- the @Fmt.Int(r.ThisRunRows) finding(s) this run found are shown.</text>}
                         @if (!string.IsNullOrWhiteSpace(r.Reason)) {<br /><span class="muted">Why this run could not finish it: @r.Reason</span>}
                     </li>

@@ -10,7 +10,7 @@
     async Task Field(SettingField f)
     {
         await Html.RenderPartialAsync("_SettingField", new SettingFieldView(f, Model.CanSuperAdmin, ShowWhen: SI.Management.Web.GetStarted.GetStartedGuide.MailFieldMode(f.Setting.Name) is { } m ? "SI_Mail_Mode=" + m : null,
-            Unavailable: Model.Unavailable(f.Setting.Name)));
+            Unavailable: Model.Unavailable(f.Setting.Name), InvardiaUpdatesOn: Model.InvardiaUpdatesOn));
     }
 
     // One card: one topic, one sentence, its fields side by side, one Save.

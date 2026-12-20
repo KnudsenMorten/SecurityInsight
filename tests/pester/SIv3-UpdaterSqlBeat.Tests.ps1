@@ -310,7 +310,7 @@ Describe 'the update runs every database statement under the beat (setup\Invoke-
         $pr | Should -Match ([regex]::Escape("`$rfWave = @{}; if (`$Wave) { `$rfWave['RangeWave'] = `$Wave }"))
         $pr | Should -Match ([regex]::Escape('$res.Refresh = Invoke-SIPublishedCopyRefresh -Invoke $Invoke -Log $Log -Beat $Beat @rfWave'))
         $pr | Should -Match ([regex]::Escape("`$rpWave = @{}; if (`$RangeWave) { `$rpWave['Wave'] = `$RangeWave }"))
-        $pr | Should -Match ([regex]::Escape('foreach ($r in (Invoke-SIPublishedCopyRangesParallel -ConnectionInfo $ci -Ranges $wave.ToArray() -Log $Log @rpWave))'))
+        $pr | Should -Match ([regex]::Escape('foreach ($r in (Invoke-SIPublishedCopyRangesParallel -ConnectionInfo $ci -Ranges $wave.ToArray() -Log $Log -StallSeconds $StallSeconds -Tick $beatNow -TickSeconds $rpTick @rpWave))'))
     }
 }
 

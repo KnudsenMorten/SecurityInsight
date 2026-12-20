@@ -1,0 +1,449 @@
+{
+  "_": "THE CLOSED LIST of SecurityInsight's OWN alarm and warning mails (framework MAIL-TRUE-BEFORE-SENT-1, owner 2026-12-19). 'kinds': every mail SI sends by itself about a fault, a warning or a state -- what it means, the source its claim is read from, who gets it, what 'read again' means right before it is sent (engine\\_shared\\SI-AlarmMail.ps1, Invoke-SIAlarmRecheck), what happens while it stays true, what real case would NOT send it, and where the count of wrong ones is kept. 'senders': EVERY place in SI's PowerShell that calls the mail transport (Send-SIMail / Send-SIGuardMailDefault / Send-SICloseLoopMail), by file and number of calls, each named as an alarm kind or as a normal report; SIv3-AlarmMailTrue.Tests.ps1 fails on a sender that is on no list. A read again that FAILS = NOT mailed to a person (rule point 5): MailState 'not-checked' and one WARNING line in the run's report to Invardia naming the kind and 'could not be checked again' -- never silent. 'guards': every guard with whether its mail goes to the customer, whether its measure can change within minutes, and the one 60-120 s re-measure built for those that are both (Invardia ruling 2026-12-19).",
+  "version": 1,
+  "kinds": [
+    {
+      "kind": "guard",
+      "meaning": "A safety check (guard, config\\guard-catalog.locked.json) held, refused or stopped something in a job, so data was protected and a person may need to act.",
+      "sender": "engine/_shared/SI-Guard.ps1 Send-SIGuardEvent",
+      "source": "the guard's own measurement, made by the job in the same call (never a stored result); the owner's acceptance in cfg.GuardAccept",
+      "recheck": "The claim is measured in the same call, moments before the mail, and the owner's acceptance is read again from cfg.GuardAccept right before it; a guard whose customer mail can change within minutes waits ONE re-measure of 60-120 s (its -Recheck; see 'guards'). No longer true = not mailed, MailState 'not-true'. The re-measure fails = not mailed, MailState 'not-checked', and the guard's report to Invardia names it.",
+      "recipients": "SI_GuardMail_To, else MailTo, else the SuperAdmins; a guard in Get-SIGuardExtraMailSettings also its own setting's addresses",
+      "whenStillTrue": "Mailed. One mail per cause: a cause reported before is not mailed again; a guard that keeps tripping mails again at most once a day ('still tripping, N times'); held or refused data is mailed even inside a range the owner accepted.",
+      "notSentWhen": "the guard or its mail is switched off; a warn-only outcome (shown on the Guards page and the run report, never mailed); the catalog says mail 'never'; the owner accepted it and it held nothing; the same cause was reported before; no recipient (recorded 'no-recipients')",
+      "wrongCounter": "cfg.GuardEvent MailState = 'not-true' (job events), Get-SIAlarmWrongCountSql -Kind guard; could not be checked: 'not-checked' (-NotChecked)",
+      "owner": "SecurityInsight",
+      "tests": {
+        "trueCase": "SIv3-AlarmMailTrue: a guard whose fresh read still holds is mailed",
+        "falseCase": "SIv3-AlarmMailTrue: a guard whose fresh read no longer holds is not mailed and is counted"
+      }
+    },
+    {
+      "kind": "guard-web",
+      "meaning": "A safety check in the web app refused or held a person's action (for example a bulk exemption without a narrowing filter); the web app wrote the event, the mail job mails it later.",
+      "sender": "engine/_shared/SI-Guard.ps1 Invoke-SIGuardOutbox (called by the mail job)",
+      "source": "cfg.GuardEvent (the web app's row) and cfg.GuardState (the guard's episode)",
+      "recheck": "Right before the mail, cfg.GuardEvent is read again for a 'cleared' row of the same guard key written after this event, and cfg.GuardState for a clear (ClearedUtc) after it. Cleared = not mailed, MailState 'not-true'. The read fails = not mailed to a person, MailState 'not-checked', and the guard's report to Invardia names it ('could not be checked again').",
+      "recipients": "SI_GuardMail_To, else MailTo, else the SuperAdmins",
+      "whenStillTrue": "Mailed at the mail job's next run, one mail per cause, at most one a day per guard while it keeps tripping.",
+      "notSentWhen": "the guard or its mail is switched off; a warn-only outcome; the same guard mailed within the day (deduped); cleared before the mail job ran",
+      "wrongCounter": "cfg.GuardEvent MailState = 'not-true' (web / setup events), Get-SIAlarmWrongCountSql -Kind guard-web; could not be checked: 'not-checked' (-NotChecked)",
+      "owner": "SecurityInsight",
+      "tests": {
+        "trueCase": "SIv3-AlarmMailTrue: a pending web event with no clear after it is mailed",
+        "falseCase": "SIv3-AlarmMailTrue: a pending web event cleared after it was written is not mailed, marked 'not-true'"
+      }
+    },
+    {
+      "kind": "data-quality",
+      "meaning": "This data sync's key numbers (assets per source, report rows, column fill, CIs per tier) differ from the median of the last three runs more than usual, or a warning the last mail carried is gone.",
+      "sender": "engine/pro-data/_shared/SI-DataQuality.ps1 Invoke-SIDataQuality (called by the data sync)",
+      "source": "sidata.DataQualityRun / DataQualityMetric: the numbers this run measured and the runs before it",
+      "recheck": "Right before the mail, sidata.DataQualityRun is read again: this run's row must be there and no newer run may have been measured since. A newer run = the numbers in this mail are no longer the install's current numbers: not mailed, MailState 'not-true'. This run's row missing or the read failing = not mailed to a person, MailState 'not-checked', and one WARNING in the data sync's report to Invardia ('alarm mail data-quality: could not be checked again').",
+      "recipients": "SI_Pro_DataQuality_Mail_To, else SI_GuardMail_To, else MailTo, else the SuperAdmins",
+      "whenStillTrue": "Mailed when the warnings differ from the last mailed run, at most one mail a day; the Data quality panel shows every run; a warning that stays the same is not mailed again (one mail per cause).",
+      "notSentWhen": "the mail is off (SI_Pro_DataQuality_Mail_Enabled); the same warnings as the last mail; a mail went out today already; a run still learning (fewer than three runs) except a classification gap",
+      "wrongCounter": "sidata.DataQualityRun MailState = 'not-true', Get-SIAlarmWrongCountSql -Kind data-quality; could not be checked: 'not-checked' (-NotChecked)",
+      "owner": "SecurityInsight",
+      "tests": {
+        "trueCase": "SIv3-AlarmMailTrue: the newest run's warnings are mailed",
+        "falseCase": "SIv3-AlarmMailTrue: a run overtaken by a newer run is not mailed, marked 'not-true'"
+      }
+    },
+    {
+      "kind": "licence-notice",
+      "meaning": "The automatic licence request had a result a person must know (the licence was renewed, or the request failed and needs action).",
+      "sender": "container/updater/_shared/SI-UpdaterLicence.ps1 Send-SIUpdaterLicenceNotice -> Send-SIUpdaterNoticeMail",
+      "source": "the answer to the licence request the updater made in the same call",
+      "recheck": "True by construction: the notice is built from the answer Invardia gave seconds before, in the same call; no stored result is mailed. The last mailed notice (Key Vault SI-LicenceRequest-Notice) only stops the same notice twice.",
+      "recipients": "SI_GuardMail_To, else MailTo, else the SuperAdmins",
+      "whenStillTrue": "One mail per notice key; the same result is not mailed again; a new result is.",
+      "notSentWhen": "quiet results (nothing changed); the same notice was mailed before; licence requests switched off",
+      "wrongCounter": "not kept: nothing stored is mailed, so it cannot be out of date at sending time",
+      "owner": "SecurityInsight",
+      "tests": {
+        "trueCase": "SIv3-ProAutoDefaults (existing): a result that needs a person builds a notice",
+        "falseCase": "SIv3-ProAutoDefaults (existing): a quiet result sends nothing"
+      }
+    },
+    {
+      "kind": "customer-trust-notice",
+      "meaning": "The customer CA certificate (the customer's own TLS trust) needs the customer: missing, about to expire, or could not be placed.",
+      "sender": "container/updater/_shared/SI-UpdaterCustomerTrust.ps1 -> Send-SIUpdaterNoticeMail",
+      "source": "the trust check the updater ran in the same call (Invoke-SICustomerTrustConverge)",
+      "recheck": "True by construction: the notices come from the check made moments before in the same call; the record keeps only conditions that still hold. The mails sent could not be read = no mail and nothing saved this run, never a mail twice.",
+      "recipients": "SI_GuardMail_To, else MailTo, else the SuperAdmins",
+      "whenStillTrue": "One mail per condition; it is mailed again only after the condition cleared and came back.",
+      "notSentWhen": "the condition is gone at the check; already mailed for this condition; an update run is going on (checked at the next run)",
+      "wrongCounter": "not kept: nothing stored is mailed, so it cannot be out of date at sending time",
+      "owner": "SecurityInsight",
+      "tests": {
+        "trueCase": "SIv3-CustomerTrust (existing): a condition that holds is mailed once",
+        "falseCase": "SIv3-CustomerTrust (existing): a condition gone at the check is not mailed"
+      }
+    },
+    {
+      "kind": "support-access-notice",
+      "meaning": "A support change gave a person access to the install; every SuperAdmin is told.",
+      "sender": "setup/_shared/SI-SupportAccessAddApply.ps1 Send-SISupportAccessAddMail",
+      "source": "cfg.AccessAssignment, read back after the write",
+      "recheck": "Read again before the mail: the access row is read back as written (step 5); only an access that reads back is mailed.",
+      "recipients": "every SuperAdmin with a mail address",
+      "whenStillTrue": "One mail per change.",
+      "notSentWhen": "the write did not happen or did not read back (nothing changed)",
+      "wrongCounter": "not kept: only a read-back change is mailed",
+      "owner": "SecurityInsight",
+      "tests": {
+        "trueCase": "SIv3-SupportAddPerson (existing): an access that reads back is mailed",
+        "falseCase": "SIv3-SupportAddPerson (existing): a write that does not read back mails nothing"
+      }
+    }
+  ],
+  "senders": [
+    {
+      "file": "engine/_shared/SI-Guard.ps1",
+      "calls": 3,
+      "kinds": [
+        "guard",
+        "guard-web"
+      ],
+      "note": "Send-SIGuardEvent, Invoke-SIGuardOutbox and the transport wrapper Send-SIGuardMailDefault"
+    },
+    {
+      "file": "engine/pro-data/Invoke-SIDataSync.ps1",
+      "calls": 2,
+      "kinds": [
+        "data-quality"
+      ],
+      "reports": [
+        "the Risk Analysis Detailed mail (sidata.RaMailOutbox)"
+      ]
+    },
+    {
+      "file": "container/updater/_shared/SI-UpdaterLicence.ps1",
+      "calls": 1,
+      "kinds": [
+        "licence-notice",
+        "customer-trust-notice"
+      ],
+      "note": "Send-SIUpdaterNoticeMail"
+    },
+    {
+      "file": "setup/_shared/SI-SupportAccessAddApply.ps1",
+      "calls": 1,
+      "kinds": [
+        "support-access-notice"
+      ]
+    },
+    {
+      "file": "engine/close-loop/_shared/SI-MailSendFrame.ps1",
+      "calls": 1,
+      "kinds": [],
+      "note": "the transport wrapper Send-SICloseLoopMail; its callers are listed here"
+    },
+    {
+      "file": "engine/asset-cmdb/Invoke-SICloseLoopMail.ps1",
+      "calls": 2,
+      "kinds": [],
+      "reports": [
+        "the close-loop daily mail",
+        "the mail outbox the web app queues: sign-in, test mail, management summaries, exemption mails"
+      ]
+    },
+    {
+      "file": "engine/close-loop/Invoke-SIMailJob.ps1",
+      "calls": 1,
+      "kinds": [],
+      "reports": [
+        "the mail outbox the web app queues (Community)"
+      ]
+    },
+    {
+      "file": "engine/pro-data/Invoke-SIDepartmentReport.ps1",
+      "calls": 1,
+      "kinds": [],
+      "reports": [
+        "the department report"
+      ]
+    },
+    {
+      "file": "engine/pro-data/Invoke-SIGovernanceMail.ps1",
+      "calls": 1,
+      "kinds": [],
+      "reports": [
+        "the governance mails"
+      ]
+    },
+    {
+      "file": "engine/pro-data/Invoke-SITaskDigest.ps1",
+      "calls": 1,
+      "kinds": [],
+      "reports": [
+        "the task digest"
+      ]
+    },
+    {
+      "file": "engine/risk-analysis/Invoke-RiskAnalysis.ps1",
+      "calls": 2,
+      "kinds": [],
+      "reports": [
+        "the Risk Analysis report mail",
+        "the Risk Analysis Detailed mail (sidata.RaMailOutbox)"
+      ]
+    }
+  ],
+  "guards": [
+    {
+      "guard": "vuln.connector.close-ceiling",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "vuln.connector.empty-snapshot",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "vuln.connector.collapse",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "vuln.connector.scope-changed",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "vuln.connector.run-incomplete",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "vuln.connector.snapshot-incomplete",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "vuln.connector.target-incomplete",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "vuln.connector.refused",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "cmdb.sql.snapshot-incomplete",
+      "customerMail": "no (a warning only: shown on the Guards page and in the run report, never mailed)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "cmdb.sql.collapse",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "cmdb.sql.empty-snapshot",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "cmdb.sql.no-correlation-map",
+      "customerMail": "no (a warning only: shown on the Guards page and in the run report, never mailed)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "cmdb.sql.stale",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "cmdb.handoff.mass-change",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "cmdb.servicenow.unreachable",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "cmdb.servicenow.create-gate",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "cmdb.servicenow.service-model",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "asset.properties.collection-change",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "collection.source.asset-drop",
+      "customerMail": "no (catalog: mail never)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "ci.build.concurrent",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "datasync.collection.held",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "datasync.collection.refused",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "datasync.asset.kind-dropped",
+      "customerMail": "no (a warning only: shown on the Guards page and in the run report, never mailed)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "datasync.collection.short-read",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "ra.output.row-drop",
+      "customerMail": "no (a warning only: shown on the Guards page and in the run report, never mailed)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "ra.bucket.count-jump",
+      "customerMail": "no (a warning only: shown on the Guards page and in the run report, never mailed)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "ra.output.column-emptied",
+      "customerMail": "no (a warning only: shown on the Guards page and in the run report, never mailed)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "ingest.rows.short-count",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "schema.gate.refused",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "update.schema.failed",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "licence.state.invalid",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "licence.state.grace",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "audit.retention.refused",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "exemption.bulk.refused",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "flow.run.catch-up",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "flow.step.skipped",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "flow.step.start-failed",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "yes: a job that did not start may be running a minute later",
+      "remeasure": "built: one re-measure 60-120 s after the flow ends, over Azure's execution list (Get-SIGuardCallsForFlow -Remeasure, Test-SIGuardFlowJobsRecovered); the jobs run now or ran successfully since = not mailed"
+    },
+    {
+      "guard": "flow.step.interrupted",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "yes: an interrupted job may be started again a minute later",
+      "remeasure": "built: one re-measure 60-120 s after the flow ends, over Azure's execution list (Get-SIGuardCallsForFlow -Remeasure, Test-SIGuardFlowJobsRecovered); the jobs run now or ran successfully since = not mailed"
+    },
+    {
+      "guard": "job.execution.previous-running",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "job.run.throttled-stuck",
+      "customerMail": "no (a warning only: shown on the Guards page and in the run report, never mailed)",
+      "changesWithinMinutes": "yes: a throttled run may complete within minutes",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "data.published.stale",
+      "customerMail": "no (catalog: mail never)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
+      "guard": "dataout.servicenow.push-held",
+      "customerMail": "yes (the install's own recipients)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    }
+  ]
+}

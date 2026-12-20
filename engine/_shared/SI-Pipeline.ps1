@@ -1800,7 +1800,9 @@ function Invoke-SIPipelineUpkeep {
 function Invoke-SIPipelineDrain {
     <#
         One wake-up (the 5-minute timer of caj-si-flow / the VM task, or a "Run now"):
-          1. -Request (a Run now) is put in the queue (kept once when the same request already waits);
+          1. -Request (a Run now) is put in the queue (kept once when the same request already waits) -- NOT when the
+             install's lock is already held under this runner's own -Holder (a retried replica of the execution that took
+             it: one start, one run);
           2. the schedule (pipeline mode 'flow' only): a pipeline run that is due is queued (a slot passed while another
              run held the install is queued too -- it runs once, when the lock is free);
           2b. an UPDATE of SecurityInsight is running (-UpdateRunning returns why): nothing starts -- what was queued
@@ -1871,6 +1873,21 @@ function Invoke-SIPipelineDrain {
     $queued = New-Object System.Collections.Generic.List[object]
     $runs = New-Object System.Collections.Generic.List[object]
     # 1. the Run now request
+    # live 2026-12-20 (3.1.107): the platform replaced the runner of ONE started execution after its run ended, before it
+    # closed its request and released the lock. The retry (same execution, same SI_FLOW_FORCE) queued the start again and
+    # ran it a second time. A runner that finds the install's lock held under ITS OWN holder name (a container's holder is
+    # the execution name, shared by every replica of it) is such a retry: its earlier replica already queued and took this
+    # request. It is not queued again -- this wake-up resumes an unfinished run or closes the finished run's request, and
+    # starts nothing new for it. The lock is only READ here (taken in step 3); a read that fails queues as before. On a VM
+    # the holder carries the process id and a guid, which a new process never matches.
+    if ($Request) {
+        $own = $null
+        try { $own = $Control.LockHolder() } catch { $own = $null }
+        if ($own -and [string]$own.Holder -and [string]$own.Holder -eq [string]$Holder) {
+            & $Log 'INFO' ('{0}: not queued again -- an earlier replica of this same execution already took this start request{1}; an unfinished run is resumed, a finished one is closed' -f (Get-SIPipelineRequestText $Request), $(if ($own.PSObject.Properties['FlowRunId'] -and [string]$own.FlowRunId) { ' (run ' + [string]$own.FlowRunId + ')' } else { '' }))
+            $Request = $null
+        }
+    }
     if ($Request) {
         $why = Test-SIPipelineRequest -Request $Request -Definition $Definition
         if ($why) { throw $why }

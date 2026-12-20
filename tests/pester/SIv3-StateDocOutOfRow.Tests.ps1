@@ -39,6 +39,8 @@ BeforeAll {
     . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataHistory.ps1')
     . (Join-Path $script:Root 'engine\_shared\SI-IndexBuild.ps1')
     . (Join-Path $script:Root 'engine\pro-settings\SI-ProPartitionMove.ps1')
+    # SQL-STATS point 3 (3.1.108): a measurement refreshes the statistics only through the product's own refresh
+    . (Join-Path $PSScriptRoot '..\scale\_SIScaleStatistics.ps1')
     $script:Quiet = { param($l, $m) }
     # the schema as it is, and the BASE schema: the same text without the #1114 block (LF; checked against the base commit's file)
     $script:Schema = (Get-Content -Raw -LiteralPath (Join-Path $script:Root 'sql\si-data-schema.sql')) -replace "`r`n", "`n"
@@ -353,7 +355,7 @@ Describe 'SCALE: the logical reads before / after, the storage, page compression
             foreach ($x in @(Get-SIHistoryIndexDefinitions)) {
                 try { [void](& $d.Invoke ([string]$x.Statement) @{} 'nonquery'); $built.Add([string]$x.Name) } catch { $built.Add(('{0} (not built: {1})' -f $x.Name, $_.Exception.Message)) }
             }
-            [void](& $d.Invoke 'UPDATE STATISTICS sidata.FindingState; UPDATE STATISTICS sidata.FindingStateMember;' @{} 'nonquery')
+            $null = Invoke-SIScaleStatisticsRefresh -SIRoot $script:Root -Invoke $d.Invoke
             $sides[$side] = [pscustomobject]@{ D = $d; Ids = $ids; Hist = $histIo; Indexes = $built.ToArray() }
         }
         $out['HistoryIndexes'] = $sides.new.Indexes

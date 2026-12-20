@@ -1,5 +1,18 @@
 # What's new in SecurityInsight
 
+## 3.1.108 · 2026-12-20 · Fix-only
+
+One start, one run.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **A moved run is not started twice** - When Azure moves a running run to another machine, the run goes on there and is no longer started a second time.
+- **The help pages say when an update starts** - A security release starts as soon as the 15-minute check finds it. Any other release comes with the twice-daily update; one that waited for a running run starts about five minutes after the run ends.
+
 ## 3.1.107 · 2026-12-20 · Feature update
 
 Runs finish and are shown, and every report is true.

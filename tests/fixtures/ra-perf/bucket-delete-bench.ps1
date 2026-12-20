@@ -41,7 +41,17 @@ SELECT CASE WHEN i % 4 = 0 THEN 6 ELSE 7 END, CONCAT(N'ci-', i % 2400), N'Device
        CONCAT(N'{"x":"', @pad, N'"}'), 3, CONCAT(CONVERT(nvarchar(10), 1 + i % 56), N'/64'), i, HASHBYTES('MD5', CONVERT(varchar(20), i)), i % 50, 1 FROM n;
 "@ -Timeout 3600
 Write-Host ("loaded {0:N0} rows ({1} characters of JSON each) in {2:N0} s" -f $Rows, $JsonChars, $sw.Elapsed.TotalSeconds)
-$null = Invoke-Q $cs 'UPDATE STATISTICS sidata.Finding WITH FULLSCAN; CHECKPOINT;'
+# SQL-STATS point 3 (3.1.108): the statistics are refreshed by THE PRODUCT'S OWN refresh (sidata.StatisticsRefresh, its
+# stale-only rule, the database's default sampling), never by hand before the measurement. This bench builds the table only,
+# so the product's statistics procedures are applied from si-data-schema.sql first -- the schema's own block, word for word.
+$siRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+. (Join-Path $siRoot 'tests\scale\_SIScaleStatistics.ps1')
+$schemaText = [IO.File]::ReadAllText((Join-Path $siRoot 'sql\si-data-schema.sql'))
+$statsBlock = [regex]::Match($schemaText, "(?s)DECLARE @SIStatsProc2 nvarchar\(max\).*?\r?\nEND'\);")
+if (-not $statsBlock.Success) { throw 'the statistics procedures were not found in si-data-schema.sql -- nothing is measured' }
+$null = Invoke-Q $cs $statsBlock.Value
+$null = Invoke-SIScaleStatisticsRefresh -SIRoot $siRoot -ConnectionString $cs
+$null = Invoke-Q $cs 'CHECKPOINT;'
 $old = "DELETE FROM sidata.Finding WHERE CollectionId = CONVERT(int, @CollectionId) AND RaReport = CONVERT(int, @Report) AND (@Bucket = '*' OR RaBucket = @Bucket);`nSELECT @@ROWCOUNT;"
 $new = Get-RAStreamDeleteBucketSql -Grain Detailed
 $p = @{ CollectionId = '7'; Report = '3'; Bucket = '57/64' }

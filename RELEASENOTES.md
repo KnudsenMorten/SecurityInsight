@@ -13,6 +13,19 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.108 — One start, one run
+
+### Fixes
+- **fix: when Azure moves a running run to another machine, the run goes on there and is no longer started a second
+  time.** The moved run sees that its own start was already taken and closes that start instead of queueing it again.
+
+### Changed
+- **The Update and Operations pages say exactly when an update starts:** a security release is found by the check every
+  15 minutes, which starts the update at once; any other release comes with the twice-daily update, and an update that waited for a
+  running run starts within about five minutes after that run has ended. The Operations page also names the image update job's own report and the settings it reads.
+- **SecurityInsight's release tools stop when Invardia reports that it could not read the release's review list**,
+  and say which parts of the release had already gone out.
+- **The speed measurements in SecurityInsight's own tests refresh database statistics the same way the product does.**
 ## v3.1.107 — Runs finish and are shown, and every report is true
 
 ### Fixes
@@ -80,7 +93,7 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 ### Security
 - **security: a release marked as a security release is installed at the next 15-minute check.** It waits for a pipeline that
   runs and installs between two runs; a release on hold stays on hold. Every other release keeps its update times, 08:30 and
-  18:30 local time. Where you switched *Pro updates from Invardia* off, nothing is installed, as before.
+  18:30 local time. Where you switched *Pro updates from Invardia* off, nothing is installed in this version; from 3.1.107 a security release is installed also then (see v3.1.107).
 - **security: the web app's sign-in library (Microsoft.Identity.Web) has Microsoft's latest security fix**, and every release is
   checked for packages with a known security finding before it ships.
 - **security: a support request that is refused when it arrives is written to the audit trail**, with the reason.

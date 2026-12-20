@@ -16,10 +16,13 @@ ring.
 
 **Security updates of the images within 15 minutes.** A second schedule of the same updater (`caj-si-image-check`)
 asks every 15 minutes whether your ring has a newer security update of the base images. Such an update is applied at
-once, without stopping a run that is going. A release that changes SecurityInsight's code is never applied by this
-check; it waits for the twice-daily update. Only an update marked urgent for your installation is different: the 15-minute
-check cancels the run that is going, installs the update, reads the new version back and starts a full run. An
-installation whose updates are switched off takes only a security release from Invardia and says so; Microsoft's security images reach it in any case.
+once, without stopping a run that is going. A security release from Invardia is found by this check too: it starts the
+updater at once, which waits while a pipeline runs and installs the release between two runs. Every other release
+that changes SecurityInsight's code waits for the twice-daily update, 08:30 and 18:30 local time. An update that waited
+for a running pipeline starts within about five minutes after the pipeline has ended. Only an update marked urgent for
+your installation is different: the 15-minute check cancels the run that is going, installs the update, reads the new
+version back and starts a full run. An installation whose updates are switched off takes only a security release from
+Invardia and says so; Microsoft's security images reach it in any case.
 
 | | Community | Pro |
 |---|---|---|

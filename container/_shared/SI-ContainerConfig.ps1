@@ -2030,7 +2030,7 @@ function Get-SIEngineJobsGrant {
 #  ASSET TAGGING'S OWN IDENTITY (#236)
 # ==================================================================================================================
 # The asset-tagging job is the ONE SecurityInsight job that writes to the customer's tenant, so it never runs as the
-# collection identity above: it gets its own user-assigned identity (default 'uami-securityinsight-tagging') and this
+# collection identity above: it gets its own user-assigned identity (asset tagging's identity, by role -- the naming table) and this
 # plan. Its WRITE permissions are exactly the three the engine uses, and nothing else:
 #   * Defender for Endpoint Machine.ReadWrite.All -- machine tags (POST /api/machines/{id}/tags, AddOrRemoveTagForMultipleMachines)
 #   * Tag Contributor at the configured tagging scope(s) -- Azure resource tags (a merge of the tags, over REST)

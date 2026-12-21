@@ -30,8 +30,9 @@ param(
     [Parameter(Mandatory)][string]$SqlServer,
     [Parameter(Mandatory)][string]$SqlDatabase,
     [string]$ResourceGroupName,
-    # asset tagging's identity name; the default fits an install whose identities have not moved to the standard names yet
-    [string]$IdentityName = 'uami-securityinsight-tagging',
+    # asset tagging's identity name; not given = BY ROLE (#1755): the one this install has in -ResourceGroupName (an earlier
+    # release's name included), else the standard id-si-tagging
+    [string]$IdentityName = '',
     [string]$ClientId,
     [string]$UserName,
     [switch]$Apply
@@ -55,10 +56,30 @@ function Initialize-SIGrantSignIn {
     if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure -SubscriptionId $SubscriptionId }
 }
 
+. ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-InstallNames.ps1'))
+if (-not $ClientId -and -not $ResourceGroupName) { throw 'pass -ResourceGroupName (to find the identity by name) or -ClientId.' }
+$foundIds = @{}
+if (-not "$IdentityName".Trim()) {
+    # #1755: by role -- read only; never a hard-coded earlier name
+    $exists = $null
+    if ($ResourceGroupName) {
+        . Initialize-SIGrantSignIn
+        # an identity read here is kept: the lookup below does not read it a second time
+        $exists = { param($n) $i = Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroupName -Name $n -SubscriptionId $SubscriptionId -ErrorAction SilentlyContinue; if ($i) { $foundIds[$n] = $i }; [bool]$i }
+    }
+    # IDENTITY-MOVE-1 point 8: the identity the role's own job (caj-si-asset-tagging) SIGNS IN AS, by client id, wins over "exists
+    # in the resource group" (old and new both exist between a move's switch and its clean-up). Read only.
+    $roleJobs = @()
+    $clientIdOf = $null
+    if ($ResourceGroupName) {
+        try { $roleJobs = @(Get-SIContainerAppJob -ResourceGroupName $ResourceGroupName -Name 'caj-si-asset-tagging' -SubscriptionId $SubscriptionId) } catch { $roleJobs = @() }
+        $clientIdOf = { param($rid) $nm = ([string]$rid -split '/')[-1]; if ($foundIds.ContainsKey($nm)) { return $foundIds[$nm].ClientId }; $i = Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroupName -Name $nm -SubscriptionId $SubscriptionId -ErrorAction SilentlyContinue; if ($i) { $foundIds[$nm] = $i; $i.ClientId } }
+    }
+    $IdentityName = (Resolve-SIInstallRoleIdentity -Role taggingIdentity -Record ([pscustomobject]@{}) -Resources $roleJobs -ClientIdOf $clientIdOf -Exists $exists).Name
+}
 if (-not $ClientId) {
-    if (-not $ResourceGroupName) { throw 'pass -ResourceGroupName (to find the identity by name) or -ClientId.' }
     . Initialize-SIGrantSignIn
-    $id = Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroupName -Name $IdentityName -SubscriptionId $SubscriptionId -ErrorAction Stop
+    $id = if ($foundIds.ContainsKey($IdentityName)) { $foundIds[$IdentityName] } else { Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroupName -Name $IdentityName -SubscriptionId $SubscriptionId -ErrorAction Stop }
     $ClientId = [string]$id.ClientId
 }
 if (-not $UserName) { $UserName = $IdentityName }

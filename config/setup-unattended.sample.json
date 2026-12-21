@@ -43,7 +43,7 @@
     "ManagedIdentityName": null,
     "IncludeTagContributor": false
   },
-  "_Auth_Community_comment": "Used only when Flavour=Community. CredKind null (the default) -> a MANAGED IDENTITY: with Container.Enabled the Container Apps jobs' identity; on an Azure VM a user-assigned identity (ManagedIdentityName, null -> id-si-<ring>-<edition>-vm, or uami-securityinsight in your own RG) created in the install's resource group, attached to VmName in VmResourceGroup (null -> this VM) and granted the read-only permissions; on an Azure Arc server its own identity. Outside Azure no managed identity is possible: CredKind null -> a service principal by certificate. CredKind: ManagedIdentity|Cert|Secret (a client secret stays supported). DisplayName (service principal only) null -> 'SecurityInsight (<ring>-<edition>-<hosting>)', e.g. 'SecurityInsight (prod-community-vm)'. CredStorage: KeyVault|LocalCertStore|Inline (null -> LocalCertStore for Cert, Inline for Secret). KeyVaultName required when CredStorage=KeyVault. IncludeTagContributor=true also grants a service principal Tag Contributor -- needed ONLY by the asset-tagging engine, the one engine that can write.",
+  "_Auth_Community_comment": "Used only when Flavour=Community. CredKind null (the default) -> a MANAGED IDENTITY: with Container.Enabled the Container Apps jobs' identity; on an Azure VM a user-assigned identity (ManagedIdentityName, null -> id-si-<ring>-<edition>-vm, or in your own RG the identity it already has, else id-si-engine) created in the install's resource group, attached to VmName in VmResourceGroup (null -> this VM) and granted the read-only permissions; on an Azure Arc server its own identity. Outside Azure no managed identity is possible: CredKind null -> a service principal by certificate. CredKind: ManagedIdentity|Cert|Secret (a client secret stays supported). DisplayName (service principal only) null -> 'SecurityInsight (<ring>-<edition>-<hosting>)', e.g. 'SecurityInsight (prod-community-vm)'. CredStorage: KeyVault|LocalCertStore|Inline (null -> LocalCertStore for Cert, Inline for Secret). KeyVaultName required when CredStorage=KeyVault. IncludeTagContributor=true also grants a service principal Tag Contributor -- needed ONLY by the asset-tagging engine, the one engine that can write.",
 
   "EntraDiag": {
     "Enabled": false
@@ -57,7 +57,7 @@
     "UseKEDA":         true,
     "KedaMaxReplicas": 30
   },
-  "_Container_comment": "Enabled=true provisions ACR + Container Apps Environment + KEDA-scaled Jobs. AcrName / EnvName null -> in a default-named RG acrsi<ring><edition>ca01 / cae-si-<ring>-<edition>-ca (and the jobs' identity id-si-<ring>-<edition>-ca); in your own RG the names earlier releases used (acr<rg>, cae-securityinsight, uami-securityinsight). Requires `az` CLI installed + `az login`.",
+  "_Container_comment": "Enabled=true provisions ACR + Container Apps Environment + KEDA-scaled Jobs. AcrName / EnvName null -> in a default-named RG acrsi<ring><edition>ca01 / cae-si-<ring>-<edition>-ca (and the jobs' identity id-si-<ring>-<edition>-ca); in your own RG the names earlier releases used (acr<rg>, cae-securityinsight) and the jobs' identity it already has, else id-si-engine. Requires `az` CLI installed + `az login`.",
 
   "Smtp": {
     "Server":     null,

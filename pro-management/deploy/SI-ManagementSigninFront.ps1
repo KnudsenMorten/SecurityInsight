@@ -128,7 +128,8 @@ function Invoke-SISigninFrontCutover {
         [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$TenantId,
         [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$SignInClientId,
         [Parameter(Mandatory)][string]$RegistryName,
-        [string]$AppName = 'ca-si-management', [string]$IdentityName = 'uami-si-management',
+        # '' = BY ROLE (#1755): the web identity attached to the web app (an earlier release's name included), else id-si-web
+        [string]$AppName = 'ca-si-management', [string]$IdentityName = '',
         # the SecurityInsight folder of the release / tree (the pin and the component's source are found from it)
         [string]$SIRoot = ([IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..'))),
         [switch]$Off, [switch]$KeepClientSecrets, [switch]$Apply,
@@ -146,6 +147,7 @@ function Invoke-SISigninFrontCutover {
     if (-not $before) { throw ('The web app {0} was not found in {1}.' -f $AppName, $ResourceGroup) }
     $appPath = Get-SIManagementContainerAppPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $AppName
     $state = Get-SISigninFrontState -App $before -ContainerName ([string]$pin.containerName)
+    if (-not "$IdentityName".Trim()) { $IdentityName = Resolve-SIManagementIdentityName -Role webIdentity -App $before -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
 
     # ---------------------------------------------------------------------------------------------------- the way back
     if ($Off) {

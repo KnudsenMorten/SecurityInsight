@@ -94,7 +94,7 @@ public sealed class GetStartedModel : PageModel
     public string RecipientVersion { get; private set; } = "";
 
     /// The permissions step: this install's names for the prefilled fix commands (settings + the Jobs section).
-    public PermissionFixInstall PermissionInstall => GetStartedPermissionFix.Resolve(Result.Facts?.Settings, _jobOptions.Value);
+    public PermissionFixInstall PermissionInstall => GetStartedPermissionFix.Resolve(Result.Facts?.Settings, _jobOptions.Value, Result.Facts?.InstallNames);
 
     public static string Href(string id) => "/Admin/GetStarted?step=" + Uri.EscapeDataString(id);
 

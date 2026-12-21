@@ -932,9 +932,15 @@ function Get-SIHeartbeatSetupPlan {
     }
     # 3.1.97 (framework HEARTBEAT-FIELDS v14): the install's own resource group, the heartbeat's ARM scope (behind SendResourceGroup)
     $rgName = ''; try { if (Get-Command -Name Get-SIHeartbeatArmScope -ErrorAction SilentlyContinue) { $rgName = [string](Get-SIHeartbeatArmScope).Rg } } catch { $rgName = '' }
-    $rep = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $NowUtc -Permissions $permSet -GetStarted $gsSteps -ResourceGroup $rgName
+    # #1758 (framework ENDPOINTS 8.9 / HEARTBEAT-FIELDS v14): the install's links, the heartbeat's own list -- behind the
+    # setup report's ring switch and the customer's SI_Telemetry_SendEndpoints (Get-SISetupReportEndpoints); never the report
+    $epSetup = @(); try { $epSetup = @(Get-SISetupReportEndpoints -Endpoints @(if ($Context.PSObject.Properties['Endpoints']) { @($Context.Endpoints) }) -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null })) } catch { $epSetup = @() }
+    $rep = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $NowUtc -Permissions $permSet -GetStarted $gsSteps -ResourceGroup $rgName -Endpoints $epSetup
     if (-not $rep) { return $null }
-    [pscustomobject]@{ Report = $rep; Minimum = $(if ($scope -eq 'all') { New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope 'minimum' -Now $NowUtc } else { $null })
+    # the minimum report (no Endpoints, no extras) is the ONE resend when Invardia does not take the report: for scope 'all', and
+    # #1758 whenever the report carries Endpoints (a bad list refuses the whole report at Invardia)
+    $needMin = ($scope -eq 'all' -or [bool]$rep.PSObject.Properties['Endpoints'])
+    [pscustomobject]@{ Report = $rep; Minimum = $(if ($needMin) { New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope 'minimum' -Now $NowUtc } else { $null })
                        States = $states; Line = (ConvertTo-SISetupControlLine -States $states) }
 }
 

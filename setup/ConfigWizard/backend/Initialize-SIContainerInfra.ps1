@@ -49,8 +49,8 @@
 
 .PARAMETER ManagedIdentityName
     The engine jobs' user-assigned identity. Default: the saved name; else id-si-<ring>-<edition>-<hosting> in a
-    pattern resource group; else 'uami-securityinsight' (the name every earlier release created). Saved in the
-    config, so a later re-run of Bootstrap-ContainerAppJob.ps1 finds the same identity.
+    pattern resource group; else by role in Bootstrap-ContainerAppJob.ps1 (the identity the resource group already has,
+    else id-si-engine). Saved in the config, so a later re-run of Bootstrap-ContainerAppJob.ps1 finds the same identity.
 
 .PARAMETER UseKEDA
     Default $true. Provisions producer + worker job pairs per engine with
@@ -182,13 +182,15 @@ else {
     $AcrName = [string]$acrPicks['Acr']
 }
 $EnvName             = _PickName $EnvName 'SI_Bootstrap_EnvName' 'ContainerEnv' 'cae-securityinsight'
-$ManagedIdentityName = _PickName $ManagedIdentityName 'SI_Bootstrap_ManagedIdentityName' 'ManagedIdentity' 'uami-securityinsight'
+# #1755: no saved or pattern name = '' -- Bootstrap-ContainerAppJob.ps1 resolves it BY ROLE (the identity the resource group
+# already has, an earlier release's name included, else id-si-engine)
+$ManagedIdentityName = _PickName $ManagedIdentityName 'SI_Bootstrap_ManagedIdentityName' 'ManagedIdentity' ''
 
 _Info ("RG             : {0}" -f $ResourceGroupName)
 _Info ("Location       : {0}" -f $Location)
 _Info ("ACR            : {0}" -f $AcrName)
 _Info ("CAE            : {0}" -f $EnvName)
-_Info ("Identity       : {0}" -f $ManagedIdentityName)
+_Info ("Identity       : {0}" -f $(if ($ManagedIdentityName) { $ManagedIdentityName } else { '(the one the resource group has, else id-si-engine)' }))
 _Info ("KEDA           : {0} (max replicas {1})" -f $UseKEDA, $KedaMaxReplicas)
 
 # ---------- Set $global:SI_Bootstrap_* so Bootstrap-ContainerAppJob's layered resolver picks them up ----------

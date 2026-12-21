@@ -246,9 +246,11 @@ Describe 'sign-in: the local setup wizard defaults to a managed identity' {
         (Resolve-SIWizardSignIn -HostType azureVMMI -ExistingAppId 'app').CredKind | Should -Be 'Cert'
         { Resolve-SIWizardSignIn -CredKind Password } | Should -Throw
     }
-    It 'the identity name follows the resource group pattern, else the name earlier releases used' {
+    It 'the identity name follows the resource group pattern, else BY ROLE: the earlier identity the group has, else id-si-engine (#1755)' {
         Get-SIWizardIdentityName -ResourceGroupName 'rg-si-prod-community-vm' | Should -Be ((Get-SISetupNamesFromResourceGroup -ResourceGroupName 'rg-si-prod-community-vm').ManagedIdentity)
-        Get-SIWizardIdentityName -ResourceGroupName 'rg-customer' | Should -Be 'uami-securityinsight'
+        Get-SIWizardIdentityName -ResourceGroupName 'rg-customer' | Should -Be 'id-si-engine' -Because 'a new install gets the standard name'
+        Get-SIWizardIdentityName -ResourceGroupName 'rg-customer' -Exists { param($n) $n -eq 'uami-securityinsight' } | Should -Be 'uami-securityinsight' -Because 'an existing install keeps the identity it has'
+        Get-SIWizardIdentityName -ResourceGroupName 'rg-customer' -Exists { param($n) throw 'not readable' } | Should -Be 'id-si-engine'
         Get-SIWizardIdentityName -Name 'id-mine' -ResourceGroupName 'rg-si-prod-community-vm' | Should -Be 'id-mine'
     }
     It 'attaching the identity to a VM keeps its system-assigned and other identities; already attached = no change' {

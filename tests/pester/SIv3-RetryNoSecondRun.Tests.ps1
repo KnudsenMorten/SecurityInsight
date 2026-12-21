@@ -262,6 +262,47 @@ Describe '#1750 the gap after the lock is released: one job execution, one start
         ($script:Logs -join "`n") | Should -Match 'this execution already asked for it \(request \d+, cancelled\)'
     }
 
+    It '(k) #1760 (3.1.110): a LATER execution whose Run now was kept on a waiting row of another is kept on it -- its retry after that run never runs again' {
+        # another runner holds the install: execution A asks, then execution B asks the same -- kept once
+        ($script:Ctl.AcquireLock('caj-si-flow-other', 'pipeline runner', 15)).Acquired | Should -BeTrue
+        $script:LastRun = [pscustomobject]@{ FlowRunId = 'R0'; State = 'Running'; Outcome = 'New'; Scope = 'pipeline'; StartedUtc = $script:QClock.AddHours(-1); EndedUtc = $null
+                                             HeartbeatUtc = $script:QClock; LastSlotUtc = $script:T0; Steps = @() }
+        (Invoke-ExecDrain -Request (New-ExecRequest -Exec 'caj-si-flow-a') -Holder 'caj-si-flow-a').Outcome | Should -Be 'Busy'
+        (Invoke-ExecDrain -Request (New-ExecRequest -Exec 'caj-si-flow-b') -Holder 'caj-si-flow-b').Outcome | Should -Be 'Busy'
+        $rows = @(Get-QueueRows)
+        $rows.Count | Should -Be 1 -Because 'kept once'
+        [string]$rows[0].Execution | Should -BeExactly 'caj-si-flow-a'
+        @($rows[0].AlsoExecutions) | Should -Be @('caj-si-flow-b') -Because 'the later execution is kept on the row that serves it'
+        # the earlier run ends; the next wake-up runs the request once
+        $script:Ctl.ReleaseLock('caj-si-flow-other')
+        $script:LastRun = [pscustomobject]@{ FlowRunId = 'R0'; State = 'Succeeded'; Outcome = 'New'; Scope = 'pipeline'; StartedUtc = $script:T0; EndedUtc = $script:T0.AddHours(1)
+                                             HeartbeatUtc = $script:T0.AddHours(1); LastSlotUtc = $script:T0; Steps = @() }
+        $null = Invoke-ExecDrain -Request $null -Holder 'caj-si-flow-z'
+        @($script:RunLog) | Should -Be @('pipeline|')
+        # THE RETRY of the later execution (its pod replaced): nothing queued, nothing run
+        $out = Invoke-ExecDrain -Request (New-ExecRequest -Exec 'caj-si-flow-b') -Holder 'caj-si-flow-b'
+        @($script:RunLog) | Should -Be @('pipeline|') -Because 'one start, one run -- also for the execution that was kept as a later one'
+        @($out.Queued).Count | Should -Be 0
+        @(Get-QueueRows).Count | Should -Be 1
+        ($script:Logs -join "`n") | Should -Match 'this execution already asked for it \(request \d+, done\)'
+    }
+
+    It '(k2) #1760: the beat-requeue copy keeps no later execution (they stay on the original); the copy runs later, the later execution''s retry runs nothing' {
+        ($script:Ctl.Enqueue((New-ExecRequest -Exec 'caj-si-flow-a'))).Outcome | Should -Be 'Queued'
+        ($script:Ctl.Enqueue((New-ExecRequest -Exec 'caj-si-flow-b'))).Outcome | Should -Be 'Deduplicated'
+        $script:RunOne = { param($Req, $Prev, $Fid) $script:RunLog.Add('busy'); [pscustomobject]@{ FlowRunId = $Fid; State = 'Running'; Outcome = 'Busy' } }
+        (Invoke-ExecDrain -Request $null -Holder 'caj-si-flow-y').Outcome | Should -Be 'Blocked'
+        $waiting = @(Get-QueueRows | Where-Object { $_.State -eq 'Queued' })
+        $waiting.Count | Should -Be 1
+        $waiting[0].PSObject.Properties['Execution'] | Should -BeNullOrEmpty
+        $waiting[0].PSObject.Properties['AlsoExecutions'] | Should -BeNullOrEmpty -Because 'the copy keeps no later execution'
+        $orig = @(Get-QueueRows | Where-Object { $_.Outcome -eq 'Requeued' })[0]
+        @($orig.AlsoExecutions) | Should -Be @('caj-si-flow-b')
+        $q = $script:Ctl.Enqueue((New-ExecRequest -Exec 'caj-si-flow-b'))
+        $q.Outcome | Should -Be 'SameExecution'; [long]$q.Id | Should -Be ([long]$orig.Id)
+        @(Get-QueueRows | Where-Object { $_.State -eq 'Queued' }).Count | Should -Be 1 -Because 'the copy still waits -- never lost'
+    }
+
     It 'wiring: the runner names its execution on every Run now; Enqueue stays as the outside callers send it; the drain answers SameExecution before it queues' {
         $run = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'engine/flow/Invoke-SIJobFlowRun.ps1')
         $run | Should -Match ([regex]::Escape('$pipeExecution = [string]$env:CONTAINER_APP_JOB_EXECUTION_NAME'))
@@ -276,6 +317,7 @@ Describe '#1750 the gap after the lock is released: one job execution, one start
         $src.IndexOf("'SameExecution'") | Should -BeGreaterThan $src.IndexOf('$Control.Enqueue($Request)')
         $src.IndexOf("'SameExecution'") | Should -BeLessThan $src.IndexOf('$queued.Add($Request)')
         $src | Should -Match ([regex]::Escape("if (`$back.PSObject.Properties['Execution']) { `$back.Execution = '' }"))
+        $src | Should -Match ([regex]::Escape("if (`$back.PSObject.Properties['AlsoExecutions']) { `$back.AlsoExecutions = [string[]]@() }"))
     }
 }
 
@@ -301,14 +343,20 @@ Describe '#1750 on the runner''s SQL Server: the shipped statement, an older tab
         $script:QueueWaiting = [regex]::Match($script:Pro, 'CREATE UNIQUE INDEX UX_PipelineQueue_Waiting ON cfg\.PipelineQueue[^\r\n]*').Value
         $script:ExecColumn = [regex]::Match($script:Pro, "IF COL_LENGTH\('cfg\.PipelineQueue', 'Execution'\) IS NULL\r?\nALTER TABLE cfg\.PipelineQueue ADD Execution NVARCHAR\(128\) NULL;").Value
         $script:ExecIndex = [regex]::Match($script:Pro, "IF NOT EXISTS \(SELECT 1 FROM sys\.indexes WHERE name = 'IX_PipelineQueue_Execution' AND object_id = OBJECT_ID\('cfg\.PipelineQueue'\)\)\r?\nCREATE INDEX IX_PipelineQueue_Execution ON cfg\.PipelineQueue \(Execution\);").Value
+        # 3.1.110 (#1760): the later executions' column and its filtered index
+        $script:AlsoColumn = [regex]::Match($script:Pro, "IF COL_LENGTH\('cfg\.PipelineQueue', 'AlsoExecutions'\) IS NULL\r?\nALTER TABLE cfg\.PipelineQueue ADD AlsoExecutions NVARCHAR\(2000\) NULL;").Value
+        $script:AlsoIndex = [regex]::Match($script:Pro, "IF NOT EXISTS \(SELECT 1 FROM sys\.indexes WHERE name = 'IX_PipelineQueue_AlsoExecutions' AND object_id = OBJECT_ID\('cfg\.PipelineQueue'\)\)\r?\nCREATE INDEX IX_PipelineQueue_AlsoExecutions ON cfg\.PipelineQueue [^\r\n]*;").Value
         function script:New-RetryDb {
-            param([switch]$WithExecution)
+            param([switch]$WithExecution, [switch]$WithAlso)
             $db = 'siretry_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
             [void](& $script:SqlInv 'master' "CREATE DATABASE [$db]" @{} 'nonquery')
             [void](& $script:SqlInv $db "IF SCHEMA_ID(N'cfg') IS NULL EXEC (N'CREATE SCHEMA cfg');" @{} 'nonquery')
             foreach ($x in @($script:QueueTable, $script:QueueWaiting)) { $x | Should -Not -BeNullOrEmpty; [void](& $script:SqlInv $db $x @{} 'nonquery') }
             if ($WithExecution) {
                 foreach ($x in @($script:ExecColumn, $script:ExecIndex)) { $x | Should -Not -BeNullOrEmpty -Because 'the schema file carries the column and its index'; [void](& $script:SqlInv $db $x @{} 'nonquery') }
+            }
+            if ($WithAlso) {
+                foreach ($x in @($script:AlsoColumn, $script:AlsoIndex)) { $x | Should -Not -BeNullOrEmpty -Because 'the schema file carries the 3.1.110 column and its index'; [void](& $script:SqlInv $db $x @{} 'nonquery') }
             }
             $db
         }
@@ -353,6 +401,86 @@ Describe '#1750 on the runner''s SQL Server: the shipped statement, an older tab
         } finally { Remove-RetryDb $db }
     }
 
+    It '(j4) #1760 (3.1.110): a LATER execution merged into a waiting row of another is kept on it (AlsoExecutions) -- its retry is SameExecution whatever the row''s state; no row added' {
+        $db = New-RetryDb -WithExecution -WithAlso
+        try {
+            $iv = $script:SqlInv; $seam = { param($Query, $Params, $Mode) & $iv $db $Query $Params $Mode }.GetNewClosure()
+            $ctl = New-SIPipelineSqlControl -Invoke $seam
+            $a = $ctl.Enqueue((New-RetryRequest 'caj-si-flow-a'))
+            $a.Outcome | Should -Be 'Queued'
+            $b = $ctl.Enqueue((New-RetryRequest 'caj-si-flow-b'))
+            $b.Outcome | Should -Be 'Deduplicated'; [long]$b.Id | Should -Be ([long]$a.Id)
+            [string](& $iv $db 'SELECT Execution FROM cfg.PipelineQueue WHERE Id = @i' @{ i = [long]$a.Id } 'scalar') | Should -BeExactly 'caj-si-flow-a' -Because 'the first execution stays on the row'
+            [string](& $iv $db 'SELECT AlsoExecutions FROM cfg.PipelineQueue WHERE Id = @i' @{ i = [long]$a.Id } 'scalar') | Should -BeExactly '|caj-si-flow-b|'
+            # a third, and the second once more while it waits: kept once each
+            ($ctl.Enqueue((New-RetryRequest 'caj-si-flow-c'))).Outcome | Should -Be 'Deduplicated'
+            $again = $ctl.Enqueue((New-RetryRequest 'caj-si-flow-b'))
+            $again.Outcome | Should -Be 'SameExecution'; $again.State | Should -Be 'Queued'
+            [string](& $iv $db 'SELECT AlsoExecutions FROM cfg.PipelineQueue WHERE Id = @i' @{ i = [long]$a.Id } 'scalar') | Should -BeExactly '|caj-si-flow-b|caj-si-flow-c|'
+            # the row runs, then ends: the retry of the LATER execution never queues a second run
+            [void](& $iv $db "UPDATE cfg.PipelineQueue SET State = N'Running', FlowRunId = N'R1' WHERE Id = @i" @{ i = [long]$a.Id } 'nonquery')
+            $r1 = $ctl.Enqueue((New-RetryRequest 'caj-si-flow-b'))
+            $r1.Outcome | Should -Be 'SameExecution'; [long]$r1.Id | Should -Be ([long]$a.Id); $r1.State | Should -Be 'Running'
+            [void](& $iv $db "UPDATE cfg.PipelineQueue SET State = N'Done', Outcome = N'Succeeded' WHERE Id = @i" @{ i = [long]$a.Id } 'nonquery')
+            foreach ($x in 'caj-si-flow-b', 'caj-si-flow-c', 'caj-si-flow-a') {
+                $r2 = $ctl.Enqueue((New-RetryRequest $x))
+                $r2.Outcome | Should -Be 'SameExecution' -Because $x; [long]$r2.Id | Should -Be ([long]$a.Id); $r2.State | Should -Be 'Done'
+            }
+            [int](& $iv $db 'SELECT COUNT(*) FROM cfg.PipelineQueue' @{} 'scalar') | Should -Be 1 -Because 'no request duplicated, none lost'
+            # a name a prefix of another is not taken for it ('|' bounds every name)
+            ($ctl.Enqueue((New-RetryRequest 'caj-si-flow'))).Outcome | Should -Be 'Queued'
+            # another execution, no execution: as before
+            ($ctl.Enqueue((New-RetryRequest '' 'step' 'asset-datasync'))).Outcome | Should -Be 'Queued'
+            [int](& $iv $db 'SELECT COUNT(*) FROM cfg.PipelineQueue WHERE AlsoExecutions IS NOT NULL' @{} 'scalar') | Should -Be 1
+        } finally { Remove-RetryDb $db }
+    }
+
+    It '(j4 b) #1760: the beat-requeue copy names no execution and keeps no later ones -- they stay on the original; the copy is never lost' {
+        $db = New-RetryDb -WithExecution -WithAlso
+        try {
+            $iv = $script:SqlInv; $seam = { param($Query, $Params, $Mode) & $iv $db $Query $Params $Mode }.GetNewClosure()
+            $ctl = New-SIPipelineSqlControl -Invoke $seam
+            $a = $ctl.Enqueue((New-RetryRequest 'caj-si-flow-a'))
+            ($ctl.Enqueue((New-RetryRequest 'caj-si-flow-b'))).Outcome | Should -Be 'Deduplicated'
+            # the drain's requeue: the original Done 'Requeued', its copy (the row as read by Next) queued again
+            $next = $ctl.NextQueued()
+            [void](& $iv $db "UPDATE cfg.PipelineQueue SET State = N'Done', Outcome = N'Requeued' WHERE Id = @i" @{ i = [long]$a.Id } 'nonquery')
+            $back = $next; $back.Id = 0
+            if ($back.PSObject.Properties['Execution']) { $back.Execution = '' }
+            if ($back.PSObject.Properties['AlsoExecutions']) { $back.AlsoExecutions = [string[]]@() }
+            $copy = $ctl.Enqueue($back)
+            $copy.Outcome | Should -Be 'Queued'
+            (& $iv $db 'SELECT Execution FROM cfg.PipelineQueue WHERE Id = @i' @{ i = [long]$copy.Id } 'scalar') -is [DBNull] | Should -BeTrue
+            (& $iv $db 'SELECT AlsoExecutions FROM cfg.PipelineQueue WHERE Id = @i' @{ i = [long]$copy.Id } 'scalar') -is [DBNull] | Should -BeTrue
+            $rb = $ctl.Enqueue((New-RetryRequest 'caj-si-flow-b'))
+            $rb.Outcome | Should -Be 'SameExecution'; [long]$rb.Id | Should -Be ([long]$a.Id) -Because 'the later execution stays on the original, as the first does'
+            [string](& $iv $db "SELECT State FROM cfg.PipelineQueue WHERE Id = @i" @{ i = [long]$copy.Id } 'scalar') | Should -Be 'Queued' -Because 'the copy still waits to run'
+        } finally { Remove-RetryDb $db }
+    }
+
+    It '(j5) #1760: a database without the 3.1.110 column (the update has not reached it) dedups as 3.1.109; a name with ''|'' is never written into the list' {
+        $db = New-RetryDb -WithExecution
+        try {
+            $iv = $script:SqlInv; $seam = { param($Query, $Params, $Mode) & $iv $db $Query $Params $Mode }.GetNewClosure()
+            $ctl = New-SIPipelineSqlControl -Invoke $seam
+            ($ctl.Enqueue((New-RetryRequest 'caj-si-flow-a'))).Outcome | Should -Be 'Queued'
+            ($ctl.Enqueue((New-RetryRequest 'caj-si-flow-b'))).Outcome | Should -Be 'Deduplicated'
+            ($ctl.Enqueue((New-RetryRequest 'caj-si-flow-b'))).Outcome | Should -Be 'Deduplicated' -Because 'without the column a later execution is not kept (3.1.109)'
+        } finally { Remove-RetryDb $db }
+        $db = New-RetryDb -WithExecution -WithAlso
+        try {
+            $iv = $script:SqlInv; $seam = { param($Query, $Params, $Mode) & $iv $db $Query $Params $Mode }.GetNewClosure()
+            $ctl = New-SIPipelineSqlControl -Invoke $seam
+            ($ctl.Enqueue((New-RetryRequest 'caj-si-flow-a'))).Outcome | Should -Be 'Queued'
+            ($ctl.Enqueue((New-RetryRequest 'x|y'))).Outcome | Should -Be 'Deduplicated'
+            (& $iv $db 'SELECT AlsoExecutions FROM cfg.PipelineQueue' @{} 'scalar') -is [DBNull] | Should -BeTrue -Because 'a name with the separator is never kept (it could match another)'
+            # the 2000-character bound: a list that is full keeps the row as it is (the request is still served -- Deduplicated)
+            [void](& $iv $db "UPDATE cfg.PipelineQueue SET AlsoExecutions = N'|' + REPLICATE(N'z', 1990) + N'|'" @{} 'nonquery')
+            ($ctl.Enqueue((New-RetryRequest 'caj-si-flow-long'))).Outcome | Should -Be 'Deduplicated'
+            [int](& $iv $db 'SELECT LEN(AlsoExecutions) FROM cfg.PipelineQueue' @{} 'scalar') | Should -Be 1992
+        } finally { Remove-RetryDb $db }
+    }
+
     It '(j2) a table without the column (a database the update has not reached): EnqueueExecution compiles and queues as before' {
         $db = New-RetryDb
         try {
@@ -375,6 +503,11 @@ Describe '#1750 on the runner''s SQL Server: the shipped statement, an older tab
             $was = [regex]::Replace($script:Pro, '(?s)\r?\n-- 3\.1\.109 \(live 2026-12-20\): the job execution that asked.*?CREATE INDEX IX_PipelineQueue_Execution ON cfg\.PipelineQueue \(Execution\);\r?\n', "`n")
             $was | Should -Not -Be $script:Pro -Because 'the release before had no Execution column'
             $was | Should -Not -Match "COL_LENGTH\('cfg\.PipelineQueue', 'Execution'\)"
+            # 3.1.110 (#1760): nor the later executions' column
+            $was2 = [regex]::Replace($was, '(?s)\r?\n-- 3\.1\.110 \(#1760\): the LATER job executions.*?CREATE INDEX IX_PipelineQueue_AlsoExecutions ON cfg\.PipelineQueue [^\r\n]*;\r?\n', "`n")
+            $was2 | Should -Not -Be $was
+            $was = $was2
+            $was | Should -Not -Match 'AlsoExecutions'
             [IO.File]::WriteAllText((Join-Path $old 'sql/si-pro-settings.sql'), $was)
             [void](& $script:SqlInv 'master' "CREATE DATABASE [$db]" @{} 'nonquery')
             $iv = $script:SqlInv; $seam = { param($Query, $Params, $Mode) & $iv $db $Query $Params $Mode }.GetNewClosure()
@@ -388,6 +521,9 @@ Describe '#1750 on the runner''s SQL Server: the shipped statement, an older tab
             [int](& $iv $db "SELECT COL_LENGTH('cfg.PipelineQueue', 'Execution')" @{} 'scalar') | Should -Be 256 -Because 'NVARCHAR(128)'
             [int](& $iv $db "SELECT COUNT(*) FROM sys.indexes WHERE name = 'IX_PipelineQueue_Execution' AND object_id = OBJECT_ID('cfg.PipelineQueue')" @{} 'scalar') | Should -Be 1
             [int](& $iv $db 'SELECT COUNT(*) FROM cfg.PipelineQueue WHERE Execution IS NULL' @{} 'scalar') | Should -Be 1 -Because 'the request that waited is kept'
+            [int](& $iv $db "SELECT COL_LENGTH('cfg.PipelineQueue', 'AlsoExecutions')" @{} 'scalar') | Should -Be 4000 -Because '3.1.110: NVARCHAR(2000)'
+            [int](& $iv $db "SELECT COUNT(*) FROM sys.indexes WHERE name = 'IX_PipelineQueue_AlsoExecutions' AND object_id = OBJECT_ID('cfg.PipelineQueue') AND has_filter = 1" @{} 'scalar') | Should -Be 1
+            [int](& $iv $db 'SELECT COUNT(*) FROM cfg.PipelineQueue WHERE AlsoExecutions IS NULL' @{} 'scalar') | Should -Be 1
             # again: replay-safe
             (Invoke-SIProSchemaApply -SIRoot $script:SIRoot -Invoke $seam -Log { }).Action | Should -Be 'applied'
             # and the new statement works on the updated install

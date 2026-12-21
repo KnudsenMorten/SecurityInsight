@@ -33,7 +33,8 @@ param(
     [Parameter(Mandatory)][string]$ResourceGroup,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$SignInClientId,
     [string]$AppName = 'ca-si-management',
-    [string]$IdentityName = 'uami-si-management',
+    # not given = BY ROLE (#1755): the web identity attached to the web app, else the one the resource group has, else id-si-web
+    [string]$IdentityName = '',
     # The caller just made (or found) the credential for the web app's identity: a list that does not show it YET is read
     # again (6 tries, 10 s apart) instead of deciding "none" on a directory that has not caught up.
     [switch]$ExpectCredential,
@@ -50,6 +51,10 @@ Write-Host ('SecurityInsight Pro -- the web app''s sign-in credential (Set up ma
 
 # an existing sign-in of this process is reused (the deploy's, the guided install's); its tenant must be -TenantId
 $null = Connect-SIManagementRest -TenantId $TenantId -SubscriptionId $SubscriptionId
+if (-not "$IdentityName".Trim()) {
+    $app0 = $null; try { $app0 = Get-SIManagementContainerApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $AppName } catch { $app0 = $null }
+    $IdentityName = Resolve-SIManagementIdentityName -Role webIdentity -App $app0 -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+}
 $id = Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroup -Name $IdentityName -SubscriptionId $SubscriptionId -ErrorAction SilentlyContinue
 if (-not $id) { throw ('The web app''s identity {0} was not found in {1}.' -f $IdentityName, $ResourceGroup) }
 $app = Get-SIManagementContainerApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $AppName

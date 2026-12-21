@@ -25,6 +25,8 @@
 #>
 
 if (-not (Get-Command -Name ConvertTo-SIReportedRing -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-ReportedRing.ps1')) }
+# #1758 (framework ENDPOINTS 8.9 / HEARTBEAT-FIELDS v14): the install's own links on the setup report -- the heartbeat's list rules
+if (-not (Get-Command -Name ConvertTo-SITelemetryEndpointList -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-TelemetryEndpoints.ps1')) }
 
 function Get-SISetupUplinkState {
     <# The value of $script:SISetupUplink, made on first use in the scope that reads it: a function loaded by an outer script and called from an engine's script finds it set (the lists never depend on the caller's scope). #>
@@ -96,6 +98,13 @@ function Get-SISetupUplinkState {
     # 3.1.97 (framework HEARTBEAT-FIELDS v14 / ENDPOINTS 8.9): ResourceGroup -- the install's own resource group name, beside the
     # controls. LIVE at Invardia 2026-12-16 (d4d596334, migration 284; it takes it on the setup report too): always sent when
     # known and an Azure resource group name -- no switch.
+    # #1758 (framework ENDPOINTS 8.9 / HEARTBEAT-FIELDS v14): Endpoints -- the install's own links (the heartbeat's list: web, mcp)
+    # on the setup report too, after ResourceGroup. Invardia's setup report takes `Endpoints` (uplink.ts SETUP_FIELDS) but a bad
+    # list REFUSES the whole report, so a report carrying it that is not taken goes again ONCE as the minimum report without it.
+    # >>> THE SWITCH: SetupEndpointsRings -- Invardia ACCEPTED SI's shape 2026-12-21: every ring from 3.1.110.
+    # Per install SI_Uplink_SendSetupEndpoints ('on' / 'off' / a ring list); SI_Telemetry_SendEndpoints off still keeps it out.
+    SetupEndpointsRings = @(0, 1, 2, 3)
+    SetupEndpointsSetting = 'SI_Uplink_SendSetupEndpoints'
     # backup-configured: the daily configuration backup job and how old its last good run may be
     BackupJob       = 'caj-si-config-backup'
     BackupMaxDays   = 2
@@ -610,14 +619,60 @@ function Test-SISetupResourceGroupName {
     [bool]($Value -is [string] -and $Value -cmatch '^[\p{L}\p{Nd}._\-()]{1,90}$' -and -not $Value.EndsWith('.'))
 }
 
+function Resolve-SISetupEndpointsSwitch {
+    <# PURE. #1758: do the install's links go on the setup report? SI_Uplink_SendSetupEndpoints (setting) > the job variable
+       SI_UPLINK_SENDSETUPENDPOINTS > auto (SetupEndpointsRings) -- the shared rules of Resolve-SIUplinkFieldSwitch
+       (SI-HeartbeatJob.ps1); a process that has not loaded it gets the same rules here. -Value / -EnvValue: tests. Returns
+       @{ On; Setting; Reason }. #>
+    param([AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings)
+    $st = Get-SISetupUplinkState
+    $name = [string]$st.SetupEndpointsSetting
+    if ("$Value" -eq '__read__') { $Value = Get-Variable -Name $name -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
+    if ("$EnvValue" -eq '__read__') { $EnvValue = [Environment]::GetEnvironmentVariable($name.ToUpperInvariant()) }
+    if (-not $PSBoundParameters.ContainsKey('ConfirmedRings')) { $ConfirmedRings = @($st.SetupEndpointsRings) }
+    if (Get-Command -Name Resolve-SIUplinkFieldSwitch -ErrorAction SilentlyContinue) {
+        return (Resolve-SIUplinkFieldSwitch -Name $name -Value $Value -EnvValue ([string]$EnvValue) -Ring $Ring -ConfirmedRings $ConfirmedRings)
+    }
+    $rn = -1
+    if ($null -ne $Ring -and "$Ring".Trim() -ne '') { if (-not [int]::TryParse("$Ring", [ref]$rn)) { $rn = -1 } }
+    $set = ''
+    foreach ($v in @($Value, $EnvValue)) {
+        if ($null -eq $v) { continue }
+        if ($v -is [bool]) { $set = $(if ($v) { 'on' } else { 'off' }); break }
+        $s = ([string]$v).Trim().Trim('$').ToLowerInvariant()
+        if (-not $s) { continue }
+        $set = $s; break
+    }
+    if ($set -in @('on', 'true', 'yes', 'enabled')) { return [pscustomobject]@{ On = $true; Setting = 'on'; Reason = "$name is on" } }
+    if ($set -in @('off', 'false', 'no', 'disabled')) { return [pscustomobject]@{ On = $false; Setting = 'off'; Reason = "$name is off" } }
+    if ($set -match '^(ring\s*)?[0-3](\s*[,;]\s*(ring\s*)?[0-3])*$') {
+        $rings = @([regex]::Matches($set, '[0-3]') | ForEach-Object { [int]$_.Value })
+        return [pscustomobject]@{ On = ($rn -ge 0 -and $rings -contains $rn); Setting = $set; Reason = "$name is on for ring(s) $($rings -join ', ')" }
+    }
+    [pscustomobject]@{ On = ($rn -ge 0 -and @($ConfirmedRings) -contains $rn); Setting = 'auto'; Reason = "$name is auto (confirmed rings: $(if (@($ConfirmedRings).Count) { @($ConfirmedRings) -join ', ' } else { 'none' }))" }
+}
+
+function Get-SISetupReportEndpoints {
+    <# #1758. The setup report's Endpoints for this install: the checked list (ConvertTo-SITelemetryEndpointList: kind + url
+       (+ label), each kind once, at most 12, https only) of -Endpoints, only while the switch is on for the ring
+       (Resolve-SISetupEndpointsSwitch, -On overrides) AND the customer's own SI_Telemetry_SendEndpoints is on. Writes the
+       entries one by one (none = left out), so every caller collects them with @(...). #>
+    param([AllowNull()][object[]]$Endpoints, [AllowNull()]$Ring, [AllowNull()]$On = $null)
+    $send = if ($null -ne $On) { [bool]$On } else { [bool](Resolve-SISetupEndpointsSwitch -Ring $Ring).On }
+    if (-not $send -or -not (Test-SITelemetrySendEndpoints)) { return }
+    ConvertTo-SITelemetryEndpointList -Items $Endpoints
+}
+
 function New-SISetupReport {
     <#
         PURE. The Kind=setup record for the uplink, or $null when nothing is to be sent (not identified, or -Scope off).
         Every control of -Scope is in it (Get-SISetupControlIds); a control without a state in -States is 'unknown'. A state
         outside the closed list becomes 'unknown'; a value is kept only for a control declared with an enum and only when
         it is one of the enum's values. Ids in -States outside the scope are NOT sent (an unknown id rejects the report).
-        Fields: Schema, Kind, Product, Version, Ring, Edition, LastSeenUtc, [GetStarted], [Permissions, MissingIds], [ResourceGroup], Controls --
+        Fields: Schema, Kind, Product, Version, Ring, Edition, LastSeenUtc, [GetStarted], [Permissions, MissingIds], [ResourceGroup], [Endpoints], Controls --
         nothing else (Invardia refuses any other field on a setup report).
+        #1758: -Endpoints (Get-SISetupReportEndpoints: already switched and checked) adds Endpoints after ResourceGroup when
+        non-empty -- checked again here (ConvertTo-SITelemetryEndpointList), so a bad entry never reaches the wire.
         #1569: -Permissions (ConvertTo-SISetupPermissions) adds Permissions { expected, missing } + MissingIds only while
         SendPermissions is on (ON since #1624: the aggregate of every engine's newest check, ConvertTo-SISetupPermissionsFromRuns); -GetStarted (ConvertTo-SISetupGetStarted) adds GetStarted only while
         SendGetStarted is on (ON since 3.1.87: Invardia imported the hand-over's step ids).
@@ -625,7 +680,9 @@ function New-SISetupReport {
     param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$Catalog, [System.Collections.IDictionary]$States = @{},
           [ValidateSet('minimum', 'all', 'off')][string]$Scope = 'minimum', $Now, $Permissions, [object[]]$GetStarted,
           # 3.1.97: the install's own resource group (sent when it is an Azure resource group name; '' = not known, left out)
-          [AllowEmptyString()][AllowNull()][string]$ResourceGroup = '')
+          [AllowEmptyString()][AllowNull()][string]$ResourceGroup = '',
+          # #1758: the install's links (Get-SISetupReportEndpoints); none = left out
+          [AllowNull()][object[]]$Endpoints)
     if ($Scope -eq 'off') { return $null }
     if ("$($Context.Mode)" -ne 'identified') { return $null }
     $ts = if ($Now) { ([datetime]$Now).ToUniversalTime() } else { [datetime]::UtcNow }
@@ -656,6 +713,10 @@ function New-SISetupReport {
         $o['MissingIds'] = [string[]]@($Permissions.MissingIds)
     }
     if (Test-SISetupResourceGroupName $ResourceGroup) { $o['ResourceGroup'] = $ResourceGroup }
+    if ($null -ne $Endpoints) {
+        $eps = @(ConvertTo-SITelemetryEndpointList -Items $Endpoints)
+        if ($eps.Count) { $o['Endpoints'] = [object[]]$eps }
+    }
     $o['Controls'] = $controls.ToArray()
     [pscustomobject]$o
 }

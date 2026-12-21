@@ -42,7 +42,7 @@ BeforeAll {
                          # the shared image-update job's adoption: the registry uses repository permissions (a finding)
                          'si-upd-0815')
     # Invardia's validator (packages/core/src/uplink.ts SETUP_FIELDS): the only fields a setup report may carry.
-    $script:SetupFields = @('Schema', 'Kind', 'Product', 'Version', 'Ring', 'Edition', 'LastSeenUtc', 'GetStarted', 'Findings', 'Permissions', 'MissingIds', 'Controls')
+    $script:SetupFields = @('Schema', 'Kind', 'Product', 'Version', 'Ring', 'Edition', 'LastSeenUtc', 'GetStarted', 'Findings', 'Permissions', 'MissingIds', 'Controls', 'LicenceId', 'Endpoints', 'ResourceGroup')
     $script:Catalog = Get-SISetupCatalog -SIRoot $script:SIRoot
 
     function script:New-Ctx([string]$Mode = 'identified', [string]$Dir, $Ring = $null) {
@@ -314,5 +314,128 @@ Describe 'the setup report on the wire' {
         $setups = @($script:Posts | Where-Object { $_.Kind -eq 'setup' })
         $setups.Count | Should -Be 1
         (@($setups[0].Controls | ForEach-Object { $_.id } | Sort-Object) -join ',') | Should -Be (@($script:InvardiaMinimum | Sort-Object) -join ',')
+    }
+}
+
+Describe '#1758 the setup report carries the install''s links (framework ENDPOINTS 8.9 / HEARTBEAT-FIELDS v14)' {
+    BeforeAll {
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatJob.ps1')
+        # >>> the rings the switch is on for in 'auto' (SetupEndpointsRings) -- the ONE line to change with the switch
+        $script:EpRings = @(0, 1, 2, 3)
+        $script:Links = @(@{ kind = 'web'; url = 'https://ca-si-management.example.azurecontainerapps.io' }, @{ kind = 'mcp'; url = 'https://ca-si-mcp.example.azurecontainerapps.io' })
+        function script:New-EpCtx($Ring = 1, [object[]]$Endpoints = $script:Links) { $c = New-Ctx identified 'x' $Ring; $c | Add-Member -NotePropertyName 'Endpoints' -NotePropertyValue $Endpoints -Force; $c }
+        # Invardia's validateEndpoints (packages/core/src/endpoints.ts), written here independently: an array of <= 12 objects,
+        # keys only kind / url / label (any case, role too), kind ^[a-z][a-z0-9-]{1,30}$, url https with a host and no user /
+        # password / query / fragment / white space / quotes, <= 400; label a string <= 60 without control characters or < >; each kind once
+        function script:Test-InvardiaEndpoints($List) {
+            if (-not ($List -is [array]) -or @($List).Count -gt 12) { return $false }
+            $seen = @{}
+            foreach ($x in @($List)) {
+                $names = @($x.PSObject.Properties.Name)
+                if (@($names | Where-Object { $_ -notin @('kind', 'Kind', 'role', 'Role', 'url', 'Url', 'label', 'Label') }).Count) { return $false }
+                if ($x.PSObject.Properties['label'] -and ($x.label -isnot [string] -or $x.label.Length -gt 60 -or $x.label -match '[\x00-\x1f<>]')) { return $false }
+                if ([string]$x.kind -cnotmatch '^[a-z][a-z0-9-]{1,30}$' -or $seen.ContainsKey([string]$x.kind)) { return $false }
+                $u = [string]$x.url
+                if ($u.Length -gt 400 -or -not $u.StartsWith('https://') -or $u -match '[\s"''<>\\`{}|^?#]') { return $false }
+                $uri = $null; if (-not [Uri]::TryCreate($u, 'Absolute', [ref]$uri) -or $uri.UserInfo -or -not $uri.Host) { return $false }
+                $seen[[string]$x.kind] = 1
+            }
+            $true
+        }
+    }
+    BeforeEach { Reset-Telemetry; $global:SI_Uplink_SendSetupEndpoints = $null; $global:SI_Telemetry_SendEndpoints = $null }
+    AfterAll { $global:SI_Uplink_SendSetupEndpoints = $null; $global:SI_Telemetry_SendEndpoints = $null }
+
+    It 'the switch in auto follows SetupEndpointsRings on ring <r>' -TestCases @(@{ r = 0 }, @{ r = 1 }, @{ r = 2 }, @{ r = 3 }) {
+        (@((Get-SISetupUplinkState).SetupEndpointsRings) -join ',') | Should -BeExactly (@($script:EpRings) -join ',')
+        (Resolve-SISetupEndpointsSwitch -Ring $r -Value $null -EnvValue $null).On | Should -Be (@($script:EpRings) -contains $r)
+        $l = @(Get-SISetupReportEndpoints -Endpoints $script:Links -Ring $r)
+        $l.Count | Should -Be $(if (@($script:EpRings) -contains $r) { 2 } else { 0 })
+    }
+    It 'per install: on / off / a ring list; an unknown ring is off unless on' {
+        (Resolve-SISetupEndpointsSwitch -Ring 2 -Value 'on' -EnvValue $null).On | Should -BeTrue
+        (Resolve-SISetupEndpointsSwitch -Ring 2 -Value 'off' -EnvValue $null).On | Should -BeFalse
+        (Resolve-SISetupEndpointsSwitch -Ring 1 -Value '1' -EnvValue $null).On | Should -BeTrue
+        (Resolve-SISetupEndpointsSwitch -Ring $null -Value $null -EnvValue $null).On | Should -BeFalse
+        (Resolve-SISetupEndpointsSwitch -Ring 3 -Value $null -EnvValue 'on').On | Should -BeTrue -Because 'the job variable SI_UPLINK_SENDSETUPENDPOINTS'
+    }
+    It 'on: Endpoints after ResourceGroup and before Controls; each entry exactly kind, url (, label); Invardia''s check passes' {
+        $eps = @(Get-SISetupReportEndpoints -Endpoints $script:Links -Ring 1 -On $true)
+        $r = New-SISetupReport -Context (New-EpCtx) -Catalog $script:Catalog -Now $script:Now -ResourceGroup 'rg-si-test' -Endpoints $eps
+        $names = @($r.PSObject.Properties.Name)
+        [array]::IndexOf($names, 'Endpoints') | Should -Be ([array]::IndexOf($names, 'ResourceGroup') + 1)
+        $names[-1] | Should -BeExactly 'Controls'
+        foreach ($n in $names) { $script:SetupFields | Should -Contain $n }
+        @($r.Endpoints).Count | Should -Be 2
+        foreach ($e in $r.Endpoints) { (@($e.PSObject.Properties.Name) -join ',') | Should -BeIn @('kind,url', 'kind,url,label') }
+        (@($r.Endpoints | ForEach-Object { $_.kind }) -join ',') | Should -BeExactly 'web,mcp'
+        Test-InvardiaEndpoints ([object[]]@($r.Endpoints)) | Should -BeTrue
+        ($r | ConvertTo-Json -Depth 6 -Compress) | Should -Match '"Endpoints":\[\{"kind":"web","url":"https://'
+    }
+    It 'a bad link never reaches the wire: http, a query, credentials, a repeated kind, a 13th entry' {
+        $bad = @(@{ kind = 'web'; url = 'http://plain.example.test' }, @{ kind = 'api'; url = 'https://x.example.test/?code=1' }, @{ kind = 'mcp'; url = 'https://u:p@x.example.test' },
+                 @{ kind = 'web'; url = 'https://good.example.test' }, @{ kind = 'web'; url = 'https://again.example.test' })
+        $more = @(1..14 | ForEach-Object { @{ kind = ('k{0:d2}' -f $_); url = ('https://h{0}.example.test' -f $_) } })
+        $r = New-SISetupReport -Context (New-EpCtx) -Catalog $script:Catalog -Now $script:Now -Endpoints (@($bad) + @($more))
+        Test-InvardiaEndpoints ([object[]]@($r.Endpoints)) | Should -BeTrue
+        @($r.Endpoints).Count | Should -BeLessOrEqual 12
+        @($r.Endpoints | Where-Object { $_.kind -eq 'web' }).Count | Should -Be 1
+        (@($r.Endpoints | Where-Object { $_.kind -eq 'web' })[0]).url | Should -BeExactly 'https://good.example.test'
+    }
+    It 'left OUT (never an empty list): no link known, the switch off, the customer''s SI_Telemetry_SendEndpoints off' {
+        (New-SISetupReport -Context (New-EpCtx) -Catalog $script:Catalog -Now $script:Now -Endpoints @()).PSObject.Properties['Endpoints'] | Should -BeNullOrEmpty
+        (New-SISetupReport -Context (New-EpCtx) -Catalog $script:Catalog -Now $script:Now).PSObject.Properties['Endpoints'] | Should -BeNullOrEmpty
+        @(Get-SISetupReportEndpoints -Endpoints $script:Links -Ring 1 -On $false).Count | Should -Be 0
+        $global:SI_Telemetry_SendEndpoints = $false
+        @(Get-SISetupReportEndpoints -Endpoints $script:Links -Ring 1 -On $true).Count | Should -Be 0
+    }
+    It 'the heartbeat job''s report: Endpoints with the switch on, and a minimum report WITHOUT them is ready -- also for scope minimum' {
+        $global:SI_Uplink_SendSetupEndpoints = 'on'
+        $plan = Get-SIHeartbeatSetupPlan -Wire ([pscustomobject]@{ Kind = 'heartbeat' }) -Context (New-EpCtx) -Facts @{} -NowUtc $script:Now -Rows @([pscustomobject]@{ K = 'admins'; Name = $null; N = 1; Txt = $null }) `
+                    -Catalog $script:Catalog -CiStatus $null -Globals @{ SI_Telemetry_SetupControls = 'minimum' }
+        $plan.Report.PSObject.Properties['Endpoints'] | Should -Not -BeNullOrEmpty
+        $plan.Minimum | Should -Not -BeNullOrEmpty -Because 'a report with Endpoints always has its one resend without them'
+        $plan.Minimum.PSObject.Properties['Endpoints'] | Should -BeNullOrEmpty
+        # REFUSED with Endpoints (a bad list refuses the whole report at Invardia): the minimum one goes ONCE and is taken
+        $posts = New-Object System.Collections.Generic.List[object]
+        $t = { param($Record, $Endpoint, $AccessCode, $TimeoutSec) $posts.Add($Record)
+               if ($Record.PSObject.Properties['Endpoints']) { [pscustomobject]@{ Status = 'failed'; Reason = 'uplink POST failed (422)'; HttpStatus = 422 } } else { [pscustomobject]@{ Status = 'ok'; Reason = 'accepted' } } }.GetNewClosure()
+        $line = Send-SIHeartbeatSetupPlan -Plan $plan -Transport $t -Context (New-EpCtx) -NowUtc $script:Now
+        $posts.Count | Should -Be 2
+        $posts[0].PSObject.Properties['Endpoints'] | Should -Not -BeNullOrEmpty
+        $posts[1].PSObject.Properties['Endpoints'] | Should -BeNullOrEmpty
+        $line | Should -Match 'minimum'
+    }
+    It 'the heartbeat job''s report: no Endpoints and no extra resend while the switch is off (scope minimum)' {
+        $global:SI_Uplink_SendSetupEndpoints = 'off'
+        $plan = Get-SIHeartbeatSetupPlan -Wire ([pscustomobject]@{ Kind = 'heartbeat' }) -Context (New-EpCtx) -Facts @{} -NowUtc $script:Now -Rows @([pscustomobject]@{ K = 'admins'; Name = $null; N = 1; Txt = $null }) `
+                    -Catalog $script:Catalog -CiStatus $null -Globals @{ SI_Telemetry_SetupControls = 'minimum' }
+        $plan.Report.PSObject.Properties['Endpoints'] | Should -BeNullOrEmpty
+        $plan.Minimum | Should -BeNullOrEmpty
+    }
+    It 'the run-end report: refused WITH Endpoints (scope minimum), it goes again ONCE without them and is taken' {
+        $global:SI_Telemetry_SetupControls = 'minimum'; $global:SI_Uplink_SendSetupEndpoints = 'on'
+        $refuseEp = { param($Record, $Endpoint, $AccessCode, $TimeoutSec) $script:Posts.Add($Record)
+            if ($Record.Kind -eq 'setup' -and $Record.PSObject.Properties['Endpoints']) { [pscustomobject]@{ Status = 'refused'; Reason = 'Endpoints' } } else { [pscustomobject]@{ Status = 'ok'; Reason = 'accepted' } } }
+        $c = New-EpCtx; $c.StateDirectory = (Join-Path $TestDrive 'ep1')
+        $r = Send-SITelemetryRunEnd -RunContext (New-RunCtx) -ExitReason 'success' -Context $c -Transport $refuseEp -Now $script:Now -HeartbeatCounts { @{} } -SetupCatalog $script:Catalog 6>$null
+        $setups = @($script:Posts | Where-Object { $_.Kind -eq 'setup' })
+        $setups.Count | Should -Be 2
+        $setups[0].PSObject.Properties['Endpoints'] | Should -Not -BeNullOrEmpty
+        $setups[1].PSObject.Properties['Endpoints'] | Should -BeNullOrEmpty
+        @($r.Sent) -join ',' | Should -Be 'heartbeat,run,setup'
+        $global:SI_SetupControlsFallbackSaid = $null
+    }
+    It 'Endpoints is NOT on the general resend-without list (the lookup ignores case: it would strip the heartbeat''s live endpoints)' {
+        Get-SITelemetryOptionalFields | Should -Not -Contain 'Endpoints'
+        Get-SITelemetryOptionalFields | Should -Not -Contain 'endpoints'
+    }
+    It 'WIRING: both callers hand the links in through the switch' {
+        $hb = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatJob.ps1'))
+        $hb | Should -Match 'New-SISetupReport -Context \$Context -Catalog \$cat -States \$states -Scope \$scope -Now \$NowUtc -Permissions \$permSet -GetStarted \$gsSteps -ResourceGroup \$rgName -Endpoints \$epSetup'
+        $hb | Should -Match '\$epSetup = @\(Get-SISetupReportEndpoints '
+        $ts = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-TelemetrySend.ps1'))
+        $ts | Should -Match 'New-SISetupReport -Context \$Context -Catalog \$cat -States \$states -Scope \$scope -Now \$nowUtc -Permissions \$permSet -GetStarted \$gsSteps -ResourceGroup \$rgName -Endpoints \$epSetup'
+        $ts | Should -Match '\$epSetup = @\(Get-SISetupReportEndpoints '
     }
 }

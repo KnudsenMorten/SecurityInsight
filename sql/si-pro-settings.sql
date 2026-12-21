@@ -1903,6 +1903,15 @@ ALTER TABLE cfg.PipelineQueue ADD Execution NVARCHAR(128) NULL;
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_PipelineQueue_Execution' AND object_id = OBJECT_ID('cfg.PipelineQueue'))
 CREATE INDEX IX_PipelineQueue_Execution ON cfg.PipelineQueue (Execution);
 
+-- 3.1.110 (#1760): the LATER job executions whose Run now was kept once on a waiting row that already names another execution
+-- ('|a|b|', at most 2000 characters) -- a retried replica of one of them finds that row too (SameExecution): no second run.
+-- On the same row, under the rights the engine already holds on it (no new table, no new grant). NULL for every other row.
+IF COL_LENGTH('cfg.PipelineQueue', 'AlsoExecutions') IS NULL
+ALTER TABLE cfg.PipelineQueue ADD AlsoExecutions NVARCHAR(2000) NULL;
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_PipelineQueue_AlsoExecutions' AND object_id = OBJECT_ID('cfg.PipelineQueue'))
+CREATE INDEX IX_PipelineQueue_AlsoExecutions ON cfg.PipelineQueue (Id) INCLUDE (State, AlsoExecutions) WHERE AlsoExecutions IS NOT NULL;
+
 -- =====================================================================================================================
 -- #700 CANCEL THE RUNNING PIPELINE RUN. Additive and guarded (an existing install gains two nullable columns when the
 -- update applies this schema again -- its database step runs before any roll).
@@ -1999,12 +2008,15 @@ END');
 -- security release) too: an engine that could write them could keep a result or a security release quiet.
 -- 3.1.109 (#1749 b): 'SupportQuerySender' too -- the updater's check of the Invardia Support app's send right on the queue
 -- si-support-query; the heartbeat raises si-upd-0827 from it (an engine that could write it could keep a missing right quiet).
+-- 3.1.110: 'InstallNames' too -- the install's own names by role, written by the updater (and an identity move), read by the
+-- updater's finders and the web app's Get Started commands (an engine that could write it could point them at another
+-- identity).
 EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_InstallState_UpdaterRows ON cfg.InstallState AFTER INSERT, UPDATE, DELETE AS
 BEGIN
     SET NOCOUNT ON;
     IF ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) = 0 OR ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
     IF (SELECT COUNT(*) FROM (SELECT Name FROM inserted UNION ALL SELECT Name FROM deleted) AS x
-        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'', N''ImageBases'', N''SupportQueryRegister'', N''ImageResultHeartbeat'', N''SecurityReleaseStart'', N''SupportQuerySender'')) > 0
+        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'', N''ImageBases'', N''SupportQueryRegister'', N''ImageResultHeartbeat'', N''SecurityReleaseStart'', N''SupportQuerySender'', N''InstallNames'')) > 0
         THROW 51463, N''cfg.InstallState: the update ring and the update state are written by the updater only'', 1;
     IF EXISTS (SELECT 1 FROM deleted WHERE Name = N''SupportClaimSeen'')
         THROW 51465, N''cfg.InstallState: the record that the claim of signed support requests was in place is only ever added'', 1;

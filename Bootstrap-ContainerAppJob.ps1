@@ -142,7 +142,8 @@ param(
     #   Key Vault REFERENCE (never read here), resolved by the same identity, as Install-SIUpdaterJob.ps1 does.
     [Parameter()][switch]$UseManagedIdentity,
     [Parameter()][switch]$UseClientSecret,
-    [Parameter()][string]$ManagedIdentityName      = 'uami-securityinsight',
+    # '' = by role (#1755): the saved name, else the identity this install already has, else id-si-engine (a new install)
+    [Parameter()][string]$ManagedIdentityName      = '',
     [Parameter()][string]$CertificateKeyVaultName  = '',
     [Parameter()][string]$CertificateSecretName    = '',
     [Parameter()][string[]]$IdentityReaderScopes   = @(),        # default: the current subscription
@@ -154,7 +155,8 @@ param(
     # (which stays read only). Created here when the job is deployed. Its write grants (Defender Machine.ReadWrite.All,
     # Tag Contributor at -TaggingScopes, Entra custom security attribute assignment) are OPT-IN: printed as a plan, and
     # applied only with -GrantTaggingRoles. Without them the job can only report.
-    [Parameter()][string]$TaggingIdentityName      = 'uami-securityinsight-tagging',
+    # '' = by role (#1755): the saved name, else the identity this install already has, else id-si-tagging (a new install)
+    [Parameter()][string]$TaggingIdentityName      = '',
     [Parameter()][string[]]$TaggingScopes          = @(),        # where Azure tags may be written; default: the reader scopes
     [Parameter()][switch]$GrantTaggingRoles,
     # #185: the Shodan key (a paid entitlement) reaches the publicip job as a Key Vault REFERENCE, resolved by the
@@ -624,6 +626,28 @@ $script:SIBootstrapSubscriptionId = $subId
 if ($azCtxSubId -ne $subId) { $null = Set-SIAzContext -Subscription $subId }
 # #209: a managed-identity install may have no SPN in its config at all; the tenant is the sign-in's.
 if ($authMode -eq 'ManagedIdentity' -and [string]::IsNullOrWhiteSpace([string]$spnTenantId)) { $spnTenantId = $azCtxTenantId }
+
+# #1755 (framework NAMING-PROGRAMME-1, IDENTITY-MOVE-1): the identities BY ROLE -- given / saved, else the one this install
+# already has in its resource group (an earlier release's name included: never a second identity, never a rename), else the
+# STANDARD name a new install gets (id-si-engine, id-si-tagging). Reads only.
+. ([IO.Path]::Combine($PSScriptRoot, 'engine', '_shared', 'SI-InstallNames.ps1'))
+$miExists = { param($n) [bool](Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroupName -Name $n -SubscriptionId $subId -ErrorAction SilentlyContinue) }
+$miLabelName = if ($ResourceGroupName -match '^rg-si-((r0|r1|r2|prod)-(community|pro)-(ca|vm))$') { 'id-si-' + $Matches[1] } else { '' }
+# IDENTITY-MOVE-1 point 8: the identity each role's OWN jobs SIGN IN AS (by client id: the engine jobs' SI_UAMI_ClientId,
+# the tagging job's AZURE_CLIENT_ID) wins over "exists in the resource group" -- between an identity move's switch and its
+# clean-up the old identity still exists and is attached. Read only; read only when a name is not given.
+$siJobsNow = @()
+if (-not "$ManagedIdentityName".Trim() -or -not "$TaggingIdentityName".Trim()) {
+    try { $siJobsNow = @(Get-SIContainerAppJobList -ResourceGroupName $ResourceGroupName -SubscriptionId $subId | Where-Object { $_ }) } catch { $siJobsNow = @() }
+}
+$miClientIdOf = { param($rid) $i = Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroupName -Name (([string]$rid -split '/')[-1]) -SubscriptionId $subId -ErrorAction SilentlyContinue; if ($i) { $i.ClientId } }
+$engineJobsNow = @($siJobsNow | Where-Object { [string]$_.name -notmatch '(?i)updater|tagging|dbinit|templates|index-build' })
+$taggingJobsNow = @($siJobsNow | Where-Object { [string]$_.name -eq 'caj-si-asset-tagging' })
+$miPick = Resolve-SIInstallRoleIdentity -Role engineIdentity -Given $ManagedIdentityName -Record ([pscustomobject]@{}) -Resources $engineJobsNow -ClientIdOf $miClientIdOf -Exists $miExists -AlsoTry @($miLabelName)
+$ManagedIdentityName = $miPick.Name
+$tagPick = Resolve-SIInstallRoleIdentity -Role taggingIdentity -Given $TaggingIdentityName -Record ([pscustomobject]@{}) -Resources $taggingJobsNow -ClientIdOf $miClientIdOf -Exists $miExists
+$TaggingIdentityName = $tagPick.Name
+Write-Host ('[names] the jobs'' identity {0} ({1}); asset tagging''s identity {2} ({3})' -f $ManagedIdentityName, $miPick.Source, $TaggingIdentityName, $tagPick.Source)
 
 # The tenant's size, ONCE (Microsoft Graph $count, REST): the collection jobs are sized for it (Get-SITenantSizedJobResources
 # -- customer H 2026-10-08: 22,705 users + 5,097 groups ran the identity job out of memory at the default). Not readable =

@@ -448,7 +448,9 @@ if ($SkipPhase1) {
             # Community flavour, MANAGED IDENTITY (the default) -- no app registration is created.
             if ($commSignIn.Identity -eq 'user-assigned') {
                 # An Azure VM: the wizard's steps -- the identity in the install's resource group, attached to the VM, granted.
-                $miName = Get-SIWizardIdentityName -Name ([string](_CfgValue $cfg.Auth_Community 'ManagedIdentityName')) -ResourceGroupName $cfg.Resources.ResourceGroupName
+                # #1755: by role -- an existing install's identity (an earlier release's name included) is kept, a new one gets id-si-engine
+                $miExists = { param($n) [bool](Get-SIUserAssignedIdentity -ResourceGroupName $cfg.Resources.ResourceGroupName -Name $n -SubscriptionId $cfg.Sub.SubscriptionId -ErrorAction SilentlyContinue) }
+                $miName = Get-SIWizardIdentityName -Name ([string](_CfgValue $cfg.Auth_Community 'ManagedIdentityName')) -ResourceGroupName $cfg.Resources.ResourceGroupName -Exists $miExists
                 $miVm   = [string](_CfgValue $cfg.Auth_Community 'VmName'); if (-not $miVm) { $miVm = [string]$commHost.VmName }
                 $miVmRg = [string](_CfgValue $cfg.Auth_Community 'VmResourceGroup')
                 if (-not $miVmRg) { $miVmRg = if ($miVm -and $miVm -eq [string]$commHost.VmName -and $commHost.ResourceGroupName) { [string]$commHost.ResourceGroupName } else { [string]$cfg.Resources.ResourceGroupName } }

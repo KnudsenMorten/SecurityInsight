@@ -1075,7 +1075,9 @@ function ConvertFrom-SIPipelineRequestRow {
     $t = { param($v) if ($null -eq $v -or "$v" -eq '') { $null } elseif ($v -is [datetime]) { $v.ToUniversalTime() } else { [datetime]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } }
     [pscustomobject]@{ Id = [long](& $g 'Id' 0); Scope = [string](& $g 'Scope' 'pipeline'); Target = [string](& $g 'Target' ''); Trigger = [string](& $g 'Trg' (& $g 'Trigger' 'manual'))
                        RequestedBy = [string](& $g 'RequestedBy' ''); RequestedUtc = (& $t (& $g 'RequestedUtc' $null)); SlotUtc = (& $t (& $g 'SlotUtc' $null)); Note = [string](& $g 'Note' '')
-                       State = [string](& $g 'State' 'Queued'); FlowRunId = [string](& $g 'FlowRunId' ''); Outcome = [string](& $g 'Outcome' ''); Execution = [string](& $g 'Execution' '') }
+                       State = [string](& $g 'State' 'Queued'); FlowRunId = [string](& $g 'FlowRunId' ''); Outcome = [string](& $g 'Outcome' ''); Execution = [string](& $g 'Execution' '')
+                       # 3.1.110 (#1760): the later executions kept on the row (a JSON array; SQL's '|a|b|' too)
+                       AlsoExecutions = [string[]]@(@(& $g 'AlsoExecutions' @()) | ForEach-Object { if ($_ -is [string]) { $_ -split '\|' } else { $_ } } | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() }) }
 }
 
 # ---- Pro: cfg.PipelineLock + cfg.PipelineQueue over the (sql, params, mode) -Invoke seam ----------------------------
@@ -1127,18 +1129,26 @@ IF OBJECT_ID(N'cfg.PipelineQueue') IS NULL BEGIN SELECT CAST(0 AS bigint) AS Id,
 SET XACT_ABORT ON;
 BEGIN TRAN;
 DECLARE @hasExec bit = CASE WHEN COL_LENGTH(N'cfg.PipelineQueue', N'Execution') IS NULL THEN 0 ELSE 1 END;
+-- 3.1.110 (#1760): the LATER executions kept once on a row that names another one ('|a|b|'); without the column, as 3.1.109
+DECLARE @hasAlso bit = CASE WHEN @hasExec = 1 AND COL_LENGTH(N'cfg.PipelineQueue', N'AlsoExecutions') IS NOT NULL AND CHARINDEX(N'|', ISNULL(@Execution, N'')) = 0 THEN 1 ELSE 0 END;
 DECLARE @same bigint = NULL, @sameState nvarchar(16) = NULL;
 IF @hasExec = 1 AND LEN(ISNULL(@Execution, N'')) > 0
     EXEC sys.sp_executesql N'SELECT TOP (1) @s = Id, @st = State FROM cfg.PipelineQueue WITH (UPDLOCK, HOLDLOCK) WHERE PipelineId = N''daily'' AND Execution = @e ORDER BY Id;',
+         N'@e nvarchar(128), @s bigint OUTPUT, @st nvarchar(16) OUTPUT', @e = @Execution, @s = @same OUTPUT, @st = @sameState OUTPUT;
+IF @same IS NULL AND @hasAlso = 1 AND LEN(ISNULL(@Execution, N'')) > 0
+    EXEC sys.sp_executesql N'SELECT TOP (1) @s = Id, @st = State FROM cfg.PipelineQueue WITH (UPDLOCK, HOLDLOCK) WHERE PipelineId = N''daily'' AND AlsoExecutions IS NOT NULL AND CHARINDEX(N''|'' + @e + N''|'', AlsoExecutions) > 0 ORDER BY Id;',
          N'@e nvarchar(128), @s bigint OUTPUT, @st nvarchar(16) OUTPUT', @e = @Execution, @s = @same OUTPUT, @st = @sameState OUTPUT;
 IF @same IS NOT NULL BEGIN COMMIT; SELECT @same AS Id, N'SameExecution' AS Outcome, @sameState AS State; RETURN; END
 DECLARE @id bigint = (SELECT TOP (1) Id FROM cfg.PipelineQueue WITH (UPDLOCK, HOLDLOCK) WHERE PipelineId = N'daily' AND Scope = @Scope AND Target = @Target AND State = N'Queued' ORDER BY Id);
 IF @id IS NOT NULL
 BEGIN
     UPDATE cfg.PipelineQueue SET SlotUtc = COALESCE(SlotUtc, @SlotUtc), Note = CASE WHEN Note IS NULL OR Note = N'' THEN @Note ELSE Note END WHERE Id = @id;
-    -- the waiting row that serves this execution's request names it (when it names none yet): a retry of it is SameExecution
+    -- the waiting row that serves this execution's request names it (when it names none yet): a retry of it is SameExecution;
+    -- 3.1.110 (#1760): a row that names ANOTHER execution keeps this one in AlsoExecutions (within its 2000 characters)
     IF @hasExec = 1 AND LEN(ISNULL(@Execution, N'')) > 0
         EXEC sys.sp_executesql N'UPDATE cfg.PipelineQueue SET Execution = @e WHERE Id = @i AND Execution IS NULL;', N'@e nvarchar(128), @i bigint', @e = @Execution, @i = @id;
+    IF @hasAlso = 1 AND LEN(ISNULL(@Execution, N'')) > 0
+        EXEC sys.sp_executesql N'UPDATE cfg.PipelineQueue SET AlsoExecutions = ISNULL(AlsoExecutions, N''|'') + @e + N''|'' WHERE Id = @i AND Execution IS NOT NULL AND Execution <> @e AND CHARINDEX(N''|'' + @e + N''|'', ISNULL(AlsoExecutions, N'''')) = 0 AND LEN(ISNULL(AlsoExecutions, N''|'')) + LEN(@e) + 1 <= 2000;', N'@e nvarchar(128), @i bigint', @e = @Execution, @i = @id;
     COMMIT; SELECT @id AS Id, N'Deduplicated' AS Outcome; RETURN;
 END
 INSERT cfg.PipelineQueue (PipelineId, Scope, Target, Trg, RequestedBy, SlotUtc, Note) VALUES (N'daily', @Scope, @Target, @Trg, @RequestedBy, @SlotUtc, @Note);
@@ -1390,7 +1400,9 @@ function New-SIPipelineDocControl {
                 $rows = @($keep | ForEach-Object { [ordered]@{ Id = [long]$_.Id; Scope = $_.Scope; Target = $_.Target; Trg = $_.Trigger; RequestedBy = $_.RequestedBy; RequestedUtc = (& $iso $_.RequestedUtc)
                                                                SlotUtc = (& $iso $_.SlotUtc); Note = $_.Note; State = $_.State; FlowRunId = $_.FlowRunId; Outcome = $_.Outcome } })
                 # 3.1.109: the job execution that asked, kept on its row (written only when there is one: a VM's rows stay as they were)
-                for ($ri = 0; $ri -lt $rows.Count; $ri++) { $kx = $keep[$ri]; if ($kx.PSObject.Properties['Execution'] -and [string]$kx.Execution) { $rows[$ri]['Execution'] = [string]$kx.Execution } }
+                for ($ri = 0; $ri -lt $rows.Count; $ri++) { $kx = $keep[$ri]; if ($kx.PSObject.Properties['Execution'] -and [string]$kx.Execution) { $rows[$ri]['Execution'] = [string]$kx.Execution }
+                    # 3.1.110 (#1760): the later executions kept on it (written only when there are any)
+                    if ($kx.PSObject.Properties['AlsoExecutions'] -and @($kx.AlsoExecutions | Where-Object { $_ }).Count) { $rows[$ri]['AlsoExecutions'] = [string[]]@($kx.AlsoExecutions | Where-Object { $_ } | ForEach-Object { [string]$_ }) } }
                 $this.Docs.Write('pipeline-queue.json', (ConvertTo-SIPipelineJsonArray -Items $rows))
                 $out
             } finally { $this.Docs.Delete('pipeline-queue.mutex') }
@@ -1403,7 +1415,8 @@ function New-SIPipelineDocControl {
                 # 3.1.109: this job execution asked already (a row of it in ANY state) -- a retried replica: nothing is queued
                 $ex = if ($req.PSObject.Properties['Execution']) { ([string]$req.Execution).Trim() } else { '' }
                 if ($ex) {
-                    $mine = @($items | Where-Object { $_.PSObject.Properties['Execution'] -and [string]$_.Execution -ceq $ex } | Sort-Object { [long]$_.Id })
+                    # 3.1.110 (#1760): also a row that kept this execution as a LATER one (AlsoExecutions)
+                    $mine = @($items | Where-Object { ($_.PSObject.Properties['Execution'] -and [string]$_.Execution -ceq $ex) -or ($_.PSObject.Properties['AlsoExecutions'] -and @($_.AlsoExecutions) -ccontains $ex) } | Sort-Object { [long]$_.Id })
                     if ($mine.Count) { return [pscustomobject]@{ Id = [long]$mine[0].Id; Outcome = 'SameExecution'; State = [string]$mine[0].State } }
                 }
                 $key = Get-SIPipelineRequestKey $req
@@ -1413,6 +1426,8 @@ function New-SIPipelineDocControl {
                     if (-not $same[0].Note -and $req.Note) { $same[0].Note = $req.Note }
                     # the waiting row that serves this execution's request names it (when it names none yet): a retry is SameExecution
                     if ($ex -and -not [string]$same[0].Execution) { $same[0].Execution = $ex }
+                    # 3.1.110 (#1760): a row that names ANOTHER execution keeps this one as a later one -- a retry of it is SameExecution too
+                    elseif ($ex -and [string]$same[0].Execution -cne $ex -and -not (@($same[0].AlsoExecutions) -ccontains $ex)) { $same[0].AlsoExecutions = @(@($same[0].AlsoExecutions | Where-Object { $_ }) + $ex) }
                     return [pscustomobject]@{ Id = [long]$same[0].Id; Outcome = 'Deduplicated' }
                 }
                 $max = 0; foreach ($x in $items) { if ([long]$x.Id -gt $max) { $max = [long]$x.Id } }
@@ -2178,6 +2193,8 @@ function Invoke-SIPipelineDrain {
                 if ($req.Id) {
                     $Control.MarkDone($req.Id, 'Requeued'); $back = $req; $back.Id = 0
                     if ($back.PSObject.Properties['Execution']) { $back.Execution = '' }
+                    # 3.1.110 (#1760): nor the later executions -- they stay on the original row, as its Execution does
+                    if ($back.PSObject.Properties['AlsoExecutions']) { $back.AlsoExecutions = [string[]]@() }
                     $null = $Control.Enqueue($back)
                 }
                 $outcome = 'Blocked'; break

@@ -52,6 +52,9 @@ public sealed record GetStartedFacts
     public DateTime? RunStartedUtc { get; init; }
     /// The settings rows (cfg.Setting) -- for the Azure OpenAI connection.
     public IReadOnlyList<SettingRow> Settings { get; init; } = Array.Empty<SettingRow>();
+    /// #1755: the install's own record of its identities by role (cfg.InstallState 'InstallNames'; null = not read / none) --
+    /// the permission fix names the install's REAL asset tagging identity from it, never a shipped default.
+    public InstallNames? InstallNames { get; init; }
     /// The facts that could not be read (keys of <see cref="GetStartedGuide"/>: "licence", "access", ...).
     public IReadOnlySet<string> Unread { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 

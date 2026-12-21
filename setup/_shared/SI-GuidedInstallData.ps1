@@ -34,10 +34,8 @@
 #>
 
 $script:SIInstallProDatabase    = 'sqldb-si-pro'
-# asset tagging's own identity (#236) -- TODAY's name, Bootstrap-ContainerAppJob.ps1's -TaggingIdentityName default; the
-# install steps read the install's own name from the names table (Get-SISetupComponentName -Key TaggingIdentity: the CR5
-# name id-si-tagging on a new install with SI_Setup_NewInstallNames on), this stays for older callers
-$script:SIInstallTaggingIdentityName = 'uami-securityinsight-tagging'
+# asset tagging's own identity (#236): the install steps read the install's own name from the names table
+# (Get-SISetupComponentName -Key TaggingIdentity); #1755 removed the unused old-name variable that stood here
 $script:SIInstallLedgerDatabase = 'sqldb-si-identity'
 # #507 / #509: the databases' size (never Basic: the Pro database S3 -- S2 until 2026-10-11 -- the identity ledger S1) -- Get-SISqlDatabaseTier
 . ([IO.Path]::Combine($PSScriptRoot, 'SI-SqlTier.ps1'))

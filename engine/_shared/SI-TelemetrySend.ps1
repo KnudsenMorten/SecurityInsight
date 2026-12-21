@@ -495,7 +495,9 @@ function Get-SITelemetryOptionalFields { @('wave', 'releaseMode', 'components', 
                                           # framework HEARTBEAT-FIELDS (2026-12-07): the last day of the grace period -- behind SI_Uplink_SendLicenceWords
                                           'GraceUntil',
                                           # 3.1.97 (framework HEARTBEAT-FIELDS v14): the install's own resource group -- live at Invardia; here only so a refusal never costs the record
-                                          'ResourceGroup') }
+                                          'ResourceGroup',
+                                          # #1757 (framework HEARTBEAT-FIELDS v11): the open alerts with complete -- behind its own switch (rule (2))
+                                          'Alerts') }
 
 # framework HEARTBEAT-FIELDS (2026-12-07): the two LicenceState words added to the closed list. A validator without them
 # refuses the WHOLE record, so a record carrying one that is not taken goes again ONCE with 'none' (Send-SITelemetryRecordWithFallback)
@@ -727,7 +729,7 @@ function Send-SITelemetryRecordWithFallback {
     if ($newWord) { $Record.LicenceState = 'none' }
     $r2 = & $Transport $Record $Context.Endpoint $Context.AccessCode $TimeoutSec
     if ("$($r2.Status)" -ne 'ok') { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }
-    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests', 'ScopedDirectory', 'GraceUntil') }).Count) {
+    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests', 'ScopedDirectory', 'GraceUntil', 'Alerts') }).Count) {
         if (-not $global:SI_UplinkCausesWarned) { $global:SI_UplinkCausesWarned = $true; Write-SIUplinkDiag ("Invardia did not take the Invardia support link's report with the report causes / capability fields ({0}) -- it was sent without them" -f (ConvertTo-AitUplinkRedacted -Text $first)) }
     }
     if (-not $hadRelease) { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }
@@ -1828,10 +1830,13 @@ function Send-SITelemetryRunEnd {
                     }
                     # 3.1.97 (framework HEARTBEAT-FIELDS v14): the install's own resource group, when the heartbeat's scope reader is loaded
                     $rgName = ''; try { if (Get-Command -Name Get-SIHeartbeatArmScope -ErrorAction SilentlyContinue) { $rgName = [string](Get-SIHeartbeatArmScope).Rg } } catch { $rgName = '' }
-                    $setup = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $nowUtc -Permissions $permSet -GetStarted $gsSteps -ResourceGroup $rgName
+                    # #1758 (framework ENDPOINTS 8.9): the install's links, as the heartbeat carries them -- behind the setup report's ring switch
+                    $epSetup = @(); try { $epSetup = @(Get-SISetupReportEndpoints -Endpoints @(if ($Context.PSObject.Properties['Endpoints']) { @($Context.Endpoints) } else { @(Get-SITelemetryInstallEndpoints) }) -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null })) } catch { $epSetup = @() }
+                    $setup = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $nowUtc -Permissions $permSet -GetStarted $gsSteps -ResourceGroup $rgName -Endpoints $epSetup
                     if ($setup) { $queue.Add($setup) }
-                    # 'all' (the default) refused by Invardia goes again ONCE with only the minimum list (below)
-                    if ($setup -and $scope -eq 'all') { $setupMinimum = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope 'minimum' -Now $nowUtc }
+                    # 'all' (the default) refused by Invardia goes again ONCE with only the minimum list (below); #1758: so does a
+                    # report carrying Endpoints (a bad list refuses the whole report at Invardia)
+                    if ($setup -and ($scope -eq 'all' -or $setup.PSObject.Properties['Endpoints'])) { $setupMinimum = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope 'minimum' -Now $nowUtc }
                 }
             } catch { }
         }

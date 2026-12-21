@@ -7,7 +7,8 @@
         Enable-SIUpdaterJobRestWorld           defines the REST layer the script uses as GLOBAL recording fakes (the script
                                                loads setup\_shared\SI-SetupAzure / SI-SetupArm / SI-AcrBuild only when those
                                                functions are missing, so it runs against these)
-        Reset-SIUpdaterJobRestWorld @{ ... }   per test: HasJob, HasUami, Legacy, FeedJob, Manual, Job (an ARM job object),
+        Reset-SIUpdaterJobRestWorld @{ ... }   per test: HasJob, HasUami, Identities (name -> client id: only these exist),
+                                               Legacy, FeedJob, Manual, Job (an ARM job object),
                                                EnvLocation (the Container Apps environment's location; default westeurope)
         Disable-SIUpdaterJobRestWorld          AfterAll: removes every fake
     $global:SIUJ.Calls: one entry per call -- @{ Fn; Args; Text }. Text: 'create <the create arguments>' for a new job,
@@ -41,6 +42,11 @@ function script:Enable-SIUpdaterJobRestWorld {
         [pscustomobject]@{ Ok = (-not $global:SIUJ.BuildFails); Status = $(if ($global:SIUJ.BuildFails) { 'Failed' } else { 'Succeeded' }); RunId = 'run-1' } }
     function global:Get-SIUserAssignedIdentity { [CmdletBinding()] param([string]$ResourceGroupName, [string]$Name, [string]$SubscriptionId)
         Add-SIUJCall 'Get-SIUserAssignedIdentity' @{ Name = $Name; SubscriptionId = $SubscriptionId } "identity show $Name"
+        # State.Identities (name -> client id): only these identities exist, each with its own client id (#1755)
+        if ($global:SIUJ.Identities) {
+            if ($global:SIUJ.Identities.ContainsKey($Name)) { return [pscustomobject]@{ Id = "/sub/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$Name"; Name = $Name; PrincipalId = "pid-$Name"; ClientId = [string]$global:SIUJ.Identities[$Name] } }
+            return $null
+        }
         if ($global:SIUJ.HasUami) { return [pscustomobject]@{ Id = '/sub/uami'; Name = $Name; PrincipalId = 'pid'; ClientId = '0c1d2e3f-1111-4222-8333-0000000c1d00' } }
         $null }
     function global:New-SIUserAssignedIdentity { param([string]$ResourceGroupName, [string]$Name, [string]$Location, [string]$SubscriptionId)

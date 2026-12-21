@@ -34,6 +34,44 @@ if (-not (Get-Command -Name Get-SISetupAzureContext -ErrorAction SilentlyContinu
 # the functions inherited and the file not loaded here, the registry was read without an api-version (HTTP 400).
 . ([IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..', 'setup', '_shared', 'SI-SetupArm.ps1')))
 
+# #1755: the install's names by role -- the ONE naming table and declared old-name list (pure)
+if (-not (Get-Command -Name Resolve-SIInstallIdentityName -ErrorAction SilentlyContinue)) {
+    . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-InstallNames.ps1'))
+}
+
+function Resolve-SIManagementAttachedIdentityName {
+    <# PURE. #1755: the identity of -Role (webIdentity | mcpIdentity) the container app -App signs in as: the attached candidate
+       (the declared earlier names, the standard name) whose client id its containers' settings name; else, when exactly one
+       candidate is attached, that one; '' otherwise (both attached and no setting names one = not known, never a guess). #>
+    param([AllowNull()]$App, [Parameter(Mandatory)][string]$Role)
+    if ($null -eq $App) { return '' }
+    $ua = $null
+    if ($App.PSObject.Properties['identity'] -and $App.identity -and $App.identity.PSObject.Properties['userAssignedIdentities']) { $ua = $App.identity.userAssignedIdentities }
+    if ($null -eq $ua) { return '' }
+    $keys = if ($ua -is [System.Collections.IDictionary]) { @($ua.Keys) } else { @($ua.PSObject.Properties | ForEach-Object { $_.Name }) }
+    $cands = @(@(Get-SIInstallOldIdentityNames -Role $Role) + @(Get-SIInstallStandardIdentityName -Role $Role))
+    # IDENTITY-MOVE-1 point 8: the one the app SIGNS IN AS (by client id) first -- during a move both are attached
+    $signed = Get-SIInstallSignedInIdentityName -Resource $App -Names $cands
+    if ($signed) { return $signed }
+    # no setting names one: a candidate only when it is the ONLY candidate attached (never "the old one first")
+    $att = @($keys | ForEach-Object { (([string]$_) -split '/')[-1].ToLowerInvariant() })
+    $hit = @($cands | Where-Object { $att -contains $_.ToLowerInvariant() })
+    if ($hit.Count -eq 1) { return [string]$hit[0] }
+    ''
+}
+
+function Resolve-SIManagementIdentityName {
+    <# #1755 (framework NAMING-PROGRAMME-1, IDENTITY-MOVE-1): the web / MCP identity a deploy script acts on when no name is
+       given -- the one attached to the app (-App, when it exists), else the one this install already has in the resource
+       group (an earlier release's name included), else the standard name (a new install). READS only. Returns the name. #>
+    param([Parameter(Mandatory)][string]$Role, [AllowEmptyString()][string]$Given = '', [AllowNull()]$App = $null,
+          [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
+    if ("$Given".Trim()) { return "$Given".Trim() }
+    $att = Resolve-SIManagementAttachedIdentityName -App $App -Role $Role
+    $exists = { param($n) [bool](Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroup -Name $n -SubscriptionId $SubscriptionId -ErrorAction SilentlyContinue) }
+    (Resolve-SIInstallIdentityName -Role $Role -Record ([pscustomobject]@{}) -Attached $att -Exists $exists).Name
+}
+
 function Get-SIManagementAppApi {
     <# PURE. The Microsoft.App api version of the Pro web app's deploy (container apps, jobs, executions, environments). #>
     '2025-07-01'

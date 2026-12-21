@@ -254,7 +254,8 @@ Describe 'the setup defaults follow the pattern' {
         foreach ($p in 'EnvName', 'ManagedIdentityName') { Get-ParamDefault 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1' $p | Should -BeExactly '' }
         $c = Read-SI 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1'
         $c | Should -Match "_PickName \`$EnvName 'SI_Bootstrap_EnvName' 'ContainerEnv' 'cae-securityinsight'"
-        $c | Should -Match "_PickName \`$ManagedIdentityName 'SI_Bootstrap_ManagedIdentityName' 'ManagedIdentity' 'uami-securityinsight'"
+        # #1755: no earlier-name literal -- Bootstrap resolves the identity by role (the one the resource group has, else id-si-engine)
+        $c | Should -Match "_PickName \`$ManagedIdentityName 'SI_Bootstrap_ManagedIdentityName' 'ManagedIdentity' ''"
         $c | Should -Match '-ManagedIdentityName \$ManagedIdentityName'
     }
     It 'the engine jobs'' identity name is saved with the hosting, and kept when a later run does not pass it' {
@@ -403,7 +404,11 @@ Describe 'LOCKED: the runtime fallbacks an existing install may rely on are UNCH
         Get-ParamDefault 'Bootstrap-ContainerAppJob.ps1' 'ResourceGroupName'   | Should -BeExactly 'rg-securityinsight'
         Get-ParamDefault 'Bootstrap-ContainerAppJob.ps1' 'AcrName'             | Should -BeExactly 'acrsecurityinsight'
         Get-ParamDefault 'Bootstrap-ContainerAppJob.ps1' 'EnvName'             | Should -BeExactly 'cae-securityinsight'
-        Get-ParamDefault 'Bootstrap-ContainerAppJob.ps1' 'ManagedIdentityName' | Should -BeExactly 'uami-securityinsight'
+        # #1755: the identity is found BY ROLE -- an existing install's earlier identity is found in its resource group (the
+        # declared old-name list), never assumed from a literal default
+        Get-ParamDefault 'Bootstrap-ContainerAppJob.ps1' 'ManagedIdentityName' | Should -BeExactly ''
+        $c = Read-SI 'Bootstrap-ContainerAppJob.ps1'
+        $c | Should -Match 'Resolve-SIInstallRoleIdentity -Role engineIdentity -Given \$ManagedIdentityName'
     }
     It 'the launchers'' layer-0 infrastructure names' {
         $c = Read-SI 'launcher\_lib\SecurityInsight.shared-defaults.ps1'

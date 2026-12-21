@@ -874,7 +874,10 @@ function Invoke-SIUpdaterSupportQueryStep {
     if (-not $Store -or -not $Store.Invoke) { return $null }
     $prevStep = $global:SI_UpdaterStep
     $global:SI_UpdaterStep = 'support-query'
+    $senderSaved = $false
     try {
+      # 3.1.110 (#1759): the inner try's finally records a Sender check this run did not reach (below)
+      try {
         $root = if ($siAutoRoot) { $siAutoRoot } else { '' }
         $file = if ($Lib) { $Lib } elseif ($root) { [IO.Path]::Combine($root, 'setup', '_shared', 'SI-SupportQuerySetup.ps1') } else { '' }
         if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
@@ -1008,19 +1011,10 @@ function Invoke-SIUpdaterSupportQueryStep {
         # #1749 (b): the Support app's send right on si-support-query, CHECKED at every run -- recorded in cfg.InstallState
         # 'SupportQuerySender' (updater-only; the heartbeat raises si-upd-0827 from it) and, while it is missing at a level that
         # allows a read, said in this run's own report as a WARNING (si-upd-0827 is in the warning list: never a failed update).
-        # Not known this run (no Invardia answer, no level) = nothing written: unknown never overwrites known.
-        if ($r.PSObject.Properties['Sender'] -and (Get-Command -Name Get-SISupportQuerySenderRecord -ErrorAction SilentlyContinue)) {
-            try {
-                $prevSender = ''; try { $prevSender = [string](@(& $Store.Invoke (Get-SISupportQuerySenderSql -Read) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0].Value) } catch { $prevSender = '' }
-                $srec = Get-SISupportQuerySenderRecord -Sender $r.Sender -Previous $prevSender
-                if ($srec) {
-                    $null = & $Store.Invoke (Get-SISupportQuerySenderSql) @{ Value = (ConvertTo-Json -Compress -InputObject $srec) } 'nonquery'
-                    if ($srec.Contains('sinceUtc') -and $srec.level -in 'read', 'troubleshoot', 'setup') {
-                        Add-SIUpdaterFailureIf 'post-roll' ('the Invardia Support app does not hold its send right on the queue si-support-query ({0}) although the support level {1} allows a read' -f $srec.state, $srec.level) 'si-upd-0827'
-                    }
-                }
-            } catch { Write-UpdLog ('WARNING: support query: the check of the Support app''s send right could not be recorded ({0}) -- the next update records it' -f $_.Exception.GetType().Name) }
-        }
+        # Not known this run never overwrites known (the known fields are kept byte for byte).
+        # 3.1.110 (#1759): not known this run (error / pending / unknown) = a streak on the kept record; the third nightly check in
+        # a row is said too (Save-SIUpdaterSupportQuerySender)
+        if ($r.PSObject.Properties['Sender']) { $null = Save-SIUpdaterSupportQuerySender -Store $Store -Sender $r.Sender; $senderSaved = $true }
         # THE CHECK -- only when it RAN ("same" is never written from a compare that did not run); in this run's own report too
         if (@($r.Drift).Count) {
             $what = (@($r.Drift) -join '; '); if ($what.Length -gt 300) { $what = $what.Substring(0, 297) + '...' }
@@ -1040,8 +1034,46 @@ function Invoke-SIUpdaterSupportQueryStep {
             } catch { Write-UpdLog ('support query: the job''s check could not be recorded ({0})' -f $_.Exception.Message) }
         }
         $r
+      } finally {
+        # 3.1.110 (#1759, coordinator 2b): the step ended BEFORE the Sender check (a return above, or a throw) = not known this
+        # run ('unknown'), in the same streak -- nothing real stays silent. The level: Invardia's answer this run, else the record's.
+        if (-not $senderSaved) {
+            $ul = "$(Get-Variable -Scope Global -Name SI_UpdaterInvardiaSupportLevel -ValueOnly -ErrorAction SilentlyContinue)".Trim().ToLowerInvariant()
+            if ($null -ne $InvardiaLevel -and "$InvardiaLevel".Trim()) { $ul = "$InvardiaLevel".Trim().ToLowerInvariant() }
+            if ($ul -notin 'none', 'read', 'troubleshoot', 'setup') { $ul = '' }
+            # level none: the right is not wanted -- nothing to confirm, no streak
+            if ($ul -ne 'none') { $null = Save-SIUpdaterSupportQuerySender -Store $Store -Sender ([pscustomobject]@{ State = 'unknown'; Level = $ul }) }
+        }
+      }
     } catch { Write-UpdLog ('WARNING: support query: not checked ({0}) -- the next run tries again' -f $_.Exception.Message); $null }
     finally { $global:SI_UpdaterStep = $prevStep }
+}
+
+function Save-SIUpdaterSupportQuerySender {
+    <#
+        #1749 (b) / 3.1.110 (#1759): this run's check of the Support app's send right on si-support-query, recorded in
+        cfg.InstallState 'SupportQuerySender' (updater-only; the heartbeat raises si-upd-0827 from it) and, when it is MISSING
+        (refused) or has NOT been KNOWN on the third nightly check in a row (error / pending / unknown for SenderUnknownHours) at a
+        level that allows a read, said in this run's own report as a WARNING (si-upd-0827 is in the warning list: never a failed
+        update). Decided by THIS run's state -- a refused sinceUtc kept on the record under a streak never says it again by
+        itself. Needs SI-SupportQuerySetup.ps1 dot-sourced (else nothing). Never throws. Returns the record written, or $null.
+    #>
+    param($Store, $Sender)
+    if (-not $Store -or -not $Store.Invoke -or -not $Sender -or -not (Get-Command -Name Get-SISupportQuerySenderRecord -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        $prevSender = ''; try { $prevSender = [string](@(& $Store.Invoke (Get-SISupportQuerySenderSql -Read) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0].Value) } catch { $prevSender = '' }
+        $srec = Get-SISupportQuerySenderRecord -Sender $Sender -Previous $prevSender
+        if (-not $srec) { return $null }
+        $null = & $Store.Invoke (Get-SISupportQuerySenderSql) @{ Value = (ConvertTo-Json -Compress -InputObject $srec) } 'nonquery'
+        $st = [string]$Sender.State
+        $lvs = @((Get-SISupportQueryNames).SenderLevels)
+        if ($st -eq 'refused' -and [string]$srec.level -in $lvs) {
+            Add-SIUpdaterFailureIf 'post-roll' ('the Invardia Support app does not hold its send right on the queue si-support-query ({0}) although the support level {1} allows a read' -f $st, $srec.level) 'si-upd-0827'
+        } elseif ($st -in 'error', 'pending', 'unknown' -and (Test-SISupportQuerySenderUnknownLong -Record $srec)) {
+            Add-SIUpdaterFailureIf 'post-roll' ('the Invardia Support app''s send right on the queue si-support-query could not be confirmed since {0} ({1} on this check) although the support level {2} allows a read' -f $srec.unknownSinceUtc, $st, $srec.unknownLevel) 'si-upd-0827'
+        }
+        $srec
+    } catch { Write-UpdLog ('WARNING: support query: the check of the Support app''s send right could not be recorded ({0}) -- the next update records it' -f $_.Exception.GetType().Name); $null }
 }
 
 function Invoke-SIUpdaterWebJobRightsStep {

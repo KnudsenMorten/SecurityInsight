@@ -93,15 +93,16 @@ function Get-SIIdentityMoveRoleTable {
        -- its licence notice; NOT the web app, which sends no mail itself: its mail goes through the engine's mail job --
        live 2026-11-09 a web move was held for an Exchange right the web app never uses). #>
     $new = Get-SISetupComponentNames -New
-    $old = Get-SIInstallNameDefaults
+    # #1755: the earlier names come from the ONE declared old-name list (engine\_shared\SI-InstallNames.ps1)
+    $old = { param($r) [string[]]@(Get-SIInstallOldIdentityNames -Role $r) }
     [ordered]@{
         # the engine: SI-SetupNaming's ManagedIdentity with -NewNames ('id-si-engine', no ring in the name); today
-        # id-si-<ring>-<edition>-<hosting>, and 'uami-securityinsight' on the oldest installs
-        engine  = @{ Standard = 'id-si-engine'; Old = @('uami-securityinsight'); OldPattern = '^id-si-(r0|r1|r2|prod)-(community|pro)-(ca|vm)$'; RecordKey = ''; MailSender = $true }
-        web     = @{ Standard = [string]$new.WebIdentity;     Old = @([string]$old.webIdentity);     OldPattern = ''; RecordKey = 'webIdentity';     MailSender = $false }
-        mcp     = @{ Standard = [string]$new.McpIdentity;     Old = @([string]$old.mcpIdentity);     OldPattern = ''; RecordKey = 'mcpIdentity';     MailSender = $false }
-        updater = @{ Standard = [string]$new.UpdaterIdentity; Old = @([string]$old.updaterIdentity); OldPattern = ''; RecordKey = 'updaterIdentity'; MailSender = $true }
-        tagging = @{ Standard = [string]$new.TaggingIdentity; Old = @([string]$old.taggingIdentity); OldPattern = ''; RecordKey = 'taggingIdentity'; MailSender = $false }
+        # id-si-<ring>-<edition>-<hosting>, and the declared earlier name on the oldest installs
+        engine  = @{ Standard = 'id-si-engine'; Old = @(& $old 'engineIdentity'); OldPattern = '^id-si-(r0|r1|r2|prod)-(community|pro)-(ca|vm)$'; RecordKey = ''; MailSender = $true }
+        web     = @{ Standard = [string]$new.WebIdentity;     Old = @(& $old 'webIdentity');     OldPattern = ''; RecordKey = 'webIdentity';     MailSender = $false }
+        mcp     = @{ Standard = [string]$new.McpIdentity;     Old = @(& $old 'mcpIdentity');     OldPattern = ''; RecordKey = 'mcpIdentity';     MailSender = $false }
+        updater = @{ Standard = [string]$new.UpdaterIdentity; Old = @(& $old 'updaterIdentity'); OldPattern = ''; RecordKey = 'updaterIdentity'; MailSender = $true }
+        tagging = @{ Standard = [string]$new.TaggingIdentity; Old = @(& $old 'taggingIdentity'); OldPattern = ''; RecordKey = 'taggingIdentity'; MailSender = $false }
     }
 }
 

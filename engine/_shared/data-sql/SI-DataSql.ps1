@@ -4228,6 +4228,16 @@ $script:SIDataRetireMarkExpr = "EXISTS (SELECT 1 FROM sidata.Collection AS m WHE
 # the time one range (or one wave of ranges at once) aims at: the next range's size follows it (Get-SIDataNextSize); a wake-up's
 # removal ends two of them before the next wake-up (Get-SIDataHousekeepingWindow)
 $script:SIDataRetireAimMs = 5000
+# #1754 (3.1.110): with nothing going and the clean-up well ahead of the next run, it works only a SHARE of the time (a breath
+# after each wave) aimed to be done by a fixed point part way to that run. STARTING VALUES, to be tuned from the database's
+# load measured at an install after release -- never a cap on the work: the share only ever rises to the full pace, and after
+# the aim the full pace and today's width apply.
+#   AimFraction  the aim lies this far between the first wake-up of a backlog and the next scheduled run (1/2)
+#   MinShare     the least share: the removal always moves on (0.1)
+#   BreathStepMs a breath is taken in steps of at most this long, asking between steps whether a job started
+$script:SIDataHousekeepingAimFraction = 0.5
+$script:SIDataHousekeepingMinShare = 0.1
+$script:SIDataHousekeepingBreathStepMs = 15000
 
 function Get-SIDataRetireRangeSql {
     <#
@@ -4462,6 +4472,17 @@ function Invoke-SIDataRetireRangesWide {
     $log = $Pace['Log']
     foreach ($kn in 'Width', 'Target', 'Max') { if (-not $Pace.ContainsKey($kn) -or [int]$Pace[$kn] -lt 1) { $Pace[$kn] = 1 } }
     if (-not $Pace.ContainsKey('WidthUsed')) { $Pace['WidthUsed'] = 0 }
+    # #1754 (3.1.110) -Pace.Share (< 1: the idle clean-up ahead of its aim, one range): after each wave a breath of the wave's
+    # own time x (1 - share) / share (Get-SIDataHousekeepingBreath), never past -DeadlineUtc (the wake-up's budget, which ends
+    # before its lease), asking -ShouldStop between its steps -- a run, a data sync or a data out that starts ends it at once.
+    # The statements aim shorter too (aim x share, at least 1 s), so each burst is short against the load's 15-s readings.
+    # -Pace.Sleep: the wait (the tests); none = Start-Sleep.
+    $share = 1.0
+    if ($Pace.ContainsKey('Share') -and $null -ne $Pace['Share']) { try { $share = [double]$Pace['Share'] } catch { $share = 1.0 } }
+    if ($share -le 0 -or $share -gt 1) { $share = 1.0 }
+    if ($share -lt 1) { $TargetMs = [long][Math]::Max(1000.0, [Math]::Round($TargetMs * $share)) }
+    $nap = $Pace['Sleep']
+    if (-not $Pace.ContainsKey('BreathMs')) { $Pace['BreathMs'] = 0L }
     $after = 0L; $total = 0L; $done = $false; $refused = $false; $stopWhy = ''
     $g = { param($r, [string]$n) $v = $null
            if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($n)) { $v = $r[$n] } }
@@ -4534,6 +4555,18 @@ function Invoke-SIDataRetireRangesWide {
         $after = $from
         $size = Get-SIDataNextSize -Current $size -ElapsedMs $lastMs -TargetMs $TargetMs -Minimum 1
         if ($null -ne $cap -and [long]$cap -gt 0 -and $size -gt [long]$cap) { $size = [long]$cap }
+        if ($share -lt 1) {
+            $leftMs = if ($DeadlineUtc -eq [datetime]::MaxValue) { [double]::PositiveInfinity } else { ($DeadlineUtc - [datetime]::UtcNow).TotalMilliseconds }
+            foreach ($bs in @(Get-SIDataHousekeepingBreath -WaveMs $lastMs -Share $share -LeftMs $leftMs)) {
+                if ($nap) { & $nap ([long]$bs) } else { Start-Sleep -Milliseconds ([int]$bs) }
+                $Pace['BreathMs'] = [long]$Pace['BreathMs'] + [long]$bs
+                if ($ShouldStop) {
+                    $w = ''; try { $w = [string](& $ShouldStop) } catch { $w = ('whether a job started could not be read ({0})' -f $_.Exception.Message) }
+                    if ($w) { $stopWhy = $w; break }
+                }
+            }
+            if ($stopWhy) { break }
+        }
     }
     if ($BatchSize) { $BatchSize.Value = $size }
     [pscustomobject]@{ Rows = $total; Done = $done; Refused = $refused; Stopped = [bool]$stopWhy; StopWhy = $stopWhy }
@@ -5172,7 +5205,10 @@ function Get-SIDataHousekeepingValue {
           # #1666 (3.1.90): the run the in-run verdict last judged (its start) and the rows left when it began
           $RunStartUtc = $null, $RunLeft = $null,
           # review P8: the runs in a row whose rows left grew (behind from two)
-          $RunGrew = $null)
+          $RunGrew = $null,
+          # #1754 (3.1.110): the share of the time the last measured wake-up worked (< 1 only at one range), the aim (done by;
+          # whole minutes) and the minutes from the aim to the run it was set for -- read only by the clean-up itself
+          $Share = $null, $AimUtc = $null, $AimRunMinutes = $null)
     $iso = { param($t) if ($null -eq $t) { $null } else { ([datetime]$t).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } }
     $w = if ($Why.Length -gt 160) { $Why.Substring(0, 157) + '...' } else { $Why }
     $o = [ordered]@{ state = $State; collectionsLeft = $(if ($null -ne $CollectionsLeft) { [int]$CollectionsLeft } else { $null }); rowsLeft = $(if ($null -ne $RowsLeft) { [long]$RowsLeft } else { $null })
@@ -5185,10 +5221,18 @@ function Get-SIDataHousekeepingValue {
     if ($null -ne $RunStartUtc) { $o['runStart'] = (& $iso $RunStartUtc) }
     if ($null -ne $RunLeft) { $o['runLeft'] = [long]$RunLeft }
     if ($null -ne $RunGrew) { $o['runGrew'] = [int]$RunGrew }
+    if ($null -ne $Share) { $o['share'] = [Math]::Round([double]$Share, 2) }
+    if ($null -ne $AimUtc) { $o['aim'] = ([datetime]$AimUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mmZ', [Globalization.CultureInfo]::InvariantCulture) }
+    if ($null -ne $AimUtc -and $null -ne $AimRunMinutes) { $o['aimRun'] = [int]$AimRunMinutes }
     $j = $o | ConvertTo-Json -Compress
     while ($j.Length -ge 400 -and ([string]$o['why']).Length -gt 3) {
         $cut = [string]$o['why']; $o['why'] = $cut.Substring(0, [Math]::Max(0, $cut.Length - 23)) + '...'
         $j = $o | ConvertTo-Json -Compress
+    }
+    # #1754: never past 400 -- the pace's own keys go first (without them the next wake-up sets a new aim at full pace)
+    foreach ($k in 'aimRun', 'aim', 'share') {
+        if ($j.Length -lt 400) { break }
+        if ($o.Contains($k)) { $o.Remove($k); $j = $o | ConvertTo-Json -Compress }
     }
     $j
 }
@@ -5231,6 +5275,10 @@ function Write-SIDataHousekeepingProgress {
     $runStart = if ((& $pk 'RunStart') -and $null -ne $Pace['RunStart']) { $Pace['RunStart'] } else { & $asTime (& $pv 'runStart') }
     $runLeft = if ((& $pk 'RunLeft') -and $null -ne $Pace['RunLeft']) { $Pace['RunLeft'] } else { & $pv 'runLeft' }
     $runGrew = if ((& $pk 'RunGrew') -and $null -ne $Pace['RunGrew']) { $Pace['RunGrew'] } else { & $pv 'runGrew' }
+    # #1754 (3.1.110): the share worked, the aim and its minutes to the run -- a given Aim key ($null = none any more) replaces both
+    $share = if ((& $pk 'Share') -and $null -ne $Pace['Share']) { $Pace['Share'] } else { & $pv 'share' }
+    $aim = & $asTime (& $pv 'aim'); $aimRun = & $pv 'aimRun'
+    if (& $pk 'Aim') { $aim = & $asTime $Pace['Aim']; $aimRun = $(if ((& $pk 'AimRun')) { $Pace['AimRun'] } else { $null }) }
     $behind = & $asTime (& $pv 'behind')
     if ((& $pk 'Behind') -and $null -ne $Pace['Behind']) { if ([bool]$Pace['Behind']) { if ($null -eq $behind) { $behind = $NowUtc } } else { $behind = $null } }
     $cl = & $pv 'collectionsLeft'; $rl = & $pv 'rowsLeft'
@@ -5248,8 +5296,11 @@ function Write-SIDataHousekeepingProgress {
     if ($State -eq 'done' -and $null -ne $cl -and [int]$cl -gt 0) { $State = 'removing' }
     # nothing left: never behind
     if ($State -eq 'done') { $behind = $null }
+    # #1754: nothing left = no aim (the next backlog sets its own)
+    if ($State -eq 'done') { $aim = $null; $aimRun = $null }
     $v = Get-SIDataHousekeepingValue -State $State -CollectionsLeft $cl -RowsLeft $rl -RemovedRows $RemovedRows -LastRemovedAtUtc $last -Why $Why -AtUtc $NowUtc `
-            -Ranges $ranges -RatePerMin $rate -NeedPerMin $need -BehindSinceUtc $behind -TailSeconds $tail -RunStartUtc $runStart -RunLeft $runLeft -RunGrew $runGrew
+            -Ranges $ranges -RatePerMin $rate -NeedPerMin $need -BehindSinceUtc $behind -TailSeconds $tail -RunStartUtc $runStart -RunLeft $runLeft -RunGrew $runGrew `
+            -Share $share -AimUtc $aim -AimRunMinutes $aimRun
     if ($SettingsInvoke) { try { $null = & $SettingsInvoke (Get-SIDataHousekeepingRecordSql) @{ Value = $v; By = $By } 'nonquery' } catch { if ($Log) { & $Log 'INFO' ('housekeeping: its progress could not be recorded ({0})' -f $_.Exception.Message) } } }
     if ($Log -and ($RemovedRows -gt 0 -or ($NowUtc.ToUniversalTime().Minute -lt 5 -and $null -ne $cl -and [int]$cl -gt 0))) {
         $leftText = if ($null -ne $cl) { [string]::Format($inv, '{0} collection(s){1} left', [int]$cl, $(if ($null -ne $rl) { [string]::Format($inv, ', about {0:N0} row(s)', [long]$rl) } else { '' })) } else { 'what is left is not known yet' }
@@ -5333,6 +5384,10 @@ function Exit-SIDataHousekeepingLease {
 #      against the pace reached. Short and not yet at its widest: wider next time. Short at its widest (or the load held it
 #      back, or no wake-up is left before the run): it says so and the heartbeat raises si-data-1405 (the support ticket) --
 #      a backlog never grows unseen.
+#    * #1754 (3.1.110, a ring-2 install's database at its limit ~3 h after every run while the next run was ~15 h away):
+#      THE AIM AND THE SHARE (Get-SIDataHousekeepingAim / -Share / -Breath) -- well ahead of the run, one key range works only
+#      the share of the time a fixed aim half way to the run asks for, with a breath after each wave; the full pace and the
+#      width above as soon as that is not enough, and after the aim. The deadline verdict and its si-data-1405 are unchanged.
 # ------------------------------------------------------------------------------------------------------------------
 
 function Get-SIDataCronMinutes {
@@ -5409,6 +5464,79 @@ function Get-SIDataHousekeepingPacePlan {
     [int][Math]::Min($mx, [Math]::Max(1, $t))
 }
 
+function ConvertTo-SIDataHousekeepingTime {
+    <# PURE. A time from the record (a date, or an ISO text read invariant as UTC) -> a UTC date, or $null. #>
+    param($Value)
+    if ($null -eq $Value -or $Value -is [System.DBNull]) { return $null }
+    if ($Value -is [datetime]) { return ([datetime]$Value).ToUniversalTime() }
+    try { return [datetime]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { return $null }
+}
+
+function Get-SIDataHousekeepingAim {
+    <#
+        PURE. #1754 (3.1.110): THE AIM -- by when a backlog of old data is to be removed with nothing going: a FIXED point
+        -Fraction ($script:SIDataHousekeepingAimFraction, 1/2) of the way from the backlog's first wake-up to the next scheduled
+        run (-NextUtc). Fixed, never moved on each wake-up (an aim that keeps moving leaves the last rows lingering up to the
+        run). The aim of the record (-PrevAimUtc, -PrevAimRunMinutes: its minutes to the run it was set for) is kept while that
+        run is still the next one; a new aim when there is none, the record said 'done' (a new backlog), or the next run is
+        another one (a new night, a Run now). No next run or nothing left: $null. Returns @{ Aim (whole minutes, UTC);
+        AimRun (minutes from the aim to the run); New ($true = set now: this wake-up goes at the full pace and measures it);
+        Passed ($true = the aim is reached: the full pace and today's width against the run) }.
+    #>
+    param([Parameter(Mandatory)][datetime]$NowUtc, $NextUtc = $null, $PrevAimUtc = $null, $PrevAimRunMinutes = $null, [string]$PrevState = '',
+          $RowsLeft = $null, [double]$Fraction = $script:SIDataHousekeepingAimFraction)
+    if ($null -eq $NextUtc -or $null -eq $RowsLeft -or $RowsLeft -is [System.DBNull] -or [long]$RowsLeft -le 0) { return $null }
+    $now = $NowUtc.ToUniversalTime(); $next = ([datetime]$NextUtc).ToUniversalTime()
+    if ($next -le $now) { return $null }
+    $f = if ($Fraction -gt 0 -and $Fraction -le 1) { $Fraction } else { 0.5 }
+    $pa = ConvertTo-SIDataHousekeepingTime $PrevAimUtc
+    $pr = $null; if ($null -ne $PrevAimRunMinutes) { try { $pr = [double]$PrevAimRunMinutes } catch { $pr = $null } }
+    if ($null -ne $pa -and $null -ne $pr -and $PrevState -ne 'done' -and [Math]::Abs(($next - $pa).TotalMinutes - $pr) -lt 1) {
+        return [pscustomobject]@{ Aim = $pa; AimRun = [int]$pr; New = $false; Passed = ($now -ge $pa) }
+    }
+    $a = $now.AddMinutes(($next - $now).TotalMinutes * $f)
+    $a = [datetime]::new($a.Year, $a.Month, $a.Day, $a.Hour, $a.Minute, 0, [DateTimeKind]::Utc)
+    [pscustomobject]@{ Aim = $a; AimRun = [int][Math]::Round(($next - $a).TotalMinutes); New = $true; Passed = ($now -ge $a) }
+}
+
+function Get-SIDataHousekeepingShare {
+    <#
+        PURE. #1754 (3.1.110): THE SHARE -- the part of the time ONE key range works this wake-up (a breath after each wave), in
+        [-MinShare, 1]; 1 = the full pace (today's). From the effort the last measured wake-up used (-PrevRanges ranges at
+        -PrevShare) and the pace it reached with it (-PrevRate, rows a minute), the pace the AIM asks for (-NeedPerMin):
+        effort wanted = ranges x share x need / rate. At or above one range: 1 (the width rule takes it from there). Not
+        measured: the share used before (1 when none, or when it used more than one range). Nothing needed / not known: 1.
+        -MinShare ($script:SIDataHousekeepingMinShare, 0.1) is a floor on progress, never a cap on the work.
+    #>
+    param($PrevRanges = $null, $PrevShare = $null, $PrevRate = $null, $NeedPerMin = $null, [double]$MinShare = $script:SIDataHousekeepingMinShare)
+    $min = if ($MinShare -gt 0 -and $MinShare -le 1) { $MinShare } else { 0.1 }
+    if ($null -eq $NeedPerMin -or [double]$NeedPerMin -le 0) { return 1.0 }
+    $s0 = 1.0; if ($null -ne $PrevShare) { try { $s0 = [double]$PrevShare } catch { $s0 = 1.0 } }
+    if ($s0 -le 0 -or $s0 -gt 1) { $s0 = 1.0 }
+    $w0 = 1; if ($null -ne $PrevRanges) { try { $w0 = [Math]::Max(1, [int]$PrevRanges) } catch { $w0 = 1 } }
+    if ($w0 -gt 1) { $s0 = 1.0 }
+    if ($null -eq $PrevRate -or [double]$PrevRate -le 0) { return $(if ($w0 -gt 1) { 1.0 } else { [Math]::Max($min, $s0) }) }
+    $e = $w0 * $s0 * [double]$NeedPerMin / [double]$PrevRate
+    if ($e -ge 1) { return 1.0 }
+    [double][Math]::Max($min, [Math]::Ceiling([Math]::Round($e * 100.0, 6)) / 100.0)
+}
+
+function Get-SIDataHousekeepingBreath {
+    <#
+        PURE. #1754 (3.1.110): the breath after one wave that took -WaveMs at -Share: WaveMs x (1 - share) / share, never past
+        what is left of the wake-up's budget (-LeftMs), in steps of at most -StepMs (between them the caller asks whether a
+        run, a data sync or a data out started). Share 1 (or not a share): none. Emits the steps (ms), one by one (none = no breath).
+    #>
+    param([long]$WaveMs = 0, [double]$Share = 1, [double]$LeftMs = [double]::PositiveInfinity, [long]$StepMs = $script:SIDataHousekeepingBreathStepMs)
+    $steps = New-Object System.Collections.Generic.List[long]
+    if ($Share -le 0 -or $Share -ge 1 -or $WaveMs -le 0) { return }
+    $total = [Math]::Min([double]$WaveMs * (1.0 - $Share) / $Share, [Math]::Max(0.0, $LeftMs))
+    $step = [Math]::Max(1L, $StepMs)
+    $rest = [long][Math]::Floor($total)
+    while ($rest -gt 0) { $x = [Math]::Min($step, $rest); $steps.Add([long]$x); $rest -= $x }
+    $steps.ToArray()
+}
+
 function Get-SIDataHousekeepingVerdict {
     <#
         PURE. After a wake-up with nothing going: will the clean-up finish before the next scheduled run?
@@ -5424,7 +5552,9 @@ function Get-SIDataHousekeepingVerdict {
         judged); Ranges (the next wake-up's ranges) }.
     #>
     param([long]$Removed = 0, [double]$IntervalSeconds = 300, $RowsLeft = $null, $MinutesToNext = $null, [int]$Width = 1, [int]$Max = 1,
-          [bool]$HeldBack = $false, [bool]$RanFull = $false, [bool]$Done = $false, $PrevRate = $null)
+          [bool]$HeldBack = $false, [bool]$RanFull = $false, [bool]$Done = $false, $PrevRate = $null,
+          # #1754 (3.1.110): the share of the time this wake-up worked (< 1 = it paced itself, ahead of its aim)
+          [double]$Share = 1)
     $w = [Math]::Max(1, $Width); $mx = [Math]::Max(1, $Max)
     $rate = $null; if ($RanFull -and $IntervalSeconds -gt 0) { $rate = [double][Math]::Round($Removed / ($IntervalSeconds / 60.0)) }
     $o = { param($r, $n, $s, $b, $rg) [pscustomobject]@{ Rate = $r; Need = $n; Short = $s; Behind = $b; Ranges = [int][Math]::Min($mx, [Math]::Max(1, $rg)) } }
@@ -5435,6 +5565,9 @@ function Get-SIDataHousekeepingVerdict {
     if (-not $RanFull -or $null -eq $r) { return (& $o $rate $need $null $null $w) }
     if ($r -lt $need) {
         $last = [double]$MinutesToNext -le ($IntervalSeconds / 60.0)
+        # #1754: short while it paced itself below the full pace is never behind -- it has the rest of the time to go faster
+        # (the next wake-up's share rises); the last wake-up before the run still is
+        if ($Share -gt 0 -and $Share -lt 1 -and -not $last) { return (& $o $rate $need $true $false $w) }
         if ($w -ge $mx -or $HeldBack -or $last) { return (& $o $rate $need $true $true $w) }
         $wider = if ($r -gt 0) { [int][Math]::Ceiling($w * $need / $r) } else { $mx }
         return (& $o $rate $need $true $false ([Math]::Max($w + 1, $wider)))
@@ -5698,7 +5831,7 @@ function Invoke-SIDataStoppedRunCleanup {
         $stop = { if ($hkBeat) { try { $null = & $hkBeat } catch { } }; $hkB = Get-SIDataHousekeepingBusy -SettingsInvoke $hkSettings -JobRunning $hkJobRunning -Jobs $hkJobs; if ($hkB.Busy) { [string]$hkB.Why } else { '' } }
         # 2026-11-10 THE DEADLINE AND THE WIDTH (a wake-up with nothing going): the next scheduled run, the rows left now, the
         # pace that finishes before it -- and the key ranges at once that pace asks for, never more than the database's cores
-        $pace = $null; $plan = @{ Next = $null; Need = $null }
+        $pace = $null; $plan = @{ Next = $null; Need = $null; Rows = $null; Aim = $null; Share = 1.0 }
         $pg = { param($n) if ($prevRec -and $prevRec.PSObject.Properties[$n]) { $prevRec.$n } else { $null } }
         if ($win) {
             if ($NextRunUtc) {
@@ -5708,8 +5841,20 @@ function Invoke-SIDataStoppedRunCleanup {
                 try {
                     $l0 = @(@(& $Invoke (Get-SIDataHousekeepingLeftSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
                     $r0 = $null; if ($l0) { $r0 = if ($l0 -is [System.Collections.IDictionary]) { $l0['Rows'] } else { $l0.Rows } }
-                    if ($null -ne $r0 -and -not ($r0 -is [System.DBNull])) { $plan.Need = [Math]::Ceiling([double]$r0 / [Math]::Max(1.0, ($plan.Next - [datetime]::UtcNow).TotalMinutes)) }
-                } catch { $plan.Need = $null }
+                    if ($null -ne $r0 -and -not ($r0 -is [System.DBNull])) { $plan.Rows = [long]$r0; $plan.Need = [Math]::Ceiling([double]$r0 / [Math]::Max(1.0, ($plan.Next - [datetime]::UtcNow).TotalMinutes)) }
+                } catch { $plan.Need = $null; $plan.Rows = $null }
+            }
+            # #1754 (3.1.110) THE AIM AND THE SHARE: well ahead of the run, the backlog is removed by a fixed aim part way to it
+            # (Get-SIDataHousekeepingAim), working only the share of the time that aim asks for (Get-SIDataHousekeepingShare) --
+            # the database keeps room instead of sitting at its limit for hours after each run. A new aim (a new backlog) goes at
+            # the full pace once and measures it; when even the full pace would not be done by the aim, and once the aim has
+            # passed, the share is 1 and today's width against the run applies. The deadline verdict is today's (against the run).
+            if ($plan.Next -and $null -ne $plan.Rows -and $plan.Rows -gt 0) {
+                $plan.Aim = Get-SIDataHousekeepingAim -NowUtc ([datetime]::UtcNow) -NextUtc $plan.Next -PrevAimUtc (& $pg 'aim') -PrevAimRunMinutes (& $pg 'aimRun') -PrevState ([string](& $pg 'state')) -RowsLeft $plan.Rows
+                if ($plan.Aim -and -not $plan.Aim.New -and -not $plan.Aim.Passed) {
+                    $needAim = [Math]::Ceiling([double]$plan.Rows / [Math]::Max(1.0, ($plan.Aim.Aim - [datetime]::UtcNow).TotalMinutes))
+                    $plan.Share = [double](Get-SIDataHousekeepingShare -PrevRanges (& $pg 'ranges') -PrevShare (& $pg 'share') -PrevRate (& $pg 'rate') -NeedPerMin $needAim)
+                }
             }
             $max = 1; $ci = $null
             if ($null -ne $plan.Need -and $plan.Need -gt 0) {
@@ -5723,10 +5868,15 @@ function Invoke-SIDataStoppedRunCleanup {
                     try { $max = [int](Get-SIDataFillWorkers -Invoke $Invoke) } catch { $max = 1 }
                 } else { $ci = $null }
             }
-            $target = Get-SIDataHousekeepingPacePlan -Max $max -PrevRanges (& $pg 'ranges') -PrevRate (& $pg 'rate') -NeedPerMin $plan.Need
+            # #1754: the record's ranges are the ranges the last measured wake-up USED (before 3.1.110: the verdict's next width,
+            # which this plan then multiplied by need / rate a second time); a rate measured below the full pace counts per full range
+            $pRate = & $pg 'rate'; $pShare = & $pg 'share'
+            if ($null -ne $pRate -and $null -ne $pShare) { try { $sv = [double]$pShare; if ($sv -gt 0 -and $sv -lt 1) { $pRate = [double]$pRate / $sv } } catch { } }
+            $target = Get-SIDataHousekeepingPacePlan -Max $max -PrevRanges (& $pg 'ranges') -PrevRate $pRate -NeedPerMin $plan.Need
+            if ($plan.Share -lt 1) { $target = 1 }
             # every wake-up starts at ONE range and widens one a wave only on a calm database (support ticket 2026-11-10:
             # starting at the planned width drove the database to its limit before the first load reading)
-            $pace = @{ Width = 1; Target = $target; Max = [Math]::Max(1, $max); ConnectionInfo = $ci; HeldBack = $false; WidthUsed = 0; Log = $Log }
+            $pace = @{ Width = 1; Target = $target; Max = [Math]::Max(1, $max); ConnectionInfo = $ci; HeldBack = $false; WidthUsed = 0; Log = $Log; Share = [double]$plan.Share }
         }
         $ret = Invoke-SIDataCollectionRetention -Invoke $Invoke -Log $Log -NowUtc $NowUtc -IdleStaleHours $IdleStaleHours -TimeBudgetSeconds $TimeBudgetSeconds -ShouldStop $stop -Pace $pace -KeepCollections $KeepCollections
         $retEnd = [datetime]::UtcNow
@@ -5760,8 +5910,9 @@ function Invoke-SIDataStoppedRunCleanup {
             $minutes = if ($plan.Next) { ($plan.Next - [datetime]::UtcNow).TotalMinutes } else { $null }
             $used = if ($pace) { [Math]::Max([int]$pace.WidthUsed, 1) } else { 1 }
             $vd = Get-SIDataHousekeepingVerdict -Removed $counted -IntervalSeconds $win.IntervalSeconds -RowsLeft $leftEnd -MinutesToNext $minutes -Width $used -Max $(if ($pace) { [int]$pace.Max } else { 1 }) `
-                    -HeldBack ([bool]($pace -and $pace.HeldBack)) -RanFull ($hkState -eq 'removing') -Done ($hkState -eq 'done') -PrevRate (& $pg 'rate')
+                    -HeldBack ([bool]($pace -and $pace.HeldBack)) -RanFull ($hkState -eq 'removing') -Done ($hkState -eq 'done') -PrevRate (& $pg 'rate') -Share ([double]$plan.Share)
             $out['Verdict'] = $vd
+            $out['Plan'] = $plan
             $wasBehind = [bool](& $pg 'behind')
             $nextText = if ($plan.Next) { [string]::Format($inv, '{0:yyyy-MM-dd HH:mm} UTC', $plan.Next) } else { '' }
             if ($vd.Behind -eq $true) {
@@ -5773,7 +5924,16 @@ function Invoke-SIDataStoppedRunCleanup {
             } elseif ($wasBehind -and $vd.Behind -eq $false) {
                 & $Log 'OK' 'housekeeping: the clean-up of old data keeps up again -- it finishes before the next run at the pace reached'
             }
-            $hkPace = @{ Ranges = $vd.Ranges; Rate = $vd.Rate; Need = $vd.Need; Behind = $vd.Behind; Tail = ([datetime]::UtcNow - $retEnd).TotalSeconds + 1 }
+            # #1754: steady pace ahead of the aim -- said on the first wake-up of each hour, or when it starts
+            if ($plan.Share -lt 1 -and $plan.Aim -and $hkState -eq 'removing' -and ($NowUtc.ToUniversalTime().Minute -lt 5 -or $null -eq (& $pg 'share') -or [double](& $pg 'share') -ge 1)) {
+                & $Log 'OK' ([string]::Format($inv, 'housekeeping: the old data is removed at a steady pace (about {0:0} % of the time) to be done by {1:HH:mm} UTC, well before the next run ({2}) -- the database keeps room for the web app', 100.0 * $plan.Share, $plan.Aim.Aim, $nextText))
+            }
+            $hkPace = @{ Need = $vd.Need; Behind = $vd.Behind; Tail = ([datetime]::UtcNow - $retEnd).TotalSeconds + 1 }
+            # #1754: the ranges USED and the share worked go with the pace they reached (a wake-up that measured none keeps the
+            # record's) -- never the verdict's next width, which the next plan would multiply a second time
+            if ($null -ne $vd.Rate) { $hkPace['Rate'] = $vd.Rate; $hkPace['Ranges'] = $used; $hkPace['Share'] = [double]$plan.Share }
+            # the aim, or none (no next run / nothing left: the next backlog sets its own)
+            if ($plan.Aim) { $hkPace['Aim'] = $plan.Aim.Aim; $hkPace['AimRun'] = $plan.Aim.AimRun } elseif ($hkState -eq 'done' -or ($null -ne $plan.Rows -and $plan.Rows -le 0)) { $hkPace['Aim'] = $null }
         }
         $out.Housekeeping = Write-SIDataHousekeepingProgress -SettingsInvoke $SettingsInvoke -State $hkState -Left $hkLeft -RemovedRows $allRows -Why $hkWhy -Log $Log -NowUtc $NowUtc -By $By -Pace $hkPace
     } catch {

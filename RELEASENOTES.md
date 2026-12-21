@@ -13,6 +13,37 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.110 — Invardia sees what is open, the database gets room
+
+### Fixes
+- **fix: the database is quieter after the nightly run.** The clean-up of old data now spreads itself over the time before
+  the next run instead of working flat out, so the database keeps room for the web app. It still finishes well before the
+  next run, and goes at full pace whenever it has to.
+- **fix: two starts that asked for the same run while it waited are both remembered.** The run still runs once, and if Azure
+  moves the second start to another machine later, that start finds the run it was served by and does not queue it again.
+- **fix: a support-access check that cannot finish is reported.** When SecurityInsight cannot confirm on three nightly
+  updates in a row that Invardia support can put a support request on your install's queue, it reports the same warning as
+  a missing right. The update itself never fails on it.
+
+### Changed
+- **The heartbeat tells Invardia which problems are open at your install, and whether that list is complete.** Each open
+  problem comes with its published code, its title, how serious it is and since when it holds. The list counts as complete
+  only when SecurityInsight could read everything it judges the problems from, so a problem missing from it is solved only
+  then.
+- **The daily setup report also carries your install's links** (the web app and the MCP server), the same links the
+  heartbeat already sends.
+- **A new install gives every SecurityInsight identity its standard name (id-si-engine, id-si-web, id-si-mcp,
+  id-si-updater, id-si-tagging); an existing install keeps the identities it has.** No shipped default names an earlier
+  identity any more: setup and the support scripts find the install's own identity by its role, every update records the
+  identity each part signs in as, and the Get Started permission fix shows your install's own asset tagging identity (or
+  says it is not known) instead of an earlier default name. Where a part already runs, setup uses the identity that part
+  signs in as. Nothing is renamed and no right changes; a new install, or one where none of the known names exists, gets
+  the standard name (the standard names decision of 2026-11-09).
+- **The documentation describes the support sessions list on the Access page, a run that Azure moves to another machine,
+  the last report when reports to Invardia are switched off, and what the status report carries** (the configuration
+  backup, the settings changed, the requests waiting in the run queue, the open problems and the links), and the daily setup
+  report.
+
 ## v3.1.109 — One start, one run, to the very end
 
 ### Fixes

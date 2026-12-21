@@ -54,6 +54,8 @@ function Get-SIProPartTable {
         'install.pro'            = 'setup/_shared/SI-GuidedInstallPro.ps1'
         # the approved rights list (SEC-CHANGE-1 point 3 / RIGHTS-1.8: the removal check and the live-rights read, data only)
         'rights.list'            = 'setup/_shared/si-identity-rights.json'
+        # the web app's own tests (never in any install; #1755's guard skips them)
+        'web.tests'              = 'pro-management/tests'
         # the vendor's release kit and tools (never in any install; free TESTS read them only where they are)
         'release.kit'            = 'release'
         'release.productinfo'    = 'release/product-info'

@@ -1,0 +1,26 @@
+{
+  "version": "3.1.110",
+  "date": "2026-12-21",
+  "type": "feature",
+  "summary": "Invardia sees open problems at once, and the database is quieter after the nightly run.",
+  "new": [
+    {
+      "title": "Invardia sees which problems are open",
+      "text": "The status report now lists each open problem with its code, how serious it is and since when, and says whether the list is complete, so Invardia support sees a problem as soon as it starts."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The database is quieter after the nightly run",
+      "text": "Old data is now removed at a steady pace before the next run instead of flat out, so the web app keeps its speed. It still finishes well before the next run."
+    },
+    {
+      "title": "New installations get the standard identity names",
+      "text": "A new installation names its identities id-si and the role. An existing installation keeps the identities it has, and commands show your installation's own identity name."
+    },
+    {
+      "title": "Smaller fixes and changes",
+      "text": "Two starts of the same run are both remembered, a support-access check that cannot finish three nights in a row is reported, and the setup report carries your links. The documentation covers more."
+    }
+  ]
+}

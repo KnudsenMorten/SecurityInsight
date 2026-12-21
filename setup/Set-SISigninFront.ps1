@@ -62,7 +62,8 @@ param(
     # the web app's app registration (its client id): the front signs users in with it, the web app checks it as audience
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$SignInClientId,
     [string]$AppName = 'ca-si-management',
-    [string]$IdentityName = 'uami-si-management',
+    # not given = BY ROLE (#1755): the web identity attached to the web app, else the one the resource group has, else id-si-web
+    [string]$IdentityName = '',
     [switch]$Off,
     [switch]$KeepClientSecrets,
     # #852: the install's Key Vault for the front's key (default: the only Key Vault in the resource group)

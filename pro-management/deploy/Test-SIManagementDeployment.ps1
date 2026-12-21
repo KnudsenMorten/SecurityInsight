@@ -38,7 +38,8 @@ param(
     [Parameter(Mandatory)][string]$EnvironmentName,
     [string]$AppName = 'ca-si-management',
     [string]$McpAppName = 'ca-si-mcp',
-    [string]$IdentityName = 'uami-si-management',
+    # not given = BY ROLE (#1755): the web identity attached to the web app, else the one the resource group has, else id-si-web
+    [string]$IdentityName = '',
     [string]$JobName = 'caj-si-mgmt-probe',
     [string]$ImageTag = ('{0}' -f (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')),
     [switch]$SkipBuild,
@@ -77,6 +78,7 @@ Write-Call 'GET' (Get-SIManagementContainerAppPath $SubscriptionId $ResourceGrou
 $webApp = Get-SIManagementContainerApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $AppName
 Write-Call 'GET' (Get-SIManagementContainerAppPath $SubscriptionId $ResourceGroup $McpAppName)
 $mcpApp = Get-SIManagementContainerApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $McpAppName
+if (-not "$IdentityName".Trim()) { $IdentityName = Resolve-SIManagementIdentityName -Role webIdentity -App $webApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
 Write-Call 'GET' ('{0}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{1}' -f $rgPath, $IdentityName)
 $identity = Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroup -Name $IdentityName -SubscriptionId $SubscriptionId -ErrorAction SilentlyContinue
 Write-Call 'GET' ('{0}/providers/Microsoft.ContainerRegistry/registries/{1}' -f $rgPath, $RegistryName)

@@ -17,6 +17,9 @@
     PURE functions only. PS 5.1 and 7.
 #>
 
+# #1755: identities by role -- the one naming table (engine\_shared\SI-InstallNames.ps1, pure)
+if (-not (Get-Command -Name Resolve-SIInstallIdentityName -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))), 'engine', '_shared', 'SI-InstallNames.ps1')) }
+
 function Resolve-SIWizardSignIn {
     <#
         PURE. The sign-in the wizard sets up. -HostType: win | azureVMMI | azureContainerMI. -CredKind: what the page sent
@@ -50,15 +53,17 @@ function Resolve-SIWizardSignIn {
 }
 
 function Get-SIWizardIdentityName {
-    <# PURE. The user-assigned identity's name: the one given, else the pattern name for an rg-si-<label> resource group
-       (id-si-<label>, setup\_shared\SI-SetupNaming.ps1), else uami-securityinsight. #>
-    param([AllowEmptyString()][string]$Name = '', [AllowEmptyString()][string]$ResourceGroupName = '')
+    <# PURE apart from the -Exists seam. The user-assigned identity's name: the one given, else the pattern name for an
+       rg-si-<label> resource group (id-si-<label>, setup\_shared\SI-SetupNaming.ps1), else BY ROLE (#1755,
+       engine\_shared\SI-InstallNames.ps1 Resolve-SIInstallIdentityName): the identity the resource group already has under
+       an earlier release's name (-Exists { param($Name) -> $true/$false }), else the standard id-si-engine. #>
+    param([AllowEmptyString()][string]$Name = '', [AllowEmptyString()][string]$ResourceGroupName = '', [scriptblock]$Exists)
     if ("$Name".Trim()) { return "$Name".Trim() }
     if (Get-Command -Name Get-SISetupNamesFromResourceGroup -ErrorAction SilentlyContinue) {
         $n = Get-SISetupNamesFromResourceGroup -ResourceGroupName $ResourceGroupName
         if ($n -and $n['ManagedIdentity']) { return [string]$n['ManagedIdentity'] }
     }
-    'uami-securityinsight'
+    (Resolve-SIInstallIdentityName -Role engineIdentity -Record ([pscustomobject]@{}) -Exists $Exists).Name
 }
 
 function New-SIWizardManagedIdentityResult {

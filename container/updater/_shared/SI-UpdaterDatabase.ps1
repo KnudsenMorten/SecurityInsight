@@ -164,12 +164,35 @@ function Get-SIUpdaterNamedIdentity {
     [pscustomobject]@{ Name = [string]$r.name; ClientId = ([string]$r.properties.clientId).Trim() }
 }
 
+function Invoke-SIUpdaterIdentityRecordFill {
+    <#
+        #1755 (framework NAMING-PROGRAMME-1, IDENTITY-MOVE-1): the install record (cfg.InstallState 'InstallNames') gets the
+        identity each role's app / job signs in as (-Principals, Get-SIDbInitPrincipals), for every identity role it does not
+        name yet. FILL ONLY -- a recorded role is never changed (an identity move is the only writer that changes one); no ARM
+        write, no rename, no grant. Each role filled is logged by name. Never throws. Returns the role -> name table it filled
+        (empty = nothing to add, or not written).
+    #>
+    param($Store, [object[]]$Principals = @())
+    $none = [ordered]@{}
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return $none }
+        if (-not (Get-Command -Name Add-SIInstallIdentityNamesToRecord -ErrorAction SilentlyContinue)) { return $none }
+        $cur = Read-SIInstallNamesRecord -Store $Store
+        $r = Add-SIInstallIdentityNamesToRecord -Principals $Principals -Current $cur
+        if (-not $r.Changed) { return $none }
+        if (-not (Save-SIInstallNamesRecord -Store $Store -Value $r.Value)) { Write-UpdLog 'the install record: the identity names could not be written -- the next update tries again'; return $none }
+        foreach ($k in $r.Filled.Keys) { Write-UpdLog ("the install record: {0} = {1} (the identity this role signs in as; recorded, nothing renamed)" -f $k, $r.Filled[$k]) }
+        $global:SI_InstallNames = [pscustomobject]$r.Record
+        $r.Filled
+    } catch { $none }
+}
+
 function Invoke-SIUpdaterTaggingDatabaseAccess {
     <#
         Framework SEC-08 (no person needs database admin rights at an install; existing installs reach the new-install state
         through the update): ASSET TAGGING'S DATABASE ACCESS, checked on every update and given by the product -- what a
         person ran setup\Grant-SITaggingDatabase.ps1 for as the SQL server's admin. The identity (the install record's
-        taggingIdentity, else uami-securityinsight-tagging) found in the install's resource group; none = this install has
+        taggingIdentity, else the declared earlier names, else id-si-tagging -- by role, #1755) found in the install's resource group; none = this install has
         no asset tagging, nothing said. Its state read (the RELEASE's Get-SITaggingDatabaseStateSql), the plan made (the
         release's Get-SITaggingDatabaseUpdatePlan): through the signed grant procedure when this install has it
         (-UseProcedure), else the one GRANT today's grant path may give; whatever this update may not give is ONE plain
@@ -182,12 +205,21 @@ function Invoke-SIUpdaterTaggingDatabaseAccess {
         if (-not $Store -or -not $Store.Invoke) { return $null }
         # an older release carries no plan: nothing done (the next update brings it)
         if (-not (Get-Command -Name Get-SITaggingDatabaseUpdatePlan -ErrorAction SilentlyContinue)) { return $null }
-        $name = ''
-        if (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue) { try { $name = [string](Get-SIInstallName -Role taggingIdentity) } catch { $name = '' } }
-        if (-not "$name".Trim()) { $name = 'uami-securityinsight-tagging' }
-        $id = $null
-        try { $id = if ($FindIdentity) { & $FindIdentity $name } else { Get-SIUpdaterNamedIdentity -Name $name -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId } }
-        catch { Write-UpdLog ("asset tagging's database access: its identity {0} could not be read ({1}) -- checked again at the next update" -f $name, $_.Exception.Message); return $null }
+        # #1755: BY ROLE -- the recorded name, then the declared old names, then the standard id-si-tagging; the first that is
+        # in the resource group (an install keeps the identity it has; a name never comes from a literal here)
+        $cands = @()
+        if (-not (Get-Command -Name Get-SIInstallNameCandidates -ErrorAction SilentlyContinue)) {
+            $nl = [IO.Path]::Combine($SIRoot, 'engine', '_shared', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $nl) { . $nl }
+        }
+        if (Get-Command -Name Get-SIInstallNameCandidates -ErrorAction SilentlyContinue) { try { $cands = @(Get-SIInstallNameCandidates -Role taggingIdentity) } catch { $cands = @() } }
+        if (-not $cands.Count) { return $null }
+        $id = $null; $name = ''
+        foreach ($cand in $cands) {
+            $name = [string]$cand
+            try { $id = if ($FindIdentity) { & $FindIdentity $name } else { Get-SIUpdaterNamedIdentity -Name $name -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId } }
+            catch { Write-UpdLog ("asset tagging's database access: its identity {0} could not be read ({1}) -- checked again at the next update" -f $name, $_.Exception.Message); return $null }
+            if ($id -and "$($id.ClientId)".Trim()) { break }
+        }
         if (-not $id -or -not "$($id.ClientId)".Trim()) { return $null }
         $read = { @(& $Store.Invoke (Get-SITaggingDatabaseStateSql -ClientId ([string]$id.ClientId)) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1 }
         $schemas = if ($script:SIGrantSchemas) { @($script:SIGrantSchemas) } else { @('sidata', 'cfg', 'vuln', 'cmdbsync', 'snowstage') }
@@ -1164,8 +1196,17 @@ function Invoke-SIUpdaterDbJob {
         if (-not $mi.Ok) { $why = 'WARNING: the database setup job: {0} -- checked again at the next update' -f $mi.Problem; Write-UpdLog $why; return (& $res $true 'not-ready' $why) }
         if ($mi.Made) { Write-UpdLog ('the database setup job: its identity {0} was made' -f $n.Identity) }
         $nm = { param($role, $def) $v = ''; if (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue) { try { $v = [string](Get-SIInstallName -Role $role) } catch { $v = '' } }; if ("$v".Trim()) { "$v".Trim() } else { $def } }
+        # #1755: asset tagging by role -- the identity its own job signs in as, else the candidate names (record, the declared
+        # earlier names, the standard id-si-tagging); never a literal here
+        $tagNames = @(); if (Get-Command -Name Get-SIInstallNameCandidates -ErrorAction SilentlyContinue) { try { $tagNames = @(Get-SIInstallNameCandidates -Role taggingIdentity) } catch { $tagNames = @() } }
         $principals = @(Get-SIDbInitPrincipals -Identities $ids -Jobs $jobs -Apps $apps -WebApp @((& $nm 'web' 'ca-si-management')) -McpApp @((& $nm 'mcp' 'ca-si-mcp')) `
-                            -UpdaterJob @((& $nm 'updater' 'caj-si-updater')) -TaggingIdentity @((& $nm 'taggingIdentity' 'uami-securityinsight-tagging'), 'id-si-tagging'))
+                            -UpdaterJob @((& $nm 'updater' 'caj-si-updater')) -TaggingIdentity $tagNames)
+        # #1755: the install record names each role's identity (fill only; logged) -- an existing install reaches the new-install
+        # state without a rename, so every later reader (the web app's commands included) finds its REAL identity by role
+        # ONLY identities matched by client id (the record is never overwritten: a guessed name would stick)
+        $signedIn = @(Get-SIDbInitPrincipals -Identities $ids -Jobs $jobs -Apps $apps -WebApp @((& $nm 'web' 'ca-si-management')) -McpApp @((& $nm 'mcp' 'ca-si-mcp')) `
+                            -UpdaterJob @((& $nm 'updater' 'caj-si-updater')) -TaggingIdentity $tagNames -ByClientIdOnly)
+        $null = Invoke-SIUpdaterIdentityRecordFill -Store $Store -Principals $signedIn
         if (-not @($principals | Where-Object { $_.component -eq 'engine' }).Count) { $why = 'WARNING: the database setup job: the engine identity was not found on the engine jobs -- checked again at the next update'; Write-UpdLog $why; return (& $res $true 'not-ready' $why) }
         $signed = $false; $roleOnly = $false
         try { if (Get-Command -Name Test-SIGrantProcedureSetup -ErrorAction SilentlyContinue) { $signed = [bool](Test-SIGrantProcedureSetup -Env (Get-SIUpdaterSqlLpEnv -Env $Env -Name 'SI_Setup_SignedGrantProcedure')) } } catch { }

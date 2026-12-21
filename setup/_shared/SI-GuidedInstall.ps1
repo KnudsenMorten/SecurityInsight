@@ -2225,10 +2225,10 @@ function Invoke-SIInstallBootstrap {
     }
     # #236: asset tagging's own identity gets its WRITE grants only when the install asks for them (off by default).
     if (@($Ctx.Engines) -contains 'asset-tagging' -and [bool]$v['assetTaggingWrites']) { $a.GrantTaggingRoles = $true }
-    # CR5 step 2 (#655): asset tagging's identity by the install's names table -- passed only when it is not today's name
-    # (Bootstrap's own default), so an install on today's names runs exactly the command it ran before
+    # CR5 step 2 (#655) / #1755: asset tagging's identity by the install's names table -- ALWAYS passed (Bootstrap has no
+    # old-name default any more: it resolves by role), so an install on either set of names runs with exactly its own
     $tagName = Get-SISetupComponentName -Names $n -Key TaggingIdentity
-    if ($tagName -cne [string](Get-SISetupComponentNames)['TaggingIdentity']) { $a.TaggingIdentityName = $tagName }
+    if ("$tagName".Trim()) { $a.TaggingIdentityName = $tagName }
     if ($SkipImageBuild) { $a.SkipImageBuild = $true }
     # #681: private networking -- the environment is created in the customer's subnet, internal (the subnet step made it)
     if ([bool]$v['privateNetwork'] -and [string]$Ctx.Facts['appsSubnetId']) { $a.InfrastructureSubnetId = [string]$Ctx.Facts['appsSubnetId']; $a.EnvironmentInternal = $true }
@@ -2428,10 +2428,10 @@ function Update-SIInstallConfigFile {    <#
         SI_Bootstrap_ManagedIdentityName = $Ctx.Names.ManagedIdentity
         SI_Bootstrap_IdentityReaderScopes = @(Get-SIInstallReaderScopes -Values $v)
     }
-    # CR5 step 2 (#655): a tagging identity that is not today's name is written down, so Bootstrap, the web app's permission
-    # fix (Get Started) and every later setup run find it by the install's own setting; today's name stays unwritten
+    # CR5 step 2 (#655) / #1755: the tagging identity is ALWAYS written down, so Bootstrap, the web app's permission fix (Get
+    # Started) and every later setup run find the install's own identity by its setting -- never a shipped default
     $tagName = Get-SISetupComponentName -Names $Ctx.Names -Key TaggingIdentity
-    if ($tagName -cne [string](Get-SISetupComponentNames)['TaggingIdentity']) { $s['SI_Bootstrap_TaggingIdentityName'] = $tagName }
+    if ("$tagName".Trim()) { $s['SI_Bootstrap_TaggingIdentityName'] = $tagName }
     # #306: the daily pipeline's start time and time zone -- the default 23:30 in the local time of the install's Azure region
     # (owner 2026-10-15; a region not known: Danish time, said once); a time the customer chose, in the zone they gave
     # (pre-filled from this machine). The folder's marker says the nightly schedule is set, so the update moves nothing.

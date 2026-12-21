@@ -699,7 +699,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # Its write grants (Defender machine tags, Tag Contributor, Entra custom security attributes) are given only when
 # GrantTaggingRoles is on; TaggingScopes is where Azure tags may be written (default: the collection scope).
 # $global:SI_Bootstrap_ScheduleAssetTagging = '50 5 * * *'
-# $global:SI_Bootstrap_TaggingIdentityName  = 'uami-securityinsight-tagging'   # asset tagging's own identity (never the collection one)
+# $global:SI_Bootstrap_TaggingIdentityName  = 'id-si-tagging'                  # asset tagging's own identity (never the collection one); not set = the one the install has, else id-si-tagging
 # $global:SI_Bootstrap_TaggingScopes        = @('/subscriptions/<id>')          # where Azure tags may be written (Tag Contributor)
 # $global:SI_Bootstrap_GrantTaggingRoles    = $false                            # grant asset tagging's write permissions (opt-in)
 
@@ -6765,7 +6765,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # Asset tagging identity name  [SI_Bootstrap_TaggingIdentityName]  (advanced)
 #   What it is for:   Name of the separate managed identity the asset tagging job runs as, so the collection identity
 #                     stays read-only.
-#   Default:          uami-securityinsight-tagging
+#   Default:          id-si-tagging (an existing install keeps the identity it has)
 #   If you change it: Setup creates or reuses this identity for the tagging job. It must differ from the collection
 #                     identity, or setup stops.
 #   When to change:   Only to follow your naming rules before first deployment.

@@ -108,7 +108,8 @@ function Invoke-SIIdentityNamesDbJob {
         $raw = @($Ctx.Identities | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ name = $_.Name; id = $_.Id; properties = [pscustomobject]@{ clientId = $_.ClientId; principalId = $_.PrincipalId } } })
         $nm = { param($role, $def) $v = ''; if (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue) { try { $v = [string](Get-SIInstallName -Role $role) } catch { $v = '' } }; if ("$v".Trim()) { @("$v".Trim(), $def) } else { @($def) } }
         $principals = @(Get-SIDbInitPrincipals -Identities $raw -Jobs @($Ctx.Jobs) -Apps @($Ctx.Apps) -WebApp @((& $nm 'web' 'ca-si-management') + 'ca-si-web') -McpApp @(& $nm 'mcp' 'ca-si-mcp') `
-                            -UpdaterJob @(& $nm 'updater' 'caj-si-updater') -TaggingIdentity @('id-si-tagging', 'uami-securityinsight-tagging'))
+                            -UpdaterJob @(& $nm 'updater' 'caj-si-updater') -TaggingJob @() `
+                            -TaggingIdentity @(@(Get-SIInstallStandardIdentityName -Role taggingIdentity) + @(Get-SIInstallOldIdentityNames -Role taggingIdentity)))
         $extra = [ordered]@{}
         if (@($principals | Where-Object { $_.component -eq 'engine' }).Count) { $extra.SI_DBINIT_PRINCIPALS = (ConvertTo-Json -InputObject @($principals) -Compress -Depth 5) }
         if (@($Moves).Count) { $extra.SI_DBINIT_MOVES = (ConvertTo-Json -InputObject @($Moves) -Compress -Depth 5) }

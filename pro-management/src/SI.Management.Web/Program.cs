@@ -517,6 +517,7 @@ builder.Services.AddSingleton(sp => new SI.Management.Web.Updating.OldWebAppRedi
 // CR4 (#654): the guard mode -- the stricter period after a release that changed engine code (header, Guards, halved limits)
 builder.Services.AddSingleton<SI.Management.Web.Guards.GuardModeReader>();
 builder.Services.AddSingleton<InstallRingReader>();
+builder.Services.AddSingleton<InstallNamesReader>();   // #1755: the install's own identity names by role (read only)
 builder.Services.AddSingleton<SI.Management.Web.Changes.SecurityImageReleaseReader>();   // SEC-RELEASE-TIMELINE-1: the Security image release overview (read only)
 builder.Services.AddSingleton<CustomerTrustReader>();   // #1639 CUSTOMER-TRUST-LAYER-1: the customer CA card (read only)
 builder.Services.AddSingleton<SI.Management.Web.Settings.V1ParityReader>();   // #1560 V1-PARITY-1: the import's parity record (the tagging / connector write gate)

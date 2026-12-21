@@ -62,6 +62,11 @@ $script:SISupportQuery = [ordered]@{
     }
     # the levels at which the Support app may put a request on the queue (SUPPORT-ACCESS-1, the updater applies them)
     SenderLevels  = @('read', 'troubleshoot', 'setup')
+    # 3.1.110 (#1759): the Sender right NOT KNOWN (error / pending / unknown) on every check for this long = si-upd-0827 too.
+    # The check runs once a night (the updater's own schedule): 44 h = the third nightly check in a row (framework ALERT-QUIET-1
+    # "3 in a row"); 44, not 48, so the 21 / 22 UTC tick and different run lengths still count three nights. The heartbeat has the
+    # same number (Get-SIHeartbeatFieldsContract).SupportQuerySenderUnknownHours -- a test holds them equal.
+    SenderUnknownHours = 44
     # the heartbeat's name for the drift record (kept in cfg.SupportQueryInstall.DriftJson)
     DriftRow      = 'SupportQueryDrift'
 }
@@ -278,29 +283,53 @@ END
 
 function Get-SISupportQuerySenderRecord {
     <# PURE. #1749 (b): the record of this run's check -> @{ state; level; checkedUtc; sinceUtc } (sinceUtc only while it is
-       MISSING: kept from the earlier record when that one was missing too), or $null = NOTHING is written (the state is not known
-       this run: no-app / unknown -- unknown never overwrites known). -Sender: the converge's Sender; -Previous: the record there
-       (JSON text, '' = none). #>
+       MISSING: kept from the earlier record when that one was missing too), or $null = NOTHING is written (no-app: Invardia
+       named no app -- not SI's to say). -Sender: the converge's Sender; -Previous: the record there (JSON text, '' = none).
+       3.1.110 (#1759): NOT KNOWN this run (error / pending / unknown) -- the earlier KNOWN record is kept as it is (unknown never
+       overwrites known) and a streak is added: unknownState, unknownLevel, unknownSinceUtc (the first not-known check of the
+       streak, kept), unknownCheckedUtc (now). A known state ends the streak (written without it). #>
     param($Sender, [AllowEmptyString()][string]$Previous = '', [datetime]$NowUtc = [datetime]::UtcNow)
     $st = if ($Sender) { [string]$Sender.State } else { '' }
     $lv = if ($Sender) { [string]$Sender.Level } else { '' }
-    # #1749 (b) review (MAIL-TRUE-BEFORE-SENT-1 / TRANSIENT-RETRY-1): error (a read that failed) and pending (given, not read back
-    # yet) are NOT KNOWN -- nothing is written, the stored record (also a "present") stays as it is. ONLY a read answer that the
-    # right is not there and was refused is MISSING (si-upd-0827); no-principal / app-mismatch are recorded as what they are.
-    if (-not $st -or $st -in 'unknown', 'no-app', 'error', 'pending') { return $null }
+    if (-not $st -or $st -eq 'no-app') { return $null }
     $missing = @('refused')
     $inv = [Globalization.CultureInfo]::InvariantCulture
+    $iso = { param($v) if ($v -is [datetime]) { $(if ($v.Kind -eq 'Unspecified') { [datetime]::SpecifyKind($v, 'Utc') } else { $v.ToUniversalTime() }).ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) } else { "$v".Trim() } }
     $now = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', $inv)
+    $p = $null; try { if ("$Previous".Trim()) { $p = $Previous | ConvertFrom-Json -ErrorAction Stop } } catch { $p = $null }
+    $pv = { param($n) if ($p -and $p.PSObject.Properties[$n] -and $null -ne $p.$n -and "$($p.$n)".Trim()) { $p.$n } else { $null } }
+    # #1749 (b) review (MAIL-TRUE-BEFORE-SENT-1 / TRANSIENT-RETRY-1): error (a read that failed), pending (given, not read back
+    # yet) and unknown (the step did not reach the check) are NOT KNOWN -- never "missing". 3.1.110 (#1759): kept as a streak so
+    # one that never comes back known is said (si-upd-0827 after SenderUnknownHours); the stored known fields stay byte for byte.
+    if ($st -in 'unknown', 'error', 'pending') {
+        $rec = [ordered]@{}
+        if ($p) { foreach ($n in @($p.PSObject.Properties.Name)) { if ($n -notlike 'unknown*') { $rec[$n] = $(if ($p.$n -is [datetime]) { & $iso $p.$n } else { $p.$n }) } } }
+        # the level this run used; when this run knew none, the level last known (the streak's, else the record's)
+        $ul = if ($lv) { $lv } elseif (& $pv 'unknownLevel') { [string](& $pv 'unknownLevel') } elseif (& $pv 'level') { [string](& $pv 'level') } else { '' }
+        $us = if (& $pv 'unknownSinceUtc') { & $iso (& $pv 'unknownSinceUtc') } else { $now }
+        $rec.unknownState = $st; $rec.unknownLevel = $ul; $rec.unknownSinceUtc = $us; $rec.unknownCheckedUtc = $now
+        return $rec
+    }
     if ($st -notin $missing) { return [ordered]@{ state = $st; level = $lv; checkedUtc = $now } }
     # the same record shape as si-upd-0820's (Invoke-SIUpdaterSupportQueryRegisterStep): state, code, sinceUtc, checkedUtc
     $since = $now
-    $p = $null; try { if ("$Previous".Trim()) { $p = $Previous | ConvertFrom-Json -ErrorAction Stop } } catch { $p = $null }
-    if ($p -and "$($p.state)" -in $missing -and $p.PSObject.Properties['sinceUtc'] -and "$($p.sinceUtc)".Trim()) {
-        # PowerShell 7's ConvertFrom-Json reads the ISO time as a date already: written back in the same ISO form
-        $ps = $p.sinceUtc
-        $since = if ($ps -is [datetime]) { $(if ($ps.Kind -eq 'Unspecified') { [datetime]::SpecifyKind($ps, 'Utc') } else { $ps.ToUniversalTime() }).ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) } else { "$ps".Trim() }
-    }
+    if ($p -and "$($p.state)" -in $missing -and (& $pv 'sinceUtc')) { $since = & $iso $p.sinceUtc }
     [ordered]@{ state = $st; code = 'si-upd-0827'; level = $lv; sinceUtc = $since; checkedUtc = $now }
+}
+
+function Test-SISupportQuerySenderUnknownLong {
+    <# PURE. 3.1.110 (#1759): does the record's not-known streak raise si-upd-0827? Its level allows a read, and the checks that
+       were not known span at least SenderUnknownHours (the third nightly check in a row). -Record: the ordered record or its JSON. #>
+    param($Record, [int]$Hours = $script:SISupportQuery.SenderUnknownHours)
+    $r = $Record; if ($r -is [string]) { try { $r = $r | ConvertFrom-Json -ErrorAction Stop } catch { return $false } }
+    if ($null -eq $r) { return $false }
+    if ($r -is [System.Collections.IDictionary]) { $r = [pscustomobject]$r }
+    foreach ($n in 'unknownLevel', 'unknownSinceUtc', 'unknownCheckedUtc') { if (-not $r.PSObject.Properties[$n]) { return $false } }
+    if ("$($r.unknownLevel)" -notin $script:SISupportQuery.SenderLevels) { return $false }
+    $t = { param($v) if ($v -is [datetime]) { $v.ToUniversalTime() } else { try { [datetime]::Parse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $null } } }
+    $s = & $t $r.unknownSinceUtc; $c = & $t $r.unknownCheckedUtc
+    if (-not $s -or -not $c) { return $false }
+    ($c - $s).TotalHours -ge $Hours
 }
 
 function Get-SISupportQueryTriggerConfig {

@@ -30,6 +30,9 @@
     Every function here is pure except Resolve-SITenantTag (one read of the signed-in Az context).
 #>
 
+# #1755: the install's names by role -- the ONE naming table and the ONE declared old-name list (pure)
+if (-not (Get-Command -Name Get-SIInstallOldIdentityNames -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-InstallNames.ps1')) }
+
 $script:SISetupRings     = @('r0', 'r1', 'r2', 'prod')
 $script:SISetupEditions  = @('community', 'pro')
 $script:SISetupHostings  = @('ca', 'vm')
@@ -89,14 +92,16 @@ function Get-SISetupComponentNames {
             TaggingIdentity = 'id-si-tagging'
         }
     }
+    # #1755: the earlier identity names come from the ONE declared old-name list (engine\_shared\SI-InstallNames.ps1)
+    $old = { param($r) [string]@(Get-SIInstallOldIdentityNames -Role $r)[0] }
     [ordered]@{
         WebApp          = 'ca-si-management'
         McpApp          = 'ca-si-mcp'
         UpdaterJob      = 'caj-si-updater'
-        WebIdentity     = 'uami-si-management'
-        McpIdentity     = 'uami-si-mcp'
-        UpdaterIdentity = 'uami-si-updater'
-        TaggingIdentity = 'uami-securityinsight-tagging'
+        WebIdentity     = (& $old 'webIdentity')
+        McpIdentity     = (& $old 'mcpIdentity')
+        UpdaterIdentity = (& $old 'updaterIdentity')
+        TaggingIdentity = (& $old 'taggingIdentity')
     }
 }
 

@@ -59,6 +59,7 @@ Times on the page are shown in your browser's local time zone.
 The installation runs one thing at a time. If you press Run now while something is running, your request **waits in the
 queue**. The queue is shown on the Jobs page, with who asked, and you can **Cancel** a request there. The same request
 is kept once. The pipeline's runner wakes every 5 minutes and starts what is due as soon as the installation is free.
+If Azure moves a run to another machine, the run you asked for is still run once: it is not queued a second time.
 
 If a scheduled start comes while a manual run is going, it also waits in the queue and runs once.
 

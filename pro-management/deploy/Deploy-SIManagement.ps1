@@ -100,10 +100,12 @@ param(
     # only names the resource in the support step (the customer or Invardia gives the role). Kept so an older runbook still runs.
     [Parameter(DontShow)][string]$ChatResourceId = '',
     [string]$AppName = 'ca-si-management',
-    [string]$IdentityName = 'uami-si-management',
+    # the web / MCP identities; not given = BY ROLE (#1755): the identity attached to the app, else the one the resource group
+    # already has (an earlier release's name included), else the standard id-si-web / id-si-mcp (a new install)
+    [string]$IdentityName = '',
     [string]$ImageName = 'si-management',
     [string]$McpAppName = 'ca-si-mcp',
-    [string]$McpIdentityName = 'uami-si-mcp',
+    [string]$McpIdentityName = '',
     [string]$McpImageName = 'si-management-mcp',
     [switch]$NoMcp,
     [string]$ImageTag = ('{0}' -f (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')),
@@ -338,8 +340,9 @@ function Get-AppFqdn($App, [string]$Name) {
 Write-Host ('SecurityInsight Pro management -- deploy {0}' -f $mode) -ForegroundColor White
 Write-Host ('  subscription {0} / resource group {1}' -f $SubscriptionId, $ResourceGroup)
 Write-Host ('  registry {0}; environment {1}; tag {2}' -f $RegistryName, $EnvironmentName, $ImageTag)
-Write-Host ('  web: app {0}, identity {1}, image {2}' -f $AppName, $IdentityName, $image)
-if (-not $NoMcp) { Write-Host ('  mcp: app {0}, identity {1}, image {2}' -f $McpAppName, $McpIdentityName, $mcpImage) }
+$byRoleText = '(by role: the one the install has, else the standard name)'
+Write-Host ('  web: app {0}, identity {1}, image {2}' -f $AppName, $(if ($IdentityName) { $IdentityName } else { $byRoleText }), $image)
+if (-not $NoMcp) { Write-Host ('  mcp: app {0}, identity {1}, image {2}' -f $McpAppName, $(if ($McpIdentityName) { $McpIdentityName } else { $byRoleText }), $mcpImage) }
 if (-not (Test-Path -LiteralPath $catalog)) { throw "The settings catalog is missing: $catalog" }
 
 # The sign-in: setup's own REST sign-in (an existing one in this process is reused). -NoLookup plans without one.
@@ -349,6 +352,17 @@ $script:location = $Location
 if ($script:lookups) {
     $rgObj = Get-SIResourceGroupArm -Name $ResourceGroup -SubscriptionId $SubscriptionId
     if ($rgObj -and [string]$rgObj.location) { $script:location = [string]$rgObj.location }
+}
+# #1755: the identities BY ROLE (read only) -- an existing install keeps its own, a new one gets the standard names
+foreach ($r in @(@{ Var = 'IdentityName'; Role = 'webIdentity'; App = $AppName }, @{ Var = 'McpIdentityName'; Role = 'mcpIdentity'; App = $McpAppName })) {
+    if ("$(Get-Variable -Name $r.Var -ValueOnly)".Trim()) { continue }
+    $nm = Get-SIInstallStandardIdentityName -Role $r.Role
+    if ($script:lookups) {
+        $appNow = $null; try { $appNow = Get-SIManagementContainerApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $r.App } catch { $appNow = $null }
+        $nm = Resolve-SIManagementIdentityName -Role $r.Role -App $appNow -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+    }
+    Set-Variable -Name $r.Var -Value $nm
+    Write-Host ('  {0}: identity {1}' -f $r.App, $nm)
 }
 
 # ---------------------------------------------------------------------------------------------------------------

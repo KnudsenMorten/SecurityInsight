@@ -4061,8 +4061,8 @@
       "secret": false,
       "advanced": true,
       "default": null,
-      "defaultText": "uami-securityinsight-tagging",
-      "description": "asset tagging's own identity (never the collection one)",
+      "defaultText": "id-si-tagging (an existing install keeps the identity it has)",
+      "description": "asset tagging's own identity (never the collection one); not set = the one the install has, else id-si-tagging",
       "purpose": "Name of the separate managed identity the asset tagging job runs as, so the collection identity stays read-only.",
       "effect": "Setup creates or reuses this identity for the tagging job. It must differ from the collection identity, or setup stops.",
       "whenToChange": "Only to follow your naming rules before first deployment.",
@@ -4072,7 +4072,7 @@
         "whenChanged": "Setup creates or reuses this identity for the tagging job. It must differ from the collection identity, or setup stops.",
         "risk": "Affects what SecurityInsight writes to your CMDB or ticketing systems. Reversible for future runs, but changes already written there stay; the connector's own guards hold large or unsafe changes.",
         "requires": "Nothing else.",
-        "default": "uami-securityinsight-tagging",
+        "default": "id-si-tagging (an existing install keeps the identity it has)",
         "recommended": "Keep the default. Change it when: Only to follow your naming rules before first deployment.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Bootstrap_TaggingIdentityName/"
       }

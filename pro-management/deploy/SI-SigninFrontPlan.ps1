@@ -22,6 +22,9 @@ if ((Test-Path -LiteralPath $siSigninStoreLib) -and -not (Get-Command -Name Test
 # #852: the web app's own API the front 1.4.0 asks an access token for (SIGNIN_UPSTREAM_SCOPE) -- SI-SigninFrontApi.ps1
 $siSigninApiLib = [IO.Path]::Combine($PSScriptRoot, 'SI-SigninFrontApi.ps1')
 if ((Test-Path -LiteralPath $siSigninApiLib) -and -not (Get-Command -Name Invoke-SISigninFrontApi -ErrorAction SilentlyContinue)) { . $siSigninApiLib }
+# #1755: the install's names by role -- the ONE declared old-name list (engine\_shared\SI-InstallNames.ps1, pure)
+$siInstallNamesLib = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-InstallNames.ps1')
+if ((Test-Path -LiteralPath $siInstallNamesLib) -and -not (Get-Command -Name Get-SIInstallOldIdentityNames -ErrorAction SilentlyContinue)) { . $siInstallNamesLib }
 
 $script:SISigninFrontSwitch = 'SI_Web_SigninFront'
 $script:SISigninFrontWebSettings = @('SI_Web_SigninFront', 'SIGNIN_UPSTREAM_PORT')
@@ -576,7 +579,12 @@ function Get-SISigninFrontWebIdentity {
         update wrote the old client id back into the front's SIGNIN_STATE_MI_CLIENT_ID after the switch -- live at internal
         2026-11-07, the clean-up stopped on it.)
     #>
-    param([AllowNull()]$App, [string[]]$Names = @('id-si-web', 'uami-si-management'))
+    param([AllowNull()]$App, [string[]]$Names = @())
+    # #1755: no names given = the standard name first, then the ONE declared old-name list (engine\_shared\SI-InstallNames.ps1)
+    if (-not @($Names | Where-Object { $_ }).Count) {
+        $Names = @('id-si-web')
+        if (Get-Command -Name Get-SIInstallOldIdentityNames -ErrorAction SilentlyContinue) { $Names += @(Get-SIInstallOldIdentityNames -Role webIdentity) }
+    }
     $ua = Get-SISigninFrontProp $App @('identity', 'userAssignedIdentities')
     if ($null -eq $ua) { return $null }
     $list = New-Object System.Collections.Generic.List[object]

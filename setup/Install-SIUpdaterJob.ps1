@@ -86,9 +86,9 @@ param(
     [string]$ProSqlDatabase,
     [string]$Block      = '',                    # capabilities this customer blocks, e.g. 'engine-image'
     [string]$JobName    = 'caj-si-updater',
-    # the updater identity's name: the guided install passes the name it gave the install; the default fits an install whose
-    # identities have not moved to the standard names yet
-    [string]$IdentityName = 'uami-si-updater',
+    # the updater identity's name: the guided install passes the name it gave the install; not given = BY ROLE (#1755): the
+    # identity this install already has in the resource group (an earlier release's name included), else id-si-updater
+    [string]$IdentityName = '',
     # the Pro web app (its old Key Vault right is removed with -GrantSpnRoles: it hands secrets to the updater now)
     [string]$WebAppName = 'ca-si-management',
     # the Pro MCP server (CR5 step 1: recorded on the job with the web app's and the job's own name, SI_UPDATER_MCP_APP)
@@ -233,6 +233,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $solRoot 'container/updater/_shared/
 if ($UpdateRing -gt 3) { throw "-UpdateRing $UpdateRing is not an update ring (0-3)." }
 # -Image is kept apart: PowerShell names are case-blind, and $image below is the image this setup builds
 $explicitImage = [string]$Image
+# #1755: the identity BY ROLE when no name is given -- resolved after the sign-in (read only); the plan says so
+. ([IO.Path]::Combine($solRoot, 'engine', '_shared', 'SI-InstallNames.ps1'))
+$identityByRole = -not "$IdentityName".Trim()
+if ($identityByRole) { $IdentityName = '(the updater identity this install has, else id-si-updater)' }
 # the nightly schedule: 18:30 in the local time of the install's Azure region (SI-NightlySchedule.ps1, pure)
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-NightlySchedule.ps1'))
 $ownSchedule = [bool]"$Schedule".Trim()
@@ -258,6 +262,16 @@ if (-not $Apply) {
 }
 
 . Initialize-SIUpdaterJobRest
+if ($identityByRole) {
+    # IDENTITY-MOVE-1 point 8: the identity the updater job SIGNS IN AS (by client id) wins over "exists in the resource
+    # group" -- between an identity move's switch and its clean-up both exist. Read only.
+    $updJobNow = $null; try { $updJobNow = Get-SIContainerAppJob -ResourceGroupName $ResourceGroupName -Name $JobName -SubscriptionId $sub } catch { $updJobNow = $null }
+    $pick = Resolve-SIInstallRoleIdentity -Role updaterIdentity -Record ([pscustomobject]@{}) -Resources @($updJobNow) `
+                -ClientIdOf { param($rid) $i = Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroupName -Name (([string]$rid -split '/')[-1]) -SubscriptionId $sub -ErrorAction SilentlyContinue; if ($i) { $i.ClientId } } `
+                -Exists { param($n) [bool](Get-SIUserAssignedIdentity -ResourceGroupName $ResourceGroupName -Name $n -SubscriptionId $sub -ErrorAction SilentlyContinue) }
+    $IdentityName = $pick.Name
+    Info ("the updater identity: {0} ({1})" -f $IdentityName, $(switch ($pick.Source) { 'attached' { 'the one the updater job signs in as' } 'existing' { 'the one this install has' } default { 'a new install: the standard name' } }))
+}
 if (-not $ownSchedule -and -not $nightly) {
     # the install's Azure region: the Container Apps environment's location, else the resource group's
     $loc = ''

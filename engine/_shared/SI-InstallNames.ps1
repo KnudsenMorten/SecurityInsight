@@ -12,28 +12,204 @@
          updater (Save-SIInstallNamesRecord) from what it runs with -- preloaded per process in $global:SI_InstallNames
       2. the variables an install's updater job carries (SI_UPDATER_WEB_APP, SI_UPDATER_MCP_APP, SI_UPDATER_JOB_NAME; set by
          setup\Install-SIUpdaterJob.ps1)
-      3. today's name (Get-SIInstallNameDefaults)
+      3. the default (Get-SIInstallNameDefaults): the app / job names every install has; for an IDENTITY the standard
+         id-si-<role> (NAMING-PROGRAMME-1, #1755)
     A record that cannot be read is never an error: the next source answers.
-    Get-SIInstallNameCandidates gives a FINDER every name worth trying, in order (the resolved name, then today's name), so a
-    lookup keeps working on an install whose record names something else.
+    Get-SIInstallNameCandidates gives a FINDER every name worth trying, in order (the resolved name, the declared old
+    identity names, the default), so a lookup keeps working on an install that still runs an earlier identity.
+    IDENTITIES BY ROLE (#1755): an existing install keeps the identity it has (moves are Invardia's waves, IDENTITY-MOVE-1);
+    the updater adds the identity each role signs in as to the record (Add-SIInstallIdentityNamesToRecord, fill only), a
+    script resolves one with Resolve-SIInstallIdentityName, and the earlier names live ONLY in Get-SIInstallOldIdentityNames.
 
     Pure except Read-SIInstallNamesRecord / Save-SIInstallNamesRecord (one cfg.InstallState read / write over -Store).
     ASCII only; PowerShell 5.1-safe.
 #>
 
 function Get-SIInstallNameDefaults {
-    <# PURE. Today's names -- what every existing install runs with. A table in a function, not a $script: variable, so a
-       caller that dot-sources this file from another scope still sees it. #>
+    <# PURE. The default name of each part: the app / job names every install runs with, and the STANDARD identity names
+       (framework NAMING-PROGRAMME-1, owner 2026-11-09; id-si-<role>) -- what a NEW install gets. An EXISTING install's
+       identity is never assumed from this table: a finder tries Get-SIInstallNameCandidates (the recorded name, the declared
+       old names, then the standard one), and the install record names it by role (#1755). A table in a function, not a
+       $script: variable, so a caller that dot-sources this file from another scope still sees it. #>
     [ordered]@{
         web             = 'ca-si-management'                 # the Pro web app
         mcp             = 'ca-si-mcp'                        # its MCP server
         updater         = 'caj-si-updater'                   # the product updater job
         templates       = 'caj-si-templates'                 # the template release job
-        webIdentity     = 'uami-si-management'               # the web app's own identity
-        mcpIdentity     = 'uami-si-mcp'                      # the MCP server's own identity
-        updaterIdentity = 'uami-si-updater'                  # the updater job's own identity
-        taggingIdentity = 'uami-securityinsight-tagging'     # asset tagging's own identity
+        webIdentity     = 'id-si-web'                        # the web app's own identity
+        mcpIdentity     = 'id-si-mcp'                        # the MCP server's own identity
+        updaterIdentity = 'id-si-updater'                    # the updater job's own identity
+        taggingIdentity = 'id-si-tagging'                    # asset tagging's own identity
     }
+}
+
+function Get-SIInstallOldIdentityNames {
+    <# PURE. THE ONE declared list of the identity names earlier releases created (#1755; framework NAMING-PROGRAMME-1,
+       IDENTITY-MOVE-1: identity moves are Invardia's waves, so an existing install keeps the identity it has). RECOGNITION
+       ONLY -- a finder may try these to find an existing install's identity; nothing ever CREATES one of them, and no default
+       anywhere may name one (SIv3-IdentityNameDefaults.Tests.ps1 reads this list and holds every other 'uami-' literal to it).
+       -Role: engineIdentity | webIdentity | mcpIdentity | updaterIdentity | taggingIdentity -> that role's names; no -Role ->
+       the whole table. An unknown role -> @(). #>
+    param([string]$Role = '')
+    $t = [ordered]@{
+        engineIdentity  = @('uami-securityinsight')              # OLD-NAME-LIST
+        webIdentity     = @('uami-si-management')                # OLD-NAME-LIST
+        mcpIdentity     = @('uami-si-mcp')                       # OLD-NAME-LIST
+        updaterIdentity = @('uami-si-updater')                   # OLD-NAME-LIST
+        taggingIdentity = @('uami-securityinsight-tagging')      # OLD-NAME-LIST
+    }
+    if (-not "$Role".Trim()) { return $t }
+    # unrolled on purpose: callers wrap it in @() (one name or several)
+    if ($t.Contains($Role)) { return @($t[$Role]) }
+    @()
+}
+
+function Get-SIInstallStandardIdentityName {
+    <# PURE. The standard name of an identity role (id-si-<role>; the engine's is id-si-engine). '' for a role that is not
+       an identity. #>
+    param([Parameter(Mandatory)][string]$Role)
+    if ($Role -eq 'engineIdentity') { return 'id-si-engine' }
+    $d = Get-SIInstallNameDefaults
+    if ($Role -like '*Identity' -and $d.Contains($Role)) { return [string]$d[$Role] }
+    ''
+}
+
+function Resolve-SIInstallIdentityName {
+    <#
+        The identity a script acts on for -Role (engineIdentity | webIdentity | mcpIdentity | updaterIdentity |
+        taggingIdentity), BY ROLE (#1755): the first that answers --
+          1. -Given (the caller's parameter or saved setting)
+          2. the install record (-Record, else $global:SI_InstallNames)
+          3. -Attached: the identity the role's own app / job signs in as (a caller that already read it)
+          4. the first of the candidates that EXISTS in the install's resource group (-Exists { param($Name) -> $true/$false }):
+             the declared old names first, then -AlsoTry (a caller's own earlier pattern name, e.g. the engine's
+             id-si-<ring>-<edition>-<hosting> of a pattern resource group), then the standard name -- an existing install
+             keeps the identity it has
+          5. the standard name (a NEW install)
+        Reads only (the -Exists seam); never creates, renames or grants. A failing -Exists counts as "not there". Returns
+        @{ Name; Source = given | record | attached | existing | standard }.
+    #>
+    param([Parameter(Mandatory)][string]$Role, [AllowNull()][AllowEmptyString()][string]$Given = '', [AllowNull()]$Record = $null,
+          [AllowNull()][AllowEmptyString()][string]$Attached = '', [scriptblock]$Exists, [string[]]$AlsoTry = @())
+    $std = Get-SIInstallStandardIdentityName -Role $Role
+    if (-not $std) { throw ("Resolve-SIInstallIdentityName: '{0}' is not an identity role" -f $Role) }
+    if (Test-SIInstallNameValue $Given) { return [pscustomobject]@{ Name = "$Given".Trim(); Source = 'given' } }
+    if ($Role -ne 'engineIdentity') {
+        $rec = if ($null -ne $Record) { $Record } else { $global:SI_InstallNames }
+        $v = Get-SIInstallNameProp -Record $rec -Role $Role
+        if (Test-SIInstallNameValue $v) { return [pscustomobject]@{ Name = $v; Source = 'record' } }
+    }
+    if (Test-SIInstallNameValue $Attached) { return [pscustomobject]@{ Name = "$Attached".Trim(); Source = 'attached' } }
+    if ($Exists) {
+        foreach ($n in @(@(Get-SIInstallOldIdentityNames -Role $Role) + @($AlsoTry | Where-Object { Test-SIInstallNameValue $_ }) + @($std))) {
+            $there = $false
+            try { $there = [bool](& $Exists $n) } catch { $there = $false }
+            if ($there) { return [pscustomobject]@{ Name = $n; Source = 'existing' } }
+        }
+    }
+    [pscustomobject]@{ Name = $std; Source = 'standard' }
+}
+
+function Get-SIInstallNamesResProp {
+    <# PURE. One nested property of an ARM object (a hashtable or a parsed JSON object); $null when a step is missing. #>
+    param($Object, [string[]]$Path)
+    $o = $Object
+    foreach ($p in $Path) {
+        if ($null -eq $o) { return $null }
+        if ($o -is [System.Collections.IDictionary]) { $o = if ($o.Contains($p)) { $o[$p] } else { $null } }
+        elseif ($o.PSObject.Properties[$p]) { $o = $o.$p } else { return $null }
+    }
+    $o
+}
+
+function Get-SIInstallSignedInIdentityName {
+    <#
+        PURE apart from the -ClientIdOf seam. #1755 (IDENTITY-MOVE-1 point 8): the user-assigned identity a job or container app
+        (-Resource, as ARM returns it) SIGNS IN AS -- an attached identity (identity.userAssignedIdentities) whose CLIENT ID one
+        of its containers' settings names (AZURE_CLIENT_ID, SI_UAMI_ClientId, SI_UPDATER_CLIENT_ID,
+        Identity__ManagedIdentityClientId, ...). A MATCH BY CLIENT ID ONLY: between an identity move's switch and its clean-up
+        the old and the new identity are both attached, and only the setting says which one is live. '' when no setting names
+        an attached identity (never "the first attached"). The attached entry's own clientId is used; -ClientIdOf
+        { param($ResourceId) -> client id } answers for an entry that carries none (read only). -Names: only these identity
+        names count (a role's candidates -- a job may also carry another role's identity, e.g. the engine's for the registry).
+    #>
+    param([AllowNull()]$Resource, [scriptblock]$ClientIdOf, [string[]]$Names = @())
+    if ($null -eq $Resource) { return '' }
+    $ua = Get-SIInstallNamesResProp $Resource @('identity', 'userAssignedIdentities')
+    if ($null -eq $ua) { return '' }
+    $keys = if ($ua -is [System.Collections.IDictionary]) { @($ua.Keys) } else { @($ua.PSObject.Properties | ForEach-Object { $_.Name }) }
+    $named = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($part in 'containers', 'initContainers') {
+        foreach ($c in @(Get-SIInstallNamesResProp $Resource @('properties', 'template', $part))) {
+            foreach ($e in @(Get-SIInstallNamesResProp $c @('env'))) {
+                $v = "$(Get-SIInstallNamesResProp $e @('value'))".Trim()
+                if ($v -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { [void]$named.Add($v) }
+            }
+        }
+    }
+    if (-not $named.Count) { return '' }
+    $only = @($Names | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
+    foreach ($k in $keys) {
+        if ($only.Count -and $only -notcontains (([string]$k -split '/')[-1]).ToLowerInvariant()) { continue }
+        $val = if ($ua -is [System.Collections.IDictionary]) { $ua[$k] } else { $ua.$k }
+        $cid = "$(Get-SIInstallNamesResProp $val @('clientId'))".Trim()
+        if (-not $cid -and $ClientIdOf) { try { $cid = "$(& $ClientIdOf ([string]$k))".Trim() } catch { $cid = '' } }
+        if ($cid -and $named.Contains($cid)) { return ([string]$k -split '/')[-1] }
+    }
+    ''
+}
+
+function Resolve-SIInstallRoleIdentity {
+    <#
+        #1755 (framework IDENTITY-MOVE-1 point 8): the identity a setup / support script acts on for -Role when it is not
+        given -- Resolve-SIInstallIdentityName with -Attached = the identity the role's OWN job or app (-Resources, as the
+        script read them; read only) signs in as, by client id, among the role's candidate names (the declared earlier names,
+        -AlsoTry, the standard name, the recorded one). So between an identity move's switch and its clean-up -- old and new
+        both in the resource group and both attached -- the script acts on the identity the role really uses, never the old
+        one because it is tried first. No resource read / no match: the record, then the identity in the resource group, else
+        the standard name, as before. Returns @{ Name; Source }.
+    #>
+    param([Parameter(Mandatory)][string]$Role, [AllowNull()][AllowEmptyString()][string]$Given = '', [AllowNull()]$Record = $null,
+          [object[]]$Resources = @(), [scriptblock]$Exists, [scriptblock]$ClientIdOf, [string[]]$AlsoTry = @())
+    if (Test-SIInstallNameValue $Given) { return [pscustomobject]@{ Name = "$Given".Trim(); Source = 'given' } }
+    $rec = if ($null -ne $Record) { $Record } else { $global:SI_InstallNames }
+    $names = @(@(Get-SIInstallOldIdentityNames -Role $Role) + @($AlsoTry) + @(Get-SIInstallStandardIdentityName -Role $Role) + @(Get-SIInstallNameProp -Record $rec -Role $Role) | Where-Object { Test-SIInstallNameValue $_ })
+    $att = ''
+    foreach ($r in @($Resources | Where-Object { $null -ne $_ })) {
+        $att = Get-SIInstallSignedInIdentityName -Resource $r -ClientIdOf $ClientIdOf -Names $names
+        if ($att) { break }
+    }
+    Resolve-SIInstallIdentityName -Role $Role -Record $rec -Attached $att -Exists $Exists -AlsoTry $AlsoTry
+}
+
+function Add-SIInstallIdentityNamesToRecord {
+    <#
+        PURE. #1755: an existing install reaches the new-install state through its RECORD, never a rename -- the identity each
+        role's app / job signs in as (-Principals: Get-SIDbInitPrincipals' @{ component; name; clientId }, components web | mcp
+        | updater | tagging) added to the install record (-Current) for every identity role it does NOT name yet. FILL ONLY:
+        a role the record already names is never changed (an identity move is the only writer that changes one). Returns
+        @{ Record; Value; Changed; Filled (role -> name, what was added) } -- Changed only when something was added.
+    #>
+    param([object[]]$Principals = @(), [AllowNull()]$Current = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $map = [ordered]@{ web = 'webIdentity'; mcp = 'mcpIdentity'; updater = 'updaterIdentity'; tagging = 'taggingIdentity' }
+    $filled = [ordered]@{}
+    foreach ($p in @($Principals | Where-Object { $_ })) {
+        $c = if ($p -is [System.Collections.IDictionary]) { [string]$p['component'] } else { [string]$p.component }
+        $n = if ($p -is [System.Collections.IDictionary]) { [string]$p['name'] } else { [string]$p.name }
+        if (-not $map.Contains($c)) { continue }
+        $role = $map[$c]
+        if ($filled.Contains($role)) { continue }
+        if (Test-SIInstallNameValue (Get-SIInstallNameProp -Record $Current -Role $role)) { continue }
+        if (Test-SIInstallNameValue $n) { $filled[$role] = "$n".Trim() }
+    }
+    if (-not $filled.Count) {
+        $keep = [ordered]@{}
+        foreach ($r in (Get-SIInstallNameRoles)) { $v = Get-SIInstallNameProp -Record $Current -Role $r; if (Test-SIInstallNameValue $v) { $keep[$r] = $v } }
+        return @{ Record = $keep; Value = ''; Changed = $false; Filled = $filled }
+    }
+    $names = @{}; foreach ($k in $filled.Keys) { $names[$k] = $filled[$k] }
+    $rec = New-SIInstallNamesRecord -Names $names -Current $Current -NowUtc $NowUtc
+    @{ Record = $rec.Record; Value = $rec.Value; Changed = $true; Filled = $filled }
 }
 
 function Get-SIInstallNameRoles { @((Get-SIInstallNameDefaults).Keys) }
@@ -99,11 +275,23 @@ function Get-SIInstallName {
 }
 
 function Get-SIInstallNameCandidates {
-    <# PURE apart from Get-SIInstallName's reads. Every name a FINDER tries for -Role, in order: the resolved name, then
-       today's name; no duplicates (case-insensitive). #>
+    <# PURE apart from Get-SIInstallName's reads. Every name a FINDER tries for -Role, in order: the resolved name (record,
+       variable, default), then -- for an identity role -- the declared old names (Get-SIInstallOldIdentityNames) BEFORE the
+       standard default: an install without a record has both only during an identity move, and before its switch the OLD
+       one is the live one (#1755). No duplicates (case-insensitive). #>
     param([Parameter(Mandatory)][string]$Role, [AllowNull()]$Record = $null, [hashtable]$Env = @{})
     $out = New-Object System.Collections.Generic.List[string]
-    foreach ($n in @((Get-SIInstallName -Role $Role -Record $Record -Env $Env), [string](Get-SIInstallNameDefaults)[$Role])) {
+    $default = [string](Get-SIInstallNameDefaults)[$Role]
+    if (-not $default) { $null = Get-SIInstallName -Role $Role }   # an unknown role throws, as before
+    # the name the install itself gives (its record, else the updater job's variable) -- first; the default comes last
+    $rec = if ($null -ne $Record) { $Record } else { $global:SI_InstallNames }
+    $own = Get-SIInstallNameProp -Record $rec -Role $Role
+    if (-not (Test-SIInstallNameValue $own)) {
+        $var = Get-SIInstallNameVariable -Role $Role
+        $own = if ($var) { if ($Env.ContainsKey($var)) { "$($Env[$var])".Trim() } else { "$([Environment]::GetEnvironmentVariable($var))".Trim() } } else { '' }
+    }
+    $first = @(); if (Test-SIInstallNameValue $own) { $first = @("$own".Trim()) }   # never via $(if ...): one element would unroll to a string
+    foreach ($n in @($first + @(Get-SIInstallOldIdentityNames -Role $Role) + @($default))) {
         if ((Test-SIInstallNameValue $n) -and -not @($out | Where-Object { $_ -ieq $n }).Count) { $out.Add("$n".Trim()) }
     }
     $out.ToArray()

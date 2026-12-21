@@ -240,6 +240,21 @@ Describe 'on real SQL: the updater''s rows of cfg.InstallState -- ImageBases wri
         # dbo (setup, Invardia support in its consented session) can still remove it
         Invoke-On $script:DbName "DELETE FROM cfg.InstallState WHERE Name = N'SupportClaimSeen';"
     }
+    It '#1755: the engine cannot write InstallNames (the updater''s finders and the web app''s commands trust it); the updater''s own write (Save-SIInstallNamesRecord) works' {
+        . (Join-Path $script:Root 'engine/_shared/SI-InstallNames.ps1')
+        $evil = '{"taggingIdentity":"id-attacker","recordedUtc":"2026-12-21T00:00:00Z"}'
+        { Invoke-As $script:DbName 'si_t_engine' $script:Put @{ Name = 'InstallNames'; Value = $evil; By = 'caj-si-updater' } } | Should -Throw '*written by the updater only*'
+        Get-Count $script:DbName "SELECT COUNT(*) AS N FROM cfg.InstallState WHERE Name = N'InstallNames';" | Should -Be 0
+        # the updater's own write, through the product's function, as the updater's user
+        $store = [pscustomobject]@{ Invoke = { param($sql, $p, $mode) $h = @{}; foreach ($k in @($p.Keys)) { $h[$k] = $p[$k] }; if ($mode -eq 'reader') { , @(Invoke-As $script:DbName 'si_t_updater' $sql $h -Rows) } else { Invoke-As $script:DbName 'si_t_updater' $sql $h } } }
+        $good = (New-SIInstallNamesRecord -Names @{ taggingIdentity = 'uami-securityinsight-tagging' }).Value
+        Save-SIInstallNamesRecord -Store $store -Value $good | Should -BeTrue
+        (Read-SIInstallNamesRecord -Store $store).taggingIdentity | Should -BeExactly 'uami-securityinsight-tagging'
+        # the engine can neither change nor rename nor remove it
+        { Invoke-As $script:DbName 'si_t_engine' $script:Put @{ Name = 'InstallNames'; Value = $evil; By = 'caj-si-updater' } } | Should -Throw '*written by the updater only*'
+        { Invoke-As $script:DbName 'si_t_engine' "UPDATE cfg.InstallState SET Name = N'InstallNamesX' WHERE Name = N'InstallNames';" @{} } | Should -Throw '*written by the updater only*'
+        [string]@(Invoke-On $script:DbName "SELECT Value FROM cfg.InstallState WHERE Name = N'InstallNames';" -Rows)[0]['Value'] | Should -BeExactly $good
+    }
 }
 Describe 'on real SQL, signed procedures: the support grant job opens only on Invardia''s signature, claimed once' -Skip:(-not $script:HasSql) {
     BeforeAll {

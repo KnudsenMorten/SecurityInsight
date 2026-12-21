@@ -1,5 +1,19 @@
 # What's new in SecurityInsight
 
+## 3.1.110 · 2026-12-21 · Feature update
+
+Invardia sees open problems at once, and the database is quieter after the nightly run.
+
+### New features
+
+- **Invardia sees which problems are open** - The status report now lists each open problem with its code, how serious it is and since when, and says whether the list is complete, so Invardia support sees a problem as soon as it starts.
+
+### Fixes
+
+- **The database is quieter after the nightly run** - Old data is now removed at a steady pace before the next run instead of flat out, so the web app keeps its speed. It still finishes well before the next run.
+- **New installations get the standard identity names** - A new installation names its identities id-si and the role. An existing installation keeps the identities it has, and commands show your installation's own identity name.
+- **Smaller fixes and changes** - Two starts of the same run are both remembered, a support-access check that cannot finish three nights in a row is reported, and the setup report carries your links. The documentation covers more.
+
 ## 3.1.109 · 2026-12-21 · Feature update
 
 Invardia support can compare two collections for you, and a run started once is run once.

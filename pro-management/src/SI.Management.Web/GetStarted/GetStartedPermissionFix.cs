@@ -26,7 +26,8 @@ public static class GetStartedPermissionFix
 {
     public const string UrlBase = "https://invardia.com/support/si/";
     public const string GrantScript = "Grant-SIIdentity";
-    public const string DefaultTaggingIdentity = "uami-securityinsight-tagging";
+    // #1755 (framework NAMING-PROGRAMME-1, DOC-NAMES-1): NO default tagging identity -- the command names the install's own
+    // (its record, else its setting); not known = the block says so, never a guessed name of an earlier release
 
     // a value pasted into a command: resource names and ids only -- anything else is treated as not known
     private static readonly Regex Safe = new(@"^[A-Za-z0-9][A-Za-z0-9._()/-]{0,400}$", RegexOptions.CultureInvariant);
@@ -59,9 +60,10 @@ public static class GetStartedPermissionFix
     /// SI_Bootstrap_ManagedIdentityName, SI_WorkspaceResourceId, SI_StorageAccount, ...), else the web app's Jobs section
     /// (its subscription and resource group), else -- on a v3 resource group rg-si-&lt;label&gt; -- the names setup gives
     /// inside it (id-si-&lt;label&gt;, log-si-&lt;label&gt;; setup\_shared\SI-SetupNaming.ps1). Storage has no such rule: unknown
-    /// stays unknown.
+    /// stays unknown. Asset tagging's identity (#1755): the install record's taggingIdentity (<paramref name="names"/>, the
+    /// identity its job signs in as), else the setting SI_Bootstrap_TaggingIdentityName, else unknown -- never a default.
     /// </summary>
-    public static PermissionFixInstall Resolve(IReadOnlyList<SettingRow>? settings, JobsOptions? jobs)
+    public static PermissionFixInstall Resolve(IReadOnlyList<SettingRow>? settings, JobsOptions? jobs, SI.Management.Web.Changes.InstallNames? names = null)
     {
         var rows = settings ?? Array.Empty<SettingRow>();
         var ws = Workspace(rows);
@@ -80,7 +82,7 @@ public static class GetStartedPermissionFix
         }
         var auth = Value(rows, "SI_AuthMethod");
         var appReg = auth is not null && !auth.Equals("ManagedIdentity", StringComparison.OrdinalIgnoreCase);
-        return new PermissionFixInstall(sub, rg, identity, First(Value(rows, "SI_Bootstrap_TaggingIdentityName"), DefaultTaggingIdentity),
+        return new PermissionFixInstall(sub, rg, identity, First(names?.TaggingIdentity, Value(rows, "SI_Bootstrap_TaggingIdentityName")),
             ws, Value(rows, "SI_StorageAccount"), First(Value(rows, "SI_StorageResourceGroup"), rg), First(Value(rows, "SI_DcrResourceGroup"), rg), appReg);
     }
 

@@ -39,10 +39,10 @@
 
 .EXAMPLE
     . C:\claude-sessions\Invardia\tools\Connect-InvardiaSupport.ps1 -Environment si-internal -Reason 'SI signed grant procedure'
-    .\setup\Install-SIGrantProcedure.ps1 -Server <sql server> -Database sqldb-si-pro -UpdaterUser uami-si-updater
+    .\setup\Install-SIGrantProcedure.ps1 -Server <sql server> -Database sqldb-si-pro -UpdaterUser <the updater identity's name>
     (the plan) -- then the same with -Apply
 .EXAMPLE
-    .\setup\Install-SIGrantProcedure.ps1 -Server <sql server> -Database sqldb-si-pro -UpdaterUser uami-si-updater -RemoveSecurityAdmin -Apply
+    .\setup\Install-SIGrantProcedure.ps1 -Server <sql server> -Database sqldb-si-pro -UpdaterUser <the updater identity's name> -RemoveSecurityAdmin -Apply
 
 .LINK
     https://invardia.com/docs/si/scripts/Install-SIGrantProcedure/
@@ -51,7 +51,7 @@
 param(
     [Parameter(Mandatory)][string]$Server,
     [string]$Database = 'sqldb-si-pro',
-    # the updater identity's database user (uami-si-updater); -UpdaterClientId as well makes the script confirm it by SID
+    # the updater identity's database user (the install's updater identity, e.g. id-si-updater); -UpdaterClientId as well makes the script confirm it by SID
     [Parameter(Mandatory)][string]$UpdaterUser,
     [string]$UpdaterClientId,
     [string]$Environment = '',

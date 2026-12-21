@@ -90,6 +90,10 @@ public sealed class GetStartedFactsReader : IGetStartedFactsSource
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogInformation(ex, "Get Started: the Entra role holders could not be read"); }
         // the install's age and the run in progress only choose the WORDS of a step that waits ("not run yet", "it
         // started ...") -- fail-soft as well: not known = the plain "Waiting for the first run"
+        // #1755: the install's own identity names (fail-soft: not read = the permission fix says the name is not known here)
+        InstallNames? names = null;
+        try { names = await Need<InstallNamesReader>().ReadAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogInformation(ex, "Get Started: the install's names record could not be read"); }
         DateTime? installed = null, runStarted = null;
         try { installed = (await Need<SI.Management.Web.Data.ISqlExecutor>().QueryAsync(InstalledSql, new Dictionary<string, object?>(), ct)).FirstOrDefault()?.Date("CreatedUtc"); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogInformation(ex, "Get Started: the install's age could not be read"); }
@@ -115,6 +119,7 @@ public sealed class GetStartedFactsReader : IGetStartedFactsSource
             ConnectorRuns = connectorRuns ?? Array.Empty<ConnectorRunRow>(),
             OpenHolds = holds?.Count(h => h.CanRelease(now)) ?? 0,
             Settings = settings ?? Array.Empty<SettingRow>(),
+            InstallNames = names,
             EntraRoles = entra,
             InstalledUtc = installed,
             RunStartedUtc = runStarted,

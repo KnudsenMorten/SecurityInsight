@@ -205,6 +205,25 @@ Describe 'Install-SIUpdaterJob (setup), against a recording fake Azure over REST
         $upd.Args.Cron | Should -Be '30 6,7,16,17 * * *' -Because '#1457: 18:30 + 08:30'
         (At $patch[0]) | Should -BeLessThan (At $upd) -Because 'the update sets a cron only on a Schedule job'
     }
+    It '#1755 IDENTITY-MOVE-1 pt 8: a HALF-DONE MOVE (old and new updater identity both exist and are attached, the job signs in as NEW) -- the installer acts on the NEW one, creates none' {
+        $old = '01d00000-1111-4222-8333-000000000001'; $new = '0e100000-1111-4222-8333-000000000002'
+        $ua = [pscustomobject]@{}
+        $ua | Add-Member -NotePropertyName '/sub/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uami-si-updater' -NotePropertyValue ([pscustomobject]@{ principalId = 'p-old'; clientId = $old })
+        $ua | Add-Member -NotePropertyName '/sub/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-si-updater' -NotePropertyValue ([pscustomobject]@{ principalId = 'p-new'; clientId = $new })
+        $job = [pscustomobject]@{ name = 'caj-si-updater'; id = '/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-updater'
+                                  identity = [pscustomobject]@{ type = 'UserAssigned'; userAssignedIdentities = $ua }
+                                  properties = [pscustomobject]@{ configuration = [pscustomobject]@{ triggerType = 'Schedule' }
+                                                                  template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'updater'; env = @([pscustomobject]@{ name = 'SI_UPDATER_CLIENT_ID'; value = $new }) }) } } }
+        Reset-SIUpdaterJobRestWorld @{ Job = $job; Identities = @{ 'uami-si-updater' = $old; 'id-si-updater' = $new } }
+        $a = @{} + $script:InstArgs; $a.UseManagedIdentity = $true; $a.Remove('CertSecretName'); $a.Remove('SpnClientId')
+        $lines = New-Object System.Collections.Generic.List[string]
+        try { & $script:Installer @a -Apply *>&1 | ForEach-Object { $lines.Add("$_") } } catch { $lines.Add("THREW: $($_.Exception.Message)") }
+        $out = $lines -join "`n"
+        $out | Should -Match 'the updater identity: id-si-updater \(the one the updater job signs in as\)'
+        @(Calls 'New-SIUserAssignedIdentity').Count | Should -Be 0 -Because 'no second identity'
+        @(Calls 'Get-SIUserAssignedIdentity' | Where-Object { $_.Args.Name -eq 'id-si-updater' }).Count | Should -BeGreaterThan 0
+        @(Calls 'New-SIRoleAssignment' | Where-Object { $_.Args.ObjectId -eq 'pid-uami-si-updater' }).Count | Should -Be 0 -Because 'nothing is granted to the OLD identity'
+    }
     It 'an updater on its timer gets no PATCH' {
         $global:SIUJ.HasJob = $true; $global:SIUJ.HasUami = $true
         & $script:Installer @script:InstArgs -Apply *> $null

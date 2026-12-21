@@ -1488,7 +1488,7 @@
     "SI_Bootstrap_TaggingIdentityName": {
       "label": "Asset tagging identity name",
       "purpose": "Name of the separate managed identity the asset tagging job runs as, so the collection identity stays read-only.",
-      "defaultText": "uami-securityinsight-tagging",
+      "defaultText": "id-si-tagging (an existing install keeps the identity it has)",
       "effect": "Setup creates or reuses this identity for the tagging job. It must differ from the collection identity, or setup stops.",
       "whenToChange": "Only to follow your naming rules before first deployment.",
       "advanced": true,

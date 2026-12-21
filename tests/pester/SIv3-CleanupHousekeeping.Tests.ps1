@@ -1098,3 +1098,169 @@ Describe 'several key ranges at once on a real SQL Server' {
         }
     }
 }
+
+Describe '#1754 (3.1.110): ahead of its run the idle clean-up paces itself below one range (the database keeps room after the nightly run)' {
+    BeforeAll {
+        # the seam can run ranges at once: the parallel helper and the database's cores (the removal itself is a mock here)
+        if (-not (Get-Command -Name Invoke-SIDataParallelRanges -ErrorAction SilentlyContinue)) {
+            function Invoke-SIDataParallelRanges { param($ConnectionInfo, $Sql, $CollectionId, $Ranges, $Params, $UpperName, $Log, $StallSeconds, $WatchSeconds, $What, $Watch) }
+        }
+        $script:Cores = 8
+        function Get-SIDataFillWorkers { param($Invoke) $script:Cores }
+        $script:Paces = New-Object System.Collections.ArrayList
+        $script:UseWidth = 1
+        $script:RemovedPerWake = 500L
+        # one idle wake-up whose removal (mocked) used -WidthUsed ranges and removed 500 rows over the 5-minute interval (100 a minute)
+        function script:Invoke-HkWake($Data, $Settings, [scriptblock]$Next, [scriptblock]$Log = $script:Quiet) {
+            Invoke-SIDataStoppedRunCleanup -Invoke $Data.Invoke -SettingsInvoke $Settings.Invoke -JobRunning { param($j) $null } -NowUtc ([datetime]::UtcNow) -WakeCron '*/5 * * * *' -NextRunUtc $Next -Log $Log
+        }
+        function script:New-HkWide([long]$Rows) {
+            $d = New-HkData -State @((Row 1 (T 1) Complete -Retired), (Row 3 (T 3) Complete), (Row 4 (T 4) Complete)) -Rows @{ 1 = $Rows }
+            $d.Invoke | Add-Member -NotePropertyName SIConnectionInfo -NotePropertyValue @{ ConnectionString = 'x' } -Force
+            $d
+        }
+    }
+    BeforeEach {
+        $script:Paces.Clear(); $script:UseWidth = 1; $script:Cores = 8
+        Mock Invoke-SIDataCollectionRetention {
+            [void]$script:Paces.Add($Pace)
+            if ($Pace) { $Pace['WidthUsed'] = $script:UseWidth }
+            [pscustomobject]@{ Status = 'ok'; Plan = @(); Removed = @(); Refused = @(); Stopped = $true; Paused = ''; Text = ''; Error = ''
+                               Rows = [ordered]@{ findings = $script:RemovedPerWake; recommendations = 0L; issueRows = 0L; stagedRows = 0L; defenderKeys = 0L; summaryRows = 0L; summaryAssets = 0L } }
+        }
+    }
+
+    It 'condition 1 -- no double count: a wake-up that USED 2 ranges records 2, and the next plans from 2' {
+        # 6,000 rows left, the run in 60 min: 101 a minute needed against the run; 100 a minute reached at 2 ranges
+        $script:NextAt = [datetime]::UtcNow.AddMinutes(60)
+        $d = New-HkWide -Rows 6000; $s = New-Settings
+        $script:UseWidth = 2
+        $r1 = Invoke-HkWake -Data $d -Settings $s -Next { $script:NextAt }
+        $r1.Verdict.Rate | Should -Be 100; $r1.Verdict.Short | Should -BeTrue
+        ($s.Recorded[$s.Recorded.Count - 1] | ConvertFrom-Json).ranges | Should -Be 2 -Because 'the ranges USED (before 3.1.110: the verdict''s next width, 3)'
+        $null = Invoke-HkWake -Data $d -Settings $s -Next { $script:NextAt }
+        $script:Paces[1].Target | Should -Be 3 -Because 'planned from the 2 used: ceil(2 x 101 / 100) -- not ceil(3 x 101 / 100) = 4'
+    }
+
+    It 'condition 3 -- when the full pace would not be done by the aim: today''s behaviour from the start (share 1, today''s width); the deadline verdict and si-data-1405 keep today''s meaning' {
+        $script:NextAt = [datetime]::UtcNow.AddMinutes(60)
+        $d = New-HkWide -Rows 6000; $s = New-Settings
+        $script:UseWidth = 2
+        $r1 = Invoke-HkWake -Data $d -Settings $s -Next { $script:NextAt }
+        $script:Paces[0].Share | Should -Be 1 -Because 'a new backlog goes at the full pace once and measures it'
+        $r1.Plan.Aim.New | Should -BeTrue
+        $r2 = Invoke-HkWake -Data $d -Settings $s -Next { $script:NextAt }
+        $r2.Plan.Aim.New | Should -BeFalse
+        $script:Paces[1].Share | Should -Be 1 -Because '201 a minute by the aim against 100 reached at 2 ranges: the full pace'
+        $r2.Verdict.Short | Should -BeTrue; $r2.Verdict.Behind | Should -BeFalse -Because 'not at its widest: wider next time, as today'
+        # at its widest (2 cores, 2 used) and short: behind -- what the heartbeat raises as si-data-1405, unchanged
+        $script:Cores = 2
+        $r3 = Invoke-HkWake -Data $d -Settings $s -Next { $script:NextAt }
+        $r3.Verdict.Behind | Should -BeTrue
+        ($s.Recorded[$s.Recorded.Count - 1] | ConvertFrom-Json).behind | Should -Not -BeNullOrEmpty
+    }
+
+    It 'well ahead of the aim: ONE range at the share the aim asks for (floor 0.1), not behind, the aim kept and said in plain words' {
+        $next = [datetime]::UtcNow.AddMinutes(600); $aim = Get-SIDataHousekeepingAim -NowUtc ([datetime]::UtcNow) -NextUtc $next -RowsLeft 6000
+        $prev = Get-SIDataHousekeepingValue -State removing -CollectionsLeft 1 -RowsLeft 6000 -Ranges 1 -RatePerMin 10000 -Share 1 -AimUtc $aim.Aim -AimRunMinutes $aim.AimRun -AtUtc ([datetime]::UtcNow.AddMinutes(-5))
+        $d = New-HkWide -Rows 6000; $s = New-Settings -Previous $prev
+        $lines = New-Object System.Collections.ArrayList
+        $r = Invoke-HkWake -Data $d -Settings $s -Next { $next }.GetNewClosure() -Log ({ param($l, $m) [void]$lines.Add("$l $m") }.GetNewClosure())
+        $script:Paces[0].Share | Should -Be 0.1 -Because '20 a minute by the aim against 10,000 at the full pace: the floor'
+        $script:Paces[0].Target | Should -Be 1
+        $r.Verdict.Behind | Should -BeFalse
+        $o = $s.Recorded[$s.Recorded.Count - 1] | ConvertFrom-Json
+        $o.share | Should -Be 0.1; $o.ranges | Should -Be 1; $o.aimRun | Should -Be $aim.AimRun
+        (ConvertTo-SIDataHousekeepingTime $o.aim) | Should -Be $aim.Aim
+        @($lines | Where-Object { $_ -match '^OK housekeeping: the old data is removed at a steady pace \(about 10 % of the time\) to be done by \d\d:\d\d UTC, well before the next run' }).Count | Should -Be 1
+        # the next wake-up measured 100 a minute at 0.1: the share follows the aim (0.1 x 20 / 100 -> the floor again)
+        $null = Invoke-HkWake -Data $d -Settings $s -Next { $next }.GetNewClosure()
+        $script:Paces[1].Share | Should -Be 0.1
+    }
+
+    It 'the share (pure): from the effort used and the pace it reached, against the aim -- never below the floor, 1 at or above one range' {
+        Get-SIDataHousekeepingShare -PrevRanges 1 -PrevShare 1 -PrevRate 1000 -NeedPerMin 390 | Should -Be 0.39
+        Get-SIDataHousekeepingShare -PrevRanges 1 -PrevShare 0.1 -PrevRate 100 -NeedPerMin 390 | Should -Be 0.39 -Because 'one step from the floor'
+        Get-SIDataHousekeepingShare -PrevRanges 1 -PrevShare 1 -PrevRate 1000 -NeedPerMin 5 | Should -Be 0.1 -Because 'the floor: it always moves on'
+        Get-SIDataHousekeepingShare -PrevRanges 2 -PrevShare 1 -PrevRate 100 -NeedPerMin 200 | Should -Be 1
+        Get-SIDataHousekeepingShare -PrevRanges 1 -PrevShare 1 -PrevRate 100 -NeedPerMin $null | Should -Be 1
+        Get-SIDataHousekeepingShare -PrevRanges 1 -PrevShare 0.3 -PrevRate $null -NeedPerMin 50 | Should -Be 0.3 -Because 'not measured: the share used before'
+        Get-SIDataHousekeepingShare -PrevRanges 3 -PrevShare $null -PrevRate $null -NeedPerMin 50 | Should -Be 1
+        $script:SIDataHousekeepingMinShare | Should -Be 0.1; $script:SIDataHousekeepingAimFraction | Should -Be 0.5
+    }
+
+    It 'the aim (pure): half way to the run, FIXED while that run is the next one; a new one for a new backlog or a new run' {
+        $now = [datetime]::SpecifyKind([datetime]'2026-12-20T23:44:00', 'Utc'); $next = [datetime]::SpecifyKind([datetime]'2026-12-21T14:40:00', 'Utc')
+        $a = Get-SIDataHousekeepingAim -NowUtc $now -NextUtc $next -RowsLeft 5000000
+        $a.Aim | Should -Be ([datetime]::SpecifyKind([datetime]'2026-12-21T07:12:00', 'Utc')); $a.AimRun | Should -Be 448; $a.New | Should -BeTrue; $a.Passed | Should -BeFalse
+        $k = Get-SIDataHousekeepingAim -NowUtc $now.AddHours(2) -NextUtc $next -PrevAimUtc '2026-12-21T07:12Z' -PrevAimRunMinutes 448 -PrevState removing -RowsLeft 4000000
+        $k.New | Should -BeFalse; $k.Aim | Should -Be $a.Aim -Because 'fixed -- an aim that moves leaves the last rows lingering up to the run'
+        (Get-SIDataHousekeepingAim -NowUtc $now.AddHours(9) -NextUtc $next -PrevAimUtc $a.Aim -PrevAimRunMinutes 448 -PrevState removing -RowsLeft 10).Passed | Should -BeTrue
+        (Get-SIDataHousekeepingAim -NowUtc $now.AddHours(24) -NextUtc $next.AddDays(1) -PrevAimUtc $a.Aim -PrevAimRunMinutes 448 -PrevState removing -RowsLeft 10).New | Should -BeTrue -Because 'a new night: a new run'
+        (Get-SIDataHousekeepingAim -NowUtc $now.AddHours(2) -NextUtc $next -PrevAimUtc $a.Aim -PrevAimRunMinutes 448 -PrevState done -RowsLeft 10).New | Should -BeTrue -Because 'a new backlog'
+        Get-SIDataHousekeepingAim -NowUtc $now -NextUtc $null -RowsLeft 10 | Should -BeNullOrEmpty
+        Get-SIDataHousekeepingAim -NowUtc $now -NextUtc $next -RowsLeft 0 | Should -BeNullOrEmpty
+    }
+
+    It 'the verdict: short while it paced itself is never behind (the share rises); at the full pace today''s rules' {
+        $p = Get-SIDataHousekeepingVerdict -Removed 250 -IntervalSeconds 300 -RowsLeft 6000 -MinutesToNext 60 -Width 1 -Max 8 -HeldBack $true -RanFull $true -Share 0.4
+        $p.Short | Should -BeTrue; $p.Behind | Should -BeFalse
+        (Get-SIDataHousekeepingVerdict -Removed 250 -IntervalSeconds 300 -RowsLeft 6000 -MinutesToNext 60 -Width 1 -Max 8 -HeldBack $true -RanFull $true -Share 1).Behind | Should -BeTrue
+        (Get-SIDataHousekeepingVerdict -Removed 250 -IntervalSeconds 300 -RowsLeft 6000 -MinutesToNext 4 -Width 1 -Max 8 -RanFull $true -Share 0.4).Behind | Should -BeTrue -Because 'no wake-up is left before the run'
+    }
+
+    It 'condition 2 -- the breath (pure): the wave''s time x (1 - share) / share, never past the wake-up''s budget, in steps of at most 15 s' {
+        @(Get-SIDataHousekeepingBreath -WaveMs 5000 -Share 0.1 -LeftMs 1000000) | Should -Be @(15000, 15000, 15000)
+        @(Get-SIDataHousekeepingBreath -WaveMs 5000 -Share 0.1 -LeftMs 20000) | Should -Be @(15000, 5000) -Because 'never past the budget (which ends before the lease)'
+        @(Get-SIDataHousekeepingBreath -WaveMs 5000 -Share 0.1 -LeftMs -5).Count | Should -Be 0
+        @(Get-SIDataHousekeepingBreath -WaveMs 2000 -Share 0.5) | Should -Be @(2000)
+        @(Get-SIDataHousekeepingBreath -WaveMs 2000 -Share 1).Count | Should -Be 0
+        $src = Get-Content -Raw -LiteralPath (Join-Path $script:Root 'engine\_shared\data-sql\SI-DataSql.ps1')
+        $src | Should -Match ([regex]::Escape('$leftMs = if ($DeadlineUtc -eq [datetime]::MaxValue) { [double]::PositiveInfinity } else { ($DeadlineUtc - [datetime]::UtcNow).TotalMilliseconds }'))
+        $src | Should -Match ([regex]::Escape('Get-SIDataHousekeepingBreath -WaveMs $lastMs -Share $share -LeftMs $leftMs'))
+    }
+
+    It 'condition 2 -- the breath in the removal: taken after each wave at a share, ended at once when a job starts; the same rows' {
+        $naps = New-Object System.Collections.Generic.List[long]
+        $three = [long]3
+        $d = New-WideData -Rows @{ 1 = 30 } -Marked @('1')
+        $p = @{ Width = 1; Target = 1; Max = 1; Log = $script:Quiet; Share = 0.5; Sleep = { param($ms) $naps.Add([long]$ms) }.GetNewClosure() }
+        $r = Invoke-SIDataRetireRangesWide -Invoke $d.Invoke -Table Finding -CollectionId '1' -BatchSize ([ref]$three) -DeadlineUtc ([datetime]::UtcNow.AddHours(1)) -Pace $p
+        $r.Done | Should -BeTrue; $r.Rows | Should -Be 30; $d.Left['1'].Count | Should -Be 0
+        $naps.Count | Should -BeGreaterThan 0 -Because 'a breath after the waves'
+        $p.BreathMs | Should -BeGreaterThan 0
+        # a data sync that starts during a breath: the breath ends, no wave after it
+        $naps.Clear(); $asked = [ref]0
+        $stop = { $asked.Value++; if ($asked.Value -ge 2) { 'the data sync is running -- it goes first' } else { '' } }.GetNewClosure()
+        $d2 = New-WideData -Rows @{ 1 = 30 } -Marked @('1')
+        $p2 = @{ Width = 1; Target = 1; Max = 1; Log = $script:Quiet; Share = 0.5; Sleep = { param($ms) $naps.Add([long]$ms) }.GetNewClosure() }
+        $r2 = Invoke-SIDataRetireRangesWide -Invoke $d2.Invoke -Table Finding -CollectionId '1' -BatchSize ([ref]$three) -DeadlineUtc ([datetime]::UtcNow.AddHours(1)) -ShouldStop $stop -Pace $p2
+        $r2.Stopped | Should -BeTrue; $r2.StopWhy | Should -Be 'the data sync is running -- it goes first'
+        $naps.Count | Should -Be 1 -Because 'asked after the breath''s first step: it ends there'
+        $r2.Rows | Should -Be 3; $d2.Left['1'].Count | Should -Be 27
+        # the full pace: no breath at all
+        $naps.Clear(); $d3 = New-WideData -Rows @{ 1 = 30 } -Marked @('1')
+        $r3 = Invoke-SIDataRetireRangesWide -Invoke $d3.Invoke -Table Finding -CollectionId '1' -BatchSize ([ref]$three) -Pace @{ Width = 1; Target = 1; Max = 1; Log = $script:Quiet; Share = 1; Sleep = { param($ms) $naps.Add([long]$ms) }.GetNewClosure() }
+        $r3.Rows | Should -Be 30; $naps.Count | Should -Be 0
+    }
+
+    It 'condition 4 -- the record stays under 400 characters with every key; older readers (the heartbeat: behind, at) read it as before; done clears the aim' {
+        $v = Get-SIDataHousekeepingValue -State removing -CollectionsLeft 12 -RowsLeft 123456789012 -RemovedRows 1234567890 -LastRemovedAtUtc (T 22) -Why ('a data sync is running ' * 20) -AtUtc (T 23) `
+                -Ranges 12 -RatePerMin 1234567 -NeedPerMin 1234567 -BehindSinceUtc (T 22) -TailSeconds 12 -RunStartUtc (T 21) -RunLeft 123456789012 -RunGrew 3 -Share 0.39 -AimUtc (T 24) -AimRunMinutes 448
+        $v.Length | Should -BeLessThan 400
+        $o = $v | ConvertFrom-Json
+        $o.behind | Should -Not -BeNullOrEmpty; $o.at | Should -Not -BeNullOrEmpty; $o.state | Should -Be 'removing'
+        $short = Get-SIDataHousekeepingValue -State removing -CollectionsLeft 1 -RowsLeft 6000 -Why 'this wake-up''s time budget ended -- the next one goes on' -Ranges 1 -RatePerMin 100 -NeedPerMin 10 -TailSeconds 2 -Share 0.39 -AimUtc (T 24) -AimRunMinutes 448
+        $short.Length | Should -BeLessThan 400
+        $so = $short | ConvertFrom-Json
+        $so.share | Should -Be 0.39; $so.aimRun | Should -Be 448; (ConvertTo-SIDataHousekeepingTime $so.aim) | Should -Be (T 24)
+        $s = New-Settings -Previous $short
+        $null = Write-SIDataHousekeepingProgress -SettingsInvoke $s.Invoke -State removing -Left @{ Collections = 1; Rows = 5000 } -RemovedRows 1000 -Log $script:Quiet -NowUtc (T 24 9) -Pace @{ Need = 9 }
+        $k = $s.Recorded[0] | ConvertFrom-Json
+        $k.share | Should -Be 0.39; $k.aimRun | Should -Be 448 -Because 'kept from the record before'
+        $null = Write-SIDataHousekeepingProgress -SettingsInvoke $s.Invoke -State done -Left @{ Collections = 0; Rows = 0 } -RemovedRows 5000 -Log $script:Quiet -NowUtc (T 24 10)
+        $g = $s.Recorded[1] | ConvertFrom-Json
+        $g.PSObject.Properties['aim'] | Should -BeNullOrEmpty -Because 'nothing left: the next backlog sets its own aim'
+        $g.PSObject.Properties['aimRun'] | Should -BeNullOrEmpty
+    }
+}

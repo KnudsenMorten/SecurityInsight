@@ -98,12 +98,14 @@ identities may send from and nothing else, or through your own SMTP relay.
 ## The Invardia support link
 
 It sends SecurityInsight's health and run results to Invardia support, so support can see problems and updates can roll
-out. On by default; `SI_Telemetry_Enabled = false` turns every report off. Counts and states only, never the content of
+out. On by default; `SI_Telemetry_Enabled = false` turns every report off: one last report tells Invardia that reports are off, and
+nothing is sent after that. Counts and states only, never the content of
 your data:
 
 | Report | When | Carries |
 |---|---|---|
-| Status | A Pro install: every half hour, from the Invardia support link job (it runs every 15 minutes and sends at most once per half hour), whether or not the pipeline runs. A Community install: once a day, with its engine runs. | That the install is alive, and its edition, version, update ring, hosting, the kind of sign-in identity and licence state; how many users, guests and devices the tenant has; the guard mode, the pre-release wave and release mode when they apply |
+| Status | A Pro install: every half hour, from the Invardia support link job (it runs every 15 minutes and sends at most once per half hour), whether or not the pipeline runs. A Community install: once a day, with its engine runs. | That the install is alive, and its edition, version, update ring, hosting, the kind of sign-in identity and licence state; how many users, guests and devices the tenant has; the guard mode, the pre-release wave and release mode when they apply; when the configuration backup last made a good copy, its last try and whether it worked; how many settings changed in the last 24 hours, never which ones or their values; and the oldest requests waiting in the run queue, at most five: what each one runs, when it was asked for, how it was started, and who asked as a kind (a person, Invardia support, an update or the schedule), never a person's name; the open problems at the install, at most 20: each one's published code, its title, how serious it is and since when it holds, and whether that list is complete (complete only when SecurityInsight could read everything it judges the problems from and left nothing out); codes and titles are SecurityInsight's own, never your data; the install's links (the web app and the MCP server, https only) |
+| Setup | An install with an install key: once a day, with the status report | The state of each of SecurityInsight's setup checks (unknown when one could not be checked), and for a few of them a value such as the update ring; never a secret, a user or group name or error text. Also the install's links (the web app and the MCP server, https only), the same links the status report sends. With *Send this install's links to Invardia* off, the links are left out of both reports. |
 | Run | Every engine run | Job, outcome, duration, failed stage, an error class, a count |
 | Guard | A safety check trips | Which check, the numbers against the limit, what was held |
 | Health | Each data health cycle and at once on a change | The state and per-source counts; never a record's name, id or value |

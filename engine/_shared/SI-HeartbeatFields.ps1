@@ -49,6 +49,10 @@
                 (cfg.ExemptionMail, cfg.SignInMail), cfg.InstallState 'MailRestriction', the mail step's records, the job by name
       Warnings  [<= 20] { code, sinceUtc } -- code ONLY from data-model/errors.locked.json (si-<area>-<nnnn>): the customer
                 actions SecurityInsight already detects (Get-SIHeartbeatWarnings)
+      Alerts    #1757 (framework HEARTBEAT-FIELDS v11, ALERT-MAIL-1 pt 4; accepted by Invardia 2026-12-21, every ring): { complete,
+                open[<= 20] { type, object, severity, firstUtc, lastUtc, count, mailed }, level } -- the same codes as Warnings
+                (every one, not only 20), each with its catalogue title and priority; complete = every source read and
+                nothing cut (ConvertTo-SIHeartbeatAlerts)
       Security  { collectionUtc, domains[<= 4] { domain, reports, reportsComplete, findings, findingsCritical, findingsHigh,
                 impactedAssets, detailedRows, cveDevicePairs, cveDevices, missingCves, recommendations, recommendationPairs } }
                 domain endpoint | identity | azure | publicip -- the latest COMPLETE Risk Analysis collections
@@ -155,7 +159,7 @@ $script:SIHeartbeatFields = @{
     # 3.1.86: WebApp (framework WEBAPP-HEALTH-SIGNAL-1 + HEARTBEAT-FIELDS, Invardia's any-product WEBAPP_STATE_CONTRACT) last
     # #1639: TrustLayer (framework CUSTOMER-TRUST-LAYER-1 + HEARTBEAT-FIELDS, soft; LIVE at Invardia since 2026-12-09) after WebApp
     # 3.1.107 (framework HEARTBEAT-FIELDS v17, live at Invardia 2026-12-19): Backup and SettingsChanged last
-    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Backup', 'SettingsChanged')
+    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Backup', 'SettingsChanged', 'Alerts')
     # REMOVE-ME (#719): the rings whose heartbeat carries each field while its switch is 'auto' -- EVERY ring since 2026-10-17
     # (Invardia's validator has taken the eight fields since its migration 118; owner: "i want data" / "i need to see it in my
     # backend via telemetry"). SI_Uplink_Send<Field> 'off' still turns a field off per install; then drop the switches.
@@ -207,7 +211,10 @@ $script:SIHeartbeatFields = @{
                          # BACKUP_STATE_CONTRACT, soft: a bad block drops alone): every ring; SI_Uplink_SendBackup /
                          # SI_Uplink_SendSettingsChanged 'off' still turns one off per install
                          Backup = @(0, 1, 2, 3)
-                         SettingsChanged = @(0, 1, 2, 3) }
+                         SettingsChanged = @(0, 1, 2, 3)
+                         # >>> THE SWITCH (#1757, framework HEARTBEAT-FIELDS v11 Alerts with complete): Invardia ACCEPTED SI's
+                         # shape 2026-12-21 (closed wire contract) -- every ring from 3.1.110; SI_Uplink_SendAlerts 'off' per install
+                         Alerts = @(0, 1, 2, 3) }
     # #1548: the fields EVERY install sends on every heartbeat, whatever their SI_Uplink_Send<Field> says (the owner wants them
     # daily from every install; a test's -Switch still overrides)
     # 3.1.97: ResourceGroup too (framework HEARTBEAT-FIELDS v14, live at Invardia: "Send resourceGroup from 3.1.97")
@@ -219,7 +226,8 @@ $script:SIHeartbeatFields = @{
     # 3.1.86: WebApp (six small keys) goes late -- the web app restart control reads "not known" without it
     # #1639: TrustLayer (at most ~2.5 KB: 10 certificates, 40 names) goes late -- the trust layer control reads "not known" without it
     # 3.1.107: SettingsChanged and Backup (two small blocks) go early, right after Jobs -- Invardia reads "not told" without them
-    DropOrder        = @('Jobs', 'SettingsChanged', 'Backup', 'ScopedDirectory', 'SupportSessions', 'SupportChanges', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Warnings', 'Pipeline')
+    # #1757: Alerts right after Backup (Warnings carries the same codes and goes late)
+    DropOrder        = @('Jobs', 'SettingsChanged', 'Backup', 'Alerts', 'ScopedDirectory', 'SupportSessions', 'SupportChanges', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
@@ -386,6 +394,29 @@ $script:SIHeartbeatFields = @{
     # head of the queue never hide the good ones behind them
     QueuedRequestsRead      = 50
     PipelineQueueRings      = @(0, 1, 2, 3)
+    # 3.1.110 (#1759): the Support app's send right NOT KNOWN (error / pending / unknown) on every check for this long raises
+    # si-upd-0827 too -- the third nightly check in a row (framework ALERT-QUIET-1). The same number as the updater's
+    # (setup\_shared\SI-SupportQuerySetup.ps1 SenderUnknownHours); a test holds them equal
+    SupportQuerySenderUnknownHours = 44
+    # #1757 (framework HEARTBEAT-FIELDS v11 + ALERT-MAIL-1 point 4; Invardia heartbeatstate.ts ALERTS_STATE_CONTRACT): the open
+    # problems SI already judges on every heartbeat (the Warnings codes, data-model/errors.locked.json), one item per code.
+    # complete = every source of the list was read and nothing was cut (AlertsSources, all of them); resolved24h is NOT sent
+    # (SI keeps no record of when a warning cleared); level = the framework's default (SI has no alert-level setting yet).
+    AlertsMax           = 20
+    # Invardia drops the block over 8000 bytes as sent; SI keeps a margin
+    AlertsMaxBytes      = 7900
+    AlertTypePattern    = '^[a-z0-9._-]{1,48}$'
+    # Invardia's HB_ALERT_OBJECT, mirrored: letters, digits, spaces and . , : ; - _ / ( ) [ ] ' # @ + = % only, 1..120
+    AlertObjectPattern  = '^[\p{L}\p{N}\p{Zs}.,:;\-_/()\[\]''#@+=%]{1,120}$'
+    AlertObjectStrip    = '[^\p{L}\p{N}\p{Zs}.,:;\-_/()\[\]''#@+=%]'
+    AlertObjectMax      = 120
+    AlertSeverities     = @('critical', 'warning', 'info')
+    AlertSeverityByPriority = @{ P1 = 'critical'; P2 = 'warning'; P3 = 'warning'; P4 = 'info' }
+    AlertLevels         = @('critical', 'standard', 'everything')
+    AlertLevel          = 'standard'
+    AlertCountMax       = 1000000
+    # the reads the list is judged from -- complete only when every one of them was read in this tick
+    AlertsSources       = @('settings', 'jobs', 'sources', 'scores', 'copies', 'security', 'holds', 'space', 'catalogue')
     Fields = @{
         # version (framework FLEET-STATUS-1, 2026-11-27): the SecurityInsight version the run shown STARTED on
         # (cfg.FlowRun.Version), null when not known -- Invardia's Pipeline is an open object, so it is safe on every ring
@@ -426,6 +457,9 @@ $script:SIHeartbeatFields = @{
         Backup          = @('lastGoodUtc', 'lastTriedUtc', 'result', 'what')
         # a count only -- no names, no values: not which setting, not who changed it, not what it was or is
         SettingsChanged = @('count24h', 'lastUtc')
+        # #1757: EXACTLY these keys in this order (resolved24h not sent); each item EXACTLY its seven
+        Alerts          = @('complete', 'open', 'level')
+        AlertItem       = @('type', 'object', 'severity', 'firstUtc', 'lastUtc', 'count', 'mailed')
         # #1548: EXACTLY Invardia's sizingItem fields (heartbeatstate.ts:106-114, the order SI sends them in) -- an item's
         # 'alwaysOn' is NOT one (an unknown key dropped the whole block; WEBAPP-ONDEMAND-1 point 4 reports the choice ONLY as
         # Sizing.webAppAlwaysOn). dtuAvgPct7d / cpuAvgPct7d / cpuMaxPct7d: an sql item only (SIZING_SQL_LOAD, :105)
@@ -1464,6 +1498,33 @@ function Test-SIHeartbeatField {
             if ($null -eq $Value.count24h -or -not (& $isInt $Value.count24h) -or $Value.count24h -gt 1000000) { return 'SettingsChanged.count24h is not a whole number 0..1000000' }
             if (-not (& $isTime $Value.lastUtc)) { return 'SettingsChanged.lastUtc is not ISO-8601 UTC or null' }
             if ($Value.count24h -gt 0 -and $null -eq $Value.lastUtc) { return 'SettingsChanged.lastUtc is missing while changes are counted' }
+            return ''
+        }
+        'Alerts' {
+            # #1757 (framework HEARTBEAT-FIELDS v11; heartbeatstate.ts ALERTS_STATE_CONTRACT): EXACTLY { complete (bool), open
+            # [<= 20] { type, object, severity, firstUtc, lastUtc, count, mailed }, level } -- type + object unique, firstUtc <=
+            # lastUtc, the block at most AlertsMaxBytes as sent
+            if ($null -eq $Value) { return 'Alerts is null (left out when nothing of the list was read)' }
+            $w = & $exact $Value $c.Fields.Alerts 'Alerts'; if ($w) { return $w }
+            if (-not ($Value.complete -is [bool])) { return 'Alerts.complete is not true / false' }
+            if (-not (& $inList $Value.level $c.AlertLevels $false)) { return ("Alerts.level '{0}' is not critical / standard / everything" -f $Value.level) }
+            $w = & $array $Value.open $c.AlertsMax 'Alerts.open'; if ($w) { return $w }
+            $seen = @{}
+            foreach ($x in @($Value.open)) {
+                $w = & $exact $x $c.Fields.AlertItem 'an Alerts.open item'; if ($w) { return $w }
+                if (-not ($x.type -is [string] -and $x.type -cmatch $c.AlertTypePattern)) { return ("Alerts.open.type '{0}' is not 1..48 of a-z 0-9 . _ -" -f $x.type) }
+                if (-not ($x.object -is [string] -and $x.object -cmatch $c.AlertObjectPattern)) { return ("Alerts.open.object of '{0}' is not plain text of the allow-list (1..120)" -f $x.type) }
+                if (-not (& $inList $x.severity $c.AlertSeverities $false)) { return ("Alerts.open.severity '{0}' is not critical / warning / info" -f $x.severity) }
+                foreach ($k in 'firstUtc', 'lastUtc') { if ($null -eq $x.$k -or -not (& $isTime $x.$k)) { return ("Alerts.open.{0} is not ISO-8601 UTC (required)" -f $k) } }
+                if ([string]::CompareOrdinal([string]$x.firstUtc, [string]$x.lastUtc) -gt 0) { return ("Alerts.open firstUtc is after lastUtc ({0})" -f $x.type) }
+                if (-not (($x.count -is [int] -or $x.count -is [long]) -and $x.count -ge 1 -and $x.count -le $c.AlertCountMax)) { return 'Alerts.open.count is not a whole number 1..1000000' }
+                if (-not ($x.mailed -is [bool])) { return 'Alerts.open.mailed is not true / false' }
+                $key = '{0}|{1}' -f $x.type, $x.object
+                if ($seen.ContainsKey($key)) { return ("Alerts.open repeats {0}" -f $x.type) }
+                $seen[$key] = 1
+            }
+            $bytes = Get-SIHeartbeatAlertsBytes -Alerts $Value
+            if ($bytes -gt [int]$c.AlertsMaxBytes) { return ('Alerts is {0} bytes as sent (at most {1})' -f $bytes, $c.AlertsMaxBytes) }
             return ''
         }
         default { return "not a heartbeat field: $Name" }
@@ -4080,7 +4141,9 @@ function Get-SIHeartbeatWarnings {
                         succeed (cfg.InstallState 'SupportQueryRegister' state not-registered, within 3 days; since = its first)
           si-upd-0827   3.1.109 (#1749 b): the customer allows a support read but the Invardia Support app does not hold its send
                         right on the queue si-support-query (cfg.InstallState 'SupportQuerySender', the updater's check, within
-                        3 days; since = its first) -- a warning only
+                        3 days; since = its first) -- a warning only. 3.1.110 (#1759): also when that right has NOT been KNOWN
+                        (error / pending / unknown) on every check for 44 h (the third nightly check in a row); since = the
+                        streak's first check
           si-upd-0811   d9d532f5: SECURITY -- the engine identity holds more than "Storage Queue Data Message Sender" on a wake queue
                         (si-wake-*; cfg.UpdaterWakeState 'UpdaterWakeRights' state finding (proven only), the updater's read-back within 3 days,
                         setup\_shared\SI-UpdaterWakeSetup.ps1); since = when first found
@@ -4153,7 +4216,9 @@ function Get-SIHeartbeatWarnings {
           # first held run; passed only when the hold contract is live for this install (Resolve-SIUplinkHoldFieldsSwitch)
           [AllowNull()][object[]]$HoldRows,
           # #904: the Pro database's used space and maximum size (@{ sqlUsedMb; sqlMaxMb }) -- si-data-1403 at 85 %
-          [AllowNull()][System.Collections.IDictionary]$DatabaseSpace)
+          [AllowNull()][System.Collections.IDictionary]$DatabaseSpace,
+          # #1757: every code, not only the first 20 (the Alerts block)
+          [switch]$All)
     $c = $script:SIHeartbeatFields
     if (-not $PSBoundParameters.ContainsKey('Catalogue')) { $Catalogue = @(Get-SIErrorCatalogue | ForEach-Object { [string]$_.code }) }
     $out = [ordered]@{}
@@ -4187,6 +4252,18 @@ function Get-SIHeartbeatWarnings {
         $ssAt = ConvertTo-SIHeartbeatTime $(if ($sqs.PSObject.Properties['checkedUtc']) { $sqs.checkedUtc } else { $null })
         $ssSince = ConvertTo-SIHeartbeatTime $(if ($sqs.PSObject.Properties['sinceUtc']) { $sqs.sinceUtc } else { $null })
         if ($ssAt -and ($NowUtc - $ssAt).TotalDays -le 3 -and ($NowUtc - $ssAt).TotalHours -ge -1) { & $add $c.WarningCodes.SupportQuerySenderMissing $(if ($ssSince -and $ssSince -le $NowUtc) { $ssSince } else { $ssAt }) }
+    }
+    # 3.1.110 (#1759): the same right NOT KNOWN on every check (error / pending / unknown -- a read that keeps failing, a grant that
+    # never reads back, a step that never reaches the check) for SupportQuerySenderUnknownHours (the third nightly check in a row),
+    # at a level that allows a read, the streak checked within 3 days; since = the streak's first check. The same code and item
+    if ($sqs -and $sqs.PSObject.Properties['unknownLevel'] -and "$($sqs.unknownLevel)" -in 'read', 'troubleshoot', 'setup') {
+        $suAt = ConvertTo-SIHeartbeatTime $(if ($sqs.PSObject.Properties['unknownCheckedUtc']) { $sqs.unknownCheckedUtc } else { $null })
+        $suSince = ConvertTo-SIHeartbeatTime $(if ($sqs.PSObject.Properties['unknownSinceUtc']) { $sqs.unknownSinceUtc } else { $null })
+        # a KNOWN check newer than the streak's start ends it (the updater never writes that; only a hand-edited row could)
+        $suKnownAt = ConvertTo-SIHeartbeatTime $(if ($sqs.PSObject.Properties['checkedUtc']) { $sqs.checkedUtc } else { $null })
+        $suEnded = $suKnownAt -and $suSince -and $suKnownAt -gt $suSince
+        if (-not $suEnded -and $suAt -and $suSince -and $suSince -le $suAt -and ($suAt - $suSince).TotalHours -ge [double]$c.SupportQuerySenderUnknownHours -and
+            ($NowUtc - $suAt).TotalDays -le 3 -and ($NowUtc - $suAt).TotalHours -ge -1) { & $add $c.WarningCodes.SupportQuerySenderMissing $suSince }
     }
     # B-M2 / F2: THIS copy is computed by the engine -- a CONVENIENCE only (it also reports when the customer switched the run
     # report's telemetry off on the job). The authoritative report of si-upd-0811 / 0812 is the
@@ -4406,7 +4483,78 @@ function Get-SIHeartbeatWarnings {
     $tlo = & $json (& $stateRow 'TrustLayer')
     if ($tlo) { foreach ($tw in @(Get-SIHeartbeatTrustWarnings -Record $tlo -NowUtc $NowUtc)) { & $add $tw.Code $tw.Since } }
     if (-not $out.Count) { return }
-    @($out.Keys) | Select-Object -First ([int]$c.MaxWarnings) | ForEach-Object { New-SIHeartbeatOrdered -Names $c.Fields.Warnings -Values @{ code = $_; sinceUtc = $out[$_] } }
+    # #1757: -All = every code (the Alerts block caps on its own and says so in complete); the Warnings field keeps its 20
+    $take = if ($All) { $out.Count } else { [int]$c.MaxWarnings }
+    @($out.Keys) | Select-Object -First $take | ForEach-Object { New-SIHeartbeatOrdered -Names $c.Fields.Warnings -Values @{ code = $_; sinceUtc = $out[$_] } }
+}
+
+function Get-SIHeartbeatAlertsBytes {
+    <# PURE. #1757: the Alerts block's size as sent (compact JSON, UTF-8) -- Invardia drops a block over 8000 bytes. #>
+    param([Parameter(Mandatory)]$Alerts)
+    [System.Text.Encoding]::UTF8.GetByteCount(($Alerts | ConvertTo-Json -Depth 6 -Compress))
+}
+
+function ConvertTo-SIHeartbeatAlertObject {
+    <# PURE. #1757: a catalogue title as Alerts.open.object -- only the characters of Invardia's allow-list (any other is
+       removed), spaces collapsed, at most 120; '' when nothing is left. #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $c = $script:SIHeartbeatFields
+    $t = [regex]::Replace("$Text", '\s+', ' ')
+    $t = [regex]::Replace($t, $c.AlertObjectStrip, '')
+    $t = [regex]::Replace($t, '\p{Zs}+', ' ').Trim()
+    if ($t.Length -gt [int]$c.AlertObjectMax) { $t = $t.Substring(0, [int]$c.AlertObjectMax).TrimEnd() }
+    $t
+}
+
+function ConvertTo-SIHeartbeatAlerts {
+    <#
+        PURE. #1757 (framework HEARTBEAT-FIELDS v11 + ALERT-MAIL-1 point 4): the Alerts block from the open problems SI judged in
+        this tick -- -Warnings = Get-SIHeartbeatWarnings -All (every code, { code, sinceUtc }), -Catalogue = the error catalogue
+        (Get-SIErrorCatalogue: code, title, priority), -Read = which of the list's sources were read (AlertsSources -> $true).
+        One item per code: type = the code, object = its catalogue title (the allow-list only; else the code), severity from
+        its priority (P1 critical, P2 / P3 warning, P4 info), firstUtc = since (none: now), lastUtc = now (never before
+        firstUtc), count 1 (SI keeps no repeat count), mailed false (SI mails nobody about these). The 20 most severe, then
+        newest first. complete = every source read AND nothing cut (count, unknown code, size). level = AlertLevel.
+        resolved24h is never sent. Returns the block as an ordered object.
+    #>
+    param([AllowNull()][object[]]$Warnings, [AllowNull()][object[]]$Catalogue, [Parameter(Mandatory)][datetime]$NowUtc,
+          [System.Collections.IDictionary]$Read = @{})
+    $c = $script:SIHeartbeatFields
+    $complete = $true
+    foreach ($s in @($c.AlertsSources)) { if (-not ($Read.Contains($s) -and [bool]$Read[$s])) { $complete = $false } }
+    $cat = @{}
+    foreach ($e in @($Catalogue)) { if ($e -and $e.PSObject.Properties['code']) { $cat[[string]$e.code] = $e } }
+    if (-not $cat.Count) { $complete = $false }
+    $now = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    $rank = @{ critical = 0; warning = 1; info = 2 }
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($w in @($Warnings)) {
+        if ($null -eq $w) { continue }
+        $code = [string]$w.code
+        if ($code -cnotmatch $c.AlertTypePattern -or -not $cat.ContainsKey($code)) { $complete = $false; continue }
+        $e = $cat[$code]
+        $title = if ($e.PSObject.Properties['title']) { [string]$e.title } else { '' }
+        $obj = ConvertTo-SIHeartbeatAlertObject $title
+        if (-not $obj) { $obj = $code }
+        $prio = if ($e.PSObject.Properties['priority']) { [string]$e.priority } else { '' }
+        $sev = if ($c.AlertSeverityByPriority.ContainsKey($prio)) { [string]$c.AlertSeverityByPriority[$prio] } else { 'warning' }
+        $first = [string]$w.sinceUtc
+        if ($first -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { $first = $now }
+        $last = if ([string]::CompareOrdinal($first, $now) -gt 0) { $first } else { $now }
+        $items.Add([pscustomobject]@{ Rank = $rank[$sev]; Item = (New-SIHeartbeatOrdered -Names $c.Fields.AlertItem -Values @{
+            type = $code; object = $obj; severity = $sev; firstUtc = $first; lastUtc = $last; count = 1; mailed = $false }) })
+    }
+    $sorted = @($items | Sort-Object -Property @{ Expression = { $_.Rank } }, @{ Expression = { [string]$_.Item.firstUtc }; Descending = $true }, @{ Expression = { [string]$_.Item.type } })
+    if ($sorted.Count -gt [int]$c.AlertsMax) { $complete = $false; $sorted = @($sorted | Select-Object -First ([int]$c.AlertsMax)) }
+    $open = [System.Collections.Generic.List[object]]::new()
+    foreach ($s in $sorted) { $open.Add($s.Item) }
+    $mk = { [pscustomobject][ordered]@{ complete = [bool]$complete; open = [object[]]$open.ToArray(); level = [string]$c.AlertLevel } }
+    $block = & $mk
+    # the size guard: over it, the last (least severe / oldest) item goes until it fits -- and complete says so
+    while ($open.Count -and (Get-SIHeartbeatAlertsBytes -Alerts $block) -gt [int]$c.AlertsMaxBytes) {
+        $open.RemoveAt($open.Count - 1); $complete = $false; $block = & $mk
+    }
+    $block
 }
 
 function Get-SIHeartbeatDomainOf {
@@ -5329,7 +5477,7 @@ function New-SIHeartbeatFields {
 
         # the settings database: Pipeline, Jobs, Update, Mail, Warnings
         $cfgRead = $(if ($null -ne $CfgRows) { 'ok' } else { '' })
-        if ($null -eq $CfgRows -and $CfgInvoke -and (& $want @('Pipeline', 'Jobs', 'Update', 'Mail', 'Warnings', 'Sizing', 'TrustLayer', 'Backup', 'SettingsChanged'))) {
+        if ($null -eq $CfgRows -and $CfgInvoke -and (& $want @('Pipeline', 'Jobs', 'Update', 'Mail', 'Warnings', 'Sizing', 'TrustLayer', 'Backup', 'SettingsChanged', 'Alerts'))) {
             try { $CfgRows = @(& $CfgInvoke (Get-SIHeartbeatFieldsCfgSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }); $cfgRead = 'ok' }
             catch { $CfgRows = $null; $cfgRead = 'failed'; $problems.Add(('the settings database could not be read ({0})' -f $_.Exception.Message)) }
         }
@@ -5346,7 +5494,7 @@ function New-SIHeartbeatFields {
         $hbArmInner = $Arm
         $armApps = if ($Arm) { { param($Path) if ("$Path" -match '/providers/Microsoft\.App/containerApps\?') { if ($hbArmCache.ContainsKey($Path)) { return $hbArmCache[$Path] }; $v = & $hbArmInner $Path; $hbArmCache[$Path] = $v; return $v }; & $hbArmInner $Path } } else { $null }
         $scope = Get-SIHeartbeatArmScope
-        if ($Arm -and $scope.Sub -and $scope.Rg -and (& $want @('Jobs', 'Update', 'Mail', 'Warnings'))) {
+        if ($Arm -and $scope.Sub -and $scope.Rg -and ((& $want @('Jobs', 'Update', 'Mail', 'Warnings')) -or $on['Alerts'])) {
             try {
                 $base = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $scope.Sub, $scope.Rg
                 $armJobs = @(Invoke-SIHeartbeatArmList -Arm $Arm -Path ('{0}?api-version={1}' -f $base, $c.ArmJobsApi) | ForEach-Object { ConvertFrom-SIHeartbeatArmJob $_ } | Where-Object { $_.Key })
@@ -5366,7 +5514,7 @@ function New-SIHeartbeatFields {
         if ($null -ne $Facts) { $Facts['ArmJobs'] = $armJobs }
         # run health: ONE Log Analytics query (Sources, and the source refusals among the Warnings)
         $srcFailed = ''
-        if ($null -eq $SourceRows -and (& $want @('Sources', 'Warnings'))) {
+        if ($null -eq $SourceRows -and (& $want @('Sources', 'Warnings', 'Alerts'))) {
             if (-not $RunQuery -and -not $testSession -and (Get-Command -Name Invoke-SITelemetryLaQuery -ErrorAction SilentlyContinue)) { $RunQuery = { param($Kql) Invoke-SITelemetryLaQuery -Query $Kql } }
             if ($RunQuery) {
                 try { $SourceRows = & $RunQuery (Get-SIHeartbeatSourcesKql); if ($null -ne $SourceRows) { $SourceRows = @($SourceRows) } }
@@ -5382,7 +5530,7 @@ function New-SIHeartbeatFields {
         elseif ($Counts -and ($Counts.Contains('sqlUsedMb') -or $Counts.Contains('sqlMaxMb'))) {
             $space = @{}; foreach ($k in 'sqlUsedMb', 'sqlMaxMb') { if ($Counts.Contains($k)) { $space[$k] = $Counts[$k] } }
         }
-        elseif (-not $testSession -and (& $want @('Database', 'Warnings')) -and (Get-Command -Name Get-SISqlSpaceCounts -ErrorAction SilentlyContinue)) {
+        elseif (-not $testSession -and (& $want @('Database', 'Warnings', 'Alerts')) -and (Get-Command -Name Get-SISqlSpaceCounts -ErrorAction SilentlyContinue)) {
             try { $space = Get-SISqlSpaceCounts; if ($space -and -not $space.Count) { $space = $null } } catch { $space = $null }
         }
         $hasInstalled = $PSBoundParameters.ContainsKey('Installed')
@@ -5394,6 +5542,9 @@ function New-SIHeartbeatFields {
         # 3.1.86: the WebApp seams, read here for the same reason
         $hasWebAppHealthApp = $PSBoundParameters.ContainsKey('WebAppHealthApp')
         # the security scores' permission state, as the Counts read left it (si-perm-1004)
+        # #1757: whether the scores were read at all (a state of none refused is $null, so $null alone says nothing): a caller's
+        # own -ScoreState, or this process's score read left its record ($global:SI_SecurityScoreState, set on every read)
+        $scoreRead = [bool]($PSBoundParameters.ContainsKey('ScoreState') -or $null -ne $global:SI_SecurityScoreState)
         if (-not $PSBoundParameters.ContainsKey('ScoreState') -and (Get-Command -Name Get-SISecurityScoreState -ErrorAction SilentlyContinue)) {
             try { $ScoreState = Get-SISecurityScoreState } catch { $ScoreState = $null }
         }
@@ -5409,6 +5560,32 @@ function New-SIHeartbeatFields {
             # as ONE array (an empty read is still a read), or $null when there was none
             if ($null -eq $tick.CopyRows) { return $null }
             , @($tick.CopyRows)
+        }
+        # #902: the reports held on purpose -- only once the hold contract is live for this install (REMOVE-ME switch: Invardia
+        # takes a Warnings code only from the catalogue it has); a read that fails says nothing. #1757: read at most once per
+        # tick (Warnings and Alerts share it); $tick.HoldOn says whether the hold check is part of the list at all
+        $tick.HoldRead = $false; $tick.HoldRows = $null
+        $tick.HoldOn = $(if ($Switch.ContainsKey('HoldFields')) { [bool]$Switch['HoldFields'] } else { try { [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $Ring -RingUnknownOn).On } catch { $false } })
+        $readHolds = {
+            if (-not $tick.HoldRead) {
+                $tick.HoldRead = $true
+                if ($tick.HoldOn) {
+                    if ($null -ne $HoldRows) { $tick.HoldRows = $HoldRows }
+                    elseif ($DataInvoke) { try { $tick.HoldRows = @(& $DataInvoke (Get-SIHeartbeatHoldSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }) } catch { $tick.HoldRows = $null } }
+                }
+            }
+            if ($null -eq $tick.HoldRows) { return $null }
+            , @($tick.HoldRows)
+        }
+        # #871: the Security rows for Warnings (and #1757 Alerts) -- tried at most once per tick; $null = not read
+        $tick.SecTried = $false
+        $readSec = {
+            if ($null -eq $tick.SecurityRows -and $DataInvoke -and -not $tick.SecTried) {
+                $tick.SecTried = $true
+                try { $tick.SecurityRows = @(& $DataInvoke (Get-SIHeartbeatSecuritySql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }) } catch { $tick.SecurityRows = $null }
+            }
+            if ($null -eq $tick.SecurityRows) { return $null }
+            , @($tick.SecurityRows)
         }
         # Database's agreed six: the database from ARM + its metrics, and the size (#904)
         $dbCore = {
@@ -5745,16 +5922,9 @@ function New-SIHeartbeatFields {
                 # the shown run's copies (the data database, one key read); a read that fails says nothing
                 $CopyRows = & $readCopy
                 # #871: the Security read (made once per tick, shared with Security) says whether the figures are from an earlier collection
-                if ($null -eq $tick.SecurityRows -and $DataInvoke) { try { $tick.SecurityRows = @(& $DataInvoke (Get-SIHeartbeatSecuritySql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }) } catch { $tick.SecurityRows = $null } }
-                $secRows = $tick.SecurityRows
-                # #902: the reports held on purpose -- only once the hold contract is live for this install (REMOVE-ME switch:
-                # Invardia takes a Warnings code only from the catalogue it has); a read that fails says nothing
-                $holdRows = $null
-                $holdOn = $(if ($Switch.ContainsKey('HoldFields')) { [bool]$Switch['HoldFields'] } else { try { [bool](Resolve-SIUplinkHoldFieldsSwitch -Ring $Ring -RingUnknownOn).On } catch { $false } })
-                if ($holdOn) {
-                    if ($null -ne $HoldRows) { $holdRows = $HoldRows }
-                    elseif ($DataInvoke) { try { $holdRows = @(& $DataInvoke (Get-SIHeartbeatHoldSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } }) } catch { $holdRows = $null } }
-                }
+                $secRows = & $readSec
+                # #902: the reports held on purpose (read once per tick, $readHolds); a read that fails says nothing
+                $holdRows = & $readHolds
                 # read = ONE array, also when it is empty: "Warnings: []" is how a cleared warning clears at Invardia (a field
                 # not sent is KEPT there, the uplink contract) -- 2026-10-26, si-data-1401 stayed raised after its copy caught up
                 if ($null -ne $CfgRows -or $null -ne $sources -or $null -ne $armJobs -or $null -ne $ScoreState -or $null -ne $CopyRows -or $null -ne $secRows -or $null -ne $holdRows -or $null -ne $space) { , [object[]]@(Get-SIHeartbeatWarnings -Rows @($CfgRows) -Sources $sources -NowUtc $NowUtc -ArmJobs $armJobs -ScoreState $ScoreState -CopyRows $CopyRows -SecurityRows $secRows -HoldRows $holdRows -DatabaseSpace $space) } }
@@ -5987,6 +6157,28 @@ function New-SIHeartbeatFields {
             SettingsChanged = {
                 if ($null -eq $CfgRows) { return }
                 ConvertTo-SIHeartbeatSettingsChanged -Row @(Get-SIHeartbeatRowsOf @($CfgRows) 'setchg')[0]
+            }
+            # #1757 (framework HEARTBEAT-FIELDS v11 + ALERT-MAIL-1 point 4): the open problems of THIS tick's reads (the Warnings
+            # codes, every one), complete only when every source of the list was read -- no new read (the tick's own, shared)
+            Alerts = {
+                $copy = & $readCopy
+                $sec = & $readSec
+                $hold = & $readHolds
+                if ($null -eq $CfgRows -and $null -eq $sources -and $null -eq $armJobs -and $null -eq $ScoreState -and $null -eq $copy -and $null -eq $sec -and $null -eq $hold -and $null -eq $space) { return }
+                $cat = @(Get-SIErrorCatalogue)
+                $read = @{
+                    settings  = ($cfgRead -eq 'ok' -and $null -ne $CfgRows)
+                    jobs      = ($null -ne $armJobs)
+                    sources   = ($null -ne $SourceRows -and -not $srcFailed)
+                    scores    = $scoreRead
+                    copies    = ($null -ne $copy)
+                    security  = ($null -ne $sec)
+                    holds     = ([bool]$tick.HoldOn -and $null -ne $hold)
+                    space     = ($null -ne $space)
+                    catalogue = ($cat.Count -gt 0)
+                }
+                $all = @(Get-SIHeartbeatWarnings -Rows @($CfgRows) -Sources $sources -NowUtc $NowUtc -ArmJobs $armJobs -ScoreState $ScoreState -CopyRows $copy -SecurityRows $sec -HoldRows $hold -DatabaseSpace $space -All)
+                ConvertTo-SIHeartbeatAlerts -Warnings $all -Catalogue $cat -NowUtc $NowUtc -Read $read
             }
         }
         foreach ($n in $c.Names) {

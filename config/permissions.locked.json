@@ -67,8 +67,8 @@
       ],
       "database": [ "db_datareader" ],
       "fix": {
-        "api": "Grant asset tagging's permissions and give admin consent: setup\\Grant-SIIdentity.ps1 -IdentityName uami-securityinsight-tagging -IdentityResourceGroup <resource group> -Tagging -Apply.",
-        "azure": "Give asset tagging's identity its Azure roles: setup\\Grant-SIIdentity.ps1 -IdentityName uami-securityinsight-tagging -IdentityResourceGroup <resource group> -Tagging -Apply.",
+        "api": "Grant asset tagging's permissions and give admin consent: setup\\Grant-SIIdentity.ps1 -IdentityName <asset tagging's identity> -IdentityResourceGroup <resource group> -Tagging -Apply.",
+        "azure": "Give asset tagging's identity its Azure roles: setup\\Grant-SIIdentity.ps1 -IdentityName <asset tagging's identity> -IdentityResourceGroup <resource group> -Tagging -Apply.",
         "database": "As the SQL server's Entra admin, once: setup\\Grant-SITaggingDatabase.ps1 -SubscriptionId <subscription> -ResourceGroupName <resource group> -SqlServer <server> -SqlDatabase <database> -Apply."
       }
     }

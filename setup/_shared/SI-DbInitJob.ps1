@@ -49,6 +49,8 @@
 
 # framework SEC-CHANGE-1 point 3: a right of the list is removed only with its unused proof recorded (SI-RightRemoval.ps1)
 if (-not (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1'))) { . (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1') }
+# #1755: the install's names by role (asset tagging's identity candidates) -- the one naming table
+if (-not (Get-Command -Name Get-SIInstallOldIdentityNames -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-InstallNames.ps1')))) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-InstallNames.ps1')) }
 
 function Get-SIDbInitNames {
     <# PURE. The fixed names (a function, not a $script: value: a caller that dot-sources this file inside a function sees it). #>
@@ -1276,11 +1278,21 @@ function Get-SIDbInitPrincipals {
         PURE. The product identities from the install's own Azure resources: -Identities (the resource group's user-assigned
         identities, ARM shape), -Jobs and -Apps (ARM shape). Engine = the identity whose client id the engine jobs carry
         (SI_UAMI_ClientId); web / MCP = the identity of the container app named -WebApp / -McpApp; updater = the identity of
-        the job -UpdaterJob; asset tagging = the identity named -TaggingIdentity. One that is not there is left out.
+        the job -UpdaterJob; asset tagging = the identity its own job -TaggingJob signs in as when that is one of the
+        -TaggingIdentity names (#1755: by role), else the first identity named in -TaggingIdentity (the caller's candidates: the recorded name, the declared earlier names, the
+        standard id-si-tagging -- Get-SIInstallNameCandidates; none given = the same candidates read here). One that is not
+        there is left out.
         Returns the list for SI_DBINIT_PRINCIPALS (@{ component; name; clientId }).
     #>
     param([object[]]$Identities = @(), [object[]]$Jobs = @(), [object[]]$Apps = @(), [string[]]$WebApp = @('ca-si-management', 'ca-si-web'), [string[]]$McpApp = @('ca-si-mcp'),
-          [string[]]$UpdaterJob = @('caj-si-updater'), [string[]]$TaggingIdentity = @('uami-securityinsight-tagging', 'id-si-tagging'), [string]$EngineClientId = '')
+          [string[]]$UpdaterJob = @('caj-si-updater'), [string[]]$TaggingIdentity = @(), [string[]]$TaggingJob = @('caj-si-asset-tagging'), [string]$EngineClientId = '',
+          # #1755: only identities matched BY CLIENT ID (what the install record may be filled from -- the fill never overwrites,
+          # so a guessed name would stick): no "first attached" fallback, no tagging-by-name fallback
+          [switch]$ByClientIdOnly)
+    if (-not @($TaggingIdentity | Where-Object { $_ }).Count) {
+        # #1755: no names given -- the install's candidates by role (recorded, the declared earlier names, the standard)
+        $TaggingIdentity = @(); try { $TaggingIdentity = @(Get-SIInstallNameCandidates -Role taggingIdentity) } catch { $TaggingIdentity = @() }
+    }
     $out = New-Object System.Collections.Generic.List[object]
     $byId = @{}; $byCid = @{}; $byName = @{}
     foreach ($m in @($Identities | Where-Object { $_ })) {
@@ -1301,6 +1313,7 @@ function Get-SIDbInitPrincipals {
                 if ($v -match '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$') { $hit = @($att | Where-Object { $_.ClientId.ToLowerInvariant() -eq $v })[0]; if ($hit) { return $hit } }
             }
         }
+        if ($ByClientIdOnly) { return $null }
         @($att)[0] }
     $put = { param($c, $o) if ($o -and $o.ClientId -and -not @($out | Where-Object { $_.component -eq $c -or $_.clientId -eq $o.ClientId }).Count) { $out.Add([ordered]@{ component = $c; name = $o.Name; clientId = $o.ClientId }) } }
     $ecid = "$EngineClientId".Trim()
@@ -1318,7 +1331,12 @@ function Get-SIDbInitPrincipals {
     $u = & $named $Jobs $UpdaterJob; if ($u) { & $put 'updater' (& $firstUa $u) }
     $w = & $named $Apps $WebApp; if ($w) { & $put 'web' (& $firstUa $w) }
     $m2 = & $named $Apps $McpApp; if ($m2) { & $put 'mcp' (& $firstUa $m2) }
-    foreach ($tn in @($TaggingIdentity | Where-Object { $_ })) { if ($byName.ContainsKey(([string]$tn).ToLowerInvariant())) { & $put 'tagging' $byName[([string]$tn).ToLowerInvariant()]; break } }
+    # the tagging job's signed-in identity counts only when it is one of the candidate names: exactly the identities this
+    # function found before (no database user for an identity it did not already know -- IDENTITY-MOVE-1, no grant change)
+    $tagOk = @($TaggingIdentity | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() })
+    $tj = & $named $Jobs $TaggingJob
+    if ($tj) { $ta = & $firstUa $tj; if ($ta -and $tagOk -contains ([string]$ta.Name).ToLowerInvariant()) { & $put 'tagging' $ta } }
+    if (-not $ByClientIdOnly -and -not @($out | Where-Object { $_.component -eq 'tagging' }).Count) { foreach ($tn in @($TaggingIdentity | Where-Object { $_ })) { if ($byName.ContainsKey(([string]$tn).ToLowerInvariant())) { & $put 'tagging' $byName[([string]$tn).ToLowerInvariant()]; break } } }
     $out.ToArray()
 }
 

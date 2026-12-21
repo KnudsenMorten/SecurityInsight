@@ -70,6 +70,9 @@ portal you control the secret per environment:
   first, a rollback record, and a check of the next runs afterwards.
 - What support did is shown in your activity log at Invardia, and the database's own audit goes to your Log Analytics
   workspace.
+- The *Access* page in the web app (SuperAdmin) lists the support sessions Invardia Support opened on your databases,
+  newest first, the newest 50: when, who at Invardia asked, the level, until when the access lasts, the ticket, the
+  reason and the Invardia Support app it came through.
 
 ## Release spot checks
 

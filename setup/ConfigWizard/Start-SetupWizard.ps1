@@ -631,7 +631,11 @@ try {
                     $applyLog.Add(('sign-in             : {0} -- {1}' -f $signIn.CredKind, $signIn.Note))
                     $miName = $null
                     if ($signIn.Identity -eq 'user-assigned') {
-                        $miName = Get-SIWizardIdentityName -Name ([string]$st.spn.managedIdentityName) -ResourceGroupName ([string]$st.infra.resourceGroupName)
+                        # #1755: by role -- an existing install's identity is kept (read only), a new install gets id-si-engine
+                        $wzRg = [string]$st.infra.resourceGroupName; $wzSub = [string]$st.subscriptionId
+                        $miExists = { param($n) if (-not (Get-Command -Name Get-SIUserAssignedIdentity -ErrorAction SilentlyContinue) -or -not $wzRg) { return $false }
+                            [bool](Get-SIUserAssignedIdentity -ResourceGroupName $wzRg -Name $n -SubscriptionId $wzSub -ErrorAction SilentlyContinue) }.GetNewClosure()
+                        $miName = Get-SIWizardIdentityName -Name ([string]$st.spn.managedIdentityName) -ResourceGroupName $wzRg -Exists $miExists
                     }
 
                     # Phase 1 -- SPN. A managed identity has no app registration: the container setup creates and grants

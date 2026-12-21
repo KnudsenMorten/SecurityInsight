@@ -1000,16 +1000,19 @@ function New-SIPipelineRequest {
         PURE. One request to run: -Scope pipeline (the whole pipeline) | stage (-Target = the stage id) | step (-Target =
         the job) | from-step (the pipeline from -Target on). -Trigger schedule | catch-up | interval | manual; -SlotUtc: the
         time-of-day slot a scheduled request is for (it is then recorded as run).
+        -Execution (3.1.109): the job execution that asks (CONTAINER_APP_JOB_EXECUTION_NAME) -- given only by the runner's Run
+        now; a retried replica of that execution then finds its row and queues nothing again (Enqueue answers SameExecution).
+        '' (a VM, the schedule, the updater, the web app) = as before.
     #>
     param([Parameter(Mandatory)][ValidateSet('pipeline', 'stage', 'step', 'from-step')][string]$Scope, [string]$Target = '', [string]$Trigger = 'manual',
-          [string]$RequestedBy = '', $SlotUtc, [string]$Note = '', $RequestedUtc)
+          [string]$RequestedBy = '', $SlotUtc, [string]$Note = '', $RequestedUtc, [string]$Execution = '')
     if ($Scope -eq 'pipeline') { $Target = '' }
     elseif (-not $Target) { throw ("a {0} request names what it runs" -f $Scope) }
     if ($Scope -in @('step', 'from-step')) { $Target = Get-SIJobFlowKey $Target }
     if ($Target -and $Target -notmatch '^[a-z0-9][a-z0-9\-]{0,63}$') { throw ("'{0}' is not a stage or a step" -f $Target) }
     if ($null -eq $RequestedUtc) { $RequestedUtc = [datetime]::UtcNow }
     [pscustomobject]@{ Id = 0; Scope = $Scope; Target = [string]$Target; Trigger = $Trigger; RequestedBy = [string]$RequestedBy; RequestedUtc = $RequestedUtc
-                       SlotUtc = $SlotUtc; Note = $Note; State = 'Queued'; FlowRunId = ''; Outcome = '' }
+                       SlotUtc = $SlotUtc; Note = $Note; State = 'Queued'; FlowRunId = ''; Outcome = ''; Execution = ([string]$Execution).Trim() }
 }
 
 function Get-SIPipelineRequestKey {
@@ -1072,13 +1075,13 @@ function ConvertFrom-SIPipelineRequestRow {
     $t = { param($v) if ($null -eq $v -or "$v" -eq '') { $null } elseif ($v -is [datetime]) { $v.ToUniversalTime() } else { [datetime]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } }
     [pscustomobject]@{ Id = [long](& $g 'Id' 0); Scope = [string](& $g 'Scope' 'pipeline'); Target = [string](& $g 'Target' ''); Trigger = [string](& $g 'Trg' (& $g 'Trigger' 'manual'))
                        RequestedBy = [string](& $g 'RequestedBy' ''); RequestedUtc = (& $t (& $g 'RequestedUtc' $null)); SlotUtc = (& $t (& $g 'SlotUtc' $null)); Note = [string](& $g 'Note' '')
-                       State = [string](& $g 'State' 'Queued'); FlowRunId = [string](& $g 'FlowRunId' ''); Outcome = [string](& $g 'Outcome' '') }
+                       State = [string](& $g 'State' 'Queued'); FlowRunId = [string](& $g 'FlowRunId' ''); Outcome = [string](& $g 'Outcome' ''); Execution = [string](& $g 'Execution' '') }
 }
 
 # ---- Pro: cfg.PipelineLock + cfg.PipelineQueue over the (sql, params, mode) -Invoke seam ----------------------------
 function Get-SIPipelineSqlText {
     <# The T-SQL of the Pro lock + queue (one place; the LocalSql test runs it against sql\si-pro-settings.sql). #>
-    param([Parameter(Mandatory)][ValidateSet('Acquire', 'Heartbeat', 'Release', 'Lock', 'ReleaseRun', 'Enqueue', 'Next', 'MarkRunning', 'MarkDone', 'Cancel', 'List')][string]$Name)
+    param([Parameter(Mandatory)][ValidateSet('Acquire', 'Heartbeat', 'Release', 'Lock', 'ReleaseRun', 'Enqueue', 'EnqueueExecution', 'Next', 'MarkRunning', 'MarkDone', 'Cancel', 'List')][string]$Name)
     switch ($Name) {
         'Acquire' { @'
 IF OBJECT_ID(N'cfg.PipelineLock') IS NULL BEGIN SELECT CAST(NULL AS nvarchar(128)) AS Holder, CAST(NULL AS nvarchar(200)) AS What, CAST(NULL AS datetime2) AS AcquiredUtc, CAST(NULL AS datetime2) AS HeartbeatUtc, CAST(NULL AS nvarchar(128)) AS PreviousHolder, -1 AS Mine; RETURN; END
@@ -1112,6 +1115,36 @@ BEGIN
 END
 INSERT cfg.PipelineQueue (PipelineId, Scope, Target, Trg, RequestedBy, SlotUtc, Note) VALUES (N'daily', @Scope, @Target, @Trg, @RequestedBy, @SlotUtc, @Note);
 SET @id = CAST(SCOPE_IDENTITY() AS bigint);
+COMMIT;
+SELECT @id AS Id, N'Queued' AS Outcome;
+'@ }
+        # 3.1.109 (live 2026-12-20): a Run now that names the job execution asking for it (@Execution). A row of that execution in
+        # ANY state (Queued, Running, Done, Cancelled) = this execution asked already -- a retried replica: SameExecution, no
+        # row. 'Enqueue' above stays as it is: the updater and the summary rebuild send it with their own parameters. The
+        # column is read through sp_executesql, so a database without it still compiles and queues as before.
+        'EnqueueExecution' { @'
+IF OBJECT_ID(N'cfg.PipelineQueue') IS NULL BEGIN SELECT CAST(0 AS bigint) AS Id, N'Missing' AS Outcome; RETURN; END
+SET XACT_ABORT ON;
+BEGIN TRAN;
+DECLARE @hasExec bit = CASE WHEN COL_LENGTH(N'cfg.PipelineQueue', N'Execution') IS NULL THEN 0 ELSE 1 END;
+DECLARE @same bigint = NULL, @sameState nvarchar(16) = NULL;
+IF @hasExec = 1 AND LEN(ISNULL(@Execution, N'')) > 0
+    EXEC sys.sp_executesql N'SELECT TOP (1) @s = Id, @st = State FROM cfg.PipelineQueue WITH (UPDLOCK, HOLDLOCK) WHERE PipelineId = N''daily'' AND Execution = @e ORDER BY Id;',
+         N'@e nvarchar(128), @s bigint OUTPUT, @st nvarchar(16) OUTPUT', @e = @Execution, @s = @same OUTPUT, @st = @sameState OUTPUT;
+IF @same IS NOT NULL BEGIN COMMIT; SELECT @same AS Id, N'SameExecution' AS Outcome, @sameState AS State; RETURN; END
+DECLARE @id bigint = (SELECT TOP (1) Id FROM cfg.PipelineQueue WITH (UPDLOCK, HOLDLOCK) WHERE PipelineId = N'daily' AND Scope = @Scope AND Target = @Target AND State = N'Queued' ORDER BY Id);
+IF @id IS NOT NULL
+BEGIN
+    UPDATE cfg.PipelineQueue SET SlotUtc = COALESCE(SlotUtc, @SlotUtc), Note = CASE WHEN Note IS NULL OR Note = N'' THEN @Note ELSE Note END WHERE Id = @id;
+    -- the waiting row that serves this execution's request names it (when it names none yet): a retry of it is SameExecution
+    IF @hasExec = 1 AND LEN(ISNULL(@Execution, N'')) > 0
+        EXEC sys.sp_executesql N'UPDATE cfg.PipelineQueue SET Execution = @e WHERE Id = @i AND Execution IS NULL;', N'@e nvarchar(128), @i bigint', @e = @Execution, @i = @id;
+    COMMIT; SELECT @id AS Id, N'Deduplicated' AS Outcome; RETURN;
+END
+INSERT cfg.PipelineQueue (PipelineId, Scope, Target, Trg, RequestedBy, SlotUtc, Note) VALUES (N'daily', @Scope, @Target, @Trg, @RequestedBy, @SlotUtc, @Note);
+SET @id = CAST(SCOPE_IDENTITY() AS bigint);
+IF @hasExec = 1 AND LEN(ISNULL(@Execution, N'')) > 0
+    EXEC sys.sp_executesql N'UPDATE cfg.PipelineQueue SET Execution = @e WHERE Id = @i;', N'@e nvarchar(128), @i bigint', @e = @Execution, @i = @id;
 COMMIT;
 SELECT @id AS Id, N'Queued' AS Outcome;
 '@ }
@@ -1259,10 +1292,16 @@ function New-SIPipelineSqlControl {
         Enqueue = {
             param($Request)
             $nul = { param($v) if ($null -eq $v) { [DBNull]::Value } else { $v } }
-            $r = @(& $this.Invoke (Get-SIPipelineSqlText 'Enqueue') @{ Scope = [string]$Request.Scope; Target = [string]$Request.Target; Trg = [string]$Request.Trigger
-                                                                        RequestedBy = [string]$Request.RequestedBy; SlotUtc = (& $nul $Request.SlotUtc); Note = [string]$Request.Note } 'reader' | ConvertTo-SIJobFlowSqlRows)
+            $p = @{ Scope = [string]$Request.Scope; Target = [string]$Request.Target; Trg = [string]$Request.Trigger
+                    RequestedBy = [string]$Request.RequestedBy; SlotUtc = (& $nul $Request.SlotUtc); Note = [string]$Request.Note }
+            # 3.1.109: a request that names its job execution goes through EnqueueExecution (one start, one run); else as before
+            $ex = if ($Request.PSObject.Properties['Execution']) { ([string]$Request.Execution).Trim() } else { '' }
+            $name = 'Enqueue'
+            if ($ex) { $name = 'EnqueueExecution'; $p['Execution'] = $ex }
+            $r = @(& $this.Invoke (Get-SIPipelineSqlText $name) $p 'reader' | ConvertTo-SIJobFlowSqlRows)
             if (-not $r.Count) { return [pscustomobject]@{ Id = 0; Outcome = 'Missing' } }
-            [pscustomobject]@{ Id = [long]$r[0].Id; Outcome = [string]$r[0].Outcome }
+            $st = ''; if ($r[0].PSObject.Properties['State'] -and -not ($r[0].State -is [DBNull])) { $st = [string]$r[0].State }
+            [pscustomobject]@{ Id = [long]$r[0].Id; Outcome = [string]$r[0].Outcome; State = $st }
         }
         NextQueued = { $r = @(& $this.Invoke (Get-SIPipelineSqlText 'Next') @{} 'reader' | ConvertTo-SIJobFlowSqlRows); if ($r.Count) { ConvertFrom-SIPipelineRequestRow $r[0] } else { $null } }
         MarkRunning = { param($Id, $FlowRunId, $Holder) $r = @(& $this.Invoke (Get-SIPipelineSqlText 'MarkRunning') @{ Id = [long]$Id; FlowRunId = [string]$FlowRunId; Holder = [string]$Holder } 'reader' | ConvertTo-SIJobFlowSqlRows); ($r.Count -and [int]$r[0].Taken -gt 0) }
@@ -1350,6 +1389,8 @@ function New-SIPipelineDocControl {
                 $iso = { param($v) if ($null -eq $v) { $null } else { ([datetime]$v).ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture) } }
                 $rows = @($keep | ForEach-Object { [ordered]@{ Id = [long]$_.Id; Scope = $_.Scope; Target = $_.Target; Trg = $_.Trigger; RequestedBy = $_.RequestedBy; RequestedUtc = (& $iso $_.RequestedUtc)
                                                                SlotUtc = (& $iso $_.SlotUtc); Note = $_.Note; State = $_.State; FlowRunId = $_.FlowRunId; Outcome = $_.Outcome } })
+                # 3.1.109: the job execution that asked, kept on its row (written only when there is one: a VM's rows stay as they were)
+                for ($ri = 0; $ri -lt $rows.Count; $ri++) { $kx = $keep[$ri]; if ($kx.PSObject.Properties['Execution'] -and [string]$kx.Execution) { $rows[$ri]['Execution'] = [string]$kx.Execution } }
                 $this.Docs.Write('pipeline-queue.json', (ConvertTo-SIPipelineJsonArray -Items $rows))
                 $out
             } finally { $this.Docs.Delete('pipeline-queue.mutex') }
@@ -1359,16 +1400,24 @@ function New-SIPipelineDocControl {
             if (-not $Request.RequestedUtc) { $Request.RequestedUtc = ([datetime](& $this.Now)).ToUniversalTime() }
             $this.WithQueue({
                 param($items, $req)
+                # 3.1.109: this job execution asked already (a row of it in ANY state) -- a retried replica: nothing is queued
+                $ex = if ($req.PSObject.Properties['Execution']) { ([string]$req.Execution).Trim() } else { '' }
+                if ($ex) {
+                    $mine = @($items | Where-Object { $_.PSObject.Properties['Execution'] -and [string]$_.Execution -ceq $ex } | Sort-Object { [long]$_.Id })
+                    if ($mine.Count) { return [pscustomobject]@{ Id = [long]$mine[0].Id; Outcome = 'SameExecution'; State = [string]$mine[0].State } }
+                }
                 $key = Get-SIPipelineRequestKey $req
                 $same = @($items | Where-Object { $_.State -eq 'Queued' -and (Get-SIPipelineRequestKey $_) -eq $key })
                 if ($same.Count) {
                     if (-not $same[0].SlotUtc -and $req.SlotUtc) { $same[0].SlotUtc = $req.SlotUtc }
                     if (-not $same[0].Note -and $req.Note) { $same[0].Note = $req.Note }
+                    # the waiting row that serves this execution's request names it (when it names none yet): a retry is SameExecution
+                    if ($ex -and -not [string]$same[0].Execution) { $same[0].Execution = $ex }
                     return [pscustomobject]@{ Id = [long]$same[0].Id; Outcome = 'Deduplicated' }
                 }
                 $max = 0; foreach ($x in $items) { if ([long]$x.Id -gt $max) { $max = [long]$x.Id } }
                 $n = ConvertFrom-SIPipelineRequestRow ([pscustomobject]@{ Id = $max + 1; Scope = $req.Scope; Target = $req.Target; Trg = $req.Trigger; RequestedBy = $req.RequestedBy
-                                                                          RequestedUtc = $req.RequestedUtc; SlotUtc = $req.SlotUtc; Note = $req.Note; State = 'Queued' })
+                                                                          RequestedUtc = $req.RequestedUtc; SlotUtc = $req.SlotUtc; Note = $req.Note; State = 'Queued'; Execution = $ex })
                 $items.Add($n)
                 [pscustomobject]@{ Id = [long]$n.Id; Outcome = 'Queued' }
             }, $Request)
@@ -1892,6 +1941,16 @@ function Invoke-SIPipelineDrain {
         $why = Test-SIPipelineRequest -Request $Request -Definition $Definition
         if ($why) { throw $why }
         $q = $Control.Enqueue($Request)
+    }
+    # 3.1.109 (live 2026-12-20, the gap after the lock is released): this job execution asked already -- its row is there in
+    # some state (queued, running, done, cancelled). A retried replica of it queues nothing again: an unfinished run is
+    # resumed and a finished one's request closed below, and nothing new starts for it.
+    if ($Request -and [string]$q.Outcome -eq 'SameExecution') {
+        $qs = if ($q.PSObject.Properties['State'] -and [string]$q.State) { (', {0}' -f ([string]$q.State).ToLowerInvariant()) } else { '' }
+        & $Log 'INFO' ('{0}: not queued again -- this execution already asked for it (request {1}{2}); an unfinished run is resumed, a finished one is closed' -f (Get-SIPipelineRequestText $Request), [long]$q.Id, $qs)
+        $Request = $null
+    }
+    if ($Request) {
         $Request.Id = [long]$q.Id
         $queued.Add($Request)
         $said = switch ($q.Outcome) {
@@ -2114,7 +2173,13 @@ function Invoke-SIPipelineDrain {
             if ($r) { $runs.Add($r) }
             if ($r -and [string]$r.Outcome -eq 'Busy') {
                 # an unfinished run still beats (a runner that stopped minutes ago): the request goes back to wait
-                if ($req.Id) { $Control.MarkDone($req.Id, 'Requeued'); $back = $req; $back.Id = 0; $null = $Control.Enqueue($back) }
+                # 3.1.109: the copy that goes back names no execution -- the original row keeps it (a retry is still caught), and
+                # the copy is never answered SameExecution by its own original (that would lose the request)
+                if ($req.Id) {
+                    $Control.MarkDone($req.Id, 'Requeued'); $back = $req; $back.Id = 0
+                    if ($back.PSObject.Properties['Execution']) { $back.Execution = '' }
+                    $null = $Control.Enqueue($back)
+                }
                 $outcome = 'Blocked'; break
             }
             if ($req.Id) { $Control.MarkDone($req.Id, $(if ($r) { [string]$r.State } else { 'Unknown' })) }

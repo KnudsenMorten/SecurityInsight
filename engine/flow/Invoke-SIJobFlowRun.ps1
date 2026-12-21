@@ -280,10 +280,13 @@ if ($pipeDefinition.PSObject.Properties['Migrated'] -and $pipeDefinition.Migrate
 # ---- what was asked (a Run now) ----
 $pipeRequest = $null
 $who = if ($RequestedBy) { $RequestedBy } elseif ($HostKind -eq 'Vm') { [Environment]::UserName } else { '' }
-if ($Step) { $pipeRequest = New-SIPipelineRequest -Scope step -Target $Step -Trigger 'manual' -RequestedBy $who }
-elseif ($Stage) { $pipeRequest = New-SIPipelineRequest -Scope stage -Target $Stage.ToLowerInvariant() -Trigger 'manual' -RequestedBy $who }
-elseif ($FromStep) { $pipeRequest = New-SIPipelineRequest -Scope from-step -Target $FromStep -Trigger 'manual' -RequestedBy $who }
-elseif ($Force) { $pipeRequest = New-SIPipelineRequest -Scope pipeline -Trigger $(if ($Trigger -eq 'schedule') { 'manual' } else { $Trigger }) -RequestedBy $who }
+# 3.1.109 (live 2026-12-20): the request names the job execution that asks -- a retried replica of it (the platform replaced
+# the pod) finds that execution's row and queues nothing again (Enqueue: SameExecution). A VM has no execution name: as before.
+$pipeExecution = [string]$env:CONTAINER_APP_JOB_EXECUTION_NAME
+if ($Step) { $pipeRequest = New-SIPipelineRequest -Scope step -Target $Step -Trigger 'manual' -RequestedBy $who -Execution $pipeExecution }
+elseif ($Stage) { $pipeRequest = New-SIPipelineRequest -Scope stage -Target $Stage.ToLowerInvariant() -Trigger 'manual' -RequestedBy $who -Execution $pipeExecution }
+elseif ($FromStep) { $pipeRequest = New-SIPipelineRequest -Scope from-step -Target $FromStep -Trigger 'manual' -RequestedBy $who -Execution $pipeExecution }
+elseif ($Force) { $pipeRequest = New-SIPipelineRequest -Scope pipeline -Trigger $(if ($Trigger -eq 'schedule') { 'manual' } else { $Trigger }) -RequestedBy $who -Execution $pipeExecution }
 # ---- ONE TRUSTED RUN (owner 2026-10-19: "we need the views to use last know good run"): the web app shows ONE published
 # run, and it moves only here -- since 3.1.88 (#1650, owner 2026-12-09 "a") as soon as the data sync step of a whole-pipeline
 # run succeeds and every earlier step succeeded (the step hook below; the daily mail and the verification no longer hold it

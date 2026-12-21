@@ -8,10 +8,16 @@
       * THE JOURNAL: the shared helper's journal (engine/_shared/vendor/support-query, Get-SupportQueryJournalSql) deployed
         VERBATIM with the two schema names sisupportread / cfg -- the two append-only ledger tables in cfg, the procedure
         sisupportread.usp_SupportQueryJournal and the customer-facing audit view sisupportread.SupportQueryAuditVisible.
-      * THE TEN VIEWS of sisupportread (Get-SISupportReadViews): each reads ONE base schema's TABLES only (no view, function or
+      * THE TWELVE VIEWS of sisupportread (Get-SISupportReadViews): each reads ONE base schema's TABLES only (no view, function or
         synonym), explicit columns, no JSON / free-text / person column, CIs of the non-identity classes only (device,
         cloud_resource, public_ip; point (a): device and asset names stay), the last-N limit inside the view.
-      * THE RIGHTS, exactly the approved list: SELECT on the ten views (by object), EXECUTE on the journal procedure, VIEW
+        ONE EXCEPTION, by decision (#1749 a review, coordinator 2026-12-20, AUTO-DECIDE-1): finding_endpoint_pair reads
+        sidata.Finding, which carries no CI class, and keeps the KPI statement's REPORT-NAME filter (Device_ / Endpoint_; its
+        rows without an asset key stay as '(none)'). What keeps an identity out is a GUARD TEST
+        (tests/pester/SIv3-SupportReadSql.Tests.ps1): every Device_ / Endpoint_ report of the shipped Risk Analysis catalogue is
+        about devices only in data-model/report-scope.locked.json and carries no user or person column -- a planted
+        identity report named Device_X turns it red.
+      * THE RIGHTS, exactly the approved list: SELECT on the twelve views (by object), EXECUTE on the journal procedure, VIEW
         DEFINITION on the database; DENY SELECT / INSERT / UPDATE / DELETE / EXECUTE / ALTER / REFERENCES / TAKE OWNERSHIP on
         SI's own schemas (sidata, cfg, vuln, cmdbsync, snowstage, si). No role, no other grant.
       * THE READ-BACK: the helper's Test-SupportQueryOwnership (exact text, ledger shape, owners, no function / synonym, no
@@ -43,7 +49,7 @@ function Get-SISupportReadNames {
 
 function Get-SISupportReadViews {
     <#
-        PURE. THE TEN VIEWS of sisupportread (the nine support views + the job's own install values), in order: @{ Name; Sources (the base tables it reads, schema.table); Text (the
+        PURE. THE TWELVE VIEWS of sisupportread (the nine support views, the two of #1749 (3.1.109: finding_endpoint_pair, collection_detailed) + the job's own install values), in order: @{ Name; Sources (the base tables it reads, schema.table); Text (the
         exact CREATE OR ALTER VIEW batch -- its SHA-256 by Get-SupportQueryViewHash is the viewSha256 in the signed pack) }.
         Non-identity CIs only; no JSON, free text or person column; the last-N limit inside each view.
         THE CAPS: a view caps its rows PER KEY (per name, per CI, per CVE, per feed); WHICH key a request reads is enforced by
@@ -213,6 +219,67 @@ WHERE x.rn <= 500;
 
     # the export view: the same columns and rules as vuln_bycve, only the row limit differs (the helper caps an export)
     & $add 'vuln_bycve_export' @('sidata.CiFindingStatePub', 'sidata.CiPub') ($cveSelect.TrimEnd() + ';')
+
+    # 3.1.109 (#1749 a, framework PRIVATE-SUPPORT-READ-1 v5): ENDPOINT FINDINGS PER ASSET BETWEEN TWO COLLECTIONS -- the ticket
+    # question that needed a raw statement (the 3.1.108 KPI read). Per pair of COMPLETE Detailed collections (never one still
+    # loading; both among the newest 100): per asset (AssetKey, '(none)' when a row has none) the Device_ / Endpoint_ findings
+    # and the Critical ones (SI's own Severity 'Critical') in A and in B, their differences, and ONE total row per pair (rowKind
+    # 'total', always changed = 1 so a changed-only read keeps it). The pair is chosen by the pack's two bound times; the view's
+    # window is PARTITIONED BY those two columns so the filter reaches the pair before the findings are read. Last-N inside the
+    # view: the total row + 500 assets per pair, changed first, biggest change first.
+    & $add 'finding_endpoint_pair' @('sidata.Collection', 'sidata.Finding') @"
+SELECT x.rowKind, x.collectionTimeA, x.collectionTimeB, x.runIdA, x.runIdB, x.assetKey, x.assetName, x.findingsA, x.findingsB,
+  x.findingsDiff, x.findingsChange, x.criticalA, x.criticalB, x.criticalDiff, x.changed
+FROM (
+  SELECT g.rowKind, p.collectionTimeA, p.collectionTimeB, p.runIdA, p.runIdB, g.assetKey, g.assetName, g.findingsA, g.findingsB,
+    g.findingsB - g.findingsA AS findingsDiff, ABS(g.findingsB - g.findingsA) AS findingsChange, g.criticalA, g.criticalB,
+    g.criticalB - g.criticalA AS criticalDiff,
+    CONVERT(bit, CASE WHEN g.rowKind = N'total' OR g.findingsA <> g.findingsB OR g.criticalA <> g.criticalB THEN 1 ELSE 0 END) AS changed,
+    ROW_NUMBER() OVER (PARTITION BY p.collectionTimeA, p.collectionTimeB
+      ORDER BY CASE WHEN g.rowKind = N'total' THEN 0 ELSE 1 END, CASE WHEN g.findingsA <> g.findingsB OR g.criticalA <> g.criticalB THEN 0 ELSE 1 END,
+        ABS(g.findingsB - g.findingsA) DESC, g.assetKey) AS rn
+  FROM (
+    SELECT ca.CollectionId AS idA, cb.CollectionId AS idB, ca.CollectionTime AS collectionTimeA, cb.CollectionTime AS collectionTimeB,
+      ca.RunId AS runIdA, cb.RunId AS runIdB
+    FROM sidata.Collection AS ca
+    CROSS JOIN sidata.Collection AS cb
+    WHERE ca.Kind = N'Detailed' AND ca.Status = N'Complete' AND cb.Kind = N'Detailed' AND cb.Status = N'Complete'
+      AND ca.CollectionId IN (SELECT TOP (100) na.CollectionId FROM sidata.Collection AS na WHERE na.Kind = N'Detailed' AND na.Status = N'Complete' ORDER BY na.CollectionTime DESC)
+      AND cb.CollectionId IN (SELECT TOP (100) nb.CollectionId FROM sidata.Collection AS nb WHERE nb.Kind = N'Detailed' AND nb.Status = N'Complete' ORDER BY nb.CollectionTime DESC)
+  ) AS p
+  CROSS APPLY (
+    SELECT CASE WHEN GROUPING(k.assetKey) = 1 THEN N'total' ELSE N'asset' END AS rowKind,
+      CASE WHEN GROUPING(k.assetKey) = 1 THEN NULL ELSE k.assetKey END AS assetKey,
+      CASE WHEN GROUPING(k.assetKey) = 1 THEN NULL ELSE COALESCE(MAX(k.nameA), MAX(k.nameB)) END AS assetName,
+      ISNULL(SUM(k.inA), 0) AS findingsA, ISNULL(SUM(k.inB), 0) AS findingsB,
+      ISNULL(SUM(k.critA), 0) AS criticalA, ISNULL(SUM(k.critB), 0) AS criticalB
+    FROM (
+      SELECT ISNULL(f.AssetKey, N'(none)') AS assetKey,
+        CASE WHEN f.CollectionId = p.idA THEN f.AssetName END AS nameA, CASE WHEN f.CollectionId = p.idB THEN f.AssetName END AS nameB,
+        CASE WHEN f.CollectionId = p.idA THEN 1 ELSE 0 END AS inA, CASE WHEN f.CollectionId = p.idB THEN 1 ELSE 0 END AS inB,
+        CASE WHEN f.CollectionId = p.idA AND f.Severity = N'Critical' THEN 1 ELSE 0 END AS critA,
+        CASE WHEN f.CollectionId = p.idB AND f.Severity = N'Critical' THEN 1 ELSE 0 END AS critB
+      FROM sidata.Finding AS f
+      WHERE f.CollectionId IN (p.idA, p.idB) AND (f.ReportName LIKE N'Device[_]%' OR f.ReportName LIKE N'Endpoint[_]%')
+    ) AS k
+    GROUP BY GROUPING SETS ((k.assetKey), ())
+  ) AS g
+) AS x
+WHERE x.rn <= 501;
+"@
+
+    # 3.1.109 (#1749 a): the collections themselves -- how support finds the two times finding.endpointPair takes. The newest 60,
+    # every kind and state (a collection still loading shows as such); metadata only.
+    & $add 'collection_detailed' @('sidata.Collection') @"
+SELECT x.collectionTime, x.kind, x.runId, x.loadedRows, x.status, x.loadedAt, x.solutionVersion
+FROM (
+  SELECT c.CollectionTime AS collectionTime, c.Kind AS kind, c.RunId AS runId, c.[Rows] AS loadedRows, c.Status AS status,
+    c.LoadedAt AS loadedAt, c.SolutionVersion AS solutionVersion,
+    ROW_NUMBER() OVER (ORDER BY c.CollectionTime DESC, c.CollectionId DESC) AS rn
+  FROM sidata.Collection AS c
+) AS x
+WHERE x.rn <= 60;
+"@
 
     # framework PRIVATE-SUPPORT-READ-1 point 10 (Invardia 2026-12-10): THE JOB'S OWN INSTALL VALUES, from stored state the ENGINE
     # CANNOT WRITE -- never from the job's environment (a start override or a jobs/write principal could set that), never from
@@ -422,7 +489,7 @@ function New-SISupportReadRecordValue {
 function Invoke-SIDbInitSupportRead {
     <#
         THE JOB'S SIDE (caj-si-dbinit, as the SQL admin group): in -Database, the read identity's user (-ClientId), the helper's
-        journal (verbatim), the ten views (each only when every base table it reads is there -- else left out, said, the next
+        journal (verbatim), the twelve views (each only when every base table it reads is there -- else left out, said, the next
         update tries again), the rights, then the read-back. -Sql: the job's seam { param($Database, $Query, $Params, $Mode) }.
         Needs the vendored helper loaded (PowerShell 7.2+). Returns @{ State (ok | partial | failed); Views (made); Lines; Why }.
         NEVER throws; changes nothing but the read schema, the two journal tables, the reader's user and its rights.

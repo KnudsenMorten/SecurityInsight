@@ -1,5 +1,19 @@
 # What's new in SecurityInsight
 
+## 3.1.109 · 2026-12-21 · Feature update
+
+Invardia support can compare two collections for you, and a run started once is run once.
+
+### New features
+
+- **Invardia support can compare two collections** - With your consent, Invardia support can compare two collections per device: the number of findings and of Critical findings, and how they changed. It is read only, and every support read is shown in the app.
+
+### Fixes
+
+- **A run started once is run once** - When Azure moves a run to another machine in its last seconds, the moved start finds its own request and does not queue the run again.
+- **Support requests are read as sent** - A request on the support queue in any other form is refused and never answered.
+- **Smaller fixes and changes** - Every update checks that Invardia support can put a support request on your queue when you allowed support access, and warns when it cannot; the update never fails on it. The speed tests measure with the statistics an installation has.
+
 ## 3.1.108 · 2026-12-20 · Fix-only
 
 One start, one run.

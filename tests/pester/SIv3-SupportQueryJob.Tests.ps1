@@ -195,13 +195,49 @@ Describe 'one execution' {
         $r.Posted.Refused | Should -Be 'keyId'; $r.Posted.Trusted | Should -BeFalse
         $r.Code | Should -Be 0
     }
-    It 'with the support-request key: another install''s request is refused scope (before any database call), also as base64' {
+    It 'with the support-request key: another install''s request is refused scope (before any database call)' {
         $script:keyMode.Shipped = $false
         try {
             $other = New-Request -Env @{ installId = 'ffffffff-0000-0000-0000-00000000000f' }
             $r = Invoke-Run -Text $other.Text
             $r.Posted.Refused | Should -Be 'scope'; $r.Posted.Trusted | Should -BeFalse; $r.Posted.RequestId | Should -Be $other.Id
-            (Invoke-Run -Text ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($other.Text)))).Posted.Refused | Should -Be 'scope'
+        } finally { $script:keyMode.Shipped = $true }
+    }
+    It '#1752 (framework v4/v5 Verify (j)): the SAME request base64-wrapped is refused keyId, untrusted -- the job decodes no base64 layer' {
+        $script:keyMode.Shipped = $false
+        try {
+            $other = New-Request -Env @{ installId = 'ffffffff-0000-0000-0000-00000000000f' }
+            $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($other.Text))
+            ConvertFrom-SISupportQueryMessageText -Text $b64 | Should -BeExactly $b64 -Because 'the text is handed on as it is'
+            $r = Invoke-Run -Text $b64
+            $r.Posted.Refused | Should -Be 'keyId' -Because 'not JSON: no key id is read'
+            $r.Posted.Trusted | Should -BeFalse
+            # the plain request of THIS install, wrapped, is refused the same way (never answered)
+            $own = New-Request
+            (Invoke-Run -Text ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($own.Text)))).Posted.Refused | Should -Be 'keyId'
+        } finally { $script:keyMode.Shipped = $true }
+    }
+    It '#1752: Invardia''s real queue message (its JSON, XML-escaped by the Storage REST call) arrives byte for byte through Receive-SIQueueMessage and verifies' {
+        # Receive-SIQueueMessage itself (engine/_shared/SI-AzRest.ps1), taken by its AST; the storage call stubbed in THIS scope
+        $az = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:Root 'engine\_shared\SI-AzRest.ps1'), [ref]$null, [ref]$null)
+        $fn = $az.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Receive-SIQueueMessage' }, $true)
+        $fn | Should -Not -BeNullOrEmpty
+        . ([scriptblock]::Create($fn.Extent.Text))
+        $script:keyMode.Shipped = $false
+        try {
+            $other = New-Request -Env @{ installId = 'ffffffff-0000-0000-0000-00000000000f' }
+            $o = $other.Text | ConvertFrom-Json
+            # exactly as Invoke-InvardiaSupportQuery's ConvertTo-InvardiaSupportQueryMessage builds it (Invardia tools/ops, 2026-12-20)
+            $text = ConvertTo-Json -Compress -InputObject ([ordered]@{ envelopeB64 = "$($o.envelopeB64)"; signature = "$($o.signature)"; keyId = "$($o.keyId)" })
+            # what Get Messages answers: the stored text, XML-escaped again in the list
+            $script:QueueAnswer = '<?xml version="1.0" encoding="utf-8"?><QueueMessagesList><QueueMessage><MessageId>m1</MessageId><InsertionTime>Sun, 20 Dec 2026 10:00:00 GMT</InsertionTime><ExpirationTime>Sun, 20 Dec 2026 10:15:00 GMT</ExpirationTime><PopReceipt>p1</PopReceipt><TimeNextVisible>Sun, 20 Dec 2026 10:16:00 GMT</TimeNextVisible><DequeueCount>1</DequeueCount><MessageText>' + [Security.SecurityElement]::Escape($text) + '</MessageText></QueueMessage></QueueMessagesList>'
+            function Get-SIStorageUri { param($Account, $Service, $Path, $Query) "https://$Account.$Service.core.windows.net/$Path`?$Query" }
+            function Invoke-SIStorageRequest { param($Method, $Uri, $Headers, $What) [pscustomobject]@{ Content = $script:QueueAnswer } }
+            $m = Receive-SIQueueMessage -Account 'stsitest01' -Queue 'si-support-query' -VisibilityTimeoutSeconds 960
+            $m.MessageText | Should -BeExactly $text
+            ConvertFrom-SISupportQueryMessageText -Text $m.MessageText | Should -BeExactly $text
+            # through the real helper: it verifies as far as the scope check (another install's id)
+            (Invoke-Run -Text $m.MessageText).Posted.Refused | Should -Be 'scope'
         } finally { $script:keyMode.Shipped = $true }
     }
     It 'a failed post is said without the token, exit 1; a configuration that is wrong starts nothing' {

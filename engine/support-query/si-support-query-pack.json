@@ -1,7 +1,7 @@
 {
   "schema": "invardia.support-query-pack/1",
   "product": "si",
-  "packVersion": "2",
+  "packVersion": "3",
   "viewSchema": "sisupportread",
   "queries": [
     {
@@ -86,6 +86,24 @@
       "params": { "cve": { "type": "string", "required": true, "minLength": 13, "maxLength": 32, "pattern": "CVE-\\d{4}-\\d{4,}" } },
       "where": [ { "column": "findingKey", "op": "=", "param": "cve" } ],
       "orderBy": [ { "column": "ciId" } ]
+    },
+    {
+      "name": "finding.endpointPair",
+      "view": "finding_endpoint_pair",
+      "viewSha256": "703d45df1223f52631f14668a0c472868a7660ebeb82ebe1be479dfd6e3f6bec",
+      "consent": "troubleshoot",
+      "columns": ["rowKind", "collectionTimeA", "collectionTimeB", "runIdA", "runIdB", "assetKey", "assetName", "findingsA", "findingsB", "findingsDiff", "findingsChange", "criticalA", "criticalB", "criticalDiff", "changed"],
+      "params": { "collectionTimeA": { "type": "datetime", "required": true }, "collectionTimeB": { "type": "datetime", "required": true }, "changedOnly": { "type": "bool" } },
+      "where": [ { "column": "collectionTimeA", "op": "=", "param": "collectionTimeA" }, { "column": "collectionTimeB", "op": "=", "param": "collectionTimeB" }, { "column": "changed", "op": ">=", "param": "changedOnly" } ],
+      "orderBy": [ { "column": "rowKind", "desc": true }, { "column": "changed", "desc": true }, { "column": "findingsChange", "desc": true }, { "column": "assetKey" } ]
+    },
+    {
+      "name": "collection.list",
+      "view": "collection_detailed",
+      "viewSha256": "ce6f0fff8000cd99290c2cea188a2c201956be8a22e9bf6b80ac0fa002716f6e",
+      "consent": "metadata",
+      "columns": ["collectionTime", "kind", "runId", "loadedRows", "status", "loadedAt", "solutionVersion"],
+      "orderBy": [ { "column": "collectionTime", "desc": true } ]
     },
     {
       "name": "install.current",

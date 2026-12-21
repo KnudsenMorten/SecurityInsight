@@ -1,6 +1,6 @@
 #Requires -Version 7.2
 <#
-    #1637 (framework PRIVATE-SUPPORT-READ-1 v2) -- caj-si-support-query, WHAT ONE EXECUTION DOES. The job is started by its own
+    #1637 (framework PRIVATE-SUPPORT-READ-1 v2; v5 since 3.1.109, #1752: the message text is the request as it is) -- caj-si-support-query, WHAT ONE EXECUTION DOES. The job is started by its own
     queue si-support-query (the Invardia Support app may only put a message there); it runs as its own identity
     id-si-support-read and nothing else:
       1. opens the database as the read identity and reads ITS OWN INSTALL VALUES from the install's stored state -- the view
@@ -95,17 +95,14 @@ function Read-SISupportQueryInstall {
 }
 
 function ConvertFrom-SISupportQueryMessageText {
-    <# PURE. A queue message's text -> the request text the helper reads: the JSON as it is, or base64 of it (a queue client
-       may encode it); anything else is handed on unchanged (the helper refuses it). Cut to the queue's 64 KB. #>
+    <# PURE. A queue message's text -> the request text the helper reads, AS IT IS (framework PRIVATE-SUPPORT-READ-1 v4/v5
+       point 1, the wire format: the MessageText IS the JSON { envelopeB64, signature, keyId }; the Storage REST API's XML
+       escaping is already undone by Receive-SIQueueMessage's XML parse). #1752: NO base64 layer is decoded -- a base64-wrapped
+       body reaches the helper unchanged and is refused keyId (not JSON: no key id is read). Cut to the queue's 64 KB. #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
     $t = "$Text".Trim()
     $max = (Get-SISupportQueryJobConst).MaxMessageChars
     if ($t.Length -gt $max) { $t = $t.Substring(0, $max) }
-    if ($t.StartsWith('{')) { return $t }
-    try {
-        $d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($t)).Trim()
-        if ($d.StartsWith('{')) { return $d }
-    } catch { }
     $t
 }
 

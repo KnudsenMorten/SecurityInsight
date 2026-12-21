@@ -259,6 +259,50 @@ END
 '@
 }
 
+function Get-SISupportQuerySenderSql {
+    <# PURE. #1749 (b): the updater's check of the Support app's send right on si-support-query, in cfg.InstallState
+       'SupportQuerySender' -- written by the updater only (the engine is refused every change of it: cfg.TR_InstallState_UpdaterRows),
+       read by the heartbeat (si-upd-0827). -Read: one row, Value ('' when none or not the updater's). Default: the upsert (@Value). #>
+    param([switch]$Read)
+    if ($Read) { return "SELECT CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'SupportQuerySender' AND UpdatedBy = N'caj-si-updater'), N'') END AS Value;" }
+    @'
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'SupportQuerySender')
+        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = N'SupportQuerySender';
+    ELSE
+        INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'SupportQuerySender', @Value, NULL, N'caj-si-updater');
+END
+'@
+}
+
+function Get-SISupportQuerySenderRecord {
+    <# PURE. #1749 (b): the record of this run's check -> @{ state; level; checkedUtc; sinceUtc } (sinceUtc only while it is
+       MISSING: kept from the earlier record when that one was missing too), or $null = NOTHING is written (the state is not known
+       this run: no-app / unknown -- unknown never overwrites known). -Sender: the converge's Sender; -Previous: the record there
+       (JSON text, '' = none). #>
+    param($Sender, [AllowEmptyString()][string]$Previous = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $st = if ($Sender) { [string]$Sender.State } else { '' }
+    $lv = if ($Sender) { [string]$Sender.Level } else { '' }
+    # #1749 (b) review (MAIL-TRUE-BEFORE-SENT-1 / TRANSIENT-RETRY-1): error (a read that failed) and pending (given, not read back
+    # yet) are NOT KNOWN -- nothing is written, the stored record (also a "present") stays as it is. ONLY a read answer that the
+    # right is not there and was refused is MISSING (si-upd-0827); no-principal / app-mismatch are recorded as what they are.
+    if (-not $st -or $st -in 'unknown', 'no-app', 'error', 'pending') { return $null }
+    $missing = @('refused')
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $now = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', $inv)
+    if ($st -notin $missing) { return [ordered]@{ state = $st; level = $lv; checkedUtc = $now } }
+    # the same record shape as si-upd-0820's (Invoke-SIUpdaterSupportQueryRegisterStep): state, code, sinceUtc, checkedUtc
+    $since = $now
+    $p = $null; try { if ("$Previous".Trim()) { $p = $Previous | ConvertFrom-Json -ErrorAction Stop } } catch { $p = $null }
+    if ($p -and "$($p.state)" -in $missing -and $p.PSObject.Properties['sinceUtc'] -and "$($p.sinceUtc)".Trim()) {
+        # PowerShell 7's ConvertFrom-Json reads the ISO time as a date already: written back in the same ISO form
+        $ps = $p.sinceUtc
+        $since = if ($ps -is [datetime]) { $(if ($ps.Kind -eq 'Unspecified') { [datetime]::SpecifyKind($ps, 'Utc') } else { $ps.ToUniversalTime() }).ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) } else { "$ps".Trim() }
+    }
+    [ordered]@{ state = $st; code = 'si-upd-0827'; level = $lv; sinceUtc = $since; checkedUtc = $now }
+}
+
 function Get-SISupportQueryTriggerConfig {
     <# PURE. The job's eventTriggerConfig: one execution at a time, the azure-queue rule on si-support-query, as the read identity. #>
     param([Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$IdentityId)
@@ -596,8 +640,11 @@ function Invoke-SISupportQueryConverge {
     $lines = New-Object System.Collections.Generic.List[object]
     $drift = New-Object System.Collections.Generic.List[string]
     $say = { param($lv, $t) $lines.Add([pscustomobject]@{ Level = $lv; Text = $t }) }
-    $res = [ordered]@{ Identity = $null; Soft = $false; Compared = $false; LastName = $LastExecutionName; LastUtc = $LastExecutionUtc }
-    $done = { param($st) [pscustomobject]@{ State = $st; Identity = $res.Identity; Drift = $drift.ToArray(); Compared = [bool]$res.Compared; LastExecutionName = [string]$res.LastName; LastExecutionUtc = [string]$res.LastUtc; Lines = $lines.ToArray() } }
+    $res = [ordered]@{ Identity = $null; Soft = $false; Compared = $false; LastName = $LastExecutionName; LastUtc = $LastExecutionUtc; Sender = 'unknown' }
+    # Sender (#1749 b): the Support app's send right on the queue this run -- present | granted | pending | refused | error |
+    # no-principal | app-mismatch | no-app | not-wanted (level none) | unknown (level not known, or not reached this run); Level: the level used
+    $done = { param($st) [pscustomobject]@{ State = $st; Identity = $res.Identity; Drift = $drift.ToArray(); Compared = [bool]$res.Compared; LastExecutionName = [string]$res.LastName; LastExecutionUtc = [string]$res.LastUtc; Lines = $lines.ToArray()
+                                            Sender = [pscustomobject]@{ State = [string]$res.Sender; Level = "$Level".Trim().ToLowerInvariant() } } }
     $fail = { param($why) & $say 'warn' ('support query: {0} -- the next update tries again' -f $why); & $done 'failed' }
     $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
     $readBack = { param($path) for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) { $x = $null; try { $x = & $Arm 'GET' $path $null } catch { $x = $null }; if ($x) { return $x }; if ($i -lt $Tries) { & $Sleep $WaitSeconds } }; $null }
@@ -605,10 +652,14 @@ function Invoke-SISupportQueryConverge {
     # (the updater's condition does not cover it yet) is SOFT: one clear line, the rest goes on.
     $ensureRole = {
         param([string]$scope, [string]$principal, [string]$roleId, [string]$what)
+        # #1749 (b) review: "refused" only after the assignments were READ (the answer: not there) and the grant was then refused;
+        # a read that failed (a transient 5xx, or a 403 on the read itself) is "error" -- not known, never "missing"
+        $listed = $false
         try {
             $name = Get-SISupportQueryAssignmentName -Scope $scope -PrincipalId $principal -RoleId $roleId
             $aPath = '{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version={2}' -f $scope, $name, $c.AuthApi
             $list = & $Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&$filter={2}' -f $scope, $c.AuthApi, [uri]::EscapeDataString("principalId eq '$principal'")) $null
+            $listed = $true
             $have = @(@(Get-SISupportQueryProp $list @('value')) | Where-Object { $_ -and ([string](Get-SISupportQueryProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $roleId) -and ([string](Get-SISupportQueryProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $scope.TrimEnd('/') })
             if ($have.Count) { return 'present' }
             $roleDef = '/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/{1}' -f $SubscriptionId, $roleId
@@ -620,10 +671,12 @@ function Invoke-SISupportQueryConverge {
         } catch {
             $res.Soft = $true
             $m = "$($_.Exception.Message)" -replace '\s+', ' '
-            if ($m -match '(?i)AuthorizationFailed|403|does not have authorization|condition') {
+            if ($listed -and $m -match '(?i)AuthorizationFailed|403|does not have authorization|condition') {
                 & $say 'warn' ('support query: {0} -- NOT given: the updater''s role-assignment condition does not cover it yet (Invardia gives that once through the Support app with this release). The job is still made and refuses every request until then.' -f $what)
-            } else { & $say 'warn' ('support query: {0} -- NOT given ({1}); the next update tries again' -f $what, (& $safe $_)) }
-            'refused'
+                return 'refused'
+            }
+            & $say 'warn' ('support query: {0} -- NOT given ({1}); the next update tries again' -f $what, (& $safe $_))
+            'error'
         }
     }
     # the Sender assignment SI made for one principal: removed (only that stable name, only on the queue), read back
@@ -676,15 +729,18 @@ function Invoke-SISupportQueryConverge {
         $lv = "$Level".Trim().ToLowerInvariant()
         $known = "$InvardiaSupportAppId".Trim().ToLowerInvariant(); $rec = "$RecordedSupportAppId".Trim().ToLowerInvariant()
         $sp = "$SupportPrincipalId".Trim().ToLowerInvariant(); $recSp = "$RecordedSupportPrincipalId".Trim().ToLowerInvariant()
+        # #1749 (b) (framework PRIVATE-SUPPORT-READ-1 v5 point 1): the outcome is REPORTED (the result's Sender; the updater records
+        # it and the heartbeat raises si-upd-0827) -- from the same reads, no extra call, no new grant
         if ($lv -eq 'none') {
             # REMOVAL never needs the pin: SI's own stable-named assignment of the known app AND of the recorded app
             foreach ($x in @(@($sp, $recSp) | Where-Object { $_ } | Select-Object -Unique)) { & $removeSender $qScope $x }
+            $res.Sender = 'not-wanted'
         } elseif ($lv -in $c.SenderLevels) {
             # a GRANT is pinned to the app Invardia names this run
-            if (-not $known) { & $say 'info' 'support query: Invardia named no Support app in its answer this run -- no right is given on the queue' }
-            elseif ($rec -and $rec -ne $known) { & $say 'warn' ('support query: the Support app recorded at this install ({0}) is not the one Invardia names ({1}) -- NO right is given on the queue; Invardia support checks the recorded app' -f $rec, $known); $res.Soft = $true }
-            elseif (-not $sp) { & $say 'info' ('support query: Invardia''s Support app {0} has no service principal in this tenant (or it could not be read) -- treated as no Support app; nothing is given' -f $known) }
-            else { $null = & $ensureRole $qScope $sp $c.Roles.Sender ('the Invardia Support app holds "Storage Queue Data Message Sender" on the queue {0} only (support level {1})' -f $c.Queue, $lv) }
+            if (-not $known) { & $say 'info' 'support query: Invardia named no Support app in its answer this run -- no right is given on the queue'; $res.Sender = 'no-app' }
+            elseif ($rec -and $rec -ne $known) { & $say 'warn' ('support query: the Support app recorded at this install ({0}) is not the one Invardia names ({1}) -- NO right is given on the queue; Invardia support checks the recorded app' -f $rec, $known); $res.Soft = $true; $res.Sender = 'app-mismatch' }
+            elseif (-not $sp) { & $say 'info' ('support query: Invardia''s Support app {0} has no service principal in this tenant (or it could not be read) -- treated as no Support app; nothing is given' -f $known); $res.Sender = 'no-principal' }
+            else { $res.Sender = [string](& $ensureRole $qScope $sp $c.Roles.Sender ('the Invardia Support app holds "Storage Queue Data Message Sender" on the queue {0} only (support level {1})' -f $c.Queue, $lv)) }
         }
 
         # ---- 5. the job: compare what is there and every execution since the last check (READ ONLY, also when the job is not

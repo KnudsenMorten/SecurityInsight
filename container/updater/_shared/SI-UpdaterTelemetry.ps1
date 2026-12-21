@@ -122,7 +122,7 @@ function Get-SIUpdaterFailures {
 }
 
 # a record of these is never why an update failed: a check of something beside the roll, or work an earlier release left pending
-$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817', 'si-upd-0821', 'si-upd-0822', 'si-upd-0823', 'si-upd-0824', 'si-upd-0825'); Steps = @('updater-wake', 'build-pool') }
+$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817', 'si-upd-0821', 'si-upd-0822', 'si-upd-0823', 'si-upd-0824', 'si-upd-0825', 'si-upd-0827'); Steps = @('updater-wake', 'build-pool') }
 # the steps of the roll itself (its database, templates, build, roll and restore)
 $script:SIUpdaterRollSteps = @('database', 'templates', 'build', 'roll', 'restore')
 

@@ -1005,6 +1005,22 @@ function Invoke-SIUpdaterSupportQueryStep {
         }
         $r = Invoke-SISupportQueryConverge @a
         foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l.Level -eq 'warn') { 'WARNING: ' + $l.Text } else { $l.Text }) }
+        # #1749 (b): the Support app's send right on si-support-query, CHECKED at every run -- recorded in cfg.InstallState
+        # 'SupportQuerySender' (updater-only; the heartbeat raises si-upd-0827 from it) and, while it is missing at a level that
+        # allows a read, said in this run's own report as a WARNING (si-upd-0827 is in the warning list: never a failed update).
+        # Not known this run (no Invardia answer, no level) = nothing written: unknown never overwrites known.
+        if ($r.PSObject.Properties['Sender'] -and (Get-Command -Name Get-SISupportQuerySenderRecord -ErrorAction SilentlyContinue)) {
+            try {
+                $prevSender = ''; try { $prevSender = [string](@(& $Store.Invoke (Get-SISupportQuerySenderSql -Read) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0].Value) } catch { $prevSender = '' }
+                $srec = Get-SISupportQuerySenderRecord -Sender $r.Sender -Previous $prevSender
+                if ($srec) {
+                    $null = & $Store.Invoke (Get-SISupportQuerySenderSql) @{ Value = (ConvertTo-Json -Compress -InputObject $srec) } 'nonquery'
+                    if ($srec.Contains('sinceUtc') -and $srec.level -in 'read', 'troubleshoot', 'setup') {
+                        Add-SIUpdaterFailureIf 'post-roll' ('the Invardia Support app does not hold its send right on the queue si-support-query ({0}) although the support level {1} allows a read' -f $srec.state, $srec.level) 'si-upd-0827'
+                    }
+                }
+            } catch { Write-UpdLog ('WARNING: support query: the check of the Support app''s send right could not be recorded ({0}) -- the next update records it' -f $_.Exception.GetType().Name) }
+        }
         # THE CHECK -- only when it RAN ("same" is never written from a compare that did not run); in this run's own report too
         if (@($r.Drift).Count) {
             $what = (@($r.Drift) -join '; '); if ($what.Length -gt 300) { $what = $what.Substring(0, 297) + '...' }

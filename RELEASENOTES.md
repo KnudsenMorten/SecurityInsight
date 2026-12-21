@@ -13,6 +13,25 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.109 — One start, one run, to the very end
+
+### Fixes
+- **fix: a run that was started once is run once, also when Azure moves it to another machine in its last seconds.** Every
+  start now remembers which start asked for it; a moved start that finds its own request closes it and does not queue it again.
+- **fix: a support request is read exactly as Invardia sends it.** The support read takes the request on its queue as it
+  is; a request in any other form is refused and never answered.
+
+### Changed
+- **Invardia support can compare the endpoint findings of two collections.** With your consent, support can read
+  per device the findings and the Critical findings in two collections, how they changed, and a total. It can also read the
+  list of collections to choose them from. This is read only, and you see every support read in the app.
+- **SecurityInsight checks at every update that Invardia support can put a support request on your install's queue**
+  when you allowed support access, and reports it as a warning when it cannot. The update itself never fails on it.
+- **The heartbeat tells Invardia which requests wait in the run queue:** what each one runs, when it was asked for, and
+  who asked as a kind (a person, Invardia support, an update or the schedule), never a person's name.
+- **The web app's speed tests now measure with the database statistics an installation has**: they refresh statistics
+  the same way the product does after a run, never by hand.
+
 ## v3.1.108 — One start, one run
 
 ### Fixes

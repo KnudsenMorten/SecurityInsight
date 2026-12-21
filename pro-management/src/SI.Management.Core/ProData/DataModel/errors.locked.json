@@ -1585,6 +1585,31 @@
     "since": null
   },
   {
+    "code": "si-upd-0827",
+    "title": "Support cannot put a support request on the install's queue: the Invardia Support app's send right is missing",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "You allowed Invardia support to read support information from this install, but the Invardia Support app does not yet hold its right to put a support request on this install's support queue (si-support-query), so a support read cannot start. SecurityInsight's next update gives that right; nothing is needed from you unless support asks.",
+    "internalNote": "#1749 (3.1.109, framework PRIVATE-SUPPORT-READ-1 v5 point 1 / Verify (j)): the updater's support-query step (setup/_shared/SI-SupportQuerySetup.ps1 Invoke-SISupportQueryConverge step 4) gives the Support app 'Storage Queue Data Message Sender' on the queue si-support-query from the read level up and records the outcome in cfg.InstallState 'SupportQuerySender' ({ state, level, checkedUtc, sinceUtc }). Raised by the heartbeat (engine/_shared/SI-HeartbeatFields.ps1) when the recorded level is read / troubleshoot / setup and the state is refused (the updater READ the queue's assignments, the right was not there, and the grant was refused; a read that failed or a grant not read back yet is not known and keeps the earlier record), checked within 3 days; since = sinceUtc (the first run it was missing). A warning only: never the cause of a failed update, no ticket.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the update log lines that start with 'support query:'. Refused: the updater's role-assignment right at the install does not cover the send right yet -- give it once through the Support app as for the other update rights, and the next update grants it. No service principal: the Invardia Support app is not consented in the customer's tenant. A different recorded app: check the app the install records against Invardia's."
+      }
+    ],
+    "lesson": "A right the customer consented to must be checked at every install, not only granted.",
+    "since": "3.1.109"
+  },
+  {
     "code": "si-perm-1001",
     "title": "SecurityInsight's identity is missing a Microsoft Graph permission",
     "causeClass": "permission",

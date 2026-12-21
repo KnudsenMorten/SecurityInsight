@@ -2,9 +2,9 @@
 <#
     #1637 (framework PRIVATE-SUPPORT-READ-1 v2; owner decisions 15f4b90b + 48ae1150) -- THE DATABASE SIDE OF THE SUPPORT READ
     (setup\_shared\SI-SupportReadSql.ps1, run by caj-si-dbinit):
-      * the ten views (the nine support views + the job's own install values, framework point 10): one base schema's tables each, explicit columns, no JSON / free-text / person column, non-identity CIs
+      * the twelve views (the nine support views, the two of #1749 (3.1.109) + the job's own install values, framework point 10): one base schema's tables each, explicit columns, no JSON / free-text / person column, non-identity CIs
         only, the last-N limit inside the view; the signed pack names exactly these views with their SHA-256;
-      * the rights: exactly SELECT on the ten views, EXECUTE on the journal procedure, VIEW DEFINITION; DENY on SI's schemas;
+      * the rights: exactly SELECT on the twelve views, EXECUTE on the journal procedure, VIEW DEFINITION; DENY on SI's schemas;
         nothing else -- and the read-back refuses anything more;
       * the job's step (Invoke-SIDbInitSupportRead) in order, a view whose base table is missing left out (partial), never a
         throw; the database setup job's input and its step outside the verdict;
@@ -43,9 +43,9 @@ BeforeAll {
     }
 }
 
-Describe 'the ten views of sisupportread' {
-    It 'are the nine the owner approved and the install view, in the read schema, each one CREATE OR ALTER VIEW batch' {
-        @($script:Views | ForEach-Object Name) | Should -Be @('asset_byname', 'asset_sourcecounts', 'vuln_byasset', 'vuln_bycve', 'collection_lastruns', 'datahealth_current', 'run_last', 'finding_byasset', 'vuln_bycve_export', 'v_support_query_install')
+Describe 'the twelve views of sisupportread' {
+    It 'are the nine the owner approved, the two of #1749 (3.1.109) and the install view, in the read schema, each one CREATE OR ALTER VIEW batch' {
+        @($script:Views | ForEach-Object Name) | Should -Be @('asset_byname', 'asset_sourcecounts', 'vuln_byasset', 'vuln_bycve', 'collection_lastruns', 'datahealth_current', 'run_last', 'finding_byasset', 'vuln_bycve_export', 'finding_endpoint_pair', 'collection_detailed', 'v_support_query_install')
         foreach ($v in $script:Views) { $v.Text | Should -Match ('\ACREATE OR ALTER VIEW \[sisupportread\]\.\[{0}\]\nAS\n' -f $v.Name) -Because $v.Name }
     }
     It 'read ONE base schema''s TABLES only (each named in Sources), never a view, function or another schema' {
@@ -73,7 +73,7 @@ Describe 'the ten views of sisupportread' {
         ($script:Views | Where-Object Name -eq 'asset_byname').Text | Should -Match "l\.RecordType IN \(N'device', N'azure_resource', N'child_resource', N'cmdb_ci', N'public_ip'\)" -Because 'a link to an identity record is never shown'
     }
     It 'carry their last-N limit inside the view (point 3 f); only the export view has none' {
-        $want = @{ asset_byname = 50; asset_sourcecounts = 200; vuln_byasset = 500; vuln_bycve = 200; collection_lastruns = 200; datahealth_current = 200; run_last = 500; finding_byasset = 500 }
+        $want = @{ asset_byname = 50; asset_sourcecounts = 200; vuln_byasset = 500; vuln_bycve = 200; collection_lastruns = 200; datahealth_current = 200; run_last = 500; finding_byasset = 500; finding_endpoint_pair = 501; collection_detailed = 60 }
         foreach ($k in $want.Keys) { ($script:Views | Where-Object Name -eq $k).Text | Should -Match ('rn <= {0}\b' -f $want[$k]) -Because $k }
         ($script:Views | Where-Object Name -eq 'vuln_bycve_export').Text | Should -Not -Match 'rn <='
         ($script:Views | Where-Object Name -eq 'run_last').Text | Should -Match 'TOP \(10\)' -Because 'the newest 10 runs'
@@ -87,11 +87,60 @@ Describe 'the ten views of sisupportread' {
             foreach ($c in @($q.columns | Where-Object { $_ })) { $cols | Should -Contain $c -Because "$($q.name): $c" }
             foreach ($w in @($q.where | Where-Object { $_ })) { $cols | Should -Contain $w.column -Because "$($q.name) filters on $($w.column)" }
         }
-        @($script:Pack.queries | ForEach-Object name) | Should -Be @('asset.byName', 'asset.sourceCounts', 'vuln.byAsset', 'vuln.byCve', 'collection.lastRuns', 'datahealth.current', 'run.last', 'finding.byAsset', 'vuln.byCveExport', 'install.current')
+        @($script:Pack.queries | ForEach-Object name) | Should -Be @('asset.byName', 'asset.sourceCounts', 'vuln.byAsset', 'vuln.byCve', 'collection.lastRuns', 'datahealth.current', 'run.last', 'finding.byAsset', 'vuln.byCveExport', 'finding.endpointPair', 'collection.list', 'install.current')
         @($script:Pack.queries | Where-Object { $_.export -eq $true } | ForEach-Object view) | Should -Be @('vuln_bycve_export')
     }
 }
 
+Describe '#1749 a review (coordinator 2026-12-20, AUTO-DECIDE-1): finding_endpoint_pair keeps its report-name filter; a GUARD proves no Device_ / Endpoint_ report is about an identity or carries a person column' {
+    BeforeAll {
+        . (Join-Path $script:Root 'engine\_shared\SI-Yaml.ps1')
+        # the two machine-readable places that say what a report is about: the report-scope catalogue (each report's subjects,
+        # each subject's class -- what the engine's scope preamble reads) and the Risk Analysis report catalogue (each report's
+        # output columns -- what the data sync loads)
+        $script:ScopeCat = Get-Content -LiteralPath (Join-Path $script:Root 'data-model\report-scope.locked.json') -Raw | ConvertFrom-Json
+        $script:RaCat = ConvertFrom-SIYaml -Path (Join-Path $script:Root 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml')
+        $script:PersonColumn = '(?i)user|upn|principal|e-?mail|displayname|person|owner|manager|account|logon|phone|givenname|surname|employee'
+        function script:Get-EndpointPairReportProblems($Scope, $Ra) {
+            $out = New-Object System.Collections.Generic.List[string]
+            $subjects = @{}; foreach ($p in $Scope.subjects.PSObject.Properties) { $subjects[$p.Name] = $p.Value }
+            $byId = @{}; foreach ($r in @($Scope.reports)) { $byId[[string]$r.id] = $r }
+            $names = @(@($Ra['Reports']) | ForEach-Object { [string]$_['ReportName'] } | Where-Object { $_ -match '^(Device|Endpoint)_' })
+            if (-not $names.Count) { $out.Add('no Device_ / Endpoint_ report in the Risk Analysis catalogue (the guard would prove nothing)') }
+            foreach ($n in $names) {
+                $sr = $byId[$n]
+                if (-not $sr) { $out.Add("$n is not in the report-scope catalogue: what it is about is not known"); continue }
+                foreach ($s in @($sr.subjects)) {
+                    $d = $subjects[[string]$s]
+                    if (-not $d) { $out.Add("$n names the unknown subject $s"); continue }
+                    if ($d.PSObject.Properties['class'] -and [string]$d.class -eq 'identity') { $out.Add("$n is about an identity ($s)") }
+                }
+                $rep = @(@($Ra['Reports']) | Where-Object { [string]$_['ReportName'] -eq $n })[0]
+                foreach ($c in @($rep['OutputPropertyOrder'])) { if ([string]$c -match $script:PersonColumn) { $out.Add("$n carries the person column $c") } }
+            }
+            $out.ToArray()
+        }
+    }
+    It 'the view filters findings by the report names Device_ / Endpoint_ only -- the prefixes this guard covers' {
+        $v = ($script:Views | Where-Object Name -eq 'finding_endpoint_pair').Text
+        @([regex]::Matches($v, "ReportName LIKE N'([A-Za-z]+)\[_\]%'") | ForEach-Object { $_.Groups[1].Value }) | Should -Be @('Device', 'Endpoint')
+    }
+    It 'the shipped catalogues: every Device_ / Endpoint_ report is about devices only and carries no user or person column' {
+        @(Get-EndpointPairReportProblems $script:ScopeCat $script:RaCat) | Should -BeNullOrEmpty
+        @(@($script:RaCat['Reports']) | Where-Object { [string]$_['ReportName'] -match '^(Device|Endpoint)_' }).Count | Should -BeGreaterThan 0
+    }
+    It 'COUNTER-PROOF: a planted identity report named Device_X turns it red -- by its subject, by a person column, or by not being in the scope catalogue' {
+        $scope = $script:ScopeCat | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+        $scope.reports = @(@($scope.reports) + [pscustomobject]@{ id = 'Device_X'; subjects = @('identity-user') })
+        $ra = @{ Reports = @(@($script:RaCat['Reports']) + @{ ReportName = 'Device_X'; OutputPropertyOrder = @('AssetName', 'SecuritySeverity') }) }
+        @(Get-EndpointPairReportProblems $scope $ra) | Should -Contain 'Device_X is about an identity (identity-user)'
+        $scope2 = $script:ScopeCat | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+        $scope2.reports = @(@($scope2.reports) + [pscustomobject]@{ id = 'Device_X'; subjects = @('device') })
+        $ra2 = @{ Reports = @(@($script:RaCat['Reports']) + @{ ReportName = 'Device_X'; OutputPropertyOrder = @('AssetName', 'UserPrincipalName') }) }
+        @(Get-EndpointPairReportProblems $scope2 $ra2) | Should -Contain 'Device_X carries the person column UserPrincipalName'
+        @(Get-EndpointPairReportProblems $script:ScopeCat $ra2) | Should -Contain 'Device_X is not in the report-scope catalogue: what it is about is not known'
+    }
+}
 Describe 'the rights: exactly the approved list' {
     It 'grants SELECT per view, EXECUTE on the journal procedure, VIEW DEFINITION, and DENYs SI''s schemas -- no other statement' {
         $g = Get-SISupportReadGrantSql -Views @('asset_byname', 'run_last')
@@ -175,7 +224,7 @@ Describe 'the database setup job''s step' {
         $db = New-FakeDb
         $r = Invoke-SIDbInitSupportRead -Sql $db.Seam -Database 'sqldb-si-pro' -ClientId $script:Cid -EngineClientId $script:EngCid
         $r.State | Should -Be 'ok' -Because ($r.Lines -join ' | ')
-        $r.Views | Should -Be 10
+        $r.Views | Should -Be 12 -Because '#1749 a (3.1.109): finding_endpoint_pair and collection_detailed joined the ten'
         $sent = @($db.Sent)
         $iUser = [array]::IndexOf($sent, ("SET LOCK_TIMEOUT 30000;`n" + (Get-SISupportReadUserSql -ClientId $script:Cid)))
         $batches = @(Split-SISupportReadBatches -Script (Get-SupportQueryJournalSql -Product 'si' -BaseSchema 'cfg' -ReaderPrincipal 'id-si-support-read'))
@@ -190,7 +239,7 @@ Describe 'the database setup job''s step' {
         $db = New-FakeDb -MissingTables @('sidata.CollectionLeftOut')
         $r = Invoke-SIDbInitSupportRead -Sql $db.Seam -Database 'sqldb-si-pro' -ClientId $script:Cid -EngineClientId $script:EngCid
         $r.State | Should -Be 'partial'
-        $r.Views | Should -Be 9
+        $r.Views | Should -Be 11
         @($r.Lines) -join "`n" | Should -Match 'collection_lastruns is left out for now'
         @($db.Sent) | Should -Not -Contain ($script:Views | Where-Object Name -eq 'collection_lastruns').Text
         @($db.Sent | Where-Object { $_ -match 'collection_lastruns\] TO' }).Count | Should -Be 0
@@ -379,9 +428,9 @@ Describe 'on real SQL: the deploy, then the read identity' {
     It 'the runner''s SQL Server takes ledger tables (2022 or later)' -Skip:(-not $script:HasSql) {
         $script:Ver | Should -BeGreaterOrEqual 16 -Because 'append-only ledger tables need SQL Server 2022 -- else the proof runs on the test VM'
     }
-    It 'the whole deploy on SI''s own schema reads back ok: ten views, exactly the approved rights' -Skip:(-not $script:HasSql) {
+    It 'the whole deploy on SI''s own schema reads back ok: twelve views, exactly the approved rights' -Skip:(-not $script:HasSql) {
         $script:First.State | Should -Be 'ok' -Because ($script:First.Lines -join ' | ')
-        $script:First.Views | Should -Be 10
+        $script:First.Views | Should -Be 12
     }
     It 'AS THE READ IDENTITY: the helper''s job-start re-check passes and every pack view hashes to its viewSha256' -Skip:(-not $script:HasSql) {
         $c = [System.Data.SqlClient.SqlConnection]::new("Server=$($env:SI_TEST_LOCALSQL);Database=$($script:DbName);User ID=id-si-support-read;Password=$($script:Pw);TrustServerCertificate=True;Pooling=false")
@@ -399,6 +448,141 @@ Describe 'on real SQL: the deploy, then the read identity' {
         { Invoke-On $script:DbName "INSERT cfg.SupportQueryNonce (Nonce, RequestId) VALUES ('00000000000000000000000000000000', NEWID())" 'id-si-support-read' $script:Pw } | Should -Throw '*denied*'
         { Invoke-On $script:DbName 'SELECT TOP (1) * FROM [sisupportread].[SupportQueryAuditVisible]' 'id-si-support-read' $script:Pw -Rows } | Should -Throw '*denied*'
         { Invoke-On $script:DbName 'CREATE VIEW sisupportread.x AS SELECT 1 AS a' 'id-si-support-read' $script:Pw } | Should -Throw
+    }
+    It 'ON REAL SQL (#1749 a): finding.endpointPair answers what the 3.1.108 KPI statement answered -- the same assets and numbers, a total row, complete collections only, capped, and the pair filtered before the findings are read' -Skip:(-not $script:HasSql) {
+        # the fixture: two complete Detailed collections with drops, a rise, a Critical-only change, an unchanged asset, a row
+        # without an asset key, a non-endpoint report, an asset only in B; one collection still loading; a pair with 600 changed
+        # assets; and a large complete collection that must never be read for the small pair
+        Invoke-On $script:DbName @"
+SET NOCOUNT ON;
+INSERT sidata.Collection (CollectionTime, Kind, RunId, [Rows], Status) VALUES
+ ('2026-12-18T06:00:00.123', N'Detailed', N'run-a', 0, N'Complete'), ('2026-12-19T06:00:00.000', N'Detailed', N'run-b', 0, N'Complete'),
+ ('2026-12-19T12:00:00.000', N'Detailed', N'run-c', 0, N'Loading'),  ('2026-12-17T06:00:00.000', N'Detailed', N'run-d', 0, N'Complete'),
+ ('2026-12-17T12:00:00.000', N'Detailed', N'run-e', 0, N'Complete'), ('2026-12-16T06:00:00.000', N'Detailed', N'run-big', 0, N'Complete'),
+ ('2026-12-19T06:00:00.000', N'Summary', N'run-b', 0, N'Complete');
+DECLARE @a int = (SELECT CollectionId FROM sidata.Collection WHERE Kind = N'Detailed' AND RunId = N'run-a');
+DECLARE @b int = (SELECT CollectionId FROM sidata.Collection WHERE Kind = N'Detailed' AND RunId = N'run-b');
+DECLARE @c int = (SELECT CollectionId FROM sidata.Collection WHERE RunId = N'run-c');
+DECLARE @d int = (SELECT CollectionId FROM sidata.Collection WHERE RunId = N'run-d');
+DECLARE @e int = (SELECT CollectionId FROM sidata.Collection WHERE RunId = N'run-e');
+DECLARE @g int = (SELECT CollectionId FROM sidata.Collection WHERE RunId = N'run-big');
+INSERT sidata.Finding (CollectionId, AssetKey, AssetName, ReportName, Severity)
+SELECT v.c, v.k, v.n, v.r, v.s FROM (VALUES
+ (@a, N'k-drop', N'pc-drop', N'Device_Vuln', N'Critical'), (@a, N'k-drop', N'pc-drop', N'Device_Vuln', N'Critical'), (@a, N'k-drop', N'pc-drop', N'Endpoint_Cfg', N'High'),
+ (@a, N'k-drop', N'pc-drop', N'Endpoint_Cfg', N'High'), (@a, N'k-drop', N'pc-drop', N'Device_Vuln', N'Low'),
+ (@b, N'k-drop', N'pc-drop-new', N'Device_Vuln', N'High'),
+ (@a, N'k-rise', N'pc-rise', N'Device_Vuln', N'Low'),
+ (@b, N'k-rise', N'pc-rise', N'Device_Vuln', N'Critical'), (@b, N'k-rise', N'pc-rise', N'Device_Vuln', N'Low'), (@b, N'k-rise', N'pc-rise', N'Endpoint_Cfg', N'Low'), (@b, N'k-rise', N'pc-rise', N'Endpoint_Cfg', N'Low'),
+ (@a, N'k-crit', N'pc-crit', N'Device_Vuln', N'Critical'), (@a, N'k-crit', N'pc-crit', N'Device_Vuln', N'High'), (@a, N'k-crit', N'pc-crit', N'Device_Vuln', N'High'),
+ (@b, N'k-crit', N'pc-crit', N'Device_Vuln', N'Critical'), (@b, N'k-crit', N'pc-crit', N'Device_Vuln', N'Critical'), (@b, N'k-crit', N'pc-crit', N'Device_Vuln', N'High'),
+ (@a, N'k-same', N'pc-same', N'Device_Vuln', N'High'), (@a, N'k-same', N'pc-same', N'Device_Vuln', N'High'),
+ (@b, N'k-same', N'pc-same', N'Device_Vuln', N'High'), (@b, N'k-same', N'pc-same', N'Device_Vuln', N'High'),
+ (@a, NULL, NULL, N'Device_Vuln', N'Medium'),
+ (@a, N'k-drop', N'pc-drop', N'Identity_Risk', N'Critical'), (@a, N'k-drop', N'pc-drop', N'DeviceX', N'Critical'),
+ (@b, N'k-onlyb', N'pc-onlyb', N'Endpoint_Cfg', N'Critical'), (@b, N'k-onlyb', N'pc-onlyb', N'Endpoint_Cfg', N'Low'),
+ (@c, N'k-drop', N'pc-drop', N'Device_Vuln', N'Critical')
+) AS v(c, k, n, r, s);
+WITH n AS (SELECT TOP (600) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS i FROM sys.all_objects)
+INSERT sidata.Finding (CollectionId, AssetKey, AssetName, ReportName, Severity)
+SELECT @d, N'm-' + CONVERT(nvarchar(10), i), N'pc-m', N'Device_Vuln', N'High' FROM n
+UNION ALL SELECT @e, N'm-' + CONVERT(nvarchar(10), i), N'pc-m', N'Device_Vuln', N'High' FROM n
+UNION ALL SELECT @e, N'm-' + CONVERT(nvarchar(10), i), N'pc-m', N'Device_Vuln', N'Low' FROM n;
+WITH n AS (SELECT TOP (30000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS i FROM sys.all_objects AS x CROSS JOIN sys.all_objects AS y)
+INSERT sidata.Finding (CollectionId, AssetKey, AssetName, ReportName, Severity)
+SELECT @g, N'big-' + CONVERT(nvarchar(10), i % 3000), N'pc-big', N'Device_Vuln', N'High' FROM n;
+"@
+        # SQL-STATS point 3: the statistics come through the PRODUCT's refresh only (the way every measurement takes them), never
+        # by hand -- after the load, before the KPI read and the plan proof; a refresh that did not run fails the test
+        . (Join-Path $script:Root 'tests\scale\_SIScaleStatistics.ps1')
+        $stats = Invoke-SIScaleStatisticsRefresh -SIRoot $script:Root -ConnectionString "$($script:Base);Database=$($script:DbName)"
+        $stats.Ready | Should -BeTrue -Because 'the product''s statistics refresh must have run before anything is measured'
+        [int]$stats.Failed | Should -Be 0
+        $idRows = Invoke-On $script:DbName "SELECT RunId, CollectionId FROM sidata.Collection WHERE Kind = N'Detailed'" -Rows; $ids = @{}; foreach ($r in @($idRows)) { $ids[[string]$r.RunId] = [int]$r.CollectionId }
+        # THE KPI STATEMENT (.ops\kpi3108-sql-read.sql) as it ran at internal, only its two collection ids bound here
+        $kpi = [IO.File]::ReadAllText((Join-Path $script:Root 'tests\fixtures\support-query\kpi3108-sql-read.sql'))
+        $kpi = $kpi.Replace('IN (186, 187)', ('IN ({0}, {1})' -f $ids['run-a'], $ids['run-b'])).Replace('CollectionId = 186', ('CollectionId = {0}' -f $ids['run-a'])).Replace('CollectionId = 187', ('CollectionId = {0}' -f $ids['run-b']))
+        $wantRows = Invoke-On $script:DbName $kpi -Rows; $want = @($wantRows)
+        $want.Count | Should -Be 5 -Because 'k-drop, k-rise, k-crit, (none) and k-onlyb changed; k-same did not'
+        # THE PACK QUERY, built by the helper from the signed pack, run AS THE READ IDENTITY
+        $pk = $script:Pack
+        $q = Get-SupportQueryPackQuery -Pack $pk -Name 'finding.endpointPair'
+        $run = {
+            param([hashtable]$P)
+            $t = Test-SupportQueryParams -Query $q -Params $P
+            $t.Ok | Should -BeTrue -Because $t.Reason
+            $s = Get-SupportQuerySql -Pack $pk -Query $q -Bound $t.Bound -Top 501
+            $c = [System.Data.SqlClient.SqlConnection]::new("Server=$($env:SI_TEST_LOCALSQL);Database=$($script:DbName);User ID=id-si-support-read;Password=$($script:Pw);TrustServerCertificate=True;Pooling=false"); $c.Open()
+            try { $qr = Invoke-SupportQueryRows -Sql (New-SupportQuerySqlSession -Connection $c) -Kind 'Query' -Text $s.Text -Parameters $s.Parameters; , @($qr) } finally { $c.Dispose() }
+        }
+        $got = & $run @{ collectionTimeA = '2026-12-18T06:00:00.123Z'; collectionTimeB = '2026-12-19T06:00:00Z'; changedOnly = $true }
+        $got[0].rowKind | Should -Be 'total' -Because 'the total row comes first'
+        $assets = @($got | Where-Object rowKind -eq 'asset')
+        $assets.Count | Should -Be $want.Count
+        foreach ($w in $want) {
+            $g = @($assets | Where-Object assetKey -eq $w.AssetKey)
+            $g.Count | Should -Be 1 -Because $w.AssetKey
+            [string]$g[0].assetName | Should -Be ([string]$w.AssetName) -Because $w.AssetKey
+            foreach ($m in @(@('findingsA', 'N_A'), @('findingsB', 'N_B'), @('findingsDiff', 'N_Diff'), @('criticalA', 'Crit_A'), @('criticalB', 'Crit_B'))) { [long]$g[0].($m[0]) | Should -Be ([long]$w[$m[1]]) -Because "$($w.AssetKey) $($m[0])" }
+            [string]$g[0].runIdA | Should -Be 'run-a'; [string]$g[0].runIdB | Should -Be 'run-b'
+        }
+        # the total row: the sums over every endpoint asset of the pair (k-same included), not only the changed ones
+        [long]$got[0].findingsA | Should -Be 12; [long]$got[0].findingsB | Should -Be 12; [long]$got[0].criticalA | Should -Be 3; [long]$got[0].criticalB | Should -Be 4
+        [long]$got[0].findingsA | Should -Be ([long](@($want | ForEach-Object { $_['N_A'] } | Measure-Object -Sum).Sum) + 2) -Because 'the KPI''s changed assets + k-same (2)'
+        # without changedOnly every asset of the pair is there, the unchanged one too
+        $all = & $run @{ collectionTimeA = '2026-12-18T06:00:00.123Z'; collectionTimeB = '2026-12-19T06:00:00Z' }
+        @($all | Where-Object rowKind -eq 'asset').Count | Should -Be 6
+        @($all | Where-Object assetKey -eq 'k-same').Count | Should -Be 1
+        # a collection still loading is never read: no row at all (not even a total)
+        $loading = & $run @{ collectionTimeA = '2026-12-18T06:00:00.123Z'; collectionTimeB = '2026-12-19T12:00:00Z' }
+        @($loading).Count | Should -Be 0
+        # 600 changed assets: the view caps at the total + 500 (the helper's TOP 501 then says truncated)
+        $big = & $run @{ collectionTimeA = '2026-12-17T06:00:00Z'; collectionTimeB = '2026-12-17T12:00:00Z'; changedOnly = $true }
+        $big.Count | Should -Be 501; $big[0].rowKind | Should -Be 'total'; [long]$big[0].findingsB | Should -Be 1200
+        # THE PLAN OF THE SHIPPED QUERY: the helper's own text with its parameters BOUND exactly as the helper's seam binds them
+        # (DbType, Size; SqlClient sends it through sp_executesql) -- the pair is filtered BEFORE the findings are read: the
+        # findings read are at most the two collections' own rows (the other complete collections' 31,800 are never touched,
+        # as they would be if the bound times did not reach Finding before the window function: up to 100 x 100 pairs)
+        $s = Get-SupportQuerySql -Pack $pk -Query $q -Bound (Test-SupportQueryParams -Query $q -Params @{ collectionTimeA = '2026-12-18T06:00:00.123Z'; collectionTimeB = '2026-12-19T06:00:00Z'; changedOnly = $true }).Bound -Top 501
+        $pc = [System.Data.SqlClient.SqlConnection]::new("$($script:Base);Database=$($script:DbName)"); $pc.Open()
+        try {
+            $on = $pc.CreateCommand(); $on.CommandText = 'SET STATISTICS XML ON;'; [void]$on.ExecuteNonQuery()
+            $cmd = $pc.CreateCommand(); $cmd.CommandText = $s.Text; $cmd.CommandTimeout = 120
+            foreach ($p in @($s.Parameters)) {
+                $sp = $cmd.CreateParameter(); $sp.ParameterName = $p.Name; $sp.DbType = [System.Data.DbType]$p.DbType
+                if ($p.Size -gt 0) { $sp.Size = [int]$p.Size }
+                $sp.Value = $(if ($null -eq $p.Value) { [System.DBNull]::Value } else { $p.Value }); [void]$cmd.Parameters.Add($sp)
+            }
+            @($cmd.Parameters).Count | Should -BeGreaterOrEqual 4 -Because 'the times, the switch and the row cap are bound parameters, never text'
+            $rd = $cmd.ExecuteReader(); $planText = ''; $dataRows = 0
+            try {
+                do {
+                    $isPlan = $rd.FieldCount -eq 1 -and $rd.GetName(0) -like '*Showplan*'
+                    while ($rd.Read()) { if ($isPlan) { $planText = [string]$rd.GetValue(0) } else { $dataRows++ } }
+                } while ($rd.NextResult())
+            } finally { $rd.Close() }
+        } finally { $pc.Dispose() }
+        $dataRows | Should -Be 6 -Because 'the same answer as the read identity got: the total + 5 changed assets'
+        $planText | Should -Not -BeNullOrEmpty
+        $xml = [xml]$planText
+        $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable); $ns.AddNamespace('p', 'http://schemas.microsoft.com/sqlserver/2004/07/showplan')
+        $read = 0L
+        foreach ($op in @($xml.SelectNodes("//p:RelOp[./*/p:Object[@Table='[Finding]']]", $ns))) {
+            foreach ($th in @($op.SelectNodes('./p:RunTimeInformation/p:RunTimeCountersPerThread', $ns))) {
+                $read += [long]$(if ($th.GetAttribute('ActualRowsRead')) { $th.GetAttribute('ActualRowsRead') } else { $th.GetAttribute('ActualRows') })
+            }
+        }
+        $pairCount = Invoke-On $script:DbName ("SELECT COUNT_BIG(*) AS N FROM sidata.Finding WHERE CollectionId IN ({0}, {1})" -f $ids['run-a'], $ids['run-b']) -Rows; $pairRows = [long]@($pairCount)[0].N
+        $read | Should -BeGreaterThan 0
+        $read | Should -BeLessOrEqual $pairRows -Because "the findings read ($read) must be the pair's own rows ($pairRows), never the other collections' 31,800"
+    }
+    It 'ON REAL SQL (#1749 a): collection.list names the collections (the newest first, every kind and state) for the pair''s two times' -Skip:(-not $script:HasSql) {
+        $q = Get-SupportQueryPackQuery -Pack $script:Pack -Name 'collection.list'
+        $s = Get-SupportQuerySql -Pack $script:Pack -Query $q -Bound @() -Top 501
+        $c = [System.Data.SqlClient.SqlConnection]::new("Server=$($env:SI_TEST_LOCALSQL);Database=$($script:DbName);User ID=id-si-support-read;Password=$($script:Pw);TrustServerCertificate=True;Pooling=false"); $c.Open()
+        try { $qr = Invoke-SupportQueryRows -Sql (New-SupportQuerySqlSession -Connection $c) -Kind 'Query' -Text $s.Text -Parameters $s.Parameters; $rows = @($qr) } finally { $c.Dispose() }
+        $rows.Count | Should -BeGreaterOrEqual 7
+        @($rows | Where-Object { $_.runId -eq 'run-c' })[0].status | Should -Be 'Loading'
+        ([datetime]$rows[0].collectionTime) | Should -BeGreaterOrEqual ([datetime]$rows[-1].collectionTime)
     }
     It 'AS THE READ IDENTITY: the job reads its install values and consent from the install view (none before they are recorded)' -Skip:(-not $script:HasSql) {
         $open = { $c = [System.Data.SqlClient.SqlConnection]::new("Server=$($env:SI_TEST_LOCALSQL);Database=$($script:DbName);User ID=id-si-support-read;Password=$($script:Pw);TrustServerCertificate=True;Pooling=false"); $c.Open(); $c }

@@ -367,6 +367,25 @@ $script:SIHeartbeatFields = @{
     PipelineStalledField = 'stalledSteps'
     StalledStepFields    = @('step', 'sinceUtc', 'lastProgressUtc')
     MaxStalledSteps      = 12
+    # #1753 (framework HEARTBEAT-QUEUED-REQUESTS-1, a SOFT field; LIVE at Invardia 2026-12-20, invardia.com 1.0.2020 =
+    # HEARTBEAT-FIELDS v18): what waits in the run queue -- an optional key of Pipeline after stalledSteps and before
+    # housekeepingRowsLeft: 1..5 entries, oldest first, each exactly { kind, target, trigger, requester, queuedUtc }; left out
+    # (never []) when nothing waits, the queue is not read, or the switch is off. requester is a CLASS, never the stored text
+    # (a person's sign-in name never leaves the install). target: Invardia's own check, mirrored exactly (QueuedRequestTarget):
+    # letters, digits, spaces and . _ ( ) / : - only, 1-64 characters; null only for kind pipeline -- an entry outside it is
+    # dropped alone, never the field.
+    # >>> THE SWITCH: PipelineQueueRings -- every ring since 3.1.109 (Invardia: 'queuedRequests live'); per install 'off' still turns it off.
+    PipelineQueueField      = 'queuedRequests'
+    QueuedRequestTarget     = '^[A-Za-z0-9 ._()/:-]{1,64}$'
+    QueuedRequestFields     = @('kind', 'target', 'trigger', 'requester', 'queuedUtc')
+    QueuedRequestKinds      = @('pipeline', 'stage', 'step', 'from-step')
+    QueuedRequestTriggers   = @('manual', 'schedule', 'catch-up', 'interval')
+    QueuedRequestRequesters = @('person', 'support', 'update', 'schedule', 'unknown')
+    MaxQueuedRequests       = 5
+    # the waiting rows READ (oldest first): the invalid ones are dropped before the five are taken, so a few bad rows at the
+    # head of the queue never hide the good ones behind them
+    QueuedRequestsRead      = 50
+    PipelineQueueRings      = @(0, 1, 2, 3)
     Fields = @{
         # version (framework FLEET-STATUS-1, 2026-11-27): the SecurityInsight version the run shown STARTED on
         # (cfg.FlowRun.Version), null when not known -- Invardia's Pipeline is an open object, so it is safe on every ring
@@ -482,7 +501,7 @@ $script:SIHeartbeatFields = @{
     # the report families of each security domain (Attack_Paths_* reports cross domains -- they are Counts.attackPaths)
     DomainPrefixes   = [ordered]@{ endpoint = @('Device_', 'Endpoint_'); identity = @('Identity_'); azure = @('Azure_'); publicip = @('PublicIP_') }
     # the customer-action codes of data-model/errors.locked.json this file can raise
-    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; SupportQueryIdsMissing = 'si-upd-0820'; WakeRightsFinding = 'si-upd-0811'; WakeCheckNotDone = 'si-upd-0816'; WakeStartsOff = 'si-upd-0817'; EngineRgRightKept = 'si-upd-0821'; WakeJobChanged = 'si-upd-0812'; VaultForeignRoles = 'si-upd-0813'; PostRollDbInitPending = 'si-upd-0814'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
+    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; SupportQueryIdsMissing = 'si-upd-0820'; SupportQuerySenderMissing = 'si-upd-0827';WakeRightsFinding = 'si-upd-0811'; WakeCheckNotDone = 'si-upd-0816'; WakeStartsOff = 'si-upd-0817'; EngineRgRightKept = 'si-upd-0821'; WakeJobChanged = 'si-upd-0812'; VaultForeignRoles = 'si-upd-0813'; PostRollDbInitPending = 'si-upd-0814'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
                           AzurePermission = 'si-perm-1003'; ScoresPermission = 'si-perm-1004'; MailUnrestricted = 'si-mail-1101'; MailNotGranted = 'si-mail-1102'; MailNotVerified = 'si-mail-1103'
                           # #732: the pipeline runner (caj-si-flow) has no timer -- the pipeline never starts by itself
                           FlowRunnerNotScheduled = 'si-flow-1201'
@@ -775,6 +794,17 @@ function Resolve-SIUplinkPipelineStoppedSwitch {
     Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendPipelineStopped' -Value $Value -EnvValue ([string]$EnvValue) -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
 }
 
+function Resolve-SIUplinkPipelineQueueSwitch {
+    <# PURE. #1753 (HEARTBEAT-QUEUED-REQUESTS-1, HEARTBEAT-FIELDS v18): does Pipeline carry queuedRequests? SI_Uplink_SendPipelineQueue
+       (setting) > SI_UPLINK_SENDPIPELINEQUEUE (job variable) > auto = the rings in PipelineQueueRings -- every ring since 3.1.109
+       (Invardia: 'queuedRequests live'). A ring that is not known: off, except for an identified caller (-RingUnknownOn,
+       #1624 -- the heartbeat). #>
+    param([AllowNull()]$Ring, $Value = '__read__', $EnvValue = '__read__', [int[]]$ConfirmedRings = @($script:SIHeartbeatFields.PipelineQueueRings), [switch]$RingUnknownOn)
+    if ("$Value" -eq '__read__') { $Value = Get-Variable -Name 'SI_Uplink_SendPipelineQueue' -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
+    if ("$EnvValue" -eq '__read__') { $EnvValue = [Environment]::GetEnvironmentVariable('SI_UPLINK_SENDPIPELINEQUEUE') }
+    Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendPipelineQueue' -Value $Value -EnvValue ([string]$EnvValue) -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
+}
+
 # =====================================================================================================================
 #  Small helpers -- PURE
 # =====================================================================================================================
@@ -941,8 +971,24 @@ function Test-SIHeartbeatField {
             # #1491 / 3.1.97 (framework HEARTBEAT-FIELDS v15): normalRunMinutes when it is known
             $nrName = [string]$c.PipelineNormalRunField
             $withNr = [bool]($Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$nrName])
-            $names = @($c.Fields.Pipeline); if ($withEta) { $names += @($c.PipelineEtaFields) }; if ($withNr) { $names += $nrName }; if ($withSt) { $names += $snName }; if ($withHk) { $names += $hkName }
+            # #1753 (HEARTBEAT-QUEUED-REQUESTS-1): queuedRequests after stalledSteps, before housekeepingRowsLeft
+            $qrName = [string]$c.PipelineQueueField
+            $withQr = [bool]($Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$qrName])
+            $names = @($c.Fields.Pipeline); if ($withEta) { $names += @($c.PipelineEtaFields) }; if ($withNr) { $names += $nrName }; if ($withSt) { $names += $snName }; if ($withQr) { $names += $qrName }; if ($withHk) { $names += $hkName }
             $w = & $exact $Value $names 'Pipeline'; if ($w) { return $w }
+            if ($withQr) {
+                $w = & $array $Value.$qrName $c.MaxQueuedRequests 'Pipeline.queuedRequests'; if ($w) { return $w }
+                if (-not @($Value.$qrName).Count) { return 'Pipeline.queuedRequests is empty (it is left out when nothing waits)' }
+                foreach ($q in @($Value.$qrName)) {
+                    $w = & $exact $q $c.QueuedRequestFields 'a Pipeline.queuedRequests entry'; if ($w) { return $w }
+                    if (-not ($q.kind -is [string] -and $c.QueuedRequestKinds -ccontains $q.kind)) { return ("Pipeline.queuedRequests.kind '{0}' is not in the list" -f $q.kind) }
+                    if ($q.kind -ceq 'pipeline') { if ($null -ne $q.target) { return 'Pipeline.queuedRequests.target is not null for kind pipeline' } }
+                    elseif (-not ($q.target -is [string] -and $q.target -cmatch [string]$c.QueuedRequestTarget)) { return ("Pipeline.queuedRequests.target '{0}' is not 1-64 of the agreed characters" -f $q.target) }
+                    if (-not ($q.trigger -is [string] -and $c.QueuedRequestTriggers -ccontains $q.trigger)) { return ("Pipeline.queuedRequests.trigger '{0}' is not in the list" -f $q.trigger) }
+                    if (-not ($q.requester -is [string] -and $c.QueuedRequestRequesters -ccontains $q.requester)) { return ("Pipeline.queuedRequests.requester '{0}' is not in the list" -f $q.requester) }
+                    if ($null -eq $q.queuedUtc -or -not (& $isTime $q.queuedUtc)) { return 'Pipeline.queuedRequests.queuedUtc is not ISO-8601 UTC' }
+                }
+            }
             if ($withNr) {
                 $nr = $Value.$nrName
                 if (-not (($nr -is [int] -or $nr -is [long]) -and $nr -ge 1 -and $nr -le [long]$c.PipelineNormalRunMax)) { return ("Pipeline.{0} is not a whole number 1..{1}" -f $nrName, $c.PipelineNormalRunMax) }
@@ -1436,6 +1482,7 @@ function Get-SIHeartbeatFieldsCfgSql {
         IX_PipelineQueue_State (a count; a database without the table or the right to read it gives no row).
     #>
     $n = [int]$script:SIHeartbeatFields.RunsRead
+    $qrRead = [int]$script:SIHeartbeatFields.QueuedRequestsRead
 @"
 SET NOCOUNT ON;
 DECLARE @r TABLE (K NVARCHAR(16) NOT NULL, Name NVARCHAR(128) NULL, S NVARCHAR(32) NULL, T1 DATETIME2(3) NULL, T2 DATETIME2(3) NULL, T3 DATETIME2(3) NULL, T4 DATETIME2(3) NULL, N1 BIGINT NULL, N2 BIGINT NULL, Txt NVARCHAR(MAX) NULL, Txt2 NVARCHAR(128) NULL);
@@ -1491,6 +1538,10 @@ IF OBJECT_ID(N'cfg.PipelineQueue') IS NOT NULL
 BEGIN
     BEGIN TRY
         INSERT @r (K, Name, N1) SELECT N'queue', N'Queued', COUNT_BIG(*) FROM cfg.PipelineQueue WHERE PipelineId = N'daily' AND State = N'Queued';
+        -- #1753 (HEARTBEAT-QUEUED-REQUESTS-1): the oldest waiting requests (IX_PipelineQueue_State), a bounded window -- the entries
+        -- that do not pass the agreed values are dropped FIRST, then the five oldest are sent (Get-SIHeartbeatQueuedRequests)
+        INSERT @r (K, Name, S, T1, N1, Txt, Txt2)
+        SELECT TOP ($qrRead) N'qreq', LEFT(Target, 128), LEFT(Scope, 32), RequestedUtc, Id, LEFT(RequestedBy, 256), LEFT(Trg, 128) FROM cfg.PipelineQueue WHERE PipelineId = N'daily' AND State = N'Queued' ORDER BY Id;
     END TRY
     BEGIN CATCH
         DECLARE @queueUnread INT = ERROR_NUMBER();
@@ -1536,6 +1587,10 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND OBJECT_ID(N'cfg.SupportQueryIn
 -- own row (the engine is refused every change of it: cfg.TR_InstallState_UpdaterRows)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', N'SupportQueryRegister', UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'SupportQueryRegister' AND UpdatedBy = N'caj-si-updater';
+-- 3.1.109 (#1749 b, si-upd-0827): the updater's check of the Invardia Support app's send right on the queue si-support-query --
+-- its own row (the engine is refused every change of it: cfg.TR_InstallState_UpdaterRows)
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, Name, T1, Txt) SELECT N'state', N'SupportQuerySender', UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'SupportQuerySender' AND UpdatedBy = N'caj-si-updater';
 -- 3.1.85: the failed statistics refreshes (Database.statsRefreshFailed; SI-DataStatistics.ps1 Save-SIDataStatisticsFailure)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'state', Name, UpdatedAt, Value FROM cfg.InstallState WHERE Name = N'StatisticsRefreshFailed';
@@ -2542,7 +2597,7 @@ function Test-SIPipelineHasExtras {
     <# PURE. Does a Pipeline value carry any key beyond the agreed seven (the progress / estimated end, housekeepingRowsLeft)
        -- or a state not yet agreed (#1035 'stopped')? #>
     param($Pipeline)
-    [bool]((Test-SIPipelineHasEta $Pipeline) -or ($Pipeline -and -not ($Pipeline -is [string]) -and ($Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineHousekeepingField] -or $Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineStalledField] -or ($Pipeline.PSObject.Properties['state'] -and [string]$Pipeline.state -ceq [string]$script:SIHeartbeatFields.PipelineStoppedState))))
+    [bool]((Test-SIPipelineHasEta $Pipeline) -or ($Pipeline -and -not ($Pipeline -is [string]) -and ($Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineHousekeepingField] -or $Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineStalledField] -or $Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineQueueField] -or ($Pipeline.PSObject.Properties['state'] -and [string]$Pipeline.state -ceq [string]$script:SIHeartbeatFields.PipelineStoppedState))))
 }
 
 function Remove-SIPipelineEta {
@@ -3820,6 +3875,63 @@ function Add-SIPipelineStalled {
     $r
 }
 
+function Get-SIHeartbeatRequesterClass {
+    <# PURE. #1753: WHO asked for a queued request, as a CLASS of HEARTBEAT-QUEUED-REQUESTS-1 -- never the stored text (the web
+       app stores the person's sign-in name). -Trigger first: schedule / catch-up / interval = 'schedule'; then the stored
+       requester: 'Invardia support ...' = 'support'; update / SecurityInsight update / a caj-si-* job = 'update'; any other text =
+       'person'; none = 'unknown'. #>
+    param([AllowNull()][AllowEmptyString()][string]$RequestedBy, [AllowNull()][AllowEmptyString()][string]$Trigger)
+    $t = "$Trigger".Trim().ToLowerInvariant()
+    if ($t -in @('schedule', 'catch-up', 'interval')) { return 'schedule' }
+    $b = "$RequestedBy".Trim()
+    if (-not $b) { return 'unknown' }
+    if ($b -match '^(?i)invardia support\b') { return 'support' }
+    if ($b -match '^(?i)(update|securityinsight update|caj-si-[a-z0-9-]+)$') { return 'update' }
+    'person'
+}
+
+function Get-SIHeartbeatQueuedRequests {
+    <# PURE. #1753: the waiting requests (K 'qreq' rows of Get-SIHeartbeatFieldsCfgSql) as Pipeline.queuedRequests entries
+       { kind, target, trigger, requester, queuedUtc }: oldest first (the queue's Id), at most MaxQueuedRequests. An entry that
+       does not fit the agreed values is left out (never sent half). None = an empty list (the key is then left out). #>
+    param([object[]]$Rows)
+    $c = $script:SIHeartbeatFields
+    $out = New-Object System.Collections.Generic.List[object]
+    $rs = @(Get-SIHeartbeatRowsOf $Rows 'qreq' | Sort-Object { [long](ConvertTo-SIHeartbeatInt (Get-SIHeartbeatRowValue $_ 'N1')) })
+    foreach ($r in $rs) {
+        if ($out.Count -ge [int]$c.MaxQueuedRequests) { break }
+        $kind = ([string](Get-SIHeartbeatRowValue $r 'S')).Trim().ToLowerInvariant()
+        if ($c.QueuedRequestKinds -cnotcontains $kind) { continue }
+        $trg = ([string](Get-SIHeartbeatRowValue $r 'Txt2')).Trim().ToLowerInvariant()
+        if ($c.QueuedRequestTriggers -cnotcontains $trg) { continue }
+        $target = $null
+        if ($kind -ne 'pipeline') {
+            # Invardia's own check, exactly (QueuedRequestTarget): outside it or over 64 characters = this entry is dropped alone
+            $target = ([string](Get-SIHeartbeatRowValue $r 'Name')).Trim()
+            if ($target -cnotmatch [string]$c.QueuedRequestTarget) { continue }
+        }
+        $at = ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatRowValue $r 'T1')
+        if (-not $at) { continue }
+        $out.Add((New-SIHeartbeatOrdered -Names $c.QueuedRequestFields -Values @{ kind = $kind; target = $target; trigger = $trg
+                    requester = (Get-SIHeartbeatRequesterClass -RequestedBy ([string](Get-SIHeartbeatRowValue $r 'Txt')) -Trigger $trg); queuedUtc = $at }))
+    }
+    , [object[]]$out.ToArray()
+}
+
+function Add-SIPipelineQueuedRequests {
+    <# PURE. #1753: -Pipeline with queuedRequests (-Requests, the wire entries) after stalledSteps and before housekeepingRowsLeft. #>
+    param([Parameter(Mandatory)]$Pipeline, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Requests)
+    $c = $script:SIHeartbeatFields
+    $hkName = [string]$c.PipelineHousekeepingField; $qn = [string]$c.PipelineQueueField
+    $o = [ordered]@{}
+    foreach ($pr in $Pipeline.PSObject.Properties) { if ($pr.Name -notin @($hkName, $qn)) { $o[$pr.Name] = $pr.Value } }
+    $o[$qn] = [object[]]@($Requests)
+    if ($Pipeline.PSObject.Properties[$hkName]) { $o[$hkName] = $Pipeline.$hkName }
+    $r = [pscustomobject]$o
+    $r.$qn = [object[]]@($Requests)
+    $r
+}
+
 function Test-SIHeartbeatDatabaseNearFull {
     <# PURE. #904: does the database use -Pct (default DatabaseNearFullPct, 85) % or more of its maximum size? -Space
        @{ sqlUsedMb; sqlMaxMb }. $true / $false, or $null when either size is not known. #>
@@ -3966,6 +4078,9 @@ function Get-SIHeartbeatWarnings {
                         (cfg.SupportQueryInstall) are not -- every signed support-session open is refused until the update records them;
                         3.1.100: also while the updater's last registration of the support read identity at Invardia did not
                         succeed (cfg.InstallState 'SupportQueryRegister' state not-registered, within 3 days; since = its first)
+          si-upd-0827   3.1.109 (#1749 b): the customer allows a support read but the Invardia Support app does not hold its send
+                        right on the queue si-support-query (cfg.InstallState 'SupportQuerySender', the updater's check, within
+                        3 days; since = its first) -- a warning only
           si-upd-0811   d9d532f5: SECURITY -- the engine identity holds more than "Storage Queue Data Message Sender" on a wake queue
                         (si-wake-*; cfg.UpdaterWakeState 'UpdaterWakeRights' state finding (proven only), the updater's read-back within 3 days,
                         setup\_shared\SI-UpdaterWakeSetup.ps1); since = when first found
@@ -4062,6 +4177,16 @@ function Get-SIHeartbeatWarnings {
         $sgAt = ConvertTo-SIHeartbeatTime $(if ($sqg.PSObject.Properties['checkedUtc']) { $sqg.checkedUtc } else { $null })
         $sgSince = ConvertTo-SIHeartbeatTime $(if ($sqg.PSObject.Properties['sinceUtc']) { $sqg.sinceUtc } else { $null })
         if ($sgAt -and ($NowUtc - $sgAt).TotalDays -le 3 -and ($NowUtc - $sgAt).TotalHours -ge -1) { & $add $c.WarningCodes.SupportQueryIdsMissing $(if ($sgSince -and $sgSince -le $NowUtc) { $sgSince } else { $sgAt }) }
+    }
+    # 3.1.109 (#1749 b, framework PRIVATE-SUPPORT-READ-1 v5 point 1): the customer allows a read (level read / troubleshoot /
+    # setup) but the Invardia Support app does not hold its send right on the queue si-support-query (the updater's check,
+    # cfg.InstallState 'SupportQuerySender', written by the updater only, checked within 3 days); since = when it was first
+    # missing (sinceUtc, kept as si-upd-0820's). A warning only -- never a failed update, no ticket
+    $sqs = & $json (& $stateRow 'SupportQuerySender')
+    if ($sqs -and "$($sqs.level)" -in 'read', 'troubleshoot', 'setup' -and "$($sqs.state)" -ceq 'refused') {
+        $ssAt = ConvertTo-SIHeartbeatTime $(if ($sqs.PSObject.Properties['checkedUtc']) { $sqs.checkedUtc } else { $null })
+        $ssSince = ConvertTo-SIHeartbeatTime $(if ($sqs.PSObject.Properties['sinceUtc']) { $sqs.sinceUtc } else { $null })
+        if ($ssAt -and ($NowUtc - $ssAt).TotalDays -le 3 -and ($NowUtc - $ssAt).TotalHours -ge -1) { & $add $c.WarningCodes.SupportQuerySenderMissing $(if ($ssSince -and $ssSince -le $NowUtc) { $ssSince } else { $ssAt }) }
     }
     # B-M2 / F2: THIS copy is computed by the engine -- a CONVENIENCE only (it also reports when the customer switched the run
     # report's telemetry off on the job). The authoritative report of si-upd-0811 / 0812 is the
@@ -5449,6 +5574,23 @@ function New-SIHeartbeatFields {
                             if (-not $why) { $pv = $px } else { $problems.Add(('the stalled steps were left out: {0}' -f $why)) }
                         }
                     } catch { $problems.Add(('the stalled steps could not be told ({0})' -f $_.Exception.Message)) }
+                }
+                # #1753 (HEARTBEAT-QUEUED-REQUESTS-1): what waits in the run queue -- ONLY while its own switch is on (no ring until
+                # Invardia writes 'queuedRequests live'); in its own try: nothing waits / a problem = the key is left out, never the
+                # rest of Pipeline
+                if ($null -ne $pv) {
+                    $queueOn = $false
+                    try { $queueOn = $(if ($Switch.ContainsKey('PipelineQueue')) { [bool]$Switch['PipelineQueue'] } else { [bool](Resolve-SIUplinkPipelineQueueSwitch -Ring $Ring -RingUnknownOn).On }) } catch { $queueOn = $false }
+                    if ($queueOn) {
+                        try {
+                            $qrw = Get-SIHeartbeatQueuedRequests -Rows $CfgRows
+                            if (@($qrw).Count) {
+                                $px = Add-SIPipelineQueuedRequests -Pipeline $pv -Requests $qrw
+                                $why = Test-SIHeartbeatField -Name 'Pipeline' -Value $px
+                                if (-not $why) { $pv = $px } else { $problems.Add(('the waiting requests were left out: {0}' -f $why)) }
+                            }
+                        } catch { $problems.Add(('the waiting requests could not be told ({0})' -f $_.Exception.Message)) }
+                    }
                 }
                 # the rows of retired collections still waiting to be removed (the data database, index reads only), in its
                 # own try: unknown or not right = the key is left out, never the rest of Pipeline

@@ -6067,6 +6067,16 @@ mutex file); a Community container the same two documents as blobs in `sistate/f
 racing for a STALE lock in the same second could both take it; the container's per-job execution guard keeps
 `caj-si-flow` to one execution at a time). An older Pro database without the two tables: the run record's heartbeat
 guards (as before #306) and a Run now starts at once. The per-job execution guard of 7a is kept.
+**One start, one run (3.1.108 / 3.1.109).** A Run now of the container runner names the job execution that asks for it
+(`cfg.PipelineQueue.Execution`, or `Execution` on the queue document's row). When the platform replaces the runner's
+replica, the replacement is the same execution with the same start values: it finds that execution's row -- in any state,
+also after the earlier replica closed it and released the lock -- and queues nothing (`SameExecution`); while the earlier
+replica still holds the lock, the lock's own holder name says the same. A request that goes back to wait (a run still beats)
+is queued again without the execution, so it is never lost. A Run now that finds the same request already waiting (kept
+once) writes its execution onto that row when the row names none yet, so a retry after that row ran is caught too. A VM, the schedule, the web app and the updater name no
+execution and queue as before. The heartbeat's `Pipeline.queuedRequests` lists up to five waiting requests (what each
+runs, its trigger, when, and who asked as a kind: person, support, update, schedule, unknown -- never a name), on every
+ring; an entry whose target is not 1-64 letters, digits, spaces or `. _ ( ) / : -` is left out alone.
 
 **Run now on a pipeline, a stage or a step.** The runner takes `-Force` (the pipeline), `-Stage <id>`, `-Step <job>`,
 `-FromStep <job>` (the pipeline from that step) -- on a VM from the command line (queued when a run is going); the web app

@@ -1258,7 +1258,7 @@ function Register-SISqlInfoMessages {
 #     meanwhile, or the check cannot be made) it STOPS without writing -- the next build builds what is left.
 #   * THE GUARD ci.build.concurrent is the REPORT (one event when a build has to wait); the lock is the correctness and
 #     holds whether the guard is on or off.
-# No database (Community without SQL): there is no CI build in SQL, so there is nothing to lock.
+# No database (an install without one; every v3 install has it): there is no CI build in SQL, so there is nothing to lock.
 $script:SICiBuildLockGuardId = 'ci.build.concurrent'
 # the lock THIS process holds: @{ Connection; Open; Token; Holder (its 'BuildLockHolder' value); Since; Who } -- kept
 # when this file is loaded again (the job holds the lock across the scripts it loads)

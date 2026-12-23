@@ -29,7 +29,7 @@ BeforeAll {
         New-Item -ItemType Directory -Force (Join-Path $d 'setup\_shared'), (Join-Path $d 'config'), (Join-Path $d 'engine\_shared') | Out-Null
         # (engine\_shared\SI-AcaWriteApi.ps1: SI-UpdateRest.ps1's write check, framework ACA-WRITE-API-1 -- shipped beside it everywhere)
         foreach ($f in 'setup\Upgrade-SIToPro.ps1', 'setup\Invoke-SIContainerUpdate.ps1', 'setup\_shared\SI-ContainerUpdate.ps1', 'setup\_shared\SI-BuildStage.ps1', 'setup\_shared\SI-FastRoll.ps1', 'setup\_shared\SI-ScriptRun.ps1',
-                       'setup\_shared\SI-UpdateRest.ps1', 'setup\_shared\SI-AcrBuild.ps1', 'setup\_shared\SI-UpdateSqlBeat.ps1', 'engine\_shared\SI-AcaWriteApi.ps1', 'VERSION') {
+                       'setup\_shared\SI-UpdateRest.ps1', 'setup\_shared\SI-AcrBuild.ps1', 'setup\_shared\SI-UpdateSqlBeat.ps1', 'setup\_shared\SI-ConfigMerge.ps1', 'engine\_shared\SI-AcaWriteApi.ps1', 'VERSION') {
             Copy-Item (Join-Path $script:SIRoot $f) (Join-Path $d $f)
         }
         $stub = 'param([string]$SubscriptionId,[string]$ResourceGroupName,[string]$AcrName,[string]$EnvName,[string]$KeyVaultName,[string]$CertSecretName,[string]$SpnClientId,[string]$TenantId,[string]$JobName,[int]$UpdateRing = -1,[switch]$UseManagedIdentity,[switch]$GrantSpnRoles,[switch]$Apply)' + "`r`n" +

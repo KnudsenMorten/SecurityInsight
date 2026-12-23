@@ -339,7 +339,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.110'
+$__siLauncherVersion = '3.1.111'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to

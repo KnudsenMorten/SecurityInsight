@@ -383,7 +383,13 @@ function Save-SIContainerHostingConfig {
     $backup = $null
     if (Test-Path -LiteralPath $ConfigPath) {
         $backup = '{0}.bak.{1:yyyyMMdd-HHmmss}' -f $ConfigPath, (Get-Date)
-        Copy-Item -LiteralPath $ConfigPath -Destination $backup -Force
+        # DATA-SI3-B008: the backup never keeps a secret value -- the ONE backup writer (Save-SIConfigBackup, SI-ConfigMerge.ps1)
+        if (-not (Get-Command -Name Save-SIConfigBackup -ErrorAction SilentlyContinue)) {
+            $cm = [IO.Path]::Combine($PSScriptRoot, 'SI-ConfigMerge.ps1')
+            if (Test-Path -LiteralPath $cm) { . $cm }
+        }
+        if (Get-Command -Name Save-SIConfigBackup -ErrorAction SilentlyContinue) { Save-SIConfigBackup -Backup $backup -Text $old }
+        else { [IO.File]::WriteAllText($backup, "# SecurityInsight: the previous file is not kept in this backup (it may hold secret values).`n", [Text.UTF8Encoding]::new($true)) }   # fail closed
     } else {
         $dir = Split-Path -Parent $ConfigPath
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }

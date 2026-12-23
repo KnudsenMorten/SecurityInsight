@@ -160,13 +160,18 @@ Describe 'the Community CLI: the custom files against the shipped ones' {
         $t = $script:Tree
         New-Item -ItemType Directory -Path (Join-Path $t 'engine\_shared') -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $script:SIRoot 'engine\_shared\SI-DeviationReport.ps1') -Destination (Join-Path $t 'engine\_shared')
+        # DATA-SI3-040: a value is read into the report only by the shared allow-list -- the tree carries it and the
+        # shipped settings catalog, as every install does
+        Copy-Item -LiteralPath (Join-Path $script:SIRoot 'engine\_shared\SI-Redact.ps1') -Destination (Join-Path $t 'engine\_shared')
+        New-Item -ItemType Directory -Path (Join-Path $t 'config') -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $script:SIRoot 'config\settings.catalog.locked.json') -Destination (Join-Path $t 'config')
         New-Item -ItemType Directory -Path (Join-Path $t 'setup\_shared') -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $script:SIRoot 'setup\Get-SIDeviationReport.ps1') -Destination (Join-Path $t 'setup')
         Copy-Item -LiteralPath (Join-Path $script:SIRoot 'setup\_shared\SI-ScriptRun.ps1') -Destination (Join-Path $t 'setup\_shared')   # the run helper every person-run script loads first
-        Write-TreeFile $t 'launcher\_lib\SecurityInsight.shared-defaults.ps1' "`$global:WorkspaceName = 'log-si'`r`n`$global:SI_SPN_Secret = ''`r`n`$global:UseProxy = `$false`r`n"
+        Write-TreeFile $t 'launcher\_lib\SecurityInsight.shared-defaults.ps1' "`$global:WorkspaceName = 'log-si'`r`n`$global:SI_SPN_Secret = ''`r`n`$global:SI_EnableSignInEnrich = `$false`r`n"
         Write-TreeFile $t 'launcher\endpoint\LauncherConfig.defaults.ps1' "`$global:SI_AssetLimit = 0`r`n`$global:MailTo = @()`r`n"
         Write-TreeFile $t 'config\SecurityInsight.custom.ps1' ("`$global:WorkspaceName = 'log-custom'`r`n`$global:SI_SPN_Secret = 'SuperSecretValue123'`r`n" +
-            "`$global:UseProxy = (Get-Date).Year -gt 2000`r`n`$global:SI_TenantId = 'no-shipped-default'`r`n")
+            "`$global:SI_EnableSignInEnrich = (Get-Date).Year -gt 2000`r`n`$global:SI_TenantId = 'no-shipped-default'`r`n")
         Write-TreeFile $t 'launcher\endpoint\LauncherConfig.custom.ps1' "`$global:SI_AssetLimit = 0`r`n`$global:MailTo = @('a@example.test')`r`n"
         Write-TreeFile $t 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml' "Reports:`r`n  - ReportName: Report_A`r`n  - ReportName: Report_B`r`n"
         Write-TreeFile $t 'risk-analysis-detection\RiskAnalysis_Queries_Custom.yaml' "Reports:`r`n  - ReportName: Report_A`r`n  - ReportName: Report_New`r`n"
@@ -205,7 +210,7 @@ Describe 'the Community CLI: the custom files against the shipped ones' {
         $w = $s | Where-Object Item -eq 'WorkspaceName'
         $w.ShippedDefault | Should -Be '"log-si"'; $w.Current | Should -Be '"log-custom"'; $w.Scope | Should -Be 'solution'
         $w.Owner | Should -Be 'first@example.test'; $w.ChangedBy | Should -Be 'second@example.test'; $w.ChangedAt | Should -Be '2026-09-02T08:00:00Z'
-        ($s | Where-Object Item -eq 'UseProxy').Current | Should -Be '(set by code)'
+        ($s | Where-Object Item -eq 'SI_EnableSignInEnrich').Current | Should -Be '(set by code)'
         ($s | Where-Object Item -eq 'MailTo').Scope | Should -Be 'engine:endpoint'
         @($s | Where-Object { $_.Item -in 'SI_AssetLimit', 'SI_TenantId' }) | Should -BeNullOrEmpty
     }
@@ -266,7 +271,7 @@ Describe 'the report is part of the free payload' {
             $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot $rel), [ref]$tokens, [ref]$errs)
             @($errs) | Should -BeNullOrEmpty
             $dots = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -eq 'Dot' }, $true) | ForEach-Object { $_.Extent.Text })
-            foreach ($d in $dots) { $d | Should -Match 'SI-DeviationReport\.ps1|SI-ScriptRun\.ps1' }   # SI-ScriptRun: the run helper (setup\_shared, free)
+            foreach ($d in $dots) { $d | Should -Match 'SI-DeviationReport\.ps1|SI-ScriptRun\.ps1|SI-Redact\.ps1' }   # SI-ScriptRun: the run helper (setup\_shared, free); SI-Redact: the shared allow-list (engine\_shared, free)
         }
     }
     It 'both files are ASCII (PowerShell 5.1 reads a BOM-less file as Windows-1252)' {

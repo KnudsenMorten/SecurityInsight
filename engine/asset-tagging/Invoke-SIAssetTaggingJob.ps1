@@ -81,7 +81,7 @@ try { & ([System.IO.Path]::Combine($siRoot, 'engine', 'asset-tagging', 'AssetTag
 catch { $tagError = $_.Exception.Message; throw }
 finally {
     try {
-        # Pro only: the Community edition has no connector registry (and no Pro database) -- nothing to record there
+        # Pro only: the Community edition has no connector registry (its helper is a Pro part) -- nothing to record there
         if (-not (Get-Command -Name Join-SIProPartPath -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }   # PUB-6: the ONE seam
         $cxHelper = Join-SIProPartPath -Root $siRoot -Name 'cmdb.connector'
         $tagStore = $null

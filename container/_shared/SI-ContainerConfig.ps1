@@ -150,6 +150,8 @@ $script:SIRetiredSettings += @('SI_ServiceNow_DirectWrite', 'SI_ServiceNow_Impor
 $script:SIRetiredSettings += @('SI_ProtectionScore_Severities', 'SI_ProtectionScore_TierWeights')
 # 3.1.96 (owner 2026-12-16): a forced update reaches every install -- the large-install switch is gone
 $script:SIRetiredSettings += @('SI_Update_ForceNamedOnly')
+# DATA-SI3-B013: AI requests and the asset data in them are never saved to disk -- the switch that did so is gone
+$script:SIRetiredSettings += @('SI_DumpAIPayload')
 
 function Get-SIRetiredSettingNames {
     <# PURE. The settings that no longer exist (see $script:SIRetiredSettings). #>
@@ -159,8 +161,9 @@ function Get-SIRetiredSettingNames {
 # #986 (2026-10-31): settings whose ONE source on a Pro install is the Pro database. They are never passed to a job as
 # SI_CFG_<name> when the install has a Pro database: the pipeline runner reads the start time from the database (cfg.JobFlow /
 # cfg.Setting), and a copy in the job's environment went stale the moment someone changed it (live: the job said 22:00
-# Europe/Paris while the runs started at 19:00 Europe/Amsterdam). The Community edition has no database: there the job's
-# environment IS the source, and these still travel. The update removes them from existing Pro jobs (setup\_shared\
+# Europe/Paris while the runs started at 19:00 Europe/Amsterdam). Every v3 install, Community included, has the database; only
+# an install without one (none since v3) takes its job's environment as the source, and there these still travel. The update
+# removes them from existing jobs of an install with a database (setup\_shared\
 # SI-NightlySchedule.ps1, Invoke-SINightlyJobEnvCleanup).
 $script:SIConfigDbOwned = @('SI_Pipeline_StartTime', 'SI_Pipeline_TimeZone')
 
@@ -1899,6 +1902,39 @@ function Get-SIShodanSecretArg {
     <# PURE. The publicip job's `shodan-key` secret (#185) -- see Get-SIKeyVaultSecretArg. #>
     param([string]$VaultUri, [string]$SecretName = 'SI-Shodan-ApiKey', [string]$IdentityResourceId, [string]$Value)
     Get-SIKeyVaultSecretArg -Alias 'shodan-key' -VaultUri $VaultUri -SecretName $SecretName -IdentityResourceId $IdentityResourceId -Value $Value
+}
+
+function Get-SIOpenAIKeySecretNames {
+    <#
+        PURE. DATA-SI3-042: the Azure OpenAI key's Key Vault secret names. Written = SI-OpenAI-Key, the ONE name every writer
+        uses (the Pro settings and the updater hand-over use it too). ReadAlso = the older name setup used to write.
+        DATA-SI3-042: OpenAI-ApiKey stays readable for good (Invardia 2026-12-22: no copy, no new write right at customer
+        installs); SI-OpenAI-Key is the only name written.
+    #>
+    [pscustomobject]@{ Written = 'SI-OpenAI-Key'; ReadAlso = 'OpenAI-ApiKey' }   # DATA-SI3-042: the older name, read only
+}
+
+function Resolve-SIOpenAIKeySecretName {
+    <#
+        PURE. DATA-SI3-042: the secret name the jobs' Azure OpenAI key reference uses. Returns @{ SecretName; Message }.
+          -Configured        the name setup was given (or its default, SI-OpenAI-Key)
+          -Explicit          the name was set on purpose (-OpenAIApiKeySecretName / SI_Bootstrap_OpenAIApiKeySecretName): always that name
+          -VaultSecretNames  the names the vault holds; $null = not known (then the configured name, as before)
+        SI-OpenAI-Key first; a vault that holds only the older name OpenAI-ApiKey keeps its reference on that name (DATA-SI3-042).
+        DATA-SI3-042: OpenAI-ApiKey stays readable for good (Invardia 2026-12-22: no copy, no new write right at customer
+        installs); SI-OpenAI-Key is the only name written.
+    #>
+    param([string]$Configured, [switch]$Explicit, [AllowNull()][string[]]$VaultSecretNames)
+    $n = Get-SIOpenAIKeySecretNames
+    $name = if ([string]::IsNullOrWhiteSpace($Configured)) { $n.Written } else { $Configured.Trim() }
+    if ($Explicit -or $null -eq $VaultSecretNames) { return [pscustomobject]@{ SecretName = $name; Message = $null } }
+    # Key Vault secret names are case-insensitive; -contains on strings is too.
+    if (@($VaultSecretNames) -contains $name) { return [pscustomobject]@{ SecretName = $name; Message = $null } }
+    if ($name -eq $n.Written -and (@($VaultSecretNames) -contains $n.ReadAlso)) {
+        return [pscustomobject]@{ SecretName = $n.ReadAlso
+            Message = ("the Azure OpenAI key is read from the Key Vault secret '{0}' (the older name; a key entered again is stored as '{1}')." -f $n.ReadAlso, $n.Written) }
+    }
+    [pscustomobject]@{ SecretName = $name; Message = $null }
 }
 
 function Resolve-SIJobKeyVaultSecret {

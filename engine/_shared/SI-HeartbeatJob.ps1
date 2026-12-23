@@ -1273,7 +1273,7 @@ function Send-SIHeartbeatTick {
             if (Get-Command -Name Get-SISupportSessionsField -ErrorAction SilentlyContinue) {
                 $ssa2 = if ($PSBoundParameters.ContainsKey('SupportSessionRows')) { Get-SISupportSessionsField -Rows $SupportSessionRows } else { Get-SISupportSessionsField -Invoke $ClaimInvoke }
                 if ($null -ne $ssa2.Wire) { $w | Add-Member -NotePropertyName 'SupportSessions' -NotePropertyValue ([object[]]@($ssa2.Wire)) -Force }
-                # said when it could not be read -- "no Pro database" (Community without one) once per process, not every tick
+                # said when it could not be read -- "no Pro database" (an install without one) once per process, not every tick
                 $quiet = ($ssa2.Line -match 'no Pro database') -and [bool]$global:SI_SupportSessionsNoProSaid
                 if ($ssa2.Line -match 'no Pro database') { $global:SI_SupportSessionsNoProSaid = $true }
                 if ($null -eq $ssa2.Wire -and -not $quiet) { if ($saLine) { $saLine = $saLine + '; ' + $ssa2.Line } else { $saLine = $ssa2.Line } }

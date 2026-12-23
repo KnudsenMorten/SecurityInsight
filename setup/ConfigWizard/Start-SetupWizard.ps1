@@ -633,8 +633,11 @@ try {
                     if ($signIn.Identity -eq 'user-assigned') {
                         # #1755: by role -- an existing install's identity is kept (read only), a new install gets id-si-engine
                         $wzRg = [string]$st.infra.resourceGroupName; $wzSub = [string]$st.subscriptionId
-                        $miExists = { param($n) if (-not (Get-Command -Name Get-SIUserAssignedIdentity -ErrorAction SilentlyContinue) -or -not $wzRg) { return $false }
-                            [bool](Get-SIUserAssignedIdentity -ResourceGroupName $wzRg -Name $n -SubscriptionId $wzSub -ErrorAction SilentlyContinue) }.GetNewClosure()
+                        # the lookup CAPTURED here and called through & $miFn: a .GetNewClosure() block cannot see a function
+                        # dot-sourced into this script, so a bare call inside it was never found and every identity read as absent
+                        $miFn = Get-Command -Name Get-SIUserAssignedIdentity -ErrorAction SilentlyContinue
+                        $miExists = { param($n) if (-not $miFn -or -not $wzRg) { return $false }
+                            [bool](& $miFn -ResourceGroupName $wzRg -Name $n -SubscriptionId $wzSub -ErrorAction SilentlyContinue) }.GetNewClosure()
                         $miName = Get-SIWizardIdentityName -Name ([string]$st.spn.managedIdentityName) -ResourceGroupName $wzRg -Exists $miExists
                     }
 
@@ -818,6 +821,9 @@ try {
                         if ($st.cmdb)     { $cfgArgs.Cmdb     = (ConvertTo-HashtableFromPso $st.cmdb) }
                         if ($st.enableJsonSink) { $cfgArgs.EnableJsonSink = $true }
                         if ($st.defenderWorkspaceResourceId) { $cfgArgs.DefenderWorkspaceResourceId = $st.defenderWorkspaceResourceId }
+                        # DATA-SI3-B008: the mail password and the OpenAI / Shodan keys are stored in this Key Vault, never in the file
+                        $cfgKv = @([string]$st.infra.keyVaultName, [string]$st.spn.keyVaultName) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+                        if ($cfgKv) { $cfgArgs.KeyVaultName = $cfgKv }
                         # #176: an existing config is UPGRADED (every value kept, missing settings added) -- it
                         # used to throw "Refusing to overwrite" here, AFTER the SPN and infrastructure phases ran.
                         $cfgArgs.Merge = $true

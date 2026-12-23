@@ -25,7 +25,7 @@
       NOT KNOWN (the settings could not be read)
                          nothing changes; one line says so.
       #1265 (c) THE LEGACY KEY VARIABLE (AI ON only): setup gave the engine jobs OPENAI_APIKEY, a reference to the job secret
-                         openai-apikey (a Key Vault reference to setup's OpenAI-ApiKey, or the configured value). AI keyless
+                         openai-apikey (a Key Vault reference to SI-OpenAI-Key -- or the older OpenAI-ApiKey, DATA-SI3-042 --, or the configured value). AI keyless
                          (endpoint + deployment set) removes that VARIABLE from an engine job ONLY when no key stands behind it:
                            a Key Vault reference whose secret the vault does NOT hold (ARM: the secret's metadata answers 404), or
                            a plain value (a plain secret / a plain variable) while the setting OpenAI_apiKey is read and EMPTY

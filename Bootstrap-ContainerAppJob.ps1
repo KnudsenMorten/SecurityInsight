@@ -168,7 +168,8 @@ param(
     # the value). The endpoint, deployment and API version are plain settings from the config. Default vault: the
     # Shodan vault, then SI_KeyVaultName.
     [Parameter()][string]$OpenAIKeyVaultName       = '',
-    [Parameter()][string]$OpenAIApiKeySecretName   = 'OpenAI-ApiKey',
+    # DATA-SI3-042: the one name written is SI-OpenAI-Key (Resolve-SIOpenAIKeySecretName also reads the older OpenAI-ApiKey)
+    [Parameter()][string]$OpenAIApiKeySecretName   = 'SI-OpenAI-Key',
     # #218: the SMTP PASSWORD for the Risk Analysis mail the same way -- only when the config switches RA mail on with
     # authenticated SMTP. The server, port, user and from-address are plain settings from the config. Default vault: the
     # OpenAI vault (then the Shodan vault, then SI_KeyVaultName).
@@ -516,7 +517,8 @@ $cfgGlobals = @{}; foreach ($n in $cfgNames) { $cfgGlobals[$n] = Get-Variable -N
 # Settings that no longer exist (Get-SIRetiredSettingNames) are skipped without a word: a value left in a config is not used.
 $retiredSettings = @(Get-SIRetiredSettingNames)
 # #986: on a Pro install the pipeline's start time lives in the Pro database only -- never copied into a job's environment
-# (a copy there went stale and misled whoever read the job). The Community edition keeps passing it (no database).
+# (a copy there went stale and misled whoever read the job). Both editions have the database; only an install without one
+# keeps passing it.
 if ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase) { $retiredSettings = @($retiredSettings) + @(Get-SIConfigDbOwnedNames) }
 $cfgPass = Get-SIConfigEnvArgs -Names $cfgNames -Globals $cfgGlobals -Ignore $retiredSettings
 $cfgEnvArgs = @($cfgPass.EnvArgs | Where-Object { $_.Length -le 4096 })
@@ -924,6 +926,15 @@ if ($authMode -ne 'Secret') {
     if ($haveOpenAiSettings -and -not [string]::IsNullOrWhiteSpace($OpenAIKeyVaultName)) {
         $openAiVault = if ($shodanVault -and $OpenAIKeyVaultName -eq $ShodanKeyVaultName) { $shodanVault } else { Get-SIKeyVaultArm -Name $OpenAIKeyVaultName -SubscriptionId $subId }
         if (-not $openAiVault) { Write-Warning ("Key Vault '{0}' (the Azure OpenAI key) was not found or is not readable from here -- the jobs run without AI unless a key value is configured." -f $OpenAIKeyVaultName) }
+        else {
+            # A vault that holds only the older name keeps its key reference on it. DATA-SI3-042: OpenAI-ApiKey stays readable
+            # for good (Invardia 2026-12-22: no copy, no new write right at customer installs); SI-OpenAI-Key is the only name written.
+            $oaName = Resolve-SIOpenAIKeySecretName -Configured $OpenAIApiKeySecretName `
+                -Explicit:($cliBound.ContainsKey('OpenAIApiKeySecretName') -or -not [string]::IsNullOrWhiteSpace([string]$global:SI_Bootstrap_OpenAIApiKeySecretName)) `
+                -VaultSecretNames (Get-SIBootstrapVaultSecretNames -VaultName $OpenAIKeyVaultName)
+            $OpenAIApiKeySecretName = $oaName.SecretName
+            if ($oaName.Message) { Write-Host ('[ai] ' + $oaName.Message) -ForegroundColor Yellow }
+        }
     }
     # #218: the vault holding the SMTP password, when the config switches Risk Analysis mail on with authenticated SMTP.
     # ...and when the close-loop daily mail job is deployed against an authenticated relay.

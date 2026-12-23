@@ -398,6 +398,12 @@ if (-not $SkipPhase1) {
     $credWhy = Test-SIUnattendedCredentialPlan -CredKind $commSignIn.CredKind -CredStorage $commSignIn.CredStorage -KeyVaultName ([string](_CfgValue $cfg.Auth_Community 'KeyVaultName'))
     if ($credWhy) { _Err $credWhy; throw $credWhy }
 }
+# DATA-SI3-B008: the SMTP password is kept only in Key Vault -- checked HERE, before anything is created, never in phase 3
+$smtpPwGiven = [bool]($cfg.PSObject.Properties['Smtp'] -and $cfg.Smtp -and $cfg.Smtp.Server -and -not [string]::IsNullOrEmpty([string](_CfgValue $cfg.Smtp 'Password')))
+if ($smtpPwGiven -and [string]::IsNullOrWhiteSpace([string](_CfgValue $cfg.Auth_Community 'KeyVaultName'))) {
+    $kvWhy = 'Smtp.Password is set, but no Key Vault is named (Auth_Community.KeyVaultName): the SMTP password is kept only in Key Vault, never in the configuration file. Name the install''s Key Vault, or remove Smtp.Password. Nothing was created.'
+    _Err $kvWhy; throw $kvWhy
+}
 
 # ----------------------------------------------------------------------------
 # Phase 1 -- SPN
@@ -604,6 +610,9 @@ try {
     # of stopping here (and, with -ForceConfigOverwrite, regenerating the whole file and dropping every setting
     # added by hand). -ForceConfigOverwrite keeps its old meaning: back up, then regenerate.
     if ($ForceConfigOverwrite) { $cfgArgs.Force = $true } else { $cfgArgs.Merge = $true }
+    # DATA-SI3-B008: the SMTP password is stored in the install's Key Vault, never in the file
+    $cfgKv = [string](_CfgValue $cfg.Auth_Community 'KeyVaultName')
+    if (-not [string]::IsNullOrWhiteSpace($cfgKv)) { $cfgArgs.KeyVaultName = $cfgKv }
     # v2.2.355 -- pass Smtp through to the custom.ps1 writer when the operator
     # populated it in setup-unattended.json.
     if ($cfg.PSObject.Properties['Smtp'] -and $cfg.Smtp -and $cfg.Smtp.Server) {
@@ -688,6 +697,10 @@ Write-Host (" Config    : {0}" -f $phaseStatus.config)    -ForegroundColor Gray
 Write-Host (" EntraDiag : {0}" -f $phaseStatus.entraDiag) -ForegroundColor Gray
 Write-Host (" Container : {0}" -f $phaseStatus.container) -ForegroundColor Gray
 Write-Host ""
+# DATA-SI3-B008: the password is now in Key Vault -- but the input file still holds it as text (the setting, never the value)
+if ($smtpPwGiven) {
+    _Warn ("{0} still holds Smtp.Password as text. It is now kept in Key Vault: delete that file, or remove the value from it." -f $ConfigPath)
+}
 
 exit 0
 } finally { Stop-SIScriptRun -Run $siRun }

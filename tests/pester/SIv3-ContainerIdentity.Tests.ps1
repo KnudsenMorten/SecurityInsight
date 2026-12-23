@@ -699,3 +699,61 @@ Describe 'PEOPLE-SEARCH-1 (3.1.82): the Pro web app''s own identity holds NO Mic
         $i | Should -Not -Match 'Access__GraphLookup'
     }
 }
+
+# ------------------------------------------------------------------------------------------------------------------------
+# DATA-SI3-042: the Azure OpenAI key has ONE Key Vault secret name, SI-OpenAI-Key. Every reader takes it first and the older
+# OpenAI-ApiKey after it, for good (Invardia 2026-12-22: no copy, no new write right at customer installs).
+# ------------------------------------------------------------------------------------------------------------------------
+Describe 'DATA-SI3-042: the OpenAI key is written as SI-OpenAI-Key; the older OpenAI-ApiKey is still read' {
+    It 'the names: SI-OpenAI-Key written, OpenAI-ApiKey read as well' {
+        $n = Get-SIOpenAIKeySecretNames
+        $n.Written  | Should -Be 'SI-OpenAI-Key'
+        $n.ReadAlso | Should -Be 'OpenAI-ApiKey'
+    }
+    It 'the vault holds the new name: the new name' {
+        (Resolve-SIOpenAIKeySecretName -Configured 'SI-OpenAI-Key' -VaultSecretNames @('SI-OpenAI-Key', 'x')).SecretName | Should -Be 'SI-OpenAI-Key'
+    }
+    It 'the vault holds only the older name: the older name, said in one line' {
+        $r = Resolve-SIOpenAIKeySecretName -Configured 'SI-OpenAI-Key' -VaultSecretNames @('OpenAI-ApiKey', 'SI-Shodan-ApiKey')
+        $r.SecretName | Should -Be 'OpenAI-ApiKey'
+        $r.Message | Should -Match "OpenAI-ApiKey"
+    }
+    It 'the vault holds both: the new name first' {
+        (Resolve-SIOpenAIKeySecretName -Configured 'SI-OpenAI-Key' -VaultSecretNames @('OpenAI-ApiKey', 'SI-OpenAI-Key')).SecretName | Should -Be 'SI-OpenAI-Key'
+    }
+    It 'names case-insensitive, as Key Vault' {
+        (Resolve-SIOpenAIKeySecretName -Configured 'SI-OpenAI-Key' -VaultSecretNames @('openai-apikey')).SecretName | Should -Be 'OpenAI-ApiKey'
+    }
+    It 'the vault''s names not known: the configured name, as before' {
+        (Resolve-SIOpenAIKeySecretName -Configured 'SI-OpenAI-Key' -VaultSecretNames $null).SecretName | Should -Be 'SI-OpenAI-Key'
+    }
+    It 'a name set on purpose is always that name' {
+        (Resolve-SIOpenAIKeySecretName -Configured 'My-Key' -Explicit -VaultSecretNames @('OpenAI-ApiKey')).SecretName | Should -Be 'My-Key'
+        (Resolve-SIOpenAIKeySecretName -Configured 'My-Key' -VaultSecretNames @('OpenAI-ApiKey')).SecretName | Should -Be 'My-Key'
+    }
+    It 'neither name in the vault: the new name (the job then runs without the key, as before)' {
+        (Resolve-SIOpenAIKeySecretName -Configured '' -VaultSecretNames @('other')).SecretName | Should -Be 'SI-OpenAI-Key'
+    }
+    It 'Bootstrap defaults to SI-OpenAI-Key and resolves the name through the helper' {
+        $b = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1'))
+        $b | Should -Match "\[string\]\`$OpenAIApiKeySecretName\s*=\s*'SI-OpenAI-Key'"
+        $b | Should -Match 'Resolve-SIOpenAIKeySecretName -Configured \$OpenAIApiKeySecretName'
+    }
+    It 'static: no shipped script writes or defaults to OpenAI-ApiKey -- every line naming it is a read marked DATA-SI3-042' {
+        $bad = @(Get-ChildItem -LiteralPath $script:SIRoot -Recurse -File -Include '*.ps1', '*.psm1' |
+            Where-Object { ($_.FullName.Substring($script:SIRoot.Length + 1) -replace '\\', '/') -notmatch '^(tests|INTERNAL)/' } |
+            ForEach-Object {
+                $rel = $_.FullName.Substring($script:SIRoot.Length + 1)
+                $i = 0
+                foreach ($line in [IO.File]::ReadAllLines($_.FullName)) {
+                    $i++
+                    if ($line -cmatch 'OpenAI-ApiKey' -and $line -notmatch 'DATA-SI3-042') { '{0}:{1}' -f $rel, $i }   # case-sensitive: the job secret alias openai-apikey is another name
+                }
+            })
+        $bad | Should -BeNullOrEmpty
+        # the writers: the guided install writes SI-OpenAI-Key, the older name is only a read
+        $g = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1'))
+        $g | Should -Match "Name = 'SI-OpenAI-Key'; Label = 'Azure OpenAI key'; AlsoStoredAs = @\('OpenAI-ApiKey'\)"
+        $g | Should -Not -Match "Name = 'OpenAI-ApiKey'"
+    }
+}

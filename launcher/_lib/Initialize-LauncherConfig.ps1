@@ -46,6 +46,10 @@
 $__siFirstRunLib = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\SI-FirstRun.ps1'
 if (Test-Path -LiteralPath $__siFirstRunLib) { . $__siFirstRunLib }
 Remove-Variable -Name '__siFirstRunLib' -ErrorAction SilentlyContinue
+# DATA-SI3-040: the ONE rule of what a printed value may show (the config snapshot below uses it)
+$__siRedactLib = [System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-Redact.ps1')
+if (Test-Path -LiteralPath $__siRedactLib) { . $__siRedactLib }
+Remove-Variable -Name '__siRedactLib' -ErrorAction SilentlyContinue
 
 function Initialize-LauncherConfig {
     [CmdletBinding()]
@@ -91,7 +95,7 @@ function Initialize-LauncherConfig {
     # ---- Config-snapshot helpers (written as DATA\LOGS\config-*.log at the end) ----
     # Snapshots all SI-related $global:* variables so we can diff them between
     # layers and attribute each variable's final value to the layer that set
-    # it. Names matching secret-bearing patterns are redacted in the log.
+    # it. A value is shown only for an allow-listed name (_CfgFormatValue); every other value is hidden with its length.
     $script:_CfgSnapBefore   = @{}
     $script:_CfgProvenance   = [ordered]@{}    # name -> @{ Value; Source; Path }  (last-touching layer; displayed in per-layer section)
     $script:_CfgHistory      = [ordered]@{}    # name -> List[{Layer;Value;Path}] (all touches; displayed in change history + aggregated summary)
@@ -223,11 +227,43 @@ function Initialize-LauncherConfig {
         return ($flat.Substring(0, $Max) + ("... [truncated, {0} total chars]" -f $orig))
     }
 
+    # DATA-SI3-B020 / DATA-SI3-040: the snapshot shows a value ONLY for a name on an ALLOW-list -- a non-secret setting of
+    # the shipped settings catalog, or one of the sign-in identifiers below -- by the ONE shared rule of
+    # engine\_shared\SI-Redact.ps1 (its secret-name check is the second guard). Every other value is hidden and shows its
+    # length. Identifiers (never secrets) the platform sign-in sets that are not catalog settings:
+    $script:_CfgShowAlways = [string[]]@('AutomationFramework', 'AzureTenantId', 'HighPriv_Modern_ApplicationID_Azure', 'HighPriv_Modern_AuthMethod',
+                    'KV_HighPriv_KeyVaultName', 'KV_HighPriv_SubscriptionId', 'SI_PlatformConnectFile', 'SI_SPN_TenantId',
+                    'SpnClientId', 'SpnTenantId', 'MainLogAnalyticsWorkspaceSubId', 'SI_ProSettingsVersion')
+    $script:_CfgShowable = $null        # name -> $true (catalog, not secret) / $false (catalog, secret); loaded once
+    $script:_CfgCatalogLoaded = $false
+    $script:_CfgCanRedact = [bool](Get-Command -Name Test-SIRedactClear -ErrorAction SilentlyContinue)
+
+    function _CfgLoadCatalogAllowList {
+        # the loader's own SI root (launcher\_lib -> SI root): monorepo and Community layouts alike; without the shared
+        # rule (a damaged install) nothing is shown -- fail closed
+        $script:_CfgShowable = if ($script:_CfgCanRedact) { Get-SIRedactCatalog -SIRoot (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) }
+                               else { [System.Collections.Generic.Dictionary[string,bool]]::new([System.StringComparer]::OrdinalIgnoreCase) }
+        $script:_CfgCatalogLoaded = ($script:_CfgShowable.Count -gt 0)
+    }
+
+    function _CfgHiddenText ($Value) {
+        if ($script:_CfgCanRedact) { return (Get-SIRedactedText -Value $Value -Style Log) }
+        '[REDACTED]'
+    }
+
     function _CfgFormatValue ([string]$Name, $Value) {
-        # Redact anything whose NAME matches a secret-bearing pattern.
-        if ($Name -match '(?i)Secret|Password|Pwd|ApiKey|Api_Key|AccessKey|AccessSecret|Token(?!Lifetime)|ClientSecret|Cert(?:ificate)?Thumbprint') {
-            $len = if ($Value -is [string]) { $Value.Length } elseif ($null -eq $Value) { 0 } else { ("$Value").Length }
-            return "[REDACTED (len=$len)]"
+        if ($null -eq $script:_CfgShowable) { _CfgLoadCatalogAllowList }
+        $inCatalog = $script:_CfgShowable.ContainsKey($Name)
+        $show = $script:_CfgCanRedact -and (Test-SIRedactClear -Name $Name -Catalog $script:_CfgShowable -AllowList $script:_CfgShowAlways)
+        if (-not $show) {
+            if ($Value -is [System.Management.Automation.PSCredential]) { return "[REDACTED PSCredential; UserName=$($Value.UserName)]" }
+            if ($Value -is [System.Security.SecureString]) { return '[REDACTED SecureString]' }
+            # $null and true/false cannot carry a secret -- shown, unless the catalog marks the setting as a secret
+            $catalogSecret = $inCatalog -and -not $script:_CfgShowable[$Name]
+            $looksSecret = (-not $script:_CfgCanRedact) -or (Test-SIRedactSecretName -Name $Name)
+            if ($null -eq $Value -and -not $catalogSecret) { return '$null' }
+            if ($Value -is [bool] -and -not $catalogSecret -and -not $looksSecret) { return ('${0}' -f $Value.ToString().ToLower()) }
+            return (_CfgHiddenText $Value)
         }
         if ($Value -is [System.Management.Automation.PSCredential]) {
             return "[REDACTED PSCredential; UserName=$($Value.UserName)]"
@@ -342,6 +378,13 @@ function Initialize-LauncherConfig {
         [void]$out.AppendLine('Layer load trail:')
         [void]$out.AppendLine(('-' * 100))
         foreach ($line in $script:_CfgLayerTrail) { [void]$out.AppendLine($line) }
+        [void]$out.AppendLine('')
+        _CfgLoadCatalogAllowList
+        if ($script:_CfgCatalogLoaded) {
+            [void]$out.AppendLine('Values are shown only for SecurityInsight''s own non-secret settings; every other value is hidden and shows its length.')
+        } else {
+            [void]$out.AppendLine('The settings list could not be read, so every value except the sign-in identifiers is hidden and shows its length.')
+        }
         [void]$out.AppendLine('')
         [void]$out.AppendLine(('Effective configuration ({0} variables, grouped by source layer):' -f $script:_CfgProvenance.Count))
         [void]$out.AppendLine(('-' * 100))
@@ -614,9 +657,9 @@ Copy $(Join-Path $LauncherDir 'LauncherConfig.sample.ps1') to LauncherConfig.cus
         _CfgRecordLayer 'Layer 5 - LauncherConfig.custom' $customPath $false
     }
 
-    # ---- Layer 5b: SecurityInsight Pro settings (SQL) -- the CLOSEST layer, Pro only ----
-    # In Pro every setting lives in the Pro database (REQUIREMENTS §9.2). Two conditions, both required: the Pro module
-    # is installed (it is not in the Community payload) AND a Pro database is configured. Then a failure to read it, or
+    # ---- Layer 5b: the settings in the database (SQL) -- the CLOSEST layer, both editions ----
+    # Every setting lives in the install's database (REQUIREMENTS §9.2; Community has the database too). Two conditions, both
+    # required: the settings module is there (it ships in both editions) AND the database is configured. Then a failure to read it, or
     # an invalid row or document, FAILS the run (operator, 2026-10-02) -- the throw is deliberately not caught here.
     # Before it leaves, Invoke-SIProSettingsLayer itself posts ONE run-health END record (ExitReason 'settings-error')
     # with the reason, and rethrows the original failure unchanged (§9.2 C.4).

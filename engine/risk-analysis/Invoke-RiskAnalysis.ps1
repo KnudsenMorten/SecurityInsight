@@ -8276,6 +8276,7 @@ if ([bool]$global:BuildSummaryByAI -or [long]$script:RAViewCount -gt 0) {
             }
         }
         if (-not [string]::IsNullOrWhiteSpace($script:_RATop50StorageAcct)) {
+            $tmp = $null
             try {
                 $ctx = New-SIAzStorageContext -StorageAccountName $script:_RATop50StorageAcct -UseConnectedAccount -ErrorAction Stop
                 $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), [System.IO.Path]::GetRandomFileName() + '.json')
@@ -8285,7 +8286,6 @@ if ([bool]$global:BuildSummaryByAI -or [long]$script:RAViewCount -gt 0) {
                 } finally { $ProgressPreference = $prevProgress }
                 if (Test-Path -LiteralPath $tmp) {
                     $raw = Get-Content -LiteralPath $tmp -Raw
-                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
                     $j = $raw | ConvertFrom-Json
                     # Save a local copy so subsequent processes on this host are fast.
                     try { Set-Content -LiteralPath $script:_RATop50Local -Value $raw -Encoding UTF8 -Force } catch { }
@@ -8295,6 +8295,9 @@ if ([bool]$global:BuildSummaryByAI -or [long]$script:RAViewCount -gt 0) {
                 if ($_.Exception.Message -notmatch 'BlobNotFound|ResourceNotFound|404') {
                     Write-Warn2 ("[AISummaryCache] blob lookup failed: {0}" -f $_.Exception.Message)
                 }
+            } finally {
+                # DATA-SI3-041: the downloaded temp file never stays -- also after a partial download or a read that failed
+                if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
             }
         }
         return $null
@@ -9685,10 +9688,10 @@ try {
 
 #####################################################################################################
 # #636: THE SUMMARY GROUPINGS OF THIS DETAILED RUN (owner 2026-10-19: "community must switch" / "same core functionality").
-# Without the Pro database (Community) the groupings of data-model\summary-groupings.locked.json are computed HERE, from
+# When this run does not stream to the database, the groupings of data-model\summary-groupings.locked.json are computed HERE, from
 # this run's findings, by THE engine function (engine\_shared\SI-SummaryGroupings.ps1 Invoke-SISummaryGrouping) -- the one
-# Pro's data sync runs on the stored collection. They go into the management summary of the mail and next to the workbook
-# (<workbook>.groupings.json). Pro reads them from the database (the data sync writes them), so a run streaming to SQL does
+# the data sync runs on the stored collection. They go into the management summary of the mail and next to the workbook
+# (<workbook>.groupings.json). An install with the database (both editions) reads them from there (the data sync writes them), so a run streaming to SQL does
 # not compute them twice. Never fatal.
 #####################################################################################################
 $script:RASummaryGroupings = $null

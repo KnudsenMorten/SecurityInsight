@@ -283,14 +283,7 @@ function Invoke-SIOpenAIClassifyBatch {
         temperature     = 0.0
         response_format = @{ type = 'json_object' }
     } | ConvertTo-Json -Depth 6 -Compress
-    $dumpEnabled = $global:SI_DumpAIPayload -or ([Environment]::GetEnvironmentVariable('SI_DUMP_AI_PAYLOAD') -in '1','true','True','yes')
-    if ($dumpEnabled) {
-        $dumpDir = Join-Path ([System.IO.Path]::GetTempPath()) 'si-ai-dumps'
-        if (-not (Test-Path $dumpDir)) { New-Item -ItemType Directory -Path $dumpDir | Out-Null }
-        $dumpPath = Join-Path $dumpDir ('{0}-batch-{1}.json' -f $Engine, ([string]$Items[0].AssetId -replace '[^A-Za-z0-9._-]','_'))
-        Set-Content -Path $dumpPath -Value $body -Encoding utf8
-        Write-SIInfo ('  AI payload dump -> {0} ({1:N0} chars, {2} asset(s))' -f $dumpPath, $body.Length, @($Items).Count)
-    }
+    # DATA-SI3-B013: the request (prompt + asset data) is sent, never written to disk.
     $url = ('{0}/openai/deployments/{1}/chat/completions?api-version={2}' -f $global:OpenAI_endpoint.TrimEnd('/'), $global:OpenAI_deployment, (Get-SIOpenAIApiVersion))
     $resp = Invoke-SIOpenAIChat -Uri $url -Body $body
     $answer = [string]$resp.choices[0].message.content | ConvertFrom-Json

@@ -10,9 +10,9 @@
                    Protection, Defender for Endpoint) against the catalog. One token per API, nothing else is called.
       azure     -- ONE read of the caller's own permissions (Microsoft.Authorization/permissions) at the collection scope;
                    Reader = '*/read'. A scope that cannot be read is "not checked", never "missing".
-      database  -- Pro only: the settings layer already signs in to the Pro database; it records whether the sign-in
+      database  -- both editions: the settings layer already signs in to the install's database; it records whether the sign-in
                    worked and IS_ROLEMEMBER for the roles ($global:SI_ProDatabaseAccess, Read-SIProDatabaseAccess in
-                   engine/pro-settings/SI-ProSettings.ps1). Community has no Pro database: the area is simply absent.
+                   engine/pro-settings/SI-ProSettings.ps1). A run with no database sign-in: the area is simply absent.
     The catalog is config/permissions.locked.json -- the ONE list (engine, docs and tests read it).
 
     NEVER STOPS A RUN (warn, don't block): every function here swallows its own failures and says "not checked". A missing
@@ -324,8 +324,9 @@ function Invoke-SIPermissionSelfCheck {
 function Complete-SIPermissionCheck {
     <#
         PURE. The check as it stands at the end of the run: the conditional items whose setting is off are dropped (asset
-        tagging writes only with SI_Pro_AssetTagging_Apply), and -- on a Pro install (SI_ProSqlServer + SI_ProSqlDatabase)
-        when the engine checks the database -- the Pro database items from -DatabaseAccess. Community: no database area.
+        tagging writes only with SI_Pro_AssetTagging_Apply), and -- on an install with the database (SI_ProSqlServer +
+        SI_ProSqlDatabase; Community and Pro) when the engine checks the database -- the database items from -DatabaseAccess.
+        No database configured: no database area.
     #>
     param([Parameter(Mandatory)]$Check, [hashtable]$Globals = @{}, $DatabaseAccess)
     $g = { param($n) if ($Globals.ContainsKey($n)) { $Globals[$n] } else { $null } }

@@ -165,6 +165,7 @@ $global:SI_Shodan_ApiKey = '<shodan-api-key>'        # OR leave blank + use KV p
 # if (-not $global:SI_SPN_Secret -and $global:SI_SPN_CertThumbprint -eq $null) {
 #     $global:SI_SPN_Secret = Get-SIKvSecret -VaultName $kvName -SecretName 'SI-SPN-Secret'
 # }
-# if (-not $global:OpenAI_apiKey)    { $global:OpenAI_apiKey    = Get-SIKvSecret -VaultName $kvName -SecretName 'OpenAI-ApiKey' }
+# if (-not $global:OpenAI_apiKey)    { $global:OpenAI_apiKey    = Get-SIKvSecret -VaultName $kvName -SecretName 'SI-OpenAI-Key' }
+# if (-not $global:OpenAI_apiKey)    { $global:OpenAI_apiKey    = Get-SIKvSecret -VaultName $kvName -SecretName 'OpenAI-ApiKey' }   # DATA-SI3-042: OpenAI-ApiKey stays readable for good (Invardia 2026-12-22: no copy, no new write right at customer installs); SI-OpenAI-Key is the only name written.
 # if (-not $global:SI_Shodan_ApiKey) { $global:SI_Shodan_ApiKey = Get-SIKvSecret -VaultName $kvName -SecretName 'SI-Shodan-ApiKey' }
 # if (-not $global:SMTPPassword)     { $global:SMTPPassword     = Get-SIKvSecret -VaultName $kvName -SecretName 'SI-SMTP-Password' }

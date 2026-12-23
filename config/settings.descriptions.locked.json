@@ -152,6 +152,7 @@
     "WorkspaceResourceGroup": "Resource group of the Log Analytics workspace used when risk-analysis results are sent to Log Analytics; a risk-analysis-specific override takes precedence when set."
   },
   "retired": {
+    "SI_DumpAIPayload": "AI requests and the asset data in them are never saved to disk. A value left here is ignored.",
     "SI_Update_ForceNamedOnly": "A forced update from Invardia reaches every installation; there is no setting that leaves one out.",
     "SI_ServiceNow_DirectWrite": "The older ServiceNow push was removed: SecurityInsight never writes ServiceNow configuration items itself. The ServiceNow data-out connector sends them to an Import Set table; a value left here is ignored.",
     "SI_VulnSync_ServiceNowDirectWrite": "The older ServiceNow push was removed: SecurityInsight never writes ServiceNow vulnerable items itself. The ServiceNow data-out connector sends them to an Import Set table; a value left here is ignored.",
@@ -1816,15 +1817,6 @@
       "defaultText": "Off: every run writes and keeps a run log.",
       "effect": "No run log is kept, so failed runs cannot be investigated afterwards. Collection and reports are unaffected.",
       "whenToChange": "Only in lab or test pipelines where logs are not wanted.",
-      "advanced": true,
-      "group": "Advanced / diagnostics"
-    },
-    "SI_DumpAIPayload": {
-      "label": "Save AI requests to disk",
-      "purpose": "A troubleshooting switch that saves every AI classification request to a file in the machine's temp folder.",
-      "defaultText": "Off: nothing is saved.",
-      "effect": "When on, each AI call writes one file holding the prompt and the asset data sent, so prompts can be inspected. This adds disk writes and leaves asset details on disk.",
-      "whenToChange": "Only while diagnosing AI results; switch it off again afterwards.",
       "advanced": true,
       "group": "Advanced / diagnostics"
     },
@@ -3952,37 +3944,37 @@
     },
     "SI_Sinks_Azure": {
       "label": "Azure collection outputs",
-      "purpose": "Chooses where the Azure collection writes its results: Log Analytics (LA), JSON files and/or Excel files.",
-      "defaultText": "All three: Log Analytics, JSON and Excel",
-      "effect": "Leaving out LA means no Azure data in your workspace, so Risk Analysis and workbooks miss it; the collected records still go to the database. Leaving out JSON or Excel only saves local files and time.",
-      "whenToChange": "Most installs never should; drop file outputs if nobody uses them.",
+      "purpose": "Chooses where the Azure collection writes its results: Log Analytics (LA). JSON and Excel are still accepted but write no files.",
+      "defaultText": "Log Analytics (JSON and Excel are listed too, but write no files)",
+      "effect": "Leaving out LA means no Azure data in your workspace, so Risk Analysis and workbooks miss it; the collected records still go to the database. JSON and Excel write no files, so leaving them out changes nothing.",
+      "whenToChange": "Most installs never should.",
       "advanced": false,
       "group": "Data & retention"
     },
     "SI_Sinks_Endpoint": {
       "label": "Endpoint collection outputs",
-      "purpose": "Chooses where the endpoint collection writes its results: Log Analytics (LA), JSON files and/or Excel files.",
-      "defaultText": "All three: Log Analytics, JSON and Excel",
-      "effect": "Leaving out LA means no endpoint data in your workspace, so Risk Analysis and workbooks miss it; the collected records still go to the database. Leaving out JSON or Excel only saves local files and time.",
-      "whenToChange": "Most installs never should; drop file outputs if nobody uses them.",
+      "purpose": "Chooses where the endpoint collection writes its results: Log Analytics (LA). JSON and Excel are still accepted but write no files.",
+      "defaultText": "Log Analytics (JSON and Excel are listed too, but write no files)",
+      "effect": "Leaving out LA means no endpoint data in your workspace, so Risk Analysis and workbooks miss it; the collected records still go to the database. JSON and Excel write no files, so leaving them out changes nothing.",
+      "whenToChange": "Most installs never should.",
       "advanced": false,
       "group": "Data & retention"
     },
     "SI_Sinks_Identity": {
       "label": "Identity collection outputs",
-      "purpose": "Chooses where the identity collection writes its results: Log Analytics (LA), JSON files and/or Excel files.",
-      "defaultText": "All three: Log Analytics, JSON and Excel",
-      "effect": "Leaving out LA means no identity data in your workspace, so Risk Analysis and workbooks miss it; the collected records still go to the database. Leaving out JSON or Excel only saves local files and time.",
-      "whenToChange": "Most installs never should; drop file outputs if nobody uses them.",
+      "purpose": "Chooses where the identity collection writes its results: Log Analytics (LA). JSON and Excel are still accepted but write no files.",
+      "defaultText": "Log Analytics (JSON and Excel are listed too, but write no files)",
+      "effect": "Leaving out LA means no identity data in your workspace, so Risk Analysis and workbooks miss it; the collected records still go to the database. JSON and Excel write no files, so leaving them out changes nothing.",
+      "whenToChange": "Most installs never should.",
       "advanced": false,
       "group": "Data & retention"
     },
     "SI_Sinks_PublicIp": {
       "label": "Public IP collection outputs",
-      "purpose": "Chooses where the public IP collection writes its results: Log Analytics (LA), JSON files and/or Excel files.",
-      "defaultText": "All three: Log Analytics, JSON and Excel",
-      "effect": "Leaving out LA means no public IP data in your workspace, so Risk Analysis and workbooks miss it; the collected records still go to the database. Leaving out JSON or Excel only saves local files and time.",
-      "whenToChange": "Most installs never should; drop file outputs if nobody uses them.",
+      "purpose": "Chooses where the public IP collection writes its results: Log Analytics (LA). JSON and Excel are still accepted but write no files.",
+      "defaultText": "Log Analytics (JSON and Excel are listed too, but write no files)",
+      "effect": "Leaving out LA means no public IP data in your workspace, so Risk Analysis and workbooks miss it; the collected records still go to the database. JSON and Excel write no files, so leaving them out changes nothing.",
+      "whenToChange": "Most installs never should.",
       "advanced": false,
       "group": "Data & retention"
     },

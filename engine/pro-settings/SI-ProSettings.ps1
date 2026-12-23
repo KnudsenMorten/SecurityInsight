@@ -1228,6 +1228,136 @@ function Get-SIProImportPlan {
     [pscustomobject]@{ Rows = $rows.ToArray(); Skipped = $skipped.ToArray(); Overrides = $overrides.ToArray() }
 }
 
+function Get-SIProImportSettingGuard {
+    <#
+        DATA-SI3-019. PURE. Which planned setting rows the import may write, compared with what cfg.Setting holds NOW -- the
+        import never overwrites a value someone changed since it was imported. Per row (Name + Scope, case-insensitive):
+          no row in the database                         -> Write
+          the database already holds the same value      -> Same (nothing written, no change-log row: a re-run is idempotent)
+          the row was last written by an import          -> Write ('<who> (import)': the file is still its source)
+          the row was last written by anyone else        -> Kept (a person in the web app, the updater, a setup step): the
+                                                            database value stays; reported with both values, never silent
+        The WRITER decides, not the time: the guided install rewrites the file's configuration block right before every
+        import, so the file always looks newer. -Forced (Name, Scope): the tagging write switches the v2.2 import check forces
+        OFF (V1-PARITY-1) -- always written, a deliberate safety step.
+        A RESET counts as a change too: the web app's "Reset to default" DELETES the row (with a cfg.ChangeLog 'Reset'), so
+        "no row" is not always "never set". -Resets: for a Name + Scope with no row, its LATEST cfg.ChangeLog entry when that is
+        a Reset (Name, Scope, Action, ChangedBy, ChangedAt; Read-SIProImportSettingResets). Reset by anyone but an import ->
+        Kept (no row = the default stays); reset by an import, or no reset -> Write.
+        -Rows: the plan's rows (Name, Scope, Value | KeyVaultSecretName, Line, Source); -Existing: cfg.Setting rows (Name, Scope,
+        ValueJson, KeyVaultSecretName, UpdatedAt, UpdatedBy). Returns @{ Write; Same; Kept } -- Kept: Name, Scope, FileValue,
+        FileSource, SqlValue, UpdatedBy, UpdatedAt, Text (the one line).
+    #>
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [AllowEmptyCollection()][object[]]$Existing = @(), [AllowEmptyCollection()][object[]]$Forced = @(),
+          [AllowEmptyCollection()][object[]]$Resets = @())
+    $val = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { $o[$n] } else { $null } } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $key = { param($n, $s) ('{0}|{1}' -f ([string]$n).Trim(), ([string]$s).Trim()).ToLowerInvariant() }
+    # one JSON text per value whatever its spacing; a one-item list stays a list (-NoEnumerate where the runtime has it)
+    $noEnum = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate')
+    $canon = { param([string]$t) if ([string]::IsNullOrWhiteSpace($t)) { return '' }
+        try { $o = if ($noEnum) { ConvertFrom-Json -InputObject $t -NoEnumerate -ErrorAction Stop } else { ConvertFrom-Json -InputObject $t -ErrorAction Stop }; ConvertTo-Json -InputObject $o -Compress -Depth 20 } catch { $t.Trim() } }
+    $have = @{}; foreach ($e in @($Existing | Where-Object { $null -ne $_ })) { $have[(& $key (& $val $e 'Name') (& $val $e 'Scope'))] = $e }
+    $force = @{}; foreach ($f in @($Forced | Where-Object { $null -ne $_ })) { $force[(& $key (& $val $f 'Name') (& $val $f 'Scope'))] = $true }
+    $reset = @{}; foreach ($x in @($Resets | Where-Object { $null -ne $_ -and [string](& $val $_ 'Action') -eq 'Reset' })) { $reset[(& $key (& $val $x 'Name') (& $val $x 'Scope'))] = $x }
+    $write = New-Object System.Collections.Generic.List[object]; $same = New-Object System.Collections.Generic.List[object]; $kept = New-Object System.Collections.Generic.List[object]
+    $when = { param($at) if ($at -is [datetime]) { $at.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } elseif ($at) { [string]$at } else { 'an unknown time' } }
+    $fileOf = { param($r) $kv = [string](& $val $r 'KeyVaultSecretName'); if ($kv) { "Key Vault secret '$kv'" } else { ConvertTo-Json -InputObject (& $val $r 'Value') -Compress -Depth 20 } }
+    $srcOf = { param($r) $s = [string](& $val $r 'Source'); if (-not $s) { $s = 'the custom file' }; $l = & $val $r 'Line'; if ($null -ne $l -and "$l" -ne '' -and "$l" -ne '0') { $s = '{0}, line {1}' -f $s, $l }; $s }
+    foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
+        $k = & $key $r.Name $r.Scope
+        $cur = $have[$k]
+        if ($null -eq $cur) {
+            # no row: written -- unless someone other than an import RESET it (the web app's "Reset to default"); then the
+            # default stays, reported like every other kept setting (a forced V1-parity row is still written)
+            $rs = $reset[$k]
+            $rsBy = if ($rs) { ([string](& $val $rs 'ChangedBy')).Trim() } else { '' }
+            if ($rs -and -not $force.ContainsKey($k) -and $rsBy -notmatch '\(import\)$') {
+                $who = if ($rsBy) { $rsBy } else { 'an unknown writer' }; $atText = & $when (& $val $rs 'ChangedAt')
+                $fileVal = & $fileOf $r; $src = & $srcOf $r
+                $kept.Add([pscustomobject]@{ Name = [string]$r.Name; Scope = [string]$r.Scope; FileValue = $fileVal; FileSource = $src; SqlValue = 'the default (reset)'; UpdatedBy = $who; UpdatedAt = $atText
+                    Text = ('{0} ({1}) = the default -- reset to the default by {2} at {3} after it was imported; the file ({4}) says {5} -- the default stays (change it on the Settings page)' -f $r.Name, $r.Scope, $who, $atText, $src, $fileVal) })
+                continue
+            }
+            $write.Add($r); continue
+        }
+        $kvNew = [string](& $val $r 'KeyVaultSecretName'); $kvCur = [string](& $val $cur 'KeyVaultSecretName')
+        $isSame = if ($kvNew) { $kvCur -and $kvNew.Trim() -ieq $kvCur.Trim() }
+                  else { -not $kvCur -and (& $canon (ConvertTo-SIJsonText (& $val $r 'Value'))) -ceq (& $canon ([string](& $val $cur 'ValueJson'))) }
+        if ($isSame) { $same.Add($r); continue }
+        if ($force.ContainsKey($k)) { $write.Add($r); continue }
+        $by = ([string](& $val $cur 'UpdatedBy')).Trim()
+        if ($by -match '\(import\)$') { $write.Add($r); continue }
+        $at = & $val $cur 'UpdatedAt'
+        $atText = if ($at -is [datetime]) { $at.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } elseif ($at) { [string]$at } else { 'an unknown time' }
+        $fileVal = if ($kvNew) { "Key Vault secret '$kvNew'" } else { ConvertTo-Json -InputObject (& $val $r 'Value') -Compress -Depth 20 }
+        $sqlVal = if ($kvCur) { "Key Vault secret '$kvCur'" } else { [string](& $canon ([string](& $val $cur 'ValueJson'))) }
+        $src = [string](& $val $r 'Source'); if (-not $src) { $src = 'the custom file' }
+        $line = & $val $r 'Line'
+        if ($null -ne $line -and "$line" -ne '' -and "$line" -ne '0') { $src = '{0}, line {1}' -f $src, $line }
+        $who = if ($by) { $by } else { 'an unknown writer' }
+        $kept.Add([pscustomobject]@{ Name = [string]$r.Name; Scope = [string]$r.Scope; FileValue = $fileVal; FileSource = $src; SqlValue = $sqlVal; UpdatedBy = $who; UpdatedAt = $atText
+            Text = ('{0} ({1}) = {2} -- changed in the database by {3} at {4} after it was imported; the file ({5}) says {6} -- the database value stays (change it on the Settings page)' -f $r.Name, $r.Scope, $sqlVal, $who, $atText, $src, $fileVal) })
+    }
+    [pscustomobject]@{ Write = $write.ToArray(); Same = $same.ToArray(); Kept = $kept.ToArray() }
+}
+
+function Read-SIProImportSettingRows {
+    <# DATA-SI3-019. The cfg.Setting rows the import guard compares with (with their writer and time), one per pipeline item. #>
+    param([Parameter(Mandatory)]$Store)
+    & $Store.Invoke "IF OBJECT_ID(N'cfg.Setting') IS NOT NULL SELECT Name, Scope, ValueJson, KeyVaultSecretName, UpdatedAt, UpdatedBy FROM cfg.Setting;" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }
+}
+
+function Read-SIProImportSettingResets {
+    <#
+        DATA-SI3-019. The settings that have NO row and whose LATEST cfg.ChangeLog entry is a Reset (the web app's "Reset to
+        default" deletes the row): Name, Scope, Action, ChangedBy, ChangedAt -- one per pipeline item.
+    #>
+    param([Parameter(Mandatory)]$Store)
+    $sql = @'
+IF OBJECT_ID(N'cfg.ChangeLog') IS NOT NULL AND OBJECT_ID(N'cfg.Setting') IS NOT NULL
+SELECT c.Name, c.Scope, c.Action, c.ChangedBy, c.ChangedAt
+  FROM cfg.ChangeLog c
+ WHERE c.ChangeId IN (SELECT MAX(c2.ChangeId) FROM cfg.ChangeLog c2 GROUP BY c2.Name, c2.Scope)
+   AND c.Action = N'Reset'
+   AND NOT EXISTS (SELECT 1 FROM cfg.Setting s WHERE s.Name = c.Name AND s.Scope = c.Scope);
+'@
+    & $Store.Invoke $sql @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }
+}
+
+function Invoke-SIProImportSettingWrites {
+    <#
+        DATA-SI3-019. The import's setting writes: cfg.Setting is read, Get-SIProImportSettingGuard decides, and ONLY the rows
+        it allows are written -- each through Set-SIProSetting (validated, with its cfg.ChangeLog row), unchanged. -By: the
+        import's actor ('<who> (import)'). Returns the guard result. A database that cannot be read throws: nothing is written
+        blind over a value that may have been changed in the web app.
+    #>
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][object[]]$Catalog, [AllowEmptyCollection()][object[]]$Rows = @(),
+          [AllowEmptyCollection()][object[]]$Forced = @(), [Parameter(Mandatory)][string]$By)
+    $existing = @(Read-SIProImportSettingRows -Store $Store)
+    $resets = @(Read-SIProImportSettingResets -Store $Store)
+    $g = Get-SIProImportSettingGuard -Rows $Rows -Existing $existing -Forced $Forced -Resets $resets
+    foreach ($r in @($g.Write)) {
+        $srcText = if ($r.PSObject.Properties['Source'] -and $r.Source) { [string]$r.Source } else { 'the custom file' }
+        # a row the import made itself (the v2.2 import check) has no line: the reason names no line
+        if ($r.PSObject.Properties['Line'] -and $null -ne $r.Line -and "$($r.Line)" -ne '' -and "$($r.Line)" -ne '0') { $srcText = '{0}, line {1}' -f $srcText, $r.Line }
+        if ($r.PSObject.Properties['KeyVaultSecretName'] -and $r.KeyVaultSecretName) { Set-SIProSetting -Store $Store -Catalog $Catalog -Name $r.Name -Scope $r.Scope -Action Set -KeyVaultSecretName $r.KeyVaultSecretName -ChangedBy $By -Reason ('imported from {0} (Key Vault reference)' -f $srcText) }
+        else { Set-SIProSetting -Store $Store -Catalog $Catalog -Name $r.Name -Scope $r.Scope -Action Set -Value $r.Value -ChangedBy $By -Reason ('imported from {0}' -f $srcText) }
+    }
+    $g
+}
+
+function Add-SIProImportKeptInfo {
+    <# DATA-SI3-019. PURE (changes -Plan). The kept rows become the settings plan's Info entries (the report's "notes --
+       nothing lost": listed, exit code unchanged) and leave its Rows (they were not imported). #>
+    param([Parameter(Mandatory)]$Plan, [AllowEmptyCollection()][object[]]$Kept = @())
+    $ks = @{}; foreach ($k in @($Kept | Where-Object { $_ })) { $ks[('{0}|{1}' -f $k.Name, $k.Scope).ToLowerInvariant()] = $true }
+    $info = @(@($(if ($Plan.PSObject.Properties['Info']) { $Plan.Info })) | Where-Object { $_ }) + @($Kept | Where-Object { $_ } | ForEach-Object {
+        [pscustomobject]@{ Name = $_.Name; Path = $_.FileSource; Reason = ('kept the database value -- {0}' -f $_.Text) } })
+    if ($Plan.PSObject.Properties['Info']) { $Plan.Info = $info } else { Add-Member -InputObject $Plan -NotePropertyName Info -NotePropertyValue $info }
+    $Plan.Rows = @(@($Plan.Rows) | Where-Object { $_ -and -not $ks.ContainsKey(('{0}|{1}' -f $_.Name, $_.Scope).ToLowerInvariant()) })
+    $Plan
+}
+
 function Get-SIProImportReview {
     <#
         #275. PURE. The import report's final section, "Not imported -- review": every entry any plan did NOT import, as one

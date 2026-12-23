@@ -228,8 +228,11 @@ public static partial class AuditExports
     /// The query string without the handler name and the antiforgery token -- what the export was filtered by.
     public static string? QueryText(IQueryCollection q)
     {
-        var parts = q.Where(kv => !string.Equals(kv.Key, "handler", StringComparison.OrdinalIgnoreCase) && !AuditRedaction.IsSecretField(kv.Key))
-            .OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Key + "=" + kv.Value.ToString()).ToList();
+        // DATA-SI3-040: an allow-listed key's value in clear, every other one "(hidden, N chars)"
+        string? Field(string name) => q.TryGetValue(name, out var fv) ? fv.ToString() : null;
+        var parts = q.Where(kv => !string.Equals(kv.Key, "handler", StringComparison.OrdinalIgnoreCase) && !kv.Key.StartsWith("__", StringComparison.Ordinal))
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => kv.Key + "=" + (AuditRedaction.IsClearField(kv.Key, Field) ? kv.Value.ToString() : AuditRedaction.HiddenFor(kv.Key, kv.Value.ToArray()))).ToList();
         var s = string.Join("&", parts);
         return s.Length == 0 ? null : AuditRedaction.Text(s.Length > 2000 ? s[..2000] : s);
     }

@@ -264,7 +264,7 @@
         <!-- Optional KV name input for Create-new + KeyVault storage -->
         <div class="form-grid" data-spn-mode-block="createNew" data-cred-storage-block="KeyVault">
           <div class="field required span-2">
-            <label for="f_kvnew">Key Vault name <span style="color:#888;font-weight:400;">(must already exist; wizard stores the cred here)</span></label>
+            <label for="f_kvnew">Key Vault name <span style="color:#888;font-weight:400;">(must already exist; the wizard stores the sign-in secret and the mail password / OpenAI / Shodan keys here -- never in the configuration file)</span></label>
             <input type="text" id="f_kvnew" data-key="kvName" autocomplete="off"
                    placeholder="kvsiprodcommunityvm01"
                    data-default="kvsiprodcommunityvm01" />
@@ -795,9 +795,9 @@
 
       <div class="card">
         <h3>JSON output sink</h3>
-        <p class="card-sub">When enabled, every engine appends <code>'JSON'</code> to its <code>SI_Sinks_&lt;Engine&gt;</code> array, writing newline-delimited JSON next to the Excel report. Useful for external SIEM ingest or custom analytics. Adds ~10% to runtime.</p>
+        <p class="card-sub">Adds <code>'JSON'</code> to each engine's <code>SI_Sinks_&lt;Engine&gt;</code> list. The asset collections no longer write JSON or Excel files (nothing read them; the collected records always go to the database and, with <code>'LA'</code>, to Log Analytics), so this option writes no files.</p>
         <div class="toggle-group" style="margin-bottom: 4px;">
-          <label><input type="checkbox" id="f_enableJsonSink" data-key="enableJsonSink" /> Enable JSON output for every engine <span class="help" data-tip="Adds 'JSON' to SI_Sinks_RiskAnalysis, SI_Sinks_Endpoint, SI_Sinks_Identity, SI_Sinks_Azure, etc. Files land in DATA/OUTPUT/&lt;EngineName&gt;/&lt;timestamp&gt;.json.">?</span></label>
+          <label><input type="checkbox" id="f_enableJsonSink" data-key="enableJsonSink" /> Enable JSON output for every engine <span class="help" data-tip="Adds 'JSON' to SI_Sinks_Endpoint, SI_Sinks_Identity, SI_Sinks_Azure and SI_Sinks_PublicIP. No JSON files are written: the collections keep their results in the database (and Log Analytics with 'LA').">?</span></label>
         </div>
       </div>
 

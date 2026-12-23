@@ -1429,35 +1429,16 @@ function Invoke-SIOutput {
         if ($disSel.Line) { Write-SIInfo $disSel.Line }
     }
 
-    $outDir = Join-Path ([System.IO.Path]::GetTempPath()) ('si-out-' + $RunContext.RunId)
-    if (-not (Test-Path $outDir)) { New-Item -Path $outDir -ItemType Directory | Out-Null }
+    # DATA-SI3-041: the JSON and Excel outputs are NOT written any more. They were working files in the temp folder that
+    # nothing read (the run's outcome reads only the result TEXT, SI-RunOutcome.ps1), and a stopped process left tenant
+    # data on the disk. A run that still lists them gets one plain result line each; the setting stays valid. Folders
+    # that earlier versions left (si-out-*, older than 2 days, so a run of an older version on the same machine that is
+    # writing its own right now is never touched) are removed.
+    $null = Remove-SIOutputLeftovers -Root ([System.IO.Path]::GetTempPath())
 
     $sinkResults = @{}
-
-    if ($RunContext.Sinks -contains 'JSON') {
-        $jsonPath = Join-Path $outDir ('{0}_Classification.json' -f $RunContext.Engine)
-        $records | ConvertTo-Json -Depth 10 | Out-File -FilePath $jsonPath -Encoding utf8
-        $sinkResults['JSON'] = $jsonPath
-    }
-
-    if ($RunContext.Sinks -contains 'Excel') {
-        $csvPath = Join-Path $outDir ('{0}_Classification.csv' -f $RunContext.Engine)
-        $flat = @(foreach ($r in $records) {
-            [pscustomobject]@{
-                AssetId        = $r.AssetId
-                TimeGenerated  = $r.TimeGenerated
-                SI_RunId       = $r.SI_RunId
-                SI_Classify_Status = $r.SI_Classify_Status
-                SI_Tier        = $r.Verdict.SI_Tier
-                SI_ServiceType = $r.Verdict.SI_ServiceType
-                SI_ServiceName = $r.Verdict.SI_ServiceName
-                SI_Group       = $r.Verdict.SI_Group
-                SI_FP_Meta     = $r.SI_FP_Meta
-                SI_FP_Enrich   = $r.SI_FP_Enrich
-            }
-        })
-        $flat | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8
-        $sinkResults['Excel'] = $csvPath
+    foreach ($fileSink in 'JSON', 'Excel') {
+        if ($RunContext.Sinks -contains $fileSink) { $sinkResults[$fileSink] = 'not written: file outputs are not kept' }
     }
 
     # ---- Log Analytics and the database: two outputs, neither waits for the other ----
@@ -1503,14 +1484,50 @@ function Invoke-SIOutput {
             Write-Warning ('Sink {0}: {1}' -f $k, $v)
             '{0}=FAIL' -f $k
         }
+        # DATA-SI3-041: a file output that is no longer written is its own word, never counted as a written sink
+        elseif ($v -clike 'not written:*') { '{0}=NOT-WRITTEN' -f $k }
         else { '{0}=OK' -f $k }
     }
     $okCount = @($sinkLabels | Where-Object { $_ -like '*=OK' }).Count
+    $notWritten = @($sinkLabels | Where-Object { $_ -like '*=NOT-WRITTEN' }).Count
 
     [pscustomobject]@{
         Stage       = 'Output'
         Count       = $records.Count
         SinkResults = $sinkResults
-        Summary     = ('{0} rows -> {1}/{2} sink(s) OK [{3}]' -f $records.Count, $okCount, $sinkResults.Count, ($sinkLabels -join ' '))
+        Summary     = ('{0} rows -> {1}/{2} sink(s) OK{3} [{4}]' -f $records.Count, $okCount, ($sinkResults.Count - $notWritten), $(if ($notWritten) { ', {0} not written (file outputs are not kept)' -f $notWritten } else { '' }), ($sinkLabels -join ' '))
     }
+}
+
+function Remove-SIOutputRunFolder {
+    <#
+        DATA-SI3-041. Remove ONE run's output working folder: only a folder named si-out-* directly under -Root (the temp
+        folder). $true when it is gone (or was never made), $false when it is still there. Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root)
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+        $parent = [System.IO.Path]::GetDirectoryName($full)
+        if ($parent.TrimEnd('\', '/') -ne [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/') -or [System.IO.Path]::GetFileName($full) -notlike 'si-out-*') { return $false }
+        if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop }
+        -not (Test-Path -LiteralPath $full)
+    } catch { $false }
+}
+
+function Remove-SIOutputLeftovers {
+    <#
+        DATA-SI3-041. The output working folders earlier runs left in -Root (si-out-*, older than -OlderThanDays by their
+        last write) are removed; -Keep (this run's own) and anything else in the folder are never touched. Returns how many
+        were removed. Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$Root, [string]$Keep = '', [double]$OlderThanDays = 2, [datetime]$NowUtc = [datetime]::UtcNow)
+    $n = 0
+    try {
+        $cut = $NowUtc.ToUniversalTime().AddDays(-$OlderThanDays)
+        foreach ($d in @(Get-ChildItem -LiteralPath $Root -Directory -Filter 'si-out-*' -ErrorAction SilentlyContinue)) {
+            if ($d.Name -eq $Keep -or $d.LastWriteTimeUtc -ge $cut) { continue }
+            if (Remove-SIOutputRunFolder -Path $d.FullName -Root $Root) { $n++ }
+        }
+    } catch { }
+    $n
 }

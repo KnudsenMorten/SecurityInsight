@@ -59,11 +59,57 @@ END
 '@
 }
 
+# DATA-SI3-040: the ONE rule of what a printed or recorded value may show lives in engine\_shared\SI-Redact.ps1; the
+# functions below are thin wrappers that keep their names for the callers and tests.
+$__siRedactLib = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-Redact.ps1')
+if (Test-Path -LiteralPath $__siRedactLib) { . $__siRedactLib }
+Remove-Variable -Name '__siRedactLib' -ErrorAction SilentlyContinue
+
 function Test-SIAuditSecretName {
-    <# PURE. A field whose value is a secret or a credential -- never written to the trail (the web app's rule). #>
+    <# PURE. A field whose value looks like a secret or a credential -- never in clear, even when allow-listed (the shared
+       check, Test-SIRedactSecretName; the web app's twin is AuditRedaction.IsSecretField). #>
     param([AllowEmptyString()][string]$Name)
-    if ($Name.StartsWith('__')) { return $true }
-    $Name -match '(?i)(secret|password|passwd|^pwd$|token|^otp|otp$|^pin$|code$|credential|apikey|api_key|signature|cookie|^t$|^sig$)'
+    Test-SIRedactSecretName -Name $Name
+}
+
+# DATA-SI3-040: THE ALLOW-LIST of a job's Before / After. A value is written in clear only when its key is here (and does
+# not look like a secret, Test-SIAuditSecretName); every other value is written as "(hidden, N chars)" -- the key is still
+# listed, so the row says what the change touched. The keys are those SecurityInsight's own jobs and setup scripts pass
+# (Write-SIAuditEvent -Before / -After, the wrappers that hand theirs on, and the attribution keys this file adds).
+# SIv3-AuditTrail.Tests.ps1 scans the shipped code: a NEW key fails it until it is added here on purpose.
+$script:SIAuditClearFields = @(
+    'absent', 'acknowledgeAll', 'acknowledged', 'Action', 'AllowClose', 'AllowCreate', 'already', 'appliedBy',
+    'appliedJob', 'approvedBy', 'area', 'asset', 'assets', 'backupId', 'backupIds', 'by', 'CameBack', 'cancelledBy',
+    'Category', 'change', 'changedSince', 'claimed', 'Closed', 'collection', 'collectionId', 'collections',
+    'collectionTimeUtc', 'Connector', 'CorrelationId', 'create', 'customer', 'Cutoff', 'cutoffUtc', 'Cve', 'dataOut',
+    'day', 'db', 'DecidedBy', 'desired', 'detail', 'Errors', 'events', 'execution', 'externalKeysAccepted', 'findings',
+    'findingsMoved', 'fingerprint', 'flowRunId', 'flowSetBy', 'for', 'from', 'fromName', 'fromStep', 'GraceDays',
+    'guard', 'held', 'how', 'identityLedger', 'index', 'initiatedBy', 'job', 'jobRun', 'KeptChecked', 'KeptFewer',
+    'KeptGrew', 'KeptSysId', 'Kind', 'kinds', 'LastSeen', 'level', 'lockReleased', 'mail', 'markedPartial', 'mb',
+    'measured', 'merge', 'merged', 'metadataRows', 'method', 'missing', 'Mode', 'months', 'Name', 'noChange',
+    'NotClosing', 'NotEmpty', 'NotSent', 'notStopped', 'Oid', 'Ok', 'op', 'Opened', 'outcome', 'partial',
+    'pausedMinutes', 'percent', 'pipeline', 'PlanClose', 'PlanOpen', 'PlanReopen', 'PlanUpdate', 'purged',
+    'reactivate', 'readBack', 'reason', 'records', 'refused', 'Released', 'ReleasedBy', 'removed', 'Reopened',
+    'reports', 'request', 'requestedBy', 'requestId', 'result', 'retentionDays', 'retire', 'retireAfterRuns',
+    'RetiredAs', 'RetiredSysId', 'role', 'rows', 'rowState', 'run', 'RunId', 'scope', 'seen', 'Settings', 'severity',
+    'skipped', 'snapshot', 'stage', 'State', 'status', 'steps', 'stopped', 'summary', 'SysId', 'table', 'tables',
+    'target', 'telemetry', 'ticket', 'to', 'toName', 'trigger', 'trips', 'TwinSysId', 'undoneRun', 'update', 'Updated',
+    'value', 'verified', 'version', 'via', 'why', 'wouldRetire', 'written'
+)
+
+function Test-SIAuditClearName {
+    <# PURE. Whether a Before / After key's value is written in clear: on the allow-list and not secret-looking (the shared
+       rule, Test-SIRedactClear). #>
+    param([AllowEmptyString()][string]$Name)
+    Test-SIRedactClear -Name $Name -AllowList $script:SIAuditClearFields
+}
+
+function Get-SIAuditHiddenText {
+    <# PURE. What the trail says for a value it does not write: a key whose NAME looks secret gives nothing away -- a plain
+       '(hidden)', never its length (as in 3.1.110); any other key off the allow-list says how long its value was. #>
+    param([AllowNull()]$Value, [AllowEmptyString()][string]$Name)
+    if ($Name -and (Test-SIAuditSecretName -Name $Name)) { return '(hidden)' }
+    Get-SIRedactedText -Value $Value -Style Trail
 }
 
 function ConvertTo-SIAuditText {
@@ -75,21 +121,44 @@ function ConvertTo-SIAuditText {
     $t
 }
 
-function ConvertTo-SIAuditJson {
-    <# PURE. A before / after state as compact JSON with every secret-named field hidden (one level of a hashtable or object). #>
-    param($InputObject)
-    if ($null -eq $InputObject) { return $null }
-    if ($InputObject -is [string]) { return (ConvertTo-Json -InputObject (ConvertTo-SIAuditText -Text $InputObject -Max 4000) -Compress) }
+function ConvertTo-SIAuditValue {
+    <# PURE. One Before / After table with the allow-list applied at every level (DATA-SI3-040): an allow-listed key keeps
+       its value (text cut of token-shaped runs, a nested table or a list of tables walked the same way), every other key's
+       value becomes "(hidden, N chars)". #>
+    param($InputObject, [int]$Depth = 0)
     $o = [ordered]@{}
     $isDict = $InputObject -is [System.Collections.IDictionary]
     $names = if ($isDict) { @($InputObject.get_Keys() | ForEach-Object { [string]$_ }) } else { @($InputObject.PSObject.Properties | ForEach-Object { [string]$_.Name }) }
     foreach ($k in $names) {
         $v = if ($isDict) { $InputObject[$k] } else { $InputObject.$k }
-        if (Test-SIAuditSecretName -Name $k) { $o[$k] = '(hidden)' }
-        elseif ($v -is [string]) { $o[$k] = ConvertTo-SIAuditText -Text $v -Max 2000 }
-        else { $o[$k] = $v }
+        if (-not (Test-SIAuditClearName -Name $k)) { $o[$k] = Get-SIAuditHiddenText -Value $v -Name $k; continue }
+        $o[$k] = ConvertTo-SIAuditItem -Value $v -Depth $Depth
     }
-    ConvertTo-Json -InputObject $o -Depth 5 -Compress
+    $o
+}
+
+function ConvertTo-SIAuditItem {
+    <# PURE. The value of an allow-listed key: text cut, a table walked, a list walked item by item; deeper than 4 levels
+       a table is hidden. #>
+    param($Value, [int]$Depth = 0)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [string]) { return (ConvertTo-SIAuditText -Text $Value -Max 2000) }
+    if ($Value -is [ValueType]) { return $Value }
+    if ($Value -is [System.Collections.IDictionary] -or $Value -is [System.Management.Automation.PSCustomObject]) {
+        if ($Depth -ge 4) { return (Get-SIAuditHiddenText -Value $Value) }
+        return (ConvertTo-SIAuditValue -InputObject $Value -Depth ($Depth + 1))
+    }
+    if ($Value -is [System.Collections.IEnumerable]) { return , @(@($Value) | ForEach-Object { ConvertTo-SIAuditItem -Value $_ -Depth ($Depth + 1) }) }
+    ConvertTo-SIAuditText -Text ([string]$Value) -Max 2000
+}
+
+function ConvertTo-SIAuditJson {
+    <# PURE. A before / after state as compact JSON: only allow-listed keys keep their value, every other one is
+       "(hidden, N chars)" (DATA-SI3-040; nested tables the same way). A plain text is cut of token-shaped runs. #>
+    param($InputObject)
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [string]) { return (ConvertTo-Json -InputObject (ConvertTo-SIAuditText -Text $InputObject -Max 4000) -Compress) }
+    ConvertTo-Json -InputObject (ConvertTo-SIAuditValue -InputObject $InputObject) -Depth 8 -Compress
 }
 
 function Get-SIAuditActor {

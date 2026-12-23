@@ -265,6 +265,15 @@ if ($v1Applies -and $store -and $store.Invoke) {
 $v1Parity = if ($v1Applies) { Get-SIV1ParitySettingRows -Rows @($plan.Rows) -Existing $v1Existing } else { @{ Rows = @($plan.Rows); Forced = @() } }
 $plan.Rows = $v1Parity.Rows
 if (-not $Apply -and $v1Applies) { foreach ($l in (Get-SIV1ParityLines -Forced @($v1Parity.Forced) -Connectors $v1ConnsSeen -Applied $false)) { Write-Host ('[INFO] ' + $l) -ForegroundColor Yellow } }
+# DATA-SI3-019: the plan says what -Apply will do -- a setting changed in the database since it was imported is KEPT
+if (-not $Apply -and $store) {
+    try {
+        $guardPlan = Get-SIProImportSettingGuard -Rows @($plan.Rows) -Existing @(Read-SIProImportSettingRows -Store $store) -Forced @($v1Parity.Forced) -Resets @(Read-SIProImportSettingResets -Store $store)
+        foreach ($k in @($guardPlan.Kept)) { Write-Host ('  keep    {0}' -f $k.Text) -ForegroundColor Yellow }
+        Write-Host ("[INFO] settings: {0} to write, {1} already the same, {2} kept (changed in the database since the import)" -f @($guardPlan.Write).Count, @($guardPlan.Same).Count, @($guardPlan.Kept).Count)
+        $null = Add-SIProImportKeptInfo -Plan $plan -Kept @($guardPlan.Kept)
+    } catch { Write-Host ("[WARN] the settings in the database could not be read ({0}) -- the plan cannot say which would be kept" -f $_.Exception.Message) -ForegroundColor Yellow }
+}
 if (-not $Apply) { Write-Host '[INFO] nothing written -- run with -Apply to write the import.'; $code = & $finish $false; exit $code }
 
 if (-not $store) { throw 'nothing written: -Apply needs the Pro database (SI_ProSqlServer / SI_ProSqlDatabase, or -Server / -Database)' }
@@ -281,14 +290,12 @@ trap {
         -Outcome 'error' -OutcomeText $_.Exception.Message -CorrelationId $auditCid -After (& $auditCounts)) }
     break
 }
-foreach ($r in $plan.Rows) {
-    $srcText = if ($r.PSObject.Properties['Source'] -and $r.Source) { [string]$r.Source } else { 'the custom file' }
-    # a row the import made itself (the v2.2 import check) has no line: the reason names no line
-    if ($null -ne $r.Line -and "$($r.Line)" -ne '' -and "$($r.Line)" -ne '0') { $srcText = '{0}, line {1}' -f $srcText, $r.Line }
-    if ($r.KeyVaultSecretName) { Set-SIProSetting -Store $store -Catalog $catalog -Name $r.Name -Scope $r.Scope -Action Set -KeyVaultSecretName $r.KeyVaultSecretName -ChangedBy $by -Reason ('imported from {0} (Key Vault reference)' -f $srcText) }
-    else { Set-SIProSetting -Store $store -Catalog $catalog -Name $r.Name -Scope $r.Scope -Action Set -Value $r.Value -ChangedBy $by -Reason ('imported from {0}' -f $srcText) }
-}
-Write-Host ("[OK]   {0} setting(s) imported into {1}" -f @($plan.Rows).Count, $store.Name)
+# DATA-SI3-019: never over a newer database value -- a row changed since it was imported (the web app, the updater, setup)
+# is KEPT and listed; a row already the same is not written again (a re-run writes nothing). Forced V1-parity rows: written.
+$settingGuard = Invoke-SIProImportSettingWrites -Store $store -Catalog $catalog -Rows @($plan.Rows) -Forced @($v1Parity.Forced) -By $by
+foreach ($k in @($settingGuard.Kept)) { Write-Host ('  keep    {0}' -f $k.Text) -ForegroundColor Yellow }
+$null = Add-SIProImportKeptInfo -Plan $plan -Kept @($settingGuard.Kept)
+Write-Host ("[OK]   settings in {0}: {1} written, {2} already the same, {3} kept (changed in the database since the import)" -f $store.Name, @($settingGuard.Write).Count, @($settingGuard.Same).Count, @($settingGuard.Kept).Count)
 foreach ($r in $docPlan.Rows) {
     Set-SIProDocument -Store $store -Kind $r.Kind -Key $r.Key -Action Set -Body $r.Body -ChangedBy $by -Reason ('imported from {0}' -f $r.Source)
 }

@@ -68,7 +68,7 @@ Describe 'names: what the option creates (framework 12.11c)' {
         foreach ($v in @($n.Values)) { $v | Should -Not -Match '(?i)prod|community|\bpro\b|r0|r1|r2|-ca\b|ring' }
         @(Get-SIPrivateEndpointTargets -SqlServerId 'a' -KeyVaultId 'b' -StorageAccountId 'c' -RegistryId 'd' | ForEach-Object Name) | Should -Be @('pe-si-sql', 'pe-si-vault', 'pe-si-blob', 'pe-si-queue', 'pe-si-table', 'pe-si-registry')
     }
-    It 'a Community install (no database server) gets no database endpoint' {
+    It 'an install whose database server is not found gets no database endpoint' {
         @(Get-SIPrivateEndpointTargets -KeyVaultId 'b' -StorageAccountId 'c' -RegistryId 'd' | ForEach-Object Kind) | Should -Not -Contain 'sql'
     }
 }

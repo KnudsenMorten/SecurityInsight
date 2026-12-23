@@ -9,7 +9,7 @@
     a second Risk Analysis. data-model\summary-groupings.locked.json declares them (keys and measures); this file is the ONE
     engine function that computes them, Invoke-SISummaryGrouping:
 
-      * -Rows / -Pager  the Detailed result in the run (Community: no SQL -- its management mail and outputs read it);
+      * -Rows / -Pager  the Detailed result in the run (a run that does not stream to the database -- its management mail and outputs read it);
       * -AsSql          the statement that computes the very same groupings for ONE stored collection (@CollectionId) in the
                         Pro database and writes them, typed and indexed, into sidata.SummaryGroup / SummaryGroupCounted /
                         SummaryGroupState (the data sync runs it: engine\pro-data\_shared\SI-DataSummaryGroups.ps1).

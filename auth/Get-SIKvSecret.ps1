@@ -20,7 +20,7 @@
         . "$PSScriptRoot\..\auth\Get-SIKvSecret.ps1"
         $kv = '<your-key-vault-name>'
         $global:SI_Shodan_ApiKey = Get-SIKvSecret -VaultName $kv -SecretName 'SI-Shodan-ApiKey'
-        $global:OpenAI_apiKey    = Get-SIKvSecret -VaultName $kv -SecretName 'OpenAI-ApiKey'
+        $global:OpenAI_apiKey    = Get-SIKvSecret -VaultName $kv -SecretName 'SI-OpenAI-Key'
 
     Storage needs no secret: it is reached with the signed-in identity's Storage
     Blob/Table/Queue Data Contributor roles.

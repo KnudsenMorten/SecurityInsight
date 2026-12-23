@@ -91,8 +91,17 @@
       "file": "engine/_shared/SI-Pipeline.ps1",
       "kind": "insert",
       "target": "cfg.pipelinequeue",
+      "count": 2,
+      "reason": "safe (checked 2026-12-04; EnqueueExecution 2026-12-21, #1761): the same statement first looks for a Queued request of the same pipeline, scope and target under UPDLOCK, HOLDLOCK and answers it as Deduplicated -- a redo after the COMMIT finds the request the first attempt queued. EnqueueExecution (#1750) looks before that for a row of the same job execution in any state (UPDLOCK, HOLDLOCK) -- the first attempt stamped it in the same transaction, so a redo answers SameExecution and inserts nothing; the row stays Queued and the drain (NextQueued) still runs it once",
+      "requires": "WHERE PipelineId = N'daily' AND Scope = @Scope AND Target = @Target AND State = N'Queued'"
+    },
+    {
+      "file": "engine/_shared/SI-Pipeline.ps1",
+      "kind": "add",
+      "target": "AlsoExecutions@cfg.pipelinequeue",
       "count": 1,
-      "reason": "safe (checked 2026-12-04): the same statement first looks for a Queued request of the same pipeline, scope and target under UPDLOCK, HOLDLOCK and answers it as Deduplicated -- a redo after the COMMIT finds the request the first attempt queued"
+      "reason": "safe (#1760, reviewed 2026-12-21, #1761): a list append, not a sum -- its own WHERE appends the execution only when the list does not hold it yet (CHARINDEX ... = 0), so a redo leaves the list unchanged; and the lookup before it (AlsoExecutions holds @e) answers a redo as SameExecution first",
+      "requires": "CHARINDEX(N''|'' + @e + N''|'', ISNULL(AlsoExecutions, N'''')) = 0"
     },
     {
       "file": "engine/_shared/SI-ReleaseControl.ps1",

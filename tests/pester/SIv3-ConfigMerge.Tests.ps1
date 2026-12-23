@@ -73,6 +73,24 @@ Describe 'Update-SICustomConfigFile -- backup, BOM, and no rewrite when nothing 
             (Update-SICustomConfigFile -Path $p -Generated "`$global:SI_New = 1`r`n").Backup | Should -BeNullOrEmpty
         } finally { Remove-Item -Path "$p*" -Force -ErrorAction SilentlyContinue }
     }
+    It 'DATA-SI3-B008: the backup holds no secret value -- top level or inside a block -- while the live file is untouched' {
+        $text = "`$global:SI_Name = 'keep'`r`n`$global:OpenAI_apiKey = 'old-oai-777'`r`nif (`$true) { `$global:SHODAN_ApiKey = `"old-sho-888`" }`r`n`$global:SpnSecretName = 'a-name-stays'`r`n"
+        $p = New-TempFile $text
+        try {
+            $r = Update-SICustomConfigFile -Path $p -Generated "`$global:SI_New = 1`r`n"
+            $bak = [IO.File]::ReadAllText($r.Backup)
+            $bak | Should -Not -Match 'old-oai-777'
+            $bak | Should -Not -Match 'old-sho-888'
+            $bak | Should -Match "SI_Name = 'keep'"
+            $bak | Should -Match "SpnSecretName = 'a-name-stays'" -Because 'a secret NAME is not a value'
+            [IO.File]::ReadAllText($p) | Should -Match 'old-oai-777' -Because 'the merge never changes a value of the live file'
+        } finally { Remove-Item -Path "$p*" -Force -ErrorAction SilentlyContinue }
+    }
+    It 'DATA-SI3-B008: the secret settings include every catalog secret that holds a value' {
+        $n = @(Get-SIConfigSecretSettingNames)
+        foreach ($x in 'SMTPPassword', 'OpenAI_apiKey', 'SI_Shodan_ApiKey', 'SHODAN_ApiKey', 'SI_SPN_Secret', 'SI_Graph_Secret', 'SI_LogIngest_Secret', 'SpnClientSecret') { $n | Should -Contain $x }
+        $n | Should -Not -Contain 'SpnSecretName'
+    }
 }
 
 Describe 'END TO END -- the wizard writer upgrades a real existing config with -Merge' {

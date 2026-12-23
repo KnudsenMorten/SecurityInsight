@@ -13,7 +13,7 @@
     on the connection the run already has ($global:SI_ProSettingsStore; the engine role holds SELECT / INSERT / UPDATE on
     cfg.InstallState, SI-EngineGrants.ps1 -- the TenantSize mark's way, SI-TenantSizeMark.ps1). No new right.
     The value is compact JSON: {"<source>":{"runs":n,"since":"<utc>"}}. A source that completes is taken out (the count
-    starts again); a source not read this run is kept as it was. Community has no Pro database: the count is not known
+    starts again); a source not read this run is kept as it was. Without the database open in the run: the count is not known
     (each item HeldRuns 1, never escalated) and nothing is written.
     NEVER throws to the collection. PS 5.1 + 7.
 #>

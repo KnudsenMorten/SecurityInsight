@@ -619,15 +619,18 @@ function Get-SIDevLayerValues {
     $map
 }
 
-$script:SIDevSecretName = '(?i)(secret|password|passwd|pwd|api_?key|token|connectionstring|accountkey|thumbprint|sas)'
+# DATA-SI3-040: whether a setting's value may be read into the report is the ONE shared rule (SI-Redact.ps1): a
+# non-secret setting of the catalog, and a name that does not look like a secret. Loaded beside this file.
+if (Test-Path -LiteralPath ([System.IO.Path]::Combine($PSScriptRoot, 'SI-Redact.ps1'))) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-Redact.ps1')) }
 
 function Read-SICommunityDeviationInput {
     <#
         Reads a Community / VM install's custom files and the shipped files they deviate from. Nothing is written.
           settings     config\SecurityInsight.custom.ps1 and launcher\<engine>\LauncherConfig.custom.ps1, against the
                        shipped defaults (launcher\_lib\SecurityInsight.shared-defaults.ps1 and each engine's
-                       LauncherConfig.defaults.ps1) -- or a settings catalog, when -CatalogPath names one. A secret
-                       (by the catalog, else by its name) is never read into the report.
+                       LauncherConfig.defaults.ps1) -- or a settings catalog, when -CatalogPath names one. A value is
+                       read into the report only for a non-secret setting of the catalog (-CatalogPath, else the
+                       install's own) whose name does not look like a secret (SI-Redact.ps1); any other is a secret.
           exclusions   <SettingsPath>\RiskAnalysisGlobalExclusions.custom.json, <Report>.exclude.custom.json (and a
                        report's <Report>.exclude.json when it has no custom file -- the engine reads it then).
           weights      <SettingsPath>\riskscore_weighted.schema.custom.json
@@ -673,6 +676,9 @@ function Read-SICommunityDeviationInput {
         [pscustomobject]@{ Has = $false; Value = $null }
     }
     $settings = New-Object System.Collections.Generic.List[object]
+    # DATA-SI3-040: the allow-list -- the catalog named, else the install's own; none readable = every value a secret
+    $canRedact = [bool](Get-Command -Name Test-SIRedactClear -ErrorAction SilentlyContinue)
+    $redactCatalog = if (-not $canRedact) { $null } elseif ($CatalogPath) { Get-SIRedactCatalog -Path $CatalogPath } else { Get-SIRedactCatalog -SIRoot $SIRoot }
     $customs = @(@{ Scope = 'solution'; Engine = ''; Path = (Join-Path (Join-Path $SIRoot 'config') 'SecurityInsight.custom.ps1') })
     foreach ($e in $engineDefaults.Keys) { $customs += @{ Scope = ('engine:' + $e); Engine = $e; Path = (Join-Path (Join-Path $launcher $e) 'LauncherConfig.custom.ps1') } }
     foreach ($cf in $customs) {
@@ -680,8 +686,7 @@ function Read-SICommunityDeviationInput {
         $file = & $touch $cf.Path
         $vals = Get-SIDevLayerValues -Path $cf.Path
         foreach ($n in @($vals.Keys | Sort-Object)) {
-            $cs = $catalog[$n]
-            $secret = if ($cs) { [bool]$cs.secret } else { $n -match $script:SIDevSecretName }
+            $secret = -not ($canRedact -and (Test-SIRedactClear -Name $n -Catalog $redactCatalog))
             $def = & $defaultOf $n $cf.Engine
             $settings.Add([pscustomobject]@{ Name = $n; Scope = $cf.Scope; File = $file; Literal = $vals[$n].Literal
                 Value = $(if ($secret) { $null } else { $vals[$n].Value }); HasDefault = $def.Has; Default = $def.Value; Secret = $secret })

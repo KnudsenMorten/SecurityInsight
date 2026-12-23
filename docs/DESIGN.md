@@ -7757,7 +7757,7 @@ it lacks in one marked block — after writing a backup of the previous file.
 
 ### 2b. Changing settings
 
-Community: edit the custom files (`config\SecurityInsight.custom.ps1` and the engines' `LauncherConfig.custom.ps1`); the shipped defaults stay untouched and your file wins. SecurityInsight Pro keeps every setting in its database and changes them in its web app, with a review before saving and a change history.
+Every install -- Community and Pro -- has its own database and keeps its settings there; you change them in the web app (Configuration > Settings), with a review before saving and a change history. The report and notification settings pages are part of SecurityInsight Pro. The custom files (`config\SecurityInsight.custom.ps1` and the engines' `LauncherConfig.custom.ps1`) are the way of older installs without a database: there the shipped defaults stay untouched and your file wins.
 
 **Every setting explains itself.** Each of the roughly 300 settings has:
 
@@ -7825,6 +7825,12 @@ connection string) is skipped, and the bootstrap passes the secrets an engine ne
 (Azure OpenAI key, Shodan key, Pro licence). Storage needs no secret: every job reaches it with its own
 identity. Azure OpenAI is optional: without it the job runs without AI classification. The bootstrap creates one job per engine, including trend (and the Pro engines when
 their code is present), each on its own schedule after the engines it reads.
+
+**The Azure OpenAI key has one Key Vault secret name: `SI-OpenAI-Key`.** Setup, the web app and the update write the key
+only under that name. Older installs stored it as `OpenAI-ApiKey`; every reader takes `SI-OpenAI-Key` first and then
+`OpenAI-ApiKey`, permanently, so those installs keep working without any change. Nothing is copied from the old name to the
+new one. The reason: a second readable name is a small risk, while copying would need a new write right in every customer's
+Key Vault (for the updater, or for a support sign-in), which is a bigger one. A key entered again is stored as `SI-OpenAI-Key`.
 
 Setup records where the containers live (`SI_Bootstrap_ResourceGroupName`, `SI_Bootstrap_AcrName`,
 `SI_Bootstrap_SubscriptionId`) so later updates find them; an install made before 3.0 records them once
@@ -11122,7 +11128,7 @@ has to be set.
   on a name (`Invoke-SIUpdaterInstallNames`): the job's own variables win, its own execution names the updater
   (`CONTAINER_APP_JOB_NAME`) when no variable does, else what is recorded, else today's name; stored only when it
   changes; never fails the run. **This is how an existing install reaches the recorded state -- by the update, never by
-  hand**: the first run after this release records today's names. Community (no Pro database): nothing stored, the
+  hand**: the first run after this release records today's names. An install without a database: nothing stored, the
   names resolve the same way.
 - **Setup records the names on the updater job** (`setup/Install-SIUpdaterJob.ps1` sets `SI_UPDATER_WEB_APP`,
   `SI_UPDATER_MCP_APP`, `SI_UPDATER_JOB_NAME` from `-WebAppName`, `-McpAppName`, `-JobName`); the guided install passes
@@ -11474,7 +11480,7 @@ is `Invoke-SIUpdaterDatabase` (`container/updater/_shared/SI-UpdaterDatabase.ps1
 
 A refused set trips `schema.gate.refused`; a failed file or grant trips `update.schema.failed` (Guards view, mail,
 telemetry). Either way `Invoke-SIUpdaterRoll` returns Code 1 with the reason, nothing is built or rolled, and the run's
-`UpdateState` says *"the database was not updated, so nothing was rolled: ..."*. No Pro database (Community, VM) or a
+`UpdateState` says *"the database was not updated, so nothing was rolled: ..."*. No database (an older VM install) or a
 release without `SI-ProSchema.ps1` = skipped. **Rights:** the updater's identity is a deploy identity of the same trust as
 setup, never a runtime one (the jobs, the web app and the MCP server stay ordinary database users). Its database rights are
 in [A2b](#a2b-rights-per-identity); they are given by the database setup job, or once with
@@ -13979,12 +13985,12 @@ against ONE list, `config/permissions.locked.json` (which identity each engine r
 |---|---|---|
 | Application permissions (Microsoft Graph, Microsoft Threat Protection, Defender for Endpoint) | the `roles` claim of the engine's own access token for that API | the token the engine needs anyway |
 | Azure | one read of the caller's own permissions (`Microsoft.Authorization/permissions`) at the collection scope: Reader (`*/read`); asset tagging also Tag Contributor, only while it may write | one call |
-| Pro database (SecurityInsight Pro only) | the settings layer's sign-in: refused = no database user; after sign-in `IS_ROLEMEMBER` for the roles | one query |
+| The database (every install, Community and Pro) | the settings layer's sign-in: refused = no database user; after sign-in `IS_ROLEMEMBER` for the roles | one query |
 
 The check never stops a run: what cannot be read is *not checked*, never *missing*, and a permission the run actually
 needs still fails the run exactly as before. The run-health END record carries the result in `PermissionGaps` (JSON:
 the engine, the identity's client id, each gap with how to fix it, and what could not be checked; empty when the run
-did no check). The Community edition has no database area. In the Pro web app, **Get Started > Permissions** reads the
+did no check). A run whose settings layer did not sign in to the database has no database area. In the Pro web app, **Get Started > Permissions** reads the
 newest check of each engine from the last 7 days: done when nothing is missing; it lists the gaps per identity with the
 fix.
 

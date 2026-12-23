@@ -3068,12 +3068,20 @@ function Get-SIInstallStepTable {
         Update-SIInstallConfigFile -Ctx $ctx
         # The keys -- never wizard answers: asked for here, only when the feature is on, and written straight to the vault.
         $want = @()
-        if ([bool]$v['aiClassification']) { $want += [pscustomobject]@{ Name = 'OpenAI-ApiKey'; Label = 'Azure OpenAI key' } }
+        # The OpenAI key is written as SI-OpenAI-Key (the one name). DATA-SI3-042: OpenAI-ApiKey stays readable for good (Invardia
+        # 2026-12-22: no copy, no new write right at customer installs); SI-OpenAI-Key is the only name written -- a vault that
+        # already holds the older name counts as "already stored" and is not asked again.
+        if ([bool]$v['aiClassification']) { $want += [pscustomobject]@{ Name = 'SI-OpenAI-Key'; Label = 'Azure OpenAI key'; AlsoStoredAs = @('OpenAI-ApiKey') } }   # DATA-SI3-042: read only
         if ([bool]$v['shodan'])           { $want += [pscustomobject]@{ Name = 'SI-Shodan-ApiKey'; Label = 'Shodan API key' } }
         if ([string]$v['mailMode'] -eq 'smtp' -and "$($v['smtpUser'])".Trim()) { $want += [pscustomobject]@{ Name = 'SI-Smtp-Password'; Label = ('SMTP password for {0}' -f $v['smtpUser']) } }
         $stored = @(); $already = @(); $later = @()
         foreach ($w in $want) {
             $s = $null; try { $s = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIAzKeyVaultSecret' -Arguments ([ordered]@{ VaultName = $n.KeyVault; Name = $w.Name; ErrorAction = 'SilentlyContinue' }) } catch { }
+            # DATA-SI3-042: the older name of the same key (read only, never written)
+            foreach ($alt in @(if ($w.PSObject.Properties['AlsoStoredAs']) { $w.AlsoStoredAs })) {
+                if ($s) { break }
+                try { $s = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIAzKeyVaultSecret' -Arguments ([ordered]@{ VaultName = $n.KeyVault; Name = [string]$alt; ErrorAction = 'SilentlyContinue' }) } catch { }
+            }
             if ($s) { $already += $w.Label; continue }
             if (-not [bool](& $ctx.Seams.IsInteractive)) { $later += $w; continue }
             $sec = & $ctx.Seams.ReadSecret ('{0} (not shown; Enter to skip)' -f $w.Label)

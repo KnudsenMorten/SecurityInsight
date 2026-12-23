@@ -720,8 +720,9 @@ if ($account) {
 }
 
 $__endpoint = if ($account -and $account.properties -and $account.properties.endpoint) { $account.properties.endpoint } else { '(not found)' }
-$__key1     = if ($keys -and $keys.key1) { $keys.key1 } else { '(not available)' }
-$__key2     = if ($keys -and $keys.key2) { $keys.key2 } else { '(not available)' }
+# DATA-SI3-B008: a key is never printed -- only whether the account has it
+$__key1     = if ($keys -and $keys.key1) { '(present -- not shown; keep it only in Key Vault, secret SI-OpenAI-Key)' } else { '(not available)' }
+$__key2     = if ($keys -and $keys.key2) { '(present -- not shown)' } else { '(not available)' }
 
 Write-Host ""
 Write-Host "==================== RESULT ===================="
@@ -777,7 +778,8 @@ Write-Host "  Copy into LauncherConfig.custom.ps1 (SecurityInsight_RiskAnalysis)
 Write-Host "  (the BuildSummaryByAI master toggle is REQUIRED -- without it, the engine ignores the OpenAI_* values and skips the AI summary entirely)" -ForegroundColor Yellow
 Write-Host ""
 Write-Host  "    `$Global:BuildSummaryByAI           = `$true"                     -ForegroundColor Green
-Write-Host ("    `$Global:OpenAI_apiKey              = `"{0}`"   # optional: only the fallback -- the engine signs in with its own identity (see section 10)" -f $AI_apiKey)     -ForegroundColor White
+# DATA-SI3-B008: the key itself is never printed (nor written to a file) -- only where it is kept: Key Vault secret SI-OpenAI-Key
+Write-Host  "    `$Global:OpenAI_apiKey              = & { . ([IO.Path]::Combine(`$PSScriptRoot, '..', 'auth', 'Get-SIKvSecret.ps1')); Get-SIKvSecret -VaultName '<your-key-vault>' -SecretName 'SI-OpenAI-Key' }   # optional: only the fallback -- the engine signs in with its own identity (see section 10); store the key in your Key Vault as secret SI-OpenAI-Key, never in a file" -ForegroundColor White
 Write-Host ("    `$Global:OpenAI_endpoint            = `"{0}`"" -f $AI_endpoint)   -ForegroundColor White
 Write-Host ("    `$Global:OpenAI_deployment          = `"{0}`"" -f $AI_deployment) -ForegroundColor White
 Write-Host ("    `$Global:OpenAI_apiVersion          = `"{0}`"" -f $AI_apiVersion) -ForegroundColor White

@@ -28,7 +28,7 @@ This starts a localhost-only `HttpListener` on a free localhost port chosen at s
 The listener exposes:
 - `GET /` -- the wizard HTML (all assets served from disk, no remote URLs).
 - `GET /api/state` -- introspection: which backend cmdlets are present, whether `/api/apply` is callable.
-- `POST /api/apply` -- the workhorse. Accepts the wizard state JSON, runs `New-SISpn` → `Initialize-SIInfra` → `Write-SICustomConfig` → `Set-SIEntraDiagnosticSetting` (phase 4, gated on the wizard toggle, default on) in sequence, returns `{ ok, phase, phaseStatus, spn, infra, configFile, entraDiag, log }`.
+- `POST /api/apply` -- the workhorse. Accepts the wizard state JSON, runs `New-SISpn` → `Initialize-SIInfra` → `Write-SICustomConfig` → `Set-SIEntraDiagnosticSetting` (phase 4, gated on the wizard toggle, default on) in sequence, returns `{ ok, phase, phaseStatus, spn, infra, configFile, entraDiag, log }`. The SMTP password and the Azure OpenAI and Shodan keys are stored ONLY in the install's Key Vault (secrets `SI-Smtp-Password`, `SI-OpenAI-Key`, `SI-Shodan-ApiKey`, read back after the write); the configuration file reads them from there on every load and never holds the value. Without a Key Vault name, Apply stops before the file is written.
 - `POST /api/validate-name` -- name-format check (stub; client-side validation already covers most cases).
 - `GET /api/log-stream` -- SSE event stream (stub).
 
@@ -82,7 +82,7 @@ setup/ConfigWizard/
   backend/
     New-SISpn.ps1                    -- provisions the Entra app reg + SP + cred + Graph perms + RBAC
     Initialize-SIInfra.ps1           -- provisions LA workspace + DCE + Storage (RBAC-only)
-    Write-SICustomConfig.ps1         -- renders config\SecurityInsight.custom.ps1 from collected state
+    Write-SICustomConfig.ps1         -- renders config\SecurityInsight.custom.ps1 from collected state (secrets: Key Vault only)
     Set-SIEntraDiagnosticSetting.ps1 -- creates tenant-level Entra ID Diagnostic Setting (Phase 4)
 ```
 

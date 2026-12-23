@@ -31,6 +31,9 @@
     PS 5.1 and 7.
 #>
 
+# DATA-SI3-040: the ONE rule of what a printed value may show (the settings notice uses it)
+$siFrRedact = [System.IO.Path]::Combine($PSScriptRoot, 'SI-Redact.ps1')
+if (Test-Path -LiteralPath $siFrRedact) { . $siFrRedact }
 # the install-state blob (a container) goes through SI's Azure wrappers: load them where this file is
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-AzRest.ps1') }
 # Pro: what the install now does with Invardia by itself, and its two switches (the one-time 'pro-auto' notice)
@@ -53,7 +56,6 @@ $script:SIFirstRun = @{
     # The engines where WhatIfMode in the configuration is KEPT: asset tagging changes the customer's own resources,
     # and "report only" is what 2.2 did with it too.
     DryRunConfigEngines = @('assettagging', 'asset-tagging')
-    SecretNameRe   = '(?i)Secret|Password|Pwd|ApiKey|Api_Key|AccessKey|Token(?!Lifetime)|ConnectionString|StorageKey|Cert(?:ificate)?Thumbprint'
 }
 
 # =====================================================================================================================
@@ -126,10 +128,12 @@ function Resolve-SIConfigDryRun {
 }
 
 function ConvertTo-SISettingDisplay {
-    <# PURE. A setting value as one short, readable line. Secret-looking names are never shown. #>
+    <# PURE. A setting value as one short, readable line. Shown only for a non-secret setting of the shipped catalog
+       (DATA-SI3-040: the one shared rule, SI-Redact.ps1); any other value is '(hidden)'. #>
     param([string]$Name, [AllowNull()]$Value)
-    if ($Name -match $script:SIFirstRun.SecretNameRe) { return '(hidden)' }
     if ($null -eq $Value) { return '(not set)' }
+    if (-not (Get-Command -Name Test-SIRedactClear -ErrorAction SilentlyContinue)) { return '(hidden)' }
+    if (-not (Test-SIRedactClear -Name $Name -Catalog (Get-SIRedactCatalog -SIRoot $script:SIFirstRun.SolutionRoot))) { return '(hidden)' }
     if ($Value -is [bool]) { return ('$' + $Value.ToString().ToLowerInvariant()) }
     if ($Value -is [System.Collections.IDictionary]) { return ('@{' + ((@($Value.Keys) | ForEach-Object { "$_" }) -join ', ') + '}') }
     if ($Value -is [array] -or $Value -is [System.Collections.IList]) {

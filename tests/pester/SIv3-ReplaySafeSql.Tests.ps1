@@ -107,10 +107,16 @@ BeforeAll {
     }
 
     # every engine file's SQL texts and the findings, keyed file|kind|target
-    $files = @(Get-ChildItem -Path (Join-Path $script:Root 'engine') -Recurse -File -Include '*.ps1', '*.sql')
+    # #1762: the file set is this suite's scanGuards entry in fast-gate.map.json -- what the quick gate selects this suite on IS
+    # what it scans: engine\**\*.ps1 / *.sql (the SQL texts) and sql\**\*.sql (the schema's keys)
+    $map = [IO.File]::ReadAllText((Join-Path $script:Root 'tests\pester\fast-gate.map.json')) | ConvertFrom-Json
+    $entry = @($map.scanGuards | Where-Object { $_.suite -eq 'SIv3-ReplaySafeSql.Tests.ps1' })
+    if ($entry.Count -ne 1 -or -not "$($entry[0].scans)".Trim()) { throw 'fast-gate.map.json has no scanGuards entry for SIv3-ReplaySafeSql.Tests.ps1 (its file set)' }
+    $scanRx = [regex][string]$entry[0].scans
+    $scan = @(Get-ChildItem -LiteralPath $script:Root -Recurse -File | ForEach-Object { [pscustomobject]@{ Rel = $_.FullName.Substring($script:Root.Length + 1).Replace('\', '/'); Path = $_.FullName } } | Where-Object { $scanRx.IsMatch($_.Rel) } | Sort-Object Rel)
     $script:Texts = @{}
-    foreach ($f in $files) { $script:Texts[$f.FullName.Substring($script:Root.Length + 1).Replace('\', '/')] = Get-RsTexts $f.FullName }
-    $schemaTexts = @(Get-ChildItem -Path (Join-Path $script:Root 'sql') -Recurse -File -Filter '*.sql' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) })
+    foreach ($f in @($scan | Where-Object { $_.Rel.StartsWith('engine/') })) { $script:Texts[$f.Rel] = Get-RsTexts $f.Path }
+    $schemaTexts = @($scan | Where-Object { $_.Rel.StartsWith('sql/') } | ForEach-Object { [IO.File]::ReadAllText($_.Path) })
     $script:Keyed = Get-RsKeyedTables -Texts (@($schemaTexts) + @($script:Texts.Values | ForEach-Object { $_ } | ForEach-Object { $_.Text }))
     $script:Findings = New-Object System.Collections.Generic.List[object]
     foreach ($rel in ($script:Texts.Keys | Sort-Object)) {

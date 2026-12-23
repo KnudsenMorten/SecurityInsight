@@ -706,6 +706,13 @@ SI.Management.Web.Notify.WebFeatureServices.AddWebFeatures(builder.Services, bui
 // WEB-AUTH-SELF-CHECK-1: the startup self-check's result, read by /healthz (Auth/WebAuthSelfCheck.cs)
 builder.Services.TryAddSingleton<WebAuthSelfCheckState>();
 var app = builder.Build();
+// DATA-SI3-040: the audit trail records a setting's value in clear only for a known, non-secret setting of the catalog
+// (read when a row needs it, never at start-up: a catalog that cannot be read hides the value, it never stops the app)
+SI.Management.Web.Audit.AuditRedaction.SettingSecret = name =>
+{
+    try { return app.Services.GetRequiredService<SettingsCatalog>().Find(name)?.Secret; }
+    catch (Exception) { return null; }
+};
 // WEB-AUTH-SELF-CHECK-1: before the listener opens, Microsoft's token library is loaded and the app's own validation path
 // runs on synthetic tokens; not OK = /healthz answers 503 (fail closed), OK = one log line (the ring-0 proof)
 var webAuthSelfCheck = app.Services.GetRequiredService<WebAuthSelfCheckState>();

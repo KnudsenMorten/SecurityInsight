@@ -948,3 +948,105 @@ Describe 'TEST-PROGRESS-1 (framework): a progress line at least every 30 s' {
         (Get-Command Invoke-SIQuickGateRun).Parameters['ProgressSeconds'] | Should -Not -BeNullOrEmpty
     }
 }
+
+Describe '#1762 THE SCAN GUARDS: a tree walker with an allow-list runs when a changed file is in what it scans (the real map)' {
+    BeforeAll {
+        # the two guards that went red only in the nightly (#1761): what the quick gate selects for the changed lines of #1746,
+        # #1750 and #1760. The suite texts do not matter to this rule (a scan guard names no file): '' each, plus a dummy.
+        $script:SgSuites = @{ 'SIv3-LifecycleReaderGuard.Tests.ps1' = ''; 'SIv3-ReplaySafeSql.Tests.ps1' = ''; 'Z-Dummy.Tests.ps1' = 'nothing' }
+        foreach ($g in @($script:Map.ScanGuards)) { if (-not $script:SgSuites.ContainsKey($g.Suite)) { $script:SgSuites[$g.Suite] = '' } }
+        $script:SgChange = { param([string[]]$New = @(), [string[]]$Old = @()) @{ Old = $Old; New = $New; OldLines = @(1..@($Old).Count); NewLines = @(1..@($New).Count); OldText = ''; NewText = '' } }
+        $script:SgSel = { param([string]$Rel, $Change) Get-SIQuickGateSelection -Changed @($Rel) -SuiteText $script:SgSuites -CodeText @{} -Map $script:Map -ChangedLines $(if ($null -eq $Change) { $null } else { @{ $Rel = $Change } }) }
+        # a suite that WALKS the tree (a recursive Get-ChildItem or git ls-files) and KEEPS AN ALLOW-LIST (it names a
+        # *.allow.json / *.allow.txt, or it assigns an in-file allow table $script:<..Allow..> = ...)
+        $script:SgWalkRx = '(?i)Get-ChildItem[^\r\n]{0,200}-Recurse|git[^\r\n]{0,40}ls-files'
+        $script:SgKeepRx = '[\w-]+\.allow\.(json|txt)\b|(?i)\$script:(Allow\w*|\w*Allowed\w*|\w*AllowList\w*)\s*='
+        # the allow-list keepers that walk the tree but cannot be declared by path patterns, each with its reason (none today)
+        $script:SgUndeclarable = [ordered]@{}
+        $pj = Join-Path $script:SIRoot 'solution.publish.json'
+        $script:SgExcluded = if (Test-Path -LiteralPath $pj) { @((Get-Content -Raw -LiteralPath $pj | ConvertFrom-Json).excludePaths | ForEach-Object { "$_".Replace('\', '/').Trim('/') }) } else { @() }
+    }
+    It 'RED before #1762: #1746''s new line in SI-DataSync.ps1 (a read of sidata.Finding) selects SIv3-LifecycleReaderGuard' {
+        $c = & $script:SgChange -New @('               AND EXISTS (SELECT 1 FROM sidata.Finding f WHERE f.CollectionId = @c AND f.ReportName = s.ReportName AND f.CarriedFrom IS NULL));')
+        $s = & $script:SgSel 'engine/pro-data/_shared/SI-DataSync.ps1' $c
+        @($s.Suites.Keys) | Should -Contain 'SIv3-LifecycleReaderGuard.Tests.ps1'
+        $s.Suites['SIv3-LifecycleReaderGuard.Tests.ps1'] | Should -Match '^scan guard: engine/pro-data/_shared/SI-DataSync\.ps1 is in what it scans; the change touches '
+    }
+    It 'RED before #1762: #1750''s INSERT and #1760''s AlsoExecutions append in SI-Pipeline.ps1 select SIv3-ReplaySafeSql' {
+        $i = & $script:SgChange -New @("INSERT cfg.PipelineQueue (PipelineId, Scope, Target, Trg, RequestedBy, SlotUtc, Note) VALUES (N'daily', @Scope, @Target, @Trg, @RequestedBy, @SlotUtc, @Note);")
+        @((& $script:SgSel 'engine/_shared/SI-Pipeline.ps1' $i).Suites.Keys) | Should -Contain 'SIv3-ReplaySafeSql.Tests.ps1'
+        $a = & $script:SgChange -New @("        EXEC sys.sp_executesql N'UPDATE cfg.PipelineQueue SET AlsoExecutions = ISNULL(AlsoExecutions, N''|'') + @e + N''|'' WHERE Id = @i;', N'@e nvarchar(128), @i bigint', @e = @Execution, @i = @id;")
+        @((& $script:SgSel 'engine/_shared/SI-Pipeline.ps1' $a).Suites.Keys) | Should -Contain 'SIv3-ReplaySafeSql.Tests.ps1'
+        # a key the schema gains changes what the guard counts as keyed
+        $k = & $script:SgChange -New @('CREATE UNIQUE NONCLUSTERED INDEX UX_X ON sidata.X (Id);')
+        @((& $script:SgSel 'sql/si-data-schema.sql' $k).Suites.Keys) | Should -Contain 'SIv3-ReplaySafeSql.Tests.ps1'
+    }
+    It 'a REMOVED line counts: dropping a lifecycle filter selects the guard' {
+        $c = & $script:SgChange -Old @('  AND $(Get-SIActiveCiAnd -Alias f)')
+        @((& $script:SgSel 'engine/_shared/data-sql/SI-DataPublishedRun.ps1' $c).Suites.Keys) | Should -Contain 'SIv3-LifecycleReaderGuard.Tests.ps1'
+    }
+    It 'a comment, or a line the guard''s shape does not reach, selects neither; a path outside what it scans never' {
+        $cm = & $script:SgChange -New @('    # the carry reads sidata.Finding of the lifecycle (a comment)')
+        $s = & $script:SgSel 'engine/pro-data/_shared/SI-DataSync.ps1' $cm
+        @($s.Suites.Keys) | Should -Not -Contain 'SIv3-LifecycleReaderGuard.Tests.ps1'
+        @($s.Suites.Keys) | Should -Not -Contain 'SIv3-ReplaySafeSql.Tests.ps1'
+        $log = & $script:SgChange -New @("    & `$Log 'INFO' ('the carry of {0} is done' -f `$name)")
+        @((& $script:SgSel 'engine/pro-data/_shared/SI-DataSync.ps1' $log).Suites.Keys) | Should -Not -Contain 'SIv3-LifecycleReaderGuard.Tests.ps1'
+        $out = & $script:SgChange -New @('INSERT sidata.X (a) SELECT 1 FROM sidata.Finding;')
+        $o = & $script:SgSel 'setup/Some-Setup.ps1' $out
+        @($o.Suites.Keys) | Should -Not -Contain 'SIv3-ReplaySafeSql.Tests.ps1'
+        @($o.Suites.Keys) | Should -Not -Contain 'SIv3-LifecycleReaderGuard.Tests.ps1'
+    }
+    It 'no diff known (-Paths): every guard whose scans matches runs; -Suites alone selects no scan guard' {
+        $s = & $script:SgSel 'engine/pro-data/_shared/SI-DataSync.ps1' $null
+        @($s.Suites.Keys) | Should -Contain 'SIv3-LifecycleReaderGuard.Tests.ps1'
+        @($s.Suites.Keys) | Should -Contain 'SIv3-ReplaySafeSql.Tests.ps1'
+        $s.Suites['SIv3-ReplaySafeSql.Tests.ps1'] | Should -Match 'no diff known'
+        $n = Get-SIQuickGateSelection -Changed @() -Named @('Z-Dummy') -SuiteText $script:SgSuites -CodeText @{} -Map $script:Map
+        @($n.Suites.Keys | Where-Object { "$($n.Suites[$_])" -like 'scan guard*' }) | Should -BeNullOrEmpty
+    }
+    It 'the scan-guard rule is wired: Get-SIFastGateMap reads scanGuards, the selection calls it for every path, a changed suite''s lines are read' {
+        $g = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'tests\Invoke-FastGate.ps1')
+        $g | Should -Match ([regex]::Escape("ScanGuards = @(`$(if (`$j.PSObject.Properties['scanGuards'])"))
+        $g | Should -Match '(?s)\$sg = Get-SIQuickGateScanGuards -RelativePath \$rel .{0,200}foreach \(\$s in \$sg\.Keys\) \{ & \$add \$s \$sg\[\$s\] \}\s+if \(\$rel -match ''\^tests/pester/'
+        $g | Should -Match ([regex]::Escape('foreach ($cp in $changed) { $changedLines[$cp] = Get-SIFastGateChangedLines'))
+    }
+    It 'every scanGuards entry names a suite that exists, a scans and a when that compile, and its reason' {
+        @($script:Map.ScanGuards).Count | Should -BeGreaterThan 0
+        foreach ($g in @($script:Map.ScanGuards)) {
+            { [void][regex]::new($g.Scans) } | Should -Not -Throw -Because $g.Suite
+            if ($g.When) { { [void][regex]::new($g.When) } | Should -Not -Throw -Because $g.Suite }
+            "$($g.Why)".Trim().Length | Should -BeGreaterThan 20 -Because $g.Suite
+            $rel = "tests/pester/$($g.Suite)"
+            # a Pro suite is absent only in a copy that carries no Pro test suite at all (the Community copy)
+            $community = -not @($script:SgExcluded | Where-Object { "$_" -like 'tests/pester/*.Tests.ps1' -and (Test-Path -LiteralPath (Join-Path $script:SIRoot $_)) }).Count
+            if (-not (Test-Path -LiteralPath (Join-Path $script:SIRoot $rel))) { ($community -and $script:SgExcluded -contains $rel) | Should -BeTrue -Because "$($g.Suite) is in scanGuards, so it must exist" }
+        }
+        @($script:Map.ScanGuards | Group-Object Suite | Where-Object Count -gt 1) | Should -BeNullOrEmpty
+    }
+    It 'COVERAGE: every suite that walks the tree and keeps an allow-list has a scanGuards entry (or a named exception here) -- a new guard cannot be missed again' {
+        $declared = @($script:Map.ScanGuards | ForEach-Object { $_.Suite })
+        $missing = foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'tests\pester') -File -Filter '*.Tests.ps1' | Sort-Object Name)) {
+            $t = [IO.File]::ReadAllText($f.FullName)
+            if ($t -notmatch $script:SgWalkRx -or $t -notmatch $script:SgKeepRx) { continue }
+            if ($declared -contains $f.Name -or $script:SgUndeclarable.Contains($f.Name)) { continue }
+            $f.Name
+        }
+        @($missing) | Should -BeNullOrEmpty -Because 'a tree walker with an allow-list goes red on a new occurrence anywhere it scans: declare it in fast-gate.map.json scanGuards (scans = its walk), or name it in $script:SgUndeclarable with the reason'
+        foreach ($k in $script:SgUndeclarable.Keys) { "$($script:SgUndeclarable[$k])".Trim().Length | Should -BeGreaterThan 20 -Because $k }
+        # the detector itself: a walker with an allow file / allow table is seen; a walker without one, or a keeper that does not walk, is not
+        $keeper = '$script:' + 'AllowList = @{}'
+        ("`$f = Get-ChildItem -LiteralPath `$r -Recurse -File`n$keeper" -match $script:SgWalkRx -and $keeper -match $script:SgKeepRx) | Should -BeTrue
+        ("`$p = Join-Path `$root 'tests\x." + 'allow.json' + "'") -match $script:SgKeepRx | Should -BeTrue
+        'Get-ChildItem -Path $d -Filter *.json' -match $script:SgWalkRx | Should -BeFalse
+    }
+    It 'the two guards of #1761 read their file set from their own entry (what the gate selects on IS what they scan)' {
+        foreach ($n in 'SIv3-LifecycleReaderGuard.Tests.ps1', 'SIv3-ReplaySafeSql.Tests.ps1') {
+            $p = Join-Path $script:SIRoot "tests\pester\$n"
+            if (-not (Test-Path -LiteralPath $p)) { continue }
+            $t = [IO.File]::ReadAllText($p)
+            $t | Should -Match ([regex]::Escape("`$map.scanGuards | Where-Object { `$_.suite -eq '$n' }")) -Because $n
+            $t | Should -Match 'fast-gate\.map\.json' -Because $n
+        }
+    }
+}

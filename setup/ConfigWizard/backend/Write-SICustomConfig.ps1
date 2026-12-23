@@ -43,6 +43,12 @@
     Optional. ResourceId of a separate Sentinel/Defender workspace where Entra
     diagnostic logs land (read-only).
 
+.PARAMETER KeyVaultName
+    The install's Key Vault, used when the SPN output (KvName) and the infrastructure output (KeyVaultName) name none.
+    The SMTP password, the Azure OpenAI key and the Shodan key are stored ONLY there (secrets SI-Smtp-Password,
+    SI-OpenAI-Key, SI-Shodan-ApiKey); the file gets a Key Vault read, never
+    the value. A secret given with no Key Vault known stops before anything is written.
+
 .OUTPUTS
     pscustomobject @{ Path; Bytes; Sections; Backup }
 
@@ -60,6 +66,7 @@ param(
     [Parameter()]          [hashtable]$Cmdb,
     [Parameter()]          [switch]$EnableJsonSink,
     [Parameter()]          [string]$DefenderWorkspaceResourceId,
+    [Parameter()]          [string]$KeyVaultName,
 
     # Refuse to overwrite an existing custom.ps1 unless caller is explicit.
     # Backup-and-clobber was the v2.2.x default; in practice a container-flavour
@@ -116,6 +123,116 @@ Write-Host ""
 Write-Host "=== Write-SICustomConfig ===" -ForegroundColor Cyan
 _Info "output : $OutputPath"
 Write-Host ""
+
+# ---------- DATA-SI3-B008: the SMTP password, the Azure OpenAI key and the Shodan key live ONLY in Key Vault ----------
+# They were written into this file as text. Now each given value is stored in the install's Key Vault FIRST (PUT as the
+# person running setup, then read back -- the way New-SISpn stores a client secret), and the file gets a Key Vault READ
+# only: one top-level assignment (so the upgrade merge carries it into an existing file too). No Key Vault known, or a
+# refused write, stops HERE -- before anything is written. The value is never printed.
+# Secret names: SI-Smtp-Password / SI-Shodan-ApiKey (Bootstrap-ContainerAppJob's defaults) and SI-OpenAI-Key (the ONE
+# name of the OpenAI key -- the Pro settings and the updater hand-over use it; Invardia ruling DATA-SI3-042).
+$script:SIKvSecretSettings = @(
+    [pscustomobject]@{ Setting = 'SMTPPassword';     SecretName = 'SI-Smtp-Password'; Label = 'the mail (SMTP) password' }
+    [pscustomobject]@{ Setting = 'OpenAI_apiKey';    SecretName = 'SI-OpenAI-Key';    Label = 'the Azure OpenAI key' }
+    [pscustomobject]@{ Setting = 'SI_Shodan_ApiKey'; SecretName = 'SI-Shodan-ApiKey'; Label = 'the Shodan key' }
+)
+$kvSecretValues = [ordered]@{}
+if ($Smtp -and $Smtp.Server -and -not [string]::IsNullOrEmpty([string]$Smtp.Password)) { $kvSecretValues['SMTPPassword'] = [string]$Smtp.Password }
+if ($OpenAi -and $OpenAi.Endpoint -and -not [string]::IsNullOrEmpty([string]$OpenAi.ApiKey)) { $kvSecretValues['OpenAI_apiKey'] = [string]$OpenAi.ApiKey }
+if ($Shodan -and -not [string]::IsNullOrEmpty([string]$Shodan.ApiKey)) { $kvSecretValues['SI_Shodan_ApiKey'] = [string]$Shodan.ApiKey }
+# The vault: the one the sign-in already names, else the one setup created, else -KeyVaultName.
+$secretVault = @([string]$Spn.KvName, [string]$Infra.KeyVaultName, [string]$KeyVaultName) |
+    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+$kvStored = [ordered]@{}   # setting -> secret name, for the file (the values are stored by _StoreKvSecrets, just before the write)
+if ($kvSecretValues.Count) {
+    $labels = @($script:SIKvSecretSettings | Where-Object { $kvSecretValues.Contains($_.Setting) } | ForEach-Object { $_.Label }) -join ', '
+    if (-not $secretVault) {
+        throw ("Write-SICustomConfig: {0} is kept only in Key Vault, never in the configuration file -- name the install's Key Vault (the wizard's Key Vault field, Auth_Community.KeyVaultName, or -KeyVaultName). Nothing was written." -f $labels)
+    }
+    foreach ($d in $script:SIKvSecretSettings) { if ($kvSecretValues.Contains($d.Setting)) { $kvStored[$d.Setting] = $d.SecretName } }
+}
+# Stores every given value in the vault (PUT, then read back). Called only once the file WILL be written (after the
+# "refusing to overwrite" check); a refused write stops before the file is touched.
+function _StoreKvSecrets {
+    if (-not $kvStored.Count) { return }
+    if (-not (Get-Command -Name Invoke-SIAzRestRequest -ErrorAction SilentlyContinue)) {
+        . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared\SI-SetupAzure.ps1')
+    }
+    foreach ($d in $script:SIKvSecretSettings) {
+        if (-not $kvStored.Contains($d.Setting)) { continue }
+        $uri = 'https://{0}.vault.azure.net/secrets/{1}?api-version=7.4' -f $secretVault, [uri]::EscapeDataString($d.SecretName)
+        _Step ("store {0} in Key Vault {1} as secret {2}" -f $d.Label, $secretVault, $d.SecretName)
+        try {
+            $body = @{ value = $kvSecretValues[$d.Setting] } | ConvertTo-Json -Compress
+            $null = Invoke-SIAzRestRequest -Method PUT -Uri $uri -Audience KeyVault -Body $body -What ("Key Vault secret '{0}' in '{1}'" -f $d.SecretName, $secretVault)
+            $body = $null
+            # read back: the vault holds exactly this value (compared here, never printed)
+            $rb = Invoke-SIAzRestRequest -Method GET -Uri $uri -Audience KeyVault -What ("Key Vault secret '{0}' in '{1}' (read back)" -f $d.SecretName, $secretVault)
+            $rbValue = $null
+            if ($rb -and $rb.PSObject.Properties['Content'] -and $rb.Content) { try { $rbValue = [string](([string]$rb.Content | ConvertFrom-Json).value) } catch { $rbValue = $null } }
+            if (-not [string]::Equals($rbValue, [string]$kvSecretValues[$d.Setting], [StringComparison]::Ordinal)) { throw 'the read-back does not hold the value just stored' }
+            $rbValue = $null
+        } catch {
+            throw ("Write-SICustomConfig: {0} could not be stored in Key Vault '{1}' as secret '{2}': {3} -- the person running setup needs 'Key Vault Secrets Officer' on that vault. Nothing was written to the configuration file." -f $d.Label, $secretVault, $d.SecretName, $_.Exception.Message)
+        }
+        $kvSecretValues[$d.Setting] = $null
+        _Ok ("{0} stored in Key Vault (read back)" -f $d.Label)
+    }
+}
+# The file's line for a secret: a Key Vault READ, never the value. Get-SIKvSecret returns $null when it cannot read, and
+# the read is wrapped in try/catch: an unreadable secret = that setting not configured this run, with ONE warning naming
+# the setting -- never a failed configuration load.
+function _KvLine([string]$Setting) {
+    $sn = $kvStored[$Setting]
+    $warn = "SI custom: $Setting could not be read from Key Vault -- not configured this run"
+    return ("`$global:{0} = & {{ try {{ . ([IO.Path]::Combine(`$PSScriptRoot, '..', 'auth', 'Get-SIKvSecret.ps1')); `$v = Get-SIKvSecret -VaultName {1} -SecretName {2} -WarningAction SilentlyContinue; if (-not `$v) {{ Write-Warning {3} }}; `$v }} catch {{ Write-Warning ({4} + ': ' + `$_.Exception.Message); `$null }} }}   # kept only in Key Vault" -f $Setting, (_Q $secretVault), (_Q $sn), (_Q $warn), (_Q $warn))
+}
+$script:SISecretSettingNames = @(@($script:SIKvSecretSettings | ForEach-Object { $_.Setting }) + @('SHODAN_ApiKey'))
+# DATA-SI3-B008: the ONE test of "this assignment can carry a value" (Test-SIConfigSecretValue) and the backup writer live here
+. (Join-Path $PSScriptRoot '..\..\_shared\SI-ConfigMerge.ps1')
+# The TOP-LEVEL assignments of the secret settings in a config text: @{ Name; Start; Length; Literal } (by the parser).
+function _FindSecretAssignments([string]$Text) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null)
+    @($ast.EndBlock.Statements | ForEach-Object {
+        if ($_ -isnot [System.Management.Automation.Language.AssignmentStatementAst]) { return }
+        $v = $_.Left; if ($v -is [System.Management.Automation.Language.ConvertExpressionAst]) { $v = $v.Child }
+        if ($v -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return }
+        $n = ([string]$v.VariablePath.UserPath) -replace '^global:', ''
+        $hit = @($script:SISecretSettingNames | Where-Object { $_ -eq $n })
+        if (-not $hit.Count) { return }
+        # any form that can carry a value -- [string]'x', ConvertTo-SecureString 'x' ..., a here-string, a concatenation (SI-ConfigMerge.ps1)
+        $lit = Test-SIConfigSecretValue -Right $_.Right
+        [pscustomobject]@{ Name = $hit[0]; Start = $_.Extent.StartOffset; Length = $_.Extent.EndOffset - $_.Extent.StartOffset; Literal = $lit }
+    })
+}
+# A config text with assignments replaced: -Map setting -> new statement text (backups: Save-SIConfigBackup in SI-ConfigMerge.ps1 removes
+# every secret value). Replaced from the end, so the offsets stay true.
+function _ReplaceSecretAssignments([string]$Text, [hashtable]$Map) {
+    $hits = @(_FindSecretAssignments -Text $Text | Sort-Object Start -Descending)
+    foreach ($h in $hits) {
+        $new = $null
+        if ($Map -and $Map.ContainsKey($h.Name)) { $new = $Map[$h.Name] }
+        if ($null -ne $new) { $Text = $Text.Substring(0, $h.Start) + $new + $Text.Substring($h.Start + $h.Length) }
+    }
+    $Text
+}
+# An existing file that still holds one of these as TEXT: say so (the setting, never the value) -- the value has been on disk.
+function _WarnLiteralSecrets([string]$Path, [string]$Note) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    $ast = $null
+    try { $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null) } catch { return }
+    $names = $script:SISecretSettingNames
+    $found = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) | ForEach-Object {
+        $v = $_.Left; if ($v -is [System.Management.Automation.Language.ConvertExpressionAst]) { $v = $v.Child }
+        if ($v -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return }
+        $n = ([string]$v.VariablePath.UserPath) -replace '^global:', ''
+        if ($names -notcontains $n) { return }
+        if (Test-SIConfigSecretValue -Right $_.Right) { $n }   # any form that can carry a value (SI-ConfigMerge.ps1)
+    } | Sort-Object -Unique)
+    foreach ($n in $found) {
+        Write-Warning ("{0} holds the setting {1} as text{2}. Store it in Key Vault (setup does this when you give it again), replace that line with the Key Vault read, and ROTATE the value -- it has been on disk." -f $Path, $n, $Note)
+    }
+}
 
 # ---------- Build sections ----------
 $sb = New-Object System.Text.StringBuilder
@@ -186,6 +303,11 @@ switch ($(if ($keepSignIn) { 'KeptSecret' } else { [string]$Spn.CredKind })) {
         $null = $sb.AppendLine("`$global:SI_SPN_UseManagedIdentity = `$true")
         $null = $sb.AppendLine("`$global:SI_SPN_ManagedIdentityClientId = $(_Q ($Spn.ManagedIdentityId))")
     }
+}
+# DATA-SI3-B008: the install's Key Vault, named when this run stored a secret there and the sign-in above did not name it
+# (Bootstrap's container jobs reference the secrets in SI_KeyVaultName)
+if ($kvStored.Count -and -not ([string]$Spn.KvName -and -not $keepSignIn -and ([string]$Spn.CredKind -in @('Secret', 'Cert')))) {
+    $null = $sb.AppendLine("`$global:SI_KeyVaultName     = $(_Q $secretVault)")
 }
 $null = $sb.AppendLine()
 $sectionsWritten += 'SPN'
@@ -308,7 +430,7 @@ if ($Smtp -and $Smtp.Server) {
     if ($Smtp.Server)     { $null = $sb.AppendLine("`$global:SmtpServer      = $(_Q ($Smtp.Server))") }
     if ($Smtp.Port)       { $null = $sb.AppendLine("`$global:SmtpPort        = $([int]$Smtp.Port)") }
     if ($Smtp.User)       { $null = $sb.AppendLine("`$global:SMTPUser        = $(_Q ($Smtp.User))") }
-    if ($Smtp.Password)   { $null = $sb.AppendLine("`$global:SMTPPassword    = $(_Q ($Smtp.Password))") }
+    if ($kvStored.Contains('SMTPPassword')) { $null = $sb.AppendLine((_KvLine 'SMTPPassword')) }   # DATA-SI3-B008: Key Vault only
     if ($Smtp.From)       { $null = $sb.AppendLine("`$global:SMTPFrom        = $(_Q ($Smtp.From))") }
     # v2.2.229 -- port 25 is plain SMTP / opportunistic STARTTLS by convention;
     # Send-MailMessage's -UseSsl flag is *implicit* TLS only and will fail the
@@ -380,7 +502,7 @@ if ($OpenAi -and $OpenAi.Endpoint) {
     $null = $sb.AppendLine("# ============================================================================")
     if ($OpenAi.Endpoint)   { $null = $sb.AppendLine("`$global:OpenAI_endpoint            = $(_Q ($OpenAi.Endpoint))") }
     if ($OpenAi.Deployment) { $null = $sb.AppendLine("`$global:OpenAI_deployment          = $(_Q ($OpenAi.Deployment))") }
-    if ($OpenAi.ApiKey)     { $null = $sb.AppendLine("`$global:OpenAI_apiKey              = $(_Q ($OpenAi.ApiKey))") }
+    if ($kvStored.Contains('OpenAI_apiKey')) { $null = $sb.AppendLine((_KvLine 'OpenAI_apiKey')) }   # DATA-SI3-B008: Key Vault only
     if ($OpenAi.ApiVersion) { $null = $sb.AppendLine("`$global:OpenAI_apiVersion          = $(_Q ($OpenAi.ApiVersion))") } else { $null = $sb.AppendLine("`$global:OpenAI_apiVersion          = '2025-01-01-preview'") }
     if ($OpenAi.MaxTokens)  { $null = $sb.AppendLine("`$global:OpenAI_MaxTokensPerRequest = $([int]$OpenAi.MaxTokens)") } else { $null = $sb.AppendLine("`$global:OpenAI_MaxTokensPerRequest = 16384") }
     # The wizard sends MaxSpendPerRun; only MaxSpendUsd was read, so the operator's ceiling was replaced by 4.
@@ -392,11 +514,11 @@ if ($OpenAi -and $OpenAi.Endpoint) {
 }
 
 # ---- 9. Shodan (optional) ----
-if ($Shodan -and $Shodan.ApiKey) {
+if ($Shodan -and $kvStored.Contains('SI_Shodan_ApiKey')) {
     $null = $sb.AppendLine("# ============================================================================")
     $null = $sb.AppendLine("# 9. SHODAN  --  PublicIP scanner")
     $null = $sb.AppendLine("# ============================================================================")
-    $null = $sb.AppendLine("`$global:SI_Shodan_ApiKey = $(_Q ($Shodan.ApiKey))")
+    $null = $sb.AppendLine((_KvLine 'SI_Shodan_ApiKey'))   # DATA-SI3-B008: Key Vault only
     if ($Shodan.ExtraTargets) {
         $list = ($Shodan.ExtraTargets | ForEach-Object { _Q $_ }) -join ','
         $null = $sb.AppendLine("`$global:SI_PublicIP_ExtraTargets = @($list)")
@@ -432,7 +554,8 @@ $null = $sb.AppendLine("# Source: Connect-Platform's PlatformContext (Mode=Platf
 $null = $sb.AppendLine("if (`$global:Context) {")
 $null = $sb.AppendLine("    # Soft-fail per secret -- a missing optional secret (e.g. OpenAI when AI is off, or Shodan when PublicIP is off) shouldn't break engine startup.")
 $null = $sb.AppendLine("    if (-not `$global:SI_Shodan_ApiKey) { try { `$global:SI_Shodan_ApiKey = Get-PlatformSecret -Context `$global:Context -Name 'SI-Shodan-ApiKey' -AsPlainText -ErrorAction Stop } catch { Write-Verbose (`"SI custom: SI-Shodan-ApiKey not in KV -- skipping (`$(`$_.Exception.Message))`") } }")
-$null = $sb.AppendLine("    if (-not `$global:OpenAI_apiKey)    { try { `$global:OpenAI_apiKey    = Get-PlatformSecret -Context `$global:Context -Name 'OpenAI-ApiKey'    -AsPlainText -ErrorAction Stop } catch { Write-Verbose (`"SI custom: OpenAI-ApiKey not in KV -- skipping (`$(`$_.Exception.Message))`") } }")
+$null = $sb.AppendLine("    if (-not `$global:OpenAI_apiKey)    { try { `$global:OpenAI_apiKey    = Get-PlatformSecret -Context `$global:Context -Name 'SI-OpenAI-Key'    -AsPlainText -ErrorAction Stop } catch { Write-Verbose (`"SI custom: SI-OpenAI-Key not in KV -- skipping (`$(`$_.Exception.Message))`") } }")
+$null = $sb.AppendLine("    if (-not `$global:OpenAI_apiKey)    { try { `$global:OpenAI_apiKey    = Get-PlatformSecret -Context `$global:Context -Name 'OpenAI-ApiKey'    -AsPlainText -ErrorAction Stop } catch { Write-Verbose (`"SI custom: OpenAI-ApiKey not in KV -- skipping (`$(`$_.Exception.Message))`") } }   # DATA-SI3-042: OpenAI-ApiKey stays readable for good (Invardia 2026-12-22: no copy, no new write right at customer installs); SI-OpenAI-Key is the only name written.")
 $null = $sb.AppendLine("} else {")
 $null = $sb.AppendLine("    Write-Verbose ""SI custom: `$global:Context not set (no platform layer / Mode=Solution) -- skipping KV pulls""")
 $null = $sb.AppendLine("}")
@@ -450,11 +573,31 @@ $content = $sb.ToString()
 $backup = $null
 if ((Test-Path -LiteralPath $OutputPath) -and $Merge -and -not $Force) {
     . (Join-Path $PSScriptRoot '..\..\_shared\SI-ConfigMerge.ps1')
+    _StoreKvSecrets   # DATA-SI3-B008: the vault first; a refused write stops before the file is touched
     _Step "upgrade existing $OutputPath (keep every value; add only what is missing)"
+    # DATA-SI3-B008: a secret stored in Key Vault in THIS run REPLACES the file's own line for it (a merge keeps a name the file
+    # already has, so the old clear-text value stayed active); the backup of the file before that holds no secret value.
+    $existingText = [IO.File]::ReadAllText($OutputPath)
+    $secretMap = @{}
+    foreach ($s in @($kvStored.Keys)) { $secretMap[$s] = (_KvLine $s) }
+    if ($kvStored.Contains('SI_Shodan_ApiKey')) { $secretMap['SHODAN_ApiKey'] = "`$global:SHODAN_ApiKey = `$null   # the Shodan key is kept only in Key Vault (SI_Shodan_ApiKey)" }
+    $secretHits = @(_FindSecretAssignments -Text $existingText)
+    $toReplace = @($secretHits | Where-Object { $secretMap.ContainsKey($_.Name) })
+    if (@($secretHits | Where-Object { $_.Literal -or $secretMap.ContainsKey($_.Name) }).Count) {
+        $backup = "$OutputPath.bak.{0:yyyyMMdd-HHmmss}.before-keyvault" -f (Get-Date)
+        Save-SIConfigBackup -Backup $backup -Text $existingText   # every secret value removed (SI-ConfigMerge.ps1)
+        _Ok ("previous file kept as {0} -- without its secret values" -f (Split-Path -Leaf $backup))
+    }
+    if ($toReplace.Count) {
+        [IO.File]::WriteAllText($OutputPath, (_ReplaceSecretAssignments -Text $existingText -Map $secretMap), [Text.UTF8Encoding]::new($true))
+        _Ok ("replaced with the Key Vault read: {0}" -f ((@($toReplace | ForEach-Object { $_.Name }) | Sort-Object -Unique) -join ', '))
+    }
     $merged = Update-SICustomConfigFile -Path $OutputPath -Generated $content
     if (@($merged.Added).Count) { _Ok ("added {0} setting(s): {1} (previous file kept as {2})" -f @($merged.Added).Count, (@($merged.Added) -join ', '), (Split-Path -Leaf $merged.Backup)) }
     else { _Ok 'nothing to add -- the existing file already has every setting' }
-    return [pscustomobject]@{ Path = $OutputPath; Bytes = (Get-Item -LiteralPath $OutputPath).Length; Merged = $true; Added = @($merged.Added); Backup = $merged.Backup }
+    # DATA-SI3-B008: a value the file still holds as text (a setting not given in this run) -- say so (the setting, never the value)
+    _WarnLiteralSecrets -Path $OutputPath -Note ''
+    return [pscustomobject]@{ Path = $OutputPath; Bytes = (Get-Item -LiteralPath $OutputPath).Length; Merged = $true; Added = @($merged.Added); Backup = $(if ($merged.Backup) { $merged.Backup } else { $backup }) }
 }
 if (Test-Path -LiteralPath $OutputPath) {
     if (-not $Force) {
@@ -465,10 +608,17 @@ if (Test-Path -LiteralPath $OutputPath) {
         $wouldBackup = "$OutputPath.bak.{0:yyyyMMdd-HHmmss}" -f (Get-Date)
         throw ("Refusing to overwrite existing $OutputPath. Pass -Force to rewrite (a backup would be created at $wouldBackup). If this file is a live VM-flavour config that a container/sicont bootstrap is about to clobber, ABORT now and rerun the bootstrap against a different repo checkout or use -OutputPath to write somewhere else.")
     }
+    _StoreKvSecrets   # DATA-SI3-B008: after the refusal check, before the file is touched
+    # DATA-SI3-B008: a value the old file held as text has been on disk -- say so (the setting, never the value); the backup
+    # holds no secret value
+    _WarnLiteralSecrets -Path $OutputPath -Note ' (it is not carried into the new file or the backup)'
     $backup = "$OutputPath.bak.{0:yyyyMMdd-HHmmss}" -f (Get-Date)
     _Step "backup existing custom file -> $backup"
-    Copy-Item -LiteralPath $OutputPath -Destination $backup -Force
-    _Ok 'backup created'
+    if (-not (Get-Command -Name Save-SIConfigBackup -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '..\..\_shared\SI-ConfigMerge.ps1') }
+    Save-SIConfigBackup -Backup $backup -Text ([IO.File]::ReadAllText($OutputPath))   # every secret value removed
+    _Ok 'backup created (without secret values)'
+} else {
+    _StoreKvSecrets   # DATA-SI3-B008
 }
 
 # Make sure parent exists

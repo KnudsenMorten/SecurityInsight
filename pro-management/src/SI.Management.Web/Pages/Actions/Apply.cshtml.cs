@@ -148,15 +148,18 @@ public sealed class ApplyModel : PageModel
         if (AuditScope.Current is not { } audit) return;
         audit.Action = action.AuditAction;
         audit.Target = "/Actions/Apply|action=" + action.Key + ", " + (Selection?.All == true ? "all matching" : "selected=" + (Selection?.Ids.Count ?? 0));
-        var fields = form.Values.Where(kv => !AuditRedaction.IsSecretField(kv.Key))
-            .ToDictionary(kv => kv.Key, kv => AuditRedaction.Text(kv.Value.Length > 400 ? kv.Value[..400] + "..." : kv.Value), StringComparer.Ordinal);
+        // DATA-SI3-040: an allow-listed field's value in clear, every other one "(hidden, N chars)"
+        var fields = form.Values
+            .ToDictionary(kv => kv.Key, kv => AuditRedaction.IsClearField(SI.Management.Web.Actions.ActionForm.Prefix + kv.Key)
+                ? AuditRedaction.Text(kv.Value.Length > 400 ? kv.Value[..400] + "..." : kv.Value)
+                : AuditRedaction.HiddenFor(kv.Key, [kv.Value]), StringComparer.Ordinal);
         audit.AfterJson = JsonSerializer.Serialize(new SortedDictionary<string, object?>(StringComparer.Ordinal)
         {
             ["action"] = action.Key,
             ["source"] = Selection?.Source,
             ["collection"] = Selection?.CollectionId,
             ["all"] = Selection?.All ?? false,
-            ["filter"] = Selection is { All: true } s ? s.Origin.ToDictionary(kv => kv.Key, kv => string.Join("|", kv.Value)) : null,
+            ["filter"] = Selection is { All: true } s ? s.Origin.ToDictionary(kv => kv.Key, kv => AuditRedaction.IsClearField(kv.Key) ? string.Join("|", kv.Value) : AuditRedaction.HiddenFor(kv.Key, kv.Value.ToArray())) : null,
             ["matching"] = Resolved?.Matching,
             ["form"] = new SortedDictionary<string, string?>(fields, StringComparer.Ordinal),
             ["done"] = Results.Count(r => r.Done),

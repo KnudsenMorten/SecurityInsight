@@ -334,6 +334,13 @@ function assignLine(varName, key, fallback, pad) {
   return r.isDefault ? head + '   # default' : head;
 }
 
+// DATA-SI3-B008: a password or API key is NEVER shown here or copied into the file -- Apply stores it in the
+// install's Key Vault, and the configuration file reads it from there on every load.
+function kvSecretLine(varName, secretName) {
+  const kv = (state.data && state.data.kvName) ? String(state.data.kvName).replace(/'/g, "''") : '<your-key-vault>';
+  return '$global:' + varName + " = & { . ([IO.Path]::Combine($PSScriptRoot, '..', 'auth', 'Get-SIKvSecret.ps1')); Get-SIKvSecret -VaultName '" + kv + "' -SecretName '" + secretName + "' }   # kept only in Key Vault (Apply stores it there)";
+}
+
 // Tenant page snippet: branches by SPN mode.
 //   createNew  -> shows the "wizard will create on Apply" template; AppId / cred
 //                 are placeholders the wizard's /api/apply endpoint fills in.
@@ -445,7 +452,7 @@ function buildOutputSnippet() {
   lines.push(assignLine('SMTPFrom',   'smtpFrom',   '<sender@example.com>', 14));
   if (d.smtpMode === 'auth') {
     lines.push(assignLine('SMTPUser',     'smtpUser',     '<smtp-login>', 14));
-    lines.push(assignLine('SMTPPassword', 'smtpPassword', '<smtp-pass>',  14));
+    lines.push(kvSecretLine('SMTPPassword', 'SI-Smtp-Password'));
   } else {
     lines.push('# Anonymous relay -- no SMTPUser / SMTPPassword needed.');
   }
@@ -486,16 +493,16 @@ function buildApptagSnippet() {
     lines.push('#   Region      : ' + (d.openAiLocation || 'swedencentral'));
     lines.push('#   Model SKU   : ' + (d.openAiModel    || 'gpt-4.1-mini'));
     lines.push('#   Deployment  : ' + (d.openAiNewDeployment || resName));
-    lines.push('# Endpoint + API key are filled in by the wizard on Apply:');
+    lines.push('# The endpoint is filled in by the wizard on Apply; the key is kept only in Key Vault:');
     lines.push("$global:OpenAI_endpoint   = 'https://" + resName + ".openai.azure.com/'");
     lines.push(assignLine('OpenAI_deployment', 'openAiNewDeployment', resName,             22));
     lines.push("$global:OpenAI_apiVersion = '2025-01-01-preview'");
-    lines.push("$global:OpenAI_apiKey     = '(filled in by wizard on Apply)'");
+    lines.push(kvSecretLine('OpenAI_apiKey', 'SI-OpenAI-Key'));
   } else {
     lines.push(assignLine('OpenAI_endpoint',   'openAiEndpoint',   '<https://your-aoai.openai.azure.com/>', 22));
     lines.push(assignLine('OpenAI_deployment', 'openAiDeployment', '<your-deployment-name>',                22));
     lines.push(assignLine('OpenAI_apiVersion', 'openAiApiVersion', '2025-01-01-preview',                   22));
-    lines.push(assignLine('OpenAI_apiKey',     'openAiApiKey',     '<your-aoai-key>',                      22));
+    lines.push(kvSecretLine('OpenAI_apiKey', 'SI-OpenAI-Key'));
   }
   lines.push(assignLine('MaxAiSpendPerRun', 'openAiMaxSpend', '3', 22));
   return lines.join('\n');
@@ -506,7 +513,7 @@ function buildShodanSnippet() {
   if (d.shodanMode !== 'enabled') return '# Shodan mode is OFF -- nothing written.';
   const lines = [];
   lines.push('# --- Shodan attack-surface enrichment (Layer 4) -------------------------');
-  lines.push(assignLine('SI_Shodan_ApiKey',     'shodanApiKey',     '<your-shodan-key>', 24));
+  lines.push(kvSecretLine('SI_Shodan_ApiKey', 'SI-Shodan-ApiKey'));
   // (A "licence tier" select stood here. Nothing read it -- the backend never wrote it and no engine knows
   //  SI_Shodan_LicenseTier -- so the choice was silently discarded. The engine's real budget control is
   //  $global:SI_ShodanMonthlyCreditCap, documented in config\SecurityInsight.custom.sample.reference.ps1. #174)
@@ -855,6 +862,17 @@ function syncCredBlocks() {
     }
     el.hidden = hide;
   });
+  // DATA-SI3-B008: a typed mail password / OpenAI key / Shodan key is kept only in Key Vault, so the Key Vault field
+  // is shown whenever one of them is in use, whatever the sign-in.
+  const kvInput = document.getElementById('f_kvnew');
+  const kvBlock = kvInput ? kvInput.closest('.form-grid') : null;
+  if (kvBlock && needsSecretVault()) kvBlock.hidden = false;
+}
+
+// DATA-SI3-B008: does this setup carry a secret that Apply stores in Key Vault?
+function needsSecretVault() {
+  const d = state.data || {};
+  return d.smtpMode === 'auth' || (d.openAiMode === 'enabled' && d.openAiResMode !== 'createNew') || d.shodanMode === 'enabled';
 }
 
 function validateField(input) {
@@ -1265,6 +1283,11 @@ function validateApplyPayload(st) {
     if (d.smtpMode === 'auth' && !d.smtpPassword) problems.push('Step 3: SMTP password / API key is required for an authenticated relay.' + again);
     if (d.openAiMode === 'enabled' && d.openAiResMode !== 'createNew' && !d.openAiApiKey) problems.push('Step 5: Azure OpenAI API key is required.' + again);
     if (d.shodanMode === 'enabled' && !d.shodanApiKey) problems.push('Step 6: Shodan API key is required.' + again);
+    // DATA-SI3-B008: passwords and API keys are stored only in Key Vault -- never in the configuration file
+    var anySecret = (st.smtp && st.smtp.Password) || (st.openAi && st.openAi.ApiKey) || (st.shodan && st.shodan.ApiKey);
+    if (anySecret && !(st.spn && st.spn.keyVaultName) && !(st.infra && st.infra.keyVaultName)) {
+        problems.push('Step 1: Key Vault name is required -- the mail password and the OpenAI / Shodan keys are kept only in Key Vault, never in the configuration file.');
+    }
     return problems;
 }
 

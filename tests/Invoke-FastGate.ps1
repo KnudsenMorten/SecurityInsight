@@ -183,6 +183,8 @@ function Get-SIFastGateMap {
             Suites = @($j.grantChecks.suites | Where-Object { $_ } | ForEach-Object { [string]$_ })
             Dotnet = @($j.grantChecks.dotnet | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Project = [string]$_.project; Classes = @($_.classes | ForEach-Object { [string]$_ }) } }) } } else { $null })
         Hubs     = @($j.hubs | Where-Object { $_ } | ForEach-Object { [string]$_.path })
+        # #1762: the scan guards -- a tree walker with an allow-list runs when a changed file is in what it scans (Get-SIQuickGateScanGuards)
+        ScanGuards = @($(if ($j.PSObject.Properties['scanGuards']) { $j.scanGuards }) | Where-Object { $_ -and "$($_.suite)".Trim() } | ForEach-Object { [pscustomobject]@{ Suite = [string]$_.suite; Scans = [string]$_.scans; When = $(if ($_.PSObject.Properties['when']) { [string]$_.when } else { '' }); Why = [string]$_.why } })
         # RELEASE-FLOW-2: the suites never in a quick gate, each with its reason (Remove-SIFastGateNotInGate)
         NotInGate = @($(if ($j.PSObject.Properties['notInGate']) { $j.notInGate }) | Where-Object { $_ -and "$($_.suite)".Trim() } | ForEach-Object { [pscustomobject]@{ Suite = [string]$_.suite; Why = [string]$_.why } })
         # framework SCRIPT-PARSE-1: the tracked scripts the parse step leaves out, each with its reason (tests\_SIGateScriptParse.ps1)
@@ -546,6 +548,31 @@ function Get-SIFastGateChangedLines {
     [pscustomobject]@{ Old = $old.ToArray(); New = $new.ToArray(); OldLines = $oldLn.ToArray(); NewLines = $newLn.ToArray(); OldText = $oldText; NewText = $newText }
 }
 
+function Get-SIQuickGateScanGuards {
+    <#
+        PURE. #1762 (2026-12-21; #1746 / #1750 / #1760 went red only in the nightly: no rule saw the two guards that walk the
+        tree for a statement SHAPE and name no file): the scan guards (Map.ScanGuards, fast-gate.map.json scanGuards) a changed
+        path selects -- its relative path ('/') matches the guard's Scans, and, when the guard gives When, a changed line that
+        is not a comment (old or new side) matches When. -Change $null (no diff known) = every guard whose Scans matches (the
+        honest worst case, as the text-reader rule). Returns an ordered suite -> reason.
+    #>
+    param([Parameter(Mandatory)][string]$RelativePath, [AllowEmptyCollection()][object[]]$Guards = @(), $Change = $null)
+    $out = [ordered]@{}
+    $ext = [IO.Path]::GetExtension($RelativePath).ToLowerInvariant()
+    $cmt = switch ($ext) { { $_ -in '.ps1', '.psm1', '.psd1', '.yml', '.yaml' } { '^\s*#' } '.sql' { '^\s*--' } { $_ -in '.cs', '.js', '.ts', '.cshtml' } { '^\s*//' } default { '' } }
+    $lines = $null
+    if ($null -ne $Change) { $lines = @(@(@($Change.Old) + @($Change.New)) | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() -and -not ($cmt -and $_ -match $cmt) }) }
+    $short = { param([string]$x) $y = ($x -replace '\s+', ' ').Trim(); if ($y.Length -gt 70) { $y.Substring(0, 67) + '...' } else { $y } }
+    foreach ($g in @($Guards)) {
+        if (-not $g -or -not $g.Suite -or -not $g.Scans -or -not [regex]::IsMatch($RelativePath, $g.Scans)) { continue }
+        if (-not $g.When) { $out[$g.Suite] = ('scan guard: {0} is in what it scans' -f $RelativePath); continue }
+        if ($null -eq $lines) { $out[$g.Suite] = ('scan guard: {0} is in what it scans (no diff known: every guard runs)' -f $RelativePath); continue }
+        $hit = @($lines | Where-Object { [regex]::IsMatch($_, $g.When) } | Select-Object -First 1)
+        if ($hit.Count) { $out[$g.Suite] = ('scan guard: {0} is in what it scans; the change touches "{1}"' -f $RelativePath, (& $short $hit[0])) }
+    }
+    $out
+}
+
 function Get-SIQuickGateSelection {
     <#
         PURE (given the texts). THE QUICK GATE's selection (owner 2026-10-13: "yes, build it the pim way"; PIM
@@ -591,6 +618,11 @@ function Get-SIQuickGateSelection {
     foreach ($p in $Changed) {
         $rel = ($p -replace '\\', '/').TrimStart('/')
         $leaf = ($rel -split '/')[-1]
+        # #1762 THE SCAN GUARDS: a tree walker with an allow-list runs when the path is in what it scans (and the change
+        # reaches its shape, where it names one) -- for EVERY changed path, a changed suite or a document included
+        $sgChange = if ($null -ne $ChangedLines -and $ChangedLines.ContainsKey($rel)) { $ChangedLines[$rel] } else { $null }
+        $sg = Get-SIQuickGateScanGuards -RelativePath $rel -Guards @(if ($Map.PSObject.Properties['ScanGuards']) { $Map.ScanGuards }) -Change $sgChange
+        foreach ($s in $sg.Keys) { & $add $s $sg[$s] }
         if ($rel -match '^tests/pester/[^/]+\.Tests\.ps1$') { & $add $leaf 'changed suite'; $needCore = $true; continue }
         $hits = @(@($Map.Explicit) | Where-Object { [regex]::IsMatch($rel, $_.Pattern) })
         foreach ($m in $hits) {
@@ -1290,7 +1322,8 @@ if ($pre) {
         $changedLines = $null
         if (-not "$Paths".Trim() -and $changed.Count) {
             $changedLines = @{}
-            foreach ($cp in $changed) { if ($cp -notmatch '^tests/pester/[^/]+\.Tests\.ps1$') { $changedLines[$cp] = Get-SIFastGateChangedLines -RepoRoot $repoRoot -Base $Base -RelativePath $cp -SIRoot $siRoot } }
+            # #1762: a changed suite's lines too -- a scan guard may scan the tests (SIv3-ScaleStatsRefresh)
+            foreach ($cp in $changed) { $changedLines[$cp] = Get-SIFastGateChangedLines -RepoRoot $repoRoot -Base $Base -RelativePath $cp -SIRoot $siRoot }
         }
         $sel = if ($namedList.Count -and -not "$Paths".Trim()) { Get-SIQuickGateSelection -Changed @() -Named $namedList -SuiteText $suiteText -Map $map -CodeText $codeText }
                else { Get-SIQuickGateSelection -Changed $changed -SuiteText $suiteText -Map $map -CodeText $codeText -ChangedLines $changedLines }

@@ -1,5 +1,23 @@
 # What's new in SecurityInsight
 
+## 3.1.111 · 2026-12-22 · Security
+
+Setup wizard passwords and keys stay in your Key Vault, and nothing private is written to disk or logs.
+
+**Action needed:** If you entered a mail password, an Azure OpenAI key or a Shodan key in the setup wizard, change (rotate) it, store the new value in your Key Vault and delete the old backup copies of your configuration file, which can hold the old value.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Passwords and keys stay in Key Vault** - The setup wizard stores the mail password and the Azure OpenAI and Shodan keys only in your Key Vault. When setup is run again, it warns about a key still held as text; a normal update does not.
+- **AI requests and collection files stay off disk** - AI requests and the asset data in them are never saved to disk. The asset collections write no JSON or Excel files; their records go to the database as before.
+- **Audit trail and logs show only safe values** - The audit trail and the configuration snapshot in the logs show a value only for settings known to be safe. Every other value is hidden and shows its length.
+- **Settings import keeps your web app changes** - Running the install again keeps a setting you changed in the web app and lists each one with both values. Avoid changing settings while the install runs.
+- **Smaller fixes and changes** - The Azure OpenAI key has one Key Vault name, SI-OpenAI-Key, and the older name is still read. The web app has the newest YamlDotNet library with its security fix.
+
 ## 3.1.110 · 2026-12-21 · Feature update
 
 Invardia sees open problems at once, and the database is quieter after the nightly run.

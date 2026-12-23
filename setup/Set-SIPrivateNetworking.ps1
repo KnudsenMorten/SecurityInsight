@@ -390,7 +390,7 @@ $miPath = '{0}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{1}?ap
 $sqlMi = & $A 'GET' $miPath $null
 $sqlMiMember = $null
 if ($sqlMi -and $adminGroupId) { try { $sqlMiMember = Test-SISupportAppGroupMember -Graph $seams.Graph -GroupId $adminGroupId -ServicePrincipalId ([string](Get-SIPnProp $sqlMi @('properties', 'principalId'))) } catch { $sqlMiMember = $null } }
-$plan['sql-identity'] = if (-not $ids.SqlServerId) { @{ Action = 'skip'; Reason = 'no database server (Community, or give -SqlServerName)' } }
+$plan['sql-identity'] = if (-not $ids.SqlServerId) { @{ Action = 'skip'; Reason = 'no database server found (give -SqlServerName)' } }
     elseif (-not $adminGroupId) { @{ Action = 'skip'; Reason = 'the database server''s administrator is not a group -- run setup\Set-SISqlAdminGroup.ps1 first' } }
     elseif ($sqlMi -and $sqlMiMember -eq $true) { @{ Action = 'none'; Reason = ('{0} is there and a member of the admin group' -f $names.SqlIdentity) } }
     else { @{ Action = 'change'; Reason = ('{0}{1} made a member of the admin group (read back from its side); no job carries it' -f $names.SqlIdentity, $(if ($sqlMi) { ' is there --' } else { ' made,' })) } }

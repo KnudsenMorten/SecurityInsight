@@ -184,7 +184,7 @@ if ($t) {
     if ($shape.SqlServerId) {
         $prot = & $A 'GET' ('{0}/encryptionProtector/current?api-version={1}' -f $shape.SqlServerId, $script:SICmkSqlApi) $null
         $plan['sql'] = @{ Action = $(if (Test-SISqlCustomerKey -Protector $prot -VaultName $t.VaultName -KeyName $t.KeyName) { 'none' } else { 'change' }); Reason = ('database server {0}: today {1}' -f ($shape.SqlServerId -split '/')[-1], $(if ($prot) { [string](Get-SICmkProp $prot @('properties', 'serverKeyType')) } else { 'unknown' })) }
-    } else { $plan['sql'] = @{ Action = 'skip'; Reason = 'no database server (Community, or give -SqlServerName)' } }
+    } else { $plan['sql'] = @{ Action = 'skip'; Reason = 'no database server found (give -SqlServerName)' } }
     if ($LogAnalytics -eq 'off') { $plan['log-analytics'] = @{ Action = 'skip'; Reason = 'Log Analytics keeps Microsoft''s keys (-LogAnalytics cluster-existing -ClusterId <id>, or cluster-new: a dedicated cluster, a 100 GB a day commitment)' } }
     elseif (-not $wsId) { $plan['log-analytics'] = @{ Action = 'skip'; Reason = 'no job names the install''s workspace (give -WorkspaceResourceId)' } }
     else { $plan['log-analytics'] = @{ Action = 'change'; Reason = ('workspace {0} linked to {1}' -f ($wsId -split '/')[-1], $(if ($LogAnalytics -eq 'cluster-new') { 'a new cluster ' + (Get-SICustomerKeyNames).Cluster + ' (100 GB a day commitment; up to two hours)' } else { 'the cluster ' + ($ClusterId -split '/')[-1] })) } }

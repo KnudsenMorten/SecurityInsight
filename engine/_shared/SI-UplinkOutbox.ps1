@@ -10,7 +10,7 @@
     THE THREE MOMENTS
       1. JOB END (Add-SIUplinkOutboxRecord, called by Send-SITelemetryRunEnd): a run record that was NOT taken -- or not sent
          at all because an earlier report of the same process was refused -- is ONE cheap insert (a 5-second lock timeout).
-         Identified installs only, and only where the run has the Pro database open; an install without SQL (Community)
+         Identified installs only, and only where the run has the Pro database open; a run without the database open
          does nothing new. A failed insert is said ONCE and dropped -- telemetry never fails or slows a run.
       2. THE HEARTBEAT TICK (Invoke-SIUplinkOutboxTick, engine\heartbeat\Invoke-SIHeartbeat.ps1, LAST in the tick -- the
          heartbeat itself goes FIRST): the rows are sent again OLDEST FIRST (by the time they were kept; so each job's runs

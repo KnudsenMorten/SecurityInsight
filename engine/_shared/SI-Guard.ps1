@@ -1593,7 +1593,7 @@ function Resolve-SIGuardEventInvoke {
         #735 -- the database a guard event is written to (cfg.GuardEvent, the Operations > Guards (safety checks) view): the -Invoke the step
         handed in; else the process's guard seam ($global:SI_GuardInvoke); else the Pro database of this install
         (-ProInvoke, default Get-SIGuardProInvoke -- none without a Pro database). A test session (-IsTest) never opens one.
-        $null = no database (Community): the event still goes to run health and the uplink. Never throws.
+        $null = no database open in this run: the event still goes to run health and the uplink. Never throws.
     #>
     param([scriptblock]$Invoke, [bool]$IsTest = $false, [scriptblock]$ProInvoke)
     try {

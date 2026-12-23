@@ -45,8 +45,16 @@ Describe 'Write-SICustomConfig: every value stays a value' {
         $spn   = [pscustomobject]@{ AppId = 'app'; TenantId = 'tid'; ObjectId = 'oid'; CredKind = 'Cert'; CertThumbprint = $script:Hostile; KvName = $null }
         $infra = [pscustomobject]@{ Location = 'westeurope'; SubscriptionId = 'sub'; WorkspaceName = "ws'x"; ResourceGroupName = 'rg'; WorkspaceResourceId = '/x'; DceName = 'dce'; DceIngestionUri = 'https://d'; DcrResourceGroupName = 'rg'; StorageAccountName = 'st'; StorageResourceGroupName = 'rg' }
         $smtp  = @{ Server = 'smtp.example.com'; Port = 587; User = 'u'; Password = $script:Curly; From = 'a@b.c'; MailTo = @("o'brien@example.com") }
-        $oai   = @{ Endpoint = 'https://o'; Deployment = 'd'; ApiKey = 'k'; MaxSpendPerRun = 2.5 }
-        & $script:Writer -OutputPath $script:Out -Spn $spn -Infra $infra -Smtp $smtp -OpenAi $oai *> $null
+        $oai   = @{ Endpoint = 'https://o'; Deployment = 'd'; ApiKey = 'k-oai-value'; MaxSpendPerRun = 2.5 }
+        # DATA-SI3-B008: the password and the key go to Key Vault (a fake here), never into the file
+        $KvFake = @{ Puts = [System.Collections.Generic.List[object]]::new(); Store = @{} }
+        function Invoke-SIAzRestRequest { param($Method, $Uri, $Audience, $Body, $What)
+            $name = ([uri]$Uri).AbsolutePath -replace '^/secrets/', ''
+            if ($Method -eq 'PUT') { $KvFake.Puts.Add(@{ Uri = $Uri; Body = $Body }); $KvFake.Store[$name] = ($Body | ConvertFrom-Json).value; return [pscustomobject]@{ StatusCode = 200; Content = '{}' } }
+            [pscustomobject]@{ StatusCode = 200; Content = (@{ value = $KvFake.Store[$name] } | ConvertTo-Json -Compress) }
+        }
+        $script:KvFake = $KvFake
+        & $script:Writer -OutputPath $script:Out -Spn $spn -Infra $infra -Smtp $smtp -OpenAi $oai -KeyVaultName 'kv-x' *> $null
         $errs = $null
         $script:FileAst = [System.Management.Automation.Language.Parser]::ParseFile($script:Out, [ref]$null, [ref]$errs)
         $script:ParseErrs = @($errs).Count
@@ -55,8 +63,14 @@ Describe 'Write-SICustomConfig: every value stays a value' {
     It 'the generated file parses' { $script:ParseErrs | Should -Be 0 }
     It 'a hostile value is stored verbatim, not executed' {
         Get-AssignedLiteral $script:FileAst 'SI_SPN_CertThumbprint' | Should -Be $script:Hostile
-        Get-AssignedLiteral $script:FileAst 'SMTPPassword'  | Should -Be $script:Curly
         Get-AssignedLiteral $script:FileAst 'SI_WorkspaceName' | Should -Be "ws'x"
+    }
+    It 'DATA-SI3-B008: no secret value is in the file -- the hostile password went to Key Vault verbatim' {
+        $script:Text | Should -Not -Match ([regex]::Escape($script:Curly))
+        $script:Text | Should -Not -Match 'k-oai-value'
+        $script:KvFake.Store['SI-Smtp-Password'] | Should -BeExactly $script:Curly
+        $script:KvFake.Store['SI-OpenAI-Key'] | Should -BeExactly 'k-oai-value'
+        $script:Text | Should -Match ([regex]::Escape("Get-SIKvSecret -VaultName 'kv-x' -SecretName 'SI-Smtp-Password'"))
     }
     It 'no injected assignment exists anywhere in the file' {
         @($script:FileAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$global:SI_PWNED' }, $true)).Count | Should -Be 0

@@ -13,6 +13,53 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.111 — Security update: keys and passwords stay in your Key Vault, and nothing private is written to disk or logs
+
+### Action needed
+- **If you entered a mail (SMTP) password, an Azure OpenAI key or a Shodan key in the setup wizard, change (rotate) those
+  values.** Older versions kept them as text in the configuration file. From this version the wizard keeps them only in your
+  Key Vault; after you rotate a value, store the new one there. Then delete the old backup files of the configuration file
+  (`SecurityInsight.custom.ps1.bak.*` next to it) that earlier versions made: they can still hold the old values.
+
+### Security
+- **security: the setup wizard keeps the mail password and the Azure OpenAI and Shodan keys only in your Key Vault.** It stores
+  each one in the install's Key Vault and the configuration file reads it from there; the value is no longer written into
+  the file or shown on screen. Every backup SecurityInsight makes of the configuration file leaves these values out. When you
+  run setup again, a configuration file that still holds one of them as text gets a warning naming the setting: move it to
+  Key Vault and rotate it. A normal update does not check the file and gives no such warning. On a VM or Azure Arc install
+  whose Key Vault already existed, run `setup\Grant-SIIdentity.ps1 -KeyVaultName <your vault>` once, so the engines can read
+  these keys.
+- **security: AI requests are never saved to disk.** The setting that saved each AI request, with the asset data in it, to the
+  temp folder is gone; a value left for it is ignored. An old `si-ai-dumps` folder in the temp folder can be deleted.
+- **security: the asset collections no longer write JSON or Excel files.** Nothing read them, and they put tenant data in the
+  temp folder. A collection that still lists them says "not written: file outputs are not kept"; the collected records go
+  to the database (and to Log Analytics) as before. Folders earlier versions left behind are removed after two days. The
+  Risk Analysis report's downloaded copy of the shared key figures is removed too, also when the download fails half way.
+- **security: the audit trail records a value only for fields known to be safe.** Every other value -- in the web app's
+  changes, exports and actions, and in the jobs' own records -- is kept hidden and shows only its length. Who changed what,
+  and when, is recorded as before. The same rule now decides what the one-time settings notice after an upgrade and the
+  deviation report show.
+- **security: the configuration snapshot in the logs folder shows values only for SecurityInsight's own non-secret
+  settings.** Every other value -- a licence, a key, a connection string, anything a configuration file adds -- is hidden and
+  shows only its length. Every setting is still listed with the file that set it.
+- **security: the web app's library for reading YAML (YamlDotNet) is at version 18.1.2**, with its maker's latest security
+  fix.
+
+### Fixes
+- **fix: the settings import keeps a setting you changed in the web app.** Running the install again (or the settings
+  import) no longer overwrites a setting that was changed in the web app since it was imported -- also one reset to its
+  default there: the web app's value (or the default) stays, and the import lists each one with both values and who changed
+  it. A setting that already has the file's value is not written again, so a re-run changes nothing. One gap remains: a
+  setting saved in the web app during the few seconds the import is writing can still be overwritten -- avoid changing
+  settings while the install runs.
+
+### Changed
+- **The Azure OpenAI key has one Key Vault secret name.** Setup, the web app and the update store it as `SI-OpenAI-Key`. An
+  install whose vault still holds it under the older name `OpenAI-ApiKey` keeps working: that name is still read, and
+  nothing is copied or changed in your vault.
+- **Documentation: every install, Community included, has its own database.** The design notes and two setup messages no
+  longer say that the Community edition has none.
+
 ## v3.1.110 — Invardia sees what is open, the database gets room
 
 ### Fixes

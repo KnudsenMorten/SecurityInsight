@@ -248,7 +248,22 @@ function Write-SISettingsFile {
     $backup = $null
     if (Test-Path -LiteralPath $Path) {
         $backup = '{0}.bak.{1}' -f $Path, (Get-Date).ToString('yyyyMMdd-HHmmss')
-        [System.IO.File]::Replace($tmp, $Path, $backup)
+        if ($Path -match '(?i)\.ps1$') {
+            # DATA-SI3-B008: a PowerShell configuration file's backup never keeps a secret value -- written by the ONE
+            # backup writer (Save-SIConfigBackup, setup\_shared\SI-ConfigMerge.ps1) before the swap; without it, the backup
+            # keeps no content at all (fail closed)
+            $oldText = [System.IO.File]::ReadAllText($Path)
+            if (-not (Get-Command -Name Save-SIConfigBackup -ErrorAction SilentlyContinue)) {
+                $cm = [System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'setup', '_shared', 'SI-ConfigMerge.ps1')
+                if (Test-Path -LiteralPath $cm) { . $cm }
+            }
+            if (Get-Command -Name Save-SIConfigBackup -ErrorAction SilentlyContinue) { Save-SIConfigBackup -Backup $backup -Text $oldText }
+            else { [System.IO.File]::WriteAllText($backup, "# SecurityInsight: the previous file is not kept in this backup (it may hold secret values).`n", (New-Object System.Text.UTF8Encoding($true))) }
+            $oldText = $null
+            [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)   # no backup by the swap ($null would arrive as '')
+        } else {
+            [System.IO.File]::Replace($tmp, $Path, $backup)
+        }
     } else {
         [System.IO.File]::Move($tmp, $Path)
     }

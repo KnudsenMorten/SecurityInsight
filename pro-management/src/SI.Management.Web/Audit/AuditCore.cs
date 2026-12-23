@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using SI.Management.Web.Auth;
 using SI.Management.Web.Data;
@@ -276,8 +277,10 @@ END
         ["Reason"] = Cut(r.Reason, 400),
         ["Outcome"] = r.Outcome,
         ["OutcomeText"] = Cut(AuditRedaction.Text(r.OutcomeText), 1000),
-        ["BeforeJson"] = r.BeforeJson,
-        ["AfterJson"] = r.AfterJson,
+        // DATA-SI3-040: the ONE place every audit row's documents pass -- whoever built them (the request echo, a handler's
+        // own JSON, a background service) -- through the allow-list; no handler can record a value around it
+        ["BeforeJson"] = AuditRedaction.Json(r.BeforeJson),
+        ["AfterJson"] = AuditRedaction.Json(r.AfterJson),
         ["CorrelationId"] = r.CorrelationId,
         ["WhatIf"] = r.WhatIf,
         ["ScopeDomain"] = Cut(r.ScopeDomain, 64),
@@ -312,17 +315,115 @@ END
     }
 }
 
-/// <summary>What never reaches the trail: secrets, tokens, codes, passwords -- by field name, and token-shaped text.</summary>
+/// <summary>What reaches the trail in clear: only the values of allow-listed fields (AuditClearFields.cs, DATA-SI3-040).
+/// A field whose NAME looks secret is a plain "(hidden)" -- never its length; any other field off the list is
+/// "(hidden, N chars)". Token-shaped runs inside the kept text are cut out as well.</summary>
 public static partial class AuditRedaction
 {
     public const string Hidden = "(hidden)";
 
-    /// A form / query field whose value is a secret or a credential.
+    /// A form / query field whose value looks like a secret or a credential: never in clear, even when allow-listed.
     public static bool IsSecretField(string name) =>
         name.StartsWith("__", StringComparison.Ordinal) || SecretName().IsMatch(name);
 
-    [GeneratedRegex("(?i)(secret|password|passwd|^pwd$|token|^otp|otp$|^pin$|code$|credential|apikey|api_key|signature|cookie|^t$|^sig$)", RegexOptions.CultureInvariant)]
+    /// THE secret-name word list -- the SAME text as engine\_shared\SI-Redact.ps1 (Test-SIRedactSecretName);
+    /// SIv3-NoNameRedact.Tests.ps1 fails when the two differ.
+    public const string SecretNamePattern = "(?i)(secret|password|passwd|pwd|token(?!s|budget|lifetime)|^otp|otp$|^pin$|code$|credential|api_?key|api-key|accesskey|signature|cookie|^t$|^sig$|cert(ificate)?thumbprint|licen[cs]e(?!request|state)|connectionstring|(account|storage|shared|private|signing|encryption|subscription|client)key|^sas|sas(token|url|uri)$|pfx|certificate|webhook)";
+
+    [GeneratedRegex(SecretNamePattern, RegexOptions.CultureInvariant)]
     private static partial Regex SecretName();
+
+    /// What the trail says for a field it does not record: a secret-looking NAME gives nothing away (plain "(hidden)");
+    /// any other field off the allow-list says how long its value was.
+    public static string HiddenFor(string name, IReadOnlyList<string?> values) => IsSecretField(name) ? Hidden : HiddenText(values);
+
+    /// DATA-SI3-040: an audit document as the trail keeps it -- every key at every level kept only when allow-listed
+    /// (<see cref="IsRecordField"/>), every other value hidden (<see cref="HiddenFor"/>). Text that is not JSON is
+    /// recorded as its length only. Applied once, where the row is written (SqlAuditWriter.Parameters).
+    public static string? Json(string? json, Func<string, bool?>? settingSecret = null)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return json;
+        JsonNode? node;
+        try { node = JsonNode.Parse(json); }
+        catch (JsonException) { return JsonSerializer.Serialize(HiddenText([json])); }
+        return Walk(node, 0, settingSecret)?.ToJsonString() ?? "null";
+    }
+
+    /// Whether a key of an audit document keeps its value: a request field on the allow-list, a key the app's own
+    /// records use (<see cref="RecordFields"/>), a report / alert id, a known non-secret setting -- and never a
+    /// secret-looking name. -field reads a sibling key (a setting page's ValueText goes with its Name).
+    public static bool IsRecordField(string key, Func<string, string?>? field = null, Func<string, bool?>? settingSecret = null)
+    {
+        if (string.IsNullOrEmpty(key) || IsSecretField(key)) return false;
+        if (IsClearField(key, field, settingSecret)) return true;
+        if (RecordFields.Contains(key) || NotifyIds.Contains(key)) return true;
+        foreach (var p in RecordPrefixes) if (key.StartsWith(p, StringComparison.OrdinalIgnoreCase)) return true;
+        return SettingIsClear(key, settingSecret);
+    }
+
+    private static JsonNode? Walk(JsonNode? n, int depth, Func<string, bool?>? settingSecret)
+    {
+        switch (n)
+        {
+            case JsonObject o:
+                var r = new JsonObject();
+                string? Sibling(string name) => o.TryGetPropertyValue(name, out var sv) && sv is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : null;
+                foreach (var (key, val) in o)
+                    r[key] = IsRecordField(key, Sibling, settingSecret) && depth < 8 ? Walk(val, depth + 1, settingSecret) : JsonValue.Create(HiddenOf(key, val));
+                return r;
+            case JsonArray a:
+                var arr = new JsonArray();
+                foreach (var x in a) arr.Add(Walk(x, depth + 1, settingSecret));
+                return arr;
+            case JsonValue sv0 when sv0.TryGetValue<string>(out var str):
+                return JsonValue.Create(Text(str));
+            default:
+                return n?.DeepClone();
+        }
+    }
+
+    /// The hidden text for one key's value; a value already hidden on the way in (the request echo) stays as it was.
+    private static string HiddenOf(string key, JsonNode? v)
+    {
+        if (IsSecretField(key)) return Hidden;
+        return v switch
+        {
+            JsonValue jv when jv.TryGetValue<string>(out var s) => s.StartsWith(Hidden[..^1], StringComparison.Ordinal) ? s : HiddenText([s]),
+            JsonArray ja => HiddenText(ja.Select(x => x?.ToJsonString()).ToList()),
+            JsonObject jo => $"(hidden, {jo.Count} values)",
+            null => HiddenText([]),
+            _ => HiddenText([v.ToJsonString()]),
+        };
+    }
+
+    /// Whether a setting is secret: true / false for a setting of the catalog, null for a name it does not know. Set once
+    /// at start-up from the settings catalog (Program.cs); unset = no setting value is ever recorded in clear.
+    public static Func<string, bool?>? SettingSecret { get; set; }
+
+    private static bool SettingIsClear(string? setting, Func<string, bool?>? settingSecret) =>
+        !string.IsNullOrWhiteSpace(setting) && !IsSecretField(setting) && (settingSecret ?? SettingSecret)?.Invoke(setting) == false;
+
+    /// Whether a field's value is recorded in clear. -field reads another field of the same request (a setting's value is
+    /// clear only when the setting it belongs to is a known, non-secret one); -settingSecret replaces
+    /// <see cref="SettingSecret"/> for one call.
+    public static bool IsClearField(string name, Func<string, string?>? field = null, Func<string, bool?>? settingSecret = null)
+    {
+        if (string.IsNullOrEmpty(name) || IsSecretField(name)) return false;
+        if (name.StartsWith("v:", StringComparison.Ordinal)) return SettingIsClear(name[2..], settingSecret);                     // a settings card's value
+        if (string.Equals(name, "ValueText", StringComparison.OrdinalIgnoreCase)) return SettingIsClear(field?.Invoke("Name"), settingSecret);   // the setting page's value
+        var n = IndexPart().Replace(name, "[]");
+        if (HiddenFields.Contains(n)) return false;
+        if (ClearFields.Contains(n)) return true;
+        foreach (var p in ClearPrefixes) if (name.StartsWith(p, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    [GeneratedRegex(@"\[[^\]]*\]", RegexOptions.CultureInvariant)]
+    private static partial Regex IndexPart();
+
+    /// What the trail says for a value it does not record: its length (one value) or how many values there were.
+    public static string HiddenText(IReadOnlyList<string?> values) =>
+        values.Count <= 1 ? $"(hidden, {(values.Count == 0 ? 0 : values[0]?.Length ?? 0)} chars)" : $"(hidden, {values.Count} values)";
 
     /// A long opaque run (a token, a key: 40+ characters with no '/', '.' or space -- a resource id or a path is not one)
     /// inside free text is cut out.
@@ -331,16 +432,19 @@ public static partial class AuditRedaction
 
     public static string? Text(string? s) => s is null ? null : Opaque().Replace(s, Hidden);
 
-    /// The request's fields as JSON: secret fields hidden, values cut at 2,000 characters, at most 60 fields, files by
-    /// name and size only.
-    public static string? Form(IEnumerable<KeyValuePair<string, string[]>> fields, IEnumerable<(string Name, string File, long Length)>? files = null)
+    /// The request's fields as JSON: an allow-listed field's value in clear (cut at 2,000 characters), every other one
+    /// "(hidden, N chars)"; at most 60 fields, files by name and size only.
+    public static string? Form(IEnumerable<KeyValuePair<string, string[]>> fields, IEnumerable<(string Name, string File, long Length)>? files = null,
+        Func<string, bool?>? settingSecret = null)
     {
         var o = new SortedDictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var (k, v) in fields)
+        var all = fields.ToList();
+        string? Field(string name) => all.FirstOrDefault(kv => string.Equals(kv.Key, name, StringComparison.OrdinalIgnoreCase)).Value?.FirstOrDefault();
+        foreach (var (k, v) in all)
         {
             if (o.Count >= 60) break;
             if (string.IsNullOrEmpty(k) || k.StartsWith("__", StringComparison.Ordinal)) continue;
-            if (IsSecretField(k)) { o[k] = Hidden; continue; }
+            if (!IsClearField(k, Field, settingSecret)) { o[k] = HiddenFor(k, v); continue; }
             var vals = v.Select(x => x is null ? null : Text(x.Length > 2000 ? x[..2000] + "..." : x)).ToArray();
             o[k] = vals.Length == 1 ? vals[0] : vals;
         }

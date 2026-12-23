@@ -162,7 +162,8 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # 3.  OUTPUT SINKS  --  Excel / JSON / LA / Mail / Blob upload
 # ============================================================================
 
-# Per-engine sinks: any subset of @('LA','JSON','Excel'). Default = all three.
+# Per-engine sinks: any subset of @('LA','JSON','Excel'). The default lists all three, but only LA (Log Analytics) is
+# written: JSON and Excel write no files any more (nothing read them) -- the collected records always go to the database.
 # $global:SI_Sinks_Endpoint = @('LA','JSON','Excel')
 # $global:SI_Sinks_Identity = @('LA','JSON','Excel')
 # $global:SI_Sinks_Azure    = @('LA','JSON','Excel')
@@ -505,9 +506,6 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # Hard daily limit on the Azure OpenAI tokens all engines of this install may use per UTC day. At the limit no more AI
 # requests are sent that day; one warning and one alert. Default 200000; 0, empty or invalid = the default (never unlimited).
 # $global:SI_AI_DailyTokenBudget = 200000
-
-# Dump AI request/response payloads to disk (debug only; verbose I/O).
-# $global:SI_DumpAIPayload = $true
 
 # Bump to invalidate the cached per-engine signal-map weights (forces re-AI).
 # $global:SI_SignalMap_PromptVersion = 'v2'
@@ -7001,18 +6999,17 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # ----------------------------------------------------------------------------------------------------
 #
 # Azure collection outputs  [SI_Sinks_Azure]  (engine: azure)
-#   What it is for:   Chooses where the Azure collection writes its results: Log Analytics (LA), JSON files and/or
-#                     Excel files.
-#   Default:          All three: Log Analytics, JSON and Excel
+#   What it is for:   Chooses where the Azure collection writes its results: Log Analytics (LA). JSON and Excel are
+#                     still accepted but write no files.
+#   Default:          Log Analytics (JSON and Excel are listed too, but write no files)
 #   If you change it: Leaving out LA means no Azure data in your workspace, so Risk Analysis and workbooks miss it;
-#                     the collected records still go to the database. Leaving out JSON or Excel only saves local files
-#                     and time.
-#   When to change:   Most installs never should; drop file outputs if nobody uses them.
+#                     the collected records still go to the database. JSON and Excel write no files, so leaving them
+#                     out changes nothing.
+#   When to change:   Most installs never should.
 #   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
 #                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
 #                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
-#   Recommended:      Keep the default. Change it when: Most installs never should; drop file outputs if nobody uses
-#                     them.
+#   Recommended:      Keep the default. Change it when: Most installs never should.
 #   More info:        https://invardia.com/docs/si/settings/SI_Sinks_Azure/
 #
 # Configuration backups kept (days)  [SI_Pro_ConfigBackupRetentionDays]  (days)
@@ -7083,18 +7080,17 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   More info:        https://invardia.com/docs/si/settings/SI_Cmdb_RetireAfterDays/
 #
 # Endpoint collection outputs  [SI_Sinks_Endpoint]  (engine: endpoint)
-#   What it is for:   Chooses where the endpoint collection writes its results: Log Analytics (LA), JSON files and/or
-#                     Excel files.
-#   Default:          All three: Log Analytics, JSON and Excel
+#   What it is for:   Chooses where the endpoint collection writes its results: Log Analytics (LA). JSON and Excel are
+#                     still accepted but write no files.
+#   Default:          Log Analytics (JSON and Excel are listed too, but write no files)
 #   If you change it: Leaving out LA means no endpoint data in your workspace, so Risk Analysis and workbooks miss it;
-#                     the collected records still go to the database. Leaving out JSON or Excel only saves local files
-#                     and time.
-#   When to change:   Most installs never should; drop file outputs if nobody uses them.
+#                     the collected records still go to the database. JSON and Excel write no files, so leaving them
+#                     out changes nothing.
+#   When to change:   Most installs never should.
 #   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
 #                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
 #                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
-#   Recommended:      Keep the default. Change it when: Most installs never should; drop file outputs if nobody uses
-#                     them.
+#   Recommended:      Keep the default. Change it when: Most installs never should.
 #   More info:        https://invardia.com/docs/si/settings/SI_Sinks_Endpoint/
 #
 # Fewest assets for a fleet-wide deployment  [SI_Pro_TaskMassMinAssets]  (assets)
@@ -7114,18 +7110,17 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   More info:        https://invardia.com/docs/si/settings/SI_Pro_TaskMassMinAssets/
 #
 # Identity collection outputs  [SI_Sinks_Identity]  (engine: identity)
-#   What it is for:   Chooses where the identity collection writes its results: Log Analytics (LA), JSON files and/or
-#                     Excel files.
-#   Default:          All three: Log Analytics, JSON and Excel
+#   What it is for:   Chooses where the identity collection writes its results: Log Analytics (LA). JSON and Excel are
+#                     still accepted but write no files.
+#   Default:          Log Analytics (JSON and Excel are listed too, but write no files)
 #   If you change it: Leaving out LA means no identity data in your workspace, so Risk Analysis and workbooks miss it;
-#                     the collected records still go to the database. Leaving out JSON or Excel only saves local files
-#                     and time.
-#   When to change:   Most installs never should; drop file outputs if nobody uses them.
+#                     the collected records still go to the database. JSON and Excel write no files, so leaving them
+#                     out changes nothing.
+#   When to change:   Most installs never should.
 #   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
 #                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
 #                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
-#   Recommended:      Keep the default. Change it when: Most installs never should; drop file outputs if nobody uses
-#                     them.
+#   Recommended:      Keep the default. Change it when: Most installs never should.
 #   More info:        https://invardia.com/docs/si/settings/SI_Sinks_Identity/
 #
 # Invardia support link  [SI_Telemetry_Enabled]
@@ -7165,18 +7160,17 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   More info:        https://invardia.com/docs/si/settings/SI_Pro_DataRetentionDays/
 #
 # Public IP collection outputs  [SI_Sinks_PublicIp]  (engine: publicip)
-#   What it is for:   Chooses where the public IP collection writes its results: Log Analytics (LA), JSON files and/or
-#                     Excel files.
-#   Default:          All three: Log Analytics, JSON and Excel
+#   What it is for:   Chooses where the public IP collection writes its results: Log Analytics (LA). JSON and Excel
+#                     are still accepted but write no files.
+#   Default:          Log Analytics (JSON and Excel are listed too, but write no files)
 #   If you change it: Leaving out LA means no public IP data in your workspace, so Risk Analysis and workbooks miss
-#                     it; the collected records still go to the database. Leaving out JSON or Excel only saves local
-#                     files and time.
-#   When to change:   Most installs never should; drop file outputs if nobody uses them.
+#                     it; the collected records still go to the database. JSON and Excel write no files, so leaving
+#                     them out changes nothing.
+#   When to change:   Most installs never should.
 #   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
 #                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
 #                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
-#   Recommended:      Keep the default. Change it when: Most installs never should; drop file outputs if nobody uses
-#                     them.
+#   Recommended:      Keep the default. Change it when: Most installs never should.
 #   More info:        https://invardia.com/docs/si/settings/SI_Sinks_PublicIp/
 #
 # Run log retention  [SI_LogRetentionDays]  (days)
@@ -9304,18 +9298,6 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     default unless support asks. Reversible at once.
 #   Recommended:      Keep the default. Change it when: Never on new installs; set SI_DcrResourceGroup instead.
 #   More info:        https://invardia.com/docs/si/settings/DcrResourceGroup/
-#
-# Save AI requests to disk  [SI_DumpAIPayload]  (advanced)
-#   What it is for:   A troubleshooting switch that saves every AI classification request to a file in the machine's
-#                     temp folder.
-#   Default:          Off: nothing is saved.
-#   If you change it: When on, each AI call writes one file holding the prompt and the asset data sent, so prompts can
-#                     be inspected. This adds disk writes and leaves asset details on disk.
-#   When to change:   Only while diagnosing AI results; switch it off again afterwards.
-#   Risk:             Writes the prompts and the asset data sent to AI to files on disk, where they stay until
-#                     removed. Reversible: turn it off and delete the files.
-#   Recommended:      Off; on only briefly when support asks.
-#   More info:        https://invardia.com/docs/si/settings/SI_DumpAIPayload/
 #
 # Shodan address limit (older name)  [SI_Shodan_AssetLimit]  (advanced, assets)
 #   What it is for:   Caps how many public IP addresses are checked per run.

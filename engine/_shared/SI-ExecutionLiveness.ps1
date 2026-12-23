@@ -7,8 +7,8 @@
     Live 2026-11-05/06: a hung flow execution held another install for 47 hours -- every later wake-up saw "the flow is still
     running" and only did the housekeeping. Azure's "Running" says nothing about whether the code still works.
 
-    THE RULE. An execution counts as RUNNING only while it shows a fresh sign of life -- a BEAT on a lock row (Pro: a row of
-    cfg.PipelineLock; Community without a database: a lock document in the install's storage) whose Holder names the
+    THE RULE. An execution counts as RUNNING only while it shows a fresh sign of life -- a BEAT on a lock row (with the database, both editions: a row
+    of cfg.PipelineLock; an install without a database: a lock document in the install's storage) whose Holder names the
     execution:
       * updater      -- the install lock ('install', Holder caj-si-updater:<execution>, from its run gate on) or its own row
                         ('updater', from its first moment after the sign-in; every log line beats it);
